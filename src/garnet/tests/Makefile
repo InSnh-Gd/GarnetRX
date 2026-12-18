@@ -91,6 +91,7 @@ TESTS += $(BUILD)/dcn41_hdcp_test
 TESTS += $(BUILD)/dcn41_hdcp_hw_test
 TESTS += $(BUILD)/gpuvm_shadow_test
 TESTS += $(BUILD)/pcie_linkloss_test
+TESTS += $(BUILD)/garnet_s5_shutdown_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -598,5 +599,8 @@ $(BUILD)/dcn41_hdcp_test: dcn41_hdcp_test.cpp $(SRC)/dcn/dcn41_hdcp_pure.h | $(B
 
 $(BUILD)/dcn41_hdcp_hw_test: dcn41_hdcp_hw_test.cpp $(SRC)/dcn/dcn41_hdcp_hw.cpp $(SRC)/dcn/dcn41_hdcp_hw.hpp $(SRC)/dcn/dcn41_hdcp_hw_pure.h $(SRC)/dcn/dcn41_hdcp_pure.h $(SRC)/amd/psp_ta_pure.h ../../garnet-accel/src/garnetaccel_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_hdcp_hw_test.cpp $(SRC)/dcn/dcn41_hdcp_hw.cpp -o $@
+
+$(BUILD)/garnet_s5_shutdown_test: garnet_s5_shutdown_test.cpp $(SRC)/amd/garnet_s5_shutdown_pure.h $(SRC)/amd/garnet_boot_default_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 garnet_s5_shutdown_test.cpp -o $@
 
 test: all

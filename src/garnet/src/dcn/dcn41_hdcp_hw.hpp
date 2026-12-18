@@ -128,7 +128,7 @@ public:
     void onDpmsWake(uint32_t head);
     void onS3Suspend();
     void onS3Resume();
-    void onShutdown();
+    void onShutdown(bool skipTaUnload = false);
 
     // Honest read-only diagnostics & IORegistry telemetry
     bool getCapabilityReport(uint32_t head, rdna4hdcp::HdcpCapabilityReport *outReport) const;

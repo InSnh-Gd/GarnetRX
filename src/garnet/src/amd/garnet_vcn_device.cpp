@@ -570,6 +570,7 @@ bool wait_fence(BringupContext &ctx, Device::Instance &instance, uint64_t deadli
     for (;;) {
         const uint64_t epoch = n1c_irq_epoch();
         if (is_retired(ctx, instance)) return true;
+        if (ctx.dev && pcie_link_lost(*ctx.dev)) return false;
         uint64_t now = 0, elapsedNs = 0;
         clock_get_uptime(&now);
         absolutetime_to_nanoseconds(now - start, &elapsedNs);
@@ -1161,12 +1162,14 @@ kern_return_t boot_probe(BringupContext &ctx, bool dpg) {
     return result;
 }
 
-kern_return_t quiesce(BringupContext &ctx) {
+kern_return_t quiesce(BringupContext &ctx, bool forceRecovering) {
     auto &video = ctx.vcn;
     if (!video.timer) return kIOReturnSuccess;
     IOLockLock(video.lock);
     video.suspended = true;
-    if (video.userJobs.active_count > 0u) {
+    const bool skipWaits = forceRecovering || n1c_hung() ||
+                           (ctx.dev != nullptr && pcie_link_lost(*ctx.dev));
+    if (!skipWaits && video.userJobs.active_count > 0u) {
         for (uint32_t i = 0u; i < GARNET_VCN_QUEUE_MAX_INSTANCES; ++i) {
             if (video.userJobs.inst_inflight[i] > 0u) {
                 (void)wait_fence(ctx, video.instances[i], kJobTimeoutNs);
@@ -1178,7 +1181,7 @@ kern_return_t quiesce(BringupContext &ctx) {
     }
     kern_return_t result = kIOReturnSuccess;
     for (uint32_t index = 0; index < 2; ++index) {
-        const auto stopped = stop_instance(ctx, index);
+        const auto stopped = stop_instance(ctx, index, /*recovering=*/skipWaits);
         if (stopped != kIOReturnSuccess) result = stopped;
     }
     sync_workload_mask(ctx);

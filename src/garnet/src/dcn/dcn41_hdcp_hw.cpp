@@ -1637,15 +1637,22 @@ void DisplayHdcpController::onS3Resume() {
     unlock();
 }
 
-void DisplayHdcpController::onShutdown() {
+void DisplayHdcpController::onShutdown(bool skipTaUnload) {
     lock();
     for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
         teardownHeadLocked(h, rdna4hdcp::FailureReason::S3Suspend, /*clearCaps=*/true);
         fHeads[h].connected   = false;
         fHeads[h].authDesired = false;
     }
-    unloadTasLocked(/*invokeDestroyAll=*/true);
-    releaseTaShmemLocked();
+    if (!skipTaUnload) {
+        unloadTasLocked(/*invokeDestroyAll=*/true);
+        releaseTaShmemLocked();
+    } else {
+        // Hung GPU / pending Mode-1 reset: skip PSP GPCOM TA unload commands
+        // and retain TA shmem so DMA backing is never freed under live PSP.
+        fHdcpTaLoaded = false;
+        fDtmTaLoaded  = false;
+    }
     fShuttingDown = true;
     unlock();
 }

@@ -168,7 +168,7 @@ kern_return_t bringup_teardown(BringupContext &ctx);
 void          bringup_s3_free_saved_gart(BringupContext &ctx);
 kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
                                  bool saveGartPt = true, bool bestEffort = false,
-                                 bool smuFaulted = false);
+                                 bool smuFaulted = false, bool gpuHung = false);
 kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool skipPspStages);
 
 // Compute telemetry counters exposed by garnet_ring_submit.cpp for GarnetUserClient.

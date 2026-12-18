@@ -15,7 +15,9 @@
 #include "GarnetBootSequencer.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "amd/amdgpu_log.h"
+#include "amd/cold_post.h"
 #include "amd/garnet_fan_control.hpp"
+#include "amd/garnet_s5_shutdown_pure.h"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_telemetry.hpp"
 #include "amd/garnet_vcn_device.h"
@@ -274,6 +276,7 @@ void GarnetDriver::quiesceForEarlyShutdown() {
     amdgpu::fan_on_power_event(garnet_fan::PowerEvent::S5Shutdown);
 
     const bool mmioOk = (wakeRc == kIOReturnSuccess) && mmioAccessibleForShutdown();
+    const bool gpuHung = amdgpu::n1c_hung();
     // Stop secondary auto-worker (bounded), tear down secondary OTG/DET if MMIO is live,
     // and fence secondary nubs without calling synchronous terminate() inside IOPMrootDomain.
     rdna4dcn::autoSecondaryPrepareShutdown(this, mmioOk);
@@ -286,14 +289,15 @@ void GarnetDriver::quiesceForEarlyShutdown() {
     if (pmLock) IOLockLock(pmLock);
     amdgpu::smu_idle_dpm_stop(/*unclampGfxclk=*/false);
     if (mmioOk) {
-        // Capture pre-existing SMU/wake fault BEFORE Shutdown marks gfxoffPowerQuarantined.
-        s5PreExistingPowerFault = devCtx.graphicsPowerQuarantined() || bringup.smu.wakeUnverified;
+        // Capture pre-existing SMU/wake/GPU-HUNG fault BEFORE Shutdown marks gfxoffPowerQuarantined.
+        s5PreExistingPowerFault = garnet_s5::s5_pre_existing_power_fault(
+            devCtx.graphicsPowerQuarantined(), bringup.smu.wakeUnverified, gpuHung);
         if (devCtx.smuOnline && !s5PreExistingPowerFault) {
             const kern_return_t pr = amdgpu::smu_teardown_unclamp_gfxclk(devCtx, bringup.smu);
             RDNA4LOG("shutdown: GFXCLK unclamp %s (0x%x)",
                      pr == kIOReturnSuccess ? "applied" : "FAILED", (unsigned)pr);
         }
-        (void)amdgpu::vcn5::quiesce(bringup);
+        (void)amdgpu::vcn5::quiesce(bringup, /*forceRecovering=*/gpuHung);
         (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::Shutdown);
     } else {
         s5PreExistingPowerFault = true;
@@ -329,20 +333,45 @@ void GarnetDriver::systemWillShutdown(IOOptionBits specifier) {
     isStopping = true;
     publishDisplayPeer(rdna4peer::kStateStopping);
 
+    uint32_t hungResetArg = 1u;
+    const bool hungResetPresent =
+        PE_parse_boot_argn("garnet-s5-hung-reset", &hungResetArg, sizeof(hungResetArg));
+    const bool hungResetOptIn = garnet_s5::s5_hung_reset_opt_in(hungResetPresent, hungResetArg);
+    const bool gpuHung = amdgpu::n1c_hung();
     const bool mmioOk = mmioAccessibleForShutdown();
+    const bool linkLost = amdgpu::pcie_link_lost(devCtx);
 
-    // 4. Fence n1c user clients with a short bounded drain, then quarantine permanently
-    //    so no concurrent submission can race hardware teardown.
-    if (mmioOk && bringup.dev != nullptr) {
+    garnet_s5::S5ShutdownInput s5In {};
+    s5In.powerOff              = powerOff;
+    s5In.gpuHung               = gpuHung;
+    s5In.mmioAccessible        = mmioOk;
+    s5In.pcieLinkLost          = linkLost;
+    s5In.mp1Resolved           = devCtx.ip.isResolved(amdgpu::IPBlock::MP1, 1);
+    s5In.preExistingPowerFault = s5PreExistingPowerFault;
+    s5In.hasBringupDev         = (bringup.dev != nullptr);
+    s5In.hungResetEnabled      = hungResetOptIn;
+    const garnet_s5::S5ShutdownPlan s5Plan = garnet_s5::plan_s5_shutdown(s5In);
+
+    RDNA4LOG("s5: plan mode=%s hung=%u mmio=%u linkLost=%u mp1=%u preFault=%u mode1=%u",
+             garnet_s5::teardown_mode_name(s5Plan.teardownMode),
+             gpuHung ? 1u : 0u, mmioOk ? 1u : 0u, linkLost ? 1u : 0u,
+             s5In.mp1Resolved ? 1u : 0u, s5PreExistingPowerFault ? 1u : 0u,
+             s5Plan.issueMode1Reset ? 1u : 0u);
+
+    // 4. Fence n1c user clients with a short bounded drain (skipped when HUNG),
+    //    then ALWAYS quarantine permanently so no concurrent submission races teardown.
+    if (s5Plan.runN1cDrainWait && bringup.dev != nullptr) {
         const IOReturn fenceRc = amdgpu::n1c_pm_begin_suspend(bringup, 500u);
         if (fenceRc != kIOReturnSuccess) {
             RDNA4LOG("s5: n1c drain returned 0x%x — quarantining clients", (unsigned)fenceRc);
         }
+    }
+    if (s5Plan.forceN1cQuarantine) {
         amdgpu::n1c_pm_quarantine();
     }
 
     // 5. Disable DCN VBL and all 4 HPD interrupt sources, then disarm and drain host MSI.
-    if (mmioOk) {
+    if (mmioOk && !linkLost) {
         rdna4dcn::primaryHpdShutdown();
         rdna4dcn::primaryVblShutdown();
     }
@@ -350,17 +379,18 @@ void GarnetDriver::systemWillShutdown(IOOptionBits specifier) {
 
     // 5b. Tear down all active HDCP sessions and unload PSP HDCP/DTM TAs cleanly
     //     while the GPCOM ring is still live, before bringup_hw_suspend() tears down PSP.
-    garnet::dcn::sharedDisplayHdcpController().onShutdown();
+    //     On a HUNG GPU, skip PSP GPCOM TA unload commands and retain shmem before Mode-1 reset.
+    garnet::dcn::sharedDisplayHdcpController().onShutdown(s5Plan.skipHdcpTaUnload);
 
     // 6. Best-effort hardware quiesce: halt VCN/SDMA/MES/CP/MEC/IH/PSP and notify MP1
-    //    (PPSMC::PrepareMp1ForUnload = 0x2E) without IOMalloc GART backup.
-    if (mmioOk && bringup.dev != nullptr) {
+    //    (PPSMC::PrepareMp1ForUnload = 0x2E on healthy shutdown only) without IOMalloc GART backup.
+    if (s5Plan.teardownMode != garnet_s5::S5TeardownMode::NoMmio && bringup.dev != nullptr) {
         if (pmLock) IOLockLock(pmLock);
         const kern_return_t hkr = amdgpu::bringup_hw_suspend(
-            bringup, /*sendPrepareUnload=*/true, /*saveGartPt=*/false,
-            /*bestEffort=*/true, /*smuFaulted=*/s5PreExistingPowerFault);
+            bringup, /*sendPrepareUnload=*/s5Plan.sendPrepareMp1ForUnload, /*saveGartPt=*/false,
+            /*bestEffort=*/true, /*smuFaulted=*/s5PreExistingPowerFault, /*gpuHung=*/gpuHung);
         if (hkr != kIOReturnSuccess) {
-            RDNA4LOG("s5: bringup_hw_suspend returned 0x%x (continuing to PCIe quiesce)",
+            RDNA4LOG("s5: bringup_hw_suspend returned 0x%x (continuing to Mode-1/PCIe quiesce)",
                      (unsigned)hkr);
         }
         if (pmLock) IOLockUnlock(pmLock);
@@ -372,12 +402,59 @@ void GarnetDriver::systemWillShutdown(IOOptionBits specifier) {
         bringup.smu.wakeUnverified = true;
         (void)amdgpu::gfx_off_teardown(devCtx, bringup.smu);
         if (pmLock) IOLockUnlock(pmLock);
-        RDNA4LOG("s5: MMIO inaccessible (D3hot/MSE=0/quarantined) — skipping hardware quiesce");
+        RDNA4LOG("s5: MMIO inaccessible (D3hot/MSE=0/link-loss/quarantined) — skipping hardware quiesce");
+    }
+
+    // 6b. On warm restart with GPU HUNG latched, issue a bounded Mode-1 reset via MP1
+    //     DebugSMC::Mode1Reset so wedged GC/MES/MMHUB/DCN/PSP state never survives into
+    //     EFI GOP and next-boot macOS initialization (empty Apple progress bar stall).
+    if (s5Plan.issueMode1Reset) {
+        if (amdgpu::pci_mmio_accessible(pciDevice)) {
+            (void)amdgpu::s3_snapshot_pci(pciDevice, bar0Size, &s3PciSnap);
+        }
+        if (pmLock) IOLockLock(pmLock);
+        RDNA4LOG("s5: GPU HUNG latched on warm restart — issuing bounded Mode-1 reset");
+        const kern_return_t m1Kr = amdgpu::smu_mode1_reset(devCtx);
+        rdna4_sdmadcc_reset();
+        if (m1Kr == kIOReturnSuccess) {
+            if (s5Plan.restorePciAfterMode1) {
+                garnets3::WakeVerifyResult postM1Res = garnets3::WakeVerifyResult::Ok;
+                if (!amdgpu::s3_restore_and_verify_pci(pciDevice, s3PciSnap, &postM1Res)) {
+                    RDNA4LOG("s5: post-Mode1 PCI/ReBAR restore warn (%s)",
+                             garnets3::wake_verify_name(postM1Res));
+                }
+            }
+            if (s5Plan.waitEarlyReadyAfterMode1 && mmioBase != nullptr) {
+                uint32_t memOff = rdna4::regs::kRccConfigMemsize * 4u;
+                uint32_t discMemOff = 0u;
+                if (disc.isValid() &&
+                    disc.regByteOffset(IpDiscovery::HwNbif, 0u, 0u,
+                                       rdna4::regs::kRccConfigMemsize, discMemOff)) {
+                    memOff = discMemOff;
+                }
+                amdgpu::ColdPostKernelHw cpHw {};
+                cpHw.rmmio          = mmioBase;
+                cpHw.rmmioSize      = bar5Size;
+                cpHw.mmLock         = gMmIndexWindowLock;
+                cpHw.pci            = pciDevice;
+                cpHw.memsizeByteOff = memOff;
+                const auto ready = amdgpu::cold_post_wait_early_ready(
+                    cpHw, s5Plan.earlyReadyTimeoutMs, /*pollIntervalMs=*/20u);
+                RDNA4LOG("s5: post-Mode1 early-ready=%u waited=%u ms",
+                         ready.ready ? 1u : 0u, ready.waitedMs);
+            }
+        } else {
+            RDNA4LOG("s5: Mode-1 reset failed (0x%x) — continuing to PCIe quiesce",
+                     (unsigned)m1Kr);
+        }
+        if (pmLock) IOLockUnlock(pmLock);
+    } else if (gpuHung && !powerOff && !hungResetOptIn) {
+        RDNA4LOG("s5: garnet-s5-hung-reset=0 — skipping Mode-1 reset on HUNG warm restart");
     }
 
     // 7. Quiesce PCIe Func 0: BME=0, INTX_DIS=1, PMCSR.PME_En=0, RW1C PMCSR.PME_Status=1,
     //    D3hot on power-off or keep D0 on warm restart.
-    (void)amdgpu::pci_s5_quiesce_device(pciDevice, powerOff);
+    (void)amdgpu::pci_s5_quiesce_device(pciDevice, s5Plan.pciEnterD3hot);
 
     IOService::systemWillShutdown(specifier);
 }

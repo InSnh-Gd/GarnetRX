@@ -563,6 +563,10 @@ kern_return_t smu_mode1_reset(const DeviceContext &dev) {
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
     smu_invalidate_metrics_cache(dev);
+    if (pcie_link_lost(dev)) {
+        SMU_LOG("mode1_reset: PCIe link lost — aborting reset write");
+        return kIOReturnNotAttached;
+    }
     if (!dev.ip.isResolved(IPBlock::MP1, 1)) {
         SMU_LOG("mode1_reset: MP1 BASE_IDX 1 unresolved");
         return kIOReturnNotReady;

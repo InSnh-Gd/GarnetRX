@@ -2081,6 +2081,12 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
         IOSleep(1);
     }
 
+    if (n1c_hung()) {
+        (void)gPmBarrier.abort_drain();
+        n1c_pm_wake_waiters();
+        return kIOReturnAborted;
+    }
+
     // Drain GFX, KCQ, and VCN queues while barrier prevents new user submits.
     const uint64_t gfxTarget = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
     if (gfxTarget > gfx_seq_read()) {

@@ -326,7 +326,8 @@ kern_return_t cp_submit_write_data_test(DeviceContext &dev, GMCContext &gmc,
 kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t timeout_us,
                            bool callerHoldsGfxOff = false);
 
-kern_return_t cp_enable(const DeviceContext &dev, bool enable, bool mesActive = false);
+kern_return_t cp_enable(const DeviceContext &dev, bool enable, bool mesActive = false,
+                        bool waitIdle = true);
 kern_return_t cp_compute_enable(const DeviceContext &dev, bool enable);
 kern_return_t cp_set_doorbell_range(const DeviceContext &dev, const CPContext &cp,
                                     uint32_t mec_first_doorbell, uint32_t mec_last_doorbell);
