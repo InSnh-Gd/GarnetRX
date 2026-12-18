@@ -997,7 +997,7 @@ kern_return_t sdma_ext_queue_quiesce(const DeviceContext &dev, uint32_t instance
                                      uint32_t queue_idx, uint64_t timeout_us,
                                      bool callerHoldsGfxOff) {
     if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
-    if (instance >= kSDMAInstanceCount || queue_idx == 0u || queue_idx > 2u) {
+    if (instance >= sdma_active_instance_count(dev) || queue_idx == 0u || queue_idx > 2u) {
         return kIOReturnBadArgument;
     }
 

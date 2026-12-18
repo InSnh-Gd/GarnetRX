@@ -2933,6 +2933,10 @@ static void gm_fill_pm4_buf_tex_desc(gm_pm4_blit_tex_dir_t dir,
     gm_blit_ds_scratch_ctx_t dsScratch = { .cb = _cb, .dev = _dev };
     const bool isDS = ([dt rdna4IsDS] || dt->_pf == MTLPixelFormatX32_Stencil8 ||
                        (copyAspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u);
+    RDNA4Texture *drootDcc = dt;
+    while (drootDcc && drootDcc->_parentTex) drootDcc = drootDcc->_parentTex;
+    const bool dstHasDcc = (!drootDcc || !gm_tex_is_buf_linear(drootDcc) ||
+                            drootDcc->_ioAccelSharedVram || drootDcc->_vsOwned || drootDcc->_disp);
     const gm_sdma_buf_tex_req_t btReq = {
         .dir              = GM_SDMA_DIR_BUF_TO_TEX,
         .buf              = [sb vkBuffer],
@@ -2957,6 +2961,7 @@ static void gm_fill_pm4_buf_tex_desc(gm_pm4_blit_tex_dir_t dir,
         .sample_count     = (uint32_t)(dt->_samples ?: 1u),
         .is_3d            = (dt->_tt == MTLTextureType3D) ? true : false,
         .is_depth_stencil = isDS,
+        .img_has_dcc      = dstHasDcc,
         .dst_read_only    = dt->_hostReadOnly ? true : false,
         .host_only        = (sb->_mem.hostImported && !sb->_mem.devLocal) ? true : false,
         .scratch_alloc    = gm_blit_ds_scratch_alloc,
@@ -3064,6 +3069,10 @@ static void gm_fill_pm4_buf_tex_desc(gm_pm4_blit_tex_dir_t dir,
     gm_blit_ds_scratch_ctx_t dsScratch = { .cb = _cb, .dev = _dev };
     const bool isDS = ([st rdna4IsDS] || st->_pf == MTLPixelFormatX32_Stencil8 ||
                        (copyAspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u);
+    RDNA4Texture *srootDcc = st;
+    while (srootDcc && srootDcc->_parentTex) srootDcc = srootDcc->_parentTex;
+    const bool srcHasDcc = (!srootDcc || !gm_tex_is_buf_linear(srootDcc) ||
+                            srootDcc->_ioAccelSharedVram || srootDcc->_vsOwned || srootDcc->_disp);
     const gm_sdma_buf_tex_req_t btReq = {
         .dir              = GM_SDMA_DIR_TEX_TO_BUF,
         .buf              = [db vkBuffer],
@@ -3088,6 +3097,7 @@ static void gm_fill_pm4_buf_tex_desc(gm_pm4_blit_tex_dir_t dir,
         .sample_count     = (uint32_t)(st->_samples ?: 1u),
         .is_3d            = (st->_tt == MTLTextureType3D) ? true : false,
         .is_depth_stencil = isDS,
+        .img_has_dcc      = srcHasDcc,
         .dst_read_only    = db->_hostReadOnly ? true : false,
         .host_only        = (db->_mem.hostImported && !db->_mem.devLocal) ? true : false,
         .scratch_alloc    = gm_blit_ds_scratch_alloc,

@@ -290,6 +290,28 @@ VkResult gm_sdma_blit_submit_transfer(gm_vk_device_t *vkd,
 
 /* ---- Async Buffer <-> Texture Transfer Routing & Timeline Handoff ---- */
 
+bool gm_sdma_vk_fmt_is_depth_stencil(VkFormat fmt) {
+    switch (fmt) {
+    case VK_FORMAT_D16_UNORM:
+    case VK_FORMAT_X8_D24_UNORM_PACK32:
+    case VK_FORMAT_D32_SFLOAT:
+    case VK_FORMAT_S8_UINT:
+    case VK_FORMAT_D16_UNORM_S8_UINT:
+    case VK_FORMAT_D24_UNORM_S8_UINT:
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline bool gm_sdma_req_is_depth_stencil(const gm_sdma_buf_tex_req_t *req) {
+    if (!req) return false;
+    return req->is_depth_stencil ||
+           ((req->aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u) ||
+           gm_sdma_vk_fmt_is_depth_stencil(req->img_vk_fmt);
+}
+
 static inline uint32_t gm_sdma_buf_tex_effective_bpp(const gm_sdma_buf_tex_req_t *req) {
     if (!req || req->bpp == 0u) return 0u;
     const VkImageAspectFlags aspect = req->aspect_mask ? req->aspect_mask : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -311,12 +333,14 @@ static void gm_sdma_fill_buf_img_region(const gm_sdma_buf_tex_req_t *req,
     const uint32_t bd = req->block_dim ? req->block_dim : 1u;
     const uint32_t eff_bpp = gm_sdma_buf_tex_effective_bpp(req);
     const uint32_t bpp = eff_bpp ? eff_bpp : 4u;
+    const uint64_t row_blocks = ((uint64_t)(req->width ? req->width : 1u) + (uint64_t)(bd - 1u)) / (uint64_t)bd;
+    const uint64_t eff_row_bytes = req->bytes_per_row ? req->bytes_per_row : (row_blocks * (uint64_t)bpp);
     const bool multi_depth = req->is_3d && d > 1u;
     *out = (VkBufferImageCopy){
         .bufferOffset = (VkDeviceSize)buf_off,
         .bufferRowLength = req->bytes_per_row ? (uint32_t)((req->bytes_per_row / bpp) * bd) : 0u,
-        .bufferImageHeight = (multi_depth && req->bytes_per_row && req->bytes_per_image)
-                                 ? (uint32_t)((req->bytes_per_image / req->bytes_per_row) * bd)
+        .bufferImageHeight = (multi_depth && eff_row_bytes && req->bytes_per_image)
+                                 ? (uint32_t)((req->bytes_per_image / eff_row_bytes) * bd)
                                  : 0u,
         .imageSubresource = {
             .aspectMask = req->aspect_mask ? req->aspect_mask : VK_IMAGE_ASPECT_COLOR_BIT,
@@ -348,10 +372,19 @@ gm_sdma_buf_tex_plan_t gm_sdma_blit_plan_buf_tex(const gm_sdma_blit_caps_t *caps
     }
     const uint32_t eff_bpp = gm_sdma_buf_tex_effective_bpp(req);
     if (req->buf == VK_NULL_HANDLE || req->img == VK_NULL_HANDLE ||
-        req->width == 0u || req->height == 0u || req->depth == 0u || eff_bpp == 0u) {
+        req->width == 0u || req->height == 0u || req->depth == 0u || eff_bpp == 0u ||
+        (req->depth > 1u && !req->is_3d)) {
         plan.route = GM_SDMA_ROUTE_REJECT;
         plan.reason = GM_SDMA_REASON_INVALID_ARGS;
         plan.err_code = -EINVAL;
+        return plan;
+    }
+
+    if ((int64_t)req->origin_y > (int64_t)INT32_MAX - (int64_t)req->height ||
+        (int64_t)req->origin_z > (int64_t)INT32_MAX - (int64_t)req->depth) {
+        plan.route = GM_SDMA_ROUTE_REJECT;
+        plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
+        plan.err_code = -ERANGE;
         return plan;
     }
 
@@ -367,6 +400,16 @@ gm_sdma_buf_tex_plan_t gm_sdma_blit_plan_buf_tex(const gm_sdma_blit_caps_t *caps
     }
     const uint64_t min_row_bytes = row_blocks * (uint64_t)eff_bpp;
     const uint64_t row_bytes = req->bytes_per_row ? req->bytes_per_row : min_row_bytes;
+    if (req->bytes_per_row != 0ull) {
+        const uint64_t row_texels = req->bytes_per_row / (uint64_t)eff_bpp;
+        if ((req->bytes_per_row % (uint64_t)eff_bpp) != 0ull ||
+            row_texels > (uint64_t)UINT32_MAX / (uint64_t)bd) {
+            plan.route = GM_SDMA_ROUTE_REJECT;
+            plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
+            plan.err_code = -ERANGE;
+            return plan;
+        }
+    }
     const uint64_t prior_rows = col_blocks - 1ull;
     if (row_bytes < min_row_bytes ||
         (prior_rows > 0ull && prior_rows > (UINT64_MAX - min_row_bytes) / row_bytes)) {
@@ -380,6 +423,14 @@ gm_sdma_buf_tex_plan_t gm_sdma_blit_plan_buf_tex(const gm_sdma_blit_caps_t *caps
     uint64_t slice_bytes = tight_slice_bytes;
     if (req->depth > 1u) {
         if (req->bytes_per_image > 0ull) {
+            const uint64_t img_rows = req->bytes_per_image / row_bytes;
+            if ((req->bytes_per_image % row_bytes) != 0ull ||
+                img_rows > (uint64_t)UINT32_MAX / (uint64_t)bd) {
+                plan.route = GM_SDMA_ROUTE_REJECT;
+                plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
+                plan.err_code = -ERANGE;
+                return plan;
+            }
             slice_bytes = req->bytes_per_image;
         } else {
             if (col_blocks > UINT64_MAX / row_bytes) {
@@ -416,8 +467,7 @@ gm_sdma_buf_tex_plan_t gm_sdma_blit_plan_buf_tex(const gm_sdma_blit_caps_t *caps
     }
 
     const uint64_t total_bytes = min_required_bytes;
-    const bool is_ds = req->is_depth_stencil ||
-        ((req->aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u);
+    const bool is_ds = gm_sdma_req_is_depth_stencil(req);
 
     plan.total_bytes = total_bytes;
     plan.row_stride_bytes = row_bytes;
@@ -431,11 +481,15 @@ gm_sdma_buf_tex_plan_t gm_sdma_blit_plan_buf_tex(const gm_sdma_blit_caps_t *caps
     if (req->host_only) {
         plan.route = GM_SDMA_ROUTE_INLINE_FALLBACK;
         plan.reason = GM_SDMA_REASON_HOST_ONLY;
+        plan.needs_timeline_handoff = false;
         return plan;
     }
+    /* Iron rule: DCC-compressed and depth/stencil surfaces NEVER route through SDMA/CP DMA copy;
+     * fail closed back to the inline Vulkan/DB copy path on the main CB. */
     if (is_ds || req->sample_count > 1u) {
         plan.route = GM_SDMA_ROUTE_INLINE_FALLBACK;
         plan.reason = GM_SDMA_REASON_UNSUPPORTED_IMG;
+        plan.needs_timeline_handoff = false;
         return plan;
     }
     if ((req->buf_off & (GM_SDMA_BLIT_ALIGN_BYTES - 1ull)) != 0ull ||
@@ -640,7 +694,12 @@ bool gm_sdma_blit_record_buf_tex(gm_vk_device_t *vkd,
         return true;
     }
 
-    /* GM_SDMA_ROUTE_ASYNC_SDMA: emit segmented 2D row-bands or 3D slices. */
+    /* GM_SDMA_ROUTE_ASYNC_SDMA: defense-in-depth iron-rule guard against DCC depth/stencil DMA. */
+    if (gm_sdma_req_is_depth_stencil(req)) {
+        if (stats_out) stats_out->rejected_copies++;
+        return false;
+    }
+    /* Emit segmented 2D row-bands or 3D slices. */
     const uint32_t bd = req->block_dim ? req->block_dim : 1u;
     VkBufferImageCopy batch[GM_SDMA_BLIT_REGION_BATCH];
     uint32_t batch_n = 0u;
