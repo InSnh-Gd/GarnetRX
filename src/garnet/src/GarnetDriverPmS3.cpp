@@ -440,8 +440,8 @@ void GarnetDriver::systemWillShutdown(IOOptionBits specifier) {
                 cpHw.memsizeByteOff = memOff;
                 const auto ready = amdgpu::cold_post_wait_early_ready(
                     cpHw, s5Plan.earlyReadyTimeoutMs, /*pollIntervalMs=*/20u);
-                RDNA4LOG("s5: post-Mode1 early-ready=%u waited=%u ms",
-                         ready.ready ? 1u : 0u, ready.waitedMs);
+                RDNA4LOG("s5: post-Mode1 early-ready=%u elapsed=%u ms",
+                         ready.ready ? 1u : 0u, ready.elapsedMs);
             }
         } else {
             RDNA4LOG("s5: Mode-1 reset failed (0x%x) — continuing to PCIe quiesce",
