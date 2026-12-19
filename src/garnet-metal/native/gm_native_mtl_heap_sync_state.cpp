@@ -6,6 +6,7 @@
  * monotonic timeline event / fence state machines, and MSAA resolve validation.
  */
 #include "gm_native_mtl_heap_sync_state.h"
+#include "gm_native_sparse_prt.h"
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +17,7 @@ namespace {
 
 inline constexpr uint64_t kHeapPageAlignBytes = 4096ull;
 inline constexpr uint64_t kMinHeapBufAlignBytes = 256ull;
+inline constexpr uint64_t kSparseHeapAlignBytes = gm::native::kSparsePageSize64KiB;
 
 inline bool is_pow2_u64(uint64_t v) {
     return v != 0ull && (v & (v - 1ull)) == 0ull;
@@ -60,10 +62,6 @@ MtlStatus validate_heap_desc(const HeapDescInput &in,
         out_error = "MTLHeapDescriptor.size must be > 0";
         return MtlStatus::InvalidArgument;
     }
-    if (in.type == static_cast<uint64_t>(MtlHeapType::Sparse)) {
-        out_error = "UNSUPPORTED: MTLHeapTypeSparse is not implemented on M5 heap path";
-        return MtlStatus::Unsupported;
-    }
     if (in.type > static_cast<uint64_t>(MtlHeapType::Sparse)) {
         out_error = "invalid MTLHeapType";
         return MtlStatus::InvalidArgument;
@@ -77,6 +75,26 @@ MtlStatus validate_heap_desc(const HeapDescInput &in,
         out_error = "UNSUPPORTED: MTLStorageModeMemoryless is invalid for MTLHeap";
         return MtlStatus::Unsupported;
     }
+    const auto ht = static_cast<MtlHeapType>(in.type);
+    uint32_t sparse_page_bytes = 0u;
+    uint64_t page_align = kHeapPageAlignBytes;
+    if (ht == MtlHeapType::Sparse) {
+        if (sm != MtlStorageMode::Private) {
+            out_error = "MTLHeapTypeSparse requires MTLStorageModePrivate";
+            return MtlStatus::InvalidArgument;
+        }
+        if (in.sparse_page_size == 0ull ||
+            in.sparse_page_size == static_cast<uint64_t>(gm::native::SparsePageSize::Size64KiB)) {
+            sparse_page_bytes = gm::native::kSparsePageSize64KiB;
+        } else if (in.sparse_page_size == static_cast<uint64_t>(gm::native::SparsePageSize::Size16KiB)) {
+            sparse_page_bytes = gm::native::kSparsePageSize16KiB;
+        } else {
+            out_error = "UNSUPPORTED: MTLSparsePageSize must be default, 16 KiB, or 64 KiB";
+            return MtlStatus::Unsupported;
+        }
+        /* Match GFX12 SW_64KB_2D backing BO alignment even when virtual tiles are 16 KiB. */
+        page_align = kSparseHeapAlignBytes;
+    }
     if (in.cpu_cache_mode > static_cast<uint64_t>(MtlCpuCacheMode::WriteCombined)) {
         out_error = "invalid MTLHeapDescriptor cpuCacheMode";
         return MtlStatus::InvalidArgument;
@@ -87,7 +105,7 @@ MtlStatus validate_heap_desc(const HeapDescInput &in,
     }
 
     uint64_t aligned = 0ull;
-    if (!align_up_u64_ok(in.size, kHeapPageAlignBytes, aligned)) {
+    if (!align_up_u64_ok(in.size, page_align, aligned)) {
         out_error = "MTLHeapDescriptor.size overflows page alignment";
         return MtlStatus::OutOfBounds;
     }
@@ -101,7 +119,8 @@ MtlStatus validate_heap_desc(const HeapDescInput &in,
     out.storage_mode = sm;
     out.cpu_cache_mode = static_cast<MtlCpuCacheMode>(in.cpu_cache_mode);
     out.hazard_tracking_mode = in.hazard_tracking_mode;
-    out.type = static_cast<MtlHeapType>(in.type);
+    out.type = ht;
+    out.sparse_page_size_bytes = sparse_page_bytes;
     return MtlStatus::Ok;
 }
 
@@ -138,9 +157,20 @@ MtlStatus MtlHeapAllocator::init(uint64_t capacity,
         out_error = "heap storage mode cannot be Memoryless";
         return MtlStatus::Unsupported;
     }
-    if (type != MtlHeapType::Automatic && type != MtlHeapType::Placement) {
+    if (type != MtlHeapType::Automatic && type != MtlHeapType::Placement &&
+        type != MtlHeapType::Sparse) {
         out_error = "unsupported heap type for MtlHeapAllocator";
         return MtlStatus::Unsupported;
+    }
+    if (type == MtlHeapType::Sparse) {
+        if (storage_mode != MtlStorageMode::Private) {
+            out_error = "sparse heap allocator requires MTLStorageModePrivate";
+            return MtlStatus::InvalidArgument;
+        }
+        if ((capacity & (kSparseHeapAlignBytes - 1ull)) != 0ull) {
+            out_error = "sparse heap capacity must be 64 KiB aligned";
+            return MtlStatus::InvalidArgument;
+        }
     }
     if (base_gpu_va != 0ull) {
         uint64_t end_va = 0ull;
@@ -365,7 +395,7 @@ MtlStatus MtlHeapAllocator::alloc_automatic(uint64_t size,
         return MtlStatus::InvalidState;
     }
     if (type_ != MtlHeapType::Automatic) {
-        out_error = "automatic allocation is invalid on MTLHeapTypePlacement";
+        out_error = "automatic allocation is only valid on MTLHeapTypeAutomatic";
         return MtlStatus::InvalidArgument;
     }
     if (size == 0ull) {
@@ -429,6 +459,10 @@ MtlStatus MtlHeapAllocator::alloc_placement(uint64_t offset,
     if (!initialized_) {
         out_error = "heap allocator is not initialized";
         return MtlStatus::InvalidState;
+    }
+    if (type_ == MtlHeapType::Sparse) {
+        out_error = "placement allocation is invalid on MTLHeapTypeSparse; use sparse tile mapping";
+        return MtlStatus::InvalidArgument;
     }
     if (size == 0ull) {
         out_error = "heap placement allocation size must be > 0";

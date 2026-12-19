@@ -9,6 +9,8 @@
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_heap.h"
 
+#include "gm_native_hybrid_blit.h"
+
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -970,6 +972,86 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
 
 namespace gm::native::mtl {
 
+namespace {
+
+static gm::native::hybrid::TexSurfaceDesc make_tex_surface_desc(
+    GarnetNativeTexture *tex, uint32_t mipLevel, uint32_t slice) {
+    const auto &td = [tex gmValidatedDesc];
+    const auto &sl = [tex gmSurfaceLayout];
+    const bool isLinear = [tex gmIsLinear] && (!sl.valid || sl.is_linear);
+    gm::native::hybrid::TexSurfaceDesc s{};
+    s.gpu_va = [tex gmBaseGpuVA];
+    s.width = td.width;
+    s.height = td.height;
+    s.depth = td.depth;
+    s.array_layers = td.effective_slices;
+    s.mip_level = mipLevel;
+    s.array_slice = slice;
+    s.sample_count = td.sample_count;
+    s.mtl_pixel_format = td.pixel_format;
+    s.bpp = td.bpe;
+    s.block_dim = td.blk_w ? td.blk_w : 1u;
+    s.swizzle_mode = sl.valid
+        ? sl.swizzle_mode
+        : (isLinear ? gm::native::kAddr3Linear : GM_NATIVE_SDMA7_SW_64KB_2D);
+    s.is_linear = isLinear;
+    s.is_private = (td.storage_mode == MtlStorageMode::Private);
+    s.has_dcc = sl.valid && sl.gfx12_dcc_enabled;
+    s.is_depth = td.is_depth;
+    s.is_stencil = td.is_stencil;
+    s.is_read_only = false;
+    return s;
+}
+
+static gm_native_blit_buf_tex_req_t make_buf_tex_req(
+    gm_native_blit_tex_dir_t dir,
+    GarnetNativeBuffer *buf,
+    uint64_t bufOffset,
+    uint64_t bytesPerRow,
+    uint64_t bytesPerImage,
+    GarnetNativeTexture *tex,
+    uint32_t slice,
+    uint32_t level,
+    MTLOrigin origin,
+    MTLSize size) {
+    const auto &td = [tex gmValidatedDesc];
+    const auto &sl = [tex gmSurfaceLayout];
+    const bool isLinear = [tex gmIsLinear] && (!sl.valid || sl.is_linear);
+    gm_native_blit_buf_tex_req_t rq{};
+    rq.dir = dir;
+    rq.buf_bo_id = [buf gmBaseGpuVA];
+    rq.buf_gpu_va = [buf gmBaseGpuVA];
+    rq.buf_offset = bufOffset;
+    rq.buf_len = static_cast<uint64_t>(buf.length);
+    rq.bytes_per_row = bytesPerRow;
+    rq.bytes_per_image = bytesPerImage;
+    rq.tex_bo_id = [tex gmBaseGpuVA];
+    rq.tex_gpu_va = [tex gmBaseGpuVA];
+    rq.tex_width = td.width;
+    rq.tex_height = td.height;
+    rq.tex_depth = td.depth;
+    rq.tex_array_layers = td.effective_slices;
+    rq.mip_level = level;
+    rq.array_slice = slice;
+    rq.origin_x = static_cast<uint32_t>(origin.x);
+    rq.origin_y = static_cast<uint32_t>(origin.y);
+    rq.origin_z = static_cast<uint32_t>(origin.z);
+    rq.width = static_cast<uint32_t>(size.width);
+    rq.height = static_cast<uint32_t>(size.height);
+    rq.depth = static_cast<uint32_t>(size.depth);
+    rq.bpp = td.bpe;
+    rq.block_dim = td.blk_w ? td.blk_w : 1u;
+    rq.tex_is_linear = isLinear;
+    rq.tex_has_dcc = sl.valid && sl.gfx12_dcc_enabled;
+    rq.tex_swizzle_mode = sl.valid
+        ? sl.swizzle_mode
+        : (isLinear ? gm::native::kAddr3Linear : GM_NATIVE_SDMA7_SW_64KB_2D);
+    rq.dst_read_only = false;
+    return rq;
+}
+
+} // namespace
+
 void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
                             id sourceBuffer, NSUInteger sourceOffset,
                             NSUInteger sourceBytesPerRow, NSUInteger sourceBytesPerImage,
@@ -1001,11 +1083,35 @@ void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
 
     auto core = [cmdBuf gmCore];
     [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-        if (![dst gmIsLinear]) {
-            return make_native_objc_error(
-                1, @"UNSUPPORTED: copyFromBuffer:toTexture: for Private tiled textures requires compute/SDMA tiled blit");
-        }
         const auto &td = [dst gmValidatedDesc];
+        const auto req = make_buf_tex_req(
+            GM_NATIVE_BLIT_BUF_TO_TEX, src, sourceOffset,
+            sourceBytesPerRow, sourceBytesPerImage, dst,
+            static_cast<uint32_t>(destinationSlice),
+            static_cast<uint32_t>(destinationLevel),
+            destinationOrigin, sourceSize);
+        /* Fail-closed SDMA engine count until radeon_info exposes IPBlock::SDMA1 discovery. */
+        const auto plan = gm::native::hybrid::plan_buf_tex_blit_route(
+            req, td.is_depth, td.is_stencil, 1u);
+        if (plan.route == gm::native::hybrid::BufTexBlitRouteKind::Invalid) {
+            return make_native_objc_error(
+                5, [NSString stringWithFormat:@"copyFromBuffer:toTexture: invalid plan (status=%d): %s",
+                                              static_cast<int>(plan.status), plan.detail]);
+        }
+        if (plan.route != gm::native::hybrid::BufTexBlitRouteKind::SdmaLinearCopy) {
+            /* shortcut: NativeComputeRunner lacks run_sdma_tiled_sub_window and tiled buf_to_tex /
+             * DB fullscreen depth draw-copy dispatch APIs; fail closed with the exact planned route. */
+            return make_native_objc_error(
+                1, [NSString stringWithFormat:
+                    @"UNSUPPORTED: copyFromBuffer:toTexture: planned route=%s (forbids_cp_dma=%d, sdma_pkt_dw=%u, wg=%ux%ux%u): %s",
+                    gm::native::hybrid::buf_tex_blit_route_name(plan.route),
+                    plan.forbids_cp_dma ? 1 : 0,
+                    plan.sdma_pkt_dwords,
+                    plan.buf_tex_plan.dispatch_groups[0],
+                    plan.buf_tex_plan.dispatch_groups[1],
+                    plan.buf_tex_plan.dispatch_groups[2],
+                    plan.detail]);
+        }
         const auto &tl = [dst gmLinearLayout];
         if (destinationLevel >= tl.mips.size()) {
             return make_native_objc_error(5, @"destination mip level out of bounds");
@@ -1072,11 +1178,34 @@ void record_blit_tex_to_buf(GarnetNativeCommandBuffer *cmdBuf,
 
     auto core = [cmdBuf gmCore];
     [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-        if (![src gmIsLinear]) {
-            return make_native_objc_error(
-                1, @"UNSUPPORTED: copyFromTexture:toBuffer: for Private tiled textures requires compute/SDMA detile blit");
-        }
         const auto &td = [src gmValidatedDesc];
+        const auto req = make_buf_tex_req(
+            GM_NATIVE_BLIT_TEX_TO_BUF, dst, destinationOffset,
+            destinationBytesPerRow, destinationBytesPerImage, src,
+            static_cast<uint32_t>(sourceSlice),
+            static_cast<uint32_t>(sourceLevel),
+            sourceOrigin, sourceSize);
+        const auto plan = gm::native::hybrid::plan_buf_tex_blit_route(
+            req, td.is_depth, td.is_stencil, 1u);
+        if (plan.route == gm::native::hybrid::BufTexBlitRouteKind::Invalid) {
+            return make_native_objc_error(
+                5, [NSString stringWithFormat:@"copyFromTexture:toBuffer: invalid plan (status=%d): %s",
+                                              static_cast<int>(plan.status), plan.detail]);
+        }
+        if (plan.route != gm::native::hybrid::BufTexBlitRouteKind::SdmaLinearCopy) {
+            /* shortcut: NativeComputeRunner lacks run_sdma_tiled_sub_window detile and tiled
+             * tex_to_buf / DB depth readback APIs; fail closed with the exact planned route. */
+            return make_native_objc_error(
+                1, [NSString stringWithFormat:
+                    @"UNSUPPORTED: copyFromTexture:toBuffer: planned route=%s (forbids_cp_dma=%d, sdma_pkt_dw=%u, wg=%ux%ux%u): %s",
+                    gm::native::hybrid::buf_tex_blit_route_name(plan.route),
+                    plan.forbids_cp_dma ? 1 : 0,
+                    plan.sdma_pkt_dwords,
+                    plan.buf_tex_plan.dispatch_groups[0],
+                    plan.buf_tex_plan.dispatch_groups[1],
+                    plan.buf_tex_plan.dispatch_groups[2],
+                    plan.detail]);
+        }
         const auto &tl = [src gmLinearLayout];
         if (sourceLevel >= tl.mips.size()) {
             return make_native_objc_error(5, @"source mip level out of bounds");
@@ -1137,9 +1266,42 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
 
     auto core = [cmdBuf gmCore];
     [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-        if (![src gmIsLinear] || ![dst gmIsLinear]) {
+        gm::native::hybrid::TexCopyRouteRequest req{};
+        req.src = make_tex_surface_desc(
+            src, static_cast<uint32_t>(sourceLevel), static_cast<uint32_t>(sourceSlice));
+        req.dst = make_tex_surface_desc(
+            dst, static_cast<uint32_t>(destinationLevel), static_cast<uint32_t>(destinationSlice));
+        req.src_origin_x = static_cast<uint32_t>(sourceOrigin.x);
+        req.src_origin_y = static_cast<uint32_t>(sourceOrigin.y);
+        req.src_origin_z = static_cast<uint32_t>(sourceOrigin.z);
+        req.dst_origin_x = static_cast<uint32_t>(destinationOrigin.x);
+        req.dst_origin_y = static_cast<uint32_t>(destinationOrigin.y);
+        req.dst_origin_z = static_cast<uint32_t>(destinationOrigin.z);
+        req.width = static_cast<uint32_t>(sourceSize.width);
+        req.height = static_cast<uint32_t>(sourceSize.height);
+        req.depth = static_cast<uint32_t>(sourceSize.depth);
+        req.slice_count = 1u;
+        req.sdma_active_instance_count = 1u;
+        const auto plan = gm::native::hybrid::plan_tex_copy_route(req);
+        if (plan.route == gm::native::hybrid::BlitRouteKind::Invalid) {
             return make_native_objc_error(
-                1, @"UNSUPPORTED: copyFromTexture:toTexture: for Private tiled textures requires SDMA T2T/compute blit");
+                5, [NSString stringWithFormat:@"copyFromTexture:toTexture: invalid plan (status=%d)",
+                                              static_cast<int>(plan.status)]);
+        }
+        if (plan.route != gm::native::hybrid::BlitRouteKind::SdmaLinearCopy &&
+            plan.route != gm::native::hybrid::BlitRouteKind::CpDmaLinearCopy) {
+            /* shortcut: NativeComputeRunner lacks raw-view tiled 2D compute, SDMA T2T sub-window,
+             * and DB fullscreen depth draw-copy APIs; fail closed with the exact planned route. */
+            return make_native_objc_error(
+                1, [NSString stringWithFormat:
+                    @"UNSUPPORTED: copyFromTexture:toTexture: planned route=%s (reason=%u, raw_view_fmt=%u, forbids_cp_dma=%d, wg=%ux%ux%u)",
+                    gm::native::hybrid::blit_route_name(plan.route),
+                    static_cast<unsigned>(plan.reason),
+                    plan.raw_view_mtl_format,
+                    plan.forbids_cp_dma ? 1 : 0,
+                    plan.dispatch_groups[0],
+                    plan.dispatch_groups[1],
+                    plan.dispatch_groups[2]]);
         }
         const auto &sd = [src gmValidatedDesc];
         const auto &sl = [src gmLinearLayout];

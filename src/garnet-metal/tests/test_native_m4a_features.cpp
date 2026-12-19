@@ -752,6 +752,19 @@ void test_sparse_prt_page_table_ops_and_atomicity() {
     EXPECT(cib.host_barriers_emitted == 1u && haz.device_barriers == 2u,
            "compute host barrier + hazard tracker updated");
 
+    /* Shadow-copy batch planning leaves live page-table state untouched until VM ioctl commits. */
+    const uint64_t live_mapped = mgr.mapped_tile_count();
+    const uint32_t live_pages = mgr.heap_allocated_pages();
+    NativeSparsePageTableManager shadow = mgr;
+    SparseBatchPlanResult r_shadow = shadow.plan_and_apply_batch(&atomic_batch[0], 1u);
+    EXPECT(r_shadow.valid && !r_shadow.va_ops.empty() && r_shadow.hazard_flags.vm_invalidation_required,
+           "shadow batch plan emits VA ops and VM invalidate flags");
+    EXPECT(shadow.mapped_tile_count() == live_mapped + 4u &&
+           shadow.heap_allocated_pages() == live_pages + 4u,
+           "shadow copy reflects planned mapping");
+    EXPECT(mgr.mapped_tile_count() == live_mapped && mgr.heap_allocated_pages() == live_pages,
+           "live page table remains unchanged when deferred VM ioctl is not committed");
+
     ++g_pass;
 }
 

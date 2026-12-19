@@ -41,9 +41,16 @@ public:
     /* Fail-closed clamp: <= 1 -> 1 (SDMA0 only), >= 2 -> 2 (SDMA0 + SDMA1). */
     static uint32_t sanitize_active_instance_count(uint32_t reported_count);
 
-    /* Construct directly from GC version (Navi 44 = 1, Navi 48 = 2, unknown = 1). */
+    /*
+     * Construct from reported `sdma_active_instance_count` when non-zero (matches
+     * sdma_v7_0.cpp::sdma_active_instance_count, where IP-discovered SDMA1 reports
+     * 2 active engines even on GC 12.0.0 / Navi 44). Falls back to
+     * gm_native_sdma_instance_count_for_gc(gc_version) only when no discovered
+     * count is supplied (0).
+     */
     static SdmaEngineRouter for_gc_version(uint32_t gc_version,
-                                           const char *dual_env_override = nullptr);
+                                           const char *dual_env_override = nullptr,
+                                           uint32_t reported_sdma_count = 0u);
 
     void reset();
     uint32_t select_engine(uint64_t estimated_bytes = 0ull);
@@ -286,10 +293,40 @@ struct PitchedBufCopyRoutePlan {
 
 PitchedBufCopyRoutePlan plan_pitched_buf_copy_route(const PitchedBufCopyRouteRequest &req);
 
+/* ---- 5. Buffer <-> Texture Blit Route Planner (Linear SDMA / Tiled SDMA7 / DCC Depth) ---- */
+enum class BufTexBlitRouteKind : uint8_t {
+    Invalid                   = 0u,
+    SdmaLinearCopy            = 1u,
+    SdmaTiledSubWindow        = 2u,
+    ComputeBufTex             = 3u,
+    DbFullscreenDepthDrawCopy = 4u, /* Mandatory for ANY depth/stencil surface */
+};
+
+struct BufTexBlitRoutePlan {
+    BufTexBlitRouteKind           route           = BufTexBlitRouteKind::Invalid;
+    gm_native_blit_status_t       status          = GM_NATIVE_BLIT_ERR_INVALID_ARG;
+    gm_native_blit_buf_tex_plan_t buf_tex_plan    = {};
+    bool                          sdma_pkt_valid  = false;
+    uint32_t                      sdma_pkt_dwords = 0u;
+    uint32_t                      sdma_pkt[GM_NATIVE_SDMA7_TILED_SW_DCC_DWORDS] = {};
+    uint32_t                      sdma_engine     = 0u;
+    bool                          forbids_cp_dma  = true; /* Fail-closed default */
+    const char                   *detail          = "";
+};
+
+BufTexBlitRoutePlan plan_buf_tex_blit_route(const gm_native_blit_buf_tex_req_t &req,
+                                            bool is_depth,
+                                            bool is_stencil,
+                                            uint32_t sdma_active_instance_count = 1u,
+                                            const char *hybrid_env_override = nullptr,
+                                            const char *sdma_dual_env_override = nullptr,
+                                            SdmaEngineRouter *sdma_router = nullptr);
+
 /* Readable diagnostic names for logs and tests. */
 const char *clear_route_name(ClearRoute r);
 const char *blit_route_name(BlitRouteKind r);
 const char *buf_copy_route_name(BufCopyRouteKind r);
+const char *buf_tex_blit_route_name(BufTexBlitRouteKind r);
 
 } // namespace gm::native::hybrid
 
