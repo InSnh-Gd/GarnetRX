@@ -318,15 +318,6 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     uint64_t _vftOwnerToken;
     rdna4rtr_reflection_t _rt;
     uint64_t _iftOwnerToken;
-    VkPipeline _tracePipeline;
-    VkPipelineLayout _traceLayout;
-    VkDescriptorSetLayout _traceDsl;
-    BOOL _tracePushDesc;
-    BOOL _traceUsesIFT;
-    uint32_t _traceProfile;
-    uint32_t _traceHitGroupCount;
-    RDNA4Buffer *_traceSBT;
-    VkStridedDeviceAddressRegionKHR _traceRegions[4];
     MTLComputePipelineReflection *_reflection;
     uint32_t _compiledLocals[32][3];
     uint32_t _nCompiledLocals;
@@ -417,9 +408,6 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (BOOL)rdna4ValidateTensorMatrixBindings:(const RDNA4StageState *)st cb:(RDNA4CommandBuffer *)cb dev:(id)dev GM_OBJC_DIRECT;
 - (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection;
 - (id)reflection;
-- (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent GM_OBJC_DIRECT;
-- (BOOL)rdna4TraceUsesIFT GM_OBJC_DIRECT;
-- (BOOL)rdna4V4TraceCommand:(VkCommandBuffer)cmd cb:(RDNA4CommandBuffer *)cb dev:(id)dev stageState:(const RDNA4StageState *)st pushBuf:(const uint8_t *)pushBuf extent:(const uint32_t *)extent GM_OBJC_DIRECT;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupBytes:(NSUInteger)bytes;

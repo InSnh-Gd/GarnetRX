@@ -1,9 +1,0 @@
-#version 460
-#extension GL_EXT_ray_tracing : require
-
-hitAttributeEXT vec2 coordinates;
-
-void main() {
-    coordinates = vec2(3, 7);
-    reportIntersectionEXT(1.5, 0);
-}
