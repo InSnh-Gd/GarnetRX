@@ -91,6 +91,7 @@ TESTS += $(BUILD)/dcn41_hdcp_test
 TESTS += $(BUILD)/dcn41_hdcp_hw_test
 TESTS += $(BUILD)/gpuvm_shadow_test
 TESTS += $(BUILD)/pcie_linkloss_test
+TESTS += $(BUILD)/garnet_s5_shutdown_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -587,8 +588,8 @@ $(BUILD)/display_vm_test: display_vm_test.cpp $(SRC)/amd/garnet_display_vm_pure.
 $(BUILD)/sdma_tiled_test: sdma_tiled_test.cpp $(SRC)/amd/sdma_tiled_pure.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(SRC) $< -o $@
 
-$(BUILD)/v030_kern_wire_test: v030_kern_wire_test.cpp $(SRC)/amd/amdgpu_ip_dispatch_pure.h $(SRC)/amd/garnet_vram_slab_bridge_pure.h $(SRC)/amd/amdgpu_vram.h $(SRC)/amd/amdgpu_ip.h $(SRC)/webkit_mmap_hook_pure.h ../v030/garnet_ip_dispatch_pure.h ../v030/garnet_vram_slab_pure.h ../v030/garnet_webkit_prologue_pure.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
+$(BUILD)/v030_kern_wire_test: v030_kern_wire_test.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_asic.h $(SRC)/amd/amdgpu_ip_dispatch_pure.h $(SRC)/amd/garnet_vram_slab_bridge_pure.h $(SRC)/amd/rebar_pure.h $(SRC)/amd/rebar_bartest_pure.h $(SRC)/amd/sdma_user_ring_pure.h $(SRC)/amd/vram_pressure_pure.h $(SRC)/dcn/dcn41_mall_pure.h $(SRC)/dcn/dcn_odm_mst_pure.h $(SRC)/amd/amdgpu_vram.h $(SRC)/amd/amdgpu_ip.h $(SRC)/webkit_mmap_hook_pure.h ../v030/garnet_ip_dispatch_pure.h ../v030/garnet_vram_slab_pure.h ../v030/garnet_webkit_prologue_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) v030_kern_wire_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
 
 $(BUILD)/psp_ta_test: psp_ta_test.cpp $(SRC)/amd/psp_ta_pure.h $(SRC)/amd/amdgpu_psp.h $(SRC)/amd/psp_v14_0.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_ucode_psp.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 psp_ta_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
@@ -598,5 +599,8 @@ $(BUILD)/dcn41_hdcp_test: dcn41_hdcp_test.cpp $(SRC)/dcn/dcn41_hdcp_pure.h | $(B
 
 $(BUILD)/dcn41_hdcp_hw_test: dcn41_hdcp_hw_test.cpp $(SRC)/dcn/dcn41_hdcp_hw.cpp $(SRC)/dcn/dcn41_hdcp_hw.hpp $(SRC)/dcn/dcn41_hdcp_hw_pure.h $(SRC)/dcn/dcn41_hdcp_pure.h $(SRC)/amd/psp_ta_pure.h ../../garnet-accel/src/garnetaccel_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_hdcp_hw_test.cpp $(SRC)/dcn/dcn41_hdcp_hw.cpp -o $@
+
+$(BUILD)/garnet_s5_shutdown_test: garnet_s5_shutdown_test.cpp $(SRC)/amd/garnet_s5_shutdown_pure.h $(SRC)/amd/garnet_boot_default_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 garnet_s5_shutdown_test.cpp -o $@
 
 test: all

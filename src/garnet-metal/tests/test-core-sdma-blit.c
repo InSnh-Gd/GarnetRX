@@ -899,12 +899,216 @@ static void test_depth_stencil_bpp_view_aspect_and_unaligned_staging(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_dcc_depth_guard_and_4b_pitched_boundaries(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    vk.cmd_copy_buffer = ds_rec_copy_buf;
+    vk.cmd_pipeline_barrier = ds_rec_barrier;
+    vk.cmd_copy_buffer_to_image = ds_rec_b2i;
+    vk.cmd_copy_image_to_buffer = ds_rec_i2b;
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_cb_state_t cb;
+    memset(&cb, 0, sizeof(cb));
+    const VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0x9001u;
+    const VkBuffer userBuf = (VkBuffer)(uintptr_t)0x9101u;
+    const VkBuffer scratchBuf = (VkBuffer)(uintptr_t)0x9201u;
+    const VkImage img = (VkImage)(uintptr_t)0x9301u;
+    const gm_sdma_blit_caps_t caps =
+        gm_sdma_blit_caps_from_device(&dev, GARNET_SDMA_RING_F_KERNEL_ASYNC, false);
+
+    ds_scratch_mock_t sm = { .buf = scratchBuf, .offset = 64ull, .fail_oom = false };
+    gm_sdma_buf_tex_plan_t plan;
+    gm_sdma_blit_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+
+    /* 1. DCC depth/stencil iron-rule guard: EVERY Vulkan depth/stencil format (including
+     * >= 1 MiB and > 16 MiB copies, with or without img_has_dcc / is_depth_stencil / aspect_mask)
+     * MUST fail closed to INLINE_FALLBACK and NEVER invoke async_fn. */
+    const struct {
+        VkFormat           fmt;
+        VkImageAspectFlags aspect;
+        uint32_t           raw_bpp;
+    } ds_fmts[] = {
+        { VK_FORMAT_D16_UNORM,           VK_IMAGE_ASPECT_DEPTH_BIT,   2u },
+        { VK_FORMAT_X8_D24_UNORM_PACK32, VK_IMAGE_ASPECT_DEPTH_BIT,   4u },
+        { VK_FORMAT_D32_SFLOAT,          VK_IMAGE_ASPECT_DEPTH_BIT,   4u },
+        { VK_FORMAT_S8_UINT,             VK_IMAGE_ASPECT_STENCIL_BIT, 1u },
+        { VK_FORMAT_D16_UNORM_S8_UINT,   VK_IMAGE_ASPECT_DEPTH_BIT,   4u },
+        { VK_FORMAT_D24_UNORM_S8_UINT,   VK_IMAGE_ASPECT_DEPTH_BIT,   4u },
+        { VK_FORMAT_D32_SFLOAT_S8_UINT,  VK_IMAGE_ASPECT_DEPTH_BIT,   8u },
+        { VK_FORMAT_D32_SFLOAT_S8_UINT,  VK_IMAGE_ASPECT_STENCIL_BIT, 8u },
+    };
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(ds_fmts) / sizeof(ds_fmts[0])); ++i) {
+        assert(gm_sdma_vk_fmt_is_depth_stencil(ds_fmts[i].fmt));
+        for (uint32_t dir = 0u; dir < 2u; ++dir) {
+            /* Case A: explicit img_has_dcc=true, is_depth_stencil=true, 2048x2048 (>= 4 MiB). */
+            gm_sdma_buf_tex_req_t req = {
+                .dir = (dir == 0u) ? GM_SDMA_DIR_BUF_TO_TEX : GM_SDMA_DIR_TEX_TO_BUF,
+                .buf = userBuf, .buf_off = 0ull, .buf_len = 64ull << 20,
+                .bytes_per_row = 0u, .bytes_per_image = 0u,
+                .img = img, .img_vk_fmt = ds_fmts[i].fmt,
+                .img_layout = (dir == 0u) ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                                          : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .aspect_mask = ds_fmts[i].aspect,
+                .width = 2048u, .height = 2048u, .depth = 1u,
+                .bpp = ds_fmts[i].raw_bpp, .block_dim = 1u, .sample_count = 1u,
+                .is_depth_stencil = true, .img_has_dcc = true,
+            };
+            bt_async_rec_t rec = { .calls = 0u, .total_rows = 0u, .fail_at = -1 };
+            ds_trace_reset();
+            assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &req,
+                                               test_bt_async_cb, &rec, &stats, &plan));
+            assert(plan.route == GM_SDMA_ROUTE_INLINE_FALLBACK);
+            assert(plan.reason == GM_SDMA_REASON_UNSUPPORTED_IMG);
+            assert(!plan.needs_timeline_handoff && rec.calls == 0u);
+            assert(g_ds_trace.op_count == 1u);
+            assert(g_ds_trace.ops[0] == ((dir == 0u) ? DS_OP_B2I : DS_OP_I2B));
+
+            /* Case B: caller forgets is_depth_stencil AND aspect_mask (format-only guard!). */
+            gm_sdma_buf_tex_req_t fmt_only = req;
+            fmt_only.is_depth_stencil = false;
+            fmt_only.aspect_mask = 0u;
+            fmt_only.img_has_dcc = true;
+            fmt_only.buf_off = 2ull; /* Must also trigger DS 4B alignment staging! */
+            fmt_only.scratch_alloc = ds_scratch_alloc_cb;
+            fmt_only.scratch_ctx = &sm;
+            rec.calls = 0u;
+            sm.calls = 0u;
+            ds_trace_reset();
+            assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &fmt_only,
+                                               test_bt_async_cb, &rec, &stats, &plan));
+            assert(plan.route == GM_SDMA_ROUTE_INLINE_FALLBACK);
+            assert(plan.reason == GM_SDMA_REASON_UNSUPPORTED_IMG);
+            assert(plan.needs_ds_align_staging && sm.calls == 1u);
+            assert(!plan.needs_timeline_handoff && rec.calls == 0u);
+            assert(g_ds_trace.op_count == 3u);
+        }
+    }
+    assert(!gm_sdma_vk_fmt_is_depth_stencil(VK_FORMAT_R8G8B8A8_UNORM));
+    assert(!gm_sdma_vk_fmt_is_depth_stencil(VK_FORMAT_B8G8R8A8_UNORM));
+    assert(!gm_sdma_vk_fmt_is_depth_stencil(VK_FORMAT_UNDEFINED));
+
+    /* 2. 4B-aligned pitched copy bounds, stride divisibility, and overflow guards. */
+    gm_sdma_buf_tex_req_t pitched = {
+        .dir = GM_SDMA_DIR_BUF_TO_TEX,
+        .buf = userBuf, .buf_off = 4ull, .buf_len = 64ull << 20,
+        .bytes_per_row = 4096u, .bytes_per_image = 0u,
+        .img = img, .img_vk_fmt = VK_FORMAT_R8G8B8A8_UNORM,
+        .img_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT,
+        .width = 512u, .height = 512u, .depth = 1u,
+        .bpp = 4u, .block_dim = 1u, .sample_count = 1u,
+    };
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &pitched);
+    assert(plan.route == GM_SDMA_ROUTE_ASYNC_SDMA && plan.reason == GM_SDMA_REASON_OK);
+    assert(plan.row_stride_bytes == 4096ull);
+    /* Exact tight last row: 511 * 4096 + 512 * 4 = 2095104 B. */
+    assert(plan.total_bytes == 511ull * 4096ull + 2048ull);
+    pitched.buf_len = 4ull + plan.total_bytes;
+    assert(gm_sdma_blit_plan_buf_tex(&caps, &pitched).route == GM_SDMA_ROUTE_ASYNC_SDMA);
+    pitched.buf_len -= 1ull;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &pitched);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -ERANGE);
+
+    /* Non-4B-aligned row stride on 1B/2B formats stays off ASYNC_SDMA (GM_SDMA_REASON_UNALIGNED). */
+    gm_sdma_buf_tex_req_t pitch_1b = pitched;
+    pitch_1b.buf_off = 0ull; pitch_1b.buf_len = 64ull << 20;
+    pitch_1b.img_vk_fmt = VK_FORMAT_R8_UNORM; pitch_1b.bpp = 1u;
+    pitch_1b.width = 1024u; pitch_1b.height = 1025u; pitch_1b.bytes_per_row = 1025u;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &pitch_1b);
+    assert(plan.route == GM_SDMA_ROUTE_INLINE_FALLBACK && plan.reason == GM_SDMA_REASON_UNALIGNED);
+
+    gm_sdma_buf_tex_req_t pitch_2b = pitch_1b;
+    pitch_2b.img_vk_fmt = VK_FORMAT_R16_UNORM; pitch_2b.bpp = 2u;
+    pitch_2b.width = 513u; pitch_2b.height = 1024u; pitch_2b.bytes_per_row = 1026u;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &pitch_2b);
+    assert(plan.route == GM_SDMA_ROUTE_INLINE_FALLBACK && plan.reason == GM_SDMA_REASON_UNALIGNED);
+
+    /* Non-divisible bytes_per_row (bpp=4, bpr=10) rejects -ERANGE instead of truncating bufferRowLength. */
+    gm_sdma_buf_tex_req_t bad_bpr = pitched;
+    bad_bpr.buf_len = 64ull << 20;
+    bad_bpr.width = 2u; bad_bpr.height = 2u; bad_bpr.bytes_per_row = 10u;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &bad_bpr);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -ERANGE);
+
+    /* Non-divisible 3D bytes_per_image rejects -ERANGE instead of truncating bufferImageHeight. */
+    gm_sdma_buf_tex_req_t bad_bpi = pitched;
+    bad_bpi.buf_len = 64ull << 20;
+    bad_bpi.is_3d = true; bad_bpi.width = 16u; bad_bpi.height = 16u; bad_bpi.depth = 2u;
+    bad_bpi.bytes_per_row = 64u; bad_bpi.bytes_per_image = 64u * 16u + 4u;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &bad_bpi);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -ERANGE);
+
+    /* 3D with bytes_per_row==0 and explicit bytes_per_image computes exact bufferImageHeight. */
+    gm_sdma_buf_tex_req_t bpi_no_bpr = pitched;
+    bpi_no_bpr.buf_off = 0ull; bpi_no_bpr.buf_len = 64ull << 20;
+    bpi_no_bpr.is_3d = true; bpi_no_bpr.width = 16u; bpi_no_bpr.height = 16u; bpi_no_bpr.depth = 2u;
+    bpi_no_bpr.bytes_per_row = 0u; bpi_no_bpr.bytes_per_image = 64u * 20u; /* 20 rows per slice */
+    ds_trace_reset();
+    assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &bpi_no_bpr, NULL, NULL, &stats, &plan));
+    assert(g_ds_trace.last_bic.bufferImageHeight == 20u);
+
+    /* uint32_t bufferRowLength / bufferImageHeight overflow rejects -ERANGE. */
+    gm_sdma_buf_tex_req_t ovf_bpr = pitched;
+    ovf_bpr.bytes_per_row = ((uint64_t)UINT32_MAX + 1ull) * 4ull;
+    ovf_bpr.buf_len = UINT64_MAX;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &ovf_bpr);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -ERANGE);
+
+    gm_sdma_buf_tex_req_t ovf_bpi = pitched;
+    ovf_bpi.is_3d = true; ovf_bpi.width = 4u; ovf_bpi.height = 4u; ovf_bpi.depth = 2u;
+    ovf_bpi.bytes_per_row = 16u;
+    ovf_bpi.bytes_per_image = ((uint64_t)UINT32_MAX + 1ull) * 16ull;
+    ovf_bpi.buf_len = UINT64_MAX;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &ovf_bpi);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -ERANGE);
+
+    /* Signed int32 origin_y/origin_z overflow and non-3D depth>1 reject cleanly. */
+    gm_sdma_buf_tex_req_t ovf_oy = pitched;
+    ovf_oy.origin_y = INT32_MAX - 1; ovf_oy.height = 4u;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &ovf_oy);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -ERANGE);
+
+    gm_sdma_buf_tex_req_t bad_2d_depth = pitched;
+    bad_2d_depth.is_3d = false; bad_2d_depth.depth = 2u;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &bad_2d_depth);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -EINVAL);
+
+    /* 3. Buffer-to-buffer 4B boundary and UINT64_MAX overflow edges. */
+    gm_sdma_copy_req_t c = {
+        .src = userBuf, .src_off = 0ull, .src_len = 64ull << 20,
+        .dst = scratchBuf, .dst_off = 0ull, .dst_len = 64ull << 20,
+        .copy_size = GM_SDMA_BLIT_ASYNC_MIN_BYTES,
+    };
+    assert(gm_sdma_blit_plan_copy(&caps, &c).route == GM_SDMA_ROUTE_ASYNC_SDMA);
+    for (uint64_t delta = 1ull; delta <= 3ull; ++delta) {
+        c.copy_size = GM_SDMA_BLIT_ASYNC_MIN_BYTES + delta;
+        assert(gm_sdma_blit_plan_copy(&caps, &c).reason == GM_SDMA_REASON_UNALIGNED);
+    }
+    c.copy_size = GM_SDMA_BLIT_ASYNC_MIN_BYTES + 4ull;
+    assert(gm_sdma_blit_plan_copy(&caps, &c).route == GM_SDMA_ROUTE_ASYNC_SDMA);
+    c.src_off = UINT64_MAX - 4ull; c.src_len = UINT64_MAX;
+    assert(gm_sdma_blit_plan_copy(&caps, &c).err_code == -ERANGE);
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_transfer_queue_discovery_and_killswitch();
     test_routing_segmentation_and_edges();
     test_transfer_queue_caps_and_timeline_sync();
     test_buf_tex_async_routing_and_timeline_handoff();
     test_depth_stencil_bpp_view_aspect_and_unaligned_staging();
+    test_dcc_depth_guard_and_4b_pitched_boundaries();
     printf("PASS test-core-sdma-blit\n");
     return 0;
 }

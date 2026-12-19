@@ -79,7 +79,7 @@ bool vt_enabled();
 bool jpeg_enabled();
 bool vt_proc_denied(const char *procName, bool isWsSession);
 kern_return_t boot_probe(BringupContext &ctx, bool dpg);
-kern_return_t quiesce(BringupContext &ctx);
+kern_return_t quiesce(BringupContext &ctx, bool forceRecovering = false);
 void resume(BringupContext &ctx, bool hwReset = false);
 kern_return_t teardown(BringupContext &ctx);
 

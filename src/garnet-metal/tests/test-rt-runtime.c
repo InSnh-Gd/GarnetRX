@@ -9,11 +9,6 @@
 #include <string.h>
 
 #include "garnet_rt_runtime.h"
-#include "garnet_rt_sbt.h"
-#if defined(__has_include) && __has_include(<vulkan/vulkan.h>)
-#define TEST_HAVE_VULKAN_RT_PIPELINE 1
-#include "garnet_rt_triangle_pipeline.h"
-#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -1391,105 +1386,6 @@ static void test_wave3_motion_runtime_table_and_ift(void) {
     rdna4rtr_ift_destroy(&t);
 }
 
-static void test_sbt_size_and_absolute_alignment(void) {
-    const rdna4rtr_sbt_limits limits = {32, 16, 64, 256};
-    const rdna4rtr_sbt_section sections[RDNA4RTR_SBT_SECTION_COUNT] = {
-        {1, 4}, {2, 0}, {3, 17}, {0, 0},
-    };
-    rdna4rtr_sbt_layout layout;
-    CHECK(rdna4rtr_sbt_plan(&limits, sections, 0x10008, 376, &layout), "align SBT within unaligned allocation");
-    CHECK(layout.regions[RDNA4RTR_SBT_RAYGEN].offset == 56 && layout.regions[RDNA4RTR_SBT_RAYGEN].stride == 48 &&
-          layout.regions[RDNA4RTR_SBT_RAYGEN].size == 48, "one raygen record with handle and payload");
-    CHECK(layout.regions[RDNA4RTR_SBT_MISS].offset == 120 && layout.regions[RDNA4RTR_SBT_MISS].size == 64,
-          "miss begins at the next aligned device address");
-    CHECK(layout.regions[RDNA4RTR_SBT_HIT].offset == 184 && layout.regions[RDNA4RTR_SBT_HIT].stride == 64 &&
-          layout.regions[RDNA4RTR_SBT_HIT].size == 192, "aligned hit records include their payload");
-    CHECK(layout.regions[RDNA4RTR_SBT_CALLABLE].size == 0 && layout.regions[RDNA4RTR_SBT_CALLABLE].offset == 0 &&
-          layout.bytes == 376, "absent callable region consumes no bytes");
-    CHECK(!rdna4rtr_sbt_plan(&limits, sections, 0x10008, 375, &layout), "reject SBT beyond the backing allocation");
-    CHECK(!rdna4rtr_sbt_plan(&limits, sections, UINT64_MAX - 7, UINT64_MAX, &layout), "reject GPU address overflow");
-
-    const rdna4rtr_sbt_section wide[RDNA4RTR_SBT_SECTION_COUNT] = {{1, 0}, {1, 225}};
-    CHECK(!rdna4rtr_sbt_plan(&limits, wide, 0x10000, 4096, &layout), "reject stride above device limit");
-    const rdna4rtr_sbt_section two_raygen[RDNA4RTR_SBT_SECTION_COUNT] = {{2, 0}};
-    CHECK(!rdna4rtr_sbt_plan(&limits, two_raygen, 0x10000, 4096, &layout), "raygen is exactly one record");
-
-    /* Multi-group SBT with 2 hit groups (triangle + procedural) and 2 callables. */
-    const rdna4rtr_sbt_section multi[RDNA4RTR_SBT_SECTION_COUNT] = {
-        [RDNA4RTR_SBT_RAYGEN] = {1, 0},
-        [RDNA4RTR_SBT_MISS] = {1, 0},
-        [RDNA4RTR_SBT_HIT] = {2, 0},
-        [RDNA4RTR_SBT_CALLABLE] = {2, 0},
-    };
-    CHECK(rdna4rtr_sbt_plan(&limits, multi, 0x20000, 512, &layout), "plan multi-group SBT with hit+callable groups");
-    CHECK(layout.regions[RDNA4RTR_SBT_HIT].size == 64 && layout.regions[RDNA4RTR_SBT_CALLABLE].size == 64 &&
-          (layout.regions[RDNA4RTR_SBT_CALLABLE].offset & 63u) == 0u,
-          "multi-group hit and callable regions respect base alignment and strides");
-    const uint64_t cap = rdna4rtr_sbt_capacity(&limits, 4u, 2u);
-    CHECK(cap > 0u && rdna4rtr_sbt_plan(&limits, (const rdna4rtr_sbt_section[RDNA4RTR_SBT_SECTION_COUNT]){
-              [RDNA4RTR_SBT_RAYGEN] = {1, 0}, [RDNA4RTR_SBT_MISS] = {1, 0},
-              [RDNA4RTR_SBT_HIT] = {4, 0}, [RDNA4RTR_SBT_CALLABLE] = {2, 0}},
-              0x20008, cap, &layout),
-          "rdna4rtr_sbt_capacity covers worst-case unaligned address for multi-slot hit + callable SBT");
-    const rdna4rtr_sbt_limits bad_limits = {32, 30, 64, 256};
-    CHECK(rdna4rtr_sbt_capacity(&bad_limits, 2u, 0u) == 0u,
-          "rdna4rtr_sbt_capacity rejects non-power-of-two handle alignment");
-
-    /* GARNET_RT_PIPELINE=0|1|auto mode parsing and profile gating. */
-    CHECK(rdna4rtr_parse_pipeline_mode(true, "1") == RDNA4RTR_PIPELINE_OFF &&
-          rdna4rtr_parse_pipeline_mode(true, "auto") == RDNA4RTR_PIPELINE_OFF &&
-          rdna4rtr_parse_pipeline_mode(false, NULL) == RDNA4RTR_PIPELINE_OFF &&
-          rdna4rtr_parse_pipeline_mode(false, "") == RDNA4RTR_PIPELINE_OFF &&
-          rdna4rtr_parse_pipeline_mode(false, "0") == RDNA4RTR_PIPELINE_OFF &&
-          rdna4rtr_parse_pipeline_mode(false, "2") == RDNA4RTR_PIPELINE_OFF &&
-          rdna4rtr_parse_pipeline_mode(false, "1") == RDNA4RTR_PIPELINE_FORCE &&
-          rdna4rtr_parse_pipeline_mode(false, "auto") == RDNA4RTR_PIPELINE_AUTO,
-          "GARNET_RT_PIPELINE=0|1|auto parsing forces WindowServer OFF");
-    CHECK(!rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_OFF, RDNA4RTR_PROFILE_TRIANGLE_SINGLE) &&
-          !rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_AUTO, RDNA4RTR_PROFILE_TRIANGLE_SINGLE) &&
-          !rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_AUTO, RDNA4RTR_PROFILE_TRIANGLE_MULTI) &&
-          !rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_AUTO, RDNA4RTR_PROFILE_PROCEDURAL_ANY_HIT) &&
-          !rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_FORCE, 0u) &&
-          rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_FORCE, RDNA4RTR_PROFILE_TRIANGLE_SINGLE) &&
-          rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_FORCE, RDNA4RTR_PROFILE_TRIANGLE_MULTI) &&
-          rdna4rtr_pipeline_profile_enabled(RDNA4RTR_PIPELINE_FORCE, RDNA4RTR_PROFILE_PROCEDURAL_ANY_HIT),
-          "RT pipeline profile gate enables FORCE on valid profiles and keeps AUTO conservative");
-}
-
-#ifdef TEST_HAVE_VULKAN_RT_PIPELINE
-typedef struct {
-    int calls;
-    const void *pnext;
-    VkStructureType pnext_stype;
-    uint64_t pnext_flags;
-} mock_rt_pipe_capture_t;
-
-static mock_rt_pipe_capture_t g_mock_rt_pipe_cap;
-
-static VkResult VKAPI_CALL mock_create_rt_pipelines(
-    VkDevice device, VkDeferredOperationKHR deferred, VkPipelineCache cache,
-    uint32_t createInfoCount, const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
-    const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines) {
-    (void)device; (void)deferred; (void)cache; (void)pAllocator;
-    if (createInfoCount != 1u || !pCreateInfos || !pPipelines) return VK_ERROR_INITIALIZATION_FAILED;
-    g_mock_rt_pipe_cap.calls++;
-    g_mock_rt_pipe_cap.pnext = pCreateInfos[0].pNext;
-    g_mock_rt_pipe_cap.pnext_stype = (VkStructureType)0;
-    g_mock_rt_pipe_cap.pnext_flags = 0u;
-    if (pCreateInfos[0].pNext) {
-        const struct {
-            VkStructureType sType;
-            const void *pNext;
-            uint64_t flags;
-        } *f2 = pCreateInfos[0].pNext;
-        g_mock_rt_pipe_cap.pnext_stype = f2->sType;
-        g_mock_rt_pipe_cap.pnext_flags = f2->flags;
-    }
-    pPipelines[0] = (VkPipeline)(uintptr_t)0x1234u;
-    return VK_SUCCESS;
-}
-#endif
-
 static void test_mlas_runtime_and_rt_pipeline_gate(void) {
     /* 1. Multi-level RT hardware capability gating. */
     rdna4rtr_hw_caps_t c = make_full_gfx12_caps();
@@ -1540,43 +1436,6 @@ static void test_mlas_runtime_and_rt_pipeline_gate(void) {
     CHECK(rdna4rtr_rt_pipeline_mlas_allowed(1, 1) == 1 &&
           rdna4rtr_rt_pipeline_allow_multi_level(1, 1) == 1,
           "multi-level shader with MLAS device: RT pipeline allowed with allow_multi_level=1");
-
-#ifdef TEST_HAVE_VULKAN_RT_PIPELINE
-    {
-        const rdna4rtr_rt_hit_group_desc hg = {
-            .procedural = false,
-            .closest_hit = (VkShaderModule)(uintptr_t)3u,
-            .closest_hit_entry = "main",
-        };
-        rdna4rtr_rt_pipeline_desc desc = {
-            .raygen = (VkShaderModule)(uintptr_t)1u,
-            .raygen_entry = "main",
-            .miss = (VkShaderModule)(uintptr_t)2u,
-            .miss_entry = "main",
-            .hit_groups = &hg,
-            .hit_group_count = 1u,
-            .max_recursion_depth = 1u,
-            .allow_multi_level = rdna4rtr_rt_pipeline_allow_multi_level(0, 1) != 0,
-        };
-        VkPipeline pipe = VK_NULL_HANDLE;
-        memset(&g_mock_rt_pipe_cap, 0, sizeof(g_mock_rt_pipe_cap));
-        CHECK(rdna4rtr_rt_pipeline_create(mock_create_rt_pipelines, (VkDevice)(uintptr_t)1u,
-                                          VK_NULL_HANDLE, (VkPipelineLayout)(uintptr_t)1u,
-                                          &desc, &pipe) == VK_SUCCESS &&
-              g_mock_rt_pipe_cap.calls == 1 && g_mock_rt_pipe_cap.pnext == NULL,
-              "single-level RT pipeline chains pNext=NULL (no ALLOW_MULTI_LEVEL VGPR tax)");
-
-        desc.allow_multi_level = rdna4rtr_rt_pipeline_allow_multi_level(1, 1) != 0;
-        memset(&g_mock_rt_pipe_cap, 0, sizeof(g_mock_rt_pipe_cap));
-        CHECK(rdna4rtr_rt_pipeline_create(mock_create_rt_pipelines, (VkDevice)(uintptr_t)1u,
-                                          VK_NULL_HANDLE, (VkPipelineLayout)(uintptr_t)1u,
-                                          &desc, &pipe) == VK_SUCCESS &&
-              g_mock_rt_pipe_cap.calls == 1 && g_mock_rt_pipe_cap.pnext != NULL &&
-              g_mock_rt_pipe_cap.pnext_stype == (VkStructureType)RDNA4RTR_VK_STYPE_PIPELINE_CREATE_FLAGS2 &&
-              g_mock_rt_pipe_cap.pnext_flags == RDNA4RTR_VK_PIPELINE_CREATE_2_RT_ALLOW_MLAS,
-              "multi-level RT pipeline chains FLAGS2 with ALLOW_MULTI_LEVEL_ACCELERATION_STRUCTURES_BIT_AMDX");
-    }
-#endif
 }
 
 static void test_ift_m2v_abi_v3(void) {
@@ -1636,7 +1495,6 @@ int main(void) {
     test_wave4_prim_data_table_and_abi();
     test_wave2_curve_caps_and_ift();
     test_wave3_motion_runtime_table_and_ift();
-    test_sbt_size_and_absolute_alignment();
     test_mlas_runtime_and_rt_pipeline_gate();
     test_ift_m2v_abi_v3();
     test_source_pins();

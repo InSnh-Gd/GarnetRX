@@ -514,7 +514,7 @@ kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t tim
     return kIOReturnTimeout;
 }
 
-kern_return_t cp_enable(const DeviceContext &dev, bool enable, bool mesActive) {
+kern_return_t cp_enable(const DeviceContext &dev, bool enable, bool mesActive, bool waitIdle) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
     if (!dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
     if (pcie_link_lost(dev)) return kIOReturnNotAttached;
@@ -524,6 +524,11 @@ kern_return_t cp_enable(const DeviceContext &dev, bool enable, bool mesActive) {
     tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, ME_HALT,  enable ? 0 : 1);
     tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, PFP_HALT, enable ? 0 : 1);
     WREG32(dev, reg, tmp);
+
+    if (!enable && !waitIdle) {
+        (void)RREG32(dev, reg);
+        return kIOReturnSuccess;
+    }
 
     const uint32_t statReg = cp_reg(dev, CPRegs::CP_STAT);
     for (uint32_t elapsed = 0; elapsed < 1000000u; ) {

@@ -17,6 +17,7 @@
 #include "amd/amdgpu_smu.h"
 #include "amd/garnet_vcn_pstate_guard_pure.h"
 #include "amd/native_disp.h"
+#include "amd/native_s1c.h"
 #include "amd/smu_dal.h"
 #include "amd/garnet_s3_driver_pure.h"
 #include "amd/garnet_s3_pm_pure.h"
@@ -1908,7 +1909,9 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
         resetWsaaDeferStateLocked();
         if (mmioOk) {
             teardownAudioAndVrrLocked(drv, "s5-shutdown");
-            if (fActiveOutput.found && (fHdrActive || fHdrExitDefer.pending) && rdna4dcn::bind(drv) == 0u) {
+            const bool runtimeHung = amdgpu::n1c_hung();
+            if (fActiveOutput.found && (fHdrActive || fHdrExitDefer.pending) &&
+                !runtimeHung && rdna4dcn::bind(drv) == 0u) {
                 fHdrExitDefer.cancel();
                 rdna4_display_txn hdrTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
                 if (hdrTxn.ok) {
@@ -1931,6 +1934,12 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
                     fHdrActive = false;
                     fHdrPayloadDirty = false;
                 }
+            } else if (runtimeHung) {
+                // Hung GPU / pending warm-restart Mode-1 reset: do not take a display
+                // lease or send HDR10 exit MMIO writes.
+                fHdrExitDefer.cancel();
+                fHdrActive = false;
+                fHdrPayloadDirty = false;
             }
         }
         IOLockUnlock(fFbLock);

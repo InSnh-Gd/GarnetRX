@@ -239,9 +239,6 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 }
 
 
-#include "garnet_rt_triangle_pipeline.h"
-#include "garnet_rt_triangle_spv.h"
-
 @implementation RDNA4ComputePipelineState {
     BOOL _wmmaFastPath;
     uint32_t _tmSlot[3];
@@ -314,8 +311,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 - (BOOL)noop { return _noop; }
 - (BOOL)rdna4IsCacheable {
     return !_noop && !_icb &&
-           !_vft.present && !_rt.ift.table_count && !_rt.ift.handle_count &&
-           !_tracePipeline;
+           !_vft.present && !_rt.ift.table_count && !_rt.ift.handle_count;
 }
 - (BOOL)rdna4LumaWorkgroup { return _lumaWorkgroup; }
 - (const RDNA4WorkgroupSpec *)rdna4WorkgroupSpec { return &_wgSpec; }
@@ -695,35 +691,6 @@ static void gm_v4_extract_storage_slots(NSDictionary *meta, uint64_t storageSlot
     if (!rdna4_rt_parse_meta(meta, &_rt, err)) return nil;
     if (fn) rdna4_rt_fill_ift_from_link_ctx(fn, &_rt);
 
-    if (!isWmma) {
-        const rdna4rtr_pipeline_mode_t rtMode = rdna4rtr_parse_pipeline_mode(
-            rdna4_is_ws() ? true : false, garnet_getenv("GARNET_RT_PIPELINE"));
-        if (RDNA4R.tracePipeline &&
-            rdna4rtr_rt_pipeline_mlas_allowed(_v4Plan.uses_multi_level_rt != 0u, RDNA4R.multiLevelRayTracing ? 1 : 0) &&
-            rtMode != RDNA4RTR_PIPELINE_OFF) {
-            const rdna4x_v4_xlib *xlib = rdna4x_v4_ensure_xlib(NULL);
-            NSData *bc = rdna4_fn_bitcode_data(fn);
-            if (xlib && xlib->rt_pipeline_profile && xlib->lower_rt_raygen && bc.length) {
-                const uint32_t profile = xlib->rt_pipeline_profile((const uint8_t *)bc.bytes, bc.length);
-                char xerr[256] = "";
-                if (profile != 0u &&
-                    rdna4rtr_pipeline_profile_enabled(rtMode, profile) &&
-                    (profile & RDNA4RTR_PROFILE_TRIANGLE_MASK) &&
-                    !(profile & RDNA4RTR_PROFILE_PROCEDURAL_ANY_HIT)) {
-                    uint8_t *rgSpv = NULL; size_t rgLen = 0u;
-                    if (xlib->lower_rt_raygen((const uint8_t *)spv.bytes, spv.length, 0u,
-                                              &rgSpv, &rgLen, xerr, sizeof xerr) == 0 &&
-                        rgSpv && rgLen >= 20u && !(rgLen & 3u)) {
-                        NSData *trace = [NSData dataWithBytes:rgSpv length:rgLen];
-                        xlib->freep(rgSpv, rgLen);
-                        [self rdna4BuildV4TriangleTrace:trace profile:profile];
-                    } else if (rgSpv) {
-                        xlib->freep(rgSpv, rgLen);
-                    }
-                }
-            }
-        }
-    }
     if (!isWmma && spv.length >= 20u && (spv.length & 3u) == 0u) {
         if (gm_wmma_classify_kernel(fname.UTF8String, &_v4Plan,
                                     (const uint32_t *)spv.bytes, spv.length / 4u, &_fast.wmma) &&
@@ -732,124 +699,14 @@ static void gm_v4_extract_storage_slots(NSDictionary *meta, uint64_t storageSlot
         }
         (void)gm_mlx_wmma_classify_kernel(fname.UTF8String, &_v4Plan, NULL, &_mlxWmma);
     }
-    RDNA4LOG("RDNA4ComputePipelineState(v4) %p '%s': set0=%u bindless=%u push=%u..+%uB argTbl=%uB spec=%u sg=%u mlas=%u%s%s%s%s",
+    RDNA4LOG("RDNA4ComputePipelineState(v4) %p '%s': set0=%u bindless=%u push=%u..+%uB argTbl=%uB spec=%u sg=%u mlas=%u%s%s%s",
              (__bridge void *)self, fname.UTF8String, _v4Plan.nset0, _v4Plan.uses_bindless_heap,
              _v4Plan.push_range_offset, _v4Plan.push_range_size, sp->argument_table_size, sp->nspec,
              sp->required_subgroup_size, _v4Plan.uses_multi_level_rt,
              _wmmaFastPath ? " [wmma]" : "",
-             _tracePipeline ? " [rt-pipeline:v4-triangle]" : "",
              _mpsWmma.eligible ? " [mps-wmma]" : (_fast.wmma.eligible ? " [wmma-classified]" : ""),
              _mlxWmma.eligible ? " [mlx-wmma]" : "");
     return self;
-}
-- (void)rdna4BuildV4TriangleTrace:(NSData *)trace profile:(uint32_t)profile {
-    VkDescriptorSetLayoutBinding bindings[RDNA4X_V4_MAX_SET0];
-    for (uint32_t i = 0; i < _v4Plan.nset0 && i < RDNA4X_V4_MAX_SET0; i++) {
-        const rdna4x_v4_set0_binding_t *b = &_v4Plan.set0[i];
-        bindings[i] = (VkDescriptorSetLayoutBinding){
-            .binding = b->binding,
-            .descriptorType = (VkDescriptorType)b->vk_type,
-            .descriptorCount = b->count ? b->count : 1u,
-            .stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
-        };
-    }
-    _tracePushDesc = rdna4x_v4_can_use_push_desc(
-        (RDNA4R.pushDescExt && RDNA4R.cmdPushDescSet) ? 1 : 0, RDNA4R.maxPushDesc, &_v4Plan) ? YES : NO;
-    VkDescriptorSetLayoutCreateInfo dci = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .flags = _tracePushDesc ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0u,
-        .bindingCount = _v4Plan.nset0,
-        .pBindings = _v4Plan.nset0 ? bindings : NULL,
-    };
-    if (vkCreateDescriptorSetLayout(RDNA4R.dev, &dci, NULL, &_traceDsl) != VK_SUCCESS) return;
-    VkDescriptorSetLayout sets[2] = { _traceDsl, rdna4_v4_bindless_layout() };
-    const uint32_t nsets = _v4Plan.uses_bindless_heap ? 2u : (_v4Plan.nset0 ? 1u : 0u);
-    VkPushConstantRange pcr = {
-        .stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
-        .offset = _v4Plan.push_range_offset,
-        .size = _v4Plan.push_range_size,
-    };
-    VkPipelineLayoutCreateInfo lci = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = nsets,
-        .pSetLayouts = nsets ? sets : NULL,
-        .pushConstantRangeCount = _v4Plan.push_range_size ? 1u : 0u,
-        .pPushConstantRanges = _v4Plan.push_range_size ? &pcr : NULL,
-    };
-    if (vkCreatePipelineLayout(RDNA4R.dev, &lci, NULL, &_traceLayout) != VK_SUCCESS) {
-        vkDestroyDescriptorSetLayout(RDNA4R.dev, _traceDsl, NULL);
-        _traceDsl = VK_NULL_HANDLE;
-        return;
-    }
-    VkShaderModule raygen = rdna4_spv_module(trace.bytes, trace.length, "v4 triangle raygen", NULL);
-    VkShaderModule miss = rdna4_spv_module(rdna4_triangle_miss_spv, sizeof(rdna4_triangle_miss_spv), "v4 triangle miss", NULL);
-    VkShaderModule hit = rdna4_spv_module(rdna4_triangle_hit_spv, sizeof(rdna4_triangle_hit_spv), "v4 triangle hit", NULL);
-    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    uint64_t compileStart = rdna4_now();
-    if (raygen && miss && hit) {
-        const rdna4rtr_rt_hit_group_desc hg = {
-            .procedural = false, .closest_hit = hit, .closest_hit_entry = "main",
-        };
-        const rdna4rtr_rt_pipeline_desc desc = {
-            .raygen = raygen, .raygen_entry = _ep,
-            .miss = miss, .miss_entry = "main",
-            .hit_groups = &hg, .hit_group_count = 1u,
-            .max_recursion_depth = 1u,
-            .allow_multi_level = rdna4rtr_rt_pipeline_allow_multi_level(
-                _v4Plan.uses_multi_level_rt != 0u, RDNA4R.multiLevelRayTracing ? 1 : 0) != 0,
-        };
-        result = rdna4rtr_rt_pipeline_create(RDNA4R.createTracePipeline, RDNA4R.dev, RDNA4R.pc,
-                                             _traceLayout, &desc, &pipeline);
-    }
-    uint64_t compileNs = rdna4_now() - compileStart;
-    if (raygen) vkDestroyShaderModule(RDNA4R.dev, raygen, NULL);
-    if (miss) vkDestroyShaderModule(RDNA4R.dev, miss, NULL);
-    if (hit) vkDestroyShaderModule(RDNA4R.dev, hit, NULL);
-    if (result == VK_SUCCESS) {
-        const VkPhysicalDeviceRayTracingPipelinePropertiesKHR props = RDNA4R.traceProperties;
-        const rdna4rtr_sbt_limits limits = {
-            props.shaderGroupHandleSize, props.shaderGroupHandleAlignment,
-            props.shaderGroupBaseAlignment, props.maxShaderGroupStride
-        };
-        const VkDeviceSize cap = rdna4rtr_sbt_capacity(&limits, 1u, 0u);
-        _traceSBT = cap ? [[RDNA4Buffer alloc] initWithDevice:_dev length:cap options:MTLResourceStorageModeShared error:NULL] : nil;
-        result = _traceSBT ? rdna4rtr_triangle_sbt(RDNA4R.traceGroupHandles, RDNA4R.dev, pipeline, &limits,
-            [_traceSBT gpuAddress], cap, [_traceSBT contents], _traceRegions) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    }
-    if (result == VK_SUCCESS) {
-        _tracePipeline = pipeline;
-        _traceProfile = profile;
-        _traceHitGroupCount = 1u;
-        rdna4_pc_maybe_save_after_compile(compileNs, "v4-triangle-trace-compile");
-    } else {
-        if (pipeline) vkDestroyPipeline(RDNA4R.dev, pipeline, NULL);
-        _traceSBT = nil;
-        vkDestroyPipelineLayout(RDNA4R.dev, _traceLayout, NULL); _traceLayout = VK_NULL_HANDLE;
-        vkDestroyDescriptorSetLayout(RDNA4R.dev, _traceDsl, NULL); _traceDsl = VK_NULL_HANDLE;
-        RDNA4LOG("v4 triangle tracing unavailable (%d); using ray query", result);
-    }
-}
-- (BOOL)rdna4V4TraceCommand:(VkCommandBuffer)cmd cb:(RDNA4CommandBuffer *)cb dev:(id)dev stageState:(const RDNA4StageState *)st pushBuf:(const uint8_t *)pushBuf extent:(const uint32_t *)extent {
-    if (!_isV4 || !_tracePipeline || !_traceLayout || !RDNA4R.cmdTraceRays || !extent) return NO;
-    if (_v4Plan.nset0 > 0u) {
-        if (!rdna4_v4_bind_set0(cb, dev, cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _traceLayout, _traceDsl, _tracePushDesc, &_v4Plan, NULL, NULL, st))
-            return NO;
-    }
-    if (_v4Plan.uses_bindless_heap) {
-        VkDescriptorSet heapSet = rdna4_v4_bindless_set();
-        if (!heapSet) return NO;
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _traceLayout, 1u, 1u, &heapSet, 0u, NULL);
-    }
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, _tracePipeline);
-    if (_v4Plan.push_range_size > 0u && pushBuf) {
-        vkCmdPushConstants(cmd, _traceLayout, VK_SHADER_STAGE_RAYGEN_BIT_KHR,
-                           _v4Plan.push_range_offset, _v4Plan.push_range_size,
-                           pushBuf + _v4Plan.push_range_offset);
-    }
-    RDNA4R.cmdTraceRays(cmd, &_traceRegions[0], &_traceRegions[1], &_traceRegions[2], &_traceRegions[3],
-                        extent[0], extent[1], extent[2]);
-    return YES;
 }
 static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                                                int mode,
@@ -1398,10 +1255,6 @@ static VkPipeline gm_v4_fast_cache_lookup(const gm_local_pso_fast_t *fc,
     [_lock unlock];
     return ok;
 }
-- (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent {
-    return _tracePipeline && rdna4rtr_trace_extent(&RDNA4R.traceProperties, &RDNA4R.traceLimits, grid, local, exact, extent);
-}
-- (BOOL)rdna4TraceUsesIFT { return _traceUsesIFT; }
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l {
     return [self pipelineForLocal:l indirect:NO];
 }
@@ -1647,9 +1500,6 @@ static VkPipeline gm_v4_fast_cache_lookup(const gm_local_pso_fast_t *fc,
                 _v4ConstexprSamps[i] = VK_NULL_HANDLE;
             }
         }
-        if (_tracePipeline) vkDestroyPipeline(RDNA4R.dev, _tracePipeline, NULL);
-        if (_traceLayout) vkDestroyPipelineLayout(RDNA4R.dev, _traceLayout, NULL);
-        if (_traceDsl) vkDestroyDescriptorSetLayout(RDNA4R.dev, _traceDsl, NULL);
         for (NSValue *v in _ownedVariants) vkDestroyPipeline(RDNA4R.dev, (VkPipeline)v.pointerValue, NULL);
         if (_pl) vkDestroyPipelineLayout(RDNA4R.dev, _pl, NULL);
         if (_dsl) {

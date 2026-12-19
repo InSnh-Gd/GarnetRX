@@ -84,19 +84,19 @@ Retain Garnet's direct `'GRNT'` MES 12.1 UMQ (`RDNA4N_SEL_UMQ_CREATE` + BAR2 Pag
 
 ---
 
-## 5. Hardware Ray Tracing (GFX12 BVH8 + RT-MLAS + `GARNET_RT_PIPELINE`) Scope
+## 5. Hardware Ray Tracing (GFX12 BVH8 + RT-MLAS) Scope
 
-- **Status**: Accepted
-- **Date**: 2026-12-10
-- **Repos**: `Garnet` (`src/garnet-metal/core/gm_vk_device.c`, `garnet_compute_pipelines.m`, `garnet_rt_*.m`)
+- **Status**: Accepted (`GARNET_RT_PIPELINE` and `garnet_rt_triangle_spv.h` retired & deleted `2026-12-19`)
+- **Date**: 2026-12-10 (updated `2026-12-19`)
+- **Repos**: `Garnet` (`src/garnet-metal/core/gm_vk_device.c`, `garnet_compute_pipelines.m`, `garnet_rt_*.m`, `native/gm_native_rt_*.{h,cpp}`)
 
 ### Context
-GFX12 provides hardware `image_bvh8_intersect_ray` / `image_bvh_dual_intersect_ray` and `VK_AMDX_multi_level_acceleration_structure` (RT-MLAS), alongside optional `GARNET_RT_PIPELINE` (`VK_KHR_ray_tracing_pipeline`).
+GFX12 provides hardware `image_bvh8_intersect_ray` / `image_bvh_dual_intersect_ray` and `VK_AMDX_multi_level_acceleration_structure` (RT-MLAS). The former opt-in `GARNET_RT_PIPELINE` (`VK_KHR_ray_tracing_pipeline` SBT workaround and embedded `garnet_rt_triangle_spv.h`) has been retired and deleted in favor of the pure-native GFX12 BVH8 + ACO indirect-call IFT/VFT planner (`gm_native_rt_ift.{h,cpp}`, Decision 12).
 
 ### Decision
 - Keep GFX12 hardware BVH8 and `VK_AMDX_multi_level_acceleration_structure` enabled by default for non-WindowServer Metal ray tracing (`MTLAccelerationStructure` / `raytracing::intersector`).
-- Keep `GARNET_RT_PIPELINE` opt-in until benchmarked on heavy multi-IFT workloads (e.g., Blender Cycles MetalRT); simple triangle-only `ray_query` shaders stay faster without SBT indirection.
-- Document explicitly that software compute BVH2 workloads do not invoke Metal acceleration structures and therefore gain zero direct benefit from RT-MLAS or `GARNET_RT_PIPELINE`.
+- Legacy `GARNET_RT_PIPELINE` and `garnet_rt_triangle_spv.h` (plus `garnet_rt_sbt.h`, `garnet_rt_triangle_pipeline.h`, and `test-rt-sbt-vulkan.c`) are deleted; `gm_native_rt_ift.h`'s `native_rt_reject_legacy_sbt()` guard fails closed on any legacy SBT request. Standard `ray_query` and acceleration structure paths remain intact.
+- Document explicitly that software compute BVH2 workloads do not invoke Metal acceleration structures and therefore gain zero direct benefit from RT-MLAS.
 
 ---
 

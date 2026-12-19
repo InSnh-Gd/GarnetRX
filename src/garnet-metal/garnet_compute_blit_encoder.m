@@ -1153,7 +1153,6 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
     const BOOL mayAliasWild =
         !planReady ||
         realPso->_icb ||
-        realPso->_tracePipeline ||
         realPso->_tensorMatrix ||
         realPso->_indirectStorageImages ||
         realPso->_hasAddressRegistry ||
@@ -1351,7 +1350,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
     for (uint32_t i = 0u; i < 31u; ++i) {
         if (_rt.as[i]) { hasRtAs = YES; break; }
     }
-    if ((realPso->_tracePipeline || hasRtAs || _rt.iftMask) && [_cb rdna4CurrentSegmentIsCompute]) {
+    if ((hasRtAs || _rt.iftMask) && [_cb rdna4CurrentSegmentIsCompute]) {
         if (![self rdna4EnsureGfxForCompute]) return;
     }
 
@@ -1380,7 +1379,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
     }
 
     const uint32_t planRoSlots = plan ? (plan->ro_slots | realPso->_readonlyBufferSlots) : 0u;
-    const uint32_t readonlySlots = (realPso->_icb || realPso->_tracePipeline || realPso->_tensorMatrix ||
+    const uint32_t readonlySlots = (realPso->_icb || realPso->_tensorMatrix ||
                                     [realPso rdna4MpsWmmaInfo]->eligible || realPso->_fast.wmma.eligible ||
                                     _cb->_core.uses_indirect_argbuf_or_rt) ? 0u : planRoSlots;
     for (uint32_t slots = _slots.buf_mask & ~readonlySlots; slots; slots &= slots - 1u) {
@@ -1490,7 +1489,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         (![_cb rdna4CurrentSegmentIsCompute] || _cb->_core.segment_work_mask == 0u) &&
         !_cb->_core.uses_indirect_argbuf_or_rt &&
         _cb->_core.ext_wait_count == 0u &&
-        [realPso rdna4IsV4] && !realPso->_icb && !realPso->_tracePipeline &&
+        [realPso rdna4IsV4] && !realPso->_icb &&
         !realPso->_tensorMatrix && ![realPso rdna4MpsWmmaInfo]->eligible &&
         !realPso->_fast.wmma.eligible && !plan->uses_bindless_heap &&
         (plan->nset0 == 0u || gm_v4_plan_uses_desc_buf(plan))) {
@@ -1914,27 +1913,6 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
         _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
         return;
-    }
-
-    /* 3. RT triangle trace pipeline fast path (when eligible). */
-    uint32_t traceExtent[3] = { 0u, 0u, 0u };
-    if (!storageAlpha && [realPso rdna4TraceExtent:g local:nom exact:exact extent:traceExtent]) {
-        if ([_cb rdna4CurrentSegmentIsCompute] && ![self rdna4EnsureGfxForCompute]) return;
-        const uint32_t z3[3] = { 0u, 0u, 0u };
-        const uint32_t one3[3] = { 1u, 1u, 1u };
-        rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, one3, traceExtent, 0u);
-        const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
-        uint8_t pushBuf[RDNA4X_V4_MAX_PUSH_BYTES];
-        memset(pushBuf, 0, sizeof(pushBuf));
-        if (sp && rdna4x_v4_pack_stage_push(sp, &cin, pushBuf, sizeof(pushBuf), NULL, 0u) == 0 &&
-            [realPso rdna4V4TraceCommand:_vkCmd cb:_cb dev:_dev stageState:&_st pushBuf:pushBuf extent:traceExtent]) {
-            [self rdna4ResetComputeCache];
-            _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
-            _dispatchedAny = YES;
-            gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
-            _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
-            return;
-        }
     }
 
     /* 4. metal2vulkan-runtime compute dispatch (uniform or single-dispatch partial-TG / grid_tile). */
@@ -2933,6 +2911,10 @@ static void gm_fill_pm4_buf_tex_desc(gm_pm4_blit_tex_dir_t dir,
     gm_blit_ds_scratch_ctx_t dsScratch = { .cb = _cb, .dev = _dev };
     const bool isDS = ([dt rdna4IsDS] || dt->_pf == MTLPixelFormatX32_Stencil8 ||
                        (copyAspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u);
+    RDNA4Texture *drootDcc = dt;
+    while (drootDcc && drootDcc->_parentTex) drootDcc = drootDcc->_parentTex;
+    const bool dstHasDcc = (!drootDcc || !gm_tex_is_buf_linear(drootDcc) ||
+                            drootDcc->_ioAccelSharedVram || drootDcc->_vsOwned || drootDcc->_disp);
     const gm_sdma_buf_tex_req_t btReq = {
         .dir              = GM_SDMA_DIR_BUF_TO_TEX,
         .buf              = [sb vkBuffer],
@@ -2957,6 +2939,7 @@ static void gm_fill_pm4_buf_tex_desc(gm_pm4_blit_tex_dir_t dir,
         .sample_count     = (uint32_t)(dt->_samples ?: 1u),
         .is_3d            = (dt->_tt == MTLTextureType3D) ? true : false,
         .is_depth_stencil = isDS,
+        .img_has_dcc      = dstHasDcc,
         .dst_read_only    = dt->_hostReadOnly ? true : false,
         .host_only        = (sb->_mem.hostImported && !sb->_mem.devLocal) ? true : false,
         .scratch_alloc    = gm_blit_ds_scratch_alloc,
@@ -3064,6 +3047,10 @@ static void gm_fill_pm4_buf_tex_desc(gm_pm4_blit_tex_dir_t dir,
     gm_blit_ds_scratch_ctx_t dsScratch = { .cb = _cb, .dev = _dev };
     const bool isDS = ([st rdna4IsDS] || st->_pf == MTLPixelFormatX32_Stencil8 ||
                        (copyAspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u);
+    RDNA4Texture *srootDcc = st;
+    while (srootDcc && srootDcc->_parentTex) srootDcc = srootDcc->_parentTex;
+    const bool srcHasDcc = (!srootDcc || !gm_tex_is_buf_linear(srootDcc) ||
+                            srootDcc->_ioAccelSharedVram || srootDcc->_vsOwned || srootDcc->_disp);
     const gm_sdma_buf_tex_req_t btReq = {
         .dir              = GM_SDMA_DIR_TEX_TO_BUF,
         .buf              = [db vkBuffer],
@@ -3088,6 +3075,7 @@ static void gm_fill_pm4_buf_tex_desc(gm_pm4_blit_tex_dir_t dir,
         .sample_count     = (uint32_t)(st->_samples ?: 1u),
         .is_3d            = (st->_tt == MTLTextureType3D) ? true : false,
         .is_depth_stencil = isDS,
+        .img_has_dcc      = srcHasDcc,
         .dst_read_only    = db->_hostReadOnly ? true : false,
         .host_only        = (db->_mem.hostImported && !db->_mem.devLocal) ? true : false,
         .scratch_alloc    = gm_blit_ds_scratch_alloc,

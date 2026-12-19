@@ -12,8 +12,15 @@
 //      Darwin 24/25 multi-prologue decode + AMFIAnchor auto-skip state machine +
 //      BootKC deferred root-mount interplay).
 
+#include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_ip_dispatch_pure.h"
 #include "amd/garnet_vram_slab_bridge_pure.h"
+#include "amd/rebar_bartest_pure.h"
+#include "amd/rebar_pure.h"
+#include "amd/sdma_user_ring_pure.h"
+#include "amd/vram_pressure_pure.h"
+#include "dcn/dcn41_mall_pure.h"
+#include "dcn/dcn_odm_mst_pure.h"
 #include "webkit_mmap_hook_pure.h"
 #include "../v030/garnet_webkit_prologue_pure.h"
 
@@ -441,10 +448,168 @@ static void test_webkit_prologue_bridge() {
           m4.state() == AdaptiveHookState::kPrologueRejected);
 }
 
+static void test_navi48_multisku_boundaries() {
+    using namespace amdgpu;
+    using namespace amdgpu::ip_dispatch;
+    using namespace garnet::v030;
+
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr uint64_t kGiB = 1ull << 30;
+    constexpr uint64_t kHiReserve = 768ull * kMiB; // kVramHiTotalReserve
+
+    struct SkuCase {
+        const char *label;
+        AsicId      asicId;
+        uint16_t    deviceId;
+        uint8_t     revId;
+        uint32_t    expectedCus;
+        uint64_t    vramMiB;
+        uint64_t    bar0GiB;
+        uint32_t    umcChans;
+        uint32_t    physMallMiB;
+        uint32_t    dispMallMiB;
+        uint32_t    dispMallChans;
+        uint32_t    gcPacked;
+        uint32_t    sdmaEngines;
+        uint32_t    sdmaSlots;
+        uint32_t    expectedBarTestPts; // 4 GiB boundaries + top
+        bool        kicker;
+    };
+
+    const SkuCase cases[] = {
+        // Navi 48 (2x SDMA, GC 12.0.1)
+        { "RX 9070 XT 16G",      AsicId::Navi48, 0x7550u, 0xC0u, 64u, 16304ull, 16ull, 32u, 64u, 64u, 16u, 0x0c0001u, 2u, 4u, 4u, false },
+        { "RX 9070 16G",         AsicId::Navi48, 0x7550u, 0xC3u, 56u, 16304ull, 16ull, 32u, 64u, 64u, 16u, 0x0c0001u, 2u, 4u, 4u, false },
+        { "RX 9070 GRE 12G",     AsicId::Navi48, 0x7550u, 0xC2u, 48u, 12224ull, 16ull, 24u, 48u, 32u,  8u, 0x0c0001u, 2u, 4u, 3u, false },
+        { "AI PRO R9700 32G",    AsicId::Navi48, 0x7551u, 0xC0u, 64u, 32688ull, 32ull, 32u, 64u, 64u, 16u, 0x0c0001u, 2u, 4u, 8u, false },
+        { "AI PRO R9700S 32G",   AsicId::Navi48, 0x7551u, 0xC1u, 64u, 32688ull, 32ull, 32u, 64u, 64u, 16u, 0x0c0001u, 2u, 4u, 8u, false },
+        { "AI PRO R9600D 32G",   AsicId::Navi48, 0x7551u, 0xC8u, 64u, 32688ull, 32ull, 32u, 64u, 64u, 16u, 0x0c0001u, 2u, 4u, 8u, true  },
+        // Navi 44 (1x SDMA, GC 12.0.0)
+        { "RX 9060 XT 8G",       AsicId::Navi44, 0x7590u, 0xC0u, 32u,  8112ull,  8ull, 16u, 32u, 32u,  8u, 0x0c0000u, 1u, 2u, 2u, false },
+        { "RX 9060 XT 16G",      AsicId::Navi44, 0x7590u, 0xC0u, 32u, 16304ull, 16ull, 16u, 32u, 32u,  8u, 0x0c0000u, 1u, 2u, 4u, false },
+    };
+
+    const uint32_t zeroBm[4][2] {};
+    auto tbl = std::make_unique<IpDispatchTable>();
+    tbl->resetExtensions();
+    auto reg = std::make_unique<GarnetEngineRegistry>();
+    reg->reset();
+
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const SkuCase &c = cases[i];
+        const AsicInfo *asic = asic_from_pci(kVendorAmd, c.deviceId);
+        check(c.label, asic != nullptr && asic->id == c.asicId);
+        check("asic_is_kicker matches SKU", asic_is_kicker(c.deviceId, c.revId) == c.kicker);
+        const ActiveCuGeometry cu = asic_active_cus(c.deviceId, c.revId, 0u, zeroBm);
+        check("active CUs match SKU", cu.count == c.expectedCus);
+
+        // MALL & UMC channel boundaries (including 192-bit / 48 MiB RX 9070 GRE)
+        const uint32_t fbCh = rdna4multi::fallback_umc_channels(c.asicId, c.deviceId, c.revId);
+        const rdna4multi::MallProfile mp = rdna4multi::query_mall_profile(c.asicId, fbCh);
+        check("fallback UMC channels & MALL profile exact",
+              fbCh == c.umcChans && mp.valid &&
+              mp.physicalMallMiB == c.physMallMiB &&
+              mp.displayMallBudgetMiB == c.dispMallMiB &&
+              mp.displayMallChannels == c.dispMallChans);
+
+        // SDMA multi-engine slot gating (2x SDMA / 4 slots on Navi 48 vs 1x / 2 slots on Navi 44)
+        const uint32_t engCnt = garnet_sdma_engine_count_for_sku(c.gcPacked, c.sdmaEngines == 2u);
+        const uint32_t slots  = garnet_sdma_max_user_slots(c.gcPacked, engCnt);
+        check("SDMA engine count and user slot count match SKU",
+              engCnt == c.sdmaEngines && slots == c.sdmaSlots);
+
+        // Full-BAR ReBAR planning, dual-pool sizing, boundary points, and BAR test targets
+        const uint64_t vramBytes = c.vramMiB * kMiB;
+        const uint64_t bar0Bytes = c.bar0GiB * kGiB;
+        rdna4rebar::PlanIn pin {};
+        pin.ioLen = bar0Bytes;
+        pin.ioAddr = 0xA000000000ull;
+        pin.cfgAddr = 0xA000000000ull;
+        pin.rebarPresent = true;
+        pin.rebarBytes = bar0Bytes;
+        pin.vramBytes = vramBytes;
+        pin.hiReserve = kHiReserve;
+        pin.mapCap = rdna4rebar::map_cap_for(true);
+        pin.requireFullBar = true;
+        bool fellBack = false;
+        const rdna4rebar::PlanOut pout = rdna4rebar::plan_bar0_with_fallback(pin, &fellBack);
+        check("Full-BAR plan succeeds without fallback",
+              pout.ok && !fellBack && pout.mapLen == bar0Bytes &&
+              pout.vramLimit > 0ull && pout.vramLimit < vramBytes && pout.vramLimit <= bar0Bytes);
+
+        const uint64_t vramBase = 64ull * kMiB;
+        const rdna4rebar::Pools pools = rdna4rebar::pool_sizes(
+            vramBase, rdna4rebar::kVisAllocOffset, pout.vramLimit, vramBytes, kHiReserve);
+        check("Dual pools valid with non-empty visible & 64 MiB hi slack",
+              pools.visSize > (6ull * kGiB) && pools.hi && pools.hiSize == (64ull * kMiB));
+
+        uint64_t btTargets[rdna4rebar::kMaxBarTestTargets] {};
+        uint32_t btCount = 0u;
+        const uint32_t btSt = rdna4rebar::bartest_plan_targets(
+            true, 0ull, pools.visBase, pout.vramLimit, bar0Bytes, vramBytes,
+            rdna4rebar::kNoConsole, 0ull, btTargets, &btCount);
+        check("Full-BAR boundary targets match SKU capacity",
+              btSt == rdna4rebar::kBtOk && btCount == c.expectedBarTestPts);
+
+        // Slab arena + VRAMBumpAllocator + pressure watermark overflow safety
+        const auto slabPlan = amdgpu::vram_slab::plan_slab_arena(pools.visSize, false);
+        check("Slab arena carves 16x64 MiB chunks cleanly on Full-BAR SKU",
+              slabPlan.valid && slabPlan.chunkBytes == kSlabMaxBytes &&
+              slabPlan.chunkCount == amdgpu::vram_slab::kKernelSlabMaxChunks &&
+              slabPlan.arenaBytes == (1ull * kGiB));
+
+        VRAMBumpAllocator bump {};
+        bump.init(0x8000000000ull + pools.visBase, pools.visSize, nullptr);
+        VRAMAllocation bigAlloc {};
+        check("VRAMBumpAllocator handles full SKU pool without 32-bit truncation",
+              bump.is_inited() && bump.bytes_free() == pools.visSize &&
+              bump.alloc(slabPlan.arenaBytes, slabPlan.chunkBytes, &bigAlloc) &&
+              bigAlloc.size == slabPlan.arenaBytes);
+        bump.free(bigAlloc);
+        check("VRAMBumpAllocator restores exact pool bytes on free",
+              bump.bytes_free() == pools.visSize);
+
+        const auto pEval = garnet_vram_pressure_eval(
+            RDNA4N_VRAM_PRESSURE_NORMAL, pools.visSize, pools.visSize / 2ull,
+            pools.hiSize, pools.hiSize, 0ull, false);
+        check("VRAM pressure eval clean at 50% utilization",
+              pEval.level == RDNA4N_VRAM_PRESSURE_NORMAL &&
+              pEval.total_bytes == pools.visSize + pools.hiSize);
+
+        // v0.3.0 SKU registry acceptance for carved VRAM
+        const SkuInfo *sku = lookup_sku(kVendorAmd, c.deviceId, c.revId);
+        InstanceRegisterParams rp {};
+        rp.pciRegistryId = 0x20000000ull + i + 1ull;
+        rp.bdf = PciBdf { 0u, static_cast<uint8_t>(10u + i), 0u, 0u };
+        rp.pciVendorId = kVendorAmd;
+        rp.pciDeviceId = c.deviceId;
+        rp.pciRevId = c.revId;
+        IPBaseTable ipTbl {};
+        const uint8_t rev = (c.asicId == AsicId::Navi48) ? 1u : 0u;
+        ipTbl.setVersion(IPBlock::GC,    IPVersion { 12u, 0u, rev });
+        ipTbl.setVersion(IPBlock::GMC,   IPVersion { 12u, 0u, rev });
+        ipTbl.setVersion(IPBlock::SDMA0, IPVersion { 7u,  0u, rev });
+        ipTbl.setVersion(IPBlock::VCN,   IPVersion { 5u,  0u, 0u });
+        ipTbl.setVersion(IPBlock::DMU,   IPVersion { 4u,  0u, 1u });
+        ipTbl.base[static_cast<size_t>(IPBlock::GC)][0]    = 0x100u;
+        ipTbl.base[static_cast<size_t>(IPBlock::GMC)][0]   = 0x200u;
+        ipTbl.base[static_cast<size_t>(IPBlock::SDMA0)][0] = 0x300u;
+        ipTbl.base[static_cast<size_t>(IPBlock::VCN)][0]   = 0x400u;
+        ipTbl.base[static_cast<size_t>(IPBlock::DMU)][0]   = 0x500u;
+        rp.ipVersions = build_ip_version_set(ipTbl, true, true);
+        rp.vram = build_vram_geometry(vramBytes, vramBytes, 0xA000000000ull, bar0Bytes, sku);
+        InstanceHandle h {};
+        check("Multi-SKU carved VRAM registers in GarnetEngineRegistry",
+              sku != nullptr && reg->registerInstance(rp, *tbl, h) == RegistryStatus::kOk && h.isValid());
+    }
+    check("All 8 SKU instances co-reside in GarnetEngineRegistry", reg->activeCount() == 8u);
+}
+
 int main() {
     test_ip_dispatch_bridge();
     test_vram_slab_bridge();
     test_webkit_prologue_bridge();
+    test_navi48_multisku_boundaries();
     std::printf("v030_kern_wire_test: %d passed, %d failed\n", gPassed, gFailed);
     return gFailed ? 1 : 0;
 }

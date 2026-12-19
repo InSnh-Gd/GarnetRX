@@ -163,6 +163,7 @@ typedef struct {
     uint32_t                 sample_count;    /* 1 for single-sampled */
     bool                     is_3d;
     bool                     is_depth_stencil;
+    bool                     img_has_dcc;     /* Depth/stencil DCC surfaces never route through SDMA/CP DMA */
     bool                     dst_read_only;
     bool                     host_only;
     gm_sdma_scratch_alloc_fn scratch_alloc;   /* Required when depth/stencil copy has (buf_off & 3) != 0 */
@@ -187,6 +188,9 @@ typedef int (*gm_sdma_async_buf_tex_fn)(void *ctx,
                                         const VkBufferImageCopy *region,
                                         uint64_t seg_index,
                                         uint64_t seg_total);
+
+/* Returns true for Vulkan depth, stencil, or combined depth/stencil image formats. */
+bool gm_sdma_vk_fmt_is_depth_stencil(VkFormat fmt);
 
 /* Pure deterministic routing & chunk planner for >= 1 MiB Buffer <-> Texture copies. */
 gm_sdma_buf_tex_plan_t gm_sdma_blit_plan_buf_tex(const gm_sdma_blit_caps_t *caps,

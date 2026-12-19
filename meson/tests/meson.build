@@ -465,8 +465,11 @@ test('v030-foundations', v030_foundations_test, suite: ['host', 'v030'])
 
 v030_kern_wire_test = executable(
   'garnet-v030-kern-wire-test',
-  files('../../src/garnet/tests/v030_kern_wire_test.cpp'),
-  include_directories: [inc_garnet_src, inc_garnet_amd, inc_garnet_hosttest_shim],
+  files(
+    '../../src/garnet/tests/v030_kern_wire_test.cpp',
+    '../../src/garnet/src/amd/amdgpu_asic.cpp',
+  ),
+  include_directories: [inc_garnet_src, inc_garnet_amd, inc_garnet_dcn, inc_dcn41, inc_garnet_hosttest_shim],
   cpp_args: garnet_host_test_cpp_args,
   link_args: garnet_host_test_link_args,
 )

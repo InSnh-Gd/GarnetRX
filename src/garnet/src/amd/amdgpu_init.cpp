@@ -19,6 +19,7 @@
 #include "amdgpu_ucode_psp.h"
 #include "cp_pm4_gfx12.h"
 #include "garnet_power_policy_pure.h"
+#include "garnet_s5_shutdown_pure.h"
 #include "mes_kern_gfx.hpp"
 #include "nbif_v6_3_1.h"
 
@@ -608,23 +609,28 @@ static kern_return_t s3_restore_gart_pt(const DeviceContext &dev, BringupContext
 
 kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
                                  bool saveGartPt, bool bestEffort,
-                                 bool smuFaulted) {
+                                 bool smuFaulted, bool gpuHung) {
     if (!ctx.dev) return kIOReturnNotReady;
     if (ctx.hwSuspended) return kIOReturnSuccess;
+    if (garnet_s5::bringup_hw_suspend_fail_closed(gpuHung, bestEffort)) {
+        INIT_LOG("hw_suspend: GPU HUNG latched with bestEffort=false — failing closed");
+        return kIOReturnAborted;
+    }
+    const bool skipWaits = garnet_s5::bringup_hw_suspend_skip_waits(gpuHung, bestEffort);
     DeviceContext &dev = *ctx.dev;
 
     // 1. Stop idle DPM, unclamp GFXCLK, and tear down GFXOFF (including its workloop timer).
     //    Do NOT gate on dev.graphicsPowerQuarantined(): WillSleep/Shutdown power events set
     //    that flag right before hw_suspend to fence user submits while MP1 is still live.
-    smu_idle_dpm_stop(/*unclampGfxclk=*/!smuFaulted);
-    if (dev.smuOnline && !smuFaulted) {
+    smu_idle_dpm_stop(/*unclampGfxclk=*/!smuFaulted && !gpuHung);
+    if (dev.smuOnline && !smuFaulted && !gpuHung) {
         (void)smu_teardown_unclamp_gfxclk(dev, ctx.smu);
     }
     const kern_return_t goTeardownKr = gfx_off_teardown(dev, ctx.smu);
     ctx.gfxOffAllowed = false;
 
     // 2. Quiesce VCN before tearing down MMHUB/GC/SMU.
-    const kern_return_t vkr = vcn5::quiesce(ctx);
+    const kern_return_t vkr = vcn5::quiesce(ctx, /*forceRecovering=*/skipWaits);
     if (vkr != kIOReturnSuccess) {
         INIT_LOG("hw_suspend: vcn5::quiesce failed (%#x)%s", vkr,
                  bestEffort ? " (continuing best-effort)" : "");
@@ -635,13 +641,36 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
     //      verified awake GC after gfx_off_teardown(), while using teardownOwnsGfxOff=true
     //      so WillSleep/Shutdown runtime quarantine does not block MES unmap/halt.
     const bool gcAwakeForTeardown = rdna4gfxoff::gc_teardown_mmio_allowed(
-        smuFaulted, goTeardownKr == kIOReturnSuccess, dev.gfxoffHwAwakeForTeardown());
+        smuFaulted && !skipWaits, goTeardownKr == kIOReturnSuccess, dev.gfxoffHwAwakeForTeardown());
     if (!gcAwakeForTeardown) {
-        INIT_LOG("hw_suspend: skipping GC MMIO teardown (smuFaulted=%u goTd=%#x awake=%u)%s",
+        INIT_LOG("hw_suspend: skipping GC MMIO teardown (smuFaulted=%u goTd=%#x awake=%u hung=%u)%s",
                  smuFaulted ? 1u : 0u, static_cast<unsigned>(goTeardownKr),
-                 dev.gfxoffHwAwakeForTeardown() ? 1u : 0u,
+                 dev.gfxoffHwAwakeForTeardown() ? 1u : 0u, gpuHung ? 1u : 0u,
                  bestEffort ? " (continuing best-effort)" : "");
         if (!bestEffort) return kIOReturnNotReady;
+    } else if (skipWaits) {
+        // Hung GPU best-effort S5 fast-halt: skip all blocking SDMA/MES/KIQ/CP idle waits
+        // and perform immediate register halts only before warm-restart Mode-1 reset.
+        INIT_LOG("hw_suspend: GPU HUNG latched — running immediate best-effort halts without ring waits");
+        for (uint32_t i = 0; i < kSDMAInstanceCount; ++i) {
+            if (!ctx.sdma.instance[i].inited) continue;
+            (void)sdma_gfx_stop_instance(dev, ctx.sdma.instance[i].instance);
+            (void)sdma_engine_halt(dev, ctx.sdma.instance[i].instance, true);
+            ctx.sdma.instance[i].enabled = false;
+        }
+        ctx.kcqMapped  = false;
+        ctx.kcq.mapped = false;
+        ctx.kgqMapped  = false;
+        ctx.cp.kgq_mapped = false;
+        if (ctx.mes.pipe[0].enabled || ctx.mes.pipe[1].enabled) {
+            (void)mes_enable(dev, ctx.mes, false, /*teardownOwnsGfxOff=*/true);
+        }
+        if (ctx.cp.inited) {
+            cp_set_eop_interrupt(dev, false);
+            const bool mesStillActive = ctx.mes.pipe[0].enabled || ctx.mes.pipe[1].enabled;
+            (void)cp_enable(dev, false, mesStillActive, /*waitIdle=*/false);
+            (void)cp_compute_enable(dev, false);
+        }
     } else {
         // 3. Disable GFX12 clock gating before halting SDMA/CP/MES.
         if (ctx.rlc.inited) {
@@ -695,8 +724,14 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
         ih_fini(dev, ctx.ih);
     }
     if (ctx.psp.ringCreated) {
-        (void)psp_ta_unload_all(dev, ctx.psp);
-        (void)psp_ring_destroy(dev, ctx.psp);
+        if (skipWaits) {
+            ctx.psp.taSessions.invalidate_all_after_reset();
+            ctx.psp.ringCreated  = false;
+            ctx.psp.fenceCounter = 0u;
+        } else {
+            (void)psp_ta_unload_all(dev, ctx.psp);
+            (void)psp_ring_destroy(dev, ctx.psp);
+        }
     }
 
     // 7. Save VRAM-resident GART page table to host RAM across S3 power-off (skipped on S5).
@@ -708,8 +743,8 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
     }
 
     // 8. Notify MP1 before S3/S5 entry when requested (skipped on Runtime PM BACO path
-    //    or when a pre-existing SMU/wake fault was observed before sleep/shutdown).
-    if (sendPrepareUnload && dev.smuOnline && !smuFaulted) {
+    //    or when a pre-existing SMU/wake/GPU-HUNG fault was observed before sleep/shutdown).
+    if (sendPrepareUnload && dev.smuOnline && !smuFaulted && !gpuHung) {
         const kern_return_t sr = smu_prepare_mp1_for_unload(dev);
         if (sr != kIOReturnSuccess) {
             INIT_LOG("hw_suspend: smu_prepare_mp1_for_unload failed (%#x)%s", sr,

@@ -178,7 +178,7 @@ gmc_vram_alloc_init(DeviceContext &dev, GMCContext &gmc)
     if (gmc.vram_alloc.is_inited()) return kIOReturnSuccess;
 
     const rdna4rebar::Pools pools =
-        rdna4rebar::pool_sizes(dev.vramBase, kGMCVRAMAllocOffset, dev.vramLimit, dev.vramSizeBytes, kVramHiTotalReserve);
+        rdna4rebar::pool_sizes(dev.vramBase, kGMCVRAMAllocOffset, dev.vramLimit, gmc.real_vram_size, kVramHiTotalReserve);
     const uint64_t alloc_size = pools.visSize;
     if (alloc_size == 0ull) return kIOReturnNoMemory;
 

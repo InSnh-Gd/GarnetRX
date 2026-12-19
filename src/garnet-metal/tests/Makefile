@@ -189,31 +189,7 @@ $(addprefix $(BUILD)/,$(CORE_LINK_TESTS)): $(BUILD)/%: %.c $(CORE_OBJS) | $(BUIL
 $(BUILD)/%: %.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LDFLAGS) -o $@
 
-RT_SBT_SHADERS := $(addprefix $(BUILD)/rt-sbt-smoke.,rgen.spv rcall.spv rmiss.spv rint.spv rahit.spv rchit.spv)
-RT_TRIANGLE_SHADERS := $(addprefix $(BUILD)/rt-sbt-smoke.triangle.,rmiss.spv rchit.spv)
-
-vulkan: rt-sbt metal4-pool
-
-rt-sbt: $(BUILD)/test-rt-sbt-vulkan $(RT_SBT_SHADERS)
-	"$<" $(foreach shader,$(RT_SBT_SHADERS),"$(shader)")
-
-rt-air-raygen: $(BUILD)/test-rt-sbt-vulkan $(wordlist 2,6,$(RT_SBT_SHADERS))
-	"$<" "$(AIR_RAYGEN)" $(foreach shader,$(wordlist 2,6,$(RT_SBT_SHADERS)),"$(shader)") --air
-
-rt-air-triangle: $(BUILD)/test-rt-sbt-vulkan $(RT_TRIANGLE_SHADERS)
-	"$<" "$(AIR_RAYGEN)" $(foreach shader,$(RT_TRIANGLE_SHADERS),"$(shader)") --triangle
-
-rt-air-multi: $(BUILD)/test-rt-sbt-vulkan
-	"$<" "$(AIR_RAYGEN)" --multi
-
-rt-air-anyhit: $(BUILD)/test-rt-sbt-vulkan
-	"$<" "$(AIR_RAYGEN)" "$(AIR_ANYHIT)" --air-anyhit
-
-rt-air-procedural: $(BUILD)/test-rt-sbt-vulkan
-	"$<" "$(AIR_RAYGEN)" "$(AIR_INTERSECTION)" --air-procedural
-
-rt-air-callable: $(BUILD)/test-rt-sbt-vulkan $(BUILD)/rt-sbt-smoke.callable.rgen.spv
-	"$<" "$(BUILD)/rt-sbt-smoke.callable.rgen.spv" "$(AIR_CALLABLE)" --air-callable
+vulkan: metal4-pool
 
 metal4-pool: $(BUILD)/test-metal4-pool-vulkan
 	"$<"
@@ -221,9 +197,8 @@ metal4-pool: $(BUILD)/test-metal4-pool-vulkan
 metal4-tensor: $(BUILD)/test-mtl4-tensor
 	"$<"
 
-$(BUILD)/test-metal4-pool-vulkan $(BUILD)/test-rt-sbt-vulkan: LDFLAGS += -lvulkan
+$(BUILD)/test-metal4-pool-vulkan: LDFLAGS += -lvulkan
 $(BUILD)/test-metal4-pool-vulkan: ../garnet_mtl4_pool.h ../garnet_mtl4_pure.h ../garnet_mtl4_counter.h
-$(BUILD)/test-rt-sbt-vulkan: ../garnet_rt_sbt.h ../garnet_rt_triangle_pipeline.h ../garnet_rt_triangle_spv.h
 $(BUILD)/test-mtl4-ml: ../garnet_mtl4_ml_pure.h ../garnet_mtl4_pure.h ../garnet_tensor_pure.h
 $(BUILD)/test-compute-icb: ../garnet_icb_abi.h ../garnet_icb_expand.h ../garnet_dgc_pure.h
 $(BUILD)/test-mtl4-tensor: ../garnet_tensor_pure.h
@@ -232,10 +207,6 @@ $(BUILD)/test-m2vrt-cutover: ../garnet_m2vrt.h ../garnet_m2vrt_loader.h ../garne
 $(BUILD)/test-tensor-matrix-pure: ../garnet_tensor_matrix_pure.h ../garnet_devcaps.h
 $(BUILD)/test-radv-v021: ../garnet_radv_v021_pure.h ../garnet_mtl4_pure.h ../garnet_m2vrt_bind.h
 $(BUILD)/test-airr-synth: ../garnet_airr_synth.h
-
-$(BUILD)/rt-sbt-smoke.%.spv: rt-sbt-smoke.% | $(BUILD)
-	glslangValidator -V --target-env vulkan1.2 "$<" -o "$@"
-	spirv-val --target-env vulkan1.2 "$@"
 
 video-device: $(BUILD)/test-video-device
 	$(BUILD)/test-video-device
@@ -259,4 +230,4 @@ clean:
 	rm -rf $(BUILD)
 
 .DELETE_ON_ERROR:
-.PHONY: all core pm4 host assembled py video-device clean vulkan rt-sbt rt-air-raygen rt-air-triangle rt-air-multi rt-air-anyhit rt-air-procedural rt-air-callable metal4-pool metal4-tensor
+.PHONY: all core pm4 host assembled py video-device clean vulkan metal4-pool metal4-tensor
