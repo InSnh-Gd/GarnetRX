@@ -17,6 +17,7 @@
 
 #include "gm_native_mtl_heap_sync_state.h"
 #include "gm_native_objc_objects.h"
+#include "gm_native_sparse_prt.h"
 
 #include <cstdint>
 #include <memory>
@@ -53,6 +54,24 @@ __attribute__((visibility("hidden")))
 
 - (nullable id)newTextureWithDescriptor:(id)descriptor;
 - (nullable id)newTextureWithDescriptor:(id)descriptor offset:(NSUInteger)offset;
+
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
+                             pixelFormat:(MTLPixelFormat)pixelFormat
+                             sampleCount:(NSUInteger)sampleCount;
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
+                             pixelFormat:(MTLPixelFormat)pixelFormat
+                             sampleCount:(NSUInteger)sampleCount
+                          sparsePageSize:(NSInteger)sparsePageSize;
+
+/* Internal sparse PRT layout & atomic batch-plan hooks (hidden). */
+- (NSUInteger)gmSparsePageSizeBytes;
+- (nullable id)gmNewSparseTextureWithDescriptor:(id)descriptor
+                                          error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmUpdateSparseTextureMappings:(gm::native::NativeSparsePageTableManager &)pageTable
+                             requests:(const gm::native::SparseTileUpdateRequest *)requests
+                                count:(size_t)count
+                              outPlan:(nullable gm::native::SparseBatchPlanResult *)outPlan
+                                error:(NSError * _Nullable * _Nullable)error;
 
 /* Internal child lifecycle hooks (hidden). */
 - (void)gmReleaseAllocHandle:(uint64_t)handle;

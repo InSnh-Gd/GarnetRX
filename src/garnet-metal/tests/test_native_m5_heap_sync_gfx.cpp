@@ -43,11 +43,44 @@ static int test_heap_desc_and_buffer_align() {
 
     in.size = 4096;
     in.type = static_cast<uint64_t>(MtlHeapType::Sparse);
+    in.storage_mode = static_cast<uint64_t>(MtlStorageMode::Private);
+    CHECK(validate_heap_desc(in, out, err) == MtlStatus::Ok);
+    CHECK(out.type == MtlHeapType::Sparse);
+    CHECK(out.aligned_size == 65536ull);
+    CHECK(out.sparse_page_size_bytes == 65536u);
+
+    in.sparse_page_size = 101ull; /* MTLSparsePageSize16 */
+    CHECK(validate_heap_desc(in, out, err) == MtlStatus::Ok);
+    CHECK(out.aligned_size == 65536ull);
+    CHECK(out.sparse_page_size_bytes == 16384u);
+
+    in.sparse_page_size = 103ull; /* MTLSparsePageSize256 unsupported */
+    CHECK(validate_heap_desc(in, out, err) == MtlStatus::Unsupported);
+    in.sparse_page_size = 0ull;
+
+    in.storage_mode = static_cast<uint64_t>(MtlStorageMode::Shared);
+    CHECK(validate_heap_desc(in, out, err) == MtlStatus::InvalidArgument);
+
+    in.storage_mode = static_cast<uint64_t>(MtlStorageMode::Memoryless);
     CHECK(validate_heap_desc(in, out, err) == MtlStatus::Unsupported);
 
     in.type = static_cast<uint64_t>(MtlHeapType::Automatic);
     in.storage_mode = static_cast<uint64_t>(MtlStorageMode::Memoryless);
     CHECK(validate_heap_desc(in, out, err) == MtlStatus::Unsupported);
+
+    /* Sparse MtlHeapAllocator allows Private/64KiB metadata init and rejects auto/placement allocs. */
+    MtlHeapAllocator sp_alloc;
+    CHECK(sp_alloc.init(65536ull, 0x300000000ull, MtlStorageMode::Shared,
+                        MtlCpuCacheMode::DefaultCache, MtlHeapType::Sparse, err) == MtlStatus::InvalidArgument);
+    CHECK(sp_alloc.init(4096ull, 0x300000000ull, MtlStorageMode::Private,
+                        MtlCpuCacheMode::DefaultCache, MtlHeapType::Sparse, err) == MtlStatus::InvalidArgument);
+    CHECK(sp_alloc.init(65536ull, 0x300000000ull, MtlStorageMode::Private,
+                        MtlCpuCacheMode::DefaultCache, MtlHeapType::Sparse, err) == MtlStatus::Ok);
+    uint64_t sp_off = 0, sp_h = 0;
+    CHECK(sp_alloc.alloc_automatic(4096ull, 4096ull, sp_off, sp_h, err) == MtlStatus::InvalidArgument);
+    CHECK(sp_alloc.alloc_placement(0ull, 65536ull, 65536ull, sp_h, err) == MtlStatus::InvalidArgument);
+    CHECK(sp_alloc.validate_child_storage_mode(static_cast<uint64_t>(MtlStorageMode::Private), err) == MtlStatus::Ok);
+    CHECK(sp_alloc.validate_child_storage_mode(static_cast<uint64_t>(MtlStorageMode::Shared), err) == MtlStatus::InvalidArgument);
 
     in.storage_mode = static_cast<uint64_t>(MtlStorageMode::Private);
     in.size = UINT64_MAX;

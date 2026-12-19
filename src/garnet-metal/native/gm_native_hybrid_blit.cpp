@@ -110,9 +110,12 @@ SdmaEngineRouter::SdmaEngineRouter(uint32_t sdma_active_instance_count,
 }
 
 SdmaEngineRouter SdmaEngineRouter::for_gc_version(uint32_t gc_version,
-                                                  const char *dual_env_override) {
-    return SdmaEngineRouter(gm_native_sdma_instance_count_for_gc(gc_version),
-                            dual_env_override);
+                                                  const char *dual_env_override,
+                                                  uint32_t reported_sdma_count) {
+    const uint32_t count = (reported_sdma_count > 0u)
+        ? reported_sdma_count
+        : gm_native_sdma_instance_count_for_gc(gc_version);
+    return SdmaEngineRouter(count, dual_env_override);
 }
 
 void SdmaEngineRouter::reset() {
@@ -580,6 +583,111 @@ PitchedBufCopyRoutePlan plan_pitched_buf_copy_route(const PitchedBufCopyRouteReq
     return out;
 }
 
+BufTexBlitRoutePlan plan_buf_tex_blit_route(const gm_native_blit_buf_tex_req_t &req,
+                                            bool is_depth,
+                                            bool is_stencil,
+                                            uint32_t sdma_active_instance_count,
+                                            const char *hybrid_env_override,
+                                            const char *sdma_dual_env_override,
+                                            SdmaEngineRouter *sdma_router) {
+    BufTexBlitRoutePlan out{};
+    out.forbids_cp_dma = true;
+
+    const gm_native_blit_status_t st = gm_native_blit_plan_buf_tex(&req, &out.buf_tex_plan);
+    out.status = st;
+    if (st != GM_NATIVE_BLIT_OK) {
+        out.route = BufTexBlitRouteKind::Invalid;
+        out.detail = "buffer-texture copy validation failed";
+        return out;
+    }
+
+    /*
+     * Unconditional iron rule (never bypassed by kill-switch): depth/stencil
+     * surfaces (especially DCC-compressed) must never traverse CP DMA or SDMA.
+     */
+    if (is_depth || is_stencil) {
+        out.route = BufTexBlitRouteKind::DbFullscreenDepthDrawCopy;
+        out.forbids_cp_dma = true;
+        out.detail = req.tex_has_dcc
+            ? "DCC depth/stencil forbids CP DMA/SDMA; requires DB fullscreen depth draw-copy"
+            : "depth/stencil forbids CP DMA/SDMA; requires DB fullscreen depth draw-copy";
+        return out;
+    }
+
+    auto pick_engine = [&](uint64_t est_bytes) -> uint32_t {
+        if (sdma_router) {
+            return sdma_router->select_engine(est_bytes);
+        }
+        SdmaEngineRouter local(sdma_active_instance_count, sdma_dual_env_override);
+        return local.select_engine(est_bytes);
+    };
+
+    if (req.tex_is_linear && !req.tex_has_dcc) {
+        out.forbids_cp_dma = false;
+        out.sdma_engine = pick_engine(out.buf_tex_plan.min_required_buf_bytes);
+        out.route = BufTexBlitRouteKind::SdmaLinearCopy;
+        out.detail = "linear non-DCC color copy via SDMA COPY_LINEAR";
+        return out;
+    }
+
+    /* Never route DCC color textures through un-flagged (PTE.DCC=0) SDMA. */
+    if (req.tex_has_dcc) {
+        out.route = BufTexBlitRouteKind::ComputeBufTex;
+        out.detail = "DCC color surface requires DCC-aware compute/raw-view blit";
+        return out;
+    }
+
+    const bool hybrid_on = hybrid_blit_env_enabled(hybrid_env_override);
+    if (hybrid_on && out.buf_tex_plan.sdma_tiled_eligible && req.bpp > 0u &&
+        (out.buf_tex_plan.row_stride_bytes % req.bpp) == 0ull) {
+        const uint64_t pitch_px = out.buf_tex_plan.row_stride_bytes / req.bpp;
+        const uint64_t slice_px = pitch_px * static_cast<uint64_t>(req.height);
+        if (pitch_px > 0ull && pitch_px <= 65536ull &&
+            slice_px > 0ull && slice_px <= (1ull << 28u)) {
+            gm_native_sdma7_tiled_sw_op_t tsw{};
+            tsw.tiled_va = req.tex_gpu_va;
+            tsw.linear_va = out.buf_tex_plan.buf_start_va;
+            tsw.tiled_x = req.origin_x;
+            tsw.tiled_y = req.origin_y;
+            tsw.tiled_width = req.tex_width;
+            tsw.tiled_height = req.tex_height;
+            tsw.linear_x = 0u;
+            tsw.linear_y = 0u;
+            tsw.linear_pitch_px = static_cast<uint32_t>(pitch_px);
+            tsw.linear_slice_pitch_px = static_cast<uint32_t>(slice_px);
+            tsw.copy_width = req.width;
+            tsw.copy_height = req.height;
+            tsw.bpe = static_cast<uint8_t>(req.bpp);
+            tsw.swizzle_mode = req.tex_swizzle_mode;
+            tsw.detile = (req.dir == GM_NATIVE_BLIT_TEX_TO_BUF);
+            tsw.dcc = false;
+            if (gm_native_sdma7_build_tiled_sub_window(&tsw, out.sdma_pkt, &out.sdma_pkt_dwords)) {
+                out.sdma_pkt_valid = true;
+                out.sdma_engine = pick_engine(out.buf_tex_plan.min_required_buf_bytes);
+                out.route = BufTexBlitRouteKind::SdmaTiledSubWindow;
+                out.detail = tsw.detile
+                    ? "SDMA7 COPY_TILED_SUB_WINDOW detile (SW_64KB_2D)"
+                    : "SDMA7 COPY_TILED_SUB_WINDOW tile (SW_64KB_2D)";
+                return out;
+            }
+        }
+    }
+
+    out.route = BufTexBlitRouteKind::ComputeBufTex;
+    if (!hybrid_on) {
+        out.detail = "hybrid blit disabled by GARNET_NATIVE_HYBRID_BLIT; requires compute tiled blit";
+    } else if (req.depth > 1u) {
+        out.detail = "3D tiled slice copy requires compute buf_to_tex/tex_to_buf dispatch";
+    } else if (req.block_dim > 1u) {
+        out.detail = "block-compressed tiled copy requires compute buf_to_tex/tex_to_buf dispatch";
+    } else if (req.mip_level > 0u || req.array_slice > 0u) {
+        out.detail = "mip/array-slice tiled copy requires compute buf_to_tex/tex_to_buf dispatch";
+    } else {
+        out.detail = "unaligned or non-SW_64KB_2D tiled copy requires compute buf_to_tex/tex_to_buf dispatch";
+    }
+    return out;
+}
+
 const char *clear_route_name(ClearRoute r) {
     switch (r) {
         case ClearRoute::NoOp:                    return "NoOp";
@@ -611,6 +719,17 @@ const char *buf_copy_route_name(BufCopyRouteKind r) {
         case BufCopyRouteKind::SdmaLinear:    return "SdmaLinear";
         case BufCopyRouteKind::ComputeVec16:  return "ComputeVec16";
         case BufCopyRouteKind::ComputeByte:   return "ComputeByte";
+    }
+    return "Unknown";
+}
+
+const char *buf_tex_blit_route_name(BufTexBlitRouteKind r) {
+    switch (r) {
+        case BufTexBlitRouteKind::Invalid:                   return "Invalid";
+        case BufTexBlitRouteKind::SdmaLinearCopy:            return "SdmaLinearCopy";
+        case BufTexBlitRouteKind::SdmaTiledSubWindow:        return "SdmaTiledSubWindow";
+        case BufTexBlitRouteKind::ComputeBufTex:             return "ComputeBufTex";
+        case BufTexBlitRouteKind::DbFullscreenDepthDrawCopy: return "DbFullscreenDepthDrawCopy";
     }
     return "Unknown";
 }

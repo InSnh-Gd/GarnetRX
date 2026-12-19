@@ -40,16 +40,18 @@ struct HeapDescInput {
     uint64_t hazard_tracking_mode = 0ull; /* Default=0, Untracked=1, Tracked=2 */
     uint64_t resource_options     = 0ull;
     uint64_t type                 = static_cast<uint64_t>(MtlHeapType::Automatic);
+    uint64_t sparse_page_size     = 0ull; /* 0=default(64 KiB), 101=16 KiB, 102=64 KiB */
     uint64_t max_device_bytes     = 0ull;
 };
 
 struct ValidatedHeapDesc {
-    uint64_t        size                 = 0ull;
-    uint64_t        aligned_size         = 0ull;
-    MtlStorageMode  storage_mode         = MtlStorageMode::Private;
-    MtlCpuCacheMode cpu_cache_mode       = MtlCpuCacheMode::DefaultCache;
-    uint64_t        hazard_tracking_mode = 0ull;
-    MtlHeapType     type                 = MtlHeapType::Automatic;
+    uint64_t        size                   = 0ull;
+    uint64_t        aligned_size           = 0ull;
+    MtlStorageMode  storage_mode           = MtlStorageMode::Private;
+    MtlCpuCacheMode cpu_cache_mode         = MtlCpuCacheMode::DefaultCache;
+    uint64_t        hazard_tracking_mode   = 0ull;
+    MtlHeapType     type                   = MtlHeapType::Automatic;
+    uint32_t        sparse_page_size_bytes = 0u; /* 0 for non-sparse; 16384 or 65536 for Sparse */
 };
 
 /* Validate MTLHeapDescriptor fields and round capacity up to 4 KiB page boundary. */

@@ -9,7 +9,10 @@
 
 #include "gm_native_mtl_gfx_state.h"
 
+#import <objc/message.h>
+
 #include <algorithm>
+#include <mutex>
 #include <string>
 
 namespace {
@@ -54,6 +57,10 @@ static uint64_t align_up_u64(uint64_t v, uint64_t align) {
     MTLResourceOptions _resourceOptions;
     MTLHeapType _type;
     NSUInteger _logicalSize;
+    std::mutex _sparseMutex;
+    uint32_t _sparsePageSizeBytes;
+    uint32_t _sparseTotalPages;
+    uint32_t _sparseAllocatedPages;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -80,6 +87,11 @@ static uint64_t align_up_u64(uint64_t v, uint64_t align) {
     in.hazard_tracking_mode = static_cast<uint64_t>(hd.hazardTrackingMode);
     in.resource_options = static_cast<uint64_t>(hd.resourceOptions);
     in.type = static_cast<uint64_t>(hd.type);
+    SEL spSel = sel_registerName("sparsePageSize");
+    if ([hd respondsToSelector:spSel]) {
+        in.sparse_page_size = static_cast<uint64_t>(
+            ((NSInteger (*)(id, SEL))objc_msgSend)(hd, spSel));
+    }
     in.max_device_bytes = core->maxWorkingSetBytes;
 
     gm::native::mtl::ValidatedHeapDesc vhd;
@@ -137,6 +149,11 @@ static uint64_t align_up_u64(uint64_t v, uint64_t align) {
     _resourceOptions = hd.resourceOptions;
     _type = static_cast<MTLHeapType>(vhd.type);
     _logicalSize = static_cast<NSUInteger>(_bo.size);
+    _sparsePageSizeBytes = vhd.sparse_page_size_bytes;
+    _sparseTotalPages = (_sparsePageSizeBytes > 0u)
+                            ? static_cast<uint32_t>(_bo.size / _sparsePageSizeBytes)
+                            : 0u;
+    _sparseAllocatedPages = 0u;
     return self;
 }
 
@@ -155,11 +172,193 @@ static uint64_t align_up_u64(uint64_t v, uint64_t align) {
 - (MTLResourceOptions)resourceOptions { return _resourceOptions; }
 - (MTLHeapType)type { return _type; }
 - (NSUInteger)size { return _logicalSize; }
-- (NSUInteger)usedSize { return static_cast<NSUInteger>(_alloc.used_size()); }
+- (NSUInteger)usedSize {
+    if (_type == static_cast<MTLHeapType>(gm::native::mtl::MtlHeapType::Sparse)) {
+        std::lock_guard<std::mutex> lock(_sparseMutex);
+        return static_cast<NSUInteger>(_sparseAllocatedPages) * _sparsePageSizeBytes;
+    }
+    return static_cast<NSUInteger>(_alloc.used_size());
+}
 - (NSUInteger)currentAllocatedSize { return static_cast<NSUInteger>(_alloc.current_allocated_size()); }
 
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
+    if (_type == static_cast<MTLHeapType>(gm::native::mtl::MtlHeapType::Sparse)) {
+        std::lock_guard<std::mutex> lock(_sparseMutex);
+        return static_cast<NSUInteger>(_sparseTotalPages - _sparseAllocatedPages) * _sparsePageSizeBytes;
+    }
     return static_cast<NSUInteger>(_alloc.max_available_size_with_alignment(static_cast<uint64_t>(alignment)));
+}
+
+- (NSUInteger)gmSparsePageSizeBytes { return _sparsePageSizeBytes; }
+
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
+                             pixelFormat:(MTLPixelFormat)pixelFormat
+                             sampleCount:(NSUInteger)sampleCount {
+    const NSInteger pageEnum = (_sparsePageSizeBytes == gm::native::kSparsePageSize16KiB)
+                                   ? static_cast<NSInteger>(gm::native::SparsePageSize::Size16KiB)
+                                   : static_cast<NSInteger>(gm::native::SparsePageSize::Size64KiB);
+    return [self sparseTileSizeWithTextureType:textureType
+                                   pixelFormat:pixelFormat
+                                   sampleCount:sampleCount
+                                sparsePageSize:pageEnum];
+}
+
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
+                             pixelFormat:(MTLPixelFormat)pixelFormat
+                             sampleCount:(NSUInteger)sampleCount
+                          sparsePageSize:(NSInteger)sparsePageSize {
+    gm::native::SparseTextureDesc sp;
+    sp.texture_type = static_cast<gm::native::TextureType>(static_cast<uint32_t>(textureType));
+    sp.pixel_format = static_cast<gm::native::PixelFormat>(static_cast<uint32_t>(pixelFormat));
+    if (sparsePageSize == 0 ||
+        sparsePageSize == static_cast<NSInteger>(gm::native::SparsePageSize::Size64KiB)) {
+        sp.page_size = gm::native::SparsePageSize::Size64KiB;
+    } else if (sparsePageSize == static_cast<NSInteger>(gm::native::SparsePageSize::Size16KiB)) {
+        sp.page_size = gm::native::SparsePageSize::Size16KiB;
+    } else {
+        return MTLSizeMake(0, 0, 0);
+    }
+    sp.width = 1u;
+    sp.height = 1u;
+    sp.depth = 1u;
+    sp.mipmap_levels = 1u;
+    sp.array_length =
+        (textureType == MTLTextureTypeCube || textureType == MTLTextureTypeCubeArray) ? 6u : 1u;
+    sp.sample_count = static_cast<uint32_t>(sampleCount ? sampleCount : 1u);
+
+    gm::native::SparseTextureLayout layout;
+    if (gm::native::compute_sparse_texture_layout(sp, layout, nullptr) !=
+            gm::native::SparsePrtStatus::Ok ||
+        !layout.valid) {
+        return MTLSizeMake(0, 0, 0);
+    }
+    return MTLSizeMake(layout.tile_width_px, layout.tile_height_px, layout.tile_depth_px);
+}
+
+- (nullable id)gmNewSparseTextureWithDescriptor:(id)descriptor
+                                          error:(NSError * _Nullable * _Nullable)error {
+    if (_type != static_cast<MTLHeapType>(gm::native::mtl::MtlHeapType::Sparse)) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"gmNewSparseTextureWithDescriptor requires MTLHeapTypeSparse");
+        }
+        return nil;
+    }
+    if (!descriptor || ![descriptor isKindOfClass:[MTLTextureDescriptor class]]) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"newTextureWithDescriptor requires a valid MTLTextureDescriptor");
+        }
+        return nil;
+    }
+    MTLTextureDescriptor *td = static_cast<MTLTextureDescriptor *>(descriptor);
+    std::string err;
+    if (_alloc.validate_child_storage_mode(static_cast<uint64_t>(td.storageMode), err) !=
+        gm::native::mtl::MtlStatus::Ok) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithUTF8String:err.c_str()]);
+        }
+        return nil;
+    }
+    gm::native::SparseTextureDesc sp;
+    sp.texture_type = static_cast<gm::native::TextureType>(static_cast<uint32_t>(td.textureType));
+    sp.pixel_format = static_cast<gm::native::PixelFormat>(static_cast<uint32_t>(td.pixelFormat));
+    sp.page_size = (_sparsePageSizeBytes == gm::native::kSparsePageSize16KiB)
+                       ? gm::native::SparsePageSize::Size16KiB
+                       : gm::native::SparsePageSize::Size64KiB;
+    sp.width = static_cast<uint32_t>(td.width);
+    sp.height = static_cast<uint32_t>(td.height);
+    sp.depth = static_cast<uint32_t>(td.depth);
+    sp.mipmap_levels = static_cast<uint32_t>(td.mipmapLevelCount);
+    sp.array_length = static_cast<uint32_t>(td.arrayLength);
+    sp.sample_count = static_cast<uint32_t>(td.sampleCount);
+
+    gm::native::SparseTextureLayout layout;
+    const auto lst = gm::native::compute_sparse_texture_layout(sp, layout, &err);
+    if (lst != gm::native::SparsePrtStatus::Ok || !layout.valid) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithFormat:@"sparse texture layout rejected (%s): %s",
+                                              gm::native::sparse_prt_status_name(lst),
+                                              err.c_str()]);
+        }
+        return nil;
+    }
+
+    /* shortcut: NativeComputeRunner lacks va_range_alloc + AMDGPU_VM_PAGE_PRT reservation ioctl;
+     * fail closed instead of faking a contiguous BO as a sparse PRT texture. */
+    if (error) {
+        *error = gm::native::mtl::make_native_objc_error(
+            1, [NSString stringWithFormat:
+                @"UNSUPPORTED: sparse texture VA reservation (vbytes=%llu, tiles=%llu, first_tail_mip=%u) requires NativeComputeRunner AMDGPU_VM_PAGE_PRT ioctl wiring",
+                static_cast<unsigned long long>(layout.total_virtual_bytes),
+                static_cast<unsigned long long>(layout.total_addressable_tiles),
+                layout.first_mip_in_tail]);
+    }
+    return nil;
+}
+
+- (BOOL)gmUpdateSparseTextureMappings:(gm::native::NativeSparsePageTableManager &)pageTable
+                             requests:(const gm::native::SparseTileUpdateRequest *)requests
+                                count:(size_t)count
+                              outPlan:(nullable gm::native::SparseBatchPlanResult *)outPlan
+                                error:(NSError * _Nullable * _Nullable)error {
+    if (_type != static_cast<MTLHeapType>(gm::native::mtl::MtlHeapType::Sparse)) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"updateTextureMappings requires MTLHeapTypeSparse");
+        }
+        return NO;
+    }
+    if (!pageTable.is_initialized() || pageTable.heap_bo_handle() != _bo.kms_handle) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"sparse page table is uninitialized or bound to a different heap BO");
+        }
+        return NO;
+    }
+    if (count > 0u && !requests) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"sparse tile update requests pointer is null");
+        }
+        return NO;
+    }
+
+    /* Plan on a shadow copy so live tracker state never diverges when the VM ioctl is unavailable. */
+    gm::native::NativeSparsePageTableManager shadow = pageTable;
+    gm::native::SparseBatchPlanResult plan = shadow.plan_and_apply_batch(requests, count);
+    if (outPlan) {
+        *outPlan = plan;
+    }
+    if (!plan.valid) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithFormat:@"sparse tile mapping rejected (%s): %s",
+                                              gm::native::sparse_prt_status_name(plan.status),
+                                              plan.error.c_str()]);
+        }
+        return NO;
+    }
+    if (plan.va_ops.empty()) {
+        return YES;
+    }
+
+    /* shortcut: NativeComputeRunner lacks AMDGPU_VA_OP_{REPLACE,CLEAR} + GL2/UTCL2 VM-invalidate
+     * ioctl wiring; fail closed without mutating tracked residency or faking success. */
+    if (error) {
+        *error = gm::native::mtl::make_native_objc_error(
+            1, [NSString stringWithFormat:
+                @"UNSUPPORTED: sparse tile mapping planned %zu VA ops (mapped=%llu, unmapped=%llu, vm_inv=%d, utcl2_inv=%d, gl2_inv=%d) but NativeComputeRunner lacks live AMDGPU_VA_OP ioctl",
+                plan.va_ops.size(),
+                static_cast<unsigned long long>(plan.tiles_mapped),
+                static_cast<unsigned long long>(plan.tiles_unmapped),
+                plan.hazard_flags.vm_invalidation_required ? 1 : 0,
+                plan.hazard_flags.utcl2_invalidate_required ? 1 : 0,
+                plan.hazard_flags.gl2_invalidate_required ? 1 : 0]);
+    }
+    return NO;
 }
 
 - (void)makeAliasable {
@@ -197,7 +396,8 @@ static uint64_t align_up_u64(uint64_t v, uint64_t align) {
                               hasOffset:(BOOL)hasOffset
                                  offset:(NSUInteger)offset {
     GarnetDevice *dev = self.device;
-    if (!_core || !dev || length == 0) {
+    if (!_core || !dev || length == 0 ||
+        _type == static_cast<MTLHeapType>(gm::native::mtl::MtlHeapType::Sparse)) {
         return nil;
     }
     const uint64_t childSM = storage_mode_from_options(options, _storageMode);
@@ -318,6 +518,12 @@ static uint64_t align_up_u64(uint64_t v, uint64_t align) {
     GarnetDevice *dev = self.device;
     if (!_core || !dev || !descriptor || ![descriptor isKindOfClass:[MTLTextureDescriptor class]]) {
         return nil;
+    }
+    if (_type == static_cast<MTLHeapType>(gm::native::mtl::MtlHeapType::Sparse)) {
+        if (hasOffset) {
+            return nil;
+        }
+        return [self gmNewSparseTextureWithDescriptor:descriptor error:nil];
     }
     MTLTextureDescriptor *td = static_cast<MTLTextureDescriptor *>(descriptor);
     std::string err;
