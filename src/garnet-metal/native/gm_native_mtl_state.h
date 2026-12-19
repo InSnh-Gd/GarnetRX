@@ -17,8 +17,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
+#if defined(__APPLE__)
+#include <stdlib.h>
+#endif
 
 namespace gm::native::mtl {
 
@@ -142,9 +147,91 @@ struct PipelineVariantKeyHash {
 /* Classify a newLibraryWithData: payload without touching the bitcode parser. */
 LibraryContainerKind classify_library_data(const uint8_t *data, size_t size);
 
-/* Honest capability check for MTLDevice supportsFamily:.
- * Currently returns false because render/texture/heap/RT pipelines are not yet
- * wired in the pure-native Objective-C++ shell. */
+/* Explicit subsystem readiness flags driving honest supportsFamily:/supportsMetal3/supportsMac2. */
+struct NativeCapabilityMatrix {
+    bool compute_ready     = false; /* Compute queue, buffer, library, pipeline, blit */
+    bool render_ready      = false; /* Render pipelines/encoder, textures, samplers, DS, drawable */
+    bool tiled_blit_ready  = false; /* Private tiled texture<->buffer/texture blit + resolve */
+    bool sparse_heap_ready = false; /* Heaps + placement/aliasing + sparse PRT textures */
+    bool mesh_tess_ready   = false; /* Object/Mesh/Tessellation live wiring */
+    bool rt_ready          = false; /* Hardware ray tracing BLAS/TLAS/IFT live wiring */
+    bool fx_ready          = false; /* MetalFX / FSR 3.1.6 live verification */
+    bool wmma_ready        = false; /* Metal 4 WMMA / tensor / counter heap conformance */
+    bool is_window_server  = false; /* WindowServer isolation (Metal 4 & cap override refused) */
+};
+
+inline bool is_current_process_window_server() {
+#if defined(__APPLE__)
+    const char *prog = getprogname();
+    return prog != nullptr && std::strcmp(prog, "WindowServer") == 0;
+#else
+    return false;
+#endif
+}
+
+/* Default conservative matrix used by parameterless capability queries.
+ * All unverified/incomplete subsystems stay honestly false (fail-closed NO). */
+inline NativeCapabilityMatrix default_native_capability_matrix() {
+    NativeCapabilityMatrix m;
+    m.is_window_server = is_current_process_window_server();
+    return m;
+}
+
+/* Diagnostic-only probe switch: GARNET_NATIVE_CAP_OVERRIDE=1 (default OFF; ignored
+ * in WindowServer) lets isolated real-app gap-probing observe which unimplemented
+ * selectors apps actually call. Never flips default-OFF capabilities on. */
+inline bool native_cap_override_enabled(bool is_window_server, const char *cap_override_env) {
+    if (is_window_server) {
+        return false;
+    }
+    return cap_override_env != nullptr &&
+           cap_override_env[0] == '1' &&
+           cap_override_env[1] == '\0';
+}
+
+/* Single authoritative family decision shared by supports_gpu_family(),
+ * supports_gpu_family_m5_apps(), supportsFamily:, supportsMetal3, and supportsMac2.
+ * Apple1..10 (1001..1010) and unknown enums ALWAYS return false even under override.
+ * Metal4 (5002) ALWAYS returns false in WindowServer even under override. */
+inline bool eval_supports_gpu_family(int64_t mtl_gpu_family,
+                                     const NativeCapabilityMatrix &caps,
+                                     const char *cap_override_env = nullptr) {
+    if (mtl_gpu_family >= 1001 && mtl_gpu_family <= 1010) {
+        return false;
+    }
+
+    const bool known_mac_common =
+        (mtl_gpu_family >= 2001 && mtl_gpu_family <= 2002) || /* Mac1..2 */
+        (mtl_gpu_family >= 3001 && mtl_gpu_family <= 3003) || /* Common1..3 */
+        (mtl_gpu_family >= 4001 && mtl_gpu_family <= 4002);   /* MacCatalyst1..2 */
+    const bool is_metal3 = (mtl_gpu_family == 5001);
+    const bool is_metal4 = (mtl_gpu_family == 5002);
+    if (!known_mac_common && !is_metal3 && !is_metal4) {
+        return false;
+    }
+    if (is_metal4 && caps.is_window_server) {
+        return false;
+    }
+    if (native_cap_override_enabled(caps.is_window_server, cap_override_env)) {
+        return true;
+    }
+
+    const bool mac2_ready = caps.compute_ready &&
+                            caps.render_ready &&
+                            caps.tiled_blit_ready &&
+                            caps.sparse_heap_ready;
+    if (known_mac_common) {
+        return mac2_ready;
+    }
+    if (is_metal3) {
+        return mac2_ready && caps.mesh_tess_ready && caps.rt_ready;
+    }
+    return mac2_ready && caps.mesh_tess_ready && caps.rt_ready &&
+           caps.fx_ready && caps.wmma_ready;
+}
+
+/* Honest capability check for MTLDevice supportsFamily:, backed by
+ * eval_supports_gpu_family() and default_native_capability_matrix(). */
 bool supports_gpu_family(int64_t mtl_gpu_family);
 
 /* Map MtlbFunctionEntry::type (0..8) to Apple MTLFunctionType (0 if unknown). */

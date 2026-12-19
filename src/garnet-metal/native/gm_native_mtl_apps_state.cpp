@@ -3,8 +3,10 @@
  * Copyright (c) 2026 Garnet Contributors.
  */
 #include "gm_native_mtl_apps_state.h"
+#include "gm_native_mtl_state.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <unordered_map>
@@ -371,16 +373,13 @@ uint8_t wmma_dtype_to_meta_enum(NativeWmmaDtype dtype) {
 
 bool supports_gpu_family_m5_apps(int64_t mtl_gpu_family) {
     /*
-     * Honest capability audit:
-     * Pure-native GarnetMetal M5 Real-App Bridge supports Compute, Buffer,
-     * Runtime MSL->AIR Library, Function Constants, MLX WMMA, Render/Texture/IOSurface,
-     * and Metal 4 Core compute/tensor. However, heaps, full RT acceleration structures,
-     * argument-buffer Tier-2 full conformance, and Apple* TBDR tile families are NOT
-     * all wired yet. Do NOT claim Mac2, Common*, Apple*, or Metal3/4 family conformance
-     * until the remaining heap/sync/RT gates are complete.
+     * Single shared capability evaluator (no drift against supports_gpu_family()).
+     * GARNET_NATIVE_CAP_OVERRIDE=1 (default OFF; ignored in WindowServer) is
+     * strictly diagnostic-only for isolated real-app gap probing.
      */
-    (void)mtl_gpu_family;
-    return false;
+    return eval_supports_gpu_family(mtl_gpu_family,
+                                    default_native_capability_matrix(),
+                                    std::getenv("GARNET_NATIVE_CAP_OVERRIDE"));
 }
 
 uint64_t hash_msl_source_key(const std::string &source,

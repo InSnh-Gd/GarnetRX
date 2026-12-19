@@ -49,6 +49,7 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
                                  length:(NSUInteger)length
                                 options:(MTLResourceOptions)options
                             deallocator:(void (^ _Nullable)(void *pointer, NSUInteger length))deallocator;
+- (BOOL)supportsMac2;
 - (BOOL)supportsMetal3;
 @end
 

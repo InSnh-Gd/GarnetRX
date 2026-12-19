@@ -138,8 +138,10 @@ bool compute_fx_groups_2d(uint32_t width,
 /* Map NativeWmmaDtype -> canonical integer tag matching gm_wmma_gemm_dtype (0..5), or 0xFF. */
 uint8_t wmma_dtype_to_meta_enum(NativeWmmaDtype dtype);
 
-/* Honest capability query for M5 Real-App bridge: reports YES only for GPU families whose
- * required surface is genuinely wired (does not claim RT, Apple*, or full Metal4 conformance). */
+/* Honest capability query for M5 Real-App bridge: delegates to the single shared
+ * eval_supports_gpu_family() helper in gm_native_mtl_state.h so supportsFamily:,
+ * supportsMetal3, and supportsMac2 never drift (Apple* always false; Metal4 always
+ * false in WindowServer; GARNET_NATIVE_CAP_OVERRIDE=1 is diagnostic-only). */
 bool supports_gpu_family_m5_apps(int64_t mtl_gpu_family);
 
 /* Build a compact deterministic string key for MSL source caching. */
