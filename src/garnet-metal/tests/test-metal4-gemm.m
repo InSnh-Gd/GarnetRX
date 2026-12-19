@@ -1,7 +1,8 @@
 // Metal 4 matmul2d GEMM correctness and throughput fixture (macOS 26+).
 // Build via: bash src/garnet-metal/tests/run-metal-test.sh --build-only metal4-gemm <out>
-// Run:       GARNET_METAL4=1 <out>/test-metal4-gemm [--system|--reference|--bundle PATH]
+// Run:       GARNET_METAL4=1 <out>/test-metal4-gemm [--system|--reference|--bundle PATH|--check-bundle PATH]
 //                                                   [--variant NAME] [--dtype NAME] [--size NAME] [--mixed] [--no-random]
+// Host bundle check (no GPU): <out>/test-metal4-gemm --check-bundle PATH
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <Metal/MTL4ArgumentTable.h>
@@ -63,6 +64,26 @@ static void failf(const char *msg) {
 
 static void require_ok(BOOL cond, const char *msg) {
     if (!cond) failf(msg);
+}
+
+static NSString *canonical_bundle_path(const char *bundlePath) {
+    if (!bundlePath || !bundlePath[0]) return nil;
+    char *resolved = realpath(bundlePath, NULL);
+    if (!resolved) return nil;
+    NSString *path = [NSString stringWithUTF8String:resolved];
+    free(resolved);
+    return path;
+}
+
+static Class load_garnet_device_class(const char *bundlePath) {
+    NSString *resolvedPath = canonical_bundle_path(bundlePath);
+    require_ok(resolvedPath != nil, "bundle path is missing or inaccessible");
+    NSBundle *bundle = [NSBundle bundleWithPath:resolvedPath];
+    NSError *loadErr = nil;
+    require_ok(bundle && [bundle loadAndReturnError:&loadErr], "failed to load GarnetMetal.bundle");
+    Class cls = [bundle classNamed:@"GarnetDevice"];
+    require_ok(cls != Nil, "GarnetDevice class missing");
+    return cls;
 }
 
 static double now_sec(void) {
@@ -199,6 +220,7 @@ typedef struct {
 } GemmSize;
 
 static const GemmSize kSizes[] = {
+    { "ragged", 67, 131, 95, 1 },
     { "512x8",  512,  512,  512, 8 },
     { "2048",  2048, 2048, 2048, 1 },
     { "4096",  4096, 4096, 4096, 1 },
@@ -238,7 +260,7 @@ static int exact_a_val(const GemmDtype *dt, uint32_t r, uint32_t k, uint32_t K) 
     }
     const uint32_t j = k & 15u;
     if (dt->isUnsigned) {
-        if (k == K - 1u) return (int)((r * 7u + 1u) % 5u);
+        if (k == K - 1u) return (K % 16u ? 240 : 0) + (int)((r * 7u + 1u) % 5u);
         return (int)((r * 3u + j * 5u) % 5u);
     }
     if (k == K - 1u) return (int)((r * 7u + 1u) % 5u) - 2;
@@ -254,11 +276,17 @@ static int exact_b_val(const GemmDtype *dt, uint32_t k, uint32_t c, uint32_t K) 
         return ((c + blk + pair) & 1u) ? 1 : -1;
     }
     const uint32_t j = k & 15u;
-    if (dt->isUnsigned) return (int)((j * 7u + c * 11u) % 5u);
+    if (dt->isUnsigned) return (K % 16u && k == K - 1u ? 160 : 0) + (int)((j * 7u + c * 11u) % 5u);
     return (int)((j * 7u + c * 11u) % 5u) - 2;
 }
 
 static int64_t exact_ref_cell(const GemmDtype *dt, uint32_t r, uint32_t c, uint32_t K) {
+    if (K % 16u) {
+        int64_t sum = 0;
+        for (uint32_t k = 0; k < K; ++k)
+            sum += (int64_t)exact_a_val(dt, r, k, K) * exact_b_val(dt, k, c, K);
+        return sum;
+    }
     if (dt->lowPrecAcc) {
         int64_t sum = 0;
         for (uint32_t k = 0; k < 16u && k < K; ++k)
@@ -718,10 +746,11 @@ static bool filter_matches(const char *filter, const char *name) {
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
-        "Usage: %s [--system|--reference|--bundle PATH] [--variant LIST] [--dtype LIST] [--size LIST] [--mixed] [--no-random]\n"
-        "  Variants: 16x16_1,32x32_1,64x64_4,128x64_4,128x64_8,128x128_8\n"
+        "Usage: %s [--system|--reference|--bundle PATH|--check-bundle PATH] [--variant LIST] [--dtype LIST] [--size LIST] [--mixed] [--no-random]\n"
+        "  --check-bundle PATH resolves PATH, loads the bundle, and verifies GarnetDevice and Metal 4 selectors (no GPU work)\n"
+        "  Variants: 16x16_1,32x32_1,64x64_4,128x64_4,128x64_8,128x128_4,128x128_8\n"
         "  Dtypes:   f16,bf16,i8,u8,f16_f16,bf16_bf16 (e4m3/e5m2 deferred: no FP8 MTLTensorDataType in macOS SDK)\n"
-        "  Sizes:    512x8,2048,4096\n",
+        "  Sizes:    512x8,2048,4096,ragged (67x131x95, explicit only)\n",
         prog);
 }
 
@@ -738,6 +767,7 @@ int main(int argc, const char **argv) {
             bool runMixed = false;
             bool explicitGemm = false;
             bool runRandom = true;
+            bool checkBundleOnly = false;
 
             for (int i = 1; i < argc; ++i) {
                 if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -749,6 +779,9 @@ int main(int argc, const char **argv) {
                     bundlePath = NULL; reference = true;
                 } else if (strcmp(argv[i], "--bundle") == 0 && i + 1 < argc) {
                     bundlePath = argv[++i];
+                } else if (strcmp(argv[i], "--check-bundle") == 0 && i + 1 < argc) {
+                    bundlePath = argv[++i];
+                    checkBundleOnly = true;
                 } else if (strcmp(argv[i], "--variant") == 0 && i + 1 < argc) {
                     variantFilter = argv[++i]; explicitGemm = true;
                 } else if (strcmp(argv[i], "--dtype") == 0 && i + 1 < argc) {
@@ -765,6 +798,28 @@ int main(int argc, const char **argv) {
                 }
             }
 
+            if (checkBundleOnly) {
+                Class cls = load_garnet_device_class(bundlePath);
+                require_ok([cls instancesRespondToSelector:@selector(supportsFamily:)],
+                           "GarnetDevice supportsFamily: selector missing");
+                require_ok([cls instancesRespondToSelector:@selector(newCompilerWithDescriptor:error:)],
+                           "Metal 4 newCompilerWithDescriptor:error: selector missing");
+                require_ok([cls instancesRespondToSelector:@selector(newMTL4CommandQueue)],
+                           "Metal 4 newMTL4CommandQueue selector missing");
+                require_ok([cls instancesRespondToSelector:@selector(newCommandAllocator)],
+                           "Metal 4 newCommandAllocator selector missing");
+                require_ok([cls instancesRespondToSelector:@selector(newCommandBuffer)],
+                           "Metal 4 newCommandBuffer selector missing");
+                require_ok([cls instancesRespondToSelector:@selector(newSharedEvent)],
+                           "Metal 4 newSharedEvent selector missing");
+                require_ok([cls instancesRespondToSelector:@selector(newCounterHeapWithDescriptor:error:)],
+                           "Metal 4 newCounterHeapWithDescriptor:error: selector missing");
+                require_ok([cls instancesRespondToSelector:@selector(newArgumentTableWithDescriptor:error:)],
+                           "Metal 4 newArgumentTableWithDescriptor:error: selector missing");
+                puts("METAL4_GEMM_BUNDLE_PASS");
+                return 0;
+            }
+
             if (dtypeFilter && (filter_matches(dtypeFilter, "e4m3") ||
                                 filter_matches(dtypeFilter, "e5m2") ||
                                 filter_matches(dtypeFilter, "fp8"))) {
@@ -777,11 +832,7 @@ int main(int argc, const char **argv) {
 
             id<MTLDevice> device = nil;
             if (bundlePath) {
-                NSBundle *bundle = [NSBundle bundleWithPath:@(bundlePath)];
-                NSError *loadErr = nil;
-                require_ok(bundle && [bundle loadAndReturnError:&loadErr], "failed to load GarnetMetal.bundle");
-                Class cls = [bundle classNamed:@"GarnetDevice"];
-                require_ok(cls != Nil, "GarnetDevice class missing");
+                Class cls = load_garnet_device_class(bundlePath);
                 device = create_garnet_device(cls);
             } else {
                 device = MTLCreateSystemDefaultDevice();
@@ -818,6 +869,7 @@ int main(int argc, const char **argv) {
             require_ok(table != nil, "argument table creation failed");
 
             bool anyFail = false;
+            bool ranGemm = false;
             bool full4096Checked[sizeof(kDtypes) / sizeof(kDtypes[0])] = { false };
             bool randomChecked[sizeof(kDtypes) / sizeof(kDtypes[0])] = { false };
 
@@ -840,7 +892,9 @@ int main(int argc, const char **argv) {
 
                     for (size_t si = 0; si < sizeof(kSizes) / sizeof(kSizes[0]); ++si) {
                         const GemmSize *sz = &kSizes[si];
+                        if (!sizeFilter && sz->K % 16u) continue;
                         if (!filter_matches(sizeFilter, sz->name)) continue;
+                        ranGemm = true;
 
                         @autoreleasepool {
                             const size_t aBytes = (size_t)sz->M * sz->K * dt->inBytes;
@@ -997,6 +1051,7 @@ int main(int argc, const char **argv) {
                     }
                 }
             }
+            require_ok(ranGemm, "no matching GEMM pipeline ran");
             return anyFail ? 1 : 0;
         }
     }
