@@ -43,6 +43,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -305,8 +306,36 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
                        gm::native::mtl::kMaxThreadgroupAxis);
 }
 
+- (gm::native::mtl::NativeCapabilityMatrix)gmCapabilityMatrix {
+    gm::native::mtl::NativeCapabilityMatrix caps;
+    caps.is_window_server = gm::native::mtl::is_current_process_window_server();
+    if (_core && _ready) {
+        caps.compute_ready = (_core->runner && _core->runner->is_initialized());
+        caps.render_ready = _core->surfaceCtxReady;
+    }
+    /* Keep unverified/incomplete subsystems honestly false so supportsFamily:,
+     * supportsMetal3, and supportsMac2 never claim unimplemented conformance. */
+    caps.tiled_blit_ready = false;
+    caps.sparse_heap_ready = false;
+    caps.mesh_tess_ready = false;
+    caps.rt_ready = false;
+    caps.fx_ready = false;
+    caps.wmma_ready = false;
+    return caps;
+}
+
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
-    return gm::native::mtl::supports_gpu_family(static_cast<int64_t>(gpuFamily)) ? YES : NO;
+    const gm::native::mtl::NativeCapabilityMatrix caps = [self gmCapabilityMatrix];
+    const char *env = std::getenv("GARNET_NATIVE_CAP_OVERRIDE");
+    if (gm::native::mtl::native_cap_override_enabled(caps.is_window_server, env)) {
+        static std::once_flag sOverrideLogOnce;
+        std::call_once(sOverrideLogOnce, []() {
+            NSLog(@"GarnetNative: DIAGNOSTIC GARNET_NATIVE_CAP_OVERRIDE=1 active "
+                  @"(gap-probe only; default remains OFF; Apple* and WindowServer stay restricted)");
+        });
+    }
+    return gm::native::mtl::eval_supports_gpu_family(
+               static_cast<int64_t>(gpuFamily), caps, env) ? YES : NO;
 }
 
 - (uint64_t)unsupportedSelectorCalls {
@@ -328,6 +357,10 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         };
     }
     const gm_native_gpu_profile_t &prof = _core->runner->gpu_profile();
+    const gm::native::mtl::NativeCapabilityMatrix caps = [self gmCapabilityMatrix];
+    const char *capEnv = std::getenv("GARNET_NATIVE_CAP_OVERRIDE");
+    const bool capOverrideActive =
+        gm::native::mtl::native_cap_override_enabled(caps.is_window_server, capEnv);
     return @{
         @"ready" : @YES,
         @"name" : _deviceName,
@@ -343,6 +376,21 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         @"vram_vis_size_kb" : @(_core->barInfo.vram_vis_size_kb),
         @"visible_pct" : @(_core->barInfo.visible_pct),
         @"unsupported_selector_calls" : @(self.unsupportedSelectorCalls),
+        @"capabilities" : @{
+            @"compute_ready" : @(caps.compute_ready),
+            @"render_ready" : @(caps.render_ready),
+            @"tiled_blit_ready" : @(caps.tiled_blit_ready),
+            @"sparse_heap_ready" : @(caps.sparse_heap_ready),
+            @"mesh_tess_ready" : @(caps.mesh_tess_ready),
+            @"rt_ready" : @(caps.rt_ready),
+            @"fx_ready" : @(caps.fx_ready),
+            @"wmma_ready" : @(caps.wmma_ready),
+            @"is_window_server" : @(caps.is_window_server),
+            @"cap_override_active" : @(capOverrideActive),
+            @"supports_mac2" : @(gm::native::mtl::eval_supports_gpu_family(2002, caps, capEnv)),
+            @"supports_metal3" : @(gm::native::mtl::eval_supports_gpu_family(5001, caps, capEnv)),
+            @"supports_metal4" : @(gm::native::mtl::eval_supports_gpu_family(5002, caps, capEnv)),
+        },
         @"subsystems" : build_subsystem_snapshot(*_core->runner, _core->barInfo),
     };
 }

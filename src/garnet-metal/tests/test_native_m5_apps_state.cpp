@@ -8,6 +8,7 @@
  * config & grid math, MLX WMMA enum mapping, honest family audit, MSL cache key).
  */
 #include "native/gm_native_mtl_apps_state.h"
+#include "native/gm_native_mtl_state.h"
 
 #include <cassert>
 #include <cstdio>
@@ -201,10 +202,15 @@ static void test_wmma_enum_family_and_msl_key() {
     assert(wmma_dtype_to_meta_enum(NativeWmmaDtype::Fp8E5m2) == 5u);
     assert(wmma_dtype_to_meta_enum(NativeWmmaDtype::None) == 0xFFu);
 
-    /* Honest capability query: must not lie about unimplemented families. */
-    assert(!supports_gpu_family_m5_apps(5001)); /* Metal3 */
-    assert(!supports_gpu_family_m5_apps(2002)); /* Mac2 */
-    assert(!supports_gpu_family_m5_apps(1009)); /* Apple9 */
+    /* Honest capability query: single shared helper parity (no drift). */
+    const int64_t kFamilies[] = {
+        1001, 1006, 1009, 1010, 2001, 2002, 3001, 3003, 4001, 4002, 5001, 5002, 9999,
+    };
+    const NativeCapabilityMatrix defCaps = default_native_capability_matrix();
+    for (int64_t fam : kFamilies) {
+        assert(!supports_gpu_family_m5_apps(fam));
+        assert(supports_gpu_family_m5_apps(fam) == eval_supports_gpu_family(fam, defCaps, nullptr));
+    }
 
     const uint64_t k1 = hash_msl_source_key("kernel void a(){}", 0x30001ull, true);
     const uint64_t k2 = hash_msl_source_key("kernel void a(){}", 0x30001ull, true);

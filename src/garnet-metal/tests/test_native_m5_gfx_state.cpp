@@ -376,6 +376,168 @@ int test_texture_blit_validation() {
     return 0;
 }
 
+int test_vertex_format_table() {
+    ++g_tests_run;
+    uint32_t seen_gm_mask = 0u;
+    uint32_t recognized = 0u;
+    uint32_t lowered = 0u;
+    for (uint32_t fmt = 1u; fmt <= 54u; ++fmt) {
+        const auto *vt = lookup_mtl_vertex_format(fmt);
+        if (fmt == 43u || fmt == 44u) {
+            CHECK(vt == nullptr);
+            CHECK(mtl_vertex_format_to_gm_vtx_fmt(fmt) == 0u);
+            continue;
+        }
+        CHECK(vt != nullptr);
+        CHECK(vt->mtl_format == fmt && vt->components >= 1u && vt->components <= 4u);
+        CHECK(vt->byte_size >= 1u && vt->byte_size <= 16u && vt->name && vt->name[0] != '\0');
+        CHECK(mtl_vertex_format_to_gm_vtx_fmt(fmt) == vt->gm_vtx_fmt);
+        ++recognized;
+        if (vt->gm_vtx_fmt != 0u) {
+            CHECK(vt->gm_vtx_fmt <= 29u);
+            CHECK((seen_gm_mask & (1u << vt->gm_vtx_fmt)) == 0u); /* bijection */
+            seen_gm_mask |= (1u << vt->gm_vtx_fmt);
+            ++lowered;
+        }
+    }
+    CHECK(recognized == 52u);
+    CHECK(lowered == 29u);
+    CHECK(seen_gm_mask == ((1u << 30u) - 2u)); /* bits 1..29 all set */
+
+    /* Spot-check key Metal vertex formats & unlowered fail-closed entries. */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(28u) == 1u);  /* Float */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(31u) == 4u);  /* Float4 */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(25u) == 5u);  /* Half2 */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(27u) == 6u);  /* Half4 */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(40u) == 28u); /* Int1010102Normalized */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(41u) == 27u); /* UInt1010102Normalized */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(42u) == 29u); /* UChar4Normalized_BGRA */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(26u) == 0u && lookup_mtl_vertex_format(26u)->byte_size == 6u); /* Half3 */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(53u) == 0u && lookup_mtl_vertex_format(53u)->byte_size == 2u); /* Half */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(54u) == 0u && lookup_mtl_vertex_format(54u)->is_packed);       /* FloatRG11B10 */
+    CHECK(lookup_mtl_vertex_format(0u) == nullptr);
+    CHECK(lookup_mtl_vertex_format(55u) == nullptr);
+    CHECK(lookup_mtl_vertex_format(9999u) == nullptr);
+    return 0;
+}
+
+int test_clear_color_all_formats_and_edges() {
+    ++g_tests_run;
+    uint8_t px[16] = {};
+    uint32_t bpe = 0u;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    /* All 46 non-compressed, non-depth/stencil color formats succeed with exact bpe. */
+    const struct { uint32_t fmt; uint32_t bpe; } kColorFmts[] = {
+        {1u, 1u}, {10u, 1u}, {11u, 1u}, {12u, 1u}, {13u, 1u}, {14u, 1u},
+        {20u, 2u}, {22u, 2u}, {23u, 2u}, {24u, 2u}, {25u, 2u},
+        {30u, 2u}, {31u, 2u}, {32u, 2u}, {33u, 2u}, {34u, 2u},
+        {53u, 4u}, {54u, 4u}, {55u, 4u},
+        {60u, 4u}, {62u, 4u}, {63u, 4u}, {64u, 4u}, {65u, 4u},
+        {70u, 4u}, {71u, 4u}, {72u, 4u}, {73u, 4u}, {74u, 4u},
+        {80u, 4u}, {81u, 4u}, {90u, 4u}, {91u, 4u}, {92u, 4u}, {93u, 4u}, {94u, 4u},
+        {103u, 8u}, {104u, 8u}, {105u, 8u},
+        {110u, 8u}, {112u, 8u}, {113u, 8u}, {114u, 8u}, {115u, 8u},
+        {123u, 16u}, {124u, 16u}, {125u, 16u},
+    };
+    for (const auto &f : kColorFmts) {
+        CHECK(encode_clear_color_pixel(f.fmt, 0.5, 0.25, 0.75, 1.0, px, bpe));
+        CHECK(bpe == f.bpe);
+    }
+
+    /* A8Unorm uses alpha channel, not red. */
+    CHECK(encode_clear_color_pixel(1u, 0.0, 0.0, 0.0, 0.5, px, bpe) && bpe == 1u && px[0] == 128u);
+
+    /* sRGB applies linear->sRGB gamma on RGB while leaving alpha linear. */
+    CHECK(encode_clear_color_pixel(71u, 0.5, 0.0, 1.0, 0.5, px, bpe) && bpe == 4u);
+    CHECK(px[0] == 188u && px[1] == 0u && px[2] == 255u && px[3] == 128u);
+    CHECK(encode_clear_color_pixel(81u, 0.5, 0.0, 1.0, 0.5, px, bpe) && bpe == 4u);
+    CHECK(px[0] == 255u && px[1] == 0u && px[2] == 188u && px[3] == 128u);
+    CHECK(encode_clear_color_pixel(11u, 0.001, 0.0, 0.0, 0.0, px, bpe) && px[0] == 3u); /* linear segment */
+
+    /* SNorm & integer clamping + NaN handling. */
+    CHECK(encode_clear_color_pixel(72u, -2.0, 0.0, 2.0, nan, px, bpe) && bpe == 4u);
+    CHECK(static_cast<int8_t>(px[0]) == -127 && static_cast<int8_t>(px[1]) == 0 &&
+          static_cast<int8_t>(px[2]) == 127 && static_cast<int8_t>(px[3]) == 0);
+    CHECK(encode_clear_color_pixel(73u, -5.0, 42.0, 999.0, nan, px, bpe) && bpe == 4u);
+    CHECK(px[0] == 0u && px[1] == 42u && px[2] == 255u && px[3] == 0u);
+    CHECK(encode_clear_color_pixel(74u, -200.0, -7.0, 200.0, nan, px, bpe) && bpe == 4u);
+    CHECK(static_cast<int8_t>(px[0]) == -128 && static_cast<int8_t>(px[1]) == -7 &&
+          static_cast<int8_t>(px[2]) == 127 && static_cast<int8_t>(px[3]) == 0);
+
+    /* 16-bit & 32-bit integer extremes. */
+    uint16_t u16[4] = {};
+    CHECK(encode_clear_color_pixel(110u, -1.0, 0.5, 1.0, nan, px, bpe) && bpe == 8u);
+    std::memcpy(u16, px, 8u);
+    CHECK(u16[0] == 0u && u16[1] == 32768u && u16[2] == 65535u && u16[3] == 0u);
+    int16_t s16[2] = {};
+    CHECK(encode_clear_color_pixel(64u, -40000.0, 40000.0, 0.0, 0.0, px, bpe) && bpe == 4u);
+    std::memcpy(s16, px, 4u);
+    CHECK(s16[0] == -32768 && s16[1] == 32767);
+    uint32_t u32[2] = {};
+    CHECK(encode_clear_color_pixel(103u, -1.0, 5000000000.0, 0.0, 0.0, px, bpe) && bpe == 8u);
+    std::memcpy(u32, px, 8u);
+    CHECK(u32[0] == 0u && u32[1] == UINT32_MAX);
+    int32_t s32[2] = {};
+    CHECK(encode_clear_color_pixel(104u, -3000000000.0, 3000000000.0, 0.0, 0.0, px, bpe) && bpe == 8u);
+    std::memcpy(s32, px, 8u);
+    CHECK(s32[0] == INT32_MIN && s32[1] == INT32_MAX);
+
+    /* FP16 rounding carry on odd exponent (exp=1, mant=0x7FFFFF -> exp=2, mant=0). */
+    const uint32_t oddExpBits = (113u << 23) | 0x007FFFFFu;
+    float oddExpVal = 0.0f;
+    std::memcpy(&oddExpVal, &oddExpBits, 4u);
+    uint16_t h16 = 0u;
+    CHECK(encode_clear_color_pixel(25u, oddExpVal, 0.0, 0.0, 0.0, px, bpe) && bpe == 2u);
+    std::memcpy(&h16, px, 2u);
+    CHECK(h16 == 0x0800u);
+
+    /* Packed RGB10A2Unorm / BGR10A2Unorm / RGB10A2Uint. */
+    uint32_t packed = 0u;
+    CHECK(encode_clear_color_pixel(90u, 1.0, 0.0, 0.0, 1.0, px, bpe) && bpe == 4u);
+    std::memcpy(&packed, px, 4u);
+    CHECK(packed == (1023u | (3u << 30)));
+    CHECK(encode_clear_color_pixel(94u, 1.0, 0.0, 0.0, 1.0, px, bpe) && bpe == 4u);
+    std::memcpy(&packed, px, 4u);
+    CHECK(packed == ((1023u << 20) | (3u << 30)));
+    CHECK(encode_clear_color_pixel(91u, 1000.0, 500.0, 2000.0, 5.0, px, bpe) && bpe == 4u);
+    std::memcpy(&packed, px, 4u);
+    CHECK(packed == (1000u | (500u << 10) | (1023u << 20) | (3u << 30)));
+
+    /* RG11B10Float: 1.0=(15<<6), 0.5=(14<<6), 2.0=(16<<5), plus neg/+Inf/NaN. */
+    CHECK(encode_clear_color_pixel(92u, 1.0, 0.5, 2.0, 0.0, px, bpe) && bpe == 4u);
+    std::memcpy(&packed, px, 4u);
+    CHECK((packed & 0x7FFu) == (15u << 6));
+    CHECK(((packed >> 11) & 0x7FFu) == (14u << 6));
+    CHECK(((packed >> 22) & 0x3FFu) == (16u << 5));
+    CHECK(encode_clear_color_pixel(92u, -1.0, inf, nan, 0.0, px, bpe) && bpe == 4u);
+    std::memcpy(&packed, px, 4u);
+    CHECK((packed & 0x7FFu) == 0u);
+    CHECK(((packed >> 11) & 0x7FFu) == 0x7C0u);
+    CHECK(((packed >> 22) & 0x3FFu) == 0x3F0u);
+
+    /* RGB9E5Float: (1.0, 0.5, 0.0) -> exp=16, r=256, g=128, b=0; max=(65408, 0, 0). */
+    CHECK(encode_clear_color_pixel(93u, 1.0, 0.5, 0.0, 0.0, px, bpe) && bpe == 4u);
+    std::memcpy(&packed, px, 4u);
+    CHECK(packed == (256u | (128u << 9) | (16u << 27)));
+    CHECK(encode_clear_color_pixel(93u, 100000.0, -2.0, nan, 0.0, px, bpe) && bpe == 4u);
+    std::memcpy(&packed, px, 4u);
+    CHECK(packed == (511u | (31u << 27)));
+    CHECK(encode_clear_color_pixel(93u, 0.0, -0.0, 0.0, 0.0, px, bpe) && bpe == 4u);
+    std::memcpy(&packed, px, 4u);
+    CHECK(packed == 0u);
+
+    /* Non-renderable / compressed / depth-stencil / invalid / null fail closed. */
+    const uint32_t kBadFmts[] = {0u, 130u, 131u, 134u, 140u, 142u, 150u, 152u, 250u, 252u, 253u, 255u, 260u, 261u, 99999u};
+    for (uint32_t bad : kBadFmts) {
+        CHECK(!encode_clear_color_pixel(bad, 0.0, 0.0, 0.0, 1.0, px, bpe));
+        CHECK(bpe == 0u);
+    }
+    CHECK(!encode_clear_color_pixel(80u, 0.0, 0.0, 0.0, 1.0, nullptr, bpe));
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -387,6 +549,8 @@ int main() {
     rc |= test_sampler_and_depth_stencil_encoding();
     rc |= test_render_pipeline_pass_viewport_draw_and_rsrc();
     rc |= test_texture_blit_validation();
+    rc |= test_vertex_format_table();
+    rc |= test_clear_color_all_formats_and_edges();
     if (rc == 0) {
         std::printf("test_native_m5_gfx_state: PASS (%d tests)\n", g_tests_run);
     }

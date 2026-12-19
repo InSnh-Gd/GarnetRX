@@ -55,7 +55,10 @@ __attribute__((visibility("default")))
 @property (nonatomic, readonly) MTLSize maxThreadsPerThreadgroup;
 @property (nonatomic, readonly) uint64_t unsupportedSelectorCalls;
 
-/* Honest capability query (NO until render/texture/heap/RT paths are wired). */
+/* Honest capability query driven by live subsystem readiness flags.
+ * Apple* families always return NO; Metal4 always returns NO in WindowServer.
+ * GARNET_NATIVE_CAP_OVERRIDE=1 (default OFF; ignored in WindowServer) is
+ * strictly diagnostic-only for isolated real-app gap probing. */
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily;
 
 /* Detailed pure-native device, BAR, subsystem, and telemetry snapshot. */

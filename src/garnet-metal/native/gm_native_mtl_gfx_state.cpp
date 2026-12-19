@@ -16,6 +16,65 @@ namespace gm::native::mtl {
 
 namespace {
 
+/* Standard Apple MTLVertexFormat metadata (Metal/MTLVertexDescriptor.h).
+ * gm_vtx_fmt matches GmVertexFormat in NativeMetal-AMD gm_mesa_gfx_bridge.h (1..29);
+ * recognized formats not yet lowered by the external compiler bridge keep gm_vtx_fmt=0
+ * so render pipeline creation fails closed honestly with the exact format ID and name. */
+constexpr MtlVertexFormatTraits kVertexFormatTable[] = {
+    {1u,  0u,  2, 2,  false, true,  false, false, false, false, "UChar2"},
+    {2u,  0u,  3, 3,  false, true,  false, false, false, false, "UChar3"},
+    {3u,  7u,  4, 4,  false, true,  false, false, false, false, "UChar4"},
+    {4u,  0u,  2, 2,  false, true,  true,  false, false, false, "Char2"},
+    {5u,  0u,  3, 3,  false, true,  true,  false, false, false, "Char3"},
+    {6u,  9u,  4, 4,  false, true,  true,  false, false, false, "Char4"},
+    {7u,  0u,  2, 2,  false, false, false, true,  false, false, "UChar2Normalized"},
+    {8u,  0u,  3, 3,  false, false, false, true,  false, false, "UChar3Normalized"},
+    {9u,  8u,  4, 4,  false, false, false, true,  false, false, "UChar4Normalized"},
+    {10u, 0u,  2, 2,  false, false, true,  true,  false, false, "Char2Normalized"},
+    {11u, 0u,  3, 3,  false, false, true,  true,  false, false, "Char3Normalized"},
+    {12u, 10u, 4, 4,  false, false, true,  true,  false, false, "Char4Normalized"},
+    {13u, 11u, 2, 4,  false, true,  false, false, false, false, "UShort2"},
+    {14u, 0u,  3, 6,  false, true,  false, false, false, false, "UShort3"},
+    {15u, 13u, 4, 8,  false, true,  false, false, false, false, "UShort4"},
+    {16u, 15u, 2, 4,  false, true,  true,  false, false, false, "Short2"},
+    {17u, 0u,  3, 6,  false, true,  true,  false, false, false, "Short3"},
+    {18u, 17u, 4, 8,  false, true,  true,  false, false, false, "Short4"},
+    {19u, 12u, 2, 4,  false, false, false, true,  false, false, "UShort2Normalized"},
+    {20u, 0u,  3, 6,  false, false, false, true,  false, false, "UShort3Normalized"},
+    {21u, 14u, 4, 8,  false, false, false, true,  false, false, "UShort4Normalized"},
+    {22u, 16u, 2, 4,  false, false, true,  true,  false, false, "Short2Normalized"},
+    {23u, 0u,  3, 6,  false, false, true,  true,  false, false, "Short3Normalized"},
+    {24u, 18u, 4, 8,  false, false, true,  true,  false, false, "Short4Normalized"},
+    {25u, 5u,  2, 4,  true,  false, true,  false, false, false, "Half2"},
+    {26u, 0u,  3, 6,  true,  false, true,  false, false, false, "Half3"},
+    {27u, 6u,  4, 8,  true,  false, true,  false, false, false, "Half4"},
+    {28u, 1u,  1, 4,  true,  false, true,  false, false, false, "Float"},
+    {29u, 2u,  2, 8,  true,  false, true,  false, false, false, "Float2"},
+    {30u, 3u,  3, 12, true,  false, true,  false, false, false, "Float3"},
+    {31u, 4u,  4, 16, true,  false, true,  false, false, false, "Float4"},
+    {32u, 23u, 1, 4,  false, true,  true,  false, false, false, "Int"},
+    {33u, 24u, 2, 8,  false, true,  true,  false, false, false, "Int2"},
+    {34u, 25u, 3, 12, false, true,  true,  false, false, false, "Int3"},
+    {35u, 26u, 4, 16, false, true,  true,  false, false, false, "Int4"},
+    {36u, 19u, 1, 4,  false, true,  false, false, false, false, "UInt"},
+    {37u, 20u, 2, 8,  false, true,  false, false, false, false, "UInt2"},
+    {38u, 21u, 3, 12, false, true,  false, false, false, false, "UInt3"},
+    {39u, 22u, 4, 16, false, true,  false, false, false, false, "UInt4"},
+    {40u, 28u, 4, 4,  false, false, true,  true,  false, true,  "Int1010102Normalized"},
+    {41u, 27u, 4, 4,  false, false, false, true,  false, true,  "UInt1010102Normalized"},
+    {42u, 29u, 4, 4,  false, false, false, true,  true,  false, "UChar4Normalized_BGRA"},
+    {45u, 0u,  1, 1,  false, true,  false, false, false, false, "UChar"},
+    {46u, 0u,  1, 1,  false, true,  true,  false, false, false, "Char"},
+    {47u, 0u,  1, 1,  false, false, false, true,  false, false, "UCharNormalized"},
+    {48u, 0u,  1, 1,  false, false, true,  true,  false, false, "CharNormalized"},
+    {49u, 0u,  1, 2,  false, true,  false, false, false, false, "UShort"},
+    {50u, 0u,  1, 2,  false, true,  true,  false, false, false, "Short"},
+    {51u, 0u,  1, 2,  false, false, false, true,  false, false, "UShortNormalized"},
+    {52u, 0u,  1, 2,  false, false, true,  true,  false, false, "ShortNormalized"},
+    {53u, 0u,  1, 2,  true,  false, true,  false, false, false, "Half"},
+    {54u, 0u,  3, 4,  true,  false, false, false, false, true,  "FloatRG11B10"},
+};
+
 /* Format compatibility classes for MTLTexture newTextureViewWithPixelFormat:. */
 enum FmtClass : uint32_t {
     kFC_None = 0,
@@ -179,6 +238,39 @@ inline uint8_t unorm8(double v) {
     return static_cast<uint8_t>(std::lround(v * 255.0));
 }
 
+inline uint8_t snorm8(double v) {
+    if (std::isnan(v)) return 0u;
+    if (v <= -1.0) return static_cast<uint8_t>(static_cast<int8_t>(-127));
+    if (v >= 1.0) return static_cast<uint8_t>(static_cast<int8_t>(127));
+    return static_cast<uint8_t>(static_cast<int8_t>(std::lround(v * 127.0)));
+}
+
+inline uint16_t unorm16(double v) {
+    if (std::isnan(v) || v <= 0.0) return 0u;
+    if (v >= 1.0) return 65535u;
+    return static_cast<uint16_t>(std::lround(v * 65535.0));
+}
+
+inline uint16_t snorm16(double v) {
+    if (std::isnan(v)) return 0u;
+    if (v <= -1.0) return static_cast<uint16_t>(static_cast<int16_t>(-32767));
+    if (v >= 1.0) return static_cast<uint16_t>(static_cast<int16_t>(32767));
+    return static_cast<uint16_t>(static_cast<int16_t>(std::lround(v * 32767.0)));
+}
+
+inline uint32_t uint_clamp(double v, uint32_t max_val) {
+    if (std::isnan(v) || v <= 0.0) return 0u;
+    if (v >= static_cast<double>(max_val)) return max_val;
+    return static_cast<uint32_t>(v);
+}
+
+inline int32_t sint_clamp(double v, int32_t min_val, int32_t max_val) {
+    if (std::isnan(v)) return 0;
+    if (v <= static_cast<double>(min_val)) return min_val;
+    if (v >= static_cast<double>(max_val)) return max_val;
+    return static_cast<int32_t>(v);
+}
+
 inline uint8_t linear_to_srgb8(double v) {
     if (std::isnan(v) || v <= 0.0) return 0u;
     if (v >= 1.0) return 255u;
@@ -201,7 +293,74 @@ inline uint16_t float_to_half_bits(float f) {
     if (exp >= 31) {
         return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
     }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+    /* Use addition so mantissa rounding carry propagates into exponent on odd exponents. */
+    return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(exp) << 10) + ((mant + 0x1000u) >> 13)));
+}
+
+/* Unsigned IEEE-style float (5-bit exponent, bias 15, mant_bits in {5, 6}) for RG11B10Float. */
+inline uint32_t float_to_uf_bits(double v, uint32_t mant_bits) {
+    const float f = static_cast<float>(v);
+    if (std::isnan(f)) return (0x1Fu << mant_bits) | (1u << (mant_bits - 1u));
+    if (f <= 0.0f) return 0u;
+    if (std::isinf(f)) return 0x1Fu << mant_bits;
+
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, 4u);
+    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x007FFFFFu;
+    const uint32_t round_shift = 23u - mant_bits;
+    if (exp <= 0) {
+        const uint32_t shift = static_cast<uint32_t>(1 - exp) + round_shift;
+        if (shift > 24u) return 0u;
+        mant |= 0x00800000u;
+        if (shift == 24u) {
+            return (mant & 0x007FFFFFu) ? 1u : 0u;
+        }
+        const uint32_t round_bias = (1u << (shift - 1u)) - 1u + ((mant >> shift) & 1u);
+        return (mant + round_bias) >> shift;
+    }
+    if (exp >= 31) {
+        return 0x1Fu << mant_bits;
+    }
+    const uint32_t round_bias = (1u << (round_shift - 1u)) - 1u + ((mant >> round_shift) & 1u);
+    return (static_cast<uint32_t>(exp) << mant_bits) + ((mant + round_bias) >> round_shift);
+}
+
+inline uint32_t encode_rgb9e5_bits(double r, double g, double b) {
+    constexpr int kN = 9;
+    constexpr int kBias = 15;
+    constexpr int kEMax = 31;
+    constexpr double kMaxVal =
+        static_cast<double>((1 << kN) - 1) / static_cast<double>(1 << kN) *
+        static_cast<double>(1 << (kEMax - kBias)); /* 65408.0 */
+    auto clamp_pos = [&](double v) {
+        if (std::isnan(v) || v <= 0.0) return 0.0;
+        return (v > kMaxVal) ? kMaxVal : v;
+    };
+    const double rc = clamp_pos(r);
+    const double gc = clamp_pos(g);
+    const double bc = clamp_pos(b);
+    const double max_c = std::max(rc, std::max(gc, bc));
+    if (max_c == 0.0) return 0u;
+
+    int e = 0;
+    (void)std::frexp(max_c, &e);
+    int exp_shared = std::max(0, e + kBias);
+    double denom = std::ldexp(1.0, exp_shared - kBias - kN);
+    const int max_s = static_cast<int>(std::floor(max_c / denom + 0.5));
+    if (max_s == (1 << kN)) {
+        ++exp_shared;
+        if (exp_shared > kEMax) exp_shared = kEMax;
+        denom = std::ldexp(1.0, exp_shared - kBias - kN);
+    }
+    auto quant = [&](double v) -> uint32_t {
+        const int q = static_cast<int>(std::floor(v / denom + 0.5));
+        return static_cast<uint32_t>(std::max(0, std::min((1 << kN) - 1, q)));
+    };
+    const uint32_t rm = quant(rc);
+    const uint32_t gm = quant(gc);
+    const uint32_t bm = quant(bc);
+    return rm | (gm << 9u) | (bm << 18u) | (static_cast<uint32_t>(exp_shared) << 27u);
 }
 
 inline uint32_t unorm10(double v) {
@@ -244,6 +403,20 @@ inline bool is_valid_texture_view_type(MtlTextureType parent, MtlTextureType vie
 }
 
 } // namespace
+
+const MtlVertexFormatTraits *lookup_mtl_vertex_format(uint32_t mtl_vertex_format) {
+    for (const auto &t : kVertexFormatTable) {
+        if (t.mtl_format == mtl_vertex_format) {
+            return &t;
+        }
+    }
+    return nullptr;
+}
+
+uint8_t mtl_vertex_format_to_gm_vtx_fmt(uint32_t mtl_vertex_format) {
+    const MtlVertexFormatTraits *t = lookup_mtl_vertex_format(mtl_vertex_format);
+    return t ? t->gm_vtx_fmt : 0u;
+}
 
 const MtlFormatTraits *lookup_mtl_format_traits(uint32_t mtl_pixel_format) {
     for (const auto &t : kFormatTable) {
@@ -1075,23 +1248,102 @@ bool encode_clear_color_pixel(uint32_t mtl_pixel_format,
                               double r, double g, double b, double a,
                               uint8_t out_bytes[16],
                               uint32_t &out_bpe) {
+    if (!out_bytes) {
+        out_bpe = 0u;
+        return false;
+    }
     std::memset(out_bytes, 0, 16u);
     out_bpe = 0u;
+
+    auto write_u16 = [&](const uint16_t *v, uint32_t count) {
+        std::memcpy(out_bytes, v, static_cast<size_t>(count) * sizeof(uint16_t));
+        out_bpe = count * 2u;
+        return true;
+    };
+    auto write_u32 = [&](const uint32_t *v, uint32_t count) {
+        std::memcpy(out_bytes, v, static_cast<size_t>(count) * sizeof(uint32_t));
+        out_bpe = count * 4u;
+        return true;
+    };
+    auto write_i32 = [&](const int32_t *v, uint32_t count) {
+        std::memcpy(out_bytes, v, static_cast<size_t>(count) * sizeof(int32_t));
+        out_bpe = count * 4u;
+        return true;
+    };
+    auto write_f32 = [&](const float *v, uint32_t count) {
+        std::memcpy(out_bytes, v, static_cast<size_t>(count) * sizeof(float));
+        out_bpe = count * 4u;
+        return true;
+    };
+
     switch (mtl_pixel_format) {
-    case 80u: /* BGRA8Unorm */
-        out_bytes[0] = unorm8(b);
+    /* 8-bit */
+    case 1u:  /* A8Unorm */
+        out_bytes[0] = unorm8(a);
+        out_bpe = 1u;
+        return true;
+    case 10u: /* R8Unorm */
+        out_bytes[0] = unorm8(r);
+        out_bpe = 1u;
+        return true;
+    case 11u: /* R8Unorm_sRGB */
+        out_bytes[0] = linear_to_srgb8(r);
+        out_bpe = 1u;
+        return true;
+    case 12u: /* R8Snorm */
+        out_bytes[0] = snorm8(r);
+        out_bpe = 1u;
+        return true;
+    case 13u: /* R8Uint */
+        out_bytes[0] = static_cast<uint8_t>(uint_clamp(r, 255u));
+        out_bpe = 1u;
+        return true;
+    case 14u: /* R8Sint */
+        out_bytes[0] = static_cast<uint8_t>(static_cast<int8_t>(sint_clamp(r, -128, 127)));
+        out_bpe = 1u;
+        return true;
+
+    /* 16-bit */
+    case 20u: { const uint16_t v = unorm16(r); return write_u16(&v, 1u); } /* R16Unorm */
+    case 22u: { const uint16_t v = snorm16(r); return write_u16(&v, 1u); } /* R16Snorm */
+    case 23u: { const uint16_t v = static_cast<uint16_t>(uint_clamp(r, 65535u)); return write_u16(&v, 1u); } /* R16Uint */
+    case 24u: { const uint16_t v = static_cast<uint16_t>(static_cast<int16_t>(sint_clamp(r, -32768, 32767))); return write_u16(&v, 1u); } /* R16Sint */
+    case 25u: { const uint16_t v = float_to_half_bits(static_cast<float>(r)); return write_u16(&v, 1u); } /* R16Float */
+    case 30u: /* RG8Unorm */
+        out_bytes[0] = unorm8(r);
         out_bytes[1] = unorm8(g);
-        out_bytes[2] = unorm8(r);
-        out_bytes[3] = unorm8(a);
-        out_bpe = 4u;
+        out_bpe = 2u;
         return true;
-    case 81u: /* BGRA8Unorm_sRGB */
-        out_bytes[0] = linear_to_srgb8(b);
+    case 31u: /* RG8Unorm_sRGB */
+        out_bytes[0] = linear_to_srgb8(r);
         out_bytes[1] = linear_to_srgb8(g);
-        out_bytes[2] = linear_to_srgb8(r);
-        out_bytes[3] = unorm8(a);
-        out_bpe = 4u;
+        out_bpe = 2u;
         return true;
+    case 32u: /* RG8Snorm */
+        out_bytes[0] = snorm8(r);
+        out_bytes[1] = snorm8(g);
+        out_bpe = 2u;
+        return true;
+    case 33u: /* RG8Uint */
+        out_bytes[0] = static_cast<uint8_t>(uint_clamp(r, 255u));
+        out_bytes[1] = static_cast<uint8_t>(uint_clamp(g, 255u));
+        out_bpe = 2u;
+        return true;
+    case 34u: /* RG8Sint */
+        out_bytes[0] = static_cast<uint8_t>(static_cast<int8_t>(sint_clamp(r, -128, 127)));
+        out_bytes[1] = static_cast<uint8_t>(static_cast<int8_t>(sint_clamp(g, -128, 127)));
+        out_bpe = 2u;
+        return true;
+
+    /* 32-bit */
+    case 53u: { const uint32_t v = uint_clamp(r, UINT32_MAX); return write_u32(&v, 1u); } /* R32Uint */
+    case 54u: { const int32_t v = sint_clamp(r, INT32_MIN, INT32_MAX); return write_i32(&v, 1u); } /* R32Sint */
+    case 55u: { const float v = static_cast<float>(r); return write_f32(&v, 1u); } /* R32Float */
+    case 60u: { const uint16_t v[2] = {unorm16(r), unorm16(g)}; return write_u16(v, 2u); } /* RG16Unorm */
+    case 62u: { const uint16_t v[2] = {snorm16(r), snorm16(g)}; return write_u16(v, 2u); } /* RG16Snorm */
+    case 63u: { const uint16_t v[2] = {static_cast<uint16_t>(uint_clamp(r, 65535u)), static_cast<uint16_t>(uint_clamp(g, 65535u))}; return write_u16(v, 2u); } /* RG16Uint */
+    case 64u: { const uint16_t v[2] = {static_cast<uint16_t>(static_cast<int16_t>(sint_clamp(r, -32768, 32767))), static_cast<uint16_t>(static_cast<int16_t>(sint_clamp(g, -32768, 32767)))}; return write_u16(v, 2u); } /* RG16Sint */
+    case 65u: { const uint16_t v[2] = {float_to_half_bits(static_cast<float>(r)), float_to_half_bits(static_cast<float>(g))}; return write_u16(v, 2u); } /* RG16Float */
     case 70u: /* RGBA8Unorm */
         out_bytes[0] = unorm8(r);
         out_bytes[1] = unorm8(g);
@@ -1106,23 +1358,86 @@ bool encode_clear_color_pixel(uint32_t mtl_pixel_format,
         out_bytes[3] = unorm8(a);
         out_bpe = 4u;
         return true;
-    case 90u: { /* RGB10A2Unorm */
-        const uint32_t p = unorm10(r) | (unorm10(g) << 10) | (unorm10(b) << 20) | (unorm2(a) << 30);
-        std::memcpy(out_bytes, &p, 4u);
+    case 72u: /* RGBA8Snorm */
+        out_bytes[0] = snorm8(r);
+        out_bytes[1] = snorm8(g);
+        out_bytes[2] = snorm8(b);
+        out_bytes[3] = snorm8(a);
         out_bpe = 4u;
         return true;
+    case 73u: /* RGBA8Uint */
+        out_bytes[0] = static_cast<uint8_t>(uint_clamp(r, 255u));
+        out_bytes[1] = static_cast<uint8_t>(uint_clamp(g, 255u));
+        out_bytes[2] = static_cast<uint8_t>(uint_clamp(b, 255u));
+        out_bytes[3] = static_cast<uint8_t>(uint_clamp(a, 255u));
+        out_bpe = 4u;
+        return true;
+    case 74u: /* RGBA8Sint */
+        out_bytes[0] = static_cast<uint8_t>(static_cast<int8_t>(sint_clamp(r, -128, 127)));
+        out_bytes[1] = static_cast<uint8_t>(static_cast<int8_t>(sint_clamp(g, -128, 127)));
+        out_bytes[2] = static_cast<uint8_t>(static_cast<int8_t>(sint_clamp(b, -128, 127)));
+        out_bytes[3] = static_cast<uint8_t>(static_cast<int8_t>(sint_clamp(a, -128, 127)));
+        out_bpe = 4u;
+        return true;
+    case 80u: /* BGRA8Unorm */
+        out_bytes[0] = unorm8(b);
+        out_bytes[1] = unorm8(g);
+        out_bytes[2] = unorm8(r);
+        out_bytes[3] = unorm8(a);
+        out_bpe = 4u;
+        return true;
+    case 81u: /* BGRA8Unorm_sRGB */
+        out_bytes[0] = linear_to_srgb8(b);
+        out_bytes[1] = linear_to_srgb8(g);
+        out_bytes[2] = linear_to_srgb8(r);
+        out_bytes[3] = unorm8(a);
+        out_bpe = 4u;
+        return true;
+    case 90u: { /* RGB10A2Unorm */
+        const uint32_t p = unorm10(r) | (unorm10(g) << 10) | (unorm10(b) << 20) | (unorm2(a) << 30);
+        return write_u32(&p, 1u);
+    }
+    case 91u: { /* RGB10A2Uint */
+        const uint32_t p = uint_clamp(r, 1023u) | (uint_clamp(g, 1023u) << 10) |
+                           (uint_clamp(b, 1023u) << 20) | (uint_clamp(a, 3u) << 30);
+        return write_u32(&p, 1u);
+    }
+    case 92u: { /* RG11B10Float */
+        const uint32_t p = float_to_uf_bits(r, 6u) |
+                           (float_to_uf_bits(g, 6u) << 11) |
+                           (float_to_uf_bits(b, 5u) << 22);
+        return write_u32(&p, 1u);
+    }
+    case 93u: { /* RGB9E5Float */
+        const uint32_t p = encode_rgb9e5_bits(r, g, b);
+        return write_u32(&p, 1u);
     }
     case 94u: { /* BGR10A2Unorm */
         const uint32_t p = unorm10(b) | (unorm10(g) << 10) | (unorm10(r) << 20) | (unorm2(a) << 30);
-        std::memcpy(out_bytes, &p, 4u);
-        out_bpe = 4u;
-        return true;
+        return write_u32(&p, 1u);
     }
-    case 55u: { /* R32Float */
-        const float rf = static_cast<float>(r);
-        std::memcpy(out_bytes, &rf, 4u);
-        out_bpe = 4u;
-        return true;
+
+    /* 64-bit */
+    case 103u: { const uint32_t v[2] = {uint_clamp(r, UINT32_MAX), uint_clamp(g, UINT32_MAX)}; return write_u32(v, 2u); } /* RG32Uint */
+    case 104u: { const int32_t v[2] = {sint_clamp(r, INT32_MIN, INT32_MAX), sint_clamp(g, INT32_MIN, INT32_MAX)}; return write_i32(v, 2u); } /* RG32Sint */
+    case 105u: { const float v[2] = {static_cast<float>(r), static_cast<float>(g)}; return write_f32(v, 2u); } /* RG32Float */
+    case 110u: { const uint16_t v[4] = {unorm16(r), unorm16(g), unorm16(b), unorm16(a)}; return write_u16(v, 4u); } /* RGBA16Unorm */
+    case 112u: { const uint16_t v[4] = {snorm16(r), snorm16(g), snorm16(b), snorm16(a)}; return write_u16(v, 4u); } /* RGBA16Snorm */
+    case 113u: {
+        const uint16_t v[4] = {
+            static_cast<uint16_t>(uint_clamp(r, 65535u)), static_cast<uint16_t>(uint_clamp(g, 65535u)),
+            static_cast<uint16_t>(uint_clamp(b, 65535u)), static_cast<uint16_t>(uint_clamp(a, 65535u)),
+        };
+        return write_u16(v, 4u); /* RGBA16Uint */
+    }
+    case 114u: {
+        const uint16_t v[4] = {
+            static_cast<uint16_t>(static_cast<int16_t>(sint_clamp(r, -32768, 32767))),
+            static_cast<uint16_t>(static_cast<int16_t>(sint_clamp(g, -32768, 32767))),
+            static_cast<uint16_t>(static_cast<int16_t>(sint_clamp(b, -32768, 32767))),
+            static_cast<uint16_t>(static_cast<int16_t>(sint_clamp(a, -32768, 32767))),
+        };
+        return write_u16(v, 4u); /* RGBA16Sint */
     }
     case 115u: { /* RGBA16Float */
         const uint16_t h[4] = {
@@ -1131,20 +1446,21 @@ bool encode_clear_color_pixel(uint32_t mtl_pixel_format,
             float_to_half_bits(static_cast<float>(b)),
             float_to_half_bits(static_cast<float>(a)),
         };
-        std::memcpy(out_bytes, h, 8u);
-        out_bpe = 8u;
-        return true;
+        return write_u16(h, 4u);
     }
+
+    /* 128-bit */
+    case 123u: { const uint32_t v[4] = {uint_clamp(r, UINT32_MAX), uint_clamp(g, UINT32_MAX), uint_clamp(b, UINT32_MAX), uint_clamp(a, UINT32_MAX)}; return write_u32(v, 4u); } /* RGBA32Uint */
+    case 124u: { const int32_t v[4] = {sint_clamp(r, INT32_MIN, INT32_MAX), sint_clamp(g, INT32_MIN, INT32_MAX), sint_clamp(b, INT32_MIN, INT32_MAX), sint_clamp(a, INT32_MIN, INT32_MAX)}; return write_i32(v, 4u); } /* RGBA32Sint */
     case 125u: { /* RGBA32Float */
         const float f[4] = {
             static_cast<float>(r), static_cast<float>(g),
             static_cast<float>(b), static_cast<float>(a),
         };
-        std::memcpy(out_bytes, f, 16u);
-        out_bpe = 16u;
-        return true;
+        return write_f32(f, 4u);
     }
     default:
+        /* Compressed (BC1-7), depth/stencil, invalid, and unknown formats fail closed. */
         return false;
     }
 }

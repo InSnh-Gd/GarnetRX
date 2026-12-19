@@ -473,9 +473,14 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
                                               error:nil];
 }
 
+- (BOOL)supportsMac2 {
+    /* 2002 == MTLGPUFamilyMac2; delegates to supportsFamily: for zero drift. */
+    return [self supportsFamily:static_cast<MTLGPUFamily>(2002)];
+}
+
 - (BOOL)supportsMetal3 {
-    /* 5001 == MTLGPUFamilyMetal3 (macOS 13+). */
-    return gm::native::mtl::supports_gpu_family_m5_apps(5001) ? YES : NO;
+    /* 5001 == MTLGPUFamilyMetal3 (macOS 13+); delegates to supportsFamily: for zero drift. */
+    return [self supportsFamily:static_cast<MTLGPUFamily>(5001)];
 }
 
 @end

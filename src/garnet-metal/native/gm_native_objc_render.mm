@@ -46,39 +46,41 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     }
 }
 
+/* Lock NativeMetal-AMD GmVertexFormat values against gm_native_mtl_gfx_state.cpp. */
+static_assert(GM_VTX_FMT_INVALID == 0u,            "GM_VTX_FMT_INVALID");
+static_assert(GM_VTX_FMT_FLOAT == 1u,              "GM_VTX_FMT_FLOAT");
+static_assert(GM_VTX_FMT_FLOAT2 == 2u,             "GM_VTX_FMT_FLOAT2");
+static_assert(GM_VTX_FMT_FLOAT3 == 3u,             "GM_VTX_FMT_FLOAT3");
+static_assert(GM_VTX_FMT_FLOAT4 == 4u,             "GM_VTX_FMT_FLOAT4");
+static_assert(GM_VTX_FMT_HALF2 == 5u,              "GM_VTX_FMT_HALF2");
+static_assert(GM_VTX_FMT_HALF4 == 6u,              "GM_VTX_FMT_HALF4");
+static_assert(GM_VTX_FMT_UCHAR4 == 7u,             "GM_VTX_FMT_UCHAR4");
+static_assert(GM_VTX_FMT_UCHAR4_NORM == 8u,        "GM_VTX_FMT_UCHAR4_NORM");
+static_assert(GM_VTX_FMT_CHAR4 == 9u,              "GM_VTX_FMT_CHAR4");
+static_assert(GM_VTX_FMT_CHAR4_NORM == 10u,        "GM_VTX_FMT_CHAR4_NORM");
+static_assert(GM_VTX_FMT_USHORT2 == 11u,           "GM_VTX_FMT_USHORT2");
+static_assert(GM_VTX_FMT_USHORT2_NORM == 12u,      "GM_VTX_FMT_USHORT2_NORM");
+static_assert(GM_VTX_FMT_USHORT4 == 13u,           "GM_VTX_FMT_USHORT4");
+static_assert(GM_VTX_FMT_USHORT4_NORM == 14u,      "GM_VTX_FMT_USHORT4_NORM");
+static_assert(GM_VTX_FMT_SHORT2 == 15u,            "GM_VTX_FMT_SHORT2");
+static_assert(GM_VTX_FMT_SHORT2_NORM == 16u,       "GM_VTX_FMT_SHORT2_NORM");
+static_assert(GM_VTX_FMT_SHORT4 == 17u,            "GM_VTX_FMT_SHORT4");
+static_assert(GM_VTX_FMT_SHORT4_NORM == 18u,       "GM_VTX_FMT_SHORT4_NORM");
+static_assert(GM_VTX_FMT_UINT == 19u,              "GM_VTX_FMT_UINT");
+static_assert(GM_VTX_FMT_UINT2 == 20u,             "GM_VTX_FMT_UINT2");
+static_assert(GM_VTX_FMT_UINT3 == 21u,             "GM_VTX_FMT_UINT3");
+static_assert(GM_VTX_FMT_UINT4 == 22u,             "GM_VTX_FMT_UINT4");
+static_assert(GM_VTX_FMT_INT == 23u,               "GM_VTX_FMT_INT");
+static_assert(GM_VTX_FMT_INT2 == 24u,              "GM_VTX_FMT_INT2");
+static_assert(GM_VTX_FMT_INT3 == 25u,              "GM_VTX_FMT_INT3");
+static_assert(GM_VTX_FMT_INT4 == 26u,              "GM_VTX_FMT_INT4");
+static_assert(GM_VTX_FMT_UINT1010102_NORM == 27u,  "GM_VTX_FMT_UINT1010102_NORM");
+static_assert(GM_VTX_FMT_INT1010102_NORM == 28u,   "GM_VTX_FMT_INT1010102_NORM");
+static_assert(GM_VTX_FMT_BGRA8_NORM == 29u,        "GM_VTX_FMT_BGRA8_NORM");
+
 static GmVertexFormat map_mtl_vertex_format(MTLVertexFormat fmt) {
-    switch (fmt) {
-    case MTLVertexFormatFloat:                  return GM_VTX_FMT_FLOAT;
-    case MTLVertexFormatFloat2:                 return GM_VTX_FMT_FLOAT2;
-    case MTLVertexFormatFloat3:                 return GM_VTX_FMT_FLOAT3;
-    case MTLVertexFormatFloat4:                 return GM_VTX_FMT_FLOAT4;
-    case MTLVertexFormatHalf2:                  return GM_VTX_FMT_HALF2;
-    case MTLVertexFormatHalf4:                  return GM_VTX_FMT_HALF4;
-    case MTLVertexFormatUChar4:                 return GM_VTX_FMT_UCHAR4;
-    case MTLVertexFormatUChar4Normalized:       return GM_VTX_FMT_UCHAR4_NORM;
-    case MTLVertexFormatChar4:                  return GM_VTX_FMT_CHAR4;
-    case MTLVertexFormatChar4Normalized:        return GM_VTX_FMT_CHAR4_NORM;
-    case MTLVertexFormatUShort2:                return GM_VTX_FMT_USHORT2;
-    case MTLVertexFormatUShort2Normalized:      return GM_VTX_FMT_USHORT2_NORM;
-    case MTLVertexFormatUShort4:                return GM_VTX_FMT_USHORT4;
-    case MTLVertexFormatUShort4Normalized:      return GM_VTX_FMT_USHORT4_NORM;
-    case MTLVertexFormatShort2:                 return GM_VTX_FMT_SHORT2;
-    case MTLVertexFormatShort2Normalized:       return GM_VTX_FMT_SHORT2_NORM;
-    case MTLVertexFormatShort4:                 return GM_VTX_FMT_SHORT4;
-    case MTLVertexFormatShort4Normalized:       return GM_VTX_FMT_SHORT4_NORM;
-    case MTLVertexFormatUInt:                   return GM_VTX_FMT_UINT;
-    case MTLVertexFormatUInt2:                  return GM_VTX_FMT_UINT2;
-    case MTLVertexFormatUInt3:                  return GM_VTX_FMT_UINT3;
-    case MTLVertexFormatUInt4:                  return GM_VTX_FMT_UINT4;
-    case MTLVertexFormatInt:                    return GM_VTX_FMT_INT;
-    case MTLVertexFormatInt2:                   return GM_VTX_FMT_INT2;
-    case MTLVertexFormatInt3:                   return GM_VTX_FMT_INT3;
-    case MTLVertexFormatInt4:                   return GM_VTX_FMT_INT4;
-    case MTLVertexFormatUInt1010102Normalized:  return GM_VTX_FMT_UINT1010102_NORM;
-    case MTLVertexFormatInt1010102Normalized:   return GM_VTX_FMT_INT1010102_NORM;
-    case MTLVertexFormatUChar4Normalized_BGRA:  return GM_VTX_FMT_BGRA8_NORM;
-    default:                                    return GM_VTX_FMT_INVALID;
-    }
+    return static_cast<GmVertexFormat>(
+        gm::native::mtl::mtl_vertex_format_to_gm_vtx_fmt(static_cast<uint32_t>(fmt)));
 }
 
 static nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
@@ -610,8 +612,17 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                 ralloc_free(vsNir);
                 if (fsNir) ralloc_free(fsNir);
                 if (error) {
+                    const uint32_t rawFmt = static_cast<uint32_t>(ad.format);
+                    const auto *vt = gm::native::mtl::lookup_mtl_vertex_format(rawFmt);
+                    const char *reason = vt
+                        ? "not yet lowered in NativeMetal-AMD GmVertexFormat"
+                        : "unknown/unsupported MTLVertexFormat";
                     *error = gm::native::mtl::make_native_objc_error(
-                        1, @"UNSUPPORTED: MTLVertexFormat in vertexDescriptor");
+                        1, [NSString stringWithFormat:
+                                @"UNSUPPORTED: MTLVertexFormat=%lu (%s) at attribute %u: %s",
+                                static_cast<unsigned long>(ad.format),
+                                vt ? vt->name : "Unknown",
+                                i, reason]);
                 }
                 return nil;
             }
@@ -1467,7 +1478,9 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                             ct.clearColor.red, ct.clearColor.green,
                             ct.clearColor.blue, ct.clearColor.alpha, px, bpe)) {
                         return gm::native::mtl::make_native_objc_error(
-                            1, @"UNSUPPORTED: clear color pixel format encoding");
+                            1, [NSString stringWithFormat:
+                                    @"UNSUPPORTED: clear color pixel format encoding (MTLPixelFormat=%lu)",
+                                    static_cast<unsigned long>(ct.texture.pixelFormat)]);
                     }
                     gm::native::mtl::clear_linear_surface_cpu(
                         cpu, ll.mips[ct.level], static_cast<uint32_t>(ct.slice),

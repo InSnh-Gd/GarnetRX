@@ -85,13 +85,13 @@ LibraryContainerKind classify_library_data(const uint8_t *data, size_t size) {
 
 bool supports_gpu_family(int64_t mtl_gpu_family) {
     /*
-     * Honest capability report: the M5 pure-native Objective-C++ shell exposes
-     * compute + buffer + library + blit only. Render pipelines, textures, heaps,
-     * and ray tracing are not wired on GarnetDevice yet, so claiming Common, Mac,
-     * Metal3, or Metal4 family conformance here would misreport capabilities.
+     * Single shared capability evaluator driven by real subsystem readiness flags.
+     * GARNET_NATIVE_CAP_OVERRIDE=1 (default OFF; ignored in WindowServer) is
+     * strictly diagnostic-only for isolated real-app gap probing.
      */
-    (void)mtl_gpu_family;
-    return false;
+    return eval_supports_gpu_family(mtl_gpu_family,
+                                    default_native_capability_matrix(),
+                                    std::getenv("GARNET_NATIVE_CAP_OVERRIDE"));
 }
 
 MtlFunctionType map_mtlb_function_type(uint8_t mtlb_type) {

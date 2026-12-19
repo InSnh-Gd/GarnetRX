@@ -43,12 +43,84 @@ void test_library_classification() {
 }
 
 void test_honest_capabilities_and_types() {
-    /* M5 compute+buffer+library+blit shell must not claim full GPU family support. */
+    /* Default matrix keeps every family honestly false (unwired subsystems stay NO). */
+    assert(!supports_gpu_family(2001)); /* MTLGPUFamilyMac1 */
     assert(!supports_gpu_family(2002)); /* MTLGPUFamilyMac2 */
     assert(!supports_gpu_family(3001)); /* MTLGPUFamilyCommon1 */
     assert(!supports_gpu_family(3003)); /* MTLGPUFamilyCommon3 */
+    assert(!supports_gpu_family(4002)); /* MTLGPUFamilyMacCatalyst2 */
     assert(!supports_gpu_family(5001)); /* MTLGPUFamilyMetal3 */
     assert(!supports_gpu_family(5002)); /* MTLGPUFamilyMetal4 */
+    for (int64_t f = 1001; f <= 1010; ++f) {
+        assert(!supports_gpu_family(f)); /* Apple1..10 always NO */
+    }
+
+    /* Readiness-flag progression tests (no drift, no false claims). */
+    NativeCapabilityMatrix caps;
+    caps.compute_ready = true;
+    caps.render_ready = true;
+    assert(!eval_supports_gpu_family(2002, caps)); /* Missing tiled_blit/sparse_heap */
+    assert(!eval_supports_gpu_family(5001, caps));
+
+    caps.tiled_blit_ready = true;
+    caps.sparse_heap_ready = true;
+    assert(eval_supports_gpu_family(2001, caps));
+    assert(eval_supports_gpu_family(2002, caps));
+    assert(eval_supports_gpu_family(3001, caps));
+    assert(eval_supports_gpu_family(3003, caps));
+    assert(eval_supports_gpu_family(4001, caps));
+    assert(eval_supports_gpu_family(4002, caps));
+    assert(!eval_supports_gpu_family(5001, caps)); /* Missing mesh_tess/rt */
+    assert(!eval_supports_gpu_family(5002, caps));
+
+    caps.mesh_tess_ready = true;
+    caps.rt_ready = true;
+    assert(eval_supports_gpu_family(5001, caps));
+    assert(!eval_supports_gpu_family(5002, caps)); /* Missing fx/wmma */
+
+    caps.fx_ready = true;
+    caps.wmma_ready = true;
+    assert(eval_supports_gpu_family(5002, caps));
+    for (int64_t f = 1001; f <= 1010; ++f) {
+        assert(!eval_supports_gpu_family(f, caps)); /* Apple1..10 ALWAYS NO */
+    }
+
+    /* WindowServer permanently blocks Metal 4 even when all flags are true. */
+    caps.is_window_server = true;
+    assert(eval_supports_gpu_family(2002, caps));
+    assert(eval_supports_gpu_family(5001, caps));
+    assert(!eval_supports_gpu_family(5002, caps));
+
+    /* GARNET_NATIVE_CAP_OVERRIDE=1: diagnostic-only, non-WS discrete families only. */
+    const NativeCapabilityMatrix empty;
+    assert(native_cap_override_enabled(false, "1"));
+    assert(!native_cap_override_enabled(false, "0"));
+    assert(!native_cap_override_enabled(false, "true"));
+    assert(!native_cap_override_enabled(false, "10"));
+    assert(!native_cap_override_enabled(false, ""));
+    assert(!native_cap_override_enabled(false, nullptr));
+    assert(!native_cap_override_enabled(true, "1")); /* Ignored in WindowServer */
+
+    assert(eval_supports_gpu_family(2002, empty, "1"));
+    assert(eval_supports_gpu_family(3003, empty, "1"));
+    assert(eval_supports_gpu_family(4002, empty, "1"));
+    assert(eval_supports_gpu_family(5001, empty, "1"));
+    assert(eval_supports_gpu_family(5002, empty, "1"));
+    assert(!eval_supports_gpu_family(2002, empty, "0"));
+    assert(!eval_supports_gpu_family(5001, empty, "true"));
+    for (int64_t f = 1001; f <= 1010; ++f) {
+        assert(!eval_supports_gpu_family(f, empty, "1")); /* Apple* ALWAYS NO even under override */
+    }
+    const int64_t kUnknownFams[] = {0, -1, 1000, 1011, 2000, 2003, 3004, 4003, 5000, 5003, 9999};
+    for (int64_t f : kUnknownFams) {
+        assert(!eval_supports_gpu_family(f, empty, "1")); /* Unknown ALWAYS NO even under override */
+    }
+
+    NativeCapabilityMatrix wsEmpty;
+    wsEmpty.is_window_server = true;
+    assert(!eval_supports_gpu_family(2002, wsEmpty, "1"));
+    assert(!eval_supports_gpu_family(5001, wsEmpty, "1"));
+    assert(!eval_supports_gpu_family(5002, wsEmpty, "1"));
 
     assert(map_mtlb_function_type(0) == MtlFunctionType::Vertex);
     assert(map_mtlb_function_type(1) == MtlFunctionType::Fragment);
