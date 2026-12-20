@@ -1,9 +1,6 @@
 name: Release Cutting Edge
 
 on:
-  schedule:
-    # Weekly rolling snapshot on Sunday at 03:00 UTC.
-    - cron: "0 3 * * 0"
   workflow_dispatch:
     inputs:
       publish_release:
@@ -166,7 +163,7 @@ jobs:
           retention-days: 14
 
       - name: Publish or update GitHub Pre-release
-        if: ${{ github.event_name == 'schedule' || inputs.publish_release }}
+        if: ${{ inputs.publish_release }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
