@@ -1515,7 +1515,13 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, 
             if (inForStage && b->slot_index < 31u) {
                 inForStage->buf_desc_residual[b->slot_index] = residual;
             }
-            if (vkb == VK_NULL_HANDLE) continue;
+            if (vkb == VK_NULL_HANDLE) {
+                if (cb) {
+                    [cb rdna4Fail:rdna4_err(MTLCommandBufferErrorInternal,
+                                            @"Out of memory allocating stage descriptor dummy buffer")];
+                }
+                return NO;
+            }
             bufInfos[nw] = (VkDescriptorBufferInfo){ .buffer = vkb, .offset = off, .range = rng };
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -1685,8 +1691,22 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_prepare_stage_arg_spill(RDNA4CommandBuffe
         RDNA4Buffer *zb = rdna4_dummy_buffer(dev);
         if (zb) inCopy->zero_addr = [zb rdna4InternalGpuAddress];
     }
+    if (inCopy->zero_addr == 0ull) {
+        if (cb) {
+            [cb rdna4Fail:rdna4_err(MTLCommandBufferErrorInternal,
+                                    @"Out of memory allocating stage zero-fill dummy buffer")];
+        }
+        return NO;
+    }
     if (plan->private_arena_slot_bytes > 0u && inCopy->private_arena_addr == 0ull) {
         inCopy->private_arena_addr = gm_v4_private_arena_addr(cb, dev, plan->private_arena_slot_bytes);
+    }
+    if (plan->private_arena_slot_bytes > 0u && inCopy->private_arena_addr == 0ull) {
+        if (cb) {
+            [cb rdna4Fail:rdna4_err(MTLCommandBufferErrorInternal,
+                                    @"Out of memory allocating stage private arena")];
+        }
+        return NO;
     }
     if (sp && sp->argument_table_size > 0u && inCopy->arg_table_addr == 0ull && dev) {
         NSUInteger sz = (NSUInteger)((sp->argument_table_size + 15u) & ~15u);
@@ -1716,6 +1736,13 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_prepare_stage_arg_spill(RDNA4CommandBuffe
             }
             return NO;
         }
+    }
+    if (sp && sp->argument_table_size > 0u && inCopy->arg_table_addr == 0ull) {
+        if (cb) {
+            [cb rdna4Fail:rdna4_err(MTLCommandBufferErrorInternal,
+                                    @"Stage argument table address unavailable")];
+        }
+        return NO;
     }
     return YES;
 }
@@ -1754,7 +1781,7 @@ GARNET_INTERNAL BOOL gm_v4_bind_stage_set0_dirty(RDNA4CommandBuffer *cb, id dev,
     if (sp && (sp->npush > 0u || sp->has_tail_word || sp->argument_table_size > 0u) &&
         plan->push_range_size > 0u && vk->cmd_push_constants) {
         uint8_t *argPtr = NULL;
-        gm_v4_prepare_stage_arg_spill(cb, dev, plan, sp, &inCopy, &argPtr);
+        if (!gm_v4_prepare_stage_arg_spill(cb, dev, plan, sp, &inCopy, &argPtr)) return NO;
         uint8_t pbuf[RDNA4X_V4_MAX_PUSH_BYTES];
         memset(pbuf, 0, sizeof(pbuf));
         if (rdna4x_v4_pack_stage_push(sp, &inCopy, pbuf, sizeof(pbuf),
@@ -1840,7 +1867,7 @@ GARNET_INTERNAL BOOL gm_v4_bind_render_set0_dirty_ex(RDNA4CommandBuffer *cb, id 
         const rdna4x_v4_stage_plan_t *spV = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_VERTEX);
         if (spV && vIn && (spV->npush > 0u || spV->has_tail_word || spV->argument_table_size > 0u)) {
             uint8_t *vArg = NULL;
-            gm_v4_prepare_stage_arg_spill(cb, dev, plan, spV, &vCopy, &vArg);
+            if (!gm_v4_prepare_stage_arg_spill(cb, dev, plan, spV, &vCopy, &vArg)) return NO;
             if (rdna4x_v4_pack_stage_push(spV, &vCopy, pbuf, sizeof(pbuf),
                                           vArg, spV->argument_table_size) == 0) {
                 packedAny = YES;
@@ -1849,7 +1876,7 @@ GARNET_INTERNAL BOOL gm_v4_bind_render_set0_dirty_ex(RDNA4CommandBuffer *cb, id 
         const rdna4x_v4_stage_plan_t *spF = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_FRAGMENT);
         if (spF && fIn && (spF->npush > 0u || spF->has_tail_word || spF->argument_table_size > 0u)) {
             uint8_t *fArg = NULL;
-            gm_v4_prepare_stage_arg_spill(cb, dev, plan, spF, &fCopy, &fArg);
+            if (!gm_v4_prepare_stage_arg_spill(cb, dev, plan, spF, &fCopy, &fArg)) return NO;
             if (rdna4x_v4_pack_stage_push(spF, &fCopy, pbuf, sizeof(pbuf),
                                           fArg, spF->argument_table_size) == 0) {
                 packedAny = YES;
@@ -1958,7 +1985,13 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(RDNA4CommandBuffer *cb, id dev, VkComman
                     }
                 }
             }
-            if (vkb == VK_NULL_HANDLE) continue;
+            if (vkb == VK_NULL_HANDLE) {
+                if (cb) {
+                    [cb rdna4Fail:rdna4_err(MTLCommandBufferErrorInternal,
+                                            @"Out of memory allocating stage descriptor dummy buffer")];
+                }
+                return NO;
+            }
             bufInfos[nw] = (VkDescriptorBufferInfo){ .buffer = vkb, .offset = off, .range = rng };
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
