@@ -67,7 +67,7 @@ KERNEL_COMMON_FLAGS := \
 	-mkernel -nostdinc -fno-builtin -fno-common -fno-stack-protector \
 	-Wall -Os -g -MMD -MP \
 	$(KERNEL_DEFS) \
-	-isystem $(MKSDK)/Headers -Isrc
+	-isystem $(MKSDK)/Headers -Isrc -I../garnet/src
 
 KERNEL_CXX_FLAGS := \
 	$(KERNEL_COMMON_FLAGS) \
@@ -97,7 +97,7 @@ $(OBJ_DIR):
 $(CXX_OBJ): src/GarnetPCIBarCompat.cpp | $(OBJ_DIR)
 	$(CXX) $(KERNEL_CXX_FLAGS) -c $< -o $@
 
-$(C_OBJ): src/kmod_info.c | $(OBJ_DIR)
+$(C_OBJ): src/kmod_info.c ../garnet/src/garnet_version.h | $(OBJ_DIR)
 	$(CC) $(KERNEL_C_FLAGS) -c $< -o $@
 
 $(KEXT_EXEC): $(OBJS)
