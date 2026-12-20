@@ -325,6 +325,15 @@ private:
     uint64_t                irqOther       { 0ull };
     uint32_t                irqFaultLogs   { 0u };
     uint64_t                irqPublishLastNs { 0ull };
+    // Latest UTCL2/VM fault tuple (src 0), captured in ISR and published as
+    // IORegistry properties so faults remain attributable even if dmesg logs
+    // are absent.
+    uint32_t                irqLastFaultClient { 0u };
+    uint32_t                irqLastFaultVmid   { 0u };
+    uint32_t                irqLastFaultRing   { 0u };
+    uint64_t                irqLastFaultData0  { 0ull };
+    uint64_t                irqLastFaultData1  { 0ull };
+    uint64_t                irqLastFaultCount  { 0ull };
 
     // Lockless cached thermal telemetry (ABI 5, >= 2 s rate limit)
     uint32_t telemThmBaseDw   { 0u };

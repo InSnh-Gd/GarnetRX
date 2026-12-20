@@ -84,6 +84,12 @@ void GarnetDriver::publishInterruptCounters() {
     const uint64_t dce      = __atomic_load_n(&irqDce, __ATOMIC_RELAXED);
     const uint64_t vcn      = __atomic_load_n(&irqVcn, __ATOMIC_RELAXED);
     const uint64_t other    = __atomic_load_n(&irqOther, __ATOMIC_RELAXED);
+    const uint32_t lastFaultClient = __atomic_load_n(&irqLastFaultClient, __ATOMIC_RELAXED);
+    const uint32_t lastFaultVmid   = __atomic_load_n(&irqLastFaultVmid, __ATOMIC_RELAXED);
+    const uint32_t lastFaultRing   = __atomic_load_n(&irqLastFaultRing, __ATOMIC_RELAXED);
+    const uint64_t lastFaultData0  = __atomic_load_n(&irqLastFaultData0, __ATOMIC_RELAXED);
+    const uint64_t lastFaultData1  = __atomic_load_n(&irqLastFaultData1, __ATOMIC_RELAXED);
+    const uint64_t lastFaultCount  = __atomic_load_n(&irqLastFaultCount, __ATOMIC_RELAXED);
     setProperty("Garnet,IRQArmed", __atomic_load_n(&irqArmed, __ATOMIC_ACQUIRE) != 0u);
     setProperty("Garnet,IRQCount", total, 64);
     setProperty("Garnet,IRQEntries", total, 64);
@@ -96,6 +102,12 @@ void GarnetDriver::publishInterruptCounters() {
     setProperty("Garnet,IRQDce", dce, 64);
     setProperty("Garnet,IRQVcn", vcn, 64);
     setProperty("Garnet,IRQOther", other, 64);
+    setProperty("Garnet,LastVmFaultClient", lastFaultClient, 32);
+    setProperty("Garnet,LastVmFaultVmid", lastFaultVmid, 32);
+    setProperty("Garnet,LastVmFaultRing", lastFaultRing, 32);
+    setProperty("Garnet,LastVmFaultData0", lastFaultData0, 64);
+    setProperty("Garnet,LastVmFaultData1", lastFaultData1, 64);
+    setProperty("Garnet,LastVmFaultCount", lastFaultCount, 64);
 }
 
 void GarnetDriver::handleInterruptTrampoline(OSObject *target, IOInterruptEventSource *src, int count) {
@@ -139,6 +151,12 @@ void GarnetDriver::handleInterrupt(IOInterruptEventSource *, int) {
                 b->wakeWaiters = true;
             } else if (srcId == 0u) {
                 __atomic_fetch_add(&self->irqVmFaults, 1ull, __ATOMIC_RELAXED);
+                __atomic_store_n(&self->irqLastFaultClient, static_cast<uint32_t>(clientId), __ATOMIC_RELAXED);
+                __atomic_store_n(&self->irqLastFaultVmid, static_cast<uint32_t>(entry.vmid), __ATOMIC_RELAXED);
+                __atomic_store_n(&self->irqLastFaultRing, static_cast<uint32_t>(entry.ring_id), __ATOMIC_RELAXED);
+                __atomic_store_n(&self->irqLastFaultData0, static_cast<uint64_t>(entry.src_data[0]), __ATOMIC_RELAXED);
+                __atomic_store_n(&self->irqLastFaultData1, static_cast<uint64_t>(entry.src_data[1]), __ATOMIC_RELAXED);
+                __atomic_fetch_add(&self->irqLastFaultCount, 1ull, __ATOMIC_RELAXED);
                 b->wakeWaiters = true;
                 b->faultOrCpErr = true;
                 if (__atomic_load_n(&self->irqFaultLogs, __ATOMIC_RELAXED) < kIrqSrc0LogLines) {
