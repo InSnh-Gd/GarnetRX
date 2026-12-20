@@ -419,6 +419,7 @@ typedef struct gm_vk_dispatch {
     /* VK_EXT_extended_dynamic_state3 */
     PFN_vkCmdSetPolygonModeEXT                       cmd_set_polygon_mode;
     PFN_vkCmdSetDepthClampEnableEXT                  cmd_set_depth_clamp_enable;
+    PFN_vkCmdSetDepthClipEnableEXT                   cmd_set_depth_clip_enable;
     PFN_vkCmdSetColorBlendEnableEXT                  cmd_set_color_blend_enable;
     PFN_vkCmdSetColorBlendEquationEXT                cmd_set_color_blend_equation;
     PFN_vkCmdSetColorWriteMaskEXT                    cmd_set_color_write_mask;

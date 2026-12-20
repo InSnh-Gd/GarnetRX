@@ -43,6 +43,8 @@ static void test_per_stage_lifecycle_and_binary_cache(void) {
 
     gm_vk_device_t dev;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.depth_clip_enable && dev.feats.eds3_depth_clip_enable);
+    assert(dev.vk.cmd_set_depth_clip_enable != NULL);
     assert(gm_so_is_enabled(&dev));
     assert(gm_eds3_is_enabled(&dev));
 
@@ -308,13 +310,16 @@ static void test_lru_eviction_and_eds3_dirty_tracking(void) {
     VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xC200u;
     gm_eds3_state_t eds3;
     gm_eds3_reset(&eds3);
+    assert(eds3.depth_clip_enable == VK_TRUE);
 
-    /* 1. First flush emits all 8 EDS3 dynamic-state commands. */
+    /* 1. First flush emits all 9 EDS3 dynamic-state commands. */
     uint32_t n = gm_eds3_flush(&dev, cmd, &eds3);
-    assert(n == 8u);
+    assert(n == 9u);
     assert(eds3.dirty_mask == 0u);
     assert(mv.eds3_polygon_mode_calls == 1u);
     assert(mv.eds3_depth_clamp_calls == 1u);
+    assert(mv.eds3_depth_clip_calls == 1u);
+    assert(mv.last_eds3_depth_clip_enable == VK_TRUE);
     assert(mv.eds3_blend_en_calls == 1u);
     assert(mv.eds3_blend_eq_calls == 1u);
     assert(mv.eds3_write_mask_calls == 1u);
@@ -325,6 +330,7 @@ static void test_lru_eviction_and_eds3_dirty_tracking(void) {
     /* 2. Redundant setters with unchanged values keep dirty_mask == 0 -> 0 commands emitted! */
     gm_eds3_set_polygon_mode(&eds3, VK_POLYGON_MODE_FILL);
     gm_eds3_set_depth_clamp(&eds3, false);
+    gm_eds3_set_depth_clip(&eds3, true);
     gm_eds3_set_color_blend_enable(&eds3, 0u, false);
     gm_eds3_set_color_write_mask(&eds3, 0u, 0xFu);
     gm_eds3_set_rasterization_samples(&eds3, VK_SAMPLE_COUNT_1_BIT);
@@ -333,14 +339,21 @@ static void test_lru_eviction_and_eds3_dirty_tracking(void) {
     assert(eds3.dirty_mask == 0u);
     n = gm_eds3_flush(&dev, cmd, &eds3);
     assert(n == 0u);
-    assert(eds3.cmds_elided == 8u);
+    assert(eds3.cmds_elided == 9u);
 
-    /* 3. Mutate ONLY polygon mode -> exactly 1 command emitted, 7 elided. */
+    /* 3. Mutate ONLY polygon mode -> exactly 1 command emitted, 8 elided. */
     gm_eds3_set_polygon_mode(&eds3, VK_POLYGON_MODE_LINE);
     assert(eds3.dirty_mask == GM_EDS3_DIRTY_POLYGON_MODE);
     n = gm_eds3_flush(&dev, cmd, &eds3);
     assert(n == 1u && mv.eds3_polygon_mode_calls == 2u);
-    assert(eds3.cmds_elided == 15u);
+    assert(eds3.cmds_elided == 17u);
+
+    /* 3b. Mutating ONLY depth clip emits exactly the clip command. */
+    gm_eds3_set_depth_clip(&eds3, false);
+    assert(eds3.dirty_mask == GM_EDS3_DIRTY_DEPTH_CLIP);
+    n = gm_eds3_flush(&dev, cmd, &eds3);
+    assert(n == 1u && mv.eds3_depth_clip_calls == 2u);
+    assert(mv.last_eds3_depth_clip_enable == VK_FALSE);
 
     /* 4. Mutate rasterization samples -> emits samples + sample_mask (2 commands). */
     gm_eds3_set_rasterization_samples(&eds3, VK_SAMPLE_COUNT_4_BIT);
@@ -373,7 +386,61 @@ static void test_lru_eviction_and_eds3_dirty_tracking(void) {
     assert(eds3.dirty_mask == GM_EDS3_DIRTY_POLYGON_MODE); /* MUST stay dirty! */
     dev.vk.cmd_set_sample_mask = saved_sm;
     assert(gm_eds3_is_enabled(&dev));
+    assert(gm_eds3_flush(&dev, cmd, &eds3) == 1u);
+    assert(eds3.dirty_mask == 0u);
 
+    /* Missing the dynamic clip proc disables EDS3 only when the dynamic clip feature is active. */
+    PFN_vkCmdSetDepthClipEnableEXT saved_clip = dev.vk.cmd_set_depth_clip_enable;
+    dev.vk.cmd_set_depth_clip_enable = NULL;
+    assert(!gm_eds3_is_enabled(&dev));
+    gm_eds3_set_depth_clip(&eds3, true);
+    assert(eds3.dirty_mask == GM_EDS3_DIRTY_DEPTH_CLIP);
+    assert(gm_eds3_flush(&dev, cmd, &eds3) == 0u);
+    assert(eds3.dirty_mask == GM_EDS3_DIRTY_DEPTH_CLIP);
+    dev.vk.cmd_set_depth_clip_enable = saved_clip;
+    assert(gm_eds3_is_enabled(&dev));
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_eds3_depth_clip_absence_does_not_disable_eds3(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mv.omit_depth_clip_enable = true;
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.depth_clip_enable && !dev.feats.eds3_depth_clip_enable);
+    assert(dev.feats.extended_dynamic_state3 && gm_eds3_is_enabled(&dev));
+
+    VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xC370u;
+    gm_eds3_state_t eds3;
+    gm_eds3_reset(&eds3);
+    assert(eds3.depth_clip_enable == VK_TRUE);
+    assert(gm_eds3_flush(&dev, cmd, &eds3) == 8u);
+    assert(eds3.dirty_mask == 0u);
+    assert(mv.eds3_depth_clip_calls == 0u);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+
+    mock_vk_init(&mv);
+    mv.omit_eds3_depth_clip_enable = true;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.depth_clip_enable && !dev.feats.eds3_depth_clip_enable);
+    assert(dev.feats.extended_dynamic_state3 && gm_eds3_is_enabled(&dev));
+    gm_eds3_reset(&eds3);
+    assert(gm_eds3_flush(&dev, cmd, &eds3) == 8u);
+    assert(eds3.dirty_mask == 0u);
+    assert(mv.eds3_depth_clip_calls == 0u);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));
     mock_vk_destroy(&mv);
@@ -610,7 +677,7 @@ static void test_eds3_mrt_shrink_and_variant_resync(void) {
         },
     };
     gm_eds3_sync_from_pipeline(&eds3, 2u, 2u, mrt2, VK_SAMPLE_COUNT_1_BIT, 0xFFFFFFFFu, false);
-    assert(gm_eds3_flush(&dev, cmd, &eds3) == 8u);
+    assert(gm_eds3_flush(&dev, cmd, &eds3) == 9u);
     assert(eds3.color_attachment_count == 2u);
     assert(eds3.color_write_mask[0] == 0u);
     assert(eds3.color_write_mask[1] == (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT));
@@ -643,7 +710,7 @@ static void test_eds3_mrt_shrink_and_variant_resync(void) {
     gm_eds3_set_polygon_mode(&eds3, VK_POLYGON_MODE_LINE);
     gm_eds3_set_depth_clamp(&eds3, true);
     gm_eds3_sync_from_pipeline(&eds3, 2u, 2u, mrt2, VK_SAMPLE_COUNT_4_BIT, 0xAu, true);
-    assert(gm_eds3_flush(&dev, cmd, &eds3) == 8u);
+    assert(gm_eds3_flush(&dev, cmd, &eds3) == 9u);
     assert(eds3.polygon_mode == VK_POLYGON_MODE_LINE && eds3.depth_clamp_enable == VK_TRUE);
     assert(eds3.rasterization_samples == VK_SAMPLE_COUNT_4_BIT);
     assert(eds3.sample_mask[0] == 0xAu && eds3.alpha_to_coverage_enable == VK_TRUE);
@@ -661,6 +728,7 @@ int main(void) {
     test_shader_object_vertex_input_translation_and_emit();
     test_shader_object_cached_posix_env_vs_mock();
     test_eds3_mrt_shrink_and_variant_resync();
+    test_eds3_depth_clip_absence_does_not_disable_eds3();
     puts("PASS test-core-shader-object");
     return 0;
 }

@@ -110,10 +110,12 @@ int main(void) {
     // 4. Source contract checks
     char *be = slurp("garnet_backend.m");
     char *pi = slurp("garnet_pipelines.m");
+    char *me = slurp("garnet_mesh.m");
     char *cm = slurp("garnet_render_encoder.m");
     char *dd = slurp("core/gm_draw_dirty.c");
-    check(be && pi && cm && dd, "source files readable");
-    if (be && pi && cm && dd) {
+    char *so = slurp("core/gm_shader_object.c");
+    check(be && pi && me && cm && dd && so, "source files readable");
+    if (be && pi && me && cm && dd && so) {
         check(strstr(be, "VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME") != NULL &&
               strstr(be, "VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME") != NULL &&
               strstr(be, "VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME") != NULL,
@@ -151,10 +153,12 @@ int main(void) {
               strstr(cm, "RDNA4R.cmdSetPrimitiveRestartEnable") != NULL &&
               strstr(cm, "RDNA4R.cmdSetPolygonMode") != NULL &&
               strstr(cm, "RDNA4R.cmdSetDepthClampEnable") != NULL &&
+              strstr(cm, "RDNA4R.cmdSetDepthClipEnable") != NULL &&
               strstr(cm, "RDNA4R.cmdSetDepthTestEnable") != NULL &&
               strstr(cm, "RDNA4R.cmdSetStencilOp") != NULL &&
               strstr(dd, "ext->cmd_set_polygon_mode(") != NULL &&
               strstr(dd, "ext->cmd_set_depth_clamp_enable(") != NULL &&
+              strstr(dd, "ext->cmd_set_depth_clip_enable(") != NULL &&
               strstr(dd, "ext->cmd_set_stencil_op(") != NULL,
               "garnet_render_encoder.m + gm_draw_dirty.c emit all Vulkan 1.3 + EDS3 dynamic states for GPL pipelines");
         check(strstr(cm, "gm_draw_dirty_set_cull_mode(") != NULL &&
@@ -162,8 +166,17 @@ int main(void) {
               strstr(dd, "GM_DD_CULL_FRONT") != NULL &&
               strstr(dd, "GM_DD_DEPTH_STENCIL") != NULL,
               "garnet_render_encoder.m + gm_draw_dirty.c dirty-track raster and depth/stencil dynamic state in setters");
+        check(strstr(be, "RDNA4R.cmdSetDepthClipEnable") != NULL &&
+              strstr(be, "d->vk.cmd_set_depth_clip_enable") != NULL &&
+              strstr(pi, "VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT") != NULL &&
+              strstr(pi, "VkPipelineRasterizationDepthClipStateCreateInfoEXT") != NULL &&
+              strstr(me, "VkPipelineRasterizationDepthClipStateCreateInfoEXT") != NULL &&
+              strstr(cm, "gm_draw_dirty_set_depth_clip(") != NULL &&
+              strstr(cm, "gm_eds3_set_depth_clip(") != NULL &&
+              strstr(so, "vkd->vk.cmd_set_depth_clip_enable(") != NULL,
+              "depth clip is wired through backend, draw-dirty, EDS3, and static/dynamic pipeline paths");
     }
-    free(be); free(pi); free(cm); free(dd);
+    free(be); free(pi); free(me); free(cm); free(dd); free(so);
 
     printf("test-gpl: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

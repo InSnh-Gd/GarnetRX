@@ -20,6 +20,8 @@ typedef struct {
     uint32_t front_face;
     uint32_t poly_mode;
     uint32_t depth_clamp;
+    uint32_t depth_clip;
+    VkBool32 last_depth_clip;
     uint32_t depth_bias;
     uint32_t blend_const;
     uint32_t stencil_ref;
@@ -55,6 +57,9 @@ static VKAPI_ATTR void VKAPI_CALL rec_poly(VkCommandBuffer c, VkPolygonMode m) {
 }
 static VKAPI_ATTR void VKAPI_CALL rec_dclamp(VkCommandBuffer c, VkBool32 e) {
     (void)c; (void)e; g_cnt.depth_clamp++;
+}
+static VKAPI_ATTR void VKAPI_CALL rec_dclip(VkCommandBuffer c, VkBool32 e) {
+    (void)c; g_cnt.depth_clip++; g_cnt.last_depth_clip = e;
 }
 static VKAPI_ATTR void VKAPI_CALL rec_dbias(VkCommandBuffer c, float a, float b, float s) {
     (void)c; (void)a; (void)b; (void)s; g_cnt.depth_bias++;
@@ -120,6 +125,7 @@ static void test_hot_draw_elision_and_invalidation(void) {
         .cmd_set_primitive_restart_enable = rec_prestart,
         .cmd_set_polygon_mode             = rec_poly,
         .cmd_set_depth_clamp_enable       = rec_dclamp,
+        .cmd_set_depth_clip_enable        = rec_dclip,
         .cmd_set_depth_test_enable        = rec_dtest,
         .cmd_set_depth_write_enable       = rec_dwrite,
         .cmd_set_depth_compare_op         = rec_dcmp,
@@ -152,6 +158,7 @@ static void test_hot_draw_elision_and_invalidation(void) {
     gm_draw_dirty_set_front_face(&dd, VK_FRONT_FACE_CLOCKWISE);
     gm_draw_dirty_set_polygon_mode(&dd, VK_POLYGON_MODE_FILL);
     gm_draw_dirty_set_depth_clamp(&dd, VK_FALSE);
+    gm_draw_dirty_set_depth_clip(&dd, VK_TRUE);
     gm_draw_dirty_set_depth_bias(&dd, 1.0f, 0.0f, 2.0f);
     gm_draw_dirty_set_blend_constants(&dd, blend);
     gm_draw_dirty_set_stencil_ref(&dd, 7u, 7u);
@@ -166,6 +173,7 @@ static void test_hot_draw_elision_and_invalidation(void) {
     assert(g_cnt.bind_set1 == 1u);
     assert(g_cnt.viewport == 1u && g_cnt.scissor == 1u);
     assert(g_cnt.cull == 1u && g_cnt.front_face == 1u);
+    assert(g_cnt.depth_clip == 1u && g_cnt.last_depth_clip == VK_TRUE);
     assert(g_cnt.depth_bias == 1u && g_cnt.blend_const == 1u && g_cnt.stencil_ref == 1u);
     assert(memcmp(g_blend, blend, sizeof(blend)) == 0);
 
@@ -176,6 +184,7 @@ static void test_hot_draw_elision_and_invalidation(void) {
         gm_draw_dirty_set_scissors(&dd, &sc, 1u);
         gm_draw_dirty_set_cull_mode(&dd, VK_CULL_MODE_BACK_BIT);
         gm_draw_dirty_set_front_face(&dd, VK_FRONT_FACE_CLOCKWISE);
+        gm_draw_dirty_set_depth_clip(&dd, VK_TRUE);
         gm_draw_dirty_set_depth_bias(&dd, 1.0f, 0.0f, 2.0f);
         gm_draw_dirty_set_blend_constants(&dd, blend);
         gm_draw_dirty_set_stencil_ref(&dd, 7u, 7u);
@@ -223,6 +232,50 @@ static void test_hot_draw_elision_and_invalidation(void) {
     assert(g_cnt.bind_set1 == 4u);
     assert(gm_draw_dirty_flush(&dd, &vk, &ext, cmd) > 0u);
     assert(g_cnt.blend_const == 4u && memcmp(g_blend, blend, sizeof(blend)) == 0);
+}
+
+static void test_depth_clip_emits_independently_of_clamp(void) {
+    memset(&g_cnt, 0, sizeof(g_cnt));
+    gm_vk_dispatch_t vk;
+    memset(&vk, 0, sizeof(vk));
+    gm_draw_dyn_procs_t ext = {
+        .cmd_set_depth_clip_enable = rec_dclip,
+    };
+    const VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xC0C1u;
+    gm_draw_dirty_t dd;
+    gm_draw_dirty_init(&dd);
+
+    gm_draw_dirty_set_depth_clip(&dd, VK_TRUE);
+    assert(gm_draw_dirty_flush(&dd, &vk, &ext, cmd) == 1u);
+    assert(g_cnt.depth_clip == 1u && g_cnt.last_depth_clip == VK_TRUE);
+
+    gm_draw_dirty_set_depth_clip(&dd, VK_TRUE);
+    assert(gm_draw_dirty_flush(&dd, &vk, &ext, cmd) == 0u);
+    assert(g_cnt.depth_clip == 1u);
+
+    gm_draw_dirty_set_depth_clip(&dd, VK_FALSE);
+    assert(gm_draw_dirty_flush(&dd, &vk, &ext, cmd) == 1u);
+    assert(g_cnt.depth_clip == 2u && g_cnt.last_depth_clip == VK_FALSE);
+
+    gm_draw_dirty_set_depth_clip(&dd, VK_FALSE);
+    assert(gm_draw_dirty_flush(&dd, &vk, &ext, cmd) == 0u);
+    assert(g_cnt.depth_clip == 2u);
+}
+
+static void test_depth_clip_ext_gate_blocks_vk_fallback(void) {
+    memset(&g_cnt, 0, sizeof(g_cnt));
+    gm_vk_dispatch_t vk;
+    memset(&vk, 0, sizeof(vk));
+    vk.cmd_set_depth_clip_enable = rec_dclip;
+    gm_draw_dyn_procs_t ext;
+    memset(&ext, 0, sizeof(ext));
+    const VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xC0C2u;
+    gm_draw_dirty_t dd;
+    gm_draw_dirty_init(&dd);
+
+    gm_draw_dirty_set_depth_clip(&dd, VK_TRUE);
+    assert(gm_draw_dirty_flush(&dd, &vk, &ext, cmd) == 0u);
+    assert(g_cnt.depth_clip == 0u);
 }
 
 static void test_cached_tex_meta_zero_lock_packing(void) {
@@ -327,6 +380,8 @@ static void test_gl_spi_dynamic_states(void) {
 
 int main(void) {
     test_hot_draw_elision_and_invalidation();
+    test_depth_clip_emits_independently_of_clamp();
+    test_depth_clip_ext_gate_blocks_vk_fallback();
     test_cached_tex_meta_zero_lock_packing();
     test_gl_spi_dynamic_states();
     printf("PASS test-core-draw-dirty\n");

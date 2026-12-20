@@ -121,12 +121,14 @@ enum {
     GM_EDS3_DIRTY_RAST_SAMPLES      = (1u << 5),
     GM_EDS3_DIRTY_SAMPLE_MASK       = (1u << 6),
     GM_EDS3_DIRTY_ALPHA_TO_COVERAGE = (1u << 7),
-    GM_EDS3_DIRTY_ALL               = 0xFFu,
+    GM_EDS3_DIRTY_DEPTH_CLIP        = (1u << 8),
+    GM_EDS3_DIRTY_ALL               = 0x1FFu,
 };
 
 typedef struct {
     VkPolygonMode           polygon_mode;
     VkBool32                depth_clamp_enable;
+    VkBool32                depth_clip_enable;
     uint32_t                color_attachment_count;
     VkBool32                color_blend_enable[GM_EDS3_MAX_COLOR_ATTS];
     VkColorBlendEquationEXT color_blend_eq[GM_EDS3_MAX_COLOR_ATTS];
@@ -279,6 +281,7 @@ bool gm_so_cmd_emit_mandatory_state(const gm_vk_device_t *vkd,
 void gm_eds3_reset(gm_eds3_state_t *st);
 void gm_eds3_set_polygon_mode(gm_eds3_state_t *st, VkPolygonMode mode);
 void gm_eds3_set_depth_clamp(gm_eds3_state_t *st, bool enable);
+void gm_eds3_set_depth_clip(gm_eds3_state_t *st, bool enable);
 void gm_eds3_set_color_attachment_count(gm_eds3_state_t *st, uint32_t count);
 void gm_eds3_set_color_blend_enable(gm_eds3_state_t *st, uint32_t att, bool enable);
 void gm_eds3_set_color_blend_equation(gm_eds3_state_t *st, uint32_t att,

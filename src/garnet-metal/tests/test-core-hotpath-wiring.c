@@ -184,7 +184,9 @@ static void test_modern_radv_and_serial_retirement(void) {
 
     gm_eds3_state_t eds3;
     gm_eds3_reset(&eds3);
-    assert(gm_eds3_flush(&dev, fake_cmd, &eds3) == 8u);
+    assert(gm_eds3_flush(&dev, fake_cmd, &eds3) == 9u);
+    assert(mock.eds3_depth_clip_calls == 1u);
+    assert(mock.last_eds3_depth_clip_enable == VK_TRUE);
     assert(gm_eds3_flush(&dev, fake_cmd, &eds3) == 0u);
     gm_eds3_set_polygon_mode(&eds3, VK_POLYGON_MODE_LINE);
     assert(gm_eds3_flush(&dev, fake_cmd, &eds3) == 1u);

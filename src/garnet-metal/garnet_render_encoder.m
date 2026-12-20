@@ -316,6 +316,7 @@ static inline gm_draw_dyn_procs_t gm_render_dyn_procs(void) {
         .cmd_set_primitive_restart_enable = RDNA4R.cmdSetPrimitiveRestartEnable,
         .cmd_set_polygon_mode = RDNA4R.cmdSetPolygonMode,
         .cmd_set_depth_clamp_enable = RDNA4R.cmdSetDepthClampEnable,
+        .cmd_set_depth_clip_enable = RDNA4R.cmdSetDepthClipEnable,
         .cmd_set_depth_test_enable = RDNA4R.cmdSetDepthTestEnable,
         .cmd_set_depth_write_enable = rdna4_vkCmdSetDepthWriteEnable,
         .cmd_set_depth_compare_op = rdna4_vkCmdSetDepthCompareOp,
@@ -1452,6 +1453,7 @@ static inline void gm_resync_eds3_after_reset(gm_eds3_state_t *eds3,
     gm_eds3_reset(eds3);
     gm_eds3_set_polygon_mode(eds3, fillLine ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
     gm_eds3_set_depth_clamp(eds3, depthClamp ? true : false);
+    gm_eds3_set_depth_clip(eds3, depthClamp ? false : true);
     if (rp) gm_sync_eds3_from_pso(eds3, rp, passColorCount);
 }
 
@@ -1966,8 +1968,13 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
     _depthClipMode = mode;
     _depthClamp = (mode == MTLDepthClipModeClamp);
+    const BOOL clip = _depthClamp ? NO : YES;
     gm_draw_dirty_set_depth_clamp(&_dd, _depthClamp ? VK_TRUE : VK_FALSE);
-    if (_eds3) gm_eds3_set_depth_clamp(_eds3, _depthClamp ? true : false);
+    gm_draw_dirty_set_depth_clip(&_dd, clip ? VK_TRUE : VK_FALSE);
+    if (_eds3) {
+        gm_eds3_set_depth_clamp(_eds3, _depthClamp ? true : false);
+        gm_eds3_set_depth_clip(_eds3, clip ? true : false);
+    }
 }
 
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {

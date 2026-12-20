@@ -41,6 +41,8 @@ bool gm_eds3_is_enabled(const gm_vk_device_t *vkd) {
         !vkd->vk.cmd_set_alpha_to_coverage_enable) {
         return false;
     }
+    if (vkd->feats.eds3_depth_clip_enable && !vkd->vk.cmd_set_depth_clip_enable)
+        return false;
     if (gm_so_env_killed(vkd)) return false;
     return true;
 }
@@ -1002,6 +1004,7 @@ void gm_eds3_reset(gm_eds3_state_t *st) {
     memset(st, 0, sizeof(*st));
     st->polygon_mode = VK_POLYGON_MODE_FILL;
     st->depth_clamp_enable = VK_FALSE;
+    st->depth_clip_enable = VK_TRUE;
     st->color_attachment_count = 1u;
     for (uint32_t i = 0u; i < GM_EDS3_MAX_COLOR_ATTS; ++i) {
         st->color_blend_enable[i] = VK_FALSE;
@@ -1038,6 +1041,15 @@ void gm_eds3_set_depth_clamp(gm_eds3_state_t *st, bool enable) {
     if (!st->initialized || st->depth_clamp_enable != v) {
         st->depth_clamp_enable = v;
         st->dirty_mask |= GM_EDS3_DIRTY_DEPTH_CLAMP;
+    }
+}
+
+void gm_eds3_set_depth_clip(gm_eds3_state_t *st, bool enable) {
+    if (!st) return;
+    VkBool32 v = enable ? VK_TRUE : VK_FALSE;
+    if (!st->initialized || st->depth_clip_enable != v) {
+        st->depth_clip_enable = v;
+        st->dirty_mask |= GM_EDS3_DIRTY_DEPTH_CLIP;
     }
 }
 
@@ -1172,6 +1184,19 @@ uint32_t gm_eds3_flush(const gm_vk_device_t *vkd, VkCommandBuffer cmd, gm_eds3_s
         if (vkd->vk.cmd_set_depth_clamp_enable) {
             vkd->vk.cmd_set_depth_clamp_enable(cmd, st->depth_clamp_enable);
             emitted++;
+        }
+    } else {
+        elided++;
+    }
+
+    if (st->dirty_mask & GM_EDS3_DIRTY_DEPTH_CLIP) {
+        if (vkd->feats.eds3_depth_clip_enable) {
+            if (vkd->vk.cmd_set_depth_clip_enable) {
+                vkd->vk.cmd_set_depth_clip_enable(cmd, st->depth_clip_enable);
+                emitted++;
+            }
+        } else {
+            elided++;
         }
     } else {
         elided++;

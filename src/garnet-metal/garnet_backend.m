@@ -1615,6 +1615,9 @@ static void gm_resolve_device_ext_procs(gm_vk_device_t *d) {
     } else {
         RDNA4R.cmdSetDepthClampEnable = NULL;
     }
+    RDNA4R.cmdSetDepthClipEnable =
+        (d->feats.depth_clip_enable && d->feats.eds3_depth_clip_enable)
+            ? d->vk.cmd_set_depth_clip_enable : NULL;
     if (d->feats.eds2_logic_op) {
         GM_GDPA_FIELD(RDNA4R.cmdSetLogicOp, "vkCmdSetLogicOpEXT");
         if (!RDNA4R.cmdSetLogicOp) GM_GDPA_FIELD(RDNA4R.cmdSetLogicOp, "vkCmdSetLogicOp");
@@ -1724,6 +1727,7 @@ static void gm_sync_radv_facade_from_core(void) {
         : 1u;
     RDNA4R.fillModeNonSolid = f->fill_mode_non_solid ? YES : NO;
     RDNA4R.depthClamp = f->depth_clamp ? YES : NO;
+    RDNA4R.depthClipEnable = f->depth_clip_enable ? YES : NO;
     RDNA4R.dualSrcBlend = f->dual_src_blend ? YES : NO;
     RDNA4R.multiDrawIndirect = f->multi_draw_indirect ? YES : NO;
     RDNA4R.indirectFirstInstance = f->indirect_first_instance ? YES : NO;

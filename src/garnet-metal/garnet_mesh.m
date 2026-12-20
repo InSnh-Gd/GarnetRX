@@ -816,9 +816,15 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         .viewportCount = vpCount,
         .scissorCount = vpCount,
     };
+    const BOOL depthClampEnable = (depthClamp && RDNA4R.depthClamp) ? YES : NO;
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT dcci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT,
+        .depthClipEnable = depthClampEnable ? VK_FALSE : VK_TRUE,
+    };
     VkPipelineRasterizationStateCreateInfo rs = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-        .depthClampEnable = (depthClamp && RDNA4R.depthClamp) ? VK_TRUE : VK_FALSE,
+        .pNext = RDNA4R.depthClipEnable ? (const void *)&dcci : NULL,
+        .depthClampEnable = depthClampEnable ? VK_TRUE : VK_FALSE,
         .polygonMode = fillLine ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL,
         .rasterizerDiscardEnable = _rastOff ? VK_TRUE : VK_FALSE,
         .cullMode = cull,

@@ -100,6 +100,24 @@ Keep watchdog health criteria and dwell unchanged. Match buffered registry outpu
 
 ---
 
+## 6. Depth-Clip Enable Dynamic-State Wiring and Static Pipeline Fallback
+
+- **Status**: Accepted
+- **Date**: 2026-12-20
+- **Repos**: `Garnet` (`src/garnet-metal/core/gm_vk_device.{h,c}`, `core/gm_draw_dirty.{h,c}`, `core/gm_shader_object.{h,c}`, `garnet_backend.m`, `garnet_render_encoder.m`, `garnet_pipelines.m`, `garnet_mesh.m`)
+
+### Context
+`VK_EXT_depth_clip_enable` was enabled with `depthClipEnable = VK_TRUE`, so RADV stopped applying its `VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP` fallback. Garnet then left the Vulkan depth-clip state at zero (`VK_FALSE`) because it resolved neither `vkCmdSetDepthClipEnableEXT` nor the static pipeline state extension. `MTLDepthClipModeClip` therefore emitted disabled near/far Z clipping on GFX12.
+
+### Decision
+1. Resolve `vkCmdSetDepthClipEnableEXT` through the device dispatch table and track the EDS3 `extendedDynamicState3DepthClipEnable` feature separately from the base depth-clip feature.
+2. Track Metal depth clip as a dynamic state with default `VK_TRUE`. `MTLDepthClipModeClip` emits `VK_TRUE` and `MTLDepthClipModeClamp` emits `VK_FALSE`, independently of the depth-clamp availability check and dirty bit.
+3. Add `VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT` to render pipelines when the dynamic command is active. Chain `VkPipelineRasterizationDepthClipStateCreateInfoEXT` as the static fallback when dynamic depth-clip state is unavailable, with `depthClipEnable = VK_TRUE` on render pipelines. Mesh pipeline variants use the static state derived from their depth-clamp bit.
+4. Keep EDS3 enabled on hosts without `VK_EXT_depth_clip_enable`. Include the clip command in the EDS3 readiness check only when `extendedDynamicState3DepthClipEnable` is active, and fail closed with the dirty bit retained if that active feature has no command pointer.
+
+---
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation (`b10f3daf`, `4fe4768d`, `baf78041`, `47d6c187`, `180cc044`, `0ba0ba4e`, `3ced94ac`, Mesa `547855b0870`).
 - `2026-12-18`: Implemented userspace zero-syscall read-only timeline counter page consumer (`0x80000004`) and submit-boundary BAR0 `gm_bytes_ring` WC drain.
+- `2026-12-20`: Wired `VK_EXT_depth_clip_enable` dynamic state and static pipeline fallback for Metal depth clip/clamp modes.
