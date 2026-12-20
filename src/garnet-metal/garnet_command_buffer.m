@@ -779,10 +779,20 @@ static inline void gm_cb_flush_if_held(RDNA4CommandBuffer *cb) {
         return NO;
     }
     if (_vk != VK_NULL_HANDLE) {
+        VkResult er = VK_SUCCESS;
         if (_recording && RDNA4R.coreDev.vk.end_command_buffer) {
-            (void)RDNA4R.coreDev.vk.end_command_buffer(_vk);
+            er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
         }
         [_q rdna4FreeCmd:_vk pool:_pool];
+        if (er != VK_SUCCESS) {
+            [_q rdna4FreeCmd:compVk pool:compPool];
+            _vk = VK_NULL_HANDLE;
+            _pool = VK_NULL_HANDLE;
+            _core.vk_cmd = VK_NULL_HANDLE;
+            _recording = NO;
+            [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer(compute switch) failed: %d", er])];
+            return NO;
+        }
     }
     _vk = compVk;
     _pool = compPool;
@@ -827,10 +837,20 @@ static inline void gm_cb_flush_if_held(RDNA4CommandBuffer *cb) {
             if (!RDNA4R.coreDev.vk.begin_command_buffer ||
                 RDNA4R.coreDev.vk.begin_command_buffer(gfxVk, &bi) == VK_SUCCESS) {
                 if (_vk != VK_NULL_HANDLE) {
+                    VkResult er = VK_SUCCESS;
                     if (_recording && RDNA4R.coreDev.vk.end_command_buffer) {
-                        (void)RDNA4R.coreDev.vk.end_command_buffer(_vk);
+                        er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
                     }
                     [_q rdna4FreeCmd:_vk pool:_pool];
+                    if (er != VK_SUCCESS) {
+                        [_q rdna4FreeCmd:gfxVk pool:gfxPool];
+                        _vk = VK_NULL_HANDLE;
+                        _pool = VK_NULL_HANDLE;
+                        _core.vk_cmd = VK_NULL_HANDLE;
+                        _recording = NO;
+                        [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer(gfx switch) failed: %d", er])];
+                        return;
+                    }
                 }
                 _vk = gfxVk;
                 _pool = gfxPool;
@@ -868,9 +888,10 @@ static inline void gm_cb_flush_if_held(RDNA4CommandBuffer *cb) {
      * compute work was already recorded into _vk (callers guard before encoding PM4). */
     if (_core.uses_compute_queue) {
         if (_core.segment_work_mask != 0u) return NO;
+        VkResult er = VK_SUCCESS;
         if (_vk != VK_NULL_HANDLE) {
             if (_recording && RDNA4R.ok && RDNA4R.coreDev.vk.end_command_buffer) {
-                (void)RDNA4R.coreDev.vk.end_command_buffer(_vk);
+                er = RDNA4R.coreDev.vk.end_command_buffer(_vk);
             }
             if (_q) [_q rdna4FreeCmd:_vk pool:_pool];
             _vk = VK_NULL_HANDLE;
@@ -881,6 +902,10 @@ static inline void gm_cb_flush_if_held(RDNA4CommandBuffer *cb) {
             _dbRingsBound = NO;
         }
         _core.uses_compute_queue = false;
+        if (er != VK_SUCCESS) {
+            [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer(discard compute) failed: %d", er])];
+            return NO;
+        }
     }
     /* If prior RADV commands were recorded into _vk, close that RADV sub-CB into an
      * ordered segment so [cb commit] executes RADV -> wait -> PM4 -> wait -> RADV strictly
@@ -1933,6 +1958,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 }
 
 - (BOOL)rdna4SubmitAndWaitSingleCmd:(VkCommandBuffer)cmd isCompute:(BOOL)isCompute GM_OBJC_DIRECT {
+    if (_encErr) return NO;
     if (cmd == VK_NULL_HANDLE || !RDNA4R.ok) return YES;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->queue_submit || !vk->wait_for_fences) return NO;
@@ -3180,8 +3206,22 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 if (!RDNA4R.coreDev.vk.begin_command_buffer ||
                     RDNA4R.coreDev.vk.begin_command_buffer(upCmd, &bi) == VK_SUCCESS) {
                     uint32_t nup = gm_cmd_sched_prepare_managed_uploads(&_q->_sched, &_core, upCmd);
+                    VkResult upEnd = VK_SUCCESS;
                     if (RDNA4R.coreDev.vk.end_command_buffer) {
-                        (void)RDNA4R.coreDev.vk.end_command_buffer(upCmd);
+                        upEnd = RDNA4R.coreDev.vk.end_command_buffer(upCmd);
+                    }
+                    if (upEnd != VK_SUCCESS) {
+                        pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                        atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                        heldManagedSubmitMu = NO;
+                        [_q rdna4FreeCmd:upCmd pool:upPool];
+                        _core.managed_init_cmd = VK_NULL_HANDLE;
+                        [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer(managed upload) failed: %d", upEnd])];
+                        if (_eventSegments.count) [self rdna4FailAllEventSegmentSignalsFrom:0];
+                        rdna4_event_fail_signals(_pendingEventSignals);
+                        gm_cb_signal_available(self);
+                        if (err) *err = _encErr;
+                        return NO;
                     }
                     if (nup > 0u) {
                         _uploadVk = upCmd;
@@ -3214,8 +3254,23 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 if (!RDNA4R.coreDev.vk.begin_command_buffer ||
                     RDNA4R.coreDev.vk.begin_command_buffer(linCmd, &bi) == VK_SUCCESS) {
                     BOOL rec = gm_cb_record_linear_init(linCmd, _linearInitTextures, useCompQ);
+                    VkResult linEnd = VK_SUCCESS;
                     if (RDNA4R.coreDev.vk.end_command_buffer) {
-                        (void)RDNA4R.coreDev.vk.end_command_buffer(linCmd);
+                        linEnd = RDNA4R.coreDev.vk.end_command_buffer(linCmd);
+                    }
+                    if (linEnd != VK_SUCCESS) {
+                        [_q rdna4FreeCmd:linCmd pool:linPool];
+                        if (heldManagedSubmitMu) {
+                            pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                            atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                            heldManagedSubmitMu = NO;
+                        }
+                        [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"vkEndCommandBuffer(linear init) failed: %d", linEnd])];
+                        if (_eventSegments.count) [self rdna4FailAllEventSegmentSignalsFrom:0];
+                        rdna4_event_fail_signals(_pendingEventSignals);
+                        gm_cb_signal_available(self);
+                        if (err) *err = _encErr;
+                        return NO;
                     }
                     if (rec) {
                         _linearInitVk = linCmd;
