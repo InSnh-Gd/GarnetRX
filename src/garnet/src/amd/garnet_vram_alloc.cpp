@@ -71,6 +71,71 @@ void log_host_import_refused(IOReturn rc, uint64_t size, const char *reason) {
     }
 }
 
+volatile uint64_t gN1cBoFailLogCount = 0ull;
+
+enum : uint32_t {
+    kBoFailHiBudget  = 1u << 0,
+    kBoFailHiPool    = 1u << 1,
+    kBoFailVisBudget = 1u << 2,
+    kBoFailVisPool   = 1u << 3,
+};
+
+struct BoFailStats {
+    uint64_t visFree;
+    uint64_t hiFree;
+    uint64_t appVramHeld;
+    uint64_t appVisHeld;
+    uint64_t vramCap;
+    uint64_t visCap;
+};
+
+// Caller must hold gVramPoolLock (protects VRAM pools and app budget counters).
+BoFailStats bo_fail_stats_locked() {
+    BoFailStats st {};
+    if (gCtx) {
+        st.visFree = gCtx->gmc.vram_alloc.is_inited()
+                         ? gCtx->gmc.vram_alloc.bytes_free() : 0ull;
+        st.hiFree  = gCtx->gmc.vram_alloc_hi.is_inited()
+                         ? gCtx->gmc.vram_alloc_hi.bytes_free() : 0ull;
+    }
+    st.appVramHeld = gAppVramHeld;
+    st.appVisHeld  = gAppVisHeld;
+    st.vramCap     = app_vram_cap_bytes();
+    st.visCap      = app_vis_cap_bytes();
+    return st;
+}
+
+const char *bo_fail_reason(uint32_t bits) {
+    const bool budget = (bits & (kBoFailHiBudget | kBoFailVisBudget)) != 0u;
+    const bool pool   = (bits & (kBoFailHiPool | kBoFailVisPool)) != 0u;
+    if (budget && pool) return "vram_budget_and_pool";
+    if (budget) return "vram_budget";
+    if (pool) return "vram_pool";
+    return "vram_exhausted";
+}
+
+void log_bo_create_fail(const char *reason, const Place &p, uint64_t align,
+                        uint64_t domains, uint64_t flags, bool isWs, bool isApp,
+                        bool fullBar, const BoFailStats &st, uint32_t failBits) {
+    const uint64_t seq = __atomic_add_fetch(&gN1cBoFailLogCount, 1ull, __ATOMIC_RELAXED);
+    if (seq <= 8ull || (seq & (seq - 1ull)) == 0ull) {
+        RDNA4LOG("n1c: BoCreate failed: seq=%llu reason=%s failBits=0x%x domains=0x%llx flags=0x%llx size=%llu align=%llu hiOk=%u isWs=%u isApp=%u fullBar=%u visFree=%llu hiFree=%llu appVramHeld=%llu appVisHeld=%llu vramCap=%llu visCap=%llu",
+                 static_cast<unsigned long long>(seq), reason ? reason : "unknown",
+                 static_cast<unsigned int>(failBits),
+                 static_cast<unsigned long long>(domains),
+                 static_cast<unsigned long long>(flags),
+                 static_cast<unsigned long long>(p.size),
+                 static_cast<unsigned long long>(align),
+                 p.hiOk ? 1u : 0u, isWs ? 1u : 0u, isApp ? 1u : 0u, fullBar ? 1u : 0u,
+                 static_cast<unsigned long long>(st.visFree),
+                 static_cast<unsigned long long>(st.hiFree),
+                 static_cast<unsigned long long>(st.appVramHeld),
+                 static_cast<unsigned long long>(st.appVisHeld),
+                 static_cast<unsigned long long>(st.vramCap),
+                 static_cast<unsigned long long>(st.visCap));
+    }
+}
+
 } // namespace
 
 void vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, uint64_t kcqSeq,
@@ -580,6 +645,15 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
         const GttLimits lim = gtt_limits(host_physmem_bytes(), isWs);
         const uint64_t sysCap = gtt_bo_global_cap(host_cap_now());
         if (p.size > lim.maxBo || would_exceed(s->gttBytes, p.size, lim.cap)) {
+            BoFailStats st {};
+            {
+                ScopedLock vp(gVramPoolLock);
+                st = bo_fail_stats_locked();
+            }
+            const bool fullBar = gCtx && rdna4native::g4::is_full_bar_visible(gCtx->gmc.visible_vram_size);
+            log_bo_create_fail(p.size > lim.maxBo ? "gtt_max_bo" : "gtt_session_cap",
+                               p, align, in->domains, in->domain_flags,
+                               isWs, isApp, fullBar, st, 0u);
             IOLockUnlock(s->lock);
             return kIOReturnNoMemory;
         }
@@ -587,6 +661,10 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
         {
             ScopedLock vp(gVramPoolLock);
             if (would_exceed(gSysHeldBytes + gSysPendingBytes, p.size, sysCap)) {
+                const BoFailStats st = bo_fail_stats_locked();
+                const bool fullBar = gCtx && rdna4native::g4::is_full_bar_visible(gCtx->gmc.visible_vram_size);
+                log_bo_create_fail("gtt_sys_cap", p, align, in->domains, in->domain_flags,
+                                   isWs, isApp, fullBar, st, 0u);
                 IOLockUnlock(s->lock);
                 return kIOReturnNoMemory;
             }
@@ -602,8 +680,10 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
         IOLockLock(s->lock);
         const bool sessionAlive = session_unchanged(savedId, s->id) && s->open;
         IOReturn publishRc = sessionAlive ? gpu_gate(s) : kIOReturnAborted;
+        bool publishCapFail = false;
         if (publishRc == kIOReturnSuccess && would_exceed(s->gttBytes, p.size, lim.cap)) {
             publishRc = kIOReturnNoMemory;
+            publishCapFail = true;
         }
         {
             ScopedLock vp(gVramPoolLock);
@@ -617,6 +697,17 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             return arc;
         }
         if (publishRc != kIOReturnSuccess) {
+            if (publishCapFail) {
+                BoFailStats st {};
+                {
+                    ScopedLock vp(gVramPoolLock);
+                    st = bo_fail_stats_locked();
+                }
+                const bool fullBar = gCtx && rdna4native::g4::is_full_bar_visible(gCtx->gmc.visible_vram_size);
+                log_bo_create_fail("gtt_session_cap_publish",
+                                   p, align, in->domains, in->domain_flags,
+                                   isWs, isApp, fullBar, st, 0u);
+            }
             DetachedSysMem d {};
             d.gmd       = gmd;
             d.dma       = dma;
@@ -670,6 +761,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
     const uint32_t savedId = s->id;
     VRAMAllocation a {};
     bool allocatedHi = false;
+    uint32_t failBits = 0u;
     for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
         uint64_t waitGfx = 0ull;
         uint64_t waitKcq = 0ull;
@@ -678,31 +770,41 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
 
             auto tryAllocPools = [&]() {
+                failBits = 0u;
                 if (hiFirst) {
                     if (!isApp || app_budget_take(s, p.size, false)) {
                         if (vram_pool_alloc_locked(gCtx->gmc, true, p.size, align, &a)) {
                             allocatedHi = true;
-                        } else if (isApp) {
-                            app_budget_drop(s, p.size, false);
+                        } else {
+                            failBits |= kBoFailHiPool;
+                            if (isApp) app_budget_drop(s, p.size, false);
                         }
+                    } else {
+                        failBits |= kBoFailHiBudget;
                     }
                 }
                 if (a.size == 0ull) {
                     if (!isApp || app_budget_take(s, p.size, true)) {
                         if (vram_pool_alloc_locked(gCtx->gmc, false, p.size, align, &a)) {
                             allocatedHi = false;
-                        } else if (isApp) {
-                            app_budget_drop(s, p.size, true);
+                        } else {
+                            failBits |= kBoFailVisPool;
+                            if (isApp) app_budget_drop(s, p.size, true);
                         }
+                    } else {
+                        failBits |= kBoFailVisBudget;
                     }
                 }
                 if (a.size == 0ull && !hiFirst && hiAvail) {
                     if (!isApp || app_budget_take(s, p.size, false)) {
                         if (vram_pool_alloc_locked(gCtx->gmc, true, p.size, align, &a)) {
                             allocatedHi = true;
-                        } else if (isApp) {
-                            app_budget_drop(s, p.size, false);
+                        } else {
+                            failBits |= kBoFailHiPool;
+                            if (isApp) app_budget_drop(s, p.size, false);
                         }
+                    } else {
+                        failBits |= kBoFailHiBudget;
                     }
                 }
             };
@@ -737,7 +839,16 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             if (wrc == kIOReturnSuccess && waitKcq > kcq_seq_read()) {
                 wrc = kcq_wait(waitKcq, kWaitCapNs, &retired);
             }
-            if (wrc != kIOReturnSuccess) return kIOReturnNoMemory;
+            if (wrc != kIOReturnSuccess) {
+                BoFailStats st {};
+                {
+                    ScopedLock vp(gVramPoolLock);
+                    st = bo_fail_stats_locked();
+                }
+                log_bo_create_fail("vram_wait_failed", p, align, in->domains, in->domain_flags,
+                                   isWs, isApp, fullBar, st, failBits);
+                return kIOReturnNoMemory;
+            }
             IOLockLock(s->lock);
             if (!session_unchanged(savedId, s->id) || !s->open || n1c_hung()) {
                 IOLockUnlock(s->lock);
@@ -745,7 +856,15 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             }
             continue;
         }
+        BoFailStats st {};
+        {
+            ScopedLock vp(gVramPoolLock);
+            st = bo_fail_stats_locked();
+        }
+        const char *reason = bo_fail_reason(failBits);
         IOLockUnlock(s->lock);
+        log_bo_create_fail(reason, p, align, in->domains, in->domain_flags,
+                           isWs, isApp, fullBar, st, failBits);
         return kIOReturnNoMemory;
     }
 
