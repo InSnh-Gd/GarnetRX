@@ -6702,6 +6702,8 @@ struct GarnetCoreTestsRunner {
               && u30.contains("subsystem == \"org.garnet.metal\"")
               && u30.contains("IOAccelerator")
               && u30.contains("IOAccelDisplayPipe")
+              && u30.contains("IOAccelResource2")
+              && u30.contains("IOAccelMemoryMap")
               && u30.contains("IOFramebuffer")
               && u30.contains("userspace_watchdog"))
 
@@ -6715,6 +6717,8 @@ struct GarnetCoreTestsRunner {
               && b24.contains("process == \"ReportCrash\"")
               && b24.contains("Saved crash report")
               && b24.contains("IOAccelDisplayPipe")
+              && b24.contains("IOAccelResource2")
+              && b24.contains("IOAccelMemoryMap")
               && b24.contains("watchdog")
               && b24.contains("panic")
               && b24.contains("shutdownstall")
