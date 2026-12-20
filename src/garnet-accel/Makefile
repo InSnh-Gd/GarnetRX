@@ -42,6 +42,7 @@ COMMON_KEXT_FLAGS := \
 	-nostdinc \
 	-I$(MKSDK)/Headers \
 	-Isrc \
+	-I../garnet/src \
 	-Os \
 	-mkernel \
 	-fno-builtin \
@@ -94,7 +95,7 @@ $(GEN_DIR)/garnet_tramp.inc: gates/gen_tramp.py gates/common.py gates/leaves.py 
 	@mkdir -p $(GEN_DIR)
 	GARNET_LAYOUT_OUT="$(GARNET_LAYOUT_OUT)" $(PYTHON) gates/gen_tramp.py $@
 
-$(OBJ_DIR)/kmod_info.o: src/kmod_info.c | check-mksdk
+$(OBJ_DIR)/kmod_info.o: src/kmod_info.c ../garnet/src/garnet_version.h | check-mksdk
 	@mkdir -p $(OBJ_DIR)
 	$(KEXT_CC) $(KEXT_CFLAGS) -c $< -o $@
 
