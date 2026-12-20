@@ -114,6 +114,8 @@ $(OBJ_DIR):
 $(OBJ_DIR)/%.o: src/%.cpp | $(OBJ_DIR)
 	$(CXX) $(KERNEL_CXX_FLAGS) -c $< -o $@
 
+$(OBJ_DIR)/kmod_info.o: ../garnet/src/garnet_version.h
+
 $(OBJ_DIR)/%.o: src/%.c | $(OBJ_DIR)
 	$(CC) $(KERNEL_C_FLAGS) -c $< -o $@
 
