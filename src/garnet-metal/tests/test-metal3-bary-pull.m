@@ -29,7 +29,7 @@ int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = gm_live_device();
         if (!dev) return 1;
-        if (![dev supportsBarycentricCoordinates]) {
+        if (![dev supportsShaderBarycentricCoordinates]) {
             printf("METAL3_BARY_PULL_SKIP unsupported\n");
             return 0;
         }

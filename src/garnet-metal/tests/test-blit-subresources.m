@@ -16,6 +16,10 @@ extern BOOL rdna4_audit_cube_array(void);
 @end
 #endif
 
+@interface NSObject (GarnetNativeDeviceFactory)
++ (id)createDefaultDeviceWithError:(NSError **)error;
+@end
+
 static void fail(NSString *message) __attribute__((noreturn));
 static void fail(NSString *message) {
     fprintf(stderr, "BLIT_SUBRESOURCES_FAIL %s\n", message.UTF8String);
@@ -167,8 +171,14 @@ int main(int argc, const char *argv[]) {
                 }
                 NSError *error = nil;
                 if (![[NSBundle bundleWithPath:@(argv[1])] loadAndReturnError:&error]) fail(error.description);
-                device = [[objc_getClass("GarnetDevice") alloc] init];
-                ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+                Class cls = objc_getClass("GarnetDevice");
+                if ([cls respondsToSelector:@selector(createDefaultDeviceWithError:)]) {
+                    device = [cls createDefaultDeviceWithError:&error];
+                    if (!device && error) fail(error.description);
+                } else {
+                    device = [[cls alloc] init];
+                    ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+                }
             }
             id<MTLCommandQueue> queue = [device newCommandQueue];
             if (!device || !queue) fail(@"device or queue unavailable");
