@@ -1111,6 +1111,26 @@ int main(void) {
     test_commit_and_hold_and_wait_sched_pins();
     test_present_drawable_iosurface_handoff_plan();
     test_issue18_ios_timeout_quarantine_policy_and_source_pins();
+    {
+        /* WindowServer must bypass the coalesced shared timeline waiter; non-WS uses it when ready. */
+        assert(garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 0, 1ull, 0) == 1);
+        assert(garnet_qp_can_use_timeline_waiter(1, 1, 1, 1, 0, 1ull, 0) == 0);
+        assert(garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 0, 1ull, 1) == 0);
+        assert(garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 1, 1ull, 0) == 0);
+        assert(garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 0, 0ull, 0) == 0);
+        assert(garnet_qp_can_use_timeline_waiter(0, 1, 1, 0, 0, 1ull, 0) == 0);
+        assert(garnet_qp_can_use_timeline_waiter(1, 0, 1, 0, 0, 1ull, 0) == 0);
+        assert(garnet_qp_can_use_timeline_waiter(1, 1, 0, 0, 0, 1ull, 0) == 0);
+
+        /* Timeline entry disposition: completed entries always succeed; timeout fails >= head; hard errors drain all. */
+        assert(garnet_qp_tl_entry_action(0, 0, 5ull, 5ull, 5ull) == 1);
+        assert(garnet_qp_tl_entry_action(0, 0, 5ull, 4ull, 5ull) == 0);
+        assert(garnet_qp_tl_entry_action(-2, 1, 5ull, 3ull, 3ull) == 1);
+        assert(garnet_qp_tl_entry_action(-2, 1, 5ull, 3ull, 4ull) == 0);
+        assert(garnet_qp_tl_entry_action(-2, 1, 5ull, 3ull, 5ull) == 2);
+        assert(garnet_qp_tl_entry_action(-2, 1, 5ull, 3ull, 6ull) == 2);
+        assert(garnet_qp_tl_entry_action(-4, 0, 5ull, 3ull, 4ull) == 2);
+    }
     puts("PASS test-core-command-sched");
     return 0;
 }

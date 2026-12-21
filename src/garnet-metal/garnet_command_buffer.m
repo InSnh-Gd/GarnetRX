@@ -537,6 +537,7 @@ static inline dispatch_queue_t gm_cb_submit_qos_queue(void) {
     if (!self) return nil;
     atomic_init(&_activeEncodeTracked, false);
     atomic_init(&_eventSegmentsSubmitted, false);
+    atomic_init(&_timelineRetireResult, 0);
     gm_cb_begin_encode_tracking(self);
     _q = q;
     _dev = q ? [q device] : nil;
@@ -3848,6 +3849,15 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     return YES;
 }
 
+- (void)rdna4SetTimelineRetireResult:(int)result GM_OBJC_DIRECT {
+    if (result > 0) result = 1;
+    else if (result < 0) result = -1;
+    else return;
+    int expected = 0;
+    (void)atomic_compare_exchange_strong_explicit(&_timelineRetireResult, &expected, result,
+                                                  memory_order_release, memory_order_relaxed);
+}
+
 - (void)rdna4RetireCompletedOnQueue:(dispatch_queue_t)queue {
     if (_priorIOSurfaceHandoff && dispatch_group_wait(_priorIOSurfaceHandoff, DISPATCH_TIME_NOW)) {
         dispatch_group_notify(_priorIOSurfaceHandoff, queue, ^{ [self rdna4RetireCompleted]; });
@@ -3869,10 +3879,16 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     [self rdna4ReleaseCommittedSharedSignals];
     if (_priorIOSurfaceHandoff) dispatch_group_wait(_priorIOSurfaceHandoff, DISPATCH_TIME_FOREVER);
 
+    const int timelineResult = atomic_exchange_explicit(&_timelineRetireResult, 0,
+                                                        memory_order_acq_rel);
     const BOOL hasSurfaceTransfers = _hasIOSWritebacks || _hasIOSUploads;
     BOOL gpuDone = !hasSurfaceTransfers || (RDNA4R.ok && !gm_vk_is_quarantined(&RDNA4R.coreDev));
-    if (_q && RDNA4R.ok && _core.signal_val && gpuDone) {
-        gpuDone = [self rdna4WaitTimelineVal:_core.signal_val onComputeQueue:_core.uses_compute_queue];
+    if (timelineResult < 0) {
+        gpuDone = NO;
+    } else if (_q && RDNA4R.ok && _core.signal_val && gpuDone) {
+        gpuDone = (timelineResult > 0)
+            ? YES
+            : [self rdna4WaitTimelineVal:_core.signal_val onComputeQueue:_core.uses_compute_queue];
     }
     if (_hasPm4Submit && RDNA4R.ok) {
         (void)rdna4_pm4_reclaim_ib_ring_timelines();
@@ -3894,9 +3910,16 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 wctx, _pm4WsHwIp, _pm4WsSeq, UINT64_C(5000000000)) != 0) gpuDone = NO;
         }
     }
-    if (!gpuDone && hasSurfaceTransfers) {
-        gm_cb_handle_unresolved_ios_timeout(self, VK_TIMEOUT);
-        [self rdna4Fail:rdna4_err(52, @"IOSurface GPU transfer did not retire")];
+    if (!gpuDone) {
+        if (hasSurfaceTransfers) {
+            gm_cb_handle_unresolved_ios_timeout(self, gm_vk_is_quarantined(&RDNA4R.coreDev)
+                                                      ? VK_ERROR_DEVICE_LOST : VK_TIMEOUT);
+            [self rdna4Fail:rdna4_err(52, @"IOSurface GPU transfer did not retire")];
+        } else {
+            _gpuRetireUnresolved = YES;
+            gm_cb_retain_unresolved(self);
+            [self rdna4Fail:rdna4_err(52, @"GPU timeline retirement timed out or failed")];
+        }
     }
     pthread_mutex_lock(&_retireMu);
     gm_cb_signal_available(self);
@@ -4477,6 +4500,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     self = [super initWithQueue:superQueue retainedReferences:YES];
     if (!self) return nil;
     atomic_init(&_activeEncodeTracked, false);
+    atomic_init(&_timelineRetireResult, 0);
     gm_cb_begin_encode_tracking(self);
     _dev = dev;
     _vk = cmd;

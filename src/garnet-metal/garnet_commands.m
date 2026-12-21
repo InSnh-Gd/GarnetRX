@@ -1315,8 +1315,15 @@ static void gm_init_no_tl_batch(void) {
     const BOOL batchDisabled = g_noTlBatchCached;
     VkSemaphore sem = isCompute ? _sched.compute_timeline : _sched.gfx_timeline;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-    if (batchDisabled || !RDNA4R.ok || sigVal == 0ull || sem == VK_NULL_HANDLE ||
-        !vk->wait_semaphores || !vk->get_semaphore_counter_value) {
+    const int canUseWaiter = RDNA4R.ok && garnet_qp_can_use_timeline_waiter(
+        sem != VK_NULL_HANDLE,
+        vk->wait_semaphores != NULL,
+        vk->get_semaphore_counter_value != NULL,
+        rdna4_is_ws() ? 1 : 0,
+        0,
+        sigVal,
+        batchDisabled ? 1 : 0);
+    if (!canUseWaiter) {
         dispatch_queue_t retireQ = gm_cb_retire_dispatch_queue();
         dispatch_async(retireQ, ^{
             [cb rdna4RetireCompletedOnQueue:retireQ];
@@ -1369,6 +1376,7 @@ static void gm_init_no_tl_batch(void) {
                         rdna4_quarantine(self, cr);
                         r = cr;
                     } else if (cr != VK_SUCCESS || curVal < headVal) {
+                        if (cr != VK_SUCCESS) curVal = 0ull;
                         VkSemaphoreWaitInfo wi = {
                             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
                             .semaphoreCount = 1u,
@@ -1381,13 +1389,20 @@ static void gm_init_no_tl_batch(void) {
                             rdna4_quarantine(self, r);
                         } else if (r == VK_SUCCESS || r == VK_TIMEOUT) {
                             uint64_t afterVal = 0ull;
-                            if (vk->get_semaphore_counter_value(RDNA4R.dev, headSem, &afterVal) == VK_SUCCESS &&
-                                afterVal > curVal) {
+                            VkResult afterRes = vk->get_semaphore_counter_value(RDNA4R.dev, headSem, &afterVal);
+                            if (afterRes == VK_ERROR_DEVICE_LOST) {
+                                rdna4_quarantine(self, afterRes);
+                                r = afterRes;
+                            } else if (afterRes == VK_SUCCESS && afterVal > curVal) {
                                 curVal = afterVal;
                             }
-                            if (r == VK_SUCCESS && headVal > curVal) curVal = headVal;
                         }
                     }
+                }
+
+                if (r == VK_SUCCESS && curVal < headVal) {
+                    /* Treat SUCCESS without counter progress as timeout instead of faking completion. */
+                    r = VK_TIMEOUT;
                 }
 
                 NSMutableArray<RDNA4TimelineWaitEntry *> *ready = [NSMutableArray array];
@@ -1399,6 +1414,7 @@ static void gm_init_no_tl_batch(void) {
                     if (e->_sem != headSem) {
                         if (waitInt != 0 && !isTimeout) {
                             /* Hard error / device lost: drain queued waiters so callers never hang. */
+                            [e->_cb rdna4SetTimelineRetireResult:-1];
                             [ready addObject:e];
                             [self->_tlWaiters removeObjectAtIndex:0u];
                             continue;
@@ -1407,6 +1423,7 @@ static void gm_init_no_tl_batch(void) {
                     }
                     int act = garnet_qp_tl_entry_action(waitInt, isTimeout, headVal, curVal, e->_val);
                     if (act == 1 || act == 2) {
+                        [e->_cb rdna4SetTimelineRetireResult:(act == 1) ? 1 : -1];
                         [ready addObject:e];
                         [self->_tlWaiters removeObjectAtIndex:0u];
                     } else {
