@@ -1203,16 +1203,196 @@ static void test_int4_uint4_tensors(CertCtx *ctx) {
     puts("METAL4_CERT_PASS int4_uint4_tensors");
 }
 
+API_AVAILABLE(macos(26.0))
+static MTLTensorExtents *extent2(NSInteger x, NSInteger y) {
+    const NSInteger dims[] = {x, y};
+    return [[MTLTensorExtents alloc] initWithRank:2 values:dims];
+}
+
+API_AVAILABLE(macos(26.0))
+static void test_command_bindings(CertCtx *ctx) {
+    NSError *err = nil;
+    MTL4LibraryDescriptor *libDesc = [MTL4LibraryDescriptor new];
+    libDesc.source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void write_index(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = i + 17; }";
+    MTL4LibraryFunctionDescriptor *fn = [MTL4LibraryFunctionDescriptor new];
+    fn.library = [ctx->compiler newLibraryWithDescriptor:libDesc error:&err];
+    fn.name = @"write_index";
+    MTL4ComputePipelineDescriptor *pd = [MTL4ComputePipelineDescriptor new];
+    pd.computeFunctionDescriptor = fn;
+    id<MTLComputePipelineState> pso = [ctx->compiler newComputePipelineStateWithDescriptor:pd
+                                                                   compilerTaskOptions:nil error:&err];
+    require_ok(pso != nil, "command pipeline creation failed");
+    MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new];
+    hd.type = MTL4CounterHeapTypeTimestamp;
+    hd.count = 2;
+    id<MTL4CounterHeap> counters = [ctx->device newCounterHeapWithDescriptor:hd error:&err];
+    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+    ad.maxBufferBindCount = 1;
+    id<MTL4ArgumentTable> table = [ctx->device newArgumentTableWithDescriptor:ad error:&err];
+    id<MTL4CommandBuffer> cmd = [ctx->device newCommandBuffer];
+    require_ok(table && counters && cmd, "command resources unavailable");
+    id<MTLBuffer> a = [ctx->device newBufferWithLength:512 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b = [ctx->device newBufferWithLength:512 options:MTLResourceStorageModeShared];
+    require_ok(a && b, "command buffers unavailable");
+    memset(a.contents, 0xa5, a.length);
+    memset(b.contents, 0x5a, b.length);
+    MTLTensorDescriptor *td = [MTLTensorDescriptor new];
+    td.dataType = MTLTensorDataTypeUInt32;
+    td.usage = MTLTensorUsageCompute;
+    td.dimensions = extent2(12, 4);
+    td.strides = extent2(1, 16);
+    id<MTLTensor> src = [a newTensorWithDescriptor:td offset:32 error:&err];
+    td.strides = extent2(1, 20);
+    id<MTLTensor> dst = [b newTensorWithDescriptor:td offset:64 error:&err];
+    require_ok(src && dst, "strided command tensor creation failed");
+    [table setResource:src.gpuResourceID atBufferIndex:0];
+    [cmd beginCommandBufferWithAllocator:ctx->allocator];
+    id<MTL4ComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:counters atIndex:0];
+    [enc setComputePipelineState:pso];
+    [enc setArgumentTable:table];
+    [enc dispatchThreads:MTLSizeMake(39, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [enc endEncoding];
+    enc = [cmd computeCommandEncoder];
+    require_ok([enc respondsToSelector:@selector(copyFromTensor:sourceOrigin:sourceDimensions:toTensor:destinationOrigin:destinationDimensions:)],
+               "copyFromTensor unavailable");
+    [enc copyFromTensor:src sourceOrigin:extent2(2, 1) sourceDimensions:extent2(5, 2)
+               toTensor:dst destinationOrigin:extent2(3, 2) destinationDimensions:extent2(5, 2)];
+    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:counters atIndex:1];
+    [enc endEncoding];
+    [cmd endCommandBuffer];
+    cert_commit_and_wait(ctx, &cmd, 1);
+    for (unsigned i = 0; i < 128; ++i)
+        require_ok(((uint32_t *)a.contents)[i] == (i >= 8 && i < 47 ? i - 8 + 17 : 0xa5a5a5a5u),
+                   "dispatchThreads wrote outside the requested grid or missed a thread");
+    for (unsigned i = 0; i < 128; ++i) {
+        uint32_t expected = 0x5a5a5a5au;
+        for (unsigned row = 0; row < 2; ++row) {
+            unsigned start = 16 + (2 + row) * 20 + 3;
+            if (i >= start && i < start + 5) expected = 17 + (1 + row) * 16 + 2 + i - start;
+        }
+        require_ok(((uint32_t *)b.contents)[i] == expected, "strided tensor copy or guard mismatch");
+    }
+    NSData *samples = [counters resolveCounterRange:NSMakeRange(0, 2)];
+    const uint64_t *times = samples.bytes;
+    require_ok(samples.length == 16 && times[0] && times[1] > times[0], "timestamps out of order");
+    [ctx->queue waitForEvent:ctx->event value:ctx->eventValue];
+    require_ok(![counters resolveCounterRange:NSMakeRange(1, 2)], "counter overrun accepted");
+
+    [table setAddress:a.gpuAddress + 320 atIndex:0];
+    [cmd beginCommandBufferWithAllocator:ctx->allocator];
+    enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setArgumentTable:table];
+    [enc dispatchThreads:MTLSizeMake(39, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc endEncoding];
+    [cmd endCommandBuffer];
+    cert_commit_and_wait(ctx, &cmd, 1);
+    for (unsigned i = 0; i < 128; ++i) {
+        uint32_t expected = i >= 8 && i < 47 ? i - 8 + 17 : 0xa5a5a5a5u;
+        if (i >= 80 && i < 119) expected = i - 80 + 17;
+        require_ok(((uint32_t *)a.contents)[i] == expected, "address offset or guard mismatch");
+    }
+
+    // Check rejection through commit feedback, including stale or unowned addresses.
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> alias = [ctx->device newBufferWithLength:512 options:0];
+    require_ok(alias != nil, "alias buffer unavailable");
+    for (unsigned bad = 0; bad < 8; ++bad) {
+        [cmd beginCommandBufferWithAllocator:ctx->allocator];
+        enc = [cmd computeCommandEncoder];
+        if (bad >= 3) {
+            if (bad == 3) [table setAddress:a.gpuAddress + a.length atIndex:0];
+            if (bad == 4) [table setAddress:UINT64_MAX atIndex:0];
+            if (bad == 5) {
+                @autoreleasepool {
+                    id<MTLBuffer> tmp = [ctx->device newBufferWithLength:512 options:0];
+                    require_ok(tmp != nil, "temporary buffer unavailable");
+                    [table setAddress:tmp.gpuAddress atIndex:0];
+                }
+            }
+            if (bad == 6) {
+                [table setAddress:a.gpuAddress atIndex:0];
+                MTLResourceID invalid = {a.gpuAddress};
+                [table setResource:invalid atBufferIndex:0];
+            }
+            if (bad == 7) {
+                [table setAddress:alias.gpuAddress atIndex:0];
+                [alias makeAliasable];
+            }
+            [enc setComputePipelineState:pso];
+            [enc setArgumentTable:table];
+            [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        } else if (bad == 2) {
+            [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:counters atIndex:2];
+        } else {
+            [enc copyFromTensor:src sourceOrigin:extent2(0, 0) sourceDimensions:extent2(5, 1)
+                       toTensor:bad ? dst : src destinationOrigin:extent2(bad ? 8 : 1, 0)
+          destinationDimensions:extent2(5, 1)];
+        }
+        [enc endEncoding];
+        [cmd endCommandBuffer];
+        MTL4CommitOptions *opts = [MTL4CommitOptions new];
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block NSError *rejected = nil;
+        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
+            rejected = result.error;
+            dispatch_semaphore_signal(done);
+        }];
+        [ctx->queue commit:&cmd count:1 options:opts];
+        require_ok(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0 &&
+                   rejected != nil, "invalid command did not report an error");
+        [ctx->allocator reset];
+    }
+    id<MTLEvent> localEvent = [ctx->device newEvent];
+    require_ok(localEvent != nil, "local event unavailable");
+    [ctx->queue signalEvent:localEvent value:1];
+    [ctx->queue waitForEvent:localEvent value:1];
+
+    // Each row packs two 4-bit elements per byte. Only the middle eight bytes move.
+    td.dimensions = extent2(32, 3);
+    for (unsigned sign = 0; sign < 2; ++sign) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+        td.dataType = sign ? MTLTensorDataTypeInt4 : MTLTensorDataTypeUInt4;
+#pragma clang diagnostic pop
+        td.strides = extent2(1, 64);
+        src = [a newTensorWithDescriptor:td offset:32 error:&err];
+        td.strides = nil;
+        dst = [b newTensorWithDescriptor:td offset:64 error:&err];
+        require_ok(src && dst, "packed tensor view creation failed");
+        uint8_t *input = a.contents;
+        for (unsigned i = 0; i < 512; ++i) input[i] = (uint8_t)(i * 37 + sign);
+        memset(b.contents, 0x5a, b.length);
+        [cmd beginCommandBufferWithAllocator:ctx->allocator];
+        enc = [cmd computeCommandEncoder];
+        [enc copyFromTensor:src sourceOrigin:extent2(4, 0) sourceDimensions:extent2(16, 3)
+                   toTensor:dst destinationOrigin:extent2(8, 0) destinationDimensions:extent2(16, 3)];
+        [enc endEncoding];
+        [cmd endCommandBuffer];
+        cert_commit_and_wait(ctx, &cmd, 1);
+        for (unsigned i = 0; i < 512; ++i) {
+            unsigned row = (i - 64) / 16, col = i % 16;
+            uint8_t expected = row < 3 && col >= 4 && col < 12 ? input[32 + row * 32 + col - 2] : 0x5a;
+            require_ok(((uint8_t *)b.contents)[i] == expected, "packed copy or padding mismatch");
+        }
+    }
+    puts("METAL4_CERT_PASS command_bindings");
+}
+
 int main(int argc, const char **argv) {
     if (@available(macOS 26.0, *)) {
         @autoreleasepool {
             setvbuf(stdout, NULL, _IONBF, 0);
-            if (argc > 2) {
-                fprintf(stderr, "Usage: %s [/path/to/GarnetMetal.bundle|--reference|--system]\n", argv[0]);
+            const BOOL commandsOnly = argc == 3 && strcmp(argv[2], "--commands-only") == 0;
+            if (argc > 2 && !commandsOnly) {
+                fprintf(stderr, "Usage: %s [/path/to/GarnetMetal.bundle|--reference|--system] [--commands-only]\n", argv[0]);
                 return 2;
             }
-            const BOOL reference = (argc == 2 && strcmp(argv[1], "--reference") == 0);
+            const BOOL reference = (argc >= 2 && strcmp(argv[1], "--reference") == 0);
             const BOOL useSystem = (argc == 1 || strcmp(argv[1], "--system") == 0);
+            if (commandsOnly && (reference || useSystem)) return 2;
             setenv("GARNET_METAL4", "1", 1);
             if (geteuid() == 0 && (getenv("GARNET_ALLOW") || getenv("RDNA4M_ALLOW")))
                 setenv("GARNET_TEST_INPROC", "1", 0);
@@ -1254,6 +1434,10 @@ int main(int argc, const char **argv) {
                 .reference = reference,
             };
 
+            if (commandsOnly) {
+                test_command_bindings(&ctx);
+                return 0;
+            }
             test_placement_sparse(&ctx);
             test_suspending_resuming_render(&ctx);
             test_archive_and_serializer(&ctx);

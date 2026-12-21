@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -44,6 +45,36 @@ gm_native_gpu_profile_t make_sku_profile(uint32_t gc_version, uint32_t cu_count)
     p.num_se = (cu_count > 32u) ? 4u : 2u;
     p.max_se = p.num_se;
     return p;
+}
+
+constexpr uint64_t kAiWmmaMatBytes = 64ull * 64ull * 2ull;
+
+bool init_ai_wmma_plan_inputs(gm::native::NativeWmmaKernelMatch &match,
+                              gm_native_gpu_profile_t &profile,
+                              gm::native::NativeMlxGemmParams &gp,
+                              gm::native::NativeWmmaDispatchInput &in) {
+    using namespace gm::native;
+    NativeWmmaFcFlags fcs{};
+    fcs.has_explicit_fcs = true;
+    NativeAirBufferSlotSummary slots{};
+    slots.buffer_slot_mask = (1u << 0u) | (1u << 1u) | (1u << 3u) | (1u << 4u);
+    match = {};
+    const bool matched = native_ai_wmma_match_mlx(
+        "steel_gemm_fused_nt_float16_float16_bm64_bn64_bk16", fcs, slots, match);
+    profile = make_sku_profile(1200u, 32u);
+    gp = {};
+    gp.m = 64; gp.n = 64; gp.k = 64;
+    gp.lda = 64; gp.ldb = 64; gp.ldd = 64;
+    gp.tiles_m = 4; gp.tiles_n = 4;
+    gp.batch_ndim = 0;
+    in = {};
+    in.params_ptr = reinterpret_cast<const uint8_t *>(&gp);
+    in.params_len = sizeof(gp);
+    in.orig_grid_z = 1u;
+    in.a_va = 0x10000000ull; in.a_len = kAiWmmaMatBytes;
+    in.b_va = 0x20000000ull; in.b_len = kAiWmmaMatBytes;
+    in.d_va = 0x30000000ull; in.d_len = kAiWmmaMatBytes;
+    return matched;
 }
 
 void test_gmnirb1_cross_os_wire_abi_fingerprint() {
@@ -246,6 +277,19 @@ void test_ai_wmma_recognizers_and_all_6_rdna4_skus() {
     EXPECT(native_ai_wmma_match_mps("mps_conv2d_f16_bias_relu", mps_slots, mps_m), "match MPS conv2d");
     EXPECT(mps_m.is_mps && mps_m.has_bias && mps_m.apply_relu, "MPS flags");
     EXPECT(native_ai_wmma_bundle_name(mps_m, false) == "mps_conv2d_wmma_f16_bias_relu", "MPS bundle name");
+    for (unsigned flags = 0; flags < 8; ++flags) {
+        mps_slots.buffer_slot_mask = (flags & 2u) ? 0x1fu : 0x0fu;
+        const std::string suffix = std::string((flags & 2u) ? "_bias" : "") +
+                                   ((flags & 1u) ? "_relu" : "");
+        const std::string name = "mps_conv2d_bf16" + suffix + ((flags & 4u) ? "_out_f32" : "");
+        EXPECT(native_ai_wmma_match_mps(name, mps_slots, mps_m), "match MPS epilogue");
+        EXPECT(native_ai_wmma_bundle_name(mps_m, false) ==
+                   "mps_conv2d_wmma_bf16" + suffix + ((flags & 4u) ? "_f32" : ""),
+               "MPS bundle keys distinguish bias, ReLU and output precision");
+    }
+    EXPECT(!native_ai_wmma_match_mps("mps_conv2d_bf16", mps_slots, mps_m), "reject extra MPS slot");
+    EXPECT(!native_ai_wmma_match_mps("mps_conv2d_bf16_bias_relu6", mps_slots, mps_m), "reject unsupported activation");
+    EXPECT(!native_ai_wmma_match_mps("other_mps_conv2d_bf16_bias", mps_slots, mps_m), "reject lookalike kernel");
 
     /* Verify dispatch planning across ALL 6 RDNA 4 SKUs (Navi 48 + Navi 44) */
     struct SkuDef { const char *name; uint32_t family; uint32_t cus; };
@@ -311,6 +355,202 @@ void test_ai_wmma_recognizers_and_all_6_rdna4_skus() {
 
     ++g_pass;
     std::printf("[PASS] test_ai_wmma_recognizers_and_all_6_rdna4_skus\n");
+}
+
+void test_ai_wmma_specialization_names() {
+    using namespace gm::native;
+    NativeWmmaKernelMatch match{};
+    NativeAirBufferSlotSummary slots{};
+    slots.buffer_slot_mask = 0x1bu;
+    const std::string base = "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk32_wm2_wn2";
+    const std::string dense = "_has_batch_n_use_out_source_n_do_axpby_n_align_M_t_align_N_n_align_K_t";
+    EXPECT(native_ai_wmma_match_mlx(base + dense, {}, slots, match), "accept specialized MLX dense GEMM");
+    for (const auto *suffix : {"_extra", "_has_batch_t_use_out_source_n_do_axpby_n_align_M_t_align_N_n_align_K_t",
+                               "_has_batch_n_use_out_source_n_do_axpby_t_align_M_t_align_N_n_align_K_t"}) {
+        EXPECT(!native_ai_wmma_match_mlx(base + suffix, {}, slots, match) && !match.eligible,
+               "reject unsupported or fused MLX specialization");
+    }
+    ++g_pass;
+    std::printf("[PASS] test_ai_wmma_specialization_names\n");
+}
+
+void test_ai_wmma_plan_va_overflow() {
+    using namespace gm::native;
+    NativeWmmaKernelMatch m{};
+    gm_native_gpu_profile_t prof{};
+    NativeMlxGemmParams gp{};
+    NativeWmmaDispatchInput in{};
+    EXPECT(init_ai_wmma_plan_inputs(m, prof, gp, in), "init WMMA plan fixture");
+    NativeWmmaDispatchPlan plan{};
+    EXPECT(native_ai_wmma_plan_dispatch(m, prof, in, plan), "valid WMMA plan");
+
+    NativeWmmaDispatchInput bad = in;
+    bad.a_va = std::numeric_limits<uint64_t>::max() - 8ull;
+    bad.a_off = 16ull;
+    bad.a_len = bad.a_off + kAiWmmaMatBytes;
+    EXPECT(!native_ai_wmma_plan_dispatch(m, prof, bad, plan), "reject VA + offset wraparound");
+
+    bad = in;
+    bad.a_va = std::numeric_limits<uint64_t>::max() - 16ull;
+    bad.a_off = 0ull;
+    bad.a_len = kAiWmmaMatBytes;
+    EXPECT(!native_ai_wmma_plan_dispatch(m, prof, bad, plan), "reject last-byte VA overflow");
+
+    bad = in;
+    bad.a_va = 1ull << 36;
+    bad.a_len = 1ull << 34;
+    gp.lda = 1 << 26;
+    EXPECT(!native_ai_wmma_plan_dispatch(m, prof, bad, plan), "reject overflowing 32-bit byte offset");
+    gp.lda = 64;
+    bad.a_va++;
+    EXPECT(!native_ai_wmma_plan_dispatch(m, prof, bad, plan), "reject unaligned half address");
+
+    ++g_pass;
+    std::printf("[PASS] test_ai_wmma_plan_va_overflow\n");
+}
+
+void test_ai_wmma_plan_overlap_with_offsets() {
+    using namespace gm::native;
+    NativeWmmaKernelMatch m{};
+    gm_native_gpu_profile_t prof{};
+    NativeMlxGemmParams gp{};
+    NativeWmmaDispatchInput in{};
+    EXPECT(init_ai_wmma_plan_inputs(m, prof, gp, in), "init WMMA plan fixture");
+    NativeWmmaDispatchPlan plan{};
+    constexpr uint64_t kBacking = 2ull * kAiWmmaMatBytes;
+    constexpr uint64_t kSharedVa = 0x40000000ull;
+
+    NativeWmmaDispatchInput overlap = in;
+    overlap.a_va = kSharedVa; overlap.a_off = 0ull; overlap.a_len = kBacking;
+    overlap.d_va = kSharedVa; overlap.d_off = 4096ull; overlap.d_len = kBacking;
+    overlap.d_aliases_a_or_b = false;
+    EXPECT(!native_ai_wmma_plan_dispatch(m, prof, overlap, plan),
+           "reject overlapping A/D views of one backing");
+
+    overlap = in;
+    overlap.b_va = kSharedVa; overlap.b_off = 0ull; overlap.b_len = kBacking;
+    overlap.d_va = kSharedVa; overlap.d_off = 4096ull; overlap.d_len = kBacking;
+    overlap.d_aliases_a_or_b = false;
+    EXPECT(!native_ai_wmma_plan_dispatch(m, prof, overlap, plan),
+           "reject overlapping B/D views of one backing");
+
+    overlap = in;
+    overlap.a_va = kSharedVa; overlap.a_off = 0ull; overlap.a_len = kAiWmmaMatBytes;
+    overlap.d_va = kSharedVa + 4096ull; overlap.d_off = 0ull; overlap.d_len = kAiWmmaMatBytes;
+    EXPECT(!native_ai_wmma_plan_dispatch(m, prof, overlap, plan),
+           "reject overlapping numeric VA ranges");
+
+    ++g_pass;
+    std::printf("[PASS] test_ai_wmma_plan_overlap_with_offsets\n");
+}
+
+void test_ai_wmma_plan_same_backing_alias_flag() {
+    using namespace gm::native;
+    NativeWmmaKernelMatch m{};
+    gm_native_gpu_profile_t prof{};
+    NativeMlxGemmParams gp{};
+    NativeWmmaDispatchInput in{};
+    EXPECT(init_ai_wmma_plan_inputs(m, prof, gp, in), "init WMMA plan fixture");
+    NativeWmmaDispatchPlan plan{};
+    constexpr uint64_t kBacking = 2ull * kAiWmmaMatBytes;
+    constexpr uint64_t kSharedVa = 0x40000000ull;
+
+    NativeWmmaDispatchInput disjoint = in;
+    disjoint.a_va = kSharedVa; disjoint.a_off = 0ull; disjoint.a_len = kBacking;
+    disjoint.d_va = kSharedVa; disjoint.d_off = kAiWmmaMatBytes; disjoint.d_len = kBacking;
+    disjoint.d_aliases_a_or_b = false;
+    EXPECT(native_ai_wmma_plan_dispatch(m, prof, disjoint, plan),
+           "accept disjoint A/D views of one backing when not flagged as aliasing");
+    EXPECT(plan.aligned_64x64x32 && !plan.tile_128x128 &&
+           plan.bundle_entry_name == "mlx_gemm_f16_nt_aligned" &&
+           plan.a_effective_va == kSharedVa &&
+           plan.d_effective_va == kSharedVa + kAiWmmaMatBytes,
+           "disjoint same-backing views preserve aligned path");
+    disjoint.d_aliases_a_or_b = true;
+    EXPECT(!native_ai_wmma_plan_dispatch(m, prof, disjoint, plan),
+           "reject explicit alias flag even for disjoint same-backing views");
+
+    ++g_pass;
+    std::printf("[PASS] test_ai_wmma_plan_same_backing_alias_flag\n");
+}
+
+void test_ai_wmma_plan_batch_stride() {
+    using namespace gm::native;
+    NativeWmmaKernelMatch m{};
+    gm_native_gpu_profile_t prof{};
+    NativeMlxGemmParams gp{};
+    NativeWmmaDispatchInput in{};
+    EXPECT(init_ai_wmma_plan_inputs(m, prof, gp, in), "init WMMA plan fixture");
+    NativeWmmaDispatchPlan plan{};
+
+    NativeMlxGemmParams gp_batch = gp;
+    gp_batch.batch_ndim = 1;
+    gp_batch.batch_stride_a = 4096;
+    gp_batch.batch_stride_b = 4096;
+    gp_batch.batch_stride_d = 4096;
+    NativeWmmaDispatchInput batch = in;
+    batch.params_ptr = reinterpret_cast<const uint8_t *>(&gp_batch);
+    batch.orig_grid_z = 2u;
+    batch.a_len = 2ull * kAiWmmaMatBytes;
+    batch.b_len = 2ull * kAiWmmaMatBytes;
+    batch.d_len = 2ull * kAiWmmaMatBytes;
+
+    EXPECT(native_ai_wmma_plan_dispatch(m, prof, batch, plan),
+           "accept disjoint batched WMMA plan");
+    EXPECT(plan.groups[2] == 2u && plan.push.batch_stride_d == 4096u,
+           "batched WMMA plan fields");
+
+    gp_batch.batch_stride_d = 4095;
+    EXPECT(!native_ai_wmma_plan_dispatch(m, prof, batch, plan),
+           "reject overlapping batched D slices");
+
+    gp_batch.batch_stride_d = 4096;
+    gp_batch.batch_stride_a = -1;
+    EXPECT(!native_ai_wmma_plan_dispatch(m, prof, batch, plan),
+           "reject negative batch stride");
+
+    gp_batch.batch_stride_a = 4097;
+    batch.a_len = 2ull * kAiWmmaMatBytes + 2ull;
+    EXPECT(native_ai_wmma_plan_dispatch(m, prof, batch, plan) && !plan.aligned_64x64x32,
+           "non-vector-aligned second batch requires the general path");
+
+    ++g_pass;
+    std::printf("[PASS] test_ai_wmma_plan_batch_stride\n");
+}
+
+void test_ai_wmma_plan_bias_bounds() {
+    using namespace gm::native;
+    NativeWmmaKernelMatch m{};
+    gm_native_gpu_profile_t prof{};
+    NativeMlxGemmParams gp{};
+    NativeWmmaDispatchInput in{};
+    EXPECT(init_ai_wmma_plan_inputs(m, prof, gp, in), "init WMMA plan fixture");
+    NativeAirBufferSlotSummary mps_slots{};
+    mps_slots.buffer_slot_mask = (1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u);
+    NativeWmmaKernelMatch mps_m{};
+    EXPECT(native_ai_wmma_match_mps("mps_conv2d_f16_bias_relu", mps_slots, mps_m),
+           "match MPS bias kernel");
+    EXPECT(mps_m.has_bias, "MPS kernel exposes bias");
+    NativeWmmaDispatchPlan plan{};
+
+    in.bias_va = 0x50000000ull;
+    in.bias_len = 256ull;
+    EXPECT(native_ai_wmma_plan_dispatch(mps_m, prof, in, plan), "accept valid MPS bias plan");
+    EXPECT(plan.bias_effective_va == in.bias_va, "bias effective VA");
+
+    in.bias_va = std::numeric_limits<uint64_t>::max() - 128ull;
+    in.bias_len = 256ull;
+    EXPECT(!native_ai_wmma_plan_dispatch(mps_m, prof, in, plan), "reject bias address overflow");
+
+    in.bias_va = 0x30001000ull;
+    in.bias_len = 256ull;
+    EXPECT(!native_ai_wmma_plan_dispatch(mps_m, prof, in, plan), "reject bias overlapping D");
+
+    in.bias_va = 0x50000002ull;
+    EXPECT(!native_ai_wmma_plan_dispatch(mps_m, prof, in, plan), "reject unaligned float bias");
+
+    ++g_pass;
+    std::printf("[PASS] test_ai_wmma_plan_bias_bounds\n");
 }
 
 void test_mtl4_tensor_allocator_and_indirect() {
@@ -550,6 +790,12 @@ int main() {
     test_gmnirb1_container_and_fail_closed();
     test_gmnirb1_cross_os_wire_abi_fingerprint();
     test_ai_wmma_recognizers_and_all_6_rdna4_skus();
+    test_ai_wmma_specialization_names();
+    test_ai_wmma_plan_va_overflow();
+    test_ai_wmma_plan_overlap_with_offsets();
+    test_ai_wmma_plan_same_backing_alias_flag();
+    test_ai_wmma_plan_batch_stride();
+    test_ai_wmma_plan_bias_bounds();
     test_mtl4_tensor_allocator_and_indirect();
     test_fx_runner_planners();
     test_fsr3_zero_spirv_layout_and_planner();

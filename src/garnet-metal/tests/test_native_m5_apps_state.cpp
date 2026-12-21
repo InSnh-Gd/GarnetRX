@@ -9,6 +9,7 @@
  */
 #include "native/gm_native_mtl_apps_state.h"
 #include "native/gm_native_mtl_state.h"
+#include "native/gm_native_compute_runner.h"
 
 #include <cassert>
 #include <cstdio>
@@ -104,6 +105,216 @@ static void test_nocopy_buffer_validation() {
     assert(!validate_nocopy_buffer_params(dummy, 2ull * 1024ull * 1024ull, 1024ull * 1024ull, err));
 }
 
+static void test_mtl4_wmma_layout() {
+    auto matrix = [](uint32_t rows, uint32_t cols, uint32_t pitch, int type, uint64_t base = 0x100000) {
+        Mtl4TensorCreateInput in{};
+        in.rank = 2;
+        in.extents[0] = cols;
+        in.extents[1] = rows;
+        in.has_strides = true;
+        in.elem_strides[0] = 1;
+        in.elem_strides[1] = pitch;
+        in.mtl_data_type = type;
+        in.base_gpu_va = base;
+        in.offset_bytes = 16;
+        in.buffer_bytes = 1 << 20;
+        NativeTensorGpuDescriptor d{};
+        uint64_t offset;
+        std::string err;
+        assert(validate_mtl4_tensor_create(in, d, offset, err));
+        return d;
+    };
+    NativeMlxWmmaCompileDesc spec{};
+    spec.output_fp32 = true;
+    spec.tile_128x128 = true;
+    spec.aligned_64x64x32 = true;
+    auto a = matrix(128, 96, 104, 16);
+    auto b = matrix(96, 256, 272, 16);
+    auto c = matrix(128, 256, 260, 3, 0x300000);
+    NativeWmmaPushParams push{};
+    uint32_t threads;
+    auto plan = [&] { return plan_mtl4_wmma(spec, a, b, c, 16, 16, 3, push, threads); };
+    assert(plan() && threads == 256 && push.tiles_m == 1 && push.tiles_n == 2);
+    assert(push.m == 128 && push.n == 256 && push.k == 96);
+    assert(push.lda == 104 && push.ldb == 272 && push.ldd == 260);
+    const Mtl4MatmulGrid mpp{16, 16, 1, 0, true};
+    assert(mpp.matches(push, threads, 16, 8, 32));
+    assert(!mpp.matches(push, threads, 16, 7, 32));
+    assert(!mpp.matches(push, threads, 2, 1, 256));
+    assert(Mtl4MatmulGrid{}.matches(push, threads, 2, 1, 256));
+    const auto saved = c.address;
+    c.address = b.address + 4096;
+    assert(!plan());
+    c.address = saved + 4;
+    assert(!plan());
+    c.address = saved;
+    assert(!plan_mtl4_wmma(spec, a, b, c, 16, 121, 3, push, threads));
+    spec.trans_a = true;
+    assert(!plan());
+    a = matrix(96, 128, 128, 16);
+    assert(plan() && threads == 128 && push.tiles_m == 2 && push.tiles_n == 4);
+    spec.trans_b = true;
+    a = matrix(95, 128, 128, 16);
+    b = matrix(256, 95, 96, 16);
+    assert(!plan());
+    spec.aligned_64x64x32 = false;
+    assert(plan() && push.k == 95);
+    c = matrix(128, 255, 260, 3, 0x300000);
+    assert(!plan());
+    /* Descriptor creation rejects overlapping row strides; the planner also
+     * rejects a manually constructed overlapping descriptor. */
+    c = matrix(128, 256, 256, 3, 0x300000);
+    c.byte_strides[0] = 255u * 4u;
+    assert(!plan());
+    c = matrix(128, 256, 256, 3, 0x300000);
+    c.byte_strides[1] *= 2;
+    assert(!plan());
+
+    for (uint8_t tag = 0; tag < 4; ++tag) {
+        constexpr int types[] = {16, 121, 45, 49};
+        const int type = types[tag], out = tag < 2 ? 3 : 29;
+        spec = {};
+        spec.dtype_tag = tag;
+        spec.output_fp32 = tag < 2;
+        a = matrix(67, 31, 32, type);
+        b = matrix(31, 131, 144, type);
+        c = matrix(67, 131, 144, out, 0x300000);
+        assert(plan_mtl4_wmma(spec, a, b, c, type, type, out, push, threads));
+        assert(push.tiles_m == 2 && push.tiles_n == 3 && push.k == 31 && threads == 128);
+        const Mtl4MatmulGrid rect{128, 64, 4, tag, spec.output_fp32};
+        assert(rect.matches(push, threads, 3, 1, 128));
+        assert(!rect.matches(push, threads, 3, 1, 256));
+        if (tag < 2) {
+            spec.output_fp32 = false;
+            c = matrix(67, 131, 144, type, 0x300000);
+            assert(plan_mtl4_wmma(spec, a, b, c, type, type, type, push, threads));
+        }
+    }
+}
+
+static void test_mtl4_tensor_slice_and_strides() {
+    /* Multi-dimensional tight default layout (native axis order: outermost first). */
+    {
+        const uint64_t ext[4] = {2u, 3u, 4u, 5u};
+        NativeTensorGpuDescriptor d{};
+        uint64_t span = 0u;
+        assert(native_mtl4_tensor_layout(4u, ext, nullptr, 16u, d, span));
+        assert(span == 2u * 3u * 4u * 5u * 2u);
+        assert(d.rank == 4u && d.element_bytes == 2u);
+        assert(d.byte_strides[0] == 120u && d.byte_strides[1] == 40u &&
+               d.byte_strides[2] == 10u && d.byte_strides[3] == 2u);
+    }
+
+    /* Metal-order explicit non-contiguous 3D view with padded pitches. */
+    {
+        Mtl4TensorCreateInput in{};
+        in.rank = 3u;
+        in.extents[0] = 4u; in.extents[1] = 3u; in.extents[2] = 2u;
+        in.has_strides = true;
+        in.elem_strides[0] = 1u; in.elem_strides[1] = 8u; in.elem_strides[2] = 40u;
+        in.mtl_data_type = 16; /* Float16 */
+        in.base_gpu_va = 0x200000ull;
+        in.buffer_bytes = 4096u;
+        NativeTensorGpuDescriptor d{};
+        uint64_t span = 0u;
+        std::string err;
+        assert(validate_mtl4_tensor_create(in, d, span, err));
+        assert(d.rank == 3u && d.extents[0] == 2u && d.extents[1] == 3u && d.extents[2] == 4u);
+        assert(d.byte_strides[0] == 80u && d.byte_strides[1] == 16u && d.byte_strides[2] == 2u);
+        uint64_t layout_span = 0u;
+        assert(mtl4_tensor_layout(in, d, layout_span, err) && layout_span == 120u);
+    }
+
+    /* Innermost stride must stay contiguous; outer strides must not overlap. */
+    {
+        Mtl4TensorCreateInput in{};
+        in.rank = 2u;
+        in.extents[0] = 4u; in.extents[1] = 4u;
+        in.has_strides = true;
+        in.elem_strides[0] = 2u; in.elem_strides[1] = 8u;
+        in.mtl_data_type = 16;
+        in.base_gpu_va = 0x200000ull;
+        in.buffer_bytes = 4096u;
+        NativeTensorGpuDescriptor d{};
+        uint64_t span = 0u;
+        std::string err;
+        assert(!mtl4_tensor_layout(in, d, span, err));
+        assert(!validate_mtl4_tensor_create(in, d, span, err));
+
+        in.elem_strides[0] = 1u; in.elem_strides[1] = 2u; /* row stride bytes 4 < 8 */
+        assert(!mtl4_tensor_layout(in, d, span, err));
+        assert(!validate_mtl4_tensor_create(in, d, span, err));
+    }
+
+    /* Multi-dimensional packed Int4 layout (two elements per byte on innermost axis). */
+    {
+        Mtl4TensorCreateInput in{};
+        in.rank = 3u;
+        in.extents[0] = 8u; in.extents[1] = 4u; in.extents[2] = 2u;
+        in.has_strides = true;
+        in.elem_strides[0] = 1u; in.elem_strides[1] = 8u; in.elem_strides[2] = 32u;
+        in.mtl_data_type = 143; /* Int4 */
+        in.base_gpu_va = 0x300000ull;
+        in.buffer_bytes = 4096u;
+        NativeTensorGpuDescriptor d{};
+        uint64_t span = 0u;
+        std::string err;
+        assert(validate_mtl4_tensor_create(in, d, span, err));
+        assert(d.element_bytes == 0u && d.extents[0] == 2u && d.extents[1] == 4u && d.extents[2] == 8u);
+        assert(d.byte_strides[0] == 16u && d.byte_strides[1] == 4u && d.byte_strides[2] == 0u);
+        assert(mtl4_tensor_layout(in, d, span, err) && span == 32u);
+        in.elem_strides[1] = 7u;
+        assert(!mtl4_tensor_layout(in, d, span, err));
+    }
+
+    /* Local slice: padded row pitches, non-zero byte offset, K tail, and OOB rejection. */
+    {
+        const uint64_t extA[2] = {67u, 95u}, strA[2] = {128u, 1u};
+        const uint64_t extB[2] = {95u, 131u}, strB[2] = {160u, 1u};
+        const uint64_t extC[2] = {67u, 131u}, strC[2] = {144u, 1u};
+        NativeTensorGpuDescriptor a{}, b{}, c{};
+        uint64_t span = 0u;
+        assert(native_mtl4_tensor_layout(2u, extA, strA, 16u, a, span) &&
+               native_mtl4_bind_tensor(a, span, 0x400000ull + 4096u, 1ull << 20));
+        assert(native_mtl4_tensor_layout(2u, extB, strB, 16u, b, span) &&
+               native_mtl4_bind_tensor(b, span, 0x600000ull + 2048u, 1ull << 20));
+        assert(native_mtl4_tensor_layout(2u, extC, strC, 32u, c, span) &&
+               native_mtl4_bind_tensor(c, span, 0x800000ull + 1024u, 1ull << 20));
+
+        NativeMlxWmmaCompileDesc spec{};
+        spec.output_fp32 = true;
+        NativeWmmaPushParams push{};
+        uint32_t threads = 0u;
+        assert(plan_mtl4_wmma(spec, a, b, c, 16, 16, 3, push, threads));
+        assert(push.m == 67u && push.n == 131u && push.k == 95u);
+        assert(push.lda == 128u && push.ldb == 160u && push.ldd == 144u);
+        assert(push.tiles_m == 2u && push.tiles_n == 3u && threads == 128u);
+
+        /* Descriptor with invalid address / overlapping output slice is rejected. */
+        NativeTensorGpuDescriptor unbound = a;
+        unbound.address = 0u;
+        assert(!plan_mtl4_wmma(spec, unbound, b, c, 16, 16, 3, push, threads));
+        NativeTensorGpuDescriptor overlap = c;
+        overlap.extents[1] = 95u;
+        overlap.byte_strides[0] = 128u * 4u;
+        overlap.element_bytes = 4u;
+        overlap.address = a.address + 64u;
+        assert(!plan_mtl4_wmma(spec, a, b, overlap, 16, 16, 3, push, threads));
+
+        /* Slice span must fit the remaining backing bytes exactly. */
+        const uint64_t extV[2] = {16u, 16u}, strV[2] = {24u, 1u};
+        uint64_t view_span = 0u;
+        uint64_t exact_span = 0u;
+        NativeTensorGpuDescriptor view{};
+        assert(native_mtl4_tensor_layout(2u, extV, strV, 16u, view, view_span));
+        assert(native_mtl4_bind_tensor(view, view_span, 0x900000ull + 64u, view_span) &&
+               view.address == 0x900000ull + 64u);
+        exact_span = view_span;
+        assert(!native_mtl4_bind_tensor(view, exact_span, 0x900000ull + 64u, exact_span - 1u));
+        assert(!native_mtl4_bind_tensor(view, exact_span, 0x900000ull + 65u, exact_span + 64u));
+    }
+}
+
 static void test_mtl4_tensor_and_counter_heap() {
     assert(mtl_tensor_data_type_bits(16) == 16u);  /* Float16 */
     assert(mtl_tensor_data_type_bits(121) == 16u); /* BFloat16 */
@@ -114,11 +325,11 @@ static void test_mtl4_tensor_and_counter_heap() {
 
     Mtl4TensorCreateInput in{};
     in.rank = 2u;
-    in.extents[0] = 64u;
-    in.extents[1] = 32u;
+    in.extents[0] = 32u;
+    in.extents[1] = 64u;
     in.has_strides = true;
-    in.elem_strides[0] = 32u;
-    in.elem_strides[1] = 1u;
+    in.elem_strides[0] = 1u;
+    in.elem_strides[1] = 32u;
     in.mtl_data_type = 16; /* Float16 */
     in.base_gpu_va = 0x100000ull;
     in.buffer_bytes = 64u * 32u * 2u;
@@ -134,6 +345,33 @@ static void test_mtl4_tensor_and_counter_heap() {
     assert(desc.address == 0x100000ull);
     assert(desc.byte_strides[0] == 64ull);
 
+    assert(desc.extents[0] == 64 && desc.extents[1] == 32);
+    assert(desc.byte_strides[1] == 2);
+    in.has_strides = false;
+    assert(validate_mtl4_tensor_create(in, desc, effOff, err));
+    assert(desc.byte_strides[0] == 64 && desc.byte_strides[1] == 2);
+
+    in.has_strides = true;
+    in.offset_bytes = 16;
+    in.elem_strides[1] = 40;
+    in.buffer_bytes = 16 + (63 * 40 + 32) * 2;
+    assert(validate_mtl4_tensor_create(in, desc, effOff, err));
+    assert(desc.address == 0x100010 && effOff == 16);
+    assert(desc.byte_strides[0] == 80 && desc.byte_strides[1] == 2);
+    uint64_t span;
+    assert(mtl4_tensor_layout(in, desc, span, err) && span == in.buffer_bytes - 16);
+    --in.buffer_bytes;
+    assert(!validate_mtl4_tensor_create(in, desc, effOff, err));
+
+    in.buffer_bytes = 8192;
+    in.base_gpu_va = UINT64_MAX - 31;
+    assert(!validate_mtl4_tensor_create(in, desc, effOff, err));
+    in.base_gpu_va = 0x100000;
+    in.elem_strides[1] = UINT64_MAX;
+    assert(!mtl4_tensor_layout(in, desc, span, err));
+    in.elem_strides[1] = 32;
+    in.offset_bytes = 0;
+
     /* Insufficient backing buffer fails closed. */
     in.buffer_bytes = 128u;
     assert(!validate_mtl4_tensor_create(in, desc, effOff, err));
@@ -147,6 +385,13 @@ static void test_mtl4_tensor_and_counter_heap() {
     in.offset_bytes = 0ull;
     in.mtl_data_type = 999;
     assert(!validate_mtl4_tensor_create(in, desc, effOff, err));
+
+    assert(!mtl_tensor_data_type_bits(136) && !mtl_tensor_data_type_bits(137));
+    assert(mtl_tensor_data_type_bits(143) == 4 && mtl_tensor_data_type_bits(144) == 4);
+    in.mtl_data_type = 143;
+    assert(mtl4_tensor_layout(in, desc, span, err) && span == 1024);
+    in.elem_strides[0] = 2;
+    assert(!mtl4_tensor_layout(in, desc, span, err));
 
     /* Counter heap validation (Apple MTL4CounterHeapType: 0 = Invalid, 1 = Timestamp). */
     uint64_t heapBytes = 0ull;
@@ -223,6 +468,8 @@ int main() {
     test_mtl_data_type_mapping();
     test_func_constants_validation_and_hashing();
     test_nocopy_buffer_validation();
+    test_mtl4_wmma_layout();
+    test_mtl4_tensor_slice_and_strides();
     test_mtl4_tensor_and_counter_heap();
     test_fx_scaler_and_groups();
     test_wmma_enum_family_and_msl_key();

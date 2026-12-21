@@ -14,6 +14,7 @@
 
 @interface NSObject (GarnetFXNativeInit)
 - (instancetype)initWithAcceleratorPort:(uint32_t)port;
+- (NSDictionary *)deviceInfoDictionary;
 @end
 
 typedef struct {
@@ -830,6 +831,36 @@ static void bench_preset(id<MTLDevice> device, id<MTLCommandQueue> queue,
     free(wallMs);
 }
 
+// Compare the scheme-less URL used by the spatial scaler with the same file URL.
+// Stop before MetalFX can install a missing function on the pipeline descriptor.
+static int probe_spatial_library(id<MTLDevice> device) {
+    NSBundle *framework = [NSBundle bundleForClass:MTLFXSpatialScalerDescriptor.class];
+    NSURL *file = [framework URLForResource:@"default" withExtension:@"metallib"];
+    require(file.isFileURL, "MetalFX default.metallib unavailable");
+    NSURL *path = [NSURL URLWithString:file.path];
+    require(path && !path.scheme && [path.path isEqualToString:file.path], "invalid spatial library path");
+    for (NSURL *url in @[file, path]) {
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithURL:url error:&error];
+        const char *scheme = url.scheme.UTF8String ?: "none";
+        if (!library) {
+            fprintf(stderr, "METALFX_NATIVE_FAIL: newLibraryWithURL scheme=%s path=%s error=%s/%ld %s\n",
+                    scheme, url.path.UTF8String, error.domain.UTF8String ?: "unknown", (long)error.code,
+                    error.localizedDescription.UTF8String ?: "no error returned");
+            return 1;
+        }
+        for (NSString *name in @[@"MFX_Scale", @"MFX_Sharpen"]) {
+            id<MTLFunction> function = [library newFunctionWithName:name];
+            if (!function || function.functionType != MTLFunctionTypeKernel) {
+                fprintf(stderr, "METALFX_NATIVE_FAIL: missing kernel %s scheme=%s\n", name.UTF8String, scheme);
+                return 1;
+            }
+            printf("SPATIAL_LIBRARY scheme=%s kernel=%s\n", scheme, name.UTF8String);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IONBF, 0);
@@ -837,6 +868,7 @@ int main(int argc, const char **argv) {
         const char *backend = "apple";
         BOOL reference = NO;
         BOOL skipBench = NO;
+        BOOL probeLibrary = NO;
         uint32_t iters = 20;
 
         for (int i = 1; i < argc; ++i) {
@@ -850,10 +882,12 @@ int main(int argc, const char **argv) {
                 iters = (uint32_t)v;
             } else if (!strcmp(argv[i], "--reference")) {
                 reference = YES;
+            } else if (!strcmp(argv[i], "--probe-spatial-library")) {
+                probeLibrary = YES;
             } else if (!strcmp(argv[i], "--skip-bench")) {
                 skipBench = YES;
             } else {
-                fprintf(stderr, "Usage: %s [--bundle PATH] [--backend apple|fsr3] [--iters N] [--skip-bench] [--reference]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [--bundle PATH] [--backend apple|fsr3] [--iters N] [--skip-bench] [--reference] [--probe-spatial-library]\n", argv[0]);
                 return 2;
             }
         }
@@ -879,6 +913,7 @@ int main(int argc, const char **argv) {
         }
         require(device != nil, "MTLDevice unavailable");
         printf("DEVICE name=%s backend=%s\n", device.name.UTF8String, backend);
+        if (probeLibrary) return probe_spatial_library(device);
 
         if (!reference) {
             for (NSInteger family = 1001; family <= 1010; ++family)
@@ -906,6 +941,13 @@ int main(int argc, const char **argv) {
                             "MTLFXTemporalDenoisedScaler must reject invalid output format");
                 }
             }
+        }
+        /* A diagnostic GPU family override can pass Apple's device check even
+         * when its spatial scaler would install a nil compute function. */
+        if (!reference && [device respondsToSelector:@selector(deviceInfoDictionary)]) {
+            NSDictionary *info = [(id)device deviceInfoDictionary];
+            NSNumber *ready = info[@"capabilities"][@"fx_ready"];
+            require(!ready || ready.boolValue, "native MetalFX scaler unavailable (fx_ready=false)");
         }
         require([MTLFXSpatialScalerDescriptor supportsDevice:device], "MTLFXSpatialScaler unsupported");
         require([MTLFXTemporalScalerDescriptor supportsDevice:device], "MTLFXTemporalScaler unsupported");

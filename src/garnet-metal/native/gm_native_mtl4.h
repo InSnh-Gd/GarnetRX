@@ -68,6 +68,16 @@ struct NativeMtl4ArgSummaryParams {
 };
 static_assert(sizeof(NativeMtl4ArgSummaryParams) == 8u, "NativeMtl4ArgSummaryParams size");
 
+bool native_mtl4_tensor_layout(uint32_t rank,
+                               const uint64_t *extents,
+                               const uint64_t *elem_strides,
+                               uint32_t element_bits,
+                               NativeTensorGpuDescriptor &out_desc,
+                               uint64_t &out_span);
+
+bool native_mtl4_bind_tensor(NativeTensorGpuDescriptor &desc, uint64_t span,
+                             uint64_t base_gpu_va, uint64_t buffer_bytes);
+
 /* Build a row-major or explicit-stride 1-16D NativeTensorGpuDescriptor (fail-closed). */
 bool native_mtl4_build_tensor_descriptor(uint32_t rank,
                                          const uint64_t *extents,

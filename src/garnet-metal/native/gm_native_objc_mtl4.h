@@ -56,6 +56,9 @@ __attribute__((visibility("hidden")))
 - (void)setTexture:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex;
 - (void)setSamplerState:(MTLResourceID)resourceID atIndex:(NSUInteger)bindingIndex;
 - (const gm::native::NativeMtl4ArgumentTable &)gmTable;
+- (nullable GarnetNativeBuffer *)gmBufferAtIndex:(NSUInteger)index;
+- (nullable id)gmTextureAtIndex:(NSUInteger)index;
+- (nullable id)gmSamplerAtIndex:(NSUInteger)index;
 - (uint64_t)gmTextureIDAtIndex:(NSUInteger)bindingIndex;
 - (uint64_t)gmSamplerIDAtIndex:(NSUInteger)bindingIndex;
 
@@ -126,7 +129,39 @@ __attribute__((visibility("hidden")))
               toBuffer:(id)destinationBuffer
      destinationOffset:(NSUInteger)destinationOffset
                   size:(NSUInteger)size;
+- (void)copyFromBuffer:(id)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin;
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage;
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin;
+- (void)updateFence:(id)fence afterEncoderStages:(NSUInteger)stages;
+- (void)waitForFence:(id)fence beforeEncoderStages:(NSUInteger)stages;
 - (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value;
+- (void)barrierAfterEncoderStages:(NSUInteger)afterStages
+                     beforeEncoderStages:(NSUInteger)beforeStages
+                       visibilityOptions:(NSUInteger)visibilityOptions;
 - (void)barrierAfterQueueStages:(NSUInteger)afterStages
                     beforeStages:(NSUInteger)beforeStages
                visibilityOptions:(NSUInteger)visibilityOptions;
@@ -144,10 +179,13 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, readonly, nullable) NSError *error;
 @property (nonatomic, copy, nullable) NSString *label;
 
+- (nullable GarnetNativeCommandBuffer *)gmInnerCommandBuffer;
+- (nullable GarnetNativeCommandBuffer *)gmRecordingBuffer;
 - (void)beginCommandBufferWithAllocator:(id)allocator;
 - (void)beginCommandBufferWithAllocator:(id)allocator options:(nullable id)options;
 - (nullable id)computeCommandEncoder;
 - (void)useResidencySet:(id)residencySet;
+- (void)useResidencySets:(const id _Nonnull __unsafe_unretained * _Nonnull)sets count:(NSUInteger)count;
 - (void)endCommandBuffer;
 
 /* Honest diagnostic accessors matching test-metal4-gemm.m probes. */
@@ -163,12 +201,20 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
 @property (nonatomic, copy, nullable) NSString *label;
 
+- (void)addResidencySet:(id)set;
+- (void)removeResidencySet:(id)set;
+- (void)addResidencySets:(const id _Nonnull __unsafe_unretained * _Nonnull)sets count:(NSUInteger)count;
+- (void)removeResidencySets:(const id _Nonnull __unsafe_unretained * _Nonnull)sets count:(NSUInteger)count;
 - (void)commit:(id _Nonnull const * _Nonnull)commandBuffers count:(NSUInteger)count;
 - (void)commit:(id _Nonnull const * _Nonnull)commandBuffers
          count:(NSUInteger)count
        options:(nullable id)options;
 - (void)signalEvent:(id)event value:(uint64_t)value;
 - (void)waitForEvent:(id)event value:(uint64_t)value;
+- (void)updateTextureMappings:(id)texture
+                          heap:(nullable id)heap
+                    operations:(const MTL4UpdateSparseTextureMappingOperation *)operations
+                          count:(NSUInteger)count;
 - (NSString *)rdna4LastSubmittedQueue;
 
 @end

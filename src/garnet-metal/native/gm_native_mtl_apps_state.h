@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+namespace gm::native { struct NativeMlxWmmaCompileDesc; }
+
 namespace gm::native::mtl {
 
 inline constexpr uint32_t kMaxFuncConstantDataBytes = 32u;
@@ -113,6 +115,27 @@ bool validate_nocopy_buffer_params(const void *pointer,
 /* Map Apple MTLTensorDataType (matching Metal/MTLTensor.h) -> element bit width.
  * Returns 0 for unknown/unsupported data types (e.g. FP8 not in macOS 26 SDK). */
 uint32_t mtl_tensor_data_type_bits(int64_t mtl_tensor_data_type);
+
+struct Mtl4MatmulGrid {
+    uint32_t tile_m = 0;
+    uint32_t tile_n = 0;
+    uint32_t simdgroups = 0;
+    uint8_t dtype_tag = 0;
+    bool output_fp32 = false;
+
+    bool matches(const NativeWmmaPushParams &push, uint32_t kernel_threads,
+                 uint64_t groups_x, uint64_t groups_y, uint64_t local_x) const;
+};
+
+bool plan_mtl4_wmma(const NativeMlxWmmaCompileDesc &kernel,
+                    const NativeTensorGpuDescriptor &a, const NativeTensorGpuDescriptor &b,
+                    const NativeTensorGpuDescriptor &c, int64_t type_a, int64_t type_b,
+                    int64_t type_c, NativeWmmaPushParams &push, uint32_t &threads);
+
+bool mtl4_tensor_layout(const Mtl4TensorCreateInput &in,
+                        NativeTensorGpuDescriptor &out_desc,
+                        uint64_t &out_span,
+                        std::string &out_error);
 
 /* Validate & construct a 272-byte NativeTensorGpuDescriptor from Metal 4 descriptor fields. */
 bool validate_mtl4_tensor_create(const Mtl4TensorCreateInput &in,

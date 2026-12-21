@@ -4,6 +4,7 @@
  */
 #include "gm_native_mtl_apps_state.h"
 #include "gm_native_mtl_state.h"
+#include "gm_native_compute_runner.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -63,6 +64,24 @@ bool is_supported_fx_motion_fmt(uint64_t fmt) {
     default:
         return false;
     }
+}
+
+bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t &out) {
+    if (a == 0ull || b == 0ull) {
+        out = 0ull;
+        return true;
+    }
+    if (a > std::numeric_limits<uint64_t>::max() / b)
+        return false;
+    out = a * b;
+    return true;
+}
+
+bool add_u64_checked(uint64_t a, uint64_t b, uint64_t &out) {
+    if (a > std::numeric_limits<uint64_t>::max() - b)
+        return false;
+    out = a + b;
+    return true;
 }
 
 } // namespace
@@ -233,8 +252,7 @@ bool validate_nocopy_buffer_params(const void *pointer,
 }
 
 uint32_t mtl_tensor_data_type_bits(int64_t mtl_tensor_data_type) {
-    /* Apple <Metal/MTLTensor.h> MTLTensorDataType shares numeric values with MTLDataType
-     * (verified via static_assert in gm_native_objc_mtl4.mm on macOS 26+). */
+    /* Values from MTLTensor.h. Sub-byte tensor types have distinct tags. */
     switch (mtl_tensor_data_type) {
     case 3:   /* MTLTensorDataTypeFloat32 */
     case 29:  /* MTLTensorDataTypeInt32 */
@@ -248,21 +266,100 @@ uint32_t mtl_tensor_data_type_bits(int64_t mtl_tensor_data_type) {
     case 45:  /* MTLTensorDataTypeInt8 */
     case 49:  /* MTLTensorDataTypeUInt8 */
         return 8u;
-    case 136: /* MTLTensorDataTypeInt4 (SDK check in .mm) */
-    case 137: /* MTLTensorDataTypeUInt4 */
+    case 143: /* MTLTensorDataTypeInt4 (SDK check in .mm) */
+    case 144: /* MTLTensorDataTypeUInt4 */
         return 4u;
     default:
         return 0u;
     }
 }
 
-bool validate_mtl4_tensor_create(const Mtl4TensorCreateInput &in,
-                                 NativeTensorGpuDescriptor &out_desc,
-                                 uint64_t &out_effective_offset,
-                                 std::string &out_error) {
-    out_desc = {};
-    out_effective_offset = 0ull;
+bool Mtl4MatmulGrid::matches(const NativeWmmaPushParams &push, uint32_t kernel_threads,
+                             uint64_t groups_x, uint64_t groups_y, uint64_t local_x) const {
+    if (!simdgroups)
+        return groups_x == push.tiles_n && groups_y == push.tiles_m && local_x == kernel_threads;
+    // Only a complete MPP output grid can be retiled for the bounds-checked WMMA kernel.
+    return tile_m && tile_n && local_x == 32ull * simdgroups &&
+           groups_x == (push.n - 1) / tile_n + 1 && groups_y == (push.m - 1) / tile_m + 1;
+}
 
+bool plan_mtl4_wmma(const NativeMlxWmmaCompileDesc &kernel,
+                    const NativeTensorGpuDescriptor &a, const NativeTensorGpuDescriptor &b,
+                    const NativeTensorGpuDescriptor &c, int64_t type_a, int64_t type_b,
+                    int64_t type_c, NativeWmmaPushParams &push, uint32_t &threads) {
+    constexpr int64_t input_types[] = {16, 121, 45, 49}; // Float16, BFloat16, Int8, UInt8
+    if (kernel.dtype_tag >= 4 || type_a != input_types[kernel.dtype_tag] || type_b != type_a)
+        return false;
+    const int64_t output_type = kernel.dtype_tag >= 2 ? 29 : (kernel.output_fp32 ? 3 : type_a);
+    if (type_c != output_type)
+        return false;
+
+    const auto matrix = [&](const NativeTensorGpuDescriptor &d, int64_t type,
+                            uint64_t &out_last_byte) {
+        const uint32_t bytes = mtl_tensor_data_type_bits(type) / 8;
+        if (bytes == 0u || d.address == 0ull || d.rank != 2 ||
+            d.element_bytes != bytes || d.byte_strides[1] != bytes ||
+            d.extents[0] == 0 || d.extents[0] > UINT32_MAX ||
+            d.extents[1] == 0 || d.extents[1] > UINT32_MAX)
+            return false;
+        uint64_t row_bytes = 0ull;
+        if (!mul_u64_checked(d.extents[1], bytes, row_bytes) || row_bytes > UINT32_MAX)
+            return false;
+        if (d.byte_strides[0] < row_bytes || d.byte_strides[0] > UINT32_MAX ||
+            d.byte_strides[0] % bytes)
+            return false;
+        if (kernel.aligned_64x64x32 && ((d.address | d.byte_strides[0]) & 15u))
+            return false;
+        uint64_t row_step = 0ull, span = 0ull;
+        if (!mul_u64_checked(d.extents[0] - 1ull, d.byte_strides[0], row_step) ||
+            !add_u64_checked(row_step, row_bytes, span) || span > UINT32_MAX ||
+            d.address > UINT64_MAX - (span - 1ull))
+            return false;
+        out_last_byte = d.address + span - 1ull;
+        return true;
+    };
+    uint64_t a_last = 0ull, b_last = 0ull, c_last = 0ull;
+    if (!matrix(a, type_a, a_last) || !matrix(b, type_b, b_last) ||
+        !matrix(c, type_c, c_last))
+        return false;
+
+    // In-place output would race input loads from other workgroups.
+    if ((a.address <= c_last && c.address <= a_last) ||
+        (b.address <= c_last && c.address <= b_last))
+        return false;
+
+    const uint32_t m = a.extents[kernel.trans_a ? 1 : 0];
+    const uint32_t k = a.extents[kernel.trans_a ? 0 : 1];
+    const uint32_t n = b.extents[kernel.trans_b ? 0 : 1];
+    if (b.extents[kernel.trans_b ? 1 : 0] != k || c.extents[0] != m || c.extents[1] != n)
+        return false;
+
+    // The compiler selects the smaller tile for transposed A and bounds-checked loads.
+    const bool large = kernel.tile_128x128 && kernel.aligned_64x64x32 && !kernel.trans_a;
+    const uint32_t tile = large ? 128 : 64;
+    const uint32_t block_k = large && a.element_bytes == 1 ? 64 : 32;
+    if (kernel.aligned_64x64x32 && (m % tile || n % tile || k % block_k))
+        return false;
+
+    push = {};
+    push.m = m;
+    push.n = n;
+    push.k = k;
+    push.lda = a.byte_strides[0] / a.element_bytes;
+    push.ldb = b.byte_strides[0] / b.element_bytes;
+    push.ldd = c.byte_strides[0] / c.element_bytes;
+    push.tiles_m = (m - 1) / tile + 1;
+    push.tiles_n = (n - 1) / tile + 1;
+    threads = large ? 256 : 128;
+    return true;
+}
+
+bool mtl4_tensor_layout(const Mtl4TensorCreateInput &in,
+                        NativeTensorGpuDescriptor &out_desc,
+                        uint64_t &out_span,
+                        std::string &out_error) {
+    out_span = 0;
+    out_desc = {};
     const uint32_t elem_bits = mtl_tensor_data_type_bits(in.mtl_data_type);
     if (elem_bits == 0u) {
         out_error = "unsupported MTLTensorDataType";
@@ -272,6 +369,28 @@ bool validate_mtl4_tensor_create(const Mtl4TensorCreateInput &in,
         out_error = "tensor rank must be in [1, 16]";
         return false;
     }
+    // Metal lists the contiguous axis first. The native GEMM ABI uses rows first.
+    uint64_t extents[kNativeMtl4TensorMaxRank], strides[kNativeMtl4TensorMaxRank] = {};
+    for (uint32_t i = 0; i < in.rank; ++i) {
+        extents[i] = in.extents[in.rank - 1 - i];
+        if (in.has_strides)
+            strides[i] = in.elem_strides[in.rank - 1 - i];
+    }
+    if (!native_mtl4_tensor_layout(in.rank, extents, in.has_strides ? strides : nullptr,
+                                   elem_bits, out_desc, out_span)) {
+        out_error = "invalid tensor layout or byte span overflow";
+        return false;
+    }
+    return true;
+}
+
+bool validate_mtl4_tensor_create(const Mtl4TensorCreateInput &in,
+                                 NativeTensorGpuDescriptor &out_desc,
+                                 uint64_t &out_effective_offset,
+                                 std::string &out_error) {
+    out_desc = {};
+    out_effective_offset = 0ull;
+
     if (in.base_gpu_va == 0ull) {
         out_error = "tensor backing buffer GPU VA is zero";
         return false;
@@ -286,10 +405,16 @@ bool validate_mtl4_tensor_create(const Mtl4TensorCreateInput &in,
         return false;
     }
     const uint64_t eff_va = in.base_gpu_va + in.offset_bytes;
-    const uint64_t *strides_ptr = in.has_strides ? in.elem_strides : nullptr;
-    if (!native_mtl4_build_tensor_descriptor(
-            in.rank, in.extents, strides_ptr, elem_bits, eff_va, remaining, out_desc)) {
-        out_error = "tensor descriptor dimensions, alignment, or strides exceed backing buffer";
+    uint64_t span;
+    if (!mtl4_tensor_layout(in, out_desc, span, out_error))
+        return false;
+    const uint64_t alignment = out_desc.element_bytes ? out_desc.element_bytes : 1u;
+    if ((in.base_gpu_va % alignment) || (in.offset_bytes % alignment)) {
+        out_error = "tensor base VA or offset is misaligned";
+        return false;
+    }
+    if (!native_mtl4_bind_tensor(out_desc, span, eff_va, remaining)) {
+        out_error = "tensor address misaligned or span exceeds backing buffer";
         return false;
     }
     out_effective_offset = in.offset_bytes;

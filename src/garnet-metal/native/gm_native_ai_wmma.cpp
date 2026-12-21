@@ -6,10 +6,18 @@
 
 #include <cstring>
 #include <limits>
+#include <string_view>
 
 namespace gm::native {
 
 namespace {
+
+bool consume(std::string_view &text, std::string_view prefix) {
+    if (text.substr(0, prefix.size()) != prefix)
+        return false;
+    text.remove_prefix(prefix.size());
+    return true;
+}
 
 bool parse_u16_tag(const char **p, const char *tag, uint16_t min_v, uint16_t max_v, uint16_t &out) {
     const size_t tlen = std::strlen(tag);
@@ -71,6 +79,13 @@ bool add_u64_checked(uint64_t a, uint64_t b, uint64_t &out) {
     return true;
 }
 
+bool byte_ranges_overlap(uint64_t a_start,
+                         uint64_t a_last,
+                         uint64_t b_start,
+                         uint64_t b_last) {
+    return a_start <= b_last && b_start <= a_last;
+}
+
 bool validate_matrix_span(uint64_t va,
                           uint64_t off,
                           uint64_t len,
@@ -79,8 +94,9 @@ bool validate_matrix_span(uint64_t va,
                           uint64_t batch_stride_el,
                           uint64_t mat_span_el,
                           uint64_t &out_eff_va,
+                          uint64_t &out_last_va,
                           uint32_t &out_base_el) {
-    if (va == 0ull || elem_bytes == 0u || (off % elem_bytes) != 0ull || off > len)
+    if (va == 0ull || elem_bytes == 0u || va % elem_bytes || off % elem_bytes || off > len)
         return false;
     uint64_t batch_el = 0ull;
     if (batch_cnt > 1ull && !mul_u64_checked(batch_cnt - 1ull, batch_stride_el, batch_el))
@@ -88,14 +104,20 @@ bool validate_matrix_span(uint64_t va,
     uint64_t total_el = 0ull;
     if (!add_u64_checked(batch_el, mat_span_el, total_el))
         return false;
-    if (total_el > std::numeric_limits<uint32_t>::max())
+    // The shader scales element indices to byte offsets before extending to a GPU address.
+    if (total_el == 0ull || total_el > std::numeric_limits<uint32_t>::max() / elem_bytes)
         return false;
-    uint64_t need_bytes = 0ull;
-    if (!mul_u64_checked(total_el, elem_bytes, need_bytes))
-        return false;
+    const uint64_t need_bytes = total_el * elem_bytes;
     if (need_bytes > len - off)
         return false;
-    out_eff_va = va + off;
+    uint64_t eff_va = 0ull;
+    if (!add_u64_checked(va, off, eff_va))
+        return false;
+    uint64_t last_va = 0ull;
+    if (!add_u64_checked(eff_va, need_bytes - 1ull, last_va))
+        return false;
+    out_eff_va = eff_va;
+    out_last_va = last_va;
     out_base_el = 0u;
     return true;
 }
@@ -174,6 +196,23 @@ bool native_ai_wmma_match_mlx(const std::string &func_name,
     if (!parse_u16_tag(&p, "bm", 16u, 256u, bm)) return false;
     if (!parse_u16_tag(&p, "_bn", 16u, 256u, bn)) return false;
     if (!parse_u16_tag(&p, "_bk", 8u, 128u, bk)) return false;
+    if (*p) {
+        uint16_t wm, wn;
+        if (!parse_u16_tag(&p, "_wm", 1u, 16u, wm) || !parse_u16_tag(&p, "_wn", 1u, 16u, wn))
+            return false;
+    }
+    // Newer MLX kernels can encode function constants in the symbol itself.
+    std::string_view suffix = std::string_view(func_name).substr(p - func_name.c_str());
+    if (!suffix.empty()) {
+        if (!consume(suffix, "_has_batch_n_use_out_source_n_do_axpby_n"))
+            return false;
+        for (const char *axis : {"_align_M_", "_align_N_", "_align_K_"}) {
+            if (!consume(suffix, axis) || !(consume(suffix, "t") || consume(suffix, "n")))
+                return false;
+        }
+        if (!suffix.empty())
+            return false;
+    }
 
     out_match.eligible = true;
     out_match.is_mps = false;
@@ -193,28 +232,23 @@ bool native_ai_wmma_match_mps(const std::string &func_name,
     if (func_name.empty() || slots.texture_count != 0u || slots.sampler_count != 0u)
         return false;
 
-    const bool is_conv = (func_name.find("mps_conv2d") != std::string::npos ||
-                          func_name.find("MPSCNNConvolution") != std::string::npos);
-    const bool is_gemm = (func_name.find("mps_gemm") != std::string::npos ||
-                          func_name.find("MPSMatrixMultiplication") != std::string::npos);
-    if (!is_conv && !is_gemm)
+    std::string_view name(func_name);
+    if (!consume(name, "mps_conv2d_") && !consume(name, "MPSCNNConvolution_") &&
+        !consume(name, "mps_gemm_") && !consume(name, "MPSMatrixMultiplication_"))
         return false;
 
     NativeWmmaDtype dt = NativeWmmaDtype::None;
-    if (func_name.find("bf16") != std::string::npos || func_name.find("bfloat16") != std::string::npos)
+    if (consume(name, "bf16") || consume(name, "bfloat16"))
         dt = NativeWmmaDtype::Bf16;
-    else if (func_name.find("f16") != std::string::npos || func_name.find("float16") != std::string::npos ||
-             func_name.find("half") != std::string::npos)
+    else if (consume(name, "f16") || consume(name, "float16") || consume(name, "half"))
         dt = NativeWmmaDtype::Fp16;
     else
         return false;
 
-    const bool has_bias = (func_name.find("bias") != std::string::npos);
-    const bool apply_relu = (func_name.find("relu") != std::string::npos);
-    const uint32_t req_mask = has_bias
-                                  ? ((1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u))
-                                  : ((1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 3u));
-    if ((slots.buffer_slot_mask & req_mask) != req_mask)
+    const bool has_bias = consume(name, "_bias");
+    const bool apply_relu = consume(name, "_relu");
+    const bool output_fp32 = consume(name, "_out_f32");
+    if (!name.empty() || slots.buffer_slot_mask != (has_bias ? 0x1fu : 0x0fu))
         return false;
 
     out_match.eligible = true;
@@ -222,7 +256,7 @@ bool native_ai_wmma_match_mps(const std::string &func_name,
     out_match.dtype = dt;
     out_match.has_bias = has_bias;
     out_match.apply_relu = apply_relu;
-    out_match.output_fp32 = (func_name.find("out_f32") != std::string::npos);
+    out_match.output_fp32 = output_fp32;
     return true;
 }
 
@@ -232,11 +266,11 @@ std::string native_ai_wmma_bundle_name(const NativeWmmaKernelMatch &match,
     if (match.is_mps) {
         std::string s = (match.dtype == NativeWmmaDtype::Bf16) ? "mps_conv2d_wmma_bf16"
                                                                : "mps_conv2d_wmma_f16";
-        if (match.has_bias && match.apply_relu)
-            s += "_bias_relu";
-        else if (match.apply_relu)
+        if (match.has_bias)
+            s += "_bias";
+        if (match.apply_relu)
             s += "_relu";
-        else if (match.output_fp32)
+        if (match.output_fp32)
             s += "_f32";
         return s;
     }
@@ -277,7 +311,7 @@ bool native_ai_wmma_plan_dispatch(const NativeWmmaKernelMatch &match,
         return false;
     if (gp.batch_stride_a < 0 || gp.batch_stride_b < 0 || gp.batch_stride_d < 0)
         return false;
-    if (gp.batch_ndim > 1)
+    if (gp.batch_ndim < 0 || gp.batch_ndim > 1)
         return false;
 
     const uint32_t m = static_cast<uint32_t>(gp.m);
@@ -308,29 +342,54 @@ bool native_ai_wmma_plan_dispatch(const NativeWmmaKernelMatch &match,
     if (!mul_u64_checked(static_cast<uint64_t>(m) - 1ull, ldd, d_span) ||
         !add_u64_checked(d_span, n, d_span))
         return false;
+    /* Consecutive batched D slices must not overlap each other. */
+    if (batch_cnt > 1u && static_cast<uint64_t>(gp.batch_stride_d) < d_span)
+        return false;
 
+    uint64_t a_last_va = 0ull, b_last_va = 0ull, d_last_va = 0ull;
     if (!validate_matrix_span(in.a_va, in.a_off, in.a_len, in_eb, batch_cnt,
                               static_cast<uint64_t>(gp.batch_stride_a), a_span,
-                              out_plan.a_effective_va, out_plan.push.a_base_el)) {
+                              out_plan.a_effective_va, a_last_va, out_plan.push.a_base_el)) {
         return false;
     }
     if (!validate_matrix_span(in.b_va, in.b_off, in.b_len, in_eb, batch_cnt,
                               static_cast<uint64_t>(gp.batch_stride_b), b_span,
-                              out_plan.b_effective_va, out_plan.push.b_base_el)) {
+                              out_plan.b_effective_va, b_last_va, out_plan.push.b_base_el)) {
         return false;
     }
     if (!validate_matrix_span(in.d_va, in.d_off, in.d_len, out_eb, batch_cnt,
                               static_cast<uint64_t>(gp.batch_stride_d), d_span,
-                              out_plan.d_effective_va, out_plan.push.d_base_el)) {
+                              out_plan.d_effective_va, d_last_va, out_plan.push.d_base_el)) {
+        return false;
+    }
+    if (byte_ranges_overlap(out_plan.d_effective_va, d_last_va,
+                            out_plan.a_effective_va, a_last_va) ||
+        byte_ranges_overlap(out_plan.d_effective_va, d_last_va,
+                            out_plan.b_effective_va, b_last_va)) {
         return false;
     }
     if (match.has_bias) {
-        if (in.bias_va == 0ull || in.bias_len < static_cast<uint64_t>(n) * 4ull)
+        const uint64_t bias_need_bytes = static_cast<uint64_t>(n) * 4ull;
+        uint64_t bias_last_va = 0ull;
+        uint64_t bias_backing_last_va = 0ull;
+        if (in.bias_va == 0ull || in.bias_va % 4u || in.bias_len < bias_need_bytes ||
+            bias_need_bytes > std::numeric_limits<uint32_t>::max() ||
+            !add_u64_checked(in.bias_va, bias_need_bytes - 1ull, bias_last_va) ||
+            !add_u64_checked(in.bias_va, in.bias_len - 1ull, bias_backing_last_va)) {
             return false;
+        }
+        if (byte_ranges_overlap(out_plan.d_effective_va, d_last_va,
+                                in.bias_va, bias_last_va)) {
+            return false;
+        }
         out_plan.bias_effective_va = in.bias_va;
     }
 
+    const auto batch_aligned = [batch_cnt](uint64_t stride, uint32_t bytes) {
+        return batch_cnt == 1u || (stride * bytes) % 16u == 0u;
+    };
     const bool aligned = !match.is_mps && !match.trans_a &&
+                         batch_aligned(gp.batch_stride_a, in_eb) && batch_aligned(gp.batch_stride_b, in_eb) &&
                          ((m & 63u) == 0u) && ((n & 63u) == 0u) && ((k & 31u) == 0u) &&
                          ((lda * in_eb) & 15u) == 0u && ((ldb * in_eb) & 15u) == 0u &&
                          ((out_plan.a_effective_va & 15ull) == 0ull) &&
@@ -340,7 +399,7 @@ bool native_ai_wmma_plan_dispatch(const NativeWmmaKernelMatch &match,
     const bool use_128x128 = aligned && m >= 128u && n >= 128u &&
                              ((m & 127u) == 0u) && ((n & 127u) == 0u) &&
                              ((k & (bk_128 - 1u)) == 0u) &&
-                             ((ldd * out_eb) & 15u) == 0u &&
+                             batch_aligned(gp.batch_stride_d, out_eb) && ((ldd * out_eb) & 15u) == 0u &&
                              ((out_plan.d_effective_va & 15ull) == 0ull);
 
     out_plan.aligned_64x64x32 = aligned;

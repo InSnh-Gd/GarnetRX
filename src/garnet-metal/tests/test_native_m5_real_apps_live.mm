@@ -461,9 +461,9 @@ int main(int argc, char **argv) {
                     hB[k * Ndim + c] = f32_to_f16((k < 16u) ? (float)((int)((k + c * 3u) % 3u) - 1) : 0.0f);
             std::memset(hC, 0, M * Ndim * 2u);
 
-            NSInteger shA[] = {(NSInteger)M, (NSInteger)K};
-            NSInteger shB[] = {(NSInteger)K, (NSInteger)Ndim};
-            NSInteger shC[] = {(NSInteger)M, (NSInteger)Ndim};
+            NSInteger shA[] = {(NSInteger)K, (NSInteger)M};
+            NSInteger shB[] = {(NSInteger)Ndim, (NSInteger)K};
+            NSInteger shC[] = {(NSInteger)Ndim, (NSInteger)M};
             MTLTensorDescriptor *tdA = [MTLTensorDescriptor new];
             tdA.usage = MTLTensorUsageCompute; tdA.dataType = MTLTensorDataTypeFloat16;
             tdA.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:shA];

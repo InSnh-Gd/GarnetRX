@@ -37,25 +37,45 @@ bool native_mtl4_build_tensor_descriptor(uint32_t rank,
                                          uint64_t base_gpu_va,
                                          uint64_t buffer_bytes,
                                          NativeTensorGpuDescriptor &out_desc) {
+    uint64_t span;
+    return native_mtl4_tensor_layout(rank, extents, elem_strides, element_bits, out_desc, span) &&
+           native_mtl4_bind_tensor(out_desc, span, base_gpu_va, buffer_bytes);
+}
+
+bool native_mtl4_bind_tensor(NativeTensorGpuDescriptor &desc, uint64_t span,
+                             uint64_t base_gpu_va, uint64_t buffer_bytes) {
+    if (!base_gpu_va || !span || (desc.element_bytes && base_gpu_va % desc.element_bytes) ||
+        span > buffer_bytes || base_gpu_va > UINT64_MAX - (span - 1u))
+        return false;
+    desc.address = base_gpu_va;
+    return true;
+}
+
+bool native_mtl4_tensor_layout(uint32_t rank,
+                               const uint64_t *extents,
+                               const uint64_t *elem_strides,
+                               uint32_t element_bits,
+                               NativeTensorGpuDescriptor &out_desc,
+                               uint64_t &out_span) {
+    out_span = 0;
     out_desc = {};
-    if (rank == 0u || rank > kNativeMtl4TensorMaxRank || !extents || base_gpu_va == 0ull)
+    if (rank == 0u || rank > kNativeMtl4TensorMaxRank || !extents)
         return false;
     if (element_bits != 4u && element_bits != 8u && element_bits != 16u && element_bits != 32u)
         return false;
 
     const uint32_t elem_bytes = (element_bits == 4u) ? 0u : (element_bits / 8u);
-    const uint32_t min_align = (element_bits == 4u) ? 1u : elem_bytes;
-    if ((base_gpu_va % min_align) != 0ull)
-        return false;
-
-    out_desc.address = base_gpu_va;
     out_desc.rank = rank;
     out_desc.element_bytes = elem_bytes;
 
     /* Row-major default strides when elem_strides == nullptr:
      *   dim (rank - 1) is innermost contiguous (stride = elem_bytes),
      *   dim 0 is outermost row stride.
-     * Matches air.tensor.read / air.tensor_ops.matmul2d [M, K] row-major ABI. */
+     * Matches air.tensor.read / air.tensor_ops.matmul2d [M, K] row-major ABI.
+     * Explicit strides keep the innermost axis contiguous and must not overlap
+     * the tightly packed inner slab of the next outer axis. */
+    if (elem_strides && elem_strides[rank - 1u] != 1ull)
+        return false;
     uint64_t total_span = 0ull;
     if (element_bits == 4u) {
         if ((extents[rank - 1u] & 1ull) != 0ull)
@@ -96,6 +116,8 @@ bool native_mtl4_build_tensor_descriptor(uint32_t rank,
                 if (elem_strides[d] == 0ull || !mul_u64(elem_strides[d], elem_bytes, bs))
                     return false;
             }
+            if (bs < running)
+                return false;
             uint64_t step = 0ull;
             if (!mul_u64(extents[d] - 1ull, bs, step) || !add_u64(total_span, step, total_span))
                 return false;
@@ -106,8 +128,7 @@ bool native_mtl4_build_tensor_descriptor(uint32_t rank,
         }
     }
 
-    if (total_span == 0ull || total_span > buffer_bytes)
-        return false;
+    out_span = total_span;
     return true;
 }
 

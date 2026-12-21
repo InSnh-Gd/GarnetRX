@@ -1,7 +1,7 @@
 // Metal 4 matmul2d GEMM correctness and throughput fixture (macOS 26+).
 // Build via: bash src/garnet-metal/tests/run-metal-test.sh --build-only metal4-gemm <out>
 // Run:       GARNET_METAL4=1 <out>/test-metal4-gemm [--system|--reference|--bundle PATH|--check-bundle PATH]
-//                                                   [--variant NAME] [--dtype NAME] [--size NAME] [--mixed] [--no-random]
+//                                                   [--variant NAME] [--dtype NAME] [--size NAME] [--mixed] [--no-random] [--check-mismatch]
 // Host bundle check (no GPU): <out>/test-metal4-gemm --check-bundle PATH
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -54,6 +54,7 @@ static void check_mtl_data_type_abi(void) {
 - (NSString *)rdna4LastQueueFamily;
 - (NSUInteger)rdna4LastSegmentCount;
 - (NSString *)rdna4LastSubmittedQueue;
+- (uint32_t)gmLastWmmaDispatchCount;
 @end
 
 static void failf(const char *msg) __attribute__((noreturn));
@@ -362,13 +363,15 @@ static double read_out_elem(const GemmDtype *dt, const void *src, size_t idx) {
     return 0.0;
 }
 
-static void fill_exact_inputs(const GemmDtype *dt, void *aBuf, void *bBuf, uint32_t M, uint32_t N, uint32_t K) {
+static void fill_exact_inputs(const GemmDtype *dt, void *aBuf, void *bBuf,
+                              uint32_t M, uint32_t N, uint32_t K,
+                              uint32_t pitchA, uint32_t pitchB) {
     for (uint32_t r = 0; r < M; ++r)
         for (uint32_t k = 0; k < K; ++k)
-            write_elem(dt, aBuf, (size_t)r * K + k, (float)exact_a_val(dt, r, k, K));
+            write_elem(dt, aBuf, (size_t)r * pitchA + k, (float)exact_a_val(dt, r, k, K));
     for (uint32_t k = 0; k < K; ++k)
         for (uint32_t c = 0; c < N; ++c)
-            write_elem(dt, bBuf, (size_t)k * N + c, (float)exact_b_val(dt, k, c, K));
+            write_elem(dt, bBuf, (size_t)k * pitchB + c, (float)exact_b_val(dt, k, c, K));
 
     // Self-check closed-form oracle against direct summation on 16 probe cells.
     for (uint32_t p = 0; p < 16u; ++p) {
@@ -376,17 +379,19 @@ static void fill_exact_inputs(const GemmDtype *dt, void *aBuf, void *bBuf, uint3
         const uint32_t c = (p * 53u) % N;
         double brute = 0.0;
         for (uint32_t k = 0; k < K; ++k)
-            brute += read_in_elem(dt, aBuf, (size_t)r * K + k) * read_in_elem(dt, bBuf, (size_t)k * N + c);
+            brute += read_in_elem(dt, aBuf, (size_t)r * pitchA + k) *
+                     read_in_elem(dt, bBuf, (size_t)k * pitchB + c);
         const int64_t ref = exact_ref_cell(dt, r, c, K);
         require_ok(brute == (double)ref, "internal exact oracle self-check mismatch");
     }
 }
 
-static bool verify_exact_output(const GemmDtype *dt, const void *cBuf, uint32_t M, uint32_t N, uint32_t K) {
+static bool verify_exact_output(const GemmDtype *dt, const void *cBuf,
+                                uint32_t M, uint32_t N, uint32_t K, uint32_t pitchC) {
     for (uint32_t r = 0; r < M; ++r) {
         for (uint32_t c = 0; c < N; ++c) {
             const int64_t expected = exact_ref_cell(dt, r, c, K);
-            const size_t idx = (size_t)r * N + c;
+            const size_t idx = (size_t)r * pitchC + c;
             if (dt->isInt) {
                 const int32_t got = ((const int32_t *)cBuf)[idx];
                 if ((int64_t)got != expected) {
@@ -407,37 +412,78 @@ static bool verify_exact_output(const GemmDtype *dt, const void *cBuf, uint32_t 
     return true;
 }
 
-static void fill_random_inputs(const GemmDtype *dt, void *aBuf, void *bBuf, uint32_t M, uint32_t N, uint32_t K) {
+static void fill_random_inputs(const GemmDtype *dt, void *aBuf, void *bBuf,
+                               uint32_t M, uint32_t N, uint32_t K,
+                               uint32_t pitchA, uint32_t pitchB) {
     uint64_t rng = UINT64_C(0x9e3779b97f4a7c15) ^ ((uint64_t)dt->id << 40) ^ M;
-    for (size_t i = 0; i < (size_t)M * K; ++i) {
-        const double u = (double)(xorshift64(&rng) & 0xffffu) / 65535.0 - 0.5;
-        write_elem(dt, aBuf, i, (float)u);
-    }
-    for (size_t i = 0; i < (size_t)K * N; ++i) {
-        const double u = (double)(xorshift64(&rng) & 0xffffu) / 65535.0 - 0.5;
-        write_elem(dt, bBuf, i, (float)u);
-    }
+    for (uint32_t r = 0; r < M; ++r)
+        for (uint32_t k = 0; k < K; ++k) {
+            const double u = (double)(xorshift64(&rng) & 0xffffu) / 65535.0 - 0.5;
+            write_elem(dt, aBuf, (size_t)r * pitchA + k, (float)u);
+        }
+    for (uint32_t k = 0; k < K; ++k)
+        for (uint32_t c = 0; c < N; ++c) {
+            const double u = (double)(xorshift64(&rng) & 0xffffu) / 65535.0 - 0.5;
+            write_elem(dt, bBuf, (size_t)k * pitchB + c, (float)u);
+        }
 }
 
 static bool verify_random_output(const GemmDtype *dt, const void *aBuf, const void *bBuf, const void *cBuf,
-                                 uint32_t M, uint32_t N, uint32_t K) {
+                                 uint32_t M, uint32_t N, uint32_t K,
+                                 uint32_t pitchA, uint32_t pitchB, uint32_t pitchC) {
     const double eps = (dt->id == DTYPE_F16_F16) ? ldexp(1.0, -10) :
                        (dt->id == DTYPE_BF16_BF16) ? ldexp(1.0, -7) : ldexp(1.0, -20);
     const double tol = (double)K * eps;
     uint64_t rng = UINT64_C(0x243f6a8885a308d3) ^ K;
     const uint32_t samples = (M <= 512u && N <= 512u) ? 4096u : 256u;
+    double maxDiff = 0.0;
     for (uint32_t s = 0; s < samples; ++s) {
         const uint32_t r = (uint32_t)(xorshift64(&rng) % M);
         const uint32_t c = (uint32_t)(xorshift64(&rng) % N);
         double ref = 0.0;
         for (uint32_t k = 0; k < K; ++k)
-            ref += read_in_elem(dt, aBuf, (size_t)r * K + k) * read_in_elem(dt, bBuf, (size_t)k * N + c);
-        const double got = read_out_elem(dt, cBuf, (size_t)r * N + c);
+            ref += read_in_elem(dt, aBuf, (size_t)r * pitchA + k) *
+                   read_in_elem(dt, bBuf, (size_t)k * pitchB + c);
+        const double got = read_out_elem(dt, cBuf, (size_t)r * pitchC + c);
         const double diff = fabs(got - ref);
+        maxDiff = fmax(maxDiff, diff);
         const double limit = fmax(1.0, fabs(ref)) * tol;
         if (!(diff <= limit)) {
             fprintf(stderr, "RANDOM_MISMATCH dtype=%s (%u,%u) got=%.6f ref=%.6f diff=%.6g limit=%.6g\n",
                     dt->name, r, c, got, ref, diff, limit);
+            return false;
+        }
+    }
+    printf("random PASS dtype=%s samples=%u max_abs_error=%.8g\n", dt->name, samples, maxDiff);
+    return true;
+}
+
+static bool verify_c_guards(const GemmDtype *dt, const void *cBuf, uint32_t M, uint32_t N,
+                            uint32_t pitchC, size_t viewOffset, size_t tailGuard,
+                            size_t backingBytes) {
+    const uint8_t *bytes = (const uint8_t *)cBuf;
+    for (size_t i = 0; i < viewOffset; ++i) {
+        if (bytes[i] != 0xCDu) {
+            fprintf(stderr, "GUARD_MISMATCH dtype=%s leading offset byte %zu\n", dt->name, i);
+            return false;
+        }
+    }
+    const size_t rowBytes = (size_t)pitchC * dt->outBytes;
+    for (uint32_t r = 0; r < M; ++r) {
+        const uint8_t *row = bytes + viewOffset + (size_t)r * rowBytes;
+        for (size_t b = (size_t)N * dt->outBytes; b < rowBytes; ++b) {
+            if (row[b] != 0xCDu) {
+                fprintf(stderr, "GUARD_MISMATCH dtype=%s row %u padding byte %zu\n", dt->name, r, b);
+                return false;
+            }
+        }
+    }
+    const size_t span = ((size_t)(M - 1u) * pitchC + N) * dt->outBytes;
+    const size_t end = viewOffset + span;
+    if (end + tailGuard > backingBytes) return false;
+    for (size_t i = end; i < end + tailGuard; ++i) {
+        if (bytes[i] != 0xCDu) {
+            fprintf(stderr, "GUARD_MISMATCH dtype=%s trailing byte %zu\n", dt->name, i - end);
             return false;
         }
     }
@@ -480,16 +526,18 @@ static id<MTLComputePipelineState> _Nullable compile_gemm_pipeline(
 }
 
 API_AVAILABLE(macos(26.0))
-static id<MTLTensor> make_tensor_view(id<MTLBuffer> buf, NSInteger dataType, uint32_t dim0, uint32_t dim1) {
+static id<MTLTensor> make_tensor_view(id<MTLBuffer> buf, NSInteger dataType,
+                                      uint32_t dim0, uint32_t dim1,
+                                      uint32_t pitch, NSUInteger offsetBytes) {
     const NSInteger shape[] = { (NSInteger)dim0, (NSInteger)dim1 };
-    const NSInteger strides[] = { 1, (NSInteger)dim0 };
+    const NSInteger strides[] = { 1, (NSInteger)pitch };
     MTLTensorDescriptor *desc = [MTLTensorDescriptor new];
     desc.usage = MTLTensorUsageCompute;
     desc.dataType = (MTLTensorDataType)dataType;
     desc.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:shape];
     desc.strides = [[MTLTensorExtents alloc] initWithRank:2 values:strides];
     NSError *err = nil;
-    id<MTLTensor> tensor = [buf newTensorWithDescriptor:desc offset:0 error:&err];
+    id<MTLTensor> tensor = [buf newTensorWithDescriptor:desc offset:offsetBytes error:&err];
     if (!tensor) failf(err ? err.localizedDescription.UTF8String : "newTensorWithDescriptor failed");
     return tensor;
 }
@@ -544,6 +592,36 @@ static void submit_and_wait(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> cm
         [queue signalEvent:event value:++(*eventVal)];
         require_ok([event waitUntilSignaledValue:*eventVal timeoutMS:30000], "event wait timed out");
     }
+}
+
+API_AVAILABLE(macos(26.0))
+static void check_rejection(id<MTL4CommandQueue> queue, id<MTL4CommandAllocator> allocator,
+                            id<MTL4CommandBuffer> cmd, id<MTLComputePipelineState> pipeline,
+                            id<MTL4ArgumentTable> table, MTLSize grid, MTLSize local, const char *input) {
+    [cmd beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    require_ok(enc != nil, "missing mismatch encoder");
+    [enc setComputePipelineState:pipeline];
+    [enc setArgumentTable:table];
+    [enc dispatchThreadgroups:grid threadsPerThreadgroup:local];
+    [enc endEncoding];
+    [cmd endCommandBuffer];
+    require_ok([(id)cmd gmLastWmmaDispatchCount] == 0, "invalid GEMM reached WMMA");
+
+    __block NSError *error = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    MTL4CommitOptions *opts = [MTL4CommitOptions new];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        error = feedback.error;
+        dispatch_semaphore_signal(done);
+    }];
+    id<MTL4CommandBuffer> cmds[] = {cmd};
+    [queue commit:cmds count:1 options:opts];
+    require_ok(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0,
+               "mismatch feedback timed out");
+    require_ok(error.code == 5, "expected a Metal 4 binding or grid validation error");
+    printf("rejected %s wmma=0 code=%ld %s\n", input, (long)error.code, error.localizedDescription.UTF8String);
+    [allocator reset];
 }
 
 // Mixed render -> compute GEMM -> render ordering test within one MTL4CommandBuffer.
@@ -622,9 +700,9 @@ static void run_mixed_ordering_test(id<MTLDevice> device, id<MTL4Compiler> compi
     require_ok(stgA && stgB && stgPoison && devA && devB && devC, "mixed buffer creation failed");
 
     for (uint32_t i = 0; i < dim * dim; ++i) ((float *)stgPoison.contents)[i] = -987.0f;
-    id<MTLTensor> tA = make_tensor_view(devA, MTLTensorDataTypeFloat16, dim, dim);
-    id<MTLTensor> tB = make_tensor_view(devB, MTLTensorDataTypeFloat16, dim, dim);
-    id<MTLTensor> tC = make_tensor_view(devC, MTLTensorDataTypeFloat32, dim, dim);
+    id<MTLTensor> tA = make_tensor_view(devA, MTLTensorDataTypeFloat16, dim, dim, dim, 0);
+    id<MTLTensor> tB = make_tensor_view(devB, MTLTensorDataTypeFloat16, dim, dim, dim, 0);
+    id<MTLTensor> tC = make_tensor_view(devC, MTLTensorDataTypeFloat32, dim, dim, dim, 0);
 
     MTL4ArgumentTableDescriptor *cTabDesc = [MTL4ArgumentTableDescriptor new];
     cTabDesc.maxBufferBindCount = 3;
@@ -746,8 +824,10 @@ static bool filter_matches(const char *filter, const char *name) {
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
-        "Usage: %s [--system|--reference|--bundle PATH|--check-bundle PATH] [--variant LIST] [--dtype LIST] [--size LIST] [--mixed] [--no-random]\n"
+        "Usage: %s [--system|--reference|--bundle PATH|--check-bundle PATH] [--variant LIST] [--dtype LIST] [--size LIST] [--mixed] [--no-random] [--sliced]\n"
         "  --check-bundle PATH resolves PATH, loads the bundle, and verifies GarnetDevice and Metal 4 selectors (no GPU work)\n"
+        "  --check-mismatch verifies tensor shape and grid rejection with a native --bundle before GEMM\n"
+        "  --sliced runs tensors as offset views with padded row strides and guard bytes\n"
         "  Variants: 16x16_1,32x32_1,64x64_4,128x64_4,128x64_8,128x128_4,128x128_8\n"
         "  Dtypes:   f16,bf16,i8,u8,f16_f16,bf16_bf16 (e4m3/e5m2 deferred: no FP8 MTLTensorDataType in macOS SDK)\n"
         "  Sizes:    512x8,2048,4096,ragged (67x131x95, explicit only)\n",
@@ -768,6 +848,8 @@ int main(int argc, const char **argv) {
             bool explicitGemm = false;
             bool runRandom = true;
             bool checkBundleOnly = false;
+            bool checkMismatch = false;
+            bool sliced = false;
 
             for (int i = 1; i < argc; ++i) {
                 if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -792,12 +874,21 @@ int main(int argc, const char **argv) {
                     runMixed = true;
                 } else if (strcmp(argv[i], "--no-random") == 0) {
                     runRandom = false;
+                } else if (strcmp(argv[i], "--check-mismatch") == 0) {
+                    checkMismatch = true;
+                    explicitGemm = true;
+                } else if (strcmp(argv[i], "--sliced") == 0) {
+                    sliced = true;
                 } else {
                     print_usage(argv[0]);
                     return 2;
                 }
             }
 
+            if (checkMismatch && (!bundlePath || reference || checkBundleOnly)) {
+                print_usage(argv[0]);
+                return 2;
+            }
             if (checkBundleOnly) {
                 Class cls = load_garnet_device_class(bundlePath);
                 require_ok([cls instancesRespondToSelector:@selector(supportsFamily:)],
@@ -849,6 +940,8 @@ int main(int argc, const char **argv) {
             id<MTL4CommandBuffer> cmd = [device newCommandBuffer];
             id<MTLSharedEvent> event = [device newSharedEvent];
             require_ok(compiler && queue && allocator && cmd && event, "Metal 4 object creation failed");
+            if (checkMismatch)
+                require_ok([cmd respondsToSelector:@selector(gmLastWmmaDispatchCount)], "native WMMA counter unavailable");
 
             MTL4CounterHeapDescriptor *chDesc = [MTL4CounterHeapDescriptor new];
             chDesc.type = MTL4CounterHeapTypeTimestamp;
@@ -872,6 +965,7 @@ int main(int argc, const char **argv) {
             bool ranGemm = false;
             bool full4096Checked[sizeof(kDtypes) / sizeof(kDtypes[0])] = { false };
             bool randomChecked[sizeof(kDtypes) / sizeof(kDtypes[0])] = { false };
+            bool checkedTensorRejection = false;
 
             for (size_t di = 0; di < sizeof(kDtypes) / sizeof(kDtypes[0]); ++di) {
                 const GemmDtype *dt = &kDtypes[di];
@@ -897,9 +991,18 @@ int main(int argc, const char **argv) {
                         ranGemm = true;
 
                         @autoreleasepool {
-                            const size_t aBytes = (size_t)sz->M * sz->K * dt->inBytes;
-                            const size_t bBytes = (size_t)sz->K * sz->N * dt->inBytes;
-                            const size_t cBytes = (size_t)sz->M * sz->N * dt->outBytes;
+                            const uint32_t pad = sliced ? 16u : 0u;
+                            const uint32_t pitchA = sz->K + pad;
+                            const uint32_t pitchB = sz->N + pad;
+                            const uint32_t pitchC = sz->N + pad;
+                            const size_t viewOffset = sliced ? 256u : 0u;
+                            const size_t tailGuard = sliced ? 256u : 0u;
+                            const size_t aBytes = viewOffset +
+                                ((size_t)(sz->M - 1u) * pitchA + sz->K) * dt->inBytes + tailGuard;
+                            const size_t bBytes = viewOffset +
+                                ((size_t)(sz->K - 1u) * pitchB + sz->N) * dt->inBytes + tailGuard;
+                            const size_t cBytes = viewOffset +
+                                ((size_t)(sz->M - 1u) * pitchC + sz->N) * dt->outBytes + tailGuard;
 
                             id<MTLBuffer> stgA = [device newBufferWithLength:aBytes options:MTLResourceStorageModeShared];
                             id<MTLBuffer> stgB = [device newBufferWithLength:bBytes options:MTLResourceStorageModeShared];
@@ -908,10 +1011,16 @@ int main(int argc, const char **argv) {
                             id<MTLBuffer> devB = [device newBufferWithLength:bBytes options:MTLResourceStorageModePrivate];
                             id<MTLBuffer> devC = [device newBufferWithLength:cBytes options:MTLResourceStorageModePrivate];
                             require_ok(stgA && stgB && stgC && devA && devB && devC, "GEMM buffer allocation failed");
+                            memset(stgA.contents, sliced ? 0xCD : 0, aBytes);
+                            memset(stgB.contents, sliced ? 0xCD : 0, bBytes);
+                            memset(stgC.contents, sliced ? 0xCD : 0, cBytes);
+                            uint8_t *aView = (uint8_t *)stgA.contents + viewOffset;
+                            uint8_t *bView = (uint8_t *)stgB.contents + viewOffset;
+                            const uint8_t *cView = (const uint8_t *)stgC.contents + viewOffset;
 
-                            id<MTLTensor> tA = make_tensor_view(devA, dt->inType, sz->K, sz->M);
-                            id<MTLTensor> tB = make_tensor_view(devB, dt->inType, sz->N, sz->K);
-                            id<MTLTensor> tC = make_tensor_view(devC, dt->outType, sz->N, sz->M);
+                            id<MTLTensor> tA = make_tensor_view(devA, dt->inType, sz->K, sz->M, pitchA, viewOffset);
+                            id<MTLTensor> tB = make_tensor_view(devB, dt->inType, sz->N, sz->K, pitchB, viewOffset);
+                            id<MTLTensor> tC = make_tensor_view(devC, dt->outType, sz->N, sz->M, pitchC, viewOffset);
                             [table setResource:tA.gpuResourceID atBufferIndex:0];
                             [table setResource:tB.gpuResourceID atBufferIndex:1];
                             [table setResource:tC.gpuResourceID atBufferIndex:2];
@@ -920,13 +1029,50 @@ int main(int argc, const char **argv) {
                                                              (sz->M + v->tileM - 1u) / v->tileM, 1);
                             const MTLSize local = MTLSizeMake(32u * v->simdgroups, 1, 1);
 
+                            if (checkMismatch) {
+                                require_ok(!strcmp(pathLabel, "mpp_wmma_gfx12"), "expected native WMMA pipeline");
+                                if (!checkedTensorRejection) {
+                                    checkedTensorRejection = true;
+                                    MTLTensorDescriptor *oob = [MTLTensorDescriptor new];
+                                    oob.usage = MTLTensorUsageCompute;
+                                    oob.dataType = (MTLTensorDataType)dt->outType;
+                                    const NSInteger oobShape[] = { (NSInteger)sz->N, (NSInteger)(sz->M + 4u) };
+                                    const NSInteger oobStrides[] = { 1, (NSInteger)pitchC };
+                                    oob.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:oobShape];
+                                    oob.strides = [[MTLTensorExtents alloc] initWithRank:2 values:oobStrides];
+                                    NSError *descErr = nil;
+                                    id bad = [devC newTensorWithDescriptor:oob offset:viewOffset error:&descErr];
+                                    require_ok(bad == nil && descErr != nil,
+                                               "tensor view exceeding backing buffer must be rejected");
+                                    MTLTensorDescriptor *badStride = [MTLTensorDescriptor new];
+                                    badStride.usage = MTLTensorUsageCompute;
+                                    badStride.dataType = (MTLTensorDataType)dt->outType;
+                                    const NSInteger goodShape[] = { (NSInteger)sz->N, (NSInteger)sz->M };
+                                    const NSInteger badStrides[] = { 2, (NSInteger)pitchC };
+                                    badStride.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:goodShape];
+                                    badStride.strides = [[MTLTensorExtents alloc] initWithRank:2 values:badStrides];
+                                    descErr = nil;
+                                    bad = [devC newTensorWithDescriptor:badStride offset:viewOffset error:&descErr];
+                                    require_ok(bad == nil && descErr != nil,
+                                               "non-contiguous innermost tensor stride must be rejected");
+                                    printf("rejected tensor descriptor oob+stride\n");
+                                }
+                                id<MTLTensor> shortB = make_tensor_view(devB, dt->inType, sz->N, sz->K - 1,
+                                                                        pitchB, viewOffset);
+                                [table setResource:shortB.gpuResourceID atBufferIndex:1];
+                                check_rejection(queue, allocator, cmd, pipeline, table, grid, local, "K mismatch");
+                                [table setResource:tB.gpuResourceID atBufferIndex:1];
+                                check_rejection(queue, allocator, cmd, pipeline, table,
+                                                MTLSizeMake(grid.width + 1, grid.height, 1), local, "grid mismatch");
+                            }
+
                             // Stage exact integer-valued inputs into Private VRAM and run one exact verification pass.
-                            fill_exact_inputs(dt, stgA.contents, stgB.contents, sz->M, sz->N, sz->K);
+                            fill_exact_inputs(dt, aView, bView, sz->M, sz->N, sz->K, pitchA, pitchB);
                             [cmd beginCommandBufferWithAllocator:allocator];
                             id<MTL4ComputeCommandEncoder> stage = [cmd computeCommandEncoder];
                             [stage copyFromBuffer:stgA sourceOffset:0 toBuffer:devA destinationOffset:0 size:aBytes];
                             [stage copyFromBuffer:stgB sourceOffset:0 toBuffer:devB destinationOffset:0 size:bBytes];
-                            [stage fillBuffer:devC range:NSMakeRange(0, cBytes) value:0];
+                            [stage copyFromBuffer:stgC sourceOffset:0 toBuffer:devC destinationOffset:0 size:cBytes];
                             [stage endEncoding];
                             [cmd endCommandBuffer];
                             submit_and_wait(queue, cmd, event, &eventVal, NULL);
@@ -948,7 +1094,10 @@ int main(int argc, const char **argv) {
 
                             bool exactOk = true;
                             if (sz->M < 4096u || !full4096Checked[di]) {
-                                exactOk = verify_exact_output(dt, stgC.contents, sz->M, sz->N, sz->K);
+                                exactOk = verify_exact_output(dt, cView, sz->M, sz->N, sz->K, pitchC);
+                                if (exactOk && sliced)
+                                    exactOk = verify_c_guards(dt, stgC.contents, sz->M, sz->N,
+                                                              pitchC, viewOffset, tailGuard, cBytes);
                                 if (sz->M == 4096u) full4096Checked[di] = true;
                             } else {
                                 // Spot-check 256 cells on subsequent 4096 variants of the same dtype.
@@ -956,19 +1105,26 @@ int main(int argc, const char **argv) {
                                     const uint32_t r = (p * 157u) % sz->M;
                                     const uint32_t c = (p * 263u) % sz->N;
                                     const int64_t want = exact_ref_cell(dt, r, c, sz->K);
-                                    const double got = read_out_elem(dt, stgC.contents, (size_t)r * sz->N + c);
+                                    const double got = read_out_elem(dt, cView, (size_t)r * pitchC + c);
                                     if (got != (double)want) exactOk = false;
                                 }
+                                if (exactOk && sliced)
+                                    exactOk = verify_c_guards(dt, stgC.contents, sz->M, sz->N,
+                                                              pitchC, viewOffset, tailGuard, cBytes);
                             }
+                            if (sliced)
+                                printf("sliced dtype=%s size=%s guard=%s\n", dt->name, sz->name,
+                                       exactOk ? "PASS" : "FAIL");
 
                             // Random-data tolerance run once per floating-point dtype.
                             if (exactOk && runRandom && !dt->isInt && !randomChecked[di]) {
-                                fill_random_inputs(dt, stgA.contents, stgB.contents, sz->M, sz->N, sz->K);
+                                memset(stgC.contents, sliced ? 0xCD : 0, cBytes);
+                                fill_random_inputs(dt, aView, bView, sz->M, sz->N, sz->K, pitchA, pitchB);
                                 [cmd beginCommandBufferWithAllocator:allocator];
                                 id<MTL4ComputeCommandEncoder> rStage = [cmd computeCommandEncoder];
                                 [rStage copyFromBuffer:stgA sourceOffset:0 toBuffer:devA destinationOffset:0 size:aBytes];
                                 [rStage copyFromBuffer:stgB sourceOffset:0 toBuffer:devB destinationOffset:0 size:bBytes];
-                                [rStage fillBuffer:devC range:NSMakeRange(0, cBytes) value:0];
+                                [rStage copyFromBuffer:stgC sourceOffset:0 toBuffer:devC destinationOffset:0 size:cBytes];
                                 [rStage endEncoding];
                                 [cmd endCommandBuffer];
                                 submit_and_wait(queue, cmd, event, &eventVal, NULL);
@@ -988,8 +1144,12 @@ int main(int argc, const char **argv) {
                                 submit_and_wait(queue, cmd, event, &eventVal, NULL);
                                 [allocator reset];
 
-                                exactOk = verify_random_output(dt, stgA.contents, stgB.contents, stgC.contents,
-                                                               sz->M, sz->N, sz->K);
+                                exactOk = verify_random_output(dt, aView, bView, cView,
+                                                               sz->M, sz->N, sz->K,
+                                                               pitchA, pitchB, pitchC);
+                                if (exactOk && sliced)
+                                    exactOk = verify_c_guards(dt, stgC.contents, sz->M, sz->N,
+                                                              pitchC, viewOffset, tailGuard, cBytes);
                                 randomChecked[di] = true;
                             }
 
