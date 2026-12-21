@@ -52,6 +52,7 @@ extern "C" {
 #define GM_NATIVE_SDMA7_COPY_LINEAR_DWORDS         7u
 #define GM_NATIVE_SDMA7_CONST_FILL_DWORDS          5u
 #define GM_NATIVE_SDMA7_GCR_REQ_DWORDS             5u
+#define GM_NATIVE_SDMA7_T2T_DWORDS                 15u
 #define GM_NATIVE_SDMA7_TILED_SW_DWORDS            14u
 #define GM_NATIVE_SDMA7_TILED_SW_DCC_DWORDS        15u
 
@@ -226,6 +227,7 @@ typedef struct gm_native_blit_buf_tex_req {
     uint32_t block_dim;        /* 1 for uncompressed, 4 for BC/ASTC */
     bool     tex_is_linear;
     bool     tex_has_dcc;
+    uint8_t  tile_swizzle;
     uint8_t  tex_swizzle_mode; /* 0 = linear, 3 = SW_64KB_2D */
     bool     dst_read_only;
 } gm_native_blit_buf_tex_req_t;
@@ -820,7 +822,8 @@ static inline gm_native_blit_status_t gm_native_blit_plan_buf_tex(
     out->sdma_tiled_eligible =
         !req->tex_is_linear &&
         req->tex_swizzle_mode == GM_NATIVE_SDMA7_SW_64KB_2D &&
-        bd == 1u && valid_bpe &&
+        bd == 1u && valid_bpe && !req->tex_has_dcc &&
+        req->tex_depth == 1u && layers == 1u &&
         req->mip_level == 0u && req->array_slice == 0u && req->depth == 1u &&
         (req->tex_gpu_va & (GM_NATIVE_SDMA7_TILED_64K_ALIGN - 1ull)) == 0ull &&
         (buf_va & 3ull) == 0ull &&
@@ -1193,12 +1196,8 @@ static inline bool gm_native_sdma7_build_tiled_sub_window(
 #define GM_NATIVE_SDMA_ENGINE_0                    0u
 #define GM_NATIVE_SDMA_ENGINE_1                    1u
 
-/*
- * Return active SDMA engine count for a GFX12 GC version.
- * Navi 44 (GC 12.0.0 / RX 9060 XT) = 1 (SDMA0 only).
- * Navi 48 (GC 12.0.1 / RX 9070 XT / 9070 / 9070 GRE) = 2 (SDMA0 + SDMA1).
- * Unknown / invalid GC version fails closed to 1 (SDMA0 only).
- */
+/* Fallback only when discovery supplies no engine count. GC 12.0.0 can
+ * expose SDMA1, but the GC version alone cannot establish its presence. */
 static inline uint32_t gm_native_sdma_instance_count_for_gc(uint32_t gc_version) {
     if (gc_version == GM_NATIVE_GC_12_0_1_NAVI48)
         return 2u;

@@ -181,6 +181,7 @@ enum class BlitRouteKind : uint8_t {
     DbFullscreenDepthDrawCopy = 2u, /* Mandatory for ANY DCC depth/stencil copy */
     ComputeTexCopy            = 3u,
     SdmaLinearCopy            = 4u,
+    SdmaTiledToTiled          = 6u,
     CpDmaLinearCopy           = 5u, /* Strictly non-DCC, non-depth/stencil, linear only */
 };
 
@@ -202,7 +203,22 @@ enum class TexCopyRouteReason : uint8_t {
     InvalidRequest           = 14u,
 };
 
+struct TiledSdmaPacket {
+    uint32_t dwords = 0;
+    uint32_t data[GM_NATIVE_SDMA7_TILED_SW_DCC_DWORDS] = {};
+
+    bool valid() const {
+        constexpr uint32_t copy = GM_NATIVE_SDMA7_OP_COPY;
+        if (dwords == GM_NATIVE_SDMA7_TILED_SW_DWORDS)
+            return (data[0] & ~(1u << 31)) == (copy | (GM_NATIVE_SDMA7_SUBOP_COPY_TILED_SUB_WIN << 8));
+        return dwords == GM_NATIVE_SDMA7_T2T_DWORDS &&
+               data[0] == (copy | (GM_NATIVE_SDMA7_SUBOP_COPY_T2T_SUB_WIN << 8));
+    }
+};
+
 struct TexSurfaceDesc {
+    bool     single_level_2d  = false;
+    uint8_t  tile_swizzle     = 0u;
     uint64_t gpu_va           = 0ull;
     uint32_t width            = 0u;
     uint32_t height           = 0u;
@@ -245,6 +261,7 @@ struct TexCopyRouteRequest {
 };
 
 struct TexCopyRoutePlan {
+    TiledSdmaPacket         tiled;
     BlitRouteKind           route                 = BlitRouteKind::Invalid;
     TexCopyRouteReason      reason                = TexCopyRouteReason::InvalidRequest;
     gm_native_blit_status_t status                = GM_NATIVE_BLIT_ERR_INVALID_ARG;
@@ -306,9 +323,7 @@ struct BufTexBlitRoutePlan {
     BufTexBlitRouteKind           route           = BufTexBlitRouteKind::Invalid;
     gm_native_blit_status_t       status          = GM_NATIVE_BLIT_ERR_INVALID_ARG;
     gm_native_blit_buf_tex_plan_t buf_tex_plan    = {};
-    bool                          sdma_pkt_valid  = false;
-    uint32_t                      sdma_pkt_dwords = 0u;
-    uint32_t                      sdma_pkt[GM_NATIVE_SDMA7_TILED_SW_DCC_DWORDS] = {};
+    TiledSdmaPacket               tiled;
     uint32_t                      sdma_engine     = 0u;
     bool                          forbids_cp_dma  = true; /* Fail-closed default */
     const char                   *detail          = "";

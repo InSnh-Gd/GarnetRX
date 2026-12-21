@@ -59,6 +59,29 @@ bool is_ds_mtl_format(uint32_t fmt) {
            fmt == 261u;   /* X32_Stencil8 */
 }
 
+bool is_color_mtl_format(uint32_t fmt) {
+    switch (fmt) {
+        case 1u:
+        case 10u: case 11u: case 12u: case 13u: case 14u:
+        case 20u: case 22u: case 23u: case 24u: case 25u:
+        case 30u: case 31u: case 32u: case 33u: case 34u:
+        case 53u: case 54u: case 55u:
+        case 60u: case 62u: case 63u: case 64u: case 65u:
+        case 70u: case 71u: case 72u: case 73u: case 74u:
+        case 80u: case 81u:
+        case 90u: case 91u: case 92u: case 93u: case 94u:
+        case 103u: case 104u: case 105u:
+        case 110u: case 112u: case 113u: case 114u: case 115u:
+        case 123u: case 124u: case 125u:
+        case 130u: case 131u: case 132u: case 133u: case 134u: case 135u:
+        case 140u: case 141u: case 142u: case 143u:
+        case 150u: case 151u: case 152u: case 153u:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool ds_format_has_depth(uint32_t fmt) {
     return fmt == 250u || fmt == 252u || fmt == 255u || fmt == 260u;
 }
@@ -334,13 +357,54 @@ uint32_t raw_view_format_for_bpp(uint32_t bpp) {
 
 bool tex_copy_forbids_cp_dma(const TexSurfaceDesc &src, const TexSurfaceDesc &dst) {
     return src.is_depth || src.is_stencil || dst.is_depth || dst.is_stencil ||
+           !is_color_mtl_format(src.mtl_pixel_format) || !is_color_mtl_format(dst.mtl_pixel_format) ||
            src.has_dcc || dst.has_dcc ||
            !src.is_linear || !dst.is_linear ||
            src.swizzle_mode != 0u || dst.swizzle_mode != 0u;
 }
 
+/* GFX12 SDMA T2T has no tiling conversion. Restrict both endpoints to
+ * single-level color surfaces with aligned 256-byte microtiles. */
+static bool build_t2t(const TexCopyRouteRequest &r, TiledSdmaPacket &pkt) {
+    const auto eligible = [](const TexSurfaceDesc &s) {
+        return s.single_level_2d && !s.has_dcc && s.block_dim == 1u && s.mip_level == 0u &&
+               s.array_layers == 1u && s.width <= GM_NATIVE_SDMA7_TILED_MAX_EXTENT_PX &&
+               s.height <= GM_NATIVE_SDMA7_TILED_MAX_EXTENT_PX &&
+               (s.gpu_va & (GM_NATIVE_SDMA7_TILED_64K_ALIGN - 1u)) == 0u;
+    };
+    if (!eligible(r.src) || !eligible(r.dst) || r.src.gpu_va == r.dst.gpu_va ||
+        r.src.mtl_pixel_format != r.dst.mtl_pixel_format || r.slice_count != 1u)
+        return false;
+    const unsigned log_bpe = __builtin_ctz(r.src.bpp);
+    const unsigned micro_w = 16u >> (log_bpe / 2u);
+    const unsigned micro_h = 16u >> ((log_bpe + 1u) / 2u);
+    if (((r.src_origin_x | r.dst_origin_x | r.width) % micro_w) ||
+        ((r.src_origin_y | r.dst_origin_y | r.height) % micro_h))
+        return false;
+    const auto emit = [log_bpe](uint32_t *dw, const TexSurfaceDesc &s, uint32_t x, uint32_t y) {
+        dw[0] = static_cast<uint32_t>(s.gpu_va) | (static_cast<uint32_t>(s.tile_swizzle) << 8);
+        dw[1] = static_cast<uint32_t>(s.gpu_va >> 32);
+        dw[2] = x | (y << 16);
+        dw[3] = (s.width - 1u) << 16;
+        dw[4] = s.height - 1u;
+        dw[5] = log_bpe | (GM_NATIVE_SDMA7_SW_64KB_2D << 3);
+    };
+    pkt.data[0] = GM_NATIVE_SDMA7_OP_COPY | (GM_NATIVE_SDMA7_SUBOP_COPY_T2T_SUB_WIN << 8);
+    emit(pkt.data + 1, r.src, r.src_origin_x, r.src_origin_y);
+    emit(pkt.data + 7, r.dst, r.dst_origin_x, r.dst_origin_y);
+    pkt.data[13] = (r.width - 1u) | ((r.height - 1u) << 16);
+    pkt.data[14] = (GM_NATIVE_SDMA7_MALL_POLICY_NT << 20) | (GM_NATIVE_SDMA7_MALL_POLICY_NT << 28);
+    pkt.dwords = GM_NATIVE_SDMA7_T2T_DWORDS;
+    return true;
+}
+
 TexCopyRoutePlan plan_tex_copy_route(const TexCopyRouteRequest &req) {
     TexCopyRoutePlan out{};
+    const bool src_ds = is_ds_mtl_format(req.src.mtl_pixel_format);
+    const bool dst_ds = is_ds_mtl_format(req.dst.mtl_pixel_format);
+    if ((!src_ds && !is_color_mtl_format(req.src.mtl_pixel_format)) ||
+        (!dst_ds && !is_color_mtl_format(req.dst.mtl_pixel_format)))
+        return out;
     out.forbids_cp_dma = tex_copy_forbids_cp_dma(req.src, req.dst);
 
     /* Validate common geometry/VA bounds via shared gm_native_blit_plan_tex_copy. */
@@ -388,7 +452,7 @@ TexCopyRoutePlan plan_tex_copy_route(const TexCopyRouteRequest &req) {
     out.dispatch_groups[1] = tplan.dispatch_groups[1];
     out.dispatch_groups[2] = tplan.dispatch_groups[2];
 
-    const bool involves_ds = req.src.is_depth || req.src.is_stencil ||
+    const bool involves_ds = src_ds || dst_ds || req.src.is_depth || req.src.is_stencil ||
                              req.dst.is_depth || req.dst.is_stencil;
     const bool involves_dcc = req.src.has_dcc || req.dst.has_dcc;
 
@@ -470,6 +534,12 @@ TexCopyRoutePlan plan_tex_copy_route(const TexCopyRouteRequest &req) {
             return out;
         }
 
+        if (build_t2t(req, out.tiled)) {
+            out.route = BlitRouteKind::SdmaTiledToTiled;
+            out.reason = TexCopyRouteReason::None;
+            out.avoids_staging_bounce = true;
+            return out;
+        }
         out.route = BlitRouteKind::RawViewTiled2DCopy;
         out.reason = TexCopyRouteReason::RawViewSameBppTiled2D;
         out.raw_view_bpp = req.src.bpp;
@@ -606,6 +676,7 @@ BufTexBlitRoutePlan plan_buf_tex_blit_route(const gm_native_blit_buf_tex_req_t &
      * surfaces (especially DCC-compressed) must never traverse CP DMA or SDMA.
      */
     if (is_depth || is_stencil) {
+        out.buf_tex_plan.sdma_tiled_eligible = false;
         out.route = BufTexBlitRouteKind::DbFullscreenDepthDrawCopy;
         out.forbids_cp_dma = true;
         out.detail = req.tex_has_dcc
@@ -661,8 +732,8 @@ BufTexBlitRoutePlan plan_buf_tex_blit_route(const gm_native_blit_buf_tex_req_t &
             tsw.swizzle_mode = req.tex_swizzle_mode;
             tsw.detile = (req.dir == GM_NATIVE_BLIT_TEX_TO_BUF);
             tsw.dcc = false;
-            if (gm_native_sdma7_build_tiled_sub_window(&tsw, out.sdma_pkt, &out.sdma_pkt_dwords)) {
-                out.sdma_pkt_valid = true;
+            if (gm_native_sdma7_build_tiled_sub_window(&tsw, out.tiled.data, &out.tiled.dwords)) {
+                out.tiled.data[1] |= static_cast<uint32_t>(req.tile_swizzle) << 8;
                 out.sdma_engine = pick_engine(out.buf_tex_plan.min_required_buf_bytes);
                 out.route = BufTexBlitRouteKind::SdmaTiledSubWindow;
                 out.detail = tsw.detile
@@ -703,6 +774,7 @@ const char *clear_route_name(ClearRoute r) {
 const char *blit_route_name(BlitRouteKind r) {
     switch (r) {
         case BlitRouteKind::Invalid:                   return "Invalid";
+        case BlitRouteKind::SdmaTiledToTiled:          return "SdmaTiledToTiled";
         case BlitRouteKind::RawViewTiled2DCopy:        return "RawViewTiled2DCopy";
         case BlitRouteKind::DbFullscreenDepthDrawCopy: return "DbFullscreenDepthDrawCopy";
         case BlitRouteKind::ComputeTexCopy:            return "ComputeTexCopy";

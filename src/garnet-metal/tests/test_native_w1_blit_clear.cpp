@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 using namespace gm::native::hybrid;
 
@@ -210,6 +211,27 @@ static void test_raw_view_tiled_2d_and_fallbacks() {
     assert(plan.avoids_staging_bounce);
     assert(plan.forbids_cp_dma);
 
+    auto pair = req;
+    pair.src.single_level_2d = pair.dst.single_level_2d = true;
+    pair.src.has_dcc = pair.dst.has_dcc = false;
+    pair.dst.mtl_pixel_format = pair.src.mtl_pixel_format;
+    pair.dst.tile_swizzle = 3;
+    pair.src_origin_x = 8;
+    pair.dst_origin_y = 16;
+    auto direct = plan_tex_copy_route(pair);
+    assert(direct.route == BlitRouteKind::SdmaTiledToTiled && direct.tiled.valid());
+    assert(direct.tiled.dwords == 15 && direct.tiled.data[0] == 0x601);
+    assert(direct.tiled.data[3] == 8 && direct.tiled.data[9] == (16u << 16));
+    assert(direct.tiled.data[7] == (static_cast<uint32_t>(kTestDstVa) | 0x300u));
+    assert(direct.tiled.data[13] == 0x00ff00ffu);
+    pair.dst_origin_y++;
+    assert(!plan_tex_copy_route(pair).tiled.valid());
+    pair.dst_origin_y--;
+    pair.src.has_dcc = pair.dst.has_dcc = true;
+    assert(!plan_tex_copy_route(pair).tiled.valid());
+    pair.src.is_depth = true;
+    assert(plan_tex_copy_route(pair).route == BlitRouteKind::DbFullscreenDepthDrawCopy);
+
     /* 2. Verify raw-view format mapping for all valid bpp values (1/2/4/8/16). */
     const uint32_t bpps[5] = {1u, 2u, 4u, 8u, 16u};
     const uint32_t fmts[5] = {13u, 23u, 53u, 103u, 123u};
@@ -309,6 +331,36 @@ static void test_dcc_depth_iron_rule_never_cp_dma() {
                             assert(p.avoids_staging_bounce);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    for (bool linear : bools) {
+        for (bool dcc : bools) {
+            auto r = make_tiled_2d_copy_req();
+            r.src.is_linear = r.dst.is_linear = linear;
+            r.src.swizzle_mode = r.dst.swizzle_mode = linear ? 0u : GM_NATIVE_SDMA7_SW_64KB_2D;
+            r.src.has_dcc = r.dst.has_dcc = dcc;
+            r.src.single_level_2d = r.dst.single_level_2d = true;
+            r.prefer_cp_dma_for_linear = true;
+            for (uint32_t fmt : {250u, 252u, 253u, 255u, 260u, 261u}) {
+                for (unsigned mask : {1u, 2u, 3u}) {
+                    r.src.mtl_pixel_format = (mask & 1u) ? fmt : 70u;
+                    r.dst.mtl_pixel_format = (mask & 2u) ? fmt : 70u;
+                    const auto plan = plan_tex_copy_route(r);
+                    assert(plan.route == BlitRouteKind::DbFullscreenDepthDrawCopy);
+                    assert(plan.forbids_cp_dma && !plan.tiled.valid());
+                    assert(tex_copy_forbids_cp_dma(r.src, r.dst));
+                }
+            }
+            for (uint32_t bad : {0u, 21u, 251u, 262u, UINT32_MAX}) {
+                for (unsigned mask : {1u, 2u, 3u}) {
+                    r.src.mtl_pixel_format = (mask & 1u) ? bad : 70u;
+                    r.dst.mtl_pixel_format = (mask & 2u) ? bad : 70u;
+                    const auto plan = plan_tex_copy_route(r);
+                    assert(plan.route == BlitRouteKind::Invalid && plan.status != GM_NATIVE_BLIT_OK);
+                    assert(plan.forbids_cp_dma && !plan.tiled.valid());
                 }
             }
         }
@@ -525,6 +577,7 @@ static void test_multi_sku_sdma_routing() {
     lin.src.height = 64u;
     lin.src.depth = 1u;
     lin.src.array_layers = 1u;
+    lin.src.mtl_pixel_format = 70u;
     lin.src.bpp = 4u;
     lin.src.block_dim = 1u;
     lin.src.is_linear = true;
@@ -570,6 +623,7 @@ static void test_buf_tex_blit_routing_and_dcc_depth() {
     rq.block_dim = 1u;
     rq.tex_is_linear = false;
     rq.tex_has_dcc = false;
+    rq.tile_swizzle = 5u;
     rq.tex_swizzle_mode = GM_NATIVE_SDMA7_SW_64KB_2D;
 
     /* 1. Uncompressed Private SW_64KB_2D buf->tex builds a 14-DW SDMA7 packet. */
@@ -577,9 +631,23 @@ static void test_buf_tex_blit_routing_and_dcc_depth() {
     BufTexBlitRoutePlan p = plan_buf_tex_blit_route(rq, false, false, 2u, "1", "1", &router);
     assert(p.status == GM_NATIVE_BLIT_OK);
     assert(p.route == BufTexBlitRouteKind::SdmaTiledSubWindow);
-    assert(p.sdma_pkt_valid && p.sdma_pkt_dwords == GM_NATIVE_SDMA7_TILED_SW_DWORDS);
-    assert((p.sdma_pkt[0] & (1u << 31)) == 0u); /* detile == 0 */
+    assert(p.tiled.valid() && p.tiled.dwords == GM_NATIVE_SDMA7_TILED_SW_DWORDS);
+    assert((p.tiled.data[0] & (1u << 31)) == 0u); /* detile == 0 */
     assert(p.sdma_engine == GM_NATIVE_SDMA_ENGINE_0);
+    assert(p.tiled.data[1] == (static_cast<uint32_t>(rq.tex_gpu_va) | (5u << 8)));
+    auto bad = p;
+    bad.tiled.data[0] |= 1u << 19;
+    assert(!bad.tiled.valid());
+    bad = p;
+    --bad.tiled.dwords;
+    assert(!bad.tiled.valid());
+    auto layered = rq;
+    layered.tex_array_layers = 2;
+    assert(!plan_buf_tex_blit_route(layered, false, false, 1u).tiled.valid());
+    auto volume = rq;
+    volume.tex_depth = 2;
+    volume.origin_z = 1;
+    assert(!plan_buf_tex_blit_route(volume, false, false, 1u).tiled.valid());
     assert(p.forbids_cp_dma);
 
     /* 2. tex->buf detile alternates onto SDMA1 when 2 engines are reported. */
@@ -588,9 +656,11 @@ static void test_buf_tex_blit_routing_and_dcc_depth() {
     p = plan_buf_tex_blit_route(det, false, false, 2u, "1", "1", &router);
     assert(p.status == GM_NATIVE_BLIT_OK);
     assert(p.route == BufTexBlitRouteKind::SdmaTiledSubWindow);
-    assert(p.sdma_pkt_valid && p.sdma_pkt_dwords == GM_NATIVE_SDMA7_TILED_SW_DWORDS);
-    assert((p.sdma_pkt[0] & (1u << 31)) != 0u); /* detile == 1 */
+    assert(p.tiled.valid() && p.tiled.dwords == GM_NATIVE_SDMA7_TILED_SW_DWORDS);
+    assert((p.tiled.data[0] & (1u << 31)) != 0u); /* detile == 1 */
     assert(p.sdma_engine == GM_NATIVE_SDMA_ENGINE_1);
+    assert(p.tiled.valid());
+    assert(plan_buf_tex_blit_route(det, false, false, 1u, "1").tiled.valid());
     assert(p.forbids_cp_dma);
 
     /* 3. Linear non-DCC color routes through SdmaLinearCopy. */
@@ -609,14 +679,17 @@ static void test_buf_tex_blit_routing_and_dcc_depth() {
             ds.tex_is_linear = (is_lin != 0);
             ds.tex_swizzle_mode = ds.tex_is_linear ? 0u : GM_NATIVE_SDMA7_SW_64KB_2D;
             ds.tex_has_dcc = (is_dcc != 0);
-            p = plan_buf_tex_blit_route(ds, true, false, 2u, "0", "1", &router);
-            assert(p.route == BufTexBlitRouteKind::DbFullscreenDepthDrawCopy);
-            assert(!p.sdma_pkt_valid);
-            assert(p.forbids_cp_dma);
-            p = plan_buf_tex_blit_route(ds, false, true, 2u, "0", "1", &router);
-            assert(p.route == BufTexBlitRouteKind::DbFullscreenDepthDrawCopy);
-            assert(!p.sdma_pkt_valid);
-            assert(p.forbids_cp_dma);
+            for (auto dir : {GM_NATIVE_BLIT_BUF_TO_TEX, GM_NATIVE_BLIT_TEX_TO_BUF}) {
+                ds.dir = dir;
+                for (unsigned aspects : {1u, 2u, 3u}) {
+                    for (const char *env : {"0", "1"}) {
+                        p = plan_buf_tex_blit_route(ds, aspects & 1u, aspects & 2u, 2u, env, "1", &router);
+                        assert(p.route == BufTexBlitRouteKind::DbFullscreenDepthDrawCopy);
+                        assert(!p.tiled.valid() && !p.buf_tex_plan.sdma_tiled_eligible);
+                        assert(p.forbids_cp_dma);
+                    }
+                }
+            }
         }
     }
 
@@ -625,33 +698,33 @@ static void test_buf_tex_blit_routing_and_dcc_depth() {
     dcc_col.tex_has_dcc = true;
     p = plan_buf_tex_blit_route(dcc_col, false, false, 2u, "1", "1", &router);
     assert(p.route == BufTexBlitRouteKind::ComputeBufTex);
-    assert(!p.sdma_pkt_valid && p.forbids_cp_dma);
+    assert(!p.tiled.valid() && p.forbids_cp_dma);
 
     /* 6. 3D slice / mip > 0 / compressed / misaligned VA / kill-switch fall back to ComputeBufTex. */
     gm_native_blit_buf_tex_req_t t3d = rq;
     t3d.tex_depth = 4u; t3d.depth = 2u;
     t3d.buf_len = 512u * 512u * 4u * 2u;
     p = plan_buf_tex_blit_route(t3d, false, false, 1u, "1", "1", nullptr);
-    assert(p.route == BufTexBlitRouteKind::ComputeBufTex && !p.sdma_pkt_valid);
+    assert(p.route == BufTexBlitRouteKind::ComputeBufTex && !p.tiled.valid());
 
     gm_native_blit_buf_tex_req_t mip1 = rq;
     mip1.mip_level = 1u;
     p = plan_buf_tex_blit_route(mip1, false, false, 1u, "1", "1", nullptr);
-    assert(p.route == BufTexBlitRouteKind::ComputeBufTex && !p.sdma_pkt_valid);
+    assert(p.route == BufTexBlitRouteKind::ComputeBufTex && !p.tiled.valid());
 
     gm_native_blit_buf_tex_req_t bc = rq;
     bc.bpp = 16u; bc.block_dim = 4u;
     bc.bytes_per_row = (256u / 4u) * 16u;
     p = plan_buf_tex_blit_route(bc, false, false, 1u, "1", "1", nullptr);
-    assert(p.route == BufTexBlitRouteKind::ComputeBufTex && !p.sdma_pkt_valid);
+    assert(p.route == BufTexBlitRouteKind::ComputeBufTex && !p.tiled.valid());
 
     gm_native_blit_buf_tex_req_t unalign_tex = rq;
     unalign_tex.tex_gpu_va = kTestDstVa + 4096ull; /* Not 64 KiB aligned */
     p = plan_buf_tex_blit_route(unalign_tex, false, false, 1u, "1", "1", nullptr);
-    assert(p.route == BufTexBlitRouteKind::ComputeBufTex && !p.sdma_pkt_valid);
+    assert(p.route == BufTexBlitRouteKind::ComputeBufTex && !p.tiled.valid());
 
     p = plan_buf_tex_blit_route(rq, false, false, 1u, "0", "1", nullptr);
-    assert(p.route == BufTexBlitRouteKind::ComputeBufTex && !p.sdma_pkt_valid);
+    assert(p.route == BufTexBlitRouteKind::ComputeBufTex && !p.tiled.valid());
 
     /* 7. Out-of-bounds buffer fails closed as Invalid. */
     gm_native_blit_buf_tex_req_t oob = rq;

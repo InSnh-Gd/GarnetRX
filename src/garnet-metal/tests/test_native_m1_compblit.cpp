@@ -9,6 +9,7 @@
  */
 #include "native/gm_native_blit_pure.h"
 #include "native/gm_native_compute_pure.h"
+#include "native/gm_native_compute_runner.h"
 #include "native/gm_native_hazard.h"
 
 #include <cstdint>
@@ -377,15 +378,25 @@ static int verify_exact_decomp_coverage(const uint32_t threads[3],
         CHECK(reg.groups[0] > 0u && reg.groups[1] > 0u && reg.groups[2] > 0u);
         CHECK(reg.local[0] > 0u && reg.local[1] > 0u && reg.local[2] > 0u);
         CHECK(reg.local[0] * reg.local[1] * reg.local[2] <= 1024u);
+        gm::native::NativeRegionDispatch rd;
+        CHECK(gm::native::gm_native_plan_region_dispatch(reg, nom, rd));
+        for (uint32_t a = 0u; a < 3u; ++a) {
+            CHECK(rd.start_wg[a] == reg.origin[a] / nom[a]);
+            CHECK(rd.end_wg[a] == rd.start_wg[a] + reg.groups[a]);
+        }
+        CHECK(rd.has_start ==
+              (reg.origin[0] != 0u || reg.origin[1] != 0u || reg.origin[2] != 0u));
         for (uint32_t gz = 0u; gz < reg.groups[2]; ++gz) {
             for (uint32_t gy = 0u; gy < reg.groups[1]; ++gy) {
                 for (uint32_t gx = 0u; gx < reg.groups[0]; ++gx) {
                     for (uint32_t lz = 0u; lz < reg.local[2]; ++lz) {
                         for (uint32_t ly = 0u; ly < reg.local[1]; ++ly) {
                             for (uint32_t lx = 0u; lx < reg.local[0]; ++lx) {
-                                const uint32_t x = reg.origin[0] + gx * reg.local[0] + lx;
-                                const uint32_t y = reg.origin[1] + gy * reg.local[1] + ly;
-                                const uint32_t z = reg.origin[2] + gz * reg.local[2] + lz;
+                                /* Hardware global IDs use COMPUTE_START workgroup
+                                 * coordinates and the compiled nominal stride. */
+                                const uint32_t x = (rd.start_wg[0] + gx) * nom[0] + lx;
+                                const uint32_t y = (rd.start_wg[1] + gy) * nom[1] + ly;
+                                const uint32_t z = (rd.start_wg[2] + gz) * nom[2] + lz;
                                 CHECK(x < threads[0] && y < threads[1] && z < threads[2]);
                                 const size_t idx = (static_cast<size_t>(z) * threads[1] + y) * threads[0] + x;
                                 CHECK(hits[idx] == 0u); /* Zero overlap */
@@ -493,6 +504,62 @@ static int test_ragged_dispatch_threads_and_decomposition() {
         CHECK(!plan.uses_partial_variant);
         CHECK(!plan.partial_tg_en);
         CHECK(plan.decomp.count == 4u); /* X and Y ragged, Z exact (nom=1) */
+    }
+
+    /* Runner plan: fail closed to decomposition when no partial variant exists,
+     * and normalize partition-oblivious grids to the 1D linear dispatch expected
+     * by NativeMetal-AMD's wg_x * 256 + lid_x lowering. */
+    {
+        gm_native_dispatch_threads_plan_t rplan = {};
+        const uint32_t nom[3] = {16u, 8u, 1u};
+        const uint32_t t_rag[3] = {500u, 19u, 3u};
+
+        CHECK(gm::native::gm_native_runner_plan_dispatch_threads(t_rag, nom, false, true, false, &rplan));
+        CHECK(rplan.mode == GM_NATIVE_DT_DECOMPOSED);
+        CHECK(!rplan.uses_partial_variant);
+        CHECK(!rplan.partial_tg_en);
+        CHECK(rplan.decomp.count == 4u);
+
+        CHECK(gm::native::gm_native_runner_plan_dispatch_threads(t_rag, nom, true, true, true, &rplan));
+        CHECK(rplan.mode == GM_NATIVE_DT_PARTIAL_VARIANT);
+        CHECK(rplan.uses_partial_variant);
+        CHECK(!rplan.partial_tg_en);
+        CHECK(rplan.decomp.count == 1u);
+        CHECK(rplan.decomp.regions[0].local[0] == 256u &&
+              rplan.decomp.regions[0].local[1] == 1u &&
+              rplan.decomp.regions[0].local[2] == 1u);
+        const uint64_t total = 500ull * 19ull * 3ull;
+        const uint64_t groups = (total + 255ull) / 256ull;
+        CHECK(groups == 112ull);
+        CHECK(rplan.decomp.regions[0].groups[0] == groups);
+        CHECK(rplan.decomp.regions[0].groups[1] == 1u);
+        CHECK(rplan.decomp.regions[0].groups[2] == 1u);
+        CHECK(groups * 256ull >= total);
+
+        /* Partition-observing partial variants keep the nominal ceil grid. */
+        CHECK(gm::native::gm_native_runner_plan_dispatch_threads(t_rag, nom, false, true, true, &rplan));
+        CHECK(rplan.mode == GM_NATIVE_DT_PARTIAL_VARIANT);
+        CHECK(rplan.decomp.regions[0].local[0] == 16u &&
+              rplan.decomp.regions[0].local[1] == 8u &&
+              rplan.decomp.regions[0].local[2] == 1u);
+        CHECK(rplan.decomp.regions[0].groups[0] == 32u &&
+              rplan.decomp.regions[0].groups[1] == 3u &&
+              rplan.decomp.regions[0].groups[2] == 3u);
+    }
+
+    /* Non-multiple origins must fail closed rather than mis-addressing global IDs. */
+    {
+        gm_native_grid_region_t bad = {};
+        bad.origin[0] = 64u;
+        bad.origin[1] = 4u;
+        bad.origin[2] = 0u;
+        bad.groups[0] = bad.groups[1] = bad.groups[2] = 1u;
+        bad.local[0] = 8u;
+        bad.local[1] = 4u;
+        bad.local[2] = 1u;
+        const uint32_t nom[3] = {16u, 8u, 1u};
+        gm::native::NativeRegionDispatch rd;
+        CHECK(!gm::native::gm_native_plan_region_dispatch(bad, nom, rd));
     }
 
     /* Hardware PARTIAL_TG_EN is strictly rejected in both direct and indirect emitters. */
