@@ -388,14 +388,17 @@ enum class NativeRtBvh8Pass : uint8_t {
     LbvhGenerateIr    = 10u,/* Class B: Mesa LBVH IR box generation */
     Ploc              = 11u,/* Class B: Mesa PLOC internal node builder */
     Hploc             = 12u,/* Class B: Mesa HPLOC internal node builder */
-    Encode            = 13u,/* Class B: Mesa GFX12 BVH8 encode (encode_gfx12) */
-    EncodeCompact     = 14u,/* Class B: Mesa GFX12 BVH8 triangle batch compress pass 1 */
-    EncodeCompactRetry= 15u,/* Class B: Mesa GFX12 BVH8 triangle batch compress pass 2 */
-    HeaderInit        = 16u,/* Class B: Mesa GFX12 BVH8 accel_struct header init */
-    Update            = 17u,/* Class B: Mesa GFX12 BVH8 refit/update (update_gfx12) */
-    Copy              = 18u,/* Class B: Mesa GFX12 BVH8 copy / compaction */
-    CopyAddrs         = 19u,/* Class B: Mesa GFX12 BVH8 deserialize address fixup */
-    Count             = 20u,
+    Encode            = 13u,/* Class B: Mesa GFX12 triangle batch encode (encode_gfx12) */
+    EncodeGeneric     = 14u,/* Class B: Mesa GFX12 non-batch encode (encode_gfx12) */
+    EncodeOffsets     = 15u,/* Class B: Mesa GFX12 encode with leaf-offset table */
+    EncodePair        = 16u,/* Class B: Mesa GFX12 pair-compress triangle encode */
+    EncodeCompact     = 17u,/* Class B: Mesa GFX12 triangle batch compress pass 1 */
+    EncodeCompactRetry= 18u,/* Class B: Mesa GFX12 triangle batch compress pass 2 */
+    HeaderInit        = 19u,/* Class B: Mesa GFX12 accel_struct header init */
+    Update            = 20u,/* Class B: Mesa GFX12 refit/update (update_gfx12) */
+    Copy              = 21u,/* Class B: Mesa GFX12 copy / compaction */
+    CopyAddrs         = 22u,/* Class B: Mesa GFX12 deserialize address fixup */
+    Count             = 23u,
 };
 
 const char *native_rt_bvh8_pass_entry_name(NativeRtBvh8Pass pass);

@@ -16,6 +16,7 @@
 #include "gm_mesa_gfx_bridge.h"
 #include "gm_mtlb_parser.h"
 #include "gm_native_mtl_heap_sync_state.h"
+#include "gm_native_inline_sampler.h"
 #include "gm_nir_meta_gfx.h"
 
 #include <algorithm>
@@ -77,6 +78,30 @@ static_assert(GM_VTX_FMT_INT4 == 26u,              "GM_VTX_FMT_INT4");
 static_assert(GM_VTX_FMT_UINT1010102_NORM == 27u,  "GM_VTX_FMT_UINT1010102_NORM");
 static_assert(GM_VTX_FMT_INT1010102_NORM == 28u,   "GM_VTX_FMT_INT1010102_NORM");
 static_assert(GM_VTX_FMT_BGRA8_NORM == 29u,        "GM_VTX_FMT_BGRA8_NORM");
+static_assert(GM_VTX_FMT_UCHAR2 == 30u);
+static_assert(GM_VTX_FMT_UCHAR3 == 31u);
+static_assert(GM_VTX_FMT_CHAR2 == 32u);
+static_assert(GM_VTX_FMT_CHAR3 == 33u);
+static_assert(GM_VTX_FMT_UCHAR2_NORM == 34u);
+static_assert(GM_VTX_FMT_UCHAR3_NORM == 35u);
+static_assert(GM_VTX_FMT_CHAR2_NORM == 36u);
+static_assert(GM_VTX_FMT_CHAR3_NORM == 37u);
+static_assert(GM_VTX_FMT_USHORT3 == 38u);
+static_assert(GM_VTX_FMT_SHORT3 == 39u);
+static_assert(GM_VTX_FMT_USHORT3_NORM == 40u);
+static_assert(GM_VTX_FMT_SHORT3_NORM == 41u);
+static_assert(GM_VTX_FMT_HALF3 == 42u);
+static_assert(GM_VTX_FMT_UCHAR == 43u);
+static_assert(GM_VTX_FMT_CHAR == 44u);
+static_assert(GM_VTX_FMT_UCHAR_NORM == 45u);
+static_assert(GM_VTX_FMT_CHAR_NORM == 46u);
+static_assert(GM_VTX_FMT_USHORT == 47u);
+static_assert(GM_VTX_FMT_SHORT == 48u);
+static_assert(GM_VTX_FMT_USHORT_NORM == 49u);
+static_assert(GM_VTX_FMT_SHORT_NORM == 50u);
+static_assert(GM_VTX_FMT_HALF == 51u);
+static_assert(GM_VTX_FMT_FLOATRG11B10 == 52u);
+static_assert(GM_VTX_FMT_FLOATRGB9E5 == 53u);
 
 static GmVertexFormat map_mtl_vertex_format(MTLVertexFormat fmt) {
     return static_cast<GmVertexFormat>(
@@ -192,22 +217,6 @@ struct RecordedDraw {
     std::vector<GarnetNativeBuffer *> retainedBuffers;
 };
 
-static gm_native_gfx_raster_state_t default_metal_raster_state() {
-    gm_native_gfx_raster_state_t r = {};
-    r.front_face = GM_NATIVE_WINDING_CCW;
-    r.cull_mode = GM_NATIVE_CULL_NONE;
-    r.fill_mode = GM_NATIVE_FILL_SOLID;
-    r.depth_clip_mode = GM_NATIVE_DEPTH_CLIP;
-    r.provoking_vertex = GM_NATIVE_PROVOKING_FIRST;
-    r.y_flip = true;
-    r.point_size_px = 1.0f;
-    r.point_size_min_px = 1.0f;
-    r.point_size_max_px = 511.0f;
-    r.line_width_px = 1.0f;
-    r.line_diamond_exit = true;
-    return r;
-}
-
 static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     gm_native_gfx_depth_stencil_state_t ds = {};
     ds.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
@@ -216,6 +225,26 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     ds.back_stencil = ds.front_stencil;
     ds.early_z_enable = true;
     return ds;
+}
+
+using InlineSamplers = std::vector<std::array<uint32_t, 4>>;
+static constexpr size_t kInlineSamplerOffset = kStSampBase +
+    (gm::air::kGmInlineSamplerSlotBase - gm::air::kGmSamplerSlotBase) * 16;
+static_assert(kInlineSamplerOffset + 16 * 16 <= kStVtxStrideBase);
+
+static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
+                                    const gm::air::GmAirReflectionMeta &meta,
+                                    InlineSamplers &out, std::string &err) {
+    for (const auto &sampler : meta.inline_samplers) {
+        gm::native::NativeSamplerDesc desc;
+        if (sampler.desc_set != 0 || sampler.desc_slot != gm::air::kGmInlineSamplerSlotBase + out.size() ||
+            out.size() >= 16 || !gm::native::decode_inline_sampler(sampler, desc)) {
+            err = "invalid AIR inline sampler or slot";
+            return false;
+        }
+        if (!ctx.build_sampler_descriptor(desc, out.emplace_back().data(), err)) return false;
+    }
+    return true;
 }
 
 static void populate_stage_table(uint8_t *cpu,
@@ -432,6 +461,8 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     gm_native_gfx_pso_pm4_chunk_t _bakedPsoPm4;
     gm_native_gfx_blend_state_t _blends[gm::native::mtl::kGfx12MaxColorTargets];
     BOOL _hasFragment;
+    InlineSamplers _vsInlineSamplers;
+    InlineSamplers _fsInlineSamplers;
     BOOL _vsUsesStageTable;
     BOOL _fsUsesStageTable;
     uint8_t _vsInlineCount;
@@ -446,6 +477,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     BOOL _alphaToOne;
     BOOL _fsUsesDiscard;
     BOOL _fsWritesDepth;
+    BOOL _fsWritesStencil;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -565,9 +597,23 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
         }
     }
 
+    if (!compile_inline_samplers(core->surfaceCtx, vsNirOut.meta, _vsInlineSamplers, err) ||
+        !compile_inline_samplers(core->surfaceCtx, fsNirOut.meta, _fsInlineSamplers, err)) {
+        ralloc_free(vsNir);
+        if (fsNir) ralloc_free(fsNir);
+        if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));
+        return nil;
+    }
+
     GmGfxCompileOptions copts;
     copts.family = radInfo->family;
     copts.raster_sample_count = in.sample_count;
+    if (fsNir && in.sample_count > 1u) {
+        nir_shader_gather_info(fsNir, nir_shader_get_entrypoint(fsNir));
+        copts.sample_shading = fsNir->info.fs.uses_sample_shading ||
+            BITSET_TEST(fsNir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID) ||
+            BITSET_TEST(fsNir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS);
+    }
     copts.alpha_to_coverage = in.alpha_to_coverage;
     copts.alpha_to_one = in.alpha_to_one;
     copts.flip_y_in_vs = false; /* Viewport handles Metal Y-flip */
@@ -735,6 +781,11 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     _gfxPso.spi_ps_input_ena = compiled.io_link.spi_ps_input_ena;
     _gfxPso.spi_ps_input_addr = compiled.io_link.spi_ps_input_addr;
     _gfxPso.spi_ps_in_control = compiled.io_link.spi_ps_in_control;
+    _gfxPso.pa_cl_vs_out_cntl = compiled.io_link.pa_cl_vs_out_cntl;
+    _gfxPso.sample_shading = copts.sample_shading;
+    _gfxPso.raster_samples = in.sample_count;
+    _gfxPso.fs_uses_point_coord = compiled.io_link.fs_uses_point_coord;
+    _gfxPso.vs_writes_point_size = compiled.io_link.vs_writes_point_size;
     _gfxPso.num_ps_inputs = std::min<uint32_t>(compiled.io_link.num_ps_inputs, 32u);
     for (uint32_t i = 0u; i < _gfxPso.num_ps_inputs; ++i) {
         _gfxPso.spi_ps_input_cntl[i] = compiled.io_link.ps_input_map[i];
@@ -768,6 +819,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     _alphaToOne = in.alpha_to_one ? YES : NO;
     _fsUsesDiscard = compiled.io_link.fs_uses_discard ? YES : NO;
     _fsWritesDepth = compiled.io_link.fs_writes_depth ? YES : NO;
+    _fsWritesStencil = compiled.io_link.fs_writes_stencil ? YES : NO;
 
     _core = std::move(core);
     _device = device;
@@ -785,6 +837,13 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     return (index < gm::native::mtl::kGfx12MaxColorTargets) ? _blends[index] : kDefault;
 }
 - (BOOL)gmHasFragmentStage { return _hasFragment; }
+- (void)gmWriteInlineSamplers:(void *)table fragment:(BOOL)fragment {
+    const auto &samplers = fragment ? _fsInlineSamplers : _vsInlineSamplers;
+    if (!samplers.empty())
+        std::memcpy(static_cast<uint8_t *>(table) + kInlineSamplerOffset,
+                    samplers.data(), samplers.size() * sizeof(samplers.front()));
+}
+
 - (BOOL)gmVsUsesStageTable { return _vsUsesStageTable; }
 - (BOOL)gmFsUsesStageTable { return _fsUsesStageTable; }
 - (uint8_t)gmVsInlineCount { return _vsInlineCount; }
@@ -799,6 +858,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
 - (BOOL)gmAlphaToOne { return _alphaToOne; }
 - (BOOL)gmFsUsesDiscard { return _fsUsesDiscard; }
 - (BOOL)gmFsWritesDepth { return _fsWritesDepth; }
+- (BOOL)gmFsWritesStencil { return _fsWritesStencil; }
 
 @end
 
@@ -948,26 +1008,29 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
         check.depth_h = static_cast<uint32_t>(dt.height);
         check.depth_samples = static_cast<uint32_t>(dt.sampleCount);
     }
-    if (rpd.stencilAttachment) {
+    if (rpd.stencilAttachment.texture) {
         _clearStencil = rpd.stencilAttachment.clearStencil;
         _stencilLoad = rpd.stencilAttachment.loadAction;
         _stencilStore = rpd.stencilAttachment.storeAction;
-        if (rpd.stencilAttachment.texture) {
-            if (![rpd.stencilAttachment.texture isKindOfClass:[GarnetNativeTexture class]]) {
-                if (error) {
-                    *error = gm::native::mtl::make_native_objc_error(
-                        5, @"stencilAttachment texture must be a GarnetNativeTexture");
-                }
-                return nil;
+        if (![rpd.stencilAttachment.texture isKindOfClass:[GarnetNativeTexture class]]) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, @"stencilAttachment texture must be a GarnetNativeTexture");
             }
-            GarnetNativeTexture *stTex = static_cast<GarnetNativeTexture *>(rpd.stencilAttachment.texture);
-            _stencilTex = stTex;
-            if (!check.has_depth) {
-                check.has_depth = true;
-                check.depth_w = static_cast<uint32_t>(stTex.width);
-                check.depth_h = static_cast<uint32_t>(stTex.height);
-                check.depth_samples = static_cast<uint32_t>(stTex.sampleCount);
-            }
+            return nil;
+        }
+        GarnetNativeTexture *stTex = static_cast<GarnetNativeTexture *>(rpd.stencilAttachment.texture);
+        if (_depthTex && _depthTex != stTex) {
+            if (error) *error = gm::native::mtl::make_native_objc_error(
+                5, @"separate depth and stencil targets are unsupported");
+            return nil;
+        }
+        _stencilTex = stTex;
+        if (!check.has_depth) {
+            check.has_depth = true;
+            check.depth_w = static_cast<uint32_t>(stTex.width);
+            check.depth_h = static_cast<uint32_t>(stTex.height);
+            check.depth_samples = static_cast<uint32_t>(stTex.sampleCount);
         }
     }
 
@@ -987,7 +1050,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     _device = device;
     _viewport = {0.0f, 0.0f, static_cast<float>(_targetW), static_cast<float>(_targetH), 0.0f, 1.0f, true};
     _scissor = {0u, 0u, _targetW, _targetH};
-    _raster = default_metal_raster_state();
+    _raster = gm_native_gfx_default_metal_raster_state();
     _depthStencil = default_depth_stencil_state();
     _hasBlendConst = false;
     _ended = NO;
@@ -1099,6 +1162,13 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     _hasBlendConst = true;
 }
 
+- (BOOL)gmValidStageBufferIndex:(NSUInteger)index {
+    if (index < gm::native::mtl::kMaxBufferBindings) return YES;
+    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+        5, @"render buffer binding index out of range")];
+    return NO;
+}
+
 - (void)gmSetStageBuffer:(StageBindSlot *)table
                   buffer:(nullable id)buffer
                   offset:(NSUInteger)offset
@@ -1112,6 +1182,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     GarnetNativeBuffer *gbuf = static_cast<GarnetNativeBuffer *>(buffer);
     uint64_t effVA = 0ull;
     std::string err;
+    if (![self gmValidStageBufferIndex:index]) return;
     const auto st = gm::native::mtl::validate_buffer_binding(
         static_cast<uint32_t>(index), gbuf == nil,
         gbuf ? [gbuf gmBaseGpuVA] : 0ull,
@@ -1135,6 +1206,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                   index:(NSUInteger)index {
     if (_ended) return;
     std::string err;
+    if (![self gmValidStageBufferIndex:index]) return;
     const auto st = gm::native::mtl::validate_set_bytes(
         static_cast<uint32_t>(index), bytes != nullptr, static_cast<uint64_t>(length), err);
     if (st != gm::native::mtl::MtlStatus::Ok) {
@@ -1160,7 +1232,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     [self gmSetStageBuffer:_vsBuffers buffer:buffer offset:offset index:index];
 }
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (index < gm::native::mtl::kMaxBufferBindings && _vsBuffers[index].buffer) {
+    if (!_ended && [self gmValidStageBufferIndex:index] && _vsBuffers[index].buffer) {
         [self setVertexBuffer:_vsBuffers[index].buffer offset:offset atIndex:index];
     }
 }
@@ -1200,7 +1272,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     [self gmSetStageBuffer:_fsBuffers buffer:buffer offset:offset index:index];
 }
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (index < gm::native::mtl::kMaxBufferBindings && _fsBuffers[index].buffer) {
+    if (!_ended && [self gmValidStageBufferIndex:index] && _fsBuffers[index].buffer) {
         [self setFragmentBuffer:_fsBuffers[index].buffer offset:offset atIndex:index];
     }
 }
@@ -1243,10 +1315,17 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     d.scissor = _scissor;
     d.hasScissor = true;
     d.raster = _raster;
+    if (_pipeline) {
+        const auto &ps = [_pipeline gmGfxPipelineState];
+        d.raster.linked_vs_out_cntl = ps.pa_cl_vs_out_cntl;
+        d.raster.point_sprite_enable = ps.fs_uses_point_coord;
+        d.raster.vs_writes_point_size = ps.vs_writes_point_size;
+    }
     d.hasRaster = true;
     d.depthStencil = _depthStencil;
     d.depthStencil.ps_uses_discard = [_pipeline gmFsUsesDiscard] ? true : false;
     d.depthStencil.ps_exports_depth = [_pipeline gmFsWritesDepth] ? true : false;
+    d.depthStencil.ps_exports_stencil = [_pipeline gmFsWritesStencil] ? true : false;
     d.depthStencil.alpha_to_coverage = [_pipeline gmAlphaToCoverage] ? true : false;
     d.depthStencil.alpha_to_one = [_pipeline gmAlphaToOne] ? true : false;
     d.hasDepthStencil = true;
@@ -1495,7 +1574,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
         GarnetNativeTexture *effDepthTex = depthTex ? depthTex : stencilTex;
         const bool needGpuDepthClear = (depthTex != nil && depthLoad == MTLLoadActionClear);
         const bool needGpuStencilClear =
-            (stencilLoad == MTLLoadActionClear && effDepthTex != nil &&
+            (stencilTex != nil && stencilLoad == MTLLoadActionClear &&
              (effDepthTex.pixelFormat == MTLPixelFormatStencil8 ||
               effDepthTex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
               effDepthTex.pixelFormat == MTLPixelFormatDepth24Unorm_Stencil8));
@@ -1676,7 +1755,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             cspec.screen_scissor = {0u, 0u, targetW, targetH};
             cspec.initial_viewport = {0.0f, 0.0f, static_cast<float>(targetW), static_cast<float>(targetH), 0.0f, 1.0f, true};
             cspec.initial_scissor = {0u, 0u, targetW, targetH};
-            cspec.initial_raster = default_metal_raster_state();
+            cspec.initial_raster = gm_native_gfx_default_metal_raster_state();
             cspec.initial_depth_stencil = default_depth_stencil_state();
             cspec.initial_depth_stencil.depth_test_enable = needGpuDepthClear;
             cspec.initial_depth_stencil.depth_write_enable = needGpuDepthClear;
@@ -1750,7 +1829,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             sspec.screen_scissor = {0u, 0u, targetW, targetH};
             sspec.initial_viewport = {0.0f, 0.0f, static_cast<float>(targetW), static_cast<float>(targetH), 0.0f, 1.0f, true};
             sspec.initial_scissor = {0u, 0u, targetW, targetH};
-            sspec.initial_raster = default_metal_raster_state();
+            sspec.initial_raster = gm_native_gfx_default_metal_raster_state();
             sspec.initial_depth_stencil = default_depth_stencil_state();
             sspec.initial_depth_stencil.depth_test_enable = false;
             sspec.initial_depth_stencil.depth_write_enable = false;
@@ -1799,7 +1878,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             spec.screen_scissor = {0u, 0u, targetW, targetH};
             spec.initial_viewport = {0.0f, 0.0f, static_cast<float>(targetW), static_cast<float>(targetH), 0.0f, 1.0f, true};
             spec.initial_scissor = {0u, 0u, targetW, targetH};
-            spec.initial_raster = default_metal_raster_state();
+            spec.initial_raster = gm_native_gfx_default_metal_raster_state();
             spec.initial_depth_stencil = default_depth_stencil_state();
             spec.emit_preamble = true;
             spec.emit_host_end_barrier = true;
@@ -1872,6 +1951,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                     }
                     populate_stage_table(static_cast<uint8_t *>(stBo.cpu), zeroPageVA,
                                          rd.vsBufVAs, rd.vsBufLens, rd.vsTextures, rd.vsSamplers);
+                    [rd.pipeline gmWriteInlineSamplers:stBo.cpu fragment:NO];
                     vsStVA = stBo.gpu_va;
                     tempStageTables.push_back(stBo);
                 }
@@ -1907,6 +1987,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                         }
                         populate_stage_table(static_cast<uint8_t *>(stBo.cpu), zeroPageVA,
                                              rd.fsBufVAs, rd.fsBufLens, rd.fsTextures, rd.fsSamplers);
+                        [rd.pipeline gmWriteInlineSamplers:stBo.cpu fragment:YES];
                         fsStVA = stBo.gpu_va;
                         tempStageTables.push_back(stBo);
                     }
@@ -1968,7 +2049,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                 rspec.screen_scissor = {0u, 0u, targetW, targetH};
                 rspec.initial_viewport = {0.0f, 0.0f, static_cast<float>(targetW), static_cast<float>(targetH), 0.0f, 1.0f, true};
                 rspec.initial_scissor = {0u, 0u, targetW, targetH};
-                rspec.initial_raster = default_metal_raster_state();
+                rspec.initial_raster = gm_native_gfx_default_metal_raster_state();
                 rspec.initial_depth_stencil = default_depth_stencil_state();
                 rspec.initial_pipeline = meta_to_gfx_pso(*resMeta);
                 rspec.emit_preamble = true;

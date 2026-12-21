@@ -179,17 +179,17 @@ Pm4ScanStats scan_compute_pm4(const std::vector<uint32_t> &dw) {
             const uint32_t init = dw[i + 4u];
             if ((init & GM_NATIVE_DISP_PARTIAL_TG_EN) != 0u)
                 ++st.partial_tg_violations;
-            if (init == GM_NATIVE_DISP_INITIATOR_W64)
+            if ((init & GM_NATIVE_DISP_CS_W32_EN) == 0u)
                 ++st.direct_w64;
-            else if (init == GM_NATIVE_DISP_INITIATOR_W32)
+            else if ((init & GM_NATIVE_DISP_CS_W32_EN) != 0u)
                 ++st.direct_w32;
         } else if (op == GM_NATIVE_PM4_OP_DISPATCH_INDIRECT && count == 3u) {
             const uint32_t init = dw[i + 3u];
             if ((init & GM_NATIVE_DISP_PARTIAL_TG_EN) != 0u)
                 ++st.partial_tg_violations;
-            if (init == GM_NATIVE_DISP_INITIATOR_W64)
+            if ((init & GM_NATIVE_DISP_CS_W32_EN) == 0u)
                 ++st.indirect_w64;
-            else if (init == GM_NATIVE_DISP_INITIATOR_W32)
+            else if ((init & GM_NATIVE_DISP_CS_W32_EN) != 0u)
                 ++st.indirect_w32;
         } else if (op == GM_NATIVE_PM4_OP_EVENT_WRITE && count == 1u) {
             if (dw[i + 1u] == GM_NATIVE_EVENT_WORD_CS_PARTIAL_FLUSH)
@@ -642,7 +642,7 @@ void test_gmnirb1_wave64_enforcement() {
 
         gm::native::NativeRtBvh8PassShader shaders[static_cast<size_t>(gm::native::NativeRtBvh8Pass::Count)];
         build_test_shader_table(shaders);
-        shaders[static_cast<size_t>(gm::native::NativeRtBvh8Pass::Encode)].wave_size = 32u;
+        shaders[static_cast<size_t>(gm::native::NativeRtBvh8Pass::EncodeGeneric)].wave_size = 32u;
 
         const gm_native_gpu_profile_t prof = profile_from_emu_sku(RDNA4_SKU_NAVI48_32G_FULL_BAR);
         gm::native::NativeRtBvh8Pm4Result pm4{};

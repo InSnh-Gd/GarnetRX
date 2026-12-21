@@ -324,6 +324,173 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     return caps;
 }
 
+- (BOOL)supportsRaytracing {
+    return [self gmCapabilityMatrix].rt_ready ? YES : NO;
+}
+
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    MTLAccelerationStructureSizes zero = {0, 0, 0};
+    if (!descriptor) {
+        return zero;
+    }
+
+    gm::native::NativeRtBvh8BuildRequest req;
+    req.mode = gm::native::NativeRtBuildMode::Build;
+    req.require_va_validation = false;
+
+    const NSUInteger usage = (NSUInteger)descriptor.usage;
+    if (usage & MTLAccelerationStructureUsageRefit) {
+        req.usage_flags |= gm::native::NATIVE_RT_USAGE_ALLOW_REFIT;
+    }
+    if (usage & MTLAccelerationStructureUsagePreferFastBuild) {
+        req.usage_flags |= gm::native::NATIVE_RT_USAGE_PREFER_FAST_BUILD;
+    }
+    /* ExtendedLimits / PreferFastTrace (PreferFastIntersection on newer SDKs) /
+     * MinimizeMemory use stable Metal ABI bit positions; match them numerically
+     * so this file builds against SDKs that predate the named constants. */
+    if (usage & (1u << 2)) {
+        req.usage_flags |= gm::native::NATIVE_RT_USAGE_EXTENDED_LIMITS;
+    }
+    if (usage & (1u << 4)) {
+        req.usage_flags |= gm::native::NATIVE_RT_USAGE_PREFER_FAST_TRACE;
+    }
+    if (usage & (1u << 5)) {
+        req.usage_flags |= gm::native::NATIVE_RT_USAGE_MINIMIZE_MEMORY;
+    }
+
+    if ([descriptor isKindOfClass:MTLPrimitiveAccelerationStructureDescriptor.class]) {
+        MTLPrimitiveAccelerationStructureDescriptor *primitive =
+            (MTLPrimitiveAccelerationStructureDescriptor *)descriptor;
+        NSArray<MTLAccelerationStructureGeometryDescriptor *> *geometries =
+            primitive.geometryDescriptors;
+        if (geometries.count == 0) {
+            return zero;
+        }
+
+        req.level = gm::native::NativeRtAsLevel::Blas;
+        req.geometries.reserve(geometries.count);
+        for (MTLAccelerationStructureGeometryDescriptor *geometry in geometries) {
+            if (!geometry) {
+                return zero;
+            }
+
+            gm::native::NativeRtGeometryDesc geom;
+            geom.opaque = geometry.opaque ? true : false;
+
+            if ([geometry isKindOfClass:MTLAccelerationStructureTriangleGeometryDescriptor.class]) {
+                MTLAccelerationStructureTriangleGeometryDescriptor *tri =
+                    (MTLAccelerationStructureTriangleGeometryDescriptor *)geometry;
+                if (tri.triangleCount == 0 || tri.triangleCount > UINT32_MAX) {
+                    return zero;
+                }
+                const NSUInteger stride = tri.vertexStride ? tri.vertexStride : 12u;
+                if (stride > UINT32_MAX) {
+                    return zero;
+                }
+                geom.kind = gm::native::NativeRtGeometryKind::Triangles;
+                geom.primitive_count = (uint32_t)tri.triangleCount;
+                geom.vertex_stride = (uint32_t)stride;
+                if (tri.indexBuffer) {
+                    if (tri.indexType == MTLIndexTypeUInt16) {
+                        geom.index_bytes = 2u;
+                    } else if (tri.indexType == MTLIndexTypeUInt32) {
+                        geom.index_bytes = 4u;
+                    } else {
+                        return zero;
+                    }
+                } else {
+                    geom.index_bytes = 0u;
+                }
+            } else if ([geometry isKindOfClass:MTLAccelerationStructureBoundingBoxGeometryDescriptor.class]) {
+                MTLAccelerationStructureBoundingBoxGeometryDescriptor *box =
+                    (MTLAccelerationStructureBoundingBoxGeometryDescriptor *)geometry;
+                if (box.boundingBoxCount == 0 || box.boundingBoxCount > UINT32_MAX) {
+                    return zero;
+                }
+                const NSUInteger stride = box.boundingBoxStride ? box.boundingBoxStride : 24u;
+                if (stride > UINT32_MAX) {
+                    return zero;
+                }
+                geom.kind = gm::native::NativeRtGeometryKind::Aabbs;
+                geom.primitive_count = (uint32_t)box.boundingBoxCount;
+                geom.vertex_stride = (uint32_t)stride;
+                geom.index_bytes = 0u;
+            } else {
+                return zero;
+            }
+
+            req.geometries.push_back(geom);
+        }
+    } else if ([descriptor isKindOfClass:MTLInstanceAccelerationStructureDescriptor.class]) {
+        MTLInstanceAccelerationStructureDescriptor *instances =
+            (MTLInstanceAccelerationStructureDescriptor *)descriptor;
+        if (instances.instanceCount == 0 || instances.instanceCount > UINT32_MAX) {
+            return zero;
+        }
+        const NSUInteger stride = instances.instanceDescriptorStride;
+        if (stride > UINT32_MAX) {
+            return zero;
+        }
+
+        req.level = gm::native::NativeRtAsLevel::Tlas;
+        req.instances.instance_count = (uint32_t)instances.instanceCount;
+        if (instances.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeDefault) {
+            req.instances.format = gm::native::NativeRtInstanceDescFormat::Default;
+            req.instances.stride_bytes = stride ? (uint32_t)stride : 64u;
+        } else if (instances.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeUserID) {
+            req.instances.format = gm::native::NativeRtInstanceDescFormat::UserId;
+            req.instances.stride_bytes = stride ? (uint32_t)stride : 68u;
+        } else {
+            return zero;
+        }
+        req.instances.matrix_layout = gm::native::NativeRtMatrixLayout::ColumnMajor;
+    } else {
+        return zero;
+    }
+
+    gm::native::NativeRtBvh8MemoryPlan plan;
+    if (gm::native::native_rt_bvh8_plan_memory(req, plan) != gm::native::NativeRtBvh8Status::Ok) {
+        return zero;
+    }
+
+    MTLAccelerationStructureSizes sizes = {0, 0, 0};
+    sizes.accelerationStructureSize = (NSUInteger)plan.result_bytes;
+    sizes.buildScratchBufferSize = (NSUInteger)plan.build_scratch_bytes;
+    sizes.refitScratchBufferSize =
+        (req.usage_flags & gm::native::NATIVE_RT_USAGE_ALLOW_REFIT)
+            ? (NSUInteger)plan.update_scratch_bytes
+            : 0u;
+    return sizes;
+}
+
+- (NSUInteger)sparseTileSizeInBytes {
+    return gm::native::kSparsePageSize64KiB;
+}
+
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)pageSize {
+    switch (pageSize) {
+        case MTLSparsePageSize16: return gm::native::kSparsePageSize16KiB;
+        case MTLSparsePageSize64: return gm::native::kSparsePageSize64KiB;
+        default: return 0;
+    }
+}
+
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
+                             pixelFormat:(MTLPixelFormat)pixelFormat
+                             sampleCount:(NSUInteger)sampleCount {
+    return gm_sparse_tile_size(textureType, pixelFormat, sampleCount,
+                               static_cast<NSInteger>(gm::native::SparsePageSize::Size64KiB));
+}
+
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
+                             pixelFormat:(MTLPixelFormat)pixelFormat
+                             sampleCount:(NSUInteger)sampleCount
+                          sparsePageSize:(MTLSparsePageSize)pageSize {
+    if (![self sparseTileSizeInBytesForSparsePageSize:pageSize])
+        return MTLSizeMake(0, 0, 0);
+    return gm_sparse_tile_size(textureType, pixelFormat, sampleCount, pageSize);
+}
+
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     const gm::native::mtl::NativeCapabilityMatrix caps = [self gmCapabilityMatrix];
     const char *env = std::getenv("GARNET_NATIVE_CAP_OVERRIDE");
@@ -643,6 +810,12 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         }
         return nil;
     }
+    // MetalFX can supply the absolute metallib path as a scheme-less URL.
+    if (!url.scheme && !url.baseURL && !url.query && !url.fragment &&
+        [url.relativeString hasPrefix:@"/"] && ![url.relativeString hasPrefix:@"//"] &&
+        url.path.isAbsolutePath) {
+        url = [NSURL fileURLWithPath:url.path isDirectory:NO];
+    }
     NSError *ioErr = nil;
     NSData *nsData = [NSData dataWithContentsOfURL:url options:0 error:&ioErr];
     if (!nsData || nsData.length == 0) {
@@ -668,6 +841,33 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         return nil;
     }
     return [self newLibraryWithURL:[NSURL fileURLWithPath:filepath] error:error];
+}
+
+- (nullable id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                               error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    id<MTLFunction> fn = descriptor.computeFunction;
+    if (![fn isKindOfClass:[GarnetNativeFunction class]] ||
+        (id)fn.device != self || fn.functionType != MTLFunctionTypeKernel) {
+        if (error) *error = make_native_error(GMNativeMetalErrorInvalidArgument,
+                                               @"expected a compute function on this device");
+        return nil;
+    }
+    // The function-only compiler cannot honor linked or indirect pipelines.
+    MTLLinkedFunctions *linked = descriptor.linkedFunctions;
+    // Metal lazily creates an empty stage input descriptor even for compute-only kernels.
+    MTLStageInputOutputDescriptor *stage = descriptor.stageInputDescriptor;
+    for (NSUInteger i = 0; stage && i < 31; ++i) {
+        if (stage.attributes[i].format != MTLAttributeFormatInvalid)
+            return [self unsupportedSelector:_cmd error:error];
+    }
+    if (descriptor.supportIndirectCommandBuffers ||
+        descriptor.preloadedLibraries.count || descriptor.binaryArchives.count ||
+        linked.functions.count || linked.binaryFunctions.count || linked.groups.count ||
+        linked.privateFunctions.count || descriptor.maxTotalThreadsPerThreadgroup) {
+        return [self unsupportedSelector:_cmd error:error];
+    }
+    return [self newComputePipelineStateWithFunction:fn error:error];
 }
 
 - (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
@@ -825,6 +1025,10 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
 - (nullable id)newHeapWithDescriptor:(id)descriptor {
     if (!_core || !_ready) {
         return nil;
+    }
+    if ([descriptor isKindOfClass:MTLHeapDescriptor.class] &&
+        ((MTLHeapDescriptor *)descriptor).type == MTLHeapTypeSparse) {
+        return [[GarnetNativeSparseHeap alloc] initWithCore:_core device:self descriptor:descriptor error:nil];
     }
     return [[GarnetNativeHeap alloc] initWithCore:_core
                                            device:self

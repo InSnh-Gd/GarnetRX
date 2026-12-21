@@ -8,6 +8,8 @@
  */
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_heap.h"
+#import "gm_native_objc_render.h"
+#import "gm_native_objc_shell.h"
 
 #include "gm_native_hybrid_blit.h"
 
@@ -974,12 +976,22 @@ namespace gm::native::mtl {
 
 namespace {
 
+static bool single_level_2d(GarnetNativeTexture *tex) {
+    const auto &td = [tex gmValidatedDesc];
+    const auto &sl = [tex gmSurfaceLayout];
+    return sl.valid && !sl.is_linear && sl.desc.texture_type == TextureType::Tex2D &&
+           sl.desc.mipmap_levels == 1 && sl.desc.sample_count == 1 &&
+           sl.desc.width == td.width && sl.desc.height == td.height;
+}
+
 static gm::native::hybrid::TexSurfaceDesc make_tex_surface_desc(
     GarnetNativeTexture *tex, uint32_t mipLevel, uint32_t slice) {
     const auto &td = [tex gmValidatedDesc];
     const auto &sl = [tex gmSurfaceLayout];
     const bool isLinear = [tex gmIsLinear] && (!sl.valid || sl.is_linear);
     gm::native::hybrid::TexSurfaceDesc s{};
+    s.single_level_2d = single_level_2d(tex);
+    s.tile_swizzle = sl.tile_swizzle;
     s.gpu_va = [tex gmBaseGpuVA];
     s.width = td.width;
     s.height = td.height;
@@ -1043,11 +1055,103 @@ static gm_native_blit_buf_tex_req_t make_buf_tex_req(
     rq.block_dim = td.blk_w ? td.blk_w : 1u;
     rq.tex_is_linear = isLinear;
     rq.tex_has_dcc = sl.valid && sl.gfx12_dcc_enabled;
-    rq.tex_swizzle_mode = sl.valid
-        ? sl.swizzle_mode
-        : (isLinear ? gm::native::kAddr3Linear : GM_NATIVE_SDMA7_SW_64KB_2D);
+    if (single_level_2d(tex)) {
+        rq.tex_swizzle_mode = sl.swizzle_mode;
+        rq.tile_swizzle = sl.tile_swizzle;
+    }
     rq.dst_read_only = false;
     return rq;
+}
+
+// Encode on the original command buffer so external batches keep their ordering and lifetime.
+static NSError *encode_depth_copy(GarnetNativeCommandBuffer *cmd,
+                                  GarnetNativeTexture *src, MTLOrigin from,
+                                  GarnetNativeTexture *dst, MTLOrigin to, MTLSize size,
+                                  GarnetNativeBuffer *buf, NSUInteger offset, NSUInteger pitch) {
+    GarnetDevice *device = cmd.device;
+    const MTLPixelFormat fmt = (src ?: dst).pixelFormat;
+    const bool d16 = fmt == MTLPixelFormatDepth16Unorm;
+    const NSUInteger step = d16 ? 2 : 4;
+    if (!device || !size.width || !size.height || size.depth != 1 ||
+        size.width > UINT16_MAX || size.height > UINT16_MAX || (!d16 && fmt != MTLPixelFormatDepth32Float) ||
+        (src && (!single_level_2d(src) || src.device != device)) ||
+        (dst && (!single_level_2d(dst) || dst.device != device || dst.pixelFormat != fmt)) ||
+        (src && dst && [src gmBaseGpuVA] == [dst gmBaseGpuVA]) ||
+        (buf && (buf.device != device || offset % step || pitch % step ||
+                 pitch < size.width * step || pitch > UINT32_MAX / size.height)))
+        return make_native_objc_error(5, @"unsupported depth blit layout");
+
+    NSString *source = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 depth_vs(uint i [[vertex_id]]) {"
+        " return float4(float((i << 1) & 2) * 2 - 1, float(i & 2) * 2 - 1, 0, 1); }\n"
+        "struct Z { float z [[depth(any)]]; };\n"
+        "fragment Z upload(float4 p [[position]], constant uint4 &a [[buffer(0)]],"
+        " device const %@ *b [[buffer(1)]]) { uint2 q=uint2(p.xy)-a.xy;"
+        " if (any(q >= uint2(a.w & 65535u, a.w >> 16))) return Z{0.0f};"
+        " return Z{float(b[q.y*a.z+q.x]) / %@}; }\n"
+        "fragment Z transfer(float4 p [[position]], constant uint4 &a [[buffer(0)]],"
+        " depth2d<float,access::read> t [[texture(0)]]) { return Z{t.read(uint2(p.xy)+a.xy)}; }\n"
+        "fragment float download(float4 p [[position]], constant uint4 &a [[buffer(0)]],"
+        " device %@ *b [[buffer(1)]], depth2d<float,access::read> t [[texture(0)]]) {"
+        " uint2 q=uint2(p.xy); float z=t.read(q+a.xy); b[q.y*a.z+q.x]=%@; return z; }",
+        d16 ? @"ushort" : @"float", d16 ? @"65535.0f" : @"1.0f",
+        d16 ? @"ushort" : @"float", d16 ? @"ushort(round(z*65535.0f))" : @"z"];
+    NSError *err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&err];
+    if (!lib) return err ?: make_native_objc_error(4, @"depth blit library failed");
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"depth_vs"];
+    pd.fragmentFunction = [lib newFunctionWithName:!src ? @"upload" : !dst ? @"download" : @"transfer"];
+    if (!pd.vertexFunction || !pd.fragmentFunction)
+        return make_native_objc_error(4, @"missing depth blit functions");
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    id state = nil;
+    if (dst) {
+        pd.depthAttachmentPixelFormat = fmt;
+        pass.depthAttachment.texture = (id<MTLTexture>)dst;
+        pass.depthAttachment.loadAction = MTLLoadActionLoad;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+        ds.depthCompareFunction = MTLCompareFunctionAlways;
+        ds.depthWriteEnabled = YES;
+        state = [device newDepthStencilStateWithDescriptor:ds];
+        if (!state) return make_native_objc_error(4, @"depth blit state failed");
+    } else {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+            width:size.width height:size.height mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget;
+        pd.colorAttachments[0].pixelFormat = td.pixelFormat;
+        pass.colorAttachments[0].texture = [device newTextureWithDescriptor:td];
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+        if (!pass.colorAttachments[0].texture) return make_native_objc_error(4, @"depth read target failed");
+    }
+    id pipeline = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!pipeline) return err ?: make_native_objc_error(4, @"depth blit pipeline failed");
+    GarnetNativeRenderCommandEncoder *enc = [[GarnetNativeRenderCommandEncoder alloc]
+        initWithCommandBuffer:cmd device:device descriptor:pass error:&err];
+    if (!enc) return err ?: make_native_objc_error(4, @"depth blit encoder failed");
+    [enc setRenderPipelineState:pipeline];
+    if (state) [enc setDepthStencilState:state];
+    [enc setScissorRect:MTLScissorRect{to.x, to.y, size.width, size.height}];
+    const uint32_t params[] = {uint32_t(src ? from.x - to.x : to.x), uint32_t(src ? from.y - to.y : to.y),
+                               uint32_t(pitch / step), uint32_t(size.width | (size.height << 16))};
+    [enc setFragmentBytes:params length:sizeof(params) atIndex:0];
+    if (buf) [enc setFragmentBuffer:buf offset:offset atIndex:1];
+    if (src) [enc setFragmentTexture:src atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    return nil;
+}
+
+static NSError *submit_tiled_copy(GarnetDeviceCore &core, const hybrid::TiledSdmaPacket &packet) {
+    std::lock_guard<std::mutex> lock(core.runnerMutex);
+    const auto res = core.runner->run_sdma_tiled_sub_window(packet);
+    if (!res.ok)
+        return make_native_objc_error(4, [NSString stringWithFormat:@"SDMA tiled copy failed: %s",
+                                                                    res.error.c_str()]);
+    return nil;
 }
 
 } // namespace
@@ -1082,31 +1186,39 @@ void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
     if (v.is_noop) return;
 
     auto core = [cmdBuf gmCore];
+    const auto &td = [dst gmValidatedDesc];
+    const auto req = make_buf_tex_req(
+        GM_NATIVE_BLIT_BUF_TO_TEX, src, sourceOffset,
+        sourceBytesPerRow, sourceBytesPerImage, dst,
+        static_cast<uint32_t>(destinationSlice),
+        static_cast<uint32_t>(destinationLevel),
+        destinationOrigin, sourceSize);
+    /* Fail-closed SDMA engine count until radeon_info exposes IPBlock::SDMA1 discovery. */
+    const auto plan = gm::native::hybrid::plan_buf_tex_blit_route(
+        req, td.is_depth, td.is_stencil, 1u);
+    if (plan.route == hybrid::BufTexBlitRouteKind::DbFullscreenDepthDrawCopy) {
+        if (NSError *failure = encode_depth_copy(cmdBuf, nil, {}, dst, destinationOrigin, sourceSize, src, sourceOffset, v.buf_row_stride))
+            [cmdBuf gmRecordEncodeError:failure];
+        return;
+    }
     [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-        const auto &td = [dst gmValidatedDesc];
-        const auto req = make_buf_tex_req(
-            GM_NATIVE_BLIT_BUF_TO_TEX, src, sourceOffset,
-            sourceBytesPerRow, sourceBytesPerImage, dst,
-            static_cast<uint32_t>(destinationSlice),
-            static_cast<uint32_t>(destinationLevel),
-            destinationOrigin, sourceSize);
-        /* Fail-closed SDMA engine count until radeon_info exposes IPBlock::SDMA1 discovery. */
-        const auto plan = gm::native::hybrid::plan_buf_tex_blit_route(
-            req, td.is_depth, td.is_stencil, 1u);
         if (plan.route == gm::native::hybrid::BufTexBlitRouteKind::Invalid) {
             return make_native_objc_error(
                 5, [NSString stringWithFormat:@"copyFromBuffer:toTexture: invalid plan (status=%d): %s",
                                               static_cast<int>(plan.status), plan.detail]);
         }
-        if (plan.route != gm::native::hybrid::BufTexBlitRouteKind::SdmaLinearCopy) {
-            /* shortcut: NativeComputeRunner lacks run_sdma_tiled_sub_window and tiled buf_to_tex /
-             * DB fullscreen depth draw-copy dispatch APIs; fail closed with the exact planned route. */
+        if (plan.route == hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow)
+            return submit_tiled_copy(*core, plan.tiled);
+        if (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex && single_level_2d(dst))
+            return submit_image_copy(*core, nil, {}, dst, destinationOrigin, sourceSize,
+                                     plan.buf_tex_plan.buf_start_va, plan.buf_tex_plan.row_stride_bytes);
+        if (plan.route != hybrid::BufTexBlitRouteKind::SdmaLinearCopy) {
             return make_native_objc_error(
                 1, [NSString stringWithFormat:
                     @"UNSUPPORTED: copyFromBuffer:toTexture: planned route=%s (forbids_cp_dma=%d, sdma_pkt_dw=%u, wg=%ux%ux%u): %s",
                     gm::native::hybrid::buf_tex_blit_route_name(plan.route),
                     plan.forbids_cp_dma ? 1 : 0,
-                    plan.sdma_pkt_dwords,
+                    plan.tiled.dwords,
                     plan.buf_tex_plan.dispatch_groups[0],
                     plan.buf_tex_plan.dispatch_groups[1],
                     plan.buf_tex_plan.dispatch_groups[2],
@@ -1177,30 +1289,38 @@ void record_blit_tex_to_buf(GarnetNativeCommandBuffer *cmdBuf,
     if (v.is_noop) return;
 
     auto core = [cmdBuf gmCore];
+    const auto &td = [src gmValidatedDesc];
+    const auto req = make_buf_tex_req(
+        GM_NATIVE_BLIT_TEX_TO_BUF, dst, destinationOffset,
+        destinationBytesPerRow, destinationBytesPerImage, src,
+        static_cast<uint32_t>(sourceSlice),
+        static_cast<uint32_t>(sourceLevel),
+        sourceOrigin, sourceSize);
+    const auto plan = gm::native::hybrid::plan_buf_tex_blit_route(
+        req, td.is_depth, td.is_stencil, 1u);
+    if (plan.route == hybrid::BufTexBlitRouteKind::DbFullscreenDepthDrawCopy) {
+        if (NSError *failure = encode_depth_copy(cmdBuf, src, sourceOrigin, nil, {}, sourceSize, dst, destinationOffset, v.buf_row_stride))
+            [cmdBuf gmRecordEncodeError:failure];
+        return;
+    }
     [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-        const auto &td = [src gmValidatedDesc];
-        const auto req = make_buf_tex_req(
-            GM_NATIVE_BLIT_TEX_TO_BUF, dst, destinationOffset,
-            destinationBytesPerRow, destinationBytesPerImage, src,
-            static_cast<uint32_t>(sourceSlice),
-            static_cast<uint32_t>(sourceLevel),
-            sourceOrigin, sourceSize);
-        const auto plan = gm::native::hybrid::plan_buf_tex_blit_route(
-            req, td.is_depth, td.is_stencil, 1u);
         if (plan.route == gm::native::hybrid::BufTexBlitRouteKind::Invalid) {
             return make_native_objc_error(
                 5, [NSString stringWithFormat:@"copyFromTexture:toBuffer: invalid plan (status=%d): %s",
                                               static_cast<int>(plan.status), plan.detail]);
         }
-        if (plan.route != gm::native::hybrid::BufTexBlitRouteKind::SdmaLinearCopy) {
-            /* shortcut: NativeComputeRunner lacks run_sdma_tiled_sub_window detile and tiled
-             * tex_to_buf / DB depth readback APIs; fail closed with the exact planned route. */
+        if (plan.route == hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow)
+            return submit_tiled_copy(*core, plan.tiled);
+        if (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex && single_level_2d(src))
+            return submit_image_copy(*core, src, sourceOrigin, nil, {}, sourceSize,
+                                     plan.buf_tex_plan.buf_start_va, plan.buf_tex_plan.row_stride_bytes);
+        if (plan.route != hybrid::BufTexBlitRouteKind::SdmaLinearCopy) {
             return make_native_objc_error(
                 1, [NSString stringWithFormat:
                     @"UNSUPPORTED: copyFromTexture:toBuffer: planned route=%s (forbids_cp_dma=%d, sdma_pkt_dw=%u, wg=%ux%ux%u): %s",
                     gm::native::hybrid::buf_tex_blit_route_name(plan.route),
                     plan.forbids_cp_dma ? 1 : 0,
-                    plan.sdma_pkt_dwords,
+                    plan.tiled.dwords,
                     plan.buf_tex_plan.dispatch_groups[0],
                     plan.buf_tex_plan.dispatch_groups[1],
                     plan.buf_tex_plan.dispatch_groups[2],
@@ -1265,33 +1385,43 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
     if (isNoop) return;
 
     auto core = [cmdBuf gmCore];
+    gm::native::hybrid::TexCopyRouteRequest req{};
+    req.src = make_tex_surface_desc(
+        src, static_cast<uint32_t>(sourceLevel), static_cast<uint32_t>(sourceSlice));
+    req.dst = make_tex_surface_desc(
+        dst, static_cast<uint32_t>(destinationLevel), static_cast<uint32_t>(destinationSlice));
+    req.src_origin_x = static_cast<uint32_t>(sourceOrigin.x);
+    req.src_origin_y = static_cast<uint32_t>(sourceOrigin.y);
+    req.src_origin_z = static_cast<uint32_t>(sourceOrigin.z);
+    req.dst_origin_x = static_cast<uint32_t>(destinationOrigin.x);
+    req.dst_origin_y = static_cast<uint32_t>(destinationOrigin.y);
+    req.dst_origin_z = static_cast<uint32_t>(destinationOrigin.z);
+    req.width = static_cast<uint32_t>(sourceSize.width);
+    req.height = static_cast<uint32_t>(sourceSize.height);
+    req.depth = static_cast<uint32_t>(sourceSize.depth);
+    req.slice_count = 1u;
+    req.sdma_active_instance_count = 1u;
+    const auto plan = gm::native::hybrid::plan_tex_copy_route(req);
+    if (plan.route == hybrid::BlitRouteKind::DbFullscreenDepthDrawCopy) {
+        if (NSError *failure = encode_depth_copy(cmdBuf, src, sourceOrigin, dst, destinationOrigin, sourceSize, nil, 0, 0))
+            [cmdBuf gmRecordEncodeError:failure];
+        return;
+    }
     [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-        gm::native::hybrid::TexCopyRouteRequest req{};
-        req.src = make_tex_surface_desc(
-            src, static_cast<uint32_t>(sourceLevel), static_cast<uint32_t>(sourceSlice));
-        req.dst = make_tex_surface_desc(
-            dst, static_cast<uint32_t>(destinationLevel), static_cast<uint32_t>(destinationSlice));
-        req.src_origin_x = static_cast<uint32_t>(sourceOrigin.x);
-        req.src_origin_y = static_cast<uint32_t>(sourceOrigin.y);
-        req.src_origin_z = static_cast<uint32_t>(sourceOrigin.z);
-        req.dst_origin_x = static_cast<uint32_t>(destinationOrigin.x);
-        req.dst_origin_y = static_cast<uint32_t>(destinationOrigin.y);
-        req.dst_origin_z = static_cast<uint32_t>(destinationOrigin.z);
-        req.width = static_cast<uint32_t>(sourceSize.width);
-        req.height = static_cast<uint32_t>(sourceSize.height);
-        req.depth = static_cast<uint32_t>(sourceSize.depth);
-        req.slice_count = 1u;
-        req.sdma_active_instance_count = 1u;
-        const auto plan = gm::native::hybrid::plan_tex_copy_route(req);
         if (plan.route == gm::native::hybrid::BlitRouteKind::Invalid) {
             return make_native_objc_error(
                 5, [NSString stringWithFormat:@"copyFromTexture:toTexture: invalid plan (status=%d)",
                                               static_cast<int>(plan.status)]);
         }
+        if (plan.route == hybrid::BlitRouteKind::SdmaTiledToTiled)
+            return submit_tiled_copy(*core, plan.tiled);
+        if ((plan.route == hybrid::BlitRouteKind::RawViewTiled2DCopy ||
+             plan.route == hybrid::BlitRouteKind::ComputeTexCopy) &&
+            single_level_2d(src) && single_level_2d(dst) && req.src.gpu_va != req.dst.gpu_va &&
+            req.src.bpp == req.dst.bpp)
+            return submit_image_copy(*core, src, sourceOrigin, dst, destinationOrigin, sourceSize, 0, 0);
         if (plan.route != gm::native::hybrid::BlitRouteKind::SdmaLinearCopy &&
             plan.route != gm::native::hybrid::BlitRouteKind::CpDmaLinearCopy) {
-            /* shortcut: NativeComputeRunner lacks raw-view tiled 2D compute, SDMA T2T sub-window,
-             * and DB fullscreen depth draw-copy APIs; fail closed with the exact planned route. */
             return make_native_objc_error(
                 1, [NSString stringWithFormat:
                     @"UNSUPPORTED: copyFromTexture:toTexture: planned route=%s (reason=%u, raw_view_fmt=%u, forbids_cp_dma=%d, wg=%ux%ux%u)",

@@ -18,6 +18,17 @@ namespace gm::native {
 
 namespace {
 
+/* Locks the seven GFX12 BVH8 specialization constants baked by gm_bvh8_nir_baker
+ * (SUBGROUP_SIZE_ID..AS_TYPE_OFFSET_ID) to the host header and planner layouts.
+ * BUILD_FLAGS_ID (id 2) is baked per GMNIRB1 entry from the RADV build flags; the six
+ * fixed values below must match the host header/planner layouts. */
+static_assert(kNativeRtWave64SubgroupSize == 64u, "SUBGROUP_SIZE_ID drift");
+static_assert(offsetof(NativeRtBvh8AccelHeader, aabb) == 8u, "BVH_BOUNDS_OFFSET_ID drift");
+static_assert(offsetof(NativeRtBvh8AccelHeader, root_flags) == 4u, "ROOT_FLAGS_OFFSET_ID drift");
+static_assert(offsetof(NativeRtBvh8AccelHeader, type) == 112u, "AS_TYPE_OFFSET_ID drift");
+static_assert(kNativeRtMortonWorkgroupSize == 512u, "MORTON_SORT_WORKGROUP_SIZE_ID drift");
+static_assert(kNativeRtMortonKvsPerThread == 2u, "MORTON_SORT_KVS_PER_THREAD_ID drift");
+
 bool checked_add_u64(uint64_t a, uint64_t b, uint64_t &out) {
     if (b > std::numeric_limits<uint64_t>::max() - a)
         return false;
@@ -164,6 +175,74 @@ bool validate_curve_spec(const NativeRtCurveSpec &c, uint32_t seg_count) {
     return true;
 }
 
+/* GFX12 COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS: indirect x/y/z carry
+ * invocation counts instead of workgroup counts (matches radv_compute_dispatch
+ * for unaligned indirect BVH8 passes). */
+constexpr uint32_t kGfx12DispUseThreadDimensions = 1u << 5u;
+
+bool emit_dispatch_indirect_ex(gm_native_compute_encoder_t *enc,
+                               const gm_native_compute_dispatch_t *d,
+                               uint64_t indirect_va,
+                               bool use_thread_dimensions,
+                               bool ordered) {
+    if (!enc || !enc->ib || !gm_native_validate_dispatch_common(d, false))
+        return false;
+    if (indirect_va == 0ull || (indirect_va & 3ull) != 0ull ||
+        !gm_native_va_is_canonical_48(indirect_va)) {
+        return false;
+    }
+    if (!gm_native_encoder_flush_state_and_reserve(enc, d, 4u))
+        return false;
+
+    uint32_t initiator =
+        (d->wave_size == 32u) ? GM_NATIVE_DISP_INITIATOR_W32 : GM_NATIVE_DISP_INITIATOR_W64;
+    if (use_thread_dimensions)
+        initiator |= kGfx12DispUseThreadDimensions;
+    /* RADV clears ORDER_MODE for .ordered ray-tracing passes (wave launch in order). */
+    if (ordered)
+        initiator &= ~GM_NATIVE_DISP_ORDER_MODE;
+
+    gm_native_ib_put(enc->ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_DISPATCH_INDIRECT, 2u));
+    gm_native_ib_put(enc->ib, static_cast<uint32_t>(indirect_va & 0xFFFFFFFFull));
+    gm_native_ib_put(enc->ib, static_cast<uint32_t>(indirect_va >> 32u));
+    gm_native_ib_put(enc->ib, initiator);
+    enc->ib->dispatches_emitted++;
+    enc->indirect_dispatches++;
+    return true;
+}
+
+bool emit_dispatch_direct_ex(gm_native_compute_encoder_t *enc,
+                             const gm_native_compute_dispatch_t *d,
+                             uint32_t start_x_wg,
+                             bool ordered) {
+    if (!enc || !enc->ib || !gm_native_validate_dispatch_common(d, true))
+        return false;
+    if (!gm_native_encoder_flush_state_and_reserve(enc, d, 5u))
+        return false;
+
+    uint32_t initiator =
+        (d->wave_size == 32u) ? GM_NATIVE_DISP_INITIATOR_W32 : GM_NATIVE_DISP_INITIATOR_W64;
+    if (ordered)
+        initiator &= ~GM_NATIVE_DISP_ORDER_MODE;
+    if (start_x_wg != 0u) {
+        if (!gm_native_ib_reserve(enc->ib, 5u))
+            return false;
+        const uint32_t starts[3] = {start_x_wg, 0u, 0u};
+        gm_native_ib_emit_sh_seq(enc->ib, GM_NATIVE_R_00B810_COMPUTE_START_X, starts, 3u);
+        /* With non-zero start offsets the packet X/Y/Z are end values, not counts. */
+        initiator &= ~GM_NATIVE_DISP_FORCE_START_AT_000;
+    }
+
+    gm_native_ib_put(enc->ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_DISPATCH_DIRECT, 3u));
+    gm_native_ib_put(enc->ib, start_x_wg + d->groups[0]);
+    gm_native_ib_put(enc->ib, d->groups[1]);
+    gm_native_ib_put(enc->ib, d->groups[2]);
+    gm_native_ib_put(enc->ib, initiator);
+    enc->ib->dispatches_emitted++;
+    enc->direct_dispatches++;
+    return true;
+}
+
 } // namespace
 
 const char *native_rt_bvh8_status_name(NativeRtBvh8Status status) {
@@ -206,7 +285,10 @@ const char *native_rt_bvh8_pass_entry_name(NativeRtBvh8Pass pass) {
     case NativeRtBvh8Pass::LbvhGenerateIr:     return "bvh8_lbvh_generate_ir";
     case NativeRtBvh8Pass::Ploc:               return "bvh8_ploc";
     case NativeRtBvh8Pass::Hploc:              return "bvh8_hploc";
-    case NativeRtBvh8Pass::Encode:             return "bvh8_encode";
+    case NativeRtBvh8Pass::Encode:             return "bvh8_encode_batch";
+    case NativeRtBvh8Pass::EncodeGeneric:      return "bvh8_encode_generic";
+    case NativeRtBvh8Pass::EncodeOffsets:      return "bvh8_encode_offsets";
+    case NativeRtBvh8Pass::EncodePair:         return "bvh8_encode_pair";
     case NativeRtBvh8Pass::EncodeCompact:      return "bvh8_encode_compact";
     case NativeRtBvh8Pass::EncodeCompactRetry: return "bvh8_encode_compact_retry";
     case NativeRtBvh8Pass::HeaderInit:         return "bvh8_header";
@@ -265,6 +347,10 @@ NativeRtBvh8Status native_rt_bvh8_plan_memory(const NativeRtBvh8BuildRequest &re
         const uint32_t min_stride = instance_desc_min_stride(inst.format);
         if (min_stride == 0u || inst.stride_bytes < min_stride || (inst.stride_bytes & 3u) != 0u)
             return NativeRtBvh8Status::InvalidInstanceConfig;
+        if (inst.matrix_layout != NativeRtMatrixLayout::ColumnMajor &&
+            inst.matrix_layout != NativeRtMatrixLayout::RowMajor) {
+            return NativeRtBvh8Status::InvalidInstanceConfig;
+        }
 
         const bool is_motion_inst =
             (inst.format == NativeRtInstanceDescFormat::Motion ||
@@ -288,11 +374,17 @@ NativeRtBvh8Status native_rt_bvh8_plan_memory(const NativeRtBvh8BuildRequest &re
             }
         }
 
-        /* Class A instance transpose is required for Metal column-major/non-standard instance records. */
-        needs_inst_transpose = true;
-        if (!checked_mul_u64(inst.instance_count, kNativeRtBvh8HwInstInputBytes, inst_staging_bytes) ||
-            !checked_align_up_u64(inst_staging_bytes, kNativeRtScratchAlignBytes, inst_staging_bytes)) {
-            return NativeRtBvh8Status::ArithmeticOverflow;
+        /* Class A instance transpose is only required for Metal column-major 4x3 records;
+         * row-major 3x4 records already match the GFX12 BVH8 input layout. Motion TLAS
+         * expansion still stages its output even when no transpose is scheduled. */
+        needs_inst_transpose = (inst.matrix_layout == NativeRtMatrixLayout::ColumnMajor);
+        if (needs_inst_transpose || is_motion_inst) {
+            if (!checked_mul_u64(inst.instance_count, kNativeRtBvh8HwInstInputBytes,
+                                 inst_staging_bytes) ||
+                !checked_align_up_u64(inst_staging_bytes, kNativeRtScratchAlignBytes,
+                                      inst_staging_bytes)) {
+                return NativeRtBvh8Status::ArithmeticOverflow;
+            }
         }
 
         if (req.require_va_validation) {
@@ -433,7 +525,8 @@ NativeRtBvh8Status native_rt_bvh8_plan_memory(const NativeRtBvh8BuildRequest &re
     if (req.mode == NativeRtBuildMode::Refit && !is_instance_level) {
         builder = NativeRtInternalBuilder::Update;
     } else if (is_instance_level) {
-        builder = (leaf_count <= 4u) ? NativeRtInternalBuilder::Lbvh : NativeRtInternalBuilder::Hploc;
+        /* radv_get_build_config forces HPLOC + 64-bit keys for every instance-bearing build. */
+        builder = NativeRtInternalBuilder::Hploc;
         u64_keys = true;
     } else if (leaf_count <= 4u || prefer_fast_build || allow_refit) {
         builder = NativeRtInternalBuilder::Lbvh;
@@ -441,12 +534,13 @@ NativeRtBvh8Status native_rt_bvh8_plan_memory(const NativeRtBvh8BuildRequest &re
         builder = NativeRtInternalBuilder::Ploc;
     }
 
-    /* GFX12 BVH8 triangle compression & leaf-offset table flags (matches radv_get_build_config). */
+    /* GFX12 BVH8 encode variants mirror RADV build flags. Batch compression is for
+     * non-updatable triangles. Updatable triangles use the in-encode pair variant.
+     * AABBs, curves, motion and instance builds use generic variants, with the
+     * leaf-offset specialization reserved for data access and instance-bearing AS. */
     const bool write_leaf_node_offsets = allow_data_access || is_instance_level;
-    const bool pair_compress =
-        all_static_triangles && !allow_data_access && allow_refit;
-    const bool batch_compress =
-        all_static_triangles && !allow_data_access && !allow_refit;
+    const bool pair_compress = all_static_triangles && allow_refit && !allow_data_access;
+    const bool batch_compress = all_static_triangles && !allow_data_access && !allow_refit;
 
     /* Exact GFX12 BVH8 internal node count (CalcAccelStructInternalNodeCount from Mesa). */
     const uint64_t max_children = 8ull;
@@ -556,12 +650,6 @@ NativeRtBvh8Status native_rt_bvh8_plan_memory(const NativeRtBvh8BuildRequest &re
         lbvh_scratch = static_cast<uint64_t>(ir_internal_count) * kNativeRtBvh8LbvhNodeInfoBytes;
     }
 
-    const uint64_t pair_tri_scratch =
-        all_static_triangles
-            ? static_cast<uint64_t>(div_round_up_u32(leaf_count, kNativeRtPairTriWorkgroupSize)) *
-                  kNativeRtBvh8PrefixPartBytes
-            : 0ull;
-
     uint64_t encode_scratch_bytes = 0ull;
     if (batch_compress) {
         if (!checked_mul_u64(leaf_count, kNativeRtBvh8TriEncodeTaskBytes + 4ull,
@@ -570,11 +658,15 @@ NativeRtBvh8Status native_rt_bvh8_plan_memory(const NativeRtBvh8BuildRequest &re
         }
     }
 
+    /* Match the baked Mesa shaders' runtime vk_ir_node_size(): baked Leaf/Encode build flags
+     * omit VK_BUILD_FLAG_HAS_QUADS, so triangle leaves are 68B (vk_ir_triangle_node), AABBs and
+     * curve/motion-expanded leaves are 32B, and instances are 104B. */
     uint64_t ir_leaf_size = kNativeRtBvh8IrAabbNodeBytes;
     if (is_instance_level)
         ir_leaf_size = kNativeRtBvh8IrInstanceNodeBytes;
-    else if (all_static_triangles)
-        ir_leaf_size = kNativeRtBvh8IrTriangleQuadBytes;
+    else if (!req.geometries.empty() &&
+             req.geometries[0].kind == NativeRtGeometryKind::Triangles)
+        ir_leaf_size = kNativeRtBvh8IrTriangleNodeBytes;
 
     uint64_t ir_leaves_bytes = 0ull;
     uint64_t ir_internals_bytes = 0ull;
@@ -600,7 +692,7 @@ NativeRtBvh8Status native_rt_bvh8_plan_memory(const NativeRtBvh8BuildRequest &re
 
     const uint64_t sc_sort_int_off = sc_off;
     const uint64_t aliased_aux =
-        std::max({morton_internal_bytes, ploc_scratch, lbvh_scratch, pair_tri_scratch});
+        std::max({morton_internal_bytes, ploc_scratch, lbvh_scratch});
     if (!checked_add_u64(sc_off, aliased_aux, sc_off))
         return NativeRtBvh8Status::ArithmeticOverflow;
 
@@ -668,8 +760,7 @@ NativeRtBvh8Status native_rt_bvh8_plan_memory(const NativeRtBvh8BuildRequest &re
     /* Optional VA & capacity validation when planning a concrete GPU build/refit/compact. */
     if (req.require_va_validation) {
         NativeRtBvh8Status va_err = NativeRtBvh8Status::Ok;
-        const uint64_t required_dst =
-            (req.mode == NativeRtBuildMode::Compact) ? comp_bytes : result_bytes;
+        const uint64_t required_dst = result_bytes;
         const uint64_t required_scratch =
             (req.mode == NativeRtBuildMode::Refit)
                 ? update_scratch_bytes
@@ -988,7 +1079,8 @@ NativeRtBvh8Status native_rt_bvh8_build_dispatch_plan(const NativeRtBvh8BuildReq
                            uint32_t gx, uint32_t gy, uint32_t gz,
                            bool is_indirect, uint64_t indirect_va,
                            bool barrier_before, gm_native_barrier_kind_t barrier_kind,
-                           uint64_t push_va, uint32_t push_bytes) -> NativeRtBvh8Status {
+                           uint64_t push_va, uint32_t push_bytes,
+                           uint32_t wg_x_override = 0u) -> NativeRtBvh8Status {
         const Gmnirb1EntryView *entry = nullptr;
         NativeRtBvh8Status sel_st = native_rt_bvh8_select_bundle_entry(bundle, pass, &entry);
         if (sel_st != NativeRtBvh8Status::Ok)
@@ -997,7 +1089,7 @@ NativeRtBvh8Status native_rt_bvh8_build_dispatch_plan(const NativeRtBvh8BuildReq
         NativeRtBvh8PassStep step{};
         step.pass = pass;
         step.entry_name = native_rt_bvh8_pass_entry_name(pass);
-        step.workgroup_size[0] = entry->workgroup_size[0];
+        step.workgroup_size[0] = (wg_x_override != 0u) ? wg_x_override : entry->workgroup_size[0];
         step.workgroup_size[1] = entry->workgroup_size[1];
         step.workgroup_size[2] = entry->workgroup_size[2];
         step.groups[0] = is_indirect ? 0u : std::max(1u, gx);
@@ -1015,10 +1107,14 @@ NativeRtBvh8Status native_rt_bvh8_build_dispatch_plan(const NativeRtBvh8BuildReq
 
     /* 1. Compaction copy mode */
     if (req.mode == NativeRtBuildMode::Compact) {
+        const bool use_indirect = (req.src_as_va != 0ull);
+        const uint64_t copy_indirect_va =
+            req.src_as_va + offsetof(NativeRtBvh8AccelHeader, copy_dispatch_size);
         const uint32_t copy_groups = div_round_up_u32(
             static_cast<uint32_t>(std::min<uint64_t>(mem.result_bytes / 16ull, UINT32_MAX)), 64u);
         st = append_step(NativeRtBvh8Pass::Copy, copy_groups, 1u, 1u,
-                         false, 0ull, false, GM_NATIVE_BARRIER_L0_COHERENT,
+                         use_indirect, copy_indirect_va,
+                         use_indirect, GM_NATIVE_BARRIER_INDIRECT,
                          req.src_as_va, 24u);
         if (st != NativeRtBvh8Status::Ok)
             return st;
@@ -1028,10 +1124,27 @@ NativeRtBvh8Status native_rt_bvh8_build_dispatch_plan(const NativeRtBvh8BuildReq
 
     /* 2. Refit / Update mode (BLAS in-place/out-of-place via update_gfx12) */
     if (req.mode == NativeRtBuildMode::Refit && req.level == NativeRtAsLevel::Blas) {
+        /* Out-of-place refit needs src header + node metadata in dst before update_gfx12
+         * (matches radv_encode's src->dst metadata copy). copy.comp copies compacted_size
+         * bytes, which includes the full header and leaf-node-offset table. */
+        if (!req.in_place_refit && req.src_as_va != 0ull && req.dst_as_va != 0ull &&
+            req.src_as_va != req.dst_as_va) {
+            const uint64_t copy_indirect_va =
+                req.src_as_va + offsetof(NativeRtBvh8AccelHeader, copy_dispatch_size);
+            const uint32_t copy_groups = div_round_up_u32(
+                static_cast<uint32_t>(std::min<uint64_t>(mem.result_bytes / 16ull, UINT32_MAX)),
+                64u);
+            st = append_step(NativeRtBvh8Pass::Copy, copy_groups, 1u, 1u,
+                             true, copy_indirect_va, true, GM_NATIVE_BARRIER_INDIRECT,
+                             req.src_as_va, 24u);
+            if (st != NativeRtBvh8Status::Ok)
+                return st;
+        }
         const uint64_t update_indirect_va =
             req.src_as_va + offsetof(NativeRtBvh8AccelHeader, update_dispatch_size);
         const bool use_indirect = (req.src_as_va != 0ull);
-        const uint32_t fallback_groups = div_round_up_u32(mem.total_leaf_count, 64u);
+        const uint32_t fallback_groups =
+            div_round_up_u32(mem.ir_internal_node_count * 8u, 64u);
         st = append_step(NativeRtBvh8Pass::Update, fallback_groups, 1u, 1u,
                          use_indirect, update_indirect_va,
                          use_indirect, GM_NATIVE_BARRIER_INDIRECT,
@@ -1046,7 +1159,9 @@ NativeRtBvh8Status native_rt_bvh8_build_dispatch_plan(const NativeRtBvh8BuildReq
     bool need_barrier = false;
 
     /* 3a. Optional pre-leaf Class A / Class B expansion passes */
-    if (mem.needs_instance_transpose) {
+    const bool is_instance_level =
+        (req.level == NativeRtAsLevel::Tlas || req.level == NativeRtAsLevel::Mdlas);
+    if (is_instance_level) {
         if (mem.needs_motion_expansion) {
             const uint32_t g = div_round_up_u32(mem.total_leaf_count, 64u);
             st = append_step(NativeRtBvh8Pass::MotionTlasExpand, g, 1u, 1u,
@@ -1056,13 +1171,15 @@ NativeRtBvh8Status native_rt_bvh8_build_dispatch_plan(const NativeRtBvh8BuildReq
                 return st;
             need_barrier = true;
         }
-        const uint32_t g = div_round_up_u32(mem.total_leaf_count, 64u);
-        st = append_step(NativeRtBvh8Pass::InstanceTranspose, g, 1u, 1u,
-                         false, 0ull, need_barrier, GM_NATIVE_BARRIER_L0_COHERENT,
-                         scratch_va + mem.scratch_instance_staging_offset, 48u);
-        if (st != NativeRtBvh8Status::Ok)
-            return st;
-        need_barrier = true;
+        if (mem.needs_instance_transpose) {
+            const uint32_t g = div_round_up_u32(mem.total_leaf_count, 64u);
+            st = append_step(NativeRtBvh8Pass::InstanceTranspose, g, 1u, 1u,
+                             false, 0ull, need_barrier, GM_NATIVE_BARRIER_L0_COHERENT,
+                             scratch_va + mem.scratch_instance_staging_offset, 48u);
+            if (st != NativeRtBvh8Status::Ok)
+                return st;
+            need_barrier = true;
+        }
     } else {
         if (mem.needs_curve_expansion) {
             const uint32_t g = div_round_up_u32(mem.total_leaf_count, 64u);
@@ -1086,13 +1203,27 @@ NativeRtBvh8Status native_rt_bvh8_build_dispatch_plan(const NativeRtBvh8BuildReq
 
     /* 3b. Leaf IR emission */
     {
-        const uint32_t g = div_round_up_u32(mem.total_leaf_count, 64u);
-        st = append_step(NativeRtBvh8Pass::Leaf, g, 1u, 1u,
-                         false, 0ull, need_barrier, GM_NATIVE_BARRIER_L0_COHERENT,
-                         scratch_va + mem.scratch_ir_offset, 72u);
-        if (st != NativeRtBvh8Status::Ok)
-            return st;
-        need_barrier = true;
+        /* leaf.comp has no bounds check and must run with the exact leaf invocation count.
+         * Emit full Wave64 groups plus one exact remainder group (PARTIAL_TG_EN stays 0). */
+        const uint32_t leaf_wg = kNativeRtWave64SubgroupSize;
+        const uint32_t full_groups = mem.total_leaf_count / leaf_wg;
+        const uint32_t rem_threads = mem.total_leaf_count % leaf_wg;
+        if (full_groups > 0u) {
+            st = append_step(NativeRtBvh8Pass::Leaf, full_groups, 1u, 1u,
+                             false, 0ull, need_barrier, GM_NATIVE_BARRIER_L0_COHERENT,
+                             scratch_va + mem.scratch_ir_offset, 72u, leaf_wg);
+            if (st != NativeRtBvh8Status::Ok)
+                return st;
+            need_barrier = true;
+        }
+        if (rem_threads > 0u) {
+            st = append_step(NativeRtBvh8Pass::Leaf, 1u, 1u, 1u,
+                             false, 0ull, need_barrier, GM_NATIVE_BARRIER_L0_COHERENT,
+                             scratch_va + mem.scratch_ir_offset, 72u, rem_threads);
+            if (st != NativeRtBvh8Status::Ok)
+                return st;
+            need_barrier = true;
+        }
     }
 
     /* 3c. Morton sort (64-bit keys for TLAS/MDLAS, 32-bit keys for BLAS) */
@@ -1107,20 +1238,9 @@ NativeRtBvh8Status native_rt_bvh8_build_dispatch_plan(const NativeRtBvh8BuildReq
         need_barrier = true;
     }
 
-    /* 3d. Optional pair_triangles + id_prefix_sum for triangle BLAS */
-    if (mem.pair_compress_triangles || mem.batch_compress_triangles) {
-        const uint32_t g = div_round_up_u32(mem.total_leaf_count, kNativeRtPairTriWorkgroupSize);
-        st = append_step(NativeRtBvh8Pass::PairTriangles, g, 1u, 1u,
-                         false, 0ull, need_barrier, GM_NATIVE_BARRIER_L0_COHERENT,
-                         scratch_va + mem.scratch_sort_internal_offset, 32u);
-        if (st != NativeRtBvh8Status::Ok)
-            return st;
-        st = append_step(NativeRtBvh8Pass::IdPrefixSum, g, 1u, 1u,
-                         false, 0ull, true, GM_NATIVE_BARRIER_L0_COHERENT,
-                         scratch_va + mem.scratch_sort_internal_offset, 32u);
-        if (st != NativeRtBvh8Status::Ok)
-            return st;
-    }
+    /* 3d. RADV GFX12 leaves late_pair_compression disabled: pair_triangles/id_prefix_sum are
+     * not scheduled (with HAS_QUADS absent from the baked flags they would also overwrite the
+     * next 68B-stride triangle IR node with an 84B quad payload). */
 
     /* 3e. Internal BVH IR builder (LBVH / PLOC / HPLOC) */
     if (mem.builder == NativeRtInternalBuilder::Ploc) {
@@ -1151,10 +1271,16 @@ NativeRtBvh8Status native_rt_bvh8_build_dispatch_plan(const NativeRtBvh8BuildReq
             return st;
     }
 
-    /* 3f. GFX12 BVH8 Encode (encode_gfx12) */
+    /* 3f. GFX12 BVH8 Encode. The shader specialization must match the
+     * geometry/build flags, since encode_gfx12 has compile-time layout branches. */
     {
         const uint32_t encode_groups = div_round_up_u32(mem.ir_internal_node_count * 8u, 64u);
-        st = append_step(NativeRtBvh8Pass::Encode, encode_groups, 1u, 1u,
+        const NativeRtBvh8Pass encode_pass =
+            mem.batch_compress_triangles ? NativeRtBvh8Pass::Encode
+            : mem.pair_compress_triangles ? NativeRtBvh8Pass::EncodePair
+            : mem.write_leaf_node_offsets ? NativeRtBvh8Pass::EncodeOffsets
+                                          : NativeRtBvh8Pass::EncodeGeneric;
+        st = append_step(encode_pass, encode_groups, 1u, 1u,
                          false, 0ull, true, GM_NATIVE_BARRIER_L0_COHERENT,
                          scratch_va + mem.scratch_encode_offset, 40u);
         if (st != NativeRtBvh8Status::Ok)
@@ -1184,9 +1310,11 @@ NativeRtBvh8Status native_rt_bvh8_build_dispatch_plan(const NativeRtBvh8BuildReq
 
     /* 3h. Header Init (populates radv_accel_struct_header_gfx12) */
     {
+        /* header.comp indexes radv_header_init_data by gl_GlobalInvocationID.x with no
+         * bounds check; one build initializes exactly one entry with a single invocation. */
         st = append_step(NativeRtBvh8Pass::HeaderInit, 1u, 1u, 1u,
                          false, 0ull, true, GM_NATIVE_BARRIER_L0_COHERENT,
-                         ir_header_va, 8u);
+                         ir_header_va, 8u, 1u);
         if (st != NativeRtBvh8Status::Ok)
             return st;
     }
@@ -1229,6 +1357,7 @@ NativeRtBvh8Status native_rt_bvh8_emit_pm4(
         return NativeRtBvh8Status::Pm4EmitFailed;
 
     uint32_t wave64_count = 0u;
+    uint32_t leaf_wg_cursor = 0u;
     for (size_t i = 0u; i < plan.steps.size(); ++i) {
         const auto &step = plan.steps[i];
         const size_t pidx = static_cast<size_t>(step.pass);
@@ -1279,6 +1408,16 @@ NativeRtBvh8Status native_rt_bvh8_emit_pm4(
         d.groups[2] = step.groups[2];
         d.partial_tg_requested = false; /* Never PARTIAL_TG_EN on GFX12. */
 
+        uint32_t direct_start_x_wg = 0u;
+        if (step.pass == NativeRtBvh8Pass::Leaf) {
+            /* The planner splits a non-multiple-of-64 leaf count into full Wave64
+             * groups plus one exact remainder group; the remainder continues at the
+             * next workgroup id so leaf.h observes the true global invocation ids. */
+            if (step.workgroup_size[0] < kNativeRtWave64SubgroupSize)
+                direct_start_x_wg = leaf_wg_cursor;
+            leaf_wg_cursor += step.groups[0];
+        }
+
         /* Pack user SGPRs: s[0:1] = per-step stage table VA, s[2:3] = push args VA (or zero page). */
         const uint64_t step_stage_va =
             stage_table_base_va + static_cast<uint64_t>(i) * GM_NATIVE_STAGE_TABLE_TOTAL_BYTES;
@@ -1292,12 +1431,27 @@ NativeRtBvh8Status native_rt_bvh8_emit_pm4(
         }
 
         if (step.is_indirect) {
-            if (!gm_native_encoder_emit_dispatch_indirect(&enc, &d, step.indirect_args_va, 0ull,
-                                                          0ull, nullptr)) {
+            const bool thread_dims =
+                (step.pass == NativeRtBvh8Pass::Update ||
+                 step.pass == NativeRtBvh8Pass::EncodeCompact ||
+                 step.pass == NativeRtBvh8Pass::EncodeCompactRetry);
+            const bool ordered =
+                (step.pass == NativeRtBvh8Pass::Update ||
+                 step.pass == NativeRtBvh8Pass::Encode ||
+                 step.pass == NativeRtBvh8Pass::EncodeGeneric ||
+                 step.pass == NativeRtBvh8Pass::EncodeOffsets ||
+                 step.pass == NativeRtBvh8Pass::EncodePair);
+            if (!emit_dispatch_indirect_ex(&enc, &d, step.indirect_args_va, thread_dims, ordered)) {
                 return NativeRtBvh8Status::Pm4EmitFailed;
             }
         } else {
-            if (!gm_native_encoder_emit_dispatch(&enc, &d, nullptr))
+            const bool ordered =
+                (step.pass == NativeRtBvh8Pass::Update ||
+                 step.pass == NativeRtBvh8Pass::Encode ||
+                 step.pass == NativeRtBvh8Pass::EncodeGeneric ||
+                 step.pass == NativeRtBvh8Pass::EncodeOffsets ||
+                 step.pass == NativeRtBvh8Pass::EncodePair);
+            if (!emit_dispatch_direct_ex(&enc, &d, direct_start_x_wg, ordered))
                 return NativeRtBvh8Status::Pm4EmitFailed;
         }
 

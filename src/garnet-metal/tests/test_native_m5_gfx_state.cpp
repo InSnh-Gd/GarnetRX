@@ -378,10 +378,10 @@ int test_texture_blit_validation() {
 
 int test_vertex_format_table() {
     ++g_tests_run;
-    uint32_t seen_gm_mask = 0u;
+    uint64_t seen_gm_mask = 0u;
     uint32_t recognized = 0u;
     uint32_t lowered = 0u;
-    for (uint32_t fmt = 1u; fmt <= 54u; ++fmt) {
+    for (uint32_t fmt = 1u; fmt <= 55u; ++fmt) {
         const auto *vt = lookup_mtl_vertex_format(fmt);
         if (fmt == 43u || fmt == 44u) {
             CHECK(vt == nullptr);
@@ -394,17 +394,17 @@ int test_vertex_format_table() {
         CHECK(mtl_vertex_format_to_gm_vtx_fmt(fmt) == vt->gm_vtx_fmt);
         ++recognized;
         if (vt->gm_vtx_fmt != 0u) {
-            CHECK(vt->gm_vtx_fmt <= 29u);
-            CHECK((seen_gm_mask & (1u << vt->gm_vtx_fmt)) == 0u); /* bijection */
-            seen_gm_mask |= (1u << vt->gm_vtx_fmt);
+            CHECK(vt->gm_vtx_fmt <= 53u);
+            CHECK((seen_gm_mask & (1ull << vt->gm_vtx_fmt)) == 0u); /* bijection */
+            seen_gm_mask |= (1ull << vt->gm_vtx_fmt);
             ++lowered;
         }
     }
-    CHECK(recognized == 52u);
-    CHECK(lowered == 29u);
-    CHECK(seen_gm_mask == ((1u << 30u) - 2u)); /* bits 1..29 all set */
+    CHECK(recognized == 53u);
+    CHECK(lowered == 53u);
+    CHECK(seen_gm_mask == ((1ull << 54u) - 2u));
 
-    /* Spot-check key Metal vertex formats & unlowered fail-closed entries. */
+    /* Spot-check key Metal vertex formats. */
     CHECK(mtl_vertex_format_to_gm_vtx_fmt(28u) == 1u);  /* Float */
     CHECK(mtl_vertex_format_to_gm_vtx_fmt(31u) == 4u);  /* Float4 */
     CHECK(mtl_vertex_format_to_gm_vtx_fmt(25u) == 5u);  /* Half2 */
@@ -412,11 +412,11 @@ int test_vertex_format_table() {
     CHECK(mtl_vertex_format_to_gm_vtx_fmt(40u) == 28u); /* Int1010102Normalized */
     CHECK(mtl_vertex_format_to_gm_vtx_fmt(41u) == 27u); /* UInt1010102Normalized */
     CHECK(mtl_vertex_format_to_gm_vtx_fmt(42u) == 29u); /* UChar4Normalized_BGRA */
-    CHECK(mtl_vertex_format_to_gm_vtx_fmt(26u) == 0u && lookup_mtl_vertex_format(26u)->byte_size == 6u); /* Half3 */
-    CHECK(mtl_vertex_format_to_gm_vtx_fmt(53u) == 0u && lookup_mtl_vertex_format(53u)->byte_size == 2u); /* Half */
-    CHECK(mtl_vertex_format_to_gm_vtx_fmt(54u) == 0u && lookup_mtl_vertex_format(54u)->is_packed);       /* FloatRG11B10 */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(26u) == 42u && lookup_mtl_vertex_format(26u)->byte_size == 6u); /* Half3 */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(53u) == 51u && lookup_mtl_vertex_format(53u)->byte_size == 2u); /* Half */
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(54u) == 52u && lookup_mtl_vertex_format(54u)->is_packed);       /* FloatRG11B10 */
     CHECK(lookup_mtl_vertex_format(0u) == nullptr);
-    CHECK(lookup_mtl_vertex_format(55u) == nullptr);
+    CHECK(mtl_vertex_format_to_gm_vtx_fmt(55u) == 53u);
     CHECK(lookup_mtl_vertex_format(9999u) == nullptr);
     return 0;
 }

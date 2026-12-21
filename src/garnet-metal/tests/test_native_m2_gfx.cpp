@@ -62,22 +62,6 @@ static gm_native_gfx_pipeline_state_t make_basic_pipeline(bool exports_vrs) {
     return p;
 }
 
-static gm_native_gfx_raster_state_t make_default_raster() {
-    gm_native_gfx_raster_state_t r = {};
-    r.front_face = GM_NATIVE_WINDING_CCW;
-    r.cull_mode = GM_NATIVE_CULL_NONE;
-    r.fill_mode = GM_NATIVE_FILL_SOLID;
-    r.depth_clip_mode = GM_NATIVE_DEPTH_CLIP;
-    r.provoking_vertex = GM_NATIVE_PROVOKING_FIRST;
-    r.y_flip = true;
-    r.point_size_px = 1.0f;
-    r.point_size_min_px = 1.0f;
-    r.point_size_max_px = 511.0f;
-    r.line_width_px = 1.0f;
-    r.line_diamond_exit = true;
-    return r;
-}
-
 /* 1. Verify runtime SKU-derived GE Attribute/Pos/Prim rings and preamble across all 6 RDNA 4 SKUs. */
 static int test_all_six_rdna4_skus_ge_rings_and_preamble() {
     ++g_tests_run;
@@ -260,7 +244,7 @@ static int test_dirty_state_elision_and_chained_ib_splitting() {
 
     const gm_native_gfx_viewport_t vp = {0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f, true};
     const gm_native_gfx_scissor_t sc = {10u, 20u, 800u, 600u};
-    const gm_native_gfx_raster_state_t rs = make_default_raster();
+    const gm_native_gfx_raster_state_t rs = gm_native_gfx_default_metal_raster_state();
     const gm_native_gfx_pipeline_state_t pso = make_basic_pipeline(false);
     const uint32_t gs_user[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
 
@@ -338,6 +322,47 @@ static int test_metal_graphics_semantics_registers() {
     const gm_native_gfx_viewport_t vp = {100.0f, 50.0f, 640.0f, 480.0f, 0.1f, 0.9f, true};
     CHECK(gm_native_gfx_encoder_set_viewport(&enc, 0u, &vp));
 
+    auto metal = gm_native_gfx_default_metal_raster_state();
+    auto check_metal_draw = [&](uint32_t face_cull, uint32_t vs_out, bool sprite, bool clamp) {
+        CHECK(gm_native_gfx_encoder_set_raster_state(&enc, &metal));
+        gm_native_gfx_ib_oracle_t state;
+        CHECK(gm_native_oracle_parse_chain(&state, &chain));
+        uint32_t reg = 0u;
+        CHECK(gm_native_oracle_get_reg(&state, GM_NATIVE_R_02881C_PA_SU_SC_MODE_CNTL, &reg));
+        CHECK((reg & 7u) == face_cull);
+        CHECK(gm_native_oracle_get_reg(&state, GM_NATIVE_R_028810_PA_CL_CLIP_CNTL, &reg));
+        CHECK(reg == (clamp ? 0x0D080000u : 0x01080000u));
+        CHECK(enc.shadow.ctx_val[(GM_NATIVE_R_028064_DB_VIEWPORT_CONTROL - 0x00028000u) >> 2] ==
+              (clamp ? 0u : 1u));
+        CHECK(gm_native_oracle_check_metal_invariants(&state).depth_clamp_enabled == clamp);
+        CHECK(gm_native_oracle_get_reg(&state, GM_NATIVE_R_028818_PA_CL_VS_OUT_CNTL, &reg));
+        CHECK(reg == vs_out);
+        CHECK(gm_native_oracle_get_reg(&state, GM_NATIVE_R_028644_SPI_INTERP_CONTROL_0, &reg));
+        CHECK(reg == (sprite ? 0x86Bu : 1u));
+        return 0;
+    };
+    CHECK(check_metal_draw(GM_NATIVE_PA_SU_SC_FACE_CW, 0u, false, false) == 0);
+    metal.front_face = GM_NATIVE_WINDING_CCW;
+    metal.cull_mode = GM_NATIVE_CULL_BACK;
+    metal.depth_clip_mode = GM_NATIVE_DEPTH_CLAMP;
+        metal.linked_vs_out_cntl = 0x01210000u; /* VS point size, misc vector and side bus. */
+    metal.point_sprite_enable = true;
+    CHECK(check_metal_draw(GM_NATIVE_PA_SU_SC_CULL_BACK, 0x01210000u, true, true) == 0);
+    metal.front_face = GM_NATIVE_WINDING_CW;
+    metal.depth_clip_mode = GM_NATIVE_DEPTH_CLIP;
+    metal.linked_vs_out_cntl = 0x00400001u; /* One user clip plane. */
+    metal.point_sprite_enable = false;
+    CHECK(check_metal_draw(GM_NATIVE_PA_SU_SC_FACE_CW | GM_NATIVE_PA_SU_SC_CULL_BACK,
+                           0x00400001u, false, false) == 0);
+    metal.cull_mode = GM_NATIVE_CULL_FRONT;
+    metal.linked_vs_out_cntl = 0u;
+    CHECK(check_metal_draw(GM_NATIVE_PA_SU_SC_FACE_CW | GM_NATIVE_PA_SU_SC_CULL_FRONT,
+                           0u, false, false) == 0);
+    metal.vs_writes_point_size = true;
+    CHECK(check_metal_draw(GM_NATIVE_PA_SU_SC_FACE_CW | GM_NATIVE_PA_SU_SC_CULL_FRONT,
+                           0x01210000u, false, false) == 0);
+    metal.vs_writes_point_size = false;
+
     /* Scissor 0 (non-empty inclusive BR = max-1) & Scissor 1 (empty => TL=(1,1) BR=(0,0)) */
     const gm_native_gfx_scissor_t sc0 = {16u, 32u, 128u, 64u};
     const gm_native_gfx_scissor_t sc_empty = {50u, 50u, 0u, 100u};
@@ -345,7 +370,7 @@ static int test_metal_graphics_semantics_registers() {
     CHECK(gm_native_gfx_encoder_set_scissor(&enc, 1u, &sc_empty));
 
     /* Raster state: CCW + Y-flip + Cull Back + Provoking Last + Depth Clamp + ClipDist[0,5] + PointSprite */
-    gm_native_gfx_raster_state_t rs = make_default_raster();
+    gm_native_gfx_raster_state_t rs = gm_native_gfx_default_metal_raster_state();
     rs.front_face = GM_NATIVE_WINDING_CCW;
     rs.cull_mode = GM_NATIVE_CULL_BACK;
     rs.depth_clip_mode = GM_NATIVE_DEPTH_CLAMP;
@@ -428,6 +453,55 @@ static int test_metal_graphics_semantics_registers() {
     return 0;
 }
 
+static int check_sample_shading_switches(gm_native_gfx_depth_target_t depth, bool baked) {
+    std::vector<uint32_t> buf(4096u);
+    for (uint32_t log_samples : {1u, 2u, 3u}) {
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 64u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x10000000ull,
+                                               static_cast<uint32_t>(buf.size())));
+        gm_native_gfx_encoder_t enc;
+        gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+        depth.sample_count = 1u << log_samples;
+        CHECK(gm_native_gfx_encoder_set_depth_target(&enc, &depth));
+        CHECK(gm_native_gfx_encoder_set_msaa_state(&enc, depth.sample_count));
+        auto pso = make_basic_pipeline(false);
+        pso.raster_samples = depth.sample_count;
+        for (bool per_sample : {true, false, true}) {
+            pso.sample_shading = per_sample;
+            if (baked) {
+                gm_native_gfx_pso_pm4_chunk_t chunk;
+                CHECK(gm_native_gfx_bake_pipeline_pm4(&pso, nullptr, enc.enable_pairs, &chunk));
+                CHECK(gm_native_gfx_encoder_bind_baked_pipeline(&enc, &pso, &chunk));
+            } else {
+                CHECK(gm_native_gfx_encoder_set_pipeline(&enc, &pso));
+            }
+            gm_native_gfx_ib_oracle_t state;
+            CHECK(gm_native_oracle_parse_chain(&state, &chain));
+            uint32_t reg = 0u;
+            CHECK(gm_native_oracle_get_reg(&state, GM_NATIVE_R_028658_SPI_BARYC_CNTL, &reg));
+            CHECK(reg == (per_sample ? 0x20000u : 0u));
+            CHECK(gm_native_oracle_get_reg(&state, GM_NATIVE_R_028848_PA_CL_VRS_CNTL, &reg));
+            CHECK(reg == (per_sample ? 0x8200u : 0x8000u));
+            CHECK(gm_native_oracle_get_reg(&state, GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG, &reg));
+            CHECK((reg & 3u) == log_samples && ((reg >> 20) & 3u) == log_samples);
+            CHECK(((reg >> 30) & 3u) == (per_sample ? log_samples : 0u));
+            CHECK(gm_native_oracle_get_reg(&state, GM_NATIVE_R_028C5C_PA_SC_SAMPLE_PROPERTIES, &reg));
+            CHECK(reg == (log_samples == 1u ? 4u : log_samples == 2u ? 6u : 7u));
+            CHECK(gm_native_oracle_get_reg(&state, GM_NATIVE_R_028A4C_PA_SC_MODE_CNTL_1, &reg));
+            CHECK(((reg >> 16) & 1u) == per_sample);
+            CHECK(((reg >> 2) & 1u) == !enc.pass_has_hiz);
+        }
+        CHECK(gm_native_gfx_encoder_set_msaa_state(&enc, 1u));
+        gm_native_gfx_ib_oracle_t reset;
+        CHECK(gm_native_oracle_parse_chain(&reset, &chain));
+        uint32_t properties = 0u;
+        CHECK(gm_native_oracle_get_reg(&reset, GM_NATIVE_R_028C5C_PA_SC_SAMPLE_PROPERTIES, &properties));
+        CHECK(properties == 0u);
+    }
+    return 0;
+}
+
 /* 4. Depth/Stencil + GFX12 HiZ WA (FULL and PARTIAL) + has_vrs_export_bug WA invariants. */
 static int test_depth_stencil_and_gfx12_workarounds() {
     ++g_tests_run;
@@ -448,6 +522,13 @@ static int test_depth_stencil_and_gfx12_workarounds() {
     dt.s_swizzle_mode = 3u;
     dt.hiz_swizzle_mode = 3u;
     dt.hiz_enabled = true;
+
+    for (bool baked : {false, true}) {
+        CHECK(check_sample_shading_switches(dt, baked) == 0);
+        auto no_hiz = dt;
+        no_hiz.hiz_enabled = false;
+        CHECK(check_sample_shading_switches(no_hiz, baked) == 0);
+    }
 
     gm_native_gfx_depth_stencil_state_t ds = {};
     ds.depth_test_enable = true;
@@ -494,6 +575,32 @@ static int test_depth_stencil_and_gfx12_workarounds() {
         CHECK(v == (0xF0u | (0xAAu << 8)));
         CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028094_DB_STENCIL_WRITE_MASK, &v));
         CHECK(v == (0x0Fu | (0x55u << 8)));
+    }
+
+    // A fragment stencil reference must reach DB even if early tests were requested.
+    for (bool depth : {false, true}) {
+        auto exports = ds;
+        exports.ps_exports_stencil = true;
+        exports.ps_exports_depth = depth;
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 512u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000152000000ull,
+                                               static_cast<uint32_t>(buf.size())));
+        auto wa = gm_native_gfx12_default_wa_config(2680u);
+        wa.hiz_wa = GM_NATIVE_GFX12_HIZ_WA_FULL_REZ;
+        gm_native_gfx_encoder_t enc;
+        gm_native_gfx_encoder_init(&enc, &chain, nullptr, &wa);
+        CHECK(gm_native_gfx_encoder_set_depth_target(&enc, &dt));
+        CHECK(gm_native_gfx_encoder_set_depth_stencil_state(&enc, &exports));
+        CHECK(enc.pass_late_z);
+        CHECK(gm_native_gfx_ib_chain_finalize(&chain, false));
+        gm_native_gfx_ib_oracle_t oracle;
+        CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+        uint32_t v = 0;
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_02806C_DB_SHADER_CONTROL, &v));
+        CHECK((v & GM_NATIVE_DB_SC_STENCIL_TEST_VAL_EXPORT_EN) != 0u);
+        CHECK(((v & GM_NATIVE_DB_SC_Z_EXPORT_EN) != 0u) == depth);
+        CHECK((v & (GM_NATIVE_DB_SC_DEPTH_BEFORE_SHADER | GM_NATIVE_DB_SC_Z_ORDER(3u))) == 0u);
     }
 
     /* Case B: GFX12 HiZ PARTIAL WA -> UPDATE_DB_SUMMARIZER_TIMEOUT(0xFFF) + BOP after draws. */
@@ -707,7 +814,7 @@ static int test_draw_packets_barriers_and_runner_linux_contract() {
     spec.screen_scissor = {0u, 0u, 1280u, 720u};
     spec.initial_viewport = {0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f, true};
     spec.initial_scissor = {0u, 0u, 1280u, 720u};
-    spec.initial_raster = make_default_raster();
+    spec.initial_raster = gm_native_gfx_default_metal_raster_state();
     spec.initial_pipeline = make_basic_pipeline(false);
     spec.validate_with_oracle = true;
 

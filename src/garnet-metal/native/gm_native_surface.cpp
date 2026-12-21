@@ -501,6 +501,15 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &desc,
     config.modifier = DRM_FORMAT_MOD_INVALID;
 
     uint64_t surf_flags = 0ull;
+    if (desc.sparse) {
+        if (desc.linear || desc.scanout || desc.texture_type != TextureType::Tex2D ||
+            desc.pixel_format != PixelFormat::RGBA8Unorm || desc.sample_count != 1 ||
+            desc.array_length != 1 || desc.depth != 1) {
+            out_error = "unsupported sparse surface";
+            return false;
+        }
+        surf_flags |= RADEON_SURF_PRT | RADEON_SURF_DISABLE_DCC;
+    }
     if (fmt->is_depth)
         surf_flags |= RADEON_SURF_ZBUFFER;
     if (fmt->is_stencil)
@@ -573,6 +582,22 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &desc,
     }
     out_layout.valid = true;
     return true;
+}
+
+bool NativeSurfaceContext::sparse_texel_offset(const NativeSurfaceLayout &layout, uint32_t level,
+                                                uint32_t x, uint32_t y, uint64_t &offset) const {
+    const auto &d = layout.desc;
+    if (!is_initialized() || !layout.valid || !d.sparse || level >= d.mipmap_levels ||
+        x >= std::max(1u, d.width >> level) || y >= std::max(1u, d.height >> level)) return false;
+    ac_surf_info info{};
+    info.width = d.width;
+    info.height = d.height;
+    info.levels = static_cast<uint8_t>(d.mipmap_levels);
+    info.depth = info.array_size = info.samples = info.storage_samples = 1;
+    info.num_channels = 4;
+    offset = ac_surface_addr_from_coord(impl_->addrlib, &impl_->info, layout.radeon_surface(),
+                                        &info, level, x, y, 0, false);
+    return offset < layout.surf_size;
 }
 
 bool NativeSurfaceContext::build_image_descriptor(const NativeSurfaceLayout &layout,

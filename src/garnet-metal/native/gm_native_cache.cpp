@@ -919,6 +919,9 @@ PretranslateFgRc NativePretranslatePool::acquire_foreground(const Sha256Digest &
             }
             /* State == Queued: steal immediately on foreground with zero wait. */
             it->second.state = PretranslateState::Running;
+            const auto fifo_it = std::find(fifo_.begin(), fifo_.end(), key_hex);
+            if (fifo_it != fifo_.end())
+                fifo_.erase(fifo_it);
             work_payload = std::move(it->second.payload);
             stats_.fg_steals++;
             result_kind = PretranslateFgRc::Stolen;

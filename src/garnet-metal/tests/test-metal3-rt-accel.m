@@ -374,6 +374,91 @@ int main(int argc, char **argv) {
             finishOK(cb, @"refit_tlas");
         }
 
+        // 6a. Instance-count boundary coverage: <=4 instances (HPLOC cutover) and 65
+        // instances (non-multiple-of-64 residual leaf dispatch) with in-place and
+        // out-of-place TLAS refit.
+        const NSUInteger boundaryCounts[2] = {4u, 65u};
+        for (int bi = 0; bi < 2; ++bi) {
+            const NSUInteger bcount = boundaryCounts[bi];
+            MTLAccelerationStructureUserIDInstanceDescriptor *bdescs =
+                (MTLAccelerationStructureUserIDInstanceDescriptor *)calloc(
+                    (size_t)bcount, sizeof(MTLAccelerationStructureUserIDInstanceDescriptor));
+            require(bdescs != NULL, @"boundary TLAS descriptor allocation failed");
+            for (NSUInteger ii = 0; ii < bcount; ++ii) {
+                bdescs[ii].transformationMatrix = makeTransform((float)ii, 0.0f, 2.0f, 1.0f);
+                bdescs[ii].options = MTLAccelerationStructureInstanceOptionOpaque;
+                bdescs[ii].mask = 0xFFu;
+                bdescs[ii].intersectionFunctionTableOffset = 0u;
+                bdescs[ii].accelerationStructureIndex = (uint32_t)(ii & 1u);
+                bdescs[ii].userID = (uint32_t)ii;
+            }
+            id<MTLBuffer> bInst =
+                [dev newBufferWithBytes:bdescs
+                                 length:bcount * sizeof(MTLAccelerationStructureUserIDInstanceDescriptor)
+                                options:MTLResourceStorageModeShared];
+            free(bdescs);
+            require(bInst != nil, @"boundary TLAS instance buffer nil");
+
+            MTLInstanceAccelerationStructureDescriptor *bDesc =
+                [MTLInstanceAccelerationStructureDescriptor descriptor];
+            bDesc.instancedAccelerationStructures = @[ compactTriBlas, aabbBlas ];
+            bDesc.instanceCount = bcount;
+            bDesc.instanceDescriptorBuffer = bInst;
+            bDesc.instanceDescriptorBufferOffset = 0;
+            bDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
+            bDesc.usage = MTLAccelerationStructureUsageRefit;
+
+            MTLAccelerationStructureSizes bSizes =
+                [dev accelerationStructureSizesWithDescriptor:bDesc];
+            require(bSizes.accelerationStructureSize > 0 && bSizes.buildScratchBufferSize > 0 &&
+                    bSizes.refitScratchBufferSize > 0,
+                    [NSString stringWithFormat:@"boundary TLAS(%lu) sizes invalid", (unsigned long)bcount]);
+            id<MTLAccelerationStructure> bTlas =
+                [dev newAccelerationStructureWithSize:bSizes.accelerationStructureSize];
+            id<MTLAccelerationStructure> bRefit =
+                [dev newAccelerationStructureWithSize:bSizes.accelerationStructureSize];
+            MTLAccelerationStructureSizes bScratchSizes = bSizes;
+            if (bScratchSizes.refitScratchBufferSize < bScratchSizes.buildScratchBufferSize)
+                bScratchSizes.refitScratchBufferSize = bScratchSizes.buildScratchBufferSize;
+            id<MTLBuffer> bScratch =
+                [dev newBufferWithLength:bScratchSizes.refitScratchBufferSize
+                                 options:MTLResourceStorageModePrivate];
+            require(bTlas && bRefit && bScratch, @"boundary TLAS allocation failed");
+
+            {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+                [enc buildAccelerationStructure:bTlas
+                                     descriptor:bDesc
+                                  scratchBuffer:bScratch
+                            scratchBufferOffset:0];
+                [enc endEncoding];
+                finishOK(cb, @"build_boundary_tlas");
+            }
+            {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+                [enc refitAccelerationStructure:bTlas
+                                     descriptor:bDesc
+                                    destination:bRefit
+                                  scratchBuffer:bScratch
+                            scratchBufferOffset:0];
+                [enc endEncoding];
+                finishOK(cb, @"refit_boundary_tlas_out_of_place");
+            }
+            {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+                [enc refitAccelerationStructure:bRefit
+                                     descriptor:bDesc
+                                    destination:bRefit
+                                  scratchBuffer:bScratch
+                            scratchBufferOffset:0];
+                [enc endEncoding];
+                finishOK(cb, @"refit_boundary_tlas_in_place");
+            }
+        }
+
         // 7. Early ARC release safety: release inputs/scratch/temp AS before waiting on GPU.
         {
             id<MTLCommandBuffer> cb = [q commandBuffer];

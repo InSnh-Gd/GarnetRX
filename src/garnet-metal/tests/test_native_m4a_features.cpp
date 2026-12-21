@@ -685,6 +685,57 @@ void test_sparse_prt_page_table_ops_and_atomicity() {
     }
     EXPECT(saw_clear && saw_prt, "unmap emits AMDGPU_VA_OP_CLEAR + AMDGPU_VA_OP_MAP(PRT)");
 
+    /* A valid first request must roll back when a later request aliases a live page. */
+    const uint64_t before_alias_mapped = mgr.mapped_tile_count();
+    const uint32_t before_alias_alloc = mgr.heap_allocated_pages();
+    SparseTileState unmapped_before{};
+    SparseTileState mapped_before{};
+    EXPECT(mgr.query_tile_state(0u, 0u, 0u, 0u, 0u, unmapped_before) && !unmapped_before.mapped,
+           "alias rollback baseline: first tile unmapped");
+    EXPECT(mgr.query_tile_state(0u, 0u, 1u, 1u, 0u, mapped_before) && mapped_before.mapped,
+           "alias rollback baseline: second tile mapped");
+
+    SparseTileUpdateRequest alias_batch[2] = {};
+    alias_batch[0] = map_req;
+    alias_batch[0].origin_x = 0u;
+    alias_batch[0].origin_y = 0u;
+    alias_batch[0].width = 1u;
+    alias_batch[0].height = 1u;
+    alias_batch[0].use_explicit_heap_offset = true;
+    alias_batch[0].explicit_heap_offset = 20ull * 65536ull;
+    alias_batch[1] = alias_batch[0];
+    alias_batch[1].origin_x = 1u;
+    alias_batch[1].origin_y = 1u;
+    alias_batch[1].explicit_heap_offset = 3ull * 65536ull;
+    SparseBatchPlanResult r_alias = mgr.plan_and_apply_batch(alias_batch, 2u);
+    EXPECT(!r_alias.valid && r_alias.status == SparsePrtStatus::PhysicalPageConflict,
+           "live physical-page alias rejected");
+    SparseTileState unmapped_after{};
+    SparseTileState mapped_after{};
+    EXPECT(mgr.heap_allocated_pages() == before_alias_alloc &&
+           mgr.mapped_tile_count() == before_alias_mapped &&
+           mgr.query_tile_state(0u, 0u, 0u, 0u, 0u, unmapped_after) && !unmapped_after.mapped &&
+           mgr.query_tile_state(0u, 0u, 1u, 1u, 0u, mapped_after) &&
+           mapped_after.heap_page_index == mapped_before.heap_page_index,
+           "alias failure rolls back the entire batch");
+
+    /* Repeating an explicit mapping is a no-op and never consumes another page. */
+    SparseBatchPlanResult r_dup_map = mgr.plan_and_apply_batch(&alias_batch[0], 1u);
+    const uint32_t after_dup_map_pages = mgr.heap_allocated_pages();
+    const uint64_t after_dup_map_tiles = mgr.mapped_tile_count();
+    EXPECT(r_dup_map.valid && r_dup_map.tiles_mapped == 1u && !r_dup_map.va_ops.empty(),
+           "explicit mapping succeeds once");
+    SparseBatchPlanResult r_dup_noop = mgr.plan_and_apply_batch(&alias_batch[0], 1u);
+    EXPECT(r_dup_noop.valid && r_dup_noop.tiles_mapped == 0u && r_dup_noop.va_ops.empty() &&
+           mgr.heap_allocated_pages() == after_dup_map_pages &&
+           mgr.mapped_tile_count() == after_dup_map_tiles,
+           "duplicate explicit mapping is idempotent");
+    alias_batch[0].mode = SparseMapMode::Unmap;
+    alias_batch[0].use_explicit_heap_offset = false;
+    EXPECT(mgr.plan_and_apply_batch(&alias_batch[0], 1u).valid &&
+           mgr.heap_allocated_pages() == before_alias_alloc,
+           "duplicate mapping cleanup restores heap page count");
+
     /* Mip-tail explicit map/unmap + per-tile mip-tail rejection. */
     SparseTileUpdateRequest tail_tile_req{};
     tail_tile_req.mode = SparseMapMode::Map;
@@ -764,6 +815,60 @@ void test_sparse_prt_page_table_ops_and_atomicity() {
            "shadow copy reflects planned mapping");
     EXPECT(mgr.mapped_tile_count() == live_mapped && mgr.heap_allocated_pages() == live_pages,
            "live page table remains unchanged when deferred VM ioctl is not committed");
+
+    ++g_pass;
+}
+
+void test_sparse_tail_duplicate_and_conflict() {
+    using namespace gm::native;
+
+    struct PageCase {
+        SparsePageSize page_size;
+        uint64_t page_bytes;
+    };
+    static constexpr PageCase kCases[] = {
+        {SparsePageSize::Size16KiB, 16384ull},
+        {SparsePageSize::Size64KiB, 65536ull},
+    };
+    for (const PageCase &page_case : kCases) {
+        SparseTextureDesc desc{};
+        desc.texture_type = TextureType::Tex2D;
+        desc.pixel_format = PixelFormat::RGBA8Unorm;
+        desc.page_size = page_case.page_size;
+        desc.width = 512u;
+        desc.height = 512u;
+        desc.mipmap_levels = 5u;
+
+        NativeSparsePageTableManager mgr;
+        NativeVmVaOp init_op{};
+        SparseVmHazardFlags init_hazard{};
+        EXPECT(mgr.init(desc, 0x0000000C00000000ull, 11u, 16ull * page_case.page_bytes,
+                        init_op, init_hazard) == SparsePrtStatus::Ok,
+               "mip-tail conflict test initializes");
+
+        const uint64_t target_offset = 4ull * page_case.page_bytes;
+        SparseBatchPlanResult mapped = mgr.map_mip_tail(0u, true, target_offset);
+        EXPECT(mapped.valid && mgr.is_mip_tail_mapped(0u) && mgr.heap_allocated_pages() == 1u,
+               "explicit mip tail maps at requested page");
+        SparseBatchPlanResult duplicate = mgr.map_mip_tail(0u, true, target_offset);
+        EXPECT(duplicate.valid && duplicate.va_ops.empty() && mgr.heap_allocated_pages() == 1u,
+               "duplicate explicit mip-tail mapping is idempotent");
+        SparseBatchPlanResult automatic = mgr.map_mip_tail(0u);
+        EXPECT(automatic.valid && automatic.va_ops.empty() && mgr.heap_allocated_pages() == 1u,
+               "automatic duplicate mip-tail mapping is idempotent");
+        SparseBatchPlanResult misaligned = mgr.map_mip_tail(0u, true, 4096ull);
+        EXPECT(misaligned.status == SparsePrtStatus::MisalignedAddress &&
+               mgr.is_mip_tail_mapped(0u) && mgr.heap_allocated_pages() == 1u,
+               "repeated mip-tail mapping rejects a misaligned target");
+        SparseBatchPlanResult conflict =
+            mgr.map_mip_tail(0u, true, target_offset + page_case.page_bytes);
+        EXPECT(conflict.status == SparsePrtStatus::PhysicalPageConflict &&
+               mgr.is_mip_tail_mapped(0u) && mgr.heap_allocated_pages() == 1u,
+               "repeated mip-tail mapping rejects a conflicting heap offset");
+        SparseBatchPlanResult unmapped = mgr.unmap_mip_tail(0u);
+        EXPECT(unmapped.valid && !mgr.is_mip_tail_mapped(0u) && mgr.heap_allocated_pages() == 0u,
+               "mip tail unmaps after rejected duplicate mappings");
+    }
 
     ++g_pass;
 }
@@ -947,6 +1052,7 @@ int main() {
     test_tile_pm4_emission_hazards_and_all_skus();
     test_sparse_prt_geometry_and_mip_tail();
     test_sparse_prt_page_table_ops_and_atomicity();
+    test_sparse_tail_duplicate_and_conflict();
     test_fuzz_sparse_prt_and_mesh_tile_bounds();
 
     std::printf("test_native_m4a_features: pass=%d fail=%d\n", g_pass, g_fail);

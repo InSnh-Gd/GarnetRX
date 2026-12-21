@@ -36,6 +36,7 @@
 #include <vector>
 
 @interface NSObject (GarnetM5DeviceProbe)
+- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error;
 + (NSArray *)copyAllDevices;
 + (nullable id)createDefaultDeviceWithError:(NSError **)error;
 + (NSDictionary *)probeInfoWithError:(NSError **)error;
@@ -101,11 +102,49 @@ static int fail(const char *msg) {
     return 1;
 }
 
+static bool tiled_roundtrip(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                            MTLPixelFormat format, NSUInteger bpe, MTLSize size) {
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                width:512 height:512 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> src = [device newTextureWithDescriptor:td];
+    id<MTLTexture> dst = [device newTextureWithDescriptor:td];
+    const NSUInteger pitch = 256 * bpe, offset = 256, n = offset + pitch * size.height;
+    id<MTLBuffer> input = [device newBufferWithLength:n options:MTLResourceStorageModeShared];
+    id<MTLBuffer> output = [device newBufferWithLength:n options:MTLResourceStorageModeShared];
+    if (!src || !dst || !input || !output) return false;
+    auto *data = static_cast<uint8_t *>(input.contents);
+    std::memset(data, 0xa5, n);
+    std::memset(output.contents, 0xa5, n);
+    for (NSUInteger y = 0; y < size.height; ++y)
+        for (NSUInteger x = 0; x < size.width * bpe; ++x)
+            data[offset + y * pitch + x] = static_cast<uint8_t>(x * 13 + y * 37);
+
+    const MTLOrigin a = MTLOriginMake(16, 32, 0), b = MTLOriginMake(64, 80, 0);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+    [enc copyFromBuffer:input sourceOffset:offset sourceBytesPerRow:pitch sourceBytesPerImage:0
+             sourceSize:size toTexture:src destinationSlice:0 destinationLevel:0 destinationOrigin:a];
+    [enc copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:a sourceSize:size
+               toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:b];
+    [enc copyFromTexture:dst sourceSlice:0 sourceLevel:0 sourceOrigin:b sourceSize:size
+                toBuffer:output destinationOffset:offset destinationBytesPerRow:pitch destinationBytesPerImage:0];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        std::fprintf(stderr, "tiled copy: %s\n", cb.error.localizedDescription.UTF8String);
+        return false;
+    }
+    return std::memcmp(data, output.contents, n) == 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 3) {
             std::fprintf(stderr,
-                         "usage: %s <GarnetMetal_dylib> <test_m5.metallib> [raw_kernel.air]\n",
+                         "usage: %s <GarnetMetal_dylib> <test_m5.metallib> [raw_kernel.air | --library-only]\n",
                          argv[0]);
             return 2;
         }
@@ -144,6 +183,18 @@ int main(int argc, char **argv) {
                     [dev supportsFamily:MTLGPUFamilyMetal3] ? 1 : 0);
 
         if ([dev hasUnifiedMemory]) return fail("discrete GPU must report hasUnifiedMemory=NO");
+        id<MTLDevice> device = dev;
+        if (device.supportsRaytracing) return fail("unexpected ray tracing support");
+        if (device.sparseTileSizeInBytes != 65536 ||
+            [device sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize16] != 16384 ||
+            [device sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize64] != 65536 ||
+            [device sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize256] != 0)
+            return fail("unexpected sparse page sizes");
+        const MTLSize tile = [device sparseTileSizeWithTextureType:MTLTextureType2D
+                                                      pixelFormat:MTLPixelFormatRGBA8Unorm
+                                                      sampleCount:1 sparsePageSize:MTLSparsePageSize64];
+        if (tile.width != 128 || tile.height != 128 || tile.depth != 1)
+            return fail("unexpected sparse tile geometry");
         if ([dev supportsFamily:MTLGPUFamilyMetal3]) return fail("must report honest supportsFamily=NO");
         if (maxTG.width == 0 || maxTG.height == 0 || maxTG.depth == 0) return fail("invalid maxTG");
 
@@ -154,6 +205,49 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "FAIL: newLibraryWithURL: %s\n",
                          err ? err.localizedDescription.UTF8String : "nil");
             return 1;
+        }
+        if (rawAirPath && std::strcmp(rawAirPath, "--library-only") == 0) {
+            NSString *path = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES].percentEncodedPath;
+            NSURL *local = [NSURL URLWithString:path];
+            err = nil;
+            id<MTLLibrary> library = [device newLibraryWithURL:local error:&err];
+            if (!library || !library.functionNames.count ||
+                ![library.functionNames isEqualToArray:[libUrl functionNames]])
+                return fail("absolute URL path did not load the same functions");
+            for (NSString *invalid in @[@"relative.metallib", [@"//localhost" stringByAppendingString:path],
+                                        [path stringByAppendingString:@"?query"],
+                                        [path stringByAppendingString:@"#fragment"],
+                                        [path stringByAppendingString:@".missing"]]) {
+                err = nil;
+                if ([device newLibraryWithURL:[NSURL URLWithString:invalid] error:&err] || !err)
+                    return fail("invalid library URL must return an error");
+            }
+            MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+            err = nil;
+            if ([dev newComputePipelineStateWithDescriptor:desc error:&err] || !err)
+                return fail("empty compute descriptor accepted");
+            for (NSString *name in library.functionNames) {
+                id<MTLFunction> fn = [library newFunctionWithName:name];
+                if (fn.functionType != MTLFunctionTypeKernel) continue;
+                desc.computeFunction = fn;
+                desc.supportIndirectCommandBuffers = YES;
+                err = nil;
+                if ([dev newComputePipelineStateWithDescriptor:desc error:&err] || !err)
+                    return fail("unsupported indirect pipeline accepted");
+                desc.supportIndirectCommandBuffers = NO;
+                desc.stageInputDescriptor.attributes[0].format = MTLAttributeFormatFloat;
+                err = nil;
+                if ([dev newComputePipelineStateWithDescriptor:desc error:&err] || !err)
+                    return fail("unsupported stage input accepted");
+                [desc.stageInputDescriptor reset];
+                if (![dev newComputePipelineStateWithDescriptor:desc error:&err] || err)
+                    return fail(err.localizedDescription.UTF8String ?: "basic compute descriptor failed");
+                std::printf("PASS compute descriptor %s\n", name.UTF8String);
+                break;
+            }
+            if (!desc.computeFunction) return fail("expected a compute kernel");
+            std::puts("PASS library URL equivalence and five invalid inputs");
+            return 0;
         }
         NSData *mtlbData = [NSData dataWithContentsOfURL:url options:0 error:&err];
         if (!mtlbData) return fail("failed to read metallib bytes");
@@ -235,6 +329,19 @@ int main(int argc, char **argv) {
 
         id queue = [dev newCommandQueue];
         if (!queue) return fail("newCommandQueue returned nil");
+        const MTLPixelFormat formats[] = {MTLPixelFormatR8Uint, MTLPixelFormatR16Uint,
+                                          MTLPixelFormatRGBA8Unorm, MTLPixelFormatRG32Uint,
+                                          MTLPixelFormatRGBA32Uint};
+        NSUInteger bpe = 1;
+        for (auto format : formats) {
+            if (!tiled_roundtrip(device, queue, format, bpe, MTLSizeMake(128, 96, 1)) ||
+                !tiled_roundtrip(device, queue, format, bpe, MTLSizeMake(123, 91, 1))) {
+                std::fprintf(stderr, "failed format=%lu\n", static_cast<unsigned long>(format));
+                return fail("private texture blit or padding mismatch");
+            }
+            bpe *= 2;
+        }
+        std::puts("PASS private texture upload, copy and padded readback");
 
         uint32_t mismatches = 0u;
 

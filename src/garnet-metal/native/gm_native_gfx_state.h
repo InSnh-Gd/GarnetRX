@@ -120,6 +120,7 @@ typedef struct gm_native_gfx_raster_state {
     bool                              point_sprite_enable; /* Metal [[point_coord]] top-left */
     bool                              vs_writes_point_size;
     bool                              vs_writes_vrs_rate;
+    uint32_t                          linked_vs_out_cntl;
     uint8_t                           clip_distance_mask;  /* Bits 0..7 for [[clip_distance]] */
     uint8_t                           cull_distance_mask;  /* Bits 0..7 */
     float                             point_size_px;       /* Default 1.0f */
@@ -129,6 +130,23 @@ typedef struct gm_native_gfx_raster_state {
     bool                              line_diamond_exit;   /* DX10/Metal diamond exit rule */
     bool                              depth_bias_enable;
 } gm_native_gfx_raster_state_t;
+
+static inline gm_native_gfx_raster_state_t gm_native_gfx_default_metal_raster_state(void) {
+    gm_native_gfx_raster_state_t r = {};
+    r.front_face = GM_NATIVE_WINDING_CW;
+    r.cull_mode = GM_NATIVE_CULL_NONE;
+    r.fill_mode = GM_NATIVE_FILL_SOLID;
+    r.depth_clip_mode = GM_NATIVE_DEPTH_CLIP;
+    r.provoking_vertex = GM_NATIVE_PROVOKING_FIRST;
+    /* The negative viewport Y scale already accounts for the Metal framebuffer origin. */
+    r.y_flip = false;
+    r.point_size_px = 1.0f;
+    r.point_size_min_px = 1.0f;
+    r.point_size_max_px = 511.0f;
+    r.line_width_px = 1.0f;
+    r.line_diamond_exit = true;
+    return r;
+}
 
 typedef struct gm_native_gfx_stencil_face {
     gm_native_compare_func_t compare_func;
@@ -149,6 +167,7 @@ typedef struct gm_native_gfx_depth_stencil_state {
     gm_native_gfx_stencil_face_t back_stencil;
     bool                         early_z_enable;     /* DEPTH_BEFORE_SHADER / EARLY_Z_THEN_LATE_Z */
     bool                         ps_exports_depth;   /* Shader writes [[depth(...)]] */
+    bool                         ps_exports_stencil; /* Shader writes [[stencil]] */
     bool                         ps_uses_discard;    /* Shader calls discard_fragment() */
     bool                         alpha_to_coverage;  /* MTLRenderPipelineDescriptor.alphaToCoverageEnabled */
     bool                         alpha_to_one;
@@ -235,6 +254,7 @@ typedef struct gm_native_gfx_pipeline_state {
     uint32_t spi_ps_input_ena;
     uint32_t spi_ps_input_addr;
     uint32_t spi_ps_in_control;
+    uint32_t pa_cl_vs_out_cntl;
     uint32_t spi_ps_input_cntl[32];
     uint32_t num_ps_inputs;
     uint32_t vgt_gs_instance_cnt;
@@ -243,6 +263,10 @@ typedef struct gm_native_gfx_pipeline_state {
     uint32_t ge_ngg_subgrp_cntl;
     uint32_t ge_max_output_per_subgroup;
     bool     has_vrs_export;
+    bool     sample_shading;
+    uint32_t raster_samples;
+    bool     fs_uses_point_coord;
+    bool     vs_writes_point_size;
     bool     uses_dual_source_blend;
 } gm_native_gfx_pipeline_state_t;
 
@@ -1084,12 +1108,18 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
     const uint32_t vte_cntl = GM_NATIVE_PA_CL_VTE_DEFAULT_3D;
 
     /* PA_CL_VS_OUT_CNTL: clip/cull distances, point size, VRS export */
-    uint32_t vs_out = GM_NATIVE_PA_CL_VS_OUT_CLIP_DIST_MASK(rs->clip_distance_mask) |
-                      GM_NATIVE_PA_CL_VS_OUT_CULL_DIST_MASK(rs->cull_distance_mask);
+    uint32_t vs_out = rs->linked_vs_out_cntl
+                          ? rs->linked_vs_out_cntl
+                          : (GM_NATIVE_PA_CL_VS_OUT_CLIP_DIST_MASK(rs->clip_distance_mask) |
+                             GM_NATIVE_PA_CL_VS_OUT_CULL_DIST_MASK(rs->cull_distance_mask));
     if (rs->vs_writes_point_size)
-        vs_out |= GM_NATIVE_PA_CL_VS_OUT_USE_VTX_POINT_SIZE | GM_NATIVE_PA_CL_VS_OUT_MISC_VEC_ENA;
+        vs_out |= GM_NATIVE_PA_CL_VS_OUT_USE_VTX_POINT_SIZE |
+                  GM_NATIVE_PA_CL_VS_OUT_MISC_VEC_ENA |
+                  GM_NATIVE_PA_CL_VS_OUT_MISC_SIDE_BUS_ENA;
     if (rs->vs_writes_vrs_rate)
-        vs_out |= GM_NATIVE_PA_CL_VS_OUT_USE_VTX_VRS_RATE | GM_NATIVE_PA_CL_VS_OUT_MISC_VEC_ENA;
+        vs_out |= GM_NATIVE_PA_CL_VS_OUT_USE_VTX_VRS_RATE |
+                  GM_NATIVE_PA_CL_VS_OUT_MISC_VEC_ENA |
+                  GM_NATIVE_PA_CL_VS_OUT_MISC_SIDE_BUS_ENA;
     if ((rs->clip_distance_mask & 0x0Fu) != 0u || (rs->cull_distance_mask & 0x0Fu) != 0u)
         vs_out |= GM_NATIVE_PA_CL_VS_OUT_CCDIST0_VEC_ENA;
     if ((rs->clip_distance_mask & 0xF0u) != 0u || (rs->cull_distance_mask & 0xF0u) != 0u)
@@ -1097,6 +1127,11 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
 
     const uint32_t clip_seq[4] = { clip_cntl, vte_cntl, vs_out, sc_mode };
     if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028810_PA_CL_CLIP_CNTL, clip_seq, 4u)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
+        return false;
+    }
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028064_DB_VIEWPORT_CONTROL,
+                                   rs->depth_clip_mode == GM_NATIVE_DEPTH_CLAMP ? 0u : 1u)) {
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
     }
@@ -1485,13 +1520,16 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
     uint32_t db_shader_cntl = 0u;
     if (ds->ps_exports_depth)
         db_shader_cntl |= GM_NATIVE_DB_SC_Z_EXPORT_EN;
+    if (ds->ps_exports_stencil)
+        db_shader_cntl |= GM_NATIVE_DB_SC_STENCIL_TEST_VAL_EXPORT_EN;
     if (ds->ps_uses_discard)
         db_shader_cntl |= GM_NATIVE_DB_SC_KILL_EN;
 
-    if (ds->early_z_enable && !ds->ps_exports_depth && !ds->ps_uses_discard) {
+    const bool late_z = ds->ps_exports_depth || ds->ps_exports_stencil;
+    if (ds->early_z_enable && !late_z && !ds->ps_uses_discard) {
         db_shader_cntl |= GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_EARLY_Z_THEN_LATE_Z) |
                           GM_NATIVE_DB_SC_DEPTH_BEFORE_SHADER;
-    } else if (ds->ps_exports_depth) {
+    } else if (late_z) {
         db_shader_cntl |= GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_LATE_Z);
     } else {
         db_shader_cntl |= GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_EARLY_Z_THEN_LATE_Z);
@@ -1536,7 +1574,7 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
     enc->pass_depth_enabled = ds->depth_test_enable || ds->depth_write_enable;
     enc->pass_depth_write_enable = ds->depth_write_enable;
     enc->pass_stencil_enabled = ds->stencil_enable;
-    enc->pass_late_z = ds->ps_exports_depth;
+    enc->pass_late_z = late_z;
     ok = gm_native_gfx_apply_hiz_wa_if_needed(enc);
     return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
@@ -1701,6 +1739,7 @@ static inline bool gm_native_gfx_encoder_set_msaa_state(gm_native_gfx_encoder_t 
         return false;
 
     const uint32_t log_samples = gm_native_gfx_encode_samples_log2(sample_count);
+    static const uint32_t max_sample_dist[] = {0u, 4u, 6u, 7u};
     /* Matches Mesa radv_cmd_buffer.c GFX12 PA_SC_AA_CONFIG / DB_EQAA encoding. */
     const uint32_t pa_sc_aa_config =
         (sample_count > 1u) ? (log_samples | (log_samples << 20)) : 0u;
@@ -1727,6 +1766,7 @@ static inline bool gm_native_gfx_encoder_set_msaa_state(gm_native_gfx_encoder_t 
     const bool ok =
         gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0, sc_mode0) &&
         gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG, pa_sc_aa_config) &&
+        gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028C5C_PA_SC_SAMPLE_PROPERTIES, max_sample_dist[log_samples]) &&
         gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028078_DB_EQAA, db_eqaa) &&
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0, locs, sample_count == 8u ? 2u : 1u) &&
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028C08_PA_SC_AA_SAMPLE_LOCS_X1Y0_0, locs, sample_count == 8u ? 2u : 1u) &&
@@ -2038,6 +2078,26 @@ static inline bool gm_native_gfx_encoder_bind_baked_pipeline(
 
     if (pso)
         enc->pass_pipeline_exports_vrs = pso->has_vrs_export;
+    if (pso) {
+        const uint32_t log_samples = gm_native_gfx_encode_samples_log2(pso->raster_samples);
+        uint32_t sc1 = GM_NATIVE_PA_SC_MODE1_GFX12_DEFAULT;
+        if (enc->pass_has_hiz)
+            sc1 &= ~GM_NATIVE_PA_SC_MODE1_WALK_ALIGN8_PRIM_FITS_ST;
+        if (pso->sample_shading)
+            sc1 |= 1u << 16;
+        gm_native_gfx_encoder_begin_batch(enc);
+        const bool sample_ok =
+            gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028658_SPI_BARYC_CNTL,
+                                      pso->sample_shading ? (2u << 16) : 0u) &&
+            gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028848_PA_CL_VRS_CNTL,
+                                      pso->sample_shading ? 0x8200u : 0x8000u) &&
+            gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A4C_PA_SC_MODE_CNTL_1, sc1) &&
+            gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG,
+                                      log_samples | (log_samples << 20) |
+                                      (pso->sample_shading ? log_samples << 30 : 0u));
+        if (!gm_native_gfx_encoder_end_batch(enc) || !sample_ok)
+            return false;
+    }
     return !enc->chain->overflowed;
 }
 
@@ -2125,11 +2185,44 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
         pso->spi_shader_pos_format ? pso->spi_shader_pos_format : 4u, /* POS0 = 4COMP */
         pso->spi_shader_z_format,
         has_ps ? pso->spi_shader_col_format : 0u,
-        0u, /* SPI_BARYC_CNTL */
+        pso->sample_shading ? (2u << 16) : 0u, /* SPI_BARYC_CNTL */
         has_ps ? pso->spi_ps_input_ena : 0u,
         has_ps ? pso->spi_ps_input_addr : 0u
     };
     if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT, spi_blk, 7u)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
+        return false;
+    }
+    if (pso->sample_shading) {
+        const uint32_t log_samples = gm_native_gfx_encode_samples_log2(pso->raster_samples);
+        uint32_t sc1 = GM_NATIVE_PA_SC_MODE1_GFX12_DEFAULT;
+        if (enc->pass_has_hiz)
+            sc1 &= ~GM_NATIVE_PA_SC_MODE1_WALK_ALIGN8_PRIM_FITS_ST;
+        sc1 |= 1u << 16;
+        if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028848_PA_CL_VRS_CNTL, 0x8200u) ||
+            !gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A4C_PA_SC_MODE_CNTL_1, sc1) ||
+            !gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG,
+                                       log_samples | (log_samples << 20) |
+                                       (log_samples << 30))) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
+            return false;
+        }
+    } else {
+        const uint32_t log_samples = gm_native_gfx_encode_samples_log2(pso->raster_samples);
+        if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028848_PA_CL_VRS_CNTL, 0x8000u) ||
+            !gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028658_SPI_BARYC_CNTL, 0u) ||
+            !gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A4C_PA_SC_MODE_CNTL_1,
+                                       enc->pass_has_hiz
+                                           ? (GM_NATIVE_PA_SC_MODE1_GFX12_DEFAULT &
+                                              ~GM_NATIVE_PA_SC_MODE1_WALK_ALIGN8_PRIM_FITS_ST)
+                                           : GM_NATIVE_PA_SC_MODE1_GFX12_DEFAULT) ||
+            !gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG,
+                                       log_samples | (log_samples << 20))) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
+            return false;
+        }
+    }
+    if (!enc->chain || enc->chain->overflowed) {
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
     }

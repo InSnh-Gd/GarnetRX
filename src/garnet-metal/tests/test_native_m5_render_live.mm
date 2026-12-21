@@ -101,10 +101,164 @@ static IOSurfaceRef create_bgra_iosurface(uint32_t w, uint32_t h) {
     return IOSurfaceCreate((__bridge CFDictionaryRef)props);
 }
 
+static int test_vertex_formats(id<MTLDevice> device, bool reference) {
+    NSString *source = @R"metal(
+#include <metal_stdlib>
+using namespace metal;
+struct V { float4 position [[position]]; float4 value; };
+struct F { float4 x [[attribute(0)]]; };
+struct I { int4 x [[attribute(0)]]; };
+struct U { uint4 x [[attribute(0)]]; };
+inline V make_v(uint i, float4 x) {
+    return {float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1), x};
+}
+vertex V vf(F v [[stage_in]], uint i [[vertex_id]]) { return make_v(i,v.x); }
+vertex V vi(I v [[stage_in]], uint i [[vertex_id]]) { return make_v(i,float4(v.x)); }
+vertex V vu(U v [[stage_in]], uint i [[vertex_id]]) { return make_v(i,float4(v.x)); }
+fragment float4 read_value(V v [[stage_in]]) { return v.value; }
+)metal";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&err];
+    if (!lib) return fail(err.localizedDescription.UTF8String);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                width:32 height:32 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+    if (!tex || !queue) return fail("vertex test target unavailable");
+
+    unsigned passed = 0, total = 0;
+    auto draw = [&](MTLVertexFormat format, NSString *vs, const void *data, unsigned bytes,
+                    const float *expected, bool instanced = false, bool truncated = false) -> bool {
+        ++total;
+        MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+        vd.attributes[0].format = format;
+        vd.attributes[0].bufferIndex = 1;
+        vd.attributes[0].offset = 4;
+        vd.layouts[1].stride = 24;
+        vd.layouts[1].stepFunction = instanced ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+        vd.layouts[1].stepRate = instanced ? 2 : 1;
+        MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+        id<MTLFunction> vertex = [lib newFunctionWithName:vs];
+        id<MTLFunction> fragment = [lib newFunctionWithName:@"read_value"];
+        if (!vertex || !fragment) return false;
+        desc.vertexFunction = vertex;
+        desc.fragmentFunction = fragment;
+        desc.vertexDescriptor = vd;
+        desc.colorAttachments[0].pixelFormat = td.pixelFormat;
+        NSError *error = nil;
+        id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+        if (!pso) {
+            std::fprintf(stderr, "vertex fmt=%lu pipeline: %s\n", (unsigned long)format, error.localizedDescription.UTF8String);
+            // Collect the remaining reference results. Failed pipelines still count against total.
+            return reference;
+        }
+        // A complete final record ends exactly at the logical buffer boundary.
+        unsigned records = instanced ? 2 : 3;
+        unsigned length = truncated ? 20 + bytes - 1 : 20 + (records - 1) * 24 + bytes;
+        id<MTLBuffer> buf = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+        if (!buf || !buf.contents) return false;
+        auto *base = static_cast<uint8_t *>(buf.contents);
+        std::memset(base, truncated ? 0x3f : 0, length);
+        for (unsigned i = instanced ? 1 : 0; !truncated && i < records; i++)
+            std::memcpy(base + 20 + i * 24, data, bytes);
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = tex;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+        if (!enc) return false;
+        [enc setRenderPipelineState:pso];
+        [enc setVertexBuffer:buf offset:16 atIndex:1];
+        [enc setViewport:(MTLViewport){0,0,32,32,0,1}];
+        [enc setScissorRect:(MTLScissorRect){0,0,32,32}];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:instanced ? 3 : 1];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr, "vertex fmt=%lu submit: %s\n", (unsigned long)format, cb.error.localizedDescription.UTF8String);
+            return false;
+        }
+        _Float16 pixels[32 * 32 * 4] = {};
+        [tex getBytes:pixels bytesPerRow:256 fromRegion:MTLRegionMake2D(0,0,32,32) mipmapLevel:0];
+        unsigned bad = 0;
+        for (unsigned i = 0; i < 32 * 32 * 4; ++i) {
+            float value = pixels[i];
+            if (!std::isfinite(value) || std::fabs(value - expected[i % 4]) > 0.0005f) ++bad;
+        }
+        std::printf("vertex fmt=%lu divisor=%u truncated=%d actual=%g,%g,%g,%g expected=%g,%g,%g,%g mismatches=%u\n",
+                    (unsigned long)format, instanced ? 2 : 1, truncated, (double)pixels[0], (double)pixels[1],
+                    (double)pixels[2], (double)pixels[3], expected[0], expected[1], expected[2], expected[3], bad);
+        if (!bad) ++passed;
+        return true;
+    };
+    auto series = [&](MTLVertexFormat scalar, MTLVertexFormat pair, NSString *vs, auto input,
+                      const float *values) {
+        for (unsigned n = 1; n <= 4; ++n) {
+            float expected[] = {0, 0, 0, 1};
+            std::memcpy(expected, values, n * sizeof(float));
+            auto fmt = n == 1 ? scalar : static_cast<MTLVertexFormat>(pair + n - 2);
+            if (!draw(fmt, vs, input, n * sizeof(*input), expected)) return false;
+        }
+        return true;
+    };
+    const float positive[] = {3, 17, 65, 121};
+    const float negative[] = {-7, 19, -63, 115};
+    const float values[] = {0.25f, -0.5f, 0.75f, 0.125f};
+    const uint8_t u8[] = {3, 17, 65, 121};
+    const int8_t s8[] = {-7, 19, -63, 115};
+    const uint16_t u16[] = {3, 17, 65, 121};
+    const int16_t s16[] = {-7, 19, -63, 115};
+    const uint32_t u32[] = {3, 17, 65, 121};
+    const int32_t s32[] = {-7, 19, -63, 115};
+    const _Float16 half[] = {0.25, -0.5, 0.75, 0.125};
+    const uint8_t un8[] = {255, 85, 170, 51};
+    const uint16_t un16[] = {65535, 21845, 43690, 13107};
+    const float unorm[] = {1, 1.f/3, 2.f/3, 0.2f};
+    const int8_t sn8[] = {-128, 127, -63, 32};
+    const int16_t sn16[] = {-32768, 32767, -16383, 8192};
+    const float snorm8[] = {-1, 1, -63.f/127, 32.f/127};
+    const float snorm16[] = {-1, 1, -16383.f/32767, 8192.f/32767};
+    if (!series(MTLVertexFormatUChar, MTLVertexFormatUChar2, @"vu", u8, positive) ||
+        !series(MTLVertexFormatChar, MTLVertexFormatChar2, @"vi", s8, negative) ||
+        !series(MTLVertexFormatUShort, MTLVertexFormatUShort2, @"vu", u16, positive) ||
+        !series(MTLVertexFormatShort, MTLVertexFormatShort2, @"vi", s16, negative) ||
+        !series(MTLVertexFormatUInt, MTLVertexFormatUInt2, @"vu", u32, positive) ||
+        !series(MTLVertexFormatInt, MTLVertexFormatInt2, @"vi", s32, negative) ||
+        !series(MTLVertexFormatHalf, MTLVertexFormatHalf2, @"vf", half, values) ||
+        !series(MTLVertexFormatFloat, MTLVertexFormatFloat2, @"vf", values, values) ||
+        !series(MTLVertexFormatUCharNormalized, MTLVertexFormatUChar2Normalized, @"vf", un8, unorm) ||
+        !series(MTLVertexFormatUShortNormalized, MTLVertexFormatUShort2Normalized, @"vf", un16, unorm) ||
+        !series(MTLVertexFormatCharNormalized, MTLVertexFormatChar2Normalized, @"vf", sn8, snorm8) ||
+        !series(MTLVertexFormatShortNormalized, MTLVertexFormatShort2Normalized, @"vf", sn16, snorm16))
+        return 1;
+    const struct { MTLVertexFormat format; uint32_t bits; float expected[4]; } packed[] = {
+        {MTLVertexFormatUChar4Normalized_BGRA, 0x33ff55aa, {1, 1.f/3, 2.f/3, 0.2f}},
+        {MTLVertexFormatUInt1010102Normalized, 1023u | (341u << 10) | (682u << 20) | (2u << 30),
+         {1, 1.f/3, 2.f/3, 2.f/3}},
+        {MTLVertexFormatInt1010102Normalized, 512u | (511u << 10) | (256u << 20) | (2u << 30),
+         {-1, 1, 256.f/511, -1}},
+        {MTLVertexFormatFloatRG11B10, (13u << 6) | (14u << 17) | (15u << 27), {0.25, 0.5, 1, 1}},
+        {MTLVertexFormatFloatRGB9E5, 64u | (128u << 9) | (256u << 18) | (16u << 27), {0.25, 0.5, 1, 1}},
+    };
+    if (!draw(MTLVertexFormatFloat4, @"vf", values, 16, values, true)) return 1;
+    for (const auto &p : packed)
+        if (!draw(p.format, @"vf", &p.bits, 4, p.expected)) return 1;
+    const float fallback[] = {0, 0, 0, 1};
+    if (!reference && !draw(MTLVertexFormatFloat4, @"vf", values, 16, fallback, false, true)) return 1;
+    std::printf("vertex cases %u/%u\n", passed, total);
+    return passed == total ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc == 2 && !std::strcmp(argv[1], "--vertex-reference"))
+            return test_vertex_formats(MTLCreateSystemDefaultDevice(), true);
         if (argc < 3) {
-            std::fprintf(stderr, "usage: %s <GarnetMetal_dylib> <test_m5_render.metallib>\n", argv[0]);
+            std::fprintf(stderr, "usage: %s <GarnetMetal_dylib> <test_m5_render.metallib|--vertex-formats>\n       %s --vertex-reference\n", argv[0], argv[0]);
             return 2;
         }
         void *handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -126,6 +280,7 @@ int main(int argc, char **argv) {
                     [dev name].UTF8String, [dev supportsFamily:MTLGPUFamilyMetal3] ? 1 : 0);
         if ([dev supportsFamily:MTLGPUFamilyMetal3]) return fail("supportsFamily must stay honest NO");
 
+        if (!std::strcmp(argv[2], "--vertex-formats")) return test_vertex_formats(dev, false);
         id queue = [dev newCommandQueue];
         if (!queue) return fail("newCommandQueue failed");
 

@@ -282,10 +282,30 @@ static int test_dcn_dml_parity_and_planar_all_skus() {
               p010.planes[1].width == 1920u && p010.planes[1].height == 1080u &&
               p010.planes[1].bpe == 4u && p010.planes[1].surface_layout.valid);
 
-        /* Overlapping UV offset or insufficient alloc_size MUST fail closed. */
-        const PlanarYcbcrDescriptor bad_p010 = plan_planar_ycbcr_iosurface(
-            ctx, kIosFourccP010_x420, 1920u, 1080u, 3840u, 3840u, 4096ull, 3840ull * 1080ull);
-        CHECK(!bad_p010.valid);
+        /* Odd 4:2:0 dimensions retain the last chroma pair and row, even with
+         * different padded pitches and a gap between the two planes. */
+        for (uint32_t format : {kIosFourccNV12_420f, kIosFourccP010_x420}) {
+            const bool ten_bit = format == kIosFourccP010_x420;
+            const uint32_t y_pitch = ten_bit ? 80u : 48u;
+            const uint32_t uv_pitch = ten_bit ? 96u : 64u;
+            const uint64_t y_end = y_pitch * 19u;
+            const uint64_t uv_start = y_end + 16u;
+            const uint64_t end = uv_start + uv_pitch * 10u;
+            auto plan = [&](uint64_t offset, uint64_t size) {
+                return plan_planar_ycbcr_iosurface(ctx, format, 37u, 19u, y_pitch,
+                                                   uv_pitch, offset, size);
+            };
+            const auto odd = plan(uv_start, end);
+            CHECK(odd.valid && odd.bit_depth == (ten_bit ? 10u : 8u));
+            CHECK(odd.full_range == !ten_bit && odd.total_bytes == end);
+            CHECK(odd.planes[0].plane_bytes == y_end);
+            CHECK(odd.planes[1].width == 19u && odd.planes[1].height == 10u);
+            CHECK(odd.planes[1].byte_offset == uv_start &&
+                  odd.planes[1].plane_bytes == end - uv_start);
+            CHECK(!plan(y_end - 4u, end).valid);
+            CHECK(!plan(uv_start, end - 1u).valid);
+            CHECK(!plan(uv_start - 1u, end).valid);
+        }
     }
 
     ++g_suites_passed;

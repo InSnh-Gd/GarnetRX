@@ -557,6 +557,8 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
                                        reqdWGSize2:wg[2]
                               maxTotalThreadsPerTG:[baseFn gmMaxTotalThreadsPerTG]
                                requiresSimdgroup32:[baseFn gmRequiresSimdgroup32]];
+    specFn.gmComputeResources = baseFn.gmComputeResources;
+    if (bindings.empty()) specFn.gmMatmulGrid = baseFn.gmMatmulGrid;
     [specFn gmSetFuncConstants:bindings hash:fcHash];
     return specFn;
 }

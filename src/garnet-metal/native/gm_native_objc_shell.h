@@ -59,6 +59,21 @@ __attribute__((visibility("default")))
  * Apple* families always return NO; Metal4 always returns NO in WindowServer.
  * GARNET_NATIVE_CAP_OVERRIDE=1 (default OFF; ignored in WindowServer) is
  * strictly diagnostic-only for isolated real-app gap probing. */
+- (BOOL)supportsRaytracing;
+
+/* Pure-native BVH8 memory sizing for primitive/instance descriptors.
+ * Returns zero sizes for unsupported descriptors; RT execution stays fail-closed. */
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor;
+
+- (NSUInteger)sparseTileSizeInBytes;
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)pageSize API_AVAILABLE(macos(13.0));
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
+                             pixelFormat:(MTLPixelFormat)pixelFormat
+                             sampleCount:(NSUInteger)sampleCount;
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
+                             pixelFormat:(MTLPixelFormat)pixelFormat
+                             sampleCount:(NSUInteger)sampleCount
+                          sparsePageSize:(MTLSparsePageSize)pageSize API_AVAILABLE(macos(13.0));
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily;
 
 /* Detailed pure-native device, BAR, subsystem, and telemetry snapshot. */

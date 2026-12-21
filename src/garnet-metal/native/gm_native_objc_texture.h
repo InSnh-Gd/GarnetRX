@@ -167,6 +167,11 @@ __attribute__((visibility("hidden")))
 
 namespace gm::native::mtl {
 
+NSError * _Nullable submit_image_copy(GarnetDeviceCore &core,
+                                       GarnetNativeTexture * _Nullable src, MTLOrigin srcOrigin,
+                                       GarnetNativeTexture * _Nullable dst, MTLOrigin dstOrigin,
+                                       MTLSize size, uint64_t bufferVA, uint64_t pitch);
+
 /* Texture<->buffer and texture<->texture blit recorders (invoked by BlitCommandEncoder). */
 void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
                             id sourceBuffer, NSUInteger sourceOffset,

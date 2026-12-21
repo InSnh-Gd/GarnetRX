@@ -377,6 +377,485 @@ bool compile_bvh8_entry(const struct radeon_info &rad_info,
     return true;
 }
 
+/* Host planner regressions for GFX12 BVH8 build/refit/compact dispatch planning.
+ * These run in both --compile-only and live modes (no GPU device required). */
+using namespace gm::native;
+
+uint32_t planner_default_wg_x(NativeRtBvh8Pass pass) {
+    using P = gm::native::NativeRtBvh8Pass;
+    switch (pass) {
+    case P::MortonSort32:
+    case P::MortonSort64: return gm::native::kNativeRtMortonWorkgroupSize;
+    case P::PairTriangles:
+    case P::IdPrefixSum: return gm::native::kNativeRtPairTriWorkgroupSize;
+    case P::Ploc: return gm::native::kNativeRtPlocWorkgroupSize;
+    default: return 64u;
+    }
+}
+
+bool planner_make_bundle(Gmnirb1Bundle &out, NativeRtBvh8Pass break_pass = NativeRtBvh8Pass::Count,
+                         uint32_t break_flags = GMNIRB1_FLAG_NONE, uint32_t break_wg = 0u) {
+    Gmnirb1Builder builder(0xA5A5123456789ABCull, "m4b-planner-regression");
+    for (uint8_t p = 0u; p < static_cast<uint8_t>(NativeRtBvh8Pass::Count); ++p) {
+        const auto pass = static_cast<NativeRtBvh8Pass>(p);
+        Gmnirb1EntryInput in{};
+        in.name = native_rt_bvh8_pass_entry_name(pass);
+        in.kind = native_rt_bvh8_pass_expected_kind(pass);
+        in.variant_key = 0x1000ull + p;
+        in.workgroup_size[0] = (pass == break_pass && break_wg != 0u) ? break_wg
+                                                                      : planner_default_wg_x(pass);
+        in.workgroup_size[1] = 1u;
+        in.workgroup_size[2] = 1u;
+        if (pass == break_pass && break_wg == 0u)
+            in.flags = break_flags;
+        else
+            in.flags = native_rt_bvh8_pass_requires_wave64(pass) ? GMNIRB1_FLAG_REQUIRE_WAVE64
+                                                                 : GMNIRB1_FLAG_NONE;
+        in.nir_bytes = {0x4Eu, 0x49u, 0x52u, 0x31u, p, 0x12u, 0x34u, 0x56u};
+        if (builder.add_entry(in) != Gmnirb1Status::Ok)
+            return false;
+    }
+    std::vector<uint8_t> bytes;
+    if (builder.finalize(bytes) != Gmnirb1Status::Ok)
+        return false;
+    return out.load_from_bytes(std::move(bytes), 0xA5A5123456789ABCull) == Gmnirb1Status::Ok;
+}
+
+void planner_make_shaders(NativeRtBvh8PassShader out[static_cast<size_t>(NativeRtBvh8Pass::Count)]) {
+    for (uint8_t p = 0u; p < static_cast<uint8_t>(NativeRtBvh8Pass::Count); ++p) {
+        const auto pass = static_cast<NativeRtBvh8Pass>(p);
+        auto &s = out[p];
+        s = {};
+        s.pass = pass;
+        s.code_va = 0x0000000400000000ull + static_cast<uint64_t>(p) * 4096ull;
+        s.rsrc1 = 0x002C0041u;
+        s.rsrc2 = 0x0000008Cu;
+        s.rsrc3 = 0x00000100u;
+        s.workgroup_size[0] = planner_default_wg_x(pass);
+        s.workgroup_size[1] = 1u;
+        s.workgroup_size[2] = 1u;
+        s.wave_size = 64u;
+        s.elf_e_flags = GM_NATIVE_EF_AMDGPU_MACH_GFX1201;
+        s.lds_bytes = 0u;
+        s.valid = true;
+    }
+}
+
+gm_native_gpu_profile_t planner_gpu_profile() {
+    gm_native_gpu_profile_t prof = {};
+    gm_native_gpu_profile_from_geometry(&prof, GM_NATIVE_GC_12_0_0_NAVI44, 4u, 64u);
+    return prof;
+}
+
+NativeRtBvh8BuildRequest planner_base_blas_req(uint32_t prims, NativeRtBuildMode mode) {
+    NativeRtBvh8BuildRequest req{};
+    req.level = NativeRtAsLevel::Blas;
+    req.mode = mode;
+    req.require_va_validation = true;
+    req.dst_as_va = 0x0000000100000000ull;
+    req.dst_as_capacity = 64ull * 1024ull * 1024ull;
+    req.scratch_va = 0x0000000120000000ull;
+    req.scratch_capacity = 64ull * 1024ull * 1024ull;
+    NativeRtGeometryDesc g{};
+    g.kind = NativeRtGeometryKind::Triangles;
+    g.primitive_count = prims;
+    g.vertex_stride = 12u;
+    g.data_va = 0x0000000140000000ull;
+    req.geometries.push_back(g);
+    return req;
+}
+
+struct PlannerPm4Summary {
+    bool valid = false;
+    uint32_t indirect_total = 0u;
+    uint32_t indirect_thread_dims = 0u;
+    uint32_t indirect_w64 = 0u;
+    uint32_t indirect_partial_tg = 0u;
+    uint32_t leaf_full_ok = 0u;
+    uint32_t leaf_rem_ok = 0u;
+    uint32_t encode_direct_total = 0u;
+    uint32_t encode_ordered = 0u;
+    uint32_t update_indirect_total = 0u;
+    uint32_t update_ordered = 0u;
+};
+
+uint32_t planner_pass_index(uint64_t code_va) {
+    constexpr uint64_t kCodeBase = 0x0000000400000000ull;
+    constexpr uint32_t kNoPass = std::numeric_limits<uint32_t>::max();
+    if (code_va < kCodeBase)
+        return kNoPass;
+    const uint64_t delta = code_va - kCodeBase;
+    if ((delta % 4096ull) != 0ull)
+        return kNoPass;
+    const uint64_t idx = delta / 4096ull;
+    return (idx < static_cast<uint64_t>(NativeRtBvh8Pass::Count)) ? static_cast<uint32_t>(idx)
+                                                                 : kNoPass;
+}
+
+PlannerPm4Summary planner_scan_pm4(const std::vector<uint32_t> &dw) {
+    PlannerPm4Summary st{};
+    if (dw.empty() || (dw.size() % 8u) != 0u)
+        return st;
+    uint64_t pgm_lo = 0ull, pgm_hi = 0ull;
+    uint32_t threads_x = 0u, start_x = 0u;
+    size_t i = 0u;
+    while (i < dw.size()) {
+        const uint32_t hdr = dw[i];
+        if (hdr == GM_NATIVE_PM4_PKT3_NOP1) {
+            ++i;
+            continue;
+        }
+        const uint32_t type = (hdr >> 30u) & 3u;
+        const uint32_t count = ((hdr >> 16u) & 0x3FFFu) + 1u;
+        const uint32_t op = (hdr >> 8u) & 0xFFu;
+        if (type != GM_NATIVE_PM4_TYPE3 || i + 1u + count > dw.size())
+            return st;
+        if (op == GM_NATIVE_PM4_OP_SET_SH_REG && count >= 2u) {
+            const uint32_t reg = GM_NATIVE_GFX12_SH_REG_BASE + (dw[i + 1u] << 2u);
+            const uint32_t nvals = count - 1u;
+            if (reg == GM_NATIVE_R_00B830_COMPUTE_PGM_LO && nvals >= 2u) {
+                pgm_lo = dw[i + 2u];
+                pgm_hi = dw[i + 3u];
+            } else if (reg == GM_NATIVE_R_00B81C_COMPUTE_NUM_THREAD_X && nvals >= 1u) {
+                threads_x = dw[i + 2u];
+            } else if (reg == GM_NATIVE_R_00B810_COMPUTE_START_X && nvals >= 1u) {
+                start_x = dw[i + 2u];
+            }
+        } else if (op == GM_NATIVE_PM4_OP_DISPATCH_DIRECT && count == 4u) {
+            const uint64_t code_va = (pgm_hi << 40u) | (pgm_lo << 8u);
+            const uint32_t pass_idx = planner_pass_index(code_va);
+            const uint32_t x = dw[i + 1u];
+            const uint32_t init = dw[i + 4u];
+            if (pass_idx == static_cast<uint32_t>(NativeRtBvh8Pass::Leaf)) {
+                if (x == 1u && threads_x == 64u && start_x == 0u &&
+                    (init & GM_NATIVE_DISP_FORCE_START_AT_000) != 0u &&
+                    (init & GM_NATIVE_DISP_PARTIAL_TG_EN) == 0u) {
+                    st.leaf_full_ok++;
+                }
+                if (x == 2u && threads_x == 36u && start_x == 1u &&
+                    (init & GM_NATIVE_DISP_FORCE_START_AT_000) == 0u &&
+                    (init & GM_NATIVE_DISP_PARTIAL_TG_EN) == 0u) {
+                    st.leaf_rem_ok++;
+                }
+            }
+            if (pass_idx == static_cast<uint32_t>(NativeRtBvh8Pass::Encode) ||
+                pass_idx == static_cast<uint32_t>(NativeRtBvh8Pass::EncodeGeneric) ||
+                pass_idx == static_cast<uint32_t>(NativeRtBvh8Pass::EncodeOffsets) ||
+                pass_idx == static_cast<uint32_t>(NativeRtBvh8Pass::EncodePair)) {
+                st.encode_direct_total++;
+                if ((init & GM_NATIVE_DISP_ORDER_MODE) == 0u)
+                    st.encode_ordered++;
+            }
+        } else if (op == GM_NATIVE_PM4_OP_DISPATCH_INDIRECT && count == 3u) {
+            const uint64_t code_va = (pgm_hi << 40u) | (pgm_lo << 8u);
+            const uint32_t pass_idx = planner_pass_index(code_va);
+            const uint32_t init = dw[i + 3u];
+            st.indirect_total++;
+            if (init & (1u << 5u))
+                st.indirect_thread_dims++;
+            if (init & GM_NATIVE_DISP_PARTIAL_TG_EN)
+                st.indirect_partial_tg++;
+            if ((init & GM_NATIVE_DISP_CS_W32_EN) == 0u)
+                st.indirect_w64++;
+            if (pass_idx == static_cast<uint32_t>(NativeRtBvh8Pass::Update)) {
+                st.update_indirect_total++;
+                if ((init & GM_NATIVE_DISP_ORDER_MODE) == 0u)
+                    st.update_ordered++;
+            }
+        }
+        i += 1u + count;
+    }
+    st.valid = (i == dw.size());
+    return st;
+}
+
+bool run_m4b_planner_regressions() {
+    using namespace gm::native;
+
+    /* Seven baked GFX12 BVH8 specialization constants: ABI layout locks + Wave64. */
+    M4B_CHECK(sizeof(NativeRtBvh8AccelHeader) == 184u &&
+                  offsetof(NativeRtBvh8AccelHeader, aabb) == 8u &&
+                  offsetof(NativeRtBvh8AccelHeader, root_flags) == 4u &&
+                  offsetof(NativeRtBvh8AccelHeader, type) == 112u &&
+                  kNativeRtWave64SubgroupSize == 64u &&
+                  kNativeRtMortonWorkgroupSize == 512u &&
+                  kNativeRtMortonKvsPerThread == 2u,
+              "seven BVH8 specialization constants layout");
+    uint32_t class_b_w64 = 0u;
+    for (uint8_t p = 0u; p < static_cast<uint8_t>(NativeRtBvh8Pass::Count); ++p) {
+        const auto pass = static_cast<NativeRtBvh8Pass>(p);
+        if (pass == NativeRtBvh8Pass::InstanceTranspose)
+            continue;
+        M4B_CHECK(native_rt_bvh8_pass_expected_kind(pass) == kGmnirb1KindClassBRtBvh8 &&
+                      native_rt_bvh8_pass_requires_wave64(pass),
+                  "Class B BVH8 pass requires Wave64");
+        ++class_b_w64;
+    }
+    M4B_CHECK(class_b_w64 == 22u, "Class B BVH8 pass count");
+
+    Gmnirb1Bundle bundle;
+    M4B_CHECK(planner_make_bundle(bundle), "build planner regression bundle");
+    const Gmnirb1EntryView *view = nullptr;
+    M4B_CHECK(native_rt_bvh8_select_bundle_entry(bundle, NativeRtBvh8Pass::Leaf, &view) ==
+                  NativeRtBvh8Status::Ok && view != nullptr,
+              "select leaf entry");
+    M4B_CHECK(native_rt_bvh8_select_bundle_entry(bundle, NativeRtBvh8Pass::EncodeGeneric, &view) ==
+                  NativeRtBvh8Status::Ok && view != nullptr &&
+                  view->variant_key == 0x1000ull + static_cast<uint64_t>(NativeRtBvh8Pass::EncodeGeneric),
+              "select non-batch Encode variant");
+    M4B_CHECK(native_rt_bvh8_select_bundle_entry(bundle, NativeRtBvh8Pass::EncodeOffsets, &view) ==
+                  NativeRtBvh8Status::Ok && view != nullptr &&
+                  view->variant_key == 0x1000ull + static_cast<uint64_t>(NativeRtBvh8Pass::EncodeOffsets),
+              "select leaf-offset Encode variant");
+    Gmnirb1Bundle bad_w32, bad_wg;
+    M4B_CHECK(planner_make_bundle(bad_w32, NativeRtBvh8Pass::Leaf, GMNIRB1_FLAG_REQUIRE_WAVE32) &&
+                  native_rt_bvh8_select_bundle_entry(bad_w32, NativeRtBvh8Pass::Leaf, &view) ==
+                      NativeRtBvh8Status::BundleWave64Violation,
+              "reject Wave32 Class B leaf entry");
+    M4B_CHECK(planner_make_bundle(bad_wg, NativeRtBvh8Pass::Leaf, GMNIRB1_FLAG_REQUIRE_WAVE64, 32u) &&
+                  native_rt_bvh8_select_bundle_entry(bad_wg, NativeRtBvh8Pass::Leaf, &view) ==
+                      NativeRtBvh8Status::BundleWave64Violation,
+              "reject non-Wave64-multiple leaf workgroup");
+
+    /* Instance-bearing builds always use HPLOC + 64-bit Morton keys (RADV parity). */
+    {
+        NativeRtBvh8BuildRequest req{};
+        req.level = NativeRtAsLevel::Tlas;
+        req.mode = NativeRtBuildMode::Build;
+        req.require_va_validation = true;
+        req.dst_as_va = 0x0000000200000000ull;
+        req.dst_as_capacity = 64ull * 1024ull * 1024ull;
+        req.scratch_va = 0x0000000220000000ull;
+        req.scratch_capacity = 64ull * 1024ull * 1024ull;
+        req.instances.instance_count = 4u;
+        req.instances.format = NativeRtInstanceDescFormat::Default;
+        req.instances.stride_bytes = 64u;
+        req.instances.instances_va = 0x0000000240000000ull;
+        req.instances.blas_table_va = 0x0000000241000000ull;
+        req.instances.blas_table_count = 4u;
+        NativeRtBvh8DispatchPlan plan{};
+        M4B_CHECK(native_rt_bvh8_build_dispatch_plan(req, bundle, plan) == NativeRtBvh8Status::Ok,
+                  "TLAS 4-instance plan");
+        bool saw_hploc = false, saw_m64 = false, saw_lbvh = false;
+        for (const auto &s : plan.steps) {
+            saw_hploc |= (s.pass == NativeRtBvh8Pass::Hploc);
+            saw_m64 |= (s.pass == NativeRtBvh8Pass::MortonSort64);
+            saw_lbvh |= (s.pass == NativeRtBvh8Pass::LbvhMain ||
+                         s.pass == NativeRtBvh8Pass::LbvhGenerateIr);
+        }
+        M4B_CHECK(plan.memory.builder == NativeRtInternalBuilder::Hploc &&
+                      plan.memory.u64_morton_keys && saw_hploc && saw_m64 && !saw_lbvh,
+                  "TLAS <=4 instances uses HPLOC + MortonSort64");
+    }
+
+    /* Instance transpose is only needed for Metal's column-major 4x3 records; row-major
+     * 3x4 records already match the GFX12 BVH8 input layout. Motion TLAS expansion still
+     * stages its own output but must not be followed by an unnecessary transpose. */
+    {
+        auto make_tlas = [](NativeRtMatrixLayout layout, bool motion) {
+            NativeRtBvh8BuildRequest req{};
+            req.level = NativeRtAsLevel::Tlas;
+            req.mode = NativeRtBuildMode::Build;
+            req.require_va_validation = true;
+            req.dst_as_va = 0x0000000200000000ull;
+            req.dst_as_capacity = 64ull * 1024ull * 1024ull;
+            req.scratch_va = 0x0000000220000000ull;
+            req.scratch_capacity = 64ull * 1024ull * 1024ull;
+            req.instances.instance_count = 4u;
+            req.instances.format = motion ? NativeRtInstanceDescFormat::Motion
+                                          : NativeRtInstanceDescFormat::Default;
+            req.instances.matrix_layout = layout;
+            req.instances.stride_bytes = motion ? 44u : 64u;
+            req.instances.has_motion_transforms = motion;
+            req.instances.motion_transform_count = motion ? 4u : 0u;
+            req.instances.instances_va = 0x0000000240000000ull;
+            req.instances.blas_table_va = 0x0000000241000000ull;
+            req.instances.blas_table_count = 4u;
+            if (motion) {
+                req.instances.motion_transforms_va = 0x0000000242000000ull;
+                req.sidecar_va = 0x0000000230000000ull;
+                req.sidecar_capacity = 16ull * 1024ull * 1024ull;
+            }
+            return req;
+        };
+        auto saw_pass = [](const NativeRtBvh8DispatchPlan &plan, NativeRtBvh8Pass pass) {
+            for (const auto &s : plan.steps) {
+                if (s.pass == pass)
+                    return true;
+            }
+            return false;
+        };
+
+        NativeRtBvh8DispatchPlan col{}, row{}, row_motion{};
+        M4B_CHECK(native_rt_bvh8_build_dispatch_plan(
+                      make_tlas(NativeRtMatrixLayout::ColumnMajor, false), bundle, col) ==
+                      NativeRtBvh8Status::Ok &&
+                      native_rt_bvh8_build_dispatch_plan(
+                          make_tlas(NativeRtMatrixLayout::RowMajor, false), bundle, row) ==
+                          NativeRtBvh8Status::Ok &&
+                      native_rt_bvh8_build_dispatch_plan(
+                          make_tlas(NativeRtMatrixLayout::RowMajor, true), bundle, row_motion) ==
+                          NativeRtBvh8Status::Ok,
+                  "TLAS matrix-layout plans");
+        M4B_CHECK(col.memory.needs_instance_transpose &&
+                      saw_pass(col, NativeRtBvh8Pass::InstanceTranspose) &&
+                      col.memory.scratch_instance_staging_offset != 0ull &&
+                      !row.memory.needs_instance_transpose &&
+                      !saw_pass(row, NativeRtBvh8Pass::InstanceTranspose) &&
+                      row.memory.scratch_instance_staging_offset == 0ull,
+                  "RowMajor skips InstanceTranspose");
+        M4B_CHECK(row_motion.memory.needs_motion_expansion &&
+                      saw_pass(row_motion, NativeRtBvh8Pass::MotionTlasExpand) &&
+                      !row_motion.memory.needs_instance_transpose &&
+                      !saw_pass(row_motion, NativeRtBvh8Pass::InstanceTranspose) &&
+                      row_motion.memory.scratch_instance_staging_offset != 0ull,
+                  "RowMajor motion TLAS expands without transpose");
+    }
+
+    /* Non-multiple-of-64 leaf dispatch: exact invocation count, continuation START_X,
+     * one-thread header init, and USE_THREAD_DIMENSIONS on indirect passes. */
+    NativeRtBvh8PassShader shaders[static_cast<size_t>(NativeRtBvh8Pass::Count)];
+    planner_make_shaders(shaders);
+    const gm_native_gpu_profile_t prof = planner_gpu_profile();
+    {
+        NativeRtBvh8BuildRequest req = planner_base_blas_req(100u, NativeRtBuildMode::Build);
+        NativeRtBvh8DispatchPlan plan{};
+        NativeRtBvh8Pm4Result pm4{};
+        M4B_CHECK(native_rt_bvh8_build_dispatch_plan(req, bundle, plan) == NativeRtBvh8Status::Ok &&
+                      native_rt_bvh8_emit_pm4(prof, plan, shaders, 0x0000000160000000ull,
+                                              0x0000000170000000ull, pm4) == NativeRtBvh8Status::Ok,
+                  "BLAS 100-triangle plan + PM4 emit");
+        uint64_t leaf_threads = 0u, header_threads = 0u;
+        for (const auto &s : plan.steps) {
+            const uint64_t launched = static_cast<uint64_t>(s.workgroup_size[0]) *
+                                      s.workgroup_size[1] * s.workgroup_size[2] *
+                                      s.groups[0] * s.groups[1] * s.groups[2];
+            if (s.pass == NativeRtBvh8Pass::Leaf)
+                leaf_threads += launched;
+            if (s.pass == NativeRtBvh8Pass::HeaderInit)
+                header_threads += launched;
+        }
+        M4B_CHECK(leaf_threads == 100u, "Leaf exact invocation count");
+        M4B_CHECK(header_threads == 1u, "HeaderInit exact single invocation");
+        const PlannerPm4Summary scan = planner_scan_pm4(pm4.dwords);
+        M4B_CHECK(scan.valid && scan.leaf_full_ok == 1u && scan.leaf_rem_ok == 1u,
+                  "Leaf full + START_X remainder encoding");
+        M4B_CHECK(scan.indirect_total == 2u && scan.indirect_thread_dims == 2u &&
+                      scan.indirect_w64 == 2u && scan.indirect_partial_tg == 0u,
+                  "batch compress indirect USE_THREAD_DIMENSIONS");
+        M4B_CHECK(scan.encode_direct_total == 1u && scan.encode_ordered == 1u,
+                  "Encode dispatch clears ORDER_MODE (RADV ordered)");
+    }
+
+    {
+        NativeRtBvh8BuildRequest req = planner_base_blas_req(100u, NativeRtBuildMode::Refit);
+        req.usage_flags = NATIVE_RT_USAGE_ALLOW_REFIT;
+        req.in_place_refit = true;
+        req.src_as_va = req.dst_as_va;
+        NativeRtBvh8DispatchPlan plan{};
+        NativeRtBvh8Pm4Result pm4{};
+        M4B_CHECK(native_rt_bvh8_build_dispatch_plan(req, bundle, plan) == NativeRtBvh8Status::Ok &&
+                      native_rt_bvh8_emit_pm4(prof, plan, shaders, 0x0000000160000000ull,
+                                              0x0000000170000000ull, pm4) == NativeRtBvh8Status::Ok,
+                  "in-place BLAS refit plan + PM4 emit");
+        const PlannerPm4Summary scan = planner_scan_pm4(pm4.dwords);
+        M4B_CHECK(scan.valid && scan.indirect_total == 1u && scan.indirect_thread_dims == 1u &&
+                      scan.indirect_w64 == 1u && scan.indirect_partial_tg == 0u,
+                  "refit indirect USE_THREAD_DIMENSIONS");
+        M4B_CHECK(scan.update_indirect_total == 1u && scan.update_ordered == 1u,
+                  "Update dispatch clears ORDER_MODE (RADV ordered)");
+    }
+
+    {
+        NativeRtBvh8BuildRequest req = planner_base_blas_req(100u, NativeRtBuildMode::Refit);
+        req.usage_flags = NATIVE_RT_USAGE_ALLOW_REFIT;
+        req.in_place_refit = false;
+        req.src_as_va = 0x0000000100000000ull;
+        req.dst_as_va = 0x0000000110000000ull;
+        NativeRtBvh8DispatchPlan plan{};
+        M4B_CHECK(native_rt_bvh8_build_dispatch_plan(req, bundle, plan) == NativeRtBvh8Status::Ok,
+                  "out-of-place BLAS refit plan");
+        bool copy_first = plan.steps.size() >= 2u &&
+                          plan.steps[0].pass == NativeRtBvh8Pass::Copy &&
+                          plan.steps[0].is_indirect &&
+                          plan.steps[0].indirect_args_va ==
+                              req.src_as_va + offsetof(NativeRtBvh8AccelHeader, copy_dispatch_size) &&
+                          plan.steps[1].pass == NativeRtBvh8Pass::Update;
+        M4B_CHECK(copy_first, "out-of-place refit copies metadata before update");
+    }
+
+    {
+        NativeRtBvh8BuildRequest build = planner_base_blas_req(4096u, NativeRtBuildMode::Build);
+        NativeRtBvh8DispatchPlan build_plan{};
+        M4B_CHECK(native_rt_bvh8_build_dispatch_plan(build, bundle, build_plan) ==
+                      NativeRtBvh8Status::Ok,
+                  "4096-triangle build plan");
+        NativeRtBvh8BuildRequest compact = planner_base_blas_req(4096u, NativeRtBuildMode::Compact);
+        compact.src_as_va = 0x0000000100000000ull;
+        compact.dst_as_va = 0x0000000150000000ull;
+        NativeRtBvh8MemoryPlan mem{};
+        compact.dst_as_capacity = build_plan.memory.compacted_min_bytes;
+        M4B_CHECK(build_plan.memory.compacted_min_bytes < build_plan.memory.result_bytes &&
+                      native_rt_bvh8_plan_memory(compact, mem) == NativeRtBvh8Status::BufferTooSmall,
+                  "compact rejects lower-bound-only dst capacity");
+        compact.dst_as_capacity = build_plan.memory.result_bytes;
+        M4B_CHECK(native_rt_bvh8_plan_memory(compact, mem) == NativeRtBvh8Status::Ok,
+                  "compact accepts full upper-bound dst capacity");
+        M4B_CHECK(build_plan.memory.batch_compress_triangles &&
+                      !build_plan.memory.pair_compress_triangles &&
+                      build_plan.memory.hw_leaf_count == 2048u,
+                  "static triangle BLAS uses RADV batch compression");
+        M4B_CHECK(build_plan.memory.scratch_ir_internal_offset -
+                          build_plan.memory.scratch_ir_offset ==
+                      4096ull * kNativeRtBvh8IrTriangleNodeBytes,
+                  "triangle IR leaf stride 68B (HAS_QUADS absent)");
+        bool saw_pair = false, saw_prefix = false, saw_compact = false, saw_retry = false;
+        for (const auto &s : build_plan.steps) {
+            saw_pair |= (s.pass == NativeRtBvh8Pass::PairTriangles);
+            saw_prefix |= (s.pass == NativeRtBvh8Pass::IdPrefixSum);
+            saw_compact |= (s.pass == NativeRtBvh8Pass::EncodeCompact);
+            saw_retry |= (s.pass == NativeRtBvh8Pass::EncodeCompactRetry);
+        }
+        M4B_CHECK(!saw_pair && !saw_prefix && saw_compact && saw_retry,
+                  "no late pair passes; batch encode compact + retry scheduled");
+        NativeRtBvh8DispatchPlan compact_plan{};
+        M4B_CHECK(native_rt_bvh8_build_dispatch_plan(compact, bundle, compact_plan) ==
+                      NativeRtBvh8Status::Ok && compact_plan.steps.size() == 1u &&
+                      compact_plan.steps[0].pass == NativeRtBvh8Pass::Copy &&
+                      compact_plan.steps[0].is_indirect &&
+                      compact_plan.steps[0].indirect_args_va ==
+                          compact.src_as_va + offsetof(NativeRtBvh8AccelHeader, copy_dispatch_size),
+                  "compact copy uses RADV copy_dispatch_size indirect args");
+    }
+
+    /* ALLOW_REFIT static triangle BLAS must match RADV's PAIR_COMPRESS build flag
+     * and the baked EncodePair entry: pair layout, no late batch compact/retry passes. */
+    {
+        NativeRtBvh8BuildRequest req = planner_base_blas_req(4096u, NativeRtBuildMode::Build);
+        req.usage_flags = NATIVE_RT_USAGE_ALLOW_REFIT;
+        NativeRtBvh8DispatchPlan plan{};
+        M4B_CHECK(native_rt_bvh8_build_dispatch_plan(req, bundle, plan) == NativeRtBvh8Status::Ok,
+                  "ALLOW_REFIT triangle BLAS plan");
+        bool saw_pair = false, saw_prefix = false, saw_encode_pair = false;
+        bool saw_compact = false, saw_retry = false;
+        for (const auto &s : plan.steps) {
+            saw_pair |= (s.pass == NativeRtBvh8Pass::PairTriangles);
+            saw_prefix |= (s.pass == NativeRtBvh8Pass::IdPrefixSum);
+            saw_encode_pair |= (s.pass == NativeRtBvh8Pass::EncodePair);
+            saw_compact |= (s.pass == NativeRtBvh8Pass::EncodeCompact);
+            saw_retry |= (s.pass == NativeRtBvh8Pass::EncodeCompactRetry);
+        }
+        M4B_CHECK(!plan.memory.batch_compress_triangles &&
+                      plan.memory.pair_compress_triangles &&
+                      saw_encode_pair && !saw_compact && !saw_retry &&
+                      !saw_pair && !saw_prefix,
+                  "ALLOW_REFIT triangle BLAS aligns with baked pair encode");
+    }
+
+    ++g_pass;
+    return true;
+}
+
 /* Build a pure-NIR compute ray-query traversal shader using Mesa's real
  * nir_rq_initialize / nir_rq_proceed / nir_rq_load intrinsics so
  * gm_mesa_lower_ray_queries_gfx12 emits real GFX12 image_bvh8_intersect_ray
@@ -1108,7 +1587,7 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "gm_mesa_init_gfx12_target failed\n");
             return 1;
         }
-        const bool ok = run_m4b_compile_checks(rad);
+        const bool ok = run_m4b_planner_regressions() && run_m4b_compile_checks(rad);
         std::printf("\nLIVE_M4B_RT_SUMMARY (compile-only): pass=%d fail=%d\n", g_pass, g_fail);
         return (ok && g_fail == 0) ? 0 : 1;
     }
@@ -1124,7 +1603,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "runner.init failed: %s\n", err.c_str());
         return 1;
     }
-    const bool ok = run_m4b_live_suite(runner, bvh8_bundle);
+    const bool ok = run_m4b_planner_regressions() && run_m4b_live_suite(runner, bvh8_bundle);
     runner.shutdown();
     std::printf("\nLIVE_M4B_RT_SUMMARY: pass=%d fail=%d\n", g_pass, g_fail);
     return (ok && g_fail == 0) ? 0 : 1;
