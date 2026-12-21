@@ -824,23 +824,10 @@ SparseBatchPlanResult NativeSparsePageTableManager::map_mip_tail(uint32_t slice,
         res.status = SparsePrtStatus::Ok;
         return res;
     }
-    if (!tail_slice_pages_[slice].empty()) {
-        /* Already mapped: idempotent no-op. */
-        res.valid = true;
-        res.status = SparsePrtStatus::Ok;
-        return res;
-    }
 
     const uint64_t page_bytes = layout_.page_size_bytes;
     const uint32_t need_pages = layout_.tail_pages_per_slice;
-    const uint64_t tail_va = virtual_va_base_ +
-                             static_cast<uint64_t>(slice) * layout_.slice_virtual_bytes +
-                             layout_.tail_offset_in_slice;
-
-    std::vector<uint8_t> next_page_in_use = page_in_use_;
-    std::vector<uint32_t> chosen;
-    chosen.reserve(need_pages);
-
+    uint32_t explicit_start_page = 0u;
     if (use_explicit_heap_offset) {
         if ((explicit_heap_offset % page_bytes) != 0ull) {
             res.status = SparsePrtStatus::MisalignedAddress;
@@ -853,9 +840,32 @@ SparseBatchPlanResult NativeSparsePageTableManager::map_mip_tail(uint32_t slice,
             res.error = "Mip tail explicit_heap_offset overflows sparse heap";
             return res;
         }
-        const uint32_t start_p = static_cast<uint32_t>(explicit_heap_offset / page_bytes);
+        explicit_start_page = static_cast<uint32_t>(explicit_heap_offset / page_bytes);
+    }
+    if (!tail_slice_pages_[slice].empty()) {
+        if (use_explicit_heap_offset &&
+            explicit_start_page != tail_slice_first_page_[slice]) {
+            res.status = SparsePrtStatus::PhysicalPageConflict;
+            res.error = "Mip tail is already mapped to a different heap offset";
+            return res;
+        }
+        /* Already mapped to the requested (or automatic) location: no-op. */
+        res.valid = true;
+        res.status = SparsePrtStatus::Ok;
+        return res;
+    }
+
+    const uint64_t tail_va = virtual_va_base_ +
+                             static_cast<uint64_t>(slice) * layout_.slice_virtual_bytes +
+                             layout_.tail_offset_in_slice;
+
+    std::vector<uint8_t> next_page_in_use = page_in_use_;
+    std::vector<uint32_t> chosen;
+    chosen.reserve(need_pages);
+
+    if (use_explicit_heap_offset) {
         for (uint32_t k = 0u; k < need_pages; ++k) {
-            const uint32_t p = start_p + k;
+            const uint32_t p = explicit_start_page + k;
             if (p >= heap_total_pages_ || next_page_in_use[p] != 0u) {
                 res.status = SparsePrtStatus::PhysicalPageConflict;
                 res.error = "Mip tail explicit physical page already in use";

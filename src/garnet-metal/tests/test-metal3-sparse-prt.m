@@ -25,6 +25,11 @@
 - (instancetype)initWithAcceleratorPort:(uint32_t)port;
 @end
 
+@interface NSObject (GarnetSparsePageTransfer)
+- (BOOL)gmTransferPageAtLevel:(NSUInteger)level x:(NSUInteger)x y:(NSUInteger)y
+                       buffer:(id<MTLBuffer>)buffer upload:(BOOL)upload;
+@end
+
 static id<MTLDevice> createGarnetDevice(Class cls) {
     id<MTLDevice> dev = nil;
     void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
@@ -274,6 +279,11 @@ int main(int argc, char **argv) {
                 [NSString stringWithFormat:@"expected firstMipmapInTail=3, got %lu", (unsigned long)sparseTex.firstMipmapInTail]);
         require(sparseTex.tailSizeInBytes >= tileBytes && (sparseTex.tailSizeInBytes % tileBytes) == 0u,
                 [NSString stringWithFormat:@"unexpected tailSizeInBytes=%lu", (unsigned long)sparseTex.tailSizeInBytes]);
+        id<MTLTexture> sparseTex2 = [sparseHeap newTextureWithDescriptor:td];
+        require(sparseTex2 != nil && sparseTex2.isSparse, @"second live sparse texture creation failed");
+        require(sparseTex2.firstMipmapInTail == sparseTex.firstMipmapInTail &&
+                sparseTex2.tailSizeInBytes == sparseTex.tailSizeInBytes,
+                @"second live sparse texture layout mismatch");
 
         // ------------------------------------------------------------------
         // Part 4: Compile MSL sparse_color<float4> Shaders
@@ -344,6 +354,8 @@ int main(int argc, char **argv) {
             require(rse != nil, @"resourceStateCommandEncoder returned nil");
             [rse updateTextureMapping:sparseTex mode:MTLSparseTextureMappingModeMap
                                region:MTLRegionMake2D(0, 0, 1, 1) mipLevel:0 slice:0];
+            [rse updateTextureMapping:sparseTex2 mode:MTLSparseTextureMappingModeMap
+                               region:MTLRegionMake2D(0, 0, 1, 1) mipLevel:0 slice:0];
             MTLRegion batchRegs[2] = { MTLRegionMake2D(2, 1, 1, 1), MTLRegionMake2D(0, 0, 1, 1) };
             NSUInteger batchMips[2] = { 0u, sparseTex.firstMipmapInTail };
             NSUInteger batchSlices[2] = { 0u, 0u };
@@ -353,14 +365,23 @@ int main(int argc, char **argv) {
             [rse endEncoding];
             finishOK(cb, @"map_tiles_and_tail");
         }
+        if (!reference) {
+            const NSUInteger mappedBytes = 3u * tileBytes + sparseTex.tailSizeInBytes;
+            require(sparseHeap.usedSize == mappedBytes,
+                    [NSString stringWithFormat:@"expected contiguous %lu mapped sparse bytes, got %lu",
+                     (unsigned long)mappedBytes, (unsigned long)sparseHeap.usedSize]);
+        }
 
         dispatchWrite(q, writePso, sparseTex, fence, cx0, cy0, 0u, 1.0f, 0.0f, 0.0f, 1.0f, @"write_tile_0_0_red");
+        dispatchWrite(q, writePso, sparseTex2, nil, cx0, cy0, 0u, 0.0f, 1.0f, 0.0f, 1.0f, @"write_tex2_tile_0_0_green");
         dispatchWrite(q, writePso, sparseTex, nil,   cx2, cy1, 0u, 0.0f, 1.0f, 0.0f, 1.0f, @"write_tile_2_1_green");
         dispatchWrite(q, writePso, sparseTex, nil,   cx1, cy0, 0u, 0.0f, 0.0f, 1.0f, 1.0f, @"write_unmapped_1_0_discard");
         dispatchWrite(q, writePso, sparseTex, nil,   4u,  4u,  (uint32_t)sparseTex.firstMipmapInTail,
                       0.25f, 0.5f, 0.75f, 1.0f, @"write_mip_tail");
 
         ProbeOut p00 = dispatchProbe(dev, q, probePso, sparseTex, cx0, cy0, 0u, @"probe_0_0");
+        ProbeOut p2_00 = dispatchProbe(dev, q, probePso, sparseTex2, cx0, cy0, 0u, @"probe_tex2_0_0");
+        ProbeOut p2_10 = dispatchProbe(dev, q, probePso, sparseTex2, cx1, cy0, 0u, @"probe_tex2_1_0");
         ProbeOut p21 = dispatchProbe(dev, q, probePso, sparseTex, cx2, cy1, 0u, @"probe_2_1");
         ProbeOut p10 = dispatchProbe(dev, q, probePso, sparseTex, cx1, cy0, 0u, @"probe_1_0");
         ProbeOut p33 = dispatchProbe(dev, q, probePso, sparseTex, cx3, cy3, 0u, @"probe_3_3");
@@ -369,6 +390,12 @@ int main(int argc, char **argv) {
         require(p00.sampleResident == 1u && p00.readResident == 1u &&
                 nearf(p00.r, 1.0f) && nearf(p00.g, 0.0f) && nearf(p00.b, 0.0f) && nearf(p00.a, 1.0f),
                 @"mapped tile (0,0) resident/color mismatch");
+        require(p2_00.sampleResident == 1u && p2_00.readResident == 1u &&
+                nearf(p2_00.r, 0.0f) && nearf(p2_00.g, 1.0f) && nearf(p2_00.b, 0.0f) && nearf(p2_00.a, 1.0f),
+                @"second live sparse texture mapped tile mismatch");
+        require(p2_10.sampleResident == 0u && p2_10.readResident == 0u &&
+                nearf(p2_10.r, 0.0f) && nearf(p2_10.g, 0.0f) && nearf(p2_10.b, 0.0f) && nearf(p2_10.a, 0.0f),
+                @"second live sparse texture unmapped tile must stay zero");
         require(p21.sampleResident == 1u && p21.readResident == 1u &&
                 nearf(p21.r, 0.0f) && nearf(p21.g, 1.0f) && nearf(p21.b, 0.0f) && nearf(p21.a, 1.0f),
                 @"mapped tile (2,1) resident/color mismatch");
@@ -382,11 +409,58 @@ int main(int argc, char **argv) {
                 nearf(pTail.r, 0.25f) && nearf(pTail.g, 0.5f) && nearf(pTail.b, 0.75f) && nearf(pTail.a, 1.0f),
                 @"mapped mip tail resident/color mismatch");
 
+        if (!reference) {
+            // Upload one identical linear tile through each live texture's raw
+            // page path and compare shader samples. A non-zero descriptor
+            // pipe/bank XOR permutes 256 B blocks in only one texture.
+            id<MTLBuffer> rawPage = [dev newBufferWithLength:tileBytes options:MTLResourceStorageModeShared];
+            require(rawPage != nil && rawPage.contents != nil, @"raw sparse page buffer nil");
+            uint8_t *pageBytes = (uint8_t *)rawPage.contents;
+            for (NSUInteger i = 0; i < tileBytes; ++i)
+                pageBytes[i] = (uint8_t)(((i / 256u) * 73u + 19u) & 0xFFu);
+            for (id<MTLTexture> tex in @[sparseTex, sparseTex2]) {
+                id obj = (id)tex;
+                require([obj respondsToSelector:@selector(gmTransferPageAtLevel:x:y:buffer:upload:)],
+                        @"sparse raw page transfer selector missing");
+                require([obj gmTransferPageAtLevel:0 x:0 y:0 buffer:rawPage upload:YES],
+                        @"sparse raw page upload failed");
+            }
+            const uint32_t sampleX[4] = {
+                1u, (uint32_t)(tileRGBA8.width - 2u),
+                (uint32_t)(tileRGBA8.width / 3u), (uint32_t)(tileRGBA8.width * 2u / 3u)
+            };
+            const uint32_t sampleY[4] = {
+                1u, (uint32_t)(tileRGBA8.height - 2u),
+                (uint32_t)(tileRGBA8.height / 3u), (uint32_t)(tileRGBA8.height * 2u / 3u)
+            };
+            BOOL sawData = NO;
+            for (NSUInteger i = 0; i < 4u; ++i) {
+                ProbeOut a = dispatchProbe(dev, q, probePso, sparseTex,
+                                           sampleX[i], sampleY[i], 0u, @"raw_page_tex0");
+                ProbeOut b = dispatchProbe(dev, q, probePso, sparseTex2,
+                                           sampleX[i], sampleY[i], 0u, @"raw_page_tex1");
+                require(a.sampleResident == 1u && a.readResident == 1u &&
+                        b.sampleResident == 1u && b.readResident == 1u,
+                        @"raw page sample residency mismatch");
+                require(fabsf(a.r - b.r) <= 0.001f && fabsf(a.g - b.g) <= 0.001f &&
+                        fabsf(a.b - b.b) <= 0.001f && fabsf(a.a - b.a) <= 0.001f,
+                        [NSString stringWithFormat:@"live sparse textures disagree at (%u,%u): "
+                         "(%.4f,%.4f,%.4f,%.4f) vs (%.4f,%.4f,%.4f,%.4f)",
+                         sampleX[i], sampleY[i], a.r, a.g, a.b, a.a, b.r, b.g, b.b, b.a]);
+                if (a.r > 0.001f || a.g > 0.001f || a.b > 0.001f || a.a > 0.001f)
+                    sawData = YES;
+            }
+            require(sawData, @"raw page upload did not reach shader samples");
+        }
+
         // ------------------------------------------------------------------
         // Part 7: Indirect Mapping (updateTextureMapping:mode:indirectBuffer:indirectBufferOffset:)
         // ------------------------------------------------------------------
         {
-            MTLMapIndirectArguments ia = { 1u, 1u, 0u, 1u, 1u, 1u, 0u, 0u };
+            struct {
+                uint32_t count;
+                MTLMapIndirectArguments mapping;
+            } ia = { 1u, { 1u, 1u, 0u, 1u, 1u, 1u, 0u, 0u } };
             id<MTLBuffer> indBuf = [dev newBufferWithBytes:&ia length:sizeof(ia) options:MTLResourceStorageModeShared];
             require(indBuf != nil, @"indirect arg buffer nil");
             id<MTLCommandBuffer> cb = [q commandBuffer];

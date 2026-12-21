@@ -48,6 +48,20 @@ int main(void) {
     /* BC format with MSAA is invalid. */
     assert(!rdna4sp_tile_size_for_format(RDNA4TD_MTL_2DMS, RDNA4SP_PF_BC7_RGBAUnorm, 4u, &sz));
 
+    /* Empty intersections stay empty. Neither endpoint may wrap. */
+    const rdna4sp_size tile = { 16, 8, 1 };
+    rdna4sp_region r = { { 3, 4, 0 }, { 5, 2, 1 } };
+    assert(rdna4sp_convert_pixel_regions_to_tiles(&r, &r, tile, RDNA4SP_ALIGN_INWARD, 1));
+    assert(r.origin.x == 1 && r.origin.y == 1 && !r.size.width && !r.size.height);
+    r = (rdna4sp_region){ { UINT64_MAX - 16, 0, 0 }, { 16, 8, 1 } };
+    assert(rdna4sp_convert_pixel_regions_to_tiles(&r, &r, tile, RDNA4SP_ALIGN_OUTWARD, 1));
+    assert(r.origin.x == UINT64_MAX / 16 - 1 && r.size.width == 2);
+    assert(!rdna4sp_convert_tile_regions_to_pixels(&r, &r, tile, 1));
+    r.origin.x = UINT64_MAX;
+    assert(!rdna4sp_convert_pixel_regions_to_tiles(&r, &r, tile, RDNA4SP_ALIGN_OUTWARD, 1));
+    assert(!rdna4sp_convert_tile_regions_to_pixels(&r, &r, tile, 1));
+    assert(!rdna4sp_convert_tile_regions_to_pixels(&r, &r, (rdna4sp_size){ 0, 1, 1 }, 1));
+
     printf("PASS test-sparse-metal\n");
     return 0;
 }
