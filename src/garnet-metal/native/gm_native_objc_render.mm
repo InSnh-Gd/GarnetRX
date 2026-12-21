@@ -1656,6 +1656,14 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             rt.slice_max = static_cast<uint32_t>(ct.slice);
             rt.sample_count = targetSamples;
             rt.swizzle_mode = sl.valid ? sl.swizzle_mode : ([ct.texture gmIsLinear] ? 0u : 3u);
+            if ([ct.texture gmIsLinear]) {
+                const auto &ll = [ct.texture gmLinearLayout];
+                const auto &td = [ct.texture gmValidatedDesc];
+                if (ct.level < ll.mips.size() && td.bpe > 0u &&
+                    ll.mips[ct.level].pitch_bytes >= static_cast<uint64_t>(rt.width) * td.bpe) {
+                    rt.linear_pitch_pixels = ll.mips[ct.level].pitch_bytes / td.bpe;
+                }
+            }
             rt.tile_swizzle = sl.valid ? sl.tile_swizzle : 0u;
             rt.dcc_enable = (![ct.texture gmIsLinear] && sl.valid && sl.gfx12_dcc_enabled);
             rt.has_dcc_max_compressed_block_size = rt.dcc_enable;

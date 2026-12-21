@@ -684,12 +684,65 @@ static int test_render_pass_integration() {
     return 0;
 }
 
+static int test_linear_cb_attrib2_pitch_pixels() {
+    ++g_tests_run;
+
+    std::vector<uint32_t> buf(512u, 0u);
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, 64u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x10000000ull,
+                                           static_cast<uint32_t>(buf.size())));
+    gm_native_gfx_encoder_t enc;
+    gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+
+    /* Linear 16x16 R32Float with 256B row alignment => 64-pixel CB pitch. */
+    gm_native_gfx_color_target_t lin = {};
+    lin.enabled = true;
+    lin.gpu_va = 0x40000000ull;
+    lin.format = GM_NATIVE_FMT_R32_FLOAT;
+    lin.width = 16u;
+    lin.height = 16u;
+    lin.linear_pitch_pixels = 64u;
+    lin.depth = 1u;
+    lin.sample_count = 1u;
+    lin.swizzle_mode = 0u;
+    lin.blend.write_mask = 0xFu;
+
+    CHECK(gm_native_gfx_encoder_set_color_targets(&enc, &lin, 1u));
+    gm_native_gfx_ib_oracle_t oracle;
+    CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+    uint32_t attrib2 = 0u;
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028C78_CB_COLOR0_ATTRIB2, &attrib2));
+    CHECK((attrib2 & 0xFFFFu) == 15u);
+    CHECK(((attrib2 >> 16) & 0xFFFFu) == 63u);
+
+    /* Tiled targets must keep MIP0_WIDTH = width - 1 even if linear_pitch_pixels is set. */
+    gm_native_gfx_ib_chain_t tchain;
+    std::vector<uint32_t> tbuf(512u, 0u);
+    gm_native_gfx_ib_chain_init(&tchain, 64u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&tchain, tbuf.data(), 0x10000000ull,
+                                           static_cast<uint32_t>(tbuf.size())));
+    gm_native_gfx_encoder_t tenc;
+    gm_native_gfx_encoder_init(&tenc, &tchain, nullptr, nullptr);
+    gm_native_gfx_color_target_t tiled = lin;
+    tiled.swizzle_mode = 3u;
+    CHECK(gm_native_gfx_encoder_set_color_targets(&tenc, &tiled, 1u));
+    gm_native_gfx_ib_oracle_t toracle;
+    CHECK(gm_native_oracle_parse_chain(&toracle, &tchain));
+    uint32_t tattrib2 = 0u;
+    CHECK(gm_native_oracle_get_reg(&toracle, GM_NATIVE_R_028C78_CB_COLOR0_ATTRIB2, &tattrib2));
+    CHECK(((tattrib2 >> 16) & 0xFFFFu) == 15u);
+
+    return 0;
+}
+
 int main() {
     if (test_gfx12_pairs_encoding_and_oracle_guards() != 0) return 1;
     if (test_shadow_bitset_reset_and_raw_invalidation() != 0) return 1;
     if (test_prebaked_pso_parity_and_multidraw_savings() != 0) return 1;
     if (test_mesa27_fdcc_control_alignment() != 0) return 1;
     if (test_render_pass_integration() != 0) return 1;
-    std::printf("PASS: test_native_w1_pm4_fdcc (%d/5 suites passed)\n", g_tests_run);
+    if (test_linear_cb_attrib2_pitch_pixels() != 0) return 1;
+    std::printf("PASS: test_native_w1_pm4_fdcc (%d/6 suites passed)\n", g_tests_run);
     return 0;
 }

@@ -870,6 +870,23 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     return [self newComputePipelineStateWithFunction:fn error:error];
 }
 
+- (nullable id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                             options:(MTLPipelineOption)options
+                                          reflection:(MTLAutoreleasedComputePipelineReflection _Nullable * _Nullable)reflection
+                                               error:(NSError * _Nullable * _Nullable)error {
+    if (reflection) *reflection = nil;
+    if (error) *error = nil;
+    if (!descriptor) {
+        if (error) *error = make_native_error(GMNativeMetalErrorInvalidArgument,
+                                               @"compute pipeline descriptor is nil");
+        return nil;
+    }
+    if (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) {
+        return [self unsupportedSelector:_cmd error:error];
+    }
+    return [self newComputePipelineStateWithDescriptor:descriptor error:error];
+}
+
 - (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
                                              error:(NSError * _Nullable * _Nullable)error {
     if (!_core || !_ready) {

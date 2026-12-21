@@ -114,6 +114,10 @@ __attribute__((visibility("default")))
                                            options:(MTLPipelineOption)options
                                         reflection:(MTLAutoreleasedComputePipelineReflection _Nullable * _Nullable)reflection
                                              error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                             options:(MTLPipelineOption)options
+                                          reflection:(MTLAutoreleasedComputePipelineReflection _Nullable * _Nullable)reflection
+                                               error:(NSError * _Nullable * _Nullable)error;
 
 /*
  * Implemented pure-native Metal Texture, Sampler, DepthStencil, Render,

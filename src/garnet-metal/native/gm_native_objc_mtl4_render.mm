@@ -47,7 +47,7 @@ bool needs_linking(MTL4StaticLinkingDescriptor *d) {
         p.fragmentFunction = function_for_stage(self.device, d.fragmentFunctionDescriptor, error);
         if (!p.fragmentFunction) return nil;
     }
-    p.label = d.label;
+    if (d.label) p.label = d.label;
     p.vertexDescriptor = d.vertexDescriptor;
     p.rasterSampleCount = d.rasterSampleCount ?: 1;
     p.inputPrimitiveTopology = d.inputPrimitiveTopology;

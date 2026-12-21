@@ -213,6 +213,7 @@ typedef struct gm_native_gfx_color_target {
     gm_native_gfx_format_t      format;
     uint32_t                    width;
     uint32_t                    height;
+    uint32_t                    linear_pitch_pixels; /* For linear (swizzle_mode=0): row pitch in pixels; 0 => width */
     uint32_t                    depth;          /* 1 for 2D */
     uint32_t                    mip_level;
     uint32_t                    max_mip;
@@ -1652,7 +1653,11 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
                                         : GM_NATIVE_CB_FDCC_MAX_COM_128B;
         const uint32_t fdcc = gm_native_gfx_encode_fdcc_control(
             rt->dcc_enable, is_linear, rt->sample_count, max_com_blk, enc->fdcc_mode_override);
-        const uint32_t attrib2 = ((rt->height - 1u) & 0xFFFFu) | (((rt->width - 1u) & 0xFFFFu) << 16);
+        /* GFX12 CB_COLOR0_ATTRIB2.MIP0_WIDTH encodes linear row pitch in pixels (matching Mesa ac_descriptors.c). */
+        const uint32_t attrib2_w = (is_linear && rt->linear_pitch_pixels > 0u)
+                                       ? rt->linear_pitch_pixels
+                                       : rt->width;
+        const uint32_t attrib2 = ((rt->height - 1u) & 0xFFFFu) | (((attrib2_w - 1u) & 0xFFFFu) << 16);
         const uint32_t depth_m1 = (rt->depth > 0u) ? (rt->depth - 1u) : 0u;
         const uint32_t attrib3 = GM_NATIVE_CB_ATTRIB3_MIP0_DEPTH(depth_m1) |
                                  GM_NATIVE_CB_ATTRIB3_SW_MODE(rt->swizzle_mode) |
