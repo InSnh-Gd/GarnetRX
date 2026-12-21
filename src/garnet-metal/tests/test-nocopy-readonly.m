@@ -125,6 +125,11 @@ static void run_render_target_policy(id<MTLDevice> device, id<MTLBuffer> buffer,
     if (len < bytesPerRow * height) {
         fprintf(stderr, "NOCOPY_FAIL %s render-target backing is too small\n", name); failures++; return;
     }
+    if (![buffer respondsToSelector:@selector(newTextureWithDescriptor:offset:bytesPerRow:)]) {
+        fprintf(stderr, "NOCOPY_FAIL %s buffer-backed textures unavailable\n", name);
+        failures++;
+        return;
+    }
     MTLTextureDescriptor *textureDescriptor = [MTLTextureDescriptor
         texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
     textureDescriptor.usage = MTLTextureUsageRenderTarget;

@@ -17,6 +17,7 @@
 
 #include "gm_native_ai_wmma.h"
 #include "gm_native_compute_runner.h"
+#include "gm_native_compute_bindings.h"
 #include "gm_native_gfx_runner.h"
 #include "gm_native_iosurface.h"
 #include "gm_native_mem.h"
@@ -27,6 +28,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -35,6 +37,8 @@
 NS_ASSUME_NONNULL_BEGIN
 
 #define GM_NATIVE_METAL_ERROR_DOMAIN_INTERNAL @"org.garnet.metal.native"
+
+@class GarnetNativeBuffer;
 
 namespace gm::native::mtl {
 
@@ -62,8 +66,16 @@ struct CachedMetaGfxPipeline {
 };
 
 struct GarnetDeviceCore {
+    // Weak entries avoid a cycle through the buffer's shared core.
+    struct BufferEntry { __weak GarnetNativeBuffer *buffer; };
+    // Per-device weak image IDs never extend the lifetime of a bound resource.
+    std::mutex imageMutex;
+    NSMapTable<NSNumber *, id> * _Nullable images = nil;
+    std::mutex bufferMutex;
+    std::map<uint64_t, BufferEntry> buffers;
     std::unique_ptr<gm::native::NativeComputeRunner> runner;
     std::mutex runnerMutex;
+    NativeCompiledKernel imageUpload, imageReadback, imageCopy;
     std::unique_ptr<gm::native::NativeGfxRunner> gfxRunner;
     std::mutex gfxMutex;
     std::unordered_map<uint64_t, CachedMetaGfxPipeline> metaClearCache;
@@ -95,7 +107,7 @@ NSError *make_native_objc_error(NSInteger code, NSString *detail);
 } // namespace gm::native::mtl
 
 @class GarnetDevice;
-@class GarnetNativeBuffer;
+
 @class GarnetNativeFunction;
 @class GarnetNativeLibrary;
 @class GarnetNativeComputePipelineState;
@@ -157,6 +169,9 @@ __attribute__((visibility("hidden")))
 
 __attribute__((visibility("hidden")))
 @interface GarnetNativeFunction : NSObject
+
+@property (nonatomic, assign) gm::native::mtl::Mtl4MatmulGrid gmMatmulGrid;
+@property (nonatomic, assign) gm::native::mtl::ComputeResources gmComputeResources;
 
 @property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
 @property (nonatomic, readonly, copy) NSString *name;
@@ -280,6 +295,7 @@ __attribute__((visibility("hidden")))
 /* Internal hooks for modular render/texture/drawable encoders (hidden). */
 - (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore;
 - (void)gmRecordEncodeError:(NSError *)error;
+- (BOOL)gmRetainResidencySnapshot:(NSArray *)snapshot;
 - (void)gmAppendExternalBatch:(NSError * _Nullable (^)(void))block;
 - (void)gmAppendSignalFence:(id)fence generation:(uint64_t)gen;
 - (void)gmAppendWaitFence:(id)fence generation:(uint64_t)gen;
@@ -307,8 +323,16 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, copy, nullable) NSString *label;
 
 - (void)setComputePipelineState:(id)pipelineState;
+- (void)setTexture:(nullable id)texture atIndex:(NSUInteger)index;
+- (void)setTextures:(const id _Nullable __unsafe_unretained * _Nullable)textures withRange:(NSRange)range;
+- (void)setSamplerState:(nullable id)sampler atIndex:(NSUInteger)index;
+- (void)setSamplerStates:(const id _Nullable __unsafe_unretained * _Nullable)samplers withRange:(NSRange)range;
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope;
 - (void)setBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (BOOL)gmBindTensor:(const gm::native::NativeTensorGpuDescriptor &)desc
+            dataType:(NSInteger)type
+             atIndex:(NSUInteger)index;
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
        threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;

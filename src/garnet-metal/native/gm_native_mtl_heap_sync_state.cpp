@@ -718,14 +718,13 @@ bool would_deadlock_same_cb(uint64_t current_observed,
 
 /* ---- FenceState ---- */
 
-uint64_t FenceState::update() {
-    uint64_t g = 0ull;
+void FenceState::complete(uint64_t generation) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        g = ++generation_;
+        if (poisoned_ || generation <= generation_) return;
+        generation_ = generation;
     }
     cv_.notify_all();
-    return g;
 }
 
 uint64_t FenceState::generation() const {

@@ -13,8 +13,11 @@
 #import "gm_native_objc_render.h"
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
+#import "gm_native_objc_stencil.h"
+#import "gm_native_objc_sparse.h"
 
 #include "gm_air_metadata.h"
+#include "gm_air_mpp.h"
 #include "gm_air_to_nir.h"
 #include "gm_bitcode_reader.h"
 #include "gm_mtlb_parser.h"
@@ -153,6 +156,51 @@ static MTLFunctionType air_stage_to_mtl_type(gm::air::AirStage stage) {
     }
 }
 
+static_assert(ComputeImageTable::numGroupsOffset == gm::air::kGmStageTableNumWorkgroupsBase);
+
+static ComputeResources compute_resources(const gm::air::AirModule &mod,
+                                          const gm::air::AirEntryPointMeta &entry) {
+    using gm::air::AirArgKind;
+    ComputeResources r;
+    if (entry.stage != gm::air::AirStage::Compute) return r;
+    std::vector<gm::air::GmAirTensorSlotInfo> tensors;
+    if (!gm::air::classify_entry_tensor_slots(mod, entry, tensors, nullptr))
+        r.unsupported = true;
+    for (const auto &t : tensors) {
+        const bool descriptor = t.kind == gm::air::GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272;
+        if ((!descriptor && t.kind != gm::air::GM_AIR_TENSOR_SLOT_DATA_VA) ||
+            !r.tensors.add(t.metal_index, t.rank, t.element_type, t.element_bytes, descriptor))
+            r.unsupported = true;
+    }
+    for (const auto &arg : entry.inputs) {
+        if (arg.unused) continue;
+        for (const auto &field : arg.argbuf_fields) {
+            if (field.kind == AirArgKind::Texture || field.kind == AirArgKind::Sampler ||
+                field.kind == AirArgKind::Tensor)
+                r.unsupported = true;
+        }
+        if (arg.kind != AirArgKind::Texture && arg.kind != AirArgKind::Sampler) continue;
+        r.hasImages = true;
+        const uint32_t slot = arg.location_index;
+        if (!arg.has_location_index || arg.location_index_global_val_id != UINT32_MAX ||
+            arg.array_length_global_val_id != UINT32_MAX || arg.fc_pred_global_val_id != UINT32_MAX ||
+            arg.array_length != 1) {
+            r.unsupported = true;
+        } else if (arg.kind == AirArgKind::Texture) {
+            if (slot >= kNativeComputeTexDescLimit || arg.tex_dim != 2 || arg.tex_array || arg.tex_depth)
+                r.unsupported = true;
+            else
+                r.textureAccess[slot] |= arg.access ? arg.access : 1u;
+        } else if (slot < kNativeComputeSampDescLimit) {
+            r.samplerMask |= 1u << slot;
+        } else {
+            r.unsupported = true;
+        }
+    }
+    r.hasInlineSamplers = !mod.inline_sampler_global_idx.empty();
+    return r;
+}
+
 struct ComputeDispatchItem {
     GarnetNativeComputePipelineState *pipeline = nil;
     bool hasPrebuiltKernel = false;
@@ -165,6 +213,9 @@ struct ComputeDispatchItem {
     std::vector<uint64_t> bufferVAs;
     std::vector<BindingRef> bindingRefs;
     std::vector<GarnetNativeBuffer *> retainedBuffers;
+    uint64_t imageTableVA = 0;
+    std::vector<GarnetNativeTexture *> textures;
+    std::vector<GarnetNativeSparseTexture *> sparseTextures;
 };
 
 struct BlitCopyItem {
@@ -191,6 +242,7 @@ enum class ExecBatchKind : uint8_t {
     WaitEvent = 5,
     SignalFence = 6,
     WaitFence = 7,
+    ComputeBarrier = 8,
 };
 
 struct PendingDrawable {
@@ -216,6 +268,7 @@ struct SlotBinding {
     GarnetNativeBuffer *buffer = nil;
     uint64_t baseVA = 0ull;
     uint64_t effectiveVA = 0ull;
+    uint64_t tensorVA = 0ull;
     uint64_t offset = 0ull;
     uint64_t length = 0ull;
     bool isTransient = false;
@@ -230,6 +283,7 @@ struct SlotBinding {
  * ------------------------------------------------------------------------- */
 
 @interface GarnetNativeCommandBuffer (InternalRecording)
+- (void)gmAppendComputeBarrier;
 - (void)gmAppendComputeDispatch:(gm::native::mtl::ComputeDispatchItem)item;
 - (void)gmAppendBlitCopy:(gm::native::mtl::BlitCopyItem)item;
 - (void)gmAppendBlitFill:(gm::native::mtl::BlitFillItem)item;
@@ -338,6 +392,8 @@ struct SlotBinding {
     _storageMode = static_cast<MTLStorageMode>(dec.storage_mode);
     _cpuCacheMode = static_cast<MTLCPUCacheMode>(dec.cache_mode);
     _options = options;
+    std::lock_guard<std::mutex> guard(_core->bufferMutex);
+    _core->buffers[_bo.gpu_va].buffer = self;
     return self;
 }
 
@@ -371,6 +427,8 @@ struct SlotBinding {
     _cpuCacheMode = static_cast<MTLCPUCacheMode>(options & 0x0Full);
     _options = options;
     _aliasable = NO;
+    std::lock_guard<std::mutex> guard(_core->bufferMutex);
+    _core->buffers[_bo.gpu_va].buffer = self;
     return self;
 }
 
@@ -405,7 +463,15 @@ struct SlotBinding {
     return self;
 }
 
+- (void)gmRemoveAddress {
+    if (_core && _bo.gpu_va && !_aliasable) {
+        std::lock_guard<std::mutex> guard(_core->bufferMutex);
+        _core->buffers.erase(_bo.gpu_va);
+    }
+}
+
 - (void)dealloc {
+    [self gmRemoveAddress];
     if (_parentHeap && _heapHandle != 0ull) {
         [_parentHeap gmReleaseAllocHandle:_heapHandle];
         _heapHandle = 0ull;
@@ -435,6 +501,7 @@ struct SlotBinding {
 }
 
 - (void)makeAliasable {
+    [self gmRemoveAddress];
     _aliasable = YES;
     if (_parentHeap && _heapHandle != 0ull) {
         [_parentHeap gmMarkAllocAliasable:_heapHandle];
@@ -593,6 +660,13 @@ struct SlotBinding {
  * GarnetNativeLibrary
  * ------------------------------------------------------------------------- */
 
+static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
+                                                const gm::air::AirEntryPointMeta &ep) {
+    gm::air::MppMatmul plan;
+    if (!gm::air::match_mpp_matmul(mod, ep, plan)) return {};
+    return {plan.tile_m, plan.tile_n, plan.simdgroups, plan.dtype_tag, plan.output_fp32};
+}
+
 @implementation GarnetNativeLibrary {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     NSMutableDictionary<NSString *, GarnetNativeFunction *> *_exactFunctions;
@@ -668,6 +742,8 @@ struct SlotBinding {
             uint32_t wg[3] = {0u, 0u, 0u};
             uint32_t maxTG = 0u;
             BOOL reqSimd32 = NO;
+            gm::native::mtl::Mtl4MatmulGrid grid{};
+            gm::native::mtl::ComputeResources resources;
             MTLFunctionType fnType =
                 static_cast<MTLFunctionType>(gm::native::mtl::map_mtlb_function_type(entry.type));
 
@@ -682,6 +758,8 @@ struct SlotBinding {
                     for (const auto &ep : mod.entries) {
                         if (ep.func_name == entry.name ||
                             (!base.empty() && gm::air::extract_itanium_base_name(ep.func_name) == base)) {
+                            if (ep.func_name == entry.name) grid = mpp_grid(mod, ep);
+                            resources = gm::native::mtl::compute_resources(mod, ep);
                             wg[0] = ep.reqd_workgroup_size[0];
                             wg[1] = ep.reqd_workgroup_size[1];
                             wg[2] = ep.reqd_workgroup_size[2];
@@ -712,6 +790,8 @@ struct SlotBinding {
                                                reqdWGSize2:wg[2]
                                       maxTotalThreadsPerTG:maxTG
                                        requiresSimdgroup32:reqSimd32];
+            fn.gmComputeResources = resources;
+            fn.gmMatmulGrid = grid;
             registerFunc(fn, entry.name);
         }
     } else {
@@ -751,6 +831,8 @@ struct SlotBinding {
                                                reqdWGSize2:ep.reqd_workgroup_size[2]
                                       maxTotalThreadsPerTG:ep.max_total_threads_per_threadgroup
                                        requiresSimdgroup32:ep.requires_simdgroup_32 ? YES : NO];
+            fn.gmComputeResources = gm::native::mtl::compute_resources(mod, ep);
+            fn.gmMatmulGrid = mpp_grid(mod, ep);
             registerFunc(fn, ep.func_name);
         }
     }
@@ -1075,6 +1157,7 @@ struct SlotBinding {
     NSError *_error;
     NSError *_encodeError;
     BOOL _committed;
+    BOOL _retirementUnconfirmed;
     BOOL _scheduled;
     BOOL _completed;
     __weak id _activeEncoder;
@@ -1400,11 +1483,24 @@ struct SlotBinding {
     return YES;
 }
 
+- (BOOL)gmRetainResidencySnapshot:(NSArray *)snapshot {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_committed) return NO;
+    _inFlightRetainedObjects.push_back(snapshot);
+    return YES;
+}
+
 - (void)gmRecordEncodeError:(NSError *)error {
     std::lock_guard<std::mutex> lock(_stateMutex);
     if (!_encodeError) {
         _encodeError = error;
     }
+}
+
+- (void)gmAppendComputeBarrier {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_batches.empty() || _batches.back().kind != gm::native::mtl::ExecBatchKind::Compute) return;
+    _batches.emplace_back().kind = gm::native::mtl::ExecBatchKind::ComputeBarrier;
 }
 
 - (void)gmAppendComputeDispatch:(gm::native::mtl::ComputeDispatchItem)item {
@@ -1528,7 +1624,13 @@ struct SlotBinding {
 
     /* Release transient BOs, staging ring slices, and retained ObjC resources only
      * strictly AFTER GPU completion and drawable presentation. */
-    [self gmReleaseTransientBuffers];
+    if (_retirementUnconfirmed) {
+        // Completion was not proven. Keep this command's BOs, images, and
+        // staging generation alive instead of returning live addresses for reuse.
+        (void)CFBridgingRetain(self);
+    } else {
+        [self gmReleaseTransientBuffers];
+    }
 
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
@@ -1557,16 +1659,18 @@ struct SlotBinding {
 
 - (NSError * _Nullable)gmWaitTickets:(const std::vector<gm::native::mtl::PendingGpuTicket> &)tickets
                            timeoutNS:(uint64_t)timeoutNS {
-    if (tickets.empty() || !_core || !_core->runner) {
-        return nil;
+    if (tickets.empty()) return nil;
+    if (!_core || !_core->runner) {
+        _retirementUnconfirmed = YES;
+        return gm::native::mtl::make_native_objc_error(4, @"runner unavailable while retiring GPU work");
     }
     for (const auto &t : tickets) {
-        if (t.seqno == 0ull) continue;
         std::string werr;
         /* Never hold _core->runnerMutex across GPU waits so pipelined submits cannot deadlock. */
         const bool ok = t.isSdma ? _core->runner->wait_sdma_seqno(t.seqno, timeoutNS, werr)
                                  : _core->runner->wait_seqno(t.seqno, timeoutNS, werr);
         if (!ok) {
+            _retirementUnconfirmed = YES;
             return gm::native::mtl::make_native_objc_error(
                 4, [NSString stringWithFormat:@"async %s wait failed: %s",
                                               t.isSdma ? "SDMA" : "compute", werr.c_str()]);
@@ -1604,7 +1708,9 @@ struct SlotBinding {
 - (NSError * _Nullable)gmSubmitBatches:(gm::native::mtl::PendingAsyncCompletion &)outPending {
     outPending = {};
     std::vector<gm::native::mtl::ExecBatch> work;
-    std::vector<id> retainList;
+    // The submit queue is the sole writer until completion polling starts.
+    // A later batch can fail after an earlier batch has already reached the GPU.
+    auto &retainList = _inFlightRetainedObjects;
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         work.swap(_batches);
@@ -1634,6 +1740,17 @@ struct SlotBinding {
     auto retainObj = [&](id obj) {
         if (obj) {
             retainList.push_back(obj);
+        }
+    };
+
+    auto recordTicket = [&](bool sdma, uint64_t seq, gm::native::NativeSubmitResult &result) {
+        // A synchronous wait can fail after submission has returned a ticket.
+        if (seq) {
+            outPending.tickets.push_back({sdma, seq});
+        } else if (result.ok) {
+            _retirementUnconfirmed = YES;
+            result.ok = false;
+            result.error = "missing GPU retirement ticket";
         }
     };
 
@@ -1764,12 +1881,25 @@ struct SlotBinding {
             kernels.resize(batch.dispatches.size());
             partialKernels.resize(batch.dispatches.size());
             bool anyPartial = false;
+            std::vector<GarnetNativeSparseTexture *> sparseTextures;
 
             for (size_t i = 0; i < batch.dispatches.size(); ++i) {
                 const auto &item = batch.dispatches[i];
                 retainObj(item.pipeline);
                 for (GarnetNativeBuffer *rb : item.retainedBuffers) {
                     retainObj(rb);
+                }
+                for (GarnetNativeTexture *tex : item.textures) {
+                    if ([tex isAliasable] || [tex.parentTexture isAliasable]) {
+                        NSError *ret = gm::native::mtl::make_native_objc_error(5, @"compute texture became aliasable");
+                        poisonAllRemaining(batchIdx, ret);
+                        return ret;
+                    }
+                    retainObj(tex);
+                }
+                for (auto tex : item.sparseTextures) {
+                    sparseTextures.push_back(tex);
+                    retainObj(tex);
                 }
                 if (item.hasPrebuiltKernel) {
                     kernels[i] = item.prebuiltKernel;
@@ -1816,6 +1946,7 @@ struct SlotBinding {
                 spec.dispatch_threads[0] = item.grid[0];
                 spec.dispatch_threads[1] = item.grid[1];
                 spec.dispatch_threads[2] = item.grid[2];
+                spec.custom_stage_table_va = item.imageTableVA;
                 spec.buffer_vas = item.bufferVAs;
                 spec.buffer_access_flags.assign(
                     item.bufferVAs.size(),
@@ -1825,6 +1956,10 @@ struct SlotBinding {
 
             gm::native::NativeSubmitOptions opts;
             opts.partial_tg_override = anyPartial ? 1 : -1;
+            // The runner tracks buffer VAs only. Preserve RAW/WAW ordering for
+            // image views with the conservative per-dispatch cache barrier.
+            if (std::any_of(specs.begin(), specs.end(), [](const auto &d) { return d.custom_stage_table_va != 0; }))
+                opts.hazard_track_override = 0;
             opts.waits.swap(pendingKernelWaits);
 
             /* Fuse immediately following kernel-timeline SignalEvents onto RDNA4_SEL_SUBMIT_TIMELINE. */
@@ -1850,10 +1985,13 @@ struct SlotBinding {
 
             gm::native::NativeSubmitResult res;
             uint64_t seq = 0ull;
-            {
+            auto submit = [&]() {
                 std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                res = _core->runner->run_dispatches_async(specs, opts, seq);
-            }
+                return _core->runner->run_dispatches_async(specs, opts, seq);
+            };
+            res = sparseTextures.empty() ? submit() :
+                gm::native::mtl::submit_sparse_images(sparseTextures, submit, seq);
+            recordTicket(false, seq, res);
             if (!res.ok) {
                 NSError *ret = gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"UMQ dispatch failed: %s", res.error.c_str()]);
@@ -1863,7 +2001,6 @@ struct SlotBinding {
             if (queue) {
                 [queue gmSetLastComputeSeq:seq];
             }
-            outPending.tickets.push_back({false, seq});
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::BlitCopy) {
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);
@@ -1908,6 +2045,7 @@ struct SlotBinding {
                             std::lock_guard<std::mutex> runLock(_core->runnerMutex);
                             res = _core->runner->run_sdma_copies_async(sdmaOps, outPending.timeoutNS, seq);
                         }
+                        recordTicket(true, seq, res);
                         if (!res.ok) {
                             NSError *ret = gm::native::mtl::make_native_objc_error(
                                 4, [NSString stringWithFormat:@"SDMA copy failed: %s", res.error.c_str()]);
@@ -1915,7 +2053,6 @@ struct SlotBinding {
                             return ret;
                         }
                         if (queue) [queue gmSetLastSdmaSeq:seq];
-                        outPending.tickets.push_back({true, seq});
                         sdmaOps.clear();
                     }
                 }
@@ -1927,6 +2064,7 @@ struct SlotBinding {
                     std::lock_guard<std::mutex> runLock(_core->runnerMutex);
                     res = _core->runner->run_sdma_copies_async(sdmaOps, outPending.timeoutNS, seq);
                 }
+                recordTicket(true, seq, res);
                 if (!res.ok) {
                     NSError *ret = gm::native::mtl::make_native_objc_error(
                         4, [NSString stringWithFormat:@"SDMA copy failed: %s", res.error.c_str()]);
@@ -1934,7 +2072,6 @@ struct SlotBinding {
                     return ret;
                 }
                 if (queue) [queue gmSetLastSdmaSeq:seq];
-                outPending.tickets.push_back({true, seq});
             }
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::BlitFill) {
             if (NSError *he = flushPendingHostWaits()) {
@@ -2014,6 +2151,7 @@ struct SlotBinding {
                             res = _core->runner->run_sdma_copies_async(sdmaOps, outPending.timeoutNS, seq);
                         }
                         sdmaOps.clear();
+                        recordTicket(true, seq, res);
                         if (!res.ok) {
                             NSError *ret = gm::native::mtl::make_native_objc_error(
                                 4, [NSString stringWithFormat:@"SDMA fill copy failed: %s",
@@ -2022,11 +2160,12 @@ struct SlotBinding {
                             return ret;
                         }
                         if (queue) [queue gmSetLastSdmaSeq:seq];
-                        outPending.tickets.push_back({true, seq});
                     }
                 }
             }
-        } else if (batch.kind == gm::native::mtl::ExecBatchKind::External) {
+        } else if (batch.kind == gm::native::mtl::ExecBatchKind::External ||
+                   batch.kind == gm::native::mtl::ExecBatchKind::ComputeBarrier) {
+            // End the IB, drain its tickets and start the next IB with full cache invalidation.
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);
                 return he;
@@ -2084,12 +2223,6 @@ struct SlotBinding {
         return ke;
     }
 
-    /* Persist all referenced ObjC objects until gmFinishWithError: after GPU retirement. */
-    {
-        std::lock_guard<std::mutex> lock(_stateMutex);
-        _inFlightRetainedObjects.insert(_inFlightRetainedObjects.end(),
-                                        retainList.begin(), retainList.end());
-    }
     return nil;
 }
 
@@ -2157,7 +2290,8 @@ struct SlotBinding {
         gm::native::mtl::PendingAsyncCompletion pending;
         NSError *submitErr = [strongSelf gmSubmitBatches:pending];
         if (submitErr) {
-            [strongSelf gmFinishWithError:submitErr];
+            NSError *waitErr = [strongSelf gmWaitTickets:pending.tickets timeoutNS:pending.timeoutNS];
+            [strongSelf gmFinishWithError:waitErr ?: submitErr];
             return;
         }
 
@@ -2231,6 +2365,8 @@ struct SlotBinding {
     GarnetNativeCommandBuffer *_cmdBuf;
     GarnetNativeComputePipelineState *_pipeline;
     gm::native::mtl::SlotBinding _slots[gm::native::mtl::kMaxBufferBindings];
+    id _textures[gm::native::kNativeComputeTexDescLimit];
+    GarnetNativeSamplerState *_samplers[gm::native::kNativeComputeSampDescLimit];
     uint32_t _maxBoundSlotPlusOne;
     BOOL _ended;
 }
@@ -2252,7 +2388,8 @@ struct SlotBinding {
     if (_ended) {
         return;
     }
-    if (!pipelineState || ![pipelineState isKindOfClass:[GarnetNativeComputePipelineState class]]) {
+    if (![pipelineState isKindOfClass:[GarnetNativeComputePipelineState class]] ||
+        [(GarnetNativeComputePipelineState *)pipelineState device] != _device) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, @"setComputePipelineState requires GarnetNativeComputePipelineState")];
         return;
@@ -2260,13 +2397,69 @@ struct SlotBinding {
     _pipeline = static_cast<GarnetNativeComputePipelineState *>(pipelineState);
 }
 
+- (void)setTexture:(nullable id)texture atIndex:(NSUInteger)index {
+    if (_ended) return;
+    if (index >= gm::native::kNativeComputeTexDescLimit ||
+        (texture && ((![texture isKindOfClass:GarnetNativeTexture.class] &&
+                      ![texture isKindOfClass:GarnetNativeSparseTexture.class]) ||
+                     [(id)texture device] != _device))) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute texture or index")];
+        return;
+    }
+    _textures[index] = texture;
+}
+
+- (void)setTextures:(const id __unsafe_unretained *)textures withRange:(NSRange)range {
+    if (_ended) return;
+    if ((!textures && range.length) ||
+        !gm::native::mtl::binding_range(range.location, range.length, gm::native::kNativeComputeTexDescLimit)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute texture range")];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setTexture:textures[i] atIndex:range.location + i];
+}
+
+- (void)setSamplerState:(nullable id)sampler atIndex:(NSUInteger)index {
+    if (_ended) return;
+    if (index >= gm::native::kNativeComputeSampDescLimit ||
+        (sampler && (![sampler isKindOfClass:GarnetNativeSamplerState.class] ||
+                     [(GarnetNativeSamplerState *)sampler device] != _device))) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute sampler or index")];
+        return;
+    }
+    _samplers[index] = sampler;
+}
+
+- (void)setSamplerStates:(const id __unsafe_unretained *)samplers withRange:(NSRange)range {
+    if (_ended) return;
+    if ((!samplers && range.length) ||
+        !gm::native::mtl::binding_range(range.location, range.length, gm::native::kNativeComputeSampDescLimit)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute sampler range")];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setSamplerState:samplers[i] atIndex:range.location + i];
+}
+
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    if (_ended) return;
+    if (!scope || (scope & ~(MTLBarrierScopeBuffers | MTLBarrierScopeTextures))) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute barrier scope")];
+        return;
+    }
+    [_cmdBuf gmAppendComputeBarrier];
+}
+
 - (void)setBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (_ended) {
         return;
     }
-    if (buffer && ![buffer isKindOfClass:[GarnetNativeBuffer class]]) {
+    if (index >= gm::native::mtl::kMaxBufferBindings ||
+        (buffer && (![buffer isKindOfClass:[GarnetNativeBuffer class]] ||
+                    [(GarnetNativeBuffer *)buffer device] != _device || [(GarnetNativeBuffer *)buffer isAliasable]))) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, @"setBuffer requires GarnetNativeBuffer or nil")];
+            5, @"invalid buffer, device or binding index")];
         return;
     }
     GarnetNativeBuffer *gbuf = static_cast<GarnetNativeBuffer *>(buffer);
@@ -2291,6 +2484,7 @@ struct SlotBinding {
     slot.buffer = gbuf;
     slot.baseVA = gbuf ? [gbuf gmBaseGpuVA] : 0ull;
     slot.effectiveVA = effVA;
+    slot.tensorVA = 0;
     slot.offset = static_cast<uint64_t>(offset);
     slot.length = gbuf ? static_cast<uint64_t>(gbuf.length) : 0ull;
     slot.isTransient = false;
@@ -2301,6 +2495,34 @@ struct SlotBinding {
     if (index + 1u > _maxBoundSlotPlusOne) {
         _maxBoundSlotPlusOne = static_cast<uint32_t>(index + 1u);
     }
+}
+
+- (BOOL)gmBindTensor:(const gm::native::NativeTensorGpuDescriptor &)desc
+            dataType:(NSInteger)type
+             atIndex:(NSUInteger)index {
+    using namespace gm::native::mtl;
+    const auto tensors = [_pipeline gmFunction].gmComputeResources.tensors;
+    uint32_t airType = 0, bytes = 0;
+    if (_ended || index >= _maxBoundSlotPlusOne || !_slots[index].buffer ||
+        _slots[index].effectiveVA != desc.address ||
+        !mtl_data_type_to_air_fc(type, airType, bytes) || bytes != desc.element_bytes ||
+        !tensors.matches(index, airType & 0xffu, desc)) {
+        [_cmdBuf gmRecordEncodeError:make_native_objc_error(5, @"invalid tensor backing, rank or type")];
+        return NO;
+    }
+
+    // Keep the backing range in the slot for hazard tracking and retain it until retirement.
+    // Only the address visible to the kernel changes for descriptor consumers.
+    uint64_t address = desc.address;
+    if (tensors.descriptorMask & (1u << index)) {
+        NSError *error = nil;
+        if (![_cmdBuf gmAllocateTransientBytes:&desc length:sizeof(desc) outGpuVA:address error:&error]) {
+            [_cmdBuf gmRecordEncodeError:error ?: make_native_objc_error(4, @"tensor upload failed")];
+            return NO;
+        }
+    }
+    _slots[index].tensorVA = address;
+    return YES;
 }
 
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
@@ -2325,6 +2547,10 @@ struct SlotBinding {
         return;
     }
     std::string err;
+    if (index >= gm::native::mtl::kMaxBufferBindings) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid setBytes index")];
+        return;
+    }
     const auto st = gm::native::mtl::validate_set_bytes(
         static_cast<uint32_t>(index),
         bytes != nullptr,
@@ -2352,6 +2578,7 @@ struct SlotBinding {
     slot.buffer = nil;
     slot.baseVA = gpuVA;
     slot.effectiveVA = gpuVA;
+    slot.tensorVA = 0;
     slot.offset = 0ull;
     slot.length = static_cast<uint64_t>(length);
     slot.isTransient = true;
@@ -2363,12 +2590,86 @@ struct SlotBinding {
     }
 }
 
+- (NSError *)gmSnapshotImages:(gm::native::mtl::ComputeDispatchItem &)item {
+    using namespace gm::native;
+    using mtl::make_native_objc_error;
+    const auto resources = [_pipeline gmFunction].gmComputeResources;
+    if (resources.unsupported)
+        return make_native_objc_error(1, @"unsupported compute resource layout");
+    if (!resources.hasImages) return nil;
+
+    auto core = [_cmdBuf gmCore];
+    mtl::ComputeImageTable table;
+    if (!core || !core->runner ||
+        !table.init(item.bufferVAs.data(), _maxBoundSlotPlusOne, core->runner->zero_page_va(),
+                    item.local, item.groups, item.grid))
+        return make_native_objc_error(5, @"invalid image dispatch table");
+    for (size_t i = 0; i < _maxBoundSlotPlusOne; ++i)
+        table.setLength(i, (resources.tensors.descriptorMask & (1u << i))
+                               ? sizeof(NativeTensorGpuDescriptor) : _slots[i].length - _slots[i].offset);
+
+    NSError *error = nil;
+    for (size_t i = 0; i < kNativeComputeTexDescLimit; ++i) {
+        const uint8_t access = resources.textureAccess[i];
+        if (!access) continue;
+        id texObject = _textures[i];
+        const NSUInteger required = ((access & 1) ? MTLTextureUsageShaderRead : 0) |
+                                    ((access & 2) ? MTLTextureUsageShaderWrite : 0);
+        if ([texObject isKindOfClass:GarnetNativeSparseTexture.class]) {
+            GarnetNativeSparseTexture *sparse = static_cast<GarnetNativeSparseTexture *>(texObject);
+            uint32_t desc[8];
+            if ((sparse.usage && (sparse.usage & required) != required) ||
+                ![sparse gmBuildSqImgRsrc:desc error:&error] ||
+                !write_texture_descriptor(table.bytes, sizeof(table.bytes), i, desc))
+                return error ?: make_native_objc_error(5, @"invalid sparse compute texture");
+            item.sparseTextures.push_back(sparse);
+            continue;
+        }
+        GarnetNativeTexture *tex = static_cast<GarnetNativeTexture *>(texObject);
+        if (!tex || tex.textureType != MTLTextureType2D || tex.sampleCount != 1 || tex.framebufferOnly ||
+            tex.iosurface || [tex isAliasable] || [tex.parentTexture isAliasable] ||
+            (tex.usage && (tex.usage & required) != required) ||
+            [tex gmValidatedDesc].is_depth || [tex gmValidatedDesc].is_stencil)
+            return make_native_objc_error(5, [NSString stringWithFormat:@"missing or incompatible texture %zu", i]);
+        uint32_t desc[8];
+        if (![tex gmBuildSqImgRsrc:desc error:&error] ||
+            !write_texture_descriptor(table.bytes, sizeof(table.bytes), i, desc))
+            return error ?: make_native_objc_error(4, @"invalid compute texture descriptor");
+        item.textures.push_back(tex);
+    }
+    for (size_t i = 0; i < kNativeComputeSampDescLimit; ++i) {
+        if (!(resources.samplerMask & (1u << i))) continue;
+        if (!_samplers[i]) return make_native_objc_error(5, @"missing compute sampler");
+        uint32_t desc[4];
+        [_samplers[i] gmCopySqImgSamp:desc];
+        if (!write_sampler_descriptor(table.bytes, sizeof(table.bytes), i, desc))
+            return make_native_objc_error(4, @"invalid compute sampler descriptor");
+    }
+    if (resources.hasInlineSamplers) {
+        gm::native::NativeSamplerDesc desc;
+        uint32_t words[4] = {};
+        std::string samplerError;
+        if (!core->surfaceCtx.build_sampler_descriptor(desc, words, samplerError))
+            return make_native_objc_error(4, [NSString stringWithUTF8String:samplerError.c_str()]);
+        constexpr size_t inlineOffset = kNativeComputeSampDescBase +
+            (gm::air::kGmInlineSamplerSlotBase - gm::air::kGmSamplerSlotBase) * kNativeComputeSampDescStride;
+        std::memcpy(table.bytes + inlineOffset, words, sizeof(words));
+    }
+    if (![_cmdBuf gmAllocateTransientBytes:table.bytes length:sizeof(table.bytes)
+                                  outGpuVA:item.imageTableVA error:&error])
+        return error ?: make_native_objc_error(4, @"image table allocation failed");
+    return nil;
+}
+
 - (void)gmSnapshotAndAppendItem:(gm::native::mtl::ComputeDispatchItem &)item {
     item.pipeline = _pipeline;
     item.bufferVAs.resize(_maxBoundSlotPlusOne, 0ull);
     item.bindingRefs.reserve(_maxBoundSlotPlusOne);
+    uint32_t tensorMask = 0;
     for (uint32_t i = 0u; i < _maxBoundSlotPlusOne; ++i) {
-        item.bufferVAs[i] = _slots[i].effectiveVA;
+        const uint64_t tensor = _slots[i].tensorVA;
+        if (tensor) tensorMask |= 1u << i;
+        item.bufferVAs[i] = tensor ? tensor : _slots[i].effectiveVA;
         if (_slots[i].baseVA != 0ull) {
             item.bindingRefs.push_back(
                 {_slots[i].baseVA, _slots[i].offset, _slots[i].length});
@@ -2376,6 +2677,14 @@ struct SlotBinding {
         if (_slots[i].buffer) {
             item.retainedBuffers.push_back(_slots[i].buffer);
         }
+    }
+    if (tensorMask != [_pipeline gmFunction].gmComputeResources.tensors.mask) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"missing or stale tensor binding")];
+        return;
+    }
+    if (NSError *error = [self gmSnapshotImages:item]) {
+        [_cmdBuf gmRecordEncodeError:error];
+        return;
     }
     [_cmdBuf gmAppendComputeDispatch:std::move(item)];
 }
@@ -2392,7 +2701,9 @@ struct SlotBinding {
     }
 
     /* MLX Metal 3 WMMA fast-path (default ON outside WindowServer; GARNET_MLX_WMMA=0 disables). */
-    if (gm::native::native_ai_wmma_enabled(false, std::getenv("GARNET_MLX_WMMA"))) {
+    if (![_pipeline gmFunction].gmComputeResources.tensors.mask &&
+        gm::native::native_ai_wmma_enabled(gm::native::mtl::is_current_process_window_server(),
+                                           std::getenv("GARNET_MLX_WMMA"))) {
         gm::native::NativeWmmaKernelMatch match;
         if ([_pipeline gmMatchesMlxWmma:match]) {
             uint32_t boundMask = 0u;
@@ -2651,7 +2962,29 @@ struct SlotBinding {
       destinationSlice:(NSUInteger)destinationSlice
       destinationLevel:(NSUInteger)destinationLevel
      destinationOrigin:(MTLOrigin)destinationOrigin {
+    [self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset sourceBytesPerRow:sourceBytesPerRow
+        sourceBytesPerImage:sourceBytesPerImage sourceSize:sourceSize toTexture:destinationTexture
+        destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin
+        options:MTLBlitOptionNone];
+}
+
+- (void)copyFromBuffer:(id)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin
+                options:(MTLBlitOption)options {
     if (_ended) return;
+    if (options || gm::native::mtl::has_stencil_aspect(destinationTexture)) {
+        gm::native::mtl::record_stencil_buffer_copy(
+            _cmdBuf, true, sourceBuffer, sourceOffset, sourceBytesPerRow, sourceBytesPerImage,
+            destinationTexture, destinationSlice, destinationLevel, destinationOrigin, sourceSize, options);
+        return;
+    }
     gm::native::mtl::record_blit_buf_to_tex(
         _cmdBuf, sourceBuffer, sourceOffset, sourceBytesPerRow, sourceBytesPerImage,
         sourceSize, destinationTexture, destinationSlice, destinationLevel, destinationOrigin);
@@ -2666,7 +2999,29 @@ struct SlotBinding {
       destinationOffset:(NSUInteger)destinationOffset
  destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
 destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+    [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin
+        sourceSize:sourceSize toBuffer:destinationBuffer destinationOffset:destinationOffset
+        destinationBytesPerRow:destinationBytesPerRow destinationBytesPerImage:destinationBytesPerImage
+        options:MTLBlitOptionNone];
+}
+
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+                options:(MTLBlitOption)options {
     if (_ended) return;
+    if (options || gm::native::mtl::has_stencil_aspect(sourceTexture)) {
+        gm::native::mtl::record_stencil_buffer_copy(
+            _cmdBuf, false, destinationBuffer, destinationOffset, destinationBytesPerRow, destinationBytesPerImage,
+            sourceTexture, sourceSlice, sourceLevel, sourceOrigin, sourceSize, options);
+        return;
+    }
     gm::native::mtl::record_blit_tex_to_buf(
         _cmdBuf, sourceTexture, sourceSlice, sourceLevel, sourceOrigin,
         sourceSize, destinationBuffer, destinationOffset, destinationBytesPerRow,
@@ -2683,6 +3038,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin {
     if (_ended) return;
+    if (gm::native::mtl::has_stencil_aspect(sourceTexture) ||
+        gm::native::mtl::has_stencil_aspect(destinationTexture)) {
+        gm::native::mtl::record_stencil_texture_copy(_cmdBuf, sourceTexture, sourceSlice, sourceLevel, sourceOrigin,
+            destinationTexture, destinationSlice, destinationLevel, destinationOrigin, sourceSize);
+        return;
+    }
     gm::native::mtl::record_blit_tex_to_tex(
         _cmdBuf, sourceTexture, sourceSlice, sourceLevel, sourceOrigin,
         sourceSize, destinationTexture, destinationSlice, destinationLevel, destinationOrigin);

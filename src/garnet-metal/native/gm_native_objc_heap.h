@@ -24,6 +24,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelFormat,
+                            NSUInteger sampleCount, NSInteger sparsePageSize);
+
 __attribute__((visibility("hidden")))
 @interface GarnetNativeHeap : NSObject
 
@@ -78,6 +81,10 @@ __attribute__((visibility("hidden")))
 - (void)gmMarkAllocAliasable:(uint64_t)handle;
 - (const gm::native::NativeBuffer &)gmBackingBO;
 
+@end
+
+__attribute__((visibility("hidden")))
+@interface GarnetNativeSparseHeap : GarnetNativeHeap
 @end
 
 NS_ASSUME_NONNULL_END

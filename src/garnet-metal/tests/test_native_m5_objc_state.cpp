@@ -8,6 +8,7 @@
  * the M5 pure-native Objective-C++ GarnetMetal.bundle shell.
  */
 #include "native/gm_native_mtl_state.h"
+#include "native/gm_native_compute_bindings.h"
 
 #include <cassert>
 #include <cstdint>
@@ -304,9 +305,66 @@ void test_batch_aliasing_and_variant_keys() {
     assert(out[0] == 64 && out[1] == 1 && out[2] == 1);
 }
 
+static void test_compute_tensor_bindings() {
+    ComputeTensorBindings bindings;
+    gm::native::NativeTensorGpuDescriptor desc;
+    desc.address = kCanonBaseA + 256;
+    desc.rank = 3;
+    desc.element_bytes = 4;
+    assert(!bindings.matches(3, 3, desc));
+    assert(bindings.add(3, 3, 3, 4, true));
+    assert(bindings.add(30, 2, 16, 2, false));
+    assert(bindings.mask == ((1u << 3) | (1u << 30)));
+    assert(bindings.descriptorMask == (1u << 3));
+    assert(!bindings.add(3, 3, 29, 4, false));
+    assert(!bindings.add(31, 3, 3, 4, true));
+    assert(!bindings.add(UINT32_MAX, 3, 3, 4, true));
+    assert(!bindings.add(1, 0, 3, 4, true));
+    assert(!bindings.add(1, 17, 3, 4, true));
+    assert(!bindings.add(1, 2, 0, 4, true));
+    assert(!bindings.add(1, 2, 143, 0, true));
+    assert(bindings.matches(3, 3, desc));
+    assert(!bindings.matches(3, 29, desc));
+    assert(!bindings.matches(31, 3, desc));
+    assert(!bindings.matches(30, 16, desc));
+    desc.rank = 2;
+    assert(!bindings.matches(3, 3, desc));
+    assert(!bindings.matches(30, 16, desc));
+    desc.element_bytes = 2;
+    assert(bindings.matches(30, 16, desc));
+    desc.address = 0;
+    assert(!bindings.matches(30, 16, desc));
+}
+
+static void test_compute_image_table() {
+    assert(binding_range(127, 1, 128) && binding_range(128, 0, 128));
+    assert(!binding_range(128, 1, 128) && !binding_range(SIZE_MAX, 2, 128));
+    assert(!binding_range(1, SIZE_MAX, 16));
+    ComputeImageTable table;
+    const uint64_t buffers[] = {0x1000, 0};
+    const uint32_t local[] = {8, 8, 1}, groups[] = {3, 4, 1}, grid[] = {19, 0, 0};
+    assert(table.init(buffers, 2, 0x9000, local, groups, grid));
+    table.setLength(0, 42);
+    table.setLength(30, UINT64_MAX);
+    auto word = [&](size_t offset) {
+        uint32_t result;
+        std::memcpy(&result, table.bytes + offset, sizeof(result));
+        return result;
+    };
+    assert(word(0) == 0x1000 && word(8) == 0x9000 && word(240) == 0x9000);
+    assert(word(400) == 19 && word(404) == 32 && word(408) == 1);
+    assert(word(416) == 3 && word(420) == 4 && word(424) == 1);
+    assert(word(512) == 42 && word(632) == UINT32_MAX);
+    assert(word(1024) == 0 && word(5120) == 0);
+    const uint32_t huge[] = {3, UINT32_MAX, 1};
+    assert(!table.init(buffers, 2, 0x9000, local, huge, grid));
+}
+
 } // namespace
 
 int main() {
+    test_compute_image_table();
+    test_compute_tensor_bindings();
     test_library_classification();
     test_honest_capabilities_and_types();
     test_buffer_alloc_validation();
@@ -314,6 +372,6 @@ int main() {
     test_dispatch_validation();
     test_blit_copy_and_fill_planning();
     test_batch_aliasing_and_variant_keys();
-    std::printf("test_native_m5_objc_state: PASS (all 7 pure-state/bounds suites)\n");
+    std::printf("test_native_m5_objc_state: PASS (all 9 pure-state/bounds suites)\n");
     return 0;
 }

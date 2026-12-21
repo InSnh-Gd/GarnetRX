@@ -346,9 +346,7 @@ struct ListenerEntry {
 }
 
 - (void)gmMarkCompletedGeneration:(uint64_t)gen {
-    while (_state.generation() < gen) {
-        _state.update();
-    }
+    _state.complete(gen);
 }
 
 - (gm::native::mtl::EventWaitResult)gmWaitForGeneration:(uint64_t)targetGen

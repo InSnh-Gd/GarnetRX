@@ -274,8 +274,8 @@ class FenceState {
 public:
     FenceState() = default;
 
-    /* Advance fence generation monotonically; returns the new generation. */
-    uint64_t update();
+    /* Publish exactly the completed generation, ignoring stale callbacks. */
+    void complete(uint64_t generation);
 
     /* Current completed fence generation. */
     uint64_t generation() const;

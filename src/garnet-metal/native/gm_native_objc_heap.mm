@@ -47,6 +47,34 @@ static uint64_t align_up_u64(uint64_t v, uint64_t align) {
 
 } // namespace
 
+MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelFormat,
+                            NSUInteger sampleCount, NSInteger sparsePageSize) {
+    if (textureType > UINT32_MAX || pixelFormat > UINT32_MAX || sampleCount > UINT32_MAX)
+        return MTLSizeMake(0, 0, 0);
+    gm::native::SparseTextureDesc sp;
+    sp.texture_type = static_cast<gm::native::TextureType>(static_cast<uint32_t>(textureType));
+    sp.pixel_format = static_cast<gm::native::PixelFormat>(static_cast<uint32_t>(pixelFormat));
+    if (sparsePageSize == 0 ||
+        sparsePageSize == static_cast<NSInteger>(gm::native::SparsePageSize::Size64KiB)) {
+        sp.page_size = gm::native::SparsePageSize::Size64KiB;
+    } else if (sparsePageSize == static_cast<NSInteger>(gm::native::SparsePageSize::Size16KiB)) {
+        sp.page_size = gm::native::SparsePageSize::Size16KiB;
+    } else {
+        return MTLSizeMake(0, 0, 0);
+    }
+    sp.array_length =
+        (textureType == MTLTextureTypeCube || textureType == MTLTextureTypeCubeArray) ? 6u : 1u;
+    sp.sample_count = static_cast<uint32_t>(sampleCount ? sampleCount : 1u);
+
+    gm::native::SparseTextureLayout layout;
+    if (gm::native::compute_sparse_texture_layout(sp, layout, nullptr) !=
+            gm::native::SparsePrtStatus::Ok ||
+        !layout.valid) {
+        return MTLSizeMake(0, 0, 0);
+    }
+    return MTLSizeMake(layout.tile_width_px, layout.tile_height_px, layout.tile_depth_px);
+}
+
 @implementation GarnetNativeHeap {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     gm::native::NativeBuffer _bo;
@@ -207,32 +235,7 @@ static uint64_t align_up_u64(uint64_t v, uint64_t align) {
                              pixelFormat:(MTLPixelFormat)pixelFormat
                              sampleCount:(NSUInteger)sampleCount
                           sparsePageSize:(NSInteger)sparsePageSize {
-    gm::native::SparseTextureDesc sp;
-    sp.texture_type = static_cast<gm::native::TextureType>(static_cast<uint32_t>(textureType));
-    sp.pixel_format = static_cast<gm::native::PixelFormat>(static_cast<uint32_t>(pixelFormat));
-    if (sparsePageSize == 0 ||
-        sparsePageSize == static_cast<NSInteger>(gm::native::SparsePageSize::Size64KiB)) {
-        sp.page_size = gm::native::SparsePageSize::Size64KiB;
-    } else if (sparsePageSize == static_cast<NSInteger>(gm::native::SparsePageSize::Size16KiB)) {
-        sp.page_size = gm::native::SparsePageSize::Size16KiB;
-    } else {
-        return MTLSizeMake(0, 0, 0);
-    }
-    sp.width = 1u;
-    sp.height = 1u;
-    sp.depth = 1u;
-    sp.mipmap_levels = 1u;
-    sp.array_length =
-        (textureType == MTLTextureTypeCube || textureType == MTLTextureTypeCubeArray) ? 6u : 1u;
-    sp.sample_count = static_cast<uint32_t>(sampleCount ? sampleCount : 1u);
-
-    gm::native::SparseTextureLayout layout;
-    if (gm::native::compute_sparse_texture_layout(sp, layout, nullptr) !=
-            gm::native::SparsePrtStatus::Ok ||
-        !layout.valid) {
-        return MTLSizeMake(0, 0, 0);
-    }
-    return MTLSizeMake(layout.tile_width_px, layout.tile_height_px, layout.tile_depth_px);
+    return gm_sparse_tile_size(textureType, pixelFormat, sampleCount, sparsePageSize);
 }
 
 - (nullable id)gmNewSparseTextureWithDescriptor:(id)descriptor

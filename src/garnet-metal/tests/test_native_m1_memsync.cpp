@@ -27,6 +27,7 @@
 #endif
 
 #include "native/gm_native_cache.h"
+#include "native/gm_native_hazard.h"
 #include "native/gm_native_mem.h"
 #include "native/gm_native_surface.h"
 #include "native/gm_native_sync.h"
@@ -872,6 +873,52 @@ struct MockTimelineBackend {
     }
 };
 
+static int test_hazards_and_staging_retirement() {
+    for (bool tracked : {true, false}) {
+        gm_native_hazard_tracker_t tracker{};
+        gm_native_hazard_init(&tracker, tracked);
+        auto access = [&](uint64_t offset, uint32_t flags) {
+            const gm_native_bo_access_t range{42, offset, 256, flags};
+            const gm_native_hazard_op_t op{&range, 1, false, false, false, false};
+            return gm_native_hazard_evaluate_and_record(&tracker, &op);
+        };
+        CHECK(access(0, GM_NATIVE_HAZARD_ACCESS_WRITE) == GM_NATIVE_HAZARD_NONE);
+        CHECK(access(256, GM_NATIVE_HAZARD_ACCESS_WRITE) ==
+              (tracked ? GM_NATIVE_HAZARD_NONE : GM_NATIVE_HAZARD_L0_COHERENT));
+        CHECK(access(384, GM_NATIVE_HAZARD_ACCESS_WRITE) == GM_NATIVE_HAZARD_L0_COHERENT);
+        CHECK(access(512, GM_NATIVE_HAZARD_ACCESS_READ) == GM_NATIVE_HAZARD_L0_COHERENT);
+        const gm_native_hazard_op_t handoff{nullptr, 0, false, false, false, true};
+        CHECK(gm_native_hazard_evaluate_and_record(&tracker, &handoff) == GM_NATIVE_HAZARD_DEVICE);
+    }
+
+    MockTimelineBackend mock;
+    NativeTimelineEvent event;
+    std::string err;
+    CHECK(event.create(mock.ops(), 0, false, err));
+    NativeStagingRing ring(512, 256);
+    NativeStagingRing::Slice first, second, next;
+    CHECK(ring.try_alloc(128, 0, first));
+    CHECK(ring.try_alloc(128, 0, second));
+    ring.mark_submitted(first.ticket_id, 2);
+    ring.mark_submitted(second.ticket_id, 1);
+    ring.cancel_uncommitted(first.ticket_id);
+    CHECK(event.signal_cpu(1, err));
+    uint64_t observed = 0;
+    CHECK(event.wait(2, 0, &observed) == TimelineWaitStatus::Timeout);
+    CHECK(observed == 1 && !ring.try_alloc(128, observed, next));
+    CHECK(ring.live_slices() == 2 && ring.used_bytes() == ring.capacity());
+    CHECK(event.signal_cpu(2, err));
+    CHECK(event.wait(2, 0, &observed) == TimelineWaitStatus::Satisfied);
+    CHECK(ring.try_alloc(128, observed, next));
+    CHECK(next.offset == first.offset && next.ticket_id != first.ticket_id);
+    ring.cancel_uncommitted(first.ticket_id);
+    CHECK(ring.reclaim(observed) == 0);
+    ring.cancel_uncommitted(next.ticket_id);
+    CHECK(ring.reclaim(observed) == 1 && ring.used_bytes() == 0);
+    ++g_suites_passed;
+    return 0;
+}
+
 static int test_timeline_sync_monotonic_fastpath() {
     MockTimelineBackend mock;
     std::string err;
@@ -1285,6 +1332,47 @@ static int test_grba_v3_cache_and_pretranslate() {
         pool.shutdown();
     }
 
+    /* Foreground steals must reclaim FIFO capacity so later enqueues are not rejected as Full. */
+    {
+        std::atomic<uint32_t> executed{0};
+        NativePretranslatePool cap_pool;
+        CHECK(cap_pool.init(true, 1u, 2u,
+                            [&](const std::string &, const std::vector<uint8_t> &, std::string &) {
+                                executed.fetch_add(1u, std::memory_order_relaxed);
+                                return 0;
+                            }));
+        const Sha256Digest k1 = Sha256::hash_bytes("cap-job1", 8u);
+        const Sha256Digest k2 = Sha256::hash_bytes("cap-job2", 8u);
+        const Sha256Digest k3 = Sha256::hash_bytes("cap-job3", 8u);
+        const Sha256Digest k4 = Sha256::hash_bytes("cap-job4", 8u);
+        const Sha256Digest k5 = Sha256::hash_bytes("cap-job5", 8u);
+
+        {
+            NativePretranslatePool::ScopedForegroundPreempt fg(&cap_pool);
+            CHECK(cap_pool.enqueue(k1, {1u}) == PretranslateEnqueueRc::Ok);
+            CHECK(cap_pool.enqueue(k2, {2u}) == PretranslateEnqueueRc::Ok);
+            CHECK(cap_pool.enqueue(k3, {3u}) == PretranslateEnqueueRc::Full);
+
+            int rc = -1;
+            std::string fg_err;
+            CHECK(cap_pool.acquire_foreground(k1, {}, rc, fg_err) == PretranslateFgRc::Stolen);
+            CHECK(cap_pool.acquire_foreground(k2, {}, rc, fg_err) == PretranslateFgRc::Stolen);
+
+            /* Both stolen FIFO slots must be reclaimed while the worker remains paused. */
+            CHECK(cap_pool.enqueue(k3, {3u}) == PretranslateEnqueueRc::Ok);
+            CHECK(cap_pool.enqueue(k4, {4u}) == PretranslateEnqueueRc::Ok);
+            CHECK(cap_pool.enqueue(k5, {5u}) == PretranslateEnqueueRc::Full);
+        }
+
+        cap_pool.wait_idle();
+        const PretranslateStats cap_stats = cap_pool.stats();
+        CHECK(executed.load(std::memory_order_acquire) == 4u);
+        CHECK(cap_stats.fg_steals == 2u);
+        CHECK(cap_stats.bg_completed == 2u);
+        CHECK(cap_stats.backpressure_drops == 2u);
+        cap_pool.shutdown();
+    }
+
     /* Single-flight RUNNING condvar join: foreground joins active background job with 0 duplicate compile. */
     {
         std::atomic<bool> started{false};
@@ -1328,11 +1416,13 @@ int main() {
         return 1;
     if (test_surface_descriptors_and_tier2_heap() != 0)
         return 1;
+    if (test_hazards_and_staging_retirement() != 0)
+        return 1;
     if (test_timeline_sync_monotonic_fastpath() != 0)
         return 1;
     if (test_grba_v3_cache_and_pretranslate() != 0)
         return 1;
-    std::printf("test_native_m1_memsync: %d/4 suites PASS (all 6 RDNA 4 SKUs, real Mesa ac_surface/ac_descriptors, timeline fast-path, GRBA v3 cache & pretranslate verified)\n",
+    std::printf("test_native_m1_memsync: %d/5 suites PASS (all 6 RDNA 4 SKUs, real Mesa ac_surface/ac_descriptors, hazards, staging retirement, timeline fast-path, GRBA v3 cache & pretranslate verified)\n",
                 g_suites_passed);
     return 0;
 }

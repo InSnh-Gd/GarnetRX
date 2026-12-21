@@ -179,6 +179,55 @@ static int test_heap_placement_and_aliasing() {
     CHECK(alloc.used_size() == 0ull);
     CHECK(alloc.free_block_count() == 1u);
     CHECK(alloc.max_available_size_with_alignment(65536ull) == 131072ull);
+
+    MtlHeapAllocator shared;
+    CHECK(shared.init(1024ull * 1024ull, 0x300000000ull, MtlStorageMode::Private,
+                      MtlCpuCacheMode::DefaultCache, MtlHeapType::Placement, err) == MtlStatus::Ok);
+    uint64_t aliasA = 0, aliasB = 0, neighbor = 0;
+    CHECK(shared.alloc_placement(0ull, 65536ull, 65536ull, aliasA, err) == MtlStatus::Ok);
+    CHECK(shared.mark_allocation_aliasable(aliasA) == MtlStatus::Ok);
+    CHECK(shared.alloc_placement(32768ull, 65536ull, 4096ull, aliasB, err) == MtlStatus::Ok);
+    CHECK(shared.alloc_placement(262144ull, 65536ull, 65536ull, neighbor, err) == MtlStatus::Ok);
+
+    std::atomic<int> released{0};
+    std::thread releaseA([&] {
+        if (shared.free(aliasA)) released.fetch_add(1, std::memory_order_relaxed);
+    });
+    std::thread releaseB([&] {
+        if (shared.free(neighbor)) released.fetch_add(1, std::memory_order_relaxed);
+    });
+    releaseA.join();
+    releaseB.join();
+    CHECK(released.load(std::memory_order_acquire) == 2);
+    CHECK(shared.used_size() == 65536ull);
+
+    uint64_t reclaimed = 0;
+    CHECK(shared.alloc_placement(0ull, 32768ull, 4096ull, reclaimed, err) == MtlStatus::Ok);
+    CHECK(shared.free(reclaimed));
+    CHECK(shared.alloc_placement(32768ull, 4096ull, 4096ull, reclaimed, err) == MtlStatus::Overlap);
+
+    std::atomic<int> worker_failures{0};
+    std::vector<std::thread> workers;
+    for (size_t lane = 0; lane < 8u; ++lane) {
+        workers.emplace_back([&, lane] {
+            const uint64_t offset = 524288ull + lane * 65536ull;
+            for (unsigned round = 0; round < 128u; ++round) {
+                uint64_t handle = 0;
+                std::string local_error;
+                if (shared.alloc_placement(offset, 65536ull, 65536ull, handle, local_error) !=
+                        MtlStatus::Ok ||
+                    !shared.free(handle)) {
+                    worker_failures.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+    }
+    for (auto &worker : workers) worker.join();
+    CHECK(worker_failures.load(std::memory_order_acquire) == 0);
+    CHECK(shared.used_size() == 65536ull && shared.live_allocation_count() == 1u);
+    CHECK(shared.free(aliasB));
+    CHECK(shared.used_size() == 0ull);
     return 0;
 }
 
@@ -242,18 +291,26 @@ static int test_timeline_event_and_fence() {
     CHECK(fence.generation() == 0ull);
     CHECK(FenceState::should_split_batch(true));
     CHECK(!FenceState::should_split_batch(false));
-    std::atomic<int> fenceUpdated{0};
     std::thread ft([&]() {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        if (fence.update() == 1ull) {
-            fenceUpdated.store(1, std::memory_order_release);
-        }
+        fence.complete(1);
     });
-    CHECK(fence.wait_generation(1ull, 2000ull, obs) == EventWaitResult::Satisfied && obs == 1ull);
+    const auto wait = fence.wait_generation(1, 2000, obs);
     ft.join();
-    CHECK(fenceUpdated.load(std::memory_order_acquire) == 1);
+    CHECK(wait == EventWaitResult::Satisfied && obs == 1);
+
+    // Overlapping and duplicate notifications must never complete the next wait.
+    std::vector<std::thread> notifications;
+    for (uint64_t i = 0; i < 16; ++i)
+        notifications.emplace_back([&, i] { fence.complete(8192 - i); });
+    for (auto &thread : notifications) thread.join();
+    fence.complete(8192);
+    fence.complete(17);
+    CHECK(fence.generation() == 8192);
+    CHECK(fence.wait_generation(8193, 0, obs) == EventWaitResult::Timeout && obs == 8192);
     fence.poison("err");
-    CHECK(fence.wait_generation(2ull, 100ull, obs) == EventWaitResult::Poisoned);
+    fence.complete(8193);
+    CHECK(fence.wait_generation(8193, 100, obs) == EventWaitResult::Poisoned && obs == 8192);
     return 0;
 }
 

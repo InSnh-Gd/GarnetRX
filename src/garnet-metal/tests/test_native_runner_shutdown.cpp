@@ -38,7 +38,11 @@ void check(bool cond, const char *label) {
     }
 }
 
+enum class VaFault { None, NoMemory, NoHandle, Zero, Misaligned, Noncanonical, Overflow, LateError };
+
 struct FaultState {
+    bool supports_prt = false;
+    VaFault va_fault = VaFault::None;
     int fail_dev_init_rc = 0;
     bool dev_init_leave_dangling = false;
     bool dev_init_return_null = false;
@@ -58,8 +62,16 @@ struct FaultState {
     int live_maps = 0;
     int live_cpu_maps = 0;
     int bad_deinit_dangling = 0;
+    bool submit_ok = false;
+    uint64_t next_submit_seq = 0x1000ull;
+    uint64_t gpu_completed_seq = 0ull;
+    uint64_t last_submitted_seq = 0ull;
+    int parsed_scratch_submits = 0;
+    int uaf_violations = 0;
 
     void reset_scenario() {
+        supports_prt = false;
+        va_fault = VaFault::None;
         fail_dev_init_rc = 0;
         dev_init_leave_dangling = false;
         dev_init_return_null = false;
@@ -69,6 +81,12 @@ struct FaultState {
         fail_bo_alloc_at = -1;
         fail_bo_map_at = -1;
         bo_alloc_seq = 0;
+        submit_ok = false;
+        next_submit_seq = 0x1000ull;
+        gpu_completed_seq = 0ull;
+        last_submitted_seq = 0ull;
+        parsed_scratch_submits = 0;
+        uaf_violations = 0;
     }
 
     bool all_balanced() const {
@@ -82,14 +100,42 @@ struct FakeBo {
     uint64_t size = 0;
     void *cpu = nullptr;
     uint32_t kms = 0;
+    uint64_t mapped_va = 0;
+    uint64_t mapped_size = 0;
+    bool mapped = false;
 };
 
 struct FakeVa {
     uint64_t va = 0;
+    uint64_t size = 0;
+};
+
+struct InFlightSubmission {
+    uint64_t seq = 0;
+    uint64_t scratch_va = 0;
 };
 
 uint64_t g_next_va = 0x10000000ull;
 uint32_t g_next_kms = 100u;
+std::unordered_map<uint32_t, FakeBo *> g_kms_to_bo;
+std::vector<InFlightSubmission> g_inflight_submissions;
+
+void check_inflight_scratch_freed(const char *what, uint64_t base, uint64_t size) {
+    if (size == 0ull)
+        return;
+    for (const auto &sub : g_inflight_submissions) {
+        if (sub.scratch_va == 0ull || sub.seq <= g_fault.gpu_completed_seq)
+            continue;
+        if (sub.scratch_va >= base && sub.scratch_va - base < size) {
+            ++g_fault.uaf_violations;
+            std::fprintf(stderr,
+                         "[UAF] %s released BO holding scratch VA 0x%llx while seq "
+                         "0x%llx was still in flight\n",
+                         what, (unsigned long long)sub.scratch_va,
+                         (unsigned long long)sub.seq);
+        }
+    }
+}
 
 bool fake_mem_alloc(void *, uint64_t size, uint64_t, gm::native::MemDomain, uint64_t,
                     bool cpu_map, gm::native::NativeBo *out_bo, std::string *out_error) {
@@ -226,8 +272,15 @@ void ac_nir_set_options(const struct ac_compiler_info *, bool,
     if (options) options->dummy = 1;
 }
 
-void ac_get_scratch_tmpring_size(const struct radeon_info *, uint32_t, uint32_t, uint32_t *out) {
-    if (out) *out = 0u;
+void ac_get_scratch_tmpring_size(const struct radeon_info *info, uint32_t max_scratch_waves,
+                                 uint32_t bytes_per_wave, uint32_t *out) {
+    if (!out) return;
+    *out = 0u;
+    if (!info || info->max_se == 0u || max_scratch_waves == 0u || bytes_per_wave == 0u)
+        return;
+    const uint32_t waves_per_se = max_scratch_waves / info->max_se;
+    const uint32_t wavesize_units = bytes_per_wave >> info->scratch_wavesize_granularity_shift;
+    *out = (waves_per_se & 0xFFFu) | ((wavesize_units & 0x3FFFFu) << 12u);
 }
 
 void ac_build_attr_ring_descriptor(enum amd_gfx_level, bool, uint64_t va, uint32_t size,
@@ -260,6 +313,7 @@ int ac_drm_bo_alloc(struct ac_drm_device *, struct amdgpu_bo_alloc_request *req,
     auto *fb = new FakeBo{};
     fb->size = req->alloc_size;
     fb->kms = g_next_kms++;
+    g_kms_to_bo[fb->kms] = fb;
     buf_handle->abo = fb;
     ++g_fault.live_bos;
     return 0;
@@ -268,6 +322,9 @@ int ac_drm_bo_alloc(struct ac_drm_device *, struct amdgpu_bo_alloc_request *req,
 int ac_drm_bo_free(struct ac_drm_device *, struct ac_drm_bo buf_handle) {
     auto *fb = static_cast<FakeBo *>(buf_handle.abo);
     if (!fb) return 0;
+    if (fb->mapped)
+        check_inflight_scratch_freed("ac_drm_bo_free", fb->mapped_va, fb->mapped_size);
+    g_kms_to_bo.erase(fb->kms);
     --g_fault.live_bos;
     delete fb;
     return 0;
@@ -280,30 +337,61 @@ int ac_drm_bo_export(struct ac_drm_device *, struct ac_drm_bo buf_handle,
     return fb ? 0 : -22;
 }
 
+bool ac_drm_darwin_has_vm_prt(struct ac_drm_device *) { return g_fault.supports_prt; }
+struct acd_kext *ac_drm_darwin_kext(struct ac_drm_device *, uint32_t *) { return nullptr; }
+
 int ac_drm_va_range_alloc(struct ac_drm_device *, enum amdgpu_gpu_va_range,
                           uint64_t size, uint64_t, uint64_t,
                           uint64_t *va_base_allocated, amdgpu_va_handle *va_range_handle, uint64_t) {
+    if (g_fault.va_fault == VaFault::NoMemory) return -12;
+    if (g_fault.va_fault == VaFault::NoHandle) return 0;
     auto *fv = new FakeVa{};
     fv->va = g_next_va;
+    fv->size = size;
     g_next_va += (size + 0xFFFFull) & ~0xFFFFull;
     *va_base_allocated = fv->va;
     *va_range_handle = fv;
     ++g_fault.live_vas;
+    switch (g_fault.va_fault) {
+    case VaFault::Zero: *va_base_allocated = 0; break;
+    case VaFault::Misaligned: ++*va_base_allocated; break;
+    case VaFault::Noncanonical: *va_base_allocated = (1ull << 47) - 65536; break;
+    case VaFault::Overflow: *va_base_allocated = ~65535ull; break;
+    case VaFault::LateError: return -12;
+    default: break;
+    }
     return 0;
 }
 
 int ac_drm_va_range_free(amdgpu_va_handle va_range_handle) {
     auto *fv = static_cast<FakeVa *>(va_range_handle);
     if (!fv) return 0;
+    check_inflight_scratch_freed("ac_drm_va_range_free", fv->va, fv->size);
     --g_fault.live_vas;
     delete fv;
     return 0;
 }
 
-int ac_drm_bo_va_op_raw(struct ac_drm_device *, uint32_t, uint64_t, uint64_t, uint64_t,
-                        uint64_t, uint32_t ops) {
-    if (ops == AMDGPU_VA_OP_MAP) ++g_fault.live_maps;
-    else if (ops == AMDGPU_VA_OP_UNMAP) --g_fault.live_maps;
+int ac_drm_bo_va_op_raw(struct ac_drm_device *, uint32_t kms, uint64_t, uint64_t size,
+                        uint64_t addr, uint64_t, uint32_t ops) {
+    auto it = g_kms_to_bo.find(kms);
+    FakeBo *fb = (it != g_kms_to_bo.end()) ? it->second : nullptr;
+    if (ops == AMDGPU_VA_OP_MAP) {
+        ++g_fault.live_maps;
+        if (fb) {
+            fb->mapped_va = addr;
+            fb->mapped_size = size;
+            fb->mapped = true;
+        }
+    } else if (ops == AMDGPU_VA_OP_UNMAP) {
+        --g_fault.live_maps;
+        check_inflight_scratch_freed("ac_drm_bo_va_op_raw(UNMAP)", addr, size);
+        if (fb) {
+            fb->mapped = false;
+            fb->mapped_va = 0;
+            fb->mapped_size = 0;
+        }
+    }
     return 0;
 }
 
@@ -325,15 +413,94 @@ int ac_drm_bo_cpu_unmap(struct ac_drm_device *, struct ac_drm_bo bo) {
     return 0;
 }
 
-int ac_drm_darwin_submit_pm4_timeline(struct ac_drm_device *, const struct acd_cs_plan *,
+int ac_drm_darwin_submit_pm4_timeline(struct ac_drm_device *, const struct acd_cs_plan *plan,
                                       const struct rdna4n_timeline_dep *, uint32_t,
                                       const struct rdna4n_timeline_dep *, uint32_t,
-                                      uint64_t, struct rdna4n_cs_timeline_out *) {
-    return -38;
+                                      uint64_t, struct rdna4n_cs_timeline_out *out) {
+    if (!g_fault.submit_ok || !plan || !plan->ibs || plan->n_ibs == 0u || !out)
+        return -38;
+
+    InFlightSubmission sub;
+    sub.seq = g_fault.next_submit_seq++;
+    g_fault.last_submitted_seq = sub.seq;
+
+    const struct rdna4n_cs_ib &ib = plan->ibs[0];
+    const FakeBo *ib_bo = nullptr;
+    for (const auto &kv : g_kms_to_bo) {
+        const FakeBo *fb = kv.second;
+        if (!fb->mapped || !fb->cpu || fb->mapped_size < ib.ib_bytes)
+            continue;
+        if (ib.va_start >= fb->mapped_va &&
+            ib.va_start - fb->mapped_va <= fb->mapped_size - ib.ib_bytes) {
+            ib_bo = fb;
+            break;
+        }
+    }
+    if (ib_bo) {
+        const uint8_t *ib_cpu = static_cast<const uint8_t *>(ib_bo->cpu) +
+                                (ib.va_start - ib_bo->mapped_va);
+        const uint32_t *words = reinterpret_cast<const uint32_t *>(ib_cpu);
+        const uint32_t nwords = ib.ib_bytes / static_cast<uint32_t>(sizeof(uint32_t));
+        uint32_t lo = 0u, hi = 0u, tmpring = 0u;
+        bool got_lo = false, got_hi = false, got_tmpring = false;
+        uint32_t pos = 0u;
+        while (pos < nwords) {
+            const uint32_t hdr = words[pos];
+            if (hdr == GM_NATIVE_PM4_PKT3_NOP1) {
+                ++pos;
+                continue;
+            }
+            if ((hdr >> 30u) != GM_NATIVE_PM4_TYPE3)
+                break;
+            const uint32_t op = (hdr >> 8u) & 0xFFu;
+            const uint32_t cnt = ((hdr >> 16u) & 0x3FFFu) + 1u;
+            if (pos + 1u + cnt > nwords)
+                break;
+            if (op == GM_NATIVE_PM4_OP_SET_SH_REG) {
+                const uint32_t reg_off = words[pos + 1u];
+                for (uint32_t j = 0u; j + 1u < cnt; ++j) {
+                    const uint32_t byte_addr =
+                        GM_NATIVE_GFX12_SH_REG_BASE + ((reg_off + j) << 2u);
+                    const uint32_t val = words[pos + 2u + j];
+                    if (byte_addr == GM_NATIVE_R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO) {
+                        lo = val;
+                        got_lo = true;
+                    } else if (byte_addr == GM_NATIVE_R_00B844_COMPUTE_DISPATCH_SCRATCH_BASE_HI) {
+                        hi = val;
+                        got_hi = true;
+                    } else if (byte_addr == GM_NATIVE_R_00B860_COMPUTE_TMPRING_SIZE) {
+                        tmpring = val;
+                        got_tmpring = true;
+                    }
+                }
+            }
+            pos += 1u + cnt;
+        }
+        if (got_lo && got_hi && got_tmpring && tmpring != 0u) {
+            sub.scratch_va = (static_cast<uint64_t>(lo) << 8u) |
+                             (static_cast<uint64_t>(hi & 0xFFu) << 40u);
+            ++g_fault.parsed_scratch_submits;
+        }
+    }
+
+    g_inflight_submissions.push_back(sub);
+    out->seqno = sub.seq;
+    return 0;
 }
 
-int ac_drm_darwin_wait_seqno(struct ac_drm_device *, uint64_t, uint64_t, bool *) {
-    return -38;
+int ac_drm_darwin_wait_seqno(struct ac_drm_device *, uint64_t seqno, uint64_t, bool *busy) {
+    if (!g_fault.submit_ok) {
+        if (busy) *busy = true;
+        return -38;
+    }
+    if (seqno == 0ull || g_fault.gpu_completed_seq >= seqno) {
+        if (busy) *busy = false;
+        if (seqno > g_fault.gpu_completed_seq)
+            g_fault.gpu_completed_seq = seqno;
+        return 0;
+    }
+    if (busy) *busy = true;
+    return 0;
 }
 
 uint32_t ac_get_compute_resource_limits(const struct radeon_info *, uint32_t, uint32_t) {
@@ -496,14 +663,51 @@ bool submit_with_timelines(const NativeTimelineBackendOps &, uint32_t, const Nat
     e = "stub"; return false;
 }
 
+NativeTimelineBackendOps make_darwin_timeline_backend(void *) { return {}; }
+NativeTimelineRoPage::~NativeTimelineRoPage() = default;
+bool NativeTimelineRoPage::attach(const NativeTimelineBackendOps &) { return false; }
+void NativeTimelineRoPage::detach() {}
+
 } // namespace gm::native
 
 int main() {
     using gm::native::NativeComputeRunner;
+    using gm::native::NativeCompiledKernel;
+    using gm::native::NativeDispatchSpec;
     using gm::native::NativeGfxRunner;
+    using gm::native::NativeSubmitOptions;
+    using gm::native::NativeSubmitResult;
     std::string err;
 
     /* --- NativeComputeRunner tests --- */
+    {
+        g_fault.reset_scenario();
+        NativeComputeRunner runner;
+        check(!runner.reserve_sparse_va(65536, err), "PRT rejects uninitialized runner");
+        check(runner.init(err), "PRT runner initialized");
+        int initial = g_fault.live_vas;
+        check(!runner.reserve_sparse_va(65536, err), "PRT requires kernel capability");
+        g_fault.supports_prt = true;
+        for (auto size : {0ull, 16384ull, 65535ull, 65537ull, 1ull << 47})
+            check(!runner.reserve_sparse_va(size, err), "PRT rejects invalid layout");
+        for (auto fault : {VaFault::NoMemory, VaFault::NoHandle, VaFault::Zero, VaFault::Misaligned,
+                           VaFault::Noncanonical, VaFault::Overflow, VaFault::LateError}) {
+            g_fault.va_fault = fault;
+            auto failed = runner.reserve_sparse_va(131072, err);
+            check(!failed && g_fault.live_vas == initial, "PRT allocation failure rolls back");
+        }
+        g_fault.va_fault = VaFault::None;
+        auto va = runner.reserve_sparse_va(65536, err);
+        check(va && va->size == 65536 && va->gpu_va && !(va->gpu_va % 65536) &&
+              g_fault.live_vas == initial + 1, "PRT aligned reservation");
+        auto retained = va;
+        va.reset();
+        runner.shutdown();
+        check(g_fault.live_devs == 1 && g_fault.live_vas == 1 && !g_fault.live_bos &&
+              !g_fault.live_maps, "PRT reservation retains only the device and VA");
+        retained.reset();
+        check(g_fault.all_balanced(), "PRT last reference releases VA and device");
+    }
     {
         g_fault.reset_scenario();
         g_fault.fail_dev_init_rc = -5;
@@ -583,6 +787,97 @@ int main() {
             r.shutdown();
         }
         check(g_fault.all_balanced(), "Compute: balanced after full init + triple shutdown");
+    }
+    {
+        g_fault.reset_scenario();
+        g_inflight_submissions.clear();
+        g_kms_to_bo.clear();
+        g_fault.submit_ok = true;
+
+        NativeComputeRunner r;
+        check(r.init(err), "Scratch: runner init succeeds");
+
+        NativeCompiledKernel small_kernel{};
+        small_kernel.code_va = 0x10000000ull;
+        small_kernel.code_size = 256u;
+        small_kernel.wave_size = 64u;
+        small_kernel.num_user_sgprs = 4u;
+        small_kernel.rsrc1 = 0x200C0003u;
+        small_kernel.rsrc2 = 0x00001B89u;
+        small_kernel.rsrc3 = 0x00000050u;
+        small_kernel.scratch_bytes_per_wave = 1024u;
+
+        NativeCompiledKernel large_kernel = small_kernel;
+        large_kernel.scratch_bytes_per_wave = 4096u;
+
+        NativeDispatchSpec small_spec{};
+        small_spec.kernel = &small_kernel;
+        small_spec.threads[0] = 64u;
+        small_spec.threads[1] = 1u;
+        small_spec.threads[2] = 1u;
+        small_spec.groups[0] = 4u;
+        small_spec.groups[1] = 1u;
+        small_spec.groups[2] = 1u;
+
+        NativeDispatchSpec large_spec = small_spec;
+        large_spec.kernel = &large_kernel;
+
+        NativeSubmitOptions opts;
+        opts.force_sync_wait = false;
+        opts.hazard_track_override = 0;
+        opts.timeout_ns = 1000000ull;
+
+        uint64_t seq1 = 0ull;
+        NativeSubmitResult first = r.run_dispatches_async({small_spec}, opts, seq1);
+        check(first.ok && seq1 != 0ull && first.scratch_va != 0ull,
+              "Scratch: first async dispatch allocates scratch");
+        check(g_fault.parsed_scratch_submits == 1,
+              "Scratch: submitted IB programs scratch base");
+        check(r.in_flight_slots() == 1u, "Scratch: first dispatch remains in flight");
+        const int live_bos_before_growth = g_fault.live_bos;
+
+        uint64_t seq2 = 0ull;
+        NativeSubmitResult blocked = r.run_dispatches_async({large_spec}, opts, seq2);
+        check(!blocked.ok, "Scratch: growth fails closed while prior dispatch is in flight");
+        check(g_fault.uaf_violations == 0,
+              "Scratch: failed growth does not free in-flight scratch BO");
+        check(g_fault.live_bos == live_bos_before_growth,
+              "Scratch: failed growth leaves scratch BOs unchanged");
+        check(r.in_flight_slots() == 1u, "Scratch: failed growth keeps prior slot in flight");
+
+        NativeSubmitResult external =
+            r.run_external_compute_ib(0x20000000ull, 8u, 4096u, 1000000ull);
+        check(!external.ok,
+              "Scratch: external IB growth fails closed while queue is busy");
+        check(g_fault.uaf_violations == 0 && g_fault.live_bos == live_bos_before_growth,
+              "Scratch: external growth leaves in-flight scratch intact");
+
+        g_fault.gpu_completed_seq = seq1;
+        NativeSubmitResult grown = r.run_dispatches_async({large_spec}, opts, seq2);
+        check(grown.ok && seq2 != 0ull, "Scratch: growth succeeds after queue drains");
+        check(grown.scratch_va != first.scratch_va,
+              "Scratch: larger scratch BO replaces old VA");
+        check(g_fault.uaf_violations == 0,
+              "Scratch: old scratch BO survives drain and swap");
+        check(g_fault.live_bos == live_bos_before_growth + 1,
+              "Scratch: old scratch BO is retained for deferred release");
+        check(g_fault.parsed_scratch_submits == 2,
+              "Scratch: grown dispatch programs the new scratch base");
+
+        uint64_t seq3 = 0ull;
+        NativeSubmitResult reclaimed = r.run_dispatches_async({large_spec}, opts, seq3);
+        check(reclaimed.ok && seq3 != 0ull,
+              "Scratch: same-size dispatch after drain succeeds");
+        check(reclaimed.scratch_va == grown.scratch_va,
+              "Scratch: same-size dispatch reuses current scratch BO");
+        check(g_fault.live_bos == live_bos_before_growth,
+              "Scratch: retired scratch BO is freed on next reclaim");
+        check(g_fault.uaf_violations == 0,
+              "Scratch: reclaim does not free in-flight scratch BO");
+
+        g_fault.gpu_completed_seq = g_fault.last_submitted_seq;
+        r.shutdown();
+        check(g_fault.all_balanced(), "Scratch: shutdown drains and frees all scratch BOs");
     }
 
     /* --- NativeGfxRunner tests --- */

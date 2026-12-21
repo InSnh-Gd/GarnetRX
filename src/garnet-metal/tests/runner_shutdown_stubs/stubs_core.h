@@ -214,6 +214,11 @@ int ac_drm_bo_alloc(struct ac_drm_device *dev, struct amdgpu_bo_alloc_request *r
 int ac_drm_bo_free(struct ac_drm_device *dev, struct ac_drm_bo buf_handle);
 int ac_drm_bo_export(struct ac_drm_device *dev, struct ac_drm_bo buf_handle,
                      enum amdgpu_bo_handle_type type, uint32_t *shared_handle);
+bool ac_drm_darwin_has_vm_prt(struct ac_drm_device *);
+enum { ACD_KEXT_RING_COMPUTE, ACD_KEXT_RING_SDMA, ACD_KEXT_RING_GFX };
+struct acd_kext;
+inline bool acd_kext_has_seqno_ro_page(struct acd_kext *) { return false; }
+inline uint64_t acd_kext_peek_retired(struct acd_kext *, int) { return 0; }
 int ac_drm_va_range_alloc(struct ac_drm_device *dev, enum amdgpu_gpu_va_range va_range_type,
                           uint64_t size, uint64_t va_base_alignment, uint64_t va_base_required,
                           uint64_t *va_base_allocated, amdgpu_va_handle *va_range_handle,
