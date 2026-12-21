@@ -17,12 +17,20 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 struct radeon_info;
 
 namespace gm::native {
+
+namespace hybrid { struct TiledSdmaPacket; }
+
+struct NativeSparseVa {
+    uint64_t gpu_va = 0;
+    uint64_t size = 0;
+};
 
 struct NativeBuffer {
     uint64_t gpu_va = 0;
@@ -149,6 +157,136 @@ struct NativeSubmitResult {
     std::string error;
 };
 
+/* ---- Ragged dispatchThreads planning/emission helpers ---- */
+
+/* Resolve a dispatchThreads plan for the native runner. If a partial-threadgroups
+ * variant was requested but is unavailable, fail closed to exact grid
+ * decomposition instead of over-launching the plain kernel. Partition-oblivious
+ * kernels use NativeMetal-AMD's 1D linearization (wg_x * 256 + lid_x), so their
+ * partial dispatch is a single-axis ceil(total_threads / 256) grid. */
+static inline bool gm_native_runner_plan_dispatch_threads(
+    const uint32_t threads[3],
+    const uint32_t nom_local[3],
+    bool uses_grid_tiles,
+    bool partial_tg_enabled,
+    bool has_partial_kernel,
+    gm_native_dispatch_threads_plan_t *out) {
+    if (!gm_native_plan_dispatch_threads(threads, nom_local, uses_grid_tiles,
+                                         partial_tg_enabled, out)) {
+        return false;
+    }
+    if (out->uses_partial_variant && !has_partial_kernel) {
+        return gm_native_plan_dispatch_threads(threads, nom_local, false, false, out);
+    }
+    if (out->mode == GM_NATIVE_DT_PARTIAL_VARIANT && out->uses_grid_tiles) {
+        uint64_t total = threads[0];
+        if (total > UINT64_MAX / threads[1])
+            return false;
+        total *= threads[1];
+        if (total > UINT64_MAX / threads[2])
+            return false;
+        total *= threads[2];
+        const uint64_t tile = GM_NATIVE_GRID_TILE_WORKGROUP_X;
+        const uint64_t groups = total / tile + ((total % tile) != 0u ? 1u : 0u);
+        if (groups == 0u || groups > UINT32_MAX)
+            return false;
+        gm_native_grid_region_t &r = out->decomp.regions[0];
+        r.groups[0] = static_cast<uint32_t>(groups);
+        r.groups[1] = 1u;
+        r.groups[2] = 1u;
+        r.local[0] = GM_NATIVE_GRID_TILE_WORKGROUP_X;
+        r.local[1] = 1u;
+        r.local[2] = 1u;
+    }
+    return true;
+}
+
+struct NativeRegionDispatch {
+    uint32_t start_wg[3] = {0u, 0u, 0u}; /* COMPUTE_START_X/Y/Z in nominal workgroups */
+    uint32_t end_wg[3] = {0u, 0u, 0u};   /* DISPATCH_DIRECT X/Y/Z (end when start != 0) */
+    bool     has_start = false;
+};
+
+/* Map a decomposition region's thread-space origin to GFX12 COMPUTE_START
+ * workgroup coordinates. The plain kernel computes global_invocation_id with
+ * its compiled nominal workgroup size, so origin must be an exact multiple of
+ * nominal_local. */
+static inline bool gm_native_plan_region_dispatch(const gm_native_grid_region_t &reg,
+                                                  const uint32_t nominal_local[3],
+                                                  NativeRegionDispatch &out) {
+    if (!nominal_local)
+        return false;
+    out = {};
+    bool has_start = false;
+    for (uint32_t a = 0u; a < 3u; ++a) {
+        if (nominal_local[a] == 0u || reg.local[a] == 0u || reg.groups[a] == 0u)
+            return false;
+        if ((reg.origin[a] % nominal_local[a]) != 0u)
+            return false;
+        const uint32_t start = reg.origin[a] / nominal_local[a];
+        if (start > UINT32_MAX - reg.groups[a])
+            return false;
+        out.start_wg[a] = start;
+        out.end_wg[a] = start + reg.groups[a];
+        if (start != 0u)
+            has_start = true;
+    }
+    out.has_start = has_start;
+    return true;
+}
+
+/* Emit a direct compute dispatch for a decomposed region. Non-zero origins use
+ * COMPUTE_START_X/Y/Z with FORCE_START_AT_000 cleared and end coordinates in
+ * DISPATCH_DIRECT (the same encoding as gm_native_rt_bvh8 remainder groups).
+ * Hardware PARTIAL_TG_EN is never emitted. */
+static inline bool gm_native_encoder_emit_dispatch_region(
+    gm_native_compute_encoder_t *enc,
+    const gm_native_compute_dispatch_t *d,
+    const gm_native_hazard_op_t *hazard_op,
+    const uint32_t start_wg[3],
+    const uint32_t end_wg[3],
+    bool has_start) {
+    if (!enc || !enc->ib || !gm_native_validate_dispatch_common(d, true))
+        return false;
+    if (!start_wg || !end_wg)
+        return false;
+    bool any_start = false;
+    for (uint32_t a = 0u; a < 3u; ++a) {
+        if (start_wg[a] != 0u)
+            any_start = true;
+        if (start_wg[a] > UINT32_MAX - d->groups[a])
+            return false;
+        if (end_wg[a] != start_wg[a] + d->groups[a])
+            return false;
+    }
+    if (has_start != any_start)
+        return false;
+    if (!has_start)
+        return gm_native_encoder_emit_dispatch(enc, d, hazard_op);
+
+    if (enc->hazard && hazard_op) {
+        const gm_native_hazard_action_t act =
+            gm_native_hazard_evaluate_and_record(enc->hazard, hazard_op);
+        if (!gm_native_encoder_emit_hazard_barrier(enc, act))
+            return false;
+    }
+    /* 5-dw SET_SH_REG(COMPUTE_START_X/Y/Z) + 5-dw DISPATCH_DIRECT. */
+    if (!gm_native_encoder_flush_state_and_reserve(enc, d, 10u))
+        return false;
+    gm_native_ib_emit_sh_seq(enc->ib, GM_NATIVE_R_00B810_COMPUTE_START_X, start_wg, 3u);
+    uint32_t initiator =
+        (d->wave_size == 32u) ? GM_NATIVE_DISP_INITIATOR_W32 : GM_NATIVE_DISP_INITIATOR_W64;
+    initiator &= ~GM_NATIVE_DISP_FORCE_START_AT_000;
+    gm_native_ib_put(enc->ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_DISPATCH_DIRECT, 3u));
+    gm_native_ib_put(enc->ib, end_wg[0]);
+    gm_native_ib_put(enc->ib, end_wg[1]);
+    gm_native_ib_put(enc->ib, end_wg[2]);
+    gm_native_ib_put(enc->ib, initiator);
+    enc->ib->dispatches_emitted++;
+    enc->direct_dispatches++;
+    return true;
+}
+
 class NativeComputeRunner {
 public:
     NativeComputeRunner();
@@ -167,6 +305,10 @@ public:
     const std::string &marketing_name() const { return marketing_name_; }
     uint64_t zero_page_va() const { return zero_page_bo_.gpu_va; }
     bool is_initialized() const { return initialized_; }
+
+    /* Reserve the aligned layout without backing or PTEs. Keep the reservation
+     * alive until all mappings and in-flight references have been retired. */
+    std::shared_ptr<const NativeSparseVa> reserve_sparse_va(uint64_t size, std::string &out_error);
 
     /* Allocate a CPU-accessible GPU buffer (VRAM visible or GTT) with normal cached MTYPE_NC. */
     bool alloc_buffer(uint64_t size_bytes, bool prefer_vram, NativeBuffer &out_buf, std::string &out_error);
@@ -292,6 +434,9 @@ public:
                                              uint64_t timeout_ns,
                                              uint64_t &out_seq);
 
+    NativeSubmitResult run_sdma_tiled_sub_window(const hybrid::TiledSdmaPacket &plan,
+                                                 uint64_t timeout_ns = 5000000000ull);
+
     /* Execute GFX12 SDMA v7.0 CONSTANT_FILL (gm_native_sdma7_build_const_fill)
      * directly on ACD_RING_SDMA (e.g. initializing HiZ surfaces to 0xFFFF0000u). */
     struct NativeSdmaFillSpec {
@@ -309,6 +454,14 @@ public:
                                               const std::vector<NativeSdmaCopySpec> &copies,
                                               const NativeSubmitOptions &opts);
 
+    struct ImageCopy {
+        uint32_t descriptors[16] = {};
+        uint32_t args[7] = {};  /* User SGPRs after the descriptor table address. */
+        uint32_t width = 0;
+        uint32_t height = 0;
+    };
+    NativeSubmitResult run_meta_image_copy(const NativeCompiledKernel &kernel, const ImageCopy &copy);
+
     /* Submit a caller- or GPU-generated compute PM4 IB (e.g., GPU-expanded ICB chunk)
      * bracketed by HOST_VISIBLE start/end barriers and GFX12 compute preamble on UMQ. */
     NativeSubmitResult run_external_compute_ib(uint64_t child_ib_va,
@@ -317,6 +470,12 @@ public:
                                                uint64_t timeout_ns = 5000000000ull);
 
 private:
+    NativeSubmitResult submit_meta_copies(const NativeCompiledKernel &kernel,
+                                          const std::vector<NativeSdmaCopySpec> &copies,
+                                          const ImageCopy *image, const NativeSubmitOptions &opts);
+    NativeSubmitResult submit_sdma_copies(const std::vector<NativeSdmaCopySpec> &copies,
+                                          const hybrid::TiledSdmaPacket *tiled,
+                                          uint64_t timeout_ns, uint64_t *async_seq);
     struct Impl;
     Impl *impl_ = nullptr;
 
@@ -334,8 +493,17 @@ private:
     NativeBuffer scratch_bo_ = {};
     uint32_t     scratch_bytes_per_wave_ = 0;
     uint32_t     scratch_tmpring_size_ = 0;
+    struct RetiredScratchBo {
+        NativeBuffer buf = {};
+        uint64_t     retire_seq = 0ull; /* 0 => no in-flight reference, safe to free */
+    };
+    std::vector<RetiredScratchBo> retired_scratch_bos_;
 
-    bool ensure_scratch_bo(uint32_t required_bytes_per_wave, std::string &out_error);
+    bool drain_queue_for_scratch(uint64_t timeout_ns, std::string &out_error);
+    void reclaim_retired_scratch_bos();
+    bool ensure_scratch_bo(uint32_t required_bytes_per_wave,
+                           uint64_t timeout_ns,
+                           std::string &out_error);
     bool alloc_internal_bo(uint64_t size_bytes,
                            uint32_t heap_domain,
                            uint64_t vm_flags,

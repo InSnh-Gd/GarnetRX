@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "gm_native_compute_descriptors.h"
+#include "gm_native_compute_pure.h"
+#include "gm_native_mtl4.h"
+
+namespace gm::native::mtl {
+
+inline bool binding_range(size_t first, size_t count, size_t limit) {
+    return first <= limit && count <= limit - first;
+}
+
+// AIR argument order can differ from the Metal buffer index. A local MPP
+// wrapper consumes a data address, while direct tensor access reads a descriptor.
+struct ComputeTensorBindings {
+    uint32_t mask = 0;
+    uint32_t descriptorMask = 0;
+    struct Layout {
+        uint8_t rank;
+        uint8_t type;
+        uint8_t bytes;
+    } layouts[kNativeMtl4MaxBindings] = {};
+
+    bool add(uint32_t index, uint32_t rank, uint32_t type, uint32_t bytes, bool descriptor) {
+        if (index >= kNativeMtl4MaxBindings || (mask & (1u << index)) ||
+            !rank || rank > kNativeMtl4TensorMaxRank || !type || type > UINT8_MAX ||
+            (bytes != 1 && bytes != 2 && bytes != 4))
+            return false;
+        layouts[index] = {uint8_t(rank), uint8_t(type), uint8_t(bytes)};
+        mask |= 1u << index;
+        if (descriptor) descriptorMask |= 1u << index;
+        return true;
+    }
+
+    bool matches(uint32_t index, int64_t type, const NativeTensorGpuDescriptor &desc) const {
+        return index < kNativeMtl4MaxBindings && (mask & (1u << index)) && desc.address &&
+               layouts[index].type == type && layouts[index].rank == desc.rank &&
+               layouts[index].bytes == desc.element_bytes;
+    }
+};
+
+struct ComputeResources {
+    ComputeTensorBindings tensors;
+    uint8_t textureAccess[kNativeComputeTexDescLimit] = {};
+    uint16_t samplerMask = 0;
+    bool hasImages = false;
+    bool unsupported = false;
+    bool hasInlineSamplers = false;
+};
+
+// The runner's compact slots only contain buffer VAs and dispatch dimensions.
+// Image kernels use a separate immutable table, including the inline sampler area.
+struct ComputeImageTable {
+    static constexpr size_t numGroupsOffset = 416;
+    static constexpr size_t lengthOffset = 512;
+    uint8_t bytes[kNativeComputeSampDescBase + 2 * kNativeComputeSampDescLimit * kNativeComputeSampDescStride] = {};
+
+    bool init(const uint64_t *buffers, uint32_t count, uint64_t zeroPage,
+              const uint32_t local[3], const uint32_t groups[3], const uint32_t grid[3]) {
+        uint32_t extent[3];
+        for (size_t i = 0; i < 3; ++i) {
+            const uint64_t n = grid[i] ? grid[i] : uint64_t(local[i]) * groups[i];
+            if (!n || n > UINT32_MAX) return false;
+            extent[i] = static_cast<uint32_t>(n);
+        }
+        if (!gm_native_build_stage_table(bytes, buffers, count, zeroPage, extent)) return false;
+        std::memcpy(bytes + numGroupsOffset, groups, 3 * sizeof(uint32_t));
+        return true;
+    }
+
+    void setLength(size_t index, uint64_t length) {
+        const uint32_t size = length > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(length);
+        std::memcpy(bytes + lengthOffset + index * sizeof(size), &size, sizeof(size));
+    }
+};
+
+} // namespace gm::native::mtl

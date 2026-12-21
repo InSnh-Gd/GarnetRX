@@ -4,18 +4,21 @@
  *
  * Host ASan+UBSan unit tests for Garnet's pure-native GFX12 compute PM4 runtime:
  * - AMDGPU ELF mach acceptance (0x48 Navi 44 and 0x4E Navi 48 on GFX12 only)
+ * - ELF64 header bounds and AMDGPU metadata .note validation
  * - Dynamic SKU derivation across all 6 virtual RDNA 4 SKU profiles
  * - GFX12 scratch ring preamble (COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI + COMPUTE_TMPRING_SIZE)
  * - Decision 6 / Decision 11 invariants (PARTIAL_TG_EN=0, INTERLEAVE=64, L0 0x180 vs IB-end 0x1C3F1)
  * - Stage Binding Table zero-page safety (no 0x0 BDA in unbound slots)
  */
 #include "native/gm_native_compute_pure.h"
+#include "native/gm_native_compute_runner.h"
 #include "rdna4_emu_types.h"
 
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -52,6 +55,108 @@ static int test_elf_mach_validation() {
     /* Reject non-GFX12 device level regardless of mach. */
     CHECK(!gm_native_gfx12_elf_mach_valid(false, 0x00000048u));
     CHECK(!gm_native_gfx12_elf_mach_valid(false, 0x0000004Eu));
+    return 0;
+}
+
+static void elf_put16(uint8_t *p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v);
+    p[1] = static_cast<uint8_t>(v >> 8u);
+}
+
+static void elf_put32(uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v);
+    p[1] = static_cast<uint8_t>(v >> 8u);
+    p[2] = static_cast<uint8_t>(v >> 16u);
+    p[3] = static_cast<uint8_t>(v >> 24u);
+}
+
+static void elf_put64(uint8_t *p, uint64_t v) {
+    elf_put32(p, static_cast<uint32_t>(v));
+    elf_put32(p + 4, static_cast<uint32_t>(v >> 32u));
+}
+
+static int test_elf_header_and_note_validation() {
+    ++g_tests_run;
+    std::vector<uint8_t> hdr(64u, 0u);
+    hdr[0] = 0x7Fu;
+    hdr[1] = 'E';
+    hdr[2] = 'L';
+    hdr[3] = 'F';
+    hdr[4] = 2u; /* ELFCLASS64 */
+    hdr[5] = 1u; /* ELFDATA2LSB */
+    hdr[6] = 1u; /* EV_CURRENT */
+    elf_put16(&hdr[16], 1u);    /* ET_REL */
+    elf_put16(&hdr[18], 224u);  /* EM_AMDGPU */
+    elf_put32(&hdr[20], 1u);    /* EV_CURRENT */
+    elf_put32(&hdr[48], 0x48u); /* GFX1200 mach */
+    elf_put16(&hdr[52], 64u);
+    elf_put16(&hdr[58], 64u);
+
+    CHECK(gm_native_gfx12_elf_valid(hdr.data(), hdr.size(), true));
+    elf_put32(&hdr[48], 0x4Eu);
+    CHECK(gm_native_gfx12_elf_valid(hdr.data(), hdr.size(), true));
+    elf_put32(&hdr[48], 0x41u);
+    CHECK(!gm_native_gfx12_elf_valid(hdr.data(), hdr.size(), true));
+    elf_put32(&hdr[48], 0x48u);
+    CHECK(!gm_native_gfx12_elf_valid(hdr.data(), hdr.size(), false));
+    CHECK(!gm_native_gfx12_elf_valid(hdr.data(), 63u, true));
+    hdr[0] = 0u;
+    CHECK(!gm_native_gfx12_elf_valid(hdr.data(), hdr.size(), true));
+    hdr[0] = 0x7Fu;
+    hdr[4] = 1u;
+    CHECK(!gm_native_gfx12_elf_valid(hdr.data(), hdr.size(), true));
+    hdr[4] = 2u;
+
+    /* Layout: ELF header @0, 3 section headers @64, .shstrtab @256, .note @276. */
+    const uint64_t shoff = 64ull;
+    const uint64_t shstr_off = 256ull;
+    const uint64_t note_off = 276ull;
+    static const uint8_t shstr[] = "\0.shstrtab\0.note";
+    std::vector<uint8_t> elf(300u, 0u);
+    std::memcpy(elf.data(), hdr.data(), hdr.size());
+    elf_put64(&elf[40], shoff);
+    elf_put16(&elf[60], 3u);
+    elf_put16(&elf[62], 1u);
+    std::memcpy(&elf[shstr_off], shstr, sizeof(shstr));
+
+    /* Section 1: .shstrtab (SHT_STRTAB). */
+    elf_put32(&elf[shoff + 64u + 0u], 1u);
+    elf_put32(&elf[shoff + 64u + 4u], 3u);
+    elf_put64(&elf[shoff + 64u + 24u], shstr_off);
+    elf_put64(&elf[shoff + 64u + 32u], sizeof(shstr));
+
+    /* Section 2: .note (SHT_NOTE) carrying NT_AMDGPU_METADATA. */
+    elf_put32(&elf[shoff + 128u + 0u], 11u);
+    elf_put32(&elf[shoff + 128u + 4u], 7u);
+    elf_put64(&elf[shoff + 128u + 24u], note_off);
+    elf_put64(&elf[shoff + 128u + 32u], 24u);
+    elf_put32(&elf[note_off + 0u], 7u);  /* namesz */
+    elf_put32(&elf[note_off + 4u], 4u);  /* descsz */
+    elf_put32(&elf[note_off + 8u], 32u); /* NT_AMDGPU_METADATA */
+    std::memcpy(&elf[note_off + 12u], "AMDGPU", 7u);
+    elf_put32(&elf[note_off + 20u], 0x11223344u);
+
+    CHECK(gm_native_gfx12_elf_valid(elf.data(), elf.size(), true));
+
+    /* .note must use SHT_NOTE, carry NT_AMDGPU_METADATA, and stay in bounds. */
+    elf_put32(&elf[shoff + 128u + 4u], 1u); /* PROGBITS */
+    CHECK(!gm_native_gfx12_elf_valid(elf.data(), elf.size(), true));
+    elf_put32(&elf[shoff + 128u + 4u], 7u);
+
+    elf_put32(&elf[note_off + 8u], 31u);
+    CHECK(!gm_native_gfx12_elf_valid(elf.data(), elf.size(), true));
+    elf_put32(&elf[note_off + 8u], 32u);
+
+    elf_put64(&elf[shoff + 128u + 32u], 10u);
+    CHECK(!gm_native_gfx12_elf_valid(elf.data(), elf.size(), true));
+    elf_put64(&elf[shoff + 128u + 32u], 24u);
+
+    elf[note_off + 12u] = 'X';
+    CHECK(!gm_native_gfx12_elf_valid(elf.data(), elf.size(), true));
+    elf[note_off + 12u] = 'A';
+
+    elf_put64(&elf[shoff + 128u + 24u], 299u);
+    CHECK(!gm_native_gfx12_elf_valid(elf.data(), elf.size(), true));
     return 0;
 }
 
@@ -229,9 +334,16 @@ static int test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() {
     d0.num_user_sgprs = 4u;
 
     /* Hardware PARTIAL_TG_EN request MUST be rejected! */
+    const uint32_t before_dispatch = ib.len_dw;
     d0.partial_tg_requested = true;
     CHECK(!gm_native_ib_emit_dispatch(&ib, &d0));
     d0.partial_tg_requested = false;
+    auto invalid = d0;
+    invalid.code_va += 4u;
+    CHECK(!gm_native_ib_emit_dispatch(&ib, &invalid));
+    invalid.code_va = 1ull << 47;
+    CHECK(!gm_native_ib_emit_dispatch(&ib, &invalid));
+    CHECK(ib.len_dw == before_dispatch && ib.dispatches_emitted == 0u);
     CHECK(gm_native_ib_emit_dispatch(&ib, &d0));
 
     /* Intra-CB L0-only barrier (0x180 GLV_INV | GLK_INV) */
@@ -239,9 +351,12 @@ static int test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() {
 
     /* Dispatch 2: Wave32 */
     gm_native_compute_dispatch_t d1 = d0;
-    d1.code_va = 0x0000000100100400ull;
+    d1.code_va = 0x0000570100100400ull;
+    d1.user_data[0] += 512u;
+    d1.user_data[2] += 512u;
     d1.wave_size = 32u;
     d1.threads[0] = 32u;
+    d1.groups[0] = 32u;
     CHECK(gm_native_ib_emit_dispatch(&ib, &d1));
 
     /* IB-end host-visible rinse (0x1C3F1) + 8-dw alignment pad */
@@ -262,6 +377,10 @@ static int test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() {
     uint32_t saw_l0_acquire = 0u;
     uint32_t saw_host_acquire = 0u;
 
+    const gm_native_compute_dispatch_t *dispatches[] = {&d0, &d1};
+    uint32_t issued = 0;
+    uint64_t program = 0;
+    uint32_t bindings[4] = {};
     uint32_t pos = 0u;
     while (pos < ib.len_dw) {
         const uint32_t hdr = ib.buf[pos];
@@ -279,7 +398,14 @@ static int test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() {
             for (uint32_t j = 0u; j + 1u < cnt; ++j) {
                 const uint32_t byte_addr = GM_NATIVE_GFX12_SH_REG_BASE + ((reg_off + j) << 2);
                 const uint32_t val = ib.buf[pos + 2u + j];
-                if (byte_addr == GM_NATIVE_R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE) {
+                if (byte_addr == GM_NATIVE_R_00B830_COMPUTE_PGM_LO) {
+                    program = static_cast<uint64_t>(val) << 8;
+                } else if (byte_addr == GM_NATIVE_R_00B834_COMPUTE_PGM_HI) {
+                    program |= static_cast<uint64_t>(val) << 40;
+                } else if (byte_addr >= GM_NATIVE_R_00B900_COMPUTE_USER_DATA_0 &&
+                           byte_addr < GM_NATIVE_R_00B900_COMPUTE_USER_DATA_0 + sizeof(bindings)) {
+                    bindings[(byte_addr - GM_NATIVE_R_00B900_COMPUTE_USER_DATA_0) / 4u] = val;
+                } else if (byte_addr == GM_NATIVE_R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE) {
                     CHECK(val == 64u);
                     saw_interleave_64 = true;
                 } else if (byte_addr == GM_NATIVE_R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO) {
@@ -295,6 +421,11 @@ static int test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() {
             }
         } else if (op == GM_NATIVE_PM4_OP_DISPATCH_DIRECT) {
             CHECK(cnt == 4u);
+            CHECK(issued < 2u);
+            const auto &expected = *dispatches[issued++];
+            CHECK(program == expected.code_va);
+            CHECK(std::memcmp(bindings, expected.user_data, sizeof(bindings)) == 0);
+            CHECK(std::memcmp(&ib.buf[pos + 1u], expected.groups, sizeof(expected.groups)) == 0);
             const uint32_t init = ib.buf[pos + 4u];
             /* PARTIAL_TG_EN (bit 1) MUST NEVER BE SET! */
             CHECK((init & GM_NATIVE_DISP_PARTIAL_TG_EN) == 0u);
@@ -319,6 +450,7 @@ static int test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() {
         pos += 1u + cnt;
     }
 
+    CHECK(issued == 2u);
     CHECK(saw_interleave_64);
     CHECK(saw_scratch_lo && saw_scratch_hi && saw_tmpring);
     CHECK(saw_w64_dispatch && saw_w32_dispatch);
@@ -327,13 +459,161 @@ static int test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() {
     return 0;
 }
 
+static int test_pm4_decomposed_region_origins_and_no_partial_tg() {
+    ++g_tests_run;
+    gm_native_gpu_profile_t prof = {};
+    CHECK(gm_native_gpu_profile_from_geometry(&prof, GM_NATIVE_GC_12_0_0_NAVI44, 2u, 32u));
+
+    const uint32_t nom[3] = {64u, 16u, 1u};
+    const uint32_t threads[3] = {137u, 50u, 1u};
+    gm_native_dispatch_threads_plan_t plan = {};
+    CHECK(gm::native::gm_native_runner_plan_dispatch_threads(threads, nom, false, false, false, &plan));
+    CHECK(plan.mode == GM_NATIVE_DT_DECOMPOSED);
+    CHECK(plan.decomp.count == 4u);
+
+    uint32_t ib_words[2048] = {};
+    gm_native_compute_ib_t ib;
+    CHECK(gm_native_ib_init(&ib, ib_words, 2048u));
+    CHECK(gm_native_ib_emit_preamble(&ib, 0ull, 0u));
+
+    gm_native_compute_encoder_t enc;
+    CHECK(gm_native_encoder_init(&enc, &ib, nullptr));
+
+    gm::native::NativeRegionDispatch rds[GM_NATIVE_MAX_DECOMPOSED_REGIONS] = {};
+    for (uint32_t r = 0u; r < plan.decomp.count; ++r) {
+        const gm_native_grid_region_t &reg = plan.decomp.regions[r];
+        CHECK(gm::native::gm_native_plan_region_dispatch(reg, nom, rds[r]));
+
+        gm_native_compute_dispatch_t d = {};
+        d.code_va = 0x0000000100100000ull;
+        d.rsrc1 = 0x200C0003u;
+        d.rsrc2 = 0x00001B88u;
+        d.rsrc3 = 0x00000040u;
+        const uint32_t tg_threads = reg.local[0] * reg.local[1] * reg.local[2];
+        const uint32_t waves = (tg_threads + 63u) / 64u;
+        d.compute_resource_limits = gm_native_derive_compute_resource_limits(&prof, waves, 0u);
+        d.wave_size = 64u;
+        d.threads[0] = reg.local[0];
+        d.threads[1] = reg.local[1];
+        d.threads[2] = reg.local[2];
+        d.groups[0] = reg.groups[0];
+        d.groups[1] = reg.groups[1];
+        d.groups[2] = reg.groups[2];
+        d.user_data[0] = 0x00200000u;
+        d.user_data[1] = 0x00000001u;
+        d.user_data[2] = 0x002001A0u;
+        d.user_data[3] = 0x00000001u;
+        d.num_user_sgprs = 4u;
+        d.partial_tg_requested = false;
+        CHECK(gm::native::gm_native_encoder_emit_dispatch_region(
+            &enc, &d, nullptr, rds[r].start_wg, rds[r].end_wg, rds[r].has_start));
+    }
+    CHECK(ib.dispatches_emitted == 4u);
+    CHECK(enc.direct_dispatches == 4u);
+
+    const size_t total = static_cast<size_t>(threads[0]) * threads[1] * threads[2];
+    std::vector<uint8_t> hits(total, 0u);
+    uint32_t start[3] = {0u, 0u, 0u};
+    uint32_t num_thread[3] = {0u, 0u, 0u};
+    uint32_t issued = 0u;
+    uint32_t pgm_writes = 0u;
+    uint64_t program = 0ull;
+    uint32_t pos = 0u;
+    while (pos < ib.len_dw) {
+        const uint32_t hdr = ib.buf[pos];
+        if (hdr == GM_NATIVE_PM4_PKT3_NOP1) {
+            ++pos;
+            continue;
+        }
+        CHECK((hdr >> 30) == GM_NATIVE_PM4_TYPE3);
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t cnt = ((hdr >> 16) & 0x3FFFu) + 1u;
+        CHECK(pos + 1u + cnt <= ib.len_dw);
+
+        if (op == GM_NATIVE_PM4_OP_SET_SH_REG) {
+            const uint32_t reg_off = ib.buf[pos + 1u];
+            for (uint32_t j = 0u; j + 1u < cnt; ++j) {
+                const uint32_t byte_addr = GM_NATIVE_GFX12_SH_REG_BASE + ((reg_off + j) << 2);
+                const uint32_t val = ib.buf[pos + 2u + j];
+                if (byte_addr >= GM_NATIVE_R_00B810_COMPUTE_START_X &&
+                    byte_addr < GM_NATIVE_R_00B810_COMPUTE_START_X + 12u) {
+                    start[(byte_addr - GM_NATIVE_R_00B810_COMPUTE_START_X) / 4u] = val;
+                } else if (byte_addr >= GM_NATIVE_R_00B81C_COMPUTE_NUM_THREAD_X &&
+                           byte_addr < GM_NATIVE_R_00B81C_COMPUTE_NUM_THREAD_X + 12u) {
+                    num_thread[(byte_addr - GM_NATIVE_R_00B81C_COMPUTE_NUM_THREAD_X) / 4u] = val;
+                } else if (byte_addr == GM_NATIVE_R_00B830_COMPUTE_PGM_LO) {
+                    program = static_cast<uint64_t>(val) << 8;
+                    ++pgm_writes;
+                } else if (byte_addr == GM_NATIVE_R_00B834_COMPUTE_PGM_HI) {
+                    program |= static_cast<uint64_t>(val) << 40;
+                }
+            }
+        } else if (op == GM_NATIVE_PM4_OP_DISPATCH_DIRECT) {
+            CHECK(cnt == 4u);
+            CHECK(issued < plan.decomp.count);
+            const gm::native::NativeRegionDispatch &rd = rds[issued];
+            const gm_native_grid_region_t &reg = plan.decomp.regions[issued];
+            CHECK(program == 0x0000000100100000ull);
+            CHECK(start[0] == rd.start_wg[0] && start[1] == rd.start_wg[1] &&
+                  start[2] == rd.start_wg[2]);
+            CHECK(num_thread[0] == reg.local[0] && num_thread[1] == reg.local[1] &&
+                  num_thread[2] == reg.local[2]);
+            CHECK(ib.buf[pos + 1u] == rd.end_wg[0]);
+            CHECK(ib.buf[pos + 2u] == rd.end_wg[1]);
+            CHECK(ib.buf[pos + 3u] == rd.end_wg[2]);
+            const uint32_t init = ib.buf[pos + 4u];
+            CHECK((init & GM_NATIVE_DISP_PARTIAL_TG_EN) == 0u);
+            CHECK(((init & GM_NATIVE_DISP_FORCE_START_AT_000) != 0u) == !rd.has_start);
+
+            const uint32_t wg_count[3] = {
+                rd.end_wg[0] - start[0],
+                rd.end_wg[1] - start[1],
+                rd.end_wg[2] - start[2],
+            };
+            CHECK(wg_count[0] == reg.groups[0] && wg_count[1] == reg.groups[1] &&
+                  wg_count[2] == reg.groups[2]);
+            for (uint32_t gz = 0u; gz < wg_count[2]; ++gz) {
+                for (uint32_t gy = 0u; gy < wg_count[1]; ++gy) {
+                    for (uint32_t gx = 0u; gx < wg_count[0]; ++gx) {
+                        for (uint32_t lz = 0u; lz < num_thread[2]; ++lz) {
+                            for (uint32_t ly = 0u; ly < num_thread[1]; ++ly) {
+                                for (uint32_t lx = 0u; lx < num_thread[0]; ++lx) {
+                                    const uint32_t x = (start[0] + gx) * nom[0] + lx;
+                                    const uint32_t y = (start[1] + gy) * nom[1] + ly;
+                                    const uint32_t z = (start[2] + gz) * nom[2] + lz;
+                                    CHECK(x < threads[0] && y < threads[1] && z < threads[2]);
+                                    const size_t idx =
+                                        (static_cast<size_t>(z) * threads[1] + y) * threads[0] + x;
+                                    CHECK(hits[idx] == 0u);
+                                    hits[idx] = 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ++issued;
+        } else {
+            CHECK(false);
+        }
+        pos += 1u + cnt;
+    }
+    CHECK(issued == plan.decomp.count);
+    CHECK(pgm_writes == 1u); /* dirty-state elision: code_va unchanged across regions */
+    for (size_t i = 0u; i < total; ++i)
+        CHECK(hits[i] == 1u);
+    return 0;
+}
+
 } // namespace
 
 int main() {
     if (test_elf_mach_validation() != 0) return 1;
+    if (test_elf_header_and_note_validation() != 0) return 1;
     if (test_all_six_rdna4_sku_profiles() != 0) return 1;
     if (test_shader_rsrc_and_stage_table_zero_page() != 0) return 1;
     if (test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() != 0) return 1;
-    std::printf("test_native_compute_m05: %d/4 suites PASS (all 6 RDNA 4 SKUs verified)\n", g_tests_run);
+    if (test_pm4_decomposed_region_origins_and_no_partial_tg() != 0) return 1;
+    std::printf("test_native_compute_m05: %d/6 suites PASS (all 6 RDNA 4 SKUs verified)\n", g_tests_run);
     return 0;
 }

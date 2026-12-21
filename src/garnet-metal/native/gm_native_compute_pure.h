@@ -30,6 +30,23 @@ extern "C" {
 #define GM_NATIVE_EF_AMDGPU_MACH_GFX1200        0x00000048u
 #define GM_NATIVE_EF_AMDGPU_MACH_GFX1201        0x0000004Eu
 
+/* ---- Minimal ELF64 constants for AMDGPU code-object validation ---- */
+#define GM_NATIVE_ELF_MAGIC0                    0x7Fu
+#define GM_NATIVE_ELF_MAGIC1                    0x45u
+#define GM_NATIVE_ELF_MAGIC2                    0x4Cu
+#define GM_NATIVE_ELF_MAGIC3                    0x46u
+#define GM_NATIVE_ELFCLASS64                    2u
+#define GM_NATIVE_ELFDATA2LSB                   1u
+#define GM_NATIVE_EV_CURRENT                    1u
+#define GM_NATIVE_ET_REL                        1u
+#define GM_NATIVE_EM_AMDGPU                     224u
+#define GM_NATIVE_SHT_STRTAB                    3u
+#define GM_NATIVE_SHT_NOTE                      7u
+#define GM_NATIVE_NT_AMDGPU_METADATA            32u
+#define GM_NATIVE_ELF64_EHDR_SIZE               64u
+#define GM_NATIVE_ELF64_SHDR_SIZE               64u
+#define GM_NATIVE_ELF_NOTE_HDR_SIZE             12u
+
 /* ---- PM4 Type-3 packet opcodes & header helpers ---- */
 #define GM_NATIVE_PM4_TYPE3                     3u
 #define GM_NATIVE_PM4_SHADER_TYPE_COMPUTE       (1u << 1)
@@ -311,6 +328,167 @@ static inline bool gm_native_gfx12_elf_mach_valid(bool is_gfx12, uint32_t elf_e_
            mach == GM_NATIVE_EF_AMDGPU_MACH_GFX1201;
 }
 
+static inline uint16_t gm_native_elf_rd16_le(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8u));
+}
+
+static inline uint32_t gm_native_elf_rd32_le(const uint8_t *p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8u) |
+           ((uint32_t)p[2] << 16u) |
+           ((uint32_t)p[3] << 24u);
+}
+
+static inline uint64_t gm_native_elf_rd64_le(const uint8_t *p) {
+    return (uint64_t)gm_native_elf_rd32_le(p) |
+           ((uint64_t)gm_native_elf_rd32_le(p + 4u) << 32u);
+}
+
+static inline bool gm_native_elf_range_ok(size_t total_size, uint64_t offset, uint64_t length) {
+    if (offset > (uint64_t)total_size)
+        return false;
+    return length <= (uint64_t)total_size - offset;
+}
+
+/* Validate an SHT_NOTE section containing AMDGPU metadata notes (ELF64 little-endian). */
+static inline bool gm_native_gfx12_elf_note_section_valid(const uint8_t *elf,
+                                                          size_t elf_size,
+                                                          uint64_t section_offset,
+                                                          uint64_t section_size) {
+    if (!elf || !gm_native_elf_range_ok(elf_size, section_offset, section_size))
+        return false;
+
+    uint64_t pos = 0ull;
+    bool found = false;
+    while (pos < section_size) {
+        if (section_size - pos < GM_NATIVE_ELF_NOTE_HDR_SIZE)
+            return false;
+        const uint8_t *nh = elf + (size_t)(section_offset + pos);
+        const uint32_t namesz = gm_native_elf_rd32_le(nh);
+        const uint32_t descsz = gm_native_elf_rd32_le(nh + 4u);
+        const uint32_t ntype = gm_native_elf_rd32_le(nh + 8u);
+        pos += GM_NATIVE_ELF_NOTE_HDR_SIZE;
+
+        const uint64_t name_pad = ((uint64_t)namesz + 3ull) & ~3ull;
+        if (name_pad > section_size - pos)
+            return false;
+        const uint8_t *name = elf + (size_t)(section_offset + pos);
+        pos += name_pad;
+
+        if ((uint64_t)descsz > section_size - pos)
+            return false;
+        pos += (uint64_t)descsz;
+        const uint64_t desc_pad = ((uint64_t)descsz + 3ull) & ~3ull;
+        const uint64_t pad = desc_pad - (uint64_t)descsz;
+        if (pad <= section_size - pos) {
+            pos += pad;
+        } else if (pos != section_size) {
+            return false;
+        }
+
+        const bool name_ok = (namesz == 6u && memcmp(name, "AMDGPU", 6u) == 0) ||
+                             (namesz == 7u && memcmp(name, "AMDGPU", 6u) == 0 && name[6] == 0u);
+        if (!name_ok || ntype != GM_NATIVE_NT_AMDGPU_METADATA || descsz == 0u)
+            return false;
+        found = true;
+    }
+    return found;
+}
+
+/*
+ * Validate a GFX12 AMDGPU ELF64 code object: ELF header, e_machine, GFX12 mach,
+ * section bounds, and any SHT_NOTE/.note sections. ACO emits no .note section,
+ * so absence of .note is valid; a present .note must carry well-formed AMDGPU
+ * metadata (NT_AMDGPU_METADATA) and fail closed on truncation or bad names.
+ */
+static inline bool gm_native_gfx12_elf_valid(const uint8_t *elf, size_t elf_size, bool is_gfx12) {
+    if (!elf || elf_size < GM_NATIVE_ELF64_EHDR_SIZE)
+        return false;
+    if (elf[0] != GM_NATIVE_ELF_MAGIC0 || elf[1] != GM_NATIVE_ELF_MAGIC1 ||
+        elf[2] != GM_NATIVE_ELF_MAGIC2 || elf[3] != GM_NATIVE_ELF_MAGIC3 ||
+        elf[4] != GM_NATIVE_ELFCLASS64 || elf[5] != GM_NATIVE_ELFDATA2LSB ||
+        elf[6] != GM_NATIVE_EV_CURRENT) {
+        return false;
+    }
+
+    const uint16_t e_type = gm_native_elf_rd16_le(elf + 16u);
+    const uint16_t e_machine = gm_native_elf_rd16_le(elf + 18u);
+    const uint32_t e_version = gm_native_elf_rd32_le(elf + 20u);
+    const uint64_t e_shoff = gm_native_elf_rd64_le(elf + 40u);
+    const uint32_t e_flags = gm_native_elf_rd32_le(elf + 48u);
+    const uint16_t e_shentsize = gm_native_elf_rd16_le(elf + 58u);
+    const uint16_t e_shnum = gm_native_elf_rd16_le(elf + 60u);
+    const uint16_t e_shstrndx = gm_native_elf_rd16_le(elf + 62u);
+    if (e_type != GM_NATIVE_ET_REL || e_machine != GM_NATIVE_EM_AMDGPU ||
+        e_version != GM_NATIVE_EV_CURRENT) {
+        return false;
+    }
+    if (!gm_native_gfx12_elf_mach_valid(is_gfx12, e_flags))
+        return false;
+
+    if (e_shnum == 0u) {
+        if (e_shoff != 0ull || e_shstrndx != 0u)
+            return false;
+        return true;
+    }
+    if (e_shentsize != GM_NATIVE_ELF64_SHDR_SIZE)
+        return false;
+    const uint64_t sh_table_bytes = (uint64_t)e_shnum * (uint64_t)GM_NATIVE_ELF64_SHDR_SIZE;
+    if (!gm_native_elf_range_ok(elf_size, e_shoff, sh_table_bytes))
+        return false;
+    if (e_shstrndx != 0u && e_shstrndx >= e_shnum)
+        return false;
+
+    uint64_t str_offset = 0ull;
+    uint64_t str_size = 0ull;
+    const bool have_strtab = (e_shstrndx != 0u);
+    if (have_strtab) {
+        const uint8_t *sh = elf + (size_t)(e_shoff +
+                                           (uint64_t)e_shstrndx * GM_NATIVE_ELF64_SHDR_SIZE);
+        const uint32_t sh_type = gm_native_elf_rd32_le(sh + 4u);
+        str_offset = gm_native_elf_rd64_le(sh + 24u);
+        str_size = gm_native_elf_rd64_le(sh + 32u);
+        if (sh_type != GM_NATIVE_SHT_STRTAB ||
+            !gm_native_elf_range_ok(elf_size, str_offset, str_size)) {
+            return false;
+        }
+    }
+
+    for (uint16_t i = 0u; i < e_shnum; ++i) {
+        const uint8_t *sh = elf + (size_t)(e_shoff +
+                                           (uint64_t)i * GM_NATIVE_ELF64_SHDR_SIZE);
+        const uint32_t sh_name = gm_native_elf_rd32_le(sh);
+        const uint32_t sh_type = gm_native_elf_rd32_le(sh + 4u);
+        const uint64_t sh_offset = gm_native_elf_rd64_le(sh + 24u);
+        const uint64_t sh_size = gm_native_elf_rd64_le(sh + 32u);
+
+        bool is_dot_note = false;
+        if (have_strtab) {
+            if ((uint64_t)sh_name >= str_size)
+                return false;
+            const uint8_t *name = elf + (size_t)(str_offset + sh_name);
+            const uint64_t rem = str_size - (uint64_t)sh_name;
+            bool terminated = false;
+            for (uint64_t j = 0ull; j < rem; ++j) {
+                if (name[j] == 0u) {
+                    terminated = true;
+                    break;
+                }
+            }
+            if (!terminated)
+                return false;
+            is_dot_note = (rem >= 6ull && memcmp(name, ".note", 6u) == 0);
+        }
+        if (is_dot_note && sh_type != GM_NATIVE_SHT_NOTE)
+            return false;
+        if (sh_type == GM_NATIVE_SHT_NOTE) {
+            if (!gm_native_gfx12_elf_note_section_valid(elf, elf_size, sh_offset, sh_size))
+                return false;
+        }
+    }
+    return true;
+}
+
 static inline bool gm_native_gpu_profile_from_geometry(gm_native_gpu_profile_t *out,
                                                        uint32_t gc_version,
                                                        uint32_t num_se,
@@ -320,25 +498,38 @@ static inline bool gm_native_gpu_profile_from_geometry(gm_native_gpu_profile_t *
     if (gc_version != GM_NATIVE_GC_12_0_0_NAVI44 && gc_version != GM_NATIVE_GC_12_0_1_NAVI48)
         return false;
 
-    const uint32_t max_sa_per_se = 2u;
-    const uint32_t cu_per_se = (num_cu_total + num_se - 1u) / num_se;
-    const uint32_t cu_per_sa = (cu_per_se + max_sa_per_se - 1u) / max_sa_per_se;
-    const uint32_t max_waves_per_tg = 32u;
-    uint32_t max_scratch_waves = 32u * cu_per_sa * max_sa_per_se * num_se;
-    if (max_scratch_waves < max_waves_per_tg)
-        max_scratch_waves = max_waves_per_tg;
+    const uint64_t max_sa_per_se = 2ull;
+    const uint64_t num_se64 = (uint64_t)num_se;
+    const uint64_t cu_per_se64 = ((uint64_t)num_cu_total + num_se64 - 1ull) / num_se64;
+    const uint64_t cu_per_sa64 = (cu_per_se64 + max_sa_per_se - 1ull) / max_sa_per_se;
+    if (cu_per_se64 > (uint64_t)UINT32_MAX || cu_per_sa64 > (uint64_t)UINT32_MAX)
+        return false;
+    uint64_t max_scratch_waves64 = 32ull;
+    if (cu_per_sa64 > UINT64_MAX / max_scratch_waves64)
+        return false;
+    max_scratch_waves64 *= cu_per_sa64;
+    if (max_scratch_waves64 > UINT64_MAX / max_sa_per_se)
+        return false;
+    max_scratch_waves64 *= max_sa_per_se;
+    if (max_scratch_waves64 > UINT64_MAX / num_se64)
+        return false;
+    max_scratch_waves64 *= num_se64;
+    if (max_scratch_waves64 < 32ull)
+        max_scratch_waves64 = 32ull;
+    if (max_scratch_waves64 > (uint64_t)UINT32_MAX)
+        return false;
 
     memset(out, 0, sizeof(*out));
     out->is_gfx12 = true;
     out->gc_version = gc_version;
     out->num_se = num_se;
     out->max_se = num_se;
-    out->max_sa_per_se = max_sa_per_se;
-    out->max_good_cu_per_sa = cu_per_sa;
-    out->max_good_cu_per_se = cu_per_se;
+    out->max_sa_per_se = (uint32_t)max_sa_per_se;
+    out->max_good_cu_per_sa = (uint32_t)cu_per_sa64;
+    out->max_good_cu_per_se = (uint32_t)cu_per_se64;
     out->num_cu = num_cu_total;
     out->scratch_wavesize_granularity_shift = 8u; /* 256B on GFX11+ */
-    out->max_scratch_waves = max_scratch_waves;
+    out->max_scratch_waves = (uint32_t)max_scratch_waves64;
     out->instr_prefetch_distance = 3u;
     return true;
 }
@@ -358,8 +549,8 @@ static inline uint32_t gm_native_derive_compute_resource_limits(const gm_native_
         limits |= (1u << 23); /* FORCE_SIMD_DIST */
 
     /* On GFX12, WAVES_PER_SH holds waves per SE. */
-    const uint32_t waves_per_se = max_waves_per_sh * prof->max_sa_per_se;
-    limits |= (waves_per_se & 0x3FFu);
+    const uint64_t waves_per_se = (uint64_t)max_waves_per_sh * (uint64_t)prof->max_sa_per_se;
+    limits |= (uint32_t)(waves_per_se & 0x3FFu);
     return limits;
 }
 
@@ -368,7 +559,11 @@ static inline uint32_t gm_native_align_scratch_bytes_per_wave(const gm_native_gp
                                                               uint32_t raw_bytes_per_wave) {
     if (!prof || !prof->is_gfx12 || raw_bytes_per_wave == 0u)
         return 0u;
+    if (prof->scratch_wavesize_granularity_shift >= 32u)
+        return 0u;
     const uint32_t gran = 1u << prof->scratch_wavesize_granularity_shift;
+    if (raw_bytes_per_wave > UINT32_MAX - (gran - 1u))
+        return 0u;
     uint32_t aligned = (raw_bytes_per_wave + gran - 1u) & ~(gran - 1u);
     /* Odd multiple of 256B spreads scratch allocations across GDDR6 memory channels. */
     aligned |= gran;
@@ -382,6 +577,8 @@ static inline bool gm_native_derive_scratch_tmpring_size(const gm_native_gpu_pro
                                                          uint32_t *out_tmpring_size,
                                                          uint64_t *out_total_bytes) {
     if (!prof || !prof->is_gfx12 || prof->max_se == 0u || !out_tmpring_size || !out_total_bytes)
+        return false;
+    if (prof->scratch_wavesize_granularity_shift >= 32u)
         return false;
     const uint32_t gran_mask = (1u << prof->scratch_wavesize_granularity_shift) - 1u;
     if ((bytes_per_wave & gran_mask) != 0u)
@@ -398,8 +595,12 @@ static inline bool gm_native_derive_scratch_tmpring_size(const gm_native_gpu_pro
     if (waves_per_se == 0u || waves_per_se > 0xFFFu || wavesize_units > 0x3FFFFu)
         return false;
 
+    const uint64_t total_bytes = (uint64_t)num_scratch_waves * (uint64_t)bytes_per_wave;
+    if (bytes_per_wave != 0u && total_bytes / (uint64_t)bytes_per_wave != (uint64_t)num_scratch_waves)
+        return false;
+
     *out_tmpring_size = (waves_per_se & 0xFFFu) | ((wavesize_units & 0x3FFFFu) << 12u);
-    *out_total_bytes = (uint64_t)num_scratch_waves * (uint64_t)bytes_per_wave;
+    *out_total_bytes = total_bytes;
     return true;
 }
 
