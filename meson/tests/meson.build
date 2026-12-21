@@ -798,7 +798,8 @@ native_runner_shutdown_test = executable(
     inc_garnet_metal,
     include_directories('../../src/garnet-metal/tests/runner_shutdown_stubs'),
   ],
-  cpp_args: garnet_host_test_cpp_args + ['-DHAVE_AMDGPU_DARWIN=1'],
+  # Compile the Darwin VM and retirement paths against the test-only DRM backend.
+  cpp_args: garnet_host_test_cpp_args + ['-DHAVE_AMDGPU_DARWIN=1', '-D__APPLE__=1'],
   link_args: garnet_host_test_link_args,
 )
 test('native-runner-shutdown', native_runner_shutdown_test, suite: ['host', 'metal', 'native'])

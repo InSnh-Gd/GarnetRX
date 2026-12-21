@@ -27,8 +27,8 @@ GarnetMetal artifacts and Meson target graphs (stdlib-only Python 3):
           spirv_to_nir, vtn_).
 
   Piece 3 (--meson-build-dir <dir> + --target-prefix / --target):
-      Audits <dir>/meson-info/intro-targets.json (and intro-dependencies.json),
-      verifying requested targets exist and have zero direct or transitive
+      Audits Meson intro-targets.json, intro-dependencies.json and static links
+      in meson-private/build.dat. Verifies targets exist and have no direct or transitive
       sources, link/compile arguments, or dependencies referencing idep_vtn,
       libvtn, spirv, vulkan_radeon, radv, garnet_m2vrt, metal2vulkan, or
       garnetxlate.
@@ -41,6 +41,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
+import pickletools
 import re
 import shutil
 import stat
@@ -112,8 +113,14 @@ ELF_DYNAMIC_STR_TAGS = frozenset({DT_NEEDED, DT_SONAME, DT_RPATH, DT_RUNPATH})
 
 AR_MAGIC = b"!<arch>\n"
 
+RUNTIME_LIBRARIES = (
+    ("libLLVM", re.compile(r"(?:lib|-l)LLVM", re.I)),
+    ("libvulkan", re.compile(r"(?:lib|-l)vulkan(?:[.\-]|$)", re.I)),
+)
+
 # Piece 1: forbidden link-map object/archive/dylib path patterns
 LINK_MAP_FORBIDDEN_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    *RUNTIME_LIBRARIES,
     ("src/compiler/spirv", re.compile(r"src[/\\]compiler[/\\]spirv", re.I)),
     ("libvtn", re.compile(r"libvtn", re.I)),
     ("spirv_to_nir", re.compile(r"spirv_to_nir", re.I)),
@@ -139,6 +146,7 @@ FORBIDDEN_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # Piece 2: forbidden dylib/library reference patterns (load commands, DT_NEEDED, filenames)
 FORBIDDEN_DYLIB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    *RUNTIME_LIBRARIES,
     ("libvulkan_radeon", re.compile(r"libvulkan_radeon", re.I)),
     ("libgarnet_m2vrt", re.compile(r"libgarnet_m2vrt", re.I)),
     ("libgarnetxlate", re.compile(r"libgarnetxlate", re.I)),
@@ -149,6 +157,7 @@ FORBIDDEN_DYLIB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # Piece 2: forbidden embedded string patterns inside Mach-O/ELF binaries
 FORBIDDEN_STRING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    *RUNTIME_LIBRARIES,
     ("libvulkan_radeon", re.compile(r"libvulkan_radeon", re.I)),
     ("libgarnet_m2vrt", re.compile(r"libgarnet_m2vrt", re.I)),
     ("libgarnetxlate", re.compile(r"libgarnetxlate", re.I)),
@@ -159,8 +168,9 @@ FORBIDDEN_STRING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # Piece 3: forbidden Meson graph patterns
 MESON_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    *RUNTIME_LIBRARIES,
     ("idep_vtn", re.compile(r"idep_vtn", re.I)),
-    ("libvtn", re.compile(r"libvtn", re.I)),
+    ("libvtn", re.compile(r"(?:lib|-l)vtn", re.I)),
     ("spirv", re.compile(r"spirv", re.I)),
     ("vulkan_radeon", re.compile(r"vulkan_radeon", re.I)),
     ("radv", re.compile(r"radv", re.I)),
@@ -1184,10 +1194,82 @@ def _extract_string_list(obj: Any) -> list[str]:
     return []
 
 
+def _configured_targets(path: Path) -> dict[str, dict[str, Any]]:
+    """Read Meson's static link graph without executing its pickled build state."""
+    # Introspection omits static link_with/link_whole edges. Keep only strings,
+    # containers and object state. Never resolve globals or invoke constructors.
+    stack: list[Any] = []
+    marks: list[int] = []
+    memo: list[Any] = []
+    data = path.read_bytes()
+    for opcode, arg, pos in pickletools.genops(data):
+        op = opcode.name
+        if op in ("PROTO", "FRAME"):
+            continue
+        if op == "MARK":
+            marks.append(len(stack))
+        elif op == "MEMOIZE":
+            memo.append(stack[-1])
+        elif op in ("BINGET", "LONG_BINGET"):
+            stack.append(memo[arg])
+        elif op == "EMPTY_DICT":
+            stack.append({})
+        elif op in ("EMPTY_LIST", "EMPTY_SET", "EMPTY_TUPLE"):
+            stack.append([])
+        elif op in ("SETITEM", "SETITEMS", "APPEND", "APPENDS", "ADDITEMS",
+                    "TUPLE", "TUPLE1", "TUPLE2", "TUPLE3", "FROZENSET"):
+            size = {"SETITEM": 2, "APPEND": 1, "TUPLE1": 1, "TUPLE2": 2, "TUPLE3": 3}.get(op)
+            start = marks.pop() if size is None else len(stack) - size
+            items = stack[start:]
+            del stack[start:]
+            if op.startswith("SETITEM"):
+                for i in range(0, len(items), 2):
+                    if isinstance(items[i], str):
+                        stack[-1][items[i]] = items[i + 1]
+            elif op.startswith("TUPLE") or op == "FROZENSET":
+                stack.append(items)
+            else:
+                stack[-1].extend(items)
+        elif op in ("STACK_GLOBAL", "NEWOBJ", "REDUCE", "NEWOBJ_EX"):
+            count = 3 if op == "NEWOBJ_EX" else 2
+            stack[-count:] = [{}]
+        elif op == "BUILD":
+            state = stack.pop()
+            for fields in state if isinstance(state, list) else [state]:
+                if isinstance(fields, dict):
+                    stack[-1].update(fields)
+        elif op in ("SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8"):
+            stack.append(arg)
+        elif op in ("NONE", "NEWFALSE", "NEWTRUE", "BININT", "BININT1", "BININT2",
+                    "LONG1", "LONG4", "BINFLOAT", "SHORT_BINBYTES", "BINBYTES", "BINBYTES8"):
+            stack.append(None)
+        elif op == "STOP" and len(stack) == 1 and not marks and pos + 1 == len(data):
+            return stack[0]["targets"]
+        else:
+            raise ValueError(f"unsupported Meson build data at {pos} ({op})")
+    raise ValueError("incomplete Meson build data")
+
+
+def _static_link_inputs(target: dict[str, Any], record: dict[str, Any]) -> tuple[set[str], list[str]]:
+    outputs = {Path(fn).name for fn in _extract_string_list(target.get("filename"))}
+    if (record["id"] != target["id"] or record["name"] != target["name"]
+            or record["filename"] not in outputs):
+        raise ValueError("archive does not match introspection")
+    if not all(isinstance(record[k], list) for k in ("link_targets", "link_whole_targets")):
+        raise ValueError("invalid static link lists")
+    links = record["link_targets"] + record["link_whole_targets"]
+    links.extend(obj["target"] for obj in record.get("objects", [])
+                 if isinstance(obj, dict) and "target" in obj)
+    args = [arg for dep in [record, *record.get("external_deps", [])]
+            for arg in _extract_string_list(dep.get("link_args"))]
+    return {link["id"] for link in links}, args
+
+
 def audit_meson_graph(
-    build_dir: Path, target_prefixes: list[str], target_names: list[str]
+    build_dir: Path, target_prefixes: list[str], target_names: list[str],
+    archives: list[str] | None = None,
 ) -> PieceReport:
-    """Audit Meson intro-targets.json and intro-dependencies.json transitively."""
+    """Audit the configured link graph and introspection data transitively."""
     findings: list[Finding] = []
     loc = str(build_dir)
     info_dir = build_dir / "meson-info"
@@ -1230,7 +1312,7 @@ def audit_meson_graph(
         return PieceReport("meson-graph", False, {"build_dir": loc}, findings)
 
     deps_data: list[dict[str, Any]] = []
-    if deps_path.exists():
+    if archives or deps_path.exists():
         try:
             raw_deps = json.loads(deps_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -1275,12 +1357,12 @@ def audit_meson_graph(
                 by_file.setdefault(key, []).append(t)
 
     # Index intro-dependencies.json by name and normalized link args.
-    deps_by_name: dict[str, dict[str, Any]] = {}
+    deps_by_name: dict[str, list[dict[str, Any]]] = {}
     deps_by_link_arg: dict[str, list[dict[str, Any]]] = {}
     for dep in deps_data:
         dname = str(dep.get("name") or "")
         if dname:
-            deps_by_name[dname] = dep
+            deps_by_name.setdefault(dname, []).append(dep)
         for arg in _extract_string_list(dep.get("link_args")):
             if arg.startswith("-l") or "/" in arg or arg.endswith((".a", ".so", ".dylib")):
                 deps_by_link_arg.setdefault(arg, []).append(dep)
@@ -1294,6 +1376,15 @@ def audit_meson_graph(
         if tid not in seen_root_ids:
             seen_root_ids.add(tid)
             root_targets.append(t)
+
+    for archive in archives or []:
+        matches = [t for t in by_file.get(str(Path(archive).absolute()), [])
+                   if t.get("type") == "static library"]
+        if len(matches) != 1:
+            findings.append(Finding("meson-graph", "missing-archive", archive,
+                                    f"expected one static library target, found {len(matches)}"))
+        else:
+            _add_root(matches[0])
 
     for exact in target_names:
         matched = by_name.get(exact, [])
@@ -1337,8 +1428,10 @@ def audit_meson_graph(
     # BFS across target + transitive dependency graph.
     queue: list[dict[str, Any]] = list(root_targets)
     visited_ids: set[str] = {str(t.get("id") or t.get("name") or "") for t in root_targets}
-    visited_deps: set[str] = set()
+    visited_deps: set[int] = set()
     seen_hits: set[tuple[str, str, str]] = set()
+    configured: dict[str, dict[str, Any]] | None = None
+    static_links = 0
 
     def _check_value(target_label: str, field_name: str, value: str) -> None:
         for rule in _match_patterns(value, MESON_FORBIDDEN_PATTERNS):
@@ -1374,28 +1467,50 @@ def audit_meson_graph(
                 visited_ids.add(ctid)
                 queue.append(ct)
 
+    def _enqueue_dependencies(ref: str) -> None:
+        for dep in deps_by_name.get(ref, []) + deps_by_link_arg.get(ref, []):
+            if id(dep) not in visited_deps:
+                visited_deps.add(id(dep))
+                queue.append(dep)
+
     while queue:
         t = queue.pop(0)
         tname = str(t.get("name") or t.get("id") or "<unnamed>")
+        if id(t) in visited_deps:
+            tname = f"dep:{tname}"
         _check_value(tname, "name", tname)
 
-        for fn in _extract_string_list(t.get("filename")):
-            _check_value(tname, "filename", fn)
+        if t.get("type") == "static library" and (configured is None or configured):
+            data_path = build_dir / "meson-private/build.dat"
+            try:
+                if configured is None:
+                    configured = _configured_targets(data_path)
+                links, args = _static_link_inputs(t, configured[t["id"]])
+                for ref in sorted(links):
+                    if ref not in by_id:
+                        raise ValueError(f"unresolved static link {ref}")
+                    _enqueue_target_ref(ref)
+                static_links += len(links)
+                for arg in args:
+                    _check_value(tname, "link_args", arg)
+                    _enqueue_target_ref(arg)
+                    _enqueue_dependencies(arg)
+            except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError) as exc:
+                findings.append(Finding("meson-graph", "invalid-build-data", str(data_path),
+                                        f"cannot resolve static links for {tname}: {exc}"))
+                if configured is None:
+                    configured = {}
 
-        for ef in _extract_string_list(t.get("extra_files")):
-            _check_value(tname, "extra_files", ef)
+        for field in ("filename", "extra_files", "compile_args", "include_directories", "meson_variables"):
+            for value in _extract_string_list(t.get(field)):
+                _check_value(tname, field, value)
 
-        # Direct dependency fields (standard and extended Meson schemas)
-        for dep_field in ("dependencies", "target_dependencies", "link_with", "link_whole", "link_args"):
-            for ref in _extract_string_list(t.get(dep_field)):
-                _check_value(tname, dep_field, ref)
+        for field in ("dependencies", "depends", "target_dependencies", "link_with",
+                      "link_whole", "link_args", "sources"):
+            for ref in _extract_string_list(t.get(field)):
+                _check_value(tname, field, ref)
                 _enqueue_target_ref(ref)
-                if ref in deps_by_name and ref not in visited_deps:
-                    visited_deps.add(ref)
-                    dep = deps_by_name[ref]
-                    for df in ("name", "compile_args", "link_args", "include_directories"):
-                        for dv in _extract_string_list(dep.get(df)):
-                            _check_value(f"dep:{ref}", df, dv)
+                _enqueue_dependencies(ref)
 
         # target_sources blocks (sources, generated_sources, parameters, linker)
         for blk in t.get("target_sources", []) or []:
@@ -1410,14 +1525,7 @@ def audit_meson_graph(
             for param in _extract_string_list(blk.get("parameters")):
                 _check_value(tname, "param", param)
                 _enqueue_target_ref(param)
-                if param in deps_by_link_arg:
-                    for dep in deps_by_link_arg[param]:
-                        dname = str(dep.get("name") or param)
-                        if dname not in visited_deps:
-                            visited_deps.add(dname)
-                            for df in ("name", "compile_args", "link_args", "include_directories"):
-                                for dv in _extract_string_list(dep.get(df)):
-                                    _check_value(f"dep:{dname}", df, dv)
+                _enqueue_dependencies(param)
             for lkr in _extract_string_list(blk.get("linker")):
                 _check_value(tname, "linker", lkr)
 
@@ -1429,6 +1537,7 @@ def audit_meson_graph(
             "root_targets": sorted(str(t.get("name") or "") for t in root_targets),
             "visited_targets": len(visited_ids),
             "visited_dependencies": len(visited_deps),
+            "static_links": static_links,
         },
         findings,
     )
@@ -1581,6 +1690,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Piece 3: exact Meson target name to audit (repeatable)",
     )
     parser.add_argument(
+        "--target-archive", action="append", default=[],
+        help="Piece 3: linked static archive path to resolve in the Meson graph (repeatable)",
+    )
+    parser.add_argument(
         "--no-external-tools",
         action="store_true",
         help="Disable opportunistic host nm/otool cross-checks (stdlib parsers still run)",
@@ -1614,10 +1727,10 @@ def main(argv: list[str] | None = None) -> int:
             "at least one audit piece is required (--link-map, --scan-bundle, "
             "--scan-path, --meson-build-dir, or --self-test)"
         )
-    if has_piece3 and not (args.target_prefix or args.target):
-        parser.error("--meson-build-dir requires at least one --target-prefix or --target")
-    if (args.target_prefix or args.target) and not has_piece3:
-        parser.error("--target-prefix / --target require --meson-build-dir")
+    if has_piece3 and not (args.target_prefix or args.target or args.target_archive):
+        parser.error("--meson-build-dir requires at least one --target-prefix, --target or --target-archive")
+    if (args.target_prefix or args.target or args.target_archive) and not has_piece3:
+        parser.error("--target-prefix / --target / --target-archive require --meson-build-dir")
 
     reports: list[PieceReport] = []
     use_ext = not args.no_external_tools
@@ -1633,7 +1746,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.meson_build_dir is not None:
         reports.append(
-            audit_meson_graph(args.meson_build_dir, list(args.target_prefix), list(args.target))
+            audit_meson_graph(args.meson_build_dir, list(args.target_prefix), list(args.target), args.target_archive)
         )
 
     ok = all(r.ok for r in reports)

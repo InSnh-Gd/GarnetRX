@@ -94,6 +94,34 @@ Keep watchdog health criteria and dwell unchanged. Match buffered registry outpu
 
 ---
 
+## 6. Single-level tiled 2D color copies
+
+**Accepted.** SDMA7 can copy uncompressed color between buffers and tiled surfaces. Direct tiled-to-tiled copies require matching layouts and formats, distinct addresses, and origins and extents aligned to the 256-byte microtile. Both addresses include the surface tile XOR.
+
+For DCC color and unaligned regions, use compute with unsigned views of the same element size. This preserves the source bits across normalized and floating-point formats. Keep the descriptor storage alive until the submission retires. A linear byte copy would ignore the tile layout and compression state.
+
+Depth and stencil still require a separate graphics path. Keep the overall tiled blit capability disabled until the remaining cases pass.
+
+## Metal tensor views and native GEMM
+
+Use the reflected argument kind to choose between a backing address and a GPU descriptor. Both occupy a buffer slot. A texture or sampler with the same index remains a separate binding. A single index map for all resources would reject valid kernels and apply the buffer table limit to texture indices.
+
+Metal describes a row of K elements across M rows as `[K, M]` with element strides `[1, pitch]`. The native 272-byte descriptor stores `[M, K]` with byte strides `[pitch * element_bytes, element_bytes]`. Convert both arrays at the Metal boundary so the compiler and prebuilt kernels keep their existing row-major ABI. Allocation and buffer views use the same checked span, including padding between rows. Hazard tracking keeps the backing buffer identity and view offset separate.
+
+The prebuilt WMMA kernel accepts a leading dimension for each matrix and requires contiguous elements within a row. Reject incompatible views before dispatch. The MPP external call uses local tensor wrappers and a separate operation descriptor. Its operands cannot be passed directly to the three-descriptor intrinsic.
+
+A single MPP matrix multiply can use a different physical tile size when the dispatch covers the entire result. NativeMetal verifies the descriptor, argument slots, slice offsets and SIMD group count in AIR. Garnet retains that logical grid on the pipeline and checks it at dispatch. Partial grids and output views that overlap either input are unsafe to retile.
+
+The tensor sizes are unknown at pipeline creation. Build the bounds-checked 64×64 kernel and an optional aligned 128×128 variant. Use the latter for whole tiles with 16-byte aligned addresses and row pitches, and K divisible by 32 for 16-bit inputs or 64 for 8-bit inputs. Otherwise use the bounds-checked kernel. Floating-point operations accumulate in FP32 and convert on output. This specialization leaves the generic AIR path and Metal family capability checks unchanged.
+
+## Framework metallib paths
+
+MetalFX passes its default library as an absolute URL path. Foundation's URL reader requires a scheme. Convert just this form using the decoded path and keep the existing reader and library validation for every input. Treating every URL as a path would discard authority, query and fragment semantics. Loading the library alone does not establish scaler readiness.
+
+## GFX12 multisample coverage
+
+Emit the sample radius alongside the sample locations in the render pass state. GFX12 uses a separate register for the radius, so changing the sample count in `PA_SC_AA_CONFIG` alone leaves coverage bounds incomplete. Keep the existing sample pattern and per-sample shading controls. Compare individual sample masks at subpixel edges because a fully covered triangle can resolve correctly with an incorrect radius.
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation (`b10f3daf`, `4fe4768d`, `baf78041`, `47d6c187`, `180cc044`, `0ba0ba4e`, `3ced94ac`, Mesa `547855b0870`).
 - `2026-12-18`: Recorded planned `0.3.0` refinements for a read-only mapped timeline counter page and submit-boundary BAR0 `bytesRing` WC/HDP draining.

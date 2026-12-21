@@ -131,3 +131,9 @@ Diagnosing end-to-end display/compositor/video jitter requires measuring each fr
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.
 - `2026-12-18`: Verified `PtShadowPool` live boot/churn, `Garnet,PspAsdLoaded = Yes (sid=0)` on Navi 44 PSP `14.0.2`, and added Decision 5 documenting the standalone `garnet-framepath` internal CLI profiler.
+
+## Sparse mapping publication and rollback
+
+A planner update describes an intended state. Publish it only after every VM operation succeeds. Translate the planner flags at the DRM boundary, including PRT and noncoherent read/write mappings. Retain both the reservation and backing allocation through the final clear.
+
+A reported flush error can follow a successful PTE edit. Rebuild the reservation from the last committed physical page indices, including mip tails, instead of undoing only calls that returned success. Failed recovery hides the table until a successful retry. Callers must retire GPU users before updates. This does not provide cross-queue synchronization.

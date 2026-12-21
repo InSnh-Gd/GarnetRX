@@ -55,6 +55,8 @@ constexpr uint32_t kRadvBuildFlagUpdateInPlace           = 1u << (kVkBuildFlagCo
 constexpr uint32_t kRadvBuildFlagUpdateSingleGeometry    = 1u << (kVkBuildFlagCount + 4u);
 constexpr uint32_t kRadvBuildFlagBatchCompressTriangles  = 1u << (kVkBuildFlagCount + 6u);
 constexpr uint32_t kRadvBuildFlagBatchCompressRetry      = 1u << (kVkBuildFlagCount + 7u);
+constexpr uint32_t kRadvBuildFlagWriteLeafNodeOffsets     = 1u << (kVkBuildFlagCount + 3u);
+constexpr uint32_t kRadvBuildFlagPairCompressTriangles    = 1u << (kVkBuildFlagCount + 5u);
 
 /* Exact Mesa radv_accel_struct_header offsets verified against NativeRtBvh8AccelHeader. */
 static_assert(offsetof(gm::native::NativeRtBvh8AccelHeader, root_flags) == 4u, "root_flags offset");
@@ -404,9 +406,8 @@ int main(int argc, char **argv) {
         uint64_t                     variant_key;
     };
 
-    /* Match RADV GFX12 BVH8 build flags (radv_acceleration_structure.c):
-     * RADV NEVER sets VK_BUILD_FLAG_HAS_QUADS because encode_triangles_gfx12.comp
-     * indexes args.intermediate_bvh strictly by sizeof(vk_ir_triangle_node) = 68B. */
+    /* Match RADV GFX12 BVH8 build flags. Encode entries are separate because
+     * BUILD_FLAGS_ID controls compile-time geometry layout and compression paths. */
     static constexpr Bvh8ShaderSpec kMesaBvh8Specs[] = {
         {gm::native::NativeRtBvh8Pass::Leaf, "radv_leaf.spv",
          kVkBuildFlagPropagateCullFlags, 0x101ull},
@@ -428,20 +429,26 @@ int main(int argc, char **argv) {
          kVkBuildFlagPropagateCullFlags | kVkBuildFlag64BitKeys, 0x109ull},
         {gm::native::NativeRtBvh8Pass::Encode, "encode_gfx12.spv",
          kRadvBuildFlagBatchCompressTriangles, 0x10Aull},
-        {gm::native::NativeRtBvh8Pass::EncodeCompact, "encode_triangles_gfx12.spv",
+        {gm::native::NativeRtBvh8Pass::EncodeGeneric, "encode_gfx12.spv",
          0u, 0x10Bull},
+        {gm::native::NativeRtBvh8Pass::EncodeOffsets, "encode_gfx12.spv",
+         kRadvBuildFlagWriteLeafNodeOffsets, 0x10Cull},
+        {gm::native::NativeRtBvh8Pass::EncodePair, "encode_gfx12.spv",
+         kRadvBuildFlagPairCompressTriangles, 0x10Dull},
+        {gm::native::NativeRtBvh8Pass::EncodeCompact, "encode_triangles_gfx12.spv",
+         0u, 0x10Eull},
         {gm::native::NativeRtBvh8Pass::EncodeCompactRetry, "encode_triangles_gfx12.spv",
-         kRadvBuildFlagBatchCompressRetry, 0x10Cull},
+         kRadvBuildFlagBatchCompressRetry, 0x10Full},
         {gm::native::NativeRtBvh8Pass::HeaderInit, "header.spv",
-         kRadvBuildFlagBvh8, 0x10Dull},
+         kRadvBuildFlagBvh8, 0x110ull},
         {gm::native::NativeRtBvh8Pass::Update, "update_gfx12.spv",
          kVkBuildFlagPropagateCullFlags | kRadvBuildFlagUpdateSingleGeometry |
              kRadvBuildFlagUpdateInPlace,
-         0x10Eull},
+         0x111ull},
         {gm::native::NativeRtBvh8Pass::Copy, "copy.spv",
-         kRadvBuildFlagBvh8, 0x10Full},
+         kRadvBuildFlagBvh8, 0x112ull},
         {gm::native::NativeRtBvh8Pass::CopyAddrs, "copy_addrs.spv",
-         kRadvBuildFlagBvh8, 0x110ull},
+         kRadvBuildFlagBvh8, 0x113ull},
     };
 
     struct spirv_capabilities caps;

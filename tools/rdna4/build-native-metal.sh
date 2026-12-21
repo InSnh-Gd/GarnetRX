@@ -13,7 +13,7 @@
 #     libmesa_util*.a, libblake3.a) locked by garnet_mesa_abi_flags.h.
 #   - Enforces an explicit ld64 exported symbol list (-Wl,-exported_symbols_list)
 #     and emits a complete ld64 link map (-Wl,-map).
-#   - Runs tools/ci/verify-native-zero-spv.py (Pieces 1 & 2: link-map audit +
+#   - Runs tools/ci/verify-native-zero-spv.py (Mesa dependency graph, link map,
 #     full binary/resource byte & symbol scan) BEFORE packaging the bundle.
 #
 # Usage:
@@ -166,6 +166,7 @@ collect_nativemetal_sources() {
         "${cdir}/bitcode/gm_bitcode_tables.cpp"
         "${cdir}/bitcode/gm_bitcode_func.cpp"
         "${cdir}/gm_air_metadata.cpp"
+        "${cdir}/gm_air_mpp.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_driver.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_types_args.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_mem_cast.cpp"
@@ -564,7 +565,7 @@ resolve_mesa_archives "${MESA_BUILD_DIR}"
 collect_nativemetal_sources "${NATIVEMETAL_SRC}"
 collect_garnet_native_sources
 
-for cmd in clang clang++ python3 strip codesign tar; do
+for cmd in clang clang++ python3 strip nm codesign tar; do
     command -v "${cmd}" >/dev/null 2>&1 || fail "required tool not found: ${cmd}"
 done
 
@@ -737,11 +738,18 @@ python3 "${REPO_ROOT}/tools/rdna4/build_identity.py" garnet-abi \
     --build-uuid "${GABI_UUID}" \
     --out "${BUNDLE}/Contents/Resources/garnet-abi" >/dev/null
 
-# Mandatory hard CI gate (Pieces 1 & 2) BEFORE signing/packaging.
-echo "=== Running Zero-SPIR-V / Zero-Vulkan / Zero-m2v Hard Gate (Pieces 1 & 2) ==="
+# Check the final exports and every linked Mesa archive before signing.
+nm -gjU "${BUNDLE}/Contents/MacOS/GarnetMetal" | LC_ALL=C sort > "${STAGE_ROOT}/actual.exports"
+cmp "${EXPORTS_FILE}" "${STAGE_ROOT}/actual.exports" || fail "unexpected GarnetMetal exports"
+
+GRAPH_ARGS=()
+for archive in "${MESA_ARCHIVES[@]}"; do
+    GRAPH_ARGS+=(--target-archive "${archive}")
+done
 python3 "${VERIFIER}" \
     --link-map "${LINK_MAP}" \
-    --scan-bundle "${BUNDLE}"
+    --scan-bundle "${BUNDLE}" \
+    --meson-build-dir "${MESA_BUILD_DIR}" "${GRAPH_ARGS[@]}"
 
 xattr -cr "${BUNDLE}" 2>/dev/null || true
 if [ "${SIGN}" = "1" ]; then

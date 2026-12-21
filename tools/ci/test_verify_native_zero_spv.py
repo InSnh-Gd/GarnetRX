@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import pickle
+import shutil
 import struct
 import subprocess
 import sys
@@ -408,6 +410,17 @@ class TestPiece1LinkMap(unittest.TestCase):
 
 
 class TestPiece2BinaryAndBundleScan(unittest.TestCase):
+    def test_runtime_libraries_in_map_and_load_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "artifact"
+            for library in ("libLLVM", "libvulkan"):
+                with self.subTest(library=library):
+                    name = f"@rpath/{library}.dylib"
+                    path.write_bytes(build_macho64(dylibs=[name]))
+                    self.assertIn(f"forbidden-dylib:{library}", all_rules(run_gate("--scan-path", str(path))[1]))
+                    path.write_text(f"# Object files:\n[ 1] {name}\n", encoding="utf-8")
+                    self.assertIn(f"forbidden-object:{library}", all_rules(run_gate("--link-map", str(path))[1]))
+
     def test_clean_bundle_macho_elf_ar_and_gmnirb1_pass(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -595,6 +608,84 @@ class TestPiece3MesonGraph(unittest.TestCase):
         (info / "intro-targets.json").write_text(json.dumps(targets), encoding="utf-8")
         if deps is not None:
             (info / "intro-dependencies.json").write_text(json.dumps(deps), encoding="utf-8")
+
+    def test_archive_roots_and_nested_dependency_edges(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            archive = str(bdir / "libcore.a")
+            args = ("--meson-build-dir", td, "--target-archive", archive)
+            targets = [
+                {"id": "core@sta", "name": "core", "type": "static library",
+                 "filename": [archive], "depends": ["helper@sta"]},
+                {"id": "helper@sta", "name": "helper", "dependencies": ["outer"]},
+                {"id": "other@sta", "name": "other", "dependencies": ["idep_vtn"]},
+            ]
+            deps = [{"name": "outer", "dependencies": ["inner"]},
+                    {"name": "inner", "depends": ["core@sta"]}]
+            self._write_meson_info(bdir, targets, deps)
+            data = bdir / "meson-private/build.dat"
+            data.parent.mkdir()
+            for invalid in (None, b"truncated", pickle.dumps({"targets": {}})):
+                if invalid is not None:
+                    data.write_bytes(invalid)
+                self.assertIn("invalid-build-data", all_rules(run_gate(*args)[1]))
+            core = dict(targets[0], filename="libcore.a", link_targets=[], link_whole_targets=[])
+            data.write_bytes(pickle.dumps({"targets": {"core@sta": core}}))
+            rc, report = run_gate(*args)
+            self.assertEqual(rc, 0, report)
+            stats = report["pieces"][0]["stats"]
+            self.assertEqual((stats["visited_targets"], stats["visited_dependencies"]), (2, 2))
+            self.assertIn("missing-archive", all_rules(run_gate(*args, "--target-archive",
+                                                              str(bdir / "other/libcore.a"))[1]))
+            deps[1]["link_args"] = ["-lLLVM-19"]
+            self._write_meson_info(bdir, targets, deps)
+            self.assertIn("forbidden-dep:libLLVM", all_rules(run_gate(*args)[1]))
+            core["link_targets"] = [{"id": "other@sta"}]
+            data.write_bytes(pickle.dumps({"targets": {"core@sta": core}}, protocol=4))
+            rules = all_rules(run_gate(*args)[1])
+            self.assertIn("forbidden-dep:libLLVM", rules)
+            self.assertIn("forbidden-dep:idep_vtn", rules)
+
+    @unittest.skipUnless(shutil.which("meson") and shutil.which("ninja"), "requires Meson and Ninja")
+    def test_configured_static_library_edges(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td).resolve()
+            out = src / "out"
+            (src / "meson.build").write_text(
+                "project('archive-links', 'c')\n"
+                "backend = static_library('vtn', 'backend.c')\n"
+                "idep_vtn = declare_dependency(link_with: backend)\n"
+                "bridge = static_library('bridge', 'bridge.c', dependencies: idep_vtn)\n"
+                "core = static_library('core', 'core.c', link_with: bridge)\n"
+                "static_library('whole', 'base.c', link_whole: backend)\n"
+                "static_library('extract', 'base.c', objects: backend.extract_all_objects(recursive: true))\n"
+                "static_library('external', 'base.c', dependencies: declare_dependency(link_args: ['-lLLVM-19']))\n"
+                "base = static_library('base', 'base.c')\n"
+                "executable('consumer', 'main.c', link_with: [base, core])\n",
+                encoding="utf-8",
+            )
+            for name, source in {
+                "backend": "int backend(void) { return 42; }",
+                "bridge": "int backend(void); int bridge(void) { return backend(); }",
+                "core": "int bridge(void); int core(void) { return bridge(); }",
+                "base": "int base(void) { return 1; }",
+                "main": "int core(void), base(void); int main(void) { return core() + base() != 43; }",
+            }.items():
+                (src / f"{name}.c").write_text(source + "\n", encoding="utf-8")
+            subprocess.run(["meson", "setup", str(out), str(src)], check=True)
+            subprocess.run(["meson", "compile", "-C", str(out)], check=True)
+            subprocess.run([str(out / "consumer")], check=True)
+            for name, count, forbidden in (
+                ("base", 1, None), ("bridge", 2, "libvtn"), ("core", 3, "libvtn"),
+                ("whole", 2, "libvtn"), ("extract", 2, "libvtn"), ("external", 1, "libLLVM"),
+            ):
+                with self.subTest(archive=name):
+                    rc, report = run_gate("--meson-build-dir", str(out),
+                                          "--target-archive", str(out / f"lib{name}.a"))
+                    self.assertEqual(rc, 1 if forbidden else 0, report)
+                    if forbidden:
+                        self.assertIn(f"forbidden-dep:{forbidden}", all_rules(report))
+                    self.assertEqual(report["pieces"][0]["stats"]["visited_targets"], count)
 
     def test_clean_garnet_native_graph_ignores_unrelated_legacy_targets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
