@@ -161,6 +161,9 @@ static nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
      * matches gm_mesa_gfx_abi_io.cpp:42 and lowers inline buffer(0..4) SGPRs
      * instead of reading stage_table_va[slot] from zeroPageVA (NULL deref / GPU fault). */
     lowOpts.fs_desc_set_1 = false;
+    /* Pure-native Stage Binding Table has no Tier-1 argbuf descriptor slots (256+);
+     * treat struct-of-pointer arguments as Tier-2 64-bit GPU VA loads (BDA). */
+    lowOpts.tier2_argbuf = true;
 
     out = gm::air::lower_air_to_nir(compOpts, mod, *entry, lowOpts);
     if (out.status != gm::air::GM_AIR_OK || !out.nir) {
@@ -626,7 +629,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
         copts.color_formats[i] = static_cast<GmColorAttachmentFormat>(
             gm::native::mtl::mtl_format_to_color_attachment_fmt(in.colors[i].pixel_format));
-        copts.color_write_masks[i] = in.colors[i].write_mask & 0xFu;
+        copts.color_write_masks[i] = _blends[i].write_mask & 0xFu;
     }
 
     if (rpd.vertexDescriptor) {

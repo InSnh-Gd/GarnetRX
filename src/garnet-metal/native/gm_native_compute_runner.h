@@ -504,6 +504,12 @@ private:
     bool ensure_scratch_bo(uint32_t required_bytes_per_wave,
                            uint64_t timeout_ns,
                            std::string &out_error);
+    uint64_t allocated_bytes_ = 0ull;
+
+public:
+    uint64_t current_allocated_bytes() const { return allocated_bytes_; }
+
+private:
     bool alloc_internal_bo(uint64_t size_bytes,
                            uint32_t heap_domain,
                            uint64_t vm_flags,

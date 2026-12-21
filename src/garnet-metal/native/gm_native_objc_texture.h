@@ -57,6 +57,7 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, readonly, nullable) id buffer;
 @property (nonatomic, readonly) NSUInteger bufferOffset;
 @property (nonatomic, readonly) NSUInteger bufferBytesPerRow;
+@property (nonatomic, readonly) MTLTextureSwizzleChannels swizzle;
 @property (nonatomic, copy, nullable) NSString *label;
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -79,6 +80,15 @@ __attribute__((visibility("hidden")))
                                offset:(NSUInteger)offset
                            heapHandle:(uint64_t)heapHandle
                                 error:(NSError * _Nullable * _Nullable)error;
+
+- (nullable instancetype)initWithBuffer:(GarnetNativeBuffer *)buffer
+                                   core:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                                 device:(GarnetDevice *)device
+                             descriptor:(id)descriptor
+                                     bo:(const gm::native::NativeBuffer &)subBO
+                                 offset:(NSUInteger)offset
+                            bytesPerRow:(NSUInteger)bytesPerRow
+                                  error:(NSError * _Nullable * _Nullable)error;
 
 - (void)makeAliasable;
 - (BOOL)isAliasable;
@@ -112,6 +122,11 @@ __attribute__((visibility("hidden")))
                                  textureType:(MTLTextureType)textureType
                                       levels:(NSRange)levelRange
                                       slices:(NSRange)sliceRange;
+- (nullable id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                 textureType:(MTLTextureType)textureType
+                                      levels:(NSRange)levelRange
+                                      slices:(NSRange)sliceRange
+                                     swizzle:(MTLTextureSwizzleChannels)swizzle;
 
 /* Internal pure-native accessors (hidden). */
 - (uint64_t)gmBaseGpuVA;

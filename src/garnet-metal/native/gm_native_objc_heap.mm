@@ -89,6 +89,7 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
     uint32_t _sparsePageSizeBytes;
     uint32_t _sparseTotalPages;
     uint32_t _sparseAllocatedPages;
+    NSHashTable *_liveChildren;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -376,6 +377,18 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
     _alloc.free(handle);
 }
 
+- (void)gmTrackChild:(id)child {
+    if (!child) return;
+    if (!_liveChildren) {
+        _liveChildren = [NSHashTable weakObjectsHashTable];
+    }
+    [_liveChildren addObject:child];
+}
+
+- (NSArray *)gmLiveChildren {
+    return _liveChildren ? _liveChildren.allObjects : @[];
+}
+
 - (void)gmMarkAllocAliasable:(uint64_t)handle {
     (void)_alloc.mark_allocation_aliasable(handle);
 }
@@ -445,6 +458,7 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
         _alloc.free(handle);
         return nil;
     }
+    [self gmTrackChild:buf];
     return buf;
 }
 
@@ -570,6 +584,7 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
         _alloc.free(handle);
         return nil;
     }
+    [self gmTrackChild:tex];
     return tex;
 }
 

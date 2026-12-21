@@ -79,6 +79,8 @@ __attribute__((visibility("hidden")))
 /* Internal child lifecycle hooks (hidden). */
 - (void)gmReleaseAllocHandle:(uint64_t)handle;
 - (void)gmMarkAllocAliasable:(uint64_t)handle;
+- (void)gmTrackChild:(id)child;
+- (NSArray *)gmLiveChildren;
 - (const gm::native::NativeBuffer &)gmBackingBO;
 
 @end

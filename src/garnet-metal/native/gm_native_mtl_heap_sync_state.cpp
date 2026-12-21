@@ -460,8 +460,8 @@ MtlStatus MtlHeapAllocator::alloc_placement(uint64_t offset,
         out_error = "heap allocator is not initialized";
         return MtlStatus::InvalidState;
     }
-    if (type_ == MtlHeapType::Sparse) {
-        out_error = "placement allocation is invalid on MTLHeapTypeSparse; use sparse tile mapping";
+    if (type_ != MtlHeapType::Placement) {
+        out_error = "placement allocation is only valid on MTLHeapTypePlacement";
         return MtlStatus::InvalidArgument;
     }
     if (size == 0ull) {
@@ -482,7 +482,9 @@ MtlStatus MtlHeapAllocator::alloc_placement(uint64_t offset,
         out_error = "heap placement range exceeds MTLHeap capacity";
         return MtlStatus::OutOfBounds;
     }
-    if (range_overlaps_non_aliasable_locked(offset, size)) {
+    /* On MTLHeapTypePlacement, Metal permits explicit-offset overlapping placements
+     * (the application synchronizes aliasing via events/fences/command buffers). */
+    if (type_ != MtlHeapType::Placement && range_overlaps_non_aliasable_locked(offset, size)) {
         out_error = "heap placement range overlaps a live non-aliasable allocation";
         return MtlStatus::Overlap;
     }
@@ -500,7 +502,19 @@ MtlStatus MtlHeapAllocator::mark_allocation_aliasable(uint64_t handle) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto &a : live_allocs_) {
         if (a.handle == handle) {
-            a.aliasable = true;
+            if (!a.aliasable) {
+                a.aliasable = true;
+                /* Rebuild free blocks from non-aliasable live allocations so usedSize and
+                 * maxAvailableSize reflect reusable space immediately (matching Metal). */
+                free_blocks_.clear();
+                free_blocks_.push_back({0ull, capacity_});
+                for (const auto &other : live_allocs_) {
+                    if (!other.aliasable) {
+                        subtract_from_free_locked(other.offset, other.size);
+                    }
+                }
+                recompute_used_bytes_locked();
+            }
             return MtlStatus::Ok;
         }
     }
@@ -525,7 +539,7 @@ bool MtlHeapAllocator::free(uint64_t handle) {
      * aliasable allocations so aliasing never causes premature reuse. */
     insert_and_coalesce_locked(off, sz);
     for (const auto &other : live_allocs_) {
-        if (other.offset < off + sz && off < other.offset + other.size) {
+        if (!other.aliasable && other.offset < off + sz && off < other.offset + other.size) {
             subtract_from_free_locked(other.offset, other.size);
         }
     }

@@ -87,6 +87,9 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
 @implementation GarnetNativeTexture {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     GarnetNativeHeap *_parentHeap;
+    GarnetNativeBuffer *_parentBuffer;
+    NSUInteger _bufferOffset;
+    NSUInteger _bufferBytesPerRow;
     uint64_t _heapHandle;
     NSUInteger _heapOffset;
     BOOL _aliasable;
@@ -107,6 +110,51 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     NSUInteger _parentRelLevel;
     NSUInteger _parentRelSlice;
     uint64_t _viewOffsetBytes;
+    MTLTextureSwizzleChannels _swizzle;
+}
+
+static inline MTLTextureSwizzleChannels gm_identity_swizzle() {
+    return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                                         MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
+}
+
+static inline bool gm_swizzle_valid(MTLTextureSwizzleChannels s) {
+    return s.red <= MTLTextureSwizzleAlpha && s.green <= MTLTextureSwizzleAlpha &&
+           s.blue <= MTLTextureSwizzleAlpha && s.alpha <= MTLTextureSwizzleAlpha;
+}
+
+static inline bool gm_swizzle_is_identity(MTLTextureSwizzleChannels s) {
+    return s.red == MTLTextureSwizzleRed && s.green == MTLTextureSwizzleGreen &&
+           s.blue == MTLTextureSwizzleBlue && s.alpha == MTLTextureSwizzleAlpha;
+}
+
+static inline MTLTextureSwizzle gm_compose_swizzle_ch(MTLTextureSwizzleChannels parent,
+                                                      MTLTextureSwizzle view) {
+    switch (view) {
+    case MTLTextureSwizzleRed:   return parent.red;
+    case MTLTextureSwizzleGreen: return parent.green;
+    case MTLTextureSwizzleBlue:  return parent.blue;
+    case MTLTextureSwizzleAlpha: return parent.alpha;
+    default:                     return view;
+    }
+}
+
+static inline MTLTextureSwizzleChannels gm_compose_swizzle(MTLTextureSwizzleChannels parent,
+                                                           MTLTextureSwizzleChannels view) {
+    return MTLTextureSwizzleChannelsMake(gm_compose_swizzle_ch(parent, view.red),
+                                         gm_compose_swizzle_ch(parent, view.green),
+                                         gm_compose_swizzle_ch(parent, view.blue),
+                                         gm_compose_swizzle_ch(parent, view.alpha));
+}
+
+static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usage, bool is_view,
+                                      uint64_t texture_type) {
+    if (!gm_swizzle_valid(s)) return false;
+    if (gm_swizzle_is_identity(s)) return true;
+    if (texture_type == MTLTextureTypeTextureBuffer) return false;
+    if (!is_view && usage == MTLTextureUsageUnknown) return false;
+    if (usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) return false;
+    return true;
 }
 
 - (nullable instancetype)initCommonWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -150,6 +198,18 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
                 status_code(vst), [NSString stringWithUTF8String:err.c_str()]);
         }
         return nil;
+    }
+    _swizzle = gm_identity_swizzle();
+    if (@available(macOS 10.15, *)) {
+        const MTLTextureSwizzleChannels reqSwz = td.swizzle;
+        if (!gm_swizzle_allowed(reqSwz, in.usage, false, in.texture_type)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, @"invalid or incompatible MTLTextureDescriptor.swizzle");
+            }
+            return nil;
+        }
+        _swizzle = reqSwz;
     }
 
     if (surface != nullptr) {
@@ -356,7 +416,8 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
 - (nullable instancetype)initViewFromParent:(GarnetNativeTexture *)parent
                                   viewDesc:(const gm::native::mtl::ValidatedTexDesc &)vdesc
                                 levelStart:(NSUInteger)levelStart
-                                sliceStart:(NSUInteger)sliceStart {
+                                sliceStart:(NSUInteger)sliceStart
+                                   swizzle:(MTLTextureSwizzleChannels)swizzle {
     self = [super init];
     if (!self) {
         return nil;
@@ -366,7 +427,11 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     _parentTexture = parent;
     _parentRelLevel = levelStart;
     _parentRelSlice = sliceStart;
+    _parentHeap = parent->_parentHeap;
+    _heapHandle = parent->_heapHandle;
+    _heapOffset = parent->_heapOffset;
     _desc = vdesc;
+    _swizzle = swizzle;
     _bo = parent->_bo;
     _ownsBO = NO;
     _surfaceLayout = parent->_surfaceLayout;
@@ -432,6 +497,18 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
         }
         return nil;
     }
+    _swizzle = gm_identity_swizzle();
+    if (@available(macOS 10.15, *)) {
+        const MTLTextureSwizzleChannels reqSwz = td.swizzle;
+        if (!gm_swizzle_allowed(reqSwz, in.usage, false, in.texture_type)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, @"invalid or incompatible MTLTextureDescriptor.swizzle");
+            }
+            return nil;
+        }
+        _swizzle = reqSwz;
+    }
     const uint32_t rowAlign = _desc.prefer_linear ? gm::native::mtl::kGfx12LinearRowAlign : 1u;
     if (gm::native::mtl::compute_linear_texture_layout(_desc, rowAlign, _linearLayout, err) !=
         gm::native::mtl::MtlStatus::Ok) {
@@ -473,6 +550,133 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     _ownsBO = NO;
     _framebufferOnly = NO;
     _label = nil;
+    _swizzle = gm_identity_swizzle();
+    if (@available(macOS 10.15, *)) {
+        const MTLTextureSwizzleChannels reqSwz = td.swizzle;
+        if (!gm_swizzle_allowed(reqSwz, in.usage, false, in.texture_type)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, @"invalid or incompatible heap MTLTextureDescriptor.swizzle");
+            }
+            return nil;
+        }
+        _swizzle = reqSwz;
+    }
+    return self;
+}
+
+- (nullable instancetype)initWithBuffer:(GarnetNativeBuffer *)buffer
+                                   core:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                                 device:(GarnetDevice *)device
+                             descriptor:(id)descriptor
+                                     bo:(const gm::native::NativeBuffer &)subBO
+                                 offset:(NSUInteger)offset
+                            bytesPerRow:(NSUInteger)bytesPerRow
+                                  error:(NSError * _Nullable * _Nullable)error {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (!buffer || !core || !descriptor || ![descriptor isKindOfClass:[MTLTextureDescriptor class]] ||
+        subBO.gpu_va == 0ull) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(5, @"invalid buffer texture init arguments");
+        }
+        return nil;
+    }
+    MTLTextureDescriptor *td = static_cast<MTLTextureDescriptor *>(descriptor);
+    gm::native::mtl::TexDescInput in;
+    in.texture_type = static_cast<uint64_t>(td.textureType);
+    in.pixel_format = static_cast<uint32_t>(td.pixelFormat);
+    in.width = static_cast<uint64_t>(td.width);
+    in.height = static_cast<uint64_t>(td.height);
+    in.depth = static_cast<uint64_t>(td.depth);
+    in.mipmap_levels = static_cast<uint64_t>(td.mipmapLevelCount);
+    in.array_length = static_cast<uint64_t>(td.arrayLength);
+    in.sample_count = static_cast<uint64_t>(td.sampleCount);
+    in.storage_mode = static_cast<uint64_t>(td.storageMode);
+    in.cpu_cache = static_cast<uint64_t>(td.cpuCacheMode);
+    in.usage = static_cast<uint64_t>(td.usage);
+    in.iosurface_backed = false;
+
+    _swizzle = gm_identity_swizzle();
+    if (@available(macOS 10.15, *)) {
+        const MTLTextureSwizzleChannels reqSwz = td.swizzle;
+        if (!gm_swizzle_allowed(reqSwz, in.usage, false, in.texture_type)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, @"invalid or incompatible buffer MTLTextureDescriptor.swizzle");
+            }
+            return nil;
+        }
+        _swizzle = reqSwz;
+    }
+    /* Texture-buffer views without full buffer-texture descriptor wiring fail closed. */
+    if (in.texture_type == static_cast<uint64_t>(MTLTextureTypeTextureBuffer)) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(1, @"buffer-backed MTLTextureTypeTextureBuffer unsupported");
+        }
+        return nil;
+    }
+
+    std::string err;
+    const auto vst = gm::native::mtl::validate_texture_desc(in, core->maxWorkingSetBytes, _desc, err);
+    if (vst != gm::native::mtl::MtlStatus::Ok ||
+        _desc.texture_type != gm::native::mtl::MtlTextureType::Tex2D ||
+        _desc.mipmap_levels != 1u || _desc.array_length != 1u || _desc.bpe == 0u) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, err.empty() ? @"buffer-backed texture requires 2D single-mip descriptor"
+                               : [NSString stringWithUTF8String:err.c_str()]);
+        }
+        return nil;
+    }
+    const uint64_t minRow = static_cast<uint64_t>(_desc.width) * _desc.bpe;
+    if (bytesPerRow < minRow || (bytesPerRow % _desc.bpe) != 0u || _desc.height == 0u) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(5, @"invalid buffer texture bytesPerRow");
+        }
+        return nil;
+    }
+    const uint64_t rowCount = static_cast<uint64_t>(_desc.height);
+    if (rowCount - 1u > (UINT64_MAX - minRow) / bytesPerRow) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(5, @"buffer texture size overflow");
+        }
+        return nil;
+    }
+    const uint64_t needed = (rowCount - 1u) * bytesPerRow + minRow;
+    if (offset > subBO.size || needed > subBO.size - offset) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(5, @"buffer texture range out of bounds");
+        }
+        return nil;
+    }
+    _desc.prefer_linear = true;
+    gm::native::mtl::LinearMipLevelLayout mip{};
+    mip.width = _desc.width;
+    mip.height = _desc.height;
+    mip.depth = 1u;
+    mip.pitch_bytes = static_cast<uint32_t>(bytesPerRow);
+    mip.slice_bytes = static_cast<uint64_t>(bytesPerRow) * rowCount;
+    mip.total_bytes = mip.slice_bytes;
+    mip.byte_offset = 0ull;
+    _linearLayout.mips = {mip};
+    _linearLayout.slice_stride_bytes = mip.slice_bytes;
+    _linearLayout.total_bytes = mip.slice_bytes;
+
+    _core = std::move(core);
+    _device = device;
+    _parentBuffer = buffer;
+    _bufferOffset = offset;
+    _bufferBytesPerRow = bytesPerRow;
+    _bo = subBO;
+    _bo.gpu_va += offset;
+    if (_bo.cpu) _bo.cpu = static_cast<uint8_t *>(_bo.cpu) + offset;
+    _bo.size = needed;
+    _ownsBO = NO;
+    _framebufferOnly = NO;
+    _label = nil;
     return self;
 }
 
@@ -484,7 +688,7 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
         }
         _ownsHiZMetaBO = NO;
     }
-    if (_parentHeap && _heapHandle != 0ull) {
+    if (!_parentTexture && _parentHeap && _heapHandle != 0ull) {
         [_parentHeap gmReleaseAllocHandle:_heapHandle];
         _heapHandle = 0ull;
         _parentHeap = nil;
@@ -511,6 +715,33 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
 }
 - (BOOL)isAliasable { return _aliasable; }
 
+- (BOOL)doesAliasResource:(id)resource {
+    if (!resource || !_parentHeap || _heapHandle == 0ull) return NO;
+    if (![resource respondsToSelector:@selector(heap)] || [resource heap] != _parentHeap) return NO;
+    if (![resource respondsToSelector:@selector(gmBaseGpuVA)] || ![resource respondsToSelector:@selector(allocatedSize)]) return NO;
+    const uint64_t a0 = [self gmBaseGpuVA];
+    const uint64_t a1 = a0 + static_cast<uint64_t>(self.allocatedSize);
+    const uint64_t b0 = [resource gmBaseGpuVA];
+    const uint64_t b1 = b0 + static_cast<uint64_t>([resource allocatedSize]);
+    return (a0 < b1 && b0 < a1) ? YES : NO;
+}
+
+- (BOOL)doesAliasAnyResources:(const id __unsafe_unretained *)resources count:(NSUInteger)count {
+    if (!resources || count == 0) return NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if ([self doesAliasResource:resources[i]]) return YES;
+    }
+    return NO;
+}
+
+- (BOOL)doesAliasAllResources:(const id __unsafe_unretained *)resources count:(NSUInteger)count {
+    if (!resources || count == 0) return NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (![self doesAliasResource:resources[i]]) return NO;
+    }
+    return YES;
+}
+
 /* ---- MTLTexture properties ---- */
 - (MTLTextureType)textureType { return static_cast<MTLTextureType>(_desc.texture_type); }
 - (MTLPixelFormat)pixelFormat { return static_cast<MTLPixelFormat>(_desc.pixel_format); }
@@ -532,11 +763,13 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
 - (NSUInteger)parentRelativeSlice { return _parentRelSlice; }
 - (nullable IOSurfaceRef)iosurface { return _iosurface; }
 - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
-- (nullable id)buffer { return nil; }
-- (NSUInteger)bufferOffset { return 0; }
+- (nullable id)buffer { return _parentBuffer; }
+- (NSUInteger)bufferOffset { return _bufferOffset; }
 - (NSUInteger)bufferBytesPerRow {
+    if (_parentBuffer) return _bufferBytesPerRow;
     return _linearLayout.mips.empty() ? 0 : _linearLayout.mips[0].pitch_bytes;
 }
+- (MTLTextureSwizzleChannels)swizzle { return _swizzle; }
 
 /* ---- Internal accessors ---- */
 - (uint64_t)gmBaseGpuVA { return _bo.gpu_va + _viewOffsetBytes; }
@@ -607,6 +840,10 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     vd.first_layer = static_cast<uint32_t>(_parentRelSlice);
     vd.layer_count = _desc.effective_slices;
     vd.allow_dcc = _surfaceLayout.gfx12_dcc_enabled;
+    vd.swizzle.r = static_cast<gm::native::SwizzleChannel>(_swizzle.red);
+    vd.swizzle.g = static_cast<gm::native::SwizzleChannel>(_swizzle.green);
+    vd.swizzle.b = static_cast<gm::native::SwizzleChannel>(_swizzle.blue);
+    vd.swizzle.a = static_cast<gm::native::SwizzleChannel>(_swizzle.alpha);
     std::string err;
     if (!_core->surfaceCtx.build_image_descriptor(_surfaceLayout, _bo.gpu_va, vd, outDesc8, err)) {
         if (error) {
@@ -796,6 +1033,22 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
                                  textureType:(MTLTextureType)textureType
                                       levels:(NSRange)levelRange
                                       slices:(NSRange)sliceRange {
+    return [self newTextureViewWithPixelFormat:pixelFormat
+                                   textureType:textureType
+                                        levels:levelRange
+                                        slices:sliceRange
+                                       swizzle:gm_identity_swizzle()];
+}
+
+- (nullable id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                 textureType:(MTLTextureType)textureType
+                                      levels:(NSRange)levelRange
+                                      slices:(NSRange)sliceRange
+                                     swizzle:(MTLTextureSwizzleChannels)swizzle {
+    if (!gm_swizzle_valid(swizzle)) {
+        return nil;
+    }
+    MTLTextureSwizzleChannels composed = gm_compose_swizzle(_swizzle, swizzle);
     gm::native::mtl::TexViewInput vi;
     vi.view_format = static_cast<uint32_t>(pixelFormat);
     vi.view_type = static_cast<uint64_t>(textureType);
@@ -809,10 +1062,22 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
         gm::native::mtl::MtlStatus::Ok) {
         return nil;
     }
+    /* Match Metal / garnet_swizzle.h: a swizzled view of an RT|Read or RW parent is valid
+     * for sampling; refuse parents without ShaderRead and strip write/RT on the view. */
+    if (!gm_swizzle_is_identity(composed)) {
+        if (_desc.usage != MTLTextureUsageUnknown && !(_desc.usage & MTLTextureUsageShaderRead)) {
+            return nil;
+        }
+        if (vdesc.texture_type == gm::native::mtl::MtlTextureType::TexBuffer) {
+            return nil;
+        }
+        vdesc.usage &= ~(static_cast<uint64_t>(MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget));
+    }
     return [[GarnetNativeTexture alloc] initViewFromParent:self
                                                   viewDesc:vdesc
                                                 levelStart:_parentRelLevel + levelRange.location
-                                                sliceStart:_parentRelSlice + sliceRange.location];
+                                                sliceStart:_parentRelSlice + sliceRange.location
+                                                   swizzle:composed];
 }
 
 @end

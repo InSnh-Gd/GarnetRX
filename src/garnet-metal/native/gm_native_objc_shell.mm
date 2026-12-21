@@ -328,6 +328,12 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     return [self gmCapabilityMatrix].rt_ready ? YES : NO;
 }
 
+- (NSUInteger)currentAllocatedSize {
+    if (!_core || !_ready) return 0u;
+    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+    return _core->runner ? static_cast<NSUInteger>(_core->runner->current_allocated_bytes()) : 0u;
+}
+
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
     MTLAccelerationStructureSizes zero = {0, 0, 0};
     if (!descriptor) {

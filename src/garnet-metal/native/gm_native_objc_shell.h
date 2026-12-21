@@ -60,6 +60,7 @@ __attribute__((visibility("default")))
  * GARNET_NATIVE_CAP_OVERRIDE=1 (default OFF; ignored in WindowServer) is
  * strictly diagnostic-only for isolated real-app gap probing. */
 - (BOOL)supportsRaytracing;
+- (NSUInteger)currentAllocatedSize;
 
 /* Pure-native BVH8 memory sizing for primitive/instance descriptors.
  * Returns zero sizes for unsupported descriptors; RT execution stays fail-closed. */

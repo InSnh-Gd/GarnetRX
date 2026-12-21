@@ -428,6 +428,7 @@ const MtlFormatTraits *lookup_mtl_format_traits(uint32_t mtl_pixel_format) {
 
 gm_native_gfx_format_t mtl_format_to_gfx_format(uint32_t mtl_pixel_format) {
     switch (mtl_pixel_format) {
+    case 1u:   return GM_NATIVE_FMT_A8_UNORM;
     case 55u:  return GM_NATIVE_FMT_R32_FLOAT;
     case 70u:  return GM_NATIVE_FMT_RGBA8_UNORM;
     case 71u:  return GM_NATIVE_FMT_RGBA8_SRGB;
@@ -465,6 +466,7 @@ uint8_t mtl_format_to_color_attachment_fmt(uint32_t mtl_pixel_format) {
     case 114u: return 11u; /* GM_COLOR_FMT_RGBA16_SINT */
     case 123u: return 12u; /* GM_COLOR_FMT_RGBA32_UINT */
     case 124u: return 13u; /* GM_COLOR_FMT_RGBA32_SINT */
+    case 1u:   return 14u; /* GM_COLOR_FMT_A8_UNORM */
     default:   return 0u;  /* GM_COLOR_FMT_NONE */
     }
 }
@@ -1061,14 +1063,14 @@ bool mtl_blend_factor_to_native(uint64_t mtl_factor, uint8_t &out_factor) {
     case MtlBlendFactor::DestinationColor:         out_factor = 8u; return true;
     case MtlBlendFactor::OneMinusDestinationColor: out_factor = 9u; return true;
     case MtlBlendFactor::SourceAlphaSaturated:     out_factor = 10u; return true;
-    case MtlBlendFactor::BlendColor:               out_factor = 13u; return true;
-    case MtlBlendFactor::OneMinusBlendColor:       out_factor = 14u; return true;
-    case MtlBlendFactor::Source1Color:             out_factor = 15u; return true;
-    case MtlBlendFactor::OneMinusSource1Color:     out_factor = 16u; return true;
-    case MtlBlendFactor::Source1Alpha:             out_factor = 17u; return true;
-    case MtlBlendFactor::OneMinusSource1Alpha:     out_factor = 18u; return true;
-    case MtlBlendFactor::BlendAlpha:               out_factor = 19u; return true;
-    case MtlBlendFactor::OneMinusBlendAlpha:       out_factor = 20u; return true;
+    case MtlBlendFactor::BlendColor:               out_factor = 11u; return true;
+    case MtlBlendFactor::OneMinusBlendColor:       out_factor = 12u; return true;
+    case MtlBlendFactor::Source1Color:             out_factor = 13u; return true;
+    case MtlBlendFactor::OneMinusSource1Color:     out_factor = 14u; return true;
+    case MtlBlendFactor::Source1Alpha:             out_factor = 15u; return true;
+    case MtlBlendFactor::OneMinusSource1Alpha:     out_factor = 16u; return true;
+    case MtlBlendFactor::BlendAlpha:               out_factor = 17u; return true;
+    case MtlBlendFactor::OneMinusBlendAlpha:       out_factor = 18u; return true;
     default: return false;
     }
 }
@@ -1176,7 +1178,12 @@ MtlStatus validate_render_pipeline_desc(const RenderPipelineDescInput &in,
         any_target = true;
         auto &b = out_blends[i];
         b.blend_enable = c.blend_enable;
-        b.write_mask = static_cast<uint8_t>(c.write_mask & 0xFu);
+        /* Metal MTLColorWriteMask is R=bit3, G=bit2, B=bit1, A=bit0;
+         * GFX12 CB_TARGET_MASK is R=bit0, G=bit1, B=bit2, A=bit3. */
+        const uint8_t mw = static_cast<uint8_t>(c.write_mask & 0xFu);
+        b.write_mask = static_cast<uint8_t>(
+            ((mw & 0x8u) ? 0x1u : 0u) | ((mw & 0x4u) ? 0x2u : 0u) |
+            ((mw & 0x2u) ? 0x4u : 0u) | ((mw & 0x1u) ? 0x8u : 0u));
         if (!mtl_blend_factor_to_native(c.src_rgb, b.src_rgb) ||
             !mtl_blend_factor_to_native(c.dst_rgb, b.dst_rgb) ||
             !mtl_blend_factor_to_native(c.src_alpha, b.src_alpha) ||

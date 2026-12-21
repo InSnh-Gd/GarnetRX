@@ -72,9 +72,9 @@ bool valid_snapshot(NSArray *allocations) {
     [self gmChange:allocations count:count add:NO];
 }
 - (void)removeAllAllocations { @synchronized (self) { [_pending removeAllObjects]; } }
-- (BOOL)containsAllocation:(id)allocation { @synchronized (self) { return [_pending containsObject:allocation]; } }
-- (NSArray *)allAllocations { @synchronized (self) { return _pending.allObjects; } }
-- (NSUInteger)allocationCount { @synchronized (self) { return _pending.count; } }
+- (BOOL)containsAllocation:(id)allocation { @synchronized (self) { return [_committed containsObject:allocation]; } }
+- (NSArray *)allAllocations { @synchronized (self) { return _committed; } }
+- (NSUInteger)allocationCount { @synchronized (self) { return _committed.count; } }
 - (uint64_t)allocatedSize { @synchronized (self) { return _size; } }
 
 - (void)commit {
@@ -130,8 +130,9 @@ void gmChangeResidencySets(NSMutableSet<GarnetNativeResidencySet *> *sets, Garne
 @implementation GarnetDevice (Residency)
 - (id)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)descriptor error:(NSError **)error API_AVAILABLE(macos(15.0)) {
     if (error) *error = nil;
-    if (![descriptor isKindOfClass:MTLResidencySetDescriptor.class]) {
-        if (error) *error = gm::native::mtl::make_native_objc_error(5, @"invalid residency set descriptor");
+    if (![descriptor isKindOfClass:MTLResidencySetDescriptor.class] ||
+        descriptor.initialCapacity > 65536u) {
+        if (error) *error = gm::native::mtl::make_native_objc_error(5, @"invalid residency set descriptor or initialCapacity");
         return nil;
     }
     return [[GarnetNativeResidencySet alloc] initWithDevice:self descriptor:descriptor];

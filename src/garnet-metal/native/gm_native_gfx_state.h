@@ -75,6 +75,7 @@ typedef enum gm_native_stencil_op {
 /* Subset of Metal MTLPixelFormat values for CB/DB register encoding. */
 typedef enum gm_native_gfx_format {
     GM_NATIVE_FMT_INVALID        = 0u,
+    GM_NATIVE_FMT_A8_UNORM       = 1u,
     GM_NATIVE_FMT_R32_FLOAT      = 55u,
     GM_NATIVE_FMT_RGBA8_UNORM    = 70u,
     GM_NATIVE_FMT_RGBA8_SRGB     = 71u,
@@ -815,6 +816,11 @@ static inline bool gm_native_gfx_encode_cb_color_info(gm_native_gfx_format_t fmt
     bool simple_float = false;
 
     switch (fmt) {
+    case GM_NATIVE_FMT_A8_UNORM:
+        hw_fmt = GM_NATIVE_CB_FMT_8;
+        num_type = GM_NATIVE_CB_NUM_UNORM;
+        swap = GM_NATIVE_CB_SWAP_ALT_REV; /* ___X per Mesa ac_formats.c */
+        break;
     case GM_NATIVE_FMT_RGBA8_UNORM:
         hw_fmt = GM_NATIVE_CB_FMT_8_8_8_8;
         num_type = GM_NATIVE_CB_NUM_UNORM;
@@ -1630,6 +1636,8 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
         }
 
         any_enabled = true;
+        /* GFX12 CB_TARGET_MASK matches the shader export channel (A=bit3), while
+         * GM_NATIVE_FMT_A8_UNORM with SWAP_ALT_REV (___X) stores alpha in byte 0. */
         const uint32_t wmask = (uint32_t)(rt->blend.write_mask & 0xFu);
         target_mask |= (wmask << (i * 4u));
         shader_mask |= (0xFu << (i * 4u));
@@ -1681,7 +1689,8 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
         uint32_t sx_dc = 0u;
         uint32_t sx_eps = 0u;
         if (rt->format == GM_NATIVE_FMT_RGBA8_UNORM || rt->format == GM_NATIVE_FMT_RGBA8_SRGB ||
-            rt->format == GM_NATIVE_FMT_BGRA8_UNORM || rt->format == GM_NATIVE_FMT_BGRA8_SRGB) {
+            rt->format == GM_NATIVE_FMT_BGRA8_UNORM || rt->format == GM_NATIVE_FMT_BGRA8_SRGB ||
+            rt->format == GM_NATIVE_FMT_A8_UNORM) {
             sx_dc = 5u;  /* SX_RT_EXPORT_8_8_8_8 */
             sx_eps = 6u; /* 8BIT_FORMAT_0_5 */
         } else if (rt->format == GM_NATIVE_FMT_RGB10A2_UNORM || rt->format == GM_NATIVE_FMT_BGR10A2_UNORM) {

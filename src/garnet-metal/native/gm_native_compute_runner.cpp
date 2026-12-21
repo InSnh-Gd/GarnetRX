@@ -527,11 +527,16 @@ bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
     if (!alloc_internal_bo(size_bytes, heap, vm_flags, eff_align, true, out_buf, out_error)) {
         if (prefer_vram) {
             /* Fall back cleanly to GTT if visible VRAM window is exhausted. */
-            return alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
-                                     eff_align, true, out_buf, out_error);
+            if (!alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
+                                   eff_align, true, out_buf, out_error)) {
+                return false;
+            }
+            allocated_bytes_ += out_buf.size;
+            return true;
         }
         return false;
     }
+    allocated_bytes_ += out_buf.size;
     return true;
 }
 
@@ -580,14 +585,21 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
         AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC;
     if (!alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
                            eff_align, false, out_buf, out_error)) {
-        return alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
-                                 eff_align, false, out_buf, out_error);
+        if (!alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
+                               eff_align, false, out_buf, out_error)) {
+            return false;
+        }
     }
+    allocated_bytes_ += out_buf.size;
     return true;
 }
 
 void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
+    const uint64_t sz = buf.size;
     free_internal_bo(buf);
+    if (sz > 0ull && buf.size == 0ull) {
+        allocated_bytes_ = (allocated_bytes_ >= sz) ? (allocated_bytes_ - sz) : 0ull;
+    }
 }
 
 bool NativeComputeRunner::upload_compiled_shader(const NativeShaderUploadDesc &desc,
@@ -869,6 +881,9 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
 
     gm::air::GmAirLoweringOptions low_opts;
     low_opts.partial_threadgroups = partial_threadgroups;
+    /* Pure-native Stage Binding Table has no Tier-1 argbuf descriptor slots (256+);
+     * treat struct-of-pointer arguments as Tier-2 64-bit GPU VA loads (BDA). */
+    low_opts.tier2_argbuf = true;
     if (local_size && local_size[0] > 0 && local_size[1] > 0 && local_size[2] > 0) {
         low_opts.local_size_override[0] = local_size[0];
         low_opts.local_size_override[1] = local_size[1];

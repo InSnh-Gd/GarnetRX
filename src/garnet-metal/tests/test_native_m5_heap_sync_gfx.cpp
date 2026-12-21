@@ -162,18 +162,15 @@ static int test_heap_placement_and_aliasing() {
 
     uint64_t h1 = 0, h2 = 0, h3 = 0;
     CHECK(alloc.alloc_placement(0ull, 65536ull, 65536ull, h1, err) == MtlStatus::Ok);
-    /* Non-aliasable overlap rejected. */
-    CHECK(alloc.alloc_placement(32768ull, 32768ull, 4096ull, h2, err) == MtlStatus::Overlap);
-
-    /* Mark h1 aliasable -> overlapping placement allowed. */
-    CHECK(alloc.mark_allocation_aliasable(h1) == MtlStatus::Ok);
+    /* On MTLHeapTypePlacement, Metal permits explicit-offset overlapping placements. */
     CHECK(alloc.alloc_placement(32768ull, 65536ull, 4096ull, h2, err) == MtlStatus::Ok);
     CHECK(alloc.used_size() == 98304ull); /* union [0, 98304) */
 
     /* Freeing h1 must NOT release [32768, 65536) because h2 is still live! */
     CHECK(alloc.free(h1));
     CHECK(alloc.used_size() == 65536ull);
-    CHECK(alloc.alloc_placement(32768ull, 4096ull, 4096ull, h3, err) == MtlStatus::Overlap);
+    CHECK(alloc.alloc_placement(32768ull, 4096ull, 4096ull, h3, err) == MtlStatus::Ok);
+    CHECK(alloc.free(h3));
 
     CHECK(alloc.free(h2));
     CHECK(alloc.used_size() == 0ull);
@@ -204,7 +201,8 @@ static int test_heap_placement_and_aliasing() {
     uint64_t reclaimed = 0;
     CHECK(shared.alloc_placement(0ull, 32768ull, 4096ull, reclaimed, err) == MtlStatus::Ok);
     CHECK(shared.free(reclaimed));
-    CHECK(shared.alloc_placement(32768ull, 4096ull, 4096ull, reclaimed, err) == MtlStatus::Overlap);
+    CHECK(shared.alloc_placement(32768ull, 4096ull, 4096ull, reclaimed, err) == MtlStatus::Ok);
+    CHECK(shared.free(reclaimed));
 
     std::atomic<int> worker_failures{0};
     std::vector<std::thread> workers;
@@ -315,6 +313,38 @@ static int test_timeline_event_and_fence() {
 }
 
 static int test_depth24_msaa_resolve_and_gfx_packets() {
+    /* A8Unorm storage/attachment format and Metal->AMD write-mask/blend mapping. */
+    CHECK(mtl_format_to_gfx_format(1u) == GM_NATIVE_FMT_A8_UNORM);
+    CHECK(mtl_format_to_color_attachment_fmt(1u) == 14u);
+    uint8_t bf = 0u;
+    CHECK(mtl_blend_factor_to_native(11u, bf) && bf == 11u); /* BlendColor */
+    CHECK(mtl_blend_factor_to_native(12u, bf) && bf == 12u); /* OneMinusBlendColor */
+    CHECK(mtl_blend_factor_to_native(13u, bf) && bf == 17u); /* BlendAlpha */
+    CHECK(mtl_blend_factor_to_native(14u, bf) && bf == 18u); /* OneMinusBlendAlpha */
+    CHECK(mtl_blend_factor_to_native(15u, bf) && bf == 13u); /* Source1Color */
+    CHECK(mtl_blend_factor_to_native(16u, bf) && bf == 14u); /* OneMinusSource1Color */
+    CHECK(mtl_blend_factor_to_native(17u, bf) && bf == 15u); /* Source1Alpha */
+    CHECK(mtl_blend_factor_to_native(18u, bf) && bf == 16u); /* OneMinusSource1Alpha */
+    {
+        RenderPipelineDescInput rpi;
+        rpi.has_vertex_function = true;
+        rpi.vertex_function_type = 1u;
+        rpi.has_fragment_function = true;
+        rpi.fragment_function_type = 2u;
+        rpi.color_count = 1u;
+        rpi.colors[0].pixel_format = 70u; /* RGBA8Unorm */
+        gm_native_gfx_blend_state_t ob[kGfx12MaxColorTargets] = {};
+        std::string perr;
+        rpi.colors[0].write_mask = 0x1u; /* Metal Alpha */
+        CHECK(validate_render_pipeline_desc(rpi, ob, perr) == MtlStatus::Ok && ob[0].write_mask == 0x8u);
+        rpi.colors[0].write_mask = 0x8u; /* Metal Red */
+        CHECK(validate_render_pipeline_desc(rpi, ob, perr) == MtlStatus::Ok && ob[0].write_mask == 0x1u);
+        rpi.colors[0].write_mask = 0xCu; /* Metal Red|Green */
+        CHECK(validate_render_pipeline_desc(rpi, ob, perr) == MtlStatus::Ok && ob[0].write_mask == 0x3u);
+        rpi.colors[0].write_mask = 0xFu;
+        CHECK(validate_render_pipeline_desc(rpi, ob, perr) == MtlStatus::Ok && ob[0].write_mask == 0xFu);
+    }
+
     /* Depth24Unorm_Stencil8 maps cleanly to GFX12 D32F_S8 */
     const auto *tr = lookup_mtl_format_traits(255u);
     CHECK(tr && tr->is_depth && tr->is_stencil);

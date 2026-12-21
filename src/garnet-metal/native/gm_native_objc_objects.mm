@@ -11,6 +11,7 @@
 #import "gm_native_objc_drawable.h"
 #import "gm_native_objc_heap.h"
 #import "gm_native_objc_render.h"
+#import "gm_native_objc_residency.h"
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_stencil.h"
@@ -512,6 +513,33 @@ struct SlotBinding {
     return _aliasable;
 }
 
+- (BOOL)doesAliasResource:(id)resource {
+    if (!resource || !_parentHeap || _heapHandle == 0ull) return NO;
+    if (![resource respondsToSelector:@selector(heap)] || [resource heap] != _parentHeap) return NO;
+    if (![resource respondsToSelector:@selector(gmBaseGpuVA)] || ![resource respondsToSelector:@selector(allocatedSize)]) return NO;
+    const uint64_t a0 = [self gmBaseGpuVA];
+    const uint64_t a1 = a0 + static_cast<uint64_t>(self.allocatedSize);
+    const uint64_t b0 = [resource gmBaseGpuVA];
+    const uint64_t b1 = b0 + static_cast<uint64_t>([resource allocatedSize]);
+    return (a0 < b1 && b0 < a1) ? YES : NO;
+}
+
+- (BOOL)doesAliasAnyResources:(const id __unsafe_unretained *)resources count:(NSUInteger)count {
+    if (!resources || count == 0) return NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if ([self doesAliasResource:resources[i]]) return YES;
+    }
+    return NO;
+}
+
+- (BOOL)doesAliasAllResources:(const id __unsafe_unretained *)resources count:(NSUInteger)count {
+    if (!resources || count == 0) return NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (![self doesAliasResource:resources[i]]) return NO;
+    }
+    return YES;
+}
+
 - (NSUInteger)length {
     return _logicalLength;
 }
@@ -556,6 +584,24 @@ struct SlotBinding {
 
 - (BOOL)gmIsPrivate {
     return (_storageMode == MTLStorageModePrivate);
+}
+
+- (nullable id)newTextureWithDescriptor:(id)descriptor
+                                 offset:(NSUInteger)offset
+                            bytesPerRow:(NSUInteger)bytesPerRow {
+    if (!_core || _aliasable) {
+        return nil;
+    }
+    gm::native::NativeBuffer viewBO = _bo;
+    viewBO.size = static_cast<uint64_t>(_logicalLength);
+    return [[GarnetNativeTexture alloc] initWithBuffer:self
+                                                  core:_core
+                                                device:self.device
+                                            descriptor:descriptor
+                                                    bo:viewBO
+                                                offset:offset
+                                           bytesPerRow:bytesPerRow
+                                                 error:nil];
 }
 
 @end
@@ -1085,6 +1131,7 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
     std::mutex _seqMutex;
     uint64_t _lastComputeSeq;
     uint64_t _lastSdmaSeq;
+    NSMutableSet<GarnetNativeResidencySet *> *_residencySets;
 }
 
 - (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -1099,6 +1146,7 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
     _maxCount = maxCount;
     _lastComputeSeq = 0ull;
     _lastSdmaSeq = 0ull;
+    _residencySets = [NSMutableSet set];
     _execQueue = dispatch_queue_create("org.garnet.metal.native.queue", DISPATCH_QUEUE_SERIAL);
     return self;
 }
@@ -1143,6 +1191,30 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
     _lastSdmaSeq = seq;
 }
 
+- (void)addResidencySet:(id)residencySet {
+    __unsafe_unretained id value = residencySet;
+    gmChangeResidencySets(_residencySets, self.device, &value, 1, true);
+}
+
+- (void)addResidencySets:(const id __unsafe_unretained *)residencySets count:(NSUInteger)count {
+    gmChangeResidencySets(_residencySets, self.device, residencySets, count, true);
+}
+
+- (void)removeResidencySet:(id)residencySet {
+    __unsafe_unretained id value = residencySet;
+    gmChangeResidencySets(_residencySets, self.device, &value, 1, false);
+}
+
+- (void)removeResidencySets:(const id __unsafe_unretained *)residencySets count:(NSUInteger)count {
+    gmChangeResidencySets(_residencySets, self.device, residencySets, count, false);
+}
+
+- (NSArray<GarnetNativeResidencySet *> *)gmResidencySetsSnapshot {
+    @synchronized (_residencySets) {
+        return _residencySets.allObjects;
+    }
+}
+
 @end
 
 /* -------------------------------------------------------------------------
@@ -1169,6 +1241,7 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
     std::vector<id> _inFlightRetainedObjects;
     std::vector<void (^)(id)> _completedHandlers;
     uint32_t _wmmaDispatchCount;
+    NSMutableSet<GarnetNativeResidencySet *> *_residencySets;
 }
 
 - (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -1860,6 +1933,10 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
                 poisonAllRemaining(batchIdx, he);
                 return he;
             }
+            if (NSError *ke = flushKernelWaitsForNonTimelineEngine()) {
+                poisonAllRemaining(batchIdx, ke);
+                return ke;
+            }
             /* Preserve same-queue SDMA -> Compute ordering without blocking unrelated queues. */
             if (queue) {
                 const uint64_t prevSdma = [queue gmLastSdmaSeq];
@@ -2266,6 +2343,40 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
         return;
     }
 
+    /* Retain committed residency-set snapshots until GPU retirement; fail on aliasable entries. */
+    {
+        NSMutableArray<GarnetNativeResidencySet *> *allSets = [NSMutableArray array];
+        NSArray<GarnetNativeResidencySet *> *qSets = [queue gmResidencySetsSnapshot];
+        if (qSets.count) [allSets addObjectsFromArray:qSets];
+        if (_residencySets) {
+            @synchronized (_residencySets) {
+                if (_residencySets.count) [allSets addObjectsFromArray:_residencySets.allObjects];
+            }
+        }
+        std::vector<id> extraRetain;
+        for (GarnetNativeResidencySet *rs in allSets) {
+            NSArray *snap = [rs gmSnapshot];
+            if (!snap) {
+                [self gmFinishWithError:gm::native::mtl::make_native_objc_error(
+                    5, @"residency set contains aliasable allocation at commit")];
+                return;
+            }
+            for (id obj in snap) {
+                extraRetain.push_back(obj);
+                if ([obj isKindOfClass:GarnetNativeHeap.class]) {
+                    for (id child in [(GarnetNativeHeap *)obj gmLiveChildren]) {
+                        extraRetain.push_back(child);
+                    }
+                }
+            }
+        }
+        if (!extraRetain.empty()) {
+            std::lock_guard<std::mutex> lock(_stateMutex);
+            _inFlightRetainedObjects.insert(_inFlightRetainedObjects.end(),
+                                             extraRetain.begin(), extraRetain.end());
+        }
+    }
+
     /* Bind any staged setBytes: ring slices to a monotonic retirement generation before submit. */
     if (_core) {
         std::vector<uint64_t> sliceTickets;
@@ -2353,6 +2464,21 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
     if (alreadyDone) {
         copyBlock(self);
     }
+}
+
+- (void)useResidencySet:(id)residencySet {
+    __unsafe_unretained id value = residencySet;
+    [self useResidencySets:&value count:1];
+}
+
+- (void)useResidencySets:(const id __unsafe_unretained *)residencySets count:(NSUInteger)count {
+    NSMutableSet<GarnetNativeResidencySet *> *sets = nil;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        if (!_residencySets) _residencySets = [NSMutableSet set];
+        sets = _residencySets;
+    }
+    gmChangeResidencySets(sets, self.device, residencySets, count, true);
 }
 
 @end
@@ -2629,7 +2755,7 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
         if (!tex || tex.textureType != MTLTextureType2D || tex.sampleCount != 1 || tex.framebufferOnly ||
             tex.iosurface || [tex isAliasable] || [tex.parentTexture isAliasable] ||
             (tex.usage && (tex.usage & required) != required) ||
-            [tex gmValidatedDesc].is_depth || [tex gmValidatedDesc].is_stencil)
+            ((access & 2) && ([tex gmValidatedDesc].is_depth || [tex gmValidatedDesc].is_stencil)))
             return make_native_objc_error(5, [NSString stringWithFormat:@"missing or incompatible texture %zu", i]);
         uint32_t desc[8];
         if (![tex gmBuildSqImgRsrc:desc error:&error] ||
