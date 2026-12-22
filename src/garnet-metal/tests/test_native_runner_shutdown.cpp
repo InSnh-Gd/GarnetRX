@@ -67,6 +67,8 @@ struct FaultState {
     uint64_t gpu_completed_seq = 0ull;
     uint64_t last_submitted_seq = 0ull;
     int parsed_scratch_submits = 0;
+    std::vector<uint64_t> parsed_timestamp_vas;
+    bool parsed_timestamp_all_valid = true;
     int uaf_violations = 0;
 
     void reset_scenario() {
@@ -86,6 +88,8 @@ struct FaultState {
         gpu_completed_seq = 0ull;
         last_submitted_seq = 0ull;
         parsed_scratch_submits = 0;
+        parsed_timestamp_vas.clear();
+        parsed_timestamp_all_valid = true;
         uaf_violations = 0;
     }
 
@@ -291,6 +295,14 @@ void ac_build_attr_ring_descriptor(enum amd_gfx_level, bool, uint64_t va, uint32
     desc[3] = 0u;
 }
 
+void ac_build_raw_buffer_descriptor(enum amd_gfx_level, bool, uint64_t va, uint64_t size,
+                                    uint32_t desc[4]) {
+    desc[0] = static_cast<uint32_t>(va & 0xFFFFFFFFull);
+    desc[1] = static_cast<uint32_t>(va >> 32);
+    desc[2] = static_cast<uint32_t>(size & 0xFFFFFFFFull);
+    desc[3] = 0u;
+}
+
 int ac_drm_cs_ctx_create2(struct ac_drm_device *dev, uint32_t, uint32_t *ctx_id) {
     if (!dev || g_fault.fail_ctx_create_rc != 0)
         return g_fault.fail_ctx_create_rc ? g_fault.fail_ctx_create_rc : -22;
@@ -473,6 +485,28 @@ int ac_drm_darwin_submit_pm4_timeline(struct ac_drm_device *, const struct acd_c
                         got_tmpring = true;
                     }
                 }
+            } else if (op == GM_NATIVE_PM4_OP_RELEASE_MEM && cnt == 7u) {
+                const uint32_t dw1 = words[pos + 1u];
+                const uint32_t dw2 = words[pos + 2u];
+                const uint32_t va_lo = words[pos + 3u];
+                const uint32_t va_hi = words[pos + 4u];
+                const bool ok_hdr = (hdr & GM_NATIVE_PM4_SHADER_TYPE_COMPUTE) != 0u;
+                const bool ok_dw1 =
+                    (dw1 & 0x3Fu) == GM_NATIVE_PM4_EVENT_BOTTOM_OF_PIPE_TS &&
+                    ((dw1 >> 8u) & 0xFu) == GM_NATIVE_PM4_EVENT_INDEX_TS_FENCE &&
+                    (dw1 & GM_NATIVE_RM_GL2_WB) != 0u &&
+                    (dw1 & GM_NATIVE_RM_SEQ_FORWARD) != 0u &&
+                    (dw1 & GM_NATIVE_RM_CACHE_POLICY_BYPASS) == GM_NATIVE_RM_CACHE_POLICY_BYPASS;
+                const bool ok_dw2 =
+                    ((dw2 >> 29u) & 0x7u) == GM_NATIVE_RM_DATA_SEL_TIMESTAMP &&
+                    ((dw2 >> 24u) & 0x3u) == GM_NATIVE_RM_INT_SEL_SEND_DATA_AFTER_WR_CONFIRM;
+                if (ok_hdr && ok_dw1 && ok_dw2) {
+                    const uint64_t va =
+                        static_cast<uint64_t>(va_lo) | (static_cast<uint64_t>(va_hi) << 32u);
+                    g_fault.parsed_timestamp_vas.push_back(va);
+                } else {
+                    g_fault.parsed_timestamp_all_valid = false;
+                }
             }
             pos += 1u + cnt;
         }
@@ -546,6 +580,12 @@ gm_aco_compiled_shader gm_meta_compile_buffer_copy(enum radeon_family,
 }
 nir_shader *gm_nir_build_meta_buffer_copy(const nir_shader_compiler_options *) {
     return nullptr;
+}
+gm_aco_compiled_shader gm_meta_compile_icb_expand_compute(enum radeon_family,
+                                                          const gm_meta_compile_options &) {
+    gm_aco_compiled_shader s;
+    s.error = "stub";
+    return s;
 }
 
 namespace gm::air {
@@ -930,6 +970,112 @@ int main() {
             g.shutdown();
         }
         check(g_fault.all_balanced(), "Gfx: balanced after full init + triple shutdown");
+    }
+
+    /* Timestamp runner seam: fail-closed caps/sample + valid RELEASE_MEM(TIMESTAMP) IB emit. */
+    {
+        g_fault.reset_scenario();
+        g_fault.submit_ok = true;
+        NativeComputeRunner r;
+        uint32_t vbits = 99u;
+        double pns = 99.0;
+        uint64_t ticks = 999ull;
+        check(!r.query_timestamp_caps(vbits, pns) && vbits == 0u && pns == 0.0,
+              "Timestamp: uninitialized query_timestamp_caps fails closed");
+        check(!r.sample_gpu_timestamp(ticks, err) && ticks == 0ull,
+              "Timestamp: uninitialized sample_gpu_timestamp fails closed");
+        check(r.init(err) && r.is_initialized(), "Timestamp: runner init succeeds");
+        check(!r.query_timestamp_caps(vbits, pns) && vbits == 0u && pns == 0.0,
+              "Timestamp: missing kext cap fails closed");
+        check(!r.sample_gpu_timestamp(ticks, err) && ticks == 0ull,
+              "Timestamp: missing kext cap sample fails closed to 0");
+
+        uint64_t seq = 0ull;
+        const uint64_t bad_align = 0x0000000100001004ull;
+        const uint64_t good_va = 0x0000000100001000ull;
+        check(!r.submit_timestamp_write_async(0ull, false, 1000000ull, seq).ok && seq == 0ull,
+              "Timestamp: null VA rejected");
+        check(!r.submit_timestamp_write_async(bad_align, false, 1000000ull, seq).ok && seq == 0ull,
+              "Timestamp: unaligned VA rejected");
+        check(!r.submit_timestamp_write_async(0x00FF000100001000ull, false, 1000000ull, seq).ok,
+              "Timestamp: non-canonical VA rejected");
+
+        const auto ts_res = r.submit_timestamp_write_async(good_va, false, 1000000ull, seq);
+        check(ts_res.ok && seq != 0ull, "Timestamp: standalone submit succeeds");
+        check(g_fault.parsed_timestamp_all_valid &&
+                  g_fault.parsed_timestamp_vas.size() == 1u &&
+                  g_fault.parsed_timestamp_vas[0] == good_va,
+              "Timestamp: standalone IB emits valid RELEASE_MEM(TIMESTAMP, DATA_SEL=3, INT_SEL=3)");
+
+        /* Fused start + end timestamps bracketing a compute dispatch in one IB. */
+        g_fault.parsed_timestamp_vas.clear();
+        g_fault.parsed_timestamp_all_valid = true;
+        NativeCompiledKernel k;
+        k.name = "ts_probe";
+        k.code_va = 0x0000000100200000ull;
+        k.code_size = 64u;
+        k.wave_size = 32u;
+        k.num_vgprs = 8u;
+        k.num_sgprs = 8u;
+        k.rsrc1 = 0x00000041u;
+        k.rsrc2 = 0x00000000u;
+        k.num_user_sgprs = 4u;
+        NativeDispatchSpec ds;
+        ds.kernel = &k;
+        ds.threads[0] = 64u;
+        ds.groups[0] = 1u;
+        NativeSubmitOptions opts;
+        opts.force_async_submit = true;
+        opts.timestamp_writes = {
+            {0u, good_va, false},
+            {1u, good_va + 8ull, true},
+        };
+        uint64_t dseq = 0ull;
+        const auto d_res = r.run_dispatches_async({ds}, opts, dseq);
+        check(d_res.ok && dseq != 0ull, "Timestamp: fused dispatch submit succeeds");
+        check(g_fault.parsed_timestamp_all_valid &&
+                  g_fault.parsed_timestamp_vas.size() == 2u &&
+                  g_fault.parsed_timestamp_vas[0] == good_va &&
+                  g_fault.parsed_timestamp_vas[1] == good_va + 8ull,
+              "Timestamp: fused compute IB emits both start and end RELEASE_MEM(TIMESTAMP)");
+        g_fault.gpu_completed_seq = dseq;
+        r.shutdown();
+        check(g_fault.all_balanced(), "Timestamp: balanced after shutdown");
+    }
+
+    /* Ordered vs unordered compute dispatch initiator packets. */
+    {
+        uint32_t words[256] = {};
+        gm_native_compute_ib_t ib = {};
+        gm_native_ib_init(&ib, words, 256u);
+        gm_native_compute_encoder_t enc = {};
+        gm_native_encoder_init(&enc, &ib, nullptr);
+        gm_native_compute_dispatch_t d = {};
+        d.code_va = 0x0000000100200000ull;
+        d.rsrc1 = 0x00000041u;
+        d.wave_size = 64u;
+        d.threads[0] = 64u; d.threads[1] = 1u; d.threads[2] = 1u;
+        d.groups[0] = 8u; d.groups[1] = 1u; d.groups[2] = 1u;
+        d.num_user_sgprs = 4u;
+        d.ordered = false;
+        check(gm_native_encoder_emit_dispatch(&enc, &d, nullptr),
+              "Ordered: unordered direct dispatch emitted");
+        const uint32_t unord_init = words[ib.len_dw - 1u];
+        check(unord_init == GM_NATIVE_DISP_INITIATOR_W64 &&
+                  (unord_init & GM_NATIVE_DISP_ORDER_MODE) != 0u,
+              "Ordered: default unordered W64 preserves ORDER_MODE");
+        d.ordered = true;
+        check(gm_native_encoder_emit_dispatch(&enc, &d, nullptr),
+              "Ordered: ordered direct dispatch emitted");
+        const uint32_t ord_init = words[ib.len_dw - 1u];
+        check(ord_init == (GM_NATIVE_DISP_INITIATOR_W64 & ~GM_NATIVE_DISP_ORDER_MODE) &&
+                  (ord_init & GM_NATIVE_DISP_ORDER_MODE) == 0u,
+              "Ordered: ordered W64 clears ORDER_MODE");
+        check(gm_native_encoder_emit_dispatch_indirect(&enc, &d, 0x0000000100300000ull, 0ull, 0ull, nullptr),
+              "Ordered: ordered indirect dispatch emitted");
+        const uint32_t ord_ind_init = words[ib.len_dw - 1u];
+        check((ord_ind_init & GM_NATIVE_DISP_ORDER_MODE) == 0u,
+              "Ordered: ordered indirect dispatch clears ORDER_MODE");
     }
 
     std::printf("\n=== Native Runner Shutdown Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);

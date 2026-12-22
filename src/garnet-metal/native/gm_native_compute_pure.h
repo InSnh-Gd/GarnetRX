@@ -159,7 +159,9 @@ static inline uint32_t gm_native_gfx12_sh_reg_off(uint32_t byte_addr) {
 #define GM_NATIVE_STAGE_TABLE_DYN_TG_OFF_BASE              256u
 #define GM_NATIVE_STAGE_TABLE_IMAGEBLOCK_BASE              384u
 #define GM_NATIVE_STAGE_TABLE_GRID_SIZE_BASE               400u
-#define GM_NATIVE_STAGE_TABLE_TOTAL_BYTES                  416u
+#define GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE          416u
+#define GM_NATIVE_STAGE_TABLE_LOCAL_SIZE_BASE              432u
+#define GM_NATIVE_STAGE_TABLE_TOTAL_BYTES                  448u
 
 /* ---- Compile-time register offset & encoding invariants ---- */
 #ifdef __cplusplus
@@ -238,7 +240,14 @@ typedef struct gm_native_compute_dispatch {
     uint32_t user_data[GM_NATIVE_COMPUTE_MAX_USER_SGPRS];
     uint32_t num_user_sgprs;
     bool     partial_tg_requested; /* Must be false; hardware PARTIAL_TG_EN is rejected. */
+    bool     ordered;              /* Clear ORDER_MODE for cross-WG spin passes (e.g. BVH8 Encode*). */
 } gm_native_compute_dispatch_t;
+
+static inline uint32_t gm_native_compute_initiator(uint32_t wave_size, bool ordered) {
+    const uint32_t init =
+        (wave_size == 32u) ? GM_NATIVE_DISP_INITIATOR_W32 : GM_NATIVE_DISP_INITIATOR_W64;
+    return ordered ? (init & ~GM_NATIVE_DISP_ORDER_MODE) : init;
+}
 
 typedef enum gm_native_barrier_kind {
     GM_NATIVE_BARRIER_L0_COHERENT  = 0, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM (0x00180 GLV_INV|GLK_INV) */
@@ -656,9 +665,56 @@ static inline bool gm_native_derive_shader_rsrc(const gm_native_gpu_profile_t *p
 }
 
 /*
- * Populate a 416-byte Stage Binding Table for gm_air_to_nir compute shaders.
+ * Populate a 448-byte Stage Binding Table for gm_air_to_nir compute shaders.
  * Unbound slots are ALWAYS filled with zero_page_gpu_va (never 0x0 BDA).
  */
+#define GM_NATIVE_GFX12_MAX_LDS_BLOCKS (GM_NATIVE_GFX12_MAX_LDS_BYTES / 512u)
+
+static inline bool gm_native_lds_budget_fits(uint64_t static_bytes, uint64_t dynamic_bytes) {
+    if (static_bytes > GM_NATIVE_GFX12_MAX_LDS_BYTES ||
+        dynamic_bytes > GM_NATIVE_GFX12_MAX_LDS_BYTES)
+        return false;
+    const uint64_t sb = (static_bytes + 511ull) / 512ull;
+    const uint64_t db = (dynamic_bytes + 511ull) / 512ull;
+    return sb <= GM_NATIVE_GFX12_MAX_LDS_BLOCKS &&
+           db <= GM_NATIVE_GFX12_MAX_LDS_BLOCKS &&
+           sb + db <= GM_NATIVE_GFX12_MAX_LDS_BLOCKS;
+}
+
+/**
+ * Validate one per-index Metal compute threadgroup-memory length update against
+ * the 64 KiB / 128-block GFX12 LDS ceiling including static kernel LDS blocks
+ * (16-byte aligned, aggregate checked without clamping). Returns the resulting
+ * dynamic aggregate byte count in out_total.
+ */
+static inline bool gm_native_validate_tgmem_set_static(const uint32_t lens[12],
+                                                       uint64_t index,
+                                                       uint64_t length,
+                                                       uint64_t static_lds_bytes,
+                                                       uint32_t *out_total) {
+    if (!lens || !out_total || index >= 12ull ||
+        length > GM_NATIVE_GFX12_MAX_LDS_BYTES || (length & 15ull) != 0ull)
+        return false;
+    uint64_t sum = 0ull;
+    for (uint32_t i = 0u; i < 12u; ++i) {
+        sum += (static_cast<uint64_t>(i) == index)
+                   ? length
+                   : static_cast<uint64_t>(lens[i]);
+    }
+    if (sum > GM_NATIVE_GFX12_MAX_LDS_BYTES ||
+        !gm_native_lds_budget_fits(static_lds_bytes, sum))
+        return false;
+    *out_total = static_cast<uint32_t>(sum);
+    return true;
+}
+
+static inline bool gm_native_validate_tgmem_set(const uint32_t lens[12],
+                                                uint64_t index,
+                                                uint64_t length,
+                                                uint32_t *out_total) {
+    return gm_native_validate_tgmem_set_static(lens, index, length, 0ull, out_total);
+}
+
 static inline bool gm_native_build_stage_table(uint8_t out_table[GM_NATIVE_STAGE_TABLE_TOTAL_BYTES],
                                                const uint64_t *buffer_vas,
                                                uint32_t num_buffers,
@@ -1031,8 +1087,7 @@ static inline bool gm_native_ib_emit_dispatch(gm_native_compute_ib_t *ib,
                                  d->user_data, d->num_user_sgprs);
     }
 
-    const uint32_t initiator =
-        (d->wave_size == 32u) ? GM_NATIVE_DISP_INITIATOR_W32 : GM_NATIVE_DISP_INITIATOR_W64;
+    const uint32_t initiator = gm_native_compute_initiator(d->wave_size, d->ordered);
     gm_native_ib_put(ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_DISPATCH_DIRECT, 3u));
     gm_native_ib_put(ib, d->groups[0]);
     gm_native_ib_put(ib, d->groups[1]);
@@ -1074,6 +1129,54 @@ static inline bool gm_native_ib_emit_barrier(gm_native_compute_ib_t *ib,
         ib->indirect_barriers_emitted++;
     else
         ib->l0_barriers_emitted++;
+    return true;
+}
+
+/* ---- GFX12 RELEASE_MEM(TIMESTAMP) encodings (compute ring / MEC) ---- */
+#define GM_NATIVE_PM4_EVENT_BOTTOM_OF_PIPE_TS              0x28u
+#define GM_NATIVE_PM4_EVENT_INDEX_TS_FENCE                 5u
+#define GM_NATIVE_RM_GL2_INV                               (1u << 20)
+#define GM_NATIVE_RM_GL2_WB                                (1u << 21)
+#define GM_NATIVE_RM_SEQ_FORWARD                           (1u << 22)
+#define GM_NATIVE_RM_CACHE_POLICY_BYPASS                   (3u << 25)
+#define GM_NATIVE_RM_DATA_SEL_TIMESTAMP                    3u
+#define GM_NATIVE_RM_INT_SEL_NONE                          0u
+#define GM_NATIVE_RM_INT_SEL_SEND_INT                      2u
+#define GM_NATIVE_RM_INT_SEL_SEND_DATA_AFTER_WR_CONFIRM    3u
+
+/* Emit 8-dword GFX12 compute-ring RELEASE_MEM writing the 64-bit hardware GPU
+ * timestamp (100 MHz SMUIO Golden TSC domain) with WR_CONFIRM after prior waves
+ * reach bottom of pipe. Rejects null, misaligned, non-canonical 48-bit VAs, and
+ * insufficient IB space without writing partial dwords. */
+static inline bool gm_native_ib_emit_release_mem_timestamp(gm_native_compute_ib_t *ib,
+                                                           uint64_t dst_gpu_va,
+                                                           bool inv_l2) {
+    if (!ib || dst_gpu_va == 0ull || (dst_gpu_va & 7ull) != 0ull ||
+        !gm_native_va_is_canonical_48(dst_gpu_va)) {
+        return false;
+    }
+    if (!gm_native_ib_reserve(ib, 8u))
+        return false;
+
+    const uint32_t dw1 =
+        (GM_NATIVE_PM4_EVENT_BOTTOM_OF_PIPE_TS & 0x3Fu) |
+        (GM_NATIVE_PM4_EVENT_INDEX_TS_FENCE << 8) |
+        (inv_l2 ? GM_NATIVE_RM_GL2_INV : 0u) |
+        GM_NATIVE_RM_GL2_WB |
+        GM_NATIVE_RM_SEQ_FORWARD |
+        GM_NATIVE_RM_CACHE_POLICY_BYPASS;
+    const uint32_t dw2 =
+        (GM_NATIVE_RM_DATA_SEL_TIMESTAMP << 29) |
+        (GM_NATIVE_RM_INT_SEL_SEND_DATA_AFTER_WR_CONFIRM << 24);
+
+    gm_native_ib_put(ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_RELEASE_MEM, 6u));
+    gm_native_ib_put(ib, dw1);
+    gm_native_ib_put(ib, dw2);
+    gm_native_ib_put(ib, (uint32_t)(dst_gpu_va & 0xFFFFFFF8ull));
+    gm_native_ib_put(ib, (uint32_t)(dst_gpu_va >> 32));
+    gm_native_ib_put(ib, 0u);
+    gm_native_ib_put(ib, 0u);
+    gm_native_ib_put(ib, 0u);
     return true;
 }
 
@@ -1268,8 +1371,7 @@ static inline bool gm_native_encoder_emit_dispatch(gm_native_compute_encoder_t *
     if (!gm_native_encoder_flush_state_and_reserve(enc, d, 5u))
         return false;
 
-    const uint32_t initiator =
-        (d->wave_size == 32u) ? GM_NATIVE_DISP_INITIATOR_W32 : GM_NATIVE_DISP_INITIATOR_W64;
+    const uint32_t initiator = gm_native_compute_initiator(d->wave_size, d->ordered);
     gm_native_ib_put(enc->ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_DISPATCH_DIRECT, 3u));
     gm_native_ib_put(enc->ib, d->groups[0]);
     gm_native_ib_put(enc->ib, d->groups[1]);
@@ -1329,8 +1431,7 @@ static inline bool gm_native_encoder_emit_dispatch_indirect(gm_native_compute_en
     if (!gm_native_encoder_flush_state_and_reserve(enc, d, 4u))
         return false;
 
-    const uint32_t initiator =
-        (d->wave_size == 32u) ? GM_NATIVE_DISP_INITIATOR_W32 : GM_NATIVE_DISP_INITIATOR_W64;
+    const uint32_t initiator = gm_native_compute_initiator(d->wave_size, d->ordered);
     gm_native_ib_put(enc->ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_DISPATCH_INDIRECT, 2u));
     gm_native_ib_put(enc->ib, (uint32_t)(indirect_args_va & 0xFFFFFFFFull));
     gm_native_ib_put(enc->ib, (uint32_t)(indirect_args_va >> 32));

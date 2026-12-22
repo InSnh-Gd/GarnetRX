@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -61,6 +62,7 @@ struct radeon_info {
     bool all_vram_visible;
     uint64_t all_vram_visible_size_kb;
     uint32_t gb_addr_config;
+    uint32_t clock_crystal_freq;
 };
 
 struct nir_shader_compiler_options {
@@ -205,6 +207,11 @@ void ac_build_attr_ring_descriptor(enum amd_gfx_level gfx_level,
                                    uint32_t size,
                                    uint32_t offset,
                                    uint32_t desc[4]);
+void ac_build_raw_buffer_descriptor(enum amd_gfx_level gfx_level,
+                                    bool has_desc_resource_level,
+                                    uint64_t va,
+                                    uint64_t size,
+                                    uint32_t desc[4]);
 
 int ac_drm_cs_ctx_create2(struct ac_drm_device *dev, uint32_t priority, uint32_t *ctx_id);
 int ac_drm_cs_ctx_free(struct ac_drm_device *dev, uint32_t ctx_id);
@@ -219,6 +226,8 @@ enum { ACD_KEXT_RING_COMPUTE, ACD_KEXT_RING_SDMA, ACD_KEXT_RING_GFX };
 struct acd_kext;
 inline bool acd_kext_has_seqno_ro_page(struct acd_kext *) { return false; }
 inline uint64_t acd_kext_peek_retired(struct acd_kext *, int) { return 0; }
+inline bool acd_kext_has_timestamp(struct acd_kext *) { return false; }
+inline int acd_kext_query_timestamp(struct acd_kext *, uint64_t *) { return -1; }
 int ac_drm_va_range_alloc(struct ac_drm_device *dev, enum amdgpu_gpu_va_range va_range_type,
                           uint64_t size, uint64_t va_base_alignment, uint64_t va_base_required,
                           uint64_t *va_base_allocated, amdgpu_va_handle *va_range_handle,
@@ -254,6 +263,7 @@ struct gm_aco_compute_compile_options {
     bool gfx12_cs_divergent_wave32 = false;
     bool gfx12_cs_private_stack_opt = true;
     bool partial_threadgroups = false;
+    bool dynamic_workgroup_size = false;
     bool enable_inline_buffer_sgprs = true;
     bool record_asm = true;
     bool record_ir = false;
@@ -288,6 +298,8 @@ struct gm_meta_compile_options {
 };
 gm_aco_compiled_shader gm_meta_compile_buffer_copy(enum radeon_family family,
                                                    const gm_meta_compile_options &opts);
+gm_aco_compiled_shader gm_meta_compile_icb_expand_compute(enum radeon_family family,
+                                                          const gm_meta_compile_options &opts);
 nir_shader *gm_nir_build_meta_buffer_copy(const nir_shader_compiler_options *nir_opts);
 
 namespace gm::air {
@@ -306,11 +318,18 @@ struct GmAirFuncConstBinding {
     uint32_t size = 0u;
     uint8_t data[32] = {};
 };
+struct GmAirLinkedFunctionTarget {
+    std::shared_ptr<AirModule> module;
+    std::string entry_name;
+};
 struct GmAirLoweringOptions {
     bool tier2_argbuf = false;
     bool partial_threadgroups = false;
+    bool dynamic_workgroup_size = false;
+    bool rt_vft_use_remap_table = false;
     uint32_t local_size_override[3] = {0, 0, 0};
     std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
+    std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> visible_function_tables;
 };
 struct GmAirMeta { bool requires_simdgroup_32 = false; };
 struct GmAirNirOutput {

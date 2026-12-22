@@ -7,6 +7,7 @@
  * all 6 RDNA 4 SKUs (tools/emu/rdna4/).
  */
 #include "native/gm_native_icb.h"
+#include "native/gm_native_compute_bindings.h"
 #include "rdna4_emu_types.h"
 
 #include <cstdint>
@@ -639,6 +640,14 @@ void test_ib_chain_splitting() {
            "validate compute chain PM4");
     EXPECT(cstats.chunks_validated == 6u && cstats.chain_pkts == 5u && cstats.dispatch_pkts == kCompCmds,
            "compute chain validator stats");
+    /* GFX-class INDIRECT_BUFFER (bit1=0) is the correct compute IB chain tail. */
+    const uint32_t gfx_ib_hdr = gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_INDIRECT_BUFFER, 2u);
+    EXPECT(gfx_ib_hdr == 0xC0023F00u, "gfx-class INDIRECT_BUFFER header");
+    for (size_t c = 0u; c + 1u < cres.chunks.size(); ++c) {
+        const auto &cdw = cres.chunks[c].dwords;
+        EXPECT(cdw.size() >= 4u && cdw[cdw.size() - 4u] == gfx_ib_hdr,
+               "compute chain tail uses gfx-class INDIRECT_BUFFER");
+    }
 
     /* Draw: 600 commands / 100 per IB => 6 chunks, 5 INDIRECT_BUFFER chain hops */
     const uint32_t kDrawCmds = 600u;
@@ -678,6 +687,84 @@ void test_ib_chain_splitting() {
     std::printf("[PASS] test_ib_chain_splitting\n");
 }
 
+/* 6b. Ref expander COMPUTE_PGM_RSRC2 LDS_SIZE parity with GPU expander (tgmem blocks). */
+void test_compute_ref_expander_lds_size_parity() {
+    using namespace gm::native;
+
+    gm_native_gpu_profile_t prof = profile_from_emu_sku(RDNA4_SKU_NAVI44_FULL_BAR);
+    struct Case {
+        uint32_t in_rsrc2;
+        uint32_t tg_bytes;
+        uint32_t expect_rsrc2;
+        uint32_t max_lds;
+    };
+    const Case cases[] = {
+        {0x0000008Cu, 0u, 0x0000008Cu, 32768u},
+        {0x0000008Cu, 128u, (1u << 15) | 0x0000008Cu, 32768u},
+        {(3u << 15) | 0x0000008Cu, 1024u, (5u << 15) | 0x0000008Cu, 32768u},
+        {(1u << 15) | 0x0000008Cu, 65024u, (128u << 15) | 0x0000008Cu, 65024u},
+    };
+    for (const auto &c : cases) {
+        std::vector<NativeIcbComputePsoMirror> psos(1u);
+        psos[0] = make_valid_compute_pso(0x0000000180000000ull, 64u, 0u, 4u);
+        psos[0].rsrc2 = c.in_rsrc2;
+        psos[0].max_lds_bytes = c.max_lds;
+        auto req = make_base_compute_req(1u, 1u, 1u);
+        NativeIcbExpandDispatchPlan plan{};
+        EXPECT(native_icb_plan_compute_expand(prof, req, plan) == NativeIcbStatus::Ok,
+               "plan LDS parity");
+        std::vector<NativeIcbComputeSlot> slots(1u);
+        slots[0].kind = static_cast<uint32_t>(NativeIcbComputeKind::ConcurrentDispatch);
+        slots[0].flags = NATIVE_ICB_SLOT_FLAG_PIPELINE_SET;
+        slots[0].pso_id = 0u;
+        slots[0].grid_size[0] = 2u; slots[0].grid_size[1] = 1u; slots[0].grid_size[2] = 1u;
+        slots[0].threadgroup_size[0] = 32u; slots[0].threadgroup_size[1] = 1u;
+        slots[0].threadgroup_size[2] = 1u;
+        slots[0].total_tg_mem_bytes = c.tg_bytes;
+        NativeIcbExpandResult res{};
+        EXPECT(native_icb_expand_compute_ref(prof, plan.params, slots.data(), slots.size(),
+                                             psos.data(), psos.size(), nullptr, nullptr, 0u, res) ==
+                   NativeIcbStatus::Ok,
+               "expand LDS parity");
+        EXPECT(native_icb_validate_pm4_chain(res.chunks, false, plan.params.out_ib_budget_bytes,
+                                             psos.data(), psos.size(), nullptr, 0u, nullptr) ==
+                   NativeIcbStatus::Ok,
+               "validate LDS parity PM4");
+        const uint32_t rsrc1_hdr = gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_SET_SH_REG, 2u);
+        const uint32_t rsrc1_off = gm_native_gfx12_sh_reg_off(GM_NATIVE_R_00B848_COMPUTE_PGM_RSRC1);
+        bool found = false;
+        for (const auto &chunk : res.chunks) {
+            const auto &dw = chunk.dwords;
+            for (size_t i = 0u; i + 3u < dw.size(); ++i) {
+                if (dw[i] == rsrc1_hdr && dw[i + 1u] == rsrc1_off) {
+                    EXPECT(dw[i + 2u] == psos[0].rsrc1, "rsrc1 preserved");
+                    EXPECT(dw[i + 3u] == c.expect_rsrc2, "rsrc2 LDS_SIZE patched from tgmem");
+                    found = true;
+                    break;
+                }
+            }
+            if (found)
+                break;
+        }
+        EXPECT(found, "found COMPUTE_PGM_RSRC1/2 packet");
+    }
+    /* Static LDS blocks >128 and static+dynamic budget overflow fail closed. */
+    auto bad_pso = make_valid_compute_pso(0x0000000180000000ull, 64u, 0u, 4u);
+    bad_pso.rsrc2 = (511u << 15) | 0x0000008Cu;
+    EXPECT(native_icb_validate_compute_pso_mirror(prof, bad_pso) ==
+               NativeIcbStatus::InvalidPsoMirror,
+           "511-block static LDS mirror rejected");
+    bad_pso = make_valid_compute_pso(0x0000000180000000ull, 64u, 0u, 4u);
+    bad_pso.rsrc2 = (1u << 15) | 0x0000008Cu;
+    bad_pso.max_lds_bytes = 65536u;
+    EXPECT(native_icb_validate_compute_pso_mirror(prof, bad_pso) ==
+               NativeIcbStatus::InvalidPsoMirror,
+           "static+max dynamic LDS mirror over 64KiB rejected");
+
+    ++g_pass;
+    std::printf("[PASS] test_compute_ref_expander_lds_size_parity\n");
+}
+
 /* 6. All 6 RDNA 4 SKUs from tools/emu/rdna4/ + harvested CU geometries + GMNIRB1 bundle check. */
 void test_all_six_rdna4_skus_and_gmnirb1_entries() {
     using namespace gm::native;
@@ -685,7 +772,7 @@ void test_all_six_rdna4_skus_and_gmnirb1_entries() {
     EXPECT(RDNA4_SKU_COUNT == 6, "emulator exposes 6 RDNA 4 SKUs");
 
     /* Build a Class A GMNIRB1 bundle containing icb_expand_compute + icb_expand_draw */
-    constexpr uint64_t kAbi = 0xDE6024E0690B3CF2ull;
+    const uint64_t kAbi = gmnirb1_compute_wire_abi_hash("mesa-gfx12-icb");
     Gmnirb1Builder builder(kAbi, "mesa-gfx12-icb");
     Gmnirb1EntryInput ce{};
     ce.name = kNativeIcbBundleEntryCompute;
@@ -789,6 +876,47 @@ void test_all_six_rdna4_skus_and_gmnirb1_entries() {
 
     ++g_pass;
     std::printf("[PASS] test_all_six_rdna4_skus_and_gmnirb1_entries\n");
+}
+
+/* 6c. Host tgmem aggregate validation fails closed (no silent min clamp). */
+void test_tgmem_set_validation() {
+    using namespace gm::native;
+    uint32_t lens[12] = {};
+    uint32_t total = 0u;
+    EXPECT(gm_native_validate_tgmem_set(lens, 0u, 128u, &total) && total == 128u,
+           "single tgmem slot accepted");
+    lens[0] = 128u;
+    EXPECT(gm_native_validate_tgmem_set(lens, 1u, 256u, &total) && total == 384u,
+           "aggregate sums multiple slots");
+    EXPECT(gm_native_validate_tgmem_set(lens, 0u, 32768u, &total) && total == 32768u,
+           "replace slot recomputes aggregate");
+    lens[0] = 32768u;
+    EXPECT(gm_native_validate_tgmem_set(lens, 1u, 32768u, &total) && total == 65536u,
+           "exact LDS ceiling accepted");
+    lens[0] = 65536u;
+    EXPECT(!gm_native_validate_tgmem_set(lens, 1u, 16u, &total),
+           "aggregate over 64KiB rejected");
+    EXPECT(!gm_native_validate_tgmem_set(lens, 12u, 16u, &total),
+           "index >= 12 rejected");
+    EXPECT(!gm_native_validate_tgmem_set(lens, 0u, 12u, &total),
+           "misaligned length rejected");
+    EXPECT(!gm_native_validate_tgmem_set(lens, 0u, 65552u, &total),
+           "oversize length rejected");
+    lens[0] = 128u;
+    EXPECT(gm_native_validate_tgmem_set(lens, 0u, 0u, &total) && total == 0u,
+           "zero clear accepted");
+    uint32_t zero[12] = {};
+    EXPECT(gm_native_lds_budget_fits(65536ull, 0ull), "128 static blocks accepted");
+    EXPECT(!gm_native_lds_budget_fits(65536ull, 16ull), "128+1 blocks rejected");
+    EXPECT(!gm_native_lds_budget_fits(513ull, 64513ull),
+           "block-rounded 129-block sum rejected despite <=64KiB bytes");
+    EXPECT(gm_native_validate_tgmem_set_static(zero, 0u, 64512u, 513ull, &total) &&
+               total == 64512u,
+           "block-rounded 128-block sum accepted");
+    EXPECT(!gm_native_validate_tgmem_set_static(zero, 0u, 64513u, 513ull, &total),
+           "static+dynamic 129-block sum rejected");
+    ++g_pass;
+    std::printf("[PASS] test_tgmem_set_validation\n");
 }
 
 /* 7. Deterministic 10,000-iteration adversarial random fuzz test (5,000 compute + 5,000 draw). */
@@ -1055,6 +1183,132 @@ void test_deterministic_10000_iteration_fuzz() {
         static_cast<unsigned long long>(total_chain_hops));
 }
 
+void test_descriptor_and_cpu_slot_validation() {
+    using namespace gm::native;
+    NativeIcbDescriptorInfo info{};
+    EXPECT(native_icb_validate_descriptor(
+               NATIVE_ICB_CMD_BIT_CONCURRENT_DISPATCH | NATIVE_ICB_CMD_BIT_CONCURRENT_DISPATCH_THREADS,
+               4u, 6ull, 0u, &info) == NativeIcbStatus::Ok,
+           "valid compute descriptor");
+    EXPECT(info.is_compute && !info.is_render &&
+               info.allowed_cmd_mask == NATIVE_ICB_CMD_MASK_COMPUTE &&
+               info.command_slot_bytes == sizeof(NativeIcbComputeSlot),
+           "compute descriptor info");
+    EXPECT(native_icb_validate_descriptor(NATIVE_ICB_CMD_BIT_DRAW, 0u, 2ull, 2u, &info) ==
+               NativeIcbStatus::Ok,
+           "valid render private descriptor");
+    EXPECT(info.is_render && !info.is_compute &&
+               info.command_slot_bytes == sizeof(NativeIcbDrawSlot),
+           "render descriptor info");
+    EXPECT(native_icb_validate_descriptor(
+               NATIVE_ICB_CMD_BIT_DRAW | NATIVE_ICB_CMD_BIT_CONCURRENT_DISPATCH, 0u, 4ull, 0u,
+               nullptr) == NativeIcbStatus::InvalidArg,
+           "mixed render+compute descriptor refused");
+    EXPECT(native_icb_validate_descriptor(NATIVE_ICB_CMD_BIT_CONCURRENT_DISPATCH, 32u, 4ull, 0u,
+                                          nullptr) == NativeIcbStatus::InvalidArg,
+           "maxKernelBufferBindCount=32 refused");
+    EXPECT(native_icb_validate_descriptor(NATIVE_ICB_CMD_BIT_CONCURRENT_DISPATCH, 4u, 0ull, 0u,
+                                          nullptr) == NativeIcbStatus::InvalidArg,
+           "zero maxCommandCount refused");
+    EXPECT(native_icb_validate_descriptor(NATIVE_ICB_CMD_BIT_CONCURRENT_DISPATCH, 4u, 4ull, 9u,
+                                          nullptr) == NativeIcbStatus::InvalidArg,
+           "invalid storage mode refused");
+
+    NativeIcbComputeSlot slot{};
+    uint32_t reason = 0u;
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 4u, 65536u, &reason) == NativeIcbStatus::Ok,
+           "empty compute slot valid");
+    slot.kind = static_cast<uint32_t>(NativeIcbComputeKind::ConcurrentDispatchThreads);
+    slot.flags = NATIVE_ICB_SLOT_FLAG_PIPELINE_SET | NATIVE_ICB_SLOT_FLAG_BARRIER;
+    slot.grid_size[0] = 45u; slot.grid_size[1] = 1u; slot.grid_size[2] = 1u;
+    slot.threadgroup_size[0] = 32u; slot.threadgroup_size[1] = 1u; slot.threadgroup_size[2] = 1u;
+    slot.kernel_bind_mask = 0x3u;
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 4u, 65536u, &reason) == NativeIcbStatus::Ok,
+           "valid CPU compute slot");
+    slot.total_tg_mem_bytes = 12u;
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 4u, 65536u, &reason) ==
+                   NativeIcbStatus::InvalidSlot && reason == 5u,
+           "unaligned threadgroup memory rejected");
+    slot.total_tg_mem_bytes = 128u;
+    slot.flags |= NATIVE_ICB_SLOT_FLAG_INVALID;
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 4u, 65536u, &reason) ==
+                   NativeIcbStatus::InvalidSlot && reason == 1u,
+           "invalid slot flag rejected");
+    slot.flags &= ~NATIVE_ICB_SLOT_FLAG_INVALID;
+    slot.kernel_bind_mask = (1u << 5u);
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 4u, 65536u, &reason) ==
+                   NativeIcbStatus::InvalidSlot && reason == 7u,
+           "binding beyond maxKernelBufferBindCount rejected");
+    slot.kernel_bind_mask = 0x3u;
+    slot.threadgroup_size[0] = 1025u;
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 4u, 65536u, &reason) ==
+                   NativeIcbStatus::InvalidSlot && reason == 4u,
+           "threadgroup product > 1024 rejected");
+    /* Wrapping regression: 32-bit tx*ty*tz would be 0, but 64-bit validation rejects. */
+    slot.threadgroup_size[0] = 65536u;
+    slot.threadgroup_size[1] = 65536u;
+    slot.threadgroup_size[2] = 1u;
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 4u, 65536u, &reason) ==
+                   NativeIcbStatus::InvalidSlot && reason == 4u,
+           "wrapping threadgroup product rejected");
+    /* 64-bit product wrap: 0x80000000*0x80000000*4 == 2^64 == 0; per-axis check rejects. */
+    slot.threadgroup_size[0] = 0x80000000u;
+    slot.threadgroup_size[1] = 0x80000000u;
+    slot.threadgroup_size[2] = 4u;
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 4u, 65536u, &reason) ==
+                   NativeIcbStatus::InvalidSlot && reason == 4u,
+           "64-bit wrapping threadgroup product rejected");
+    slot.threadgroup_size[0] = 1024u;
+    slot.threadgroup_size[1] = 1u;
+    slot.threadgroup_size[2] = 1u;
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 4u, 65536u, &reason) ==
+                   NativeIcbStatus::Ok,
+           "max 1024 threadgroup accepted");
+    /* Kind-1 grid*tg axis overflow must be rejected; kind-2 grid is thread count. */
+    slot.kind = static_cast<uint32_t>(NativeIcbComputeKind::ConcurrentDispatch);
+    slot.grid_size[0] = UINT32_MAX;
+    slot.grid_size[1] = 1u;
+    slot.grid_size[2] = 1u;
+    slot.threadgroup_size[0] = 2u;
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 4u, 65536u, &reason) ==
+                   NativeIcbStatus::InvalidSlot && reason == 4u,
+           "grid*threadgroup axis overflow rejected");
+    slot.threadgroup_size[0] = 1u;
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 4u, 65536u, &reason) ==
+                   NativeIcbStatus::Ok,
+           "max grid with tg=1 accepted");
+    slot.kind = static_cast<uint32_t>(NativeIcbComputeKind::ConcurrentDispatchThreads);
+    slot.threadgroup_size[0] = 1024u;
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 4u, 65536u, &reason) ==
+                   NativeIcbStatus::Ok,
+           "threads dispatch max grid with 1024 tg accepted");
+
+    /* ICB stage-table descriptor budget gate: only buffer VAs + metadata (448B). */
+    {
+        gm::native::mtl::ComputeResources cr;
+        EXPECT(cr.icbStageTableSupported(), "plain buffer resources supported by ICB");
+        cr.hasImages = true;
+        EXPECT(!cr.icbStageTableSupported(), "ICB rejects image resources");
+        cr.hasImages = false;
+        cr.samplerMask = 1u;
+        EXPECT(!cr.icbStageTableSupported(), "ICB rejects sampler resources");
+        cr.samplerMask = 0u;
+        cr.hasInlineSamplers = true;
+        EXPECT(!cr.icbStageTableSupported(), "ICB rejects inline samplers");
+        cr.hasInlineSamplers = false;
+        cr.tensors.mask = 1u;
+        EXPECT(!cr.icbStageTableSupported(), "ICB rejects tensor descriptors");
+        cr.tensors.mask = 0u;
+        cr.hasArgumentBuffer = true;
+        EXPECT(!cr.icbStageTableSupported(), "ICB rejects argument buffers");
+        cr.hasArgumentBuffer = false;
+        cr.unsupported = true;
+        EXPECT(!cr.icbStageTableSupported(), "ICB rejects unsupported resources");
+    }
+    ++g_pass;
+    std::printf("[PASS] test_descriptor_and_cpu_slot_validation\n");
+}
+
 } // namespace
 
 int main() {
@@ -1064,6 +1318,9 @@ int main() {
     test_fail_closed_security_boundaries();
     test_ib_chain_splitting();
     test_all_six_rdna4_skus_and_gmnirb1_entries();
+    test_compute_ref_expander_lds_size_parity();
+    test_tgmem_set_validation();
+    test_descriptor_and_cpu_slot_validation();
     test_deterministic_10000_iteration_fuzz();
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

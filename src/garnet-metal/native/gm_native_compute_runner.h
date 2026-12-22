@@ -93,12 +93,14 @@ struct NativeDispatchSpec {
     bool     use_dispatch_threads = false;       /* Use ragged dispatchThreads planning */
     uint32_t dispatch_threads[3] = {0u, 0u, 0u}; /* Caller thread dimensions when enabled */
     bool     uses_grid_tiles = false;
+    bool     ordered = false;                    /* Clear ORDER_MODE for cross-WG spin passes */
     bool     is_indirect = false;
     uint64_t indirect_args_va = 0;
     uint64_t indirect_args_bo_id = 0;
     uint64_t indirect_args_offset = 0;
     uint64_t tier2_heap_va = 0;
     uint64_t custom_stage_table_va = 0;          /* Optional caller-populated Stage Table VA (e.g. 8 KiB FSR3 T#/S#) */
+    uint32_t dynamic_lds_bytes = 0;              /* Optional dynamic threadgroup memory (LDS) bytes */
     std::vector<uint64_t> buffer_vas;            /* [[buffer(0..N-1)]]; 0 => zero-page BO */
     std::vector<uint32_t> buffer_access_flags;   /* Empty => conservative READ|WRITE */
 };
@@ -126,6 +128,12 @@ struct NativeShaderUploadDesc {
     std::string    disasm;
 };
 
+struct NativeTimestampWrite {
+    uint32_t dispatch_index = 0u; /* 0 = before dispatch 0; k = after dispatch k-1; N = end of IB */
+    uint64_t dst_gpu_va = 0ull;   /* 8-byte aligned canonical 48-bit GPU VA */
+    bool     inv_l2 = false;      /* Optional GL2_INV in RELEASE_MEM */
+};
+
 struct NativeSubmitOptions {
     uint64_t timeout_ns = 5000000000ull;
     int      hazard_track_override = -1; /* -1 => GARNET_HAZARD_TRACK env, 0 => off, 1 => on */
@@ -133,8 +141,10 @@ struct NativeSubmitOptions {
     bool     skip_start_barrier = false; /* Skip initial host->GPU rinse for GPU-private loops */
     bool     skip_end_host_barrier = false; /* Use L0/CS flush instead of GL2_INV when no CPU readback */
     bool     force_sync_wait = false;    /* Force synchronous wait (overrides async default) */
+    bool     force_async_submit = false; /* Never block in submission even if GARNET_NATIVE_SYNC_SUBMIT=1 */
     std::vector<NativeTimelineSubmitWait>   waits;
     std::vector<NativeTimelineSubmitSignal> signals;
+    std::vector<NativeTimestampWrite>       timestamp_writes;
 };
 
 struct NativeSubmitResult {
@@ -274,8 +284,7 @@ static inline bool gm_native_encoder_emit_dispatch_region(
     if (!gm_native_encoder_flush_state_and_reserve(enc, d, 10u))
         return false;
     gm_native_ib_emit_sh_seq(enc->ib, GM_NATIVE_R_00B810_COMPUTE_START_X, start_wg, 3u);
-    uint32_t initiator =
-        (d->wave_size == 32u) ? GM_NATIVE_DISP_INITIATOR_W32 : GM_NATIVE_DISP_INITIATOR_W64;
+    uint32_t initiator = gm_native_compute_initiator(d->wave_size, d->ordered);
     initiator &= ~GM_NATIVE_DISP_FORCE_START_AT_000;
     gm_native_ib_put(enc->ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_DISPATCH_DIRECT, 3u));
     gm_native_ib_put(enc->ib, end_wg[0]);
@@ -321,6 +330,8 @@ public:
     bool alloc_private_buffer_aligned(uint64_t size_bytes, uint64_t alignment,
                                       NativeBuffer &out_buf, std::string &out_error);
     void free_buffer(NativeBuffer &buf);
+    /* Retain a buffer until the GPU retirement ticket is proven (caller holds runnerMutex). */
+    void defer_free_buffer(NativeBuffer &buf, uint64_t retire_seq);
 
     /* Upload a precompiled GFX12 ACO shader binary directly into the executable VRAM code heap. */
     bool upload_compiled_shader(const NativeShaderUploadDesc &desc,
@@ -353,7 +364,11 @@ public:
                                 bool partial_threadgroups,
                                 const std::vector<NativeFuncConstBinding> &func_constants,
                                 NativeCompiledKernel &out_kernel,
-                                std::string &out_error);
+                                std::string &out_error,
+                                bool dynamic_workgroup_size = false,
+                                NativeShaderUploadDesc *out_upload_desc = nullptr,
+                                std::vector<uint32_t> *out_code_dwords = nullptr,
+                                const std::vector<std::string> *linked_function_names = nullptr);
 
     /* Compile a pure-native GFX12 Wave32 16x16x16 WMMA GEMM kernel directly from
      * NativeMetal-AMD gm_meta_build_mlx_gemm_wmma_nir (zero SPIR-V, zero m2v). */
@@ -384,6 +399,15 @@ public:
                           size_t nir_size,
                           const std::string &name,
                           uint32_t required_subgroup_size,
+                          NativeCompiledKernel &out_kernel,
+                          std::string &out_error);
+
+    /* Deserialize a baked BVH8 GMNIRB1 payload, apply push-constant/descriptor/IO
+     * lowering matching GFX12 BVH8 ABI, enforce Wave64 when flagged, and upload. */
+    bool compile_bvh8_nir(const uint8_t *nir_bytes,
+                          size_t nir_size,
+                          const std::string &name,
+                          uint32_t entry_flags,
                           NativeCompiledKernel &out_kernel,
                           std::string &out_error);
 
@@ -421,6 +445,21 @@ public:
     uint32_t in_flight_slots() const;
     uint32_t ib_ring_capacity() const;
 
+    /* Hardware GPU timestamp counter caps (requires ABI 1.16+ RDNA4N_CAP_TIMESTAMP
+     * and clock_crystal_freq > 1 kHz; fails closed otherwise). */
+    bool query_timestamp_caps(uint32_t &out_valid_bits, double &out_period_ns) const;
+
+    /* One-shot hardware GPU timestamp read (SMUIO Golden TSC via selector 32).
+     * Fails closed (returns false, out_gpu_ticks = 0) when unsupported or offline. */
+    bool sample_gpu_timestamp(uint64_t &out_gpu_ticks, std::string &out_error) const;
+
+    /* Submit a single GFX12 compute-ring RELEASE_MEM(TIMESTAMP) packet writing a
+     * 64-bit hardware timestamp to dst_gpu_va (for empty passes, standalone, or blit). */
+    NativeSubmitResult submit_timestamp_write_async(uint64_t dst_gpu_va,
+                                                    bool inv_l2,
+                                                    uint64_t timeout_ns,
+                                                    uint64_t &out_seq);
+
     /* Execute a sequence of linear VRAM/GTT buffer copies via GFX12 SDMA v7.0
      * COPY_LINEAR (gm_native_sdma7_build_copy_linear) directly on ACD_RING_SDMA. */
     struct NativeSdmaCopySpec {
@@ -450,6 +489,8 @@ public:
     /* Compile NativeMetal-AMD Class A zero-SPIR-V nir_builder buffer_copy meta shader
      * (6 user SGPRs: s[0:1]=src_va, s[2:3]=dst_va, s[4:5]=byte_count, ACCESS_NON_TEMPORAL). */
     bool compile_meta_buffer_copy(NativeCompiledKernel &out_kernel, std::string &out_error);
+    /* Compile NativeMetal-AMD Class A zero-SPIR-V compute ICB expander (icb_expand_compute). */
+    bool compile_meta_icb_expand_compute(NativeCompiledKernel &out_kernel, std::string &out_error);
     NativeSubmitResult run_meta_buffer_copies(const NativeCompiledKernel &meta_copy_kernel,
                                               const std::vector<NativeSdmaCopySpec> &copies,
                                               const NativeSubmitOptions &opts);
@@ -467,7 +508,8 @@ public:
     NativeSubmitResult run_external_compute_ib(uint64_t child_ib_va,
                                                uint32_t child_ib_dwords,
                                                uint32_t max_scratch_bytes_per_wave = 0u,
-                                               uint64_t timeout_ns = 5000000000ull);
+                                               uint64_t timeout_ns = 5000000000ull,
+                                               bool wait_for_completion = true);
 
 private:
     NativeSubmitResult submit_meta_copies(const NativeCompiledKernel &kernel,
@@ -498,9 +540,15 @@ private:
         uint64_t     retire_seq = 0ull; /* 0 => no in-flight reference, safe to free */
     };
     std::vector<RetiredScratchBo> retired_scratch_bos_;
+    struct DeferredBuffer {
+        NativeBuffer buf = {};
+        uint64_t     retire_seq = 0ull; /* 0 => unconfirmed; retained until shutdown */
+    };
+    std::vector<DeferredBuffer> deferred_buffers_;
 
     bool drain_queue_for_scratch(uint64_t timeout_ns, std::string &out_error);
     void reclaim_retired_scratch_bos();
+    void reclaim_deferred_buffers();
     bool ensure_scratch_bo(uint32_t required_bytes_per_wave,
                            uint64_t timeout_ns,
                            std::string &out_error);

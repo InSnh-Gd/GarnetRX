@@ -7,8 +7,10 @@
  * NativeMetal-AMD (AIR -> NIR -> ACO).
  */
 #include "gm_native_compute_runner.h"
+#include "gm_native_counter_pure.h"
 #include "gm_native_hybrid_blit.h"
 #include "gm_native_mem.h"
+#include "gm_native_nir_bundle.h"
 
 /* Lock exact Mesa preprocessor ABI macros before including any Mesa header. */
 #include "gm_mesa_aco_bridge.h"
@@ -24,6 +26,10 @@
 #ifdef HAVE_AMDGPU_DARWIN
 #include "amd/common/darwin/ac_darwin_drm.h"
 #include "amd/common/darwin/ac_darwin_kext.h"
+#ifndef GARNET_RUNNER_SHUTDOWN_STUBS_CORE_H
+#include "compiler/glsl_types.h"
+#include "compiler/nir/nir_builder.h"
+#endif
 #endif
 
 #include <algorithm>
@@ -39,7 +45,7 @@ namespace {
 [[maybe_unused]] constexpr uint32_t kIbRingSlots = kDefaultInFlightRingSlots;   /* 8 in-flight IB + stage-table slots */
 [[maybe_unused]] constexpr uint64_t kIbSlotBytes = 128ull * 1024ull;            /* 128 KiB per compute/SDMA IB slot */
 [[maybe_unused]] constexpr uint64_t kIbBytes = kIbSlotBytes * kIbRingSlots;     /* 1 MiB total GTT IB ring */
-[[maybe_unused]] constexpr uint64_t kStageTableSlotStride = 512ull;             /* 416B table + 12B num_wg + pad */
+[[maybe_unused]] constexpr uint64_t kStageTableSlotStride = 512ull;             /* 448B table (grid/wg/local size) + pad */
 [[maybe_unused]] constexpr uint32_t kMaxStageTableSlots = 256u;
 [[maybe_unused]] constexpr uint64_t kStageTableSliceBytes = kStageTableSlotStride * kMaxStageTableSlots;
 [[maybe_unused]] constexpr uint64_t kStageTableBytes = kStageTableSliceBytes * kIbRingSlots;
@@ -388,6 +394,7 @@ bool NativeComputeRunner::init(std::string &out_error) {
 
     cpu_full_fence();
     retired_scratch_bos_.clear();
+    deferred_buffers_.clear();
     impl_->ib_ring.reset(kIbRingSlots);
     for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
         impl_->slot_kinds[i] = Impl::SlotKind::Compute;
@@ -428,6 +435,11 @@ void NativeComputeRunner::shutdown() {
     for (auto &retired : retired_scratch_bos_)
         free_internal_bo(retired.buf);
     retired_scratch_bos_.clear();
+    for (auto &deferred : deferred_buffers_) {
+        NativeBuffer b = deferred.buf;
+        free_buffer(b);
+    }
+    deferred_buffers_.clear();
 
     free_internal_bo(stage_table_bo_);
     free_internal_bo(ib_bo_);
@@ -602,6 +614,18 @@ void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
     }
 }
 
+void NativeComputeRunner::defer_free_buffer(NativeBuffer &buf, uint64_t retire_seq) {
+    if (!impl_) {
+        free_buffer(buf);
+        return;
+    }
+    DeferredBuffer d;
+    d.buf = buf;
+    d.retire_seq = retire_seq;
+    deferred_buffers_.push_back(d);
+    buf = {};
+}
+
 bool NativeComputeRunner::upload_compiled_shader(const NativeShaderUploadDesc &desc,
                                                  NativeCompiledKernel &out_kernel,
                                                  std::string &out_error) {
@@ -737,6 +761,25 @@ void NativeComputeRunner::reclaim_retired_scratch_bos() {
 #endif
 }
 
+void NativeComputeRunner::reclaim_deferred_buffers() {
+#ifdef HAVE_AMDGPU_DARWIN
+    if (!impl_ || deferred_buffers_.empty())
+        return;
+    auto is_complete = [this](uint64_t seq) {
+        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+    };
+    for (auto it = deferred_buffers_.begin(); it != deferred_buffers_.end();) {
+        if (it->retire_seq != 0ull && is_complete(it->retire_seq)) {
+            NativeBuffer b = it->buf;
+            it = deferred_buffers_.erase(it);
+            free_buffer(b);
+        } else {
+            ++it;
+        }
+    }
+#endif
+}
+
 bool NativeComputeRunner::ensure_scratch_bo(uint32_t required_bytes_per_wave,
                                             uint64_t timeout_ns,
                                             std::string &out_error) {
@@ -751,6 +794,7 @@ bool NativeComputeRunner::ensure_scratch_bo(uint32_t required_bytes_per_wave,
     }
     if (scratch_bo_.gpu_va != 0ull && aligned_bpw <= scratch_bytes_per_wave_) {
         reclaim_retired_scratch_bos();
+        reclaim_deferred_buffers();
         return true;
     }
 
@@ -780,6 +824,7 @@ bool NativeComputeRunner::ensure_scratch_bo(uint32_t required_bytes_per_wave,
     if (!drain_queue_for_scratch(timeout_ns, out_error))
         return false;
     reclaim_retired_scratch_bos();
+    reclaim_deferred_buffers();
 
     NativeBuffer new_scratch = {};
     const uint64_t vm_flags =
@@ -832,7 +877,11 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     bool partial_threadgroups,
     const std::vector<NativeFuncConstBinding> &func_constants,
     NativeCompiledKernel &out_kernel,
-    std::string &out_error) {
+    std::string &out_error,
+    bool dynamic_workgroup_size,
+    NativeShaderUploadDesc *out_upload_desc,
+    std::vector<uint32_t> *out_code_dwords,
+    const std::vector<std::string> *linked_function_names) {
     out_kernel = {};
     if (!initialized_) {
         out_error = "runner is not initialized";
@@ -849,24 +898,24 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
         return false;
     }
 
-    gm::air::AirModule mod;
-    if (!gm::air::parse_air_bitcode(raw_bc, raw_bc_size, mod, out_error)) {
+    auto mod = std::make_shared<gm::air::AirModule>();
+    if (!gm::air::parse_air_bitcode(raw_bc, raw_bc_size, *mod, out_error)) {
         return false;
     }
-    if (!gm::air::parse_air_metadata(mod, out_error)) {
+    if (!gm::air::parse_air_metadata(*mod, out_error)) {
         return false;
     }
 
     const gm::air::AirEntryPointMeta *entry = nullptr;
-    for (const auto &ep : mod.entries) {
+    for (const auto &ep : mod->entries) {
         if (ep.func_name == entry_name ||
             gm::air::extract_itanium_base_name(ep.func_name) == entry_name) {
             entry = &ep;
             break;
         }
     }
-    if (!entry && mod.entries.size() == 1 && entry_name.empty()) {
-        entry = &mod.entries[0];
+    if (!entry && mod->entries.size() == 1 && entry_name.empty()) {
+        entry = &mod->entries[0];
     }
     if (!entry) {
         out_error = "AIR entry point not found: " + entry_name;
@@ -881,10 +930,12 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
 
     gm::air::GmAirLoweringOptions low_opts;
     low_opts.partial_threadgroups = partial_threadgroups;
+    low_opts.dynamic_workgroup_size = dynamic_workgroup_size;
     /* Pure-native Stage Binding Table has no Tier-1 argbuf descriptor slots (256+);
      * treat struct-of-pointer arguments as Tier-2 64-bit GPU VA loads (BDA). */
     low_opts.tier2_argbuf = true;
-    if (local_size && local_size[0] > 0 && local_size[1] > 0 && local_size[2] > 0) {
+    if (!dynamic_workgroup_size && local_size &&
+        local_size[0] > 0 && local_size[1] > 0 && local_size[2] > 0) {
         low_opts.local_size_override[0] = local_size[0];
         low_opts.local_size_override[1] = local_size[1];
         low_opts.local_size_override[2] = local_size[2];
@@ -897,8 +948,23 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
         std::memcpy(b.data, fc.data, std::min<size_t>(fc.size, sizeof(b.data)));
         low_opts.func_constants[fc.index] = b;
     }
+    if (linked_function_names && !linked_function_names->empty()) {
+        /* Enable GVFT runtime remap table ABI for dynamic slot swaps, nil, and OOB safety. */
+        low_opts.rt_vft_use_remap_table = true;
+        std::vector<gm::air::GmAirLinkedFunctionTarget> targets;
+        targets.reserve(linked_function_names->size());
+        for (const auto &lname : *linked_function_names) {
+            gm::air::GmAirLinkedFunctionTarget t{};
+            t.module = mod;
+            t.entry_name = lname;
+            targets.push_back(std::move(t));
+        }
+        for (uint32_t slot = 0u; slot < 31u; ++slot) {
+            low_opts.visible_function_tables[slot] = targets;
+        }
+    }
 
-    gm::air::GmAirNirOutput nir_out = gm::air::lower_air_to_nir(comp_opts, mod, *entry, low_opts);
+    gm::air::GmAirNirOutput nir_out = gm::air::lower_air_to_nir(comp_opts, *mod, *entry, low_opts);
     if (nir_out.status != gm::air::GM_AIR_OK || !nir_out.nir) {
         out_error = "lower_air_to_nir failed: " + nir_out.error_detail;
         return false;
@@ -925,6 +991,7 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     aco_opts.gfx12_cs_divergent_wave32 = false;
     aco_opts.gfx12_cs_private_stack_opt = true;
     aco_opts.partial_threadgroups = partial_threadgroups;
+    aco_opts.dynamic_workgroup_size = dynamic_workgroup_size;
     aco_opts.enable_inline_buffer_sgprs = true;
     aco_opts.record_asm = true;
     aco_opts.record_ir = false;
@@ -998,6 +1065,30 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     out_kernel.uses_grid_tiles = compiled.uses_grid_tiles;
     out_kernel.is_partial_variant = partial_threadgroups;
     out_kernel.disasm = std::move(compiled.disasm);
+    if (out_upload_desc) {
+        NativeShaderUploadDesc up{};
+        up.name = out_kernel.name;
+        up.exec_size_bytes = compiled.exec_size;
+        up.wave_size = compiled.wave_size;
+        up.num_vgprs = rsrc_in.num_vgprs;
+        up.num_sgprs = compiled.config.num_sgprs;
+        up.num_shared_vgprs = compiled.config.num_shared_vgprs;
+        up.spilled_vgprs = compiled.config.spilled_vgprs;
+        up.spilled_sgprs = compiled.config.spilled_sgprs;
+        up.float_mode = compiled.config.float_mode;
+        up.lds_bytes = compiled.config.lds_size;
+        up.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+        up.wgp_mode = compiled.config.wgp_mode;
+        up.num_user_sgprs = user_sgprs;
+        up.inline_buffer_mask = compiled.inline_buffer_mask;
+        up.uses_tg_size_sgpr = compiled.uses_tg_size_sgpr;
+        up.uses_simdgroup_32 = nir_out.meta.requires_simdgroup_32;
+        up.uses_grid_tiles = compiled.uses_grid_tiles;
+        *out_upload_desc = std::move(up);
+    }
+    if (out_code_dwords) {
+        *out_code_dwords = compiled.code;
+    }
     return true;
 }
 
@@ -1288,6 +1379,170 @@ bool NativeComputeRunner::compile_fsr3_nir(const uint8_t *nir_bytes,
 #endif
 }
 
+#if defined(HAVE_AMDGPU_DARWIN) && !defined(GARNET_RUNNER_SHUTDOWN_STUBS_CORE_H)
+namespace {
+
+bool bvh8_lower_push_constants_to_s2_s3(nir_shader *nir, struct ac_arg push_va_arg) {
+    bool progress = false;
+    nir_foreach_function_impl (impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        bool fn_progress = false;
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr_safe (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                if (intrin->intrinsic != nir_intrinsic_load_push_constant)
+                    continue;
+                b.cursor = nir_before_instr(instr);
+                nir_def *base_va = nir_pack_64_2x32(
+                    &b, nir_load_scalar_arg_amd(&b, 2u, .base = push_va_arg.arg_index));
+                nir_def *off32 = nir_iadd_imm(&b, intrin->src[0].ssa, nir_intrinsic_base(intrin));
+                nir_def *addr = nir_iadd(&b, base_va, nir_u2u64(&b, off32));
+                nir_def *val = nir_load_global(&b, intrin->def.num_components,
+                                               intrin->def.bit_size, addr, .align_mul = 4);
+                nir_def_rewrite_uses(&intrin->def, val);
+                nir_instr_remove(instr);
+                fn_progress = true;
+            }
+        }
+        if (fn_progress) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+            progress = true;
+        }
+    }
+    return progress;
+}
+
+bool bvh8_lower_shader_clock_zero(nir_shader *nir) {
+    bool progress = false;
+    nir_foreach_function_impl (impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        bool fn_progress = false;
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr_safe (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                if (intrin->intrinsic != nir_intrinsic_shader_clock)
+                    continue;
+                b.cursor = nir_before_instr(instr);
+                nir_def *z = nir_imm_zero(&b, intrin->def.num_components, intrin->def.bit_size);
+                nir_def_rewrite_uses(&intrin->def, z);
+                nir_instr_remove(instr);
+                fn_progress = true;
+            }
+        }
+        if (fn_progress) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+            progress = true;
+        }
+    }
+    return progress;
+}
+
+} // namespace
+#endif
+
+bool NativeComputeRunner::compile_bvh8_nir(const uint8_t *nir_bytes,
+                                           size_t nir_size,
+                                           const std::string &name,
+                                           uint32_t entry_flags,
+                                           NativeCompiledKernel &out_kernel,
+                                           std::string &out_error) {
+    out_kernel = {};
+#if !defined(HAVE_AMDGPU_DARWIN) || defined(GARNET_RUNNER_SHUTDOWN_STUBS_CORE_H)
+    (void)nir_bytes; (void)nir_size; (void)name; (void)entry_flags;
+    out_error = "compile_bvh8_nir requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!initialized_ || !impl_) {
+        out_error = "NativeComputeRunner not initialized";
+        return false;
+    }
+    if (!nir_bytes || nir_size == 0u) {
+        out_error = "empty serialized BVH8 NIR payload";
+        return false;
+    }
+
+    nir_shader *nir = gm_mesa_deserialize_nir(nir_bytes, nir_size, &impl_->nir_opts, out_error);
+    if (!nir)
+        return false;
+
+    gm_gfx12_compute_args gargs = {};
+    if (!gm_mesa_build_gfx12_compute_args(nir, &impl_->rad_info, false, &gargs)) {
+        ralloc_free(nir);
+        out_error = "gm_mesa_build_gfx12_compute_args failed for " + name;
+        return false;
+    }
+
+    NIR_PASS(_, nir, bvh8_lower_push_constants_to_s2_s3, gargs.tier2_heap_va);
+    NIR_PASS(_, nir, bvh8_lower_shader_clock_zero);
+    gm_mesa_lower_stage_table_descriptors_ex(nir, &gargs, 0u);
+    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
+             glsl_get_natural_size_align_bytes);
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global, nir_address_format_64bit_global);
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
+    NIR_PASS(_, nir, nir_split_struct_vars,
+             static_cast<nir_variable_mode>(nir_var_function_temp | nir_var_shader_temp));
+    NIR_PASS(_, nir, nir_lower_var_copies);
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    NIR_PASS(_, nir, nir_opt_dce);
+
+    const bool require_w64 = (entry_flags & GMNIRB1_FLAG_REQUIRE_WAVE64) != 0u;
+    /* Internal BVH8 passes execute with unaligned COMPUTE_NUM_THREAD_X < 64; preserve partial HW EXEC. */
+    nir->info.internal = true;
+    if (require_w64) {
+        nir->info.min_subgroup_size = 64u;
+        nir->info.max_subgroup_size = 64u;
+        nir->info.api_subgroup_size = 64u;
+    }
+
+    gm_aco_compute_compile_options copts{};
+    copts.family = impl_->rad_info.family;
+    copts.requires_simdgroup_32 = false;
+    copts.gfx12_cs_divergent_wave32 = false;
+    copts.gfx12_cs_private_stack_opt = true;
+    copts.enable_inline_buffer_sgprs = false;
+    copts.record_asm = false;
+    copts.record_ir = false;
+
+    gm_aco_compiled_shader compiled =
+        gm_mesa_compile_compute_nir(nir, &impl_->rad_info, &gargs.ac, copts);
+    ralloc_free(nir);
+    if (!compiled.ok) {
+        out_error = "BVH8 ACO compile failed for " + name + ": " + compiled.error;
+        return false;
+    }
+    if (require_w64 && compiled.wave_size != 64u) {
+        out_error = "expected Wave64 for BVH8 pass " + name;
+        return false;
+    }
+
+    NativeShaderUploadDesc up{};
+    up.name = name;
+    up.code = compiled.code.data();
+    up.code_dwords = compiled.code.size();
+    up.exec_size_bytes = compiled.exec_size;
+    up.wave_size = compiled.wave_size;
+    up.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
+    up.num_sgprs = compiled.config.num_sgprs;
+    up.num_shared_vgprs = compiled.config.num_shared_vgprs;
+    up.spilled_vgprs = compiled.config.spilled_vgprs;
+    up.spilled_sgprs = compiled.config.spilled_sgprs;
+    up.float_mode = compiled.config.float_mode;
+    up.lds_bytes = compiled.config.lds_size;
+    up.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    up.wgp_mode = compiled.config.wgp_mode;
+    up.num_user_sgprs = gargs.num_user_sgprs ? gargs.num_user_sgprs : 4u;
+    up.inline_buffer_mask = 0u;
+    up.uses_tg_size_sgpr = compiled.uses_tg_size_sgpr;
+    up.uses_simdgroup_32 = false;
+    up.uses_grid_tiles = compiled.uses_grid_tiles;
+    return upload_compiled_shader(up, out_kernel, out_error);
+#endif
+}
+
 bool NativeComputeRunner::wait_seqno(uint64_t seqno, uint64_t timeout_ns, std::string &out_error) {
 #ifndef HAVE_AMDGPU_DARWIN
     (void)seqno;
@@ -1417,6 +1672,159 @@ uint32_t NativeComputeRunner::ib_ring_capacity() const {
     return impl_ ? impl_->ib_ring.capacity() : 0u;
 }
 
+bool NativeComputeRunner::query_timestamp_caps(uint32_t &out_valid_bits,
+                                               double &out_period_ns) const {
+    out_valid_bits = 0u;
+    out_period_ns = 0.0;
+#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+    if (!initialized_ || !impl_ || !impl_->drm_dev) {
+        return false;
+    }
+    struct acd_kext *k = ac_drm_darwin_kext(impl_->drm_dev, nullptr);
+    const bool has_ts = (k != nullptr) && acd_kext_has_timestamp(k);
+    const NativeCounterCaps caps =
+        native_counter_caps_from_clock(has_ts, impl_->rad_info.clock_crystal_freq, 64u);
+    if (!caps.supported) {
+        return false;
+    }
+    out_valid_bits = caps.valid_bits;
+    out_period_ns = caps.period_ns;
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool NativeComputeRunner::sample_gpu_timestamp(uint64_t &out_gpu_ticks,
+                                               std::string &out_error) const {
+    out_gpu_ticks = 0ull;
+#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+    if (!initialized_ || !impl_ || !impl_->drm_dev) {
+        out_error = "runner is not initialized";
+        return false;
+    }
+    struct acd_kext *k = ac_drm_darwin_kext(impl_->drm_dev, nullptr);
+    if (!k || !acd_kext_has_timestamp(k)) {
+        out_error = "kernel GPU timestamp capability unavailable";
+        return false;
+    }
+    uint64_t ticks = 0ull;
+    const int r = acd_kext_query_timestamp(k, &ticks);
+    if (r != 0 || ticks == 0ull) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "acd_kext_query_timestamp failed: r=%d", r);
+        out_error = msg;
+        return false;
+    }
+    out_gpu_ticks = ticks;
+    return true;
+#else
+    out_error = "sample_gpu_timestamp requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#endif
+}
+
+NativeSubmitResult NativeComputeRunner::submit_timestamp_write_async(uint64_t dst_gpu_va,
+                                                                     bool inv_l2,
+                                                                     uint64_t timeout_ns,
+                                                                     uint64_t &out_seq) {
+    out_seq = 0ull;
+    NativeSubmitResult res;
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)dst_gpu_va;
+    (void)inv_l2;
+    (void)timeout_ns;
+    res.error = "submit_timestamp_write_async requires macOS build with HAVE_AMDGPU_DARWIN";
+    return res;
+#else
+    if (!initialized_) {
+        res.error = "runner is not initialized";
+        return res;
+    }
+    if (dst_gpu_va == 0ull || (dst_gpu_va & 7ull) != 0ull ||
+        !gm_native_va_is_canonical_48(dst_gpu_va)) {
+        res.error = "timestamp destination GPU VA must be non-zero, 8B-aligned, canonical 48-bit";
+        return res;
+    }
+    reclaim_retired_scratch_bos();
+    reclaim_deferred_buffers();
+
+    uint32_t ring_slot = 0u;
+    auto is_slot_complete = [this](uint64_t seq) {
+        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+    };
+    auto wait_slot = [this](uint64_t seq, uint64_t rem_ns) {
+        std::string werr;
+        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
+            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
+                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
+                           ? wait_sdma_seqno(seq, rem_ns, werr)
+                           : wait_seqno(seq, rem_ns, werr);
+            }
+        }
+        return wait_seqno(seq, rem_ns, werr);
+    };
+    if (!impl_->ib_ring.acquire_with_backpressure(is_slot_complete, wait_slot, timeout_ns, ring_slot)) {
+        res.error = "compute IB ring exhausted for timestamp write";
+        return res;
+    }
+    struct TsSlotGuard {
+        NativeInFlightRing *ring = nullptr;
+        uint32_t slot = 0u;
+        bool active = true;
+        ~TsSlotGuard() { if (active && ring) ring->abort(slot); }
+    } slot_guard{&impl_->ib_ring, ring_slot, true};
+    impl_->slot_kinds[ring_slot] = Impl::SlotKind::Compute;
+    const uint64_t ib_slot_off = static_cast<uint64_t>(ring_slot) * kIbSlotBytes;
+    auto *ib_slot_cpu = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(ib_bo_.cpu) + ib_slot_off);
+    const uint64_t ib_slot_va = ib_bo_.gpu_va + ib_slot_off;
+
+    gm_native_compute_ib_t ib;
+    if (!gm_native_ib_init(&ib, ib_slot_cpu,
+                           static_cast<uint32_t>(kIbSlotBytes / sizeof(uint32_t))) ||
+        !gm_native_ib_emit_release_mem_timestamp(&ib, dst_gpu_va, inv_l2) ||
+        !gm_native_ib_finalize(&ib)) {
+        res.error = "failed to build timestamp RELEASE_MEM IB";
+        return res;
+    }
+
+    cpu_full_fence();
+
+    struct rdna4n_cs_ib cs_ib = {};
+    cs_ib.va_start = ib_slot_va;
+    cs_ib.ib_bytes = ib.len_dw * static_cast<uint32_t>(sizeof(uint32_t));
+    cs_ib.ip_type = AMDGPU_HW_IP_COMPUTE;
+
+    struct acd_cs_plan plan = {};
+    plan.ctx_id = impl_->ctx_id;
+    plan.ibs = &cs_ib;
+    plan.n_ibs = 1u;
+    plan.ring_mask = (1u << ACD_RING_COMPUTE);
+
+    struct rdna4n_cs_timeline_out submit_out = {};
+    const int r = ac_drm_darwin_submit_pm4_timeline(impl_->drm_dev, &plan,
+                                                    nullptr, 0u, nullptr, 0u,
+                                                    timeout_ns, &submit_out);
+    if (r != 0) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "timestamp RELEASE_MEM submit failed: %d", r);
+        res.error = msg;
+        return res;
+    }
+
+    impl_->ib_ring.commit(ring_slot, submit_out.seqno);
+    slot_guard.active = false;
+    out_seq = submit_out.seqno;
+    res.ok = true;
+    res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
+    res.seqno = submit_out.seqno;
+    res.ib_ring_slot = ring_slot;
+    res.ib_dwords = ib.len_dw;
+    res.host_barriers = ib.host_barriers_emitted;
+    return res;
+#endif
+}
+
 NativeSubmitResult NativeComputeRunner::run_dispatches(
     const std::vector<NativeDispatchSpec> &dispatches,
     uint64_t timeout_ns) {
@@ -1454,7 +1862,16 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         res.error = "empty dispatch list";
         return res;
     }
+    for (const auto &tw : opts.timestamp_writes) {
+        if (tw.dispatch_index > dispatches.size() ||
+            tw.dst_gpu_va == 0ull || (tw.dst_gpu_va & 7ull) != 0ull ||
+            !gm_native_va_is_canonical_48(tw.dst_gpu_va)) {
+            res.error = "invalid timestamp_write marker in dispatch options";
+            return res;
+        }
+    }
     reclaim_retired_scratch_bos();
+    reclaim_deferred_buffers();
 
     uint32_t max_scratch = 0u;
     for (const auto &d : dispatches) {
@@ -1553,6 +1970,14 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
 
     for (size_t idx = 0; idx < dispatches.size(); ++idx) {
         const NativeDispatchSpec &spec = dispatches[idx];
+        for (const auto &tw : opts.timestamp_writes) {
+            if (tw.dispatch_index == idx) {
+                if (!gm_native_ib_emit_release_mem_timestamp(&ib, tw.dst_gpu_va, tw.inv_l2)) {
+                    res.error = "gm_native_ib_emit_release_mem_timestamp failed";
+                    return res;
+                }
+            }
+        }
 
         /* Build hazard access list for this dispatch. */
         gm_native_bo_access_t h_accesses[GM_NATIVE_STAGE_TABLE_MAX_BUFFERS];
@@ -1681,6 +2106,20 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
             d.code_va = k.code_va;
             d.rsrc1 = k.rsrc1;
             d.rsrc2 = k.rsrc2;
+            const uint32_t static_lds_blocks = (d.rsrc2 >> 15) & 0x1FFu;
+            const uint32_t dyn_lds_blocks =
+                (spec.dynamic_lds_bytes + 511u) / 512u;
+            if (spec.dynamic_lds_bytes > GM_NATIVE_GFX12_MAX_LDS_BYTES ||
+                static_lds_blocks > GM_NATIVE_GFX12_MAX_LDS_BLOCKS ||
+                dyn_lds_blocks > GM_NATIVE_GFX12_MAX_LDS_BLOCKS ||
+                static_lds_blocks + dyn_lds_blocks > GM_NATIVE_GFX12_MAX_LDS_BLOCKS) {
+                res.error = "combined static+dynamic LDS exceeds GFX12 64 KiB/128-block limit";
+                return res;
+            }
+            if (spec.dynamic_lds_bytes > 0u) {
+                const uint32_t total_blocks = static_lds_blocks + dyn_lds_blocks;
+                d.rsrc2 = (d.rsrc2 & ~(0x1FFu << 15)) | ((total_blocks & 0x1FFu) << 15);
+            }
             d.rsrc3 = k.rsrc3;
             d.compute_resource_limits = pure_limits;
             d.wave_size = k.wave_size;
@@ -1691,6 +2130,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
             d.groups[1] = reg.groups[1];
             d.groups[2] = reg.groups[2];
             d.partial_tg_requested = false;
+            d.ordered = spec.ordered;
 
             const uint64_t s2_s3 = spec.tier2_heap_va ? spec.tier2_heap_va : num_wg_va;
             uint32_t packed_sgprs = 0u;
@@ -1719,6 +2159,15 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
                     res.error = "gm_native_encoder_emit_dispatch failed";
                     return res;
                 }
+            }
+        }
+    }
+
+    for (const auto &tw : opts.timestamp_writes) {
+        if (tw.dispatch_index == dispatches.size()) {
+            if (!gm_native_ib_emit_release_mem_timestamp(&ib, tw.dst_gpu_va, tw.inv_l2)) {
+                res.error = "gm_native_ib_emit_release_mem_timestamp (end) failed";
+                return res;
             }
         }
     }
@@ -1789,7 +2238,8 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
     slot_guard.active = false;
     out_seq = submit_out.seqno;
 
-    const bool do_sync_wait = opts.force_sync_wait || native_sync_submit_enabled();
+    const bool do_sync_wait =
+        !opts.force_async_submit && (opts.force_sync_wait || native_sync_submit_enabled());
     if (do_sync_wait) {
         if (!wait_seqno(submit_out.seqno, opts.timeout_ns, res.error)) {
             return res;
@@ -2130,6 +2580,84 @@ bool NativeComputeRunner::compile_meta_buffer_copy(NativeCompiledKernel &out_ker
     return true;
 }
 
+bool NativeComputeRunner::compile_meta_icb_expand_compute(NativeCompiledKernel &out_kernel,
+                                                           std::string &out_error) {
+    out_kernel = {};
+    if (!initialized_) {
+        out_error = "runner is not initialized";
+        return false;
+    }
+    gm_meta_compile_options mopts;
+    mopts.record_asm = true;
+    mopts.record_ir = false;
+    gm_aco_compiled_shader compiled =
+        gm_meta_compile_icb_expand_compute(impl_->rad_info.family, mopts);
+    if (!compiled.ok || compiled.code.empty()) {
+        out_error = "gm_meta_compile_icb_expand_compute failed: " + compiled.error;
+        return false;
+    }
+
+    const size_t code_bytes = compiled.code.size() * sizeof(uint32_t);
+    const uint64_t aligned_off = align_up(code_heap_cursor_, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
+    const uint64_t needed_end = aligned_off + code_bytes + kCodeGuardBytes;
+    if (needed_end > code_heap_bo_.size) {
+        out_error = "VRAM code heap exhausted";
+        return false;
+    }
+
+    auto *dst = static_cast<uint8_t *>(code_heap_bo_.cpu) + aligned_off;
+    std::memcpy(dst, compiled.code.data(), code_bytes);
+    auto *guard = reinterpret_cast<uint32_t *>(dst + code_bytes);
+    for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i)
+        guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
+    cpu_store_fence();
+    code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
+
+    const uint32_t user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
+    gm_native_shader_rsrc_input_t rsrc_in = {};
+    rsrc_in.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
+    rsrc_in.num_shared_vgprs = compiled.config.num_shared_vgprs;
+    rsrc_in.float_mode = compiled.config.float_mode;
+    rsrc_in.wave_size = compiled.wave_size ? compiled.wave_size : 64u;
+    rsrc_in.num_user_sgprs = user_sgprs;
+    rsrc_in.lds_bytes = compiled.config.lds_size;
+    rsrc_in.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    rsrc_in.exec_size_bytes = compiled.exec_size ? compiled.exec_size
+                                                 : static_cast<uint32_t>(code_bytes);
+    rsrc_in.tidig_comp_cnt = 2u;
+    rsrc_in.wgp_mode = compiled.config.wgp_mode;
+    rsrc_in.tgid_x_en = true;
+    rsrc_in.tgid_y_en = true;
+    rsrc_in.tgid_z_en = true;
+    rsrc_in.tg_size_en = compiled.uses_tg_size_sgpr;
+
+    gm_native_shader_rsrc_regs_t regs = {};
+    if (!gm_native_derive_shader_rsrc(&gpu_profile_, &rsrc_in, &regs)) {
+        out_error = "gm_native_derive_shader_rsrc failed for icb_expand_compute";
+        return false;
+    }
+
+    out_kernel.name = "gm_meta_icb_expand_compute";
+    out_kernel.code_va = code_heap_bo_.gpu_va + aligned_off;
+    out_kernel.code_size = static_cast<uint32_t>(code_bytes);
+    out_kernel.wave_size = rsrc_in.wave_size;
+    out_kernel.num_vgprs = rsrc_in.num_vgprs;
+    out_kernel.num_sgprs = compiled.config.num_sgprs;
+    out_kernel.spilled_vgprs = compiled.config.spilled_vgprs;
+    out_kernel.spilled_sgprs = compiled.config.spilled_sgprs;
+    out_kernel.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    out_kernel.lds_bytes = compiled.config.lds_size;
+    out_kernel.rsrc1 = regs.rsrc1;
+    out_kernel.rsrc2 = regs.rsrc2;
+    out_kernel.rsrc3 = regs.rsrc3;
+    out_kernel.num_user_sgprs = user_sgprs;
+    out_kernel.inline_buffer_mask = compiled.inline_buffer_mask;
+    out_kernel.uses_grid_tiles = compiled.uses_grid_tiles;
+    out_kernel.is_partial_variant = false;
+    out_kernel.disasm = std::move(compiled.disasm);
+    return true;
+}
+
 NativeSubmitResult NativeComputeRunner::run_meta_buffer_copies(
     const NativeCompiledKernel &k,
     const std::vector<NativeSdmaCopySpec> &copies,
@@ -2322,13 +2850,15 @@ NativeSubmitResult NativeComputeRunner::run_external_compute_ib(
     uint64_t child_ib_va,
     uint32_t child_ib_dwords,
     uint32_t max_scratch_bytes_per_wave,
-    uint64_t timeout_ns) {
+    uint64_t timeout_ns,
+    bool wait_for_completion) {
     NativeSubmitResult res;
 #ifndef HAVE_AMDGPU_DARWIN
     (void)child_ib_va;
     (void)child_ib_dwords;
     (void)max_scratch_bytes_per_wave;
     (void)timeout_ns;
+    (void)wait_for_completion;
     res.error = "run_external_compute_ib requires HAVE_AMDGPU_DARWIN";
     return res;
 #else
@@ -2341,6 +2871,7 @@ NativeSubmitResult NativeComputeRunner::run_external_compute_ib(
         return res;
     }
     reclaim_retired_scratch_bos();
+    reclaim_deferred_buffers();
     if (max_scratch_bytes_per_wave > 0u &&
         !ensure_scratch_bo(max_scratch_bytes_per_wave, timeout_ns, res.error)) {
         return res;
@@ -2431,10 +2962,12 @@ NativeSubmitResult NativeComputeRunner::run_external_compute_ib(
     }
     impl_->ib_ring.commit(ring_slot, submit_out.seqno);
     slot_guard.active = false;
-    if (!wait_seqno(submit_out.seqno, timeout_ns, res.error)) {
-        return res;
+    if (wait_for_completion) {
+        if (!wait_seqno(submit_out.seqno, timeout_ns, res.error)) {
+            return res;
+        }
+        (void)impl_->ib_ring.reclaim(is_slot_complete);
     }
-    (void)impl_->ib_ring.reclaim(is_slot_complete);
 
     res.ok = true;
     res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;

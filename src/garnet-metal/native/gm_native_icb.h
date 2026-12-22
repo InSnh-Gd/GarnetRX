@@ -33,7 +33,7 @@ inline constexpr uint32_t kNativeIcbMaxIbDwords            = GM_NATIVE_IB_CNTL_S
 inline constexpr uint32_t kNativeIcbDefaultMaxCmdsPerIb    = 256u;
 inline constexpr uint64_t kNativeIcbMaxTotalIbBytes        = 64ull * 1024ull * 1024ull;
 inline constexpr uint32_t kNativeIcbIbChunkAlignBytes      = 256u;
-inline constexpr uint32_t kNativeIcbStageTableStrideBytes  = 512u; /* >= 416B Stage Binding Table, 64B aligned */
+inline constexpr uint32_t kNativeIcbStageTableStrideBytes  = 512u; /* >= 448B Stage Binding Table (incl. runtime local size), 64B aligned */
 inline constexpr uint32_t kNativeIcbChainTailDwords        = 8u;   /* 4x NOP1 + 4-dw PKT3_INDIRECT_BUFFER */
 
 /* Fixed 8-dword-aligned per-slot PM4 windows for lock-free parallel GPU expansion:
@@ -149,6 +149,8 @@ struct NativeIcbComputeSlot {
     uint64_t stage_table_va     = 0ull;
     uint64_t s2_s3_value        = 0ull;
     uint64_t kernel_buffer_vas[kNativeIcbMaxBufferBindings] = {};
+    /* reserved[0..11] store per-index dynamic threadgroup lengths for host inspection
+     * (getThreadgroupMemoryLengthAtIndex:); expanders ignore this region. */
     uint32_t reserved[12]       = {};
 };
 static_assert(sizeof(NativeIcbComputeSlot) == 384u, "NativeIcbComputeSlot ABI size");
@@ -186,7 +188,9 @@ static_assert(offsetof(NativeIcbDrawSlot, vertex_buffer_vas) == 80u, "vertex_buf
 static_assert(offsetof(NativeIcbDrawSlot, fragment_buffer_vas) == 328u, "fragment_buffer_vas offset");
 
 /* 64-byte read-only host-validated compute PSO mirror entry.
- * Expander shaders read shader code VA and RSRC registers strictly from this table. */
+ * Expander shaders read shader code VA and RSRC registers strictly from this table.
+ * reserved0 carries the host mirror index so GPU argument-buffer handles can
+ * resolve NativeIcbComputeSlot::pso_id without CPU scanning. */
 struct NativeIcbComputePsoMirror {
     uint64_t code_va                 = 0ull; /* 256B aligned, canonical 48-bit GFX12 ISA */
     uint32_t rsrc1                   = 0u;
@@ -200,7 +204,7 @@ struct NativeIcbComputePsoMirror {
     uint32_t default_threads[3]      = {64u, 1u, 1u};
     uint32_t flags                   = 0u; /* NativeIcbPsoMirrorFlags */
     uint32_t elf_e_flags             = GM_NATIVE_EF_AMDGPU_MACH_GFX1201;
-    uint32_t reserved0               = 0u;
+    uint32_t reserved0               = 0u; /* Host mirror table index for GPU handles */
 };
 static_assert(sizeof(NativeIcbComputePsoMirror) == 64u, "NativeIcbComputePsoMirror ABI size");
 
@@ -350,6 +354,27 @@ struct NativeIcbExpandDispatchPlan {
 };
 
 /* ---- Validation, Reference Expansion, PM4 Verification & Planning APIs ---- */
+
+struct NativeIcbDescriptorInfo {
+    bool     is_compute = false;
+    bool     is_render = false;
+    uint32_t allowed_cmd_mask = 0u;
+    uint32_t command_slot_bytes = 0u;
+};
+
+/* Validate MTLIndirectCommandBufferDescriptor fields (commandTypes must be pure
+ * render or pure compute, maxKernelBufferBindCount <= 31, storage_mode 0..3). */
+NativeIcbStatus native_icb_validate_descriptor(uint32_t command_types,
+                                               uint32_t max_kernel_bind_count,
+                                               uint64_t max_command_count,
+                                               uint32_t storage_mode,
+                                               NativeIcbDescriptorInfo *out_info = nullptr);
+
+/* Validate a CPU-encoded (Shared) compute ICB slot before execution. */
+NativeIcbStatus native_icb_validate_cpu_compute_slot(const NativeIcbComputeSlot &slot,
+                                                     uint32_t max_kernel_bind_count,
+                                                     uint32_t max_lds_bytes,
+                                                     uint32_t *out_reason_code = nullptr);
 
 bool native_icb_validate_gpu_profile(const gm_native_gpu_profile_t &profile);
 

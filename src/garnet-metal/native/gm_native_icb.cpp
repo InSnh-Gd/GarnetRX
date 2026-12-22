@@ -609,6 +609,103 @@ const char *native_icb_status_name(NativeIcbStatus status) {
     return "Unknown";
 }
 
+NativeIcbStatus native_icb_validate_descriptor(uint32_t command_types,
+                                               uint32_t max_kernel_bind_count,
+                                               uint64_t max_command_count,
+                                               uint32_t storage_mode,
+                                               NativeIcbDescriptorInfo *out_info) {
+    if (out_info) *out_info = {};
+    if (command_types == 0u || (command_types & ~(NATIVE_ICB_CMD_MASK_RENDER |
+                                                  NATIVE_ICB_CMD_MASK_COMPUTE)) != 0u)
+        return NativeIcbStatus::InvalidArg;
+    const bool is_render = (command_types & NATIVE_ICB_CMD_MASK_RENDER) != 0u;
+    const bool is_compute = (command_types & NATIVE_ICB_CMD_MASK_COMPUTE) != 0u;
+    if (is_render == is_compute)
+        return NativeIcbStatus::InvalidArg;
+    if (max_kernel_bind_count > kNativeIcbMaxBufferBindings)
+        return NativeIcbStatus::InvalidArg;
+    if (max_command_count == 0ull || max_command_count > kNativeIcbMaxCommands)
+        return NativeIcbStatus::InvalidArg;
+    if (storage_mode > 3u)
+        return NativeIcbStatus::InvalidArg;
+    if (out_info) {
+        out_info->is_render = is_render;
+        out_info->is_compute = is_compute;
+        out_info->allowed_cmd_mask = is_render ? NATIVE_ICB_CMD_MASK_RENDER
+                                               : NATIVE_ICB_CMD_MASK_COMPUTE;
+        out_info->command_slot_bytes = is_render ? static_cast<uint32_t>(sizeof(NativeIcbDrawSlot))
+                                                 : static_cast<uint32_t>(sizeof(NativeIcbComputeSlot));
+    }
+    return NativeIcbStatus::Ok;
+}
+
+NativeIcbStatus native_icb_validate_cpu_compute_slot(const NativeIcbComputeSlot &slot,
+                                                     uint32_t max_kernel_bind_count,
+                                                     uint32_t max_lds_bytes,
+                                                     uint32_t *out_reason_code) {
+    if (out_reason_code) *out_reason_code = 0u;
+    if ((slot.flags & NATIVE_ICB_SLOT_FLAG_INVALID) != 0u) {
+        if (out_reason_code) *out_reason_code = 1u;
+        return NativeIcbStatus::InvalidSlot;
+    }
+    if (slot.kind == static_cast<uint32_t>(NativeIcbComputeKind::Empty) ||
+        (slot.flags & NATIVE_ICB_SLOT_FLAG_DISABLED) != 0u)
+        return NativeIcbStatus::Ok;
+    if (slot.kind != static_cast<uint32_t>(NativeIcbComputeKind::ConcurrentDispatch) &&
+        slot.kind != static_cast<uint32_t>(NativeIcbComputeKind::ConcurrentDispatchThreads)) {
+        if (out_reason_code) *out_reason_code = 2u;
+        return NativeIcbStatus::InvalidSlot;
+    }
+    if (slot.grid_size[0] == 0u || slot.grid_size[1] == 0u || slot.grid_size[2] == 0u)
+        return NativeIcbStatus::Ok; /* Legal Metal no-op dispatch. */
+    if (slot.threadgroup_size[0] == 0u || slot.threadgroup_size[1] == 0u ||
+        slot.threadgroup_size[2] == 0u) {
+        if (out_reason_code) *out_reason_code = 3u;
+        return NativeIcbStatus::InvalidSlot;
+    }
+    if (slot.threadgroup_size[0] > 1024u || slot.threadgroup_size[1] > 1024u ||
+        slot.threadgroup_size[2] > 1024u) {
+        if (out_reason_code) *out_reason_code = 4u;
+        return NativeIcbStatus::InvalidSlot;
+    }
+    const uint64_t tg_prod = static_cast<uint64_t>(slot.threadgroup_size[0]) *
+                             static_cast<uint64_t>(slot.threadgroup_size[1]) *
+                             static_cast<uint64_t>(slot.threadgroup_size[2]);
+    if (tg_prod > 1024ull) {
+        if (out_reason_code) *out_reason_code = 4u;
+        return NativeIcbStatus::InvalidSlot;
+    }
+    if (slot.kind == static_cast<uint32_t>(NativeIcbComputeKind::ConcurrentDispatch)) {
+        for (int d = 0; d < 3; ++d) {
+            if (static_cast<uint64_t>(slot.grid_size[d]) *
+                    static_cast<uint64_t>(slot.threadgroup_size[d]) >
+                std::numeric_limits<uint32_t>::max()) {
+                if (out_reason_code) *out_reason_code = 4u;
+                return NativeIcbStatus::InvalidSlot;
+            }
+        }
+    }
+    if ((slot.total_tg_mem_bytes & 15u) != 0u) {
+        if (out_reason_code) *out_reason_code = 5u;
+        return NativeIcbStatus::InvalidSlot;
+    }
+    if (slot.total_tg_mem_bytes > GM_NATIVE_GFX12_MAX_LDS_BYTES ||
+        slot.total_tg_mem_bytes > max_lds_bytes) {
+        if (out_reason_code) *out_reason_code = 6u;
+        return NativeIcbStatus::InvalidSlot;
+    }
+    const uint32_t bind_limit = std::min<uint32_t>(max_kernel_bind_count,
+                                                   kNativeIcbMaxBufferBindings);
+    const uint32_t allowed_mask = (bind_limit == 0u)
+                                      ? 0u
+                                      : (bind_limit >= 32u ? 0xFFFFFFFFu : ((1u << bind_limit) - 1u));
+    if ((slot.kernel_bind_mask & ~allowed_mask) != 0u) {
+        if (out_reason_code) *out_reason_code = 7u;
+        return NativeIcbStatus::InvalidSlot;
+    }
+    return NativeIcbStatus::Ok;
+}
+
 bool native_icb_validate_gpu_profile(const gm_native_gpu_profile_t &profile) {
     if (!profile.is_gfx12 || profile.num_se == 0u || profile.num_cu == 0u)
         return false;
@@ -638,6 +735,11 @@ NativeIcbStatus native_icb_validate_compute_pso_mirror(const gm_native_gpu_profi
     if (inline_cnt > 0u && (4u + inline_cnt * 2u) > pso.num_user_sgprs)
         return NativeIcbStatus::InvalidPsoMirror;
     if (pso.max_lds_bytes > GM_NATIVE_GFX12_MAX_LDS_BYTES || (pso.max_lds_bytes & 15u) != 0u)
+        return NativeIcbStatus::InvalidPsoMirror;
+    const uint32_t static_lds_blocks = (pso.rsrc2 >> 15u) & 0x1FFu;
+    if (static_lds_blocks > GM_NATIVE_GFX12_MAX_LDS_BLOCKS ||
+        static_cast<uint64_t>(static_lds_blocks) * 512ull + pso.max_lds_bytes >
+            GM_NATIVE_GFX12_MAX_LDS_BYTES)
         return NativeIcbStatus::InvalidPsoMirror;
     if (!gm_native_gfx12_elf_mach_valid(profile.is_gfx12, pso.elf_e_flags))
         return NativeIcbStatus::InvalidPsoMirror;
@@ -892,12 +994,28 @@ NativeIcbStatus native_icb_expand_compute_ref(const gm_native_gpu_profile_t &pro
                 continue;
             }
 
-            /* Validate threadgroup size & LDS budget. */
+            /* Validate threadgroup size & LDS budget (bytes + 128-block ceiling). */
             const uint32_t tx = s.threadgroup_size[0];
             const uint32_t ty = s.threadgroup_size[1];
             const uint32_t tz = s.threadgroup_size[2];
+            const uint32_t static_lds_blocks = (pso.rsrc2 >> 15u) & 0x1FFu;
+            const uint32_t dyn_lds_blocks = (s.total_tg_mem_bytes + 511u) / 512u;
+            bool grid_overflow = false;
+            if (s.kind == static_cast<uint32_t>(NativeIcbComputeKind::ConcurrentDispatch)) {
+                const uint32_t tg[3] = {tx, ty, tz};
+                for (int d = 0; d < 3; ++d) {
+                    if (static_cast<uint64_t>(s.grid_size[d]) *
+                            static_cast<uint64_t>(tg[d]) >
+                        std::numeric_limits<uint32_t>::max())
+                        grid_overflow = true;
+                }
+            }
             if (tx == 0u || ty == 0u || tz == 0u ||
+                tx > 1024u || ty > 1024u || tz > 1024u ||
                 static_cast<uint64_t>(tx) * static_cast<uint64_t>(ty) * static_cast<uint64_t>(tz) > 1024ull ||
+                grid_overflow || static_lds_blocks > GM_NATIVE_GFX12_MAX_LDS_BLOCKS ||
+                dyn_lds_blocks > GM_NATIVE_GFX12_MAX_LDS_BLOCKS ||
+                static_lds_blocks + dyn_lds_blocks > GM_NATIVE_GFX12_MAX_LDS_BLOCKS ||
                 (s.total_tg_mem_bytes & 15u) != 0u ||
                 s.total_tg_mem_bytes > pso.max_lds_bytes ||
                 s.total_tg_mem_bytes > GM_NATIVE_GFX12_MAX_LDS_BYTES) {
@@ -974,7 +1092,14 @@ NativeIcbStatus native_icb_expand_compute_ref(const gm_native_gpu_profile_t &pro
                 static_cast<uint32_t>((pso.code_va >> 8u) & 0xFFFFFFFFull),
                 static_cast<uint32_t>((pso.code_va >> 40u) & 0xFFull),
             };
-            const uint32_t r12[2] = {pso.rsrc1, pso.rsrc2};
+            uint32_t rsrc2_eff = pso.rsrc2;
+            {
+                const uint32_t mirror_lds_blocks = (pso.rsrc2 >> 15u) & 0x1FFu;
+                const uint32_t dyn_lds_blocks = (s.total_tg_mem_bytes + 511u) / 512u;
+                const uint32_t total_lds_blocks = mirror_lds_blocks + dyn_lds_blocks;
+                rsrc2_eff = (pso.rsrc2 & ~(0x1FFu << 15u)) | (total_lds_blocks << 15u);
+            }
+            const uint32_t r12[2] = {pso.rsrc1, rsrc2_eff};
             const uint32_t tg_total = tx * ty * tz;
             const uint32_t waves_per_wg = (tg_total + pso.wave_size - 1u) / pso.wave_size;
             const uint32_t limits = (pso.compute_resource_limits != 0u)
