@@ -3119,52 +3119,6 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     return submitted;
 }
 
-static BOOL gm_cb_inline_finish_on(void) {
-    static BOOL s_on = NO;
-    static dispatch_once_t s_once;
-    dispatch_once(&s_once, ^{
-        s_on = gm_cb_inline_finish_env_enabled(garnet_getenv("GARNET_INLINE_FINISH")) ? YES : NO;
-    });
-    return s_on;
-}
-
-/* Called under _q->_commitMu after gm_cmd_sched_submit and rdna4ChainIOSurfaceHandoff. commit still
- * holds _heldFlushMu here, so anything that could run client code (handlers, NoCopy deallocators
- * reached through retained resources) must refuse the inline path. */
-- (BOOL)rdna4CanFinishInline:(BOOL)isEmptyCmd GM_OBJC_DIRECT {
-    if (!isEmptyCmd || !gm_cb_inline_finish_on()) return NO;
-    /* Read without _retireMu: rdna4Finish nests _commitMu inside it, and no waiter can retire this
-     * CB before gm_cb_submitted_locked() clears _submissionPending. */
-    gm_cb_inline_finish_facts_t f = {
-        .enabled = true,
-        .is_ws = rdna4_is_ws() ? true : false,
-        .is_empty_cmd = true,
-        .deferred_commit = _asyncCommitted || _scheduleAfterPublish || _isMetal4 || _encErr != nil,
-        .has_callbacks = _completedHandlers.count > 0u || _internalCompletedHandlers.count > 0u ||
-                         _scheduledHandlers.count > 0u || _schedDoneSem != nil,
-        .has_side_effects = _hasWork || _hasPm4Submit || _tailRadvFence != VK_NULL_HANDLE ||
-                            _presentDrawables.count > 0u || _eventSegments.count > 0u ||
-                            _pendingEventSignals.count > 0u || _pendingEventWaits.count > 0u ||
-                            _fenceUpdates.count > 0u || _fenceWaits.count > 0u ||
-                            _iow.count > 0u || _hasIOSWritebacks || _hasIOSUploads ||
-                            _ioAccelWrittenTextures.count > 0u ||
-                            _iosHandoff != nil || _priorIOSurfaceHandoff != nil ||
-                            _retained.count > 0u || _heapRetained.count > 0u || _usedHeaps.count > 0u,
-        .signal_val = _core.signal_val,
-    };
-    f.sole_inflight = gm_cmd_sched_is_sole_inflight(&_q->_sched, &_core);
-    if (f.sole_inflight && f.signal_val != 0ull) {
-        VkSemaphore sem = _core.uses_compute_queue ? _q->_sched.compute_timeline : _q->_sched.gfx_timeline;
-        const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-        if (sem == VK_NULL_HANDLE || !vk->get_semaphore_counter_value ||
-            gm_vk_is_quarantined(&RDNA4R.coreDev) ||
-            vk->get_semaphore_counter_value(RDNA4R.dev, sem, &f.completed_val) != VK_SUCCESS) {
-            return NO;
-        }
-    }
-    return gm_cb_can_finish_inline(&f) ? YES : NO;
-}
-
 - (BOOL)rdna4SubmitCommitted:(NSError **)err GM_OBJC_DIRECT {
     if (rdna4_is_ws()) {
         rdna4_vs_note_submit();
@@ -3891,13 +3845,6 @@ static BOOL gm_cb_inline_finish_on(void) {
                 _schedDoneSem = schedSem;
             }
             [self rdna4ChainIOSurfaceHandoff];
-            if (schedH == nil && [self rdna4CanFinishInline:isEmptyCmd]) {
-                gm_cb_submitted_locked(self);
-                pthread_mutex_unlock(&_q->_commitMu);
-                [self rdna4SetTimelineRetireResult:1];
-                [self rdna4RetireCompleted];
-                return YES;
-            }
             if (_core.signal_val != 0ull) {
                 [_q rdna4EnqueueTimelineRetire:self signalVal:_core.signal_val
                                      isCompute:_core.uses_compute_queue ? YES : NO];
