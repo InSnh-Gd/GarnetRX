@@ -71,6 +71,7 @@ NOARG_TESTS := \
   test-ledger \
   test-logstate \
   test-m2vrt-cutover \
+  test-macho-uuid \
   test-mesh-runtime \
   test-mps-wmma \
   test-mtl4-ml \

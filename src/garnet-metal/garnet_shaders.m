@@ -11,6 +11,7 @@
 #include "garnet_rt_internal.h"
 #include "garnet_shaders_internal.h"
 #include "garnet_glir_bridge.h"
+#include "core/gm_macho_uuid.h"
 #include <dlfcn.h>
 #include <limits.h>
 #ifdef __APPLE__
@@ -663,19 +664,7 @@ GARNET_INTERNAL BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[16]) {
     if (!uuidOut) return NO;
     memset(uuidOut, 0, 16u);
     if (!path || !path[0]) return NO;
-    uint8_t dig[32];
-    gm_sha256_ctx_t ctx;
-    gm_sha256_init(&ctx);
-    NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]
-                                       options:NSDataReadingMappedIfSafe error:NULL];
-    if (d.length) {
-        gm_sha256_update(&ctx, d.bytes, d.length);
-    } else {
-        gm_sha256_update(&ctx, path, strlen(path));
-    }
-    gm_sha256_final(&ctx, dig);
-    memcpy(uuidOut, dig, 16u);
-    return YES;
+    return gm_macho_read_uuid_file(path, uuidOut) == 0 ? YES : NO;
 }
 
 /* ---- GLCoreIR / GLESIR Bitcode Lowering (OpenGL-on-Metal) ---- */
