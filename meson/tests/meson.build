@@ -706,6 +706,7 @@ native_m2_gfx_test = executable(
   files(
     '../../src/garnet-metal/tests/test_native_m2_gfx.cpp',
     '../../src/garnet-metal/native/gm_native_gfx_runner.cpp',
+    '../../src/garnet-metal/native/gm_native_mesh_tess.cpp',
   ),
   include_directories: [inc_garnet_metal, inc_emu_rdna4],
   cpp_args: garnet_host_test_cpp_args,
@@ -876,6 +877,7 @@ native_w1_pm4_fdcc_test = executable(
   files(
     '../../src/garnet-metal/tests/test_native_w1_pm4_fdcc.cpp',
     '../../src/garnet-metal/native/gm_native_gfx_runner.cpp',
+    '../../src/garnet-metal/native/gm_native_mesh_tess.cpp',
   ),
   include_directories: [inc_garnet_metal],
   cpp_args: garnet_host_test_cpp_args,
