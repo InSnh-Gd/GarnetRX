@@ -2538,6 +2538,7 @@ static void gm_open_radv_attempt(void) {
                         freeBytes, &RDNA4R.cachePlan);
 
     gm_platform_ops_t plat = gm_default_platform();
+    plat.defer_pipecache_load = true;
     gm_mesa_cache_env_guard_t mesaEnvGuard;
     gm_mesa_cache_env_init(&mesaEnvGuard);
     if (RDNA4R.cachePlan.mesa_cache_disable) {
@@ -2611,47 +2612,63 @@ static void gm_open_radv_attempt(void) {
                                      RDNA4R.osVersion);
     }
 
-    /* Wire PID-safe pipecache crash sentinel, load persisted or RO-seeded cache, & register exit flush. */
-    if (RDNA4R.cachePlan.pipecache_path[0]) {
-        snprintf(RDNA4R.coreDev.cache_path, sizeof(RDNA4R.coreDev.cache_path),
-                 "%s", RDNA4R.cachePlan.pipecache_path);
-        snprintf(RDNA4R.coreDev.seed_path, sizeof(RDNA4R.coreDev.seed_path),
-                 "%s", RDNA4R.cachePlan.pipecache_ro_seed);
-        RDNA4R.coreDev.disk_cache_enabled = RDNA4R.cachePlan.disk_writes_allowed;
-
-        (void)gm_pipecache_reap_crashed_loading(RDNA4R.cachePlan.pipecache_path, (int)getpid(), NULL);
-        char sentinel[GM_XLATE_PATH_MAX] = { 0 };
-        bool haveSent = (gm_pipecache_loading_begin(RDNA4R.cachePlan.pipecache_path,
-                                                    (int)getpid(), sentinel, sizeof(sentinel)) == 0);
+    /* Wire PID-safe pipecache crash sentinel, load persisted or RO-seeded cache once,
+     * create RDNA4R.coreDev.pc / RDNA4R.pc directly (zero duplicate load or merge), & register exit flush. */
+    {
         uint8_t *blob = NULL;
         size_t blobLen = 0u;
-        int loaded = gm_pipecache_load_blob(&RDNA4R.coreDev, RDNA4R.cachePlan.pipecache_path, &blob, &blobLen);
-        if (loaded != 0 && !rdna4_is_ws() && RDNA4R.cachePlan.pipecache_ro_seed[0]) {
-            loaded = gm_pipecache_load_blob(&RDNA4R.coreDev, RDNA4R.cachePlan.pipecache_ro_seed, &blob, &blobLen);
-            if (loaded == 0) {
-                RDNA4LOG("pipeline cache seeded read-only from %s", RDNA4R.cachePlan.pipecache_ro_seed);
-            }
-        }
-        if (loaded == 0 && blob && blobLen > 0u) {
-            if (rdna4pc_over_cap(blobLen, rdna4_is_ws() ? GM_PIPECACHE_CAP_WS : GM_PIPECACHE_CAP_APP)) {
-                RDNA4LOG("pipeline cache over cap (%zu B); seeded read-only from cache", blobLen);
-            }
-            if (RDNA4R.coreDev.vk.create_pipeline_cache && RDNA4R.coreDev.vk.merge_pipeline_caches) {
-                VkPipelineCacheCreateInfo pcci = {
-                    .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
-                    .initialDataSize = blobLen,
-                    .pInitialData = blob,
-                };
-                VkPipelineCache loadedPc = VK_NULL_HANDLE;
-                if (RDNA4R.coreDev.vk.create_pipeline_cache(RDNA4R.dev, &pcci, NULL, &loadedPc) == VK_SUCCESS) {
-                    (void)RDNA4R.coreDev.vk.merge_pipeline_caches(RDNA4R.dev, RDNA4R.pc, 1u, &loadedPc);
-                    RDNA4R.coreDev.vk.destroy_pipeline_cache(RDNA4R.dev, loadedPc, NULL);
+        char sentinel[GM_XLATE_PATH_MAX] = { 0 };
+        bool haveSent = false;
+        if (RDNA4R.cachePlan.pipecache_path[0]) {
+            snprintf(RDNA4R.coreDev.cache_path, sizeof(RDNA4R.coreDev.cache_path),
+                     "%s", RDNA4R.cachePlan.pipecache_path);
+            snprintf(RDNA4R.coreDev.seed_path, sizeof(RDNA4R.coreDev.seed_path),
+                     "%s", RDNA4R.cachePlan.pipecache_ro_seed);
+            RDNA4R.coreDev.disk_cache_enabled = RDNA4R.cachePlan.disk_writes_allowed;
+
+            (void)gm_pipecache_reap_crashed_loading(RDNA4R.cachePlan.pipecache_path, (int)getpid(), NULL);
+            haveSent = (gm_pipecache_loading_begin(RDNA4R.cachePlan.pipecache_path,
+                                                   (int)getpid(), sentinel, sizeof(sentinel)) == 0);
+            int loaded = gm_pipecache_load_blob(&RDNA4R.coreDev, RDNA4R.cachePlan.pipecache_path, &blob, &blobLen);
+            if (loaded != 0 && !rdna4_is_ws() && RDNA4R.cachePlan.pipecache_ro_seed[0]) {
+                loaded = gm_pipecache_load_blob(&RDNA4R.coreDev, RDNA4R.cachePlan.pipecache_ro_seed, &blob, &blobLen);
+                if (loaded == 0) {
+                    RDNA4LOG("pipeline cache seeded read-only from %s", RDNA4R.cachePlan.pipecache_ro_seed);
                 }
             }
-            free(blob);
+            if (loaded == 0 && blob && blobLen > 0u) {
+                if (rdna4pc_over_cap(blobLen, rdna4_is_ws() ? GM_PIPECACHE_CAP_WS : GM_PIPECACHE_CAP_APP)) {
+                    RDNA4LOG("pipeline cache over cap (%zu B); seeded read-only from cache", blobLen);
+                }
+            } else {
+                free(blob);
+                blob = NULL;
+                blobLen = 0u;
+            }
         }
+        if (RDNA4R.coreDev.vk.create_pipeline_cache) {
+            VkPipelineCacheCreateInfo pcci = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                .initialDataSize = blobLen,
+                .pInitialData = blob,
+            };
+            VkPipelineCache pc = VK_NULL_HANDLE;
+            VkResult pcr = RDNA4R.coreDev.vk.create_pipeline_cache(RDNA4R.dev, &pcci, NULL, &pc);
+            if (pcr != VK_SUCCESS && blobLen > 0u) {
+                pcci.initialDataSize = 0u;
+                pcci.pInitialData = NULL;
+                pcr = RDNA4R.coreDev.vk.create_pipeline_cache(RDNA4R.dev, &pcci, NULL, &pc);
+            }
+            if (pcr == VK_SUCCESS) {
+                RDNA4R.coreDev.pc = pc;
+                RDNA4R.pc = pc;
+            }
+        }
+        free(blob);
         if (haveSent) gm_pipecache_loading_end(sentinel);
-        atexit(gm_atexit_flush_pipecache);
+        if (RDNA4R.cachePlan.pipecache_path[0]) {
+            atexit(gm_atexit_flush_pipecache);
+        }
     }
 
     RDNA4P.on = YES;

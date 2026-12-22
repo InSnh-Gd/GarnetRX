@@ -107,8 +107,10 @@ typedef struct {
     pthread_cond_t           work_cv;
     pthread_cond_t           state_cv;
     pthread_t                workers[GM_PREXLATE_MAX_WORKERS];
+    uint32_t                 target_workers;
     uint32_t                 worker_count;
     uint32_t                 active_workers;
+    size_t                   stack_bytes;
     gm_pretranslate_entry_t *entries;
     uint32_t                 max_entries;
     uint32_t                 max_queued;

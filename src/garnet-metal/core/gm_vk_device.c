@@ -2289,8 +2289,10 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         }
     }
 
-    /* Create VkPipelineCache seeded from per-process cache (or read-only WS cold seed). */
-    if (d->vk.create_pipeline_cache) {
+    /* Create VkPipelineCache seeded from per-process cache (or read-only WS cold seed).
+     * When the caller owns sentinel-guarded cache loading (defer_pipecache_load), skip
+     * the disk read and cache creation here so the blob is loaded exactly once. */
+    if (d->vk.create_pipeline_cache && !d->plat.defer_pipecache_load) {
         uint8_t *seed_blob = NULL;
         size_t seed_len = 0u;
         if (d->disk_cache_enabled) {

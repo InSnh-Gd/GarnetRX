@@ -179,6 +179,16 @@ static void test_pipecache_seatbelt_fsync_and_quarantine(void) {
     gm_vk_device_t dev;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
 
+    /* Verify defer_pipecache_load skips initial VkPipelineCache creation cleanly. */
+    {
+        gm_platform_ops_t dplat = plat;
+        dplat.defer_pipecache_load = true;
+        gm_vk_device_t ddev;
+        assert(gm_vk_device_open(&ddev, &vk, &dplat, false) == VK_SUCCESS);
+        assert(ddev.pc == VK_NULL_HANDLE);
+        gm_vk_device_close(&ddev);
+    }
+
     char tmpl[] = "/tmp/gm-pipecache-XXXXXX";
     char *dir = mkdtemp(tmpl);
     assert(dir != NULL);

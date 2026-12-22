@@ -473,6 +473,7 @@ typedef struct gm_platform_ops {
     void        (*dispatch_bg_fn)(void *ctx, void (*fn)(void *), void *arg);
     void        (*log_fn)(void *ctx, int level, const char *msg);
     const char *(*proc_name_fn)(void *ctx);
+    bool        defer_pipecache_load;
 } gm_platform_ops_t;
 
 /* Monotonic clock fallback using POSIX CLOCK_MONOTONIC. */
