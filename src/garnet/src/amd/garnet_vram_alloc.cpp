@@ -671,7 +671,8 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
 
     const bool isWs = s->ws;
     const bool isApp = s->isApp;
-    const uint64_t align = bo_alloc_align(p.size, p.align, n1c_hugepage_on());
+    // With preferred placement on, 2 MiB alignment is asked for in vram_pool_alloc_locked and may be refused.
+    const uint64_t align = vram_align2m_on() ? p.align : bo_alloc_align(p.size, p.align, n1c_hugepage_on());
     const bool useDcc = p.dcc && n1c_dcc_on();
 
     if (p.kind == kPlaceGtt) {

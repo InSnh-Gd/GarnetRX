@@ -32,6 +32,7 @@ void vram_slab_destroy(GMCContext &gmc);
 // Allocates from the O(1) slab pool when enabled & size/align <= chunkBytes;
 // falls back seamlessly to gmc.vram_alloc / gmc.vram_alloc_hi for >64 MiB or
 // when slab chunks are saturated.
+bool vram_align2m_on(); // boot-arg garnet-align2m=0 disables
 bool vram_pool_alloc_locked(GMCContext &gmc, bool hi, uint64_t bytes, uint64_t align,
                             VRAMAllocation *out);
 

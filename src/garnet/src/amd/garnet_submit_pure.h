@@ -206,6 +206,17 @@ constexpr uint64_t bo_alloc_align(uint64_t size, uint64_t reqAlign, bool hugepag
     return reqAlign;
 }
 
+// Placement preferred for a range-allocated BO, so that its 2 MiB pages can be mapped as huge pages
+// whatever its size is. Not a requirement: a fragmented pool still serves the BO at reqAlign.
+// A size that is not a multiple of 2 MiB leaves a gap, and a BO that no longer fits falls back to
+// system memory, so those sizes stop asking once less than a fifth of the pool is free.
+constexpr uint64_t bo_place_align(uint64_t size, uint64_t reqAlign, uint64_t poolFree, uint64_t poolSize,
+                                  bool align2mOn) {
+    if (!align2mOn || size < kHuge2mBytes || reqAlign >= kHuge2mBytes) return reqAlign;
+    const bool leavesGap = (size & (kHuge2mBytes - 1ull)) != 0ull;
+    return leavesGap && poolFree < poolSize / 5ull ? reqAlign : kHuge2mBytes;
+}
+
 // ---- Seqno ring tagging (bit 62 = Compute, bit 61 = VCN) -------------------
 constexpr bool seq_is_compute(uint64_t seq) {
     return seq != RDNA4N_SEQ_LAST &&

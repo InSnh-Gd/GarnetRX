@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "garnet_app_policy_pure.h"
+#include "amdgpu_vram.h"
 #include "garnet_submit_pure.h"
 
 namespace {
@@ -90,6 +91,29 @@ void test_placement_gtt_and_seq_tags(Suite &s) {
             "visible DCC needs GL2 invalidate on free");
     s.check(bo_alloc_align(4ull << 20, kPage, true) == kHuge2mBytes, "2 MiB-multiple BO promoted to 2 MiB align");
     s.check(bo_alloc_align(4ull << 20, kPage, false) == kPage, "hugepage off preserves 4 KiB align");
+    {
+        const uint64_t pool = 1ull << 30, odd = (65ull << 20) + 0x10000ull;
+        s.check(bo_place_align(odd, 0x10000ull, pool, pool, true) == kHuge2mBytes, "odd-sized BO prefers 2 MiB placement");
+        s.check(bo_place_align(odd, 0x10000ull, pool / 5ull - 1ull, pool, true) == 0x10000ull,
+                "odd-sized BO keeps its alignment in a nearly full pool");
+        s.check(bo_place_align(4ull << 20, kPage, 0ull, pool, true) == kHuge2mBytes,
+                "2 MiB-multiple BO prefers 2 MiB placement at any occupancy");
+        s.check(bo_place_align(odd, 0x10000ull, pool, pool, false) == 0x10000ull, "garnet-align2m=0 keeps the alignment");
+        s.check(bo_place_align(1ull << 20, kPage, pool, pool, true) == kPage, "sub-2 MiB BO is unaffected");
+
+        amdgpu::VRAMBumpAllocator pa;
+        pa.init(0x800000000ull, 16ull << 20);
+        amdgpu::VRAMAllocation x {}, y {}, z {};
+        s.check(pa.alloc(0x10000ull, 0x10000ull, &x) &&
+                    pa.alloc_preferring((5ull << 20) + 0x10000ull, 0x10000ull, kHuge2mBytes, &y) &&
+                    (y.gpu_va & (kHuge2mBytes - 1ull)) == 0ull && y.size == (5ull << 20) + 0x10000ull,
+                "preferred placement aligns the start without growing the size");
+        s.check(pa.alloc_preferring((8ull << 20) + 0x90000ull, 0x10000ull, kHuge2mBytes, &z) &&
+                    (z.gpu_va & (kHuge2mBytes - 1ull)) != 0ull,
+                "a span too small for the placement still serves the request");
+        pa.free(x); pa.free(y); pa.free(z);
+        s.check(pa.bytes_used() == 0ull && pa.largest_free_span() == (16ull << 20), "preferred placements free cleanly");
+    }
 
     // Seqno ring tagging (GFX / Compute / VCN)
     const uint64_t cseq = seq_with_ring(42u, true);
