@@ -7,6 +7,7 @@
  * specialization for pure-native GarnetMetal.bundle.
  */
 #import "gm_native_objc_compiler.h"
+#import "gm_native_objc_binary_archive.h"
 
 #include "gm_native_mtl_apps_state.h"
 
@@ -561,6 +562,63 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
     if (bindings.empty()) specFn.gmMatmulGrid = baseFn.gmMatmulGrid;
     [specFn gmSetFuncConstants:bindings hash:fcHash];
     return specFn;
+}
+
+- (nullable id)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
+                                   error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    if (!descriptor || !descriptor.name) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"newFunctionWithDescriptor: requires a descriptor with a name");
+        }
+        return nil;
+    }
+    id fnObj = nil;
+    NSError *specErr = nil;
+    if (descriptor.constantValues) {
+        fnObj = [self newFunctionWithName:descriptor.name
+                           constantValues:descriptor.constantValues
+                                    error:&specErr];
+    } else {
+        fnObj = [self newFunctionWithName:descriptor.name];
+        if (!fnObj) {
+            specErr = gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithFormat:@"function '%@' not found in library",
+                                              descriptor.name ?: @""]);
+        }
+    }
+    if (![fnObj isKindOfClass:[GarnetNativeFunction class]]) {
+        if (error) *error = specErr;
+        return nil;
+    }
+    auto *fn = static_cast<GarnetNativeFunction *>(fnObj);
+    if (descriptor.binaryArchives.count > 0 && fn.device) {
+        auto core = [fn gmCore];
+        gm::native::ba::ArchiveEnv env;
+        if ([GarnetNativeBinaryArchive gmArchiveEnvForCore:core outEnv:env error:nil]) {
+            gm::native::Sha256Digest key;
+            if ([GarnetNativeBinaryArchive gmBuildFunctionKeyForDescriptor:descriptor
+                                                                    baseFn:fn
+                                                                       env:env
+                                                                    outKey:key]) {
+                for (id archObj in descriptor.binaryArchives) {
+                    if (![archObj isKindOfClass:[GarnetNativeBinaryArchive class]]) {
+                        continue;
+                    }
+                    auto *arch = static_cast<GarnetNativeBinaryArchive *>(archObj);
+                    if (arch.device != fn.device) {
+                        continue;
+                    }
+                    gm::native::ba::ArchiveFunctionPayload fp;
+                    if ([arch gmLookupFunctionPayloadForKey:key outPayload:fp]) {
+                        return fn;
+                    }
+                }
+            }
+        }
+    }
+    return fn;
 }
 
 - (void)newFunctionWithName:(NSString *)name

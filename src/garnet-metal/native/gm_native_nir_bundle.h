@@ -39,10 +39,12 @@ inline constexpr uint32_t kGmnirb1MaxEntries         = 8192u;
  * Bump these whenever Mesa nir_serialize binary encoding (e.g. shader_info /
  * nir_variable_data layout) or the GFX12 Stage Table / User-SGPR ABI changes. */
 inline constexpr uint32_t kGmnirb1NirWireVersion        = 1u;
-inline constexpr uint32_t kGmnirb1Gfx12StageTableAbiVer = 1u;
-inline constexpr uint32_t kGmnirb1Gfx12StageTableBytes  = 416u;
+inline constexpr uint32_t kGmnirb1Gfx12StageTableAbiVer = 2u;
+inline constexpr uint32_t kGmnirb1Gfx12StageTableBytes  = 448u;
 inline constexpr uint32_t kGmnirb1Gfx12GridSizeOffset   = 400u;
 inline constexpr uint32_t kGmnirb1Gfx12Tier2CountOffset = 412u;
+inline constexpr uint32_t kGmnirb1Gfx12NumWorkgroupsOffset = 416u;
+inline constexpr uint32_t kGmnirb1Gfx12LocalSizeOffset  = 432u;
 inline constexpr uint32_t kGmnirb1Gfx12MaxUserSgprs     = 16u;
 inline constexpr uint32_t kGmnirb1Gfx12MaxInlineBuffers = 6u;
 
@@ -147,7 +149,8 @@ private:
 class Gmnirb1Bundle {
 public:
     /* Load and verify a GMNIRB1 bundle from memory.
-     * If expected_mesa_abi_hash != 0, fails closed with AbiMismatch on drift. */
+     * Always verifies the stored hash against the commit-derived wire ABI hash;
+     * if expected_mesa_abi_hash != 0, additionally fails closed on mismatch. */
     Gmnirb1Status load_from_bytes(std::vector<uint8_t> bytes,
                                   uint64_t expected_mesa_abi_hash = 0u);
 

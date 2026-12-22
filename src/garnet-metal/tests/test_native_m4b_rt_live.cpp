@@ -395,7 +395,8 @@ uint32_t planner_default_wg_x(NativeRtBvh8Pass pass) {
 
 bool planner_make_bundle(Gmnirb1Bundle &out, NativeRtBvh8Pass break_pass = NativeRtBvh8Pass::Count,
                          uint32_t break_flags = GMNIRB1_FLAG_NONE, uint32_t break_wg = 0u) {
-    Gmnirb1Builder builder(0xA5A5123456789ABCull, "m4b-planner-regression");
+    const uint64_t kAbi = gmnirb1_compute_wire_abi_hash("m4b-planner-regression");
+    Gmnirb1Builder builder(kAbi, "m4b-planner-regression");
     for (uint8_t p = 0u; p < static_cast<uint8_t>(NativeRtBvh8Pass::Count); ++p) {
         const auto pass = static_cast<NativeRtBvh8Pass>(p);
         Gmnirb1EntryInput in{};
@@ -418,7 +419,7 @@ bool planner_make_bundle(Gmnirb1Bundle &out, NativeRtBvh8Pass break_pass = Nativ
     std::vector<uint8_t> bytes;
     if (builder.finalize(bytes) != Gmnirb1Status::Ok)
         return false;
-    return out.load_from_bytes(std::move(bytes), 0xA5A5123456789ABCull) == Gmnirb1Status::Ok;
+    return out.load_from_bytes(std::move(bytes), kAbi) == Gmnirb1Status::Ok;
 }
 
 void planner_make_shaders(NativeRtBvh8PassShader out[static_cast<size_t>(NativeRtBvh8Pass::Count)]) {

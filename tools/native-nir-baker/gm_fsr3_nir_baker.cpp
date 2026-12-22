@@ -38,7 +38,11 @@ static_assert(kGmStageTableGridSizeOffset == gm::native::kGmnirb1Gfx12GridSizeOf
               "Stage table grid_size offset drift: bump kGmnirb1Gfx12StageTableAbiVer");
 static_assert(kGmStageTableTier2HeapCountOffset == gm::native::kGmnirb1Gfx12Tier2CountOffset,
               "Stage table tier2_count offset drift: bump kGmnirb1Gfx12StageTableAbiVer");
-static_assert(kGmStageTableNumWorkgroupsOffset == gm::native::kGmnirb1Gfx12StageTableBytes,
+static_assert(kGmStageTableNumWorkgroupsOffset == gm::native::kGmnirb1Gfx12NumWorkgroupsOffset,
+              "Stage table num_workgroups offset drift: bump kGmnirb1Gfx12StageTableAbiVer");
+static_assert(kGmStageTableLocalSizeOffset == gm::native::kGmnirb1Gfx12LocalSizeOffset,
+              "Stage table local_size offset drift: bump kGmnirb1Gfx12StageTableAbiVer");
+static_assert(kGmStageTableTotalBytes == gm::native::kGmnirb1Gfx12StageTableBytes,
               "Stage table byte size drift: bump kGmnirb1Gfx12StageTableAbiVer");
 static_assert(kGmGfx12MaxUserSgprs == gm::native::kGmnirb1Gfx12MaxUserSgprs,
               "GFX12 max user SGPRs drift: bump kGmnirb1Gfx12StageTableAbiVer");

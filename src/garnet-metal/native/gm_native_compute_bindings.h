@@ -47,6 +47,15 @@ struct ComputeResources {
     bool hasImages = false;
     bool unsupported = false;
     bool hasInlineSamplers = false;
+    bool hasArgumentBuffer = false;
+
+    /* ICB compute stage-table slots publish only 448 bytes per 512-byte stride
+     * (buffer VAs + grid/workgroup/local-size). Descriptor classes beyond that
+     * budget are rejected fail-closed at ICB mirror registration. */
+    bool icbStageTableSupported() const {
+        return !unsupported && !hasImages && samplerMask == 0u && !hasInlineSamplers &&
+               tensors.mask == 0u && !hasArgumentBuffer;
+    }
 };
 
 // The runner's compact slots only contain buffer VAs and dispatch dimensions.

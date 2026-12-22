@@ -57,6 +57,8 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
 - (nullable id)newFunctionWithName:(NSString *)name
                     constantValues:(id)constantValues
                              error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
+                                   error:(NSError * _Nullable * _Nullable)error;
 - (void)newFunctionWithName:(NSString *)name
              constantValues:(id)constantValues
           completionHandler:(void (^)(id _Nullable function, NSError * _Nullable error))completionHandler;

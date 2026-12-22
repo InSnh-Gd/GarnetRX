@@ -86,7 +86,8 @@ bool build_test_bvh8_bundle(gm::native::Gmnirb1Bundle &out_bundle,
                             gm::native::NativeRtBvh8Pass break_w64_pass = gm::native::NativeRtBvh8Pass::Count,
                             uint32_t break_w64_flags = gm::native::GMNIRB1_FLAG_NONE,
                             uint32_t break_wg_x = 0u) {
-    gm::native::Gmnirb1Builder builder(0xA5A5123456789ABCull, "test-mesa-v27-bvh8");
+    const uint64_t kAbi = gm::native::gmnirb1_compute_wire_abi_hash("test-mesa-v27-bvh8");
+    gm::native::Gmnirb1Builder builder(kAbi, "test-mesa-v27-bvh8");
     for (uint8_t p = 0u; p < static_cast<uint8_t>(gm::native::NativeRtBvh8Pass::Count); ++p) {
         const auto pass = static_cast<gm::native::NativeRtBvh8Pass>(p);
         if (pass == omit_pass)
@@ -119,7 +120,7 @@ bool build_test_bvh8_bundle(gm::native::Gmnirb1Bundle &out_bundle,
         return false;
     if (gm::native::gmnirb1_contains_spirv_magic(bytes.data(), bytes.size()))
         return false;
-    return out_bundle.load_from_bytes(std::move(bytes), 0xA5A5123456789ABCull) ==
+    return out_bundle.load_from_bytes(std::move(bytes), kAbi) ==
            gm::native::Gmnirb1Status::Ok;
 }
 

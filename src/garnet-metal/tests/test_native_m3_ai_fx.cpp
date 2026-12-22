@@ -82,7 +82,7 @@ void test_gmnirb1_cross_os_wire_abi_fingerprint() {
 
     /* Exact golden cross-OS LP64-LE wire-format ABI hash for Mesa 27 commit 6f710eefeb64.
      * Independent of OS preprocessor defines (HAVE_LINUX_*, HAVE_AMDGPU_DARWIN) and Debug/Release. */
-    constexpr uint64_t kGolden = 0xEBB834A05326E448ull;
+    constexpr uint64_t kGolden = 0x95000DEE2B8BC279ull;
 
     const std::string c_short = "6f710eefeb64";
     const std::string c_full = "6f710eefeb64557308b4e72cf53841be4510c399";
@@ -125,6 +125,18 @@ void test_gmnirb1_cross_os_wire_abi_fingerprint() {
         Gmnirb1Bundle ok_loaded;
         EXPECT(ok_loaded.load_from_bytes(out, h_short) == Gmnirb1Status::Ok, "cross-SHA wire ABI loads");
         EXPECT(ok_loaded.mesa_commit() == "6f710eefeb64", "stored commit is normalized");
+        Gmnirb1Bundle auto_loaded;
+        EXPECT(auto_loaded.load_from_bytes(out, 0u) == Gmnirb1Status::Ok,
+               "expected=0 still verifies commit-derived wire ABI hash");
+        /* Stale v1 Stage Table ABI bundle must fail closed on default production load. */
+        Gmnirb1Builder stale_b(0x034D8F7670A16AC5ull, c_short);
+        EXPECT(stale_b.add_entry(e) == Gmnirb1Status::Ok, "add probe to stale bundle");
+        std::vector<uint8_t> stale_out;
+        EXPECT(stale_b.finalize(stale_out) == Gmnirb1Status::Ok, "finalize stale v1 bundle");
+        Gmnirb1Bundle stale_loaded;
+        EXPECT(stale_loaded.load_from_bytes(std::move(stale_out), 0u) ==
+                   Gmnirb1Status::AbiMismatch,
+               "stale v1 bundle rejected with expected=0");
 
         /* Simulated Linux Release vs macOS Release GARNET_MESA_ABI_HASH mismatch must fail closed */
         Gmnirb1Bundle bad_linux;
@@ -146,7 +158,7 @@ void test_gmnirb1_cross_os_wire_abi_fingerprint() {
 void test_gmnirb1_container_and_fail_closed() {
     using namespace gm::native;
 
-    constexpr uint64_t kAbi = 0xDE6024E0690B3CF2ull;
+    const uint64_t kAbi = gmnirb1_compute_wire_abi_hash("6f710eefeb64");
     Gmnirb1Builder b(kAbi, "6f710eefeb64");
 
     /* 1. Reject SPIR-V magic in payload (both LE and BE) */
@@ -706,7 +718,8 @@ void test_fsr3_zero_spirv_layout_and_planner() {
     EXPECT(!native_fsr3_decode_layout(bad_magic.data(), bad_magic.size(), decoded), "reject bad GMFL1 magic");
 
     /* 3. End-to-end GMNIRB1 bundle with ClassB_Fx NIR + ClassB_FxMeta layout + optical_search_wave override */
-    Gmnirb1Builder b(0xFEEDFACECAFEBABEull, "6f710eefeb64557308b4e72cf53841be4510c399");
+    const uint64_t kFsrAbi = gmnirb1_compute_wire_abi_hash("6f710eefeb64557308b4e72cf53841be4510c399");
+    Gmnirb1Builder b(kFsrAbi, "6f710eefeb64557308b4e72cf53841be4510c399");
     Gmnirb1EntryInput nir_in{};
     nir_in.name = of_sel.nir_entry_name;
     nir_in.kind = Gmnirb1ShaderKind::ClassB_Fx;
@@ -729,7 +742,7 @@ void test_fsr3_zero_spirv_layout_and_planner() {
     EXPECT(!gmnirb1_contains_spirv_magic(blob.data(), blob.size()), "zero SPIR-V in fsr3 bundle");
 
     Gmnirb1Bundle loaded;
-    EXPECT(loaded.load_from_bytes(blob, 0xFEEDFACECAFEBABEull) == Gmnirb1Status::Ok, "load fsr3 bundle");
+    EXPECT(loaded.load_from_bytes(blob, kFsrAbi) == Gmnirb1Status::Ok, "load fsr3 bundle");
 
     const uint32_t groups[3] = {120u, 68u, 1u};
     NativeFsr3DispatchPlan plan{};
@@ -748,7 +761,7 @@ void test_fsr3_zero_spirv_layout_and_planner() {
 
     /* Fail-closed: conflicting WAVE32|WAVE64 flags & TOC/GMFL1 workgroup mismatch */
     {
-        Gmnirb1Builder b_bad(0xFEEDFACECAFEBABEull, "6f710eefeb64");
+        Gmnirb1Builder b_bad(kFsrAbi, "6f710eefeb64");
         Gmnirb1EntryInput bad_nir = nir_in;
         bad_nir.flags = GMNIRB1_FLAG_REQUIRE_WAVE32 | GMNIRB1_FLAG_REQUIRE_WAVE64;
         EXPECT(b_bad.add_entry(bad_nir) == Gmnirb1Status::Ok, "add conflicting flags nir");
@@ -756,11 +769,11 @@ void test_fsr3_zero_spirv_layout_and_planner() {
         std::vector<uint8_t> bad_blob;
         EXPECT(b_bad.finalize(bad_blob) == Gmnirb1Status::Ok, "finalize conflicting flags");
         Gmnirb1Bundle bad_loaded;
-        EXPECT(bad_loaded.load_from_bytes(bad_blob, 0xFEEDFACECAFEBABEull) == Gmnirb1Status::Ok, "load conflicting flags");
+        EXPECT(bad_loaded.load_from_bytes(bad_blob, kFsrAbi) == Gmnirb1Status::Ok, "load conflicting flags");
         EXPECT(!native_fsr3_plan_dispatch(bad_loaded, NativeFsr3Effect::OpticalFlow, 4u, 0x03u, groups, 0u, plan),
                "reject conflicting WAVE32|WAVE64 flags");
 
-        Gmnirb1Builder b_wg(0xFEEDFACECAFEBABEull, "6f710eefeb64");
+        Gmnirb1Builder b_wg(kFsrAbi, "6f710eefeb64");
         Gmnirb1EntryInput wg_nir = nir_in;
         wg_nir.workgroup_size[0] = 16u;
         EXPECT(b_wg.add_entry(wg_nir) == Gmnirb1Status::Ok, "add mismatched wg nir");
@@ -768,7 +781,7 @@ void test_fsr3_zero_spirv_layout_and_planner() {
         std::vector<uint8_t> wg_blob;
         EXPECT(b_wg.finalize(wg_blob) == Gmnirb1Status::Ok, "finalize mismatched wg");
         Gmnirb1Bundle wg_loaded;
-        EXPECT(wg_loaded.load_from_bytes(wg_blob, 0xFEEDFACECAFEBABEull) == Gmnirb1Status::Ok, "load mismatched wg");
+        EXPECT(wg_loaded.load_from_bytes(wg_blob, kFsrAbi) == Gmnirb1Status::Ok, "load mismatched wg");
         EXPECT(!native_fsr3_plan_dispatch(wg_loaded, NativeFsr3Effect::OpticalFlow, 4u, 0x03u, groups, 0u, plan),
                "reject TOC vs GMFL1 workgroup mismatch");
     }

@@ -235,6 +235,8 @@ uint64_t gmnirb1_compute_wire_abi_hash(const std::string &mesa_commit,
     hash_u32(kGmnirb1Gfx12StageTableBytes);
     hash_u32(kGmnirb1Gfx12GridSizeOffset);
     hash_u32(kGmnirb1Gfx12Tier2CountOffset);
+    hash_u32(kGmnirb1Gfx12NumWorkgroupsOffset);
+    hash_u32(kGmnirb1Gfx12LocalSizeOffset);
     hash_u32(kGmnirb1Gfx12MaxUserSgprs);
     hash_u32(kGmnirb1Gfx12MaxInlineBuffers);
     hash_u32(is_little_endian());
@@ -405,8 +407,6 @@ Gmnirb1Status Gmnirb1Bundle::load_from_bytes(std::vector<uint8_t> bytes,
 
     if (abi_hash == 0u)
         return Gmnirb1Status::AbiMismatch;
-    if (expected_mesa_abi_hash != 0u && abi_hash != expected_mesa_abi_hash)
-        return Gmnirb1Status::AbiMismatch;
 
     /* Verify full-file SHA-256 (with header [56..87] treated as zero). */
     Gmnirb1Sha256 stored_hash = {};
@@ -425,6 +425,15 @@ Gmnirb1Status Gmnirb1Bundle::load_from_bytes(std::vector<uint8_t> bytes,
     while (clen < 40u && hdr[88u + clen] != 0u)
         ++clen;
     std::string commit_str(reinterpret_cast<const char *>(hdr + 88u), clen);
+
+    /* Always verify the stored hash against the commit-derived wire ABI hash.
+     * Production loaders pass expected=0, so trusting the stored value alone
+     * would accept stale bundles baked under an older Stage Table ABI. */
+    const uint64_t derived_hash = gmnirb1_compute_wire_abi_hash(commit_str);
+    if (derived_hash == 0u || abi_hash != derived_hash)
+        return Gmnirb1Status::AbiMismatch;
+    if (expected_mesa_abi_hash != 0u && abi_hash != expected_mesa_abi_hash)
+        return Gmnirb1Status::AbiMismatch;
 
     std::vector<Gmnirb1EntryView> parsed;
     parsed.reserve(entry_count);

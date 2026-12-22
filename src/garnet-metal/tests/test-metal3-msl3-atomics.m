@@ -517,6 +517,8 @@ static void runBfloat(id<MTLDevice> dev, id<MTLCommandQueue> q) {
                     [NSString stringWithFormat:@"bfloat muladd[%lu][%d] got=0x%04x(%g) expMulAdd=0x%04x(%g) expFma=0x%04x(%g)",
                      (unsigned long)i, c, g, bf16_to_f32(g),
                      expMulAdd, bf16_to_f32(expMulAdd), expFma, bf16_to_f32(expFma)]);
+            if (i == 31u && c == 1)
+                require(g == 0x3EE4u, @"bfloat exact RNE midpoint must round to 0x3ee4");
         }
         // back = bfloat(half(fma.x)): since fma.x is well within half range, bf16 -> fp16 -> bf16 stays within 1 ULP.
         uint16_t expBack = gotFma[i * 4 + 0];
@@ -908,6 +910,7 @@ static void runSimdShuffleFill(id<MTLDevice> dev, id<MTLCommandQueue> q) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IONBF, 0);
+        alarm(300);
         if (argc != 2) {
             fprintf(stderr, "Usage: %s BUNDLE|--reference\n", argv[0]);
             return 2;
