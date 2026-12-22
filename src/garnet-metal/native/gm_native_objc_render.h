@@ -25,6 +25,10 @@ NS_ASSUME_NONNULL_BEGIN
 @class GarnetNativeRenderPipelineState;
 @class GarnetNativeRenderCommandEncoder;
 
+namespace gm::native::ba {
+struct ArchiveRenderPayload;
+}
+
 __attribute__((visibility("hidden")))
 @interface GarnetNativeRenderPipelineState : NSObject
 
@@ -37,6 +41,16 @@ __attribute__((visibility("hidden")))
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
                                device:(GarnetDevice *)device
                            descriptor:(id)descriptor
+                                error:(NSError * _Nullable * _Nullable)error;
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                    outArchivePayload:(gm::native::ba::ArchiveRenderPayload * _Nullable)outPayload
+                                error:(NSError * _Nullable * _Nullable)error;
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                       archivePayload:(const gm::native::ba::ArchiveRenderPayload &)payload
                                 error:(NSError * _Nullable * _Nullable)error;
 
 - (const gm_native_gfx_pipeline_state_t &)gmGfxPipelineState;
@@ -52,11 +66,14 @@ __attribute__((visibility("hidden")))
 - (uint32_t)gmVsNumVgprs;
 - (uint32_t)gmFsNumVgprs;
 - (uint32_t)gmVsLdsBytes;
+- (uint32_t)gmMaxScratchBytesPerWave;
 - (uint32_t)gmSampleCount;
 - (BOOL)gmAlphaToCoverage;
 - (BOOL)gmAlphaToOne;
 - (BOOL)gmFsUsesDiscard;
 - (BOOL)gmFsWritesDepth;
+- (nullable id)functionHandleWithFunction:(id)function stage:(MTLRenderStages)stage;
+- (nullable id)newVisibleFunctionTableWithDescriptor:(id)descriptor stage:(MTLRenderStages)stage;
 
 @end
 
@@ -91,12 +108,52 @@ __attribute__((visibility("hidden")))
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
 - (void)setVertexTexture:(nullable id)texture atIndex:(NSUInteger)index;
 - (void)setVertexSamplerState:(nullable id)sampler atIndex:(NSUInteger)index;
+- (void)setVertexVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex;
+- (void)setVertexVisibleFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)tables
+                       withBufferRange:(NSRange)range;
+- (void)setVertexAccelerationStructure:(nullable id)accelerationStructure
+                         atBufferIndex:(NSUInteger)bufferIndex;
 
 - (void)setFragmentBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
 - (void)setFragmentTexture:(nullable id)texture atIndex:(NSUInteger)index;
 - (void)setFragmentSamplerState:(nullable id)sampler atIndex:(NSUInteger)index;
+- (void)setFragmentVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex;
+- (void)setFragmentVisibleFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)tables
+                         withBufferRange:(NSRange)range;
+- (void)setFragmentAccelerationStructure:(nullable id)accelerationStructure
+                           atBufferIndex:(NSUInteger)bufferIndex;
+- (void)useResource:(nullable id)resource usage:(MTLResourceUsage)usage;
+- (void)useResources:(const id _Nullable __unsafe_unretained * _Nullable)resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage;
+
+- (void)setVertexAmplificationCount:(NSUInteger)count
+                       viewMappings:(const MTLVertexAmplificationViewMapping * _Nullable)viewMappings;
+
+- (void)setMeshBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setMeshBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setMeshBuffers:(const id _Nullable __unsafe_unretained * _Nullable)buffers
+               offsets:(const NSUInteger * _Nullable)offsets
+             withRange:(NSRange)range;
+- (void)setMeshBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
+- (void)setMeshTexture:(nullable id)texture atIndex:(NSUInteger)index;
+- (void)setMeshTextures:(const id _Nullable __unsafe_unretained * _Nullable)textures
+              withRange:(NSRange)range;
+- (void)setMeshSamplerState:(nullable id)sampler atIndex:(NSUInteger)index;
+- (void)setMeshSamplerStates:(const id _Nullable __unsafe_unretained * _Nullable)samplers
+                   withRange:(NSRange)range;
+- (void)setMeshVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex;
+- (void)setMeshIntersectionFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex;
+- (void)setMeshAccelerationStructure:(nullable id)as atBufferIndex:(NSUInteger)bufferIndex;
+- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid
+ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+   threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup;
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                   threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+                     threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup;
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
            vertexStart:(NSUInteger)vertexStart

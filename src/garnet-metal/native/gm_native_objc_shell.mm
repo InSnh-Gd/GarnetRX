@@ -11,17 +11,24 @@
  * selectors fail closed with UNSUPPORTED telemetry.
  */
 #import "gm_native_objc_shell.h"
+#import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_compiler.h"
+#import "gm_native_objc_counters.h"
 #import "gm_native_objc_drawable.h"
 #import "gm_native_objc_heap.h"
+#import "gm_native_objc_io_queue.h"
+#import "gm_native_objc_mesh.h"
 #import "gm_native_objc_objects.h"
 #import "gm_native_objc_render.h"
+#import "gm_native_objc_rt.h"
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
+#import "gm_native_objc_vft.h"
 
 #include "gm_native_compute_runner.h"
 #include "gm_native_gfx_runner.h"
 #include "gm_native_icb.h"
+#import "gm_native_objc_icb.h"
 #include "gm_native_mem.h"
 #include "gm_native_mesh_tess.h"
 #include "gm_native_mtl_state.h"
@@ -65,6 +72,31 @@ static NSString *bar_class_name(gm::native::BarClass bc) {
     default:
         return @"Unknown";
     }
+}
+
+static bool linked_functions_non_empty(MTLLinkedFunctions *linked) {
+    if (!linked) {
+        return false;
+    }
+    return linked.functions.count > 0 ||
+           linked.privateFunctions.count > 0 ||
+           linked.binaryFunctions.count > 0 ||
+           linked.groups.count > 0;
+}
+
+static bool render_desc_has_linked_functions(MTLRenderPipelineDescriptor *rpd) {
+    if (!rpd) {
+        return false;
+    }
+    if ([rpd respondsToSelector:@selector(vertexLinkedFunctions)] &&
+        linked_functions_non_empty(rpd.vertexLinkedFunctions)) {
+        return true;
+    }
+    if ([rpd respondsToSelector:@selector(fragmentLinkedFunctions)] &&
+        linked_functions_non_empty(rpd.fragmentLinkedFunctions)) {
+        return true;
+    }
+    return false;
 }
 
 static NSDictionary<NSString *, id> *build_subsystem_snapshot(
@@ -317,8 +349,14 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
      * supportsMetal3, and supportsMac2 never claim unimplemented conformance. */
     caps.tiled_blit_ready = false;
     caps.sparse_heap_ready = false;
-    caps.mesh_tess_ready = false;
-    caps.rt_ready = false;
+    caps.mesh_tess_ready = gm::native::mesh::native_mesh_ready(
+        caps.is_window_server,
+        std::getenv("GARNET_NATIVE_MESH"),
+        false);
+    caps.rt_ready = gm::native::rt::native_rt_ready(
+        gm::native::mtl::is_current_process_window_server(),
+        std::getenv("GARNET_NATIVE_RT"),
+        _core && _ready && [GarnetNativeRtBundleRuntime hasValidBundleForCore:_core]);
     caps.fx_ready = false;
     caps.wmma_ready = false;
     return caps;
@@ -326,6 +364,30 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
 
 - (BOOL)supportsRaytracing {
     return [self gmCapabilityMatrix].rt_ready ? YES : NO;
+}
+
+- (BOOL)supportsRaytracingFromRender {
+    return NO;
+}
+
+- (BOOL)supportsFunctionPointers {
+    return gm::native::vft::native_vft_ready(
+               gm::native::mtl::is_current_process_window_server(),
+               std::getenv("GARNET_NATIVE_VFT"))
+               ? YES
+               : NO;
+}
+
+- (BOOL)supportsFunctionPointersFromRender {
+    return gm::native::vft::native_vft_ready(
+               gm::native::mtl::is_current_process_window_server(),
+               std::getenv("GARNET_NATIVE_VFT"))
+               ? YES
+               : NO;
+}
+
+- (BOOL)supportsPrimitiveMotionBlur {
+    return NO;
 }
 
 - (NSUInteger)currentAllocatedSize {
@@ -367,6 +429,10 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     if ([descriptor isKindOfClass:MTLPrimitiveAccelerationStructureDescriptor.class]) {
         MTLPrimitiveAccelerationStructureDescriptor *primitive =
             (MTLPrimitiveAccelerationStructureDescriptor *)descriptor;
+        if (!gm::native::rt::validate_motion_keyframes(
+                static_cast<uint64_t>(primitive.motionKeyframeCount))) {
+            return zero;
+        }
         NSArray<MTLAccelerationStructureGeometryDescriptor *> *geometries =
             primitive.geometryDescriptors;
         if (geometries.count == 0) {
@@ -459,13 +525,25 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         return zero;
     }
 
+    const bool isTlas = (req.level == gm::native::NativeRtAsLevel::Tlas);
+    const uint64_t buildScratch =
+        gm::native::rt::reported_scratch_size_with_align_slack(plan.build_scratch_bytes);
+    if (plan.build_scratch_bytes > 0ull && buildScratch == 0ull) {
+        return zero;
+    }
+    uint64_t refitScratch = 0ull;
+    if (req.usage_flags & gm::native::NATIVE_RT_USAGE_ALLOW_REFIT) {
+        const uint64_t rawRefit = gm::native::rt::effective_refit_scratch_bytes(
+            isTlas, plan.update_scratch_bytes, plan.build_scratch_bytes);
+        refitScratch = gm::native::rt::reported_scratch_size_with_align_slack(rawRefit);
+        if (rawRefit > 0ull && refitScratch == 0ull) {
+            return zero;
+        }
+    }
     MTLAccelerationStructureSizes sizes = {0, 0, 0};
     sizes.accelerationStructureSize = (NSUInteger)plan.result_bytes;
-    sizes.buildScratchBufferSize = (NSUInteger)plan.build_scratch_bytes;
-    sizes.refitScratchBufferSize =
-        (req.usage_flags & gm::native::NATIVE_RT_USAGE_ALLOW_REFIT)
-            ? (NSUInteger)plan.update_scratch_bytes
-            : 0u;
+    sizes.buildScratchBufferSize = (NSUInteger)buildScratch;
+    sizes.refitScratchBufferSize = (NSUInteger)refitScratch;
     return sizes;
 }
 
@@ -509,6 +587,27 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     }
     return gm::native::mtl::eval_supports_gpu_family(
                static_cast<int64_t>(gpuFamily), caps, env) ? YES : NO;
+}
+
+- (NSArray<id<MTLCounterSet>> *)counterSets {
+    return gm::native::mtl::device_counter_sets(_core);
+}
+
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint {
+    return gm::native::mtl::device_supports_counter_sampling(_core, samplingPoint);
+}
+
+- (nullable id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor
+                                                                     error:(NSError * _Nullable * _Nullable)error {
+    return gm::native::mtl::device_new_counter_sample_buffer(_core, self, descriptor, error);
+}
+
+- (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp {
+    gm::native::mtl::device_sample_timestamps(_core, cpuTimestamp, gpuTimestamp);
+}
+
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count {
+    return gm::native::native_vertex_amp_supported_count(static_cast<uint64_t>(count)) ? YES : NO;
 }
 
 - (uint64_t)unsupportedSelectorCalls {
@@ -867,13 +966,57 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         if (stage.attributes[i].format != MTLAttributeFormatInvalid)
             return [self unsupportedSelector:_cmd error:error];
     }
-    if (descriptor.supportIndirectCommandBuffers ||
-        descriptor.preloadedLibraries.count || descriptor.binaryArchives.count ||
-        linked.functions.count || linked.binaryFunctions.count || linked.groups.count ||
-        linked.privateFunctions.count || descriptor.maxTotalThreadsPerThreadgroup) {
+    if (descriptor.preloadedLibraries.count ||
+        linked.binaryFunctions.count || linked.groups.count ||
+        descriptor.maxTotalThreadsPerThreadgroup) {
         return [self unsupportedSelector:_cmd error:error];
     }
-    return [self newComputePipelineStateWithFunction:fn error:error];
+    NSMutableArray<id> *linkedFuncs = nil;
+    if (linked.functions.count || linked.privateFunctions.count) {
+        if (!gm::native::vft::native_vft_enabled(std::getenv("GARNET_NATIVE_VFT"))) {
+            return [self unsupportedSelector:_cmd error:error];
+        }
+        linkedFuncs = [NSMutableArray array];
+        if (linked.functions.count) [linkedFuncs addObjectsFromArray:linked.functions];
+        if (linked.privateFunctions.count) [linkedFuncs addObjectsFromArray:linked.privateFunctions];
+    }
+    if (!linkedFuncs && descriptor.binaryArchives.count > 0) {
+        gm::native::ba::ArchiveEnv env;
+        if ([GarnetNativeBinaryArchive gmArchiveEnvForCore:_core outEnv:env error:nil]) {
+            gm::native::Sha256Digest key;
+            if ([GarnetNativeBinaryArchive gmBuildComputeKeyForFunction:static_cast<GarnetNativeFunction *>(fn)
+                                                             supportIcb:(descriptor.supportIndirectCommandBuffers ? YES : NO)
+                                                                    env:env
+                                                                 outKey:key]) {
+                for (id archObj in descriptor.binaryArchives) {
+                    if (![archObj isKindOfClass:[GarnetNativeBinaryArchive class]]) {
+                        continue;
+                    }
+                    auto *arch = static_cast<GarnetNativeBinaryArchive *>(archObj);
+                    if (arch.device != self) {
+                        continue;
+                    }
+                    gm::native::ba::ArchiveComputePayload payload;
+                    if ([arch gmLookupComputePayloadForKey:key outPayload:payload]) {
+                        return [[GarnetNativeComputePipelineState alloc]
+                            initWithCore:_core
+                                  device:self
+                                function:static_cast<GarnetNativeFunction *>(fn)
+           supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : NO)
+                          archivePayload:payload
+                                   error:error];
+                    }
+                }
+            }
+        }
+    }
+    return [[GarnetNativeComputePipelineState alloc]
+        initWithCore:_core
+              device:self
+            function:static_cast<GarnetNativeFunction *>(fn)
+     linkedFunctions:linkedFuncs
+supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : NO)
+               error:error];
 }
 
 - (nullable id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -889,6 +1032,73 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     }
     if (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) {
         return [self unsupportedSelector:_cmd error:error];
+    }
+    if (options & MTLPipelineOptionFailOnBinaryArchiveMiss) {
+        id<MTLFunction> fn = descriptor.computeFunction;
+        if (![fn isKindOfClass:[GarnetNativeFunction class]] ||
+            (id)fn.device != self || fn.functionType != MTLFunctionTypeKernel) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"FailOnBinaryArchiveMiss: invalid computeFunction"];
+            }
+            return nil;
+        }
+        if (linked_functions_non_empty(descriptor.linkedFunctions)) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"FailOnBinaryArchiveMiss: linkedFunctions are unsupported in binary archives"];
+            }
+            return nil;
+        }
+        if (descriptor.binaryArchives.count == 0) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"FailOnBinaryArchiveMiss: no binaryArchives provided"];
+            }
+            return nil;
+        }
+        gm::native::ba::ArchiveEnv env;
+        gm::native::Sha256Digest key;
+        if (![GarnetNativeBinaryArchive gmArchiveEnvForCore:_core outEnv:env error:error] ||
+            ![GarnetNativeBinaryArchive gmBuildComputeKeyForFunction:static_cast<GarnetNativeFunction *>(fn)
+                                                          supportIcb:(descriptor.supportIndirectCommandBuffers ? YES : NO)
+                                                                 env:env
+                                                              outKey:key]) {
+            if (error && !*error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"FailOnBinaryArchiveMiss: failed building compute key"];
+            }
+            return nil;
+        }
+        for (id archObj in descriptor.binaryArchives) {
+            if (![archObj isKindOfClass:[GarnetNativeBinaryArchive class]]) {
+                continue;
+            }
+            auto *arch = static_cast<GarnetNativeBinaryArchive *>(archObj);
+            if (arch.device != self) {
+                continue;
+            }
+            gm::native::ba::ArchiveComputePayload payload;
+            if ([arch gmLookupComputePayloadForKey:key outPayload:payload]) {
+                return [[GarnetNativeComputePipelineState alloc]
+                    initWithCore:_core
+                          device:self
+                        function:static_cast<GarnetNativeFunction *>(fn)
+   supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : NO)
+                  archivePayload:payload
+                           error:error];
+            }
+        }
+        if (error) {
+            *error = [GarnetNativeBinaryArchive
+                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                              detail:@"MTLPipelineOptionFailOnBinaryArchiveMiss: compute pipeline not found in binaryArchives"];
+        }
+        return nil;
     }
     return [self newComputePipelineStateWithDescriptor:descriptor error:error];
 }
@@ -981,12 +1191,41 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
 
 - (nullable id)newRenderPipelineStateWithDescriptor:(id)descriptor
                                               error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
     if (!_core || !_ready) {
         if (error) {
             *error = make_native_error(GMNativeMetalErrorInitFailed,
                                        @"GarnetDevice is not initialized");
         }
         return nil;
+    }
+    if ([descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]]) {
+        auto *rpd = static_cast<MTLRenderPipelineDescriptor *>(descriptor);
+        if (!render_desc_has_linked_functions(rpd) && rpd.binaryArchives.count > 0) {
+            gm::native::ba::ArchiveEnv env;
+            gm::native::Sha256Digest key;
+            if ([GarnetNativeBinaryArchive gmArchiveEnvForCore:_core outEnv:env error:nil] &&
+                [GarnetNativeBinaryArchive gmBuildRenderKeyForDescriptor:rpd env:env outKey:key]) {
+                for (id archObj in rpd.binaryArchives) {
+                    if (![archObj isKindOfClass:[GarnetNativeBinaryArchive class]]) {
+                        continue;
+                    }
+                    auto *arch = static_cast<GarnetNativeBinaryArchive *>(archObj);
+                    if (arch.device != self) {
+                        continue;
+                    }
+                    gm::native::ba::ArchiveRenderPayload payload;
+                    if ([arch gmLookupRenderPayloadForKey:key outPayload:payload]) {
+                        return [[GarnetNativeRenderPipelineState alloc]
+                            initWithCore:_core
+                                  device:self
+                              descriptor:rpd
+                          archivePayload:payload
+                                   error:error];
+                    }
+                }
+            }
+        }
     }
     return [[GarnetNativeRenderPipelineState alloc] initWithCore:_core
                                                           device:self
@@ -1001,10 +1240,113 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     if (reflection) {
         *reflection = nil;
     }
+    if (error) {
+        *error = nil;
+    }
     if (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) {
         return [self unsupportedSelector:_cmd error:error];
     }
+    if (options & MTLPipelineOptionFailOnBinaryArchiveMiss) {
+        if (!_core || !_ready || ![descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]]) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"FailOnBinaryArchiveMiss: invalid render pipeline descriptor"];
+            }
+            return nil;
+        }
+        auto *rpd = static_cast<MTLRenderPipelineDescriptor *>(descriptor);
+        if (render_desc_has_linked_functions(rpd)) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"FailOnBinaryArchiveMiss: linkedFunctions are unsupported in binary archives"];
+            }
+            return nil;
+        }
+        if (rpd.binaryArchives.count == 0) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"FailOnBinaryArchiveMiss: no binaryArchives provided"];
+            }
+            return nil;
+        }
+        gm::native::ba::ArchiveEnv env;
+        gm::native::Sha256Digest key;
+        if (![GarnetNativeBinaryArchive gmArchiveEnvForCore:_core outEnv:env error:error] ||
+            ![GarnetNativeBinaryArchive gmBuildRenderKeyForDescriptor:rpd env:env outKey:key]) {
+            if (error && !*error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"FailOnBinaryArchiveMiss: failed building render key"];
+            }
+            return nil;
+        }
+        for (id archObj in rpd.binaryArchives) {
+            if (![archObj isKindOfClass:[GarnetNativeBinaryArchive class]]) {
+                continue;
+            }
+            auto *arch = static_cast<GarnetNativeBinaryArchive *>(archObj);
+            if (arch.device != self) {
+                continue;
+            }
+            gm::native::ba::ArchiveRenderPayload payload;
+            if ([arch gmLookupRenderPayloadForKey:key outPayload:payload]) {
+                return [[GarnetNativeRenderPipelineState alloc]
+                    initWithCore:_core
+                          device:self
+                      descriptor:rpd
+                  archivePayload:payload
+                           error:error];
+            }
+        }
+        if (error) {
+            *error = [GarnetNativeBinaryArchive
+                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                              detail:@"MTLPipelineOptionFailOnBinaryArchiveMiss: render pipeline not found in binaryArchives"];
+        }
+        return nil;
+    }
     return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+}
+
+- (nullable id)newRenderPipelineStateWithMeshDescriptor:(id)descriptor
+                                                options:(MTLPipelineOption)options
+                                             reflection:(MTLAutoreleasedRenderPipelineReflection _Nullable * _Nullable)reflection
+                                                  error:(NSError * _Nullable * _Nullable)error API_AVAILABLE(macos(13.0)) {
+    if (reflection) {
+        *reflection = nil;
+    }
+    if (error) {
+        *error = nil;
+    }
+    if (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) {
+        return [self unsupportedSelector:_cmd error:error];
+    }
+    if (!_core || !_ready) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(2, @"device core unavailable for mesh pipeline");
+        }
+        return nil;
+    }
+    return [[GarnetNativeMeshRenderPipelineState alloc] initWithCore:_core
+                                                              device:self
+                                                          descriptor:descriptor
+                                                               error:error];
+}
+
+- (void)newRenderPipelineStateWithMeshDescriptor:(id)descriptor
+                                         options:(MTLPipelineOption)options
+                               completionHandler:(void (^)(id _Nullable, MTLRenderPipelineReflection * _Nullable, NSError * _Nullable))completionHandler API_AVAILABLE(macos(13.0)) {
+    if (!completionHandler) return;
+    NSError *err = nil;
+    MTLRenderPipelineReflection *refl = nil;
+    id pso = [self newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                    options:options
+                                                 reflection:&refl
+                                                      error:&err];
+    completionHandler(pso, refl, err);
 }
 
 - (nullable id)newDrawableWithIOSurface:(IOSurfaceRef)iosurface
@@ -1146,18 +1488,115 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     return [[GarnetNativeFence alloc] initWithDevice:self];
 }
 
+- (nullable id)newIOFileHandleWithURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error {
+    if (!_core || !_ready || !gm::native::io::native_io_queue_enabled(std::getenv("GARNET_NATIVE_IO_QUEUE"))) {
+        return [self unsupportedSelector:_cmd error:error];
+    }
+    return [[GarnetNativeIOFileHandle alloc] initWithDevice:self
+                                                        url:url
+                                          compressionMethod:RDNA4IO_COMP_NONE
+                                                 compressed:NO
+                                                      error:error];
+}
+
+- (nullable id)newIOFileHandleWithURL:(NSURL *)url
+                    compressionMethod:(NSInteger)compressionMethod
+                                error:(NSError * _Nullable * _Nullable)error {
+    if (!_core || !_ready || !gm::native::io::native_io_queue_enabled(std::getenv("GARNET_NATIVE_IO_QUEUE"))) {
+        return [self unsupportedSelector:_cmd error:error];
+    }
+    return [[GarnetNativeIOFileHandle alloc] initWithDevice:self
+                                                        url:url
+                                          compressionMethod:compressionMethod
+                                                 compressed:YES
+                                                      error:error];
+}
+
+- (nullable id)newIOHandleWithURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error {
+    return [self newIOFileHandleWithURL:url error:error];
+}
+
+- (nullable id)newIOHandleWithURL:(NSURL *)url
+                compressionMethod:(NSInteger)compressionMethod
+                            error:(NSError * _Nullable * _Nullable)error {
+    return [self newIOFileHandleWithURL:url compressionMethod:compressionMethod error:error];
+}
+
+- (nullable id)newIOCommandQueueWithDescriptor:(id)descriptor
+                                         error:(NSError * _Nullable * _Nullable)error {
+    if (!_core || !_ready || !gm::native::io::native_io_queue_enabled(std::getenv("GARNET_NATIVE_IO_QUEUE"))) {
+        return [self unsupportedSelector:_cmd error:error];
+    }
+    return [[GarnetNativeIOCommandQueue alloc] initWithCore:_core
+                                                     device:self
+                                                 descriptor:descriptor
+                                                      error:error];
+}
+
+- (BOOL)supportsBinaryArchives {
+    if (!_core || !_ready) {
+        return NO;
+    }
+    return gm::native::ba::native_supports_binary_archives(
+               gm::native::mtl::is_current_process_window_server(),
+               std::getenv("GARNET_NATIVE_BINARY_ARCHIVE"))
+               ? YES
+               : NO;
+}
+
+- (nullable id)newBinaryArchiveWithDescriptor:(id)descriptor
+                                        error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    if (![self supportsBinaryArchives]) {
+        if (error) {
+            *error = [GarnetNativeBinaryArchive
+                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                              detail:@"binary archives are disabled on this device/process"];
+        }
+        return nil;
+    }
+    return [[GarnetNativeBinaryArchive alloc] initWithCore:_core
+                                                    device:self
+                                                descriptor:descriptor
+                                                     error:error];
+}
+
 - (nullable id)newIndirectCommandBufferWithDescriptor:(id)descriptor
                                       maxCommandCount:(NSUInteger)maxCount
                                               options:(NSUInteger)options {
-    (void)descriptor;
-    (void)maxCount;
-    (void)options;
-    return [self unsupportedSelector:_cmd error:nil];
+    if (!_core || !_ready) {
+        return nil;
+    }
+    return [[GarnetNativeIndirectCommandBuffer alloc] initWithCore:_core
+                                                             device:self
+                                                         descriptor:descriptor
+                                                    maxCommandCount:maxCount
+                                                            options:options
+                                                              error:nil];
+}
+
+- (nullable id)newAccelerationStructureWithSize:(NSUInteger)size {
+    if (!_core || !_ready || size == 0 ||
+        !gm::native::rt::native_rt_enabled(std::getenv("GARNET_NATIVE_RT"))) {
+        return nil;
+    }
+    return [[GarnetNativeAccelerationStructure alloc] initWithCore:_core
+                                                            device:self
+                                                              size:size
+                                                             error:nil];
 }
 
 - (nullable id)newAccelerationStructureWithDescriptor:(id)descriptor {
-    (void)descriptor;
-    return [self unsupportedSelector:_cmd error:nil];
+    if (!_core || !_ready || ![descriptor isKindOfClass:MTLAccelerationStructureDescriptor.class] ||
+        !gm::native::rt::native_rt_enabled(std::getenv("GARNET_NATIVE_RT"))) {
+        return nil;
+    }
+    const MTLAccelerationStructureSizes sizes =
+        [self accelerationStructureSizesWithDescriptor:static_cast<MTLAccelerationStructureDescriptor *>(descriptor)];
+    if (sizes.accelerationStructureSize == 0) {
+        return nil;
+    }
+    return [self newAccelerationStructureWithSize:sizes.accelerationStructureSize];
 }
 
 - (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmDeviceCore {

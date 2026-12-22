@@ -7,7 +7,14 @@
  * and MTLRenderCommandEncoder (direct GFX12 PM4 via NativeGfxRunner).
  */
 #import "gm_native_objc_render.h"
+#import <objc/message.h>
+#import "gm_native_objc_binary_archive.h"
+#import "gm_native_objc_counters.h"
+#import "gm_native_objc_mesh.h"
+#import "gm_native_objc_rt.h"
+#import "gm_native_objc_sparse.h"
 #import "gm_native_objc_sync.h"
+#import "gm_native_objc_vft.h"
 
 #include "gm_air_metadata.h"
 #include "gm_air_to_nir.h"
@@ -17,6 +24,7 @@
 #include "gm_mtlb_parser.h"
 #include "gm_native_mtl_heap_sync_state.h"
 #include "gm_native_inline_sampler.h"
+#include "gm_native_rt_accel_pure.h"
 #include "gm_nir_meta_gfx.h"
 
 #include <algorithm>
@@ -112,7 +120,8 @@ static nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
                                                     const struct radeon_info *rad_info,
                                                     const struct nir_shader_compiler_options *nir_opts,
                                                     gm::air::GmAirNirOutput &out,
-                                                    std::string &out_error) {
+                                                    std::string &out_error,
+                                                    const std::vector<std::string> *linked_fn_names = nullptr) {
     NSData *bc = [fn gmBitcodeData];
     NSString *entryName = [fn gmEntryName];
     if (!bc || bc.length == 0 || !entryName || entryName.length == 0) {
@@ -128,16 +137,16 @@ static nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
         return nullptr;
     }
 
-    gm::air::AirModule mod;
-    if (!gm::air::parse_air_bitcode(rawBc, rawSize, mod, out_error) ||
-        !gm::air::parse_air_metadata(mod, out_error)) {
+    auto mod = std::make_shared<gm::air::AirModule>();
+    if (!gm::air::parse_air_bitcode(rawBc, rawSize, *mod, out_error) ||
+        !gm::air::parse_air_metadata(*mod, out_error)) {
         return nullptr;
     }
 
     const std::string want(entryName.UTF8String);
     const std::string wantBase = gm::air::extract_itanium_base_name(want);
     const gm::air::AirEntryPointMeta *entry = nullptr;
-    for (const auto &ep : mod.entries) {
+    for (const auto &ep : mod->entries) {
         if (ep.func_name == want ||
             (!wantBase.empty() && gm::air::extract_itanium_base_name(ep.func_name) == wantBase)) {
             entry = &ep;
@@ -164,8 +173,22 @@ static nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
     /* Pure-native Stage Binding Table has no Tier-1 argbuf descriptor slots (256+);
      * treat struct-of-pointer arguments as Tier-2 64-bit GPU VA loads (BDA). */
     lowOpts.tier2_argbuf = true;
+    if (linked_fn_names && !linked_fn_names->empty()) {
+        lowOpts.rt_vft_use_remap_table = true;
+        std::vector<gm::air::GmAirLinkedFunctionTarget> targets;
+        targets.reserve(linked_fn_names->size());
+        for (const auto &lname : *linked_fn_names) {
+            gm::air::GmAirLinkedFunctionTarget t{};
+            t.module = mod;
+            t.entry_name = lname;
+            targets.push_back(std::move(t));
+        }
+        for (uint32_t slot = 0u; slot < 31u; ++slot) {
+            lowOpts.visible_function_tables[slot] = targets;
+        }
+    }
 
-    out = gm::air::lower_air_to_nir(compOpts, mod, *entry, lowOpts);
+    out = gm::air::lower_air_to_nir(compOpts, *mod, *entry, lowOpts);
     if (out.status != gm::air::GM_AIR_OK || !out.nir) {
         out_error = "lower_air_to_nir failed: " + out.error_detail;
         return nullptr;
@@ -197,6 +220,7 @@ struct RecordedColorTarget {
 
 struct RecordedDraw {
     GarnetNativeRenderPipelineState *pipeline = nil;
+    GarnetNativeMeshRenderPipelineState *meshPipeline = nil;
     gm::native::NativeGfxDrawCall call;
     gm_native_gfx_viewport_t viewport = {};
     bool hasViewport = false;
@@ -475,17 +499,33 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     uint32_t _vsNumVgprs;
     uint32_t _fsNumVgprs;
     uint32_t _vsLdsBytes;
+    uint32_t _vsScratchBytesPerWave;
+    uint32_t _fsScratchBytesPerWave;
     uint32_t _sampleCount;
     BOOL _alphaToCoverage;
     BOOL _alphaToOne;
     BOOL _fsUsesDiscard;
     BOOL _fsWritesDepth;
     BOOL _fsWritesStencil;
+    std::vector<std::string> _vsLinkedNames;
+    std::vector<std::string> _fsLinkedNames;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
                                device:(GarnetDevice *)device
                            descriptor:(id)descriptor
+                                error:(NSError * _Nullable * _Nullable)error {
+    return [self initWithCore:std::move(core)
+                       device:device
+                   descriptor:descriptor
+            outArchivePayload:nullptr
+                        error:error];
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                    outArchivePayload:(gm::native::ba::ArchiveRenderPayload * _Nullable)outPayload
                                 error:(NSError * _Nullable * _Nullable)error {
     self = [super init];
     if (!self) {
@@ -544,6 +584,16 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     }
 
     std::string err;
+    const char *ampWhy = nullptr;
+    if (!gm::native::native_vertex_amp_validate_pipeline(
+            static_cast<uint64_t>(rpd.maxVertexAmplificationCount), &ampWhy)) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithUTF8String:
+                                 ampWhy ? ampWhy : "unsupported maxVertexAmplificationCount"]);
+        }
+        return nil;
+    }
     const auto vst = gm::native::mtl::validate_render_pipeline_desc(in, _blends, err);
     if (vst != gm::native::mtl::MtlStatus::Ok) {
         if (error) {
@@ -575,9 +625,70 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     struct nir_shader_compiler_options nirOpts = {};
     ac_nir_set_options(&radInfo->compiler_info, false, &nirOpts);
 
+    auto collectStageLinked = [&](GarnetNativeFunction *entryFn, id linkedObj,
+                                  std::vector<std::string> &outNames, std::string &outErr) -> bool {
+        outNames.clear();
+        if (!linkedObj) return true;
+        if (([linkedObj respondsToSelector:@selector(binaryFunctions)] &&
+             [(NSArray *)[linkedObj performSelector:@selector(binaryFunctions)] count] > 0) ||
+            ([linkedObj respondsToSelector:@selector(groups)] &&
+             [(NSDictionary *)[linkedObj performSelector:@selector(groups)] count] > 0)) {
+            outErr = "UNSUPPORTED: binaryFunctions/groups in linkedFunctions";
+            return false;
+        }
+        std::vector<std::string> pubN, privN;
+        NSData *entryBC = [entryFn gmBitcodeData];
+        auto pushArr = [&](NSArray *arr, std::vector<std::string> &dst) -> bool {
+            for (id fobj in arr) {
+                if (![fobj isKindOfClass:[GarnetNativeFunction class]] ||
+                    [(GarnetNativeFunction *)fobj device] != device) {
+                    outErr = "linked function must belong to this GarnetDevice";
+                    return false;
+                }
+                auto *lfn = static_cast<GarnetNativeFunction *>(fobj);
+                NSData *lbc = [lfn gmBitcodeData];
+                if (!entryBC || !lbc || ![lbc isEqualToData:entryBC]) {
+                    outErr = "UNSUPPORTED: cross-library linkedFunctions require same MTLLibrary";
+                    return false;
+                }
+                NSString *en = [lfn gmEntryName];
+                if (!en || en.length == 0) {
+                    outErr = "linked function missing entry name";
+                    return false;
+                }
+                dst.emplace_back(en.UTF8String);
+            }
+            return true;
+        };
+        if ([linkedObj respondsToSelector:@selector(functions)] &&
+            !pushArr([linkedObj performSelector:@selector(functions)], pubN)) return false;
+        if ([linkedObj respondsToSelector:@selector(privateFunctions)] &&
+            !pushArr([linkedObj performSelector:@selector(privateFunctions)], privN)) return false;
+        if ((pubN.empty() && privN.empty())) return true;
+        if (!gm::native::vft::native_vft_enabled(std::getenv("GARNET_NATIVE_VFT"))) {
+            outErr = "UNSUPPORTED: linkedFunctions disabled via GARNET_NATIVE_VFT=0";
+            return false;
+        }
+        return gm::native::vft::collect_linked_function_names(pubN, privN, outNames, outErr);
+    };
+
+    if ([rpd respondsToSelector:@selector(vertexLinkedFunctions)] &&
+        !collectStageLinked(static_cast<GarnetNativeFunction *>(vsObj),
+                            rpd.vertexLinkedFunctions, _vsLinkedNames, err)) {
+        if (error) *error = gm::native::mtl::make_native_objc_error(1, @(err.c_str()));
+        return nil;
+    }
+    if (fsObj && [rpd respondsToSelector:@selector(fragmentLinkedFunctions)] &&
+        !collectStageLinked(static_cast<GarnetNativeFunction *>(fsObj),
+                            rpd.fragmentLinkedFunctions, _fsLinkedNames, err)) {
+        if (error) *error = gm::native::mtl::make_native_objc_error(1, @(err.c_str()));
+        return nil;
+    }
+
     gm::air::GmAirNirOutput vsNirOut, fsNirOut;
     nir_shader *vsNir = lower_air_func_to_nir(
-        static_cast<GarnetNativeFunction *>(vsObj), radInfo, &nirOpts, vsNirOut, err);
+        static_cast<GarnetNativeFunction *>(vsObj), radInfo, &nirOpts, vsNirOut, err,
+        _vsLinkedNames.empty() ? nullptr : &_vsLinkedNames);
     if (!vsNir) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
@@ -589,7 +700,8 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     nir_shader *fsNir = nullptr;
     if (fsObj) {
         fsNir = lower_air_func_to_nir(
-            static_cast<GarnetNativeFunction *>(fsObj), radInfo, &nirOpts, fsNirOut, err);
+            static_cast<GarnetNativeFunction *>(fsObj), radInfo, &nirOpts, fsNirOut, err,
+            _fsLinkedNames.empty() ? nullptr : &_fsLinkedNames);
         if (!fsNir) {
             ralloc_free(vsNir);
             if (error) {
@@ -817,12 +929,247 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     _vsNumVgprs = vsRin.num_vgprs;
     _fsNumVgprs = fsCodeVA ? std::max<uint32_t>(compiled.fs.config.num_vgprs, 1u) : 0u;
     _vsLdsBytes = vsRin.lds_bytes;
+    _vsScratchBytesPerWave = vsRin.scratch_bytes_per_wave;
+    _fsScratchBytesPerWave = fsCodeVA ? compiled.fs.config.scratch_bytes_per_wave : 0u;
     _sampleCount = in.sample_count;
     _alphaToCoverage = in.alpha_to_coverage ? YES : NO;
     _alphaToOne = in.alpha_to_one ? YES : NO;
     _fsUsesDiscard = compiled.io_link.fs_uses_discard ? YES : NO;
     _fsWritesDepth = compiled.io_link.fs_writes_depth ? YES : NO;
     _fsWritesStencil = compiled.io_link.fs_writes_stencil ? YES : NO;
+
+    if (outPayload) {
+        gm::native::ba::ArchiveRenderPayload p{};
+        auto fillStage = [](const auto &st,
+                            const InlineSamplers &smps,
+                            gm::native::ba::ArchiveGfxStagePayload &dst) {
+            dst.shader_config.num_sgprs = st.config.num_sgprs;
+            dst.shader_config.num_vgprs = std::max<uint32_t>(st.config.num_vgprs, 1u);
+            dst.shader_config.num_shared_vgprs = st.config.num_shared_vgprs;
+            dst.shader_config.spilled_sgprs = st.config.spilled_sgprs;
+            dst.shader_config.spilled_vgprs = st.config.spilled_vgprs;
+            dst.shader_config.lds_size = st.config.lds_size;
+            dst.shader_config.float_mode = st.config.float_mode;
+            dst.shader_config.scratch_bytes_per_wave = st.config.scratch_bytes_per_wave;
+            dst.shader_config.flags = st.config.wgp_mode ? 1u : 0u;
+            dst.wave_size = st.wave_size ? st.wave_size : 64u;
+            dst.num_user_sgprs = st.num_user_sgprs;
+            dst.uses_stage_table = st.uses_stage_table ? 1u : 0u;
+            dst.num_inline_buffers = std::min<uint8_t>(st.num_inline_buffers,
+                                                       static_cast<uint8_t>(gm::native::ba::kMaxInlineBuffers));
+            for (uint8_t i = 0u; i < dst.num_inline_buffers; ++i) {
+                dst.inline_buffer_slots[i] = st.inline_buffer_slots[i];
+            }
+            dst.inline_samplers = smps;
+            dst.code_dwords = st.code;
+        };
+        fillStage(compiled.vs, _vsInlineSamplers, p.vs);
+        p.has_fragment = (fsCodeVA != 0ull) ? 1u : 0u;
+        if (p.has_fragment) {
+            fillStage(compiled.fs, _fsInlineSamplers, p.fs);
+        }
+        p.spi_vs_out_config = compiled.io_link.spi_vs_out_config;
+        p.spi_shader_pos_format = _gfxPso.spi_shader_pos_format;
+        p.spi_shader_z_format = _gfxPso.spi_shader_z_format;
+        p.spi_shader_col_format = _gfxPso.spi_shader_col_format;
+        p.spi_ps_input_ena = _gfxPso.spi_ps_input_ena;
+        p.spi_ps_input_addr = _gfxPso.spi_ps_input_addr;
+        p.spi_ps_in_control = _gfxPso.spi_ps_in_control;
+        p.pa_cl_vs_out_cntl = _gfxPso.pa_cl_vs_out_cntl;
+        p.ngg_max_workgroup_size = nggWg;
+        p.vs_out_count = compiled.io_link.vs_out_count;
+        p.num_ps_inputs = _gfxPso.num_ps_inputs;
+        for (uint32_t i = 0u; i < p.num_ps_inputs; ++i) {
+            p.ps_input_map[i] = _gfxPso.spi_ps_input_cntl[i];
+        }
+        p.io_flags =
+            (compiled.io_link.vs_writes_point_size ? (1u << 0) : 0u) |
+            (compiled.io_link.vs_exports_prim_id ? (1u << 1) : 0u) |
+            (compiled.io_link.fs_uses_point_coord ? (1u << 2) : 0u) |
+            (compiled.io_link.fs_uses_load_provoking_vtx ? (1u << 3) : 0u) |
+            (compiled.io_link.fs_uses_discard ? (1u << 4) : 0u) |
+            (compiled.io_link.fs_writes_depth ? (1u << 5) : 0u) |
+            (compiled.io_link.fs_writes_stencil ? (1u << 6) : 0u) |
+            (copts.sample_shading ? (1u << 7) : 0u) |
+            (in.alpha_to_coverage ? (1u << 8) : 0u) |
+            (in.alpha_to_one ? (1u << 9) : 0u);
+        p.sample_count = in.sample_count;
+        for (uint32_t i = 0u; i < gm::native::ba::kMaxColorTargets; ++i) {
+            p.blends[i].blend_enable = _blends[i].blend_enable ? 1u : 0u;
+            p.blends[i].write_mask = _blends[i].write_mask;
+            p.blends[i].src_rgb = _blends[i].src_rgb;
+            p.blends[i].dst_rgb = _blends[i].dst_rgb;
+            p.blends[i].op_rgb = _blends[i].op_rgb;
+            p.blends[i].src_alpha = _blends[i].src_alpha;
+            p.blends[i].dst_alpha = _blends[i].dst_alpha;
+            p.blends[i].op_alpha = _blends[i].op_alpha;
+        }
+        *outPayload = std::move(p);
+    }
+
+    _core = std::move(core);
+    _device = device;
+    _label = [rpd.label copy];
+    return self;
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                       archivePayload:(const gm::native::ba::ArchiveRenderPayload &)payload
+                                error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (!core || !descriptor || ![descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]] ||
+        payload.vs.code_dwords.empty() ||
+        (payload.has_fragment && payload.fs.code_dwords.empty())) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"invalid render archive payload or descriptor");
+        }
+        return nil;
+    }
+    MTLRenderPipelineDescriptor *rpd = static_cast<MTLRenderPipelineDescriptor *>(descriptor);
+
+    uint64_t vsCodeVA = 0ull;
+    uint64_t fsCodeVA = 0ull;
+    std::string err;
+    {
+        std::lock_guard<std::mutex> gfxLock(core->gfxMutex);
+        if (!gm::native::mtl::ensure_gfx_runner(*core, err)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    2, [NSString stringWithFormat:@"NativeGfxRunner::init failed: %s", err.c_str()]);
+            }
+            return nil;
+        }
+        if (!core->gfxRunner->upload_shader_isa(
+                payload.vs.code_dwords.data(), payload.vs.code_dwords.size(), vsCodeVA, err)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"archive VS ISA upload failed: %s", err.c_str()]);
+            }
+            return nil;
+        }
+        if (payload.has_fragment) {
+            if (!core->gfxRunner->upload_shader_isa(
+                    payload.fs.code_dwords.data(), payload.fs.code_dwords.size(), fsCodeVA, err)) {
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(
+                        4, [NSString stringWithFormat:@"archive FS ISA upload failed: %s", err.c_str()]);
+                }
+                return nil;
+            }
+        }
+    }
+
+    gm::native::mtl::Gfx12StageRsrcInput vsRin;
+    vsRin.num_vgprs = std::max<uint32_t>(payload.vs.shader_config.num_vgprs, 1u);
+    vsRin.num_sgprs = payload.vs.shader_config.num_sgprs;
+    vsRin.num_user_sgprs = payload.vs.num_user_sgprs;
+    vsRin.float_mode = payload.vs.shader_config.float_mode;
+    vsRin.wave_size = payload.vs.wave_size ? payload.vs.wave_size : 64u;
+    vsRin.lds_bytes = payload.vs.shader_config.lds_size;
+    vsRin.scratch_bytes_per_wave = payload.vs.shader_config.scratch_bytes_per_wave;
+    vsRin.is_pixel_shader = false;
+    vsRin.has_attr_ring = (payload.vs_out_count > 0u);
+    vsRin.gs_vgpr_comp_cnt = 1u;
+    vsRin.es_vgpr_comp_cnt = 1u;
+    gm::native::mtl::Gfx12StageRsrcRegs vsRegs;
+    gm::native::mtl::encode_gfx12_stage_rsrc(vsRin, vsRegs);
+
+    gm::native::mtl::Gfx12StageRsrcRegs fsRegs = {};
+    if (fsCodeVA != 0ull) {
+        gm::native::mtl::Gfx12StageRsrcInput fsRin;
+        fsRin.num_vgprs = std::max<uint32_t>(payload.fs.shader_config.num_vgprs, 1u);
+        fsRin.num_sgprs = payload.fs.shader_config.num_sgprs;
+        fsRin.num_user_sgprs = payload.fs.num_user_sgprs;
+        fsRin.float_mode = payload.fs.shader_config.float_mode;
+        fsRin.wave_size = payload.fs.wave_size ? payload.fs.wave_size : 64u;
+        fsRin.scratch_bytes_per_wave = payload.fs.shader_config.scratch_bytes_per_wave;
+        fsRin.spi_ps_input_ena = payload.spi_ps_input_ena;
+        fsRin.spi_ps_input_addr = payload.spi_ps_input_addr;
+        fsRin.is_pixel_shader = true;
+        fsRin.load_provoking_vtx = (payload.io_flags & (1u << 3)) != 0u;
+        gm::native::mtl::encode_gfx12_stage_rsrc(fsRin, fsRegs);
+    }
+
+    _gfxPso = {};
+    _gfxPso.gs_code_va = vsCodeVA;
+    _gfxPso.gs_rsrc1 = vsRegs.rsrc1;
+    _gfxPso.gs_rsrc2 = vsRegs.rsrc2;
+    _gfxPso.gs_rsrc3 = vsRegs.rsrc3;
+    _gfxPso.gs_rsrc4 = vsRegs.rsrc4;
+    _gfxPso.gs_wave32 = (vsRin.wave_size == 32u);
+    _gfxPso.ps_code_va = fsCodeVA;
+    _gfxPso.ps_rsrc1 = fsRegs.rsrc1;
+    _gfxPso.ps_rsrc2 = fsRegs.rsrc2;
+    _gfxPso.ps_rsrc3 = fsRegs.rsrc3;
+    _gfxPso.ps_rsrc4 = fsRegs.rsrc4;
+    _gfxPso.ps_wave32 = (payload.fs.wave_size == 32u);
+    _gfxPso.spi_gs_out_config_ps = payload.spi_vs_out_config;
+    _gfxPso.spi_shader_idx_format = 1u;
+    _gfxPso.spi_shader_pos_format = payload.spi_shader_pos_format ? payload.spi_shader_pos_format : 4u;
+    _gfxPso.spi_shader_z_format = payload.spi_shader_z_format;
+    _gfxPso.spi_shader_col_format = payload.spi_shader_col_format;
+    _gfxPso.spi_ps_input_ena = payload.spi_ps_input_ena;
+    _gfxPso.spi_ps_input_addr = payload.spi_ps_input_addr;
+    _gfxPso.spi_ps_in_control = payload.spi_ps_in_control;
+    _gfxPso.pa_cl_vs_out_cntl = payload.pa_cl_vs_out_cntl;
+    _gfxPso.sample_shading = (payload.io_flags & (1u << 7)) != 0u;
+    _gfxPso.raster_samples = payload.sample_count;
+    _gfxPso.fs_uses_point_coord = (payload.io_flags & (1u << 2)) != 0u;
+    _gfxPso.vs_writes_point_size = (payload.io_flags & (1u << 0)) != 0u;
+    _gfxPso.num_ps_inputs = std::min<uint32_t>(payload.num_ps_inputs, 32u);
+    for (uint32_t i = 0u; i < _gfxPso.num_ps_inputs; ++i) {
+        _gfxPso.spi_ps_input_cntl[i] = payload.ps_input_map[i];
+    }
+    _gfxPso.vgt_gs_instance_cnt = (1u << 2u);
+    _gfxPso.vgt_primitiveid_en = (payload.io_flags & (1u << 1)) != 0u ? 1u : 0u;
+    const uint32_t nggWg = payload.ngg_max_workgroup_size ? payload.ngg_max_workgroup_size : 128u;
+    _gfxPso.ge_cntl = (nggWg & 0x1FFu) | (256u << 9u);
+    _gfxPso.ge_ngg_subgrp_cntl = 1u;
+    _gfxPso.ge_max_output_per_subgroup = 256u;
+    gm_native_gfx_bake_pipeline_pm4(&_gfxPso, nullptr, gm_native_pm4_pairs_enabled(), &_bakedPsoPm4);
+
+    for (uint32_t i = 0u; i < gm::native::ba::kMaxColorTargets; ++i) {
+        _blends[i].blend_enable = payload.blends[i].blend_enable != 0u;
+        _blends[i].write_mask = payload.blends[i].write_mask;
+        _blends[i].src_rgb = static_cast<uint8_t>(payload.blends[i].src_rgb);
+        _blends[i].dst_rgb = static_cast<uint8_t>(payload.blends[i].dst_rgb);
+        _blends[i].op_rgb = static_cast<uint8_t>(payload.blends[i].op_rgb);
+        _blends[i].src_alpha = static_cast<uint8_t>(payload.blends[i].src_alpha);
+        _blends[i].dst_alpha = static_cast<uint8_t>(payload.blends[i].dst_alpha);
+        _blends[i].op_alpha = static_cast<uint8_t>(payload.blends[i].op_alpha);
+    }
+
+    _hasFragment = (fsCodeVA != 0ull);
+    _vsInlineSamplers = payload.vs.inline_samplers;
+    _fsInlineSamplers = payload.fs.inline_samplers;
+    _vsUsesStageTable = payload.vs.uses_stage_table ? YES : NO;
+    _fsUsesStageTable = payload.fs.uses_stage_table ? YES : NO;
+    _vsInlineCount = payload.vs.num_inline_buffers;
+    for (uint8_t i = 0; i < kGmGfx12MaxVsInlineBuffers && i < gm::native::ba::kMaxInlineBuffers; ++i) {
+        _vsInlineSlots[i] = payload.vs.inline_buffer_slots[i];
+    }
+    _fsInlineCount = payload.fs.num_inline_buffers;
+    for (uint8_t i = 0; i < kGmGfx12MaxFsInlineBuffers && i < gm::native::ba::kMaxInlineBuffers; ++i) {
+        _fsInlineSlots[i] = payload.fs.inline_buffer_slots[i];
+    }
+    _vsNumVgprs = vsRin.num_vgprs;
+    _fsNumVgprs = fsCodeVA ? std::max<uint32_t>(payload.fs.shader_config.num_vgprs, 1u) : 0u;
+    _vsLdsBytes = vsRin.lds_bytes;
+    _vsScratchBytesPerWave = vsRin.scratch_bytes_per_wave;
+    _fsScratchBytesPerWave = fsCodeVA ? payload.fs.shader_config.scratch_bytes_per_wave : 0u;
+    _sampleCount = payload.sample_count;
+    _alphaToCoverage = (payload.io_flags & (1u << 8)) != 0u ? YES : NO;
+    _alphaToOne = (payload.io_flags & (1u << 9)) != 0u ? YES : NO;
+    _fsUsesDiscard = (payload.io_flags & (1u << 4)) != 0u ? YES : NO;
+    _fsWritesDepth = (payload.io_flags & (1u << 5)) != 0u ? YES : NO;
+    _fsWritesStencil = (payload.io_flags & (1u << 6)) != 0u ? YES : NO;
 
     _core = std::move(core);
     _device = device;
@@ -856,11 +1203,61 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
 - (uint32_t)gmVsNumVgprs { return _vsNumVgprs; }
 - (uint32_t)gmFsNumVgprs { return _fsNumVgprs; }
 - (uint32_t)gmVsLdsBytes { return _vsLdsBytes; }
+- (uint32_t)gmMaxScratchBytesPerWave {
+    return std::max(_vsScratchBytesPerWave, _fsScratchBytesPerWave);
+}
 - (uint32_t)gmSampleCount { return _sampleCount; }
 - (BOOL)gmAlphaToCoverage { return _alphaToCoverage; }
 - (BOOL)gmAlphaToOne { return _alphaToOne; }
 - (BOOL)gmFsUsesDiscard { return _fsUsesDiscard; }
 - (BOOL)gmFsWritesDepth { return _fsWritesDepth; }
+- (nullable id)functionHandleWithFunction:(id)function stage:(MTLRenderStages)stage {
+    if (![function isKindOfClass:[GarnetNativeFunction class]]) {
+        return nil;
+    }
+    if (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment) {
+        return nil;
+    }
+    const bool isFrag = (stage == MTLRenderStageFragment);
+    const auto &names = isFrag ? _fsLinkedNames : _vsLinkedNames;
+    const void *ownerToken = static_cast<const void *>(isFrag ? &_fsLinkedNames : &_vsLinkedNames);
+    auto *fn = static_cast<GarnetNativeFunction *>(function);
+    NSString *wantEntry = [fn gmEntryName];
+    if (!wantEntry || wantEntry.length == 0) {
+        return nil;
+    }
+    const std::string want(wantEntry.UTF8String);
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(names.size()); ++i) {
+        if (names[i] == want) {
+            return [[GarnetNativeFunctionHandle alloc] initWithDevice:_device
+                                                                 name:fn.name ?: wantEntry
+                                                         functionType:fn.functionType
+                                                          targetIndex:i
+                                                           ownerToken:ownerToken];
+        }
+    }
+    return nil;
+}
+- (nullable id)newVisibleFunctionTableWithDescriptor:(id)descriptor stage:(MTLRenderStages)stage {
+    if (!descriptor || ![descriptor respondsToSelector:@selector(functionCount)]) {
+        return nil;
+    }
+    if (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment) {
+        return nil;
+    }
+    const bool isFrag = (stage == MTLRenderStageFragment);
+    const auto &names = isFrag ? _fsLinkedNames : _vsLinkedNames;
+    const void *ownerToken = static_cast<const void *>(isFrag ? &_fsLinkedNames : &_vsLinkedNames);
+    const NSUInteger cnt = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+        descriptor, @selector(functionCount));
+    return [[GarnetNativeVisibleFunctionTable alloc]
+        initWithCore:_core
+              device:_device
+       functionCount:cnt
+         targetCount:static_cast<uint32_t>(names.size())
+          ownerToken:ownerToken
+               error:nil];
+}
 - (BOOL)gmFsWritesStencil { return _fsWritesStencil; }
 
 @end
@@ -887,6 +1284,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     std::vector<std::pair<GarnetNativeFence *, uint64_t>> _pendingUpdateFences;
 
     GarnetNativeRenderPipelineState *_pipeline;
+    GarnetNativeMeshRenderPipelineState *_meshPipeline;
     gm_native_gfx_viewport_t _viewport;
     gm_native_gfx_scissor_t _scissor;
     gm_native_gfx_raster_state_t _raster;
@@ -902,6 +1300,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     GarnetNativeSamplerState *_fsSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
 
     std::vector<RecordedDraw> _draws;
+    std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
     BOOL _ended;
 }
 
@@ -1048,6 +1447,13 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
         return nil;
     }
 
+    std::vector<gm::native::mtl::PassSampleRequest> startSamples;
+    std::vector<gm::native::mtl::PassSampleRequest> endSamples;
+    if (!gm::native::mtl::extract_pass_sample_attachments(
+            rpd, device, startSamples, endSamples, error)) {
+        return nil;
+    }
+
     _cmdBuf = cmdBuf;
     _core = [cmdBuf gmCore];
     _device = device;
@@ -1056,18 +1462,52 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     _raster = gm_native_gfx_default_metal_raster_state();
     _depthStencil = default_depth_stencil_state();
     _hasBlendConst = false;
+    _endSampleTimestamps = std::move(endSamples);
     _ended = NO;
+    for (const auto &s : startSamples) {
+        [_cmdBuf gmAppendSampleTimestamp:s.sampleBuffer
+                             sampleIndex:s.sampleIndex
+                                dstGpuVA:s.dstGpuVA
+                                   invL2:NO];
+    }
     return self;
 }
 
 - (void)setRenderPipelineState:(id)pipelineState {
     if (_ended) return;
-    if (!pipelineState || ![pipelineState isKindOfClass:[GarnetNativeRenderPipelineState class]]) {
-        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, @"setRenderPipelineState requires GarnetNativeRenderPipelineState")];
+    if ([pipelineState isKindOfClass:[GarnetNativeMeshRenderPipelineState class]]) {
+        _pipeline = nil;
+        _meshPipeline = static_cast<GarnetNativeMeshRenderPipelineState *>(pipelineState);
         return;
     }
+    if (!pipelineState || ![pipelineState isKindOfClass:[GarnetNativeRenderPipelineState class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setRenderPipelineState requires GarnetNativeRenderPipelineState or GarnetNativeMeshRenderPipelineState")];
+        return;
+    }
+    _meshPipeline = nil;
     _pipeline = static_cast<GarnetNativeRenderPipelineState *>(pipelineState);
+}
+
+- (void)setVertexAmplificationCount:(NSUInteger)count
+                       viewMappings:(const MTLVertexAmplificationViewMapping * _Nullable)viewMappings {
+    if (_ended) return;
+    static_assert(sizeof(MTLVertexAmplificationViewMapping) == sizeof(rdna4amp_mapping),
+                  "MTLVertexAmplificationViewMapping layout must match rdna4amp_mapping");
+    rdna4amp_mapping mapped = {};
+    const rdna4amp_mapping *mp = nullptr;
+    if (viewMappings && count == 1u) {
+        mapped.viewport_offset = viewMappings[0].viewportArrayIndexOffset;
+        mapped.layer_offset = viewMappings[0].renderTargetArrayIndexOffset;
+        mp = &mapped;
+    }
+    const char *why = nullptr;
+    if (!gm::native::native_vertex_amp_validate_draw(static_cast<uint64_t>(count), mp, &why)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:
+                             why ? why : "unsupported vertex amplification count or mapping"])];
+        return;
+    }
 }
 
 - (void)setViewport:(MTLViewport)viewport {
@@ -1311,8 +1751,350 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     _fsSamplers[index] = static_cast<GarnetNativeSamplerState *>(sampler);
 }
 
+- (void)gmSetStageVft:(StageBindSlot *)table
+                table:(nullable id)vftObj
+                index:(NSUInteger)index {
+    if (_ended) return;
+    if (![self gmValidStageBufferIndex:index]) return;
+    if (vftObj != nil &&
+        (![vftObj isKindOfClass:[GarnetNativeVisibleFunctionTable class]] ||
+         [(GarnetNativeVisibleFunctionTable *)vftObj device] != _device)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid visible function table or device")];
+        return;
+    }
+    auto *vft = static_cast<GarnetNativeVisibleFunctionTable *>(vftObj);
+    uint64_t outVA = 0ull;
+    uint64_t outLen = 0ull;
+    if (!gm::native::vft::validate_vft_bind_slot(
+            vft ? [vft gmBaseGpuVA] : 0ull,
+            vft ? [vft gmByteSize] : 0ull,
+            static_cast<uint32_t>(index),
+            static_cast<uint32_t>(gm::native::mtl::kMaxBufferBindings),
+            outVA,
+            outLen)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid visible function table VA, size, or slot")];
+        return;
+    }
+    auto &slot = table[index];
+    slot.buffer = nil;
+    slot.baseVA = outVA;
+    slot.effectiveVA = outVA;
+    slot.length = outLen;
+    slot.isTransient = false;
+    if (vft) {
+        [_cmdBuf gmRetainInFlight:vft];
+    }
+}
+- (void)setVertexVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex {
+    [self gmSetStageVft:_vsBuffers table:table index:bufferIndex];
+}
+- (void)setVertexVisibleFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)tables
+                       withBufferRange:(NSRange)range {
+    if (_ended || !tables) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setVertexVisibleFunctionTable:tables[i] atBufferIndex:(range.location + i)];
+    }
+}
+- (void)setFragmentVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex {
+    [self gmSetStageVft:_fsBuffers table:table index:bufferIndex];
+}
+- (void)setFragmentVisibleFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)tables
+                         withBufferRange:(NSRange)range {
+    if (_ended || !tables) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentVisibleFunctionTable:tables[i] atBufferIndex:(range.location + i)];
+    }
+}
+
+- (void)gmSetStageAccel:(StageBindSlot *)table
+                  accel:(nullable id)accelerationStructure
+                  index:(NSUInteger)index {
+    if (_ended) return;
+    if (![self gmValidStageBufferIndex:index]) return;
+    if (accelerationStructure != nil &&
+        (![accelerationStructure isKindOfClass:[GarnetNativeAccelerationStructure class]] ||
+         [(GarnetNativeAccelerationStructure *)accelerationStructure device] != _device)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid acceleration structure or device")];
+        return;
+    }
+    auto *as = static_cast<GarnetNativeAccelerationStructure *>(accelerationStructure);
+    uint64_t outVA = 0ull;
+    uint64_t outLen = 0ull;
+    if (!gm::native::rt::native_rt_bind_accel_slot(
+            as ? [as gmBaseGpuVA] : 0ull,
+            as ? static_cast<uint64_t>(as.size) : 0ull,
+            static_cast<uint32_t>(index),
+            static_cast<uint32_t>(gm::native::mtl::kMaxBufferBindings),
+            outVA,
+            outLen)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid acceleration structure address, size, or slot")];
+        return;
+    }
+    auto &slot = table[index];
+    slot.buffer = nil;
+    slot.baseVA = outVA;
+    slot.effectiveVA = outVA;
+    slot.length = outLen;
+    slot.isTransient = false;
+    if (as) {
+        [_cmdBuf gmRetainInFlight:as];
+    }
+}
+- (void)setVertexAccelerationStructure:(nullable id)accelerationStructure
+                         atBufferIndex:(NSUInteger)bufferIndex {
+    [self gmSetStageAccel:_vsBuffers accel:accelerationStructure index:bufferIndex];
+}
+- (void)setFragmentAccelerationStructure:(nullable id)accelerationStructure
+                           atBufferIndex:(NSUInteger)bufferIndex {
+    [self gmSetStageAccel:_fsBuffers accel:accelerationStructure index:bufferIndex];
+}
+
+- (void)useResource:(nullable id)resource usage:(MTLResourceUsage)usage {
+    if (_ended) return;
+    if (usage == 0u || (usage & ~(MTLResourceUsageRead | MTLResourceUsageWrite)) != 0u) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid useResource usage")];
+        return;
+    }
+    if (!resource) return;
+    bool ok = false;
+    if ([resource isKindOfClass:[GarnetNativeBuffer class]]) {
+        ok = [(GarnetNativeBuffer *)resource device] == _device;
+    } else if ([resource isKindOfClass:[GarnetNativeTexture class]]) {
+        ok = [(GarnetNativeTexture *)resource device] == _device;
+    } else if ([resource isKindOfClass:[GarnetNativeSparseTexture class]]) {
+        ok = [(GarnetNativeSparseTexture *)resource device] == _device;
+    } else if ([resource isKindOfClass:[GarnetNativeAccelerationStructure class]]) {
+        ok = [(GarnetNativeAccelerationStructure *)resource device] == _device;
+    }
+    if (!ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"useResource requires a compatible device resource")];
+        return;
+    }
+    [_cmdBuf gmRetainInFlight:resource];
+}
+- (void)useResources:(const id _Nullable __unsafe_unretained * _Nullable)resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage {
+    if (_ended) return;
+    if (count > 0u && !resources) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"useResources NULL array")];
+        return;
+    }
+    for (NSUInteger i = 0u; i < count; ++i) {
+        [self useResource:resources[i] usage:usage];
+    }
+}
+
+/* Mesh stage bindings share the GFX GS stage table slot (SPI_SHADER_USER_DATA_GS_0). */
+- (void)setMeshBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    [self setVertexBuffer:buffer offset:offset atIndex:index];
+}
+- (void)setMeshBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    [self setVertexBufferOffset:offset atIndex:index];
+}
+- (void)setMeshBuffers:(const id _Nullable __unsafe_unretained * _Nullable)buffers
+               offsets:(const NSUInteger * _Nullable)offsets
+             withRange:(NSRange)range {
+    if (_ended || !buffers || !offsets) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setMeshBuffer:buffers[i] offset:offsets[i] atIndex:(range.location + i)];
+    }
+}
+- (void)setMeshBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    [self setVertexBytes:bytes length:length atIndex:index];
+}
+- (void)setMeshTexture:(nullable id)texture atIndex:(NSUInteger)index {
+    [self setVertexTexture:texture atIndex:index];
+}
+- (void)setMeshTextures:(const id _Nullable __unsafe_unretained * _Nullable)textures
+              withRange:(NSRange)range {
+    if (_ended || !textures) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setMeshTexture:textures[i] atIndex:(range.location + i)];
+    }
+}
+- (void)setMeshSamplerState:(nullable id)sampler atIndex:(NSUInteger)index {
+    [self setVertexSamplerState:sampler atIndex:index];
+}
+- (void)setMeshSamplerStates:(const id _Nullable __unsafe_unretained * _Nullable)samplers
+                   withRange:(NSRange)range {
+    if (_ended || !samplers) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setMeshSamplerState:samplers[i] atIndex:(range.location + i)];
+    }
+}
+- (void)setMeshVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex {
+    (void)bufferIndex;
+    if (_ended || !table) return;
+    std::string err;
+    (void)gm::native::mesh::validate_mesh_footnote10_binding(true, false, err);
+    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+        5, [NSString stringWithUTF8String:err.c_str()])];
+}
+- (void)setMeshIntersectionFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex {
+    (void)bufferIndex;
+    if (_ended || !table) return;
+    std::string err;
+    (void)gm::native::mesh::validate_mesh_footnote10_binding(false, true, err);
+    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+        5, [NSString stringWithUTF8String:err.c_str()])];
+}
+- (void)setMeshAccelerationStructure:(nullable id)as atBufferIndex:(NSUInteger)bufferIndex {
+    (void)bufferIndex;
+    if (_ended || !as) return;
+    std::string err;
+    (void)gm::native::mesh::validate_mesh_footnote10_binding(false, true, err);
+    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+        5, [NSString stringWithUTF8String:err.c_str()])];
+}
+
+- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid
+ threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+   threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    (void)threadsPerObjectThreadgroup;
+    if (_ended) return;
+    if (!_meshPipeline) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawMeshThreadgroups requires a GarnetNativeMeshRenderPipelineState")];
+        return;
+    }
+    if (threadgroupsPerGrid.width == 0 || threadgroupsPerGrid.height == 0 || threadgroupsPerGrid.depth == 0) {
+        return;
+    }
+    auto core = [_cmdBuf gmCore];
+    if (!core || !core->gfxRunner) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            2, @"GFX runner unavailable for mesh draw")];
+        return;
+    }
+    gm::native::MeshDispatchPlanRequest req{};
+    req.has_object_stage = false;
+    req.mesh_threads[0] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.width, 1));
+    req.mesh_threads[1] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.height, 1));
+    req.mesh_threads[2] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.depth, 1));
+    req.grid_dims[0] = static_cast<uint32_t>(threadgroupsPerGrid.width);
+    req.grid_dims[1] = static_cast<uint32_t>(threadgroupsPerGrid.height);
+    req.grid_dims[2] = static_cast<uint32_t>(threadgroupsPerGrid.depth);
+    req.max_output_vertices = [_meshPipeline gmMaxOutputVertices];
+    req.max_output_primitives = [_meshPipeline gmMaxOutputPrimitives];
+    req.mesh_lds_bytes = [_meshPipeline gmMeshLdsBytes];
+    req.topology = [_meshPipeline gmOutputTopology];
+    req.mesh_wave32 = true;
+    req.mesh_requires_scratch_ring = ([_meshPipeline gmNeedsScratchRing] == YES);
+
+    gm::native::MeshDispatchPlan plan{};
+    std::string perr;
+    if (gm::native::plan_mesh_dispatch(&core->gfxRunner->gpu_profile(), req, plan, &perr) !=
+        gm::native::MeshTessStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:perr.c_str()])];
+        return;
+    }
+    RecordedDraw d;
+    [self gmSnapshotDraw:d];
+    d.call.kind = gm::native::NativeGfxDrawKind::MeshDirect;
+    d.call.has_mesh_plan = true;
+    d.call.mesh_plan = plan;
+    if ([_meshPipeline gmHasPass1Pipeline]) {
+        d.call.has_mesh_pass1_pipeline = true;
+        d.call.mesh_pass1_pipeline = [_meshPipeline gmPass1GfxPipelineState];
+    }
+    _draws.push_back(std::move(d));
+}
+
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                   threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+                     threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    (void)threadsPerObjectThreadgroup;
+    if (_ended) return;
+    if (!_meshPipeline) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawMeshThreadgroupsWithIndirectBuffer requires a GarnetNativeMeshRenderPipelineState")];
+        return;
+    }
+    if (!indirectBuffer || ![indirectBuffer isKindOfClass:[GarnetNativeBuffer class]] ||
+        [(GarnetNativeBuffer *)indirectBuffer device] != _device) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid indirect buffer for mesh draw")];
+        return;
+    }
+    GarnetNativeBuffer *gbuf = static_cast<GarnetNativeBuffer *>(indirectBuffer);
+    std::string verr;
+    if (!gm::native::mesh::validate_mesh_indirect_draw_args(
+            static_cast<uint64_t>(gbuf.length),
+            static_cast<uint64_t>(indirectBufferOffset),
+            verr)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:verr.c_str()])];
+        return;
+    }
+    auto core = [_cmdBuf gmCore];
+    if (!core || !core->gfxRunner) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            2, @"GFX runner unavailable for indirect mesh draw")];
+        return;
+    }
+    gm::native::MeshDispatchPlanRequest req{};
+    req.has_object_stage = false;
+    req.mesh_threads[0] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.width, 1));
+    req.mesh_threads[1] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.height, 1));
+    req.mesh_threads[2] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.depth, 1));
+    req.grid_dims[0] = 1u; req.grid_dims[1] = 1u; req.grid_dims[2] = 1u;
+    req.max_output_vertices = [_meshPipeline gmMaxOutputVertices];
+    req.max_output_primitives = [_meshPipeline gmMaxOutputPrimitives];
+    req.mesh_lds_bytes = [_meshPipeline gmMeshLdsBytes];
+    req.topology = [_meshPipeline gmOutputTopology];
+    req.mesh_wave32 = true;
+    req.mesh_requires_scratch_ring = ([_meshPipeline gmNeedsScratchRing] == YES);
+
+    gm::native::MeshDispatchPlan plan{};
+    if (gm::native::plan_mesh_dispatch(&core->gfxRunner->gpu_profile(), req, plan, &verr) !=
+        gm::native::MeshTessStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:verr.c_str()])];
+        return;
+    }
+    uint64_t indVA = 0ull;
+    uint32_t indDataOff = 0u;
+    if (!gm::native::mesh::resolve_mesh_indirect_address(
+            [gbuf gmBaseGpuVA], static_cast<uint64_t>(indirectBufferOffset), indVA, indDataOff)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"indirect mesh buffer address/offset overflow or misalignment")];
+        return;
+    }
+    RecordedDraw d;
+    [self gmSnapshotDraw:d];
+    d.call.kind = gm::native::NativeGfxDrawKind::MeshIndirect;
+    d.call.has_mesh_plan = true;
+    d.call.mesh_plan = plan;
+    d.call.mesh_indirect_desc = {};
+    d.call.mesh_indirect_desc.indirect_buffer_va = indVA;
+    d.call.mesh_indirect_desc.data_offset = indDataOff;
+    d.call.mesh_indirect_desc.draw_count = 1u;
+    d.call.mesh_indirect_desc.stride_bytes = gm::native::mesh::kMeshIndirectArgsMinBytes;
+    /* Keep XYZ_DIM disabled so indirect dispatch never overwrites ac.num_work_groups (ud[4:5])
+     * or ac.draw_id (ud[6]) in the GFX12 NGG mesh user-SGPR layout. */
+    d.call.mesh_indirect_desc.xyz_dim_user_sgpr = 0u;
+    d.call.mesh_indirect_desc.disable_xyz_dim = true;
+    d.retainedBuffers.push_back(gbuf);
+    if ([_meshPipeline gmHasPass1Pipeline]) {
+        d.call.has_mesh_pass1_pipeline = true;
+        d.call.mesh_pass1_pipeline = [_meshPipeline gmPass1GfxPipelineState];
+    }
+    _draws.push_back(std::move(d));
+}
+
 - (void)gmSnapshotDraw:(RecordedDraw &)d {
     d.pipeline = _pipeline;
+    d.meshPipeline = _meshPipeline;
     d.viewport = _viewport;
     d.hasViewport = true;
     d.scissor = _scissor;
@@ -1323,14 +2105,27 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
         d.raster.linked_vs_out_cntl = ps.pa_cl_vs_out_cntl;
         d.raster.point_sprite_enable = ps.fs_uses_point_coord;
         d.raster.vs_writes_point_size = ps.vs_writes_point_size;
+    } else if (_meshPipeline) {
+        const auto &ps = [_meshPipeline gmGfxPipelineState];
+        d.raster.linked_vs_out_cntl = ps.pa_cl_vs_out_cntl;
+        d.raster.point_sprite_enable = false;
+        d.raster.vs_writes_point_size = false;
     }
     d.hasRaster = true;
     d.depthStencil = _depthStencil;
-    d.depthStencil.ps_uses_discard = [_pipeline gmFsUsesDiscard] ? true : false;
-    d.depthStencil.ps_exports_depth = [_pipeline gmFsWritesDepth] ? true : false;
-    d.depthStencil.ps_exports_stencil = [_pipeline gmFsWritesStencil] ? true : false;
-    d.depthStencil.alpha_to_coverage = [_pipeline gmAlphaToCoverage] ? true : false;
-    d.depthStencil.alpha_to_one = [_pipeline gmAlphaToOne] ? true : false;
+    if (_meshPipeline) {
+        d.depthStencil.ps_uses_discard = [_meshPipeline gmFsUsesDiscard] ? true : false;
+        d.depthStencil.ps_exports_depth = [_meshPipeline gmFsWritesDepth] ? true : false;
+        d.depthStencil.ps_exports_stencil = [_meshPipeline gmFsWritesStencil] ? true : false;
+        d.depthStencil.alpha_to_coverage = [_meshPipeline gmAlphaToCoverage] ? true : false;
+        d.depthStencil.alpha_to_one = [_meshPipeline gmAlphaToOne] ? true : false;
+    } else {
+        d.depthStencil.ps_uses_discard = [_pipeline gmFsUsesDiscard] ? true : false;
+        d.depthStencil.ps_exports_depth = [_pipeline gmFsWritesDepth] ? true : false;
+        d.depthStencil.ps_exports_stencil = [_pipeline gmFsWritesStencil] ? true : false;
+        d.depthStencil.alpha_to_coverage = [_pipeline gmAlphaToCoverage] ? true : false;
+        d.depthStencil.alpha_to_one = [_pipeline gmAlphaToOne] ? true : false;
+    }
     d.hasDepthStencil = true;
     if (_hasBlendConst) {
         std::memcpy(d.blendConstants, _blendConst, sizeof(_blendConst));
@@ -1517,6 +2312,24 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     }
 }
 
+- (void)executeCommandsInBuffer:(id)indirectCommandBuffer withRange:(NSRange)range {
+    (void)range;
+    if (_ended) return;
+    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+        5, @"render encoder cannot execute a compute indirect command buffer (or render ICB unsupported)")];
+}
+
+- (void)executeCommandsInBuffer:(id)indirectCommandBuffer
+                 indirectBuffer:(id)indirectBuffer
+             indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    (void)indirectCommandBuffer;
+    (void)indirectBuffer;
+    (void)indirectBufferOffset;
+    if (_ended) return;
+    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+        5, @"render encoder cannot execute a compute indirect command buffer (or render ICB unsupported)")];
+}
+
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
@@ -1534,6 +2347,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     const uint32_t targetSamples = _targetSamples;
     auto draws = std::move(_draws);
     auto updateFences = std::move(_pendingUpdateFences);
+    auto endSamples = std::move(_endSampleTimestamps);
 
     [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
         /* 1. Determine GPU clears needed (tiled/MSAA color targets, depth, stencil)
@@ -1894,15 +2708,23 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             spec.emit_preamble = true;
             spec.emit_host_end_barrier = true;
 
-            GarnetNativeRenderPipelineState *firstPso = draws[0].pipeline;
-            spec.initial_pipeline = [firstPso gmGfxPipelineState];
-            spec.initial_baked_pso_pm4 = &[firstPso gmBakedPipelinePm4];
+            if (draws[0].meshPipeline) {
+                spec.initial_pipeline = [draws[0].meshPipeline gmGfxPipelineState];
+                spec.initial_baked_pso_pm4 = nullptr;
+            } else {
+                GarnetNativeRenderPipelineState *firstPso = draws[0].pipeline;
+                spec.initial_pipeline = [firstPso gmGfxPipelineState];
+                spec.initial_baked_pso_pm4 = &[firstPso gmBakedPipelinePm4];
+            }
 
             spec.color_targets.resize(gm::native::mtl::kGfx12MaxColorTargets);
             bool anyEnabledColor = false;
             for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
                 if (colors[i].enabled && colors[i].texture) {
-                    spec.color_targets[i] = buildColorTarget(colors[i], [firstPso gmBlendForAttachment:i]);
+                    const auto blend = draws[0].meshPipeline
+                                           ? [draws[0].meshPipeline gmBlendForAttachment:i]
+                                           : [draws[0].pipeline gmBlendForAttachment:i];
+                    spec.color_targets[i] = buildColorTarget(colors[i], blend);
                     anyEnabledColor = true;
                 }
             }
@@ -1915,9 +2737,21 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             }
 
             for (size_t di = 0; di < draws.size(); ++di) {
-                if (anyEnabledColor && ![draws[di].pipeline gmHasFragmentStage]) {
+                const BOOL hasFrag = draws[di].meshPipeline
+                                         ? [draws[di].meshPipeline gmHasFragmentStage]
+                                         : [draws[di].pipeline gmHasFragmentStage];
+                if (anyEnabledColor && !hasFrag) {
                     return gm::native::mtl::make_native_objc_error(
                         5, @"depth-only pipeline (nil fragmentFunction) cannot draw to enabled color attachments");
+                }
+                if (draws[di].pipeline) {
+                    spec.required_scratch_bytes_per_wave = std::max(
+                        spec.required_scratch_bytes_per_wave,
+                        [draws[di].pipeline gmMaxScratchBytesPerWave]);
+                } else if (draws[di].meshPipeline) {
+                    spec.required_scratch_bytes_per_wave = std::max(
+                        spec.required_scratch_bytes_per_wave,
+                        [draws[di].meshPipeline gmMaxScratchBytesPerWave]);
                 }
             }
 
@@ -1946,49 +2780,82 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                 }
                 if (di > 0) {
                     call.has_pipeline = true;
-                    call.pipeline = [rd.pipeline gmGfxPipelineState];
-                    call.baked_pso_pm4 = &[rd.pipeline gmBakedPipelinePm4];
+                    if (rd.meshPipeline) {
+                        call.pipeline = [rd.meshPipeline gmGfxPipelineState];
+                        call.baked_pso_pm4 = nullptr;
+                    } else {
+                        call.pipeline = [rd.pipeline gmGfxPipelineState];
+                        call.baked_pso_pm4 = &[rd.pipeline gmBakedPipelinePm4];
+                    }
                 }
 
-                /* VS user SGPRs (s[8..23] at SPI_SHADER_USER_DATA_GS_0). */
+                /* VS or Mesh user SGPRs (at SPI_SHADER_USER_DATA_GS_0). */
                 uint64_t vsStVA = zeroPageVA;
-                if ([rd.pipeline gmVsUsesStageTable]) {
+                const BOOL usesGsSt = rd.meshPipeline
+                                          ? [rd.meshPipeline gmMeshUsesStageTable]
+                                          : [rd.pipeline gmVsUsesStageTable];
+                if (usesGsSt) {
                     gm::native::NativeBo stBo = {};
                     if (!core->gfxRunner->alloc_buffer(kStageTableAllocBytes, gm::native::StorageMode::Shared, stBo, err) ||
                         !stBo.cpu) {
                         cleanupTables();
                         return gm::native::mtl::make_native_objc_error(
-                            4, [NSString stringWithFormat:@"VS stage table alloc failed: %s", err.c_str()]);
+                            4, [NSString stringWithFormat:@"VS/Mesh stage table alloc failed: %s", err.c_str()]);
                     }
                     populate_stage_table(static_cast<uint8_t *>(stBo.cpu), zeroPageVA,
                                          rd.vsBufVAs, rd.vsBufLens, rd.vsTextures, rd.vsSamplers);
-                    [rd.pipeline gmWriteInlineSamplers:stBo.cpu fragment:NO];
+                    if (rd.meshPipeline) {
+                        [rd.meshPipeline gmWriteInlineSamplers:stBo.cpu fragment:NO];
+                    } else if (rd.pipeline) {
+                        [rd.pipeline gmWriteInlineSamplers:stBo.cpu fragment:NO];
+                    }
                     vsStVA = stBo.gpu_va;
                     tempStageTables.push_back(stBo);
                 }
                 call.gs_user_start = 0u;
-                call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull));
-                call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA >> 32));
-                call.gs_user_data.push_back(0u);
-                call.gs_user_data.push_back(0u);
-                call.gs_user_data.push_back(static_cast<uint32_t>(call.base_vertex));
-                call.gs_user_data.push_back(call.base_instance);
-                call.gs_user_data.push_back(static_cast<uint32_t>(di));
-                call.gs_user_data.push_back(0u);
-                const uint8_t vsInCnt = [rd.pipeline gmVsInlineCount];
-                for (uint8_t k = 0; k < vsInCnt; ++k) {
-                    const uint8_t slot = [rd.pipeline gmVsInlineSlot:k];
-                    const uint64_t va = (slot < gm::native::mtl::kMaxBufferBindings && rd.vsBufVAs[slot])
-                                            ? rd.vsBufVAs[slot]
-                                            : zeroPageVA;
-                    call.gs_user_data.push_back(static_cast<uint32_t>(va & 0xFFFFFFFFull));
-                    call.gs_user_data.push_back(static_cast<uint32_t>(va >> 32));
+                if (rd.meshPipeline) {
+                    /* Exact GFX12 NGG mesh ABI (gm_mesa_gfx_mesh_tess.cpp:346-364):
+                     * ud[0:1] stage_table_va, ud[2:3] tier2_heap_va, ud[4:5] num_work_groups,
+                     * ud[6] draw_id, ud[7] task_ring_entry, ud[8] ngg_state. */
+                    call.gs_user_data = {
+                        static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull),
+                        static_cast<uint32_t>(vsStVA >> 32),
+                        0u, 0u,
+                        0u, 0u,
+                        static_cast<uint32_t>(di),
+                        0u,
+                        0u,
+                    };
+                } else {
+                    call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull));
+                    call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA >> 32));
+                    call.gs_user_data.push_back(0u);
+                    call.gs_user_data.push_back(0u);
+                    call.gs_user_data.push_back(static_cast<uint32_t>(call.base_vertex));
+                    call.gs_user_data.push_back(call.base_instance);
+                    call.gs_user_data.push_back(static_cast<uint32_t>(di));
+                    call.gs_user_data.push_back(0u);
+                    const uint8_t vsInCnt = [rd.pipeline gmVsInlineCount];
+                    for (uint8_t k = 0; k < vsInCnt; ++k) {
+                        const uint8_t slot = [rd.pipeline gmVsInlineSlot:k];
+                        const uint64_t va = (slot < gm::native::mtl::kMaxBufferBindings && rd.vsBufVAs[slot])
+                                                ? rd.vsBufVAs[slot]
+                                                : zeroPageVA;
+                        call.gs_user_data.push_back(static_cast<uint32_t>(va & 0xFFFFFFFFull));
+                        call.gs_user_data.push_back(static_cast<uint32_t>(va >> 32));
+                    }
                 }
 
                 /* FS user SGPRs (skip for depth-only draws with no PS). */
-                if ([rd.pipeline gmHasFragmentStage]) {
+                const BOOL hasFs = rd.meshPipeline
+                                       ? [rd.meshPipeline gmHasFragmentStage]
+                                       : [rd.pipeline gmHasFragmentStage];
+                if (hasFs) {
                     uint64_t fsStVA = zeroPageVA;
-                    if ([rd.pipeline gmFsUsesStageTable]) {
+                    const BOOL fsUsesSt = rd.meshPipeline
+                                              ? [rd.meshPipeline gmFsUsesStageTable]
+                                              : [rd.pipeline gmFsUsesStageTable];
+                    if (fsUsesSt) {
                         gm::native::NativeBo stBo = {};
                         if (!core->gfxRunner->alloc_buffer(kStageTableAllocBytes, gm::native::StorageMode::Shared, stBo, err) ||
                             !stBo.cpu) {
@@ -1998,7 +2865,11 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                         }
                         populate_stage_table(static_cast<uint8_t *>(stBo.cpu), zeroPageVA,
                                              rd.fsBufVAs, rd.fsBufLens, rd.fsTextures, rd.fsSamplers);
-                        [rd.pipeline gmWriteInlineSamplers:stBo.cpu fragment:YES];
+                        if (rd.meshPipeline) {
+                            [rd.meshPipeline gmWriteInlineSamplers:stBo.cpu fragment:YES];
+                        } else if (rd.pipeline) {
+                            [rd.pipeline gmWriteInlineSamplers:stBo.cpu fragment:YES];
+                        }
                         fsStVA = stBo.gpu_va;
                         tempStageTables.push_back(stBo);
                     }
@@ -2007,9 +2878,13 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                     call.ps_user_data.push_back(static_cast<uint32_t>(fsStVA >> 32));
                     call.ps_user_data.push_back(0u);
                     call.ps_user_data.push_back(0u);
-                    const uint8_t fsInCnt = [rd.pipeline gmFsInlineCount];
+                    const uint8_t fsInCnt = rd.meshPipeline
+                                                ? [rd.meshPipeline gmFsInlineCount]
+                                                : [rd.pipeline gmFsInlineCount];
                     for (uint8_t k = 0; k < fsInCnt; ++k) {
-                        const uint8_t slot = [rd.pipeline gmFsInlineSlot:k];
+                        const uint8_t slot = rd.meshPipeline
+                                                 ? [rd.meshPipeline gmFsInlineSlot:k]
+                                                 : [rd.pipeline gmFsInlineSlot:k];
                         const uint64_t va = (slot < gm::native::mtl::kMaxBufferBindings && rd.fsBufVAs[slot])
                                                 ? rd.fsBufVAs[slot]
                                                 : zeroPageVA;
@@ -2120,6 +2995,13 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
         }
         return nil;
     }];
+
+    for (const auto &s : endSamples) {
+        [_cmdBuf gmAppendSampleTimestamp:s.sampleBuffer
+                             sampleIndex:s.sampleIndex
+                                dstGpuVA:s.dstGpuVA
+                                   invL2:NO];
+    }
 
     for (const auto &uf : updateFences) {
         [_cmdBuf gmAppendSignalFence:uf.first generation:uf.second];

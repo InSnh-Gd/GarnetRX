@@ -60,11 +60,15 @@ __attribute__((visibility("default")))
  * GARNET_NATIVE_CAP_OVERRIDE=1 (default OFF; ignored in WindowServer) is
  * strictly diagnostic-only for isolated real-app gap probing. */
 - (BOOL)supportsRaytracing;
+- (BOOL)supportsRaytracingFromRender;
+- (BOOL)supportsFunctionPointers;
+- (BOOL)supportsFunctionPointersFromRender;
+- (BOOL)supportsPrimitiveMotionBlur;
 - (NSUInteger)currentAllocatedSize;
 
-/* Pure-native BVH8 memory sizing for primitive/instance descriptors.
- * Returns zero sizes for unsupported descriptors; RT execution stays fail-closed. */
+/* Pure-native BVH8 memory sizing and allocation for primitive/instance descriptors. */
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor;
+- (nullable id)newAccelerationStructureWithSize:(NSUInteger)size;
 
 - (NSUInteger)sparseTileSizeInBytes;
 - (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)pageSize API_AVAILABLE(macos(13.0));
@@ -76,6 +80,15 @@ __attribute__((visibility("default")))
                              sampleCount:(NSUInteger)sampleCount
                           sparsePageSize:(MTLSparsePageSize)pageSize API_AVAILABLE(macos(13.0));
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily;
+
+/* Honest GPU timestamp counter selectors (backed by GFX12 RELEASE_MEM(TIMESTAMP)
+ * and SMUIO Golden TSC; fail closed when unsupported or GARNET_NATIVE_COUNTERS=0). */
+- (NSArray<id<MTLCounterSet>> *)counterSets;
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint;
+- (nullable id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor
+                                                                     error:(NSError * _Nullable * _Nullable)error;
+- (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp;
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count;
 
 /* Detailed pure-native device, BAR, subsystem, and telemetry snapshot. */
 - (NSDictionary<NSString *, id> *)deviceInfoDictionary;
@@ -136,6 +149,13 @@ __attribute__((visibility("default")))
                                             options:(MTLPipelineOption)options
                                          reflection:(MTLAutoreleasedRenderPipelineReflection _Nullable * _Nullable)reflection
                                               error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newRenderPipelineStateWithMeshDescriptor:(id)descriptor
+                                                options:(MTLPipelineOption)options
+                                             reflection:(MTLAutoreleasedRenderPipelineReflection _Nullable * _Nullable)reflection
+                                                  error:(NSError * _Nullable * _Nullable)error API_AVAILABLE(macos(13.0));
+- (void)newRenderPipelineStateWithMeshDescriptor:(id)descriptor
+                                         options:(MTLPipelineOption)options
+                               completionHandler:(void (^)(id _Nullable, MTLRenderPipelineReflection * _Nullable, NSError * _Nullable))completionHandler API_AVAILABLE(macos(13.0));
 - (nullable id)newDrawableWithIOSurface:(IOSurfaceRef)iosurface
                              descriptor:(id)descriptor
                                   layer:(nullable id)layer;
@@ -150,6 +170,29 @@ __attribute__((visibility("default")))
 - (nullable id)newEvent;
 - (nullable id)newSharedEvent;
 - (nullable id)newFence;
+
+/*
+ * Implemented pure-native Metal 3 Fast I/O selectors
+ * (kill-switch: GARNET_NATIVE_IO_QUEUE=0).
+ */
+- (nullable id)newIOFileHandleWithURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newIOFileHandleWithURL:(NSURL *)url
+                    compressionMethod:(NSInteger)compressionMethod
+                                error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newIOHandleWithURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newIOHandleWithURL:(NSURL *)url
+                compressionMethod:(NSInteger)compressionMethod
+                            error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newIOCommandQueueWithDescriptor:(id)descriptor
+                                         error:(NSError * _Nullable * _Nullable)error;
+
+/*
+ * Implemented pure-native Metal 3 Binary Archive selectors
+ * (WindowServer forces supportsBinaryArchives=NO; kill-switch: GARNET_NATIVE_BINARY_ARCHIVE=0).
+ */
+- (BOOL)supportsBinaryArchives;
+- (nullable id)newBinaryArchiveWithDescriptor:(id)descriptor
+                                        error:(NSError * _Nullable * _Nullable)error;
 
 /*
  * Fail-closed unimplemented Metal factory selectors. Each increments

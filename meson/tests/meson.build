@@ -731,6 +731,17 @@ native_m3_ai_fx_test = executable(
 )
 test('native-m3-ai-fx', native_m3_ai_fx_test, suite: ['host', 'metal', 'native'])
 
+native_m3_counters_test = executable(
+  'garnet-native-m3-counters-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m3_counters.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('native-m3-counters', native_m3_counters_test, suite: ['host', 'metal', 'native'])
+
 native_m4a_icb_test = executable(
   'garnet-native-m4a-icb-test',
   files(
@@ -793,6 +804,7 @@ native_runner_shutdown_test = executable(
     '../../src/garnet-metal/tests/test_native_runner_shutdown.cpp',
     '../../src/garnet-metal/native/gm_native_compute_runner.cpp',
     '../../src/garnet-metal/native/gm_native_gfx_runner.cpp',
+    '../../src/garnet-metal/native/gm_native_mesh_tess.cpp',
   ),
   include_directories: [
     inc_garnet_metal,
@@ -895,6 +907,73 @@ native_w2_hiz_test = executable(
   dependencies: [dep_m, dep_threads],
 )
 test('native-w2-hiz', native_w2_hiz_test, suite: ['host', 'metal', 'native'])
+
+native_m3_io_queue_test = executable(
+  'garnet-native-m3-io-queue-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m3_io_queue.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_threads],
+)
+test('native-m3-io-queue', native_m3_io_queue_test, suite: ['host', 'metal', 'native'])
+
+if cpp.has_header('amd/common/ac_binary.h')
+  native_m3_binary_archive_test = executable(
+    'garnet-native-m3-binary-archive-test',
+    files(
+      '../../src/garnet-metal/tests/test_native_m3_binary_archive.cpp',
+      '../../src/garnet-metal/native/gm_native_cache.cpp',
+    ),
+    include_directories: [inc_garnet_metal],
+    cpp_args: garnet_host_test_cpp_args,
+    link_args: garnet_host_test_link_args,
+    dependencies: [dep_threads],
+  )
+  test('native-m3-binary-archive', native_m3_binary_archive_test, suite: ['host', 'metal', 'native'])
+endif
+
+native_m3_rt_accel_test = executable(
+  'garnet-native-m3-rt-accel-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m3_rt_accel.cpp',
+    '../../src/garnet-metal/native/gm_native_rt_bvh8.cpp',
+    '../../src/garnet-metal/native/gm_native_nir_bundle.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_m, dep_threads],
+)
+test('native-m3-rt-accel', native_m3_rt_accel_test, suite: ['host', 'metal', 'native'])
+
+native_m3_mesh_test = executable(
+  'garnet-native-m3-mesh-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m3_mesh.cpp',
+    '../../src/garnet-metal/native/gm_native_mesh_tess.cpp',
+    '../../src/garnet-metal/native/gm_native_gfx_runner.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_m, dep_threads],
+)
+test('native-m3-mesh', native_m3_mesh_test, suite: ['host', 'metal', 'native'])
+
+native_m3_vft_test = executable(
+  'garnet-native-m3-vft-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m3_vft.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_m, dep_threads],
+)
+test('native-m3-vft', native_m3_vft_test, suite: ['host', 'metal', 'native'])
 
 if has_vulkan_headers
   issue21_metal_core_test = executable(

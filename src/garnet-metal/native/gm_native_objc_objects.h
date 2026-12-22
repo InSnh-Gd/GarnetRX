@@ -88,6 +88,14 @@ struct GarnetDeviceCore {
     gm::native::BarClassification barInfo = {};
     uint64_t maxWorkingSetBytes = 0ull;
 
+    /* Lazily allocated ICB PSO mirror table (64B per ICB-capable compute PSO) and
+     * compiled Class A GPU ICB expander kernel. Guarded by runnerMutex. */
+    gm::native::NativeBuffer icbPsoTableBO = {};
+    uint32_t icbPsoCount = 0u;
+    uint32_t icbMaxScratchBytesPerWave = 0u;
+    gm::native::NativeCompiledKernel icbExpandKernel = {};
+    bool icbExpandKernelReady = false;
+
     /* Bounded FIFO staging ring for small setBytes: slices (reclaimed after retire_seq). */
     std::mutex stagingMutex;
     gm::native::NativeBuffer stagingRingBO = {};
@@ -118,6 +126,10 @@ NSError *make_native_objc_error(NSInteger code, NSString *detail);
 @class GarnetNativeHeap;
 @class GarnetNativeEvent;
 @class GarnetNativeFence;
+
+namespace gm::native::ba {
+struct ArchiveComputePayload;
+}
 
 __attribute__((visibility("hidden")))
 @interface GarnetNativeBuffer : NSObject
@@ -233,6 +245,29 @@ __attribute__((visibility("hidden")))
                                device:(GarnetDevice *)device
                              function:(GarnetNativeFunction *)function
                                 error:(NSError * _Nullable * _Nullable)error;
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                             function:(GarnetNativeFunction *)function
+        supportIndirectCommandBuffers:(BOOL)supportIcb
+                                error:(NSError * _Nullable * _Nullable)error;
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                             function:(GarnetNativeFunction *)function
+        supportIndirectCommandBuffers:(BOOL)supportIcb
+                       archivePayload:(const gm::native::ba::ArchiveComputePayload &)payload
+                                error:(NSError * _Nullable * _Nullable)error;
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                             function:(GarnetNativeFunction *)function
+                      linkedFunctions:(nullable NSArray<id> *)linkedFunctions
+        supportIndirectCommandBuffers:(BOOL)supportIcb
+                                error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)functionHandleWithFunction:(id)function;
+- (nullable id)newVisibleFunctionTableWithDescriptor:(id)descriptor;
+/* Lazily register this PSO in the device ICB mirror table; returns its GPU VA
+ * (0 if the PSO was not created with supportIndirectCommandBuffers=YES). */
+- (uint64_t)gmEnsureIcbMirrorGpuVA;
+- (uint32_t)gmIcbPsoId;
 
 - (BOOL)gmGetKernelForLocalSize:(const uint32_t *)localSize
                         partial:(BOOL)partial
@@ -280,8 +315,11 @@ __attribute__((visibility("hidden")))
                        queue:(GarnetNativeCommandQueue *)queue;
 
 - (nullable id)computeCommandEncoder;
+- (nullable id)computeCommandEncoderWithDescriptor:(id)descriptor;
 - (nullable id)blitCommandEncoder;
+- (nullable id)blitCommandEncoderWithDescriptor:(id)descriptor;
 - (nullable id)renderCommandEncoderWithDescriptor:(id)descriptor;
+- (nullable id)accelerationStructureCommandEncoder;
 - (void)presentDrawable:(id)drawable;
 - (void)presentDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime;
 - (void)encodeSignalEvent:(id)event value:(uint64_t)value;
@@ -295,10 +333,15 @@ __attribute__((visibility("hidden")))
 /* Internal hooks for modular render/texture/drawable encoders (hidden). */
 - (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore;
 - (void)gmRecordEncodeError:(NSError *)error;
+- (void)gmRetainInFlight:(id)obj;
 - (BOOL)gmRetainResidencySnapshot:(NSArray *)snapshot;
 - (void)gmAppendExternalBatch:(NSError * _Nullable (^)(void))block;
 - (void)gmAppendSignalFence:(id)fence generation:(uint64_t)gen;
 - (void)gmAppendWaitFence:(id)fence generation:(uint64_t)gen;
+- (void)gmAppendSampleTimestamp:(id)sampleBuffer
+                    sampleIndex:(NSUInteger)sampleIndex
+                       dstGpuVA:(uint64_t)dstGpuVA
+                          invL2:(BOOL)invL2;
 - (void)gmAppendPendingDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime;
 - (BOOL)gmAllocateTransientBytes:(const void *)bytes
                           length:(uint64_t)length
@@ -330,6 +373,12 @@ __attribute__((visibility("hidden")))
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope;
 - (void)setBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setAccelerationStructure:(nullable id)accelerationStructure
+                   atBufferIndex:(NSUInteger)bufferIndex;
+- (void)setVisibleFunctionTable:(nullable id)visibleFunctionTable
+                  atBufferIndex:(NSUInteger)bufferIndex;
+- (void)setVisibleFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)visibleFunctionTables
+                 withBufferRange:(NSRange)range;
 - (BOOL)gmBindTensor:(const gm::native::NativeTensorGpuDescriptor &)desc
             dataType:(NSInteger)type
              atIndex:(NSUInteger)index;
@@ -338,6 +387,9 @@ __attribute__((visibility("hidden")))
        threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
 - (void)dispatchThreads:(MTLSize)threadsPerGrid
   threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)sampleCountersInBuffer:(id)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier;
 - (void)updateFence:(id)fence;
 - (void)waitForFence:(id)fence;
 - (void)endEncoding;
@@ -383,6 +435,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage;
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin;
 - (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value;
+- (void)sampleCountersInBuffer:(id)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier;
 - (void)updateFence:(id)fence;
 - (void)waitForFence:(id)fence;
 - (void)endEncoding;
