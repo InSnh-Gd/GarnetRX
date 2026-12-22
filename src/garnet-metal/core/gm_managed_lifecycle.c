@@ -67,6 +67,7 @@ void gm_managed_mgr_init(gm_managed_mgr_t *mgr,
     mgr->vkd = vkd;
     mgr->pool = pool;
     mgr->working_set_bytes = working_set_bytes;
+    mgr->next_buf_id = 1ull;
     gm_mutex_init(&mgr->mu, GM_LOCK_RANK_POOL, "managed_dirty_mu");
     pthread_mutex_init(&mgr->submit_mu, NULL);
     atomic_init(&mgr->any_dirty_count, 0u);
@@ -282,6 +283,10 @@ VkResult gm_managed_buf_create(gm_managed_mgr_t *mgr,
     out->active_va  = out->shadow_va;
 
     gm_mutex_lock(&mgr->mu);
+    if (out->id == 0ull) {
+        if (mgr->next_buf_id == 0ull) mgr->next_buf_id = 1ull;
+        out->id = mgr->next_buf_id++;
+    }
     if (bar0_single_copy) mgr->vram_single_copy_fallbacks++;
     gm_mgr_list_push(mgr, out);
     gm_mutex_unlock(&mgr->mu);

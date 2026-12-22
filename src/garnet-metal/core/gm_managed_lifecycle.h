@@ -109,6 +109,7 @@ typedef struct {
     gm_managed_buf_t        *head;
     gm_managed_buf_t        *tail;
     uint32_t                 buf_count;
+    uint64_t                 next_buf_id;
     _Atomic uint32_t         any_dirty_count;
 
     /* Device-global Managed upload timeline & drain/submit serialization. */

@@ -1098,6 +1098,102 @@ static void test_issue18_ios_timeout_quarantine_policy_and_source_pins(void) {
     free(cbuf);
 }
 
+static void test_managed_upload_rollback_on_helper_end_failure(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 32ull << 20);
+    gm_managed_mgr_t mmgr;
+    gm_managed_mgr_init(&mmgr, &dev, &pool, 8ull << 30);
+    gm_cmd_sched_t sched;
+    assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
+
+    gm_managed_buf_t b1, b2;
+    assert(gm_managed_buf_create(&mmgr, 128ull << 10, false, NULL, &b1) == VK_SUCCESS);
+    assert(gm_managed_buf_create(&mmgr, 128ull << 10, false, NULL, &b2) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mmgr, &b1, mv.mock_clock_ns) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mmgr, &b2, mv.mock_clock_ns) == VK_SUCCESS);
+
+    /* 1. Prepare + rollback restores drained dirty ranges, any_dirty_count, and clears managed_init_cmd. */
+    assert(gm_managed_did_modify_range(&mmgr, &b1, 0ull, 4096ull));
+    assert(gm_managed_did_modify_range(&mmgr, &b2, 8192ull, 4096ull));
+    assert(atomic_load(&mmgr.any_dirty_count) == 2u);
+
+    gm_cb_state_t cb1;
+    gm_cb_state_init(&cb1, 101ull, (VkCommandBuffer)(uintptr_t)0xA101u);
+    gm_cb_mark_global_managed_drain(&cb1);
+
+    gm_managed_upload_rollback_t rb;
+    gm_managed_upload_rollback_init(&rb);
+    uint32_t nup = gm_cmd_sched_prepare_managed_uploads_rb(
+        &sched, &cb1, (VkCommandBuffer)(uintptr_t)0xA102u, &rb);
+    assert(nup == 2u);
+    assert(cb1.managed_init_cmd == (VkCommandBuffer)(uintptr_t)0xA102u);
+    assert(atomic_load(&mmgr.any_dirty_count) == 0u);
+    assert(b1.dirty.count == 0u && b2.dirty.count == 0u);
+
+    /* Simulate a concurrent host modification to b1 and destruction of b2 before rollback. */
+    assert(gm_managed_did_modify_range(&mmgr, &b1, 16384ull, 4096ull));
+    assert(atomic_load(&mmgr.any_dirty_count) == 1u);
+    gm_managed_buf_destroy(&mmgr, &b2, 0ull);
+
+    uint32_t restored = gm_cmd_sched_rollback_managed_uploads(&sched, &cb1, &rb);
+    assert(restored == 1u); /* b1 restored; destroyed b2 skipped without UAF */
+    assert(cb1.managed_init_cmd == VK_NULL_HANDLE);
+    assert(atomic_load(&mmgr.any_dirty_count) == 1u);
+    assert(b1.dirty.count == 2u); /* [0, 4096) restored + [16384, 20480) preserved */
+
+    /* Next CB must observe and upload BOTH ranges on b1. */
+    gm_cb_state_t cb2;
+    gm_cb_state_init(&cb2, 102ull, (VkCommandBuffer)(uintptr_t)0xA103u);
+    assert(gm_cb_touch_managed(&cb2, &b1));
+    gm_managed_upload_rollback_init(&rb);
+    nup = gm_cmd_sched_prepare_managed_uploads_rb(
+        &sched, &cb2, (VkCommandBuffer)(uintptr_t)0xA104u, &rb);
+    assert(nup == 2u && atomic_load(&mmgr.any_dirty_count) == 0u);
+
+    /* 2. OOM fallback on rollback marks every live dual-copy buffer full-range dirty. */
+    rb.oom = true;
+    restored = gm_cmd_sched_rollback_managed_uploads(&sched, &cb2, &rb);
+    assert(restored == 1u);
+    assert(atomic_load(&mmgr.any_dirty_count) == 1u);
+    assert(b1.dirty.count == 1u);
+    const garnet_managed_range_t *r0 = garnet_managed_dirty_data(&b1.dirty);
+    assert(r0 && r0[0].offset == 0ull && r0[0].length == b1.length);
+
+    /* 3. Heap-spilled rollback (> GM_MANAGED_RB_INLINE_CAP ranges) restores cleanly without leaks. */
+    gm_managed_upload_rollback_init(&rb);
+    /* Drain initial full range first. */
+    nup = gm_cmd_sched_prepare_managed_uploads_rb(&sched, &cb2, (VkCommandBuffer)(uintptr_t)0xA105u, &rb);
+    assert(nup == 1u);
+    gm_managed_upload_rollback_destroy(&rb);
+    for (uint32_t i = 0u; i < 40u; ++i) {
+        assert(gm_managed_did_modify_range(&mmgr, &b1, (uint64_t)i * 2048ull, 512ull));
+    }
+    gm_managed_upload_rollback_init(&rb);
+    nup = gm_cmd_sched_prepare_managed_uploads_rb(&sched, &cb2, (VkCommandBuffer)(uintptr_t)0xA106u, &rb);
+    assert(nup >= 1u && atomic_load(&mmgr.any_dirty_count) == 0u);
+    restored = gm_cmd_sched_rollback_managed_uploads(&sched, &cb2, &rb);
+    assert(restored == nup && atomic_load(&mmgr.any_dirty_count) == 1u);
+
+    gm_cb_state_destroy(&cb1);
+    gm_cb_state_destroy(&cb2);
+    gm_managed_buf_destroy(&mmgr, &b1, 0ull);
+    gm_cmd_sched_destroy(&sched);
+    gm_managed_mgr_destroy(&mmgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
@@ -1111,6 +1207,7 @@ int main(void) {
     test_commit_and_hold_and_wait_sched_pins();
     test_present_drawable_iosurface_handoff_plan();
     test_issue18_ios_timeout_quarantine_policy_and_source_pins();
+    test_managed_upload_rollback_on_helper_end_failure();
     {
         /* WindowServer must bypass the coalesced shared timeline waiter; non-WS uses it when ready. */
         assert(garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 0, 1ull, 0) == 1);

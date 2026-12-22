@@ -300,9 +300,54 @@ VkResult gm_cmd_sched_init(gm_cmd_sched_t *s, gm_vk_device_t *vkd,
                            bool force_serial_queue);
 void     gm_cmd_sched_destroy(gm_cmd_sched_t *s);
 
+/* Bounded rollback log for drained Managed dirty ranges when an auxiliary upload
+ * command buffer fails vkEndCommandBuffer or pre-submit validation. Uses buffer IDs
+ * rather than raw pointers so buffers destroyed concurrently are skipped safely. */
+#define GM_MANAGED_RB_INLINE_CAP 32u
+
+typedef struct {
+    uint64_t               buf_id;
+    garnet_managed_range_t range;
+} gm_managed_rollback_entry_t;
+
+typedef struct {
+    gm_managed_rollback_entry_t  inline_entries[GM_MANAGED_RB_INLINE_CAP];
+    gm_managed_rollback_entry_t *heap_entries;
+    uint32_t                     count;
+    uint32_t                     cap;
+    bool                         oom;
+} gm_managed_upload_rollback_t;
+
+static inline void gm_managed_upload_rollback_init(gm_managed_upload_rollback_t *rb) {
+    if (!rb) return;
+    rb->heap_entries = NULL;
+    rb->count = 0u;
+    rb->cap = GM_MANAGED_RB_INLINE_CAP;
+    rb->oom = false;
+}
+
+static inline void gm_managed_upload_rollback_destroy(gm_managed_upload_rollback_t *rb) {
+    if (!rb) return;
+    free(rb->heap_entries);
+    rb->heap_entries = NULL;
+    rb->count = 0u;
+    rb->cap = 0u;
+    rb->oom = false;
+}
+
 /* Prepare Managed dirty uploads and make them visible to later work on the same queue. */
 uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *cb,
                                               VkCommandBuffer upload_cmd);
+
+/* Prepare Managed dirty uploads while recording a rollback log (optional rb). */
+uint32_t gm_cmd_sched_prepare_managed_uploads_rb(gm_cmd_sched_t *s, gm_cb_state_t *cb,
+                                                 VkCommandBuffer upload_cmd,
+                                                 gm_managed_upload_rollback_t *rb);
+
+/* Restore previously drained dirty ranges if upload_cmd will not be submitted.
+ * Destroys rb after restoration and clears cb->managed_init_cmd when cb != NULL. */
+uint32_t gm_cmd_sched_rollback_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *cb,
+                                               gm_managed_upload_rollback_t *rb);
 
 /* Submit CB into 4-deep bounded FIFO pipeline; fails closed if device quarantined or CB failed. */
 VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb);

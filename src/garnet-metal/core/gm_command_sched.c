@@ -406,16 +406,65 @@ static uint32_t gm_cmd_sched_elide_superseded_disp_locked(gm_cmd_sched_t *s, uin
     return elided;
 }
 
+static void gm_managed_rb_push(gm_managed_upload_rollback_t *rb,
+                               uint64_t buf_id,
+                               garnet_managed_range_t range) {
+    if (!rb || rb->oom || range.length == 0ull) return;
+    if (!rb->heap_entries && rb->count < GM_MANAGED_RB_INLINE_CAP) {
+        rb->inline_entries[rb->count++] = (gm_managed_rollback_entry_t){
+            .buf_id = buf_id,
+            .range = range,
+        };
+        return;
+    }
+    if (!rb->heap_entries) {
+        uint32_t new_cap = GM_MANAGED_RB_INLINE_CAP * 2u;
+        gm_managed_rollback_entry_t *arr = (gm_managed_rollback_entry_t *)malloc(
+            (size_t)new_cap * sizeof(*arr));
+        if (!arr) {
+            rb->oom = true;
+            return;
+        }
+        memcpy(arr, rb->inline_entries, (size_t)rb->count * sizeof(*arr));
+        rb->heap_entries = arr;
+        rb->cap = new_cap;
+    } else if (rb->count >= rb->cap) {
+        if (rb->cap > (UINT32_MAX / 2u)) {
+            rb->oom = true;
+            return;
+        }
+        uint32_t new_cap = rb->cap * 2u;
+        gm_managed_rollback_entry_t *arr = (gm_managed_rollback_entry_t *)realloc(
+            rb->heap_entries, (size_t)new_cap * sizeof(*arr));
+        if (!arr) {
+            rb->oom = true;
+            return;
+        }
+        rb->heap_entries = arr;
+        rb->cap = new_cap;
+    }
+    rb->heap_entries[rb->count++] = (gm_managed_rollback_entry_t){
+        .buf_id = buf_id,
+        .range = range,
+    };
+}
+
 static uint32_t gm_emit_buf_dirty_copies_locked(gm_cmd_sched_t *s, gm_managed_buf_t *b,
                                                 VkCommandBuffer upload_cmd,
                                                 bool is_compute_queue,
-                                                bool *emitted_pre_barrier) {
+                                                bool *emitted_pre_barrier,
+                                                gm_managed_upload_rollback_t *rb) {
     if (!s || !s->managed_mgr || !b || !b->managed_dual) return 0u;
     uint32_t total = 0u;
     while (b->dirty.count > 0u) {
         garnet_managed_range_t ranges[GARNET_MANAGED_MAX_RANGES];
         uint32_t n = gm_managed_drain_buf_dirty_locked(s->managed_mgr, b, ranges, GARNET_MANAGED_MAX_RANGES);
         if (n == 0u) break;
+        if (rb) {
+            for (uint32_t i = 0u; i < n; ++i) {
+                gm_managed_rb_push(rb, b->id, ranges[i]);
+            }
+        }
         if (upload_cmd != VK_NULL_HANDLE && s->vkd && s->vkd->vk.cmd_copy_buffer) {
             if (emitted_pre_barrier && !*emitted_pre_barrier && s->vkd->vk.cmd_pipeline_barrier) {
                 /* Pre-transfer WAR/WAW barrier so prior in-flight GPU reads/writes finish before
@@ -452,16 +501,18 @@ static uint32_t gm_emit_buf_dirty_copies_locked(gm_cmd_sched_t *s, gm_managed_bu
 static uint32_t gm_emit_buf_dirty_copies(gm_cmd_sched_t *s, gm_managed_buf_t *b,
                                          VkCommandBuffer upload_cmd,
                                          bool is_compute_queue,
-                                         bool *emitted_pre_barrier) {
+                                         bool *emitted_pre_barrier,
+                                         gm_managed_upload_rollback_t *rb) {
     if (!s || !s->managed_mgr || !b || !b->managed_dual) return 0u;
     gm_mutex_lock(&s->managed_mgr->mu);
-    uint32_t n = gm_emit_buf_dirty_copies_locked(s, b, upload_cmd, is_compute_queue, emitted_pre_barrier);
+    uint32_t n = gm_emit_buf_dirty_copies_locked(s, b, upload_cmd, is_compute_queue, emitted_pre_barrier, rb);
     gm_mutex_unlock(&s->managed_mgr->mu);
     return n;
 }
 
-uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *cb,
-                                              VkCommandBuffer upload_cmd) {
+uint32_t gm_cmd_sched_prepare_managed_uploads_rb(gm_cmd_sched_t *s, gm_cb_state_t *cb,
+                                                 VkCommandBuffer upload_cmd,
+                                                 gm_managed_upload_rollback_t *rb) {
     if (!s || !s->managed_mgr || !cb) return 0u;
     if (atomic_load_explicit(&s->managed_mgr->any_dirty_count, memory_order_acquire) == 0u)
         return 0u;
@@ -475,7 +526,7 @@ uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *
         for (gm_managed_buf_t *b = s->managed_mgr->head; b; b = b->next) {
             if (b->managed_dual && b->dirty.count > 0u)
                 total_ranges += gm_emit_buf_dirty_copies_locked(
-                    s, b, upload_cmd, cb->uses_compute_queue, &emitted_pre);
+                    s, b, upload_cmd, cb->uses_compute_queue, &emitted_pre, rb);
         }
         gm_mutex_unlock(&s->managed_mgr->mu);
     } else {
@@ -484,7 +535,7 @@ uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *
         gm_managed_buf_t **arr = cb->touched_heap ? cb->touched_heap : cb->touched_inline;
         for (uint32_t i = 0u; i < cb->touched_count; ++i) {
             total_ranges += gm_emit_buf_dirty_copies(
-                s, arr[i], upload_cmd, cb->uses_compute_queue, &emitted_pre);
+                s, arr[i], upload_cmd, cb->uses_compute_queue, &emitted_pre, rb);
         }
     }
 
@@ -509,6 +560,72 @@ uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *
         cb->managed_init_cmd = upload_cmd;
     }
     return total_ranges;
+}
+
+uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *cb,
+                                              VkCommandBuffer upload_cmd) {
+    return gm_cmd_sched_prepare_managed_uploads_rb(s, cb, upload_cmd, NULL);
+}
+
+uint32_t gm_cmd_sched_rollback_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *cb,
+                                               gm_managed_upload_rollback_t *rb) {
+    if (cb) cb->managed_init_cmd = VK_NULL_HANDLE;
+    if (!s || !s->managed_mgr || !rb) {
+        if (rb) gm_managed_upload_rollback_destroy(rb);
+        return 0u;
+    }
+    if (!rb->oom && rb->count == 0u) {
+        gm_managed_upload_rollback_destroy(rb);
+        return 0u;
+    }
+
+    gm_managed_mgr_t *mgr = s->managed_mgr;
+    uint32_t restored = 0u;
+    gm_mutex_lock(&mgr->mu);
+    if (rb->oom) {
+        for (gm_managed_buf_t *b = mgr->head; b; b = b->next) {
+            if (!b->managed_dual || b->destroying || b->length == 0ull) continue;
+            const bool was_empty = (b->dirty.count == 0u);
+            if (garnet_managed_dirty_add(&b->dirty, b->length, 0ull, b->length) &&
+                was_empty && b->dirty.count > 0u) {
+                atomic_fetch_add_explicit(&mgr->any_dirty_count, 1u, memory_order_acq_rel);
+            }
+            restored++;
+        }
+    } else {
+        const gm_managed_rollback_entry_t *arr =
+            rb->heap_entries ? rb->heap_entries : rb->inline_entries;
+        uint64_t cached_id = 0ull;
+        gm_managed_buf_t *cached_buf = NULL;
+        for (uint32_t i = 0u; i < rb->count; ++i) {
+            const uint64_t id = arr[i].buf_id;
+            if (id == 0ull) continue;
+            gm_managed_buf_t *b = NULL;
+            if (cached_buf && cached_id == id) {
+                b = cached_buf;
+            } else {
+                for (gm_managed_buf_t *cur = mgr->head; cur; cur = cur->next) {
+                    if (cur->id == id) {
+                        b = cur;
+                        break;
+                    }
+                }
+                cached_id = id;
+                cached_buf = b;
+            }
+            if (!b || !b->managed_dual || b->destroying || b->length == 0ull) continue;
+            const bool was_empty = (b->dirty.count == 0u);
+            if (garnet_managed_dirty_add(&b->dirty, b->length,
+                                         arr[i].range.offset, arr[i].range.length) &&
+                was_empty && b->dirty.count > 0u) {
+                atomic_fetch_add_explicit(&mgr->any_dirty_count, 1u, memory_order_acq_rel);
+            }
+            restored++;
+        }
+    }
+    gm_mutex_unlock(&mgr->mu);
+    gm_managed_upload_rollback_destroy(rb);
+    return restored;
 }
 
 VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
