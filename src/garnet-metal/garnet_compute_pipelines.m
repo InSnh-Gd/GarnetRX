@@ -1670,6 +1670,7 @@ static VkPipeline gm_v4_fast_cache_lookup(const gm_local_pso_fast_t *fc,
     [_ownedVariants removeAllObjects];
     [_v5Variants removeAllObjects];
     _v5Variants = nil;
+    _foldedPlain = nil;
     rdna4_argument_scan_reflection_plan_destroy(&_scan);
     rdna4vft_refl_destroy(&_vft);
     rdna4rtr_refl_destroy(&_rt);
@@ -1792,14 +1793,28 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 #endif
 - (BOOL)rdna4IsTilePipeline { return _isTile; }
 - (const rdna4x_v5_runtime_facts_t *)rdna4V5Facts { return &_v5Facts; }
+- (RDNA4ComputePipelineState *)rdna4FoldedPlainVariant {
+    const uint8_t state = atomic_load_explicit(&_foldedPlainState, memory_order_acquire);
+    if (state != 0u) return state == 1u ? _foldedPlain : self;
+    static const char kJson[] = "{\"folded_groups\":true}";
+    RDNA4ComputePipelineState *v = [self rdna4V5VariantForJson:[NSData dataWithBytes:kJson length:sizeof(kJson) - 1u]];
+    [_lock lock];
+    if (atomic_load_explicit(&_foldedPlainState, memory_order_relaxed) == 0u) {
+        if (v != self) _foldedPlain = v;
+        atomic_store_explicit(&_foldedPlainState, v != self ? 1u : 2u, memory_order_release);
+    }
+    [_lock unlock];
+    return v;
+}
 - (RDNA4ComputePipelineState *)rdna4V5VariantForJson:(NSData *)variantJson {
     if (!variantJson.length || !_ptgFn || !_dev) return self;
     NSString *key = [[NSString alloc] initWithData:variantJson encoding:NSUTF8StringEncoding];
     if (!key.length) return self;
     [_lock lock];
     if (!_v5Variants) _v5Variants = [NSMutableDictionary dictionary];
-    RDNA4ComputePipelineState *hit = _v5Variants[key];
-    if (!hit) {
+    id known = _v5Variants[key];
+    RDNA4ComputePipelineState *hit = known == NSNull.null ? nil : known;
+    if (!known) {
         NSData *vSpv = nil, *vMetaData = nil;
         NSDictionary *vMetaDict = nil;
         NSError *ve = nil;
@@ -1822,6 +1837,7 @@ RDNA4_DNR(RDNA4ComputePipelineState)
                 _v5Variants[key] = hit;
             }
         }
+        if (!hit) _v5Variants[key] = NSNull.null; /* a refusal is final; do not translate per dispatch */
         if (!hit && ve) {
             RDNA4LOG_WARN("v5 compute/tile variant compilation skipped (%s): %s",
                           key.UTF8String ?: "", ve.localizedDescription.UTF8String ?: "refused");

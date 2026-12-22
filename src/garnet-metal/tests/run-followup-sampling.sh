@@ -25,7 +25,7 @@ case "$stage" in
     *) usage >&2; exit 2 ;;
 esac
 
-bash "$here/run-metal-test.sh" --build-only test-followup-sampling "$out/bin"
+bash "$here/run-metal-test.sh" --iokit --build-only test-followup-sampling "$out/bin"
 probe="$out/bin/test-followup-sampling"
 
 # run LABEL SUBCOMMAND [NAME=VALUE...]
@@ -43,7 +43,7 @@ faults() { ioreg -l -w0 2>/dev/null | grep -E '"Garnet,IRQ(Faults|CPErrors)"' | 
 { sw_vers; uname -v; sysctl -n machdep.cpu.brand_string; faults; } > "$out/$stage-host.txt"
 case "$stage" in
     baseline)
-        run finish finish GARNET_INLINE_FINISH=0
+        run finish finish
         run cpubar-default cpubar
         run cpubar-no-residency cpubar GARNET_MLX_VRAM_RESIDENCY=0
         run cpubar-gtt cpubar GARNET_SHARED_VRAM=0
@@ -53,16 +53,16 @@ case "$stage" in
         ;;
     dispatch)
         run dispatch-radv dispatch GARNET_NATIVE_PM4=0
+        run indirect indirect
         run dispatch-pm4 dispatch GARNET_NATIVE_PM4=1
         ;;
     patched)
-        run patched-dispatch-off dispatch GARNET_DISPATCH_SPLIT=0
-        run patched-dispatch-on dispatch GARNET_DISPATCH_SPLIT=1
-        run patched-dispatch-on-pm4 dispatch GARNET_DISPATCH_SPLIT=1 GARNET_NATIVE_PM4=1
-        for round in 1 2 3; do
-            run "patched-finish-off-$round" finish GARNET_INLINE_FINISH=0
-            run "patched-finish-on-$round" finish GARNET_INLINE_FINISH=1
-        done
+        run patched-dispatch-off dispatch GARNET_DISPATCH_SPLIT=0 GARNET_INDIRECT_FOLD=0
+        run patched-dispatch dispatch
+        run patched-dispatch-pm4 dispatch GARNET_NATIVE_PM4=1
+        run patched-stress stress
+        run patched-indirect-off indirect GARNET_INDIRECT_FOLD=0
+        run patched-indirect indirect
         ;;
 esac
 faults > "$out/$stage-faults-after.txt"

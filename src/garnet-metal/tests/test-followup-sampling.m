@@ -5,13 +5,18 @@
 // inline command-buffer finish, PTE fragments, PM4 copies and cpuCacheMode-aware Shared placement
 // are worth doing. Each subcommand prints key=value lines and never loads a kext.
 //
-//   dispatch  direct dispatches with Y/Z threadgroup counts around 65535 (exits 1 on lost groups)
+//   dispatch  dispatches with Y/Z threadgroup counts around 65535, by direct call, indirect buffer
+//             (CPU- and GPU-written), indirect command buffer and fixed threadgroup size
+//             (exits 1 on lost groups)
+//   indirect  GPU time and encoding cost of small in-range indirect dispatches
 //   finish    commit / wait latency and CPU cost of empty and tiny command buffers
 //   cpubar    CPU read/write and GPU read bandwidth of Shared buffers by cpuCacheMode and size
 //   tlb       GPU random reads over a 2 MiB-multiple buffer versus one 64 KiB longer
 //   blit      Private -> Private copy bandwidth at 256 KiB .. 256 MiB
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <stdint.h>
@@ -54,11 +59,28 @@ static id<MTLDevice> open_device(void) {
             fprintf(stderr, "dlopen %s: %s\n", path, dlerror());
             return nil;
         }
-        typedef id<MTLDevice> (*create_fn)(void);
-        create_fn fn = (create_fn)dlsym(handle, "GarnetCreateSystemDefaultDevice");
-        return fn ? fn() : nil;
+        /* As the Metal framework does: principal class + accelerator port. Never fall back to the
+         * installed driver, or an A/B run would compare it with itself. */
+        Class cls = NSClassFromString(@"GarnetDevice");
+        Dl_info where;
+        if (!cls || !dladdr((__bridge const void *)cls, &where) || strcmp(where.dli_fname, path)) {
+            fprintf(stderr, "GarnetDevice does not come from %s\n", path);
+            return nil;
+        }
+        const io_service_t port =
+            IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("GarnetAccelerator"));
+        id raw = ((id (*)(Class, SEL))objc_msgSend)(cls, sel_registerName("alloc"));
+        return port ? ((id<MTLDevice> (*)(id, SEL, uint32_t))objc_msgSend)(
+                          raw, sel_registerName("initWithAcceleratorPort:"), port)
+                    : nil;
     }
     return MTLCreateSystemDefaultDevice();
+}
+
+static id<MTLFunction> make_function(id<MTLDevice> dev, NSString *msl, NSString *name) {
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+    return lib ? [lib newFunctionWithName:name] : nil;
 }
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, NSString *msl, NSString *name) {
@@ -123,8 +145,32 @@ static NSString *const kMarkSource =
      "    if (all(p == uint3(0))) { dims[0] = n.x; dims[1] = n.y; dims[2] = n.z; }\n"
      "}\n";
 
+static NSString *const kFixedSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct Grid { uint x, y, z, count; };\n"
+     "[[required_threads_per_threadgroup(4, 2, 1)]]\n"
+     "kernel void mark_fixed(device atomic_uint *hits [[buffer(0)]], constant Grid &g [[buffer(1)]],\n"
+     "                       device uint *dims [[buffer(2)]], uint3 tg [[threadgroup_position_in_grid]],\n"
+     "                       uint3 n [[threadgroups_per_grid]], uint t [[thread_index_in_threadgroup]]) {\n"
+     "    if (t != 0) return;\n"
+     "    const uint i = (tg.z * g.y + tg.y) * g.x + tg.x;\n"
+     "    atomic_fetch_add_explicit(&hits[all(tg < uint3(g.x, g.y, g.z)) ? i : g.count], 1u, memory_order_relaxed);\n"
+     "    if (all(tg == uint3(0))) { dims[0] = n.x; dims[1] = n.y; dims[2] = n.z; }\n"
+     "}\n";
+
+typedef enum {
+    kRouteGroups,       /* dispatchThreadgroups */
+    kRouteThreads,      /* dispatchThreads */
+    kRouteIndirect,     /* indirect arguments in a Shared buffer */
+    kRouteIndirectGPU,  /* indirect arguments blitted into a Private buffer in the same encoder chain */
+    kRouteICB,          /* CPU-encoded indirect command buffer */
+} route_t;
+
+/* `indirect` reuses one encoder: an in-range dispatch follows the case, so state that a skipped or
+ * folded dispatch leaves behind shows up as wrong marks in `tail`. */
 static int run_dispatch_case(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> pso,
-                             const char *name, BOOL threads, MTLSize grid, MTLSize local) {
+                             const char *name, route_t route, MTLSize grid, MTLSize local) {
     const grid_info_t g = { (uint32_t)grid.width, (uint32_t)grid.height, (uint32_t)grid.depth,
                             (uint32_t)(grid.width * grid.height * grid.depth) };
     id<MTLBuffer> hits = [dev newBufferWithLength:((NSUInteger)g.count + 1u) * 4u
@@ -133,15 +179,65 @@ static int run_dispatch_case(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLCom
     if (!hits || !dims) return 1;
     memset(hits.contents, 0, hits.length);
     memset(dims.contents, 0, dims.length);
+    const BOOL indirect = route == kRouteIndirect || route == kRouteIndirectGPU;
+    const uint32_t kTail = 5u;
+    const uint32_t args[6] = { g.x, g.y, g.z, 1u, kTail, 1u };
+    const grid_info_t tailGrid = { 1u, kTail, 1u, kTail };
+    id<MTLBuffer> argBuf = nil, tail = nil, gridBuf = nil;
+    id<MTLIndirectCommandBuffer> icb = nil;
 
     id<MTLCommandBuffer> cb = [q commandBuffer];
+    if (indirect) {
+        argBuf = [dev newBufferWithBytes:args length:sizeof(args) options:MTLResourceStorageModeShared];
+        tail = [dev newBufferWithLength:(kTail + 1u) * 4u options:MTLResourceStorageModeShared];
+        if (!argBuf || !tail) return 1;
+        memset(tail.contents, 0, tail.length);
+        if (route == kRouteIndirectGPU) {
+            id<MTLBuffer> priv = [dev newBufferWithLength:sizeof(args) options:MTLResourceStorageModePrivate];
+            if (!priv) return 1;
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:argBuf sourceOffset:0 toBuffer:priv destinationOffset:0 size:sizeof(args)];
+            [blit endEncoding];
+            argBuf = priv;
+        }
+    } else if (route == kRouteICB) {
+        MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
+        desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+        desc.inheritBuffers = NO;
+        desc.inheritPipelineState = NO;
+        desc.maxKernelBufferBindCount = 3;
+        icb = [dev newIndirectCommandBufferWithDescriptor:desc maxCommandCount:1 options:0];
+        gridBuf = [dev newBufferWithBytes:&g length:sizeof(g) options:MTLResourceStorageModeShared];
+        if (!icb || !gridBuf) return 1;
+        id<MTLIndirectComputeCommand> cmd = [icb indirectComputeCommandAtIndex:0];
+        [cmd setComputePipelineState:pso];
+        [cmd setKernelBuffer:hits offset:0 atIndex:0];
+        [cmd setKernelBuffer:gridBuf offset:0 atIndex:1];
+        [cmd setKernelBuffer:dims offset:0 atIndex:2];
+        [cmd concurrentDispatchThreadgroups:grid threadsPerThreadgroup:local];
+    }
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:pso];
     [enc setBuffer:hits offset:0 atIndex:0];
     [enc setBytes:&g length:sizeof(g) atIndex:1];
     [enc setBuffer:dims offset:0 atIndex:2];
-    if (threads) [enc dispatchThreads:grid threadsPerThreadgroup:local];
-    else [enc dispatchThreadgroups:grid threadsPerThreadgroup:local];
+    if (route == kRouteICB) {
+        [enc useResource:hits usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:dims usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        [enc useResource:gridBuf usage:MTLResourceUsageRead];
+        [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+    } else if (indirect) {
+        [enc dispatchThreadgroupsWithIndirectBuffer:argBuf indirectBufferOffset:0 threadsPerThreadgroup:local];
+        [enc setBuffer:tail offset:0 atIndex:0];
+        [enc setBytes:&tailGrid length:sizeof(tailGrid) atIndex:1];
+        id<MTLBuffer> scratch = [dev newBufferWithLength:16u options:MTLResourceStorageModeShared];
+        [enc setBuffer:scratch offset:0 atIndex:2];
+        [enc dispatchThreadgroupsWithIndirectBuffer:argBuf indirectBufferOffset:12 threadsPerThreadgroup:local];
+    } else if (route == kRouteThreads) {
+        [enc dispatchThreads:grid threadsPerThreadgroup:local];
+    } else {
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:local];
+    }
     [enc endEncoding];
     if (!finish_cb(cb, name)) return 1;
 
@@ -158,11 +254,14 @@ static int run_dispatch_case(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLCom
         }
     }
     const BOOL dimsOk = d[0] == g.x && d[1] == g.y && d[2] == g.z;
-    const BOOL ok = missing == 0u && repeated == 0u && h[g.count] == 0u && dimsOk;
+    BOOL tailOk = YES;
+    for (uint32_t i = 0; tail && i <= kTail; ++i)
+        if (((const uint32_t *)tail.contents)[i] != (i < kTail ? 1u : 0u)) tailOk = NO;
+    const BOOL ok = missing == 0u && repeated == 0u && h[g.count] == 0u && dimsOk && tailOk;
     printf("dispatch case=%s grid=%ux%ux%u missing=%llu first_missing=%lld repeated=%llu stray=%u "
-           "reported_grid=%ux%ux%u result=%s\n",
+           "reported_grid=%ux%ux%u tail=%s result=%s\n",
            name, g.x, g.y, g.z, (unsigned long long)missing, first, (unsigned long long)repeated,
-           h[g.count], d[0], d[1], d[2], ok ? "PASS" : "FAIL");
+           h[g.count], d[0], d[1], d[2], tail ? (tailOk ? "ok" : "bad") : "-", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -173,17 +272,184 @@ static int cmd_dispatch(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     if (!groups || !pos || !part) return 2;
     const MTLSize one = MTLSizeMake(1, 1, 1);
     int bad = 0;
-    bad += run_dispatch_case(dev, q, groups, "control_y_65535", NO, MTLSizeMake(1, 65535, 1), one);
-    bad += run_dispatch_case(dev, q, groups, "control_x_70000", NO, MTLSizeMake(70000, 1, 1), one);
-    bad += run_dispatch_case(dev, q, groups, "y_65536", NO, MTLSizeMake(1, 65536, 1), one);
-    bad += run_dispatch_case(dev, q, groups, "y_70000", NO, MTLSizeMake(1, 70000, 1), MTLSizeMake(4, 2, 1));
-    bad += run_dispatch_case(dev, q, groups, "z_70000", NO, MTLSizeMake(2, 1, 70000), one);
-    bad += run_dispatch_case(dev, q, groups, "y_524281", NO, MTLSizeMake(1, 524281, 1), one);
-    bad += run_dispatch_case(dev, q, pos, "threads_uniform", YES, MTLSizeMake(1, 140000, 1), MTLSizeMake(1, 2, 1));
-    bad += run_dispatch_case(dev, q, pos, "threads_ragged", YES, MTLSizeMake(3, 140001, 1), MTLSizeMake(2, 2, 1));
-    bad += run_dispatch_case(dev, q, part, "threads_ragged_tg", YES, MTLSizeMake(3, 140001, 1), MTLSizeMake(2, 2, 1));
+    bad += run_dispatch_case(dev, q, groups, "control_y_65535", kRouteGroups, MTLSizeMake(1, 65535, 1), one);
+    bad += run_dispatch_case(dev, q, groups, "control_x_70000", kRouteGroups, MTLSizeMake(70000, 1, 1), one);
+    bad += run_dispatch_case(dev, q, groups, "y_65536", kRouteGroups, MTLSizeMake(1, 65536, 1), one);
+    bad += run_dispatch_case(dev, q, groups, "y_70000", kRouteGroups, MTLSizeMake(1, 70000, 1), MTLSizeMake(4, 2, 1));
+    bad += run_dispatch_case(dev, q, groups, "z_70000", kRouteGroups, MTLSizeMake(2, 1, 70000), one);
+    bad += run_dispatch_case(dev, q, groups, "y_524281", kRouteGroups, MTLSizeMake(1, 524281, 1), one);
+    bad += run_dispatch_case(dev, q, pos, "threads_uniform", kRouteThreads, MTLSizeMake(1, 140000, 1), MTLSizeMake(1, 2, 1));
+    bad += run_dispatch_case(dev, q, pos, "threads_ragged", kRouteThreads, MTLSizeMake(3, 140001, 1), MTLSizeMake(2, 2, 1));
+    bad += run_dispatch_case(dev, q, part, "threads_ragged_tg", kRouteThreads, MTLSizeMake(3, 140001, 1), MTLSizeMake(2, 2, 1));
+    const struct { const char *name; route_t route; MTLSize grid, local; } more[] = {
+        { "indirect_y_65535", kRouteIndirect, MTLSizeMake(1, 65535, 1), one },
+        { "indirect_x_70000", kRouteIndirect, MTLSizeMake(70000, 1, 1), one },
+        { "indirect_y_65536", kRouteIndirect, MTLSizeMake(1, 65536, 1), one },
+        { "indirect_y_70000", kRouteIndirect, MTLSizeMake(1, 70000, 1), MTLSizeMake(4, 2, 1) },
+        { "indirect_z_70000", kRouteIndirect, MTLSizeMake(2, 1, 70000), one },
+        { "indirect_y_524281", kRouteIndirect, MTLSizeMake(1, 524281, 1), one },
+        { "indirect_gpu_xyz", kRouteIndirectGPU, MTLSizeMake(7, 11, 13), MTLSizeMake(4, 2, 1) },
+        { "indirect_gpu_y_70000", kRouteIndirectGPU, MTLSizeMake(3, 70000, 1), MTLSizeMake(4, 2, 1) },
+        { "icb_y_65535", kRouteICB, MTLSizeMake(1, 65535, 1), one },
+        { "icb_y_70000", kRouteICB, MTLSizeMake(1, 70000, 1), one },
+        { "icb_z_70000", kRouteICB, MTLSizeMake(2, 1, 70000), one },
+    };
+    MTLComputePipelineDescriptor *icbDesc = [MTLComputePipelineDescriptor new];
+    icbDesc.computeFunction = make_function(dev, kMarkSource, @"mark_groups");
+    icbDesc.supportIndirectCommandBuffers = YES;
+    NSError *err = nil;
+    id<MTLComputePipelineState> icbPso =
+        [dev newComputePipelineStateWithDescriptor:icbDesc options:0 reflection:nil error:&err];
+    for (size_t i = 0; i < sizeof(more) / sizeof(more[0]); ++i) {
+        id<MTLComputePipelineState> p = more[i].route == kRouteICB ? icbPso : groups;
+        if (!p) { printf("dispatch case=%s result=SKIP\n", more[i].name); continue; }
+        bad += run_dispatch_case(dev, q, p, more[i].name, more[i].route, more[i].grid, more[i].local);
+    }
+    id<MTLComputePipelineState> fixed = make_pso(dev, kFixedSource, @"mark_fixed");
+    if (fixed) {
+        const MTLSize l = MTLSizeMake(4, 2, 1);
+        bad += run_dispatch_case(dev, q, fixed, "fixed_y_300", kRouteGroups, MTLSizeMake(3, 300, 1), l);
+        bad += run_dispatch_case(dev, q, fixed, "fixed_y_70000", kRouteGroups, MTLSizeMake(1, 70000, 1), l);
+        bad += run_dispatch_case(dev, q, fixed, "fixed_indirect_z_70000", kRouteIndirect, MTLSizeMake(2, 1, 70000), l);
+    } else {
+        printf("dispatch case=fixed result=SKIP reason=no_required_threads_per_threadgroup\n");
+    }
     printf("dispatch failed_cases=%d\n", bad);
     return bad ? 1 : 0;
+}
+
+// ---- stress -----------------------------------------------------------------------------------
+
+static NSString *const kSumSource =
+    @"#include <metal_stdlib>\nusing namespace metal;\n"
+     "struct Slot { atomic_uint n, sum; };\n"
+     "static uint mix(uint3 p, uint3 c) { return (p.x * 73856093u) ^ (p.y * 19349663u + c.y) ^ (p.z * 83492791u + c.z); }\n"
+     "#define BODY(name) (device Slot *s [[buffer(0)]], constant uint &i [[buffer(1)]],\\\n"
+     "    uint3 p [[threadgroup_position_in_grid]], uint3 c [[threadgroups_per_grid]], uint l [[thread_index_in_threadgroup]]) {\\\n"
+     "    if (l != 0u) return;\\\n"
+     "    atomic_fetch_add_explicit(&s[i].n, 1u, memory_order_relaxed);\\\n"
+     "    atomic_fetch_add_explicit(&s[i].sum, mix(p, c), memory_order_relaxed); }\n"
+     "kernel void sum_free BODY(a)\n"
+     "[[required_threads_per_threadgroup(4, 2, 1)]] kernel void sum_fixed BODY(b)\n";
+
+/* Random indirect dispatches around the limit, eight to an encoder: each must run each of its
+ * threadgroups once and see its own position and grid. GARNET_STRESS_SEED replays a run. */
+static int cmd_stress(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    enum { kRounds = 400, kPer = 8, kArgBytes = 256 };
+    static const uint32_t kWide[] = { 65535, 65536, 65537, 70000, 131072 };
+    id<MTLComputePipelineState> pso[2] = { make_pso(dev, kSumSource, @"sum_free"), make_pso(dev, kSumSource, @"sum_fixed") };
+    id<MTLBuffer> shared = [dev newBufferWithLength:kPer * kArgBytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> vram = [dev newBufferWithLength:kPer * kArgBytes options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> out = [dev newBufferWithLength:kPer * 8 options:MTLResourceStorageModeShared];
+    if (!pso[0] || !pso[1] || !shared || !vram || !out) return 2;
+    const char *seedText = getenv("GARNET_STRESS_SEED");
+    srandom(seedText ? (unsigned)atoi(seedText) : 1u);
+    int bad = 0;
+    for (int r = 0; r < kRounds; ++r) {
+        @autoreleasepool {
+            uint32_t c[kPer][3], off[kPer], kernel[kPer], priv[kPer];
+            for (int i = 0; i < kPer; ++i) {
+                for (int d = 0; d < 3; ++d) c[i][d] = 1u + (uint32_t)(random() % 5);
+                const long shape = random() % 8;
+                if (shape < 5) c[i][shape < 2 ? 1 : shape < 4 ? 2 : 0] = kWide[random() % 5];
+                if (shape == 5) c[i][random() % 3] = 0u;
+                off[i] = (uint32_t)(i * kArgBytes) + 4u * (uint32_t)(random() % 60);
+                kernel[i] = (uint32_t)(random() & 1);
+                priv[i] = (uint32_t)(random() & 1);
+                memcpy((uint8_t *)shared.contents + off[i], c[i], sizeof(c[i]));
+            }
+            memset(out.contents, 0, out.length);
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+            [b copyFromBuffer:shared sourceOffset:0 toBuffer:vram destinationOffset:0 size:shared.length];
+            [b endEncoding];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:
+                (r & 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
+            [e setBuffer:out offset:0 atIndex:0];
+            for (uint32_t i = 0; i < kPer; ++i) {
+                [e setComputePipelineState:pso[kernel[i]]];
+                [e setBytes:&i length:4 atIndex:1];
+                [e dispatchThreadgroupsWithIndirectBuffer:priv[i] ? vram : shared indirectBufferOffset:off[i]
+                                    threadsPerThreadgroup:MTLSizeMake(4, 2, 1)];
+            }
+            [e endEncoding];
+            if (!finish_cb(cb, "stress")) return 1;
+            const uint32_t *got = out.contents;
+            for (int i = 0; i < kPer; ++i) {
+                uint32_t sum = 0;
+                for (uint32_t z = 0; z < c[i][2]; ++z)
+                    for (uint32_t y = 0; y < c[i][1]; ++y)
+                        for (uint32_t x = 0; x < c[i][0]; ++x)
+                            sum += (x * 73856093u) ^ (y * 19349663u + c[i][1]) ^ (z * 83492791u + c[i][2]);
+                const uint32_t n = c[i][0] * c[i][1] * c[i][2];
+                if (got[2 * i] == n && got[2 * i + 1] == sum) continue;
+                if (++bad <= 12)
+                    printf("stress round=%d slot=%d grid=%ux%ux%u off=%u fixed=%u private=%u ran=%u of %u sum=%s\n", r, i,
+                           c[i][0], c[i][1], c[i][2], off[i], kernel[i], priv[i], got[2 * i], n,
+                           got[2 * i + 1] == sum ? "ok" : "bad");
+            }
+        }
+    }
+    printf("stress dispatches=%d bad=%d\n", kRounds * kPer, bad);
+    return bad != 0;
+}
+
+// ---- indirect ---------------------------------------------------------------------------------
+
+/* Many one-group indirect dispatches in one Concurrent encoder: GPU and encode time per dispatch. */
+static int cmd_indirect(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    enum { kPer = 4000, kRounds = 15 };
+    id<MTLComputePipelineState> pso = make_pso(dev, kMarkSource, @"mark_groups");
+    const uint32_t args[3] = { 1u, 1u, 1u };
+    const grid_info_t g = { 1u, 1u, 1u, 1u };
+    id<MTLBuffer> shared = [dev newBufferWithBytes:args length:sizeof(args) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> vram = [dev newBufferWithLength:sizeof(args) options:MTLResourceStorageModePrivate];
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromBuffer:shared sourceOffset:0 toBuffer:vram destinationOffset:0 size:sizeof(args)];
+        [b endEncoding];
+        if (!finish_cb(cb, "indirect args")) return 1;
+    }
+    id<MTLBuffer> hits = [dev newBufferWithLength:8 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> dims = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+    if (!pso || !shared || !vram || !hits || !dims) return 2;
+    for (int serial = 0; serial < 2; ++serial) {
+        for (int ind = 0; ind < 3; ++ind) {
+            id<MTLBuffer> ab = ind == 2 ? vram : shared;
+            uint64_t gpu[kRounds], enc_ns[kRounds];
+            for (int r = -2; r < kRounds; ++r) {
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:
+                        serial ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
+                    [e setComputePipelineState:pso];
+                    [e setBuffer:hits offset:0 atIndex:0];
+                    [e setBytes:&g length:sizeof(g) atIndex:1];
+                    [e setBuffer:dims offset:0 atIndex:2];
+                    const uint64_t t0 = now_ns();
+                    for (int i = 0; i < kPer; ++i) {
+                        if (ind) [e dispatchThreadgroupsWithIndirectBuffer:ab indirectBufferOffset:0
+                                                     threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                        else [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                    }
+                    const uint64_t t1 = now_ns();
+                    [e endEncoding];
+                    if (!finish_cb(cb, "indirect")) return 1;
+                    if (r >= 0) {
+                        gpu[r] = (uint64_t)((cb.GPUEndTime - cb.GPUStartTime) * 1e9);
+                        enc_ns[r] = t1 - t0;
+                    }
+                }
+            }
+            qsort(gpu, kRounds, sizeof(gpu[0]), cmp_u64);
+            qsort(enc_ns, kRounds, sizeof(enc_ns[0]), cmp_u64);
+            printf("indirect order=%s kind=%s gpu_ns_per_dispatch=%.1f encode_ns_per_dispatch=%.1f\n",
+                   serial ? "serial" : "concurrent", ind == 0 ? "direct" : ind == 1 ? "indirect_shared" : "indirect_private",
+                   (double)gpu[kRounds / 2] / kPer, (double)enc_ns[kRounds / 2] / kPer);
+        }
+    }
+    return 0;
 }
 
 // ---- finish -----------------------------------------------------------------------------------
@@ -467,9 +733,10 @@ int main(int argc, const char **argv) {
         int (*run)(id<MTLDevice>, id<MTLCommandQueue>) =
             !strcmp(cmd, "dispatch") ? cmd_dispatch : !strcmp(cmd, "finish") ? cmd_finish :
             !strcmp(cmd, "cpubar") ? cmd_cpubar : !strcmp(cmd, "tlb") ? cmd_tlb :
-            !strcmp(cmd, "blit") ? cmd_blit : NULL;
+            !strcmp(cmd, "blit") ? cmd_blit : !strcmp(cmd, "indirect") ? cmd_indirect :
+            !strcmp(cmd, "stress") ? cmd_stress : NULL;
         if (!run) {
-            fprintf(stderr, "usage: %s dispatch|finish|cpubar|tlb|blit\n", argv[0]);
+            fprintf(stderr, "usage: %s dispatch|stress|indirect|finish|cpubar|tlb|blit\n", argv[0]);
             return 2;
         }
         setvbuf(stdout, NULL, _IOLBF, 0);

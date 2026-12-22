@@ -3658,8 +3658,10 @@ GARNET_INTERNAL NSData *rdna4x_v5_build_compute_variant_json(const rdna4x_v5_run
                                                             const RDNA4StageState *st,
                                                             id dev,
                                                             BOOL wantPartialTg,
-                                                            BOOL wantEmulatedSimd) {
-    if (!facts || facts->mask == 0ull || !rdna4x_v5_variants_enabled(garnet_getenv("GARNET_M2V_VARIANTS"))) {
+                                                            BOOL wantEmulatedSimd,
+                                                            BOOL wantFolded) {
+    if (!facts || (facts->mask == 0ull && !wantFolded) ||
+        !rdna4x_v5_variants_enabled(garnet_getenv("GARNET_M2V_VARIANTS"))) {
         return nil;
     }
     GMV5SlotCollect c;
@@ -3675,6 +3677,7 @@ GARNET_INTERNAL NSData *rdna4x_v5_build_compute_variant_json(const rdna4x_v5_run
     BOOL any = NO;
     if (needEmuSimd) { rdna4x_v5_vj_bool(&j, "emulated_simdgroups", 1); any = YES; }
     if (needPartial) { rdna4x_v5_vj_bool(&j, "partial_threadgroups", 1); any = YES; }
+    if (wantFolded)  { rdna4x_v5_vj_bool(&j, "folded_groups", 1); any = YES; }
     if (needAddrFt)  { rdna4x_v5_vj_bool(&j, "addressed_function_tables", 1); any = YES; }
     gm_v5_emit_collected_slots(&j, &c, &any);
     return gm_v5_finish_variant_json(&j, any);

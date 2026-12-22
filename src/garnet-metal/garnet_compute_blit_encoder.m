@@ -16,6 +16,7 @@
 #include "garnet_mps_wmma_spv.h"
 #include "pm4/gm_pm4_blit.h"
 #include "core/gm_dispatch_split.h"
+#include "garnet_indirect_fold_spv.h"
 #include <string.h>
 
 #ifndef GARNET_PM4_BLIT_CB_CAT_DECL
@@ -1136,6 +1137,140 @@ static BOOL gm_compute_dispatch_split_on(void) {
     return s_on;
 }
 
+static BOOL gm_compute_indirect_fold_on(void) {
+    static BOOL s_on = NO;
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+        const char *e = garnet_getenv("GARNET_INDIRECT_FOLD");
+        s_on = !(e && strcmp(e, "0") == 0) && vk->radv_cmd_begin_dispatch_overflow_v1 &&
+               vk->radv_cmd_end_dispatch_overflow_v1 && RDNA4R.cmdPipelineBarrier2 && RDNA4R.bufferAddress;
+    });
+    return s_on;
+}
+
+static BOOL gm_indirect_fold_pipe(VkPipelineLayout *outLayout, VkPipeline *outPipe) {
+    static VkPipelineLayout s_layout = VK_NULL_HANDLE;
+    static VkPipeline s_pipe = VK_NULL_HANDLE;
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        const VkShaderModuleCreateInfo smci = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(gm_indirect_fold_spv), .pCode = gm_indirect_fold_spv,
+        };
+        const VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0u, (uint32_t)sizeof(gm_indirect_fold_pc_t) };
+        const VkPipelineLayoutCreateInfo plci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .pushConstantRangeCount = 1u, .pPushConstantRanges = &pcr,
+        };
+        VkShaderModule mod = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(RDNA4R.dev, &smci, NULL, &mod) != VK_SUCCESS) return;
+        if (vkCreatePipelineLayout(RDNA4R.dev, &plci, NULL, &s_layout) == VK_SUCCESS) {
+            const VkComputePipelineCreateInfo cpci = {
+                .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                           .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main" },
+                .layout = s_layout,
+            };
+            if (vkCreateComputePipelines(RDNA4R.dev, RDNA4R.pc, 1u, &cpci, NULL, &s_pipe) != VK_SUCCESS)
+                s_pipe = VK_NULL_HANDLE;
+        }
+        vkDestroyShaderModule(RDNA4R.dev, mod, NULL);
+    });
+    *outLayout = s_layout;
+    *outPipe = s_pipe;
+    return s_pipe != VK_NULL_HANDLE;
+}
+
+/* The group counts of an indirect dispatch are GPU data, so a Y or Z count above the 16-bit
+ * workgroup ID range cannot be split here. Record the over-range form ahead of the plain dispatch:
+ * the CP runs exactly one of the two. The over-range form folds the counts into X and runs the
+ * kernel's folded_groups variant, which recovers Metal's threadgroup position from the X index.
+ * Returns NO only when the command buffer failed; a kernel the translator cannot fold keeps the
+ * plain dispatch alone. */
+- (BOOL)rdna4RecordIndirectOverflow:(RDNA4ComputePipelineState *)plainPso
+                           emulSimd:(BOOL)emulSimd
+                              local:(const uint32_t *)local
+                             buffer:(RDNA4Buffer *)indBuf
+                             offset:(NSUInteger)indOff
+                             inputs:(const rdna4x_v4_stage_inputs_t *)cin GM_OBJC_DIRECT {
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    const uint64_t base = [indBuf rdna4InternalGpuAddress];
+    if (base == 0ull || (indOff & 3u) || indOff > indBuf->_len || 12u > indBuf->_len - indOff) return YES;
+    const rdna4x_v5_runtime_facts_t *facts = [plainPso rdna4V5Facts];
+    if (!facts || !rdna4x_v5_variants_enabled(garnet_getenv("GARNET_M2V_VARIANTS"))) return YES;
+    RDNA4ComputePipelineState *folded = plainPso;
+    if (facts->mask == 0ull) {
+        folded = [plainPso rdna4FoldedPlainVariant];
+    } else {
+        NSData *vj = rdna4x_v5_build_compute_variant_json(facts, &_slots, &_st, _dev, NO, emulSimd, YES);
+        if (vj.length) folded = [plainPso rdna4V5VariantForJson:vj];
+    }
+    if (folded == plainPso || ![folded rdna4IsV4]) return YES;
+    const rdna4x_v4_bind_plan_t *plan = [folded rdna4V4Plan];
+    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
+    VkPipelineLayout helperLayout = VK_NULL_HANDLE;
+    VkPipeline helperPipe = VK_NULL_HANDLE;
+    if (!rdna4x_v4_stage_has_push(sp, RDNA4X_V4_PF_REPLAY_REGION_ADDR) ||
+        !gm_indirect_fold_pipe(&helperLayout, &helperPipe)) return YES;
+
+    const BOOL storageAlpha = !folded->_indirectStorageImages &&
+        ((folded->_storageSlots[0] & _slots.storage_alpha_mask[0]) ||
+         (folded->_storageSlots[1] & _slots.storage_alpha_mask[1]));
+    uint64_t sparseLo = 0ull, sparseHi = 0ull;
+    gm_compute_sparse_masks(plan, &_st, &sparseLo, &sparseHi);
+    VkPipeline pipe = [folded rdna4V4PipelineForLocal:local multiRegion:YES tgLengths:_tgMemLen
+                                              tgCount:_slots.tg_count sparseLo:sparseLo sparseHi:sparseHi
+                                         storageAlpha:storageAlpha];
+    if (pipe == VK_NULL_HANDLE) return YES;
+
+    const uint32_t hostArgs = indBuf->_mem.devLocal ? 0u : 1u;
+    const gm_indirect_fold_record_t zero = { { 0u }, { 0u }, 0u };
+    RDNA4Buffer *recBuf = nil;
+    NSUInteger recOff = 0;
+    if (![_cb rdna4Bytes:&zero length:sizeof(zero) buffer:&recBuf offset:&recOff] || ![recBuf rdna4InternalGpuAddress]) {
+        [_cb rdna4Fail:rdna4_err(63, @"cannot allocate the indirect dispatch region record")];
+        return NO;
+    }
+    const uint64_t rec = [recBuf rdna4InternalGpuAddress] + (uint64_t)recOff;
+
+    rdna4x_v4_stage_inputs_t fin = *cin;
+    const uint32_t *cIdx = [folded rdna4V4ConstexprIndices];
+    if (cIdx) memcpy(fin.constexpr_samp_idx, cIdx, sizeof(fin.constexpr_samp_idx));
+    fin.replay_region_addr = rec;
+
+    if (vk->radv_cmd_begin_dispatch_overflow_v1(_vkCmd, base + (uint64_t)indOff, hostArgs) != 0) return YES;
+    const gm_indirect_fold_pc_t pc = {
+        .src_addr = base + (uint64_t)indOff, .dst_addr = rec,
+        .local = { local[0], local[1], local[2] }, .max_yz = 65535u,
+    };
+    vkCmdBindPipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, helperPipe);
+    vkCmdPushConstants(_vkCmd, helperLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, (uint32_t)sizeof(pc), &pc);
+    vkCmdDispatch(_vkCmd, 1u, 1u, 1u);
+    const VkMemoryBarrier2 mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+    };
+    const VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                   .memoryBarrierCount = 1u, .pMemoryBarriers = &mb };
+    RDNA4R.cmdPipelineBarrier2(_vkCmd, &dep);
+    [self rdna4ResetComputeCache];
+    const BOOL bound = [self rdna4BindComputeV4Layout:([folded layout] ?: [folded vkLayout]) dsl:[folded dsl]
+                                              usePush:[folded pushDesc] plan:plan inputs:&fin];
+    if (bound) {
+        vk->cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        vk->cmd_dispatch_indirect(_vkCmd, [recBuf vkBuffer],
+                                  [recBuf rdna4VkOffset] + recOff + offsetof(gm_indirect_fold_record_t, groups));
+    }
+    const int rc = vk->radv_cmd_end_dispatch_overflow_v1(_vkCmd);
+    [self rdna4ResetComputeCache];
+    if (rc != 0) [_cb rdna4Fail:rdna4_err(63, @"cannot record the over-range indirect dispatch")];
+    return bound && rc == 0;
+}
+
 /* Record a direct dispatch of `groups` with the pipeline and the zero-based DispatchRegion of
  * `cin` already bound. Above maxComputeWorkGroupCount each further piece pushes its own base;
  * no barrier separates the pieces because Metal orders nothing within one dispatch. */
@@ -1344,6 +1479,8 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
     if (!_pso || !_cb || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
     RDNA4ComputePipelineState *realPso = [_pso rdna4Real] ?: _pso;
     if ([realPso noop]) return;
+    RDNA4ComputePipelineState *plainPso = realPso;
+    BOOL emulSimd = NO;
 
     const rdna4x_v5_runtime_facts_t *cf5 = [realPso rdna4V5Facts];
     if (cf5 && cf5->mask != 0ull) {
@@ -1352,8 +1489,9 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         const uint32_t sg = RDNA4R.coreDev.subgroup_size ?: 32u;
         const BOOL wantEmulSimd = ((cf5->mask & RDNA4X_V5_FACT_SIMDGROUP_EMULATION) != 0ull) &&
                                   ((lprod % (uint64_t)sg) != 0ull);
+        emulSimd = wantEmulSimd;
         NSData *vj = rdna4x_v5_build_compute_variant_json(
-            cf5, &_slots, &_st, _dev, NO, wantEmulSimd);
+            cf5, &_slots, &_st, _dev, NO, wantEmulSimd, NO);
         if (vj.length) {
             RDNA4ComputePipelineState *vpso = [realPso rdna4V5VariantForJson:vj];
             if (vpso && vpso != realPso) {
@@ -1574,6 +1712,10 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         /* DISPATCH_DIRECT has the same Y/Z range; only the RADV path below splits. */
         if (!indirect && gm_compute_dispatch_split_on() &&
             gm_dispatch_needs_split(pm4Groups, RDNA4R.lim.maxComputeWorkGroupCount)) {
+            gridEligible = NO;
+        }
+        if (indirect && gm_compute_indirect_fold_on() &&
+            rdna4x_v4_stage_has_push(spPm4, RDNA4X_V4_PF_DISPATCH_REGION)) {
             gridEligible = NO;
         }
 
@@ -1934,7 +2076,33 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
                 effLocal[0] = fixed[0]; effLocal[1] = fixed[1]; effLocal[2] = fixed[2];
             }
         }
-        rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, effLocal, z3, 0u);
+        uint32_t groups[3] = { 0u, 0u, 0u }, wholeGrid[3] = { 0u, 0u, 0u };
+        const rdna4x_v4_stage_plan_t *spFixed = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
+        const BOOL takesRegion = rdna4x_v4_stage_has_push(spFixed, RDNA4X_V4_PF_DISPATCH_REGION) != 0;
+        if (!indirect) {
+            for (uint32_t d = 0u; d < 3u; ++d) groups[d] = exact ? (g[d] / effLocal[d] ?: 1u) : g[d];
+            if (gm_compute_dispatch_split_on() &&
+                gm_dispatch_needs_split(groups, RDNA4R.lim.maxComputeWorkGroupCount)) {
+                /* A prebuilt kernel that reads WorkgroupId without a region cannot be offset. */
+                if (!takesRegion) {
+                    [_cb rdna4Fail:rdna4_err(63, @"fixed-size kernel cannot run more threadgroups than the device limit")];
+                    return;
+                }
+                for (uint32_t d = 0u; d < 3u; ++d) {
+                    if (__builtin_mul_overflow(groups[d], effLocal[d], &wholeGrid[d])) {
+                        [_cb rdna4Fail:rdna4_err(63, @"compute dispatch thread count overflow")];
+                        return;
+                    }
+                }
+            }
+        }
+        /* A kernel that never reads its position has nothing to wrap. */
+        if (indirect && takesRegion && gm_compute_indirect_fold_on() &&
+            ![self rdna4RecordIndirectOverflow:plainPso emulSimd:emulSimd local:effLocal
+                                        buffer:indBuf offset:indOff inputs:&cin]) {
+            return;
+        }
+        rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, effLocal, wholeGrid, 0u);
         if (![self rdna4BindComputeV4Layout:layout dsl:dsl usePush:usePush plan:plan inputs:&cin]) {
             return;
         }
@@ -1956,10 +2124,10 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
                                                 indVkBase + (uint64_t)indBuf->_len,
                                                 indBuf->_sm == MTLStorageModePrivate);
         } else if (vk->cmd_dispatch) {
-            uint32_t gx = exact ? (g[0] / effLocal[0] ?: 1u) : g[0];
-            uint32_t gy = exact ? (g[1] / effLocal[1] ?: 1u) : g[1];
-            uint32_t gz = exact ? (g[2] / effLocal[2] ?: 1u) : g[2];
-            vk->cmd_dispatch(_vkCmd, gx, gy, gz);
+            if (![self rdna4RecordDirectGroups:groups nominal:effLocal threads:wholeGrid flags:0u
+                                        layout:layout dsl:dsl usePush:usePush plan:plan inputs:&cin]) {
+                return;
+            }
             _cb->_core.segment_work_mask |= GM_SEG_WORK_COMPUTE;
         }
         _dispatchedAny = YES;

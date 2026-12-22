@@ -16,9 +16,9 @@
 
 static const uint32_t k_radv_limit[3] = { 4294967295u, 65535u, 65535u };
 
-static void test_env_is_opt_in(void) {
-    assert(!gm_dispatch_split_env_enabled(NULL));
-    assert(!gm_dispatch_split_env_enabled(""));
+static void test_env_only_zero_disables(void) {
+    assert(gm_dispatch_split_env_enabled(NULL));
+    assert(gm_dispatch_split_env_enabled(""));
     assert(!gm_dispatch_split_env_enabled("0"));
     assert(gm_dispatch_split_env_enabled("1"));
 }
@@ -128,7 +128,7 @@ static void test_encoder_wiring(void) {
 }
 
 int main(void) {
-    test_env_is_opt_in();
+    test_env_only_zero_disables();
     test_in_limit_grids_stay_one_dispatch();
     test_ggml_copy_grid();
     test_exact_cover();

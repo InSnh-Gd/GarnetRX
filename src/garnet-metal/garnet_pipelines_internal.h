@@ -363,6 +363,9 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     MTLPixelFormat _tileColorFmts[8];
     uint32_t _tileSampleCount;
     NSMutableDictionary<NSString *, id> *_v5Variants;
+    /* Fold variant of a kernel without runtime facts, looked up per indirect dispatch: 0 unasked, 1 held, 2 refused. */
+    RDNA4ComputePipelineState *_foldedPlain;
+    _Atomic(uint8_t)           _foldedPlainState;
     _Atomic uint64_t _uid;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLComputePipelineDescriptor *)d
@@ -439,6 +442,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (BOOL)rdna4IsTilePipeline;
 - (const rdna4x_v5_runtime_facts_t *)rdna4V5Facts;
 - (RDNA4ComputePipelineState *)rdna4V5VariantForJson:(NSData *)variantJson;
+- (RDNA4ComputePipelineState *)rdna4FoldedPlainVariant;
 @end
 
 @interface RDNA4ComputePipelineState (RDNA4ComputeICBInternal)

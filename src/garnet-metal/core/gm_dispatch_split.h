@@ -31,9 +31,9 @@ typedef struct gm_dispatch_piece {
     uint32_t count[3]; /* threadgroups to dispatch, each axis within the device limit */
 } gm_dispatch_piece_t;
 
-/* Opt-in (GARNET_DISPATCH_SPLIT=1) until verified on hardware. */
+/* On unless GARNET_DISPATCH_SPLIT=0. */
 static inline bool gm_dispatch_split_env_enabled(const char *env_val) {
-    return env_val != NULL && strcmp(env_val, "1") == 0;
+    return env_val == NULL || strcmp(env_val, "0") != 0;
 }
 
 /* A zero limit means "not reported" and never splits that axis. */

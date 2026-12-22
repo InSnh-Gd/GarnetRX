@@ -450,6 +450,8 @@ typedef struct gm_vk_dispatch {
     gm_radv_import_timeline_syncobj_v1_fn  radv_import_timeline_syncobj_v1;
     gm_radv_submit_compute_pm4_v1_fn       radv_submit_compute_pm4_v1;
     gm_radv_wait_seqno_v1_fn               radv_wait_seqno_v1;
+    gm_radv_cmd_begin_dispatch_overflow_v1_fn radv_cmd_begin_dispatch_overflow_v1;
+    gm_radv_cmd_end_dispatch_overflow_v1_fn   radv_cmd_end_dispatch_overflow_v1;
 } gm_vk_dispatch_t;
 #endif /* GM_HAS_VULKAN */
 
