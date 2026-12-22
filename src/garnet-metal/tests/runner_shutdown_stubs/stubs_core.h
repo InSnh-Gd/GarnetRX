@@ -334,6 +334,8 @@ struct GmAirLoweringOptions {
     bool dynamic_workgroup_size = false;
     bool rt_vft_use_remap_table = false;
     bool rt_ift_use_remap_table = false;
+    bool rt_enable_sidecar_curves_motion = false;
+    uint32_t rt_sidecar_slot = UINT32_MAX;
     uint32_t local_size_override[3] = {0, 0, 0};
     std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
     std::unordered_map<std::string, GmAirLinkedFunctionTarget> linked_functions;

@@ -16,6 +16,7 @@
 #include "gm_native_objc_objects.h"
 #include "gm_native_rt_accel_pure.h"
 #include "gm_native_rt_bvh8.h"
+#include "gm_native_rt_cm_pure.h"
 
 #include <cstdint>
 #include <memory>
@@ -54,6 +55,9 @@ __attribute__((visibility("hidden")))
                                 error:(NSError * _Nullable * _Nullable)error;
 
 - (uint64_t)gmBaseGpuVA;
+- (uint64_t)gmSidecarGpuVA;
+- (uint64_t)gmSidecarSize;
+- (void)gmSetSidecarBo:(const gm::native::NativeBuffer &)bo;
 - (BOOL)gmBuilt;
 - (BOOL)gmRefittable;
 - (BOOL)gmCompacted;

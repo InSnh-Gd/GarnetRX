@@ -45,6 +45,43 @@ std::string current_bundle_resources_dir(void) {
     return path.substr(0u, macosPos) + "/Contents/Resources";
 }
 
+static bool map_mtl_curve_cp_fmt(NSUInteger mtlFmt, uint32_t &outFmt) {
+    switch (mtlFmt) {
+    case MTLAttributeFormatFloat2:  outFmt = gm::native::rt::kRtCurveCpFmtFloat2; return true;
+    case MTLAttributeFormatInvalid:
+    case MTLAttributeFormatFloat3:  outFmt = gm::native::rt::kRtCurveCpFmtFloat3; return true;
+    case MTLAttributeFormatFloat4:  outFmt = gm::native::rt::kRtCurveCpFmtFloat4; return true;
+    case MTLAttributeFormatHalf2:   outFmt = gm::native::rt::kRtCurveCpFmtHalf2;  return true;
+    case MTLAttributeFormatHalf3:   outFmt = gm::native::rt::kRtCurveCpFmtHalf3;  return true;
+    case MTLAttributeFormatHalf4:   outFmt = gm::native::rt::kRtCurveCpFmtHalf4;  return true;
+    default: return false;
+    }
+}
+
+static bool map_mtl_curve_rad_fmt(NSUInteger mtlFmt, uint32_t &outFmt) {
+    switch (mtlFmt) {
+    case MTLAttributeFormatInvalid:
+    case MTLAttributeFormatFloat: outFmt = gm::native::rt::kRtCurveRadFmtFloat; return true;
+    case MTLAttributeFormatHalf:  outFmt = gm::native::rt::kRtCurveRadFmtHalf;  return true;
+    default: return false;
+    }
+}
+
+static bool map_mtl_motion_vfmt(NSUInteger mtlFmt, uint32_t &outFmt) {
+    switch (mtlFmt) {
+    case MTLAttributeFormatInvalid:
+    case MTLAttributeFormatFloat3:            outFmt = gm::native::rt::kRtVfmtFloat3;      return true;
+    case MTLAttributeFormatFloat2:            outFmt = gm::native::rt::kRtVfmtFloat2;      return true;
+    case MTLAttributeFormatHalf2:             outFmt = gm::native::rt::kRtVfmtHalf2;       return true;
+    case MTLAttributeFormatHalf4:             outFmt = gm::native::rt::kRtVfmtHalf4;       return true;
+    case MTLAttributeFormatShort2Normalized:  outFmt = gm::native::rt::kRtVfmtShort2Norm;  return true;
+    case MTLAttributeFormatShort4Normalized:  outFmt = gm::native::rt::kRtVfmtShort4Norm;  return true;
+    case MTLAttributeFormatUShort2Normalized: outFmt = gm::native::rt::kRtVfmtUShort2Norm; return true;
+    case MTLAttributeFormatUShort4Normalized: outFmt = gm::native::rt::kRtVfmtUShort4Norm; return true;
+    default: return false;
+    }
+}
+
 bool build_bvh8_request_from_descriptor(MTLAccelerationStructureDescriptor *descriptor,
                                         gm::native::NativeRtBvh8BuildRequest &req,
                                         std::string &out_error) {
@@ -65,14 +102,28 @@ bool build_bvh8_request_from_descriptor(MTLAccelerationStructureDescriptor *desc
 
     if ([descriptor isKindOfClass:[MTLPrimitiveAccelerationStructureDescriptor class]]) {
         auto *pd = static_cast<MTLPrimitiveAccelerationStructureDescriptor *>(descriptor);
-        if (!gm::native::rt::validate_motion_keyframes(static_cast<uint64_t>(pd.motionKeyframeCount))) {
-            out_error = "primitive motion blur is unsupported";
+        const bool isWs = gm::native::mtl::is_current_process_window_server();
+        const bool curvesReady =
+            gm::native::rt::native_rt_curves_ready(isWs, std::getenv("GARNET_RT_CURVES"), true);
+        const bool motionReady =
+            gm::native::rt::native_rt_motion_ready(isWs, std::getenv("GARNET_RT_MOTION"), true);
+        const uint64_t kfCount = static_cast<uint64_t>(pd.motionKeyframeCount);
+        const bool hasMotion = (kfCount > 1ull);
+        if (hasMotion && !motionReady) {
+            out_error = "UNSUPPORTED: primitive motion blur requires GARNET_RT_MOTION=1";
+            return false;
+        }
+        if (!hasMotion && !gm::native::rt::validate_motion_keyframes(kfCount)) {
+            out_error = "invalid motionKeyframeCount";
             return false;
         }
         if (pd.geometryDescriptors.count == 0) {
             out_error = "primitive acceleration structure requires >= 1 geometry";
             return false;
         }
+        Class curveCls = NSClassFromString(@"MTLAccelerationStructureCurveGeometryDescriptor");
+        Class motTriCls = NSClassFromString(@"MTLAccelerationStructureMotionTriangleGeometryDescriptor");
+        Class motBoxCls = NSClassFromString(@"MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor");
         req.level = gm::native::NativeRtAsLevel::Blas;
         for (MTLAccelerationStructureGeometryDescriptor *g in pd.geometryDescriptors) {
             if (!g) {
@@ -81,7 +132,62 @@ bool build_bvh8_request_from_descriptor(MTLAccelerationStructureDescriptor *desc
             }
             gm::native::NativeRtGeometryDesc gd;
             gd.opaque = g.opaque ? true : false;
-            if ([g isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
+            if (curveCls && [g isKindOfClass:curveCls]) {
+                if (!curvesReady) {
+                    out_error = "UNSUPPORTED: curve geometry requires GARNET_RT_CURVES=1";
+                    return false;
+                }
+                if (hasMotion) {
+                    out_error = "UNSUPPORTED: combined motion-curve geometry is not yet supported";
+                    return false;
+                }
+                const NSUInteger segCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                    g, @selector(segmentCount));
+                const NSUInteger basis = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                    g, @selector(curveBasis));
+                if (segCount == 0 || segCount > UINT32_MAX ||
+                    basis > gm::native::rt::kRtCurveBasisBezier) {
+                    out_error = "invalid curve segmentCount or basis";
+                    return false;
+                }
+                const uint32_t splits =
+                    gm::native::rt::curve_sub_splits(static_cast<uint32_t>(basis));
+                if (segCount > UINT32_MAX / splits) {
+                    out_error = "curve AABB count overflow";
+                    return false;
+                }
+                gd.kind = gm::native::NativeRtGeometryKind::Aabbs;
+                gd.primitive_count = static_cast<uint32_t>(segCount) * splits;
+                gd.vertex_stride = 24u;
+            } else if (motTriCls && [g isKindOfClass:motTriCls]) {
+                if (!motionReady || !hasMotion) {
+                    out_error = "motion triangle geometry requires GARNET_RT_MOTION=1 and keyframes >= 2";
+                    return false;
+                }
+                const NSUInteger triCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                    g, @selector(triangleCount));
+                if (triCount == 0 || triCount > UINT32_MAX) {
+                    out_error = "invalid motion triangleCount";
+                    return false;
+                }
+                gd.kind = gm::native::NativeRtGeometryKind::Aabbs;
+                gd.primitive_count = static_cast<uint32_t>(triCount);
+                gd.vertex_stride = 24u;
+            } else if (motBoxCls && [g isKindOfClass:motBoxCls]) {
+                if (!motionReady || !hasMotion) {
+                    out_error = "motion AABB geometry requires GARNET_RT_MOTION=1 and keyframes >= 2";
+                    return false;
+                }
+                const NSUInteger boxCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                    g, @selector(boundingBoxCount));
+                if (boxCount == 0 || boxCount > UINT32_MAX) {
+                    out_error = "invalid motion boundingBoxCount";
+                    return false;
+                }
+                gd.kind = gm::native::NativeRtGeometryKind::Aabbs;
+                gd.primitive_count = static_cast<uint32_t>(boxCount);
+                gd.vertex_stride = 24u;
+            } else if ([g isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
                 auto *tg = static_cast<MTLAccelerationStructureTriangleGeometryDescriptor *>(g);
                 if (tg.triangleCount == 0 || tg.triangleCount > UINT32_MAX) {
                     out_error = "invalid triangleCount";
@@ -469,6 +575,7 @@ bool run_rt_unaligned(gm::native::NativeComputeRunner &runner,
 @implementation GarnetNativeAccelerationStructure {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     gm::native::NativeBuffer _bo;
+    gm::native::NativeBuffer _sidecarBo;
     NSUInteger _size;
     BOOL _built;
     BOOL _refittable;
@@ -543,10 +650,11 @@ bool run_rt_unaligned(gm::native::NativeComputeRunner &runner,
 }
 
 - (void)dealloc {
-    if (_core && _bo.bo_opaque) {
+    if (_core && (_bo.bo_opaque || _sidecarBo.bo_opaque)) {
         std::lock_guard<std::mutex> runLock(_core->runnerMutex);
         if (_core->runner) {
-            _core->runner->free_buffer(_bo);
+            if (_sidecarBo.bo_opaque) _core->runner->free_buffer(_sidecarBo);
+            if (_bo.bo_opaque) _core->runner->free_buffer(_bo);
         }
     }
 }
@@ -561,6 +669,17 @@ bool run_rt_unaligned(gm::native::NativeComputeRunner &runner,
 }
 
 - (uint64_t)gmBaseGpuVA { return _bo.gpu_va; }
+- (uint64_t)gmSidecarGpuVA { return _sidecarBo.gpu_va; }
+- (uint64_t)gmSidecarSize { return _sidecarBo.size; }
+- (void)gmSetSidecarBo:(const gm::native::NativeBuffer &)bo {
+    if (_core && _sidecarBo.bo_opaque && _sidecarBo.bo_opaque != bo.bo_opaque) {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner) {
+            _core->runner->free_buffer(_sidecarBo);
+        }
+    }
+    _sidecarBo = bo;
+}
 - (BOOL)gmBuilt { return _built; }
 - (BOOL)gmRefittable { return _refittable; }
 - (BOOL)gmCompacted { return _compacted; }
@@ -734,12 +853,244 @@ bool run_rt_unaligned(gm::native::NativeComputeRunner &runner,
     uint32_t vkAsType = gm::native::rt::kVkAsTypeBottomLevel;
     uint32_t geomCount = 1u;
 
+    bool hasCurveExpand = false;
+    bool hasMotionBlasExpand = false;
+    gm::native::rt::NativeRtCurveGeomInput curveInput{};
+    gm::native::rt::NativeRtCurveMetaHeader curveHdr{};
+    uint64_t curveCpVA = 0ull, curveRadVA = 0ull, curveIdxVA = 0ull;
+    gm::native::rt::NativeRtMotionGeomInput motionInput{};
+    gm::native::rt::NativeRtMotionGeomHeader motionHdr{};
+    std::vector<uint64_t> motionKfVAs;
+    uint64_t motionIdxVA = 0ull, motionXformVA = 0ull;
+    uint32_t expandAabbCount = 0u;
+
     if (req.level == gm::native::NativeRtAsLevel::Blas) {
         auto *pd = static_cast<MTLPrimitiveAccelerationStructureDescriptor *>(descriptor);
+        Class curveCls = NSClassFromString(@"MTLAccelerationStructureCurveGeometryDescriptor");
+        Class motTriCls = NSClassFromString(@"MTLAccelerationStructureMotionTriangleGeometryDescriptor");
+        Class motBoxCls = NSClassFromString(@"MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor");
         geomCount = static_cast<uint32_t>(pd.geometryDescriptors.count);
         uint32_t firstId = 0u;
         for (uint32_t gi = 0u; gi < geomCount; ++gi) {
             MTLAccelerationStructureGeometryDescriptor *g = pd.geometryDescriptors[gi];
+            if (curveCls && [g isKindOfClass:curveCls]) {
+                if (geomCount > 1u) {
+                    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                        1, @"UNSUPPORTED: multiple curve geometries per BLAS require sidecar offset table")];
+                    return;
+                }
+                id cpBuf = [g performSelector:@selector(controlPointBuffer)];
+                id radBuf = [g performSelector:@selector(radiusBuffer)];
+                id idxBuf = [g performSelector:@selector(indexBuffer)];
+                if (![cpBuf isKindOfClass:[GarnetNativeBuffer class]] ||
+                    ![radBuf isKindOfClass:[GarnetNativeBuffer class]]) {
+                    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                        5, @"curve geometry requires GarnetNativeBuffer controlPointBuffer and radiusBuffer")];
+                    return;
+                }
+                auto *gcp = static_cast<GarnetNativeBuffer *>(cpBuf);
+                auto *grad = static_cast<GarnetNativeBuffer *>(radBuf);
+                [_cmdBuf gmRetainInFlight:gcp];
+                [_cmdBuf gmRetainInFlight:grad];
+                const NSUInteger cpOff = ((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(controlPointBufferOffset));
+                const NSUInteger radOff = ((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(radiusBufferOffset));
+                if (cpOff >= gcp.length || radOff >= grad.length) {
+                    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                        5, @"curve buffer offset out of bounds")];
+                    return;
+                }
+                curveCpVA = [gcp gmBaseGpuVA] + static_cast<uint64_t>(cpOff);
+                curveRadVA = [grad gmBaseGpuVA] + static_cast<uint64_t>(radOff);
+                if (idxBuf) {
+                    if (![idxBuf isKindOfClass:[GarnetNativeBuffer class]]) {
+                        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                            5, @"curve indexBuffer must be GarnetNativeBuffer")];
+                        return;
+                    }
+                    auto *gib = static_cast<GarnetNativeBuffer *>(idxBuf);
+                    [_cmdBuf gmRetainInFlight:gib];
+                    const NSUInteger idxOff = ((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(indexBufferOffset));
+                    if (idxOff >= gib.length) {
+                        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                            5, @"curve indexBufferOffset out of bounds")];
+                        return;
+                    }
+                    curveIdxVA = [gib gmBaseGpuVA] + static_cast<uint64_t>(idxOff);
+                    const NSUInteger idxType = ((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(indexType));
+                    curveInput.idx_type = (idxType == MTLIndexTypeUInt16) ? 1u : 2u;
+                }
+                curveInput.curve_type = static_cast<uint32_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(curveType)));
+                curveInput.curve_basis = static_cast<uint32_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(curveBasis)));
+                curveInput.end_caps = static_cast<uint32_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(curveEndCaps)));
+                curveInput.segment_cp_count = static_cast<uint32_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(segmentControlPointCount)));
+                curveInput.segment_count = static_cast<uint32_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(segmentCount)));
+                curveInput.control_point_count = static_cast<uint32_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(controlPointCount)));
+                curveInput.cp_stride = static_cast<uint32_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(controlPointStride)));
+                curveInput.rad_stride = static_cast<uint32_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(radiusStride)));
+                const NSUInteger rawCpFmt = ((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(controlPointFormat));
+                const NSUInteger rawRadFmt = ((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(radiusFormat));
+                if (!map_mtl_curve_cp_fmt(rawCpFmt, curveInput.cp_fmt) ||
+                    !map_mtl_curve_rad_fmt(rawRadFmt, curveInput.rad_fmt)) {
+                    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                        5, @"unsupported curve controlPointFormat or radiusFormat")];
+                    return;
+                }
+                curveInput.geom_index = gi;
+                if (!gm::native::rt::pack_curve_meta_header(curveInput, 64ull, 0ull, curveHdr, verr)) {
+                    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                        5, [NSString stringWithUTF8String:verr.c_str()])];
+                    return;
+                }
+                expandAabbCount = curveInput.segment_count * curveHdr.sub_splits;
+                gm::native::rt::Bvh8GeomData gd{};
+                gd.geometry_id = gi | (g.opaque ? gm::native::rt::kVkGeomOpaqueFlag : 0u);
+                gd.first_id = firstId;
+                gd.geometry_type = gm::native::rt::kVkGeomTypeAabbs;
+                gd.stride = 24u;
+                gd.index_format = gm::native::rt::kVkIndexTypeNone;
+                geomDatas.push_back(gd);
+                geomPrimCounts.push_back(expandAabbCount);
+                firstId += expandAabbCount;
+                vkGeomType = gm::native::rt::kVkGeomTypeAabbs;
+                hasCurveExpand = true;
+                continue;
+            }
+            if ((motTriCls && [g isKindOfClass:motTriCls]) ||
+                (motBoxCls && [g isKindOfClass:motBoxCls])) {
+                if (geomCount > 1u) {
+                    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                        1, @"UNSUPPORTED: multiple motion geometries per BLAS require sidecar offset table")];
+                    return;
+                }
+                const bool isMotTri = (motTriCls && [g isKindOfClass:motTriCls]);
+                motionInput.geom_kind = isMotTri ? gm::native::rt::kRtMotionGeomTriangles
+                                                 : gm::native::rt::kRtMotionGeomAabbs;
+                motionInput.keyframe_count = static_cast<uint32_t>(pd.motionKeyframeCount);
+                motionInput.start_border = static_cast<uint32_t>(pd.motionStartBorderMode);
+                motionInput.end_border = static_cast<uint32_t>(pd.motionEndBorderMode);
+                motionInput.start_time = pd.motionStartTime;
+                motionInput.end_time = pd.motionEndTime;
+                NSArray *kfArr = isMotTri ? [g performSelector:@selector(vertexBuffers)]
+                                          : [g performSelector:@selector(boundingBoxBuffers)];
+                if (!kfArr || kfArr.count < motionInput.keyframe_count) {
+                    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                        5, @"motion geometry missing keyframe buffers")];
+                    return;
+                }
+                motionKfVAs.reserve(motionInput.keyframe_count);
+                for (uint32_t k = 0u; k < motionInput.keyframe_count; ++k) {
+                    id md = kfArr[k];
+                    id mb = [md respondsToSelector:@selector(buffer)] ? [md performSelector:@selector(buffer)] : nil;
+                    if (![mb isKindOfClass:[GarnetNativeBuffer class]]) {
+                        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                            5, @"motion keyframe buffer must be GarnetNativeBuffer")];
+                        return;
+                    }
+                    auto *gmb = static_cast<GarnetNativeBuffer *>(mb);
+                    [_cmdBuf gmRetainInFlight:gmb];
+                    const NSUInteger moff = ((NSUInteger (*)(id, SEL))objc_msgSend)(md, @selector(offset));
+                    if (moff >= gmb.length) {
+                        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                            5, @"motion keyframe buffer offset out of bounds")];
+                        return;
+                    }
+                    motionKfVAs.push_back([gmb gmBaseGpuVA] + static_cast<uint64_t>(moff));
+                }
+                motionInput.prim_count = static_cast<uint32_t>(
+                    isMotTri ? ((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(triangleCount))
+                             : ((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(boundingBoxCount)));
+                const NSUInteger rawStride =
+                    isMotTri ? ((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(vertexStride))
+                             : ((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(boundingBoxStride));
+                motionInput.src_stride = rawStride ? static_cast<uint32_t>(rawStride)
+                                                   : (isMotTri ? 12u : 24u);
+                if (isMotTri) {
+                    const NSUInteger rawVfmt =
+                        [g respondsToSelector:@selector(vertexFormat)]
+                            ? ((NSUInteger (*)(id, SEL))objc_msgSend)(g, @selector(vertexFormat))
+                            : MTLAttributeFormatFloat3;
+                    if (!map_mtl_motion_vfmt(rawVfmt, motionInput.vfmt)) {
+                        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                            5, @"unsupported motion triangle vertexFormat")];
+                        return;
+                    }
+                    id idxBuf = [g respondsToSelector:@selector(indexBuffer)]
+                                    ? [g performSelector:@selector(indexBuffer)]
+                                    : nil;
+                    if (idxBuf) {
+                        if (![idxBuf isKindOfClass:[GarnetNativeBuffer class]]) {
+                            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                                5, @"motion triangle indexBuffer must be GarnetNativeBuffer")];
+                            return;
+                        }
+                        auto *gib = static_cast<GarnetNativeBuffer *>(idxBuf);
+                        [_cmdBuf gmRetainInFlight:gib];
+                        const NSUInteger idxOff = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                            g, @selector(indexBufferOffset));
+                        if (idxOff >= gib.length) {
+                            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                                5, @"motion triangle indexBufferOffset out of bounds")];
+                            return;
+                        }
+                        const NSUInteger idxType = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                            g, @selector(indexType));
+                        if (idxType == MTLIndexTypeUInt16) {
+                            motionInput.idx_type = gm::native::rt::kRtIdxTypeU16;
+                        } else if (idxType == MTLIndexTypeUInt32) {
+                            motionInput.idx_type = gm::native::rt::kRtIdxTypeU32;
+                        } else {
+                            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                                5, @"unsupported motion triangle indexType")];
+                            return;
+                        }
+                        motionIdxVA = [gib gmBaseGpuVA] + static_cast<uint64_t>(idxOff);
+                    }
+                    id xfBuf = [g respondsToSelector:@selector(transformationMatrixBuffer)]
+                                   ? [g performSelector:@selector(transformationMatrixBuffer)]
+                                   : nil;
+                    if (xfBuf) {
+                        if (![xfBuf isKindOfClass:[GarnetNativeBuffer class]]) {
+                            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                                5, @"motion triangle transformationMatrixBuffer must be GarnetNativeBuffer")];
+                            return;
+                        }
+                        auto *gxf = static_cast<GarnetNativeBuffer *>(xfBuf);
+                        [_cmdBuf gmRetainInFlight:gxf];
+                        const NSUInteger xfOff = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                            g, @selector(transformationMatrixBufferOffset));
+                        if (xfOff > gxf.length || gxf.length - xfOff < 48u) {
+                            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                                5, @"motion triangle transformationMatrixBufferOffset out of bounds")];
+                            return;
+                        }
+                        motionXformVA = [gxf gmBaseGpuVA] + static_cast<uint64_t>(xfOff);
+                        if ([g respondsToSelector:@selector(transformationMatrixLayout)]) {
+                            const NSUInteger layout = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                                g, @selector(transformationMatrixLayout));
+                            /* MTLMatrixLayoutRowMajor == 1; ColumnMajor == 0. */
+                            motionInput.xform_row_major = (layout == 1u);
+                        }
+                    }
+                }
+                if (!gm::native::rt::pack_motion_geom_header(motionInput, 64ull, motionHdr, verr)) {
+                    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                        5, [NSString stringWithUTF8String:verr.c_str()])];
+                    return;
+                }
+                expandAabbCount = motionInput.prim_count;
+                gm::native::rt::Bvh8GeomData gd{};
+                gd.geometry_id = gi | (g.opaque ? gm::native::rt::kVkGeomOpaqueFlag : 0u);
+                gd.first_id = firstId;
+                gd.geometry_type = gm::native::rt::kVkGeomTypeAabbs;
+                gd.stride = 24u;
+                gd.index_format = gm::native::rt::kVkIndexTypeNone;
+                geomDatas.push_back(gd);
+                geomPrimCounts.push_back(expandAabbCount);
+                firstId += expandAabbCount;
+                vkGeomType = gm::native::rt::kVkGeomTypeAabbs;
+                hasMotionBlasExpand = true;
+                continue;
+            }
             if ([g isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
                 auto *tg = static_cast<MTLAccelerationStructureTriangleGeometryDescriptor *>(g);
                 if (tg.vertexBuffer) [_cmdBuf gmRetainInFlight:tg.vertexBuffer];
@@ -857,10 +1208,14 @@ bool run_rt_unaligned(gm::native::NativeComputeRunner &runner,
             usesHploc ? gm::native::rt::compute_hploc_ranges_bytes(plan.ir_internal_node_count) : 0ull;
 
         gm::native::NativeBuffer bHdr{}, bInst{}, bCounts{}, bPc{}, bBounce{}, bHplocRanges{};
+        gm::native::NativeBuffer bSidecar{}, bAuxAabb{}, bKfAddrs{};
         std::string aerr;
         std::lock_guard<std::mutex> runLock(core->runnerMutex);
         auto &runner = *core->runner;
         auto cleanup = [&]() {
+            runner.free_buffer(bKfAddrs);
+            runner.free_buffer(bAuxAabb);
+            runner.free_buffer(bSidecar);
             runner.free_buffer(bHdr);
             runner.free_buffer(bInst);
             runner.free_buffer(bCounts);
@@ -918,6 +1273,81 @@ bool run_rt_unaligned(gm::native::NativeComputeRunner &runner,
         const uint32_t bvhOffset = static_cast<uint32_t>(plan.bvh_offset);
         const uint32_t leafOffsOff = static_cast<uint32_t>(plan.leaf_node_offsets_offset);
         auto *pcBytesPtr = static_cast<uint8_t *>(bPc.cpu);
+
+        /* 0. Optional Curve / Motion BLAS expansion before Leaf pass. */
+        if (hasCurveExpand || hasMotionBlasExpand) {
+            const uint64_t aabbBytes =
+                std::max<uint64_t>(256ull, static_cast<uint64_t>(expandAabbCount) * 24ull);
+            const uint64_t payloadBytes =
+                hasCurveExpand
+                    ? (static_cast<uint64_t>(expandAabbCount) *
+                       sizeof(gm::native::rt::NativeRtCurveSegGpu))
+                    : (static_cast<uint64_t>(motionInput.prim_count) *
+                       static_cast<uint64_t>(motionInput.keyframe_count) *
+                       static_cast<uint64_t>(motionHdr.prim_stride));
+            const uint64_t sidecarBytes = std::max<uint64_t>(256ull, 64ull + payloadBytes);
+            if (!runner.alloc_private_buffer_aligned(aabbBytes, 256ull, bAuxAabb, aerr) ||
+                !runner.alloc_buffer(sidecarBytes, true, bSidecar, aerr) ||
+                !bSidecar.cpu) {
+                cleanup();
+                return gm::native::mtl::make_native_objc_error(
+                    2, [NSString stringWithFormat:@"RT curve/motion sidecar alloc failed: %s", aerr.c_str()]);
+            }
+            if (hasCurveExpand) {
+                gm::native::NativeCompiledKernel kCurves{};
+                if (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::CurvesExpand
+                                   outKernel:kCurves error:&rtErr]) {
+                    cleanup();
+                    return rtErr;
+                }
+                std::memcpy(bSidecar.cpu, &curveHdr, sizeof(curveHdr));
+                gm::native::rt::NativeRtCurveExpandPc cpc{};
+                std::string cerr;
+                if (!gm::native::rt::pack_curve_expand_pc(
+                        curveInput, curveCpVA, curveRadVA, curveIdxVA,
+                        bAuxAabb.gpu_va, bSidecar.gpu_va + 64ull, cpc, cerr)) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(5, @(cerr.c_str()));
+                }
+                std::memcpy(pcBytesPtr + 2048u, &cpc, sizeof(cpc));
+                if (!run_rt_unaligned(runner, kCurves, bPc.gpu_va + 2048u,
+                                      curveInput.segment_count, cerr)) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(4, @(cerr.c_str()));
+                }
+            } else {
+                gm::native::NativeCompiledKernel kMotion{};
+                if (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::MotionBlasExpand
+                                   outKernel:kMotion error:&rtErr]) {
+                    cleanup();
+                    return rtErr;
+                }
+                const uint64_t kfTblBytes =
+                    std::max<uint64_t>(256ull, static_cast<uint64_t>(motionKfVAs.size()) * sizeof(uint64_t));
+                if (!runner.alloc_buffer(kfTblBytes, true, bKfAddrs, aerr) || !bKfAddrs.cpu) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(2, @(aerr.c_str()));
+                }
+                std::memcpy(bKfAddrs.cpu, motionKfVAs.data(),
+                            motionKfVAs.size() * sizeof(uint64_t));
+                std::memcpy(bSidecar.cpu, &motionHdr, sizeof(motionHdr));
+                gm::native::rt::NativeRtMotionBlasExpandPc mpc{};
+                std::string merr;
+                if (!gm::native::rt::pack_motion_blas_expand_pc(
+                        motionInput, bKfAddrs.gpu_va, motionIdxVA, motionXformVA,
+                        bAuxAabb.gpu_va, bSidecar.gpu_va + 64ull, 0ull, mpc, merr)) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(5, @(merr.c_str()));
+                }
+                std::memcpy(pcBytesPtr + 2048u, &mpc, sizeof(mpc));
+                if (!run_rt_unaligned(runner, kMotion, bPc.gpu_va + 2048u,
+                                      motionInput.prim_count, merr)) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(4, @(merr.c_str()));
+                }
+            }
+            geomDatas[0].data = bAuxAabb.gpu_va;
+        }
 
         /* 1. Leaf pass (per geometry for BLAS; single pass for TLAS). */
         std::string derr;
@@ -1062,6 +1492,10 @@ bool run_rt_unaligned(gm::native::NativeComputeRunner &runner,
             compactedSize:std::min<uint64_t>(compSz, plan.result_bytes)
               copyGroupsX:asHdr.copy_dispatch_size[0]
             updateThreads:asHdr.update_dispatch_size[0]];
+        if (bSidecar.bo_opaque) {
+            [dstAS gmSetSidecarBo:bSidecar];
+            bSidecar = {};
+        }
         cleanup();
         return nil;
     }];

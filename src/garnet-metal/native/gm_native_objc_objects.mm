@@ -30,6 +30,7 @@
 #include "gm_bitcode_reader.h"
 #include "gm_mtlb_parser.h"
 #include "gm_native_icb.h"
+#include "gm_native_rt_cm_pure.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -1545,6 +1546,10 @@ supportIndirectCommandBuffers:supportIcb
         }
         const uint32_t ls[3] = {localSize[0], localSize[1], localSize[2]};
         const auto &fcs = [_function gmFuncConstants];
+        const bool isWs = gm::native::mtl::is_current_process_window_server();
+        const bool rtSidecar =
+            gm::native::rt::native_rt_curves_ready(isWs, std::getenv("GARNET_RT_CURVES"), true) ||
+            gm::native::rt::native_rt_motion_ready(isWs, std::getenv("GARNET_RT_MOTION"), true);
         if (!_core->runner->compile_air_bitcode_fc(
                 static_cast<const uint8_t *>(bc.bytes),
                 static_cast<size_t>(bc.length),
@@ -1558,7 +1563,8 @@ supportIndirectCommandBuffers:supportIcb
                 nullptr,
                 nullptr,
                 _linkedFunctionNames.empty() ? nullptr : &_linkedFunctionNames,
-                _externalLinkedTargets.empty() ? nullptr : &_externalLinkedTargets)) {
+                _externalLinkedTargets.empty() ? nullptr : &_externalLinkedTargets,
+                rtSidecar)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     3, [NSString stringWithFormat:@"AIR->NIR->ACO compile failed: %s", err.c_str()]);
@@ -3356,6 +3362,7 @@ supportIndirectCommandBuffers:supportIcb
     id _textures[gm::native::kNativeComputeTexDescLimit];
     GarnetNativeSamplerState *_samplers[gm::native::kNativeComputeSampDescLimit];
     uint32_t _maxBoundSlotPlusOne;
+    int32_t _rtSidecarOwnerSlot;
     uint32_t _tgMemLengths[12];
     uint32_t _dynamicTgBytes;
     std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
@@ -3371,6 +3378,7 @@ supportIndirectCommandBuffers:supportIcb
     _cmdBuf = cmdBuf;
     _device = device;
     _maxBoundSlotPlusOne = 0u;
+    _rtSidecarOwnerSlot = -1;
     std::memset(_tgMemLengths, 0, sizeof(_tgMemLengths));
     _dynamicTgBytes = 0u;
     _ended = NO;
@@ -3457,6 +3465,11 @@ supportIndirectCommandBuffers:supportIcb
                     [(GarnetNativeBuffer *)buffer device] != _device || [(GarnetNativeBuffer *)buffer isAliasable]))) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, @"invalid buffer, device or binding index")];
+        return;
+    }
+    if (index == gm::native::rt::kNativeRtSidecarSlot && _rtSidecarOwnerSlot >= 0) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"RT sidecar slot 30 is reserved by the bound acceleration structure")];
         return;
     }
     GarnetNativeBuffer *gbuf = static_cast<GarnetNativeBuffer *>(buffer);
@@ -3582,8 +3595,54 @@ supportIndirectCommandBuffers:supportIcb
     slot.isTransient = false;
     slot.inlineBytes.clear();
     slot.cpuPtr = nullptr;
+    constexpr uint32_t kScSlot = gm::native::rt::kNativeRtSidecarSlot;
+    const uint64_t sidecarVA = as ? [as gmSidecarGpuVA] : 0ull;
+    if (sidecarVA != 0ull && bufferIndex == kScSlot) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"acceleration structure with sidecar cannot bind directly at slot 30")];
+        return;
+    }
     if (as) {
         [_cmdBuf gmRetainInFlight:as];
+    }
+    if (_rtSidecarOwnerSlot == static_cast<int32_t>(bufferIndex) && sidecarVA == 0ull) {
+        auto &sc = _slots[kScSlot];
+        sc.buffer = nil;
+        sc.baseVA = 0ull;
+        sc.effectiveVA = 0ull;
+        sc.tensorVA = 0ull;
+        sc.offset = 0ull;
+        sc.length = 0ull;
+        sc.isTransient = false;
+        sc.inlineBytes.clear();
+        sc.cpuPtr = nullptr;
+        _rtSidecarOwnerSlot = -1;
+    } else if (sidecarVA != 0ull) {
+        if (_rtSidecarOwnerSlot < 0 && _slots[kScSlot].effectiveVA != 0ull) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, @"RT sidecar slot 30 conflicts with existing buffer binding")];
+            return;
+        }
+        if (_rtSidecarOwnerSlot >= 0 && _rtSidecarOwnerSlot != static_cast<int32_t>(bufferIndex) &&
+            _slots[kScSlot].effectiveVA != sidecarVA) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, @"RT sidecar slot 30 is already owned by another acceleration structure")];
+            return;
+        }
+        auto &sc = _slots[kScSlot];
+        sc.buffer = nil;
+        sc.baseVA = sidecarVA;
+        sc.effectiveVA = sidecarVA;
+        sc.tensorVA = 0ull;
+        sc.offset = 0ull;
+        sc.length = static_cast<uint64_t>([as gmSidecarSize]);
+        sc.isTransient = false;
+        sc.inlineBytes.clear();
+        sc.cpuPtr = nullptr;
+        _rtSidecarOwnerSlot = static_cast<int32_t>(bufferIndex);
+        if (kScSlot + 1u > _maxBoundSlotPlusOne) {
+            _maxBoundSlotPlusOne = kScSlot + 1u;
+        }
     }
     if (bufferIndex + 1u > _maxBoundSlotPlusOne) {
         _maxBoundSlotPlusOne = static_cast<uint32_t>(bufferIndex + 1u);
@@ -3713,6 +3772,11 @@ supportIndirectCommandBuffers:supportIcb
     std::string err;
     if (index >= gm::native::mtl::kMaxBufferBindings) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid setBytes index")];
+        return;
+    }
+    if (index == gm::native::rt::kNativeRtSidecarSlot && _rtSidecarOwnerSlot >= 0) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"RT sidecar slot 30 is reserved by the bound acceleration structure")];
         return;
     }
     const auto st = gm::native::mtl::validate_set_bytes(

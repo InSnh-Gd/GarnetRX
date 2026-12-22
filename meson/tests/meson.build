@@ -949,6 +949,18 @@ native_m3_rt_accel_test = executable(
 )
 test('native-m3-rt-accel', native_m3_rt_accel_test, suite: ['host', 'metal', 'native'])
 
+native_m3_rt_cm_test = executable(
+  'garnet-native-m3-rt-cm-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m3_rt_cm.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_m, dep_threads],
+)
+test('native-m3-rt-cm', native_m3_rt_cm_test, suite: ['host', 'metal', 'native'])
+
 native_m3_mesh_test = executable(
   'garnet-native-m3-mesh-test',
   files(

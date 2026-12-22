@@ -882,7 +882,8 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     NativeShaderUploadDesc *out_upload_desc,
     std::vector<uint32_t> *out_code_dwords,
     const std::vector<std::string> *linked_function_names,
-    const std::vector<NativeExternalLinkedTarget> *external_linked_targets) {
+    const std::vector<NativeExternalLinkedTarget> *external_linked_targets,
+    bool enable_rt_sidecar) {
     out_kernel = {};
     if (!initialized_) {
         out_error = "runner is not initialized";
@@ -951,6 +952,10 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     }
     /* Pure-native always uses the GVFT remap BO ABI for IFT (including 0-slot empty tables). */
     low_opts.rt_ift_use_remap_table = true;
+    if (enable_rt_sidecar) {
+        low_opts.rt_enable_sidecar_curves_motion = true;
+        low_opts.rt_sidecar_slot = rt::kNativeRtSidecarSlot;
+    }
     if (linked_function_names && !linked_function_names->empty()) {
         /* Enable GVFT runtime remap table ABI for dynamic slot swaps, nil, and OOB safety. */
         low_opts.rt_vft_use_remap_table = true;

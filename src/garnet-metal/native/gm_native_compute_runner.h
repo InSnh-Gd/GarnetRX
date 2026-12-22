@@ -12,6 +12,7 @@
 #include "gm_native_blit_pure.h"
 #include "gm_native_compute_pure.h"
 #include "gm_native_hazard.h"
+#include "gm_native_rt_cm_pure.h"
 #include "gm_native_sync.h"
 
 #include <atomic>
@@ -374,7 +375,8 @@ public:
                                 NativeShaderUploadDesc *out_upload_desc = nullptr,
                                 std::vector<uint32_t> *out_code_dwords = nullptr,
                                 const std::vector<std::string> *linked_function_names = nullptr,
-                                const std::vector<NativeExternalLinkedTarget> *external_linked_targets = nullptr);
+                                const std::vector<NativeExternalLinkedTarget> *external_linked_targets = nullptr,
+                                bool enable_rt_sidecar = false);
 
     /* Compile a pure-native GFX12 Wave32 16x16x16 WMMA GEMM kernel directly from
      * NativeMetal-AMD gm_meta_build_mlx_gemm_wmma_nir (zero SPIR-V, zero m2v). */

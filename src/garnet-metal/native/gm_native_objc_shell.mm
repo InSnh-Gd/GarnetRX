@@ -440,7 +440,12 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
 }
 
 - (BOOL)supportsPrimitiveMotionBlur {
-    return NO;
+    return gm::native::rt::native_rt_motion_ready(
+               gm::native::mtl::is_current_process_window_server(),
+               std::getenv("GARNET_RT_MOTION"),
+               [self gmCapabilityMatrix].rt_ready)
+               ? YES
+               : NO;
 }
 
 - (NSUInteger)currentAllocatedSize {
@@ -482,8 +487,18 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     if ([descriptor isKindOfClass:MTLPrimitiveAccelerationStructureDescriptor.class]) {
         MTLPrimitiveAccelerationStructureDescriptor *primitive =
             (MTLPrimitiveAccelerationStructureDescriptor *)descriptor;
-        if (!gm::native::rt::validate_motion_keyframes(
-                static_cast<uint64_t>(primitive.motionKeyframeCount))) {
+        const bool isWs = gm::native::mtl::is_current_process_window_server();
+        const bool rtReady = [self gmCapabilityMatrix].rt_ready;
+        const bool curvesReady =
+            gm::native::rt::native_rt_curves_ready(isWs, std::getenv("GARNET_RT_CURVES"), rtReady);
+        const bool motionReady =
+            gm::native::rt::native_rt_motion_ready(isWs, std::getenv("GARNET_RT_MOTION"), rtReady);
+        const uint64_t kfCount = static_cast<uint64_t>(primitive.motionKeyframeCount);
+        const bool hasMotion = (kfCount > 1ull);
+        if (hasMotion && !motionReady) {
+            return zero;
+        }
+        if (!hasMotion && !gm::native::rt::validate_motion_keyframes(kfCount)) {
             return zero;
         }
         NSArray<MTLAccelerationStructureGeometryDescriptor *> *geometries =
@@ -491,6 +506,10 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         if (geometries.count == 0) {
             return zero;
         }
+
+        Class curveCls = NSClassFromString(@"MTLAccelerationStructureCurveGeometryDescriptor");
+        Class motTriCls = NSClassFromString(@"MTLAccelerationStructureMotionTriangleGeometryDescriptor");
+        Class motBoxCls = NSClassFromString(@"MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor");
 
         req.level = gm::native::NativeRtAsLevel::Blas;
         req.geometries.reserve(geometries.count);
@@ -502,7 +521,55 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
             gm::native::NativeRtGeometryDesc geom;
             geom.opaque = geometry.opaque ? true : false;
 
-            if ([geometry isKindOfClass:MTLAccelerationStructureTriangleGeometryDescriptor.class]) {
+            if (curveCls && [geometry isKindOfClass:curveCls]) {
+                if (!curvesReady || hasMotion) {
+                    /* Combined motion-curve geometry is honestly rejected. */
+                    return zero;
+                }
+                const NSUInteger segCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                    geometry, @selector(segmentCount));
+                const NSUInteger basis = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                    geometry, @selector(curveBasis));
+                if (segCount == 0 || segCount > UINT32_MAX ||
+                    basis > gm::native::rt::kRtCurveBasisBezier) {
+                    return zero;
+                }
+                const uint32_t splits =
+                    gm::native::rt::curve_sub_splits(static_cast<uint32_t>(basis));
+                if (segCount > UINT32_MAX / splits) {
+                    return zero;
+                }
+                geom.kind = gm::native::NativeRtGeometryKind::Aabbs;
+                geom.primitive_count = static_cast<uint32_t>(segCount) * splits;
+                geom.vertex_stride = 24u;
+                geom.index_bytes = 0u;
+            } else if (motTriCls && [geometry isKindOfClass:motTriCls]) {
+                if (!motionReady || !hasMotion) {
+                    return zero;
+                }
+                const NSUInteger triCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                    geometry, @selector(triangleCount));
+                if (triCount == 0 || triCount > UINT32_MAX) {
+                    return zero;
+                }
+                geom.kind = gm::native::NativeRtGeometryKind::Aabbs;
+                geom.primitive_count = static_cast<uint32_t>(triCount);
+                geom.vertex_stride = 24u;
+                geom.index_bytes = 0u;
+            } else if (motBoxCls && [geometry isKindOfClass:motBoxCls]) {
+                if (!motionReady || !hasMotion) {
+                    return zero;
+                }
+                const NSUInteger boxCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                    geometry, @selector(boundingBoxCount));
+                if (boxCount == 0 || boxCount > UINT32_MAX) {
+                    return zero;
+                }
+                geom.kind = gm::native::NativeRtGeometryKind::Aabbs;
+                geom.primitive_count = static_cast<uint32_t>(boxCount);
+                geom.vertex_stride = 24u;
+                geom.index_bytes = 0u;
+            } else if ([geometry isKindOfClass:MTLAccelerationStructureTriangleGeometryDescriptor.class]) {
                 MTLAccelerationStructureTriangleGeometryDescriptor *tri =
                     (MTLAccelerationStructureTriangleGeometryDescriptor *)geometry;
                 if (tri.triangleCount == 0 || tri.triangleCount > UINT32_MAX) {
