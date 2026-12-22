@@ -18,6 +18,7 @@
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
+#import "gm_native_objc_ift.h"
 #import "gm_native_objc_vft.h"
 #import "gm_native_objc_stencil.h"
 #import "gm_native_objc_sparse.h"
@@ -977,6 +978,9 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
 
 @implementation GarnetNativeLibrary {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    NSData *_backingData;
+    NSInteger _libraryType;
+    NSString *_installName;
     NSMutableDictionary<NSString *, GarnetNativeFunction *> *_exactFunctions;
     NSMutableDictionary<NSString *, GarnetNativeFunction *> *_aliasFunctions;
     NSMutableArray<NSString *> *_functionNames;
@@ -1004,6 +1008,8 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
     _functionNames = [NSMutableArray array];
 
     NSData *backing = [data copy];
+    _backingData = backing;
+    _libraryType = 0; /* MTLLibraryTypeExecutable */
     const auto *bytes = static_cast<const uint8_t *>(backing.bytes);
     const size_t size = static_cast<size_t>(backing.length);
     const auto kind = gm::native::mtl::classify_library_data(bytes, size);
@@ -1170,6 +1176,12 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
     return fn;
 }
 
+- (NSData *)gmBitcodeData { return _backingData ?: [NSData data]; }
+- (NSInteger)gmLibraryType { return _libraryType; }
+- (nullable NSString *)gmInstallName { return _installName; }
+- (void)gmSetLibraryType:(NSInteger)type { _libraryType = type; }
+- (void)gmSetInstallName:(nullable NSString *)installName { _installName = [installName copy]; }
+
 @end
 
 /* -------------------------------------------------------------------------
@@ -1181,6 +1193,7 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
     GarnetNativeFunction *_function;
     NSArray<GarnetNativeFunction *> *_linkedFunctions;
     std::vector<std::string> _linkedFunctionNames;
+    std::vector<gm::native::NativeExternalLinkedTarget> _externalLinkedTargets;
     gm::native::NativeCompiledKernel _defaultKernel;
     std::mutex _cacheMutex;
     std::unordered_map<gm::native::mtl::PipelineVariantKey,
@@ -1224,6 +1237,22 @@ supportIndirectCommandBuffers:supportIcb
                                device:(GarnetDevice *)device
                              function:(GarnetNativeFunction *)function
                       linkedFunctions:(nullable NSArray<id> *)linkedFunctions
+        supportIndirectCommandBuffers:(BOOL)supportIcb
+                                error:(NSError * _Nullable * _Nullable)error {
+    return [self initWithCore:std::move(core)
+                       device:device
+                     function:function
+              linkedFunctions:linkedFunctions
+        externalLinkedTargets:nullptr
+supportIndirectCommandBuffers:supportIcb
+                        error:error];
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                             function:(GarnetNativeFunction *)function
+                      linkedFunctions:(nullable NSArray<id> *)linkedFunctions
+              externalLinkedTargets:(const std::vector<gm::native::NativeExternalLinkedTarget> * _Nullable)externalTargets
         supportIndirectCommandBuffers:(BOOL)supportIcb
                                 error:(NSError * _Nullable * _Nullable)error {
     self = [super init];
@@ -1285,6 +1314,9 @@ supportIndirectCommandBuffers:supportIcb
         return nil;
     }
     _linkedFunctions = [validatedLinked copy];
+    if (externalTargets) {
+        _externalLinkedTargets = *externalTargets;
+    }
 
     _core = std::move(core);
     _device = device;
@@ -1525,7 +1557,8 @@ supportIndirectCommandBuffers:supportIcb
                 false,
                 nullptr,
                 nullptr,
-                _linkedFunctionNames.empty() ? nullptr : &_linkedFunctionNames)) {
+                _linkedFunctionNames.empty() ? nullptr : &_linkedFunctionNames,
+                _externalLinkedTargets.empty() ? nullptr : &_externalLinkedTargets)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     3, [NSString stringWithFormat:@"AIR->NIR->ACO compile failed: %s", err.c_str()]);
@@ -1609,6 +1642,21 @@ supportIndirectCommandBuffers:supportIcb
     const NSUInteger cnt = ((NSUInteger (*)(id, SEL))objc_msgSend)(
         descriptor, @selector(functionCount));
     return [[GarnetNativeVisibleFunctionTable alloc]
+        initWithCore:_core
+              device:_device
+       functionCount:cnt
+         targetCount:static_cast<uint32_t>(_linkedFunctionNames.size())
+          ownerToken:(__bridge const void *)self
+               error:nil];
+}
+
+- (nullable id)newIntersectionFunctionTableWithDescriptor:(id)descriptor {
+    if (!descriptor || ![descriptor respondsToSelector:@selector(functionCount)]) {
+        return nil;
+    }
+    const NSUInteger cnt = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+        descriptor, @selector(functionCount));
+    return [[GarnetNativeIntersectionFunctionTable alloc]
         initWithCore:_core
               device:_device
        functionCount:cnt
@@ -3602,6 +3650,62 @@ supportIndirectCommandBuffers:supportIcb
     }
 }
 
+- (void)setIntersectionFunctionTable:(nullable id)intersectionFunctionTable
+                       atBufferIndex:(NSUInteger)bufferIndex {
+    if (_ended) return;
+    if (bufferIndex >= gm::native::mtl::kMaxBufferBindings) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setIntersectionFunctionTable index exceeds max buffer bindings")];
+        return;
+    }
+    if (intersectionFunctionTable != nil &&
+        (![intersectionFunctionTable isKindOfClass:[GarnetNativeIntersectionFunctionTable class]] ||
+         [(GarnetNativeIntersectionFunctionTable *)intersectionFunctionTable device] != _device)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid intersection function table or device")];
+        return;
+    }
+    auto *ift = static_cast<GarnetNativeIntersectionFunctionTable *>(intersectionFunctionTable);
+    uint64_t outVA = 0ull;
+    uint64_t outLen = 0ull;
+    if (!gm::native::vft::validate_vft_bind_slot(
+            ift ? [ift gmBaseGpuVA] : 0ull,
+            ift ? [ift gmByteSize] : 0ull,
+            static_cast<uint32_t>(bufferIndex),
+            static_cast<uint32_t>(gm::native::mtl::kMaxBufferBindings),
+            outVA,
+            outLen)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid intersection function table VA, size, or slot")];
+        return;
+    }
+    auto &slot = _slots[bufferIndex];
+    slot.buffer = nil;
+    slot.baseVA = outVA;
+    slot.effectiveVA = outVA;
+    slot.tensorVA = 0ull;
+    slot.offset = 0ull;
+    slot.length = outLen;
+    slot.isTransient = false;
+    slot.inlineBytes.clear();
+    slot.cpuPtr = nullptr;
+    if (ift) {
+        [_cmdBuf gmRetainInFlight:ift];
+    }
+    if (bufferIndex + 1u > _maxBoundSlotPlusOne) {
+        _maxBoundSlotPlusOne = static_cast<uint32_t>(bufferIndex + 1u);
+    }
+}
+
+- (void)setIntersectionFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)intersectionFunctionTables
+                      withBufferRange:(NSRange)range {
+    if (_ended || !intersectionFunctionTables) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setIntersectionFunctionTable:intersectionFunctionTables[i]
+                             atBufferIndex:(range.location + i)];
+    }
+}
+
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     if (_ended) {
         return;
@@ -3949,6 +4053,10 @@ supportIndirectCommandBuffers:supportIcb
         ok = [(GarnetNativeIndirectCommandBuffer *)resource device] == _device;
     } else if ([resource isKindOfClass:[GarnetNativeAccelerationStructure class]]) {
         ok = [(GarnetNativeAccelerationStructure *)resource device] == _device;
+    } else if ([resource isKindOfClass:[GarnetNativeVisibleFunctionTable class]]) {
+        ok = [(GarnetNativeVisibleFunctionTable *)resource device] == _device;
+    } else if ([resource isKindOfClass:[GarnetNativeIntersectionFunctionTable class]]) {
+        ok = [(GarnetNativeIntersectionFunctionTable *)resource device] == _device;
     }
     if (!ok) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(

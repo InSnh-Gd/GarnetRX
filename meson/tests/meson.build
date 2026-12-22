@@ -975,6 +975,18 @@ native_m3_vft_test = executable(
 )
 test('native-m3-vft', native_m3_vft_test, suite: ['host', 'metal', 'native'])
 
+native_m3_dynlib_test = executable(
+  'garnet-native-m3-dynlib-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m3_dynlib.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_m, dep_threads],
+)
+test('native-m3-dynlib', native_m3_dynlib_test, suite: ['host', 'metal', 'native'])
+
 if has_vulkan_headers
   issue21_metal_core_test = executable(
     'test-core-issue21-metal',

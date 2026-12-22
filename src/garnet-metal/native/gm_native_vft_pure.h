@@ -27,6 +27,7 @@ namespace gm::native::vft {
 
 inline constexpr uint32_t kGmNativeVftRemapMagic = 0x54465647u; /* "GVFT" LE */
 inline constexpr uint32_t kGmNativeVftEmptySlot = 0xFFFFFFFFu;
+inline constexpr uint32_t kGmNativeIftOpaqueTriSlot = 0xFFFFFFFEu;
 inline constexpr uint32_t kGmNativeVftRemapHeaderBytes = 8u;
 inline constexpr uint32_t kGmNativeVftMaxFunctionCount = 65536u;
 inline constexpr uint64_t kGmNativeVftBoAlignBytes = 256ull;
@@ -113,6 +114,39 @@ inline bool write_vft_remap_slot(uint8_t *buf,
         static_cast<size_t>(kGmNativeVftRemapHeaderBytes) + static_cast<size_t>(slot) * 4u;
     if (buf_len < off + 4u) {
         out_error = "VFT remap buffer too small for slot write";
+        return false;
+    }
+    std::memcpy(buf + off, &target_id, sizeof(target_id));
+    return true;
+}
+
+/* Write an IFT remap slot: allows 0..target_count-1, kGmNativeVftEmptySlot (0xFFFFFFFFu),
+ * or kGmNativeIftOpaqueTriSlot (0xFFFFFFFEu). */
+inline bool write_ift_remap_slot(uint8_t *buf,
+                                 size_t buf_len,
+                                 uint32_t function_count,
+                                 uint32_t slot,
+                                 uint32_t target_id,
+                                 uint32_t target_count,
+                                 std::string &out_error) {
+    if (!buf) {
+        out_error = "null IFT remap buffer";
+        return false;
+    }
+    if (slot >= function_count) {
+        out_error = "IFT slot index out of bounds";
+        return false;
+    }
+    if (target_id != kGmNativeVftEmptySlot &&
+        target_id != kGmNativeIftOpaqueTriSlot &&
+        target_id >= target_count) {
+        out_error = "IFT target_id out of range for linked function table";
+        return false;
+    }
+    const size_t off =
+        static_cast<size_t>(kGmNativeVftRemapHeaderBytes) + static_cast<size_t>(slot) * 4u;
+    if (buf_len < off + 4u) {
+        out_error = "IFT remap buffer too small for slot write";
         return false;
     }
     std::memcpy(buf + off, &target_id, sizeof(target_id));

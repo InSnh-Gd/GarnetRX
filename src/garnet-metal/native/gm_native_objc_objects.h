@@ -228,6 +228,11 @@ __attribute__((visibility("hidden")))
                                 error:(NSError * _Nullable * _Nullable)error;
 
 - (nullable id)newFunctionWithName:(NSString *)functionName;
+- (NSData *)gmBitcodeData;
+- (NSInteger)gmLibraryType;
+- (nullable NSString *)gmInstallName;
+- (void)gmSetLibraryType:(NSInteger)type;
+- (void)gmSetInstallName:(nullable NSString *)installName;
 
 @end
 
@@ -262,8 +267,16 @@ __attribute__((visibility("hidden")))
                       linkedFunctions:(nullable NSArray<id> *)linkedFunctions
         supportIndirectCommandBuffers:(BOOL)supportIcb
                                 error:(NSError * _Nullable * _Nullable)error;
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                             function:(GarnetNativeFunction *)function
+                      linkedFunctions:(nullable NSArray<id> *)linkedFunctions
+              externalLinkedTargets:(const std::vector<gm::native::NativeExternalLinkedTarget> * _Nullable)externalTargets
+        supportIndirectCommandBuffers:(BOOL)supportIcb
+                                error:(NSError * _Nullable * _Nullable)error;
 - (nullable id)functionHandleWithFunction:(id)function;
 - (nullable id)newVisibleFunctionTableWithDescriptor:(id)descriptor;
+- (nullable id)newIntersectionFunctionTableWithDescriptor:(id)descriptor;
 /* Lazily register this PSO in the device ICB mirror table; returns its GPU VA
  * (0 if the PSO was not created with supportIndirectCommandBuffers=YES). */
 - (uint64_t)gmEnsureIcbMirrorGpuVA;
@@ -379,6 +392,10 @@ __attribute__((visibility("hidden")))
                   atBufferIndex:(NSUInteger)bufferIndex;
 - (void)setVisibleFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)visibleFunctionTables
                  withBufferRange:(NSRange)range;
+- (void)setIntersectionFunctionTable:(nullable id)intersectionFunctionTable
+                       atBufferIndex:(NSUInteger)bufferIndex;
+- (void)setIntersectionFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)intersectionFunctionTables
+                      withBufferRange:(NSRange)range;
 - (BOOL)gmBindTensor:(const gm::native::NativeTensorGpuDescriptor &)desc
             dataType:(NSInteger)type
              atIndex:(NSUInteger)index;

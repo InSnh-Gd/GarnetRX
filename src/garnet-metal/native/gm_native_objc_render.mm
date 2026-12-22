@@ -10,6 +10,7 @@
 #import <objc/message.h>
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_counters.h"
+#import "gm_native_objc_dynlib.h"
 #import "gm_native_objc_mesh.h"
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sparse.h"
@@ -121,7 +122,8 @@ static nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
                                                     const struct nir_shader_compiler_options *nir_opts,
                                                     gm::air::GmAirNirOutput &out,
                                                     std::string &out_error,
-                                                    const std::vector<std::string> *linked_fn_names = nullptr) {
+                                                    const std::vector<std::string> *linked_fn_names = nullptr,
+                                                    const std::vector<gm::native::NativeExternalLinkedTarget> *ext_targets = nullptr) {
     NSData *bc = [fn gmBitcodeData];
     NSString *entryName = [fn gmEntryName];
     if (!bc || bc.length == 0 || !entryName || entryName.length == 0) {
@@ -185,6 +187,46 @@ static nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
         }
         for (uint32_t slot = 0u; slot < 31u; ++slot) {
             lowOpts.visible_function_tables[slot] = targets;
+        }
+    }
+    if (ext_targets && !ext_targets->empty()) {
+        for (const auto &ext : *ext_targets) {
+            if (ext.bitcode.empty() || ext.entry_name.empty()) {
+                out_error = "external linked target missing bitcode or entry name";
+                return nullptr;
+            }
+            const uint8_t *extRaw = nullptr;
+            size_t extSize = 0u;
+            if (!gm::air::unwrap_bitcode(ext.bitcode.data(), ext.bitcode.size(),
+                                         extRaw, extSize, out_error)) {
+                return nullptr;
+            }
+            auto emod = std::make_shared<gm::air::AirModule>();
+            if (!gm::air::parse_air_bitcode(extRaw, extSize, *emod, out_error) ||
+                !gm::air::parse_air_metadata(*emod, out_error)) {
+                return nullptr;
+            }
+            const std::string wantBase = gm::air::extract_itanium_base_name(ext.entry_name);
+            std::string matchedEntry;
+            for (const auto &ep : emod->entries) {
+                if (ep.func_name == ext.entry_name ||
+                    (!wantBase.empty() &&
+                     gm::air::extract_itanium_base_name(ep.func_name) == wantBase)) {
+                    matchedEntry = ep.func_name;
+                    break;
+                }
+            }
+            if (matchedEntry.empty()) {
+                out_error = "external linked function not found in module: " + ext.entry_name;
+                return nullptr;
+            }
+            gm::air::GmAirLinkedFunctionTarget t{};
+            t.module = emod;
+            t.entry_name = matchedEntry;
+            lowOpts.linked_functions[ext.entry_name] = t;
+            if (matchedEntry != ext.entry_name) {
+                lowOpts.linked_functions[matchedEntry] = std::move(t);
+            }
         }
     }
 
@@ -626,16 +668,106 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     ac_nir_set_options(&radInfo->compiler_info, false, &nirOpts);
 
     auto collectStageLinked = [&](GarnetNativeFunction *entryFn, id linkedObj,
-                                  std::vector<std::string> &outNames, std::string &outErr) -> bool {
+                                  NSArray *preloadedLibs,
+                                  std::vector<std::string> &outNames,
+                                  std::vector<gm::native::NativeExternalLinkedTarget> &outExt,
+                                  std::string &outErr) -> bool {
         outNames.clear();
-        if (!linkedObj) return true;
-        if (([linkedObj respondsToSelector:@selector(binaryFunctions)] &&
-             [(NSArray *)[linkedObj performSelector:@selector(binaryFunctions)] count] > 0) ||
-            ([linkedObj respondsToSelector:@selector(groups)] &&
-             [(NSDictionary *)[linkedObj performSelector:@selector(groups)] count] > 0)) {
-            outErr = "UNSUPPORTED: binaryFunctions/groups in linkedFunctions";
+        outExt.clear();
+        if (linkedObj &&
+            [linkedObj respondsToSelector:@selector(groups)] &&
+            [(NSDictionary *)[linkedObj performSelector:@selector(groups)] count] > 0) {
+            outErr = "UNSUPPORTED: groups in linkedFunctions";
             return false;
         }
+        NSArray *binFns = (linkedObj && [linkedObj respondsToSelector:@selector(binaryFunctions)])
+                              ? [linkedObj performSelector:@selector(binaryFunctions)]
+                              : nil;
+        if (preloadedLibs.count > 0 || binFns.count > 0) {
+            if (!gm::native::dynlib::native_dynlib_ready(
+                    gm::native::mtl::is_current_process_window_server(),
+                    std::getenv("GARNET_NATIVE_DYNLIB"))) {
+                outErr = "UNSUPPORTED: preloadedLibraries/binaryFunctions disabled (set GARNET_NATIVE_DYNLIB=1)";
+                return false;
+            }
+            NSMutableArray<GarnetNativeDynamicLibrary *> *dynLibs = [NSMutableArray array];
+            std::vector<const gm::native::dynlib::DynlibContainer *> containers;
+            std::vector<std::string> allPreloadedSyms;
+            for (id libObj in preloadedLibs) {
+                if (![libObj isKindOfClass:[GarnetNativeDynamicLibrary class]] ||
+                    [(GarnetNativeDynamicLibrary *)libObj device] != device) {
+                    outErr = "preloadedLibraries must contain GarnetNativeDynamicLibrary on this device";
+                    return false;
+                }
+                auto *dl = static_cast<GarnetNativeDynamicLibrary *>(libObj);
+                [dynLibs addObject:dl];
+                const auto &c = [dl gmContainer];
+                containers.push_back(&c);
+                allPreloadedSyms.insert(allPreloadedSyms.end(), c.symbols.begin(), c.symbols.end());
+            }
+            if (!containers.empty()) {
+                std::vector<gm::native::dynlib::ResolvedDynlibSymbol> resolved;
+                if (gm::native::dynlib::resolve_dynlib_symbols(
+                        allPreloadedSyms, containers, resolved, outErr) !=
+                    gm::native::dynlib::DynlibStatus::Ok) {
+                    return false;
+                }
+            }
+            std::unordered_set<std::string> addedSyms;
+            for (id bfObj in binFns) {
+                if (![bfObj isKindOfClass:[GarnetNativeFunction class]] ||
+                    [(GarnetNativeFunction *)bfObj device] != device) {
+                    outErr = "binaryFunctions must belong to this GarnetDevice";
+                    return false;
+                }
+                auto *bf = static_cast<GarnetNativeFunction *>(bfObj);
+                NSString *en = [bf gmEntryName];
+                NSData *bc = [bf gmBitcodeData];
+                if (!en || en.length == 0 || !bc || bc.length == 0) {
+                    outErr = "binaryFunction missing AIR bitcode or entry name";
+                    return false;
+                }
+                bool ok = (dynLibs.count == 0);
+                for (GarnetNativeDynamicLibrary *dl in dynLibs) {
+                    if ([dl gmExportsSymbol:en]) { ok = true; break; }
+                }
+                if (!ok) {
+                    outErr = std::string("unresolved binaryFunction in preloadedLibraries: ") +
+                             en.UTF8String;
+                    return false;
+                }
+                const std::string symName(en.UTF8String);
+                if (!addedSyms.insert(symName).second) {
+                    continue;
+                }
+                gm::native::NativeExternalLinkedTarget et;
+                const auto *bp = static_cast<const uint8_t *>(bc.bytes);
+                et.bitcode.assign(bp, bp + bc.length);
+                et.entry_name = symName;
+                outExt.push_back(std::move(et));
+            }
+            for (GarnetNativeDynamicLibrary *dl in dynLibs) {
+                const auto &c = [dl gmContainer];
+                for (const auto &sym : c.symbols) {
+                    if (!addedSyms.insert(sym).second) {
+                        continue;
+                    }
+                    std::vector<uint8_t> bcVec;
+                    std::string entryStr;
+                    if (![dl gmResolveSymbol:[NSString stringWithUTF8String:sym.c_str()]
+                                  outBitcode:bcVec
+                                outEntryName:entryStr]) {
+                        outErr = "failed to resolve symbol from dynamic library: " + sym;
+                        return false;
+                    }
+                    gm::native::NativeExternalLinkedTarget et;
+                    et.bitcode = std::move(bcVec);
+                    et.entry_name = std::move(entryStr);
+                    outExt.push_back(std::move(et));
+                }
+            }
+        }
+        if (!linkedObj) return true;
         std::vector<std::string> pubN, privN;
         NSData *entryBC = [entryFn gmBitcodeData];
         auto pushArr = [&](NSArray *arr, std::vector<std::string> &dst) -> bool {
@@ -666,29 +798,45 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             !pushArr([linkedObj performSelector:@selector(privateFunctions)], privN)) return false;
         if ((pubN.empty() && privN.empty())) return true;
         if (!gm::native::vft::native_vft_enabled(std::getenv("GARNET_NATIVE_VFT"))) {
-            outErr = "UNSUPPORTED: linkedFunctions disabled via GARNET_NATIVE_VFT=0";
+            outErr = "UNSUPPORTED: linkedFunctions disabled (set GARNET_NATIVE_VFT=1)";
             return false;
         }
         return gm::native::vft::collect_linked_function_names(pubN, privN, outNames, outErr);
     };
 
-    if ([rpd respondsToSelector:@selector(vertexLinkedFunctions)] &&
+    std::vector<gm::native::NativeExternalLinkedTarget> vsExtTargets, fsExtTargets;
+    NSArray *vsPreloaded = [rpd respondsToSelector:@selector(vertexPreloadedLibraries)]
+                               ? rpd.vertexPreloadedLibraries
+                               : nil;
+    NSArray *fsPreloaded = [rpd respondsToSelector:@selector(fragmentPreloadedLibraries)]
+                               ? rpd.fragmentPreloadedLibraries
+                               : nil;
+    id vsLinked = [rpd respondsToSelector:@selector(vertexLinkedFunctions)]
+                      ? rpd.vertexLinkedFunctions
+                      : nil;
+    id fsLinked = [rpd respondsToSelector:@selector(fragmentLinkedFunctions)]
+                      ? rpd.fragmentLinkedFunctions
+                      : nil;
+    if ((vsLinked || vsPreloaded.count > 0) &&
         !collectStageLinked(static_cast<GarnetNativeFunction *>(vsObj),
-                            rpd.vertexLinkedFunctions, _vsLinkedNames, err)) {
-        if (error) *error = gm::native::mtl::make_native_objc_error(1, @(err.c_str()));
+                            vsLinked, vsPreloaded, _vsLinkedNames, vsExtTargets, err)) {
+        if (error) *error = [GarnetNativeDynamicLibrary gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorCompilationFailure)
+                                                               detail:@(err.c_str())];
         return nil;
     }
-    if (fsObj && [rpd respondsToSelector:@selector(fragmentLinkedFunctions)] &&
+    if (fsObj && (fsLinked || fsPreloaded.count > 0) &&
         !collectStageLinked(static_cast<GarnetNativeFunction *>(fsObj),
-                            rpd.fragmentLinkedFunctions, _fsLinkedNames, err)) {
-        if (error) *error = gm::native::mtl::make_native_objc_error(1, @(err.c_str()));
+                            fsLinked, fsPreloaded, _fsLinkedNames, fsExtTargets, err)) {
+        if (error) *error = [GarnetNativeDynamicLibrary gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorCompilationFailure)
+                                                               detail:@(err.c_str())];
         return nil;
     }
 
     gm::air::GmAirNirOutput vsNirOut, fsNirOut;
     nir_shader *vsNir = lower_air_func_to_nir(
         static_cast<GarnetNativeFunction *>(vsObj), radInfo, &nirOpts, vsNirOut, err,
-        _vsLinkedNames.empty() ? nullptr : &_vsLinkedNames);
+        _vsLinkedNames.empty() ? nullptr : &_vsLinkedNames,
+        vsExtTargets.empty() ? nullptr : &vsExtTargets);
     if (!vsNir) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
@@ -701,7 +849,8 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     if (fsObj) {
         fsNir = lower_air_func_to_nir(
             static_cast<GarnetNativeFunction *>(fsObj), radInfo, &nirOpts, fsNirOut, err,
-            _fsLinkedNames.empty() ? nullptr : &_fsLinkedNames);
+            _fsLinkedNames.empty() ? nullptr : &_fsLinkedNames,
+            fsExtTargets.empty() ? nullptr : &fsExtTargets);
         if (!fsNir) {
             ralloc_free(vsNir);
             if (error) {

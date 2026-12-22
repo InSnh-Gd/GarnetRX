@@ -84,6 +84,11 @@ struct NativeCompiledKernel {
     std::string disasm;
 };
 
+struct NativeExternalLinkedTarget {
+    std::vector<uint8_t> bitcode;
+    std::string entry_name;
+};
+
 struct NativeDispatchSpec {
     const NativeCompiledKernel *kernel = nullptr;
     const NativeCompiledKernel *partial_kernel = nullptr; /* Optional ragged variant */
@@ -368,7 +373,8 @@ public:
                                 bool dynamic_workgroup_size = false,
                                 NativeShaderUploadDesc *out_upload_desc = nullptr,
                                 std::vector<uint32_t> *out_code_dwords = nullptr,
-                                const std::vector<std::string> *linked_function_names = nullptr);
+                                const std::vector<std::string> *linked_function_names = nullptr,
+                                const std::vector<NativeExternalLinkedTarget> *external_linked_targets = nullptr);
 
     /* Compile a pure-native GFX12 Wave32 16x16x16 WMMA GEMM kernel directly from
      * NativeMetal-AMD gm_meta_build_mlx_gemm_wmma_nir (zero SPIR-V, zero m2v). */

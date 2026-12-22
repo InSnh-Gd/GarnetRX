@@ -139,10 +139,47 @@ static void test_vft_dedup_bind_and_ownership() {
     ++g_pass;
 }
 
+static void test_ift_remap_opaque_and_empty_slots() {
+    std::string err;
+    std::vector<uint8_t> bo(256u, 0xAAu);
+    CHECK(init_vft_remap_buffer(bo.data(), bo.size(), 3u, err), "init 3-slot IFT remap BO");
+    CHECK(write_ift_remap_slot(bo.data(), bo.size(), 3u, 0u, 0u, 2u, err), "IFT slot 0 -> AABB sphere");
+    CHECK(write_ift_remap_slot(bo.data(), bo.size(), 3u, 1u, 1u, 2u, err), "IFT slot 1 -> tri any-hit");
+    CHECK(vft_lookup_slot_sim(bo.data(), bo.size(), 0u) == 0u, "IFT lookup slot 0");
+    CHECK(vft_lookup_slot_sim(bo.data(), bo.size(), 1u) == 1u, "IFT lookup slot 1");
+    CHECK(vft_lookup_slot_sim(bo.data(), bo.size(), 2u) == kGmNativeVftEmptySlot, "IFT slot 2 empty");
+
+    /* Swap slot 1 to opaque triangle sentinel and slot 0 to nil on the same PSO table. */
+    CHECK(write_ift_remap_slot(bo.data(), bo.size(), 3u, 1u, kGmNativeIftOpaqueTriSlot, 2u, err),
+          "IFT slot 1 opaque-triangle swap");
+    CHECK(write_ift_remap_slot(bo.data(), bo.size(), 3u, 0u, kGmNativeVftEmptySlot, 2u, err),
+          "IFT slot 0 clear to empty");
+    CHECK(vft_lookup_slot_sim(bo.data(), bo.size(), 1u) == kGmNativeIftOpaqueTriSlot,
+          "IFT slot 1 returns 0xFFFFFFFEu opaque sentinel");
+    CHECK(vft_lookup_slot_sim(bo.data(), bo.size(), 0u) == kGmNativeVftEmptySlot,
+          "IFT slot 0 returns 0xFFFFFFFFu empty sentinel");
+    CHECK(!write_ift_remap_slot(bo.data(), bo.size(), 3u, 0u, 2u, 2u, err),
+          "IFT out-of-range target_id rejected");
+    CHECK(!write_ift_remap_slot(bo.data(), bo.size(), 3u, 0u, 0xFFFFFFFDu, 2u, err),
+          "IFT unknown sentinel rejected");
+    CHECK(!write_ift_remap_slot(bo.data(), bo.size(), 3u, 3u, kGmNativeIftOpaqueTriSlot, 2u, err),
+          "IFT OOB slot write rejected");
+
+    /* 0-slot empty IFT always returns empty sentinel on any SBT offset. */
+    std::vector<uint8_t> emptyBo(256u, 0u);
+    CHECK(init_vft_remap_buffer(emptyBo.data(), emptyBo.size(), 0u, err), "init 0-slot IFT");
+    CHECK(vft_lookup_slot_sim(emptyBo.data(), emptyBo.size(), 0u) == kGmNativeVftEmptySlot,
+          "0-slot IFT lookup 0 returns empty sentinel");
+    CHECK(vft_lookup_slot_sim(emptyBo.data(), emptyBo.size(), 5u) == kGmNativeVftEmptySlot,
+          "0-slot IFT lookup 5 returns empty sentinel");
+    ++g_pass;
+}
+
 int main() {
     test_vft_policy();
     test_vft_remap_bo_abi_and_swap();
     test_vft_dedup_bind_and_ownership();
+    test_ift_remap_opaque_and_empty_slots();
     std::printf("test_native_m3_vft: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

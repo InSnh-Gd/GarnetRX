@@ -15,6 +15,7 @@
 #import "gm_native_objc_compiler.h"
 #import "gm_native_objc_counters.h"
 #import "gm_native_objc_drawable.h"
+#import "gm_native_objc_dynlib.h"
 #import "gm_native_objc_heap.h"
 #import "gm_native_objc_io_queue.h"
 #import "gm_native_objc_mesh.h"
@@ -94,6 +95,14 @@ static bool render_desc_has_linked_functions(MTLRenderPipelineDescriptor *rpd) {
     }
     if ([rpd respondsToSelector:@selector(fragmentLinkedFunctions)] &&
         linked_functions_non_empty(rpd.fragmentLinkedFunctions)) {
+        return true;
+    }
+    if ([rpd respondsToSelector:@selector(vertexPreloadedLibraries)] &&
+        rpd.vertexPreloadedLibraries.count > 0) {
+        return true;
+    }
+    if ([rpd respondsToSelector:@selector(fragmentPreloadedLibraries)] &&
+        rpd.fragmentPreloadedLibraries.count > 0) {
         return true;
     }
     return false;
@@ -384,6 +393,50 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
                std::getenv("GARNET_NATIVE_VFT"))
                ? YES
                : NO;
+}
+
+- (BOOL)supportsDynamicLibraries {
+    return gm::native::dynlib::native_dynlib_ready(
+               gm::native::mtl::is_current_process_window_server(),
+               std::getenv("GARNET_NATIVE_DYNLIB"))
+               ? YES
+               : NO;
+}
+
+- (BOOL)supportsRenderDynamicLibraries {
+    return [self supportsDynamicLibraries];
+}
+
+- (nullable id)newDynamicLibrary:(id)library error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    if (!_core || !_ready) {
+        if (error) {
+            *error = [GarnetNativeDynamicLibrary
+                gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorInvalidFile)
+                       detail:@"GarnetDevice is not initialized"];
+        }
+        return nil;
+    }
+    return [[GarnetNativeDynamicLibrary alloc] initWithCore:_core
+                                                    device:self
+                                                   library:library
+                                                     error:error];
+}
+
+- (nullable id)newDynamicLibraryWithURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    if (!_core || !_ready) {
+        if (error) {
+            *error = [GarnetNativeDynamicLibrary
+                gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorInvalidFile)
+                       detail:@"GarnetDevice is not initialized"];
+        }
+        return nil;
+    }
+    return [[GarnetNativeDynamicLibrary alloc] initWithCore:_core
+                                                    device:self
+                                                       url:url
+                                                     error:error];
 }
 
 - (BOOL)supportsPrimitiveMotionBlur {
@@ -966,21 +1019,135 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         if (stage.attributes[i].format != MTLAttributeFormatInvalid)
             return [self unsupportedSelector:_cmd error:error];
     }
-    if (descriptor.preloadedLibraries.count ||
-        linked.binaryFunctions.count || linked.groups.count ||
-        descriptor.maxTotalThreadsPerThreadgroup) {
+    if (linked.groups.count || descriptor.maxTotalThreadsPerThreadgroup) {
         return [self unsupportedSelector:_cmd error:error];
+    }
+    std::vector<gm::native::NativeExternalLinkedTarget> extTargets;
+    if (descriptor.preloadedLibraries.count || linked.binaryFunctions.count) {
+        if (!gm::native::dynlib::native_dynlib_ready(
+                gm::native::mtl::is_current_process_window_server(),
+                std::getenv("GARNET_NATIVE_DYNLIB"))) {
+            return [self unsupportedSelector:_cmd error:error];
+        }
+        NSMutableArray<GarnetNativeDynamicLibrary *> *preloaded = [NSMutableArray array];
+        std::vector<const gm::native::dynlib::DynlibContainer *> containers;
+        std::vector<std::string> allPreloadedSyms;
+        for (id libObj in descriptor.preloadedLibraries) {
+            if (![libObj isKindOfClass:[GarnetNativeDynamicLibrary class]] ||
+                [(GarnetNativeDynamicLibrary *)libObj device] != self) {
+                if (error) {
+                    *error = [GarnetNativeDynamicLibrary
+                        gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorInvalidFile)
+                               detail:@"preloadedLibraries must contain GarnetNativeDynamicLibrary on this device"];
+                }
+                return nil;
+            }
+            auto *dl = static_cast<GarnetNativeDynamicLibrary *>(libObj);
+            [preloaded addObject:dl];
+            const auto &c = [dl gmContainer];
+            containers.push_back(&c);
+            allPreloadedSyms.insert(allPreloadedSyms.end(), c.symbols.begin(), c.symbols.end());
+        }
+        if (!containers.empty()) {
+            std::vector<gm::native::dynlib::ResolvedDynlibSymbol> resolved;
+            std::string rerr;
+            if (gm::native::dynlib::resolve_dynlib_symbols(
+                    allPreloadedSyms, containers, resolved, rerr) !=
+                gm::native::dynlib::DynlibStatus::Ok) {
+                if (error) {
+                    *error = [GarnetNativeDynamicLibrary
+                        gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorUnresolvedInstallName)
+                               detail:@(rerr.c_str())];
+                }
+                return nil;
+            }
+        }
+        std::unordered_set<std::string> addedSyms;
+        for (id bfObj in linked.binaryFunctions) {
+            if (![bfObj isKindOfClass:[GarnetNativeFunction class]] ||
+                [(GarnetNativeFunction *)bfObj device] != self) {
+                if (error) {
+                    *error = [GarnetNativeDynamicLibrary
+                        gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorCompilationFailure)
+                               detail:@"binaryFunctions must belong to this GarnetDevice"];
+                }
+                return nil;
+            }
+            auto *bf = static_cast<GarnetNativeFunction *>(bfObj);
+            NSString *en = [bf gmEntryName];
+            NSData *bc = [bf gmBitcodeData];
+            if (!en || en.length == 0 || !bc || bc.length == 0) {
+                if (error) {
+                    *error = [GarnetNativeDynamicLibrary
+                        gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorCompilationFailure)
+                               detail:@"binaryFunction missing AIR bitcode or entry name"];
+                }
+                return nil;
+            }
+            bool matchedPreloaded = (preloaded.count == 0);
+            for (GarnetNativeDynamicLibrary *dl in preloaded) {
+                if ([dl gmExportsSymbol:en]) {
+                    matchedPreloaded = true;
+                    break;
+                }
+            }
+            if (!matchedPreloaded) {
+                if (error) {
+                    *error = [GarnetNativeDynamicLibrary
+                        gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorUnresolvedInstallName)
+                               detail:[NSString stringWithFormat:@"binaryFunction %@ not found in preloadedLibraries", en]];
+                }
+                return nil;
+            }
+            const std::string symName(en.UTF8String);
+            if (!addedSyms.insert(symName).second) {
+                continue;
+            }
+            gm::native::NativeExternalLinkedTarget et;
+            const auto *bp = static_cast<const uint8_t *>(bc.bytes);
+            et.bitcode.assign(bp, bp + bc.length);
+            et.entry_name = symName;
+            extTargets.push_back(std::move(et));
+        }
+        for (GarnetNativeDynamicLibrary *dl in preloaded) {
+            const auto &c = [dl gmContainer];
+            for (const auto &sym : c.symbols) {
+                if (!addedSyms.insert(sym).second) {
+                    continue;
+                }
+                std::vector<uint8_t> bcVec;
+                std::string entryStr;
+                if (![dl gmResolveSymbol:[NSString stringWithUTF8String:sym.c_str()]
+                              outBitcode:bcVec
+                            outEntryName:entryStr]) {
+                    if (error) {
+                        *error = [GarnetNativeDynamicLibrary
+                            gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorInvalidFile)
+                                   detail:[NSString stringWithFormat:@"failed to resolve symbol %s from dynamic library", sym.c_str()]];
+                    }
+                    return nil;
+                }
+                gm::native::NativeExternalLinkedTarget et;
+                et.bitcode = std::move(bcVec);
+                et.entry_name = std::move(entryStr);
+                extTargets.push_back(std::move(et));
+            }
+        }
     }
     NSMutableArray<id> *linkedFuncs = nil;
     if (linked.functions.count || linked.privateFunctions.count) {
-        if (!gm::native::vft::native_vft_enabled(std::getenv("GARNET_NATIVE_VFT"))) {
+        if (!gm::native::vft::native_vft_ready(
+                gm::native::mtl::is_current_process_window_server(),
+                std::getenv("GARNET_NATIVE_VFT")) &&
+            ![self supportsRaytracing]) {
             return [self unsupportedSelector:_cmd error:error];
         }
         linkedFuncs = [NSMutableArray array];
         if (linked.functions.count) [linkedFuncs addObjectsFromArray:linked.functions];
         if (linked.privateFunctions.count) [linkedFuncs addObjectsFromArray:linked.privateFunctions];
     }
-    if (!linkedFuncs && descriptor.binaryArchives.count > 0) {
+    if (!linkedFuncs && extTargets.empty() && descriptor.preloadedLibraries.count == 0 &&
+        descriptor.binaryArchives.count > 0) {
         gm::native::ba::ArchiveEnv env;
         if ([GarnetNativeBinaryArchive gmArchiveEnvForCore:_core outEnv:env error:nil]) {
             gm::native::Sha256Digest key;
@@ -1015,6 +1182,7 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
               device:self
             function:static_cast<GarnetNativeFunction *>(fn)
      linkedFunctions:linkedFuncs
+externalLinkedTargets:extTargets.empty() ? nullptr : &extTargets
 supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : NO)
                error:error];
 }
@@ -1044,7 +1212,8 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
             }
             return nil;
         }
-        if (linked_functions_non_empty(descriptor.linkedFunctions)) {
+        if (linked_functions_non_empty(descriptor.linkedFunctions) ||
+            descriptor.preloadedLibraries.count > 0) {
             if (error) {
                 *error = [GarnetNativeBinaryArchive
                     gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure

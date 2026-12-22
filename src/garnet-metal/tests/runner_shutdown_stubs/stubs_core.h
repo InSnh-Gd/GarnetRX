@@ -327,9 +327,12 @@ struct GmAirLoweringOptions {
     bool partial_threadgroups = false;
     bool dynamic_workgroup_size = false;
     bool rt_vft_use_remap_table = false;
+    bool rt_ift_use_remap_table = false;
     uint32_t local_size_override[3] = {0, 0, 0};
     std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
+    std::unordered_map<std::string, GmAirLinkedFunctionTarget> linked_functions;
     std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> visible_function_tables;
+    std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> intersection_function_tables;
 };
 struct GmAirMeta { bool requires_simdgroup_32 = false; };
 struct GmAirNirOutput {

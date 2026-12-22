@@ -63,7 +63,11 @@ __attribute__((visibility("default")))
 - (BOOL)supportsRaytracingFromRender;
 - (BOOL)supportsFunctionPointers;
 - (BOOL)supportsFunctionPointersFromRender;
+- (BOOL)supportsDynamicLibraries;
+- (BOOL)supportsRenderDynamicLibraries;
 - (BOOL)supportsPrimitiveMotionBlur;
+- (nullable id)newDynamicLibrary:(id)library error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newDynamicLibraryWithURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error;
 - (NSUInteger)currentAllocatedSize;
 
 /* Pure-native BVH8 memory sizing and allocation for primitive/instance descriptors. */

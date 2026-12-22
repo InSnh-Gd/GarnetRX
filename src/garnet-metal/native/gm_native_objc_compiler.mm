@@ -7,6 +7,7 @@
  * specialization for pure-native GarnetMetal.bundle.
  */
 #import "gm_native_objc_compiler.h"
+#import "gm_native_objc_dynlib.h"
 #import "gm_native_objc_binary_archive.h"
 
 #include "gm_native_mtl_apps_state.h"
@@ -341,16 +342,20 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
 
     uint64_t langVer = 0ull;
     bool fastMath = true;
+    bool isDynlib = false;
+    bool hasCustomLibs = false;
     MTLCompileOptions *compileOpts = nil;
     if (options && [options isKindOfClass:[MTLCompileOptions class]]) {
         compileOpts = static_cast<MTLCompileOptions *>(options);
         langVer = static_cast<uint64_t>(compileOpts.languageVersion);
         fastMath = compileOpts.fastMathEnabled ? true : false;
+        isDynlib = (compileOpts.libraryType == MTLLibraryTypeDynamic);
+        hasCustomLibs = (compileOpts.libraries.count > 0);
     }
 
     const uint64_t key = hash_msl_source_key(
         std::string(source.UTF8String ?: ""), langVer, fastMath);
-    {
+    if (!isDynlib && !hasCustomLibs) {
         std::lock_guard<std::mutex> lock(g_mslCacheMutex);
         auto it = g_mslCache.find(key);
         if (it != g_mslCache.end() && it->second) {
@@ -396,7 +401,7 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
         return NO;
     }
 
-    {
+    if (!isDynlib && !hasCustomLibs) {
         std::lock_guard<std::mutex> lock(g_mslCacheMutex);
         g_mslCache[key] = airData;
     }
@@ -433,16 +438,49 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
         return nil;
     }
 
+    MTLCompileOptions *compileOpts =
+        (options && [options isKindOfClass:[MTLCompileOptions class]])
+            ? static_cast<MTLCompileOptions *>(options)
+            : nil;
+    if (compileOpts && compileOpts.libraries.count > 0) {
+        if (!gm::native::dynlib::native_dynlib_ready(
+                gm::native::mtl::is_current_process_window_server(),
+                std::getenv("GARNET_NATIVE_DYNLIB"))) {
+            if (error) {
+                *error = [GarnetNativeDynamicLibrary
+                    gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorUnsupported)
+                           detail:@"MTLCompileOptions.libraries disabled (set GARNET_NATIVE_DYNLIB=1)"];
+            }
+            return nil;
+        }
+        for (id dep in compileOpts.libraries) {
+            if (![dep isKindOfClass:[GarnetNativeDynamicLibrary class]] ||
+                [(GarnetNativeDynamicLibrary *)dep device] != self) {
+                if (error) {
+                    *error = [GarnetNativeDynamicLibrary
+                        gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorInvalidFile)
+                               detail:@"MTLCompileOptions.libraries must contain GarnetNativeDynamicLibrary on this device"];
+                }
+                return nil;
+            }
+        }
+    }
+
     NSData *airData = nil;
     if (!gm::native::mtl::compile_msl_source_to_mtlb(source, options, &airData, error) ||
         !airData) {
         return nil;
     }
 
-    return [[GarnetNativeLibrary alloc] initWithCore:core
-                                              device:self
-                                                data:airData
-                                               error:error];
+    GarnetNativeLibrary *lib = [[GarnetNativeLibrary alloc] initWithCore:core
+                                                                  device:self
+                                                                    data:airData
+                                                                   error:error];
+    if (lib && compileOpts) {
+        [lib gmSetLibraryType:static_cast<NSInteger>(compileOpts.libraryType)];
+        [lib gmSetInstallName:compileOpts.installName];
+    }
+    return lib;
 }
 
 - (void)newLibraryWithSource:(NSString *)source
