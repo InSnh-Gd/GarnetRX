@@ -76,6 +76,39 @@ bool plan(const SparseTextureLayout &layout, const std::vector<TileRange> &range
     }
     return true;
 }
+static bool sparse_swizzle_valid(MTLTextureSwizzleChannels s) {
+    return s.red <= MTLTextureSwizzleAlpha && s.green <= MTLTextureSwizzleAlpha &&
+           s.blue <= MTLTextureSwizzleAlpha && s.alpha <= MTLTextureSwizzleAlpha;
+}
+
+static bool sparse_swizzle_is_identity(MTLTextureSwizzleChannels s) {
+    return s.red == MTLTextureSwizzleRed && s.green == MTLTextureSwizzleGreen &&
+           s.blue == MTLTextureSwizzleBlue && s.alpha == MTLTextureSwizzleAlpha;
+}
+
+static MTLTextureSwizzle sparse_compose_ch(MTLTextureSwizzleChannels parent,
+                                           MTLTextureSwizzle view) {
+    switch (view) {
+    case MTLTextureSwizzleRed:   return parent.red;
+    case MTLTextureSwizzleGreen: return parent.green;
+    case MTLTextureSwizzleBlue:  return parent.blue;
+    case MTLTextureSwizzleAlpha: return parent.alpha;
+    default:                     return view;
+    }
+}
+
+static SwizzleChannel sparse_to_ch(MTLTextureSwizzle s) {
+    switch (s) {
+    case MTLTextureSwizzleZero:  return SwizzleChannel::Zero;
+    case MTLTextureSwizzleOne:   return SwizzleChannel::One;
+    case MTLTextureSwizzleRed:   return SwizzleChannel::Red;
+    case MTLTextureSwizzleGreen: return SwizzleChannel::Green;
+    case MTLTextureSwizzleBlue:  return SwizzleChannel::Blue;
+    case MTLTextureSwizzleAlpha: return SwizzleChannel::Alpha;
+    default:                     return SwizzleChannel::Red;
+    }
+}
+
 } // namespace
 
 @interface GarnetNativeSparseTexture ()
@@ -121,6 +154,7 @@ bool plan(const SparseTextureLayout &layout, const std::vector<TileRange> &range
     Bindings _bindings;
     std::unique_ptr<NativeSparseQueue> _queue;
     MTLTextureUsage _usage;
+    MTLTextureSwizzleChannels _swizzle;
 }
 - (instancetype)initWithHeap:(GarnetNativeSparseHeap *)heap pool:(SparsePool *)pool
                   descriptor:(MTLTextureDescriptor *)td error:(NSError **)error {
@@ -162,6 +196,8 @@ bool plan(const SparseTextureLayout &layout, const std::vector<TileRange> &range
     _heap = heap;
     _pool = pool;
     _usage = td.usage;
+    _swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                                             MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
     _queue = std::make_unique<NativeSparseQueue>(std::move(vm), *core->runner);
     return self;
 }
@@ -199,10 +235,14 @@ bool plan(const SparseTextureLayout &layout, const std::vector<TileRange> &range
 - (NSUInteger)parentRelativeLevel { return _firstLevel; }
 - (NSUInteger)parentRelativeSlice { return 0; }
 - (id)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type
-                              levels:(NSRange)levels slices:(NSRange)slices {
+                              levels:(NSRange)levels slices:(NSRange)slices
+                             swizzle:(MTLTextureSwizzleChannels)swizzle {
+    if (!sparse_swizzle_valid(swizzle)) return nil;
     if (format != self.pixelFormat || type != self.textureType || slices.location || slices.length != 1 ||
         !levels.length || levels.location >= _levelCount || levels.length > _levelCount - levels.location)
         return nil;
+    const bool identity = sparse_swizzle_is_identity(swizzle);
+    if (!identity && !(_usage & MTLTextureUsageShaderRead)) return nil;
     GarnetNativeSparseTexture *view = [GarnetNativeSparseTexture new];
     view->_parent = _parent ?: self;
     view->_heap = _heap;
@@ -212,8 +252,20 @@ bool plan(const SparseTextureLayout &layout, const std::vector<TileRange> &range
     view->_baseVA = _baseVA;
     view->_firstLevel = _firstLevel + levels.location;
     view->_levelCount = levels.length;
-    view->_usage = _usage;
+    view->_usage = identity ? _usage : (_usage & ~(MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget));
+    view->_swizzle = MTLTextureSwizzleChannelsMake(
+        sparse_compose_ch(_swizzle, swizzle.red),
+        sparse_compose_ch(_swizzle, swizzle.green),
+        sparse_compose_ch(_swizzle, swizzle.blue),
+        sparse_compose_ch(_swizzle, swizzle.alpha));
     return view;
+}
+- (id)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type
+                              levels:(NSRange)levels slices:(NSRange)slices {
+    return [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices
+                                       swizzle:MTLTextureSwizzleChannelsMake(
+                                                   MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                                                   MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha)];
 }
 - (id)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
     return [self newTextureViewWithPixelFormat:format textureType:self.textureType
@@ -226,6 +278,10 @@ bool plan(const SparseTextureLayout &layout, const std::vector<TileRange> &range
     view.first_level = _firstLevel;
     view.level_count = _levelCount;
     view.allow_dcc = false;
+    view.swizzle.r = sparse_to_ch(_swizzle.red);
+    view.swizzle.g = sparse_to_ch(_swizzle.green);
+    view.swizzle.b = sparse_to_ch(_swizzle.blue);
+    view.swizzle.a = sparse_to_ch(_swizzle.alpha);
     std::string err;
     if (!core->surfaceCtx.build_image_descriptor(_image->surface, _baseVA, view, words, err)) {
         if (error) *error = make_native_objc_error(4, @(err.c_str()));

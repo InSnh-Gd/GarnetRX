@@ -1249,6 +1249,24 @@ static bool single_level_2d(GarnetNativeTexture *tex) {
            sl.desc.width == td.width && sl.desc.height == td.height;
 }
 
+static const char *tiled_2d_level_reject_reason(GarnetNativeTexture *tex,
+                                                NSUInteger level,
+                                                NSUInteger slice) {
+    const auto &td = [tex gmValidatedDesc];
+    const auto &sl = [tex gmSurfaceLayout];
+    if (!sl.valid || sl.is_linear) return "invalid or linear surface layout";
+    if (sl.desc.texture_type != TextureType::Tex2D) return "non-Tex2D surface";
+    if (sl.desc.sample_count != 1u) return "multisample surface";
+    if (sl.desc.width != td.width || sl.desc.height != td.height) return "surface dimension mismatch";
+    if (level >= sl.desc.mipmap_levels) return "mip level out of range";
+    if (slice != 0u) return "non-zero array slice";
+    return nullptr;
+}
+
+static bool tiled_2d_level(GarnetNativeTexture *tex, NSUInteger level, NSUInteger slice) {
+    return tiled_2d_level_reject_reason(tex, level, slice) == nullptr;
+}
+
 static gm::native::hybrid::TexSurfaceDesc make_tex_surface_desc(
     GarnetNativeTexture *tex, uint32_t mipLevel, uint32_t slice) {
     const auto &td = [tex gmValidatedDesc];
@@ -1474,20 +1492,27 @@ void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
         }
         if (plan.route == hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow)
             return submit_tiled_copy(*core, plan.tiled);
-        if (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex && single_level_2d(dst))
-            return submit_image_copy(*core, nil, {}, dst, destinationOrigin, sourceSize,
-                                     plan.buf_tex_plan.buf_start_va, plan.buf_tex_plan.row_stride_bytes);
+        if (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex &&
+            tiled_2d_level(dst, destinationLevel, destinationSlice))
+            return submit_image_copy(*core, nil, {}, 0u, dst, destinationOrigin, destinationLevel,
+                                     sourceSize, plan.buf_tex_plan.buf_start_va,
+                                     plan.buf_tex_plan.row_stride_bytes);
         if (plan.route != hybrid::BufTexBlitRouteKind::SdmaLinearCopy) {
+            const char *reject = (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex)
+                ? tiled_2d_level_reject_reason(dst, destinationLevel, destinationSlice)
+                : nullptr;
             return make_native_objc_error(
                 1, [NSString stringWithFormat:
-                    @"UNSUPPORTED: copyFromBuffer:toTexture: planned route=%s (forbids_cp_dma=%d, sdma_pkt_dw=%u, wg=%ux%ux%u): %s",
+                    @"UNSUPPORTED: copyFromBuffer:toTexture: planned route=%s (forbids_cp_dma=%d, sdma_pkt_dw=%u, wg=%ux%ux%u): %s%s%s",
                     gm::native::hybrid::buf_tex_blit_route_name(plan.route),
                     plan.forbids_cp_dma ? 1 : 0,
                     plan.tiled.dwords,
                     plan.buf_tex_plan.dispatch_groups[0],
                     plan.buf_tex_plan.dispatch_groups[1],
                     plan.buf_tex_plan.dispatch_groups[2],
-                    plan.detail]);
+                    plan.detail,
+                    reject ? "; rejected: " : "",
+                    reject ? reject : ""]);
         }
         const auto &tl = [dst gmLinearLayout];
         if (destinationLevel >= tl.mips.size()) {
@@ -1576,20 +1601,27 @@ void record_blit_tex_to_buf(GarnetNativeCommandBuffer *cmdBuf,
         }
         if (plan.route == hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow)
             return submit_tiled_copy(*core, plan.tiled);
-        if (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex && single_level_2d(src))
-            return submit_image_copy(*core, src, sourceOrigin, nil, {}, sourceSize,
-                                     plan.buf_tex_plan.buf_start_va, plan.buf_tex_plan.row_stride_bytes);
+        if (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex &&
+            tiled_2d_level(src, sourceLevel, sourceSlice))
+            return submit_image_copy(*core, src, sourceOrigin, sourceLevel, nil, {}, 0u,
+                                     sourceSize, plan.buf_tex_plan.buf_start_va,
+                                     plan.buf_tex_plan.row_stride_bytes);
         if (plan.route != hybrid::BufTexBlitRouteKind::SdmaLinearCopy) {
+            const char *reject = (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex)
+                ? tiled_2d_level_reject_reason(src, sourceLevel, sourceSlice)
+                : nullptr;
             return make_native_objc_error(
                 1, [NSString stringWithFormat:
-                    @"UNSUPPORTED: copyFromTexture:toBuffer: planned route=%s (forbids_cp_dma=%d, sdma_pkt_dw=%u, wg=%ux%ux%u): %s",
+                    @"UNSUPPORTED: copyFromTexture:toBuffer: planned route=%s (forbids_cp_dma=%d, sdma_pkt_dw=%u, wg=%ux%ux%u): %s%s%s",
                     gm::native::hybrid::buf_tex_blit_route_name(plan.route),
                     plan.forbids_cp_dma ? 1 : 0,
                     plan.tiled.dwords,
                     plan.buf_tex_plan.dispatch_groups[0],
                     plan.buf_tex_plan.dispatch_groups[1],
                     plan.buf_tex_plan.dispatch_groups[2],
-                    plan.detail]);
+                    plan.detail,
+                    reject ? "; rejected: " : "",
+                    reject ? reject : ""]);
         }
         const auto &tl = [src gmLinearLayout];
         if (sourceLevel >= tl.mips.size()) {
@@ -1682,21 +1714,36 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
             return submit_tiled_copy(*core, plan.tiled);
         if ((plan.route == hybrid::BlitRouteKind::RawViewTiled2DCopy ||
              plan.route == hybrid::BlitRouteKind::ComputeTexCopy) &&
-            single_level_2d(src) && single_level_2d(dst) && req.src.gpu_va != req.dst.gpu_va &&
-            req.src.bpp == req.dst.bpp)
-            return submit_image_copy(*core, src, sourceOrigin, dst, destinationOrigin, sourceSize, 0, 0);
+            tiled_2d_level(src, sourceLevel, sourceSlice) &&
+            tiled_2d_level(dst, destinationLevel, destinationSlice) &&
+            req.src.gpu_va != req.dst.gpu_va && req.src.bpp == req.dst.bpp)
+            return submit_image_copy(*core, src, sourceOrigin, sourceLevel,
+                                     dst, destinationOrigin, destinationLevel,
+                                     sourceSize, 0, 0);
         if (plan.route != gm::native::hybrid::BlitRouteKind::SdmaLinearCopy &&
             plan.route != gm::native::hybrid::BlitRouteKind::CpDmaLinearCopy) {
+            const bool is_compute_route =
+                (plan.route == hybrid::BlitRouteKind::RawViewTiled2DCopy ||
+                 plan.route == hybrid::BlitRouteKind::ComputeTexCopy);
+            const char *reject = nullptr;
+            if (is_compute_route) {
+                reject = tiled_2d_level_reject_reason(src, sourceLevel, sourceSlice);
+                if (!reject) reject = tiled_2d_level_reject_reason(dst, destinationLevel, destinationSlice);
+                if (!reject && req.src.gpu_va == req.dst.gpu_va) reject = "overlapping source and destination";
+                if (!reject && req.src.bpp != req.dst.bpp) reject = "mismatched element byte size";
+            }
             return make_native_objc_error(
                 1, [NSString stringWithFormat:
-                    @"UNSUPPORTED: copyFromTexture:toTexture: planned route=%s (reason=%u, raw_view_fmt=%u, forbids_cp_dma=%d, wg=%ux%ux%u)",
+                    @"UNSUPPORTED: copyFromTexture:toTexture: planned route=%s (reason=%u, raw_view_fmt=%u, forbids_cp_dma=%d, wg=%ux%ux%u)%s%s",
                     gm::native::hybrid::blit_route_name(plan.route),
                     static_cast<unsigned>(plan.reason),
                     plan.raw_view_mtl_format,
                     plan.forbids_cp_dma ? 1 : 0,
                     plan.dispatch_groups[0],
                     plan.dispatch_groups[1],
-                    plan.dispatch_groups[2]]);
+                    plan.dispatch_groups[2],
+                    reject ? "; rejected: " : "",
+                    reject ? reject : ""]);
         }
         const auto &sd = [src gmValidatedDesc];
         const auto &sl = [src gmLinearLayout];

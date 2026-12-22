@@ -735,6 +735,80 @@ static void test_buf_tex_blit_routing_and_dcc_depth() {
     std::printf("[PASS] test_buf_tex_blit_routing_and_dcc_depth\n");
 }
 
+static void test_multimip_dcc_tex2d_compute_route_and_rejects() {
+    /* Exact geometry from test-metal3-io-queue.m: 16x16 2-mip RGBA8Uint Private DCC Tex2D. */
+    gm_native_blit_buf_tex_req_t mip0{};
+    mip0.dir = GM_NATIVE_BLIT_BUF_TO_TEX;
+    mip0.buf_bo_id = 1u;
+    mip0.buf_gpu_va = kTestSrcVa;
+    mip0.buf_offset = 4096u;
+    mip0.buf_len = 16384u;
+    mip0.bytes_per_row = 48u;
+    mip0.bytes_per_image = 48u * 8u;
+    mip0.tex_bo_id = 2u;
+    mip0.tex_gpu_va = kTestDstVa;
+    mip0.tex_width = 16u;
+    mip0.tex_height = 16u;
+    mip0.tex_depth = 1u;
+    mip0.tex_array_layers = 1u;
+    mip0.mip_level = 0u;
+    mip0.array_slice = 0u;
+    mip0.origin_x = 4u;
+    mip0.origin_y = 4u;
+    mip0.width = 8u;
+    mip0.height = 8u;
+    mip0.depth = 1u;
+    mip0.bpp = 4u;
+    mip0.block_dim = 1u;
+    mip0.tex_is_linear = false;
+    mip0.tex_has_dcc = true;
+
+    for (gm_native_blit_tex_dir_t dir : {GM_NATIVE_BLIT_BUF_TO_TEX, GM_NATIVE_BLIT_TEX_TO_BUF}) {
+        gm_native_blit_buf_tex_req_t q0 = mip0;
+        q0.dir = dir;
+        BufTexBlitRoutePlan p0 = plan_buf_tex_blit_route(q0, false, false, 1u, "1", "1", nullptr);
+        assert(p0.route == BufTexBlitRouteKind::ComputeBufTex);
+        assert(p0.forbids_cp_dma && !p0.tiled.valid());
+        assert(p0.buf_tex_plan.buf_start_va == kTestSrcVa + 4096u);
+        assert(p0.buf_tex_plan.row_stride_bytes == 48u);
+        assert(raw_view_format_for_bpp(4u) == 53u /* R32Uint */);
+
+        gm_native_blit_buf_tex_req_t q1 = mip0;
+        q1.dir = dir;
+        q1.buf_offset = 0u;
+        q1.bytes_per_row = 32u;
+        q1.bytes_per_image = 32u * 8u;
+        q1.mip_level = 1u;
+        q1.origin_x = 0u;
+        q1.origin_y = 0u;
+        BufTexBlitRoutePlan p1 = plan_buf_tex_blit_route(q1, false, false, 1u, "1", "1", nullptr);
+        assert(p1.route == BufTexBlitRouteKind::ComputeBufTex);
+        assert(p1.forbids_cp_dma && !p1.tiled.valid());
+        assert(p1.buf_tex_plan.buf_start_va == kTestSrcVa);
+        assert(p1.buf_tex_plan.row_stride_bytes == 32u);
+
+        /* Overflowing mip 1 extent (9 > 16>>1) must fail closed as Invalid. */
+        gm_native_blit_buf_tex_req_t q_oob = q1;
+        q_oob.width = 9u;
+        BufTexBlitRoutePlan p_oob = plan_buf_tex_blit_route(q_oob, false, false, 1u, "1", "1", nullptr);
+        assert(p_oob.route == BufTexBlitRouteKind::Invalid && p_oob.forbids_cp_dma);
+    }
+
+    /* Multi-level DCC Tex2D->Tex2D copy stays on ComputeTexCopy / RawViewTiled2DCopy. */
+    TexCopyRouteRequest t2t = make_tiled_2d_copy_req();
+    t2t.src.width = 16u; t2t.src.height = 16u;
+    t2t.src.single_level_2d = false;
+    t2t.src.mip_level = 1u;
+    t2t.dst = t2t.src;
+    t2t.dst.gpu_va = kTestDstVa;
+    t2t.width = 8u; t2t.height = 8u;
+    TexCopyRoutePlan pt = plan_tex_copy_route(t2t);
+    assert((pt.route == BlitRouteKind::ComputeTexCopy || pt.route == BlitRouteKind::RawViewTiled2DCopy) &&
+           pt.forbids_cp_dma && !pt.tiled.valid());
+
+    std::printf("[PASS] test_multimip_dcc_tex2d_compute_route_and_rejects\n");
+}
+
 int main() {
     test_fused_clear_and_split_edges();
     test_raw_view_tiled_2d_and_fallbacks();
@@ -742,6 +816,7 @@ int main() {
     test_plane4_abi_dispatch_and_emit();
     test_multi_sku_sdma_routing();
     test_buf_tex_blit_routing_and_dcc_depth();
-    std::printf("test_native_w1_blit_clear: ALL 6 TEST SUITES PASS\n");
+    test_multimip_dcc_tex2d_compute_route_and_rejects();
+    std::printf("test_native_w1_blit_clear: ALL 7 TEST SUITES PASS\n");
     return 0;
 }
