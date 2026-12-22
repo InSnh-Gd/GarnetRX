@@ -1,0 +1,138 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_objc_rt.h - Hidden-visibility Objective-C++
+ * MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder, and lazy
+ * ABI-v2 bvh8_gfx12.gmnirb1 runtime loader backed by GFX12 Wave64 compute
+ * shaders on NativeComputeRunner. Zero Vulkan / zero SPIR-V.
+ */
+#ifndef GARNET_METAL_NATIVE_GM_NATIVE_OBJC_RT_H
+#define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_RT_H
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "gm_native_objc_objects.h"
+#include "gm_native_rt_accel_pure.h"
+#include "gm_native_rt_bvh8.h"
+
+#include <cstdint>
+#include <memory>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@class GarnetDevice;
+@class GarnetNativeAccelerationStructure;
+@class GarnetNativeAccelerationStructureCommandEncoder;
+
+__attribute__((visibility("hidden")))
+@interface GarnetNativeRtBundleRuntime : NSObject
+
++ (BOOL)hasValidBundleForCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core;
++ (nullable GarnetNativeRtBundleRuntime *)sharedRuntimeForCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                                                         error:(NSError * _Nullable * _Nullable)error;
+
+- (BOOL)ensureKernelForPass:(gm::native::NativeRtBvh8Pass)pass
+                  outKernel:(gm::native::NativeCompiledKernel &)outKernel
+                      error:(NSError * _Nullable * _Nullable)error;
+
+@end
+
+__attribute__((visibility("hidden")))
+@interface GarnetNativeAccelerationStructure : NSObject
+
+@property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
+@property (nonatomic, copy, nullable) NSString *label;
+@property (nonatomic, readonly) NSUInteger size;
+@property (nonatomic, readonly) NSUInteger allocatedSize;
+@property (nonatomic, readonly) MTLResourceID gpuResourceID API_AVAILABLE(macos(13.0));
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                                 size:(NSUInteger)size
+                                error:(NSError * _Nullable * _Nullable)error;
+
+- (uint64_t)gmBaseGpuVA;
+- (BOOL)gmBuilt;
+- (BOOL)gmRefittable;
+- (BOOL)gmCompacted;
+- (gm::native::NativeRtAsLevel)gmLevel;
+- (uint32_t)gmLeafNodeCount;
+- (uint64_t)gmResultBytes;
+- (uint64_t)gmCompactedSize;
+- (uint32_t)gmCopyDispatchSizeX;
+- (uint32_t)gmUpdateDispatchSizeX;
+- (void)gmSetBuilt:(BOOL)built
+        refittable:(BOOL)refittable
+         compacted:(BOOL)compacted
+             level:(gm::native::NativeRtAsLevel)level
+     leafNodeCount:(uint32_t)leafNodeCount
+       resultBytes:(uint64_t)resultBytes
+     compactedSize:(uint64_t)compactedSize
+       copyGroupsX:(uint32_t)copyGroupsX
+     updateThreads:(uint32_t)updateThreads;
+
+@end
+
+__attribute__((visibility("hidden")))
+@interface GarnetNativeAccelerationStructureCommandEncoder : NSObject
+
+@property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
+@property (nonatomic, copy, nullable) NSString *label;
+
+- (nullable instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
+                                        device:(GarnetDevice *)device;
+
+- (void)buildAccelerationStructure:(id)accelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                     scratchBuffer:(id)scratchBuffer
+               scratchBufferOffset:(NSUInteger)scratchBufferOffset;
+
+- (void)refitAccelerationStructure:(id)sourceAccelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                       destination:(nullable id)destinationAccelerationStructure
+                     scratchBuffer:(id)scratchBuffer
+               scratchBufferOffset:(NSUInteger)scratchBufferOffset;
+
+- (void)refitAccelerationStructure:(id)sourceAccelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                       destination:(nullable id)destinationAccelerationStructure
+                     scratchBuffer:(id)scratchBuffer
+               scratchBufferOffset:(NSUInteger)scratchBufferOffset
+                           options:(NSUInteger)options;
+
+- (void)copyAccelerationStructure:(id)sourceAccelerationStructure
+          toAccelerationStructure:(id)destinationAccelerationStructure;
+
+- (void)writeCompactedAccelerationStructureSize:(id)accelerationStructure
+                                       toBuffer:(id)buffer
+                                         offset:(NSUInteger)offset;
+
+- (void)writeCompactedAccelerationStructureSize:(id)accelerationStructure
+                                       toBuffer:(id)buffer
+                                         offset:(NSUInteger)offset
+                                   sizeDataType:(MTLDataType)sizeDataType;
+
+- (void)copyAndCompactAccelerationStructure:(id)sourceAccelerationStructure
+                    toAccelerationStructure:(id)destinationAccelerationStructure;
+
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage;
+- (void)useResources:(const id _Nonnull __unsafe_unretained * _Nonnull)resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage;
+- (void)useHeap:(id)heap;
+- (void)useHeaps:(const id _Nonnull __unsafe_unretained * _Nonnull)heaps
+           count:(NSUInteger)count;
+- (void)updateFence:(id)fence;
+- (void)waitForFence:(id)fence;
+- (void)sampleCountersInBuffer:(id)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier;
+- (void)endEncoding;
+
+@end
+
+NS_ASSUME_NONNULL_END
+
+#endif /* GARNET_METAL_NATIVE_GM_NATIVE_OBJC_RT_H */

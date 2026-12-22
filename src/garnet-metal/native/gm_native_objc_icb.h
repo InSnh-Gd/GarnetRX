@@ -1,0 +1,60 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_objc_icb.h - Pure-native Metal 3 Indirect Command Buffer and
+ * Argument Encoder ObjC objects (hidden visibility).
+ */
+#ifndef GARNET_METAL_NATIVE_GM_NATIVE_OBJC_ICB_H
+#define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_ICB_H
+
+#import "gm_native_objc_objects.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+__attribute__((visibility("hidden")))
+@interface GarnetNativeIndirectCommandBuffer : NSObject
+
+@property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
+@property (nonatomic, readonly) NSUInteger size;
+@property (nonatomic, readonly) MTLStorageMode storageMode;
+@property (nonatomic, copy, nullable) NSString *label;
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id _Nullable)descriptor
+                      maxCommandCount:(NSUInteger)maxCount
+                              options:(NSUInteger)options
+                                error:(NSError * _Nullable * _Nullable)error;
+
+- (uint64_t)gmGpuAddress;
+- (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore;
+- (uint32_t)gmCommandTypes;
+- (uint32_t)gmMaxCommandCount;
+- (uint32_t)gmMaxKernelBufferBindCount;
+- (uint32_t)gmSlotStrideBytes;
+- (BOOL)gmInheritPipelineState;
+- (BOOL)gmInheritBuffers;
+- (uint64_t)rdna4ICBCPUReadbackCount;
+- (nullable void *)gmCpuSlotAtIndex:(NSUInteger)index;
+- (void)gmRecordDeferredError:(NSError *)error;
+- (nullable NSError *)gmDeferredError;
+
+@end
+
+__attribute__((visibility("hidden")))
+@interface GarnetNativeIndirectComputeCommand : NSObject
+- (instancetype)initWithCommandBuffer:(GarnetNativeIndirectCommandBuffer *)icb
+                                index:(NSUInteger)index;
+@end
+
+__attribute__((visibility("hidden")))
+@interface GarnetNativeArgumentEncoder : NSObject
+- (nullable instancetype)initWithFunction:(GarnetNativeFunction *)function
+                              bufferIndex:(NSUInteger)bufferIndex;
+- (void)setAccelerationStructure:(nullable id)as atIndex:(NSUInteger)index;
+@end
+
+NS_ASSUME_NONNULL_END
+
+#endif /* GARNET_METAL_NATIVE_GM_NATIVE_OBJC_ICB_H */

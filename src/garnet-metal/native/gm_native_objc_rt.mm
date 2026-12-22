@@ -1,0 +1,1405 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_objc_rt.mm - Pure-native Objective-C++
+ * MTLAccelerationStructure & MTLAccelerationStructureCommandEncoder backed by
+ * ABI-v2 bvh8_gfx12.gmnirb1 Wave64 compute shaders on NativeComputeRunner.
+ * Zero Vulkan / zero SPIR-V.
+ */
+#import "gm_native_objc_rt.h"
+#import "gm_native_objc_shell.h"
+#import "gm_native_objc_sync.h"
+
+#import <objc/runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace {
+
+void add_rt_protocol(Class cls, const char *name) {
+    Protocol *p = objc_getProtocol(name);
+    if (p && !class_conformsToProtocol(cls, p)) {
+        class_addProtocol(cls, p);
+    }
+}
+
+std::string current_bundle_resources_dir(void) {
+    Dl_info info = {};
+    if (!dladdr(reinterpret_cast<const void *>(&current_bundle_resources_dir), &info) ||
+        !info.dli_fname) {
+        return {};
+    }
+    std::string path(info.dli_fname);
+    const size_t macosPos = path.rfind("/Contents/MacOS/");
+    if (macosPos == std::string::npos) {
+        return {};
+    }
+    return path.substr(0u, macosPos) + "/Contents/Resources";
+}
+
+bool build_bvh8_request_from_descriptor(MTLAccelerationStructureDescriptor *descriptor,
+                                        gm::native::NativeRtBvh8BuildRequest &req,
+                                        std::string &out_error) {
+    req = {};
+    req.mode = gm::native::NativeRtBuildMode::Build;
+    req.require_va_validation = false;
+
+    const NSUInteger usage = static_cast<NSUInteger>(descriptor.usage);
+    if (usage & MTLAccelerationStructureUsageRefit) {
+        req.usage_flags |= gm::native::NATIVE_RT_USAGE_ALLOW_REFIT;
+    }
+    if (usage & MTLAccelerationStructureUsagePreferFastBuild) {
+        req.usage_flags |= gm::native::NATIVE_RT_USAGE_PREFER_FAST_BUILD;
+    }
+    if (usage & (1u << 2)) req.usage_flags |= gm::native::NATIVE_RT_USAGE_EXTENDED_LIMITS;
+    if (usage & (1u << 4)) req.usage_flags |= gm::native::NATIVE_RT_USAGE_PREFER_FAST_TRACE;
+    if (usage & (1u << 5)) req.usage_flags |= gm::native::NATIVE_RT_USAGE_MINIMIZE_MEMORY;
+
+    if ([descriptor isKindOfClass:[MTLPrimitiveAccelerationStructureDescriptor class]]) {
+        auto *pd = static_cast<MTLPrimitiveAccelerationStructureDescriptor *>(descriptor);
+        if (!gm::native::rt::validate_motion_keyframes(static_cast<uint64_t>(pd.motionKeyframeCount))) {
+            out_error = "primitive motion blur is unsupported";
+            return false;
+        }
+        if (pd.geometryDescriptors.count == 0) {
+            out_error = "primitive acceleration structure requires >= 1 geometry";
+            return false;
+        }
+        req.level = gm::native::NativeRtAsLevel::Blas;
+        for (MTLAccelerationStructureGeometryDescriptor *g in pd.geometryDescriptors) {
+            if (!g) {
+                out_error = "nil geometry descriptor";
+                return false;
+            }
+            gm::native::NativeRtGeometryDesc gd;
+            gd.opaque = g.opaque ? true : false;
+            if ([g isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
+                auto *tg = static_cast<MTLAccelerationStructureTriangleGeometryDescriptor *>(g);
+                if (tg.triangleCount == 0 || tg.triangleCount > UINT32_MAX) {
+                    out_error = "invalid triangleCount";
+                    return false;
+                }
+                const NSUInteger stride = tg.vertexStride ? tg.vertexStride : 12u;
+                gd.kind = gm::native::NativeRtGeometryKind::Triangles;
+                gd.primitive_count = static_cast<uint32_t>(tg.triangleCount);
+                gd.vertex_stride = static_cast<uint32_t>(stride);
+                if (tg.indexBuffer) {
+                    if (tg.indexType == MTLIndexTypeUInt16) gd.index_bytes = 2u;
+                    else if (tg.indexType == MTLIndexTypeUInt32) gd.index_bytes = 4u;
+                    else {
+                        out_error = "unsupported triangle indexType";
+                        return false;
+                    }
+                }
+            } else if ([g isKindOfClass:[MTLAccelerationStructureBoundingBoxGeometryDescriptor class]]) {
+                auto *bg = static_cast<MTLAccelerationStructureBoundingBoxGeometryDescriptor *>(g);
+                if (bg.boundingBoxCount == 0 || bg.boundingBoxCount > UINT32_MAX) {
+                    out_error = "invalid boundingBoxCount";
+                    return false;
+                }
+                const NSUInteger stride = bg.boundingBoxStride ? bg.boundingBoxStride : 24u;
+                gd.kind = gm::native::NativeRtGeometryKind::Aabbs;
+                gd.primitive_count = static_cast<uint32_t>(bg.boundingBoxCount);
+                gd.vertex_stride = static_cast<uint32_t>(stride);
+            } else {
+                out_error = "unsupported geometry descriptor class";
+                return false;
+            }
+            if (!req.geometries.empty() && req.geometries[0].kind != gd.kind) {
+                out_error = "mixed Triangle and AABB geometries in a single BLAS are unsupported";
+                return false;
+            }
+            req.geometries.push_back(gd);
+        }
+        return true;
+    }
+
+    if ([descriptor isKindOfClass:[MTLInstanceAccelerationStructureDescriptor class]]) {
+        auto *id_desc = static_cast<MTLInstanceAccelerationStructureDescriptor *>(descriptor);
+        if (id_desc.instanceCount == 0 || id_desc.instanceCount > UINT32_MAX) {
+            out_error = "invalid instanceCount";
+            return false;
+        }
+        req.level = gm::native::NativeRtAsLevel::Tlas;
+        req.instances.instance_count = static_cast<uint32_t>(id_desc.instanceCount);
+        if (id_desc.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeDefault) {
+            req.instances.format = gm::native::NativeRtInstanceDescFormat::Default;
+            req.instances.stride_bytes =
+                id_desc.instanceDescriptorStride ? static_cast<uint32_t>(id_desc.instanceDescriptorStride) : 64u;
+        } else if (id_desc.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeUserID) {
+            req.instances.format = gm::native::NativeRtInstanceDescFormat::UserId;
+            req.instances.stride_bytes =
+                id_desc.instanceDescriptorStride ? static_cast<uint32_t>(id_desc.instanceDescriptorStride) : 68u;
+        } else {
+            out_error = "unsupported instanceDescriptorType";
+            return false;
+        }
+        req.instances.matrix_layout = gm::native::NativeRtMatrixLayout::ColumnMajor;
+        return true;
+    }
+
+    out_error = "unsupported MTLAccelerationStructureDescriptor class";
+    return false;
+}
+
+bool fill_geom_data(MTLAccelerationStructureGeometryDescriptor *g,
+                    uint32_t geomIdx,
+                    uint32_t firstId,
+                    uint32_t &outPrimCount,
+                    gm::native::rt::Bvh8GeomData &outGd,
+                    std::string &out_error) {
+    outGd = {};
+    outPrimCount = 0u;
+    outGd.geometry_id = geomIdx | (g.opaque ? gm::native::rt::kVkGeomOpaqueFlag : 0u);
+    outGd.first_id = firstId;
+
+    if ([g isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
+        auto *tg = static_cast<MTLAccelerationStructureTriangleGeometryDescriptor *>(g);
+        if (![tg.vertexBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
+            out_error = "triangle geometry missing GarnetNativeBuffer vertexBuffer";
+            return false;
+        }
+        auto *vb = static_cast<GarnetNativeBuffer *>(tg.vertexBuffer);
+        if (tg.vertexBufferOffset >= vb.length) {
+            out_error = "triangle vertexBufferOffset exceeds buffer length";
+            return false;
+        }
+        outGd.data = [vb gmBaseGpuVA] + static_cast<uint64_t>(tg.vertexBufferOffset);
+        outGd.geometry_type = gm::native::rt::kVkGeomTypeTriangles;
+        outGd.stride = tg.vertexStride ? static_cast<uint32_t>(tg.vertexStride) : 12u;
+        outGd.vertex_format = gm::native::rt::kVkFormatR32G32B32Float;
+        if (tg.indexBuffer) {
+            if (![tg.indexBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
+                out_error = "triangle geometry indexBuffer is not a GarnetNativeBuffer";
+                return false;
+            }
+            auto *ib = static_cast<GarnetNativeBuffer *>(tg.indexBuffer);
+            if (tg.indexBufferOffset >= ib.length) {
+                out_error = "triangle indexBufferOffset exceeds buffer length";
+                return false;
+            }
+            outGd.indices = [ib gmBaseGpuVA] + static_cast<uint64_t>(tg.indexBufferOffset);
+            outGd.index_format = (tg.indexType == MTLIndexTypeUInt16)
+                                     ? gm::native::rt::kVkIndexTypeUint16
+                                     : gm::native::rt::kVkIndexTypeUint32;
+        } else {
+            outGd.index_format = gm::native::rt::kVkIndexTypeNone;
+        }
+        if (tg.transformationMatrixBuffer) {
+            if (![tg.transformationMatrixBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
+                out_error = "triangle transformationMatrixBuffer is not a GarnetNativeBuffer";
+                return false;
+            }
+            auto *tb = static_cast<GarnetNativeBuffer *>(tg.transformationMatrixBuffer);
+            if (tg.transformationMatrixBufferOffset > tb.length ||
+                tb.length - tg.transformationMatrixBufferOffset < 48u) {
+                out_error = "triangle transformationMatrixBufferOffset out of bounds";
+                return false;
+            }
+            outGd.transform = [tb gmBaseGpuVA] + static_cast<uint64_t>(tg.transformationMatrixBufferOffset);
+        }
+        outPrimCount = static_cast<uint32_t>(tg.triangleCount);
+        return true;
+    }
+
+    if ([g isKindOfClass:[MTLAccelerationStructureBoundingBoxGeometryDescriptor class]]) {
+        auto *bg = static_cast<MTLAccelerationStructureBoundingBoxGeometryDescriptor *>(g);
+        if (![bg.boundingBoxBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
+            out_error = "AABB geometry missing GarnetNativeBuffer boundingBoxBuffer";
+            return false;
+        }
+        auto *bb = static_cast<GarnetNativeBuffer *>(bg.boundingBoxBuffer);
+        if (bg.boundingBoxBufferOffset >= bb.length) {
+            out_error = "AABB boundingBoxBufferOffset exceeds buffer length";
+            return false;
+        }
+        outGd.data = [bb gmBaseGpuVA] + static_cast<uint64_t>(bg.boundingBoxBufferOffset);
+        outGd.geometry_type = gm::native::rt::kVkGeomTypeAabbs;
+        outGd.stride = bg.boundingBoxStride ? static_cast<uint32_t>(bg.boundingBoxStride) : 24u;
+        outGd.index_format = gm::native::rt::kVkIndexTypeNone;
+        outPrimCount = static_cast<uint32_t>(bg.boundingBoxCount);
+        return true;
+    }
+
+    out_error = "unsupported geometry descriptor";
+    return false;
+}
+
+bool run_rt_step(gm::native::NativeComputeRunner &runner,
+                 const gm::native::NativeCompiledKernel &kernel,
+                 uint64_t pushArgsVA,
+                 uint32_t threadsX,
+                 uint32_t groupsX,
+                 std::string &out_error,
+                 bool ordered = false) {
+    gm::native::NativeDispatchSpec ds{};
+    ds.kernel = &kernel;
+    ds.threads[0] = threadsX;
+    ds.threads[1] = 1u;
+    ds.threads[2] = 1u;
+    ds.groups[0] = groupsX;
+    ds.groups[1] = 1u;
+    ds.groups[2] = 1u;
+    ds.ordered = ordered;
+    ds.tier2_heap_va = pushArgsVA;
+    const auto res = runner.run_dispatches({ds});
+    if (!res.ok) {
+        out_error = res.error.empty() ? "BVH8 GPU dispatch failed" : res.error;
+        return false;
+    }
+    return true;
+}
+
+/* Dispatch an exact unaligned 1D invocation count without rounding up past the end
+ * or exceeding GFX12's 1024-thread workgroup limit. */
+bool run_rt_unaligned(gm::native::NativeComputeRunner &runner,
+                      const gm::native::NativeCompiledKernel &kernel,
+                      uint64_t pushArgsVA,
+                      uint32_t exactThreads,
+                      std::string &out_error) {
+    if (exactThreads == 0u) {
+        return true;
+    }
+    if (exactThreads <= 64u) {
+        return run_rt_step(runner, kernel, pushArgsVA, exactThreads, 1u, out_error);
+    }
+    gm::native::NativeDispatchSpec ds{};
+    ds.kernel = &kernel;
+    ds.threads[0] = 64u;
+    ds.threads[1] = 1u;
+    ds.threads[2] = 1u;
+    ds.groups[0] = (exactThreads + 63u) / 64u;
+    ds.groups[1] = 1u;
+    ds.groups[2] = 1u;
+    ds.use_dispatch_threads = true;
+    ds.dispatch_threads[0] = exactThreads;
+    ds.dispatch_threads[1] = 1u;
+    ds.dispatch_threads[2] = 1u;
+    ds.tier2_heap_va = pushArgsVA;
+    const auto res = runner.run_dispatches({ds});
+    if (!res.ok) {
+        out_error = res.error.empty() ? "BVH8 unaligned GPU dispatch failed" : res.error;
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeRtBundleRuntime
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeRtBundleRuntime {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    std::mutex _mu;
+    gm::native::Gmnirb1Bundle _bundle;
+    bool _loaded;
+    std::string _loadError;
+    std::array<gm::native::NativeCompiledKernel, static_cast<size_t>(gm::native::NativeRtBvh8Pass::Count)> _kernels;
+    std::array<bool, static_cast<size_t>(gm::native::NativeRtBvh8Pass::Count)> _kernelReady;
+}
+
++ (NSString *)resolvedBundlePath {
+    const std::string path = gm::native::rt::resolve_bvh8_bundle_path(
+        std::getenv("GARNET_BVH8_BUNDLE_PATH"), current_bundle_resources_dir());
+    return path.empty() ? @"" : [NSString stringWithUTF8String:path.c_str()];
+}
+
++ (nullable GarnetNativeRtBundleRuntime *)sharedRuntimeForCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                                                         error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    if (!core) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(2, @"device core unavailable for RT");
+        }
+        return nil;
+    }
+    static std::mutex sInitMu;
+    static GarnetNativeRtBundleRuntime *sRuntime = nil;
+    static gm::native::mtl::GarnetDeviceCore *sCorePtr = nullptr;
+
+    std::lock_guard<std::mutex> lock(sInitMu);
+    if (sRuntime && sCorePtr == core.get() && sRuntime->_loaded) {
+        return sRuntime;
+    }
+    GarnetNativeRtBundleRuntime *rt = [[GarnetNativeRtBundleRuntime alloc] initWithCore:core];
+    if (!rt->_loaded) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                1, [NSString stringWithFormat:@"bvh8_gfx12.gmnirb1 unavailable: %s",
+                                              rt->_loadError.c_str()]);
+        }
+        return nil;
+    }
+    sRuntime = rt;
+    sCorePtr = core.get();
+    return sRuntime;
+}
+
++ (BOOL)hasValidBundleForCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core {
+    return [self sharedRuntimeForCore:std::move(core) error:nil] != nil;
+}
+
+- (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _core = std::move(core);
+    _loaded = false;
+    _kernelReady.fill(false);
+
+    const std::string path = gm::native::rt::resolve_bvh8_bundle_path(
+        std::getenv("GARNET_BVH8_BUNDLE_PATH"), current_bundle_resources_dir());
+    if (path.empty()) {
+        _loadError = "bundle path empty";
+        return self;
+    }
+    const gm::native::Gmnirb1Status loadSt = _bundle.load_from_file(path, 0ull);
+    if (loadSt != gm::native::Gmnirb1Status::Ok) {
+        _loadError = std::string("failed to load GMNIRB1 bundle (") +
+                     gm::native::gmnirb1_status_name(loadSt) + "): " + path;
+        return self;
+    }
+    /* Verify all required BVH8 passes exist before advertising rt_ready. */
+    static constexpr gm::native::NativeRtBvh8Pass kRequired[] = {
+        gm::native::NativeRtBvh8Pass::Leaf,
+        gm::native::NativeRtBvh8Pass::MortonSort32,
+        gm::native::NativeRtBvh8Pass::MortonSort64,
+        gm::native::NativeRtBvh8Pass::LbvhMain,
+        gm::native::NativeRtBvh8Pass::LbvhGenerateIr,
+        gm::native::NativeRtBvh8Pass::Hploc,
+        gm::native::NativeRtBvh8Pass::Encode,
+        gm::native::NativeRtBvh8Pass::EncodeGeneric,
+        gm::native::NativeRtBvh8Pass::EncodeOffsets,
+        gm::native::NativeRtBvh8Pass::EncodePair,
+        gm::native::NativeRtBvh8Pass::EncodeCompact,
+        gm::native::NativeRtBvh8Pass::EncodeCompactRetry,
+        gm::native::NativeRtBvh8Pass::HeaderInit,
+        gm::native::NativeRtBvh8Pass::Update,
+        gm::native::NativeRtBvh8Pass::Copy,
+    };
+    for (auto pass : kRequired) {
+        const gm::native::Gmnirb1EntryView *ev = nullptr;
+        if (gm::native::native_rt_bvh8_select_bundle_entry(_bundle, pass, &ev) !=
+            gm::native::NativeRtBvh8Status::Ok) {
+            _loadError = std::string("missing BVH8 bundle pass: ") +
+                         gm::native::native_rt_bvh8_pass_entry_name(pass);
+            return self;
+        }
+    }
+    _loaded = true;
+    return self;
+}
+
+- (BOOL)ensureKernelForPass:(gm::native::NativeRtBvh8Pass)pass
+                  outKernel:(gm::native::NativeCompiledKernel &)outKernel
+                      error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    const size_t idx = static_cast<size_t>(pass);
+    if (idx >= _kernels.size()) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(5, @"invalid BVH8 pass index");
+        }
+        return NO;
+    }
+    std::lock_guard<std::mutex> lock(_mu);
+    if (_kernelReady[idx]) {
+        outKernel = _kernels[idx];
+        return YES;
+    }
+    if (!_loaded) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                1, [NSString stringWithUTF8String:_loadError.c_str()]);
+        }
+        return NO;
+    }
+    const gm::native::Gmnirb1EntryView *entry = nullptr;
+    const auto st = gm::native::native_rt_bvh8_select_bundle_entry(_bundle, pass, &entry);
+    if (st != gm::native::NativeRtBvh8Status::Ok || !entry) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                1, [NSString stringWithFormat:@"missing BVH8 pass %s",
+                                              gm::native::native_rt_bvh8_pass_entry_name(pass)]);
+        }
+        return NO;
+    }
+
+    std::string cerr;
+    {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (!_core->runner || !_core->runner->is_initialized()) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(2, @"compute runner not initialized");
+            }
+            return NO;
+        }
+        if (!_core->runner->compile_bvh8_nir(
+                entry->nir_data, entry->nir_size, entry->name, entry->flags,
+                _kernels[idx], cerr)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    3, [NSString stringWithFormat:@"BVH8 pass %s compile failed: %s",
+                                                  entry->name.c_str(), cerr.c_str()]);
+            }
+            return NO;
+        }
+    }
+    _kernelReady[idx] = true;
+    outKernel = _kernels[idx];
+    return YES;
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeAccelerationStructure
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeAccelerationStructure {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    gm::native::NativeBuffer _bo;
+    NSUInteger _size;
+    BOOL _built;
+    BOOL _refittable;
+    BOOL _compacted;
+    gm::native::NativeRtAsLevel _level;
+    uint32_t _leafNodeCount;
+    uint64_t _resultBytes;
+    uint64_t _compactedSize;
+    uint32_t _copyGroupsX;
+    uint32_t _updateThreads;
+}
+
++ (void)initialize {
+    if (self == [GarnetNativeAccelerationStructure class]) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            add_rt_protocol(self, "MTLAccelerationStructure");
+        });
+    }
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                                 size:(NSUInteger)size
+                                error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (!core || !device || size == 0) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"newAccelerationStructureWithSize: requires non-zero size and live device");
+        }
+        return nil;
+    }
+    const uint64_t allocBytes =
+        (static_cast<uint64_t>(size) + gm::native::kNativeRtAsAlignBytes - 1ull) &
+        ~(static_cast<uint64_t>(gm::native::kNativeRtAsAlignBytes) - 1ull);
+    std::string aerr;
+    {
+        std::lock_guard<std::mutex> runLock(core->runnerMutex);
+        if (!core->runner || !core->runner->is_initialized()) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(2, @"compute runner not initialized");
+            }
+            return nil;
+        }
+        if (!core->runner->alloc_private_buffer_aligned(
+                allocBytes, gm::native::kNativeRtAsAlignBytes, _bo, aerr)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    2, [NSString stringWithFormat:@"AS VRAM alloc failed: %s", aerr.c_str()]);
+            }
+            return nil;
+        }
+    }
+    _core = std::move(core);
+    _device = device;
+    _size = size;
+    _built = NO;
+    _refittable = NO;
+    _compacted = NO;
+    _level = gm::native::NativeRtAsLevel::Blas;
+    _leafNodeCount = 0u;
+    _resultBytes = 0ull;
+    _compactedSize = 0ull;
+    _copyGroupsX = 0u;
+    _updateThreads = 0u;
+    return self;
+}
+
+- (void)dealloc {
+    if (_core && _bo.bo_opaque) {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner) {
+            _core->runner->free_buffer(_bo);
+        }
+    }
+}
+
+- (NSUInteger)size { return _size; }
+- (NSUInteger)allocatedSize { return static_cast<NSUInteger>(_bo.size); }
+
+- (MTLResourceID)gpuResourceID API_AVAILABLE(macos(13.0)) {
+    MTLResourceID rid = {};
+    rid._impl = _bo.gpu_va;
+    return rid;
+}
+
+- (uint64_t)gmBaseGpuVA { return _bo.gpu_va; }
+- (BOOL)gmBuilt { return _built; }
+- (BOOL)gmRefittable { return _refittable; }
+- (BOOL)gmCompacted { return _compacted; }
+- (gm::native::NativeRtAsLevel)gmLevel { return _level; }
+- (uint32_t)gmLeafNodeCount { return _leafNodeCount; }
+- (uint64_t)gmResultBytes { return _resultBytes; }
+- (uint64_t)gmCompactedSize { return _compactedSize; }
+- (uint32_t)gmCopyDispatchSizeX { return _copyGroupsX; }
+- (uint32_t)gmUpdateDispatchSizeX { return _updateThreads; }
+
+- (void)gmSetBuilt:(BOOL)built
+        refittable:(BOOL)refittable
+         compacted:(BOOL)compacted
+             level:(gm::native::NativeRtAsLevel)level
+     leafNodeCount:(uint32_t)leafNodeCount
+       resultBytes:(uint64_t)resultBytes
+     compactedSize:(uint64_t)compactedSize
+       copyGroupsX:(uint32_t)copyGroupsX
+     updateThreads:(uint32_t)updateThreads {
+    _built = built;
+    _refittable = refittable;
+    _compacted = compacted;
+    _level = level;
+    _leafNodeCount = leafNodeCount;
+    _resultBytes = resultBytes;
+    _compactedSize = compactedSize;
+    _copyGroupsX = copyGroupsX;
+    _updateThreads = updateThreads;
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeAccelerationStructureCommandEncoder
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeAccelerationStructureCommandEncoder {
+    GarnetNativeCommandBuffer *_cmdBuf;
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    BOOL _ended;
+}
+
++ (void)initialize {
+    if (self == [GarnetNativeAccelerationStructureCommandEncoder class]) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            add_rt_protocol(self, "MTLAccelerationStructureCommandEncoder");
+        });
+    }
+}
+
+- (nullable instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
+                                        device:(GarnetDevice *)device {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _cmdBuf = cmdBuf;
+    _core = [cmdBuf gmCore];
+    _device = device;
+    _ended = NO;
+    return self;
+}
+
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage {
+    (void)usage;
+    if (resource) [_cmdBuf gmRetainInFlight:resource];
+}
+
+- (void)useResources:(const id _Nonnull __unsafe_unretained * _Nonnull)resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage {
+    (void)usage;
+    if (!resources) return;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (resources[i]) [_cmdBuf gmRetainInFlight:resources[i]];
+    }
+}
+
+- (void)useHeap:(id)heap {
+    if (heap) [_cmdBuf gmRetainInFlight:heap];
+}
+
+- (void)useHeaps:(const id _Nonnull __unsafe_unretained * _Nonnull)heaps
+           count:(NSUInteger)count {
+    if (!heaps) return;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (heaps[i]) [_cmdBuf gmRetainInFlight:heaps[i]];
+    }
+}
+
+- (void)updateFence:(id)fence {
+    if (_ended) return;
+    if ([fence isKindOfClass:[GarnetNativeFence class]]) {
+        auto *f = static_cast<GarnetNativeFence *>(fence);
+        [_cmdBuf gmAppendSignalFence:f generation:[f gmReserveNextGeneration]];
+    }
+}
+
+- (void)waitForFence:(id)fence {
+    if (_ended) return;
+    if ([fence isKindOfClass:[GarnetNativeFence class]]) {
+        auto *f = static_cast<GarnetNativeFence *>(fence);
+        [_cmdBuf gmAppendWaitFence:f generation:[f gmPendingGeneration]];
+    }
+}
+
+- (void)sampleCountersInBuffer:(id)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier {
+    (void)sampleBuffer;
+    (void)sampleIndex;
+    (void)barrier;
+    if (_ended) return;
+    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+        1, @"UNSUPPORTED: sampleCountersInBuffer on acceleration structure encoder")];
+}
+
+- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    [_cmdBuf gmEndActiveEncoder:self];
+}
+
+- (void)buildAccelerationStructure:(id)accelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                     scratchBuffer:(id)scratchBuffer
+               scratchBufferOffset:(NSUInteger)scratchBufferOffset {
+    if (_ended) return;
+    if (![accelerationStructure isKindOfClass:[GarnetNativeAccelerationStructure class]] ||
+        ![scratchBuffer isKindOfClass:[GarnetNativeBuffer class]] || !descriptor) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"buildAccelerationStructure: invalid operands")];
+        return;
+    }
+    auto *dstAS = static_cast<GarnetNativeAccelerationStructure *>(accelerationStructure);
+    auto *scratch = static_cast<GarnetNativeBuffer *>(scratchBuffer);
+    [_cmdBuf gmRetainInFlight:dstAS];
+    [_cmdBuf gmRetainInFlight:scratch];
+
+    gm::native::NativeRtBvh8BuildRequest req;
+    std::string verr;
+    if (!build_bvh8_request_from_descriptor(descriptor, req, verr)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:verr.c_str()])];
+        return;
+    }
+    gm::native::NativeRtBvh8MemoryPlan plan;
+    const auto pst = gm::native::native_rt_bvh8_plan_memory(req, plan);
+    if (pst != gm::native::NativeRtBvh8Status::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithFormat:@"BVH8 memory plan failed: %s",
+                                          gm::native::native_rt_bvh8_status_name(pst)])];
+        return;
+    }
+    uint64_t alignedScratchOff = 0ull;
+    if (!gm::native::rt::validate_as_build(
+            static_cast<uint64_t>(dstAS.size), plan.result_bytes,
+            static_cast<uint64_t>(scratch.length), static_cast<uint64_t>(scratchBufferOffset),
+            plan.build_scratch_bytes, alignedScratchOff, verr)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:verr.c_str()])];
+        return;
+    }
+
+    /* Retain all descriptor input resources early to survive ARC release before commit. */
+    std::vector<gm::native::rt::Bvh8GeomData> geomDatas;
+    std::vector<uint32_t> geomPrimCounts;
+    std::vector<gm::native::rt::Bvh8VkInstance> packedInstances;
+    uint32_t vkGeomType = gm::native::rt::kVkGeomTypeTriangles;
+    uint32_t vkAsType = gm::native::rt::kVkAsTypeBottomLevel;
+    uint32_t geomCount = 1u;
+
+    if (req.level == gm::native::NativeRtAsLevel::Blas) {
+        auto *pd = static_cast<MTLPrimitiveAccelerationStructureDescriptor *>(descriptor);
+        geomCount = static_cast<uint32_t>(pd.geometryDescriptors.count);
+        uint32_t firstId = 0u;
+        for (uint32_t gi = 0u; gi < geomCount; ++gi) {
+            MTLAccelerationStructureGeometryDescriptor *g = pd.geometryDescriptors[gi];
+            if ([g isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
+                auto *tg = static_cast<MTLAccelerationStructureTriangleGeometryDescriptor *>(g);
+                if (tg.vertexBuffer) [_cmdBuf gmRetainInFlight:tg.vertexBuffer];
+                if (tg.indexBuffer) [_cmdBuf gmRetainInFlight:tg.indexBuffer];
+                if (tg.transformationMatrixBuffer) [_cmdBuf gmRetainInFlight:tg.transformationMatrixBuffer];
+            } else if ([g isKindOfClass:[MTLAccelerationStructureBoundingBoxGeometryDescriptor class]]) {
+                auto *bg = static_cast<MTLAccelerationStructureBoundingBoxGeometryDescriptor *>(g);
+                if (bg.boundingBoxBuffer) [_cmdBuf gmRetainInFlight:bg.boundingBoxBuffer];
+                vkGeomType = gm::native::rt::kVkGeomTypeAabbs;
+            }
+            gm::native::rt::Bvh8GeomData gd;
+            uint32_t primCount = 0u;
+            if (!fill_geom_data(g, gi, firstId, primCount, gd, verr)) {
+                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, [NSString stringWithUTF8String:verr.c_str()])];
+                return;
+            }
+            geomDatas.push_back(gd);
+            geomPrimCounts.push_back(primCount);
+            firstId += primCount;
+        }
+    } else {
+        auto *id_desc = static_cast<MTLInstanceAccelerationStructureDescriptor *>(descriptor);
+        vkGeomType = gm::native::rt::kVkGeomTypeInstances;
+        vkAsType = gm::native::rt::kVkAsTypeTopLevel;
+        if (![id_desc.instanceDescriptorBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, @"TLAS instanceDescriptorBuffer must be a GarnetNativeBuffer")];
+            return;
+        }
+        auto *instBuf = static_cast<GarnetNativeBuffer *>(id_desc.instanceDescriptorBuffer);
+        [_cmdBuf gmRetainInFlight:instBuf];
+        if (!instBuf.contents) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                1, @"UNSUPPORTED: Private instanceDescriptorBuffer requires GPU transpose")];
+            return;
+        }
+        std::vector<uint64_t> blasVAs;
+        blasVAs.reserve(id_desc.instancedAccelerationStructures.count);
+        for (id childAS in id_desc.instancedAccelerationStructures) {
+            if (![childAS isKindOfClass:[GarnetNativeAccelerationStructure class]]) {
+                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"TLAS child is not a GarnetNativeAccelerationStructure")];
+                return;
+            }
+            auto *cas = static_cast<GarnetNativeAccelerationStructure *>(childAS);
+            [_cmdBuf gmRetainInFlight:cas];
+            blasVAs.push_back([cas gmBaseGpuVA]);
+        }
+        const bool hasUserId =
+            (id_desc.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeUserID);
+        const auto *srcPtr =
+            static_cast<const uint8_t *>(instBuf.contents) + id_desc.instanceDescriptorBufferOffset;
+        const size_t remLen = (id_desc.instanceDescriptorBufferOffset <= instBuf.length)
+                                  ? static_cast<size_t>(instBuf.length - id_desc.instanceDescriptorBufferOffset)
+                                  : 0u;
+        if (!gm::native::rt::pack_metal_instances_to_vk(
+                srcPtr, remLen,
+                static_cast<uint32_t>(id_desc.instanceCount),
+                req.instances.stride_bytes, hasUserId, blasVAs, packedInstances, verr)) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithUTF8String:verr.c_str()])];
+            return;
+        }
+    }
+
+    const bool isRefittable = (req.usage_flags & gm::native::NATIVE_RT_USAGE_ALLOW_REFIT) != 0u;
+    const bool isTlas = (req.level == gm::native::NativeRtAsLevel::Tlas);
+    const uint32_t leafCount = plan.total_leaf_count;
+    const uint64_t scratchBaseVA = [scratch gmBaseGpuVA] + alignedScratchOff;
+    const uint64_t dstVA = [dstAS gmBaseGpuVA];
+    auto core = _core;
+
+    [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+        NSError *rtErr = nil;
+        GarnetNativeRtBundleRuntime *rt =
+            [GarnetNativeRtBundleRuntime sharedRuntimeForCore:core error:&rtErr];
+        if (!rt) return rtErr;
+
+        gm::native::NativeCompiledKernel kLeaf{}, kMorton{}, kLbvh{}, kGenIr{}, kHploc{},
+            kEnc{}, kEncTri{}, kEncRetry{}, kHdr{};
+        gm::native::NativeRtBvh8Pass mortonPass = gm::native::NativeRtBvh8Pass::MortonSort32;
+        bool usesHploc = false;
+        gm::native::rt::select_bvh8_sort_and_builder(isTlas, mortonPass, usesHploc);
+        const bool isAabb = (!isTlas && vkGeomType == gm::native::rt::kVkGeomTypeAabbs);
+        const auto encodePass =
+            gm::native::rt::select_bvh8_encode_pass(isTlas, isAabb, isRefittable);
+        const bool usesBatchCompact =
+            gm::native::rt::bvh8_encode_uses_batch_compact(encodePass);
+        if (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::Leaf outKernel:kLeaf error:&rtErr] ||
+            ![rt ensureKernelForPass:mortonPass outKernel:kMorton error:&rtErr] ||
+            (usesHploc
+                 ? ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::Hploc outKernel:kHploc error:&rtErr]
+                 : (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::LbvhMain outKernel:kLbvh error:&rtErr] ||
+                    ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::LbvhGenerateIr outKernel:kGenIr error:&rtErr])) ||
+            ![rt ensureKernelForPass:encodePass outKernel:kEnc error:&rtErr] ||
+            (usesBatchCompact &&
+             (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::EncodeCompact outKernel:kEncTri error:&rtErr] ||
+              ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::EncodeCompactRetry outKernel:kEncRetry error:&rtErr])) ||
+            ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::HeaderInit outKernel:kHdr error:&rtErr]) {
+            return rtErr;
+        }
+
+        const uint64_t hdrBytes = gm::native::rt::compute_ir_header_buffer_bytes(leafCount);
+        if (hdrBytes == 0ull) {
+            return gm::native::mtl::make_native_objc_error(
+                5, @"BVH8 IR header buffer size overflow");
+        }
+        const uint64_t instBytes =
+            isTlas ? std::max<uint64_t>(256ull, static_cast<uint64_t>(packedInstances.size()) * 64ull) : 256ull;
+        const uint64_t countsBytes = 4096ull;
+        const uint64_t pcBytes = 4096ull;
+        const uint64_t hdrBounceBytes = 256ull;
+        const uint64_t hplocRangesBytes =
+            usesHploc ? gm::native::rt::compute_hploc_ranges_bytes(plan.ir_internal_node_count) : 0ull;
+
+        gm::native::NativeBuffer bHdr{}, bInst{}, bCounts{}, bPc{}, bBounce{}, bHplocRanges{};
+        std::string aerr;
+        std::lock_guard<std::mutex> runLock(core->runnerMutex);
+        auto &runner = *core->runner;
+        auto cleanup = [&]() {
+            runner.free_buffer(bHdr);
+            runner.free_buffer(bInst);
+            runner.free_buffer(bCounts);
+            runner.free_buffer(bPc);
+            runner.free_buffer(bBounce);
+            runner.free_buffer(bHplocRanges);
+        };
+        if (!runner.alloc_buffer(hdrBytes, true, bHdr, aerr) ||
+            !runner.alloc_buffer(instBytes, true, bInst, aerr) ||
+            !runner.alloc_buffer(countsBytes, true, bCounts, aerr) ||
+            !runner.alloc_buffer(pcBytes, true, bPc, aerr) ||
+            !runner.alloc_buffer(hdrBounceBytes, true, bBounce, aerr) ||
+            (usesHploc && !runner.alloc_buffer(hplocRangesBytes, true, bHplocRanges, aerr))) {
+            cleanup();
+            return gm::native::mtl::make_native_objc_error(
+                2, [NSString stringWithFormat:@"RT scratch/staging alloc failed: %s", aerr.c_str()]);
+        }
+
+        std::memset(bHdr.cpu, 0, static_cast<size_t>(hdrBytes));
+        std::memset(bCounts.cpu, 0, static_cast<size_t>(countsBytes));
+        std::memset(bPc.cpu, 0, static_cast<size_t>(pcBytes));
+        std::memset(bBounce.cpu, 0, static_cast<size_t>(hdrBounceBytes));
+        if (usesHploc) {
+            gm::native::rt::init_hploc_ranges(
+                static_cast<uint32_t *>(bHplocRanges.cpu),
+                static_cast<uint32_t>(hplocRangesBytes / sizeof(uint32_t)));
+        }
+
+        uint32_t dstLeafRel = 0u;
+        uint32_t dstInternalRel = 0u;
+        if (!gm::native::rt::compute_ir_node_offsets(
+                usesBatchCompact, plan.bvh_offset, plan.leaf_nodes_offset,
+                plan.internal_nodes_offset, dstLeafRel, dstInternalRel)) {
+            cleanup();
+            return gm::native::mtl::make_native_objc_error(
+                5, @"invalid BVH8 leaf/internal node layout offsets");
+        }
+
+        gm::native::rt::Bvh8VkIrHeader irHdr;
+        gm::native::rt::init_vk_ir_header(irHdr);
+        irHdr.dst_node_offset = dstInternalRel;
+        irHdr.dst_leaf_node_offset = dstLeafRel;
+        std::memcpy(bHdr.cpu, &irHdr, sizeof(irHdr));
+
+        if (isTlas) {
+            std::memcpy(bInst.cpu, packedInstances.data(),
+                        packedInstances.size() * sizeof(gm::native::rt::Bvh8VkInstance));
+        }
+
+        const uint64_t irVA = scratchBaseVA + plan.scratch_ir_offset;
+        const uint64_t ids0VA = scratchBaseVA + plan.scratch_sort_buf0_offset;
+        const uint64_t ids1VA = scratchBaseVA + plan.scratch_sort_buf1_offset;
+        const uint64_t nodeInfoVA = scratchBaseVA + plan.scratch_sort_internal_offset;
+        const uint32_t internalBase = static_cast<uint32_t>(plan.scratch_ir_internal_offset - plan.scratch_ir_offset);
+        const uint32_t bvhOffset = static_cast<uint32_t>(plan.bvh_offset);
+        const uint32_t leafOffsOff = static_cast<uint32_t>(plan.leaf_node_offsets_offset);
+        auto *pcBytesPtr = static_cast<uint8_t *>(bPc.cpu);
+
+        /* 1. Leaf pass (per geometry for BLAS; single pass for TLAS). */
+        std::string derr;
+        if (isTlas) {
+            gm::native::rt::Bvh8LeafArgs la{};
+            la.bvh = irVA;
+            la.header = bHdr.gpu_va;
+            la.ids = ids0VA;
+            la.geom_data.data = bInst.gpu_va;
+            la.geom_data.geometry_type = gm::native::rt::kVkGeomTypeInstances;
+            la.geom_data.stride = 64u;
+            la.geom_data.index_format = gm::native::rt::kVkIndexTypeNone;
+            std::memcpy(pcBytesPtr + 0u, &la, sizeof(la));
+            if (!run_rt_unaligned(runner, kLeaf, bPc.gpu_va + 0u, leafCount, derr)) {
+                cleanup();
+                return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+            }
+        } else {
+            for (size_t gi = 0u; gi < geomDatas.size(); ++gi) {
+                gm::native::rt::Bvh8LeafArgs la{};
+                la.bvh = irVA;
+                la.header = bHdr.gpu_va;
+                la.ids = ids0VA;
+                la.geom_data = geomDatas[gi];
+                std::memcpy(pcBytesPtr + 0u, &la, sizeof(la));
+                if (!run_rt_unaligned(runner, kLeaf, bPc.gpu_va + 0u, geomPrimCounts[gi], derr)) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+                }
+            }
+        }
+
+        /* 2. MortonSort32 (BLAS) / MortonSort64 (TLAS). */
+        const uint32_t sortGroups = std::max<uint32_t>(1u, plan.morton_sort_dispatch_groups);
+        gm::native::rt::Bvh8MortonSortArgs ma{};
+        ma.bvh = irVA;
+        ma.header = bHdr.gpu_va;
+        ma.ids_even = ids0VA;
+        ma.ids_odd = ids1VA;
+        ma.counts = bCounts.gpu_va;
+        ma.leaf_count = leafCount;
+        std::memcpy(pcBytesPtr + 256u, &ma, sizeof(ma));
+        if (!run_rt_step(runner, kMorton, bPc.gpu_va + 256u,
+                         gm::native::kNativeRtMortonWorkgroupSize, sortGroups, derr)) {
+            cleanup();
+            return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+        }
+
+        const uint64_t sortedIdsVA = (plan.morton_sort_passes & 1u) ? ids1VA : ids0VA;
+
+        /* 3. HPLOC (TLAS, 64-bit keys) or LBVH + IR box gen (BLAS, 32-bit keys). */
+        if (usesHploc) {
+            gm::native::rt::Bvh8HplocArgs ha{bHdr.gpu_va, irVA, sortedIdsVA,
+                                             bHplocRanges.gpu_va, internalBase, 0u};
+            std::memcpy(pcBytesPtr + 512u, &ha, sizeof(ha));
+            if (!run_rt_step(runner, kHploc, bPc.gpu_va + 512u,
+                             64u, std::max<uint32_t>(1u, (leafCount + 63u) / 64u), derr)) {
+                cleanup();
+                return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+            }
+        } else {
+            gm::native::rt::Bvh8LbvhMainArgs lma{irVA, sortedIdsVA, nodeInfoVA, bHdr.gpu_va, internalBase, 0u};
+            std::memcpy(pcBytesPtr + 512u, &lma, sizeof(lma));
+            if (!run_rt_step(runner, kLbvh, bPc.gpu_va + 512u,
+                             64u, std::max<uint32_t>(1u, (leafCount + 63u) / 64u), derr)) {
+                cleanup();
+                return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+            }
+            gm::native::rt::Bvh8LbvhGenIrArgs lga{irVA, nodeInfoVA, bHdr.gpu_va, internalBase, 0u};
+            std::memcpy(pcBytesPtr + 768u, &lga, sizeof(lga));
+            if (!run_rt_step(runner, kGenIr, bPc.gpu_va + 768u,
+                             64u, std::max<uint32_t>(1u, (leafCount + 63u) / 64u), derr)) {
+                cleanup();
+                return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+            }
+        }
+
+        /* 4. Encode GFX12 BVH8 box nodes + triangle compression tasks. */
+        gm::native::rt::Bvh8EncodeGfx12Args ea{irVA, dstVA, bHdr.gpu_va, bvhOffset, leafOffsOff, leafCount, vkGeomType};
+        std::memcpy(pcBytesPtr + 1024u, &ea, sizeof(ea));
+        if (!run_rt_step(runner, kEnc, bPc.gpu_va + 1024u,
+                         64u, gm::native::rt::compute_encode_dispatch_groups(plan.ir_internal_node_count), derr,
+                         /*ordered=*/true)) {
+            cleanup();
+            return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+        }
+
+        /* 5. Triangle batch compression + optional retry pass (static triangle BLAS only). */
+        if (usesBatchCompact) {
+            std::memcpy(&irHdr, bHdr.cpu, sizeof(irHdr));
+            const uint32_t triInvocs = irHdr.driver_internal[0];
+            if (triInvocs > 0u) {
+                gm::native::rt::Bvh8EncodeTrianglesGfx12Args eta{
+                    irVA, dstVA, bHdr.gpu_va, bvhOffset, leafOffsOff,
+                    leafCount * gm::native::kNativeRtBvh8TriEncodeTaskBytes, 0u};
+                std::memcpy(pcBytesPtr + 1280u, &eta, sizeof(eta));
+                if (!run_rt_unaligned(runner, kEncTri, bPc.gpu_va + 1280u, triInvocs, derr)) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+                }
+                std::memcpy(&irHdr, bHdr.cpu, sizeof(irHdr));
+                const uint32_t retryInvocs = irHdr.driver_internal[3];
+                if (retryInvocs > 0u) {
+                    if (!run_rt_unaligned(runner, kEncRetry, bPc.gpu_va + 1280u, retryInvocs, derr)) {
+                        cleanup();
+                        return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+                    }
+                }
+            }
+        }
+
+        /* 6. HeaderInit (exact 1-thread dispatch). */
+        const uint32_t buildFlags = isRefittable ? gm::native::rt::kVkBuildFlagAllowUpdate : 0u;
+        gm::native::rt::Bvh8HeaderInitData hi{
+            bHdr.gpu_va, dstVA, bvhOffset, dstInternalRel,
+            leafCount, vkAsType, vkGeomType, geomCount, leafOffsOff, buildFlags};
+        std::memcpy(pcBytesPtr + 1536u, &hi, sizeof(hi));
+        const uint64_t hdrArrVA = bPc.gpu_va + 1536u;
+        std::memcpy(pcBytesPtr + 1792u, &hdrArrVA, sizeof(hdrArrVA));
+        if (!run_rt_step(runner, kHdr, bPc.gpu_va + 1792u, 1u, 1u, derr)) {
+            cleanup();
+            return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+        }
+
+        /* 7. Read back GPU-written header metadata into bBounce via SDMA copy. */
+        const auto sres = runner.run_sdma_copies(
+            {{dstVA, bBounce.gpu_va, sizeof(gm::native::NativeRtBvh8AccelHeader)}});
+        if (!sres.ok) {
+            cleanup();
+            return gm::native::mtl::make_native_objc_error(
+                4, [NSString stringWithFormat:@"RT header readback failed: %s", sres.error.c_str()]);
+        }
+        gm::native::NativeRtBvh8AccelHeader asHdr = {};
+        std::memcpy(&asHdr, bBounce.cpu, sizeof(asHdr));
+        const uint64_t compSz = asHdr.compacted_size ? asHdr.compacted_size : plan.result_bytes;
+        [dstAS gmSetBuilt:YES
+               refittable:isRefittable ? YES : NO
+                compacted:NO
+                    level:req.level
+            leafNodeCount:leafCount
+              resultBytes:plan.result_bytes
+            compactedSize:std::min<uint64_t>(compSz, plan.result_bytes)
+              copyGroupsX:asHdr.copy_dispatch_size[0]
+            updateThreads:asHdr.update_dispatch_size[0]];
+        cleanup();
+        return nil;
+    }];
+}
+
+- (void)refitAccelerationStructure:(id)sourceAccelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                       destination:(nullable id)destinationAccelerationStructure
+                     scratchBuffer:(id)scratchBuffer
+               scratchBufferOffset:(NSUInteger)scratchBufferOffset {
+    [self refitAccelerationStructure:sourceAccelerationStructure
+                          descriptor:descriptor
+                         destination:destinationAccelerationStructure
+                       scratchBuffer:scratchBuffer
+                 scratchBufferOffset:scratchBufferOffset
+                             options:0];
+}
+
+- (void)refitAccelerationStructure:(id)sourceAccelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                       destination:(nullable id)destinationAccelerationStructure
+                     scratchBuffer:(id)scratchBuffer
+               scratchBufferOffset:(NSUInteger)scratchBufferOffset
+                           options:(NSUInteger)options {
+    (void)options;
+    if (_ended) return;
+    if (![sourceAccelerationStructure isKindOfClass:[GarnetNativeAccelerationStructure class]] ||
+        ![scratchBuffer isKindOfClass:[GarnetNativeBuffer class]] || !descriptor) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"refitAccelerationStructure: invalid operands")];
+        return;
+    }
+    auto *srcAS = static_cast<GarnetNativeAccelerationStructure *>(sourceAccelerationStructure);
+    auto *dstAS = destinationAccelerationStructure
+                      ? static_cast<GarnetNativeAccelerationStructure *>(destinationAccelerationStructure)
+                      : srcAS;
+    if (![dstAS isKindOfClass:[GarnetNativeAccelerationStructure class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"refitAccelerationStructure: invalid destination AS")];
+        return;
+    }
+    auto *scratch = static_cast<GarnetNativeBuffer *>(scratchBuffer);
+    [_cmdBuf gmRetainInFlight:srcAS];
+    [_cmdBuf gmRetainInFlight:dstAS];
+    [_cmdBuf gmRetainInFlight:scratch];
+
+    gm::native::NativeRtBvh8BuildRequest req;
+    std::string verr;
+    if (!build_bvh8_request_from_descriptor(descriptor, req, verr)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:verr.c_str()])];
+        return;
+    }
+    gm::native::NativeRtBvh8MemoryPlan plan;
+    if (gm::native::native_rt_bvh8_plan_memory(req, plan) != gm::native::NativeRtBvh8Status::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"refitAccelerationStructure: memory plan failed")];
+        return;
+    }
+    const bool isTlas = (req.level == gm::native::NativeRtAsLevel::Tlas);
+    const uint64_t requiredRefitScratch = gm::native::rt::effective_refit_scratch_bytes(
+        isTlas, plan.update_scratch_bytes, plan.build_scratch_bytes);
+    uint64_t alignedScratchOff = 0ull;
+    if (!gm::native::rt::validate_as_refit(
+            [srcAS gmBuilt], [srcAS gmRefittable], [srcAS gmCompacted], (srcAS == dstAS),
+            static_cast<uint64_t>(dstAS.size), plan.result_bytes,
+            static_cast<uint64_t>(scratch.length), static_cast<uint64_t>(scratchBufferOffset),
+            requiredRefitScratch, alignedScratchOff, verr)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:verr.c_str()])];
+        return;
+    }
+
+    gm::native::rt::Bvh8GeomData gd0 = {};
+    if (isTlas) {
+        /* update_gfx12.comp does not support VK_GEOMETRY_TYPE_INSTANCES_KHR; rebuild TLAS
+         * into dstAS using the exact EncodeOffsets path so 256B instance leaves stay valid. */
+        [self buildAccelerationStructure:dstAS
+                              descriptor:descriptor
+                           scratchBuffer:scratch
+                     scratchBufferOffset:scratchBufferOffset];
+        return;
+    }
+
+    auto *pd = static_cast<MTLPrimitiveAccelerationStructureDescriptor *>(descriptor);
+    if (pd.geometryDescriptors.count > 1) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            1, @"UNSUPPORTED: multi-geometry BLAS refit is unsupported with single-geometry update shader")];
+        return;
+    }
+    MTLAccelerationStructureGeometryDescriptor *g0 = pd.geometryDescriptors[0];
+    if ([g0 isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
+        auto *tg = static_cast<MTLAccelerationStructureTriangleGeometryDescriptor *>(g0);
+        if (tg.vertexBuffer) [_cmdBuf gmRetainInFlight:tg.vertexBuffer];
+        if (tg.indexBuffer) [_cmdBuf gmRetainInFlight:tg.indexBuffer];
+        if (tg.transformationMatrixBuffer) [_cmdBuf gmRetainInFlight:tg.transformationMatrixBuffer];
+    } else if ([g0 isKindOfClass:[MTLAccelerationStructureBoundingBoxGeometryDescriptor class]]) {
+        auto *bg = static_cast<MTLAccelerationStructureBoundingBoxGeometryDescriptor *>(g0);
+        if (bg.boundingBoxBuffer) [_cmdBuf gmRetainInFlight:bg.boundingBoxBuffer];
+    }
+    uint32_t pc = 0u;
+    if (!fill_geom_data(g0, 0u, 0u, pc, gd0, verr)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:verr.c_str()])];
+        return;
+    }
+
+    const uint64_t srcVA = [srcAS gmBaseGpuVA];
+    const uint64_t dstVA = [dstAS gmBaseGpuVA];
+    const uint64_t copyBytes = [srcAS gmResultBytes];
+    const bool needsCopy = gm::native::rt::refit_needs_src_to_dst_copy(false, (srcAS == dstAS));
+    const uint64_t scratchBaseVA = [scratch gmBaseGpuVA] + alignedScratchOff;
+    const uint32_t leafCount = [srcAS gmLeafNodeCount];
+    const uint32_t updateThreads = [srcAS gmUpdateDispatchSizeX];
+    auto core = _core;
+
+    [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+        NSError *rtErr = nil;
+        GarnetNativeRtBundleRuntime *rt =
+            [GarnetNativeRtBundleRuntime sharedRuntimeForCore:core error:&rtErr];
+        if (!rt) return rtErr;
+        gm::native::NativeCompiledKernel kUpdate{};
+        if (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::Update outKernel:kUpdate error:&rtErr]) {
+            return rtErr;
+        }
+        gm::native::NativeBuffer bPc{}, bReady{};
+        std::string aerr;
+        std::lock_guard<std::mutex> runLock(core->runnerMutex);
+        auto &runner = *core->runner;
+        if (needsCopy) {
+            /* bvh8_update is baked with UPDATE_IN_PLACE: copy full header+topology+leaves
+             * from srcAS to dstAS first, then run in-place update on dstAS. */
+            const auto sres = runner.run_sdma_copies({{srcVA, dstVA, copyBytes}});
+            if (!sres.ok) {
+                return gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"out-of-place refit seed copy failed: %s",
+                                                  sres.error.c_str()]);
+            }
+        }
+        if (!runner.alloc_buffer(256ull, true, bPc, aerr) ||
+            !runner.alloc_buffer(std::max<uint64_t>(256ull, static_cast<uint64_t>(leafCount) * 4ull), true, bReady, aerr)) {
+            runner.free_buffer(bPc);
+            runner.free_buffer(bReady);
+            return gm::native::mtl::make_native_objc_error(2, @(aerr.c_str()));
+        }
+        std::memset(bReady.cpu, 0, static_cast<size_t>(bReady.size));
+
+        gm::native::rt::Bvh8UpdateGfx12Args ua{};
+        ua.src = dstVA;
+        ua.dst = dstVA;
+        ua.geom_data = scratchBaseVA + plan.update_geom_data_offset;
+        ua.bounds = scratchBaseVA + plan.update_bounds_offset;
+        ua.internal_ready_count = bReady.gpu_va;
+        ua.leaf_node_count = leafCount;
+        ua.geom_data0 = gd0;
+        std::memcpy(bPc.cpu, &ua, sizeof(ua));
+
+        std::string derr;
+        /* update_gfx12.comp computes node_index = node_count - 1 - gid/8; exact unaligned dispatch avoids underflow. */
+        const uint32_t exactThreads = updateThreads ? updateThreads : 8u;
+        const bool ok = run_rt_unaligned(runner, kUpdate, bPc.gpu_va, exactThreads, derr);
+        runner.free_buffer(bPc);
+        runner.free_buffer(bReady);
+        if (!ok) {
+            return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+        }
+        if (dstAS != srcAS) {
+            [dstAS gmSetBuilt:YES
+                   refittable:[srcAS gmRefittable]
+                    compacted:NO
+                        level:[srcAS gmLevel]
+                leafNodeCount:[srcAS gmLeafNodeCount]
+                  resultBytes:[srcAS gmResultBytes]
+                compactedSize:[srcAS gmCompactedSize]
+                  copyGroupsX:[srcAS gmCopyDispatchSizeX]
+                updateThreads:[srcAS gmUpdateDispatchSizeX]];
+        }
+        return nil;
+    }];
+}
+
+- (void)copyAccelerationStructure:(id)sourceAccelerationStructure
+          toAccelerationStructure:(id)destinationAccelerationStructure {
+    [self gmCopyFrom:sourceAccelerationStructure to:destinationAccelerationStructure compact:NO];
+}
+
+- (void)copyAndCompactAccelerationStructure:(id)sourceAccelerationStructure
+                    toAccelerationStructure:(id)destinationAccelerationStructure {
+    [self gmCopyFrom:sourceAccelerationStructure to:destinationAccelerationStructure compact:YES];
+}
+
+- (void)gmCopyFrom:(id)srcObj to:(id)dstObj compact:(BOOL)compact {
+    if (_ended) return;
+    if (![srcObj isKindOfClass:[GarnetNativeAccelerationStructure class]] ||
+        ![dstObj isKindOfClass:[GarnetNativeAccelerationStructure class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"copyAccelerationStructure: invalid operands")];
+        return;
+    }
+    auto *src = static_cast<GarnetNativeAccelerationStructure *>(srcObj);
+    auto *dst = static_cast<GarnetNativeAccelerationStructure *>(dstObj);
+    [_cmdBuf gmRetainInFlight:src];
+    [_cmdBuf gmRetainInFlight:dst];
+
+    const uint64_t reqBytes = compact ? [src gmCompactedSize] : [src gmResultBytes];
+    std::string verr;
+    if (!gm::native::rt::validate_as_copy(
+            (src == dst), [src gmBuilt], reqBytes, static_cast<uint64_t>(dst.size), verr)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:verr.c_str()])];
+        return;
+    }
+    const uint64_t srcVA = [src gmBaseGpuVA];
+    const uint64_t dstVA = [dst gmBaseGpuVA];
+    const uint32_t copyGroupsX = [src gmCopyDispatchSizeX];
+    auto core = _core;
+
+    [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+        if (copyGroupsX > 0u) {
+            NSError *rtErr = nil;
+            GarnetNativeRtBundleRuntime *rt =
+                [GarnetNativeRtBundleRuntime sharedRuntimeForCore:core error:&rtErr];
+            if (!rt) {
+                return rtErr ?: gm::native::mtl::make_native_objc_error(1, @"RT bundle unavailable for copy");
+            }
+            gm::native::NativeCompiledKernel kCopy{};
+            if (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::Copy outKernel:kCopy error:&rtErr]) {
+                return rtErr ?: gm::native::mtl::make_native_objc_error(3, @"BVH8 Copy kernel unavailable");
+            }
+            std::lock_guard<std::mutex> runLock(core->runnerMutex);
+            auto &runner = *core->runner;
+            gm::native::NativeBuffer bPc{};
+            std::string aerr;
+            if (!runner.alloc_buffer(256ull, true, bPc, aerr)) {
+                return gm::native::mtl::make_native_objc_error(
+                    2, [NSString stringWithFormat:@"BVH8 Copy args alloc failed: %s", aerr.c_str()]);
+            }
+            gm::native::rt::Bvh8CopyArgs ca{srcVA, dstVA, gm::native::rt::kVkCopyModeCopy, 0u};
+            std::memcpy(bPc.cpu, &ca, sizeof(ca));
+            std::string derr;
+            const bool ok = run_rt_step(runner, kCopy, bPc.gpu_va, 64u, copyGroupsX, derr);
+            runner.free_buffer(bPc);
+            if (!ok) {
+                return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+            }
+            [dst gmSetBuilt:YES
+                 refittable:(compact ? NO : [src gmRefittable])
+                  compacted:compact
+                      level:[src gmLevel]
+              leafNodeCount:[src gmLeafNodeCount]
+                resultBytes:reqBytes
+              compactedSize:[src gmCompactedSize]
+                copyGroupsX:[src gmCopyDispatchSizeX]
+              updateThreads:[src gmUpdateDispatchSizeX]];
+            return nil;
+        }
+        std::lock_guard<std::mutex> runLock(core->runnerMutex);
+        const auto sres = core->runner->run_sdma_copies({{srcVA, dstVA, reqBytes}});
+        if (!sres.ok) {
+            return gm::native::mtl::make_native_objc_error(4, @(sres.error.c_str()));
+        }
+        [dst gmSetBuilt:YES
+             refittable:(compact ? NO : [src gmRefittable])
+              compacted:compact
+                  level:[src gmLevel]
+          leafNodeCount:[src gmLeafNodeCount]
+            resultBytes:reqBytes
+          compactedSize:[src gmCompactedSize]
+            copyGroupsX:[src gmCopyDispatchSizeX]
+          updateThreads:[src gmUpdateDispatchSizeX]];
+        return nil;
+    }];
+}
+
+- (void)writeCompactedAccelerationStructureSize:(id)accelerationStructure
+                                       toBuffer:(id)buffer
+                                         offset:(NSUInteger)offset {
+    [self writeCompactedAccelerationStructureSize:accelerationStructure
+                                         toBuffer:buffer
+                                           offset:offset
+                                     sizeDataType:MTLDataTypeUInt];
+}
+
+- (void)writeCompactedAccelerationStructureSize:(id)accelerationStructure
+                                       toBuffer:(id)buffer
+                                         offset:(NSUInteger)offset
+                                   sizeDataType:(MTLDataType)sizeDataType {
+    if (_ended) return;
+    if (![accelerationStructure isKindOfClass:[GarnetNativeAccelerationStructure class]] ||
+        ![buffer isKindOfClass:[GarnetNativeBuffer class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"writeCompactedAccelerationStructureSize: invalid operands")];
+        return;
+    }
+    const bool isU64 = (sizeDataType == MTLDataTypeULong);
+    if (!isU64 && sizeDataType != MTLDataTypeUInt) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"writeCompactedAccelerationStructureSize: sizeDataType must be UInt or ULong")];
+        return;
+    }
+    auto *src = static_cast<GarnetNativeAccelerationStructure *>(accelerationStructure);
+    auto *dst = static_cast<GarnetNativeBuffer *>(buffer);
+    [_cmdBuf gmRetainInFlight:src];
+    [_cmdBuf gmRetainInFlight:dst];
+
+    std::string verr;
+    if (!gm::native::rt::validate_write_compacted_size(
+            [src gmBuilt], static_cast<uint64_t>(dst.length),
+            static_cast<uint64_t>(offset), isU64, verr)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:verr.c_str()])];
+        return;
+    }
+
+    auto core = _core;
+    const uint64_t srcHeaderVA = [src gmBaseGpuVA];
+    const uint64_t dstVA = [dst gmBaseGpuVA] + static_cast<uint64_t>(offset);
+    [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+        const uint64_t csz = [src gmCompactedSize];
+        if (dst.contents) {
+            if (isU64) {
+                std::memcpy(static_cast<uint8_t *>(dst.contents) + offset, &csz, 8u);
+            } else {
+                const uint32_t csz32 = static_cast<uint32_t>(csz);
+                std::memcpy(static_cast<uint8_t *>(dst.contents) + offset, &csz32, 4u);
+            }
+            return nil;
+        }
+        /* Private destination buffer: SDMA copy exact 4 or 8 bytes from compacted_size offset (32). */
+        const uint64_t compFieldOffset = offsetof(gm::native::NativeRtBvh8AccelHeader, compacted_size);
+        std::lock_guard<std::mutex> runLock(core->runnerMutex);
+        const auto sres = core->runner->run_sdma_copies(
+            {{srcHeaderVA + compFieldOffset, dstVA, isU64 ? 8ull : 4ull}});
+        if (!sres.ok) {
+            return gm::native::mtl::make_native_objc_error(4, @(sres.error.c_str()));
+        }
+        return nil;
+    }];
+}
+
+@end
