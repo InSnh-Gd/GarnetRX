@@ -30,6 +30,11 @@ Stable `0.3.0` release for RDNA 4 GPUs on macOS 26 (`main` branch). This release
   - Aligned LGPL-3.0 §4 notices in `third-party/THIRD-PARTY-LICENSES.txt` and `tools/rdna4/build-release-dmg.sh` to reference `libgarnet_m2vrt.dylib`, `garnet-v030-runtime`, and `tools/rdna4/build-m2vrt.sh`. (917f4b5c)
   - Updated `tools/build/sync-version.py` so `--sync-plists` keeps `src/garnet/src/garnet_version.h` (`GARNET_KEXT_VERSION_STR` and `GARNET_KEXT_BUILD`) aligned with `src/garnet/VERSION` and `Info.plist`. (81f7ddc9)
   - Clarified OpenCore ReBAR keys in `docs/rdna4/full-bar-aperture.md` (`Booter -> Quirks -> ResizeAppleGpuBars` vs separate `UEFI -> Quirks -> ResizeGpuBars`; 8 GiB `ResizeGpuBars = 13` is experimental comparison only) and disabled scheduled Cutting Edge pre-release runs. (ab2911e0, fb0641d1, e2c3b434)
+- **Pre-release stability and fail-closed hardening**:
+  - Isolated blocking `WindowServer` direct timeline waits onto a per-queue lazy serial `_directWaitQueue` (`QOS_CLASS_USER_INTERACTIVE`) off the global `retireQ`.
+  - Recorded Managed linear-barrier commands before `submit_mu`, tracked drained dirty ranges by `buf->id` for rollback under `submit_mu` on helper/pre-submit failures, destroyed `upRb` on all terminal paths, and deferred Metal 4 `setLayout:GENERAL` until `linEnd == VK_SUCCESS`.
+  - Failed closed on all 11 Set-0 dummy descriptor OOM paths (`gm_v4_stage_desc_oom`), tightened the EDS3 fallback guard, retried `EINTR` in `gm_macho_pread_exact()`, and moved lazy pretranslate worker spawn ahead of slot allocation.
+  - Moved `n1c_bo_create()` failure `IOLog` calls outside `gVramPoolLock`/`s->lock`, incremented `prepare_depth` only for tracked `IOAccelResource2::prepare()` failures, added seqlock consistency for the IORegistry VM fault snapshot, and verified `GARNET_KEXT_BUILD` parity in `sync-version.py`.
 
 ### Known limitations and unverified scope
 - **Navi 48 live sign-off**: `RX 9070 XT` (`rev 0xC0`), `RX 9070` (`rev 0xC3`), and `RX 9070 GRE` (`rev 0xC2`) `v0.3.0` live hardware sign-off remains pending (`RX 9070 XT` and `RX 9070` have community reports on earlier builds). `RX 9060` (`rev 0xC7`) and `Radeon AI PRO R9700 / R9700S` (`1002:7551`) remain experimental and untested on physical hardware; `R9600D` (`rev 0xC8`) is blocked.

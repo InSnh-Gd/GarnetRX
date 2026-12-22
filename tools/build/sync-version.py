@@ -404,6 +404,23 @@ def check_bundles(
             else:
                 notes.append(msg)
 
+    hdr_file = repo_root / "src/garnet/src/garnet_version.h"
+    if hdr_file.is_file():
+        try:
+            hdr_build = _read_c_uint_macro(hdr_file, "GARNET_KEXT_BUILD")
+        except VersionError as exc:
+            errors.append(str(exc))
+        else:
+            if hdr_build != meta["bundle_build"]:
+                msg = (
+                    f"src/garnet/src/garnet_version.h: GARNET_KEXT_BUILD={hdr_build}u "
+                    f"!= VERSION.json bundle_build ({meta['bundle_build']}u)"
+                )
+                if strict:
+                    errors.append(msg)
+                else:
+                    notes.append(msg)
+
     return errors, notes
 
 

@@ -266,6 +266,54 @@ class SyncVersionTests(unittest.TestCase):
                 0,
             )
 
+    def test_kext_build_drift_caught_by_strict_check_and_fixed_by_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            make_fixture_repo(root, BASE_VER)
+            kext_ver = sv.format_apple_kext_version(BASE_VER)
+            (root / "src/garnet/VERSION").write_text(kext_ver + "\n", encoding="utf-8")
+            hdr = root / "src/garnet/src/garnet_version.h"
+            hdr.write_text(
+                f'#define GARNET_KEXT_VERSION_STR "{kext_ver}"\n'
+                f"#define GARNET_KEXT_BUILD       {BASE_VER['bundle_build']}u\n",
+                encoding="utf-8",
+            )
+            sha = "4" * 40
+
+            # Align every bundle first so only the stale header build can fail.
+            self.assertEqual(
+                sv.main(["--repo-root", str(root), "--git-sha", sha, "--generate", "--sync-plists"]),
+                0,
+            )
+            stale_build = BASE_VER["bundle_build"] - 1
+            hdr.write_text(
+                f'#define GARNET_KEXT_VERSION_STR "{kext_ver}"\n'
+                f"#define GARNET_KEXT_BUILD       {stale_build}u\n",
+                encoding="utf-8",
+            )
+
+            # A pending header cutover is only a note without --strict-bundles ...
+            self.assertEqual(sv.main(["--repo-root", str(root), "--git-sha", sha, "--check"]), 0)
+            # ... but fails closed with --strict-bundles.
+            self.assertEqual(
+                sv.main(["--repo-root", str(root), "--git-sha", sha, "--check", "--strict-bundles"]),
+                1,
+            )
+
+            # --sync-plists rewrites GARNET_KEXT_BUILD from VERSION.json.
+            self.assertEqual(
+                sv.main(["--repo-root", str(root), "--git-sha", sha, "--generate", "--sync-plists"]),
+                0,
+            )
+            self.assertRegex(
+                hdr.read_text(encoding="utf-8"),
+                rf"#define\s+GARNET_KEXT_BUILD\s+{BASE_VER['bundle_build']}u\b",
+            )
+            self.assertEqual(
+                sv.main(["--repo-root", str(root), "--git-sha", sha, "--check", "--strict-bundles"]),
+                0,
+            )
+
     def test_invalid_schemas_rejected(self) -> None:
         bad_cases = [
             {**BASE_VER, "schema": "wrong"},
