@@ -244,7 +244,7 @@ class SyncVersionTests(unittest.TestCase):
             make_fixture_repo(root, beta_ver)
             (root / "src/garnet/VERSION").write_text("0.2.6\n", encoding="utf-8")
             (root / "src/garnet/src/garnet_version.h").write_text(
-                '#define GARNET_KEXT_VERSION_STR "0.2.7b1"\n#define GARNET_KEXT_BUILD 207u\n',
+                '#define GARNET_KEXT_VERSION_STR "0.2.6"\n#define GARNET_KEXT_BUILD       206u\n',
                 encoding="utf-8",
             )
             sha = "7" * 40
@@ -253,6 +253,9 @@ class SyncVersionTests(unittest.TestCase):
                 0,
             )
             self.assertEqual((root / "src/garnet/VERSION").read_text(encoding="utf-8").strip(), "0.2.7b1")
+            hdr_text = (root / "src/garnet/src/garnet_version.h").read_text(encoding="utf-8")
+            self.assertIn('#define GARNET_KEXT_VERSION_STR "0.2.7b1"', hdr_text)
+            self.assertIn('#define GARNET_KEXT_BUILD       207u', hdr_text)
             garnet_plist = plistlib.loads((root / "src/garnet/Info.plist").read_bytes())
             self.assertEqual(garnet_plist["CFBundleShortVersionString"], "0.2.7")
             self.assertEqual(garnet_plist["CFBundleVersion"], "0.2.7b1")

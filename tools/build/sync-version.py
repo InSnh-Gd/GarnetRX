@@ -470,6 +470,29 @@ def sync_plists(repo_root: Path, meta: dict[str, Any]) -> list[str]:
     if ver_file.is_file():
         ver_file.write_text(kext_ver + "\n", encoding="utf-8")
         updated.append("src/garnet/VERSION")
+
+    hdr_file = repo_root / "src/garnet/src/garnet_version.h"
+    if hdr_file.is_file():
+        hdr_text = hdr_file.read_text(encoding="utf-8")
+        new_text, n_ver = re.subn(
+            r'(#define[ \t]+GARNET_KEXT_VERSION_STR[ \t]+)"[^"]*"',
+            rf'\1"{kext_ver}"',
+            hdr_text,
+            count=1,
+        )
+        new_text, n_build = re.subn(
+            r'(#define[ \t]+GARNET_KEXT_BUILD[ \t]+)\d+u\b',
+            rf'\g<1>{meta["bundle_build"]}u',
+            new_text,
+            count=1,
+        )
+        if n_ver != 1:
+            raise VersionError(f"{hdr_file}: missing GARNET_KEXT_VERSION_STR macro")
+        if n_build != 1:
+            raise VersionError(f"{hdr_file}: missing GARNET_KEXT_BUILD macro")
+        if new_text != hdr_text:
+            hdr_file.write_text(new_text, encoding="utf-8")
+            updated.append("src/garnet/src/garnet_version.h")
     return updated
 
 
