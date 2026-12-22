@@ -664,7 +664,7 @@ static int cmd_tlb(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     id<MTLComputePipelineState> pso = make_pso(dev, kReadSource, @"random_read");
     id<MTLBuffer> out = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];
     if (!pso || !out) return 2;
-    const uint32_t spans[] = { 64u << 20, 256u << 20, 512u << 20 };
+    const uint32_t spans[] = { 64u << 20, 128u << 20, 256u << 20, 512u << 20 };
     for (size_t i = 0; i < sizeof(spans) / sizeof(spans[0]); ++i) {
         @autoreleasepool {
             id<MTLBuffer> buf[1 + kTlbOdd];
@@ -696,6 +696,67 @@ static int cmd_tlb(id<MTLDevice> dev, id<MTLCommandQueue> q) {
             printf(" worst_slowdown=%.3f\n", worst / best[0]);
         }
     }
+    return 0;
+}
+
+// ---- smallbo ----------------------------------------------------------------------------------
+
+static NSString *const kScatterSource =
+    @"#include <metal_stdlib>\nusing namespace metal;\n"
+     "struct Table { device const uint *p[512]; };\n"
+     "kernel void scatter(device const Table &t [[buffer(0)]], device atomic_uint *out [[buffer(1)]],\n"
+     "                    uint i [[thread_position_in_grid]]) {\n"
+     "    uint s = i * 747796405u + 2891336453u, acc = 0u;\n"
+     "    for (uint k = 0u; k < 64u; ++k) {\n"
+     "        s = s * 1664525u + 1013904223u;\n"
+     "        acc += t.p[s >> 23][(s >> 3) & 0x3FFFFu];\n"
+     "    }\n"
+     "    if (acc == 0xFFFFFFFFu) atomic_store_explicit(out, acc, memory_order_relaxed);\n"
+     "}\n";
+
+/* The same random reads through 512 pointers: into 512 buffers of 1 MiB, and into one 512 MiB buffer. */
+static int cmd_smallbo(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    enum { kN = 512 };
+    id<MTLComputePipelineState> pso = make_pso(dev, kScatterSource, @"scatter");
+    id<MTLBuffer> out = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> whole = [dev newBufferWithLength:512u << 20 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> table[2];
+    for (int k = 0; k < 2; ++k) table[k] = [dev newBufferWithLength:kN * 8 options:MTLResourceStorageModeShared];
+    NSMutableArray<id<MTLBuffer>> *small = [NSMutableArray array];
+    if (!pso || !out || !whole || !table[0] || !table[1]) return 2;
+    for (int i = 0; i < kN; ++i) {
+        id<MTLBuffer> b = [dev newBufferWithLength:1u << 20 options:MTLResourceStorageModePrivate];
+        if (!b) return 2;
+        [small addObject:b];
+        ((uint64_t *)table[0].contents)[i] = whole.gpuAddress + ((uint64_t)i << 20);
+        ((uint64_t *)table[1].contents)[i] = b.gpuAddress;
+    }
+    id<MTLCommandBuffer> fill = [q commandBuffer];
+    id<MTLBlitCommandEncoder> b = [fill blitCommandEncoder];
+    [b fillBuffer:whole range:NSMakeRange(0, whole.length) value:0];
+    for (id<MTLBuffer> s in small) [b fillBuffer:s range:NSMakeRange(0, s.length) value:0];
+    [b endEncoding];
+    if (!finish_cb(fill, "smallbo fill")) return 1;
+    double best[2] = { 1e30, 1e30 };
+    for (int round = 0; round < 12; ++round) {
+        for (int k = 0; k < 2; ++k) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                [e setComputePipelineState:pso];
+                [e setBuffer:table[k] offset:0 atIndex:0];
+                [e setBuffer:out offset:0 atIndex:1];
+                if (k) for (id<MTLBuffer> s in small) [e useResource:s usage:MTLResourceUsageRead];
+                else [e useResource:whole usage:MTLResourceUsageRead];
+                [e dispatchThreads:MTLSizeMake(1u << 20, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [e endEncoding];
+                if (!finish_cb(cb, "smallbo")) return 1;
+                const double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+                if (round >= 2 && ms < best[k]) best[k] = ms;
+            }
+        }
+    }
+    printf("smallbo one_512mib_ms=%.3f separate_1mib_ms=%.3f slowdown=%.3f\n", best[0], best[1], best[1] / best[0]);
     return 0;
 }
 
@@ -734,9 +795,9 @@ int main(int argc, const char **argv) {
             !strcmp(cmd, "dispatch") ? cmd_dispatch : !strcmp(cmd, "finish") ? cmd_finish :
             !strcmp(cmd, "cpubar") ? cmd_cpubar : !strcmp(cmd, "tlb") ? cmd_tlb :
             !strcmp(cmd, "blit") ? cmd_blit : !strcmp(cmd, "indirect") ? cmd_indirect :
-            !strcmp(cmd, "stress") ? cmd_stress : NULL;
+            !strcmp(cmd, "stress") ? cmd_stress : !strcmp(cmd, "smallbo") ? cmd_smallbo : NULL;
         if (!run) {
-            fprintf(stderr, "usage: %s dispatch|stress|indirect|finish|cpubar|tlb|blit\n", argv[0]);
+            fprintf(stderr, "usage: %s dispatch|stress|indirect|finish|cpubar|tlb|smallbo|blit\n", argv[0]);
             return 2;
         }
         setvbuf(stdout, NULL, _IOLBF, 0);
