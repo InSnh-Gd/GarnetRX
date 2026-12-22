@@ -327,7 +327,8 @@ private:
     uint64_t                irqPublishLastNs { 0ull };
     // Latest UTCL2/VM fault tuple (src 0), captured in ISR and published as
     // IORegistry properties so faults remain attributable even if dmesg logs
-    // are absent.
+    // are absent. Protected by a single-writer seqlock (odd = write in flight).
+    uint64_t                irqLastFaultSeq    { 0ull };
     uint32_t                irqLastFaultClient { 0u };
     uint32_t                irqLastFaultVmid   { 0u };
     uint32_t                irqLastFaultRing   { 0u };

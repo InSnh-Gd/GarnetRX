@@ -4039,16 +4039,22 @@ int handle_res_prepare_complete(void *resSelf, bool isPrepare,
     uint32_t width = 0u, height = 0u, bpr = 0u, planes = 0u;
     uint32_t depth = 0u;
     uint8_t swizzle = kSwizzleLinear, bpe = 4u;
-    bool dcc = false, vis = false, failed = false;
+    bool dcc = false, vis = false, failed = false, tracked = false;
     {
         ScopedLock lk(gResRegLock);
         GarnetResEntry *e = find_res_locked(resSelf);
-        if (!e) return 0;
-        if (isPrepare) {
-            ++e->prepare_depth;
-            if (args && nargs >= 1u) {
+        if (!e) {
+            if (isPrepare && args && nargs >= 1u) {
                 parentRet = args[0];
                 failed = ((parentRet & 0xFFull) == 0ull);
+            }
+        } else {
+            tracked = true;
+            if (isPrepare) {
+                if (args && nargs >= 1u) {
+                    parentRet = args[0];
+                    failed = ((parentRet & 0xFFull) == 0ull);
+                }
                 if (failed) {
                     vmSelf = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->vm_self));
                     width = e->width;
@@ -4063,17 +4069,20 @@ int handle_res_prepare_complete(void *resSelf, bool isPrepare,
                         dcc = e->bo->dcc;
                         vis = e->bo->vis;
                     }
+                } else {
+                    ++e->prepare_depth;
                 }
+            } else if (e->prepare_depth > 0u) {
+                --e->prepare_depth;
             }
-        } else if (e->prepare_depth > 0u) {
-            --e->prepare_depth;
         }
     }
     if (failed) {
         uint64_t seq = 0ull;
         if (should_log_res_prepare_failure(&seq)) {
-            IORES_LOG("resource prepare failed [#%llu]: path=hook res=%#llx parentRet=%#llx vm=%#llx depth=%u boSize=%llu boSwizzle=%u bpe=%u dcc=%u vis=%u geom=%ux%u bpr=%u planes=%u",
+            IORES_LOG("resource prepare failed [#%llu]: path=hook tracked=%u res=%#llx parentRet=%#llx vm=%#llx depth=%u boSize=%llu boSwizzle=%u bpe=%u dcc=%u vis=%u geom=%ux%u bpr=%u planes=%u",
                       static_cast<unsigned long long>(seq),
+                      tracked ? 1u : 0u,
                       static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resSelf)),
                       static_cast<unsigned long long>(parentRet),
                       static_cast<unsigned long long>(vmSelf),
@@ -4089,7 +4098,7 @@ int handle_res_prepare_complete(void *resSelf, bool isPrepare,
                       static_cast<unsigned>(planes));
         }
     }
-    return 1;
+    return tracked ? 1 : 0;
 }
 
 int handle_res_pageon(void *resSelf, const uint64_t *args, uint32_t nargs, uint64_t *ret) {
