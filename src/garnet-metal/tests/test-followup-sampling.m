@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+//
+// test-followup-sampling.m - user-space sampling probes that decide whether dispatch splitting,
+// inline command-buffer finish, PTE fragments, PM4 copies and cpuCacheMode-aware Shared placement
+// are worth doing. Each subcommand prints key=value lines and never loads a kext.
+//
+//   dispatch  direct dispatches with Y/Z threadgroup counts around 65535 (exits 1 on lost groups)
+//   finish    commit / wait latency and CPU cost of empty and tiny command buffers
+//   cpubar    CPU read/write and GPU read bandwidth of Shared buffers by cpuCacheMode and size
+//   tlb       GPU random reads over a 2 MiB-multiple buffer versus one 64 KiB longer
+//   blit      Private -> Private copy bandwidth at 256 KiB .. 256 MiB
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <dlfcn.h>
+#include <mach/mach_time.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+static uint64_t now_ns(void) {
+    static mach_timebase_info_data_t tb;
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    return (mach_absolute_time() * tb.numer) / tb.denom;
+}
+
+static double proc_cpu_us(void) {
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0.0;
+    return (double)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1e6 +
+           (double)(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
+}
+
+static int cmp_u64(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void print_percentiles(const char *key, uint64_t *v, size_t n) {
+    qsort(v, n, sizeof(*v), cmp_u64);
+    printf("%s p50_us=%.2f p95_us=%.2f p99_us=%.2f\n", key, (double)v[n / 2] / 1e3,
+           (double)v[(n * 95) / 100] / 1e3, (double)v[(n * 99) / 100] / 1e3);
+}
+
+/* GARNET_METAL_BUNDLE names a candidate GarnetMetal binary so A/B runs need no installation. */
+static id<MTLDevice> open_device(void) {
+    const char *path = getenv("GARNET_METAL_BUNDLE");
+    if (path && path[0]) {
+        void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            fprintf(stderr, "dlopen %s: %s\n", path, dlerror());
+            return nil;
+        }
+        typedef id<MTLDevice> (*create_fn)(void);
+        create_fn fn = (create_fn)dlsym(handle, "GarnetCreateSystemDefaultDevice");
+        return fn ? fn() : nil;
+    }
+    return MTLCreateSystemDefaultDevice();
+}
+
+static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, NSString *msl, NSString *name) {
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:nil error:&err];
+    id<MTLFunction> fn = lib ? [lib newFunctionWithName:name] : nil;
+    id<MTLComputePipelineState> pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+    if (!pso) {
+        fprintf(stderr, "pipeline %s failed: %s\n", name.UTF8String,
+                err ? err.localizedDescription.UTF8String : "no function");
+    }
+    return pso;
+}
+
+static BOOL finish_cb(id<MTLCommandBuffer> cb, const char *what) {
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusCompleted) return YES;
+    fprintf(stderr, "%s: command buffer failed: %s\n", what,
+            cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+    return NO;
+}
+
+// ---- dispatch ---------------------------------------------------------------------------------
+
+typedef struct { uint32_t x, y, z, count; } grid_info_t;
+
+/* Every threadgroup (or thread) bumps its own counter, so lost and repeated ones both show. A
+ * position outside the grid bumps the extra counter past the end instead of writing wild. */
+static NSString *const kMarkSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct Grid { uint x, y, z, count; };\n"
+     "static inline uint slot(uint3 p, constant Grid &g) {\n"
+     "    if (p.x >= g.x || p.y >= g.y || p.z >= g.z) return g.count;\n"
+     "    return (p.z * g.y + p.y) * g.x + p.x;\n"
+     "}\n"
+     "kernel void mark_groups(device atomic_uint *hits [[buffer(0)]], constant Grid &g [[buffer(1)]],\n"
+     "                        device uint *dims [[buffer(2)]],\n"
+     "                        uint3 tg [[threadgroup_position_in_grid]],\n"
+     "                        uint3 n [[threadgroups_per_grid]],\n"
+     "                        uint lid [[thread_index_in_threadgroup]]) {\n"
+     "    if (lid != 0) return;\n"
+     "    atomic_fetch_add_explicit(&hits[slot(tg, g)], 1u, memory_order_relaxed);\n"
+     "    if (all(tg == uint3(0))) { dims[0] = n.x; dims[1] = n.y; dims[2] = n.z; }\n"
+     "}\n"
+     "kernel void mark_threads(device atomic_uint *hits [[buffer(0)]], constant Grid &g [[buffer(1)]],\n"
+     "                         device uint *dims [[buffer(2)]],\n"
+     "                         uint3 p [[thread_position_in_grid]], uint3 n [[threads_per_grid]]) {\n"
+     "    atomic_fetch_add_explicit(&hits[slot(p, g)], 1u, memory_order_relaxed);\n"
+     "    if (all(p == uint3(0))) { dims[0] = n.x; dims[1] = n.y; dims[2] = n.z; }\n"
+     "}\n"
+     /* Reads threads_per_threadgroup too, so the ragged grid keeps Metal's partial threadgroups. */
+     "kernel void mark_threads_tg(device atomic_uint *hits [[buffer(0)]], constant Grid &g [[buffer(1)]],\n"
+     "                            device uint *dims [[buffer(2)]],\n"
+     "                            uint3 tg [[threadgroup_position_in_grid]],\n"
+     "                            uint3 l [[thread_position_in_threadgroup]],\n"
+     "                            uint3 full [[dispatch_threads_per_threadgroup]],\n"
+     "                            uint3 n [[threads_per_grid]]) {\n"
+     "    const uint3 p = tg * full + l;\n"
+     "    atomic_fetch_add_explicit(&hits[slot(p, g)], 1u, memory_order_relaxed);\n"
+     "    if (all(p == uint3(0))) { dims[0] = n.x; dims[1] = n.y; dims[2] = n.z; }\n"
+     "}\n";
+
+static int run_dispatch_case(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLComputePipelineState> pso,
+                             const char *name, BOOL threads, MTLSize grid, MTLSize local) {
+    const grid_info_t g = { (uint32_t)grid.width, (uint32_t)grid.height, (uint32_t)grid.depth,
+                            (uint32_t)(grid.width * grid.height * grid.depth) };
+    id<MTLBuffer> hits = [dev newBufferWithLength:((NSUInteger)g.count + 1u) * 4u
+                                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dims = [dev newBufferWithLength:16u options:MTLResourceStorageModeShared];
+    if (!hits || !dims) return 1;
+    memset(hits.contents, 0, hits.length);
+    memset(dims.contents, 0, dims.length);
+
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:hits offset:0 atIndex:0];
+    [enc setBytes:&g length:sizeof(g) atIndex:1];
+    [enc setBuffer:dims offset:0 atIndex:2];
+    if (threads) [enc dispatchThreads:grid threadsPerThreadgroup:local];
+    else [enc dispatchThreadgroups:grid threadsPerThreadgroup:local];
+    [enc endEncoding];
+    if (!finish_cb(cb, name)) return 1;
+
+    const uint32_t *h = (const uint32_t *)hits.contents;
+    const uint32_t *d = (const uint32_t *)dims.contents;
+    uint64_t missing = 0, repeated = 0;
+    long long first = -1;
+    for (uint32_t i = 0; i < g.count; ++i) {
+        if (h[i] == 0u) {
+            if (first < 0) first = (long long)i;
+            ++missing;
+        } else if (h[i] > 1u) {
+            ++repeated;
+        }
+    }
+    const BOOL dimsOk = d[0] == g.x && d[1] == g.y && d[2] == g.z;
+    const BOOL ok = missing == 0u && repeated == 0u && h[g.count] == 0u && dimsOk;
+    printf("dispatch case=%s grid=%ux%ux%u missing=%llu first_missing=%lld repeated=%llu stray=%u "
+           "reported_grid=%ux%ux%u result=%s\n",
+           name, g.x, g.y, g.z, (unsigned long long)missing, first, (unsigned long long)repeated,
+           h[g.count], d[0], d[1], d[2], ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static int cmd_dispatch(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    id<MTLComputePipelineState> groups = make_pso(dev, kMarkSource, @"mark_groups");
+    id<MTLComputePipelineState> pos = make_pso(dev, kMarkSource, @"mark_threads");
+    id<MTLComputePipelineState> part = make_pso(dev, kMarkSource, @"mark_threads_tg");
+    if (!groups || !pos || !part) return 2;
+    const MTLSize one = MTLSizeMake(1, 1, 1);
+    int bad = 0;
+    bad += run_dispatch_case(dev, q, groups, "control_y_65535", NO, MTLSizeMake(1, 65535, 1), one);
+    bad += run_dispatch_case(dev, q, groups, "control_x_70000", NO, MTLSizeMake(70000, 1, 1), one);
+    bad += run_dispatch_case(dev, q, groups, "y_65536", NO, MTLSizeMake(1, 65536, 1), one);
+    bad += run_dispatch_case(dev, q, groups, "y_70000", NO, MTLSizeMake(1, 70000, 1), MTLSizeMake(4, 2, 1));
+    bad += run_dispatch_case(dev, q, groups, "z_70000", NO, MTLSizeMake(2, 1, 70000), one);
+    bad += run_dispatch_case(dev, q, groups, "y_524281", NO, MTLSizeMake(1, 524281, 1), one);
+    bad += run_dispatch_case(dev, q, pos, "threads_uniform", YES, MTLSizeMake(1, 140000, 1), MTLSizeMake(1, 2, 1));
+    bad += run_dispatch_case(dev, q, pos, "threads_ragged", YES, MTLSizeMake(3, 140001, 1), MTLSizeMake(2, 2, 1));
+    bad += run_dispatch_case(dev, q, part, "threads_ragged_tg", YES, MTLSizeMake(3, 140001, 1), MTLSizeMake(2, 2, 1));
+    printf("dispatch failed_cases=%d\n", bad);
+    return bad ? 1 : 0;
+}
+
+// ---- finish -----------------------------------------------------------------------------------
+
+enum { kFinishIters = 4000 };
+
+static int run_finish_case(id<MTLCommandQueue> q, id<MTLBuffer> small, const char *name,
+                           BOOL work, BOOL handler) {
+    uint64_t *commitNs = calloc(kFinishIters, sizeof(uint64_t));
+    uint64_t *totalNs = calloc(kFinishIters, sizeof(uint64_t));
+    uint64_t *handlerNs = calloc(kFinishIters, sizeof(uint64_t));
+    if (!commitNs || !totalNs || !handlerNs) return 2;
+    int rc = 0;
+    const double cpu0 = proc_cpu_us();
+    const uint64_t wall0 = now_ns();
+    for (int i = 0; i < kFinishIters && rc == 0; ++i) {
+        @autoreleasepool {
+            const uint64_t t0 = now_ns();
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            if (work) {
+                id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+                [b fillBuffer:small range:NSMakeRange(0, 256) value:(uint8_t)i];
+                [b endEncoding];
+            }
+            dispatch_semaphore_t sem = handler ? dispatch_semaphore_create(0) : nil;
+            __block uint64_t fired = 0;
+            if (handler) {
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    (void)done;
+                    fired = now_ns();
+                    dispatch_semaphore_signal(sem);
+                }];
+            }
+            const uint64_t t1 = now_ns();
+            [cb commit];
+            const uint64_t t2 = now_ns();
+            if (handler) {
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                handlerNs[i] = fired - t1;
+            }
+            [cb waitUntilCompleted];
+            commitNs[i] = t2 - t1;
+            totalNs[i] = now_ns() - t0;
+            if (cb.status != MTLCommandBufferStatusCompleted) rc = 1;
+        }
+    }
+    const double wallUs = (double)(now_ns() - wall0) / 1e3;
+    usleep(20000); /* let background retirement finish so its CPU time is counted */
+    const double cpuUs = proc_cpu_us() - cpu0;
+    char key[96];
+    snprintf(key, sizeof(key), "finish case=%s commit", name);
+    print_percentiles(key, commitNs, kFinishIters);
+    snprintf(key, sizeof(key), "finish case=%s total", name);
+    print_percentiles(key, totalNs, kFinishIters);
+    if (handler) {
+        snprintf(key, sizeof(key), "finish case=%s commit_to_handler", name);
+        print_percentiles(key, handlerNs, kFinishIters);
+    }
+    printf("finish case=%s wall_us_per_cb=%.2f cpu_us_per_cb=%.2f result=%s\n", name,
+           wallUs / kFinishIters, cpuUs / kFinishIters, rc ? "FAIL" : "PASS");
+    free(commitNs);
+    free(totalNs);
+    free(handlerNs);
+    return rc;
+}
+
+/* An empty buffer committed behind real work must never report Completed first. */
+static int run_finish_order(id<MTLCommandQueue> q, id<MTLBuffer> big) {
+    int early = 0, observed = 0;
+    for (int i = 0; i < 200; ++i) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> work = [q commandBuffer];
+            id<MTLBlitCommandEncoder> b = [work blitCommandEncoder];
+            [b fillBuffer:big range:NSMakeRange(0, big.length) value:(uint8_t)i];
+            [b endEncoding];
+            id<MTLCommandBuffer> empty = [q commandBuffer];
+            [work commit];
+            [empty commit];
+            while (empty.status < MTLCommandBufferStatusCompleted) { }
+            ++observed;
+            if (work.status < MTLCommandBufferStatusCompleted) ++early;
+            [work waitUntilCompleted];
+        }
+    }
+    printf("finish case=order observed=%d empty_completed_first=%d\n", observed, early);
+    return 0;
+}
+
+static int cmd_finish(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    id<MTLBuffer> small = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> big = [dev newBufferWithLength:32u << 20 options:MTLResourceStorageModePrivate];
+    if (!small || !big) return 2;
+    int rc = run_finish_case(q, small, "empty_fresh_queue", NO, NO);
+    rc |= run_finish_case(q, small, "tiny_fill", YES, NO);
+    rc |= run_finish_case(q, small, "empty_after_work", NO, NO);
+    rc |= run_finish_case(q, small, "empty_with_handler", NO, YES);
+    rc |= run_finish_order(q, big);
+    return rc;
+}
+
+// ---- cpubar -----------------------------------------------------------------------------------
+
+static NSString *const kReadSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "kernel void sum_read(device const uint4 *src [[buffer(0)]], device atomic_uint *out [[buffer(1)]],\n"
+     "                     uint i [[thread_position_in_grid]]) {\n"
+     "    uint4 v = 0;\n"
+     "    for (uint k = 0; k < 16; ++k) v += src[i * 16 + k];\n"
+     "    if (all(v == uint4(0x9E3779B9u))) atomic_fetch_add_explicit(out, 1u, memory_order_relaxed);\n"
+     "}\n"
+     "struct Rnd { uint mask; uint steps; };\n"
+     "kernel void random_read(device const uint *src [[buffer(0)]], device atomic_uint *out [[buffer(1)]],\n"
+     "                        constant Rnd &r [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
+     "    uint s = i * 2654435761u + 1u, acc = 0;\n"
+     "    for (uint k = 0; k < r.steps; ++k) {\n"
+     "        s = s * 1664525u + 1013904223u + acc;\n"
+     "        acc += src[(s >> 2) & r.mask];\n" /* buffer is zero-filled: the next address depends on it */
+     "    }\n"
+     "    if (acc != 0u) atomic_fetch_add_explicit(out, 1u, memory_order_relaxed);\n"
+     "}\n";
+
+static double gpu_read_gbs(id<MTLCommandQueue> q, id<MTLComputePipelineState> pso, id<MTLBuffer> src,
+                           id<MTLBuffer> out) {
+    const NSUInteger threads = src.length / 256u;
+    const int reps = src.length < (4u << 20) ? 64 : 8;
+    double best = 0.0;
+    for (int round = 0; round < 5; ++round) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:pso];
+            [e setBuffer:src offset:0 atIndex:0];
+            [e setBuffer:out offset:0 atIndex:1];
+            for (int i = 0; i < reps; ++i)
+                [e dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [e endEncoding];
+            const uint64_t t0 = now_ns();
+            if (!finish_cb(cb, "gpu_read")) return 0.0;
+            const double gbs = (double)(threads * 256u) * reps / (double)(now_ns() - t0);
+            if (gbs > best) best = gbs;
+        }
+    }
+    return best;
+}
+
+static int cmd_cpubar(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    id<MTLComputePipelineState> pso = make_pso(dev, kReadSource, @"sum_read");
+    id<MTLBuffer> out = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+    if (!pso || !out) return 2;
+    /* 64 MiB is past every GPU cache, so its GPU figure is the real VRAM or PCIe bandwidth. */
+    const NSUInteger sizes[] = { 32u << 10, 256u << 10, 4u << 20, 64u << 20 };
+    void *host = NULL;
+    if (posix_memalign(&host, 4096, 64u << 20) != 0) return 2;
+    memset(host, 0x5A, 64u << 20);
+    for (int wc = 0; wc < 2; ++wc) {
+        const MTLResourceOptions opt = MTLResourceStorageModeShared |
+            (wc ? MTLResourceCPUCacheModeWriteCombined : MTLResourceCPUCacheModeDefaultCache);
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+            @autoreleasepool {
+                id<MTLBuffer> b = [dev newBufferWithLength:sizes[i] options:opt];
+                if (!b) return 2;
+                uint64_t t0 = now_ns();
+                int n = 0;
+                do { memcpy(b.contents, host, sizes[i]); ++n; } while (now_ns() - t0 < 100000000ull);
+                const double wr = (double)sizes[i] * n / ((double)(now_ns() - t0) / 1e3);
+                const double gpu = gpu_read_gbs(q, pso, b, out);
+                /* Two passes: the second one shows whether the mapping is cached at all. */
+                double rd[2];
+                for (int pass = 0; pass < 2; ++pass) {
+                    t0 = now_ns();
+                    n = 0;
+                    do { memcpy(host, b.contents, sizes[i]); ++n; } while (pass && now_ns() - t0 < 100000000ull);
+                    rd[pass] = (double)sizes[i] * n / ((double)(now_ns() - t0) / 1e3);
+                }
+                printf("cpubar cache=%s size_kib=%lu cpu_write_mb_s=%.0f cpu_first_read_mb_s=%.0f "
+                       "cpu_read_mb_s=%.0f gpu_read_gb_s=%.1f\n",
+                       wc ? "write_combined" : "default", (unsigned long)(sizes[i] >> 10), wr, rd[0], rd[1], gpu);
+            }
+        }
+    }
+    free(host);
+    return 0;
+}
+
+// ---- tlb --------------------------------------------------------------------------------------
+
+typedef struct { uint32_t mask, steps; } rnd_t;
+
+static double random_read_ms(id<MTLCommandQueue> q, id<MTLComputePipelineState> pso, id<MTLBuffer> src,
+                             id<MTLBuffer> out, uint32_t spanBytes) {
+    const rnd_t r = { spanBytes / 4u - 1u, 64u };
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pso];
+    [e setBuffer:src offset:0 atIndex:0];
+    [e setBuffer:out offset:0 atIndex:1];
+    [e setBytes:&r length:sizeof(r) atIndex:2];
+    [e dispatchThreads:MTLSizeMake(1u << 20, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [e endEncoding];
+    const uint64_t t0 = now_ns();
+    return finish_cb(cb, "tlb") ? (double)(now_ns() - t0) / 1e6 : -1.0;
+}
+
+/* All buffers are read over the same span; only the length, and so the alignment and page size,
+ * differs. The kernel aligns a BO to 2 MiB only when its size is a 2 MiB multiple, and allocates
+ * first-fit, so an odd-sized one can still land on a 2 MiB boundary by luck. Three back-to-back
+ * odd-sized buffers cannot all do so: the slowest of them shows the 4 KiB PTE case. */
+enum { kTlbOdd = 3 };
+
+static int cmd_tlb(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    id<MTLComputePipelineState> pso = make_pso(dev, kReadSource, @"random_read");
+    id<MTLBuffer> out = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+    if (!pso || !out) return 2;
+    const uint32_t spans[] = { 64u << 20, 256u << 20, 512u << 20 };
+    for (size_t i = 0; i < sizeof(spans) / sizeof(spans[0]); ++i) {
+        @autoreleasepool {
+            id<MTLBuffer> buf[1 + kTlbOdd];
+            double best[1 + kTlbOdd];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+            for (int k = 0; k <= kTlbOdd; ++k) {
+                buf[k] = [dev newBufferWithLength:spans[i] + (k ? 64u << 10 : 0u)
+                                          options:MTLResourceStorageModePrivate];
+                if (!buf[k]) return 2;
+                best[k] = 1e30;
+                [b fillBuffer:buf[k] range:NSMakeRange(0, buf[k].length) value:0];
+            }
+            [b endEncoding];
+            if (!finish_cb(cb, "tlb fill")) return 1;
+            for (int round = 0; round < 10; ++round) { /* interleaved; the first two warm up */
+                for (int k = 0; k <= kTlbOdd; ++k) {
+                    const double t = random_read_ms(q, pso, buf[k], out, spans[i]);
+                    if (t < 0.0) return 1;
+                    if (round >= 2 && t < best[k]) best[k] = t;
+                }
+            }
+            double worst = 0.0;
+            printf("tlb span_mib=%u multiple_of_2mib_ms=%.3f plus_64kib_ms=", spans[i] >> 20, best[0]);
+            for (int k = 1; k <= kTlbOdd; ++k) {
+                printf("%s%.3f", k > 1 ? "," : "", best[k]);
+                if (best[k] > worst) worst = best[k];
+            }
+            printf(" worst_slowdown=%.3f\n", worst / best[0]);
+        }
+    }
+    return 0;
+}
+
+// ---- blit -------------------------------------------------------------------------------------
+
+static int cmd_blit(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    const NSUInteger sizes[] = { 256u << 10, 1u << 20, 4u << 20, 16u << 20, 64u << 20, 256u << 20 };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        @autoreleasepool {
+            id<MTLBuffer> src = [dev newBufferWithLength:sizes[i] options:MTLResourceStorageModePrivate];
+            id<MTLBuffer> dst = [dev newBufferWithLength:sizes[i] options:MTLResourceStorageModePrivate];
+            if (!src || !dst) return 2;
+            const int reps = sizes[i] >= (64u << 20) ? 8 : 50;
+            double best = 0.0;
+            for (int round = 0; round < 6; ++round) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+                for (int k = 0; k < reps; ++k)
+                    [b copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:sizes[i]];
+                [b endEncoding];
+                const uint64_t t0 = now_ns();
+                if (!finish_cb(cb, "blit")) return 1;
+                const double gbs = (double)sizes[i] * reps / (double)(now_ns() - t0);
+                if (round > 0 && gbs > best) best = gbs;
+            }
+            printf("blit size_kib=%lu copied_gb_s=%.1f\n", (unsigned long)(sizes[i] >> 10), best);
+        }
+    }
+    return 0;
+}
+
+int main(int argc, const char **argv) {
+    @autoreleasepool {
+        const char *cmd = argc == 2 ? argv[1] : "";
+        int (*run)(id<MTLDevice>, id<MTLCommandQueue>) =
+            !strcmp(cmd, "dispatch") ? cmd_dispatch : !strcmp(cmd, "finish") ? cmd_finish :
+            !strcmp(cmd, "cpubar") ? cmd_cpubar : !strcmp(cmd, "tlb") ? cmd_tlb :
+            !strcmp(cmd, "blit") ? cmd_blit : NULL;
+        if (!run) {
+            fprintf(stderr, "usage: %s dispatch|finish|cpubar|tlb|blit\n", argv[0]);
+            return 2;
+        }
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        id<MTLDevice> dev = open_device();
+        id<MTLCommandQueue> q = dev ? [dev newCommandQueue] : nil;
+        if (!q) {
+            fprintf(stderr, "no Metal device\n");
+            return 2;
+        }
+        printf("device=%s\n", dev.name.UTF8String);
+        return run(dev, q);
+    }
+}
