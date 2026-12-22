@@ -1,0 +1,1348 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_objc_encoders.mm - Pure-native Objective-C++ Metal compute and blit
+ * command encoder implementations (incl. Class A GPU compute ICB expansion).
+ */
+#import "gm_native_objc_objects_internal.h"
+#import "gm_native_objc_counters.h"
+#import "gm_native_objc_icb.h"
+#import "gm_native_objc_ift.h"
+#import "gm_native_objc_rt.h"
+#import "gm_native_objc_sparse.h"
+#import "gm_native_objc_stencil.h"
+#import "gm_native_objc_sync.h"
+#import "gm_native_objc_texture.h"
+#import "gm_native_objc_vft.h"
+
+#include "gm_air_metadata.h"
+#include "gm_native_icb.h"
+#include "gm_native_rt_accel_pure.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace gm::native::mtl {
+
+
+struct SlotBinding {
+    GarnetNativeBuffer *buffer = nil;
+    uint64_t baseVA = 0ull;
+    uint64_t effectiveVA = 0ull;
+    uint64_t tensorVA = 0ull;
+    uint64_t offset = 0ull;
+    uint64_t length = 0ull;
+    bool isTransient = false;
+    const uint8_t *cpuPtr = nullptr;
+    std::vector<uint8_t> inlineBytes;
+};
+
+} // namespace gm::native::mtl
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeComputeCommandEncoder
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeComputeCommandEncoder {
+    GarnetNativeCommandBuffer *_cmdBuf;
+    GarnetNativeComputePipelineState *_pipeline;
+    gm::native::mtl::SlotBinding _slots[gm::native::mtl::kMaxBufferBindings];
+    id _textures[gm::native::kNativeComputeTexDescLimit];
+    GarnetNativeSamplerState *_samplers[gm::native::kNativeComputeSampDescLimit];
+    uint32_t _maxBoundSlotPlusOne;
+    int32_t _rtSidecarOwnerSlot;
+    uint32_t _tgMemLengths[12];
+    uint32_t _dynamicTgBytes;
+    std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
+    BOOL _ended;
+}
+
+- (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
+                               device:(GarnetDevice *)device {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _cmdBuf = cmdBuf;
+    _device = device;
+    _maxBoundSlotPlusOne = 0u;
+    _rtSidecarOwnerSlot = -1;
+    std::memset(_tgMemLengths, 0, sizeof(_tgMemLengths));
+    _dynamicTgBytes = 0u;
+    _ended = NO;
+    return self;
+}
+
+- (void)gmSetEndSampleTimestamps:(std::vector<gm::native::mtl::PassSampleRequest>)endSamples {
+    _endSampleTimestamps = std::move(endSamples);
+}
+
+- (void)setComputePipelineState:(id)pipelineState {
+    if (_ended) {
+        return;
+    }
+    if (![pipelineState isKindOfClass:[GarnetNativeComputePipelineState class]] ||
+        [(GarnetNativeComputePipelineState *)pipelineState device] != _device) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setComputePipelineState requires GarnetNativeComputePipelineState")];
+        return;
+    }
+    _pipeline = static_cast<GarnetNativeComputePipelineState *>(pipelineState);
+}
+
+- (void)setTexture:(nullable id)texture atIndex:(NSUInteger)index {
+    if (_ended) return;
+    if (index >= gm::native::kNativeComputeTexDescLimit ||
+        (texture && ((![texture isKindOfClass:GarnetNativeTexture.class] &&
+                      ![texture isKindOfClass:GarnetNativeSparseTexture.class]) ||
+                     [(id)texture device] != _device))) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute texture or index")];
+        return;
+    }
+    _textures[index] = texture;
+}
+
+- (void)setTextures:(const id __unsafe_unretained *)textures withRange:(NSRange)range {
+    if (_ended) return;
+    if ((!textures && range.length) ||
+        !gm::native::mtl::binding_range(range.location, range.length, gm::native::kNativeComputeTexDescLimit)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute texture range")];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setTexture:textures[i] atIndex:range.location + i];
+}
+
+- (void)setSamplerState:(nullable id)sampler atIndex:(NSUInteger)index {
+    if (_ended) return;
+    if (index >= gm::native::kNativeComputeSampDescLimit ||
+        (sampler && (![sampler isKindOfClass:GarnetNativeSamplerState.class] ||
+                     [(GarnetNativeSamplerState *)sampler device] != _device))) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute sampler or index")];
+        return;
+    }
+    _samplers[index] = sampler;
+}
+
+- (void)setSamplerStates:(const id __unsafe_unretained *)samplers withRange:(NSRange)range {
+    if (_ended) return;
+    if ((!samplers && range.length) ||
+        !gm::native::mtl::binding_range(range.location, range.length, gm::native::kNativeComputeSampDescLimit)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute sampler range")];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setSamplerState:samplers[i] atIndex:range.location + i];
+}
+
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+    if (_ended) return;
+    if (!scope || (scope & ~(MTLBarrierScopeBuffers | MTLBarrierScopeTextures))) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute barrier scope")];
+        return;
+    }
+    [_cmdBuf gmAppendComputeBarrier];
+}
+
+- (void)setBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (_ended) {
+        return;
+    }
+    if (index >= gm::native::mtl::kMaxBufferBindings ||
+        (buffer && (![buffer isKindOfClass:[GarnetNativeBuffer class]] ||
+                    [(GarnetNativeBuffer *)buffer device] != _device || [(GarnetNativeBuffer *)buffer isAliasable]))) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid buffer, device or binding index")];
+        return;
+    }
+    if (index == gm::native::rt::kNativeRtSidecarSlot && _rtSidecarOwnerSlot >= 0) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"RT sidecar slot 30 is reserved by the bound acceleration structure")];
+        return;
+    }
+    GarnetNativeBuffer *gbuf = static_cast<GarnetNativeBuffer *>(buffer);
+    uint64_t effVA = 0ull;
+    std::string err;
+    const auto st = gm::native::mtl::validate_buffer_binding(
+        static_cast<uint32_t>(index),
+        gbuf == nil,
+        gbuf ? [gbuf gmBaseGpuVA] : 0ull,
+        gbuf ? static_cast<uint64_t>(gbuf.length) : 0ull,
+        static_cast<uint64_t>(offset),
+        effVA,
+        err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            gm::native::objc_detail::status_to_err_code(st),
+            [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+
+    auto &slot = _slots[index];
+    slot.buffer = gbuf;
+    slot.baseVA = gbuf ? [gbuf gmBaseGpuVA] : 0ull;
+    slot.effectiveVA = effVA;
+    slot.tensorVA = 0;
+    slot.offset = static_cast<uint64_t>(offset);
+    slot.length = gbuf ? static_cast<uint64_t>(gbuf.length) : 0ull;
+    slot.isTransient = false;
+    slot.inlineBytes.clear();
+    slot.cpuPtr = (gbuf && [gbuf contents])
+                      ? (static_cast<const uint8_t *>([gbuf contents]) + offset)
+                      : nullptr;
+    if (index + 1u > _maxBoundSlotPlusOne) {
+        _maxBoundSlotPlusOne = static_cast<uint32_t>(index + 1u);
+    }
+}
+
+- (BOOL)gmBindTensor:(const gm::native::NativeTensorGpuDescriptor &)desc
+            dataType:(NSInteger)type
+             atIndex:(NSUInteger)index {
+    using namespace gm::native::mtl;
+    const auto tensors = [_pipeline gmFunction].gmComputeResources.tensors;
+    uint32_t airType = 0, bytes = 0;
+    if (_ended || index >= _maxBoundSlotPlusOne || !_slots[index].buffer ||
+        _slots[index].effectiveVA != desc.address ||
+        !mtl_data_type_to_air_fc(type, airType, bytes) || bytes != desc.element_bytes ||
+        !tensors.matches(index, airType & 0xffu, desc)) {
+        [_cmdBuf gmRecordEncodeError:make_native_objc_error(5, @"invalid tensor backing, rank or type")];
+        return NO;
+    }
+
+    // Keep the backing range in the slot for hazard tracking and retain it until retirement.
+    // Only the address visible to the kernel changes for descriptor consumers.
+    uint64_t address = desc.address;
+    if (tensors.descriptorMask & (1u << index)) {
+        NSError *error = nil;
+        if (![_cmdBuf gmAllocateTransientBytes:&desc length:sizeof(desc) outGpuVA:address error:&error]) {
+            [_cmdBuf gmRecordEncodeError:error ?: make_native_objc_error(4, @"tensor upload failed")];
+            return NO;
+        }
+    }
+    _slots[index].tensorVA = address;
+    return YES;
+}
+
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (_ended) {
+        return;
+    }
+    if (index >= gm::native::mtl::kMaxBufferBindings) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setBufferOffset index exceeds 31")];
+        return;
+    }
+    if (_slots[index].isTransient || !_slots[index].buffer) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setBufferOffset called with no buffer bound at index")];
+        return;
+    }
+    [self setBuffer:_slots[index].buffer offset:offset atIndex:index];
+}
+
+- (void)setAccelerationStructure:(nullable id)accelerationStructure
+                   atBufferIndex:(NSUInteger)bufferIndex {
+    if (_ended) {
+        return;
+    }
+    if (bufferIndex >= gm::native::mtl::kMaxBufferBindings) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setAccelerationStructure index exceeds max buffer bindings")];
+        return;
+    }
+    if (accelerationStructure != nil &&
+        (![accelerationStructure isKindOfClass:[GarnetNativeAccelerationStructure class]] ||
+         [(GarnetNativeAccelerationStructure *)accelerationStructure device] != _device)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid acceleration structure or device")];
+        return;
+    }
+    GarnetNativeAccelerationStructure *as =
+        static_cast<GarnetNativeAccelerationStructure *>(accelerationStructure);
+    uint64_t outVA = 0ull;
+    uint64_t outLen = 0ull;
+    if (!gm::native::rt::native_rt_bind_accel_slot(
+            as ? [as gmBaseGpuVA] : 0ull,
+            as ? static_cast<uint64_t>(as.size) : 0ull,
+            static_cast<uint32_t>(bufferIndex),
+            static_cast<uint32_t>(gm::native::mtl::kMaxBufferBindings),
+            outVA,
+            outLen)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid acceleration structure address, size, or slot")];
+        return;
+    }
+
+    auto &slot = _slots[bufferIndex];
+    slot.buffer = nil;
+    slot.baseVA = outVA;
+    slot.effectiveVA = outVA;
+    slot.tensorVA = 0ull;
+    slot.offset = 0ull;
+    slot.length = outLen;
+    slot.isTransient = false;
+    slot.inlineBytes.clear();
+    slot.cpuPtr = nullptr;
+    constexpr uint32_t kScSlot = gm::native::rt::kNativeRtSidecarSlot;
+    const uint64_t sidecarVA = as ? [as gmSidecarGpuVA] : 0ull;
+    if (sidecarVA != 0ull && bufferIndex == kScSlot) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"acceleration structure with sidecar cannot bind directly at slot 30")];
+        return;
+    }
+    if (as) {
+        [_cmdBuf gmRetainInFlight:as];
+    }
+    if (_rtSidecarOwnerSlot == static_cast<int32_t>(bufferIndex) && sidecarVA == 0ull) {
+        auto &sc = _slots[kScSlot];
+        sc.buffer = nil;
+        sc.baseVA = 0ull;
+        sc.effectiveVA = 0ull;
+        sc.tensorVA = 0ull;
+        sc.offset = 0ull;
+        sc.length = 0ull;
+        sc.isTransient = false;
+        sc.inlineBytes.clear();
+        sc.cpuPtr = nullptr;
+        _rtSidecarOwnerSlot = -1;
+    } else if (sidecarVA != 0ull) {
+        if (_rtSidecarOwnerSlot < 0 && _slots[kScSlot].effectiveVA != 0ull) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, @"RT sidecar slot 30 conflicts with existing buffer binding")];
+            return;
+        }
+        if (_rtSidecarOwnerSlot >= 0 && _rtSidecarOwnerSlot != static_cast<int32_t>(bufferIndex) &&
+            _slots[kScSlot].effectiveVA != sidecarVA) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, @"RT sidecar slot 30 is already owned by another acceleration structure")];
+            return;
+        }
+        auto &sc = _slots[kScSlot];
+        sc.buffer = nil;
+        sc.baseVA = sidecarVA;
+        sc.effectiveVA = sidecarVA;
+        sc.tensorVA = 0ull;
+        sc.offset = 0ull;
+        sc.length = static_cast<uint64_t>([as gmSidecarSize]);
+        sc.isTransient = false;
+        sc.inlineBytes.clear();
+        sc.cpuPtr = nullptr;
+        _rtSidecarOwnerSlot = static_cast<int32_t>(bufferIndex);
+        if (kScSlot + 1u > _maxBoundSlotPlusOne) {
+            _maxBoundSlotPlusOne = kScSlot + 1u;
+        }
+    }
+    if (bufferIndex + 1u > _maxBoundSlotPlusOne) {
+        _maxBoundSlotPlusOne = static_cast<uint32_t>(bufferIndex + 1u);
+    }
+}
+
+- (void)setVisibleFunctionTable:(nullable id)visibleFunctionTable
+                  atBufferIndex:(NSUInteger)bufferIndex {
+    if (_ended) {
+        return;
+    }
+    if (bufferIndex >= gm::native::mtl::kMaxBufferBindings) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setVisibleFunctionTable index exceeds max buffer bindings")];
+        return;
+    }
+    if (visibleFunctionTable != nil &&
+        (![visibleFunctionTable isKindOfClass:[GarnetNativeVisibleFunctionTable class]] ||
+         [(GarnetNativeVisibleFunctionTable *)visibleFunctionTable device] != _device)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid visible function table or device")];
+        return;
+    }
+    auto *vft = static_cast<GarnetNativeVisibleFunctionTable *>(visibleFunctionTable);
+    uint64_t outVA = 0ull;
+    uint64_t outLen = 0ull;
+    if (!gm::native::vft::validate_vft_bind_slot(
+            vft ? [vft gmBaseGpuVA] : 0ull,
+            vft ? [vft gmByteSize] : 0ull,
+            static_cast<uint32_t>(bufferIndex),
+            static_cast<uint32_t>(gm::native::mtl::kMaxBufferBindings),
+            outVA,
+            outLen)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid visible function table VA, size, or slot")];
+        return;
+    }
+    auto &slot = _slots[bufferIndex];
+    slot.buffer = nil;
+    slot.baseVA = outVA;
+    slot.effectiveVA = outVA;
+    slot.tensorVA = 0ull;
+    slot.offset = 0ull;
+    slot.length = outLen;
+    slot.isTransient = false;
+    slot.inlineBytes.clear();
+    slot.cpuPtr = nullptr;
+    if (vft) {
+        [_cmdBuf gmRetainInFlight:vft];
+    }
+    if (bufferIndex + 1u > _maxBoundSlotPlusOne) {
+        _maxBoundSlotPlusOne = static_cast<uint32_t>(bufferIndex + 1u);
+    }
+}
+
+- (void)setVisibleFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)visibleFunctionTables
+                 withBufferRange:(NSRange)range {
+    if (_ended || !visibleFunctionTables) {
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setVisibleFunctionTable:visibleFunctionTables[i]
+                        atBufferIndex:(range.location + i)];
+    }
+}
+
+- (void)setIntersectionFunctionTable:(nullable id)intersectionFunctionTable
+                       atBufferIndex:(NSUInteger)bufferIndex {
+    if (_ended) return;
+    if (bufferIndex >= gm::native::mtl::kMaxBufferBindings) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setIntersectionFunctionTable index exceeds max buffer bindings")];
+        return;
+    }
+    if (intersectionFunctionTable != nil &&
+        (![intersectionFunctionTable isKindOfClass:[GarnetNativeIntersectionFunctionTable class]] ||
+         [(GarnetNativeIntersectionFunctionTable *)intersectionFunctionTable device] != _device)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid intersection function table or device")];
+        return;
+    }
+    auto *ift = static_cast<GarnetNativeIntersectionFunctionTable *>(intersectionFunctionTable);
+    uint64_t outVA = 0ull;
+    uint64_t outLen = 0ull;
+    if (!gm::native::vft::validate_vft_bind_slot(
+            ift ? [ift gmBaseGpuVA] : 0ull,
+            ift ? [ift gmByteSize] : 0ull,
+            static_cast<uint32_t>(bufferIndex),
+            static_cast<uint32_t>(gm::native::mtl::kMaxBufferBindings),
+            outVA,
+            outLen)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid intersection function table VA, size, or slot")];
+        return;
+    }
+    auto &slot = _slots[bufferIndex];
+    slot.buffer = nil;
+    slot.baseVA = outVA;
+    slot.effectiveVA = outVA;
+    slot.tensorVA = 0ull;
+    slot.offset = 0ull;
+    slot.length = outLen;
+    slot.isTransient = false;
+    slot.inlineBytes.clear();
+    slot.cpuPtr = nullptr;
+    if (ift) {
+        [_cmdBuf gmRetainInFlight:ift];
+    }
+    if (bufferIndex + 1u > _maxBoundSlotPlusOne) {
+        _maxBoundSlotPlusOne = static_cast<uint32_t>(bufferIndex + 1u);
+    }
+}
+
+- (void)setIntersectionFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)intersectionFunctionTables
+                      withBufferRange:(NSRange)range {
+    if (_ended || !intersectionFunctionTables) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setIntersectionFunctionTable:intersectionFunctionTables[i]
+                             atBufferIndex:(range.location + i)];
+    }
+}
+
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (_ended) {
+        return;
+    }
+    std::string err;
+    if (index >= gm::native::mtl::kMaxBufferBindings) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid setBytes index")];
+        return;
+    }
+    if (index == gm::native::rt::kNativeRtSidecarSlot && _rtSidecarOwnerSlot >= 0) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"RT sidecar slot 30 is reserved by the bound acceleration structure")];
+        return;
+    }
+    const auto st = gm::native::mtl::validate_set_bytes(
+        static_cast<uint32_t>(index),
+        bytes != nullptr,
+        static_cast<uint64_t>(length),
+        err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            gm::native::objc_detail::status_to_err_code(st),
+            [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+
+    uint64_t gpuVA = 0ull;
+    NSError *allocErr = nil;
+    if (![_cmdBuf gmAllocateTransientBytes:bytes
+                                    length:static_cast<uint64_t>(length)
+                                  outGpuVA:gpuVA
+                                     error:&allocErr]) {
+        [_cmdBuf gmRecordEncodeError:allocErr ?: gm::native::mtl::make_native_objc_error(
+            4, @"setBytes transient upload failed")];
+        return;
+    }
+
+    auto &slot = _slots[index];
+    slot.buffer = nil;
+    slot.baseVA = gpuVA;
+    slot.effectiveVA = gpuVA;
+    slot.tensorVA = 0;
+    slot.offset = 0ull;
+    slot.length = static_cast<uint64_t>(length);
+    slot.isTransient = true;
+    slot.inlineBytes.assign(static_cast<const uint8_t *>(bytes),
+                            static_cast<const uint8_t *>(bytes) + length);
+    slot.cpuPtr = slot.inlineBytes.data();
+    if (index + 1u > _maxBoundSlotPlusOne) {
+        _maxBoundSlotPlusOne = static_cast<uint32_t>(index + 1u);
+    }
+}
+
+- (NSError *)gmSnapshotImages:(gm::native::mtl::ComputeDispatchItem &)item {
+    using namespace gm::native;
+    using mtl::make_native_objc_error;
+    const auto resources = [_pipeline gmFunction].gmComputeResources;
+    if (resources.unsupported)
+        return make_native_objc_error(1, @"unsupported compute resource layout");
+    if (!resources.hasImages) return nil;
+
+    auto core = [_cmdBuf gmCore];
+    mtl::ComputeImageTable table;
+    if (!core || !core->runner ||
+        !table.init(item.bufferVAs.data(), _maxBoundSlotPlusOne, core->runner->zero_page_va(),
+                    item.local, item.groups, item.grid))
+        return make_native_objc_error(5, @"invalid image dispatch table");
+    for (size_t i = 0; i < _maxBoundSlotPlusOne; ++i)
+        table.setLength(i, (resources.tensors.descriptorMask & (1u << i))
+                               ? sizeof(NativeTensorGpuDescriptor) : _slots[i].length - _slots[i].offset);
+
+    NSError *error = nil;
+    for (size_t i = 0; i < kNativeComputeTexDescLimit; ++i) {
+        const uint8_t access = resources.textureAccess[i];
+        if (!access) continue;
+        id texObject = _textures[i];
+        const NSUInteger required = ((access & 1) ? MTLTextureUsageShaderRead : 0) |
+                                    ((access & 2) ? MTLTextureUsageShaderWrite : 0);
+        if ([texObject isKindOfClass:GarnetNativeSparseTexture.class]) {
+            GarnetNativeSparseTexture *sparse = static_cast<GarnetNativeSparseTexture *>(texObject);
+            uint32_t desc[8];
+            if ((sparse.usage && (sparse.usage & required) != required) ||
+                ![sparse gmBuildSqImgRsrc:desc error:&error] ||
+                !write_texture_descriptor(table.bytes, sizeof(table.bytes), i, desc))
+                return error ?: make_native_objc_error(5, @"invalid sparse compute texture");
+            item.sparseTextures.push_back(sparse);
+            continue;
+        }
+        GarnetNativeTexture *tex = static_cast<GarnetNativeTexture *>(texObject);
+        if (!tex || tex.textureType != MTLTextureType2D || tex.sampleCount != 1 || tex.framebufferOnly ||
+            tex.iosurface || [tex isAliasable] || [tex.parentTexture isAliasable] ||
+            (tex.usage && (tex.usage & required) != required) ||
+            ((access & 2) && ([tex gmValidatedDesc].is_depth || [tex gmValidatedDesc].is_stencil)))
+            return make_native_objc_error(5, [NSString stringWithFormat:@"missing or incompatible texture %zu", i]);
+        uint32_t desc[8];
+        if (![tex gmBuildSqImgRsrc:desc error:&error] ||
+            !write_texture_descriptor(table.bytes, sizeof(table.bytes), i, desc))
+            return error ?: make_native_objc_error(4, @"invalid compute texture descriptor");
+        item.textures.push_back(tex);
+    }
+    for (size_t i = 0; i < kNativeComputeSampDescLimit; ++i) {
+        if (!(resources.samplerMask & (1u << i))) continue;
+        if (!_samplers[i]) return make_native_objc_error(5, @"missing compute sampler");
+        uint32_t desc[4];
+        [_samplers[i] gmCopySqImgSamp:desc];
+        if (!write_sampler_descriptor(table.bytes, sizeof(table.bytes), i, desc))
+            return make_native_objc_error(4, @"invalid compute sampler descriptor");
+    }
+    if (resources.hasInlineSamplers) {
+        gm::native::NativeSamplerDesc desc;
+        uint32_t words[4] = {};
+        std::string samplerError;
+        if (!core->surfaceCtx.build_sampler_descriptor(desc, words, samplerError))
+            return make_native_objc_error(4, [NSString stringWithUTF8String:samplerError.c_str()]);
+        constexpr size_t inlineOffset = kNativeComputeSampDescBase +
+            (gm::air::kGmInlineSamplerSlotBase - gm::air::kGmSamplerSlotBase) * kNativeComputeSampDescStride;
+        std::memcpy(table.bytes + inlineOffset, words, sizeof(words));
+    }
+    if (![_cmdBuf gmAllocateTransientBytes:table.bytes length:sizeof(table.bytes)
+                                  outGpuVA:item.imageTableVA error:&error])
+        return error ?: make_native_objc_error(4, @"image table allocation failed");
+    return nil;
+}
+
+- (void)gmSnapshotAndAppendItem:(gm::native::mtl::ComputeDispatchItem &)item {
+    item.pipeline = _pipeline;
+    item.dynamicLdsBytes = _dynamicTgBytes;
+    item.bufferVAs.resize(_maxBoundSlotPlusOne, 0ull);
+    item.bindingRefs.reserve(_maxBoundSlotPlusOne);
+    uint32_t tensorMask = 0;
+    for (uint32_t i = 0u; i < _maxBoundSlotPlusOne; ++i) {
+        const uint64_t tensor = _slots[i].tensorVA;
+        if (tensor) tensorMask |= 1u << i;
+        item.bufferVAs[i] = tensor ? tensor : _slots[i].effectiveVA;
+        if (_slots[i].baseVA != 0ull) {
+            item.bindingRefs.push_back(
+                {_slots[i].baseVA, _slots[i].offset, _slots[i].length});
+        }
+        if (_slots[i].buffer) {
+            item.retainedBuffers.push_back(_slots[i].buffer);
+        }
+    }
+    if (tensorMask != [_pipeline gmFunction].gmComputeResources.tensors.mask) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"missing or stale tensor binding")];
+        return;
+    }
+    if (NSError *error = [self gmSnapshotImages:item]) {
+        [_cmdBuf gmRecordEncodeError:error];
+        return;
+    }
+    [_cmdBuf gmAppendComputeDispatch:std::move(item)];
+}
+
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
+       threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_ended) {
+        return;
+    }
+    if (!_pipeline) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            4, @"dispatchThreadgroups called without compute pipeline state")];
+        return;
+    }
+
+    /* MLX Metal 3 WMMA fast-path (default ON outside WindowServer; GARNET_MLX_WMMA=0 disables). */
+    if (![_pipeline gmFunction].gmComputeResources.tensors.mask &&
+        gm::native::native_ai_wmma_enabled(gm::native::mtl::is_current_process_window_server(),
+                                           std::getenv("GARNET_MLX_WMMA"))) {
+        gm::native::NativeWmmaKernelMatch match;
+        if ([_pipeline gmMatchesMlxWmma:match]) {
+            uint32_t boundMask = 0u;
+            for (uint32_t i = 0u; i < _maxBoundSlotPlusOne && i < 31u; ++i) {
+                if (_slots[i].effectiveVA != 0ull) boundMask |= (1u << i);
+            }
+            constexpr uint32_t kMlxMask = (1u << 0u) | (1u << 1u) | (1u << 3u) | (1u << 4u);
+            if ((boundMask & kMlxMask) == kMlxMask &&
+                _slots[4].cpuPtr && _slots[4].length >= sizeof(gm::native::NativeMlxGemmParams)) {
+                auto core = [_cmdBuf gmCore];
+                gm_native_gpu_profile_t prof{};
+                if (core) {
+                    std::lock_guard<std::mutex> rl(core->runnerMutex);
+                    if (core->runner && core->runner->is_initialized()) {
+                        prof = core->runner->gpu_profile();
+                    }
+                }
+                gm::native::NativeWmmaDispatchInput win{};
+                win.params_ptr = _slots[4].cpuPtr;
+                win.params_len = static_cast<size_t>(_slots[4].length);
+                win.orig_grid_x = static_cast<uint32_t>(threadgroupsPerGrid.width);
+                win.orig_grid_y = static_cast<uint32_t>(threadgroupsPerGrid.height);
+                win.orig_grid_z = static_cast<uint32_t>(threadgroupsPerGrid.depth);
+                win.a_va = _slots[0].baseVA;
+                win.a_off = _slots[0].offset;
+                win.a_len = _slots[0].length;
+                win.b_va = _slots[1].baseVA;
+                win.b_off = _slots[1].offset;
+                win.b_len = _slots[1].length;
+                win.d_va = _slots[3].baseVA;
+                win.d_off = _slots[3].offset;
+                win.d_len = _slots[3].length;
+                win.d_aliases_a_or_b = (_slots[3].baseVA == _slots[0].baseVA) ||
+                                       (_slots[3].baseVA == _slots[1].baseVA);
+
+                gm::native::NativeWmmaDispatchPlan plan;
+                if (gm::native::native_ai_wmma_plan_dispatch(match, prof, win, plan)) {
+                    uint8_t dtTag = gm::native::mtl::wmma_dtype_to_meta_enum(match.dtype);
+                    gm::native::NativeMlxWmmaCompileDesc desc{};
+                    desc.dtype_tag = dtTag;
+                    desc.trans_a = match.trans_a;
+                    desc.trans_b = match.trans_b;
+                    desc.aligned_64x64x32 = plan.aligned_64x64x32;
+                    desc.tile_128x128 = plan.tile_128x128;
+                    desc.output_fp32 = match.output_fp32;
+                    desc.has_bias = false;
+                    desc.apply_relu = false;
+                    desc.accum_fp16 = false;
+                    desc.name = plan.bundle_entry_name;
+
+                    gm::native::NativeCompiledKernel wmmaKernel;
+                    NSError *wErr = nil;
+                    uint64_t pushVA = 0ull;
+                    if (dtTag != 0xFFu &&
+                        [_pipeline gmGetMlxWmmaKernelWithDesc:desc outKernel:wmmaKernel error:&wErr] &&
+                        [_cmdBuf gmAllocateTransientBytes:&plan.push
+                                                   length:sizeof(plan.push)
+                                                 outGpuVA:pushVA
+                                                    error:&wErr]) {
+                        std::vector<uint64_t> vas = {
+                            plan.a_effective_va,
+                            plan.b_effective_va,
+                            plan.d_effective_va,
+                            pushVA,
+                        };
+                        std::vector<gm::native::mtl::BindingRef> refs = {
+                            {_slots[0].baseVA, _slots[0].offset, _slots[0].length},
+                            {_slots[1].baseVA, _slots[1].offset, _slots[1].length},
+                            {_slots[3].baseVA, _slots[3].offset, _slots[3].length},
+                            {pushVA, 0ull, sizeof(plan.push)},
+                        };
+                        std::vector<GarnetNativeBuffer *> ret;
+                        if (_slots[0].buffer) ret.push_back(_slots[0].buffer);
+                        if (_slots[1].buffer) ret.push_back(_slots[1].buffer);
+                        if (_slots[3].buffer) ret.push_back(_slots[3].buffer);
+                        [_cmdBuf gmAppendPrebuiltKernelDispatch:wmmaKernel
+                                                          local:plan.threads
+                                                         groups:plan.groups
+                                                      bufferVAs:vas
+                                                    bindingRefs:refs
+                                                retainedBuffers:ret
+                                                       usedWmma:YES];
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    std::string err;
+    const auto st = gm::native::mtl::validate_dispatch_threadgroups(
+        threadgroupsPerGrid.width, threadgroupsPerGrid.height, threadgroupsPerGrid.depth,
+        threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth,
+        static_cast<uint32_t>(_pipeline.maxTotalThreadsPerThreadgroup), err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            gm::native::objc_detail::status_to_err_code(st),
+            [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+
+    gm::native::mtl::ComputeDispatchItem item;
+    item.local[0] = static_cast<uint32_t>(threadsPerThreadgroup.width);
+    item.local[1] = static_cast<uint32_t>(threadsPerThreadgroup.height);
+    item.local[2] = static_cast<uint32_t>(threadsPerThreadgroup.depth);
+    item.groups[0] = static_cast<uint32_t>(threadgroupsPerGrid.width);
+    item.groups[1] = static_cast<uint32_t>(threadgroupsPerGrid.height);
+    item.groups[2] = static_cast<uint32_t>(threadgroupsPerGrid.depth);
+    item.useDispatchThreads = false;
+    item.isNonUniform = false;
+    [self gmSnapshotAndAppendItem:item];
+}
+
+- (void)dispatchThreads:(MTLSize)threadsPerGrid
+  threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_ended) {
+        return;
+    }
+    if (!_pipeline) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            4, @"dispatchThreads called without compute pipeline state")];
+        return;
+    }
+
+    bool nonUniform = false;
+    std::string err;
+    const auto st = gm::native::mtl::validate_dispatch_threads(
+        threadsPerGrid.width, threadsPerGrid.height, threadsPerGrid.depth,
+        threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth,
+        static_cast<uint32_t>(_pipeline.maxTotalThreadsPerThreadgroup), nonUniform, err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            gm::native::objc_detail::status_to_err_code(st),
+            [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+
+    gm::native::mtl::ComputeDispatchItem item;
+    item.local[0] = static_cast<uint32_t>(threadsPerThreadgroup.width);
+    item.local[1] = static_cast<uint32_t>(threadsPerThreadgroup.height);
+    item.local[2] = static_cast<uint32_t>(threadsPerThreadgroup.depth);
+    item.grid[0] = static_cast<uint32_t>(threadsPerGrid.width);
+    item.grid[1] = static_cast<uint32_t>(threadsPerGrid.height);
+    item.grid[2] = static_cast<uint32_t>(threadsPerGrid.depth);
+    item.groups[0] = static_cast<uint32_t>((threadsPerGrid.width + item.local[0] - 1ull) / item.local[0]);
+    item.groups[1] = static_cast<uint32_t>((threadsPerGrid.height + item.local[1] - 1ull) / item.local[1]);
+    item.groups[2] = static_cast<uint32_t>((threadsPerGrid.depth + item.local[2] - 1ull) / item.local[2]);
+    item.useDispatchThreads = true;
+    item.isNonUniform = nonUniform;
+    [self gmSnapshotAndAppendItem:item];
+}
+
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (_ended) return;
+    uint32_t total = 0u;
+    if (!gm_native_validate_tgmem_set_static(_tgMemLengths, index, length,
+                                             static_cast<uint64_t>(_pipeline.staticThreadgroupMemoryLength), &total)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid threadgroup memory length/index or aggregate exceeds GFX12 LDS limit")];
+        return;
+    }
+    _tgMemLengths[index] = static_cast<uint32_t>(length);
+    _dynamicTgBytes = total;
+}
+
+- (void)useResource:(nullable id)resource usage:(MTLResourceUsage)usage {
+    if (_ended) return;
+    if (usage == 0u || (usage & ~(MTLResourceUsageRead | MTLResourceUsageWrite)) != 0u) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid useResource usage")];
+        return;
+    }
+    if (!resource) return;
+    bool ok = false;
+    if ([resource isKindOfClass:[GarnetNativeBuffer class]]) {
+        ok = [(GarnetNativeBuffer *)resource device] == _device;
+    } else if ([resource isKindOfClass:[GarnetNativeTexture class]]) {
+        ok = [(GarnetNativeTexture *)resource device] == _device;
+    } else if ([resource isKindOfClass:[GarnetNativeSparseTexture class]]) {
+        ok = [(GarnetNativeSparseTexture *)resource device] == _device;
+    } else if ([resource isKindOfClass:[GarnetNativeIndirectCommandBuffer class]]) {
+        ok = [(GarnetNativeIndirectCommandBuffer *)resource device] == _device;
+    } else if ([resource isKindOfClass:[GarnetNativeAccelerationStructure class]]) {
+        ok = [(GarnetNativeAccelerationStructure *)resource device] == _device;
+    } else if ([resource isKindOfClass:[GarnetNativeVisibleFunctionTable class]]) {
+        ok = [(GarnetNativeVisibleFunctionTable *)resource device] == _device;
+    } else if ([resource isKindOfClass:[GarnetNativeIntersectionFunctionTable class]]) {
+        ok = [(GarnetNativeIntersectionFunctionTable *)resource device] == _device;
+    }
+    if (!ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"useResource requires a compatible device resource")];
+        return;
+    }
+    [_cmdBuf gmRetainInFlight:resource];
+}
+
+- (void)useResources:(const id __unsafe_unretained *)resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage {
+    if (_ended) return;
+    if (count > 0u && !resources) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"useResources NULL array")];
+        return;
+    }
+    for (NSUInteger i = 0u; i < count; ++i) {
+        [self useResource:resources[i] usage:usage];
+    }
+}
+
+- (void)gmExecuteComputeIcb:(id)icbObj
+             indirectBuffer:(nullable id)indirectBuffer
+             indirectOffset:(NSUInteger)offset
+                      range:(NSRange)range
+                 isIndirect:(BOOL)isIndirect {
+    using namespace gm::native;
+    using namespace gm::native::mtl;
+    if (_ended) return;
+    if (!icbObj || ![icbObj isKindOfClass:[GarnetNativeIndirectCommandBuffer class]]) {
+        [_cmdBuf gmRecordEncodeError:make_native_objc_error(
+            5, @"executeCommandsInBuffer requires a valid GarnetNativeIndirectCommandBuffer")];
+        return;
+    }
+    GarnetNativeIndirectCommandBuffer *icb =
+        static_cast<GarnetNativeIndirectCommandBuffer *>(icbObj);
+    if (icb.device != _device) {
+        [_cmdBuf gmRecordEncodeError:make_native_objc_error(
+            5, @"compute ICB belongs to a different device")];
+        return;
+    }
+    const uint32_t ctypes = [icb gmCommandTypes];
+    if ((ctypes & NATIVE_ICB_CMD_MASK_COMPUTE) == 0u ||
+        (ctypes & NATIVE_ICB_CMD_MASK_RENDER) != 0u) {
+        [_cmdBuf gmRecordEncodeError:make_native_objc_error(
+            5, @"compute encoder cannot execute a render indirect command buffer")];
+        return;
+    }
+    if (NSError *de = [icb gmDeferredError]) {
+        [_cmdBuf gmRecordEncodeError:de];
+        return;
+    }
+    const uint32_t maxCmds = [icb gmMaxCommandCount];
+    uint32_t directLoc = 0u;
+    uint32_t directLen = 0u;
+    uint64_t indRangeVa = 0ull;
+    uint32_t flags = 0u;
+    if (isIndirect) {
+        if (!indirectBuffer ||
+            ![indirectBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
+            [_cmdBuf gmRecordEncodeError:make_native_objc_error(
+                5, @"executeCommandsInBuffer indirect buffer must be a buffer")];
+            return;
+        }
+        GarnetNativeBuffer *ib = static_cast<GarnetNativeBuffer *>(indirectBuffer);
+        if (ib.device != _device || offset > ib.length ||
+            sizeof(NativeIcbIndirectRange) > ib.length - offset) {
+            [_cmdBuf gmRecordEncodeError:make_native_objc_error(
+                5, @"invalid ICB indirect range buffer offset")];
+            return;
+        }
+        flags |= NATIVE_ICB_FLAG_USE_INDIRECT_RANGE;
+        indRangeVa = [ib gmBaseGpuVA] + static_cast<uint64_t>(offset);
+        [_cmdBuf gmRetainInFlight:ib];
+    } else {
+        if (range.location > maxCmds || range.length > maxCmds - range.location) {
+            [_cmdBuf gmRecordEncodeError:make_native_objc_error(
+                5, @"compute ICB execution range out of bounds")];
+            return;
+        }
+        directLoc = static_cast<uint32_t>(range.location);
+        directLen = static_cast<uint32_t>(range.length);
+        if (directLen == 0u) return;
+        /* Validate CPU-encoded Shared ICB slots only; Private ICB storage is never read on CPU. */
+        if ([icb gmCpuSlotAtIndex:directLoc] != nullptr) {
+            auto cpuSlotCore = [_cmdBuf gmCore];
+            for (uint32_t i = 0u; i < directLen; ++i) {
+                void *sp = [icb gmCpuSlotAtIndex:directLoc + i];
+                if (!sp) break;
+                const auto &slot = *static_cast<const NativeIcbComputeSlot *>(sp);
+                uint32_t slotMaxLds = GM_NATIVE_GFX12_MAX_LDS_BYTES;
+                if ((slot.flags & NATIVE_ICB_SLOT_FLAG_PIPELINE_SET) != 0u &&
+                    slot.pso_id < kNativeIcbMaxPsoCount && cpuSlotCore) {
+                    std::lock_guard<std::mutex> runLock(cpuSlotCore->runnerMutex);
+                    if (cpuSlotCore->icbPsoTableBO.gpu_va != 0ull &&
+                        cpuSlotCore->icbPsoTableBO.cpu &&
+                        slot.pso_id < cpuSlotCore->icbPsoCount) {
+                        const auto *pso = static_cast<const NativeIcbComputePsoMirror *>(
+                                              cpuSlotCore->icbPsoTableBO.cpu) +
+                                          slot.pso_id;
+                        const uint32_t static_blocks = (pso->rsrc2 >> 15u) & 0x1FFu;
+                        const uint32_t remaining =
+                            static_blocks >= GM_NATIVE_GFX12_MAX_LDS_BLOCKS
+                                ? 0u
+                                : (GM_NATIVE_GFX12_MAX_LDS_BLOCKS - static_blocks) * 512u;
+                        slotMaxLds = std::min<uint32_t>(slotMaxLds, pso->max_lds_bytes);
+                        slotMaxLds = std::min<uint32_t>(slotMaxLds, remaining);
+                    }
+                }
+                uint32_t reason = 0u;
+                const auto vst = native_icb_validate_cpu_compute_slot(
+                    slot, [icb gmMaxKernelBufferBindCount], slotMaxLds, &reason);
+                if (vst != NativeIcbStatus::Ok) {
+                    NSString *detail = @"invalid compute ICB command slot";
+                    if (reason == 1u) detail = @"compute ICB slot references invalid pipeline or command";
+                    else if (reason == 2u) detail = @"compute ICB slot has unsupported command kind";
+                    else if (reason == 3u || reason == 4u) detail = @"compute ICB threadgroup size invalid";
+                    else if (reason == 5u) detail = @"compute ICB threadgroup memory length not 16-byte aligned";
+                    else if (reason == 6u) detail = @"compute ICB threadgroup memory exceeds LDS limit";
+                    else if (reason == 7u) detail = @"compute ICB buffer binding exceeds descriptor limit";
+                    [_cmdBuf gmRecordEncodeError:make_native_objc_error(5, detail)];
+                    return;
+                }
+            }
+        }
+    }
+
+    uint32_t parentPsoId = 0u;
+    if ([icb gmInheritPipelineState]) {
+        if (!_pipeline) {
+            [_cmdBuf gmRecordEncodeError:make_native_objc_error(
+                5, @"inheritPipelineState requires parent compute pipeline state")];
+            return;
+        }
+        const uint64_t mirrorVA = [_pipeline gmEnsureIcbMirrorGpuVA];
+        const uint32_t pid = [_pipeline gmIcbPsoId];
+        if (mirrorVA == 0ull || pid == UINT32_MAX) {
+            [_cmdBuf gmRecordEncodeError:make_native_objc_error(
+                5, @"parent compute pipeline does not support indirect command buffers")];
+            return;
+        }
+        parentPsoId = pid;
+        flags |= NATIVE_ICB_FLAG_INHERIT_PIPELINE;
+    }
+    auto params = std::make_shared<gm::native::objc_detail::ComputeIcbExecParams>();
+    params->icb_va = [icb gmGpuAddress];
+    params->max_commands = maxCmds;
+    params->allowed_mask = ctypes & NATIVE_ICB_CMD_MASK_COMPUTE;
+    params->flags = flags;
+    params->parent_pso_id = parentPsoId;
+    params->direct_location = directLoc;
+    params->direct_length = directLen;
+    params->indirect_range_va = indRangeVa;
+    params->parent_vas.assign(kNativeIcbMaxBufferBindings, 0ull);
+    if ([icb gmInheritBuffers]) {
+        params->flags |= NATIVE_ICB_FLAG_INHERIT_BUFFERS;
+        for (uint32_t i = 0u; i < kNativeIcbMaxBufferBindings && i < _maxBoundSlotPlusOne; ++i) {
+            params->parent_vas[i] =
+                _slots[i].tensorVA ? _slots[i].tensorVA : _slots[i].effectiveVA;
+            if (_slots[i].buffer) [_cmdBuf gmRetainInFlight:_slots[i].buffer];
+        }
+    }
+    [_cmdBuf gmRetainInFlight:icb];
+    auto core = [_cmdBuf gmCore];
+    auto coreCopy = core;
+    __weak GarnetNativeCommandBuffer *weakCb = _cmdBuf;
+    [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+        bool unconfirmed = false;
+        NSError *err = gm::native::objc_detail::gmRunComputeIcbBlock(*coreCopy, *params, &unconfirmed);
+        if (unconfirmed) {
+            GarnetNativeCommandBuffer *cb = weakCb;
+            if (cb) [cb gmMarkRetirementUnconfirmed];
+        }
+        return err;
+    }];
+}
+
+- (void)executeCommandsInBuffer:(id)indirectCommandBuffer withRange:(NSRange)range {
+    [self gmExecuteComputeIcb:indirectCommandBuffer
+               indirectBuffer:nil
+               indirectOffset:0u
+                        range:range
+                   isIndirect:NO];
+}
+
+- (void)executeCommandsInBuffer:(id)indirectCommandBuffer
+                 indirectBuffer:(id)indirectBuffer
+             indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    [self gmExecuteComputeIcb:indirectCommandBuffer
+               indirectBuffer:indirectBuffer
+               indirectOffset:indirectBufferOffset
+                        range:NSMakeRange(0u, 0u)
+                   isIndirect:YES];
+}
+
+- (void)updateFence:(id)fence {
+    if (_ended) return;
+    if (!fence || ![fence isKindOfClass:[GarnetNativeFence class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"updateFence requires a valid GarnetNativeFence")];
+        return;
+    }
+    GarnetNativeFence *gf = static_cast<GarnetNativeFence *>(fence);
+    const uint64_t gen = [gf gmReserveNextGeneration];
+    [_cmdBuf gmAppendSignalFence:gf generation:gen];
+}
+
+- (void)waitForFence:(id)fence {
+    if (_ended) return;
+    if (!fence || ![fence isKindOfClass:[GarnetNativeFence class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"waitForFence requires a valid GarnetNativeFence")];
+        return;
+    }
+    GarnetNativeFence *gf = static_cast<GarnetNativeFence *>(fence);
+    const uint64_t gen = [gf gmPendingGeneration];
+    if (gen > 0ull) {
+        [_cmdBuf gmAppendWaitFence:gf generation:gen];
+    }
+}
+
+- (void)sampleCountersInBuffer:(id)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier {
+    if (_ended) {
+        return;
+    }
+    if (!sampleBuffer || ![sampleBuffer isKindOfClass:[GarnetNativeCounterSampleBuffer class]] ||
+        static_cast<GarnetNativeCounterSampleBuffer *>(sampleBuffer).device != _device) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"sampleCountersInBuffer requires a valid GarnetNativeCounterSampleBuffer")];
+        return;
+    }
+    GarnetNativeCounterSampleBuffer *csb =
+        static_cast<GarnetNativeCounterSampleBuffer *>(sampleBuffer);
+    uint64_t dstVA = 0ull;
+    NSError *err = nil;
+    if (![csb gmValidateSampleIndex:sampleIndex outGpuVA:dstVA error:&err]) {
+        [_cmdBuf gmRecordEncodeError:err ?: gm::native::mtl::make_native_objc_error(
+            5, @"sampleCountersInBuffer sampleIndex out of bounds")];
+        return;
+    }
+    [_cmdBuf gmAppendSampleTimestamp:csb
+                         sampleIndex:sampleIndex
+                            dstGpuVA:dstVA
+                               invL2:barrier];
+}
+
+- (void)endEncoding {
+    if (_ended) {
+        return;
+    }
+    _ended = YES;
+    auto endSamples = std::move(_endSampleTimestamps);
+    for (const auto &s : endSamples) {
+        [_cmdBuf gmAppendSampleTimestamp:s.sampleBuffer
+                             sampleIndex:s.sampleIndex
+                                dstGpuVA:s.dstGpuVA
+                                   invL2:NO];
+    }
+    [_cmdBuf gmEndActiveEncoder:self];
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeBlitCommandEncoder
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeBlitCommandEncoder {
+    GarnetNativeCommandBuffer *_cmdBuf;
+    std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
+    BOOL _ended;
+}
+
+- (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
+                               device:(GarnetDevice *)device {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _cmdBuf = cmdBuf;
+    _device = device;
+    _ended = NO;
+    return self;
+}
+
+- (void)gmSetEndSampleTimestamps:(std::vector<gm::native::mtl::PassSampleRequest>)endSamples {
+    _endSampleTimestamps = std::move(endSamples);
+}
+
+- (void)copyFromBuffer:(id)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+              toBuffer:(id)destinationBuffer
+     destinationOffset:(NSUInteger)destinationOffset
+                  size:(NSUInteger)size {
+    if (_ended) {
+        return;
+    }
+    if (![sourceBuffer isKindOfClass:[GarnetNativeBuffer class]] ||
+        ![destinationBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"copyFromBuffer requires valid GarnetNativeBuffer operands")];
+        return;
+    }
+    auto *src = static_cast<GarnetNativeBuffer *>(sourceBuffer);
+    auto *dst = static_cast<GarnetNativeBuffer *>(destinationBuffer);
+    gm::native::mtl::BufferCopyValidation v;
+    std::string err;
+    const auto st = gm::native::mtl::validate_buf_copy(
+        [src gmBaseGpuVA], static_cast<uint64_t>(src.length), static_cast<uint64_t>(sourceOffset),
+        [dst gmBaseGpuVA], static_cast<uint64_t>(dst.length), static_cast<uint64_t>(destinationOffset),
+        static_cast<uint64_t>(size), v, err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            gm::native::objc_detail::status_to_err_code(st),
+            [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+    if (v.is_noop) {
+        return;
+    }
+    gm::native::mtl::BlitCopyItem item;
+    item.srcBuf = src;
+    item.dstBuf = dst;
+    item.srcVA = v.src_va;
+    item.dstVA = v.dst_va;
+    item.size = v.size;
+    [_cmdBuf gmAppendBlitCopy:std::move(item)];
+}
+
+- (void)copyFromBuffer:(id)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin {
+    [self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset sourceBytesPerRow:sourceBytesPerRow
+        sourceBytesPerImage:sourceBytesPerImage sourceSize:sourceSize toTexture:destinationTexture
+        destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin
+        options:MTLBlitOptionNone];
+}
+
+- (void)copyFromBuffer:(id)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin
+                options:(MTLBlitOption)options {
+    if (_ended) return;
+    if (options || gm::native::mtl::has_stencil_aspect(destinationTexture)) {
+        gm::native::mtl::record_stencil_buffer_copy(
+            _cmdBuf, true, sourceBuffer, sourceOffset, sourceBytesPerRow, sourceBytesPerImage,
+            destinationTexture, destinationSlice, destinationLevel, destinationOrigin, sourceSize, options);
+        return;
+    }
+    gm::native::mtl::record_blit_buf_to_tex(
+        _cmdBuf, sourceBuffer, sourceOffset, sourceBytesPerRow, sourceBytesPerImage,
+        sourceSize, destinationTexture, destinationSlice, destinationLevel, destinationOrigin);
+}
+
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+    [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin
+        sourceSize:sourceSize toBuffer:destinationBuffer destinationOffset:destinationOffset
+        destinationBytesPerRow:destinationBytesPerRow destinationBytesPerImage:destinationBytesPerImage
+        options:MTLBlitOptionNone];
+}
+
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+                options:(MTLBlitOption)options {
+    if (_ended) return;
+    if (options || gm::native::mtl::has_stencil_aspect(sourceTexture)) {
+        gm::native::mtl::record_stencil_buffer_copy(
+            _cmdBuf, false, destinationBuffer, destinationOffset, destinationBytesPerRow, destinationBytesPerImage,
+            sourceTexture, sourceSlice, sourceLevel, sourceOrigin, sourceSize, options);
+        return;
+    }
+    gm::native::mtl::record_blit_tex_to_buf(
+        _cmdBuf, sourceTexture, sourceSlice, sourceLevel, sourceOrigin,
+        sourceSize, destinationBuffer, destinationOffset, destinationBytesPerRow,
+        destinationBytesPerImage);
+}
+
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin {
+    if (_ended) return;
+    if (gm::native::mtl::has_stencil_aspect(sourceTexture) ||
+        gm::native::mtl::has_stencil_aspect(destinationTexture)) {
+        gm::native::mtl::record_stencil_texture_copy(_cmdBuf, sourceTexture, sourceSlice, sourceLevel, sourceOrigin,
+            destinationTexture, destinationSlice, destinationLevel, destinationOrigin, sourceSize);
+        return;
+    }
+    gm::native::mtl::record_blit_tex_to_tex(
+        _cmdBuf, sourceTexture, sourceSlice, sourceLevel, sourceOrigin,
+        sourceSize, destinationTexture, destinationSlice, destinationLevel, destinationOrigin);
+}
+
+- (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value {
+    if (_ended) {
+        return;
+    }
+    if (![buffer isKindOfClass:[GarnetNativeBuffer class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"fillBuffer requires valid GarnetNativeBuffer operand")];
+        return;
+    }
+    auto *dst = static_cast<GarnetNativeBuffer *>(buffer);
+    gm::native::mtl::BufferFillValidation v;
+    std::string err;
+    const auto st = gm::native::mtl::validate_buf_fill(
+        [dst gmBaseGpuVA],
+        static_cast<uint64_t>(dst.length),
+        static_cast<uint64_t>(range.location),
+        static_cast<uint64_t>(range.length),
+        v, err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            gm::native::objc_detail::status_to_err_code(st),
+            [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+    if (v.is_noop) {
+        return;
+    }
+    gm::native::mtl::BlitFillItem item;
+    item.dstBuf = dst;
+    item.dstVA = v.dst_va;
+    item.size = v.size;
+    item.value = value;
+    [_cmdBuf gmAppendBlitFill:std::move(item)];
+}
+
+- (void)updateFence:(id)fence {
+    if (_ended) return;
+    if (!fence || ![fence isKindOfClass:[GarnetNativeFence class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"updateFence requires a valid GarnetNativeFence")];
+        return;
+    }
+    GarnetNativeFence *gf = static_cast<GarnetNativeFence *>(fence);
+    const uint64_t gen = [gf gmReserveNextGeneration];
+    [_cmdBuf gmAppendSignalFence:gf generation:gen];
+}
+
+- (void)waitForFence:(id)fence {
+    if (_ended) return;
+    if (!fence || ![fence isKindOfClass:[GarnetNativeFence class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"waitForFence requires a valid GarnetNativeFence")];
+        return;
+    }
+    GarnetNativeFence *gf = static_cast<GarnetNativeFence *>(fence);
+    const uint64_t gen = [gf gmPendingGeneration];
+    if (gen > 0ull) {
+        [_cmdBuf gmAppendWaitFence:gf generation:gen];
+    }
+}
+
+- (void)sampleCountersInBuffer:(id)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier {
+    if (_ended) {
+        return;
+    }
+    if (!sampleBuffer || ![sampleBuffer isKindOfClass:[GarnetNativeCounterSampleBuffer class]] ||
+        static_cast<GarnetNativeCounterSampleBuffer *>(sampleBuffer).device != _device) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"blit sampleCountersInBuffer requires a valid GarnetNativeCounterSampleBuffer")];
+        return;
+    }
+    GarnetNativeCounterSampleBuffer *csb =
+        static_cast<GarnetNativeCounterSampleBuffer *>(sampleBuffer);
+    uint64_t dstVA = 0ull;
+    NSError *err = nil;
+    if (![csb gmValidateSampleIndex:sampleIndex outGpuVA:dstVA error:&err]) {
+        [_cmdBuf gmRecordEncodeError:err ?: gm::native::mtl::make_native_objc_error(
+            5, @"blit sampleCountersInBuffer sampleIndex out of bounds")];
+        return;
+    }
+    [_cmdBuf gmAppendSampleTimestamp:csb
+                         sampleIndex:sampleIndex
+                            dstGpuVA:dstVA
+                               invL2:barrier];
+}
+
+- (void)endEncoding {
+    if (_ended) {
+        return;
+    }
+    _ended = YES;
+    auto endSamples = std::move(_endSampleTimestamps);
+    for (const auto &s : endSamples) {
+        [_cmdBuf gmAppendSampleTimestamp:s.sampleBuffer
+                             sampleIndex:s.sampleIndex
+                                dstGpuVA:s.dstGpuVA
+                                   invL2:NO];
+    }
+    [_cmdBuf gmEndActiveEncoder:self];
+}
+
+@end

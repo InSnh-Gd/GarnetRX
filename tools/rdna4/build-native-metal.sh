@@ -424,7 +424,13 @@ r_bad_dylib = subprocess.run(
 assert r_bad_dylib.returncode != 0, "poisoned libvulkan_radeon dylib bundle unexpectedly passed"
 PY
 
-    printf 'build-native-metal.sh: SELF-CHECK PASS (exports, CLI guards, Mesa archive checks, zero-SPV Pieces 1 & 2 verified)\n'
+    # 4. Verify pure-native file size limits, M3 test registrations, and manifest self-test.
+    local manifest_checker="${REPO_ROOT}/tools/ci/verify-native-manifests.py"
+    [ -f "${manifest_checker}" ] || fail "missing manifest checker: ${manifest_checker}"
+    python3 "${manifest_checker}" --self-test
+    python3 "${manifest_checker}" --repo-root "${REPO_ROOT}"
+
+    printf 'build-native-metal.sh: SELF-CHECK PASS (exports, CLI guards, Mesa archive checks, manifest gate, zero-SPV Pieces 1 & 2 verified)\n'
 }
 
 # ---------------------------------------------------------------------------
