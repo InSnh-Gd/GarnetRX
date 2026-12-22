@@ -12,6 +12,7 @@
 #include "gm_native_gfx_pure.h"
 #include "gm_native_gfx_state.h"
 #include "gm_native_mem.h"
+#include "gm_native_mesh_tess.h"
 #include "gm_native_surface.h"
 #include "gm_native_sync.h"
 
@@ -28,6 +29,8 @@ enum class NativeGfxDrawKind : uint8_t {
     Indexed         = 1u,
     Indirect        = 2u,
     IndexedIndirect = 3u,
+    MeshDirect      = 4u,
+    MeshIndirect    = 5u,
 };
 
 struct NativeGfxSurface {
@@ -87,6 +90,13 @@ struct NativeGfxDrawCall {
     /* Optional resource hazard accesses */
     std::vector<gm_native_bo_access_t> accesses;
     bool is_indirect_hazard = false;
+
+    /* Optional mesh-only draw plan and pass-1 pipeline (for >256-primitive 2-pass split). */
+    bool                           has_mesh_plan = false;
+    MeshDispatchPlan               mesh_plan = {};
+    MeshIndirectMultiDesc          mesh_indirect_desc = {};
+    bool                           has_mesh_pass1_pipeline = false;
+    gm_native_gfx_pipeline_state_t mesh_pass1_pipeline = {};
 };
 
 struct NativeGfxRenderPassSpec {
@@ -106,6 +116,7 @@ struct NativeGfxRenderPassSpec {
 
     /* Execution & TDR guard options */
     uint32_t max_draws_per_ib = GM_NATIVE_GFX_DEFAULT_MAX_DRAWS_PER_IB;
+    uint32_t required_scratch_bytes_per_wave = 0u;
     uint64_t timeout_ns = 5000000000ull;
     bool     emit_preamble = true;
     bool     emit_host_end_barrier = true;
@@ -216,13 +227,15 @@ private:
     std::string marketing_name_;
 
     NativeBo attr_ring_bo_ = {};
+    NativeBo mesh_scratch_ring_bo_ = {};
     NativeBo ring_offsets_bo_ = {};
     NativeBo border_color_bo_ = {};
     NativeBo zero_page_bo_ = {};
     NativeBo scratch_bo_ = {};
     std::vector<NativeBo> ib_chunks_;
 
-    bool ensure_gfx_scratch(uint32_t required_bpw, std::string &out_error);
+    bool ensure_gfx_scratch(uint32_t required_bpw, uint64_t timeout_ns, std::string &out_error);
+    bool ensure_mesh_scratch_ring(std::string &out_error);
 };
 
 } // namespace gm::native

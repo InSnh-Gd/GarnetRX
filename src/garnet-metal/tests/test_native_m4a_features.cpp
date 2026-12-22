@@ -168,15 +168,15 @@ void test_mesh_512_to_256_split_and_bounds() {
            "hw caps exact 256");
     EXPECT(plan.ge_max_output_per_subgroup == 256u, "GE_MAX_OUTPUT_PER_SUBGROUP == 256");
 
-    /* Case B: Metal 512 primitives -> 2-pass GFX12 NGG split (each pass <= 256). */
+    /* Case B: Metal 512 primitives / 256 verts -> 2-pass GFX12 NGG split (each pass <= 256). */
     req.max_output_primitives = 512u;
-    req.max_output_vertices = 384u;
-    EXPECT(plan_mesh_dispatch(&prof, req, plan) == MeshTessStatus::Ok, "512 prim / 384 vert split succeeds");
+    req.max_output_vertices = 256u;
+    EXPECT(plan_mesh_dispatch(&prof, req, plan) == MeshTessStatus::Ok, "512 prim / 256 vert split succeeds");
     EXPECT(plan.split_factor == 2u && plan.uses_ngg_split_emulation, "512 prim activates 2-pass split");
     EXPECT(plan.subpasses[0].prim_count == 256u && plan.subpasses[1].prim_count == 256u,
            "512 prims split into 256 + 256");
-    EXPECT(plan.subpasses[0].vert_count == 192u && plan.subpasses[1].vert_count == 192u,
-           "384 verts split into 192 + 192");
+    EXPECT(plan.subpasses[0].vert_count == 256u && plan.subpasses[1].vert_count == 256u,
+           "256 verts stay intact in both primitive subpasses");
     EXPECT(plan.hw_max_prims_per_subgroup <= 256u && plan.hw_max_verts_per_subgroup <= 256u,
            "each subpass strictly <= 256");
     EXPECT(plan.ge_max_output_per_subgroup <= 256u, "GE_MAX_OUTPUT_PER_SUBGROUP <= 256");
@@ -273,7 +273,7 @@ void test_mesh_tess_pm4_emit_and_validate() {
     mreq.mesh_threads[0] = 64u;   mreq.mesh_threads[1] = 1u;   mreq.mesh_threads[2] = 1u;
     mreq.grid_dims[0] = 16u;      mreq.grid_dims[1] = 8u;      mreq.grid_dims[2] = 1u;
     mreq.payload_bytes = 4096u;
-    mreq.max_output_vertices = 320u;
+    mreq.max_output_vertices = 256u;
     mreq.max_output_primitives = 400u; /* split_factor = 2 */
     mreq.topology = MeshOutputTopology::Triangle;
     MeshDispatchPlan mplan{};

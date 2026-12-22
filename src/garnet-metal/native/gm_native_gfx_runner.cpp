@@ -274,6 +274,88 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                 &enc, d.prim_type, d.index_type, d.index_va, d.max_index_count,
                 d.indirect_va, d.base_vtx_sh_reg, d.base_inst_sh_reg, h_ptr);
             break;
+        case NativeGfxDrawKind::MeshDirect:
+        case NativeGfxDrawKind::MeshIndirect: {
+            if (!d.has_mesh_plan || !d.mesh_plan.valid) {
+                out_result.error = "mesh draw missing valid MeshDispatchPlan";
+                return false;
+            }
+            if (!gm_native_gfx_encoder_end_batch(&enc)) {
+                out_result.error = "IB flush failed before mesh draw";
+                return false;
+            }
+            std::string merr;
+            if (emit_mesh_state_pm4(enc.chain, d.mesh_plan, &merr) != MeshTessStatus::Ok) {
+                out_result.error = merr.empty() ? "emit_mesh_state_pm4 failed" : merr;
+                return false;
+            }
+            ok = true;
+            for (uint32_t pass = 0u; pass < d.mesh_plan.split_factor; ++pass) {
+                if (emit_mesh_subpass_state_pm4(enc.chain, d.mesh_plan, pass, &merr) != MeshTessStatus::Ok) {
+                    out_result.error = merr.empty() ? "emit_mesh_subpass_state_pm4 failed" : merr;
+                    return false;
+                }
+                if (pass == 1u && d.has_mesh_pass1_pipeline && d.mesh_pass1_pipeline.gs_code_va != 0ull) {
+                    const auto &p1 = d.mesh_pass1_pipeline;
+                    const uint32_t gs_pgm_hi = static_cast<uint32_t>((p1.gs_code_va >> 40) & 0xFFu);
+                    const uint32_t gs_pgm_lo = static_cast<uint32_t>((p1.gs_code_va >> 8) & 0xFFFFFFFFu);
+                    const uint32_t gs_rsrc4 = p1.gs_rsrc4 ? p1.gs_rsrc4 : ((127u << 16) | (1u << 11) | 0x3FFu);
+                    if (!gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B218_SPI_SHADER_PGM_HI_ES, gs_pgm_hi) ||
+                        (p1.gs_rsrc3 != 0u &&
+                         !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B21C_SPI_SHADER_PGM_RSRC3_GS, p1.gs_rsrc3)) ||
+                        !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B220_SPI_SHADER_PGM_RSRC4_GS, gs_rsrc4) ||
+                        !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B224_SPI_SHADER_PGM_LO_ES, gs_pgm_lo) ||
+                        !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B228_SPI_SHADER_PGM_RSRC1_GS, p1.gs_rsrc1) ||
+                        !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B22C_SPI_SHADER_PGM_RSRC2_GS, p1.gs_rsrc2)) {
+                        out_result.error = "IB overflow switching mesh pass-1 shader";
+                        return false;
+                    }
+                    if (p1.ps_code_va != 0ull) {
+                        const uint32_t ps_pgm_lo = static_cast<uint32_t>((p1.ps_code_va >> 8) & 0xFFFFFFFFu);
+                        const uint32_t ps_pgm_hi = static_cast<uint32_t>((p1.ps_code_va >> 40) & 0xFFu);
+                        const uint32_t ps_rsrc4 = p1.ps_rsrc4 ? p1.ps_rsrc4 : ((1u << 10) | 0x3FFu);
+                        if ((p1.ps_rsrc3 != 0u &&
+                             !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B018_SPI_SHADER_PGM_RSRC3_PS, p1.ps_rsrc3)) ||
+                            !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B01C_SPI_SHADER_PGM_RSRC4_PS, ps_rsrc4) ||
+                            !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B020_SPI_SHADER_PGM_LO_PS, ps_pgm_lo) ||
+                            !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B024_SPI_SHADER_PGM_HI_PS, ps_pgm_hi) ||
+                            !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B028_SPI_SHADER_PGM_RSRC1_PS, p1.ps_rsrc1) ||
+                            !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B02C_SPI_SHADER_PGM_RSRC2_PS, p1.ps_rsrc2) ||
+                            !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B0C4_SPI_SHADER_GS_OUT_CONFIG_PS, p1.spi_gs_out_config_ps)) {
+                            out_result.error = "IB overflow switching mesh pass-1 PS shader";
+                            return false;
+                        }
+                        uint32_t ps_in_cntl = p1.spi_ps_in_control;
+                        if (p1.ps_wave32) ps_in_cntl |= (1u << 15);
+                        if (!gm_native_gfx_emit_set_ctx_reg(enc.chain, GM_NATIVE_R_028640_SPI_PS_IN_CONTROL, ps_in_cntl) ||
+                            !gm_native_gfx_emit_set_ctx_reg(enc.chain, GM_NATIVE_R_02865C_SPI_PS_INPUT_ENA, p1.spi_ps_input_ena) ||
+                            !gm_native_gfx_emit_set_ctx_reg(enc.chain, GM_NATIVE_R_028660_SPI_PS_INPUT_ADDR, p1.spi_ps_input_addr)) {
+                            out_result.error = "IB overflow switching mesh pass-1 PS input state";
+                            return false;
+                        }
+                        if (p1.num_ps_inputs > 0u &&
+                            !gm_native_gfx_emit_set_ctx_reg_seq(enc.chain, GM_NATIVE_R_028664_SPI_PS_INPUT_CNTL_0,
+                                                                p1.spi_ps_input_cntl,
+                                                                std::min<uint32_t>(p1.num_ps_inputs, 32u))) {
+                            out_result.error = "IB overflow switching mesh pass-1 PS input cntl";
+                            return false;
+                        }
+                    }
+                }
+                const MeshTessStatus dst_st =
+                    (d.kind == NativeGfxDrawKind::MeshDirect)
+                        ? emit_dispatch_mesh_direct_pass_pm4(enc.chain, d.mesh_plan, pass, &merr)
+                        : emit_dispatch_mesh_indirect_multi_pass_pm4(enc.chain, d.mesh_plan, pass,
+                                                                     d.mesh_indirect_desc, &merr);
+                if (dst_st != MeshTessStatus::Ok) {
+                    out_result.error = merr.empty() ? "mesh draw packet emission failed" : merr;
+                    ok = false;
+                    break;
+                }
+            }
+            gm_native_gfx_encoder_reset_shadow(&enc);
+            break;
+        }
         }
         if (!ok) {
             out_result.error = "draw packet emission failed (or IB chain exhausted)";
@@ -542,6 +624,8 @@ void NativeGfxRunner::shutdown() {
             impl_->pool->recycle(scratch_bo_);
         if (ring_offsets_bo_.gpu_va != 0ull)
             impl_->pool->recycle(ring_offsets_bo_);
+        if (mesh_scratch_ring_bo_.gpu_va != 0ull)
+            impl_->pool->recycle(mesh_scratch_ring_bo_);
         if (attr_ring_bo_.gpu_va != 0ull)
             impl_->pool->recycle(attr_ring_bo_);
         if (border_color_bo_.gpu_va != 0ull)
@@ -569,6 +653,7 @@ void NativeGfxRunner::shutdown() {
     ib_chunks_.clear();
     scratch_bo_ = {};
     ring_offsets_bo_ = {};
+    mesh_scratch_ring_bo_ = {};
     attr_ring_bo_ = {};
     border_color_bo_ = {};
     zero_page_bo_ = {};
@@ -579,20 +664,52 @@ void NativeGfxRunner::shutdown() {
     initialized_ = false;
 }
 
-bool NativeGfxRunner::ensure_gfx_scratch(uint32_t required_bpw, std::string &out_error) {
+bool NativeGfxRunner::ensure_gfx_scratch(uint32_t required_bpw,
+                                         uint64_t timeout_ns,
+                                         std::string &out_error) {
 #ifndef HAVE_AMDGPU_DARWIN
     (void)required_bpw;
+    (void)timeout_ns;
     out_error = "ensure_gfx_scratch requires macOS build with HAVE_AMDGPU_DARWIN";
     return false;
 #else
     if (required_bpw == 0u)
         return true;
-    const uint64_t total_bytes =
-        static_cast<uint64_t>(required_bpw) * static_cast<uint64_t>(gpu_profile_.max_scratch_waves);
-    if (scratch_bo_.gpu_va != 0ull && scratch_bo_.size >= total_bytes)
+    const uint32_t aligned_bpw =
+        gm_native_align_scratch_bytes_per_wave(&gpu_profile_, required_bpw);
+    if (aligned_bpw == 0u) {
+        out_error = "GFX12 scratch bytes per wave overflow or invalid granularity";
+        return false;
+    }
+    uint32_t tmpring = 0u;
+    uint64_t total_bytes = 0ull;
+    if (!gm_native_derive_scratch_tmpring_size(&gpu_profile_,
+                                               gpu_profile_.max_scratch_waves,
+                                               aligned_bpw,
+                                               &tmpring,
+                                               &total_bytes) ||
+        tmpring == 0u || total_bytes == 0ull) {
+        out_error = "failed to derive GFX12 SPI_TMPRING_SIZE";
+        return false;
+    }
+    if (scratch_bo_.gpu_va != 0ull && scratch_bo_.size >= total_bytes) {
+        preamble_cfg_.gfx_scratch_va = scratch_bo_.gpu_va;
+        preamble_cfg_.gfx_scratch_bpw = aligned_bpw;
         return true;
-    if (scratch_bo_.gpu_va != 0ull)
+    }
+    if (scratch_bo_.gpu_va != 0ull) {
+        auto is_complete = [this](uint64_t s) { return gfx_seqno_tag_ge(completed_seq(), s); };
+        auto wait_one = [this](uint64_t s, uint64_t rem_ns) {
+            std::string werr;
+            return wait_seqno(s, rem_ns, werr);
+        };
+        if (!impl_->ib_ring.drain_all(is_complete, wait_one, timeout_ns)) {
+            out_error = "GFX queue did not drain before scratch reallocation";
+            return false;
+        }
         impl_->pool->recycle(scratch_bo_);
+        scratch_bo_ = {};
+    }
     bool reused = false;
     if (!impl_->pool->acquire(total_bytes, kPageBytes, MemDomain::Vram,
                               kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeNc,
@@ -600,7 +717,37 @@ bool NativeGfxRunner::ensure_gfx_scratch(uint32_t required_bpw, std::string &out
         return false;
     }
     preamble_cfg_.gfx_scratch_va = scratch_bo_.gpu_va;
-    preamble_cfg_.gfx_scratch_bpw = required_bpw;
+    preamble_cfg_.gfx_scratch_bpw = aligned_bpw;
+    return true;
+#endif
+}
+
+bool NativeGfxRunner::ensure_mesh_scratch_ring(std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    out_error = "ensure_mesh_scratch_ring requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (mesh_scratch_ring_bo_.gpu_va != 0ull)
+        return true;
+    constexpr uint64_t kMeshScratchRingBytes = 1024ull * 1024ull; /* 1 MiB lazy mesh scratch ring */
+    bool reused = false;
+    if (!impl_->pool->acquire(kMeshScratchRingBytes, kPageBytes, MemDomain::Vram,
+                              kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeNc,
+                              false, 1ull, false, mesh_scratch_ring_bo_, &reused, out_error)) {
+        return false;
+    }
+    if (ring_offsets_bo_.cpu != nullptr) {
+        uint32_t scratch_desc[4] = {};
+        ac_build_raw_buffer_descriptor(GFX12,
+                                       impl_->rad_info.compiler_info.has_desc_resource_level,
+                                       mesh_scratch_ring_bo_.gpu_va,
+                                       mesh_scratch_ring_bo_.size,
+                                       scratch_desc);
+        /* ring_offsets_bo_ + 48 holds the mesh scratch ring V# (gm_mesa_gfx_mesh_tess.cpp). */
+        std::memcpy(static_cast<uint8_t *>(ring_offsets_bo_.cpu) + 48u,
+                    scratch_desc, sizeof(scratch_desc));
+        cpu_full_fence();
+    }
     return true;
 #endif
 }
@@ -843,6 +990,23 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         res.error = "NativeGfxRunner is not initialized";
         return res;
     }
+    for (const auto &d : spec.draws) {
+        if ((d.kind == NativeGfxDrawKind::MeshDirect ||
+             d.kind == NativeGfxDrawKind::MeshIndirect) &&
+            d.has_mesh_plan &&
+            (d.mesh_plan.vgt_shader_stages_en & kVgtStagesNggWaveIdEn) != 0u) {
+            if (!ensure_mesh_scratch_ring(res.error)) {
+                return res;
+            }
+            break;
+        }
+    }
+
+    if (spec.required_scratch_bytes_per_wave > 0u) {
+        if (!ensure_gfx_scratch(spec.required_scratch_bytes_per_wave, spec.timeout_ns, res.error)) {
+            return res;
+        }
+    }
 
     uint32_t ring_slot = 0u;
     auto is_complete = [this](uint64_t s) { return gfx_seqno_tag_ge(completed_seq(), s); };
@@ -873,6 +1037,15 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     }
 
     gm_native_gfx12_preamble_config_t pre = preamble_cfg_;
+    if (spec.required_scratch_bytes_per_wave > 0u) {
+        const uint32_t aligned_bpw = gm_native_align_scratch_bytes_per_wave(
+            &gpu_profile_, spec.required_scratch_bytes_per_wave);
+        pre.gfx_scratch_bpw = aligned_bpw;
+        pre.gfx_scratch_va = scratch_bo_.gpu_va;
+    } else {
+        pre.gfx_scratch_bpw = 0u;
+        pre.gfx_scratch_va = 0ull;
+    }
     NativeGfxRenderPassSpec eff_spec = spec;
     if (preamble_cfg_.wa.is_chip_rev_0)
         eff_spec.wa.is_chip_rev_0 = true;

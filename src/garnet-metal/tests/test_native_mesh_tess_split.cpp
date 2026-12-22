@@ -477,7 +477,12 @@ void test_mesh_state_and_dispatch_encoding() {
                                      static_cast<uint32_t>(xyz_ib.size()));
     check(emit_dispatch_taskmesh_gfx_pm4(&xyz_chain, plan, tdesc_no_xyz) == MeshTessStatus::Ok,
           "emit taskmesh with XYZ_DIM disabled");
-    const std::vector<Packet> xyz_pkts = parse_packets(xyz_chain);
+    const std::vector<Packet> xyz_all = parse_packets(xyz_chain);
+    std::vector<Packet> xyz_pkts;
+    for (const Packet &pkt : xyz_all) {
+        if (pkt.opcode == kPm4OpDispatchTaskmeshGfx)
+            xyz_pkts.push_back(pkt);
+    }
     check(!xyz_pkts.empty() && xyz_pkts[0].payload[0] == ((ring_reg & 0xFFFFu) << 16u),
           "disabled XYZ_DIM clears XYZ_DIM_REG field");
     check(!xyz_pkts.empty() && xyz_pkts[0].payload[1] == 0u,
@@ -490,8 +495,23 @@ void test_mesh_state_and_dispatch_encoding() {
                                      static_cast<uint32_t>(direct_ib.size()));
     check(emit_dispatch_mesh_direct_pm4(&direct_chain, plan) == MeshTessStatus::Ok,
           "emit DISPATCH_MESH_DIRECT");
-    const std::vector<Packet> direct_pkts = parse_packets(direct_chain);
+    const std::vector<Packet> direct_all = parse_packets(direct_chain);
+    std::vector<Packet> direct_pkts;
+    std::vector<uint32_t> direct_exp_allocs;
+    for (const Packet &pkt : direct_all) {
+        if (pkt.opcode == kPm4OpDispatchMeshDirect) {
+            direct_pkts.push_back(pkt);
+        } else if (pkt.opcode == GM_NATIVE_PM4_OP_SET_SH_REG && pkt.payload_dw >= 2u &&
+                   (pkt.payload[0] & 0xFFFFu) ==
+                       gm_native_gfx12_sh_reg_off(kRegSpiShaderGsMeshletExpAlloc)) {
+            direct_exp_allocs.push_back(pkt.payload[1]);
+        }
+    }
     check(direct_pkts.size() == 2u, "split emits two DISPATCH_MESH_DIRECT packets");
+    check(direct_exp_allocs.size() == 2u &&
+              direct_exp_allocs[0] == plan.subpasses[0].spi_shader_gs_meshlet_exp_alloc &&
+              direct_exp_allocs[1] == plan.subpasses[1].spi_shader_gs_meshlet_exp_alloc,
+          "split DISPATCH_MESH_DIRECT emits per-subpass exp_alloc before each pass");
     for (const Packet &pkt : direct_pkts) {
         check(pkt.opcode == kPm4OpDispatchMeshDirect && pkt.payload_dw == 4u &&
                   pkt.payload[0] == 2u && pkt.payload[1] == 3u && pkt.payload[2] == 4u &&
@@ -517,9 +537,25 @@ void test_mesh_state_and_dispatch_encoding() {
                                      static_cast<uint32_t>(ind_ib.size()));
     check(emit_dispatch_mesh_indirect_multi_pm4(&ind_chain, plan, idesc) == MeshTessStatus::Ok,
           "emit DISPATCH_MESH_INDIRECT_MULTI");
-    const std::vector<Packet> ind_pkts = parse_packets(ind_chain);
+    const std::vector<Packet> ind_all = parse_packets(ind_chain);
+    std::vector<Packet> ind_pkts;
+    std::vector<uint32_t> ind_exp_allocs;
+    for (const Packet &pkt : ind_all) {
+        if (pkt.opcode == GM_NATIVE_PM4_OP_SET_BASE ||
+            pkt.opcode == kPm4OpDispatchMeshIndirectMulti) {
+            ind_pkts.push_back(pkt);
+        } else if (pkt.opcode == GM_NATIVE_PM4_OP_SET_SH_REG && pkt.payload_dw >= 2u &&
+                   (pkt.payload[0] & 0xFFFFu) ==
+                       gm_native_gfx12_sh_reg_off(kRegSpiShaderGsMeshletExpAlloc)) {
+            ind_exp_allocs.push_back(pkt.payload[1]);
+        }
+    }
     check(ind_pkts.size() == 4u, "split emits two SET_BASE+INDIRECT_MULTI pairs",
           std::to_string(ind_pkts.size()));
+    check(ind_exp_allocs.size() == 2u &&
+              ind_exp_allocs[0] == plan.subpasses[0].spi_shader_gs_meshlet_exp_alloc &&
+              ind_exp_allocs[1] == plan.subpasses[1].spi_shader_gs_meshlet_exp_alloc,
+          "split INDIRECT_MULTI emits per-subpass exp_alloc before each pass");
     if (ind_pkts.size() == 4u) {
         for (uint32_t pair = 0u; pair < 2u; ++pair) {
             const Packet &base = ind_pkts[pair * 2u];
@@ -554,7 +590,14 @@ void test_mesh_state_and_dispatch_encoding() {
                                      static_cast<uint32_t>(no_xyz_ib.size()));
     check(emit_dispatch_mesh_indirect_multi_pm4(&no_xyz_chain, plan, idesc_no_xyz) == MeshTessStatus::Ok,
           "emit indirect mesh with XYZ_DIM and draw index disabled");
-    const std::vector<Packet> no_xyz_pkts = parse_packets(no_xyz_chain);
+    const std::vector<Packet> no_xyz_all = parse_packets(no_xyz_chain);
+    std::vector<Packet> no_xyz_pkts;
+    for (const Packet &pkt : no_xyz_all) {
+        if (pkt.opcode == GM_NATIVE_PM4_OP_SET_BASE ||
+            pkt.opcode == kPm4OpDispatchMeshIndirectMulti) {
+            no_xyz_pkts.push_back(pkt);
+        }
+    }
     if (no_xyz_pkts.size() >= 2u) {
         const Packet &disp = no_xyz_pkts[1];
         check(disp.payload[1] == 0u,
@@ -632,15 +675,18 @@ void test_threadgroup_and_split_edges() {
           "vertex-only >256 split rejected (compiler unsupported)");
 
     req.max_output_primitives = 512u;
+    check(plan_mesh_dispatch(&prof, req, plan) == MeshTessStatus::VertexCountOverflow,
+          "512 prim / 384 vert rejected (compiler caps max_output_vertices <= 256)");
+    req.max_output_vertices = 256u;
     check(plan_mesh_dispatch(&prof, req, plan) == MeshTessStatus::Ok,
-          "512 prim / 384 vert compatibility split accepted");
+          "512 prim / 256 vert split accepted");
     check(plan.split_factor == 2u && plan.uses_ngg_split_emulation,
-          "512/384 activates 2-pass split");
+          "512/256 activates 2-pass split");
     check(plan.subpasses[0].prim_start == 0u && plan.subpasses[0].prim_count == 256u &&
               plan.subpasses[1].prim_start == 256u && plan.subpasses[1].prim_count == 256u,
-          "512/384 primitive windows stay [0..255] and [256..511]");
-    check(plan.subpasses[0].vert_count == 192u && plan.subpasses[1].vert_count == 192u,
-          "512/384 legacy vertex split preserved for shared test contract");
+          "512/256 primitive windows stay [0..255] and [256..511]");
+    check(plan.subpasses[0].vert_count == 256u && plan.subpasses[1].vert_count == 256u,
+          "512/256 keeps all 256 vertices in both primitive subpasses");
 
     int failures_before = g_fail;
     for (uint32_t prims = 1u; prims <= 512u; ++prims) {

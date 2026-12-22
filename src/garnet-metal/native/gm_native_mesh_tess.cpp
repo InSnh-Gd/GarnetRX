@@ -325,9 +325,10 @@ MeshTessStatus plan_mesh_dispatch(const gm_native_gpu_profile_t *prof,
         return fail_with(MeshTessStatus::PrimitiveCountOverflow,
                          "max_output_primitives must be in [1..512]", out_error);
     }
-    if (req.max_output_vertices == 0u || req.max_output_vertices > kMeshMetalMaxOutputVertices) {
+    if (req.max_output_vertices == 0u || req.max_output_vertices > kMeshGfx12NggMaxOutputVertices) {
         return fail_with(MeshTessStatus::VertexCountOverflow,
-                         "max_output_vertices must be in [1..512]", out_error);
+                         "max_output_vertices must be in [1..256] (GFX12 NGG compiler cap)",
+                         out_error);
     }
     const uint32_t min_verts = min_verts_for_topology(req.topology);
     if (req.max_output_vertices < min_verts) {
@@ -335,15 +336,9 @@ MeshTessStatus plan_mesh_dispatch(const gm_native_gpu_profile_t *prof,
                          "max_output_vertices smaller than minimum vertices for topology", out_error);
     }
 
-    /* Determine whether Metal 512 -> GFX12 NGG 256 split emulation is required. */
+    /* Determine whether Metal 512 -> GFX12 NGG 256 primitive split emulation is required. */
     const bool split_prims = req.max_output_primitives > kMeshGfx12NggMaxOutputPrimitives;
-    const bool split_verts = req.max_output_vertices > kMeshGfx12NggMaxOutputVertices;
-    if (split_verts && !split_prims) {
-        return fail_with(MeshTessStatus::VertexCountOverflow,
-                         "GFX12 NGG mesh max_vertices > 256 requires primitive split "
-                         "(compiler does not support vertex-only split)", out_error);
-    }
-    const bool need_split = split_prims || split_verts;
+    const bool need_split = split_prims;
     const uint32_t split_factor = need_split ? 2u : 1u;
 
     /* Check total mesh LDS budget including split emulation scratch. */
@@ -375,22 +370,20 @@ MeshTessStatus plan_mesh_dispatch(const gm_native_gpu_profile_t *prof,
         hw_max_prims = req.max_output_primitives;
     } else {
         /* Match the compiler's 256-primitive window: pass 0 is [0..255],
-         * pass 1 is [256..max_p-1]. Vertices stay in both passes when <= 256. */
+         * pass 1 is [256..max_p-1]. Vertices stay in both passes (<= 256). */
         const uint32_t p0 = (req.max_output_primitives > kMeshGfx12NggMaxOutputPrimitives)
                                 ? kMeshGfx12NggMaxOutputPrimitives
                                 : req.max_output_primitives;
         const uint32_t p1 = req.max_output_primitives - p0;
-        const uint32_t v0 = split_verts ? ((req.max_output_vertices + 1u) / 2u)
-                                        : req.max_output_vertices;
-        const uint32_t v1 = split_verts ? (req.max_output_vertices - v0)
-                                        : req.max_output_vertices;
+        const uint32_t v0 = req.max_output_vertices;
+        const uint32_t v1 = req.max_output_vertices;
         if (p0 > kMeshGfx12NggMaxOutputPrimitives || p1 > kMeshGfx12NggMaxOutputPrimitives ||
             v0 > kMeshGfx12NggMaxOutputVertices || v1 > kMeshGfx12NggMaxOutputVertices) {
             return fail_with(MeshTessStatus::PrimitiveCountOverflow,
                              "Internal split subpass exceeded 256 hardware NGG cap", out_error);
         }
         sp[0] = {0u, p0, 0u, v0};
-        sp[1] = {p0, p1, split_verts ? v0 : 0u, v1};
+        sp[1] = {p0, p1, 0u, v1};
         hw_max_prims = (p0 >= p1) ? p0 : p1;
         hw_max_verts = (v0 >= v1) ? v0 : v1;
     }
@@ -886,15 +879,18 @@ MeshTessStatus emit_mesh_subpass_state_pm4(gm_native_gfx_ib_chain_t *chain,
                                 sp.spi_shader_gs_meshlet_exp_alloc, out_error);
 }
 
-MeshTessStatus emit_dispatch_taskmesh_gfx_pm4(gm_native_gfx_ib_chain_t *chain,
-                                              const MeshDispatchPlan &plan,
-                                              const MeshTaskGfxDispatchDesc &desc,
-                                              std::string *out_error) {
+MeshTessStatus emit_dispatch_taskmesh_gfx_pass_pm4(gm_native_gfx_ib_chain_t *chain,
+                                                   const MeshDispatchPlan &plan,
+                                                   uint32_t subpass_index,
+                                                   const MeshTaskGfxDispatchDesc &desc,
+                                                   std::string *out_error) {
     if (!chain)
         return fail_with(MeshTessStatus::InvalidArg, "Invalid IB chain", out_error);
     const MeshTessStatus plan_status = validate_mesh_plan_for_emit(plan, out_error);
     if (plan_status != MeshTessStatus::Ok)
         return plan_status;
+    if (subpass_index >= plan.split_factor)
+        return fail_with(MeshTessStatus::InvalidArg, "Invalid mesh subpass index", out_error);
     if (!plan.uses_task_stage) {
         return fail_with(MeshTessStatus::InvalidArg,
                          "DISPATCH_TASKMESH_GFX requires a plan with object/task stage enabled", out_error);
@@ -916,21 +912,70 @@ MeshTessStatus emit_dispatch_taskmesh_gfx_pm4(gm_native_gfx_ib_chain_t *chain,
                          (desc.linear_dispatch_en ? kMeshTaskLinearDispatchEn : 0u);
     const uint32_t dw3 = GM_NATIVE_DI_SRC_SEL_AUTO_INDEX;
 
+    if (!gm_native_gfx_ib_maybe_split_for_draw(chain))
+        return fail_with(MeshTessStatus::IbOverflow, "IB split failed before DISPATCH_TASKMESH_GFX", out_error);
+    if (!gm_native_gfx_ib_reserve(chain, 4u))
+        return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting DISPATCH_TASKMESH_GFX", out_error);
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(kPm4OpDispatchTaskmeshGfx, 2u) |
+                                        GM_NATIVE_PM4_RESET_FILTER_CAM);
+    gm_native_gfx_ib_emit_dw(chain, dw1);
+    gm_native_gfx_ib_emit_dw(chain, dw2);
+    gm_native_gfx_ib_emit_dw(chain, dw3);
+    gm_native_gfx_ib_chunk_t *cur = gm_native_gfx_ib_active(chain);
+    if (cur)
+        cur->draws_emitted++;
+    chain->total_draws_emitted++;
+    return chain->overflowed ? fail_with(MeshTessStatus::IbOverflow, "IB overflow", out_error)
+                             : MeshTessStatus::Ok;
+}
+
+MeshTessStatus emit_dispatch_taskmesh_gfx_pm4(gm_native_gfx_ib_chain_t *chain,
+                                              const MeshDispatchPlan &plan,
+                                              const MeshTaskGfxDispatchDesc &desc,
+                                              std::string *out_error) {
+    if (!chain)
+        return fail_with(MeshTessStatus::InvalidArg, "Invalid IB chain", out_error);
+    const MeshTessStatus plan_status = validate_mesh_plan_for_emit(plan, out_error);
+    if (plan_status != MeshTessStatus::Ok)
+        return plan_status;
     for (uint32_t pass = 0u; pass < plan.split_factor; ++pass) {
-        if (!gm_native_gfx_ib_maybe_split_for_draw(chain))
-            return fail_with(MeshTessStatus::IbOverflow, "IB split failed before DISPATCH_TASKMESH_GFX", out_error);
-        if (!gm_native_gfx_ib_reserve(chain, 4u))
-            return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting DISPATCH_TASKMESH_GFX", out_error);
-        gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(kPm4OpDispatchTaskmeshGfx, 2u) |
-                                            GM_NATIVE_PM4_RESET_FILTER_CAM);
-        gm_native_gfx_ib_emit_dw(chain, dw1);
-        gm_native_gfx_ib_emit_dw(chain, dw2);
-        gm_native_gfx_ib_emit_dw(chain, dw3);
-        gm_native_gfx_ib_chunk_t *cur = gm_native_gfx_ib_active(chain);
-        if (cur)
-            cur->draws_emitted++;
-        chain->total_draws_emitted++;
+        if (plan.split_factor > 1u) {
+            const MeshTessStatus sp_st = emit_mesh_subpass_state_pm4(chain, plan, pass, out_error);
+            if (sp_st != MeshTessStatus::Ok)
+                return sp_st;
+        }
+        const MeshTessStatus st = emit_dispatch_taskmesh_gfx_pass_pm4(chain, plan, pass, desc, out_error);
+        if (st != MeshTessStatus::Ok)
+            return st;
     }
+    return MeshTessStatus::Ok;
+}
+
+MeshTessStatus emit_dispatch_mesh_direct_pass_pm4(gm_native_gfx_ib_chain_t *chain,
+                                                  const MeshDispatchPlan &plan,
+                                                  uint32_t subpass_index,
+                                                  std::string *out_error) {
+    if (!chain)
+        return fail_with(MeshTessStatus::InvalidArg, "Invalid IB chain", out_error);
+    const MeshTessStatus plan_status = validate_mesh_plan_for_emit(plan, out_error);
+    if (plan_status != MeshTessStatus::Ok)
+        return plan_status;
+    if (subpass_index >= plan.split_factor)
+        return fail_with(MeshTessStatus::InvalidArg, "Invalid mesh subpass index", out_error);
+
+    if (!gm_native_gfx_ib_maybe_split_for_draw(chain))
+        return fail_with(MeshTessStatus::IbOverflow, "IB split failed before DISPATCH_MESH_DIRECT", out_error);
+    if (!gm_native_gfx_ib_reserve(chain, 5u))
+        return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting DISPATCH_MESH_DIRECT", out_error);
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(kPm4OpDispatchMeshDirect, 3u));
+    gm_native_gfx_ib_emit_dw(chain, plan.effective_grid_dims[0]);
+    gm_native_gfx_ib_emit_dw(chain, plan.effective_grid_dims[1]);
+    gm_native_gfx_ib_emit_dw(chain, plan.effective_grid_dims[2]);
+    gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_DI_SRC_SEL_AUTO_INDEX);
+    gm_native_gfx_ib_chunk_t *cur = gm_native_gfx_ib_active(chain);
+    if (cur)
+        cur->draws_emitted++;
+    chain->total_draws_emitted++;
     return chain->overflowed ? fail_with(MeshTessStatus::IbOverflow, "IB overflow", out_error)
                              : MeshTessStatus::Ok;
 }
@@ -943,35 +988,31 @@ MeshTessStatus emit_dispatch_mesh_direct_pm4(gm_native_gfx_ib_chain_t *chain,
     const MeshTessStatus plan_status = validate_mesh_plan_for_emit(plan, out_error);
     if (plan_status != MeshTessStatus::Ok)
         return plan_status;
-
     for (uint32_t pass = 0u; pass < plan.split_factor; ++pass) {
-        if (!gm_native_gfx_ib_maybe_split_for_draw(chain))
-            return fail_with(MeshTessStatus::IbOverflow, "IB split failed before DISPATCH_MESH_DIRECT", out_error);
-        if (!gm_native_gfx_ib_reserve(chain, 5u))
-            return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting DISPATCH_MESH_DIRECT", out_error);
-        gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(kPm4OpDispatchMeshDirect, 3u));
-        gm_native_gfx_ib_emit_dw(chain, plan.effective_grid_dims[0]);
-        gm_native_gfx_ib_emit_dw(chain, plan.effective_grid_dims[1]);
-        gm_native_gfx_ib_emit_dw(chain, plan.effective_grid_dims[2]);
-        gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_DI_SRC_SEL_AUTO_INDEX);
-        gm_native_gfx_ib_chunk_t *cur = gm_native_gfx_ib_active(chain);
-        if (cur)
-            cur->draws_emitted++;
-        chain->total_draws_emitted++;
+        if (plan.split_factor > 1u) {
+            const MeshTessStatus sp_st = emit_mesh_subpass_state_pm4(chain, plan, pass, out_error);
+            if (sp_st != MeshTessStatus::Ok)
+                return sp_st;
+        }
+        const MeshTessStatus st = emit_dispatch_mesh_direct_pass_pm4(chain, plan, pass, out_error);
+        if (st != MeshTessStatus::Ok)
+            return st;
     }
-    return chain->overflowed ? fail_with(MeshTessStatus::IbOverflow, "IB overflow", out_error)
-                             : MeshTessStatus::Ok;
+    return MeshTessStatus::Ok;
 }
 
-MeshTessStatus emit_dispatch_mesh_indirect_multi_pm4(gm_native_gfx_ib_chain_t *chain,
-                                                     const MeshDispatchPlan &plan,
-                                                     const MeshIndirectMultiDesc &desc,
-                                                     std::string *out_error) {
+MeshTessStatus emit_dispatch_mesh_indirect_multi_pass_pm4(gm_native_gfx_ib_chain_t *chain,
+                                                          const MeshDispatchPlan &plan,
+                                                          uint32_t subpass_index,
+                                                          const MeshIndirectMultiDesc &desc,
+                                                          std::string *out_error) {
     if (!chain)
         return fail_with(MeshTessStatus::InvalidArg, "Invalid IB chain", out_error);
     const MeshTessStatus plan_status = validate_mesh_plan_for_emit(plan, out_error);
     if (plan_status != MeshTessStatus::Ok)
         return plan_status;
+    if (subpass_index >= plan.split_factor)
+        return fail_with(MeshTessStatus::InvalidArg, "Invalid mesh subpass index", out_error);
     if (desc.indirect_buffer_va == 0ull || !gm_native_va_is_canonical_48(desc.indirect_buffer_va)) {
         return fail_with(MeshTessStatus::NonCanonicalAddress,
                          "indirect_buffer_va must be non-zero canonical 48-bit VA", out_error);
@@ -1023,40 +1064,61 @@ MeshTessStatus emit_dispatch_mesh_indirect_multi_pm4(gm_native_gfx_ib_chain_t *c
         (desc.count_indirect_enable ? kMeshIndMultiCountIndirectEn : 0u) |
         (desc.disable_xyz_dim ? 0u : kMeshIndMultiXyzDimEn);
 
-    for (uint32_t pass = 0u; pass < plan.split_factor; ++pass) {
-        if (!gm_native_gfx_ib_maybe_split_for_draw(chain))
-            return fail_with(MeshTessStatus::IbOverflow, "IB split failed before DISPATCH_MESH_INDIRECT_MULTI", out_error);
-        /* Reserve SET_BASE (4 DW) + DISPATCH_MESH_INDIRECT_MULTI (9 DW) = 13 DW atomically. */
-        if (!gm_native_gfx_ib_reserve(chain, 13u))
-            return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting DISPATCH_MESH_INDIRECT_MULTI", out_error);
+    if (!gm_native_gfx_ib_maybe_split_for_draw(chain))
+        return fail_with(MeshTessStatus::IbOverflow, "IB split failed before DISPATCH_MESH_INDIRECT_MULTI", out_error);
+    /* Reserve SET_BASE (4 DW) + DISPATCH_MESH_INDIRECT_MULTI (9 DW) = 13 DW atomically. */
+    if (!gm_native_gfx_ib_reserve(chain, 13u))
+        return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting DISPATCH_MESH_INDIRECT_MULTI", out_error);
 
-        gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_SET_BASE, 2u));
-        gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_SET_BASE_DRAW_INDIRECT);
-        gm_native_gfx_ib_emit_dw(chain, static_cast<uint32_t>(desc.indirect_buffer_va & 0xFFFFFFFFull));
-        gm_native_gfx_ib_emit_dw(chain, static_cast<uint32_t>(desc.indirect_buffer_va >> 32u));
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_SET_BASE, 2u));
+    gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_SET_BASE_DRAW_INDIRECT);
+    gm_native_gfx_ib_emit_dw(chain, static_cast<uint32_t>(desc.indirect_buffer_va & 0xFFFFFFFFull));
+    gm_native_gfx_ib_emit_dw(chain, static_cast<uint32_t>(desc.indirect_buffer_va >> 32u));
 
-        gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(kPm4OpDispatchMeshIndirectMulti, 7u) |
-                                            GM_NATIVE_PM4_RESET_FILTER_CAM);
-        gm_native_gfx_ib_emit_dw(chain, desc.data_offset);
-        gm_native_gfx_ib_emit_dw(chain, dw2);
-        gm_native_gfx_ib_emit_dw(chain, dw3);
-        gm_native_gfx_ib_emit_dw(chain, desc.draw_count);
-        gm_native_gfx_ib_emit_dw(chain, desc.count_indirect_enable
-                                            ? static_cast<uint32_t>(desc.count_buffer_va & 0xFFFFFFFFull)
-                                            : 0u);
-        gm_native_gfx_ib_emit_dw(chain, desc.count_indirect_enable
-                                            ? static_cast<uint32_t>(desc.count_buffer_va >> 32u)
-                                            : 0u);
-        gm_native_gfx_ib_emit_dw(chain, desc.stride_bytes);
-        gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_DI_SRC_SEL_AUTO_INDEX);
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(kPm4OpDispatchMeshIndirectMulti, 7u) |
+                                        GM_NATIVE_PM4_RESET_FILTER_CAM);
+    gm_native_gfx_ib_emit_dw(chain, desc.data_offset);
+    gm_native_gfx_ib_emit_dw(chain, dw2);
+    gm_native_gfx_ib_emit_dw(chain, dw3);
+    gm_native_gfx_ib_emit_dw(chain, desc.draw_count);
+    gm_native_gfx_ib_emit_dw(chain, desc.count_indirect_enable
+                                        ? static_cast<uint32_t>(desc.count_buffer_va & 0xFFFFFFFFull)
+                                        : 0u);
+    gm_native_gfx_ib_emit_dw(chain, desc.count_indirect_enable
+                                        ? static_cast<uint32_t>(desc.count_buffer_va >> 32u)
+                                        : 0u);
+    gm_native_gfx_ib_emit_dw(chain, desc.stride_bytes);
+    gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_DI_SRC_SEL_AUTO_INDEX);
 
-        gm_native_gfx_ib_chunk_t *cur = gm_native_gfx_ib_active(chain);
-        if (cur)
-            cur->draws_emitted++;
-        chain->total_draws_emitted++;
-    }
+    gm_native_gfx_ib_chunk_t *cur = gm_native_gfx_ib_active(chain);
+    if (cur)
+        cur->draws_emitted++;
+    chain->total_draws_emitted++;
     return chain->overflowed ? fail_with(MeshTessStatus::IbOverflow, "IB overflow", out_error)
                              : MeshTessStatus::Ok;
+}
+
+MeshTessStatus emit_dispatch_mesh_indirect_multi_pm4(gm_native_gfx_ib_chain_t *chain,
+                                                     const MeshDispatchPlan &plan,
+                                                     const MeshIndirectMultiDesc &desc,
+                                                     std::string *out_error) {
+    if (!chain)
+        return fail_with(MeshTessStatus::InvalidArg, "Invalid IB chain", out_error);
+    const MeshTessStatus plan_status = validate_mesh_plan_for_emit(plan, out_error);
+    if (plan_status != MeshTessStatus::Ok)
+        return plan_status;
+    for (uint32_t pass = 0u; pass < plan.split_factor; ++pass) {
+        if (plan.split_factor > 1u) {
+            const MeshTessStatus sp_st = emit_mesh_subpass_state_pm4(chain, plan, pass, out_error);
+            if (sp_st != MeshTessStatus::Ok)
+                return sp_st;
+        }
+        const MeshTessStatus st =
+            emit_dispatch_mesh_indirect_multi_pass_pm4(chain, plan, pass, desc, out_error);
+        if (st != MeshTessStatus::Ok)
+            return st;
+    }
+    return MeshTessStatus::Ok;
 }
 
 MeshTessPm4ValidationResult validate_mesh_tess_pm4(const uint32_t *dwords, uint32_t len_dw) {

@@ -380,13 +380,29 @@ MeshTessStatus emit_mesh_subpass_state_pm4(gm_native_gfx_ib_chain_t *chain,
                                            uint32_t subpass_index,
                                            std::string *out_error = nullptr);
 
+/* Single-pass emitters for GFX runner loops (emit subpass state + pass shader outside). */
+MeshTessStatus emit_dispatch_taskmesh_gfx_pass_pm4(gm_native_gfx_ib_chain_t *chain,
+                                                   const MeshDispatchPlan &plan,
+                                                   uint32_t subpass_index,
+                                                   const MeshTaskGfxDispatchDesc &desc,
+                                                   std::string *out_error = nullptr);
+MeshTessStatus emit_dispatch_mesh_direct_pass_pm4(gm_native_gfx_ib_chain_t *chain,
+                                                  const MeshDispatchPlan &plan,
+                                                  uint32_t subpass_index,
+                                                  std::string *out_error = nullptr);
+MeshTessStatus emit_dispatch_mesh_indirect_multi_pass_pm4(gm_native_gfx_ib_chain_t *chain,
+                                                          const MeshDispatchPlan &plan,
+                                                          uint32_t subpass_index,
+                                                          const MeshIndirectMultiDesc &desc,
+                                                          std::string *out_error = nullptr);
+
 /* Emit PKT3_DISPATCH_TASKMESH_GFX (0x4D) for ACE->GFX task/mesh handoff. */
 MeshTessStatus emit_dispatch_taskmesh_gfx_pm4(gm_native_gfx_ib_chain_t *chain,
                                               const MeshDispatchPlan &plan,
                                               const MeshTaskGfxDispatchDesc &desc,
                                               std::string *out_error = nullptr);
 
-/* Emit PKT3_DISPATCH_MESH_DIRECT (0x4E) (automatically honoring split_factor = 1 or 2). */
+/* Emit PKT3_DISPATCH_MESH_DIRECT (0x4E) (emitting per-subpass state when split_factor > 1). */
 MeshTessStatus emit_dispatch_mesh_direct_pm4(gm_native_gfx_ib_chain_t *chain,
                                              const MeshDispatchPlan &plan,
                                              std::string *out_error = nullptr);
