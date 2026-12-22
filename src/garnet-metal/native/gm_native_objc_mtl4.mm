@@ -7,6 +7,7 @@
  */
 #import "gm_native_objc_mtl4.h"
 #import "gm_native_objc_compiler.h"
+#import "gm_native_objc_counters.h"
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_residency.h"
 #import "gm_native_objc_texture.h"
@@ -621,6 +622,8 @@ __attribute__((visibility("hidden")))
     gm::native::NativeBuffer _bo;
     NSUInteger _count;
     NSUInteger _type;
+    uint32_t _validBits;
+    double _periodNs;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -663,10 +666,13 @@ __attribute__((visibility("hidden")))
         std::memset(_bo.cpu, 0, static_cast<size_t>(byteSize));
     }
 
+    const auto caps = gm::native::mtl::query_device_counter_caps(core);
     _core = std::move(core);
     _device = device;
     _count = static_cast<NSUInteger>(spec.count);
     _type = static_cast<NSUInteger>(spec.type);
+    _validBits = caps.supported ? caps.valid_bits : 0u;
+    _periodNs = caps.supported ? caps.period_ns : 0.0;
     return self;
 }
 
@@ -688,13 +694,37 @@ __attribute__((visibility("hidden")))
 
 - (nullable NSData *)resolveCounterRange:(NSRange)range {
     if (!_bo.cpu || range.location >= _count || !range.length || range.length > _count - range.location) return nil;
-    return [NSData dataWithBytes:(static_cast<const uint64_t *>(_bo.cpu) + range.location)
-                          length:(range.length * sizeof(uint64_t))];
+    if (!rdna4cnt_period_valid(_validBits, _periodNs)) {
+        const auto caps = gm::native::mtl::query_device_counter_caps(_core);
+        if (!caps.supported || !rdna4cnt_period_valid(caps.valid_bits, caps.period_ns)) {
+            return nil;
+        }
+        _validBits = caps.valid_bits;
+        _periodNs = caps.period_ns;
+    }
+    NSMutableData *out = [NSMutableData dataWithLength:(range.length * sizeof(uint64_t))];
+    if (!out) return nil;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const auto *raw = static_cast<const uint64_t *>(_bo.cpu) + range.location;
+    auto *dst = static_cast<uint64_t *>(out.mutableBytes);
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        dst[i] = rdna4cnt_ticks_to_ns(raw[i], _validBits, _periodNs);
+    }
+    return out;
 }
 
-- (void)gmWriteTimestampValue:(uint64_t)ts atIndex:(NSUInteger)index {
-    if (!_bo.cpu || index >= _count) return;
-    static_cast<uint64_t *>(_bo.cpu)[index] = ts;
+- (uint64_t)gmSlotGpuVA:(NSUInteger)index {
+    if (_bo.gpu_va == 0ull || index >= _count) return 0ull;
+    return _bo.gpu_va + static_cast<uint64_t>(index) * sizeof(uint64_t);
+}
+
+- (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore {
+    return _core;
+}
+
+- (void)gmSetTimestampCapsValidBits:(uint32_t)validBits periodNs:(double)periodNs {
+    _validBits = validBits;
+    _periodNs = periodNs;
 }
 
 @end
@@ -1261,9 +1291,43 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid counter heap or index")];
         return;
     }
+    const uint64_t dstVA = [heap gmSlotGpuVA:index];
+    if (dstVA == 0ull || (dstVA & 7ull) != 0ull) {
+        [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            4, @"MTL4 counter heap backing GPU VA unavailable")];
+        return;
+    }
     [_innerCB gmAppendExternalBatch:^NSError * _Nullable {
-        const uint64_t ns = static_cast<uint64_t>(CACurrentMediaTime() * 1e9);
-        [heap gmWriteTimestampValue:ns atIndex:index];
+        auto core = [heap gmCore];
+        if (!core) {
+            return gm::native::mtl::make_native_objc_error(1, @"MTL4 timestamp device core unavailable");
+        }
+        uint32_t validBits = 0u;
+        double periodNs = 0.0;
+        uint64_t seq = 0ull;
+        std::string err;
+        {
+            std::lock_guard<std::mutex> lock(core->runnerMutex);
+            if (!core->runner || !core->runner->is_initialized() ||
+                !core->runner->query_timestamp_caps(validBits, periodNs) ||
+                !rdna4cnt_period_valid(validBits, periodNs)) {
+                return gm::native::mtl::make_native_objc_error(
+                    1, @"UNSUPPORTED: GPU timestamp counter unavailable for MTL4 counter heap");
+            }
+            const auto res = core->runner->submit_timestamp_write_async(
+                dstVA, /*inv_l2=*/true, 5000000000ull, seq);
+            if (!res.ok || seq == 0ull) {
+                return gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"MTL4 GPU timestamp submit failed: %s",
+                                                  res.error.c_str()]);
+            }
+            if (!core->runner->wait_seqno(seq, 5000000000ull, err)) {
+                return gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"MTL4 GPU timestamp wait failed: %s",
+                                                  err.c_str()]);
+            }
+        }
+        [heap gmSetTimestampCapsValidBits:validBits periodNs:periodNs];
         return nil;
     }];
 }
