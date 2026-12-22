@@ -1000,6 +1000,15 @@ uint32_t gm_cmd_sched_complete_up_to(gm_cmd_sched_t *s, const gm_cb_state_t *tar
     return retired_cnt;
 }
 
+bool gm_cmd_sched_is_sole_inflight(gm_cmd_sched_t *s, const gm_cb_state_t *cb) {
+    if (!s || !cb) return false;
+    gm_mutex_lock(&s->sched_mu);
+    gm_cmd_sched_drain_retired_head_locked(s);
+    const bool sole = s->fifo_count == 1u && s->fifo[s->fifo_head] == cb;
+    gm_mutex_unlock(&s->sched_mu);
+    return sole;
+}
+
 void gm_cblog_init(gm_cblog_t *log) {
     if (log) memset(log, 0, sizeof(*log));
 }

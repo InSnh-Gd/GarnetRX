@@ -362,6 +362,35 @@ gm_cb_state_t *gm_cmd_sched_complete_if_head(gm_cmd_sched_t *s, uint64_t signal_
                                              bool uses_compute_queue);
 uint32_t gm_cmd_sched_complete_up_to(gm_cmd_sched_t *s, const gm_cb_state_t *target);
 
+/* True when `cb` is the only unretired FIFO entry, i.e. every earlier commit on this queue has
+ * already left the FIFO, so completing `cb` now cannot overtake one. */
+bool gm_cmd_sched_is_sole_inflight(gm_cmd_sched_t *s, const gm_cb_state_t *cb);
+
+/* Facts for finishing an empty command buffer on the committing thread instead of handing it to
+ * the timeline waiter and the retire queue. */
+typedef struct gm_cb_inline_finish_facts {
+    bool enabled;          /* GARNET_INLINE_FINISH=1 */
+    bool is_ws;            /* WindowServer keeps its QoS-pinned retire queue */
+    bool is_empty_cmd;     /* no Vulkan command buffer was submitted for this CB */
+    bool deferred_commit;  /* async-committed or publish-gated CBs retire on their own queue */
+    bool has_callbacks;    /* user or internal handlers never run on the committing thread */
+    bool has_side_effects; /* events, fences, drawables, IOSurface handoff, PM4, held resources */
+    bool sole_inflight;    /* gm_cmd_sched_is_sole_inflight() */
+    uint64_t signal_val;   /* inherited timeline point; 0 = nothing was ever submitted */
+    uint64_t completed_val;/* current counter of the timeline that signal_val belongs to */
+} gm_cb_inline_finish_facts_t;
+
+static inline bool gm_cb_can_finish_inline(const gm_cb_inline_finish_facts_t *f) {
+    if (!f || !f->enabled || f->is_ws || !f->is_empty_cmd || f->deferred_commit) return false;
+    if (f->has_callbacks || f->has_side_effects || !f->sole_inflight) return false;
+    return f->completed_val >= f->signal_val;
+}
+
+/* Opt-in (GARNET_INLINE_FINISH=1) until verified on hardware. */
+static inline bool gm_cb_inline_finish_env_enabled(const char *env_val) {
+    return env_val != NULL && strcmp(env_val, "1") == 0;
+}
+
 #define GM_HELD_CB_FLUSH_NS UINT64_C(1000000) /* 1 ms bounded commitAndHold flush timer */
 
 /* Pure policy deciding whether -[RDNA4CommandBuffer commitAndHold] may hold/batch

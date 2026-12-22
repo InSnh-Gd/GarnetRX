@@ -1194,7 +1194,69 @@ static void test_managed_upload_rollback_on_helper_end_failure(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_inline_finish_of_empty_cb(void) {
+    assert(!gm_cb_inline_finish_env_enabled(NULL) && !gm_cb_inline_finish_env_enabled("0"));
+    assert(gm_cb_inline_finish_env_enabled("1"));
+
+    /* Each refusal on its own keeps the queued retire path. */
+    const gm_cb_inline_finish_facts_t ok = {
+        .enabled = true, .is_empty_cmd = true, .sole_inflight = true,
+        .signal_val = 7ull, .completed_val = 7ull,
+    };
+    assert(gm_cb_can_finish_inline(&ok));
+    assert(!gm_cb_can_finish_inline(NULL));
+    gm_cb_inline_finish_facts_t f;
+    f = ok; f.enabled = false;          assert(!gm_cb_can_finish_inline(&f));
+    f = ok; f.is_ws = true;             assert(!gm_cb_can_finish_inline(&f));
+    f = ok; f.is_empty_cmd = false;     assert(!gm_cb_can_finish_inline(&f));
+    f = ok; f.deferred_commit = true;   assert(!gm_cb_can_finish_inline(&f));
+    f = ok; f.has_callbacks = true;     assert(!gm_cb_can_finish_inline(&f));
+    f = ok; f.has_side_effects = true;  assert(!gm_cb_can_finish_inline(&f));
+    f = ok; f.sole_inflight = false;    assert(!gm_cb_can_finish_inline(&f));
+    f = ok; f.completed_val = 6ull;     assert(!gm_cb_can_finish_inline(&f));
+    f = ok; f.signal_val = 0ull; f.completed_val = 0ull; assert(gm_cb_can_finish_inline(&f));
+
+    /* An empty CB never overtakes an earlier CB that still sits in the FIFO. */
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 32ull << 20);
+    gm_managed_mgr_t mmgr;
+    gm_managed_mgr_init(&mmgr, &dev, &pool, 8ull << 30);
+    gm_cmd_sched_t sched;
+    assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
+
+    gm_cb_state_t work, empty;
+    gm_cb_state_init(&work, 1ull, (VkCommandBuffer)(uintptr_t)0xB001u);
+    assert(!gm_cmd_sched_is_sole_inflight(&sched, &work));
+    assert(gm_cmd_sched_submit(&sched, &work) == VK_SUCCESS);
+    assert(gm_cmd_sched_is_sole_inflight(&sched, &work));
+    gm_cb_state_init(&empty, 2ull, VK_NULL_HANDLE);
+    assert(gm_cmd_sched_submit(&sched, &empty) == VK_SUCCESS);
+    assert(empty.signal_val == work.signal_val);
+    assert(!gm_cmd_sched_is_sole_inflight(&sched, &empty));
+    assert(gm_cmd_sched_complete_up_to(&sched, &work) == 1u);
+    assert(gm_cmd_sched_is_sole_inflight(&sched, &empty));
+    assert(gm_cmd_sched_complete_up_to(&sched, &empty) == 1u);
+    assert(!gm_cmd_sched_is_sole_inflight(&sched, &empty));
+    assert(!gm_cmd_sched_is_sole_inflight(NULL, &empty) && !gm_cmd_sched_is_sole_inflight(&sched, NULL));
+
+    gm_cb_state_destroy(&work);
+    gm_cb_state_destroy(&empty);
+    gm_cmd_sched_destroy(&sched);
+    gm_managed_mgr_destroy(&mmgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+}
+
 int main(void) {
+    test_inline_finish_of_empty_cb();
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
     test_v021_sched_peek_oldest_and_over256_managed_drain();
