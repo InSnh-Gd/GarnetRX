@@ -465,6 +465,17 @@ static int test_issue21_ws_gate_and_gl_bridge() {
         std::vector<uint64_t> flushed = batcher.flush_if_expired(2000000ull);
         CHECK(flushed.size() == 2u && flushed[0] == 101u && flushed[1] == 102u);
         CHECK(batcher.held_count() == 0u && batcher.total_flushes() == 1u);
+
+        /* Non-deferrable commit preserves FIFO order via flush_all; query & empty flush are clean. */
+        CHECK(batcher.try_hold(201u, clean, 3000000ull));
+        CHECK(batcher.try_hold(202u, clean, 3100000ull));
+        CHECK(commit_and_hold_should_flush_on_query(batcher.is_held(202u)));
+        CHECK(!commit_and_hold_should_flush_on_query(batcher.is_held(999u)));
+        std::vector<uint64_t> qflushed = batcher.flush_all();
+        CHECK(qflushed.size() == 2u && qflushed[0] == 201u && qflushed[1] == 202u);
+        CHECK(batcher.held_count() == 0u && batcher.total_flushes() == 2u);
+        CHECK(batcher.flush_all().empty() && batcher.total_flushes() == 2u);
+        CHECK(!batcher.is_held(201u) && !batcher.is_held(202u));
     }
 
     /* 2e. GARNET_AIR_ACO_WS independent fail-closed WindowServer opt-in gate. */

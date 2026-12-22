@@ -160,16 +160,39 @@ static SwizzleChannel sparse_to_ch(MTLTextureSwizzle s) {
                   descriptor:(MTLTextureDescriptor *)td error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
-    if (![td isKindOfClass:MTLTextureDescriptor.class] || td.storageMode != MTLStorageModePrivate ||
-        td.textureType != MTLTextureType2D || td.pixelFormat != MTLPixelFormatRGBA8Unorm ||
-        td.sampleCount != 1 || td.arrayLength != 1 || td.depth != 1 ||
-        td.width > kSparseMaxTextureDim || td.height > kSparseMaxTextureDim ||
+    if (error) *error = nil;
+    if (![td isKindOfClass:MTLTextureDescriptor.class]) {
+        if (error) *error = make_native_objc_error(5, @"sparse texture requires MTLTextureDescriptor");
+        return nil;
+    }
+    if (td.storageMode != MTLStorageModePrivate || td.textureType != MTLTextureType2D ||
+        td.pixelFormat != MTLPixelFormatRGBA8Unorm || td.sampleCount != 1 ||
+        td.arrayLength != 1 || td.depth != 1) {
+        if (error) {
+            *error = make_native_objc_error(
+                1, @"UNSUPPORTED: sparse texture requires private 2D RGBA8Unorm sampleCount=1 array=1 depth=1");
+        }
+        return nil;
+    }
+    if (td.width > kSparseMaxTextureDim || td.height > kSparseMaxTextureDim ||
         td.mipmapLevelCount > kSparseMaxMipLevels || td.cpuCacheMode != heap.cpuCacheMode ||
-        (td.usage & ~(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite))) return nil;
+        (td.usage & ~(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite))) {
+        if (error) {
+            *error = make_native_objc_error(
+                5, @"sparse texture descriptor exceeds dimension/mip/usage limits or mismatches heap cache mode");
+        }
+        return nil;
+    }
     GarnetDevice *device = heap.device;
-    if (!device) return nil;
+    if (!device) {
+        if (error) *error = make_native_objc_error(2, @"sparse heap device has been released");
+        return nil;
+    }
     auto core = [device gmDeviceCore];
-    if (!core || !core->runner) return nil;
+    if (!core || !core->runner) {
+        if (error) *error = make_native_objc_error(2, @"sparse texture runner is unavailable");
+        return nil;
+    }
     SparseTextureDesc desc;
     desc.width = td.width;
     desc.height = td.height;

@@ -1629,7 +1629,13 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
     }
     if ([descriptor isKindOfClass:MTLHeapDescriptor.class] &&
         ((MTLHeapDescriptor *)descriptor).type == MTLHeapTypeSparse) {
-        return [[GarnetNativeSparseHeap alloc] initWithCore:_core device:self descriptor:descriptor error:nil];
+        NSError *spErr = nil;
+        id heap = [[GarnetNativeSparseHeap alloc] initWithCore:_core device:self descriptor:descriptor error:&spErr];
+        if (!heap) {
+            NSLog(@"GarnetDevice: sparse heap creation failed: %@",
+                  spErr.localizedDescription ?: @"unknown error");
+        }
+        return heap;
     }
     return [[GarnetNativeHeap alloc] initWithCore:_core
                                            device:self

@@ -540,7 +540,13 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
         if (hasOffset) {
             return nil;
         }
-        return [self gmNewSparseTextureWithDescriptor:descriptor error:nil];
+        NSError *spErr = nil;
+        id tex = [self gmNewSparseTextureWithDescriptor:descriptor error:&spErr];
+        if (!tex) {
+            NSLog(@"GarnetNativeHeap: sparse texture creation failed: %@",
+                  spErr.localizedDescription ?: @"unknown error");
+        }
+        return tex;
     }
     MTLTextureDescriptor *td = static_cast<MTLTextureDescriptor *>(descriptor);
     std::string err;

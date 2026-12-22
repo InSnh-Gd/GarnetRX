@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <ctime>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -1725,6 +1726,10 @@ supportIndirectCommandBuffers:supportIcb
     std::mutex _seqMutex;
     uint64_t _lastComputeSeq;
     uint64_t _lastSdmaSeq;
+    gm::native::CommitAndHoldBatcher _holdBatcher;
+    std::unordered_map<uint64_t, GarnetNativeCommandBuffer *> _heldCBs;
+    uint64_t _nextHoldCbId;
+    dispatch_source_t _holdTimer;
     NSMutableSet<GarnetNativeResidencySet *> *_residencySets;
 }
 
@@ -1740,9 +1745,100 @@ supportIndirectCommandBuffers:supportIcb
     _maxCount = maxCount;
     _lastComputeSeq = 0ull;
     _lastSdmaSeq = 0ull;
+    _nextHoldCbId = 1ull;
+    _holdTimer = nil;
     _residencySets = [NSMutableSet set];
     _execQueue = dispatch_queue_create("org.garnet.metal.native.queue", DISPATCH_QUEUE_SERIAL);
     return self;
+}
+
+- (void)gmFlushHeldLocked {
+    if (_holdTimer) {
+        dispatch_source_cancel(_holdTimer);
+        _holdTimer = nil;
+    }
+    const std::vector<uint64_t> ids = _holdBatcher.flush_all();
+    if (ids.empty()) {
+        return;
+    }
+    dispatch_queue_t execQ = _execQueue;
+    for (uint64_t id : ids) {
+        auto it = _heldCBs.find(id);
+        if (it != _heldCBs.end()) {
+            GarnetNativeCommandBuffer *cb = it->second;
+            _heldCBs.erase(it);
+            [cb gmSetHoldId:0ull];
+            if (execQ) {
+                [cb gmEnqueueOnExecQueue:execQ];
+            }
+        }
+    }
+    _heldCBs.clear();
+}
+
+- (void)dealloc {
+    /* Pass _execQueue directly under _seqMutex so ARC never resurrects dying self. */
+    std::lock_guard<std::mutex> lock(_seqMutex);
+    [self gmFlushHeldLocked];
+}
+
+- (BOOL)gmTryHoldCommandBuffer:(GarnetNativeCommandBuffer *)cb
+                         input:(const gm::native::CommitAndHoldInput &)input {
+    if (!cb) {
+        return NO;
+    }
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    std::lock_guard<std::mutex> lock(_seqMutex);
+    const uint64_t cbId = _nextHoldCbId++;
+    if (!_holdBatcher.try_hold(cbId, input, nowNs)) {
+        return NO;
+    }
+    _heldCBs[cbId] = cb;
+    [cb gmSetHoldId:cbId];
+    if (!_holdTimer) {
+        dispatch_source_t timer =
+            dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _execQueue);
+        if (timer) {
+            __weak GarnetNativeCommandQueue *weakSelf = self;
+            dispatch_source_set_timer(
+                timer,
+                dispatch_time(DISPATCH_TIME_NOW,
+                              static_cast<int64_t>(gm::native::kHeldCbFlushTimeoutNs)),
+                DISPATCH_TIME_FOREVER,
+                0ull);
+            dispatch_source_set_event_handler(timer, ^{
+                GarnetNativeCommandQueue *strongQ = weakSelf;
+                if (strongQ) {
+                    [strongQ gmFlushHeldCommandBuffers];
+                }
+            });
+            _holdTimer = timer;
+            dispatch_resume(timer);
+        }
+    }
+    return YES;
+}
+
+- (void)gmFlushHeldCommandBuffers {
+    [self gmFlushAndEnqueueImmediate:nil];
+}
+
+- (void)gmFlushAndEnqueueImmediate:(nullable GarnetNativeCommandBuffer *)cb {
+    /* Hold _seqMutex across flush + enqueue (lock order: _seqMutex -> _stateMutex;
+     * dispatch_async to serial _execQueue is non-blocking) so concurrent commits
+     * can never interleave ahead of flushed held CBs. */
+    std::lock_guard<std::mutex> lock(_seqMutex);
+    [self gmFlushHeldLocked];
+    if (cb && _execQueue) {
+        [cb gmEnqueueOnExecQueue:_execQueue];
+    }
+}
+
+- (void)gmFlushHeldIfContains:(uint64_t)cbId {
+    if (cbId != 0ull &&
+        gm::native::commit_and_hold_should_flush_on_query(_holdBatcher.is_held(cbId))) {
+        [self gmFlushHeldCommandBuffers];
+    }
 }
 
 - (nullable id)commandBuffer {
@@ -1823,6 +1919,7 @@ supportIndirectCommandBuffers:supportIcb
     NSError *_error;
     NSError *_encodeError;
     BOOL _committed;
+    uint64_t _holdCbId;
     BOOL _retirementUnconfirmed;
     BOOL _scheduled;
     BOOL _completed;
@@ -1893,12 +1990,34 @@ supportIndirectCommandBuffers:supportIcb
     retained.clear();
 }
 
+- (void)gmSetHoldId:(uint64_t)cbId {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    _holdCbId = cbId;
+}
+
+- (void)gmFlushIfHeld {
+    uint64_t holdId = 0ull;
+    GarnetNativeCommandQueue *queue = nil;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        holdId = _holdCbId;
+    }
+    if (holdId != 0ull) {
+        queue = self.commandQueue;
+        if (queue) {
+            [queue gmFlushHeldIfContains:holdId];
+        }
+    }
+}
+
 - (MTLCommandBufferStatus)status {
+    [self gmFlushIfHeld];
     std::lock_guard<std::mutex> lock(_stateMutex);
     return _status;
 }
 
 - (nullable NSError *)error {
+    [self gmFlushIfHeld];
     std::lock_guard<std::mutex> lock(_stateMutex);
     return _error;
 }
@@ -2101,6 +2220,7 @@ supportIndirectCommandBuffers:supportIcb
     if (!drawable) {
         return;
     }
+    [self gmFlushIfHeld];
     [self gmAppendPendingDrawable:drawable atTime:presentationTime];
 }
 
@@ -3264,8 +3384,43 @@ supportIndirectCommandBuffers:supportIcb
         }
     }
 
+    gm::native::CommitAndHoldInput holdIn{};
+    const char *holdEnv = std::getenv("GARNET_NATIVE_COMMIT_HOLD");
+    holdIn.env_hold_allowed = (holdEnv != nullptr && holdEnv[0] == '1' && holdEnv[1] == '\0');
+    holdIn.has_queue = (queue != nil);
+    holdIn.is_metal4 = false;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        holdIn.has_present_drawables = !_pendingDrawables.empty();
+        /* GarnetNativeCommandBuffer does not currently implement addScheduledHandler:. */
+        holdIn.has_scheduled_handlers = false;
+        holdIn.has_completed_handlers = !_completedHandlers.empty();
+        holdIn.already_held = (_holdCbId != 0ull);
+        for (const auto &b : _batches) {
+            if (b.kind == gm::native::mtl::ExecBatchKind::SignalEvent ||
+                b.kind == gm::native::mtl::ExecBatchKind::SignalFence) {
+                holdIn.has_event_segments = true;
+                holdIn.has_pending_signals = true;
+            } else if (b.kind == gm::native::mtl::ExecBatchKind::WaitEvent ||
+                       b.kind == gm::native::mtl::ExecBatchKind::WaitFence) {
+                holdIn.has_event_segments = true;
+                holdIn.has_pending_waits = true;
+            } else if (b.kind == gm::native::mtl::ExecBatchKind::External) {
+                /* Conservatively avoid deferring render/IOSurface/RT external batches. */
+                holdIn.has_ios_writes = true;
+            }
+        }
+    }
+    if (gm::native::commit_and_hold_can_defer(holdIn) &&
+        [queue gmTryHoldCommandBuffer:self input:holdIn]) {
+        return;
+    }
+    [queue gmFlushAndEnqueueImmediate:self];
+}
+
+- (void)gmEnqueueOnExecQueue:(dispatch_queue_t)execQueue {
     GarnetNativeCommandBuffer *strongSelf = self;
-    dispatch_async([queue gmExecQueue], ^{
+    dispatch_async(execQueue, ^{
         gm::native::mtl::PendingAsyncCompletion pending;
         NSError *submitErr = [strongSelf gmSubmitBatches:pending];
         if (submitErr) {
@@ -3300,6 +3455,7 @@ supportIndirectCommandBuffers:supportIcb
 }
 
 - (void)waitUntilScheduled {
+    [self gmFlushIfHeld];
     std::unique_lock<std::mutex> lock(_stateMutex);
     if (!_committed) {
         return;
@@ -3308,6 +3464,7 @@ supportIndirectCommandBuffers:supportIcb
 }
 
 - (void)waitUntilCompleted {
+    [self gmFlushIfHeld];
     std::unique_lock<std::mutex> lock(_stateMutex);
     if (!_committed) {
         return;
@@ -3319,6 +3476,7 @@ supportIndirectCommandBuffers:supportIcb
     if (!block) {
         return;
     }
+    [self gmFlushIfHeld];
     void (^copyBlock)(id) = [block copy];
     bool alreadyDone = false;
     {

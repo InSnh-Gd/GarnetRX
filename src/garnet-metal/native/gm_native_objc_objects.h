@@ -311,6 +311,11 @@ __attribute__((visibility("hidden")))
 - (void)gmSetLastComputeSeq:(uint64_t)seq;
 - (uint64_t)gmLastSdmaSeq;
 - (void)gmSetLastSdmaSeq:(uint64_t)seq;
+- (BOOL)gmTryHoldCommandBuffer:(GarnetNativeCommandBuffer *)cb
+                         input:(const gm::native::CommitAndHoldInput &)input;
+- (void)gmFlushHeldCommandBuffers;
+- (void)gmFlushAndEnqueueImmediate:(nullable GarnetNativeCommandBuffer *)cb;
+- (void)gmFlushHeldIfContains:(uint64_t)cbId;
 
 @end
 
@@ -356,6 +361,8 @@ __attribute__((visibility("hidden")))
                        dstGpuVA:(uint64_t)dstGpuVA
                           invL2:(BOOL)invL2;
 - (void)gmAppendPendingDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime;
+- (void)gmSetHoldId:(uint64_t)cbId;
+- (void)gmEnqueueOnExecQueue:(dispatch_queue_t)execQueue;
 - (BOOL)gmAllocateTransientBytes:(const void *)bytes
                           length:(uint64_t)length
                         outGpuVA:(uint64_t &)outVA
