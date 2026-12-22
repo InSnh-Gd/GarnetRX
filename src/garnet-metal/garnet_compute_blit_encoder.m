@@ -15,6 +15,7 @@
 #include "garnet_rt_internal.h"
 #include "garnet_mps_wmma_spv.h"
 #include "pm4/gm_pm4_blit.h"
+#include "core/gm_dispatch_split.h"
 #include <string.h>
 
 #ifndef GARNET_PM4_BLIT_CB_CAT_DECL
@@ -1126,6 +1127,52 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
     return YES;
 }
 
+static BOOL gm_compute_dispatch_split_on(void) {
+    static BOOL s_on = NO;
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        s_on = gm_dispatch_split_env_enabled(garnet_getenv("GARNET_DISPATCH_SPLIT")) ? YES : NO;
+    });
+    return s_on;
+}
+
+/* Record a direct dispatch of `groups` with the pipeline and the zero-based DispatchRegion of
+ * `cin` already bound. Above maxComputeWorkGroupCount each further piece pushes its own base;
+ * no barrier separates the pieces because Metal orders nothing within one dispatch. */
+- (BOOL)rdna4RecordDirectGroups:(const uint32_t *)groups
+                        nominal:(const uint32_t *)nominal
+                        threads:(const uint32_t *)threads
+                          flags:(uint32_t)flags
+                         layout:(VkPipelineLayout)layout
+                            dsl:(VkDescriptorSetLayout)dsl
+                        usePush:(BOOL)usePush
+                           plan:(const rdna4x_v4_bind_plan_t *)plan
+                         inputs:(const rdna4x_v4_stage_inputs_t *)cin GM_OBJC_DIRECT {
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!vk->cmd_dispatch) return YES;
+    const uint32_t *limit = RDNA4R.lim.maxComputeWorkGroupCount;
+    if (!gm_compute_dispatch_split_on() || !gm_dispatch_needs_split(groups, limit)) {
+        vk->cmd_dispatch(_vkCmd, groups[0], groups[1], groups[2]);
+        return YES;
+    }
+    const uint32_t pieces = gm_dispatch_piece_count(groups, limit);
+    if (pieces == 0u) {
+        [_cb rdna4Fail:rdna4_err(63, @"compute dispatch needs too many partitions for the device limit")];
+        return NO;
+    }
+    for (uint32_t i = 0u; i < pieces; ++i) {
+        gm_dispatch_piece_t piece;
+        if (!gm_dispatch_piece_at(groups, limit, i, &piece)) return NO;
+        if (i > 0u) {
+            rdna4x_v4_stage_inputs_t pin = *cin;
+            rdna4x_v4_pack_dispatch_region(pin.dispatch_region, piece.base, nominal, threads, flags);
+            if (![self rdna4BindComputeV4Layout:layout dsl:dsl usePush:usePush plan:plan inputs:&pin]) return NO;
+        }
+        vk->cmd_dispatch(_vkCmd, piece.count[0], piece.count[1], piece.count[2]);
+    }
+    return YES;
+}
+
 /* Build the per-dispatch resource access list for gm_hazard_tracker_t.
  * Falls back conservatively to wild_read/wild_write when the ABI v4 bind plan is
  * unavailable or argument buffers / indirect BDA / RT / WMMA may alias arbitrary memory. */
@@ -1524,6 +1571,11 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         }
         const rdna4x_v4_stage_plan_t *spPm4 = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
         if (spPm4 && spPm4->argument_table_size > 0u) gridEligible = NO;
+        /* DISPATCH_DIRECT has the same Y/Z range; only the RADV path below splits. */
+        if (!indirect && gm_compute_dispatch_split_on() &&
+            gm_dispatch_needs_split(pm4Groups, RDNA4R.lim.maxComputeWorkGroupCount)) {
+            gridEligible = NO;
+        }
 
         radv_darwin_compute_pm4_v1 pm4Info;
         uint32_t tgBytes = 0u;
@@ -1998,8 +2050,9 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
             vk->cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, ptgPipe);
             _boundPipe = ptgPipe;
         }
-        if (vk->cmd_dispatch) {
-            vk->cmd_dispatch(_vkCmd, dplan.group_count[0], dplan.group_count[1], dplan.group_count[2]);
+        if (![self rdna4RecordDirectGroups:dplan.group_count nominal:ptgNom threads:threads flags:1u
+                                    layout:ptgLayout dsl:ptgDsl usePush:ptgPushDesc plan:ptgPlan inputs:&cin]) {
+            return;
         }
         _dispatchedAny = YES;
         _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
@@ -2029,8 +2082,9 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         vk->cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         _boundPipe = pipe;
     }
-    if (vk->cmd_dispatch) {
-        vk->cmd_dispatch(_vkCmd, groups[0], groups[1], groups[2]);
+    if (![self rdna4RecordDirectGroups:groups nominal:nom threads:threads flags:0u
+                                layout:layout dsl:dsl usePush:usePush plan:plan inputs:&cin]) {
+        return;
     }
     _dispatchedAny = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;

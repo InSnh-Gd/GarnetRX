@@ -23,6 +23,7 @@ CORE_TESTS := \
   test-core-bytes-ring \
   test-core-command-sched \
   test-core-desc-buffer \
+  test-core-dispatch-split \
   test-core-draw-dirty \
   test-core-dynamic-render \
   test-core-frame-pacing \
