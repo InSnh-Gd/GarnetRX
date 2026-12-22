@@ -50,7 +50,7 @@ Garnet 直接驱动 DCN 4.01 显示引擎，支持最多 4 路 DisplayPort 与 H
 
 ### 图形、游戏与超分
 
-* 基于 ABI v2 的 Metal 2、3、4：`GarnetMetal.bundle` 通过 Mesa RADV 与 `libgarnet_m2vrt.dylib` ABI v2 在显卡上承载 WindowServer 与 Metal 应用（已彻底移除旧版 `libgarnetxlate.dylib` 路径）。支持硬件光线追踪（多级加速结构、光线查询与动态模糊）、Raster Order Groups、Argument Buffers、Indirect Command Buffers、Metal Heaps、Safari/WebKit 沙盒 WebGL（修复了沙盒 Full-BAR 检测与多进程 GTT 耗尽问题）、Electron/Chromium `IOSurface` 稳定性，以及按应用区分的性能配置与排除列表。
+* 基于 ABI v2 的 Metal 2、3、4：`GarnetMetal.bundle` 通过 Mesa RADV 与 `libgarnet_m2vrt.dylib` ABI v2 在显卡上承载 WindowServer 与 Metal 应用（已彻底移除旧版 `libgarnetxlate.dylib` 路径）。支持硬件光线追踪（多级加速结构、光线查询与动态模糊）、Raster Order Groups、`VK_EXT_depth_clip_enable` 动态深度裁剪/钳制分离、Argument Buffers、Indirect Command Buffers、Metal Heaps、Small-BAR GTT 描述符环、Safari/WebKit 沙盒 WebGL（修复了沙盒 Full-BAR 检测与多进程 GTT 耗尽问题）、Electron/Chromium `IOSurface` 稳定性、`WindowServer` 共享 Timeline 等待线程绕过，以及按应用区分的性能配置与排除列表。
 * 原生 GFX12 PM4 快速路径（可选）：开启 `GARNET_NATIVE_PM4=1` 后，计算、拷贝与 3D 渲染可直接下发 GFX12 PM4 命令包，在 RX 9060 XT 上 `garnet_perf_bench` 拷贝带宽提升 `1.89x`（`325.79` vs `172.32 GB/s`）、冷编译提速 `2.4x`（`3.58` vs `8.57 ms`），计算与万次绘制吞吐与 RADV 持平（详见 [docs/decisions/v030-performance-baseline.md](docs/decisions/v030-performance-baseline.md)）。
 * Inline DCC 显存压缩：默认开启 RDNA 4（GFX12）硬件无损增量色彩压缩（`PTE.DCC`，无需独立元数据缓冲区），覆盖 GPU 渲染目标、显存纹理及 DCN 4.01 零拷贝显示扫描输出（`SW_64KB_2D`，支持 4-BPP SDR/10 位及 8-BPP FP16 HDR10），降低桌面合成与 3D 渲染的显存带宽占用（`garnet-dcc=0` 全局关闭，`garnet-dcc-scanout=0` 仅关闭显示扫描压缩）。
 * OpenGL、Vulkan 与 OpenCL：默认通过 Metal 承载硬件 OpenGL 4.1（`AppleMetalOpenGLRenderer`）；另提供已实机验证的 Zink OpenGL 4.6 / GLES 3.2（`GarnetZinkGLDriver.bundle`，含 Minecraft 启动参数集成）、RADV 原生 Vulkan 1.4（`VK_EXT_metal_surface`，带 Steam 与 CrossOver/Wine WSI 集成）以及独立的 OpenCL 3.0 ICD。
@@ -81,7 +81,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 
 * Full SIP BootKC：`Garnet.kext`、`GarnetAccel.kext`、`GarnetHDAU.kext`、`GarnetPCIBarCompat.kext`、`AMFIAnchor.kext` 与 `GarnetAnchorInjector.kext` 直接从 `EFI/OC/Kexts/` 加载，可在 Full SIP（`0x00000000`）、已封存系统卷与 AMFI 开启下运行；AuxKC（`SIP 0x0003`）保留作为兼容模式。`Garnet.app` 与 `garnetctl` 内置 BootKC 迁移器与双渠道（`stable` / `cutting-edge`）发布管理。
 * 内核稳健性、DMA 与 Full-BAR：`GarnetPCIBarCompat.kext` 用于 macOS 26 下的 8/16/32 GB Full-BAR 空间兼容。内核内置用于恢复的 Host-RAM GPUVM 页表影子副本、PCIe 链路断开保护，并修复了 AMD 与高 TOLUD 主板上的 EFI `<4 GiB` `ramtop` 内存识别。GPU DMA 通过 `IODMACommand::kMapped` 与扩展至 1 GiB 的 `VMID 0` GART 运行（`32 x 16 MiB` 并发分页槽、延迟 TLB 失效、256 项持久 DMA 缓存、挂起隔离与 S3 休眠清理）。macOS 的 `AppleVTD` 仅驱动 Intel VT-d（`DMAR`），没有原生 AMD-Vi（`IVRS`）驱动，因此 AMD 平台运行在无 IOMMU 开销的物理地址直通模式（`Garnet,IommuStatus = "off-no-iommu"`，已在 AMD AM5 实机验证 0 次 CPU 中转回退与 0 次 VM 故障）；开启 `DisableIoMapper = false` 的 Intel 平台通过同一路径与依赖 VT-d 的外设兼容（Intel VT-d 实机尚未验证，详见 [docs/rdna4/applevtd-iommu.md](docs/rdna4/applevtd-iommu.md)）。
-* 管理与保护：`Garnet.app` 与 `garnetctl` 提供 OpenCore 配置、安装、校验、自动脱敏诊断打包（自动抹去用户名、主机名、硬件标识与局域网 IP）及单应用配置。两次失败看门狗在启动失败后自动停泊驱动，`GarnetRecover.efi` 支持在 OpenCore 启动菜单直接进入安全启动、卸载或使用选项 `[4]` 切回 Small-BAR。
+* 管理与保护：`Garnet.app` 与 `garnetctl` 提供 OpenCore 配置、安装、校验、自动脱敏诊断打包（自动抹去用户名、主机名、硬件标识与局域网 IP，包含 `IOAccelResource2` prepare 失败记录、BO 分配池状态与 `Garnet,LastVmFault*` IORegistry 遥测）及单应用配置。两次失败看门狗在启动失败后自动停泊驱动，`GarnetRecover.efi` 支持在 OpenCore 启动菜单直接进入安全启动、卸载或使用选项 `[4]` 切回 Small-BAR。
 
 ## 支持的显卡
 
@@ -109,7 +109,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 | MPS 与 Core ML（`20x 2048^3` / 3x3 卷积） | MPS FP16 矩阵乘 `9.75 TFLOP/s`、FP32 矩阵乘 `7.01 TFLOP/s`、FP32 卷积 `11.05 TFLOP/s`；Core ML `cpuAndGPU`/`all` 通过 |
 | MetalFX FSR 3.1.6（`test-metalfx-pathtracer`） | 4/4 通过：`fsr3-upscale 0.332 ms`，`fsr3-framegen 0.676 ms`（等效 `2,957.7 fps`） |
 | Metal 稳态调度与显存带宽（`v0.3.0`） | `compute_100x4MiB` `564.77 GB/s`，`blit_50x4MiB` `383.56 GB/s`，`10,000` 次绘制 `9.45 ms`；可选 `GARNET_NATIVE_PM4=1` 使 `garnet_perf_bench` 拷贝提升 `1.89x`（`325.79` vs `172.32 GB/s`）、冷编译快 `2.4x`（`3.58` vs `8.57 ms`） |
-| RADV 与 `GarnetMetal` 冷启动（`v0.3.0`） | `dlopen(libvulkan_radeon.dylib)` `201.18 -> 2.84 ms`（`70.9x`），`MTLCopyAllDevices()` `226.73 -> 25.80 ms`（`8.78x`），冷 `newCommandQueue` `109.91 -> 7.53 ms`（`14.60x`），冷启动总探针 `336.98 -> 34.30 ms`（`9.82x`） |
+| RADV 与 `GarnetMetal` 冷启动（`v0.3.0`） | `dlopen(libvulkan_radeon.dylib)` `201.18 -> 2.84 ms`（`70.9x`），`MTLCopyAllDevices()` `226.73 -> 25.80 ms`（`8.79x`），冷 `newCommandQueue` `109.91 -> 7.53 ms`（`14.60x`），冷启动总探针 `336.98 -> 34.30 ms`（`9.82x`），系统设置 ExtensionKit 首次加载 `-41.7%` 至 `-59.4%` |
 | 4K@160Hz HDR10 桌面（`3008x1692@160Hz`，15 秒） | `159.9 FPS`（`p50 = 6.25 ms`，`p99 = 6.77 ms`），Full SIP 下双屏 DP 4K@160Hz HDR10 + HDMI 4K@120Hz 零拷贝输出 |
 | VCN 5.0 4K10 HEVC 硬解 | 单路 `383.7 fps`，2 路各 `212–214 fps`，8 路并发各 `58–60 fps` |
 | VCN 5.0 1080p 硬编 | H.264 `70.1 fps`，HEVC `312.4 fps` |
