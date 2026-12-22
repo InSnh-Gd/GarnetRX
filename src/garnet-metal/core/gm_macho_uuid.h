@@ -67,12 +67,16 @@ static inline uint64_t gm_macho_read_be64(const uint8_t *p) {
 }
 
 static inline int gm_macho_pread_exact(int fd, void *buf, size_t len, uint64_t off) {
-    if (off > (uint64_t)INT64_MAX) return -EINVAL;
+    if (off > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - off) return -EINVAL;
     uint8_t *dst = (uint8_t *)buf;
     size_t got = 0u;
     while (got < len) {
         ssize_t n = pread(fd, dst + got, len - got, (off_t)(off + got));
-        if (n <= 0) return -EIO;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (n == 0) return -EIO;
         got += (size_t)n;
     }
     return 0;

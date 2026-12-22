@@ -341,6 +341,12 @@ gm_pretranslate_enq_rc_t gm_pretranslate_enqueue(gm_pretranslate_pool_t *p,
         return GM_PREXLATE_ENQ_FULL;
     }
 
+    if (gm_px_ensure_workers_locked(p) != 0) {
+        pthread_mutex_unlock(&p->mu);
+        free(copy);
+        return GM_PREXLATE_ENQ_DISABLED;
+    }
+
     const uint32_t slot = gm_px_alloc_slot_locked(p);
     if (slot == GM_PX_NONE) {
         p->stats.backpressure_drops++;
@@ -362,16 +368,6 @@ gm_pretranslate_enq_rc_t gm_pretranslate_enqueue(gm_pretranslate_pool_t *p,
     e->err[0] = '\0';
     gm_px_q_push_locked(p, slot);
     p->stats.enqueued++;
-    if (gm_px_ensure_workers_locked(p) != 0) {
-        gm_px_q_unlink_locked(p, slot);
-        if (p->stats.enqueued > 0u) p->stats.enqueued--;
-        free(e->payload);
-        memset(e, 0, sizeof(*e));
-        e->q_prev = GM_PX_NONE;
-        e->q_next = GM_PX_NONE;
-        pthread_mutex_unlock(&p->mu);
-        return GM_PREXLATE_ENQ_DISABLED;
-    }
     pthread_cond_signal(&p->work_cv);
     pthread_mutex_unlock(&p->mu);
     return GM_PREXLATE_ENQ_OK;

@@ -158,7 +158,16 @@ int main(void) {
 
     unlink(path);
 
-    /* 7. Optional real binary check when invoked with a shipped Mach-O path */
+    /* 7. gm_macho_pread_exact overflow bounds fail closed with -EINVAL */
+    uint8_t scratch[4];
+    assert(gm_macho_pread_exact(-1, scratch, sizeof(scratch),
+                                (uint64_t)INT64_MAX + 1u) == -EINVAL);
+    assert(gm_macho_pread_exact(-1, scratch, sizeof(scratch),
+                                (uint64_t)INT64_MAX) == -EINVAL);
+    assert(gm_macho_pread_exact(-1, scratch, sizeof(scratch),
+                                (uint64_t)INT64_MAX - 1u) == -EINVAL);
+
+    /* 8. Optional real binary check when invoked with a shipped Mach-O path */
     const char *real_bin = getenv("GM_TEST_MACHO_PATH");
     if (real_bin && real_bin[0]) {
         assert(gm_macho_read_uuid_file(real_bin, got) == 0);
