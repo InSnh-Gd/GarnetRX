@@ -5,8 +5,8 @@
     "minor": 3,
     "patch": 0
   },
-  "channel": "beta",
-  "prerelease": "b2",
+  "channel": "stable",
+  "prerelease": "",
   "bundle_build": 30000,
   "abi": {
     "native_grnt": "2.2",

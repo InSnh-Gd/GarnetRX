@@ -4,6 +4,29 @@ All notable user-visible changes to Garnet are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.3.0-alpha` pure-native `NativeMetal-AMD` track).
 
+## [0.3.0] - 2026-12-22
+
+Stable `0.3.0` release for RDNA 4 GPUs on macOS 26 (`main` branch). This release builds on `0.3.0b1` and `0.3.0b2` with sparse Darwin Vulkan entrypoint tables in Mesa RADV (eliminating 6,686 weak flat undefined imports and enabling `LC_DYLD_CHAINED_FIXUPS`), `GarnetMetal` cold-start optimizations, a `WindowServer` shared-timeline-waiter bypass, aligned LGPL-3.0 §4 notices, and `sync-version.py` parity for `src/garnet/src/garnet_version.h`.
+
+### Upgrade notes
+- **Upgrading from `0.2.x`**: `0.3.0` uses `'GRNT'` user-kernel ABI `2.2` and `libgarnet_m2vrt.dylib` ABI v2 (replacing the retired `libgarnetxlate.dylib`). BootKC users must update OpenCore `EFI/OC/Kexts/` alongside the app/bundle payload before rebooting (`Garnet.app` prompts with a one-click OpenCore EFI update).
+- **Upgrading from `0.3.0b1` / `0.3.0b2`**: `'GRNT'` ABI remains `2.2` and `libgarnet_m2vrt.dylib` remains ABI v2. Update `EFI/OC/Kexts/` and the installed payload together and reboot; users who added `garnet-ip-dispatch=0` on `0.3.0b1` can remove it.
+- **Full SIP users**: Temporarily unlock filesystem protection (`garnetctl sip unlock-fs` or `Garnet.app`), reboot, install `0.3.0` and update OpenCore EFI, reboot again, and re-lock Full SIP (`0x00000000`) afterward.
+- **macOS Software Updates**: Disable Garnet (`garnet=0`) or uninstall it before installing any macOS update. Full-BAR users should switch back to Small-BAR first (or use `GarnetRecover.efi` option `[4]` if an update breaks Full-BAR booting).
+
+### Changed and improved since `0.3.0b2`
+- **Sparse Darwin Vulkan entrypoint tables in Mesa RADV (`f97ac816`)**: Replaced weak flat undefined entrypoint externs across all 10 Mesa-generated dispatch tables with sparse Darwin tables, linked `Foundation` for `NSNumber`, and removed `-Wl,-undefined,dynamic_lookup` so Apple `ld64` emits `LC_DYLD_CHAINED_FIXUPS` instead of `LC_DYLD_INFO_ONLY` (`6,687 -> 0` flat-namespace binds; `6,760` B chained fixups vs `310,520` B bind table, `-97.8%`). On RX 9060 XT, `dlopen(libvulkan_radeon.dylib)` drops from `201.18 ms` to `2.84 ms` (`70.9x`), `MTLCopyAllDevices()` drops from `226.73 ms` to `25.80 ms` (`8.78x`), and System Settings ExtensionKit extension loads drop `41.7%–59.4%`. (c1417fc8)
+- **`GarnetMetal` cold-start optimizations**: Restored bounded Mach-O `LC_UUID` reads via `pread()` (`O_NOFOLLOW`, 1 MiB load-command cap, thin 32/64 and fat/fat64 preferring `x86_64`, fail-closed) in `rdna4x_file_uuid()`, eliminating full-dylib mmap/SHA-256 hashing during enumeration; added `defer_pipecache_load` so `gm_open_radv_attempt()` loads and creates `VkPipelineCache` once without a redundant `vkMergePipelineCaches`; and deferred pretranslate worker `pthread` creation until the first enqueue while keeping pretranslation enabled by default. On RX 9060 XT, cold `[dev newCommandQueue]` drops from `109.91 ms` to `7.53 ms` (`14.60x`) and combined cold probe (`MTLCopyAllDevices` + `newCommandQueue` + `newBuffer`) drops from `336.98 ms` to `34.30 ms` (`9.82x`). (260a2038, 335eda7e, 1977d693)
+- **`WindowServer` shared timeline waiter bypass**: Bypassed the shared timeline waiter for `WindowServer` and failed closed to prevent compositor stalls. (5d54f4a7)
+- **LGPL-3.0 §4 notice alignment and version-cutover parity**: Updated `third-party/THIRD-PARTY-LICENSES.txt` and `tools/rdna4/build-release-dmg.sh` to reference `libgarnet_m2vrt.dylib`, `garnet-v030-runtime`, and `tools/rdna4/build-m2vrt.sh` (replacing retired `libgarnetxlate.dylib`, `garnet-v02`, and `build-xlate.sh`), and updated `tools/build/sync-version.py` so `--sync-plists` keeps `src/garnet/src/garnet_version.h` aligned with `src/garnet/VERSION` and `Info.plist`. (917f4b5c, 81f7ddc9)
+
+### Known limitations and unverified scope
+- **Navi 48 live sign-off**: `RX 9070 XT` (`rev 0xC0`), `RX 9070` (`rev 0xC3`), and `RX 9070 GRE` (`rev 0xC2`) `v0.3.0` live hardware sign-off remains pending (`RX 9070 XT` and `RX 9070` have community reports on earlier builds). `RX 9060` (`rev 0xC7`) and `Radeon AI PRO R9700 / R9700S` (`1002:7551`) remain experimental and untested on physical hardware; `R9600D` (`rev 0xC8`) is blocked.
+- **Physical HDCP / FairPlay encryption**: PSP 14.0.2 ASD loads on Navi 44, and DCN 4.01 HDCP 1.4/2.3 controller wiring is present, but live DTM/HDCP TA invocation and physical monitor HDCP / FairPlay encryption remain untested.
+- **Hardware IOMMU (`AppleVTD` / Intel VT-d `DMAR`)**: Physical passthrough over the 1 GiB `VMID 0` GART is verified on AMD AM5 (`Garnet,IommuStatus = "off-no-iommu"`); bare-metal Intel VT-d (`DisableIoMapper = false`) remains untested.
+- **S3 GPUVM PT shadow restore, dynamic GTT / `IOBSD` BootKC checks, and passive DP++ / HDMI YCbCr 4:2:0**: Verified offline; live hardware re-testing remains pending.
+- **Opt-in features**: `GARNET_NATIVE_PM4=1` and `garnet-runpm=1` remain opt-in (default off). Full SIP (`0x00000000`) cold-boot sign-off on the final release DMG is required before publishing.
+
 ## [0.3.0b2] - 2026-12-19
 
 Maintenance beta of the `0.3.0` architecture series for RDNA 4 GPUs on macOS 26 (`main` branch). Compared against `0.3.0b1`, this release fixes the multi-SKU VBIOS-reserved VRAM attachment rejection reported in Issue #22, hardens S5 warm restarts after a latched `GPU declared HUNG` state, fixes two Navi 48 / single-SDMA boundary bugs, tightens `gm_sdma_blit` depth/stencil and pitched-copy guards, and stabilizes GitHub CI.

@@ -29,8 +29,8 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>GarnetDisplayVersion</key>
-	<string>0.3.0b2</string>
+	<string>0.3.0</string>
 	<key>GarnetChannel</key>
-	<string>beta</string>
+	<string>stable</string>
 </dict>
 </plist>

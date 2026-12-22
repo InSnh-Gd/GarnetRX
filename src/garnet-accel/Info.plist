@@ -17,7 +17,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.3.0</string>
 	<key>CFBundleVersion</key>
-	<string>0.3.0b2</string>
+	<string>0.3.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>GarnetAccelerator</key>
@@ -127,8 +127,8 @@
 		<string>20.0.0</string>
 	</dict>
 	<key>GarnetDisplayVersion</key>
-	<string>0.3.0b2</string>
+	<string>0.3.0</string>
 	<key>GarnetChannel</key>
-	<string>beta</string>
+	<string>stable</string>
 </dict>
 </plist>
