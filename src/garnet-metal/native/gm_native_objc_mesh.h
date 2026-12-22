@@ -13,6 +13,7 @@
 #import <Metal/Metal.h>
 
 #include "gm_native_gfx_runner.h"
+#include "gm_native_mesh_gang_pure.h"
 #include "gm_native_mesh_stage_a_pure.h"
 #include "gm_native_mesh_tess.h"
 #include "gm_native_mtl_gfx_state.h"
@@ -64,6 +65,15 @@ __attribute__((visibility("hidden")))
 - (uint32_t)gmMaxScratchBytesPerWave;
 - (BOOL)gmNeedsScratchRing;
 - (gm::native::MeshOutputTopology)gmOutputTopology;
+- (BOOL)gmHasObjectStage;
+- (const gm::native::NativeGfxDrawCall::TaskShaderState &)gmTaskShaderState;
+- (BOOL)gmObjectUsesStageTable;
+- (void)gmWriteObjectInlineSamplers:(void *)table;
+- (uint32_t)gmObjectThreadsX;
+- (uint32_t)gmObjectThreadsY;
+- (uint32_t)gmObjectThreadsZ;
+- (uint32_t)gmPayloadMemoryLength;
+- (uint32_t)gmObjectLdsBytes;
 
 @end
 

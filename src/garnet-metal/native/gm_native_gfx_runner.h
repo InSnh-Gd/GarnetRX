@@ -12,6 +12,7 @@
 #include "gm_native_gfx_pure.h"
 #include "gm_native_gfx_state.h"
 #include "gm_native_mem.h"
+#include "gm_native_mesh_gang_pure.h"
 #include "gm_native_mesh_tess.h"
 #include "gm_native_surface.h"
 #include "gm_native_sync.h"
@@ -97,6 +98,23 @@ struct NativeGfxDrawCall {
     MeshIndirectMultiDesc          mesh_indirect_desc = {};
     bool                           has_mesh_pass1_pipeline = false;
     gm_native_gfx_pipeline_state_t mesh_pass1_pipeline = {};
+
+    /* Optional object/task shader state for paired ACE+GFX gang execution. */
+    bool                           has_task_shader = false;
+    struct TaskShaderState {
+        uint64_t code_va       = 0ull;
+        uint32_t rsrc1         = 0u;
+        uint32_t rsrc2         = 0u;
+        uint32_t rsrc3         = 0u;
+        uint32_t scratch_bytes_per_wave = 0u;
+        uint32_t threads_x     = 32u;
+        uint32_t threads_y     = 1u;
+        uint32_t threads_z     = 1u;
+        bool     wave32        = true;
+    } task_shader;
+    uint32_t                       task_grid_dims[3] = {0u, 0u, 0u};
+    std::vector<uint32_t>          task_user_data;
+    mesh::TaskIndirectMultiAceDesc task_indirect_desc = {};
 };
 
 struct NativeGfxRenderPassSpec {
@@ -133,6 +151,7 @@ struct NativeGfxSubmitResult {
     bool     ok = false;
     bool     used_umq = false;
     uint64_t seqno = 0ull;
+    uint64_t comp_seqno = 0ull;
     uint32_t chunks_used = 0u;
     uint32_t total_ib_dwords = 0u;
     uint32_t draws_emitted = 0u;
@@ -157,7 +176,15 @@ struct NativeGfxSubmitResult {
 bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                             const gm_native_gfx12_preamble_config_t *preamble_cfg,
                             gm_native_gfx_ib_chain_t &chain,
-                            NativeGfxSubmitResult &out_result);
+                            NativeGfxSubmitResult &out_result,
+                            uint64_t task_ctrlbuf_va = 0ull);
+
+bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
+                          uint64_t task_ctrlbuf_va,
+                          uint32_t *ace_buf,
+                          uint32_t ace_cap_dw,
+                          uint32_t &out_ace_len_dw,
+                          std::string &out_error);
 
 class NativeGfxRunner {
 public:
@@ -177,6 +204,12 @@ public:
     const std::string &marketing_name() const { return marketing_name_; }
     uint64_t attr_ring_va() const { return attr_ring_bo_.gpu_va; }
     uint64_t zero_page_va() const { return zero_page_bo_.gpu_va; }
+    uint64_t task_ring_ctrlbuf_va() const { return task_ring_bo_.gpu_va; }
+    uint64_t task_ring_offsets_va() const {
+        return ring_offsets_bo_.gpu_va ? (ring_offsets_bo_.gpu_va + mesh::kRingOffTaskDrawDesc) : 0ull;
+    }
+    const MeshTessRingLayout &task_ring_layout() const { return task_ring_layout_; }
+    bool ensure_task_rings(uint32_t payload_bytes, std::string &out_error);
 
     /* Allocate CPU-accessible or private buffers via PureVramRecyclePool. */
     bool alloc_buffer(uint64_t size_bytes,
@@ -228,11 +261,14 @@ private:
 
     NativeBo attr_ring_bo_ = {};
     NativeBo mesh_scratch_ring_bo_ = {};
+    NativeBo task_ring_bo_ = {};
+    MeshTessRingLayout task_ring_layout_ = {};
     NativeBo ring_offsets_bo_ = {};
     NativeBo border_color_bo_ = {};
     NativeBo zero_page_bo_ = {};
     NativeBo scratch_bo_ = {};
     std::vector<NativeBo> ib_chunks_;
+    std::vector<NativeBo> ace_ib_chunks_;
 
     bool ensure_gfx_scratch(uint32_t required_bpw, uint64_t timeout_ns, std::string &out_error);
     bool ensure_mesh_scratch_ring(std::string &out_error);

@@ -279,10 +279,14 @@ struct RecordedDraw {
     uint32_t vsBufLens[gm::native::mtl::kMaxBufferBindings] = {};
     uint64_t fsBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
     uint32_t fsBufLens[gm::native::mtl::kMaxBufferBindings] = {};
+    uint64_t objBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
+    uint32_t objBufLens[gm::native::mtl::kMaxBufferBindings] = {};
     std::vector<std::pair<uint32_t, GarnetNativeTexture *>> vsTextures;
     std::vector<std::pair<uint32_t, GarnetNativeTexture *>> fsTextures;
+    std::vector<std::pair<uint32_t, GarnetNativeTexture *>> objTextures;
     std::vector<std::pair<uint32_t, GarnetNativeSamplerState *>> vsSamplers;
     std::vector<std::pair<uint32_t, GarnetNativeSamplerState *>> fsSamplers;
+    std::vector<std::pair<uint32_t, GarnetNativeSamplerState *>> objSamplers;
     std::vector<GarnetNativeBuffer *> retainedBuffers;
 };
 
@@ -1443,10 +1447,14 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
 
     StageBindSlot _vsBuffers[gm::native::mtl::kMaxBufferBindings];
     StageBindSlot _fsBuffers[gm::native::mtl::kMaxBufferBindings];
+    StageBindSlot _objBuffers[gm::native::mtl::kMaxBufferBindings];
+    uint32_t _objTgMemBytes[gm::native::mtl::kMaxBufferBindings];
     GarnetNativeTexture *_vsTextures[gm::native::mtl::kGfx12MaxTexBindings];
     GarnetNativeTexture *_fsTextures[gm::native::mtl::kGfx12MaxTexBindings];
+    GarnetNativeTexture *_objTextures[gm::native::mtl::kGfx12MaxTexBindings];
     GarnetNativeSamplerState *_vsSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
     GarnetNativeSamplerState *_fsSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
+    GarnetNativeSamplerState *_objSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
 
     std::vector<RecordedDraw> _draws;
     std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
@@ -2041,6 +2049,130 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     }
 }
 
+/* Object stage bindings for paired ACE+GFX task/mesh gang pipelines. */
+- (void)setObjectBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    [self gmSetStageBuffer:_objBuffers buffer:buffer offset:offset index:index];
+}
+- (void)setObjectBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (!_ended && [self gmValidStageBufferIndex:index] && _objBuffers[index].buffer) {
+        [self setObjectBuffer:_objBuffers[index].buffer offset:offset atIndex:index];
+    }
+}
+- (void)setObjectBuffers:(const id _Nullable __unsafe_unretained * _Nullable)buffers
+                 offsets:(const NSUInteger * _Nullable)offsets
+               withRange:(NSRange)range {
+    if (_ended || !buffers || !offsets) return;
+    if (range.location > gm::native::mtl::kMaxBufferBindings ||
+        range.length > gm::native::mtl::kMaxBufferBindings - range.location) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setObjectBuffers range out of bounds")];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setObjectBuffer:buffers[i] offset:offsets[i] atIndex:(range.location + i)];
+    }
+}
+- (void)setObjectBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    [self gmSetStageBytes:_objBuffers bytes:bytes length:length index:index];
+}
+- (void)setObjectTexture:(nullable id)texture atIndex:(NSUInteger)index {
+    if (_ended) return;
+    if (index >= gm::native::mtl::kGfx12MaxTexBindings) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setObjectTexture index exceeds 127")];
+        return;
+    }
+    if (texture && ![texture isKindOfClass:[GarnetNativeTexture class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setObjectTexture requires GarnetNativeTexture or nil")];
+        return;
+    }
+    _objTextures[index] = static_cast<GarnetNativeTexture *>(texture);
+}
+- (void)setObjectTextures:(const id _Nullable __unsafe_unretained * _Nullable)textures
+                withRange:(NSRange)range {
+    if (_ended || !textures) return;
+    if (range.location > gm::native::mtl::kGfx12MaxTexBindings ||
+        range.length > gm::native::mtl::kGfx12MaxTexBindings - range.location) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setObjectTextures range out of bounds")];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setObjectTexture:textures[i] atIndex:(range.location + i)];
+    }
+}
+- (void)setObjectSamplerState:(nullable id)sampler atIndex:(NSUInteger)index {
+    if (_ended) return;
+    if (index >= gm::native::mtl::kGfx12MaxSamplerBindings) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setObjectSamplerState index exceeds 15")];
+        return;
+    }
+    if (sampler && ![sampler isKindOfClass:[GarnetNativeSamplerState class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setObjectSamplerState requires GarnetNativeSamplerState or nil")];
+        return;
+    }
+    _objSamplers[index] = static_cast<GarnetNativeSamplerState *>(sampler);
+}
+- (void)setObjectSamplerStates:(const id _Nullable __unsafe_unretained * _Nullable)samplers
+                     withRange:(NSRange)range {
+    if (_ended || !samplers) return;
+    if (range.location > gm::native::mtl::kGfx12MaxSamplerBindings ||
+        range.length > gm::native::mtl::kGfx12MaxSamplerBindings - range.location) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setObjectSamplerStates range out of bounds")];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setObjectSamplerState:samplers[i] atIndex:(range.location + i)];
+    }
+}
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (_ended) return;
+    if (![self gmValidStageBufferIndex:index]) return;
+    /* shortcut: validates 32 KiB Metal limit; object shaders currently use compile-time fixed LDS. */
+    uint32_t otherSum = 0u;
+    for (NSUInteger i = 0; i < gm::native::mtl::kMaxBufferBindings; ++i) {
+        if (i != index) otherSum += _objTgMemBytes[i];
+    }
+    std::string err;
+    if (length > UINT32_MAX ||
+        !gm::native::mesh::validate_object_tg_mem_length(
+            otherSum, static_cast<uint32_t>(length), err)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, err.empty() ? @"object threadgroup memory exceeds 32 KiB"
+                           : [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+    _objTgMemBytes[index] = static_cast<uint32_t>(length);
+}
+- (void)setObjectVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex {
+    (void)bufferIndex;
+    if (_ended || !table) return;
+    std::string err;
+    (void)gm::native::mesh::validate_object_footnote10_binding(true, false, err);
+    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+        5, [NSString stringWithUTF8String:err.c_str()])];
+}
+- (void)setObjectIntersectionFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex {
+    (void)bufferIndex;
+    if (_ended || !table) return;
+    std::string err;
+    (void)gm::native::mesh::validate_object_footnote10_binding(false, true, err);
+    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+        5, [NSString stringWithUTF8String:err.c_str()])];
+}
+- (void)setObjectAccelerationStructure:(nullable id)as atBufferIndex:(NSUInteger)bufferIndex {
+    (void)bufferIndex;
+    if (_ended || !as) return;
+    std::string err;
+    (void)gm::native::mesh::validate_object_footnote10_binding(false, true, err);
+    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+        5, [NSString stringWithUTF8String:err.c_str()])];
+}
+
 /* Mesh stage bindings share the GFX GS stage table slot (SPI_SHADER_USER_DATA_GS_0). */
 - (void)setMeshBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     [self setVertexBuffer:buffer offset:offset atIndex:index];
@@ -2104,10 +2236,41 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
         5, [NSString stringWithUTF8String:err.c_str()])];
 }
 
+- (void)drawMeshThreads:(MTLSize)threadsPerGrid
+threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    if (_ended) return;
+    if (!_meshPipeline) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawMeshThreads requires a GarnetNativeMeshRenderPipelineState")];
+        return;
+    }
+    const BOOL hasObj = [_meshPipeline gmHasObjectStage];
+    const MTLSize tg = hasObj ? threadsPerObjectThreadgroup : threadsPerMeshThreadgroup;
+    uint32_t groups[3] = {};
+    if (threadsPerGrid.width > UINT32_MAX || threadsPerGrid.height > UINT32_MAX ||
+        threadsPerGrid.depth > UINT32_MAX || tg.width > UINT32_MAX ||
+        tg.height > UINT32_MAX || tg.depth > UINT32_MAX ||
+        !gm::native::mesh::compute_mesh_threads_grid(
+            static_cast<uint32_t>(threadsPerGrid.width),
+            static_cast<uint32_t>(threadsPerGrid.height),
+            static_cast<uint32_t>(threadsPerGrid.depth),
+            static_cast<uint32_t>(tg.width),
+            static_cast<uint32_t>(tg.height),
+            static_cast<uint32_t>(tg.depth),
+            groups)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawMeshThreads grid or threadgroup dimensions out of bounds")];
+        return;
+    }
+    [self drawMeshThreadgroups:MTLSizeMake(groups[0], groups[1], groups[2])
+   threadsPerObjectThreadgroup:threadsPerObjectThreadgroup
+     threadsPerMeshThreadgroup:threadsPerMeshThreadgroup];
+}
+
 - (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid
  threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
    threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
-    (void)threadsPerObjectThreadgroup;
     if (_ended) return;
     if (!_meshPipeline) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
@@ -2123,8 +2286,15 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             2, @"GFX runner unavailable for mesh draw")];
         return;
     }
+    const BOOL hasObj = [_meshPipeline gmHasObjectStage];
     gm::native::MeshDispatchPlanRequest req{};
-    req.has_object_stage = false;
+    req.has_object_stage = (hasObj == YES);
+    if (hasObj) {
+        req.object_threads[0] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerObjectThreadgroup.width, 1));
+        req.object_threads[1] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerObjectThreadgroup.height, 1));
+        req.object_threads[2] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerObjectThreadgroup.depth, 1));
+        req.payload_bytes = [_meshPipeline gmPayloadMemoryLength];
+    }
     req.mesh_threads[0] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.width, 1));
     req.mesh_threads[1] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.height, 1));
     req.mesh_threads[2] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.depth, 1));
@@ -2151,6 +2321,13 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     d.call.kind = gm::native::NativeGfxDrawKind::MeshDirect;
     d.call.has_mesh_plan = true;
     d.call.mesh_plan = plan;
+    if (hasObj) {
+        d.call.has_task_shader = true;
+        d.call.task_shader = [_meshPipeline gmTaskShaderState];
+        d.call.task_grid_dims[0] = req.grid_dims[0];
+        d.call.task_grid_dims[1] = req.grid_dims[1];
+        d.call.task_grid_dims[2] = req.grid_dims[2];
+    }
     if ([_meshPipeline gmHasPass1Pipeline]) {
         d.call.has_mesh_pass1_pipeline = true;
         d.call.mesh_pass1_pipeline = [_meshPipeline gmPass1GfxPipelineState];
@@ -2162,7 +2339,6 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                           indirectBufferOffset:(NSUInteger)indirectBufferOffset
                    threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
                      threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
-    (void)threadsPerObjectThreadgroup;
     if (_ended) return;
     if (!_meshPipeline) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
@@ -2191,8 +2367,15 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             2, @"GFX runner unavailable for indirect mesh draw")];
         return;
     }
+    const BOOL hasObj = [_meshPipeline gmHasObjectStage];
     gm::native::MeshDispatchPlanRequest req{};
-    req.has_object_stage = false;
+    req.has_object_stage = (hasObj == YES);
+    if (hasObj) {
+        req.object_threads[0] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerObjectThreadgroup.width, 1));
+        req.object_threads[1] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerObjectThreadgroup.height, 1));
+        req.object_threads[2] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerObjectThreadgroup.depth, 1));
+        req.payload_bytes = [_meshPipeline gmPayloadMemoryLength];
+    }
     req.mesh_threads[0] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.width, 1));
     req.mesh_threads[1] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.height, 1));
     req.mesh_threads[2] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.depth, 1));
@@ -2233,6 +2416,18 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
      * or ac.draw_id (ud[6]) in the GFX12 NGG mesh user-SGPR layout. */
     d.call.mesh_indirect_desc.xyz_dim_user_sgpr = 0u;
     d.call.mesh_indirect_desc.disable_xyz_dim = true;
+    if (hasObj) {
+        d.call.has_task_shader = true;
+        d.call.task_shader = [_meshPipeline gmTaskShaderState];
+        d.call.task_indirect_desc = {};
+        d.call.task_indirect_desc.indirect_data_va = indVA;
+        d.call.task_indirect_desc.draw_count = 1u;
+        d.call.task_indirect_desc.stride_bytes = gm::native::mesh::kMeshIndirectArgsMinBytes;
+        d.call.task_indirect_desc.ring_entry_user_sgpr = gm::native::mesh::kTaskUserSgprRingEntry;
+        d.call.task_indirect_desc.draw_id_user_sgpr = gm::native::mesh::kTaskUserSgprDrawId;
+        d.call.task_indirect_desc.draw_id_enable = true;
+        d.call.task_indirect_desc.xyz_dim_enable = false;
+    }
     d.retainedBuffers.push_back(gbuf);
     if ([_meshPipeline gmHasPass1Pipeline]) {
         d.call.has_mesh_pass1_pipeline = true;
@@ -2287,14 +2482,25 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
         d.fsBufVAs[i] = _fsBuffers[i].effectiveVA;
         d.fsBufLens[i] = static_cast<uint32_t>(std::min<uint64_t>(_fsBuffers[i].length, UINT32_MAX));
         if (_fsBuffers[i].buffer) d.retainedBuffers.push_back(_fsBuffers[i].buffer);
+        if (_meshPipeline && [_meshPipeline gmHasObjectStage]) {
+            d.objBufVAs[i] = _objBuffers[i].effectiveVA;
+            d.objBufLens[i] = static_cast<uint32_t>(std::min<uint64_t>(_objBuffers[i].length, UINT32_MAX));
+            if (_objBuffers[i].buffer) d.retainedBuffers.push_back(_objBuffers[i].buffer);
+        }
     }
     for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxTexBindings; ++i) {
         if (_vsTextures[i]) d.vsTextures.emplace_back(i, _vsTextures[i]);
         if (_fsTextures[i]) d.fsTextures.emplace_back(i, _fsTextures[i]);
+        if (_meshPipeline && [_meshPipeline gmHasObjectStage] && _objTextures[i]) {
+            d.objTextures.emplace_back(i, _objTextures[i]);
+        }
     }
     for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxSamplerBindings; ++i) {
         if (_vsSamplers[i]) d.vsSamplers.emplace_back(i, _vsSamplers[i]);
         if (_fsSamplers[i]) d.fsSamplers.emplace_back(i, _fsSamplers[i]);
+        if (_meshPipeline && [_meshPipeline gmHasObjectStage] && _objSamplers[i]) {
+            d.objSamplers.emplace_back(i, _objSamplers[i]);
+        }
     }
 }
 
@@ -2936,6 +3142,63 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                         call.pipeline = [rd.pipeline gmGfxPipelineState];
                         call.baked_pso_pm4 = &[rd.pipeline gmBakedPipelinePm4];
                     }
+                }
+
+                /* Optional Object/Task stage user SGPRs (s[0:1] stage table, s[2:3] tier2 heap,
+                 * s[4:5] task_ring_offsets = ring_offsets_bo + 16, s[6:7] num_work_groups VA,
+                 * s[8] task_ring_entry HW-written, s[9] draw_id). */
+                if (call.has_task_shader && rd.meshPipeline) {
+                    if (!core->gfxRunner->ensure_task_rings(
+                            [rd.meshPipeline gmPayloadMemoryLength], err)) {
+                        cleanupTables();
+                        return gm::native::mtl::make_native_objc_error(
+                            4, [NSString stringWithFormat:@"task ring alloc failed: %s", err.c_str()]);
+                    }
+                    uint64_t objStVA = zeroPageVA;
+                    if ([rd.meshPipeline gmObjectUsesStageTable]) {
+                        gm::native::NativeBo oStBo = {};
+                        if (!core->gfxRunner->alloc_buffer(kStageTableAllocBytes, gm::native::StorageMode::Shared, oStBo, err) ||
+                            !oStBo.cpu) {
+                            cleanupTables();
+                            return gm::native::mtl::make_native_objc_error(
+                                4, [NSString stringWithFormat:@"Object stage table alloc failed: %s", err.c_str()]);
+                        }
+                        populate_stage_table(static_cast<uint8_t *>(oStBo.cpu), zeroPageVA,
+                                             rd.objBufVAs, rd.objBufLens, rd.objTextures, rd.objSamplers);
+                        [rd.meshPipeline gmWriteObjectInlineSamplers:oStBo.cpu];
+                        objStVA = oStBo.gpu_va;
+                        tempStageTables.push_back(oStBo);
+                    }
+                    uint64_t nwgVA = zeroPageVA;
+                    if (call.kind == gm::native::NativeGfxDrawKind::MeshDirect) {
+                        gm::native::NativeBo nwgBo = {};
+                        if (!core->gfxRunner->alloc_buffer(16ull, gm::native::StorageMode::Shared, nwgBo, err) ||
+                            !nwgBo.cpu) {
+                            cleanupTables();
+                            return gm::native::mtl::make_native_objc_error(
+                                4, [NSString stringWithFormat:@"Object num_work_groups alloc failed: %s", err.c_str()]);
+                        }
+                        const uint32_t dims[4] = {
+                            call.task_grid_dims[0], call.task_grid_dims[1], call.task_grid_dims[2], 0u
+                        };
+                        std::memcpy(nwgBo.cpu, dims, sizeof(dims));
+                        nwgVA = nwgBo.gpu_va;
+                        tempStageTables.push_back(nwgBo);
+                    } else if (call.kind == gm::native::NativeGfxDrawKind::MeshIndirect) {
+                        nwgVA = call.task_indirect_desc.indirect_data_va;
+                    }
+                    const uint64_t taskRingOffVA = core->gfxRunner->task_ring_offsets_va();
+                    call.task_user_data = {
+                        static_cast<uint32_t>(objStVA & 0xFFFFFFFFull),
+                        static_cast<uint32_t>(objStVA >> 32),
+                        0u, 0u,
+                        static_cast<uint32_t>(taskRingOffVA & 0xFFFFFFFFull),
+                        static_cast<uint32_t>(taskRingOffVA >> 32),
+                        static_cast<uint32_t>(nwgVA & 0xFFFFFFFFull),
+                        static_cast<uint32_t>(nwgVA >> 32),
+                        0u,
+                        static_cast<uint32_t>(di),
+                    };
                 }
 
                 /* VS or Mesh user SGPRs (at SPI_SHADER_USER_DATA_GS_0). */

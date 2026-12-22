@@ -67,11 +67,19 @@ uint32_t collect_linked_fn_flags(id linkedObj) {
 
 uint32_t collect_footnote10_flags(id desc) {
     uint32_t flags = 0u;
+    if ([desc respondsToSelector:@selector(objectLinkedFunctions)]) {
+        flags |= collect_linked_fn_flags([desc performSelector:@selector(objectLinkedFunctions)]);
+    }
     if ([desc respondsToSelector:@selector(meshLinkedFunctions)]) {
         flags |= collect_linked_fn_flags([desc performSelector:@selector(meshLinkedFunctions)]);
     }
     if ([desc respondsToSelector:@selector(fragmentLinkedFunctions)]) {
         flags |= collect_linked_fn_flags([desc performSelector:@selector(fragmentLinkedFunctions)]);
+    }
+    if ([desc respondsToSelector:@selector(supportAddingObjectBinaryFunctions)]) {
+        BOOL v = ((BOOL (*)(id, SEL))objc_msgSend)(
+            desc, @selector(supportAddingObjectBinaryFunctions));
+        if (v) flags |= gm::native::mesh::kMeshFn10SupportAddBinFns;
     }
     if ([desc respondsToSelector:@selector(supportAddingMeshBinaryFunctions)]) {
         BOOL v = ((BOOL (*)(id, SEL))objc_msgSend)(
@@ -212,6 +220,15 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     NSString *_label;
     NSUInteger _maxThreadsPerMeshTG;
     NSUInteger _meshExecWidth;
+    NSUInteger _maxThreadsPerObjectTG;
+    NSUInteger _objectExecWidth;
+    BOOL _hasObjectStage;
+    gm::native::NativeGfxDrawCall::TaskShaderState _taskShaderState;
+    MeshInlineSamplers _objectInlineSamplers;
+    BOOL _objectUsesStageTable;
+    uint32_t _objectThreads[3];
+    uint32_t _payloadMemoryLength;
+    uint32_t _objectLdsBytes;
     gm_native_gfx_pipeline_state_t _gfxPso;
     gm_native_gfx_pipeline_state_t _pass1GfxPso;
     BOOL _hasPass1;
@@ -278,7 +295,15 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     _core = std::move(core);
     _device = device;
     _hasPass1 = NO;
+    _hasObjectStage = NO;
     _meshExecWidth = 32u;
+    _objectExecWidth = 32u;
+    _maxThreadsPerObjectTG = 0u;
+    _objectUsesStageTable = NO;
+    _payloadMemoryLength = 0u;
+    _objectLdsBytes = 0u;
+    _taskShaderState = {};
+    _objectThreads[0] = 0u; _objectThreads[1] = 0u; _objectThreads[2] = 0u;
     std::memset(_blends, 0, sizeof(_blends));
     std::memset(_fsInlineSlots, 0, sizeof(_fsInlineSlots));
     _meshThreads[0] = 32u; _meshThreads[1] = 1u; _meshThreads[2] = 1u;
@@ -298,38 +323,68 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         if (lbl) _label = [lbl copy];
     }
 
-    gm::native::mesh::MeshStageADescInput in{};
-    in.has_object_function = (objFn != nil);
-    in.has_mesh_function = (meshFn != nil);
-    in.has_fragment_function = (fragFn != nil);
-    in.footnote10_flags = collect_footnote10_flags(descriptor);
+    gm::native::mesh::MeshObjectPipelineDescInput objIn{};
+    objIn.has_object_function = (objFn != nil);
+    objIn.has_mesh_function = (meshFn != nil);
+    objIn.has_fragment_function = (fragFn != nil);
+    objIn.footnote10_flags = collect_footnote10_flags(descriptor);
 
     NSUInteger reqMaxMeshThreads = 0u;
     if ([descriptor respondsToSelector:@selector(maxTotalThreadsPerMeshThreadgroup)]) {
         reqMaxMeshThreads = ((NSUInteger (*)(id, SEL))objc_msgSend)(
             descriptor, @selector(maxTotalThreadsPerMeshThreadgroup));
     }
-    in.max_threads_per_mesh_tg =
+    objIn.max_threads_per_mesh_tg =
         reqMaxMeshThreads ? static_cast<uint32_t>(reqMaxMeshThreads) : 256u;
 
-    /* Pre-check object/mesh/Footnote 10 before touching AIR lowering. */
+    NSUInteger reqMaxObjThreads = 0u;
+    if ([descriptor respondsToSelector:@selector(maxTotalThreadsPerObjectThreadgroup)]) {
+        reqMaxObjThreads = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+            descriptor, @selector(maxTotalThreadsPerObjectThreadgroup));
+    }
+    if (objFn != nil) {
+        if (!gm::native::mesh::native_mesh_object_ready(
+                gm::native::mtl::is_current_process_window_server(),
+                std::getenv("GARNET_NATIVE_MESH"),
+                std::getenv("GARNET_NATIVE_MESH_OBJECT"))) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    1, @"UNSUPPORTED: objectFunction pipelines require GARNET_NATIVE_MESH_OBJECT=1");
+            }
+            return nil;
+        }
+        objIn.max_threads_per_object_tg =
+            reqMaxObjThreads ? static_cast<uint32_t>(reqMaxObjThreads) : 1024u;
+    }
+    if ([descriptor respondsToSelector:@selector(payloadMemoryLength)]) {
+        const NSUInteger plen = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+            descriptor, @selector(payloadMemoryLength));
+        objIn.payload_memory_length = static_cast<uint32_t>(std::min<NSUInteger>(plen, UINT32_MAX));
+    }
+    if ([descriptor respondsToSelector:@selector(maxTotalThreadgroupsPerMeshGrid)]) {
+        objIn.max_total_threadgroups_per_mesh_grid = static_cast<uint64_t>(
+            ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                descriptor, @selector(maxTotalThreadgroupsPerMeshGrid)));
+    }
+
+    /* Pre-check object/mesh/payload/Footnote 10 before touching AIR lowering. */
     std::string verr;
-    in.max_output_vertices = 1u;
-    in.max_output_primitives = 1u;
-    if (!gm::native::mesh::validate_mesh_stage_a_pipeline_desc(in, verr)) {
+    objIn.max_output_vertices = 1u;
+    objIn.max_output_primitives = 1u;
+    if (!gm::native::mesh::validate_mesh_object_pipeline_desc(objIn, verr)) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
-                in.has_object_function ? 1 : 5,
-                [NSString stringWithUTF8String:verr.c_str()]);
+                5, [NSString stringWithUTF8String:verr.c_str()]);
         }
         return nil;
     }
 
-    if (![meshFn isKindOfClass:[GarnetNativeFunction class]] ||
+    if ((objFn && ![objFn isKindOfClass:[GarnetNativeFunction class]]) ||
+        ![meshFn isKindOfClass:[GarnetNativeFunction class]] ||
         (fragFn && ![fragFn isKindOfClass:[GarnetNativeFunction class]])) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
-                5, @"mesh/fragment functions must belong to GarnetDevice");
+                5, @"object/mesh/fragment functions must belong to GarnetDevice");
         }
         return nil;
     }
@@ -427,6 +482,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     }
     return nil;
 #else
+    auto *gObj = static_cast<GarnetNativeFunction *>(objFn);
     auto *gMesh = static_cast<GarnetNativeFunction *>(meshFn);
     auto *gFrag = static_cast<GarnetNativeFunction *>(fragFn);
     std::string err;
@@ -513,8 +569,29 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         return true;
     };
 
+    gm::air::GmAirNirOutput objNir{};
+    if (gObj) {
+        if (!lowerStage(gObj, 0u, false, objNir, err)) {
+            if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));
+            return nil;
+        }
+        objIn.shader_payload_bytes = objNir.nir->info.task_payload_size;
+        objIn.object_lds_bytes = objNir.nir->info.shared_size;
+        objIn.footnote10_flags |= collect_meta_footnote10_flags(objNir.meta);
+        _objectLdsBytes = objIn.object_lds_bytes;
+        _payloadMemoryLength = objIn.payload_memory_length
+                                   ? objIn.payload_memory_length
+                                   : objIn.shader_payload_bytes;
+        _objectThreads[0] = objNir.nir->info.workgroup_size[0]
+                                ? objNir.nir->info.workgroup_size[0]
+                                : 32u;
+        _objectThreads[1] = std::max<uint32_t>(1u, objNir.nir->info.workgroup_size[1]);
+        _objectThreads[2] = std::max<uint32_t>(1u, objNir.nir->info.workgroup_size[2]);
+    }
+
     gm::air::GmAirNirOutput meshNir0{};
     if (!lowerStage(gMesh, 0u, true, meshNir0, err)) {
+        if (objNir.nir) ralloc_free(objNir.nir);
         if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));
         return nil;
     }
@@ -524,6 +601,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     gm::air::GmAirNirOutput meshNir1{};
     if (splitPasses > 1u) {
         if (!lowerStage(gMesh, 1u, true, meshNir1, err)) {
+            if (objNir.nir) ralloc_free(objNir.nir);
             ralloc_free(meshNir0.nir);
             if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));
             return nil;
@@ -539,6 +617,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     gm::air::GmAirNirOutput fragNir0{};
     if (gFrag) {
         if (!lowerStage(gFrag, 0u, false, fragNir0, err)) {
+            if (objNir.nir) ralloc_free(objNir.nir);
             ralloc_free(meshNir0.nir);
             if (meshNir1.nir) ralloc_free(meshNir1.nir);
             if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));
@@ -547,12 +626,12 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     }
 
     /* Enforce Footnote 10 on parsed AIR metadata (catches VFT/RT even without descriptor flags). */
-    in.footnote10_flags |= collect_meta_footnote10_flags(meshNir0.meta);
+    objIn.footnote10_flags |= collect_meta_footnote10_flags(meshNir0.meta);
     if (splitPasses > 1u) {
-        in.footnote10_flags |= collect_meta_footnote10_flags(meshNir1.meta);
+        objIn.footnote10_flags |= collect_meta_footnote10_flags(meshNir1.meta);
     }
     if (gFrag) {
-        in.footnote10_flags |= collect_meta_footnote10_flags(fragNir0.meta);
+        objIn.footnote10_flags |= collect_meta_footnote10_flags(fragNir0.meta);
     }
 
     _meshLdsBytes = meshNir0.nir->info.shared_size;
@@ -568,10 +647,11 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         _meshThreads[2] = std::max<uint32_t>(1u, meshNir0.nir->info.workgroup_size[2]);
     }
 
-    in.max_output_vertices = _maxOutputVerts;
-    in.max_output_primitives = _maxOutputPrims;
-    in.mesh_lds_bytes = _meshLdsBytes;
-    if (!gm::native::mesh::validate_mesh_stage_a_pipeline_desc(in, verr)) {
+    objIn.max_output_vertices = _maxOutputVerts;
+    objIn.max_output_primitives = _maxOutputPrims;
+    objIn.mesh_lds_bytes = _meshLdsBytes;
+    if (!gm::native::mesh::validate_mesh_object_pipeline_desc(objIn, verr)) {
+        if (objNir.nir) ralloc_free(objNir.nir);
         ralloc_free(meshNir0.nir);
         if (meshNir1.nir) ralloc_free(meshNir1.nir);
         if (fragNir0.nir) ralloc_free(fragNir0.nir);
@@ -579,9 +659,11 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         return nil;
     }
 
-    /* Compile inline/constexpr samplers for mesh and fragment stages. */
-    if (!compile_mesh_inline_samplers(_core->surfaceCtx, meshNir0.meta, _meshInlineSamplers, err) ||
+    /* Compile inline/constexpr samplers for object, mesh, and fragment stages. */
+    if ((gObj && !compile_mesh_inline_samplers(_core->surfaceCtx, objNir.meta, _objectInlineSamplers, err)) ||
+        !compile_mesh_inline_samplers(_core->surfaceCtx, meshNir0.meta, _meshInlineSamplers, err) ||
         (gFrag && !compile_mesh_inline_samplers(_core->surfaceCtx, fragNir0.meta, _fsInlineSamplers, err))) {
+        if (objNir.nir) ralloc_free(objNir.nir);
         ralloc_free(meshNir0.nir);
         if (meshNir1.nir) ralloc_free(meshNir1.nir);
         if (fragNir0.nir) ralloc_free(fragNir0.nir);
@@ -589,9 +671,87 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         return nil;
     }
 
+    if (gObj) {
+        GmTaskCompileOptions topts{};
+        topts.family = radInfo->family;
+        topts.requires_simdgroup_32 = true;
+        topts.enable_inline_buffer_sgprs = false;
+        topts.record_asm = false;
+        topts.record_ir = false;
+        gm_aco_compiled_shader tcomp = gm_mesa_compile_task_gfx12(objNir.nir, radInfo, topts);
+        ralloc_free(objNir.nir);
+        objNir.nir = nullptr;
+        if (!tcomp.ok || tcomp.code.empty()) {
+            ralloc_free(meshNir0.nir);
+            if (meshNir1.nir) ralloc_free(meshNir1.nir);
+            if (fragNir0.nir) ralloc_free(fragNir0.nir);
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    3, [NSString stringWithFormat:@"object/task compile failed: %s", tcomp.error.c_str()]);
+            }
+            return nil;
+        }
+        uint64_t taskCodeVA = 0ull;
+        {
+            std::lock_guard<std::mutex> gfxLock(_core->gfxMutex);
+            if (!_core->gfxRunner->upload_shader_isa(tcomp.code.data(), tcomp.code.size(), taskCodeVA, err)) {
+                ralloc_free(meshNir0.nir);
+                if (meshNir1.nir) ralloc_free(meshNir1.nir);
+                if (fragNir0.nir) ralloc_free(fragNir0.nir);
+                if (error) *error = gm::native::mtl::make_native_objc_error(2, @(err.c_str()));
+                return nil;
+            }
+        }
+        gm_native_shader_rsrc_input_t trin{};
+        trin.num_vgprs = std::max<uint32_t>(tcomp.config.num_vgprs, 1u);
+        trin.float_mode = tcomp.config.float_mode;
+        trin.wave_size = tcomp.wave_size ? tcomp.wave_size : 32u;
+        trin.num_user_sgprs = tcomp.num_user_sgprs ? tcomp.num_user_sgprs
+                                                   : gm::native::mesh::kTaskNumUserSgprs;
+        trin.lds_bytes = tcomp.config.lds_size;
+        trin.scratch_bytes_per_wave = tcomp.config.scratch_bytes_per_wave;
+        trin.exec_size_bytes = tcomp.exec_size;
+        trin.tidig_comp_cnt = 2u;
+        trin.wgp_mode = true;
+        trin.tgid_x_en = true;
+        trin.tgid_y_en = true;
+        trin.tgid_z_en = true;
+        gm_native_shader_rsrc_regs_t tregs{};
+        if (!gm_native_derive_shader_rsrc(&prof, &trin, &tregs)) {
+            ralloc_free(meshNir0.nir);
+            if (meshNir1.nir) ralloc_free(meshNir1.nir);
+            if (fragNir0.nir) ralloc_free(fragNir0.nir);
+            if (error) *error = gm::native::mtl::make_native_objc_error(3, @"failed to encode task PGM_RSRC");
+            return nil;
+        }
+        if (tcomp.config.scratch_bytes_per_wave > 0u) {
+            ralloc_free(meshNir0.nir);
+            if (meshNir1.nir) ralloc_free(meshNir1.nir);
+            if (fragNir0.nir) ralloc_free(fragNir0.nir);
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    1, @"UNSUPPORTED: object/task shader register spilling (ACE scratch) is not yet wired");
+            }
+            return nil;
+        }
+        _taskShaderState.code_va = taskCodeVA;
+        _taskShaderState.rsrc1 = tregs.rsrc1;
+        _taskShaderState.rsrc2 = tregs.rsrc2;
+        _taskShaderState.rsrc3 = tregs.rsrc3;
+        _taskShaderState.scratch_bytes_per_wave = tcomp.config.scratch_bytes_per_wave;
+        _taskShaderState.threads_x = _objectThreads[0];
+        _taskShaderState.threads_y = _objectThreads[1];
+        _taskShaderState.threads_z = _objectThreads[2];
+        _taskShaderState.wave32 = (trin.wave_size == 32u);
+        _objectUsesStageTable = tcomp.uses_stage_table;
+        _objectExecWidth = trin.wave_size;
+        _maxThreadsPerObjectTG = objIn.max_threads_per_object_tg;
+        _hasObjectStage = YES;
+    }
+
     GmMeshCompileOptions mopts;
     mopts.family = radInfo->family;
-    mopts.has_task_shader = false;
+    mopts.has_task_shader = (_hasObjectStage == YES);
     mopts.raster_sample_count = sampleCount;
     mopts.ms_wave32 = true;
     mopts.fs_wave32 = true;
@@ -636,10 +796,11 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     _fsUsesDiscard = comp0.io_link.fs_uses_discard;
     _fsWritesDepth = comp0.io_link.fs_writes_depth;
     _fsWritesStencil = comp0.io_link.fs_writes_stencil;
-    _maxScratchBytesPerWave = std::max(comp0.mesh.config.scratch_bytes_per_wave,
-                                       comp0.fs.config.scratch_bytes_per_wave);
+    _maxScratchBytesPerWave = std::max(_maxScratchBytesPerWave,
+                                       std::max(comp0.mesh.config.scratch_bytes_per_wave,
+                                                comp0.fs.config.scratch_bytes_per_wave));
     _needsScratchRing = comp0.needs_scratch_ring;
-    _maxThreadsPerMeshTG = in.max_threads_per_mesh_tg;
+    _maxThreadsPerMeshTG = objIn.max_threads_per_mesh_tg;
 
     if (splitPasses > 1u) {
         gm::air::GmAirNirOutput fragNir1{};
@@ -681,7 +842,11 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     }
 
     gm::native::MeshDispatchPlanRequest preq{};
-    preq.has_object_stage = false;
+    preq.has_object_stage = (_hasObjectStage == YES);
+    preq.object_threads[0] = _objectThreads[0];
+    preq.object_threads[1] = _objectThreads[1];
+    preq.object_threads[2] = _objectThreads[2];
+    preq.payload_bytes = _payloadMemoryLength;
     preq.mesh_threads[0] = _meshThreads[0];
     preq.mesh_threads[1] = _meshThreads[1];
     preq.mesh_threads[2] = _meshThreads[2];
@@ -705,8 +870,8 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
 - (NSString *)label { return _label; }
 - (NSUInteger)maxTotalThreadsPerMeshThreadgroup { return _maxThreadsPerMeshTG; }
 - (NSUInteger)meshThreadExecutionWidth { return _meshExecWidth; }
-- (NSUInteger)maxTotalThreadsPerObjectThreadgroup { return 0u; }
-- (NSUInteger)objectThreadExecutionWidth { return 0u; }
+- (NSUInteger)maxTotalThreadsPerObjectThreadgroup { return _maxThreadsPerObjectTG; }
+- (NSUInteger)objectThreadExecutionWidth { return _hasObjectStage ? _objectExecWidth : 0u; }
 - (BOOL)supportIndirectCommandBuffers { return NO; }
 
 - (const gm_native_gfx_pipeline_state_t &)gmGfxPipelineState { return _gfxPso; }
@@ -742,5 +907,20 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
 - (uint32_t)gmMaxScratchBytesPerWave { return _maxScratchBytesPerWave; }
 - (BOOL)gmNeedsScratchRing { return _needsScratchRing; }
 - (gm::native::MeshOutputTopology)gmOutputTopology { return _topology; }
+- (BOOL)gmHasObjectStage { return _hasObjectStage; }
+- (const gm::native::NativeGfxDrawCall::TaskShaderState &)gmTaskShaderState { return _taskShaderState; }
+- (BOOL)gmObjectUsesStageTable { return _objectUsesStageTable; }
+- (void)gmWriteObjectInlineSamplers:(void *)table {
+    if (!_objectInlineSamplers.empty()) {
+        std::memcpy(static_cast<uint8_t *>(table) + kMeshInlineSamplerOffset,
+                    _objectInlineSamplers.data(),
+                    _objectInlineSamplers.size() * sizeof(_objectInlineSamplers.front()));
+    }
+}
+- (uint32_t)gmObjectThreadsX { return _objectThreads[0]; }
+- (uint32_t)gmObjectThreadsY { return _objectThreads[1]; }
+- (uint32_t)gmObjectThreadsZ { return _objectThreads[2]; }
+- (uint32_t)gmPayloadMemoryLength { return _payloadMemoryLength; }
+- (uint32_t)gmObjectLdsBytes { return _objectLdsBytes; }
 
 @end

@@ -963,6 +963,20 @@ native_m3_mesh_test = executable(
 )
 test('native-m3-mesh', native_m3_mesh_test, suite: ['host', 'metal', 'native'])
 
+native_m3_mesh_gang_test = executable(
+  'garnet-native-m3-mesh-gang-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m3_mesh_gang.cpp',
+    '../../src/garnet-metal/native/gm_native_mesh_tess.cpp',
+    '../../src/garnet-metal/native/gm_native_gfx_runner.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_m, dep_threads],
+)
+test('native-m3-mesh-gang', native_m3_mesh_gang_test, suite: ['host', 'metal', 'native'])
+
 native_m3_vft_test = executable(
   'garnet-native-m3-vft-test',
   files(

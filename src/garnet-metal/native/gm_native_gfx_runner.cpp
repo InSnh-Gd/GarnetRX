@@ -95,10 +95,116 @@ gm_native_gpu_profile_t gpu_profile_from_radeon_info(const struct radeon_info &i
 
 } // namespace
 
+bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
+                          uint64_t task_ctrlbuf_va,
+                          uint32_t *ace_buf,
+                          uint32_t ace_cap_dw,
+                          uint32_t &out_ace_len_dw,
+                          std::string &out_error) {
+    out_ace_len_dw = 0u;
+    if (!ace_buf || ace_cap_dw == 0u) {
+        out_error = "encode_ace_task_pass: invalid ACE IB buffer";
+        return false;
+    }
+    bool emitted_init = false;
+    for (const auto &d : spec.draws) {
+        if (!d.has_task_shader) {
+            continue;
+        }
+        if (!d.has_mesh_plan || !d.mesh_plan.valid || !d.mesh_plan.uses_task_stage) {
+            out_error = "encode_ace_task_pass: task draw missing valid task MeshDispatchPlan";
+            return false;
+        }
+        if (d.task_shader.code_va == 0ull || (d.task_shader.code_va & 0xFFull) != 0ull) {
+            out_error = "encode_ace_task_pass: task shader code VA missing or unaligned";
+            return false;
+        }
+        if (d.task_shader.scratch_bytes_per_wave > 0u) {
+            out_error = "UNSUPPORTED: ACE task shader scratch (COMPUTE_TMPRING_SIZE) is not yet wired";
+            return false;
+        }
+        if (!emitted_init) {
+            if (!mesh::emit_task_state_init_pm4(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                                task_ctrlbuf_va, true, out_error)) {
+                return false;
+            }
+            emitted_init = true;
+        }
+
+        const uint32_t pgm_vals[2] = {
+            static_cast<uint32_t>((d.task_shader.code_va >> 8) & 0xFFFFFFFFull),
+            static_cast<uint32_t>((d.task_shader.code_va >> 40) & 0xFFull),
+        };
+        const uint32_t rsrc12[2] = {d.task_shader.rsrc1, d.task_shader.rsrc2};
+        const uint32_t num_threads[3] = {
+            d.task_shader.threads_x ? d.task_shader.threads_x : 32u,
+            d.task_shader.threads_y ? d.task_shader.threads_y : 1u,
+            d.task_shader.threads_z ? d.task_shader.threads_z : 1u,
+        };
+        const uint32_t res_limits = 0u;
+        if (!mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                       GM_NATIVE_R_00B830_COMPUTE_PGM_LO, pgm_vals, 2u, out_error) ||
+            !mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                       GM_NATIVE_R_00B848_COMPUTE_PGM_RSRC1, rsrc12, 2u, out_error) ||
+            !mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                       GM_NATIVE_R_00B8A0_COMPUTE_PGM_RSRC3,
+                                       &d.task_shader.rsrc3, 1u, out_error) ||
+            !mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                       GM_NATIVE_R_00B81C_COMPUTE_NUM_THREAD_X,
+                                       num_threads, 3u, out_error) ||
+            !mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                       GM_NATIVE_R_00B854_COMPUTE_RESOURCE_LIMITS,
+                                       &res_limits, 1u, out_error)) {
+            return false;
+        }
+        if (!d.task_user_data.empty()) {
+            const uint32_t ud_count =
+                std::min<uint32_t>(static_cast<uint32_t>(d.task_user_data.size()),
+                                   GM_NATIVE_COMPUTE_MAX_USER_SGPRS);
+            if (!mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                           GM_NATIVE_R_00B900_COMPUTE_USER_DATA_0,
+                                           d.task_user_data.data(), ud_count, out_error)) {
+                return false;
+            }
+        }
+
+        /* Emit one paired ACE packet per GFX subpass so 2-pass primitive split
+         * uses a clean task ring entry for each pass. */
+        for (uint32_t pass = 0u; pass < d.mesh_plan.split_factor; ++pass) {
+            if (d.kind == NativeGfxDrawKind::MeshDirect) {
+                mesh::TaskDirectAceDesc ddesc{};
+                ddesc.x = d.task_grid_dims[0];
+                ddesc.y = d.task_grid_dims[1];
+                ddesc.z = d.task_grid_dims[2];
+                ddesc.ring_entry_user_sgpr = mesh::kTaskUserSgprRingEntry;
+                ddesc.wave32 = d.task_shader.wave32;
+                if (!mesh::emit_dispatch_taskmesh_direct_ace_pm4(
+                        ace_buf, ace_cap_dw, out_ace_len_dw, ddesc, out_error)) {
+                    return false;
+                }
+            } else if (d.kind == NativeGfxDrawKind::MeshIndirect) {
+                mesh::TaskIndirectMultiAceDesc idesc = d.task_indirect_desc;
+                idesc.ring_entry_user_sgpr = mesh::kTaskUserSgprRingEntry;
+                idesc.xyz_dim_enable = false;
+                idesc.wave32 = d.task_shader.wave32;
+                if (!mesh::emit_dispatch_taskmesh_indirect_multi_ace_pm4(
+                        ace_buf, ace_cap_dw, out_ace_len_dw, idesc, out_error)) {
+                    return false;
+                }
+            } else {
+                out_error = "encode_ace_task_pass: task shader requires MeshDirect or MeshIndirect draw";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                             const gm_native_gfx12_preamble_config_t *preamble_cfg,
                             gm_native_gfx_ib_chain_t &chain,
-                            NativeGfxSubmitResult &out_result) {
+                            NativeGfxSubmitResult &out_result,
+                            uint64_t task_ctrlbuf_va) {
     out_result = {};
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -117,6 +223,33 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         if (!gm_native_gfx_emit_preamble(&chain, preamble_cfg, nullptr)) {
             out_result.error = "gm_native_gfx_emit_preamble failed";
             return false;
+        }
+    }
+
+    bool has_task_draws = false;
+    for (const auto &d : spec.draws) {
+        if (d.has_task_shader) {
+            has_task_draws = true;
+            break;
+        }
+    }
+    if (has_task_draws) {
+        if (task_ctrlbuf_va == 0ull) {
+            out_result.error = "task+mesh render pass requires non-zero task control buffer VA";
+            return false;
+        }
+        uint32_t init_dw[3] = {};
+        uint32_t init_len = 0u;
+        if (!mesh::emit_task_state_init_pm4(init_dw, 3u, init_len, task_ctrlbuf_va, false,
+                                            out_result.error) ||
+            !gm_native_gfx_ib_reserve(&chain, init_len)) {
+            if (out_result.error.empty()) {
+                out_result.error = "IB overflow emitting GFX DISPATCH_TASK_STATE_INIT";
+            }
+            return false;
+        }
+        for (uint32_t w = 0u; w < init_len; ++w) {
+            gm_native_gfx_ib_emit_dw(&chain, init_dw[w]);
         }
     }
 
@@ -342,11 +475,19 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                         }
                     }
                 }
-                const MeshTessStatus dst_st =
-                    (d.kind == NativeGfxDrawKind::MeshDirect)
-                        ? emit_dispatch_mesh_direct_pass_pm4(enc.chain, d.mesh_plan, pass, &merr)
-                        : emit_dispatch_mesh_indirect_multi_pass_pm4(enc.chain, d.mesh_plan, pass,
-                                                                     d.mesh_indirect_desc, &merr);
+                MeshTessStatus dst_st = MeshTessStatus::Ok;
+                if (d.has_task_shader && d.mesh_plan.uses_task_stage) {
+                    MeshTaskGfxDispatchDesc gdesc{};
+                    gdesc.ring_entry_user_sgpr = mesh::kMeshTaskRingEntryUserSgpr;
+                    gdesc.xyz_dim_user_sgpr = 0u;
+                    gdesc.disable_xyz_dim = true;
+                    dst_st = emit_dispatch_taskmesh_gfx_pass_pm4(enc.chain, d.mesh_plan, pass, gdesc, &merr);
+                } else if (d.kind == NativeGfxDrawKind::MeshDirect) {
+                    dst_st = emit_dispatch_mesh_direct_pass_pm4(enc.chain, d.mesh_plan, pass, &merr);
+                } else {
+                    dst_st = emit_dispatch_mesh_indirect_multi_pass_pm4(enc.chain, d.mesh_plan, pass,
+                                                                          d.mesh_indirect_desc, &merr);
+                }
                 if (dst_st != MeshTessStatus::Ok) {
                     out_result.error = merr.empty() ? "mesh draw packet emission failed" : merr;
                     ok = false;
@@ -415,6 +556,8 @@ struct NativeGfxRunner::Impl {
     NativeTimelineBackendOps timeline_ops = {};
     NativeInFlightRing ib_ring{kGfxIbRingSlots};
     std::atomic<uint64_t> last_retired_seq{0ull};
+    std::atomic<uint64_t> last_comp_seq{0ull};
+    std::atomic<uint64_t> slot_comp_seq[kGfxIbRingSlots] = {};
 #if defined(__APPLE__)
     NativeTimelineRoPage tl_ro_page;
 #endif
@@ -603,6 +746,17 @@ void NativeGfxRunner::shutdown() {
                 return wait_seqno(seq, rem_ns, drain_err);
             },
             kGfxShutdownDrainTimeoutNs);
+        for (uint32_t i = 0u; i < kGfxIbRingSlots; ++i) {
+            const uint64_t sc = impl_->slot_comp_seq[i].load(std::memory_order_acquire);
+            if (sc != 0ull) {
+                (void)wait_seqno(sc, kGfxShutdownDrainTimeoutNs, drain_err);
+                impl_->slot_comp_seq[i].store(0ull, std::memory_order_release);
+            }
+        }
+        const uint64_t pending_comp = impl_->last_comp_seq.load(std::memory_order_acquire);
+        if (pending_comp != 0ull) {
+            (void)wait_seqno(pending_comp, kGfxShutdownDrainTimeoutNs, drain_err);
+        }
     }
 #if defined(__APPLE__)
     if (impl_) {
@@ -613,13 +767,24 @@ void NativeGfxRunner::shutdown() {
         impl_->timeline_ops = {};
         impl_->ib_ring.reset(kGfxIbRingSlots);
         impl_->last_retired_seq.store(0ull, std::memory_order_release);
+        impl_->last_comp_seq.store(0ull, std::memory_order_release);
+        for (uint32_t i = 0u; i < kGfxIbRingSlots; ++i) {
+            impl_->slot_comp_seq[i].store(0ull, std::memory_order_release);
+        }
     }
     if (impl_ && impl_->pool) {
+        for (auto &bo : ace_ib_chunks_) {
+            if (bo.gpu_va != 0ull)
+                impl_->pool->recycle(bo);
+        }
+        ace_ib_chunks_.clear();
         for (auto &bo : ib_chunks_) {
             if (bo.gpu_va != 0ull)
                 impl_->pool->recycle(bo);
         }
         ib_chunks_.clear();
+        if (task_ring_bo_.gpu_va != 0ull)
+            impl_->pool->recycle(task_ring_bo_);
         if (scratch_bo_.gpu_va != 0ull)
             impl_->pool->recycle(scratch_bo_);
         if (ring_offsets_bo_.gpu_va != 0ull)
@@ -650,7 +815,10 @@ void NativeGfxRunner::shutdown() {
         }
     }
 #endif
+    ace_ib_chunks_.clear();
     ib_chunks_.clear();
+    task_ring_bo_ = {};
+    task_ring_layout_ = {};
     scratch_bo_ = {};
     ring_offsets_bo_ = {};
     mesh_scratch_ring_bo_ = {};
@@ -748,6 +916,123 @@ bool NativeGfxRunner::ensure_mesh_scratch_ring(std::string &out_error) {
                     scratch_desc, sizeof(scratch_desc));
         cpu_full_fence();
     }
+    return true;
+#endif
+}
+
+bool NativeGfxRunner::ensure_task_rings(uint32_t payload_bytes, std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)payload_bytes;
+    out_error = "ensure_task_rings requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!initialized_ || !impl_ || !impl_->pool) {
+        out_error = "NativeGfxRunner is not initialized";
+        return false;
+    }
+    const uint32_t eff_payload =
+        std::max<uint32_t>(kMeshPayloadAlignBytes,
+                           (payload_bytes + kMeshPayloadAlignBytes - 1u) & ~(kMeshPayloadAlignBytes - 1u));
+    if (eff_payload > kMeshMaxPayloadBytes) {
+        out_error = "task payload size exceeds 16384-byte limit";
+        return false;
+    }
+    if (task_ring_bo_.gpu_va != 0ull &&
+        task_ring_layout_.task_payload_stride_bytes >= eff_payload &&
+        !ace_ib_chunks_.empty()) {
+        return true;
+    }
+    if (task_ring_bo_.gpu_va != 0ull) {
+        std::string werr;
+        const uint64_t comp_seq = impl_->last_comp_seq.load(std::memory_order_acquire);
+        if (comp_seq != 0ull) {
+            (void)wait_seqno(comp_seq, kGfxShutdownDrainTimeoutNs, werr);
+        }
+        if (!impl_->ib_ring.drain_all(
+                [this](uint64_t s) { return gfx_seqno_tag_ge(completed_seq(), s); },
+                [this](uint64_t s, uint64_t rem) {
+                    std::string e;
+                    return wait_seqno(s, rem, e);
+                },
+                kGfxShutdownDrainTimeoutNs)) {
+            out_error = "GFX queue did not drain before task ring reallocation";
+            return false;
+        }
+        impl_->pool->recycle(task_ring_bo_);
+        task_ring_bo_ = {};
+        task_ring_layout_ = {};
+    }
+
+    MeshTessRingLayoutRequest req{};
+    req.task_ring_entries = kMeshTaskRingDefaultEntries;
+    req.max_payload_bytes = eff_payload;
+    if (derive_mesh_tess_ring_layout(&gpu_profile_, req, task_ring_layout_, &out_error) !=
+        MeshTessStatus::Ok) {
+        task_ring_layout_ = {};
+        return false;
+    }
+
+    const PlacementDecision shared_wc =
+        choose_memory_placement(impl_->bar_info.bar_class, StorageMode::Shared,
+                                CpuCacheMode::WriteCombined, false);
+    const MemDomain cpu_dom = shared_wc.valid ? shared_wc.domain : MemDomain::Gtt;
+    bool reused = false;
+    if (!impl_->pool->acquire(task_ring_layout_.task_total_ring_bytes, kMeshRingAlignBytes,
+                              cpu_dom,
+                              kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeUc,
+                              true, 1ull, true, task_ring_bo_, &reused, out_error) ||
+        !task_ring_bo_.cpu) {
+        task_ring_bo_ = {};
+        task_ring_layout_ = {};
+        return false;
+    }
+    uint32_t ctrl[9] = {};
+    const uint64_t draw_ring_va = task_ring_bo_.gpu_va + task_ring_layout_.task_draw_ring_offset;
+    if (!mesh::fill_task_control_block(ctrl, task_ring_layout_.task_ring_entries, draw_ring_va)) {
+        impl_->pool->recycle(task_ring_bo_);
+        task_ring_bo_ = {};
+        task_ring_layout_ = {};
+        out_error = "failed to initialize task ring control block";
+        return false;
+    }
+    std::memcpy(task_ring_bo_.cpu, ctrl, sizeof(ctrl));
+
+    if (ring_offsets_bo_.cpu != nullptr) {
+        uint32_t draw_desc[4] = {};
+        uint32_t payload_desc[4] = {};
+        const uint64_t payload_ring_va =
+            task_ring_bo_.gpu_va + task_ring_layout_.task_payload_ring_offset;
+        ac_build_raw_buffer_descriptor(GFX12,
+                                       impl_->rad_info.compiler_info.has_desc_resource_level,
+                                       draw_ring_va,
+                                       task_ring_layout_.task_draw_ring_bytes,
+                                       draw_desc);
+        ac_build_raw_buffer_descriptor(GFX12,
+                                       impl_->rad_info.compiler_info.has_desc_resource_level,
+                                       payload_ring_va,
+                                       task_ring_layout_.task_payload_ring_bytes,
+                                       payload_desc);
+        std::memcpy(static_cast<uint8_t *>(ring_offsets_bo_.cpu) + mesh::kRingOffTaskDrawDesc,
+                    draw_desc, sizeof(draw_desc));
+        std::memcpy(static_cast<uint8_t *>(ring_offsets_bo_.cpu) + mesh::kRingOffTaskPayloadDesc,
+                    payload_desc, sizeof(payload_desc));
+    }
+
+    if (ace_ib_chunks_.empty()) {
+        ace_ib_chunks_.resize(1u);
+        const uint64_t ib_vm_flags =
+            kVmFlagReadable | kVmFlagWriteable | kVmFlagExecutable | kVmFlagMtypeUc;
+        if (!impl_->pool->acquire(kGfxIbChunkBytes * kGfxIbRingSlots, kPageBytes,
+                                  MemDomain::Gtt, ib_vm_flags, true, 1ull, false,
+                                  ace_ib_chunks_[0], &reused, out_error)) {
+            ace_ib_chunks_.clear();
+            impl_->pool->recycle(task_ring_bo_);
+            task_ring_bo_ = {};
+            task_ring_layout_ = {};
+            return false;
+        }
+    }
+    cpu_full_fence();
     return true;
 #endif
 }
@@ -962,6 +1247,14 @@ NativeGfxSubmitResult NativeGfxRunner::run_render_pass(const NativeGfxRenderPass
     }
     const auto wait_t0 = std::chrono::steady_clock::now();
     if (!wait_seqno(seq, spec.timeout_ns, res.error)) {
+        if (res.comp_seqno != 0ull) {
+            std::string comp_err;
+            (void)wait_seqno(res.comp_seqno, spec.timeout_ns, comp_err);
+        }
+        res.ok = false;
+        return res;
+    }
+    if (res.comp_seqno != 0ull && !wait_seqno(res.comp_seqno, spec.timeout_ns, res.error)) {
         res.ok = false;
         return res;
     }
@@ -990,6 +1283,8 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         res.error = "NativeGfxRunner is not initialized";
         return res;
     }
+    bool has_task_draws = false;
+    uint32_t max_task_payload = 0u;
     for (const auto &d : spec.draws) {
         if ((d.kind == NativeGfxDrawKind::MeshDirect ||
              d.kind == NativeGfxDrawKind::MeshIndirect) &&
@@ -998,7 +1293,15 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
             if (!ensure_mesh_scratch_ring(res.error)) {
                 return res;
             }
-            break;
+        }
+        if (d.has_task_shader) {
+            has_task_draws = true;
+            max_task_payload = std::max<uint32_t>(max_task_payload, kMeshMaxPayloadBytes);
+        }
+    }
+    if (has_task_draws) {
+        if (!ensure_task_rings(max_task_payload, res.error)) {
+            return res;
         }
     }
 
@@ -1017,6 +1320,16 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     if (!impl_->ib_ring.acquire_with_backpressure(is_complete, wait_one, spec.timeout_ns, ring_slot)) {
         res.error = "GFX IB ring exhausted (backpressure timeout)";
         return res;
+    }
+    /* Ensure any previous ACE task IB submitted on this slot has retired before reuse. */
+    const uint64_t prev_comp_seq = impl_->slot_comp_seq[ring_slot].load(std::memory_order_acquire);
+    if (prev_comp_seq != 0ull) {
+        if (!wait_seqno(prev_comp_seq, spec.timeout_ns, res.error)) {
+            impl_->ib_ring.abort(ring_slot);
+            res.ok = false;
+            return res;
+        }
+        impl_->slot_comp_seq[ring_slot].store(0ull, std::memory_order_release);
     }
     const uint64_t slice_off = static_cast<uint64_t>(ring_slot) * kGfxIbChunkBytes;
 
@@ -1052,9 +1365,31 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     pre.wa = eff_spec.wa;
     if (pre.wa.pfp_fw_version == 0u)
         pre.wa.pfp_fw_version = preamble_cfg_.wa.pfp_fw_version;
-    if (!encode_gfx_render_pass(eff_spec, eff_spec.emit_preamble ? &pre : nullptr, chain, res)) {
+    if (!encode_gfx_render_pass(eff_spec, eff_spec.emit_preamble ? &pre : nullptr, chain, res,
+                                has_task_draws ? task_ring_bo_.gpu_va : 0ull)) {
         impl_->ib_ring.abort(ring_slot);
         return res;
+    }
+
+    uint32_t ace_len_dw = 0u;
+    uint64_t ace_va = 0ull;
+    if (has_task_draws) {
+        if (ace_ib_chunks_.empty() || !ace_ib_chunks_[0].cpu) {
+            impl_->ib_ring.abort(ring_slot);
+            res.ok = false;
+            res.error = "ACE IB ring unavailable for task+mesh gang submit";
+            return res;
+        }
+        auto *ace_cpu = reinterpret_cast<uint32_t *>(
+            static_cast<uint8_t *>(ace_ib_chunks_[0].cpu) + slice_off);
+        ace_va = ace_ib_chunks_[0].gpu_va + slice_off;
+        if (!encode_ace_task_pass(eff_spec, task_ring_bo_.gpu_va, ace_cpu,
+                                  static_cast<uint32_t>(kGfxIbChunkBytes / sizeof(uint32_t)),
+                                  ace_len_dw, res.error)) {
+            impl_->ib_ring.abort(ring_slot);
+            res.ok = false;
+            return res;
+        }
     }
 
     cpu_full_fence();
@@ -1062,19 +1397,65 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     const auto sub_t0 = std::chrono::steady_clock::now();
 
     /* Root IB submission on AMDGPU_HW_IP_GFX / ACD_RING_GFX; hardware follows INDIRECT_BUFFER chains. */
-    struct rdna4n_cs_ib cs_ib = {};
-    cs_ib.va_start = chain.chunks[0].gpu_va;
-    cs_ib.ib_bytes = chain.chunks[0].len_dw * static_cast<uint32_t>(sizeof(uint32_t));
-    cs_ib.ip_type = AMDGPU_HW_IP_GFX;
-    cs_ib.flags = 0u;
+    struct rdna4n_cs_ib cs_ibs[2] = {};
+    cs_ibs[0].va_start = chain.chunks[0].gpu_va;
+    cs_ibs[0].ib_bytes = chain.chunks[0].len_dw * static_cast<uint32_t>(sizeof(uint32_t));
+    cs_ibs[0].ip_type = AMDGPU_HW_IP_GFX;
+    cs_ibs[0].flags = 0u;
 
     struct rdna4n_cs_timeline_out submit_out = {};
-    if ((!spec.waits.empty() || !spec.signals.empty()) && impl_->timeline_ops.submit_timeline) {
+    uint64_t comp_seqno = 0ull;
+    if (has_task_draws) {
+        if (!spec.waits.empty() || !spec.signals.empty()) {
+            impl_->ib_ring.abort(ring_slot);
+            res.ok = false;
+            res.error = "UNSUPPORTED: timeline waits/signals not yet wired for COMPUTE+GFX gang submit";
+            return res;
+        }
+        cs_ibs[1].va_start = ace_va;
+        cs_ibs[1].ib_bytes = ace_len_dw * static_cast<uint32_t>(sizeof(uint32_t));
+        cs_ibs[1].ip_type = AMDGPU_HW_IP_COMPUTE;
+        cs_ibs[1].flags = 0u;
+
+        struct acd_cs_plan plan = {};
+        plan.ctx_id = impl_->ctx_id;
+        plan.ibs = cs_ibs;
+        plan.n_ibs = 2u;
+        plan.ring_mask = (1u << ACD_RING_GFX) | (1u << ACD_RING_COMPUTE);
+
+        mesh::MeshGangSubmitResult gang_res{};
+        auto gang_submit_cb = [&](uint64_t &out_gfx, uint64_t &out_comp) -> int {
+            int gr = ac_drm_darwin_submit_pm4_gang_timeline(
+                impl_->drm_dev, &plan, nullptr, 0u, nullptr, 0u,
+                spec.timeout_ns, &submit_out, &comp_seqno);
+            out_gfx = submit_out.seqno;
+            out_comp = comp_seqno;
+            return gr;
+        };
+        auto gang_wait_cb = [&](uint64_t seq, uint64_t tns) -> bool {
+            std::string werr;
+            return wait_seqno(seq, tns, werr);
+        };
+        if (!mesh::run_mesh_gang_submit(gang_submit_cb, gang_wait_cb,
+                                        native_sync_submit_enabled(), spec.timeout_ns,
+                                        gang_res, res.error)) {
+            impl_->ib_ring.abort(ring_slot);
+            res.ok = false;
+            res.comp_seqno = gang_res.comp_seqno;
+            return res;
+        }
+        submit_out.seqno = gang_res.gfx_seqno;
+        comp_seqno = gang_res.comp_seqno;
+        impl_->slot_comp_seq[ring_slot].store(
+            native_sync_submit_enabled() ? 0ull : comp_seqno,
+            std::memory_order_release);
+        impl_->last_comp_seq.store(comp_seqno, std::memory_order_release);
+    } else if ((!spec.waits.empty() || !spec.signals.empty()) && impl_->timeline_ops.submit_timeline) {
         NativeSubmitIb sub_ib = {};
-        sub_ib.va_start = cs_ib.va_start;
-        sub_ib.ib_bytes = cs_ib.ib_bytes;
-        sub_ib.ip_type = cs_ib.ip_type;
-        sub_ib.flags = cs_ib.flags;
+        sub_ib.va_start = cs_ibs[0].va_start;
+        sub_ib.ib_bytes = cs_ibs[0].ib_bytes;
+        sub_ib.ip_type = cs_ibs[0].ip_type;
+        sub_ib.flags = cs_ibs[0].flags;
 
         NativeTimelineSubmitOut tl_out = {};
         uint32_t elided = 0u;
@@ -1091,7 +1472,7 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     } else {
         struct acd_cs_plan plan = {};
         plan.ctx_id = impl_->ctx_id;
-        plan.ibs = &cs_ib;
+        plan.ibs = &cs_ibs[0];
         plan.n_ibs = 1u;
         plan.ring_mask = (1u << ACD_RING_GFX);
 
@@ -1111,11 +1492,13 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     impl_->ib_ring.commit(ring_slot, submit_out.seqno);
     out_seq = submit_out.seqno;
 
-    if (native_sync_submit_enabled()) {
+    if (!has_task_draws && native_sync_submit_enabled()) {
         if (!wait_seqno(submit_out.seqno, spec.timeout_ns, res.error)) {
             res.ok = false;
             return res;
         }
+        (void)impl_->ib_ring.reclaim(is_complete);
+    } else if (has_task_draws && native_sync_submit_enabled()) {
         (void)impl_->ib_ring.reclaim(is_complete);
     }
 
@@ -1124,6 +1507,7 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         std::chrono::duration<double, std::micro>(sub_t1 - sub_t0).count();
     res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
     res.seqno = submit_out.seqno;
+    res.comp_seqno = comp_seqno;
     return res;
 #endif
 }

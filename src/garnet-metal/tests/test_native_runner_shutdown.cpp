@@ -522,6 +522,31 @@ int ac_drm_darwin_submit_pm4_timeline(struct ac_drm_device *, const struct acd_c
     return 0;
 }
 
+int ac_drm_darwin_submit_pm4_gang_timeline(struct ac_drm_device *dev,
+                                           const struct acd_cs_plan *plan,
+                                           const struct rdna4n_timeline_dep *waits,
+                                           uint32_t num_waits,
+                                           const struct rdna4n_timeline_dep *signals,
+                                           uint32_t num_signals,
+                                           uint64_t timeout_ns,
+                                           struct rdna4n_cs_timeline_out *out,
+                                           uint64_t *out_comp_seqno) {
+    if (!plan || !plan->ibs || plan->n_ibs < 2u || !out || !out_comp_seqno)
+        return -22;
+    if (num_waits != 0u || num_signals != 0u)
+        return -95; /* -ENOTSUP */
+    int r = ac_drm_darwin_submit_pm4_timeline(dev, plan, waits, num_waits,
+                                              signals, num_signals, timeout_ns, out);
+    if (r != 0)
+        return r;
+    const uint64_t cseq = g_fault.next_submit_seq++;
+    InFlightSubmission comp_sub;
+    comp_sub.seq = cseq;
+    g_inflight_submissions.push_back(comp_sub);
+    *out_comp_seqno = cseq;
+    return 0;
+}
+
 int ac_drm_darwin_wait_seqno(struct ac_drm_device *, uint64_t seqno, uint64_t, bool *busy) {
     if (!g_fault.submit_ok) {
         if (busy) *busy = true;
