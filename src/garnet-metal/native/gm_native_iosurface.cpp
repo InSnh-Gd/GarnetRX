@@ -1086,7 +1086,8 @@ bool import_darwin_ioaccel_vram_bo(void *ac_drm_device_ptr,
                                    uint64_t alignment,
                                    uint64_t vm_flags,
                                    NativeBo &out_bo,
-                                   std::string &out_error) {
+                                   std::string &out_error,
+                                   bool read_only) {
     out_bo = {};
     if (!ac_drm_device_ptr || kms_handle == 0u || bo_size == 0ull) {
         out_error = "invalid Darwin ioaccel_vram BO import arguments";
@@ -1109,8 +1110,7 @@ bool import_darwin_ioaccel_vram_bo(void *ac_drm_device_ptr,
         out_error = "ac_drm_va_range_alloc failed for ioaccel_vram BO";
         return false;
     }
-    /* Always map imported ioaccel_vram BOs GPU-writable to permit Metal blit uploads. */
-    const uint64_t eff_vm_flags = vm_flags | kVmFlagReadable | kVmFlagWriteable;
+    const uint64_t eff_vm_flags = compute_ioaccel_import_vm_flags(vm_flags, read_only);
     if (ac_drm_bo_va_op_raw(dev, kms_handle, 0ull, eff_size, gpu_va, eff_vm_flags,
                             AMDGPU_VA_OP_MAP) != 0) {
         ac_drm_va_range_free(va_handle);

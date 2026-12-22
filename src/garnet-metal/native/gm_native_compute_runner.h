@@ -41,6 +41,8 @@ struct NativeBuffer {
     void    *bo_opaque = nullptr;
     void    *va_opaque = nullptr;
     bool     is_vram = false;
+    bool     is_host_import = false;
+    bool     is_read_only = false;
 };
 
 struct NativeFuncConstBinding {
@@ -335,6 +337,9 @@ public:
     bool alloc_private_buffer(uint64_t size_bytes, NativeBuffer &out_buf, std::string &out_error);
     bool alloc_private_buffer_aligned(uint64_t size_bytes, uint64_t alignment,
                                       NativeBuffer &out_buf, std::string &out_error);
+    /* Zero-copy import of page-aligned user memory via ac_drm_create_bo_from_user_mem. */
+    bool import_host_buffer(void *user_ptr, uint64_t size_bytes, bool read_only,
+                            NativeBuffer &out_buf, std::string &out_error);
     void free_buffer(NativeBuffer &buf);
     /* Retain a buffer until the GPU retirement ticket is proven (caller holds runnerMutex). */
     void defer_free_buffer(NativeBuffer &buf, uint64_t retire_seq);

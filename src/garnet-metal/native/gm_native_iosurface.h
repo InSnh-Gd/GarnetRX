@@ -583,11 +583,28 @@ struct GlirBridgeHandoffDesc {
 /* Validate a pure-native GLIR -> AIR -> GarnetGLDrawable handoff descriptor. */
 bool validate_glir_bridge_handoff(const GlirBridgeHandoffDesc &desc, std::string &out_error);
 
+/* Compute GPU VM flags for an imported ioaccel_vram BO (never writable when read_only). */
+inline uint64_t compute_ioaccel_import_vm_flags(uint64_t vm_flags, bool read_only) {
+    uint64_t flags = vm_flags | kVmFlagReadable;
+    if (read_only) {
+        flags &= ~kVmFlagWriteable;
+    } else {
+        flags |= kVmFlagWriteable;
+    }
+    return flags;
+}
+
+/* Kernel SDMA pageon writes VRAM behind GFX GL2; invalidate GL2 before GPU reads.
+ * Shared contract helper for live ioaccel_vram import callers (gm_native_objc_texture.mm
+ * keeps allow_tiled = false until live RX 9060 XT verification completes). */
+constexpr bool ioaccel_import_needs_gl2_inv(bool pageon_done) {
+    return pageon_done;
+}
+
 #ifdef HAVE_AMDGPU_DARWIN
 /*
  * Import an existing Garnet.kext shared-VRAM IOSurface BO through Mesa
- * ac_darwin_* (always mapping GPU PTEs AMDGPU_VM_PAGE_WRITEABLE for Metal blit
- * uploads while honoring kernel_writable separately).
+ * ac_darwin_* (strictly respecting read_only for AMDGPU_VM_PAGE_WRITEABLE).
  */
 bool import_darwin_ioaccel_vram_bo(void *ac_drm_device_ptr,
                                    uint32_t kms_handle,
@@ -595,7 +612,8 @@ bool import_darwin_ioaccel_vram_bo(void *ac_drm_device_ptr,
                                    uint64_t alignment,
                                    uint64_t vm_flags,
                                    NativeBo &out_bo,
-                                   std::string &out_error);
+                                   std::string &out_error,
+                                   bool read_only = false);
 #endif
 
 } // namespace gm::native

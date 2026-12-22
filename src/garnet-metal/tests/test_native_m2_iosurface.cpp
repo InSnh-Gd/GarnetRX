@@ -478,6 +478,66 @@ static int test_issue21_ws_gate_and_gl_bridge() {
         CHECK(!batcher.is_held(201u) && !batcher.is_held(202u));
     }
 
+    /* 2d-b. MEM-002 host_import gates/validation & IOS-001 read_only/pageon_done GL2 inv. */
+    {
+        CHECK(!native_host_import_enabled(nullptr));
+        CHECK(!native_host_import_enabled(""));
+        CHECK(!native_host_import_enabled("0"));
+        CHECK(!native_host_import_enabled("true"));
+        CHECK(native_host_import_enabled("1"));
+        CHECK(!native_host_import_ready(true, "1"));
+        CHECK(!native_host_import_ready(false, nullptr));
+        CHECK(native_host_import_ready(false, "1"));
+
+        std::string herr;
+        void *aligned_ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(0x100000ull));
+        void *unaligned_ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(0x100004ull));
+        CHECK(validate_host_import_params(aligned_ptr, 8192ull, kPageBytes, herr));
+        CHECK(!validate_host_import_params(nullptr, 4096ull, kPageBytes, herr));
+        CHECK(!validate_host_import_params(aligned_ptr, 0ull, kPageBytes, herr));
+        CHECK(!validate_host_import_params(unaligned_ptr, 4096ull, kPageBytes, herr));
+        CHECK(!validate_host_import_params(aligned_ptr, 4097ull, kPageBytes, herr));
+
+        const uint64_t ro_host = compute_host_import_vm_flags(kVmFlagWriteable | kVmFlagMtypeNc, true);
+        CHECK((ro_host & kVmFlagReadable) != 0ull && (ro_host & kVmFlagWriteable) == 0ull);
+        const uint64_t rw_host = compute_host_import_vm_flags(kVmFlagMtypeNc, false);
+        CHECK((rw_host & kVmFlagReadable) != 0ull && (rw_host & kVmFlagWriteable) != 0ull);
+        bool ro_out = false;
+        CHECK(classify_host_vm_prot(false, false, ro_out, herr) && !ro_out);
+        CHECK(classify_host_vm_prot(false, true, ro_out, herr) && ro_out);
+        CHECK(!classify_host_vm_prot(true, false, ro_out, herr));
+        CHECK(!classify_host_vm_prot(true, true, ro_out, herr));
+
+        const uint64_t ro_ios = compute_ioaccel_import_vm_flags(kVmFlagWriteable | kVmFlagMtypeNc, true);
+        CHECK((ro_ios & kVmFlagReadable) != 0ull && (ro_ios & kVmFlagWriteable) == 0ull);
+        const uint64_t rw_ios = compute_ioaccel_import_vm_flags(kVmFlagMtypeNc, false);
+        CHECK((rw_ios & kVmFlagReadable) != 0ull && (rw_ios & kVmFlagWriteable) != 0ull);
+
+        CHECK(ioaccel_import_needs_gl2_inv(true));
+        CHECK(!ioaccel_import_needs_gl2_inv(false));
+
+        /* SW_64KB_2D decode + pageon_done propagation + mismatch fail-closed. */
+        uint32_t exp_pitch = 0u, exp_h = 0u;
+        uint64_t exp_bytes = 0ull;
+        CHECK(gfx12_64k_2d_layout(256u, 256u, 4u, &exp_pitch, &exp_h, &exp_bytes));
+        const uint32_t raw_sw_pageon =
+            (kAddr3_64KB_2D << kIoAccelStatusSwizzleShift) | kIoAccelStatusPageonDoneBit;
+        uint8_t out_sw = 0u;
+        bool out_dcc = false, out_pageon = false;
+        DccMaxBlock out_blk = DccMaxBlock::Block256B;
+        CHECK(validate_kernel_ioaccel_import_status(raw_sw_pageon, true, false,
+                                                    256u, 256u, 4u, exp_pitch, exp_bytes,
+                                                    &out_sw, &out_dcc, &out_blk, &out_pageon));
+        CHECK(out_sw == kAddr3_64KB_2D && !out_dcc && ioaccel_import_needs_gl2_inv(out_pageon));
+        /* Disallowed tiled caller or wrong pitch must fail closed. */
+        CHECK(!validate_kernel_ioaccel_import_status(raw_sw_pageon, false, false,
+                                                     256u, 256u, 4u, exp_pitch, exp_bytes,
+                                                     &out_sw, &out_dcc, &out_blk, &out_pageon));
+        CHECK(!validate_kernel_ioaccel_import_status(raw_sw_pageon, true, false,
+                                                     256u, 256u, 4u, exp_pitch + 256u, exp_bytes,
+                                                     &out_sw, &out_dcc, &out_blk, &out_pageon));
+    }
+
     /* 2e. GARNET_AIR_ACO_WS independent fail-closed WindowServer opt-in gate. */
     {
         /* Default OFF even when app-level GARNET_AIR_ACO=1 is set! */

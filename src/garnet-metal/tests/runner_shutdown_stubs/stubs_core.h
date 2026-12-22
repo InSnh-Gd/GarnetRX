@@ -237,6 +237,9 @@ int ac_drm_bo_va_op_raw(struct ac_drm_device *dev, uint32_t bo, uint64_t offset,
                         uint64_t size, uint64_t addr, uint64_t flags, uint32_t ops);
 int ac_drm_bo_cpu_map(struct ac_drm_device *dev, struct ac_drm_bo bo, void **cpu);
 int ac_drm_bo_cpu_unmap(struct ac_drm_device *dev, struct ac_drm_bo bo);
+bool ac_drm_darwin_has_userptr(struct ac_drm_device *dev);
+int ac_drm_create_bo_from_user_mem(struct ac_drm_device *dev, void *cpu,
+                                   uint64_t size, struct ac_drm_bo *bo);
 int ac_drm_darwin_submit_pm4_timeline(struct ac_drm_device *dev,
                                       const struct acd_cs_plan *plan,
                                       const struct rdna4n_timeline_dep *waits, uint32_t num_waits,

@@ -41,6 +41,69 @@ inline constexpr uint64_t kVmFlagExecutable  = (1ull << 2);
 inline constexpr uint64_t kVmFlagMtypeNc     = (0ull << 5);
 inline constexpr uint64_t kVmFlagMtypeUc     = (2ull << 5);
 
+/* Default-OFF opt-in gate for zero-copy host_import (WindowServer always false). */
+inline bool native_host_import_enabled(const char *env_val) {
+    return env_val != nullptr && env_val[0] == '1' && env_val[1] == '\0';
+}
+
+inline bool native_host_import_ready(bool is_window_server, const char *env_val) {
+    if (is_window_server) {
+        return false;
+    }
+    return native_host_import_enabled(env_val);
+}
+
+inline bool validate_host_import_params(const void *ptr,
+                                        uint64_t length,
+                                        uint64_t page_size,
+                                        std::string &out_error) {
+    if (!ptr || length == 0ull) {
+        out_error = "host_import requires non-null pointer and non-zero length";
+        return false;
+    }
+    if (page_size == 0ull || (page_size & (page_size - 1ull)) != 0ull) {
+        out_error = "host_import requires power-of-two page size";
+        return false;
+    }
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if ((addr & (page_size - 1ull)) != 0ull) {
+        out_error = "host_import pointer must be page-aligned";
+        return false;
+    }
+    if ((length & (page_size - 1ull)) != 0ull) {
+        out_error = "host_import length must be page-aligned";
+        return false;
+    }
+    if (addr > UINTPTR_MAX - static_cast<size_t>(length)) {
+        out_error = "host_import pointer + length overflow";
+        return false;
+    }
+    return true;
+}
+
+inline uint64_t compute_host_import_vm_flags(uint64_t base_vm_flags, bool read_only) {
+    uint64_t flags = base_vm_flags | kVmFlagReadable;
+    if (read_only) {
+        flags &= ~kVmFlagWriteable;
+    } else {
+        flags |= kVmFlagWriteable;
+    }
+    return flags;
+}
+
+inline bool classify_host_vm_prot(bool any_missing_read,
+                                  bool any_missing_write,
+                                  bool &out_read_only,
+                                  std::string &out_error) {
+    out_read_only = false;
+    if (any_missing_read) {
+        out_error = "host_import range contains non-readable memory";
+        return false;
+    }
+    out_read_only = any_missing_write;
+    return true;
+}
+
 enum class BarClass : uint8_t {
     Unknown  = 0,
     SmallBar = 1, /* Visible VRAM < 90% of total VRAM (e.g. 256 MiB BAR0) */

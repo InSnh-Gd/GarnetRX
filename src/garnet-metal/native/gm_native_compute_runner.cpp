@@ -275,7 +275,7 @@ void NativeComputeRunner::free_internal_bo(NativeBuffer &buf) {
     }
     ac_drm_bo bo = {};
     bo.abo = static_cast<amdgpu_bo_handle>(buf.bo_opaque);
-    if (buf.cpu && bo.abo) {
+    if (buf.cpu && bo.abo && !buf.is_host_import) {
         ac_drm_bo_cpu_unmap(impl_->drm_dev, bo);
     }
     if (buf.kms_handle && buf.gpu_va && buf.size) {
@@ -604,6 +604,73 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
     }
     allocated_bytes_ += out_buf.size;
     return true;
+}
+
+bool NativeComputeRunner::import_host_buffer(void *user_ptr,
+                                             uint64_t size_bytes,
+                                             bool read_only,
+                                             NativeBuffer &out_buf,
+                                             std::string &out_error) {
+    out_buf = {};
+    if (!initialized_) {
+        out_error = "runner is not initialized";
+        return false;
+    }
+    if (!validate_host_import_params(user_ptr, size_bytes, kPageBytes, out_error)) {
+        return false;
+    }
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)read_only;
+    out_error = "import_host_buffer requires Darwin runtime with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!ac_drm_darwin_has_userptr(impl_->drm_dev)) {
+        out_error = "UNSUPPORTED: kernel does not advertise BoImportHost (has_userptr)";
+        return false;
+    }
+    ac_drm_bo bo = {};
+    const int rc = ac_drm_create_bo_from_user_mem(impl_->drm_dev, user_ptr, size_bytes, &bo);
+    if (rc != 0 || !bo.abo) {
+        out_error = "ac_drm_create_bo_from_user_mem failed: " + std::to_string(rc);
+        return false;
+    }
+    uint32_t kms_handle = 0u;
+    if (ac_drm_bo_export(impl_->drm_dev, bo, amdgpu_bo_handle_type_kms, &kms_handle) != 0 ||
+        kms_handle == 0u) {
+        ac_drm_bo_free(impl_->drm_dev, bo);
+        out_error = "ac_drm_bo_export(kms) failed for host_import BO";
+        return false;
+    }
+    uint64_t gpu_va = 0ull;
+    amdgpu_va_handle va_handle = nullptr;
+    if (ac_drm_va_range_alloc(impl_->drm_dev, amdgpu_gpu_va_range_general,
+                              size_bytes, kPageBytes, 0ull, &gpu_va, &va_handle, 0u) != 0 ||
+        !va_handle || gpu_va == 0ull) {
+        ac_drm_bo_free(impl_->drm_dev, bo);
+        out_error = "ac_drm_va_range_alloc failed for host_import BO";
+        return false;
+    }
+    const uint64_t vm_flags =
+        compute_host_import_vm_flags(AMDGPU_VM_MTYPE_NC, read_only);
+    if (ac_drm_bo_va_op_raw(impl_->drm_dev, kms_handle, 0ull, size_bytes,
+                            gpu_va, vm_flags, AMDGPU_VA_OP_MAP) != 0) {
+        ac_drm_va_range_free(va_handle);
+        ac_drm_bo_free(impl_->drm_dev, bo);
+        out_error = "ac_drm_bo_va_op_raw(MAP) failed for host_import BO";
+        return false;
+    }
+    out_buf.gpu_va = gpu_va;
+    out_buf.size = size_bytes;
+    out_buf.cpu = user_ptr;
+    out_buf.kms_handle = kms_handle;
+    out_buf.bo_opaque = bo.abo;
+    out_buf.va_opaque = va_handle;
+    out_buf.is_vram = false;
+    out_buf.is_host_import = true;
+    out_buf.is_read_only = read_only;
+    allocated_bytes_ += out_buf.size;
+    return true;
+#endif
 }
 
 void NativeComputeRunner::free_buffer(NativeBuffer &buf) {

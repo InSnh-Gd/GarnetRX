@@ -416,6 +416,26 @@ int ac_drm_bo_cpu_map(struct ac_drm_device *, struct ac_drm_bo bo, void **cpu) {
     return 0;
 }
 
+bool ac_drm_darwin_has_userptr(struct ac_drm_device *) {
+    return true;
+}
+
+int ac_drm_create_bo_from_user_mem(struct ac_drm_device *, void *cpu,
+                                   uint64_t size, struct ac_drm_bo *bo) {
+    if (!cpu || size == 0ull || !bo)
+        return -22;
+    if ((reinterpret_cast<uintptr_t>(cpu) & 4095ull) != 0ull || (size & 4095ull) != 0ull)
+        return -22;
+    FakeBo *fb = new FakeBo();
+    fb->kms = g_next_kms++;
+    fb->size = size;
+    fb->cpu = cpu;
+    fb->mapped = false;
+    g_kms_to_bo[fb->kms] = fb;
+    bo->abo = fb;
+    return 0;
+}
+
 int ac_drm_bo_cpu_unmap(struct ac_drm_device *, struct ac_drm_bo bo) {
     auto *fb = static_cast<FakeBo *>(bo.abo);
     if (!fb || !fb->cpu) return 0;

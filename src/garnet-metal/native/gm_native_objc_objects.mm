@@ -35,6 +35,11 @@
 #include <algorithm>
 #include <condition_variable>
 #include <ctime>
+#include <limits>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -570,6 +575,63 @@ struct SlotBinding {
  * GarnetNativeBuffer
  * ------------------------------------------------------------------------- */
 
+static bool probe_host_range_readonly(const void *ptr,
+                                      uint64_t length,
+                                      bool &out_read_only,
+                                      std::string &out_error) {
+    out_read_only = false;
+#if defined(__APPLE__)
+    const mach_vm_address_t start = static_cast<mach_vm_address_t>(reinterpret_cast<uintptr_t>(ptr));
+    if (start > std::numeric_limits<mach_vm_address_t>::max() - length) {
+        out_error = "host_import address range overflow";
+        return false;
+    }
+    const mach_vm_address_t end = start + length;
+    mach_vm_address_t cur = start;
+    bool any_missing_read = false;
+    bool any_missing_write = false;
+    while (cur < end) {
+        mach_vm_address_t r_addr = cur;
+        mach_vm_size_t r_size = 0;
+        vm_region_basic_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj_name = MACH_PORT_NULL;
+        const kern_return_t kr = mach_vm_region(
+            mach_task_self(), &r_addr, &r_size, VM_REGION_BASIC_INFO_64,
+            reinterpret_cast<vm_region_info_t>(&info), &count, &obj_name);
+        if (obj_name != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), obj_name);
+        }
+        if (kr != KERN_SUCCESS || r_size == 0 || r_addr > cur) {
+            out_error = "host_import range contains unmapped memory";
+            return false;
+        }
+        if ((info.protection & VM_PROT_READ) == 0) {
+            any_missing_read = true;
+        }
+        if ((info.protection & VM_PROT_WRITE) == 0) {
+            any_missing_write = true;
+        }
+        if (r_addr > std::numeric_limits<mach_vm_address_t>::max() - r_size) {
+            break;
+        }
+        const mach_vm_address_t next = r_addr + r_size;
+        if (next <= cur) {
+            out_error = "host_import VM region walk did not advance";
+            return false;
+        }
+        cur = next;
+    }
+    return gm::native::classify_host_vm_prot(
+        any_missing_read, any_missing_write, out_read_only, out_error);
+#else
+    (void)ptr;
+    (void)length;
+    out_error = "UNSUPPORTED: host VM protection probing requires Darwin";
+    return false;
+#endif
+}
+
 @implementation GarnetNativeBuffer {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     GarnetNativeHeap *_parentHeap;
@@ -714,6 +776,52 @@ struct SlotBinding {
                 5, [NSString stringWithUTF8String:valErr.c_str()]);
         }
         return nil;
+    }
+    const bool isWs = gm::native::mtl::is_current_process_window_server();
+    if (core && gm::native::native_host_import_ready(isWs, std::getenv("GARNET_NATIVE_HOST_IMPORT"))) {
+        self = [super init];
+        if (!self) {
+            return nil;
+        }
+        std::string impErr;
+        bool readOnly = false;
+        if (!probe_host_range_readonly(pointer, static_cast<uint64_t>(length), readOnly, impErr)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, impErr.empty() ? @"host_import VM protection check failed"
+                                      : [NSString stringWithUTF8String:impErr.c_str()]);
+            }
+            return nil;
+        }
+        gm::native::NativeBuffer impBo{};
+        {
+            std::lock_guard<std::mutex> runLock(core->runnerMutex);
+            if (!core->runner || !core->runner->is_initialized() ||
+                !core->runner->import_host_buffer(pointer, static_cast<uint64_t>(length),
+                                                  readOnly, impBo, impErr)) {
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(
+                        5, impErr.empty() ? @"host_import failed"
+                                          : [NSString stringWithUTF8String:impErr.c_str()]);
+                }
+                return nil;
+            }
+        }
+        _core = std::move(core);
+        _device = device;
+        _bo = impBo;
+        _logicalLength = length;
+        _storageMode = MTLStorageModeShared;
+        _cpuCacheMode = static_cast<MTLCPUCacheMode>(options & 0x0Full);
+        _options = options;
+        _aliasable = NO;
+        _noCopyUserPtr = pointer;
+        _noCopyDeallocator = deallocator ? [deallocator copy] : nil;
+        {
+            std::lock_guard<std::mutex> guard(_core->bufferMutex);
+            _core->buffers[_bo.gpu_va].buffer = self;
+        }
+        return self;
     }
     self = [self initWithCore:std::move(core)
                        device:device
