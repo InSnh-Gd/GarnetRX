@@ -116,6 +116,7 @@ typedef struct {
     pthread_mutex_t _tlWaitMu;
     NSMutableArray<RDNA4TimelineWaitEntry *> *_tlWaiters;
     BOOL _tlWaiterActive;
+    dispatch_queue_t _directWaitQueue;
     NSMutableArray<RDNA4ResidencySet *> *_residencySets;
     pthread_mutex_t _resMu;
     NSUInteger _gpuPriority;
@@ -327,6 +328,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (void)rdna4TrackResourceWrite:(id)obj;
 - (void)rdna4FlushEventWrites:(VkCommandBuffer)cmd GM_OBJC_DIRECT;
 - (BOOL)rdna4Finish:(NSError **)err;
+- (BOOL)rdna4WaitTimelineVal:(uint64_t)sigVal onComputeQueue:(BOOL)isCompute GM_OBJC_DIRECT;
 - (void)rdna4SetTimelineRetireResult:(int)result GM_OBJC_DIRECT;
 - (void)rdna4RetireCompleted GM_OBJC_DIRECT;
 - (void)rdna4RetireCompletedOnQueue:(dispatch_queue_t)queue GM_OBJC_DIRECT;

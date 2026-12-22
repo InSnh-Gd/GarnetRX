@@ -1325,6 +1325,34 @@ static void gm_init_no_tl_batch(void) {
         batchDisabled ? 1 : 0);
     if (!canUseWaiter) {
         dispatch_queue_t retireQ = gm_cb_retire_dispatch_queue();
+        if (sigVal != 0ull) {
+            /* Keep blocking timeline waits off the process-wide serial retireQ so multiple
+             * WindowServer / direct-wait queues never head-of-line block or deadlock each
+             * other's completion handlers while still preserving per-queue FIFO order. */
+            dispatch_queue_t waitQ = nil;
+            pthread_mutex_lock(&_tlWaitMu);
+            if (!_directWaitQueue) {
+                dispatch_queue_attr_t attr = rdna4_is_ws()
+                    ? dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                                              QOS_CLASS_USER_INTERACTIVE, 0)
+                    : DISPATCH_QUEUE_SERIAL;
+                _directWaitQueue = dispatch_queue_create("org.garnet.metal.direct-wait", attr);
+            }
+            waitQ = _directWaitQueue;
+            pthread_mutex_unlock(&_tlWaitMu);
+            if (waitQ) {
+                dispatch_async(waitQ, ^{
+                    @autoreleasepool {
+                        BOOL ok = [cb rdna4WaitTimelineVal:sigVal onComputeQueue:isCompute];
+                        [cb rdna4SetTimelineRetireResult:ok ? 1 : -1];
+                        dispatch_async(retireQ, ^{
+                            [cb rdna4RetireCompletedOnQueue:retireQ];
+                        });
+                    }
+                });
+                return;
+            }
+        }
         dispatch_async(retireQ, ^{
             [cb rdna4RetireCompletedOnQueue:retireQ];
         });
