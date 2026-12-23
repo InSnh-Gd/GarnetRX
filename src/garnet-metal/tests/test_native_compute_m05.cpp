@@ -664,6 +664,16 @@ static int test_sgpr_spill_zero_page_and_l0_glk_inv() {
     gm_native_hazard_op_t op_waw{};
     op_waw.accesses = &w0; op_waw.count = 1u;
     CHECK(gm_native_hazard_check(&hz, &op_waw) == GM_NATIVE_HAZARD_L0_COHERENT);
+
+    /* WAR: read on a fresh BO followed by write on the same BO requires L0_COHERENT. */
+    gm_native_bo_access_t r_war = {0x999000ull, 0u, 128u, GM_NATIVE_HAZARD_ACCESS_READ};
+    gm_native_hazard_op_t op_r_war{};
+    op_r_war.accesses = &r_war; op_r_war.count = 1u;
+    gm_native_hazard_record(&hz, &op_r_war);
+    gm_native_bo_access_t w_war = {0x999000ull, 0u, 128u, GM_NATIVE_HAZARD_ACCESS_WRITE};
+    gm_native_hazard_op_t op_w_war{};
+    op_w_war.accesses = &w_war; op_w_war.count = 1u;
+    CHECK(gm_native_hazard_check(&hz, &op_w_war) == GM_NATIVE_HAZARD_L0_COHERENT);
     return 0;
 }
 

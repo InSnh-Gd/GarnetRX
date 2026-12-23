@@ -26,6 +26,7 @@
 #include "native/gm_native_vft_pure.h"
 
 #include <cstdio>
+#include <cstdlib>
 
 using namespace gm::native;
 using namespace gm::native::mtl;
@@ -108,7 +109,10 @@ void test_family_truth_table() {
 }
 
 void test_opt_in_gates() {
-    auto verify_strict_gate = [](auto fn, const char *name) {
+    auto verify_strict_gate = [](auto fn, const char *env_name, const char *name) {
+        if (!std::getenv(env_name)) {
+            if (fn(nullptr)) { std::fprintf(stderr, "[FAIL] %s nullptr\n", name); ++g_fail; } else ++g_pass;
+        }
         if (fn("")) { std::fprintf(stderr, "[FAIL] %s empty\n", name); ++g_fail; } else ++g_pass;
         if (fn("0")) { std::fprintf(stderr, "[FAIL] %s 0\n", name); ++g_fail; } else ++g_pass;
         if (fn("true")) { std::fprintf(stderr, "[FAIL] %s true\n", name); ++g_fail; } else ++g_pass;
@@ -117,31 +121,31 @@ void test_opt_in_gates() {
     };
 
     /* Default-OFF opt-in gates requiring exact "1" and always OFF in WindowServer. */
-    verify_strict_gate([](const char *e) { return dynlib::native_dynlib_ready(false, e); }, "dynlib");
+    verify_strict_gate([](const char *e) { return dynlib::native_dynlib_ready(false, e); }, "GARNET_NATIVE_DYNLIB", "dynlib");
     check(!dynlib::native_dynlib_ready(true, "1"), "dynlib WS always false");
 
-    verify_strict_gate([](const char *e) { return vft::native_vft_ready(false, e); }, "vft");
+    verify_strict_gate([](const char *e) { return vft::native_vft_ready(false, e); }, "GARNET_NATIVE_VFT", "vft");
     check(!vft::native_vft_ready(true, "1"), "vft WS always false");
 
-    verify_strict_gate([](const char *e) { return mesh::native_mesh_object_ready(false, nullptr, e); }, "mesh_object");
+    verify_strict_gate([](const char *e) { return mesh::native_mesh_object_ready(false, nullptr, e); }, "GARNET_NATIVE_MESH_OBJECT", "mesh_object");
     check(!mesh::native_mesh_object_ready(true, nullptr, "1"), "mesh_object WS always false");
     check(!mesh::native_mesh_object_ready(false, "0", "1"), "mesh_object requires mesh base");
 
-    verify_strict_gate([](const char *e) { return rt::native_rt_curves_ready(false, e, true); }, "rt_curves");
+    verify_strict_gate([](const char *e) { return rt::native_rt_curves_ready(false, e, true); }, "GARNET_RT_CURVES", "rt_curves");
     check(!rt::native_rt_curves_ready(true, "1", true), "rt_curves WS always false");
     check(!rt::native_rt_curves_ready(false, "1", false), "rt_curves requires rt base");
 
-    verify_strict_gate([](const char *e) { return rt::native_rt_motion_ready(false, e, true); }, "rt_motion");
+    verify_strict_gate([](const char *e) { return rt::native_rt_motion_ready(false, e, true); }, "GARNET_RT_MOTION", "rt_motion");
     check(!rt::native_rt_motion_ready(true, "1", true), "rt_motion WS always false");
     check(!rt::native_rt_motion_ready(false, "1", false), "rt_motion requires rt base");
 
-    verify_strict_gate([](const char *e) { return native_tile_ready(false, e); }, "tile");
+    verify_strict_gate([](const char *e) { return native_tile_ready(false, e); }, "GARNET_NATIVE_TILE", "tile");
     check(!native_tile_ready(true, "1"), "tile WS always false");
 
-    verify_strict_gate([](const char *e) { return native_tess_ready(false, e); }, "tess");
+    verify_strict_gate([](const char *e) { return native_tess_ready(false, e); }, "GARNET_NATIVE_TESS", "tess");
     check(!native_tess_ready(true, "1"), "tess WS always false");
 
-    verify_strict_gate([](const char *e) { return native_host_import_ready(false, e); }, "host_import");
+    verify_strict_gate([](const char *e) { return native_host_import_ready(false, e); }, "GARNET_NATIVE_HOST_IMPORT", "host_import");
     check(!native_host_import_ready(true, "1"), "host_import WS always false");
 
     /* Default-ON kill-switch gates (off only on "0" or WS where applicable). */

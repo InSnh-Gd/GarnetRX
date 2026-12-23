@@ -797,6 +797,39 @@ void test_fsr3_zero_spirv_layout_and_planner() {
     std::printf("[PASS] test_fsr3_zero_spirv_layout_and_planner\n");
 }
 
+void test_fx_temporal_reset_and_param_bounds() {
+    using namespace gm::native;
+    NativeSpatialDenoiseParams sp{};
+    NativeFxDispatchPlan plan{};
+    sp.width = 64u; sp.height = 64u; sp.luma_sigma = 0.1f;
+    EXPECT(native_fx_plan_spatial_denoise(sp, plan), "valid spatial denoise");
+    sp.width = 0u;
+    EXPECT(!native_fx_plan_spatial_denoise(sp, plan), "reject zero width spatial denoise");
+    sp.width = 64u; sp.luma_sigma = -0.1f;
+    EXPECT(!native_fx_plan_spatial_denoise(sp, plan), "reject negative luma_sigma");
+    sp.luma_sigma = std::numeric_limits<float>::quiet_NaN();
+    EXPECT(!native_fx_plan_spatial_denoise(sp, plan), "reject NaN luma_sigma");
+
+    NativeTemporalDenoiseParams tp{};
+    tp.width = 128u; tp.height = 72u; tp.alpha = 0.2f; tp.reset = 1u;
+    EXPECT(native_fx_plan_temporal_denoise(tp, plan), "valid temporal denoise reset=1");
+    tp.reset = 0u;
+    EXPECT(native_fx_plan_temporal_denoise(tp, plan), "valid temporal denoise reset=0");
+    tp.alpha = 1.5f;
+    EXPECT(!native_fx_plan_temporal_denoise(tp, plan), "reject alpha > 1.0");
+    tp.alpha = -0.1f;
+    EXPECT(!native_fx_plan_temporal_denoise(tp, plan), "reject alpha < 0.0");
+    tp.alpha = std::numeric_limits<float>::infinity();
+    EXPECT(!native_fx_plan_temporal_denoise(tp, plan), "reject Inf alpha");
+
+    /* Missing GMNIRB1 bundle entry lookup fails closed. */
+    Gmnirb1Bundle empty;
+    EXPECT(empty.find("missing_fx_shader") == nullptr,
+           "missing GMNIRB1 entry returns nullptr");
+    ++g_pass;
+    std::printf("[PASS] test_fx_temporal_reset_and_param_bounds\n");
+}
+
 } // namespace
 
 int main() {
@@ -812,6 +845,7 @@ int main() {
     test_mtl4_tensor_allocator_and_indirect();
     test_fx_runner_planners();
     test_fsr3_zero_spirv_layout_and_planner();
+    test_fx_temporal_reset_and_param_bounds();
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

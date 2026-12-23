@@ -464,6 +464,67 @@ static void test_wmma_enum_family_and_msl_key() {
     assert(k1 != 0ull && k1 == k2 && k1 != k3 && k1 != k4);
 }
 
+static void test_ai004_ai005_int4_transpose_and_grid_fallback() {
+    /* 1. INT4/UINT4 (143/144) map to 4 bits; legacy/bogus tags 136/137 rejected. */
+    assert(mtl_tensor_data_type_bits(143) == 4u);
+    assert(mtl_tensor_data_type_bits(144) == 4u);
+    assert(mtl_tensor_data_type_bits(136) == 0u);
+    assert(mtl_tensor_data_type_bits(137) == 0u);
+
+    /* 2. Packed 4-bit tensor requires even innermost extent. */
+    NativeTensorGpuDescriptor t4{};
+    uint64_t span = 0u;
+    const uint64_t odd_ext[2] = {4u, 7u};
+    const uint64_t even_ext[2] = {4u, 8u};
+    assert(!native_mtl4_tensor_layout(2u, odd_ext, nullptr, 4u, t4, span));
+    assert(native_mtl4_tensor_layout(2u, even_ext, nullptr, 4u, t4, span) && span == 16u);
+
+    /* 3. Full NN/NT/TN/TT matrix on FP16/BF16 with FP16/BF16 vs FP32 output precision. */
+    auto mk2d = [](uint64_t r, uint64_t c, uint32_t eb, uint64_t addr) {
+        NativeTensorGpuDescriptor d{};
+        d.address = addr;
+        d.rank = 2u;
+        d.element_bytes = eb;
+        d.extents[0] = r; d.extents[1] = c;
+        d.byte_strides[1] = eb; d.byte_strides[0] = c * eb;
+        return d;
+    };
+    for (int ta = 0; ta <= 1; ++ta) {
+        for (int tb = 0; tb <= 1; ++tb) {
+            for (int fp32 = 0; fp32 <= 1; ++fp32) {
+                NativeMlxWmmaCompileDesc desc{};
+                desc.dtype_tag = 0u; /* Float16 */
+                desc.trans_a = (ta != 0);
+                desc.trans_b = (tb != 0);
+                desc.output_fp32 = (fp32 != 0);
+                desc.aligned_64x64x32 = true;
+                desc.tile_128x128 = false;
+                const uint64_t m = 64u, n = 64u, k = 64u;
+                const auto a = mk2d(ta ? k : m, ta ? m : k, 2u, 0x100000ull);
+                const auto b = mk2d(tb ? n : k, tb ? k : n, 2u, 0x200000ull);
+                const int64_t ctype = fp32 ? 3 : 16;
+                const uint32_t ceb = fp32 ? 4u : 2u;
+                const auto c = mk2d(m, n, ceb, 0x300000ull);
+                NativeWmmaPushParams push{};
+                uint32_t threads = 0u;
+                assert(plan_mtl4_wmma(desc, a, b, c, 16, 16, ctype, push, threads));
+                /* Wrong output precision must fail closed. */
+                const auto bad_c = mk2d(m, n, fp32 ? 2u : 4u, 0x300000ull);
+                assert(!plan_mtl4_wmma(desc, a, b, bad_c, 16, 16, fp32 ? 16 : 3, push, threads));
+            }
+        }
+    }
+
+    /* 4. Reject partial/mismatched MPP grid retiling (safe specialization fallback). */
+    Mtl4MatmulGrid grid{};
+    grid.tile_m = 64u; grid.tile_n = 64u; grid.simdgroups = 4u;
+    NativeWmmaPushParams p{};
+    p.m = 128u; p.n = 128u; p.tiles_m = 2u; p.tiles_n = 2u;
+    assert(grid.matches(p, 128u, 2u, 2u, 128u));
+    assert(!grid.matches(p, 128u, 1u, 2u, 128u));
+    assert(!grid.matches(p, 128u, 2u, 2u, 64u));
+}
+
 int main() {
     test_mtl_data_type_mapping();
     test_func_constants_validation_and_hashing();
@@ -473,6 +534,7 @@ int main() {
     test_mtl4_tensor_and_counter_heap();
     test_fx_scaler_and_groups();
     test_wmma_enum_family_and_msl_key();
-    std::printf("test_native_m5_apps_state: ALL 6 TEST SUITES PASS\n");
+    test_ai004_ai005_int4_transpose_and_grid_fallback();
+    std::printf("test_native_m5_apps_state: ALL 7 TEST SUITES PASS\n");
     return 0;
 }
