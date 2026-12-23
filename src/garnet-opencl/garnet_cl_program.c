@@ -270,6 +270,7 @@ cl_int clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_i
         program->il_len = 0u;
         program->has_il = false;
         program->spv_valid = false;
+        program->binary_type = CL_PROGRAM_BINARY_TYPE_NONE; /* until the new module is accepted */
 
         uint8_t *compiled_spv = NULL;
         size_t compiled_len = 0u;
@@ -639,6 +640,7 @@ cl_kernel clCloneKernel(cl_kernel source_kernel, cl_int *errcode_ret) {
     cl_kernel clone = create_kernel_by_index(source_kernel->program, source_kernel->kernel_index, errcode_ret);
     if (!clone) return NULL;
     pthread_mutex_lock(&source_kernel->lock);
+    clone->info = source_kernel->info; /* the program may have been rebuilt since */
     for (uint32_t i = 0u; i < source_kernel->info.arg_count; ++i) {
         clone->args[i] = source_kernel->args[i];
         if (clone->args[i].mem) clRetainMemObject(clone->args[i].mem);

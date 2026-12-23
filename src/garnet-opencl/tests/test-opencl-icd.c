@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int g_cb_count = 0;
@@ -621,6 +622,52 @@ static void *small_stack_create_programs(void *raw) {
     assert(clReleaseProgram(bin) == CL_SUCCESS);
     assert(clReleaseProgram(il) == CL_SUCCESS);
     return NULL;
+}
+
+/* A rebuild that yields no usable module must not leave the program looking executable, and a kernel
+ * made before it keeps its own description. */
+static void test_failed_rebuild(cl_device_id dev, const char *mock_clspv_path) {
+    char bad[] = "/tmp/garnet_bad_clspv_XXXXXX";
+    const int fd = mkstemp(bad);
+    assert(fd >= 0);
+    static const char script[] =
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && printf 'not spir-v, not at all..' > \"$2\"; shift; done\n";
+    assert(write(fd, script, sizeof(script) - 1u) == (ssize_t)(sizeof(script) - 1u));
+    assert(fchmod(fd, 0755) == 0 && close(fd) == 0);
+
+    cl_int err = 0;
+    cl_context ctx = clCreateContext(NULL, 1u, &dev, NULL, NULL, &err);
+    const char *src = "__kernel void vec_add_scale() {}";
+    cl_program prog = clCreateProgramWithSource(ctx, 1u, &src, NULL, &err);
+    setenv("GARNET_OPENCL_CLSPV", mock_clspv_path, 1);
+    assert(clBuildProgram(prog, 1u, &dev, "", NULL, NULL) == CL_SUCCESS);
+    cl_kernel k = clCreateKernel(prog, "vec_add_scale", &err);
+    assert(k != NULL);
+
+    setenv("GARNET_OPENCL_CLSPV", bad, 1);
+    assert(clBuildProgram(prog, 1u, &dev, "", NULL, NULL) == CL_BUILD_PROGRAM_FAILURE);
+    unsetenv("GARNET_OPENCL_CLSPV");
+    assert(unlink(bad) == 0);
+
+    cl_program_binary_type type = CL_PROGRAM_BINARY_TYPE_EXECUTABLE;
+    assert(clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BINARY_TYPE, sizeof(type), &type, NULL) == CL_SUCCESS);
+    assert(type == CL_PROGRAM_BINARY_TYPE_NONE);
+    assert(clCreateKernel(prog, "vec_add_scale", &err) == NULL && err == CL_INVALID_PROGRAM_EXECUTABLE);
+
+    cl_kernel clone = clCloneKernel(k, &err);
+    assert(clone != NULL);
+    cl_uint nargs = 0u;
+    assert(clGetKernelInfo(clone, CL_KERNEL_NUM_ARGS, sizeof(nargs), &nargs, NULL) == CL_SUCCESS);
+    assert(nargs == 6u);
+    char name[64] = "";
+    assert(clGetKernelInfo(clone, CL_KERNEL_FUNCTION_NAME, sizeof(name), name, NULL) == CL_SUCCESS);
+    assert(strcmp(name, "vec_add_scale") == 0);
+
+    assert(clReleaseKernel(clone) == CL_SUCCESS);
+    assert(clReleaseKernel(k) == CL_SUCCESS);
+    assert(clReleaseProgram(prog) == CL_SUCCESS);
+    assert(clReleaseContext(ctx) == CL_SUCCESS);
+    printf("[PASS] test_failed_rebuild\n");
 }
 
 static void test_program_create_on_small_stack(cl_device_id dev, const uint8_t *spv_bytes, size_t spv_len,
@@ -1317,6 +1364,7 @@ int main(int argc, char **argv) {
     test_spv_reflection_and_fuzz(spv_bytes, spv_len);
     test_end_to_end_dispatch(plat, dev, spv_bytes, spv_len);
     test_source_compiler_hook(plat, dev, argv[2]);
+    test_failed_rebuild(dev, argv[2]);
     test_program_create_on_small_stack(dev, spv_bytes, spv_len, argv[2]);
     g_fixture_dir = argv[3];
     load_mock_log();
