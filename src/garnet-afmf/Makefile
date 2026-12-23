@@ -76,7 +76,7 @@ $(BUILD)/test-afmf-layer: tests/test_afmf_layer.c garnet_afmf_layer.c garnet_afm
 	$(CC) $(CPPFLAGS) $(CFLAGS_TEST) -I. "$<" garnet_afmf_layer.c ../garnet-fx/garnet_plugin_host.c $(LDLIBS) -lm -o "$@"
 
 $(BUILD)/test-afmf-shaders: tests/test_afmf_shaders.c garnet_afmf_shaders.h | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS_TEST) -I. "$<" -o "$@"
+	$(CC) $(CPPFLAGS) $(CFLAGS_TEST) -I. "$<" $(LDLIBS) -lm -o "$@"
 
 test: $(BUILD)/test-afmf-policy $(BUILD)/test-afmf-layer $(BUILD)/test-afmf-shaders $(LAYER_LIB) $(LAYER_JSON) shaders
 	"$(BUILD)/test-afmf-policy"

@@ -48,7 +48,8 @@ void main() {
         return;
     }
 
-    vec2 mvUv = mvPx * pc.invOutSize;
+    // The flow field is in pixels of the half-resolution luma planes.
+    vec2 mvUv = 2.0 * mvPx * pc.invOutSize;
     vec2 uvPrev = clamp(uv + 0.5 * mvUv, halfTexel, 1.0 - halfTexel);
     vec2 uvCurr = clamp(uv - 0.5 * mvUv, halfTexel, 1.0 - halfTexel);
 
