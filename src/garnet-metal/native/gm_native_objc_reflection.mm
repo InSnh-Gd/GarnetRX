@@ -209,11 +209,14 @@ MTLStructType *function_buffer_struct(GarnetNativeFunction *function, NSUInteger
     Class cls = NSClassFromString(@"MTLFunctionReflectionInternal");
     const SEL init = sel_registerName("initWithDevice:reflectionData:functionType:options:");
     if (!data || ![cls instancesRespondToSelector:init]) return nil;
+    /* This initializer maps its input as dispatch data and crashes on a plain NSData. */
+    dispatch_data_t mapped = dispatch_data_create(data.bytes, data.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    if (!mapped) return nil;
     NSError *error = nil;
     const NSUInteger options = MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo;
     id reflection = make_reflection(&error, [&] {
-        return ((id (*)(id, SEL, id, NSData *, NSUInteger, NSUInteger))objc_msgSend)(
-            [cls alloc], init, function.device, data, function.functionType, options);
+        return ((id (*)(id, SEL, id, dispatch_data_t, NSUInteger, NSUInteger))objc_msgSend)(
+            [cls alloc], init, function.device, mapped, function.functionType, options);
     });
     for (id<MTLBinding> b in [reflection bindings]) {
         if (b.type == MTLBindingTypeBuffer && b.index == index) return [(id<MTLBufferBinding>)b bufferStructType];
