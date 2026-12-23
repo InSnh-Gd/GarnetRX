@@ -9,6 +9,8 @@
 #include <IOKit/IOService.h>
 #include <stdint.h>
 
+#include "amd/garnet_boot_watchdog_pure.h"
+
 class IOPCIDevice;
 
 namespace amdgpu {
@@ -35,6 +37,9 @@ bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
 bool garnet_arm_boot_watchdog_once(IOService *owner);
 bool garnet_recheck_boot_watchdog_after_mount(IOService *owner);
 bool garnet_boot_watchdog_is_parked(uint32_t *outCount = nullptr);
+// Decides once per boot whether GPU acceleration may be offered. Does VFS I/O; call without locks.
+WatchdogAccelGate garnet_watchdog_accel_gate_poll(IOService *owner, uint32_t waitedMs, uint32_t budgetMs);
+bool garnet_watchdog_accel_gate_open(void);
 bool garnet_park_boot_watchdog_nvram(void);
 void garnet_boot_deadline_arm(uint32_t phase);
 void garnet_boot_deadline_disarm(void);

@@ -1828,6 +1828,15 @@ arm_post_install_watchdog() {
         note "WARN: failed to arm one-shot boot watchdog NVRAM (${GARNET_WATCHDOG_KEY}=1); continuing"
     fi
 }
+# Failures of the replaced install must not keep the new one parked.
+clear_install_watchdog_strikes() {
+    local dir="$R/Library/Application Support/Garnet"
+    local file="$dir/.watchdog-unproven-strikes"
+    if [ ! -L "$dir" ] && [ ! -L "$file" ] && [ -f "$file" ]; then
+        rm -f "$file" || note "WARN: could not clear $file; run sudo garnetctl watchdog reset before rebooting"
+    fi
+}
+clear_install_watchdog_strikes
 arm_post_install_watchdog
 printf 'INSTALLED profile=%s mode=%s BACKUP=%s\nBOOT_ARGS=%s\n' "$profile" "$install_mode" "$backup" "$args"
 if [ "$install_mode" = bootkc ]; then

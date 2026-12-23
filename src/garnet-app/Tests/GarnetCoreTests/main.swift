@@ -2403,12 +2403,16 @@ struct GarnetCoreTestsRunner {
         let mockSelfCLI = tempRoot.appendingPathComponent("garnetctl")
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: mockSelfCLI)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockSelfCLI.path)
+        let strikeURL = sysRoot.appendingPathComponent(DiagnosticsManager.bootWatchdogDiskStrikeRelPath)
+        try Data("2\n".utf8).write(to: strikeURL)
         let instRes = try SystemDiskInstaller.install(
             payloadURL: fix.payloadDir,
             options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, selfContainedCLIURL: mockSelfCLI),
             env: env
         )
         check("Installer executed", instRes.executed && !instRes.vulkanICDInstalled)
+        check("Installer clears the disk watchdog strikes of the previous install",
+              !fm.fileExists(atPath: strikeURL.path))
         check("Installer removes retired com.garnet.native.plist, activate-native.sh, and publish-metal on upgrade",
               !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/LaunchDaemons/com.garnet.native.plist").path)
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/activate-native.sh").path)

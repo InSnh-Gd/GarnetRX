@@ -1637,4 +1637,81 @@ GARNET_WATCHDOG_AUTO_REBOOT=0 \
 grep -Fq 'refusing symbolic-link or non-regular strike file' "$LOGS49/recovery.log" \
     || fail "Case 49 missing symlink refusal log"
 
-printf 'PASS recover-uninstall-test (49/49 cases)\n'
+# Case 50: Strike records name the boot and driver build; failures of another build are dropped;
+#          a boot the driver parked is neither counted nor rebooted.
+SYS50="$WORK/sys50"
+LOGS50="$WORK/logs50"
+STATE50="$WORK/state50"
+STRIKE50="$SYS50/Library/Application Support/Garnet/.watchdog-unproven-strikes"
+mkdir -p "$SYS50/Library/Application Support/Garnet"
+ioreg50() {  # $1 Garnet,Watchdog  $2 boot id  $3 build signature
+    cat > "$WORK/ioreg50.out" <<EOF50
++-o GarnetDriver  <class GarnetDriver, id 0x100000406>
+  {
+    "Garnet,Watchdog" = "$1"
+    "Garnet,WatchdogPersistence" = "unproven"
+    "Garnet,WatchdogBootId" = "$2"
+    "Garnet,WatchdogBuildSig" = "$3"
+    "Garnet,BootState" = "HOLDING"
+    "Garnet,AutoDisarmCause" = "none"
+  }
+EOF50
+}
+run50() {  # $1 GARNET_WATCHDOG_AUTO_REBOOT  $2 ioreg mock  $3 wait seconds
+    MOCK_NVRAM_STATE="$STATE50" MOCK_NVRAM_LOG="$WORK/nvram50.log" MOCK_REBOOT_LOG="$WORK/reboot50.log" \
+    MOCK_KMUTIL_OUT="$WORK/km48.out" MOCK_IOREG_OUT="$WORK/ioreg50.out" MOCK_CTL_LOG="$WORK/ctl48.log" \
+    MOCK_WINDOWSERVER=0 \
+    GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+    GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+    GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+    GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$2" \
+    GARNET_SYSROOT="$SYS50" GARNET_LOGS_DIR="$LOGS50" \
+    GARNET_WATCHDOG_WAIT_SEC="$3" GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    GARNET_WATCHDOG_AUTO_REBOOT="$1" \
+        bash "$SCRIPT"
+}
+: > "$WORK/nvram50.log"
+: > "$WORK/reboot50.log"
+seed "$STATE50" "$WATCHDOG_KEY" '1'
+ioreg50 unavailable 0000aaaa 25A1/207
+run50 0 "$WORK/mock-ioreg" 0
+[ "$(cat "$STRIKE50")" = '1 0000aaaa 25A1/207' ] || fail "Case 50a expected a tagged first strike"
+run50 0 "$WORK/mock-ioreg" 0
+[ "$(cat "$STRIKE50")" = '1 0000aaaa 25A1/207' ] || fail "Case 50b one boot must not count twice"
+ioreg50 unavailable 0000bbbb 25A1/207
+run50 0 "$WORK/mock-ioreg" 0
+[ "$(cat "$STRIKE50")" = '2 0000bbbb 25A1/207' ] || fail "Case 50c expected second strike"
+ioreg50 unavailable 0000cccc 25A1/208
+run50 0 "$WORK/mock-ioreg" 0
+[ "$(cat "$STRIKE50")" = '1 0000cccc 25A1/208' ] || fail "Case 50d expected the count to restart for a new build"
+
+# Already parked when the daemon starts, with reboot allowed.
+printf '2\n' > "$STRIKE50"
+ioreg50 parked 0000dddd 25A1/208
+run50 1 "$WORK/mock-ioreg" 0
+[ "$(cat "$STRIKE50")" = '2' ] || fail "Case 50e parked boot changed the strike count"
+[ ! -s "$WORK/reboot50.log" ] || fail "Case 50e parked boot was rebooted"
+
+# The driver decides only after the daemon has counted this boot.
+cat > "$WORK/late-park-ioreg" <<EOF50
+#!/bin/bash
+if [ -f "$STRIKE50" ] && grep -q 0000eeee "$STRIKE50"; then
+    sed 's/"Garnet,Watchdog" = "unavailable"/"Garnet,Watchdog" = "parked"/' "$WORK/ioreg50.out"
+else
+    cat "$WORK/ioreg50.out"
+fi
+EOF50
+chmod +x "$WORK/late-park-ioreg"
+ioreg50 unavailable 0000eeee 25A1/208
+run50 1 "$WORK/late-park-ioreg" 30
+[ "$(cat "$STRIKE50")" = '2' ] || fail "Case 50f late park did not take this boot's strike back"
+[ ! -s "$WORK/reboot50.log" ] || fail "Case 50f parked boot was rebooted"
+
+# NVRAM that keeps nothing at all still counts on disk.
+rm -rf "$STRIKE50" "$STATE50"
+mkdir -p "$STATE50"
+ioreg50 unavailable 0000ffff 25A1/208
+run50 0 "$WORK/mock-ioreg" 0
+[ "$(cat "$STRIKE50")" = '1 0000ffff 25A1/208' ] || fail "Case 50g boot without a usable NVRAM counter was not counted"
+
+printf 'PASS recover-uninstall-test (50/50 cases)\n'

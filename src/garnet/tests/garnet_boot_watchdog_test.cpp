@@ -286,6 +286,69 @@ int main() {
 	check(!garnet_watchdog_disk_strike_vnode_ok(true, false, 0u, 0644u, 65u),
 	      "oversized strike file rejected");
 
+	// Disk strike record: "<count> <boot id> <build sig>"; a bare count is still accepted.
+	{
+		const auto rec = [](const char *t) {
+			return garnet_watchdog_parse_strike_record(
+				reinterpret_cast<const uint8_t *>(t), std::strlen(t));
+		};
+		const WatchdogStrikeRecord bare = rec("2\n");
+		check(bare.count == 2u && bare.bootId == 0u && bare.sig[0] == '\0', "bare count record");
+		const WatchdogStrikeRecord full = rec("3 00c0ffee 25A1/207\n");
+		check(full.count == 3u && full.bootId == 0x00c0ffeeu &&
+		      std::strcmp(full.sig, "25A1/207") == 0, "full record");
+		const WatchdogStrikeRecord badId = rec("2 xyz 25A1/207\n");
+		check(badId.count == 2u && badId.bootId == 0u && badId.sig[0] == '\0',
+		      "damaged tail keeps the count");
+		check(rec("x 00c0ffee 25A1/207").count == 0u, "non-numeric count reads as zero");
+		check(garnet_watchdog_parse_strike_record(nullptr, 4u).count == 0u, "NULL record");
+
+		check(garnet_watchdog_prior_strikes(full, 0x1234u, "25A1/207") == 3u,
+		      "record from an earlier boot counts in full");
+		check(garnet_watchdog_prior_strikes(full, 0x00c0ffeeu, "25A1/207") == 2u,
+		      "strike already added by this boot is not a prior failure");
+		check(garnet_watchdog_prior_strikes(full, 0x1234u, "25A1/208") == 0u,
+		      "failures of a different build do not count");
+		check(garnet_watchdog_prior_strikes(bare, 0x1234u, "25A1/207") == 2u,
+		      "bare count applies to any build");
+		check(garnet_watchdog_prior_strikes(WatchdogStrikeRecord {}, 0u, "") == 0u,
+		      "empty record has no strikes");
+	}
+
+	// Data volume readiness: /Library exists on the sealed root before Data mounts.
+	check(!garnet_watchdog_data_volume_ready(false, true, 1u, 2u), "missing directory is not ready");
+	check(!garnet_watchdog_data_volume_ready(true, true, 1u, 1u),
+	      "directory on the root volume is not ready");
+	check(garnet_watchdog_data_volume_ready(true, true, 1u, 2u), "directory on another volume is ready");
+	check(garnet_watchdog_data_volume_ready(true, false, 0u, 0u),
+	      "presence decides when volume ids are unavailable");
+
+	// Acceleration gate.
+	{
+		using S = WatchdogDiskStatus;
+		using G = WatchdogAccelGate;
+		constexpr uint32_t B = kWatchdogGateBudgetMs;
+		const auto gate = [](bool proven, bool bypass, S st, uint32_t n, uint32_t waited) {
+			return garnet_watchdog_accel_gate_step(proven, bypass, st, n, waited, kWatchdogGateBudgetMs);
+		};
+		check(gate(true, false, S::NotMounted, 0u, 0u) == G::Open, "proven NVRAM never waits");
+		check(gate(true, false, S::Present, 9u, 0u) == G::Open, "proven NVRAM ignores disk strikes");
+		check(gate(false, true, S::Present, 9u, 0u) == G::Open, "garnet-watchdog=0 bypasses the gate");
+		check(gate(false, false, S::NotMounted, 0u, 0u) == G::Pending, "unmounted volume waits");
+		check(gate(false, false, S::Unreadable, 0u, 0u) == G::Pending,
+		      "unreadable directory is not taken for zero strikes");
+		check(gate(false, false, S::Absent, 0u, 0u) == G::Open, "no strike file opens at once");
+		check(gate(false, false, S::Untrusted, 0u, 0u) == G::Open, "untrusted file opens");
+		check(gate(false, false, S::Present, 1u, 0u) == G::Open, "one prior failure opens");
+		check(gate(false, false, S::Present, 2u, 0u) == G::Parked, "two prior failures park");
+		check(gate(false, false, S::Present, 16u, B) == G::Parked, "known count wins at the deadline");
+		check(gate(false, false, S::NotMounted, 0u, B - 1u) == G::Pending, "waits up to the budget");
+		check(gate(false, false, S::NotMounted, 0u, B) == G::TimedOut, "unmounted at the deadline stays off");
+		check(gate(false, false, S::Unreadable, 0u, B) == G::TimedOut, "unreadable at the deadline stays off");
+		check(gate(false, false, S::Absent, 0u, B) == G::Open, "readable at the deadline opens");
+	}
+	check(garnet_watchdog_gate_poll_ms(0u) <= 25u, "first second polls quickly");
+
 	std::printf("garnet_boot_watchdog_test: %d/%d checks passed, %d failed\n",
 	            gRun - gFail, gRun, gFail);
 	return gFail ? 1 : 0;

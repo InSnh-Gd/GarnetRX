@@ -175,7 +175,7 @@ static void test_tokens() {
 		Reason::None, Reason::MetalOff, Reason::StageOff, Reason::S1b, Reason::Hung,
 		Reason::AuxOff, Reason::DispNub, Reason::NoFramebuffer, Reason::NoWrangler,
 		Reason::Agdc, Reason::AccelTimeout, Reason::Adopt, Reason::Arm,
-		Reason::HoldTimeout, Reason::Stopped,
+		Reason::HoldTimeout, Reason::Stopped, Reason::WatchdogParked, Reason::WatchdogUnreadable,
 	};
 	std::set<std::string> rsSeen;
 	for (Reason r : reasons) {
@@ -183,7 +183,7 @@ static void test_tokens() {
 		expect(tok != nullptr && tok[0] != '\0' && std::strcmp(tok, "unknown") != 0, "valid reason token");
 		rsSeen.insert(tok);
 	}
-	expect_u("all 15 reason tokens are distinct", rsSeen.size(), 15u);
+	expect_u("all 17 reason tokens are distinct", rsSeen.size(), 17u);
 	expect(std::strcmp(reason_token(static_cast<Reason>(250)), "unknown") == 0, "invalid reason token fallback");
 }
 
@@ -353,6 +353,10 @@ static void test_probe_gate_and_headless_boot() {
 	       "secondary display bringup still runs when BootKC hold cap timed out");
 	expect(should_bringup_secondary(true, true, false, false, State::Skipped, Reason::MetalOff),
 	       "secondary display bringup still runs when garnet-metal=0");
+	expect(!should_bringup_secondary(true, true, false, false, State::Skipped, Reason::WatchdogParked),
+	       "parked boot keeps the primary display only");
+	expect(!should_bringup_secondary(true, true, false, false, State::Skipped, Reason::WatchdogUnreadable),
+	       "boot with an unreadable strike count keeps the primary display only");
 	expect(!should_bringup_secondary(true, true, false, false, State::Failed, Reason::Stopped),
 	       "secondary display bringup refused when driver is stopping");
 	expect(!should_bringup_secondary(true, true, true, false, State::Armed, Reason::None),

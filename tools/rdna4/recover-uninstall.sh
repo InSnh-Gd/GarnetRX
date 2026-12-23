@@ -500,6 +500,10 @@ driver_watchdog_armed() {
     grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"armed"' <<< "$ioreg_out"
 }
 
+driver_watchdog_parked() {
+    [ "$(driver_property 'Garnet,Watchdog')" = "parked" ]
+}
+
 driver_watchdog_unproven() {
     local ioreg_out
     ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
@@ -533,8 +537,38 @@ watchdog_strike_paths_safe() {
     return 0
 }
 
-write_unproven_disk_strikes_value() {
-    local next_val=$1 dir file tmp
+driver_property() {  # $1 key: first value on the GarnetDriver node, unquoted
+    local ioreg_out
+    ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
+    awk -v key="\"$1\"" '
+        done == 0 && index($0, key) {
+            sub(/^[^=]*=[[:space:]]*/, "")
+            gsub(/^"|"?[[:space:]]*$/, "")
+            print
+            done = 1
+        }
+    ' <<< "$ioreg_out"
+}
+
+# " <boot id> <build signature>" as published by the driver, so the kernel can tell a strike of
+# the current boot from earlier ones and ignore failures of another build. Empty if unavailable.
+watchdog_strike_tag() {
+    local id sig
+    id=$(driver_property 'Garnet,WatchdogBootId')
+    sig=$(driver_property 'Garnet,WatchdogBuildSig')
+    case "$id" in
+        *[!0-9a-f]*) return 0 ;;
+        ????????) ;;
+        *) return 0 ;;
+    esac
+    case "$sig" in
+        ''|*[!0-9A-Za-z./_-]*) printf ' %s' "$id" ;;
+        *) printf ' %s %s' "$id" "$sig" ;;
+    esac
+}
+
+write_strike_record() {  # $1 full file content
+    local dir file tmp
     watchdog_strike_paths_safe || return 1
     dir=$(watchdog_strike_dir)
     file=$(watchdog_strike_file)
@@ -542,7 +576,7 @@ write_unproven_disk_strikes_value() {
     chmod 755 "$dir" 2>/dev/null || true
     [ ! -L "$dir" ] && [ -d "$dir" ] || return 1
     tmp=$(mktemp "$dir/.watchdog-unproven-strikes.XXXXXXXX") || return 1
-    if ! printf '%s\n' "$next_val" > "$tmp"; then
+    if ! printf '%s\n' "$1" > "$tmp"; then
         rm -f "$tmp" 2>/dev/null || true
         return 1
     fi
@@ -556,27 +590,52 @@ write_unproven_disk_strikes_value() {
         return 1
     fi
     sync 2>/dev/null || true
-    log_line "Persisted emulated-NVRAM watchdog strike count=$next_val at $file"
+    log_line "Persisted emulated-NVRAM watchdog strike count=${1%% *} at $file"
     return 0
 }
 
+write_unproven_disk_strikes_value() {
+    write_strike_record "$1$(watchdog_strike_tag)"
+}
+
+STRIKES_COUNTED=0
+STRIKES_BEFORE=""
+
 increment_unproven_disk_strikes() {
-    local file cur=0 next=1 raw=""
+    local file tag cur id sig now_id now_sig
     watchdog_strike_paths_safe || return 1
     file=$(watchdog_strike_file)
+    STRIKES_BEFORE=""
     if [ -f "$file" ]; then
-        raw=$(head -c 64 "$file" 2>/dev/null | tr -d '[:space:]' || true)
-        case "$raw" in
-            ''|*[!0-9]*) cur=0 ;;
-            *) cur=$raw ;;
-        esac
+        STRIKES_BEFORE=$(head -c 64 "$file" 2>/dev/null || true)
     fi
-    if [ "$cur" -ge 99 ]; then
-        next=99
+    tag=$(watchdog_strike_tag)
+    read -r cur id sig <<< "$STRIKES_BEFORE" || true
+    read -r now_id now_sig <<< "$tag" || true
+    case "$cur" in
+        [0-9]|[0-9][0-9]) cur=$((10#$cur)) ;;
+        *) cur=0 ;;
+    esac
+    # Failures of another driver, macOS or boot-arg set say nothing about this one.
+    if [ -n "$sig" ] && [ -n "$now_sig" ] && [ "$sig" != "$now_sig" ]; then
+        cur=0
+    elif [ -n "$id" ] && [ "$id" = "$now_id" ]; then
+        return 0
+    fi
+    [ "$cur" -ge 99 ] || cur=$((cur + 1))
+    write_strike_record "$cur$tag" || return 1
+    STRIKES_COUNTED=1
+}
+
+# The driver kept acceleration off, so this boot proves nothing. Take its strike back.
+uncount_parked_boot() {
+    [ "$STRIKES_COUNTED" -eq 1 ] || return 0
+    STRIKES_COUNTED=0
+    if [ -n "$STRIKES_BEFORE" ]; then
+        write_strike_record "$STRIKES_BEFORE"
     else
-        next=$((cur + 1))
+        clear_unproven_disk_strikes
     fi
-    write_unproven_disk_strikes_value "$next"
 }
 
 clear_unproven_disk_strikes() {
@@ -733,7 +792,7 @@ run_watchdog_phase() {
     driver_attached || exit 0
 
     local standby=0
-    if [ "$watchdog" -eq 0 ]; then
+    if [ "$watchdog" -eq 0 ] && ! { driver_watchdog_unproven && ! driver_watchdog_standby; }; then
         if ! driver_watchdog_standby; then
             exit 0
         fi
@@ -741,13 +800,19 @@ run_watchdog_phase() {
     else
         prepare_logs || exit 1
         log_line "Boot watchdog armed at $watchdog; waiting for a stable accelerated desktop"
-        if driver_watchdog_unproven && ! driver_watchdog_bypassed && ! boot_args_disable_reboot; then
+        if driver_watchdog_unproven && ! driver_watchdog_parked && ! driver_watchdog_bypassed && ! boot_args_disable_reboot; then
             increment_unproven_disk_strikes || log_line "WARN: failed to persist emulated-NVRAM strike count"
         fi
     fi
 
     local started=$SECONDS
     while ! healthy_accelerated_desktop; do
+        if driver_watchdog_parked; then
+            [ -n "$LOG_FILE" ] || prepare_logs || exit 1
+            uncount_parked_boot || log_line "WARN: failed to restore emulated-NVRAM strike count"
+            log_line "Watchdog preserved (already parked at $watchdog): the driver kept GPU acceleration off; run sudo garnetctl watchdog reset and reboot"
+            exit 0
+        fi
         if [ $((SECONDS - started)) -ge "$WATCHDOG_WAIT_SEC" ]; then
             if [ "$standby" -eq 1 ]; then
                 prepare_logs || exit 1

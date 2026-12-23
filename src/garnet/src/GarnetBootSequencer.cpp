@@ -12,6 +12,7 @@
 #include "GarnetAccelLink.hpp"
 #include "GarnetDisplayNub.hpp"
 #include "GarnetDriver.hpp"
+#include "GarnetDriverInternal.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "syskc_latebind.hpp"
 #include "amd/garnet_boot_default_pure.h"
@@ -424,6 +425,34 @@ bool wait_accel_done(GarnetDriver *d, uint64_t gen, bool *outOk) {
     }
 }
 
+// Holds acceleration back until the boot-failure count is known. Runs on the boot thread with no
+// lock held, so matching and the primary display go on; WindowServer is still waiting for the
+// busy hold, which ends this wait at the latest.
+bool wait_watchdog_gate(GarnetDriver *d, uint64_t gen, garnetboot::Reason *outReason) {
+    const uint64_t tGate = now_ns();
+    const uint32_t budgetMs = bounded_wait_ms(kWatchdogGateBudgetMs);
+    for (;;) {
+        const uint32_t waitedMs = static_cast<uint32_t>(elapsed_ms_since(tGate));
+        const WatchdogAccelGate gate = garnet_watchdog_accel_gate_poll(d, waitedMs, budgetMs);
+        if (gate == WatchdogAccelGate::Open) return true;
+        if (gate != WatchdogAccelGate::Pending) {
+            *outReason = (gate == WatchdogAccelGate::Parked) ? garnetboot::Reason::WatchdogParked
+                                                             : garnetboot::Reason::WatchdogUnreadable;
+            return false;
+        }
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(garnet_watchdog_gate_poll_ms(waitedMs), kMillisecondScale, &deadline);
+        IOLockLock(gSeq.lock);
+        const bool stop = !gen_current(gen) || __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u;
+        if (!stop) (void)IOLockSleepDeadline(gSeq.lock, &gSeq.wakeEvent, deadline, THREAD_UNINT);
+        IOLockUnlock(gSeq.lock);
+        if (stop) {
+            *outReason = garnetboot::Reason::Stopped;
+            return false;
+        }
+    }
+}
+
 garnetboot::Pre read_precheck(GarnetDriver *d) {
     garnetboot::Pre p {};
     uint32_t mv = 0, av = 0, m6v = 0;
@@ -533,7 +562,19 @@ void boot_thread_main(void *arg, wait_result_t) {
                 elapsed_ms_since(gSeq.tHoldStartNs), kActiveHoldCapMs, garnetboot::kBootKcMatchBudgetMs);
             rearm_cap_timer(postFbCap);
 #endif
+        }
 
+        // The primary framebuffer is up, so a parked boot still has a desktop. Everything below
+        // (AGDC, secondary displays, the accelerator offer) needs the watchdog's permission.
+        garnetboot::Reason gateReason = garnetboot::Reason::None;
+        if (!wait_watchdog_gate(d, gen, &gateReason)) {
+            finalState = (gateReason == garnetboot::Reason::Stopped) ? garnetboot::State::Failed
+                                                                     : garnetboot::State::Skipped;
+            finalReason = gateReason;
+            break;
+        }
+
+        if (dispOn) {
             const uint64_t tAgdc = now_ns();
             const bool wrOk = wait_wrangler(gen);
             if (!wrOk) {
@@ -945,7 +986,8 @@ bool garnet_boot_linking(void) {
     const bool held = __atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) != 0u;
     const bool lateOpen = __atomic_load_n(&gSeq.lateLinkOpen, __ATOMIC_ACQUIRE) != 0u;
     const bool cancelled = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u;
-    return garnetboot::link_admits_late(s, held, lateOpen, cancelled, amdgpu::n1c_hung());
+    return garnet_watchdog_accel_gate_open() &&
+           garnetboot::link_admits_late(s, held, lateOpen, cancelled, amdgpu::n1c_hung());
 }
 
 bool garnet_boot_accel_unavailable(void) {
@@ -993,7 +1035,7 @@ void garnet_boot_note_hpd_display_available(GarnetDriver *d) {
 
     bool shouldPromote = false;
     IOLockLock(gSeq.lock);
-    shouldPromote = garnetboot::should_promote_headless_on_hpd(
+    shouldPromote = garnet_watchdog_accel_gate_open() && garnetboot::should_promote_headless_on_hpd(
         rdna4disp_latched_on(),
         __atomic_load_n(&gSeq.dispOn, __ATOMIC_ACQUIRE) != 0u,
         __atomic_load_n(&gSeq.dispDegraded, __ATOMIC_ACQUIRE) != 0u,

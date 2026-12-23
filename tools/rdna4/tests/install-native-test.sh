@@ -2254,6 +2254,14 @@ case_post_install_watchdog_nvram_arming() {
     grep -Fq 'INSTALLED ' "$base/output"
     grep -Fq "ERROR: boot watchdog is still PARKED in NVRAM (${wd_key}=2)" "$base/output"
     grep -Fq 'sudo garnetctl watchdog reset' "$base/output"
+
+    # 10. A committed install clears disk strikes left by the previous one.
+    fresh watchdog-clears-disk-strikes
+    mkdir -p "$base/root/Library/Application Support/Garnet"
+    printf '2\n' > "$base/root/Library/Application Support/Garnet/.watchdog-unproven-strikes"
+    deploy install
+    grep -Fq 'INSTALLED ' "$base/output"
+    [ ! -e "$base/root/Library/Application Support/Garnet/.watchdog-unproven-strikes" ]
 }
 
 case_uninstall_clears_watchdog_nvram() {
