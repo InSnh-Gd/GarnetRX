@@ -100,6 +100,9 @@ struct FakeHdmiHw {
 		uint32_t val { 0u };
 	};
 	std::vector<MmioAccess> mmioTrace;
+	static constexpr uint32_t kTraceDmub = 0x10u; // MmioAccess::segIdx of a firmware command
+	static constexpr uint32_t kTracePhy = 0x11u;  // MmioAccess::segIdx of a phyControl call
+	uint32_t phyOffWhileFrlAttached { 0u };
 	bool forceUnderflow { false };
 	uint32_t forcedUnderflowBits { 0x00002400u };
 	uint32_t optcGlobalStatusBits { 0u }; // persistent non-clearable status bits (e.g. bit 11 0x0800)
@@ -550,6 +553,11 @@ struct FakeHdmiHw {
 		std::array<uint32_t, 16> copy {};
 		for (size_t i = 0u; i < 16u; ++i) copy[i] = dw[i];
 		s->dmubCmds.push_back(copy);
+		s->mmioTrace.push_back({ true, kTraceDmub, dw[0], dw[1] });
+		if (dw[0] == rdna4dpms::kDmubHdrXmit &&
+		    ((dw[1] >> 8) & 0xFFu) == rdna4dpms::kAtomXmitDisable && s->frl_attached()) {
+			++s->phyOffWhileFrlAttached;
+		}
 		if (s->failDmubOnCall != 0u && s->dmubCmds.size() == s->failDmubOnCall) {
 			return false;
 		}
@@ -559,6 +567,18 @@ struct FakeHdmiHw {
 			else if (action == rdna4dpms::kAtomXmitDisable) s->phyPllRunning = false;
 		}
 		return true;
+	}
+
+	// Any of the three registers that tie PHY{linkIdx} to the HPO HDMI encoder.
+	bool frl_attached() {
+		const uint32_t seg2 = segBase(2u);
+		const uint32_t charClk = regs[seg2 + DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL];
+		const uint32_t mux = regs[seg2 + DCN41_SEG2_PHY_MUX0_CONTROL + linkIdx * DCN41_SEG2_PHY_MUX_STRIDE];
+		const uint32_t symClk = regs[seg2 + DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + linkIdx];
+		return ((charClk & DCN41_HDMICHARCLK0_EN_MASK) != 0u &&
+		        ((charClk & DCN41_HDMICHARCLK0_SRC_SEL_MASK) >> DCN41_HDMICHARCLK0_SRC_SEL_SHIFT) == linkIdx) ||
+		       (mux & DCN41_PHY_MUX_ENC_TYPE_MASK) != DCN41_PHY_MUX_ENC_TYPE_DIG ||
+		       (symClk & DCN41_PHYSYMCLK_SRC_SEL_MASK) != 0u;
 	}
 
 	static bool scdc_rd(void *c, uint32_t, uint8_t regOff, uint8_t *dst, uint32_t len) {
@@ -3739,6 +3759,459 @@ void test_hdmi_odm_partner_fmt_rollback_and_y420_dither() {
 	}
 }
 
+// ---- Secondary head teardown ----
+
+// The driver's own FRL PHY operation (enable, train, disable) on the fake registers,
+// so PHY_MUX and the character clocks are programmed by the real sequences.
+bool library_frl_phy(void *c, uint32_t action, uint8_t rate, uint8_t ffe, const uint8_t ltp[4]) {
+	auto *s = static_cast<FakeHdmiHw *>(c);
+	const dcn41_hdmi_frl_io io { c, FakeHdmiHw::rd, FakeHdmiHw::wr, FakeHdmiHw::delay };
+	const auto send = [&](uint32_t act) {
+		rdna4dpms::DmubCmd cmd {};
+		return rdna4hdmifrl::build_dmub_hdmi_frl_phy_cmd(&cmd, static_cast<uint8_t>(s->linkIdx),
+		                                                static_cast<uint8_t>(s->linkIdx), act, rate, ffe) &&
+		       FakeHdmiHw::dmub(c, cmd.dw);
+	};
+	switch (action) {
+	case 0u:
+		(void)dcn41_hpo_hdmi_link_disable(&io);
+		(void)dcn41_hpo_hdmi_disable_char_clocks(&io, s->linkIdx);
+		return send(0u);
+	case 1u:
+		return send(1u) && dcn41_hpo_hdmi_enable_char_clocks(&io, s->linkIdx) == DCN41_FRL_OK &&
+		       dcn41_hpo_hdmi_link_enable(&io, rate, true) == DCN41_FRL_OK;
+	case 2u: return dcn41_hpo_hdmi_link_set_training(&io, rate, true, ltp) == DCN41_FRL_OK;
+	case 3u: return dcn41_hpo_hdmi_link_set_training(&io, rate, false, nullptr) == DCN41_FRL_OK;
+	case 4u: return send(2u);
+	default: return false;
+	}
+}
+
+struct SecondaryHead {
+	FakeHdmiHw hw {};
+	rdna4hdmiauto::SecondaryRoute route {};
+	uint32_t refuseAt { UINT32_MAX };   // absolute register whose writes are refused
+	uint32_t refuseLeft { 0u };
+	uint32_t faultAfter { UINT32_MAX }; // reads return all-ones after this many reads
+	uint32_t reads { 0u };
+	uint32_t callsAfterFault { 0u };
+
+	SecondaryHead() {
+		route.otg = route.dig = route.link = route.hpd = route.pll = route.ddcLine = 1u;
+		hw.otgIdx = hw.digIdx = hw.linkIdx = 1u;
+		hw.activeFramePeriodUs = 8333ULL;
+		hw.frlScript = { { 0x00u, 0x00u } };
+		// Primary head on OTG0/DIG0/PHY0 stays lit throughout.
+		reg(2u, rdna4modeset::kSeg2Otg0Control) = 0x00010201u;
+		reg(1u, rdna4modeset::kSeg1SymClkAClkEn) = 0x00000011u;
+		reg(1u, rdna4hdmiauto::kSeg1DtbclkPCntl) = 0x6u;
+	}
+
+	uint32_t &reg(uint32_t seg, uint32_t off) { return hw.regs[FakeHdmiHw::segBase(seg) + off]; }
+	uint32_t &charClk() { return reg(2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL); }
+	uint32_t &phyMux() { return reg(2u, DCN41_SEG2_PHY_MUX0_CONTROL + route.link * DCN41_SEG2_PHY_MUX_STRIDE); }
+	uint32_t &phySymClk() { return reg(2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + route.link); }
+
+	// prior == nullptr is a cold start; otherwise a live mode change.
+	rdna4hdmi::HdmiSwitchResult start(const rdna4edidmodes::DetailedTiming &timing, bool frl,
+	                                  const rdna4hdmi::HdmiPriorLink *prior = nullptr) {
+		using namespace rdna4hdmi;
+		const auto plan = plan_hdmi_mode(timing, make_hdmi21_caps(frl ? 6u : 0u), make_scdc_ok(), 8u, false, frl);
+		expect(plan.status == HdmiPlanStatus::Ok &&
+		       plan.transport == (frl ? HdmiTransport::HdmiFrl : HdmiTransport::HdmiTmds),
+		       "secondary teardown fixture plans the requested transport");
+		HdmiPriorLink cold {};
+		cold.scdcPresent = true;
+		auto ops = hw.iface();
+		ops.frlPhyOp = library_frl_phy;
+		const HdmiRoute r { route.otg, route.dig, route.link, route.hpd, route.ddcLine, route.pll };
+		return switch_hdmi_mode(ops, r, timing, plan, prior ? *prior : cold, AviInfoParams {},
+		                        nullptr, /*verifyFrames=*/true, /*coldStart=*/prior == nullptr);
+	}
+
+	void noteCall() { if (callsAfterFault != 0u) ++callsAfterFault; }
+
+	rdna4modeset::Hw teardownOps() {
+		rdna4modeset::Hw ops {};
+		ops.cookie = this;
+		ops.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+			auto *h = static_cast<SecondaryHead *>(c);
+			if (h->reads++ >= h->faultAfter) {
+				++h->callsAfterFault;
+				return UINT32_MAX;
+			}
+			return FakeHdmiHw::rd(&h->hw, seg, off);
+		};
+		ops.wrSeg = [](void *c, uint32_t seg, uint32_t off, uint32_t val) {
+			auto *h = static_cast<SecondaryHead *>(c);
+			h->noteCall();
+			if (h->refuseLeft != 0u && FakeHdmiHw::segBase(seg) + off == h->refuseAt) {
+				--h->refuseLeft;
+				return false;
+			}
+			return FakeHdmiHw::wr(&h->hw, seg, off, val);
+		};
+		ops.delayUs = [](void *c, uint32_t us) { FakeHdmiHw::delay(&static_cast<SecondaryHead *>(c)->hw, us); };
+		ops.nowUs = [](void *c) { return static_cast<SecondaryHead *>(c)->hw.nowUsVal; };
+		ops.dmubSubmit = [](void *c, const uint32_t dw[16]) {
+			auto *h = static_cast<SecondaryHead *>(c);
+			h->noteCall();
+			return FakeHdmiHw::dmub(&h->hw, dw);
+		};
+		// Same firmware effect as the kernel callback: a transmitter-off for the PHY.
+		ops.phyControl = [](void *c, uint32_t action, uint8_t rate, uint8_t lanes, uint8_t, uint8_t) {
+			auto *h = static_cast<SecondaryHead *>(c);
+			h->noteCall();
+			h->hw.mmioTrace.push_back({ true, FakeHdmiHw::kTracePhy, action,
+			                            rate | (static_cast<uint32_t>(lanes) << 8) });
+			if (action == 2u && h->hw.frl_attached()) ++h->hw.phyOffWhileFrlAttached;
+			h->hw.phyPllRunning = false;
+			return true;
+		};
+		return ops;
+	}
+
+	bool stop(bool frl, rdna4hdmifrl::SecondaryFrlOff *out = nullptr) {
+		hw.mmioTrace.clear();
+		hw.dmubCmds.clear();
+		hw.phyOffWhileFrlAttached = 0u;
+		reads = 0u;
+		return rdna4hdmifrl::disable_secondary_head_hw(teardownOps(), route, /*primaryOtg=*/0u, frl, 0x1Eu, 4u, out);
+	}
+
+	size_t phyOffIndex() const {
+		for (size_t i = 0u; i < hw.mmioTrace.size(); ++i) {
+			const uint32_t seg = hw.mmioTrace[i].segIdx;
+			if (seg == FakeHdmiHw::kTraceDmub || seg == FakeHdmiHw::kTracePhy) return i;
+		}
+		return SIZE_MAX;
+	}
+
+	size_t writeIndex(uint32_t seg, uint32_t off) const {
+		for (size_t i = 0u; i < hw.mmioTrace.size(); ++i) {
+			const auto &a = hw.mmioTrace[i];
+			if (a.isWrite && a.segIdx == seg && a.off == off) return i;
+		}
+		return SIZE_MAX;
+	}
+
+	size_t writes() const {
+		size_t n = 0u;
+		for (const auto &a : hw.mmioTrace) n += a.isWrite ? 1u : 0u;
+		return n;
+	}
+
+	bool primaryUntouched() {
+		return reg(2u, rdna4modeset::kSeg2Otg0Control) == 0x00010201u &&
+		       reg(1u, rdna4modeset::kSeg1SymClkAClkEn) == 0x00000011u &&
+		       (reg(1u, rdna4hdmiauto::kSeg1DtbclkPCntl) & 7u) == 0x6u;
+	}
+};
+
+const auto k4k120 = make_timing(3840u, 2160u, 560u, 90u, 1188000000ULL);
+const auto k4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+
+void test_secondary_frl_teardown_order() {
+	using namespace rdna4hdmi;
+	using rdna4hdmifrl::SecondaryFrlOff;
+	constexpr uint32_t kPixRate1 = rdna4modeset::kSeg1Otg0PixRateCntl + 4u;
+	constexpr uint32_t kOtg1 = rdna4modeset::kSeg2Otg0Control + rdna4modeset::kSeg2OtgStride;
+
+	// 1. Unplug, sleep and shutdown all reach this teardown with the link lit.
+	{
+		SecondaryHead h;
+		expect(h.start(k4k120, true).status == HdmiSwitchStatus::Ok, "cold FRL start on the secondary succeeds");
+		expect(h.charClk() == 0x11u && h.phyMux() == 0x1u && h.phySymClk() == 0x11u && h.hw.phyPllRunning,
+		       "lit FRL head: HDMICHARCLK0, PHY_MUX and PHYSYMCLK are attached to the PHY");
+		SecondaryFrlOff out {};
+		expect(h.stop(true, &out) && out == SecondaryFrlOff::Off, "FRL teardown completes");
+		expect((h.charClk() & DCN41_HDMICHARCLK0_EN_MASK) == 0u, "FRL teardown disables HDMICHARCLK0");
+		expect((h.phyMux() & DCN41_PHY_MUX_ENC_TYPE_MASK) == DCN41_PHY_MUX_ENC_TYPE_DIG,
+		       "FRL teardown returns PHY_MUX to the DIG encoder");
+		expect((h.phySymClk() & DCN41_PHYSYMCLK_SRC_SEL_MASK) == 0u, "FRL teardown returns PHYSYMCLK to SYMCLK");
+		expect(h.hw.phyOffWhileFrlAttached == 0u && !h.hw.phyPllRunning,
+		       "PHY is powered off only after its clocks and mux are detached");
+
+		const size_t stream = h.writeIndex(3u, DCN41_SEG3_HDMI_STREAM_ENC_CLOCK_CONTROL);
+		const size_t otg = h.writeIndex(2u, kOtg1);
+		const size_t link = h.writeIndex(3u, DCN41_SEG3_HDMI_LINK_ENC_CONTROL);
+		const size_t linkClk = h.writeIndex(3u, DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL);
+		const size_t mux = h.writeIndex(2u, DCN41_SEG2_PHY_MUX0_CONTROL + DCN41_SEG2_PHY_MUX_STRIDE);
+		const size_t charClk = h.writeIndex(2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL);
+		const size_t symClk = h.writeIndex(2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + 1u);
+		const size_t phyOff = h.phyOffIndex();
+		const size_t streamClk = h.writeIndex(2u, DCN41_SEG2_HDMISTREAMCLK_CNTL);
+		expect(stream < otg && otg < link && link < linkClk && linkClk < mux && mux < charClk &&
+		       charClk < symClk && symClk < phyOff && phyOff < streamClk && streamClk != SIZE_MAX,
+		       "order: stream, OTG, link encoder, PHY_MUX, HDMICHARCLK0, PHYSYMCLK, PHY off, stream clocks");
+		expect(h.hw.dmubCmds.size() == 1u &&
+		       ((h.hw.dmubCmds[0][1] >> 8) & 0xFFu) == rdna4dpms::kAtomXmitDisable &&
+		       ((h.hw.dmubCmds[0][1] >> 16) & 0xFFu) == rdna4dpms::kDigModeHdmiFrl,
+		       "the firmware is asked once, for an FRL transmitter-off");
+		expect((h.reg(2u, kOtg1) & (0x10001u | DCN41_OTG_OUT_MUX_MASK)) == 0u &&
+		       (h.reg(2u, DCN41_SEG2_HDMISTREAMCLK_CNTL) & DCN41_HDMISTREAMCLK0_EN_MASK) == 0u &&
+		       (h.reg(1u, kPixRate1) & 0x1090u) == 0u &&
+		       (h.reg(1u, rdna4hdmiauto::kSeg1DtbclkPCntl) & DCN41_DTBCLK_P_EN_MASK(1u)) == 0u,
+		       "OTG mux, stream clock, pixel DTO and DTBCLK_P of the head are released");
+		expect(h.writeIndex(2u, rdna4modeset::kSeg2Dig0FeEnCntl + rdna4modeset::kSeg2DigStride) == SIZE_MAX,
+		       "DIG registers that were never clocked for this head are not written");
+		expect(h.primaryUntouched() && !h.hw.sawHazard && !h.hw.sawDisallowed, "primary head registers are untouched");
+
+		// 2. The same teardown again finds nothing attached.
+		expect(h.stop(true, &out) && out == SecondaryFrlOff::NotAttached && h.writes() == 0u,
+		       "second FRL teardown writes nothing and calls no firmware");
+
+		// 3. A plain HDMI monitor on the same connector afterwards.
+		h.hw.activeFramePeriodUs = 16667ULL;
+		expect(h.start(k4k60, false).status == HdmiSwitchStatus::Ok && !h.hw.frl_attached() && h.hw.phyPllRunning &&
+		       (h.reg(1u, kPixRate1) & 0x1090u) == 0u,
+		       "TMDS start after FRL teardown drives the PHY from the DIG encoder");
+	}
+
+	// 4. A head that was never lit.
+	{
+		SecondaryHead h;
+		SecondaryFrlOff out {};
+		expect(h.stop(true, &out) && out == SecondaryFrlOff::NotAttached && h.writes() == 0u,
+		       "teardown of a head that was never lit writes nothing");
+	}
+
+	// 5. The single HPO encoder belongs to the primary head.
+	{
+		SecondaryHead h;
+		h.charClk() = 0x01u;
+		h.reg(2u, DCN41_SEG2_PHY_MUX0_CONTROL) = 0x1u;
+		h.reg(3u, DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL) = 0x3u;
+		h.reg(3u, DCN41_SEG3_HDMI_STREAM_ENC_CLOCK_CONTROL) = 0x1011u;
+		expect(h.stop(true) && h.writes() == 0u, "FRL running on the primary is not touched by a secondary teardown");
+		h.phyMux() = 0x1u;
+		SecondaryFrlOff out {};
+		expect(h.stop(true, &out) && out == SecondaryFrlOff::LeftLit && h.writes() == 0u,
+		       "HDMICHARCLK0 sourced from another PHY is left alone");
+	}
+
+	// 6. Recorded as FRL, but the hardware runs TMDS: the TMDS teardown still runs.
+	{
+		SecondaryHead h;
+		h.hw.activeFramePeriodUs = 16667ULL;
+		expect(h.start(k4k60, false).status == HdmiSwitchStatus::Ok, "cold TMDS start succeeds");
+		expect(h.stop(true) && h.phyOffIndex() != SIZE_MAX && !h.hw.phyPllRunning,
+		       "a stale FRL record still turns a TMDS head off");
+	}
+}
+
+void test_secondary_frl_teardown_failures() {
+	using rdna4hdmifrl::SecondaryFrlOff;
+
+	// 1. No answer to the PHY-off command: everything around the PHY is already detached.
+	{
+		SecondaryHead h;
+		(void)h.start(k4k120, true);
+		h.hw.failDmubOnCall = 1u;
+		SecondaryFrlOff out {};
+		expect(h.stop(true, &out) && out == SecondaryFrlOff::PhyNoAnswer && h.hw.dmubCmds.size() == 1u &&
+		       !h.hw.frl_attached() && h.hw.phyOffWhileFrlAttached == 0u &&
+		       (h.reg(2u, DCN41_SEG2_HDMISTREAMCLK_CNTL) & DCN41_HDMISTREAMCLK0_EN_MASK) == 0u,
+		       "unanswered PHY off leaves clocks and mux detached and does not stop other heads");
+	}
+
+	// 2. A write refused once is retried; refused for good, the PHY stays powered.
+	for (uint32_t off : { static_cast<uint32_t>(DCN41_SEG2_PHY_MUX0_CONTROL + DCN41_SEG2_PHY_MUX_STRIDE),
+	                      static_cast<uint32_t>(DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL),
+	                      static_cast<uint32_t>(DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + 1u) }) {
+		for (uint32_t count : { 1u, 1000u }) {
+			SecondaryHead h;
+			(void)h.start(k4k120, true);
+			h.refuseAt = FakeHdmiHw::segBase(2u) + off;
+			h.refuseLeft = count;
+			SecondaryFrlOff out {};
+			const bool ok = h.stop(true, &out);
+			expect(h.hw.phyOffWhileFrlAttached == 0u, "PHY is never powered off while a detach write is refused");
+			expect(ok && (count == 1u
+			                  ? (out == SecondaryFrlOff::Off && !h.hw.phyPllRunning)
+			                  : (out == SecondaryFrlOff::LeftLit && h.hw.phyPllRunning && h.hw.dmubCmds.empty())),
+			       "refused detach is retried, and the PHY is left powered if it never succeeds");
+		}
+	}
+
+	// 3. The device disappears after any number of reads: nothing follows the first all-ones read.
+	{
+		SecondaryHead probe;
+		(void)probe.start(k4k120, true);
+		(void)probe.stop(true);
+		const uint32_t total = probe.reads;
+		bool clean = total > 20u;
+		for (uint32_t n = 0u; n < total; ++n) {
+			SecondaryHead h;
+			(void)h.start(k4k120, true);
+			h.faultAfter = n;
+			SecondaryFrlOff out {};
+			clean &= !h.stop(true, &out) && out == SecondaryFrlOff::Lost && h.callsAfterFault == 1u &&
+			         h.hw.phyOffWhileFrlAttached == 0u;
+		}
+		expect(clean, "a lost device stops FRL teardown at the first all-ones read");
+	}
+
+	// 4. The teardown refuses the primary OTG.
+	{
+		SecondaryHead h;
+		h.route.otg = 0u;
+		expect(!h.stop(true) && h.hw.mmioTrace.empty(), "FRL teardown refuses the primary OTG without access");
+	}
+}
+
+// Live mode changes and failed starts release the same three registers.
+void test_secondary_frl_release_on_switch_and_failed_start() {
+	using namespace rdna4hdmi;
+	{
+		SecondaryHead h;
+		(void)h.start(k4k120, true);
+		HdmiPriorLink frl {};
+		frl.transport = HdmiTransport::HdmiFrl;
+		frl.pixelClockKhz = 1188000u;
+		frl.bpc = 8u;
+		frl.frlRate = FrlRate::R4x12;
+		frl.scdcPresent = true;
+		h.hw.activeFramePeriodUs = 16667ULL;
+		const auto res = h.start(k4k60, false, &frl);
+		expect(res.status == HdmiSwitchStatus::Ok && !h.hw.frl_attached() && h.hw.phyOffWhileFrlAttached == 0u,
+		       "live FRL to TMDS change detaches the PHY before powering it off");
+	}
+	{
+		SecondaryHead h;
+		h.hw.frlScript = { { 0xFFu, 0xFFu } };
+		const auto res = h.start(k4k120, true);
+		expect(res.status == HdmiSwitchStatus::FrlTrainFailed && res.rolledBack && !h.hw.frl_attached() &&
+		       !h.hw.phyPllRunning && h.hw.phyOffWhileFrlAttached == 0u,
+		       "failed cold FRL start releases mux and clocks before PHY off");
+		expect(h.stop(true) && h.writes() == 0u, "teardown after a failed FRL start writes nothing");
+	}
+	{
+		// TMDS first, then a live change to FRL: the DIG encoder is still enabled underneath.
+		SecondaryHead h;
+		h.hw.activeFramePeriodUs = 16667ULL;
+		(void)h.start(k4k60, false);
+		HdmiPriorLink tmds {};
+		tmds.transport = HdmiTransport::HdmiTmds;
+		tmds.pixelClockKhz = 594000u;
+		tmds.bpc = 8u;
+		tmds.scdcTmdsConfig = 3u;
+		tmds.scdcPresent = true;
+		h.hw.activeFramePeriodUs = 8333ULL;
+		expect(h.start(k4k120, true, &tmds).status == HdmiSwitchStatus::Ok, "live TMDS to FRL change succeeds");
+		expect(h.stop(true) && !h.hw.frl_attached() && h.hw.phyOffWhileFrlAttached == 0u && !h.hw.phyPllRunning &&
+		       (h.reg(1u, rdna4modeset::kSeg1SymClkAClkEn + 1u) & 0x11u) == 0u &&
+		       (h.reg(2u, rdna4modeset::kSeg2Dig0BeEnCntl + rdna4modeset::kSeg2DigStride) & 1u) == 0u,
+		       "FRL teardown also releases a DIG encoder left over from TMDS");
+		expect(h.stop(true) && h.writes() == 0u, "and leaves nothing for a second teardown");
+	}
+}
+
+struct TeardownStep {
+	uint32_t write;
+	uint32_t seg;
+	uint32_t off;
+	uint32_t val;
+};
+
+// Recorded before FRL heads got their own teardown. Segment 0x11 is the PHY-off call.
+const TeardownStep kTmdsTeardown[] = {
+	{ 0, 0x2, 0x21bf, 0x00000000 },
+	{ 1, 0x2, 0x21bf, 0x0010001c },
+	{ 0, 0x2, 0x1bc3, 0x00000000 },
+	{ 1, 0x2, 0x1bc3, 0x00010200 },
+	{ 0, 0x2, 0x1bc3, 0x00000000 },
+	{ 0, 0x2, 0x21b9, 0x00000000 },
+	{ 1, 0x2, 0x21b9, 0x00000000 },
+	{ 0, 0x2, 0x21b8, 0x00000000 },
+	{ 1, 0x2, 0x21b8, 0x00000003 },
+	{ 0, 0x2, 0x1f0e, 0x00000000 },
+	{ 1, 0x2, 0x1f0e, 0x00000000 },
+	{ 0, 0x2, 0x21e0, 0x00000000 },
+	{ 1, 0x2, 0x21e0, 0x10000000 },
+	{ 0, 0x2, 0x21e1, 0x00000000 },
+	{ 1, 0x2, 0x21e1, 0x00000000 },
+	{ 0, 0x2, 0x21df, 0x00000000 },
+	{ 1, 0x2, 0x21df, 0x00000003 },
+	{ 1, 0x11, 0x0002, 0x00000400 },
+	{ 0, 0x1, 0x00a1, 0x00000000 },
+	{ 1, 0x1, 0x00a1, 0x00000001 },
+	{ 0, 0x1, 0x00a1, 0x00000000 },
+	{ 1, 0x1, 0x00a1, 0x00000000 },
+};
+
+const TeardownStep kDpTeardown[] = {
+	{ 0, 0x2, 0x2246, 0x00000000 },
+	{ 1, 0x2, 0x2246, 0x00000000 },
+	{ 0, 0x2, 0x21bf, 0x00000000 },
+	{ 1, 0x2, 0x21bf, 0x0010001c },
+	{ 0, 0x2, 0x2247, 0x00000000 },
+	{ 1, 0x2, 0x2247, 0x00000000 },
+	{ 0, 0x2, 0x1bc3, 0x00000000 },
+	{ 1, 0x2, 0x1bc3, 0x00010200 },
+	{ 0, 0x2, 0x1bc3, 0x00000000 },
+	{ 0, 0x2, 0x0531, 0x00000000 },
+	{ 1, 0x2, 0x0531, 0x08c70001 },
+	{ 0, 0x2, 0x18e6, 0x00000000 },
+	{ 1, 0x2, 0x18e6, 0x00000000 },
+	{ 0, 0x2, 0x1c04, 0x00000000 },
+	{ 1, 0x2, 0x1c04, 0x00000100 },
+	{ 1, 0x2, 0x1adb, 0xffff0000 },
+	{ 0, 0x2, 0x1ae0, 0x00000000 },
+	{ 1, 0x2, 0x1ae0, 0x00000004 },
+	{ 0, 0x1, 0x0084, 0x00000000 },
+	{ 1, 0x1, 0x0084, 0x00000000 },
+	{ 1, 0x1, 0x0085, 0x00000000 },
+	{ 1, 0x1, 0x0086, 0x00000000 },
+	{ 0, 0x1, 0x0068, 0x00000000 },
+	{ 1, 0x1, 0x0068, 0x00000006 },
+	{ 0, 0x2, 0x005a, 0x00000000 },
+	{ 1, 0x2, 0x005a, 0x00000000 },
+	{ 0, 0x1, 0x0069, 0x00000000 },
+	{ 1, 0x1, 0x0069, 0x02080000 },
+	{ 0, 0x2, 0x21b9, 0x00000000 },
+	{ 1, 0x2, 0x21b9, 0x00000000 },
+	{ 0, 0x2, 0x21b8, 0x00000000 },
+	{ 1, 0x2, 0x21b8, 0x00000003 },
+	{ 0, 0x2, 0x1f0e, 0x00000000 },
+	{ 1, 0x2, 0x1f0e, 0x00000000 },
+	{ 0, 0x2, 0x21e0, 0x00000000 },
+	{ 1, 0x2, 0x21e0, 0x10000000 },
+	{ 0, 0x2, 0x21e1, 0x00000000 },
+	{ 1, 0x2, 0x21e1, 0x00000000 },
+	{ 0, 0x2, 0x21df, 0x00000000 },
+	{ 1, 0x2, 0x21df, 0x00000003 },
+	{ 1, 0x11, 0x0002, 0x0000041e },
+	{ 0, 0x1, 0x00a1, 0x00000000 },
+	{ 1, 0x1, 0x00a1, 0x00000001 },
+	{ 0, 0x1, 0x00a1, 0x00000000 },
+	{ 1, 0x1, 0x00a1, 0x00000000 },
+};
+
+void test_secondary_tmds_and_dp_teardown_unchanged() {
+	const auto same = [](const SecondaryHead &h, const TeardownStep *want, size_t count) {
+		if (h.hw.mmioTrace.size() != count) return false;
+		for (size_t i = 0u; i < count; ++i) {
+			const auto &a = h.hw.mmioTrace[i];
+			if (a.isWrite != (want[i].write != 0u) || a.segIdx != want[i].seg || a.off != want[i].off ||
+			    a.val != want[i].val) return false;
+		}
+		return true;
+	};
+	SecondaryHead tmds;
+	tmds.hw.activeFramePeriodUs = 16667ULL;
+	(void)tmds.start(k4k60, false);
+	expect(tmds.stop(false) && same(tmds, kTmdsTeardown, sizeof(kTmdsTeardown) / sizeof(kTmdsTeardown[0])),
+	       "TMDS secondary teardown sequence is unchanged");
+
+	SecondaryHead dp;
+	dp.hw.activeFramePeriodUs = 16667ULL;
+	(void)dp.start(k4k60, false);
+	dp.route.isDp = true;
+	expect(dp.stop(false) && same(dp, kDpTeardown, sizeof(kDpTeardown) / sizeof(kDpTeardown[0])),
+	       "DisplayPort secondary teardown sequence is unchanged");
+}
+
 } // namespace
 
 int main() {
@@ -3759,6 +4232,10 @@ int main() {
 	test_hdmi_odm_clock_floor_halving_and_rollback();
 	test_hdmi_odd_horizontal_timing_manual_div_mode();
 	test_hdmi_odm_partner_fmt_rollback_and_y420_dither();
+	test_secondary_frl_teardown_order();
+	test_secondary_frl_teardown_failures();
+	test_secondary_frl_release_on_switch_and_failed_start();
+	test_secondary_tmds_and_dp_teardown_unchanged();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

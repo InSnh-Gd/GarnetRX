@@ -514,4 +514,168 @@ inline bool configure_hdmi_hpo_dsc(const rdna4modeset::Hw &msHw,
 	return true;
 }
 
+// ---- Turning off a secondary head that runs FRL ----
+
+enum class SecondaryFrlOff : uint8_t {
+	Off,         // link, clocks and PHY are off
+	NotAttached, // the PHY is not on the HPO encoder; no register was written
+	PhyNoAnswer, // everything is detached, but the firmware did not confirm the PHY off
+	LeftLit,     // the PHY could not be detached, so it was left powered
+	Lost,        // a register read all-ones; nothing was accessed after it
+	Refused,     // bad route or missing callbacks; no access
+};
+
+inline const char *secondary_frl_off_name(SecondaryFrlOff r) {
+	switch (r) {
+	case SecondaryFrlOff::Off:         return "off";
+	case SecondaryFrlOff::NotAttached: return "not attached";
+	case SecondaryFrlOff::PhyNoAnswer: return "PHY off not confirmed";
+	case SecondaryFrlOff::LeftLit:     return "PHY left powered";
+	case SecondaryFrlOff::Lost:        return "registers unavailable";
+	case SecondaryFrlOff::Refused:     return "refused";
+	}
+	return "?";
+}
+
+// Order matters: powering the PHY off while HDMICHARCLK0, PHYSYMCLK or PHY_MUX still use it
+// leaves the display block on a stopped clock. The PHY-off command is therefore sent only
+// after all three have been read back as detached.
+inline SecondaryFrlOff disable_secondary_frl_link_hw(const rdna4modeset::Hw &source,
+                                                     const rdna4hdmiauto::SecondaryRoute &sec,
+                                                     uint32_t primaryOtg) {
+	using namespace rdna4modeset;
+	rdna4cold::Fault fault {};
+	rdna4cold::Guard<Hw> guard { source, fault };
+	const Hw hw = rdna4hdmiauto::guarded_dp_hw(guard);
+	if (!hw.rdSeg || !hw.wrSeg || !hw.delayUs || !hw.dmubSubmit || sec.isDp ||
+	    !rdna4hdmiauto::route_valid(sec) || sec.otg == primaryOtg) {
+		return SecondaryFrlOff::Refused;
+	}
+	const uint32_t otg = sec.otg;
+	const uint32_t dig = sec.dig;
+	const uint32_t link = sec.link;
+	const uint32_t ob = otg * kSeg2OtgStride;
+	const uint32_t odmB = otg * kSeg2OdmStride;
+	const uint32_t db = dig * kSeg2DigStride;
+	const uint32_t be = link * kSeg2DigStride;
+	const uint32_t muxReg = DCN41_SEG2_PHY_MUX0_CONTROL + link * DCN41_SEG2_PHY_MUX_STRIDE;
+	const struct dcn41_hdmi_frl_io io { hw.cookie, hw.rdSeg, hw.wrSeg, hw.delayUs };
+
+	const auto rd = [&](uint32_t seg, uint32_t off) { return hw.rdSeg(hw.cookie, seg, off); };
+	const auto rmw = [&](uint32_t seg, uint32_t off, uint32_t clr, uint32_t set) {
+		return rdna4cold::update(hw, seg, off, clr | set, set);
+	};
+	// A write is refused while another display transaction holds the lease, so retry briefly.
+	const auto retry = [&](auto &&step) {
+		for (uint32_t i = 0u; i < 3u; ++i) {
+			if (step()) return true;
+			if (fault.lost) return false;
+			hw.delayUs(hw.cookie, 1000u);
+		}
+		return false;
+	};
+
+	// There is one HPO HDMI encoder. Touch it only if this PHY is the one attached to it.
+	const uint32_t mux = rd(2u, muxReg);
+	if (fault.lost) return SecondaryFrlOff::Lost;
+	if ((mux & DCN41_PHY_MUX_ENC_TYPE_MASK) != DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL) {
+		return SecondaryFrlOff::NotAttached;
+	}
+	const uint32_t charClk = rd(2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL);
+	if (fault.lost) return SecondaryFrlOff::Lost;
+	if ((charClk & DCN41_HDMICHARCLK0_EN_MASK) != 0u &&
+	    ((charClk & DCN41_HDMICHARCLK0_SRC_SEL_MASK) >> DCN41_HDMICHARCLK0_SRC_SEL_SHIFT) != link) {
+		return SecondaryFrlOff::LeftLit;
+	}
+	// A head that changed from TMDS to FRL still has its DIG encoder enabled underneath.
+	const uint32_t feSymClk = rd(1u, kSeg1SymClkAClkEn + dig);
+	const uint32_t linkSymClk = rd(1u, kSeg1SymClkAClkEn + link);
+	if (fault.lost) return SecondaryFrlOff::Lost;
+	const bool feClocked = (feSymClk & 0x10u) != 0u;
+	const bool beClocked = (linkSymClk & 1u) != 0u;
+
+	if (!retry([&] { return dcn41_hpo_hdmi_stream_disable(&io, otg) == DCN41_FRL_OK; })) {
+		return fault.lost ? SecondaryFrlOff::Lost : SecondaryFrlOff::LeftLit;
+	}
+
+	(void)rmw(2u, kSeg2Otg0Control + ob, 0x301u, 2u << 8);
+	uint32_t elapsed = 0u;
+	for (;;) {
+		const uint32_t oc = rd(2u, kSeg2Otg0Control + ob);
+		if (fault.lost || (oc & 0x10001u) == 0u || elapsed >= 35000u) break;
+		const uint32_t step = (elapsed < 1000u) ? 100u : 1000u;
+		hw.delayUs(hw.cookie, step);
+		elapsed += step;
+	}
+
+	if (feClocked) {
+		(void)rmw(2u, kSeg2Dig0FifoCtrl0 + db, 3u, 0u);
+		(void)rmw(2u, kSeg2Dig0FeEnCntl + db, 1u, 0u);
+		(void)rmw(2u, kSeg2Dig0FeClkCntl + db, 0x10u, 0u);
+		(void)rmw(2u, kSeg2Dig0StreamMap + dig, 0x7u, 0u);
+	}
+	if (beClocked) {
+		(void)rmw(2u, kSeg2Dig0BeCntl + be, 0x100u << dig, 0u);
+		(void)rmw(2u, kSeg2Dig0BeEnCntl + be, 1u, 0u);
+		(void)rmw(2u, kSeg2Dig0BeClkCntl + be, 0x10u, 0u);
+	}
+
+	const bool detached =
+	    retry([&] { return dcn41_hpo_hdmi_link_disable(&io) == DCN41_FRL_OK; }) &&
+	    retry([&] {
+		    if (dcn41_hpo_hdmi_disable_char_clocks(&io, link) != DCN41_FRL_OK) return false;
+		    const uint32_t m = rd(2u, muxReg);
+		    const uint32_t c = rd(2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL);
+		    const uint32_t s = rd(2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + link);
+		    return !fault.lost && (m & DCN41_PHY_MUX_ENC_TYPE_MASK) == DCN41_PHY_MUX_ENC_TYPE_DIG &&
+		           (c & DCN41_HDMICHARCLK0_EN_MASK) == 0u && (s & DCN41_PHYSYMCLK_SRC_SEL_MASK) == 0u;
+	    });
+	if (fault.lost) return SecondaryFrlOff::Lost;
+	if (!detached) return SecondaryFrlOff::LeftLit;
+
+	rdna4dpms::DmubCmd phyOff {};
+	const bool phyAnswered = build_dmub_hdmi_frl_phy_cmd(&phyOff, sec.link, sec.hpd, /*action=*/0u, 0u, 0u) &&
+	                         hw.dmubSubmit(hw.cookie, phyOff.dw);
+
+	(void)retry([&] { return dcn41_hpo_hdmi_disable_clocks(&io, otg, link) == DCN41_FRL_OK; });
+	(void)rmw(2u, kSeg2Vtg0Control + otg, 1u << 31, 0u);
+	(void)rmw(2u, rdna4hdmiauto::kSeg2OppPipe0Control + otg * rdna4hdmiauto::kSeg2OppPipeStride, 1u, 0u);
+	(void)rmw(2u, kSeg2Otg0ClkCtrl + ob, 3u, 0u);
+	(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xffff0000u);
+	(void)rmw(2u, kSeg2OptcInClkCtrl + odmB, 3u, 0u);
+	(void)rmw(1u, kSeg1Otg0PixRateCntl + otg * 4u, 0x1090u, 0u);
+	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
+	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
+	(void)rmw(1u, rdna4hdmiauto::kSeg1DtbclkPCntl, DCN41_DTBCLK_P_EN_MASK(otg), 0u);
+	if (feClocked) (void)rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
+	if (beClocked) (void)rmw(1u, kSeg1SymClkAClkEn + link, 1u, 0u);
+	if (fault.lost) return SecondaryFrlOff::Lost;
+	return phyAnswered ? SecondaryFrlOff::Off : SecondaryFrlOff::PhyNoAnswer;
+}
+
+// Turn a secondary head off. DisplayPort and TMDS heads use the DIG teardown unchanged.
+// Returns false only when the registers are unavailable or the route is refused, so a
+// missing firmware answer on one head does not stop the teardown of the others.
+inline bool disable_secondary_head_hw(const rdna4modeset::Hw &source,
+                                      const rdna4hdmiauto::SecondaryRoute &sec,
+                                      uint32_t primaryOtg, bool frl,
+                                      uint8_t dpRateCode, uint8_t dpLanes,
+                                      SecondaryFrlOff *frlOut = nullptr) {
+	if (sec.isDp || !frl) {
+		return rdna4hdmiauto::disable_secondary_link_hw(source, sec, primaryOtg, dpRateCode, dpLanes);
+	}
+	const SecondaryFrlOff off = disable_secondary_frl_link_hw(source, sec, primaryOtg);
+	if (frlOut) *frlOut = off;
+	if (off != SecondaryFrlOff::NotAttached) {
+		return off != SecondaryFrlOff::Lost && off != SecondaryFrlOff::Refused;
+	}
+	// Recorded as FRL but not on the HPO encoder: either already off, or lit through the DIG.
+	const uint32_t fe = source.rdSeg(source.cookie, 1u, rdna4modeset::kSeg1SymClkAClkEn + sec.dig);
+	if (fe == UINT32_MAX) return false;
+	const uint32_t phy = source.rdSeg(source.cookie, 1u, rdna4modeset::kSeg1SymClkAClkEn + sec.link);
+	if (phy == UINT32_MAX) return false;
+	if ((fe & 0x10u) == 0u && (phy & 1u) == 0u) return true;
+	return rdna4hdmiauto::disable_secondary_link_hw(source, sec, primaryOtg, dpRateCode, dpLanes);
+}
+
 } // namespace rdna4hdmifrl
