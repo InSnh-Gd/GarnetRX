@@ -228,7 +228,8 @@ struct Session {
     // Per-session ring progress, VCN/SDMA state, and buffer-op IB page.
     uint64_t  lastGfxSeq  { 0ull };
     uint64_t  lastKcqSeq  { 0ull };
-    uint64_t  lastSdmaSeq { 0ull };
+    uint64_t  lastSdmaSeq { 0ull };                          // highest seqno, for telemetry only
+    uint64_t  sdmaSlotSeq[GARNET_SDMA_MAX_SLOTS] {};         // last unfinished job of each slot, 0 = none
     rdna4native::g2::GfxQosTracker gfxQos {};
     uint64_t  lastSdmaSubmitNs     { 0ull };
     uint64_t  lastSdmaAccountedSeq { 0ull };
@@ -833,6 +834,8 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
                               uint64_t *outSeq);
 IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint64_t *outSeq);
 // A non-zero drainDeadlineNs keeps waiting past timeoutNs while the rings make progress.
+// True while GFX, compute or SDMA work of this session has not finished. Needs s->lock.
+bool     session_work_pending(Session *s);
 IOReturn own_wait(Session *s, uint64_t timeoutNs, uint64_t drainDeadlineNs = 0ull);
 IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
                       const bool *abortFlag = nullptr);

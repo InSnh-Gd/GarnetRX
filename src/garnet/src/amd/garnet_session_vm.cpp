@@ -269,6 +269,10 @@ void ensure_park_root_locked() {
     mes_kern_gfx_set_park_root(gParkRootPa);
 }
 
+static_assert(rdna4vmid::kSdmaDomains == GARNET_SDMA_MAX_SLOTS &&
+              rdna4vmid::kDomainSdma0 + rdna4vmid::kSdmaDomains == rdna4vmid::kMaxDomains,
+              "one VMID fence domain per SDMA user slot, last in the list");
+
 bool gfx_vmid_reached_cb(void *, uint32_t domain, uint64_t seq) {
     if (domain == rdna4vmid::kDomainGfx) {
         return gfx_seq_read() >= seq;
@@ -276,7 +280,7 @@ bool gfx_vmid_reached_cb(void *, uint32_t domain, uint64_t seq) {
     if (domain == rdna4vmid::kDomainCompute) {
         return kcq_seq_read() >= seq;
     }
-    if (domain == rdna4vmid::kDomainSdma) {
+    if (domain >= rdna4vmid::kDomainSdma0) {
         return gSdmaUserRings.isSeqRetired(seq);
     }
     return true;
@@ -899,7 +903,8 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
                             unbound = false;
                         }
                     }
-                    if (!gUtcl2Quarantine.can_reclaim(vmid, gfxR, kcqR, unbound)) continue;
+                    if (!gVmidPool.quarantineDrained(vmid) ||
+                        !gUtcl2Quarantine.can_reclaim(vmid, gfxR, kcqR, unbound)) continue;
                     if (gParkRootPa != 0ull && program_root_locked(vmid, gParkRootPa) != kIOReturnSuccess) {
                         continue;
                     }
@@ -1102,6 +1107,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     chosen->lastGfxSeq = 0ull;
     chosen->lastKcqSeq = 0ull;
     chosen->lastSdmaSeq = 0ull;
+    for (uint64_t &seq : chosen->sdmaSlotSeq) seq = 0ull;
     chosen->lastSdmaSubmitNs = 0ull;
     chosen->lastSdmaAccountedSeq = 0ull;
     chosen->sdmaDirectSlotMask = 0u;
@@ -2673,6 +2679,19 @@ IOReturn n1c_sdma_ring_free(const N1cRef &ref, uint32_t slotIndex) {
         IOLockUnlock(s->lock);
         return kIOReturnNotReady;
     }
+    if (slotIndex < GARNET_SDMA_MAX_SLOTS && s->sdmaSlotSeq[slotIndex] != 0ull) {
+        // Stopping a queue in the middle of a copy loses the slot for good, so wait first and
+        // leave the ring as it is if the job needs longer.
+        uint64_t own[GARNET_SDMA_MAX_SLOTS] {};
+        own[slotIndex] = s->sdmaSlotSeq[slotIndex];
+        bool busy = false;
+        const kern_return_t wrc = gSdmaUserRings.waitSlotSeqs(*gCtx->dev, own, kWaitCapNs / 1000ull, &busy);
+        if (wrc == kIOReturnSuccess && busy) {
+            IOLockUnlock(s->lock);
+            return kIOReturnBusy;
+        }
+        s->sdmaSlotSeq[slotIndex] = own[slotIndex];
+    }
     const uint64_t tok = make_session_token(ref);
     const bool wasDirect = (slotIndex < 32u) && ((s->sdmaDirectSlotMask & (1u << slotIndex)) != 0u);
     const kern_return_t kr = gSdmaUserRings.freeUserRing(*gCtx->dev, gCtx->gmc, tok, slotIndex);
@@ -2761,7 +2780,7 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
     const uint64_t tok = make_session_token(ref);
 
     // vmid_bind_for_submit() already pinned vmid under gVmidLock against concurrent steal;
-    // hand off lifetime tracking to gVmidPool[kDomainSdma] under gVmidLock before releasing the pin.
+    // hand off lifetime tracking to gVmidPool[kDomainSdma0 + slot] under gVmidLock before releasing the pin.
     smu_idle_dpm_note_activity(/*canBlock=*/false,
                                rdna4pwr::idle_dpm_submit_heavy(RDNA4N_HW_IP_SDMA, s->ws));
 
@@ -2785,9 +2804,10 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
         const uint64_t rawSeq = garnet_seq_raw(gout.seqno);
         if (!s->ws) {
             ScopedLock vl(gVmidLock);
-            gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainSdma, rawSeq);
+            gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainSdma0 + gout.slot_index, rawSeq);
             gVmidPool.endSubmit(vmid);
         }
+        s->sdmaSlotSeq[gout.slot_index] = rawSeq;
         if (rawSeq > s->lastSdmaSeq) {
             s->lastSdmaSeq = rawSeq;
             s->lastSdmaSubmitNs = n1c_now_ns();

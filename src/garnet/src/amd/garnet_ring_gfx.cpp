@@ -556,6 +556,16 @@ IOReturn ring_drain(bool compute, uint64_t target, uint64_t deadlineNs, bool sus
     }
 }
 
+bool session_work_pending(Session *s) {
+    if (s->lastGfxSeq > gfx_seq_read() || s->lastKcqSeq > kcq_seq_read()) return true;
+    for (uint64_t &seq : s->sdmaSlotSeq) {
+        if (seq == 0ull) continue;
+        if (!gSdmaUserRings.isSeqRetired(seq)) return true;
+        seq = 0ull;
+    }
+    return false;
+}
+
 IOReturn own_wait(Session *s, uint64_t timeoutNs, uint64_t drainDeadlineNs) {
     if (!s) return kIOReturnBadArgument;
     // Drain all in-flight VCN 5.0 jobs across the session's multi-slot sealed IB ring
@@ -597,12 +607,10 @@ IOReturn own_wait(Session *s, uint64_t timeoutNs, uint64_t drainDeadlineNs) {
             : kcq_wait(s->lastKcqSeq, timeoutNs, &r);
         if (rc != kIOReturnSuccess) return rc;
     }
-    if (s->lastSdmaSeq != 0ull && gCtx && gCtx->dev &&
-        !gSdmaUserRings.isSeqRetired(s->lastSdmaSeq)) {
+    if (gCtx && gCtx->dev) {
         const uint64_t timeoutUs = (timeoutNs + 999ull) / 1000ull;
         bool busy = false;
-        const IOReturn rc = gSdmaUserRings.waitSeq(
-            *gCtx->dev, garnet_seq_make_sdma(s->lastSdmaSeq), timeoutUs, &busy, nullptr, nullptr);
+        const IOReturn rc = gSdmaUserRings.waitSlotSeqs(*gCtx->dev, s->sdmaSlotSeq, timeoutUs, &busy);
         if (rc != kIOReturnSuccess) return rc;
         if (busy) return kIOReturnTimeout;
     }

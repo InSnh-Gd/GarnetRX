@@ -689,8 +689,12 @@ static inline uint32_t garnet_sdma_pool_release(struct GarnetSdmaSlotPool *pool,
     pool->slots[slot_index].wb_gpu_va = 0ull;
     pool->slots[slot_index].ring_size_bytes = 0u;
     pool->slots[slot_index].wptr_dw = 0ull;
-    pool->slots[slot_index].inflight_head = 0u;
-    pool->slots[slot_index].inflight_count = 0u;
+    /* A queue that did not drain may still be copying: keep its seqnos in flight. The slot is
+     * never leased again, so they end only when the fence arrives. */
+    if (!pool->slots[slot_index].unresolved_fence) {
+        pool->slots[slot_index].inflight_head = 0u;
+        pool->slots[slot_index].inflight_count = 0u;
+    }
     return GARNET_SDMA_OK;
 }
 

@@ -1069,8 +1069,7 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle64) {
         }
         // The session's jobs are still running (not reset, not hung): unmapping now would make
         // them fault. Keep the BO as it is; it can be freed again or goes when the session closes.
-        if (!waitOk && !n1c_hung() &&
-            (s->lastGfxSeq > gfx_seq_read() || s->lastKcqSeq > kcq_seq_read())) {
+        if (!waitOk && !n1c_hung() && session_work_pending(s)) {
             RDNA4LOG("n1c: BoFree refused (Busy): slot %u BO %u GPU still working (wait=0x%x)",
                      s->slot, handle, static_cast<uint32_t>(waitRc));
             IOLockUnlock(s->lock);

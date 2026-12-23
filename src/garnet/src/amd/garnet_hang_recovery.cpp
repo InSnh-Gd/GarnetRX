@@ -741,7 +741,8 @@ uint32_t n1c_reclaim_quarantined_vmids() {
                 sessionUnbound = false;
             }
         }
-        if (!gUtcl2Quarantine.can_reclaim(vmid, gfxR, kcqR, sessionUnbound)) continue;
+        if (!gVmidPool.quarantineDrained(vmid) ||
+            !gUtcl2Quarantine.can_reclaim(vmid, gfxR, kcqR, sessionUnbound)) continue;
 
         if (gParkRootPa != 0ull && program_root_locked(vmid, gParkRootPa) != kIOReturnSuccess) {
             continue;
