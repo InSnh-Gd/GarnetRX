@@ -806,6 +806,7 @@ native_runner_shutdown_test = executable(
     '../../src/garnet-metal/tests/test_native_runner_shutdown.cpp',
     '../../src/garnet-metal/native/gm_native_compute_runner.cpp',
     '../../src/garnet-metal/native/gm_native_gfx_runner.cpp',
+    '../../src/garnet-metal/native/gm_native_mem.cpp',
     '../../src/garnet-metal/native/gm_native_mesh_tess.cpp',
     '../../src/garnet-metal/native/gm_native_tile.cpp',
   ),

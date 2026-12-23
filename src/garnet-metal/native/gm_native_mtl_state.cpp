@@ -152,7 +152,16 @@ MtlStatus validate_buffer_alloc(uint64_t length,
     out.storage_mode = storage;
     out.cache_mode = static_cast<MtlCpuCacheMode>(raw_cache);
     out.is_private = (storage == MtlStorageMode::Private);
-    out.prefer_vram = out.is_private ? true : is_full_bar;
+    /* Issue #21: Shared(DefaultCache) always uses HOST_CACHED GTT to eliminate WC BAR0
+     * CPU readback cliffs; Shared(WriteCombined) and Managed use Full-BAR VRAM when available. */
+    if (out.is_private) {
+        out.prefer_vram = true;
+    } else if (storage == MtlStorageMode::Shared &&
+               out.cache_mode == MtlCpuCacheMode::DefaultCache) {
+        out.prefer_vram = false;
+    } else {
+        out.prefer_vram = is_full_bar;
+    }
     return MtlStatus::Ok;
 }
 
@@ -245,6 +254,54 @@ MtlStatus validate_did_modify_range(uint64_t buf_length,
         out_error = buf;
         return MtlStatus::OutOfBounds;
     }
+    return MtlStatus::Ok;
+}
+
+MtlStatus validate_blit_synchronize_resource(bool resource_non_null,
+                                             bool same_device,
+                                             MtlStorageMode storage_mode,
+                                             bool &out_needs_host_sync,
+                                             std::string &out_error) {
+    out_needs_host_sync = false;
+    if (!resource_non_null) {
+        out_error = "synchronizeResource requires a non-nil resource";
+        return MtlStatus::InvalidArgument;
+    }
+    if (!same_device) {
+        out_error = "synchronizeResource resource belongs to a different device";
+        return MtlStatus::InvalidArgument;
+    }
+    out_needs_host_sync = (storage_mode == MtlStorageMode::Managed);
+    return MtlStatus::Ok;
+}
+
+MtlStatus validate_blit_synchronize_texture(bool texture_non_null,
+                                            bool same_device,
+                                            MtlStorageMode storage_mode,
+                                            uint64_t slice,
+                                            uint64_t effective_slices,
+                                            uint64_t level,
+                                            uint64_t mipmap_levels,
+                                            bool &out_needs_host_sync,
+                                            std::string &out_error) {
+    out_needs_host_sync = false;
+    if (!texture_non_null) {
+        out_error = "synchronizeTexture requires a non-nil texture";
+        return MtlStatus::InvalidArgument;
+    }
+    if (!same_device) {
+        out_error = "synchronizeTexture texture belongs to a different device";
+        return MtlStatus::InvalidArgument;
+    }
+    if (slice >= effective_slices) {
+        out_error = "synchronizeTexture slice out of bounds";
+        return MtlStatus::OutOfBounds;
+    }
+    if (level >= mipmap_levels) {
+        out_error = "synchronizeTexture mipmap level out of bounds";
+        return MtlStatus::OutOfBounds;
+    }
+    out_needs_host_sync = (storage_mode == MtlStorageMode::Managed);
     return MtlStatus::Ok;
 }
 

@@ -12,6 +12,7 @@
 #include "gm_native_blit_pure.h"
 #include "gm_native_compute_pure.h"
 #include "gm_native_hazard.h"
+#include "gm_native_mem.h"
 #include "gm_native_rt_cm_pure.h"
 #include "gm_native_sync.h"
 
@@ -46,11 +47,29 @@ struct NativeBuffer {
     void    *va_opaque = nullptr;
     bool     is_vram = false;
     bool     is_host_import = false;
+    bool     is_ioaccel_vram = false;
+    bool     is_executable = false;
+    bool     is_pool_eligible = false;
     bool     is_read_only = false;
     bool     has_gfx12_dcc = false;
+    uint64_t owner_id = 0ull;
+    uint64_t vm_flags = 0ull;
     uint64_t mapped_va = 0ull;
     uint64_t mapped_size = 0ull;
 };
+
+inline bool native_buffer_is_recycle_eligible(const NativeBuffer &buf) {
+    return buf.is_pool_eligible &&
+           !buf.has_gfx12_dcc &&
+           !buf.is_host_import &&
+           !buf.is_ioaccel_vram &&
+           !buf.is_executable &&
+           !buf.is_read_only &&
+           buf.gpu_va != 0ull &&
+           buf.size >= kPageBytes &&
+           buf.size <= kMaxRecycleBlockBytes &&
+           is_power_of_two(buf.size);
+}
 
 struct NativeFuncConstBinding {
     uint32_t index = 0u;
@@ -434,16 +453,21 @@ public:
     std::shared_ptr<const NativeSparseVa> reserve_sparse_va(uint64_t size, std::string &out_error);
 
     /* Allocate a CPU-accessible GPU buffer (VRAM visible or GTT) with normal cached MTYPE_NC. */
-    bool alloc_buffer(uint64_t size_bytes, bool prefer_vram, NativeBuffer &out_buf, std::string &out_error);
+    bool alloc_buffer(uint64_t size_bytes, bool prefer_vram, NativeBuffer &out_buf, std::string &out_error,
+                      uint64_t owner_id = 1ull);
     bool alloc_buffer_aligned(uint64_t size_bytes, bool prefer_vram, uint64_t alignment,
-                              NativeBuffer &out_buf, std::string &out_error);
+                              NativeBuffer &out_buf, std::string &out_error,
+                              uint64_t owner_id = 1ull);
     /* Allocate a CPU-accessible EXECUTABLE GPU buffer (MTYPE_UC) for GPU-written PM4 IBs (e.g. ICB). */
     bool alloc_exec_buffer(uint64_t size_bytes, bool prefer_vram, NativeBuffer &out_buf, std::string &out_error);
     /* Allocate a GPU-private VRAM buffer (no CPU mapping) matching MTLResourceStorageModePrivate. */
-    bool alloc_private_buffer(uint64_t size_bytes, NativeBuffer &out_buf, std::string &out_error);
+    bool alloc_private_buffer(uint64_t size_bytes, NativeBuffer &out_buf, std::string &out_error,
+                              uint64_t owner_id = 1ull);
     bool alloc_private_buffer_aligned(uint64_t size_bytes, uint64_t alignment,
                                       NativeBuffer &out_buf, std::string &out_error,
-                                      bool allow_dcc = false);
+                                      bool allow_dcc = false, uint64_t owner_id = 1ull);
+    RecyclePoolStats recycle_pool_stats() const;
+    void flush_recycle_pool();
     /* Zero-copy import of page-aligned user memory via ac_drm_create_bo_from_user_mem. */
     bool import_host_buffer(void *user_ptr, uint64_t size_bytes, bool read_only,
                             NativeBuffer &out_buf, std::string &out_error);

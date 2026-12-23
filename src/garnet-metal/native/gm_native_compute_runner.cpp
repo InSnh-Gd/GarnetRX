@@ -143,6 +143,7 @@ struct NativeComputeRunner::Impl {
     std::atomic<uint64_t> last_retired_sdma_seq{0ull};
     ComputeStageTableLru<16u> stage_table_lru;
     NativeTimelineBackendOps timeline_ops = {};
+    std::unique_ptr<PureVramRecyclePool> recycle_pool;
 #if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
     NativeTimelineRoPage tl_ro_page;
 #endif
@@ -416,6 +417,72 @@ bool NativeComputeRunner::init(std::string &out_error) {
     }
 #endif
     initialized_ = true;
+    {
+        NativeMemBackendOps pool_ops{};
+        pool_ops.ctx = this;
+        pool_ops.alloc_bo = [](void *ctx, uint64_t size_bytes, uint64_t alignment,
+                               MemDomain domain, uint64_t vm_flags, bool cpu_map,
+                               NativeBo *out_bo, std::string *out_err) -> bool {
+            auto *self = static_cast<NativeComputeRunner *>(ctx);
+            const uint32_t heap = (domain == MemDomain::Vram)
+                                      ? AMDGPU_GEM_DOMAIN_VRAM : AMDGPU_GEM_DOMAIN_GTT;
+            const uint64_t alloc_flags =
+                (domain == MemDomain::Vram && !cpu_map) ? AMDGPU_GEM_CREATE_NO_CPU_ACCESS : 0ull;
+            NativeBuffer nb{};
+            std::string err;
+            if (!self->alloc_internal_bo(size_bytes, heap, vm_flags, alignment, cpu_map,
+                                         nb, err, alloc_flags)) {
+                if (out_err) *out_err = err;
+                return false;
+            }
+            *out_bo = {};
+            out_bo->gpu_va = nb.gpu_va;
+            out_bo->size = nb.size;
+            out_bo->cpu = nb.cpu;
+            out_bo->kms_handle = nb.kms_handle;
+            out_bo->bo_opaque = nb.bo_opaque;
+            out_bo->va_opaque = nb.va_opaque;
+            out_bo->domain = domain;
+            out_bo->vm_flags = vm_flags;
+            out_bo->cpu_mapped = cpu_map;
+            out_bo->zeroed = true;
+            return true;
+        };
+        pool_ops.free_bo = [](void *ctx, NativeBo *bo) {
+            auto *self = static_cast<NativeComputeRunner *>(ctx);
+            NativeBuffer nb{};
+            nb.gpu_va = bo->gpu_va;
+            nb.size = bo->size;
+            nb.cpu = bo->cpu;
+            nb.kms_handle = bo->kms_handle;
+            nb.bo_opaque = bo->bo_opaque;
+            nb.va_opaque = bo->va_opaque;
+            nb.is_vram = (bo->domain == MemDomain::Vram);
+            nb.mapped_va = bo->gpu_va;
+            nb.mapped_size = bo->size;
+            self->free_internal_bo(nb);
+            *bo = {};
+        };
+        pool_ops.zero_bo = [](void *ctx, NativeBo *bo) -> bool {
+            if (!bo || bo->size == 0ull) return false;
+            if (bo->cpu) {
+                std::memset(bo->cpu, 0, static_cast<size_t>(bo->size));
+                cpu_store_fence();
+                return true;
+            }
+            if (bo->domain != MemDomain::Vram || bo->gpu_va == 0ull || (bo->size & 3ull) != 0ull)
+                return false;
+            auto *self = static_cast<NativeComputeRunner *>(ctx);
+            NativeSdmaFillSpec fill{};
+            fill.dst_va = bo->gpu_va;
+            fill.byte_count = bo->size;
+            fill.u32_value = 0u;
+            const NativeSubmitResult sr = self->run_sdma_const_fills({fill});
+            return sr.ok;
+        };
+        impl_->recycle_pool = std::make_unique<PureVramRecyclePool>(
+            pool_ops, kDefaultVramRecycleCap, kDefaultGttRecycleCap);
+    }
     return true;
 #endif
 }
@@ -448,6 +515,10 @@ void NativeComputeRunner::shutdown() {
         free_buffer(b);
     }
     deferred_buffers_.clear();
+    if (impl_ && impl_->recycle_pool) {
+        impl_->recycle_pool->flush_all();
+        impl_->recycle_pool.reset();
+    }
 
     free_internal_bo(stage_table_bo_);
     free_internal_bo(ib_bo_);
@@ -523,15 +594,18 @@ NativeComputeRunner::reserve_sparse_va(uint64_t size, std::string &out_error) {
 bool NativeComputeRunner::alloc_buffer(uint64_t size_bytes,
                                        bool prefer_vram,
                                        NativeBuffer &out_buf,
-                                       std::string &out_error) {
-    return alloc_buffer_aligned(size_bytes, prefer_vram, kPageBytes, out_buf, out_error);
+                                       std::string &out_error,
+                                       uint64_t owner_id) {
+    return alloc_buffer_aligned(size_bytes, prefer_vram, kPageBytes, out_buf, out_error, owner_id);
 }
 
 bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
                                                bool prefer_vram,
                                                uint64_t alignment,
                                                NativeBuffer &out_buf,
-                                               std::string &out_error) {
+                                               std::string &out_error,
+                                               uint64_t owner_id) {
+    out_buf = {};
     if (!initialized_) {
         out_error = "runner is not initialized";
         return false;
@@ -541,12 +615,36 @@ bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
         out_error = "buffer alignment must be a power of two";
         return false;
     }
-    const uint32_t heap = prefer_vram ? AMDGPU_GEM_DOMAIN_VRAM : AMDGPU_GEM_DOMAIN_GTT;
     const uint64_t vm_flags =
         AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC;
+    if (impl_ && impl_->recycle_pool && size_bytes > 0ull && size_bytes <= kMaxRecycleBlockBytes) {
+        NativeBo bo{};
+        const MemDomain primary = prefer_vram ? MemDomain::Vram : MemDomain::Gtt;
+        bool ok = impl_->recycle_pool->acquire(
+            size_bytes, eff_align, primary, vm_flags, true, owner_id, false, bo, nullptr, out_error);
+        if (!ok && prefer_vram) {
+            ok = impl_->recycle_pool->acquire(
+                size_bytes, eff_align, MemDomain::Gtt, vm_flags, true, owner_id, false, bo, nullptr, out_error);
+        }
+        if (!ok) return false;
+        out_buf.gpu_va = bo.gpu_va;
+        out_buf.mapped_va = bo.gpu_va;
+        out_buf.mapped_size = bo.size;
+        out_buf.size = bo.size;
+        out_buf.cpu = bo.cpu;
+        out_buf.kms_handle = bo.kms_handle;
+        out_buf.bo_opaque = bo.bo_opaque;
+        out_buf.va_opaque = bo.va_opaque;
+        out_buf.is_vram = (bo.domain == MemDomain::Vram);
+        out_buf.is_pool_eligible = true;
+        out_buf.owner_id = owner_id;
+        out_buf.vm_flags = vm_flags;
+        allocated_bytes_ += out_buf.size;
+        return true;
+    }
+    const uint32_t heap = prefer_vram ? AMDGPU_GEM_DOMAIN_VRAM : AMDGPU_GEM_DOMAIN_GTT;
     if (!alloc_internal_bo(size_bytes, heap, vm_flags, eff_align, true, out_buf, out_error)) {
         if (prefer_vram) {
-            /* Fall back cleanly to GTT if visible VRAM window is exhausted. */
             if (!alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
                                    eff_align, true, out_buf, out_error)) {
                 return false;
@@ -564,6 +662,7 @@ bool NativeComputeRunner::alloc_exec_buffer(uint64_t size_bytes,
                                             bool prefer_vram,
                                             NativeBuffer &out_buf,
                                             std::string &out_error) {
+    out_buf = {};
     if (!initialized_) {
         out_error = "runner is not initialized";
         return false;
@@ -574,25 +673,33 @@ bool NativeComputeRunner::alloc_exec_buffer(uint64_t size_bytes,
         AMDGPU_VM_PAGE_EXECUTABLE | AMDGPU_VM_MTYPE_UC;
     if (!alloc_internal_bo(size_bytes, heap, vm_flags, kPageBytes, true, out_buf, out_error)) {
         if (prefer_vram) {
-            return alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
-                                     kPageBytes, true, out_buf, out_error);
+            if (!alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
+                                   kPageBytes, true, out_buf, out_error)) {
+                return false;
+            }
+            out_buf.is_executable = true;
+            return true;
         }
         return false;
     }
+    out_buf.is_executable = true;
     return true;
 }
 
 bool NativeComputeRunner::alloc_private_buffer(uint64_t size_bytes,
                                                NativeBuffer &out_buf,
-                                               std::string &out_error) {
-    return alloc_private_buffer_aligned(size_bytes, kPageBytes, out_buf, out_error);
+                                               std::string &out_error,
+                                               uint64_t owner_id) {
+    return alloc_private_buffer_aligned(size_bytes, kPageBytes, out_buf, out_error, false, owner_id);
 }
 
 bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
                                                        uint64_t alignment,
                                                        NativeBuffer &out_buf,
                                                        std::string &out_error,
-                                                       bool allow_dcc) {
+                                                       bool allow_dcc,
+                                                       uint64_t owner_id) {
+    out_buf = {};
     if (!initialized_) {
         out_error = "runner is not initialized";
         return false;
@@ -614,6 +721,30 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
             return true;
         }
     }
+    if (impl_ && impl_->recycle_pool && size_bytes > 0ull && size_bytes <= kMaxRecycleBlockBytes) {
+        NativeBo bo{};
+        bool ok = impl_->recycle_pool->acquire(
+            size_bytes, eff_align, MemDomain::Vram, vm_flags, false, owner_id, false, bo, nullptr, out_error);
+        if (!ok) {
+            ok = impl_->recycle_pool->acquire(
+                size_bytes, eff_align, MemDomain::Gtt, vm_flags, false, owner_id, false, bo, nullptr, out_error);
+        }
+        if (!ok) return false;
+        out_buf.gpu_va = bo.gpu_va;
+        out_buf.mapped_va = bo.gpu_va;
+        out_buf.mapped_size = bo.size;
+        out_buf.size = bo.size;
+        out_buf.cpu = nullptr;
+        out_buf.kms_handle = bo.kms_handle;
+        out_buf.bo_opaque = bo.bo_opaque;
+        out_buf.va_opaque = bo.va_opaque;
+        out_buf.is_vram = (bo.domain == MemDomain::Vram);
+        out_buf.is_pool_eligible = true;
+        out_buf.owner_id = owner_id;
+        out_buf.vm_flags = vm_flags;
+        allocated_bytes_ += out_buf.size;
+        return true;
+    }
     /* Non-DCC or clean fallback: never set AMDGPU_GEM_CREATE_GFX12_DCC on non-DCC/GTT BOs. */
     if (!alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
                            eff_align, false, out_buf, out_error,
@@ -625,6 +756,19 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
     }
     allocated_bytes_ += out_buf.size;
     return true;
+}
+
+RecyclePoolStats NativeComputeRunner::recycle_pool_stats() const {
+    if (impl_ && impl_->recycle_pool) {
+        return impl_->recycle_pool->stats();
+    }
+    return RecyclePoolStats{};
+}
+
+void NativeComputeRunner::flush_recycle_pool() {
+    if (impl_ && impl_->recycle_pool) {
+        impl_->recycle_pool->flush_all();
+    }
 }
 
 bool NativeComputeRunner::import_host_buffer(void *user_ptr,
@@ -768,6 +912,7 @@ bool NativeComputeRunner::import_ioaccel_vram_buffer(uint32_t kms_handle,
     out_buf.bo_opaque = bo.abo;
     out_buf.va_opaque = va_handle;
     out_buf.is_vram = true;
+    out_buf.is_ioaccel_vram = true;
     out_buf.has_gfx12_dcc = has_dcc;
     allocated_bytes_ += out_buf.size;
     return true;
@@ -824,6 +969,26 @@ bool NativeComputeRunner::call_kext_struct(uint32_t selector,
 
 void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
     const uint64_t sz = buf.size;
+    if (impl_ && impl_->recycle_pool && native_buffer_is_recycle_eligible(buf)) {
+        NativeBo bo{};
+        bo.gpu_va = buf.gpu_va;
+        bo.size = buf.size;
+        bo.cpu = buf.cpu;
+        bo.kms_handle = buf.kms_handle;
+        bo.bo_opaque = buf.bo_opaque;
+        bo.va_opaque = buf.va_opaque;
+        bo.domain = buf.is_vram ? MemDomain::Vram : MemDomain::Gtt;
+        bo.vm_flags = buf.vm_flags;
+        bo.owner_id = buf.owner_id;
+        bo.cpu_mapped = (buf.cpu != nullptr);
+        bo.zeroed = false;
+        impl_->recycle_pool->recycle(bo);
+        buf = {};
+        if (sz > 0ull) {
+            allocated_bytes_ = (allocated_bytes_ >= sz) ? (allocated_bytes_ - sz) : 0ull;
+        }
+        return;
+    }
     free_internal_bo(buf);
     if (sz > 0ull && buf.size == 0ull) {
         allocated_bytes_ = (allocated_bytes_ >= sz) ? (allocated_bytes_ - sz) : 0ull;

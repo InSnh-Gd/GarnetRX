@@ -1366,6 +1366,86 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                                invL2:barrier];
 }
 
+- (void)synchronizeResource:(id)resource {
+    if (_ended) {
+        return;
+    }
+    const bool isBuf = (resource && [resource isKindOfClass:[GarnetNativeBuffer class]]);
+    const bool isTex = (resource && [resource isKindOfClass:[GarnetNativeTexture class]]);
+    bool sameDev = false;
+    gm::native::mtl::MtlStorageMode sm = gm::native::mtl::MtlStorageMode::Shared;
+    if (isBuf) {
+        GarnetNativeBuffer *b = static_cast<GarnetNativeBuffer *>(resource);
+        sameDev = (b.device == _device);
+        sm = static_cast<gm::native::mtl::MtlStorageMode>(static_cast<uint64_t>(b.storageMode));
+    } else if (isTex) {
+        GarnetNativeTexture *t = static_cast<GarnetNativeTexture *>(resource);
+        sameDev = (t.device == _device);
+        sm = t.gmValidatedDesc.storage_mode;
+    }
+    bool needsHostSync = false;
+    std::string err;
+    const auto st = gm::native::mtl::validate_blit_synchronize_resource(
+        isBuf || isTex, sameDev, sm, needsHostSync, err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+    if (needsHostSync) {
+        /* Explicit host-visibility barrier for Managed resources (hook for dual-copy VRAM->GTT). */
+        [_cmdBuf gmAppendExternalStep:^NSError *{
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_mfence();
+#else
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+            return nil;
+        }];
+    }
+}
+
+- (void)synchronizeTexture:(id)texture
+                     slice:(NSUInteger)slice
+                     level:(NSUInteger)level {
+    if (_ended) {
+        return;
+    }
+    const bool isTex = (texture && [texture isKindOfClass:[GarnetNativeTexture class]]);
+    bool sameDev = false;
+    gm::native::mtl::MtlStorageMode sm = gm::native::mtl::MtlStorageMode::Shared;
+    uint64_t effSlices = 0ull;
+    uint64_t mipLevels = 0ull;
+    if (isTex) {
+        GarnetNativeTexture *t = static_cast<GarnetNativeTexture *>(texture);
+        sameDev = (t.device == _device);
+        const auto &d = t.gmValidatedDesc;
+        sm = d.storage_mode;
+        effSlices = d.effective_slices;
+        mipLevels = d.mipmap_levels;
+    }
+    bool needsHostSync = false;
+    std::string err;
+    const auto st = gm::native::mtl::validate_blit_synchronize_texture(
+        isTex, sameDev, sm, static_cast<uint64_t>(slice), effSlices,
+        static_cast<uint64_t>(level), mipLevels, needsHostSync, err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+    if (needsHostSync) {
+        [_cmdBuf gmAppendExternalStep:^NSError *{
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_mfence();
+#else
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+            return nil;
+        }];
+    }
+}
+
 - (void)endEncoding {
     if (_ended) {
         return;

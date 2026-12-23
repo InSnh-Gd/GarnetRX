@@ -705,10 +705,14 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     }
     allocBytes = std::max<uint64_t>(allocBytes, 4096ull);
     const bool isPrivate = (_desc.storage_mode == gm::native::mtl::MtlStorageMode::Private);
-    /* Non-ioaccel_vram IOSurface linear mirror BOs strictly stay in GttOnly (never WC BAR0 VRAM)
+    const bool isSharedDefault =
+        (_desc.storage_mode == gm::native::mtl::MtlStorageMode::Shared &&
+         _desc.cpu_cache == gm::native::mtl::MtlCpuCacheMode::DefaultCache);
+    /* Non-ioaccel_vram IOSurface linear mirrors and Shared(DefaultCache) stay in GTT
      * on both Full-BAR and Small-BAR to prevent Issue #21 WC BAR0 CPU readback cliffs. */
     const bool preferVram =
-        !_hasIoSurface && (isPrivate || (core->barInfo.bar_class == gm::native::BarClass::FullBar));
+        !_hasIoSurface &&
+        (isPrivate || (!isSharedDefault && core->barInfo.bar_class == gm::native::BarClass::FullBar));
 
     {
         std::lock_guard<std::mutex> runLock(core->runnerMutex);

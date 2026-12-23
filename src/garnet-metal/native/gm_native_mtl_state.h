@@ -267,6 +267,23 @@ MtlStatus validate_did_modify_range(uint64_t buf_length,
                                     uint64_t length,
                                     std::string &out_error);
 
+/* Blit synchronizeResource: / synchronizeTexture:slice:level: validators. */
+MtlStatus validate_blit_synchronize_resource(bool resource_non_null,
+                                             bool same_device,
+                                             MtlStorageMode storage_mode,
+                                             bool &out_needs_host_sync,
+                                             std::string &out_error);
+
+MtlStatus validate_blit_synchronize_texture(bool texture_non_null,
+                                            bool same_device,
+                                            MtlStorageMode storage_mode,
+                                            uint64_t slice,
+                                            uint64_t effective_slices,
+                                            uint64_t level,
+                                            uint64_t mipmap_levels,
+                                            bool &out_needs_host_sync,
+                                            std::string &out_error);
+
 /* Validate dispatchThreadgroups:threadsPerThreadgroup:. */
 MtlStatus validate_dispatch_threadgroups(uint64_t groups_x,
                                          uint64_t groups_y,

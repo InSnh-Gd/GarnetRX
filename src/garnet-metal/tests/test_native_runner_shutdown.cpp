@@ -93,6 +93,8 @@ struct FaultState {
     uint64_t fake_tl_return_seq = 0x7777ull;
     size_t fake_tl_last_wait_count = 0u;
     int fake_tl_submit_calls = 0;
+    bool fake_sdma_submit_ok = false;
+    int sdma_const_fill_submits = 0;
 
     void reset_scenario() {
         supports_prt = false;
@@ -187,7 +189,7 @@ void check_inflight_scratch_freed(const char *what, uint64_t base, uint64_t size
     }
 }
 
-bool fake_mem_alloc(void *, uint64_t size, uint64_t align, gm::native::MemDomain, uint64_t vm_flags,
+[[maybe_unused]] bool fake_mem_alloc(void *, uint64_t size, uint64_t align, gm::native::MemDomain, uint64_t vm_flags,
                     bool cpu_map, gm::native::NativeBo *out_bo, std::string *out_error) {
     const int idx = g_fault.bo_alloc_seq++;
     if (g_fault.fail_bo_alloc_at == idx) {
@@ -226,7 +228,7 @@ bool fake_mem_alloc(void *, uint64_t size, uint64_t align, gm::native::MemDomain
     return true;
 }
 
-void fake_mem_free(void *, gm::native::NativeBo *bo) {
+[[maybe_unused]] void fake_mem_free(void *, gm::native::NativeBo *bo) {
     auto *fb = static_cast<FakeBo *>(bo->bo_opaque);
     if (!fb) {
         *bo = {};
@@ -766,13 +768,24 @@ uint32_t ac_get_compute_resource_limits(const struct radeon_info *, uint32_t, ui
 }
 
 int ac_drm_cs_submit_raw2(struct ac_drm_device *, uint32_t, uint32_t, int,
-                          struct drm_amdgpu_cs_chunk *, uint64_t *) {
-    return -38;
+                          struct drm_amdgpu_cs_chunk *, uint64_t *seqno) {
+    if (!g_fault.fake_sdma_submit_ok) {
+        return -38;
+    }
+    ++g_fault.sdma_const_fill_submits;
+    const uint64_t s = ++g_fault.next_submit_seq;
+    g_fault.last_submitted_seq = s;
+    if (seqno) *seqno = s;
+    return 0;
 }
 
 int ac_drm_cs_query_fence_status(struct ac_drm_device *, uint32_t, uint32_t, uint32_t,
-                                 uint32_t, uint64_t, uint64_t, uint64_t, uint32_t *) {
-    return -38;
+                                 uint32_t, uint64_t, uint64_t, uint64_t, uint32_t *expired) {
+    if (!g_fault.fake_sdma_submit_ok) {
+        return -38;
+    }
+    if (expired) *expired = 1u;
+    return 0;
 }
 
 void nir_lower_vars_to_scratch(struct nir_shader *, int, int (*)(void *), int (*)(void *)) {}
@@ -833,71 +846,6 @@ bool parse_mtlb(const uint8_t *, size_t, bool, MtlbArchive &, std::string &e) {
 } // namespace gm::air
 
 namespace gm::native {
-
-BarClassification classify_bar_from_radeon_info(const struct radeon_info *) {
-    BarClassification b{};
-    b.bar_class = BarClass::FullBar;
-    return b;
-}
-
-PlacementDecision choose_memory_placement(BarClass, StorageMode, CpuCacheMode, bool) {
-    PlacementDecision p{};
-    p.valid = true;
-    p.domain = MemDomain::Gtt;
-    p.vm_flags = kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeUc;
-    p.cpu_mapped = true;
-    return p;
-}
-
-NativeMemBackendOps make_darwin_mem_backend(void *) {
-    NativeMemBackendOps ops{};
-    ops.alloc_bo = fake_mem_alloc;
-    ops.free_bo = fake_mem_free;
-    return ops;
-}
-
-PureVramRecyclePool::PureVramRecyclePool(NativeMemBackendOps ops,
-                                         uint64_t vram_cap_bytes,
-                                         uint64_t gtt_cap_bytes)
-    : ops_(ops), vram_cap_bytes_(vram_cap_bytes), gtt_cap_bytes_(gtt_cap_bytes) {}
-
-PureVramRecyclePool::~PureVramRecyclePool() {
-    flush_all();
-}
-
-bool PureVramRecyclePool::acquire(uint64_t size, uint64_t align, MemDomain dom,
-                                  uint64_t vm_flags, bool cpu_map, uint64_t,
-                                  bool, NativeBo &out_bo, bool *out_reused,
-                                  std::string &out_error) {
-    if (out_reused) *out_reused = false;
-    return ops_.alloc_bo(ops_.ctx, size, align, dom, vm_flags, cpu_map, &out_bo, &out_error);
-}
-
-void PureVramRecyclePool::recycle(NativeBo &bo) {
-    if (bo.bo_opaque)
-        ops_.free_bo(ops_.ctx, &bo);
-    bo = {};
-}
-
-void PureVramRecyclePool::flush_all() {}
-
-NativeCodeHeap::~NativeCodeHeap() { shutdown(); }
-
-bool NativeCodeHeap::init(NativeMemBackendOps ops, uint64_t size, std::string &out_error) {
-    ops_ = ops;
-    return ops_.alloc_bo(ops_.ctx, size, 4096ull, MemDomain::Vram,
-                         kVmFlagReadable | kVmFlagExecutable, true, &bo_, &out_error);
-}
-
-void NativeCodeHeap::shutdown() {
-    if (bo_.bo_opaque && ops_.free_bo)
-        ops_.free_bo(ops_.ctx, &bo_);
-    bo_ = {};
-}
-
-bool NativeCodeHeap::upload_isa(const uint32_t *, size_t, uint64_t &, std::string &e) {
-    e = "stub"; return false;
-}
 
 struct NativeSurfaceContext::Impl {
     bool initialized = false;
@@ -1825,6 +1773,104 @@ int main() {
         ev_s.destroy();
         g.shutdown();
         check(g_fault.all_balanced(), "DeferredTL: balanced after shutdown");
+    }
+
+    /* 24. NativeComputeRunner + PureVramRecyclePool integration + Shared(DefaultCache) placement. */
+    {
+        using namespace gm::native;
+        g_fault = {};
+        /* 24a. Placement matrix (Issue #21). */
+        const auto sd_full = choose_memory_placement(
+            BarClass::FullBar, StorageMode::Shared, CpuCacheMode::DefaultCache, false);
+        const auto sd_small = choose_memory_placement(
+            BarClass::SmallBar, StorageMode::Shared, CpuCacheMode::DefaultCache, false);
+        const auto swc_full = choose_memory_placement(
+            BarClass::FullBar, StorageMode::Shared, CpuCacheMode::WriteCombined, false);
+        const auto swc_small = choose_memory_placement(
+            BarClass::SmallBar, StorageMode::Shared, CpuCacheMode::WriteCombined, false);
+        const auto mg_full = choose_memory_placement(
+            BarClass::FullBar, StorageMode::Managed, CpuCacheMode::DefaultCache, false);
+        const auto mg_small = choose_memory_placement(
+            BarClass::SmallBar, StorageMode::Managed, CpuCacheMode::DefaultCache, false);
+        const auto pr_small = choose_memory_placement(
+            BarClass::SmallBar, StorageMode::Private, CpuCacheMode::DefaultCache, false);
+        check(sd_full.valid && sd_full.domain == MemDomain::Gtt &&
+                  sd_small.valid && sd_small.domain == MemDomain::Gtt,
+              "Placement: Shared(DefaultCache) lands in HOST_CACHED GTT on Full-BAR & Small-BAR");
+        check(swc_full.valid && swc_full.domain == MemDomain::Vram &&
+                  swc_small.valid && swc_small.domain == MemDomain::Gtt,
+              "Placement: Shared(WriteCombined) lands in Full-BAR VRAM / Small-BAR GTT");
+        check(mg_full.valid && mg_full.domain == MemDomain::Vram &&
+                  mg_small.valid && mg_small.domain == MemDomain::Gtt,
+              "Placement: Managed lands in Full-BAR VRAM / Small-BAR GTT");
+        check(pr_small.valid && pr_small.domain == MemDomain::Vram && !pr_small.cpu_mapped,
+              "Placement: Private always lands in unmapped VRAM");
+
+        /* 24b. Runner recycle pool: same-owner hit, cross-owner SDMA zero, exclusions, OOM flush, shutdown 0 leak. */
+        NativeComputeRunner r;
+        std::string err;
+        check(r.init(err), "RecyclePool: runner init");
+        NativeBuffer b1{};
+        check(r.alloc_buffer(65536ull, false, b1, err, 42ull), "RecyclePool: alloc GTT buf owner 42");
+        const int allocs_after_b1 = g_fault.bo_alloc_seq;
+        r.free_buffer(b1);
+        NativeBuffer b2{};
+        check(r.alloc_buffer(65536ull, false, b2, err, 42ull), "RecyclePool: re-alloc GTT buf owner 42");
+        check(g_fault.bo_alloc_seq == allocs_after_b1 && r.recycle_pool_stats().same_owner_hits >= 1u,
+              "RecyclePool: same-owner reuse skips ac_drm_bo_alloc");
+        r.free_buffer(b2);
+
+        /* Cross-owner Private VRAM reuse triggers SDMA_OP_CONST_FILL(0) (and fails closed if SDMA fails). */
+        g_fault.fake_sdma_submit_ok = true;
+        g_fault.gpu_completed_seq = UINT64_MAX;
+        NativeBuffer p1{};
+        check(r.alloc_private_buffer(65536ull, p1, err, 100ull), "RecyclePool: alloc Private VRAM owner 100");
+        const int allocs_after_p1 = g_fault.bo_alloc_seq;
+        r.free_buffer(p1);
+        NativeBuffer p2{};
+        check(r.alloc_private_buffer(65536ull, p2, err, 200ull), "RecyclePool: cross-owner Private VRAM owner 200");
+        check(g_fault.bo_alloc_seq == allocs_after_p1 &&
+                  g_fault.sdma_const_fill_submits == 1 &&
+                  r.recycle_pool_stats().cross_client_zeroes >= 1u,
+              "RecyclePool: cross-owner Private VRAM reuse runs SDMA_OP_CONST_FILL(0)");
+        r.free_buffer(p2);
+        /* Fail-closed: if SDMA zeroing fails, pool destroys BO instead of leaking stale VRAM. */
+        g_fault.fake_sdma_submit_ok = false;
+        NativeBuffer p3{};
+        check(r.alloc_private_buffer(65536ull, p3, err, 300ull) &&
+                  r.recycle_pool_stats().zero_fail_evicts >= 1u,
+              "RecyclePool: SDMA zero failure evicts/destroys BO fail-closed");
+        r.free_buffer(p3);
+
+        /* Exclusion guards: DCC / host_import / ioaccel_vram / executable bypass pool. */
+        NativeBuffer ex{};
+        ex.is_pool_eligible = true;
+        ex.gpu_va = 0x100000ull;
+        ex.size = 65536ull;
+        check(native_buffer_is_recycle_eligible(ex), "RecyclePool: clean 64K buf eligible");
+        ex.has_gfx12_dcc = true;
+        check(!native_buffer_is_recycle_eligible(ex), "RecyclePool: DCC buf excluded");
+        ex.has_gfx12_dcc = false;
+        ex.is_host_import = true;
+        check(!native_buffer_is_recycle_eligible(ex), "RecyclePool: host_import buf excluded");
+        ex.is_host_import = false;
+        ex.is_ioaccel_vram = true;
+        check(!native_buffer_is_recycle_eligible(ex), "RecyclePool: ioaccel_vram buf excluded");
+        ex.is_ioaccel_vram = false;
+        ex.is_executable = true;
+        check(!native_buffer_is_recycle_eligible(ex), "RecyclePool: executable buf excluded");
+
+        /* 128 MiB GTT cap + OOM flush retry. */
+        check(kDefaultGttRecycleCap == 128ull * 1024ull * 1024ull,
+              "RecyclePool: 128 MiB per-process GTT recycle cap");
+        g_fault.fail_bo_alloc_at = g_fault.bo_alloc_seq + 1;
+        NativeBuffer oom_buf{};
+        check(r.alloc_buffer(131072ull, false, oom_buf, err, 300ull),
+              "RecyclePool: OOM flushes cached blocks and retries once successfully");
+        r.free_buffer(oom_buf);
+
+        r.shutdown();
+        check(g_fault.all_balanced(), "RecyclePool: shutdown drains pool with 0 BO/VA/map leaks");
     }
 
     std::printf("\n=== Native Runner Shutdown Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);

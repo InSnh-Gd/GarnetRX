@@ -138,14 +138,29 @@ void test_buffer_alloc_validation() {
     std::string err;
     constexpr uint64_t kMaxBytes = 16ull * 1024ull * 1024ull * 1024ull;
 
-    /* Shared on Small-BAR -> GTT; Shared on Full-BAR -> VRAM. */
+    /* Issue #21: Shared(DefaultCache) -> GTT on both Small-BAR and Full-BAR;
+     * Shared(WriteCombined) and Managed -> VRAM on Full-BAR, GTT on Small-BAR. */
     assert(validate_buffer_alloc(4096, 0x0ull, kMaxBytes, false, dec, err) == MtlStatus::Ok);
     assert(dec.storage_mode == MtlStorageMode::Shared);
+    assert(dec.cache_mode == MtlCpuCacheMode::DefaultCache);
     assert(!dec.is_private);
     assert(!dec.prefer_vram);
 
     assert(validate_buffer_alloc(4096, 0x0ull, kMaxBytes, true, dec, err) == MtlStatus::Ok);
+    assert(!dec.prefer_vram);
+
+    assert(validate_buffer_alloc(4096, 0x1ull, kMaxBytes, true, dec, err) == MtlStatus::Ok);
+    assert(dec.storage_mode == MtlStorageMode::Shared);
+    assert(dec.cache_mode == MtlCpuCacheMode::WriteCombined);
     assert(dec.prefer_vram);
+    assert(validate_buffer_alloc(4096, 0x1ull, kMaxBytes, false, dec, err) == MtlStatus::Ok);
+    assert(!dec.prefer_vram);
+
+    assert(validate_buffer_alloc(4096, 0x10ull, kMaxBytes, true, dec, err) == MtlStatus::Ok);
+    assert(dec.storage_mode == MtlStorageMode::Managed);
+    assert(dec.prefer_vram);
+    assert(validate_buffer_alloc(4096, 0x10ull, kMaxBytes, false, dec, err) == MtlStatus::Ok);
+    assert(!dec.prefer_vram);
 
     /* Private -> VRAM regardless of BAR size. */
     assert(validate_buffer_alloc(4096, 0x20ull, kMaxBytes, false, dec, err) == MtlStatus::Ok);
@@ -200,6 +215,32 @@ void test_buffer_binding_and_set_bytes() {
     assert(validate_did_modify_range(4096, MtlStorageMode::Shared, 0, 4096, err) == MtlStatus::Ok);
     assert(validate_did_modify_range(4096, MtlStorageMode::Private, 0, 64, err) == MtlStatus::InvalidArgument);
     assert(validate_did_modify_range(4096, MtlStorageMode::Managed, 4000, 200, err) == MtlStatus::OutOfBounds);
+
+    /* Blit synchronizeResource: / synchronizeTexture:slice:level: truth table. */
+    bool needs_sync = false;
+    assert(validate_blit_synchronize_resource(false, true, MtlStorageMode::Managed, needs_sync, err) ==
+           MtlStatus::InvalidArgument);
+    assert(validate_blit_synchronize_resource(true, false, MtlStorageMode::Managed, needs_sync, err) ==
+           MtlStatus::InvalidArgument);
+    assert(validate_blit_synchronize_resource(true, true, MtlStorageMode::Managed, needs_sync, err) ==
+           MtlStatus::Ok && needs_sync);
+    assert(validate_blit_synchronize_resource(true, true, MtlStorageMode::Shared, needs_sync, err) ==
+           MtlStatus::Ok && !needs_sync);
+    assert(validate_blit_synchronize_resource(true, true, MtlStorageMode::Private, needs_sync, err) ==
+           MtlStatus::Ok && !needs_sync);
+
+    assert(validate_blit_synchronize_texture(false, true, MtlStorageMode::Managed, 0, 2, 0, 4, needs_sync, err) ==
+           MtlStatus::InvalidArgument);
+    assert(validate_blit_synchronize_texture(true, false, MtlStorageMode::Managed, 0, 2, 0, 4, needs_sync, err) ==
+           MtlStatus::InvalidArgument);
+    assert(validate_blit_synchronize_texture(true, true, MtlStorageMode::Managed, 2, 2, 0, 4, needs_sync, err) ==
+           MtlStatus::OutOfBounds);
+    assert(validate_blit_synchronize_texture(true, true, MtlStorageMode::Managed, 0, 2, 4, 4, needs_sync, err) ==
+           MtlStatus::OutOfBounds);
+    assert(validate_blit_synchronize_texture(true, true, MtlStorageMode::Managed, 1, 2, 3, 4, needs_sync, err) ==
+           MtlStatus::Ok && needs_sync);
+    assert(validate_blit_synchronize_texture(true, true, MtlStorageMode::Shared, 0, 1, 0, 1, needs_sync, err) ==
+           MtlStatus::Ok && !needs_sync);
 }
 
 void test_dispatch_validation() {

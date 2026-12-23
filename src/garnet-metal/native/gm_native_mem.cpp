@@ -92,10 +92,23 @@ PlacementDecision choose_memory_placement(BarClass bar_class,
         return d;
 
     case StorageMode::Shared:
+        d.valid = true;
+        /* Issue #21: Shared + DefaultCache always lands in HOST_CACHED GTT on both
+         * Full-BAR and Small-BAR to eliminate WC BAR0 CPU readback cliffs; only
+         * explicit Shared + WriteCombined uses Full-BAR WC VRAM. */
+        d.domain = (cpu_cache_mode == CpuCacheMode::WriteCombined &&
+                    bar_class == BarClass::FullBar)
+                       ? MemDomain::Vram
+                       : MemDomain::Gtt;
+        d.cpu_mapped = true;
+        d.executable = false;
+        d.vm_flags = kVmFlagReadable | kVmFlagWriteable | mtype;
+        return d;
+
     case StorageMode::Managed:
         d.valid = true;
-        /* Full-BAR places Shared/Managed directly in CPU-visible VRAM; Small-BAR routes
-         * them to GTT to avoid exhausting the 256 MiB BAR0 aperture. */
+        /* Full-BAR places Managed in WC BAR0 VRAM (paired with didModifyRange sfence);
+         * Small-BAR routes Managed to GTT. */
         d.domain = (bar_class == BarClass::FullBar) ? MemDomain::Vram : MemDomain::Gtt;
         d.cpu_mapped = true;
         d.executable = false;
@@ -409,7 +422,7 @@ bool PureVramRecyclePool::acquire(uint64_t size_bytes,
             break;
 
         const bool cross_client = !same_owner || (candidate.owner_id != owner_id) || (owner_id == 0ull);
-        const bool must_zero = require_zeroed || (domain == MemDomain::Vram && cross_client);
+        const bool must_zero = require_zeroed || cross_client;
 
         if (must_zero && !candidate.zeroed) {
             bool zero_ok = false;
@@ -449,10 +462,22 @@ bool PureVramRecyclePool::acquire(uint64_t size_bytes,
         return true;
     }
 
-    /* Fresh allocation from backend. */
+    /* Fresh allocation from backend (on OOM/failure, flush non-empty recycle pool once and retry). */
     if (!ops_.alloc_bo(ops_.ctx, alloc_size, eff_align, domain, vm_flags, cpu_map,
                        &out_bo, &out_error)) {
-        return false;
+        bool had_cached = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            had_cached = (vram_cached_bytes_ > 0ull || gtt_cached_bytes_ > 0ull);
+        }
+        if (!had_cached) {
+            return false;
+        }
+        flush_all();
+        if (!ops_.alloc_bo(ops_.ctx, alloc_size, eff_align, domain, vm_flags, cpu_map,
+                           &out_bo, &out_error)) {
+            return false;
+        }
     }
     if (out_bo.gpu_va == 0ull || !is_canonical_gpu_va(out_bo.gpu_va) ||
         (out_bo.gpu_va & (eff_align - 1ull)) != 0ull) {
