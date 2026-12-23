@@ -13,6 +13,7 @@
 #ifdef KERNEL
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/thread_call.h>
 #include "../GarnetDriver.hpp"
 #include "../amd/amdgpu_log.h"
 #include "../amd/amdgpu_psp.h"
@@ -33,6 +34,9 @@ constexpr uint32_t kAuthLcPollSleepMs      = 2u;
 constexpr uint32_t kAuthMaxSingleSleepMs   = 25u;
 constexpr uint64_t kHostSynthDtmShmemMc    = 0x10000000ull;
 constexpr uint64_t kHostSynthHdcpShmemMc   = 0x10010000ull;
+#ifdef KERNEL
+constexpr uint32_t kAuthDrainMaxIters      = 2000u;
+#endif
 
 // Compute bounded wait interval (ms) when rdna4hdcp::step() is waiting on a sink
 // computation or spec settle delay. Keeps sleep intervals short (<= 25 ms) so
@@ -662,18 +666,29 @@ bool DisplayHdcpController::cbDtmUpdateTopology(void *ctx, const rdna4hdcp::Disp
     DisplayHdcpController *self = c->self;
     if (!self->fDtmTaLoaded) return false;
 
-    const HeadSlot &slot = self->fHeads[c->head];
-    hdcp_hw::fill_dtm_topology_v3(self->fDtmScratch, binding, enable,
+    HeadSlot &slot = self->fHeads[c->head];
+    if (enable && slot.dtmRegistered) {
+        return true;
+    }
+    hdcp_hw::HdcpHeadBinding hb(binding, slot.phyId, slot.dioOutputId,
+                                slot.dioOutputType, slot.linkHdcpCap,
+                                slot.isHpo, slot.isFrl);
+    hdcp_hw::fill_dtm_topology_v3(self->fDtmScratch, hb, enable,
                                   slot.isHpo, slot.isFrl, slot.session.policy.allow_hdcp23);
     if (self->invokeDtmCmdLocked(amdgpu::psp_ta::TaDtmCmd::TopologyUpdateV3) &&
         hdcp_hw::validate_dtm_response(self->fDtmScratch)) {
+        slot.dtmRegistered = enable;
         return true;
     }
 
     // Clean fallback to V2 when firmware declines V3 command ID.
-    hdcp_hw::fill_dtm_topology_v2(self->fDtmScratch, binding, enable, slot.session.policy.allow_hdcp23);
-    return self->invokeDtmCmdLocked(amdgpu::psp_ta::TaDtmCmd::TopologyUpdateV2) &&
-           hdcp_hw::validate_dtm_response(self->fDtmScratch);
+    hdcp_hw::fill_dtm_topology_v2(self->fDtmScratch, hb, enable, slot.session.policy.allow_hdcp23);
+    if (self->invokeDtmCmdLocked(amdgpu::psp_ta::TaDtmCmd::TopologyUpdateV2) &&
+        hdcp_hw::validate_dtm_response(self->fDtmScratch)) {
+        slot.dtmRegistered = enable;
+        return true;
+    }
+    return false;
 }
 
 bool DisplayHdcpController::cbHdcp2CreateSession(void *ctx, uint32_t displayId, uint32_t *outHandle) {
@@ -1078,6 +1093,18 @@ void DisplayHdcpController::scrubHeadSessionLocked(HeadSlot &slot) {
     hdcp_hw::secure_zero(slot.session.hdmi_msg_buf, sizeof(slot.session.hdmi_msg_buf));
 }
 
+void DisplayHdcpController::applyHeadBindingLocked(HeadSlot &slot,
+                                                   const hdcp_hw::HdcpHeadBinding &binding) {
+    slot.binding        = binding;
+    slot.phyId          = binding.phy_id;
+    slot.dioOutputId    = binding.dio_output_id;
+    slot.dioOutputType  = binding.dio_output_type ? binding.dio_output_type
+                                                   : hdcp_hw::TaDtmDioOutputType::Direct;
+    slot.linkHdcpCap    = binding.link_hdcp_cap ? 1u : 0u;
+    slot.isHpo          = binding.is_hpo;
+    slot.isFrl          = binding.is_frl;
+}
+
 void DisplayHdcpController::teardownHeadLocked(uint32_t head,
                                                rdna4hdcp::FailureReason reason,
                                                bool clearCaps) {
@@ -1104,7 +1131,133 @@ void DisplayHdcpController::teardownHeadLocked(uint32_t head,
         }
     }
     scrubHeadSessionLocked(slot);
+    slot.dtmRegistered = false;
     zeroAllShmemLocked();
+}
+
+// ---- Per-head asynchronous authentication worker ----
+
+bool DisplayHdcpController::authWorkerGateOpen() const {
+    return __atomic_load_n(&fAuthStopping, __ATOMIC_ACQUIRE) == 0u;
+}
+
+void DisplayHdcpController::scheduleAuthWorkerLocked(uint32_t head) {
+    if (head >= hdcp_hw::kMaxHeads) return;
+    const HeadSlot &slot = fHeads[head];
+    if (!fBootPolicyEnabled || !slot.bound || !slot.connected || slot.dpmsBlanked ||
+        slot.modesetActive || fSuspended || fShuttingDown || !slot.authDesired ||
+        !authWorkerGateOpen()) {
+        return;
+    }
+    __atomic_store_n(&fAuthPending[head], 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+    if (!fAuthCall[head]) {
+        fAuthCall[head] = thread_call_allocate(&DisplayHdcpController::authWorkerTrampoline, this);
+    }
+    if (fAuthCall[head]) {
+        uint32_t expected = 0u;
+        if (__atomic_compare_exchange_n(&fAuthWorkerActive[head], &expected, 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            thread_call_enter1(fAuthCall[head],
+                               reinterpret_cast<thread_call_param_t>(static_cast<uintptr_t>(head)));
+        }
+    }
+#endif
+}
+
+void DisplayHdcpController::stopAuthWorkersOutsideLock(bool freeCalls, bool drain) {
+    __atomic_store_n(&fAuthStopping, 1u, __ATOMIC_RELEASE);
+    for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+        __atomic_store_n(&fAuthPending[h], 0u, __ATOMIC_RELEASE);
+    }
+#ifdef KERNEL
+    for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+        if (fAuthCall[h]) {
+            if (thread_call_cancel(fAuthCall[h])) {
+                __atomic_store_n(&fAuthWorkerActive[h], 0u, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    if (drain) {
+        for (uint32_t iter = 0u; iter < kAuthDrainMaxIters; ++iter) {
+            bool busy = false;
+            for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+                if (__atomic_load_n(&fAuthWorkerActive[h], __ATOMIC_ACQUIRE) != 0u ||
+                    __atomic_load_n(&fAuthInFlight[h], __ATOMIC_ACQUIRE) != 0u) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) break;
+            IOSleep(1);
+        }
+    }
+    if (freeCalls) {
+        for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+            if (fAuthCall[h] &&
+                __atomic_load_n(&fAuthWorkerActive[h], __ATOMIC_ACQUIRE) == 0u &&
+                __atomic_load_n(&fAuthInFlight[h], __ATOMIC_ACQUIRE) == 0u) {
+                thread_call_free(fAuthCall[h]);
+                fAuthCall[h] = nullptr;
+            }
+        }
+    }
+#else
+    (void)freeCalls;
+    (void)drain;
+    for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+        __atomic_store_n(&fAuthWorkerActive[h], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&fAuthInFlight[h], 0u, __ATOMIC_RELEASE);
+    }
+#endif
+}
+
+#ifdef KERNEL
+void DisplayHdcpController::authWorkerTrampoline(thread_call_param_t p0, thread_call_param_t p1) {
+    auto *self = static_cast<DisplayHdcpController *>(p0);
+    const uint32_t head = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1));
+    if (!self || head >= hdcp_hw::kMaxHeads) return;
+    for (;;) {
+        if (!self->authWorkerGateOpen()) break;
+        if (__atomic_exchange_n(&self->fAuthPending[head], 0u, __ATOMIC_ACQ_REL) == 0u) break;
+        __atomic_store_n(&self->fAuthInFlight[head], 1u, __ATOMIC_RELEASE);
+        self->lock();
+        if (self->fHeads[head].authDesired && self->authWorkerGateOpen()) {
+            (void)self->runAuthLoopLocked(head, kDefaultAuthMaxSteps, /*fromWorker=*/true);
+        }
+        self->unlock();
+        __atomic_store_n(&self->fAuthInFlight[head], 0u, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&self->fAuthWorkerActive[head], 0u, __ATOMIC_RELEASE);
+    // Re-check pending bit after clearing active flag to prevent lost wakeups.
+    if (self->authWorkerGateOpen() &&
+        __atomic_load_n(&self->fAuthPending[head], __ATOMIC_ACQUIRE) != 0u) {
+        self->lock();
+        self->scheduleAuthWorkerLocked(head);
+        self->unlock();
+    }
+}
+#endif
+
+bool DisplayHdcpController::runPendingAuthWork(uint32_t head) {
+    if (head >= hdcp_hw::kMaxHeads || !authWorkerGateOpen()) return false;
+    if (__atomic_exchange_n(&fAuthPending[head], 0u, __ATOMIC_ACQ_REL) == 0u) return false;
+    __atomic_store_n(&fAuthInFlight[head], 1u, __ATOMIC_RELEASE);
+    lock();
+    const bool ok = (fHeads[head].authDesired && authWorkerGateOpen())
+                        ? runAuthLoopLocked(head, kDefaultAuthMaxSteps, /*fromWorker=*/true)
+                        : false;
+    unlock();
+    __atomic_store_n(&fAuthInFlight[head], 0u, __ATOMIC_RELEASE);
+    return ok;
+}
+
+uint32_t DisplayHdcpController::runAllPendingAuthWork() {
+    uint32_t done = 0u;
+    for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+        if (runPendingAuthWork(h)) ++done;
+    }
+    return done;
 }
 
 // ---- Public Driver / Lifecycle / Attribute API ----
@@ -1114,12 +1267,21 @@ void DisplayHdcpController::attachDriver(GarnetDriver *drv) {
     fDriver       = drv;
     fSuspended    = false;
     fShuttingDown = false;
+    __atomic_store_n(&fAuthStopping, 0u, __ATOMIC_RELEASE);
     unlock();
 }
 
 void DisplayHdcpController::detachDriver() {
     lock();
     fShuttingDown = true;
+    for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+        fHeads[h].generation += 1u;
+        fHeads[h].authDesired = false;
+    }
+    unlock();
+    stopAuthWorkersOutsideLock(/*freeCalls=*/true, /*drain=*/true);
+
+    lock();
     for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
         teardownHeadLocked(h, rdna4hdcp::FailureReason::S3Suspend, /*clearCaps=*/true);
         fHeads[h].bound       = false;
@@ -1133,6 +1295,7 @@ void DisplayHdcpController::detachDriver() {
 }
 
 void DisplayHdcpController::setHwOps(const HdcpHwOps &ops) {
+    stopAuthWorkersOutsideLock(/*freeCalls=*/false, /*drain=*/true);
     lock();
     for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
         teardownHeadLocked(h, rdna4hdcp::FailureReason::ModesetReset, /*clearCaps=*/true);
@@ -1146,6 +1309,7 @@ void DisplayHdcpController::setHwOps(const HdcpHwOps &ops) {
     fSuspended         = false;
     fShuttingDown      = false;
     fBootPolicyEnabled = true;
+    __atomic_store_n(&fAuthStopping, 0u, __ATOMIC_RELEASE);
     unlock();
 }
 
@@ -1191,13 +1355,12 @@ void DisplayHdcpController::setHeadTimeouts(uint32_t head, const rdna4hdcp::Hdcp
 }
 
 void DisplayHdcpController::bindHead(uint32_t head,
-                                     const rdna4hdcp::DisplayBinding &binding,
-                                     bool connected,
-                                     bool isHpo,
-                                     bool isFrl) {
+                                     const hdcp_hw::HdcpHeadBinding &headBinding,
+                                     bool connected) {
     if (head >= hdcp_hw::kMaxHeads) return;
     lock();
     HeadSlot &slot = fHeads[head];
+    const rdna4hdcp::DisplayBinding &binding = headBinding;
     const bool bindingChanged = !slot.bound ||
         slot.binding.otg != binding.otg ||
         slot.binding.dig != binding.dig ||
@@ -1206,8 +1369,8 @@ void DisplayHdcpController::bindHead(uint32_t head,
         slot.binding.aux_or_ddc != binding.aux_or_ddc ||
         slot.binding.display_id != binding.display_id ||
         slot.binding.transport != binding.transport ||
-        slot.isHpo != isHpo ||
-        slot.isFrl != isFrl;
+        slot.isHpo != headBinding.is_hpo ||
+        slot.isFrl != headBinding.is_frl;
 
     if (bindingChanged || !connected) {
         teardownHeadLocked(head,
@@ -1216,12 +1379,10 @@ void DisplayHdcpController::bindHead(uint32_t head,
                            /*clearCaps=*/true);
     }
 
+    applyHeadBindingLocked(slot, headBinding);
     slot.bound         = rdna4hdcp::binding_valid(binding);
     slot.connected     = slot.bound && connected;
-    slot.isHpo         = isHpo;
-    slot.isFrl         = isFrl;
     slot.modesetActive = false;
-    slot.binding       = binding;
 
     rdna4hdcp::HdcpPolicy policy {};
     hdcp_hw::apply_hdcp_limit_mask(slot.limitMask, fBootPolicyEnabled, policy);
@@ -1235,7 +1396,28 @@ void DisplayHdcpController::bindHead(uint32_t head,
     } else {
         slot.session.policy = policy;
     }
+    if (slot.connected && fBootPolicyEnabled && !fSuspended && !fShuttingDown &&
+        pspTaReadyLocked()) {
+        if (registerDtmTopologyLocked(head, true)) {
+            slot.session.dtm_active = true;
+        }
+    }
+    if (bindingChanged && slot.connected && slot.authDesired && !slot.dpmsBlanked) {
+        scheduleAuthWorkerLocked(head);
+    }
     unlock();
+}
+
+void DisplayHdcpController::bindHead(uint32_t head,
+                                     const rdna4hdcp::DisplayBinding &binding,
+                                     bool connected,
+                                     bool isHpo,
+                                     bool isFrl) {
+    // Preserve explicit DTM topology identifiers across routing-only re-binds.
+    hdcp_hw::HdcpHeadBinding headBinding(binding);
+    headBinding.is_hpo = isHpo;
+    headBinding.is_frl = isFrl;
+    bindHead(head, headBinding, connected);
 }
 
 void DisplayHdcpController::unbindHead(uint32_t head) {
@@ -1248,7 +1430,37 @@ void DisplayHdcpController::unbindHead(uint32_t head) {
     unlock();
 }
 
-bool DisplayHdcpController::runAuthLoopLocked(uint32_t head, uint32_t maxSteps) {
+// Register this head's current topology with the PSP DTM TA under fLock.
+bool DisplayHdcpController::registerDtmTopologyLocked(uint32_t head, bool enable) {
+    if (head >= hdcp_hw::kMaxHeads) return false;
+    HeadSlot &slot = fHeads[head];
+    if (!slot.bound || !enable) return enable ? false : true;
+    if (!slot.dtmRegistered && enable) {
+        hdcp_hw::HdcpHeadBinding hb(slot.binding, slot.phyId, slot.dioOutputId,
+                                    slot.dioOutputType, slot.linkHdcpCap,
+                                    slot.isHpo, slot.isFrl);
+        hdcp_hw::fill_dtm_topology_v3(fDtmScratch, hb, enable,
+                                      slot.isHpo, slot.isFrl,
+                                      slot.session.policy.allow_hdcp23);
+        if (invokeDtmCmdLocked(amdgpu::psp_ta::TaDtmCmd::TopologyUpdateV3) &&
+            hdcp_hw::validate_dtm_response(fDtmScratch)) {
+            slot.dtmRegistered = true;
+            return true;
+        }
+        hdcp_hw::fill_dtm_topology_v2(fDtmScratch, hb, enable,
+                                      slot.session.policy.allow_hdcp23);
+        if (invokeDtmCmdLocked(amdgpu::psp_ta::TaDtmCmd::TopologyUpdateV2) &&
+            hdcp_hw::validate_dtm_response(fDtmScratch)) {
+            slot.dtmRegistered = true;
+            return true;
+        }
+        return false;
+    }
+    return slot.dtmRegistered;
+}
+
+bool DisplayHdcpController::runAuthLoopLocked(uint32_t head, uint32_t maxSteps, bool fromWorker) {
+    (void)fromWorker;
     if (head >= hdcp_hw::kMaxHeads) return false;
     HeadSlot &slot = fHeads[head];
     if (!fBootPolicyEnabled) {
@@ -1524,6 +1736,7 @@ HdcpAttrResult DisplayHdcpController::setHdcpStateAttr(uint32_t head, uint32_t r
 
     if (requestVal == 0u) {
         slot.authDesired = false;
+        __atomic_store_n(&fAuthPending[head], 0u, __ATOMIC_RELEASE);
         teardownHeadLocked(head, rdna4hdcp::FailureReason::None, /*clearCaps=*/false);
         res.supported = true;
         res.ok        = true;
@@ -1532,12 +1745,44 @@ HdcpAttrResult DisplayHdcpController::setHdcpStateAttr(uint32_t head, uint32_t r
         return res;
     }
 
+    if (!slot.session.policy.enabled) {
+        teardownHeadLocked(head, rdna4hdcp::FailureReason::KillSwitchDisabled, /*clearCaps=*/false);
+        res.supported = false;
+        res.ok        = false;
+        res.value     = 0u;
+        unlock();
+        return res;
+    }
+
+    if (!ensureTasLoadedLocked()) {
+        slot.session.state        = rdna4hdcp::HdcpState::FailedClosed;
+        slot.session.last_failure = rdna4hdcp::FailureReason::PspTaUnavailable;
+        res.supported = false;
+        res.ok        = false;
+        res.value     = 0u;
+        unlock();
+        return res;
+    }
+
+    // Ensure every currently connected head is registered in PSP DTM before authentication starts
+    // so multi-display topology checks never see a partial head set.
+    for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+        HeadSlot &hs = fHeads[h];
+        if (hs.bound && hs.connected && !hs.dpmsBlanked && !hs.modesetActive && !hs.dtmRegistered) {
+            if (registerDtmTopologyLocked(h, true)) {
+                hs.session.dtm_active = true;
+            }
+        }
+    }
+
     slot.authDesired = true;
-    const bool authOk = runAuthLoopLocked(head, kDefaultAuthMaxSteps);
+    if (!slot.session.is_authenticated()) {
+        scheduleAuthWorkerLocked(head);
+    }
     rdna4hdcp::HdcpCapabilityReport rep {};
     (void)buildCapabilityReportLocked(head, rep);
     res.supported = rep.psp_ta_ready;
-    res.ok        = authOk && rep.link_authenticated;
+    res.ok        = rep.psp_ta_ready;
     res.value     = hdcp_hw::hdcp_state_attr_value(rep);
     unlock();
     return res;
@@ -1549,6 +1794,7 @@ void DisplayHdcpController::onHpdUnplug(uint32_t head) {
     HeadSlot &slot = fHeads[head];
     slot.connected   = false;
     slot.authDesired = false;
+    __atomic_store_n(&fAuthPending[head], 0u, __ATOMIC_RELEASE);
     teardownHeadLocked(head, rdna4hdcp::FailureReason::HpdUnplugged, /*clearCaps=*/true);
     unlock();
 }
@@ -1558,6 +1804,7 @@ void DisplayHdcpController::onModesetBegin(uint32_t head) {
     lock();
     HeadSlot &slot = fHeads[head];
     slot.modesetActive = true;
+    __atomic_store_n(&fAuthPending[head], 0u, __ATOMIC_RELEASE);
     teardownHeadLocked(head, rdna4hdcp::FailureReason::ModesetReset, /*clearCaps=*/false);
     unlock();
 }
@@ -1568,14 +1815,23 @@ void DisplayHdcpController::onModesetComplete(uint32_t head,
                                               bool isHpo,
                                               bool isFrl) {
     if (head >= hdcp_hw::kMaxHeads) return;
+    hdcp_hw::HdcpHeadBinding headBinding(binding);
+    headBinding.is_hpo = isHpo;
+    headBinding.is_frl = isFrl;
+    onModesetComplete(head, headBinding, connected);
+}
+
+void DisplayHdcpController::onModesetComplete(uint32_t head,
+                                              const hdcp_hw::HdcpHeadBinding &headBinding,
+                                              bool connected) {
+    if (head >= hdcp_hw::kMaxHeads) return;
+    const rdna4hdcp::DisplayBinding &binding = headBinding;
     lock();
     HeadSlot &slot = fHeads[head];
     slot.modesetActive = false;
+    applyHeadBindingLocked(slot, headBinding);
     slot.bound         = rdna4hdcp::binding_valid(binding);
     slot.connected     = slot.bound && connected;
-    slot.isHpo         = isHpo;
-    slot.isFrl         = isFrl;
-    slot.binding       = binding;
 
     rdna4hdcp::HdcpPolicy policy {};
     hdcp_hw::apply_hdcp_limit_mask(slot.limitMask, fBootPolicyEnabled, policy);
@@ -1584,6 +1840,13 @@ void DisplayHdcpController::onModesetComplete(uint32_t head,
         slot.session.last_failure = rdna4hdcp::FailureReason::KillSwitchDisabled;
     } else if (!slot.connected) {
         slot.session.last_failure = rdna4hdcp::FailureReason::HpdUnplugged;
+    } else if (!fSuspended && !fShuttingDown) {
+        if (pspTaReadyLocked() && registerDtmTopologyLocked(head, true)) {
+            slot.session.dtm_active = true;
+        }
+        if (slot.authDesired && !slot.dpmsBlanked) {
+            scheduleAuthWorkerLocked(head);
+        }
     }
     unlock();
 }
@@ -1593,6 +1856,7 @@ void DisplayHdcpController::onDpmsBlank(uint32_t head) {
     lock();
     HeadSlot &slot = fHeads[head];
     slot.dpmsBlanked = true;
+    __atomic_store_n(&fAuthPending[head], 0u, __ATOMIC_RELEASE);
     teardownHeadLocked(head, rdna4hdcp::FailureReason::ModesetReset, /*clearCaps=*/false);
     unlock();
 }
@@ -1600,11 +1864,29 @@ void DisplayHdcpController::onDpmsBlank(uint32_t head) {
 void DisplayHdcpController::onDpmsWake(uint32_t head) {
     if (head >= hdcp_hw::kMaxHeads) return;
     lock();
-    fHeads[head].dpmsBlanked = false;
+    HeadSlot &slot = fHeads[head];
+    slot.dpmsBlanked = false;
+    if (slot.connected && fBootPolicyEnabled && !fSuspended && !fShuttingDown &&
+        !slot.modesetActive) {
+        if (pspTaReadyLocked() && registerDtmTopologyLocked(head, true)) {
+            slot.session.dtm_active = true;
+        }
+        if (slot.authDesired) {
+            scheduleAuthWorkerLocked(head);
+        }
+    }
     unlock();
 }
 
 void DisplayHdcpController::onS3Suspend() {
+    lock();
+    for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+        fHeads[h].generation += 1u;
+        fHeads[h].authDesired = false;
+    }
+    unlock();
+    stopAuthWorkersOutsideLock(/*freeCalls=*/false, /*drain=*/true);
+
     lock();
     // Tear down all display heads BEFORE marking fSuspended so PSP DESTROY_SESSION +
     // DTM deactivate commands reach the still-live GPCOM ring before S3 ring destroy.
@@ -1623,10 +1905,12 @@ void DisplayHdcpController::onS3Resume() {
     fHdcpTaLoaded    = false;
     fDtmTaLoaded     = false;
     fTaInitFailCount = 0u;
+    __atomic_store_n(&fAuthStopping, 0u, __ATOMIC_RELEASE);
     zeroAllShmemLocked();
     for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
         HeadSlot &slot = fHeads[h];
         slot.generation += 1u;
+        slot.dtmRegistered = false;
         rdna4hdcp::HdcpPolicy policy {};
         hdcp_hw::apply_hdcp_limit_mask(slot.limitMask, fBootPolicyEnabled, policy);
         rdna4hdcp::init(slot.session, slot.binding, policy, slot.timeouts);
@@ -1638,6 +1922,15 @@ void DisplayHdcpController::onS3Resume() {
 }
 
 void DisplayHdcpController::onShutdown(bool skipTaUnload) {
+    lock();
+    fShuttingDown = true;
+    for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+        fHeads[h].generation += 1u;
+        fHeads[h].authDesired = false;
+    }
+    unlock();
+    stopAuthWorkersOutsideLock(/*freeCalls=*/true, /*drain=*/true);
+
     lock();
     for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
         teardownHeadLocked(h, rdna4hdcp::FailureReason::S3Suspend, /*clearCaps=*/true);
@@ -1653,7 +1946,6 @@ void DisplayHdcpController::onShutdown(bool skipTaUnload) {
         fHdcpTaLoaded = false;
         fDtmTaLoaded  = false;
     }
-    fShuttingDown = true;
     unlock();
 }
 

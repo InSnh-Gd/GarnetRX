@@ -1046,7 +1046,17 @@ void AMDGarnetPrimaryFramebuffer::publishHdcpStateProperty() {
 void AMDGarnetPrimaryFramebuffer::syncHdcpBindingUnlocked(bool connected,
                                                           const rdna4hdcp::DisplayBinding &binding,
                                                           bool isHpo, bool isFrl) {
-    garnet::dcn::sharedDisplayHdcpController().bindHead(0u, binding, connected, isHpo, isFrl);
+    uint32_t phyId = binding.link;
+    if (fFbLock) {
+        IOLockLock(fFbLock);
+        if (fActiveOutput.found) phyId = fActiveOutput.link;
+        IOLockUnlock(fFbLock);
+    }
+    garnet::dcn::hdcp_hw::HdcpHeadBinding hb(
+        binding, phyId, phyId,
+        garnet::dcn::hdcp_hw::TaDtmDioOutputType::Direct,
+        1u, isHpo, isFrl);
+    garnet::dcn::sharedDisplayHdcpController().bindHead(0u, hb, connected);
     publishHdcpStateProperty();
 }
 

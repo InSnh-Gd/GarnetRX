@@ -31,6 +31,8 @@
 class GarnetDriver;
 struct _IOLock;
 typedef struct _IOLock IOLock;
+struct thread_call;
+typedef struct thread_call *thread_call_t;
 #include "../amd/amdgpu_vram.h"
 #else
 class GarnetDriver;
@@ -97,12 +99,18 @@ public:
     bool isBootPolicyEnabled() const;
     bool areTasLoaded() const;
 
-    // Head binding & display topology lifecycle (head 0 = primary, 1..3 = secondary)
+    // Head binding & display topology lifecycle (head 0 = primary, 1..3 = secondary).
+    // The HdcpHeadBinding overload carries the explicit DTM encoder/PHY identifiers that
+    // cannot be recovered from the compact DisplayBinding; the plain overload keeps its
+    // routing-only callers working and preserves any previously registered identifiers.
     void bindHead(uint32_t head,
                   const rdna4hdcp::DisplayBinding &binding,
                   bool connected,
                   bool isHpo = false,
                   bool isFrl = false);
+    void bindHead(uint32_t head,
+                  const hdcp_hw::HdcpHeadBinding &binding,
+                  bool connected);
     void unbindHead(uint32_t head);
 
     // macOS IOFramebuffer attribute handlers ('hdcp' & 'sHDC')
@@ -116,6 +124,12 @@ public:
     bool pollLinkIntegrity(uint32_t head);
     bool onCpIrq(uint32_t head);
 
+    // Deterministic progress hook for the asynchronous per-head authentication worker.
+    // In kernel builds the worker is driven by a dedicated thread_call; host tests (and
+    // diagnostics) call this to run pending work inline without any concurrency.
+    bool runPendingAuthWork(uint32_t head);
+    uint32_t runAllPendingAuthWork();
+
     // Immediate fail-closed teardown & power-management hooks
     void onHpdUnplug(uint32_t head);
     void onModesetBegin(uint32_t head);
@@ -124,6 +138,9 @@ public:
                            bool connected,
                            bool isHpo = false,
                            bool isFrl = false);
+    void onModesetComplete(uint32_t head,
+                           const hdcp_hw::HdcpHeadBinding &binding,
+                           bool connected);
     void onDpmsBlank(uint32_t head);
     void onDpmsWake(uint32_t head);
     void onS3Suspend();
@@ -146,9 +163,15 @@ private:
         bool                      isHpo            = false;
         bool                      isFrl            = false;
         bool                      authDesired      = false;
+        bool                      dtmRegistered    = false;
         uint32_t                  limitMask            = hdcp_hw::kHdcpLimitAllowAll;
         uint32_t                  generation           = 0u;
         uint32_t                  lastDestroyedHandle  = 0u;
+        // Explicit DTM topology identifiers that DisplayBinding cannot carry.
+        uint32_t                  phyId                = 0u;
+        uint32_t                  dioOutputId          = 0u;
+        uint32_t                  dioOutputType        = hdcp_hw::TaDtmDioOutputType::Direct;
+        uint32_t                  linkHdcpCap          = 1u;
         rdna4hdcp::DisplayBinding binding {};
         rdna4hdcp::HdcpTimeouts   timeouts {};
         rdna4hdcp::HdcpSession    session {};
@@ -190,8 +213,19 @@ private:
                         rdna4hdcp::PspTaCryptoOps &outPsp);
     void teardownHeadLocked(uint32_t head, rdna4hdcp::FailureReason reason, bool clearCaps);
     void scrubHeadSessionLocked(HeadSlot &slot);
-    bool runAuthLoopLocked(uint32_t head, uint32_t maxSteps);
+    bool runAuthLoopLocked(uint32_t head, uint32_t maxSteps, bool fromWorker = false);
     bool buildCapabilityReportLocked(uint32_t head, rdna4hdcp::HdcpCapabilityReport &out) const;
+    void applyHeadBindingLocked(HeadSlot &slot, const hdcp_hw::HdcpHeadBinding &binding);
+    bool registerDtmTopologyLocked(uint32_t head, bool enable);
+
+    // Per-head asynchronous authentication worker (thread_call in kernel builds).
+    // Workers never sleep while holding fLock: runAuthLoopLocked drops it across waits.
+    bool authWorkerGateOpen() const;
+    void scheduleAuthWorkerLocked(uint32_t head);
+    void stopAuthWorkersOutsideLock(bool freeCalls, bool drain);
+#ifdef KERNEL
+    static void authWorkerTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+#endif
 
     // Static trampolines for rdna4hdcp::LinkTransportOps & PspTaCryptoOps
     static bool cbDpcdRead(void *ctx, uint32_t addr, uint8_t *buf, uint32_t len);
@@ -276,6 +310,14 @@ private:
     HeadSlot                   fHeads[hdcp_hw::kMaxHeads] {};
     hdcp_hw::TaDtmSharedMemory fDtmScratch {};
     hdcp_hw::TaHdcpSharedMemory fHdcpScratch {};
+
+#ifdef KERNEL
+    thread_call_t              fAuthCall[hdcp_hw::kMaxHeads] {};
+#endif
+    volatile uint32_t          fAuthPending[hdcp_hw::kMaxHeads] {};
+    volatile uint32_t          fAuthInFlight[hdcp_hw::kMaxHeads] {};
+    volatile uint32_t          fAuthWorkerActive[hdcp_hw::kMaxHeads] {};
+    volatile uint32_t          fAuthStopping = 0u;
 };
 
 // Shared process/kext-wide singleton (zero static destructors).

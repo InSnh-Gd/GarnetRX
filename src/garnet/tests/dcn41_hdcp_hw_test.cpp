@@ -60,6 +60,12 @@ struct MockHwEnv {
     uint32_t dtmV3Calls          = 0u;
     uint32_t dtmV2Calls          = 0u;
     uint32_t lastDtmEncoderType  = 0u;
+    uint32_t lastDtmController   = 0u;
+    uint32_t lastDtmDdcLine      = 0u;
+    uint32_t lastDtmPhyId        = 0u;
+    uint32_t lastDtmDioOutputId  = 0u;
+    uint32_t lastDtmLinkCap      = 0u;
+    uint32_t lastDtmHandle       = 0u;
     uint32_t dtmActiveCount      = 0u;
     uint32_t dtmDeactivateCount  = 0u;
     uint32_t hdcp2EncEnableCalls = 0u;
@@ -240,15 +246,26 @@ struct MockHwEnv {
                     shm->dtm_status = static_cast<uint32_t>(TaDtmStatus::InvalidCommand);
                     return true;
                 }
-                e->lastDtmEncoderType = shm->dtm_in_message.topology_update_v3.encoder_type;
-                if (shm->dtm_in_message.topology_update_v3.is_active != 0u) ++e->dtmActiveCount;
+                const auto &in = shm->dtm_in_message.topology_update_v3;
+                e->lastDtmEncoderType = in.encoder_type;
+                e->lastDtmController  = in.controller;
+                e->lastDtmDdcLine     = in.ddc_line;
+                e->lastDtmPhyId       = in.phy_id;
+                e->lastDtmDioOutputId = in.dio_output_id;
+                e->lastDtmLinkCap     = in.link_hdcp_cap;
+                e->lastDtmHandle      = in.display_handle;
+                if (in.is_active != 0u) ++e->dtmActiveCount;
                 else ++e->dtmDeactivateCount;
                 shm->dtm_status = static_cast<uint32_t>(TaDtmStatus::Success);
                 return true;
             }
             if (taCmdId == TaDtmCmd::TopologyUpdateV2) {
                 ++e->dtmV2Calls;
-                if (shm->dtm_in_message.topology_update_v2.is_active != 0u) ++e->dtmActiveCount;
+                const auto &in = shm->dtm_in_message.topology_update_v2;
+                e->lastDtmController = in.controller;
+                e->lastDtmDdcLine    = in.ddc_line;
+                e->lastDtmHandle     = in.display_handle;
+                if (in.is_active != 0u) ++e->dtmActiveCount;
                 else ++e->dtmDeactivateCount;
                 shm->dtm_status = static_cast<uint32_t>(TaDtmStatus::Success);
                 return true;
@@ -692,9 +709,12 @@ void test_dp_hdcp23_e2e_and_cp_irq() {
     ctrl.bindHead(0u, makeDpBinding(0u), /*connected=*/true, /*isHpo=*/true, /*isFrl=*/false);
 
     const HdcpAttrResult setRes = ctrl.setHdcpStateAttr(0u, 1u);
-    CHECK(setRes.supported && setRes.ok && setRes.value == 2u);
+    CHECK(setRes.supported && setRes.ok && setRes.value == 0u);
     CHECK(ctrl.areTasLoaded());
+    CHECK(ctrl.runPendingAuthWork(0u));
+    CHECK(ctrl.getHdcpStateAttr(0u).value == 2u);
     CHECK(env.dtmV3Calls >= 1u && env.lastDtmEncoderType == TaDtmEncoderType::Dp2);
+    CHECK(env.lastDtmController == 1u && env.lastDtmDdcLine == 1u && env.lastDtmLinkCap == 1u);
     CHECK(env.hdcp2EncEnableCalls == 1u && env.hdcp2DpStreamCalls == 1u);
     CHECK(env.maxDpcdChunk > 0u && env.maxDpcdChunk <= kDpAuxMaxChunk);
 
@@ -922,6 +942,66 @@ void test_multi_head_independent_sessions() {
     CHECK(ctrl.getHdcpStateAttr(0u).value == 0u);
 }
 
+void test_dual_display_dtm_topology_and_async_modeset_resume() {
+    TestHarness &h = harness();
+    MockHwEnv &env = h.env;
+    DisplayHdcpController &ctrl = h.ctrl;
+
+    // Head 0: DP UHBR (HPO) on OTG 0, AUX 0, HPO link 0 mapped to physical PHY 2.
+    DisplayBinding dp0 = makeDpBinding(0u);
+    HdcpHeadBinding hb0(dp0, /*phyId=*/2u, /*dioOutputId=*/2u,
+                        TaDtmDioOutputType::Direct, /*linkCap=*/1u,
+                        /*hpo=*/true, /*frl=*/false);
+    // Head 1: secondary HDMI 2.1 FRL on OTG 2, DDC 3, link 3 -> must report Frl (not Dig).
+    DisplayBinding hdmi1 = makeHdmiBinding(1u);
+    hdmi1.otg = 2u;
+    hdmi1.dig = 2u;
+    hdmi1.link = 3u;
+    hdmi1.aux_or_ddc = 3u;
+    hdmi1.display_id = 2u;
+    HdcpHeadBinding hb1(hdmi1, /*phyId=*/3u, /*dioOutputId=*/3u,
+                        TaDtmDioOutputType::Direct, /*linkCap=*/1u,
+                        /*hpo=*/false, /*frl=*/true);
+
+    ctrl.bindHead(0u, hb0, true);
+    ctrl.bindHead(1u, hb1, true);
+
+    // Requesting auth on head 0 loads TAs and eagerly registers BOTH connected heads in DTM.
+    const HdcpAttrResult req0 = ctrl.setHdcpStateAttr(0u, 1u);
+    CHECK(req0.supported && req0.ok);
+    CHECK(env.dtmActiveCount == 2u);
+    CHECK(env.lastDtmHandle == 2u);
+    CHECK(env.lastDtmEncoderType == TaDtmEncoderType::Frl);
+    CHECK(env.lastDtmController == 3u && env.lastDtmDdcLine == 4u);
+    CHECK(env.lastDtmPhyId == 3u && env.lastDtmDioOutputId == 3u && env.lastDtmLinkCap == 1u);
+
+    // Completing pending async work authenticates head 0 without re-registering DTM.
+    const uint32_t dtmBeforeAuth = env.dtmV3Calls;
+    CHECK(ctrl.runPendingAuthWork(0u));
+    CHECK(ctrl.getHdcpStateAttr(0u).value == 2u);
+    CHECK(env.dtmV3Calls == dtmBeforeAuth);
+
+    // Modeset on head 0 tears down and automatically re-queues async auth on completion.
+    ctrl.onModesetBegin(0u);
+    CHECK(ctrl.getHdcpStateAttr(0u).value == 0u);
+    ctrl.onModesetComplete(0u, hb0, true);
+    CHECK(env.lastDtmHandle == 1u && env.lastDtmController == 1u &&
+          env.lastDtmDdcLine == 1u && env.lastDtmPhyId == 2u &&
+          env.lastDtmEncoderType == TaDtmEncoderType::Dp2);
+    CHECK(ctrl.runPendingAuthWork(0u));
+    CHECK(ctrl.getHdcpStateAttr(0u).value == 2u);
+
+    // Requesting auth on secondary HDMI FRL head 1 also authenticates cleanly via async worker.
+    const HdcpAttrResult req1 = ctrl.setHdcpStateAttr(1u, 1u);
+    CHECK(req1.supported && req1.ok);
+    CHECK(ctrl.runPendingAuthWork(1u));
+    CHECK(ctrl.getHdcpStateAttr(1u).value == 2u);
+
+    // Shutdown cleanly drains and clears pending workers.
+    ctrl.onShutdown(/*skipTaUnload=*/false);
+    CHECK(!ctrl.runPendingAuthWork(0u) && !ctrl.runPendingAuthWork(1u));
+}
+
 } // namespace
 
 int main() {
@@ -938,6 +1018,8 @@ int main() {
         { "hdcp_limit_attribute_and_type1",      test_hdcp_limit_attribute_and_type1 },
         { "ta_init_failure_backoff_and_abi_offsets", test_ta_init_failure_backoff_and_abi_offsets },
         { "multi_head_independent_sessions",     test_multi_head_independent_sessions },
+        { "dual_display_dtm_topology_and_async_modeset_resume",
+          test_dual_display_dtm_topology_and_async_modeset_resume },
     };
 
     for (const auto &tc : cases) {

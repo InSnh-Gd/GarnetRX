@@ -2995,6 +2995,30 @@ void sync_secondary_hdr10_gamma_locked(uint32_t displayIndex,
 	}
 }
 
+bool secondary_link_encoder_flags(uint32_t displayIndex, bool *outIsHpo, bool *outIsFrl) {
+	if (outIsHpo) *outIsHpo = false;
+	if (outIsFrl) *outIsFrl = false;
+	if (displayIndex < 1u || displayIndex > kMaxSecondarySlots || !gAutoLock) return false;
+	bool isHpo = false;
+	bool isFrl = false;
+	bool active = false;
+	IOLockLock(gAutoLock);
+	const ActiveSecondarySlot &sl = gActiveSlots[displayIndex - 1u];
+	if (sl.active) {
+		const uint8_t effRate = sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate;
+		isFrl  = !sl.route.isDp &&
+		         sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl;
+		isHpo  = sl.route.isDp && rdna4aux::isUhbrRateCode(effRate);
+		active = true;
+	}
+	IOLockUnlock(gAutoLock);
+	if (active) {
+		if (outIsHpo) *outIsHpo = isHpo;
+		if (outIsFrl) *outIsFrl = isFrl;
+	}
+	return active;
+}
+
 bool querySecondarySlotLinkInfo(uint32_t displayIndex, SecondarySlotLinkInfo *out) {
 	if (!out || displayIndex < 1u || displayIndex > kMaxSecondarySlots || !gAutoLock) return false;
 	*out = SecondarySlotLinkInfo {};
