@@ -2261,6 +2261,37 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             return nil;
         }
 
+        /* Prepare ioaccel_vram textures outside gfxMutex: SYNC_SEED (SKIP_PAGEON on full Clear/Resolve)
+         * and collect PAGEON_DONE -> GL2_INV propagation before encoding the GFX IB. */
+        bool ioAccelNeedsGl2Inv = false;
+        for (const auto &ct : colors) {
+            if (ct.enabled && ct.texture && [ct.texture gmIsIoAccelVram]) {
+                const BOOL skipP = (ct.loadAction == MTLLoadActionClear) ? YES : NO;
+                [ct.texture gmSyncIoAccelSeedWithSkipPageon:skipP forWrite:YES error:nil];
+                if ([ct.texture gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
+            }
+            if (ct.enabled && ct.needsResolve && ct.resolveTexture && [ct.resolveTexture gmIsIoAccelVram]) {
+                [ct.resolveTexture gmSyncIoAccelSeedWithSkipPageon:YES forWrite:YES error:nil];
+                if ([ct.resolveTexture gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
+            }
+        }
+        auto syncIoSampledSlice = [&](gm::native::RenderSliceRange rng) {
+            const uint32_t tc = pools->texPool.slice_count(rng);
+            const auto *tp = pools->texPool.slice_data(rng);
+            for (uint32_t ti = 0u; ti < tc; ++ti) {
+                GarnetNativeTexture *stex = tp[ti].second;
+                if (stex && [stex gmIsIoAccelVram]) {
+                    [stex gmSyncIoAccelSeedWithSkipPageon:NO forWrite:NO error:nil];
+                    if ([stex gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
+                }
+            }
+        };
+        for (const auto &rd : draws) {
+            syncIoSampledSlice(rd.vsTextures);
+            syncIoSampledSlice(rd.fsTextures);
+            syncIoSampledSlice(rd.objTextures);
+        }
+
         /* 2. Ensure NativeGfxRunner is live and acquire an isolated RenderStageArena lease. */
         std::lock_guard<std::mutex> gfxLock(core->gfxMutex);
         std::string err;
@@ -2388,6 +2419,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         const uint64_t zeroPageVA = core->gfxRunner->zero_page_va();
         auto &batchSpec = pools->batchSpec;
         batchSpec.emit_preamble = true;
+        batchSpec.emit_pre_pass_gl2_inv = ioAccelNeedsGl2Inv;
         batchSpec.emit_host_end_barrier = true;
         batchSpec.enable_hazard_tracking = true;
         batchSpec.required_scratch_bytes_per_wave = 0u;

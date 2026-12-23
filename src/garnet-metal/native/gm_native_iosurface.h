@@ -23,6 +23,7 @@
 #include "gm_native_mem.h"
 #include "gm_native_surface.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -33,7 +34,10 @@
 namespace gm::native {
 
 /* ---- Canonical IOSurface FourCCs (big-endian OSType numeric values) ---- */
+inline constexpr uint32_t kIosFourccARGB     = 0x41524742u; /* 'ARGB' */
+inline constexpr uint32_t kIosFourccXRGB     = 0x58524742u; /* 'XRGB' */
 inline constexpr uint32_t kIosFourccBGRA     = 0x42475241u; /* 'BGRA' */
+inline constexpr uint32_t kIosFourccBGRX     = 0x42475258u; /* 'BGRX' */
 inline constexpr uint32_t kIosFourccRGBA     = 0x52474241u; /* 'RGBA' */
 inline constexpr uint32_t kIosFourccL10R     = 0x6C313072u; /* 'l10r' (BGR10A2) */
 inline constexpr uint32_t kIosFourccW30R     = 0x77333072u; /* 'w30r' (PQ 10-bit) */
@@ -43,6 +47,30 @@ inline constexpr uint32_t kIosFourccNV12_420v = 0x34323076u; /* '420v' (NV12 vid
 inline constexpr uint32_t kIosFourccNV12_420f = 0x34323066u; /* '420f' (NV12 full range) */
 inline constexpr uint32_t kIosFourccP010_x420 = 0x78343230u; /* 'x420' (P010 video range) */
 inline constexpr uint32_t kIosFourccP010_xf20 = 0x78663230u; /* 'xf20' (P010 full range) */
+
+/* Default-OFF opt-in gate for pure-native ioaccel_vram zero-copy.
+ * WindowServer always returns false; non-WS requires GARNET_NATIVE_IOSURFACE_ZEROCOPY == "1". */
+inline constexpr const char *kIosurfaceZeroCopyEnvVar = "GARNET_NATIVE_IOSURFACE_ZEROCOPY";
+
+inline bool native_iosurface_zerocopy_ready(bool is_windowserver, const char *env_override) {
+    if (is_windowserver) {
+        return false;
+    }
+    return env_override && env_override[0] == '1' && env_override[1] == '\0';
+}
+
+/* X6000 Displayable FourCC whitelist for ioaccel_vram zero-copy scanout. */
+constexpr bool is_x6000_displayable_fourcc(uint32_t fourcc, uint32_t bpe) {
+    if (bpe == 8u) {
+        return fourcc == kIosFourccRGhA;
+    }
+    if (bpe == 4u) {
+        return fourcc == kIosFourccARGB || fourcc == kIosFourccXRGB ||
+               fourcc == kIosFourccBGRA || fourcc == kIosFourccBGRX ||
+               fourcc == kIosFourccL10R || fourcc == kIosFourccW30R;
+    }
+    return false;
+}
 
 /* ---- Metal MTLTextureUsage bit flags ---- */
 inline constexpr uint32_t kMtlTexUsageUnknown         = 0x00u;
@@ -67,9 +95,26 @@ inline constexpr uint32_t kDcnMaxScanoutDim         = 8192u;
 inline constexpr uint32_t kDcnMaxScanoutPitchPx     = 16384u;
 
 /* ---- Kernel ioaccel_vram ABI status/flag masks (matching GarnetNativeABI.h) ---- */
-inline constexpr uint32_t kIoAccelImportAllowTiled64k2d = (1u << 2);
-inline constexpr uint32_t kIoAccelImportAllowDcc64k2d   = (1u << 3);
-inline constexpr uint32_t kIoAccelImportAllowDcc128B    = (1u << 4);
+inline constexpr uint32_t kIoAccelResImportSelector       = 59u;
+inline constexpr uint32_t kIoAccelResSyncStateSelector    = 60u;
+
+inline constexpr uint32_t kIoAccelImportExpectCpuContents = (1u << 0);
+inline constexpr uint32_t kIoAccelImportWritable          = (1u << 1);
+inline constexpr uint32_t kIoAccelImportAllowTiled64k2d   = (1u << 2);
+inline constexpr uint32_t kIoAccelImportAllowDcc64k2d     = (1u << 3);
+inline constexpr uint32_t kIoAccelImportAllowDcc128B      = (1u << 4);
+
+inline constexpr uint32_t kIoAccelSyncOpPublishWrite      = 1u;
+inline constexpr uint32_t kIoAccelSyncOpSyncSeed          = 2u;
+
+inline constexpr uint32_t kIoAccelSyncFlagHasSyncobj      = (1u << 0);
+inline constexpr uint32_t kIoAccelSyncFlagHasToken        = (1u << 1);
+inline constexpr uint32_t kIoAccelSyncFlagSkipPageon      = (1u << 2);
+inline constexpr uint32_t kIoAccelSyncFlagForWrite        = (1u << 3);
+
+inline constexpr uint32_t kIoAccelSyncOutPageonDone       = (1u << 0);
+inline constexpr uint32_t kIoAccelSyncOutGpuDirty         = (1u << 1);
+inline constexpr uint32_t kIoAccelSyncOutVramValid        = (1u << 2);
 
 inline constexpr uint32_t kIoAccelStatusCodeMask        = 0x0000FFFFu;
 inline constexpr uint32_t kIoAccelStatusSwizzleShift    = 16u;
@@ -173,28 +218,31 @@ enum class IoSurfaceImportReject : uint8_t {
     KernelStatusMismatch = 6u,
     LayoutComputeFailed  = 7u,
     BoundsOverflow       = 8u,
+    ProtectedSurface     = 9u,
 };
 
 struct IoSurfaceDesc {
-    uint32_t    iosurface_id   = 0u;
-    uint32_t    fourcc         = kIosFourccBGRA;
-    PixelFormat mtl_format     = PixelFormat::BGRA8Unorm;
-    uint32_t    width          = 0u;
-    uint32_t    height         = 0u;
-    uint32_t    bytes_per_row  = 0u;
-    uint32_t    bytes_per_elem = 4u;
-    uint32_t    plane_count    = 1u;
-    uint32_t    plane_index    = 0u;
-    uint32_t    mtl_usage      = kMtlTexUsageShaderRead | kMtlTexUsageRenderTarget;
-    uintptr_t   surface_base   = 0u; /* Page-aligned locked IOSurface base address */
-    uintptr_t   plane_base     = 0u; /* Plane base pointer (equals surface_base for plane 0) */
-    uint64_t    alloc_size     = 0u;
-    bool        is_scanout     = true;
-    bool        allow_tiled    = true;
-    bool        allow_dcc      = true;
-    bool        prefer_dcc_128b = false;
-    bool        mutable_format = false;
-    bool        has_srgb_partner = false;
+    uint32_t    iosurface_id       = 0u;
+    uint32_t    fourcc             = kIosFourccBGRA;
+    PixelFormat mtl_format         = PixelFormat::BGRA8Unorm;
+    uint32_t    width              = 0u;
+    uint32_t    height             = 0u;
+    uint32_t    bytes_per_row      = 0u;
+    uint32_t    bytes_per_elem     = 4u;
+    uint32_t    plane_count        = 1u;
+    uint32_t    plane_index        = 0u;
+    uint32_t    mtl_usage          = kMtlTexUsageShaderRead | kMtlTexUsageRenderTarget;
+    uint32_t    protection_options = 0u; /* Non-zero protected surface must not enter unprotected ioaccel_vram */
+    uintptr_t   surface_base       = 0u; /* Page-aligned locked IOSurface base address */
+    uintptr_t   plane_base         = 0u; /* Plane base pointer (equals surface_base for plane 0) */
+    uint64_t    alloc_size         = 0u;
+    bool        is_scanout         = true;
+    bool        allow_tiled        = true;
+    bool        allow_dcc          = true;
+    bool        prefer_dcc_128b    = false;
+    bool        enforce_x6000_whitelist = false;
+    bool        mutable_format     = false;
+    bool        has_srgb_partner   = false;
 };
 
 struct IoSurfaceImportPlan {
@@ -404,6 +452,290 @@ private:
     mutable std::mutex mu_;
     std::array<Entry, kIoAccelNegCacheCap> entries_ = {};
 };
+
+/* ---- 2-Hit Admission Cache for ioaccel_vram (64 MiB app / 128 MiB WS) ---- */
+
+inline constexpr uint64_t kIoAccelVramCacheCapAppBytes = 64ull * 1024ull * 1024ull;
+inline constexpr uint64_t kIoAccelVramCacheCapWsBytes  = 128ull * 1024ull * 1024ull;
+inline constexpr size_t   kIoAccelVramProbationCap     = 64u;
+
+class NativeIoAccelVramCache {
+public:
+    explicit NativeIoAccelVramCache(uint64_t cap_bytes = kIoAccelVramCacheCapAppBytes)
+        : cap_bytes_(cap_bytes) {}
+
+    inline void set_cap_bytes(uint64_t cap_bytes) {
+        std::lock_guard<std::mutex> lock(mu_);
+        cap_bytes_ = cap_bytes;
+        while (used_bytes_ > cap_bytes_ && !active_.empty()) {
+            auto victim = std::min_element(
+                active_.begin(), active_.end(),
+                [](const ActiveEntry &a, const ActiveEntry &b) {
+                    return a.last_used_ns < b.last_used_ns;
+                });
+            used_bytes_ -= victim->bo_bytes;
+            active_.erase(victim);
+        }
+    }
+
+    inline uint64_t cap_bytes() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return cap_bytes_;
+    }
+
+    inline void clear() {
+        std::lock_guard<std::mutex> lock(mu_);
+        active_.clear();
+        used_bytes_ = 0ull;
+        probation_.fill({});
+    }
+
+    /* 2-hit admission: 1st sighting enters probation (returns false); 2nd sighting
+     * with matching geometry promotes to bounded LRU cache (returns true). Recycled
+     * iosurface_id with changed geometry invalidates stale entry and re-probates. */
+    inline bool record_sighting_and_should_admit(uint32_t iosurface_id,
+                                                 uint32_t width,
+                                                 uint32_t height,
+                                                 uint32_t bytes_per_row,
+                                                 uint64_t bo_bytes,
+                                                 uint64_t now_ns) {
+        if (iosurface_id == 0u || width == 0u || height == 0u || bytes_per_row == 0u ||
+            bo_bytes == 0ull) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        if (bo_bytes > cap_bytes_) {
+            return false;
+        }
+        for (auto it = active_.begin(); it != active_.end(); ++it) {
+            if (it->iosurface_id == iosurface_id) {
+                if (it->width == width && it->height == height &&
+                    it->bytes_per_row == bytes_per_row) {
+                    it->last_used_ns = now_ns;
+                    return true;
+                }
+                used_bytes_ -= it->bo_bytes;
+                active_.erase(it);
+                break;
+            }
+        }
+        size_t free_slot = probation_.size();
+        size_t oldest_slot = 0u;
+        uint64_t oldest_ns = UINT64_MAX;
+        for (size_t i = 0u; i < probation_.size(); ++i) {
+            auto &p = probation_[i];
+            if (p.occupied && p.iosurface_id == iosurface_id) {
+                if (p.width == width && p.height == height && p.bytes_per_row == bytes_per_row) {
+                    p.occupied = false;
+                    while (bo_bytes > cap_bytes_ - used_bytes_ && !active_.empty()) {
+                        auto victim = std::min_element(
+                            active_.begin(), active_.end(),
+                            [](const ActiveEntry &a, const ActiveEntry &b) {
+                                return a.last_used_ns < b.last_used_ns;
+                            });
+                        used_bytes_ -= victim->bo_bytes;
+                        active_.erase(victim);
+                    }
+                    active_.push_back({iosurface_id, width, height, bytes_per_row, bo_bytes, now_ns});
+                    used_bytes_ += bo_bytes;
+                    return true;
+                }
+                p.width = width;
+                p.height = height;
+                p.bytes_per_row = bytes_per_row;
+                p.seen_ns = now_ns;
+                return false;
+            }
+            if (!p.occupied && free_slot == probation_.size()) {
+                free_slot = i;
+            }
+            if (p.occupied && p.seen_ns < oldest_ns) {
+                oldest_ns = p.seen_ns;
+                oldest_slot = i;
+            }
+        }
+        const size_t dst = (free_slot < probation_.size()) ? free_slot : oldest_slot;
+        probation_[dst] = {iosurface_id, width, height, bytes_per_row, now_ns, true};
+        return false;
+    }
+
+    inline bool is_admitted(uint32_t iosurface_id,
+                            uint32_t width,
+                            uint32_t height,
+                            uint32_t bytes_per_row) const {
+        if (iosurface_id == 0u) return false;
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const auto &e : active_) {
+            if (e.iosurface_id == iosurface_id &&
+                e.width == width && e.height == height && e.bytes_per_row == bytes_per_row) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline void invalidate(uint32_t iosurface_id) {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto it = active_.begin(); it != active_.end(); ++it) {
+            if (it->iosurface_id == iosurface_id) {
+                used_bytes_ -= it->bo_bytes;
+                active_.erase(it);
+                break;
+            }
+        }
+        for (auto &p : probation_) {
+            if (p.occupied && p.iosurface_id == iosurface_id) {
+                p.occupied = false;
+            }
+        }
+    }
+
+    inline uint64_t used_bytes() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return used_bytes_;
+    }
+
+    inline size_t active_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return active_.size();
+    }
+
+private:
+    struct ActiveEntry {
+        uint32_t iosurface_id  = 0u;
+        uint32_t width         = 0u;
+        uint32_t height        = 0u;
+        uint32_t bytes_per_row = 0u;
+        uint64_t bo_bytes      = 0ull;
+        uint64_t last_used_ns  = 0ull;
+    };
+    struct ProbationEntry {
+        uint32_t iosurface_id  = 0u;
+        uint32_t width         = 0u;
+        uint32_t height        = 0u;
+        uint32_t bytes_per_row = 0u;
+        uint64_t seen_ns       = 0ull;
+        bool     occupied      = false;
+    };
+
+    mutable std::mutex mu_;
+    uint64_t cap_bytes_ = kIoAccelVramCacheCapAppBytes;
+    uint64_t used_bytes_ = 0ull;
+    std::vector<ActiveEntry> active_;
+    std::array<ProbationEntry, kIoAccelVramProbationCap> probation_ = {};
+};
+
+/* ---- Selector 59/60 ioaccel_vram Sync & Coherency State Machine ---- */
+
+struct IoAccelVramSurfaceState {
+    uint32_t    iosurface_id        = 0u;
+    uint32_t    ioaccel_resource_id = 0u;
+    uint32_t    synced_seed         = 0u;
+    uint8_t     swizzle_mode        = kAddr3Linear;
+    bool        dcc_enabled         = false;
+    DccMaxBlock dcc_max_block       = DccMaxBlock::Block256B;
+    bool        needs_gl2_inv       = false;
+    bool        gpu_dirty           = false;
+    bool        vram_valid          = false;
+    bool        retired_for_cpu     = true;
+
+    bool apply_import_result(uint32_t raw_status,
+                             uint32_t out_synced_seed,
+                             bool caller_allowed_tiled,
+                             bool caller_allowed_dcc,
+                             uint32_t width,
+                             uint32_t height,
+                             uint32_t bpe,
+                             uint32_t vram_pitch,
+                             uint64_t bo_size);
+
+    static constexpr uint32_t build_sync_seed_flags(bool is_full_overwrite,
+                                                    bool caller_will_gpu_write) {
+        return (is_full_overwrite ? kIoAccelSyncFlagSkipPageon : 0u) |
+               (caller_will_gpu_write ? kIoAccelSyncFlagForWrite : 0u);
+    }
+
+    inline void apply_sync_seed_result(uint32_t out_flags, uint32_t out_synced_seed) {
+        synced_seed = out_synced_seed;
+        if ((out_flags & kIoAccelSyncOutPageonDone) != 0u) {
+            needs_gl2_inv = true;
+        }
+        if ((out_flags & kIoAccelSyncOutVramValid) != 0u) {
+            vram_valid = true;
+        }
+        if ((out_flags & kIoAccelSyncOutGpuDirty) != 0u) {
+            gpu_dirty = true;
+            retired_for_cpu = false;
+        }
+    }
+
+    inline bool consume_gl2_inv() {
+        const bool needed = needs_gl2_inv;
+        needs_gl2_inv = false;
+        return needed;
+    }
+
+    inline void note_gpu_write_submitted() {
+        gpu_dirty = true;
+        retired_for_cpu = false;
+        vram_valid = true;
+    }
+
+    inline void apply_publish_write_ok(uint32_t new_seed) {
+        synced_seed = new_seed;
+        gpu_dirty = false;
+        vram_valid = true;
+    }
+
+    inline bool requires_cpu_read_sync() const {
+        return dcc_enabled || gpu_dirty || !retired_for_cpu;
+    }
+
+    inline void note_cpu_sync_completed() {
+        gpu_dirty = false;
+        retired_for_cpu = true;
+    }
+};
+
+/* Validate kernel-returned ioaccel_vram BO size and linear vram_pitch before mapping
+ * or writing _surfaceLayout / _linearLayout. Fails closed to prevent GFX12 UTCL2
+ * out-of-bounds faults or skewed linear scanout rows. */
+inline bool validate_ioaccel_vram_layout_bounds(bool is_linear,
+                                                uint32_t width,
+                                                uint32_t height,
+                                                uint32_t bpe,
+                                                uint64_t layout_total_size,
+                                                uint32_t vram_pitch_bytes,
+                                                uint64_t bo_size,
+                                                uint32_t *out_linear_pitch_px = nullptr,
+                                                uint64_t *out_linear_slice_bytes = nullptr) {
+    if (width == 0u || height == 0u || bpe == 0u || bo_size == 0ull) {
+        return false;
+    }
+    if (is_linear) {
+        const uint64_t min_row = static_cast<uint64_t>(width) * static_cast<uint64_t>(bpe);
+        if (static_cast<uint64_t>(vram_pitch_bytes) < min_row ||
+            (vram_pitch_bytes % bpe) != 0u) {
+            return false;
+        }
+        const uint64_t slice_bytes =
+            static_cast<uint64_t>(vram_pitch_bytes) * static_cast<uint64_t>(height);
+        if (slice_bytes == 0ull || slice_bytes > bo_size) {
+            return false;
+        }
+        if (out_linear_pitch_px) {
+            *out_linear_pitch_px = vram_pitch_bytes / bpe;
+        }
+        if (out_linear_slice_bytes) {
+            *out_linear_slice_bytes = slice_bytes;
+        }
+        return true;
+    }
+    if (layout_total_size == 0ull || layout_total_size > bo_size) {
+        return false;
+    }
+    return true;
+}
 
 /* ---- WindowServer commitAndHold Semantics & Bounded 1 ms Flush Queue ---- */
 

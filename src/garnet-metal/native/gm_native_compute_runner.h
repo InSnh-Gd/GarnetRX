@@ -447,6 +447,19 @@ public:
     /* Zero-copy import of page-aligned user memory via ac_drm_create_bo_from_user_mem. */
     bool import_host_buffer(void *user_ptr, uint64_t size_bytes, bool read_only,
                             NativeBuffer &out_buf, std::string &out_error);
+    /* Zero-copy import of an existing Garnet.kext shared-VRAM IOSurface handle.
+     * Sets *out_handle_consumed = true once ownership was taken by Mesa (or -EEXIST). */
+    bool import_ioaccel_vram_buffer(uint32_t kms_handle, uint64_t bo_size,
+                                    uint64_t alignment, bool has_dcc,
+                                    NativeBuffer &out_buf, std::string &out_error,
+                                    bool *out_handle_consumed = nullptr);
+    /* Release an unconsumed kernel BO handle on selector 59 error fallback paths. */
+    void free_kext_bo_handle(uint32_t kms_handle);
+    /* Direct Darwin GarnetNativeClient struct call (selectors 59/60 ioaccel_res). */
+    bool call_kext_struct(uint32_t selector,
+                          const void *in_buf, size_t in_size,
+                          void *out_buf, size_t *io_out_size,
+                          std::string &out_error);
     void free_buffer(NativeBuffer &buf);
     /* Retain a buffer until the GPU retirement ticket is proven (caller holds runnerMutex). */
     void defer_free_buffer(NativeBuffer &buf, uint64_t retire_seq);

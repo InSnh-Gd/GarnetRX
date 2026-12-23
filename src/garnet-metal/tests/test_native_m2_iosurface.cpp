@@ -844,6 +844,182 @@ static int test_nmairpk1_pack_and_seatbelt_fallback() {
     return 0;
 }
 
+static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
+    /* 1. Default-OFF gate matrix (WS always OFF; non-WS requires exact "1"). */
+    CHECK(!native_iosurface_zerocopy_ready(false, nullptr));
+    CHECK(!native_iosurface_zerocopy_ready(false, ""));
+    CHECK(!native_iosurface_zerocopy_ready(false, "0"));
+    CHECK(!native_iosurface_zerocopy_ready(false, "2"));
+    CHECK(!native_iosurface_zerocopy_ready(false, "true"));
+    CHECK(native_iosurface_zerocopy_ready(false, "1"));
+    CHECK(!native_iosurface_zerocopy_ready(true, nullptr));
+    CHECK(!native_iosurface_zerocopy_ready(true, "1"));
+
+    /* 2. X6000 Displayable FourCC whitelist (7 allowed + non-whitelist rejected). */
+    const uint32_t allowed4[6] = {
+        kIosFourccARGB, kIosFourccXRGB, kIosFourccBGRA,
+        kIosFourccBGRX, kIosFourccL10R, kIosFourccW30R,
+    };
+    for (uint32_t fcc : allowed4) {
+        CHECK(is_x6000_displayable_fourcc(fcc, 4u));
+        CHECK(!is_x6000_displayable_fourcc(fcc, 8u));
+        CHECK(resolve_dcn_scanout_format(fcc, 4u).scanout_eligible);
+    }
+    CHECK(is_x6000_displayable_fourcc(kIosFourccRGhA, 8u));
+    CHECK(!is_x6000_displayable_fourcc(kIosFourccRGhA, 4u));
+    CHECK(!is_x6000_displayable_fourcc(kIosFourccRGBA, 4u));
+    CHECK(!is_x6000_displayable_fourcc(kIosFourccAB30, 4u));
+    CHECK(!is_x6000_displayable_fourcc(kIosFourccNV12_420v, 1u));
+    CHECK(!is_x6000_displayable_fourcc(0x52382020u /* 'R8  ' */, 1u));
+
+    /* 3. protectionOptions rejection, X6000 whitelist routing, plane_count > 1, F_WRITABLE vs PTE. */
+    const rdna4_sku_profile_t *sku = rdna4_get_sku_profile(static_cast<rdna4_sku_id_t>(0));
+    CHECK(sku != nullptr);
+    NativeSurfaceContext ctx;
+    std::string err;
+    CHECK(ctx.init_for_sku(sku, err));
+
+    IoSurfaceDesc prot{};
+    prot.iosurface_id = 500u;
+    prot.fourcc = kIosFourccBGRA;
+    prot.mtl_format = PixelFormat::BGRA8Unorm;
+    prot.width = 256u;
+    prot.height = 256u;
+    prot.bytes_per_row = 1024u;
+    prot.bytes_per_elem = 4u;
+    prot.protection_options = 1u;
+    const IoSurfaceImportPlan p_prot = plan_iosurface_import(ctx, prot);
+    CHECK(p_prot.path == IoSurfaceBackingPath::Rejected &&
+          p_prot.reject_reason == IoSurfaceImportReject::ProtectedSurface);
+
+    IoSurfaceDesc non_x6000 = prot;
+    non_x6000.protection_options = 0u;
+    non_x6000.fourcc = kIosFourccRGBA;
+    non_x6000.mtl_format = PixelFormat::RGBA8Unorm;
+    non_x6000.enforce_x6000_whitelist = true;
+    const IoSurfaceImportPlan p_non_wl = plan_iosurface_import(ctx, non_x6000);
+    CHECK(p_non_wl.path == IoSurfaceBackingPath::HostImport &&
+          p_non_wl.reject_reason == IoSurfaceImportReject::UnsupportedFormat);
+
+    IoSurfaceDesc multi_plane = prot;
+    multi_plane.protection_options = 0u;
+    multi_plane.plane_count = 2u;
+    const IoSurfaceImportPlan p_mp = plan_iosurface_import(ctx, multi_plane);
+    CHECK(p_mp.path == IoSurfaceBackingPath::HostImport && !p_mp.dml.dcc_enabled);
+
+    /* F_WRITABLE strictly Unknown|ShaderWrite|RenderTarget; GPU PTE always writable. */
+    CHECK(ioaccel_import_kernel_writable(kMtlTexUsageUnknown));
+    CHECK(!ioaccel_import_kernel_writable(kMtlTexUsageShaderRead));
+    CHECK(ioaccel_import_kernel_writable(kMtlTexUsageShaderWrite));
+    CHECK(ioaccel_import_kernel_writable(kMtlTexUsageRenderTarget));
+    CHECK(ioaccel_import_gpu_pte_writable(kMtlTexUsageShaderRead));
+    CHECK(ioaccel_import_gpu_pte_writable(kMtlTexUsageRenderTarget));
+
+    IoSurfaceDesc ro_tex = prot;
+    ro_tex.protection_options = 0u;
+    ro_tex.mtl_usage = kMtlTexUsageShaderRead;
+    ro_tex.prefer_dcc_128b = true;
+    ro_tex.enforce_x6000_whitelist = true;
+    const IoSurfaceImportPlan p_ro = plan_iosurface_import(ctx, ro_tex);
+    CHECK(p_ro.path == IoSurfaceBackingPath::IoAccelVram &&
+          !p_ro.kernel_writable && p_ro.gpu_pte_writable &&
+          (p_ro.kernel_import_flags & kIoAccelImportWritable) == 0u &&
+          (p_ro.kernel_import_flags & kIoAccelImportAllowTiled64k2d) != 0u &&
+          (p_ro.kernel_import_flags & kIoAccelImportAllowDcc64k2d) != 0u &&
+          (p_ro.kernel_import_flags & kIoAccelImportAllowDcc128B) != 0u);
+
+    IoSurfaceDesc rt_tex = ro_tex;
+    rt_tex.mtl_usage = kMtlTexUsageRenderTarget;
+    const IoSurfaceImportPlan p_rt = plan_iosurface_import(ctx, rt_tex);
+    CHECK(p_rt.path == IoSurfaceBackingPath::IoAccelVram &&
+          p_rt.kernel_writable && p_rt.gpu_pte_writable &&
+          (p_rt.kernel_import_flags & kIoAccelImportWritable) != 0u);
+
+    /* 4. 2-Hit admission cache (64 MiB app / 128 MiB WS caps + recycled geometry eviction). */
+    NativeIoAccelVramCache cache(kIoAccelVramCacheCapAppBytes);
+    CHECK(cache.cap_bytes() == 64ull * 1024ull * 1024ull);
+    const uint64_t bo32m = 32ull * 1024ull * 1024ull;
+    CHECK(!cache.record_sighting_and_should_admit(10u, 1920u, 1080u, 7680u, bo32m, 100ull));
+    CHECK(!cache.is_admitted(10u, 1920u, 1080u, 7680u));
+    CHECK(cache.record_sighting_and_should_admit(10u, 1920u, 1080u, 7680u, bo32m, 200ull));
+    CHECK(cache.is_admitted(10u, 1920u, 1080u, 7680u) && cache.used_bytes() == bo32m);
+
+    /* Promote two more 32 MiB surfaces -> exceeds 64 MiB cap -> LRU surface 10 evicted. */
+    CHECK(!cache.record_sighting_and_should_admit(11u, 1920u, 1080u, 7680u, bo32m, 300ull));
+    CHECK(cache.record_sighting_and_should_admit(11u, 1920u, 1080u, 7680u, bo32m, 400ull));
+    CHECK(cache.used_bytes() == 64ull * 1024ull * 1024ull);
+    CHECK(!cache.record_sighting_and_should_admit(12u, 1920u, 1080u, 7680u, bo32m, 500ull));
+    CHECK(cache.record_sighting_and_should_admit(12u, 1920u, 1080u, 7680u, bo32m, 600ull));
+    CHECK(!cache.is_admitted(10u, 1920u, 1080u, 7680u));
+    CHECK(cache.is_admitted(11u, 1920u, 1080u, 7680u) && cache.is_admitted(12u, 1920u, 1080u, 7680u));
+    CHECK(cache.used_bytes() == 64ull * 1024ull * 1024ull);
+
+    /* Recycled iosurface_id 11 with changed geometry invalidates active entry and re-probates. */
+    CHECK(!cache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo32m, 700ull));
+    CHECK(!cache.is_admitted(11u, 1920u, 1080u, 7680u));
+    CHECK(cache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo32m, 800ull));
+    CHECK(cache.is_admitted(11u, 2560u, 1440u, 10240u));
+
+    /* WS cap = 128 MiB admits larger surfaces. */
+    cache.set_cap_bytes(kIoAccelVramCacheCapWsBytes);
+    CHECK(cache.cap_bytes() == 128ull * 1024ull * 1024ull);
+    cache.set_cap_bytes(kIoAccelVramCacheCapAppBytes);
+    CHECK(!cache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 400ull));
+    CHECK(cache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 401ull));
+    const uint64_t usedBeforeInv = cache.used_bytes();
+    CHECK(usedBeforeInv >= (4ull << 20));
+    cache.invalidate(700u);
+    CHECK(cache.used_bytes() == usedBeforeInv - (4ull << 20));
+
+    /* 4b. Linear vram_pitch & tiled total_size <= bo_size bounds check. */
+    uint32_t linPitchPx = 0u;
+    uint64_t linSliceBytes = 0ull;
+    CHECK(validate_ioaccel_vram_layout_bounds(
+        true, 300u, 200u, 4u, 0ull, 1280u, 256000ull, &linPitchPx, &linSliceBytes));
+    CHECK(linPitchPx == 320u && linSliceBytes == 256000ull);
+    CHECK(!validate_ioaccel_vram_layout_bounds(true, 300u, 200u, 4u, 0ull, 1024u, 256000ull));
+    CHECK(!validate_ioaccel_vram_layout_bounds(true, 300u, 200u, 4u, 0ull, 1282u, 300000ull));
+    CHECK(!validate_ioaccel_vram_layout_bounds(true, 300u, 200u, 4u, 0ull, 1280u, 255999ull));
+    CHECK(validate_ioaccel_vram_layout_bounds(false, 256u, 256u, 4u, 262144ull, 0u, 262144ull));
+    CHECK(!validate_ioaccel_vram_layout_bounds(false, 256u, 256u, 4u, 262145ull, 0u, 262144ull));
+
+    /* 5. Selector 59/60 state machine: PAGEON_DONE -> GL2 inv, SKIP_PAGEON/FOR_WRITE/PUBLISH_WRITE. */
+    IoAccelVramSurfaceState st{};
+    st.iosurface_id = 77u;
+    st.ioaccel_resource_id = 99u;
+    uint32_t pitch64k = 0u, h64k = 0u;
+    uint64_t bytes64k = 0ull;
+    CHECK(gfx12_64k_2d_layout(256u, 256u, 4u, &pitch64k, &h64k, &bytes64k));
+    const uint32_t rawStatus =
+        (kAddr3_64KB_2D << kIoAccelStatusSwizzleShift) |
+        kIoAccelStatusDccBit |
+        (static_cast<uint32_t>(DccMaxBlock::Block128B) << kIoAccelStatusDccMaxBlkShift) |
+        kIoAccelStatusPageonDoneBit;
+    CHECK(st.apply_import_result(rawStatus, 3u, true, true, 256u, 256u, 4u, pitch64k, bytes64k));
+    CHECK(st.swizzle_mode == kAddr3_64KB_2D && st.dcc_enabled &&
+          st.dcc_max_block == DccMaxBlock::Block128B && st.synced_seed == 3u && st.vram_valid);
+    CHECK(st.consume_gl2_inv());
+    CHECK(!st.consume_gl2_inv()); /* Consumed once */
+
+    CHECK(IoAccelVramSurfaceState::build_sync_seed_flags(true, true) ==
+          (kIoAccelSyncFlagSkipPageon | kIoAccelSyncFlagForWrite));
+    CHECK(IoAccelVramSurfaceState::build_sync_seed_flags(false, false) == 0u);
+    st.apply_sync_seed_result(kIoAccelSyncOutPageonDone | kIoAccelSyncOutVramValid, 4u);
+    CHECK(st.synced_seed == 4u && st.consume_gl2_inv() && !st.consume_gl2_inv());
+    st.note_gpu_write_submitted();
+    CHECK(st.gpu_dirty && st.requires_cpu_read_sync());
+    st.apply_publish_write_ok(5u);
+    CHECK(!st.gpu_dirty && st.synced_seed == 5u);
+    /* DCC surface still requires CPU sync contract before readback. */
+    CHECK(st.requires_cpu_read_sync());
+    st.dcc_enabled = false;
+    st.note_cpu_sync_completed();
+    CHECK(!st.requires_cpu_read_sync());
+
+    ++g_suites_passed;
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -853,10 +1029,12 @@ int main() {
         return 1;
     if (test_nmairpk1_pack_and_seatbelt_fallback() != 0)
         return 1;
+    if (test_ioaccel_vram_zerocopy_state_machine_and_caches() != 0)
+        return 1;
     std::printf(
-        "test_native_m2_iosurface: %d/3 suites PASS (all 6 RDNA 4 SKUs, DCN 4.01 DML parity, "
+        "test_native_m2_iosurface: %d/4 suites PASS (all 6 RDNA 4 SKUs, DCN 4.01 DML parity, "
         "planar NV12/P010, Issue #21 GTT_ONLY/MOVNTDQA/neg-cache, commitAndHold, "
-        "GARNET_AIR_ACO_WS gate, GL drawable handoff, and NMAIRPK1 verified; movntdqa=%d)\n",
+        "GARNET_AIR_ACO_WS gate, GL drawable handoff, NMAIRPK1, and ioaccel_vram zero-copy state machine verified; movntdqa=%d)\n",
         g_suites_passed, wc_streaming_uses_movntdqa() ? 1 : 0);
     return 0;
 }

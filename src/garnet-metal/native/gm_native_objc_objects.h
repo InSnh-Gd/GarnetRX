@@ -94,6 +94,10 @@ struct GarnetDeviceCore {
     gm::native::NativeSurfaceContext surfaceCtx;
     bool surfaceCtxReady = false;
     gm::native::NativeIoAccelNegCache ioAccelNegCache;
+    gm::native::NativeIoAccelVramCache ioAccelVramCache;
+    std::mutex ioAccelAnchorMutex;
+    id _Nullable ioAccelAnchorDevice = nil;
+    bool ioAccelAnchorTried = false;
     std::atomic<uint64_t> unsupportedCalls{0ull};
     std::atomic<uint64_t> nextDrawableID{1ull};
     gm::native::BarClassification barInfo = {};

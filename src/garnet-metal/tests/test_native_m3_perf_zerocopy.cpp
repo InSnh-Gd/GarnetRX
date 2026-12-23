@@ -20,6 +20,7 @@
  */
 #include "native/gm_native_compute_runner.h"
 #include "native/gm_native_gfx_runner.h"
+#include "native/gm_native_iosurface.h"
 #include "native/gm_native_hazard.h"
 #include "native/gm_native_hybrid_blit.h"
 #include "native/gm_native_render_arena.h"
@@ -1530,6 +1531,158 @@ static void test_async_blit_empty_cb_and_lockfree_sync() {
           "LockFreeRoSync: concurrent 'GRTL' RO reads remain strictly monotonic to 5000");
 }
 
+static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
+    /* 1. Default-OFF zero-copy gate matrix (WindowServer always false). */
+    CHECK(!native_iosurface_zerocopy_ready(false, nullptr), "ZeroCopyGate: default OFF");
+    CHECK(!native_iosurface_zerocopy_ready(false, "0"), "ZeroCopyGate: =0 OFF");
+    CHECK(!native_iosurface_zerocopy_ready(false, "2"), "ZeroCopyGate: =2 OFF");
+    CHECK(native_iosurface_zerocopy_ready(false, "1"), "ZeroCopyGate: non-WS =1 ON");
+    CHECK(!native_iosurface_zerocopy_ready(true, "1"), "ZeroCopyGate: WindowServer always OFF");
+
+    /* 2. X6000 Displayable FourCC whitelist (7 allowed + non-whitelist rejected). */
+    const uint32_t wl4[6] = {
+        kIosFourccARGB, kIosFourccXRGB, kIosFourccBGRA,
+        kIosFourccBGRX, kIosFourccL10R, kIosFourccW30R,
+    };
+    bool wl_ok = true;
+    for (uint32_t fcc : wl4) {
+        wl_ok = wl_ok && is_x6000_displayable_fourcc(fcc, 4u) && !is_x6000_displayable_fourcc(fcc, 8u);
+    }
+    CHECK(wl_ok && is_x6000_displayable_fourcc(kIosFourccRGhA, 8u) &&
+              !is_x6000_displayable_fourcc(kIosFourccRGhA, 4u) &&
+              !is_x6000_displayable_fourcc(kIosFourccRGBA, 4u) &&
+              !is_x6000_displayable_fourcc(kIosFourccNV12_420v, 1u),
+          "ZeroCopyX6000: 7-format displayable FourCC whitelist exact");
+    CHECK(ioaccel_import_kernel_writable(kMtlTexUsageUnknown) &&
+              !ioaccel_import_kernel_writable(kMtlTexUsageShaderRead) &&
+              ioaccel_import_kernel_writable(kMtlTexUsageShaderWrite) &&
+              ioaccel_import_kernel_writable(kMtlTexUsageRenderTarget) &&
+              ioaccel_import_gpu_pte_writable(kMtlTexUsageShaderRead),
+          "ZeroCopyWritable: F_WRITABLE vs always-writable GPU PTE");
+
+    /* 3. 2-Hit admission cache (64 MiB app / 128 MiB WS caps + recycled geometry eviction). */
+    NativeIoAccelVramCache vcache(kIoAccelVramCacheCapAppBytes);
+    const uint64_t bo32m = 32ull * 1024ull * 1024ull;
+    CHECK(!vcache.record_sighting_and_should_admit(10u, 1920u, 1080u, 7680u, bo32m, 100ull),
+          "ZeroCopyCache: 1st hit enters probation");
+    CHECK(vcache.record_sighting_and_should_admit(10u, 1920u, 1080u, 7680u, bo32m, 200ull) &&
+              vcache.used_bytes() == bo32m,
+          "ZeroCopyCache: 2nd hit promotes to active");
+    CHECK(!vcache.record_sighting_and_should_admit(11u, 1920u, 1080u, 7680u, bo32m, 300ull) &&
+              vcache.record_sighting_and_should_admit(11u, 1920u, 1080u, 7680u, bo32m, 400ull) &&
+              !vcache.record_sighting_and_should_admit(12u, 1920u, 1080u, 7680u, bo32m, 500ull) &&
+              vcache.record_sighting_and_should_admit(12u, 1920u, 1080u, 7680u, bo32m, 600ull) &&
+              !vcache.is_admitted(10u, 1920u, 1080u, 7680u) &&
+              vcache.used_bytes() == kIoAccelVramCacheCapAppBytes,
+          "ZeroCopyCache: 64 MiB app cap evicts LRU");
+    CHECK(!vcache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo32m, 700ull) &&
+              !vcache.is_admitted(11u, 1920u, 1080u, 7680u),
+          "ZeroCopyCache: recycled iosurface_id with changed geometry invalidates stale entry");
+    vcache.set_cap_bytes(kIoAccelVramCacheCapWsBytes);
+    CHECK(vcache.cap_bytes() == 128ull * 1024ull * 1024ull, "ZeroCopyCache: 128 MiB WS cap");
+    /* Failed import must return admitted budget via invalidate(). */
+    vcache.set_cap_bytes(kIoAccelVramCacheCapAppBytes);
+    CHECK(!vcache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 400ull),
+          "ZeroCopyCache: surface 700 first sighting enters probation");
+    CHECK(vcache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 401ull),
+          "ZeroCopyCache: surface 700 admitted on second sighting");
+    const uint64_t used_before_inv = vcache.used_bytes();
+    CHECK(used_before_inv >= (4ull << 20), "ZeroCopyCache: admitted surface accounts 4 MiB");
+    vcache.invalidate(700u);
+    CHECK(vcache.used_bytes() == used_before_inv - (4ull << 20),
+          "ZeroCopyCache: invalidate() returns admitted budget on failed import");
+
+    /* 3b. Linear vram_pitch & tiled total_size <= bo_size bounds validation. */
+    uint32_t lin_pitch_px = 0u;
+    uint64_t lin_slice_bytes = 0ull;
+    CHECK(validate_ioaccel_vram_layout_bounds(
+              true, 300u, 200u, 4u, 0ull, 1280u, 256000ull, &lin_pitch_px, &lin_slice_bytes) &&
+              lin_pitch_px == 320u && lin_slice_bytes == 256000ull,
+          "ZeroCopyBounds: padded linear vram_pitch (320px*4B=1280B) passes and yields exact pitch/slice");
+    CHECK(!validate_ioaccel_vram_layout_bounds(true, 300u, 200u, 4u, 0ull, 1024u, 256000ull),
+          "ZeroCopyBounds: linear vram_pitch < width*bpe rejected");
+    CHECK(!validate_ioaccel_vram_layout_bounds(true, 300u, 200u, 4u, 0ull, 1282u, 300000ull),
+          "ZeroCopyBounds: linear vram_pitch not divisible by bpe rejected");
+    CHECK(!validate_ioaccel_vram_layout_bounds(true, 300u, 200u, 4u, 0ull, 1280u, 255999ull),
+          "ZeroCopyBounds: linear vram_pitch*height > bo_size rejected");
+    CHECK(validate_ioaccel_vram_layout_bounds(false, 256u, 256u, 4u, 262144ull, 0u, 262144ull),
+          "ZeroCopyBounds: tiled total_size <= bo_size passes");
+    CHECK(!validate_ioaccel_vram_layout_bounds(false, 256u, 256u, 4u, 262145ull, 0u, 262144ull),
+          "ZeroCopyBounds: tiled total_size > bo_size rejected fail-closed");
+
+    /* 4. Selector 59/60 state machine: PAGEON_DONE -> GL2_INV, SKIP_PAGEON/FOR_WRITE/PUBLISH_WRITE. */
+    IoAccelVramSurfaceState st{};
+    st.dcc_enabled = true;
+    CHECK(IoAccelVramSurfaceState::build_sync_seed_flags(true, true) ==
+              (kIoAccelSyncFlagSkipPageon | kIoAccelSyncFlagForWrite),
+          "ZeroCopySync: SKIP_PAGEON | FOR_WRITE flags");
+    st.apply_sync_seed_result(kIoAccelSyncOutPageonDone | kIoAccelSyncOutVramValid, 7u);
+    CHECK(st.synced_seed == 7u && st.consume_gl2_inv() && !st.consume_gl2_inv(),
+          "ZeroCopySync: PAGEON_DONE propagates and clears GL2_INV once");
+    st.note_gpu_write_submitted();
+    CHECK(st.gpu_dirty && st.requires_cpu_read_sync(),
+          "ZeroCopySync: GPU write marks dirty and requires CPU sync");
+    st.apply_publish_write_ok(8u);
+    CHECK(!st.gpu_dirty && st.synced_seed == 8u && st.requires_cpu_read_sync(),
+          "ZeroCopySync: PUBLISH_WRITE clears gpu_dirty while DCC keeps CPU sync contract");
+    st.dcc_enabled = false;
+    st.note_cpu_sync_completed();
+    CHECK(!st.requires_cpu_read_sync(), "ZeroCopySync: linear CPU sync clears read requirement");
+
+    /* 5. Verify emit_pre_pass_gl2_inv emits a pre-pass ACQUIRE_MEM (GL2_INV) in GFX IB. */
+    gm_native_gfx_color_target_t ct = {};
+    ct.enabled = true;
+    ct.gpu_va = 0x10000000ull;
+    ct.format = GM_NATIVE_FMT_BGRA8_UNORM;
+    ct.width = 256u;
+    ct.height = 256u;
+    ct.sample_count = 1u;
+    ct.swizzle_mode = 0u;
+    ct.blend.write_mask = 0xFu;
+
+    const gm_native_gfx_pipeline_state_t pso = make_pso(0x100000ull, 0x200000ull);
+    const gm_native_gfx12_preamble_config_t pcfg = make_preamble_cfg();
+
+    NativeGfxRenderPassSpec spec;
+    spec.screen_scissor = {0u, 0u, 256u, 256u};
+    spec.initial_viewport = {0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f, true};
+    spec.initial_scissor = {0u, 0u, 256u, 256u};
+    spec.initial_raster = gm_native_gfx_default_metal_raster_state();
+    spec.initial_depth_stencil.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
+    spec.initial_pipeline = pso;
+    spec.color_targets.push_back(ct);
+    spec.emit_preamble = false;
+    spec.emit_host_end_barrier = false;
+    spec.validate_with_oracle = true;
+
+    NativeGfxDrawCall dc;
+    dc.kind = NativeGfxDrawKind::Auto;
+    dc.vertex_count = 3u;
+    dc.instance_count = 1u;
+    spec.draws.push_back(dc);
+
+    std::vector<uint32_t> ib_no_inv(4096u, 0u);
+    gm_native_gfx_ib_chain_t chain0 = {};
+    gm_native_gfx_ib_chain_init(&chain0, 2048u);
+    gm_native_gfx_ib_chain_add_chunk(&chain0, ib_no_inv.data(), 0x20000000ull,
+                                     static_cast<uint32_t>(ib_no_inv.size()));
+    NativeGfxSubmitResult r_no_inv;
+    CHECK(encode_gfx_render_pass(spec, &pcfg, chain0, r_no_inv) && r_no_inv.ok,
+          "PrePassGl2Inv: baseline render pass encodes cleanly");
+
+    spec.emit_pre_pass_gl2_inv = true;
+    std::vector<uint32_t> ib_inv(4096u, 0u);
+    gm_native_gfx_ib_chain_t chain1 = {};
+    gm_native_gfx_ib_chain_init(&chain1, 2048u);
+    gm_native_gfx_ib_chain_add_chunk(&chain1, ib_inv.data(), 0x20000000ull,
+                                     static_cast<uint32_t>(ib_inv.size()));
+    NativeGfxSubmitResult r_inv;
+    CHECK(encode_gfx_render_pass(spec, &pcfg, chain1, r_inv) && r_inv.ok,
+          "PrePassGl2Inv: render pass with emit_pre_pass_gl2_inv encodes cleanly");
+    CHECK(r_inv.oracle.acquire_mem_pkts == r_no_inv.oracle.acquire_mem_pkts + 1u,
+          "PrePassGl2Inv: emit_pre_pass_gl2_inv emits exactly one pre-pass GL2_INV ACQUIRE_MEM");
+}
+
 } // namespace
 
 int main() {
@@ -1539,6 +1692,7 @@ int main() {
     test_staging_hazard_and_lru();
     test_async_render_pipeline_and_cross_engine_order();
     test_async_blit_empty_cb_and_lockfree_sync();
+    test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate();
 
     std::printf("\n=== Native Perf ZeroCopy Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

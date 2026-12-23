@@ -86,7 +86,8 @@ void wc_copy_span_movntdqa(uint8_t *dst, const uint8_t *src, size_t len) {
 /* ---- DCN 4.01 Format & Tile Geometry ---- */
 
 DcnPipeFormatSpec resolve_dcn_scanout_format(uint32_t fourcc, uint32_t bpe) {
-    if (fourcc == kIosFourccBGRA && bpe == 4u) {
+    if ((fourcc == kIosFourccBGRA || fourcc == kIosFourccBGRX ||
+         fourcc == kIosFourccARGB || fourcc == kIosFourccXRGB) && bpe == 4u) {
         return {fourcc, PixelFormat::BGRA8Unorm, kDcnFmtArgb8888, kDcnFmtArgb8888,
                 4u, false, false, false, true};
     }
@@ -305,6 +306,14 @@ IoSurfaceImportPlan plan_iosurface_import(const NativeSurfaceContext &surf_ctx,
         return plan;
     }
 
+    /* Protected surfaces must never enter unprotected ioaccel_vram. */
+    if (desc.protection_options != 0u) {
+        plan.path = IoSurfaceBackingPath::Rejected;
+        plan.reject_reason = IoSurfaceImportReject::ProtectedSurface;
+        plan.diagnostic = "protected IOSurface cannot enter unprotected ioaccel_vram";
+        return plan;
+    }
+
     /* Multi-plane YCbCr (NV12 / P010) always routes to host_import planar handling. */
     if (is_planar_ycbcr_fourcc(desc.fourcc) || desc.plane_count > 1u || desc.plane_index > 0u) {
         plan.path = IoSurfaceBackingPath::HostImport;
@@ -347,11 +356,20 @@ IoSurfaceImportPlan plan_iosurface_import(const NativeSurfaceContext &surf_ctx,
         plan.diagnostic = "unsupported Metal pixel format or BPE mismatch";
         return plan;
     }
+    if (desc.enforce_x6000_whitelist &&
+        !is_x6000_displayable_fourcc(desc.fourcc, desc.bytes_per_elem)) {
+        plan.path = IoSurfaceBackingPath::HostImport;
+        plan.reject_reason = IoSurfaceImportReject::UnsupportedFormat;
+        plan.linear_fallback = true;
+        plan.diagnostic = "FourCC not in X6000 displayable whitelist; routing to host_import";
+        return plan;
+    }
 
     const bool has_storage_write = (desc.mtl_usage & kMtlTexUsageShaderWrite) != 0u;
     const bool has_pfv = (desc.mtl_usage & kMtlTexUsagePixelFormatView) != 0u;
     const bool mutable_dcc_ok = (!desc.mutable_format && !has_pfv) || desc.has_srgb_partner;
-    const bool dcc_compatible = !has_storage_write && mutable_dcc_ok && fmt_spec.scanout_eligible;
+    const bool dcc_compatible = (desc.plane_count == 1u) && !has_storage_write &&
+                                mutable_dcc_ok && fmt_spec.scanout_eligible;
     plan.dcc_compatible = dcc_compatible;
 
     const bool geom_scanout_ok = fmt_spec.scanout_eligible &&
@@ -461,9 +479,44 @@ IoSurfaceImportPlan plan_iosurface_import(const NativeSurfaceContext &surf_ctx,
         plan.linear_fallback = true;
     }
 
+    if (plan.kernel_writable) {
+        plan.kernel_import_flags |= kIoAccelImportWritable;
+    }
     plan.path = IoSurfaceBackingPath::IoAccelVram;
     plan.reject_reason = IoSurfaceImportReject::None;
     return plan;
+}
+
+/* ---- Selector 59 Import Validation into IoAccelVramSurfaceState ---- */
+
+bool IoAccelVramSurfaceState::apply_import_result(uint32_t raw_status,
+                                                  uint32_t out_synced_seed,
+                                                  bool caller_allowed_tiled,
+                                                  bool caller_allowed_dcc,
+                                                  uint32_t width,
+                                                  uint32_t height,
+                                                  uint32_t bpe,
+                                                  uint32_t vram_pitch,
+                                                  uint64_t bo_size) {
+    uint8_t sw = kAddr3Linear;
+    bool dcc = false;
+    DccMaxBlock blk = DccMaxBlock::Block256B;
+    bool pageon_done = false;
+    if (!validate_kernel_ioaccel_import_status(
+            raw_status, caller_allowed_tiled, caller_allowed_dcc,
+            width, height, bpe, vram_pitch, bo_size,
+            &sw, &dcc, &blk, &pageon_done)) {
+        return false;
+    }
+    swizzle_mode = sw;
+    dcc_enabled = dcc;
+    dcc_max_block = blk;
+    synced_seed = out_synced_seed;
+    vram_valid = true;
+    if (ioaccel_import_needs_gl2_inv(pageon_done)) {
+        needs_gl2_inv = true;
+    }
+    return true;
 }
 
 /* ---- Planar NV12 / P010 YCbCr Plane Descriptors ---- */
@@ -1088,40 +1141,48 @@ bool import_darwin_ioaccel_vram_bo(void *ac_drm_device_ptr,
                                    NativeBo &out_bo,
                                    std::string &out_error,
                                    bool read_only) {
+    (void)read_only; /* GPU PTE stays AMDGPU_VM_PAGE_WRITEABLE per docs/INVARIANTS.md. */
     out_bo = {};
     if (!ac_drm_device_ptr || kms_handle == 0u || bo_size == 0ull) {
         out_error = "invalid Darwin ioaccel_vram BO import arguments";
         return false;
     }
     auto *dev = static_cast<ac_drm_device *>(ac_drm_device_ptr);
-    struct ac_drm_bo_import_result imp = {};
-    const int rc = ac_drm_bo_import(dev, amdgpu_bo_handle_type_kms, kms_handle, &imp);
-    if (rc != 0 || !imp.bo.abo) {
-        out_error = "ac_drm_bo_import failed for ioaccel_vram handle";
+    struct ac_drm_bo bo = {};
+    const int rc = ac_drm_darwin_bo_import_handle(dev, kms_handle, bo_size, &bo);
+    if (rc != 0 || !bo.abo) {
+        out_error = "ac_drm_darwin_bo_import_handle failed for ioaccel_vram handle";
         return false;
     }
-    const uint64_t eff_size = std::max<uint64_t>(bo_size, imp.alloc_size);
+    const uint64_t eff_size = align_up_u64(bo_size, kPageBytes);
+    if (eff_size == 0ull) {
+        ac_drm_bo_free(dev, bo);
+        out_error = "ioaccel_vram BO size overflow";
+        return false;
+    }
     const uint64_t eff_align = std::max<uint64_t>(alignment, kPageBytes);
     uint64_t gpu_va = 0ull;
     amdgpu_va_handle va_handle = nullptr;
     if (ac_drm_va_range_alloc(dev, amdgpu_gpu_va_range_general, eff_size, eff_align, 0ull,
                               &gpu_va, &va_handle, 0u) != 0) {
-        ac_drm_bo_free(dev, imp.bo);
+        ac_drm_bo_free(dev, bo);
         out_error = "ac_drm_va_range_alloc failed for ioaccel_vram BO";
         return false;
     }
-    const uint64_t eff_vm_flags = compute_ioaccel_import_vm_flags(vm_flags, read_only);
+    /* Always map imported ioaccel_vram BOs with AMDGPU_VM_PAGE_WRITEABLE for legal
+     * blit uploads while RDNA4N_IOACCEL_IMPORT_F_WRITABLE is gated by mtl_usage. */
+    const uint64_t eff_vm_flags = compute_ioaccel_import_vm_flags(vm_flags, false);
     if (ac_drm_bo_va_op_raw(dev, kms_handle, 0ull, eff_size, gpu_va, eff_vm_flags,
                             AMDGPU_VA_OP_MAP) != 0) {
         ac_drm_va_range_free(va_handle);
-        ac_drm_bo_free(dev, imp.bo);
+        ac_drm_bo_free(dev, bo);
         out_error = "ac_drm_bo_va_op_raw(MAP) failed for ioaccel_vram BO";
         return false;
     }
     out_bo.gpu_va = gpu_va;
     out_bo.size = eff_size;
     out_bo.kms_handle = kms_handle;
-    out_bo.bo_opaque = imp.bo.abo;
+    out_bo.bo_opaque = bo.abo;
     out_bo.va_opaque = va_handle;
     out_bo.domain = MemDomain::Vram;
     out_bo.vm_flags = eff_vm_flags;

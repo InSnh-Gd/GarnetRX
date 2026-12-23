@@ -228,6 +228,18 @@ int ac_drm_bo_export(struct ac_drm_device *dev, struct ac_drm_bo buf_handle,
 bool ac_drm_darwin_has_vm_prt(struct ac_drm_device *);
 enum { ACD_KEXT_RING_COMPUTE, ACD_KEXT_RING_SDMA, ACD_KEXT_RING_GFX };
 struct acd_kext;
+inline int ac_drm_darwin_bo_import_handle(struct ac_drm_device *, uint32_t, uint64_t,
+                                          struct ac_drm_bo *) {
+    return -1;
+}
+inline int acd_kext_call(struct acd_kext *, uint32_t,
+                         const uint64_t *, uint32_t,
+                         const void *, size_t,
+                         uint64_t *, uint32_t *,
+                         void *, size_t *) {
+    return -1;
+}
+inline int acd_kext_bo_free(struct acd_kext *, uint32_t) { return 0; }
 inline bool acd_kext_has_seqno_ro_page(struct acd_kext *) { return false; }
 inline uint64_t acd_kext_peek_retired(struct acd_kext *, int) { return 0; }
 inline bool acd_kext_has_timestamp(struct acd_kext *) { return false; }

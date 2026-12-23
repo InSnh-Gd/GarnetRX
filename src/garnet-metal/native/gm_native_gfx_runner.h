@@ -212,6 +212,7 @@ struct NativeGfxRenderPassSpec {
     uint32_t required_task_scratch_bytes_per_wave = 0u;
     uint64_t timeout_ns = 5000000000ull;
     bool     emit_preamble = true;
+    bool     emit_pre_pass_gl2_inv = false; /* Full GL2_INV before draws (e.g. after SDMA pageon) */
     bool     emit_host_end_barrier = true;
     bool     enable_hazard_tracking = true;
     bool     validate_with_oracle = false;

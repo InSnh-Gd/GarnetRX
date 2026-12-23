@@ -10,11 +10,16 @@
 #import "gm_native_objc_heap.h"
 #import "gm_native_objc_render.h"
 #import "gm_native_objc_shell.h"
+#import <IOKit/IOKitLib.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 #include "gm_native_hybrid_blit.h"
 
 #include <algorithm>
 #include <cstring>
+#include <ctime>
+#include <mutex>
 #include <string>
 
 namespace {
@@ -113,6 +118,132 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     MTLTextureSwizzleChannels _swizzle;
     uint32_t _cachedSqImgRsrc[8];
     BOOL _hasCachedSqImgRsrc;
+    BOOL _isIoAccelVram;
+    id _ioAccelAnchorTexture;
+    gm::native::IoAccelVramSurfaceState _ioAccelState;
+    std::mutex _ioAccelStateMu;
+}
+
+struct IoAccelResImportInWire {
+    uint32_t iosurface_id;
+    uint32_t ioaccel_resource_id;
+    uint32_t cur_seed;
+    uint32_t flags;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bpr;
+    uint32_t reserved;
+};
+static_assert(sizeof(IoAccelResImportInWire) == 32u, "IoAccelResImportInWire must be 32 B");
+
+struct IoAccelResImportOutWire {
+    uint32_t bo_handle;
+    uint32_t vram_pitch;
+    uint64_t bo_size;
+    uint64_t fence_export_token;
+    uint64_t fence_value;
+    uint32_t synced_seed;
+    uint32_t status;
+};
+static_assert(sizeof(IoAccelResImportOutWire) == 40u, "IoAccelResImportOutWire must be 40 B");
+
+struct IoAccelResSyncInWire {
+    uint32_t op;
+    uint32_t flags;
+    uint32_t iosurface_id;
+    uint32_t ioaccel_resource_id;
+    uint32_t cur_seed;
+    uint32_t syncobj_handle;
+    uint64_t fence_export_token;
+    uint64_t fence_value;
+};
+static_assert(sizeof(IoAccelResSyncInWire) == 40u, "IoAccelResSyncInWire must be 40 B");
+
+struct IoAccelResSyncOutWire {
+    uint64_t fence_export_token;
+    uint64_t fence_value;
+    uint32_t synced_seed;
+    uint32_t flags;
+    uint32_t status;
+    uint32_t reserved;
+};
+static_assert(sizeof(IoAccelResSyncOutWire) == 32u, "IoAccelResSyncOutWire must be 32 B");
+
+static uint64_t ioaccel_monotonic_now_ns() {
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+static id _Nullable get_or_create_ioaccel_anchor_device(gm::native::mtl::GarnetDeviceCore &core) {
+    std::lock_guard<std::mutex> lock(core.ioAccelAnchorMutex);
+    if (core.ioAccelAnchorDevice || core.ioAccelAnchorTried) {
+        return core.ioAccelAnchorDevice;
+    }
+    core.ioAccelAnchorTried = true;
+    Class ioDevCls = NSClassFromString(@"MTLIOAccelDevice");
+    if (!ioDevCls) {
+        return nil;
+    }
+    static const char *kAnchorDevClassName = "GarnetPureNativeIoAccelAnchorDevice";
+    Class devCls = objc_getClass(kAnchorDevClassName);
+    if (!devCls) {
+        devCls = objc_allocateClassPair(ioDevCls, kAnchorDevClassName, 0);
+        if (!devCls) {
+            return nil;
+        }
+        objc_registerClassPair(devCls);
+    }
+    io_service_t svc = IOServiceGetMatchingService(
+        kIOMainPortDefault, IOServiceMatching("GarnetAccelerator"));
+    if (!svc) {
+        return nil;
+    }
+    SEL initPortSel = sel_registerName("initWithAcceleratorPort:");
+    typedef id (*InitPortFn)(id, SEL, uint32_t);
+    id devObj = ((InitPortFn)objc_msgSend)([devCls alloc], initPortSel, svc);
+    IOObjectRelease(svc);
+    core.ioAccelAnchorDevice = devObj;
+    return core.ioAccelAnchorDevice;
+}
+
+static id _Nullable create_ioaccel_anchor_texture(id anchorDev,
+                                                  MTLTextureDescriptor *td,
+                                                  IOSurfaceRef surface,
+                                                  NSUInteger plane,
+                                                  uint32_t &outResId) {
+    outResId = 0u;
+    if (!anchorDev || !td || !surface) {
+        return nil;
+    }
+    Class ioTexCls = NSClassFromString(@"MTLIOAccelTexture");
+    if (!ioTexCls) {
+        return nil;
+    }
+    SEL initSel = sel_registerName("initWithDevice:descriptor:iosurface:plane:field:args:argsSize:");
+    if (![ioTexCls instancesRespondToSelector:initSel]) {
+        return nil;
+    }
+    uint8_t args[256];
+    std::memset(args, 0, sizeof(args));
+    typedef id (*InitTexFn)(id, SEL, id, id, IOSurfaceRef, NSUInteger, uint32_t, void *, unsigned long long);
+    id anchor = ((InitTexFn)objc_msgSend)(
+        [ioTexCls alloc], initSel, anchorDev, td, surface, plane, 0u, args,
+        static_cast<unsigned long long>(sizeof(args)));
+    if (!anchor) {
+        return nil;
+    }
+    SEL resIdSel = sel_registerName("resourceID");
+    if (![anchor respondsToSelector:resIdSel]) {
+        return nil;
+    }
+    typedef uint32_t (*ResIdFn)(id, SEL);
+    const uint32_t rid = ((ResIdFn)objc_msgSend)(anchor, resIdSel);
+    if (rid == 0u) {
+        return nil;
+    }
+    outResId = rid;
+    return anchor;
 }
 
 static inline MTLTextureSwizzleChannels gm_identity_swizzle() {
@@ -235,6 +366,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             return nil;
         }
 
+        const bool isWs = gm::native::mtl::is_current_process_window_server();
+        const bool zeroCopyOn = gm::native::native_iosurface_zerocopy_ready(
+            isWs, std::getenv(gm::native::kIosurfaceZeroCopyEnvVar));
         gm::native::IoSurfaceDesc iosDesc;
         iosDesc.iosurface_id = IOSurfaceGetID(surface);
         const uint32_t fourcc = IOSurfaceGetPixelFormat(surface);
@@ -249,8 +383,13 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         iosDesc.mtl_usage = static_cast<uint32_t>(_desc.usage);
         iosDesc.alloc_size = static_cast<uint64_t>(allocSize);
         iosDesc.is_scanout = true;
-        iosDesc.allow_tiled = false; /* Host-staged CPU-coherent linear mirror for M5 */
-        iosDesc.allow_dcc = false;
+        iosDesc.allow_tiled = zeroCopyOn;
+        iosDesc.allow_dcc = zeroCopyOn;
+        iosDesc.prefer_dcc_128b = zeroCopyOn;
+        iosDesc.enforce_x6000_whitelist = zeroCopyOn;
+        if (@available(macOS 11.0, *)) {
+            iosDesc.protection_options = static_cast<uint32_t>(IOSurfaceGetProtectionOptions(surface));
+        }
 
         if (core->surfaceCtxReady) {
             _iosPlan = gm::native::plan_iosurface_import(core->surfaceCtx, iosDesc);
@@ -268,6 +407,156 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         _iosurface = surface;
         CFRetain(_iosurface);
         _hasIoSurface = YES;
+
+        /* Opt-in pure-native ioaccel_vram zero-copy path (default OFF; WS always OFF). */
+        if (zeroCopyOn && core->surfaceCtxReady &&
+            _iosPlan.path == gm::native::IoSurfaceBackingPath::IoAccelVram &&
+            iosDesc.iosurface_id != 0u) {
+            const uint64_t nowNs = ioaccel_monotonic_now_ns();
+            const bool wantStorage = (_desc.usage & gm::native::kMtlTexUsageShaderWrite) != 0u;
+            const bool wantDcc = _iosPlan.dml.dcc_enabled;
+            const uint32_t usageKey =
+                gm::native::ioaccel_neg_usage_key(iosDesc.mtl_usage, wantStorage, wantDcc);
+            core->ioAccelVramCache.set_cap_bytes(
+                isWs ? gm::native::kIoAccelVramCacheCapWsBytes
+                     : gm::native::kIoAccelVramCacheCapAppBytes);
+            const bool negHit = core->ioAccelNegCache.contains(
+                iosDesc.iosurface_id, iosDesc.width, iosDesc.height, iosDesc.bytes_per_row,
+                usageKey, nowNs);
+            const bool admitted = !negHit &&
+                core->ioAccelVramCache.record_sighting_and_should_admit(
+                    iosDesc.iosurface_id, iosDesc.width, iosDesc.height, iosDesc.bytes_per_row,
+                    _iosPlan.dml.min_bo_bytes, nowNs);
+            if (admitted) {
+                id anchorDev = get_or_create_ioaccel_anchor_device(*core);
+                uint32_t resId = 0u;
+                id anchorTex = create_ioaccel_anchor_texture(anchorDev, td, surface, plane, resId);
+                bool importedOk = false;
+                uint32_t importStatusCode = 0u;
+                if (anchorTex && resId != 0u) {
+                    const uint32_t curSeed = IOSurfaceGetSeed(surface);
+                    const bool expectCpu =
+                        (curSeed != 0u) || ((_desc.usage & gm::native::kMtlTexUsageRenderTarget) == 0u);
+                    IoAccelResImportInWire inRec = {};
+                    inRec.iosurface_id = iosDesc.iosurface_id;
+                    inRec.ioaccel_resource_id = resId;
+                    inRec.cur_seed = curSeed;
+                    inRec.flags = _iosPlan.kernel_import_flags |
+                                  (expectCpu ? gm::native::kIoAccelImportExpectCpuContents : 0u);
+                    inRec.width = iosDesc.width;
+                    inRec.height = iosDesc.height;
+                    inRec.bpr = iosDesc.bytes_per_row;
+                    inRec.reserved = 0u;
+
+                    IoAccelResImportOutWire outRec = {};
+                    size_t outSz = sizeof(outRec);
+                    std::string ierr;
+                    gm::native::NativeBuffer importedBo{};
+                    bool kextOk = false;
+                    {
+                        std::lock_guard<std::mutex> runLock(core->runnerMutex);
+                        if (core->runner && core->runner->is_initialized()) {
+                            kextOk = core->runner->call_kext_struct(
+                                gm::native::kIoAccelResImportSelector,
+                                &inRec, sizeof(inRec), &outRec, &outSz, ierr);
+                        }
+                    }
+                    importStatusCode = outRec.status & gm::native::kIoAccelStatusCodeMask;
+                    bool boHandleDisposed = false;
+                    if (kextOk && outSz == sizeof(outRec) && outRec.bo_handle != 0u) {
+                        gm::native::IoAccelVramSurfaceState st{};
+                        st.iosurface_id = iosDesc.iosurface_id;
+                        st.ioaccel_resource_id = resId;
+                        const bool allowTiled =
+                            (_iosPlan.kernel_import_flags & gm::native::kIoAccelImportAllowTiled64k2d) != 0u;
+                        const bool allowDcc =
+                            (_iosPlan.kernel_import_flags & gm::native::kIoAccelImportAllowDcc64k2d) != 0u;
+                        if (st.apply_import_result(
+                                outRec.status, outRec.synced_seed, allowTiled, allowDcc,
+                                iosDesc.width, iosDesc.height, iosDesc.bytes_per_elem,
+                                outRec.vram_pitch, outRec.bo_size)) {
+                            gm::native::NativeTextureDesc impDesc = make_native_tex_desc(_desc);
+                            impDesc.linear = (st.swizzle_mode == gm::native::kAddr3Linear);
+                            impDesc.force_sw_64kb_2d = (st.swizzle_mode == gm::native::kAddr3_64KB_2D);
+                            impDesc.allow_dcc = st.dcc_enabled;
+                            impDesc.scanout = true;
+                            gm::native::NativeSurfaceLayout impLayout{};
+                            uint32_t linPitchPx = 0u;
+                            uint64_t linSliceBytes = 0ull;
+                            if (core->surfaceCtx.compute_layout(impDesc, impLayout, ierr) &&
+                                gm::native::validate_ioaccel_vram_layout_bounds(
+                                    impLayout.is_linear, _desc.width, _desc.height, _desc.bpe,
+                                    impLayout.total_size, outRec.vram_pitch, outRec.bo_size,
+                                    &linPitchPx, &linSliceBytes)) {
+                                if (impLayout.is_linear) {
+                                    impLayout.surf_pitch = linPitchPx;
+                                    impLayout.surf_size = linSliceBytes;
+                                    impLayout.surf_slice_size = linSliceBytes;
+                                    impLayout.total_size = linSliceBytes;
+                                }
+                                impLayout.gfx12_dcc_enabled = st.dcc_enabled;
+                                impLayout.dcc_max_compressed_block_size =
+                                    st.dcc_enabled ? static_cast<uint32_t>(st.dcc_max_block) : 0u;
+                                const uint64_t impAlign = std::max<uint64_t>(
+                                    impLayout.alignment,
+                                    impLayout.is_linear ? 4096ull : 65536ull);
+                                bool boOk = false;
+                                {
+                                    std::lock_guard<std::mutex> runLock(core->runnerMutex);
+                                    if (core->runner && core->runner->is_initialized()) {
+                                        boOk = core->runner->import_ioaccel_vram_buffer(
+                                            outRec.bo_handle, outRec.bo_size, impAlign,
+                                            st.dcc_enabled, importedBo, ierr, &boHandleDisposed);
+                                    }
+                                }
+                                if (boOk) {
+                                    _bo = importedBo;
+                                    _ownsBO = YES;
+                                    _surfaceLayout = impLayout;
+                                    _desc.prefer_linear = impLayout.is_linear;
+                                    const uint32_t linAlign =
+                                        _desc.prefer_linear ? gm::native::mtl::kGfx12LinearRowAlign : 1u;
+                                    std::string lerr;
+                                    (void)gm::native::mtl::compute_linear_texture_layout(
+                                        _desc, linAlign, _linearLayout, lerr);
+                                    if (impLayout.is_linear && !_linearLayout.mips.empty()) {
+                                        _linearLayout.mips[0].pitch_bytes = outRec.vram_pitch;
+                                        _linearLayout.mips[0].slice_bytes = linSliceBytes;
+                                        _linearLayout.mips[0].total_bytes = linSliceBytes;
+                                        _linearLayout.slice_stride_bytes = linSliceBytes;
+                                        _linearLayout.total_bytes = linSliceBytes;
+                                    }
+                                    _isIoAccelVram = YES;
+                                    _ioAccelAnchorTexture = anchorTex;
+                                    _ioAccelState = st;
+                                    _core = std::move(core);
+                                    _device = device;
+                                    _framebufferOnly = NO;
+                                    _label = nil;
+                                    importedOk = true;
+                                    return self;
+                                }
+                            }
+                        }
+                        if (!importedOk && !boHandleDisposed) {
+                            std::lock_guard<std::mutex> runLock(core->runnerMutex);
+                            if (core->runner && core->runner->is_initialized()) {
+                                core->runner->free_kext_bo_handle(outRec.bo_handle);
+                            }
+                        }
+                    }
+                }
+                if (!importedOk) {
+                    core->ioAccelVramCache.invalidate(iosDesc.iosurface_id);
+                    const uint64_t ttlNs =
+                        (importStatusCode == 7u) ? gm::native::kIoAccelNegUnsupportedTtlNs
+                                                 : gm::native::kIoAccelNegTransientTtlNs;
+                    core->ioAccelNegCache.record(
+                        iosDesc.iosurface_id, iosDesc.width, iosDesc.height, iosDesc.bytes_per_row,
+                        usageKey, ttlNs, nowNs);
+                }
+            }
+        }
     }
 
     /* Compute linear layout matching GFX12 CB/SDMA 256B row alignment. */
@@ -887,8 +1176,124 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     return YES;
 }
 
-/* ---- IOSurface host<->GPU staging sync ---- */
+/* ---- IOSurface host<->GPU staging sync & ioaccel_vram selector 60 ---- */
+- (GarnetNativeTexture *)gmIoAccelRootTexture {
+    GarnetNativeTexture *cur = self;
+    while (cur->_parentTexture != nil) {
+        cur = cur->_parentTexture;
+    }
+    return cur;
+}
+
+- (BOOL)gmIsIoAccelVram {
+    return [self gmIoAccelRootTexture]->_isIoAccelVram;
+}
+
+- (BOOL)gmConsumeIoAccelNeedsGl2Inv {
+    GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+    if (!root->_isIoAccelVram) return NO;
+    std::lock_guard<std::mutex> lock(root->_ioAccelStateMu);
+    return root->_ioAccelState.consume_gl2_inv() ? YES : NO;
+}
+
+- (BOOL)gmSyncIoAccelSeedWithSkipPageon:(BOOL)skipPageon
+                               forWrite:(BOOL)forWrite
+                                  error:(NSError * _Nullable * _Nullable)error {
+    GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+    if (root != self) {
+        return [root gmSyncIoAccelSeedWithSkipPageon:skipPageon forWrite:forWrite error:error];
+    }
+    if (error) *error = nil;
+    if (!_isIoAccelVram || !_iosurface || !_core) {
+        return NO;
+    }
+    IoAccelResSyncInWire inRec = {};
+    inRec.op = gm::native::kIoAccelSyncOpSyncSeed;
+    inRec.flags = gm::native::IoAccelVramSurfaceState::build_sync_seed_flags(
+        skipPageon != NO, forWrite != NO);
+    {
+        std::lock_guard<std::mutex> lock(_ioAccelStateMu);
+        inRec.iosurface_id = _ioAccelState.iosurface_id;
+        inRec.ioaccel_resource_id = _ioAccelState.ioaccel_resource_id;
+    }
+    inRec.cur_seed = IOSurfaceGetSeed(_iosurface);
+
+    IoAccelResSyncOutWire outRec = {};
+    size_t outSz = sizeof(outRec);
+    std::string serr;
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner && _core->runner->is_initialized()) {
+            ok = _core->runner->call_kext_struct(
+                gm::native::kIoAccelResSyncStateSelector,
+                &inRec, sizeof(inRec), &outRec, &outSz, serr);
+        }
+    }
+    if (!ok || outSz != sizeof(outRec) || outRec.status != 0u) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                4, [NSString stringWithFormat:@"ioaccel_vram SYNC_SEED failed (status=%u): %s",
+                                              outRec.status, serr.c_str()]);
+        }
+        return NO;
+    }
+    std::lock_guard<std::mutex> lock(_ioAccelStateMu);
+    _ioAccelState.apply_sync_seed_result(outRec.flags, outRec.synced_seed);
+    if (forWrite) {
+        _ioAccelState.note_gpu_write_submitted();
+    }
+    return YES;
+}
+
+- (BOOL)gmPublishIoAccelWriteWithError:(NSError * _Nullable * _Nullable)error {
+    GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+    if (root != self) {
+        return [root gmPublishIoAccelWriteWithError:error];
+    }
+    if (error) *error = nil;
+    if (!_isIoAccelVram || !_iosurface || !_core) {
+        return NO;
+    }
+    IoAccelResSyncInWire inRec = {};
+    inRec.op = gm::native::kIoAccelSyncOpPublishWrite;
+    inRec.flags = 0u;
+    {
+        std::lock_guard<std::mutex> lock(_ioAccelStateMu);
+        inRec.iosurface_id = _ioAccelState.iosurface_id;
+        inRec.ioaccel_resource_id = _ioAccelState.ioaccel_resource_id;
+    }
+    inRec.cur_seed = IOSurfaceGetSeed(_iosurface);
+
+    IoAccelResSyncOutWire outRec = {};
+    size_t outSz = sizeof(outRec);
+    std::string serr;
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner && _core->runner->is_initialized()) {
+            ok = _core->runner->call_kext_struct(
+                gm::native::kIoAccelResSyncStateSelector,
+                &inRec, sizeof(inRec), &outRec, &outSz, serr);
+        }
+    }
+    if (!ok || outSz != sizeof(outRec) || outRec.status != 0u) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                4, [NSString stringWithFormat:@"ioaccel_vram PUBLISH_WRITE failed (status=%u): %s",
+                                              outRec.status, serr.c_str()]);
+        }
+        return NO;
+    }
+    std::lock_guard<std::mutex> lock(_ioAccelStateMu);
+    _ioAccelState.apply_publish_write_ok(outRec.synced_seed);
+    return YES;
+}
+
 - (BOOL)gmSyncFromIoSurfaceWithError:(NSError * _Nullable * _Nullable)error {
+    if ([self gmIsIoAccelVram]) {
+        return [self gmSyncIoAccelSeedWithSkipPageon:NO forWrite:NO error:error];
+    }
     if (!_hasIoSurface || !_iosurface || !_bo.cpu || _linearLayout.mips.empty()) {
         return NO;
     }
@@ -926,6 +1331,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 
 - (BOOL)gmSyncToIoSurfaceWithError:(NSError * _Nullable * _Nullable)error {
+    if ([self gmIsIoAccelVram]) {
+        return [self gmPublishIoAccelWriteWithError:error];
+    }
     if (!_hasIoSurface || !_iosurface || !_bo.cpu || _linearLayout.mips.empty()) {
         return NO;
     }
@@ -1016,7 +1424,60 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
       fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice {
-    if (!pixelBytes || !_bo.cpu || !_desc.prefer_linear) {
+    if (!pixelBytes) {
+        return;
+    }
+    if ([self gmIsIoAccelVram]) {
+        GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+        bool needSync = false;
+        bool isCompressedOrTiled = false;
+        {
+            std::lock_guard<std::mutex> lock(root->_ioAccelStateMu);
+            needSync = root->_ioAccelState.requires_cpu_read_sync();
+            isCompressedOrTiled =
+                root->_ioAccelState.dcc_enabled || (root->_ioAccelState.swizzle_mode != gm::native::kAddr3Linear);
+        }
+        if (needSync) {
+            if (![root gmPublishIoAccelWriteWithError:nil]) {
+                return;
+            }
+        }
+        /* Fail closed on tiled/DCC ioaccel_vram without CPU linear resolve: zero silent dirty read. */
+        if (isCompressedOrTiled || !root->_iosurface || level != 0 || slice != 0 || region.size.depth != 1) {
+            return;
+        }
+        if (IOSurfaceLock(root->_iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+            void *base = IOSurfaceGetBaseAddressOfPlane(root->_iosurface, root->_iosurfacePlane);
+            const size_t allocSize = IOSurfaceGetAllocSize(root->_iosurface);
+            const uintptr_t surfBase = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(root->_iosurface));
+            const uintptr_t planeBase = reinterpret_cast<uintptr_t>(base);
+            const uint64_t copyRow = static_cast<uint64_t>(region.size.width) * _desc.bpe;
+            const uint64_t endY = static_cast<uint64_t>(region.origin.y) + region.size.height;
+            const uint64_t endX = static_cast<uint64_t>(region.origin.x) + region.size.width;
+            size_t planeOff = 0u;
+            const uint64_t span = (static_cast<uint64_t>(root->_desc.height - 1u) * root->_iosBytesPerRow) +
+                                  static_cast<uint64_t>(root->_desc.width) * root->_desc.bpe;
+            if (base && endX <= _desc.width && endY <= _desc.height &&
+                (bytesPerRow == 0 || bytesPerRow >= copyRow) &&
+                gm::native::iosurface_locked_plane_bounds_ok(
+                    surfBase, planeBase, span, allocSize, &planeOff)) {
+                const uint64_t dstStride = bytesPerRow ? static_cast<uint64_t>(bytesPerRow) : copyRow;
+                const auto *src = static_cast<const uint8_t *>(base);
+                auto *dst = static_cast<uint8_t *>(pixelBytes);
+                for (uint64_t y = 0; y < region.size.height; ++y) {
+                    std::memcpy(dst + y * dstStride,
+                                src + (region.origin.y + y) * root->_iosBytesPerRow +
+                                    region.origin.x * _desc.bpe,
+                                static_cast<size_t>(copyRow));
+                }
+                std::lock_guard<std::mutex> lock(root->_ioAccelStateMu);
+                root->_ioAccelState.note_cpu_sync_completed();
+            }
+            IOSurfaceUnlock(root->_iosurface, kIOSurfaceLockReadOnly, nullptr);
+        }
+        return;
+    }
+    if (!_bo.cpu || !_desc.prefer_linear) {
         return;
     }
     cpu_barrier_acquire();

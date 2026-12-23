@@ -900,6 +900,14 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         }
     }
 
+    if (spec.emit_pre_pass_gl2_inv) {
+        if (!gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_HOST_VISIBLE,
+                                        false, false, false)) {
+            out_result.error = "pre-pass GL2_INV barrier emission failed";
+            return false;
+        }
+    }
+
     for (const auto &ts : spec.start_timestamps) {
         if (!gm_native_gfx_emit_timestamp_sample(
                 &chain, ts.dst_gpu_va, ts.with_barrier, ts.inv_l2)) {

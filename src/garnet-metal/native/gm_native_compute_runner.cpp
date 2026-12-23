@@ -699,6 +699,129 @@ bool NativeComputeRunner::import_host_buffer(void *user_ptr,
 #endif
 }
 
+bool NativeComputeRunner::import_ioaccel_vram_buffer(uint32_t kms_handle,
+                                                     uint64_t bo_size,
+                                                     uint64_t alignment,
+                                                     bool has_dcc,
+                                                     NativeBuffer &out_buf,
+                                                     std::string &out_error,
+                                                     bool *out_handle_consumed) {
+    out_buf = {};
+    if (out_handle_consumed) {
+        *out_handle_consumed = false;
+    }
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)kms_handle; (void)bo_size; (void)alignment; (void)has_dcc;
+    out_error = "import_ioaccel_vram_buffer requires macOS Darwin DRM";
+    return false;
+#else
+    if (!initialized_ || !impl_ || !impl_->drm_dev || kms_handle == 0u || bo_size == 0ull) {
+        out_error = "invalid ioaccel_vram buffer import state or arguments";
+        return false;
+    }
+    const uint64_t eff_size = align_up_u64(bo_size, kPageBytes);
+    if (eff_size == 0ull) {
+        out_error = "ioaccel_vram buffer size overflow";
+        return false;
+    }
+    struct ac_drm_bo bo = {};
+    const int rc = ac_drm_darwin_bo_import_handle(impl_->drm_dev, kms_handle, eff_size, &bo);
+    if (rc == -EEXIST) {
+        if (out_handle_consumed) {
+            *out_handle_consumed = true;
+        }
+        out_error = "ac_drm_darwin_bo_import_handle failed: EEXIST";
+        return false;
+    }
+    if (rc != 0 || !bo.abo) {
+        out_error = "ac_drm_darwin_bo_import_handle failed";
+        return false;
+    }
+    if (out_handle_consumed) {
+        *out_handle_consumed = true;
+    }
+    const uint64_t eff_align = std::max<uint64_t>(alignment, kPageBytes);
+    uint64_t gpu_va = 0ull;
+    amdgpu_va_handle va_handle = nullptr;
+    if (ac_drm_va_range_alloc(impl_->drm_dev, amdgpu_gpu_va_range_general, eff_size,
+                              eff_align, 0ull, &gpu_va, &va_handle, 0u) != 0) {
+        ac_drm_bo_free(impl_->drm_dev, bo);
+        out_error = "ac_drm_va_range_alloc failed for ioaccel_vram buffer";
+        return false;
+    }
+    /* Always map GPU PTE writable (AMDGPU_VM_PAGE_WRITEABLE) per docs/INVARIANTS.md. */
+    const uint64_t vm_flags =
+        AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC;
+    if (ac_drm_bo_va_op_raw(impl_->drm_dev, kms_handle, 0ull, eff_size,
+                            gpu_va, vm_flags, AMDGPU_VA_OP_MAP) != 0) {
+        ac_drm_va_range_free(va_handle);
+        ac_drm_bo_free(impl_->drm_dev, bo);
+        out_error = "ac_drm_bo_va_op_raw(MAP) failed for ioaccel_vram buffer";
+        return false;
+    }
+    out_buf.gpu_va = gpu_va;
+    out_buf.mapped_va = gpu_va;
+    out_buf.mapped_size = eff_size;
+    out_buf.size = eff_size;
+    out_buf.cpu = nullptr;
+    out_buf.kms_handle = kms_handle;
+    out_buf.bo_opaque = bo.abo;
+    out_buf.va_opaque = va_handle;
+    out_buf.is_vram = true;
+    out_buf.has_gfx12_dcc = has_dcc;
+    allocated_bytes_ += out_buf.size;
+    return true;
+#endif
+}
+
+void NativeComputeRunner::free_kext_bo_handle(uint32_t kms_handle) {
+#if !defined(__APPLE__) || !defined(HAVE_AMDGPU_DARWIN)
+    (void)kms_handle;
+#else
+    if (kms_handle == 0u || !initialized_ || !impl_ || !impl_->drm_dev) {
+        return;
+    }
+    if (struct acd_kext *k = ac_drm_darwin_kext(impl_->drm_dev, nullptr)) {
+        (void)acd_kext_bo_free(k, kms_handle);
+    }
+#endif
+}
+
+bool NativeComputeRunner::call_kext_struct(uint32_t selector,
+                                           const void *in_buf,
+                                           size_t in_size,
+                                           void *out_buf,
+                                           size_t *io_out_size,
+                                           std::string &out_error) {
+#if !defined(__APPLE__) || !defined(HAVE_AMDGPU_DARWIN)
+    (void)selector; (void)in_buf; (void)in_size; (void)out_buf; (void)io_out_size;
+    out_error = "call_kext_struct requires macOS Darwin kext";
+    return false;
+#else
+    if (!initialized_ || !impl_ || !impl_->drm_dev) {
+        out_error = "runner not initialized for kext call";
+        return false;
+    }
+    struct acd_kext *k = ac_drm_darwin_kext(impl_->drm_dev, nullptr);
+    if (!k) {
+        out_error = "Darwin kext handle unavailable";
+        return false;
+    }
+    const int rc = acd_kext_call(k, selector,
+                                 nullptr, 0u,
+                                 in_buf, in_size,
+                                 nullptr, nullptr,
+                                 out_buf, io_out_size);
+    if (rc != 0) {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "acd_kext_call(sel=%u) failed: %d", selector, rc);
+        out_error = msg;
+        return false;
+    }
+    return true;
+#endif
+}
+
 void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
     const uint64_t sz = buf.size;
     free_internal_bo(buf);

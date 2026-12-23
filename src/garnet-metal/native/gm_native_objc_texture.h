@@ -134,6 +134,12 @@ __attribute__((visibility("hidden")))
 - (nullable void *)gmCpuPointer;
 - (BOOL)gmIsLinear;
 - (BOOL)gmHasIoSurface;
+- (BOOL)gmIsIoAccelVram;
+- (BOOL)gmConsumeIoAccelNeedsGl2Inv;
+- (BOOL)gmSyncIoAccelSeedWithSkipPageon:(BOOL)skipPageon
+                               forWrite:(BOOL)forWrite
+                                  error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmPublishIoAccelWriteWithError:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmHasHiZ;
 - (uint64_t)gmHiZGpuVA;
 - (uint64_t)gmHiZMetadataVA;
