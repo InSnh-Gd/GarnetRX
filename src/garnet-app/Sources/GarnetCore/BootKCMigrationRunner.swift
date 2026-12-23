@@ -459,6 +459,7 @@ public enum BootKCMigrationRunner {
         let ocDir = resolvedConfig.deletingLastPathComponent()
         let fm = FileManager.default
 
+        try OpenCoreValidator.rejectIfVaulted(ocDir: ocDir)
         try rejectSymlinkPath(ocDir.path)
         try rejectSymlinkPath(resolvedConfig.path)
 
@@ -666,6 +667,7 @@ public enum BootKCMigrationRunner {
         }
 
         let resolvedConfig = try OpenCoreValidator.resolveConfigURL(from: configURL)
+        try OpenCoreValidator.rejectIfVaulted(ocDir: resolvedConfig.deletingLastPathComponent())
         let resolvedStatePath = resolvedStatePath(env: env, explicitStatePath: statePath)
         let persisted = try BootKCMigrator.loadPersistedState(from: resolvedStatePath, requireRootOwnership: requireRoot)
         let currentState = persisted?.state ?? .notStarted
@@ -938,6 +940,7 @@ public enum BootKCMigrationRunner {
         }
 
         let resolvedConfig = try OpenCoreValidator.resolveConfigURL(from: configURL)
+        try OpenCoreValidator.rejectIfVaulted(ocDir: resolvedConfig.deletingLastPathComponent())
         let resolvedStatePath = resolvedStatePath(env: env, explicitStatePath: statePath)
         guard let persisted = try BootKCMigrator.loadPersistedState(from: resolvedStatePath, requireRootOwnership: requireRoot) else {
             throw BootKCMigrationError.invalidStateTransition(

@@ -299,6 +299,7 @@ static const CHAR16 kEspStatusName[] = u"GarnetRecoverEspStatus";
 static const CHAR16 kPreGarnetPath[] = u"\\EFI\\OC\\config.plist.garnet-pre-garnet";
 static const CHAR16 kConfigPath[] = u"\\EFI\\OC\\config.plist";
 static const CHAR16 kSnapshotPath[] = u"\\EFI\\OC\\config.plist.garnet-before-recover";
+static const CHAR16 kVaultPath[] = u"\\EFI\\OC\\vault.plist";
 
 static void print_str(EFI_SYSTEM_TABLE *st, const CHAR16 *s) {
     if (st && st->ConOut && st->ConOut->OutputString) {
@@ -764,6 +765,22 @@ static bool esp_kext_exists_cb(
     return false;
 }
 
+/* OpenCore verifies EFI/OC against vault.plist whenever that file exists, so writing anything
+ * there would stop the next boot, this tool included. Only a definite "not found" allows writes. */
+static bool esp_is_vaulted(EFI_SYSTEM_TABLE *st, EFI_FILE_PROTOCOL *root) {
+    EFI_FILE_PROTOCOL *file = NULL;
+    const EFI_STATUS rc = root->Open(root, &file, kVaultPath, EFI_FILE_MODE_READ, 0u);
+    if (rc == EFI_NOT_FOUND) {
+        return false;
+    }
+    if (rc == EFI_SUCCESS && file != NULL && file->Close) {
+        (void)file->Close(file);
+    }
+    print_str(st, u"OpenCore is vaulted (EFI/OC/vault.plist exists or could not be ruled out).\r\n");
+    print_str(st, u"Changing any file would stop OpenCore from booting; ESP remains untouched.\r\n");
+    return true;
+}
+
 static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_handle) {
     print_str(st, u"Restoring validated OpenCore baseline on the booted ESP...\r\n");
 
@@ -786,6 +803,11 @@ static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_han
     uint8_t *verify = NULL;
     size_t verify_len = 0u;
     const char *result = GARNET_ESP_STATUS_ERROR;
+
+    if (esp_is_vaulted(st, root)) {
+        result = GARNET_ESP_STATUS_SKIPPED_VAULTED;
+        goto done;
+    }
 
     rc = read_file(
         st->BootServices,
@@ -944,6 +966,12 @@ static EFI_STATUS patch_booted_esp_small_bar(EFI_SYSTEM_TABLE *st, EFI_HANDLE im
     size_t patched_len = 0u;
     uint8_t *verify = NULL;
     size_t verify_len = 0u;
+
+    if (esp_is_vaulted(st, root)) {
+        print_str(st, u"Set ResizeAppleGpuBars to 0 from another system, then generate and sign the vault again.\r\n");
+        rc = EFI_DEVICE_ERROR;
+        goto done;
+    }
 
     rc = read_file(
         st->BootServices,
@@ -1211,6 +1239,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             if (ascii_equal(esp_status, GARNET_ESP_STATUS_SKIPPED_NO_BACKUP)) {
                 print_str(SystemTable, u"      No pre-Garnet baseline was found; after booting run:\r\n");
                 print_str(SystemTable, u"      sudo garnetctl restore-oc --strip-only --config /Volumes/EFI/EFI/OC/config.plist\r\n");
+            } else if (ascii_equal(esp_status, GARNET_ESP_STATUS_SKIPPED_VAULTED)) {
+                print_str(SystemTable, u"      The vaulted ESP was not changed. To remove Garnet from OpenCore, turn the\r\n");
+                print_str(SystemTable, u"      vault off or edit config.plist and generate and sign the vault again.\r\n");
             } else if (ascii_equal(esp_status, GARNET_ESP_STATUS_SKIPPED_INVALID_BACKUP)) {
                 print_str(SystemTable, u"      The baseline was invalid; after booting run:\r\n");
                 print_str(SystemTable, u"      sudo garnetctl restore-oc --strip-only --config /Volumes/EFI/EFI/OC/config.plist\r\n");

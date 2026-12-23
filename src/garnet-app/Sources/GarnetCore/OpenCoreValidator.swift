@@ -597,6 +597,7 @@ public enum OpenCoreValidator {
         powerOptions: PowerFeatureOptions
     ) throws -> PowerOptionsUpdateResult {
         let configURL = try resolveConfigURL(from: targetURL)
+        try rejectIfVaulted(ocDir: configURL.deletingLastPathComponent())
         let rawData = try Data(contentsOf: configURL)
         let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
         guard var root = plistAny as? [String: Any] else {
@@ -828,6 +829,7 @@ public enum OpenCoreValidator {
         displayOptions: DisplayFeatureOptions
     ) throws -> DisplayOptionsUpdateResult {
         let configURL = try resolveConfigURL(from: targetURL)
+        try rejectIfVaulted(ocDir: configURL.deletingLastPathComponent())
         let rawData = try Data(contentsOf: configURL)
         let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
         guard var root = plistAny as? [String: Any] else {
@@ -941,6 +943,7 @@ public enum OpenCoreValidator {
         enabled: Bool
     ) throws -> MultiDisplayToggleResult {
         let configURL = try resolveConfigURL(from: targetURL)
+        try rejectIfVaulted(ocDir: configURL.deletingLastPathComponent())
         let rawData = try Data(contentsOf: configURL)
         let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
         guard var root = plistAny as? [String: Any] else {
@@ -1046,6 +1049,7 @@ public enum OpenCoreValidator {
     ) throws -> OpenCoreSIPUpdateResult {
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
+        try rejectIfVaulted(ocDir: configURL.deletingLastPathComponent())
         let rawData = try Data(contentsOf: configURL)
         let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
         guard var root = plistAny as? [String: Any] else {
@@ -1316,6 +1320,13 @@ public enum OpenCoreValidator {
         }
 
         var findings: [OpenCoreFinding] = []
+        if isVaulted(ocDir: configURL.deletingLastPathComponent()) {
+            findings.append(OpenCoreFinding(
+                severity: .error,
+                keyPath: "EFI/OC/vault.plist",
+                message: "OpenCore is vaulted: Garnet cannot change this ESP, and any manual edit needs the vault generated and signed again."
+            ))
+        }
 
         // 1. Kernel -> Add checks (placement contrast, GarnetPCIBarCompat, AMFIAnchor & optional BootKC ordering)
         let kernelAdd = ((root["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
@@ -2230,6 +2241,23 @@ public enum OpenCoreValidator {
         )
     }
 
+    public static let vaultFilename = "vault.plist"
+
+    static func isVaulted(ocDir: URL) -> Bool {
+        var st = stat()
+        return lstat(ocDir.appendingPathComponent(vaultFilename).path, &st) == 0
+    }
+
+    /// OpenCore verifies every file against vault.plist whenever that file exists, whatever
+    /// Misc -> Security -> Vault says, so changing anything under EFI/OC would stop the boot,
+    /// GarnetRecover.efi included. Every ESP write calls this first.
+    static func rejectIfVaulted(ocDir: URL) throws {
+        guard isVaulted(ocDir: ocDir) else { return }
+        throw OpenCoreConfigureError.failed(
+            "\(ocDir.appendingPathComponent(vaultFilename).path) exists, so this OpenCore is vaulted and any change under EFI/OC would stop it from booting. Nothing was changed. Either turn the vault off (Misc -> Security -> Vault = Optional, then remove vault.plist and vault.sig) and retry, or retry that way and afterwards generate and sign the vault again."
+        )
+    }
+
     /// Resolve a user-selected EFI/OC directory or config.plist file without touching symlinks.
     public static func resolveConfigURL(from targetURL: URL) throws -> URL {
         let std = targetURL.standardizedFileURL
@@ -2279,6 +2307,7 @@ public enum OpenCoreValidator {
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
         let ocDir = configURL.deletingLastPathComponent()
+        try rejectIfVaulted(ocDir: ocDir)
         let kextsDir = ocDir.appendingPathComponent("Kexts")
         let toolsDir = ocDir.appendingPathComponent("Tools")
         try rejectSymlink(at: kextsDir)
@@ -2763,6 +2792,7 @@ public enum OpenCoreValidator {
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
         let ocDir = configURL.deletingLastPathComponent()
+        try rejectIfVaulted(ocDir: ocDir)
         let kextsDir = ocDir.appendingPathComponent("Kexts")
         let toolsDir = ocDir.appendingPathComponent("Tools")
         try rejectSymlink(at: kextsDir)

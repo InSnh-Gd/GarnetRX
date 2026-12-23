@@ -2567,6 +2567,9 @@ public enum SystemDiskInstaller {
     }
 
     public static func exportPCIBarCompat(fromPayload payloadURL: URL, toDestination destDir: URL) throws -> URL {
+        // destDir is usually EFI/OC/Kexts or EFI/OC/Tools.
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir.deletingLastPathComponent())
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir)
         let src = payloadURL.appendingPathComponent("optional/GarnetPCIBarCompat.kext")
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: src.path, isDirectory: &isDir), isDir.boolValue else {
@@ -2579,6 +2582,9 @@ public enum SystemDiskInstaller {
     }
 
     public static func exportRecoverEFI(fromPayload payloadURL: URL, toDestination destDir: URL) throws -> URL {
+        // destDir is usually EFI/OC/Kexts or EFI/OC/Tools.
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir.deletingLastPathComponent())
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir)
         let src = payloadURL.appendingPathComponent("optional/GarnetRecover.efi")
         try assertNotSymlink(url: src)
         var isDir: ObjCBool = false
@@ -2597,6 +2603,9 @@ public enum SystemDiskInstaller {
     }
 
     public static func exportAnchorInjector(fromPayload payloadURL: URL, toDestination destDir: URL) throws -> URL {
+        // destDir is usually EFI/OC/Kexts or EFI/OC/Tools.
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir.deletingLastPathComponent())
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir)
         let src = payloadURL.appendingPathComponent("optional/GarnetAnchorInjector.kext")
         try assertNotSymlink(url: src)
         var isDir: ObjCBool = false
@@ -2610,6 +2619,9 @@ public enum SystemDiskInstaller {
     }
 
     public static func exportAMFIAnchor(fromPayload payloadURL: URL, toDestination destDir: URL) throws -> URL? {
+        // destDir is usually EFI/OC/Kexts or EFI/OC/Tools.
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir.deletingLastPathComponent())
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir)
         let src = payloadURL.appendingPathComponent("optional/AMFIAnchor.kext")
         try assertNotSymlink(url: src)
         var isDir: ObjCBool = false

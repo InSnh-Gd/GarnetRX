@@ -8626,6 +8626,53 @@ struct GarnetCoreTestsRunner {
         }
     }
 
+    static func runVaultRefusalTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("efi-vault")
+        let oc = root.appendingPathComponent("EFI/OC")
+        try fm.createDirectory(at: oc, withIntermediateDirectories: true)
+        let cfg = oc.appendingPathComponent("config.plist")
+        try writePlist(makeOCPlist(), to: cfg)
+        try writePlist(makeOCPlist(), to: oc.appendingPathComponent(OpenCoreValidator.baselineBackupFilename))
+        try writeESPKext("GarnetPCIBarCompat.kext", in: oc, bundleID: "org.garnet.pcibarcompat")
+        try Data("vault".utf8).write(to: oc.appendingPathComponent("vault.plist"))
+        let payload = tempRoot.appendingPathComponent("vault-payload")
+        try fm.createDirectory(at: payload.appendingPathComponent("optional"), withIntermediateDirectories: true)
+        try makeSyntheticPE32PlusEFI().write(to: payload.appendingPathComponent("optional/GarnetRecover.efi"))
+
+        func snapshot() -> [String: Data] {
+            var files: [String: Data] = [:]
+            for case let rel as String in fm.enumerator(atPath: oc.path)! {
+                files[rel] = (try? Data(contentsOf: oc.appendingPathComponent(rel))) ?? Data()
+            }
+            return files
+        }
+        let before = snapshot()
+        let env = HostEnvironment(sysRoot: tempRoot.appendingPathComponent("vault-sysroot"))
+        let entries: [(String, () throws -> Void)] = [
+            ("power options", { _ = try OpenCoreValidator.setPowerOptions(targetURL: cfg, powerOptions: .init()) }),
+            ("display options", { _ = try OpenCoreValidator.setDisplayOptions(targetURL: cfg, displayOptions: .init()) }),
+            ("multi-display", { _ = try OpenCoreValidator.setMultiDisplay(targetURL: cfg, enabled: false) }),
+            ("BootKC SIP", { _ = try OpenCoreValidator.setBootKCSipFsMode(targetURL: cfg, unlockFs: true) }),
+            ("configure", { _ = try OpenCoreValidator.configure(targetURL: cfg, mode: .modeSmall, payloadURL: nil) }),
+            ("restore", { _ = try OpenCoreValidator.restore(targetURL: cfg) }),
+            ("strip-only restore", { _ = try OpenCoreValidator.restore(targetURL: cfg, stripOnly: true) }),
+            ("recovery slot", { _ = try BootKCMigrationRunner.prepareESPRecoverySlot(configURL: cfg, payloadURL: payload) }),
+            ("stage BootKC", { _ = try BootKCMigrationRunner.stageBootKC(configURL: cfg, payloadURL: payload, allowNonRootSandbox: true, env: env) }),
+            ("tighten SIP", { _ = try BootKCMigrationRunner.tightenFullSIP(configURL: cfg, allowNonRootSandbox: true, env: env) }),
+            ("export recovery tool", { _ = try SystemDiskInstaller.exportRecoverEFI(fromPayload: payload, toDestination: oc.appendingPathComponent("Tools")) })
+        ]
+        for (name, entry) in entries {
+            var message = ""
+            do { try entry() } catch { message = "\(error)" }
+            check("vaulted OpenCore: \(name) refuses and changes nothing",
+                  message.contains("vault.plist") && snapshot() == before, detail: message)
+        }
+        let report = try OpenCoreValidator.validate(configURL: cfg, mode: .full)
+        check("vaulted OpenCore: validate reports an error",
+              !report.valid && report.findings.contains { $0.keyPath == "EFI/OC/vault.plist" && $0.severity == .error })
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -8641,6 +8688,7 @@ struct GarnetCoreTestsRunner {
             try runOpenCoreConfigureTests(tempRoot: tempRoot)
             try runBaselineRotationTests(tempRoot: tempRoot)
             try runRestoreMissingKextTests(tempRoot: tempRoot)
+            try runVaultRefusalTests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runSIP0003AndRebuildAuxTests(tempRoot: tempRoot)
             try runBootKCFullSIPTests(tempRoot: tempRoot)

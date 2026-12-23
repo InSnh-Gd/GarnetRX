@@ -243,12 +243,34 @@ path_is_unrestricted_subtree() {  # $1 bundle_path
     return 0
 }
 
+# OpenCore verifies EFI/OC against vault.plist whenever that file exists, so changing anything
+# in a vaulted folder would stop the next boot.
+oc_is_vaulted() {  # $1 OC directory
+    [ -e "$1/vault.plist" ] || [ -L "$1/vault.plist" ]
+}
+
+esp_vaulted() {
+    local oc=""
+    if [ -n "$ESP_CONFIG" ]; then
+        oc=$(dirname "$ESP_CONFIG")
+        oc_is_vaulted "$oc" && return 0
+    fi
+    if [ -n "${GARNET_RECOVERY_ESP_MOUNT:-}" ]; then
+        oc_is_vaulted "$GARNET_RECOVERY_ESP_MOUNT/EFI/OC" && return 0
+    fi
+    [ "$SYSROOT" = "/" ] && oc_is_vaulted "/Volumes/EFI/EFI/OC"
+}
+
 disable_esp_garnet_kexts() {
     local cfg="$ESP_CONFIG" k
     if [ -z "$cfg" ] && [ "$SYSROOT" = "/" ] && [ -f "/Volumes/EFI/EFI/OC/config.plist" ]; then
         cfg="/Volumes/EFI/EFI/OC/config.plist"
     fi
     [ -n "$cfg" ] && [ -f "$cfg" ] && [ ! -L "$cfg" ] || return 0
+    if oc_is_vaulted "$(dirname "$cfg")"; then
+        log_line "OpenCore is vaulted; leaving $cfg unchanged"
+        return 0
+    fi
     if ! declare -F kernel_disable_bundle >/dev/null 2>&1; then
         log_line "WARN: kernel_disable_bundle unavailable; cannot disable Garnet Kernel.Add entries in $cfg"
         return 0
@@ -366,7 +388,9 @@ cleanup_residual_hdau_and_smc() {
     fi
     cleanup_residual_managed_kext "${sys_prefix}/Library/Extensions/GarnetHDAU.kext" "org.garnet.hdau" "GarnetHDAU" "GarnetHDAU.kext" || return 1
     cleanup_residual_managed_kext "${sys_prefix}/Library/Extensions/SMCGarnetGPU.kext" "org.garnet.smc" "SMCGarnetGPU" "SMCGarnetGPU.kext" || return 1
-    if [ -n "$esp_mount" ] && [ ! -L "$esp_mount" ] && [ -d "$esp_mount/EFI/OC/Kexts" ] && [ ! -L "$esp_mount/EFI/OC/Kexts" ]; then
+    if [ -n "$esp_mount" ] && oc_is_vaulted "$esp_mount/EFI/OC"; then
+        log_line "OpenCore is vaulted; leaving $esp_mount/EFI/OC/Kexts unchanged"
+    elif [ -n "$esp_mount" ] && [ ! -L "$esp_mount" ] && [ -d "$esp_mount/EFI/OC/Kexts" ] && [ ! -L "$esp_mount/EFI/OC/Kexts" ]; then
         cleanup_residual_managed_kext "$esp_mount/EFI/OC/Kexts/GarnetHDAU.kext" "org.garnet.hdau" "GarnetHDAU" "ESP GarnetHDAU.kext" || return 1
         cleanup_residual_managed_kext "$esp_mount/EFI/OC/Kexts/SMCGarnetGPU.kext" "org.garnet.smc" "SMCGarnetGPU" "ESP SMCGarnetGPU.kext" || return 1
     fi
@@ -451,6 +475,9 @@ run_uninstall_phase() {
     if [ "$esp_status" = "restored" ]; then
         esp_modified=yes
         next_step="Reboot to finish: OpenCore was restored and verified on the booted ESP."
+    elif [ "$esp_status" = "skipped-vaulted" ] || esp_vaulted; then
+        esp_modified=no
+        next_step="OpenCore is vaulted, so the EFI partition was not changed. Disable the Garnet Kernel.Add entries in EFI/OC/config.plist yourself, then generate and sign the vault again (or turn the vault off), and reboot."
     else
         esp_modified=no
         next_step="Mount your EFI partition and run: garnetctl restore-oc --strip-only --config /Volumes/EFI/EFI/OC/config.plist, then reboot."

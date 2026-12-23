@@ -29,6 +29,7 @@ extern "C" {
 #define GARNET_ESP_STATUS_RESTORED "restored"
 #define GARNET_ESP_STATUS_SKIPPED_NO_BACKUP "skipped-no-backup"
 #define GARNET_ESP_STATUS_SKIPPED_INVALID_BACKUP "skipped-invalid-backup"
+#define GARNET_ESP_STATUS_SKIPPED_VAULTED "skipped-vaulted"
 #define GARNET_ESP_STATUS_ERROR "error"
 
 #define GARNET_PLIST_MIN_BYTES 64u

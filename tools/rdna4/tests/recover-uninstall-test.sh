@@ -1292,6 +1292,8 @@ cat > "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/Info.plist" <<'EOF'
 </dict></plist>
 EOF
 cp "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/Info.plist" "$ESP44/EFI/OC/Kexts/GarnetHDAU.kext/Contents/Info.plist"
+ESP44_PLIST="$WORK/hdau-info.plist"
+cp "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/Info.plist" "$ESP44_PLIST"
 cat > "$SYS44/Library/Extensions/SMCGarnetGPU.kext/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1637,4 +1639,31 @@ GARNET_WATCHDOG_AUTO_REBOOT=0 \
 grep -Fq 'refusing symbolic-link or non-regular strike file' "$LOGS49/recovery.log" \
     || fail "Case 49 missing symlink refusal log"
 
-printf 'PASS recover-uninstall-test (49/49 cases)\n'
+# Case 50: a vaulted OpenCore is never changed, and the report says what to do instead.
+SYS50="$WORK/sys50"
+STATE50="$WORK/state50"
+LOGS50="$WORK/logs50"
+ESP50="$WORK/esp50"
+mkdir -p "$SYS50/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS" \
+         "$ESP50/EFI/OC/Kexts/GarnetHDAU.kext/Contents/MacOS"
+cp "$SYS45/Library/GPUBundles/GarnetMetal.bundle/Contents/Info.plist" \
+   "$SYS50/Library/GPUBundles/GarnetMetal.bundle/Contents/Info.plist"
+cp "$ESP44_PLIST" "$ESP50/EFI/OC/Kexts/GarnetHDAU.kext/Contents/Info.plist"
+sed 's/<false\/>/<true\/>/g' "$WORK/esp45/EFI/OC/config.plist" > "$ESP50/EFI/OC/config.plist"
+cp "$ESP50/EFI/OC/config.plist" "$WORK/config50.orig"
+printf 'vault\n' > "$ESP50/EFI/OC/vault.plist"
+seed "$STATE50" "$ACTION_KEY" 'uninstall' "$STATUS_KEY" 'skipped-vaulted'
+MOCK_NVRAM_STATE="$STATE50" MOCK_NVRAM_LOG="$WORK/nvram50.log" \
+MOCK_KMUTIL_OUT="$WORK/km44.out" MOCK_IOREG_OUT="$WORK/ioreg44.out" MOCK_CTL_LOG="$WORK/ctl50.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_IOREG_BIN="$WORK/mock-ioreg" GARNET_PLISTBUDDY_BIN="$WORK/mock-plistbuddy" \
+GARNET_CSRUTIL_BIN="$WORK/mock-csrutil-full" GARNET_LS_BIN="$WORK/mock-ls-restricted" \
+GARNET_SYSROOT="$SYS50" GARNET_ESP_CONFIG="$ESP50/EFI/OC/config.plist" GARNET_RECOVERY_ESP_MOUNT="$ESP50" \
+GARNET_LOGS_DIR="$LOGS50" \
+    bash "$SCRIPT" > /dev/null || [ "$?" -eq 3 ] || fail "Case 50 unexpected exit"
+cmp -s "$WORK/config50.orig" "$ESP50/EFI/OC/config.plist" || fail "Case 50 changed config.plist on a vaulted ESP"
+[ -d "$ESP50/EFI/OC/Kexts/GarnetHDAU.kext" ] || fail "Case 50 removed a kext from a vaulted ESP"
+grep -Fq 'OpenCore is vaulted' "$LOGS50/recovery-complete.txt" || fail "Case 50 report does not say the ESP is vaulted"
+
+printf 'PASS recover-uninstall-test (50/50 cases)\n'
