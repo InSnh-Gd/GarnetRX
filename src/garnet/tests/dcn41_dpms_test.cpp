@@ -535,6 +535,28 @@ int main() {
 		       "only DP and HDMI TMDS pass the DPMS OFF gate");
 	}
 
+	// ---- Primary DPMS wake: a busy display lease never counts as lit ----
+	{
+		expect(primary_wake_needs_retrain(/*leaseHeld=*/false, /*needRetrain=*/false) &&
+		       !primary_wake_needs_retrain(true, false) && primary_wake_needs_retrain(true, true),
+		       "without the lease nothing was reprogrammed, so the full modeset is needed");
+		expect(!primary_wake_is_lit(/*leaseHeld=*/false, /*needRetrain=*/false, /*retrainOk=*/false),
+		       "lease busy and modeset failed: not lit");
+		expect(primary_wake_is_lit(false, false, true) && primary_wake_is_lit(true, false, false) &&
+		       primary_wake_is_lit(true, true, true) && !primary_wake_is_lit(true, true, false),
+		       "lit only after the fast wake ran or the full modeset succeeded");
+
+		expect(primary_wake_retry_due(true, false, false, false, true, true),
+		       "a pending retry runs while the display is still wanted on");
+		expect(!primary_wake_retry_due(false, false, false, false, true, true) &&
+		       !primary_wake_retry_due(true, true, false, false, true, true) &&
+		       !primary_wake_retry_due(true, false, true, false, true, true) &&
+		       !primary_wake_retry_due(true, false, false, true, true, true) &&
+		       !primary_wake_retry_due(true, false, false, false, false, true) &&
+		       !primary_wake_retry_due(true, false, false, false, true, false),
+		       "stop, sleep, blocked transitions, unplug and power off each cancel the retry");
+	}
+
 	// ---- HDMI 2.1 FRL fail-closed refusal (zero HPO / register / DMUB writes) ----
 	{
 		MockDpms mock;

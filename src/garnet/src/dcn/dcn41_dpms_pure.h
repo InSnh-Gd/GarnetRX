@@ -592,6 +592,24 @@ inline PrimaryOffResult run_primary_dpms_off(Gate gate, Quiesce quiesce, Blank b
 	return PrimaryOffResult::Failed;
 }
 
+// ---- Primary DPMS wake result ----
+constexpr uint32_t kPrimaryWakeRetryDelayMs = 500u; // longer than one AUX session (~120 ms)
+
+// Without the display lease nothing was reprogrammed, so only a full modeset can light the output.
+inline bool primary_wake_needs_retrain(bool leaseHeld, bool needRetrain) {
+	return needRetrain || !leaseHeld;
+}
+
+inline bool primary_wake_is_lit(bool leaseHeld, bool needRetrain, bool retrainOk) {
+	return !primary_wake_needs_retrain(leaseHeld, needRetrain) || retrainOk;
+}
+
+// The delayed retry runs only while the power-on request it serves still stands.
+inline bool primary_wake_retry_due(bool pending, bool stopping, bool sleeping, bool transitionsBlocked,
+                                   bool connected, bool wantOn) {
+	return pending && !stopping && !sleeping && !transitionsBlocked && connected && wantOn;
+}
+
 // ---- HDMI TMDS stream DPMS off / wake (fail-closed on unproven HDMI 2.1 FRL) ----
 // Blank HDMI TMDS DIG FE/FIFO, disconnect BE-to-FE and FE SYMCLK, and disable PHY
 // via DMUB DIG1_TRANSMITTER_CONTROL (connObjId=0x0C, mode=2, lanenum=4).
