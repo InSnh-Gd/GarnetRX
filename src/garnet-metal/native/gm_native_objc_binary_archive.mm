@@ -121,6 +121,10 @@ void copy_func_constants(GarnetNativeFunction *fn,
 #else
     outEnv.mesa_commit = "unknown";
 #endif
+#ifdef GARNET_AIR_COMPILER_DIGEST
+    /* A new AIR front end must not be served machine code produced by an older one. */
+    outEnv.mesa_commit += "+" GARNET_AIR_COMPILER_DIGEST;
+#endif
     return YES;
 }
 

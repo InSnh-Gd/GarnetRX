@@ -627,6 +627,12 @@ NM_INC_FLAGS=(
     -I"${NATIVEMETAL_SRC}/amd/compiler/meta_compute"
 )
 
+# Part of every shader cache key, so cached machine code never outlives the compiler that made it.
+AIR_COMPILER_DIGEST="$(cd "${NATIVEMETAL_SRC}/amd/compiler" &&
+    find . -type f \( -name '*.cpp' -o -name '*.h' \) -print0 | LC_ALL=C sort -z |
+    xargs -0 shasum -a 256 | shasum -a 256 | cut -c1-16)"
+[ "${#AIR_COMPILER_DIGEST}" -eq 16 ] || fail "cannot digest the AIR compiler sources"
+
 COMMON_CXX_FLAGS=(
     -arch x86_64
     -mmacosx-version-min=12.0
@@ -641,6 +647,7 @@ COMMON_CXX_FLAGS=(
     -DGM_AIR_HAS_MESA=1
     -DGM_AIR_USE_MESA_ABI_FLAGS=1
     -DGARNET_PURE_NATIVE_METAL=1
+    -DGARNET_AIR_COMPILER_DIGEST='"'"${AIR_COMPILER_DIGEST}"'"'
     "${OPT_FLAGS[@]}"
 )
 
