@@ -223,6 +223,9 @@ struct NativeSurfaceLayout {
     uint8_t           hiz_alignment_log2  = 0;
     bool              valid           = false;
 
+    /* Per-level placement inside a slice of a linear surface; pitch is in blocks. */
+    void linear_level(uint32_t level, uint64_t &offset, uint32_t &pitch) const;
+
     const struct radeon_surf *radeon_surface() const;
     struct radeon_surf *radeon_surface_mut();
 

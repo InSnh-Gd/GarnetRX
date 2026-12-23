@@ -309,6 +309,11 @@ NativeSurfaceLayout &NativeSurfaceLayout::operator=(const NativeSurfaceLayout &o
 NativeSurfaceLayout::NativeSurfaceLayout(NativeSurfaceLayout &&other) noexcept = default;
 NativeSurfaceLayout &NativeSurfaceLayout::operator=(NativeSurfaceLayout &&other) noexcept = default;
 
+void NativeSurfaceLayout::linear_level(uint32_t level, uint64_t &offset, uint32_t &pitch) const {
+    offset = radeon_surface()->u.gfx9.offset[level];
+    pitch = radeon_surface()->u.gfx9.pitch[level];
+}
+
 const struct radeon_surf *NativeSurfaceLayout::radeon_surface() const {
     return storage_ ? &storage_->surf : nullptr;
 }

@@ -126,6 +126,7 @@ bool lookup_shader_pack_entry(const std::shared_ptr<GarnetDeviceCore> &core,
 @end
 
 @interface GarnetNativeBlitCommandEncoder (InternalInit)
+- (nullable GarnetNativeCommandBuffer *)gmLiveCommandBuffer;
 - (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
                                device:(GarnetDevice *)device;
 - (void)gmSetEndSampleTimestamps:(std::vector<gm::native::mtl::PassSampleRequest>)endSamples;

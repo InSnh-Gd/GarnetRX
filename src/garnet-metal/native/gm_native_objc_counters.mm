@@ -196,7 +196,6 @@ void full_cpu_fence() {
     }
 
     const uint64_t byteSize = static_cast<uint64_t>(d.sampleCount) * sizeof(uint64_t);
-    const bool isShared = (d.storageMode == MTLStorageModeShared);
     gm::native::NativeBuffer bo = {};
     std::string allocErr;
     {
@@ -209,11 +208,10 @@ void full_cpu_fence() {
             }
             return nil;
         }
-        const bool ok = isShared
-            ? core->runner->alloc_buffer(byteSize, /*prefer_vram=*/false, bo, allocErr)
-            : core->runner->alloc_private_buffer(byteSize, bo, allocErr);
+        /* Private sample buffers stay CPU mapped so that blit resolves can convert ticks. */
+        const bool ok = core->runner->alloc_buffer(byteSize, /*prefer_vram=*/false, bo, allocErr);
         if (!ok || bo.gpu_va == 0ull || (bo.gpu_va & 7ull) != 0ull ||
-            (isShared && !bo.cpu)) {
+            !bo.cpu) {
             if (bo.gpu_va != 0ull) {
                 core->runner->free_buffer(bo);
             }
@@ -230,7 +228,7 @@ void full_cpu_fence() {
 
     /* Initialize every slot to MTLCounterErrorValue (~0ULL) so unsampled or
      * aborted slots never resolve as fake 0 success. */
-    if (isShared && bo.cpu) {
+    if (bo.cpu) {
         auto *slots = static_cast<uint64_t *>(bo.cpu);
         for (NSUInteger i = 0; i < d.sampleCount; ++i) {
             slots[i] = RDNA4CNT_ERROR_VALUE;
@@ -414,6 +412,10 @@ void full_cpu_fence() {
     if (!rdna4cnt_resolve_cpu_allowed(_state.storage_mode)) {
         return nil;
     }
+    return [self gmResolveForBlit:range];
+}
+
+- (nullable NSData *)gmResolveForBlit:(NSRange)range {
     if (!rdna4cnt_range_ok(static_cast<uint64_t>(_state.sample_count),
                            static_cast<uint64_t>(range.location),
                            static_cast<uint64_t>(range.length))) {
@@ -431,8 +433,10 @@ void full_cpu_fence() {
     full_cpu_fence();
 
     std::lock_guard<std::mutex> lock(_mu);
+    rdna4cnt_pool_state readable = _state;
+    readable.storage_mode = static_cast<uint32_t>(MTLStorageModeShared);
     if (!gm::native::native_counter_resolve_slots(
-            _state, raw,
+            readable, raw,
             static_cast<uint64_t>(range.location),
             static_cast<uint64_t>(range.length),
             dst)) {

@@ -228,6 +228,7 @@
 }
 
 - (uint64_t)gmBaseGpuVA { return _bo.gpu_va; }
+- (NSUInteger)allocatedSize { return static_cast<NSUInteger>(_bo.size); }
 - (uint64_t)gmByteSize { return _bo.size; }
 - (uint32_t)gmFunctionCount { return _functionCount; }
 - (const void *)gmOwnerToken { return _ownerToken; }

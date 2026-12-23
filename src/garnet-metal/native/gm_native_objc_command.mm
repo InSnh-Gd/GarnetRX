@@ -6,6 +6,7 @@
  * command buffer implementations over NativeComputeRunner and NativeGfxRunner.
  */
 #import "gm_native_objc_objects_internal.h"
+#import "gm_native_objc_resource.h"
 #import "gm_native_objc_counters.h"
 #import "gm_native_objc_drawable.h"
 #import "gm_native_objc_heap.h"
@@ -18,6 +19,7 @@
 
 #include "gm_nir_meta_compute.h"
 
+#include <unordered_set>
 #include <algorithm>
 #include <condition_variable>
 #include <cstdlib>
@@ -191,6 +193,7 @@ enum class ExecBatchKind : uint8_t {
 struct PendingDrawable {
     id drawable = nil;
     CFTimeInterval presentTime = 0.0;
+    CFTimeInterval minimumDuration = 0.0;
 };
 
 struct ExecBatch {
@@ -209,11 +212,29 @@ struct ExecBatch {
     uint64_t tsDstGpuVA = 0ull;
     bool tsInvL2 = false;
     uint64_t syncValue = 0ull;
+    uint64_t waitTimeoutMS = 0ull; /* 0: default bound */
 };
 
 inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
 
 } // namespace gm::native::mtl
+
+/* Live command buffers, for the MTLResourceSPI completion queries. Lock order:
+ * g_liveMutex before a command buffer's _stateMutex. */
+static std::mutex g_liveMutex;
+static std::condition_variable g_liveCV;
+static std::unordered_set<const void *> g_liveCommandBuffers;
+
+/* Views share their storage with the texture or buffer they were made from. */
+static const void *gm_resource_root(id obj) {
+    while ([obj isKindOfClass:GarnetNativeTexture.class]) {
+        GarnetNativeTexture *tex = static_cast<GarnetNativeTexture *>(obj);
+        id next = tex.parentTexture ?: tex.buffer;
+        if (!next) break;
+        obj = next;
+    }
+    return (__bridge const void *)obj;
+}
 
 /* -------------------------------------------------------------------------
  * GarnetNativeCommandQueue
@@ -570,6 +591,51 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     std::vector<void (^)(id)> _completedHandlers;
     uint32_t _wmmaDispatchCount;
     NSMutableSet<GarnetNativeResidencySet *> *_residencySets;
+    /* Snapshot taken at commit, when the recorded batches move to the submit queue. */
+    std::unordered_set<const void *> _committedRefs;
+    BOOL _opaqueRefs;
+    BOOL _refsReleased;
+}
+
+/* Calls fn(root) for each recorded resource; returns true when some work (render passes,
+ * external blocks) records resources this walk cannot see. Caller holds _stateMutex. */
+- (bool)gmForEachRecordedResource:(void (^)(const void *root))fn {
+    bool opaque = false;
+    auto add = [&](id obj) {
+        if (obj) fn(gm_resource_root(obj));
+    };
+    for (id obj : _inFlightRetainedObjects) add(obj);
+    for (const auto &b : _batches) {
+        if (b.kind == gm::native::mtl::ExecBatchKind::RenderPass ||
+            b.kind == gm::native::mtl::ExecBatchKind::External ||
+            b.kind == gm::native::mtl::ExecBatchKind::AsyncWork) {
+            opaque = true;
+        }
+        for (const auto &d : b.dispatches) {
+            for (id r : d.retainedBuffers) add(r);
+            for (id r : d.textures) add(r);
+            for (id r : d.writtenTextures) add(r);
+            for (id r : d.sparseTextures) add(r);
+        }
+        for (const auto &cp : b.copies) {
+            add(cp.srcBuf);
+            add(cp.dstBuf);
+        }
+        for (const auto &f : b.fills) add(f.dstBuf);
+    }
+    return opaque;
+}
+
+- (BOOL)gmUsesResource:(const void *)root committedOnly:(BOOL)committedOnly {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_refsReleased) return NO;
+    if (_committed) return _opaqueRefs || _committedRefs.count(root) != 0u;
+    if (committedOnly) return NO;
+    __block bool found = false;
+    const bool opaque = [self gmForEachRecordedResource:^(const void *r) {
+        if (r == root) found = true;
+    }];
+    return opaque || found;
 }
 
 - (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -584,10 +650,19 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     _commandQueue = queue;
     _status = MTLCommandBufferStatusNotEnqueued;
     _stagingSubmitGen = 0ull;
+    {
+        std::lock_guard<std::mutex> lock(g_liveMutex);
+        g_liveCommandBuffers.insert((__bridge const void *)self);
+    }
     return self;
 }
 
 - (void)dealloc {
+    {
+        std::lock_guard<std::mutex> lock(g_liveMutex);
+        g_liveCommandBuffers.erase((__bridge const void *)self);
+    }
+    g_liveCV.notify_all();
     [self gmReleaseTransientBuffers];
 }
 
@@ -936,6 +1011,24 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     _batches.push_back(std::move(batch));
 }
 
+- (void)encodeWaitForEvent:(id)event value:(uint64_t)value timeout:(uint32_t)timeoutMS {
+    [self encodeWaitForEvent:event value:value];
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (!_batches.empty() && _batches.back().kind == gm::native::mtl::ExecBatchKind::WaitEvent &&
+        _batches.back().event == event && _batches.back().syncValue == value) {
+        _batches.back().waitTimeoutMS = timeoutMS;
+    }
+}
+
+- (void)presentDrawable:(id)drawable afterMinimumDuration:(CFTimeInterval)duration {
+    if (!drawable) {
+        return;
+    }
+    [self gmFlushIfHeld];
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    _pendingDrawables.push_back({drawable, 0.0, duration});
+}
+
 - (void)gmAppendSignalFence:(id)fence generation:(uint64_t)gen {
     if (!fence || ![fence isKindOfClass:[GarnetNativeFence class]] || gen == 0ull) {
         return;
@@ -1183,6 +1276,11 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     }
 }
 
+- (BOOL)gmHasStagedIoSurfaceWrite {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return _hasIoSurfaceWrite;
+}
+
 - (void)gmMarkIoSurfaceWrite {
     std::lock_guard<std::mutex> lock(_stateMutex);
     _hasIoSurfaceWrite = YES;
@@ -1285,7 +1383,6 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
 
 - (void)gmFinishWithError:(nullable NSError *)err {
     std::vector<void (^)(id)> schedHandlers;
-    std::vector<void (^)(id)> handlers;
     std::vector<gm::native::mtl::PendingDrawable> drawables;
     std::vector<gm::native::mtl::ExecBatch> leftover;
     {
@@ -1293,10 +1390,17 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
         _error = err;
         _status = err ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
         _scheduled = YES;
+        const double now = CACurrentMediaTime();
+        if (_gpuStartTime.load() == 0.0) _gpuStartTime.store(now);
+        _gpuEndTime.store(std::max(now, _gpuStartTime.load()));
         schedHandlers.swap(_scheduledHandlers);
         leftover.swap(_batches);
         drawables.swap(_pendingDrawables);
     }
+
+    /* Post-retire hooks (IOSurface write-back, async arena lease recycle/quarantine) run after
+     * gmWaitTickets: and before any scheduled handler still pending, presentation or release. */
+    [self gmRunPostRetireCallbacks:(!_retirementUnconfirmed)];
 
     for (auto &sfn : schedHandlers) {
         if (sfn) {
@@ -1315,11 +1419,6 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
         }
     }
 
-    /* Run deferred post-retire hooks (IOSurface sync + async arena lease recycle/quarantine)
-     * strictly AFTER gmWaitTickets: and BEFORE drawable presentation, resource release,
-     * or waking waitUntilCompleted. */
-    [self gmRunPostRetireCallbacks:(!_retirementUnconfirmed)];
-
     /* Present drawables (including IOSurface sync + presentedHandlers) strictly AFTER
      * GPU completion and BEFORE releasing retained resources or waking waitUntilCompleted
      * so callers see synced IOSurface bytes and presented state (M5 render invariant). */
@@ -1328,11 +1427,25 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
             if (!pd.drawable) continue;
             if ([pd.drawable isKindOfClass:[GarnetNativeDrawable class]]) {
                 GarnetNativeDrawable *gd = static_cast<GarnetNativeDrawable *>(pd.drawable);
-                [gd gmCompletePresentAtTime:(pd.presentTime > 0.0) ? pd.presentTime : CACurrentMediaTime()];
+                if (pd.minimumDuration > 0.0) {
+                    [gd presentAfterMinimumDuration:pd.minimumDuration];
+                } else {
+                    [gd gmCompletePresentAtTime:(pd.presentTime > 0.0) ? pd.presentTime : CACurrentMediaTime()];
+                }
             } else if ([pd.drawable respondsToSelector:@selector(present)]) {
                 [pd.drawable present];
             }
         }
+    }
+
+    if (!_retirementUnconfirmed) {
+        {
+            std::lock_guard<std::mutex> lock(_stateMutex);
+            _refsReleased = YES;
+            _committedRefs.clear();
+        }
+        { std::lock_guard<std::mutex> lock(g_liveMutex); }
+        g_liveCV.notify_all();
     }
 
     /* Release transient BOs, staging ring slices, and retained ObjC resources only
@@ -1345,6 +1458,18 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
         [self gmReleaseTransientBuffers];
     }
 
+    /* -setCompletionQueue: moves completion callbacks off the retirement FIFO. */
+    GarnetNativeCommandQueue *queue = self.commandQueue;
+    dispatch_queue_t callbacks = queue ? queue->_completionQueue : nil;
+    if (callbacks) {
+        dispatch_async(callbacks, ^{ [self gmRunCompletionHandlers]; });
+    } else {
+        [self gmRunCompletionHandlers];
+    }
+}
+
+- (void)gmRunCompletionHandlers {
+    std::vector<void (^)(id)> handlers;
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         handlers.swap(_completedHandlers);
@@ -1438,6 +1563,10 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
         }
         return;
     }
+    /* Publish IOSurface contents before any signal: a listener may read them at once. */
+    for (GarnetNativeTexture *tex : pending.iosurfaceWriteSyncTextures) {
+        if (tex) (void)[tex gmSyncToIoSurfaceWithError:nil];
+    }
     for (GarnetNativeEvent *ev : pending.kernelSignaledEvents) {
         if (ev) [ev gmSyncFromKernelTimelineLive:YES];
     }
@@ -1446,9 +1575,6 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     }
     for (const auto &p : pending.hostSignalFences) {
         if (p.first) [p.first gmMarkCompletedGeneration:p.second];
-    }
-    for (GarnetNativeTexture *tex : pending.iosurfaceWriteSyncTextures) {
-        if (tex) (void)[tex gmSyncToIoSurfaceWithError:nil];
     }
 }
 
@@ -1482,7 +1608,12 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     }
 
     std::vector<gm::native::NativeTimelineSubmitWait> pendingKernelWaits;
-    std::vector<std::pair<GarnetNativeEvent *, uint64_t>> pendingHostWaits;
+    struct HostWait {
+        GarnetNativeEvent *first = nil;
+        uint64_t second = 0ull;
+        uint64_t timeoutMS = 0ull;
+    };
+    std::vector<HostWait> pendingHostWaits;
     struct PendingSampleMarker {
         GarnetNativeCounterSampleBuffer *csb = nil;
         NSUInteger sampleIndex = 0u;
@@ -1575,7 +1706,8 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
             if (!pw.first) continue;
             NSError *waitErr = nil;
             const auto wr = [pw.first gmWaitForValue:pw.second
-                                           timeoutMS:gm::native::mtl::kDefaultSyncWaitTimeoutMS
+                                           timeoutMS:pw.timeoutMS ? pw.timeoutMS
+                                                                  : gm::native::mtl::kDefaultSyncWaitTimeoutMS
                                                error:&waitErr];
             if (wr != gm::native::mtl::EventWaitResult::Satisfied) {
                 return waitErr ?: gm::native::mtl::make_native_objc_error(4, @"event wait failed");
@@ -1666,9 +1798,18 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
             }
         }
         if (batch.kind == gm::native::mtl::ExecBatchKind::WaitEvent) {
+            /* Signals deferred to ticket retirement must land before this CB blocks:
+             * the awaited value may depend on them. */
+            if (!outPending.hostSignalEvents.empty() || !outPending.hostSignalFences.empty()) {
+                if (NSError *te = flushPendingTicketsNow()) {
+                    poisonAllRemaining(batchIdx, te);
+                    return te;
+                }
+            }
             if (batch.event) {
                 retainObj(batch.event);
-                if (hasKernelTimelineDag &&
+                /* A kernel-side dependency cannot carry a caller timeout; wait on the host then. */
+                if (hasKernelTimelineDag && batch.waitTimeoutMS == 0ull &&
                     [batch.event gmBindKernelTimeline:tlOps roPage:tlRoPage error:nil]) {
                     gm::native::NativeTimelineEvent *ke = [batch.event gmKernelTimelineEvent];
                     if (ke) {
@@ -1676,7 +1817,7 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
                         continue;
                     }
                 }
-                pendingHostWaits.push_back({batch.event, batch.syncValue});
+                pendingHostWaits.push_back({batch.event, batch.syncValue, batch.waitTimeoutMS});
             }
             continue;
         }
@@ -1700,6 +1841,15 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
                         return ret;
                     }
                 } else {
+                    /* A deferred signal must still follow every wait encoded before it. */
+                    if (NSError *he = flushPendingHostWaits()) {
+                        poisonAllRemaining(batchIdx, he);
+                        return he;
+                    }
+                    if (NSError *ke = flushKernelWaitsForNonTimelineEngine()) {
+                        poisonAllRemaining(batchIdx, ke);
+                        return ke;
+                    }
                     outPending.hostSignalEvents.push_back({batch.event, batch.syncValue});
                 }
             }
@@ -2905,6 +3055,7 @@ static bool cached_commit_hold_env_ready() {
                 4, @"commandQueue released before commit");
         } else {
             _status = MTLCommandBufferStatusCommitted;
+            _kernelStartTime.store(CACurrentMediaTime());
         }
     }
 
@@ -2964,6 +3115,14 @@ static bool cached_commit_hold_env_ready() {
             std::lock_guard<std::mutex> lock(_stateMutex);
             _stagingSubmitGen = gen;
         }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        std::unordered_set<const void *> *refs = &_committedRefs;
+        _opaqueRefs = [self gmForEachRecordedResource:^(const void *r) {
+            refs->insert(r);
+        }];
     }
 
     gm::native::CommitAndHoldInput holdIn{};
@@ -3039,9 +3198,21 @@ static bool cached_commit_hold_env_ready() {
             return;
         }
 
+        const double submitted = CACurrentMediaTime();
+        strongSelf->_kernelEndTime.store(submitted);
+        strongSelf->_gpuStartTime.store(submitted);
+
+        /* A scheduled handler may read a written IOSurface. Host-staged surfaces only
+         * hold the frame after write-back, so those are scheduled at retirement. */
+        BOOL scheduleAtRetire = [strongSelf gmHasStagedIoSurfaceWrite];
+        for (GarnetNativeTexture *tex : pending.iosurfaceWriteSyncTextures) {
+            if (tex && ![tex gmIsIoAccelVram]) scheduleAtRetire = YES;
+        }
         /* Mark Scheduled & invoke scheduledHandlers strictly once all WaitEvents
          * are satisfied and work is submitted to UMQ/timeline (before GPU completion). */
-        [strongSelf gmFireScheduledHandlers];
+        if (!scheduleAtRetire) {
+            [strongSelf gmFireScheduledHandlers];
+        }
 
         const bool forceSync = gm::native::native_sync_submit_enabled();
         if (forceSync) {
@@ -3137,3 +3308,29 @@ static bool cached_commit_hold_env_ready() {
 }
 
 @end
+
+namespace gm::native::mtl {
+
+static bool gm_any_command_buffer_uses(const void *root, bool committedOnly) {
+    for (const void *p : g_liveCommandBuffers) {
+        __unsafe_unretained GarnetNativeCommandBuffer *cb = (__bridge GarnetNativeCommandBuffer *)p;
+        if ([cb gmUsesResource:root committedOnly:committedOnly]) return true;
+    }
+    return false;
+}
+
+bool resource_in_use(id resource) {
+    std::lock_guard<std::mutex> lock(g_liveMutex);
+    return gm_any_command_buffer_uses(gm_resource_root(resource), false);
+}
+
+void resource_wait_until_unused(id resource) {
+    const void *root = gm_resource_root(resource);
+    std::unique_lock<std::mutex> lock(g_liveMutex);
+    /* Uncommitted command buffers are excluded: waiting on one would never return. */
+    while (gm_any_command_buffer_uses(root, true)) {
+        g_liveCV.wait_for(lock, std::chrono::milliseconds(10));
+    }
+}
+
+} // namespace gm::native::mtl
