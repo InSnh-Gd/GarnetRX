@@ -270,7 +270,8 @@ private:
                                      bool forceRetrain = false,
                                      bool deferPostModePolicy = false,
                                      bool *outHdrChanged = nullptr,
-                                     bool hdrStateChanged = false);
+                                     bool hdrStateChanged = false,
+                                     bool forceDmlResize = false);
     IOReturn applyPlaneDepthOnlyLocked(IOIndex depth);
     void     syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive,
                                       bool forceReprogram = false);

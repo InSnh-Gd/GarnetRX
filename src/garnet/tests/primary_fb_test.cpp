@@ -2453,6 +2453,29 @@ int main() {
 		       "identical geometry/clock non-ODM skips resize path");
 		expect(!need_modeset_dml_resize(false, true, false, false, 268500000ull, 0ull),
 		       "unknown prior pixel clock does not spuriously trigger resize");
+		expect(need_modeset_dml_resize(false, true, false, false, 1140000000ull, 1140000000ull, /*forceDmlResize=*/true),
+		       "post-D3cold cold-bringup restore forces DML resize even at matching pixel clock");
+		expect(need_modeset_dml_resize(false, true, false, false, 533250000ull, 0ull, /*forceDmlResize=*/true),
+		       "post-D3cold cold-bringup restore forces DML resize even when prior pixel clock is unknown");
+		// Simulate post-D3cold sequence: cold-bringup commits activeModeId (60Hz) before restoring
+		// savedInstalled (e.g. high-refresh installed mode), so curPixClkHz reflects 60Hz and triggers DML.
+		{
+			ModeTable wakeDmlTbl {};
+			buildModeTable(nullptr, 0u, 3840u, 2160u, 3840u * 4u, &wakeDmlTbl,
+			               1600000000ULL, false, false, true, kMaxFullBarConsoleApertureBytes,
+			               false, true);
+			const int32_t committedAfterCold = static_cast<int32_t>(wakeDmlTbl.activeModeId);
+			InstalledMode hiRefresh {};
+			hiRefresh.modeId = 0x80001112u;
+			hiRefresh.timing = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 144u);
+			expect(upsertInstalledMode(wakeDmlTbl, hiRefresh), "restore savedInstalled high-refresh mode");
+			rdna4edidmodes::DetailedTiming curCommitted {};
+			expect(modeForId(wakeDmlTbl, committedAfterCold, &curCommitted),
+			       "cold-brought-up activeModeId remains resolvable after restoring installed modes");
+			expect(need_modeset_dml_resize(false, true, false, false,
+			                               hiRefresh.timing.pixelClockHz, curCommitted.pixelClockHz),
+			       "committed cold-bringup 60Hz -> restored high-refresh mode triggers DML resize");
+		}
 
 		// Dual-DSC timing range advertises up to 8 slices/line when explicitly requested, keeping 4 default.
 		{

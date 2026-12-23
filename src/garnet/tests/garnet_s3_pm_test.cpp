@@ -795,6 +795,72 @@ void test_suspend_barrier_underflow_and_wake_pci_hardening() {
     }
 }
 
+void test_will_power_on_and_running_wake_decisions() {
+    using namespace garnet_s3;
+
+    // 1. Already-resumed live GPU (e.g. post-setPowerState(1) or DarkWake -> FullWake):
+    //    WillPowerOn skips transient quarantine when PSP is live and unquarantined;
+    //    HasPoweredOn is a NoOp when unquarantined, or VerifySmuAndClear when transient flags remain.
+    expect(decide_will_power_on_action(S3State::Running, true, false, false, false, true, true, 0x00420001u) ==
+               WillPowerOnAction::KeepLive,
+           "WillPowerOn keeps live Running GPU unquarantined when PSP is alive");
+    expect(decide_running_wake_action(S3State::Running, true, false, true, true, 0x00420001u, false, false, false) ==
+               RunningWakeAction::NoOp,
+           "HasPoweredOn on already-live unquarantined GPU is NoOp");
+    expect(decide_running_wake_action(S3State::Running, true, false, true, true, 0x00420001u, true, false, false) ==
+               RunningWakeAction::VerifySmuAndClear,
+           "HasPoweredOn on live Running GPU with transient gfxoffPowerQuarantined verifies SMU and clears");
+    expect(decide_running_wake_action(S3State::Running, true, false, true, true, 0x00420001u, false, true, false) ==
+               RunningWakeAction::VerifySmuAndClear,
+           "HasPoweredOn on live Running GPU with wakeUnverified verifies SMU and clears");
+    expect(decide_running_wake_action(S3State::Running, true, false, true, true, 0x00420001u, false, false, true) ==
+               RunningWakeAction::VerifySmuAndClear,
+           "HasPoweredOn on live Running GPU with sleepPending verifies SMU and clears");
+
+    // 2. Refused-suspend power-lost wake (garnet-s3-lossy=0, Running + PSP cleared/unreadable):
+    //    WillPowerOn quarantines until verified; HasPoweredOn MUST quarantine as PowerLostWhileRunning.
+    expect(decide_will_power_on_action(S3State::Running, true, false, false, false, true, true, 0u) ==
+               WillPowerOnAction::QuarantineUntilVerified,
+           "WillPowerOn quarantines Running GPU when PSP reads 0");
+    expect(decide_will_power_on_action(S3State::Running, true, false, false, false, true, true, 0xFFFFFFFFu) ==
+               WillPowerOnAction::QuarantineUntilVerified,
+           "WillPowerOn quarantines Running GPU when PSP reads 0xFFFFFFFF");
+    expect(decide_running_wake_action(S3State::Running, true, false, true, true, 0u, true, true, false) ==
+               RunningWakeAction::QuarantinePowerLost,
+           "HasPoweredOn quarantines Running GPU when PSP reads 0 (power lost)");
+    expect(decide_running_wake_action(S3State::Running, true, false, true, true, 0xFFFFFFFFu, false, false, false) ==
+               RunningWakeAction::QuarantinePowerLost,
+           "HasPoweredOn quarantines Running GPU when PSP reads 0xFFFFFFFF (power lost)");
+
+    // 3. Terminal WakeQuarantined latch is NEVER cleared by WillPowerOn or HasPoweredOn.
+    expect(decide_will_power_on_action(S3State::WakeQuarantined, true, true, false, false, true, true, 0x00420001u) ==
+               WillPowerOnAction::QuarantineUntilVerified,
+           "WillPowerOn never treats WakeQuarantined as KeepLive");
+    expect(decide_running_wake_action(S3State::WakeQuarantined, true, false, true, true, 0x00420001u, true, true, true) ==
+               RunningWakeAction::KeepQuarantined,
+           "HasPoweredOn never clears terminal WakeQuarantined latch");
+
+    // 4. Normal Suspended -> WillPowerOn -> HasPoweredOn and fail-closed boundary guards.
+    expect(decide_will_power_on_action(S3State::Suspended, true, true, true, false, true, true, 0u) ==
+               WillPowerOnAction::QuarantineUntilVerified,
+           "WillPowerOn on Suspended GPU quarantines until resume verifies SMU");
+    expect(decide_will_power_on_action(S3State::Running, true, false, true, false, true, true, 0x00420001u) ==
+               WillPowerOnAction::QuarantineUntilVerified,
+           "WillPowerOn with sleepPending stays fail-closed");
+    expect(decide_will_power_on_action(S3State::Running, true, false, false, true, true, true, 0x00420001u) ==
+               WillPowerOnAction::QuarantineUntilVerified,
+           "WillPowerOn while RunPM suspended stays fail-closed");
+    expect(decide_will_power_on_action(S3State::Running, true, false, false, false, true, false, 0u) ==
+               WillPowerOnAction::QuarantineUntilVerified,
+           "WillPowerOn without PSP sample stays fail-closed");
+    expect(decide_running_wake_action(S3State::Running, true, true, true, true, 0x00420001u, true, true, false) ==
+               RunningWakeAction::NoOp,
+           "HasPoweredOn while RunPM suspended does not touch SMU or clear quarantine");
+    expect(decide_running_wake_action(S3State::Running, true, false, true, false, 0u, true, true, false) ==
+               RunningWakeAction::NoOp,
+           "HasPoweredOn without PSP sample does not clear quarantine when PSP was alive");
+}
+
 } // namespace
 
 int main() {
@@ -805,6 +871,7 @@ int main() {
     test_ia32_pat_pa6_wc_helpers();
     test_will_not_sleep_unwind_matrix();
     test_suspend_barrier_underflow_and_wake_pci_hardening();
+    test_will_power_on_and_running_wake_decisions();
 
     if (gFail != 0) {
         std::fprintf(stderr, "garnet_s3_pm_test: %d/%d FAILED\n", gFail, gRun);

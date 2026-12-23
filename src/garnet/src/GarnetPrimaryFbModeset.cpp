@@ -1128,7 +1128,11 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
             (void)driver->updateConsoleGeometry(fConsoleW, fConsoleH, fConsoleRow);
             decodeEdidCapsLocked();
             rebuildModeTableLocked();
-            fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
+            fCurrentMode  = static_cast<IODisplayModeID>(fModes.activeModeId);
+            fCurrentDepth = 0;
+            // Record the cold-brought-up mode/depth immediately so a follow-up pre-S3
+            // mode restore compares against the live brought-up timing, not stale pre-S3 state.
+            recordHwCommittedLocked();
             publishActiveModeDimsLocked();
             fDisplayConnected = true;
             __atomic_store_n(&fDisplayConnectedAtomic, 1u, __ATOMIC_RELEASE);
@@ -1157,7 +1161,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                                                               bool forceRetrain,
                                                               bool deferPostModePolicy,
                                                               bool *outHdrChanged,
-                                                              bool hdrStateChanged) {
+                                                              bool hdrStateChanged,
+                                                              bool forceDmlResize) {
     if (outHdrChanged) *outHdrChanged = false;
     rdna4edidmodes::DetailedTiming timing {};
     if (!rdna4fbprimary::modeForId(fModes, modeId, &timing)) {
@@ -1305,7 +1310,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     const bool wantOdmCombine = fActiveOutput.isDp ? prePlan.useOdmCombine : hdmiPlan.dscDualEngine;
     const bool needResizePath = rdna4fbprimary::need_modeset_dml_resize(
         geomChanged, fActiveOutput.isDp, wantOdmCombine, fOdmCombined,
-        timing.pixelClockHz, curPixClkHz);
+        timing.pixelClockHz, curPixClkHz, forceDmlResize);
 
     // Pre-solve DML2.1 resize/ODM geometry before acquiring the modeset display lease.
     struct ModesetDmlScratch {

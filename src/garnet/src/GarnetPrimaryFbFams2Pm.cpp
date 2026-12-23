@@ -1837,7 +1837,8 @@ bool AMDGarnetPrimaryFramebuffer::coldWakePrimaryLocked(GarnetDriver *driver,
                  static_cast<unsigned>((targetTiming.pixelClockHz + 500ull) / 1000ull));
         if (applyHardwareModeLocked(targetModeId, targetDepth,
                                     /*forceRetrain=*/false, /*deferPostModePolicy=*/true,
-                                    &coldModeHdrChanged) == kIOReturnSuccess) {
+                                    &coldModeHdrChanged, /*hdrStateChanged=*/false,
+                                    /*forceDmlResize=*/true) == kIOReturnSuccess) {
             fCurrentMode  = targetModeId;
             fCurrentDepth = targetDepth;
             publishActiveModeDimsLocked();
