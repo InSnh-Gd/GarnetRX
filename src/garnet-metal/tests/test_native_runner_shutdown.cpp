@@ -78,6 +78,21 @@ struct FaultState {
     uint64_t last_bo_alloc_align = 0ull;
     void *last_userptr_cpu = nullptr;
     uint64_t last_userptr_size = 0ull;
+    int gang_submit_calls = 0;
+    int gang_fail_gfx_rc = 0;
+    std::vector<rdna4n_timeline_dep> last_gang_waits;
+    std::vector<rdna4n_timeline_dep> last_gang_signals;
+    uint64_t last_ace_scratch_va = 0ull;
+    uint32_t last_ace_tmpring = 0u;
+    uint64_t last_gfx_scratch_va = 0ull;
+    uint32_t last_gfx_tmpring = 0u;
+    bool last_gfx_saw_spi_tmpring = false;
+    bool fail_wait_seqno = false;
+    bool fake_tl_submit_enabled = false;
+    bool fake_tl_return_deferred = false;
+    uint64_t fake_tl_return_seq = 0x7777ull;
+    size_t fake_tl_last_wait_count = 0u;
+    int fake_tl_submit_calls = 0;
 
     void reset_scenario() {
         supports_prt = false;
@@ -107,6 +122,21 @@ struct FaultState {
         last_bo_alloc_align = 0ull;
         last_userptr_cpu = nullptr;
         last_userptr_size = 0ull;
+        gang_submit_calls = 0;
+        gang_fail_gfx_rc = 0;
+        last_gang_waits.clear();
+        last_gang_signals.clear();
+        last_ace_scratch_va = 0ull;
+        last_ace_tmpring = 0u;
+        last_gfx_scratch_va = 0ull;
+        last_gfx_tmpring = 0u;
+        last_gfx_saw_spi_tmpring = false;
+        fail_wait_seqno = false;
+        fake_tl_submit_enabled = false;
+        fake_tl_return_deferred = false;
+        fake_tl_return_seq = 0x7777ull;
+        fake_tl_last_wait_count = 0u;
+        fake_tl_submit_calls = 0;
     }
 
     bool all_balanced() const {
@@ -180,6 +210,10 @@ bool fake_mem_alloc(void *, uint64_t size, uint64_t align, gm::native::MemDomain
     out_bo->size = fb->size;
     out_bo->cpu = fb->cpu;
     out_bo->kms_handle = fb->kms;
+    fb->mapped = true;
+    fb->mapped_va = out_bo->gpu_va;
+    fb->mapped_size = fb->size;
+    g_kms_to_bo[fb->kms] = fb;
     out_bo->bo_opaque = fb;
     out_bo->va_opaque = fb;
     if (vm_flags & gm::native::kVmFlagGfx12Dcc) {
@@ -198,6 +232,7 @@ void fake_mem_free(void *, gm::native::NativeBo *bo) {
         *bo = {};
         return;
     }
+    g_kms_to_bo.erase(fb->kms);
     if (fb->cpu) {
         std::free(fb->cpu);
         --g_fault.live_cpu_maps;
@@ -377,7 +412,11 @@ int ac_drm_bo_export(struct ac_drm_device *, struct ac_drm_bo buf_handle,
 }
 
 bool ac_drm_darwin_has_vm_prt(struct ac_drm_device *) { return g_fault.supports_prt; }
-struct acd_kext *ac_drm_darwin_kext(struct ac_drm_device *, uint32_t *) { return nullptr; }
+struct acd_kext *ac_drm_darwin_kext(struct ac_drm_device *, uint32_t *) {
+    static int s_dummy_kext = 0;
+    return g_fault.fake_tl_submit_enabled ? reinterpret_cast<struct acd_kext *>(&s_dummy_kext)
+                                          : nullptr;
+}
 
 int ac_drm_va_range_alloc(struct ac_drm_device *, enum amdgpu_gpu_va_range,
                           uint64_t size, uint64_t, uint64_t,
@@ -583,8 +622,107 @@ int ac_drm_darwin_submit_pm4_gang_timeline(struct ac_drm_device *dev,
                                            uint64_t *out_comp_seqno) {
     if (!plan || !plan->ibs || plan->n_ibs < 2u || !out || !out_comp_seqno)
         return -22;
-    if (num_waits != 0u || num_signals != 0u)
-        return -95; /* -ENOTSUP */
+    ++g_fault.gang_submit_calls;
+    g_fault.last_gang_waits.assign(waits, waits + num_waits);
+    g_fault.last_gang_signals.assign(signals, signals + num_signals);
+    g_fault.last_ace_scratch_va = 0ull;
+    g_fault.last_ace_tmpring = 0u;
+    g_fault.last_gfx_scratch_va = 0ull;
+    g_fault.last_gfx_tmpring = 0u;
+    g_fault.last_gfx_saw_spi_tmpring = false;
+
+    auto find_ib_bo = [](const struct rdna4n_cs_ib &ib) -> FakeBo * {
+        for (const auto &kv : g_kms_to_bo) {
+            FakeBo *fb = kv.second;
+            if (!fb || !fb->mapped || !fb->cpu || fb->mapped_size < ib.ib_bytes)
+                continue;
+            if (ib.va_start >= fb->mapped_va &&
+                ib.va_start - fb->mapped_va <= fb->mapped_size - ib.ib_bytes) {
+                return fb;
+            }
+        }
+        return nullptr;
+    };
+
+    if (FakeBo *gfx_bo = find_ib_bo(plan->ibs[0])) {
+        const uint32_t *words = reinterpret_cast<const uint32_t *>(
+            static_cast<const uint8_t *>(gfx_bo->cpu) + (plan->ibs[0].va_start - gfx_bo->mapped_va));
+        const uint32_t nwords = plan->ibs[0].ib_bytes / 4u;
+        uint32_t g_lo = 0u, g_hi = 0u, g_tmp = 0u;
+        bool g_got_lo = false, g_got_hi = false, g_got_tmp = false;
+        for (uint32_t pos = 0u; pos < nwords; ) {
+            const uint32_t hdr = words[pos];
+            if (hdr == GM_NATIVE_PM4_PKT3_NOP1) { ++pos; continue; }
+            if ((hdr >> 30u) != GM_NATIVE_PM4_TYPE3) break;
+            const uint32_t op = (hdr >> 8u) & 0xFFu;
+            const uint32_t cnt = ((hdr >> 16u) & 0x3FFFu) + 1u;
+            if (pos + 1u + cnt > nwords) break;
+            if (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG && cnt >= 2u) {
+                const uint32_t base_off = words[pos + 1u];
+                for (uint32_t j = 0u; j + 1u < cnt; ++j) {
+                    const uint32_t addr = GM_NATIVE_GFX12_CONTEXT_REG_BASE + ((base_off + j) << 2u);
+                    const uint32_t val = words[pos + 2u + j];
+                    if (addr == GM_NATIVE_R_0286E8_SPI_TMPRING_SIZE) {
+                        g_tmp = val; g_got_tmp = true;
+                        if (val != 0u) g_fault.last_gfx_saw_spi_tmpring = true;
+                    } else if (addr == GM_NATIVE_R_0286E8_SPI_TMPRING_SIZE + 4u) {
+                        g_lo = val; g_got_lo = true;
+                    } else if (addr == GM_NATIVE_R_0286E8_SPI_TMPRING_SIZE + 8u) {
+                        g_hi = val; g_got_hi = true;
+                    }
+                }
+            }
+            pos += 1u + cnt;
+        }
+        if (g_got_lo && g_got_hi && g_got_tmp && g_tmp != 0u) {
+            g_fault.last_gfx_scratch_va = (static_cast<uint64_t>(g_lo) << 8u) |
+                                          (static_cast<uint64_t>(g_hi & 0xFFu) << 40u);
+            g_fault.last_gfx_tmpring = g_tmp;
+        }
+    }
+
+    if (FakeBo *ace_bo = find_ib_bo(plan->ibs[1])) {
+        const uint32_t *words = reinterpret_cast<const uint32_t *>(
+            static_cast<const uint8_t *>(ace_bo->cpu) + (plan->ibs[1].va_start - ace_bo->mapped_va));
+        const uint32_t nwords = plan->ibs[1].ib_bytes / 4u;
+        uint32_t lo = 0u, hi = 0u, tmpring = 0u;
+        bool got_lo = false, got_hi = false, got_tmp = false;
+        for (uint32_t pos = 0u; pos < nwords; ) {
+            const uint32_t hdr = words[pos];
+            if (hdr == GM_NATIVE_PM4_PKT3_NOP1) { ++pos; continue; }
+            if ((hdr >> 30u) != GM_NATIVE_PM4_TYPE3) break;
+            const uint32_t op = (hdr >> 8u) & 0xFFu;
+            const uint32_t cnt = ((hdr >> 16u) & 0x3FFFu) + 1u;
+            if (pos + 1u + cnt > nwords) break;
+            if (op == GM_NATIVE_PM4_OP_SET_SH_REG && cnt >= 2u) {
+                const uint32_t base_off = words[pos + 1u];
+                for (uint32_t j = 0u; j + 1u < cnt; ++j) {
+                    const uint32_t addr = GM_NATIVE_GFX12_SH_REG_BASE + ((base_off + j) << 2u);
+                    if (addr == GM_NATIVE_R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO) {
+                        lo = words[pos + 2u + j]; got_lo = true;
+                    } else if (addr == GM_NATIVE_R_00B844_COMPUTE_DISPATCH_SCRATCH_BASE_HI) {
+                        hi = words[pos + 2u + j]; got_hi = true;
+                    } else if (addr == GM_NATIVE_R_00B860_COMPUTE_TMPRING_SIZE) {
+                        tmpring = words[pos + 2u + j]; got_tmp = true;
+                    }
+                }
+            }
+            pos += 1u + cnt;
+        }
+        if (got_lo && got_hi && got_tmp) {
+            g_fault.last_ace_scratch_va = (static_cast<uint64_t>(lo) << 8u) |
+                                          (static_cast<uint64_t>(hi & 0xFFu) << 40u);
+            g_fault.last_ace_tmpring = tmpring;
+        }
+    }
+
+    if (g_fault.gang_fail_gfx_rc != 0) {
+        const uint64_t cseq = g_fault.next_submit_seq++;
+        out->seqno = 0ull;
+        *out_comp_seqno = cseq;
+        return g_fault.gang_fail_gfx_rc;
+    }
+
     int r = ac_drm_darwin_submit_pm4_timeline(dev, plan, waits, num_waits,
                                               signals, num_signals, timeout_ns, out);
     if (r != 0)
@@ -598,9 +736,9 @@ int ac_drm_darwin_submit_pm4_gang_timeline(struct ac_drm_device *dev,
 }
 
 int ac_drm_darwin_wait_seqno(struct ac_drm_device *, uint64_t seqno, uint64_t, bool *busy) {
-    if (!g_fault.submit_ok) {
+    if (!g_fault.submit_ok || g_fault.fail_wait_seqno) {
         if (busy) *busy = true;
-        return -38;
+        return g_fault.fail_wait_seqno ? -62 /* -ETIME */ : -38;
     }
     if (seqno == 0ull || g_fault.gpu_completed_seq >= seqno) {
         if (busy) *busy = false;
@@ -782,17 +920,142 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &, NativeSurfa
 }
 const PixelFormatInfo *lookup_pixel_format(PixelFormat) { return nullptr; }
 
-bool submit_with_timelines(const NativeTimelineBackendOps &, uint32_t, const NativeSubmitIb *,
-                           uint32_t, const std::vector<NativeTimelineSubmitWait> &,
-                           const std::vector<NativeTimelineSubmitSignal> &, uint64_t,
-                           NativeTimelineSubmitOut &, uint32_t *, std::string &e) {
-    e = "stub"; return false;
+bool prepare_timeline_deps(const std::vector<NativeTimelineSubmitWait> &waits,
+                           const std::vector<NativeTimelineSubmitSignal> &signals,
+                           std::vector<NativeTimelineDep> &out_waits,
+                           std::vector<NativeTimelineDep> &out_signals,
+                           uint32_t *out_elided_waits,
+                           std::string &out_error) {
+    out_waits.clear();
+    out_signals.clear();
+    uint32_t elided = 0u;
+    for (const auto &w : waits) {
+        if (!w.event || !w.event->is_valid() || w.event->is_poisoned()) {
+            out_error = "invalid/poisoned wait event";
+            return false;
+        }
+        if (w.event->completed_seq() >= w.value) {
+            ++elided;
+            continue;
+        }
+        out_waits.push_back(w.event->make_dep(w.value, w.flags));
+    }
+    for (const auto &s : signals) {
+        if (!s.event || !s.event->is_valid() || s.event->is_poisoned()) {
+            out_error = "invalid/poisoned signal event";
+            return false;
+        }
+        out_signals.push_back(s.event->make_dep(s.value, s.flags));
+    }
+    if (out_elided_waits) *out_elided_waits = elided;
+    return true;
 }
 
-NativeTimelineBackendOps make_darwin_timeline_backend(void *) { return {}; }
+bool submit_with_timelines(const NativeTimelineBackendOps &, uint32_t, const NativeSubmitIb *,
+                           uint32_t, const std::vector<NativeTimelineSubmitWait> &waits,
+                           const std::vector<NativeTimelineSubmitSignal> &, uint64_t,
+                           NativeTimelineSubmitOut &out, uint32_t *, std::string &e) {
+    if (!g_fault.fake_tl_submit_enabled) {
+        e = "stub";
+        return false;
+    }
+    ++g_fault.fake_tl_submit_calls;
+    g_fault.fake_tl_last_wait_count = waits.size();
+    out = {};
+    out.seqno = g_fault.fake_tl_return_deferred ? 0ull : g_fault.fake_tl_return_seq;
+    return true;
+}
+
+NativeTimelineBackendOps make_darwin_timeline_backend(void *) {
+    NativeTimelineBackendOps ops{};
+    if (g_fault.fake_tl_submit_enabled) {
+        ops.submit_timeline = [](void *, uint32_t, const NativeSubmitIb *, uint32_t,
+                                 const NativeTimelineDep *, uint32_t,
+                                 const NativeTimelineDep *, uint32_t,
+                                 uint64_t, NativeTimelineSubmitOut *o) -> int {
+            if (o) o->seqno = 0ull;
+            return 0;
+        };
+    }
+    return ops;
+}
 NativeTimelineRoPage::~NativeTimelineRoPage() = default;
 bool NativeTimelineRoPage::attach(const NativeTimelineBackendOps &) { return false; }
-void NativeTimelineRoPage::detach() {}
+bool NativeTimelineRoPage::attach_raw(const void *p, size_t sz) {
+    if (!p || sz < sizeof(rdna4n_timeline_ro_page)) return false;
+    const auto *rp = static_cast<const rdna4n_timeline_ro_page *>(p);
+    if (rp->magic != RDNA4N_TIMELINE_RO_MAGIC || rp->version != RDNA4N_TIMELINE_RO_VERSION)
+        return false;
+    page_.store(rp, std::memory_order_release);
+    slot_count_.store(rp->slot_count, std::memory_order_release);
+    return true;
+}
+void NativeTimelineRoPage::detach() {
+    page_.store(nullptr, std::memory_order_release);
+    slot_count_.store(0u, std::memory_order_release);
+}
+bool NativeTimelineRoPage::try_read(uint32_t handle, uint64_t &out_value) const {
+    const auto *rp = page_.load(std::memory_order_acquire);
+    if (!rp || handle == 0u) return false;
+    const uint32_t n = slot_count_.load(std::memory_order_acquire);
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (static_cast<uint32_t>(rp->slots[i].handle_gen & 0xFFFFFFFFull) == handle) {
+            out_value = rp->slots[i].value;
+            return true;
+        }
+    }
+    return false;
+}
+NativeTimelineEvent::~NativeTimelineEvent() { destroy(); }
+bool NativeTimelineEvent::create(NativeTimelineBackendOps ops, uint64_t initial, bool shared,
+                                 std::string &out_error) {
+    if (!ops.create) { out_error = "no create op"; return false; }
+    uint32_t h = 0u;
+    if (ops.create(ops.ctx, initial, shared ? kTimelineCreateSharedFlag : 0u, &h) != 0 || h == 0u) {
+        out_error = "create failed"; return false;
+    }
+    ops_ = ops; handle_ = h; shared_ = shared; valid_ = true;
+    poisoned_.store(false, std::memory_order_release);
+    cached_observed_.store(initial, std::memory_order_release);
+    return true;
+}
+void NativeTimelineEvent::destroy() {
+    valid_ = false; handle_ = 0u; ro_page_.store(nullptr, std::memory_order_release);
+}
+uint64_t NativeTimelineEvent::completed_seq() const {
+    uint64_t cur = cached_observed_.load(std::memory_order_acquire);
+    if (const auto *ro = ro_page_.load(std::memory_order_acquire)) {
+        uint64_t rv = 0ull;
+        if (ro->try_read(handle_, rv) && rv > cur) cur = rv;
+    }
+    return cur;
+}
+NativeTimelineDep NativeTimelineEvent::make_dep(uint64_t value, uint32_t flags) const {
+    return NativeTimelineDep{handle_, flags, value};
+}
+TimelineWaitStatus NativeTimelineEvent::wait(uint64_t target_value, uint64_t timeout_ns,
+                                             uint64_t *out_observed) {
+    if (!valid_ || !ops_.wait) return TimelineWaitStatus::Invalid;
+    bool sat = false;
+    uint64_t obs = 0ull;
+    const int r = ops_.wait(ops_.ctx, handle_, target_value, timeout_ns, &sat, &obs);
+    if (out_observed) *out_observed = obs;
+    if (r == 0 && sat) {
+        note_observed(obs >= target_value ? obs : target_value);
+        return TimelineWaitStatus::Satisfied;
+    }
+    return r == -62 ? TimelineWaitStatus::Timeout : TimelineWaitStatus::Error;
+}
+void NativeTimelineEvent::note_observed(uint64_t observed_value) {
+    uint64_t cur = cached_observed_.load(std::memory_order_acquire);
+    while (observed_value > cur) {
+        if (cached_observed_.compare_exchange_weak(cur, observed_value,
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+            break;
+        }
+    }
+}
 
 } // namespace gm::native
 
@@ -1297,6 +1560,271 @@ int main() {
 
         r.shutdown();
         check(g_fault.all_balanced(), "ComputeOpt: balanced after shutdown");
+    }
+
+    /* Gang RenderPass: ACE task scratch sizing/emission + timeline waits/signals forwarding. */
+    {
+        using gm::native::NativeGfxDrawCall;
+        using gm::native::NativeGfxDrawKind;
+        using gm::native::NativeGfxRenderPassSpec;
+        using gm::native::NativeGfxRunner;
+        using gm::native::NativeTimelineBackendOps;
+        using gm::native::NativeTimelineEvent;
+        using gm::native::NativeTimelineRoPage;
+
+        g_fault.reset_scenario();
+        g_fault.submit_ok = true;
+        NativeGfxRunner g;
+        check(g.init(err) && g.is_initialized(), "GangTL: GFX runner init succeeds");
+
+        alignas(4096) rdna4n_timeline_ro_page ro_raw{};
+        ro_raw.magic = RDNA4N_TIMELINE_RO_MAGIC;
+        ro_raw.version = RDNA4N_TIMELINE_RO_VERSION;
+        ro_raw.slot_count = RDNA4N_TIMELINE_RO_MAX_SLOTS;
+        ro_raw.slots[0].handle_gen = 501ull | (1ull << 32);
+        ro_raw.slots[0].value = 10ull; /* satisfied wait for target 7 */
+        ro_raw.slots[1].handle_gen = 502ull | (1ull << 32);
+        ro_raw.slots[1].value = 2ull;  /* unsatisfied wait for target 5 */
+        ro_raw.slots[2].handle_gen = 503ull | (1ull << 32);
+        ro_raw.slots[2].value = 0ull;  /* signal target 9 */
+        NativeTimelineRoPage ro_page;
+        check(ro_page.attach_raw(&ro_raw, sizeof(ro_raw)), "GangTL: attach RO timeline page");
+
+        uint32_t next_h = 501u;
+        NativeTimelineBackendOps tl_ops{};
+        tl_ops.ctx = &next_h;
+        tl_ops.create = [](void *ctx, uint64_t, uint32_t, uint32_t *out_h) -> int {
+            *out_h = (*static_cast<uint32_t *>(ctx))++;
+            return 0;
+        };
+        tl_ops.destroy = [](void *, uint32_t) -> int { return 0; };
+        NativeTimelineEvent ev_sat, ev_unsat, ev_sig;
+        check(ev_sat.create(tl_ops, 0ull, false, err) &&
+                  ev_unsat.create(tl_ops, 0ull, false, err) &&
+                  ev_sig.create(tl_ops, 0ull, false, err),
+              "GangTL: create timeline events");
+        ev_sat.set_ro_page(&ro_page);
+        ev_unsat.set_ro_page(&ro_page);
+        ev_sig.set_ro_page(&ro_page);
+
+        const auto &prof = g.gpu_profile();
+        gm::native::MeshDispatchPlanRequest preq{};
+        preq.has_object_stage = true;
+        preq.object_threads[0] = 32u; preq.object_threads[1] = 1u; preq.object_threads[2] = 1u;
+        preq.payload_bytes = 64u;
+        preq.mesh_threads[0] = 32u; preq.mesh_threads[1] = 1u; preq.mesh_threads[2] = 1u;
+        preq.grid_dims[0] = 2u; preq.grid_dims[1] = 1u; preq.grid_dims[2] = 1u;
+        preq.max_output_vertices = 3u;
+        preq.max_output_primitives = 1u;
+        preq.topology = gm::native::MeshOutputTopology::Triangle;
+        preq.mesh_wave32 = true;
+        gm::native::MeshDispatchPlan mplan{};
+        check(gm::native::plan_mesh_dispatch(&prof, preq, mplan, &err) ==
+                  gm::native::MeshTessStatus::Ok && mplan.uses_task_stage,
+              "GangTL: plan single-pass task+mesh");
+
+        NativeGfxRenderPassSpec sp{};
+        sp.screen_scissor = {0u, 0u, 64u, 64u};
+        sp.initial_viewport = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f, true};
+        sp.initial_scissor = {0u, 0u, 64u, 64u};
+        sp.initial_raster = gm_native_gfx_default_metal_raster_state();
+        sp.initial_pipeline.gs_code_va = 0x0000008001000000ull;
+        sp.initial_pipeline.gs_rsrc1 = 0x10u;
+        sp.initial_pipeline.gs_rsrc2 = 0x20u;
+        sp.initial_pipeline.gs_wave32 = true;
+        NativeGfxDrawCall d{};
+        d.kind = NativeGfxDrawKind::MeshDirect;
+        d.has_mesh_plan = true;
+        d.mesh_plan = mplan;
+        d.has_task_shader = true;
+        d.task_shader.code_va = 0x0000008001020000ull;
+        d.task_shader.rsrc1 = 0x30u;
+        d.task_shader.rsrc2 = 0x40u;
+        d.task_shader.scratch_bytes_per_wave = 512u;
+        d.task_shader.threads_x = 32u;
+        d.task_shader.threads_y = 1u;
+        d.task_shader.threads_z = 1u;
+        d.task_shader.wave32 = true;
+        d.task_grid_dims[0] = 2u;
+        d.task_grid_dims[1] = 1u;
+        d.task_grid_dims[2] = 1u;
+        sp.draws.push_back(d);
+        sp.waits = {{&ev_sat, 7ull, 0u}, {&ev_unsat, 5ull, 0u}};
+        sp.signals = {{&ev_sig, 9ull, 0u}};
+
+        uint32_t exp_tmpring = 0u;
+        uint64_t exp_bytes = 0ull;
+        check(gm_native_derive_scratch_tmpring_size(
+                  &prof, prof.max_scratch_waves,
+                  gm_native_align_scratch_bytes_per_wave(&prof, 512u),
+                  &exp_tmpring, &exp_bytes),
+              "GangTL: derive expected ACE task TMPRING_SIZE");
+
+        /* 1. Unsatisfied wait or non-empty signal on Task+Mesh gang MUST fail closed
+         * (prevents Mesa serial link_dep deadlock on bounded 1024-entry task ring). */
+        sp.waits = {{&ev_sat, 7ull, 0u}, {&ev_unsat, 5ull, 0u}};
+        sp.signals = {};
+        uint64_t gseq = 0ull;
+        const auto gr_unsat = g.submit_async(sp, gseq);
+        check(!gr_unsat.ok && g_fault.gang_submit_calls == 0,
+              "GangTL: unsatisfied wait on Task+Mesh gang fails closed without submit");
+
+        sp.waits = {{&ev_sat, 7ull, 0u}};
+        sp.signals = {{&ev_sig, 9ull, 0u}};
+        const auto gr_sig = g.submit_async(sp, gseq);
+        check(!gr_sig.ok && g_fault.gang_submit_calls == 0,
+              "GangTL: non-empty signal on Task+Mesh gang fails closed without submit");
+
+        /* 2. RO-elided already-satisfied wait + empty signals submits via concurrent gang path,
+         * with dedicated ACE task_scratch_bo_ while GFX keeps SPI_TMPRING_SIZE==0. */
+        sp.waits = {{&ev_sat, 7ull, 0u}};
+        sp.signals = {};
+        const auto gr = g.submit_async(sp, gseq);
+        check(gr.ok && gseq != 0ull && gr.comp_seqno != 0ull,
+              "GangTL: gang submit with RO-elided wait + task scratch succeeds");
+        check(g_fault.gang_submit_calls == 1 &&
+                  g_fault.last_ace_tmpring == exp_tmpring &&
+                  g_fault.last_ace_scratch_va != 0ull &&
+                  (g_fault.last_ace_scratch_va & 0xFFull) == 0ull &&
+                  !g_fault.last_gfx_saw_spi_tmpring,
+              "GangTL: ACE emits task scratch regs while GFX keeps SPI_TMPRING_SIZE==0");
+        check(g_fault.last_gang_waits.empty() && g_fault.last_gang_signals.empty(),
+              "GangTL: RO-page satisfied wait elided to empty concurrent gang deps");
+        const uint64_t ace_only_va = g_fault.last_ace_scratch_va;
+
+        /* 3. Concurrent GFX + ACE scratch MUST use strictly separate base VAs + TMPRINGs. */
+        NativeGfxRenderPassSpec sp_both = sp;
+        sp_both.waits.clear();
+        sp_both.required_scratch_bytes_per_wave = 256u;
+        uint32_t exp_gfx_tmpring = 0u;
+        uint64_t exp_gfx_bytes = 0ull;
+        check(gm_native_derive_scratch_tmpring_size(
+                  &prof, prof.max_scratch_waves,
+                  gm_native_align_scratch_bytes_per_wave(&prof, 256u),
+                  &exp_gfx_tmpring, &exp_gfx_bytes),
+              "GangTL: derive expected GFX SPI_TMPRING_SIZE");
+        uint64_t gseq_both = 0ull;
+        const auto gr_both = g.submit_async(sp_both, gseq_both);
+        check(gr_both.ok && g_fault.last_gfx_saw_spi_tmpring &&
+                  g_fault.last_gfx_scratch_va != 0ull &&
+                  g_fault.last_ace_scratch_va == ace_only_va &&
+                  g_fault.last_gfx_scratch_va != g_fault.last_ace_scratch_va &&
+                  g_fault.last_gfx_tmpring == exp_gfx_tmpring &&
+                  g_fault.last_ace_tmpring == exp_tmpring,
+              "GangTL: concurrent GFX + ACE scratch use distinct base VAs and TMPRINGs");
+
+        /* 4. Unconfirmed partial gang failure MUST pin IB ring slot and expose comp_seqno. */
+        const uint32_t slots_before = g.in_flight_slots();
+        g_fault.gang_fail_gfx_rc = -5;
+        g_fault.fail_wait_seqno = true;
+        uint64_t gseq_pin = 0ull;
+        NativeGfxRenderPassSpec sp_pin = sp;
+        sp_pin.waits.clear();
+        const auto gr_pin = g.submit_async(sp_pin, gseq_pin);
+        check(!gr_pin.ok && gr_pin.comp_seqno != 0ull && gr_pin.retirement_unconfirmed &&
+                  g.in_flight_slots() == slots_before + 1u,
+              "GangTL: unconfirmed partial gang failure pins IB slot and exposes comp_seqno");
+        g_fault.gang_fail_gfx_rc = 0;
+        g_fault.fail_wait_seqno = false;
+
+        g_fault.gpu_completed_seq = g_fault.next_submit_seq;
+        ev_sat.destroy();
+        ev_unsat.destroy();
+        ev_sig.destroy();
+        ro_page.detach();
+        g.shutdown();
+        check(g_fault.all_balanced(), "GangTL: balanced after shutdown");
+    }
+
+    /* Non-task DEFERRED timeline submit (seqno==0) guard tests. */
+    {
+        using gm::native::NativeGfxRenderPassSpec;
+        using gm::native::NativeGfxRunner;
+        using gm::native::NativeTimelineBackendOps;
+        using gm::native::NativeTimelineEvent;
+
+        g_fault.reset_scenario();
+        g_fault.submit_ok = true;
+        g_fault.fake_tl_submit_enabled = true;
+        NativeGfxRunner g;
+        check(g.init(err) && g.is_initialized(), "DeferredTL: GFX runner init succeeds");
+
+        static bool s_wait_ok = false;
+        uint32_t next_h = 1u;
+        NativeTimelineBackendOps tops{};
+        tops.ctx = &next_h;
+        tops.create = [](void *ctx, uint64_t, uint32_t, uint32_t *oh) -> int {
+            *oh = (*static_cast<uint32_t *>(ctx))++;
+            return 0;
+        };
+        tops.destroy = [](void *, uint32_t) -> int { return 0; };
+        tops.query = [](void *, uint32_t, uint64_t *ov, uint64_t *of) -> int {
+            if (ov) *ov = 0ull;
+            if (of) *of = 0ull;
+            return 0;
+        };
+        tops.signal = [](void *, uint32_t, uint64_t v, uint64_t *on) -> int {
+            if (on) *on = v;
+            return 0;
+        };
+        tops.wait = [](void *, uint32_t, uint64_t v, uint64_t, bool *sat, uint64_t *obs) -> int {
+            if (!s_wait_ok) {
+                if (sat) *sat = false;
+                return -62;
+            }
+            if (sat) *sat = true;
+            if (obs) *obs = v;
+            return 0;
+        };
+        NativeTimelineEvent ev_w, ev_s;
+        check(ev_w.create(tops, 0ull, false, err) && ev_s.create(tops, 0ull, false, err),
+              "DeferredTL: create events");
+
+        NativeGfxRenderPassSpec sp{};
+        sp.screen_scissor = {0u, 0u, 64u, 64u};
+        sp.initial_viewport = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f, true};
+        sp.initial_scissor = {0u, 0u, 64u, 64u};
+        sp.initial_raster = gm_native_gfx_default_metal_raster_state();
+        sp.initial_pipeline.gs_code_va = 0x0000008001000000ull;
+        sp.initial_pipeline.ps_code_va = 0x0000008001001000ull;
+        sp.initial_pipeline.gs_rsrc1 = 0x10u;
+        sp.initial_pipeline.ps_rsrc1 = 0x20u;
+
+        /* a) Wait-only (empty signals): unsatisfied wait drains on CPU before submit -> 0 waits sent. */
+        s_wait_ok = true;
+        g_fault.fake_tl_return_deferred = false;
+        g_fault.fake_tl_return_seq = 0x4321ull;
+        sp.waits = {{&ev_w, 3ull, 0u}};
+        sp.signals = {};
+        uint64_t dseq = 0ull;
+        const auto dr_wo = g.submit_async(sp, dseq);
+        check(dr_wo.ok && dseq == 0x4321ull && g_fault.fake_tl_last_wait_count == 0u,
+              "DeferredTL: wait-only drains on CPU before submit and gets real seqno");
+        g_fault.gpu_completed_seq = dseq;
+
+        /* b) Deferred (seqno==0) with unconfirmed signal pins slot and fails closed. */
+        s_wait_ok = false;
+        g_fault.fake_tl_return_deferred = true;
+        sp.waits = {};
+        sp.signals = {{&ev_s, 5ull, 0u}};
+        const uint32_t before_pin = g.in_flight_slots();
+        const auto dr_pin = g.submit_async(sp, dseq);
+        check(!dr_pin.ok && dr_pin.retirement_unconfirmed &&
+                  g.in_flight_slots() == before_pin + 1u,
+              "DeferredTL: unconfirmed deferred submit pins IB slot and fails closed");
+
+        /* c) Deferred (seqno==0) with confirmed signal releases slot cleanly. */
+        s_wait_ok = true;
+        const uint32_t before_ok = g.in_flight_slots();
+        const auto dr_ok = g.submit_async(sp, dseq);
+        check(dr_ok.ok && !dr_ok.retirement_unconfirmed && dseq == 0ull &&
+                  g.in_flight_slots() == before_ok,
+              "DeferredTL: confirmed deferred submit waits signal and releases slot");
+
+        ev_w.destroy();
+        ev_s.destroy();
+        g.shutdown();
+        check(g_fault.all_balanced(), "DeferredTL: balanced after shutdown");
     }
 
     std::printf("\n=== Native Runner Shutdown Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);

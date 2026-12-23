@@ -2011,6 +2011,10 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
                 gm::native::CrossEngineCaps caps{};
                 caps.has_kernel_timeline_dag = (asyncRender && hasKernelTimelineDag && queueTl != nullptr);
                 caps.sdma_supports_timeline_dag = false;
+                /* Mesa chains ACE->link_dep->GFX serially whenever gang timeline deps are
+                 * non-empty, which can deadlock the bounded 1024-entry task ring. Keep
+                 * Task+Mesh gang passes on CPU-drained cross-engine waits + concurrent
+                 * empty-dep gang submit until concurrent kernel gang timelines exist. */
                 caps.target_supports_timeline = asyncRender && !batch.renderHasTaskDraws;
                 gfxOrder = gm::native::plan_cross_engine_order(
                     gm::native::PendingGpuEngine::Gfx,
@@ -2096,6 +2100,10 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
                     retainList.insert(retainList.end(),
                                       rout.retained_objects.begin(),
                                       rout.retained_objects.end());
+                }
+                if (rout.retirement_unconfirmed) {
+                    std::lock_guard<std::mutex> lock(_stateMutex);
+                    _retirementUnconfirmed = YES;
                 }
                 if (rout.post_retire_block) {
                     std::lock_guard<std::mutex> lock(_stateMutex);

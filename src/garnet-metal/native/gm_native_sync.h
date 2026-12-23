@@ -609,6 +609,13 @@ ComputeWaitPlan plan_compute_kernel_waits(const std::vector<NativeTimelineSubmit
                                           bool engine_supports_timeline_waits,
                                           uint32_t max_gpu_waits = kTimelineMaxDeps);
 
+bool prepare_timeline_deps(const std::vector<NativeTimelineSubmitWait> &waits,
+                           const std::vector<NativeTimelineSubmitSignal> &signals,
+                           std::vector<NativeTimelineDep> &out_waits,
+                           std::vector<NativeTimelineDep> &out_signals,
+                           uint32_t *out_elided_waits,
+                           std::string &out_error);
+
 bool submit_with_timelines(const NativeTimelineBackendOps &ops,
                            uint32_t ctx_id,
                            const NativeSubmitIb *ibs,

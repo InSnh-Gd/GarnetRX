@@ -508,9 +508,11 @@ inline TaskAcePm4ValidationResult validate_taskmesh_ace_pm4(const uint32_t *dwor
 /* ---- Gang Submit Lifecycle Helper (Mockable for Offline Tests) ---- */
 
 struct MeshGangSubmitResult {
-    int      rc         = 0;
-    uint64_t gfx_seqno  = 0ull;
-    uint64_t comp_seqno = 0ull;
+    int      rc           = 0;
+    uint64_t gfx_seqno    = 0ull;
+    uint64_t comp_seqno   = 0ull;
+    bool     gfx_drained  = true;
+    bool     comp_drained = true;
 };
 
 /*
@@ -518,6 +520,8 @@ struct MeshGangSubmitResult {
  * 1) If gfx launch fails after comp already launched (comp_seqno != 0), comp_seqno is
  *    still drained so task-ring/IB slots are never recycled prematurely.
  * 2) When wait_for_retire is true, both gfx_seqno and comp_seqno are waited on.
+ * 3) gfx_drained / comp_drained honestly reflect whether each launched seqno was
+ *    confirmed retired so callers never abort() an IB slot that may still be live.
  */
 inline bool run_mesh_gang_submit(
     const std::function<int(uint64_t &out_gfx, uint64_t &out_comp)> &submit_fn,
@@ -533,31 +537,36 @@ inline bool run_mesh_gang_submit(
     }
     out_res.rc = submit_fn(out_res.gfx_seqno, out_res.comp_seqno);
     if (out_res.rc != 0) {
-        if (out_res.comp_seqno != 0ull && wait_fn) {
-            (void)wait_fn(out_res.comp_seqno, timeout_ns);
+        if (out_res.comp_seqno != 0ull) {
+            out_res.comp_drained = wait_fn ? wait_fn(out_res.comp_seqno, timeout_ns) : false;
+        }
+        if (out_res.gfx_seqno != 0ull) {
+            out_res.gfx_drained = wait_fn ? wait_fn(out_res.gfx_seqno, timeout_ns) : false;
         }
         out_error = "ac_drm_darwin_submit_pm4_gang_timeline failed: " + std::to_string(out_res.rc);
         return false;
     }
     if (out_res.gfx_seqno == 0ull || out_res.comp_seqno == 0ull) {
-        if (out_res.comp_seqno != 0ull && wait_fn) {
-            (void)wait_fn(out_res.comp_seqno, timeout_ns);
+        if (out_res.comp_seqno != 0ull) {
+            out_res.comp_drained = wait_fn ? wait_fn(out_res.comp_seqno, timeout_ns) : false;
         }
-        if (out_res.gfx_seqno != 0ull && wait_fn) {
-            (void)wait_fn(out_res.gfx_seqno, timeout_ns);
+        if (out_res.gfx_seqno != 0ull) {
+            out_res.gfx_drained = wait_fn ? wait_fn(out_res.gfx_seqno, timeout_ns) : false;
         }
         out_error = "gang submit returned zero gfx or compute seqno";
         return false;
     }
     if (wait_for_retire) {
         if (!wait_fn) {
+            out_res.gfx_drained = false;
+            out_res.comp_drained = false;
             out_error = "gang retire wait callback unavailable";
             return false;
         }
         /* Wait on both seqnos without short-circuiting so comp_seqno always drains. */
-        const bool gfx_ok = wait_fn(out_res.gfx_seqno, timeout_ns);
-        const bool comp_ok = wait_fn(out_res.comp_seqno, timeout_ns);
-        if (!gfx_ok || !comp_ok) {
+        out_res.gfx_drained = wait_fn(out_res.gfx_seqno, timeout_ns);
+        out_res.comp_drained = wait_fn(out_res.comp_seqno, timeout_ns);
+        if (!out_res.gfx_drained || !out_res.comp_drained) {
             out_error = "failed waiting for gang gfx/compute seqnos";
             return false;
         }

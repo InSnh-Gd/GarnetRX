@@ -1004,16 +1004,6 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
             if (error) *error = gm::native::mtl::make_native_objc_error(3, @"failed to encode task PGM_RSRC");
             return nil;
         }
-        if (tcomp.config.scratch_bytes_per_wave > 0u) {
-            ralloc_free(meshNir0.nir);
-            if (meshNir1.nir) ralloc_free(meshNir1.nir);
-            if (fragNir0.nir) ralloc_free(fragNir0.nir);
-            if (error) {
-                *error = gm::native::mtl::make_native_objc_error(
-                    1, @"UNSUPPORTED: object/task shader register spilling (ACE scratch) is not yet wired");
-            }
-            return nil;
-        }
         _taskShaderState.code_va = taskCodeVA;
         _taskShaderState.rsrc1 = tregs.rsrc1;
         _taskShaderState.rsrc2 = tregs.rsrc2;

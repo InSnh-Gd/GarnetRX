@@ -176,6 +176,7 @@ struct NativeGfxRenderPassSpec {
     /* Execution & TDR guard options */
     uint32_t max_draws_per_ib = GM_NATIVE_GFX_DEFAULT_MAX_DRAWS_PER_IB;
     uint32_t required_scratch_bytes_per_wave = 0u;
+    uint32_t required_task_scratch_bytes_per_wave = 0u;
     uint64_t timeout_ns = 5000000000ull;
     bool     emit_preamble = true;
     bool     emit_host_end_barrier = true;
@@ -195,6 +196,7 @@ struct NativeGfxRenderPassSpec {
 struct NativeGfxSubmitResult {
     bool     ok = false;
     bool     used_umq = false;
+    bool     retirement_unconfirmed = false;
     uint64_t seqno = 0ull;
     uint64_t comp_seqno = 0ull;
     uint32_t chunks_used = 0u;
@@ -231,7 +233,9 @@ bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
                           uint32_t *ace_buf,
                           uint32_t ace_cap_dw,
                           uint32_t &out_ace_len_dw,
-                          std::string &out_error);
+                          std::string &out_error,
+                          uint64_t task_scratch_va = 0ull,
+                          uint32_t task_scratch_tmpring_size = 0u);
 
 class NativeGfxRunner {
 public:
@@ -314,10 +318,15 @@ private:
     NativeBo border_color_bo_ = {};
     NativeBo zero_page_bo_ = {};
     NativeBo scratch_bo_ = {};
+    NativeBo task_scratch_bo_ = {};
     std::vector<NativeBo> ib_chunks_;
     std::vector<NativeBo> ace_ib_chunks_;
 
     bool ensure_gfx_scratch(uint32_t required_bpw, uint64_t timeout_ns, std::string &out_error);
+    bool ensure_task_scratch(uint32_t required_bpw,
+                             uint64_t timeout_ns,
+                             uint32_t &out_tmpring,
+                             std::string &out_error);
     bool ensure_mesh_scratch_ring(std::string &out_error);
 };
 

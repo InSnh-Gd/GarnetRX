@@ -141,6 +141,7 @@ struct RenderPassSubmitCtx {
 struct RenderPassSubmitOut {
     gm::native::PendingGpuTicket ticket{};
     bool signal_committed = false;
+    bool retirement_unconfirmed = false;
     std::vector<id> retained_objects;
     void (^post_retire_block)(BOOL confirmed) = nil;
 };

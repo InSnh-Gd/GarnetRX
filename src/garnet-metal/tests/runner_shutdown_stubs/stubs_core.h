@@ -130,7 +130,8 @@ struct rdna4n_cs_timeline_out {
 
 struct rdna4n_timeline_dep {
     uint32_t handle;
-    uint64_t point;
+    uint32_t flags;
+    uint64_t value;
 };
 
 struct acd_cs_plan {

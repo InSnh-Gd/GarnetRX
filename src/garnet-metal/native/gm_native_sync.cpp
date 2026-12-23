@@ -898,6 +898,62 @@ ComputeWaitPlan plan_compute_kernel_waits(const std::vector<NativeTimelineSubmit
     return plan;
 }
 
+bool prepare_timeline_deps(const std::vector<NativeTimelineSubmitWait> &waits,
+                           const std::vector<NativeTimelineSubmitSignal> &signals,
+                           std::vector<NativeTimelineDep> &out_waits,
+                           std::vector<NativeTimelineDep> &out_signals,
+                           uint32_t *out_elided_waits,
+                           std::string &out_error) {
+    out_waits.clear();
+    out_signals.clear();
+    if (out_elided_waits)
+        *out_elided_waits = 0u;
+    if (signals.size() > kTimelineMaxDeps) {
+        out_error = "timeline signal dependency count exceeds kTimelineMaxDeps";
+        return false;
+    }
+
+    out_waits.reserve(waits.size());
+    uint32_t elided = 0u;
+    for (const auto &w : waits) {
+        if (!w.event || !w.event->is_valid()) {
+            out_error = "submit wait references invalid timeline event";
+            return false;
+        }
+        if (w.event->is_poisoned()) {
+            out_error = "submit wait references poisoned timeline event";
+            return false;
+        }
+        /* Monotonic fast-path: check cache + 'GRTL' RO timeline page with zero traps. */
+        if (w.event->completed_seq() >= w.value) {
+            ++elided;
+            continue;
+        }
+        out_waits.push_back(w.event->make_dep(w.value, w.flags));
+    }
+    if (out_waits.size() > kTimelineMaxDeps) {
+        out_error = "unsatisfied timeline wait dependency count exceeds kTimelineMaxDeps";
+        return false;
+    }
+
+    out_signals.reserve(signals.size());
+    for (const auto &s : signals) {
+        if (!s.event || !s.event->is_valid()) {
+            out_error = "submit signal references invalid timeline event";
+            return false;
+        }
+        if (s.event->is_poisoned()) {
+            out_error = "submit signal references poisoned timeline event";
+            return false;
+        }
+        out_signals.push_back(s.event->make_dep(s.value, s.flags));
+    }
+
+    if (out_elided_waits)
+        *out_elided_waits = elided;
+    return true;
+}
+
 bool submit_with_timelines(const NativeTimelineBackendOps &ops,
                            uint32_t ctx_id,
                            const NativeSubmitIb *ibs,
@@ -915,47 +971,12 @@ bool submit_with_timelines(const NativeTimelineBackendOps &ops,
         out_error = "invalid submit_with_timelines arguments";
         return false;
     }
-    if (signals.size() > kTimelineMaxDeps) {
-        out_error = "timeline signal dependency count exceeds kTimelineMaxDeps";
-        return false;
-    }
 
     std::vector<NativeTimelineDep> wire_waits;
-    wire_waits.reserve(waits.size());
-    uint32_t elided = 0u;
-    for (const auto &w : waits) {
-        if (!w.event || !w.event->is_valid()) {
-            out_error = "submit wait references invalid timeline event";
-            return false;
-        }
-        if (w.event->is_poisoned()) {
-            out_error = "submit wait references poisoned timeline event";
-            return false;
-        }
-        /* Monotonic fast-path: check cache + 'GRTL' RO timeline page with zero traps. */
-        if (w.event->completed_seq() >= w.value) {
-            ++elided;
-            continue;
-        }
-        wire_waits.push_back(w.event->make_dep(w.value, w.flags));
-    }
-    if (wire_waits.size() > kTimelineMaxDeps) {
-        out_error = "unsatisfied timeline wait dependency count exceeds kTimelineMaxDeps";
-        return false;
-    }
-
     std::vector<NativeTimelineDep> wire_signals;
-    wire_signals.reserve(signals.size());
-    for (const auto &s : signals) {
-        if (!s.event || !s.event->is_valid()) {
-            out_error = "submit signal references invalid timeline event";
-            return false;
-        }
-        if (s.event->is_poisoned()) {
-            out_error = "submit signal references poisoned timeline event";
-            return false;
-        }
-        wire_signals.push_back(s.event->make_dep(s.value, s.flags));
+    uint32_t elided = 0u;
+    if (!prepare_timeline_deps(waits, signals, wire_waits, wire_signals, &elided, out_error)) {
+        return false;
     }
 
     const int r = ops.submit_timeline(ops.ctx, ctx_id, ibs, num_ibs,

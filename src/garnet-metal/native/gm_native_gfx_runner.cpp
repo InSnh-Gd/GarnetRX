@@ -98,10 +98,13 @@ gm_native_gpu_profile_t gpu_profile_from_radeon_info(const struct radeon_info &i
 
 static bool encode_ace_task_draw_list(const std::vector<NativeGfxDrawCall> &draws,
                                       uint64_t task_ctrlbuf_va,
+                                      uint64_t task_scratch_va,
+                                      uint32_t task_scratch_tmpring_size,
                                       uint32_t *ace_buf,
                                       uint32_t ace_cap_dw,
                                       uint32_t &out_ace_len_dw,
                                       bool &emitted_init,
+                                      bool &emitted_task_scratch,
                                       std::string &out_error) {
     for (const auto &d : draws) {
         if (!d.has_task_shader) {
@@ -116,8 +119,13 @@ static bool encode_ace_task_draw_list(const std::vector<NativeGfxDrawCall> &draw
             return false;
         }
         if (d.task_shader.scratch_bytes_per_wave > 0u) {
-            out_error = "UNSUPPORTED: ACE task shader scratch (COMPUTE_TMPRING_SIZE) is not yet wired";
-            return false;
+            if (task_scratch_tmpring_size == 0u ||
+                task_scratch_va == 0ull ||
+                (task_scratch_va & (GM_NATIVE_GFX12_SCRATCH_ALIGN_BYTES - 1ull)) != 0ull ||
+                !gm_native_va_is_canonical_48(task_scratch_va)) {
+                out_error = "encode_ace_task_pass: task scratch VA missing, unaligned, non-canonical, or invalid TMPRING_SIZE";
+                return false;
+            }
         }
         if (!emitted_init) {
             if (!mesh::emit_task_state_init_pm4(ace_buf, ace_cap_dw, out_ace_len_dw,
@@ -125,6 +133,21 @@ static bool encode_ace_task_draw_list(const std::vector<NativeGfxDrawCall> &draw
                 return false;
             }
             emitted_init = true;
+        }
+        if (d.task_shader.scratch_bytes_per_wave > 0u && !emitted_task_scratch) {
+            const uint32_t scratch_base[2] = {
+                static_cast<uint32_t>(task_scratch_va >> 8),
+                static_cast<uint32_t>((task_scratch_va >> 40) & 0xFFu),
+            };
+            if (!mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                           GM_NATIVE_R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO,
+                                           scratch_base, 2u, out_error) ||
+                !mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                           GM_NATIVE_R_00B860_COMPUTE_TMPRING_SIZE,
+                                           &task_scratch_tmpring_size, 1u, out_error)) {
+                return false;
+            }
+            emitted_task_scratch = true;
         }
 
         const uint32_t pgm_vals[2] = {
@@ -201,24 +224,31 @@ bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
                           uint32_t *ace_buf,
                           uint32_t ace_cap_dw,
                           uint32_t &out_ace_len_dw,
-                          std::string &out_error) {
+                          std::string &out_error,
+                          uint64_t task_scratch_va,
+                          uint32_t task_scratch_tmpring_size) {
     out_ace_len_dw = 0u;
     if (!ace_buf || ace_cap_dw == 0u) {
         out_error = "encode_ace_task_pass: invalid ACE IB buffer";
         return false;
     }
     bool emitted_init = false;
+    bool emitted_task_scratch = false;
     if (!spec.subpasses.empty()) {
         for (const auto &sp : spec.subpasses) {
-            if (!encode_ace_task_draw_list(sp.draws, task_ctrlbuf_va, ace_buf, ace_cap_dw,
-                                           out_ace_len_dw, emitted_init, out_error)) {
+            if (!encode_ace_task_draw_list(sp.draws, task_ctrlbuf_va,
+                                           task_scratch_va, task_scratch_tmpring_size,
+                                           ace_buf, ace_cap_dw, out_ace_len_dw,
+                                           emitted_init, emitted_task_scratch, out_error)) {
                 return false;
             }
         }
         return true;
     }
-    return encode_ace_task_draw_list(spec.draws, task_ctrlbuf_va, ace_buf, ace_cap_dw,
-                                     out_ace_len_dw, emitted_init, out_error);
+    return encode_ace_task_draw_list(spec.draws, task_ctrlbuf_va,
+                                     task_scratch_va, task_scratch_tmpring_size,
+                                     ace_buf, ace_cap_dw, out_ace_len_dw,
+                                     emitted_init, emitted_task_scratch, out_error);
 }
 
 namespace {
@@ -966,6 +996,8 @@ void NativeGfxRunner::shutdown() {
         ib_chunks_.clear();
         if (task_ring_bo_.gpu_va != 0ull)
             impl_->pool->recycle(task_ring_bo_);
+        if (task_scratch_bo_.gpu_va != 0ull)
+            impl_->pool->recycle(task_scratch_bo_);
         if (scratch_bo_.gpu_va != 0ull)
             impl_->pool->recycle(scratch_bo_);
         if (ring_offsets_bo_.gpu_va != 0ull)
@@ -1001,6 +1033,7 @@ void NativeGfxRunner::shutdown() {
     task_ring_bo_ = {};
     task_ring_layout_ = {};
     scratch_bo_ = {};
+    task_scratch_bo_ = {};
     ring_offsets_bo_ = {};
     mesh_scratch_ring_bo_ = {};
     attr_ring_bo_ = {};
@@ -1067,6 +1100,72 @@ bool NativeGfxRunner::ensure_gfx_scratch(uint32_t required_bpw,
     }
     preamble_cfg_.gfx_scratch_va = scratch_bo_.gpu_va;
     preamble_cfg_.gfx_scratch_bpw = aligned_bpw;
+    return true;
+#endif
+}
+
+bool NativeGfxRunner::ensure_task_scratch(uint32_t required_bpw,
+                                          uint64_t timeout_ns,
+                                          uint32_t &out_tmpring,
+                                          std::string &out_error) {
+    out_tmpring = 0u;
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)required_bpw;
+    (void)timeout_ns;
+    out_error = "ensure_task_scratch requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (required_bpw == 0u)
+        return true;
+    const uint32_t aligned_bpw =
+        gm_native_align_scratch_bytes_per_wave(&gpu_profile_, required_bpw);
+    if (aligned_bpw == 0u) {
+        out_error = "GFX12 ACE task scratch bytes per wave overflow or invalid granularity";
+        return false;
+    }
+    uint32_t tmpring = 0u;
+    uint64_t total_bytes = 0ull;
+    if (!gm_native_derive_scratch_tmpring_size(&gpu_profile_,
+                                               gpu_profile_.max_scratch_waves,
+                                               aligned_bpw,
+                                               &tmpring,
+                                               &total_bytes) ||
+        tmpring == 0u || total_bytes == 0ull) {
+        out_error = "failed to derive GFX12 COMPUTE_TMPRING_SIZE for ACE task scratch";
+        return false;
+    }
+    if (task_scratch_bo_.gpu_va != 0ull && task_scratch_bo_.size >= total_bytes) {
+        out_tmpring = tmpring;
+        return true;
+    }
+    if (task_scratch_bo_.gpu_va != 0ull) {
+        /* Drain every in-flight ACE gang seqno before recycling task_scratch_bo_. */
+        for (uint32_t i = 0u; i < kGfxIbRingSlots; ++i) {
+            const uint64_t sc = impl_->slot_comp_seq[i].load(std::memory_order_acquire);
+            if (sc != 0ull) {
+                if (!wait_seqno(sc, timeout_ns, out_error)) {
+                    return false;
+                }
+                impl_->slot_comp_seq[i].store(0ull, std::memory_order_release);
+            }
+        }
+        const uint64_t last_c = impl_->last_comp_seq.load(std::memory_order_acquire);
+        if (last_c != 0ull) {
+            if (!wait_seqno(last_c, timeout_ns, out_error)) {
+                return false;
+            }
+            impl_->last_comp_seq.store(0ull, std::memory_order_release);
+        }
+        impl_->pool->recycle(task_scratch_bo_);
+        task_scratch_bo_ = {};
+    }
+    bool reused = false;
+    if (!impl_->pool->acquire(total_bytes, kPageBytes, MemDomain::Vram,
+                              kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeNc,
+                              false, 1ull, false, task_scratch_bo_, &reused, out_error)) {
+        return false;
+    }
+    out_tmpring = tmpring;
     return true;
 #endif
 }
@@ -1486,6 +1585,7 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     }
     bool has_task_draws = false;
     uint32_t max_task_payload = 0u;
+    uint32_t max_task_scratch_bpw = spec.required_task_scratch_bytes_per_wave;
     auto inspectDrawList = [&](const std::vector<NativeGfxDrawCall> &draws) -> bool {
         for (const auto &d : draws) {
             if ((d.kind == NativeGfxDrawKind::MeshDirect ||
@@ -1499,6 +1599,8 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
             if (d.has_task_shader) {
                 has_task_draws = true;
                 max_task_payload = std::max<uint32_t>(max_task_payload, kMeshMaxPayloadBytes);
+                max_task_scratch_bpw = std::max(max_task_scratch_bpw,
+                                                d.task_shader.scratch_bytes_per_wave);
             }
         }
         return true;
@@ -1518,6 +1620,13 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
 
     if (spec.required_scratch_bytes_per_wave > 0u) {
         if (!ensure_gfx_scratch(spec.required_scratch_bytes_per_wave, spec.timeout_ns, res.error)) {
+            return res;
+        }
+    }
+    uint32_t task_scratch_tmpring = 0u;
+    if (max_task_scratch_bpw > 0u) {
+        if (!ensure_task_scratch(max_task_scratch_bpw, spec.timeout_ns,
+                                 task_scratch_tmpring, res.error)) {
             return res;
         }
     }
@@ -1591,12 +1700,21 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
             res.error = "ACE IB ring unavailable for task+mesh gang submit";
             return res;
         }
+        const uint64_t task_scratch_va = (max_task_scratch_bpw > 0u) ? task_scratch_bo_.gpu_va : 0ull;
+        if (max_task_scratch_bpw > 0u &&
+            (task_scratch_va == 0ull || task_scratch_tmpring == 0u)) {
+            impl_->ib_ring.abort(ring_slot);
+            res.ok = false;
+            res.error = "ACE task scratch ring unavailable";
+            return res;
+        }
         auto *ace_cpu = reinterpret_cast<uint32_t *>(
             static_cast<uint8_t *>(ace_ib_chunks_[0].cpu) + slice_off);
         ace_va = ace_ib_chunks_[0].gpu_va + slice_off;
         if (!encode_ace_task_pass(spec, task_ring_bo_.gpu_va, ace_cpu,
                                   static_cast<uint32_t>(kGfxIbChunkBytes / sizeof(uint32_t)),
-                                  ace_len_dw, res.error)) {
+                                  ace_len_dw, res.error,
+                                  task_scratch_va, task_scratch_tmpring)) {
             impl_->ib_ring.abort(ring_slot);
             res.ok = false;
             return res;
@@ -1618,10 +1736,27 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     uint64_t comp_seqno = 0ull;
     if (has_task_draws) {
         if (!spec.waits.empty() || !spec.signals.empty()) {
-            impl_->ib_ring.abort(ring_slot);
-            res.ok = false;
-            res.error = "UNSUPPORTED: timeline waits/signals not yet wired for COMPUTE+GFX gang submit";
-            return res;
+            std::vector<NativeTimelineDep> tl_waits;
+            std::vector<NativeTimelineDep> tl_signals;
+            uint32_t elided = 0u;
+            std::string tl_err;
+            if (!prepare_timeline_deps(spec.waits, spec.signals,
+                                       tl_waits, tl_signals, &elided, tl_err)) {
+                impl_->ib_ring.abort(ring_slot);
+                res.ok = false;
+                res.error = tl_err;
+                return res;
+            }
+            /* Mesa acd_submit_pm4_gang_timeline chains ACE -> link_dep -> GFX serially when
+             * timeline deps are non-empty, which can deadlock the bounded 1024-entry task ring.
+             * Allow only RO-elided waits with no remaining unsatisfied waits/signals until the
+             * kernel supports concurrent gang timeline deps. */
+            if (!tl_waits.empty() || !tl_signals.empty()) {
+                impl_->ib_ring.abort(ring_slot);
+                res.ok = false;
+                res.error = "UNSUPPORTED: unsatisfied timeline waits/signals on Task+Mesh gang would serialize ACE->GFX and deadlock the bounded task ring";
+                return res;
+            }
         }
         cs_ibs[1].va_start = ace_va;
         cs_ibs[1].ib_bytes = ace_len_dw * static_cast<uint32_t>(sizeof(uint32_t));
@@ -1650,8 +1785,23 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         if (!mesh::run_mesh_gang_submit(gang_submit_cb, gang_wait_cb,
                                         native_sync_submit_enabled(), spec.timeout_ns,
                                         gang_res, res.error)) {
-            impl_->ib_ring.abort(ring_slot);
+            const bool gfx_live = (gang_res.gfx_seqno != 0ull && !gang_res.gfx_drained);
+            const bool comp_live = (gang_res.comp_seqno != 0ull && !gang_res.comp_drained);
+            if (gfx_live || comp_live) {
+                /* Keep ring_slot pinned while any ring has an unconfirmed live seqno. */
+                impl_->ib_ring.commit(ring_slot, gfx_live ? gang_res.gfx_seqno : 0ull);
+                if (comp_live) {
+                    impl_->slot_comp_seq[ring_slot].store(gang_res.comp_seqno,
+                                                          std::memory_order_release);
+                    impl_->last_comp_seq.store(gang_res.comp_seqno, std::memory_order_release);
+                }
+                out_seq = gang_res.gfx_seqno;
+                res.retirement_unconfirmed = true;
+            } else {
+                impl_->ib_ring.abort(ring_slot);
+            }
             res.ok = false;
+            res.seqno = gang_res.gfx_seqno;
             res.comp_seqno = gang_res.comp_seqno;
             return res;
         }
@@ -1668,15 +1818,64 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         sub_ib.ip_type = cs_ibs[0].ip_type;
         sub_ib.flags = cs_ibs[0].flags;
 
+        /* Without signal events, drain unsatisfied waits on CPU before submit so the kext
+         * cannot return DEFERRED (seqno==0) with no completion handle to wait on. */
+        std::vector<NativeTimelineSubmitWait> eff_waits = spec.waits;
+        if (spec.signals.empty() && !eff_waits.empty()) {
+            for (const auto &w : eff_waits) {
+                if (!w.event || !w.event->is_valid() || w.event->is_poisoned()) {
+                    impl_->ib_ring.abort(ring_slot);
+                    res.ok = false;
+                    res.error = "GFX render timeline wait references invalid or poisoned event";
+                    return res;
+                }
+                if (w.event->completed_seq() < w.value &&
+                    w.event->wait(w.value, spec.timeout_ns, nullptr) !=
+                        TimelineWaitStatus::Satisfied) {
+                    impl_->ib_ring.abort(ring_slot);
+                    res.ok = false;
+                    res.error = "GFX render timeline wait failed before submit";
+                    return res;
+                }
+            }
+            eff_waits.clear();
+        }
+
         NativeTimelineSubmitOut tl_out = {};
         uint32_t elided = 0u;
         std::string tl_err;
         if (!submit_with_timelines(impl_->timeline_ops, impl_->ctx_id, &sub_ib, 1u,
-                                   spec.waits, spec.signals, spec.timeout_ns,
+                                   eff_waits, spec.signals, spec.timeout_ns,
                                    tl_out, &elided, tl_err)) {
             impl_->ib_ring.abort(ring_slot);
             res.ok = false;
             res.error = tl_err;
+            return res;
+        }
+        if (tl_out.seqno == 0ull) {
+            /* Kernel deferred submission (RDNA4N_CS_TL_OUT_DEFERRED): confirm completion via
+             * signal events before returning seqno==0; otherwise pin ring_slot and fail closed. */
+            bool all_sig_ok = !spec.signals.empty();
+            for (const auto &s : spec.signals) {
+                if (!s.event || !s.event->is_valid() ||
+                    s.event->wait(s.value, spec.timeout_ns, nullptr) !=
+                        TimelineWaitStatus::Satisfied) {
+                    all_sig_ok = false;
+                }
+            }
+            if (!all_sig_ok) {
+                impl_->ib_ring.commit(ring_slot, 0ull);
+                res.ok = false;
+                res.retirement_unconfirmed = true;
+                res.error = "deferred GFX timeline submit did not confirm completion";
+                return res;
+            }
+            impl_->ib_ring.abort(ring_slot);
+            const auto sub_t1 = std::chrono::steady_clock::now();
+            res.submit_wait_us =
+                std::chrono::duration<double, std::micro>(sub_t1 - sub_t0).count();
+            res.seqno = 0ull;
+            res.comp_seqno = 0ull;
             return res;
         }
         submit_out.seqno = tl_out.seqno;

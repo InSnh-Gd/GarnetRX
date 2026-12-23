@@ -1097,13 +1097,22 @@ static void test_async_render_pipeline_and_cross_engine_order() {
               p_comp_to_gfx_dag.emit_gpu_timeline_signal,
           "Order: Compute->GFX with DAG emits 0 CPU waits and chains tl=9");
 
-    /* Compute -> GFX gang (task draws disable target timeline) => CPU wait fallback. */
+    /* Compute -> GFX gang disables target_supports_timeline (avoids serial link_dep deadlock
+     * on bounded 1024-entry task ring) => CPU wait fallback + concurrent empty-dep gang submit. */
     CrossEngineCaps caps_gang{true, false, false};
     const auto p_comp_to_gang = plan_cross_engine_order(PendingGpuEngine::Gfx, q_comp, caps_gang);
     CHECK(p_comp_to_gang.wait_compute_cpu && p_comp_to_gang.compute_cpu_seq == 200ull &&
               p_comp_to_gang.gpu_timeline_wait_val == 0ull &&
               !p_comp_to_gang.emit_gpu_timeline_signal,
-          "Order: Compute->GFX gang falls back to CPU wait");
+          "Order: Compute->GFX gang (target_supports_timeline=false) falls back to CPU wait");
+
+    /* Compute -> GFX non-task with DAG off => CPU wait fallback. */
+    CrossEngineCaps caps_gang_nodag{false, false, true};
+    const auto p_comp_to_gang_nodag = plan_cross_engine_order(PendingGpuEngine::Gfx, q_comp, caps_gang_nodag);
+    CHECK(p_comp_to_gang_nodag.wait_compute_cpu && p_comp_to_gang_nodag.compute_cpu_seq == 200ull &&
+              p_comp_to_gang_nodag.gpu_timeline_wait_val == 0ull &&
+              !p_comp_to_gang_nodag.emit_gpu_timeline_signal,
+          "Order: Compute->GFX without DAG falls back to CPU wait");
 
     /* GFX -> Compute with timeline DAG (non-gang) => 0 CPU waits. */
     QueueEngineState q_gfx{};
@@ -1136,6 +1145,73 @@ static void test_async_render_pipeline_and_cross_engine_order() {
               p_gfx_to_sdma.gfx_cpu_seq == 300ull &&
               p_gfx_to_sdma.gfx_comp_cpu_seq == 301ull,
           "Order: GFX->SDMA without SDMA timeline waits GFX + gang tickets");
+
+    /* 5c-bis. Shared prepare_timeline_deps RO-page elision & validation (used by gang + non-gang submit). */
+    {
+        alignas(4096) rdna4n_timeline_ro_page ro_raw{};
+        ro_raw.magic = RDNA4N_TIMELINE_RO_MAGIC;
+        ro_raw.version = RDNA4N_TIMELINE_RO_VERSION;
+        ro_raw.slot_count = RDNA4N_TIMELINE_RO_MAX_SLOTS;
+        ro_raw.slots[0].handle_gen = 1ull | (1ull << 32);
+        ro_raw.slots[0].value = 10ull;
+        ro_raw.slots[1].handle_gen = 2ull | (1ull << 32);
+        ro_raw.slots[1].value = 2ull;
+        ro_raw.slots[2].handle_gen = 3ull | (1ull << 32);
+        ro_raw.slots[2].value = 0ull;
+        NativeTimelineRoPage ro_page;
+        CHECK(ro_page.attach_raw(&ro_raw, sizeof(ro_raw)), "PrepTL: attach RO page");
+
+        uint32_t next_h = 1u;
+        NativeTimelineBackendOps tops{};
+        tops.ctx = &next_h;
+        tops.create = [](void *ctx, uint64_t, uint32_t, uint32_t *oh) -> int {
+            *oh = (*static_cast<uint32_t *>(ctx))++;
+            return 0;
+        };
+        tops.query = [](void *, uint32_t, uint64_t *ov, uint64_t *of) -> int {
+            *ov = 2ull;
+            *of = kTimelineStatePoisoned;
+            return 0;
+        };
+        tops.signal = [](void *, uint32_t, uint64_t v, uint64_t *on) -> int {
+            if (on) *on = v;
+            return 0;
+        };
+        tops.wait = [](void *, uint32_t, uint64_t v, uint64_t, bool *sat, uint64_t *cur) -> int {
+            if (sat) *sat = true;
+            if (cur) *cur = v;
+            return 0;
+        };
+        tops.destroy = [](void *, uint32_t) -> int { return 0; };
+        NativeTimelineEvent e_sat, e_unsat, e_sig;
+        std::string terr;
+        CHECK(e_sat.create(tops, 0ull, false, terr) &&
+                  e_unsat.create(tops, 0ull, false, terr) &&
+                  e_sig.create(tops, 0ull, false, terr),
+              "PrepTL: create events");
+        e_sat.set_ro_page(&ro_page);
+        e_unsat.set_ro_page(&ro_page);
+        e_sig.set_ro_page(&ro_page);
+
+        std::vector<NativeTimelineDep> ow, os;
+        uint32_t elided = 0u;
+        CHECK(prepare_timeline_deps({{&e_sat, 7ull, 0u}, {&e_unsat, 5ull, 0u}},
+                                    {{&e_sig, 9ull, 0u}}, ow, os, &elided, terr),
+              "PrepTL: prepare succeeds");
+        CHECK(elided == 1u && ow.size() == 1u && ow[0].handle == 2u && ow[0].value == 5ull &&
+                  os.size() == 1u && os[0].handle == 3u && os[0].value == 9ull,
+              "PrepTL: elides RO-satisfied wait and forwards unsatisfied wait + signal");
+
+        uint64_t live_v = 0ull, live_f = 0ull;
+        CHECK(e_unsat.query_live(live_v, &live_f) && e_unsat.is_poisoned(),
+              "PrepTL: query_live marks event poisoned");
+        CHECK(!prepare_timeline_deps({{&e_unsat, 5ull, 0u}}, {}, ow, os, &elided, terr),
+              "PrepTL: poisoned wait fails closed");
+        e_sat.destroy();
+        e_unsat.destroy();
+        e_sig.destroy();
+        ro_page.detach();
+    }
 
     /* 5d. AsyncRenderArenaLeasePool lifecycle: isolation, reuse, quarantine & IOSurface order. */
     FakeArenaBackend ab;

@@ -2197,6 +2197,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         batchSpec.emit_host_end_barrier = true;
         batchSpec.enable_hazard_tracking = true;
         batchSpec.required_scratch_bytes_per_wave = 0u;
+        batchSpec.required_task_scratch_bytes_per_wave = 0u;
         batchSpec.subpasses.clear();
         batchSpec.start_timestamps.clear();
         batchSpec.end_timestamps.clear();
@@ -2397,6 +2398,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     batchSpec.required_scratch_bytes_per_wave = std::max(
                         batchSpec.required_scratch_bytes_per_wave,
                         [draws[di].meshPipeline gmMaxScratchBytesPerWave]);
+                    if (draws[di].call.has_task_shader) {
+                        batchSpec.required_task_scratch_bytes_per_wave = std::max(
+                            batchSpec.required_task_scratch_bytes_per_wave,
+                            draws[di].call.task_shader.scratch_bytes_per_wave);
+                    }
                 }
             }
 
@@ -2744,8 +2750,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 uint64_t gfxSeq = 0ull;
                 const gm::native::NativeGfxSubmitResult res =
                     core->gfxRunner->submit_async(batchSpec, gfxSeq);
-                if (gfxSeq != 0ull || res.comp_seqno != 0ull) {
-                    submitOut.ticket = {gm::native::PendingGpuEngine::Gfx, gfxSeq, res.comp_seqno};
+                if (gfxSeq != 0ull || res.comp_seqno != 0ull || res.retirement_unconfirmed) {
+                    if (gfxSeq != 0ull || res.comp_seqno != 0ull) {
+                        submitOut.ticket = {gm::native::PendingGpuEngine::Gfx, gfxSeq, res.comp_seqno};
+                    }
+                    submitOut.retirement_unconfirmed = res.retirement_unconfirmed;
                     submitOut.signal_committed = (res.ok && !batchSpec.signals.empty());
                     for (const auto &s : allSamples) {
                         if (s.sampleBuffer) {
@@ -2831,13 +2840,17 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     return gm::native::mtl::make_native_objc_error(
                         4, [NSString stringWithFormat:@"GFX12 async batched render pass failed: %s", res.error.c_str()]);
                 }
-                return nil;
-            }
-
-            const gm::native::NativeGfxSubmitResult res = core->gfxRunner->run_render_pass(batchSpec);
-            if (!res.ok) {
-                return gm::native::mtl::make_native_objc_error(
-                    4, [NSString stringWithFormat:@"GFX12 batched render pass failed: %s", res.error.c_str()]);
+                if (gfxSeq != 0ull || res.comp_seqno != 0ull || res.retirement_unconfirmed) {
+                    return nil;
+                }
+                /* Confirmed deferred submit (res.ok && seqno==0): fall through to mark
+                 * samples and sync IOSurface targets back to host now. */
+            } else {
+                const gm::native::NativeGfxSubmitResult res = core->gfxRunner->run_render_pass(batchSpec);
+                if (!res.ok) {
+                    return gm::native::mtl::make_native_objc_error(
+                        4, [NSString stringWithFormat:@"GFX12 batched render pass failed: %s", res.error.c_str()]);
+                }
             }
             for (const auto &s : allSamples) {
                 if (s.sampleBuffer) {

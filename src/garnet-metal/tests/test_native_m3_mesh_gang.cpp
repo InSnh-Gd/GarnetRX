@@ -470,6 +470,198 @@ static void test_gang_submit_semantics_and_cleanup() {
           "gfx wait failure returns false");
     CHECK(st.waited.size() == 2u && st.waited[0] == 0x301ull && st.waited[1] == 0x401ull,
           "comp_seqno still drained when gfx wait fails");
+    CHECK(!res.gfx_drained && res.comp_drained,
+          "gfx_drained/comp_drained honestly reflect unconfirmed gfx seqno");
+
+    /* 5. Partial launch with failing comp drain sets comp_drained=false so caller pins slot. */
+    st.waited.clear();
+    st.submit_rc = -5;
+    st.ret_gfx = 0ull;
+    st.ret_comp = 0x502ull;
+    auto failing_all_wait = [&](uint64_t seq, uint64_t) -> bool {
+        st.waited.push_back(seq);
+        return false;
+    };
+    CHECK(!run_mesh_gang_submit(submit_fn, failing_all_wait, false, 1000ull, res, err),
+          "partial failure with unconfirmed comp drain returns false");
+    CHECK(res.comp_seqno == 0x502ull && !res.comp_drained && res.gfx_drained,
+          "unconfirmed comp drain leaves comp_drained=false for slot pinning");
+
+    ++g_pass;
+}
+
+static gm_native_gpu_profile_t make_gfx12_sku_profile(uint32_t gc_version,
+                                                      uint32_t num_se,
+                                                      uint32_t max_scratch_waves) {
+    gm_native_gpu_profile_t p = make_gfx12_profile();
+    p.gc_version = gc_version;
+    p.num_se = num_se;
+    p.max_se = num_se;
+    p.num_cu = num_se * p.max_good_cu_per_se;
+    p.max_scratch_waves = max_scratch_waves;
+    return p;
+}
+
+static void test_ace_task_scratch_and_acquire_mem() {
+    std::string err;
+    const gm_native_gpu_profile_t base_prof = make_gfx12_profile();
+    MeshDispatchPlanRequest preq{};
+    preq.has_object_stage = true;
+    preq.object_threads[0] = 32u; preq.object_threads[1] = 1u; preq.object_threads[2] = 1u;
+    preq.payload_bytes = 64u;
+    preq.mesh_threads[0] = 32u; preq.mesh_threads[1] = 1u; preq.mesh_threads[2] = 1u;
+    preq.grid_dims[0] = 2u; preq.grid_dims[1] = 1u; preq.grid_dims[2] = 1u;
+    preq.max_output_vertices = 3u;
+    preq.max_output_primitives = 1u;
+    preq.topology = MeshOutputTopology::Triangle;
+    preq.mesh_wave32 = true;
+    MeshDispatchPlan plan{};
+    CHECK(plan_mesh_dispatch(&base_prof, preq, plan, &err) == MeshTessStatus::Ok &&
+              plan.uses_task_stage && plan.split_factor == 1u,
+          "plan single-pass task+mesh for ACE scratch test");
+
+    NativeGfxRenderPassSpec spec{};
+    spec.screen_scissor = {0u, 0u, 64u, 64u};
+    spec.initial_viewport = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f, true};
+    spec.initial_scissor = {0u, 0u, 64u, 64u};
+    spec.initial_raster = gm_native_gfx_default_metal_raster_state();
+    spec.initial_pipeline.gs_code_va = 0x0000008001000000ull;
+    spec.initial_pipeline.gs_rsrc1 = 0x10u;
+    spec.initial_pipeline.gs_rsrc2 = 0x20u;
+    spec.initial_pipeline.gs_wave32 = true;
+
+    NativeGfxDrawCall draw{};
+    draw.kind = NativeGfxDrawKind::MeshDirect;
+    draw.has_mesh_plan = true;
+    draw.mesh_plan = plan;
+    draw.has_task_shader = true;
+    draw.task_shader.code_va = 0x0000008001020000ull;
+    draw.task_shader.rsrc1 = 0x30u;
+    draw.task_shader.rsrc2 = 0x40u;
+    draw.task_shader.threads_x = 32u;
+    draw.task_shader.threads_y = 1u;
+    draw.task_shader.threads_z = 1u;
+    draw.task_shader.wave32 = true;
+    draw.task_grid_dims[0] = 2u;
+    draw.task_grid_dims[1] = 1u;
+    draw.task_grid_dims[2] = 1u;
+    spec.draws.push_back(draw);
+
+    const uint64_t ctrl_va = 0x0000008002000000ull;
+    const uint64_t scratch_va = 0x0000008004000000ull;
+    std::vector<uint32_t> ace_ib(1024u, 0u);
+
+    const uint32_t off_lo = gm_native_gfx12_sh_reg_off(GM_NATIVE_R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO);
+    const uint32_t off_hi = gm_native_gfx12_sh_reg_off(GM_NATIVE_R_00B844_COMPUTE_DISPATCH_SCRATCH_BASE_HI);
+    const uint32_t off_tmp = gm_native_gfx12_sh_reg_off(GM_NATIVE_R_00B860_COMPUTE_TMPRING_SIZE);
+
+    auto scan_scratch_regs = [&](uint32_t len, uint32_t &lo_cnt, uint32_t &hi_cnt, uint32_t &tmp_cnt,
+                                 uint32_t &lo_val, uint32_t &hi_val, uint32_t &tmp_val) {
+        lo_cnt = hi_cnt = tmp_cnt = 0u;
+        lo_val = hi_val = tmp_val = 0u;
+        for (uint32_t k = 0u; k < len; ) {
+            const uint32_t hdr = ace_ib[k];
+            const uint32_t op = (hdr >> 8u) & 0xFFu;
+            const uint32_t cnt = ((hdr >> 16u) & 0x3FFFu) + 1u;
+            if (op == GM_NATIVE_PM4_OP_SET_SH_REG && cnt >= 2u) {
+                const uint32_t base_off = ace_ib[k + 1u];
+                for (uint32_t j = 0u; j + 1u < cnt; ++j) {
+                    const uint32_t r = base_off + j;
+                    if (r == off_lo) { ++lo_cnt; lo_val = ace_ib[k + 2u + j]; }
+                    else if (r == off_hi) { ++hi_cnt; hi_val = ace_ib[k + 2u + j]; }
+                    else if (r == off_tmp) { ++tmp_cnt; tmp_val = ace_ib[k + 2u + j]; }
+                }
+            }
+            k += 1u + cnt;
+        }
+    };
+
+    /* 1. scratch_bytes_per_wave == 0 emits ZERO scratch register writes. */
+    uint32_t len0 = 0u;
+    CHECK(encode_ace_task_pass(spec, ctrl_va, ace_ib.data(),
+                               static_cast<uint32_t>(ace_ib.size()), len0, err,
+                               scratch_va, 0x1234u),
+          "zero-scratch task draw succeeds");
+    uint32_t lo_c = 0u, hi_c = 0u, tmp_c = 0u, lo_v = 0u, hi_v = 0u, tmp_v = 0u;
+    scan_scratch_regs(len0, lo_c, hi_c, tmp_c, lo_v, hi_v, tmp_v);
+    CHECK(lo_c == 0u && hi_c == 0u && tmp_c == 0u,
+          "zero-scratch task draw emits zero COMPUTE_TMPRING/SCRATCH_BASE writes");
+
+    /* 2. Multi-SKU (GFX1200 Navi44 & GFX1201 Navi48) scratch emission & dedup. */
+    const gm_native_gpu_profile_t skus[2] = {
+        make_gfx12_sku_profile(GM_NATIVE_GC_12_0_0_NAVI44, 2u, 1024u),
+        make_gfx12_sku_profile(GM_NATIVE_GC_12_0_1_NAVI48, 4u, 2048u),
+    };
+    for (const auto &prof : skus) {
+        const uint32_t aligned_bpw = gm_native_align_scratch_bytes_per_wave(&prof, 512u);
+        uint32_t expected_tmpring = 0u;
+        uint64_t total_bytes = 0ull;
+        CHECK(gm_native_derive_scratch_tmpring_size(&prof, prof.max_scratch_waves,
+                                                    aligned_bpw, &expected_tmpring,
+                                                    &total_bytes) &&
+                  expected_tmpring != 0u,
+              "derive multi-SKU task COMPUTE_TMPRING_SIZE");
+
+        NativeGfxRenderPassSpec sp = spec;
+        sp.draws[0].task_shader.scratch_bytes_per_wave = 512u;
+        sp.draws.push_back(sp.draws[0]); /* Second spilling draw must not re-emit scratch regs */
+        uint32_t len_s = 0u;
+        CHECK(encode_ace_task_pass(sp, ctrl_va, ace_ib.data(),
+                                   static_cast<uint32_t>(ace_ib.size()), len_s, err,
+                                   scratch_va, expected_tmpring),
+              "encode_ace_task_pass emits ACE scratch for multi-SKU profile");
+        CHECK(validate_taskmesh_ace_pm4(ace_ib.data(), len_s).valid,
+              "ACE IB with scratch passes validator");
+        scan_scratch_regs(len_s, lo_c, hi_c, tmp_c, lo_v, hi_v, tmp_v);
+        CHECK(lo_c == 1u && hi_c == 1u && tmp_c == 1u &&
+                  lo_v == static_cast<uint32_t>(scratch_va >> 8) &&
+                  hi_v == static_cast<uint32_t>((scratch_va >> 40) & 0xFFu) &&
+                  tmp_v == expected_tmpring,
+              "ACE IB emits exact COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI + COMPUTE_TMPRING_SIZE once");
+    }
+
+    /* 3. Missing, unaligned, non-canonical scratch VA and zero tmpring fail closed. */
+    NativeGfxRenderPassSpec fail_sp = spec;
+    fail_sp.draws[0].task_shader.scratch_bytes_per_wave = 256u;
+    uint32_t bad_len = 0u;
+    CHECK(!encode_ace_task_pass(fail_sp, ctrl_va, ace_ib.data(),
+                                static_cast<uint32_t>(ace_ib.size()), bad_len, err,
+                                0ull, 0x1001u),
+          "missing task scratch VA fails closed");
+    CHECK(!encode_ace_task_pass(fail_sp, ctrl_va, ace_ib.data(),
+                                static_cast<uint32_t>(ace_ib.size()), bad_len, err,
+                                scratch_va + 0x40ull, 0x1001u),
+          "unaligned task scratch VA fails closed");
+    CHECK(!encode_ace_task_pass(fail_sp, ctrl_va, ace_ib.data(),
+                                static_cast<uint32_t>(ace_ib.size()), bad_len, err,
+                                0x0001008004000000ull, 0x1001u),
+          "non-canonical task scratch VA fails closed");
+    CHECK(!encode_ace_task_pass(fail_sp, ctrl_va, ace_ib.data(),
+                                static_cast<uint32_t>(ace_ib.size()), bad_len, err,
+                                scratch_va, 0u),
+          "zero task TMPRING_SIZE fails closed");
+
+    /* 4. ACE/Compute ACQUIRE_MEM keeps ENGINE=ME (0), distinct from GFX ACQUIRE_MEM_ME bit. */
+    uint32_t comp_words[64] = {};
+    gm_native_compute_ib_t cib{};
+    gm_native_ib_init(&cib, comp_words, 64u);
+    CHECK(gm_native_ib_emit_barrier(&cib, GM_NATIVE_BARRIER_L0_COHERENT),
+          "emit ACE/compute ACQUIRE_MEM barrier");
+    bool saw_acquire = false;
+    for (uint32_t k = 0u; k < cib.len_dw; ) {
+        const uint32_t hdr = comp_words[k];
+        const uint32_t op = (hdr >> 8u) & 0xFFu;
+        const uint32_t cnt = ((hdr >> 16u) & 0x3FFFu) + 1u;
+        if (op == GM_NATIVE_PM4_OP_ACQUIRE_MEM) {
+            CHECK((hdr & GM_NATIVE_PM4_SHADER_TYPE_COMPUTE) != 0u,
+                  "ACE/compute ACQUIRE_MEM sets SHADER_TYPE=1");
+            CHECK(comp_words[k + 1u] == 0x00000000u,
+                  "ACE/compute ACQUIRE_MEM keeps ENGINE=ME (0)");
+            saw_acquire = true;
+        }
+        k += 1u + cnt;
+    }
+    CHECK(saw_acquire, "saw ACE/compute ACQUIRE_MEM packet");
 
     ++g_pass;
 }
@@ -479,6 +671,7 @@ int main() {
     test_mesh_threads_grid_and_task_ring_layout();
     test_ace_pm4_packets_and_validator();
     test_paired_ace_and_gfx_encoding();
+    test_ace_task_scratch_and_acquire_mem();
     test_gang_submit_semantics_and_cleanup();
     std::printf("test_native_m3_mesh_gang: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
