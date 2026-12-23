@@ -68,7 +68,7 @@ $(BUILD)/%.spv: %.spvasm Makefile | $(BUILD)
 	$(SPIRV_AS) --target-env vulkan1.2 $< -o "$@"
 
 $(MOCK_CLSPV): $(SPV_BIN) Makefile | $(BUILD)
-	printf '#!/usr/bin/env bash\nset -euo pipefail\nout=""\noffsets=0\nregions=0\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "-o" ]; then out="$$2"; shift 2; else if [ "$$1" = "-global-offset" ]; then offsets=1; fi; if [ "$$1" = "-cl-arm-non-uniform-work-group-size" ]; then regions=1; fi; shift; fi\ndone\n[ "$$offsets" = 1 ] || { echo "mock clspv: global offsets not enabled"; exit 1; }\n[ "$$regions" = 1 ] || { echo "mock clspv: region offsets not enabled"; exit 1; }\ncp "%s" "$$out"\n' "$(SPV_BIN)" > "$@"
+	printf '#!/usr/bin/env bash\nset -euo pipefail\nout=""\noffsets=0\nregions=0\nwide=0\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "-o" ]; then out="$$2"; shift 2; else if [ "$$1" = "-global-offset" ]; then offsets=1; fi; if [ "$$1" = "-cl-arm-non-uniform-work-group-size" ]; then regions=1; fi; if [ "$$1" = "-long-vector" ]; then wide=1; fi; shift; fi\ndone\n[ "$$offsets" = 1 ] || { echo "mock clspv: global offsets not enabled"; exit 1; }\n[ "$$regions" = 1 ] || { echo "mock clspv: region offsets not enabled"; exit 1; }\n[ "$$wide" = 1 ] || { echo "mock clspv: 8 and 16-component vectors not enabled"; exit 1; }\ncp "%s" "$$out"\n' "$(SPV_BIN)" > "$@"
 	chmod 755 "$@"
 
 $(TEST_BIN): test-opencl-icd.c $(LIB_OPENCL) ../garnet_cl_types.h ../garnet_cl_spv_pure.h mock_vulkan_log.h Makefile | $(BUILD)

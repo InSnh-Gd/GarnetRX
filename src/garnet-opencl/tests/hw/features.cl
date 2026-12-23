@@ -19,6 +19,13 @@ __kernel void vectors(__global const uchar *a, __global uchar *o) {
     size_t i = get_global_id(0);
     vstore4(vload4(i, a).wzyx, i, o);
 }
+__kernel void wide_vectors(__global const float *a, __global float *o, __global int *r, const float8 bias, __local int16 *l) {
+    size_t i = get_global_id(0);
+    vstore8(fma(vload8(i, a), (float8)2.0f, bias).s76543210, i, o);
+    l[0] = (int16)(int)i;
+    l[1] = max(l[0], (int16)3) + (int16)(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    vstore16(l[1], i, r);
+}
 __kernel void math(__global const float *a, __global float *o) {
     size_t i = get_global_id(0);
     o[4 * i] = sqrt(a[i]);

@@ -224,7 +224,7 @@ cl_int garnet_cl_compile_opencl_c(const char *source, size_t source_len, const c
     }
 
     /* Build argv directly without any shell invocation */
-    char *argv[GARNET_CL_MAX_OPT_TOKENS + 8u];
+    char *argv[GARNET_CL_MAX_OPT_TOKENS + 9u];
     size_t argc = 0u;
     argv[argc++] = compiler_path;
     argv[argc++] = src_path;
@@ -237,6 +237,9 @@ cl_int garnet_cl_compile_opencl_c(const char *source, size_t source_len, const c
      * device's group-count limit cannot be split. */
     static char region_offsets_flag[] = "-cl-arm-non-uniform-work-group-size";
     argv[argc++] = region_offsets_flag;
+    /* without it clspv refuses 8 and 16-component vectors, which every OpenCL version has */
+    static char wide_vectors_flag[] = "-long-vector";
+    argv[argc++] = wide_vectors_flag;
     for (size_t i = 0u; i < opt_count; ++i) {
         argv[argc++] = opt_tokens[i];
     }

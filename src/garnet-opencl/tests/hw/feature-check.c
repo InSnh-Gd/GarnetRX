@@ -174,6 +174,21 @@ static void buffers(void) {
     const arg math_args[] = { ARG(fx), ARG(o) };
     if (run("math", math_args, 2u, 1u, &N8, NULL)) expect_floats("math", o, fwant, 32u, 1e-5f);
 
+    cl_float a8[32], bias[8], want8[32];
+    cl_int want16[64];
+    for (int n = 0; n < 32; ++n) a8[n] = (float)n;
+    for (int n = 0; n < 8; ++n) bias[n] = 0.5f * (float)n;
+    for (int n = 0; n < 32; ++n) want8[n ^ 7] = a8[n] * 2.0f + bias[n & 7];
+    for (int n = 0; n < 64; ++n) want16[n] = (n / 16 > 3 ? n / 16 : 3) + n % 16;
+    const size_t four = 4u, alone = 1u;
+    cl_mem wide_in = buffer(sizeof(a8), a8), o16x = buffer(sizeof(want16), NULL);
+    o = buffer(sizeof(want8), NULL);
+    const arg wide_args[] = { ARG(wide_in), ARG(o), ARG(o16x), ARG(bias), { 2u * 64u, NULL } };
+    if (run("wide_vectors", wide_args, 5u, 1u, &four, &alone)) {
+        expect_floats("wide_vectors float8", o, want8, 32u, 0.0f);
+        expect_bytes("wide_vectors int16", o16x, want16, sizeof(want16));
+    }
+
     const cl_ulong big = 0xF123456789ABCDEFull;
     cl_long lwant[8];
     for (int n = 0; n < 8; ++n) lwant[n] = (cl_long)(big * (cl_ulong)(n + 1)) >> 3;
