@@ -38,7 +38,7 @@ Shared (optional for graphics-only builds):
 vcn_5_0_0.bin
 ```
 
-`make` includes both chips by default (`CHIPS="navi48 navi44"`). Setting `CHIPS=navi44` builds a kext with Navi 44 support only, stubbing out unsupported chips so they are refused at probe time. The Makefile stops with a list if any required blob is missing, and `fetch-firmware.sh` checks SHA-256 digests against the tested revision. Both embedded and externalized firmware manifests carry `dcn_4_0_1_dmcub.bin`; VBIOS remains in control of DMUB by default, and `garnet-dmcub-fw=1` enables the fail-closed VBIOS-to-DAL DMUB firmware handoff.
+`make` includes both chips by default (`CHIPS="navi48 navi44"`). Setting `CHIPS=navi44` builds a kext with Navi 44 support only, stubbing out unsupported chips so they are refused at probe time. The Makefile stops with a list if any required blob is missing, and `fetch-firmware.sh` checks SHA-256 digests against the tested revision: a blob that differs is removed and the script fails, unless `GARNET_ALLOW_FIRMWARE_DRIFT=1` is set. Both embedded and externalized firmware manifests carry `dcn_4_0_1_dmcub.bin`; VBIOS remains in control of DMUB by default, and `garnet-dmcub-fw=1` enables the fail-closed VBIOS-to-DAL DMUB firmware handoff.
 
 ## Full SIP BootKC builds vs AuxKC builds
 
