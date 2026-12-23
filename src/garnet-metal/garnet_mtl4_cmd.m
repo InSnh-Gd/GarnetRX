@@ -971,6 +971,22 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
         [(id<RDNA4MTL4TexturedDrawable>)drawable signalOnCommandQueue:queue];
 }
 
+/* One-shot command buffer for the Managed upload that precedes a commit. */
+static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkCommandBuffer *command) {
+    const VkCommandPoolCreateInfo poolInfo = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+        .queueFamilyIndex = compute ? RDNA4R.computeQfi : RDNA4R.qfi};
+    VkResult result = vkCreateCommandPool(RDNA4R.dev, &poolInfo, NULL, pool);
+    if (result != VK_SUCCESS) return result;
+    const VkCommandBufferAllocateInfo allocation = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = *pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1u};
+    result = vkAllocateCommandBuffers(RDNA4R.dev, &allocation, command);
+    if (result != VK_SUCCESS) return result;
+    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    return vkBeginCommandBuffer(*command, &begin);
+}
+
 @implementation RDNA4MTL4CommandQueue {
     dispatch_queue_t _work, _retirement, _feedbackQueue;
     _Atomic int _fault;
@@ -1194,14 +1210,15 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
 
             // Build coalesced per-family submission runs, bracketing with timing markers when active.
             const uint32_t maxCmds = totalSegments * 2u + 2u;
-            NSMutableData *cmdData = [NSMutableData dataWithLength:maxCmds * sizeof(VkCommandBuffer)];
+            // Slot 0 stays free for a Managed upload ahead of the first run.
+            NSMutableData *cmdData = [NSMutableData dataWithLength:(maxCmds + 1u) * sizeof(VkCommandBuffer)];
             NSMutableData *runData = [NSMutableData dataWithLength:maxCmds * sizeof(RDNA4MTL4SubmitRun)];
             VkCommandBuffer *runCmds = cmdData.mutableBytes;
             RDNA4MTL4SubmitRun *runs = runData.mutableBytes;
-            uint32_t cmdCount = 0, runCount = 0;
+            uint32_t cmdCount = 1u, runCount = 0;
             if (timing.queries) {
+                runs[runCount++] = (RDNA4MTL4SubmitRun){cmdCount, 1u, timingFamily};
                 runCmds[cmdCount++] = timing.commands[0];
-                runs[runCount++] = (RDNA4MTL4SubmitRun){0u, 1u, timingFamily};
             }
             for (uint32_t i = 0; i < totalSegments; ++i) {
                 const uint32_t add = flatSegs[i].linear_init ? 2u : 1u;
@@ -1231,6 +1248,22 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                 }
             }
             uint64_t lastSignalVal = 0ull;
+            /* GPU addresses in argument tables do not say which buffers are read, so upload every
+             * dirty Managed buffer ahead of the batch. */
+            VkCommandPool uploadPool = VK_NULL_HANDLE;
+            VkCommandBuffer uploadCmd = VK_NULL_HANDLE;
+            uint64_t uploadSerial = 0ull;
+            if (result == VK_SUCCESS && runCount) {
+                if (rdna4_managed_any_dirty_count() != 0u) {
+                    const BOOL computeFirst = runs[0].family == RDNA4MTL4_FAM_COMPUTE &&
+                        RDNA4R.asyncComputeOn && RDNA4R.computeQ != VK_NULL_HANDLE;
+                    result = rdna4_mtl4_open_upload(computeFirst, &uploadPool, &uploadCmd);
+                } else if (atomic_load_explicit(&RDNA4R.managedMgr.prep_active, memory_order_acquire) > 0u) {
+                    // Another queue has drained the ranges but not yet published its upload.
+                    pthread_mutex_lock(&RDNA4R.managedMgr.submit_mu);
+                    pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                }
+            }
             if (result == VK_SUCCESS) {
                 for (uint32_t r = 0; r < runCount && result == VK_SUCCESS; ++r) {
                     const BOOL isComp = runs[r].family == RDNA4MTL4_FAM_COMPUTE &&
@@ -1255,12 +1288,13 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                         .pCommandBuffers = runCmds + runs[r].offset,
                     };
                     garnet_async_submit_order_t ord = {0u, 0u};
+                    VkSemaphore sigSems[2];
+                    uint64_t sigVals[2];
+                    uint32_t sigCount = 0u;
                     if (self->_orderSem != VK_NULL_HANDLE) {
                         ord = garnet_async_qorder_next(&self->_order, isComp ? 1 : 0);
-                        tsi.signalSemaphoreValueCount = 1u;
-                        tsi.pSignalSemaphoreValues = &ord.signal_value;
-                        si.signalSemaphoreCount = 1u;
-                        si.pSignalSemaphores = &self->_orderSem;
+                        sigSems[sigCount] = self->_orderSem;
+                        sigVals[sigCount++] = ord.signal_value;
                         if (ord.wait_value > 0u) {
                             (void)rdna4mtl4_ext_wait_add(&runWaits, self->_orderSem, ord.wait_value,
                                 isComp ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
@@ -1274,6 +1308,16 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                             VK_PIPELINE_STAGE_TRANSFER_BIT |
                             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                             true);
+                    }
+                    VkSemaphore mgdSem = VK_NULL_HANDLE;
+                    uint64_t mgdVal = 0ull;
+                    if (gm_managed_prior_upload_wait(&RDNA4R.coreDev, &RDNA4R.managedMgr,
+                                                     isComp ? true : false, &mgdSem, &mgdVal)) {
+                        (void)rdna4mtl4_ext_wait_add(&runWaits, mgdSem, mgdVal,
+                            isComp ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                      VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
+                                   : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            isComp ? true : false);
                     }
                     if ((r == 0u || self->_orderSem == VK_NULL_HANDLE) && extWaits.count > 0u) {
                         for (uint32_t ew = 0u; ew < extWaits.count; ++ew) {
@@ -1302,6 +1346,34 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                         si.pWaitSemaphores = runWaits.sems;
                         si.pWaitDstStageMask = runWaits.stages;
                     }
+                    gm_managed_external_upload_t upload;
+                    BOOL uploading = NO;
+                    if (r == 0u && uploadCmd != VK_NULL_HANDLE) {
+                        const uint32_t ranges = gm_managed_external_upload_begin(&upload, &RDNA4R.coreDev,
+                            &RDNA4R.managedMgr, &RDNA4P.core, uploadCmd, isComp ? true : false);
+                        uploading = YES;
+                        const VkResult ended = vkEndCommandBuffer(uploadCmd);
+                        if (ended != VK_SUCCESS) {
+                            gm_managed_external_upload_end(&upload, ended);
+                            result = ended;
+                            break;
+                        }
+                        if (ranges) {
+                            runCmds[0] = uploadCmd;
+                            si.pCommandBuffers = runCmds;
+                            si.commandBufferCount = runs[r].count + 1u;
+                            if (upload.signal_sem != VK_NULL_HANDLE) {
+                                sigSems[sigCount] = upload.signal_sem;
+                                sigVals[sigCount++] = upload.signal_val;
+                            }
+                        }
+                    }
+                    if (sigCount > 0u) {
+                        tsi.signalSemaphoreValueCount = sigCount;
+                        tsi.pSignalSemaphoreValues = sigVals;
+                        si.signalSemaphoreCount = sigCount;
+                        si.pSignalSemaphores = sigSems;
+                    }
                     if (runWaits.count > 0u || si.signalSemaphoreCount > 0u) {
                         si.pNext = &tsi;
                     }
@@ -1321,6 +1393,10 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                     }
                     if (isComp) rdna4_compute_qunlock();
                     else rdna4_qunlock();
+                    if (uploading) {
+                        gm_managed_external_upload_end(&upload, result);
+                        uploadSerial = upload.serial;
+                    }
                 }
                 if (result == VK_SUCCESS)
                     atomic_store_explicit(&self->_lastSubmittedCompute, anyCompute ? 1u : 0u, memory_order_release);
@@ -1352,12 +1428,15 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                     for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4FailFences:retired];
                     if (submitted) {
                         rdna4_quarantine(@[batch, retained, [NSValue valueWithPointer:fence],
-                            [NSValue valueWithPointer:timing.pool], [NSValue valueWithPointer:timing.queries]], retired);
+                            [NSValue valueWithPointer:timing.pool], [NSValue valueWithPointer:timing.queries],
+                            [NSValue valueWithPointer:uploadPool]], retired);
                     }
                 }
                 if (retired == VK_SUCCESS || !submitted) {
                     rdna4mtl4_timing_close(RDNA4R.dev, timing);
                     if (fence) rdna4_fence_give(fence);
+                    gm_memory_pool_complete_serial(&RDNA4P.core, uploadSerial);
+                    if (uploadPool) vkDestroyCommandPool(RDNA4R.dev, uploadPool, NULL);
                     for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4Retire:submitted];
                 }
                 if (surfaceSeq) {
