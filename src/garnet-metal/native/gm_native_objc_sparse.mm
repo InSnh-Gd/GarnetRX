@@ -456,6 +456,11 @@ __attribute__((visibility("hidden")))
 
 @implementation GarnetNativeResourceStateEncoder
 - (id)device { return _command.device; }
+- (NSUInteger)getType { return 4u; }
+/* Debug groups only label captures; there is no GPU-visible effect. */
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)endEncoding {
     [_slot endEncoding];
     _slot = nil;

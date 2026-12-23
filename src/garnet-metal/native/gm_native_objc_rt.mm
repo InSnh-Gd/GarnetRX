@@ -8,6 +8,7 @@
  * Zero Vulkan / zero SPIR-V.
  */
 #import "gm_native_objc_rt.h"
+#import "gm_native_objc_heap.h"
 #import "gm_native_objc_shell.h"
 #import "gm_native_objc_sync.h"
 
@@ -1065,6 +1066,10 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     uint64_t _compactedSize;
     uint32_t _copyGroupsX;
     uint32_t _updateThreads;
+    id _parentHeap;
+    uint64_t _heapHandle;
+    NSUInteger _heapOffset;
+    BOOL _aliasableFlag;
 }
 
 + (void)initialize {
@@ -1075,6 +1080,31 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         });
     }
 }
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                                 size:(NSUInteger)size
+                                 heap:(id)heap
+                                   bo:(const gm::native::NativeBuffer &)bo
+                               offset:(NSUInteger)offset
+                           heapHandle:(uint64_t)handle {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _core = std::move(core);
+    _device = device;
+    _size = size;
+    _bo = bo;
+    _parentHeap = heap;
+    _heapOffset = offset;
+    _heapHandle = handle;
+    _level = gm::native::NativeRtAsLevel::Blas;
+    return self;
+}
+
+- (id)heap { return _parentHeap; }
+- (NSUInteger)heapOffset { return _heapOffset; }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
                                device:(GarnetDevice *)device
@@ -1133,10 +1163,18 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         std::lock_guard<std::mutex> runLock(_core->runnerMutex);
         if (_core->runner) {
             if (_sidecarBo.bo_opaque) _core->runner->free_buffer(_sidecarBo);
-            if (_bo.bo_opaque) _core->runner->free_buffer(_bo);
+            /* A heap placement shares the heap's BO and only gives its range back. */
+            if (_bo.bo_opaque && !_parentHeap) _core->runner->free_buffer(_bo);
         }
     }
+    if (_parentHeap) [(GarnetNativeHeap *)_parentHeap gmReleaseAllocHandle:_heapHandle];
 }
+
+- (void)makeAliasable {
+    if (_parentHeap) [(GarnetNativeHeap *)_parentHeap gmMarkAllocAliasable:_heapHandle];
+    _aliasableFlag = YES;
+}
+- (BOOL)isAliasable { return _aliasableFlag; }
 
 - (NSUInteger)size { return _size; }
 - (NSUInteger)allocatedSize { return static_cast<NSUInteger>(_bo.size); }
@@ -1207,7 +1245,18 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     GarnetNativeCommandBuffer *_cmdBuf;
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     BOOL _ended;
+    std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
 }
+
+- (void)gmSetEndSampleTimestamps:(std::vector<gm::native::mtl::PassSampleRequest>)endSamples {
+    _endSampleTimestamps = std::move(endSamples);
+}
+
+- (NSUInteger)getType { return 5u; }
+/* Debug groups only label captures; there is no GPU-visible effect. */
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(NSString *)string { (void)string; }
 
 + (void)initialize {
     if (self == [GarnetNativeAccelerationStructureCommandEncoder class]) {
@@ -1288,6 +1337,9 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
+    for (const auto &s : std::move(_endSampleTimestamps)) {
+        [_cmdBuf gmAppendSampleTimestamp:s.sampleBuffer sampleIndex:s.sampleIndex dstGpuVA:s.dstGpuVA invL2:NO];
+    }
     [_cmdBuf gmEndActiveEncoder:self];
 }
 

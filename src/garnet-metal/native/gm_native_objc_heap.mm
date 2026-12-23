@@ -5,6 +5,8 @@
  * gm_native_objc_heap.mm - Hidden-visibility Objective-C++ MTLHeap implementation.
  */
 #import "gm_native_objc_heap.h"
+#import "gm_native_objc_rt.h"
+#import "gm_native_objc_shell.h"
 #import "gm_native_objc_texture.h"
 
 #include "gm_native_mtl_gfx_state.h"
@@ -464,6 +466,66 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
     }
     [self gmTrackChild:buf];
     return buf;
+}
+
+/* Acceleration structures live in Private tracked or placement heaps only. */
+- (nullable id)gmCreateAccelerationStructureWithSize:(NSUInteger)size
+                                           hasOffset:(BOOL)hasOffset
+                                              offset:(NSUInteger)offset {
+    GarnetDevice *dev = self.device;
+    if (!_core || !dev || size == 0 || _storageMode != MTLStorageModePrivate ||
+        _type == static_cast<MTLHeapType>(gm::native::mtl::MtlHeapType::Sparse)) {
+        return nil;
+    }
+    const uint64_t align = gm::native::kNativeRtAsAlignBytes;
+    const uint64_t subSize = (static_cast<uint64_t>(size) + align - 1ull) & ~(align - 1ull);
+    std::string err;
+    uint64_t subOffset = hasOffset ? static_cast<uint64_t>(offset) : 0ull;
+    uint64_t handle = 0ull;
+    const gm::native::mtl::MtlStatus st =
+        hasOffset ? _alloc.alloc_placement(subOffset, subSize, align, handle, err)
+                  : _alloc.alloc_automatic(subSize, align, subOffset, handle, err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        return nil;
+    }
+    gm::native::NativeBuffer subBO = _bo;
+    subBO.gpu_va = _bo.gpu_va + subOffset;
+    subBO.size = subSize;
+    subBO.cpu = nullptr;
+    GarnetNativeAccelerationStructure *as =
+        [[GarnetNativeAccelerationStructure alloc] initWithCore:_core
+                                                         device:dev
+                                                           size:size
+                                                           heap:self
+                                                             bo:subBO
+                                                         offset:static_cast<NSUInteger>(subOffset)
+                                                     heapHandle:handle];
+    if (!as) {
+        _alloc.free(handle);
+        return nil;
+    }
+    [self gmTrackChild:as];
+    return as;
+}
+
+- (nullable id)newAccelerationStructureWithSize:(NSUInteger)size {
+    return [self gmCreateAccelerationStructureWithSize:size hasOffset:NO offset:0u];
+}
+
+- (nullable id)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset {
+    return [self gmCreateAccelerationStructureWithSize:size hasOffset:YES offset:offset];
+}
+
+- (nullable id)newAccelerationStructureWithDescriptor:(id)descriptor {
+    const MTLAccelerationStructureSizes sizes =
+        [self.device accelerationStructureSizesWithDescriptor:static_cast<MTLAccelerationStructureDescriptor *>(descriptor)];
+    return [self newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+}
+
+- (nullable id)newAccelerationStructureWithDescriptor:(id)descriptor offset:(NSUInteger)offset {
+    const MTLAccelerationStructureSizes sizes =
+        [self.device accelerationStructureSizesWithDescriptor:static_cast<MTLAccelerationStructureDescriptor *>(descriptor)];
+    return [self newAccelerationStructureWithSize:sizes.accelerationStructureSize offset:offset];
 }
 
 - (nullable id)gmComputeTexAllocSize:(id)descriptor
