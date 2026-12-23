@@ -12,6 +12,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -789,17 +790,21 @@ static void test_timeline_ro_page_zero_syscall_and_fallback(void) {
     assert(pthread_create(&wtid, NULL, ro_aba_writer_thread, &wctx) == 0);
     while (!atomic_load_explicit(&wctx.started, memory_order_acquire)) {}
     uint32_t ok_reads = 0u;
-    for (uint32_t i = 0u; i < 50000u; ++i) {
+    for (uint32_t i = 0u; i < 50000u || (ok_reads == 0u && i < 100000000u); ++i) {
         uint64_t rv = 0ull;
         if (gm_timeline_sync_try_read_ro(&ts, h, &rv)) {
             const uint64_t tag = rv >> 48;
             assert(tag == 1ull || tag == 2ull);
             ok_reads++;
+        } else {
+            /* The writer may be descheduled mid-flip; let it publish on busy or single-core hosts. */
+            sched_yield();
         }
     }
     atomic_store_explicit(&wctx.stop, true, memory_order_release);
     assert(pthread_join(wtid, NULL) == 0);
     assert(ok_reads > 0u);
+    assert(gm_timeline_sync_try_read_ro(&ts, h, &val) && val == f.tl_ro_page.slots[h - 1u].value);
 
     const uint32_t unmaps_before = f.unmap_calls;
     gm_timeline_sync_destroy(&ts);
