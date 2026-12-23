@@ -82,10 +82,13 @@ inline constexpr uint32_t kRtMotionBorderVanish  = 1u;
 
 inline constexpr uint32_t kRtMotionFlagKfStride16 = (1u << 13u);
 
-/* ---- Default-ON Capability Gates with =0 Kill-Switch (WindowServer Always False) ---- */
+/* ---- Opt-in Capability Gates (exact "1"; WindowServer Always False) ----
+ * Curve and motion data live in a sidecar per BLAS, but a trace binds only the top-level
+ * structure, so instanced scenes read address 0 and hang the GPU. Keep these off by default
+ * until traversal resolves the sidecar per instance and passes on hardware. */
 
 inline bool native_rt_curves_enabled(const char *env_val) {
-    return !(env_val != nullptr && env_val[0] == '0' && env_val[1] == '\0');
+    return env_val != nullptr && env_val[0] == '1' && env_val[1] == '\0';
 }
 
 inline bool native_rt_curves_ready(bool is_window_server,
@@ -98,7 +101,7 @@ inline bool native_rt_curves_ready(bool is_window_server,
 }
 
 inline bool native_rt_motion_enabled(const char *env_val) {
-    return !(env_val != nullptr && env_val[0] == '0' && env_val[1] == '\0');
+    return env_val != nullptr && env_val[0] == '1' && env_val[1] == '\0';
 }
 
 inline bool native_rt_motion_ready(bool is_window_server,
