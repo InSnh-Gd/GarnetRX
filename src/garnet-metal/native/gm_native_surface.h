@@ -272,6 +272,8 @@ enum class CompareFunction : uint32_t {
     Always       = 7u,
 };
 
+enum class SamplerReductionMode : uint32_t { WeightedAverage = 0, Minimum = 1, Maximum = 2 };
+
 struct NativeSamplerDesc {
     SamplerAddressMode  s_address_mode     = SamplerAddressMode::ClampToEdge;
     SamplerAddressMode  t_address_mode     = SamplerAddressMode::ClampToEdge;
@@ -287,6 +289,7 @@ struct NativeSamplerDesc {
     bool                compare_enable     = false;
     CompareFunction     compare_function   = CompareFunction::Never;
     SamplerBorderColor  border_color       = SamplerBorderColor::TransparentBlack;
+    SamplerReductionMode reduction_mode    = SamplerReductionMode::WeightedAverage;
 };
 
 /*

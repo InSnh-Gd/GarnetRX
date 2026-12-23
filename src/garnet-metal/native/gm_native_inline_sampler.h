@@ -21,7 +21,7 @@ inline bool decode_inline_sampler(const gm::air::GmAirInlineSamplerInfo &s, Nati
     };
     if (s.address_s >= 4 || s.address_t >= 4 || s.address_r >= 4 ||
         s.min_filter > 1 || s.mag_filter > 1 || s.mip_filter > 2 ||
-        s.border_color > 2 || s.unnormalized_coords > 1 || s.compare_func > 8 ||
+        s.border_color > 2 || s.unnormalized_coords > 1 || s.compare_func > 8 || s.reduction_mode > 2 ||
         !s.max_anisotropy || s.max_anisotropy > 16 ||
         !std::isfinite(s.lod_min) || !std::isfinite(s.lod_max) || s.lod_min > s.lod_max)
         return false;
@@ -34,8 +34,16 @@ inline bool decode_inline_sampler(const gm::air::GmAirInlineSamplerInfo &s, Nati
     out.mip_filter = static_cast<SamplerMipFilter>(s.mip_filter);
     out.max_anisotropy = s.max_anisotropy;
     out.normalized_coords = !s.unnormalized_coords;
-    out.compare_enable = s.compare_func != 8;
-    if (out.compare_enable) out.compare_function = static_cast<CompareFunction>(s.compare_func);
+    /* metal::compare_func values, which are not in MTLCompareFunction order. */
+    constexpr CompareFunction compares[] = {
+        CompareFunction::Never,        CompareFunction::Less,     CompareFunction::LessEqual,
+        CompareFunction::Greater,      CompareFunction::GreaterEqual, CompareFunction::Equal,
+        CompareFunction::NotEqual,     CompareFunction::Always,   CompareFunction::Never,
+    };
+    out.compare_function = compares[s.compare_func];
+    out.compare_enable = out.compare_function != CompareFunction::Never;
+    out.reduction_mode = static_cast<SamplerReductionMode>(s.reduction_mode);
+    out.lod_bias = std::isfinite(s.lod_bias) ? s.lod_bias : 0.0f;
     out.lod_min_clamp = s.lod_min;
     out.lod_max_clamp = s.lod_max;
     out.border_color = static_cast<SamplerBorderColor>(s.border_color);

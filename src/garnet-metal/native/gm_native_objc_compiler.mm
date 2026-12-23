@@ -171,6 +171,20 @@ static id get_or_create_msl_compiler_host(NSError * _Nullable * _Nullable error)
     return sHost;
 }
 
+/*
+ * System frameworks ask a device for limits and capabilities through accessors that only Metal's own
+ * base class has. This class does not derive from it, so such plain value queries go to the internal
+ * host device, which Metal fills with the same data. Anything that returns objects stays unknown.
+ */
+static bool is_host_value_query(SEL sel) {
+    Class host = NSClassFromString(@"MTLIOAccelDevice");
+    Method m = host ? class_getInstanceMethod(host, sel) : nullptr;
+    if (!m || class_getInstanceMethod(NSObject.class, sel)) return false;
+    char ret[8] = {};
+    method_getReturnType(m, ret, sizeof(ret));
+    return std::strchr("cCsSiIlLqQfdB{", ret[0]) != nullptr || std::strncmp(ret, "r^", 2) == 0;
+}
+
 static NSData * _Nullable extract_air_data_from_apple_library(id appleLib) {
     if (!appleLib) {
         return nil;
@@ -420,6 +434,12 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
  * ------------------------------------------------------------------------- */
 
 @implementation GarnetDevice (GarnetM5Compiler)
+- (BOOL)respondsToSelector:(SEL)sel {
+    return [super respondsToSelector:sel] || is_host_value_query(sel);
+}
+- (id)forwardingTargetForSelector:(SEL)sel {
+    return is_host_value_query(sel) ? get_or_create_msl_compiler_host(nil) : nil;
+}
 
 - (nullable instancetype)init {
     return [self initLiveWithError:nil];

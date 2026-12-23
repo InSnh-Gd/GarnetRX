@@ -157,6 +157,40 @@ id gm_framework_getter(GarnetNativeFunction *function, const char *name) {
 
 } // namespace
 
+namespace gm::native::mtl {
+
+id framework_function_value(id function, const char *name) {
+    return gm_framework_getter(static_cast<GarnetNativeFunction *>(function), name);
+}
+
+id framework_function_reflection(id function, NSUInteger options) {
+    @try {
+        id twin = gm_framework_function(static_cast<GarnetNativeFunction *>(function), nullptr);
+        SEL sel = sel_registerName("reflectionWithOptions:");
+        if ([twin respondsToSelector:sel]) return ((id (*)(id, SEL, NSUInteger))objc_msgSend)(twin, sel, options);
+    } @catch (NSException *exception) {
+        NSLog(@"GarnetNative: function reflection failed: %@", exception.reason);
+    }
+    return nil;
+}
+
+id framework_library_reflection(NSData *data, NSString *name) {
+    NSError *error = nil;
+    id<MTLDevice> host = data.length ? msl_compiler_host(&error) : nil;
+    if (!host || !name) return nil;
+    @try {
+        dispatch_data_t blob = dispatch_data_create(data.bytes, data.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        id library = [host newLibraryWithData:blob error:&error];
+        SEL sel = sel_registerName("reflectionForFunctionWithName:");
+        if ([library respondsToSelector:sel]) return ((id (*)(id, SEL, id))objc_msgSend)(library, sel, name);
+    } @catch (NSException *exception) {
+        NSLog(@"GarnetNative: library reflection failed: %@", exception.reason);
+    }
+    return nil;
+}
+
+} // namespace gm::native::mtl
+
 /* Private metadata getters of visible and stitchable functions (RenderBox, SwiftUI shaders). */
 @implementation GarnetNativeFunction (Signature)
 - (id)returnType { return gm_framework_getter(self, "returnType"); }

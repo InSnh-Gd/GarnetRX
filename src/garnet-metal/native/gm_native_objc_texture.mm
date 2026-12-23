@@ -2048,6 +2048,10 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
     in.compare_function = static_cast<uint32_t>(sd.compareFunction);
     in.border_color = static_cast<uint32_t>(sd.borderColor);
     in.normalized_coords = sd.normalizedCoordinates ? true : false;
+    if (@available(macOS 26.0, *)) {
+        in.lod_bias = sd.lodBias;
+        in.reduction_mode = static_cast<uint32_t>(sd.reductionMode);
+    }
 
     std::string err;
     const auto vst = gm::native::mtl::validate_sampler_desc(in, err);
@@ -2073,6 +2077,8 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
     ns.compare_function = static_cast<gm::native::CompareFunction>(in.compare_function);
     ns.border_color = static_cast<gm::native::SamplerBorderColor>(in.border_color);
     ns.normalized_coords = in.normalized_coords;
+    ns.lod_bias = in.lod_bias;
+    ns.reduction_mode = static_cast<gm::native::SamplerReductionMode>(in.reduction_mode);
 
     std::memset(_sqSamp, 0, sizeof(_sqSamp));
     if (core->surfaceCtxReady) {
@@ -2112,6 +2118,14 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
     out->_label = _label;
     out->_supportArgumentBuffers = _supportArgumentBuffers;
     return out;
+}
+
+- (GarnetNativeSamplerState *)gmStandIn {
+    GarnetNativeSamplerState *out = [[GarnetNativeSamplerState alloc] init];
+    std::memcpy(out->_sqSamp, _sqSamp, sizeof(_sqSamp));
+    out->_desc = _desc;
+    out->_supportArgumentBuffers = _supportArgumentBuffers;
+    return out; /* No core or device: the core keeps this object. */
 }
 
 - (void)gmCopySqImgSamp:(uint32_t *)outDesc4 {

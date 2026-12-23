@@ -133,6 +133,28 @@ uint64_t resource_heap_id(const std::shared_ptr<GarnetDeviceCore> &core, id obje
         }
         uint64_t rid = 0ull;
         std::string err;
+        if ([object isKindOfClass:GarnetNativeSamplerState.class]) {
+            const std::array<uint32_t, 4> words = {desc[0], desc[1], desc[2], desc[3]};
+            {
+                std::lock_guard<std::mutex> lock(core->imageMutex);
+                auto it = core->samplerIds.find(words);
+                if (it != core->samplerIds.end()) return it->second;
+            }
+            /* alloc() may take runnerMutex, so it runs without imageMutex. */
+            if (!core->resourceHeap.alloc(*core, desc, rid, err)) {
+                NSLog(@"GarnetMetal: no resource ID: %s", err.c_str());
+                return 0ull;
+            }
+            std::lock_guard<std::mutex> lock(core->imageMutex);
+            auto [it, inserted] = core->samplerIds.emplace(words, rid);
+            if (!inserted) {
+                core->resourceHeap.free(rid); /* Another thread added the same sampler first. */
+                return it->second;
+            }
+            if (!core->samplerObjects) core->samplerObjects = [NSMutableDictionary dictionary];
+            core->samplerObjects[@(rid)] = [static_cast<GarnetNativeSamplerState *>(object) gmStandIn];
+            return rid;
+        }
         if (!core->resourceHeap.alloc(*core, desc, rid, err)) {
             NSLog(@"GarnetMetal: no resource ID: %s", err.c_str());
             return 0ull;
@@ -153,7 +175,7 @@ uint64_t resource_heap_id(const std::shared_ptr<GarnetDeviceCore> &core, id obje
 id resource_heap_object(GarnetDeviceCore &core, uint64_t rid) {
     if (!rid) return nil;
     std::lock_guard<std::mutex> lock(core.imageMutex);
-    return [core.images objectForKey:@(rid)];
+    return core.samplerObjects[@(rid)] ?: [core.images objectForKey:@(rid)];
 }
 
 } // namespace gm::native::mtl

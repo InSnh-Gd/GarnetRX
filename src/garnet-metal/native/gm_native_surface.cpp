@@ -755,7 +755,7 @@ bool NativeSurfaceContext::build_sampler_descriptor(const NativeSamplerDesc &des
     ss.unnormalized_coords = desc.normalized_coords ? 0u : 1u;
     ss.cube_wrap = 1u;
     ss.trunc_coord = 0u;
-    ss.filter_mode = 0u; /* Standard weighted average */
+    ss.filter_mode = static_cast<uint32_t>(desc.reduction_mode); /* blend, min, max */
     ss.mag_filter = map_xy_filter(desc.mag_filter, use_aniso);
     ss.min_filter = map_xy_filter(desc.min_filter, use_aniso);
     ss.mip_filter = map_mip_filter(desc.mip_filter);

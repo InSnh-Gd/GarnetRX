@@ -30,6 +30,7 @@ __attribute__((visibility("hidden")))
 }
 @end
 @implementation GarnetNativeArgumentBufferLayout
+- (BOOL)bufferLayoutMatchesFrontEndLayout { return YES; }
 @end
 
 @implementation GarnetDevice (Extra)

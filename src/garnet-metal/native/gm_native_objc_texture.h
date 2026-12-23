@@ -189,6 +189,8 @@ __attribute__((visibility("hidden")))
                                 error:(NSError * _Nullable * _Nullable)error;
 
 - (void)gmCopySqImgSamp:(uint32_t *)outDesc4;
+/* Same sampler with no device, kept by the core for the lifetime of its resource ID. */
+- (GarnetNativeSamplerState *)gmStandIn;
 
 /* This sampler with other LOD limits (MTL setSamplerState:lodMinClamp:...); bias nil keeps its own. */
 - (nullable GarnetNativeSamplerState *)gmVariantWithLodMin:(float)lodMin max:(float)lodMax
