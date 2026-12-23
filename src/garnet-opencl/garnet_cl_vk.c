@@ -256,6 +256,11 @@ static bool load_device_functions(garnet_vk_instance *vk, garnet_vk_device *dev)
     return true;
 }
 
+static void allow_capability(garnet_vk_device *dev, VkBool32 have, uint32_t capability) {
+    const uint32_t max = (uint32_t)(sizeof(dev->spirv_caps) / sizeof(dev->spirv_caps[0]));
+    if (have && dev->spirv_cap_count < max) dev->spirv_caps[dev->spirv_cap_count++] = capability;
+}
+
 static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, garnet_vk_device *dev) {
     memset(dev, 0, sizeof(*dev));
     dev->physical = phys;
@@ -365,6 +370,9 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     VkPhysicalDeviceVulkan12Features feat12;
     memset(&feat12, 0, sizeof(feat12));
     feat12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceVulkan11Features feat11;
+    memset(&feat11, 0, sizeof(feat11));
+    feat11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     VkPhysicalDeviceShaderAtomicInt64Features atomic64;
     memset(&atomic64, 0, sizeof(atomic64));
     atomic64.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
@@ -375,6 +383,7 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
         feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         if (base_props.apiVersion >= VK_API_VERSION_1_2) {
             feats2.pNext = &feat12;
+            feat12.pNext = &feat11; /* the 1.1 feature block exists from 1.2 on */
         } else {
             feats2.pNext = &atomic64;
         }
@@ -515,6 +524,67 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     enabled12.shaderFloat16 = feat12.shaderFloat16;
     enabled12.shaderBufferInt64Atomics = feat12.shaderBufferInt64Atomics;
     enabled12.shaderSharedInt64Atomics = feat12.shaderSharedInt64Atomics;
+    /* What clspv output needs for char/short data, pointer selection, images and its memory model. */
+    enabled_base.shaderInt16 = base_feats.shaderInt16;
+    enabled_base.shaderStorageImageReadWithoutFormat = base_feats.shaderStorageImageReadWithoutFormat;
+    enabled_base.shaderStorageImageWriteWithoutFormat = base_feats.shaderStorageImageWriteWithoutFormat;
+    enabled_base.shaderStorageImageExtendedFormats = base_feats.shaderStorageImageExtendedFormats;
+    enabled12.shaderInt8 = feat12.shaderInt8;
+    enabled12.storageBuffer8BitAccess = feat12.storageBuffer8BitAccess;
+    enabled12.uniformAndStorageBuffer8BitAccess = feat12.uniformAndStorageBuffer8BitAccess;
+    enabled12.storagePushConstant8 = feat12.storagePushConstant8;
+    enabled12.vulkanMemoryModel = feat12.vulkanMemoryModel;
+    enabled12.vulkanMemoryModelDeviceScope = feat12.vulkanMemoryModelDeviceScope;
+    VkPhysicalDeviceVulkan11Features enabled11;
+    memset(&enabled11, 0, sizeof(enabled11));
+    enabled11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    enabled11.storageBuffer16BitAccess = feat11.storageBuffer16BitAccess;
+    enabled11.uniformAndStorageBuffer16BitAccess = feat11.uniformAndStorageBuffer16BitAccess;
+    enabled11.storagePushConstant16 = feat11.storagePushConstant16;
+    enabled11.variablePointers = feat11.variablePointers;
+    enabled11.variablePointersStorageBuffer = feat11.variablePointersStorageBuffer;
+    enabled12.pNext = &enabled11;
+
+    /* SPIR-V capability numbers. Anything not listed here is refused at build time. */
+    const uint32_t always[] = {
+        0u /* Matrix */,         1u /* Shader */,         43u /* Sampled1D */,     44u /* Image1D */,
+        46u /* SampledBuffer */, 47u /* ImageBuffer */,   50u /* ImageQuery */,
+        /* float controls are device properties, not features; they are not checked per width */
+        4464u, 4465u, 4466u, 4467u, 4468u,
+    };
+    for (size_t i = 0u; i < sizeof(always) / sizeof(always[0]); ++i) allow_capability(dev, VK_TRUE, always[i]);
+    allow_capability(dev, enabled12.shaderFloat16, 9u);
+    allow_capability(dev, enabled_base.shaderFloat64, 10u);
+    allow_capability(dev, enabled_base.shaderInt64, 11u);
+    allow_capability(dev, enabled12.shaderBufferInt64Atomics || enabled12.shaderSharedInt64Atomics, 12u);
+    allow_capability(dev, enabled_base.shaderInt16, 22u);
+    allow_capability(dev, enabled12.shaderInt8, 39u);
+    allow_capability(dev, enabled_base.shaderStorageImageExtendedFormats, 49u);
+    allow_capability(dev, enabled_base.shaderStorageImageReadWithoutFormat, 55u);
+    allow_capability(dev, enabled_base.shaderStorageImageWriteWithoutFormat, 56u);
+    const VkSubgroupFeatureFlags subgroup_ops =
+        (subgroup_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u ? subgroup_props.supportedOperations : 0u;
+    static const VkSubgroupFeatureFlagBits subgroup_bits[] = {
+        VK_SUBGROUP_FEATURE_BASIC_BIT,     VK_SUBGROUP_FEATURE_VOTE_BIT,
+        VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, VK_SUBGROUP_FEATURE_BALLOT_BIT,
+        VK_SUBGROUP_FEATURE_SHUFFLE_BIT,   VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
+        VK_SUBGROUP_FEATURE_CLUSTERED_BIT, VK_SUBGROUP_FEATURE_QUAD_BIT,
+    };
+    for (uint32_t i = 0u; i < 8u; ++i) { /* GroupNonUniform* are 61..68 in the same order */
+        allow_capability(dev, (subgroup_ops & (VkSubgroupFeatureFlags)subgroup_bits[i]) != 0u, 61u + i);
+    }
+    if (base_props.apiVersion >= VK_API_VERSION_1_2) { /* without it none of these was enabled */
+        allow_capability(dev, enabled11.storageBuffer16BitAccess, 4433u);
+        allow_capability(dev, enabled11.uniformAndStorageBuffer16BitAccess, 4434u);
+        allow_capability(dev, enabled11.storagePushConstant16, 4435u);
+        allow_capability(dev, enabled11.variablePointersStorageBuffer, 4441u);
+        allow_capability(dev, enabled11.variablePointers, 4442u);
+        allow_capability(dev, enabled12.storageBuffer8BitAccess, 4448u);
+        allow_capability(dev, enabled12.uniformAndStorageBuffer8BitAccess, 4449u);
+        allow_capability(dev, enabled12.storagePushConstant8, 4450u);
+        allow_capability(dev, enabled12.vulkanMemoryModel, 5345u);
+        allow_capability(dev, enabled12.vulkanMemoryModelDeviceScope, 5346u);
+    }
 
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));

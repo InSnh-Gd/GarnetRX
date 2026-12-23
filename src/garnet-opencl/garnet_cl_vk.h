@@ -142,6 +142,9 @@ typedef struct garnet_vk_device {
     bool has_int64;
     bool has_int64_atomics;
     bool has_subgroups;
+    /* SPIR-V capabilities a module may declare: what the enabled features and properties cover */
+    uint32_t spirv_caps[64];
+    uint32_t spirv_cap_count;
 
     VkPhysicalDeviceMemoryProperties mem_props;
 } garnet_vk_device;

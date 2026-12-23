@@ -16,6 +16,34 @@ static void program_destroy_vk_shader(cl_program prog) {
     prog->shader_module = VK_NULL_HANDLE;
 }
 
+/* NULL if the device was set up for every capability the module declares, else the first it was not. */
+static const char *missing_capability(const garnet_vk_device *vk, const garnet_spv_module *spv, uint32_t *number) {
+    for (uint32_t i = 0u; i < spv->capability_count; ++i) {
+        uint32_t j = 0u;
+        while (j < vk->spirv_cap_count && vk->spirv_caps[j] != spv->capabilities[i]) j++;
+        if (j < vk->spirv_cap_count) continue;
+        *number = spv->capabilities[i];
+        static const struct {
+            uint32_t number;
+            const char *name;
+        } names[] = {
+            { 6u, "Kernel" },         { 9u, "Float16" },         { 10u, "Float64" },
+            { 11u, "Int64" },         { 12u, "Int64Atomics" },   { 22u, "Int16" },
+            { 39u, "Int8" },          { 4433u, "StorageBuffer16BitAccess" },
+            { 4434u, "UniformAndStorageBuffer16BitAccess" },     { 4435u, "StoragePushConstant16" },
+            { 4441u, "VariablePointersStorageBuffer" },          { 4442u, "VariablePointers" },
+            { 4448u, "StorageBuffer8BitAccess" },                { 4449u, "UniformAndStorageBuffer8BitAccess" },
+            { 4450u, "StoragePushConstant8" },                   { 5345u, "VulkanMemoryModel" },
+            { 5346u, "VulkanMemoryModelDeviceScope" },           { 5347u, "PhysicalStorageBufferAddresses" },
+        };
+        for (size_t n = 0u; n < sizeof(names) / sizeof(names[0]); ++n) {
+            if (names[n].number == *number) return names[n].name;
+        }
+        return "unknown";
+    }
+    return NULL;
+}
+
 static cl_program alloc_program(cl_context context, cl_int *errcode_ret) {
     struct _cl_program *prog = (struct _cl_program *)calloc(1u, sizeof(*prog));
     if (!prog) {
@@ -281,6 +309,19 @@ cl_int clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_i
             snprintf(program->build_log, sizeof(program->build_log), "garnet-opencl: %s", program->spv.reject_reason);
         }
         pthread_mutex_unlock(&program->lock);
+        return CL_BUILD_PROGRAM_FAILURE;
+    }
+
+    uint32_t capability = 0u;
+    const char *missing = missing_capability(vk, &program->spv, &capability);
+    if (missing) {
+        program->build_status = CL_BUILD_ERROR;
+        snprintf(program->build_log, sizeof(program->build_log),
+                 "garnet-opencl: the module needs SPIR-V capability %s (%u), which this device or runtime "
+                 "does not provide",
+                 missing, capability);
+        pthread_mutex_unlock(&program->lock);
+        if (pfn_notify) pfn_notify(program, user_data);
         return CL_BUILD_PROGRAM_FAILURE;
     }
 

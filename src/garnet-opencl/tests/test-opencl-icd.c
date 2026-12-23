@@ -1262,6 +1262,39 @@ static void test_reflected_arguments(cl_device_id dev) {
     printf("[PASS] test_reflected_arguments\n");
 }
 
+static void test_device_features(cl_device_id dev) {
+    void *mock = dlopen(getenv("GARNET_OPENCL_VK_ICD"), RTLD_NOW);
+    assert(mock != NULL);
+    garnet_mock_enabled_features_fn enabled =
+        (garnet_mock_enabled_features_fn)dlsym(mock, "garnet_mock_enabled_features");
+    assert(enabled != NULL);
+    const uint32_t wanted = GARNET_MOCK_FEATURE_INT8 | GARNET_MOCK_FEATURE_INT16 | GARNET_MOCK_FEATURE_STORAGE8 |
+                            GARNET_MOCK_FEATURE_STORAGE16 | GARNET_MOCK_FEATURE_VARIABLE_POINTERS |
+                            GARNET_MOCK_FEATURE_MEMORY_MODEL | GARNET_MOCK_FEATURE_IMAGE_WITHOUT_FORMAT;
+    assert(enabled() == wanted);
+
+    nd_fixture f = nd_open(dev, "caps"); /* builds */
+    nd_close(&f);
+
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/caps_missing.spv", g_fixture_dir);
+    size_t len = 0u;
+    uint8_t *spv = read_file_all(path, &len);
+    cl_int err = 0;
+    cl_context ctx = clCreateContext(NULL, 1u, &dev, NULL, NULL, &err);
+    cl_program prog = clCreateProgramWithIL(ctx, spv, len, &err);
+    assert(prog != NULL && err == CL_SUCCESS);
+    free(spv);
+    assert(clBuildProgram(prog, 1u, &dev, "", NULL, NULL) == CL_BUILD_PROGRAM_FAILURE);
+    char log[512] = "";
+    assert(clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, sizeof(log), log, NULL) == CL_SUCCESS);
+    assert(strstr(log, "StoragePushConstant8") != NULL);
+    assert(clCreateKernel(prog, "caps_missing", &err) == NULL && err == CL_INVALID_PROGRAM_EXECUTABLE);
+    assert(clReleaseProgram(prog) == CL_SUCCESS);
+    assert(clReleaseContext(ctx) == CL_SUCCESS);
+    printf("[PASS] test_device_features\n");
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "Usage: %s <vec_add_scale.spv> <mock_clspv.sh> <fixture-dir>\n", argv[0]);
@@ -1289,6 +1322,7 @@ int main(int argc, char **argv) {
     test_global_offset(dev);
     test_split_dispatch(dev);
     test_reflected_arguments(dev);
+    test_device_features(dev);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");

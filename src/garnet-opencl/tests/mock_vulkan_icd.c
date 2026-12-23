@@ -347,6 +347,10 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceFeatures(VkPhysicalDev
     memset(pFeatures, 0, sizeof(*pFeatures));
     pFeatures->shaderInt64 = VK_TRUE;
     pFeatures->shaderFloat64 = VK_TRUE;
+    pFeatures->shaderInt16 = VK_TRUE;
+    pFeatures->shaderStorageImageReadWithoutFormat = VK_TRUE;
+    pFeatures->shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    pFeatures->shaderStorageImageExtendedFormats = VK_TRUE;
 }
 
 static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice phys,
@@ -359,6 +363,18 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceFeatures2(VkPhysicalDe
             f12->shaderBufferInt64Atomics = VK_TRUE;
             f12->shaderSharedInt64Atomics = VK_TRUE;
             f12->timelineSemaphore = VK_TRUE;
+            f12->shaderInt8 = VK_TRUE;
+            f12->storageBuffer8BitAccess = VK_TRUE;
+            f12->uniformAndStorageBuffer8BitAccess = VK_TRUE;
+            f12->vulkanMemoryModel = VK_TRUE;
+            f12->vulkanMemoryModelDeviceScope = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
+            VkPhysicalDeviceVulkan11Features *f11 = (VkPhysicalDeviceVulkan11Features *)next;
+            f11->storageBuffer16BitAccess = VK_TRUE;
+            f11->uniformAndStorageBuffer16BitAccess = VK_TRUE;
+            f11->storagePushConstant16 = VK_TRUE;
+            f11->variablePointers = VK_TRUE;
+            f11->variablePointersStorageBuffer = VK_TRUE;
         } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES) {
             VkPhysicalDeviceShaderAtomicInt64Features *a64 = (VkPhysicalDeviceShaderAtomicInt64Features *)next;
             a64->shaderBufferInt64Atomics = VK_TRUE;
@@ -434,9 +450,37 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_vkEnumerateDeviceExtensionProperties(
     return VK_SUCCESS;
 }
 
+static uint32_t g_enabled_features = 0u;
+
+MOCK_EXPORT uint32_t garnet_mock_enabled_features(void) {
+    return g_enabled_features;
+}
+
+static void record_enabled_features(const VkDeviceCreateInfo *info) {
+    uint32_t bits = 0u;
+    const VkPhysicalDeviceFeatures *base = info->pEnabledFeatures;
+    if (base && base->shaderInt16) bits |= GARNET_MOCK_FEATURE_INT16;
+    if (base && base->shaderStorageImageReadWithoutFormat && base->shaderStorageImageWriteWithoutFormat) {
+        bits |= GARNET_MOCK_FEATURE_IMAGE_WITHOUT_FORMAT;
+    }
+    for (const VkBaseInStructure *next = (const VkBaseInStructure *)info->pNext; next; next = next->pNext) {
+        if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+            const VkPhysicalDeviceVulkan12Features *f = (const VkPhysicalDeviceVulkan12Features *)next;
+            if (f->shaderInt8) bits |= GARNET_MOCK_FEATURE_INT8;
+            if (f->storageBuffer8BitAccess) bits |= GARNET_MOCK_FEATURE_STORAGE8;
+            if (f->vulkanMemoryModel) bits |= GARNET_MOCK_FEATURE_MEMORY_MODEL;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
+            const VkPhysicalDeviceVulkan11Features *f = (const VkPhysicalDeviceVulkan11Features *)next;
+            if (f->storageBuffer16BitAccess) bits |= GARNET_MOCK_FEATURE_STORAGE16;
+            if (f->variablePointers && f->variablePointersStorageBuffer) bits |= GARNET_MOCK_FEATURE_VARIABLE_POINTERS;
+        }
+    }
+    g_enabled_features = bits;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *pCreateInfo,
                                                           const VkAllocationCallbacks *pAllocator, VkDevice *pDevice) {
-    (void)pCreateInfo;
+    record_enabled_features(pCreateInfo);
     (void)pAllocator;
     mock_instance *inst = (mock_instance *)phys;
     mock_device *dev = (mock_device *)calloc(1u, sizeof(*dev));

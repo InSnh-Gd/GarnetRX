@@ -34,4 +34,16 @@ typedef struct garnet_mock_dispatch {
 typedef const garnet_mock_dispatch *(*garnet_mock_get_dispatches_fn)(uint32_t *count);
 typedef void (*garnet_mock_reset_dispatches_fn)(void);
 
+/* Device features the last vkCreateDevice asked for, one bit each. */
+enum {
+    GARNET_MOCK_FEATURE_INT8 = 1u << 0,
+    GARNET_MOCK_FEATURE_INT16 = 1u << 1,
+    GARNET_MOCK_FEATURE_STORAGE8 = 1u << 2,
+    GARNET_MOCK_FEATURE_STORAGE16 = 1u << 3,
+    GARNET_MOCK_FEATURE_VARIABLE_POINTERS = 1u << 4,
+    GARNET_MOCK_FEATURE_MEMORY_MODEL = 1u << 5,
+    GARNET_MOCK_FEATURE_IMAGE_WITHOUT_FORMAT = 1u << 6
+};
+typedef uint32_t (*garnet_mock_enabled_features_fn)(void);
+
 #endif

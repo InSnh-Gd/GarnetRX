@@ -1,0 +1,13 @@
+; The mock device does not report storagePushConstant8.
+               OpCapability Shader
+               OpCapability Int8
+               OpCapability StoragePushConstant8
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "caps_missing"
+               OpExecutionMode %main LocalSize 1 1 1
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

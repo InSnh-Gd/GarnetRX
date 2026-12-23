@@ -16,6 +16,7 @@
 #define GARNET_SPV_MAX_SPEC_CONSTANTS 64u
 #define GARNET_SPV_MAX_NAME 128u
 #define GARNET_SPV_MAX_BOUND 1048576u
+#define GARNET_SPV_MAX_CAPABILITIES 64u
 #define GARNET_SPV_MAX_SETS 4u /* every Vulkan device binds at least this many */
 #define GARNET_SPV_MAX_POD_BYTES 128u /* the largest built-in OpenCL type, double16 */
 
@@ -48,6 +49,7 @@
 #define GARNET_SPV_OP_MEMBER_DECORATE 72u
 #define GARNET_SPV_OP_NAME 5u
 #define GARNET_SPV_OP_STRING 7u
+#define GARNET_SPV_OP_CAPABILITY 17u
 #define GARNET_SPV_OP_MEMBER_NAME 6u
 
 /* SPIR-V execution models & modes */
@@ -218,6 +220,8 @@ typedef struct garnet_spv_module {
     uint32_t bound;
     bool reflected; /* argument tables come from NonSemantic.ClspvReflection */
     char reject_reason[192];
+    uint32_t capability_count;
+    uint32_t capabilities[GARNET_SPV_MAX_CAPABILITIES];
     uint32_t kernel_count;
     garnet_spv_kernel kernels[GARNET_SPV_MAX_KERNELS];
     uint32_t spec_const_count;
@@ -651,6 +655,16 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
         const uint32_t op = inst & 0xFFFFu;
 
         switch (op) {
+            case GARNET_SPV_OP_CAPABILITY: {
+                if (wc < 2u) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                } else if (out->capability_count >= GARNET_SPV_MAX_CAPABILITIES) {
+                    status = garnet_spv_refuse(out, "too many SPIR-V capabilities", "");
+                } else {
+                    out->capabilities[out->capability_count++] = garnet_spv_read_u32(bytes, pos + 1u);
+                }
+                break;
+            }
             case GARNET_SPV_OP_ENTRY_POINT: {
                 if (wc < 4u) {
                     status = GARNET_SPV_ERR_BAD_WORD_COUNT;
