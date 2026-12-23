@@ -7,7 +7,6 @@
 #pragma once
 
 #include <stdint.h>
-#include <IOKit/IOReturn.h>
 
 #include "../GarnetSmcOps.h"
 #include "../GarnetUserClientABI.h"
@@ -1218,28 +1217,35 @@ struct FanArbiter {
     }
 };
 
+// kIOReturn* values; garnet_fan_control.cpp checks that they match.
+constexpr int32_t kFanWriteOk          = 0;
+constexpr int32_t kFanWriteNoResources = static_cast<int32_t>(0xe00002beu);
+constexpr int32_t kFanWriteIoError     = static_cast<int32_t>(0xe00002cau);
+constexpr int32_t kFanWriteBusy        = static_cast<int32_t>(0xe00002d5u);
+constexpr int32_t kFanWriteNotReady    = static_cast<int32_t>(0xe00002d8u);
+
 // The SMU was not available and the write never started.
-constexpr bool fan_write_busy(IOReturn kr) {
-    return kr == kIOReturnNotReady || kr == kIOReturnNoResources || kr == kIOReturnBusy;
+constexpr bool fan_write_busy(int32_t kr) {
+    return kr == kFanWriteNotReady || kr == kFanWriteNoResources || kr == kFanWriteBusy;
 }
 
 // Sends the state `arb` has just moved to; `before` is the state it left. If the SMU is busy the
 // move is undone and the caller gets the error. A failed write or readback is tried once more, and
 // only a second failure turns fan control off. write(bool *readbackOk) returns an IOReturn.
 template <class Write>
-inline IOReturn fan_commit_write(FanArbiter &arb, const FanArbiter &before, Write &&write) {
+inline int32_t fan_commit_write(FanArbiter &arb, const FanArbiter &before, Write &&write) {
     bool readbackOk = true;
-    IOReturn kr = write(&readbackOk);
+    int32_t kr = write(&readbackOk);
     if (fan_write_busy(kr)) {
         arb = before;
         return kr;
     }
-    if (kr != kIOReturnSuccess || !readbackOk) {
+    if (kr != kFanWriteOk || !readbackOk) {
         readbackOk = true;
         kr = write(&readbackOk);
-        if (kr == kIOReturnSuccess && !readbackOk) kr = kIOReturnIOError;
+        if (kr == kFanWriteOk && !readbackOk) kr = kFanWriteIoError;
     }
-    arb.on_write_result(kr == kIOReturnSuccess, readbackOk);
+    arb.on_write_result(kr == kFanWriteOk, readbackOk);
     return kr;
 }
 

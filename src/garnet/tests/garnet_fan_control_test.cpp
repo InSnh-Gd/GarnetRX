@@ -5,6 +5,7 @@
 // stale-telemetry failsafe, persistent vs lease ownership, power-event
 // zero-write guarantees, and seqlock concurrency tests.
 
+#include <IOKit/IOReturn.h>
 #include "amd/garnet_fan_control_pure.h"
 
 #include <atomic>

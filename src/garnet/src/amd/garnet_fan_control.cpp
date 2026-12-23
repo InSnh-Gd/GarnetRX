@@ -495,6 +495,10 @@ IOReturn execute_od_composite_locked(const OdCompositeDesired &desired, bool *ou
     return kIOReturnSuccess;
 }
 
+static_assert(kFanWriteOk == kIOReturnSuccess && kFanWriteNoResources == kIOReturnNoResources &&
+              kFanWriteIoError == kIOReturnIOError && kFanWriteBusy == kIOReturnBusy &&
+              kFanWriteNotReady == kIOReturnNotReady, "IOKit return codes");
+
 IOReturn commit_od_locked(const FanArbiter &before, const OdCompositeDesired &desired) {
     return fan_commit_write(gArbiter, before, [&desired](bool *readbackOk) {
         return execute_od_composite_locked(desired, readbackOk);
