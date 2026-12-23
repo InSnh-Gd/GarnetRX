@@ -4,6 +4,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -592,6 +593,51 @@ static void test_end_to_end_dispatch(cl_platform_id plat, cl_device_id dev, cons
     printf("[PASS] test_end_to_end_dispatch (gpu_delta_ns=%llu)\n", (unsigned long long)(ts_end - ts_start));
 }
 
+/* Secondary threads on macOS get a 512 KiB stack; program creation must fit in it. */
+typedef struct small_stack_job {
+    cl_context ctx;
+    cl_device_id dev;
+    const uint8_t *spv;
+    size_t spv_len;
+} small_stack_job; /* GARNET_OPENCL_CLSPV names the mock compiler while this runs */
+
+static void *small_stack_create_programs(void *raw) {
+    const small_stack_job *j = (const small_stack_job *)raw;
+    cl_int err = 0;
+    cl_program il = clCreateProgramWithIL(j->ctx, j->spv, j->spv_len, &err);
+    assert(il != NULL && err == CL_SUCCESS);
+    assert(clBuildProgram(il, 1u, &j->dev, "", NULL, NULL) == CL_SUCCESS);
+    cl_program bin = clCreateProgramWithBinary(j->ctx, 1u, &j->dev, &j->spv_len, (const unsigned char **)&j->spv,
+                                               NULL, &err);
+    assert(bin != NULL && err == CL_SUCCESS);
+    const char *src = "__kernel void vec_add_scale(__global float *a) {}";
+    cl_program from_source = clCreateProgramWithSource(j->ctx, 1u, &src, NULL, &err);
+    assert(from_source != NULL && err == CL_SUCCESS);
+    assert(clBuildProgram(from_source, 1u, &j->dev, "", NULL, NULL) == CL_SUCCESS);
+    assert(clReleaseProgram(from_source) == CL_SUCCESS);
+    assert(clReleaseProgram(bin) == CL_SUCCESS);
+    assert(clReleaseProgram(il) == CL_SUCCESS);
+    return NULL;
+}
+
+static void test_program_create_on_small_stack(cl_device_id dev, const uint8_t *spv_bytes, size_t spv_len,
+                                               const char *mock_clspv_path) {
+    cl_int err = 0;
+    small_stack_job job = { clCreateContext(NULL, 1u, &dev, NULL, NULL, &err), dev, spv_bytes, spv_len };
+    assert(job.ctx != NULL);
+    pthread_attr_t attr;
+    assert(pthread_attr_init(&attr) == 0);
+    assert(pthread_attr_setstacksize(&attr, 512u * 1024u) == 0);
+    setenv("GARNET_OPENCL_CLSPV", mock_clspv_path, 1);
+    pthread_t t;
+    assert(pthread_create(&t, &attr, small_stack_create_programs, &job) == 0);
+    assert(pthread_join(t, NULL) == 0);
+    pthread_attr_destroy(&attr);
+    unsetenv("GARNET_OPENCL_CLSPV");
+    assert(clReleaseContext(job.ctx) == CL_SUCCESS);
+    printf("[PASS] test_program_create_on_small_stack\n");
+}
+
 /* 6. Optional clCreateProgramWithSource & external clspv compiler hook */
 static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, const char *mock_clspv_path) {
     cl_int err = 0;
@@ -681,6 +727,7 @@ int main(int argc, char **argv) {
     test_spv_reflection_and_fuzz(spv_bytes, spv_len);
     test_end_to_end_dispatch(plat, dev, spv_bytes, spv_len);
     test_source_compiler_hook(plat, dev, argv[2]);
+    test_program_create_on_small_stack(dev, spv_bytes, spv_len, argv[2]);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");

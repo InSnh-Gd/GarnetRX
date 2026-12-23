@@ -95,12 +95,6 @@ cl_program clCreateProgramWithIL(cl_context context, const void *il, size_t leng
         return NULL;
     }
 
-    garnet_spv_module parsed;
-    if (garnet_spv_parse(il, length, &parsed) != GARNET_SPV_OK) {
-        if (errcode_ret) *errcode_ret = CL_INVALID_VALUE;
-        return NULL;
-    }
-
     uint8_t *copy = (uint8_t *)malloc(length);
     if (!copy) {
         if (errcode_ret) *errcode_ret = CL_OUT_OF_HOST_MEMORY;
@@ -116,7 +110,13 @@ cl_program clCreateProgramWithIL(cl_context context, const void *il, size_t leng
     prog->il_bytes = copy;
     prog->il_len = length;
     prog->has_il = true;
-    prog->spv = parsed;
+    /* The reflected module is several hundred KiB: parse into the program, never onto the stack. */
+    const garnet_spv_status parsed = garnet_spv_parse(il, length, &prog->spv);
+    if (parsed != GARNET_SPV_OK) {
+        clReleaseProgram(prog);
+        if (errcode_ret) *errcode_ret = parsed == GARNET_SPV_ERR_OUT_OF_MEMORY ? CL_OUT_OF_HOST_MEMORY : CL_INVALID_VALUE;
+        return NULL;
+    }
     prog->spv_valid = true;
 
     if (errcode_ret) *errcode_ret = CL_SUCCESS;
@@ -146,15 +146,6 @@ cl_program clCreateProgramWithBinary(cl_context context, cl_uint num_devices, co
         }
     }
 
-    garnet_spv_module parsed;
-    if (garnet_spv_parse(binaries[0], lengths[0], &parsed) != GARNET_SPV_OK) {
-        for (cl_uint i = 0u; i < num_devices; ++i) {
-            if (binary_status) binary_status[i] = CL_INVALID_BINARY;
-        }
-        if (errcode_ret) *errcode_ret = CL_INVALID_BINARY;
-        return NULL;
-    }
-
     uint8_t *copy = (uint8_t *)malloc(lengths[0]);
     if (!copy) {
         if (errcode_ret) *errcode_ret = CL_OUT_OF_HOST_MEMORY;
@@ -170,7 +161,16 @@ cl_program clCreateProgramWithBinary(cl_context context, cl_uint num_devices, co
     prog->il_bytes = copy;
     prog->il_len = lengths[0];
     prog->has_il = true;
-    prog->spv = parsed;
+    const garnet_spv_status parsed = garnet_spv_parse(copy, lengths[0], &prog->spv);
+    if (parsed != GARNET_SPV_OK) {
+        const cl_int err = parsed == GARNET_SPV_ERR_OUT_OF_MEMORY ? CL_OUT_OF_HOST_MEMORY : CL_INVALID_BINARY;
+        clReleaseProgram(prog);
+        for (cl_uint i = 0u; i < num_devices; ++i) {
+            if (binary_status) binary_status[i] = err;
+        }
+        if (errcode_ret) *errcode_ret = err;
+        return NULL;
+    }
     prog->spv_valid = true;
     prog->binary_type = CL_PROGRAM_BINARY_TYPE_EXECUTABLE;
     for (cl_uint i = 0u; i < num_devices; ++i) {
@@ -253,8 +253,7 @@ cl_int clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_i
             if (pfn_notify) pfn_notify(program, user_data);
             return cerr;
         }
-        garnet_spv_module parsed;
-        if (garnet_spv_parse(compiled_spv, compiled_len, &parsed) != GARNET_SPV_OK) {
+        if (garnet_spv_parse(compiled_spv, compiled_len, &program->spv) != GARNET_SPV_OK) {
             free(compiled_spv);
             program->build_status = CL_BUILD_ERROR;
             snprintf(program->build_log, sizeof(program->build_log),
@@ -266,7 +265,6 @@ cl_int clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_i
         program->il_bytes = compiled_spv;
         program->il_len = compiled_len;
         program->has_il = true;
-        program->spv = parsed;
         program->spv_valid = true;
     } else if (!program->has_il) {
         program->build_status = CL_BUILD_ERROR;
