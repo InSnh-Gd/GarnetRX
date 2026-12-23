@@ -378,7 +378,7 @@ __attribute__((visibility("hidden")))
 __attribute__((visibility("hidden")))
 @interface GarnetNativeCommandQueue : NSObject
 
-@property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
+@property (nonatomic, readonly, nullable, strong) GarnetDevice *device;
 @property (nonatomic, copy, nullable) NSString *label;
 
 - (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -415,7 +415,8 @@ __attribute__((visibility("hidden")))
 @interface GarnetNativeCommandBuffer : NSObject
 
 @property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
-@property (nonatomic, readonly, nullable, weak) GarnetNativeCommandQueue *commandQueue;
+/* Metal keeps the queue alive for as long as any of its command buffers is. */
+@property (nonatomic, readonly, nullable, strong) GarnetNativeCommandQueue *commandQueue;
 @property (nonatomic, readonly) MTLCommandBufferStatus status;
 @property (nonatomic, readonly, nullable) NSError *error;
 @property (nonatomic, copy, nullable) NSString *label;
