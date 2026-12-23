@@ -876,6 +876,20 @@ static void test_empty_ndrange(cl_device_id dev) {
     printf("[PASS] test_empty_ndrange\n");
 }
 
+/* NULL is a legal value for a __global or __constant pointer argument. */
+static void test_null_buffer_arg(cl_device_id dev) {
+    nd_fixture f = nd_open(dev, "wg_spec");
+    cl_mem none = NULL;
+    const size_t g = 8u;
+    for (int pass = 0; pass < 2; ++pass) {
+        assert(clSetKernelArg(f.kern, 0u, sizeof(cl_mem), pass ? NULL : &none) == CL_SUCCESS);
+        assert(nd_run(&f, 1u, NULL, &g, NULL) == CL_SUCCESS);
+        assert(nd_one()->binding0_range > 0u); /* the descriptor still has to be valid */
+    }
+    nd_close(&f);
+    printf("[PASS] test_null_buffer_arg\n");
+}
+
 /* 6. Optional clCreateProgramWithSource & external clspv compiler hook */
 static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, const char *mock_clspv_path) {
     cl_int err = 0;
@@ -971,6 +985,7 @@ int main(int argc, char **argv) {
     test_work_group_size(dev, spv_bytes, spv_len);
     test_local_pointer_args(dev);
     test_empty_ndrange(dev);
+    test_null_buffer_arg(dev);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");

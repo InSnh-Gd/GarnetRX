@@ -566,6 +566,8 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     }
 
     pthread_mutex_init(&dev->queue_lock, NULL);
+    /* On failure a dispatch with a NULL argument is refused; nothing else needs it. */
+    (void)garnet_vk_buffer_create(dev, 64u, false, &dev->null_buffer);
     return true;
 }
 
@@ -677,6 +679,7 @@ void garnet_vk_shutdown(garnet_vk_instance *vk) {
         garnet_vk_device *dev = &vk->devices[i];
         if (dev->device) {
             if (dev->fn.device_wait_idle) dev->fn.device_wait_idle(dev->device);
+            garnet_vk_buffer_destroy(dev, &dev->null_buffer);
             if (dev->descriptor_pool && dev->fn.destroy_descriptor_pool) {
                 dev->fn.destroy_descriptor_pool(dev->device, dev->descriptor_pool, NULL);
             }

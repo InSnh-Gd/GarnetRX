@@ -93,12 +93,21 @@ typedef struct garnet_vk_dev_fns {
     PFN_vkCmdWriteTimestamp cmd_write_timestamp;
 } garnet_vk_dev_fns;
 
+typedef struct garnet_vk_buffer {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    uint64_t size;
+    void *mapped_ptr;
+    bool host_visible;
+} garnet_vk_buffer;
+
 typedef struct garnet_vk_device {
     VkPhysicalDevice physical;
     VkDevice device;
     VkQueue compute_queue;
     VkCommandPool command_pool;
     VkDescriptorPool descriptor_pool;
+    garnet_vk_buffer null_buffer; /* bound for a buffer argument set to NULL */
     pthread_mutex_t queue_lock;
     garnet_vk_dev_fns fn;
 
@@ -144,14 +153,6 @@ typedef struct garnet_vk_instance {
     garnet_vk_device devices[GARNET_CL_MAX_DEVICES];
     bool initialized;
 } garnet_vk_instance;
-
-typedef struct garnet_vk_buffer {
-    VkBuffer buffer;
-    VkDeviceMemory memory;
-    uint64_t size;
-    void *mapped_ptr;
-    bool host_visible;
-} garnet_vk_buffer;
 
 typedef struct garnet_vk_image {
     VkImage image;

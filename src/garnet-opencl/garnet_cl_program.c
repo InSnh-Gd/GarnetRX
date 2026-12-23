@@ -1112,16 +1112,23 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
             }
             memcpy(push_buf + spec->push_offset, bound->scalar, spec->size_bytes);
         } else if (spec->kind == GARNET_SPV_ARG_BUFFER || spec->kind == GARNET_SPV_ARG_UNIFORM_BUFFER) {
-            if (!bound->mem) {
-                pthread_mutex_unlock(&kernel->lock);
-                return CL_INVALID_KERNEL_ARGS;
+            const garnet_vk_buffer *target = &vk->null_buffer;
+            uint64_t target_offset = 0u;
+            uint64_t target_size = vk->null_buffer.size;
+            if (bound->mem) {
+                target = &(bound->mem->parent ? bound->mem->parent : bound->mem)->vk_buf;
+                target_offset = bound->mem->offset;
+                target_size = bound->mem->size;
             }
-            const cl_mem base_mem = bound->mem->parent ? bound->mem->parent : bound->mem;
+            if (!target->buffer) {
+                pthread_mutex_unlock(&kernel->lock);
+                return CL_OUT_OF_RESOURCES;
+            }
             bindings[binding_count].binding = spec->binding;
             bindings[binding_count].type = map_spv_arg_vk_desc(spec->kind);
-            bindings[binding_count].buffer = base_mem->vk_buf.buffer;
-            bindings[binding_count].offset = bound->mem->offset;
-            bindings[binding_count].range = bound->mem->size;
+            bindings[binding_count].buffer = target->buffer;
+            bindings[binding_count].offset = target_offset;
+            bindings[binding_count].range = target_size;
             bindings[binding_count].image_view = VK_NULL_HANDLE;
             bindings[binding_count].sampler = VK_NULL_HANDLE;
             binding_count++;
