@@ -29,27 +29,24 @@ static bool nal_header_mutates_dpb(bool hevc, const uint8_t *header, size_t head
         return true;
     }
     if (hevc) {
-        if ((header[0] & 1u) || (header[1] >> 3) || !(header[1] & 7u)) {
+        if (!(header[1] & 7u)) {
             *malformedOut = true;
             return true;
         }
+        if ((header[0] & 1u) || (header[1] >> 3)) return false;
         const uint8_t type = header[0] >> 1;
-        if (type >= 32u) return false;
+        if (type >= 22u) return false;
         /* IRAP (BLA/IDR/CRA: 16..21) and regular reference slices (TRAIL_R=1, TSA_R=3, STSA_R=5)
          * mutate DPB state. Even SLNR (0, 2, 4) and RADL/RASL (6..9) do not invalidate trailing refs. */
         if (type >= 16u && type <= 21u) return true;
         if (type < 6u) return (type & 1u) != 0u;
-        if (type <= 9u) return false;
-        *malformedOut = true;
-        return true;
+        return false;
     }
     const uint8_t type = header[0] & 31u;
     const uint8_t nri = (header[0] >> 5) & 3u;
-    if (type >= 6u && type <= 13u) return false;
     if (type == 5u) return true;
     if (type >= 1u && type <= 4u) return nri != 0u;
-    *malformedOut = true;
-    return true;
+    return false;
 }
 
 bool garnet_vt_nal_sample_mutates_dpb(uint32_t codec, uint32_t lengthBytes, garnet_vt_sample_reader readSample,
@@ -170,15 +167,16 @@ VkResult garnet_vt_pack_nal_sample(uint32_t codec, uint32_t lengthBytes, garnet_
         offset += length;
         if (header[0] & 0x80u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         if (hevc) {
-            if ((header[0] & 1u) || (header[1] >> 3) || !(header[1] & 7u)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            if (!(header[1] & 7u)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            /* H.265 7.4.2.2: decoders ignore enhancement layers and reserved or unspecified NAL types. */
+            if ((header[0] & 1u) || (header[1] >> 3)) continue;
             const uint8_t type = header[0] >> 1;
-            /* Skip in-band VPS(32)/SPS(33)/PPS(34) and delimiter/filler/SEI(35..40); Vulkan Video takes slices only. */
-            if (type >= 32 && type <= 40) continue;
-            if (type > 9 && (type < 16 || type > 21)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            if (type > 9 && (type < 16 || type > 21)) continue;
         } else {
             const uint8_t type = header[0] & 31u;
-            /* Skip in-band SEI(6)/SPS(7)/PPS(8)/AUD(9)/EOS(10..11)/filler(12)/SPS_EXT(13); Vulkan Video takes slices only. */
-            if (type >= 6 && type <= 13) continue;
+            /* H.264 7.4.1: parameter sets, SEI, extensions (14, 15, 20) and reserved or unspecified types carry no
+             * primary slice. Data partitions (2..4) stay rejected. */
+            if (type == 0 || type >= 6) continue;
             if (type != 1 && type != 5) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         }
         if (length == headerLength) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;

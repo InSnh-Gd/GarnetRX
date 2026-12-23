@@ -3760,6 +3760,48 @@ static void test_h264_idr_resize_and_inband_sps_pps(void) {
            mock.liveViews == 0 && mock.liveMemories == 0);
 }
 
+/* Decoders ignore NAL types they do not know: Dolby Vision RPU (62), SVC/MVC extensions, enhancement layers. */
+static void test_unknown_nal_units_are_ignored(void) {
+    uint8_t slice[256], sample[1024], out[1024];
+    uint32_t offsets[8], slices = 0;
+    size_t written = 0;
+    const size_t hevcBytes = build_hevc_slice(slice, sizeof(slice), 19, 0, 2, 0, false, false, 0, 0, 0, 0, false, false, 0);
+    static const uint8_t hevcTypes[] = {10, 22, 31, 41, 47, 48, 62, 63};
+    for (size_t i = 0; i < sizeof(hevcTypes); ++i) {
+        const uint8_t extra[8] = {(uint8_t)(hevcTypes[i] << 1), 1, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a};
+        size_t pos = append_avcc_nal(sample, 0, sizeof(sample), slice, hevcBytes);
+        pos = append_avcc_nal(sample, pos, sizeof(sample), extra, sizeof(extra));
+        assert(garnet_vt_pack_nal_sample('hvc1', 4, test_mem_sample_reader, sample, pos, out, sizeof(out), offsets, 8,
+                                         &written, &slices) == VK_SUCCESS);
+        assert(slices == 1 && written == hevcBytes + 4);
+        pos = append_avcc_nal(sample, 0, sizeof(sample), extra, sizeof(extra));
+        assert(!garnet_vt_nal_sample_mutates_dpb('hvc1', 4, test_mem_sample_reader, sample, pos));
+        assert(garnet_vt_pack_nal_sample('hvc1', 4, test_mem_sample_reader, sample, pos, out, sizeof(out), offsets, 8,
+                                         &written, &slices) != VK_SUCCESS);
+    }
+    const uint8_t layerOne[8] = {1u << 1, (1u << 3) | 1u, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a};
+    size_t pos = append_avcc_nal(sample, 0, sizeof(sample), slice, hevcBytes);
+    pos = append_avcc_nal(sample, pos, sizeof(sample), layerOne, sizeof(layerOne));
+    assert(garnet_vt_pack_nal_sample('hvc1', 4, test_mem_sample_reader, sample, pos, out, sizeof(out), offsets, 8,
+                                     &written, &slices) == VK_SUCCESS);
+    assert(slices == 1 && written == hevcBytes + 4);
+
+    const size_t avcBytes = build_h264_slice_local(slice, sizeof(slice), 3, 5, 2, 0, 0, 0, 0);
+    static const uint8_t avcTypes[] = {0, 14, 15, 19, 20, 24};
+    for (size_t i = 0; i < sizeof(avcTypes); ++i) {
+        const uint8_t extra[4] = {(uint8_t)(0x60u | avcTypes[i]), 1, 2, 3};
+        pos = append_avcc_nal(sample, 0, sizeof(sample), extra, sizeof(extra));
+        pos = append_avcc_nal(sample, pos, sizeof(sample), slice, avcBytes);
+        assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sample, pos, out, sizeof(out), offsets, 8,
+                                         &written, &slices) == VK_SUCCESS);
+        assert(slices == 1 && written == avcBytes + 4);
+    }
+    const uint8_t partition[4] = {0x62u, 1, 2, 3};
+    pos = append_avcc_nal(sample, 0, sizeof(sample), partition, sizeof(partition));
+    assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sample, pos, out, sizeof(out), offsets, 8,
+                                     &written, &slices) != VK_SUCCESS);
+}
+
 int main(void) {
     test_h264_vui_hrd_and_scaling();
     puts("PASS 1/12 H.264 VUI HRD and custom scaling matrices");
@@ -3790,6 +3832,8 @@ int main(void) {
     puts("PASS 13/14 Screen Sharing pixel-rate, 4:4:4 probe, AV1 film grain meta, HEVC BLA+LTR & mid-stream resize");
     test_h264_idr_resize_and_inband_sps_pps();
     puts("PASS 14/14 H.264 IDR 360p->720p->360p resize, same-ID in-band SPS/PPS updates, and OOM rollback");
-    puts("ALL 14/14 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
+    test_unknown_nal_units_are_ignored();
+    puts("PASS 15/15 Reserved, unspecified and enhancement-layer NAL units are ignored");
+    puts("ALL 15/15 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
     return 0;
 }
