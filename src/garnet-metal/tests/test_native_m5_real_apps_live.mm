@@ -597,7 +597,10 @@ int main(int argc, char **argv) {
                             (unsigned long)[scaler gmLoadedBundleEntries],
                             [scaler gmPlannedEntryName].UTF8String,
                             [scaler gmDispatchedPassCount]);
-                /* Verify deterministic second dispatch */
+                /* A frame needs the whole upscaler pipeline, not a single kernel. */
+                const uint32_t firstPasses = [scaler gmDispatchedPassCount];
+                if (firstPasses < 6u) return fail("FSR3 TemporalScaler ran too few passes");
+                /* Verify a second frame */
                 id fxCb2 = [q commandBuffer];
                 [scaler encodeToCommandBuffer:fxCb2];
                 [fxCb2 commit];
@@ -605,7 +608,7 @@ int main(int argc, char **argv) {
                 if ([fxCb2 status] != MTLCommandBufferStatusCompleted || [fxCb2 error]) {
                     return fail("FSR3 TemporalScaler second dispatch failed");
                 }
-                if ([scaler gmDispatchedPassCount] != 2u) {
+                if ([scaler gmDispatchedPassCount] < firstPasses + 6u) {
                     return fail("FSR3 TemporalScaler pass counter mismatch");
                 }
             } else {

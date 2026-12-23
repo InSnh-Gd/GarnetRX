@@ -216,6 +216,27 @@ static double tonemapped_psnr(const float *a, const float *b, NSUInteger w, NSUI
     return 10.0 * log10(1.0 / mse);
 }
 
+/* PSNR of a against b over the pixels where the two reference images differ, i.e. where the scene moved. */
+static double moving_psnr(const float *a, const float *b, const float *ref0, const float *ref1,
+                          NSUInteger w, NSUInteger h, size_t *outPixels) {
+    double sum = 0.0;
+    size_t count = 0;
+    for (size_t i = 0; i < (size_t)w * h; ++i) {
+        float moved = 0.0f;
+        for (int c = 0; c < 3; ++c)
+            moved = fmaxf(moved, fabsf(tonemap_srgb(ref0[i * 3 + c]) - tonemap_srgb(ref1[i * 3 + c])));
+        if (moved < 0.1f) continue;
+        ++count;
+        for (int c = 0; c < 3; ++c) {
+            const double d = (double)tonemap_srgb(a[i * 3 + c]) - (double)tonemap_srgb(b[i * 3 + c]);
+            sum += d * d;
+        }
+    }
+    *outPixels = count;
+    const double mse = count ? sum / (3.0 * (double)count) : 0.0;
+    return mse < 1e-12 ? 99.0 : 10.0 * log10(1.0 / mse);
+}
+
 static void write_ppm(const char *path, const float *rgb, NSUInteger w, NSUInteger h) {
     FILE *fp = fopen(path, "wb");
     require(fp != NULL, "fopen ppm failed");
@@ -263,8 +284,8 @@ static void append_quad(float *verts, uint32_t *vCount, PTTriMeta *metas, uint32
     }
 }
 
-static simd_float4x4 cube_matrix(uint32_t frame) {
-    const float angle = 0.08f * (float)frame;
+static simd_float4x4 cube_matrix(float frame) {
+    const float angle = 0.08f * frame;
     const float c = cosf(angle), s = sinf(angle);
     const float ox = 0.32f * cosf(angle * 0.7f);
     const float oy = -0.35f + 0.14f * sinf(angle * 1.1f);
@@ -474,6 +495,7 @@ int main(int argc, const char **argv) {
         uint32_t bounces = 3;
         BOOL useWindow = NO;
         BOOL verifyPSNR = NO;
+        BOOL panCamera = NO;
         BOOL reference = NO;
 
         for (int i = 1; i < argc; ++i) {
@@ -509,6 +531,8 @@ int main(int argc, const char **argv) {
                 useWindow = YES;
             } else if (!strcmp(argv[i], "--verify-psnr")) {
                 verifyPSNR = YES;
+            } else if (!strcmp(argv[i], "--pan")) {
+                panCamera = YES;
             } else if (!strcmp(argv[i], "--dump-ppm") && i + 1 < argc) {
                 dumpPrefix = argv[++i];
             } else if (!strcmp(argv[i], "--reference")) {
@@ -517,7 +541,7 @@ int main(int argc, const char **argv) {
                 fprintf(stderr,
                         "Usage: %s [--bundle PATH] [--mode native|apple|fsr3-upscale|fsr3-framegen]\n"
                         "          [--preset 720p-1440p|1080p-4k|smoke] [--input WxH --output WxH]\n"
-                        "          [--frames N] [--spp N] [--bounces N] [--window] [--verify-psnr] [--dump-ppm PREFIX]\n",
+                        "          [--frames N] [--spp N] [--bounces N] [--window] [--verify-psnr] [--pan] [--dump-ppm PREFIX]\n",
                         argv[0]);
                 return 2;
             }
@@ -801,7 +825,10 @@ int main(int argc, const char **argv) {
             if (refresh > 0) displayPeriodNs = NSEC_PER_SEC / (uint64_t)refresh;
         }
 
-        const simd_float4 camPos = simd_make_float4(0.0f, 0.0f, 2.55f, 1.0f);
+        /* --pan slides the camera sideways, which moves the whole image and not just the cube. */
+        simd_float4 (^cameraAt)(float) = ^simd_float4(float sceneFrame) {
+            return simd_make_float4(panCamera ? 0.02f * (sceneFrame - 0.5f * (float)frames) : 0.0f, 0.0f, 2.55f, 1.0f);
+        };
         const simd_float4 camRight = simd_make_float4(1.0f, 0.0f, 0.0f, 0.0f);
         const simd_float4 camUp = simd_make_float4(0.0f, 1.0f, 0.0f, 0.0f);
         const simd_float4 camFwd = simd_make_float4(0.0f, 0.0f, -1.0f, 0.0f);
@@ -825,8 +852,8 @@ int main(int argc, const char **argv) {
                 .width = (uint32_t)inW, .height = (uint32_t)inH, .frame = f, .spp = spp, .bounces = bounces,
                 .jitterX = jx, .jitterY = jy, .tanHalfFov = tanHalfFov, .aspect = (float)inW / (float)inH,
                 .nearPlane = 0.1f,
-                .camPos = camPos, .camRight = camRight, .camUp = camUp, .camFwd = camFwd,
-                .prevCamPos = camPos, .prevCamRight = camRight, .prevCamUp = camUp, .prevCamFwd = camFwd,
+                .camPos = cameraAt(f), .camRight = camRight, .camUp = camUp, .camFwd = camFwd,
+                .prevCamPos = cameraAt(f ? f - 1u : 0u), .prevCamRight = camRight, .prevCamUp = camUp, .prevCamFwd = camFwd,
                 .curCube = curCubeM, .invCurCube = simd_inverse(curCubeM), .prevCube = prevCubeM,
             };
 
@@ -952,52 +979,84 @@ int main(int argc, const char **argv) {
         // Read back final output for finiteness + optional PSNR + optional PPM dumps.
         float *finalRGB = readback_rgba16f(device, queue, upscaled[lastOutIdx]);
         float *interpRGB = (mode == PTModeFSR3FrameGen && interpTex) ? readback_rgba16f(device, queue, interpTex) : NULL;
-        double psnrDb = -1.0;
+        double psnrDb = -1.0, interpPsnrDb = -1.0; /* -1: not measured */
 
         if (verifyPSNR || dumpPrefix) {
-            // Render unjittered native-res ground truth for the final frame.
+            // Render unjittered native-res ground truth; the noise seed stays the same for every scene time.
             const uint32_t lastFrame = frames - 1u;
-            const simd_float4x4 curCubeM = cube_matrix(lastFrame);
-            MTLAccelerationStructureInstanceDescriptor *instPtr = (MTLAccelerationStructureInstanceDescriptor *)instBuf.contents;
-            instPtr[1].transformationMatrix = pack_4x3(curCubeM);
-            PTParams gtParams = {
-                .width = (uint32_t)outW, .height = (uint32_t)outH, .frame = lastFrame,
-                .spp = MAX(spp, 4u), .bounces = bounces,
-                .jitterX = 0.0f, .jitterY = 0.0f, .tanHalfFov = tanHalfFov, .aspect = (float)outW / (float)outH,
-                .nearPlane = 0.1f,
-                .camPos = camPos, .camRight = camRight, .camUp = camUp, .camFwd = camFwd,
-                .prevCamPos = camPos, .prevCamRight = camRight, .prevCamUp = camUp, .prevCamFwd = camFwd,
-                .curCube = curCubeM, .invCurCube = simd_inverse(curCubeM), .prevCube = curCubeM,
-            };
-            id<MTLTexture> gtColor = make_tex(device, MTLPixelFormatRGBA16Float, outW, outH, rwUsage);
-            id<MTLTexture> gtDepth = make_tex(device, MTLPixelFormatR32Float, outW, outH, rwUsage);
-            id<MTLTexture> gtMotion = make_tex(device, MTLPixelFormatRG16Float, outW, outH, rwUsage);
-            id<MTLTexture> gtReact = make_tex(device, MTLPixelFormatR8Unorm, outW, outH, rwUsage);
-            id<MTLCommandBuffer> gtCb = [queue commandBuffer];
-            id<MTLAccelerationStructureCommandEncoder> aenc = [gtCb accelerationStructureCommandEncoder];
-            [aenc buildAccelerationStructure:tlas descriptor:tlasDesc scratchBuffer:tlasScratch scratchBufferOffset:0];
-            [aenc endEncoding];
-            id<MTLComputeCommandEncoder> cenc = [gtCb computeCommandEncoder];
-            [cenc setComputePipelineState:tracePSO];
-            [cenc useResource:roomBlas usage:MTLResourceUsageRead];
-            [cenc useResource:cubeBlas usage:MTLResourceUsageRead];
-            [cenc setAccelerationStructure:tlas atBufferIndex:0];
-            [cenc setBytes:&gtParams length:sizeof(gtParams) atIndex:1];
-            [cenc setBuffer:metaBuf offset:0 atIndex:2];
-            [cenc setTexture:gtColor atIndex:0];
-            [cenc setTexture:gtDepth atIndex:1];
-            [cenc setTexture:gtMotion atIndex:2];
-            [cenc setTexture:gtReact atIndex:3];
-            MTLSize tg = MTLSizeMake(16, 16, 1);
-            MTLSize grid = MTLSizeMake((outW + tg.width - 1) / tg.width, (outH + tg.height - 1) / tg.height, 1);
-            [cenc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-            [cenc endEncoding];
-            finish_cb(gtCb, "pathtrace_gt");
+            float *(^renderTruth)(float) = ^float *(float sceneFrame) {
+                const simd_float4x4 curCubeM = cube_matrix(sceneFrame);
+                MTLAccelerationStructureInstanceDescriptor *instPtr = (MTLAccelerationStructureInstanceDescriptor *)instBuf.contents;
+                instPtr[1].transformationMatrix = pack_4x3(curCubeM);
+                PTParams gtParams = {
+                    .width = (uint32_t)outW, .height = (uint32_t)outH, .frame = lastFrame,
+                    .spp = MAX(spp, 32u), .bounces = bounces,
+                    .jitterX = 0.0f, .jitterY = 0.0f, .tanHalfFov = tanHalfFov, .aspect = (float)outW / (float)outH,
+                    .nearPlane = 0.1f,
+                    .camPos = cameraAt(sceneFrame), .camRight = camRight, .camUp = camUp, .camFwd = camFwd,
+                    .prevCamPos = cameraAt(sceneFrame), .prevCamRight = camRight, .prevCamUp = camUp, .prevCamFwd = camFwd,
+                    .curCube = curCubeM, .invCurCube = simd_inverse(curCubeM), .prevCube = curCubeM,
+                };
+                id<MTLTexture> gtColor = make_tex(device, MTLPixelFormatRGBA16Float, outW, outH, rwUsage);
+                id<MTLTexture> gtDepth = make_tex(device, MTLPixelFormatR32Float, outW, outH, rwUsage);
+                id<MTLTexture> gtMotion = make_tex(device, MTLPixelFormatRG16Float, outW, outH, rwUsage);
+                id<MTLTexture> gtReact = make_tex(device, MTLPixelFormatR8Unorm, outW, outH, rwUsage);
+                id<MTLCommandBuffer> gtCb = [queue commandBuffer];
+                id<MTLAccelerationStructureCommandEncoder> aenc = [gtCb accelerationStructureCommandEncoder];
+                [aenc buildAccelerationStructure:tlas descriptor:tlasDesc scratchBuffer:tlasScratch scratchBufferOffset:0];
+                [aenc endEncoding];
+                id<MTLComputeCommandEncoder> cenc = [gtCb computeCommandEncoder];
+                [cenc setComputePipelineState:tracePSO];
+                [cenc useResource:roomBlas usage:MTLResourceUsageRead];
+                [cenc useResource:cubeBlas usage:MTLResourceUsageRead];
+                [cenc setAccelerationStructure:tlas atBufferIndex:0];
+                [cenc setBytes:&gtParams length:sizeof(gtParams) atIndex:1];
+                [cenc setBuffer:metaBuf offset:0 atIndex:2];
+                [cenc setTexture:gtColor atIndex:0];
+                [cenc setTexture:gtDepth atIndex:1];
+                [cenc setTexture:gtMotion atIndex:2];
+                [cenc setTexture:gtReact atIndex:3];
+                MTLSize tg = MTLSizeMake(16, 16, 1);
+                MTLSize grid = MTLSizeMake((outW + tg.width - 1) / tg.width, (outH + tg.height - 1) / tg.height, 1);
+                [cenc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+                [cenc endEncoding];
+                finish_cb(gtCb, "pathtrace_gt");
 
-            float *gtRGB = readback_rgba16f(device, queue, gtColor);
+                return readback_rgba16f(device, queue, gtColor);
+            };
+
+            float *gtRGB = renderTruth((float)lastFrame);
             if (verifyPSNR) {
                 psnrDb = tonemapped_psnr(finalRGB, gtRGB, outW, outH);
                 require(psnrDb >= 14.0, "path tracer upscaled PSNR below floor");
+                if (interpRGB && lastFrame > 0u) {
+                    /* Judge the generated frame against the scene halfway between the two real frames,
+                     * and only where it moved: elsewhere a copy of either real frame scores the same. */
+                    float *gtPrev = renderTruth((float)lastFrame - 1.0f);
+                    float *gtMid = renderTruth((float)lastFrame - 0.5f);
+                    float *prevRGB = readback_rgba16f(device, queue, upscaled[lastOutIdx ^ 1u]);
+                    size_t moved = 0;
+                    interpPsnrDb = moving_psnr(interpRGB, gtMid, gtPrev, gtRGB, outW, outH, &moved);
+                    const double curDb = moving_psnr(finalRGB, gtMid, gtPrev, gtRGB, outW, outH, &moved);
+                    const double prevDb = moving_psnr(prevRGB, gtMid, gtPrev, gtRGB, outW, outH, &moved);
+                    float *blend = malloc(sizeof(float) * 3u * outW * outH);
+                    require(blend != NULL, "blend allocation failed");
+                    for (size_t i = 0; i < 3u * (size_t)outW * outH; ++i) blend[i] = 0.5f * (finalRGB[i] + prevRGB[i]);
+                    const double blendDb = moving_psnr(blend, gtMid, gtPrev, gtRGB, outW, outH, &moved);
+                    free(blend);
+                    printf("INTERPOLATION moving_pixels=%zu interp_vs_mid=%.2f blend_vs_mid=%.2f current_vs_mid=%.2f previous_vs_mid=%.2f "
+                           "interp_vs_current=%.2f interp_vs_previous=%.2f current_vs_previous=%.2f\n",
+                           moved, interpPsnrDb, blendDb, curDb, prevDb,
+                           moving_psnr(interpRGB, finalRGB, gtPrev, gtRGB, outW, outH, &moved),
+                           moving_psnr(interpRGB, prevRGB, gtPrev, gtRGB, outW, outH, &moved),
+                           moving_psnr(finalRGB, prevRGB, gtPrev, gtRGB, outW, outH, &moved));
+                    free(gtPrev);
+                    free(gtMid);
+                    free(prevRGB);
+                    require(moved > 1000u, "nothing moved in the reference images: the rotating cube is missing");
+                    require(interpPsnrDb > curDb && interpPsnrDb > prevDb && interpPsnrDb > blendDb,
+                            "interpolated frame is no closer to the halfway scene than a real frame or a blend");
+                }
             }
             if (dumpPrefix) {
                 char pathBuf[512];
@@ -1021,10 +1080,10 @@ int main(int argc, const char **argv) {
         const double renderFps = avgTotal > 0.0 ? (1000.0 / avgTotal) : 0.0;
         const double effectiveFps = (mode == PTModeFSR3FrameGen) ? (renderFps * 2.0) : renderFps;
         printf("PATHTRACER_FX_RESULT device=%s mode=%s input=%lux%lu output=%lux%lu frames=%u spp=%u "
-               "encode_ms=%.3f exec_ms=%.3f total_ms=%.3f render_fps=%.1f effective_fps=%.1f interp_presented=%u psnr_db=%.2f\n",
+               "encode_ms=%.3f exec_ms=%.3f total_ms=%.3f render_fps=%.1f effective_fps=%.1f interp_presented=%u psnr_db=%.2f interp_psnr_db=%.2f\n",
                device.name.UTF8String, mode_name(mode),
                (unsigned long)inW, (unsigned long)inH, (unsigned long)outW, (unsigned long)outH,
-               frames, spp, avgRtEnc, avgExec, avgTotal, renderFps, effectiveFps, presentedInterp, psnrDb);
+               frames, spp, avgRtEnc, avgExec, avgTotal, renderFps, effectiveFps, presentedInterp, psnrDb, interpPsnrDb);
 
         free(finalRGB);
         free(interpRGB);

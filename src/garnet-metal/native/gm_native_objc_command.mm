@@ -1996,6 +1996,7 @@ static const void *gm_resource_root(id obj) {
                 spec.dispatch_threads[1] = item.grid[1];
                 spec.dispatch_threads[2] = item.grid[2];
                 spec.custom_stage_table_va = item.imageTableVA;
+                spec.address_check = item.addressCheck;
                 spec.is_indirect = item.indirectVA != 0ull;
                 spec.indirect_args_va = item.indirectVA;
                 spec.indirect_args_bo_id = item.indirectBoId;

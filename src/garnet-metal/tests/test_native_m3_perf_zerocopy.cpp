@@ -673,7 +673,7 @@ static void test_dirty_bit_and_hiz_elision() {
               ((reg_depth >> 4u) & 0x7u) == GM_NATIVE_CMP_GREATER_EQUAL,
           "Dirty: mid-pass DB_DEPTH_CONTROL updated accurately");
     CHECK(gm_native_oracle_get_reg(&sw_res.oracle, GM_NATIVE_R_028250_PA_SC_VPORT_SCISSOR_0_TL, &reg_sc_tl) &&
-              (reg_sc_tl & 0x7FFFu) == 8u && ((reg_sc_tl >> 16u) & 0x7FFFu) == 12u,
+              (reg_sc_tl & 0x7FFFu) == 16u && ((reg_sc_tl >> 16u) & 0x7FFFu) == 32u, /* cut to vp_b */
           "Dirty: mid-pass PA_SC_VPORT_SCISSOR_0_TL updated accurately");
     uint32_t expected_vp_xscale = 0u;
     const float vp_xscale_f = 64.0f; /* 128 * 0.5 */

@@ -93,6 +93,24 @@ bool native_fsr3_select(NativeFsr3Effect effect,
                         uint32_t options,
                         NativeFsr3Selection &out_sel);
 
+/* Kernels that belong to MetalFX but not to the FidelityFX SDK. They use the same
+ * binding banks and live in the same bundle. */
+enum class NativeFxKernel : uint32_t {
+    FrameUi         = 0u, /* t0 UI, u64 frame (read and written) */
+    SpatialDenoise  = 1u, /* cb128, t0..t8, u64 */
+    TemporalDenoise = 2u, /* cb128, t0..t6, linear sampler 193, u64 colour, u65 geometry */
+    Clear           = 3u, /* cb128 raw texel, u64 */
+    Convert         = 4u, /* cb128 NativeFxConvertParams, t0, u64 */
+};
+inline constexpr uint32_t kNativeFxKernelCount = 5u;
+
+struct NativeFxConvertParams {
+    uint32_t encode_srgb = 0u;
+    uint32_t reserved[3] = {};
+};
+
+bool native_fx_kernel_select(NativeFxKernel kernel, NativeFsr3Selection &out_sel);
+
 /* Encode/decode NativeFsr3Layout to/from compact little-endian GMFL1 payload
  * (zero SPIR-V magic, deterministic byte layout, strict bounds validation). */
 bool native_fsr3_encode_layout(const NativeFsr3Layout &layout, std::vector<uint8_t> &out_bytes);
@@ -107,6 +125,12 @@ bool native_fsr3_plan_dispatch(const Gmnirb1Bundle &bundle,
                                const uint32_t groups[3],
                                uint32_t optical_search_wave,
                                NativeFsr3DispatchPlan &out_plan);
+
+/* Same checks as native_fsr3_plan_dispatch for one NativeFxKernel. */
+bool native_fx_plan_kernel(const Gmnirb1Bundle &bundle,
+                           NativeFxKernel kernel,
+                           const uint32_t groups[3],
+                           NativeFsr3DispatchPlan &out_plan);
 
 } // namespace gm::native
 
