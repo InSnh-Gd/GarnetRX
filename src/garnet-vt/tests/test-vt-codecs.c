@@ -15,6 +15,7 @@
 #include "garnet_vt_h265_encode.h"
 #include "garnet_vt_images.h"
 #include "garnet_vt_jpeg.h"
+#include "garnet_vt_level_pure.h"
 #include "garnet_vt_nal.h"
 #include "garnet_vt_reorder.h"
 #include "garnet_vt_session.h"
@@ -3891,6 +3892,59 @@ static void test_reorder_failure_delivers_every_frame_once(void) {
     }
 }
 
+static struct garnet_vt_level_need level_need(uint32_t width, uint32_t height, uint32_t fps, uint32_t mbps,
+                                              uint32_t dpbFrames) {
+    return (struct garnet_vt_level_need){.width = width, .height = height, .fpsNumerator = fps, .fpsDenominator = 1,
+                                         .bitrate = (uint64_t)mbps * 1000000u, .dpbFrames = dpbFrames};
+}
+
+static void test_encoder_auto_level_is_the_lowest_sufficient(void) {
+    static const struct {
+        uint32_t width, height, fps, mbps, dpb;
+        StdVideoH264LevelIdc h264;
+        StdVideoH265LevelIdc h265;
+        StdVideoAV1Level av1;
+    } cases[] = {
+        {1280, 720, 30, 4, 2, STD_VIDEO_H264_LEVEL_IDC_3_1, STD_VIDEO_H265_LEVEL_IDC_3_1, STD_VIDEO_AV1_LEVEL_3_1},
+        {1920, 1080, 30, 8, 2, STD_VIDEO_H264_LEVEL_IDC_4_0, STD_VIDEO_H265_LEVEL_IDC_4_0, STD_VIDEO_AV1_LEVEL_4_0},
+        {1920, 1080, 60, 8, 2, STD_VIDEO_H264_LEVEL_IDC_4_2, STD_VIDEO_H265_LEVEL_IDC_4_1, STD_VIDEO_AV1_LEVEL_4_1},
+        {3840, 2160, 30, 20, 2, STD_VIDEO_H264_LEVEL_IDC_5_1, STD_VIDEO_H265_LEVEL_IDC_5_0, STD_VIDEO_AV1_LEVEL_5_0},
+        {3840, 2160, 60, 40, 2, STD_VIDEO_H264_LEVEL_IDC_5_2, STD_VIDEO_H265_LEVEL_IDC_5_1, STD_VIDEO_AV1_LEVEL_5_1},
+        /* Bitrate raises the level. */
+        {1920, 1080, 30, 30, 2, STD_VIDEO_H264_LEVEL_IDC_4_1, STD_VIDEO_H265_LEVEL_IDC_5_1, STD_VIDEO_AV1_LEVEL_5_0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const struct garnet_vt_level_need need =
+            level_need(cases[i].width, cases[i].height, cases[i].fps, cases[i].mbps, cases[i].dpb);
+        assert(garnet_vt_h264_auto_level(&need, true, STD_VIDEO_H264_LEVEL_IDC_6_2) == cases[i].h264);
+        assert(garnet_vt_h265_auto_level(&need, STD_VIDEO_H265_LEVEL_IDC_6_2) == cases[i].h265);
+        assert(garnet_vt_av1_auto_level(&need, STD_VIDEO_AV1_LEVEL_7_3) == cases[i].av1);
+    }
+    /* The High profile allows a quarter more bitrate than Main and Baseline. */
+    struct garnet_vt_level_need need = level_need(1920, 1080, 30, 22, 2);
+    assert(garnet_vt_h264_auto_level(&need, true, STD_VIDEO_H264_LEVEL_IDC_6_2) == STD_VIDEO_H264_LEVEL_IDC_4_0);
+    assert(garnet_vt_h264_auto_level(&need, false, STD_VIDEO_H264_LEVEL_IDC_6_2) == STD_VIDEO_H264_LEVEL_IDC_4_1);
+    /* The decoded picture buffer raises the level. */
+    need = level_need(1280, 720, 30, 4, 9);
+    assert(garnet_vt_h264_auto_level(&need, true, STD_VIDEO_H264_LEVEL_IDC_6_2) == STD_VIDEO_H264_LEVEL_IDC_4_0);
+    need = level_need(1920, 1080, 30, 8, 7);
+    assert(garnet_vt_h265_auto_level(&need, STD_VIDEO_H265_LEVEL_IDC_6_2) == STD_VIDEO_H265_LEVEL_IDC_5_0);
+    /* AV1 header rate counts the extra show_existing header of each reordered group. */
+    need = level_need(640, 360, 120, 2, 2);
+    assert(garnet_vt_av1_auto_level(&need, STD_VIDEO_AV1_LEVEL_7_3) == STD_VIDEO_AV1_LEVEL_3_1);
+    need.bFrames = 2;
+    assert(garnet_vt_av1_auto_level(&need, STD_VIDEO_AV1_LEVEL_7_3) == STD_VIDEO_AV1_LEVEL_4_0);
+    /* Unknown frame rate, or more than the device can signal: the device maximum. */
+    need = level_need(1280, 720, 0, 4, 2);
+    assert(garnet_vt_h264_auto_level(&need, true, STD_VIDEO_H264_LEVEL_IDC_5_2) == STD_VIDEO_H264_LEVEL_IDC_5_2);
+    assert(garnet_vt_h265_auto_level(&need, STD_VIDEO_H265_LEVEL_IDC_6_0) == STD_VIDEO_H265_LEVEL_IDC_6_0);
+    assert(garnet_vt_av1_auto_level(&need, STD_VIDEO_AV1_LEVEL_6_0) == STD_VIDEO_AV1_LEVEL_6_0);
+    need = level_need(3840, 2160, 60, 40, 2);
+    assert(garnet_vt_h264_auto_level(&need, true, STD_VIDEO_H264_LEVEL_IDC_4_1) == STD_VIDEO_H264_LEVEL_IDC_4_1);
+    assert(garnet_vt_h265_auto_level(&need, STD_VIDEO_H265_LEVEL_IDC_4_1) == STD_VIDEO_H265_LEVEL_IDC_4_1);
+    assert(garnet_vt_av1_auto_level(&need, STD_VIDEO_AV1_LEVEL_4_1) == STD_VIDEO_AV1_LEVEL_4_1);
+}
+
 int main(void) {
     test_h264_vui_hrd_and_scaling();
     puts("PASS 1/12 H.264 VUI HRD and custom scaling matrices");
@@ -3927,6 +3981,8 @@ int main(void) {
     puts("PASS 16/16 Reserved AV1 OBU types are ignored");
     test_reorder_failure_delivers_every_frame_once();
     puts("PASS 17/17 A failed reorder job delivers every accepted frame exactly once");
-    puts("ALL 17/17 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
+    test_encoder_auto_level_is_the_lowest_sufficient();
+    puts("PASS 18/18 Automatic encoder level is the lowest that holds the stream");
+    puts("ALL 18/18 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
     return 0;
 }
