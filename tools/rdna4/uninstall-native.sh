@@ -34,6 +34,7 @@ esp=$(cd "$1" && pwd -P)
 oc="$esp/EFI/OC"
 config="$oc/config.plist"
 [ -f "$config" ] && [ ! -L "$config" ] || fail 'Expected an OpenCore ESP'
+refuse_vaulted_opencore "$oc"
 plutil -lint "$config" >/dev/null
 
 has_gpubundles_target=0

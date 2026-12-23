@@ -1273,6 +1273,17 @@ case_dev_metal_bundle_refused() {
     grep -Fq 'WARNING: installing a development build' "$base/output"
     [ -f "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal" ]
 }
+case_vaulted_opencore_refused() {
+    fresh vaulted-opencore
+    deploy install
+    : > "$base/root/ESP/EFI/OC/vault.plist"
+    before
+    expect_failure 'OpenCore is vaulted' deploy install
+    expect_failure 'OpenCore is vaulted' deploy install --check
+    expect_failure 'OpenCore is vaulted' deploy uninstall
+    check snapshot > "$base/after"
+    cmp "$base/before" "$base/after"
+}
 case_install_rollback() {
     fresh install-rollback
     before
@@ -2780,5 +2791,6 @@ run_case z16-hdau-smc-bootkc-install-and-uninstall case_hdau_smc_bootkc_install_
 run_case z17-hdau-smc-security-and-version-gates case_hdau_smc_security_and_version_gates
 run_case z18-esp-free-space-preflight case_esp_free_space_preflight
 run_case z19-dev-metal-bundle-refused case_dev_metal_bundle_refused
+run_case z20-vaulted-opencore-refused case_vaulted_opencore_refused
 printf 'DEPLOY_SUITE cases=54 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

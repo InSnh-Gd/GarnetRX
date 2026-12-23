@@ -48,6 +48,12 @@ DELIVERY_MANIFEST_FORMAT=garnet-delivery-v1
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*"; }
+# OpenCore verifies EFI/OC against vault.plist whenever that file exists, whatever
+# Misc -> Security -> Vault says, so changing any file there would stop the next boot.
+refuse_vaulted_opencore() {  # $1 EFI/OC directory
+    [ ! -e "$1/vault.plist" ] && [ ! -L "$1/vault.plist" ] \
+        || fail "OpenCore is vaulted ($1/vault.plist exists); nothing was changed. Turn the vault off and remove vault.plist and vault.sig, then sign it again afterwards"
+}
 # A GarnetMetal built without RDNA4_RELEASE=1 keeps lock-order checks that abort()
 # the host process, WindowServer included. Their message identifies such a build.
 require_release_metal_bundle() {  # $1 bundle

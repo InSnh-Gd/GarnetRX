@@ -92,6 +92,7 @@ esp=$(cd "$1" && pwd -P)
 oc="$esp/EFI/OC"
 config="$oc/config.plist"
 [ -f "$config" ] && [ ! -L "$config" ] && [ -f "$oc/OpenCore.efi" ] || fail 'Expected an OpenCore ESP'
+refuse_vaulted_opencore "$oc"
 plutil -lint "$config" >/dev/null
 
 # Runtime probe for SF_RESTRICTED on an existing /Library/GPUBundles/<bundle> and its Contents/.
