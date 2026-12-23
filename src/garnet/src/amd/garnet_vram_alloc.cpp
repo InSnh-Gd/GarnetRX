@@ -1539,7 +1539,8 @@ void n1c_s3_discard_evicted() {
     s3_evict_discard_locked();
 }
 
-IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *outChunks) {
+IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *outChunks,
+                           bool pageTablesOnly) {
     if (outBytes) *outBytes = 0ull;
     if (outChunks) *outChunks = 0u;
     if (!ctx.dev) return kIOReturnNotReady;
@@ -1599,7 +1600,7 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
             slots[i] = gSlot[i];
         }
     }
-    for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+    for (uint32_t i = 0u; !pageTablesOnly && i < kMaxSessions; ++i) {
         Session *s = slots[i];
         if (!s || !s->lock) continue;
         ScopedLock sl(s->lock);
@@ -1626,7 +1627,7 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
         auto *fn = static_cast<decltype(pushRange) *>(pCtx);
         return (*fn)(mc, sz, hi);
     };
-    if (!ioaccel_res::s3_collect_vram_ranges(pushSharedCb, &pushRange)) {
+    if (!pageTablesOnly && !ioaccel_res::s3_collect_vram_ranges(pushSharedCb, &pushRange)) {
         freeRanges();
         return kIOReturnNoMemory;
     }

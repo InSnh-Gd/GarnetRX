@@ -227,6 +227,34 @@ void test_state_machine_and_direct_pci_ordering() {
         expect(!wake_power_lost(S3State::WakeQuarantined, true, 0u), "quarantine stays as it is");
     }
 
+    // 3c. A suspend that cannot save VRAM still suspends, and the loss is remembered until the wake ends.
+    {
+        S3StateMachine sm {};
+        sm.configure(true);
+        expect(sm.mark_content_lost() == TransitionError::InvalidState, "running GPU has lost nothing");
+        (void)sm.on_fb_power_off();
+        (void)sm.begin_suspend();
+        expect(sm.mark_content_lost() == TransitionError::Ok && sm.contentLost, "content lost while suspending");
+        expect(sm.mark_evicted() == TransitionError::Ok && sm.finish_suspend() == TransitionError::Ok &&
+               sm.state == S3State::Suspended, "content-lost suspend still reaches Suspended");
+        expect(decide_will_not_sleep_action(sm.state, sm.fbPoweredOff) == WillNotSleepAction::FullS3Resume,
+               "cancelled sleep after a content-lost suspend runs the full resume");
+        expect(!wake_power_lost(sm.state, true, 0u), "content-lost suspend wakes through the cold path");
+        (void)sm.begin_wake(false);
+        (void)sm.mark_rebar_checked();
+        (void)sm.mark_restored();
+        expect(sm.contentLost, "loss is still known while restoring");
+        expect(sm.finish_wake() == TransitionError::Ok && sm.state == S3State::Running && !sm.contentLost,
+               "finished wake clears the loss");
+        expect_u64("one lossy suspend counted", sm.lossySuspends, 1u);
+        sm.quarantine(QuarantineReason::SuspendFailed);
+        expect(sm.mark_content_lost() == TransitionError::Quarantined, "quarantine is final");
+        expect(std::strcmp(quarantine_reason_name(sm.quarantineReason), "suspend-failed") == 0,
+               "failed suspend has its own reason");
+    }
+    expect(s3_lossy_enabled(false, 0u) && s3_lossy_enabled(true, 1u) && !s3_lossy_enabled(true, 0u),
+           "garnet-s3-lossy defaults on and 0 disables it");
+
     // 4. Aborted S3 paths: both early (Suspending/Evicted) and post-suspend (PSP TOS alive).
     {
         S3StateMachine sm {};

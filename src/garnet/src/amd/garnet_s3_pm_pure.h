@@ -18,6 +18,11 @@ constexpr bool s3_boot_enabled(bool present, uint32_t value) {
     return garnetboot::on_unless_zero(present, value);
 }
 
+// Suspend without saving user VRAM when saving fails (=0 refuses the suspend instead).
+constexpr bool s3_lossy_enabled(bool present, uint32_t value) {
+    return garnetboot::on_unless_zero(present, value);
+}
+
 constexpr bool pat_wc_boot_enabled(bool present, uint32_t value) {
     return garnetboot::on_unless_zero(present, value);
 }
@@ -76,6 +81,7 @@ enum class QuarantineReason : uint8_t {
     DisplayRestoreFailed = 10,
     PmOrderingViolation = 11,
     PowerLostWhileRunning = 12,
+    SuspendFailed = 13,
 };
 
 enum class TransitionError : uint8_t {
@@ -116,6 +122,7 @@ constexpr const char *quarantine_reason_name(QuarantineReason r) {
     case QuarantineReason::DisplayRestoreFailed: return "display-restore-failed";
     case QuarantineReason::PmOrderingViolation:  return "pm-ordering-violation";
     case QuarantineReason::PowerLostWhileRunning: return "power-lost-while-running";
+    case QuarantineReason::SuspendFailed:        return "suspend-failed";
     }
     return "unknown";
 }
@@ -152,6 +159,8 @@ struct S3StateMachine {
     uint32_t         wakeCycles       { 0u };
     uint32_t         abortedCycles    { 0u };
     uint32_t         oomRefusals      { 0u };
+    bool             contentLost      { false }; // user VRAM was not saved before power-off
+    uint32_t         lossySuspends    { 0u };
 
     void configure(bool enableS3) {
         if (state == S3State::WakeQuarantined) return;
@@ -192,6 +201,7 @@ struct S3StateMachine {
         state = S3State::Suspending;
         gpuResumed = false;
         abortedS3Wake = false;
+        contentLost = false;
         return TransitionError::Ok;
     }
 
@@ -203,6 +213,15 @@ struct S3StateMachine {
         state = S3State::Running;
         gpuResumed = true;
         ++oomRefusals;
+        return TransitionError::Ok;
+    }
+
+    // macOS sleeps anyway, so a suspend that cannot save user VRAM goes on without it.
+    TransitionError mark_content_lost() {
+        if (is_quarantined()) return TransitionError::Quarantined;
+        if (state != S3State::Suspending) return TransitionError::InvalidState;
+        if (!contentLost) ++lossySuspends;
+        contentLost = true;
         return TransitionError::Ok;
     }
 
@@ -264,6 +283,7 @@ struct S3StateMachine {
         state = S3State::Running;
         gpuResumed = true;
         abortedS3Wake = false;
+        contentLost = false;
         ++wakeCycles;
         return TransitionError::Ok;
     }

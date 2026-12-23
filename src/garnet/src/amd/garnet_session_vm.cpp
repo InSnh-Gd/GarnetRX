@@ -2208,6 +2208,20 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs, bool
     return kIOReturnSuccess;
 }
 
+// Closes the barrier for a suspend that gives up running work. Submitters must still have left the
+// driver; jobs already on the rings are not waited for because power-off ends them.
+IOReturn n1c_pm_force_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
+    if (!gPmBarrier.begin_drain()) return kIOReturnBusy;
+    const uint64_t deadlineNs = n1c_now_ns() + static_cast<uint64_t>(drainTimeoutMs) * 1000000ull;
+    while (gPmBarrier.in_flight() != 0u) {
+        if (n1c_now_ns() >= deadlineNs) return kIOReturnTimeout;
+        IOSleep(1);
+    }
+    if (n1c_hung()) return kIOReturnAborted;
+    if (ctx.vcn.lock != nullptr) (void)vcn5::quiesce(ctx, /*forceRecovering=*/true);
+    return kIOReturnSuccess;
+}
+
 void n1c_pm_abort_suspend(BringupContext &ctx) {
     if (ctx.vcn.lock != nullptr) vcn5::resume(ctx);
     (void)gPmBarrier.abort_drain();
@@ -2244,6 +2258,44 @@ void n1c_poison_all_sessions() {
             __atomic_store_n(&s->poisoned, true, __ATOMIC_RELEASE);
         }
     }
+}
+
+// Calls fn(sessionToken) for every poisoned session, outside gSessionTableLock.
+template <class Fn>
+static void for_each_poisoned_session(Fn fn) {
+    if (!n1c_ensure_locks()) return;
+    for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+        uint64_t token = 0ull;
+        {
+            ScopedLock tbl(gSessionTableLock);
+            Session *s = gSlot[i];
+            const uint32_t id = s ? __atomic_load_n(&s->id, __ATOMIC_ACQUIRE) : 0u;
+            if (id != 0u && __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
+                token = (static_cast<uint64_t>(s->slot) << 32) | static_cast<uint64_t>(id);
+            }
+        }
+        if (token != 0ull) fn(token);
+    }
+}
+
+// After the reset and before queues are mapped again: user queues of lost sessions would go on
+// running against VRAM that no longer holds their data.
+void n1c_release_lost_queues(BringupContext &ctx) {
+    if (!ctx.dev) return;
+    for_each_poisoned_session([&](uint64_t token) {
+        (void)gMesUmq.releaseSession(*ctx.dev, ctx.gmc, ctx.mes, token);
+    });
+}
+
+// Once the user SDMA rings accept calls again: drop those of lost sessions, and wake everyone who
+// waits for a fence of a job that power-off ended.
+void n1c_complete_lost_work() {
+    if (!gCtx || !gCtx->dev) return;
+    for_each_poisoned_session([&](uint64_t token) {
+        (void)gSdmaUserRings.releaseSession(*gCtx->dev, gCtx->gmc, token);
+    });
+    gTimelineMgr.completeOnRingReset(/*ringKind=*/0u, __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE));
+    gTimelineMgr.completeOnRingReset(/*ringKind=*/1u, __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE));
 }
 
 IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {

@@ -159,12 +159,16 @@ void     n1c_pm_set_runtime_wake(N1cPmWakeFn fn, void *ctx);
 void     n1c_pm_activity_snapshot(const BringupContext *ctx, uint32_t *computeBusy, uint32_t *vcnBusy, uint32_t *otherBusy);
 uint32_t n1c_live_user_bar0_mmap_count();
 IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs);
+IOReturn n1c_pm_force_suspend(BringupContext &ctx, uint32_t drainTimeoutMs);
+void     n1c_release_lost_queues(BringupContext &ctx);
+void     n1c_complete_lost_work();
 void     n1c_pm_abort_suspend(BringupContext &ctx);
 void     n1c_pm_finish_suspend();
 void     n1c_pm_resume_open();
 void     n1c_pm_quarantine();
 void     n1c_poison_all_sessions();
-IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *outChunks);
+IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *outChunks,
+                           bool pageTablesOnly = false);
 IOReturn n1c_s3_restore_vram(BringupContext &ctx, uint64_t *outBytes);
 void     n1c_s3_discard_evicted();
 IOReturn n1c_s3_restore_contexts(BringupContext &ctx);
