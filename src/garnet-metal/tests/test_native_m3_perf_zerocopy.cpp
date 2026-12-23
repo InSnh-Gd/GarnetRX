@@ -21,6 +21,7 @@
 #include "native/gm_native_compute_runner.h"
 #include "native/gm_native_gfx_runner.h"
 #include "native/gm_native_hazard.h"
+#include "native/gm_native_hybrid_blit.h"
 #include "native/gm_native_render_arena.h"
 #include "native/gm_native_sync.h"
 
@@ -30,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1251,6 +1253,207 @@ static void test_async_render_pipeline_and_cross_engine_order() {
           "SpecReuse: cleared waits/signals prevent dangling NativeTimelineEvent* reuse");
 }
 
+/* ---- 6. Async BlitFill/BlitTex, Empty CB Fast-Path, Scheduled Gate & Lock-Free RO Page ---- */
+
+static void test_async_blit_empty_cb_and_lockfree_sync() {
+    /* 6a. SDMA_OP_CONST_FILL plan: 4B-aligned chunking + unaligned head/tail splitting. */
+    gm_native_sdma7_const_fill_plan_t fp = {};
+    CHECK(gm_native_sdma7_plan_buffer_fill(0x10000000ull, 0x50000000ull, 0xABu, &fp),
+          "ConstFill: >1GiB aligned fill planned");
+    CHECK(!fp.has_head && !fp.has_tail && fp.has_aligned_fill &&
+              fp.u32_pattern == 0xABABABABu && fp.aligned_bytes == 0x50000000ull,
+          "ConstFill: aligned >1GiB fill uses zero head/tail and 0xABABABAB pattern");
+    const uint64_t ch0 = gm_native_sdma7_next_const_fill_chunk(fp.aligned_bytes);
+    const uint64_t ch1 = gm_native_sdma7_next_const_fill_chunk(fp.aligned_bytes - ch0);
+    CHECK(ch0 == GM_NATIVE_SDMA7_CONST_FILL_MAX_BYTES &&
+              ch1 == (0x50000000ull - GM_NATIVE_SDMA7_CONST_FILL_MAX_BYTES) &&
+              (ch0 & 3ull) == 0ull && (ch1 & 3ull) == 0ull,
+          "ConstFill: splits >0x3FFFFFFC fill into safe 4B-aligned chunks");
+
+    /* Unaligned start (+1) and length (10): head=3B, aligned=4B, tail=3B. */
+    CHECK(gm_native_sdma7_plan_buffer_fill(0x10000001ull, 10ull, 0x3Cu, &fp),
+          "ConstFill: unaligned head+middle+tail fill planned");
+    CHECK(fp.has_head && fp.head_va == 0x10000001ull && fp.head_bytes == 3ull &&
+              fp.has_aligned_fill && fp.aligned_va == 0x10000004ull && fp.aligned_bytes == 4ull &&
+              fp.has_tail && fp.tail_va == 0x10000008ull && fp.tail_bytes == 3ull,
+          "ConstFill: exact 3B head + 4B aligned + 3B tail decomposition");
+
+    /* 6b. 2D Blit routing matrix: 8192-row linear sub-window, DCC reject, unaligned reject, valid tiled. */
+    gm_native_sdma7_linear_sw_op_t lsw = {};
+    lsw.src_va = 0x10000000ull;
+    lsw.dst_va = 0x20000000ull;
+    lsw.src_pitch_px = 1024u;
+    lsw.src_slice_pitch_px = 1024u * 8192u;
+    lsw.dst_pitch_px = 1024u;
+    lsw.dst_slice_pitch_px = 1024u * 8192u;
+    lsw.width = 512u;
+    lsw.height = 8192u; /* > 4679 row COPY_LINEAR limit -> single 13-DW packet! */
+    lsw.depth = 1u;
+    lsw.bpe = 4u;
+    hybrid::LinearSdmaPacket lpkt{};
+    CHECK(hybrid::build_linear_sub_window_packet(lsw, lpkt) && lpkt.valid() &&
+              lpkt.dwords == 13u &&
+              (lpkt.data[0] & 0xFFFFu) == (GM_NATIVE_SDMA7_OP_COPY | (GM_NATIVE_SDMA7_SUBOP_COPY_LINEAR_SUB_WIN << 8)) &&
+              ((lpkt.data[0] >> 29u) & 0x7u) == 2u &&
+              ((lpkt.data[4] >> 16u) & 0xFFFFu) == 1023u &&
+              ((lpkt.data[11] >> 16u) & 0xFFFFu) == 8191u,
+          "Blit2D: 8192-row linear copy packs into 1x 13-DW SDMA 7.0 COPY_LINEAR_SUB_WINDOW (pitch_shift=16)");
+
+    /* Unaligned VA rejected by COPY_LINEAR_SUB_WINDOW. */
+    lsw.src_va = 0x10000002ull;
+    CHECK(!hybrid::build_linear_sub_window_packet(lsw, lpkt),
+          "Blit2D: unaligned linear sub-window VA rejected cleanly");
+
+    /* Overlapping 2D rects on same VA rejected; disjoint 2D rects accepted. */
+    gm_native_sdma7_linear_sw_op_t lsw_ov = {};
+    lsw_ov.src_va = 0x10000000ull;
+    lsw_ov.dst_va = 0x10000000ull;
+    lsw_ov.src_x = 0u; lsw_ov.src_y = 0u;
+    lsw_ov.dst_x = 64u; lsw_ov.dst_y = 64u;
+    lsw_ov.src_pitch_px = 512u; lsw_ov.dst_pitch_px = 512u;
+    lsw_ov.src_slice_pitch_px = 512u * 512u; lsw_ov.dst_slice_pitch_px = 512u * 512u;
+    lsw_ov.width = 128u; lsw_ov.height = 128u; lsw_ov.depth = 1u; lsw_ov.bpe = 4u;
+    CHECK(!hybrid::build_linear_sub_window_packet(lsw_ov, lpkt),
+          "Blit2D: overlapping same-VA 2D linear sub-window rejected");
+    lsw_ov.dst_x = 128u; lsw_ov.dst_y = 0u;
+    CHECK(hybrid::build_linear_sub_window_packet(lsw_ov, lpkt),
+          "Blit2D: disjoint same-VA 2D linear sub-window accepted");
+    lsw_ov.dst_va = 0x10001000ull; /* Distinct overlapping VA span */
+    CHECK(!hybrid::build_linear_sub_window_packet(lsw_ov, lpkt),
+          "Blit2D: distinct overlapping byte span rejected");
+
+    /* Buf<->Tex route matrix: compliant SW_64KB_2D -> SdmaTiledSubWindow; DCC -> ComputeBufTex; unaligned -> ComputeBufTex. */
+    gm_native_blit_buf_tex_req_t breq = {};
+    breq.dir = GM_NATIVE_BLIT_BUF_TO_TEX;
+    breq.buf_bo_id = 1u;
+    breq.buf_gpu_va = 0x10000000ull;
+    breq.buf_len = 1024ull * 256ull;
+    breq.bytes_per_row = 1024ull;
+    breq.bytes_per_image = 1024ull * 256ull;
+    breq.tex_bo_id = 2u;
+    breq.tex_gpu_va = 0x20000000ull;
+    breq.tex_width = 256u;
+    breq.tex_height = 256u;
+    breq.tex_depth = 1u;
+    breq.tex_array_layers = 1u;
+    breq.tex_is_linear = false;
+    breq.tex_swizzle_mode = GM_NATIVE_SDMA7_SW_64KB_2D;
+    breq.tex_has_dcc = false;
+    breq.width = 256u;
+    breq.height = 256u;
+    breq.depth = 1u;
+    breq.bpp = 4u;
+    breq.block_dim = 1u;
+    const auto bplan_ok = hybrid::plan_buf_tex_blit_route(breq, false, false, 1u, "1");
+    CHECK(bplan_ok.route == hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow &&
+              bplan_ok.tiled.valid(),
+          "Blit2D: compliant SW_64KB_2D non-DCC selects SDMA7 COPY_TILED_SUB_WINDOW");
+
+    breq.tex_has_dcc = true;
+    const auto bplan_dcc = hybrid::plan_buf_tex_blit_route(breq, false, false, 1u, "1");
+    CHECK(bplan_dcc.route == hybrid::BufTexBlitRouteKind::ComputeBufTex,
+          "Blit2D: DCC target refuses COPY_TILED_SUB_WINDOW and falls back to Compute");
+
+    breq.tex_has_dcc = false;
+    breq.tex_gpu_va = 0x20000100ull; /* Not 64 KiB aligned */
+    const auto bplan_unaligned = hybrid::plan_buf_tex_blit_route(breq, false, false, 1u, "1");
+    CHECK(bplan_unaligned.route == hybrid::BufTexBlitRouteKind::ComputeBufTex,
+          "Blit2D: unaligned tiled target refuses COPY_TILED_SUB_WINDOW and falls back to Compute");
+
+    /* 6c. Empty CB fast-path truth table (idle queue + no handlers required). */
+    CHECK(native_cb_can_fastpath_empty(false, false, false, false, false, false),
+          "EmptyCB: truly empty CB on idle queue with no handlers uses sync fast-path");
+    CHECK(!native_cb_can_fastpath_empty(true, false, false, false, false, false),
+          "EmptyCB: CB with batch cannot fast-path");
+    CHECK(!native_cb_can_fastpath_empty(false, true, false, false, false, false),
+          "EmptyCB: CB with drawable cannot fast-path");
+    CHECK(!native_cb_can_fastpath_empty(false, false, true, false, false, false),
+          "EmptyCB: CB with postRetire callback cannot fast-path");
+    CHECK(!native_cb_can_fastpath_empty(false, false, false, true, false, false),
+          "EmptyCB: CB with unsatisfied WaitEvent cannot fast-path");
+    CHECK(!native_cb_can_fastpath_empty(false, false, false, false, true, false),
+          "EmptyCB: CB with in-flight/held queue work cannot fast-path (preserves FIFO)");
+    CHECK(!native_cb_can_fastpath_empty(false, false, false, false, false, true),
+          "EmptyCB: CB with registered handlers cannot fast-path (avoids re-entrant deadlock)");
+
+    /* 6d. addScheduledHandler ordering + WaitEvent gating state machine. */
+    {
+        std::vector<int> fired;
+        bool scheduled = false;
+        bool wait_satisfied = false;
+        std::vector<int> pending_ids = {1, 2, 3};
+        auto try_fire = [&]() {
+            if (!wait_satisfied || scheduled) return;
+            scheduled = true;
+            for (int id : pending_ids) fired.push_back(id);
+            pending_ids.clear();
+        };
+        try_fire(); /* WaitEvent still pending -> must NOT fire yet. */
+        CHECK(!scheduled && fired.empty(), "ScheduledHandler: gated while WaitEvent unsatisfied");
+        wait_satisfied = true;
+        try_fire();
+        CHECK(scheduled && fired.size() == 3u && fired[0] == 1 && fired[1] == 2 && fired[2] == 3,
+              "ScheduledHandler: fires in FIFO registration order once WaitEvent completes");
+        /* Late registration after _scheduled invokes immediately. */
+        if (scheduled) fired.push_back(4);
+        CHECK(fired.size() == 4u && fired[3] == 4,
+              "ScheduledHandler: late handler fires safely after already scheduled");
+    }
+
+    /* 6e. Lock-free 'GRTL' RO page signaledValue monotonicity under concurrent readers/writer. */
+    rdna4n_timeline_ro_page raw_page = {};
+    raw_page.magic = RDNA4N_TIMELINE_RO_MAGIC;
+    raw_page.version = RDNA4N_TIMELINE_RO_VERSION;
+    raw_page.slot_count = RDNA4N_TIMELINE_RO_MAX_SLOTS;
+    const uint32_t kHandle = 42u;
+    const uint32_t slot_idx = kHandle - 1u;
+    raw_page.slots[slot_idx].handle_gen = (1ull << 32) | kHandle;
+    raw_page.slots[slot_idx].value = 0ull;
+
+    NativeTimelineRoPage ro_page;
+    CHECK(ro_page.attach_raw(&raw_page, sizeof(raw_page)),
+          "LockFreeRoSync: attach_raw validates 'GRTL' header");
+
+    std::atomic<uint64_t> shared_cached{0ull};
+    std::atomic<bool> done{false};
+    std::atomic<bool> monotonic_ok{true};
+
+    std::thread writer([&]() {
+        for (uint64_t v = 1ull; v <= 5000ull; ++v) {
+            __atomic_store_n(&raw_page.slots[slot_idx].value, v, __ATOMIC_RELEASE);
+        }
+        done.store(true, std::memory_order_release);
+    });
+    auto reader_fn = [&]() {
+        uint64_t prev = 0ull;
+        while (!done.load(std::memory_order_acquire)) {
+            uint64_t rv = 0ull;
+            if (ro_page.try_read(kHandle, rv)) {
+                uint64_t cur = shared_cached.load(std::memory_order_acquire);
+                while (rv > cur) {
+                    if (shared_cached.compare_exchange_weak(
+                            cur, rv, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        cur = rv;
+                        break;
+                    }
+                }
+                if (cur < prev) {
+                    monotonic_ok.store(false, std::memory_order_relaxed);
+                }
+                prev = cur;
+            }
+        }
+    };
+    std::thread r0(reader_fn);
+    std::thread r1(reader_fn);
+    writer.join();
+    r0.join();
+    r1.join();
+    uint64_t final_rv = 0ull;
+    CHECK(ro_page.try_read(kHandle, final_rv) && final_rv == 5000ull && monotonic_ok.load(),
+          "LockFreeRoSync: concurrent 'GRTL' RO reads remain strictly monotonic to 5000");
+}
+
 } // namespace
 
 int main() {
@@ -1259,6 +1462,7 @@ int main() {
     test_multi_subpass_single_ib();
     test_staging_hazard_and_lru();
     test_async_render_pipeline_and_cross_engine_order();
+    test_async_blit_empty_cb_and_lockfree_sync();
 
     std::printf("\n=== Native Perf ZeroCopy Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

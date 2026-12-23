@@ -32,6 +32,11 @@ struct ListenerEntry {
     std::mutex _kernelMutex;
     std::mutex _listenerMutex;
     std::unordered_map<uint64_t, ListenerEntry> _listeners;
+    /* Lock-free fast-path mirrors for MTLSharedEvent.signaledValue 'GRTL' RO reads. */
+    std::atomic<bool> _kernelBoundAtomic;
+    std::atomic<uint32_t> _kernelHandleAtomic;
+    std::atomic<const gm::native::NativeTimelineRoPage *> _roPageAtomic;
+    std::atomic<uint64_t> _cachedSignaledAtomic;
 }
 
 - (instancetype)initWithDevice:(GarnetDevice *)device initialValue:(uint64_t)initialValue {
@@ -41,12 +46,26 @@ struct ListenerEntry {
     }
     _device = device;
     _eventID = gNextEventID.fetch_add(1ull, std::memory_order_relaxed);
+    _kernelBoundAtomic.store(false, std::memory_order_relaxed);
+    _kernelHandleAtomic.store(0u, std::memory_order_relaxed);
+    _roPageAtomic.store(nullptr, std::memory_order_relaxed);
+    _cachedSignaledAtomic.store(initialValue, std::memory_order_relaxed);
     if (initialValue != 0ull) {
         std::vector<uint64_t> ready;
         std::string err;
         (void)_state.signal(initialValue, ready, err);
     }
     return self;
+}
+
+- (void)gmAdvanceCachedSignaled:(uint64_t)value {
+    uint64_t cur = _cachedSignaledAtomic.load(std::memory_order_acquire);
+    while (value > cur) {
+        if (_cachedSignaledAtomic.compare_exchange_weak(
+                cur, value, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            break;
+        }
+    }
 }
 
 - (BOOL)gmBindKernelTimeline:(const gm::native::NativeTimelineBackendOps &)ops
@@ -56,6 +75,7 @@ struct ListenerEntry {
     if (_kernelEvent.is_valid()) {
         if (roPage) {
             _kernelEvent.set_ro_page(roPage);
+            _roPageAtomic.store(roPage, std::memory_order_release);
         }
         return YES;
     }
@@ -74,7 +94,11 @@ struct ListenerEntry {
     }
     if (roPage) {
         _kernelEvent.set_ro_page(roPage);
+        _roPageAtomic.store(roPage, std::memory_order_release);
     }
+    _kernelHandleAtomic.store(_kernelEvent.kernel_handle(), std::memory_order_release);
+    _kernelBoundAtomic.store(true, std::memory_order_release);
+    [self gmAdvanceCachedSignaled:initVal];
     return YES;
 }
 
@@ -117,6 +141,7 @@ struct ListenerEntry {
         [self gmPoisonWithReason:@"kernel timeline poisoned"];
         return;
     }
+    [self gmAdvanceCachedSignaled:observed];
     std::vector<uint64_t> ready;
     (void)_state.observe_external(observed, ready);
     [self gmDispatchListenerIDs:ready value:observed];
@@ -127,8 +152,20 @@ struct ListenerEntry {
 }
 
 - (uint64_t)gmSignaledValue {
-    [self gmSyncFromKernelTimeline];
-    return _state.value();
+    /* Zero-mutex fast-path: acquire-read 'GRTL' RO page directly without touching
+     * _kernelMutex or _state.mutex_, advancing _cachedSignaledAtomic monotonically. */
+    uint64_t cached = _cachedSignaledAtomic.load(std::memory_order_acquire);
+    if (_kernelBoundAtomic.load(std::memory_order_acquire)) {
+        const auto *ro = _roPageAtomic.load(std::memory_order_acquire);
+        const uint32_t handle = _kernelHandleAtomic.load(std::memory_order_acquire);
+        uint64_t roVal = 0ull;
+        if (ro && handle != 0u && ro->try_read(handle, roVal) && roVal > cached) {
+            [self gmAdvanceCachedSignaled:roVal];
+            cached = roVal;
+        }
+        return cached;
+    }
+    return cached;
 }
 
 - (void)gmDispatchListenerIDs:(const std::vector<uint64_t> &)ids value:(uint64_t)value {
@@ -185,6 +222,7 @@ struct ListenerEntry {
         }
         return NO;
     }
+    [self gmAdvanceCachedSignaled:value];
     [self gmDispatchListenerIDs:ready value:value];
     return YES;
 }
@@ -200,9 +238,11 @@ struct ListenerEntry {
         uint64_t observed = 0ull;
         const auto ks = ke->wait(value, timeoutNS, &observed);
         if (ks == gm::native::TimelineWaitStatus::Satisfied) {
+            const uint64_t satVal = (observed >= value) ? observed : value;
+            [self gmAdvanceCachedSignaled:satVal];
             std::vector<uint64_t> ready;
-            (void)_state.observe_external(observed >= value ? observed : value, ready);
-            [self gmDispatchListenerIDs:ready value:observed >= value ? observed : value];
+            (void)_state.observe_external(satVal, ready);
+            [self gmDispatchListenerIDs:ready value:satVal];
             return gm::native::mtl::EventWaitResult::Satisfied;
         }
         if (ks == gm::native::TimelineWaitStatus::DeviceLost) {

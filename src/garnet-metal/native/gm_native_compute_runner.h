@@ -26,7 +26,10 @@ struct radeon_info;
 
 namespace gm::native {
 
-namespace hybrid { struct TiledSdmaPacket; }
+namespace hybrid {
+struct TiledSdmaPacket;
+struct LinearSdmaPacket;
+}
 
 struct NativeSparseVa {
     uint64_t gpu_va = 0;
@@ -591,6 +594,12 @@ public:
 
     NativeSubmitResult run_sdma_tiled_sub_window(const hybrid::TiledSdmaPacket &plan,
                                                  uint64_t timeout_ns = 5000000000ull);
+    NativeSubmitResult run_sdma_tiled_sub_window_async(const hybrid::TiledSdmaPacket &plan,
+                                                       uint64_t timeout_ns,
+                                                       uint64_t &out_seq);
+    NativeSubmitResult run_sdma_linear_sub_window_async(const hybrid::LinearSdmaPacket &plan,
+                                                        uint64_t timeout_ns,
+                                                        uint64_t &out_seq);
 
     /* Execute GFX12 SDMA v7.0 CONSTANT_FILL (gm_native_sdma7_build_const_fill)
      * directly on ACD_RING_SDMA (e.g. initializing HiZ surfaces to 0xFFFF0000u). */
@@ -601,6 +610,9 @@ public:
     };
     NativeSubmitResult run_sdma_const_fills(const std::vector<NativeSdmaFillSpec> &fills,
                                             uint64_t timeout_ns = 5000000000ull);
+    NativeSubmitResult run_sdma_const_fills_async(const std::vector<NativeSdmaFillSpec> &fills,
+                                                  uint64_t timeout_ns,
+                                                  uint64_t &out_seq);
 
     /* Compile NativeMetal-AMD Class A zero-SPIR-V nir_builder buffer_copy meta shader
      * (6 user SGPRs: s[0:1]=src_va, s[2:3]=dst_va, s[4:5]=byte_count, ACCESS_NON_TEMPORAL). */
@@ -633,7 +645,11 @@ private:
                                           const ImageCopy *image, const NativeSubmitOptions &opts);
     NativeSubmitResult submit_sdma_copies(const std::vector<NativeSdmaCopySpec> &copies,
                                           const hybrid::TiledSdmaPacket *tiled,
-                                          uint64_t timeout_ns, uint64_t *async_seq);
+                                          uint64_t timeout_ns, uint64_t *async_seq,
+                                          const hybrid::LinearSdmaPacket *linear = nullptr);
+    NativeSubmitResult submit_sdma_const_fills(const std::vector<NativeSdmaFillSpec> &fills,
+                                               uint64_t timeout_ns,
+                                               uint64_t *async_seq);
     struct Impl;
     Impl *impl_ = nullptr;
 

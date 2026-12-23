@@ -41,6 +41,7 @@ extern "C" {
 #define GM_NATIVE_SDMA7_OP_GCR_REQ                 17u /* 0x11 */
 
 #define GM_NATIVE_SDMA7_SUBOP_COPY_LINEAR          0u
+#define GM_NATIVE_SDMA7_SUBOP_COPY_LINEAR_SUB_WIN  4u
 #define GM_NATIVE_SDMA7_SUBOP_COPY_TILED_SUB_WIN   5u
 #define GM_NATIVE_SDMA7_SUBOP_COPY_T2T_SUB_WIN     6u
 
@@ -50,6 +51,7 @@ extern "C" {
 #define GM_NATIVE_SDMA7_MALL_POLICY_LU             3u
 
 #define GM_NATIVE_SDMA7_COPY_LINEAR_DWORDS         7u
+#define GM_NATIVE_SDMA7_LINEAR_SW_DWORDS           13u
 #define GM_NATIVE_SDMA7_CONST_FILL_DWORDS          5u
 #define GM_NATIVE_SDMA7_GCR_REQ_DWORDS             5u
 #define GM_NATIVE_SDMA7_T2T_DWORDS                 15u
@@ -58,6 +60,7 @@ extern "C" {
 
 #define GM_NATIVE_SDMA7_COPY_LINEAR_MAX_BYTES      0x3FFFFF00ull
 #define GM_NATIVE_SDMA7_CONST_FILL_MAX_BYTES       0x3FFFFFFCull
+#define GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX       65536u
 #define GM_NATIVE_SDMA7_CHUNK_DEFAULT_BYTES        (16ull << 20) /* 16 MiB */
 #define GM_NATIVE_SDMA7_TILED_64K_ALIGN            65536ull
 #define GM_NATIVE_SDMA7_TILED_MAX_EXTENT_PX        16384u
@@ -1072,6 +1075,197 @@ static inline bool gm_native_sdma7_build_const_fill(uint32_t out_pkt[GM_NATIVE_S
     out_pkt[2] = (uint32_t)(dst_va >> 32);
     out_pkt[3] = u32_value;
     out_pkt[4] = (uint32_t)(byte_count - 1ull);
+    return true;
+}
+
+/* Plan an arbitrary byte buffer fill into 0..3B head + 4B-aligned CONST_FILL span + 0..3B tail. */
+typedef struct gm_native_sdma7_const_fill_plan {
+    bool     has_head;
+    uint64_t head_va;
+    uint64_t head_bytes;
+    bool     has_aligned_fill;
+    uint64_t aligned_va;
+    uint64_t aligned_bytes;
+    uint32_t u32_pattern;
+    bool     has_tail;
+    uint64_t tail_va;
+    uint64_t tail_bytes;
+} gm_native_sdma7_const_fill_plan_t;
+
+static inline bool gm_native_sdma7_plan_buffer_fill(uint64_t dst_va,
+                                                    uint64_t byte_count,
+                                                    uint8_t u8_value,
+                                                    gm_native_sdma7_const_fill_plan_t *out) {
+    if (!out)
+        return false;
+    memset(out, 0, sizeof(*out));
+    if (byte_count == 0ull || !gm_native_blit_va_range_valid(dst_va, 0ull, byte_count, NULL))
+        return false;
+
+    out->u32_pattern = 0x01010101u * (uint32_t)u8_value;
+    const uint64_t misalign = dst_va & 3ull;
+    uint64_t cur_va = dst_va;
+    uint64_t rem = byte_count;
+    if (misalign != 0ull) {
+        const uint64_t head = (4ull - misalign < rem) ? (4ull - misalign) : rem;
+        out->has_head = true;
+        out->head_va = cur_va;
+        out->head_bytes = head;
+        cur_va += head;
+        rem -= head;
+    }
+    const uint64_t aligned = rem & ~3ull;
+    if (aligned > 0ull) {
+        out->has_aligned_fill = true;
+        out->aligned_va = cur_va;
+        out->aligned_bytes = aligned;
+        cur_va += aligned;
+        rem -= aligned;
+    }
+    if (rem > 0ull) {
+        out->has_tail = true;
+        out->tail_va = cur_va;
+        out->tail_bytes = rem;
+    }
+    return true;
+}
+
+static inline uint64_t gm_native_sdma7_next_const_fill_chunk(uint64_t rem_bytes) {
+    if (rem_bytes <= 3ull)
+        return 0ull;
+    const uint64_t aligned = rem_bytes & ~3ull;
+    return (aligned > GM_NATIVE_SDMA7_CONST_FILL_MAX_BYTES)
+               ? GM_NATIVE_SDMA7_CONST_FILL_MAX_BYTES
+               : aligned;
+}
+
+/* ---- SDMA v7.0 COPY_LINEAR_SUB_WINDOW descriptor (13 DW, pitch_shift=16 per Mesa) ---- */
+typedef struct gm_native_sdma7_linear_sw_op {
+    uint64_t src_va;
+    uint64_t dst_va;
+    uint32_t src_x;
+    uint32_t src_y;
+    uint32_t src_z;
+    uint32_t src_pitch_px;
+    uint32_t src_slice_pitch_px;
+    uint32_t dst_x;
+    uint32_t dst_y;
+    uint32_t dst_z;
+    uint32_t dst_pitch_px;
+    uint32_t dst_slice_pitch_px;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint8_t  bpe; /* 1, 2, 4, 8, or 16 */
+} gm_native_sdma7_linear_sw_op_t;
+
+static inline bool gm_native_sdma7_build_linear_sub_window(
+    const gm_native_sdma7_linear_sw_op_t *op,
+    uint32_t out_pkt[GM_NATIVE_SDMA7_LINEAR_SW_DWORDS]) {
+    if (!op || !out_pkt)
+        return false;
+    uint32_t el_log2 = 0u;
+    switch (op->bpe) {
+        case 1u:  el_log2 = 0u; break;
+        case 2u:  el_log2 = 1u; break;
+        case 4u:  el_log2 = 2u; break;
+        case 8u:  el_log2 = 3u; break;
+        case 16u: el_log2 = 4u; break;
+        default:  return false;
+    }
+    if (op->src_va == 0ull || op->dst_va == 0ull ||
+        !gm_native_va_is_canonical_48(op->src_va) ||
+        !gm_native_va_is_canonical_48(op->dst_va)) {
+        return false;
+    }
+    if (((op->src_va | op->dst_va) & 3ull) != 0ull)
+        return false;
+    const uint64_t src_pitch_bytes = (uint64_t)op->src_pitch_px * (uint64_t)op->bpe;
+    const uint64_t dst_pitch_bytes = (uint64_t)op->dst_pitch_px * (uint64_t)op->bpe;
+    if (((src_pitch_bytes | dst_pitch_bytes) & 3ull) != 0ull)
+        return false;
+    if (op->width == 0u || op->height == 0u || op->depth == 0u ||
+        op->width > GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX ||
+        op->height > GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX ||
+        op->depth > 8192u) {
+        return false;
+    }
+    if (op->src_pitch_px == 0u || op->src_pitch_px > GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX ||
+        op->dst_pitch_px == 0u || op->dst_pitch_px > GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX) {
+        return false;
+    }
+    if (op->src_x >= op->src_pitch_px || op->width > op->src_pitch_px - op->src_x ||
+        op->dst_x >= op->dst_pitch_px || op->width > op->dst_pitch_px - op->dst_x) {
+        return false;
+    }
+    if (op->src_y > 0xFFFFu || op->dst_y > 0xFFFFu ||
+        op->src_z > 0xFFFFu || op->dst_z > 0xFFFFu) {
+        return false;
+    }
+    const uint64_t min_src_slice = (uint64_t)op->src_pitch_px *
+                                   ((uint64_t)op->src_y + (uint64_t)op->height);
+    const uint64_t min_dst_slice = (uint64_t)op->dst_pitch_px *
+                                   ((uint64_t)op->dst_y + (uint64_t)op->height);
+    if (op->src_slice_pitch_px == 0u || op->src_slice_pitch_px > (1u << 28u) ||
+        (uint64_t)op->src_slice_pitch_px < min_src_slice ||
+        op->dst_slice_pitch_px == 0u || op->dst_slice_pitch_px > (1u << 28u) ||
+        (uint64_t)op->dst_slice_pitch_px < min_dst_slice) {
+        return false;
+    }
+
+    /* Fail closed on overlapping source/destination regions (undefined SDMA HW direction). */
+    const uint64_t src_span_bytes =
+        ((uint64_t)op->src_slice_pitch_px * (uint64_t)(op->src_z + op->depth)) * (uint64_t)op->bpe;
+    const uint64_t dst_span_bytes =
+        ((uint64_t)op->dst_slice_pitch_px * (uint64_t)(op->dst_z + op->depth)) * (uint64_t)op->bpe;
+    if (!gm_native_blit_va_range_valid(op->src_va, 0ull, src_span_bytes, NULL) ||
+        !gm_native_blit_va_range_valid(op->dst_va, 0ull, dst_span_bytes, NULL)) {
+        return false;
+    }
+    if (op->src_va == op->dst_va && op->src_z == op->dst_z && op->depth == 1u &&
+        op->src_pitch_px == op->dst_pitch_px) {
+        const bool disjoint_x = (op->src_x + op->width <= op->dst_x) ||
+                                (op->dst_x + op->width <= op->src_x);
+        const bool disjoint_y = (op->src_y + op->height <= op->dst_y) ||
+                                (op->dst_y + op->height <= op->src_y);
+        if (!disjoint_x && !disjoint_y) {
+            return false;
+        }
+    } else {
+        const uint64_t src_off_bytes =
+            ((uint64_t)op->src_z * (uint64_t)op->src_slice_pitch_px +
+             (uint64_t)op->src_y * (uint64_t)op->src_pitch_px +
+             (uint64_t)op->src_x) * (uint64_t)op->bpe;
+        const uint64_t dst_off_bytes =
+            ((uint64_t)op->dst_z * (uint64_t)op->dst_slice_pitch_px +
+             (uint64_t)op->dst_y * (uint64_t)op->dst_pitch_px +
+             (uint64_t)op->dst_x) * (uint64_t)op->bpe;
+        const uint64_t s_lo = op->src_va + src_off_bytes;
+        const uint64_t s_hi = op->src_va + src_span_bytes;
+        const uint64_t d_lo = op->dst_va + dst_off_bytes;
+        const uint64_t d_hi = op->dst_va + dst_span_bytes;
+        if (s_lo < d_hi && d_lo < s_hi) {
+            return false;
+        }
+    }
+
+    /* Matches Mesa ac_emit_sdma_copy_linear_sub_window for SDMA_7_0 (pitch_shift=16, CPV=0, MALL=NT). */
+    const uint32_t mp = GM_NATIVE_SDMA7_MALL_POLICY_NT;
+    out_pkt[0]  = (GM_NATIVE_SDMA7_OP_COPY & 0xFFu) |
+                  ((GM_NATIVE_SDMA7_SUBOP_COPY_LINEAR_SUB_WIN & 0xFFu) << 8) |
+                  (el_log2 << 29u);
+    out_pkt[1]  = (uint32_t)(op->src_va & 0xFFFFFFFFull);
+    out_pkt[2]  = (uint32_t)(op->src_va >> 32);
+    out_pkt[3]  = (op->src_x & 0xFFFFu) | ((op->src_y & 0xFFFFu) << 16);
+    out_pkt[4]  = (op->src_z & 0xFFFFu) | (((op->src_pitch_px - 1u) & 0xFFFFu) << 16);
+    out_pkt[5]  = op->src_slice_pitch_px - 1u;
+    out_pkt[6]  = (uint32_t)(op->dst_va & 0xFFFFFFFFull);
+    out_pkt[7]  = (uint32_t)(op->dst_va >> 32);
+    out_pkt[8]  = (op->dst_x & 0xFFFFu) | ((op->dst_y & 0xFFFFu) << 16);
+    out_pkt[9]  = (op->dst_z & 0xFFFFu) | (((op->dst_pitch_px - 1u) & 0xFFFFu) << 16);
+    out_pkt[10] = op->dst_slice_pitch_px - 1u;
+    out_pkt[11] = ((op->width - 1u) & 0xFFFFu) | (((op->height - 1u) & 0xFFFFu) << 16);
+    out_pkt[12] = ((op->depth - 1u) & 0x1FFFu) | (mp << 20u) | (mp << 28u);
     return true;
 }
 

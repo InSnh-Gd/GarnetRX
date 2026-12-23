@@ -2414,7 +2414,19 @@ NativeSubmitResult NativeComputeRunner::run_sdma_copies(
 
 NativeSubmitResult NativeComputeRunner::run_sdma_tiled_sub_window(
     const hybrid::TiledSdmaPacket &plan, uint64_t timeout_ns) {
-    return submit_sdma_copies({}, &plan, timeout_ns, nullptr);
+    return submit_sdma_copies({}, &plan, timeout_ns, nullptr, nullptr);
+}
+
+NativeSubmitResult NativeComputeRunner::run_sdma_tiled_sub_window_async(
+    const hybrid::TiledSdmaPacket &plan, uint64_t timeout_ns, uint64_t &out_seq) {
+    out_seq = 0ull;
+    return submit_sdma_copies({}, &plan, timeout_ns, &out_seq, nullptr);
+}
+
+NativeSubmitResult NativeComputeRunner::run_sdma_linear_sub_window_async(
+    const hybrid::LinearSdmaPacket &plan, uint64_t timeout_ns, uint64_t &out_seq) {
+    out_seq = 0ull;
+    return submit_sdma_copies({}, nullptr, timeout_ns, &out_seq, &plan);
 }
 
 NativeSubmitResult NativeComputeRunner::run_sdma_copies_async(
@@ -2422,17 +2434,19 @@ NativeSubmitResult NativeComputeRunner::run_sdma_copies_async(
     uint64_t timeout_ns,
     uint64_t &out_seq) {
     out_seq = 0ull;
-    return submit_sdma_copies(copies, nullptr, timeout_ns, &out_seq);
+    return submit_sdma_copies(copies, nullptr, timeout_ns, &out_seq, nullptr);
 }
 
 NativeSubmitResult NativeComputeRunner::submit_sdma_copies(
     const std::vector<NativeSdmaCopySpec> &copies,
     const hybrid::TiledSdmaPacket *tiled,
-    uint64_t timeout_ns, uint64_t *async_seq) {
+    uint64_t timeout_ns, uint64_t *async_seq,
+    const hybrid::LinearSdmaPacket *linear) {
     NativeSubmitResult res;
 #ifndef HAVE_AMDGPU_DARWIN
     (void)copies;
     (void)tiled;
+    (void)linear;
     (void)async_seq;
     (void)timeout_ns;
     res.error = "SDMA copy requires macOS build with HAVE_AMDGPU_DARWIN";
@@ -2446,7 +2460,11 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_copies(
         res.error = "invalid SDMA0 tiled copy plan";
         return res;
     }
-    if (!tiled && copies.empty()) {
+    if (linear && !linear->valid()) {
+        res.error = "invalid SDMA0 linear sub-window copy plan";
+        return res;
+    }
+    if (!tiled && !linear && copies.empty()) {
         res.error = "empty SDMA copy list";
         return res;
     }
@@ -2481,6 +2499,10 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_copies(
         static_assert(GM_NATIVE_SDMA7_T2T_DWORDS + GM_NATIVE_SDMA7_GCR_REQ_DWORDS + 7u <= cap_dw);
         len_dw = tiled->dwords;
         std::memcpy(ib_buf, tiled->data, len_dw * sizeof(uint32_t));
+    } else if (linear) {
+        static_assert(GM_NATIVE_SDMA7_LINEAR_SW_DWORDS + GM_NATIVE_SDMA7_GCR_REQ_DWORDS + 7u <= cap_dw);
+        len_dw = linear->dwords;
+        std::memcpy(ib_buf, linear->data, len_dw * sizeof(uint32_t));
     }
     for (const auto &c : copies) {
         if (len_dw + GM_NATIVE_SDMA7_COPY_LINEAR_DWORDS + GM_NATIVE_SDMA7_GCR_REQ_DWORDS + 8u > cap_dw) {
@@ -2541,7 +2563,7 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_copies(
     res.seqno = seqno;
     res.ib_ring_slot = ring_slot;
     res.ib_dwords = len_dw;
-    res.dispatches_emitted = tiled ? 1u : static_cast<uint32_t>(copies.size());
+    res.dispatches_emitted = (tiled || linear) ? 1u : static_cast<uint32_t>(copies.size());
     return res;
 #endif
 }
@@ -2549,10 +2571,26 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_copies(
 NativeSubmitResult NativeComputeRunner::run_sdma_const_fills(
     const std::vector<NativeSdmaFillSpec> &fills,
     uint64_t timeout_ns) {
+    return submit_sdma_const_fills(fills, timeout_ns, nullptr);
+}
+
+NativeSubmitResult NativeComputeRunner::run_sdma_const_fills_async(
+    const std::vector<NativeSdmaFillSpec> &fills,
+    uint64_t timeout_ns,
+    uint64_t &out_seq) {
+    out_seq = 0ull;
+    return submit_sdma_const_fills(fills, timeout_ns, &out_seq);
+}
+
+NativeSubmitResult NativeComputeRunner::submit_sdma_const_fills(
+    const std::vector<NativeSdmaFillSpec> &fills,
+    uint64_t timeout_ns,
+    uint64_t *async_seq) {
     NativeSubmitResult res;
 #ifndef HAVE_AMDGPU_DARWIN
     (void)fills;
     (void)timeout_ns;
+    (void)async_seq;
     res.error = "run_sdma_const_fills requires macOS build with HAVE_AMDGPU_DARWIN";
     return res;
 #else
@@ -2636,10 +2674,15 @@ NativeSubmitResult NativeComputeRunner::run_sdma_const_fills(
     }
 
     impl_->ib_ring.commit(ring_slot, seqno);
-    if (!wait_sdma_seqno(seqno, timeout_ns, res.error)) {
-        return res;
+    if (async_seq) {
+        *async_seq = seqno;
     }
-    (void)impl_->ib_ring.reclaim(is_slot_complete);
+    if (!async_seq || native_sync_submit_enabled()) {
+        if (!wait_sdma_seqno(seqno, timeout_ns, res.error)) {
+            return res;
+        }
+        (void)impl_->ib_ring.reclaim(is_slot_complete);
+    }
 
     res.ok = true;
     res.used_umq = false;

@@ -1460,12 +1460,111 @@ static NSError *encode_depth_copy(GarnetNativeCommandBuffer *cmd,
     return nil;
 }
 
-static NSError *submit_tiled_copy(GarnetDeviceCore &core, const hybrid::TiledSdmaPacket &packet) {
-    std::lock_guard<std::mutex> lock(core.runnerMutex);
-    const auto res = core.runner->run_sdma_tiled_sub_window(packet);
-    if (!res.ok)
+static constexpr uint64_t kAsyncBlitTimeoutNs = 10000000000ull;
+
+static NSError *submit_tiled_copy_async(GarnetDeviceCore &core,
+                                        const hybrid::TiledSdmaPacket &packet,
+                                        GarnetNativeTexture *syncDst,
+                                        std::vector<id> retained,
+                                        RenderPassSubmitOut &out) {
+    uint64_t seq = 0ull;
+    NativeSubmitResult res;
+    {
+        std::lock_guard<std::mutex> lock(core.runnerMutex);
+        res = core.runner->run_sdma_tiled_sub_window_async(packet, kAsyncBlitTimeoutNs, seq);
+    }
+    out.retained_objects = std::move(retained);
+    if (seq != 0ull) {
+        out.ticket = {gm::native::PendingGpuEngine::Sdma, seq, 0ull};
+        if (syncDst && [syncDst gmHasIoSurface]) {
+            out.post_retire_block = [^(BOOL confirmed) {
+                if (confirmed) {
+                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                    [syncDst gmSyncToIoSurfaceWithError:nil];
+                }
+            } copy];
+        }
+    }
+    if (!res.ok) {
         return make_native_objc_error(4, [NSString stringWithFormat:@"SDMA tiled copy failed: %s",
                                                                     res.error.c_str()]);
+    }
+    if (seq == 0ull) {
+        return make_native_objc_error(4, @"SDMA tiled copy missing GPU retirement ticket");
+    }
+    if (syncDst) [syncDst gmInvalidateHiZ];
+    return nil;
+}
+
+template <typename BuildFallbackFn>
+static NSError *submit_linear_2d_or_rows_async(
+    GarnetDeviceCore &core,
+    const gm_native_sdma7_linear_sw_op_t *subWinOp,
+    BuildFallbackFn &&buildFallbackOps,
+    GarnetNativeTexture *syncDst,
+    std::vector<id> retained,
+    const char *label,
+    RenderPassSubmitOut &out) {
+    out.retained_objects = std::move(retained);
+    uint64_t lastSeq = 0ull;
+    hybrid::LinearSdmaPacket pkt{};
+    if (subWinOp && hybrid::build_linear_sub_window_packet(*subWinOp, pkt)) {
+        NativeSubmitResult res;
+        {
+            std::lock_guard<std::mutex> lock(core.runnerMutex);
+            res = core.runner->run_sdma_linear_sub_window_async(pkt, kAsyncBlitTimeoutNs, lastSeq);
+        }
+        if (lastSeq != 0ull) {
+            out.ticket = {gm::native::PendingGpuEngine::Sdma, lastSeq, 0ull};
+        }
+        if (!res.ok) {
+            return make_native_objc_error(
+                4, [NSString stringWithFormat:@"SDMA 2D %s copy failed: %s", label, res.error.c_str()]);
+        }
+        if (lastSeq == 0ull) {
+            return make_native_objc_error(
+                4, [NSString stringWithFormat:@"SDMA 2D %s copy missing GPU retirement ticket", label]);
+        }
+    } else {
+        std::vector<NativeComputeRunner::NativeSdmaCopySpec> fallbackOps = buildFallbackOps();
+        std::vector<NativeComputeRunner::NativeSdmaCopySpec> chunk;
+        chunk.reserve(std::min<size_t>(fallbackOps.size(), kMaxSdmaCopiesPerBatch));
+        for (size_t i = 0; i < fallbackOps.size(); ++i) {
+            chunk.push_back(fallbackOps[i]);
+            if (chunk.size() >= kMaxSdmaCopiesPerBatch || i + 1u == fallbackOps.size()) {
+                uint64_t seq = 0ull;
+                NativeSubmitResult res;
+                {
+                    std::lock_guard<std::mutex> lock(core.runnerMutex);
+                    res = core.runner->run_sdma_copies_async(chunk, kAsyncBlitTimeoutNs, seq);
+                }
+                chunk.clear();
+                if (seq != 0ull) lastSeq = seq;
+                if (lastSeq != 0ull) {
+                    out.ticket = {gm::native::PendingGpuEngine::Sdma, lastSeq, 0ull};
+                }
+                if (!res.ok) {
+                    return make_native_objc_error(
+                        4, [NSString stringWithFormat:@"SDMA %s copy failed: %s", label, res.error.c_str()]);
+                }
+                if (seq == 0ull) {
+                    return make_native_objc_error(
+                        4, [NSString stringWithFormat:@"SDMA %s copy missing GPU retirement ticket", label]);
+                }
+            }
+        }
+    }
+    if (syncDst) {
+        [syncDst gmInvalidateHiZ];
+        if (lastSeq != 0ull && [syncDst gmHasIoSurface]) {
+            out.post_retire_block = [^(BOOL confirmed) {
+                if (confirmed) {
+                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                    [syncDst gmSyncToIoSurfaceWithError:nil];
+                }
+            } copy];
+        }
+    }
     return nil;
 }
 
@@ -1516,23 +1615,15 @@ void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
             [cmdBuf gmRecordEncodeError:failure];
         return;
     }
-    [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-        if (plan.route == gm::native::hybrid::BufTexBlitRouteKind::Invalid) {
-            return make_native_objc_error(
-                5, [NSString stringWithFormat:@"copyFromBuffer:toTexture: invalid plan (status=%d): %s",
-                                              static_cast<int>(plan.status), plan.detail]);
-        }
-        if (plan.route == hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow)
-            return submit_tiled_copy(*core, plan.tiled);
-        if (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex &&
-            tiled_2d_level(dst, destinationLevel, destinationSlice))
-            return submit_image_copy(*core, nil, {}, 0u, dst, destinationOrigin, destinationLevel,
-                                     sourceSize, plan.buf_tex_plan.buf_start_va,
-                                     plan.buf_tex_plan.row_stride_bytes);
-        if (plan.route != hybrid::BufTexBlitRouteKind::SdmaLinearCopy) {
-            const char *reject = (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex)
-                ? tiled_2d_level_reject_reason(dst, destinationLevel, destinationSlice)
-                : nullptr;
+    /* Compute-based tiled blits run on External so prior SDMA tickets drain before Compute reads/writes. */
+    if (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex) {
+        [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+            if (tiled_2d_level(dst, destinationLevel, destinationSlice)) {
+                return submit_image_copy(*core, nil, {}, 0u, dst, destinationOrigin, destinationLevel,
+                                         sourceSize, plan.buf_tex_plan.buf_start_va,
+                                         plan.buf_tex_plan.row_stride_bytes);
+            }
+            const char *reject = tiled_2d_level_reject_reason(dst, destinationLevel, destinationSlice);
             return make_native_objc_error(
                 1, [NSString stringWithFormat:
                     @"UNSUPPORTED: copyFromBuffer:toTexture: planned route=%s (forbids_cp_dma=%d, sdma_pkt_dw=%u, wg=%ux%ux%u): %s%s%s",
@@ -1545,6 +1636,28 @@ void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
                     plan.detail,
                     reject ? "; rejected: " : "",
                     reject ? reject : ""]);
+        }];
+        return;
+    }
+    [cmdBuf gmAppendAsyncWorkBatch:^NSError * _Nullable (RenderPassSubmitOut &out) {
+        if (plan.route == gm::native::hybrid::BufTexBlitRouteKind::Invalid) {
+            return make_native_objc_error(
+                5, [NSString stringWithFormat:@"copyFromBuffer:toTexture: invalid plan (status=%d): %s",
+                                              static_cast<int>(plan.status), plan.detail]);
+        }
+        if (plan.route == hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow)
+            return submit_tiled_copy_async(*core, plan.tiled, dst, {src, dst}, out);
+        if (plan.route != hybrid::BufTexBlitRouteKind::SdmaLinearCopy) {
+            return make_native_objc_error(
+                1, [NSString stringWithFormat:
+                    @"UNSUPPORTED: copyFromBuffer:toTexture: planned route=%s (forbids_cp_dma=%d, sdma_pkt_dw=%u, wg=%ux%ux%u): %s",
+                    gm::native::hybrid::buf_tex_blit_route_name(plan.route),
+                    plan.forbids_cp_dma ? 1 : 0,
+                    plan.tiled.dwords,
+                    plan.buf_tex_plan.dispatch_groups[0],
+                    plan.buf_tex_plan.dispatch_groups[1],
+                    plan.buf_tex_plan.dispatch_groups[2],
+                    plan.detail]);
         }
         const auto &tl = [dst gmLinearLayout];
         if (destinationLevel >= tl.mips.size()) {
@@ -1555,29 +1668,54 @@ void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
         const uint64_t yBlk = destinationOrigin.y / td.blk_h;
         const uint64_t sliceBase = destinationSlice * tl.slice_stride_bytes + ml.byte_offset;
 
-        std::vector<NativeComputeRunner::NativeSdmaCopySpec> ops;
-        for (uint64_t z = 0; z < sourceSize.depth; ++z) {
-            const uint64_t dstZ = sliceBase + (destinationOrigin.z + z) * ml.slice_bytes;
-            const uint64_t srcZ = v.buf_start_offset + z * v.buf_img_stride;
-            for (uint64_t r = 0; r < v.row_count; ++r) {
-                const uint64_t dstOff = dstZ + (yBlk + r) * ml.pitch_bytes + xBlk * td.bpe;
-                const uint64_t srcOff = srcZ + r * v.buf_row_stride;
-                ops.push_back({[src gmBaseGpuVA] + srcOff, [dst gmBaseGpuVA] + dstOff, v.row_bytes});
+        const uint64_t srcPitchPx64 = td.bpe ? (v.buf_row_stride / td.bpe) : 0ull;
+        const uint64_t dstPitchPx64 = td.bpe ? (ml.pitch_bytes / td.bpe) : 0ull;
+        const uint64_t widthPx64 = td.bpe ? (v.row_bytes / td.bpe) : 0ull;
+        const uint64_t srcSlicePx64 = srcPitchPx64 * v.row_count;
+        const uint64_t dstSlicePx64 = dstPitchPx64 * (yBlk + v.row_count);
+        const bool trySubWin =
+            (sourceSize.depth == 1u && td.bpe > 0u &&
+             (v.buf_row_stride % td.bpe) == 0ull &&
+             (ml.pitch_bytes % td.bpe) == 0ull &&
+             (v.row_bytes % td.bpe) == 0ull &&
+             srcPitchPx64 <= GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX &&
+             dstPitchPx64 <= GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX &&
+             widthPx64 <= GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX &&
+             v.row_count <= GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX &&
+             srcSlicePx64 <= (1ull << 28u) &&
+             dstSlicePx64 <= (1ull << 28u));
+        gm_native_sdma7_linear_sw_op_t lsw = {};
+        if (trySubWin) {
+            lsw.src_va = [src gmBaseGpuVA] + v.buf_start_offset;
+            lsw.dst_va = [dst gmBaseGpuVA] + sliceBase + destinationOrigin.z * ml.slice_bytes;
+            lsw.src_pitch_px = static_cast<uint32_t>(srcPitchPx64);
+            lsw.src_slice_pitch_px = static_cast<uint32_t>(srcSlicePx64);
+            lsw.dst_x = static_cast<uint32_t>(xBlk);
+            lsw.dst_y = static_cast<uint32_t>(yBlk);
+            lsw.dst_pitch_px = static_cast<uint32_t>(dstPitchPx64);
+            lsw.dst_slice_pitch_px = static_cast<uint32_t>(dstSlicePx64);
+            lsw.width = static_cast<uint32_t>(widthPx64);
+            lsw.height = static_cast<uint32_t>(v.row_count);
+            lsw.depth = 1u;
+            lsw.bpe = static_cast<uint8_t>(td.bpe);
+        }
+
+        auto buildRows = [&]() {
+            std::vector<NativeComputeRunner::NativeSdmaCopySpec> ops;
+            ops.reserve(static_cast<size_t>(sourceSize.depth * v.row_count));
+            for (uint64_t z = 0; z < sourceSize.depth; ++z) {
+                const uint64_t dstZ = sliceBase + (destinationOrigin.z + z) * ml.slice_bytes;
+                const uint64_t srcZ = v.buf_start_offset + z * v.buf_img_stride;
+                for (uint64_t r = 0; r < v.row_count; ++r) {
+                    const uint64_t dstOff = dstZ + (yBlk + r) * ml.pitch_bytes + xBlk * td.bpe;
+                    const uint64_t srcOff = srcZ + r * v.buf_row_stride;
+                    ops.push_back({[src gmBaseGpuVA] + srcOff, [dst gmBaseGpuVA] + dstOff, v.row_bytes});
+                }
             }
-        }
-        {
-            std::lock_guard<std::mutex> runLock(core->runnerMutex);
-            const auto res = core->runner->run_sdma_copies(ops);
-            if (!res.ok) {
-                return make_native_objc_error(
-                    4, [NSString stringWithFormat:@"SDMA buf->tex copy failed: %s", res.error.c_str()]);
-            }
-        }
-        [dst gmInvalidateHiZ];
-        if ([dst gmHasIoSurface]) {
-            [dst gmSyncToIoSurfaceWithError:nil];
-        }
-        return nil;
+            return ops;
+        };
+        return submit_linear_2d_or_rows_async(
+            *core, trySubWin ? &lsw : nullptr, buildRows, dst, {src, dst}, "buf->tex", out);
     }];
 }
 
@@ -1625,23 +1763,15 @@ void record_blit_tex_to_buf(GarnetNativeCommandBuffer *cmdBuf,
             [cmdBuf gmRecordEncodeError:failure];
         return;
     }
-    [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-        if (plan.route == gm::native::hybrid::BufTexBlitRouteKind::Invalid) {
-            return make_native_objc_error(
-                5, [NSString stringWithFormat:@"copyFromTexture:toBuffer: invalid plan (status=%d): %s",
-                                              static_cast<int>(plan.status), plan.detail]);
-        }
-        if (plan.route == hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow)
-            return submit_tiled_copy(*core, plan.tiled);
-        if (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex &&
-            tiled_2d_level(src, sourceLevel, sourceSlice))
-            return submit_image_copy(*core, src, sourceOrigin, sourceLevel, nil, {}, 0u,
-                                     sourceSize, plan.buf_tex_plan.buf_start_va,
-                                     plan.buf_tex_plan.row_stride_bytes);
-        if (plan.route != hybrid::BufTexBlitRouteKind::SdmaLinearCopy) {
-            const char *reject = (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex)
-                ? tiled_2d_level_reject_reason(src, sourceLevel, sourceSlice)
-                : nullptr;
+    /* Compute-based tiled blits run on External so prior SDMA tickets drain before Compute reads/writes. */
+    if (plan.route == hybrid::BufTexBlitRouteKind::ComputeBufTex) {
+        [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+            if (tiled_2d_level(src, sourceLevel, sourceSlice)) {
+                return submit_image_copy(*core, src, sourceOrigin, sourceLevel, nil, {}, 0u,
+                                         sourceSize, plan.buf_tex_plan.buf_start_va,
+                                         plan.buf_tex_plan.row_stride_bytes);
+            }
+            const char *reject = tiled_2d_level_reject_reason(src, sourceLevel, sourceSlice);
             return make_native_objc_error(
                 1, [NSString stringWithFormat:
                     @"UNSUPPORTED: copyFromTexture:toBuffer: planned route=%s (forbids_cp_dma=%d, sdma_pkt_dw=%u, wg=%ux%ux%u): %s%s%s",
@@ -1654,6 +1784,28 @@ void record_blit_tex_to_buf(GarnetNativeCommandBuffer *cmdBuf,
                     plan.detail,
                     reject ? "; rejected: " : "",
                     reject ? reject : ""]);
+        }];
+        return;
+    }
+    [cmdBuf gmAppendAsyncWorkBatch:^NSError * _Nullable (RenderPassSubmitOut &out) {
+        if (plan.route == gm::native::hybrid::BufTexBlitRouteKind::Invalid) {
+            return make_native_objc_error(
+                5, [NSString stringWithFormat:@"copyFromTexture:toBuffer: invalid plan (status=%d): %s",
+                                              static_cast<int>(plan.status), plan.detail]);
+        }
+        if (plan.route == hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow)
+            return submit_tiled_copy_async(*core, plan.tiled, nil, {src, dst}, out);
+        if (plan.route != hybrid::BufTexBlitRouteKind::SdmaLinearCopy) {
+            return make_native_objc_error(
+                1, [NSString stringWithFormat:
+                    @"UNSUPPORTED: copyFromTexture:toBuffer: planned route=%s (forbids_cp_dma=%d, sdma_pkt_dw=%u, wg=%ux%ux%u): %s",
+                    gm::native::hybrid::buf_tex_blit_route_name(plan.route),
+                    plan.forbids_cp_dma ? 1 : 0,
+                    plan.tiled.dwords,
+                    plan.buf_tex_plan.dispatch_groups[0],
+                    plan.buf_tex_plan.dispatch_groups[1],
+                    plan.buf_tex_plan.dispatch_groups[2],
+                    plan.detail]);
         }
         const auto &tl = [src gmLinearLayout];
         if (sourceLevel >= tl.mips.size()) {
@@ -1664,23 +1816,54 @@ void record_blit_tex_to_buf(GarnetNativeCommandBuffer *cmdBuf,
         const uint64_t yBlk = sourceOrigin.y / td.blk_h;
         const uint64_t sliceBase = sourceSlice * tl.slice_stride_bytes + ml.byte_offset;
 
-        std::vector<NativeComputeRunner::NativeSdmaCopySpec> ops;
-        for (uint64_t z = 0; z < sourceSize.depth; ++z) {
-            const uint64_t srcZ = sliceBase + (sourceOrigin.z + z) * ml.slice_bytes;
-            const uint64_t dstZ = v.buf_start_offset + z * v.buf_img_stride;
-            for (uint64_t r = 0; r < v.row_count; ++r) {
-                const uint64_t srcOff = srcZ + (yBlk + r) * ml.pitch_bytes + xBlk * td.bpe;
-                const uint64_t dstOff = dstZ + r * v.buf_row_stride;
-                ops.push_back({[src gmBaseGpuVA] + srcOff, [dst gmBaseGpuVA] + dstOff, v.row_bytes});
+        const uint64_t srcPitchPx64 = td.bpe ? (ml.pitch_bytes / td.bpe) : 0ull;
+        const uint64_t dstPitchPx64 = td.bpe ? (v.buf_row_stride / td.bpe) : 0ull;
+        const uint64_t widthPx64 = td.bpe ? (v.row_bytes / td.bpe) : 0ull;
+        const uint64_t srcSlicePx64 = srcPitchPx64 * (yBlk + v.row_count);
+        const uint64_t dstSlicePx64 = dstPitchPx64 * v.row_count;
+        const bool trySubWin =
+            (sourceSize.depth == 1u && td.bpe > 0u &&
+             (ml.pitch_bytes % td.bpe) == 0ull &&
+             (v.buf_row_stride % td.bpe) == 0ull &&
+             (v.row_bytes % td.bpe) == 0ull &&
+             srcPitchPx64 <= GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX &&
+             dstPitchPx64 <= GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX &&
+             widthPx64 <= GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX &&
+             v.row_count <= GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX &&
+             srcSlicePx64 <= (1ull << 28u) &&
+             dstSlicePx64 <= (1ull << 28u));
+        gm_native_sdma7_linear_sw_op_t lsw = {};
+        if (trySubWin) {
+            lsw.src_va = [src gmBaseGpuVA] + sliceBase + sourceOrigin.z * ml.slice_bytes;
+            lsw.dst_va = [dst gmBaseGpuVA] + v.buf_start_offset;
+            lsw.src_x = static_cast<uint32_t>(xBlk);
+            lsw.src_y = static_cast<uint32_t>(yBlk);
+            lsw.src_pitch_px = static_cast<uint32_t>(srcPitchPx64);
+            lsw.src_slice_pitch_px = static_cast<uint32_t>(srcSlicePx64);
+            lsw.dst_pitch_px = static_cast<uint32_t>(dstPitchPx64);
+            lsw.dst_slice_pitch_px = static_cast<uint32_t>(dstSlicePx64);
+            lsw.width = static_cast<uint32_t>(widthPx64);
+            lsw.height = static_cast<uint32_t>(v.row_count);
+            lsw.depth = 1u;
+            lsw.bpe = static_cast<uint8_t>(td.bpe);
+        }
+
+        auto buildRows = [&]() {
+            std::vector<NativeComputeRunner::NativeSdmaCopySpec> ops;
+            ops.reserve(static_cast<size_t>(sourceSize.depth * v.row_count));
+            for (uint64_t z = 0; z < sourceSize.depth; ++z) {
+                const uint64_t srcZ = sliceBase + (sourceOrigin.z + z) * ml.slice_bytes;
+                const uint64_t dstZ = v.buf_start_offset + z * v.buf_img_stride;
+                for (uint64_t r = 0; r < v.row_count; ++r) {
+                    const uint64_t srcOff = srcZ + (yBlk + r) * ml.pitch_bytes + xBlk * td.bpe;
+                    const uint64_t dstOff = dstZ + r * v.buf_row_stride;
+                    ops.push_back({[src gmBaseGpuVA] + srcOff, [dst gmBaseGpuVA] + dstOff, v.row_bytes});
+                }
             }
-        }
-        std::lock_guard<std::mutex> runLock(core->runnerMutex);
-        const auto res = core->runner->run_sdma_copies(ops);
-        if (!res.ok) {
-            return make_native_objc_error(
-                4, [NSString stringWithFormat:@"SDMA tex->buf copy failed: %s", res.error.c_str()]);
-        }
-        return nil;
+            return ops;
+        };
+        return submit_linear_2d_or_rows_async(
+            *core, trySubWin ? &lsw : nullptr, buildRows, nil, {src, dst}, "tex->buf", out);
     }];
 }
 
@@ -1736,34 +1919,21 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
             [cmdBuf gmRecordEncodeError:failure];
         return;
     }
-    [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-        if (plan.route == gm::native::hybrid::BlitRouteKind::Invalid) {
-            return make_native_objc_error(
-                5, [NSString stringWithFormat:@"copyFromTexture:toTexture: invalid plan (status=%d)",
-                                              static_cast<int>(plan.status)]);
-        }
-        if (plan.route == hybrid::BlitRouteKind::SdmaTiledToTiled)
-            return submit_tiled_copy(*core, plan.tiled);
-        if ((plan.route == hybrid::BlitRouteKind::RawViewTiled2DCopy ||
-             plan.route == hybrid::BlitRouteKind::ComputeTexCopy) &&
-            tiled_2d_level(src, sourceLevel, sourceSlice) &&
-            tiled_2d_level(dst, destinationLevel, destinationSlice) &&
-            req.src.gpu_va != req.dst.gpu_va && req.src.bpp == req.dst.bpp)
-            return submit_image_copy(*core, src, sourceOrigin, sourceLevel,
-                                     dst, destinationOrigin, destinationLevel,
-                                     sourceSize, 0, 0);
-        if (plan.route != gm::native::hybrid::BlitRouteKind::SdmaLinearCopy &&
-            plan.route != gm::native::hybrid::BlitRouteKind::CpDmaLinearCopy) {
-            const bool is_compute_route =
-                (plan.route == hybrid::BlitRouteKind::RawViewTiled2DCopy ||
-                 plan.route == hybrid::BlitRouteKind::ComputeTexCopy);
-            const char *reject = nullptr;
-            if (is_compute_route) {
-                reject = tiled_2d_level_reject_reason(src, sourceLevel, sourceSlice);
-                if (!reject) reject = tiled_2d_level_reject_reason(dst, destinationLevel, destinationSlice);
-                if (!reject && req.src.gpu_va == req.dst.gpu_va) reject = "overlapping source and destination";
-                if (!reject && req.src.bpp != req.dst.bpp) reject = "mismatched element byte size";
+    /* Compute-based tiled blits run on External so prior SDMA tickets drain before Compute reads/writes. */
+    if (plan.route == hybrid::BlitRouteKind::RawViewTiled2DCopy ||
+        plan.route == hybrid::BlitRouteKind::ComputeTexCopy) {
+        [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+            if (tiled_2d_level(src, sourceLevel, sourceSlice) &&
+                tiled_2d_level(dst, destinationLevel, destinationSlice) &&
+                req.src.gpu_va != req.dst.gpu_va && req.src.bpp == req.dst.bpp) {
+                return submit_image_copy(*core, src, sourceOrigin, sourceLevel,
+                                         dst, destinationOrigin, destinationLevel,
+                                         sourceSize, 0, 0);
             }
+            const char *reject = tiled_2d_level_reject_reason(src, sourceLevel, sourceSlice);
+            if (!reject) reject = tiled_2d_level_reject_reason(dst, destinationLevel, destinationSlice);
+            if (!reject && req.src.gpu_va == req.dst.gpu_va) reject = "overlapping source and destination";
+            if (!reject && req.src.bpp != req.dst.bpp) reject = "mismatched element byte size";
             return make_native_objc_error(
                 1, [NSString stringWithFormat:
                     @"UNSUPPORTED: copyFromTexture:toTexture: planned route=%s (reason=%u, raw_view_fmt=%u, forbids_cp_dma=%d, wg=%ux%ux%u)%s%s",
@@ -1776,6 +1946,29 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
                     plan.dispatch_groups[2],
                     reject ? "; rejected: " : "",
                     reject ? reject : ""]);
+        }];
+        return;
+    }
+    [cmdBuf gmAppendAsyncWorkBatch:^NSError * _Nullable (RenderPassSubmitOut &out) {
+        if (plan.route == gm::native::hybrid::BlitRouteKind::Invalid) {
+            return make_native_objc_error(
+                5, [NSString stringWithFormat:@"copyFromTexture:toTexture: invalid plan (status=%d)",
+                                              static_cast<int>(plan.status)]);
+        }
+        if (plan.route == hybrid::BlitRouteKind::SdmaTiledToTiled)
+            return submit_tiled_copy_async(*core, plan.tiled, dst, {src, dst}, out);
+        if (plan.route != gm::native::hybrid::BlitRouteKind::SdmaLinearCopy &&
+            plan.route != gm::native::hybrid::BlitRouteKind::CpDmaLinearCopy) {
+            return make_native_objc_error(
+                1, [NSString stringWithFormat:
+                    @"UNSUPPORTED: copyFromTexture:toTexture: planned route=%s (reason=%u, raw_view_fmt=%u, forbids_cp_dma=%d, wg=%ux%ux%u)",
+                    gm::native::hybrid::blit_route_name(plan.route),
+                    static_cast<unsigned>(plan.reason),
+                    plan.raw_view_mtl_format,
+                    plan.forbids_cp_dma ? 1 : 0,
+                    plan.dispatch_groups[0],
+                    plan.dispatch_groups[1],
+                    plan.dispatch_groups[2]]);
         }
         const auto &sd = [src gmValidatedDesc];
         const auto &sl = [src gmLinearLayout];
@@ -1791,31 +1984,62 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
         const uint64_t sBase = sourceSlice * sl.slice_stride_bytes + sml.byte_offset;
         const uint64_t dBase = destinationSlice * dl.slice_stride_bytes + dml.byte_offset;
 
-        std::vector<NativeComputeRunner::NativeSdmaCopySpec> ops;
-        for (uint64_t z = 0; z < sourceSize.depth; ++z) {
-            const uint64_t sZ = sBase + (sourceOrigin.z + z) * sml.slice_bytes;
-            const uint64_t dZ = dBase + (destinationOrigin.z + z) * dml.slice_bytes;
-            for (uint64_t r = 0; r < rowCount; ++r) {
-                const uint64_t sOff =
-                    sZ + ((sourceOrigin.y / sd.blk_h) + r) * sml.pitch_bytes + (sourceOrigin.x / sd.blk_w) * sd.bpe;
-                const uint64_t dOff =
-                    dZ + ((destinationOrigin.y / dd.blk_h) + r) * dml.pitch_bytes + (destinationOrigin.x / dd.blk_w) * dd.bpe;
-                ops.push_back({[src gmBaseGpuVA] + sOff, [dst gmBaseGpuVA] + dOff, rowBytes});
+        const uint64_t srcX64 = sourceOrigin.x / sd.blk_w;
+        const uint64_t srcY64 = sourceOrigin.y / sd.blk_h;
+        const uint64_t dstX64 = destinationOrigin.x / dd.blk_w;
+        const uint64_t dstY64 = destinationOrigin.y / dd.blk_h;
+        const uint64_t srcPitchPx64 = sd.bpe ? (sml.pitch_bytes / sd.bpe) : 0ull;
+        const uint64_t dstPitchPx64 = dd.bpe ? (dml.pitch_bytes / dd.bpe) : 0ull;
+        const uint64_t widthPx64 = sd.bpe ? (rowBytes / sd.bpe) : 0ull;
+        const uint64_t srcSlicePx64 = srcPitchPx64 * (srcY64 + rowCount);
+        const uint64_t dstSlicePx64 = dstPitchPx64 * (dstY64 + rowCount);
+        const bool trySubWin =
+            (sourceSize.depth == 1u && sd.bpe > 0u && sd.bpe == dd.bpe &&
+             (sml.pitch_bytes % sd.bpe) == 0ull &&
+             (dml.pitch_bytes % dd.bpe) == 0ull &&
+             (rowBytes % sd.bpe) == 0ull &&
+             srcPitchPx64 <= GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX &&
+             dstPitchPx64 <= GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX &&
+             widthPx64 <= GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX &&
+             rowCount <= GM_NATIVE_SDMA7_LINEAR_MAX_EXTENT_PX &&
+             srcSlicePx64 <= (1ull << 28u) &&
+             dstSlicePx64 <= (1ull << 28u));
+        gm_native_sdma7_linear_sw_op_t lsw = {};
+        if (trySubWin) {
+            lsw.src_va = [src gmBaseGpuVA] + sBase + sourceOrigin.z * sml.slice_bytes;
+            lsw.dst_va = [dst gmBaseGpuVA] + dBase + destinationOrigin.z * dml.slice_bytes;
+            lsw.src_x = static_cast<uint32_t>(srcX64);
+            lsw.src_y = static_cast<uint32_t>(srcY64);
+            lsw.src_pitch_px = static_cast<uint32_t>(srcPitchPx64);
+            lsw.src_slice_pitch_px = static_cast<uint32_t>(srcSlicePx64);
+            lsw.dst_x = static_cast<uint32_t>(dstX64);
+            lsw.dst_y = static_cast<uint32_t>(dstY64);
+            lsw.dst_pitch_px = static_cast<uint32_t>(dstPitchPx64);
+            lsw.dst_slice_pitch_px = static_cast<uint32_t>(dstSlicePx64);
+            lsw.width = static_cast<uint32_t>(widthPx64);
+            lsw.height = static_cast<uint32_t>(rowCount);
+            lsw.depth = 1u;
+            lsw.bpe = static_cast<uint8_t>(sd.bpe);
+        }
+
+        auto buildRows = [&]() {
+            std::vector<NativeComputeRunner::NativeSdmaCopySpec> ops;
+            ops.reserve(static_cast<size_t>(sourceSize.depth * rowCount));
+            for (uint64_t z = 0; z < sourceSize.depth; ++z) {
+                const uint64_t sZ = sBase + (sourceOrigin.z + z) * sml.slice_bytes;
+                const uint64_t dZ = dBase + (destinationOrigin.z + z) * dml.slice_bytes;
+                for (uint64_t r = 0; r < rowCount; ++r) {
+                    const uint64_t sOff =
+                        sZ + ((sourceOrigin.y / sd.blk_h) + r) * sml.pitch_bytes + (sourceOrigin.x / sd.blk_w) * sd.bpe;
+                    const uint64_t dOff =
+                        dZ + ((destinationOrigin.y / dd.blk_h) + r) * dml.pitch_bytes + (destinationOrigin.x / dd.blk_w) * dd.bpe;
+                    ops.push_back({[src gmBaseGpuVA] + sOff, [dst gmBaseGpuVA] + dOff, rowBytes});
+                }
             }
-        }
-        {
-            std::lock_guard<std::mutex> runLock(core->runnerMutex);
-            const auto res = core->runner->run_sdma_copies(ops);
-            if (!res.ok) {
-                return make_native_objc_error(
-                    4, [NSString stringWithFormat:@"SDMA tex->tex copy failed: %s", res.error.c_str()]);
-            }
-        }
-        [dst gmInvalidateHiZ];
-        if ([dst gmHasIoSurface]) {
-            [dst gmSyncToIoSurfaceWithError:nil];
-        }
-        return nil;
+            return ops;
+        };
+        return submit_linear_2d_or_rows_async(
+            *core, trySubWin ? &lsw : nullptr, buildRows, dst, {src, dst}, "tex->tex", out);
     }];
 }
 

@@ -338,6 +338,7 @@ __attribute__((visibility("hidden")))
 - (nullable id)commandBuffer;
 - (nullable id)commandBufferWithUnretainedReferences;
 - (dispatch_queue_t)gmExecQueue;
+- (dispatch_queue_t)gmRetireQueue;
 - (uint64_t)gmLastComputeSeq;
 - (void)gmSetLastComputeSeq:(uint64_t)seq;
 - (void)gmSetLastComputeSeq:(uint64_t)seq tlVal:(uint64_t)tlVal;
@@ -387,6 +388,7 @@ __attribute__((visibility("hidden")))
 - (void)commit;
 - (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
+- (void)addScheduledHandler:(void (^)(id commandBuffer))block;
 - (void)addCompletedHandler:(void (^)(id commandBuffer))block;
 
 /* Internal hooks for modular render/texture/drawable encoders (hidden). */
@@ -398,6 +400,7 @@ __attribute__((visibility("hidden")))
 - (void)gmAppendRenderPassBatch:(NSError * _Nullable (^)(const gm::native::mtl::RenderPassSubmitCtx &,
                                                            gm::native::mtl::RenderPassSubmitOut &))block
                    hasTaskDraws:(BOOL)hasTaskDraws;
+- (void)gmAppendAsyncWorkBatch:(NSError * _Nullable (^)(gm::native::mtl::RenderPassSubmitOut &))block;
 - (void)gmAppendSignalFence:(id)fence generation:(uint64_t)gen;
 - (void)gmAppendWaitFence:(id)fence generation:(uint64_t)gen;
 - (void)gmAppendSampleTimestamp:(id)sampleBuffer

@@ -260,6 +260,18 @@ struct TexCopyRouteRequest {
     SdmaEngineRouter *sdma_router       = nullptr; /* Optional shared balancer */
 };
 
+struct LinearSdmaPacket {
+    uint32_t data[GM_NATIVE_SDMA7_LINEAR_SW_DWORDS] = {};
+    uint32_t dwords = 0u;
+    bool valid() const { return dwords == GM_NATIVE_SDMA7_LINEAR_SW_DWORDS; }
+};
+
+/* Build a 13-DW GFX12 SDMA v7.0 COPY_LINEAR_SUB_WINDOW packet when src/dst VAs
+ * and pitches are 4B-aligned and extents fit hardware limits. Returns false on
+ * any alignment/bounds mismatch so callers fall back cleanly. */
+bool build_linear_sub_window_packet(const gm_native_sdma7_linear_sw_op_t &op,
+                                    LinearSdmaPacket &out);
+
 struct TexCopyRoutePlan {
     TiledSdmaPacket         tiled;
     BlitRouteKind           route                 = BlitRouteKind::Invalid;

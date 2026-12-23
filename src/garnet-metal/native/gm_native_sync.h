@@ -638,6 +638,15 @@ struct PendingGpuTicket {
  * WindowServer always returns false regardless of environment override. */
 bool native_async_render_ready(bool is_windowserver, const char *env_override = nullptr);
 
+/* Fast-path eligibility predicate for empty command buffers: completes synchronously
+ * inside commit only when the queue is idle and no handlers could re-enter caller locks. */
+bool native_cb_can_fastpath_empty(bool has_batches,
+                                  bool has_pending_drawables,
+                                  bool has_post_retire_callbacks,
+                                  bool has_unsatisfied_waits,
+                                  bool has_queue_in_flight,
+                                  bool has_handlers);
+
 struct QueueEngineState {
     uint64_t last_compute_seq    = 0ull;
     uint64_t last_sdma_seq       = 0ull;

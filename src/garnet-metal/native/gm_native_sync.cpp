@@ -984,6 +984,17 @@ bool native_async_render_ready(bool is_windowserver, const char *env_override) {
     return val != nullptr && val[0] == '1' && val[1] == '\0';
 }
 
+bool native_cb_can_fastpath_empty(bool has_batches,
+                                  bool has_pending_drawables,
+                                  bool has_post_retire_callbacks,
+                                  bool has_unsatisfied_waits,
+                                  bool has_queue_in_flight,
+                                  bool has_handlers) {
+    return !has_batches && !has_pending_drawables &&
+           !has_post_retire_callbacks && !has_unsatisfied_waits &&
+           !has_queue_in_flight && !has_handlers;
+}
+
 CrossEngineOrderPlan plan_cross_engine_order(PendingGpuEngine target,
                                              const QueueEngineState &state,
                                              const CrossEngineCaps &caps) {

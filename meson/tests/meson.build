@@ -1115,6 +1115,7 @@ native_m3_perf_zerocopy_test = executable(
   files(
     '../../src/garnet-metal/tests/test_native_m3_perf_zerocopy.cpp',
     '../../src/garnet-metal/native/gm_native_gfx_runner.cpp',
+    '../../src/garnet-metal/native/gm_native_hybrid_blit.cpp',
     '../../src/garnet-metal/native/gm_native_mesh_tess.cpp',
     '../../src/garnet-metal/native/gm_native_sync.cpp',
   ),

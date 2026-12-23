@@ -759,6 +759,16 @@ BufTexBlitRoutePlan plan_buf_tex_blit_route(const gm_native_blit_buf_tex_req_t &
     return out;
 }
 
+bool build_linear_sub_window_packet(const gm_native_sdma7_linear_sw_op_t &op,
+                                    LinearSdmaPacket &out) {
+    out = {};
+    if (!gm_native_sdma7_build_linear_sub_window(&op, out.data)) {
+        return false;
+    }
+    out.dwords = GM_NATIVE_SDMA7_LINEAR_SW_DWORDS;
+    return true;
+}
+
 const char *clear_route_name(ClearRoute r) {
     switch (r) {
         case ClearRoute::NoOp:                    return "NoOp";
