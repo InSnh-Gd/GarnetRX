@@ -1142,9 +1142,8 @@ static BOOL gm_compute_indirect_fold_on(void) {
     static dispatch_once_t s_once;
     dispatch_once(&s_once, ^{
         const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-        const char *e = garnet_getenv("GARNET_INDIRECT_FOLD");
-        s_on = !(e && strcmp(e, "0") == 0) && vk->radv_cmd_begin_dispatch_overflow_v1 &&
-               vk->radv_cmd_end_dispatch_overflow_v1 && RDNA4R.cmdPipelineBarrier2 && RDNA4R.bufferAddress;
+        s_on = gm_indirect_fold_env_enabled(garnet_getenv("GARNET_INDIRECT_FOLD")) &&
+               vk->radv_cmd_begin_dispatch_overflow_v1 && vk->radv_cmd_end_dispatch_overflow_v1 && RDNA4R.cmdPipelineBarrier2 && RDNA4R.bufferAddress;
     });
     return s_on;
 }

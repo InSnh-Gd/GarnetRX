@@ -1645,7 +1645,7 @@ static void test_compute_v4_icb_lowering_and_expander(void) {
         char why[256] = "";
         build_synth_v4_push_compute_spv(0, 1, &in_w, &in_n);
         maybe_spirv_val(in_w, in_n, "v4-in-nobarrier");
-        assert(rdna4s_icb_v4_compute_lower(in_w, in_n, &out_w, &out_n, why, sizeof why) == 0);
+        assert(rdna4s_icb_v4_compute_lower(in_w, in_n, &out_w, &out_n, NULL, why, sizeof why) == 0);
         assert(out_w != NULL && out_n > in_n);
         maybe_spirv_val(out_w, out_n, "v4-out-nobarrier");
 
@@ -1675,7 +1675,7 @@ static void test_compute_v4_icb_lowering_and_expander(void) {
         char why[256] = "";
         build_synth_v4_push_compute_spv(1, 0, &in_w, &in_n);
         maybe_spirv_val(in_w, in_n, "v4-in-barrier");
-        assert(rdna4s_icb_v4_compute_lower(in_w, in_n, &out_w, &out_n, why, sizeof why) == 0);
+        assert(rdna4s_icb_v4_compute_lower(in_w, in_n, &out_w, &out_n, NULL, why, sizeof why) == 0);
         maybe_spirv_val(out_w, out_n, "v4-out-barrier");
 
         RDNA4sMod mod;

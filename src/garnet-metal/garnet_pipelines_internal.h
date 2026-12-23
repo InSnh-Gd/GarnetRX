@@ -274,6 +274,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     BOOL _icb;
     uint64_t _icbToken;
     BOOL _icbAllowFallback;
+    BOOL _icbFoldsGroups;
     BOOL _icbGpuReady;
     BOOL _icbUsesV4Slots;
     id _icbFn;
@@ -394,6 +395,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (BOOL)rdna4ICBUsesV4Slots;
 - (const rdna4x_v4_bind_plan_t *)rdna4ICBV4Plan;
 - (BOOL)rdna4ICBAllowFallback GM_OBJC_DIRECT;
+- (BOOL)rdna4ICBFoldsGroups GM_OBJC_DIRECT;
 - (uint32_t)rdna4CopyCompiledLocals:(uint32_t (*)[3])outLocals maxCount:(uint32_t)maxCount GM_OBJC_DIRECT;
 - (const uint32_t *)nominalLocal;
 - (BOOL)noop;

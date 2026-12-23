@@ -985,6 +985,7 @@ static void rdna4_icb_add_local(const rdna4dc_caps *caps, uint32_t (*locals)[3],
                 return;
             }
             uint32_t bflags = (li == 0 && [P rdna4ICBAllowFallback]) ? RDNA4_ICB_COMPUTE_BUCKET_ALLOW_FALLBACK : 0u;
+            if ([P rdna4ICBFoldsGroups]) bflags |= RDNA4_ICB_COMPUTE_BUCKET_FOLD_GROUPS;
             dynBuckets[nb] = (rdna4_icb_compute_bucket_t){
                 .token = tok,
                 .local_x = candLocals[li][0],
@@ -1270,7 +1271,7 @@ static void rdna4_icb_add_local(const rdna4dc_caps *caps, uint32_t (*locals)[3],
             if (!candSet0[ci]) { free(bucketCand); free(bucketVkPipe); return; }
             VkDescriptorBufferInfo dynBi[2] = {
                 { [outSlotData vkBuffer], [outSlotData rdna4VkOffset], RDNA4X_V4_MAX_PUSH_BYTES },
-                { [outSlotData vkBuffer], [outSlotData rdna4VkOffset] + RDNA4X_V4_MAX_PUSH_BYTES, 16u },
+                { [outSlotData vkBuffer], [outSlotData rdna4VkOffset] + RDNA4X_V4_MAX_PUSH_BYTES, RDNA4_ICB_V4_META_BYTES },
             };
             VkWriteDescriptorSet dynW[2] = {
                 {

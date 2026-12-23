@@ -16,6 +16,7 @@
 #include "garnet_tensor_pure.h"
 #include "garnet_tensor_matrix_pure.h"
 #include "core/gm_shader_cache.h"
+#include "core/gm_dispatch_split.h"
 
 // ---------------------------------------------------------------------------------------------------------------
 // RDNA4ComputePipelineState (11e R2): SPIR-V + meta sidecar from spvcache; ThreadsDynamic modules take the local size as spec ids 0..2.
@@ -1434,6 +1435,7 @@ static VkPipeline gm_v4_fast_cache_lookup(const gm_local_pso_fast_t *fc,
     _icbUsesV4Slots = NO;
     _icbGpuReady = NO;
     _icbAllowFallback = NO;
+    _icbFoldsGroups = NO;
 }
 - (BOOL)rdna4PrepareICBGPUVariant:(NSError **)err {
     [_lock lock];
@@ -1492,8 +1494,11 @@ static VkPipeline gm_v4_fast_cache_lookup(const gm_local_pso_fast_t *fc,
             break;
         }
         char why[256] = "";
+        int folds = 0;
+        const BOOL wantFold = gm_indirect_fold_env_enabled(garnet_getenv("GARNET_INDIRECT_FOLD"));
         if (rdna4s_icb_v4_compute_lower((const uint32_t *)srcSpv.bytes, srcSpv.length / 4u,
-                                        &loweredWords, &loweredCount, why, sizeof why) != 0 ||
+                                        &loweredWords, &loweredCount, wantFold ? &folds : NULL,
+                                        why, sizeof why) != 0 ||
             !loweredWords || loweredCount < 5u) {
             if (err) *err = rdna4_err(42, [NSString stringWithFormat:@"GPU compute ICB ABI v4 SPIR-V lowering failed: %s",
                                            why[0] ? why : "unknown"]);
@@ -1544,6 +1549,9 @@ static VkPipeline gm_v4_fast_cache_lookup(const gm_local_pso_fast_t *fc,
         int allowFallback = 0;
         rdna4s_icb_compute_inspect((const uint32_t *)srcSpv.bytes, srcSpv.length / 4u, NULL, &allowFallback);
         _icbAllowFallback = allowFallback ? YES : NO;
+        _icbFoldsGroups = folds ? YES : NO;
+        if (wantFold && !folds)
+            RDNA4LOG_WARN("GPU compute ICB kernel cannot run more than 65535 threadgroups in Y or Z");
         _icbSpv = [NSData dataWithBytes:loweredWords length:loweredCount * sizeof(uint32_t)];
         if (!_icbSpv) {
             if (err) *err = rdna4_err(49, @"out of memory copying lowered compute ICB SPIR-V");
@@ -1683,6 +1691,7 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (VkPipelineLayout)layout { return _pl; } - (VkDescriptorSetLayout)dsl { return _dsl; } - (const RDNA4PB *)pb { return _pb; } - (uint32_t)npb { return _npb; }
 - (uint64_t)rdna4ICBToken { return _icbToken; }
 - (BOOL)rdna4ICBAllowFallback { return _icbAllowFallback; }
+- (BOOL)rdna4ICBFoldsGroups { return _icbFoldsGroups; }
 - (VkPipelineLayout)icbLayout { return _icbPl; }
 - (VkDescriptorSetLayout)icbDsl { return _icbDsl; }
 - (const RDNA4PB *)icbPb { return _icbPb; }

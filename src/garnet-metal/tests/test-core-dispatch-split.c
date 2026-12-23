@@ -21,6 +21,8 @@ static void test_env_only_zero_disables(void) {
     assert(gm_dispatch_split_env_enabled(""));
     assert(!gm_dispatch_split_env_enabled("0"));
     assert(gm_dispatch_split_env_enabled("1"));
+    assert(gm_indirect_fold_env_enabled(NULL) && gm_indirect_fold_env_enabled("1"));
+    assert(!gm_indirect_fold_env_enabled("0"));
 }
 
 static void test_in_limit_grids_stay_one_dispatch(void) {

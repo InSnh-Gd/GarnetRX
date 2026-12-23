@@ -159,12 +159,32 @@ static NSString *const kFixedSource =
      "    if (all(tg == uint3(0))) { dims[0] = n.x; dims[1] = n.y; dims[2] = n.z; }\n"
      "}\n";
 
+static NSString *const kEncodeICBSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct Args { command_buffer icb [[id(0)]]; compute_pipeline_state pso [[id(1)]]; };\n"
+     "kernel void encode_icb(constant Args &a [[buffer(0)]], device uint *hits [[buffer(1)]],\n"
+     "                       device const uint *grid [[buffer(2)]], device uint *dims [[buffer(3)]],\n"
+     "                       constant uint4 &local [[buffer(4)]], uint t [[thread_position_in_grid]]) {\n"
+     "    if (t != 0u) return;\n"
+     "    compute_command c(a.icb, 0);\n"
+     "    c.reset();\n"
+     "    c.set_compute_pipeline_state(a.pso);\n"
+     "    c.set_kernel_buffer(hits, 0);\n"
+     "    c.set_kernel_buffer(grid, 1);\n"
+     "    c.set_kernel_buffer(dims, 2);\n"
+     "    c.concurrent_dispatch_threadgroups(uint3(grid[0], grid[1], grid[2]), local.xyz);\n"
+     "}\n";
+
 typedef enum {
     kRouteGroups,       /* dispatchThreadgroups */
     kRouteThreads,      /* dispatchThreads */
     kRouteIndirect,     /* indirect arguments in a Shared buffer */
     kRouteIndirectGPU,  /* indirect arguments blitted into a Private buffer in the same encoder chain */
     kRouteICB,          /* CPU-encoded indirect command buffer */
+    kRouteICBRange,     /* the same, executed with an indirect range */
+    kRouteICBThreads,   /* dispatchThreads command executed with an indirect range */
+    kRouteICBGPU,       /* GPU-encoded indirect command buffer, indirect range */
 } route_t;
 
 /* `indirect` reuses one encoder: an in-range dispatch follows the case, so state that a skipped or
@@ -183,6 +203,7 @@ static int run_dispatch_case(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLCom
     const uint32_t kTail = 5u;
     const uint32_t args[6] = { g.x, g.y, g.z, 1u, kTail, 1u };
     const grid_info_t tailGrid = { 1u, kTail, 1u, kTail };
+    const BOOL viaICB = route == kRouteICB || route == kRouteICBRange || route == kRouteICBThreads || route == kRouteICBGPU;
     id<MTLBuffer> argBuf = nil, tail = nil, gridBuf = nil;
     id<MTLIndirectCommandBuffer> icb = nil;
 
@@ -200,32 +221,61 @@ static int run_dispatch_case(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLCom
             [blit endEncoding];
             argBuf = priv;
         }
-    } else if (route == kRouteICB) {
+    } else if (viaICB) {
         MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
-        desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+        desc.commandTypes = route == kRouteICBThreads ? MTLIndirectCommandTypeConcurrentDispatchThreads
+                                                      : MTLIndirectCommandTypeConcurrentDispatch;
         desc.inheritBuffers = NO;
         desc.inheritPipelineState = NO;
         desc.maxKernelBufferBindCount = 3;
-        icb = [dev newIndirectCommandBufferWithDescriptor:desc maxCommandCount:1 options:0];
+        icb = [dev newIndirectCommandBufferWithDescriptor:desc maxCommandCount:1
+                   options:route == kRouteICBGPU ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared];
         gridBuf = [dev newBufferWithBytes:&g length:sizeof(g) options:MTLResourceStorageModeShared];
         if (!icb || !gridBuf) return 1;
-        id<MTLIndirectComputeCommand> cmd = [icb indirectComputeCommandAtIndex:0];
-        [cmd setComputePipelineState:pso];
-        [cmd setKernelBuffer:hits offset:0 atIndex:0];
-        [cmd setKernelBuffer:gridBuf offset:0 atIndex:1];
-        [cmd setKernelBuffer:dims offset:0 atIndex:2];
-        [cmd concurrentDispatchThreadgroups:grid threadsPerThreadgroup:local];
+        const MTLIndirectCommandBufferExecutionRange range = { 0u, 1u };
+        argBuf = [dev newBufferWithBytes:&range length:sizeof(range) options:MTLResourceStorageModeShared];
+        if (!argBuf) return 1;
+        if (route != kRouteICBGPU) {
+            id<MTLIndirectComputeCommand> cmd = [icb indirectComputeCommandAtIndex:0];
+            [cmd setComputePipelineState:pso];
+            [cmd setKernelBuffer:hits offset:0 atIndex:0];
+            [cmd setKernelBuffer:gridBuf offset:0 atIndex:1];
+            [cmd setKernelBuffer:dims offset:0 atIndex:2];
+            if (route == kRouteICBThreads) [cmd concurrentDispatchThreads:grid threadsPerThreadgroup:local];
+            else [cmd concurrentDispatchThreadgroups:grid threadsPerThreadgroup:local];
+        }
     }
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (route == kRouteICBGPU) {
+        id<MTLFunction> fn = make_function(dev, kEncodeICBSource, @"encode_icb");
+        id<MTLComputePipelineState> encode = make_pso(dev, kEncodeICBSource, @"encode_icb");
+        id<MTLArgumentEncoder> ae = [fn newArgumentEncoderWithBufferIndex:0];
+        id<MTLBuffer> ab = ae ? [dev newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared] : nil;
+        if (!encode || !ab) { [enc endEncoding]; return 1; }
+        [ae setArgumentBuffer:ab offset:0];
+        [ae setIndirectCommandBuffer:icb atIndex:0];
+        [ae setComputePipelineState:pso atIndex:1];
+        const uint32_t l[4] = { (uint32_t)local.width, (uint32_t)local.height, (uint32_t)local.depth, 0u };
+        [enc useResource:icb usage:MTLResourceUsageWrite];
+        [enc setComputePipelineState:encode];
+        [enc setBuffer:ab offset:0 atIndex:0];
+        [enc setBuffer:hits offset:0 atIndex:1];
+        [enc setBuffer:gridBuf offset:0 atIndex:2];
+        [enc setBuffer:dims offset:0 atIndex:3];
+        [enc setBytes:l length:sizeof(l) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
     [enc setComputePipelineState:pso];
     [enc setBuffer:hits offset:0 atIndex:0];
     [enc setBytes:&g length:sizeof(g) atIndex:1];
     [enc setBuffer:dims offset:0 atIndex:2];
-    if (route == kRouteICB) {
+    if (viaICB) {
         [enc useResource:hits usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         [enc useResource:dims usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         [enc useResource:gridBuf usage:MTLResourceUsageRead];
-        [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+        if (route == kRouteICB) [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+        else [enc executeCommandsInBuffer:icb indirectBuffer:argBuf indirectBufferOffset:0];
     } else if (indirect) {
         [enc dispatchThreadgroupsWithIndirectBuffer:argBuf indirectBufferOffset:0 threadsPerThreadgroup:local];
         [enc setBuffer:tail offset:0 atIndex:0];
@@ -293,6 +343,14 @@ static int cmd_dispatch(id<MTLDevice> dev, id<MTLCommandQueue> q) {
         { "icb_y_65535", kRouteICB, MTLSizeMake(1, 65535, 1), one },
         { "icb_y_70000", kRouteICB, MTLSizeMake(1, 70000, 1), one },
         { "icb_z_70000", kRouteICB, MTLSizeMake(2, 1, 70000), one },
+        { "icb_range_xyz", kRouteICBRange, MTLSizeMake(7, 11, 13), MTLSizeMake(4, 2, 1) },
+        { "icb_range_y_65535", kRouteICBRange, MTLSizeMake(1, 65535, 1), one },
+        { "icb_range_y_70000", kRouteICBRange, MTLSizeMake(3, 70000, 1), MTLSizeMake(4, 2, 1) },
+        { "icb_range_z_70000", kRouteICBRange, MTLSizeMake(2, 1, 70000), one },
+        { "icb_threads_ragged", kRouteICBThreads, MTLSizeMake(3, 140001, 1), MTLSizeMake(2, 2, 1) },
+        { "icb_gpu_xyz", kRouteICBGPU, MTLSizeMake(7, 11, 13), MTLSizeMake(4, 2, 1) },
+        { "icb_gpu_y_70000", kRouteICBGPU, MTLSizeMake(3, 70000, 1), MTLSizeMake(4, 2, 1) },
+        { "icb_gpu_z_70000", kRouteICBGPU, MTLSizeMake(2, 1, 70000), one },
     };
     MTLComputePipelineDescriptor *icbDesc = [MTLComputePipelineDescriptor new];
     icbDesc.computeFunction = make_function(dev, kMarkSource, @"mark_groups");
@@ -300,8 +358,12 @@ static int cmd_dispatch(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     NSError *err = nil;
     id<MTLComputePipelineState> icbPso =
         [dev newComputePipelineStateWithDescriptor:icbDesc options:0 reflection:nil error:&err];
+    icbDesc.computeFunction = make_function(dev, kMarkSource, @"mark_threads");
+    id<MTLComputePipelineState> icbThreadsPso =
+        [dev newComputePipelineStateWithDescriptor:icbDesc options:0 reflection:nil error:&err];
     for (size_t i = 0; i < sizeof(more) / sizeof(more[0]); ++i) {
-        id<MTLComputePipelineState> p = more[i].route == kRouteICB ? icbPso : groups;
+        id<MTLComputePipelineState> p = more[i].route < kRouteICB ? groups
+            : more[i].route == kRouteICBThreads ? icbThreadsPso : icbPso;
         if (!p) { printf("dispatch case=%s result=SKIP\n", more[i].name); continue; }
         bad += run_dispatch_case(dev, q, p, more[i].name, more[i].route, more[i].grid, more[i].local);
     }

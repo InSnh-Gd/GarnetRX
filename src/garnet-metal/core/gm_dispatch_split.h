@@ -36,6 +36,11 @@ static inline bool gm_dispatch_split_env_enabled(const char *env_val) {
     return env_val == NULL || strcmp(env_val, "0") != 0;
 }
 
+/* On unless GARNET_INDIRECT_FOLD=0. */
+static inline bool gm_indirect_fold_env_enabled(const char *env_val) {
+    return env_val == NULL || strcmp(env_val, "0") != 0;
+}
+
 /* A zero limit means "not reported" and never splits that axis. */
 static inline bool gm_dispatch_needs_split(const uint32_t groups[3], const uint32_t limit[3]) {
     for (uint32_t d = 0u; d < 3u; ++d) {
