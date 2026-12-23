@@ -788,7 +788,63 @@ static void test_fb_audio_state_classification_and_modeset_recheck(void) {
 	g_tests_passed++;
 }
 
+/* A monitor that does not answer VCP 0x62 gets its volume applied to the PCM stream. */
+static void test_software_volume_without_vcp_62(void) {
+	struct garnet_audio_core core;
+	garnet_audio_core_init(&core, NULL);
+
+	struct garnet_audio_display_desc desc = make_desc(0x51u, "Mute Only", true, false, 100u, 50u);
+	desc.software_volume = true;
+	(void)garnet_audio_reconcile_displays(&core, &desc, 1u);
+	/* The placeholder reading must not attenuate the first playback. */
+	assert(core.devices[0].volume_scalar == 1.0f);
+	assert(garnet_audio_software_gain(&core, 0u) == 1.0f);
+
+	bool changed = false;
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.5f, 1000u, &changed));
+	const float half = garnet_audio_software_gain(&core, 0u);
+	const float half_db = garnet_audio_scalar_to_db(0.5f, core.policy.min_db, core.policy.max_db);
+	assert(fabsf(half - powf(10.0f, half_db / 20.0f)) < 1e-6f);
+	assert(garnet_audio_set_mute(&core, 0u, true, 1001u, &changed));
+	assert(garnet_audio_software_gain(&core, 0u) == 0.0f);
+	assert(garnet_audio_set_mute(&core, 0u, false, 1002u, &changed));
+	assert(garnet_audio_software_gain(&core, 0u) == half);
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.0f, 1003u, &changed));
+	assert(garnet_audio_software_gain(&core, 0u) == 0.0f);
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.5f, 1004u, &changed));
+
+	/* No DDC volume write, and a rescan keeps the level the user chose. */
+	struct garnet_audio_hw_cmd cmd;
+	assert(!garnet_audio_poll_flush(&core, 0u, 100000u, &cmd));
+	(void)garnet_audio_reconcile_displays(&core, &desc, 1u);
+	assert(core.devices[0].volume_scalar == 0.5f);
+	/* A later successful read must not switch paths and jump in level. */
+	desc.software_volume = false;
+	desc.vcp_current = 100u;
+	(void)garnet_audio_reconcile_displays(&core, &desc, 1u);
+	assert(garnet_audio_software_gain(&core, 0u) == half);
+
+	/* A monitor that answers keeps its own volume; the stream is untouched. */
+	garnet_audio_core_init(&core, NULL);
+	struct garnet_audio_display_desc hw = make_desc(0x52u, "DDC", true, true, 100u, 50u);
+	(void)garnet_audio_reconcile_displays(&core, &hw, 1u);
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.25f, 1000u, &changed));
+	assert(garnet_audio_software_gain(&core, 0u) == 1.0f);
+
+	/* With DDC disabled the writes never happen, so the stream has to carry the volume. */
+	struct garnet_audio_policy policy;
+	garnet_audio_policy_default(&policy);
+	policy.ddc_disabled = true;
+	garnet_audio_core_init(&core, &policy);
+	(void)garnet_audio_reconcile_displays(&core, &hw, 1u);
+	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.0f, 1000u, &changed));
+	assert(garnet_audio_software_gain(&core, 0u) == 0.0f);
+
+	g_tests_passed++;
+}
+
 int main(void) {
+	test_software_volume_without_vcp_62();
 	test_scalar_db_vcp_roundtrip();
 	test_vcp_8d_mute_and_volume_up_unmute();
 	test_vcp_62_zero_mute_fallback();

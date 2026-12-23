@@ -62,13 +62,21 @@ static inline uint32_t garnet_hda_zero_pcm(int16_t *dst, uint32_t dst_frames,
 	return frames;
 }
 
+// Per-frame gain change that crosses the full range in 5 ms.
+static inline float garnet_hda_volume_ramp_step(uint32_t sample_rate_hz) {
+	return 1.0f / ((float)(sample_rate_hz ? sample_rate_hz : 48000u) * 0.005f);
+}
+
 // Convert interleaved float32 frames into the 16-bit cyclic HDA buffer at
 // `offset`. Writes wrap around the ring. Missing source channels are silenced;
 // extra source channels are discarded. Returns the number of frames written.
-static inline uint32_t garnet_hda_write_pcm(int16_t *dst, uint32_t dst_frames,
-                                            uint32_t offset, const float *src,
-                                            uint32_t frames, uint32_t src_channels,
-                                            uint32_t dst_channels) {
+// `*gain` moves toward `target` by at most `step` per frame; a gain of zero
+// writes exact silence.
+static inline uint32_t garnet_hda_write_pcm_gain(int16_t *dst, uint32_t dst_frames,
+                                                 uint32_t offset, const float *src,
+                                                 uint32_t frames, uint32_t src_channels,
+                                                 uint32_t dst_channels, float *gain,
+                                                 float target, float step) {
 	if (dst == NULL || src == NULL || dst_frames == 0u || dst_channels == 0u) {
 		return 0u;
 	}
@@ -76,18 +84,34 @@ static inline uint32_t garnet_hda_write_pcm(int16_t *dst, uint32_t dst_frames,
 		offset %= dst_frames;
 	}
 	uint32_t pos = offset;
+	float g = *gain;
 	for (uint32_t i = 0u; i < frames; ++i) {
+		if (g < target) {
+			g = (target - g > step) ? g + step : target;
+		} else if (g > target) {
+			g = (g - target > step) ? g - step : target;
+		}
 		int16_t *out = dst + (size_t)pos * dst_channels;
 		const float *in = src + (size_t)i * src_channels;
 		for (uint32_t c = 0u; c < dst_channels; ++c) {
-			out[c] = (c < src_channels) ? garnet_hda_float_to_s16(in[c]) : 0;
+			out[c] = (c < src_channels && g != 0.0f) ? garnet_hda_float_to_s16(in[c] * g) : 0;
 		}
 		pos++;
 		if (pos >= dst_frames) {
 			pos = 0u;
 		}
 	}
+	*gain = g;
 	return frames;
+}
+
+static inline uint32_t garnet_hda_write_pcm(int16_t *dst, uint32_t dst_frames,
+                                            uint32_t offset, const float *src,
+                                            uint32_t frames, uint32_t src_channels,
+                                            uint32_t dst_channels) {
+	float unity = 1.0f;
+	return garnet_hda_write_pcm_gain(dst, dst_frames, offset, src, frames, src_channels,
+	                                 dst_channels, &unity, 1.0f, 0.0f);
 }
 
 struct garnet_hda_control_snapshot {

@@ -87,6 +87,33 @@ static void test_zero_pcm_and_buffer_frames(void) {
 	assert(ring[6] == 0 && ring[7] == 0);
 }
 
+static void test_pcm_gain_ramp(void) {
+	float src[8u * 2u];
+	for (size_t i = 0u; i < 16u; ++i) {
+		src[i] = 1.0f;
+	}
+	int16_t dst[8u * 2u];
+	float gain = 1.0f;
+	assert(garnet_hda_write_pcm_gain(dst, 8u, 0u, src, 8u, 2u, 2u, &gain, 0.0f, 0.25f) == 8u);
+	assert(dst[0] == 24575 && dst[1] == 24575);
+	assert(dst[2] == 16383 && dst[4] == 8191 && dst[6] == 0);
+	assert(dst[14] == 0 && dst[15] == 0 && gain == 0.0f);
+
+	/* Muted stays exactly silent whatever the source holds. */
+	src[0] = NAN;
+	src[1] = -INFINITY;
+	assert(garnet_hda_write_pcm_gain(dst, 8u, 0u, src, 8u, 2u, 2u, &gain, 0.0f, 0.25f) == 8u);
+	for (size_t i = 0u; i < 16u; ++i) {
+		assert(dst[i] == 0);
+	}
+
+	src[0] = 1.0f;
+	src[1] = 1.0f;
+	assert(garnet_hda_write_pcm_gain(dst, 8u, 0u, src, 8u, 2u, 2u, &gain, 0.5f, 0.3f) == 8u);
+	assert(dst[0] == 9830 && dst[2] == 16383 && dst[14] == 16383 && gain == 0.5f);
+	assert(garnet_hda_volume_ramp_step(48000u) == 1.0f / 240.0f);
+}
+
 static void test_control_seqlock(void) {
 	struct garnet_hda_control control;
 	memset(&control, 0, sizeof(control));
@@ -133,6 +160,7 @@ int main(void) {
 	test_ring_offset();
 	test_pcm_write_wrap_and_channels();
 	test_zero_pcm_and_buffer_frames();
+	test_pcm_gain_ramp();
 	test_control_seqlock();
 	return 0;
 }

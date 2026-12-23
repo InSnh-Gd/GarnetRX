@@ -46,6 +46,8 @@ struct garnet_rt_slot {
 	_Atomic uint64_t next_write_sample;
 	_Atomic uint64_t anchor_host_time;
 	_Atomic uint64_t timestamp_seed;
+	_Atomic uint32_t gain_bits; /* float: software volume target */
+	float ramp_gain;            /* IO thread only, or while quiesced */
 };
 
 struct garnet_hda_connection {
@@ -65,6 +67,13 @@ static void quiesce_rt_slot(struct garnet_rt_slot *rt) {
 	while (atomic_load_explicit(&rt->rt_in_flight, memory_order_seq_cst) != 0u) {
 		sched_yield();
 	}
+}
+
+static float rt_target_gain(struct garnet_rt_slot *rt) {
+	const uint32_t bits = atomic_load_explicit(&rt->gain_bits, memory_order_relaxed);
+	float gain;
+	memcpy(&gain, &bits, sizeof(gain));
+	return gain;
 }
 
 static AudioServerPlugInHostRef g_host = NULL;
@@ -700,12 +709,14 @@ static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_d
 			d->vcp_current = 50u;
 			d->supports_mute_vcp = false;
 			d->initial_muted = false;
+			d->software_volume = true;
 
 			if (allow_ddc_probe) {
 				uint16_t cur62 = 0u, max62 = 0u;
 				if (read_ddcci_vcp_via_i2c(svc, GARNET_AUDIO_VCP_SPEAKER_VOLUME, &cur62, &max62)) {
 					d->vcp_max = max62;
 					d->vcp_current = cur62;
+					d->software_volume = false;
 				}
 				uint16_t cur8d = 0u;
 				if (read_ddcci_vcp_via_i2c(svc, GARNET_AUDIO_VCP_MUTE, &cur8d, NULL)) {
@@ -862,6 +873,14 @@ static bool execute_hw_cmd_off_lock(const struct garnet_audio_hw_cmd *cmd) {
 	return ok;
 }
 
+/* Caller holds g_state_lock. */
+static void publish_gain_locked(uint32_t slot) {
+	const float gain = garnet_audio_software_gain(&g_core, slot);
+	uint32_t bits;
+	memcpy(&bits, &gain, sizeof(bits));
+	atomic_store_explicit(&g_rt_slots[slot].gain_bits, bits, memory_order_relaxed);
+}
+
 static void ddc_timer_fire(void *ctx) {
 	(void)ctx;
 	const uint64_t now_ms = monotonic_now_ms();
@@ -915,6 +934,9 @@ static void refresh_displays_on_ddc_queue(bool notify) {
 
 	struct garnet_audio_device_state snaps[GARNET_AUDIO_MAX_DISPLAYS];
 	memcpy(snaps, g_core.devices, sizeof(snaps));
+	for (uint32_t slot = 0u; slot < GARNET_AUDIO_MAX_DISPLAYS; ++slot) {
+		publish_gain_locked(slot);
+	}
 
 	uint32_t changed_vol_ids[GARNET_AUDIO_MAX_DISPLAYS];
 	uint32_t changed_mute_ids[GARNET_AUDIO_MAX_DISPLAYS];
@@ -2444,6 +2466,7 @@ static OSStatus GarnetAudio_SetPropertyData(AudioServerPlugInDriverRef inDriver,
 		        : garnet_audio_set_volume_db(&g_core, slot, val, now_ms, &mute_changed);
 		if (ok) {
 			mute_id = g_core.devices[slot].mute_object_id;
+			publish_gain_locked(slot);
 			arm_ddc_timer_locked(now_ms);
 		}
 		os_unfair_lock_unlock(&g_state_lock);
@@ -2475,6 +2498,7 @@ static OSStatus GarnetAudio_SetPropertyData(AudioServerPlugInDriverRef inDriver,
 		const bool ok = garnet_audio_set_mute(&g_core, slot, muted, now_ms, &vol_changed);
 		if (ok) {
 			vol_id = g_core.devices[slot].volume_object_id;
+			publish_gain_locked(slot);
 			arm_ddc_timer_locked(now_ms);
 		}
 		os_unfair_lock_unlock(&g_state_lock);
@@ -2514,6 +2538,7 @@ static OSStatus GarnetAudio_StartIO(AudioServerPlugInDriverRef inDriver,
 	const bool has_dev = (dev != NULL);
 	if (has_dev) {
 		snap = *dev;
+		publish_gain_locked(slot);
 	}
 	os_unfair_lock_unlock(&g_state_lock);
 	if (!has_dev) {
@@ -2533,6 +2558,7 @@ static OSStatus GarnetAudio_StartIO(AudioServerPlugInDriverRef inDriver,
 		                      garnet_hda_even_channels(snap.max_channels),
 		                      memory_order_release);
 		atomic_store_explicit(&g_rt_slots[slot].write_initialized, 0u, memory_order_release);
+		g_rt_slots[slot].ramp_gain = rt_target_gain(&g_rt_slots[slot]);
 		atomic_store_explicit(&g_rt_slots[slot].anchor_host_time, mach_absolute_time(),
 		                      memory_order_release);
 		atomic_fetch_add_explicit(&g_rt_slots[slot].timestamp_seed, 1u, memory_order_relaxed);
@@ -2677,7 +2703,7 @@ static OSStatus GarnetAudio_BeginIOOperation(AudioServerPlugInDriverRef inDriver
 	return kAudioHardwareNoError;
 }
 
-/* Strictly lock-free and allocation-free real-time PCM passthrough. */
+/* Strictly lock-free and allocation-free real-time PCM copy with software volume. */
 static OSStatus GarnetAudio_DoIOOperation(AudioServerPlugInDriverRef inDriver,
                                           AudioObjectID inDeviceObjectID,
                                           AudioObjectID inStreamObjectID, UInt32 inClientID,
@@ -2714,6 +2740,8 @@ static OSStatus GarnetAudio_DoIOOperation(AudioServerPlugInDriverRef inDriver,
 		    atomic_load_explicit(&rt->hda_channels, memory_order_acquire);
 		const uint32_t stream_channels =
 		    atomic_load_explicit(&rt->channels, memory_order_acquire);
+		const uint32_t rate_hz =
+		    atomic_load_explicit(&rt->sample_rate_hz, memory_order_acquire);
 		const Float64 sample_time = inIOCycleInfo->mOutputTime.mSampleTime;
 		if (buffer_frames != 0u && hda_channels != 0u && stream_channels != 0u &&
 		    isfinite(sample_time) && sample_time >= 0.0) {
@@ -2738,10 +2766,12 @@ static OSStatus GarnetAudio_DoIOOperation(AudioServerPlugInDriverRef inDriver,
 				}
 			}
 			const uint32_t offset = garnet_hda_ring_offset(sample, buffer_frames);
-			(void)garnet_hda_write_pcm(g_hda.pcm, buffer_frames, offset,
-			                           (const float *)ioMainBuffer +
-			                               (size_t)skip * stream_channels,
-			                           frames, stream_channels, hda_channels);
+			(void)garnet_hda_write_pcm_gain(g_hda.pcm, buffer_frames, offset,
+			                                (const float *)ioMainBuffer +
+			                                    (size_t)skip * stream_channels,
+			                                frames, stream_channels, hda_channels,
+			                                &rt->ramp_gain, rt_target_gain(rt),
+			                                garnet_hda_volume_ramp_step(rate_hz));
 			atomic_store_explicit(&rt->next_write_sample, sample + frames,
 			                      memory_order_relaxed);
 			atomic_store_explicit(&rt->write_initialized, 1u, memory_order_relaxed);

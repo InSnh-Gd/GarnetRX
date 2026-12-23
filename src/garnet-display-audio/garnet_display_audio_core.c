@@ -170,6 +170,9 @@ static bool hw_state_matches_target(const struct garnet_audio_device_state *dev)
 	if (!dev->hw_state_known) {
 		return false;
 	}
+	if (dev->software_volume) {
+		return !dev->supports_mute_vcp || dev->muted == dev->hw_mute_committed;
+	}
 	if (dev->supports_mute_vcp) {
 		if (dev->muted != dev->hw_mute_committed) {
 			return false;
@@ -672,6 +675,14 @@ garnet_audio_reconcile_displays(struct garnet_audio_core *core,
 
 		const uint32_t s = (uint32_t)free_slot;
 		populate_new_slot(&core->devices[s], s, desc);
+		/* Chosen once per plug: switching paths later would jump in level. */
+		if (desc->software_volume || core->policy.ddc_disabled) {
+			struct garnet_audio_device_state *added = &core->devices[s];
+			added->software_volume = true;
+			added->volume_scalar = 1.0f;
+			added->target_vcp = added->vcp_max;
+			added->restore_vcp = added->vcp_max;
+		}
 		seen_slot[s] = true;
 		res.added_mask |= (1u << s);
 		res.topology_changed = true;
@@ -772,6 +783,20 @@ bool garnet_audio_set_volume_scalar(struct garnet_audio_core *core, uint32_t slo
 	return true;
 }
 
+float garnet_audio_software_gain(const struct garnet_audio_core *core, uint32_t slot) {
+	if (core == NULL || slot >= GARNET_AUDIO_MAX_DISPLAYS || !core->devices[slot].active ||
+	    !core->devices[slot].software_volume) {
+		return 1.0f;
+	}
+	const struct garnet_audio_device_state *dev = &core->devices[slot];
+	if (dev->muted || !(dev->volume_scalar > 0.0f)) {
+		return 0.0f;
+	}
+	const float db = garnet_audio_scalar_to_db(dev->volume_scalar, core->policy.min_db,
+	                                           core->policy.max_db);
+	return powf(10.0f, db / 20.0f);
+}
+
 bool garnet_audio_set_volume_db(struct garnet_audio_core *core, uint32_t slot, float db,
                                 uint64_t now_ms, bool *out_mute_changed) {
 	if (core == NULL || isnan(db)) {
@@ -856,6 +881,11 @@ bool garnet_audio_sync_external_vcp(struct garnet_audio_core *core, uint32_t slo
 		dev->hw_mute_committed = muted;
 	}
 
+	/* The stream carries the volume, so a monitor reading says nothing about it. */
+	if (dev->software_volume) {
+		return changed;
+	}
+
 	/* In 0x62=0 fallback mode, a committed 0 while muted matches our own muted floor. */
 	const bool keep_muted_floor = (!dev->supports_mute_vcp && dev->muted && clamped == dev->vcp_min);
 	if (!keep_muted_floor) {
@@ -905,7 +935,7 @@ bool garnet_audio_poll_flush(struct garnet_audio_core *core, uint32_t slot, uint
 		const bool need_mute = !dev->hw_state_known || (dev->muted != dev->hw_mute_committed);
 		/* Skip VCP 0x62 while muted because many monitor firmwares auto-unmute on 0x62 writes. */
 		const bool need_vol =
-		    !dev->muted && (!dev->hw_state_known || (dev->target_vcp != dev->hw_vcp_committed));
+		    !dev->software_volume && !dev->muted && (!dev->hw_state_known || (dev->target_vcp != dev->hw_vcp_committed));
 
 		if (!need_mute && !need_vol) {
 			dev->dirty = false;
