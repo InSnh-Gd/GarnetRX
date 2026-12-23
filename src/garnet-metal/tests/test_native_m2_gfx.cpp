@@ -1145,6 +1145,142 @@ static int test_indirect_sgpr_timestamps_and_ift_contracts() {
     return 0;
 }
 
+static int test_occlusion_zpass_done_multi_sku() {
+    g_tests_run++;
+
+    /* 1. Per-RB scratch sizing + fail-closed emitter checks. */
+    CHECK(gm_native_occlusion_query_bytes(8u) == 128ull);
+    CHECK(gm_native_occlusion_query_bytes(16u) == 256ull);
+    CHECK(gm_native_occlusion_query_bytes(0u) == 0ull);
+    CHECK(gm_native_occlusion_query_bytes(33u) == 0ull);
+
+    std::vector<uint32_t> tiny_buf(64u, 0xDEADBEEFu);
+    gm_native_gfx_ib_chain_t tiny_chain;
+    gm_native_gfx_ib_chain_init(&tiny_chain, 64u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&tiny_chain, tiny_buf.data(), 0x0000000200000000ull,
+                                           static_cast<uint32_t>(tiny_buf.size())));
+    tiny_chain.chunks[0].len_dw = 62u; /* Only 2 dw free: 4-dw EVENT_WRITE must fail without write. */
+    CHECK(!gm_native_gfx_emit_zpass_done(&tiny_chain, 0ull));
+    CHECK(!gm_native_gfx_emit_zpass_done(&tiny_chain, 0x0000000240000004ull));
+    CHECK(!gm_native_gfx_emit_zpass_done(&tiny_chain, (1ull << 50)));
+    CHECK(!gm_native_gfx_emit_zpass_done(&tiny_chain, 0x0000000240000000ull));
+    CHECK(tiny_chain.chunks[0].len_dw == 62u);
+    CHECK(tiny_buf[62] == 0xDEADBEEFu);
+
+    /* 2. Paired DB_COUNT_CONTROL + PIXEL_PIPE_STAT_DUMP begin/end across GFX1200 (8 RB) & GFX1201 (16 RB). */
+    const struct {
+        uint32_t chip;
+        uint32_t num_se;
+        uint32_t rb_count;
+    } kSkus[] = {
+        {GM_NATIVE_GC_12_0_0_NAVI44, 2u, 8u},
+        {GM_NATIVE_GC_12_0_1_NAVI48, 4u, 16u},
+    };
+    for (const auto &sku : kSkus) {
+        std::vector<uint32_t> ib_buf(8192u, 0u);
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 512u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, ib_buf.data(), 0x0000000201000000ull,
+                                               static_cast<uint32_t>(ib_buf.size())));
+        gm_native_gpu_profile_t prof = {};
+        CHECK(gm_native_gpu_profile_from_geometry(&prof, sku.chip, sku.num_se, sku.num_se * 16u));
+        gm_native_gfx12_preamble_config_t pre = {};
+        pre.gpu_profile = prof;
+        pre.attr_ring_va = 0x0000000100000000ull;
+        pre.address32_hi = 0x00000001u;
+        pre.border_color_va = 0x0000000110010000ull;
+        pre.max_render_backends = sku.rb_count;
+        pre.wa = gm_native_gfx12_default_wa_config(2680u);
+
+        const uint64_t q0_va = 0x0000000245000000ull;
+        const uint64_t q1_va = q0_va + gm_native_occlusion_query_bytes(sku.rb_count);
+
+        gm::native::NativeGfxRenderPassSpec spec;
+        spec.screen_scissor = {0u, 0u, 128u, 128u};
+        spec.initial_viewport = {0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f, true};
+        spec.initial_scissor = {0u, 0u, 128u, 128u};
+        spec.initial_raster = gm_native_gfx_default_metal_raster_state();
+        spec.initial_depth_stencil.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
+        spec.initial_depth_stencil.early_z_enable = true;
+        spec.initial_pipeline = make_basic_pipeline(false);
+        spec.validate_with_oracle = true;
+        gm_native_gfx_color_target_t rt = {};
+        rt.enabled = true;
+        rt.gpu_va = 0x0000000210000000ull;
+        rt.format = GM_NATIVE_FMT_RGBA8_UNORM;
+        rt.width = 128u; rt.height = 128u; rt.depth = 1u; rt.sample_count = 1u; rt.swizzle_mode = 3u;
+        rt.blend.write_mask = 0xFu;
+        spec.color_targets.push_back(rt);
+
+        auto add_occ = [&](gm::native::NativeGfxDrawKind k, uint64_t va) {
+            gm::native::NativeGfxDrawCall c;
+            c.kind = k;
+            c.occlusion_va = va;
+            spec.draws.push_back(c);
+        };
+        auto add_tri = [&]() {
+            gm::native::NativeGfxDrawCall d;
+            d.kind = gm::native::NativeGfxDrawKind::Auto;
+            d.prim_type = GM_NATIVE_PRIM_TRILIST;
+            d.vertex_count = 3u;
+            d.instance_count = 1u;
+            spec.draws.push_back(d);
+        };
+        add_occ(gm::native::NativeGfxDrawKind::OcclusionBegin, q0_va);
+        add_tri();
+        add_occ(gm::native::NativeGfxDrawKind::OcclusionEnd, q0_va);
+        add_occ(gm::native::NativeGfxDrawKind::OcclusionBegin, q1_va);
+        add_tri();
+        add_occ(gm::native::NativeGfxDrawKind::OcclusionEnd, q1_va);
+
+        gm::native::NativeGfxSubmitResult res;
+        CHECK(gm::native::encode_gfx_render_pass(spec, &pre, chain, res));
+        CHECK(res.ok && res.oracle.malformed_packets == 0u && res.oracle.out_of_range_regs == 0u);
+        CHECK(res.oracle.zpass_done_pkts == 4u);
+        CHECK(res.oracle.last_zpass_va == q1_va + 8ull);
+        CHECK(res.oracle.db_count_control == 0u); /* Restored off after final OcclusionEnd */
+        CHECK(res.oracle.acquire_host_pkts == 1u);
+
+        /* Walk raw PM4 to verify exact begin/end VA pairs and DB_COUNT_CONTROL transitions. */
+        std::vector<uint64_t> zvas;
+        std::vector<uint32_t> dcc_vals;
+        for (uint32_t i = 0u; i < chain.chunks[0].len_dw;) {
+            const uint32_t hdr = ib_buf[i];
+            const uint32_t op = (hdr >> 8) & 0xFFu;
+            const uint32_t payload = ((hdr >> 16) & 0x3FFFu) + 1u;
+            const uint32_t *p = &ib_buf[i + 1u];
+            if (op == GM_NATIVE_PM4_OP_EVENT_WRITE && payload == 3u &&
+                (p[0] & 0x3Fu) == GM_NATIVE_EVENT_PIXEL_PIPE_STAT_DUMP &&
+                ((p[0] >> 8) & 0xFu) == 1u) {
+                zvas.push_back((uint64_t)p[1] | ((uint64_t)p[2] << 32));
+            } else if (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG && payload == 2u) {
+                const uint32_t reg_addr = GM_NATIVE_GFX12_CONTEXT_REG_BASE + (p[0] << 2);
+                if (reg_addr == GM_NATIVE_R_028060_DB_COUNT_CONTROL) {
+                    dcc_vals.push_back(p[1]);
+                }
+            } else if (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS && payload >= 2u && (payload & 1u) == 0u) {
+                for (uint32_t k = 0u; k < payload; k += 2u) {
+                    const uint32_t reg_addr = GM_NATIVE_GFX12_CONTEXT_REG_BASE + (p[k] << 2);
+                    if (reg_addr == GM_NATIVE_R_028060_DB_COUNT_CONTROL) {
+                        dcc_vals.push_back(p[k + 1u]);
+                    }
+                }
+            }
+            i += 1u + payload;
+        }
+        CHECK(zvas.size() == 4u &&
+              zvas[0] == q0_va && zvas[1] == q0_va + 8ull &&
+              zvas[2] == q1_va && zvas[3] == q1_va + 8ull);
+        CHECK(dcc_vals.size() == 5u && /* preamble 0, q0 ON, q0 0, q1 ON, q1 0 */
+              dcc_vals[0] == 0u &&
+              dcc_vals[1] == GM_NATIVE_DB_COUNT_CONTROL_GFX12_OCCLUSION_ON &&
+              dcc_vals[2] == 0u &&
+              dcc_vals[3] == GM_NATIVE_DB_COUNT_CONTROL_GFX12_OCCLUSION_ON &&
+              dcc_vals[4] == 0u);
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -1162,8 +1298,10 @@ int main() {
         return 1;
     if (test_indirect_sgpr_timestamps_and_ift_contracts() != 0)
         return 1;
+    if (test_occlusion_zpass_done_multi_sku() != 0)
+        return 1;
 
-    std::printf("PASS: test_native_m2_gfx (%d/7 suites passed across all 6 RDNA 4 SKUs)\n",
+    std::printf("PASS: test_native_m2_gfx (%d/8 suites passed across all 6 RDNA 4 SKUs)\n",
                 g_tests_run);
     return 0;
 }

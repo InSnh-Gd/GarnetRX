@@ -97,6 +97,28 @@ extern "C" {
 #define GM_NATIVE_EVENT_FLUSH_AND_INV_CB_META       0x2Eu
 #define GM_NATIVE_EVENT_FLUSH_AND_INV_CB_PIXEL_DATA 0x31u
 #define GM_NATIVE_EVENT_PIXEL_PIPE_STAT_CONTROL     0x38u
+#define GM_NATIVE_EVENT_PIXEL_PIPE_STAT_DUMP        0x39u
+#define GM_NATIVE_EVENT_ZPASS_DONE                  0x01u
+
+/* GFX12 DB_COUNT_CONTROL (0x00028060) bitfields (verified against Mesa gfx12.json). */
+#define GM_NATIVE_DB_COUNT_PERFECT_ZPASS_COUNTS       (1u << 1)
+#define GM_NATIVE_DB_COUNT_DISABLE_CONSERVATIVE_ZPASS (1u << 2)
+#define GM_NATIVE_DB_COUNT_ZPASS_ENABLE               (1u << 8)
+#define GM_NATIVE_DB_COUNT_SLICE_EVEN_ENABLE          (1u << 24)
+#define GM_NATIVE_DB_COUNT_SLICE_ODD_ENABLE           (1u << 28)
+#define GM_NATIVE_DB_COUNT_CONTROL_GFX12_OCCLUSION_ON \
+    (GM_NATIVE_DB_COUNT_PERFECT_ZPASS_COUNTS |        \
+     GM_NATIVE_DB_COUNT_DISABLE_CONSERVATIVE_ZPASS |  \
+     GM_NATIVE_DB_COUNT_ZPASS_ENABLE |                \
+     GM_NATIVE_DB_COUNT_SLICE_EVEN_ENABLE |           \
+     GM_NATIVE_DB_COUNT_SLICE_ODD_ENABLE)
+
+/* Per-query scratch byte size across active render backends (16B [begin_u64, end_u64] per RB). */
+static inline uint64_t gm_native_occlusion_query_bytes(uint32_t rb_count) {
+    if (rb_count == 0u || rb_count > 32u)
+        return 0ull;
+    return (uint64_t)rb_count * 16ull;
+}
 
 /* EVENT_WRITE / RELEASE_MEM word helpers */
 #define GM_NATIVE_EVENT_WORD(event_type, event_index) \
@@ -1393,6 +1415,24 @@ static inline bool gm_native_gfx_emit_wa_bop_ts(gm_native_gfx_ib_chain_t *chain)
     return !chain->overflowed;
 }
 
+/* Emit GFX12 PKT3_EVENT_WRITE PIXEL_PIPE_STAT_DUMP (EVENT_INDEX=1) writing per-RB
+ * 64-bit Z-pass counters to an 8-byte-aligned canonical 48-bit GPU VA. Caller passes
+ * `base_va` for begin and `base_va + 8` for end (16B per RB matching STRIDE(2)). */
+static inline bool gm_native_gfx_emit_zpass_done(gm_native_gfx_ib_chain_t *chain,
+                                                 uint64_t dst_va) {
+    if (!chain || dst_va == 0ull || (dst_va & 7ull) != 0ull ||
+        !gm_native_va_is_canonical_48(dst_va)) {
+        return false;
+    }
+    if (!gm_native_gfx_ib_reserve(chain, 4u))
+        return false;
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_EVENT_WRITE, 2u));
+    gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_EVENT_WORD(GM_NATIVE_EVENT_PIXEL_PIPE_STAT_DUMP, 1u));
+    gm_native_gfx_ib_emit_dw(chain, (uint32_t)(dst_va & 0xFFFFFFFFu));
+    gm_native_gfx_ib_emit_dw(chain, (uint32_t)(dst_va >> 32));
+    return !chain->overflowed;
+}
+
 /* Emit GFX12 RELEASE_MEM BOTTOM_OF_PIPE_TS (64-bit GPU clock) for render timestamp counters.
  * Optional with_barrier emits PS_PARTIAL_FLUSH + CS_PARTIAL_FLUSH before RELEASE_MEM so
  * prior draw/dispatch work drains before the timestamp is captured. Rejects null, misaligned,
@@ -2000,6 +2040,9 @@ typedef struct gm_native_gfx_ib_oracle {
     uint32_t write_data_pkts;
     uint32_t last_write_data_val;
     uint64_t last_write_data_va;
+    uint32_t zpass_done_pkts;
+    uint64_t last_zpass_va;
+    uint32_t db_count_control;
     uint32_t last_num_instances;
 } gm_native_gfx_ib_oracle_t;
 
@@ -2013,6 +2056,9 @@ static inline void gm_native_oracle_init(gm_native_gfx_ib_oracle_t *o) {
 static inline void gm_native_oracle_record_reg(gm_native_gfx_ib_oracle_t *o,
                                                uint32_t reg_addr,
                                                uint32_t val) {
+    if (reg_addr == GM_NATIVE_R_028060_DB_COUNT_CONTROL) {
+        o->db_count_control = val;
+    }
     for (uint32_t i = 0u; i < o->reg_count; ++i) {
         if (o->regs[i].reg_addr == reg_addr) {
             if (o->regs[i].valid && o->regs[i].value == val) {
@@ -2221,6 +2267,13 @@ static inline bool gm_native_oracle_parse_chunk(gm_native_gfx_ib_oracle_t *o,
             if (payload_dw >= 1u && (p[0] & 0x3Fu) == GM_NATIVE_EVENT_INVALID_GFX12_DB_META) {
                 o->malformed_packets++;
                 return false;
+            }
+            if (payload_dw >= 3u && ((p[0] >> 8) & 0xFu) == 1u) {
+                const uint32_t ev = p[0] & 0x3Fu;
+                if (ev == GM_NATIVE_EVENT_PIXEL_PIPE_STAT_DUMP || ev == GM_NATIVE_EVENT_ZPASS_DONE) {
+                    o->zpass_done_pkts++;
+                    o->last_zpass_va = (uint64_t)p[1] | ((uint64_t)p[2] << 32);
+                }
             }
             break;
         case GM_NATIVE_PM4_OP_RELEASE_MEM:

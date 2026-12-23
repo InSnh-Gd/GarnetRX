@@ -207,6 +207,7 @@ __attribute__((visibility("hidden")))
 - (void)sampleCountersInBuffer:(id)sampleBuffer
                  atSampleIndex:(NSUInteger)sampleIndex
                    withBarrier:(BOOL)barrier;
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset;
 
 - (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages;
 - (void)waitForFence:(id)fence beforeStages:(MTLRenderStages)stages;

@@ -34,6 +34,8 @@ enum class NativeGfxDrawKind : uint8_t {
     MeshDirect      = 4u,
     MeshIndirect    = 5u,
     TimestampSample = 6u,
+    OcclusionBegin  = 7u,
+    OcclusionEnd    = 8u,
 };
 
 struct NativeGfxTimestampSample {
@@ -72,6 +74,9 @@ struct NativeGfxDrawCall {
 
     /* In-IB GPU timestamp sample (used when kind == TimestampSample). */
     NativeGfxTimestampSample timestamp = {};
+
+    /* Per-query base GPU VA (16B * rb_count) for OcclusionBegin/OcclusionEnd. */
+    uint64_t occlusion_va = 0ull;
 
     /* Optional per-draw state overrides (dirty-state shadow elides unchanged writes) */
     bool has_viewport = false;

@@ -299,6 +299,66 @@ const gm::native::mtl::CachedMetaGfxPipeline * _Nullable get_stencil_clear_vs_pi
     return &core.metaStencilClearVs;
 }
 
+const gm::native::NativeCompiledKernel * _Nullable get_occlusion_resolve_kernel(
+    gm::native::mtl::GarnetDeviceCore &core,
+    enum radeon_family family,
+    uint32_t rb_count,
+    bool boolean_mode,
+    std::string &out_error) {
+    if (rb_count == 0u || rb_count > 32u) {
+        out_error = "occlusion resolve rb_count must be in [1, 32]";
+        return nullptr;
+    }
+    if (!core.runner || !core.runner->is_initialized()) {
+        out_error = "compute runner unavailable for occlusion resolve kernel";
+        return nullptr;
+    }
+    if (core.metaOcclusionResolveRbCount != rb_count) {
+        core.metaOcclusionResolveCountingReady = false;
+        core.metaOcclusionResolveBooleanReady = false;
+        core.metaOcclusionResolveRbCount = rb_count;
+    }
+    auto &ready = boolean_mode ? core.metaOcclusionResolveBooleanReady
+                               : core.metaOcclusionResolveCountingReady;
+    auto &cached = boolean_mode ? core.metaOcclusionResolveBoolean
+                                : core.metaOcclusionResolveCounting;
+    if (ready) {
+        return &cached;
+    }
+    GmOcclusionResolveOptions opts;
+    opts.rb_count = rb_count;
+    opts.boolean_mode = boolean_mode;
+    opts.record_asm = false;
+    opts.record_ir = false;
+    gm_aco_compiled_shader compiled = gm_nir_meta_occlusion_resolve_gfx12(family, opts);
+    if (!compiled.ok || compiled.code.empty()) {
+        out_error = compiled.error.empty() ? "gm_nir_meta_occlusion_resolve_gfx12 failed" : compiled.error;
+        return nullptr;
+    }
+    gm::native::NativeShaderUploadDesc udesc;
+    udesc.name = boolean_mode ? "gm_meta_occlusion_resolve_bool" : "gm_meta_occlusion_resolve_count";
+    udesc.code = compiled.code.data();
+    udesc.code_dwords = compiled.code.size();
+    udesc.exec_size_bytes = compiled.exec_size;
+    udesc.wave_size = compiled.wave_size ? compiled.wave_size : 64u;
+    udesc.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
+    udesc.num_sgprs = compiled.config.num_sgprs;
+    udesc.num_shared_vgprs = compiled.config.num_shared_vgprs;
+    udesc.spilled_vgprs = compiled.config.spilled_vgprs;
+    udesc.spilled_sgprs = compiled.config.spilled_sgprs;
+    udesc.float_mode = compiled.config.float_mode;
+    udesc.lds_bytes = compiled.config.lds_size;
+    udesc.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    udesc.wgp_mode = compiled.config.wgp_mode;
+    udesc.num_user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
+    udesc.uses_tg_size_sgpr = compiled.uses_tg_size_sgpr;
+    if (!core.runner->upload_compiled_shader(udesc, cached, out_error)) {
+        return nullptr;
+    }
+    ready = true;
+    return &cached;
+}
+
 } // namespace gm::native::render_detail
 
 namespace {

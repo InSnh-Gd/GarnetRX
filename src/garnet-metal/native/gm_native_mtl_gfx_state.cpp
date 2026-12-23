@@ -1757,6 +1757,84 @@ MtlStatus validate_draw_indexed_indirect(uint64_t prim_type,
     return MtlStatus::Ok;
 }
 
+MtlStatus validate_visibility_result_mode(uint64_t mode,
+                                          uint64_t offset,
+                                          bool has_vis_buf,
+                                          uint64_t vis_buf_len,
+                                          std::string &out_error) {
+    if (mode == 0ull /* MTLVisibilityResultModeDisabled */) {
+        return MtlStatus::Ok;
+    }
+    if (mode != 1ull /* Boolean */ && mode != 2ull /* Counting */) {
+        out_error = "invalid MTLVisibilityResultMode";
+        return MtlStatus::InvalidArgument;
+    }
+    if (!has_vis_buf) {
+        out_error = "visibilityResultMode enabled without a render pass visibilityResultBuffer";
+        return MtlStatus::InvalidArgument;
+    }
+    if ((offset & 7ull) != 0ull) {
+        out_error = "visibility result offset must be 8-byte aligned";
+        return MtlStatus::InvalidArgument;
+    }
+    if (offset > vis_buf_len || (vis_buf_len - offset) < 8ull) {
+        out_error = "visibility result offset exceeds visibilityResultBuffer bounds";
+        return MtlStatus::OutOfBounds;
+    }
+    return MtlStatus::Ok;
+}
+
+bool plan_occlusion_resolve_batches(const std::vector<OcclusionQueryRecord> &queries,
+                                    uint32_t rb_count,
+                                    std::vector<OcclusionResolveBatch> &out_batches,
+                                    std::string &out_error) {
+    out_batches.clear();
+    if (rb_count == 0u || rb_count > 32u) {
+        out_error = "occlusion resolve rb_count must be in [1, 32]";
+        return false;
+    }
+    if (queries.empty()) {
+        return true;
+    }
+    const uint64_t qwords_per_query = static_cast<uint64_t>(rb_count) * 2ull;
+    for (size_t i = 0; i < queries.size(); ++i) {
+        const auto &q = queries[i];
+        if ((q.dst_offset_bytes & 7ull) != 0ull) {
+            out_error = "occlusion query destination offset must be 8-byte aligned";
+            return false;
+        }
+        const uint64_t dst_qw = q.dst_offset_bytes >> 3u;
+        if (dst_qw > UINT32_MAX) {
+            out_error = "occlusion query destination qword overflows 32-bit UBO field";
+            return false;
+        }
+        const uint64_t src_qw = static_cast<uint64_t>(q.src_query_index) * qwords_per_query;
+        if (src_qw > UINT32_MAX) {
+            out_error = "occlusion query source qword overflows 32-bit UBO field";
+            return false;
+        }
+        if (!out_batches.empty()) {
+            auto &cur = out_batches.back();
+            const uint64_t exp_dst = static_cast<uint64_t>(cur.dst_base_qword) + cur.query_count;
+            const uint64_t exp_src = static_cast<uint64_t>(cur.src_base_qword) +
+                                     static_cast<uint64_t>(cur.query_count) * qwords_per_query;
+            if (cur.boolean_mode == q.boolean_mode &&
+                dst_qw == exp_dst && src_qw == exp_src &&
+                cur.query_count < UINT32_MAX) {
+                cur.query_count++;
+                continue;
+            }
+        }
+        OcclusionResolveBatch b;
+        b.boolean_mode = q.boolean_mode;
+        b.query_count = 1u;
+        b.dst_base_qword = static_cast<uint32_t>(dst_qw);
+        b.src_base_qword = static_cast<uint32_t>(src_qw);
+        out_batches.push_back(b);
+    }
+    return true;
+}
+
 MtlStatus validate_buf_tex_copy(bool buf_to_tex,
                                 uint64_t buf_len,
                                 uint64_t buf_offset,

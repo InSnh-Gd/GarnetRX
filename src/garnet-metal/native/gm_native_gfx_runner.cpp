@@ -342,6 +342,24 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
             }
             continue;
         }
+        if (d.kind == NativeGfxDrawKind::OcclusionBegin) {
+            if (!gm_native_gfx_emit_set_ctx_reg(
+                    &chain, GM_NATIVE_R_028060_DB_COUNT_CONTROL,
+                    GM_NATIVE_DB_COUNT_CONTROL_GFX12_OCCLUSION_ON) ||
+                !gm_native_gfx_emit_zpass_done(&chain, d.occlusion_va)) {
+                out_error = "in-IB GFX occlusion begin failed (invalid VA or IB overflow)";
+                return false;
+            }
+            continue;
+        }
+        if (d.kind == NativeGfxDrawKind::OcclusionEnd) {
+            if (!gm_native_gfx_emit_zpass_done(&chain, d.occlusion_va + 8ull) ||
+                !gm_native_gfx_emit_set_ctx_reg(&chain, GM_NATIVE_R_028060_DB_COUNT_CONTROL, 0u)) {
+                out_error = "in-IB GFX occlusion end failed (invalid VA or IB overflow)";
+                return false;
+            }
+            continue;
+        }
         if (d.has_viewport && !gm_native_gfx_encoder_set_viewport(&enc, 0u, &d.viewport)) {
             out_error = "per-draw set_viewport failed";
             return false;
@@ -418,6 +436,8 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
         bool ok = false;
         switch (d.kind) {
         case NativeGfxDrawKind::TimestampSample:
+        case NativeGfxDrawKind::OcclusionBegin:
+        case NativeGfxDrawKind::OcclusionEnd:
             ok = true;
             break;
         case NativeGfxDrawKind::Auto:

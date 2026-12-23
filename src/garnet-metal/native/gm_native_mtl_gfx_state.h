@@ -498,6 +498,33 @@ MtlStatus validate_draw_indexed_indirect(uint64_t prim_type,
                                          uint64_t &out_eff_indirect_va,
                                          std::string &out_error);
 
+/* ---- Occlusion / visibility result validation & resolve batch planning ---- */
+MtlStatus validate_visibility_result_mode(uint64_t mode,
+                                          uint64_t offset,
+                                          bool has_vis_buf,
+                                          uint64_t vis_buf_len,
+                                          std::string &out_error);
+
+struct OcclusionQueryRecord {
+    bool     boolean_mode = false;
+    uint64_t dst_offset_bytes = 0ull;
+    uint32_t src_query_index = 0u;
+};
+
+struct OcclusionResolveBatch {
+    bool     boolean_mode = false;
+    uint32_t query_count = 0u;
+    uint32_t dst_base_qword = 0u;
+    uint32_t src_base_qword = 0u;
+};
+
+/* Coalesce consecutive same-mode contiguous occlusion queries into compute resolve
+ * batches matching gm_nir_meta_occlusion_resolve_gfx12 UBO layout. */
+bool plan_occlusion_resolve_batches(const std::vector<OcclusionQueryRecord> &queries,
+                                    uint32_t rb_count,
+                                    std::vector<OcclusionResolveBatch> &out_batches,
+                                    std::string &out_error);
+
 /* ---- Linear texture<->buffer & texture<->texture blit validation ---- */
 struct BufTexCopyValidation {
     bool     is_noop          = false;

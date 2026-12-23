@@ -82,6 +82,12 @@ struct GarnetDeviceCore {
     std::unordered_map<uint64_t, CachedMetaGfxPipeline> metaClearCache;
     std::unordered_map<uint64_t, CachedMetaGfxPipeline> metaResolveCache;
     CachedMetaGfxPipeline metaStencilClearVs = {};
+    /* Cached GFX12 occlusion-query resolve compute kernels (guarded by runnerMutex). */
+    gm::native::NativeCompiledKernel metaOcclusionResolveCounting = {};
+    gm::native::NativeCompiledKernel metaOcclusionResolveBoolean = {};
+    bool metaOcclusionResolveCountingReady = false;
+    bool metaOcclusionResolveBooleanReady = false;
+    uint32_t metaOcclusionResolveRbCount = 0u;
     gm::native::NativeSurfaceContext surfaceCtx;
     bool surfaceCtxReady = false;
     gm::native::NativeIoAccelNegCache ioAccelNegCache;

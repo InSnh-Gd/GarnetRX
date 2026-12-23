@@ -71,6 +71,16 @@ const gm::native::mtl::CachedMetaGfxPipeline * _Nullable get_stencil_clear_vs_pi
     enum radeon_family family,
     std::string &out_error);
 
+/* Caller holds core.runnerMutex. Lazily compiles and uploads the GFX12 occlusion-query
+ * resolve compute kernel for the runtime active render-backend count. */
+__attribute__((visibility("hidden")))
+const gm::native::NativeCompiledKernel * _Nullable get_occlusion_resolve_kernel(
+    gm::native::mtl::GarnetDeviceCore &core,
+    enum radeon_family family,
+    uint32_t rb_count,
+    bool boolean_mode,
+    std::string &out_error);
+
 } // namespace gm::native::render_detail
 
 NS_ASSUME_NONNULL_END

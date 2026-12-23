@@ -10,6 +10,7 @@
 #import "gm_native_objc_counters.h"
 #import "gm_native_objc_ift.h"
 #import "gm_native_objc_mesh.h"
+#import "gm_native_objc_objects_internal.h"
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sparse.h"
 #import "gm_native_objc_sync.h"
@@ -31,6 +32,7 @@
 namespace {
 
 using gm::native::render_detail::get_clear_meta_pipeline;
+using gm::native::render_detail::get_occlusion_resolve_kernel;
 using gm::native::render_detail::get_resolve_meta_pipeline;
 using gm::native::render_detail::get_stencil_clear_vs_pipeline;
 using gm::native::render_detail::kStageTableAllocBytes;
@@ -65,6 +67,7 @@ struct RecordedDraw {
     GarnetNativeMeshRenderPipelineState *meshPipeline = nil;
     GarnetNativeCounterSampleBuffer *sampleBuffer = nil;
     NSUInteger sampleIndex = 0u;
+    uint32_t occlusionQueryIndex = 0u;
     gm::native::NativeGfxDrawCall call;
     gm_native_gfx_viewport_t viewport = {};
     gm_native_gfx_scissor_t scissor = {};
@@ -160,6 +163,30 @@ static bool render_arena_alloc_chunk(void *ctx,
     return true;
 }
 
+struct OcclusionScratchState {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
+    std::vector<gm::native::mtl::OcclusionQueryRecord> queries;
+    GarnetNativeBuffer *visBuf = nil;
+    enum radeon_family gfxFamily = CHIP_GFX1200;
+    uint32_t rbCount = 0u;
+    gm::native::NativeBuffer scratchBo = {};
+
+    ~OcclusionScratchState() {
+        if (scratchBo.gpu_va != 0ull && core) {
+            std::lock_guard<std::mutex> runLock(core->runnerMutex);
+            if (core->runner) {
+                core->runner->free_buffer(scratchBo);
+            }
+        }
+    }
+};
+
+static inline bool is_pseudo_draw_kind(gm::native::NativeGfxDrawKind kind) {
+    return kind == gm::native::NativeGfxDrawKind::TimestampSample ||
+           kind == gm::native::NativeGfxDrawKind::OcclusionBegin ||
+           kind == gm::native::NativeGfxDrawKind::OcclusionEnd;
+}
+
 static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     gm_native_gfx_depth_stencil_state_t ds = {};
     ds.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
@@ -220,6 +247,11 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     std::shared_ptr<RenderEncoderPools> _pools;
     std::vector<gm::native::mtl::PassSampleRequest> _startSampleTimestamps;
     std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
+    GarnetNativeBuffer *_visResultBuffer;
+    std::vector<gm::native::mtl::OcclusionQueryRecord> _occQueries;
+    bool _occQueryActive;
+    uint32_t _occCurrentQueryIdx;
+    bool _occCurrentEmittedBegin;
     BOOL _ended;
 }
 
@@ -373,6 +405,20 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         return nil;
     }
 
+    GarnetNativeBuffer *visBuf = nil;
+    if (rpd.visibilityResultBuffer) {
+        if (![rpd.visibilityResultBuffer isKindOfClass:[GarnetNativeBuffer class]] ||
+            [(GarnetNativeBuffer *)rpd.visibilityResultBuffer device] != device) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, @"visibilityResultBuffer must be a same-device GarnetNativeBuffer");
+            }
+            return nil;
+        }
+        visBuf = static_cast<GarnetNativeBuffer *>(rpd.visibilityResultBuffer);
+        [cmdBuf gmRetainInFlight:visBuf];
+    }
+
     _cmdBuf = cmdBuf;
     _core = [cmdBuf gmCore];
     _device = device;
@@ -397,6 +443,10 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     _pools->clear_keep_capacity();
     _startSampleTimestamps = std::move(startSamples);
     _endSampleTimestamps = std::move(endSamples);
+    _visResultBuffer = visBuf;
+    _occQueryActive = false;
+    _occCurrentQueryIdx = 0u;
+    _occCurrentEmittedBegin = false;
     _ended = NO;
     return self;
 }
@@ -1186,6 +1236,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             5, [NSString stringWithUTF8String:perr.c_str()])];
         return;
     }
+    [self gmEnsureOcclusionBeginEmitted];
     _pools->draws.emplace_back();
     RecordedDraw &d = _pools->draws.back();
     d.retainedBuffers = _pools->bufPool.begin_slice();
@@ -1273,6 +1324,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             5, @"indirect mesh buffer address/offset overflow or misalignment")];
         return;
     }
+    [self gmEnsureOcclusionBeginEmitted];
     _pools->draws.emplace_back();
     RecordedDraw &d = _pools->draws.back();
     d.retainedBuffers = _pools->bufPool.begin_slice();
@@ -1436,6 +1488,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
     if (vertexCount == 0 || instanceCount == 0) return;
 
+    [self gmEnsureOcclusionBeginEmitted];
     _pools->draws.emplace_back();
     RecordedDraw &d = _pools->draws.back();
     d.retainedBuffers = _pools->bufPool.begin_slice();
@@ -1513,6 +1566,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
     if (indexCount == 0 || instanceCount == 0) return;
 
+    [self gmEnsureOcclusionBeginEmitted];
     _pools->draws.emplace_back();
     RecordedDraw &d = _pools->draws.back();
     d.retainedBuffers = _pools->bufPool.begin_slice();
@@ -1558,6 +1612,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         return;
     }
 
+    [self gmEnsureOcclusionBeginEmitted];
     _pools->draws.emplace_back();
     RecordedDraw &d = _pools->draws.back();
     d.retainedBuffers = _pools->bufPool.begin_slice();
@@ -1612,6 +1667,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         return;
     }
 
+    [self gmEnsureOcclusionBeginEmitted];
     _pools->draws.emplace_back();
     RecordedDraw &d = _pools->draws.back();
     d.retainedBuffers = _pools->bufPool.begin_slice();
@@ -1658,6 +1714,70 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     d.call.timestamp.with_barrier = (barrier == YES);
     d.call.timestamp.inv_l2 = false;
     [_cmdBuf gmRetainInFlight:csb];
+}
+
+- (void)gmEnsureOcclusionBeginEmitted {
+    if (!_occQueryActive || _occCurrentEmittedBegin || !_pools) {
+        return;
+    }
+    _pools->draws.emplace_back();
+    RecordedDraw &q = _pools->draws.back();
+    q.occlusionQueryIndex = _occCurrentQueryIdx;
+    q.call.kind = gm::native::NativeGfxDrawKind::OcclusionBegin;
+    _occCurrentEmittedBegin = true;
+}
+
+- (void)gmCloseActiveOcclusionQuery {
+    if (!_occQueryActive) {
+        return;
+    }
+    if (_occCurrentEmittedBegin && _pools) {
+        _pools->draws.emplace_back();
+        RecordedDraw &q = _pools->draws.back();
+        q.occlusionQueryIndex = _occCurrentQueryIdx;
+        q.call.kind = gm::native::NativeGfxDrawKind::OcclusionEnd;
+    }
+    _occQueryActive = false;
+    _occCurrentEmittedBegin = false;
+}
+
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+    if (_ended) {
+        return;
+    }
+    std::string verr;
+    const auto st = gm::native::mtl::validate_visibility_result_mode(
+        static_cast<uint64_t>(mode),
+        static_cast<uint64_t>(offset),
+        _visResultBuffer != nil,
+        _visResultBuffer ? static_cast<uint64_t>(_visResultBuffer.length) : 0ull,
+        verr);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            status_code(st), [NSString stringWithUTF8String:verr.c_str()])];
+        return;
+    }
+    if (_occQueryActive && mode != MTLVisibilityResultModeDisabled &&
+        _occCurrentQueryIdx < _occQueries.size()) {
+        const auto &cur = _occQueries[_occCurrentQueryIdx];
+        if (cur.boolean_mode == (mode == MTLVisibilityResultModeBoolean) &&
+            cur.dst_offset_bytes == static_cast<uint64_t>(offset)) {
+            return;
+        }
+    }
+    [self gmCloseActiveOcclusionQuery];
+    if (mode == MTLVisibilityResultModeDisabled) {
+        return;
+    }
+    const uint32_t qidx = static_cast<uint32_t>(_occQueries.size());
+    gm::native::mtl::OcclusionQueryRecord rec;
+    rec.boolean_mode = (mode == MTLVisibilityResultModeBoolean);
+    rec.dst_offset_bytes = static_cast<uint64_t>(offset);
+    rec.src_query_index = qidx;
+    _occQueries.push_back(rec);
+    _occQueryActive = true;
+    _occCurrentQueryIdx = qidx;
+    _occCurrentEmittedBegin = false;
 }
 
 - (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages {
@@ -1708,6 +1828,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
 - (void)endEncoding {
     if (_ended) return;
+    [self gmCloseActiveOcclusionQuery];
     _ended = YES;
 
     auto core = _core;
@@ -1725,6 +1846,15 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     auto updateFences = std::move(_pendingUpdateFences);
     auto startSamples = std::move(_startSampleTimestamps);
     auto endSamples = std::move(_endSampleTimestamps);
+    std::shared_ptr<OcclusionScratchState> occState;
+    if (!_occQueries.empty() && _visResultBuffer != nil && core) {
+        occState = std::make_shared<OcclusionScratchState>();
+        occState->core = core;
+        occState->queries = std::move(_occQueries);
+        occState->visBuf = _visResultBuffer;
+    } else {
+        _occQueries.clear();
+    }
 
     bool hasTaskDraws = false;
     if (pools) {
@@ -1835,7 +1965,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     allSamples.push_back({draws[di].sampleBuffer, draws[di].sampleIndex,
                                           draws[di].call.timestamp.dst_gpu_va});
                 }
-            } else if (!hasRealDraw) {
+            } else if (!is_pseudo_draw_kind(draws[di].call.kind) && !hasRealDraw) {
                 firstDrawIdx = di;
                 hasRealDraw = true;
             }
@@ -1843,7 +1973,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         for (const auto &s : endSamples) allSamples.push_back(s);
 
         if (!hasRealDraw && gpuClearColorMask == 0u && !needGpuDepthClear &&
-            !needGpuStencilClear && !anyResolve && allSamples.empty()) {
+            !needGpuStencilClear && !anyResolve && allSamples.empty() && !occState) {
             /* Never silently drop pending timeline waits on an empty render pass. */
             for (const auto &kw : submitCtx.timeline_waits) {
                 if (!kw.event) continue;
@@ -1888,26 +2018,81 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 gfxFamily = ri->family;
                 isChipRev0 = (ri->gfx_level == GFX12 && ri->chip_rev == 0u);
             }
-            hizInitAllowed = envHizEnabled && !isChipRev0 && effDepthTex != nil &&
-                             [effDepthTex gmHasHiZ] &&
-                             effDepthTex.pixelFormat != MTLPixelFormatStencil8;
-            if (hizInitAllowed && [effDepthTex gmHiZNeedsInit]) {
-                const auto &dsl = [effDepthTex gmSurfaceLayout];
-                const uint64_t hizVA = [effDepthTex gmHiZGpuVA];
-                if (core->runner && dsl.hiz_size > 0u && hizVA != 0ull) {
-                    const auto fres = core->runner->run_sdma_const_fills(
-                        {{hizVA, dsl.hiz_size, GM_NATIVE_GFX12_HIZ_INITIAL_VALUE}});
-                    if (!fres.ok) {
-                        return gm::native::mtl::make_native_objc_error(
-                            4, [NSString stringWithFormat:@"GFX12 HiZ SDMA clear failed: %s",
-                                                          fres.error.c_str()]);
-                    }
-                    [effDepthTex gmSetHiZValid:YES];
+            if (occState) {
+                uint32_t rbCount = 0u;
+                if (core->runner && core->runner->radeon_info()) {
+                    const auto *ri = core->runner->radeon_info();
+                    rbCount = ri->max_render_backends;
                 }
-            } else if (!hizInitAllowed && effDepthTex != nil &&
-                       (needGpuDepthClear || !draws.empty())) {
-                [effDepthTex gmInvalidateHiZ];
+                if (rbCount == 0u) {
+                    rbCount = (gfxFamily == CHIP_GFX1201) ? 16u : 8u;
+                }
+                const uint64_t perQueryBytes = gm_native_occlusion_query_bytes(rbCount);
+                if (perQueryBytes == 0ull || !core->runner || !core->runner->is_initialized() ||
+                    occState->queries.size() > (UINT64_MAX / perQueryBytes)) {
+                    return gm::native::mtl::make_native_objc_error(
+                        2, @"occlusion query scratch sizing invalid or compute runner unavailable");
+                }
+                const uint64_t scratchBytes = perQueryBytes * occState->queries.size();
+                std::string sErr;
+                if (!core->runner->alloc_buffer(scratchBytes, /*prefer_vram=*/false,
+                                                occState->scratchBo, sErr) ||
+                    !occState->scratchBo.cpu || occState->scratchBo.gpu_va == 0ull ||
+                    (occState->scratchBo.gpu_va & 7ull) != 0ull) {
+                    if (occState->scratchBo.gpu_va != 0ull) {
+                        core->runner->free_buffer(occState->scratchBo);
+                    }
+                    return gm::native::mtl::make_native_objc_error(
+                        4, [NSString stringWithFormat:@"occlusion scratch alloc failed: %s", sErr.c_str()]);
+                }
+                std::memset(occState->scratchBo.cpu, 0, static_cast<size_t>(scratchBytes));
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                occState->gfxFamily = gfxFamily;
+                occState->rbCount = rbCount;
             }
+            const bool skipGfxSubmit =
+                !hasRealDraw && gpuClearColorMask == 0u && !needGpuDepthClear &&
+                !needGpuStencilClear && !anyResolve && allSamples.empty();
+            if (!skipGfxSubmit) {
+                hizInitAllowed = envHizEnabled && !isChipRev0 && effDepthTex != nil &&
+                                 [effDepthTex gmHasHiZ] &&
+                                 effDepthTex.pixelFormat != MTLPixelFormatStencil8;
+                if (hizInitAllowed && [effDepthTex gmHiZNeedsInit]) {
+                    const auto &dsl = [effDepthTex gmSurfaceLayout];
+                    const uint64_t hizVA = [effDepthTex gmHiZGpuVA];
+                    if (core->runner && dsl.hiz_size > 0u && hizVA != 0ull) {
+                        const auto fres = core->runner->run_sdma_const_fills(
+                            {{hizVA, dsl.hiz_size, GM_NATIVE_GFX12_HIZ_INITIAL_VALUE}});
+                        if (!fres.ok) {
+                            return gm::native::mtl::make_native_objc_error(
+                                4, [NSString stringWithFormat:@"GFX12 HiZ SDMA clear failed: %s",
+                                                              fres.error.c_str()]);
+                        }
+                        [effDepthTex gmSetHiZValid:YES];
+                    }
+                } else if (!hizInitAllowed && effDepthTex != nil &&
+                           (needGpuDepthClear || hasRealDraw)) {
+                    [effDepthTex gmInvalidateHiZ];
+                }
+            }
+        }
+        if (!hasRealDraw && gpuClearColorMask == 0u && !needGpuDepthClear &&
+            !needGpuStencilClear && !anyResolve && allSamples.empty()) {
+            for (const auto &kw : submitCtx.timeline_waits) {
+                if (!kw.event) continue;
+                const auto ws = kw.event->wait(kw.value, 10000000000ull, nullptr);
+                if (ws != gm::native::TimelineWaitStatus::Satisfied) {
+                    return gm::native::mtl::make_native_objc_error(
+                        4, [NSString stringWithFormat:@"empty render pass timeline wait failed (%u)",
+                                                      static_cast<unsigned>(ws)]);
+                }
+            }
+            for (const auto &ct : colors) {
+                if (ct.enabled && ct.texture && [ct.texture gmHasIoSurface]) {
+                    [ct.texture gmSyncToIoSurfaceWithError:nil];
+                }
+            }
+            return nil;
         }
 
         /* 2. Ensure NativeGfxRunner is live and acquire an isolated RenderStageArena lease. */
@@ -2194,7 +2379,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             }
 
             for (size_t di = 0; di < draws.size(); ++di) {
-                if (draws[di].call.kind == gm::native::NativeGfxDrawKind::TimestampSample) {
+                if (is_pseudo_draw_kind(draws[di].call.kind)) {
                     continue;
                 }
                 const BOOL hasFrag = draws[di].meshPipeline
@@ -2237,6 +2422,19 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 const auto &rd = draws[di];
                 if (rd.call.kind == gm::native::NativeGfxDrawKind::TimestampSample) {
                     pools->scratchMainDraws.push_back(rd.call);
+                    continue;
+                }
+                if (rd.call.kind == gm::native::NativeGfxDrawKind::OcclusionBegin ||
+                    rd.call.kind == gm::native::NativeGfxDrawKind::OcclusionEnd) {
+                    if (!occState || occState->scratchBo.gpu_va == 0ull || occState->rbCount == 0u) {
+                        return gm::native::mtl::make_native_objc_error(
+                            4, @"occlusion query scratch buffer missing during render encode");
+                    }
+                    gm::native::NativeGfxDrawCall qcall = rd.call;
+                    qcall.occlusion_va = occState->scratchBo.gpu_va +
+                                         static_cast<uint64_t>(rd.occlusionQueryIndex) *
+                                             gm_native_occlusion_query_bytes(occState->rbCount);
+                    pools->scratchMainDraws.push_back(std::move(qcall));
                     continue;
                 }
                 gm::native::NativeGfxDrawCall call = rd.call;
@@ -2613,6 +2811,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                      * gmWaitTickets: confirms retirement; quarantined forever on unconfirmed. */
                     leaseGuard.transferred = true;
                     auto asyncCore = core;
+                    auto asyncOcc = occState;
                     __block auto asyncLease = lease;
                     submitOut.post_retire_block = [^(BOOL confirmed) {
                         if (confirmed) {
@@ -2620,6 +2819,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                             for (GarnetNativeTexture *tex : ioSyncTextures) {
                                 [tex gmSyncToIoSurfaceWithError:nil];
                             }
+                        } else if (asyncOcc) {
+                            /* Never free scratch VRAM while GPU retirement is unconfirmed. */
+                            asyncOcc->scratchBo = {};
                         }
                         std::lock_guard<std::mutex> gLock(asyncCore->gfxMutex);
                         asyncCore->renderArenaPool.release(asyncLease, confirmed != NO);
@@ -2657,6 +2859,101 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         }
         return nil;
     } hasTaskDraws:(hasTaskDraws ? YES : NO)];
+
+    if (occState) {
+        GarnetNativeCommandBuffer *occCmdBuf = _cmdBuf;
+        [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable () {
+            if (!occState->core || !occState->visBuf ||
+                occState->rbCount == 0u || occState->rbCount > 32u ||
+                occState->scratchBo.gpu_va == 0ull) {
+                return gm::native::mtl::make_native_objc_error(
+                    4, @"occlusion resolve state incomplete");
+            }
+            std::vector<gm::native::mtl::OcclusionResolveBatch> batches;
+            std::string perr;
+            if (!gm::native::mtl::plan_occlusion_resolve_batches(
+                    occState->queries, occState->rbCount, batches, perr)) {
+                return gm::native::mtl::make_native_objc_error(
+                    5, [NSString stringWithUTF8String:perr.c_str()]);
+            }
+            if (batches.empty()) {
+                return nil;
+            }
+            const uint64_t visVA = [occState->visBuf gmBaseGpuVA];
+            if (visVA == 0ull) {
+                return gm::native::mtl::make_native_objc_error(
+                    4, @"visibilityResultBuffer GPU VA unavailable");
+            }
+            std::lock_guard<std::mutex> runLock(occState->core->runnerMutex);
+            if (!occState->core->runner || !occState->core->runner->is_initialized()) {
+                return gm::native::mtl::make_native_objc_error(
+                    2, @"compute runner unavailable for occlusion resolve");
+            }
+            gm::native::NativeBuffer paramsBo = {};
+            const uint64_t paramsBytes = static_cast<uint64_t>(batches.size()) * 256ull;
+            if (!occState->core->runner->alloc_buffer(
+                    paramsBytes, /*prefer_vram=*/false, paramsBo, perr) ||
+                !paramsBo.cpu || paramsBo.gpu_va == 0ull) {
+                if (paramsBo.gpu_va != 0ull) {
+                    occState->core->runner->free_buffer(paramsBo);
+                }
+                return gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"occlusion params alloc failed: %s", perr.c_str()]);
+            }
+            struct ParamsGuard {
+                gm::native::NativeComputeRunner *runner;
+                gm::native::NativeBuffer &bo;
+                ~ParamsGuard() {
+                    if (runner && bo.gpu_va != 0ull) {
+                        runner->free_buffer(bo);
+                    }
+                }
+            } paramsGuard{occState->core->runner.get(), paramsBo};
+
+            std::vector<gm::native::NativeDispatchSpec> dispatches;
+            dispatches.reserve(batches.size());
+            for (size_t bi = 0; bi < batches.size(); ++bi) {
+                const auto &b = batches[bi];
+                const uint32_t ubo[4] = {b.query_count, b.dst_base_qword, b.src_base_qword, 0u};
+                std::memcpy(static_cast<uint8_t *>(paramsBo.cpu) + bi * 256u, ubo, sizeof(ubo));
+                const auto *k = get_occlusion_resolve_kernel(
+                    *occState->core, occState->gfxFamily, occState->rbCount, b.boolean_mode, perr);
+                if (!k) {
+                    return gm::native::mtl::make_native_objc_error(
+                        3, [NSString stringWithFormat:@"occlusion resolve kernel failed: %s", perr.c_str()]);
+                }
+                gm::native::NativeDispatchSpec ds;
+                ds.kernel = k;
+                ds.threads[0] = 64u;
+                ds.threads[1] = 1u;
+                ds.threads[2] = 1u;
+                ds.groups[0] = (b.query_count + 63u) / 64u;
+                ds.groups[1] = 1u;
+                ds.groups[2] = 1u;
+                ds.buffer_vas = {occState->scratchBo.gpu_va, visVA, paramsBo.gpu_va + bi * 256ull};
+                ds.buffer_access_flags = {
+                    GM_NATIVE_HAZARD_ACCESS_READ,
+                    GM_NATIVE_HAZARD_ACCESS_WRITE,
+                    GM_NATIVE_HAZARD_ACCESS_READ,
+                };
+                dispatches.push_back(std::move(ds));
+            }
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            const auto rres = occState->core->runner->run_dispatches(dispatches, 10000000000ull);
+            if (!rres.ok) {
+                /* Quarantine scratch & params BOs while GPU completion is unconfirmed. */
+                paramsBo = {};
+                occState->scratchBo = {};
+                if (occCmdBuf) {
+                    [occCmdBuf gmMarkRetirementUnconfirmed];
+                }
+                return gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"occlusion resolve dispatch failed: %s", rres.error.c_str()]);
+            }
+            occState->core->runner->free_buffer(occState->scratchBo);
+            return nil;
+        }];
+    }
 
     for (const auto &uf : updateFences) {
         [_cmdBuf gmAppendSignalFence:uf.first generation:uf.second];

@@ -671,6 +671,59 @@ static int test_draw_indirect_validation() {
     return 0;
 }
 
+static int test_occlusion_query_validation_and_resolve_planner() {
+    ++g_tests_run;
+    std::string err;
+
+    /* 1. validate_visibility_result_mode truth table. */
+    CHECK(validate_visibility_result_mode(0ull, 0ull, false, 0ull, err) == MtlStatus::Ok);
+    CHECK(validate_visibility_result_mode(0ull, 123ull, false, 0ull, err) == MtlStatus::Ok);
+    CHECK(validate_visibility_result_mode(1ull, 0ull, true, 8ull, err) == MtlStatus::Ok);
+    CHECK(validate_visibility_result_mode(2ull, 16ull, true, 24ull, err) == MtlStatus::Ok);
+    /* Fail-closed cases: nil buffer, unaligned, out-of-bounds, overflow, invalid mode. */
+    CHECK(validate_visibility_result_mode(1ull, 0ull, false, 64ull, err) == MtlStatus::InvalidArgument);
+    CHECK(validate_visibility_result_mode(2ull, 4ull, true, 64ull, err) == MtlStatus::InvalidArgument);
+    CHECK(validate_visibility_result_mode(1ull, 60ull, true, 64ull, err) == MtlStatus::InvalidArgument);
+    CHECK(validate_visibility_result_mode(2ull, 64ull, true, 64ull, err) == MtlStatus::OutOfBounds);
+    CHECK(validate_visibility_result_mode(1ull, UINT64_MAX - 7ull, true, UINT64_MAX, err) == MtlStatus::OutOfBounds);
+    CHECK(validate_visibility_result_mode(1ull, UINT64_MAX - 8ull, true, UINT64_MAX - 2ull, err) == MtlStatus::InvalidArgument);
+    CHECK(validate_visibility_result_mode(3ull, 0ull, true, 64ull, err) == MtlStatus::InvalidArgument);
+
+    /* 2. plan_occlusion_resolve_batches: empty, rb_count bounds, unaligned, mixed coalescing. */
+    std::vector<OcclusionResolveBatch> batches;
+    CHECK(plan_occlusion_resolve_batches({}, 8u, batches, err) && batches.empty());
+    CHECK(!plan_occlusion_resolve_batches({}, 0u, batches, err));
+    CHECK(!plan_occlusion_resolve_batches({}, 33u, batches, err));
+
+    std::vector<OcclusionQueryRecord> bad_align = {{false, 4ull, 0u}};
+    CHECK(!plan_occlusion_resolve_batches(bad_align, 8u, batches, err));
+
+    /* Contiguous Counting (0,1), switched Boolean (2,3), disjoint Counting (4 @ offset 64). */
+    std::vector<OcclusionQueryRecord> mixed = {
+        {false, 0ull,  0u},
+        {false, 8ull,  1u},
+        {true,  16ull, 2u},
+        {true,  24ull, 3u},
+        {false, 64ull, 4u},
+    };
+    /* GFX1200 (8 RB -> 16 qwords per query) */
+    CHECK(plan_occlusion_resolve_batches(mixed, 8u, batches, err));
+    CHECK(batches.size() == 3u);
+    CHECK(!batches[0].boolean_mode && batches[0].query_count == 2u &&
+          batches[0].dst_base_qword == 0u && batches[0].src_base_qword == 0u);
+    CHECK(batches[1].boolean_mode && batches[1].query_count == 2u &&
+          batches[1].dst_base_qword == 2u && batches[1].src_base_qword == 32u);
+    CHECK(!batches[2].boolean_mode && batches[2].query_count == 1u &&
+          batches[2].dst_base_qword == 8u && batches[2].src_base_qword == 64u);
+
+    /* GFX1201 (16 RB -> 32 qwords per query) */
+    CHECK(plan_occlusion_resolve_batches(mixed, 16u, batches, err));
+    CHECK(batches.size() == 3u);
+    CHECK(batches[1].src_base_qword == 64u);
+    CHECK(batches[2].src_base_qword == 128u);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -686,6 +739,7 @@ int main() {
     rc |= test_clear_color_all_formats_and_edges();
     rc |= test_gfx_extensions_dualsrc_mrt_and_viewport_bounds();
     rc |= test_draw_indirect_validation();
+    rc |= test_occlusion_query_validation_and_resolve_planner();
     if (rc == 0) {
         std::printf("test_native_m5_gfx_state: PASS (%d tests)\n", g_tests_run);
     }
