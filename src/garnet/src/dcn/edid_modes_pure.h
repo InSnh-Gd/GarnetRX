@@ -718,7 +718,7 @@ inline size_t forEachDisplayIdTiming(const uint8_t *ext, Fn &&fn,
     if (!ext || maxOut == 0u || ext[0] != 0x70u || !blockChecksumOk(ext)) return 0u;
     const uint8_t version = ext[1];
     const bool isV2 = (version >= 0x20u);
-    if (!isV2 && version != 0x12u && version != 0x13u) return 0u;
+    if (!isV2 && (version < 0x10u || version > 0x13u)) return 0u;
     const size_t payloadBytes = ext[2];
     const size_t end = 5u + payloadBytes;
     if (end >= BlockSize - 1u) return 0u;
@@ -796,25 +796,36 @@ inline size_t forEachDisplayIdTiming(const uint8_t *ext, Fn &&fn,
                 }
             }
         } else if (isV2 && (tag == 0x24u || tag == 0x2Au)) {
-            // DisplayID 2.0 Type IX (0x24, 6 B/entry) & Type X (0x2A, 6+(rev&7) B/entry) formula timings.
-            const size_t entrySize = (tag == 0x2Au) ? (6u + static_cast<size_t>(rev & 0x07u)) : 6u;
-            if (entrySize >= 6u && bytes >= entrySize && (bytes % entrySize) == 0u) {
+            // DisplayID 2.0 Type IX (0x24, 6 B/entry) & Type X (0x2A, 6 + rev bits 6:4, at most 8)
+            // formula timings.
+            const size_t entrySize = (tag == 0x2Au) ? (6u + static_cast<size_t>((rev >> 4) & 0x07u)) : 6u;
+            if (entrySize <= 8u && bytes >= entrySize && (bytes % entrySize) == 0u) {
                 for (size_t off = 0u; off < bytes && count < cap; off += entrySize) {
                     const uint8_t *e = ext + body + off;
                     const uint8_t opt = e[0];
-                    const uint8_t stereo = static_cast<uint8_t>(opt & 0xC0u);
-                    if (stereo == 0x40u || stereo == 0xC0u) continue;
+                    const uint8_t stereo = static_cast<uint8_t>(opt & 0x60u);
+                    if (stereo == 0x20u || stereo == 0x60u) continue;
                     const uint8_t formula = static_cast<uint8_t>(opt & 0x07u);
-                    const bool fractional = (opt & 0x10u) != 0u;
+                    const bool rb3 = tag == 0x2Au && formula == 3u;
+                    // With CVT-RB3, bit 4 selects a 160 px base blank instead of 1000/1001.
+                    const bool fractional = !rb3 && (opt & 0x10u) != 0u;
                     const uint32_t width = static_cast<uint32_t>(readLe16(e + 1)) + 1u;
                     const uint32_t height = static_cast<uint32_t>(readLe16(e + 3)) + 1u;
-                    const uint32_t refreshHz = static_cast<uint32_t>(e[5]) + 1u;
+                    uint32_t refreshHz = static_cast<uint32_t>(e[5]) + 1u;
+                    if (entrySize >= 7u) refreshHz += static_cast<uint32_t>(e[6] & 0x03u) << 8;
                     if (width < 320u || width > MaxModeWidth || height < 200u || height > MaxModeHeight) continue;
+                    // The 300 us minimum-vblank variant is not synthesized.
+                    if (rb3 && entrySize >= 8u && (e[7] & 0x01u) != 0u) continue;
                     uint32_t extraHBlankPx = 0u;
                     uint32_t extraVbiUs = 0u;
-                    if (tag == 0x2Au && entrySize >= 7u && formula == 3u) {
-                        extraHBlankPx = static_cast<uint32_t>(e[6] & 0x07u) * 8u;
-                        extraVbiUs = static_cast<uint32_t>((e[6] >> 3) & 0x0Fu) * 35u;
+                    if (rb3 && entrySize >= 7u) {
+                        const uint32_t delta = (e[6] >> 2) & 0x07u;
+                        if ((opt & 0x10u) == 0u) extraHBlankPx = delta * 8u;
+                        else extraHBlankPx = 80u + ((delta <= 5u) ? delta * 8u : 0u) -
+                                             ((delta > 5u) ? (delta - 5u) * 8u : 0u);
+                        extraVbiUs = static_cast<uint32_t>((e[6] >> 5) & 0x07u) * 35u;
+                    } else if (rb3 && (opt & 0x10u) != 0u) {
+                        extraHBlankPx = 80u;
                     }
                     DetailedTiming t = makeCvtRbTiming(width, height, refreshHz,
                                                        /*rb1=*/(formula == 1u),
@@ -860,12 +871,12 @@ inline size_t forEachDisplayIdTiming(const uint8_t *ext, Fn &&fn,
                     t.pixelClockHz = (static_cast<uint64_t>(readLe24(e)) + 1ULL) * 10000ULL;
                     t.width = ((static_cast<uint32_t>(hWord & 0x1FFu)) + 1u) * 8u;
                     t.hBlank = ((static_cast<uint32_t>((hWord >> 9) & 0x7Fu)) + 1u) * 8u;
-                    t.hSyncOffset = (static_cast<uint32_t>(e[6] & 0x0Fu) + 1u) * 8u;
-                    t.hSyncWidth = (static_cast<uint32_t>((e[6] >> 4) & 0x0Fu) + 1u) * 8u;
+                    t.hSyncOffset = (static_cast<uint32_t>((e[6] >> 4) & 0x0Fu) + 1u) * 8u;
+                    t.hSyncWidth = (static_cast<uint32_t>(e[6] & 0x0Fu) + 1u) * 8u;
                     t.height = static_cast<uint32_t>(readLe16(e + 7) & 0x0FFFu) + 1u;
                     t.vBlank = static_cast<uint32_t>(e[9]) + 1u;
-                    t.vSyncOffset = static_cast<uint32_t>(e[10] & 0x0Fu) + 1u;
-                    t.vSyncWidth = static_cast<uint32_t>((e[10] >> 4) & 0x0Fu) + 1u;
+                    t.vSyncOffset = static_cast<uint32_t>((e[10] >> 4) & 0x0Fu) + 1u;
+                    t.vSyncWidth = static_cast<uint32_t>(e[10] & 0x0Fu) + 1u;
                     t.hPositive = (opt & 0x08u) != 0u;
                     t.vPositive = (opt & 0x04u) != 0u;
                     t.interlaced = false;
@@ -904,9 +915,10 @@ inline size_t forEachDisplayIdTiming(const uint8_t *ext, Fn &&fn,
                     const uint8_t stereo = static_cast<uint8_t>(opt & 0x60u);
                     if (stereo == 0x20u || stereo == 0x60u) continue;
                     const bool fractional = (opt & 0x10u) != 0u;
-                    const uint32_t width = static_cast<uint32_t>(readLe16(e + 1)) + 1u;
-                    const uint32_t height = static_cast<uint32_t>(readLe16(e + 3)) + 1u;
-                    const uint32_t refreshHz = static_cast<uint32_t>(e[5]) + 1u;
+                    // e[1] is reserved.
+                    const uint32_t width = static_cast<uint32_t>(readLe16(e + 2)) + 1u;
+                    const uint32_t height = static_cast<uint32_t>(readLe16(e + 4)) + 1u;
+                    const uint32_t refreshHz = static_cast<uint32_t>(e[6]) + 1u;
                     if (width < 320u || width > MaxModeWidth || height < 200u || height > MaxModeHeight) continue;
                     DetailedTiming t = makeCvtRbTiming(width, height, refreshHz, /*rb1=*/false);
                     if (fractional && t.pixelClockHz > 0ULL) {
@@ -918,34 +930,29 @@ inline size_t forEachDisplayIdTiming(const uint8_t *ext, Fn &&fn,
                 }
             }
         } else if (!isV2 && tag == 0x13u) {
-            // DisplayID 1.x Type VI (0x13): 14-byte / 17-byte detailed timing (1 kHz pixel clock).
+            // DisplayID 1.x Type VI (0x13): 14-byte detailed timing (1 kHz pixel clock), 17 bytes
+            // when bit 6 of the third byte announces an image size.
             size_t off = 0u;
             while (off + 14u <= bytes && count < cap) {
                 const uint8_t *e = ext + body + off;
-                const bool hasAspectSize = (e[13] & 0x80u) != 0u;
-                const size_t step = hasAspectSize ? 17u : 14u;
+                const size_t step = (e[2] & 0x40u) != 0u ? 17u : 14u;
                 if (off + step > bytes) break;
-                const uint32_t pclkWord = readLe24(e);
-                const uint16_t wWord = readLe16(e + 3);
-                const uint16_t hWord = readLe16(e + 5);
-                if ((wWord & 0x8000u) == 0u) { // progressive only
-                    const uint32_t hvBlank = readLe24(e + 7);
-                    const uint32_t hSyncWord = readLe16(e + 10);
-                    const uint32_t vSyncWord = readLe16(e + 12);
+                const uint8_t stereo = static_cast<uint8_t>(e[13] & 0x60u);
+                if ((e[13] & 0x80u) == 0u && stereo != 0x20u && stereo != 0x60u) { // progressive 2D
                     DetailedTiming t{};
-                    t.pixelClockHz = (static_cast<uint64_t>(pclkWord & 0x3FFFFFu) + 1ULL) * 1000ULL;
-                    t.width = static_cast<uint32_t>(wWord & 0x7FFFu) + 1u;
-                    t.height = static_cast<uint32_t>(hWord & 0x7FFFu) + 1u;
-                    t.hBlank = static_cast<uint32_t>(hvBlank & 0xFFFu) + 1u;
-                    t.vBlank = static_cast<uint32_t>((hvBlank >> 12) & 0xFFFu) + 1u;
-                    t.hSyncOffset = static_cast<uint32_t>(hSyncWord & 0x3FFu) + 1u;
-                    t.hSyncWidth = static_cast<uint32_t>((hSyncWord >> 10) & 0x3Fu) + 1u;
-                    t.vSyncOffset = static_cast<uint32_t>(vSyncWord & 0xFFu) + 1u;
-                    t.vSyncWidth = static_cast<uint32_t>((vSyncWord >> 8) & 0x0Fu) + 1u;
-                    t.hPositive = (vSyncWord & 0x1000u) != 0u;
-                    t.vPositive = (vSyncWord & 0x2000u) != 0u;
+                    t.pixelClockHz = (static_cast<uint64_t>(readLe24(e) & 0x3FFFFFu) + 1ULL) * 1000ULL;
+                    t.width = static_cast<uint32_t>(readLe16(e + 3) & 0x3FFFu) + 1u;
+                    t.height = static_cast<uint32_t>(readLe16(e + 5) & 0x3FFFu) + 1u;
+                    t.hBlank = (static_cast<uint32_t>(e[7]) | (static_cast<uint32_t>(e[9] & 0x0Fu) << 8)) + 1u;
+                    t.hSyncOffset = (static_cast<uint32_t>(e[8]) | (static_cast<uint32_t>(e[9] & 0xF0u) << 4)) + 1u;
+                    t.hSyncWidth = static_cast<uint32_t>(e[10]) + 1u;
+                    t.vBlank = static_cast<uint32_t>(e[11]) + 1u;
+                    t.vSyncOffset = static_cast<uint32_t>(e[12]) + 1u;
+                    t.vSyncWidth = static_cast<uint32_t>(e[13] & 0x0Fu) + 1u;
+                    t.hPositive = (e[4] & 0x80u) != 0u;
+                    t.vPositive = (e[6] & 0x80u) != 0u;
                     t.interlaced = false;
-                    t.preferred = (pclkWord & 0x800000u) != 0u;
+                    t.preferred = (e[2] & 0x80u) != 0u;
                     t.source = SourceDisplayId;
                     emitTiming(t);
                 }
