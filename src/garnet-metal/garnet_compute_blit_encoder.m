@@ -412,6 +412,12 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     VkPipelineLayout _boundSet0Layout;
     VkDescriptorSetLayout _boundSet0Dsl;
     const rdna4x_v4_bind_plan_t *_boundSet0Plan;
+    /* The last written Set-0 slice; reusable until a binding changes (_set0Dirty). */
+    const rdna4x_v4_bind_plan_t *_set0SlicePlan;
+    const rdna4x_v4_bind_plan_t *_set0AltPlan; /* another plan known to accept that slice */
+    VkDescriptorSetLayout _set0SliceDsl, _set0AltDsl;
+    VkDeviceSize _set0SliceOffset;
+    uint32_t _set0SliceBuf;
     uint32_t _cachedBufResidual[31];
     uint8_t _lastPushBytes[RDNA4X_V4_MAX_PUSH_BYTES];
     uint32_t _lastPushOff;
@@ -545,6 +551,11 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
 
 - (void)rdna4ResetComputeCache {
     _set0Dirty = YES;
+    [self rdna4ResetComputeBinds];
+}
+
+/* Everything must be bound again, but the bindings themselves are unchanged. */
+- (void)rdna4ResetComputeBinds GM_OBJC_DIRECT {
     _boundPipe = VK_NULL_HANDLE;
     _boundSet0Layout = VK_NULL_HANDLE;
     _boundSet0Dsl = VK_NULL_HANDLE;
@@ -1076,14 +1087,22 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                              dsl:(VkDescriptorSetLayout)dsl
                          usePush:(BOOL)usePush
                             plan:(const rdna4x_v4_bind_plan_t *)plan
-                          inputs:(const rdna4x_v4_stage_inputs_t *)cin GM_OBJC_DIRECT {
+                          inputs:(rdna4x_v4_stage_inputs_t *)cin GM_OBJC_DIRECT {
+    if (_set0Dirty) _set0SlicePlan = _set0AltPlan = NULL;
     const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
     const BOOL needSet0 = (_set0Dirty ||
                            layout != _boundSet0Layout ||
                            dsl != _boundSet0Dsl ||
                            plan != _boundSet0Plan ||
                            (sp && sp->argument_table_size > 0u));
-    if (needSet0) {
+    if (needSet0 && sp && sp->argument_table_size == 0u && [self rdna4BindSet0Slice:layout dsl:dsl plan:plan inputs:cin]) {
+        _boundSet0Layout = layout;
+        _boundSet0Dsl = dsl;
+        _boundSet0Plan = plan;
+        _set0Dirty = NO;
+        _lastPushValid = NO;
+        gm_compute_fill_buf_residuals(plan, &_slots, _cachedBufResidual);
+    } else if (needSet0) {
         if (!gm_v4_bind_stage_set0_dirty(_cb, _dev, _vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                          RDNA4X_V4_STAGE_KERNEL, layout, dsl, usePush,
                                          plan, &_slots, cin, _rt.as, &_dd)) {
@@ -1104,11 +1123,11 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
 
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (sp && (sp->npush > 0u || sp->has_tail_word) && plan->push_range_size > 0u && vk->cmd_push_constants) {
-        rdna4x_v4_stage_inputs_t inCopy = *cin;
-        memcpy(inCopy.buf_desc_residual, _cachedBufResidual, sizeof(inCopy.buf_desc_residual));
+        /* In place: the inputs are close to 5 KB, too much to copy for each dispatch. */
+        memcpy(cin->buf_desc_residual, _cachedBufResidual, sizeof(cin->buf_desc_residual));
         uint8_t pbuf[RDNA4X_V4_MAX_PUSH_BYTES];
         memset(pbuf, 0, sizeof(pbuf));
-        if (rdna4x_v4_pack_stage_push(sp, &inCopy, pbuf, sizeof(pbuf), NULL, 0u) == 0) {
+        if (rdna4x_v4_pack_stage_push(sp, cin, pbuf, sizeof(pbuf), NULL, 0u) == 0) {
             VkShaderStageFlags sf = plan->push_stage_mask
                 ? (VkShaderStageFlags)plan->push_stage_mask : VK_SHADER_STAGE_COMPUTE_BIT;
             uint32_t off = plan->push_range_offset;
@@ -1126,6 +1145,32 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
         }
     }
     return YES;
+}
+
+/* Bind the slice written for the current bindings, or write one. A folded kernel and its plain form
+ * declare the same bindings, so one slice serves both. Leaves the push constants to the caller. */
+- (BOOL)rdna4BindSet0Slice:(VkPipelineLayout)layout dsl:(VkDescriptorSetLayout)dsl
+                      plan:(const rdna4x_v4_bind_plan_t *)plan inputs:(rdna4x_v4_stage_inputs_t *)cin GM_OBJC_DIRECT {
+    const rdna4x_v4_bind_plan_t *have = _set0SlicePlan;
+    const BOOL known = have && ((have == plan && _set0SliceDsl == dsl) || (_set0AltPlan == plan && _set0AltDsl == dsl));
+    if (!known) {
+        if (!gm_v4_dsl_uses_desc_buf(dsl, plan) || plan->private_arena_slot_bytes > 0u) return NO;
+        if (have && gm_v4_plan_desc_buf_kind(plan) == GM_DB_SET_RESOURCE_ONLY && have->nset0 == plan->nset0 &&
+            memcmp(have->set0, plan->set0, plan->nset0 * sizeof(plan->set0[0])) == 0) {
+            _set0AltPlan = plan;
+            _set0AltDsl = dsl;
+        } else {
+            gm_db_slice_t slice;
+            uint32_t bufIdx = 0u;
+            if (!gm_v4_fill_set0_desc_buf_slice(_dev, dsl, plan, NULL, NULL, &_slots, NULL, NULL, cin, &slice, &bufIdx)) return NO;
+            _set0SlicePlan = plan;
+            _set0SliceDsl = dsl;
+            _set0SliceOffset = slice.offset;
+            _set0SliceBuf = bufIdx;
+            _set0AltPlan = NULL;
+        }
+    }
+    return gm_v4_bind_set0_slice(_cb, _vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, _set0SliceBuf, _set0SliceOffset);
 }
 
 static BOOL gm_compute_dispatch_split_on(void) {
@@ -1193,7 +1238,7 @@ static BOOL gm_indirect_fold_pipe(VkPipelineLayout *outLayout, VkPipeline *outPi
                               local:(const uint32_t *)local
                              buffer:(RDNA4Buffer *)indBuf
                              offset:(NSUInteger)indOff
-                             inputs:(const rdna4x_v4_stage_inputs_t *)cin GM_OBJC_DIRECT {
+                             inputs:(rdna4x_v4_stage_inputs_t *)cin GM_OBJC_DIRECT {
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     const uint64_t base = [indBuf rdna4InternalGpuAddress];
     if (base == 0ull || (indOff & 3u) || indOff > indBuf->_len || 12u > indBuf->_len - indOff) return YES;
@@ -1234,11 +1279,6 @@ static BOOL gm_indirect_fold_pipe(VkPipelineLayout *outLayout, VkPipeline *outPi
     }
     const uint64_t rec = [recBuf rdna4InternalGpuAddress] + (uint64_t)recOff;
 
-    rdna4x_v4_stage_inputs_t fin = *cin;
-    const uint32_t *cIdx = [folded rdna4V4ConstexprIndices];
-    if (cIdx) memcpy(fin.constexpr_samp_idx, cIdx, sizeof(fin.constexpr_samp_idx));
-    fin.replay_region_addr = rec;
-
     if (vk->radv_cmd_begin_dispatch_overflow_v1(_vkCmd, base + (uint64_t)indOff, hostArgs) != 0) return YES;
     const gm_indirect_fold_pc_t pc = {
         .src_addr = base + (uint64_t)indOff, .dst_addr = rec,
@@ -1257,16 +1297,25 @@ static BOOL gm_indirect_fold_pipe(VkPipelineLayout *outLayout, VkPipeline *outPi
     const VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
                                    .memoryBarrierCount = 1u, .pMemoryBarriers = &mb };
     RDNA4R.cmdPipelineBarrier2(_vkCmd, &dep);
-    [self rdna4ResetComputeCache];
+    [self rdna4ResetComputeBinds];
+    /* Lend the folded kernel the caller's inputs, which are close to 5 KB, and put them back. */
+    uint32_t plainSamplers[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
+    const uint64_t plainRegion = cin->replay_region_addr;
+    const uint32_t *cIdx = [folded rdna4V4ConstexprIndices];
+    memcpy(plainSamplers, cin->constexpr_samp_idx, sizeof(plainSamplers));
+    if (cIdx) memcpy(cin->constexpr_samp_idx, cIdx, sizeof(plainSamplers));
+    cin->replay_region_addr = rec;
     const BOOL bound = [self rdna4BindComputeV4Layout:([folded layout] ?: [folded vkLayout]) dsl:[folded dsl]
-                                              usePush:[folded pushDesc] plan:plan inputs:&fin];
+                                              usePush:[folded pushDesc] plan:plan inputs:cin];
+    memcpy(cin->constexpr_samp_idx, plainSamplers, sizeof(plainSamplers));
+    cin->replay_region_addr = plainRegion;
     if (bound) {
         vk->cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vk->cmd_dispatch_indirect(_vkCmd, [recBuf vkBuffer],
                                   [recBuf rdna4VkOffset] + recOff + offsetof(gm_indirect_fold_record_t, groups));
     }
     const int rc = vk->radv_cmd_end_dispatch_overflow_v1(_vkCmd);
-    [self rdna4ResetComputeCache];
+    [self rdna4ResetComputeBinds];
     if (!bound || rc != 0) [_cb rdna4Fail:rdna4_err(63, @"cannot record the over-range indirect dispatch")];
     return bound && rc == 0;
 }
@@ -1939,6 +1988,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
                     }
                     if (pst == GM_PM4_OK) {
                         [_cb rdna4Retain:realPso];
+                        if (_set0Dirty) _set0SlicePlan = _set0AltPlan = NULL;
                         _set0Dirty = NO;
                         _pm4NeedsIndirectWb = YES;
                         gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);

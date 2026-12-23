@@ -778,10 +778,6 @@ bool gm_db_write_buffer_desc(gm_desc_buf_mgr_t *mgr,
     }
 
     mgr->vkd->vk.get_descriptor(mgr->vkd->dev, &info, dsz, slice->cpu_ptr + binding_offset);
-    gm_mutex_lock(&mgr->mu);
-    if (slice->is_sampler) mgr->smp_ring.bytes_written += dsz;
-    else mgr->res_ring.bytes_written += dsz;
-    gm_mutex_unlock(&mgr->mu);
     return true;
 }
 
@@ -830,10 +826,6 @@ bool gm_db_write_image_desc(gm_desc_buf_mgr_t *mgr,
     }
 
     mgr->vkd->vk.get_descriptor(mgr->vkd->dev, &info, dsz, slice->cpu_ptr + binding_offset);
-    gm_mutex_lock(&mgr->mu);
-    if (slice->is_sampler) mgr->smp_ring.bytes_written += dsz;
-    else mgr->res_ring.bytes_written += dsz;
-    gm_mutex_unlock(&mgr->mu);
     return true;
 }
 
@@ -857,9 +849,6 @@ bool gm_db_write_sampler_desc(gm_desc_buf_mgr_t *mgr,
     };
 
     mgr->vkd->vk.get_descriptor(mgr->vkd->dev, &info, dsz, slice->cpu_ptr + binding_offset);
-    gm_mutex_lock(&mgr->mu);
-    mgr->smp_ring.bytes_written += dsz;
-    gm_mutex_unlock(&mgr->mu);
     return true;
 }
 

@@ -456,6 +456,82 @@ static int cmd_stress(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     return bad != 0;
 }
 
+/* One encoder, many dispatches, and between them any mix of a new buffer, a new offset, new bytes or
+ * no change at all: a descriptor kept from an earlier binding would count in the wrong place. */
+static int cmd_rebind(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    enum { kRounds = 60, kPer = 48, kBufs = 5, kSlots = 4, kSlotBytes = 1 << 20, kWide = 66000 };
+    id<MTLComputePipelineState> pso[2] = { make_pso(dev, kMarkSource, @"mark_groups"),
+                                          make_pso(dev, kMarkSource, @"mark_threads_tg") };
+    const uint32_t args[2][3] = { { 3u, 2u, 1u }, { 1u, kWide, 1u } };
+    const grid_info_t grid[2] = { { 3u, 2u, 1u, 6u }, { 1u, kWide, 1u, kWide } };
+    id<MTLBuffer> shared = [dev newBufferWithBytes:args length:sizeof(args) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> vram = [dev newBufferWithLength:sizeof(args) options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> dims = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> hits[kBufs];
+    if (!pso[0] || !pso[1] || !shared || !vram || !dims) return 2;
+    for (int i = 0; i < kBufs; ++i) {
+        hits[i] = [dev newBufferWithLength:kSlots * kSlotBytes options:MTLResourceStorageModeShared];
+        if (!hits[i]) return 2;
+    }
+    srandom(7u);
+    int bad = 0;
+    for (int round = 0; round < kRounds; ++round) {
+        @autoreleasepool {
+            uint32_t want[kBufs][kSlots][2] = { 0 };
+            for (int i = 0; i < kBufs; ++i) memset(hits[i].contents, 0, hits[i].length);
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+            [b copyFromBuffer:shared sourceOffset:0 toBuffer:vram destinationOffset:0 size:sizeof(args)];
+            [b endEncoding];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            uint32_t buf = 0, slot = 0, wide = 0;
+            [e setComputePipelineState:pso[0]];
+            [e setBuffer:hits[0] offset:0 atIndex:0];
+            [e setBytes:&grid[0] length:sizeof(grid[0]) atIndex:1];
+            [e setBuffer:dims offset:0 atIndex:2];
+            for (int i = 0; i < kPer; ++i) {
+                const long what = random() % 6;
+                if (what == 1) {
+                    buf = (uint32_t)(random() % kBufs);
+                    slot = (uint32_t)(random() % kSlots);
+                    [e setBuffer:hits[buf] offset:slot * kSlotBytes atIndex:0];
+                } else if (what == 2) {
+                    slot = (uint32_t)(random() % kSlots);
+                    [e setBufferOffset:slot * kSlotBytes atIndex:0];
+                } else if (what == 3) {
+                    wide = (uint32_t)(random() & 1);
+                    [e setBytes:&grid[wide] length:sizeof(grid[0]) atIndex:1];
+                } else if (what == 4) {
+                    [e setComputePipelineState:pso[random() & 1]];
+                }
+                const MTLSize one = MTLSizeMake(1, 1, 1);
+                const long route = random() % 3;
+                if (route == 0) [e dispatchThreadgroups:MTLSizeMake(args[wide][0], args[wide][1], args[wide][2])
+                                  threadsPerThreadgroup:one];
+                else [e dispatchThreadgroupsWithIndirectBuffer:route == 1 ? shared : vram
+                                          indirectBufferOffset:wide * sizeof(args[0]) threadsPerThreadgroup:one];
+                ++want[buf][slot][wide];
+            }
+            [e endEncoding];
+            if (!finish_cb(cb, "rebind")) return 1;
+            for (int i = 0; i < kBufs; ++i) {
+                for (int k = 0; k < kSlots; ++k) {
+                    const uint32_t *got = (const uint32_t *)((const uint8_t *)hits[i].contents + k * kSlotBytes);
+                    for (uint32_t n = 0; n <= kWide; ++n) {
+                        const uint32_t expect = (n < 6u ? want[i][k][0] : 0u) + (n < kWide ? want[i][k][1] : 0u);
+                        if (got[n] == expect) continue;
+                        if (++bad <= 8) printf("rebind round=%d buffer=%d slot=%d index=%u got=%u want=%u\n",
+                                               round, i, k, n, got[n], expect);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    printf("rebind dispatches=%d bad=%d\n", kRounds * kPer, bad);
+    return bad != 0;
+}
+
 // ---- indirect ---------------------------------------------------------------------------------
 
 /* Many one-group indirect dispatches in one Concurrent encoder: GPU and encode time per dispatch. */
@@ -857,9 +933,9 @@ int main(int argc, const char **argv) {
             !strcmp(cmd, "dispatch") ? cmd_dispatch : !strcmp(cmd, "finish") ? cmd_finish :
             !strcmp(cmd, "cpubar") ? cmd_cpubar : !strcmp(cmd, "tlb") ? cmd_tlb :
             !strcmp(cmd, "blit") ? cmd_blit : !strcmp(cmd, "indirect") ? cmd_indirect :
-            !strcmp(cmd, "stress") ? cmd_stress : !strcmp(cmd, "smallbo") ? cmd_smallbo : NULL;
+            !strcmp(cmd, "rebind") ? cmd_rebind : !strcmp(cmd, "stress") ? cmd_stress : !strcmp(cmd, "smallbo") ? cmd_smallbo : NULL;
         if (!run) {
-            fprintf(stderr, "usage: %s dispatch|stress|indirect|finish|cpubar|tlb|smallbo|blit\n", argv[0]);
+            fprintf(stderr, "usage: %s dispatch|stress|rebind|indirect|finish|cpubar|tlb|smallbo|blit\n", argv[0]);
             return 2;
         }
         setvbuf(stdout, NULL, _IOLBF, 0);

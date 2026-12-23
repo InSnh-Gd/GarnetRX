@@ -498,6 +498,9 @@ GARNET_INTERNAL_EXTERN PFN_vkCmdSetDepthCompareOp    rdna4_vkCmdSetDepthCompareO
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetStencilTestEnable rdna4_vkCmdSetStencilTestEnable;
 GARNET_INTERNAL_EXTERN gm_db_set_kind_t gm_v4_plan_desc_buf_kind(const rdna4x_v4_bind_plan_t *plan);
 GARNET_INTERNAL_EXTERN BOOL gm_v4_plan_uses_desc_buf(const rdna4x_v4_bind_plan_t *plan);
+GARNET_INTERNAL_EXTERN BOOL gm_v4_dsl_uses_desc_buf(VkDescriptorSetLayout dsl, const rdna4x_v4_bind_plan_t *plan);
+GARNET_INTERNAL_EXTERN BOOL gm_v4_bind_set0_slice(RDNA4CommandBuffer *cb, VkCommandBuffer cmd, VkPipelineBindPoint bp,
+                                                  VkPipelineLayout layout, uint32_t bufIdx, VkDeviceSize offset);
 GARNET_INTERNAL_EXTERN BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
                                                            VkDescriptorSetLayout dsl,
                                                            const rdna4x_v4_bind_plan_t *plan,
