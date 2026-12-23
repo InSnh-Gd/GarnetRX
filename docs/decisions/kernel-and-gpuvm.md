@@ -171,6 +171,68 @@ Only buffers whose size was an exact multiple of 2 MiB were placed on a 2 MiB bo
 
 ---
 
+---
+
+## 8. Queue Waits, Resets, Page-Table Rollback and SDMA Completion (`0.3.1`)
+
+### A 2-second wait is not a hang
+
+- **Decision**: A capped wait resets a queue only if the queue completed nothing for 2 seconds. Free, unmap, close and system sleep keep waiting for up to 30 seconds while work completes. Runtime power management does not.
+- **Why**: The old rule reset queues that were only long, dropped their jobs, and blamed whichever session was first in the queue.
+- **Cost**: Free, unmap and close hold the session lock while they wait, so other threads of the same program can be blocked for about 30 seconds in total, plus a few seconds of final waits. Other programs and the reset path do not need that lock.
+- **At the limit**: Unmap returns a timeout and changes nothing. Free returns busy and keeps the buffer until it is freed again or the session closes, because unmapping under a running job makes it fault. Close keeps all memory of the session until reboot.
+- **Rejected**: Quarantine and unmap on free at the limit. That was safe only while a timeout meant the queue had been reset.
+
+### Dropped jobs are recorded, not reported
+
+- **Decision**: A reset counts the jobs it dropped, in total and per session. Waits still report them as complete.
+- **Why**: Returning an error also reaches the window server and could end the login session.
+- **Not used**: `fAffectedByReset` in the accelerator kext. It is the return value of `affectedByHardwareReset()`, which the system's accelerator code can call, so writing it changes behaviour.
+
+### Unanswered queue requests keep their memory
+
+- **Decision**: A queue whose ADD_QUEUE was submitted but not answered keeps its backing and its slot until reboot, also at wake.
+- **Why**: No recorded reason supported the earlier release at wake, and the firmware may still act on the request.
+- **Cost**: One queue slot and its buffers per event.
+
+### Blocks of a failed mapping wait for the TLB flush
+
+- **Decision**: Hold the blocks off the free list, flush without `gVramPoolLock`, then free or quarantine them.
+- **Why**: The flush needs the GFXOFF guard (Rank 0), so it cannot start under `gVramPoolLock` (Rank 2).
+- **Rejected**: Taking the GFXOFF guard before every mapping. It would add cost to each successful map for a rare failure.
+- **Cost**: One TLB flush per failed mapping. A failed flush loses the new blocks (16 KiB each) until reboot, and up to three pages of the session's last block until it closes.
+
+### One last SDMA sequence number per slot
+
+- **Decision**: Sessions and the VMID pool keep the last job of each of the four slots.
+- **Why**: Each slot is first in, first out, so its last job covers all earlier ones. Slots are independent of each other.
+- **Rejected**: The contiguous watermark. It stops at the oldest unfinished job of any session, so one long copy would make every other session wait, time out on unmap, and hold its VMID.
+- **Cost**: Submit does one extra 8-byte store under a lock it already holds. No added lock, register access or wait. A session grows by 32 bytes and each VMID entry by about 32.
+
+### SDMA work that never finishes
+
+- **Decision**: If a queue does not drain when its session closes, its jobs count as running until their fence arrives, in practice until reboot. The slot, the ring and the session's memory are kept.
+- **Cost**: The rings then also count as busy, so the GPU no longer enters GFXOFF until reboot.
+- **Free**: Freeing a mapped buffer returns busy while SDMA runs. SDMA has no hang recovery of its own, so behind a stuck copy it stays busy until the session closes.
+
+### The VRAM pool lock and the VMID lock are never held together
+
+- **Decision**: The failed-clear path releases `gVramPoolLock` before it takes `gVmidLock`.
+- **Why**: VMID reuse takes the SDMA lock under `gVmidLock`, and SDMA ring allocation takes `gVramPoolLock` under the SDMA lock. A third nesting closes the circle.
+- **Evidence**: Source review of every nesting of the three locks. There is no regression test.
+
+---
+
+---
+
+## 9. Repeated Failed Boots Without Persistent NVRAM (`0.3.1`)
+
+- **Decision**: Acceleration stays off until the strike file on disk was read. An unreadable file closes acceleration for one boot after the timeout and leaves the count alone, so the next boot tries again.
+- **Decision**: Changing the driver, macOS or a garnet boot argument voids old disk strikes, so a repaired install is never kept parked.
+- **Decision**: Argument hashes are added per argument instead of sorting, which gives the same order independence without a sort buffer on the kernel stack.
+
+---
+
 ## Change Log
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.

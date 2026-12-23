@@ -12,6 +12,7 @@ Engineering decisions for the Garnet RDNA 4 driver stack are organized by **func
 | [metal-and-surfaces.md](metal-and-surfaces.md) | `IOAccelResource2`, `IOSurface` zero-copy VRAM, `waitUntilScheduled`, OpenGL compatibility | Runtime `GarnetOffsetProber` (`ioaccel_vram`); accept arbitrary 64B-aligned `bytesPerRow` via kernel `vram_pitch`; same-task VRAM recycle pool; non-blocking `waitUntilScheduled`; dual-track OpenGL (`AppleMetalOpenGLRenderer` + Zink 4.6) |
 | [video-and-media.md](video-and-media.md) | Hardware video decode/encode, VCN 5.0, JPEG 5.0 | Standardize userspace video on RADV Vulkan Video over kernel VCN0/VCN1 (indexes [ADR-0001](../adr/0001-defer-vcn5-native-decode.md)) |
 | [telemetry-and-smc.md](telemetry-and-smc.md) | SMU 14.0.2/14.0.3 telemetry, `PerformanceStatistics`, `SMCGarnetGPU.kext` | Conflict-free auto fan policy with competing `FNum` owner deferral (`SMCSuperIO`), deferred VirtualSMC registration + multi-GPU `GarnetSmcOpsV2`, pure-integer SVI3 `VG{i}C` and fail-closed `IG{i}C` |
+| [build-and-recovery.md](build-and-recovery.md) | Release gates, installer, OpenCore baseline, recovery uninstall, `GarnetRecover.efi` | Refuse development Metal bundles by their lock-order message; release CI results fail closed; elevate a digest-checked copy of `garnetctl` |
 | [legacy-retirement.md](legacy-retirement.md) | Cross-domain fallback and compatibility cleanup ledger | Tracks superseded fallbacks slated for `0.3.0` removal with explicit graduation gates, separated from permanent safety rails |
 
 ## Conventions

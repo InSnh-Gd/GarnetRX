@@ -85,6 +85,16 @@
 - Fail closed before emitting headers if `profile_idc == 1` or `3` is paired with 10-bit depth, `pps_scaling_list_data_present_flag == 1` while `scaling_list_enabled_flag == 0`, any scaling-list flag or `pred_mode_flag` exceeds `1`, `pred_matrix_id_delta > idx`, `dc_coef_minus8` is outside `[-7, 247]`, any explicit coefficient is outside `[1, 255]`, `log2_max_pic_order_cnt_lsb_minus4 > 12`, `num_long_term_ref_pics_sps > 32`, any LTR flag byte exceeds `1`, or any `lt_ref_pic_poc_lsb_sps[i] >= (1u << (log2_max_pic_order_cnt_lsb_minus4 + 4))`.
 - Keep macOS version/struct-size gating in `garnet_gva_guard_pure.h` strict so future OS upgrades cannot silently read shifted AppleGVA record offsets.
 
+---
+
+## 5. Automatic Encode Level and Display Audio Volume and Channel Order (`0.3.1`)
+
+- Automatic encode level: lowest level satisfying picture size, sample rate, peak bitrate (Main tier) and reference count, fixed at session creation. An explicit level wins. Unknown frame rate keeps the device maximum; constant-QP sessions have no bitrate constraint. High tier is not selected.
+- Display audio volume: hardware (VCP 0x62) when the monitor answers, otherwise gain in the PCM conversion with a 5 ms ramp. The path is chosen when the display appears and never switched while it stays connected, to avoid level jumps. In the software path the slider starts at 100%.
+- Display audio channel order: describe the HDMI slot order (FL FR LFE FC RL RR RLC RRC) in the preferred channel layout rather than swapping samples on write. The system then knows what each slot is, the real-time path stays a straight copy, and there is one place that defines the order. The kernel only sets the InfoFrame channel allocation and does not remap.
+
+---
+
 ## Change Log
 - `2026-12-17`: Added verified macOS 26 `AppleGVA.framework` HEVC SPS/PPS `scaling_list_data` (`+0x1158`/`+0x0100`, `0x18dc` B) and `Main Still Picture` (`profile_idc = 3`) synthesis/decode support for HEIC thumbnails.
 - `2026-12-17`: Recorded verified macOS 26 `AppleGVA.framework` HEVC LTR SPS layout (`0x8dd8`/`0x8ddc`/`0x8de0`/`0x8e60`) and fail-closed synthesis rules.

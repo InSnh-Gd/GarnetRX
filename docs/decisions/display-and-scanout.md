@@ -384,6 +384,16 @@ External HDR10 monitors frequently lock OSD and DDC/CI luminance (`VCP 0x10` NAK
 - **Hard-clipping linear highlight scaling at `10,000` nits**: Compresses or clips real HDR highlights above `1000` nits when boosting SDR white to `350..500` nits on `400..1000`-nit panels; the C1 soft shoulder preserves highlight gradation.
 - **Unconditionally hijacking macOS brightness slider in SDR or defaulting force-bridge on non-locked HDR monitors**: Violates hardware-only DDC/CI brightness semantics; default auto mode (`=1`) triggers strictly after `hdr10Active && hdrBrightnessLocked`, opt-in `=2` remains strictly HDR10-only with full SDR isolation, and `=0` disables bridging completely.
 
+---
+
+## 15. DPMS Wake Without the Display Lease and the DP 2.x MST Enable (`0.3.1`)
+
+- **Decision**: A DPMS wake that cannot get the display lease falls back to the full modeset. If that fails, the display stays recorded blanked and the wake is retried once after 500 ms. Cold-wake failures for other reasons keep the previous behaviour (recorded unblanked) so a replug is not left black.
+- **Decision**: 128b/132b links write the MST enable to `MSTM_CTRL` (0x0111). The earlier address, 0x0021, is the read-only `MSTM_CAP`. The bit is cleared before 8b/10b training.
+- **Open**: The enable is written after link training. Linux writes it earlier for MST. No UHBR display was available to test either order.
+
+---
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation (`c7ea4958`, `1a6784fb`, `27250660`, `b10f3daf`, `3ced94ac`, `feat/disp-vram-flip`, `feat/agdc-dpp-color`).
 - `2026-12-10`: Recorded Opus static audit findings: held `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` for `0.2.7` (three P0 blockers and four hardening items), removed unverified `CursorArray 0x8000` (`3ced94ac`) from `0.2.6` pending `IOPresentment` `0x8000` disassembly, and documented `0.2.7` AGDC CSC/Degamma/2-segment gamma prerequisites.
