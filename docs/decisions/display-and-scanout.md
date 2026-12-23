@@ -392,6 +392,13 @@ External HDR10 monitors frequently lock OSD and DDC/CI luminance (`VCP 0x10` NAK
 - **Decision**: 128b/132b links write the MST enable to `MSTM_CTRL` (0x0111). The earlier address, 0x0021, is the read-only `MSTM_CAP`. The bit is cleared before 8b/10b training.
 - **Open**: The enable is written after link training. Linux writes it earlier for MST. No UHBR display was available to test either order.
 
+## 16. Turning Off a Secondary HDMI 2.1 FRL Head (`0.3.1`)
+
+- **Decision**: No boot argument restores the old order, because it powers the PHY off under attached clocks. `garnet-hdmi-frl=0` disables FRL and with it this code.
+- **Decision**: An unanswered PHY-off command does not stop the teardown, since the mux and clocks are already detached. A detach that cannot be confirmed does stop it, with the PHY left powered.
+- **Reference**: Linux amdgpu also blanks the stream and disables the FRL link encoder before the transmitter. No caller there was found that detaches the character clock or PHY mux first; that part follows this driver's own invariant.
+- **Open**: `switch_hdmi_mode` enables the DIG back end only on a cold start, so a head started in FRL and changed live to TMDS may stay black until replug. A primary head whose plane fails after an FRL link is up still uses the TMDS/DP teardown. The sink's SCDC FRL rate is not cleared on sleep or shutdown. Not tested on hardware.
+
 ---
 
 ## Change Log

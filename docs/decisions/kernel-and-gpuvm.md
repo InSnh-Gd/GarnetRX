@@ -231,6 +231,12 @@ Only buffers whose size was an exact multiple of 2 MiB were placed on a 2 MiB bo
 - **Decision**: Changing the driver, macOS or a garnet boot argument voids old disk strikes, so a repaired install is never kept parked.
 - **Decision**: Argument hashes are added per argument instead of sorting, which gives the same order independence without a sort buffer on the kernel stack.
 
+## 10. Power Loss After an Uncompleted Suspend (`0.3.1`)
+
+- **Decision**: Power loss without any saved state quarantines instead of cold re-initialising, because the VMID 0 page table is random then.
+- **Decision**: A suspend that cannot save user VRAM gives up the sessions and keeps the display. `garnet-s3-lossy=0` restores the refusal.
+- **Open**: Not tested on hardware, including how WindowServer reacts to losing its session.
+
 ---
 
 ## Change Log

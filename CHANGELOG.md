@@ -35,8 +35,10 @@ Maintenance release for `main`. The source is complete, but **it has not been co
   - The VRAM pool, VMID and SDMA locks can no longer wait for each other in a circle.
   - One busy or failed reply from the power controller no longer turns fan control off until the next reboot.
   - Boot failures are now also counted after a `garnet-*` boot argument changes.
+  - Waking after a suspend the driver could not complete no longer continues on a GPU that lost its memory. Running apps lose their GPU device. `garnet-s3-lossy=0` restores the old behaviour.
 - **Display and audio**
   - HDMI links above 340 MHz get a full modeset when the display wakes.
+  - Unplugging or sleeping with a second display on HDMI 2.1 FRL now releases the link clocks before powering the output off, and a plain HDMI monitor can be used on that connector afterwards.
   - A display that cannot be powered off is left untouched, and a wake that cannot reprogram the hardware is retried instead of being reported as successful.
   - Brightness and volume changes made while the monitor bus was busy are written afterwards.
   - DisplayPort link repeaters are returned to transparent mode before 8b/10b training, and the DP 2.x MST enable is written to the correct register.
@@ -64,6 +66,7 @@ Maintenance release for `main`. The source is complete, but **it has not been co
 ### Known limitations and unverified scope
 - Host tests and object compilation on Linux passed. The macOS build, the Swift tests on macOS and all hardware checks of the merged tree are pending.
 - The DP 2.x MST enable needs a display with UHBR link rates, and display audio needs a monitor with speakers; neither was available.
+- Not fixed: changing a second display from an HDMI 2.1 FRL mode it was started in to a TMDS mode may leave it black until it is replugged.
 - Limitations listed for `0.3.0` still apply.
 
 ## [0.3.0] - 2026-12-22
