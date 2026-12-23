@@ -1636,7 +1636,7 @@ static const void *gm_resource_root(id obj) {
         // A synchronous wait can fail after submission has returned a ticket.
         if (seq || compSeq) {
             outPending.tickets.push_back({engine, seq, compSeq});
-        } else if (result.ok) {
+        } else if (result.ok && !result.completed) {
             _retirementUnconfirmed = YES;
             result.ok = false;
             result.error = "missing GPU retirement ticket";
@@ -1813,7 +1813,9 @@ static const void *gm_resource_root(id obj) {
                 if (hasKernelTimelineDag && batch.waitTimeoutMS == 0ull &&
                     [batch.event gmBindKernelTimeline:tlOps roPage:tlRoPage error:nil]) {
                     gm::native::NativeTimelineEvent *ke = [batch.event gmKernelTimelineEvent];
-                    if (ke) {
+                    /* A value nobody has submitted yet is waited for here, without the submit
+                     * lock that the signaling command buffer may need. */
+                    if (ke && ke->is_scheduled(batch.syncValue)) {
                         pendingKernelWaits.push_back({ke, batch.syncValue, 0u});
                         continue;
                     }

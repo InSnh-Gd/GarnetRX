@@ -2657,9 +2657,29 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         return res;
     }
 
+    if (submit_out.seqno == 0ull) {
+        /* The kernel queued the job behind a dependency chain that is too deep for the GPU. Every
+         * awaited value is already scheduled, so its own signals confirm completion. */
+        bool confirmed = !opts.signals.empty();
+        for (const auto &s : opts.signals) {
+            confirmed = confirmed && s.event && s.event->is_valid() &&
+                        s.event->wait(s.value, opts.timeout_ns, nullptr) == TimelineWaitStatus::Satisfied;
+        }
+        slot_guard.active = false;
+        if (!confirmed) {
+            impl_->ib_ring.commit(ring_slot, 0ull); /* may still run: never reuse the slot */
+            res.error = "deferred compute submit did not confirm completion";
+            return res;
+        }
+        impl_->ib_ring.abort(ring_slot);
+        out_seq = 0ull;
+        res.ok = res.completed = true;
+        return res;
+    }
     impl_->ib_ring.commit(ring_slot, submit_out.seqno);
     slot_guard.active = false;
     out_seq = submit_out.seqno;
+    for (const auto &s : opts.signals) if (s.event) s.event->note_scheduled(s.value);
 
     const bool do_sync_wait =
         !opts.force_async_submit && (opts.force_sync_wait || native_sync_submit_enabled());

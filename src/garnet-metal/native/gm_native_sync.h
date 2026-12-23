@@ -256,6 +256,17 @@ public:
     /* Export a 64-bit cross-process handle token (requires shared=true). */
     bool export_shared_token(uint64_t &out_token, std::string &out_error);
 
+    /* Highest value that work already accepted by the GPU will signal. */
+    void note_scheduled(uint64_t value) {
+        uint64_t cur = scheduled_.load(std::memory_order_relaxed);
+        while (cur < value && !scheduled_.compare_exchange_weak(cur, value, std::memory_order_acq_rel)) {}
+    }
+    /* False when nothing submitted so far reaches `value`; a GPU submit waiting on it would be
+     * queued by the kernel without a retirement ticket. */
+    bool is_scheduled(uint64_t value) {
+        return scheduled_.load(std::memory_order_acquire) >= value || is_satisfied(value);
+    }
+
     /* Record an externally observed completion value (monotonically advances cache). */
     void note_observed(uint64_t observed_value);
 
@@ -265,6 +276,7 @@ public:
     NativeTimelineStats stats() const;
 
 private:
+    std::atomic<uint64_t> scheduled_{0ull};
     bool valid_                       = false;
     bool shared_                      = false;
     uint32_t handle_                  = 0;

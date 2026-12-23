@@ -52,6 +52,10 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, readonly, nullable) GarnetNativeTexture *parentTexture;
 @property (nonatomic, readonly) NSUInteger parentRelativeLevel;
 @property (nonatomic, readonly) NSUInteger parentRelativeSlice;
+/* First level and slice counted from the root texture, which owns the memory. */
+@property (nonatomic, readonly) NSUInteger gmRootLevel;
+@property (nonatomic, readonly) NSUInteger gmRootSlice;
+@property (nonatomic, readonly) GarnetNativeTexture *gmRootTexture;
 @property (nonatomic, readonly, nullable) IOSurfaceRef iosurface;
 @property (nonatomic, readonly) NSUInteger iosurfacePlane;
 @property (nonatomic, readonly, nullable) id buffer;

@@ -164,6 +164,8 @@ using gm::native::render_detail::StageBindSlot;
     std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> _colors;
     GarnetNativeTexture *_depthTex;
     uint32_t _depthSlice;
+    uint32_t _depthLevel;
+    uint32_t _stencilLevel;
     MTLLoadAction _depthLoad;
     MTLStoreAction _depthStore;
     double _clearDepth;
