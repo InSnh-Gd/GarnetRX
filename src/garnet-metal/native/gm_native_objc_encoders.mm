@@ -1393,8 +1393,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         return;
     }
     if (needsHostSync) {
-        /* Explicit host-visibility barrier for Managed resources (hook for dual-copy VRAM->GTT). */
+        GarnetNativeBuffer *syncBuf = isBuf ? static_cast<GarnetNativeBuffer *>(resource) : nil;
+        /* Explicit host-visibility sync for Managed resources (SDMA VRAM->GTT readback if dual-copy). */
         [_cmdBuf gmAppendExternalStep:^NSError *{
+            if (syncBuf && [syncBuf gmIsManagedDualCopy]) {
+                NSError *rbErr = nil;
+                if (![syncBuf gmSyncManagedReadbackIfNeeded:&rbErr]) {
+                    return rbErr;
+                }
+            }
 #if defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_mfence();
 #else

@@ -841,6 +841,56 @@ MtlStatus validate_texture_region(const ValidatedTexDesc &desc,
     return MtlStatus::Ok;
 }
 
+MtlStatus plan_tiled_texture_cpu_transfer(const ValidatedTexDesc &desc,
+                                          const TexRegionInput &reg,
+                                          bool is_upload,
+                                          bool has_dcc,
+                                          bool is_linear,
+                                          TiledCpuTransferPlan &out,
+                                          std::string &out_error) {
+    out = {};
+    if (desc.storage_mode == MtlStorageMode::Private ||
+        desc.storage_mode == MtlStorageMode::Memoryless) {
+        out_error = "tiled CPU transfer is invalid on Private/Memoryless texture";
+        return MtlStatus::InvalidArgument;
+    }
+    if (is_linear) {
+        out_error = "plan_tiled_texture_cpu_transfer requires non-linear tiled layout";
+        return MtlStatus::InvalidArgument;
+    }
+    const MtlStatus vst = validate_texture_region(desc, reg, true, out.region, out_error);
+    if (vst != MtlStatus::Ok) {
+        return vst;
+    }
+    if (out.region.depth != 1u || out.region.row_copy_bytes == 0ull || out.region.row_count == 0ull) {
+        out_error = "tiled CPU transfer requires non-empty 2D slice region";
+        return MtlStatus::InvalidArgument;
+    }
+    const uint64_t aligned_pitch =
+        (out.region.row_copy_bytes + 255ull) & ~255ull;
+    if (aligned_pitch == 0ull || aligned_pitch > 0xFFFFFFFFull) {
+        out_error = "tiled CPU transfer bounce pitch overflow";
+        return MtlStatus::OutOfBounds;
+    }
+    uint64_t bounce_bytes = 0ull;
+    if (!mul_u64_checked(aligned_pitch, out.region.row_count, bounce_bytes) || bounce_bytes == 0ull) {
+        out_error = "tiled CPU transfer bounce size overflow";
+        return MtlStatus::OutOfBounds;
+    }
+    out.bounce_row_pitch = static_cast<uint32_t>(aligned_pitch);
+    out.bounce_bytes = bounce_bytes;
+    /* Any CPU upload into a depth/stencil texture invalidates HiZ metadata (docs/INVARIANTS.md). */
+    out.invalidates_hiz = is_upload && (desc.is_depth || desc.is_stencil);
+    const bool bpe_pot = (desc.bpe >= 1u && desc.bpe <= 16u && (desc.bpe & (desc.bpe - 1u)) == 0u);
+    if (!has_dcc && desc.sample_count == 1u && !desc.is_compressed && bpe_pot &&
+        desc.texture_type == MtlTextureType::Tex2D) {
+        out.route = TiledCpuTransferRoute::Sdma7Tiled;
+    } else {
+        out.route = TiledCpuTransferRoute::ComputeMetaCopy;
+    }
+    return MtlStatus::Ok;
+}
+
 MtlStatus copy_texture_region_cpu(void *tex_base,
                                   const LinearTexLayout &layout,
                                   const ValidatedTexDesc &desc,

@@ -295,6 +295,29 @@ MtlStatus copy_texture_region_cpu(void *tex_base,
                                   bool upload_to_texture,
                                   std::string &out_error);
 
+/* CPU replaceRegion:/getBytes: route planner for non-linear (tiled) textures. */
+enum class TiledCpuTransferRoute : uint8_t {
+    Rejected        = 0u,
+    Sdma7Tiled      = 1u, /* GTT bounce BO + SDMA7 COPY_TILED_SUB_WINDOW */
+    ComputeMetaCopy = 2u, /* GTT bounce BO + Compute meta-copy (DCC / unaligned) */
+};
+
+struct TiledCpuTransferPlan {
+    TiledCpuTransferRoute route            = TiledCpuTransferRoute::Rejected;
+    bool                  invalidates_hiz  = false;
+    uint32_t              bounce_row_pitch = 0u;
+    uint64_t              bounce_bytes     = 0ull;
+    ValidatedTexRegion    region           = {};
+};
+
+MtlStatus plan_tiled_texture_cpu_transfer(const ValidatedTexDesc &desc,
+                                          const TexRegionInput &reg,
+                                          bool is_upload,
+                                          bool has_dcc,
+                                          bool is_linear,
+                                          TiledCpuTransferPlan &out,
+                                          std::string &out_error);
+
 struct TexViewInput {
     uint32_t view_format  = 0u;
     uint64_t view_type    = 0ull;

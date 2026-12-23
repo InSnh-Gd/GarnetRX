@@ -666,6 +666,7 @@ bool fill_geom_data(MTLAccelerationStructureGeometryDescriptor *g,
             out_error = "triangle vertexBufferOffset exceeds buffer length";
             return false;
         }
+        [vb gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
         outGd.data = [vb gmBaseGpuVA] + static_cast<uint64_t>(tg.vertexBufferOffset);
         outGd.geometry_type = gm::native::rt::kVkGeomTypeTriangles;
         outGd.stride = tg.vertexStride ? static_cast<uint32_t>(tg.vertexStride) : 12u;
@@ -680,6 +681,7 @@ bool fill_geom_data(MTLAccelerationStructureGeometryDescriptor *g,
                 out_error = "triangle indexBufferOffset exceeds buffer length";
                 return false;
             }
+            [ib gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
             outGd.indices = [ib gmBaseGpuVA] + static_cast<uint64_t>(tg.indexBufferOffset);
             outGd.index_format = (tg.indexType == MTLIndexTypeUInt16)
                                      ? gm::native::rt::kVkIndexTypeUint16
@@ -698,6 +700,7 @@ bool fill_geom_data(MTLAccelerationStructureGeometryDescriptor *g,
                 out_error = "triangle transformationMatrixBufferOffset out of bounds";
                 return false;
             }
+            [tb gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
             outGd.transform = [tb gmBaseGpuVA] + static_cast<uint64_t>(tg.transformationMatrixBufferOffset);
         }
         outPrimCount = static_cast<uint32_t>(tg.triangleCount);
@@ -715,6 +718,7 @@ bool fill_geom_data(MTLAccelerationStructureGeometryDescriptor *g,
             out_error = "AABB boundingBoxBufferOffset exceeds buffer length";
             return false;
         }
+        [bb gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
         outGd.data = [bb gmBaseGpuVA] + static_cast<uint64_t>(bg.boundingBoxBufferOffset);
         outGd.geometry_type = gm::native::rt::kVkGeomTypeAabbs;
         outGd.stride = bg.boundingBoxStride ? static_cast<uint32_t>(bg.boundingBoxStride) : 24u;
@@ -1467,6 +1471,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         const bool hasUserId =
             (id_desc.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeUserID);
         if (!instBuf.contents) {
+            [instBuf gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
             privateInstBufVA = [instBuf gmBaseGpuVA];
             if (privateInstBufVA == 0ull) {
                 [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
@@ -1518,6 +1523,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     const bool isRefittable = (req.usage_flags & gm::native::NATIVE_RT_USAGE_ALLOW_REFIT) != 0u;
     const bool isTlas = (req.level == gm::native::NativeRtAsLevel::Tlas);
     const uint32_t leafCount = plan.total_leaf_count;
+    [scratch gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
     const uint64_t scratchBaseVA = [scratch gmBaseGpuVA] + alignedScratchOff;
     const uint64_t dstVA = [dstAS gmBaseGpuVA];
     auto core = _core;
@@ -2105,6 +2111,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     const uint64_t dstVA = [dstAS gmBaseGpuVA];
     const uint64_t copyBytes = [srcAS gmResultBytes];
     const bool needsCopy = gm::native::rt::refit_needs_src_to_dst_copy(false, (srcAS == dstAS));
+    [scratch gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
     const uint64_t scratchBaseVA = [scratch gmBaseGpuVA] + alignedScratchOff;
     const uint32_t leafCount = [srcAS gmLeafNodeCount];
     const uint32_t updateThreads = [srcAS gmUpdateDispatchSizeX];

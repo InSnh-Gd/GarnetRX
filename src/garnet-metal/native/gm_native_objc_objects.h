@@ -20,6 +20,7 @@
 #include "gm_native_compute_bindings.h"
 #include "gm_native_gfx_runner.h"
 #include "gm_native_iosurface.h"
+#include "gm_native_managed_lifecycle.h"
 #include "gm_native_mem.h"
 #include "gm_native_mtl_apps_state.h"
 #include "gm_native_mtl_state.h"
@@ -227,6 +228,11 @@ __attribute__((visibility("hidden")))
 - (void)didModifyRange:(NSRange)range;
 - (uint64_t)gmBaseGpuVA;
 - (BOOL)gmIsPrivate;
+- (void)gmPinManagedBda:(gm::native::BdaPinSite)site;
+- (BOOL)gmIsManagedDualCopy;
+- (BOOL)gmSyncManagedUploadIfNeeded:(NSError * _Nullable * _Nullable)error;
+- (void)gmMarkManagedGpuWritten;
+- (BOOL)gmSyncManagedReadbackIfNeeded:(NSError * _Nullable * _Nullable)error;
 
 @end
 

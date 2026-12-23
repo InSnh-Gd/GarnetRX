@@ -173,6 +173,7 @@
             return;
         }
         auto *nb = static_cast<GarnetNativeBuffer *>(buffer);
+        [nb gmPinManagedBda:gm::native::BdaPinSite::FunctionTable];
         bufVA = [nb gmBaseGpuVA];
         if (bufVA == 0ull) {
             return;

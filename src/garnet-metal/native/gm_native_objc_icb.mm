@@ -374,6 +374,7 @@ uint8_t *mapped_contents(id buffer) {
             [_icb gmRecordDeferredError:icb_error(5, @"invalid ICB kernel buffer/device/offset")];
             return;
         }
+        [gbuf gmPinManagedBda:gm::native::BdaPinSite::IndirectCommandBuffer];
         va = [gbuf gmBaseGpuVA] + static_cast<uint64_t>(offset);
     }
     slot->kernel_buffer_vas[index] = va;
@@ -632,6 +633,7 @@ struct EncodedArgField {
     if (gbuf.device != _function.device) return;
     if (offset > gbuf.length || _encodedLength > gbuf.length - offset) return;
     if (!gbuf.contents) return;
+    [gbuf gmPinManagedBda:gm::native::BdaPinSite::ArgumentBuffer];
     _argumentBuffer = gbuf;
     _argumentOffset = offset;
 }
@@ -655,6 +657,7 @@ struct EncodedArgField {
         if (![buffer isKindOfClass:[GarnetNativeBuffer class]]) return;
         GarnetNativeBuffer *gbuf = static_cast<GarnetNativeBuffer *>(buffer);
         if (gbuf.device != _function.device || offset > gbuf.length) return;
+        [gbuf gmPinManagedBda:gm::native::BdaPinSite::ArgumentBuffer];
         va = [gbuf gmBaseGpuVA] + static_cast<uint64_t>(offset);
         [_retainedObjects addObject:gbuf];
     }

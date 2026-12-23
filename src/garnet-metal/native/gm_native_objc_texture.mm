@@ -1512,7 +1512,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             withBytes:(const void *)pixelBytes
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage {
-    if (!pixelBytes || !_bo.cpu || !_desc.prefer_linear) {
+    if (!pixelBytes) {
         return;
     }
     gm::native::mtl::TexRegionInput ri;
@@ -1526,6 +1526,94 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     ri.slice = slice;
     ri.bytes_per_row = bytesPerRow;
     ri.bytes_per_image = bytesPerImage;
+    if (!_desc.prefer_linear && _surfaceLayout.valid && !_surfaceLayout.is_linear) {
+        gm::native::mtl::TiledCpuTransferPlan tplan{};
+        std::string terr;
+        if (gm::native::mtl::plan_tiled_texture_cpu_transfer(
+                _desc, ri, true, _surfaceLayout.gfx12_dcc_enabled, false, tplan, terr) !=
+                gm::native::mtl::MtlStatus::Ok ||
+            !_core) {
+            return;
+        }
+        gm::native::NativeBuffer bounceBo{};
+        {
+            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+            if (!_core->runner || !_core->runner->is_initialized() ||
+                !_core->runner->alloc_buffer(tplan.bounce_bytes, false, bounceBo, terr)) {
+                return;
+            }
+        }
+        if (bounceBo.cpu) {
+            const auto *src = static_cast<const uint8_t *>(pixelBytes);
+            auto *dst = static_cast<uint8_t *>(bounceBo.cpu);
+            for (uint64_t r = 0ull; r < tplan.region.row_count; ++r) {
+                std::memcpy(dst + r * tplan.bounce_row_pitch,
+                            src + r * tplan.region.src_row_stride,
+                            static_cast<size_t>(tplan.region.row_copy_bytes));
+            }
+            cpu_barrier_release();
+            gm_native_blit_buf_tex_req_t rq{};
+            rq.dir = GM_NATIVE_BLIT_BUF_TO_TEX;
+            rq.buf_bo_id = bounceBo.gpu_va;
+            rq.buf_gpu_va = bounceBo.gpu_va;
+            rq.buf_offset = 0ull;
+            rq.buf_len = bounceBo.size;
+            rq.bytes_per_row = tplan.bounce_row_pitch;
+            rq.bytes_per_image = tplan.bounce_bytes;
+            rq.tex_bo_id = _bo.gpu_va;
+            rq.tex_gpu_va = _bo.gpu_va;
+            rq.tex_width = _desc.width;
+            rq.tex_height = _desc.height;
+            rq.tex_depth = _desc.depth;
+            rq.tex_array_layers = _desc.effective_slices;
+            rq.mip_level = static_cast<uint32_t>(level);
+            rq.array_slice = static_cast<uint32_t>(slice);
+            rq.origin_x = static_cast<uint32_t>(region.origin.x);
+            rq.origin_y = static_cast<uint32_t>(region.origin.y);
+            rq.origin_z = static_cast<uint32_t>(region.origin.z);
+            rq.width = static_cast<uint32_t>(region.size.width);
+            rq.height = static_cast<uint32_t>(region.size.height);
+            rq.depth = 1u;
+            rq.bpp = _desc.bpe;
+            rq.block_dim = _desc.blk_w ? _desc.blk_w : 1u;
+            rq.swizzle_mode = _surfaceLayout.swizzle_mode;
+            rq.tile_swizzle = _surfaceLayout.tile_swizzle;
+            rq.tex_is_linear = false;
+            rq.tex_has_dcc = _surfaceLayout.gfx12_dcc_enabled;
+            const auto routePlan = gm::native::hybrid::plan_buf_tex_blit_route(
+                rq, _desc.is_depth, _desc.is_stencil, 1u);
+            if ([self gmIsIoAccelVram]) {
+                (void)[self gmSyncIoAccelSeedWithSkipPageon:NO forWrite:YES error:nil];
+            }
+            bool copied = false;
+            if (routePlan.route == gm::native::hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow &&
+                routePlan.tiled.valid()) {
+                std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                if (_core->runner) {
+                    copied = _core->runner->run_sdma_tiled_sub_window(routePlan.tiled).ok;
+                }
+            } else if (routePlan.route == gm::native::hybrid::BufTexBlitRouteKind::ComputeBufTex &&
+                       slice == 0u) {
+                copied = (gm::native::mtl::submit_image_copy(
+                              *_core, nil, {}, 0u, self, region.origin, level,
+                              region.size, bounceBo.gpu_va, tplan.bounce_row_pitch) == nil);
+            }
+            if (copied && tplan.invalidates_hiz) {
+                [self gmInvalidateHiZ];
+            }
+            if (copied && _hasIoSurface) {
+                [self gmSyncToIoSurfaceWithError:nil];
+            }
+        }
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner) {
+            _core->runner->free_buffer(bounceBo);
+        }
+        return;
+    }
+    if (!_bo.cpu || !_desc.prefer_linear) {
+        return;
+    }
     gm::native::mtl::ValidatedTexRegion vr;
     std::string err;
     if (gm::native::mtl::validate_texture_region(_desc, ri, true, vr, err) !=
@@ -1609,6 +1697,95 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 root->_ioAccelState.note_cpu_sync_completed();
             }
             IOSurfaceUnlock(root->_iosurface, kIOSurfaceLockReadOnly, nullptr);
+        }
+        return;
+    }
+    if (!_desc.prefer_linear && _surfaceLayout.valid && !_surfaceLayout.is_linear) {
+        gm::native::mtl::TexRegionInput ri;
+        ri.origin_x = region.origin.x;
+        ri.origin_y = region.origin.y;
+        ri.origin_z = region.origin.z;
+        ri.width = region.size.width;
+        ri.height = region.size.height;
+        ri.depth = region.size.depth;
+        ri.mip_level = level;
+        ri.slice = slice;
+        ri.bytes_per_row = bytesPerRow;
+        ri.bytes_per_image = bytesPerImage;
+        gm::native::mtl::TiledCpuTransferPlan tplan{};
+        std::string terr;
+        if (gm::native::mtl::plan_tiled_texture_cpu_transfer(
+                _desc, ri, false, _surfaceLayout.gfx12_dcc_enabled, false, tplan, terr) !=
+                gm::native::mtl::MtlStatus::Ok ||
+            !_core) {
+            return;
+        }
+        gm::native::NativeBuffer bounceBo{};
+        {
+            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+            if (!_core->runner || !_core->runner->is_initialized() ||
+                !_core->runner->alloc_buffer(tplan.bounce_bytes, false, bounceBo, terr)) {
+                return;
+            }
+        }
+        if (bounceBo.cpu) {
+            gm_native_blit_buf_tex_req_t rq{};
+            rq.dir = GM_NATIVE_BLIT_TEX_TO_BUF;
+            rq.buf_bo_id = bounceBo.gpu_va;
+            rq.buf_gpu_va = bounceBo.gpu_va;
+            rq.buf_offset = 0ull;
+            rq.buf_len = bounceBo.size;
+            rq.bytes_per_row = tplan.bounce_row_pitch;
+            rq.bytes_per_image = tplan.bounce_bytes;
+            rq.tex_bo_id = _bo.gpu_va;
+            rq.tex_gpu_va = _bo.gpu_va;
+            rq.tex_width = _desc.width;
+            rq.tex_height = _desc.height;
+            rq.tex_depth = _desc.depth;
+            rq.tex_array_layers = _desc.effective_slices;
+            rq.mip_level = static_cast<uint32_t>(level);
+            rq.array_slice = static_cast<uint32_t>(slice);
+            rq.origin_x = static_cast<uint32_t>(region.origin.x);
+            rq.origin_y = static_cast<uint32_t>(region.origin.y);
+            rq.origin_z = static_cast<uint32_t>(region.origin.z);
+            rq.width = static_cast<uint32_t>(region.size.width);
+            rq.height = static_cast<uint32_t>(region.size.height);
+            rq.depth = 1u;
+            rq.bpp = _desc.bpe;
+            rq.block_dim = _desc.blk_w ? _desc.blk_w : 1u;
+            rq.swizzle_mode = _surfaceLayout.swizzle_mode;
+            rq.tile_swizzle = _surfaceLayout.tile_swizzle;
+            rq.tex_is_linear = false;
+            rq.tex_has_dcc = _surfaceLayout.gfx12_dcc_enabled;
+            const auto routePlan = gm::native::hybrid::plan_buf_tex_blit_route(
+                rq, _desc.is_depth, _desc.is_stencil, 1u);
+            bool copied = false;
+            if (routePlan.route == gm::native::hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow &&
+                routePlan.tiled.valid()) {
+                std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                if (_core->runner) {
+                    copied = _core->runner->run_sdma_tiled_sub_window(routePlan.tiled).ok;
+                }
+            } else if (routePlan.route == gm::native::hybrid::BufTexBlitRouteKind::ComputeBufTex &&
+                       slice == 0u) {
+                copied = (gm::native::mtl::submit_image_copy(
+                              *_core, self, region.origin, level, nil, {}, 0u,
+                              region.size, bounceBo.gpu_va, tplan.bounce_row_pitch) == nil);
+            }
+            if (copied) {
+                cpu_barrier_acquire();
+                const auto *src = static_cast<const uint8_t *>(bounceBo.cpu);
+                auto *dst = static_cast<uint8_t *>(pixelBytes);
+                for (uint64_t r = 0ull; r < tplan.region.row_count; ++r) {
+                    std::memcpy(dst + r * tplan.region.src_row_stride,
+                                src + r * tplan.bounce_row_pitch,
+                                static_cast<size_t>(tplan.region.row_copy_bytes));
+                }
+            }
+        }
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner) {
+            _core->runner->free_buffer(bounceBo);
         }
         return;
     }

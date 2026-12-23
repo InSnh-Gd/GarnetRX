@@ -21,6 +21,7 @@
 #include "native/gm_native_compute_runner.h"
 #include "native/gm_native_gfx_runner.h"
 #include "native/gm_native_iosurface.h"
+#include "native/gm_native_managed_lifecycle.h"
 #include "native/gm_native_mtl_gfx_state.h"
 #include "native/gm_native_hazard.h"
 #include "native/gm_native_hybrid_blit.h"
@@ -1759,6 +1760,153 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
     CHECK(resolve_drawable_present_sync_mode(true, false, false) ==
               DrawablePresentSyncMode::LinearMirrorCopy,
           "DrawablePresent: linear mirror retains CPU sync");
+
+    /* 10. Managed dual-copy gate, thresholds, 85%/70% hysteresis, dirty bbox, and ALL 6 BDA-pin sites. */
+    CHECK(!native_managed_dualcopy_ready(false, nullptr) &&
+              !native_managed_dualcopy_ready(false, "0") &&
+              !native_managed_dualcopy_ready(true, "1") &&
+              native_managed_dualcopy_ready(false, "1"),
+          "ManagedDualCopy: default OFF, WS always OFF, non-WS =1 ON");
+
+    NativeManagedBufferState small_st{};
+    small_st.init(32768ull, 0x100000ull, true, true);
+    CHECK(!small_st.dual_copy_enabled && !small_st.wants_eager_vram_promotion(true) &&
+              small_st.active_gpu_va() == 0x100000ull,
+          "ManagedDualCopy: < 64 KiB stays in GTT shadow");
+
+    NativeManagedBufferState full_st{};
+    full_st.init(256ull * 1024ull, 0x200000ull, true, true);
+    CHECK(full_st.dual_copy_enabled && full_st.wants_eager_vram_promotion(true) &&
+              !full_st.wants_eager_vram_promotion(false),
+          "ManagedDualCopy: >= 64 KiB Full-BAR eager promotion requires VRAM headroom");
+    CHECK(full_st.attach_vram(0x900000ull) && full_st.active_gpu_va() == 0x900000ull,
+          "ManagedDualCopy: attach_vram promotes active GPU VA to Private VRAM");
+
+    /* Dirty bounding-box coalescing + upload consumption + synchronizeResource readback. */
+    full_st.record_cpu_dirty_range(1024ull, 512ull);
+    full_st.record_cpu_dirty_range(4096ull, 256ull);
+    uint64_t up_off = 0ull, up_len = 0ull;
+    CHECK(full_st.consume_upload_span(up_off, up_len) && up_off == 1024ull &&
+              up_len == (4096ull + 256ull - 1024ull),
+          "ManagedDualCopy: didModifyRange coalesces bounding box [1024, 4352)");
+    CHECK(!full_st.consume_upload_span(up_off, up_len),
+          "ManagedDualCopy: upload span cleared after consumption");
+    const uint32_t dirty_cnt_before_restore = full_st.consecutive_dirty_uploads;
+    full_st.restore_upload_span(1024ull, 3328ull);
+    CHECK(full_st.consecutive_dirty_uploads == dirty_cnt_before_restore &&
+              full_st.consume_upload_span(up_off, up_len) &&
+              up_off == 1024ull && up_len == 3328ull,
+          "ManagedDualCopy: restore_upload_span preserves dirty span on SDMA failure without bumping stream counter");
+    full_st.mark_gpu_written();
+    CHECK(full_st.consume_readback_needed() && !full_st.consume_readback_needed(),
+          "ManagedDualCopy: synchronizeResource readback consumed once");
+
+    /* Small-BAR adaptive promotion + 85%/70% hysteresis (no oscillation at 71..84%). */
+    NativeManagedBufferState smallbar_st{};
+    smallbar_st.init(128ull * 1024ull, 0x300000ull, false, true);
+    CHECK(!smallbar_st.wants_eager_vram_promotion(true),
+          "ManagedDualCopy: Small-BAR does not eager-promote at creation");
+    CHECK(!smallbar_st.record_gpu_read(true) && smallbar_st.record_gpu_read(true),
+          "ManagedDualCopy: Small-BAR adaptively promotes after 2 GPU reads");
+    CHECK(smallbar_st.attach_vram(0xA00000ull), "ManagedDualCopy: Small-BAR attach VRAM");
+    ManagedVramHysteresis hyst{};
+    CHECK(!hyst.update(84u) && !smallbar_st.should_demote_vram(84u, hyst.in_demotion_wave),
+          "ManagedHysteresis: 84% does not trigger demotion wave");
+    CHECK(hyst.update(85u) && smallbar_st.should_demote_vram(85u, hyst.in_demotion_wave),
+          "ManagedHysteresis: 85% enters demotion wave");
+    CHECK(hyst.update(75u) && smallbar_st.should_demote_vram(75u, hyst.in_demotion_wave),
+          "ManagedHysteresis: 75% stays in demotion wave");
+    CHECK(!hyst.update(70u) && !smallbar_st.should_demote_vram(70u, hyst.in_demotion_wave),
+          "ManagedHysteresis: 70% exits demotion wave cleanly");
+
+    /* All 6 BDA-pin sites: once ANY site is pinned, 99% VRAM pressure NEVER migrates active_gpu_va(). */
+    const BdaPinSite all_sites[6] = {
+        BdaPinSite::GpuAddressQuery,
+        BdaPinSite::ArgumentBuffer,
+        BdaPinSite::RtAccelAndSidecar,
+        BdaPinSite::FunctionTable,
+        BdaPinSite::IndirectCommandBuffer,
+        BdaPinSite::HeapOrAliased,
+    };
+    bool all_six_vram_pinned = true;
+    bool all_six_shadow_pinned = true;
+    for (BdaPinSite site : all_sites) {
+        NativeManagedBufferState pv{};
+        pv.init(128ull * 1024ull, 0x400000ull, true, true);
+        pv.attach_vram(0xB00000ull);
+        pv.pin_bda(site);
+        if (!pv.has_bda_pin(site) || pv.should_demote_vram(99u, true) ||
+            pv.demote_vram() || pv.active_gpu_va() != 0xB00000ull) {
+            all_six_vram_pinned = false;
+        }
+        NativeManagedBufferState ps{};
+        ps.init(128ull * 1024ull, 0x500000ull, false, true);
+        ps.pin_bda(site);
+        if (ps.attach_vram(0xC00000ull) || ps.active_gpu_va() != 0x500000ull) {
+            all_six_shadow_pinned = false;
+        }
+    }
+    CHECK(all_six_vram_pinned && all_six_shadow_pinned,
+          "ManagedBdaPin: all 6 BDA-pin sites lock GPU VA even at 99% VRAM pressure");
+
+    /* Streaming dirty-write demotion (non-pinned). */
+    NativeManagedBufferState stream_st{};
+    stream_st.init(128ull * 1024ull, 0x600000ull, true, true);
+    stream_st.attach_vram(0xD00000ull);
+    for (uint32_t i = 0u; i < kManagedStreamDirtyThreshold; ++i) {
+        stream_st.record_cpu_dirty_range(0ull, 4096ull);
+    }
+    CHECK(stream_st.streaming_demoted && stream_st.should_demote_vram(10u, false) &&
+              stream_st.demote_vram() && stream_st.active_gpu_va() == 0x600000ull,
+          "ManagedStreaming: high-frequency didModifyRange demotes unpinned buffer to GTT shadow");
+
+    /* 11. Tiled texture CPU replaceRegion/getBytes route planner. */
+    gm::native::mtl::ValidatedTexDesc tdesc{};
+    tdesc.texture_type = gm::native::mtl::MtlTextureType::Tex2D;
+    tdesc.storage_mode = gm::native::mtl::MtlStorageMode::Shared;
+    tdesc.width = 256u;
+    tdesc.height = 256u;
+    tdesc.depth = 1u;
+    tdesc.mipmap_levels = 1u;
+    tdesc.effective_slices = 1u;
+    tdesc.sample_count = 1u;
+    tdesc.bpe = 4u;
+    tdesc.blk_w = 1u;
+    tdesc.blk_h = 1u;
+    gm::native::mtl::TexRegionInput treg{};
+    treg.width = 64u;
+    treg.height = 64u;
+    treg.depth = 1u;
+    treg.bytes_per_row = 256u;
+    gm::native::mtl::TiledCpuTransferPlan tplan{};
+    std::string terr;
+    CHECK(gm::native::mtl::plan_tiled_texture_cpu_transfer(
+              tdesc, treg, true, false, false, tplan, terr) == gm::native::mtl::MtlStatus::Ok &&
+              tplan.route == gm::native::mtl::TiledCpuTransferRoute::Sdma7Tiled &&
+              !tplan.invalidates_hiz && tplan.bounce_row_pitch == 256u,
+          "TiledCpuTransfer: Shared tiled 2D color routes to SDMA7 with 256B bounce pitch");
+    CHECK(gm::native::mtl::plan_tiled_texture_cpu_transfer(
+              tdesc, treg, true, true, false, tplan, terr) == gm::native::mtl::MtlStatus::Ok &&
+              tplan.route == gm::native::mtl::TiledCpuTransferRoute::ComputeMetaCopy,
+          "TiledCpuTransfer: DCC tiled surface routes to ComputeMetaCopy");
+    tdesc.is_depth = true;
+    CHECK(gm::native::mtl::plan_tiled_texture_cpu_transfer(
+              tdesc, treg, true, false, false, tplan, terr) == gm::native::mtl::MtlStatus::Ok &&
+              tplan.invalidates_hiz,
+          "TiledCpuTransfer: depth upload invalidates HiZ metadata (docs/INVARIANTS.md)");
+    CHECK(gm::native::mtl::plan_tiled_texture_cpu_transfer(
+              tdesc, treg, false, false, false, tplan, terr) == gm::native::mtl::MtlStatus::Ok &&
+              !tplan.invalidates_hiz,
+          "TiledCpuTransfer: depth getBytes readback does not invalidate HiZ");
+    tdesc.storage_mode = gm::native::mtl::MtlStorageMode::Private;
+    CHECK(gm::native::mtl::plan_tiled_texture_cpu_transfer(
+              tdesc, treg, true, false, false, tplan, terr) == gm::native::mtl::MtlStatus::InvalidArgument,
+          "TiledCpuTransfer: Private texture rejected fail-closed");
+    tdesc.storage_mode = gm::native::mtl::MtlStorageMode::Shared;
+    treg.origin_x = 240u;
+    CHECK(gm::native::mtl::plan_tiled_texture_cpu_transfer(
+              tdesc, treg, true, false, false, tplan, terr) == gm::native::mtl::MtlStatus::OutOfBounds,
+          "TiledCpuTransfer: OOB region rejected fail-closed");
 }
 
 } // namespace

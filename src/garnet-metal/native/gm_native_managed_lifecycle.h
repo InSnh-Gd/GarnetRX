@@ -1,0 +1,121 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_managed_lifecycle.h - Pure-native MTLStorageModeManaged dual-copy
+ * lifecycle state machine: GTT shadow + Private VRAM promotion/demotion,
+ * 85%/70% VRAM hysteresis, dirty bounding-box coalescing, and 6 BDA-pin sites.
+ */
+#ifndef GARNET_METAL_NATIVE_GM_NATIVE_MANAGED_LIFECYCLE_H
+#define GARNET_METAL_NATIVE_GM_NATIVE_MANAGED_LIFECYCLE_H
+
+#include <cstdint>
+
+namespace gm::native {
+
+inline constexpr const char *kManagedDualCopyEnvVar      = "GARNET_NATIVE_MANAGED_DUALCOPY";
+inline constexpr uint64_t    kManagedDualCopyMinBytes    = 64ull * 1024ull; /* 64 KiB */
+inline constexpr uint32_t    kManagedVramDemoteHighPct   = 85u;
+inline constexpr uint32_t    kManagedVramDemoteLowPct    = 70u;
+inline constexpr uint32_t    kManagedAdaptivePromoteReads = 2u;
+inline constexpr uint32_t    kManagedStreamDirtyThreshold = 4u;
+
+/* Default-OFF gate for pure-native Managed dual-copy:
+ * - Strictly default false.
+ * - WindowServer always false.
+ * - Enabled only for non-WindowServer processes with GARNET_NATIVE_MANAGED_DUALCOPY == "1". */
+bool native_managed_dualcopy_ready(bool is_windowserver, const char *env_override);
+
+/* All 6 BDA-pin sites where a buffer's GPU virtual address is exposed to shaders
+ * or hardware command streams and MUST NEVER migrate across shadow <-> VRAM. */
+enum class BdaPinSite : uint8_t {
+    GpuAddressQuery       = 0u, /* -[MTLBuffer gpuAddress] */
+    ArgumentBuffer        = 1u, /* MTLArgumentEncoder / Tier-2 argbuf binding */
+    RtAccelAndSidecar     = 2u, /* MTLAccelerationStructure / BLAS / TLAS / RT sidecar */
+    FunctionTable         = 3u, /* MTLVisibleFunctionTable / MTLIntersectionFunctionTable */
+    IndirectCommandBuffer = 4u, /* MTLIndirectCommandBuffer command/arg buffer */
+    HeapOrAliased         = 5u, /* MTLHeap suballocation / aliased resource */
+};
+
+inline constexpr uint32_t bda_pin_bit(BdaPinSite site) {
+    return 1u << static_cast<uint32_t>(site);
+}
+
+/* Device-wide 85% / 70% VRAM hysteresis tracker to prevent promotion/demotion thrashing. */
+struct ManagedVramHysteresis {
+    bool in_demotion_wave = false;
+
+    bool update(uint32_t vram_used_pct) {
+        if (!in_demotion_wave) {
+            if (vram_used_pct >= kManagedVramDemoteHighPct) {
+                in_demotion_wave = true;
+            }
+        } else {
+            if (vram_used_pct <= kManagedVramDemoteLowPct) {
+                in_demotion_wave = false;
+            }
+        }
+        return in_demotion_wave;
+    }
+};
+
+struct NativeManagedBufferState {
+    uint64_t logical_length            = 0ull;
+    uint64_t shadow_gpu_va             = 0ull;
+    uint64_t vram_gpu_va               = 0ull;
+    uint32_t bda_pin_mask              = 0u;
+    uint32_t consecutive_dirty_uploads = 0u;
+    uint32_t gpu_read_count            = 0u;
+    uint64_t dirty_start               = 0ull;
+    uint64_t dirty_end                 = 0ull;
+    bool     dual_copy_enabled         = false;
+    bool     full_bar                  = false;
+    bool     vram_resident             = false;
+    bool     has_cpu_dirty             = false;
+    bool     streaming_demoted         = false;
+    bool     gpu_written               = false;
+
+    void init(uint64_t length_bytes,
+              uint64_t shadow_va,
+              bool is_full_bar,
+              bool enable_dual_copy);
+
+    bool is_bda_pinned() const { return bda_pin_mask != 0u; }
+    bool has_bda_pin(BdaPinSite site) const { return (bda_pin_mask & bda_pin_bit(site)) != 0u; }
+    uint64_t active_gpu_va() const { return vram_resident ? vram_gpu_va : shadow_gpu_va; }
+
+    /* Full-BAR non-WS eager creation-time VRAM promotion (>= 64 KiB + headroom). */
+    bool wants_eager_vram_promotion(bool has_vram_headroom) const;
+
+    /* Attach Private VRAM copy (fails closed if already BDA-pinned or invalid VA). */
+    bool attach_vram(uint64_t vram_va);
+
+    /* Lock active_gpu_va() forever at one of the 6 BDA-pin sites. */
+    void pin_bda(BdaPinSite site);
+
+    /* Coalesce [offset, offset + length) into the CPU dirty bounding box. */
+    void record_cpu_dirty_range(uint64_t offset, uint64_t length);
+
+    /* Consume pending CPU->VRAM upload span before GPU submission. */
+    bool consume_upload_span(uint64_t &out_offset, uint64_t &out_length);
+
+    /* Restore a consumed upload span if SDMA upload fails (does not bump streaming counter). */
+    void restore_upload_span(uint64_t offset, uint64_t length);
+
+    /* Track GPU read heat; returns true when Small-BAR adaptive promotion should trigger. */
+    bool record_gpu_read(bool has_vram_headroom);
+
+    /* Mark GPU write so synchronizeResource: triggers VRAM->GTT readback. */
+    void mark_gpu_written();
+    bool consume_readback_needed();
+
+    /* Hysteresis-guarded demotion check (ALWAYS false when BDA-pinned, even at 99% VRAM). */
+    bool should_demote_vram(uint32_t vram_used_pct, bool in_demotion_wave) const;
+
+    /* Demote Private VRAM copy back to GTT shadow (fails closed if BDA-pinned). */
+    bool demote_vram();
+};
+
+} // namespace gm::native
+
+#endif /* GARNET_METAL_NATIVE_GM_NATIVE_MANAGED_LIFECYCLE_H */

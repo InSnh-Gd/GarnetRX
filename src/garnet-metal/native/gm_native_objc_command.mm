@@ -1528,8 +1528,55 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
         return nil;
     };
 
+    auto syncManagedDualCopyBuf = [&](GarnetNativeBuffer *mbuf) -> NSError * {
+        if (!mbuf || ![mbuf gmIsManagedDualCopy]) {
+            return nil;
+        }
+        NSError *upErr = nil;
+        if (![mbuf gmSyncManagedUploadIfNeeded:&upErr]) {
+            return upErr ?: gm::native::mtl::make_native_objc_error(
+                4, @"Managed dual-copy SDMA upload failed");
+        }
+        [mbuf gmMarkManagedGpuWritten];
+        return nil;
+    };
+
+    auto syncManagedBuffersForBatch = [&](const gm::native::mtl::ExecBatch &b) -> NSError * {
+        for (id obj : retainList) {
+            if (obj && [obj isKindOfClass:[GarnetNativeBuffer class]]) {
+                if (NSError *e = syncManagedDualCopyBuf(static_cast<GarnetNativeBuffer *>(obj))) {
+                    return e;
+                }
+            }
+        }
+        for (const auto &d : b.dispatches) {
+            for (GarnetNativeBuffer *mbuf : d.retainedBuffers) {
+                if (NSError *e = syncManagedDualCopyBuf(mbuf)) return e;
+            }
+        }
+        for (const auto &c : b.blitCopies) {
+            if (NSError *e = syncManagedDualCopyBuf(c.srcBuf)) return e;
+            if (NSError *e = syncManagedDualCopyBuf(c.dstBuf)) return e;
+        }
+        for (const auto &f : b.blitFills) {
+            if (NSError *e = syncManagedDualCopyBuf(f.dstBuf)) return e;
+        }
+        return nil;
+    };
+
     for (size_t batchIdx = 0; batchIdx < work.size(); ++batchIdx) {
         const auto &batch = work[batchIdx];
+        if (batch.kind == gm::native::mtl::ExecBatchKind::ComputeDispatches ||
+            batch.kind == gm::native::mtl::ExecBatchKind::BlitCopy ||
+            batch.kind == gm::native::mtl::ExecBatchKind::BlitFill ||
+            batch.kind == gm::native::mtl::ExecBatchKind::RenderPass ||
+            batch.kind == gm::native::mtl::ExecBatchKind::External ||
+            batch.kind == gm::native::mtl::ExecBatchKind::AsyncWork) {
+            if (NSError *merr = syncManagedBuffersForBatch(batch)) {
+                poisonAllRemaining(batchIdx, merr);
+                return merr;
+            }
+        }
         if (batch.kind == gm::native::mtl::ExecBatchKind::WaitEvent) {
             if (batch.event) {
                 retainObj(batch.event);
