@@ -41,7 +41,7 @@ MOCK_VK := $(BUILD)/libmock_radv_vk.$(SHLIB_EXT)
 SPV_BIN := $(BUILD)/vec_add_scale.spv
 SPV_FIXTURES := $(BUILD)/wg_spec.spv $(BUILD)/wg_fixed.spv $(BUILD)/local_args.spv \
 	$(BUILD)/ndrange.spv $(BUILD)/offset_spec.spv $(BUILD)/num_groups.spv \
-	$(BUILD)/region_only.spv $(BUILD)/reflect.spv $(BUILD)/reflect_refused.spv $(BUILD)/reflect_reqd.spv $(BUILD)/caps.spv $(BUILD)/caps_missing.spv $(BUILD)/reflect_sampler.spv
+	$(BUILD)/region_only.spv $(BUILD)/reflect.spv $(BUILD)/reflect_refused.spv $(BUILD)/reflect_reqd.spv $(BUILD)/caps.spv $(BUILD)/caps_missing.spv $(BUILD)/reflect_sampler.spv $(BUILD)/reflect_sampler_mask.spv
 MOCK_CLSPV := $(BUILD)/mock_clspv.sh
 TEST_BIN := $(BUILD)/test-opencl-icd
 PROBE_TEST_BIN := $(BUILD)/test-opencl-probe

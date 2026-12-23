@@ -91,8 +91,9 @@
 #define GARNET_SPV_REFL_SPEC_WG_SIZE 12u
 #define GARNET_SPV_REFL_LITERAL_SAMPLER 23u
 #define GARNET_SPV_REFL_REQUIRED_WG_SIZE 24u
+#define GARNET_SPV_REFL_SAMPLER_MASK 41u /* NormalizedSamplerMaskPushConstant */
 #define GARNET_SPV_REFL_WORKGROUP_VARIABLE_SIZE 42u
-/* literal sampler mask bits, as in clspv's include/clspv/Sampler.h */
+/* sampler mask bits, as in clspv's include/clspv/Sampler.h */
 #define GARNET_SPV_SAMPLER_NORMALIZED 0x01u
 #define GARNET_SPV_SAMPLER_ADDRESS_MASK 0x0Eu
 #define GARNET_SPV_SAMPLER_CLAMP_TO_EDGE 0x02u
@@ -156,6 +157,11 @@ typedef struct garnet_spv_arg {
     bool has_spec_id;
     garnet_spv_pod pod;
     bool sampled; /* an image the module reads through a sampled-image descriptor */
+    /* A sampler that reads a 3D image: Vulkan allows unnormalized coordinates only on 1D and 2D
+     * images, so the kernel converts them itself. It reads the sampler's mask at this push
+     * constant offset and expects a sampler with normalized coordinates. */
+    bool wants_sampler_mask;
+    uint32_t sampler_mask_offset;
     uint32_t elem_bytes; /* __local pointer: element size, to turn an argument size into an array length */
     char name[GARNET_SPV_MAX_NAME];
 } garnet_spv_arg;
@@ -577,7 +583,7 @@ static inline garnet_spv_status garnet_spv_reflect(const uint8_t *bytes, size_t 
         } else if (what == GARNET_SPV_REFL_ARG_INFO) {
             if (operands >= 1u && id[0] < bound) string_at[result] = string_at[id[0]];
         } else if ((what >= GARNET_SPV_REFL_ARG_STORAGE_BUFFER && what <= GARNET_SPV_REFL_ARG_WORKGROUP) ||
-                   what == GARNET_SPV_REFL_REQUIRED_WG_SIZE) {
+                   what == GARNET_SPV_REFL_REQUIRED_WG_SIZE || what == GARNET_SPV_REFL_SAMPLER_MASK) {
             wants_kernel = true;
             /* operands after the kernel declaration; an ArgumentInfo may follow them */
             uint32_t need = 3u; /* ordinal, set, binding; or ordinal, offset, size */
@@ -609,6 +615,16 @@ static inline garnet_spv_status garnet_spv_reflect(const uint8_t *bytes, size_t 
                     kernel->reqd_size[d] = value[d];
                 }
                 kernel->has_reqd_size = status == GARNET_SPV_OK;
+                continue;
+            }
+            if (what == GARNET_SPV_REFL_SAMPLER_MASK) { /* ordinal, offset, size; after its ArgumentSampler */
+                if (value[0] >= kernel->arg_count || kernel->args[value[0]].kind != GARNET_SPV_ARG_SAMPLER ||
+                    value[2] != 4u || (value[1] & 3u) != 0u || value[1] > 252u) {
+                    status = garnet_spv_refuse(out, "unusable sampler mask in kernel", kernel->name);
+                    break;
+                }
+                kernel->args[value[0]].wants_sampler_mask = true;
+                kernel->args[value[0]].sampler_mask_offset = value[1];
                 continue;
             }
             status = garnet_spv_reflect_arg(out, kernel, what, value);
@@ -1324,6 +1340,9 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
                             const uint32_t end = (a->push_offset + a->size_bytes + 3u) & ~3u;
                             if (a->kind == GARNET_SPV_ARG_SCALAR && a->pod == GARNET_SPV_POD_PUSH && end > push_end) {
                                 push_end = end;
+                            }
+                            if (a->wants_sampler_mask && a->sampler_mask_offset + 4u > push_end) {
+                                push_end = a->sampler_mask_offset + 4u;
                             }
                         }
                     } else {

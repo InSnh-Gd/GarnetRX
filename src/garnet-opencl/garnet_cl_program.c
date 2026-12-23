@@ -1391,7 +1391,11 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
             bindings[binding_count].offset = 0u;
             bindings[binding_count].range = 0u;
             bindings[binding_count].image_view = VK_NULL_HANDLE;
-            bindings[binding_count].sampler = bound->sampler->vk_sampler;
+            bindings[binding_count].sampler =
+                spec->wants_sampler_mask ? bound->sampler->vk_sampler_normalized : bound->sampler->vk_sampler;
+            if (spec->wants_sampler_mask) {
+                memcpy(push_buf + spec->sampler_mask_offset, &bound->sampler->spv_mask, sizeof(uint32_t));
+            }
             binding_count++;
         }
     }

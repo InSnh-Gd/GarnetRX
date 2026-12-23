@@ -132,6 +132,8 @@ struct _cl_sampler {
     cl_sampler_properties *properties;
     size_t property_count;
     VkSampler vk_sampler;
+    VkSampler vk_sampler_normalized; /* the same with normalized coordinates; vk_sampler if it has them */
+    uint32_t spv_mask; /* GARNET_SPV_SAMPLER_* */
 };
 
 typedef struct garnet_cl_spec_override {

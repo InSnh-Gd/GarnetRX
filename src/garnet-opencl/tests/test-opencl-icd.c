@@ -1353,6 +1353,54 @@ static uint8_t *constant_word(uint8_t *spv, size_t len, uint32_t value) {
     return NULL;
 }
 
+static void test_sampler_mask(cl_device_id dev) {
+    garnet_mock_live_samplers_fn live =
+        (garnet_mock_live_samplers_fn)dlsym(dlopen(getenv("GARNET_OPENCL_VK_ICD"), RTLD_NOW), "garnet_mock_live_samplers");
+    assert(live != NULL);
+    const int before = live();
+    nd_fixture f = nd_open(dev, "reflect_sampler_mask");
+    static const struct {
+        cl_bool normalized;
+        cl_addressing_mode address;
+        cl_filter_mode filter;
+        uint32_t mask;
+        uint32_t bound; /* always with normalized coordinates */
+    } cases[] = {
+        { CL_FALSE, CL_ADDRESS_CLAMP_TO_EDGE, CL_FILTER_NEAREST, 0x12u, GARNET_MOCK_SAMPLER(0, 2, 0) },
+        { CL_FALSE, CL_ADDRESS_CLAMP, CL_FILTER_LINEAR, 0x24u, GARNET_MOCK_SAMPLER(1, 3, 0) },
+        { CL_FALSE, CL_ADDRESS_NONE, CL_FILTER_NEAREST, 0x10u, GARNET_MOCK_SAMPLER(0, 2, 0) },
+        { CL_TRUE, CL_ADDRESS_REPEAT, CL_FILTER_LINEAR, 0x27u, GARNET_MOCK_SAMPLER(1, 0, 0) },
+        { CL_TRUE, CL_ADDRESS_MIRRORED_REPEAT, CL_FILTER_NEAREST, 0x19u, GARNET_MOCK_SAMPLER(0, 1, 0) },
+    };
+    const size_t one = 1u;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        cl_int err = 0;
+        cl_sampler s = clCreateSampler(f.ctx, cases[i].normalized, cases[i].address, cases[i].filter, &err);
+        assert(s != NULL);
+        assert(clSetKernelArg(f.kern, 0u, sizeof(s), &s) == CL_SUCCESS);
+        assert(nd_run(&f, 1u, NULL, &one, NULL) == CL_SUCCESS);
+        const garnet_mock_dispatch *d = nd_one();
+        uint32_t pushed = 0u;
+        assert(d->push_size == 36u);
+        memcpy(&pushed, d->push + 32u, sizeof(pushed));
+        assert(pushed == cases[i].mask);
+        assert(d->descriptor_count == 1u && find_descriptor(d, 0u, 1u)->sampler == cases[i].bound);
+        assert(clReleaseSampler(s) == CL_SUCCESS);
+    }
+    nd_close(&f);
+    assert(live() == before);
+
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/reflect_sampler_mask.spv", g_fixture_dir);
+    size_t len = 0u;
+    uint8_t *spv = read_file_all(path, &len);
+    const uint32_t outside = 256u;
+    memcpy(constant_word(spv, len, 32u), &outside, 4u);
+    expect_refused(dev, spv, len, "sampler mask");
+    free(spv);
+    printf("[PASS] test_sampler_mask\n");
+}
+
 static void test_literal_samplers(cl_device_id dev) {
     void *mock = dlopen(getenv("GARNET_OPENCL_VK_ICD"), RTLD_NOW);
     assert(mock != NULL);
@@ -1521,6 +1569,7 @@ int main(int argc, char **argv) {
     test_reflected_arguments(dev);
     test_device_features(dev);
     test_literal_samplers(dev);
+    test_sampler_mask(dev);
     test_32bit_limits(dev);
 
     free(spv_bytes);

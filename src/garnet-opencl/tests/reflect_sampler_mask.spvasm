@@ -1,0 +1,35 @@
+; A sampler argument read from a 3D image, as clspv reflects it: the module wants the sampler's mask
+; at push constant offset 32 and a sampler with normalized coordinates.
+               OpCapability Shader
+               OpExtension "SPV_KHR_non_semantic_info"
+       %refl = OpExtInstImport "NonSemantic.ClspvReflection.5"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "reflect_sampler_mask"
+               OpExecutionMode %main LocalSize 1 1 1
+     %n_main = OpString "reflect_sampler_mask"
+     %n_samp = OpString "samp"
+               OpDecorate %pc Block
+               OpMemberDecorate %pc 0 Offset 32
+               OpDecorate %samp DescriptorSet 0
+               OpDecorate %samp Binding 1
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+         %c0 = OpConstant %u32 0
+         %c1 = OpConstant %u32 1
+         %c4 = OpConstant %u32 4
+        %c32 = OpConstant %u32 32
+         %pc = OpTypeStruct %u32
+       %p_pc = OpTypePointer PushConstant %pc
+    %sampler = OpTypeSampler
+     %p_samp = OpTypePointer UniformConstant %sampler
+       %push = OpVariable %p_pc PushConstant
+       %samp = OpVariable %p_samp UniformConstant
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+               OpReturn
+               OpFunctionEnd
+          %k = OpExtInst %void %refl Kernel %main %n_main %c1 %c0
+     %i_samp = OpExtInst %void %refl ArgumentInfo %n_samp
+         %a0 = OpExtInst %void %refl ArgumentSampler %k %c0 %c0 %c1 %i_samp
+         %m0 = OpExtInst %void %refl NormalizedSamplerMaskPushConstant %k %c0 %c32 %c4
