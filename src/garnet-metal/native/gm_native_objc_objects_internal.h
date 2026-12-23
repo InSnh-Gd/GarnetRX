@@ -11,8 +11,10 @@
 
 #import "gm_native_objc_objects.h"
 #import "gm_native_objc_counters.h"
+#include "gm_native_nmairpk1.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -80,6 +82,21 @@ struct BlitFillItem {
     uint64_t size = 0ull;
     uint8_t value = 0u;
 };
+
+/* Caller holds core.diskCacheMutex. Shared lazy GRBA v3 writable cache init
+ * (sandbox-safe _CS_DARWIN_USER_CACHE_DIR, GARNET_NATIVE_DISK_CACHE=1, WS always OFF). */
+__attribute__((visibility("hidden")))
+gm::native::NativeIsaDiskCache * _Nullable ensure_disk_cache_locked(GarnetDeviceCore &core,
+                                                                    bool isWs);
+
+/* Shared read-only NMAIRPK1 system shader pack lookup (zero writes; silent miss
+ * when absent, Seatbelt-denied, or identity-mismatched). */
+__attribute__((visibility("hidden")))
+bool lookup_shader_pack_entry(const std::shared_ptr<GarnetDeviceCore> &core,
+                              const std::string &functionName,
+                              const gm::native::Sha256Digest &variantKey,
+                              gm::native::Nmairpk1Stage wantStage,
+                              gm::native::Nmairpk1FunctionRecord &outRecord);
 
 } // namespace gm::native::mtl
 

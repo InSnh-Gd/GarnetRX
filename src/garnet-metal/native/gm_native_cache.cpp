@@ -1192,4 +1192,358 @@ PretranslateStats NativePretranslatePool::stats() const {
     return stats_;
 }
 
+namespace {
+
+inline bool is_abs_nonempty(const char *p) {
+    return p != nullptr && p[0] == '/';
+}
+
+inline std::string join_cache_subdir(const char *base_dir) {
+    std::string dir(base_dir);
+    while (dir.size() > 1u && dir.back() == '/') {
+        dir.pop_back();
+    }
+    if (dir == "/") {
+        return "/org.garnet.metal.native";
+    }
+    return dir + "/org.garnet.metal.native";
+}
+
+void hash_func_constants(Sha256 &h, const std::vector<FunctionConstantEntry> &fcs) {
+    std::vector<const FunctionConstantEntry *> sorted;
+    sorted.reserve(fcs.size());
+    for (const auto &fc : fcs) {
+        sorted.push_back(&fc);
+    }
+    std::sort(sorted.begin(), sorted.end(),
+              [](const FunctionConstantEntry *a, const FunctionConstantEntry *b) {
+                  if (a->index != b->index) return a->index < b->index;
+                  return a->type < b->type;
+              });
+    h.update_u32(static_cast<uint32_t>(sorted.size()));
+    for (const auto *fc : sorted) {
+        h.update_u32(fc->index);
+        h.update_u32(fc->type);
+        h.update_len_bytes(fc->data.data(), fc->data.size());
+    }
+}
+
+void hash_color_key(Sha256 &h, const MeshCacheColorKey &c) {
+    h.update_u32(c.pixel_format);
+    h.update(&c.blend_enable, 1u);
+    h.update(&c.write_mask, 1u);
+    h.update_u32(c.src_rgb);
+    h.update_u32(c.dst_rgb);
+    h.update_u32(c.op_rgb);
+    h.update_u32(c.src_alpha);
+    h.update_u32(c.dst_alpha);
+    h.update_u32(c.op_alpha);
+}
+
+void push_u8(std::vector<uint8_t> &out, uint8_t v) { out.push_back(v); }
+void push_u32(std::vector<uint8_t> &out, uint32_t v) {
+    uint8_t b[4];
+    put_le32(b, v);
+    out.insert(out.end(), b, b + 4);
+}
+void push_u32_vec(std::vector<uint8_t> &out, const std::vector<uint32_t> &v) {
+    push_u32(out, static_cast<uint32_t>(v.size()));
+    for (uint32_t x : v) push_u32(out, x);
+}
+void push_samplers(std::vector<uint8_t> &out, const std::vector<std::array<uint32_t, 4>> &s) {
+    push_u32(out, static_cast<uint32_t>(s.size()));
+    for (const auto &e : s) {
+        for (uint32_t w : e) push_u32(out, w);
+    }
+}
+void push_mesh_pso(std::vector<uint8_t> &out, const MeshCachePsoRegs &p) {
+    push_u32(out, p.gs_rsrc1); push_u32(out, p.gs_rsrc2);
+    push_u32(out, p.gs_rsrc3); push_u32(out, p.gs_rsrc4);
+    push_u32(out, p.ps_rsrc1); push_u32(out, p.ps_rsrc2);
+    push_u32(out, p.ps_rsrc3); push_u32(out, p.ps_rsrc4);
+    push_u8(out, p.gs_wave32); push_u8(out, p.ps_wave32);
+    push_u32(out, p.spi_gs_out_config_ps); push_u32(out, p.spi_shader_idx_format);
+    push_u32(out, p.spi_shader_pos_format); push_u32(out, p.spi_shader_z_format);
+    push_u32(out, p.spi_shader_col_format); push_u32(out, p.spi_ps_input_ena);
+    push_u32(out, p.spi_ps_input_addr); push_u32(out, p.spi_ps_in_control);
+    push_u32(out, p.pa_cl_vs_out_cntl); push_u32(out, p.num_ps_inputs);
+    for (uint32_t i = 0u; i < 32u; ++i) push_u32(out, p.spi_ps_input_cntl[i]);
+    push_u32(out, p.vgt_gs_instance_cnt); push_u32(out, p.vgt_primitiveid_en);
+    push_u32(out, p.ge_cntl); push_u32(out, p.ge_ngg_subgrp_cntl);
+    push_u32(out, p.ge_max_output_per_subgroup); push_u32(out, p.raster_samples);
+    push_u8(out, p.sample_shading); push_u8(out, p.fs_uses_point_coord);
+    push_u8(out, p.vs_writes_point_size); push_u8(out, p.prim_out_topology);
+    push_u32_vec(out, p.mesh_code_dwords);
+    push_u32_vec(out, p.fs_code_dwords);
+}
+
+struct Cursor {
+    const uint8_t *p = nullptr;
+    size_t len = 0u;
+    size_t off = 0u;
+    bool u8(uint8_t &v) {
+        if (off + 1u > len) return false;
+        v = p[off++];
+        return true;
+    }
+    bool u32(uint32_t &v) {
+        if (off + 4u > len) return false;
+        v = get_le32(p + off);
+        off += 4u;
+        return true;
+    }
+    bool u32_vec(std::vector<uint32_t> &v, size_t max_elems = (16u * 1024u * 1024u)) {
+        uint32_t n = 0u;
+        if (!u32(n) || n > max_elems || off + static_cast<size_t>(n) * 4u > len) return false;
+        v.resize(n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            v[i] = get_le32(p + off);
+            off += 4u;
+        }
+        return true;
+    }
+    bool samplers(std::vector<std::array<uint32_t, 4>> &s) {
+        uint32_t n = 0u;
+        if (!u32(n) || n > 64u || off + static_cast<size_t>(n) * 16u > len) return false;
+        s.resize(n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                s[i][w] = get_le32(p + off);
+                off += 4u;
+            }
+        }
+        return true;
+    }
+    bool mesh_pso(MeshCachePsoRegs &r) {
+        if (!u32(r.gs_rsrc1) || !u32(r.gs_rsrc2) || !u32(r.gs_rsrc3) || !u32(r.gs_rsrc4) ||
+            !u32(r.ps_rsrc1) || !u32(r.ps_rsrc2) || !u32(r.ps_rsrc3) || !u32(r.ps_rsrc4) ||
+            !u8(r.gs_wave32) || !u8(r.ps_wave32) ||
+            !u32(r.spi_gs_out_config_ps) || !u32(r.spi_shader_idx_format) ||
+            !u32(r.spi_shader_pos_format) || !u32(r.spi_shader_z_format) ||
+            !u32(r.spi_shader_col_format) || !u32(r.spi_ps_input_ena) ||
+            !u32(r.spi_ps_input_addr) || !u32(r.spi_ps_in_control) ||
+            !u32(r.pa_cl_vs_out_cntl) || !u32(r.num_ps_inputs) || r.num_ps_inputs > 32u) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            if (!u32(r.spi_ps_input_cntl[i])) return false;
+        }
+        if (!u32(r.vgt_gs_instance_cnt) || !u32(r.vgt_primitiveid_en) ||
+            !u32(r.ge_cntl) || !u32(r.ge_ngg_subgrp_cntl) ||
+            !u32(r.ge_max_output_per_subgroup) || !u32(r.raster_samples) ||
+            !u8(r.sample_shading) || !u8(r.fs_uses_point_coord) ||
+            !u8(r.vs_writes_point_size) || !u8(r.prim_out_topology)) {
+            return false;
+        }
+        return u32_vec(r.mesh_code_dwords) && u32_vec(r.fs_code_dwords);
+    }
+};
+
+} // namespace
+
+std::string resolve_native_disk_cache_root(const char *env_override_dir,
+                                           const char *darwin_user_cache_dir,
+                                           const char *fallback_caches_dir) {
+    if (is_abs_nonempty(env_override_dir)) {
+        std::string dir(env_override_dir);
+        while (dir.size() > 1u && dir.back() == '/') {
+            dir.pop_back();
+        }
+        return dir;
+    }
+    if (is_abs_nonempty(darwin_user_cache_dir)) {
+        return join_cache_subdir(darwin_user_cache_dir);
+    }
+    if (is_abs_nonempty(fallback_caches_dir)) {
+        return join_cache_subdir(fallback_caches_dir);
+    }
+    return {};
+}
+
+std::string resolve_nmairpk1_pack_path(const char *env_override_path,
+                                       const char *bundle_default_path) {
+    if (is_abs_nonempty(env_override_path)) {
+        return std::string(env_override_path);
+    }
+    if (is_abs_nonempty(bundle_default_path)) {
+        return std::string(bundle_default_path);
+    }
+    return {};
+}
+
+Sha256Digest derive_render_variant_cache_key(const Sha256Digest &base_render_key,
+                                             const RenderVariantFlags &flags) {
+    static constexpr char kDomain[] = "GRBA-RENDER-VARIANT-V1";
+    Sha256 h;
+    h.update(kDomain, sizeof(kDomain) - 1u);
+    h.update(base_render_key.data(), base_render_key.size());
+    h.update_u32(flags.input_primitive_topology);
+    const uint32_t packed =
+        (flags.rasterization_enabled ? 1u : 0u) |
+        (flags.dual_source_blend ? 2u : 0u) |
+        (flags.fdcc_enabled ? 4u : 0u) |
+        (flags.nggc_enabled ? 8u : 0u);
+    h.update_u32(packed);
+    h.update_u32(flags.depth_clip_mode);
+    return h.finish();
+}
+
+Sha256Digest compute_mesh_pipeline_cache_key(const MeshPipelineCacheKeyInput &in) {
+    static constexpr char kDomain[] = "GRBA-MESH-PSO-KEY-V1";
+    Sha256 h;
+    h.update(kDomain, sizeof(kDomain) - 1u);
+    h.update_u32(in.gfx_level);
+    h.update(in.compiler_info_digest.data(), in.compiler_info_digest.size());
+    h.update_len_str(in.mesa_commit);
+    h.update_u32(in.garnet_abi_version);
+    const uint8_t has_obj = in.has_object ? 1u : 0u;
+    h.update(&has_obj, 1u);
+    if (in.has_object) {
+        h.update_len_bytes(in.obj_bitcode, in.obj_bitcode_size);
+        h.update_len_str(in.obj_entry_name);
+        hash_func_constants(h, in.obj_func_constants);
+    }
+    h.update_len_bytes(in.mesh_bitcode, in.mesh_bitcode_size);
+    h.update_len_str(in.mesh_entry_name);
+    hash_func_constants(h, in.mesh_func_constants);
+    const uint8_t has_fs = in.has_fs ? 1u : 0u;
+    h.update(&has_fs, 1u);
+    if (in.has_fs) {
+        h.update_len_bytes(in.fs_bitcode, in.fs_bitcode_size);
+        h.update_len_str(in.fs_entry_name);
+        hash_func_constants(h, in.fs_func_constants);
+    }
+    h.update_u32(in.sample_count);
+    const uint8_t a2c = in.alpha_to_coverage ? 1u : 0u;
+    const uint8_t a2o = in.alpha_to_one ? 1u : 0u;
+    h.update(&a2c, 1u);
+    h.update(&a2o, 1u);
+    h.update_u32(in.depth_format);
+    h.update_u32(in.stencil_format);
+    h.update_u32(in.payload_memory_length);
+    h.update_u32(in.max_total_threads_per_object_tg);
+    h.update_u32(in.max_total_threads_per_mesh_tg);
+    h.update_u32(in.max_object_output_groups);
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        hash_color_key(h, in.colors[i]);
+    }
+    return h.finish();
+}
+
+void encode_mesh_cache_payload(const MeshPipelineCachePayload &p, std::vector<uint8_t> &out) {
+    out.clear();
+    out.insert(out.end(), kMeshCacheMagic, kMeshCacheMagic + sizeof(kMeshCacheMagic));
+    push_u32(out, kMeshCacheVersionV1);
+    push_u8(out, p.has_object);
+    push_u8(out, p.has_fragment);
+    push_u8(out, p.has_pass1);
+    push_u8(out, p.mesh_uses_stage_table);
+    push_u8(out, p.fs_uses_stage_table);
+    const uint8_t ic = std::min<uint8_t>(p.fs_inline_count, 8u);
+    push_u8(out, ic);
+    out.insert(out.end(), p.fs_inline_slots, p.fs_inline_slots + 8u);
+    push_u8(out, p.alpha_to_coverage);
+    push_u8(out, p.alpha_to_one);
+    push_u8(out, p.fs_uses_discard);
+    push_u8(out, p.fs_writes_depth);
+    push_u8(out, p.fs_writes_stencil);
+    push_u8(out, p.needs_scratch_ring);
+    push_u32(out, p.sample_count);
+    push_u32(out, p.topology);
+    for (uint32_t i = 0u; i < 3u; ++i) push_u32(out, p.mesh_threads[i]);
+    push_u32(out, p.max_output_verts);
+    push_u32(out, p.max_output_prims);
+    push_u32(out, p.mesh_lds_bytes);
+    push_u32(out, p.max_scratch_bytes_per_wave);
+    push_u32(out, p.max_threads_per_mesh_tg);
+    push_u32(out, p.mesh_exec_width);
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const auto &b = p.blends[i];
+        push_u32(out, b.pixel_format);
+        push_u8(out, b.blend_enable);
+        push_u8(out, b.write_mask);
+        push_u32(out, b.src_rgb); push_u32(out, b.dst_rgb); push_u32(out, b.op_rgb);
+        push_u32(out, b.src_alpha); push_u32(out, b.dst_alpha); push_u32(out, b.op_alpha);
+    }
+    push_samplers(out, p.mesh_inline_samplers);
+    push_samplers(out, p.fs_inline_samplers);
+    if (p.has_object) {
+        push_u32(out, p.task.rsrc1); push_u32(out, p.task.rsrc2); push_u32(out, p.task.rsrc3);
+        push_u32(out, p.task.scratch_bytes_per_wave);
+        for (uint32_t i = 0u; i < 3u; ++i) push_u32(out, p.task.threads[i]);
+        push_u8(out, p.task.wave32); push_u8(out, p.task.uses_stage_table);
+        push_u32(out, p.task.payload_memory_length);
+        push_u32(out, p.task.object_lds_bytes);
+        push_u32(out, p.task.max_threads_per_object_tg);
+        push_u32(out, p.task.object_exec_width);
+        push_samplers(out, p.task.inline_samplers);
+        push_u32_vec(out, p.task.code_dwords);
+    }
+    push_mesh_pso(out, p.pass0);
+    if (p.has_pass1) {
+        push_mesh_pso(out, p.pass1);
+    }
+}
+
+bool decode_mesh_cache_payload(const uint8_t *data, size_t len, MeshPipelineCachePayload &out) {
+    out = {};
+    if (!data || len < sizeof(kMeshCacheMagic) + 4u) return false;
+    if (std::memcmp(data, kMeshCacheMagic, sizeof(kMeshCacheMagic)) != 0) return false;
+    Cursor c{data, len, sizeof(kMeshCacheMagic)};
+    uint32_t ver = 0u;
+    if (!c.u32(ver) || ver != kMeshCacheVersionV1) return false;
+    if (!c.u8(out.has_object) || !c.u8(out.has_fragment) || !c.u8(out.has_pass1) ||
+        !c.u8(out.mesh_uses_stage_table) || !c.u8(out.fs_uses_stage_table) ||
+        !c.u8(out.fs_inline_count) || out.fs_inline_count > 8u) {
+        return false;
+    }
+    if (c.off + 8u > c.len) return false;
+    std::memcpy(out.fs_inline_slots, c.p + c.off, 8u);
+    c.off += 8u;
+    if (!c.u8(out.alpha_to_coverage) || !c.u8(out.alpha_to_one) ||
+        !c.u8(out.fs_uses_discard) || !c.u8(out.fs_writes_depth) ||
+        !c.u8(out.fs_writes_stencil) || !c.u8(out.needs_scratch_ring) ||
+        !c.u32(out.sample_count) || !c.u32(out.topology)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < 3u; ++i) if (!c.u32(out.mesh_threads[i])) return false;
+    if (!c.u32(out.max_output_verts) || !c.u32(out.max_output_prims) ||
+        !c.u32(out.mesh_lds_bytes) || !c.u32(out.max_scratch_bytes_per_wave) ||
+        !c.u32(out.max_threads_per_mesh_tg) || !c.u32(out.mesh_exec_width)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        auto &b = out.blends[i];
+        if (!c.u32(b.pixel_format) || !c.u8(b.blend_enable) || !c.u8(b.write_mask) ||
+            !c.u32(b.src_rgb) || !c.u32(b.dst_rgb) || !c.u32(b.op_rgb) ||
+            !c.u32(b.src_alpha) || !c.u32(b.dst_alpha) || !c.u32(b.op_alpha)) {
+            return false;
+        }
+    }
+    if (!c.samplers(out.mesh_inline_samplers) || !c.samplers(out.fs_inline_samplers)) {
+        return false;
+    }
+    if (out.has_object) {
+        if (!c.u32(out.task.rsrc1) || !c.u32(out.task.rsrc2) || !c.u32(out.task.rsrc3) ||
+            !c.u32(out.task.scratch_bytes_per_wave)) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < 3u; ++i) if (!c.u32(out.task.threads[i])) return false;
+        if (!c.u8(out.task.wave32) || !c.u8(out.task.uses_stage_table) ||
+            !c.u32(out.task.payload_memory_length) || !c.u32(out.task.object_lds_bytes) ||
+            !c.u32(out.task.max_threads_per_object_tg) || !c.u32(out.task.object_exec_width) ||
+            !c.samplers(out.task.inline_samplers) || !c.u32_vec(out.task.code_dwords) ||
+            out.task.code_dwords.empty()) {
+            return false;
+        }
+    }
+    if (!c.mesh_pso(out.pass0) || out.pass0.mesh_code_dwords.empty()) return false;
+    if (out.has_fragment && out.pass0.fs_code_dwords.empty()) return false;
+    if (out.has_pass1) {
+        if (!c.mesh_pso(out.pass1) || out.pass1.mesh_code_dwords.empty()) return false;
+        if (out.has_fragment && out.pass1.fs_code_dwords.empty()) return false;
+    }
+    return c.off == c.len;
+}
+
 } // namespace gm::native

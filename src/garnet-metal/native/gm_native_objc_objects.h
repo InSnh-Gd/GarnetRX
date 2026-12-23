@@ -124,6 +124,11 @@ struct GarnetDeviceCore {
     std::unique_ptr<gm::native::NativeIsaDiskCache> diskCache;
     bool diskCacheInitDone = false;
 
+    /* Read-only pre-baked NMAIRPK1 system shader pack (zero writes; lazy silent fallback). */
+    std::mutex shaderPackMutex;
+    std::unique_ptr<gm::native::Nmairpk1Reader> shaderPack;
+    bool shaderPackInitDone = false;
+
     ~GarnetDeviceCore();
 };
 
@@ -162,6 +167,7 @@ NSError *make_native_objc_error(NSInteger code, NSString *detail);
 
 namespace gm::native {
 class NativeIsaDiskCache;
+class Nmairpk1Reader;
 }
 
 namespace gm::native::ba {

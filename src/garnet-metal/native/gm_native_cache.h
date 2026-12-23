@@ -161,6 +161,162 @@ Sha256Digest derive_compute_variant_cache_key(const Sha256Digest &base_key,
 /* True if errno from fsync() is a Seatbelt/sandbox restriction treated as non-fatal. */
 bool is_seatbelt_nonfatal_fsync_errno(int err);
 
+/* Resolve sandbox-safe persistent disk cache root directory:
+ *   1. env_override_dir (GARNET_NATIVE_DISK_CACHE_DIR, must be absolute)
+ *   2. darwin_user_cache_dir (_CS_DARWIN_USER_CACHE_DIR) + "/org.garnet.metal.native"
+ *   3. fallback_caches_dir + "/org.garnet.metal.native" (must be absolute)
+ * Rejects empty or relative paths fail-closed. */
+std::string resolve_native_disk_cache_root(const char *env_override_dir,
+                                           const char *darwin_user_cache_dir,
+                                           const char *fallback_caches_dir);
+
+/* Resolve read-only NMAIRPK1 shader pack path (env override > bundle default).
+ * Rejects empty or relative paths fail-closed. */
+std::string resolve_nmairpk1_pack_path(const char *env_override_path,
+                                       const char *bundle_default_path);
+
+/* Additional render pipeline state affecting ISA/register selection beyond base RenderKeyInput. */
+struct RenderVariantFlags {
+    uint32_t input_primitive_topology = 0u;
+    bool     rasterization_enabled    = true;
+    uint32_t depth_clip_mode          = 0u;
+    bool     dual_source_blend        = false;
+    bool     fdcc_enabled             = false;
+    bool     nggc_enabled             = false;
+};
+
+/* Fold domain-separated render state flags onto a canonical binary-archive render key. */
+Sha256Digest derive_render_variant_cache_key(const Sha256Digest &base_render_key,
+                                             const RenderVariantFlags &flags);
+
+/* Canonical key input for Mesh / Object+Mesh+Fragment pipelines. */
+struct MeshCacheColorKey {
+    uint32_t pixel_format = 0u;
+    uint8_t  blend_enable = 0u;
+    uint8_t  write_mask   = 0xFu;
+    uint32_t src_rgb      = 0u;
+    uint32_t dst_rgb      = 0u;
+    uint32_t op_rgb       = 0u;
+    uint32_t src_alpha    = 0u;
+    uint32_t dst_alpha    = 0u;
+    uint32_t op_alpha     = 0u;
+};
+
+struct MeshPipelineCacheKeyInput {
+    bool                               has_object = false;
+    const uint8_t                     *obj_bitcode = nullptr;
+    size_t                             obj_bitcode_size = 0u;
+    std::string                        obj_entry_name;
+    std::vector<FunctionConstantEntry> obj_func_constants;
+    const uint8_t                     *mesh_bitcode = nullptr;
+    size_t                             mesh_bitcode_size = 0u;
+    std::string                        mesh_entry_name;
+    std::vector<FunctionConstantEntry> mesh_func_constants;
+    bool                               has_fs = false;
+    const uint8_t                     *fs_bitcode = nullptr;
+    size_t                             fs_bitcode_size = 0u;
+    std::string                        fs_entry_name;
+    std::vector<FunctionConstantEntry> fs_func_constants;
+    uint32_t                           sample_count = 1u;
+    bool                               alpha_to_coverage = false;
+    bool                               alpha_to_one = false;
+    uint32_t                           depth_format = 0u;
+    uint32_t                           stencil_format = 0u;
+    uint32_t                           payload_memory_length = 0u;
+    uint32_t                           max_total_threads_per_object_tg = 0u;
+    uint32_t                           max_total_threads_per_mesh_tg = 0u;
+    uint32_t                           max_object_output_groups = 0u;
+    MeshCacheColorKey                  colors[8] = {};
+    uint32_t                           gfx_level = 0u;
+    Sha256Digest                       compiler_info_digest = {};
+    std::string                        mesa_commit;
+    uint32_t                           garnet_abi_version = 1u;
+};
+
+Sha256Digest compute_mesh_pipeline_cache_key(const MeshPipelineCacheKeyInput &in);
+
+/* Full-fidelity wire payload for Mesh / Object+Mesh+Fragment GRBA v3 cache entries. */
+inline constexpr char     kMeshCacheMagic[8]   = {'G', 'M', 'M', 'E', 'S', 'H', '0', '1'};
+inline constexpr uint32_t kMeshCacheVersionV1  = 1u;
+
+struct MeshCachePsoRegs {
+    uint32_t gs_rsrc1 = 0u, gs_rsrc2 = 0u, gs_rsrc3 = 0u, gs_rsrc4 = 0u;
+    uint32_t ps_rsrc1 = 0u, ps_rsrc2 = 0u, ps_rsrc3 = 0u, ps_rsrc4 = 0u;
+    uint8_t  gs_wave32 = 0u;
+    uint8_t  ps_wave32 = 0u;
+    uint32_t spi_gs_out_config_ps = 0u;
+    uint32_t spi_shader_idx_format = 0u;
+    uint32_t spi_shader_pos_format = 0u;
+    uint32_t spi_shader_z_format = 0u;
+    uint32_t spi_shader_col_format = 0u;
+    uint32_t spi_ps_input_ena = 0u;
+    uint32_t spi_ps_input_addr = 0u;
+    uint32_t spi_ps_in_control = 0u;
+    uint32_t pa_cl_vs_out_cntl = 0u;
+    uint32_t num_ps_inputs = 0u;
+    uint32_t spi_ps_input_cntl[32] = {};
+    uint32_t vgt_gs_instance_cnt = 0u;
+    uint32_t vgt_primitiveid_en = 0u;
+    uint32_t ge_cntl = 0u;
+    uint32_t ge_ngg_subgrp_cntl = 0u;
+    uint32_t ge_max_output_per_subgroup = 0u;
+    uint32_t raster_samples = 1u;
+    uint8_t  sample_shading = 0u;
+    uint8_t  fs_uses_point_coord = 0u;
+    uint8_t  vs_writes_point_size = 0u;
+    uint8_t  prim_out_topology = 0u;
+    std::vector<uint32_t> mesh_code_dwords;
+    std::vector<uint32_t> fs_code_dwords;
+};
+
+struct MeshCacheTaskShader {
+    uint32_t rsrc1 = 0u, rsrc2 = 0u, rsrc3 = 0u;
+    uint32_t scratch_bytes_per_wave = 0u;
+    uint32_t threads[3] = {32u, 1u, 1u};
+    uint8_t  wave32 = 1u;
+    uint8_t  uses_stage_table = 0u;
+    uint32_t payload_memory_length = 0u;
+    uint32_t object_lds_bytes = 0u;
+    uint32_t max_threads_per_object_tg = 0u;
+    uint32_t object_exec_width = 32u;
+    std::vector<std::array<uint32_t, 4>> inline_samplers;
+    std::vector<uint32_t> code_dwords;
+};
+
+struct MeshPipelineCachePayload {
+    uint8_t  has_object = 0u;
+    uint8_t  has_fragment = 0u;
+    uint8_t  has_pass1 = 0u;
+    uint8_t  mesh_uses_stage_table = 0u;
+    uint8_t  fs_uses_stage_table = 0u;
+    uint8_t  fs_inline_count = 0u;
+    uint8_t  fs_inline_slots[8] = {};
+    uint8_t  alpha_to_coverage = 0u;
+    uint8_t  alpha_to_one = 0u;
+    uint8_t  fs_uses_discard = 0u;
+    uint8_t  fs_writes_depth = 0u;
+    uint8_t  fs_writes_stencil = 0u;
+    uint8_t  needs_scratch_ring = 0u;
+    uint32_t sample_count = 1u;
+    uint32_t topology = 0u;
+    uint32_t mesh_threads[3] = {32u, 1u, 1u};
+    uint32_t max_output_verts = 0u;
+    uint32_t max_output_prims = 0u;
+    uint32_t mesh_lds_bytes = 0u;
+    uint32_t max_scratch_bytes_per_wave = 0u;
+    uint32_t max_threads_per_mesh_tg = 0u;
+    uint32_t mesh_exec_width = 32u;
+    MeshCacheColorKey blends[8] = {};
+    std::vector<std::array<uint32_t, 4>> mesh_inline_samplers;
+    std::vector<std::array<uint32_t, 4>> fs_inline_samplers;
+    MeshCacheTaskShader task;
+    MeshCachePsoRegs pass0;
+    MeshCachePsoRegs pass1;
+};
+
+void encode_mesh_cache_payload(const MeshPipelineCachePayload &p, std::vector<uint8_t> &out);
+bool decode_mesh_cache_payload(const uint8_t *data, size_t len, MeshPipelineCachePayload &out);
+
 /* Serialize / deserialize "GRBA" v3 archive buffers directly in memory (zero mmap). */
 CacheStatus serialize_grba_v3(const IsaCacheEntry &entry, std::vector<uint8_t> &out_bytes);
 CacheStatus deserialize_grba_v3(const uint8_t *data,

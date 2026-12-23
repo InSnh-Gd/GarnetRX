@@ -12,6 +12,7 @@
 #import <objc/message.h>
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_dynlib.h"
+#import "gm_native_objc_objects_internal.h"
 #import "gm_native_objc_vft.h"
 
 #include "gm_air_metadata.h"
@@ -696,6 +697,120 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         return nil;
     }
 
+    /* Lookup order: (1) explicit MTLBinaryArchive [caller], (2) read-only NMAIRPK1 pack
+     * (zero writes, active for WindowServer/sandboxed processes), (3) writable GRBA v3
+     * disk cache (GARNET_NATIVE_DISK_CACHE=1, WS always OFF), (4) live AIR->NIR->ACO. */
+    const bool isWs = gm::native::mtl::is_current_process_window_server();
+    const bool canSaveDiskCache =
+        gm::native::native_disk_cache_ready(isWs, std::getenv("GARNET_NATIVE_DISK_CACHE"));
+    auto hasLinkedFns = [](id linkedObj) -> bool {
+        if (!linkedObj) return false;
+        if ([linkedObj respondsToSelector:@selector(functions)]) {
+            NSArray *a = [linkedObj performSelector:@selector(functions)];
+            if (a.count > 0) return true;
+        }
+        if ([linkedObj respondsToSelector:@selector(privateFunctions)]) {
+            NSArray *a = [linkedObj performSelector:@selector(privateFunctions)];
+            if (a.count > 0) return true;
+        }
+        if ([linkedObj respondsToSelector:@selector(binaryFunctions)]) {
+            NSArray *a = [linkedObj performSelector:@selector(binaryFunctions)];
+            if (a.count > 0) return true;
+        }
+        if ([linkedObj respondsToSelector:@selector(groups)]) {
+            NSDictionary *d = [linkedObj performSelector:@selector(groups)];
+            if (d.count > 0) return true;
+        }
+        return false;
+    };
+    bool hasLinkedOrPreloaded = false;
+    if ([rpd respondsToSelector:@selector(vertexLinkedFunctions)] &&
+        hasLinkedFns([rpd performSelector:@selector(vertexLinkedFunctions)])) {
+        hasLinkedOrPreloaded = true;
+    }
+    if (!hasLinkedOrPreloaded && [rpd respondsToSelector:@selector(fragmentLinkedFunctions)] &&
+        hasLinkedFns([rpd performSelector:@selector(fragmentLinkedFunctions)])) {
+        hasLinkedOrPreloaded = true;
+    }
+    if (!hasLinkedOrPreloaded && [rpd respondsToSelector:@selector(vertexPreloadedLibraries)]) {
+        NSArray *libs = [rpd performSelector:@selector(vertexPreloadedLibraries)];
+        if (libs.count > 0) hasLinkedOrPreloaded = true;
+    }
+    if (!hasLinkedOrPreloaded && [rpd respondsToSelector:@selector(fragmentPreloadedLibraries)]) {
+        NSArray *libs = [rpd performSelector:@selector(fragmentPreloadedLibraries)];
+        if (libs.count > 0) hasLinkedOrPreloaded = true;
+    }
+    gm::native::ba::ArchiveEnv cacheEnv{};
+    gm::native::Sha256Digest renderCacheKey{};
+    bool haveRenderCacheKey = false;
+    std::string vsEntryStr;
+    if (vsObj) {
+        NSString *vsEntry = [static_cast<GarnetNativeFunction *>(vsObj) gmEntryName];
+        if (vsEntry && vsEntry.UTF8String) vsEntryStr = vsEntry.UTF8String;
+    }
+    gm::native::Sha256Digest baseKey{};
+    if (!hasLinkedOrPreloaded && !vsEntryStr.empty() &&
+        [GarnetNativeBinaryArchive gmArchiveEnvForCore:core outEnv:cacheEnv error:nil] &&
+        [GarnetNativeBinaryArchive gmBuildRenderKeyForDescriptor:rpd env:cacheEnv outKey:baseKey]) {
+        gm::native::RenderVariantFlags rflags{};
+        rflags.input_primitive_topology = static_cast<uint32_t>(rpd.inputPrimitiveTopology);
+        rflags.rasterization_enabled = rpd.isRasterizationEnabled ? true : false;
+        for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
+            if (_blends[i].blend_enable &&
+                ((_blends[i].src_rgb >= 15u && _blends[i].src_rgb <= 18u) ||
+                 (_blends[i].dst_rgb >= 15u && _blends[i].dst_rgb <= 18u) ||
+                 (_blends[i].src_alpha >= 15u && _blends[i].src_alpha <= 18u) ||
+                 (_blends[i].dst_alpha >= 15u && _blends[i].dst_alpha <= 18u))) {
+                rflags.dual_source_blend = true;
+                break;
+            }
+        }
+        renderCacheKey = gm::native::derive_render_variant_cache_key(baseKey, rflags);
+        haveRenderCacheKey = true;
+
+        auto restoreCached = [&](const uint8_t *bytes, size_t len) -> BOOL {
+            gm::native::ba::ArchiveRenderPayload cachedPayload{};
+            if (!gm::native::ba::decode_render_payload(bytes, len, cachedPayload) ||
+                cachedPayload.vs.code_dwords.empty() ||
+                (cachedPayload.has_fragment && cachedPayload.fs.code_dwords.empty())) {
+                return NO;
+            }
+            NSError *cacheErr = nil;
+            if (![self gmApplyArchivePayload:cachedPayload
+                                        core:core
+                                      device:device
+                                  descriptor:rpd
+                                       error:&cacheErr]) {
+                return NO;
+            }
+            if (outPayload) *outPayload = std::move(cachedPayload);
+            return YES;
+        };
+
+        gm::native::Nmairpk1FunctionRecord packRec{};
+        if (gm::native::mtl::lookup_shader_pack_entry(
+                core, vsEntryStr, renderCacheKey, gm::native::Nmairpk1Stage::Vertex, packRec) &&
+            !packRec.meta_bytes.empty() &&
+            restoreCached(packRec.meta_bytes.data(), packRec.meta_bytes.size())) {
+            return self;
+        }
+        if (canSaveDiskCache) {
+            gm::native::IsaCacheEntry cachedEntry{};
+            gm::native::CacheStatus gst = gm::native::CacheStatus::Miss;
+            {
+                std::lock_guard<std::mutex> dcLock(core->diskCacheMutex);
+                if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*core, isWs)) {
+                    gst = dc->get(renderCacheKey, cachedEntry, /*invalidate_legacy=*/true);
+                }
+            }
+            if (gst == gm::native::CacheStatus::Ok &&
+                restoreCached(cachedEntry.reflection_bytes.data(),
+                              cachedEntry.reflection_bytes.size())) {
+                return self;
+            }
+        }
+    }
+
     /* Obtain live radeon_info from compute runner and initialize NativeGfxRunner lazily. */
     const struct radeon_info *radInfo = nullptr;
     {
@@ -1138,7 +1253,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _fsWritesDepth = compiled.io_link.fs_writes_depth ? YES : NO;
     _fsWritesStencil = compiled.io_link.fs_writes_stencil ? YES : NO;
 
-    if (outPayload) {
+    if (outPayload || (haveRenderCacheKey && canSaveDiskCache)) {
         gm::native::ba::ArchiveRenderPayload p{};
         auto fillStage = [](const auto &st,
                             const InlineSamplers &smps,
@@ -1204,7 +1319,21 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             p.blends[i].dst_alpha = _blends[i].dst_alpha;
             p.blends[i].op_alpha = _blends[i].op_alpha;
         }
-        *outPayload = std::move(p);
+        if (haveRenderCacheKey && canSaveDiskCache && core) {
+            gm::native::IsaCacheEntry newEntry{};
+            newEntry.key = renderCacheKey;
+            newEntry.gfx_level = cacheEnv.gfx_level;
+            newEntry.garnet_abi_version = cacheEnv.garnet_abi_version;
+            newEntry.shader_config = p.vs.shader_config;
+            gm::native::ba::encode_render_payload(p, newEntry.reflection_bytes);
+            std::lock_guard<std::mutex> dcLock(core->diskCacheMutex);
+            if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*core, isWs)) {
+                (void)dc->put(newEntry, nullptr);
+            }
+        }
+        if (outPayload) {
+            *outPayload = std::move(p);
+        }
     }
 
     _core = std::move(core);
@@ -1223,6 +1352,21 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     if (!self) {
         return nil;
     }
+    if (![self gmApplyArchivePayload:payload
+                                core:std::move(core)
+                              device:device
+                          descriptor:descriptor
+                               error:error]) {
+        return nil;
+    }
+    return self;
+}
+
+- (BOOL)gmApplyArchivePayload:(const gm::native::ba::ArchiveRenderPayload &)payload
+                         core:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                       device:(GarnetDevice *)device
+                   descriptor:(id)descriptor
+                        error:(NSError * _Nullable * _Nullable)error {
     if (!core || !descriptor || ![descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]] ||
         payload.vs.code_dwords.empty() ||
         (payload.has_fragment && payload.fs.code_dwords.empty())) {
@@ -1230,7 +1374,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             *error = gm::native::mtl::make_native_objc_error(
                 5, @"invalid render archive payload or descriptor");
         }
-        return nil;
+        return NO;
     }
     MTLRenderPipelineDescriptor *rpd = static_cast<MTLRenderPipelineDescriptor *>(descriptor);
 
@@ -1244,7 +1388,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
                 *error = gm::native::mtl::make_native_objc_error(
                     2, [NSString stringWithFormat:@"NativeGfxRunner::init failed: %s", err.c_str()]);
             }
-            return nil;
+            return NO;
         }
         if (!core->gfxRunner->upload_shader_isa(
                 payload.vs.code_dwords.data(), payload.vs.code_dwords.size(), vsCodeVA, err)) {
@@ -1252,7 +1396,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
                 *error = gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"archive VS ISA upload failed: %s", err.c_str()]);
             }
-            return nil;
+            return NO;
         }
         if (payload.has_fragment) {
             if (!core->gfxRunner->upload_shader_isa(
@@ -1261,7 +1405,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
                     *error = gm::native::mtl::make_native_objc_error(
                         4, [NSString stringWithFormat:@"archive FS ISA upload failed: %s", err.c_str()]);
                 }
-                return nil;
+                return NO;
             }
         }
     }
@@ -1374,7 +1518,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _core = std::move(core);
     _device = device;
     _label = [rpd.label copy];
-    return self;
+    return YES;
 }
 
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 128; }

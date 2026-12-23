@@ -15,6 +15,7 @@
  */
 #include "native/gm_native_binary_archive_pure.h"
 #include "native/gm_native_cache.h"
+#include "native/gm_native_nmairpk1.h"
 
 #include <atomic>
 #include <cerrno>
@@ -372,6 +373,214 @@ void test_concurrent_put_get_and_fifo_steal() {
     pool.shutdown();
 }
 
+void test_cache_dir_priority_and_pack_path() {
+    check(resolve_native_disk_cache_root("/env/cache/", "/darwin/cache", "/fallback/cache") ==
+              "/env/cache",
+          "env override must win and trim trailing slash");
+    check(resolve_native_disk_cache_root("", "/darwin/cache/", "/fallback/cache") ==
+              "/darwin/cache/org.garnet.metal.native",
+          "darwin user cache dir must win over fallback");
+    check(resolve_native_disk_cache_root("relative/bad", "/darwin/cache", "/fallback/cache") ==
+              "/darwin/cache/org.garnet.metal.native",
+          "relative env override must be rejected");
+    check(resolve_native_disk_cache_root(nullptr, nullptr, "/Users/test/Library/Caches") ==
+              "/Users/test/Library/Caches/org.garnet.metal.native",
+          "fallback caches dir used when env and darwin dir absent");
+    check(resolve_native_disk_cache_root("rel1", "rel2", "rel3").empty(),
+          "all relative dirs must fail closed");
+
+    check(resolve_nmairpk1_pack_path("/opt/custom.nmairpk1", "/bundle/default.nmairpk1") ==
+              "/opt/custom.nmairpk1",
+          "pack env override wins");
+    check(resolve_nmairpk1_pack_path("rel.nmairpk1", "/bundle/default.nmairpk1") ==
+              "/bundle/default.nmairpk1",
+          "relative pack env override rejected");
+    check(resolve_nmairpk1_pack_path(nullptr, "rel.nmairpk1").empty(),
+          "relative bundle pack path rejected");
+}
+
+void test_render_and_mesh_pso_disk_cache_roundtrip() {
+    const std::string root = make_temp_dir("cache-pso");
+    check(!root.empty(), "create temp root for PSO cache");
+
+    NativeIsaDiskCache dc;
+    std::string err;
+    check(dc.init(root, "com.apple.IconServicesAgent", "uid=501", err), "init PSO disk cache");
+
+    /* 1. Render variant key sensitivity & GRBA v3 ArchiveRenderPayload round-trip. */
+    const Sha256Digest base_rk = Sha256::hash_bytes("render-base-key", 15u);
+    RenderVariantFlags rf0{};
+    const Sha256Digest rk0 = derive_render_variant_cache_key(base_rk, rf0);
+    auto diff_rf = [&](const char *msg, auto mutate) {
+        RenderVariantFlags f = rf0;
+        mutate(f);
+        check(derive_render_variant_cache_key(base_rk, f) != rk0, msg);
+    };
+    diff_rf("topology must change render key", [](RenderVariantFlags &f) { f.input_primitive_topology = 3u; });
+    diff_rf("rasterization_enabled must change render key", [](RenderVariantFlags &f) { f.rasterization_enabled = false; });
+    diff_rf("depth_clip_mode must change render key", [](RenderVariantFlags &f) { f.depth_clip_mode = 1u; });
+    diff_rf("dual_source_blend must change render key", [](RenderVariantFlags &f) { f.dual_source_blend = true; });
+    diff_rf("fdcc_enabled must change render key", [](RenderVariantFlags &f) { f.fdcc_enabled = true; });
+    diff_rf("nggc_enabled must change render key", [](RenderVariantFlags &f) { f.nggc_enabled = true; });
+
+    ba::ArchiveRenderPayload rp{};
+    rp.has_fragment = 1u;
+    rp.sample_count = 4u;
+    rp.spi_shader_col_format = 0x4u;
+    rp.vs.code_dwords = {0xBF810000u, 0xBE800001u};
+    rp.vs.shader_config.num_vgprs = 24u;
+    rp.fs.code_dwords = {0xBF810000u, 0xBE800002u};
+    rp.fs.shader_config.num_vgprs = 16u;
+    IsaCacheEntry rentry{};
+    rentry.key = rk0;
+    rentry.gfx_level = 12u;
+    rentry.garnet_abi_version = 1u;
+    rentry.shader_config = rp.vs.shader_config;
+    ba::encode_render_payload(rp, rentry.reflection_bytes);
+    check(dc.put(rentry, &err) == CacheStatus::Ok, "put render PSO GRBA v3");
+    IsaCacheEntry rgot{};
+    check(dc.get(rk0, rgot) == CacheStatus::Ok, "get render PSO GRBA v3");
+    ba::ArchiveRenderPayload rdec{};
+    check(ba::decode_render_payload(rgot.reflection_bytes.data(), rgot.reflection_bytes.size(), rdec),
+          "decode render payload round-trip");
+    check(rdec.sample_count == 4u && rdec.vs.code_dwords == rp.vs.code_dwords &&
+              rdec.fs.code_dwords == rp.fs.code_dwords,
+          "render payload fields preserved");
+
+    /* 2. Mesh PSO key sensitivity & GMMESH01 v1 round-trip + fail-closed corrupt/trailing. */
+    const uint8_t obj_bc[] = {'O', 'B', 'J', '1'};
+    const uint8_t mesh_bc[] = {'M', 'E', 'S', 'H'};
+    const uint8_t fs_bc[] = {'F', 'R', 'A', 'G'};
+    MeshPipelineCacheKeyInput mk0{};
+    mk0.has_object = true;
+    mk0.obj_bitcode = obj_bc; mk0.obj_bitcode_size = sizeof(obj_bc); mk0.obj_entry_name = "objMain";
+    mk0.mesh_bitcode = mesh_bc; mk0.mesh_bitcode_size = sizeof(mesh_bc); mk0.mesh_entry_name = "meshMain";
+    mk0.has_fs = true;
+    mk0.fs_bitcode = fs_bc; mk0.fs_bitcode_size = sizeof(fs_bc); mk0.fs_entry_name = "fragMain";
+    mk0.sample_count = 1u;
+    mk0.colors[0].pixel_format = 80u;
+    mk0.gfx_level = 12u;
+    mk0.garnet_abi_version = 1u;
+    const Sha256Digest mk_base = compute_mesh_pipeline_cache_key(mk0);
+    auto diff_mk = [&](const char *msg, auto mutate) {
+        MeshPipelineCacheKeyInput m = mk0;
+        mutate(m);
+        check(compute_mesh_pipeline_cache_key(m) != mk_base, msg);
+    };
+    diff_mk("mesh sample_count must change key", [](MeshPipelineCacheKeyInput &m) { m.sample_count = 4u; });
+    diff_mk("mesh color format must change key", [](MeshPipelineCacheKeyInput &m) { m.colors[0].pixel_format = 115u; });
+    diff_mk("mesh blend_enable must change key", [](MeshPipelineCacheKeyInput &m) { m.colors[0].blend_enable = 1u; });
+    diff_mk("mesh depth format must change key", [](MeshPipelineCacheKeyInput &m) { m.depth_format = 252u; });
+    diff_mk("mesh payload length must change key", [](MeshPipelineCacheKeyInput &m) { m.payload_memory_length = 256u; });
+    diff_mk("mesh ABI version must change key", [](MeshPipelineCacheKeyInput &m) { m.garnet_abi_version = 2u; });
+    diff_mk("mesh chip gfx_level must change key", [](MeshPipelineCacheKeyInput &m) { m.gfx_level = 11u; });
+    diff_mk("mesh object toggle must change key", [](MeshPipelineCacheKeyInput &m) { m.has_object = false; });
+
+    MeshPipelineCachePayload mp{};
+    mp.has_object = 1u; mp.has_fragment = 1u; mp.has_pass1 = 1u;
+    mp.sample_count = 2u; mp.max_output_verts = 128u; mp.max_output_prims = 300u;
+    mp.task.code_dwords = {0xBF810000u, 0x11111111u};
+    mp.pass0.mesh_code_dwords = {0xBF810000u, 0x22222222u};
+    mp.pass0.fs_code_dwords = {0xBF810000u, 0x33333333u};
+    mp.pass1.mesh_code_dwords = {0xBF810000u, 0x44444444u};
+    mp.pass1.fs_code_dwords = {0xBF810000u, 0x55555555u};
+    IsaCacheEntry mentry{};
+    mentry.key = mk_base;
+    mentry.gfx_level = 12u;
+    mentry.garnet_abi_version = 1u;
+    encode_mesh_cache_payload(mp, mentry.reflection_bytes);
+    check(dc.put(mentry, &err) == CacheStatus::Ok, "put mesh PSO GRBA v3");
+    IsaCacheEntry mgot{};
+    check(dc.get(mk_base, mgot) == CacheStatus::Ok, "get mesh PSO GRBA v3");
+    MeshPipelineCachePayload mdec{};
+    check(decode_mesh_cache_payload(mgot.reflection_bytes.data(), mgot.reflection_bytes.size(), mdec),
+          "decode mesh payload round-trip");
+    check(mdec.has_object == 1u && mdec.has_pass1 == 1u && mdec.max_output_prims == 300u &&
+              mdec.task.code_dwords == mp.task.code_dwords &&
+              mdec.pass1.mesh_code_dwords == mp.pass1.mesh_code_dwords,
+          "mesh payload fields preserved");
+
+    /* Corrupt magic, bad version, truncated, and trailing bytes fail closed. */
+    std::vector<uint8_t> bad = mgot.reflection_bytes;
+    bad[0] ^= 0xFFu;
+    check(!decode_mesh_cache_payload(bad.data(), bad.size(), mdec), "corrupt mesh magic rejected");
+    bad = mgot.reflection_bytes;
+    bad[sizeof(kMeshCacheMagic)] = 99u;
+    check(!decode_mesh_cache_payload(bad.data(), bad.size(), mdec), "unsupported mesh version rejected");
+    check(!decode_mesh_cache_payload(mgot.reflection_bytes.data(), mgot.reflection_bytes.size() - 1u, mdec),
+          "truncated mesh payload rejected");
+    bad = mgot.reflection_bytes;
+    bad.push_back(0xAAu);
+    check(!decode_mesh_cache_payload(bad.data(), bad.size(), mdec), "trailing mesh bytes rejected");
+
+    remove_tree(root);
+}
+
+void test_nmairpk1_readonly_lookup_and_sandbox_fallback() {
+    const std::string root = make_temp_dir("nmairpk1");
+    check(!root.empty(), "create temp root for NMAIRPK1 test");
+    const std::string pack_path = root + "/garnet-system-shaders.nmairpk1";
+
+    /* 1. Missing pack + WindowServer + default env unset => silent miss with zero writes. */
+    check(!native_disk_cache_ready(true, "1"), "WindowServer write disk cache must stay OFF");
+    check(!native_disk_cache_ready(false, nullptr), "unset env write disk cache must stay OFF");
+    Nmairpk1Reader missing_reader;
+    Nmairpk1ReadPolicy pol{};
+    pol.require_root_owned = false;
+    pol.forbid_group_or_world_writable = true;
+    pol.verify_identity = true;
+    pol.expected_identity.gfx_level = 12u;
+    pol.expected_identity.garnet_abi_version = 1u;
+    pol.expected_identity.macos_build = "25TEST";
+    pol.expected_identity.compiler_abi_sha256 =
+        compute_nmairpk1_compiler_abi_hash(Sha256::hash_bytes("ci", 2u), "abc123", 0ull, 1u);
+    check(missing_reader.load_from_file(pack_path, pol, nullptr) == Nmairpk1Status::NotFound,
+          "missing NMAIRPK1 pack returns NotFound cleanly");
+
+    /* 2. Build deterministic read-only pack with a Compute + Render record. */
+    Nmairpk1Builder bld;
+    bld.set_identity(pol.expected_identity);
+    const Sha256Digest rkey = Sha256::hash_bytes("pack-render-key", 15u);
+    Nmairpk1FunctionRecord rec{};
+    rec.function_name = "ca_layer_vs";
+    rec.variant_key_sha256 = rkey;
+    rec.stage = Nmairpk1Stage::Vertex;
+    rec.isa_bytes = {0x00u, 0x00u, 0x81u, 0xBFu};
+    rec.meta_bytes = {0x01u, 0x02u, 0x03u, 0x04u};
+    check(bld.add_function(rec) == Nmairpk1Status::Ok, "add render record to NMAIRPK1");
+    std::string berr;
+    Sha256Digest pack_sha{};
+    check(bld.write_atomic_pack(pack_path, &pack_sha, &berr) == Nmairpk1Status::Ok,
+          "write atomic NMAIRPK1 pack");
+
+    /* 3. Seatbelt SandboxDenied hook must gracefully fail without crashing. */
+    pol.sandbox_path_readable_fn = [](const char *, void *) { return false; };
+    Nmairpk1Reader denied_reader;
+    check(denied_reader.load_from_file(pack_path, pol, nullptr) == Nmairpk1Status::SandboxDenied,
+          "Seatbelt-denied pack returns SandboxDenied cleanly");
+    pol.sandbox_path_readable_fn = nullptr;
+
+    /* 4. Identity mismatch (compiler ABI) must fail closed. */
+    Nmairpk1ReadPolicy bad_pol = pol;
+    bad_pol.expected_identity.compiler_abi_sha256[0] ^= 0x1u;
+    Nmairpk1Reader bad_reader;
+    check(bad_reader.load_from_file(pack_path, bad_pol, nullptr) == Nmairpk1Status::IdentityMismatch,
+          "compiler ABI mismatch rejected");
+
+    /* 5. Valid load hits exact (function_name, variant_key, stage) and rejects wrong stage. */
+    Nmairpk1Reader ok_reader;
+    check(ok_reader.load_from_file(pack_path, pol, nullptr) == Nmairpk1Status::Ok,
+          "valid NMAIRPK1 pack loads read-only");
+    Nmairpk1FunctionRecord found{};
+    check(ok_reader.find("ca_layer_vs", rkey, found) &&
+              found.stage == Nmairpk1Stage::Vertex && found.meta_bytes == rec.meta_bytes,
+          "NMAIRPK1 lookup hits exact pre-baked render record");
+    check(!ok_reader.find("ca_layer_vs", Sha256::hash_bytes("wrong", 5u), found),
+          "NMAIRPK1 misses on variant key mismatch");
+
+    remove_tree(root);
+}
+
 } // namespace
 
 int main() {
@@ -380,6 +589,9 @@ int main() {
     test_integrity_legacy_and_fsync();
     test_symlink_refusal_entry_and_parents();
     test_concurrent_put_get_and_fifo_steal();
+    test_cache_dir_priority_and_pack_path();
+    test_render_and_mesh_pso_disk_cache_roundtrip();
+    test_nmairpk1_readonly_lookup_and_sandbox_fallback();
     std::printf("test_native_m3_cache_isolation: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

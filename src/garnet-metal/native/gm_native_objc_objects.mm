@@ -34,6 +34,7 @@
 #include <mach/mach_vm.h>
 #endif
 #include <string>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -280,7 +281,7 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
 
 namespace gm::native::mtl {
 
-static gm::native::NativeIsaDiskCache *ensure_disk_cache_locked(GarnetDeviceCore &core, bool isWs) {
+gm::native::NativeIsaDiskCache *ensure_disk_cache_locked(GarnetDeviceCore &core, bool isWs) {
     /* Caller holds core.diskCacheMutex. */
     if (!gm::native::native_disk_cache_ready(isWs, std::getenv("GARNET_NATIVE_DISK_CACHE"))) {
         return nullptr;
@@ -290,18 +291,32 @@ static gm::native::NativeIsaDiskCache *ensure_disk_cache_locked(GarnetDeviceCore
     }
     core.diskCacheInitDone = true;
 
-    std::string rootDir;
-    const char *envDir = std::getenv("GARNET_NATIVE_DISK_CACHE_DIR");
-    if (envDir && envDir[0] != '\0') {
-        rootDir = envDir;
-    } else {
-        NSArray<NSString *> *paths =
-            NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-        if (paths.count > 0 && paths[0].length > 0) {
-            NSString *p = [paths[0] stringByAppendingPathComponent:@"org.garnet.metal.native"];
-            if (p.UTF8String) rootDir = p.UTF8String;
+    std::string darwinCacheDir;
+#if defined(_CS_DARWIN_USER_CACHE_DIR)
+    {
+        char stackBuf[PATH_MAX];
+        const size_t need = ::confstr(_CS_DARWIN_USER_CACHE_DIR, stackBuf, sizeof(stackBuf));
+        if (need > 0u && need <= sizeof(stackBuf)) {
+            darwinCacheDir = stackBuf;
+        } else if (need > sizeof(stackBuf)) {
+            std::string dyn(need, '\0');
+            if (::confstr(_CS_DARWIN_USER_CACHE_DIR, dyn.data(), dyn.size()) == need) {
+                if (!dyn.empty() && dyn.back() == '\0') dyn.pop_back();
+                darwinCacheDir = std::move(dyn);
+            }
         }
     }
+#endif
+    std::string fallbackDir;
+    NSArray<NSString *> *paths =
+        NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    if (paths.count > 0 && paths[0].UTF8String) {
+        fallbackDir = paths[0].UTF8String;
+    }
+    const std::string rootDir = gm::native::resolve_native_disk_cache_root(
+        std::getenv("GARNET_NATIVE_DISK_CACHE_DIR"),
+        darwinCacheDir.empty() ? nullptr : darwinCacheDir.c_str(),
+        fallbackDir.empty() ? nullptr : fallbackDir.c_str());
     if (rootDir.empty()) {
         return nullptr;
     }
@@ -324,6 +339,80 @@ static gm::native::NativeIsaDiskCache *ensure_disk_cache_locked(GarnetDeviceCore
     }
     core.diskCache = std::move(cache);
     return core.diskCache.get();
+}
+
+static gm::native::Nmairpk1Reader *ensure_shader_pack_locked(
+    const std::shared_ptr<GarnetDeviceCore> &core) {
+    /* Caller holds core->shaderPackMutex. Read-only mount; never writes or throws on miss/sandbox. */
+    if (!core) {
+        return nullptr;
+    }
+    if (core->shaderPackInitDone) {
+        return (core->shaderPack && core->shaderPack->is_loaded()) ? core->shaderPack.get() : nullptr;
+    }
+    core->shaderPackInitDone = true;
+
+    std::string bundleDefault;
+    NSBundle *selfBundle = [NSBundle bundleForClass:[GarnetNativeBuffer class]];
+    if (selfBundle && selfBundle.resourcePath.UTF8String) {
+        bundleDefault = std::string(selfBundle.resourcePath.UTF8String) +
+                        "/garnet-system-shaders.nmairpk1";
+    }
+    const std::string packPath = gm::native::resolve_nmairpk1_pack_path(
+        std::getenv("GARNET_NATIVE_SHADER_PACK"),
+        bundleDefault.empty() ? nullptr : bundleDefault.c_str());
+    if (packPath.empty()) {
+        return nullptr;
+    }
+
+    gm::native::ba::ArchiveEnv env{};
+    if (![GarnetNativeBinaryArchive gmArchiveEnvForCore:core outEnv:env error:nil]) {
+        return nullptr;
+    }
+    char osBuild[64] = {};
+    size_t osBuildLen = sizeof(osBuild) - 1u;
+    if (::sysctlbyname("kern.osversion", osBuild, &osBuildLen, nullptr, 0u) != 0) {
+        osBuild[0] = '\0';
+    }
+
+    gm::native::Nmairpk1ReadPolicy policy{};
+    policy.require_root_owned = true;
+    policy.forbid_group_or_world_writable = true;
+    policy.verify_identity = true;
+    policy.expected_identity.gfx_level = env.gfx_level;
+    policy.expected_identity.garnet_abi_version = env.garnet_abi_version;
+    policy.expected_identity.macos_build = osBuild;
+    policy.expected_identity.compiler_abi_sha256 =
+        gm::native::compute_nmairpk1_compiler_abi_hash(
+            env.compiler_info_digest, env.mesa_commit, 0ull, env.garnet_abi_version);
+
+    auto reader = std::make_unique<gm::native::Nmairpk1Reader>();
+    if (reader->load_from_file(packPath, policy, nullptr) != gm::native::Nmairpk1Status::Ok) {
+        return nullptr;
+    }
+    core->shaderPack = std::move(reader);
+    return core->shaderPack.get();
+}
+
+bool lookup_shader_pack_entry(const std::shared_ptr<GarnetDeviceCore> &core,
+                              const std::string &functionName,
+                              const gm::native::Sha256Digest &variantKey,
+                              gm::native::Nmairpk1Stage wantStage,
+                              gm::native::Nmairpk1FunctionRecord &outRecord) {
+    outRecord = {};
+    if (!core || functionName.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> spLock(core->shaderPackMutex);
+    gm::native::Nmairpk1Reader *reader = ensure_shader_pack_locked(core);
+    if (!reader || !reader->find(functionName, variantKey, outRecord)) {
+        return false;
+    }
+    if (outRecord.stage != wantStage) {
+        outRecord = {};
+        return false;
+    }
+    return true;
 }
 
 static bool build_compute_disk_cache_key(const std::shared_ptr<GarnetDeviceCore> &core,
@@ -1588,48 +1677,63 @@ supportIndirectCommandBuffers:supportIcb
             _core, _function, bc, entry, ls, partial ? true : false, rtSidecar, cacheEnv, cacheKey);
     }
     if (haveCacheKey) {
-        gm::native::IsaCacheEntry cachedEntry{};
-        gm::native::CacheStatus gst = gm::native::CacheStatus::Miss;
-        {
-            std::lock_guard<std::mutex> dcLock(_core->diskCacheMutex);
-            if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*_core, isWs)) {
-                gst = dc->get(cacheKey, cachedEntry, /*invalidate_legacy=*/true);
-            }
-        }
-        if (gst == gm::native::CacheStatus::Ok) {
+        auto tryUploadPayload = [&](const uint8_t *metaBytes, size_t metaLen) -> bool {
             gm::native::ba::ArchiveComputePayload payload{};
-            if (gm::native::ba::decode_compute_payload(
-                    cachedEntry.reflection_bytes.data(),
-                    cachedEntry.reflection_bytes.size(),
-                    payload) &&
-                !payload.code_dwords.empty()) {
-                gm::native::NativeShaderUploadDesc up{};
-                up.name = payload.entry_name.empty() ? std::string(entry.UTF8String) : payload.entry_name;
-                up.code = payload.code_dwords.data();
-                up.code_dwords = payload.code_dwords.size();
-                up.exec_size_bytes = payload.exec_size_bytes;
-                up.wave_size = payload.wave_size ? payload.wave_size : 64u;
-                up.num_vgprs = std::max<uint32_t>(payload.shader_config.num_vgprs, 1u);
-                up.num_sgprs = payload.shader_config.num_sgprs;
-                up.num_shared_vgprs = payload.shader_config.num_shared_vgprs;
-                up.spilled_vgprs = payload.shader_config.spilled_vgprs;
-                up.spilled_sgprs = payload.shader_config.spilled_sgprs;
-                up.float_mode = payload.shader_config.float_mode;
-                up.lds_bytes = payload.shader_config.lds_size;
-                up.scratch_bytes_per_wave = payload.shader_config.scratch_bytes_per_wave;
-                up.wgp_mode = (payload.shader_config.flags & 1u) != 0u;
-                up.num_user_sgprs = payload.num_user_sgprs ? payload.num_user_sgprs : 4u;
-                up.inline_buffer_mask = payload.inline_buffer_mask;
-                up.uses_tg_size_sgpr = (payload.flags & 1u) != 0u;
-                up.uses_simdgroup_32 = (payload.flags & 2u) != 0u;
-                up.uses_grid_tiles = (payload.flags & 4u) != 0u;
-                std::string uerr;
-                std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                if (_core->runner && _core->runner->is_initialized() &&
-                    _core->runner->upload_compiled_shader(up, compiled, uerr)) {
-                    compiled.is_partial_variant = partial ? true : false;
-                    cacheHit = true;
+            if (!gm::native::ba::decode_compute_payload(metaBytes, metaLen, payload) ||
+                payload.code_dwords.empty()) {
+                return false;
+            }
+            gm::native::NativeShaderUploadDesc up{};
+            up.name = payload.entry_name.empty() ? std::string(entry.UTF8String) : payload.entry_name;
+            up.code = payload.code_dwords.data();
+            up.code_dwords = payload.code_dwords.size();
+            up.exec_size_bytes = payload.exec_size_bytes;
+            up.wave_size = payload.wave_size ? payload.wave_size : 64u;
+            up.num_vgprs = std::max<uint32_t>(payload.shader_config.num_vgprs, 1u);
+            up.num_sgprs = payload.shader_config.num_sgprs;
+            up.num_shared_vgprs = payload.shader_config.num_shared_vgprs;
+            up.spilled_vgprs = payload.shader_config.spilled_vgprs;
+            up.spilled_sgprs = payload.shader_config.spilled_sgprs;
+            up.float_mode = payload.shader_config.float_mode;
+            up.lds_bytes = payload.shader_config.lds_size;
+            up.scratch_bytes_per_wave = payload.shader_config.scratch_bytes_per_wave;
+            up.wgp_mode = (payload.shader_config.flags & 1u) != 0u;
+            up.num_user_sgprs = payload.num_user_sgprs ? payload.num_user_sgprs : 4u;
+            up.inline_buffer_mask = payload.inline_buffer_mask;
+            up.uses_tg_size_sgpr = (payload.flags & 1u) != 0u;
+            up.uses_simdgroup_32 = (payload.flags & 2u) != 0u;
+            up.uses_grid_tiles = (payload.flags & 4u) != 0u;
+            std::string uerr;
+            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+            if (_core->runner && _core->runner->is_initialized() &&
+                _core->runner->upload_compiled_shader(up, compiled, uerr)) {
+                compiled.is_partial_variant = partial ? true : false;
+                return true;
+            }
+            return false;
+        };
+
+        /* Lookup order: (1) explicit MTLBinaryArchive [caller], (2) read-only NMAIRPK1 pack,
+         * (3) writable GRBA v3 disk cache, (4) live AIR->NIR->ACO compile. */
+        gm::native::Nmairpk1FunctionRecord packRec{};
+        if (gm::native::mtl::lookup_shader_pack_entry(
+                _core, std::string(entry.UTF8String), cacheKey,
+                gm::native::Nmairpk1Stage::Compute, packRec) &&
+            !packRec.meta_bytes.empty()) {
+            cacheHit = tryUploadPayload(packRec.meta_bytes.data(), packRec.meta_bytes.size());
+        }
+        if (!cacheHit) {
+            gm::native::IsaCacheEntry cachedEntry{};
+            gm::native::CacheStatus gst = gm::native::CacheStatus::Miss;
+            {
+                std::lock_guard<std::mutex> dcLock(_core->diskCacheMutex);
+                if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*_core, isWs)) {
+                    gst = dc->get(cacheKey, cachedEntry, /*invalidate_legacy=*/true);
                 }
+            }
+            if (gst == gm::native::CacheStatus::Ok) {
+                cacheHit = tryUploadPayload(cachedEntry.reflection_bytes.data(),
+                                            cachedEntry.reflection_bytes.size());
             }
         }
     }

@@ -11,6 +11,8 @@
  * linked functions, VFTs, and render RT). Zero Vulkan / zero SPIR-V.
  */
 #import "gm_native_objc_mesh.h"
+#import "gm_native_objc_binary_archive.h"
+#import "gm_native_objc_objects_internal.h"
 #import <objc/message.h>
 
 #include "gm_air_metadata.h"
@@ -518,6 +520,284 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
 
     const auto &prof = _core->gfxRunner->gpu_profile();
 
+    auto copyPsoToCache = [](const gm_native_gfx_pipeline_state_t &src,
+                             gm::native::MeshCachePsoRegs &dst) {
+        dst.gs_rsrc1 = src.gs_rsrc1; dst.gs_rsrc2 = src.gs_rsrc2;
+        dst.gs_rsrc3 = src.gs_rsrc3; dst.gs_rsrc4 = src.gs_rsrc4;
+        dst.ps_rsrc1 = src.ps_rsrc1; dst.ps_rsrc2 = src.ps_rsrc2;
+        dst.ps_rsrc3 = src.ps_rsrc3; dst.ps_rsrc4 = src.ps_rsrc4;
+        dst.gs_wave32 = src.gs_wave32 ? 1u : 0u;
+        dst.ps_wave32 = src.ps_wave32 ? 1u : 0u;
+        dst.spi_gs_out_config_ps = src.spi_gs_out_config_ps;
+        dst.spi_shader_idx_format = src.spi_shader_idx_format;
+        dst.spi_shader_pos_format = src.spi_shader_pos_format;
+        dst.spi_shader_z_format = src.spi_shader_z_format;
+        dst.spi_shader_col_format = src.spi_shader_col_format;
+        dst.spi_ps_input_ena = src.spi_ps_input_ena;
+        dst.spi_ps_input_addr = src.spi_ps_input_addr;
+        dst.spi_ps_in_control = src.spi_ps_in_control;
+        dst.pa_cl_vs_out_cntl = src.pa_cl_vs_out_cntl;
+        dst.num_ps_inputs = std::min<uint32_t>(src.num_ps_inputs, 32u);
+        for (uint32_t i = 0u; i < 32u; ++i) dst.spi_ps_input_cntl[i] = src.spi_ps_input_cntl[i];
+        dst.vgt_gs_instance_cnt = src.vgt_gs_instance_cnt;
+        dst.vgt_primitiveid_en = src.vgt_primitiveid_en;
+        dst.ge_cntl = src.ge_cntl;
+        dst.ge_ngg_subgrp_cntl = src.ge_ngg_subgrp_cntl;
+        dst.ge_max_output_per_subgroup = src.ge_max_output_per_subgroup;
+        dst.raster_samples = src.raster_samples;
+        dst.sample_shading = src.sample_shading ? 1u : 0u;
+        dst.fs_uses_point_coord = src.fs_uses_point_coord ? 1u : 0u;
+        dst.vs_writes_point_size = src.vs_writes_point_size ? 1u : 0u;
+        dst.prim_out_topology = src.prim_out_topology;
+    };
+    auto copyCacheToPso = [](const gm::native::MeshCachePsoRegs &src,
+                             uint64_t msVA,
+                             uint64_t fsVA,
+                             gm_native_gfx_pipeline_state_t &dst) {
+        dst = {};
+        dst.gs_code_va = msVA;
+        dst.gs_rsrc1 = src.gs_rsrc1; dst.gs_rsrc2 = src.gs_rsrc2;
+        dst.gs_rsrc3 = src.gs_rsrc3; dst.gs_rsrc4 = src.gs_rsrc4;
+        dst.gs_wave32 = src.gs_wave32 != 0u;
+        dst.ps_code_va = fsVA;
+        dst.ps_rsrc1 = src.ps_rsrc1; dst.ps_rsrc2 = src.ps_rsrc2;
+        dst.ps_rsrc3 = src.ps_rsrc3; dst.ps_rsrc4 = src.ps_rsrc4;
+        dst.ps_wave32 = src.ps_wave32 != 0u;
+        dst.spi_gs_out_config_ps = src.spi_gs_out_config_ps;
+        dst.spi_shader_idx_format = src.spi_shader_idx_format;
+        dst.spi_shader_pos_format = src.spi_shader_pos_format;
+        dst.spi_shader_z_format = src.spi_shader_z_format;
+        dst.spi_shader_col_format = src.spi_shader_col_format;
+        dst.spi_ps_input_ena = src.spi_ps_input_ena;
+        dst.spi_ps_input_addr = src.spi_ps_input_addr;
+        dst.spi_ps_in_control = src.spi_ps_in_control;
+        dst.pa_cl_vs_out_cntl = src.pa_cl_vs_out_cntl;
+        dst.num_ps_inputs = std::min<uint32_t>(src.num_ps_inputs, 32u);
+        for (uint32_t i = 0u; i < 32u; ++i) dst.spi_ps_input_cntl[i] = src.spi_ps_input_cntl[i];
+        dst.vgt_gs_instance_cnt = src.vgt_gs_instance_cnt;
+        dst.vgt_primitiveid_en = src.vgt_primitiveid_en;
+        dst.ge_cntl = src.ge_cntl;
+        dst.ge_ngg_subgrp_cntl = src.ge_ngg_subgrp_cntl;
+        dst.ge_max_output_per_subgroup = src.ge_max_output_per_subgroup;
+        dst.raster_samples = src.raster_samples;
+        dst.sample_shading = src.sample_shading != 0u;
+        dst.fs_uses_point_coord = src.fs_uses_point_coord != 0u;
+        dst.vs_writes_point_size = src.vs_writes_point_size != 0u;
+        dst.prim_out_topology = src.prim_out_topology;
+    };
+
+    const bool isWs = gm::native::mtl::is_current_process_window_server();
+    const bool canSaveDiskCache =
+        gm::native::native_disk_cache_ready(isWs, std::getenv("GARNET_NATIVE_DISK_CACHE"));
+    gm::native::ba::ArchiveEnv cacheEnv{};
+    gm::native::Sha256Digest meshCacheKey{};
+    bool haveMeshCacheKey = false;
+    std::string meshEntryStr;
+    if (gMesh) {
+        NSString *mEntry = [gMesh gmEntryName];
+        if (mEntry && mEntry.UTF8String) meshEntryStr = mEntry.UTF8String;
+    }
+    if (!meshEntryStr.empty() &&
+        [GarnetNativeBinaryArchive gmArchiveEnvForCore:_core outEnv:cacheEnv error:nil]) {
+        gm::native::MeshPipelineCacheKeyInput mkey{};
+        mkey.gfx_level = cacheEnv.gfx_level;
+        mkey.compiler_info_digest = cacheEnv.compiler_info_digest;
+        mkey.mesa_commit = cacheEnv.mesa_commit;
+        mkey.garnet_abi_version = cacheEnv.garnet_abi_version;
+        auto fillFcs = [](GarnetNativeFunction *fn, std::vector<gm::native::FunctionConstantEntry> &out) {
+            const auto &fcs = [fn gmFuncConstants];
+            out.reserve(fcs.size());
+            for (const auto &b : fcs) {
+                gm::native::FunctionConstantEntry fe;
+                fe.index = b.index;
+                fe.type = b.type;
+                const size_t n = std::min<size_t>(b.size, sizeof(b.data));
+                fe.data.assign(b.data, b.data + n);
+                out.push_back(std::move(fe));
+            }
+        };
+        if (gObj) {
+            NSData *obc = [gObj gmBitcodeData];
+            NSString *oentry = [gObj gmEntryName];
+            mkey.has_object = true;
+            mkey.obj_bitcode = static_cast<const uint8_t *>(obc.bytes);
+            mkey.obj_bitcode_size = static_cast<size_t>(obc.length);
+            mkey.obj_entry_name = (oentry && oentry.UTF8String) ? oentry.UTF8String : "";
+            fillFcs(gObj, mkey.obj_func_constants);
+        }
+        NSData *mbc = [gMesh gmBitcodeData];
+        mkey.mesh_bitcode = static_cast<const uint8_t *>(mbc.bytes);
+        mkey.mesh_bitcode_size = static_cast<size_t>(mbc.length);
+        mkey.mesh_entry_name = meshEntryStr;
+        fillFcs(gMesh, mkey.mesh_func_constants);
+        if (gFrag) {
+            NSData *fbc = [gFrag gmBitcodeData];
+            NSString *fentry = [gFrag gmEntryName];
+            mkey.has_fs = true;
+            mkey.fs_bitcode = static_cast<const uint8_t *>(fbc.bytes);
+            mkey.fs_bitcode_size = static_cast<size_t>(fbc.length);
+            mkey.fs_entry_name = (fentry && fentry.UTF8String) ? fentry.UTF8String : "";
+            fillFcs(gFrag, mkey.fs_func_constants);
+        }
+        mkey.sample_count = sampleCount;
+        mkey.alpha_to_coverage = (_alphaToCoverage != NO);
+        mkey.alpha_to_one = (_alphaToOne != NO);
+        mkey.depth_format = rpdIn.depth_format;
+        mkey.stencil_format = rpdIn.stencil_format;
+        mkey.payload_memory_length = objIn.payload_memory_length;
+        mkey.max_total_threads_per_object_tg = objIn.max_threads_per_object_tg;
+        mkey.max_total_threads_per_mesh_tg = objIn.max_threads_per_mesh_tg;
+        mkey.max_object_output_groups = objIn.max_object_output_groups;
+        for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
+            mkey.colors[i].pixel_format = rpdIn.colors[i].pixel_format;
+            mkey.colors[i].blend_enable = _blends[i].blend_enable ? 1u : 0u;
+            mkey.colors[i].write_mask = _blends[i].write_mask;
+            mkey.colors[i].src_rgb = _blends[i].src_rgb;
+            mkey.colors[i].dst_rgb = _blends[i].dst_rgb;
+            mkey.colors[i].op_rgb = _blends[i].op_rgb;
+            mkey.colors[i].src_alpha = _blends[i].src_alpha;
+            mkey.colors[i].dst_alpha = _blends[i].dst_alpha;
+            mkey.colors[i].op_alpha = _blends[i].op_alpha;
+        }
+        meshCacheKey = gm::native::compute_mesh_pipeline_cache_key(mkey);
+        haveMeshCacheKey = true;
+
+        auto tryRestoreMeshCache = [&](const uint8_t *bytes, size_t len) -> bool {
+            gm::native::MeshPipelineCachePayload cp{};
+            if (!gm::native::decode_mesh_cache_payload(bytes, len, cp)) {
+                return false;
+            }
+            /* Validate dispatch plan from payload before uploading ISA or mutating self. */
+            gm::native::MeshDispatchPlanRequest preq{};
+            preq.has_object_stage = (cp.has_object != 0u);
+            preq.object_threads[0] = cp.task.threads[0];
+            preq.object_threads[1] = cp.task.threads[1];
+            preq.object_threads[2] = cp.task.threads[2];
+            preq.payload_bytes = cp.task.payload_memory_length;
+            preq.mesh_threads[0] = cp.mesh_threads[0];
+            preq.mesh_threads[1] = cp.mesh_threads[1];
+            preq.mesh_threads[2] = cp.mesh_threads[2];
+            preq.grid_dims[0] = 1u; preq.grid_dims[1] = 1u; preq.grid_dims[2] = 1u;
+            preq.max_output_vertices = cp.max_output_verts;
+            preq.max_output_primitives = cp.max_output_prims;
+            preq.mesh_lds_bytes = cp.mesh_lds_bytes;
+            preq.topology = static_cast<gm::native::MeshOutputTopology>(cp.topology);
+            preq.mesh_wave32 = true;
+            preq.mesh_requires_scratch_ring = (cp.needs_scratch_ring != 0u);
+            gm::native::MeshDispatchPlan tmpPlan{};
+            std::string perr;
+            if (gm::native::plan_mesh_dispatch(&prof, preq, tmpPlan, &perr) !=
+                gm::native::MeshTessStatus::Ok) {
+                return false;
+            }
+            uint64_t taskVA = 0ull, ms0VA = 0ull, fs0VA = 0ull, ms1VA = 0ull, fs1VA = 0ull;
+            std::string uerr;
+            {
+                std::lock_guard<std::mutex> gfxLock(_core->gfxMutex);
+                if (cp.has_object &&
+                    !_core->gfxRunner->upload_shader_isa(
+                        cp.task.code_dwords.data(), cp.task.code_dwords.size(), taskVA, uerr)) {
+                    return false;
+                }
+                if (!_core->gfxRunner->upload_shader_isa(
+                        cp.pass0.mesh_code_dwords.data(), cp.pass0.mesh_code_dwords.size(), ms0VA, uerr)) {
+                    return false;
+                }
+                if (cp.has_fragment &&
+                    !_core->gfxRunner->upload_shader_isa(
+                        cp.pass0.fs_code_dwords.data(), cp.pass0.fs_code_dwords.size(), fs0VA, uerr)) {
+                    return false;
+                }
+                if (cp.has_pass1) {
+                    if (!_core->gfxRunner->upload_shader_isa(
+                            cp.pass1.mesh_code_dwords.data(), cp.pass1.mesh_code_dwords.size(), ms1VA, uerr)) {
+                        return false;
+                    }
+                    if (cp.has_fragment &&
+                        !_core->gfxRunner->upload_shader_isa(
+                            cp.pass1.fs_code_dwords.data(), cp.pass1.fs_code_dwords.size(), fs1VA, uerr)) {
+                        return false;
+                    }
+                }
+            }
+            copyCacheToPso(cp.pass0, ms0VA, fs0VA, _gfxPso);
+            if (cp.has_pass1) {
+                copyCacheToPso(cp.pass1, ms1VA, fs1VA, _pass1GfxPso);
+                _hasPass1 = YES;
+            }
+            _hasObjectStage = cp.has_object ? YES : NO;
+            if (cp.has_object) {
+                _taskShaderState.code_va = taskVA;
+                _taskShaderState.rsrc1 = cp.task.rsrc1;
+                _taskShaderState.rsrc2 = cp.task.rsrc2;
+                _taskShaderState.rsrc3 = cp.task.rsrc3;
+                _taskShaderState.scratch_bytes_per_wave = cp.task.scratch_bytes_per_wave;
+                _taskShaderState.threads_x = cp.task.threads[0];
+                _taskShaderState.threads_y = cp.task.threads[1];
+                _taskShaderState.threads_z = cp.task.threads[2];
+                _taskShaderState.wave32 = (cp.task.wave32 != 0u);
+                _objectThreads[0] = cp.task.threads[0];
+                _objectThreads[1] = cp.task.threads[1];
+                _objectThreads[2] = cp.task.threads[2];
+                _objectUsesStageTable = cp.task.uses_stage_table ? YES : NO;
+                _payloadMemoryLength = cp.task.payload_memory_length;
+                _objectLdsBytes = cp.task.object_lds_bytes;
+                _maxThreadsPerObjectTG = cp.task.max_threads_per_object_tg;
+                _objectExecWidth = cp.task.object_exec_width;
+                _objectInlineSamplers = cp.task.inline_samplers;
+            }
+            _hasFragment = cp.has_fragment ? YES : NO;
+            _meshUsesStageTable = cp.mesh_uses_stage_table ? YES : NO;
+            _fsUsesStageTable = cp.fs_uses_stage_table ? YES : NO;
+            _fsInlineCount = std::min<uint8_t>(cp.fs_inline_count, 8u);
+            std::memcpy(_fsInlineSlots, cp.fs_inline_slots, 8u);
+            _alphaToCoverage = cp.alpha_to_coverage ? YES : NO;
+            _alphaToOne = cp.alpha_to_one ? YES : NO;
+            _fsUsesDiscard = cp.fs_uses_discard ? YES : NO;
+            _fsWritesDepth = cp.fs_writes_depth ? YES : NO;
+            _fsWritesStencil = cp.fs_writes_stencil ? YES : NO;
+            _needsScratchRing = cp.needs_scratch_ring ? YES : NO;
+            _meshThreads[0] = cp.mesh_threads[0];
+            _meshThreads[1] = cp.mesh_threads[1];
+            _meshThreads[2] = cp.mesh_threads[2];
+            _maxOutputVerts = cp.max_output_verts;
+            _maxOutputPrims = cp.max_output_prims;
+            _meshLdsBytes = cp.mesh_lds_bytes;
+            _maxScratchBytesPerWave = cp.max_scratch_bytes_per_wave;
+            _maxThreadsPerMeshTG = cp.max_threads_per_mesh_tg;
+            _meshExecWidth = cp.mesh_exec_width;
+            _topology = static_cast<gm::native::MeshOutputTopology>(cp.topology);
+            _meshInlineSamplers = cp.mesh_inline_samplers;
+            _fsInlineSamplers = cp.fs_inline_samplers;
+            _basePlan = tmpPlan;
+            return true;
+        };
+
+        gm::native::Nmairpk1FunctionRecord packRec{};
+        if (gm::native::mtl::lookup_shader_pack_entry(
+                _core, meshEntryStr, meshCacheKey, gm::native::Nmairpk1Stage::Mesh, packRec) &&
+            !packRec.meta_bytes.empty() &&
+            tryRestoreMeshCache(packRec.meta_bytes.data(), packRec.meta_bytes.size())) {
+            return self;
+        }
+        if (canSaveDiskCache) {
+            gm::native::IsaCacheEntry cachedEntry{};
+            gm::native::CacheStatus gst = gm::native::CacheStatus::Miss;
+            {
+                std::lock_guard<std::mutex> dcLock(_core->diskCacheMutex);
+                if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*_core, isWs)) {
+                    gst = dc->get(meshCacheKey, cachedEntry, /*invalidate_legacy=*/true);
+                }
+            }
+            if (gst == gm::native::CacheStatus::Ok &&
+                tryRestoreMeshCache(cachedEntry.reflection_bytes.data(),
+                                    cachedEntry.reflection_bytes.size())) {
+                return self;
+            }
+        }
+    }
+    std::vector<uint32_t> cacheTaskCode, cacheMesh1Code, cacheFs1Code;
+
     auto lowerStage = [&](GarnetNativeFunction *fn, uint32_t passIndex, bool allowSplit,
                           gm::air::GmAirNirOutput &outNir, std::string &outErr) -> bool {
         NSData *bc = [fn gmBitcodeData];
@@ -747,6 +1027,9 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         _objectExecWidth = trin.wave_size;
         _maxThreadsPerObjectTG = objIn.max_threads_per_object_tg;
         _hasObjectStage = YES;
+        if (haveMeshCacheKey && canSaveDiskCache) {
+            cacheTaskCode = std::move(tcomp.code);
+        }
     }
 
     GmMeshCompileOptions mopts;
@@ -839,6 +1122,10 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
                      comp1.fs.config.scratch_bytes_per_wave));
         _needsScratchRing = _needsScratchRing || comp1.needs_scratch_ring;
         _hasPass1 = YES;
+        if (haveMeshCacheKey && canSaveDiskCache) {
+            cacheMesh1Code = std::move(comp1.mesh.code);
+            cacheFs1Code = std::move(comp1.fs.code);
+        }
     }
 
     gm::native::MeshDispatchPlanRequest preq{};
@@ -861,6 +1148,83 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     if (gm::native::plan_mesh_dispatch(&prof, preq, _basePlan, &perr) != gm::native::MeshTessStatus::Ok) {
         if (error) *error = gm::native::mtl::make_native_objc_error(5, @(perr.c_str()));
         return nil;
+    }
+    if (haveMeshCacheKey && canSaveDiskCache && !comp0.mesh.code.empty()) {
+        gm::native::MeshPipelineCachePayload cp{};
+        cp.has_object = _hasObjectStage ? 1u : 0u;
+        cp.has_fragment = _hasFragment ? 1u : 0u;
+        cp.has_pass1 = _hasPass1 ? 1u : 0u;
+        cp.mesh_uses_stage_table = _meshUsesStageTable ? 1u : 0u;
+        cp.fs_uses_stage_table = _fsUsesStageTable ? 1u : 0u;
+        cp.fs_inline_count = _fsInlineCount;
+        std::memcpy(cp.fs_inline_slots, _fsInlineSlots, 8u);
+        cp.alpha_to_coverage = _alphaToCoverage ? 1u : 0u;
+        cp.alpha_to_one = _alphaToOne ? 1u : 0u;
+        cp.fs_uses_discard = _fsUsesDiscard ? 1u : 0u;
+        cp.fs_writes_depth = _fsWritesDepth ? 1u : 0u;
+        cp.fs_writes_stencil = _fsWritesStencil ? 1u : 0u;
+        cp.needs_scratch_ring = _needsScratchRing ? 1u : 0u;
+        cp.sample_count = sampleCount;
+        cp.topology = static_cast<uint32_t>(_topology);
+        cp.mesh_threads[0] = _meshThreads[0];
+        cp.mesh_threads[1] = _meshThreads[1];
+        cp.mesh_threads[2] = _meshThreads[2];
+        cp.max_output_verts = _maxOutputVerts;
+        cp.max_output_prims = _maxOutputPrims;
+        cp.mesh_lds_bytes = _meshLdsBytes;
+        cp.max_scratch_bytes_per_wave = _maxScratchBytesPerWave;
+        cp.max_threads_per_mesh_tg = _maxThreadsPerMeshTG;
+        cp.mesh_exec_width = _meshExecWidth;
+        cp.mesh_inline_samplers = _meshInlineSamplers;
+        cp.fs_inline_samplers = _fsInlineSamplers;
+        for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
+            cp.blends[i].pixel_format = rpdIn.colors[i].pixel_format;
+            cp.blends[i].blend_enable = _blends[i].blend_enable ? 1u : 0u;
+            cp.blends[i].write_mask = _blends[i].write_mask;
+            cp.blends[i].src_rgb = _blends[i].src_rgb;
+            cp.blends[i].dst_rgb = _blends[i].dst_rgb;
+            cp.blends[i].op_rgb = _blends[i].op_rgb;
+            cp.blends[i].src_alpha = _blends[i].src_alpha;
+            cp.blends[i].dst_alpha = _blends[i].dst_alpha;
+            cp.blends[i].op_alpha = _blends[i].op_alpha;
+        }
+        if (_hasObjectStage) {
+            cp.task.rsrc1 = _taskShaderState.rsrc1;
+            cp.task.rsrc2 = _taskShaderState.rsrc2;
+            cp.task.rsrc3 = _taskShaderState.rsrc3;
+            cp.task.scratch_bytes_per_wave = _taskShaderState.scratch_bytes_per_wave;
+            cp.task.threads[0] = _objectThreads[0];
+            cp.task.threads[1] = _objectThreads[1];
+            cp.task.threads[2] = _objectThreads[2];
+            cp.task.wave32 = _taskShaderState.wave32 ? 1u : 0u;
+            cp.task.uses_stage_table = _objectUsesStageTable ? 1u : 0u;
+            cp.task.payload_memory_length = _payloadMemoryLength;
+            cp.task.object_lds_bytes = _objectLdsBytes;
+            cp.task.max_threads_per_object_tg = _maxThreadsPerObjectTG;
+            cp.task.object_exec_width = _objectExecWidth;
+            cp.task.inline_samplers = _objectInlineSamplers;
+            cp.task.code_dwords = std::move(cacheTaskCode);
+        }
+        copyPsoToCache(_gfxPso, cp.pass0);
+        cp.pass0.mesh_code_dwords = std::move(comp0.mesh.code);
+        cp.pass0.fs_code_dwords = std::move(comp0.fs.code);
+        if (_hasPass1) {
+            copyPsoToCache(_pass1GfxPso, cp.pass1);
+            cp.pass1.mesh_code_dwords = std::move(cacheMesh1Code);
+            cp.pass1.fs_code_dwords = std::move(cacheFs1Code);
+        }
+        gm::native::IsaCacheEntry newEntry{};
+        newEntry.key = meshCacheKey;
+        newEntry.gfx_level = cacheEnv.gfx_level;
+        newEntry.garnet_abi_version = cacheEnv.garnet_abi_version;
+        newEntry.shader_config.num_vgprs = std::max<uint32_t>(comp0.mesh.config.num_vgprs, 1u);
+        newEntry.shader_config.num_sgprs = comp0.mesh.config.num_sgprs;
+        newEntry.shader_config.wave_size = 32u;
+        gm::native::encode_mesh_cache_payload(cp, newEntry.reflection_bytes);
+        std::lock_guard<std::mutex> dcLock(_core->diskCacheMutex);
+        if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*_core, isWs)) {
+            (void)dc->put(newEntry, nullptr);
+        }
     }
     return self;
 #endif

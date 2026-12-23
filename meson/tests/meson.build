@@ -941,6 +941,7 @@ if cpp.has_header('amd/common/ac_binary.h')
     files(
       '../../src/garnet-metal/tests/test_native_m3_cache_isolation.cpp',
       '../../src/garnet-metal/native/gm_native_cache.cpp',
+      '../../src/garnet-metal/native/gm_native_nmairpk1.cpp',
     ),
     include_directories: [inc_garnet_metal],
     cpp_args: garnet_host_test_cpp_args,
