@@ -67,7 +67,18 @@ struct ComputeDispatchItem {
     std::vector<GarnetNativeTexture *> writtenTextures;
     std::vector<GarnetNativeSparseTexture *> sparseTextures;
     uint32_t dynamicLdsBytes = 0u;
+    /* Non-zero indirectVA: the GPU reads the group counts, groups[] is unused. */
+    uint64_t indirectVA = 0ull;
+    uint64_t indirectBoId = 0ull;
+    uint64_t indirectOffset = 0ull;
+    /* dispatchThreadsWithIndirectBuffer: sizes are read from here at submit. */
+    GarnetNativeBuffer *indirectThreads = nil;
+    uint32_t threadLimit = 0u;
+    uint8_t *imageTableCpu = nullptr;
 };
+
+/* Fills in the sizes of every indirect thread dispatch and drops the empty ones. */
+NSError * _Nullable resolve_indirect_thread_dispatches(std::vector<ComputeDispatchItem> &dispatches);
 
 struct BlitCopyItem {
     GarnetNativeBuffer *srcBuf = nil;
@@ -118,6 +129,9 @@ bool lookup_shader_pack_entry(const std::shared_ptr<GarnetDeviceCore> &core,
 - (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
                                device:(GarnetDevice *)device;
 - (void)gmSetEndSampleTimestamps:(std::vector<gm::native::mtl::PassSampleRequest>)endSamples;
+- (void)gmSetDispatchType:(MTLDispatchType)type;
+- (void)gmDispatchThreadsIndirect:(GarnetNativeBuffer *)arguments;
+- (nullable GarnetNativeBuffer *)gmIndirectArgs:(nullable id)buffer offset:(NSUInteger)offset length:(NSUInteger)length;
 - (void)gmExecuteComputeIcb:(id)icb
              indirectBuffer:(nullable id)indirectBuffer
              indirectOffset:(NSUInteger)offset

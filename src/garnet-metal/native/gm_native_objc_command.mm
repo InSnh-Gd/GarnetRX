@@ -781,6 +781,8 @@ static const void *gm_resource_root(id obj) {
         return nil;
     }
     [enc gmSetEndSampleTimestamps:std::move(endSamples)];
+    if ([descriptor respondsToSelector:@selector(dispatchType)])
+        [enc gmSetDispatchType:[(MTLComputePassDescriptor *)descriptor dispatchType]];
     std::lock_guard<std::mutex> lock(_stateMutex);
     if (_committed || _activeEncoder != nil) {
         if (!_encodeError) {
@@ -1860,6 +1862,11 @@ static const void *gm_resource_root(id obj) {
         }
 
         if (batch.kind == gm::native::mtl::ExecBatchKind::Compute) {
+            if (NSError *ie = gm::native::mtl::resolve_indirect_thread_dispatches(work[batchIdx].dispatches)) {
+                poisonAllRemaining(batchIdx, ie);
+                return ie;
+            }
+            if (batch.dispatches.empty()) continue;
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);
                 return he;
@@ -1989,6 +1996,10 @@ static const void *gm_resource_root(id obj) {
                 spec.dispatch_threads[1] = item.grid[1];
                 spec.dispatch_threads[2] = item.grid[2];
                 spec.custom_stage_table_va = item.imageTableVA;
+                spec.is_indirect = item.indirectVA != 0ull;
+                spec.indirect_args_va = item.indirectVA;
+                spec.indirect_args_bo_id = item.indirectBoId;
+                spec.indirect_args_offset = item.indirectOffset;
                 if (kernels[i].bindings && kernels[i].bindings->uses_heap) {
                     spec.tier2_heap_va = _core->resourceHeap.user_value(_core->runner->zero_page_va());
                     heapImages = true;

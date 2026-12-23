@@ -161,15 +161,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage;
 - (void)updateFence:(id)fence afterEncoderStages:(NSUInteger)stages;
 - (void)waitForFence:(id)fence beforeEncoderStages:(NSUInteger)stages;
 - (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value;
-- (void)barrierAfterEncoderStages:(NSUInteger)afterStages
-                     beforeEncoderStages:(NSUInteger)beforeStages
-                       visibilityOptions:(NSUInteger)visibilityOptions;
-- (void)barrierAfterQueueStages:(NSUInteger)afterStages
-                    beforeStages:(NSUInteger)beforeStages
-               visibilityOptions:(NSUInteger)visibilityOptions;
-- (void)writeTimestampWithGranularity:(NSUInteger)granularity
-                             intoHeap:(id)counterHeap
-                              atIndex:(NSUInteger)index;
 - (void)endEncoding;
 
 @end

@@ -577,6 +577,27 @@ static int test_ragged_dispatch_threads_and_decomposition() {
         CHECK(!gm_native_encoder_emit_dispatch_indirect(&enc, &d, 0x0000000100400000ull, 0ull, 0ull, nullptr));
     }
 
+    /* Kernels that read num_workgroups get the indirect counts copied into their table first. */
+    {
+        uint32_t ib_mem[128] = {};
+        gm_native_compute_ib_t ib;
+        CHECK(gm_native_ib_init(&ib, ib_mem, 128u));
+        gm_native_compute_encoder_t enc;
+        CHECK(gm_native_encoder_init(&enc, &ib, nullptr));
+        gm_native_compute_dispatch_t d = make_sample_dispatch(0x0000000100100000ull,
+                                                              0x0000000100200000ull,
+                                                              0x0000000100300000ull, 32u);
+        d.indirect_num_wg_va = 0x0000000100500002ull;
+        CHECK(!gm_native_encoder_emit_dispatch_indirect(&enc, &d, 0x0000000100400000ull, 0ull, 0ull, nullptr));
+        d.indirect_num_wg_va = 0x00000001005001a0ull;
+        CHECK(gm_native_encoder_emit_dispatch_indirect(&enc, &d, 0x0000000100400000ull, 0ull, 0ull, nullptr));
+        const uint32_t *tail = ib_mem + ib.len_dw - 22u;
+        for (uint32_t i = 0u; i < 3u; ++i, tail += 6u) {
+            CHECK(tail[0] == gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_COPY_DATA, 4u));
+            CHECK(tail[2] == 0x00400000u + 4u * i && tail[4] == 0x005001a0u + 4u * i);
+        }
+    }
+
     return 0;
 }
 

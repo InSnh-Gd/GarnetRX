@@ -1100,6 +1100,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     _heapOffset = offset;
     _heapHandle = handle;
     _level = gm::native::NativeRtAsLevel::Blas;
+    gm_mtl4_register_acceleration_structure(self, _bo.gpu_va);
     return self;
 }
 
@@ -1155,6 +1156,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     _compactedSize = 0ull;
     _copyGroupsX = 0u;
     _updateThreads = 0u;
+    gm_mtl4_register_acceleration_structure(self, _bo.gpu_va);
     return self;
 }
 

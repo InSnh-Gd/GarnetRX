@@ -54,6 +54,9 @@ extern "C" {
 #define GM_NATIVE_PM4_OP_NOP                    0x10u
 #define GM_NATIVE_PM4_OP_DISPATCH_DIRECT        0x15u
 #define GM_NATIVE_PM4_OP_DISPATCH_INDIRECT      0x16u
+#define GM_NATIVE_PM4_OP_COPY_DATA              0x40u
+/* COPY_DATA: source and destination both through GL2, with write confirm. */
+#define GM_NATIVE_PM4_COPY_DATA_L2_TO_L2        (2u | (2u << 8) | (1u << 20))
 #define GM_NATIVE_PM4_OP_EVENT_WRITE            0x46u
 #define GM_NATIVE_PM4_OP_RELEASE_MEM            0x49u
 #define GM_NATIVE_PM4_OP_ACQUIRE_MEM            0x58u
@@ -241,6 +244,8 @@ typedef struct gm_native_compute_dispatch {
     uint32_t num_user_sgprs;
     bool     partial_tg_requested; /* Must be false; hardware PARTIAL_TG_EN is rejected. */
     bool     ordered;              /* Clear ORDER_MODE for cross-WG spin passes (e.g. BVH8 Encode*). */
+    /* Indirect only: the CP copies the three group counts here for num_workgroups. */
+    uint64_t indirect_num_wg_va;
 } gm_native_compute_dispatch_t;
 
 static inline uint32_t gm_native_compute_initiator(uint32_t wave_size, bool ordered) {
@@ -1428,8 +1433,22 @@ static inline bool gm_native_encoder_emit_dispatch_indirect(gm_native_compute_en
             return false;
     }
 
-    if (!gm_native_encoder_flush_state_and_reserve(enc, d, 4u))
+    const uint64_t nwg = d->indirect_num_wg_va;
+    if (nwg != 0ull && ((nwg & 3ull) != 0ull || !gm_native_va_is_canonical_48(nwg)))
         return false;
+    if (!gm_native_encoder_flush_state_and_reserve(enc, d, nwg ? 22u : 4u))
+        return false;
+
+    /* After the hazard barrier, so the counts are the ones the dispatch reads. */
+    for (uint32_t i = 0u; nwg != 0ull && i < 3u; ++i) {
+        const uint64_t src = indirect_args_va + 4u * i, dst = nwg + 4u * i;
+        gm_native_ib_put(enc->ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_COPY_DATA, 4u));
+        gm_native_ib_put(enc->ib, GM_NATIVE_PM4_COPY_DATA_L2_TO_L2);
+        gm_native_ib_put(enc->ib, (uint32_t)src);
+        gm_native_ib_put(enc->ib, (uint32_t)(src >> 32));
+        gm_native_ib_put(enc->ib, (uint32_t)dst);
+        gm_native_ib_put(enc->ib, (uint32_t)(dst >> 32));
+    }
 
     const uint32_t initiator = gm_native_compute_initiator(d->wave_size, d->ordered);
     gm_native_ib_put(enc->ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_DISPATCH_INDIRECT, 2u));

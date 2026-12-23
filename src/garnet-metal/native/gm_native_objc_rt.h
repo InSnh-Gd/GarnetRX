@@ -150,6 +150,9 @@ __attribute__((visibility("hidden")))
 
 @end
 
+/* Lets a resource ID stored in Metal 4 instance data be resolved back to its structure. */
+void gm_mtl4_register_acceleration_structure(id structure, uint64_t resourceID);
+
 NS_ASSUME_NONNULL_END
 
 #endif /* GARNET_METAL_NATIVE_GM_NATIVE_OBJC_RT_H */
