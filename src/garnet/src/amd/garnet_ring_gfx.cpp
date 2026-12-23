@@ -556,6 +556,16 @@ IOReturn ring_drain(bool compute, uint64_t target, uint64_t deadlineNs, bool sus
     }
 }
 
+bool session_work_pending(Session *s) {
+    if (s->lastGfxSeq > gfx_seq_read() || s->lastKcqSeq > kcq_seq_read()) return true;
+    for (uint64_t &seq : s->sdmaSlotSeq) {
+        if (seq == 0ull) continue;
+        if (!gSdmaUserRings.isSeqRetired(seq)) return true;
+        seq = 0ull;
+    }
+    return false;
+}
+
 IOReturn own_wait(Session *s, uint64_t timeoutNs, uint64_t drainDeadlineNs) {
     if (!s) return kIOReturnBadArgument;
     // Drain all in-flight VCN 5.0 jobs across the session's multi-slot sealed IB ring
@@ -597,12 +607,10 @@ IOReturn own_wait(Session *s, uint64_t timeoutNs, uint64_t drainDeadlineNs) {
             : kcq_wait(s->lastKcqSeq, timeoutNs, &r);
         if (rc != kIOReturnSuccess) return rc;
     }
-    if (s->lastSdmaSeq != 0ull && gCtx && gCtx->dev &&
-        !gSdmaUserRings.isSeqRetired(s->lastSdmaSeq)) {
+    if (gCtx && gCtx->dev) {
         const uint64_t timeoutUs = (timeoutNs + 999ull) / 1000ull;
         bool busy = false;
-        const IOReturn rc = gSdmaUserRings.waitSeq(
-            *gCtx->dev, garnet_seq_make_sdma(s->lastSdmaSeq), timeoutUs, &busy, nullptr, nullptr);
+        const IOReturn rc = gSdmaUserRings.waitSlotSeqs(*gCtx->dev, s->sdmaSlotSeq, timeoutUs, &busy);
         if (rc != kIOReturnSuccess) return rc;
         if (busy) return kIOReturnTimeout;
     }
@@ -757,16 +765,15 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
         if (idleRc != kIOReturnSuccess) return idleRc;
 
         uint32_t mapped = kOk;
-        bool needRollbackQuarantine = false;
         auto clearSlotPas = [&]() {
             for (uint32_t sl = 0u; sl < kVideoIbSlots; ++sl) {
                 for (uint32_t i = 0u; i < kVideoIbPages; ++i) session.videoIbPa[sl][i] = 0ull;
                 session.videoProbPa[sl] = 0ull;
             }
         };
+        PtMem memory { &session };
         {
             ScopedLock vp(gVramPoolLock);
-            PtMem memory { &session };
             const PtSnap snap = memory.snapshot();
             for (uint32_t sl = 0u; sl < kVideoIbSlots && mapped == kOk; ++sl) {
                 for (uint32_t i = 0u; i < kVideoIbPages; ++i) {
@@ -789,8 +796,10 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
                 }
             }
             if (mapped != kOk) {
+                // Clear finished slots first: their leaves may sit in an older table that stays.
+                pt_unmap(session.rootPa, arenaBaseVa, totalPages, memory);
                 memory.rollback(snap, session.rootPa, arenaBaseVa, totalPages);
-                needRollbackQuarantine = true;
+                memory.hold_rollback();
                 clearSlotPas();
             }
             storeFence();
@@ -800,15 +809,12 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
             const IOReturn flRc = session_flush_if_bound(&session);
             if (flRc != kIOReturnSuccess) {
                 ScopedLock vp(gVramPoolLock);
-                PtMem memory { &session };
                 pt_unmap(session.rootPa, arenaBaseVa, totalPages, memory);
                 clearSlotPas();
                 return flRc;
             }
         } else {
-            if (needRollbackQuarantine) {
-                (void)session_flush_if_bound(&session);
-            }
+            session_settle_rollback(&session, memory);
             return static_cast<IOReturn>(mapped);
         }
     }

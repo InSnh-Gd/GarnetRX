@@ -269,6 +269,10 @@ void ensure_park_root_locked() {
     mes_kern_gfx_set_park_root(gParkRootPa);
 }
 
+static_assert(rdna4vmid::kSdmaDomains == GARNET_SDMA_MAX_SLOTS &&
+              rdna4vmid::kDomainSdma0 + rdna4vmid::kSdmaDomains == rdna4vmid::kMaxDomains,
+              "one VMID fence domain per SDMA user slot, last in the list");
+
 bool gfx_vmid_reached_cb(void *, uint32_t domain, uint64_t seq) {
     if (domain == rdna4vmid::kDomainGfx) {
         return gfx_seq_read() >= seq;
@@ -276,7 +280,7 @@ bool gfx_vmid_reached_cb(void *, uint32_t domain, uint64_t seq) {
     if (domain == rdna4vmid::kDomainCompute) {
         return kcq_seq_read() >= seq;
     }
-    if (domain == rdna4vmid::kDomainSdma) {
+    if (domain >= rdna4vmid::kDomainSdma0) {
         return gSdmaUserRings.isSeqRetired(seq);
     }
     return true;
@@ -829,6 +833,25 @@ IOReturn session_flush_if_bound(Session *s) {
     return rc;
 }
 
+void session_settle_rollback(Session *s, PtMem &mem) {
+    bool flushed = session_flush_if_bound(s) == kIOReturnSuccess;
+    if (!s->ws) {
+        // A VMID quarantined under this session is skipped by the flush but may still walk its tables.
+        ScopedLock vl(gVmidLock);
+        const uint32_t bv = s->boundVmid;
+        if (bv != 0u && gVmidPool.ownerOf(bv) != reinterpret_cast<uintptr_t>(s)) flushed = false;
+    }
+    const uint32_t held = mem.lastRollbackReturned;
+    {
+        ScopedLock vp(gVramPoolLock);
+        mem.finish_rollback(flushed);
+    }
+    if (!flushed) {
+        AMDGPU_LOG("native", "slot %u: TLB flush after a failed mapping did not complete, %u page-table block(s) quarantined",
+                   s->slot, held);
+    }
+}
+
 IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
     if (!s || !outVmid || !gCtx || !gCtx->dev) return kIOReturnBadArgument;
     *outVmid = 0u;
@@ -880,7 +903,8 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
                             unbound = false;
                         }
                     }
-                    if (!gUtcl2Quarantine.can_reclaim(vmid, gfxR, kcqR, unbound)) continue;
+                    if (!gVmidPool.quarantineDrained(vmid) ||
+                        !gUtcl2Quarantine.can_reclaim(vmid, gfxR, kcqR, unbound)) continue;
                     if (gParkRootPa != 0ull && program_root_locked(vmid, gParkRootPa) != kIOReturnSuccess) {
                         continue;
                     }
@@ -1083,6 +1107,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     chosen->lastGfxSeq = 0ull;
     chosen->lastKcqSeq = 0ull;
     chosen->lastSdmaSeq = 0ull;
+    for (uint64_t &seq : chosen->sdmaSlotSeq) seq = 0ull;
     chosen->lastSdmaSubmitNs = 0ull;
     chosen->lastSdmaAccountedSeq = 0ull;
     chosen->sdmaDirectSlotMask = 0u;
@@ -1880,6 +1905,19 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         }
     };
 
+    auto unmapPages = [&]() -> uint32_t {
+        PtMem mem{ s };
+        uint32_t urc = kOk;
+        {
+            ScopedLock vp(gVramPoolLock);
+            urc = pt_unmap_tx(s->rootPa, vaCanon, pages, mem);
+            storeFence();
+            if (urc != kOk) mem.hold_rollback();
+        }
+        if (urc != kOk) session_settle_rollback(s, mem);
+        return urc;
+    };
+
     IOReturn rc = kIOReturnSuccess;
     bool needFlush = false;
 
@@ -1894,9 +1932,9 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         }
 
         uint32_t ptRc = kOk;
+        PtMem mem{ s };
         {
             ScopedLock vp(gVramPoolLock);
-            PtMem mem{ s };
             if (prt) {
                 const uint64_t prtLeaf = gmc_vm_pte_flags(0ull, true);
                 ptRc = pt_fill_tx(s->rootPa, vaCanon, pages, prtLeaf, mem);
@@ -1911,8 +1949,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
                 ptRc = pt_map_pages_tx(s->rootPa, vaCanon, pages, bp->hpages + firstPage, lf, mem);
             }
             storeFence();
+            if (ptRc != kOk) mem.hold_rollback();
         }
         if (ptRc != kOk) {
+            session_settle_rollback(s, mem);
             IOLockUnlock(s->lock);
             return static_cast<IOReturn>(ptRc);
         }
@@ -1945,15 +1985,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             IOLockUnlock(s->lock);
             return wrc;
         }
-        {
-            ScopedLock vp(gVramPoolLock);
-            PtMem mem{ s };
-            const uint32_t urc = pt_unmap_tx(s->rootPa, vaCanon, pages, mem);
-            storeFence();
-            if (urc != kOk) {
-                IOLockUnlock(s->lock);
-                return static_cast<IOReturn>(urc);
-            }
+        const uint32_t urc = unmapPages();
+        if (urc != kOk) {
+            IOLockUnlock(s->lock);
+            return static_cast<IOReturn>(urc);
         }
         const uint32_t pos = va_idx_lower_bound(s->maps, s->vaOrder, s->vaCount, q.stripped);
         if (pos < s->vaCount && s->vaOrder[pos] == static_cast<uint16_t>(slot)) {
@@ -1981,15 +2016,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
                 IOLockUnlock(s->lock);
                 return wrc;
             }
-            {
-                ScopedLock vp(gVramPoolLock);
-                PtMem mem{ s };
-                const uint32_t urc = pt_unmap_tx(s->rootPa, vaCanon, pages, mem);
-                storeFence();
-                if (urc != kOk) {
-                    IOLockUnlock(s->lock);
-                    return static_cast<IOReturn>(urc);
-                }
+            const uint32_t urc = unmapPages();
+            if (urc != kOk) {
+                IOLockUnlock(s->lock);
+                return static_cast<IOReturn>(urc);
             }
             (void)va_idx_carve(s->maps, kMaxMaps, s->vaOrder, s->vaCount, s->vaFreeHint, s->vaHighWater,
                                q.stripped, in->map_size, onDelta);
@@ -2017,9 +2047,9 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             }
         }
         uint32_t ptRc = kOk;
+        PtMem mem{ s };
         {
             ScopedLock vp(gVramPoolLock);
-            PtMem mem{ s };
             if (prt) {
                 const uint64_t prtLeaf = gmc_vm_pte_flags(0ull, true);
                 ptRc = pt_fill_tx(s->rootPa, vaCanon, pages, prtLeaf, mem);
@@ -2034,8 +2064,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
                 ptRc = pt_replace_pages_tx(s->rootPa, vaCanon, pages, bp->hpages + firstPage, lf, mem);
             }
             storeFence();
+            if (ptRc != kOk) mem.hold_rollback();
         }
         if (ptRc != kOk) {
+            session_settle_rollback(s, mem);
             IOLockUnlock(s->lock);
             return static_cast<IOReturn>(ptRc);
         }
@@ -2647,6 +2679,19 @@ IOReturn n1c_sdma_ring_free(const N1cRef &ref, uint32_t slotIndex) {
         IOLockUnlock(s->lock);
         return kIOReturnNotReady;
     }
+    if (slotIndex < GARNET_SDMA_MAX_SLOTS && s->sdmaSlotSeq[slotIndex] != 0ull) {
+        // Stopping a queue in the middle of a copy loses the slot for good, so wait first and
+        // leave the ring as it is if the job needs longer.
+        uint64_t own[GARNET_SDMA_MAX_SLOTS] {};
+        own[slotIndex] = s->sdmaSlotSeq[slotIndex];
+        bool busy = false;
+        const kern_return_t wrc = gSdmaUserRings.waitSlotSeqs(*gCtx->dev, own, kWaitCapNs / 1000ull, &busy);
+        if (wrc == kIOReturnSuccess && busy) {
+            IOLockUnlock(s->lock);
+            return kIOReturnBusy;
+        }
+        s->sdmaSlotSeq[slotIndex] = own[slotIndex];
+    }
     const uint64_t tok = make_session_token(ref);
     const bool wasDirect = (slotIndex < 32u) && ((s->sdmaDirectSlotMask & (1u << slotIndex)) != 0u);
     const kern_return_t kr = gSdmaUserRings.freeUserRing(*gCtx->dev, gCtx->gmc, tok, slotIndex);
@@ -2735,7 +2780,7 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
     const uint64_t tok = make_session_token(ref);
 
     // vmid_bind_for_submit() already pinned vmid under gVmidLock against concurrent steal;
-    // hand off lifetime tracking to gVmidPool[kDomainSdma] under gVmidLock before releasing the pin.
+    // hand off lifetime tracking to gVmidPool[kDomainSdma0 + slot] under gVmidLock before releasing the pin.
     smu_idle_dpm_note_activity(/*canBlock=*/false,
                                rdna4pwr::idle_dpm_submit_heavy(RDNA4N_HW_IP_SDMA, s->ws));
 
@@ -2759,9 +2804,10 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
         const uint64_t rawSeq = garnet_seq_raw(gout.seqno);
         if (!s->ws) {
             ScopedLock vl(gVmidLock);
-            gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainSdma, rawSeq);
+            gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainSdma0 + gout.slot_index, rawSeq);
             gVmidPool.endSubmit(vmid);
         }
+        s->sdmaSlotSeq[gout.slot_index] = rawSeq;
         if (rawSeq > s->lastSdmaSeq) {
             s->lastSdmaSeq = rawSeq;
             s->lastSdmaSubmitNs = n1c_now_ns();

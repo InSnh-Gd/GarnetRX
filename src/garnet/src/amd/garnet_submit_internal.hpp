@@ -228,7 +228,8 @@ struct Session {
     // Per-session ring progress, VCN/SDMA state, and buffer-op IB page.
     uint64_t  lastGfxSeq  { 0ull };
     uint64_t  lastKcqSeq  { 0ull };
-    uint64_t  lastSdmaSeq { 0ull };
+    uint64_t  lastSdmaSeq { 0ull };                          // highest seqno, for telemetry only
+    uint64_t  sdmaSlotSeq[GARNET_SDMA_MAX_SLOTS] {};         // last unfinished job of each slot, 0 = none
     rdna4native::g2::GfxQosTracker gfxQos {};
     uint64_t  lastSdmaSubmitNs     { 0ull };
     uint64_t  lastSdmaAccountedSeq { 0ull };
@@ -740,6 +741,29 @@ struct PtMem {
             --lastRollbackReturned;
         }
     }
+
+    // Call right after a failed transaction, before gVramPoolLock is dropped. Takes the blocks
+    // that rollback() returned off gPtFree again, so nobody can reuse them before the TLB flush.
+    // s->blk[] still lists them past nblk; the caller keeps s->lock until finish_rollback().
+    void hold_rollback() {
+        if (lastRollbackReturned > gPtFreeN) lastRollbackReturned = gPtFreeN;
+        gPtFreeN -= lastRollbackReturned;
+    }
+
+    // Call with gVramPoolLock held again once the flush was tried. After a failed flush neither
+    // the held blocks nor the detached tail pages of the session's last block are used again.
+    void finish_rollback(bool flushed) {
+        if (!s) return;
+        for (uint32_t i = 0u; i < lastRollbackReturned; ++i) {
+            gPtFree[gPtFreeN++] = s->blk[s->nblk + i];
+        }
+        if (flushed) {
+            lastRollbackReturned = 0u;
+            return;
+        }
+        quarantine_rollback();
+        s->pagesInBlk = 4u;
+    }
 };
 
 // Return a session's page-table blocks (end marker for test-native-ptmem-production.py).
@@ -772,6 +796,10 @@ IOReturn gart_write_pte(uint64_t gartMc, uint64_t physPage);
 void     gart_clear_fence_slots_for_bo(Session *s, uint32_t handle);
 void     gart_reset_all_fence_slots(Session *s);
 IOReturn session_flush_if_bound(Session *s);
+// After a failed page-table transaction and mem.hold_rollback(): flush, then free or quarantine
+// the blocks. Needs s->lock; takes Rank 0, gVmidLock, gTlbLock, then gVramPoolLock, none nested
+// under gVramPoolLock.
+void     session_settle_rollback(Session *s, PtMem &mem);
 IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid);
 void     vmid_end_submit(Session *s, uint32_t vmid);
 void     fault_snap_awake(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr);
@@ -806,6 +834,8 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
                               uint64_t *outSeq);
 IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint64_t *outSeq);
 // A non-zero drainDeadlineNs keeps waiting past timeoutNs while the rings make progress.
+// True while GFX, compute or SDMA work of this session has not finished. Needs s->lock.
+bool     session_work_pending(Session *s);
 IOReturn own_wait(Session *s, uint64_t timeoutNs, uint64_t drainDeadlineNs = 0ull);
 IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
                       const bool *abortFlag = nullptr);

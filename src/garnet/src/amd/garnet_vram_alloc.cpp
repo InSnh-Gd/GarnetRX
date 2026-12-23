@@ -1069,8 +1069,7 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle64) {
         }
         // The session's jobs are still running (not reset, not hung): unmapping now would make
         // them fault. Keep the BO as it is; it can be freed again or goes when the session closes.
-        if (!waitOk && !n1c_hung() &&
-            (s->lastGfxSeq > gfx_seq_read() || s->lastKcqSeq > kcq_seq_read())) {
+        if (!waitOk && !n1c_hung() && session_work_pending(s)) {
             RDNA4LOG("n1c: BoFree refused (Busy): slot %u BO %u GPU still working (wait=0x%x)",
                      s->slot, handle, static_cast<uint32_t>(waitRc));
             IOLockUnlock(s->lock);
@@ -1280,13 +1279,15 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         const uint32_t effFlags = host_vm_flags(static_cast<uint32_t>(flags), hostRo);
         const uint64_t lf = leaf_flags(effFlags, false, true, false);
         uint32_t ptRc = kOk;
+        PtMem mem{ s };
         {
             ScopedLock vp(gVramPoolLock);
-            PtMem mem{ s };
             ptRc = pt_map_pages_tx(s->rootPa, va_canonicalize(chk.gpuStripped), chk.pages, b.hpages, lf, mem);
             storeFence();
+            if (ptRc != kOk) mem.hold_rollback();
         }
         if (ptRc != kOk) {
+            session_settle_rollback(s, mem);
             DetachedSysMem d {};
             bo_release_locked(s, handle, kRelNormal, &d);
             IOLockUnlock(s->lock);
