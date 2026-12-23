@@ -1804,14 +1804,22 @@ static inline bool gm_native_gfx_encoder_set_msaa_state(gm_native_gfx_encoder_t 
         ((sample_count > 1u) ? ((log_samples << 8) | (log_samples << 12)) : 0u);
 
     uint32_t locs[2] = { 0u, 0u };
+    uint64_t centroid_priority = 0ull;
     if (sample_count == 2u) {
         locs[0] = gm_native_gfx_pack_sample_loc_word(4, 4, -4, -4, 0, 0, 0, 0);
+        centroid_priority = 0x1010101010101010ull;
     } else if (sample_count == 4u) {
         locs[0] = gm_native_gfx_pack_sample_loc_word(-2, -6, 6, -2, -6, 2, 2, 6);
+        centroid_priority = 0x3210321032103210ull;
     } else if (sample_count == 8u) {
         locs[0] = gm_native_gfx_pack_sample_loc_word(1, -3, -1, 3, 5, 1, -3, -5);
         locs[1] = gm_native_gfx_pack_sample_loc_word(-5, 5, -7, -1, 3, 7, 7, -7);
+        centroid_priority = 0x7654321076543210ull;
     }
+    const uint32_t centroid_regs[2] = {
+        (uint32_t)(centroid_priority & 0xFFFFFFFFull),
+        (uint32_t)(centroid_priority >> 32),
+    };
 
     enc->pass_msaa_enable = (sample_count > 1u);
     const uint32_t sc_mode0 = GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN |
@@ -1824,6 +1832,7 @@ static inline bool gm_native_gfx_encoder_set_msaa_state(gm_native_gfx_encoder_t 
         gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG, pa_sc_aa_config) &&
         gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028C5C_PA_SC_SAMPLE_PROPERTIES, max_sample_dist[log_samples]) &&
         gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028078_DB_EQAA, db_eqaa) &&
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028BF0_PA_SC_CENTROID_PRIORITY_0, centroid_regs, 2u) &&
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0, locs, sample_count == 8u ? 2u : 1u) &&
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028C08_PA_SC_AA_SAMPLE_LOCS_X1Y0_0, locs, sample_count == 8u ? 2u : 1u) &&
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028C18_PA_SC_AA_SAMPLE_LOCS_X0Y1_0, locs, sample_count == 8u ? 2u : 1u) &&

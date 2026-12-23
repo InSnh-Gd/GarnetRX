@@ -68,6 +68,7 @@ __attribute__((visibility("hidden")))
 - (uint32_t)gmVsLdsBytes;
 - (uint32_t)gmMaxScratchBytesPerWave;
 - (uint32_t)gmSampleCount;
+- (uint32_t)gmMaxVertexAmplificationCount;
 - (BOOL)gmAlphaToCoverage;
 - (BOOL)gmAlphaToOne;
 - (BOOL)gmFsUsesDiscard;

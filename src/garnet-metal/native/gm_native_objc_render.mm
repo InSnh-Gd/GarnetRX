@@ -596,6 +596,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     uint32_t _vsScratchBytesPerWave;
     uint32_t _fsScratchBytesPerWave;
     uint32_t _sampleCount;
+    uint32_t _maxVertexAmplificationCount;
     BOOL _alphaToCoverage;
     BOOL _alphaToOne;
     BOOL _fsUsesDiscard;
@@ -678,16 +679,19 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     }
 
     std::string err;
-    const char *ampWhy = nullptr;
-    if (!gm::native::native_vertex_amp_validate_pipeline(
-            static_cast<uint64_t>(rpd.maxVertexAmplificationCount), &ampWhy)) {
+    const bool isWs = gm::native::mtl::is_current_process_window_server();
+    const uint32_t maxDeviceAmp = gm::native::mtl::native_vertex_amp_max_count(isWs);
+    const uint64_t reqAmpCount = static_cast<uint64_t>(rpd.maxVertexAmplificationCount);
+    if (reqAmpCount == 0ull || reqAmpCount > maxDeviceAmp) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
-                5, [NSString stringWithUTF8String:
-                                 ampWhy ? ampWhy : "unsupported maxVertexAmplificationCount"]);
+                5, [NSString stringWithFormat:
+                                 @"unsupported maxVertexAmplificationCount %llu (device max %u)",
+                                 static_cast<unsigned long long>(reqAmpCount), maxDeviceAmp]);
         }
         return nil;
     }
+    _maxVertexAmplificationCount = static_cast<uint32_t>(reqAmpCount);
     const auto vst = gm::native::mtl::validate_render_pipeline_desc(in, _blends, err);
     if (vst != gm::native::mtl::MtlStatus::Ok) {
         if (error) {
@@ -700,7 +704,6 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     /* Lookup order: (1) explicit MTLBinaryArchive [caller], (2) read-only NMAIRPK1 pack
      * (zero writes, active for WindowServer/sandboxed processes), (3) writable GRBA v3
      * disk cache (GARNET_NATIVE_DISK_CACHE=1, WS always OFF), (4) live AIR->NIR->ACO. */
-    const bool isWs = gm::native::mtl::is_current_process_window_server();
     const bool canSaveDiskCache =
         gm::native::native_disk_cache_ready(isWs, std::getenv("GARNET_NATIVE_DISK_CACHE"));
     auto hasLinkedFns = [](id linkedObj) -> bool {
@@ -755,6 +758,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         gm::native::RenderVariantFlags rflags{};
         rflags.input_primitive_topology = static_cast<uint32_t>(rpd.inputPrimitiveTopology);
         rflags.rasterization_enabled = rpd.isRasterizationEnabled ? true : false;
+        rflags.max_vertex_amp_count = _maxVertexAmplificationCount;
         for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
             if (_blends[i].blend_enable &&
                 ((_blends[i].src_rgb >= 15u && _blends[i].src_rgb <= 18u) ||
@@ -1551,6 +1555,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     return std::max(_vsScratchBytesPerWave, _fsScratchBytesPerWave);
 }
 - (uint32_t)gmSampleCount { return _sampleCount; }
+- (uint32_t)gmMaxVertexAmplificationCount { return _maxVertexAmplificationCount ? _maxVertexAmplificationCount : 1u; }
 - (BOOL)gmAlphaToCoverage { return _alphaToCoverage; }
 - (BOOL)gmAlphaToOne { return _alphaToOne; }
 - (BOOL)gmFsUsesDiscard { return _fsUsesDiscard; }

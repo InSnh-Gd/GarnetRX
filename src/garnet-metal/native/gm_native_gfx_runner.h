@@ -85,6 +85,10 @@ struct NativeGfxDrawCall {
     bool has_scissor = false;
     gm_native_gfx_scissor_t scissor = {};
 
+    /* Optional per-draw render-target / depth array slice offset (vertex amplification). */
+    bool     has_rt_slice_offset = false;
+    uint32_t rt_slice_offset = 0u;
+
     bool has_raster = false;
     gm_native_gfx_raster_state_t raster = {};
 

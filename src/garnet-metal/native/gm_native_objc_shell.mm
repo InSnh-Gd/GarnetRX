@@ -729,7 +729,9 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
 }
 
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count {
-    return gm::native::native_vertex_amp_supported_count(static_cast<uint64_t>(count)) ? YES : NO;
+    const bool isWs = gm::native::mtl::is_current_process_window_server();
+    const uint32_t maxAmp = gm::native::mtl::native_vertex_amp_max_count(isWs);
+    return (count >= 1u && count <= maxAmp) ? YES : NO;
 }
 
 - (uint64_t)unsupportedSelectorCalls {

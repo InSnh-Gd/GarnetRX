@@ -1026,6 +1026,12 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     mopts.family = radInfo->family;
     mopts.has_task_shader = (_hasObjectStage == YES);
     mopts.raster_sample_count = sampleCount;
+    if (fragNir0.nir && sampleCount > 1u) {
+        nir_shader_gather_info(fragNir0.nir, nir_shader_get_entrypoint(fragNir0.nir));
+        mopts.sample_shading = fragNir0.nir->info.fs.uses_sample_shading ||
+            BITSET_TEST(fragNir0.nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID) ||
+            BITSET_TEST(fragNir0.nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS);
+    }
     mopts.ms_wave32 = true;
     mopts.fs_wave32 = true;
     for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {

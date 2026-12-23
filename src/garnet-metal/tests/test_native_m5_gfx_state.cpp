@@ -724,6 +724,35 @@ static int test_occlusion_query_validation_and_resolve_planner() {
     return 0;
 }
 
+int test_vertex_amplification_gate_and_validation() {
+    ++g_tests_run;
+    /* Default-OFF gate matrix (WindowServer always returns 1). */
+    CHECK(native_vertex_amp_max_count(false, nullptr) == 1u);
+    CHECK(native_vertex_amp_max_count(false, "0") == 1u);
+    CHECK(native_vertex_amp_max_count(false, "1") == kMaxVertexAmpCount);
+    CHECK(native_vertex_amp_max_count(true, "1") == 1u);
+    CHECK(native_vertex_amp_max_count(true, nullptr) == 1u);
+    CHECK(kStageTableAmplificationIdOffset == 464u);
+
+    std::string err;
+    const VertexAmpViewMapping ok_maps[2] = {{0u, 0u}, {1u, 1u}};
+    CHECK(validate_vertex_amplification(2u, 2u, ok_maps, 2u, 2u, err));
+    CHECK(validate_vertex_amplification(2u, 4u, nullptr, 1u, 1u, err));
+    CHECK(!validate_vertex_amplification(0u, 2u, nullptr, 1u, 1u, err));
+    CHECK(!validate_vertex_amplification(3u, 2u, nullptr, 2u, 2u, err));
+    CHECK(!validate_vertex_amplification(2u, kMaxVertexAmpCount + 1u, nullptr, 2u, 2u, err));
+    const VertexAmpViewMapping bad_vp[2] = {{0u, 0u}, {2u, 0u}};
+    CHECK(!validate_vertex_amplification(2u, 2u, bad_vp, 2u, 2u, err));
+    const VertexAmpViewMapping bad_rt[2] = {{0u, 0u}, {0u, 2u}};
+    CHECK(!validate_vertex_amplification(2u, 2u, bad_rt, 2u, 2u, err));
+    /* Setter-order independence: valid against absolute ceiling before viewports/PSO bind,
+     * but rejected at draw time when bound PSO max==1 (e.g., Mesh) or viewportCount==1. */
+    CHECK(validate_vertex_amplification(2u, kMaxVertexAmpCount, ok_maps, kMaxRenderViewports, 2u, err));
+    CHECK(!validate_vertex_amplification(2u, 1u, ok_maps, 2u, 2u, err));
+    CHECK(!validate_vertex_amplification(2u, 2u, ok_maps, 1u, 2u, err));
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -740,6 +769,7 @@ int main() {
     rc |= test_gfx_extensions_dualsrc_mrt_and_viewport_bounds();
     rc |= test_draw_indirect_validation();
     rc |= test_occlusion_query_validation_and_resolve_planner();
+    rc |= test_vertex_amplification_gate_and_validation();
     if (rc == 0) {
         std::printf("test_native_m5_gfx_state: PASS (%d tests)\n", g_tests_run);
     }

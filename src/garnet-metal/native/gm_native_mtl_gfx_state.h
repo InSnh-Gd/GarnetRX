@@ -563,6 +563,30 @@ MtlStatus validate_tex_tex_copy(const ValidatedTexDesc &src,
                                 bool &out_is_noop,
                                 std::string &out_error);
 
+/* ---- Vertex Amplification gate & view-mapping validation ---- */
+inline constexpr uint32_t kMaxVertexAmpCount = 4u;
+inline constexpr uint32_t kMaxRenderViewports = 16u;
+/* Matches NativeMetal-AMD kGmStageTableAmplificationIdOffset / kGmStageTableAmplificationIdBase. */
+inline constexpr uint32_t kStageTableAmplificationIdOffset = 464u;
+
+struct VertexAmpViewMapping {
+    uint32_t viewport_array_index_offset = 0u;
+    uint32_t render_target_array_index_offset = 0u;
+};
+static_assert(sizeof(VertexAmpViewMapping) == 8u, "VertexAmpViewMapping must be 8 bytes");
+
+/* Default-OFF gate: returns 1u unless non-WindowServer and GARNET_NATIVE_VERTEX_AMP=="1".
+ * WindowServer always returns 1u regardless of environment override. */
+uint32_t native_vertex_amp_max_count(bool is_windowserver, const char *env_override = nullptr);
+
+/* Validate draw/encoder amplification count and per-view viewport/layer offsets. */
+bool validate_vertex_amplification(uint64_t count,
+                                   uint32_t max_pso_count,
+                                   const VertexAmpViewMapping *view_mappings,
+                                   uint32_t num_viewports,
+                                   uint32_t max_rt_slices,
+                                   std::string &out_error);
+
 } // namespace gm::native::mtl
 
 #endif /* GARNET_METAL_NATIVE_GM_NATIVE_MTL_GFX_STATE_H */

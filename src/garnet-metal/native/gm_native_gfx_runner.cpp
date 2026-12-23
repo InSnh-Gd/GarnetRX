@@ -363,6 +363,7 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
         }
     }
 
+    uint32_t cur_rt_slice_offset = 0u;
     for (const auto &d : *sp.draws) {
         if (d.kind == NativeGfxDrawKind::TimestampSample) {
             if (!gm_native_gfx_emit_timestamp_sample(
@@ -397,6 +398,49 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
         if (d.has_scissor && !gm_native_gfx_encoder_set_scissor(&enc, 0u, &d.scissor)) {
             out_error = "per-draw set_scissor failed";
             return false;
+        }
+        const uint32_t target_slice_off = d.has_rt_slice_offset ? d.rt_slice_offset : 0u;
+        if (target_slice_off != cur_rt_slice_offset) {
+            if (!gm_native_gfx_encoder_end_batch(&enc)) {
+                out_error = "IB flush failed before per-draw RT slice offset";
+                return false;
+            }
+            if (sp.color_targets) {
+                for (uint32_t ci = 0u; ci < static_cast<uint32_t>(sp.color_targets->size()); ++ci) {
+                    const auto &rt = (*sp.color_targets)[ci];
+                    if (!rt.enabled) continue;
+                    if (target_slice_off > UINT32_MAX - rt.slice_start ||
+                        rt.slice_start + target_slice_off > rt.slice_max) {
+                        out_error = "per-draw color renderTargetArrayIndexOffset out of bounds";
+                        return false;
+                    }
+                    const uint32_t new_start = rt.slice_start + target_slice_off;
+                    const uint32_t view = (new_start & 0x3FFFu) | ((rt.slice_max & 0x3FFFu) << 14);
+                    if (!gm_native_gfx_emit_set_ctx_reg(
+                            &chain,
+                            GM_NATIVE_R_CB_COLOR0_VIEW + ci * GM_NATIVE_CB_COLOR_BLOCK_STRIDE,
+                            view)) {
+                        out_error = "per-draw CB_COLOR_VIEW emission failed";
+                        return false;
+                    }
+                }
+            }
+            if (sp.has_depth_target) {
+                if (target_slice_off > UINT32_MAX - sp.depth_target.slice_start ||
+                    sp.depth_target.slice_start + target_slice_off > sp.depth_target.slice_max) {
+                    out_error = "per-draw depth renderTargetArrayIndexOffset out of bounds";
+                    return false;
+                }
+                const uint32_t new_start = sp.depth_target.slice_start + target_slice_off;
+                const uint32_t depth_view =
+                    (new_start & 0x3FFFu) | ((sp.depth_target.slice_max & 0x3FFFu) << 16);
+                if (!gm_native_gfx_emit_set_ctx_reg(
+                        &chain, GM_NATIVE_R_028004_DB_DEPTH_VIEW, depth_view)) {
+                    out_error = "per-draw DB_DEPTH_VIEW emission failed";
+                    return false;
+                }
+            }
+            cur_rt_slice_offset = target_slice_off;
         }
         if (d.has_raster && !gm_native_gfx_encoder_set_raster_state(&enc, &d.raster)) {
             out_error = "per-draw set_raster_state failed";

@@ -422,6 +422,15 @@ void test_render_and_mesh_pso_disk_cache_roundtrip() {
     diff_rf("dual_source_blend must change render key", [](RenderVariantFlags &f) { f.dual_source_blend = true; });
     diff_rf("fdcc_enabled must change render key", [](RenderVariantFlags &f) { f.fdcc_enabled = true; });
     diff_rf("nggc_enabled must change render key", [](RenderVariantFlags &f) { f.nggc_enabled = true; });
+    diff_rf("max_vertex_amp_count must change render key", [](RenderVariantFlags &f) { f.max_vertex_amp_count = 2u; });
+    {
+        RenderVariantFlags f2 = rf0, f4 = rf0;
+        f2.max_vertex_amp_count = 2u;
+        f4.max_vertex_amp_count = 4u;
+        check(derive_render_variant_cache_key(base_rk, f2) !=
+                  derive_render_variant_cache_key(base_rk, f4),
+              "max_vertex_amp_count 2 vs 4 must produce distinct render keys");
+    }
 
     ba::ArchiveRenderPayload rp{};
     rp.has_fragment = 1u;

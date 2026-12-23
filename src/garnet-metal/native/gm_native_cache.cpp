@@ -1385,6 +1385,7 @@ Sha256Digest derive_render_variant_cache_key(const Sha256Digest &base_render_key
         (flags.nggc_enabled ? 8u : 0u);
     h.update_u32(packed);
     h.update_u32(flags.depth_clip_mode);
+    h.update_u32(flags.max_vertex_amp_count ? flags.max_vertex_amp_count : 1u);
     return h.finish();
 }
 

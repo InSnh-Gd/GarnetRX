@@ -92,6 +92,10 @@ struct RecordedDraw {
     gm::native::RenderSliceRange fsSamplers;
     gm::native::RenderSliceRange objSamplers;
     gm::native::RenderSliceRange retainedBuffers;
+    uint32_t ampCount = 1u;
+    gm::native::mtl::VertexAmpViewMapping ampMappings[gm::native::mtl::kMaxVertexAmpCount] = {};
+    gm::native::RenderSliceRange extraViewports;
+    gm::native::RenderSliceRange extraScissors;
 };
 
 struct RenderEncoderPools : gm::native::mtl::RecycledRenderPoolsHolder {
@@ -99,6 +103,8 @@ struct RenderEncoderPools : gm::native::mtl::RecycledRenderPoolsHolder {
     gm::native::FlatSlicePool<std::pair<uint32_t, GarnetNativeTexture *>> texPool;
     gm::native::FlatSlicePool<std::pair<uint32_t, GarnetNativeSamplerState *>> sampPool;
     gm::native::FlatSlicePool<GarnetNativeBuffer *> bufPool;
+    gm::native::FlatSlicePool<gm_native_gfx_viewport_t> vpPool;
+    gm::native::FlatSlicePool<gm_native_gfx_scissor_t> scPool;
     std::vector<gm::native::NativeGfxDrawCall> scratchMainDraws;
     gm::native::NativeGfxRenderPassSpec batchSpec;
 
@@ -107,6 +113,8 @@ struct RenderEncoderPools : gm::native::mtl::RecycledRenderPoolsHolder {
         texPool.reserve(2048u);
         sampPool.reserve(2048u);
         bufPool.reserve(4096u);
+        vpPool.reserve(64u);
+        scPool.reserve(64u);
         scratchMainDraws.reserve(1024u);
         batchSpec.subpasses.reserve(8u);
     }
@@ -116,6 +124,8 @@ struct RenderEncoderPools : gm::native::mtl::RecycledRenderPoolsHolder {
         texPool.clear();
         sampPool.clear();
         bufPool.clear();
+        vpPool.clear();
+        scPool.clear();
         scratchMainDraws.clear();
         for (auto &sp : batchSpec.subpasses) {
             sp.draws.clear();
@@ -181,6 +191,15 @@ struct OcclusionScratchState {
     }
 };
 
+static uint32_t texture_total_slices(GarnetNativeTexture *tex) {
+    if (!tex) return 0u;
+    const uint64_t arr = tex.arrayLength ? static_cast<uint64_t>(tex.arrayLength) : 1ull;
+    const MTLTextureType tt = tex.textureType;
+    const bool isCube = (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray);
+    const uint64_t total = isCube ? (arr * 6ull) : arr;
+    return static_cast<uint32_t>(std::min<uint64_t>(total, 0x3FFFu));
+}
+
 static inline bool is_pseudo_draw_kind(gm::native::NativeGfxDrawKind kind) {
     return kind == gm::native::NativeGfxDrawKind::TimestampSample ||
            kind == gm::native::NativeGfxDrawKind::OcclusionBegin ||
@@ -211,10 +230,12 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     uint32_t _targetSamples;
     std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> _colors;
     GarnetNativeTexture *_depthTex;
+    uint32_t _depthSlice;
     MTLLoadAction _depthLoad;
     MTLStoreAction _depthStore;
     double _clearDepth;
     GarnetNativeTexture *_stencilTex;
+    uint32_t _stencilSlice;
     MTLLoadAction _stencilLoad;
     MTLStoreAction _stencilStore;
     uint32_t _clearStencil;
@@ -224,7 +245,13 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     GarnetNativeMeshRenderPipelineState *_meshPipeline;
     GarnetNativeTileEncoderState *_tileState;
     gm_native_gfx_viewport_t _viewport;
+    gm_native_gfx_viewport_t _viewports[gm::native::mtl::kMaxRenderViewports];
+    uint32_t _viewportCount;
     gm_native_gfx_scissor_t _scissor;
+    gm_native_gfx_scissor_t _scissors[gm::native::mtl::kMaxRenderViewports];
+    uint32_t _scissorCount;
+    uint32_t _ampCount;
+    gm::native::mtl::VertexAmpViewMapping _ampMappings[gm::native::mtl::kMaxVertexAmpCount];
     gm_native_gfx_raster_state_t _raster;
     gm_native_gfx_depth_stencil_state_t _depthStencil;
     float _blendConst[4];
@@ -353,6 +380,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         }
         GarnetNativeTexture *dt = static_cast<GarnetNativeTexture *>(rpd.depthAttachment.texture);
         _depthTex = dt;
+        _depthSlice = static_cast<uint32_t>(rpd.depthAttachment.slice);
         _depthLoad = rpd.depthAttachment.loadAction;
         _depthStore = rpd.depthAttachment.storeAction;
         _clearDepth = rpd.depthAttachment.clearDepth;
@@ -362,6 +390,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         check.depth_samples = static_cast<uint32_t>(dt.sampleCount);
     }
     if (rpd.stencilAttachment.texture) {
+        _stencilSlice = static_cast<uint32_t>(rpd.stencilAttachment.slice);
         _clearStencil = rpd.stencilAttachment.clearStencil;
         _stencilLoad = rpd.stencilAttachment.loadAction;
         _stencilStore = rpd.stencilAttachment.storeAction;
@@ -423,7 +452,13 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     _core = [cmdBuf gmCore];
     _device = device;
     _viewport = {0.0f, 0.0f, static_cast<float>(_targetW), static_cast<float>(_targetH), 0.0f, 1.0f, true};
+    _viewports[0] = _viewport;
+    _viewportCount = 1u;
     _scissor = {0u, 0u, _targetW, _targetH};
+    _scissors[0] = _scissor;
+    _scissorCount = 1u;
+    _ampCount = 1u;
+    std::memset(_ampMappings, 0, sizeof(_ampMappings));
     _raster = gm_native_gfx_default_metal_raster_state();
     _depthStencil = default_depth_stencil_state();
     _hasBlendConst = false;
@@ -488,24 +523,77 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     _pipeline = static_cast<GarnetNativeRenderPipelineState *>(pipelineState);
 }
 
+- (uint32_t)gmMaxAmplificationRtSlices {
+    uint32_t minSlices = UINT32_MAX;
+    for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
+        if (!_colors[i].enabled || !_colors[i].texture) continue;
+        const uint32_t total = texture_total_slices(_colors[i].texture);
+        const uint32_t base = static_cast<uint32_t>(_colors[i].slice);
+        const uint32_t rem = (base < total) ? (total - base) : 0u;
+        minSlices = std::min(minSlices, rem);
+    }
+    if (_depthTex) {
+        const uint32_t total = texture_total_slices(_depthTex);
+        const uint32_t rem = (_depthSlice < total) ? (total - _depthSlice) : 0u;
+        minSlices = std::min(minSlices, rem);
+    }
+    if (_stencilTex && _stencilTex != _depthTex) {
+        const uint32_t total = texture_total_slices(_stencilTex);
+        const uint32_t rem = (_stencilSlice < total) ? (total - _stencilSlice) : 0u;
+        minSlices = std::min(minSlices, rem);
+    }
+    return (minSlices == UINT32_MAX) ? 1u : minSlices;
+}
+
+- (BOOL)gmValidateAmpForCurrentDraw {
+    const bool isWs = gm::native::mtl::is_current_process_window_server();
+    const uint32_t devMax = gm::native::mtl::native_vertex_amp_max_count(isWs);
+    const uint32_t psoMax = _pipeline ? [_pipeline gmMaxVertexAmplificationCount] : 1u;
+    const uint32_t effMax = std::min(devMax, psoMax);
+    std::string why;
+    if (!gm::native::mtl::validate_vertex_amplification(
+            _ampCount, effMax, _ampMappings, _viewportCount,
+            [self gmMaxAmplificationRtSlices], why)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:why.c_str()])];
+        return NO;
+    }
+    return YES;
+}
+
 - (void)setVertexAmplificationCount:(NSUInteger)count
                        viewMappings:(const MTLVertexAmplificationViewMapping * _Nullable)viewMappings {
     if (_ended) return;
-    static_assert(sizeof(MTLVertexAmplificationViewMapping) == sizeof(rdna4amp_mapping),
-                  "MTLVertexAmplificationViewMapping layout must match rdna4amp_mapping");
-    rdna4amp_mapping mapped = {};
-    const rdna4amp_mapping *mp = nullptr;
-    if (viewMappings && count == 1u) {
-        mapped.viewport_offset = viewMappings[0].viewportArrayIndexOffset;
-        mapped.layer_offset = viewMappings[0].renderTargetArrayIndexOffset;
-        mp = &mapped;
+    static_assert(sizeof(MTLVertexAmplificationViewMapping) ==
+                      sizeof(gm::native::mtl::VertexAmpViewMapping),
+                  "MTLVertexAmplificationViewMapping layout must match VertexAmpViewMapping");
+    const bool isWs = gm::native::mtl::is_current_process_window_server();
+    const uint32_t devMax = gm::native::mtl::native_vertex_amp_max_count(isWs);
+    gm::native::mtl::VertexAmpViewMapping tmp[gm::native::mtl::kMaxVertexAmpCount] = {};
+    const gm::native::mtl::VertexAmpViewMapping *mp = nullptr;
+    if (viewMappings && count > 0u && count <= gm::native::mtl::kMaxVertexAmpCount) {
+        for (NSUInteger i = 0u; i < count; ++i) {
+            tmp[i].viewport_array_index_offset = viewMappings[i].viewportArrayIndexOffset;
+            tmp[i].render_target_array_index_offset = viewMappings[i].renderTargetArrayIndexOffset;
+        }
+        mp = tmp;
     }
-    const char *why = nullptr;
-    if (!gm::native::native_vertex_amp_validate_draw(static_cast<uint64_t>(count), mp, &why)) {
+    /* Validate device ceiling + absolute viewport/slice limits here so setter order
+     * relative to setRenderPipelineState:/setViewports:count: does not matter; full
+     * PSO + bound-viewport validation executes at every draw call. */
+    std::string why;
+    const uint32_t maxSlices = [self gmMaxAmplificationRtSlices];
+    if (!gm::native::mtl::validate_vertex_amplification(
+            static_cast<uint64_t>(count), devMax, mp,
+            gm::native::mtl::kMaxRenderViewports, maxSlices, why)) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, [NSString stringWithUTF8String:
-                             why ? why : "unsupported vertex amplification count or mapping"])];
+            5, [NSString stringWithUTF8String:why.c_str()])];
         return;
+    }
+    _ampCount = static_cast<uint32_t>(count);
+    std::memset(_ampMappings, 0, sizeof(_ampMappings));
+    if (mp) {
+        std::memcpy(_ampMappings, mp, _ampCount * sizeof(_ampMappings[0]));
     }
 }
 
@@ -524,11 +612,39 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         return;
     }
     _viewport = vp;
+    _viewports[0] = vp;
+    _viewportCount = 1u;
 }
 
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
-    if (_ended || !viewports || count == 0) return;
-    [self setViewport:viewports[0]];
+    if (_ended) return;
+    if (!viewports || count == 0u) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setViewports:count: requires non-null viewports and count >= 1")];
+        return;
+    }
+    if (count > gm::native::mtl::kMaxRenderViewports) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setViewports:count: exceeds max 16 viewports")];
+        return;
+    }
+    for (NSUInteger i = 0u; i < count; ++i) {
+        gm::native::mtl::ViewportInput in{
+            viewports[i].originX, viewports[i].originY, viewports[i].width, viewports[i].height,
+            viewports[i].znear, viewports[i].zfar
+        };
+        gm_native_gfx_viewport_t vp;
+        std::string err;
+        const auto st = gm::native::mtl::validate_viewport(in, true, vp, err);
+        if (st != gm::native::mtl::MtlStatus::Ok) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                status_code(st), [NSString stringWithUTF8String:err.c_str()])];
+            return;
+        }
+        _viewports[i] = vp;
+    }
+    _viewport = _viewports[0];
+    _viewportCount = static_cast<uint32_t>(count);
 }
 
 - (void)setScissorRect:(MTLScissorRect)rect {
@@ -543,11 +659,36 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         return;
     }
     _scissor = sc;
+    _scissors[0] = sc;
+    _scissorCount = 1u;
 }
 
 - (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count {
-    if (_ended || !rects || count == 0) return;
-    [self setScissorRect:rects[0]];
+    if (_ended) return;
+    if (!rects || count == 0u) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setScissorRects:count: requires non-null scissor rects and count >= 1")];
+        return;
+    }
+    if (count > gm::native::mtl::kMaxRenderViewports) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setScissorRects:count: exceeds max 16 scissor rects")];
+        return;
+    }
+    for (NSUInteger i = 0u; i < count; ++i) {
+        gm_native_gfx_scissor_t sc;
+        std::string err;
+        const auto st = gm::native::mtl::validate_scissor_rect(
+            rects[i].x, rects[i].y, rects[i].width, rects[i].height, _targetW, _targetH, sc, err);
+        if (st != gm::native::mtl::MtlStatus::Ok) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                status_code(st), [NSString stringWithUTF8String:err.c_str()])];
+            return;
+        }
+        _scissors[i] = sc;
+    }
+    _scissor = _scissors[0];
+    _scissorCount = static_cast<uint32_t>(count);
 }
 
 - (void)setCullMode:(MTLCullMode)cullMode {
@@ -1197,6 +1338,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             5, @"drawMeshThreadgroups requires a GarnetNativeMeshRenderPipelineState")];
         return;
     }
+    if (![self gmValidateAmpForCurrentDraw]) return;
     if (threadgroupsPerGrid.width == 0 || threadgroupsPerGrid.height == 0 || threadgroupsPerGrid.depth == 0) {
         return;
     }
@@ -1267,6 +1409,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             5, @"drawMeshThreadgroupsWithIndirectBuffer requires a GarnetNativeMeshRenderPipelineState")];
         return;
     }
+    if (![self gmValidateAmpForCurrentDraw]) return;
     if (!indirectBuffer || ![indirectBuffer isKindOfClass:[GarnetNativeBuffer class]] ||
         [(GarnetNativeBuffer *)indirectBuffer device] != _device) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
@@ -1394,6 +1537,18 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         std::memcpy(d.blendConstants, _blendConst, sizeof(_blendConst));
         d.hasBlendConstants = true;
     }
+    d.ampCount = _ampCount ? _ampCount : 1u;
+    if (d.ampCount > 1u) {
+        std::memcpy(d.ampMappings, _ampMappings, d.ampCount * sizeof(_ampMappings[0]));
+        d.extraViewports = _pools->vpPool.begin_slice();
+        for (uint32_t vi = 0u; vi < _viewportCount; ++vi) {
+            _pools->vpPool.push(_viewports[vi], d.extraViewports);
+        }
+        d.extraScissors = _pools->scPool.begin_slice();
+        for (uint32_t si = 0u; si < _scissorCount; ++si) {
+            _pools->scPool.push(_scissors[si], d.extraScissors);
+        }
+    }
     d.vsBindVer = _vsBindVer;
     d.fsBindVer = _fsBindVer;
     d.objBindVer = _objBindVer;
@@ -1476,6 +1631,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             4, @"drawPrimitives called without render pipeline state")];
         return;
     }
+    if (![self gmValidateAmpForCurrentDraw]) return;
     uint32_t primGfx12 = 0u;
     std::string err;
     const auto st = gm::native::mtl::validate_draw_auto(
@@ -1546,6 +1702,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             4, @"drawIndexedPrimitives called without render pipeline state")];
         return;
     }
+    if (![self gmValidateAmpForCurrentDraw]) return;
     if (!indexBuffer || ![indexBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, @"drawIndexedPrimitives requires valid GarnetNativeBuffer indexBuffer")];
@@ -1591,6 +1748,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             4, @"drawPrimitives:indirectBuffer: called without render pipeline state")];
         return;
     }
+    if (![self gmValidateAmpForCurrentDraw]) return;
     if (!indirectBuffer || ![indirectBuffer isKindOfClass:[GarnetNativeBuffer class]] ||
         [(GarnetNativeBuffer *)indirectBuffer device] != _device) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
@@ -1637,6 +1795,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             4, @"drawIndexedPrimitives:indirectBuffer: called without render pipeline state")];
         return;
     }
+    if (![self gmValidateAmpForCurrentDraw]) return;
     if (!indexBuffer || ![indexBuffer isKindOfClass:[GarnetNativeBuffer class]] ||
         [(GarnetNativeBuffer *)indexBuffer device] != _device) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
@@ -1834,9 +1993,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     auto core = _core;
     auto colors = _colors;
     auto depthTex = _depthTex;
+    const uint32_t depthSlice = _depthSlice;
     auto depthLoad = _depthLoad;
     const double clearDepth = _clearDepth;
     auto stencilTex = _stencilTex;
+    const uint32_t stencilSlice = _stencilSlice;
     auto stencilLoad = _stencilLoad;
     const uint32_t clearStencil = _clearStencil;
     const uint32_t targetW = _targetW;
@@ -2118,6 +2279,27 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         RenderArenaAllocCtx allocCtx{core.get(), lease.get()};
         const gm::native::RenderArenaOps arenaOps{&allocCtx, render_arena_alloc_chunk, nullptr};
 
+        bool anyAmpLayerOffset = false;
+        uint32_t maxAmpLayerOff = 0u;
+        for (const auto &rd : draws) {
+            if (rd.ampCount > 1u) {
+                for (uint32_t ai = 0u; ai < rd.ampCount; ++ai) {
+                    const uint32_t lo = rd.ampMappings[ai].render_target_array_index_offset;
+                    if (lo != 0u) {
+                        anyAmpLayerOffset = true;
+                        maxAmpLayerOff = std::max(maxAmpLayerOff, lo);
+                    }
+                }
+            }
+        }
+        if (anyAmpLayerOffset) {
+            for (const auto &ct : colors) {
+                if (ct.enabled && ct.needsResolve) {
+                    return gm::native::mtl::make_native_objc_error(
+                        5, @"UNSUPPORTED: multi-slice MSAA resolve with vertex amplification layer offsets");
+                }
+            }
+        }
         auto buildColorTarget = [&](const RecordedColorTarget &ct, const gm_native_gfx_blend_state_t &blend) {
             gm_native_gfx_color_target_t rt = {};
             if (!ct.enabled || !ct.texture) return rt;
@@ -2132,7 +2314,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             rt.mip_level = static_cast<uint32_t>(ct.level);
             rt.max_mip = static_cast<uint32_t>(ct.texture.mipmapLevelCount > 0 ? ct.texture.mipmapLevelCount - 1 : 0);
             rt.slice_start = static_cast<uint32_t>(ct.slice);
-            rt.slice_max = static_cast<uint32_t>(ct.slice);
+            const uint32_t totalSlices = texture_total_slices(ct.texture);
+            rt.slice_max = (anyAmpLayerOffset && totalSlices > 0u)
+                               ? (totalSlices - 1u)
+                               : static_cast<uint32_t>(ct.slice);
             rt.sample_count = targetSamples;
             rt.swizzle_mode = sl.valid ? sl.swizzle_mode : ([ct.texture gmIsLinear] ? 0u : 3u);
             if ([ct.texture gmIsLinear]) {
@@ -2171,6 +2356,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             zt.width = targetW;
             zt.height = targetH;
             zt.sample_count = targetSamples;
+            const uint32_t zTotalSlices = texture_total_slices(dt);
+            const uint32_t zBaseSlice = (dt == stencilTex && !depthTex) ? stencilSlice : depthSlice;
+            zt.slice_start = zBaseSlice;
+            zt.slice_max = (anyAmpLayerOffset && zTotalSlices > 0u) ? (zTotalSlices - 1u) : zBaseSlice;
             zt.z_swizzle_mode = sl.valid ? sl.swizzle_mode : 3u;
             zt.s_swizzle_mode = (sl.valid && sl.has_stencil) ? sl.stencil_swizzle_mode : zt.z_swizzle_mode;
             const bool useHiZ = hizInitAllowed && sl.valid && sl.has_hiz &&
@@ -2283,21 +2472,25 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 csp.hiz_is_meta_op = csp.depth_target.hiz_enabled;
             }
 
-            gm::native::NativeGfxDrawCall cdraw;
-            cdraw.kind = gm::native::NativeGfxDrawKind::Auto;
-            cdraw.prim_type = GM_NATIVE_PRIM_TRILIST;
-            cdraw.vertex_count = 3u;
-            cdraw.instance_count = 1u;
-            cdraw.gs_user_data = {static_cast<uint32_t>(zeroPageVA & 0xFFFFFFFFull),
-                                  static_cast<uint32_t>(zeroPageVA >> 32), 0u, 0u, 0u, 0u, 0u, 0u};
-            cdraw.ps_user_data = {static_cast<uint32_t>(clearStVA & 0xFFFFFFFFull),
-                                  static_cast<uint32_t>(clearStVA >> 32), 0u, 0u};
-            for (uint8_t k = 0u; k < clearMeta->fs_inline_count; ++k) {
-                const uint64_t va = (clearMeta->fs_inline_slots[k] == 0u) ? paramVA : zeroPageVA;
-                cdraw.ps_user_data.push_back(static_cast<uint32_t>(va & 0xFFFFFFFFull));
-                cdraw.ps_user_data.push_back(static_cast<uint32_t>(va >> 32));
+            for (uint32_t clearOff = 0u; clearOff <= maxAmpLayerOff; ++clearOff) {
+                gm::native::NativeGfxDrawCall cdraw;
+                cdraw.kind = gm::native::NativeGfxDrawKind::Auto;
+                cdraw.prim_type = GM_NATIVE_PRIM_TRILIST;
+                cdraw.vertex_count = 3u;
+                cdraw.instance_count = 1u;
+                cdraw.has_rt_slice_offset = (clearOff != 0u);
+                cdraw.rt_slice_offset = clearOff;
+                cdraw.gs_user_data = {static_cast<uint32_t>(zeroPageVA & 0xFFFFFFFFull),
+                                      static_cast<uint32_t>(zeroPageVA >> 32), 0u, 0u, 0u, 0u, 0u, 0u};
+                cdraw.ps_user_data = {static_cast<uint32_t>(clearStVA & 0xFFFFFFFFull),
+                                      static_cast<uint32_t>(clearStVA >> 32), 0u, 0u};
+                for (uint8_t k = 0u; k < clearMeta->fs_inline_count; ++k) {
+                    const uint64_t va = (clearMeta->fs_inline_slots[k] == 0u) ? paramVA : zeroPageVA;
+                    cdraw.ps_user_data.push_back(static_cast<uint32_t>(va & 0xFFFFFFFFull));
+                    cdraw.ps_user_data.push_back(static_cast<uint32_t>(va >> 32));
+                }
+                csp.draws.push_back(std::move(cdraw));
             }
-            csp.draws.push_back(std::move(cdraw));
             batchSpec.subpasses.push_back(std::move(csp));
         }
 
@@ -2327,14 +2520,18 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             ssp.depth_target = buildDepthTarget(effDepthTex);
             ssp.hiz_is_meta_op = false;
 
-            gm::native::NativeGfxDrawCall sdraw;
-            sdraw.kind = gm::native::NativeGfxDrawKind::Auto;
-            sdraw.prim_type = GM_NATIVE_PRIM_TRILIST;
-            sdraw.vertex_count = 3u;
-            sdraw.instance_count = 1u;
-            sdraw.gs_user_data = {static_cast<uint32_t>(zeroPageVA & 0xFFFFFFFFull),
-                                  static_cast<uint32_t>(zeroPageVA >> 32), 0u, 0u, 0u, 0u, 0u, 0u};
-            ssp.draws.push_back(std::move(sdraw));
+            for (uint32_t clearOff = 0u; clearOff <= maxAmpLayerOff; ++clearOff) {
+                gm::native::NativeGfxDrawCall sdraw;
+                sdraw.kind = gm::native::NativeGfxDrawKind::Auto;
+                sdraw.prim_type = GM_NATIVE_PRIM_TRILIST;
+                sdraw.vertex_count = 3u;
+                sdraw.instance_count = 1u;
+                sdraw.has_rt_slice_offset = (clearOff != 0u);
+                sdraw.rt_slice_offset = clearOff;
+                sdraw.gs_user_data = {static_cast<uint32_t>(zeroPageVA & 0xFFFFFFFFull),
+                                      static_cast<uint32_t>(zeroPageVA >> 32), 0u, 0u, 0u, 0u, 0u, 0u};
+                ssp.draws.push_back(std::move(sdraw));
+            }
             batchSpec.subpasses.push_back(std::move(ssp));
         }
 
@@ -2443,8 +2640,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     pools->scratchMainDraws.push_back(std::move(qcall));
                     continue;
                 }
-                gm::native::NativeGfxDrawCall call = rd.call;
                 const uint64_t pipeKey = pipeKeyFor(rd);
+                const uint32_t ampLoop = (rd.ampCount > 1u) ? rd.ampCount : 1u;
+                const auto *vpSlice = pools->vpPool.slice_data(rd.extraViewports);
+                const uint32_t vpCount = pools->vpPool.slice_count(rd.extraViewports);
+                const auto *scSlice = pools->scPool.slice_data(rd.extraScissors);
+                const uint32_t scCount = pools->scPool.slice_count(rd.extraScissors);
 
                 gm_native_gfx_blend_state_t curBlends[gm::native::mtl::kGfx12MaxColorTargets] = {};
                 if (colorEnableMask != 0u) {
@@ -2457,210 +2658,241 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     }
                 }
 
-                const uint32_t dirty = dirtyTracker.diff_draw(
-                    pipeKey, rd.viewport, rd.scissor, rd.raster, rd.depthStencil,
-                    rd.hasBlendConstants, rd.blendConstants,
-                    colorEnableMask, curBlends);
-
-                call.viewport = rd.viewport;
-                call.has_viewport = (dirty & gm::native::kRenderDirtyViewport) != 0u;
-                call.scissor = rd.scissor;
-                call.has_scissor = (dirty & gm::native::kRenderDirtyScissor) != 0u;
-                call.raster = rd.raster;
-                call.has_raster = (dirty & gm::native::kRenderDirtyRaster) != 0u;
-                call.depth_stencil = rd.depthStencil;
-                call.has_depth_stencil = (dirty & gm::native::kRenderDirtyDepthStencil) != 0u;
-                call.has_blend_constants = (dirty & gm::native::kRenderDirtyBlendConst) != 0u;
-                if (call.has_blend_constants) {
-                    std::memcpy(call.blend_constants, rd.blendConstants, sizeof(rd.blendConstants));
-                }
-                if ((dirty & gm::native::kRenderDirtyPipeline) != 0u) {
-                    call.has_pipeline = true;
-                    if (rd.meshPipeline) {
-                        call.pipeline = [rd.meshPipeline gmGfxPipelineState];
-                        call.baked_pso_pm4 = nullptr;
-                    } else {
-                        call.pipeline = [rd.pipeline gmGfxPipelineState];
-                        call.baked_pso_pm4 = &[rd.pipeline gmBakedPipelinePm4];
-                    }
-                }
-                if ((dirty & gm::native::kRenderDirtyColorBlends) != 0u) {
-                    call.has_color_blends = true;
-                    std::memcpy(call.color_blends, curBlends, sizeof(curBlends));
-                }
-
-                /* Optional Object/Task stage user SGPRs. */
-                if (call.has_task_shader && rd.meshPipeline) {
-                    if (!core->gfxRunner->ensure_task_rings(
-                            [rd.meshPipeline gmPayloadMemoryLength], err)) {
-                        return gm::native::mtl::make_native_objc_error(
-                            4, [NSString stringWithFormat:@"task ring alloc failed: %s", err.c_str()]);
-                    }
-                    uint64_t objStVA = zeroPageVA;
-                    if ([rd.meshPipeline gmObjectUsesStageTable]) {
-                        if (objStCache.can_reuse(pipeKey, rd.objBindVer)) {
-                            objStVA = objStCache.stage_table_va;
-                        } else {
-                            void *oStCpu = nullptr;
-                            if (!lease->arena.alloc(kStageTableAllocBytes, 256ull, arenaOps, oStCpu, objStVA)) {
-                                return gm::native::mtl::make_native_objc_error(4, @"Object stage table arena alloc failed");
+                for (uint32_t ampId = 0u; ampId < ampLoop; ++ampId) {
+                    gm::native::NativeGfxDrawCall call = rd.call;
+                    gm_native_gfx_viewport_t effVp = rd.viewport;
+                    gm_native_gfx_scissor_t effSc = rd.scissor;
+                    uint32_t layerOff = 0u;
+                    if (ampLoop > 1u) {
+                        const uint32_t vpOff = rd.ampMappings[ampId].viewport_array_index_offset;
+                        layerOff = rd.ampMappings[ampId].render_target_array_index_offset;
+                        if (vpOff >= vpCount) {
+                            return gm::native::mtl::make_native_objc_error(
+                                5, @"vertex amplification viewportArrayIndexOffset out of bounds");
+                        }
+                        effVp = vpSlice[vpOff];
+                        if (scCount > 1u) {
+                            if (vpOff >= scCount) {
+                                return gm::native::mtl::make_native_objc_error(
+                                    5, @"vertex amplification scissor index out of bounds");
                             }
-                            populate_stage_table(
-                                static_cast<uint8_t *>(oStCpu), zeroPageVA,
-                                rd.objBufVAs, rd.objBufLens,
-                                pools->texPool.slice_data(rd.objTextures),
-                                pools->texPool.slice_count(rd.objTextures),
-                                pools->sampPool.slice_data(rd.objSamplers),
-                                pools->sampPool.slice_count(rd.objSamplers));
-                            [rd.meshPipeline gmWriteObjectInlineSamplers:oStCpu];
-                            objStCache.record(pipeKey, rd.objBindVer, objStVA);
+                            effSc = scSlice[vpOff];
                         }
+                        call.has_rt_slice_offset = (layerOff != 0u);
+                        call.rt_slice_offset = layerOff;
                     }
-                    uint64_t nwgVA = zeroPageVA;
-                    if (call.kind == gm::native::NativeGfxDrawKind::MeshDirect) {
-                        void *nwgCpu = nullptr;
-                        if (!lease->arena.alloc(16ull, 16ull, arenaOps, nwgCpu, nwgVA)) {
-                            return gm::native::mtl::make_native_objc_error(4, @"Object num_work_groups arena alloc failed");
-                        }
-                        const uint32_t dims[4] = {
-                            call.task_grid_dims[0], call.task_grid_dims[1], call.task_grid_dims[2], 0u
-                        };
-                        std::memcpy(nwgCpu, dims, sizeof(dims));
-                    } else if (call.kind == gm::native::NativeGfxDrawKind::MeshIndirect) {
-                        nwgVA = call.task_indirect_desc.indirect_data_va;
-                    }
-                    const uint64_t taskRingOffVA = core->gfxRunner->task_ring_offsets_va();
-                    call.task_user_data = {
-                        static_cast<uint32_t>(objStVA & 0xFFFFFFFFull),
-                        static_cast<uint32_t>(objStVA >> 32),
-                        0u, 0u,
-                        static_cast<uint32_t>(taskRingOffVA & 0xFFFFFFFFull),
-                        static_cast<uint32_t>(taskRingOffVA >> 32),
-                        static_cast<uint32_t>(nwgVA & 0xFFFFFFFFull),
-                        static_cast<uint32_t>(nwgVA >> 32),
-                        0u,
-                        static_cast<uint32_t>(di),
-                    };
-                }
 
-                /* VS or Mesh user SGPRs (at SPI_SHADER_USER_DATA_GS_0). */
-                uint64_t vsStVA = zeroPageVA;
-                const BOOL usesGsSt = rd.meshPipeline
-                                          ? [rd.meshPipeline gmMeshUsesStageTable]
-                                          : [rd.pipeline gmVsUsesStageTable];
-                if (usesGsSt) {
-                    if (vsStCache.can_reuse(pipeKey, rd.vsBindVer)) {
-                        vsStVA = vsStCache.stage_table_va;
-                    } else {
-                        void *stCpu = nullptr;
-                        if (!lease->arena.alloc(kStageTableAllocBytes, 256ull, arenaOps, stCpu, vsStVA)) {
-                            return gm::native::mtl::make_native_objc_error(4, @"VS/Mesh stage table arena alloc failed");
-                        }
-                        populate_stage_table(
-                            static_cast<uint8_t *>(stCpu), zeroPageVA,
-                            rd.vsBufVAs, rd.vsBufLens,
-                            pools->texPool.slice_data(rd.vsTextures),
-                            pools->texPool.slice_count(rd.vsTextures),
-                            pools->sampPool.slice_data(rd.vsSamplers),
-                            pools->sampPool.slice_count(rd.vsSamplers));
+                    const uint32_t dirty = dirtyTracker.diff_draw(
+                        pipeKey, effVp, effSc, rd.raster, rd.depthStencil,
+                        rd.hasBlendConstants, rd.blendConstants,
+                        colorEnableMask, curBlends);
+
+                    call.viewport = effVp;
+                    call.has_viewport = (dirty & gm::native::kRenderDirtyViewport) != 0u;
+                    call.scissor = effSc;
+                    call.has_scissor = (dirty & gm::native::kRenderDirtyScissor) != 0u;
+                    call.raster = rd.raster;
+                    call.has_raster = (dirty & gm::native::kRenderDirtyRaster) != 0u;
+                    call.depth_stencil = rd.depthStencil;
+                    call.has_depth_stencil = (dirty & gm::native::kRenderDirtyDepthStencil) != 0u;
+                    call.has_blend_constants = (dirty & gm::native::kRenderDirtyBlendConst) != 0u;
+                    if (call.has_blend_constants) {
+                        std::memcpy(call.blend_constants, rd.blendConstants, sizeof(rd.blendConstants));
+                    }
+                    if ((dirty & gm::native::kRenderDirtyPipeline) != 0u) {
+                        call.has_pipeline = true;
                         if (rd.meshPipeline) {
-                            [rd.meshPipeline gmWriteInlineSamplers:stCpu fragment:NO];
-                        } else if (rd.pipeline) {
-                            [rd.pipeline gmWriteInlineSamplers:stCpu fragment:NO];
+                            call.pipeline = [rd.meshPipeline gmGfxPipelineState];
+                            call.baked_pso_pm4 = nullptr;
+                        } else {
+                            call.pipeline = [rd.pipeline gmGfxPipelineState];
+                            call.baked_pso_pm4 = &[rd.pipeline gmBakedPipelinePm4];
                         }
-                        vsStCache.record(pipeKey, rd.vsBindVer, vsStVA);
                     }
-                }
-                call.gs_user_start = 0u;
-                if (rd.meshPipeline) {
-                    call.gs_user_data = {
-                        static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull),
-                        static_cast<uint32_t>(vsStVA >> 32),
-                        0u, 0u, 0u, 0u,
-                        static_cast<uint32_t>(di),
-                        0u, 0u,
-                    };
-                } else {
-                    call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull));
-                    call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA >> 32));
-                    call.gs_user_data.push_back(0u);
-                    call.gs_user_data.push_back(0u);
-                    call.gs_user_data.push_back(static_cast<uint32_t>(call.base_vertex));
-                    call.gs_user_data.push_back(call.base_instance);
-                    call.gs_user_data.push_back(static_cast<uint32_t>(di));
-                    call.gs_user_data.push_back(0u);
-                    const uint8_t vsInCnt = [rd.pipeline gmVsInlineCount];
-                    for (uint8_t k = 0; k < vsInCnt; ++k) {
-                        const uint8_t slot = [rd.pipeline gmVsInlineSlot:k];
-                        const uint64_t va = (slot < gm::native::mtl::kMaxBufferBindings && rd.vsBufVAs[slot])
-                                                ? rd.vsBufVAs[slot]
-                                                : zeroPageVA;
-                        call.gs_user_data.push_back(static_cast<uint32_t>(va & 0xFFFFFFFFull));
-                        call.gs_user_data.push_back(static_cast<uint32_t>(va >> 32));
+                    if ((dirty & gm::native::kRenderDirtyColorBlends) != 0u) {
+                        call.has_color_blends = true;
+                        std::memcpy(call.color_blends, curBlends, sizeof(curBlends));
                     }
-                }
 
-                /* FS user SGPRs (skip for depth-only draws with no PS). */
-                const BOOL hasFs = rd.meshPipeline
-                                       ? [rd.meshPipeline gmHasFragmentStage]
-                                       : [rd.pipeline gmHasFragmentStage];
-                if (hasFs) {
-                    uint64_t fsStVA = zeroPageVA;
-                    const BOOL fsUsesSt = rd.meshPipeline
-                                              ? [rd.meshPipeline gmFsUsesStageTable]
-                                              : [rd.pipeline gmFsUsesStageTable];
-                    if (fsUsesSt) {
-                        if (fsStCache.can_reuse(pipeKey, rd.fsBindVer)) {
-                            fsStVA = fsStCache.stage_table_va;
+                    /* Optional Object/Task stage user SGPRs. */
+                    if (call.has_task_shader && rd.meshPipeline) {
+                        if (!core->gfxRunner->ensure_task_rings(
+                                [rd.meshPipeline gmPayloadMemoryLength], err)) {
+                            return gm::native::mtl::make_native_objc_error(
+                                4, [NSString stringWithFormat:@"task ring alloc failed: %s", err.c_str()]);
+                        }
+                        uint64_t objStVA = zeroPageVA;
+                        if ([rd.meshPipeline gmObjectUsesStageTable]) {
+                            if (objStCache.can_reuse(pipeKey, rd.objBindVer, ampId)) {
+                                objStVA = objStCache.stage_table_va;
+                            } else {
+                                void *oStCpu = nullptr;
+                                if (!lease->arena.alloc(kStageTableAllocBytes, 256ull, arenaOps, oStCpu, objStVA)) {
+                                    return gm::native::mtl::make_native_objc_error(4, @"Object stage table arena alloc failed");
+                                }
+                                populate_stage_table(
+                                    static_cast<uint8_t *>(oStCpu), zeroPageVA,
+                                    rd.objBufVAs, rd.objBufLens,
+                                    pools->texPool.slice_data(rd.objTextures),
+                                    pools->texPool.slice_count(rd.objTextures),
+                                    pools->sampPool.slice_data(rd.objSamplers),
+                                    pools->sampPool.slice_count(rd.objSamplers));
+                                [rd.meshPipeline gmWriteObjectInlineSamplers:oStCpu];
+                                objStCache.record(pipeKey, rd.objBindVer, objStVA, ampId);
+                            }
+                        }
+                        uint64_t nwgVA = zeroPageVA;
+                        if (call.kind == gm::native::NativeGfxDrawKind::MeshDirect) {
+                            void *nwgCpu = nullptr;
+                            if (!lease->arena.alloc(16ull, 16ull, arenaOps, nwgCpu, nwgVA)) {
+                                return gm::native::mtl::make_native_objc_error(4, @"Object num_work_groups arena alloc failed");
+                            }
+                            const uint32_t dims[4] = {
+                                call.task_grid_dims[0], call.task_grid_dims[1], call.task_grid_dims[2], 0u
+                            };
+                            std::memcpy(nwgCpu, dims, sizeof(dims));
+                        } else if (call.kind == gm::native::NativeGfxDrawKind::MeshIndirect) {
+                            nwgVA = call.task_indirect_desc.indirect_data_va;
+                        }
+                        const uint64_t taskRingOffVA = core->gfxRunner->task_ring_offsets_va();
+                        call.task_user_data = {
+                            static_cast<uint32_t>(objStVA & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(objStVA >> 32),
+                            0u, 0u,
+                            static_cast<uint32_t>(taskRingOffVA & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(taskRingOffVA >> 32),
+                            static_cast<uint32_t>(nwgVA & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(nwgVA >> 32),
+                            0u,
+                            static_cast<uint32_t>(di),
+                        };
+                    }
+
+                    /* VS or Mesh user SGPRs (at SPI_SHADER_USER_DATA_GS_0). */
+                    uint64_t vsStVA = zeroPageVA;
+                    const BOOL usesGsSt = rd.meshPipeline
+                                              ? [rd.meshPipeline gmMeshUsesStageTable]
+                                              : [rd.pipeline gmVsUsesStageTable];
+                    if (usesGsSt || ampLoop > 1u) {
+                        if (vsStCache.can_reuse(pipeKey, rd.vsBindVer, ampId)) {
+                            vsStVA = vsStCache.stage_table_va;
                         } else {
                             void *stCpu = nullptr;
-                            if (!lease->arena.alloc(kStageTableAllocBytes, 256ull, arenaOps, stCpu, fsStVA)) {
-                                return gm::native::mtl::make_native_objc_error(4, @"FS stage table arena alloc failed");
+                            if (!lease->arena.alloc(kStageTableAllocBytes, 256ull, arenaOps, stCpu, vsStVA)) {
+                                return gm::native::mtl::make_native_objc_error(4, @"VS/Mesh stage table arena alloc failed");
                             }
                             populate_stage_table(
                                 static_cast<uint8_t *>(stCpu), zeroPageVA,
-                                rd.fsBufVAs, rd.fsBufLens,
-                                pools->texPool.slice_data(rd.fsTextures),
-                                pools->texPool.slice_count(rd.fsTextures),
-                                pools->sampPool.slice_data(rd.fsSamplers),
-                                pools->sampPool.slice_count(rd.fsSamplers));
-                            if (rd.meshPipeline) {
-                                [rd.meshPipeline gmWriteInlineSamplers:stCpu fragment:YES];
-                            } else if (rd.pipeline) {
-                                [rd.pipeline gmWriteInlineSamplers:stCpu fragment:YES];
+                                rd.vsBufVAs, rd.vsBufLens,
+                                pools->texPool.slice_data(rd.vsTextures),
+                                pools->texPool.slice_count(rd.vsTextures),
+                                pools->sampPool.slice_data(rd.vsSamplers),
+                                pools->sampPool.slice_count(rd.vsSamplers));
+                            if (ampLoop > 1u) {
+                                std::memcpy(
+                                    static_cast<uint8_t *>(stCpu) +
+                                        gm::native::mtl::kStageTableAmplificationIdOffset,
+                                    &ampId, sizeof(ampId));
                             }
-                            fsStCache.record(pipeKey, rd.fsBindVer, fsStVA);
+                            if (rd.meshPipeline) {
+                                [rd.meshPipeline gmWriteInlineSamplers:stCpu fragment:NO];
+                            } else if (rd.pipeline) {
+                                [rd.pipeline gmWriteInlineSamplers:stCpu fragment:NO];
+                            }
+                            vsStCache.record(pipeKey, rd.vsBindVer, vsStVA, ampId);
                         }
                     }
-                    call.ps_user_start = 0u;
-                    call.ps_user_data.push_back(static_cast<uint32_t>(fsStVA & 0xFFFFFFFFull));
-                    call.ps_user_data.push_back(static_cast<uint32_t>(fsStVA >> 32));
-                    call.ps_user_data.push_back(0u);
-                    call.ps_user_data.push_back(0u);
-                    const uint8_t fsInCnt = rd.meshPipeline
-                                                ? [rd.meshPipeline gmFsInlineCount]
-                                                : [rd.pipeline gmFsInlineCount];
-                    for (uint8_t k = 0; k < fsInCnt; ++k) {
-                        const uint8_t slot = rd.meshPipeline
-                                                 ? [rd.meshPipeline gmFsInlineSlot:k]
-                                                 : [rd.pipeline gmFsInlineSlot:k];
-                        const uint64_t va = (slot < gm::native::mtl::kMaxBufferBindings && rd.fsBufVAs[slot])
-                                                ? rd.fsBufVAs[slot]
-                                                : zeroPageVA;
-                        call.ps_user_data.push_back(static_cast<uint32_t>(va & 0xFFFFFFFFull));
-                        call.ps_user_data.push_back(static_cast<uint32_t>(va >> 32));
+                    call.gs_user_start = 0u;
+                    if (rd.meshPipeline) {
+                        call.gs_user_data = {
+                            static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(vsStVA >> 32),
+                            0u, 0u, 0u, 0u,
+                            static_cast<uint32_t>(di),
+                            0u, 0u,
+                        };
+                    } else {
+                        call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull));
+                        call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA >> 32));
+                        call.gs_user_data.push_back(0u);
+                        call.gs_user_data.push_back(0u);
+                        call.gs_user_data.push_back(static_cast<uint32_t>(call.base_vertex));
+                        call.gs_user_data.push_back(call.base_instance);
+                        call.gs_user_data.push_back(static_cast<uint32_t>(di));
+                        call.gs_user_data.push_back(0u);
+                        const uint8_t vsInCnt = [rd.pipeline gmVsInlineCount];
+                        for (uint8_t k = 0; k < vsInCnt; ++k) {
+                            const uint8_t slot = [rd.pipeline gmVsInlineSlot:k];
+                            const uint64_t va = (slot < gm::native::mtl::kMaxBufferBindings && rd.vsBufVAs[slot])
+                                                    ? rd.vsBufVAs[slot]
+                                                    : zeroPageVA;
+                            call.gs_user_data.push_back(static_cast<uint32_t>(va & 0xFFFFFFFFull));
+                            call.gs_user_data.push_back(static_cast<uint32_t>(va >> 32));
+                        }
                     }
-                }
 
-                const bool resetDirtyAfterMesh =
-                    (call.kind == gm::native::NativeGfxDrawKind::MeshDirect ||
-                     call.kind == gm::native::NativeGfxDrawKind::MeshIndirect);
-                pools->scratchMainDraws.push_back(std::move(call));
-                if (resetDirtyAfterMesh) {
-                    /* Mesh draws reset backend shadow state (and 2-pass splits
-                     * swap pass-1 shader regs), so invalidate upper dirty cache
-                     * so the next draw re-emits even an identical pipeline. */
-                    dirtyTracker.reset();
+                    /* FS user SGPRs (skip for depth-only draws with no PS). */
+                    const BOOL hasFs = rd.meshPipeline
+                                           ? [rd.meshPipeline gmHasFragmentStage]
+                                           : [rd.pipeline gmHasFragmentStage];
+                    if (hasFs) {
+                        uint64_t fsStVA = zeroPageVA;
+                        const BOOL fsUsesSt = rd.meshPipeline
+                                                  ? [rd.meshPipeline gmFsUsesStageTable]
+                                                  : [rd.pipeline gmFsUsesStageTable];
+                        if (fsUsesSt) {
+                            if (fsStCache.can_reuse(pipeKey, rd.fsBindVer)) {
+                                fsStVA = fsStCache.stage_table_va;
+                            } else {
+                                void *stCpu = nullptr;
+                                if (!lease->arena.alloc(kStageTableAllocBytes, 256ull, arenaOps, stCpu, fsStVA)) {
+                                    return gm::native::mtl::make_native_objc_error(4, @"FS stage table arena alloc failed");
+                                }
+                                populate_stage_table(
+                                    static_cast<uint8_t *>(stCpu), zeroPageVA,
+                                    rd.fsBufVAs, rd.fsBufLens,
+                                    pools->texPool.slice_data(rd.fsTextures),
+                                    pools->texPool.slice_count(rd.fsTextures),
+                                    pools->sampPool.slice_data(rd.fsSamplers),
+                                    pools->sampPool.slice_count(rd.fsSamplers));
+                                if (rd.meshPipeline) {
+                                    [rd.meshPipeline gmWriteInlineSamplers:stCpu fragment:YES];
+                                } else if (rd.pipeline) {
+                                    [rd.pipeline gmWriteInlineSamplers:stCpu fragment:YES];
+                                }
+                                fsStCache.record(pipeKey, rd.fsBindVer, fsStVA);
+                            }
+                        }
+                        call.ps_user_start = 0u;
+                        call.ps_user_data.push_back(static_cast<uint32_t>(fsStVA & 0xFFFFFFFFull));
+                        call.ps_user_data.push_back(static_cast<uint32_t>(fsStVA >> 32));
+                        call.ps_user_data.push_back(0u);
+                        call.ps_user_data.push_back(0u);
+                        const uint8_t fsInCnt = rd.meshPipeline
+                                                    ? [rd.meshPipeline gmFsInlineCount]
+                                                    : [rd.pipeline gmFsInlineCount];
+                        for (uint8_t k = 0; k < fsInCnt; ++k) {
+                            const uint8_t slot = rd.meshPipeline
+                                                     ? [rd.meshPipeline gmFsInlineSlot:k]
+                                                     : [rd.pipeline gmFsInlineSlot:k];
+                            const uint64_t va = (slot < gm::native::mtl::kMaxBufferBindings && rd.fsBufVAs[slot])
+                                                    ? rd.fsBufVAs[slot]
+                                                    : zeroPageVA;
+                            call.ps_user_data.push_back(static_cast<uint32_t>(va & 0xFFFFFFFFull));
+                            call.ps_user_data.push_back(static_cast<uint32_t>(va >> 32));
+                        }
+                    }
+
+                    const bool resetDirtyAfterMesh =
+                        (call.kind == gm::native::NativeGfxDrawKind::MeshDirect ||
+                         call.kind == gm::native::NativeGfxDrawKind::MeshIndirect);
+                    pools->scratchMainDraws.push_back(std::move(call));
+                    if (resetDirtyAfterMesh) {
+                        /* Mesh draws reset backend shadow state (and 2-pass splits
+                         * swap pass-1 shader regs), so invalidate upper dirty cache
+                         * so the next draw re-emits even an identical pipeline. */
+                        dirtyTracker.reset();
+                    }
                 }
             }
             msp.draws.swap(pools->scratchMainDraws);

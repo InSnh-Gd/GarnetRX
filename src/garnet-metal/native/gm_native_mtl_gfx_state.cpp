@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace gm::native::mtl {
@@ -1924,6 +1925,48 @@ MtlStatus validate_tex_tex_copy(const ValidatedTexDesc &src,
         return MtlStatus::OutOfBounds;
     }
     return MtlStatus::Ok;
+}
+
+uint32_t native_vertex_amp_max_count(bool is_windowserver, const char *env_override) {
+    if (is_windowserver) {
+        return 1u;
+    }
+    const char *val = env_override ? env_override : std::getenv("GARNET_NATIVE_VERTEX_AMP");
+    if (val && val[0] == '1' && val[1] == '\0') {
+        return kMaxVertexAmpCount;
+    }
+    return 1u;
+}
+
+bool validate_vertex_amplification(uint64_t count,
+                                   uint32_t max_pso_count,
+                                   const VertexAmpViewMapping *view_mappings,
+                                   uint32_t num_viewports,
+                                   uint32_t max_rt_slices,
+                                   std::string &out_error) {
+    if (max_pso_count == 0u || max_pso_count > kMaxVertexAmpCount) {
+        out_error = "maxVertexAmplificationCount exceeds supported limit";
+        return false;
+    }
+    if (count == 0ull || count > max_pso_count) {
+        out_error = "vertex amplification count must be in [1..pipeline.maxVertexAmplificationCount]";
+        return false;
+    }
+    if (view_mappings) {
+        for (uint64_t i = 0ull; i < count; ++i) {
+            const uint32_t vp_off = view_mappings[i].viewport_array_index_offset;
+            const uint32_t rt_off = view_mappings[i].render_target_array_index_offset;
+            if (num_viewports == 0u || vp_off >= num_viewports || vp_off >= kMaxRenderViewports) {
+                out_error = "vertex amplification viewportArrayIndexOffset out of bounds";
+                return false;
+            }
+            if (max_rt_slices == 0u || rt_off >= max_rt_slices) {
+                out_error = "vertex amplification renderTargetArrayIndexOffset out of bounds";
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace gm::native::mtl

@@ -1281,6 +1281,175 @@ static int test_occlusion_zpass_done_multi_sku() {
     return 0;
 }
 
+int test_vertex_amp_and_msaa_sample_locations() {
+    ++g_tests_run;
+
+    /* 1. StageTableReuseCache distinguishes amp_id=0 vs amp_id=1. */
+    gm::native::StageTableReuseCache st_cache;
+    st_cache.record(0x100ull, 7ull, 0x0000000200001000ull, 0u);
+    CHECK(st_cache.can_reuse(0x100ull, 7ull, 0u));
+    CHECK(!st_cache.can_reuse(0x100ull, 7ull, 1u));
+    st_cache.record(0x100ull, 7ull, 0x0000000200002000ull, 1u);
+    CHECK(st_cache.can_reuse(0x100ull, 7ull, 1u));
+    CHECK(!st_cache.can_reuse(0x100ull, 7ull, 0u));
+
+    /* 4. Per-draw renderTargetArrayIndexOffset PM4 (CB_COLOR0_VIEW + DB_DEPTH_VIEW) & restore. */
+    {
+        std::vector<uint32_t> ib_buf(8192u, 0u);
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 64u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, ib_buf.data(), 0x0000000201000000ull,
+                                               static_cast<uint32_t>(ib_buf.size())));
+        gm::native::NativeGfxRenderPassSpec spec;
+        spec.emit_preamble = false;
+        spec.emit_host_end_barrier = false;
+        spec.screen_scissor = {0u, 0u, 64u, 64u};
+        spec.initial_viewport = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f, true};
+        spec.initial_scissor = {0u, 0u, 64u, 64u};
+        spec.initial_raster = gm_native_gfx_default_metal_raster_state();
+        spec.initial_depth_stencil.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
+        spec.initial_depth_stencil.early_z_enable = true;
+        spec.initial_pipeline = make_basic_pipeline(false);
+
+        gm_native_gfx_color_target_t rt = {};
+        rt.enabled = true;
+        rt.gpu_va = 0x0000000210000000ull;
+        rt.format = GM_NATIVE_FMT_RGBA8_UNORM;
+        rt.width = 64u; rt.height = 64u; rt.depth = 1u; rt.sample_count = 1u; rt.swizzle_mode = 3u;
+        rt.slice_start = 0u; rt.slice_max = 3u;
+        rt.blend.write_mask = 0xFu;
+        spec.color_targets.push_back(rt);
+
+        spec.has_depth_target = true;
+        spec.depth_target.z_gpu_va = 0x0000000220000000ull;
+        spec.depth_target.format = GM_NATIVE_FMT_DEPTH32F_S8;
+        spec.depth_target.stencil_gpu_va = 0x0000000221000000ull;
+        spec.depth_target.s_swizzle_mode = 3u;
+        spec.depth_target.width = 64u; spec.depth_target.height = 64u;
+        spec.depth_target.sample_count = 1u; spec.depth_target.z_swizzle_mode = 3u;
+        spec.depth_target.slice_start = 0u; spec.depth_target.slice_max = 3u;
+
+        gm::native::NativeGfxDrawCall d0{};
+        d0.kind = gm::native::NativeGfxDrawKind::Auto;
+        d0.prim_type = GM_NATIVE_PRIM_TRILIST;
+        d0.vertex_count = 3u; d0.instance_count = 1u;
+        gm::native::NativeGfxDrawCall d1 = d0;
+        d1.has_rt_slice_offset = true; d1.rt_slice_offset = 2u;
+        gm::native::NativeGfxDrawCall d2 = d0; /* restores slice_offset back to 0 */
+        spec.draws = {d0, d1, d2};
+
+        gm::native::NativeGfxSubmitResult res;
+        CHECK(gm::native::encode_gfx_render_pass(spec, nullptr, chain, res));
+        std::vector<uint32_t> cb_views, db_views;
+        for (uint32_t i = 0u; i < chain.chunks[0].len_dw; ) {
+            const uint32_t hdr = ib_buf[i];
+            if ((hdr >> 30) != 3u) break;
+            const uint32_t op = (hdr >> 8) & 0xFFu;
+            const uint32_t cnt = ((hdr >> 16) & 0x3FFFu) + 1u;
+            if (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG && cnt >= 2u) {
+                const uint32_t base_off = ib_buf[i + 1u];
+                for (uint32_t j = 0u; j + 1u < cnt; ++j) {
+                    const uint32_t addr = GM_NATIVE_GFX12_CONTEXT_REG_BASE + ((base_off + j) << 2u);
+                    if (addr == GM_NATIVE_R_CB_COLOR0_VIEW) cb_views.push_back(ib_buf[i + 2u + j]);
+                    if (addr == GM_NATIVE_R_028004_DB_DEPTH_VIEW) db_views.push_back(ib_buf[i + 2u + j]);
+                }
+            }
+            i += 1u + cnt;
+        }
+        CHECK(cb_views.size() >= 3u && db_views.size() >= 3u);
+        CHECK((cb_views[0] & 0x3FFFu) == 0u && (cb_views[1] & 0x3FFFu) == 2u &&
+              (cb_views[2] & 0x3FFFu) == 0u);
+        CHECK((db_views[0] & 0x3FFFu) == 0u && (db_views[1] & 0x3FFFu) == 2u &&
+              (db_views[2] & 0x3FFFu) == 0u);
+
+        /* Out-of-bounds renderTargetArrayIndexOffset fails closed. */
+        gm::native::NativeGfxRenderPassSpec bad_spec = spec;
+        bad_spec.draws[1].rt_slice_offset = 4u;
+        gm_native_gfx_ib_chain_init(&chain, 64u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, ib_buf.data(), 0x0000000201000000ull,
+                                               static_cast<uint32_t>(ib_buf.size())));
+        CHECK(!gm::native::encode_gfx_render_pass(bad_spec, nullptr, chain, res));
+    }
+
+    /* 5. MSAA 1x/2x/4x/8x PA_SC_CENTROID_PRIORITY_0/1 & PA_SC_AA_SAMPLE_LOCS_X0Y0_* bit-exact check. */
+    struct SamplePos { float x; float y; };
+    static const SamplePos kPos2x[2] = {{0.25f, 0.25f}, {-0.25f, -0.25f}};
+    static const SamplePos kPos4x[4] = {
+        {-0.125f, -0.375f}, {0.375f, -0.125f}, {-0.375f, 0.125f}, {0.125f, 0.375f},
+    };
+    static const SamplePos kPos8x[8] = {
+        {0.0625f, -0.1875f}, {-0.0625f, 0.1875f}, {0.3125f, 0.0625f}, {-0.1875f, -0.3125f},
+        {-0.3125f, 0.3125f}, {-0.4375f, -0.0625f}, {0.1875f, 0.4375f}, {0.4375f, -0.4375f},
+    };
+    auto decode_s4 = [](uint32_t w, uint32_t shift) -> float {
+        int32_t v = static_cast<int32_t>((w >> shift) & 0xFu);
+        if (v >= 8) v -= 16;
+        return static_cast<float>(v) / 16.0f;
+    };
+    const struct { uint32_t sc; uint64_t exp_centroid; const SamplePos *exp; } kMsaaCases[4] = {
+        {1u, 0x0000000000000000ull, nullptr},
+        {2u, 0x1010101010101010ull, kPos2x},
+        {4u, 0x3210321032103210ull, kPos4x},
+        {8u, 0x7654321076543210ull, kPos8x},
+    };
+    for (const auto &mc : kMsaaCases) {
+        std::vector<uint32_t> ib_buf(256u, 0u);
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 64u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, ib_buf.data(), 0x0000000201000000ull,
+                                               static_cast<uint32_t>(ib_buf.size())));
+        gm_native_gfx_encoder_t enc;
+        gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+        CHECK(gm_native_gfx_encoder_set_msaa_state(&enc, mc.sc));
+        uint32_t locs[2] = {0u, 0u};
+        uint32_t cent[2] = {0u, 0u};
+        bool got0 = false, got1 = false, got_c0 = false, got_c1 = false;
+        auto record_reg = [&](uint32_t addr, uint32_t val) {
+            if (addr == GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0) {
+                locs[0] = val; got0 = true;
+            } else if (addr == GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0 + 4u) {
+                locs[1] = val; got1 = true;
+            } else if (addr == GM_NATIVE_R_028BF0_PA_SC_CENTROID_PRIORITY_0) {
+                cent[0] = val; got_c0 = true;
+            } else if (addr == GM_NATIVE_R_028BF0_PA_SC_CENTROID_PRIORITY_0 + 4u) {
+                cent[1] = val; got_c1 = true;
+            }
+        };
+        for (uint32_t i = 0u; i < chain.chunks[0].len_dw; ) {
+            const uint32_t hdr = ib_buf[i];
+            if ((hdr >> 30) != 3u) break;
+            const uint32_t op = (hdr >> 8) & 0xFFu;
+            const uint32_t cnt = ((hdr >> 16) & 0x3FFFu) + 1u;
+            if (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG && cnt >= 2u) {
+                const uint32_t base_off = ib_buf[i + 1u];
+                for (uint32_t j = 0u; j + 1u < cnt; ++j) {
+                    record_reg(GM_NATIVE_GFX12_CONTEXT_REG_BASE + ((base_off + j) << 2u),
+                               ib_buf[i + 2u + j]);
+                }
+            } else if (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS && (cnt & 1u) == 0u) {
+                for (uint32_t j = 0u; j < cnt; j += 2u) {
+                    record_reg(GM_NATIVE_GFX12_CONTEXT_REG_BASE + (ib_buf[i + 1u + j] << 2u),
+                               ib_buf[i + 2u + j]);
+                }
+            }
+            i += 1u + cnt;
+        }
+        CHECK(got_c0 && got_c1);
+        CHECK((static_cast<uint64_t>(cent[0]) | (static_cast<uint64_t>(cent[1]) << 32)) ==
+              mc.exp_centroid);
+        CHECK(got0 && (mc.sc != 8u || got1));
+        if (mc.exp) {
+            for (uint32_t si = 0u; si < mc.sc; ++si) {
+                const uint32_t w = locs[si / 4u];
+                const uint32_t sh = (si % 4u) * 8u;
+                CHECK(decode_s4(w, sh) == mc.exp[si].x);
+                CHECK(decode_s4(w, sh + 4u) == mc.exp[si].y);
+            }
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -1300,8 +1469,10 @@ int main() {
         return 1;
     if (test_occlusion_zpass_done_multi_sku() != 0)
         return 1;
+    if (test_vertex_amp_and_msaa_sample_locations() != 0)
+        return 1;
 
-    std::printf("PASS: test_native_m2_gfx (%d/8 suites passed across all 6 RDNA 4 SKUs)\n",
+    std::printf("PASS: test_native_m2_gfx (%d/9 suites passed across all 6 RDNA 4 SKUs)\n",
                 g_tests_run);
     return 0;
 }

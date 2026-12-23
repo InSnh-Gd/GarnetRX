@@ -183,6 +183,7 @@ struct RenderVariantFlags {
     bool     dual_source_blend        = false;
     bool     fdcc_enabled             = false;
     bool     nggc_enabled             = false;
+    uint32_t max_vertex_amp_count     = 1u;
 };
 
 /* Fold domain-separated render state flags onto a canonical binary-archive render key. */
