@@ -170,6 +170,8 @@ public struct OpenCoreRestoreResult: Codable, Equatable, Sendable {
     public let restoredFromBackupPath: String?
     public let stripOnly: Bool
     public let removedArtifacts: [String]
+    /// Where the pre-Garnet baseline used by this restore was archived, if it was.
+    public let archivedBaselinePath: String?
 }
 
 public struct MultiDisplayToggleResult: Codable, Equatable, Sendable {
@@ -224,6 +226,10 @@ public enum OpenCoreValidator {
     public static let nvramBootGUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
     public static let garnetVendorGUID = "6E727447-6172-4E65-9452-65636F766572"
     public static let baselineBackupFilename = "config.plist.garnet-pre-garnet"
+    public static let maxArchivedBaselines = 3
+    /// Root-level comment key (ignored by OpenCore) written by `configure`, so a configured
+    /// install is recognised even when it has no Garnet kext or tool entry.
+    static let configuredMarkerKey = "#Garnet"
     public static let recoverToolFilename = "GarnetRecover.efi"
     public static let recoverToolDisplayName = "Garnet: Safe Boot & Recovery"
     public static let fullSIPCSRValue: UInt32 = 0x0000
@@ -2395,6 +2401,7 @@ public enum OpenCoreValidator {
             smcGarnetPresentOnESP: hasSMCInEFI,
             smcDepsMeetMinimum: smcDepsMeetMinimum
         )
+        root[configuredMarkerKey] = "Configured by Garnet"
         applyQuirks(to: &root, mode: mode)
         applySecurityAndNVRAM(
             to: &root,
@@ -2421,7 +2428,12 @@ public enum OpenCoreValidator {
         // backups or mutating EFI/OC/{Kexts,Tools,config.plist}.
         let baselineURL = ocDir.appendingPathComponent(baselineBackupFilename)
         try rejectSymlink(at: baselineURL)
-        let willWriteBaseline = !fm.fileExists(atPath: baselineURL.path) && !wasAlreadyGarnetConfigured
+        // A config without Garnet entries is the user's own current config, so it replaces
+        // any older baseline; a configured install keeps the baseline it already has.
+        let oldBaselineData: Data? = fm.fileExists(atPath: baselineURL.path) ? try Data(contentsOf: baselineURL) : nil
+        let newBaselineData: Data? = wasAlreadyGarnetConfigured ? nil : (sanitizeBaselinePlistData(rawData) ?? rawData)
+        let willWriteBaseline = newBaselineData != nil && newBaselineData != oldBaselineData
+        let willArchiveBaseline = willWriteBaseline && oldBaselineData != nil
         var espArtifactPairs: [(source: URL?, destination: URL?)] = []
         if mode == .full, let payloadURL {
             espArtifactPairs.append((
@@ -2454,6 +2466,7 @@ public enum OpenCoreValidator {
         }
         let configGrowthBytes = max(Int64(0), Int64(newData.count) - Int64(rawData.count))
         let configBackupBytes = Int64(rawData.count) + (willWriteBaseline ? Int64(rawData.count) : Int64(0))
+            + (willArchiveBaseline ? Int64(oldBaselineData?.count ?? 0) : Int64(0))
         _ = try checkESPFreeSpace(
             volumeURL: ocDir,
             artifactPairs: espArtifactPairs,
@@ -2463,15 +2476,19 @@ public enum OpenCoreValidator {
 
         let backupURL = try writeTimestampedBackup(rawData: rawData, nextTo: configURL, label: "garnet-backup")
         var baselineRecordedPath: String?
-        if fm.fileExists(atPath: baselineURL.path) {
-            if let existingBaseline = try? Data(contentsOf: baselineURL),
-               let sanitizedBaseline = sanitizeBaselinePlistData(existingBaseline) {
+        if willWriteBaseline, let newBaselineData {
+            // Copy the old baseline aside first, then replace it in place, so a baseline
+            // exists at every step.
+            if let oldBaselineData {
+                let archived = try writeTimestampedCopy(oldBaselineData, to: ocDir, baseName: baselineBackupFilename)
+                pruneArchivedBaselines(in: ocDir, keeping: archived)
+            }
+            try newBaselineData.write(to: baselineURL, options: .atomic)
+            baselineRecordedPath = baselineURL.path
+        } else if let oldBaselineData {
+            if let sanitizedBaseline = sanitizeBaselinePlistData(oldBaselineData) {
                 try sanitizedBaseline.write(to: baselineURL, options: .atomic)
             }
-            baselineRecordedPath = baselineURL.path
-        } else if !wasAlreadyGarnetConfigured {
-            let baselineOut = sanitizeBaselinePlistData(rawData) ?? rawData
-            try baselineOut.write(to: baselineURL, options: .atomic)
             baselineRecordedPath = baselineURL.path
         }
 
@@ -2801,12 +2818,25 @@ public enum OpenCoreValidator {
             }
         }
 
+        // The baseline has done its job: move it aside so the next configure records the
+        // config the user has by then. On failure it stays and configure archives it instead.
+        var archivedBaselinePath: String?
+        let usedBaseline = ocDir.appendingPathComponent(baselineBackupFilename)
+        if restoredFrom == usedBaseline.path {
+            let archived = unusedURL(in: ocDir, baseName: "\(baselineBackupFilename).\(backupTimestamp())")
+            if (try? fm.moveItem(at: usedBaseline, to: archived)) != nil {
+                archivedBaselinePath = archived.path
+                pruneArchivedBaselines(in: ocDir, keeping: archived)
+            }
+        }
+
         return OpenCoreRestoreResult(
             configPath: configURL.path,
             preRestoreBackupPath: preRestoreBackup.path,
             restoredFromBackupPath: restoredFrom,
             stripOnly: effectiveStripOnly,
-            removedArtifacts: removed
+            removedArtifacts: removed,
+            archivedBaselinePath: archivedBaselinePath
         )
     }
 
@@ -2938,6 +2968,9 @@ public enum OpenCoreValidator {
     }
 
     private static func looksAlreadyGarnetConfigured(_ root: [String: Any]) -> Bool {
+        if root[configuredMarkerKey] != nil {
+            return true
+        }
         let kernelAdd = ((root["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
         if kernelAdd.contains(where: { entry in
             let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
@@ -3031,21 +3064,46 @@ public enum OpenCoreValidator {
         }
     }
 
-    private static func writeTimestampedBackup(rawData: Data, nextTo configURL: URL, label: String) throws -> URL {
+    private static func backupTimestamp() -> String {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyyMMdd-HHmmss"
-        let baseName = "\(configURL.lastPathComponent).\(label)-\(df.string(from: Date()))"
-        let dir = configURL.deletingLastPathComponent()
+        return df.string(from: Date())
+    }
 
-        var backupURL = dir.appendingPathComponent(baseName)
+    private static func unusedURL(in dir: URL, baseName: String) -> URL {
+        var url = dir.appendingPathComponent(baseName)
         var suffix = 1
-        while FileManager.default.fileExists(atPath: backupURL.path) {
-            backupURL = dir.appendingPathComponent("\(baseName)-\(suffix)")
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = dir.appendingPathComponent("\(baseName)-\(suffix)")
             suffix += 1
         }
-        try rawData.write(to: backupURL, options: .atomic)
-        return backupURL
+        return url
+    }
+
+    private static func writeTimestampedCopy(_ data: Data, to dir: URL, baseName: String) throws -> URL {
+        let url = unusedURL(in: dir, baseName: "\(baseName).\(backupTimestamp())")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    private static func writeTimestampedBackup(rawData: Data, nextTo configURL: URL, label: String) throws -> URL {
+        try writeTimestampedCopy(
+            rawData,
+            to: configURL.deletingLastPathComponent(),
+            baseName: "\(configURL.lastPathComponent).\(label)"
+        )
+    }
+
+    /// Keeps `maxArchivedBaselines` archived baselines: `newest` and the latest others.
+    private static func pruneArchivedBaselines(in dir: URL, keeping newest: URL) {
+        let prefix = "\(baselineBackupFilename)."
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        let older = names.filter { $0.hasPrefix(prefix) && $0 != newest.lastPathComponent }
+            .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+        for name in older.dropFirst(maxArchivedBaselines - 1) {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
     }
 
     private static func applyRecoveryToolEntry(to root: inout [String: Any]) {
@@ -3385,6 +3443,7 @@ public enum OpenCoreValidator {
     }
 
     private static func stripGarnetEntries(from root: inout [String: Any]) {
+        root.removeValue(forKey: configuredMarkerKey)
         if var kernel = root["Kernel"] as? [String: Any],
            var kernelAdd = kernel["Add"] as? [[String: Any]] {
             kernelAdd.removeAll { entry in

@@ -8467,6 +8467,77 @@ struct GarnetCoreTestsRunner {
         check("SystemDiskInstaller refuses symlinked destination GarnetZinkGLDriver.bundle", threwDstSymlink)
     }
 
+    static func runBaselineRotationTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        func readRoot(_ url: URL) throws -> [String: Any] {
+            try PropertyListSerialization.propertyList(from: Data(contentsOf: url), options: [], format: nil) as? [String: Any] ?? [:]
+        }
+        func serial(_ url: URL) throws -> String? {
+            ((try readRoot(url))["PlatformInfo"] as? [String: String])?["SystemSerialNumber"]
+        }
+        func setSerial(_ value: String, _ url: URL) throws {
+            var root = try readRoot(url)
+            root["PlatformInfo"] = ["SystemSerialNumber": value]
+            try writePlist(root, to: url)
+        }
+        func archives(_ dir: URL) -> [String] {
+            ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
+                .filter { $0.hasPrefix(OpenCoreValidator.baselineBackupFilename + ".") }.sorted()
+        }
+        func makeEFI(_ name: String) throws -> (oc: URL, cfg: URL, base: URL) {
+            let oc = tempRoot.appendingPathComponent(name + "/EFI/OC")
+            try fm.createDirectory(at: oc, withIntermediateDirectories: true)
+            let cfg = oc.appendingPathComponent("config.plist")
+            try writePlist(makeOCPlist(exts: [("Lilu.kext", true)], resizeApple: 0, resizeUefi: -1), to: cfg)
+            try setSerial("ORIGINAL", cfg)
+            return (oc, cfg, oc.appendingPathComponent(OpenCoreValidator.baselineBackupFilename))
+        }
+
+        // configure -> restore -> user edit -> configure -> restore keeps the edit.
+        let a = try makeEFI("efi-baseline-refresh")
+        _ = try OpenCoreValidator.configure(targetURL: a.cfg, mode: .modeSmall, payloadURL: nil)
+        _ = try OpenCoreValidator.restore(targetURL: a.cfg)
+        check("OC restore archives the baseline it used",
+              !fm.fileExists(atPath: a.base.path) && archives(a.oc).count == 1)
+        try setSerial("EDITED", a.cfg)
+        let edited = try Data(contentsOf: a.cfg)
+        _ = try OpenCoreValidator.configure(targetURL: a.cfg, mode: .modeSmall, payloadURL: nil)
+        _ = try OpenCoreValidator.restore(targetURL: a.cfg)
+        check("OC second configure/restore cycle returns to the user-edited config",
+              (try? Data(contentsOf: a.cfg)) == edited)
+
+        // Restored by other means (baseline left behind), then edited: baseline is rotated.
+        let b = try makeEFI("efi-baseline-stale")
+        let original = try Data(contentsOf: b.cfg)
+        _ = try OpenCoreValidator.configure(targetURL: b.cfg, mode: .modeSmall, payloadURL: nil)
+        try original.write(to: b.cfg)
+        try setSerial("EDITED", b.cfg)
+        let editedB = try Data(contentsOf: b.cfg)
+        _ = try OpenCoreValidator.configure(targetURL: b.cfg, mode: .modeSmall, payloadURL: nil)
+        check("OC configure refreshes a stale baseline and archives the old one",
+              (try? Data(contentsOf: b.base)) == editedB && archives(b.oc).count == 1
+              && (try? Data(contentsOf: b.oc.appendingPathComponent(archives(b.oc)[0]))) == original)
+
+        // Reconfiguring a configured install keeps the baseline, even when no
+        // Garnet kext or recovery tool entry was written (Small-BAR, no payload).
+        try setSerial("CONFIGURED-EDIT", b.cfg)
+        _ = try OpenCoreValidator.configure(targetURL: b.cfg, mode: .modeSmall, payloadURL: nil)
+        check("OC reconfigure of a configured install leaves the baseline unchanged",
+              (try? Data(contentsOf: b.base)) == editedB && archives(b.oc).count == 1)
+
+        // At most 3 archives.
+        for i in 0..<5 {
+            try original.write(to: b.cfg)
+            try setSerial("CYCLE-\(i)", b.cfg)
+            _ = try OpenCoreValidator.configure(targetURL: b.cfg, mode: .modeSmall, payloadURL: nil)
+        }
+        check("OC keeps at most 3 archived baselines",
+              archives(b.oc).count == 3 && (try? serial(b.base)) == "CYCLE-4")
+        check("OC strip-only removes the configured marker",
+              (try? { _ = try OpenCoreValidator.restore(targetURL: b.cfg, stripOnly: true)
+                    return try readRoot(b.cfg)["#Garnet"] == nil }()) == true)
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -8480,6 +8551,7 @@ struct GarnetCoreTestsRunner {
             try runMachOAndPreflightTests(tempRoot: tempRoot)
             try runOpenCoreValidatorTests(tempRoot: tempRoot)
             try runOpenCoreConfigureTests(tempRoot: tempRoot)
+            try runBaselineRotationTests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runSIP0003AndRebuildAuxTests(tempRoot: tempRoot)
             try runBootKCFullSIPTests(tempRoot: tempRoot)

@@ -369,6 +369,9 @@ struct GarnetCLI {
             if let from = res.restoredFromBackupPath {
                 print("  Restored from: \(from)")
             }
+            if let archived = res.archivedBaselinePath {
+                print("  Baseline archived as: \(archived)")
+            }
             print("  Removed Garnet EFI artifacts: \(res.removedArtifacts.count)")
             for item in res.removedArtifacts {
                 print("    - \(item)")
