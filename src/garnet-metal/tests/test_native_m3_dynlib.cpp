@@ -35,15 +35,16 @@ static std::vector<uint8_t> make_fake_bitcode(uint8_t tag) {
 }
 
 static void test_gate_and_install_name() {
-    CHECK(!native_dynlib_enabled(nullptr), "default NULL env disables dynlib");
-    CHECK(!native_dynlib_enabled(""), "empty env disables dynlib");
+    CHECK(native_dynlib_enabled(nullptr), "default NULL env enables dynlib");
+    CHECK(native_dynlib_enabled(""), "empty env enables dynlib");
     CHECK(!native_dynlib_enabled("0"), "env=0 disables dynlib");
-    CHECK(!native_dynlib_enabled("true"), "only exact env=1 enables dynlib");
     CHECK(native_dynlib_enabled("1"), "GARNET_NATIVE_DYNLIB=1 enables dynlib");
 
-    CHECK(!native_dynlib_ready(false, nullptr), "non-WS default keeps ready=false");
+    CHECK(native_dynlib_ready(false, nullptr), "non-WS default reports ready=true");
+    CHECK(!native_dynlib_ready(false, "0"), "non-WS env=0 reports ready=false");
     CHECK(native_dynlib_ready(false, "1"), "non-WS env=1 reports ready=true");
     CHECK(!native_dynlib_ready(true, "1"), "WindowServer forces ready=false even with env=1");
+    CHECK(!native_dynlib_ready(true, nullptr), "WindowServer forces ready=false on default env");
 
     std::string err;
     CHECK(validate_install_name("@executable_path/libfx.grdl", err), "valid installName");

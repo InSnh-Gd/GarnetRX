@@ -15,10 +15,7 @@ bool native_managed_dualcopy_ready(bool is_windowserver, const char *env_overrid
     if (is_windowserver) {
         return false;
     }
-    if (!env_override) {
-        return false;
-    }
-    return (env_override[0] == '1' && env_override[1] == '\0');
+    return !(env_override != nullptr && env_override[0] == '0' && env_override[1] == '\0');
 }
 
 void NativeManagedBufferState::init(uint64_t length_bytes,

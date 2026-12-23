@@ -49,19 +49,20 @@ static gm_native_gpu_profile_t make_gfx12_profile() {
 }
 
 static void test_gate_and_descriptor_validation() {
-    /* Default-OFF opt-in until RX 9060 XT verification passes; WindowServer always false. */
-    CHECK(!native_mesh_object_enabled(nullptr), "object+mesh must default OFF");
-    CHECK(!native_mesh_object_enabled(""), "empty env keeps object+mesh OFF");
-    CHECK(!native_mesh_object_enabled("0"), "env=0 keeps object+mesh OFF");
-    CHECK(!native_mesh_object_enabled("true"), "only exact '1' enables object+mesh");
+    /* Default-ON with =0 kill-switch; WindowServer always false. */
+    CHECK(native_mesh_object_enabled(nullptr), "object+mesh defaults ON");
+    CHECK(native_mesh_object_enabled(""), "empty env keeps object+mesh ON");
+    CHECK(!native_mesh_object_enabled("0"), "env=0 disables object+mesh");
     CHECK(native_mesh_object_enabled("1"), "GARNET_NATIVE_MESH_OBJECT=1 enables object+mesh");
 
     CHECK(!native_mesh_object_ready(true, "1", "1"),
           "WindowServer must always force object+mesh ready=false");
     CHECK(!native_mesh_object_ready(false, "0", "1"),
           "GARNET_NATIVE_MESH=0 kill-switch must override object+mesh");
-    CHECK(!native_mesh_object_ready(false, nullptr, nullptr),
-          "default env keeps object+mesh ready=false");
+    CHECK(native_mesh_object_ready(false, nullptr, nullptr),
+          "default env enables object+mesh on non-WS");
+    CHECK(!native_mesh_object_ready(false, nullptr, "0"),
+          "GARNET_NATIVE_MESH_OBJECT=0 disables object+mesh");
     CHECK(native_mesh_object_ready(false, "1", "1"),
           "non-WS with GARNET_NATIVE_MESH_OBJECT=1 enables object+mesh");
 

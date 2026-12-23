@@ -1043,15 +1043,13 @@ static void test_staging_hazard_and_lru() {
 /* ---- 5. Async Render Gate, 3-Way Tickets, Cross-Engine DAG & Arena Lease Lifecycle ---- */
 
 static void test_async_render_pipeline_and_cross_engine_order() {
-    /* 5a. native_async_render_ready gate matrix (default OFF; WindowServer always OFF). */
-    CHECK(!native_async_render_ready(false, ""), "AsyncRenderGate: empty string stays OFF");
-    CHECK(!native_async_render_ready(false, "0"), "AsyncRenderGate: =0 stays OFF");
-    CHECK(!native_async_render_ready(false, "true"), "AsyncRenderGate: invalid value stays OFF");
-    CHECK(!native_async_render_ready(false, "10"), "AsyncRenderGate: non-exact 10 stays OFF");
+    /* 5a. native_async_render_ready gate matrix (default ON with =0 kill-switch; WindowServer always OFF). */
+    CHECK(native_async_render_ready(false, ""), "AsyncRenderGate: empty string defaults ON on non-WindowServer");
+    CHECK(!native_async_render_ready(false, "0"), "AsyncRenderGate: =0 disables on non-WindowServer");
     CHECK(native_async_render_ready(false, "1"), "AsyncRenderGate: =1 enables on non-WindowServer");
     CHECK(!native_async_render_ready(true, "1"), "AsyncRenderGate: WindowServer forces OFF even with =1");
     CHECK(!native_async_render_ready(true, "0"), "AsyncRenderGate: WindowServer forces OFF with =0");
-    /* Verify process default (no override, env unset or !=1) stays closed on WindowServer. */
+    /* Verify process default (no override) stays closed on WindowServer. */
     CHECK(!native_async_render_ready(true, nullptr), "AsyncRenderGate: WindowServer nullptr env forces OFF");
 
     /* 5b. 3-way PendingGpuTicket defaults & fields (including GFX gang comp_seqno). */
@@ -1763,11 +1761,12 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
           "DrawablePresent: linear mirror retains CPU sync");
 
     /* 10. Managed dual-copy gate, thresholds, 85%/70% hysteresis, dirty bbox, and ALL 6 BDA-pin sites. */
-    CHECK(!native_managed_dualcopy_ready(false, nullptr) &&
+    CHECK(native_managed_dualcopy_ready(false, nullptr) &&
               !native_managed_dualcopy_ready(false, "0") &&
               !native_managed_dualcopy_ready(true, "1") &&
+              !native_managed_dualcopy_ready(true, nullptr) &&
               native_managed_dualcopy_ready(false, "1"),
-          "ManagedDualCopy: default OFF, WS always OFF, non-WS =1 ON");
+          "ManagedDualCopy: default ON non-WS, =0 OFF, WS always OFF");
 
     NativeManagedBufferState small_st{};
     small_st.init(32768ull, 0x100000ull, true, true);
@@ -1994,11 +1993,12 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
     }
 
     /* 14. CommitAndHold gate & coalesce planner. */
-    CHECK(!native_commit_hold_ready(false, nullptr) &&
+    CHECK(native_commit_hold_ready(false, nullptr) &&
               !native_commit_hold_ready(false, "0") &&
               !native_commit_hold_ready(true, "1") &&
+              !native_commit_hold_ready(true, nullptr) &&
               native_commit_hold_ready(false, "1"),
-          "CommitAndHold: default OFF, WS always OFF, non-WS =1 ON");
+          "CommitAndHold: default ON non-WS, =0 OFF, WS always OFF");
     {
         CommitAndHoldInput in{};
         in.env_hold_allowed = true;
@@ -2132,6 +2132,39 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
                   acts[2].has_head && acts[2].has_tail &&
                   acts[3].kind == GM_NATIVE_SDMA7_FILL_ACTION_FLUSH_ALIGNED && acts[3].aligned_op_count == 1u,
               "SdmaFillBatch: unaligned head/tail flushes prior aligned ops in exact program order");
+    }
+
+    /* 17. Dispatch-time workgroup_size specialization policy, cap, fallback, and kill-switch. */
+    {
+        using namespace gm::native::mtl;
+        CHECK(native_wg_specialize_enabled(nullptr) &&
+                  native_wg_specialize_enabled("") &&
+                  native_wg_specialize_enabled("1") &&
+                  !native_wg_specialize_enabled("0"),
+              "WgSpecialize: default-ON with GARNET_NATIVE_WG_SPECIALIZE=0 kill-switch");
+
+        CHECK(plan_wg_specialize_action(true, false, false, false, 1u) ==
+                  WgSpecializeAction::UseExactVariant,
+              "WgSpecialize: specializes (16,16,1) when enabled and below cap");
+        CHECK(plan_wg_specialize_action(true, false, false, false, kMaxWgSpecializedVariants) ==
+                  WgSpecializeAction::UseDynamicFallback,
+              "WgSpecialize: falls back to dynamic-WG once variant cap (8) is reached");
+        CHECK(plan_wg_specialize_action(false, false, false, false, 1u) ==
+                  WgSpecializeAction::UseDynamicFallback,
+              "WgSpecialize: GARNET_NATIVE_WG_SPECIALIZE=0 routes non-default shapes to dynamic-WG");
+        CHECK(plan_wg_specialize_action(false, true, false, false, kMaxWgSpecializedVariants) ==
+                  WgSpecializeAction::UseExactVariant &&
+                  plan_wg_specialize_action(false, false, true, false, kMaxWgSpecializedVariants) ==
+                      WgSpecializeAction::UseExactVariant &&
+                  plan_wg_specialize_action(false, false, false, true, kMaxWgSpecializedVariants) ==
+                      WgSpecializeAction::UseExactVariant,
+              "WgSpecialize: fixed reqd_workgroup_size, partial-TG, and defaultLocal always use exact variant");
+
+        const PipelineVariantKey k16{16u, 16u, 1u, false};
+        const PipelineVariantKey k64{64u, 1u, 1u, false};
+        PipelineVariantKeyHash hasher{};
+        CHECK(!(k16 == k64) && hasher(k16) != hasher(k64),
+              "WgSpecialize: PipelineVariantKey distinguishes (16,16,1) from (64,1,1)");
     }
 }
 

@@ -30,15 +30,15 @@ static int g_fail = 0;
 using namespace gm::native::vft;
 
 static void test_vft_policy() {
-    CHECK(!native_vft_enabled(nullptr), "default NULL env keeps unverified VFT disabled");
-    CHECK(!native_vft_enabled(""), "empty env keeps unverified VFT disabled");
+    CHECK(native_vft_enabled(nullptr), "default NULL env enables VFT");
+    CHECK(native_vft_enabled(""), "empty env enables VFT");
     CHECK(!native_vft_enabled("0"), "GARNET_NATIVE_VFT=0 disables VFT");
-    CHECK(native_vft_enabled("1"), "GARNET_NATIVE_VFT=1 enables VFT for hardware testing");
-    CHECK(!native_vft_enabled("true"), "only exact GARNET_NATIVE_VFT=1 enables VFT");
+    CHECK(native_vft_enabled("1"), "GARNET_NATIVE_VFT=1 enables VFT");
 
-    CHECK(!native_vft_ready(false, nullptr), "non-WS default env keeps VFT ready=false until live pass");
+    CHECK(native_vft_ready(false, nullptr), "non-WS default env reports VFT ready");
     CHECK(native_vft_ready(false, "1"), "non-WS GARNET_NATIVE_VFT=1 reports VFT ready");
     CHECK(!native_vft_ready(true, "1"), "WindowServer must force VFT ready=false even with env=1");
+    CHECK(!native_vft_ready(true, nullptr), "WindowServer must force VFT ready=false on default env");
     CHECK(!native_vft_ready(false, "0"), "GARNET_NATIVE_VFT=0 must force ready=false");
     ++g_pass;
 }

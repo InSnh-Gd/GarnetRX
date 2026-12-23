@@ -34,15 +34,17 @@ void check(bool cond, const char *msg) {
 }
 
 void test_decision4_gate() {
-    check(!native_tess_enabled(nullptr) || std::getenv("GARNET_NATIVE_TESS") != nullptr,
-          "default env unset disables tessellation");
-    check(!native_tess_enabled(""), "empty env disables tessellation");
+    check(native_tess_enabled(nullptr) || std::getenv("GARNET_NATIVE_TESS") != nullptr,
+          "default env unset enables tessellation");
+    check(native_tess_enabled(""), "empty env enables tessellation");
     check(!native_tess_enabled("0"), "env=0 disables tessellation");
-    check(!native_tess_enabled("true"), "env=true disables tessellation");
-    check(!native_tess_enabled("1 "), "env='1 ' disables tessellation");
     check(native_tess_enabled("1"), "exact env=1 enables tessellation");
+    check(native_tess_ready(false, nullptr) || std::getenv("GARNET_NATIVE_TESS") != nullptr,
+          "non-WS default ready");
     check(native_tess_ready(false, "1"), "non-WS with env=1 ready");
+    check(!native_tess_ready(false, "0"), "non-WS with env=0 disabled");
     check(!native_tess_ready(true, "1"), "WindowServer with env=1 always disabled");
+    check(!native_tess_ready(true, nullptr), "WindowServer default always disabled");
 }
 
 void test_descriptor_and_scale() {

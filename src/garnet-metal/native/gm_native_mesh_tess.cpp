@@ -1144,7 +1144,7 @@ MeshTessStatus emit_dispatch_mesh_indirect_multi_pm4(gm_native_gfx_ib_chain_t *c
 
 bool native_tess_enabled(const char *env_override) {
     const char *env = env_override ? env_override : std::getenv("GARNET_NATIVE_TESS");
-    return env && env[0] == '1' && env[1] == '\0';
+    return !(env && env[0] == '0' && env[1] == '\0');
 }
 
 bool native_tess_ready(bool is_windowserver, const char *env_override) {

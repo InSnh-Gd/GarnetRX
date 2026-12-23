@@ -66,8 +66,18 @@ struct radeon_info {
     bool gfx12_supports_dcc_write_compress_disable;
 };
 
+enum nir_lower_doubles_options {
+    nir_lower_drcp  = (1 << 0),
+    nir_lower_dsqrt = (1 << 1),
+    nir_lower_drsq  = (1 << 2),
+    nir_lower_ddiv  = (1 << 3),
+};
+
 struct nir_shader_compiler_options {
     int dummy;
+    unsigned max_unroll_iterations;
+    unsigned max_unroll_iterations_aggressive;
+    enum nir_lower_doubles_options lower_doubles_options;
 };
 
 struct nir_shader {

@@ -60,10 +60,10 @@ inline constexpr uint32_t kMeshTaskRingEntryUserSgpr = 7u;  /* ud[7] */
 /* Metal object-stage threadgroup memory limit (32 KiB). */
 inline constexpr uint32_t kMeshMaxObjectTgMemBytes   = 32768u;
 
-/* ---- Capability / Kill-Switch Policy (Default OFF until RX 9060 XT verified) ---- */
+/* ---- Capability / Kill-Switch Policy (Default ON with =0 kill-switch; WS false) ---- */
 
 inline bool native_mesh_object_enabled(const char *env_val) {
-    return env_val != nullptr && env_val[0] == '1' && env_val[1] == '\0';
+    return !(env_val != nullptr && env_val[0] == '0' && env_val[1] == '\0');
 }
 
 inline bool native_mesh_object_ready(bool is_window_server,

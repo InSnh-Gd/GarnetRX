@@ -480,13 +480,14 @@ static int test_issue21_ws_gate_and_gl_bridge() {
 
     /* 2d-b. MEM-002 host_import gates/validation & IOS-001 read_only/pageon_done GL2 inv. */
     {
-        CHECK(!native_host_import_enabled(nullptr));
-        CHECK(!native_host_import_enabled(""));
+        CHECK(native_host_import_enabled(nullptr));
+        CHECK(native_host_import_enabled(""));
         CHECK(!native_host_import_enabled("0"));
-        CHECK(!native_host_import_enabled("true"));
         CHECK(native_host_import_enabled("1"));
         CHECK(!native_host_import_ready(true, "1"));
-        CHECK(!native_host_import_ready(false, nullptr));
+        CHECK(!native_host_import_ready(true, nullptr));
+        CHECK(native_host_import_ready(false, nullptr));
+        CHECK(!native_host_import_ready(false, "0"));
         CHECK(native_host_import_ready(false, "1"));
 
         std::string herr;

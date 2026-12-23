@@ -32,15 +32,17 @@ void check(bool cond, const char *msg) {
 }
 
 void test_decision4_gate() {
-    check(!native_tile_enabled(nullptr) || std::getenv("GARNET_NATIVE_TILE") != nullptr,
-          "default env unset disables tile");
-    check(!native_tile_enabled(""), "empty env disables tile");
+    check(native_tile_enabled(nullptr) || std::getenv("GARNET_NATIVE_TILE") != nullptr,
+          "default env unset enables tile");
+    check(native_tile_enabled(""), "empty env enables tile");
     check(!native_tile_enabled("0"), "env=0 disables tile");
-    check(!native_tile_enabled("true"), "env=true disables tile");
-    check(!native_tile_enabled("1 "), "env='1 ' disables tile");
     check(native_tile_enabled("1"), "exact env=1 enables tile");
+    check(native_tile_ready(false, nullptr) || std::getenv("GARNET_NATIVE_TILE") != nullptr,
+          "non-WS default ready");
     check(native_tile_ready(false, "1"), "non-WS with env=1 ready");
+    check(!native_tile_ready(false, "0"), "non-WS with env=0 disabled");
     check(!native_tile_ready(true, "1"), "WindowServer with env=1 always disabled");
+    check(!native_tile_ready(true, nullptr), "WindowServer default always disabled");
 }
 
 void test_imageblock_and_dispatch_validation() {

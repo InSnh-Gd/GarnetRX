@@ -570,7 +570,7 @@ Sha256Digest compute_isa_cache_key(const IsaCacheKeyInput &in) {
 
 bool native_disk_cache_enabled(const char *env_override) {
     const char *env = env_override ? env_override : std::getenv("GARNET_NATIVE_DISK_CACHE");
-    return env && env[0] == '1' && env[1] == '\0';
+    return !(env && env[0] == '0' && env[1] == '\0');
 }
 
 bool native_disk_cache_ready(bool is_windowserver, const char *env_override) {

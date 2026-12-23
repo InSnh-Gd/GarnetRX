@@ -47,9 +47,9 @@ inline constexpr uint64_t kDccMinAlignBytes       = 256ull * 1024ull;
 inline constexpr uint64_t kDccMaxBoBytes          = 128ull * 1024ull * 1024ull;
 inline constexpr uint64_t kMaxPrivateBoAlignBytes = 2ull * 1024ull * 1024ull;
 
-/* Default-OFF opt-in gate for zero-copy host_import (WindowServer always false). */
+/* Default-ON gate for zero-copy host_import with =0 kill-switch (WindowServer always false). */
 inline bool native_host_import_enabled(const char *env_val) {
-    return env_val != nullptr && env_val[0] == '1' && env_val[1] == '\0';
+    return !(env_val != nullptr && env_val[0] == '0' && env_val[1] == '\0');
 }
 
 inline bool native_host_import_ready(bool is_window_server, const char *env_val) {

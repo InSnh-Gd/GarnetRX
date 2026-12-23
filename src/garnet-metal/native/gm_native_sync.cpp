@@ -1038,7 +1038,7 @@ bool native_async_render_ready(bool is_windowserver, const char *env_override) {
         return false;
     }
     const char *val = env_override ? env_override : std::getenv("GARNET_NATIVE_ASYNC_RENDER");
-    return val != nullptr && val[0] == '1' && val[1] == '\0';
+    return !(val != nullptr && val[0] == '0' && val[1] == '\0');
 }
 
 bool native_cb_can_fastpath_empty(bool has_batches,

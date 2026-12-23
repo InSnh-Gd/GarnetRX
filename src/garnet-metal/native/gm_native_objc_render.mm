@@ -873,6 +873,13 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 
     struct nir_shader_compiler_options nirOpts = {};
     ac_nir_set_options(&radInfo->compiler_info, false, &nirOpts);
+    if (nirOpts.max_unroll_iterations < 32)
+        nirOpts.max_unroll_iterations = 32;
+    if (nirOpts.max_unroll_iterations_aggressive < 128)
+        nirOpts.max_unroll_iterations_aggressive = 128;
+    nirOpts.lower_doubles_options = static_cast<nir_lower_doubles_options>(
+        nirOpts.lower_doubles_options | nir_lower_drcp | nir_lower_dsqrt |
+        nir_lower_drsq | nir_lower_ddiv);
 
     auto collectStageLinked = [&](GarnetNativeFunction *entryFn, id linkedObj,
                                   NSArray *preloadedLibs,

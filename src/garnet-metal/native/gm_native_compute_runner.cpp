@@ -345,10 +345,10 @@ bool NativeComputeRunner::init(std::string &out_error) {
         return false;
     }
 
-    std::memset(&impl_->nir_opts, 0, sizeof(impl_->nir_opts));
+    impl_->nir_opts = {};
     ac_nir_set_options(&impl_->rad_info.compiler_info, false, &impl_->nir_opts);
-    impl_->nir_opts.max_unroll_iterations = 32;
-    impl_->nir_opts.max_unroll_iterations_aggressive = 128;
+    impl_->nir_opts.max_unroll_iterations = 32; impl_->nir_opts.max_unroll_iterations_aggressive = 128;
+    impl_->nir_opts.lower_doubles_options = static_cast<nir_lower_doubles_options>(impl_->nir_opts.lower_doubles_options | nir_lower_drcp | nir_lower_dsqrt | nir_lower_drsq | nir_lower_ddiv);
 
     gpu_profile_ = gpu_profile_from_radeon_info(impl_->rad_info);
     marketing_name_ = impl_->rad_info.marketing_name;

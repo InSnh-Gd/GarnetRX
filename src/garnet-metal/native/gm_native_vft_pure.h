@@ -92,12 +92,12 @@ inline bool plan_gvft_layout(uint64_t function_count,
     return true;
 }
 
-/* Default-OFF until live RX 9060 XT verification passes: enable with GARNET_NATIVE_VFT=1. */
+/* Default-ON with =0 kill-switch (WindowServer always false). */
 inline bool native_vft_enabled(const char *env_val) {
-    return env_val && env_val[0] == '1' && env_val[1] == '\0';
+    return !(env_val && env_val[0] == '0' && env_val[1] == '\0');
 }
 
-/* Forced false in WindowServer; requires explicit GARNET_NATIVE_VFT=1 until live-verified. */
+/* Forced false in WindowServer; default-ON with GARNET_NATIVE_VFT=0 kill-switch. */
 inline bool native_vft_ready(bool is_window_server, const char *env_val) {
     if (is_window_server) {
         return false;

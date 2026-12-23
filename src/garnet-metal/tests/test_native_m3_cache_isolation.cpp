@@ -132,16 +132,16 @@ int fake_fsync_hook(int) {
 }
 
 void test_decision4_gate() {
-    check(!native_disk_cache_enabled(nullptr) || std::getenv("GARNET_NATIVE_DISK_CACHE") != nullptr,
-          "default env nullptr must be disabled when env unset");
-    check(!native_disk_cache_enabled(""), "empty env must disable disk cache");
+    check(native_disk_cache_enabled(nullptr) || std::getenv("GARNET_NATIVE_DISK_CACHE") != nullptr,
+          "default env nullptr must enable disk cache when env unset");
+    check(native_disk_cache_enabled(""), "empty env keeps disk cache enabled");
     check(!native_disk_cache_enabled("0"), "env=0 must disable disk cache");
-    check(!native_disk_cache_enabled("true"), "env=true must disable disk cache");
-    check(!native_disk_cache_enabled("2"), "env=2 must disable disk cache");
-    check(!native_disk_cache_enabled("1 "), "env='1 ' must disable disk cache");
     check(native_disk_cache_enabled("1"), "exact env=1 must enable disk cache");
+    check(native_disk_cache_ready(false, nullptr) || std::getenv("GARNET_NATIVE_DISK_CACHE") != nullptr,
+          "non-WS default env must be ready");
     check(native_disk_cache_ready(false, "1"), "non-WS with env=1 must be ready");
     check(!native_disk_cache_ready(true, "1"), "WindowServer with env=1 must stay disabled");
+    check(!native_disk_cache_ready(true, nullptr), "WindowServer default env must stay disabled");
     check(!native_disk_cache_ready(true, "0"), "WindowServer with env=0 must stay disabled");
     check(!native_disk_cache_ready(false, "0"), "non-WS with env=0 must be disabled");
 }
@@ -532,7 +532,7 @@ void test_nmairpk1_readonly_lookup_and_sandbox_fallback() {
 
     /* 1. Missing pack + WindowServer + default env unset => silent miss with zero writes. */
     check(!native_disk_cache_ready(true, "1"), "WindowServer write disk cache must stay OFF");
-    check(!native_disk_cache_ready(false, nullptr), "unset env write disk cache must stay OFF");
+    check(!native_disk_cache_ready(false, "0"), "env=0 write disk cache must stay OFF");
     Nmairpk1Reader missing_reader;
     Nmairpk1ReadPolicy pol{};
     pol.require_root_owned = false;

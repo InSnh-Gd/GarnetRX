@@ -1746,6 +1746,9 @@ static gm::native::NativePretranslatePool *ensure_native_pretranslate_pool(
     NSUInteger _threadExecutionWidth;
     NSUInteger _staticTGMemLen;
     BOOL _supportIcb;
+    BOOL _hasFixedReqdWG;
+    BOOL _hasDynamicWgKernel;
+    gm::native::NativeCompiledKernel _dynamicWgKernel;
     uint32_t _defaultLocal[3];
     uint32_t _icbPsoId;
     uint64_t _icbMirrorVA;
@@ -1924,6 +1927,7 @@ supportIndirectCommandBuffers:supportIcb
     uint32_t reqd[3] = {0u, 0u, 0u};
     uint32_t defLocal[3] = {64u, 1u, 1u};
     [function gmCopyReqdWGSize:reqd];
+    _hasFixedReqdWG = (reqd[0] > 0u || reqd[1] > 0u || reqd[2] > 0u) ? YES : NO;
     gm::native::mtl::choose_default_local_size(reqd, defLocal);
     _defaultLocal[0] = defLocal[0];
     _defaultLocal[1] = defLocal[1];
@@ -2118,6 +2122,56 @@ supportIndirectCommandBuffers:supportIcb
     if (it != _variants.end()) {
         outKernel = it->second;
         return YES;
+    }
+
+    const bool isDefaultLocal =
+        (localSize[0] == _defaultLocal[0] &&
+         localSize[1] == _defaultLocal[1] &&
+         localSize[2] == _defaultLocal[2]);
+    const bool wgSpecEnabled =
+        gm::native::mtl::native_wg_specialize_enabled(std::getenv("GARNET_NATIVE_WG_SPECIALIZE"));
+    const auto wgAction = gm::native::mtl::plan_wg_specialize_action(
+        wgSpecEnabled, _hasFixedReqdWG ? true : false, partial ? true : false,
+        isDefaultLocal, _variants.size());
+
+    if (wgAction == gm::native::mtl::WgSpecializeAction::UseDynamicFallback) {
+        if (_hasDynamicWgKernel) {
+            outKernel = _dynamicWgKernel;
+            return YES;
+        }
+        NSData *bc = [_function gmBitcodeData];
+        NSString *entry = [_function gmEntryName];
+        if (bc && bc.length > 0 && entry && entry.length > 0) {
+            const bool isWs = gm::native::mtl::is_current_process_window_server();
+            const bool rtSidecar =
+                gm::native::rt::native_rt_curves_ready(isWs, std::getenv("GARNET_RT_CURVES"), true) ||
+                gm::native::rt::native_rt_motion_ready(isWs, std::getenv("GARNET_RT_MOTION"), true);
+            gm::native::NativeCompiledKernel dynCompiled{};
+            std::string derr;
+            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+            if (_core->runner && _core->runner->is_initialized() &&
+                _core->runner->compile_air_bitcode_fc(
+                    static_cast<const uint8_t *>(bc.bytes),
+                    static_cast<size_t>(bc.length),
+                    std::string(entry.UTF8String),
+                    _defaultLocal,
+                    false,
+                    [_function gmFuncConstants],
+                    dynCompiled,
+                    derr,
+                    /*dynamic_workgroup_size=*/true,
+                    nullptr, nullptr,
+                    _linkedFunctionNames.empty() ? nullptr : &_linkedFunctionNames,
+                    _externalLinkedTargets.empty() ? nullptr : &_externalLinkedTargets,
+                    rtSidecar,
+                    _linkedFunctionGroups.empty() ? nullptr : &_linkedFunctionGroups)) {
+                _dynamicWgKernel = dynCompiled;
+                _hasDynamicWgKernel = YES;
+                outKernel = _dynamicWgKernel;
+                return YES;
+            }
+        }
+        /* If dynamic-WG compile is unavailable, fall through to exact-variant compile. */
     }
 
     NSData *bc = [_function gmBitcodeData];

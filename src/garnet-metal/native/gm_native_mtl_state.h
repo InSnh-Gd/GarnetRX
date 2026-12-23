@@ -146,6 +146,35 @@ struct PipelineVariantKeyHash {
     }
 };
 
+/* Bounded dispatch-time workgroup_size specialization policy (default-ON;
+ * triage kill-switch GARNET_NATIVE_WG_SPECIALIZE=0). */
+inline constexpr size_t kMaxWgSpecializedVariants = 8u;
+
+inline bool native_wg_specialize_enabled(const char *env_val) {
+    return !(env_val != nullptr && env_val[0] == '0' && env_val[1] == '\0');
+}
+
+enum class WgSpecializeAction : uint8_t {
+    UseExactVariant    = 0u, /* Compile/cache specialized (tg_x, tg_y, tg_z) variant */
+    UseDynamicFallback = 1u, /* Use single dynamic_workgroup_size=true fallback kernel */
+};
+
+inline WgSpecializeAction plan_wg_specialize_action(
+    bool env_enabled,
+    bool has_fixed_reqd_wg,
+    bool is_partial,
+    bool is_default_local,
+    size_t cached_variant_count,
+    size_t max_variants = kMaxWgSpecializedVariants) {
+    if (has_fixed_reqd_wg || is_partial || is_default_local) {
+        return WgSpecializeAction::UseExactVariant;
+    }
+    if (!env_enabled || cached_variant_count >= max_variants) {
+        return WgSpecializeAction::UseDynamicFallback;
+    }
+    return WgSpecializeAction::UseExactVariant;
+}
+
 /* Classify a newLibraryWithData: payload without touching the bitcode parser. */
 LibraryContainerKind classify_library_data(const uint8_t *data, size_t size);
 

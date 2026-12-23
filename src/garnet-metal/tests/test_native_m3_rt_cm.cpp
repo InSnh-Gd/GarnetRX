@@ -29,25 +29,29 @@ static int g_fail = 0;
 using namespace gm::native::rt;
 
 static void test_gates_and_sidecar_slot() {
-    /* Strict default-OFF opt-in; WindowServer always false; rt_ready required. */
-    CHECK(!native_rt_curves_enabled(nullptr), "curves default OFF");
-    CHECK(!native_rt_curves_enabled(""), "curves empty env OFF");
+    /* Default-ON with =0 kill-switch; WindowServer always false; rt_ready required. */
+    CHECK(native_rt_curves_enabled(nullptr), "curves default ON");
+    CHECK(native_rt_curves_enabled(""), "curves empty env ON");
     CHECK(!native_rt_curves_enabled("0"), "curves env=0 OFF");
-    CHECK(!native_rt_curves_enabled("true"), "curves requires exact '1'");
     CHECK(native_rt_curves_enabled("1"), "GARNET_RT_CURVES=1 enables curves");
 
     CHECK(!native_rt_curves_ready(true, "1", true), "WS forces curves ready=false");
+    CHECK(!native_rt_curves_ready(true, nullptr, true), "WS default forces curves ready=false");
     CHECK(!native_rt_curves_ready(false, "1", false), "rt_ready=false forces curves ready=false");
+    CHECK(native_rt_curves_ready(false, nullptr, true), "non-WS default + rt_ready enables curves");
+    CHECK(!native_rt_curves_ready(false, "0", true), "non-WS env=0 disables curves");
     CHECK(native_rt_curves_ready(false, "1", true), "non-WS + env=1 + rt_ready enables curves");
 
-    CHECK(!native_rt_motion_enabled(nullptr), "motion default OFF");
-    CHECK(!native_rt_motion_enabled(""), "motion empty env OFF");
+    CHECK(native_rt_motion_enabled(nullptr), "motion default ON");
+    CHECK(native_rt_motion_enabled(""), "motion empty env ON");
     CHECK(!native_rt_motion_enabled("0"), "motion env=0 OFF");
-    CHECK(!native_rt_motion_enabled("yes"), "motion requires exact '1'");
     CHECK(native_rt_motion_enabled("1"), "GARNET_RT_MOTION=1 enables motion");
 
     CHECK(!native_rt_motion_ready(true, "1", true), "WS forces motion ready=false");
+    CHECK(!native_rt_motion_ready(true, nullptr, true), "WS default forces motion ready=false");
     CHECK(!native_rt_motion_ready(false, "1", false), "rt_ready=false forces motion ready=false");
+    CHECK(native_rt_motion_ready(false, nullptr, true), "non-WS default + rt_ready enables motion");
+    CHECK(!native_rt_motion_ready(false, "0", true), "non-WS env=0 disables motion");
     CHECK(native_rt_motion_ready(false, "1", true), "non-WS + env=1 + rt_ready enables motion");
 
     static_assert(kNativeRtSidecarSlot == 30u && kNativeRtSidecarSlot < 31u,
