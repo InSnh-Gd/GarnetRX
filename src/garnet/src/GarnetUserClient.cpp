@@ -496,7 +496,8 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
         if (ctx->vcn.instances[1].dpgEnabled)  flags |= (1ull << 3);
         if (ctx->vcn.suspended)                flags |= (1ull << 4);
         if (amdgpu::vcn5::vt_enabled())        flags |= (1ull << 5);
-        if (amdgpu::vcn5::jpeg_enabled())      flags |= (1ull << 6);
+        // Bit 6 (JPEG) stays clear until a live JPEG 5.0 submit queue and
+        // PowerUpJpeg/PowerDownJpeg SMU power management are wired.
         args->scalarOutput[0] = static_cast<uint64_t>(amdgpu::vcn5::submit_mask(*ctx));
         args->scalarOutput[1] = __atomic_load_n(&ctx->vcn.userEmitted, __ATOMIC_ACQUIRE);
         args->scalarOutput[2] = __atomic_load_n(&ctx->vcn.userRetired, __ATOMIC_ACQUIRE);

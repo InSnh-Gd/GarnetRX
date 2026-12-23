@@ -146,8 +146,28 @@ Diagnosing end-to-end display/compositor/video jitter requires measuring each fr
 
 ---
 
+## 7. Keep MMHUB/GFXHUB Hardware GART Contexts and DMCUB Resident Across S5 Shutdown
+
+- **Status**: Accepted and Implemented (`src/garnet/src/amd/amdgpu_init.cpp`)
+- **Date**: 2026-12-23
+- **Repos**: `Garnet` (`src/garnet/src/amd/amdgpu_init.cpp`, `src/garnet/src/GarnetDriverPmS3.cpp`)
+
+### Context
+During S5 shutdown, macOS keeps the primary OTG/HUBP console scanout live until `pci_s5_quiesce_device()`. Blanking the console in the shutdown path conflicts with shutdown UX and the primary display invariants (`INVARIANTS.md` §2). Disabling MMHUB/GFXHUB hardware GART contexts while HUBP is actively scanning produces continuous GPUVM/TLB faults and can wedge the shutdown sequence.
+
+### Decision
+- Keep MMHUB/GFXHUB hardware GART contexts and DMCUB resident during S5 suspend; do not disable them before `pci_s5_quiesce_device()`.
+- Accept the VFIO bus-reset trade-off: S5 shutdown is not a full device reset and does not leave MMHUB/GFXHUB contexts or DMCUB disabled for handoff. VFIO/guest assignment must rely on an explicit bus/function reset and rebind rather than assuming S5 teardown quiesced these blocks.
+
+### Consequences
+- Preserves live console scanout through S5 entry without GPUVM fault storms.
+- Reset or reassignment workflows must perform their own full hardware reset rather than reusing S5 shutdown state.
+
+---
+
 ## Change Log
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.
 - `2026-12-18`: Verified `PtShadowPool` live boot/churn, `Garnet,PspAsdLoaded = Yes (sid=0)` on Navi 44 PSP `14.0.2`, and added Decision 5 documenting the standalone `garnet-framepath` internal CLI profiler.
 - `2026-12-18`: Implemented Decision 4 dynamic `hw.memsize / 3` GTT scaling and deterministic BootKC `IOBSD` matching notification, and added Decision 6 documenting the per-session read-only shared timeline counter page (`0x80000004`).
+- `2026-12-23`: Added Decision 7 documenting why S5 shutdown keeps MMHUB/GFXHUB hardware GART contexts and DMCUB resident before `pci_s5_quiesce_device()`, including the VFIO bus-reset trade-off.

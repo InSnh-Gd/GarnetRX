@@ -174,7 +174,7 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 ### Video decode and encode (`GarnetVT`, `MediaExtension`, `AppleGVA`, VCN 5.0)
 
 - Call path: AVFoundation / Safari / VideoToolbox -> `GarnetMediaExtDecoder.m` (AV1/VP9 `appex`), `garnet_va_gva_bridge.c` (AppleGVA H.264/HEVC via `garnet_vt_engine.c`), or `libgarnetvt.dylib` (`garnet_vt_decoder.c`, `garnet_vt_encoder.c`, `garnet_vt_pipeline.c`) -> `garnet_video_device.m` RADV Vulkan Video queue.
-- Kernel execution: `'GRNT'` `RDNA4N_HW_IP_VCN_UNIFIED` -> `garnet_vcn_ring.cpp`, `garnet_vcn_device.cpp`, and `vcn_v5_0_0.cpp` (DPG power gating and `garnet_vcn_pstate_guard_pure.h`), plus `src/garnet/src/vcn/garnet_jpeg_v5.cpp` for hardware JPEG 5.0.
+- Kernel execution: `'GRNT'` `RDNA4N_HW_IP_VCN_UNIFIED` -> `garnet_vcn_ring.cpp`, `garnet_vcn_device.cpp`, and `vcn_v5_0_0.cpp` (DPG power gating and `garnet_vcn_pstate_guard_pure.h`); `src/garnet/src/vcn/garnet_jpeg_v5.cpp` holds JPEG 5.0 IB validation and staging helpers only (no live JPEG submit queue or SMU power management yet).
 - Checks: `RDNA4N_SEL_QUERY_VIDEO` (`RDNA4N_VIDEO_*`), `kGarnetUcGetVcnStats`, and `garnetctl status` hardware video selfcheck.
 
 ### Installer, BootKC late-bind, `AMFIAnchor`, OpenCore, and watchdog

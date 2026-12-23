@@ -199,10 +199,17 @@ static void apply_cg_and_gfxoff(BringupContext &ctx,
     uint32_t goArg = 1u;
     const bool goPresent = PE_parse_boot_argn("garnet-gfxoff", &goArg, sizeof(goArg));
     const bool goEnabled = rdna4pwr::gfxoff_opt_in(goPresent, goArg);
+    const bool gfxoffLegacyBlocked =
+        garnet_s5::gfxoff_legacy_path_blocked(ctx.cpLegacyRb, ctx.mesFailed);
     const bool goSafe    = plan.allowGfxOff && ctx.gfxOffBootDisallowed &&
                            ctx.gfxOffSleepObserved && ctx.doorbellPathReady &&
                            sdma_doorbells_proven(dev, ctx.sdma) &&
+                           !gfxoffLegacyBlocked &&
                            !dev.graphicsPowerQuarantined();
+    if (gfxoffLegacyBlocked) {
+        INIT_LOG("power: GFXOFF forbidden on legacy path (cpLegacyRb=%u mesFailed=%u)",
+                 ctx.cpLegacyRb ? 1u : 0u, ctx.mesFailed ? 1u : 0u);
+    }
 
     bool armed = false;
     gfx_off_set_activity_hooks(&gfxoff_hw_busy, nullptr, &gfxoff_pre_allow_cb, &ctx);
@@ -742,15 +749,20 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
         }
     }
 
-    // 8. Notify MP1 before S3/S5 entry when requested (skipped on Runtime PM BACO path
-    //    or when a pre-existing SMU/wake/GPU-HUNG fault was observed before sleep/shutdown).
-    if (sendPrepareUnload && dev.smuOnline && !smuFaulted && !gpuHung) {
+    // 8. Notify MP1 before S3/S5 entry only when GC teardown ran and SMU is online
+    //    and healthy; skipped on Runtime PM BACO, pre-existing SMU/GPU-HUNG faults,
+    //    or when GC MMIO teardown was skipped (gcAwakeForTeardown == false).
+    const bool sendPrepare = garnet_s5::s5_should_send_prepare_mp1_for_unload(
+        sendPrepareUnload, gcAwakeForTeardown, dev.smuOnline, smuFaulted, gpuHung);
+    if (sendPrepare) {
         const kern_return_t sr = smu_prepare_mp1_for_unload(dev);
         if (sr != kIOReturnSuccess) {
             INIT_LOG("hw_suspend: smu_prepare_mp1_for_unload failed (%#x)%s", sr,
                      bestEffort ? " (continuing best-effort)" : "");
             if (!bestEffort) return sr;
         }
+    } else if (sendPrepareUnload && !gcAwakeForTeardown) {
+        INIT_LOG("hw_suspend: skipping smu_prepare_mp1_for_unload because GC teardown did not run");
     }
 
     // 9. Reset hardware-liveness flags while preserving CPU/VRAM arenas.
@@ -887,6 +899,11 @@ kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool s
     gfx_off_s3_reset(dev, ctx.smu);
     reset_ring_pointers_for_resume(ctx);
     (void)init_nbif_doorbells(ctx);
+    if (garnet_s5::gfxoff_legacy_path_blocked(ctx.cpLegacyRb, ctx.mesFailed)) {
+        ctx.gfxOffAllowed = false;
+        INIT_LOG("hw_resume: GFXOFF forbidden on legacy path (cpLegacyRb=%u mesFailed=%u)",
+                 ctx.cpLegacyRb ? 1u : 0u, ctx.mesFailed ? 1u : 0u);
+    }
 
     // 1. Re-enable IH ring over preserved SysMem.
     if (ctx.ih.inited) {
