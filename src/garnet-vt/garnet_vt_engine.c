@@ -670,10 +670,14 @@ static void encode_slot_completed(void *ctx, struct garnet_vt_ring_slot *slot, V
             rec->status = fb;
             eng->poisoned = true;
         } else {
-            rec->encodedBytes = bytes;
-            if (rec->outBitstream && rec->outCapacity) {
-                const size_t copyBytes = bytes <= rec->outCapacity ? bytes : rec->outCapacity;
-                memcpy(rec->outBitstream, payload, copyBytes);
+            if (rec->outBitstream && bytes > rec->outCapacity) {
+                /* A truncated picture is not decodable. Drop it, and do not predict from it. */
+                rec->status = VK_ERROR_OUT_OF_HOST_MEMORY;
+                eng->h264Ref.valid = false;
+                eng->h265Ref.valid = false;
+            } else {
+                rec->encodedBytes = bytes;
+                if (rec->outBitstream) memcpy(rec->outBitstream, payload, bytes);
             }
             if (slot->fenceId > eng->lastRetiredFence)
                 eng->lastRetiredFence = slot->fenceId;

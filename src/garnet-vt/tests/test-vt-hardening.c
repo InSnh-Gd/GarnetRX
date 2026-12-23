@@ -113,6 +113,7 @@ static struct {
 
     uint8_t encodePayload[64];
     size_t encodePayloadLen;
+    uint32_t lastEncodeRefCount;
 } m;
 
 static void mock_init(void) {
@@ -640,8 +641,8 @@ static VKAPI_ATTR void VKAPI_CALL mk_decode_video(VkCommandBuffer c, const VkVid
 static VKAPI_ATTR void VKAPI_CALL mk_encode_video(VkCommandBuffer c, const VkVideoEncodeInfoKHR *i) {
     (void)c;
     atomic_fetch_add(&m.encodeSubmitCount, 1);
-    /* Write deterministic Annex B bytes into the mock destination bitstream buffer mapping if available. */
-    (void)i;
+    /* An IDR picture references nothing; a P picture references one slot. */
+    m.lastEncodeRefCount = i->referenceSlotCount;
 }
 static VKAPI_ATTR void VKAPI_CALL mk_begin_query(VkCommandBuffer c, VkQueryPool q, uint32_t idx, VkQueryControlFlags f) {
     (void)c; (void)q; (void)idx; (void)f;
@@ -1903,6 +1904,26 @@ static void test_shared_va_gva_engine(void) {
                                                    &st, &bytesOut) == VK_SUCCESS);
         assert(st == GARNET_VT_FENCE_COMPLETE && bytesOut == m.encodePayloadLen);
     }
+    assert(m.lastEncodeRefCount == 1);
+
+    /* A frame that does not fit fails without a partial copy, and the next frame restarts the reference chain. */
+    uint8_t small[8];
+    memset(small, 0xa5, sizeof(small));
+    struct garnet_vt_encode_submit overflow = {
+        .inputSurface = &encSurf, .outBitstream = small, .outBitstreamCapacity = 4,
+    };
+    assert(m.encodePayloadLen > 4);
+    uint64_t overflowFence = 0;
+    assert(garnet_vt_encode_engine_submit(enc, &overflow, &overflowFence) == VK_SUCCESS);
+    size_t overflowBytes = 1;
+    const VkResult overflowResult = garnet_vt_encode_engine_query_fence(enc, overflowFence, true,
+                                                                        GARNET_VT_DEFAULT_TIMEOUT_NS, &st, &overflowBytes);
+    assert(overflowResult != VK_SUCCESS && st == GARNET_VT_FENCE_ERROR && overflowBytes == 0);
+    for (size_t i = 0; i < sizeof(small); ++i) assert(small[i] == 0xa5);
+    overflow.outBitstream = outBs[0];
+    overflow.outBitstreamCapacity = sizeof(outBs[0]);
+    assert(garnet_vt_encode_engine_submit(enc, &overflow, &overflowFence) == VK_SUCCESS);
+    assert(m.lastEncodeRefCount == 0);
     assert(garnet_vt_encode_engine_flush(enc, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
     garnet_vt_encode_engine_destroy(enc);
     free(encBacking);
