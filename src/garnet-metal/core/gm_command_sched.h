@@ -104,6 +104,8 @@ typedef struct gm_cb_state {
     uint64_t           wait_compute_val;
     uint64_t           wait_managed_val;
     uint64_t           signal_val;
+    /* vkQueueSubmit failed without guaranteeing that nothing reached the queue. */
+    bool               submit_indeterminate;
 
     /* External GPU timeline waits (e.g., cross-session shadow fences, async-zero timeline). */
     VkSemaphore          ext_wait_sems[GM_CB_MAX_EXT_WAITS];

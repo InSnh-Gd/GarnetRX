@@ -851,8 +851,19 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
     if (s->vkd->vk.queue_submit)
         r = s->vkd->vk.queue_submit(q, 1u, &si, VK_NULL_HANDLE);
     if (r != VK_SUCCESS) {
+        /* Only the out-of-memory results guarantee that the queue is untouched. */
+        const bool unchanged = r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        cb->submit_indeterminate = !unchanged;
+        /* Nothing will signal sig_val: do not let this CB or a later one wait for it. */
+        cb->signal_val = 0ull;
+        if (unchanged) {
+            uint64_t taken = sig_val;
+            (void)atomic_compare_exchange_strong_explicit(
+                cb->uses_compute_queue ? &s->compute_signal_seq : &s->gfx_signal_seq,
+                &taken, sig_val - 1ull, memory_order_acq_rel, memory_order_relaxed);
+        }
         // A failed upload has already drained its dirty ranges.
-        if (r == VK_ERROR_DEVICE_LOST || cb->managed_init_cmd != VK_NULL_HANDLE)
+        if (!unchanged || cb->managed_init_cmd != VK_NULL_HANDLE)
             gm_vk_quarantine(s->vkd, r);
         gm_cb_fail(cb, -EIO);
         gm_mutex_lock(&s->sched_mu);
