@@ -26,12 +26,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/sysctl.h>
 
 enum {
 	GARNET_SAFETY_OFFSET_FRAMES = 64u,
 	GARNET_CONFIG_CHANGE_SAMPLE_RATE = 1u,
 	GARNET_CONFIG_CHANGE_FORMAT = 2u,
+};
+
+enum ddc_disabled_cache_state {
+	GARNET_DDC_DISABLED_UNCACHED = 0u,
+	GARNET_DDC_DISABLED_FALSE = 1u,
+	GARNET_DDC_DISABLED_TRUE = 2u,
 };
 
 struct garnet_rt_slot {
@@ -102,8 +107,11 @@ static io_iterator_t g_fb_matched_iter = IO_OBJECT_NULL;
 static io_iterator_t g_fb_terminated_iter = IO_OBJECT_NULL;
 static mach_timebase_info_data_t g_timebase = { 1u, 1u };
 
+static _Atomic uint32_t g_ddc_disabled_cache = GARNET_DDC_DISABLED_UNCACHED;
+
 static void schedule_refresh_on_ddc_queue(uint32_t delay_ms);
 static void ensure_fb_interest_watch(io_service_t fb);
+static bool query_garnet_ddc_disabled(void);
 
 static uint64_t monotonic_now_ms(void) {
 	const uint64_t ticks = mach_absolute_time();
@@ -324,14 +332,7 @@ static void arm_ddc_timer_locked(uint64_t now_ms) {
 
 static void load_policy_from_system(struct garnet_audio_policy *policy) {
 	garnet_audio_policy_default(policy);
-
-	char boot_args[512];
-	size_t boot_args_len = sizeof(boot_args) - 1u;
-	memset(boot_args, 0, sizeof(boot_args));
-	if (sysctlbyname("kern.bootargs", boot_args, &boot_args_len, NULL, 0u) == 0) {
-		boot_args[sizeof(boot_args) - 1u] = '\0';
-		policy->ddc_disabled = garnet_audio_parse_boot_args_disabled(boot_args);
-	}
+	policy->ddc_disabled = query_garnet_ddc_disabled();
 
 	const char *env_val = getenv("GARNET_DISPLAY_AUDIO");
 	if (garnet_audio_parse_env_opt_out(env_val)) {
@@ -597,6 +598,59 @@ static bool is_garnet_framebuffer_service(io_registry_entry_t fb) {
 	}
 	IOObjectRelease(cur);
 	return matched;
+}
+
+static bool query_garnet_ddc_disabled(void) {
+	const uint32_t cached =
+	    atomic_load_explicit(&g_ddc_disabled_cache, memory_order_acquire);
+	if (cached == GARNET_DDC_DISABLED_FALSE) {
+		return false;
+	}
+	if (cached == GARNET_DDC_DISABLED_TRUE) {
+		return true;
+	}
+
+	bool observed = false;
+	bool disabled = false;
+	CFMutableDictionaryRef match = IOServiceMatching("IOFramebuffer");
+	if (match == NULL) {
+		return false;
+	}
+	io_iterator_t iter = IO_OBJECT_NULL;
+	if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) {
+		return false;
+	}
+	io_service_t fb = IO_OBJECT_NULL;
+	while ((fb = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+		if (is_garnet_framebuffer_service(fb)) {
+			CFTypeRef ref = IORegistryEntryCreateCFProperty(
+			    fb, CFSTR("Garnet,DdcDisabled"), kCFAllocatorDefault, kNilOptions);
+			if (ref != NULL) {
+				if (CFGetTypeID(ref) == CFNumberGetTypeID()) {
+					SInt32 value = 0;
+					if (CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt32Type, &value)) {
+						observed = true;
+						if (value != 0) {
+							disabled = true;
+						}
+					}
+				}
+				CFRelease(ref);
+			}
+		}
+		IOObjectRelease(fb);
+		if (disabled) {
+			break;
+		}
+	}
+	IOObjectRelease(iter);
+
+	if (observed) {
+		atomic_store_explicit(&g_ddc_disabled_cache,
+		                      disabled ? GARNET_DDC_DISABLED_TRUE : GARNET_DDC_DISABLED_FALSE,
+		                      memory_order_release);
+	}
+	return disabled;
 }
 
 static bool is_garnet_display_service(io_service_t display_service) {

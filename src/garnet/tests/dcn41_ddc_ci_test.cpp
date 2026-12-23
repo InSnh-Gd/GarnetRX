@@ -880,17 +880,29 @@ int test_dekker_quiesce_barrier() {
 }
 
 int test_boot_arg_policy() {
+    const auto ddcDisabled = [](const BootPolicy &p) {
+        return !(p.i2cEnabled && p.ddcParamHandlerEnabled);
+    };
+
     // Default: GarnetI2CInterface, GarnetDisplayParameterHandler, and EDM capability tag all enabled.
     const BootPolicy def = compute_boot_policy(false, 0u, false, 0u, false, 0u);
     CHECK(def.i2cEnabled && def.ddcParamHandlerEnabled && def.edmCapabilityTag);
+    CHECK(!ddcDisabled(def));
 
     // garnet-ddc=0: disables native parameter handler and EDM tag while keeping GarnetI2CInterface active.
     const BootPolicy ddcOff = compute_boot_policy(false, 0u, true, 0u, false, 0u);
     CHECK(ddcOff.i2cEnabled && !ddcOff.ddcParamHandlerEnabled && !ddcOff.edmCapabilityTag);
+    CHECK(ddcDisabled(ddcOff));
 
     // garnet-i2c=0: full kill switch (disables I2C, parameter handler, and EDM even if garnet-ddc=1).
     const BootPolicy i2cOff = compute_boot_policy(true, 0u, true, 1u, false, 0u);
     CHECK(!i2cOff.i2cEnabled && !i2cOff.ddcParamHandlerEnabled && !i2cOff.edmCapabilityTag);
+    CHECK(ddcDisabled(i2cOff));
+
+    // Explicit garnet-ddc=1 / garnet-i2c=1 keeps the audio DDC/CI path enabled.
+    const BootPolicy explicitOn = compute_boot_policy(true, 1u, true, 1u, false, 0u);
+    CHECK(explicitOn.i2cEnabled && explicitOn.ddcParamHandlerEnabled);
+    CHECK(!ddcDisabled(explicitOn));
 
     // garnet-ddc-edm=1 / 0: toggles IODisplayCapabilityString "(model(EDM))" OSData tag.
     const BootPolicy edmOn = compute_boot_policy(false, 0u, false, 0u, true, 1u);

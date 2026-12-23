@@ -1194,6 +1194,9 @@ bool garnet_ddc_attach_display(IOService *fb, const GarnetDdcHeadConfig &cfg) {
 
     rdna4dcn::ddc_transport_init();
     const rdna4ddc::BootPolicy policy = read_boot_policy();
+    const bool ddcDisabled = !(policy.i2cEnabled && policy.ddcParamHandlerEnabled);
+    (void)fb->setProperty("Garnet,DdcDisabled",
+                          static_cast<uint64_t>(ddcDisabled ? 1u : 0u), 32u);
     if (!policy.i2cEnabled) {
         DDCLOG("head %u disabled by boot-arg garnet-i2c=0", cfg.headIndex);
         return false;
