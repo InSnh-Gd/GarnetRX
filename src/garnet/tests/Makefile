@@ -351,6 +351,7 @@ init-gart: $(BUILD)/init_gart_test
 $(BUILD)/mes_resources_actual.inc: test-mes-production.py $(SRC)/amd/mes_v12_1.cpp | $(BUILD)
 	python3 $< "$@" "$(SRC)/amd/mes_v12_1.cpp"
 
+$(BUILD)/mes_resources_test: CXXFLAGS += -pthread
 $(BUILD)/mes_resources_test: mes_resources_test.cpp $(BUILD)/mes_resources_actual.inc $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_doorbell.cpp $(SRC)/amd/amdgpu_doorbell.h $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/amdgpu_smu.h $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/rdna4_vmid_pool.h $(SRC)/amd/garnet_native_boot_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_doorbell.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
 

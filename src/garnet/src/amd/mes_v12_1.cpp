@@ -22,7 +22,9 @@ namespace amdgpu {
 namespace {
 
 volatile uint32_t gMesFenceSeq    = 0u;
-volatile uint32_t gMesTimeoutSeen = 0u;
+// Timeouts so far, and how many of them a completed MES restart has put behind us.
+volatile uint32_t gMesTimeouts        = 0u;
+volatile uint32_t gMesTimeoutsCleared = 0u;
 
 // One innermost lock per MES pipe: callers arrive under different queue locks, but share one ring,
 // one write pointer and one pair of fence slots.
@@ -126,19 +128,15 @@ kern_return_t mes_kick_doorbell(const DeviceContext &dev, MESInstance &inst) {
     return kIOReturnSuccess;
 }
 
+// Runs under the pipe lock, so it takes no GFXOFF reference: the caller already keeps GC awake.
 void mes_log_queue_state(const DeviceContext &dev, const MESInstance &inst, uint32_t pipe,
-                         bool callerHoldsGfxOff = false, bool teardownOwnsGfxOff = false) {
-    ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff && !teardownOwnsGfxOff);
-    if (!gfxGuard.ok()) {
-        MES_LOG("pipe=%u queue state skipped (gfxoff guard %#x)", pipe, gfxGuard.status());
-        return;
-    }
+                         bool teardownOwnsGfxOff) {
     if (teardownOwnsGfxOff) {
         if (!dev.gfxoffHwAwakeForTeardown()) {
             MES_LOG("pipe=%u queue state skipped (gc not teardown-awake)", pipe);
             return;
         }
-    } else if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) {
+    } else if (!dev.gfxoffAwakeForMmio()) {
         MES_LOG("pipe=%u queue state skipped (gc not awake)", pipe);
         return;
     }
@@ -157,7 +155,10 @@ void mes_log_queue_state(const DeviceContext &dev, const MESInstance &inst, uint
 
 } // namespace
 
-bool mes_timeout_seen() { return __atomic_load_n(&gMesTimeoutSeen, __ATOMIC_SEQ_CST) != 0u; }
+bool mes_timeout_seen() {
+    return __atomic_load_n(&gMesTimeouts, __ATOMIC_SEQ_CST) !=
+           __atomic_load_n(&gMesTimeoutsCleared, __ATOMIC_SEQ_CST);
+}
 
 kern_return_t mes_alloc_storage(DeviceContext &dev, MESInstance &inst, GMCContext &gmc, MESPipe pipe) {
     if (inst.inited) return kIOReturnSuccess;
@@ -589,12 +590,12 @@ kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe 
         }
     }
 
-    __atomic_store_n(&gMesTimeoutSeen, 1u, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&gMesTimeouts, 1u, __ATOMIC_SEQ_CST);
     MES_LOG("submit_pkt: pipe %u timeout after %llu us (api=%#llx query=%#llx want=%#llx)",
             p, (unsigned long long)elapsed_us,
             (unsigned long long)*apiSlot, (unsigned long long)*querySlot,
             (unsigned long long)fence_value);
-    mes_log_queue_state(dev, inst, p, callerHoldsGfxOff, teardownOwnsGfxOff);
+    mes_log_queue_state(dev, inst, p, teardownOwnsGfxOff);
     return kIOReturnTimeout;
 }
 
@@ -868,6 +869,7 @@ kern_return_t mes_init_full(DeviceContext &dev, PSPContext &psp,
         return kIOReturnNotReady;
     }
 
+    const uint32_t timeoutsBefore = __atomic_load_n(&gMesTimeouts, __ATOMIC_SEQ_CST);
     for (uint32_t p = 0; p < kMaxMESPipes; ++p) {
         const kern_return_t ar = mes_alloc_storage(dev, mes.pipe[p], gmc, static_cast<MESPipe>(p));
         if (ar != kIOReturnSuccess) return ar;
@@ -955,6 +957,8 @@ kern_return_t mes_init_full(DeviceContext &dev, PSPContext &psp,
         MES_LOG("init_full: query_sched_status failed (%#x)", r);
         return r;
     }
+    // The firmware was restarted and answers again. A timeout during this init still counts.
+    __atomic_store_n(&gMesTimeoutsCleared, timeoutsBefore, __ATOMIC_SEQ_CST);
     return kIOReturnSuccess;
 }
 
