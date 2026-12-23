@@ -2233,6 +2233,19 @@ void n1c_pm_quarantine() {
     gMesUmq.quarantineOnHang();
 }
 
+// VRAM contents are gone: every open session must report a lost device. Does not take s->lock,
+// which a submitter waiting for the dead GPU may hold.
+void n1c_poison_all_sessions() {
+    if (!n1c_ensure_locks()) return;
+    ScopedLock tbl(gSessionTableLock);
+    for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+        Session *s = gSlot[i];
+        if (s && __atomic_load_n(&s->id, __ATOMIC_ACQUIRE) != 0u) {
+            __atomic_store_n(&s->poisoned, true, __ATOMIC_RELEASE);
+        }
+    }
+}
+
 IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
     if (!ctx.dev || !ctx.gmc.gfxhub.inited) return kIOReturnNotReady;
     n1c_ensure_locks();

@@ -75,6 +75,7 @@ enum class QuarantineReason : uint8_t {
     VramRestoreFailed = 9,
     DisplayRestoreFailed = 10,
     PmOrderingViolation = 11,
+    PowerLostWhileRunning = 12,
 };
 
 enum class TransitionError : uint8_t {
@@ -114,6 +115,7 @@ constexpr const char *quarantine_reason_name(QuarantineReason r) {
     case QuarantineReason::VramRestoreFailed:    return "vram-restore-failed";
     case QuarantineReason::DisplayRestoreFailed: return "display-restore-failed";
     case QuarantineReason::PmOrderingViolation:  return "pm-ordering-violation";
+    case QuarantineReason::PowerLostWhileRunning: return "power-lost-while-running";
     }
     return "unknown";
 }
@@ -125,6 +127,18 @@ constexpr bool psp_tos_alive_needs_mode1_reset(uint32_t sample1, uint32_t sample
     if (sample1 == 0u || sample1 == 0xFFFFFFFFu) return false;
     if (sample2 == 0u || sample2 == 0xFFFFFFFFu) return false;
     return sample1 != sample2;
+}
+
+// The PSP sign-of-life register reads all ones for a short time after power returns.
+constexpr uint32_t kPspSampleTries  = 20u;
+constexpr uint32_t kPspSampleGapMs  = 10u;
+
+// macOS sleeps even when the driver refuses to suspend, so a wake in Running does not prove that
+// the card kept power. A PSP that was running before and now reads 0, or cannot be read at all,
+// lost power together with VRAM and every page table.
+constexpr bool wake_power_lost(S3State state, bool pspWasAlive, uint32_t pspSample) {
+    return state == S3State::Running && pspWasAlive &&
+           (pspSample == 0u || pspSample == 0xFFFFFFFFu);
 }
 
 struct S3StateMachine {

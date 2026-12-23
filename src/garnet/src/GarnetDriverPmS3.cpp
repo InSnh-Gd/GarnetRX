@@ -752,8 +752,33 @@ IOReturn GarnetDriver::performS3Resume() {
     if (!pmLock) return kIOReturnNotReady;
     IOLockLock(pmLock);
     if (s3Machine.state != garnet_s3::S3State::Suspended) {
+        IOReturn rc = kIOReturnSuccess;
+        uint32_t c2p81Off = 0u;
+        if (s3OptIn && s3Machine.state == garnet_s3::S3State::Running && bringup.psp.sosAlive &&
+            !__atomic_load_n(&runPm.suspended, __ATOMIC_ACQUIRE) &&
+            disc.regByteOffset(IpDiscovery::HwMp0, 0u, 0u, rdna4::regs::kMp0C2pMsg81, c2p81Off)) {
+            uint32_t sample = mmioRead32(c2p81Off >> 2);
+            for (uint32_t i = 1u; sample == 0xFFFFFFFFu && i < garnet_s3::kPspSampleTries; ++i) {
+                IOSleep(garnet_s3::kPspSampleGapMs);
+                sample = mmioRead32(c2p81Off >> 2);
+            }
+            if (garnet_s3::wake_power_lost(s3Machine.state, true, sample)) {
+                // Nothing was saved before power went away. The VMID 0 page table now holds random
+                // entries, so a cold re-init could send GPU DMA to any host page: fail closed.
+                RDNA4LOG("s3: GPU lost power without a completed suspend (psp=0x%08x) — quarantining", sample);
+                if (irqSource) irqSource->disable();
+                __atomic_store_n(&devCtx.gfxoffPowerQuarantined, true, __ATOMIC_RELEASE);
+                s3Machine.quarantine(garnet_s3::QuarantineReason::PowerLostWhileRunning);
+                amdgpu::n1c_poison_all_sessions();
+                amdgpu::n1c_pm_quarantine();
+                amdgpu::n1c_s3_discard_evicted();
+                setProperty("Garnet,S3State", garnet_s3::s3_state_name(s3Machine.state));
+                setProperty("Garnet,S3Status", "quarantined-power-lost");
+                rc = kIOReturnAborted;
+            }
+        }
         IOLockUnlock(pmLock);
-        return kIOReturnSuccess;
+        return rc;
     }
 
     // Restore and verify PCI MSE/BME/BAR0..5/ReBAR BEFORE touching any BAR5 MMIO register.

@@ -163,6 +163,7 @@ void     n1c_pm_abort_suspend(BringupContext &ctx);
 void     n1c_pm_finish_suspend();
 void     n1c_pm_resume_open();
 void     n1c_pm_quarantine();
+void     n1c_poison_all_sessions();
 IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *outChunks);
 IOReturn n1c_s3_restore_vram(BringupContext &ctx, uint64_t *outBytes);
 void     n1c_s3_discard_evicted();

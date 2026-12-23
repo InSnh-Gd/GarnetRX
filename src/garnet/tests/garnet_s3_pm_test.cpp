@@ -205,6 +205,28 @@ void test_state_machine_and_direct_pci_ordering() {
         expect(sm.on_fb_power_on() == TransitionError::Ok, "FB can power back on after OOM refusal");
     }
 
+    // 3b. A refused suspend does not stop macOS from sleeping, so the wake must check the hardware.
+    {
+        S3StateMachine sm {};
+        sm.configure(true);
+        (void)sm.on_fb_power_off();
+        (void)sm.begin_suspend();
+        (void)sm.refuse_suspend_oom();
+        (void)sm.on_fb_power_on();
+        expect(!wake_power_lost(sm.state, true, 0x00312345u), "refused, then wake with PSP alive: power kept");
+        expect(sm.state == S3State::Running, "refused, then wake with power kept stays running");
+        expect(wake_power_lost(sm.state, true, 0u), "refused, then wake with PSP cleared: power lost");
+        expect(wake_power_lost(sm.state, true, 0xFFFFFFFFu), "registers still unreadable count as power lost");
+        sm.quarantine(QuarantineReason::PowerLostWhileRunning);
+        expect(sm.is_quarantined() && sm.on_fb_power_on() == TransitionError::Quarantined,
+               "power lost without a saved state fails closed");
+        expect(std::strcmp(quarantine_reason_name(sm.quarantineReason), "power-lost-while-running") == 0,
+               "power loss has its own reason");
+        expect(!wake_power_lost(S3State::Running, false, 0u), "PSP that never ran proves nothing");
+        expect(!wake_power_lost(S3State::Suspended, true, 0u), "a completed suspend takes the normal path");
+        expect(!wake_power_lost(S3State::WakeQuarantined, true, 0u), "quarantine stays as it is");
+    }
+
     // 4. Aborted S3 paths: both early (Suspending/Evicted) and post-suspend (PSP TOS alive).
     {
         S3StateMachine sm {};
