@@ -317,13 +317,19 @@ int main() {
 
 	const rdna4aux::Io io { &hw, fakeRead, fakeWrite, fakeNowUs, fakeDelayUs };
 
-	// 1. Active output discovery.
+	// 1. Active output discovery (including secondary-owned resource exclusion).
 	const rdna4aux::ActiveOutput out = rdna4aux::detectActiveOutput(io);
 	expect(out.found && out.isDp && out.auxValid, "detectActiveOutput finds live DP output");
 	expect_u("active OTG", out.otg, 0u);
 	expect_u("active DIG", out.dig, 1u);
 	expect_u("active HPD", out.hpd, 1u);
 	expect_u("active AUX", out.aux, 1u);
+	expect(!rdna4aux::detectActiveOutput(io, rdna4aux::kNoConsoleVramOff, 1u << 0u, 0u, 0u, 0u).found,
+	       "detectActiveOutput skips secondary-owned OTG");
+	expect(!rdna4aux::detectActiveOutput(io, rdna4aux::kNoConsoleVramOff, 0u, 1u << 1u, 0u, 0u).found,
+	       "detectActiveOutput skips secondary-owned DIG");
+	expect(!rdna4aux::detectActiveOutput(io, rdna4aux::kNoConsoleVramOff, 0u, 0u, 0u, 1u << 1u).found,
+	       "detectActiveOutput skips secondary-owned HPD");
 
 	// 2. 3-block E-DDC read under DEFERs, 4-byte short reads, and 1 corrupted checksum retry.
 	hw.deferEveryN = 3u;
