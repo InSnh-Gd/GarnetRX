@@ -1075,6 +1075,59 @@ __attribute__((visibility("hidden")))
     [self dispatchThreadgroups:groups threadsPerThreadgroup:threadsPerThreadgroup];
 }
 
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                         threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_ended) return;
+    if (!_pipeline || !_argTable) {
+        [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            4, @"MTL4 dispatchThreadgroupsWithIndirectBuffer missing pipeline or argumentTable")];
+        return;
+    }
+    if (!indirectBuffer || ![indirectBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
+        [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"MTL4 indirect buffer must be a valid GarnetNativeBuffer")];
+        return;
+    }
+    GarnetNativeBuffer *nb = static_cast<GarnetNativeBuffer *>(indirectBuffer);
+    if (nb.device != _device) {
+        [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"MTL4 indirect buffer device mismatch")];
+        return;
+    }
+    const gm::native::Mtl4IndirectStatus st =
+        gm::native::native_mtl4_validate_indirect_dispatch_args(
+            nb.gpuAddress,
+            static_cast<uint64_t>(nb.length),
+            static_cast<uint64_t>(indirectBufferOffset),
+            sizeof(gm::native::NativeGfx12DispatchIndirectCmd),
+            4ull);
+    if (st != gm::native::Mtl4IndirectStatus::Ok) {
+        [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithFormat:@"MTL4 indirect dispatch rejected: %s",
+                                          gm::native::native_mtl4_indirect_status_name(st)])];
+        return;
+    }
+    if (!threadsPerThreadgroup.width || !threadsPerThreadgroup.height || !threadsPerThreadgroup.depth) {
+        [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"MTL4 indirect dispatch threadsPerThreadgroup must be non-zero")];
+        return;
+    }
+    if (_pipeline.isWmmaGemm) {
+        [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            1, @"UNSUPPORTED: indirect dispatch not supported for WMMA GEMM pipelines")];
+        return;
+    }
+    if (![self gmBindComputePipeline]) return;
+    if ([_innerCompute respondsToSelector:_cmd]) {
+        ((void (*)(id, SEL, id, NSUInteger, MTLSize))objc_msgSend)(
+            _innerCompute, _cmd, indirectBuffer, indirectBufferOffset, threadsPerThreadgroup);
+    } else {
+        [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            1, @"UNSUPPORTED: compute encoder lacks indirect dispatch execution path")];
+    }
+}
+
 - (void)copyFromTensor:(id)sourceTensor
           sourceOrigin:(id)sourceOrigin
       sourceDimensions:(id)sourceDimensions

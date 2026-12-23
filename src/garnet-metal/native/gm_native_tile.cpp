@@ -8,6 +8,7 @@
  */
 #include "gm_native_tile.h"
 
+#include <cstdlib>
 #include <cstring>
 
 namespace gm::native {
@@ -82,6 +83,44 @@ const char *tile_status_name(TileStatus status) {
     case TileStatus::ForbiddenSpirvMagic:     return "ForbiddenSpirvMagic";
     }
     return "Unknown";
+}
+
+bool native_tile_enabled(const char *env_override) {
+    const char *env = env_override ? env_override : std::getenv("GARNET_NATIVE_TILE");
+    return env && env[0] == '1' && env[1] == '\0';
+}
+
+bool native_tile_ready(bool is_windowserver, const char *env_override) {
+    if (is_windowserver)
+        return false;
+    return native_tile_enabled(env_override);
+}
+
+TileStatus validate_tile_dispatch_threads(const TileImageblockLayout &layout,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          uint32_t depth,
+                                          std::string *out_error) {
+    if (!layout.valid || layout.tile_width == 0u || layout.tile_height == 0u) {
+        return fail_tile(TileStatus::InvalidImageblockLayout,
+                         "tile imageblock layout is invalid", out_error);
+    }
+    if (width == 0u || height == 0u || depth == 0u) {
+        return fail_tile(TileStatus::ThreadgroupOutOfBounds,
+                         "dispatchThreadsPerTile dimensions must be non-zero", out_error);
+    }
+    if (width > layout.tile_width || height > layout.tile_height || depth > 1u) {
+        return fail_tile(TileStatus::ThreadgroupOutOfBounds,
+                         "dispatchThreadsPerTile exceeds configured tile dimensions", out_error);
+    }
+    const uint64_t total = static_cast<uint64_t>(width) *
+                           static_cast<uint64_t>(height) *
+                           static_cast<uint64_t>(depth);
+    if (total == 0ull || total > kTileMaxThreadsPerThreadgroup) {
+        return fail_tile(TileStatus::ThreadgroupOutOfBounds,
+                         "dispatchThreadsPerTile exceeds GFX12 1024-thread limit", out_error);
+    }
+    return TileStatus::Ok;
 }
 
 TileStatus plan_tile_imageblock_layout(uint32_t tile_width,

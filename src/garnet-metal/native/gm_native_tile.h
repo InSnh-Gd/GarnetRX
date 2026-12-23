@@ -135,6 +135,22 @@ struct TileDispatchResult {
     bool                      barrier_emitted  = false;
 };
 
+/*
+ * Decision 4 opt-in gate for pure-native Tile Shader / Imageblock runtime wiring:
+ * - Default OFF until live RX 9060 XT verification passes.
+ * - Requires exact GARNET_NATIVE_TILE="1".
+ * - WindowServer is always disabled.
+ */
+bool native_tile_enabled(const char *env_override = nullptr);
+bool native_tile_ready(bool is_windowserver, const char *env_override = nullptr);
+
+/* Validate dispatchThreadsPerTile: dimensions against the active imageblock layout. */
+TileStatus validate_tile_dispatch_threads(const TileImageblockLayout &layout,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          uint32_t depth,
+                                          std::string *out_error = nullptr);
+
 /* Validate tile size (16x16, 32x16, 32x32), sample count, alignment, and 64 KiB LDS budget. */
 TileStatus plan_tile_imageblock_layout(uint32_t tile_width,
                                        uint32_t tile_height,

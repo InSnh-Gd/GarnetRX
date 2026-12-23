@@ -19,6 +19,7 @@
 #import "gm_native_objc_heap.h"
 #import "gm_native_objc_io_queue.h"
 #import "gm_native_objc_mesh.h"
+#import "gm_native_objc_tile.h"
 #import "gm_native_objc_objects.h"
 #import "gm_native_objc_render.h"
 #import "gm_native_objc_rt.h"
@@ -1579,6 +1580,40 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
     NSError *err = nil;
     MTLRenderPipelineReflection *refl = nil;
     id pso = [self newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                    options:options
+                                                 reflection:&refl
+                                                      error:&err];
+    completionHandler(pso, refl, err);
+}
+
+- (nullable id)newRenderPipelineStateWithTileDescriptor:(id)descriptor
+                                                options:(MTLPipelineOption)options
+                                             reflection:(MTLAutoreleasedRenderPipelineReflection _Nullable * _Nullable)reflection
+                                                  error:(NSError * _Nullable * _Nullable)error {
+    if (reflection) *reflection = nil;
+    if (error) *error = nil;
+    if (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) {
+        return [self unsupportedSelector:_cmd error:error];
+    }
+    if (!_core || !_ready) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(2, @"device core unavailable for tile pipeline");
+        }
+        return nil;
+    }
+    return [[GarnetNativeTileRenderPipelineState alloc] initWithCore:_core
+                                                              device:self
+                                                          descriptor:descriptor
+                                                               error:error];
+}
+
+- (void)newRenderPipelineStateWithTileDescriptor:(id)descriptor
+                                         options:(MTLPipelineOption)options
+                               completionHandler:(void (^)(id _Nullable, MTLRenderPipelineReflection * _Nullable, NSError * _Nullable))completionHandler {
+    if (!completionHandler) return;
+    NSError *err = nil;
+    MTLRenderPipelineReflection *refl = nil;
+    id pso = [self newRenderPipelineStateWithTileDescriptor:descriptor
                                                     options:options
                                                  reflection:&refl
                                                       error:&err];

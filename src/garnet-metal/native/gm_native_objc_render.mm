@@ -12,6 +12,7 @@
 #import "gm_native_objc_counters.h"
 #import "gm_native_objc_dynlib.h"
 #import "gm_native_objc_mesh.h"
+#import "gm_native_objc_tile.h"
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sparse.h"
 #import "gm_native_objc_sync.h"
@@ -1438,6 +1439,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
 
     GarnetNativeRenderPipelineState *_pipeline;
     GarnetNativeMeshRenderPipelineState *_meshPipeline;
+    GarnetNativeTileEncoderState *_tileState;
     gm_native_gfx_viewport_t _viewport;
     gm_native_gfx_scissor_t _scissor;
     gm_native_gfx_raster_state_t _raster;
@@ -1632,17 +1634,28 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
 
 - (void)setRenderPipelineState:(id)pipelineState {
     if (_ended) return;
+    if ([pipelineState isKindOfClass:[GarnetNativeTileRenderPipelineState class]]) {
+        _pipeline = nil;
+        _meshPipeline = nil;
+        if (!_tileState) {
+            _tileState = [[GarnetNativeTileEncoderState alloc] initWithCommandBuffer:_cmdBuf device:_device];
+        }
+        [_tileState setTilePipelineState:static_cast<GarnetNativeTileRenderPipelineState *>(pipelineState)];
+        return;
+    }
     if ([pipelineState isKindOfClass:[GarnetNativeMeshRenderPipelineState class]]) {
         _pipeline = nil;
+        if (_tileState) [_tileState setTilePipelineState:nil];
         _meshPipeline = static_cast<GarnetNativeMeshRenderPipelineState *>(pipelineState);
         return;
     }
     if (!pipelineState || ![pipelineState isKindOfClass:[GarnetNativeRenderPipelineState class]]) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, @"setRenderPipelineState requires GarnetNativeRenderPipelineState or GarnetNativeMeshRenderPipelineState")];
+            5, @"setRenderPipelineState requires GarnetNativeRenderPipelineState, GarnetNativeMeshRenderPipelineState, or GarnetNativeTileRenderPipelineState")];
         return;
     }
     _meshPipeline = nil;
+    if (_tileState) [_tileState setTilePipelineState:nil];
     _pipeline = static_cast<GarnetNativeRenderPipelineState *>(pipelineState);
 }
 
@@ -3420,6 +3433,31 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
 
     [_cmdBuf gmEndActiveEncoder:self];
+}
+
+- (GarnetNativeTileEncoderState *)gmEnsureTileState {
+    if (!_tileState) {
+        _tileState = [[GarnetNativeTileEncoderState alloc] initWithCommandBuffer:_cmdBuf device:_device];
+    }
+    return _tileState;
+}
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
+    if (!_ended) [[self gmEnsureTileState] setImageblockWidth:width height:height];
+}
+- (void)setTileBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setTileBuffer:buffer offset:offset atIndex:index];
+}
+- (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setTileBytes:bytes length:length atIndex:index];
+}
+- (void)setTileTexture:(nullable id)texture atIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setTileTexture:texture atIndex:index];
+}
+- (void)setTileSamplerState:(nullable id)sampler atIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setTileSamplerState:sampler atIndex:index];
+}
+- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
+    if (!_ended) [[self gmEnsureTileState] dispatchThreadsPerTile:threadsPerTile];
 }
 
 @end

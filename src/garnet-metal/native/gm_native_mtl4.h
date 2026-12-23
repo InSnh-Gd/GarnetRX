@@ -128,6 +128,46 @@ struct NativeMtl4IndirectExpandPlan {
     uint32_t                        groups[3] = {1u, 1u, 1u};
 };
 
+enum class Mtl4IndirectStatus : uint8_t {
+    Ok               = 0u,
+    InvalidArg       = 1u,
+    NullBuffer       = 2u,
+    MisalignedOffset = 3u,
+    OutOfBounds      = 4u,
+    InvalidCount     = 5u,
+    InvalidStride    = 6u,
+    UnsupportedMode  = 7u,
+};
+
+const char *native_mtl4_indirect_status_name(Mtl4IndirectStatus status);
+
+/* Validate indirect buffer GPU VA, offset alignment, and overflow-safe bounds. */
+Mtl4IndirectStatus native_mtl4_validate_indirect_dispatch_args(uint64_t buf_gpu_va,
+                                                               uint64_t buf_length,
+                                                               uint64_t offset,
+                                                               uint64_t arg_bytes,
+                                                               uint64_t alignment = 4u);
+
+/* Validate Private GPU-written argument-summary buffer counts, stride, and bounds. */
+Mtl4IndirectStatus native_mtl4_validate_arg_summary(uint64_t src_gpu_va,
+                                                    uint64_t src_length,
+                                                    uint64_t dst_gpu_va,
+                                                    uint64_t dst_length,
+                                                    uint32_t count,
+                                                    uint32_t stride_dw,
+                                                    uint32_t max_count,
+                                                    NativeMtl4ArgSummaryParams &out_params);
+
+/* Full bounds-checked planner for Metal 4 indirect threadgroups (12B) or threads (24B). */
+Mtl4IndirectStatus native_mtl4_plan_indirect_dispatch(uint64_t src_gpu_va,
+                                                      uint64_t src_length,
+                                                      uint64_t offset,
+                                                      uint64_t dst_cmd_va,
+                                                      uint64_t dst_cmd_length,
+                                                      const uint32_t local_override[3],
+                                                      bool is_threads_indirect,
+                                                      NativeMtl4IndirectExpandPlan &out_plan);
+
 bool native_mtl4_plan_indirect_threads_expand(uint64_t src_args_va,
                                               uint64_t dst_cmd_va,
                                               const uint32_t local_override[3],

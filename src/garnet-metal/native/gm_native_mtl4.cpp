@@ -198,6 +198,109 @@ std::vector<uint64_t> NativeMtl4ArgumentTable::export_buffer_vas(uint32_t count)
     return out;
 }
 
+const char *native_mtl4_indirect_status_name(Mtl4IndirectStatus status) {
+    switch (status) {
+    case Mtl4IndirectStatus::Ok:               return "ok";
+    case Mtl4IndirectStatus::InvalidArg:       return "invalid_arg";
+    case Mtl4IndirectStatus::NullBuffer:       return "null_buffer";
+    case Mtl4IndirectStatus::MisalignedOffset: return "misaligned_offset";
+    case Mtl4IndirectStatus::OutOfBounds:      return "out_of_bounds";
+    case Mtl4IndirectStatus::InvalidCount:     return "invalid_count";
+    case Mtl4IndirectStatus::InvalidStride:    return "invalid_stride";
+    case Mtl4IndirectStatus::UnsupportedMode:  return "unsupported_mode";
+    }
+    return "unknown";
+}
+
+Mtl4IndirectStatus native_mtl4_validate_indirect_dispatch_args(uint64_t buf_gpu_va,
+                                                               uint64_t buf_length,
+                                                               uint64_t offset,
+                                                               uint64_t arg_bytes,
+                                                               uint64_t alignment) {
+    if (buf_gpu_va == 0ull)
+        return Mtl4IndirectStatus::NullBuffer;
+    if (buf_length == 0ull || arg_bytes == 0ull)
+        return Mtl4IndirectStatus::InvalidArg;
+    if (alignment == 0ull || (alignment & (alignment - 1ull)) != 0ull)
+        return Mtl4IndirectStatus::InvalidArg;
+    if (offset > buf_length || arg_bytes > buf_length - offset)
+        return Mtl4IndirectStatus::OutOfBounds;
+    if (buf_gpu_va > std::numeric_limits<uint64_t>::max() - offset)
+        return Mtl4IndirectStatus::OutOfBounds;
+    const uint64_t eff = buf_gpu_va + offset;
+    if ((offset & (alignment - 1ull)) != 0ull || (eff & (alignment - 1ull)) != 0ull)
+        return Mtl4IndirectStatus::MisalignedOffset;
+    if (eff > std::numeric_limits<uint64_t>::max() - (arg_bytes - 1ull))
+        return Mtl4IndirectStatus::OutOfBounds;
+    return Mtl4IndirectStatus::Ok;
+}
+
+Mtl4IndirectStatus native_mtl4_validate_arg_summary(uint64_t src_gpu_va,
+                                                    uint64_t src_length,
+                                                    uint64_t dst_gpu_va,
+                                                    uint64_t dst_length,
+                                                    uint32_t count,
+                                                    uint32_t stride_dw,
+                                                    uint32_t max_count,
+                                                    NativeMtl4ArgSummaryParams &out_params) {
+    out_params = {};
+    if (count == 0u || max_count == 0u || count > max_count)
+        return Mtl4IndirectStatus::InvalidCount;
+    if (stride_dw == 0u)
+        return Mtl4IndirectStatus::InvalidStride;
+    uint64_t stride_bytes = 0ull;
+    uint64_t src_need = 0ull;
+    uint64_t dst_need = 0ull;
+    if (!mul_u64(stride_dw, 4ull, stride_bytes) ||
+        !mul_u64(count, stride_bytes, src_need) ||
+        !mul_u64(count, 4ull, dst_need)) {
+        return Mtl4IndirectStatus::OutOfBounds;
+    }
+    const Mtl4IndirectStatus s_st =
+        native_mtl4_validate_indirect_dispatch_args(src_gpu_va, src_length, 0ull, src_need, 4ull);
+    if (s_st != Mtl4IndirectStatus::Ok)
+        return s_st;
+    const Mtl4IndirectStatus d_st =
+        native_mtl4_validate_indirect_dispatch_args(dst_gpu_va, dst_length, 0ull, dst_need, 4ull);
+    if (d_st != Mtl4IndirectStatus::Ok)
+        return d_st;
+    out_params.count = count;
+    out_params.stride_dw = stride_dw;
+    return Mtl4IndirectStatus::Ok;
+}
+
+Mtl4IndirectStatus native_mtl4_plan_indirect_dispatch(uint64_t src_gpu_va,
+                                                      uint64_t src_length,
+                                                      uint64_t offset,
+                                                      uint64_t dst_cmd_va,
+                                                      uint64_t dst_cmd_length,
+                                                      const uint32_t local_override[3],
+                                                      bool is_threads_indirect,
+                                                      NativeMtl4IndirectExpandPlan &out_plan) {
+    out_plan = {};
+    const uint64_t src_need = is_threads_indirect
+                                  ? sizeof(NativeMtl4DispatchThreadsIndirectArgs)
+                                  : sizeof(NativeGfx12DispatchIndirectCmd);
+    const Mtl4IndirectStatus s_st =
+        native_mtl4_validate_indirect_dispatch_args(src_gpu_va, src_length, offset, src_need, 4ull);
+    if (s_st != Mtl4IndirectStatus::Ok)
+        return s_st;
+    const uint64_t eff_src = src_gpu_va + offset;
+    if (!is_threads_indirect) {
+        out_plan.bundle_entry_name.clear();
+        out_plan.params.src_addr = eff_src;
+        out_plan.params.dst_addr = eff_src;
+        return Mtl4IndirectStatus::Ok;
+    }
+    const Mtl4IndirectStatus d_st = native_mtl4_validate_indirect_dispatch_args(
+        dst_cmd_va, dst_cmd_length, 0ull, sizeof(NativeGfx12DispatchIndirectCmd), 4ull);
+    if (d_st != Mtl4IndirectStatus::Ok)
+        return d_st;
+    if (!native_mtl4_plan_indirect_threads_expand(eff_src, dst_cmd_va, local_override, out_plan))
+        return Mtl4IndirectStatus::InvalidArg;
+    return Mtl4IndirectStatus::Ok;
+}
+
 bool native_mtl4_plan_indirect_threads_expand(uint64_t src_args_va,
                                               uint64_t dst_cmd_va,
                                               const uint32_t local_override[3],
