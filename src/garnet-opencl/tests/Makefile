@@ -47,8 +47,9 @@ TEST_BIN := $(BUILD)/test-opencl-icd
 PROBE_TEST_BIN := $(BUILD)/test-opencl-probe
 # The library under test also finds clspv through the environment and PATH; release builds never do.
 TEST_DEFS := -DGARNET_OPENCL_TEST_CLSPV_LOOKUP
-# Built with the tests but not run by them: it needs a real GPU and compiler (see hw/ndrange-check.c).
+# Built with the tests but not run by them: they need a real GPU and compiler (see hw/*.c).
 HW_CHECK_BIN := $(BUILD)/ndrange-check
+HW_FEATURE_BIN := $(BUILD)/feature-check
 
 .PHONY: all test clean
 
@@ -79,7 +80,10 @@ $(PROBE_TEST_BIN): test-opencl-probe.c ../garnet_cl_compiler.c ../garnet_cl_comp
 $(HW_CHECK_BIN): hw/ndrange-check.c hw/ndrange_expect.h $(LIB_OPENCL) ../garnet_cl_types.h Makefile | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) hw/ndrange-check.c $(TEST_LINK) -o "$@"
 
-test: $(TEST_BIN) $(PROBE_TEST_BIN) $(HW_CHECK_BIN) $(MOCK_VK) $(SPV_BIN) $(SPV_FIXTURES) $(MOCK_CLSPV)
+$(HW_FEATURE_BIN): hw/feature-check.c $(LIB_OPENCL) ../garnet_cl_types.h Makefile | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) hw/feature-check.c $(TEST_LINK) -o "$@"
+
+test: $(TEST_BIN) $(PROBE_TEST_BIN) $(HW_CHECK_BIN) $(HW_FEATURE_BIN) $(MOCK_VK) $(SPV_BIN) $(SPV_FIXTURES) $(MOCK_CLSPV)
 	"$(PROBE_TEST_BIN)"
 	GARNET_OPENCL_VK_ICD="$(MOCK_VK)" \
 	GARNET_MOCK_VK_NAME="Garnet Simulated Compute GPU" \
