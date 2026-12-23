@@ -1194,6 +1194,121 @@ static void test_managed_upload_rollback_on_helper_end_failure(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_standin_iosurface_plane_alias_key_and_dedupe(void) {
+    /* IOSurface plane alias keys: zero ios_id collapses to 0; high-bit ios_id keeps
+     * full 32-bit width without clobbering distinct planes. */
+    assert(gm_ios_plane_alias_key(0u, 0u) == 0ull);
+    assert(gm_ios_plane_alias_key(0u, 3u) == 0ull);
+    assert(gm_ios_plane_alias_key(1u, 0u) == 0x0000000100000000ull);
+    assert(gm_ios_plane_alias_key(1u, 2u) == 0x0000000100000002ull);
+    assert(gm_ios_plane_alias_key(0x80000000u, 0u) == 0x8000000000000000ull);
+    assert(gm_ios_plane_alias_key(0x80000000u, 0xFFFFFFFFu) == 0x80000000FFFFFFFFull);
+    assert(gm_ios_plane_alias_key(0xFFFFFFFFu, 0xFFFFFFFFu) == UINT64_MAX);
+    assert(gm_ios_plane_alias_key(1u, 0u) != gm_ios_plane_alias_key(1u, 1u));
+    assert(gm_ios_plane_alias_key(1u, 0u) != gm_ios_plane_alias_key(2u, 0u));
+
+    /* Standin alias compatibility: matching distinct wrappers over same (ios, plane). */
+    int ta = 1, tb = 2;
+    const uint32_t fmt = GM_PF_RGBA8Unorm;
+    assert(gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    /* Self-alias, null, distinct plane, mismatched geometry/format fail closed. */
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, NULL, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 1u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1280u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, GM_PF_BGRA8Unorm));
+    /* ioaccel_vram, Class 2 _vsOwned, _iosLinear, missing IOSurface/VkImage rejected. */
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, true, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, true, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, true, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        false, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, false, false, false, false, 1920u, 1080u, fmt));
+
+    /* Writeback dedupe: last writer per plane kept; distinct planes of same IOSurface kept. */
+    const uint64_t k_ios42_p0 = gm_ios_plane_alias_key(42u, 0u);
+    const uint64_t k_ios42_p1 = gm_ios_plane_alias_key(42u, 1u);
+    const uint64_t k_ios99_p0 = gm_ios_plane_alias_key(99u, 0u);
+    /* Sequence A(p0) -> B(p0) -> C(p1): A skipped, B and C kept. */
+    const uint64_t seq1[3] = { k_ios42_p0, k_ios42_p0, k_ios42_p1 };
+    assert(!gm_ios_writeback_dedupe_last_wins(seq1, 3u, 0u));
+    assert(gm_ios_writeback_dedupe_last_wins(seq1, 3u, 1u));
+    assert(gm_ios_writeback_dedupe_last_wins(seq1, 3u, 2u));
+    /* Sequence A(p0) -> B(p0) -> A(p0) -> C(other): only final A kept. */
+    const uint64_t seq2[4] = { k_ios42_p0, k_ios42_p0, k_ios42_p0, k_ios99_p0 };
+    assert(!gm_ios_writeback_dedupe_last_wins(seq2, 4u, 0u));
+    assert(!gm_ios_writeback_dedupe_last_wins(seq2, 4u, 1u));
+    assert(gm_ios_writeback_dedupe_last_wins(seq2, 4u, 2u));
+    assert(gm_ios_writeback_dedupe_last_wins(seq2, 4u, 3u));
+    /* Same IOSurface different planes both kept; zero key never wins/never skipped. */
+    const uint64_t seq3[4] = { k_ios42_p0, k_ios42_p1, 0ull, k_ios42_p1 };
+    assert(gm_ios_writeback_dedupe_last_wins(seq3, 4u, 0u));
+    assert(!gm_ios_writeback_dedupe_last_wins(seq3, 4u, 1u));
+    assert(!gm_ios_writeback_dedupe_last_wins(seq3, 4u, 2u));
+    assert(gm_ios_writeback_dedupe_last_wins(seq3, 4u, 3u));
+    assert(!gm_ios_writeback_dedupe_last_wins(NULL, 3u, 0u));
+    assert(!gm_ios_writeback_dedupe_last_wins(seq1, 3u, 3u));
+
+    /* Cross-unit source wiring: CB lazily allocates writer maps only when a standin IOSurface
+     * is written, notes writers in rdna4IOWritten:, and clears alias state on pool teardown. */
+    FILE *cbFp = fopen("../garnet_command_buffer.m", "rb");
+    if (!cbFp) cbFp = fopen("src/garnet-metal/garnet_command_buffer.m", "rb");
+    assert(cbFp != NULL);
+    assert(fseek(cbFp, 0, SEEK_END) == 0);
+    long cbLen = ftell(cbFp);
+    assert(cbLen > 0);
+    rewind(cbFp);
+    char *cbBuf = (char *)malloc((size_t)cbLen + 1u);
+    assert(cbBuf != NULL);
+    assert(fread(cbBuf, 1u, (size_t)cbLen, cbFp) == (size_t)cbLen);
+    cbBuf[cbLen] = '\0';
+    fclose(cbFp);
+    assert(strstr(cbBuf, "[self rdna4NoteIOSPlaneWriter:root]") != NULL);
+    assert(strstr(cbBuf, "gm_ios_writeback_dedupe_last_wins(") != NULL);
+    assert(strstr(cbBuf, "rdna4IOSPlaneWriterFor:") != NULL);
+    assert(strstr(cbBuf, "_iosPlaneWriters = nil;") != NULL);
+    free(cbBuf);
+
+    FILE *texFp = fopen("../garnet_textures.m", "rb");
+    if (!texFp) texFp = fopen("src/garnet-metal/garnet_textures.m", "rb");
+    assert(texFp != NULL);
+    assert(fseek(texFp, 0, SEEK_END) == 0);
+    long texLen = ftell(texFp);
+    assert(texLen > 0);
+    rewind(texFp);
+    char *texBuf = (char *)malloc((size_t)texLen + 1u);
+    assert(texBuf != NULL);
+    assert(fread(texBuf, 1u, (size_t)texLen, texFp) == (size_t)texLen);
+    texBuf[texLen] = '\0';
+    fclose(texFp);
+    assert(strstr(texBuf, "[cb rdna4IOSPlaneWriterFor:root]") != NULL);
+    assert(strstr(texBuf, "gm_ios_standin_alias_copy_compatible(") != NULL);
+    assert(strstr(texBuf, "gm_ios_emit_standin_alias_copy(") != NULL);
+    assert(strstr(texBuf, "vk.cmd_copy_image(") != NULL || strstr(texBuf, "cmd_copy_image(") != NULL);
+    free(texBuf);
+}
+
 int main(void) {
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
@@ -1208,6 +1323,7 @@ int main(void) {
     test_present_drawable_iosurface_handoff_plan();
     test_issue18_ios_timeout_quarantine_policy_and_source_pins();
     test_managed_upload_rollback_on_helper_end_failure();
+    test_standin_iosurface_plane_alias_key_and_dedupe();
     {
         /* WindowServer must bypass the coalesced shared timeline waiter; non-WS uses it when ready. */
         assert(garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 0, 1ull, 0) == 1);

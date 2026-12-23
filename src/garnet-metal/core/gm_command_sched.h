@@ -273,6 +273,47 @@ static inline bool gm_timeline_signal_is_fresh(
     return true;
 }
 
+/* IOSurface plane alias key: ((uint64_t)ios_id << 32) | plane, or 0 when ios_id == 0. */
+static inline uint64_t gm_ios_plane_alias_key(uint32_t ios_id, uint32_t plane) {
+    if (ios_id == 0u) return 0ull;
+    return ((uint64_t)ios_id << 32) | (uint64_t)plane;
+}
+
+/* Pure alias-compatibility check for two standin texture wrappers over the same
+ * (ios_id, plane): distinct instances, matching geometry/format, both valid VkImages,
+ * and neither on ioaccel_vram, Class 2 _vsOwned, or linear host_import. */
+static inline bool gm_ios_standin_alias_copy_compatible(
+    bool a_has_ios, uint32_t a_ios_id, uint32_t a_plane,
+    const void *a_tex, bool a_has_img, bool a_ioaccel_vram, bool a_vs_owned, bool a_ios_linear,
+    uint64_t a_w, uint64_t a_h, uint32_t a_mtl_fmt,
+    bool b_has_ios, uint32_t b_ios_id, uint32_t b_plane,
+    const void *b_tex, bool b_has_img, bool b_ioaccel_vram, bool b_vs_owned, bool b_ios_linear,
+    uint64_t b_w, uint64_t b_h, uint32_t b_mtl_fmt) {
+    if (!a_tex || !b_tex || a_tex == b_tex) return false;
+    if (a_ioaccel_vram || b_ioaccel_vram) return false;
+    if (a_vs_owned || b_vs_owned) return false;
+    if (a_ios_linear || b_ios_linear) return false;
+    if (!a_has_ios || !b_has_ios) return false;
+    if (a_ios_id == 0u || b_ios_id == 0u) return false;
+    if (gm_ios_plane_alias_key(a_ios_id, a_plane) != gm_ios_plane_alias_key(b_ios_id, b_plane)) return false;
+    if (!a_has_img || !b_has_img) return false;
+    if (a_w != b_w || a_h != b_h) return false;
+    if (a_mtl_fmt != b_mtl_fmt) return false;
+    return true;
+}
+
+/* Returns true when idx is the last occurrence of a non-zero (ios_id, plane) key so
+ * earlier redundant writebacks for that plane in the same command buffer are skipped. */
+static inline bool gm_ios_writeback_dedupe_last_wins(const uint64_t *keys, size_t count, size_t idx) {
+    if (!keys || idx >= count) return false;
+    const uint64_t k = keys[idx];
+    if (k == 0ull) return false;
+    for (size_t j = idx + 1u; j < count; ++j) {
+        if (keys[j] == k) return false;
+    }
+    return true;
+}
+
 /* IOSurface write registration: sets schedule_after_publish = true for BOTH linear & copy-back. */
 void gm_cb_note_iosurface_write(gm_cb_state_t *cb, bool is_linear);
 

@@ -591,6 +591,59 @@ static inline dispatch_queue_t gm_cb_submit_qos_queue(void) {
     return [self initWithQueue:q retainedReferences:YES];
 }
 
+- (void)rdna4NoteIOSPlaneWriter:(RDNA4Texture *)tex GM_OBJC_DIRECT {
+    if (!tex) return;
+    RDNA4Texture *root = tex;
+    while (root->_parentTex) root = root->_parentTex;
+    if (!root->_ios || root->_iosId == 0u || root->_ioAccelSharedVram || root->_vsOwned || root->_iosLinear)
+        return;
+    const uint64_t key = gm_ios_plane_alias_key(root->_iosId, (uint32_t)root->_iosPlane);
+    if (key == 0ull) return;
+    if (!_iosPlaneWriters) _iosPlaneWriters = [NSMapTable strongToStrongObjectsMapTable];
+    if (!_iosPlaneWriterSeq) _iosPlaneWriterSeq = [NSMapTable strongToStrongObjectsMapTable];
+    _iosPlaneWriteSeq++;
+    if (_iosPlaneWriteSeq == 0ull) _iosPlaneWriteSeq = 1ull;
+    [_iosPlaneWriters setObject:root forKey:@(key)];
+    [_iosPlaneWriterSeq setObject:@(_iosPlaneWriteSeq) forKey:@(key)];
+}
+
+- (RDNA4Texture *)rdna4IOSPlaneWriterFor:(RDNA4Texture *)tex GM_OBJC_DIRECT {
+    if (!tex || !_iosPlaneWriters) return nil;
+    RDNA4Texture *root = tex;
+    while (root->_parentTex) root = root->_parentTex;
+    if (!root->_ios || root->_iosId == 0u || root->_ioAccelSharedVram || root->_vsOwned || root->_iosLinear)
+        return nil;
+    const uint64_t key = gm_ios_plane_alias_key(root->_iosId, (uint32_t)root->_iosPlane);
+    if (key == 0ull) return nil;
+    RDNA4Texture *w = [_iosPlaneWriters objectForKey:@(key)];
+    return (w == root) ? nil : w;
+}
+
+- (BOOL)rdna4IOSPlaneAliasSeqPendingFor:(RDNA4Texture *)tex GM_OBJC_DIRECT {
+    RDNA4Texture *writer = [self rdna4IOSPlaneWriterFor:tex];
+    if (!writer || !_iosPlaneWriterSeq) return NO;
+    RDNA4Texture *root = tex;
+    while (root->_parentTex) root = root->_parentTex;
+    const uint64_t key = gm_ios_plane_alias_key(root->_iosId, (uint32_t)root->_iosPlane);
+    NSNumber *wseq = [_iosPlaneWriterSeq objectForKey:@(key)];
+    if (!wseq) return NO;
+    NSNumber *rseq = _iosPlaneReaderSeq ? [_iosPlaneReaderSeq objectForKey:root] : nil;
+    return !rseq || [rseq unsignedLongLongValue] < [wseq unsignedLongLongValue];
+}
+
+- (void)rdna4MarkIOSPlaneAliasCopiedFor:(RDNA4Texture *)tex GM_OBJC_DIRECT {
+    if (!tex) return;
+    RDNA4Texture *root = tex;
+    while (root->_parentTex) root = root->_parentTex;
+    if (!root->_ios || root->_iosId == 0u || !_iosPlaneWriterSeq) return;
+    const uint64_t key = gm_ios_plane_alias_key(root->_iosId, (uint32_t)root->_iosPlane);
+    if (key == 0ull) return;
+    NSNumber *wseq = [_iosPlaneWriterSeq objectForKey:@(key)];
+    if (!wseq) return;
+    if (!_iosPlaneReaderSeq) _iosPlaneReaderSeq = [NSMapTable strongToStrongObjectsMapTable];
+    [_iosPlaneReaderSeq setObject:wseq forKey:root];
+}
+
 - (gm_render_pass_buf_t *)rdna4AcquireRenderPassBuf:(BOOL *)ownedOut GM_OBJC_DIRECT {
     if (!_renderPassBufInUse) {
         if (!_renderPassBuf) {
@@ -1573,6 +1626,10 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     }
     RDNA4Texture *root = t;
     [self rdna4Retain:root];
+    if (root && root->_ios && root->_iosId != 0u && !root->_ioAccelSharedVram &&
+        !root->_vsOwned && !root->_iosLinear) {
+        [self rdna4NoteIOSPlaneWriter:root];
+    }
     gm_cb_track_res_sync(self, root, YES);
     const BOOL isSharedVram = (root && root->_ioAccelSharedVram) ? YES : NO;
     if ([t rdna4IsIOS]) {
@@ -3150,7 +3207,41 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
         if (err) *err = _encErr;
         return NO;
     }
+    /* Worst-case writeback set for commit-time dedupe is bounded by _iow count. */
+    NSUInteger wbCount = _iow.count;
+    uint64_t *wbKeys = NULL;
+    uint8_t *wbSkip = NULL;
+    uint64_t wbKeysStack[64];
+    uint8_t wbSkipStack[64];
+    if (wbCount > 0u && wbCount <= 64u) {
+        wbKeys = wbKeysStack;
+        wbSkip = wbSkipStack;
+    } else if (wbCount > 64u) {
+        wbKeys = (uint64_t *)calloc(wbCount, sizeof(uint64_t));
+        wbSkip = (uint8_t *)calloc(wbCount, sizeof(uint8_t));
+        if (!wbKeys || !wbSkip) { free(wbKeys); free(wbSkip); wbKeys = NULL; wbSkip = NULL; wbCount = 0u; }
+    }
+    if (wbKeys && wbSkip) {
+        NSUInteger wi = 0u;
+        for (RDNA4Texture *t in _iow) {
+            RDNA4Texture *root = t;
+            while (root && root->_parentTex) root = root->_parentTex;
+            if (root && root->_ios && root->_iosId != 0u &&
+                !root->_ioAccelSharedVram && !root->_vsOwned && !root->_iosLinear) {
+                wbKeys[wi] = gm_ios_plane_alias_key(root->_iosId, (uint32_t)root->_iosPlane);
+            } else {
+                wbKeys[wi] = 0ull;
+            }
+            wi++;
+        }
+        for (NSUInteger i = 0u; i < wi; ++i) {
+            if (wbKeys[i] != 0ull && !gm_ios_writeback_dedupe_last_wins(wbKeys, wi, i)) wbSkip[i] = 1u;
+        }
+    }
+    NSUInteger wbi = 0u;
     for (RDNA4Texture *t in _iow) {
+        const NSUInteger wbIdx = wbi++;
+        if (wbSkip && wbIdx < wbCount && wbSkip[wbIdx]) continue;
         RDNA4Texture *root = t;
         while (root && root->_parentTex) root = root->_parentTex;
         if ([_eventFlushed containsObject:t] || (root && [_eventFlushed containsObject:root])) continue;
@@ -3165,6 +3256,8 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
             [self rdna4Fail:rdna4_err(51, @"texture writeback recording failed")];
         }
     }
+    if (wbKeys && wbKeys != wbKeysStack) free(wbKeys);
+    if (wbSkip && wbSkip != wbSkipStack) free(wbSkip);
     if (_encErr) {
         if (_eventSegments.count) [self rdna4FailAllEventSegmentSignalsFrom:0];
         rdna4_event_fail_signals(_pendingEventSignals);
@@ -4269,6 +4362,9 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     [_eventDirty removeAllObjects];
     [_eventFlushed removeAllObjects];
     _iosWritebacks = nil;
+    _iosPlaneWriters = nil;
+    _iosPlaneWriterSeq = nil;
+    _iosPlaneReaderSeq = nil;
     [_argumentIntents removeAllObjects];
     [_argumentSummaryAttempts removeAllObjects];
     [self rdna4CancelDispSlots];
@@ -4937,13 +5033,46 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     }
     [self rdna4FlushEventWrites:_vk];
     if (_encErr) return NO;
+    /* Worst-case writeback set for Metal 4 commit-time dedupe is bounded by _iow count. */
+    NSUInteger m4wbCap = _iow.count;
+    uint64_t *m4wbKeys = NULL;
+    uint8_t *m4wbSkip = NULL;
+    if (m4wbCap > 0u) {
+        m4wbKeys = (uint64_t *)calloc(m4wbCap, sizeof(uint64_t));
+        m4wbSkip = (uint8_t *)calloc(m4wbCap, sizeof(uint8_t));
+        if (!m4wbKeys || !m4wbSkip) { free(m4wbKeys); free(m4wbSkip); m4wbCap = 0u; }
+    }
+    if (m4wbCap > 0u) {
+        NSUInteger wi = 0u;
+        for (RDNA4Texture *t in _iow) {
+            RDNA4Texture *root = t;
+            while (root && root->_parentTex) root = root->_parentTex;
+            if (root && root->_ios && root->_iosId != 0u &&
+                !root->_ioAccelSharedVram && !root->_vsOwned && !root->_iosLinear) {
+                m4wbKeys[wi] = gm_ios_plane_alias_key(root->_iosId, (uint32_t)root->_iosPlane);
+            } else {
+                m4wbKeys[wi] = 0ull;
+            }
+            wi++;
+        }
+        for (NSUInteger i = 0u; i < wi; ++i) {
+            if (m4wbKeys[i] != 0ull && !gm_ios_writeback_dedupe_last_wins(m4wbKeys, wi, i)) m4wbSkip[i] = 1u;
+        }
+    }
+    NSUInteger m4wi = 0u;
     for (RDNA4Texture *t in _iow) {
+        const NSUInteger m4idx = m4wi++;
+        if (m4wbSkip && m4idx < m4wbCap && m4wbSkip[m4idx]) continue;
         if ([_eventFlushed containsObject:t]) continue;
         if (![self rdna4RecordWriteback:t command:_vk forceSync:[t rdna4IsIOS]]) {
             [self rdna4Fail:rdna4_err(51, @"texture writeback recording failed")];
+            free(m4wbKeys);
+            free(m4wbSkip);
             return NO;
         }
     }
+    free(m4wbKeys);
+    free(m4wbSkip);
     if (_vk != VK_NULL_HANDLE && _argumentIntents.count > 0u) {
         rdna4_full_barrier(_vk);
         NSError *sumErr = nil;
