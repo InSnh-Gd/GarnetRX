@@ -345,8 +345,11 @@ void AMDGarnetPrimaryFramebuffer::syncVrrOnlyLocked(GarnetDriver *driver,
         return;
     }
 
-    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-    if (!txn.ok) return;
+    PrimaryLeaseHolder lease(getRegistryEntryID());
+    if (!lease.ensure()) {
+        RDNA4LOG("primary-fb: VRR sync skipped (display lease busy)");
+        return;
+    }
 
     PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-vrr", fMaxDispClkKhz, fMaxDppClkKhz };
     const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
@@ -381,8 +384,11 @@ void AMDGarnetPrimaryFramebuffer::teardownVrrOnlyLocked(GarnetDriver *driver,
     if (!driver || !fActiveOutput.found || !fVrr.active) return;
     if (rdna4dcn::bind(driver) != 0u) return;
 
-    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-    if (!txn.ok) return;
+    PrimaryLeaseHolder lease(getRegistryEntryID());
+    if (!lease.ensure()) {
+        RDNA4LOG("primary-fb: VRR teardown skipped (display lease busy)");
+        return;
+    }
 
     PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-vrroff", fMaxDispClkKhz, fMaxDppClkKhz };
     const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
@@ -494,8 +500,11 @@ void AMDGarnetPrimaryFramebuffer::syncAudioAndVrrLocked(GarnetDriver *driver,
 
     bool audioApplied = false;
     {
-        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-        if (!txn.ok) return;
+        PrimaryLeaseHolder lease(getRegistryEntryID());
+        if (!lease.ensure()) {
+            RDNA4LOG("primary-fb: audio/VRR sync skipped (display lease busy)");
+            return;
+        }
 
         PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-av", fMaxDispClkKhz, fMaxDppClkKhz };
         const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
@@ -540,8 +549,11 @@ void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(GarnetDriver *driver
     if (!fAudio.active && !fVrr.active) return;
     if (rdna4dcn::bind(driver) != 0u) return;
 
-    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-    if (!txn.ok) return;
+    PrimaryLeaseHolder lease(getRegistryEntryID());
+    if (!lease.ensure()) {
+        RDNA4LOG("primary-fb: audio/VRR teardown skipped (display lease busy)");
+        return;
+    }
 
     PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-avoff", fMaxDispClkKhz, fMaxDppClkKhz };
     const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);

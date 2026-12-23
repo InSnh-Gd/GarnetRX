@@ -2418,8 +2418,10 @@ void test_multiblock_hfeeodb_hfscdb_and_eddc_i2c() {
 	memset(b2, 0, 128u);
 	b2[0] = 0x02u; b2[1] = 0x03u;
 	p2 = 4u;
-	b2[p2++] = static_cast<uint8_t>((7u << 5) | 11u); // Ext tag 7, len=11 (ext byte + 10 body bytes)
+	b2[p2++] = static_cast<uint8_t>((7u << 5) | 13u); // Ext tag 7, len=13 (ext byte + 2 reserved + 10 body bytes)
 	b2[p2++] = 0x79u; // HF-SCDB
+	b2[p2++] = 0x00u; // reserved
+	b2[p2++] = 0x00u; // reserved
 	b2[p2++] = 0x01u; // Version 1
 	b2[p2++] = 120u;  // 600 MHz TMDS
 	b2[p2++] = 0x80u; // SCDC_Present

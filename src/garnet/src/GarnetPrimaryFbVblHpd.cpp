@@ -99,12 +99,22 @@ void AMDGarnetPrimaryFramebuffer::setupVblAndHpdTimers() {
         hdrExit = nullptr;
     }
 
+    IOTimerEventSource *wakeRetry = IOTimerEventSource::timerEventSource(
+        this, &AMDGarnetPrimaryFramebuffer::wakeRetryTrampoline);
+    if (wakeRetry && wl->addEventSource(wakeRetry) == kIOReturnSuccess) {
+        wakeRetry->enable();
+    } else if (wakeRetry) {
+        wakeRetry->release();
+        wakeRetry = nullptr;
+    }
+
     bool install = false;
     IOLockLock(fFbLock);
     if (!fWorkLoop && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
         fWorkLoop     = wl;
         fUclkTimer    = uclk;
         fHdrExitTimer = hdrExit;
+        fWakeRetryTimer = wakeRetry;
         IOLockLock(fVblLock);
         fVblTimer = vbl;
         updateVblArmedLocked();
@@ -123,6 +133,7 @@ void AMDGarnetPrimaryFramebuffer::setupVblAndHpdTimers() {
         if (connReplay) { connReplay->cancelTimeout(); connReplay->disable(); wl->removeEventSource(connReplay); connReplay->release(); }
         if (uclk)       { uclk->cancelTimeout();       uclk->disable();       wl->removeEventSource(uclk);       uclk->release(); }
         if (hdrExit)    { hdrExit->cancelTimeout();    hdrExit->disable();    wl->removeEventSource(hdrExit);    hdrExit->release(); }
+        if (wakeRetry)  { wakeRetry->cancelTimeout();  wakeRetry->disable();  wl->removeEventSource(wakeRetry);  wakeRetry->release(); }
         wl->release();
     } else {
         scheduleConnectReplayIfOwed();
@@ -771,6 +782,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
         PrimaryShortHpdRetryState &shortRetry = short_hpd_state_for_gpu(fGpuIndex);
         if (!connected) {
             shortRetry = PrimaryShortHpdRetryState {};
+            fWakeRetryPending = false;
             teardownAudioAndVrrLocked(drv, "hpd-unplug");
             // Clear stale HDR10 request/metadata state on unplug so a newly hotplugged
             // monitor never inherits HDR10 PQ signaling from the unplugged monitor.
@@ -997,6 +1009,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     bool hdcpIsHpo = false, hdcpIsFrl = false;
     const rdna4hdcp::DisplayBinding hdcpBinding = buildHdcpBindingLocked(&hdcpIsHpo, &hdcpIsFrl);
     IOLockUnlock(fFbLock);
+    syncWakeRetry(); // an unplug cancels a pending DPMS wake retry
 
     // Recover any latched level-triggered HPD IRQ (pins 0..3) outside fFbLock.
     rdna4dcn::primaryHpdRecoverAckAll();

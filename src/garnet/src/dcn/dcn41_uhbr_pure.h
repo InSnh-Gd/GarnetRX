@@ -108,6 +108,7 @@ constexpr uint8_t  kDpTp128b132bTps1          = 0x01u;
 constexpr uint8_t  kDpTp128b132bTps2          = 0x02u;
 constexpr uint8_t  kDpTp128b132bTps2Cds       = 0x07u;
 constexpr uint8_t  kLttprModeNonTransparent   = 0xAAu;
+constexpr uint8_t  kLttprModeTransparent      = 0x55u;
 
 // Bounded non-blocking timing constants (DP 2.0 Section 3.5.2.16.1)
 constexpr uint32_t kMaxEqLoops                = 20u;

@@ -433,6 +433,11 @@ struct NakBreaker {
 
 // ---- Per-Display VCP Capability, Coalescing Async Write, & Mute Fallback State -----------------
 
+// A write that found the bus busy, preempted or not ready goes back in the queue, a bounded number
+// of times per value, waiting a little longer each time (3 s in total, longer than a modeset).
+constexpr uint32_t kWriteRetryMax = 5u;
+constexpr uint32_t kWriteRetryStepMs = 200u;
+
 struct VcpChannelState {
     bool supported = false;
     bool pendingDirty = false;
@@ -442,6 +447,8 @@ struct VcpChannelState {
     uint16_t targetValue = 0u;
     uint64_t lastProbeMs = 0u;
     uint64_t lastWriteMs = 0u;
+    uint32_t writeRetries = 0u;
+    uint64_t retryAtMs = 0u;
 };
 
 struct PendingWrite {
@@ -764,6 +771,8 @@ struct DisplayDdcState {
         ch[p].targetValue = val;
         ch[p].cachedValue = val;
         ch[p].pendingDirty = true;
+        ch[p].writeRetries = 0u;
+        ch[p].retryAtMs = 0u;
         ch[p].lastWriteMs = nowMs;
         ch[p].lastProbeMs = nowMs;
         if (outClamped) *outClamped = val;
@@ -780,6 +789,9 @@ struct DisplayDdcState {
 
     bool should_send_save_now(uint64_t nowMs) const {
         if (!commitPending || !breaker.allows_io(nowMs)) return false;
+        for (uint32_t i = 0u; i < kParamCount; ++i) {
+            if (ch[i].supported && ch[i].pendingDirty) return false;
+        }
         if (nowMs < lastCommitRequestMs + kSaveDebounceMs) return false;
         if (lastSaveSentMs != 0u && nowMs < lastSaveSentMs + kSaveDebounceMs) return false;
         return true;
@@ -803,6 +815,7 @@ struct DisplayDdcState {
                 ch[p].pendingDirty = false;
                 continue;
             }
+            if (nowMs < ch[p].retryAtMs) continue;
             if (!breaker.allows_io(nowMs)) return false;
 
             out->param = p;
@@ -851,6 +864,29 @@ struct DisplayDdcState {
         return false;
     }
 
+    // Put a write that never reached the monitor back, unless a newer value is already queued.
+    void requeue_write(ParamId p, uint64_t nowMs) {
+        if (p >= kParamCount || !ch[p].supported || ch[p].pendingDirty ||
+            ch[p].writeRetries >= kWriteRetryMax) {
+            return;
+        }
+        ++ch[p].writeRetries;
+        ch[p].retryAtMs = nowMs + kWriteRetryStepMs * ch[p].writeRetries;
+        ch[p].pendingDirty = true;
+    }
+
+    // Earliest time a requeued write is due; 0 when none is waiting.
+    uint64_t next_write_retry_ms() const {
+        uint64_t due = 0u;
+        for (uint32_t i = 0u; i < kParamCount; ++i) {
+            if (ch[i].supported && ch[i].pendingDirty && ch[i].retryAtMs != 0u &&
+                (due == 0u || ch[i].retryAtMs < due)) {
+                due = ch[i].retryAtMs;
+            }
+        }
+        return due;
+    }
+
     void complete_write(const PendingWrite &w, XferStatus st, uint64_t nowMs,
                         bool *outHdrLockedNow = nullptr,
                         uint32_t *outBridgeTargetNits = nullptr) {
@@ -859,8 +895,13 @@ struct DisplayDdcState {
         if (w.param < kParamCount) {
             ch[w.param].writeInFlight = false;
         }
+        if (is_transient_probe_status(st)) {
+            requeue_write(w.param, nowMs);
+            return;
+        }
         if (st == XferStatus::kOk) {
             if (w.param < kParamCount) {
+                if (!ch[w.param].pendingDirty) ch[w.param].retryAtMs = 0u;
                 ch[w.param].lastWriteMs = nowMs;
                 ch[w.param].lastProbeMs = nowMs;
             }

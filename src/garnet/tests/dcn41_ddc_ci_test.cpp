@@ -1440,7 +1440,57 @@ int test_hdr10_locked_brightness_slider_bridge() {
 
 }  // namespace
 
+static int test_write_retry_after_busy_bus() {
+    DisplayDdcState st {};
+    VcpReply rBr { true, 0u, kVcpBrightness, 0u, 100u, 70u };
+    CHECK(st.apply_continuous_probe(kParamBrightness, rBr, 1000u));
+    PendingWrite pw {};
+
+    // Busy bus: the last value comes back after a short delay and is written.
+    CHECK(st.request_set_param(kParamBrightness, 40u, 2000u));
+    CHECK(st.request_commit(0u));
+    CHECK(st.pop_next_pending_write(2000u, &pw));
+    st.complete_write(pw, XferStatus::kBusy, 2000u);
+    CHECK(!st.ch[kParamBrightness].writeInFlight && st.ch[kParamBrightness].pendingDirty);
+    CHECK(st.next_write_retry_ms() == 2000u + kWriteRetryStepMs);
+    CHECK(!st.pop_next_pending_write(2000u, &pw));
+    CHECK(!st.should_send_save_now(2100u));  // never save while the value is still unwritten
+    CHECK(st.pop_next_pending_write(st.next_write_retry_ms(), &pw));
+    CHECK(pw.wireValue == 40u);
+    st.complete_write(pw, XferStatus::kOk, 2300u);
+    CHECK(!st.ch[kParamBrightness].pendingDirty && st.next_write_retry_ms() == 0u);
+    CHECK(st.should_send_save_now(2300u));
+
+    // A newer value arrives while the write is in flight: only the new one is written.
+    CHECK(st.request_set_param(kParamBrightness, 50u, 3000u));
+    CHECK(st.pop_next_pending_write(3000u, &pw));
+    CHECK(st.request_set_param(kParamBrightness, 60u, 3001u));
+    st.complete_write(pw, XferStatus::kPreempted, 3002u);
+    CHECK(st.pop_next_pending_write(3002u, &pw));
+    CHECK(pw.wireValue == 60u);
+    st.complete_write(pw, XferStatus::kOk, 3050u);
+    CHECK(!st.pop_next_pending_write(9000u, &pw));
+
+    // The same value is retried kWriteRetryMax times, then dropped.
+    CHECK(st.request_set_param(kParamBrightness, 80u, 10000u));
+    uint64_t now = 10000u;
+    uint32_t attempts = 0u;
+    while (st.pop_next_pending_write(now, &pw) && attempts < 100u) {
+        ++attempts;
+        st.complete_write(pw, XferStatus::kNotReady, now);
+        now += 10000u;
+    }
+    CHECK(attempts == 1u + kWriteRetryMax);
+    CHECK(!st.ch[kParamBrightness].writeInFlight && !st.ch[kParamBrightness].pendingDirty);
+    CHECK(!st.breaker.tripped);
+    // A later request starts over.
+    CHECK(st.request_set_param(kParamBrightness, 80u, now));
+    CHECK(st.pop_next_pending_write(now, &pw));
+    return 0;
+}
+
 int main() {
+    if (test_write_retry_after_busy_bus() != 0) return 1;
     if (test_packets_and_checksums() != 0) return 1;
     if (test_capability_gating_mute_fallback_and_hdr10() != 0) return 1;
     if (test_coalescing_throttle_and_breaker() != 0) return 1;

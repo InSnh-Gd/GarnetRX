@@ -934,6 +934,41 @@ void test128b132bTrainingAndPayloadMath() {
 		expect(mock.deniedWrites == 0u, "programUhbrPayload stays 100% inside DCN41 allowlist");
 	}
 
+	// A repeater left in non-transparent mode by 128b/132b training goes back to transparent
+	// before 8b/10b training sets up the link.
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		auto dpcd = makeUhbrDpcd(0x07u, true, 0x03u);
+		dpcd.lttprPresent = true;
+		dpcd.lttprRev = 0x14u;
+		dpcd.lttprRepeaterCount = 2u;
+		dpcd.lttprMaxLaneCount = 4u;
+		dpcd.lttprCodingCap = 0x01u;
+		dpcd.lttprUhbrRates = 0x07u;
+
+		const auto out = makeDpOut();
+		const auto hw = mock.makeHw();
+		const auto hpoHw = rdna4modeset::makeHpoHw(hw);
+		(void)trainUhbrLink(hpoHw, out, dpcd, kDpLinkRateUhbr20, 4u, 0u, 1u);
+		const size_t mark = mock.dpcdWriteLog.size();
+		(void)rdna4modeset::trainDpLink(hw, out, dpcd, 0x1eu, 4u, false);
+		size_t transparentAt = SIZE_MAX, linkCfgAt = SIZE_MAX;
+		for (size_t i = mark; i < mock.dpcdWriteLog.size(); ++i) {
+			const auto &kv = mock.dpcdWriteLog[i];
+			if (kv.first == 0xf0003u && kv.second == 0x55u && transparentAt == SIZE_MAX) transparentAt = i;
+			if (kv.first == 0x0100u && linkCfgAt == SIZE_MAX) linkCfgAt = i;
+		}
+		expect(linkCfgAt != SIZE_MAX && transparentAt < linkCfgAt,
+		       "8b/10b training writes 0xF0003=0x55 before the link configuration");
+
+		MockUhbrDcn plain;
+		plain.initLiveDio4k60();
+		const auto plainHw = plain.makeHw();
+		(void)rdna4modeset::trainDpLink(plainHw, out, makeUhbrDpcd(0x07u, true, 0x03u), 0x1eu, 4u, false);
+		expect(!plain.wroteDpcdAddr(0xf0003u), "no repeater: 0xF0003 is never written");
+	}
+
 	// LT_FAILED immediate abort
 	{
 		MockUhbrDcn mock;
