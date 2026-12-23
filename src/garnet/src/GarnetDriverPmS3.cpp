@@ -361,7 +361,7 @@ void GarnetDriver::systemWillShutdown(IOOptionBits specifier) {
     // 4. Fence n1c user clients with a short bounded drain (skipped when HUNG),
     //    then ALWAYS quarantine permanently so no concurrent submission races teardown.
     if (s5Plan.runN1cDrainWait && bringup.dev != nullptr) {
-        const IOReturn fenceRc = amdgpu::n1c_pm_begin_suspend(bringup, 500u);
+        const IOReturn fenceRc = amdgpu::n1c_pm_begin_suspend(bringup, 500u, /*waitWhileBusy=*/false);
         if (fenceRc != kIOReturnSuccess) {
             RDNA4LOG("s5: n1c drain returned 0x%x — quarantining clients", (unsigned)fenceRc);
         }

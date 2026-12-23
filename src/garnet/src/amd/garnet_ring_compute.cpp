@@ -276,7 +276,12 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
                                 trace_ring::kTraceFlagRetireTimeout);
             }
             if (capNs >= kHangNs) {
-                return hang_from_wait(1u, kMaxSessions, 0u, "kcq-wait-timeout");
+                bool stalled = false;
+                {
+                    ScopedLock hl(gHangLock);
+                    stalled = wait_cap_stalled(gKcqHang, retired, __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE), nowNs);
+                }
+                if (stalled) return hang_from_wait(1u, kMaxSessions, 0u, "kcq-wait-timeout");
             }
             return kIOReturnTimeout;
         }

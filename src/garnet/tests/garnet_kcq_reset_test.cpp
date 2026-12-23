@@ -12,6 +12,7 @@
 #include "amdgpu_mes.h"
 #include "garnet_hang_recovery_pure.h"
 #include "garnet_multisession_pure.h"
+#include "garnet_s3_driver_pure.h"
 #include "garnet_submit_pure.h"
 #include "garnet_telemetry_pure.h"
 
@@ -543,7 +544,8 @@ struct ScopedGfxOffGuard {
 
 volatile uint64_t *kcq_seq_slot() { return &gSeqSlot; }
 uint64_t kcq_seq_read() { return gSeqSlot; }
-uint64_t n1c_now_ns() { return 1ull; }
+uint64_t gNowNs = 1ull;
+uint64_t n1c_now_ns() { return gNowNs; }
 bool n1c_hung() { return gHung; }
 void hang_announce(const char *) { gHung = true; }
 void n1c_video_strike(uint64_t) {}
@@ -553,7 +555,39 @@ bool mes_timeout_seen() { return false; }
 template <class... Args> kern_return_t fake_ok(const Args &...) { return kIOReturnSuccess; }
 template <class... Args> kern_return_t fake_reset(const Args &...) { ++gResets; return kIOReturnSuccess; }
 
+// ---- Fake clock and engine for the wait: one job completes every gJobNs until gStopAt.
+using namespace rdna4native::s1c;
+garnets3::SuspendBarrier gPmBarrier;
+uint64_t gJobNs = 0ull, gNextJobNs = 0ull, gStopAt = 0ull, gSuspendAtNs = 0ull;
+uint64_t gKcqWaitCount = 0ull, gKcqTimeoutCount = 0ull;
+constexpr uint32_t kHdpRingKcq = 1u;
+bool n1c_irq_wait_enabled(const Ctx *) { return false; }
+uint64_t n1c_irq_epoch() { return 0ull; }
+void account_retired_kcq(uint64_t, uint64_t) {}
+void n1c_hdp_invalidate_ring(uint32_t, uint64_t) {}
+bool link_ok(const DeviceContext &) { return false; }
+void n1c_irq_relax(bool, uint64_t, uint64_t, uint64_t) {
+    gNowNs += 10000000ull;
+    if (gJobNs != 0ull && gNowNs >= gNextJobNs && gSeqSlot < gStopAt) {
+        ++gSeqSlot;
+        gNextJobNs += gJobNs;
+    }
+    if (gSuspendAtNs != 0ull && gNowNs >= gSuspendAtNs) (void)gPmBarrier.begin_drain();
+}
+IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId);
+IOReturn hang_from_wait(uint32_t, uint32_t slot, uint32_t id, const char *why) {
+    const IOReturn rc = kcq_recover(why, slot, id);
+    return rc == kIOReturnSuccess ? kIOReturnTimeout : rc;
+}
+uint64_t gfx_seq_read() { return 0ull; }
+IOReturn wait_gfx_seq(uint64_t, uint64_t, uint64_t *) { return kIOReturnSuccess; }
+IOReturn kcq_wait(uint64_t, uint64_t, uint64_t *, const bool *abortFlag = nullptr);
+IOReturn ring_drain(bool, uint64_t, uint64_t, bool suspending = false);
+
 #define AMDGPU_LOG(...) ((void)0)
+#define trace_ring_emit(...) ((void)0)
+#define pcie_link_lost link_ok
+#define pcie_poll_link_lost link_ok
 #define mes_timeout_seen() recover_host::mes_timeout_seen()
 #define mes_reset_legacy_compute_queue fake_reset
 #define cp_compute_mqd_init fake_ok
@@ -567,6 +601,9 @@ template <class... Args> kern_return_t fake_reset(const Args &...) { ++gResets; 
 #undef cp_compute_mqd_init
 #undef mes_reset_legacy_compute_queue
 #undef mes_timeout_seen
+#undef pcie_poll_link_lost
+#undef pcie_link_lost
+#undef trace_ring_emit
 #undef AMDGPU_LOG
 
 // Jobs 1..5 were submitted by session 7 in slot 3 and the queue stopped after job 2.
@@ -612,9 +649,64 @@ void test_one_reset_per_stall() {
     expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnAborted && gResets == 0u,
            "a failed first recovery stops the second waiter");
 }
+
+// `jobs` are queued on an idle ring; one finishes every jobNs, up to job stopAt.
+void queue_jobs(uint64_t jobs, uint64_t jobNs, uint64_t stopAt) {
+    stall();
+    gNowNs = 1000000000ull;
+    gKcqHang = {};
+    hang_kick(gKcqHang, 0u, 0u, gNowNs);
+    gKcqEmitted = jobs;
+    gSeqSlot = 0u;
+    gJobNs = jobNs;
+    gNextJobNs = gNowNs + jobNs;
+    gStopAt = stopAt;
+    gSuspendAtNs = 0ull;
+    gPmBarrier.reset();
+}
+
+void test_busy_queue_is_not_reset() {
+    constexpr uint64_t kMs = 1000000ull;
+    uint64_t retired = 0ull;
+
+    queue_jobs(40u, 100u * kMs, 40u);
+    expect(kcq_wait(40u, kWaitCapNs, &retired) == kIOReturnTimeout && gResets == 0u && !gSession.poisoned,
+           "a capped wait on a busy queue times out without a reset");
+    expect(ring_drain(true, 40u, gNowNs + kBusyDrainCapNs) == kIOReturnSuccess && gResets == 0u,
+           "the longer wait lets 4 s of queued work finish");
+
+    // The queue dies after job 3: reset, and the waiter still sees the timeout.
+    queue_jobs(40u, 100u * kMs, 3u);
+    uint64_t start = gNowNs;
+    expect(ring_drain(true, 40u, gNowNs + kBusyDrainCapNs) == kIOReturnTimeout && gResets == 1u && gSeqSlot == 40u,
+           "a queue that stops is reset once and reported as a timeout");
+    expect(gNowNs - start <= 3u * kWaitCapNs, "a dead queue is found within three capped waits");
+
+    queue_jobs(1000u, 100u * kMs, 1000u);
+    start = gNowNs;
+    expect(ring_drain(true, 1000u, gNowNs + kBusyDrainCapNs) == kIOReturnTimeout && gResets == 0u &&
+           gNowNs - start <= kBusyDrainCapNs + kWaitCapNs, "endless work ends the wait without a reset");
+
+    queue_jobs(1000u, 100u * kMs, 1000u);
+    start = gNowNs;
+    expect(ring_drain(true, 1000u, 0ull) == kIOReturnTimeout && gNowNs - start <= kWaitCapNs + 10u * kMs,
+           "without a deadline only one capped wait is made");
+
+    queue_jobs(1000u, 100u * kMs, 1000u);
+    start = gNowNs;
+    gSuspendAtNs = gNowNs + 500u * kMs;
+    expect(ring_drain(true, 1000u, gNowNs + kBusyDrainCapNs) == kIOReturnTimeout &&
+           gNowNs - start <= kWaitCapNs + 10u * kMs, "a pending suspend ends the longer wait");
+
+    queue_jobs(60u, 100u * kMs, 60u);
+    (void)gPmBarrier.begin_drain();
+    expect(ring_drain(true, 60u, gNowNs + kBusyDrainCapNs, true) == kIOReturnSuccess && gResets == 0u,
+           "the suspend itself waits for queued work");
+}
 } // namespace recover_host
 
 int main() {
+    recover_host::test_busy_queue_is_not_reset();
     recover_host::test_one_reset_per_stall();
     test_mes_compute_reset_wire_layout();
     test_kcq_stall_decision();

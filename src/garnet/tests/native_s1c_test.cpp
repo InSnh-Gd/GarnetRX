@@ -332,6 +332,30 @@ void test_va_index_cs_pm4_and_hang(Suite &s) {
     s.check(hang_detect(hang, 0u, 1u, 1000ull + kHangNs) && hang.hung, "at hang threshold latches hung");
     s.check(hang_rc(false, true) == kTimeout && hang_rc(true, false) == kAborted, "hang return codes");
 
+    // A ring that completes one job every 100 ms is busy for longer than the cap, not hung.
+    hang = Hang{};
+    hang_kick(hang, 0u, 0u, 1000ull);
+    bool everStalled = false;
+    for (uint64_t job = 1u; job <= 40u; ++job) {
+        everStalled |= wait_cap_stalled(hang, job, 41u, 1000ull + job * 100000000ull);
+    }
+    s.check(!everStalled, "40 jobs at 100 ms each are not a hang");
+    const uint64_t lastNs = 1000ull + 40u * 100000000ull;
+    s.check(!wait_cap_stalled(hang, 40u, 41u, lastNs + kHangNs - 1ull), "no hang before 2 s without progress");
+    s.check(wait_cap_stalled(hang, 40u, 41u, lastNs + kHangNs), "2 s without progress is a hang");
+    s.check(!wait_cap_stalled(hang, 41u, 41u, lastNs + kHangNs), "an idle ring is not hung");
+    hang = Hang{};
+    s.check(!wait_cap_stalled(hang, 0u, 1u, coldUptimeNs) && wait_cap_stalled(hang, 0u, 1u, coldUptimeNs + kHangNs),
+            "a wait on an unseeded tracker needs its own 2 s");
+    hang.hung = true;
+    s.check(wait_cap_stalled(hang, 0u, 1u, coldUptimeNs), "a stall found by the poller counts");
+
+    s.check(busy_drain_deadline(true, 5ull) == 5ull + kBusyDrainCapNs &&
+            busy_drain_deadline(false, 5ull) == 0ull, "garnet-busy-drain=0 turns the longer wait off");
+    s.check(busy_drain_continues(1u, 2u, true, 5ull, 6ull) && !busy_drain_continues(2u, 2u, true, 5ull, 6ull) &&
+            !busy_drain_continues(1u, 2u, false, 5ull, 6ull) && !busy_drain_continues(1u, 2u, true, 6ull, 6ull),
+            "a drain ends on completion, on a pending suspend and at its deadline");
+
     uint64_t target = 0u;
     s.check(wait_resolve(RDNA4N_SEQ_LAST, 55u, &target) == kOk && target == 55u, "SEQ_LAST resolves to emitted");
     s.check(wait_resolve(56u, 55u, &target) == kBadArg, "future target rejected");
