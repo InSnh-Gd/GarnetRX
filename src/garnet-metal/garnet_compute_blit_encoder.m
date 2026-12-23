@@ -1143,7 +1143,8 @@ static BOOL gm_compute_indirect_fold_on(void) {
     dispatch_once(&s_once, ^{
         const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
         s_on = gm_indirect_fold_env_enabled(garnet_getenv("GARNET_INDIRECT_FOLD")) &&
-               vk->radv_cmd_begin_dispatch_overflow_v1 && vk->radv_cmd_end_dispatch_overflow_v1 && RDNA4R.cmdPipelineBarrier2 && RDNA4R.bufferAddress;
+               vk->radv_cmd_begin_dispatch_overflow_v1 && vk->radv_cmd_end_dispatch_overflow_v1 &&
+               RDNA4R.cmdPipelineBarrier2 && RDNA4R.bufferAddress;
     });
     return s_on;
 }
@@ -1266,7 +1267,7 @@ static BOOL gm_indirect_fold_pipe(VkPipelineLayout *outLayout, VkPipeline *outPi
     }
     const int rc = vk->radv_cmd_end_dispatch_overflow_v1(_vkCmd);
     [self rdna4ResetComputeCache];
-    if (rc != 0) [_cb rdna4Fail:rdna4_err(63, @"cannot record the over-range indirect dispatch")];
+    if (!bound || rc != 0) [_cb rdna4Fail:rdna4_err(63, @"cannot record the over-range indirect dispatch")];
     return bound && rc == 0;
 }
 
@@ -2103,6 +2104,8 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         }
         rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, effLocal, wholeGrid, 0u);
         if (![self rdna4BindComputeV4Layout:layout dsl:dsl usePush:usePush plan:plan inputs:&cin]) {
+            /* RADV makes the next dispatch conditional after an overflow span; do not submit an unrelated one. */
+            if (indirect) [_cb rdna4Fail:rdna4_err(63, @"cannot bind the indirect dispatch")];
             return;
         }
         VkPipeline pipe = [realPso rdna4V4PipelineForLocal:effLocal multiRegion:NO tgLengths:_tgMemLen tgCount:_slots.tg_count
