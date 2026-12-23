@@ -335,12 +335,14 @@ static BOOL gm_surface_ensure_init(void) {
     return YES;
 }
 
+/* Returns true when nothing is left to write back: the copy completed, or the IOSurface is gone
+ * or no longer fits the entry, so no retry could succeed and keeping it dirty would pin it. */
 static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
     if (!e || !e->iosurface_id || e->opt_img == VK_NULL_HANDLE || !RDNA4R.ok) return false;
     IOSurfaceRef surf = IOSurfaceLookup(e->iosurface_id);
-    if (!surf) return false;
+    if (!surf) return true;
     const RDNA4Fmt *f = rdna4_fmt(e->mtl_fmt);
-    if (!f) { CFRelease(surf); return false; }
+    if (!f) { CFRelease(surf); return true; }
 
     const size_t np = IOSurfaceGetPlaneCount(surf);
     const BOOL multi = (np > 0u);
@@ -353,7 +355,7 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
     const BOOL alignedRow = (f->bpp > 0u && bpr >= tightRow && (bpr % f->bpp) == 0u);
     const size_t stgBpr = alignedRow ? bpr : tightRow;
     const size_t total = stgBpr * h;
-    if (!total || !f->bpp || !w || !h || bpr < tightRow || h > surfH) { CFRelease(surf); return false; }
+    if (!total || !f->bpp || !w || !h || bpr < tightRow || h > surfH) { CFRelease(surf); return true; }
 
     RDNA4Buffer *oldStg = nil;
     pthread_mutex_lock(&g_vsReadbackStgMu);
@@ -463,17 +465,10 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
     return ok;
 }
 
-static void gm_surface_flush_cb(void *ctx, const gm_vram_surf_entry_t *e) {
+/* Write-back callback: false means the VRAM pixels are still unsynced and must be kept. */
+static bool gm_surface_flush_cb(void *ctx, const gm_vram_surf_entry_t *e) {
     (void)ctx;
-    if (e && e->dirty_for_ios) {
-        (void)gm_surface_readback_opt_to_ios(e);
-    }
-}
-
-/* Pressure-eviction writeback callback: returns true ONLY when VRAM->DRAM copy completed. */
-static bool gm_surface_evict_flush_cb(void *ctx, const gm_vram_surf_entry_t *e) {
-    (void)ctx;
-    return gm_surface_readback_opt_to_ios(e);
+    return !e->dirty_for_ios || gm_surface_readback_opt_to_ios(e);
 }
 
 static void gm_imp_cf_release(void *p);
@@ -780,7 +775,7 @@ GARNET_INTERNAL void rdna4_vs_update_vram_pressure(uint32_t level) {
     if (level >= RDNA4N_VRAM_PRESSURE_WARN && gm_vs_cache_class2_over_cap(&g_vsCache)) {
         if (atomic_exchange_explicit(&g_vsPressureEvictQueued, 1, memory_order_acq_rel) == 0) {
             dispatch_async(gm_vs_pressure_evict_queue(), ^{
-                (void)gm_vs_cache_evict_class2_for_pressure(&g_vsCache, gm_surface_evict_flush_cb, NULL);
+                (void)gm_vs_cache_evict_class2_for_pressure(&g_vsCache, gm_surface_flush_cb, NULL);
                 atomic_store_explicit(&g_vsPressureEvictQueued, 0, memory_order_release);
             });
         }

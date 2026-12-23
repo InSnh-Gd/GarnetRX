@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,11 +21,33 @@ extern unsigned rdna4_audit_buffer_destroys(void);
 
 @interface NSObject (RDNA4PrivateCommit)
 - (BOOL)commitAndWaitUntilSubmitted;
+- (instancetype)initWithAcceleratorPort:(uint32_t)port;
+- (void)setCompletionQueue:(dispatch_queue_t)queue;
 @end
 
 static BOOL classifiedFrame(id object, SEL selector) {
     (void)object; (void)selector;
     return YES;
+}
+
+// The generic -init path crashes at texture release on a live accelerator.
+static id<MTLDevice> createGarnetDevice(Class cls) {
+    id<MTLDevice> device = nil;
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (iokit) {
+        void *(*matching)(const char *) = (void *(*)(const char *))dlsym(iokit, "IOServiceMatching");
+        uint32_t (*service)(uint32_t, void *) =
+            (uint32_t (*)(uint32_t, void *))dlsym(iokit, "IOServiceGetMatchingService");
+        int (*release)(uint32_t) = (int (*)(uint32_t))dlsym(iokit, "IOObjectRelease");
+        void *match = matching && service ? matching("GarnetAccelerator") : NULL;
+        uint32_t port = match ? service(0u /* kIOMainPortDefault */, match) : 0u;
+        if (port) {
+            if ([cls instancesRespondToSelector:@selector(initWithAcceleratorPort:)])
+                device = [[cls alloc] initWithAcceleratorPort:port];
+            if (release) release(port);
+        }
+    }
+    return device ?: [[cls alloc] init];
 }
 
 static _Atomic unsigned released, callbacks;
@@ -72,7 +95,7 @@ int main(int argc, const char *argv[]) {
             fprintf(stderr, "FAIL bundle: %s\n", error.description.UTF8String);
             return 1;
         }
-        id<MTLDevice> device = [[objc_getClass("GarnetDevice") alloc] init];
+        id<MTLDevice> device = createGarnetDevice(objc_getClass("GarnetDevice"));
         if (argc == 4) {
             __weak id<MTLTexture> weakTexture;
             BOOL stagingLifetime = YES;
@@ -103,6 +126,8 @@ int main(int argc, const char *argv[]) {
         }
         id<MTLCommandQueue> queue = [device newCommandQueue];
         if (!device || !queue) return 1;
+        dispatch_queue_t completionQueue = dispatch_queue_create("test.completion", DISPATCH_QUEUE_SERIAL);
+        [(id)queue setCompletionQueue:completionQueue];
         dispatch_semaphore_t completed = dispatch_semaphore_create(0);
         dispatch_semaphore_t scheduled = dispatch_semaphore_create(0);
         __block MTLCommandBufferStatus status;
@@ -175,9 +200,6 @@ int main(int argc, const char *argv[]) {
             }
         }
         // The callback can precede release of the completion block's strong capture.
-        Ivar completionIvar = class_getInstanceVariable([queue class], "_cq");
-        if (!completionIvar) return 1;
-        dispatch_queue_t completionQueue = object_getIvar(queue, completionIvar);
         dispatch_sync(completionQueue, ^{});
         unsigned submits = rdna4_audit_submission_count(), waits = rdna4_audit_wait_count();
         unsigned destroys = rdna4_audit_fence_destroys(), frees = rdna4_audit_command_frees();
@@ -209,11 +231,17 @@ int main(int argc, const char *argv[]) {
                privateWaitReturned, (unsigned long)privateReturnStatus, waitAtSchedule);
         if (unresolved) {
             id<MTLCommandQueue> otherQueue = [device newCommandQueue];
+            [(id)otherQueue setCompletionQueue:completionQueue];
             dispatch_semaphore_t rejected = dispatch_semaphore_create(0);
             __block BOOL rejectedWithError = NO;
             @autoreleasepool {
                 id<MTLCommandBuffer> later = [otherQueue commandBuffer];
                 [(id)later rdna4Retain:[RDNA4LifetimeSentinel new]];
+                // Command buffers are allocated on first use, so record something to have one to free.
+                id<MTLBlitCommandEncoder> laterEncoder = [later blitCommandEncoder];
+                [laterEncoder fillBuffer:[device newBufferWithLength:256 options:MTLResourceStorageModeShared]
+                                   range:NSMakeRange(0, 256) value:7];
+                [laterEncoder endEncoding];
                 [later addCompletedHandler:^(id<MTLCommandBuffer> cb) {
                     rejectedWithError = cb.status == MTLCommandBufferStatusError && cb.error != nil;
                     atomic_fetch_add(&callbacks, 1);
@@ -223,7 +251,7 @@ int main(int argc, const char *argv[]) {
                 if (dispatch_semaphore_wait(rejected, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) _exit(1);
                 [later waitUntilCompleted];
             }
-            dispatch_sync((dispatch_queue_t)object_getIvar(otherQueue, completionIvar), ^{});
+            dispatch_sync(completionQueue, ^{});
             BOOL blocked = rejectedWithError && atomic_load(&callbacks) == 2 &&
                 rdna4_audit_submission_count() == submits && rdna4_audit_wait_count() == waits &&
                 atomic_load(&released) == releaseCount + 1 &&

@@ -691,7 +691,19 @@ static void test_ext_wait_list_and_ioaccel_publish_policy(void) {
     assert(!rdna4mtl4_ioaccel_publish_on_retire(false, false, true));
 }
 
+static void test_fault_stops_queue(void) {
+    assert(!rdna4mtl4_fault_stops_queue(VK_SUCCESS, true));
+    assert(rdna4mtl4_fault_stops_queue(VK_ERROR_DEVICE_LOST, false));
+    assert(rdna4mtl4_fault_stops_queue(VK_ERROR_DEVICE_LOST, true));
+    assert(!rdna4mtl4_fault_stops_queue(VK_TIMEOUT, false));
+    assert(!rdna4mtl4_fault_stops_queue(VK_ERROR_UNKNOWN, false));
+    assert(!rdna4mtl4_fault_stops_queue(VK_ERROR_OUT_OF_HOST_MEMORY, true));
+    assert(!rdna4mtl4_fault_stops_queue(VK_ERROR_OUT_OF_DEVICE_MEMORY, true));
+    assert(rdna4mtl4_fault_stops_queue(VK_ERROR_UNKNOWN, true));
+}
+
 int main(void) {
+    test_fault_stops_queue();
     test_reset_does_not_recycle_live_buffers();
     test_reset_invalidates_old_recordings_only_in_its_pool();
     test_address_range_must_fit_one_registered_buffer();

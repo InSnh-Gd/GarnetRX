@@ -2079,6 +2079,10 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 
     if (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) gm_wc_sfence();
     VkResult sr = vk->queue_submit(useComp ? RDNA4R.coreDev.compute_q : RDNA4R.q, 1u, &si, fence);
+    if ((sr == VK_ERROR_OUT_OF_HOST_MEMORY || sr == VK_ERROR_OUT_OF_DEVICE_MEMORY) && sigSem != VK_NULL_HANDLE) {
+        atomic_fetch_sub_explicit(useComp ? &_q->_sched.compute_signal_seq : &_q->_sched.gfx_signal_seq,
+                                  1ull, memory_order_acq_rel);
+    }
     if (useComp) rdna4_compute_qunlock();
     else rdna4_qunlock();
     if (_q) {
@@ -2311,6 +2315,10 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 
     if (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) gm_wc_sfence();
     VkResult sr = vk->queue_submit(useComp ? RDNA4R.coreDev.compute_q : RDNA4R.q, 1u, &si, VK_NULL_HANDLE);
+    if (sr == VK_ERROR_OUT_OF_HOST_MEMORY || sr == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        atomic_fetch_sub_explicit(useComp ? &_q->_sched.compute_signal_seq : &_q->_sched.gfx_signal_seq,
+                                  1ull, memory_order_acq_rel);
+    }
     if (useComp) rdna4_compute_qunlock();
     else rdna4_qunlock();
     if (sr == VK_SUCCESS) {
@@ -3054,6 +3062,33 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     return gm_cb_needs_display_pipe_sync(ws ? true : false, hasNonIoAccelDisp ? true : false) ? YES : NO;
 }
 
+/* A failed commit still retires, off the committing thread, so completion handlers run. While the
+ * device is healthy it takes the queue's last submitted timeline point, like an empty command
+ * buffer, and so completes behind the buffers committed before it. */
+- (void)rdna4RetireFailedCommit GM_OBJC_DIRECT {
+    RDNA4CommandQueue *queue = _q;
+    uint64_t point = 0ull;
+    BOOL compute = NO;
+    if (queue) pthread_mutex_lock(&queue->_commitMu);
+    if (queue && RDNA4R.ok && !gm_vk_is_quarantined(&RDNA4R.coreDev)) {
+        compute = [queue rdna4OrderLastWasCompute];
+        point = atomic_load_explicit(compute ? &queue->_sched.compute_signal_seq
+                                             : &queue->_sched.gfx_signal_seq, memory_order_acquire);
+    }
+    if (point != 0ull) {
+        _core.signal_val = point;
+        _core.uses_compute_queue = compute;
+        [queue rdna4EnqueueTimelineRetire:self signalVal:point isCompute:compute];
+    } else {
+        dispatch_queue_t retireQ = gm_cb_retire_dispatch_queue();
+        dispatch_async(retireQ, ^{ [self rdna4RetireCompletedOnQueue:retireQ]; });
+    }
+    if (queue) {
+        gm_cb_submitted_locked(self);
+        pthread_mutex_unlock(&queue->_commitMu);
+    }
+}
+
 - (BOOL)rdna4Finish:(NSError **)err {
     if (RDNA4R.ok && (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF)) gm_wc_sfence();
     RDNA4CommandQueue *queue = _q;
@@ -3104,10 +3139,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                               gm_cb_compute_display_pipe_sync(self, NO) ? true : false,
                               memory_order_release);
         dispatch_block_t submit = ^{
-            if (![self rdna4SubmitCommitted:NULL]) {
-                gm_cb_submitted(self);
-                [self rdna4RetireCompleted];
-            }
+            if (![self rdna4SubmitCommitted:NULL]) [self rdna4RetireFailedCommit];
         };
         dispatch_queue_t executor = gm_cb_submit_qos_queue();
         if (prior) dispatch_group_notify(prior, executor, submit);
@@ -3115,7 +3147,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
         return YES;
     }
     BOOL submitted = [self rdna4SubmitCommitted:err];
-    if (!submitted) gm_cb_submitted(self);
+    if (!submitted) [self rdna4RetireFailedCommit];
     return submitted;
 }
 
@@ -3785,6 +3817,11 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                     heldManagedSubmitMu = NO;
                 }
                 [self rdna4Fail:rdna4_err(52, [NSString stringWithFormat:@"submit failed: %d", r])];
+                if (_core.submit_indeterminate) {
+                    /* The GPU may still use this buffer's resources: keep them. */
+                    _gpuRetireUnresolved = YES;
+                    rdna4_quarantine(self, r);
+                }
                 [self rdna4FailMetal4FenceUpdates:r];
                 rdna4_event_fail_signals(_pendingEventSignals);
                 gm_cb_signal_available(self);
