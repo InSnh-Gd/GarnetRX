@@ -83,6 +83,8 @@ typedef struct {
     bool fail_augmented_swapchain_create;
     VkFormat last_storage_color_format;
     int fail_submit_countdown;
+    bool fences_time_out;
+    int app_sem_waits;
     mock_present_record_t presents[64];
     int present_count;
 
@@ -214,8 +216,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL m_AcquireNextImageKHR(
     *idx = g_mock.next_acquire_idx;
     return g_mock.next_acquire_result;
 }
+#define MOCK_APP_SEM ((VkSemaphore)(uintptr_t)0xA99u)
+
+static void count_app_sem_waits(uint32_t count, const VkSemaphore *semaphores) {
+    for (uint32_t i = 0; i < count; ++i)
+        if (semaphores[i] == MOCK_APP_SEM) g_mock.app_sem_waits++;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL m_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi) {
     (void)q;
+    count_app_sem_waits(pi->waitSemaphoreCount, pi->pWaitSemaphores);
     assert(pi != NULL && pi->swapchainCount == 1u);
     assert(g_mock.present_count < 64);
     mock_present_record_t *rec = &g_mock.presents[g_mock.present_count++];
@@ -425,7 +435,7 @@ static VKAPI_ATTR void VKAPI_CALL m_DestroyFence(VkDevice d, VkFence f, const Vk
     (void)d; (void)f; (void)a; g_mock.live_fences--;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL m_WaitFences(VkDevice d, uint32_t c, const VkFence *f, VkBool32 all, uint64_t t) {
-    (void)d; (void)c; (void)f; (void)all; (void)t; return VK_SUCCESS;
+    (void)d; (void)c; (void)f; (void)all; (void)t; return g_mock.fences_time_out ? VK_TIMEOUT : VK_SUCCESS;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL m_ResetFences(VkDevice d, uint32_t c, const VkFence *f) {
     (void)d; (void)c; (void)f; return VK_SUCCESS;
@@ -438,8 +448,9 @@ static VKAPI_ATTR void VKAPI_CALL m_DestroySem(VkDevice d, VkSemaphore s, const 
     (void)d; (void)s; (void)a; g_mock.live_sems--;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL m_QueueSubmit(VkQueue q, uint32_t cnt, const VkSubmitInfo *si, VkFence f) {
-    (void)q; (void)cnt; (void)si; (void)f;
+    (void)q; (void)f;
     g_mock.total_submit_calls++;
+    for (uint32_t i = 0; i < cnt; ++i) count_app_sem_waits(si[i].waitSemaphoreCount, si[i].pWaitSemaphores);
     for (int i = 0; i < 16; ++i) {
         if (g_mock.mappings[i].ptr != NULL) {
             *g_mock.mappings[i].ptr = g_mock.next_stats;
@@ -835,6 +846,59 @@ static void test_fallback_without_optional_extensions(const char *profiles_path)
     mock_assert_zero_leaks();
 }
 
+/* A binary semaphore may be waited once per signal, also when the 50 ms analysis wait times out. */
+static void test_fence_timeout_waits_app_semaphore_once(const char *profiles_path) {
+    mock_reset(0u, false, false);
+
+    garnet_afmf_runtime_overrides_t ov = {
+        .env_afmf = "",
+        .profiles_path = profiles_path,
+        .bundle_id = "com.example.AllowedGame",
+        .exec_path = "/Applications/AllowedGame.app/Contents/MacOS/AllowedGame",
+        .clock_fn = mock_clock_now,
+        .recover_stable_frames_override = 1u,
+    };
+    garnet_afmf_set_runtime_overrides(&ov);
+
+    test_session_t s;
+    session_begin(&s, false, false);
+
+    VkSwapchainCreateInfoKHR sci = {0};
+    sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    sci.minImageCount = 3u;
+    sci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    sci.imageExtent = (VkExtent2D){ 1920u, 1080u };
+    VkSwapchainKHR sc = VK_NULL_HANDLE;
+    assert(s.create_sc(s.dev, &sci, NULL, &sc) == VK_SUCCESS);
+
+    uint32_t img_idx = 0u;
+    const VkSemaphore app_sem = MOCK_APP_SEM;
+    VkPresentInfoKHR pi = {0};
+    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    pi.waitSemaphoreCount = 1u;
+    pi.pWaitSemaphores = &app_sem;
+    pi.swapchainCount = 1u;
+    pi.pSwapchains = &sc;
+    pi.pImageIndices = &img_idx;
+
+    g_mock_clock_ns = UINT64_C(2000000000);
+    /* Seed, one good frame, two frames with the GPU stuck, one recovered frame. */
+    for (int f = 0; f < 5; ++f) {
+        g_mock.fences_time_out = f == 2 || f == 3;
+        g_mock.present_count = 0;
+        g_mock.app_sem_waits = 0;
+        assert(s.present((VkQueue)&g_mock.gfx_q, &pi) == VK_SUCCESS);
+        assert(g_mock.app_sem_waits == 1);
+        if (g_mock.fences_time_out) assert(g_mock.present_count == 1);
+        g_mock_clock_ns += UINT64_C(16666667);
+    }
+    g_mock.fences_time_out = false;
+
+    s.destroy_sc(s.dev, sc, NULL);
+    session_end(&s);
+    mock_assert_zero_leaks();
+}
+
 #include <math.h>
 #include "../garnet-fx/garnet_mlfg.h"
 
@@ -1163,6 +1227,7 @@ int main(void) {
     test_symlink_profiles_refused(profiles_path, sym_path);
     test_allowlisted_steady_cut_and_resize(profiles_path);
     test_fallback_without_optional_extensions(profiles_path);
+    test_fence_timeout_waits_app_semaphore_once(profiles_path);
     test_ml_backend_receives_measured_dt_seconds(profiles_path);
     test_format_matching_suboptimal_and_fallback(profiles_path);
     test_fx_host_features_framegen_off_and_multi_swapchain(profiles_path, dir_buf);

@@ -54,6 +54,7 @@ typedef struct afmf_swapchain {
     bool resources_ready;
     bool has_prev_frame;
     bool prep_fence_pending;
+    bool analysis_fence_pending; /* The last analysis submit outlived its wait. */
     float display_refresh_hz;
 
     garnet_afmf_guard_config guard_cfg;
@@ -758,6 +759,7 @@ static void afmf_destroy_swapchain_resources(afmf_swapchain_t *sc) {
     sc->desc_pool = VK_NULL_HANDLE;
     sc->cmd_pool = VK_NULL_HANDLE;
     sc->analysis_fence = VK_NULL_HANDLE;
+    sc->analysis_fence_pending = false;
     sc->prep_fence = VK_NULL_HANDLE;
     sc->acquire_sem = VK_NULL_HANDLE;
     sc->analysis_done_sem = VK_NULL_HANDLE;
@@ -1137,6 +1139,14 @@ static bool afmf_submit_analysis(
     VkQueue submit_q = dev->compute_queue ? dev->compute_queue : fallback_queue;
     if (!submit_q) return false;
 
+    /* Do not reuse the command buffer and fence of an analysis that is still running. */
+    if (sc->analysis_fence_pending) {
+        if (dev->next_wait_fences(dev->device, 1u, &sc->analysis_fence, VK_TRUE, UINT64_C(50000000)) != VK_SUCCESS) {
+            return false;
+        }
+        sc->analysis_fence_pending = false;
+    }
+
     VkCommandBuffer cmd = sc->cmd_analysis;
     dev->next_reset_cmd_buf(cmd, 0u);
     VkCommandBufferBeginInfo bi = {0};
@@ -1244,7 +1254,12 @@ static bool afmf_submit_analysis(
     if (r != VK_SUCCESS) return false;
 
     if (dev->next_wait_fences(dev->device, 1u, &sc->analysis_fence, VK_TRUE, UINT64_C(50000000)) != VK_SUCCESS) {
-        return false;
+        /* The wait semaphores are consumed by the submit, so the caller must not wait on them again. The results
+         * are not there yet: report a scene cut, which skips interpolation. */
+        sc->analysis_fence_pending = true;
+        out_metrics->flow_confidence = 0.0f;
+        out_metrics->scd_triggered = true;
+        return true;
     }
 
     garnet_afmf_gpu_stats_t s = *sc->stats_mapped;
