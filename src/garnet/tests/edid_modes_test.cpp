@@ -80,6 +80,30 @@ bool contains_mode(const rdna4edidmodes::ModeList &list, uint32_t w, uint32_t h)
 }  // namespace
 
 int main() {
+	// CTA-861 8K and DCI 4Kp100 timings (values as listed by Linux drm_edid.c and edid-decode).
+	{
+		struct Row { uint8_t vic; uint32_t hb, hfp, vb, vfp, htotal, vtotal, hz; };
+		static const Row rows[] = {
+			{ 195u, 3120u, 2352u, 80u, 16u, 10800u, 4400u, 25u },
+			{ 196u, 1320u,  552u, 80u, 16u,  9000u, 4400u, 30u },
+			{ 198u, 3120u, 2352u, 80u, 16u, 10800u, 4400u, 50u },
+			{ 199u, 1320u,  552u, 80u, 16u,  9000u, 4400u, 60u },
+			{ 218u, 1184u,  800u, 90u,  8u,  5280u, 2250u, 100u },
+		};
+		for (const Row &r : rows) {
+			rdna4edidmodes::DetailedTiming t {};
+			expect(rdna4edidmodes::ctaVicTiming(r.vic, t), "8K / DCI 4K VIC is known");
+			expect_u("hBlank", t.hBlank, r.hb);
+			expect_u("hSyncOffset", t.hSyncOffset, r.hfp);
+			expect_u("vBlank", t.vBlank, r.vb);
+			expect_u("vSyncOffset", t.vSyncOffset, r.vfp);
+			expect_u("pixel clock = htotal * vtotal * refresh", t.pixelClockHz,
+			         static_cast<uint64_t>(r.htotal) * r.vtotal * r.hz);
+			expect_u("htotal", t.width + t.hBlank, r.htotal);
+			expect_u("vtotal", t.height + t.vBlank, r.vtotal);
+		}
+	}
+
 	// Null / short / corrupt EDID falls back cleanly to console geometry.
 	{
 		rdna4edidmodes::ModeList list {};
