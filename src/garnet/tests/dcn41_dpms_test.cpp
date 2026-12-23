@@ -476,6 +476,33 @@ int main() {
 		       "hdmiTmdsWake detects OPTC underflow and reports failure");
 	}
 
+	// ---- HDMI wake: above 340 MHz TMDS the fast wake is not enough (SCDC must be rewritten) ----
+	{
+		auto saved = [](uint32_t pclkKhz, uint8_t deepColorRatio, bool y420) {
+			HdmiSavedState s {};
+			s.valid = true;
+			s.pixelClockKhz = pclkKhz;
+			s.deepColorRatio = deepColorRatio;
+			s.isYCbCr420 = y420;
+			return s;
+		};
+		expect(hdmi_saved_tmds_khz(saved(297000u, 2u, false)) == 445500u &&
+		       hdmi_saved_tmds_khz(saved(297000u, 1u, false)) == 371250u &&
+		       hdmi_saved_tmds_khz(saved(594000u, 0u, true)) == 297000u,
+		       "saved HDMI TMDS clock follows deep color and 4:2:0");
+		expect(hdmi_wake_requires_full_retrain(saved(594000u, 0u, false)),
+		       "594 MHz 8 bpc wake needs the full modeset");
+		expect(!hdmi_wake_requires_full_retrain(saved(297000u, 0u, false)) &&
+		       !hdmi_wake_requires_full_retrain(saved(340000u, 0u, false)),
+		       "TMDS up to 340 MHz keeps the fast wake");
+		expect(hdmi_wake_requires_full_retrain(saved(297000u, 2u, false)),
+		       "297 MHz 12 bpc (445.5 MHz TMDS) wake needs the full modeset");
+		expect(!hdmi_wake_requires_full_retrain(saved(594000u, 0u, true)),
+		       "594 MHz 4:2:0 8 bpc (297 MHz TMDS) keeps the fast wake");
+		expect(!hdmi_wake_requires_full_retrain(HdmiSavedState {}),
+		       "no saved state asks for nothing: the fast wake refuses it by itself");
+	}
+
 	// ---- HDMI 2.1 FRL fail-closed refusal (zero HPO / register / DMUB writes) ----
 	{
 		MockDpms mock;

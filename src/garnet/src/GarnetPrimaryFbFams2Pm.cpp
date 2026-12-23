@@ -1022,6 +1022,13 @@ void AMDGarnetPrimaryFramebuffer::finishColdWakeUnlocked(GarnetDriver *driver, b
     publishTimingRangeProperty();
 }
 
+// `garnet-hdmi-wake-retrain=0` keeps the fast wake for HDMI links above 340 MHz TMDS.
+static bool hdmi_wake_retrain_boot_arg_allowed() {
+    uint32_t arg = 1u;
+    const bool present = PE_parse_boot_argn("garnet-hdmi-wake-retrain", &arg, sizeof(arg));
+    return rdna4dpms::boot_arg_enabled(present, arg);
+}
+
 IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                                                       bool *coldWokeOut,
                                                       bool *coldHdrActiveOut) {
@@ -1227,6 +1234,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                         } else {
                             needFullRetrain = true;
                         }
+                    } else if (!needFullRetrain && kind == rdna4dpms::OutputKind::HdmiTmds &&
+                               hdmi_wake_retrain_boot_arg_allowed() &&
+                               rdna4dpms::hdmi_wake_requires_full_retrain(fDpmsSavedHdmi)) {
+                        RDNA4LOG("primary-fb: HDMI TMDS DPMS WAKE otg=%u tmds=%u kHz -> full modeset (SCDC)",
+                                 fActiveOutput.otg, rdna4dpms::hdmi_saved_tmds_khz(fDpmsSavedHdmi));
+                        needFullRetrain = true;
                     } else if (!needFullRetrain && kind == rdna4dpms::OutputKind::HdmiTmds) {
                         const rdna4dpms::HdmiWakeResult wr =
                             rdna4dpms::hdmiTmdsWake(hw, fActiveOutput, fDpmsSavedHdmi);

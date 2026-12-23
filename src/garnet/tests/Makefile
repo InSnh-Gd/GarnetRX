@@ -269,7 +269,7 @@ $(BUILD)/garnet_irq_wait_test: garnet_irq_wait_test.cpp $(SRC)/amd/garnet_irq_wa
 $(BUILD)/dcn41_vbl_irq_test: dcn41_vbl_irq_test.cpp $(SRC)/dcn/dcn41_vbl_irq_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) dcn41_vbl_irq_test.cpp -o $@
 
-$(BUILD)/dcn41_dpms_test: dcn41_dpms_test.cpp $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/dcn41_ddc_pad_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+$(BUILD)/dcn41_dpms_test: dcn41_dpms_test.cpp $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn_hdmi_y420_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/dcn41_ddc_pad_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) dcn41_dpms_test.cpp -o $@
 
 $(BUILD)/garnet_power_policy_test: garnet_power_policy_test.cpp $(SRC)/amd/garnet_power_policy_pure.h $(SRC)/amd/garnet_compute_power_pure.h $(SRC)/amd/garnet_vcn_control_pure.h | $(BUILD)

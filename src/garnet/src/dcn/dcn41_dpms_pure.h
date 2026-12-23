@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "dcn41_ddc_pad_pure.h"
+#include "dcn_hdmi_y420_pure.h"
 #include "dcn41_modeset.h"
 
 namespace rdna4dpms {
@@ -636,6 +637,18 @@ inline OffResult hdmiTmdsOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 	return res;
 }
 
+// TMDS character clock of the saved link: deep color and 4:2:0 make it differ from the pixel clock.
+inline uint32_t hdmi_saved_tmds_khz(const HdmiSavedState &saved) {
+	const uint8_t bpc = (saved.deepColorRatio == 2u) ? 12u : ((saved.deepColorRatio == 1u) ? 10u : 8u);
+	return rdna4hdmi420::tmds_char_rate_khz(saved.pixelClockKhz, bpc, saved.isYCbCr420);
+}
+
+// Above 340 MHz TMDS the sink needs SCDC TMDS_Config, and it clears that once the TMDS clock has
+// been absent for more than 100 ms. hdmiTmdsWake() does not write SCDC; the full modeset does.
+inline bool hdmi_wake_requires_full_retrain(const HdmiSavedState &saved) {
+	return saved.valid && hdmi_saved_tmds_khz(saved) > rdna4hdmi420::kHdmi14TmdsMaxKhz;
+}
+
 struct HdmiWakeResult {
 	bool ok { false };
 	bool pixelClockSet { false };
@@ -676,15 +689,7 @@ inline HdmiWakeResult hdmiTmdsWake(const rdna4modeset::Hw &hw, const rdna4aux::A
 	const uint8_t encMode = tmds_encoder_mode(saved.digMode);
 	const uint8_t miscInfo = saved.isYCbCr420 ? 0x04u : 0u; // PIXEL_CLOCK_V7_MISC_YUV420_MODE
 	const uint8_t dcRatio = (saved.deepColorRatio <= 2u) ? saved.deepColorRatio : 0u;
-	uint32_t tmdsKhz = saved.pixelClockKhz;
-	if (saved.isYCbCr420) {
-		const uint32_t bpc = (dcRatio == 2u) ? 12u : ((dcRatio == 1u) ? 10u : 8u);
-		tmdsKhz = static_cast<uint32_t>((static_cast<uint64_t>(saved.pixelClockKhz) * bpc + 15ULL) / 16ULL);
-	} else if (dcRatio == 1u) {
-		tmdsKhz = static_cast<uint32_t>((static_cast<uint64_t>(saved.pixelClockKhz) * 10ULL + 7ULL) / 8ULL);
-	} else if (dcRatio == 2u) {
-		tmdsKhz = static_cast<uint32_t>((static_cast<uint64_t>(saved.pixelClockKhz) * 12ULL + 7ULL) / 8ULL);
-	}
+	const uint32_t tmdsKhz = hdmi_saved_tmds_khz(saved);
 	if (tmdsKhz == 0u || tmdsKhz > kHdmiTmdsMaxPixelClockKhz) return res;
 
 	// 1. DMUB SET_PIXEL_CLOCK
