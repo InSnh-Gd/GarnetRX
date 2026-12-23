@@ -66,7 +66,7 @@ inline constexpr uint32_t kPm4OpDispatchMeshDirect           = 0x4Eu; /* 5 DW (h
 
 /* Context registers (0x028000..0x02FFFF) */
 inline constexpr uint32_t kRegVgtLsHsConfig                  = 0x00028B58u;
-inline constexpr uint32_t kRegVgtTfParam                     = 0x00028B6Cu;
+inline constexpr uint32_t kRegVgtTfParam                     = 0x00028AA4u;
 inline constexpr uint32_t kRegVgtGsInstanceCnt               = 0x00028B3Cu;
 inline constexpr uint32_t kRegVgtGsMaxVertOut                = 0x00028B38u;
 
@@ -76,10 +76,10 @@ inline constexpr uint32_t kRegSpiShaderGsMeshletExpAlloc     = 0x0000B2B4u;
 inline constexpr uint32_t kRegSpiShaderGsMeshletCtrl         = 0x0000B2B8u;
 
 /* Uconfig registers (0x030000..0x03FFFF) */
-inline constexpr uint32_t kRegVgtHsOffchipParam              = 0x00030934u;
 inline constexpr uint32_t kRegVgtTfRingSize                  = 0x00030938u;
-inline constexpr uint32_t kRegVgtTfMemoryBase                = 0x0003093Cu;
-inline constexpr uint32_t kRegVgtTfMemoryBaseHi              = 0x00030940u;
+inline constexpr uint32_t kRegVgtHsOffchipParam              = 0x0003093Cu;
+inline constexpr uint32_t kRegVgtTfMemoryBase                = 0x00030940u;
+inline constexpr uint32_t kRegVgtTfMemoryBaseHi              = 0x0003099Cu;
 inline constexpr uint32_t kRegGeCntl                         = 0x0003096Cu;
 inline constexpr uint32_t kRegVgtPrimitiveIdEn               = 0x00030988u;
 
@@ -92,10 +92,10 @@ inline constexpr uint32_t kVgtStagesGsW32En                  = (1u << 22);
 inline constexpr uint32_t kVgtStagesNggWaveIdEn              = (1u << 24);
 inline constexpr uint32_t kVgtStagesPrimgenPassthruNoMsg     = (1u << 26);
 
-/* GFX12 VGT_TF_PARAM (0x028B6C) bitfields */
-inline constexpr uint32_t kVgtTfTypeQuad                     = 0u;
+/* GFX12 VGT_TF_PARAM (0x028AA4) bitfields (verified against Mesa gfx12.json) */
+inline constexpr uint32_t kVgtTfTypeIsoline                  = 0u;
 inline constexpr uint32_t kVgtTfTypeTri                      = 1u;
-inline constexpr uint32_t kVgtTfTypeIsoline                  = 2u;
+inline constexpr uint32_t kVgtTfTypeQuad                     = 2u;
 
 inline constexpr uint32_t kVgtTfPartInteger                  = 0u;
 inline constexpr uint32_t kVgtTfPartPow2                     = 1u;
@@ -107,7 +107,7 @@ inline constexpr uint32_t kVgtTfTopoLine                     = 1u;
 inline constexpr uint32_t kVgtTfTopoTriangleCw               = 2u;
 inline constexpr uint32_t kVgtTfTopoTriangleCcw              = 3u;
 
-inline constexpr uint32_t kVgtTfDistModeTrapezoids           = 2u;
+inline constexpr uint32_t kVgtTfDistModeTrapezoids           = 3u;
 
 /* GFX12 DISPATCH_TASKMESH_GFX DW1 flags */
 inline constexpr uint32_t kMeshTaskBottomOfPipeTsAfterDrawEn = (1u << 27);
@@ -126,15 +126,15 @@ inline constexpr uint32_t kMeshIndMultiDrawIndexEn               = (1u << 31);
 
 static_assert(((kRegVgtLsHsConfig - GM_NATIVE_GFX12_CONTEXT_REG_BASE) >> 2) == 0x2D6u,
               "GFX12 VGT_LS_HS_CONFIG offset");
-static_assert(((kRegVgtTfParam - GM_NATIVE_GFX12_CONTEXT_REG_BASE) >> 2) == 0x2DBu,
+static_assert(((kRegVgtTfParam - GM_NATIVE_GFX12_CONTEXT_REG_BASE) >> 2) == 0x2A9u,
               "GFX12 VGT_TF_PARAM offset");
-static_assert(((kRegVgtHsOffchipParam - GM_NATIVE_GFX12_UCONFIG_REG_BASE) >> 2) == 0x24Du,
-              "GFX12 VGT_HS_OFFCHIP_PARAM offset");
 static_assert(((kRegVgtTfRingSize - GM_NATIVE_GFX12_UCONFIG_REG_BASE) >> 2) == 0x24Eu,
               "GFX12 VGT_TF_RING_SIZE offset");
-static_assert(((kRegVgtTfMemoryBase - GM_NATIVE_GFX12_UCONFIG_REG_BASE) >> 2) == 0x24Fu,
+static_assert(((kRegVgtHsOffchipParam - GM_NATIVE_GFX12_UCONFIG_REG_BASE) >> 2) == 0x24Fu,
+              "GFX12 VGT_HS_OFFCHIP_PARAM offset");
+static_assert(((kRegVgtTfMemoryBase - GM_NATIVE_GFX12_UCONFIG_REG_BASE) >> 2) == 0x250u,
               "GFX12 VGT_TF_MEMORY_BASE offset");
-static_assert(((kRegVgtTfMemoryBaseHi - GM_NATIVE_GFX12_UCONFIG_REG_BASE) >> 2) == 0x250u,
+static_assert(((kRegVgtTfMemoryBaseHi - GM_NATIVE_GFX12_UCONFIG_REG_BASE) >> 2) == 0x267u,
               "GFX12 VGT_TF_MEMORY_BASE_HI offset");
 static_assert(((kRegVgtGsInstanceCnt - GM_NATIVE_GFX12_CONTEXT_REG_BASE) >> 2) == 0x2CFu,
               "GFX12 VGT_GS_INSTANCE_CNT offset");
@@ -329,6 +329,7 @@ struct TessEncodedRegs {
     uint32_t vgt_shader_stages_en    = 0u;
     uint32_t ge_max_output_per_subgrp= 0u;
     uint32_t patches_per_tg          = 0u;
+    uint32_t input_control_points    = 0u; /* GFX12 VGT_PRIMITIVE_TYPE[11:6] */
 };
 
 MeshTessStatus encode_tess_pipeline_regs(const gm_native_gpu_profile_t *prof,

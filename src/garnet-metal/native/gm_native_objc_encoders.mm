@@ -17,6 +17,7 @@
 #import "gm_native_objc_vft.h"
 
 #include "gm_air_metadata.h"
+#include "gm_air_to_nir.h"
 #include "gm_native_icb.h"
 #include "gm_native_rt_accel_pure.h"
 
@@ -1395,7 +1396,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     if (needsHostSync) {
         GarnetNativeBuffer *syncBuf = isBuf ? static_cast<GarnetNativeBuffer *>(resource) : nil;
         /* Explicit host-visibility sync for Managed resources (SDMA VRAM->GTT readback if dual-copy). */
-        [_cmdBuf gmAppendExternalStep:^NSError *{
+        [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
             if (syncBuf && [syncBuf gmIsManagedDualCopy]) {
                 NSError *rbErr = nil;
                 if (![syncBuf gmSyncManagedReadbackIfNeeded:&rbErr]) {
@@ -1442,7 +1443,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         return;
     }
     if (needsHostSync) {
-        [_cmdBuf gmAppendExternalStep:^NSError *{
+        [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
 #if defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_mfence();
 #else

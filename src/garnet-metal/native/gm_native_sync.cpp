@@ -16,6 +16,8 @@
 #include "amd/common/darwin/ac_darwin_kext.h"
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#include <mutex>
+#include <unordered_map>
 #endif
 
 #include <cerrno>
@@ -190,7 +192,7 @@ int darwin_tl_submit(void *ctx,
     if (num_waits > RDNA4N_TIMELINE_MAX_DEPS || num_signals > RDNA4N_TIMELINE_MAX_DEPS)
         return -EINVAL;
 
-    struct rdna4n_cs_ib wire_ibs[RDNA4N_MAX_IBS];
+    struct rdna4n_cs_ib wire_ibs[RDNA4N_MAX_IBS] = {};
     for (uint32_t i = 0u; i < num_ibs; ++i) {
         wire_ibs[i].va_start = ibs[i].va_start;
         wire_ibs[i].ib_bytes = ibs[i].ib_bytes;
@@ -198,14 +200,14 @@ int darwin_tl_submit(void *ctx,
         wire_ibs[i].flags = ibs[i].flags;
     }
 
-    struct rdna4n_timeline_dep wire_waits[RDNA4N_TIMELINE_MAX_DEPS];
+    struct rdna4n_timeline_dep wire_waits[RDNA4N_TIMELINE_MAX_DEPS] = {};
     for (uint32_t i = 0u; i < num_waits; ++i) {
         wire_waits[i].handle = waits[i].handle;
         wire_waits[i].flags = waits[i].flags;
         wire_waits[i].value = waits[i].value;
     }
 
-    struct rdna4n_timeline_dep wire_signals[RDNA4N_TIMELINE_MAX_DEPS];
+    struct rdna4n_timeline_dep wire_signals[RDNA4N_TIMELINE_MAX_DEPS] = {};
     for (uint32_t i = 0u; i < num_signals; ++i) {
         wire_signals[i].handle = signals[i].handle;
         wire_signals[i].flags = signals[i].flags;
@@ -227,6 +229,19 @@ int darwin_tl_submit(void *ctx,
     return r;
 }
 
+struct DarwinRoPageMapping {
+    void *addr = nullptr;
+    size_t size = 0u;
+    uint32_t refs = 0u;
+};
+
+std::mutex g_darwin_ro_page_mu;
+std::unordered_map<uint64_t, DarwinRoPageMapping> g_darwin_ro_page_map;
+
+inline uint64_t darwin_ro_page_key(uint32_t raw_conn, uint32_t mem_handle) {
+    return (static_cast<uint64_t>(raw_conn) << 32) | static_cast<uint64_t>(mem_handle);
+}
+
 int darwin_tl_map_ro_page(void *ctx, uint32_t mem_handle, void **out_addr, size_t *out_size) {
     if (!ctx || !out_addr || !out_size || mem_handle != kMemTimelineRoPage) {
         return -EINVAL;
@@ -235,6 +250,15 @@ int darwin_tl_map_ro_page(void *ctx, uint32_t mem_handle, void **out_addr, size_
     int r = acd_kext_get_conn(static_cast<struct acd_kext *>(ctx), &raw_conn);
     if (r != 0 || raw_conn == 0u) {
         return r ? r : -ENODEV;
+    }
+    const uint64_t key = darwin_ro_page_key(raw_conn, mem_handle);
+    std::lock_guard<std::mutex> lock(g_darwin_ro_page_mu);
+    auto it = g_darwin_ro_page_map.find(key);
+    if (it != g_darwin_ro_page_map.end() && it->second.refs > 0u && it->second.addr != nullptr) {
+        it->second.refs++;
+        *out_addr = it->second.addr;
+        *out_size = it->second.size;
+        return 0;
     }
     mach_vm_address_t addr = 0;
     mach_vm_size_t sz = 0;
@@ -247,7 +271,9 @@ int darwin_tl_map_ro_page(void *ctx, uint32_t mem_handle, void **out_addr, size_
     if (kr != kIOReturnSuccess) {
         return acd_kr_to_errno(mem_handle, kr);
     }
-    *out_addr = reinterpret_cast<void *>(static_cast<uintptr_t>(addr));
+    void *ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(addr));
+    g_darwin_ro_page_map[key] = DarwinRoPageMapping{ptr, static_cast<size_t>(sz), 1u};
+    *out_addr = ptr;
     *out_size = static_cast<size_t>(sz);
     return 0;
 }
@@ -260,6 +286,16 @@ int darwin_tl_unmap_ro_page(void *ctx, uint32_t mem_handle, void *addr) {
     int r = acd_kext_get_conn(static_cast<struct acd_kext *>(ctx), &raw_conn);
     if (r != 0 || raw_conn == 0u) {
         return r ? r : -ENODEV;
+    }
+    const uint64_t key = darwin_ro_page_key(raw_conn, mem_handle);
+    std::lock_guard<std::mutex> lock(g_darwin_ro_page_mu);
+    auto it = g_darwin_ro_page_map.find(key);
+    if (it != g_darwin_ro_page_map.end() && it->second.addr == addr && it->second.refs > 0u) {
+        it->second.refs--;
+        if (it->second.refs > 0u) {
+            return 0;
+        }
+        g_darwin_ro_page_map.erase(it);
     }
     kern_return_t kr = IOConnectUnmapMemory64(static_cast<io_connect_t>(raw_conn),
                                               mem_handle,

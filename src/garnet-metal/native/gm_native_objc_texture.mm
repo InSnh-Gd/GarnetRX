@@ -19,10 +19,17 @@
 #include <algorithm>
 #include <cstring>
 #include <ctime>
+#include <dlfcn.h>
 #include <mutex>
 #include <string>
 
 namespace {
+
+static uint32_t query_iosurface_protection_options(IOSurfaceRef surface) {
+    using Fn = uint32_t (*)(IOSurfaceRef);
+    static Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "IOSurfaceGetProtectionOptions"));
+    return (fn && surface) ? fn(surface) : 0u;
+}
 
 static gm::native::TextureType to_surface_tex_type(gm::native::mtl::MtlTextureType t) {
     return static_cast<gm::native::TextureType>(static_cast<uint32_t>(t));
@@ -178,6 +185,10 @@ static uint64_t ioaccel_monotonic_now_ns() {
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
 
+static NSUInteger anchor_ret_16(id, SEL) { return 16u; }
+static NSUInteger anchor_ret_256(id, SEL) { return 256u; }
+static NSUInteger anchor_ret_256_fmt(id, SEL, NSUInteger) { return 256u; }
+
 static id _Nullable get_or_create_ioaccel_anchor_device(gm::native::mtl::GarnetDeviceCore &core) {
     std::lock_guard<std::mutex> lock(core.ioAccelAnchorMutex);
     if (core.ioAccelAnchorDevice || core.ioAccelAnchorTried) {
@@ -195,6 +206,20 @@ static id _Nullable get_or_create_ioaccel_anchor_device(gm::native::mtl::GarnetD
         if (!devCls) {
             return nil;
         }
+        class_addMethod(devCls, sel_registerName("iosurfaceTextureAlignmentBytes"),
+                        reinterpret_cast<IMP>(anchor_ret_16), "Q@:");
+        class_addMethod(devCls, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes"),
+                        reinterpret_cast<IMP>(anchor_ret_16), "Q@:");
+        class_addMethod(devCls, sel_registerName("linearTextureAlignmentBytes"),
+                        reinterpret_cast<IMP>(anchor_ret_256), "Q@:");
+        class_addMethod(devCls, sel_registerName("deviceLinearTextureAlignmentBytes"),
+                        reinterpret_cast<IMP>(anchor_ret_256), "Q@:");
+        class_addMethod(devCls, sel_registerName("deviceLinearReadOnlyTextureAlignmentBytes"),
+                        reinterpret_cast<IMP>(anchor_ret_256), "Q@:");
+        class_addMethod(devCls, sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"),
+                        reinterpret_cast<IMP>(anchor_ret_256_fmt), "Q@:Q");
+        class_addMethod(devCls, sel_registerName("minimumTextureBufferAlignmentForPixelFormat:"),
+                        reinterpret_cast<IMP>(anchor_ret_256_fmt), "Q@:Q");
         objc_registerClassPair(devCls);
     }
     io_service_t svc = IOServiceGetMatchingService(
@@ -206,6 +231,10 @@ static id _Nullable get_or_create_ioaccel_anchor_device(gm::native::mtl::GarnetD
     typedef id (*InitPortFn)(id, SEL, uint32_t);
     id devObj = ((InitPortFn)objc_msgSend)([devCls alloc], initPortSel, svc);
     IOObjectRelease(svc);
+    SEL lazySel = sel_registerName("lazyInitialize");
+    if (devObj && [devObj respondsToSelector:lazySel]) {
+        ((void (*)(id, SEL))objc_msgSend)(devObj, lazySel);
+    }
     core.ioAccelAnchorDevice = devObj;
     return core.ioAccelAnchorDevice;
 }
@@ -390,9 +419,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         iosDesc.allow_dcc = zeroCopyOn;
         iosDesc.prefer_dcc_128b = zeroCopyOn;
         iosDesc.enforce_x6000_whitelist = zeroCopyOn;
-        if (@available(macOS 11.0, *)) {
-            iosDesc.protection_options = static_cast<uint32_t>(IOSurfaceGetProtectionOptions(surface));
-        }
+        iosDesc.protection_options = query_iosurface_protection_options(surface);
 
         if (core->surfaceCtxReady) {
             _iosPlan = gm::native::plan_iosurface_import(core->surfaceCtx, iosDesc);
@@ -1576,7 +1603,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             rq.depth = 1u;
             rq.bpp = _desc.bpe;
             rq.block_dim = _desc.blk_w ? _desc.blk_w : 1u;
-            rq.swizzle_mode = _surfaceLayout.swizzle_mode;
+            rq.tex_swizzle_mode = _surfaceLayout.swizzle_mode;
             rq.tile_swizzle = _surfaceLayout.tile_swizzle;
             rq.tex_is_linear = false;
             rq.tex_has_dcc = _surfaceLayout.gfx12_dcc_enabled;
@@ -1753,7 +1780,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             rq.depth = 1u;
             rq.bpp = _desc.bpe;
             rq.block_dim = _desc.blk_w ? _desc.blk_w : 1u;
-            rq.swizzle_mode = _surfaceLayout.swizzle_mode;
+            rq.tex_swizzle_mode = _surfaceLayout.swizzle_mode;
             rq.tile_swizzle = _surfaceLayout.tile_swizzle;
             rq.tex_is_linear = false;
             rq.tex_has_dcc = _surfaceLayout.gfx12_dcc_enabled;
@@ -2060,11 +2087,12 @@ static const char *tiled_2d_level_reject_reason(GarnetNativeTexture *tex,
     const auto &td = [tex gmValidatedDesc];
     const auto &sl = [tex gmSurfaceLayout];
     if (!sl.valid || sl.is_linear) return "invalid or linear surface layout";
-    if (sl.desc.texture_type != TextureType::Tex2D) return "non-Tex2D surface";
+    if (sl.desc.texture_type != TextureType::Tex2D &&
+        sl.desc.texture_type != TextureType::Tex2DArray) return "non-Tex2D surface";
     if (sl.desc.sample_count != 1u) return "multisample surface";
     if (sl.desc.width != td.width || sl.desc.height != td.height) return "surface dimension mismatch";
-    if (level >= sl.desc.mipmap_levels) return "mip level out of range";
-    if (slice != 0u) return "non-zero array slice";
+    if (level + [tex parentRelativeLevel] >= sl.desc.mipmap_levels) return "mip level out of range";
+    if (slice + [tex parentRelativeSlice] >= sl.desc.array_length) return "array slice out of range";
     return nullptr;
 }
 
@@ -2397,7 +2425,7 @@ void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
             if (tiled_2d_level(dst, destinationLevel, destinationSlice)) {
                 return submit_image_copy(*core, nil, {}, 0u, dst, destinationOrigin, destinationLevel,
                                          sourceSize, plan.buf_tex_plan.buf_start_va,
-                                         plan.buf_tex_plan.row_stride_bytes);
+                                         plan.buf_tex_plan.row_stride_bytes, 0u, destinationSlice);
             }
             const char *reject = tiled_2d_level_reject_reason(dst, destinationLevel, destinationSlice);
             return make_native_objc_error(
@@ -2545,7 +2573,7 @@ void record_blit_tex_to_buf(GarnetNativeCommandBuffer *cmdBuf,
             if (tiled_2d_level(src, sourceLevel, sourceSlice)) {
                 return submit_image_copy(*core, src, sourceOrigin, sourceLevel, nil, {}, 0u,
                                          sourceSize, plan.buf_tex_plan.buf_start_va,
-                                         plan.buf_tex_plan.row_stride_bytes);
+                                         plan.buf_tex_plan.row_stride_bytes, sourceSlice, 0u);
             }
             const char *reject = tiled_2d_level_reject_reason(src, sourceLevel, sourceSlice);
             return make_native_objc_error(
@@ -2707,7 +2735,7 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
                 req.src.gpu_va != req.dst.gpu_va && req.src.bpp == req.dst.bpp) {
                 return submit_image_copy(*core, src, sourceOrigin, sourceLevel,
                                          dst, destinationOrigin, destinationLevel,
-                                         sourceSize, 0, 0);
+                                         sourceSize, 0, 0, sourceSlice, destinationSlice);
             }
             const char *reject = tiled_2d_level_reject_reason(src, sourceLevel, sourceSlice);
             if (!reject) reject = tiled_2d_level_reject_reason(dst, destinationLevel, destinationSlice);

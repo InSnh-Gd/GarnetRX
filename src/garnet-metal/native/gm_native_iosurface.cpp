@@ -1148,7 +1148,7 @@ bool import_darwin_ioaccel_vram_bo(void *ac_drm_device_ptr,
         return false;
     }
     auto *dev = static_cast<ac_drm_device *>(ac_drm_device_ptr);
-    struct ac_drm_bo bo = {};
+    ac_drm_bo bo = {};
     const int rc = ac_drm_darwin_bo_import_handle(dev, kms_handle, bo_size, &bo);
     if (rc != 0 || !bo.abo) {
         out_error = "ac_drm_darwin_bo_import_handle failed for ioaccel_vram handle";
@@ -1172,7 +1172,11 @@ bool import_darwin_ioaccel_vram_bo(void *ac_drm_device_ptr,
     /* Always map imported ioaccel_vram BOs with AMDGPU_VM_PAGE_WRITEABLE for legal
      * blit uploads while RDNA4N_IOACCEL_IMPORT_F_WRITABLE is gated by mtl_usage. */
     const uint64_t eff_vm_flags = compute_ioaccel_import_vm_flags(vm_flags, false);
-    if (ac_drm_bo_va_op_raw(dev, kms_handle, 0ull, eff_size, gpu_va, eff_vm_flags,
+    const uint64_t drm_vm_flags =
+        ((eff_vm_flags & kVmFlagReadable) ? AMDGPU_VM_PAGE_READABLE : 0ull) |
+        ((eff_vm_flags & kVmFlagWriteable) ? AMDGPU_VM_PAGE_WRITEABLE : 0ull) |
+        ((eff_vm_flags & kVmFlagMtypeUc) ? AMDGPU_VM_MTYPE_UC : AMDGPU_VM_MTYPE_NC);
+    if (ac_drm_bo_va_op_raw(dev, kms_handle, 0ull, eff_size, gpu_va, drm_vm_flags,
                             AMDGPU_VA_OP_MAP) != 0) {
         ac_drm_va_range_free(va_handle);
         ac_drm_bo_free(dev, bo);

@@ -83,6 +83,11 @@ const gm::native::NativeCompiledKernel * _Nullable get_occlusion_resolve_kernel(
 
 } // namespace gm::native::render_detail
 
+@interface GarnetNativeRenderPipelineState (RenderInternal)
+- (void)gmWriteInlineSamplers:(void *)table fragment:(BOOL)fragment;
+- (BOOL)gmFsWritesStencil;
+@end
+
 NS_ASSUME_NONNULL_END
 
 #endif /* GARNET_METAL_NATIVE_GM_NATIVE_OBJC_RENDER_INTERNAL_H */

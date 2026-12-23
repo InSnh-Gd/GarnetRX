@@ -95,6 +95,7 @@ struct FaultState {
     int fake_tl_submit_calls = 0;
     bool fake_sdma_submit_ok = false;
     int sdma_const_fill_submits = 0;
+    uint64_t last_map_vm_flags = 0ull;
 
     void reset_scenario() {
         supports_prt = false;
@@ -453,11 +454,12 @@ int ac_drm_va_range_free(amdgpu_va_handle va_range_handle) {
 }
 
 int ac_drm_bo_va_op_raw(struct ac_drm_device *, uint32_t kms, uint64_t, uint64_t size,
-                        uint64_t addr, uint64_t, uint32_t ops) {
+                        uint64_t addr, uint64_t flags, uint32_t ops) {
     auto it = g_kms_to_bo.find(kms);
     FakeBo *fb = (it != g_kms_to_bo.end()) ? it->second : nullptr;
     if (ops == AMDGPU_VA_OP_MAP) {
         ++g_fault.live_maps;
+        g_fault.last_map_vm_flags = flags;
         if (fb) {
             fb->mapped_va = addr;
             fb->mapped_size = size;
@@ -517,9 +519,18 @@ int ac_drm_bo_cpu_unmap(struct ac_drm_device *, struct ac_drm_bo bo) {
 }
 
 int ac_drm_darwin_submit_pm4_timeline(struct ac_drm_device *, const struct acd_cs_plan *plan,
-                                      const struct rdna4n_timeline_dep *, uint32_t,
-                                      const struct rdna4n_timeline_dep *, uint32_t,
+                                      const struct rdna4n_timeline_dep *, uint32_t num_waits,
+                                      const struct rdna4n_timeline_dep *, uint32_t num_signals,
                                       uint64_t, struct rdna4n_cs_timeline_out *out) {
+    if (g_fault.fake_tl_submit_enabled) {
+        if (!plan || !plan->ibs || plan->n_ibs == 0u || !out)
+            return -22;
+        (void)num_signals;
+        ++g_fault.fake_tl_submit_calls;
+        g_fault.fake_tl_last_wait_count = num_waits;
+        out->seqno = g_fault.fake_tl_return_deferred ? 0ull : g_fault.fake_tl_return_seq;
+        return 0;
+    }
     if (!g_fault.submit_ok || !plan || !plan->ibs || plan->n_ibs == 0u || !out)
         return -38;
 
@@ -1868,6 +1879,28 @@ int main() {
         check(r.alloc_buffer(131072ull, false, oom_buf, err, 300ull),
               "RecyclePool: OOM flushes cached blocks and retries once successfully");
         r.free_buffer(oom_buf);
+
+        /* Regression: import_host_buffer translates abstract kVmFlag* to real AMDGPU_VM_PAGE_* bits. */
+        alignas(4096) uint8_t host_page[4096] = {};
+        NativeBuffer h_rw{};
+        g_fault.last_map_vm_flags = 0ull;
+        check(r.import_host_buffer(host_page, sizeof(host_page), false, h_rw, err),
+              "HostImportVmFlags: RW import succeeds");
+        check((g_fault.last_map_vm_flags & (AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE)) ==
+                  (AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE) &&
+                  (g_fault.last_map_vm_flags & 1ull) == 0ull,
+              "HostImportVmFlags: RW maps real AMDGPU_VM_PAGE_READABLE|WRITEABLE (not raw kVmFlagReadable bit 0)");
+        r.free_buffer(h_rw);
+
+        NativeBuffer h_ro{};
+        g_fault.last_map_vm_flags = 0ull;
+        check(r.import_host_buffer(host_page, sizeof(host_page), true, h_ro, err),
+              "HostImportVmFlags: RO import succeeds");
+        check((g_fault.last_map_vm_flags & AMDGPU_VM_PAGE_READABLE) == AMDGPU_VM_PAGE_READABLE &&
+                  (g_fault.last_map_vm_flags & AMDGPU_VM_PAGE_WRITEABLE) == 0ull &&
+                  (g_fault.last_map_vm_flags & 1ull) == 0ull,
+              "HostImportVmFlags: RO maps AMDGPU_VM_PAGE_READABLE without WRITEABLE or bit 0");
+        r.free_buffer(h_ro);
 
         r.shutdown();
         check(g_fault.all_balanced(), "RecyclePool: shutdown drains pool with 0 BO/VA/map leaks");

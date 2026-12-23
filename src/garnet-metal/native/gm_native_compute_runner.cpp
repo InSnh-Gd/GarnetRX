@@ -818,8 +818,11 @@ bool NativeComputeRunner::import_host_buffer(void *user_ptr,
         out_error = "ac_drm_va_range_alloc failed for host_import BO";
         return false;
     }
+    const uint64_t abs_vm_flags = compute_host_import_vm_flags(kVmFlagMtypeNc, read_only);
     const uint64_t vm_flags =
-        compute_host_import_vm_flags(AMDGPU_VM_MTYPE_NC, read_only);
+        ((abs_vm_flags & kVmFlagReadable) ? AMDGPU_VM_PAGE_READABLE : 0ull) |
+        ((abs_vm_flags & kVmFlagWriteable) ? AMDGPU_VM_PAGE_WRITEABLE : 0ull) |
+        AMDGPU_VM_MTYPE_NC;
     if (ac_drm_bo_va_op_raw(impl_->drm_dev, kms_handle, 0ull, span.page_span,
                             base_gpu_va, vm_flags, AMDGPU_VA_OP_MAP) != 0) {
         ac_drm_va_range_free(va_handle);
@@ -868,7 +871,7 @@ bool NativeComputeRunner::import_ioaccel_vram_buffer(uint32_t kms_handle,
         out_error = "ioaccel_vram buffer size overflow";
         return false;
     }
-    struct ac_drm_bo bo = {};
+    ac_drm_bo bo = {};
     const int rc = ac_drm_darwin_bo_import_handle(impl_->drm_dev, kms_handle, eff_size, &bo);
     if (rc == -EEXIST) {
         if (out_handle_consumed) {
@@ -2650,41 +2653,46 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
     cs_ib.ip_type = AMDGPU_HW_IP_COMPUTE;
     cs_ib.flags = 0u;
 
-    struct rdna4n_cs_timeline_out submit_out = {};
-    if ((!opts.waits.empty() || !opts.signals.empty()) && impl_->timeline_ops.submit_timeline) {
-        NativeSubmitIb sub_ib = {};
-        sub_ib.va_start = cs_ib.va_start;
-        sub_ib.ib_bytes = cs_ib.ib_bytes;
-        sub_ib.ip_type = cs_ib.ip_type;
-        sub_ib.flags = cs_ib.flags;
-        NativeTimelineSubmitOut tl_out = {};
+    struct acd_cs_plan plan = {};
+    plan.ctx_id = impl_->ctx_id;
+    plan.ibs = &cs_ib;
+    plan.n_ibs = 1u;
+    plan.ring_mask = (1u << ACD_RING_COMPUTE);
+
+    struct rdna4n_timeline_dep wire_waits[RDNA4N_TIMELINE_MAX_DEPS] = {};
+    struct rdna4n_timeline_dep wire_sigs[RDNA4N_TIMELINE_MAX_DEPS] = {};
+    uint32_t n_wire_waits = 0u, n_wire_sigs = 0u;
+    if (!opts.waits.empty() || !opts.signals.empty()) {
+        std::vector<NativeTimelineDep> pw, ps;
         uint32_t elided = 0u;
         std::string tl_err;
-        if (!submit_with_timelines(impl_->timeline_ops, impl_->ctx_id, &sub_ib, 1u,
-                                   opts.waits, opts.signals, opts.timeout_ns,
-                                   tl_out, &elided, tl_err)) {
+        if (!prepare_timeline_deps(opts.waits, opts.signals, pw, ps, &elided, tl_err)) {
             impl_->ib_ring.abort(ring_slot);
             res.error = tl_err;
             return res;
         }
-        submit_out.seqno = tl_out.seqno;
-    } else {
-        struct acd_cs_plan plan = {};
-        plan.ctx_id = impl_->ctx_id;
-        plan.ibs = &cs_ib;
-        plan.n_ibs = 1u;
-        plan.ring_mask = (1u << ACD_RING_COMPUTE);
-
-        int r = ac_drm_darwin_submit_pm4_timeline(impl_->drm_dev, &plan,
-                                                  nullptr, 0u, nullptr, 0u,
-                                                  opts.timeout_ns, &submit_out);
-        if (r != 0) {
-            impl_->ib_ring.abort(ring_slot);
-            char msg[128];
-            std::snprintf(msg, sizeof(msg), "ac_drm_darwin_submit_pm4_timeline failed: %d", r);
-            res.error = msg;
-            return res;
+        n_wire_waits = static_cast<uint32_t>(pw.size());
+        n_wire_sigs = static_cast<uint32_t>(ps.size());
+        for (uint32_t i = 0u; i < n_wire_waits; ++i) {
+            wire_waits[i].handle = pw[i].handle; wire_waits[i].flags = pw[i].flags; wire_waits[i].value = pw[i].value;
         }
+        for (uint32_t i = 0u; i < n_wire_sigs; ++i) {
+            wire_sigs[i].handle = ps[i].handle; wire_sigs[i].flags = ps[i].flags; wire_sigs[i].value = ps[i].value;
+        }
+    }
+
+    struct rdna4n_cs_timeline_out submit_out = {};
+    int r = ac_drm_darwin_submit_pm4_timeline(
+        impl_->drm_dev, &plan,
+        n_wire_waits ? wire_waits : nullptr, n_wire_waits,
+        n_wire_sigs ? wire_sigs : nullptr, n_wire_sigs,
+        opts.timeout_ns, &submit_out);
+    if (r != 0) {
+        impl_->ib_ring.abort(ring_slot);
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "ac_drm_darwin_submit_pm4_timeline failed: %d", r);
+        res.error = msg;
+        return res;
     }
 
     impl_->ib_ring.commit(ring_slot, submit_out.seqno);

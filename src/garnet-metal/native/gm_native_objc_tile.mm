@@ -11,6 +11,8 @@
 #import "gm_native_objc_render_internal.h"
 #import "gm_native_objc_texture.h"
 
+#include "gm_air_to_nir.h"
+
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -210,6 +212,13 @@ struct TileBufSlot {
     td.scratch_bytes_per_wave = kern.scratch_bytes_per_wave;
     td.exec_size_bytes = kern.code_size ? kern.code_size : 256u;
     td.wgp_mode = ((kern.rsrc1 >> 29u) & 1u) != 0u;
+    td.inline_buffer_mask = kern.inline_buffer_mask;
+    td.uses_tg_size_sgpr = ((kern.rsrc2 >> 10u) & 1u) != 0u;
+    td.has_compiled_rsrc = (kern.rsrc1 != 0u || kern.rsrc2 != 0u);
+    td.compiled_rsrc1 = kern.rsrc1;
+    td.compiled_rsrc2 = kern.rsrc2;
+    td.compiled_rsrc3 = kern.rsrc3;
+    td.compiled_lds_bytes = kern.lds_bytes;
 
     std::string err;
     const gm::native::TileStatus st = gm::native::plan_tile_pipeline(&prof, td, outPlan, &err);

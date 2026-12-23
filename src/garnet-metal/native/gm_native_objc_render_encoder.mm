@@ -99,7 +99,7 @@ struct RecordedDraw {
     gm::native::RenderSliceRange extraScissors;
 };
 
-struct RenderEncoderPools : gm::native::mtl::RecycledRenderPoolsHolder {
+struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoolsHolder {
     std::vector<RecordedDraw> draws;
     gm::native::FlatSlicePool<std::pair<uint32_t, GarnetNativeTexture *>> texPool;
     gm::native::FlatSlicePool<std::pair<uint32_t, GarnetNativeSamplerState *>> sampPool;
@@ -229,6 +229,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     uint32_t _targetW;
     uint32_t _targetH;
     uint32_t _targetSamples;
+    uint32_t _rtArrayLen;
     std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> _colors;
     GarnetNativeTexture *_depthTex;
     uint32_t _depthSlice;
@@ -300,6 +301,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     }
 
     MTLRenderPassDescriptor *rpd = static_cast<MTLRenderPassDescriptor *>(descriptor);
+    _rtArrayLen = static_cast<uint32_t>(rpd.renderTargetArrayLength);
     gm::native::mtl::RenderPassTargetCheck check;
     check.color_count = gm::native::mtl::kGfx12MaxColorTargets;
 
@@ -2004,6 +2006,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     const uint32_t targetW = _targetW;
     const uint32_t targetH = _targetH;
     const uint32_t targetSamples = _targetSamples;
+    const uint32_t rtArrayLen = _rtArrayLen;
     auto pools = std::move(_pools);
     auto updateFences = std::move(_pendingUpdateFences);
     auto startSamples = std::move(_startSampleTimestamps);
@@ -2315,8 +2318,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         RenderArenaAllocCtx allocCtx{core.get(), lease.get()};
         const gm::native::RenderArenaOps arenaOps{&allocCtx, render_arena_alloc_chunk, nullptr};
 
-        bool anyAmpLayerOffset = false;
-        uint32_t maxAmpLayerOff = 0u;
+        bool anyAmpLayerOffset = (rtArrayLen > 1u);
+        uint32_t maxAmpLayerOff = (rtArrayLen > 1u) ? (rtArrayLen - 1u) : 0u;
         for (const auto &rd : draws) {
             if (rd.ampCount > 1u) {
                 for (uint32_t ai = 0u; ai < rd.ampCount; ++ai) {
@@ -2344,15 +2347,21 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             rt.gpu_va = [ct.texture gmBaseGpuVA];
             rt.format = gm::native::mtl::mtl_format_to_gfx_format(
                 static_cast<uint32_t>(ct.texture.pixelFormat));
+            const uint32_t totalSlices = texture_total_slices(ct.texture);
+            const BOOL is3D = (ct.texture.textureType == MTLTextureType3D);
             rt.width = targetW;
             rt.height = targetH;
-            rt.depth = 1u;
+            rt.depth = is3D ? static_cast<uint32_t>(std::max<NSUInteger>(1, ct.texture.depth))
+                            : std::max<uint32_t>(1u, totalSlices);
+            rt.resource_type = is3D ? 2u : 1u;
             rt.mip_level = static_cast<uint32_t>(ct.level);
             rt.max_mip = static_cast<uint32_t>(ct.texture.mipmapLevelCount > 0 ? ct.texture.mipmapLevelCount - 1 : 0);
             rt.slice_start = static_cast<uint32_t>(ct.slice);
-            const uint32_t totalSlices = texture_total_slices(ct.texture);
-            rt.slice_max = (anyAmpLayerOffset && totalSlices > 0u)
-                               ? (totalSlices - 1u)
+            const uint32_t maxValidSlice = (totalSlices > 0u) ? (totalSlices - 1u) : 0u;
+            rt.slice_max = anyAmpLayerOffset
+                               ? std::min(maxValidSlice,
+                                          std::max(static_cast<uint32_t>(ct.slice) + maxAmpLayerOff,
+                                                   maxValidSlice))
                                : static_cast<uint32_t>(ct.slice);
             rt.sample_count = targetSamples;
             rt.swizzle_mode = sl.valid ? sl.swizzle_mode : ([ct.texture gmIsLinear] ? 0u : 3u);
@@ -2727,8 +2736,34 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     tcall.tile_req.fb_width = targetW;
                     tcall.tile_req.fb_height = targetH;
                     tcall.tile_req.fb_layers = 1u;
-                    tcall.tile_req.user_data[0] = static_cast<uint32_t>(tStVA & 0xFFFFFFFFull);
-                    tcall.tile_req.user_data[1] = static_cast<uint32_t>(tStVA >> 32);
+                    const uint32_t tw = tcall.tile_plan.imageblock.tile_width ? tcall.tile_plan.imageblock.tile_width : 16u;
+                    const uint32_t th = tcall.tile_plan.imageblock.tile_height ? tcall.tile_plan.imageblock.tile_height : 16u;
+                    const uint32_t gx = (targetW + tw - 1u) / tw;
+                    const uint32_t gy = (targetH + th - 1u) / th;
+                    const uint32_t gz = 1u;
+                    const uint32_t tx = tcall.tile_req.threads_per_tile[0] ? tcall.tile_req.threads_per_tile[0] : 1u;
+                    const uint32_t ty = tcall.tile_req.threads_per_tile[1] ? tcall.tile_req.threads_per_tile[1] : 1u;
+                    const uint32_t tz = tcall.tile_req.threads_per_tile[2] ? tcall.tile_req.threads_per_tile[2] : 1u;
+                    const uint32_t gridSize[4] = {gx * tx, gy * ty, gz * tz, 0u};
+                    const uint32_t numWg[4]    = {gx, gy, gz, 0u};
+                    const uint32_t localSz[4]  = {tx, ty, tz, 0u};
+                    auto *tStBytes = static_cast<uint8_t *>(tStCpu);
+                    std::memcpy(tStBytes + GM_NATIVE_STAGE_TABLE_GRID_SIZE_BASE, gridSize, sizeof(gridSize));
+                    std::memcpy(tStBytes + GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE, numWg, sizeof(numWg));
+                    std::memcpy(tStBytes + GM_NATIVE_STAGE_TABLE_LOCAL_SIZE_BASE, localSz, sizeof(localSz));
+                    uint32_t packedTileSgprs = 0u;
+                    const uint32_t numTileBufs = std::min<uint32_t>(
+                        static_cast<uint32_t>(gm::native::mtl::kMaxBufferBindings),
+                        GM_NATIVE_STAGE_TABLE_MAX_BUFFERS);
+                    if (!gm_native_pack_inline_user_sgprs(
+                            tStVA, tStVA + GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE,
+                            tcall.tile_plan.inline_buffer_mask, rd.vsBufVAs, numTileBufs,
+                            zeroPageVA, tcall.tile_req.user_data, &packedTileSgprs)) {
+                        return gm::native::mtl::make_native_objc_error(
+                            5, @"tile inline user SGPR packing failed");
+                    }
+                    tcall.tile_req.num_user_sgprs =
+                        std::max(tcall.tile_plan.num_user_sgprs, packedTileSgprs);
                     pools->scratchMainDraws.push_back(std::move(tcall));
                     dirtyTracker.reset();
                     continue;
@@ -2851,7 +2886,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         call.task_user_data = {
                             static_cast<uint32_t>(objStVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(objStVA >> 32),
-                            0u, 0u,
+                            static_cast<uint32_t>(zeroPageVA & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(zeroPageVA >> 32),
                             static_cast<uint32_t>(taskRingOffVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(taskRingOffVA >> 32),
                             static_cast<uint32_t>(nwgVA & 0xFFFFFFFFull),
@@ -2897,10 +2933,34 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     }
                     call.gs_user_start = 0u;
                     if (rd.meshPipeline) {
+                        uint64_t meshNwgVA = zeroPageVA;
+                        if (!call.has_task_shader) {
+                            if (call.kind == gm::native::NativeGfxDrawKind::MeshDirect) {
+                                void *mNwgCpu = nullptr;
+                                if (!lease->arena.alloc(16ull, 16ull, arenaOps, mNwgCpu, meshNwgVA)) {
+                                    return gm::native::mtl::make_native_objc_error(
+                                        4, @"Mesh num_work_groups arena alloc failed");
+                                }
+                                const uint32_t mDims[4] = {
+                                    call.mesh_plan.effective_grid_dims[0],
+                                    call.mesh_plan.effective_grid_dims[1],
+                                    call.mesh_plan.effective_grid_dims[2],
+                                    0u,
+                                };
+                                std::memcpy(mNwgCpu, mDims, sizeof(mDims));
+                            } else if (call.kind == gm::native::NativeGfxDrawKind::MeshIndirect &&
+                                       call.mesh_indirect_desc.indirect_buffer_va != 0ull) {
+                                meshNwgVA = call.mesh_indirect_desc.indirect_buffer_va +
+                                            call.mesh_indirect_desc.data_offset;
+                            }
+                        }
                         call.gs_user_data = {
                             static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(vsStVA >> 32),
-                            0u, 0u, 0u, 0u,
+                            static_cast<uint32_t>(zeroPageVA & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(zeroPageVA >> 32),
+                            static_cast<uint32_t>(meshNwgVA & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(meshNwgVA >> 32),
                             static_cast<uint32_t>(di),
                             0u, 0u,
                         };

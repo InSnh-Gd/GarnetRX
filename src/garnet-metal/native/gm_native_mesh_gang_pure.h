@@ -425,6 +425,10 @@ inline TaskAcePm4ValidationResult validate_taskmesh_ace_pm4(const uint32_t *dwor
     uint32_t i = 0u;
     while (i < len_dw) {
         const uint32_t hdr = dwords[i];
+        if (hdr == 0xFFFF1000u) {
+            ++i;
+            continue;
+        }
         if ((hdr >> 30) != 3u) {
             res.error = "non-type3 packet in ACE PM4 stream";
             return res;

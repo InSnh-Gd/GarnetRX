@@ -128,6 +128,10 @@ struct rdna4n_cs_timeline_out {
     uint64_t seqno;
 };
 
+#ifndef RDNA4N_TIMELINE_MAX_DEPS
+#define RDNA4N_TIMELINE_MAX_DEPS 8u
+#endif
+
 struct rdna4n_timeline_dep {
     uint32_t handle;
     uint32_t flags;

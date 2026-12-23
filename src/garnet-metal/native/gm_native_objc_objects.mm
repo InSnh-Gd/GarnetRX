@@ -19,6 +19,7 @@
 
 #include "gm_air_metadata.h"
 #include "gm_air_mpp.h"
+#include "gm_air_to_nir.h"
 #include "gm_bitcode_reader.h"
 #include "gm_mtlb_parser.h"
 #include "gm_native_dynlib_pure.h"
@@ -454,6 +455,8 @@ static bool build_compute_disk_cache_key(const std::shared_ptr<GarnetDeviceCore>
     return true;
 }
 
+GarnetDeviceCore::GarnetDeviceCore() = default;
+
 GarnetDeviceCore::~GarnetDeviceCore() {
     {
         std::lock_guard<std::mutex> pLock(pretranslateMutex);
@@ -722,7 +725,7 @@ static bool probe_host_range_readonly(const void *ptr,
         /* Dual-copy Managed shadow always allocates in HOST_CACHED GTT (prefer_vram = false). */
         const bool allocPreferVram = dualCopyOn ? false : dec.prefer_vram;
         const bool ok = dec.is_private
-                            ? core->runner->alloc_private_buffer(length, _bo, err)
+                            ? core->runner->alloc_private_buffer(length, _bo, err, 0ull)
                             : core->runner->alloc_buffer(length, allocPreferVram, _bo, err);
         if (!ok) {
             if (error) {
@@ -735,7 +738,7 @@ static bool probe_host_range_readonly(const void *ptr,
             _managedState.init(static_cast<uint64_t>(length), _bo.gpu_va, isFullBar, true);
             if (_managedState.wants_eager_vram_promotion(true)) {
                 std::string verr;
-                if (core->runner->alloc_private_buffer(length, _vramBo, verr)) {
+                if (core->runner->alloc_private_buffer(length, _vramBo, verr, 0ull)) {
                     if (!_managedState.attach_vram(_vramBo.gpu_va)) {
                         core->runner->free_buffer(_vramBo);
                     }
@@ -1183,6 +1186,8 @@ static bool probe_host_range_readonly(const void *ptr,
     uint32_t _reqdWG[3];
     uint32_t _maxTotalThreadsPerTG;
     BOOL _requiresSimdgroup32;
+    MTLPatchType _patchType;
+    NSInteger _patchControlPointCount;
     std::vector<gm::native::NativeFuncConstBinding> _funcConstants;
     uint64_t _funcConstantsHash;
 }
@@ -1213,6 +1218,8 @@ static bool probe_host_range_readonly(const void *ptr,
     _reqdWG[2] = wg2;
     _maxTotalThreadsPerTG = maxTG;
     _requiresSimdgroup32 = reqSimd32;
+    _patchType = MTLPatchTypeNone;
+    _patchControlPointCount = -1;
     return self;
 }
 
@@ -1222,6 +1229,19 @@ static bool probe_host_range_readonly(const void *ptr,
 
 - (MTLFunctionType)functionType {
     return _functionType;
+}
+
+- (MTLPatchType)patchType {
+    return _patchType;
+}
+
+- (NSInteger)patchControlPointCount {
+    return _patchControlPointCount;
+}
+
+- (void)gmSetPatchType:(MTLPatchType)patchType controlPointCount:(NSInteger)cpCount {
+    _patchType = patchType;
+    _patchControlPointCount = cpCount;
 }
 
 - (NSData *)gmBitcodeData {
@@ -1275,6 +1295,24 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
     gm::air::MppMatmul plan;
     if (!gm::air::match_mpp_matmul(mod, ep, plan)) return {};
     return {plan.tile_m, plan.tile_n, plan.simdgroups, plan.dtype_tag, plan.output_fp32};
+}
+
+static MTLPatchType air_patch_type_to_mtl(gm::air::AirPatchType pt) {
+    switch (pt) {
+    case gm::air::AirPatchType::Triangle:
+        return MTLPatchTypeTriangle;
+    case gm::air::AirPatchType::Quad:
+        return MTLPatchTypeQuad;
+    case gm::air::AirPatchType::None:
+    default:
+        return MTLPatchTypeNone;
+    }
+}
+
+static NSInteger air_patch_cp_count(const gm::air::AirEntryPointMeta &ep) {
+    return (ep.patch_type != gm::air::AirPatchType::None && ep.patch_control_points > 0u)
+               ? static_cast<NSInteger>(ep.patch_control_points)
+               : -1;
 }
 
 @implementation GarnetNativeLibrary {
@@ -1416,6 +1454,8 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
                                        requiresSimdgroup32:ep.requires_simdgroup_32 ? YES : NO];
             fn.gmComputeResources = gm::native::mtl::compute_resources(mod, ep);
             fn.gmMatmulGrid = mpp_grid(mod, ep);
+            [fn gmSetPatchType:air_patch_type_to_mtl(ep.patch_type)
+             controlPointCount:air_patch_cp_count(ep)];
             registerFunc(fn, ep.func_name);
         }
     }
@@ -1599,6 +1639,8 @@ static gm::native::NativePretranslatePool *ensure_native_pretranslate_pool(
                 gm::native::mtl::ComputeResources resources;
                 MTLFunctionType fnType =
                     static_cast<MTLFunctionType>(gm::native::mtl::map_mtlb_function_type(idx.mtlb_type));
+                MTLPatchType patchType = MTLPatchTypeNone;
+                NSInteger patchCPCount = -1;
                 const uint8_t *rawBc = nullptr;
                 size_t rawSize = 0u;
                 std::string airErr;
@@ -1617,6 +1659,8 @@ static gm::native::NativePretranslatePool *ensure_native_pretranslate_pool(
                                 wg[2] = ep.reqd_workgroup_size[2];
                                 maxTG = ep.max_total_threads_per_threadgroup;
                                 reqSimd32 = ep.requires_simdgroup_32 ? YES : NO;
+                                patchType = air_patch_type_to_mtl(ep.patch_type);
+                                patchCPCount = air_patch_cp_count(ep);
                                 if (fnType == 0) {
                                     fnType = gm::native::mtl::air_stage_to_mtl_type(ep.stage);
                                 }
@@ -1641,6 +1685,7 @@ static gm::native::NativePretranslatePool *ensure_native_pretranslate_pool(
                                            requiresSimdgroup32:reqSimd32];
                 fn.gmComputeResources = resources;
                 fn.gmMatmulGrid = grid;
+                [fn gmSetPatchType:patchType controlPointCount:patchCPCount];
                 if (fnType == MTLFunctionTypeKernel && wg[0] > 0u && _core) {
                     if (auto *ptPool = ensure_native_pretranslate_pool(_core)) {
                         const uint32_t ls[3] = {

@@ -598,6 +598,7 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
                                requiresSimdgroup32:[baseFn gmRequiresSimdgroup32]];
     specFn.gmComputeResources = baseFn.gmComputeResources;
     if (bindings.empty()) specFn.gmMatmulGrid = baseFn.gmMatmulGrid;
+    [specFn gmSetPatchType:baseFn.patchType controlPointCount:baseFn.patchControlPointCount];
     [specFn gmSetFuncConstants:bindings hash:fcHash];
     return specFn;
 }

@@ -192,6 +192,18 @@ void test_ring_layout_and_encoded_regs() {
     check(encode_tess_pipeline_regs(&prof, cfg, regs, &err) == MeshTessStatus::Ok,
           "encode_tess_pipeline_regs OK");
     check(regs.valid && regs.patches_per_tg > 0u, "encoded tess registers valid");
+    check(((rings.vgt_hs_offchip_param_reg >> 10u) & 0x3u) == 1u,
+          "GFX12 VGT_HS_OFFCHIP_PARAM GRANULARITY at [11:10] == 1 (X_4K_DWORDS = 16 KiB)");
+    check(rings.vgt_tess_distribution_reg ==
+              (128u | (128u << 8u) | (128u << 16u) | (24u << 24u) | (6u << 29u)),
+          "GFX12 VGT_TESS_DISTRIBUTION bitfields");
+    check(((regs.vgt_tf_param >> 15u) & 0x3u) == 3u &&
+              ((regs.vgt_tf_param >> 17u) & 0x3u) == kVgtTfDistModeTrapezoids,
+          "GFX12 VGT_TF_PARAM NUM_DS_WAVES_PER_SIMD[16:15]=3 and DIST_MODE[18:17]=3 (TRAPEZOIDS)");
+    check(((regs.vgt_ls_hs_config >> 8u) & 0x3Fu) == 0u &&
+              ((regs.vgt_ls_hs_config >> 14u) & 0x3Fu) == 3u &&
+              regs.input_control_points == 3u,
+          "GFX12 VGT_LS_HS_CONFIG clears reserved [13:8] and tracks input_control_points");
 }
 
 void test_gfx_ib_tess_patches_multi_sku_and_fail_closed() {
@@ -293,6 +305,7 @@ void test_gfx_ib_tess_patches_multi_sku_and_fail_closed() {
 
     const uint32_t len = chain.chunks[0].len_dw;
     bool saw_ring_setup = false;
+    bool saw_ring_base_hi = false;
     bool saw_hs_ring = false;
     bool saw_hs_pgm_hi_ls = false;
     bool saw_hs_pgm_lo = false;
@@ -314,13 +327,14 @@ void test_gfx_ib_tess_patches_multi_sku_and_fail_closed() {
         const uint32_t op = (hdr >> 8u) & 0xFFu;
         const uint32_t cnt = ((hdr >> 16u) & 0x3FFFu) + 1u;
         if (i + 1u + cnt > len) break;
-        if (op == GM_NATIVE_PM4_OP_SET_UCONFIG_REG && cnt >= 5u) {
+        if (op == GM_NATIVE_PM4_OP_SET_UCONFIG_REG && cnt >= 2u) {
             const uint32_t uaddr = 0x30000u + (buf[i + 1u] & 0xFFFFu) * 4u;
-            if (uaddr == 0x30934u) saw_ring_setup = true;
+            if (cnt >= 4u && uaddr == kRegVgtTfRingSize) saw_ring_setup = true;
+            if (uaddr == kRegVgtTfMemoryBaseHi) saw_ring_base_hi = true;
         } else if (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG && cnt >= 2u) {
             const uint32_t caddr = 0x28000u + (buf[i + 1u] & 0xFFFFu) * 4u;
-            if (caddr == 0x28B58u) saw_ls_hs_cfg = true;
-            if (caddr == 0x28B6Cu) saw_tf_param = true;
+            if (caddr == kRegVgtLsHsConfig) saw_ls_hs_cfg = true;
+            if (caddr == kRegVgtTfParam) saw_tf_param = true;
         } else if (op == GM_NATIVE_PM4_OP_DRAW_INDEX_AUTO) {
             saw_draw_auto = true;
             if (!saw_draw_idx) last_tess_draw = static_cast<int>(i);
@@ -351,7 +365,8 @@ void test_gfx_ib_tess_patches_multi_sku_and_fail_closed() {
         }
         i += 1u + cnt;
     }
-    check(saw_ring_setup, "VGT_HS_OFFCHIP_PARAM/TF_RING_SIZE/TF_MEMORY_BASE emitted");
+    check(saw_ring_setup && saw_ring_base_hi,
+          "GFX12 VGT_TF_RING_SIZE/HS_OFFCHIP_PARAM/TF_MEMORY_BASE (0x30938..0x30940) + BASE_HI (0x3099C) emitted");
     check(saw_hs_ring && saw_hs_pgm_hi_ls && saw_hs_pgm_lo && saw_hs_user,
           "GFX12 merged LS+HS PGM_LO_HS, PGM_HI_LS, PGM_LO_LS (PC), and USER_DATA_HS_0 emitted");
     check(saw_ls_hs_cfg && saw_tf_param, "VGT_LS_HS_CONFIG and VGT_TF_PARAM emitted");

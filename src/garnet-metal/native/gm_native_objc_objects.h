@@ -42,6 +42,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class GarnetNativeBuffer;
 
+namespace gm::native {
+class NativeIsaDiskCache;
+class Nmairpk1Reader;
+class NativePretranslatePool;
+}
+
 namespace gm::native::mtl {
 
 struct CachedMetaGfxPipeline {
@@ -142,6 +148,7 @@ struct GarnetDeviceCore {
     std::unique_ptr<gm::native::NativePretranslatePool> pretranslatePool;
     bool pretranslateInitDone = false;
 
+    GarnetDeviceCore();
     ~GarnetDeviceCore();
 };
 
@@ -178,11 +185,6 @@ NSError *make_native_objc_error(NSInteger code, NSString *detail);
 @class GarnetNativeHeap;
 @class GarnetNativeEvent;
 @class GarnetNativeFence;
-
-namespace gm::native {
-class NativeIsaDiskCache;
-class Nmairpk1Reader;
-}
 
 namespace gm::native::ba {
 struct ArchiveComputePayload;
@@ -250,6 +252,8 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
 @property (nonatomic, readonly, copy) NSString *name;
 @property (nonatomic, readonly) MTLFunctionType functionType;
+@property (nonatomic, readonly) MTLPatchType patchType;
+@property (nonatomic, readonly) NSInteger patchControlPointCount;
 @property (nonatomic, copy, nullable) NSString *label;
 
 - (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -269,6 +273,7 @@ __attribute__((visibility("hidden")))
 - (void)gmCopyReqdWGSize:(uint32_t *)outWG;
 - (uint32_t)gmMaxTotalThreadsPerTG;
 - (BOOL)gmRequiresSimdgroup32;
+- (void)gmSetPatchType:(MTLPatchType)patchType controlPointCount:(NSInteger)cpCount;
 - (void)gmSetFuncConstants:(const std::vector<gm::native::NativeFuncConstBinding> &)fcs
                       hash:(uint64_t)fcHash;
 - (const std::vector<gm::native::NativeFuncConstBinding> &)gmFuncConstants;

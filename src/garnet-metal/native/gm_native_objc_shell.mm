@@ -11,6 +11,7 @@
  * selectors fail closed with UNSUPPORTED telemetry.
  */
 #import "gm_native_objc_shell.h"
+#import <objc/message.h>
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_compiler.h"
 #import "gm_native_objc_counters.h"

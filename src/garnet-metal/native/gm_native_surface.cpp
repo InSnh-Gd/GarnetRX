@@ -674,7 +674,14 @@ bool NativeSurfaceContext::build_image_descriptor(const NativeSurfaceLayout &lay
     ts.img_format = static_cast<enum pipe_format>(base_fmt->pipe_format);
     ts.width = layout.desc.width;
     ts.height = layout.desc.height;
-    ts.type = texture_type_to_sq_rsrc_type(view.view_type);
+    TextureType effective_view_type = view.view_type;
+    if (total_layers > 1u && view.view_type == TextureType::Tex2D &&
+        (layout.desc.texture_type == TextureType::Tex2DArray ||
+         layout.desc.texture_type == TextureType::TexCube ||
+         layout.desc.texture_type == TextureType::TexCubeArray)) {
+        effective_view_type = TextureType::Tex2DArray;
+    }
+    ts.type = texture_type_to_sq_rsrc_type(effective_view_type);
 
     /*
      * On GFX12, SQ_IMG_RSRC.DEPTH encodes the last accessible layer/slice (0-based),
@@ -685,14 +692,8 @@ bool NativeSurfaceContext::build_image_descriptor(const NativeSurfaceLayout &lay
         ts.depth = 0u;
     } else if (view.view_type == TextureType::Tex3D) {
         ts.depth = layout.desc.depth - 1u;
-    } else if (view.view_type == TextureType::Tex1DArray ||
-               view.view_type == TextureType::Tex2DArray ||
-               view.view_type == TextureType::Tex2DMultisampleArray ||
-               view.view_type == TextureType::TexCube ||
-               view.view_type == TextureType::TexCubeArray) {
-        ts.depth = (view.first_layer + layer_count) - 1u;
     } else {
-        ts.depth = 0u;
+        ts.depth = (view.first_layer + layer_count) - 1u;
     }
 
     const uint8_t *base_sw = view_fmt->pipe_swizzle;

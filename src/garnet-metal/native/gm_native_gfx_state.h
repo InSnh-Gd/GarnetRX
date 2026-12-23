@@ -215,7 +215,8 @@ typedef struct gm_native_gfx_color_target {
     uint32_t                    width;
     uint32_t                    height;
     uint32_t                    linear_pitch_pixels; /* For linear (swizzle_mode=0): row pitch in pixels; 0 => width */
-    uint32_t                    depth;          /* 1 for 2D */
+    uint32_t                    depth;          /* 1 for 2D, total slices for 2DArray/Cube, depth for 3D */
+    uint8_t                     resource_type;  /* 0=auto (depth>1 ? 2 : 1), 1=2D/2DArray/Cube, 2=3D */
     uint32_t                    mip_level;
     uint32_t                    max_mip;
     uint32_t                    slice_start;
@@ -1714,10 +1715,12 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
                                        : rt->width;
         const uint32_t attrib2 = ((rt->height - 1u) & 0xFFFFu) | (((attrib2_w - 1u) & 0xFFFFu) << 16);
         const uint32_t depth_m1 = (rt->depth > 0u) ? (rt->depth - 1u) : 0u;
+        const uint32_t res_type = rt->resource_type ? (uint32_t)rt->resource_type
+                                                    : (rt->depth > 1u ? 2u : 1u);
         const uint32_t attrib3 = GM_NATIVE_CB_ATTRIB3_MIP0_DEPTH(depth_m1) |
                                  GM_NATIVE_CB_ATTRIB3_SW_MODE(rt->swizzle_mode) |
                                  GM_NATIVE_CB_ATTRIB3_MAX_MIP(rt->max_mip) |
-                                 GM_NATIVE_CB_ATTRIB3_RSRC_TYPE(rt->depth > 1u ? 2u : 1u);
+                                 GM_NATIVE_CB_ATTRIB3_RSRC_TYPE(res_type);
 
         const uint32_t blk_head[5] = { base_lo, view, view2, attrib, fdcc };
         if (!gm_native_gfx_set_ctx_reg_seq(enc, blk_base, blk_head, 5u)) {
@@ -2375,9 +2378,10 @@ static inline bool gm_native_gfx_encoder_set_user_data_ps(gm_native_gfx_encoder_
 
 /* 6. Primitive Type, Index Type, Instance Count & Post-Draw GFX12 WA */
 static inline uint32_t gm_native_gfx_outprim_for_prim(uint32_t prim_type) {
-    if (prim_type == GM_NATIVE_PRIM_POINTLIST)
+    const uint32_t base_prim = prim_type & 0x3Fu;
+    if (base_prim == GM_NATIVE_PRIM_POINTLIST)
         return GM_NATIVE_OUTPRIM_POINTLIST;
-    if (prim_type == GM_NATIVE_PRIM_LINELIST || prim_type == GM_NATIVE_PRIM_LINESTRIP)
+    if (base_prim == GM_NATIVE_PRIM_LINELIST || base_prim == GM_NATIVE_PRIM_LINESTRIP)
         return GM_NATIVE_OUTPRIM_LINESTRIP;
     return GM_NATIVE_OUTPRIM_TRISTRIP;
 }

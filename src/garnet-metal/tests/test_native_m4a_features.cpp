@@ -100,8 +100,8 @@ void test_mesh_tess_rings_all_6_skus() {
         EXPECT(lay.ge_rings.valid, "GE rings valid");
         EXPECT(lay.tess_factor_total_bytes == lay.tess_factor_bytes_per_se * sku->num_se,
                "tess factor ring scales linearly with SKU SE count");
-        EXPECT(lay.tess_factor_ring_size_reg == lay.tess_factor_total_bytes / 4u,
-               "VGT_TF_RING_SIZE matches dwords");
+        EXPECT(lay.tess_factor_ring_size_reg == lay.tess_factor_bytes_per_se / 4u,
+               "VGT_TF_RING_SIZE matches per-SE dwords");
         EXPECT(lay.task_payload_ring_bytes == 1024ull * 16384ull,
                "task payload ring matches entries * 16 KiB");
         EXPECT((lay.task_payload_ring_offset & (kMeshRingAlignBytes - 1ull)) == 0ull,

@@ -8,7 +8,7 @@
 namespace gm::native::mtl {
 
 static bool raw_descriptor(GarnetDeviceCore &core, GarnetNativeTexture *tex,
-                           NSUInteger level, uint32_t *out, std::string &err) {
+                           NSUInteger level, NSUInteger slice, uint32_t *out, std::string &err) {
     const auto &layout = [tex gmSurfaceLayout];
     const auto &td = [tex gmValidatedDesc];
     const auto *fmt = lookup_pixel_format(layout.desc.pixel_format);
@@ -21,6 +21,11 @@ static bool raw_descriptor(GarnetDeviceCore &core, GarnetNativeTexture *tex,
         err = "raw blit mip level out of range";
         return false;
     }
+    const NSUInteger effSlice = slice + [tex parentRelativeSlice];
+    if (effSlice >= layout.desc.array_length) {
+        err = "raw blit array slice out of range";
+        return false;
+    }
 
     NativeTextureViewDesc view;
     view.view_type = TextureType::Tex2D;
@@ -29,9 +34,9 @@ static bool raw_descriptor(GarnetDeviceCore &core, GarnetNativeTexture *tex,
         err = "unsupported raw image element size";
         return false;
     }
-    view.first_level = static_cast<uint32_t>(level);
+    view.first_level = static_cast<uint32_t>(level + [tex parentRelativeLevel]);
     view.level_count = 1u;
-    view.first_layer = 0u;
+    view.first_layer = static_cast<uint32_t>(effSlice);
     view.layer_count = 1u;
     view.allow_dcc = layout.gfx12_dcc_enabled;
     return core.surfaceCtx.build_image_descriptor(layout, [tex gmBaseGpuVA], view, out, err);
@@ -70,7 +75,8 @@ static bool compile_copy(NativeComputeRunner &runner, bool srcImage, bool dstIma
 NSError *submit_image_copy(GarnetDeviceCore &core,
                            GarnetNativeTexture *src, MTLOrigin srcOrigin, NSUInteger srcLevel,
                            GarnetNativeTexture *dst, MTLOrigin dstOrigin, NSUInteger dstLevel,
-                           MTLSize size, uint64_t bufferVA, uint64_t pitch) {
+                           MTLSize size, uint64_t bufferVA, uint64_t pitch,
+                           NSUInteger srcSlice, NSUInteger dstSlice) {
     if ((!src && !dst) || !size.width || !size.height || size.depth != 1 ||
         size.width > UINT16_MAX || size.height > UINT16_MAX ||
         srcOrigin.x > UINT16_MAX || srcOrigin.y > UINT16_MAX || srcOrigin.z ||
@@ -81,8 +87,8 @@ NSError *submit_image_copy(GarnetDeviceCore &core,
     copy.width = static_cast<uint32_t>(size.width);
     copy.height = static_cast<uint32_t>(size.height);
     std::string err;
-    if ((src && !raw_descriptor(core, src, srcLevel, copy.descriptors, err)) ||
-        (dst && !raw_descriptor(core, dst, dstLevel, copy.descriptors + (src ? 8 : 0), err)))
+    if ((src && !raw_descriptor(core, src, srcLevel, srcSlice, copy.descriptors, err)) ||
+        (dst && !raw_descriptor(core, dst, dstLevel, dstSlice, copy.descriptors + (src ? 8 : 0), err)))
         return make_native_objc_error(4, [NSString stringWithUTF8String:err.c_str()]);
 
     const auto pack = [](MTLOrigin o) { return static_cast<uint32_t>(o.x | (o.y << 16)); };

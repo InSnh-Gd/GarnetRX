@@ -159,8 +159,8 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     msRin.scratch_bytes_per_wave = compiled.mesh.config.scratch_bytes_per_wave;
     msRin.is_pixel_shader = false;
     msRin.has_attr_ring = (compiled.io_link.vs_out_count > 0u);
-    msRin.gs_vgpr_comp_cnt = 1u;
-    msRin.es_vgpr_comp_cnt = 1u;
+    msRin.gs_vgpr_comp_cnt = 0u;
+    msRin.es_vgpr_comp_cnt = 0u;
     gm::native::mtl::Gfx12StageRsrcRegs msRegs = {};
     gm::native::mtl::encode_gfx12_stage_rsrc(msRin, msRegs);
 
@@ -548,7 +548,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         dst.sample_shading = src.sample_shading ? 1u : 0u;
         dst.fs_uses_point_coord = src.fs_uses_point_coord ? 1u : 0u;
         dst.vs_writes_point_size = src.vs_writes_point_size ? 1u : 0u;
-        dst.prim_out_topology = src.prim_out_topology;
+        dst.prim_out_topology = 0u;
     };
     auto copyCacheToPso = [](const gm::native::MeshCachePsoRegs &src,
                              uint64_t msVA,
@@ -583,7 +583,6 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         dst.sample_shading = src.sample_shading != 0u;
         dst.fs_uses_point_coord = src.fs_uses_point_coord != 0u;
         dst.vs_writes_point_size = src.vs_writes_point_size != 0u;
-        dst.prim_out_topology = src.prim_out_topology;
     };
 
     const bool isWs = gm::native::mtl::is_current_process_window_server();
@@ -647,7 +646,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         mkey.payload_memory_length = objIn.payload_memory_length;
         mkey.max_total_threads_per_object_tg = objIn.max_threads_per_object_tg;
         mkey.max_total_threads_per_mesh_tg = objIn.max_threads_per_mesh_tg;
-        mkey.max_object_output_groups = objIn.max_object_output_groups;
+        mkey.max_object_output_groups = static_cast<uint32_t>(objIn.max_total_threadgroups_per_mesh_grid);
         for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
             mkey.colors[i].pixel_format = rpdIn.colors[i].pixel_format;
             mkey.colors[i].blend_enable = _blends[i].blend_enable ? 1u : 0u;
@@ -1065,6 +1064,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         }
     }
     fill_gfx_pso_from_mesh(comp0, ms0VA, fsVA, sampleCount, _gfxPso);
+    _gfxPso.sample_shading = mopts.sample_shading;
     _hasFragment = (fsVA != 0ull);
     _meshUsesStageTable = comp0.mesh.uses_stage_table;
     _fsUsesStageTable = comp0.fs.uses_stage_table;
@@ -1112,6 +1112,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
             }
         }
         fill_gfx_pso_from_mesh(comp1, ms1VA, fs1VA, sampleCount, _pass1GfxPso);
+        _pass1GfxPso.sample_shading = mopts.sample_shading;
         _maxScratchBytesPerWave = std::max(
             _maxScratchBytesPerWave,
             std::max(comp1.mesh.config.scratch_bytes_per_wave,

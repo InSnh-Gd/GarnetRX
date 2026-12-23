@@ -246,26 +246,45 @@ TileStatus plan_tile_pipeline(const gm_native_gpu_profile_t *prof,
                          "Tile shader num_user_sgprs must be in [2..16]", out_error);
     }
 
+    const uint32_t effective_lds_bytes =
+        std::max(ib_layout.total_lds_bytes, desc.compiled_lds_bytes);
+    if (effective_lds_bytes > kTileMaxLdsBytes) {
+        return fail_tile(TileStatus::LdsBudgetExceeded,
+                         "Compiled tile shader LDS + imageblock exceeds 64 KiB budget", out_error);
+    }
+
     gm_native_shader_rsrc_input_t rsrc_in = {};
     rsrc_in.num_vgprs = desc.num_vgprs;
     rsrc_in.num_shared_vgprs = desc.num_shared_vgprs;
     rsrc_in.float_mode = desc.float_mode;
     rsrc_in.wave_size = desc.wave_size;
     rsrc_in.num_user_sgprs = desc.num_user_sgprs;
-    rsrc_in.lds_bytes = ib_layout.total_lds_bytes;
+    rsrc_in.lds_bytes = effective_lds_bytes;
     rsrc_in.scratch_bytes_per_wave = desc.scratch_bytes_per_wave;
     rsrc_in.exec_size_bytes = desc.exec_size_bytes;
-    rsrc_in.tidig_comp_cnt = 1u; /* X & Y thread IDs for 2D tile shaders */
+    /* Match NativeComputeRunner::compile_air_bitcode_fc ABI: 3D TIDIG (X,Y,Z). */
+    rsrc_in.tidig_comp_cnt = 2u;
     rsrc_in.wgp_mode = desc.wgp_mode;
     rsrc_in.tgid_x_en = true;
     rsrc_in.tgid_y_en = true;
     rsrc_in.tgid_z_en = true;
-    rsrc_in.tg_size_en = false;
+    rsrc_in.tg_size_en = desc.uses_tg_size_sgpr;
 
     gm_native_shader_rsrc_regs_t rsrc_regs = {};
     if (!gm_native_derive_shader_rsrc(prof, &rsrc_in, &rsrc_regs)) {
         return fail_tile(TileStatus::InvalidShaderConfig,
                          "Failed to derive GFX12 COMPUTE_PGM_RSRC1/2/3 for tile pipeline", out_error);
+    }
+    if (desc.has_compiled_rsrc) {
+        const uint32_t req_lds_blocks = (effective_lds_bytes + 511u) / 512u;
+        const uint32_t compiled_lds_blocks = (desc.compiled_rsrc2 >> 15u) & 0x1FFu;
+        const uint32_t merged_lds_blocks = std::max(req_lds_blocks, compiled_lds_blocks);
+        rsrc_regs.rsrc1 = desc.compiled_rsrc1;
+        rsrc_regs.rsrc2 = (desc.compiled_rsrc2 & ~(0x1FFu << 15u)) |
+                          ((merged_lds_blocks & 0x1FFu) << 15u);
+        if (desc.compiled_rsrc3 != 0u) {
+            rsrc_regs.rsrc3 = desc.compiled_rsrc3;
+        }
     }
 
     const uint32_t waves_per_wg = (max_threads + desc.wave_size - 1u) / desc.wave_size;
@@ -276,6 +295,7 @@ TileStatus plan_tile_pipeline(const gm_native_gpu_profile_t *prof,
     out_plan.max_threads_per_tg = max_threads;
     out_plan.wave_size = desc.wave_size;
     out_plan.num_user_sgprs = desc.num_user_sgprs;
+    out_plan.inline_buffer_mask = desc.inline_buffer_mask;
     out_plan.scratch_bytes_per_wave = desc.scratch_bytes_per_wave;
     out_plan.code_va = desc.code_va;
     out_plan.rsrc = rsrc_regs;

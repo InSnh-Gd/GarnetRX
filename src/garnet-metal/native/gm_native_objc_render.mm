@@ -354,7 +354,9 @@ const gm::native::NativeCompiledKernel * _Nullable get_occlusion_resolve_kernel(
     udesc.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
     udesc.wgp_mode = compiled.config.wgp_mode;
     udesc.num_user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
+    udesc.inline_buffer_mask = compiled.inline_buffer_mask;
     udesc.uses_tg_size_sgpr = compiled.uses_tg_size_sgpr;
+    udesc.uses_grid_tiles = compiled.uses_grid_tiles;
     if (!core.runner->upload_compiled_shader(udesc, cached, out_error)) {
         return nullptr;
     }
@@ -1297,7 +1299,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     vsRin.scratch_bytes_per_wave = compiled.vs.config.scratch_bytes_per_wave;
     vsRin.is_pixel_shader = false;
     vsRin.has_attr_ring = (compiled.io_link.vs_out_count > 0u);
-    vsRin.gs_vgpr_comp_cnt = 1u;
+    vsRin.gs_vgpr_comp_cnt = isTessPipeline ? 2u : 1u;
     vsRin.es_vgpr_comp_cnt = isTessPipeline ? 3u : 1u;
     gm::native::mtl::Gfx12StageRsrcRegs vsRegs;
     gm::native::mtl::encode_gfx12_stage_rsrc(vsRin, vsRegs);
@@ -1357,7 +1359,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.vgt_gs_instance_cnt = (1u << 2u);
     _gfxPso.vgt_primitiveid_en = compiled.io_link.vs_exports_prim_id ? 1u : 0u;
     const uint32_t nggWg = compiled.io_link.ngg_max_workgroup_size ? compiled.io_link.ngg_max_workgroup_size : 128u;
-    _gfxPso.ge_cntl = (nggWg & 0x1FFu) | (256u << 9u);
+    _gfxPso.ge_cntl = (nggWg & 0x1FFu) | (256u << 9u) | (256u << 21u) | (1u << 31u);
     _gfxPso.ge_ngg_subgrp_cntl = 1u;
     _gfxPso.ge_max_output_per_subgroup = 256u;
 

@@ -132,6 +132,30 @@ static bool encode_ace_task_draw_list(const std::vector<NativeGfxDrawCall> &draw
                                                 task_ctrlbuf_va, true, out_error)) {
                 return false;
             }
+            /* GFX12 MEC/ACE compute preamble (matches ComputeRunner): enable all SE/CUs,
+             * 1D 64-thread interleave, zero START_X/Y/Z and RESTART_X/Y/Z/TT_EN. */
+            static constexpr uint32_t kAllSeMask[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+            static constexpr uint32_t kInterleave = GM_NATIVE_COMPUTE_DISPATCH_INTERLEAVE_1D_64;
+            static constexpr uint32_t kZero3[3] = {0u, 0u, 0u};
+            static constexpr uint32_t kZero4[4] = {0u, 0u, 0u, 0u};
+            static constexpr uint32_t kRegComputeRestartX = 0x0000B890u;
+            if (!mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                           GM_NATIVE_R_00B858_COMPUTE_STATIC_THREAD_MGMT_SE0,
+                                           kAllSeMask, 2u, out_error) ||
+                !mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                           GM_NATIVE_R_00B864_COMPUTE_STATIC_THREAD_MGMT_SE2,
+                                           kAllSeMask, 2u, out_error) ||
+                !mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                           GM_NATIVE_R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE,
+                                           &kInterleave, 1u, out_error) ||
+                !mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                           GM_NATIVE_R_00B810_COMPUTE_START_X,
+                                           kZero3, 3u, out_error) ||
+                !mesh::emit_ace_set_sh_reg(ace_buf, ace_cap_dw, out_ace_len_dw,
+                                           kRegComputeRestartX,
+                                           kZero4, 4u, out_error)) {
+                return false;
+            }
             emitted_init = true;
         }
         if (d.task_shader.scratch_bytes_per_wave > 0u && !emitted_task_scratch) {
@@ -243,12 +267,24 @@ bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
                 return false;
             }
         }
-        return true;
+    } else if (!encode_ace_task_draw_list(spec.draws, task_ctrlbuf_va,
+                                          task_scratch_va, task_scratch_tmpring_size,
+                                          ace_buf, ace_cap_dw, out_ace_len_dw,
+                                          emitted_init, emitted_task_scratch, out_error)) {
+        return false;
     }
-    return encode_ace_task_draw_list(spec.draws, task_ctrlbuf_va,
-                                     task_scratch_va, task_scratch_tmpring_size,
-                                     ace_buf, ace_cap_dw, out_ace_len_dw,
-                                     emitted_init, emitted_task_scratch, out_error);
+    /* GFX12 MEC requires ACE IB length padded to 8-dword alignment with NOP1. */
+    if (out_ace_len_dw > 0u) {
+        const uint32_t pad = (8u - (out_ace_len_dw & 7u)) & 7u;
+        if (out_ace_len_dw + pad > ace_cap_dw) {
+            out_error = "encode_ace_task_pass: ACE IB overflow padding to 8-dword alignment";
+            return false;
+        }
+        for (uint32_t p = 0u; p < pad; ++p) {
+            ace_buf[out_ace_len_dw++] = GM_NATIVE_PM4_PKT3_NOP1;
+        }
+    }
+    return true;
 }
 
 namespace {
@@ -421,7 +457,7 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
             gm_native_hazard_on_barrier(&hazard, GM_NATIVE_HAZARD_L0_COHERENT);
             /* Reserve full tile dispatch footprint up front so chunk splitting happens
              * cleanly and the trailing GM_NATIVE_GFX_IB_CHAIN_DWORDS chain slot stays intact. */
-            constexpr uint32_t kMaxTileDispatchDwords = 128u;
+            constexpr uint32_t kMaxTileDispatchDwords = 192u;
             if (!gm_native_gfx_ib_reserve(&chain, kMaxTileDispatchDwords)) {
                 out_error = "IB chain exhausted reserving space for tile dispatch";
                 return false;
@@ -441,6 +477,22 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
             }
             gm_native_compute_ib_t cib{};
             gm_native_ib_init(&cib, chk->buf + chk->len_dw, usable_cap - chk->len_dw);
+            /* GFX-ring compute preamble: enable all SE/CUs, 1D 64 interleave, START=0. */
+            if (!gm_native_ib_reserve(&cib, 16u)) {
+                out_error = "tile compute preamble overflowed IB";
+                return false;
+            }
+            static constexpr uint32_t kTileAllSeMask[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+            static constexpr uint32_t kTileInterleave = GM_NATIVE_COMPUTE_DISPATCH_INTERLEAVE_1D_64;
+            static constexpr uint32_t kTileStartZero[3] = {0u, 0u, 0u};
+            gm_native_ib_emit_sh_seq(&cib, GM_NATIVE_R_00B858_COMPUTE_STATIC_THREAD_MGMT_SE0,
+                                     kTileAllSeMask, 2u);
+            gm_native_ib_emit_sh_seq(&cib, GM_NATIVE_R_00B864_COMPUTE_STATIC_THREAD_MGMT_SE2,
+                                     kTileAllSeMask, 2u);
+            gm_native_ib_emit_sh_seq(&cib, GM_NATIVE_R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE,
+                                     &kTileInterleave, 1u);
+            gm_native_ib_emit_sh_seq(&cib, GM_NATIVE_R_00B810_COMPUTE_START_X,
+                                     kTileStartZero, 3u);
             if (need_tile_scratch) {
                 if (!gm_native_ib_reserve(&cib, 7u)) {
                     out_error = "tile compute scratch register emission overflowed IB";
@@ -455,20 +507,25 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                 gm_native_ib_emit_sh_seq(&cib, GM_NATIVE_R_00B860_COMPUTE_TMPRING_SIZE,
                                          &tile_scratch_tmpring, 1u);
             }
+            /* Pass nullptr hazard tracker and clear require_imageblock_barrier so
+             * emit_tile_dispatch_pm4 never emits MEC-format ACQUIRE_MEM into GFX IB. */
             gm_native_compute_encoder_t cenc{};
-            gm_native_encoder_init(&cenc, &cib, &hazard);
+            gm_native_encoder_init(&cenc, &cib, nullptr);
+            TileDispatchRequest tile_req_gfx = d.tile_req;
+            tile_req_gfx.require_imageblock_barrier = false;
             TileDispatchResult tres{};
             std::string terr;
-            if (emit_tile_dispatch_pm4(&cenc, d.tile_plan, d.tile_req, tres, &terr) != TileStatus::Ok) {
+            if (emit_tile_dispatch_pm4(&cenc, d.tile_plan, tile_req_gfx, tres, &terr) != TileStatus::Ok) {
                 out_error = terr.empty() ? "emit_tile_dispatch_pm4 failed" : terr;
                 return false;
             }
-            if (!gm_native_ib_emit_barrier(&cib, GM_NATIVE_BARRIER_L0_COHERENT)) {
-                out_error = "post-tile CS_PARTIAL_FLUSH + L0 barrier emission failed";
+            chk->len_dw += cib.len_dw;
+            /* GFX-ring post-tile sync: CS_PARTIAL_FLUSH + GFX-format ACQUIRE_MEM (L0 coherent). */
+            if (!gm_native_gfx_emit_event_write(&chain, GM_NATIVE_EVENT_CS_PARTIAL_FLUSH, 4u) ||
+                !gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT, false, false, false)) {
+                out_error = "post-tile CS_PARTIAL_FLUSH + GFX L0 barrier emission failed";
                 return false;
             }
-            chk->len_dw += cib.len_dw;
-            chain.l0_barriers_emitted += cib.l0_barriers_emitted;
             gm_native_hazard_on_barrier(&hazard, GM_NATIVE_HAZARD_L0_COHERENT);
             gm_native_gfx_encoder_reset_shadow(&enc);
             continue;
@@ -483,10 +540,6 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
         }
         const uint32_t target_slice_off = d.has_rt_slice_offset ? d.rt_slice_offset : 0u;
         if (target_slice_off != cur_rt_slice_offset) {
-            if (!gm_native_gfx_encoder_end_batch(&enc)) {
-                out_error = "IB flush failed before per-draw RT slice offset";
-                return false;
-            }
             if (sp.color_targets) {
                 for (uint32_t ci = 0u; ci < static_cast<uint32_t>(sp.color_targets->size()); ++ci) {
                     const auto &rt = (*sp.color_targets)[ci];
@@ -498,8 +551,8 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                     }
                     const uint32_t new_start = rt.slice_start + target_slice_off;
                     const uint32_t view = (new_start & 0x3FFFu) | ((rt.slice_max & 0x3FFFu) << 14);
-                    if (!gm_native_gfx_emit_set_ctx_reg(
-                            &chain,
+                    if (!gm_native_gfx_set_ctx_reg(
+                            &enc,
                             GM_NATIVE_R_CB_COLOR0_VIEW + ci * GM_NATIVE_CB_COLOR_BLOCK_STRIDE,
                             view)) {
                         out_error = "per-draw CB_COLOR_VIEW emission failed";
@@ -516,8 +569,8 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                 const uint32_t new_start = sp.depth_target.slice_start + target_slice_off;
                 const uint32_t depth_view =
                     (new_start & 0x3FFFu) | ((sp.depth_target.slice_max & 0x3FFFu) << 16);
-                if (!gm_native_gfx_emit_set_ctx_reg(
-                        &chain, GM_NATIVE_R_028004_DB_DEPTH_VIEW, depth_view)) {
+                if (!gm_native_gfx_set_ctx_reg(
+                        &enc, GM_NATIVE_R_028004_DB_DEPTH_VIEW, depth_view)) {
                     out_error = "per-draw DB_DEPTH_VIEW emission failed";
                     return false;
                 }
@@ -792,6 +845,8 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                 out_error = terr.empty() ? "tess ring/pipeline PM4 emission failed" : terr;
                 return false;
             }
+            const uint32_t patch_prim =
+                GM_NATIVE_PRIM_PATCH | ((d.tess_cp_count & 0x3Fu) << 6u);
             if (d.kind == NativeGfxDrawKind::TessPatches) {
                 const uint64_t start_vtx =
                     static_cast<uint64_t>(d.tess_patch_start) * static_cast<uint64_t>(d.tess_cp_count);
@@ -800,7 +855,7 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                     return false;
                 }
                 ok = gm_native_gfx_encoder_draw_auto(
-                    &enc, GM_NATIVE_PRIM_PATCH,
+                    &enc, patch_prim,
                     static_cast<uint32_t>(total_verts), d.instance_count,
                     static_cast<uint32_t>(start_vtx),
                     d.base_instance, h_ptr);
@@ -811,7 +866,7 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                     return false;
                 }
                 ok = gm_native_gfx_encoder_draw_indexed(
-                    &enc, GM_NATIVE_PRIM_PATCH, d.index_type, d.index_va, d.max_index_count,
+                    &enc, patch_prim, d.index_type, d.index_va, d.max_index_count,
                     d.index_count, d.instance_count, d.base_vertex, d.base_instance, h_ptr);
             }
             gm_native_gfx_encoder_reset_shadow(&enc);
@@ -2160,13 +2215,7 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
             native_sync_submit_enabled() ? 0ull : comp_seqno,
             std::memory_order_release);
         impl_->last_comp_seq.store(comp_seqno, std::memory_order_release);
-    } else if ((!spec.waits.empty() || !spec.signals.empty()) && impl_->timeline_ops.submit_timeline) {
-        NativeSubmitIb sub_ib = {};
-        sub_ib.va_start = cs_ibs[0].va_start;
-        sub_ib.ib_bytes = cs_ibs[0].ib_bytes;
-        sub_ib.ip_type = cs_ibs[0].ip_type;
-        sub_ib.flags = cs_ibs[0].flags;
-
+    } else if (!spec.waits.empty() || !spec.signals.empty()) {
         /* Without signal events, drain unsatisfied waits on CPU before submit so the kext
          * cannot return DEFERRED (seqno==0) with no completion handle to wait on. */
         std::vector<NativeTimelineSubmitWait> eff_waits = spec.waits;
@@ -2190,18 +2239,44 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
             eff_waits.clear();
         }
 
-        NativeTimelineSubmitOut tl_out = {};
+        std::vector<NativeTimelineDep> pw, ps;
         uint32_t elided = 0u;
         std::string tl_err;
-        if (!submit_with_timelines(impl_->timeline_ops, impl_->ctx_id, &sub_ib, 1u,
-                                   eff_waits, spec.signals, spec.timeout_ns,
-                                   tl_out, &elided, tl_err)) {
+        if (!prepare_timeline_deps(eff_waits, spec.signals, pw, ps, &elided, tl_err)) {
             impl_->ib_ring.abort(ring_slot);
             res.ok = false;
             res.error = tl_err;
             return res;
         }
-        if (tl_out.seqno == 0ull) {
+        struct rdna4n_timeline_dep wire_waits[RDNA4N_TIMELINE_MAX_DEPS] = {};
+        struct rdna4n_timeline_dep wire_sigs[RDNA4N_TIMELINE_MAX_DEPS] = {};
+        const uint32_t n_wire_waits = static_cast<uint32_t>(pw.size());
+        const uint32_t n_wire_sigs = static_cast<uint32_t>(ps.size());
+        for (uint32_t i = 0u; i < n_wire_waits; ++i) {
+            wire_waits[i].handle = pw[i].handle; wire_waits[i].flags = pw[i].flags; wire_waits[i].value = pw[i].value;
+        }
+        for (uint32_t i = 0u; i < n_wire_sigs; ++i) {
+            wire_sigs[i].handle = ps[i].handle; wire_sigs[i].flags = ps[i].flags; wire_sigs[i].value = ps[i].value;
+        }
+        struct acd_cs_plan plan = {};
+        plan.ctx_id = impl_->ctx_id;
+        plan.ibs = &cs_ibs[0];
+        plan.n_ibs = 1u;
+        plan.ring_mask = (1u << ACD_RING_GFX);
+        const int r = ac_drm_darwin_submit_pm4_timeline(
+            impl_->drm_dev, &plan,
+            n_wire_waits ? wire_waits : nullptr, n_wire_waits,
+            n_wire_sigs ? wire_sigs : nullptr, n_wire_sigs,
+            spec.timeout_ns, &submit_out);
+        if (r != 0) {
+            impl_->ib_ring.abort(ring_slot);
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "ac_drm_darwin_submit_pm4_timeline(GFX) failed: %d", r);
+            res.ok = false;
+            res.error = msg;
+            return res;
+        }
+        if (submit_out.seqno == 0ull) {
             /* Kernel deferred submission (RDNA4N_CS_TL_OUT_DEFERRED): confirm completion via
              * signal events before returning seqno==0; otherwise pin ring_slot and fail closed. */
             bool all_sig_ok = !spec.signals.empty();
@@ -2227,7 +2302,6 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
             res.comp_seqno = 0ull;
             return res;
         }
-        submit_out.seqno = tl_out.seqno;
     } else {
         struct acd_cs_plan plan = {};
         plan.ctx_id = impl_->ctx_id;

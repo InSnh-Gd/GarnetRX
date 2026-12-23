@@ -182,11 +182,11 @@ MeshTessStatus derive_mesh_tess_ring_layout(const gm_native_gpu_profile_t *prof,
                          "Derived tessellation factor ring size is invalid", out_error);
     }
     const uint32_t tf_total = static_cast<uint32_t>(tf_total_u64);
-    /* VGT_TF_RING_SIZE encodes total ring size in 32-bit dwords (clamped to 16-bit HW field on GFX12). */
-    const uint32_t tf_ring_dwords = tf_total / 4u;
-    if (tf_ring_dwords == 0u || tf_ring_dwords > 0x3FFFFu) {
+    /* GFX12 VGT_TF_RING_SIZE encodes per-SE ring size in 32-bit dwords (17-bit [16:0]). */
+    const uint32_t tf_ring_dwords = tf_per_se / 4u;
+    if (tf_ring_dwords == 0u || tf_ring_dwords > 0x1FFFFu) {
         return fail_with(MeshTessStatus::InvalidTessConfig,
-                         "VGT_TF_RING_SIZE dwords out of hardware range", out_error);
+                         "VGT_TF_RING_SIZE per-SE dwords out of hardware range", out_error);
     }
 
     /* Offchip tessellation buffers scale dynamically with active CU / SE count (2 buffers/CU, min 64/SE). */
@@ -204,13 +204,19 @@ MeshTessStatus derive_mesh_tess_ring_layout(const gm_native_gpu_profile_t *prof,
     if (offchip_total == 0ull || tf_aligned == 0ull)
         return fail_with(MeshTessStatus::InvalidTessConfig, "Tess ring alignment overflow", out_error);
 
-    /* VGT_HS_OFFCHIP_PARAM: OFFCHIP_BUFFERING[10:0] = (buffers - 1), GRANULARITY[13:12] = 2 (4K dwords). */
-    const uint32_t hs_offchip_param = ((offchip_buffers - 1u) & 0x7FFu) | (2u << 12u);
+    /* GFX12 VGT_HS_OFFCHIP_PARAM: OFFCHIP_BUFFERING[9:0] = (buffers/max_se - 1),
+     * OFFCHIP_GRANULARITY[11:10] = 1 (X_4K_DWORDS = 16 KiB = kTessOffchipBlockBytes). */
+    const uint32_t offchip_per_se = offchip_buffers / prof->max_se;
+    if (offchip_per_se == 0u) {
+        return fail_with(MeshTessStatus::InvalidTessConfig,
+                         "Per-SE offchip tessellation buffer count is zero", out_error);
+    }
+    const uint32_t hs_offchip_param = ((offchip_per_se - 1u) & 0x3FFu) | (1u << 10u);
 
-    /* VGT_TESS_DISTRIBUTION: GFX12 defaults matching Mesa ac_init_graphics_preamble_state:
-     * ACCUM_ISOLINE=40, ACCUM_TRI=30, ACCUM_QUAD=24, DONUT_SPLIT=24, TRAP_SPLIT=6. */
+    /* GFX12 VGT_TESS_DISTRIBUTION: ACCUM_ISOLINE[7:0]=128, ACCUM_TRI[15:8]=128,
+     * ACCUM_QUAD[23:16]=128, DONUT_SPLIT_1D[28:24]=24, TRAP_SPLIT[31:29]=6. */
     const uint32_t tess_dist =
-        (40u << 0u) | (30u << 6u) | (24u << 12u) | (24u << 18u) | (6u << 24u);
+        128u | (128u << 8u) | (128u << 16u) | (24u << 24u) | (6u << 29u);
 
     out_layout.valid = true;
     out_layout.gc_version = prof->gc_version;
@@ -532,11 +538,13 @@ MeshTessStatus encode_tess_pipeline_regs(const gm_native_gpu_profile_t *prof,
         (tf_type & 0x3u) |
         ((tf_part & 0x7u) << 2u) |
         ((tf_topo & 0x7u) << 5u) |
-        ((kVgtTfDistModeTrapezoids & 0x3u) << 13u);
+        (3u << 15u) |
+        ((kVgtTfDistModeTrapezoids & 0x3u) << 17u);
 
+    /* GFX12 VGT_LS_HS_CONFIG: NUM_PATCHES[7:0], reserved[13:8]=0 (HS_NUM_INPUT_CP moved to
+     * VGT_PRIMITIVE_TYPE[11:6] on GFX12), HS_NUM_OUTPUT_CP[19:14]. */
     const uint32_t vgt_ls_hs_config =
         (patches & 0xFFu) |
-        ((cfg.input_control_points & 0x3Fu) << 8u) |
         ((cfg.output_control_points & 0x3Fu) << 14u);
 
     const uint32_t stages_en =
@@ -553,6 +561,7 @@ MeshTessStatus encode_tess_pipeline_regs(const gm_native_gpu_profile_t *prof,
     out_regs.vgt_shader_stages_en = stages_en;
     out_regs.ge_max_output_per_subgrp = kMeshGfx12NggMaxOutputVertices; /* 256 NGG cap */
     out_regs.patches_per_tg = patches;
+    out_regs.input_control_points = cfg.input_control_points;
     return MeshTessStatus::Ok;
 }
 
@@ -573,14 +582,15 @@ MeshTessStatus emit_tess_ring_setup_pm4(gm_native_gfx_ib_chain_t *chain,
 
     const uint32_t tf_base_lo = static_cast<uint32_t>(tess_factor_ring_va >> 8u);
     const uint32_t tf_base_hi = static_cast<uint32_t>((tess_factor_ring_va >> 40u) & 0xFFu);
-    const uint32_t ucfg_seq[4] = {
-        rings.vgt_hs_offchip_param_reg,  /* 0x30934 VGT_HS_OFFCHIP_PARAM */
+    const uint32_t ucfg_seq[3] = {
         rings.tess_factor_ring_size_reg, /* 0x30938 VGT_TF_RING_SIZE */
-        tf_base_lo,                      /* 0x3093C VGT_TF_MEMORY_BASE */
-        tf_base_hi,                      /* 0x30940 VGT_TF_MEMORY_BASE_HI */
+        rings.vgt_hs_offchip_param_reg,  /* 0x3093C VGT_HS_OFFCHIP_PARAM */
+        tf_base_lo,                      /* 0x30940 VGT_TF_MEMORY_BASE */
     };
-    if (!gm_native_gfx_emit_set_ucfg_reg_seq(chain, kRegVgtHsOffchipParam, ucfg_seq, 4u))
+    if (!gm_native_gfx_emit_set_ucfg_reg_seq(chain, kRegVgtTfRingSize, ucfg_seq, 3u))
         return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting tess ring uconfig regs", out_error);
+    if (!gm_native_gfx_emit_set_ucfg_reg(chain, kRegVgtTfMemoryBaseHi, tf_base_hi))
+        return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting VGT_TF_MEMORY_BASE_HI", out_error);
 
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028B50_VGT_TESS_DISTRIBUTION,
                                         rings.vgt_tess_distribution_reg)) {
@@ -608,8 +618,16 @@ MeshTessStatus emit_tess_pipeline_pm4(gm_native_gfx_ib_chain_t *chain,
                                             hos_levels, 2u)) {
         return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting HOS tess levels", out_error);
     }
-    if (!gm_native_gfx_emit_set_ctx_reg(chain, kRegVgtLsHsConfig, regs.vgt_ls_hs_config))
+    /* GFX7+ (including GFX12) requires SET_CONTEXT_REG idx=2 for VGT_LS_HS_CONFIG. */
+    if (!gm_native_gfx_ib_reserve(chain, 3u)) {
         return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting VGT_LS_HS_CONFIG", out_error);
+    }
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_SET_CONTEXT_REG, 1u));
+    gm_native_gfx_ib_emit_dw(chain, gm_native_gfx12_ctx_reg_off(kRegVgtLsHsConfig) | (2u << 28u));
+    gm_native_gfx_ib_emit_dw(chain, regs.vgt_ls_hs_config);
+    if (chain->overflowed) {
+        return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting VGT_LS_HS_CONFIG", out_error);
+    }
     if (!gm_native_gfx_emit_set_ctx_reg(chain, kRegVgtTfParam, regs.vgt_tf_param))
         return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting VGT_TF_PARAM", out_error);
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028A98_VGT_SHADER_STAGES_EN,
@@ -620,8 +638,10 @@ MeshTessStatus emit_tess_pipeline_pm4(gm_native_gfx_ib_chain_t *chain,
                                         regs.ge_max_output_per_subgrp)) {
         return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting GE_MAX_OUTPUT_PER_SUBGROUP", out_error);
     }
+    const uint32_t prim_type =
+        GM_NATIVE_PRIM_PATCH | ((regs.input_control_points & 0x3Fu) << 6u);
     if (!gm_native_gfx_emit_set_ucfg_reg_idx(chain, GM_NATIVE_R_030908_VGT_PRIMITIVE_TYPE,
-                                             GM_NATIVE_UCFG_IDX_PRIM_TYPE, GM_NATIVE_PRIM_PATCH)) {
+                                             GM_NATIVE_UCFG_IDX_PRIM_TYPE, prim_type)) {
         return fail_with(MeshTessStatus::IbOverflow, "IB overflow emitting VGT_PRIMITIVE_TYPE=PATCH", out_error);
     }
     return MeshTessStatus::Ok;
@@ -1358,7 +1378,7 @@ MeshTessPm4ValidationResult validate_mesh_tess_pm4(const uint32_t *dwords, uint3
                     const uint32_t tf_type = p[k] & 0x3u;
                     const uint32_t tf_part = (p[k] >> 2u) & 0x7u;
                     const uint32_t tf_topo = (p[k] >> 5u) & 0x7u;
-                    if (tf_type > kVgtTfTypeIsoline || tf_part > kVgtTfPartFracEven ||
+                    if (tf_type > kVgtTfTypeQuad || tf_part > kVgtTfPartFracEven ||
                         tf_topo > kVgtTfTopoTriangleCcw) {
                         res.status = MeshTessStatus::InvalidTessConfig;
                         res.error = "Illegal VGT_TF_PARAM field encoding";

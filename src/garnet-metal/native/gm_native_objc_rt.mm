@@ -13,6 +13,7 @@
 
 #include "gm_mesa_gfx_bridge.h"
 
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 #include <algorithm>
@@ -25,6 +26,12 @@
 #include <vector>
 
 namespace {
+
+bool run_rt_unaligned(gm::native::NativeComputeRunner &runner,
+                      const gm::native::NativeCompiledKernel &kernel,
+                      uint64_t pushArgsVA,
+                      uint32_t exactThreads,
+                      std::string &out_error);
 
 void add_rt_protocol(Class cls, const char *name) {
     Protocol *p = objc_getProtocol(name);
@@ -840,7 +847,9 @@ const gm::native::NativeCompiledKernel *get_rt_instance_transpose_kernel(
     udesc.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
     udesc.wgp_mode = compiled.config.wgp_mode;
     udesc.num_user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
+    udesc.inline_buffer_mask = compiled.inline_buffer_mask;
     udesc.uses_tg_size_sgpr = compiled.uses_tg_size_sgpr;
+    udesc.uses_grid_tiles = compiled.uses_grid_tiles;
     if (!core.runner->upload_compiled_shader(udesc, core.metaRtInstanceTranspose, out_error)) {
         return nullptr;
     }

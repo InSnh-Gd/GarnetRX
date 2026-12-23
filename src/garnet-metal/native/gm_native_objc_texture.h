@@ -196,7 +196,8 @@ NSError * _Nullable submit_image_copy(GarnetDeviceCore &core,
                                        NSUInteger srcLevel,
                                        GarnetNativeTexture * _Nullable dst, MTLOrigin dstOrigin,
                                        NSUInteger dstLevel,
-                                       MTLSize size, uint64_t bufferVA, uint64_t pitch);
+                                       MTLSize size, uint64_t bufferVA, uint64_t pitch,
+                                       NSUInteger srcSlice = 0u, NSUInteger dstSlice = 0u);
 
 /* Texture<->buffer and texture<->texture blit recorders (invoked by BlitCommandEncoder). */
 void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,

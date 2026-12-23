@@ -81,6 +81,13 @@ struct TilePipelineDescriptor {
     uint32_t scratch_bytes_per_wave            = 0u;
     uint32_t exec_size_bytes                   = 256u;
     bool     wgp_mode                          = true;
+    uint32_t inline_buffer_mask                = 0u;
+    bool     uses_tg_size_sgpr                 = false;
+    bool     has_compiled_rsrc                 = false;
+    uint32_t compiled_rsrc1                    = 0u;
+    uint32_t compiled_rsrc2                    = 0u;
+    uint32_t compiled_rsrc3                    = 0u;
+    uint32_t compiled_lds_bytes                = 0u;
 };
 
 struct TileImageblockLayout {
@@ -104,6 +111,7 @@ struct TilePipelinePlan {
     uint32_t                    max_threads_per_tg      = 0u;
     uint32_t                    wave_size               = 32u;
     uint32_t                    num_user_sgprs          = 0u;
+    uint32_t                    inline_buffer_mask      = 0u;
     uint32_t                    scratch_bytes_per_wave  = 0u;
     uint64_t                    code_va                 = 0ull;
     gm_native_shader_rsrc_regs_t rsrc                   = {};

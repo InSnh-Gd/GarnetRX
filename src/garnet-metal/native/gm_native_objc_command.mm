@@ -1903,8 +1903,20 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
             uint64_t computeTlSig = 0ull;
             if (queue && queueTl && computeOrder.emit_gpu_timeline_signal &&
                 opts.signals.size() < gm::native::kTimelineMaxDeps) {
-                computeTlSig = [queue gmAllocQueueTimelineVal];
-                opts.signals.push_back({queueTl, computeTlSig, 0u});
+                /* Keep pure-Compute queues on Same-VMID UMQ; only emit queueTl signal when
+                 * GFX is active on this queue or follows later in this command buffer. */
+                const auto qSnap = [queue gmEngineStateSnapshot];
+                bool needQueueTlSig =
+                    (qSnap.last_gfx_seq != 0ull || qSnap.last_gfx_tl_val != 0ull);
+                for (size_t k = batchIdx + 1u; !needQueueTlSig && k < work.size(); ++k) {
+                    if (work[k].kind == gm::native::mtl::ExecBatchKind::RenderPass) {
+                        needQueueTlSig = true;
+                    }
+                }
+                if (needQueueTlSig) {
+                    computeTlSig = [queue gmAllocQueueTimelineVal];
+                    opts.signals.push_back({queueTl, computeTlSig, 0u});
+                }
             }
 
             gm::native::NativeSubmitResult res;
@@ -2203,8 +2215,20 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
                     }
                     if (queueTl && gfxOrder.emit_gpu_timeline_signal &&
                         rctx.timeline_signals.size() < gm::native::kTimelineMaxDeps) {
-                        gfxTlSig = [queue gmAllocQueueTimelineVal];
-                        rctx.timeline_signals.push_back({queueTl, gfxTlSig, 0u});
+                        /* Keep pure-GFX queues on Same-VMID UMQ; only emit queueTl signal when
+                         * Compute is active on this queue or follows later in this command buffer. */
+                        const auto qSnap = [queue gmEngineStateSnapshot];
+                        bool needQueueTlSig =
+                            (qSnap.last_compute_seq != 0ull || qSnap.last_compute_tl_val != 0ull);
+                        for (size_t k = batchIdx + 1u; !needQueueTlSig && k < work.size(); ++k) {
+                            if (work[k].kind == gm::native::mtl::ExecBatchKind::Compute) {
+                                needQueueTlSig = true;
+                            }
+                        }
+                        if (needQueueTlSig) {
+                            gfxTlSig = [queue gmAllocQueueTimelineVal];
+                            rctx.timeline_signals.push_back({queueTl, gfxTlSig, 0u});
+                        }
                     }
                 }
             } else {

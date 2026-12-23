@@ -2030,6 +2030,25 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
         CHECK(!plan_commit_and_hold_coalesce(hdl_in, 1u, 4u).can_hold,
               "CommitAndHold: completion handler flushes immediately");
     }
+
+    /* 15. Regression: abstract kVmFlag* bits differ from AMDGPU_VM_PAGE_* bits (1<<1, 1<<2). */
+    {
+        constexpr uint64_t kAmdgpuPageReadable = 1ull << 1;
+        constexpr uint64_t kAmdgpuPageWriteable = 1ull << 2;
+        const uint64_t abs_rw = compute_host_import_vm_flags(kVmFlagMtypeNc, false);
+        const uint64_t abs_ro = compute_host_import_vm_flags(kVmFlagMtypeNc, true);
+        const uint64_t abs_io = compute_ioaccel_import_vm_flags(kVmFlagReadable | kVmFlagWriteable, false);
+        auto translate_vm = [](uint64_t abs_flags) -> uint64_t {
+            return ((abs_flags & kVmFlagReadable) ? kAmdgpuPageReadable : 0ull) |
+                   ((abs_flags & kVmFlagWriteable) ? kAmdgpuPageWriteable : 0ull);
+        };
+        CHECK(kVmFlagReadable != kAmdgpuPageReadable && kVmFlagWriteable != kAmdgpuPageWriteable,
+              "VmFlagTranslation: abstract kVmFlag* bits are distinct from AMDGPU_VM_PAGE_* bits");
+        CHECK(translate_vm(abs_rw) == (kAmdgpuPageReadable | kAmdgpuPageWriteable) &&
+                  translate_vm(abs_ro) == kAmdgpuPageReadable &&
+                  translate_vm(abs_io) == (kAmdgpuPageReadable | kAmdgpuPageWriteable),
+              "VmFlagTranslation: host_import (RW/RO) and ioaccel_vram map to real AMDGPU_VM_PAGE_* bits");
+    }
 }
 
 } // namespace
