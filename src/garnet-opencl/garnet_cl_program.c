@@ -1024,15 +1024,15 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
     if (!garnet_cl_valid_kernel(kernel)) return CL_INVALID_KERNEL;
     if (kernel->program->context != command_queue->context) return CL_INVALID_CONTEXT;
     if (work_dim < 1u || work_dim > 3u) return CL_INVALID_WORK_DIMENSION;
-    if (!global_work_size) return CL_INVALID_GLOBAL_WORK_SIZE;
 
     garnet_vk_device *vk = command_queue->device->vk;
     size_t gws[3] = { 1u, 1u, 1u };
     size_t lws[3] = { 1u, 1u, 1u };
+    bool empty = false; /* a NULL or zero global size runs no work-items */
 
     for (cl_uint d = 0u; d < work_dim; ++d) {
-        if (global_work_size[d] == 0u) return CL_INVALID_GLOBAL_WORK_SIZE;
-        gws[d] = global_work_size[d];
+        gws[d] = global_work_size ? global_work_size[d] : 0u;
+        if (gws[d] == 0u) empty = true;
         if (global_work_offset && global_work_offset[d] > SIZE_MAX - gws[d]) {
             return CL_INVALID_GLOBAL_OFFSET;
         }
@@ -1077,7 +1077,7 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
     uint32_t groups[3] = { 1u, 1u, 1u };
     for (cl_uint d = 0u; d < work_dim; ++d) {
         const size_t g = (gws[d] + lws[d] - 1u) / lws[d];
-        if (g == 0u || g > UINT32_MAX) return CL_INVALID_GLOBAL_WORK_SIZE;
+        if ((g == 0u && !empty) || g > UINT32_MAX) return CL_INVALID_GLOBAL_WORK_SIZE;
         groups[d] = (uint32_t)g;
     }
 
@@ -1152,6 +1152,16 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
             bindings[binding_count].sampler = bound->sampler->vk_sampler;
             binding_count++;
         }
+    }
+
+    if (empty) {
+        pthread_mutex_unlock(&kernel->lock);
+        if (event) {
+            *event = garnet_cl_event_create_completed(command_queue, CL_COMMAND_NDRANGE_KERNEL, q_ns,
+                                                      garnet_cl_monotonic_ns(), NULL);
+            if (!*event) return CL_OUT_OF_HOST_MEMORY;
+        }
+        return CL_SUCCESS;
     }
 
     garnet_cl_spec_set spec_set;

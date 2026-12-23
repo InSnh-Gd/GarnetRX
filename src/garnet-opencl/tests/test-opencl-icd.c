@@ -853,6 +853,29 @@ static void test_local_pointer_args(cl_device_id dev) {
     printf("[PASS] test_local_pointer_args\n");
 }
 
+/* OpenCL 2.1+: a NULL or zero global size completes like a marker and runs nothing. */
+static void test_empty_ndrange(cl_device_id dev) {
+    nd_fixture f = nd_open(dev, "wg_spec");
+    const size_t zero2[2] = { 64u, 0u };
+    assert(nd_run(&f, 2u, NULL, zero2, NULL) == CL_INVALID_KERNEL_ARGS);
+    cl_mem buf = clCreateBuffer(f.ctx, CL_MEM_READ_WRITE, 64u, NULL, NULL);
+    assert(clSetKernelArg(f.kern, 0u, sizeof(buf), &buf) == CL_SUCCESS);
+    assert(nd_run(&f, 2u, NULL, zero2, NULL) == CL_SUCCESS);
+    assert(nd_dispatch_count() == 0u);
+    cl_event ev = NULL;
+    assert(clEnqueueNDRangeKernel(f.q, f.kern, 1u, NULL, NULL, NULL, 0u, NULL, &ev) == CL_SUCCESS);
+    cl_command_type type = 0u;
+    cl_int status = -1;
+    assert(clGetEventInfo(ev, CL_EVENT_COMMAND_TYPE, sizeof(type), &type, NULL) == CL_SUCCESS);
+    assert(clGetEventInfo(ev, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(status), &status, NULL) == CL_SUCCESS);
+    assert(type == CL_COMMAND_NDRANGE_KERNEL && status == CL_COMPLETE);
+    assert(nd_dispatch_count() == 0u);
+    assert(clReleaseEvent(ev) == CL_SUCCESS);
+    assert(clReleaseMemObject(buf) == CL_SUCCESS);
+    nd_close(&f);
+    printf("[PASS] test_empty_ndrange\n");
+}
+
 /* 6. Optional clCreateProgramWithSource & external clspv compiler hook */
 static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, const char *mock_clspv_path) {
     cl_int err = 0;
@@ -947,6 +970,7 @@ int main(int argc, char **argv) {
     load_mock_log();
     test_work_group_size(dev, spv_bytes, spv_len);
     test_local_pointer_args(dev);
+    test_empty_ndrange(dev);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");
