@@ -88,6 +88,9 @@ struct GarnetDeviceCore {
     bool metaOcclusionResolveCountingReady = false;
     bool metaOcclusionResolveBooleanReady = false;
     uint32_t metaOcclusionResolveRbCount = 0u;
+    /* Cached GFX12 Private instanceDescriptorBuffer transpose kernel (guarded by runnerMutex). */
+    gm::native::NativeCompiledKernel metaRtInstanceTranspose = {};
+    bool metaRtInstanceTransposeReady = false;
     gm::native::NativeSurfaceContext surfaceCtx;
     bool surfaceCtxReady = false;
     gm::native::NativeIoAccelNegCache ioAccelNegCache;

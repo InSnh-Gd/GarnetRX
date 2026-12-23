@@ -640,6 +640,115 @@ inline bool pack_metal_instances_to_vk(const uint8_t *src_bytes,
     return true;
 }
 
+/* ---- GPU Private instanceDescriptorBuffer Transpose UBO (Exact NMA ABI) ---- */
+
+struct NativeRtInstanceTransposeUbo {
+    uint32_t instance_count;
+    uint32_t src_stride;
+    uint32_t desc_type;      /* 0 = Default (64B), 1 = UserId (68B) */
+    uint32_t blas_count;
+    uint64_t src_byte_offset;
+    uint32_t reserved0;
+    uint32_t reserved1;
+};
+static_assert(sizeof(NativeRtInstanceTransposeUbo) == 32u, "RtInstanceTranspose UBO size");
+
+inline bool pack_rt_instance_transpose_ubo(uint64_t src_buf_len,
+                                           uint64_t src_byte_offset,
+                                           uint32_t instance_count,
+                                           uint32_t src_stride,
+                                           bool has_user_id,
+                                           uint32_t blas_count,
+                                           NativeRtInstanceTransposeUbo &out,
+                                           std::string &out_error) {
+    out = {};
+    const uint32_t min_stride = has_user_id ? 68u : 64u;
+    if (instance_count == 0u) {
+        out_error = "GPU instance transpose requires instance_count > 0";
+        return false;
+    }
+    if (blas_count == 0u) {
+        out_error = "GPU instance transpose requires non-empty instancedAccelerationStructures";
+        return false;
+    }
+    if (src_stride < min_stride || (src_stride & 3u) != 0u) {
+        out_error = "GPU instance transpose stride must be 4-byte aligned and >= min descriptor size";
+        return false;
+    }
+    if ((src_byte_offset & 3u) != 0u) {
+        out_error = "GPU instance transpose instanceDescriptorBufferOffset must be 4-byte aligned";
+        return false;
+    }
+    if (instance_count - 1u > (std::numeric_limits<uint64_t>::max() - min_stride) / src_stride) {
+        out_error = "GPU instance transpose span overflow";
+        return false;
+    }
+    const uint64_t needed =
+        static_cast<uint64_t>(instance_count - 1u) * static_cast<uint64_t>(src_stride) + min_stride;
+    if (src_byte_offset > src_buf_len || needed > src_buf_len - src_byte_offset) {
+        out_error = "GPU instance transpose source buffer too small for instanceCount";
+        return false;
+    }
+    out.instance_count = instance_count;
+    out.src_stride = src_stride;
+    out.desc_type = has_user_id ? 1u : 0u;
+    out.blas_count = blas_count;
+    out.src_byte_offset = src_byte_offset;
+    out.reserved0 = 0u;
+    out.reserved1 = 0u;
+    return true;
+}
+
+/* ---- Multi-Geometry BLAS Refit Validation & Offset Planning ---- */
+
+struct NativeRtBlasGeomSignature {
+    uint32_t kind = 0u;            /* NativeRtGeometryKind raw value */
+    uint32_t primitive_count = 0u; /* Expanded leaf/primitive count */
+};
+
+inline bool validate_multi_geom_blas_refit(
+    const std::vector<NativeRtBlasGeomSignature> &src_geoms,
+    const std::vector<NativeRtBlasGeomSignature> &req_geoms,
+    std::vector<uint32_t> &out_prim_offsets,
+    std::string &out_error) {
+    out_prim_offsets.clear();
+    if (src_geoms.empty() || req_geoms.empty()) {
+        out_error = "multi-geometry BLAS refit requires non-empty geometry list";
+        return false;
+    }
+    if (src_geoms.size() != req_geoms.size()) {
+        out_error = "multi-geometry BLAS refit geometry count mismatch";
+        return false;
+    }
+    out_prim_offsets.reserve(src_geoms.size());
+    uint64_t cursor = 0ull;
+    for (size_t i = 0u; i < src_geoms.size(); ++i) {
+        if (src_geoms[i].kind != req_geoms[i].kind) {
+            out_prim_offsets.clear();
+            out_error = "multi-geometry BLAS refit geometry kind mismatch";
+            return false;
+        }
+        if (src_geoms[i].primitive_count != req_geoms[i].primitive_count) {
+            out_prim_offsets.clear();
+            out_error = "multi-geometry BLAS refit primitive count mismatch";
+            return false;
+        }
+        if (cursor > std::numeric_limits<uint32_t>::max()) {
+            out_prim_offsets.clear();
+            out_error = "multi-geometry BLAS refit cumulative primitive offset overflow";
+            return false;
+        }
+        out_prim_offsets.push_back(static_cast<uint32_t>(cursor));
+        cursor += static_cast<uint64_t>(req_geoms[i].primitive_count);
+    }
+    if (cursor > std::numeric_limits<uint32_t>::max()) {
+        out_prim_offsets.clear();
+        out_error = "multi-geometry BLAS refit total primitive count overflow";
+        return false;
+    }
+    return true;
+}
+
 } // namespace gm::native::rt
 
 #endif /* GARNET_METAL_NATIVE_GM_NATIVE_RT_ACCEL_PURE_H */

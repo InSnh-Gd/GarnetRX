@@ -56,7 +56,8 @@ constexpr uint32_t kVkBuildFlag64BitKeys                 = 1u << 2;
 constexpr uint32_t kVkBuildFlagCount                     = 4u;
 constexpr uint32_t kRadvBuildFlagBvh8                    = 1u << (kVkBuildFlagCount + 0u);
 constexpr uint32_t kRadvBuildFlagUpdateInPlace           = 1u << (kVkBuildFlagCount + 1u);
-constexpr uint32_t kRadvBuildFlagUpdateSingleGeometry    = 1u << (kVkBuildFlagCount + 4u);
+/* Omit RADV_TEST_BUILD_FLAG_UPDATE_SINGLE_GEOMETRY (bit kVkBuildFlagCount + 4) so
+ * bvh8_update reads args.geom_data[] for both single- and multi-geometry BLAS refits. */
 constexpr uint32_t kRadvBuildFlagBatchCompressTriangles  = 1u << (kVkBuildFlagCount + 6u);
 constexpr uint32_t kRadvBuildFlagBatchCompressRetry      = 1u << (kVkBuildFlagCount + 7u);
 constexpr uint32_t kRadvBuildFlagWriteLeafNodeOffsets     = 1u << (kVkBuildFlagCount + 3u);
@@ -446,8 +447,7 @@ int main(int argc, char **argv) {
         {gm::native::NativeRtBvh8Pass::HeaderInit, "header.spv",
          kRadvBuildFlagBvh8, 0x110ull},
         {gm::native::NativeRtBvh8Pass::Update, "update_gfx12.spv",
-         kVkBuildFlagPropagateCullFlags | kRadvBuildFlagUpdateSingleGeometry |
-             kRadvBuildFlagUpdateInPlace,
+         kVkBuildFlagPropagateCullFlags | kRadvBuildFlagUpdateInPlace,
          0x111ull},
         {gm::native::NativeRtBvh8Pass::Copy, "copy.spv",
          kRadvBuildFlagBvh8, 0x112ull},

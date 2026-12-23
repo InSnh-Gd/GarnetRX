@@ -12,8 +12,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace gm::native::rt {
 
@@ -24,6 +26,10 @@ inline constexpr uint32_t kNativeRtSidecarSlot = 30u;
 inline constexpr uint32_t kRtCurveMetaMagic      = 0x52544356u; /* 'RTCV' */
 inline constexpr uint32_t kRtMotionGeomMagic     = 0x52544D47u; /* 'RTMG' */
 inline constexpr uint32_t kRtMotionTlasMagic     = 0x52544D54u; /* 'RTMT' */
+inline constexpr uint32_t kRtSidecarDirMagic     = 0x54445452u; /* 'RTDT' little-endian */
+inline constexpr uint32_t kRtSidecarDirVersion   = 1u;
+inline constexpr uint64_t kRtSidecarSubAlign     = 64ull;
+inline constexpr uint64_t kRtSidecarHeaderBytes  = 64ull;
 
 inline constexpr uint32_t kRtCurveTypeRound      = 0u;
 inline constexpr uint32_t kRtCurveTypeFlat       = 1u;
@@ -532,6 +538,162 @@ inline bool pack_motion_tlas_expand_pc(uint64_t inst_src_addr,
     out.packed_flags = packed_flags;
     out._pad = 0u;
     out.xform_count_addr = xform_count_addr;
+    return true;
+}
+
+/* ---- Multi-Geometry 'RTDT' v1 Sidecar Directory Table ---- */
+
+struct NativeRtSidecarDirHeader {
+    uint32_t magic;      /* kRtSidecarDirMagic ('RTDT') */
+    uint32_t version;    /* kRtSidecarDirVersion (1u) */
+    uint32_t geom_count;
+    uint32_t reserved;
+};
+static_assert(sizeof(NativeRtSidecarDirHeader) == 16u, "RTDT directory header size");
+
+struct NativeRtMultiGeomSidecarEntry {
+    uint32_t geom_index = 0u;
+    uint64_t payload_bytes = 0ull;
+    bool     has_sidecar = false;
+};
+
+struct NativeRtMultiGeomSidecarSlot {
+    uint64_t sub_offset = 0ull;      /* 0 for inactive (triangle/aabb) geometries */
+    uint64_t header_bytes = 0ull;    /* kRtSidecarHeaderBytes (64B) when active */
+    uint64_t payload_offset = 0ull;  /* sub_offset + header_bytes when active */
+    uint64_t payload_bytes = 0ull;
+    bool     active = false;
+};
+
+struct NativeRtMultiGeomSidecarLayout {
+    bool     use_directory = false;   /* false for single-geom backward compat */
+    uint32_t geom_count = 0u;
+    uint64_t dir_table_bytes = 0ull;  /* align_up(16 + geom_count * 8, 64) when use_directory */
+    uint64_t total_bytes = 0ull;      /* 64B-aligned total sidecar buffer size */
+    std::vector<NativeRtMultiGeomSidecarSlot> slots;
+};
+
+inline bool rt_sidecar_checked_add(uint64_t a, uint64_t b, uint64_t &out) {
+    if (b > std::numeric_limits<uint64_t>::max() - a) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+inline bool rt_sidecar_checked_align_up(uint64_t v, uint64_t align, uint64_t &out) {
+    if (align == 0ull || (align & (align - 1ull)) != 0ull) {
+        return false;
+    }
+    uint64_t tmp = 0ull;
+    if (!rt_sidecar_checked_add(v, align - 1ull, tmp)) {
+        return false;
+    }
+    out = tmp & ~(align - 1ull);
+    return true;
+}
+
+inline bool plan_rt_multi_geom_sidecar_layout(
+    const std::vector<NativeRtMultiGeomSidecarEntry> &entries,
+    NativeRtMultiGeomSidecarLayout &out,
+    std::string &out_error) {
+    out = {};
+    if (entries.empty()) {
+        return true;
+    }
+    if (entries.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        out_error = "sidecar geometry count exceeds uint32_t";
+        return false;
+    }
+    const uint32_t geom_count = static_cast<uint32_t>(entries.size());
+    uint32_t active_count = 0u;
+    for (uint32_t i = 0u; i < geom_count; ++i) {
+        if (entries[i].geom_index != i) {
+            out_error = "sidecar geometry entries must be densely indexed 0..geom_count-1";
+            return false;
+        }
+        if (entries[i].has_sidecar) {
+            ++active_count;
+        }
+    }
+    out.geom_count = geom_count;
+    out.slots.assign(geom_count, NativeRtMultiGeomSidecarSlot{});
+    if (active_count == 0u) {
+        return true;
+    }
+
+    uint64_t cursor = 0ull;
+    if (geom_count > 1u) {
+        out.use_directory = true;
+        if (static_cast<uint64_t>(geom_count) >
+            (std::numeric_limits<uint64_t>::max() - sizeof(NativeRtSidecarDirHeader)) / sizeof(uint64_t)) {
+            out_error = "RTDT directory table size overflow";
+            return false;
+        }
+        const uint64_t raw_dir =
+            sizeof(NativeRtSidecarDirHeader) + static_cast<uint64_t>(geom_count) * sizeof(uint64_t);
+        if (!rt_sidecar_checked_align_up(raw_dir, kRtSidecarSubAlign, out.dir_table_bytes)) {
+            out_error = "RTDT directory alignment overflow";
+            return false;
+        }
+        cursor = out.dir_table_bytes;
+    }
+
+    for (uint32_t i = 0u; i < geom_count; ++i) {
+        if (!entries[i].has_sidecar) {
+            continue;
+        }
+        uint64_t sub_off = 0ull;
+        uint64_t payload_off = 0ull;
+        uint64_t sub_end = 0ull;
+        uint64_t next_cursor = 0ull;
+        if (!rt_sidecar_checked_align_up(cursor, kRtSidecarSubAlign, sub_off) ||
+            !rt_sidecar_checked_add(sub_off, kRtSidecarHeaderBytes, payload_off) ||
+            !rt_sidecar_checked_add(payload_off, entries[i].payload_bytes, sub_end) ||
+            !rt_sidecar_checked_align_up(sub_end, kRtSidecarSubAlign, next_cursor)) {
+            out_error = "RTDT sidecar sub-block size overflow";
+            return false;
+        }
+        auto &slot = out.slots[i];
+        slot.active = true;
+        slot.sub_offset = sub_off;
+        slot.header_bytes = kRtSidecarHeaderBytes;
+        slot.payload_offset = payload_off;
+        slot.payload_bytes = entries[i].payload_bytes;
+        cursor = next_cursor;
+    }
+    out.total_bytes = cursor;
+    return true;
+}
+
+inline bool pack_rt_sidecar_dir_header_and_table(
+    uint8_t *dst,
+    size_t dst_len,
+    const NativeRtMultiGeomSidecarLayout &layout,
+    std::string &out_error) {
+    if (!dst || !layout.use_directory || layout.geom_count == 0u ||
+        layout.slots.size() != layout.geom_count) {
+        out_error = "invalid RTDT directory destination or layout";
+        return false;
+    }
+    const uint64_t min_bytes =
+        sizeof(NativeRtSidecarDirHeader) + static_cast<uint64_t>(layout.geom_count) * sizeof(uint64_t);
+    if (layout.dir_table_bytes < min_bytes || static_cast<uint64_t>(dst_len) < layout.dir_table_bytes) {
+        out_error = "RTDT directory buffer too small";
+        return false;
+    }
+    std::memset(dst, 0, static_cast<size_t>(layout.dir_table_bytes));
+    NativeRtSidecarDirHeader hdr{};
+    hdr.magic = kRtSidecarDirMagic;
+    hdr.version = kRtSidecarDirVersion;
+    hdr.geom_count = layout.geom_count;
+    hdr.reserved = 0u;
+    std::memcpy(dst, &hdr, sizeof(hdr));
+    auto *table = dst + sizeof(NativeRtSidecarDirHeader);
+    for (uint32_t i = 0u; i < layout.geom_count; ++i) {
+        const uint64_t rel_off = layout.slots[i].active ? layout.slots[i].sub_offset : 0ull;
+        std::memcpy(table + static_cast<size_t>(i) * sizeof(uint64_t), &rel_off, sizeof(rel_off));
+    }
     return true;
 }
 

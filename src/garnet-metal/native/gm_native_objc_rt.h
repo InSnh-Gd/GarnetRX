@@ -58,6 +58,8 @@ __attribute__((visibility("hidden")))
 - (uint64_t)gmSidecarGpuVA;
 - (uint64_t)gmSidecarSize;
 - (void)gmSetSidecarBo:(const gm::native::NativeBuffer &)bo;
+/* Caller must hold core->runnerMutex and free the returned old BO if bo_opaque != nullptr. */
+- (gm::native::NativeBuffer)gmSwapSidecarBoLocked:(const gm::native::NativeBuffer &)bo;
 - (BOOL)gmBuilt;
 - (BOOL)gmRefittable;
 - (BOOL)gmCompacted;

@@ -10,6 +10,7 @@
 #include "native/gm_native_compute_pure.h"
 #include "native/gm_native_gfx_pure.h"
 #include "native/gm_native_rt_accel_pure.h"
+#include "native/gm_native_rt_cm_pure.h"
 
 #include <cmath>
 #include <cstddef>
@@ -538,6 +539,129 @@ static void test_argbuf_as_and_render_gfx_scratch(void) {
     g_pass++;
 }
 
+static void test_rtdt_multi_geom_sidecar_and_transpose_ubo_and_refit(void) {
+    using namespace gm::native::rt;
+    std::string err;
+
+    /* 1. RTDT empty / single-geom backward compat */
+    NativeRtMultiGeomSidecarLayout layout;
+    CHECK(plan_rt_multi_geom_sidecar_layout({}, layout, err) &&
+              !layout.use_directory && layout.total_bytes == 0ull,
+          "empty sidecar entries produce zero-size layout");
+    CHECK(plan_rt_multi_geom_sidecar_layout({{0u, 160u, true}}, layout, err) &&
+              !layout.use_directory && layout.total_bytes == 256ull &&
+              layout.slots.size() == 1u && layout.slots[0].active &&
+              layout.slots[0].sub_offset == 0ull && layout.slots[0].payload_offset == 64ull,
+          "single curve sidecar stays direct without RTDT directory");
+    CHECK(plan_rt_multi_geom_sidecar_layout({{0u, 0u, false}, {1u, 0u, false}}, layout, err) &&
+              !layout.use_directory && layout.total_bytes == 0ull,
+          "all-inactive multi-geometry produces zero sidecar size");
+
+    /* 2. RTDT mixed [curve, triangle, motion, aabb, curve] */
+    std::vector<NativeRtMultiGeomSidecarEntry> entries = {
+        {0u, 160u, true},
+        {1u, 0u, false},
+        {2u, 288u, true},
+        {3u, 0u, false},
+        {4u, 80u, true},
+    };
+    CHECK(plan_rt_multi_geom_sidecar_layout(entries, layout, err) &&
+              layout.use_directory && layout.geom_count == 5u &&
+              layout.dir_table_bytes == 64ull,
+          "5-geom mixed RTDT layout planned with 64B directory");
+    CHECK(!layout.slots[1].active && layout.slots[1].sub_offset == 0ull &&
+              !layout.slots[3].active && layout.slots[3].sub_offset == 0ull,
+          "triangle/AABB slots have zero offset in RTDT");
+    CHECK((layout.slots[0].sub_offset % 64ull) == 0ull &&
+              (layout.slots[2].sub_offset % 64ull) == 0ull &&
+              (layout.slots[4].sub_offset % 64ull) == 0ull &&
+              layout.slots[2].sub_offset >= layout.slots[0].payload_offset + layout.slots[0].payload_bytes &&
+              layout.slots[4].sub_offset >= layout.slots[2].payload_offset + layout.slots[2].payload_bytes &&
+              (layout.total_bytes % 64ull) == 0ull,
+          "active RTDT sub-blocks are 64B-aligned and non-overlapping");
+
+    std::vector<uint8_t> dirBuf(static_cast<size_t>(layout.dir_table_bytes), 0xCDu);
+    CHECK(pack_rt_sidecar_dir_header_and_table(dirBuf.data(), dirBuf.size(), layout, err),
+          "pack_rt_sidecar_dir_header_and_table succeeds");
+    NativeRtSidecarDirHeader hdr{};
+    std::memcpy(&hdr, dirBuf.data(), sizeof(hdr));
+    CHECK(hdr.magic == 0x54445452u && hdr.version == 1u && hdr.geom_count == 5u && hdr.reserved == 0u,
+          "RTDT header matches magic/version/geom_count");
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        uint64_t off = 0ull;
+        std::memcpy(&off, dirBuf.data() + sizeof(hdr) + i * sizeof(uint64_t), sizeof(off));
+        CHECK(off == (layout.slots[i].active ? layout.slots[i].sub_offset : 0ull),
+              "RTDT offset table entry round-trips accurately");
+    }
+    /* RTDT fail-closed checks */
+    CHECK(!plan_rt_multi_geom_sidecar_layout({{1u, 64u, true}}, layout, err),
+          "non-dense geom_index rejected");
+    CHECK(!plan_rt_multi_geom_sidecar_layout({{0u, UINT64_MAX - 16ull, true}}, layout, err),
+          "sidecar payload overflow rejected");
+    CHECK(!pack_rt_sidecar_dir_header_and_table(dirBuf.data(), 16u, layout, err),
+          "undersized RTDT directory buffer rejected");
+
+    /* 3. GPU instance transpose UBO */
+    CHECK(sizeof(NativeRtInstanceTransposeUbo) == 32u &&
+              offsetof(NativeRtInstanceTransposeUbo, instance_count) == 0u &&
+              offsetof(NativeRtInstanceTransposeUbo, src_stride) == 4u &&
+              offsetof(NativeRtInstanceTransposeUbo, desc_type) == 8u &&
+              offsetof(NativeRtInstanceTransposeUbo, blas_count) == 12u &&
+              offsetof(NativeRtInstanceTransposeUbo, src_byte_offset) == 16u,
+          "NativeRtInstanceTransposeUbo matches 32B NMA ABI");
+    NativeRtInstanceTransposeUbo ubo{};
+    CHECK(pack_rt_instance_transpose_ubo(256u, 16u, 3u, 64u, false, 2u, ubo, err) &&
+              ubo.desc_type == 0u && ubo.src_byte_offset == 16ull && ubo.instance_count == 3u,
+          "valid Default GPU transpose UBO accepted");
+    CHECK(pack_rt_instance_transpose_ubo(512u, 4u, 2u, 80u, true, 1u, ubo, err) &&
+              ubo.desc_type == 1u && ubo.src_stride == 80u,
+          "valid UserID custom-stride GPU transpose UBO accepted");
+    CHECK(!pack_rt_instance_transpose_ubo(256u, 0u, 0u, 64u, false, 1u, ubo, err),
+          "zero instance_count rejected");
+    CHECK(!pack_rt_instance_transpose_ubo(256u, 0u, 1u, 64u, false, 0u, ubo, err),
+          "zero blas_count rejected");
+    CHECK(!pack_rt_instance_transpose_ubo(256u, 0u, 1u, 64u, true, 1u, ubo, err),
+          "UserID stride < 68 rejected");
+    CHECK(!pack_rt_instance_transpose_ubo(256u, 0u, 1u, 66u, false, 1u, ubo, err),
+          "non-4B-aligned stride rejected");
+    CHECK(!pack_rt_instance_transpose_ubo(256u, 2u, 1u, 64u, false, 1u, ubo, err),
+          "non-4B-aligned src_byte_offset rejected");
+    CHECK(!pack_rt_instance_transpose_ubo(128u, 64u, 2u, 64u, false, 1u, ubo, err),
+          "OOB instance buffer span rejected");
+
+    /* 4. Multi-geometry BLAS refit validation */
+    std::vector<NativeRtBlasGeomSignature> srcSig = {
+        {static_cast<uint32_t>(gm::native::NativeRtGeometryKind::Triangles), 10u},
+        {static_cast<uint32_t>(gm::native::NativeRtGeometryKind::Curves), 6u},
+        {static_cast<uint32_t>(gm::native::NativeRtGeometryKind::MotionTriangles), 4u},
+    };
+    std::vector<uint32_t> offsets;
+    CHECK(validate_multi_geom_blas_refit(srcSig, srcSig, offsets, err) &&
+              offsets.size() == 3u && offsets[0] == 0u && offsets[1] == 10u && offsets[2] == 16u,
+          "matching multi-geom refit returns exact cumulative primitive offsets");
+    CHECK(!validate_multi_geom_blas_refit({}, {}, offsets, err),
+          "empty multi-geom refit rejected");
+    auto badCount = srcSig;
+    badCount.pop_back();
+    CHECK(!validate_multi_geom_blas_refit(srcSig, badCount, offsets, err),
+          "geom count mismatch refit rejected");
+    auto badKind = srcSig;
+    badKind[1].kind = static_cast<uint32_t>(gm::native::NativeRtGeometryKind::Aabbs);
+    CHECK(!validate_multi_geom_blas_refit(srcSig, badKind, offsets, err),
+          "geom kind mismatch refit rejected");
+    auto badPrim = srcSig;
+    badPrim[2].primitive_count = 5u;
+    CHECK(!validate_multi_geom_blas_refit(srcSig, badPrim, offsets, err),
+          "geom prim count mismatch refit rejected");
+    std::vector<NativeRtBlasGeomSignature> ovSig = {
+        {0u, UINT32_MAX},
+        {0u, 2u},
+    };
+    CHECK(!validate_multi_geom_blas_refit(ovSig, ovSig, offsets, err),
+          "cumulative prim count overflow refit rejected");
+    g_pass++;
+}
+
 int main(void) {
     test_policy_and_bundle_path();
     test_ir_header_and_abi_offsets();
@@ -545,6 +669,7 @@ int main(void) {
     test_instance_transpose_user_id();
     test_bind_accel_slot_and_scratch_bounds();
     test_argbuf_as_and_render_gfx_scratch();
+    test_rtdt_multi_geom_sidecar_and_transpose_ubo_and_refit();
     std::printf("test_native_m3_rt_accel: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
