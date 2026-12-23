@@ -4377,8 +4377,8 @@ bool GarnetDisplayNub::publishDynamic(GarnetDriver *owner,
 	return true;
 }
 
-void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
-	if (index < 1u || index > GARNET_DISP_INDEX_MAX || !gNubLock) return;
+bool GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs, bool deferConnectNotify) {
+	if (index < 1u || index > GARNET_DISP_INDEX_MAX || !gNubLock) return false;
 	GarnetDisplayNub *audioNub = nullptr;
 	IOLockLock(gNubLock);
 	audioNub = gNubs[index - 1u];
@@ -4445,9 +4445,27 @@ void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
 	if (nub) {
 		nub->updateVblOnlineState(false, 0xFFFFFFFFu, rdna4vbl::kOfflineVblDrainPeriodUs,
 		                          /*allowOfflineDrain=*/doNotify);
-		if (doNotify) {
+		if (doNotify && !deferConnectNotify) {
 			nub->dispatchConnectChange();
 		}
+		nub->release();
+	}
+	return doNotify && deferConnectNotify;
+}
+
+void GarnetDisplayNub::notifyConnectChange(uint32_t index) {
+	if (index < 1u || index > GARNET_DISP_INDEX_MAX || !gNubLock) return;
+	GarnetDisplayNub *nub = nullptr;
+	IOLockLock(gNubLock);
+	nub = gNubs[index - 1u];
+	if (nub && __atomic_load_n(&nub->fStopping, __ATOMIC_ACQUIRE) == 0u) {
+		nub->retain();
+	} else {
+		nub = nullptr;
+	}
+	IOLockUnlock(gNubLock);
+	if (nub) {
+		nub->dispatchConnectChange();
 		nub->release();
 	}
 }

@@ -5848,6 +5848,8 @@ bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx) {
         uint64_t mc;
         uint64_t size;
         bool     hi;
+        bool     dcc;
+        uint8_t  dccMaxBlock;
     };
     auto *snaps = static_cast<RangeSnap *>(IOMalloc(sizeof(RangeSnap) * kVmTableCap));
     if (!snaps) return false;
@@ -5861,17 +5863,24 @@ bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx) {
             if (bo->size == 0ull) continue;
             bool dup = false;
             for (uint32_t j = 0u; j < count; ++j) {
-                if (snaps[j].mc == bo->gpu_mc) { dup = true; break; }
+                if (snaps[j].mc == bo->gpu_mc) {
+                    if (bo->dcc) {
+                        snaps[j].dcc = true;
+                        snaps[j].dccMaxBlock = bo->dcc_max_block;
+                    }
+                    dup = true;
+                    break;
+                }
             }
             if (!dup) {
-                snaps[count++] = RangeSnap{ bo->gpu_mc, bo->size, !bo->vis };
+                snaps[count++] = RangeSnap{ bo->gpu_mc, bo->size, !bo->vis, bo->dcc, bo->dcc_max_block };
             }
         }
     }
 
     bool ok = true;
     for (uint32_t i = 0u; i < count; ++i) {
-        if (!fn(ctx, snaps[i].mc, snaps[i].size, snaps[i].hi)) {
+        if (!fn(ctx, snaps[i].mc, snaps[i].size, snaps[i].hi, snaps[i].dcc, snaps[i].dccMaxBlock)) {
             ok = false;
             break;
         }

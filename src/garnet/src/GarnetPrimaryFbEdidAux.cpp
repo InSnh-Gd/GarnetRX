@@ -276,6 +276,7 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
     if (!live.found || live.otg >= 4u) return false;
 
     fActiveOutput = live;
+    publishReservedOutputLocked(fActiveOutput);
     __atomic_store_n(&fActiveOutputFoundAtomic, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&fVblOtg, live.otg, __ATOMIC_RELEASE);
     fIsDp    = live.isDp;

@@ -384,6 +384,12 @@ static void test_irq_sequences(struct mock_hw *hw)
     EXPECT_EQ_U64(st.vupdate_no_lock_occurred, 0u);
     EXPECT_EQ_U64(st.vupdate_no_lock_int_status, 1u);
 
+    /* PCIe link-loss all-ones read fails closed instead of reporting active IRQs */
+    hw->regs[0x5048u] = 0xFFFFFFFFu;
+    mock_clear_log(hw);
+    EXPECT_EQ_INT(dcn41_otg_irq_status(&dev, 0u, &st), DCN41_E_HW);
+    EXPECT_EQ_U64(hw->nops, 1u);
+
     /* Refusals execute zero I/O */
     mock_clear_log(hw);
     EXPECT_EQ_INT(dcn41_irq_set(&dev, bad_inst1, true), DCN41_E_INST);

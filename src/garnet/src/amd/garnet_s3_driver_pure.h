@@ -213,8 +213,12 @@ enum class S3VramCopyMode : uint8_t {
 constexpr S3VramCopyMode select_s3_vram_copy_mode(uint64_t bytes,
                                                   bool bar0Visible,
                                                   bool sdmaReady,
-                                                  bool pageAligned) {
-    if (bytes == 0ull) return S3VramCopyMode::Bar0CpuFallback;
+                                                  bool pageAligned,
+                                                  bool dcc = false) {
+    if (bytes == 0ull) return dcc ? S3VramCopyMode::Unavailable : S3VramCopyMode::Bar0CpuFallback;
+    if (dcc) {
+        return (sdmaReady && pageAligned) ? S3VramCopyMode::SdmaDma : S3VramCopyMode::Unavailable;
+    }
     if (bar0Visible) {
         if (sdmaReady && pageAligned && bytes >= kS3SdmaMinBytes) {
             return S3VramCopyMode::SdmaDma;
@@ -224,13 +228,14 @@ constexpr S3VramCopyMode select_s3_vram_copy_mode(uint64_t bytes,
     return (sdmaReady && pageAligned) ? S3VramCopyMode::SdmaDma : S3VramCopyMode::Unavailable;
 }
 
-// Fail closed on timeout, unresolved SDMA fence, or device hang so CPU BAR0
-// never races an in-flight/stalled DMA transaction.
+// Fail closed on timeout, unresolved SDMA fence, device hang, or Inline DCC so CPU BAR0
+// never races an in-flight/stalled DMA transaction or bypasses GFX12 DCC metadata.
 constexpr bool s3_sdma_fallback_allowed(bool bar0Visible,
                                         bool timedOut,
                                         bool unresolvedFence,
-                                        bool deviceHung) {
-    return bar0Visible && !timedOut && !unresolvedFence && !deviceHung;
+                                        bool deviceHung,
+                                        bool dcc = false) {
+    return bar0Visible && !dcc && !timedOut && !unresolvedFence && !deviceHung;
 }
 
 struct S3SdmaSubCopy {

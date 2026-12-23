@@ -48,6 +48,7 @@ void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh, bool 
 void autoSecondarySuspendForS3(GarnetDriver *owner);
 void autoSecondaryPrepareShutdown(GarnetDriver *owner, bool mmioOk);
 void autoSecondaryResumeFromS3(GarnetDriver *owner);
+void autoSecondaryOnPrimaryDpmsUnblank(GarnetDriver *owner);
 bool autoSecondaryIsActive();
 bool autoSecondaryScanoutLit();
 bool autoSecondaryBeforePlaneUnblank(GarnetDriver *owner, uint32_t displayIndex);

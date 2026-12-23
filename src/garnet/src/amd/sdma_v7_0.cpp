@@ -426,7 +426,7 @@ kern_return_t sdma_copy_linear_batch(const DeviceContext &dev, SDMAInstance &ins
                 static_cast<uint32_t>(op.src_bus >> 32),
                 static_cast<uint32_t>(op.dst_bus),
                 static_cast<uint32_t>(op.dst_bus >> 32),
-                0u,
+                op.meta_config,
             };
             if (sdma_ring_write(dev, inst, pkt, 8u) != 8u) {
                 inst.wptr = savedWptr;

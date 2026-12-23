@@ -322,6 +322,72 @@ constexpr WillNotSleepAction decide_will_not_sleep_action(S3State state, bool fb
     return WillNotSleepAction::ResumeTransitionsOnly;
 }
 
+// Action classifier for kIOMessageSystemWillPowerOn when S3 is enabled.
+// Avoids transiently quarantining GFXOFF on an already-resumed live GPU (e.g.
+// DarkWake -> FullWake or post-setPowerState(1) WillPowerOn) while staying
+// fail-closed whenever suspended, quarantined, or unable to confirm live PSP.
+enum class WillPowerOnAction : uint8_t {
+    QuarantineUntilVerified = 0u,
+    KeepLive                = 1u,
+};
+
+constexpr WillPowerOnAction decide_will_power_on_action(S3State state,
+                                                        bool s3OptIn,
+                                                        bool gfxoffQuarantined,
+                                                        bool smuSleepPending,
+                                                        bool runPmSuspended,
+                                                        bool pspWasAlive,
+                                                        bool pspSampled,
+                                                        uint32_t pspSample) {
+    if (!s3OptIn || state != S3State::Running) {
+        return WillPowerOnAction::QuarantineUntilVerified;
+    }
+    if (gfxoffQuarantined || smuSleepPending || runPmSuspended) {
+        return WillPowerOnAction::QuarantineUntilVerified;
+    }
+    if (!pspWasAlive || !pspSampled || wake_power_lost(state, pspWasAlive, pspSample)) {
+        return WillPowerOnAction::QuarantineUntilVerified;
+    }
+    return WillPowerOnAction::KeepLive;
+}
+
+// Action classifier for performS3Resume() when s3Machine.state != S3State::Suspended.
+// Preserves terminal WakeQuarantined latches and refused-suspend power-loss quarantine,
+// while verifying SMU and clearing transient WillPowerOn/HasPoweredOn quarantine on an
+// already-resumed live GPU.
+enum class RunningWakeAction : uint8_t {
+    NoOp                = 0u,
+    KeepQuarantined     = 1u,
+    QuarantinePowerLost = 2u,
+    VerifySmuAndClear   = 3u,
+};
+
+constexpr RunningWakeAction decide_running_wake_action(S3State state,
+                                                       bool s3OptIn,
+                                                       bool runPmSuspended,
+                                                       bool pspWasAlive,
+                                                       bool pspSampled,
+                                                       uint32_t pspSample,
+                                                       bool gfxoffQuarantined,
+                                                       bool smuWakeUnverified,
+                                                       bool smuSleepPending) {
+    if (state == S3State::WakeQuarantined) {
+        return RunningWakeAction::KeepQuarantined;
+    }
+    if (state != S3State::Running || !s3OptIn || runPmSuspended) {
+        return RunningWakeAction::NoOp;
+    }
+    if (pspWasAlive && pspSampled && wake_power_lost(state, pspWasAlive, pspSample)) {
+        return RunningWakeAction::QuarantinePowerLost;
+    }
+    if (gfxoffQuarantined || smuWakeUnverified || smuSleepPending) {
+        if (!pspWasAlive || pspSampled) {
+            return RunningWakeAction::VerifySmuAndClear;
+        }
+    }
+    return RunningWakeAction::NoOp;
+}
+
 // ---- Host-RAM VRAM Eviction Budgeting & Chunk Plan -------------------------
 
 enum class EvictionBudgetStatus : uint8_t {

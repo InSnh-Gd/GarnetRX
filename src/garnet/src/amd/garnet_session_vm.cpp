@@ -76,7 +76,8 @@ uint64_t        gGlobalPrtMaps  { 0ull };
 rdna4vmid::Pool gVmidPool       {};
 uint64_t        gFenceWinBaseMc { 0ull };
 uint64_t        gUmqGartBaseMc  { 0ull };
-uint64_t        gS3StageGartMc  { 0ull };
+uint64_t        gS3StageGartMc   { 0ull };
+uint64_t        gS3DccVramGartMc { 0ull };
 uint64_t        gParkRootPa     { 0ull };
 VRAMAllocation  gParkRootVram   {};
 

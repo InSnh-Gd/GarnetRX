@@ -2453,6 +2453,29 @@ int main() {
 		       "identical geometry/clock non-ODM skips resize path");
 		expect(!need_modeset_dml_resize(false, true, false, false, 268500000ull, 0ull),
 		       "unknown prior pixel clock does not spuriously trigger resize");
+		expect(need_modeset_dml_resize(false, true, false, false, 1140000000ull, 1140000000ull, /*forceDmlResize=*/true),
+		       "post-D3cold cold-bringup restore forces DML resize even at matching pixel clock");
+		expect(need_modeset_dml_resize(false, true, false, false, 533250000ull, 0ull, /*forceDmlResize=*/true),
+		       "post-D3cold cold-bringup restore forces DML resize even when prior pixel clock is unknown");
+		// Simulate post-D3cold sequence: cold-bringup commits activeModeId (60Hz) before restoring
+		// savedInstalled (e.g. high-refresh installed mode), so curPixClkHz reflects 60Hz and triggers DML.
+		{
+			ModeTable wakeDmlTbl {};
+			buildModeTable(nullptr, 0u, 3840u, 2160u, 3840u * 4u, &wakeDmlTbl,
+			               1600000000ULL, false, false, true, kMaxFullBarConsoleApertureBytes,
+			               false, true);
+			const int32_t committedAfterCold = static_cast<int32_t>(wakeDmlTbl.activeModeId);
+			InstalledMode hiRefresh {};
+			hiRefresh.modeId = 0x80001112u;
+			hiRefresh.timing = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 144u);
+			expect(upsertInstalledMode(wakeDmlTbl, hiRefresh), "restore savedInstalled high-refresh mode");
+			rdna4edidmodes::DetailedTiming curCommitted {};
+			expect(modeForId(wakeDmlTbl, committedAfterCold, &curCommitted),
+			       "cold-brought-up activeModeId remains resolvable after restoring installed modes");
+			expect(need_modeset_dml_resize(false, true, false, false,
+			                               hiRefresh.timing.pixelClockHz, curCommitted.pixelClockHz),
+			       "committed cold-bringup 60Hz -> restored high-refresh mode triggers DML resize");
+		}
 
 		// Dual-DSC timing range advertises up to 8 slices/line when explicitly requested, keeping 4 default.
 		{
@@ -2969,6 +2992,35 @@ int main() {
 		expect(isNativeSdrMode(tbl, 3840u, 2160u, false, false, false) &&
 		       !isNativeSdrMode(tbl, 3840u, 2160u, false, true, false),
 		       "non-EDID ModeTable falls back to console dimensions while excluding rotation");
+	}
+
+	{
+		// Primary modeset DML2.1 surface hint preserves live SW_64KB_2D tiling + Inline DCC + 8-BPP,
+		// and fails closed to SW_LINEAR without DCC for linear or unknown swizzle modes.
+		const ModesetSurfaceHint tiledDcc = resolve_modeset_dml_surface(4u, 3u, true);
+		expect(tiledDcc.srcBytesPerPixel == 4u && tiledDcc.swizzleMode == 3u && tiledDcc.dccEnable,
+		       "resolve_modeset_dml_surface preserves 4-BPP SW_64KB_2D + Inline DCC");
+
+		const ModesetSurfaceHint tiledFp16 = resolve_modeset_dml_surface(8u, 3u, false);
+		expect(tiledFp16.srcBytesPerPixel == 8u && tiledFp16.swizzleMode == 3u && !tiledFp16.dccEnable,
+		       "resolve_modeset_dml_surface preserves 8-BPP FP16 SW_64KB_2D without DCC");
+
+		const ModesetSurfaceHint linearRejectDcc = resolve_modeset_dml_surface(4u, 0u, true);
+		expect(linearRejectDcc.srcBytesPerPixel == 4u && linearRejectDcc.swizzleMode == 0u &&
+		       !linearRejectDcc.dccEnable,
+		       "resolve_modeset_dml_surface clears dccEnable on SW_LINEAR");
+
+		const ModesetSurfaceHint invalidSw = resolve_modeset_dml_surface(0u, 7u, true);
+		expect(invalidSw.srcBytesPerPixel == 4u && invalidSw.swizzleMode == 0u && !invalidSw.dccEnable,
+		       "resolve_modeset_dml_surface falls back to 4-BPP SW_LINEAR on invalid swizzle");
+
+		expect(dmlAlignedPitchPixels(1920u, 1920u, 0u) == 1920u,
+		       "dmlAlignedPitchPixels aligns SW_LINEAR to 32 px");
+		expect(dmlAlignedPitchPixels(1920u, 1920u, 3u) == 1920u,
+		       "dmlAlignedPitchPixels keeps 128-aligned 1920 px for SW_64KB_2D");
+		expect(dmlAlignedPitchPixels(2560u, 2560u, 3u) == 2560u &&
+		       dmlAlignedPitchPixels(3440u, 3440u, 3u) == 3456u,
+		       "dmlAlignedPitchPixels aligns SW_64KB_2D to 128 px");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

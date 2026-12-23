@@ -358,6 +358,7 @@ struct SDMALinearCopyOp {
     uint64_t src_bus;
     uint64_t dst_bus;
     uint32_t byte_count;
+    uint32_t meta_config { 0u };
 };
 
 kern_return_t sdma_ring_test(const DeviceContext &dev, SDMAInstance &inst, uint64_t timeout_us);

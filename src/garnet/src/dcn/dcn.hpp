@@ -180,6 +180,7 @@ void autoSecondaryOnHpd(GarnetDriver *drv, uint32_t hpdPin, bool senseActive, bo
 void autoSecondarySuspendForS3(GarnetDriver *drv);
 void autoSecondaryPrepareShutdown(GarnetDriver *drv, bool mmioOk);
 void autoSecondaryResumeFromS3(GarnetDriver *drv);
+void autoSecondaryOnPrimaryDpmsUnblank(GarnetDriver *drv);
 bool autoSecondaryIsActive();
 bool autoSecondaryScanoutLit();
 uint32_t autoSecondaryOwnedHpdMask();

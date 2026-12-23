@@ -14,6 +14,7 @@
 #include "amdgpu_ip.h"
 #include "amdgpu_regs.h"
 #include "garnet_compute_power_pure.h"
+#include "garnet_df_cstate_pure.h"
 #include "garnet_gfxoff_pure.h"
 #include "garnet_power_policy_pure.h"
 
@@ -334,6 +335,26 @@ kern_return_t smu_set_soft_freq_range(const DeviceContext &dev, uint32_t clk,
                                       uint32_t minMhz, uint32_t maxMhz);
 kern_return_t smu_set_workload_mask(const DeviceContext &dev, uint32_t mask);
 kern_return_t smu_set_external_client_df_cstate_allow(const DeviceContext &dev, bool allow);
+kern_return_t smu_df_cstate_acquire(const DeviceContext &dev);
+kern_return_t smu_df_cstate_release(const DeviceContext &dev);
+kern_return_t smu_df_cstate_set_client(const DeviceContext *dev, rdna4dfcstate::Client client, bool hold);
+kern_return_t smu_df_cstate_reapply_after_s3_resume(const DeviceContext &dev);
+void          smu_df_cstate_on_hw_reset();
+
+class ScopedDfCstateGuard {
+public:
+    explicit ScopedDfCstateGuard(const DeviceContext *dev, bool active = true);
+    ~ScopedDfCstateGuard();
+    ScopedDfCstateGuard(const ScopedDfCstateGuard &) = delete;
+    ScopedDfCstateGuard &operator=(const ScopedDfCstateGuard &) = delete;
+    bool          acquired() const { return acquired_; }
+    kern_return_t status() const { return status_; }
+
+private:
+    const DeviceContext *dev_      = nullptr;
+    bool                 acquired_ = false;
+    kern_return_t        status_   = kIOReturnSuccess;
+};
 kern_return_t smu_read_metrics(const DeviceContext &dev, SmuMetricsResult *out);
 void          smu_log_metrics(const SmuMetricsResult &res);
 

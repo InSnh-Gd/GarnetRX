@@ -544,6 +544,7 @@ kern_return_t smu_hw_init(DeviceContext &dev, SMUContext &smu, uint64_t driverTa
 
     const kern_return_t sKr = smu_smc_hw_setup(dev, smu.driverTableMc);
     if (sKr != kIOReturnSuccess) return sKr;
+    smu_df_cstate_on_hw_reset();
 
     smu.initialized = true;
     smu.dpmEnabled  = true;
@@ -555,6 +556,7 @@ kern_return_t smu_hw_init(DeviceContext &dev, SMUContext &smu, uint64_t driverTa
 
 kern_return_t smu_prepare_mp1_for_unload(const DeviceContext &dev) {
     smu_invalidate_metrics_cache(dev);
+    smu_df_cstate_on_hw_reset();
     if (!dev.smuOnline) return kIOReturnNotReady;
     return smu_send_msg_with_param(dev, PPSMC::PrepareMp1ForUnload, 0u, nullptr);
 }
@@ -563,6 +565,7 @@ kern_return_t smu_mode1_reset(const DeviceContext &dev) {
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
     smu_invalidate_metrics_cache(dev);
+    smu_df_cstate_on_hw_reset();
     if (pcie_link_lost(dev)) {
         SMU_LOG("mode1_reset: PCIe link lost — aborting reset write");
         return kIOReturnNotAttached;

@@ -1291,10 +1291,12 @@ bool recoverVupdateAckUnderTxn(uint32_t pipeIdx, bool verifyPending) {
 
     bool shouldAck = rdna4vbl::ack_recovery_pending(
         __atomic_load_n(&gDcn.irqAckRecoveryMask, __ATOMIC_ACQUIRE), pipeIdx);
-    if (!shouldAck && verifyPending) {
+    if (verifyPending || shouldAck) {
         struct dcn41_otg_irq_status irqSt {};
-        if (dcn41_otg_irq_status(&gDcn.d, pipeIdx, &irqSt) == DCN41_OK &&
-            irqSt.vupdate_no_lock_int_en && irqSt.vupdate_no_lock_int_status) {
+        if (dcn41_otg_irq_status(&gDcn.d, pipeIdx, &irqSt) != DCN41_OK) {
+            return false;
+        }
+        if (!shouldAck && irqSt.vupdate_no_lock_int_en && irqSt.vupdate_no_lock_int_status) {
             shouldAck = true;
         }
     }

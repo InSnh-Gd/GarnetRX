@@ -190,12 +190,60 @@ void test_gfx12_inline_dcc_15dw_packets() {
           "reject invalid DCC max_compressed_block=3");
 }
 
+void test_gfx12_linear_dcc_meta_config() {
+    using namespace amdgpu;
+    uint32_t meta = 0u;
+
+    // 1. S3 evict (vramToSys=true): READ_CM=2, WRITE_CM=0, MAX_COM=256B, MAX_UCOM=1
+    check(build_sdma7_linear_dcc_meta_config(/*vramToSys=*/true, kSDMA7DccMaxBlock256B, &meta),
+          "linear DCC evict 256B encodes");
+    check(((meta >> kSDMA7DccReadCmShift) & 0x3u) == kSDMA7DccReadCmDecompress &&
+          ((meta >> kSDMA7DccWriteCmShift) & 0x3u) == 0u &&
+          ((meta >> kSDMA7DccMaxComShift) & 0x3u) == kSDMA7DccMaxBlock256B &&
+          ((meta >> kSDMA7DccMaxUcomShift) & 0x1u) == 1u,
+          "linear DCC evict 256B sets READ_CM=2 | MAX_COM=2 | MAX_UCOM=1");
+
+    // 2. S3 evict (vramToSys=true) with 128B displayable max compressed block
+    check(build_sdma7_linear_dcc_meta_config(/*vramToSys=*/true, kSDMA7DccMaxBlock128B, &meta),
+          "linear DCC evict 128B encodes");
+    check(((meta >> kSDMA7DccReadCmShift) & 0x3u) == kSDMA7DccReadCmDecompress &&
+          ((meta >> kSDMA7DccWriteCmShift) & 0x3u) == 0u &&
+          ((meta >> kSDMA7DccMaxComShift) & 0x3u) == kSDMA7DccMaxBlock128B &&
+          ((meta >> kSDMA7DccMaxUcomShift) & 0x1u) == 1u,
+          "linear DCC evict 128B sets READ_CM=2 | MAX_COM=1 | MAX_UCOM=1");
+
+    // 3. S3 restore (vramToSys=false): WRITE_CM=2 (uncompressed DCC tags), READ_CM=0
+    check(build_sdma7_linear_dcc_meta_config(/*vramToSys=*/false, kSDMA7DccMaxBlock256B, &meta),
+          "linear DCC restore 256B encodes");
+    check(((meta >> kSDMA7DccWriteCmShift) & 0x3u) == kSDMA7DccWriteCmUncompressed &&
+          ((meta >> kSDMA7DccReadCmShift) & 0x3u) == 0u &&
+          ((meta >> kSDMA7DccMaxComShift) & 0x3u) == kSDMA7DccMaxBlock256B &&
+          ((meta >> kSDMA7DccMaxUcomShift) & 0x1u) == 1u,
+          "linear DCC restore 256B sets WRITE_CM=2 | MAX_COM=2 | MAX_UCOM=1");
+
+    check(build_sdma7_linear_dcc_meta_config(/*vramToSys=*/false, kSDMA7DccMaxBlock128B, &meta),
+          "linear DCC restore 128B encodes");
+    check(((meta >> kSDMA7DccWriteCmShift) & 0x3u) == kSDMA7DccWriteCmUncompressed &&
+          ((meta >> kSDMA7DccMaxComShift) & 0x3u) == kSDMA7DccMaxBlock128B,
+          "linear DCC restore 128B sets WRITE_CM=2 | MAX_COM=1");
+
+    // 4. 64B (0u) is valid; > 2u and null output fail closed
+    check(build_sdma7_linear_dcc_meta_config(/*vramToSys=*/false, 0u, &meta) &&
+          ((meta >> kSDMA7DccMaxComShift) & 0x3u) == 0u,
+          "linear DCC 64B (0) encodes");
+    check(!build_sdma7_linear_dcc_meta_config(/*vramToSys=*/true, 3u, &meta),
+          "linear DCC rejects max_compressed_block=3");
+    check(!build_sdma7_linear_dcc_meta_config(/*vramToSys=*/false, kSDMA7DccMaxBlock256B, nullptr),
+          "linear DCC rejects null outMeta");
+}
+
 } // namespace
 
 int main() {
     test_detile_pageoff_and_tile_pageon_packets();
     test_fail_closed_validation();
     test_gfx12_inline_dcc_15dw_packets();
+    test_gfx12_linear_dcc_meta_config();
     if (gFailures != 0) {
         std::printf("sdma_tiled_test: %d FAILED\n", gFailures);
         return 1;

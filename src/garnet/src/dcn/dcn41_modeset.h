@@ -3653,7 +3653,15 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 		restore(1u, kSeg1DpDto0Phase + out.otg * 4u, snap.dtoPhase);
 		restore(1u, kSeg1DpDto0Modulo + out.otg * 4u, snap.dtoModulo);
-		restore(1u, kSeg1OtgPixRateDiv, snap.pixRateDiv);
+		if (snap.pixRateDiv != UINT32_MAX) {
+			const uint32_t liveDiv = hw.rdSeg(hw.cookie, 1u, kSeg1OtgPixRateDiv);
+			if (liveDiv != UINT32_MAX) {
+				restored &= hw.wrSeg(hw.cookie, 1u, kSeg1OtgPixRateDiv,
+				                     (liveDiv & ~divMask) | (snap.pixRateDiv & divMask));
+			} else {
+				restored = false;
+			}
+		}
 		startOtgClocks();
 		if (dscTouched || topologyTouched) {
 			restore(2u, kSeg2OptcDataFmt + odmB, snap.optcDataFmt);
@@ -3854,8 +3862,11 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	//    OTG_PIXEL_RATE_CNTL selects DP_DTO (clearing any stale PHYPLL source bits).
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + out.otg * 4u, tr.dtoPhase);
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + out.otg * 4u, tr.dtoModulo);
-	const uint32_t nextDiv = (snap.pixRateDiv & ~divMask) | ((tr.dtoInt << divShift) & divMask);
-	(void)hw.wrSeg(hw.cookie, 1u, kSeg1OtgPixRateDiv, nextDiv);
+	const uint32_t liveDiv = hw.rdSeg(hw.cookie, 1u, kSeg1OtgPixRateDiv);
+	if (liveDiv != UINT32_MAX) {
+		const uint32_t nextDiv = (liveDiv & ~divMask) | ((tr.dtoInt << divShift) & divMask);
+		(void)hw.wrSeg(hw.cookie, 1u, kSeg1OtgPixRateDiv, nextDiv);
+	}
 	const uint32_t pixRateCntl = hw.rdSeg(hw.cookie, 1u, kSeg1Otg0PixRateCntl + out.otg * 4u);
 	if (pixRateCntl != 0xffffffffu) {
 		(void)hw.wrSeg(hw.cookie, 1u, kSeg1Otg0PixRateCntl + out.otg * 4u,

@@ -1073,6 +1073,67 @@ inline SecondaryRoute route_as_passive_dp_plus_hdmi(const SecondaryRoute &dpRout
 	return hdmi;
 }
 
+struct PrimaryExclusion {
+	uint32_t otg   { 0xFFu };
+	uint32_t dig   { 0xFFu };
+	uint32_t link  { 0xFFu };
+	uint32_t hpd   { 0xFFu };
+	bool     valid { false };
+};
+
+inline uint32_t pack_reserved_primary_output(uint32_t otg,
+                                             uint32_t dig,
+                                             uint32_t link,
+                                             uint32_t hpd) {
+	const uint32_t o = (otg < rdna4det::kNumPipes) ? otg : 0xFFu;
+	const uint32_t d = (dig < 4u) ? dig : 0xFFu;
+	const uint32_t l = (link < 4u) ? link : d;
+	const uint32_t h = (hpd < rdna4hpd::kMaxHpdPins) ? hpd : 0xFFu;
+	return o | (d << 8u) | (l << 16u) | (h << 24u);
+}
+
+inline bool unpack_reserved_primary_output(uint32_t packed, PrimaryExclusion *out) {
+	if (!out) return false;
+	out->otg   = packed & 0xFFu;
+	out->dig   = (packed >> 8u) & 0xFFu;
+	out->link  = (packed >> 16u) & 0xFFu;
+	out->hpd   = (packed >> 24u) & 0xFFu;
+	out->valid = (out->dig < 4u || out->link < 4u || out->hpd < rdna4hpd::kMaxHpdPins);
+	return out->valid;
+}
+
+// Prefer live hardware detection when primary OTG is lit; fall back to primary FB's
+// reserved output when primary OTG is DPMS-blanked (e.g. DarkWake) or cold so
+// secondary bringup and HPD filtering never hijack primary's connector.
+inline PrimaryExclusion resolve_primary_exclusion(bool liveFound,
+                                                  uint32_t liveOtg,
+                                                  uint32_t liveDig,
+                                                  uint32_t liveLink,
+                                                  uint32_t liveHpd,
+                                                  bool reservedValid,
+                                                  uint32_t reservedOtg,
+                                                  uint32_t reservedDig,
+                                                  uint32_t reservedLink,
+                                                  uint32_t reservedHpd) {
+	PrimaryExclusion ex {};
+	if (liveFound) {
+		ex.otg   = (liveOtg < rdna4det::kNumPipes) ? liveOtg : 0xFFu;
+		ex.dig   = (liveDig < 4u) ? liveDig : 0xFFu;
+		ex.link  = (liveLink < 4u) ? liveLink : ex.dig;
+		ex.hpd   = (liveHpd < rdna4hpd::kMaxHpdPins) ? liveHpd : 0xFFu;
+		ex.valid = true;
+		return ex;
+	}
+	if (reservedValid) {
+		ex.otg   = (reservedOtg < rdna4det::kNumPipes) ? reservedOtg : 0xFFu;
+		ex.dig   = (reservedDig < 4u) ? reservedDig : 0xFFu;
+		ex.link  = (reservedLink < 4u) ? reservedLink : ex.dig;
+		ex.hpd   = (reservedHpd < rdna4hpd::kMaxHpdPins) ? reservedHpd : 0xFFu;
+		ex.valid = (ex.dig < 4u || ex.link < 4u || ex.hpd < rdna4hpd::kMaxHpdPins);
+	}
+	return ex;
+}
+
 inline bool route_conflicts_primary(const SecondaryRoute &sec,
                                     uint32_t primaryOtg,
                                     uint32_t primaryDig,
@@ -2606,6 +2667,7 @@ struct DualDisplayStateMachine {
 	Reason reason { Reason::Disabled };
 	bool wasActiveBeforeS3 { false };
 	bool s3Suspended { false };
+	bool deferredForPrimaryDpms { false };
 	bool lastHpdHigh { false };
 	bool reprobePending { false };
 	uint64_t reprobeEarliestMs { 0ULL };
@@ -2864,7 +2926,8 @@ struct DualDisplayStateMachine {
 		reprobeHpd = 0xFFu;
 		probingHpd = 0xFFu;
 		s3Suspended = true;
-		wasActiveBeforeS3 = (state == DualDisplayState::Active);
+		wasActiveBeforeS3 = (state == DualDisplayState::Active) || deferredForPrimaryDpms;
+		deferredForPrimaryDpms = false;
 		if (wasActiveBeforeS3) {
 			state = DualDisplayState::DpmsOff;
 			reason = Reason::S3Suspended;
@@ -2873,17 +2936,68 @@ struct DualDisplayStateMachine {
 		return false;
 	}
 
-	// S3 resume contract: lift suspend block and schedule bounded re-probe if sink is present.
-	HpdAction on_s3_resume(bool hpdHigh, uint64_t nowMs) {
+	// Defer a pending/due secondary probe while primary OTG is DPMS-blanked (e.g. DarkWake)
+	// so secondary stays dark during DarkWake and resumes cleanly on primary DPMS unblank.
+	void defer_probe_for_primary_dpms() {
+		if (!enabled || s3Suspended) return;
+		deferredForPrimaryDpms = true;
+		reprobePending = false;
+		reprobeHpd = 0xFFu;
+		probingHpd = 0xFFu;
+		if (state == DualDisplayState::Probing || state == DualDisplayState::Unplugged) {
+			state = DualDisplayState::DpmsOff;
+			reason = Reason::DpmsOff;
+		}
+	}
+
+	HpdAction on_primary_dpms_unblank(uint64_t nowMs) {
+		if (!enabled || s3Suspended || !deferredForPrimaryDpms) {
+			return HpdAction::None;
+		}
+		deferredForPrimaryDpms = false;
+		consecutiveFailures = 0u;
+		lastHpdHigh = true;
+		lastEventMs = nowMs;
+		reprobePending = true;
+		reprobeHpd = 0xFFu;
+		reprobeEarliestMs = nowMs + static_cast<uint64_t>(debounceMs);
+		if (state == DualDisplayState::DpmsOff) {
+			state = DualDisplayState::Unplugged;
+			reason = Reason::Ok;
+		}
+		return HpdAction::ScheduleReprobe;
+	}
+
+	// S3 resume contract: lift suspend block and schedule bounded re-probe if sink is present,
+	// or defer cleanly until primary DPMS unblanks when waking into DarkWake.
+	HpdAction on_s3_resume(bool hpdHigh, uint64_t nowMs, bool primaryDpmsBlanked = false) {
 		lastHpdHigh = hpdHigh;
 		s3Suspended = false;
 		if (!enabled) {
+			deferredForPrimaryDpms = false;
 			state = DualDisplayState::Off;
 			reason = Reason::Disabled;
 			return HpdAction::None;
 		}
 		const bool shouldReprobe = hpdHigh || wasActiveBeforeS3;
 		wasActiveBeforeS3 = false;
+		if (primaryDpmsBlanked) {
+			if (shouldReprobe) {
+				deferredForPrimaryDpms = true;
+				reprobePending = false;
+				reprobeHpd = 0xFFu;
+				probingHpd = 0xFFu;
+				consecutiveFailures = 0u;
+				state = DualDisplayState::DpmsOff;
+				reason = Reason::DpmsOff;
+			} else {
+				deferredForPrimaryDpms = false;
+				state = DualDisplayState::Unplugged;
+				reason = Reason::Unplugged;
+			}
+			return HpdAction::None;
+		}
+		deferredForPrimaryDpms = false;
 		if (!hpdHigh) {
 			state = DualDisplayState::Unplugged;
 			reason = Reason::Unplugged;

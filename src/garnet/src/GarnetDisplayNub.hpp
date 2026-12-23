@@ -63,7 +63,10 @@ public:
 	                           const rdna4dcn::SecondarySlotLinkInfo *linkInfo = nullptr);
 
 	// Transition slot index offline in place without calling synchronous terminate().
-	static void quiesce(uint32_t index, bool notifyOs = true);
+	// When deferConnectNotify is true, returns true if the caller must later invoke
+	// notifyConnectChange(index) after hardware teardown finishes.
+	static bool quiesce(uint32_t index, bool notifyOs = true, bool deferConnectNotify = false);
+	static void notifyConnectChange(uint32_t index);
 
 	// Fence all nubs for S5/restart without terminating or acquiring display leases.
 	static void quiesceAllForShutdown();

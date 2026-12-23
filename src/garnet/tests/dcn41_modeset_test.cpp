@@ -3263,6 +3263,97 @@ void testCmHardeningFmtBpcAndDpHdrBlankDwell() {
 	}
 }
 
+void testLiveOtgPixRateDivRmwPreservesSiblingNibble() {
+	using namespace rdna4modeset;
+	constexpr uint32_t kSiblingOtg = 2u;
+	constexpr uint32_t kSiblingShift = 1u + kSiblingOtg * 5u;
+	constexpr uint32_t kSiblingMask = 0x0fu << kSiblingShift;
+	constexpr uint32_t kSiblingBefore = 3u;
+	constexpr uint32_t kSiblingAfter = 7u;
+
+	const auto out = makeOut();
+	const auto dpcd = makeMiMonitorDpcd(0x1eu);
+	const auto t120 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 120u, 352000u, 1420000000ULL);
+	const uint32_t priShift = 1u + out.otg * 5u;
+	const uint32_t priMask = 0x0fu << priShift;
+
+	struct SiblingMutator {
+		MockDcn *mock;
+		rdna4modeset::Hw orig;
+		bool mutated { false };
+	};
+	auto makeWrappedHw = [](SiblingMutator &mut) {
+		rdna4modeset::Hw hw = mut.orig;
+		hw.cookie = &mut;
+		hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) {
+			auto *m = static_cast<SiblingMutator *>(c);
+			return m->orig.rdSeg(m->mock, seg, off);
+		};
+		hw.wrSeg = [](void *c, uint32_t seg, uint32_t off, uint32_t val) {
+			auto *m = static_cast<SiblingMutator *>(c);
+			return m->orig.wrSeg(m->mock, seg, off, val);
+		};
+		hw.nowUs = [](void *c) {
+			auto *m = static_cast<SiblingMutator *>(c);
+			return m->orig.nowUs(m->mock);
+		};
+		hw.delayUs = [](void *c, uint32_t us) {
+			auto *m = static_cast<SiblingMutator *>(c);
+			if (!m->mutated && us >= 1000u) {
+				auto &reg = m->mock->regs[kSeg1 + kSeg1OtgPixRateDiv];
+				reg = (reg & ~kSiblingMask) | (kSiblingAfter << kSiblingShift);
+				m->mutated = true;
+			}
+			m->orig.delayUs(m->mock, us);
+		};
+		hw.raiseClocks = [](void *c, uint32_t d, uint32_t p) {
+			auto *m = static_cast<SiblingMutator *>(c);
+			return m->orig.raiseClocks(m->mock, d, p);
+		};
+		hw.phyControl = [](void *c, uint32_t action, uint8_t rate, uint8_t lanes, uint8_t sw, uint8_t pre) {
+			auto *m = static_cast<SiblingMutator *>(c);
+			return m->orig.phyControl(m->mock, action, rate, lanes, sw, pre);
+		};
+		hw.hpoPhyControl = [](void *c, uint32_t action, uint8_t rate, uint8_t lanes, uint8_t sw, uint8_t pre) {
+			auto *m = static_cast<SiblingMutator *>(c);
+			return m->orig.hpoPhyControl(m->mock, action, rate, lanes, sw, pre);
+		};
+		return hw;
+	};
+
+	// 1. Forward modeset preserves live sibling OTG nibble written after snapshot capture.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		mock.regs[kSeg1 + kSeg1OtgPixRateDiv] = (kSiblingBefore << kSiblingShift);
+		SiblingMutator mut { &mock, mock.makeHw(), false };
+		const auto hw = makeWrappedHw(mut);
+		const auto res = applyMode(hw, out, dpcd, t120, 1900000u, 1800000u, true, true);
+		assert(res.status == kOk);
+		assert(mut.mutated);
+		const uint32_t finalDiv = mock.regs[kSeg1 + kSeg1OtgPixRateDiv];
+		assert(((finalDiv & kSiblingMask) >> kSiblingShift) == kSiblingAfter);
+		assert(((finalDiv & priMask) >> priShift) == 1u);
+	}
+
+	// 2. Rollback restores primary OTG nibble while preserving live sibling OTG nibble.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		mock.injectFrameStall = true;
+		const uint32_t origPriNibble = 0u;
+		mock.regs[kSeg1 + kSeg1OtgPixRateDiv] = (origPriNibble << priShift) | (kSiblingBefore << kSiblingShift);
+		SiblingMutator mut { &mock, mock.makeHw(), false };
+		const auto hw = makeWrappedHw(mut);
+		const auto res = applyMode(hw, out, dpcd, t120, 1900000u, 1800000u, true, true);
+		assert(res.status == kRateMismatch && res.rolledBack);
+		assert(mut.mutated);
+		const uint32_t finalDiv = mock.regs[kSeg1 + kSeg1OtgPixRateDiv];
+		assert(((finalDiv & kSiblingMask) >> kSiblingShift) == kSiblingAfter);
+		assert(((finalDiv & priMask) >> priShift) == origPriNibble);
+	}
+}
+
 int main() {
 	testPlanModeTiers();
 	testDscParamsAndPps();
@@ -3295,6 +3386,7 @@ int main() {
 	testOddHorizontalTimingManualDivModeAndRollback();
 	testAtomicPreUnblankHdr10ModesetAndRollback();
 	testCmHardeningFmtBpcAndDpHdrBlankDwell();
+	testLiveOtgPixRateDivRmwPreservesSiblingNibble();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

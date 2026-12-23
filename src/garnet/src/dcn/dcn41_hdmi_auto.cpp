@@ -24,6 +24,7 @@
 #include "primary_fb_pure.h"
 #include "GarnetDisplayNub.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
+#include "amd/amdgpu_smu.h"
 #include "amd/native_disp.h"
 #include "amd/smu_dal.h"
 #include "dp_edid_aux.h"
@@ -128,6 +129,19 @@ uint32_t count_active_slots_locked() {
 		if (gActiveSlots[i].active) ++n;
 	}
 	return n;
+}
+
+// Keep DF C-state disallowed while any secondary display pipe is active (>1 pipe total).
+// Always call strictly outside gAutoLock and display leases.
+void sync_secondary_df_cstate_hold(GarnetDriver *owner) {
+	bool wantHold = false;
+	if (gAutoLock) {
+		IOLockLock(gAutoLock);
+		wantHold = (count_active_slots_locked() > 0u);
+		IOLockUnlock(gAutoLock);
+	}
+	const amdgpu::DeviceContext *dev = owner ? owner->deviceContext() : nullptr;
+	(void)amdgpu::smu_df_cstate_set_client(dev, rdna4dfcstate::Client::SecondaryDisplay, wantHold);
 }
 
 bool find_active_slot_by_hpd_locked(uint32_t hpd, uint32_t *slotIdxOut = nullptr) {
@@ -384,6 +398,21 @@ bool read_primary_output_ro(uint32_t primaryOtg, rdna4aux::ActiveOutput *out) {
 	return out->found;
 }
 
+bool read_primary_exclusion(uint32_t primaryOtg,
+                            rdna4aux::ActiveOutput *liveOut,
+                            rdna4hdmiauto::PrimaryExclusion *exOut) {
+	rdna4aux::ActiveOutput tmpOut {};
+	rdna4aux::ActiveOutput *out = liveOut ? liveOut : &tmpOut;
+	const bool liveFound = read_primary_output_ro(primaryOtg, out);
+	uint32_t resOtg = 0xFFu, resDig = 0xFFu, resLink = 0xFFu, resHpd = 0xFFu;
+	const bool resValid = garnet_primary_fb_reserved_output(&resOtg, &resDig, &resLink, &resHpd);
+	const rdna4hdmiauto::PrimaryExclusion ex = rdna4hdmiauto::resolve_primary_exclusion(
+	    liveFound, out->otg, out->dig, out->link, out->hpd,
+	    resValid, resOtg, resDig, resLink, resHpd);
+	if (exOut) *exOut = ex;
+	return liveFound;
+}
+
 // ---- Allowlist-enforced hardware callbacks for secondary DP AUX + link bringup ----
 
 struct SecDpLeaseHolder {
@@ -613,11 +642,28 @@ uint32_t resolve_live_dpref_clk_hz(GarnetDriver *owner,
 	return rdna4hdmiauto::resolve_dpref_clk_hz(pllReq, dpRefDfs, priDtoMod);
 }
 
+bool wait_display_transition_idle(uint32_t maxWaitMs = 1500u) {
+	constexpr uint32_t kStepMs = 5u;
+	uint32_t waitedMs = 0u;
+	while (displayTransitionBusy()) {
+		if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u ||
+		    garnet_primary_fb_transitions_blocked() ||
+		    waitedMs >= maxWaitMs) {
+			return false;
+		}
+		IOSleep(kStepMs);
+		waitedMs += kStepMs;
+	}
+	return true;
+}
+
 void rollback_blanked_secondary_det_hw(GarnetDriver *owner, uint32_t secPipe) {
 	if (!owner || secPipe >= rdna4det::kNumPipes ||
 	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
 		return;
 	}
+	(void)wait_display_transition_idle();
+	if (garnet_primary_fb_transitions_blocked()) return;
 	SecDpLeaseHolder lease;
 	if (!lease.ensure()) {
 		RDNA4LOG("multi-display: DET%u blanked rollback skipped (lease busy)", secPipe);
@@ -675,6 +721,8 @@ bool disable_secondary_link_hw(GarnetDriver *owner,
 	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
 		return false;
 	}
+	(void)wait_display_transition_idle();
+	if (garnet_primary_fb_transitions_blocked()) return false;
 	rdna4hdmiauto::SecondaryRoute resolved = route;
 	resolved.otg = static_cast<uint8_t>(secOtg);
 	if (secDig < 4u) resolved.dig = static_cast<uint8_t>(secDig);
@@ -745,7 +793,14 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 		IOLockUnlock(gAutoLock);
 	}
 	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
+	if (tearCount > 0u && owner && !wait_display_transition_idle()) {
+		RDNA4LOG("multi-display: teardown_secondary_slots proceeding while primary transition busy/stopped");
+	}
+	amdgpu::ScopedDfCstateGuard tearDfCstateGuard(
+	    (tearCount > 0u && owner) ? owner->deviceContext() : nullptr);
 	bool anyNubQuiesced = false;
+	uint32_t deferredNotify[kMaxSecondarySlots] {};
+	uint32_t deferredNotifyCount = 0u;
 	for (uint32_t i = 0u; i < tearCount; ++i) {
 		const ActiveSecondarySlot &sl = toTear[i];
 		if (sl.otg < DCN41_NUM_PIPES) {
@@ -757,8 +812,13 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 		}
 		if (sl.displayIndex >= 1u && sl.displayIndex <= GARNET_DISP_INDEX_MAX) {
 			// Transition persistent slot offline in place (never call synchronous
-			// terminate() on unplug, S3, or S5).
-			GarnetDisplayNub::quiesce(sl.displayIndex, /*notifyOs=*/!forPowerEvent);
+			// terminate() on unplug, S3, or S5), deferring WindowServer connect-change
+			// until DCN/CRB/HPO/DMUB teardown finishes so primary modeset cannot interleave.
+			if (GarnetDisplayNub::quiesce(sl.displayIndex, /*notifyOs=*/!forPowerEvent,
+			                              /*deferConnectNotify=*/true) &&
+			    deferredNotifyCount < kMaxSecondarySlots) {
+				deferredNotify[deferredNotifyCount++] = sl.displayIndex;
+			}
 			anyNubQuiesced = true;
 			(void)teardownSecondaryPlane(owner, sl.displayIndex);
 		}
@@ -812,6 +872,10 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 	if (refreshPipes && anyNubQuiesced) {
 		(void)rdna4disp_refresh_pipes();
 	}
+	for (uint32_t i = 0u; i < deferredNotifyCount; ++i) {
+		GarnetDisplayNub::notifyConnectChange(deferredNotify[i]);
+	}
+	sync_secondary_df_cstate_hold(owner);
 	if (!forPowerEvent && tearCount > 0u && owner && !owner->s3SuspendedOrQuarantined() &&
 	    !garnet_primary_fb_transitions_blocked() && !displayTransitionBusy()) {
 		if (const auto *dev = owner->deviceContext()) {
@@ -1123,6 +1187,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		return rdna4hdmiauto::Reason::Busy;
 	}
 
+	amdgpu::ScopedDfCstateGuard dfCstateGuard(owner ? owner->deviceContext() : nullptr);
 	SecondaryModesetHpdGuard hpdGuard(route.hpd);
 	uint8_t trainedRate = mode.dpLinkRate;
 	bool linkIsFrl = false;
@@ -1296,10 +1361,11 @@ void capture_primary_plan_context(GarnetDriver *owner, PrimaryPlanContext *out) 
 	*out = PrimaryPlanContext {};
 	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
 	rdna4aux::ActiveOutput priOut {};
-	const bool priFound = read_primary_output_ro(primaryOtg, &priOut);
-	const uint32_t priDig  = priFound ? priOut.dig : 0xFFu;
-	const uint32_t priLink = priFound ? ((priOut.link < 4u) ? priOut.link : priOut.dig) : 0xFFu;
-	const uint32_t priHpd  = priFound ? priOut.hpd : 0xFFu;
+	rdna4hdmiauto::PrimaryExclusion priEx {};
+	const bool priFound = read_primary_exclusion(primaryOtg, &priOut, &priEx);
+	const uint32_t priDig  = priEx.valid ? priEx.dig  : 0xFFu;
+	const uint32_t priLink = priEx.valid ? priEx.link : 0xFFu;
+	const uint32_t priHpd  = priEx.valid ? priEx.hpd  : 0xFFu;
 
 	uint32_t priW = 0u, priH = 0u, priHTot = 0u, priVTot = 0u;
 	uint32_t priHFront = 0u, priHSync = 0u, priVFront = 0u, priVSync = 0u;
@@ -1939,6 +2005,22 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 	    garnet_primary_fb_transitions_blocked()) {
 		return;
 	}
+	// Defer secondary bringup while primary OTG is DPMS-blanked (e.g. DarkWake)
+	// so secondary stays dark and resumes cleanly on primary DPMS unblank.
+	if (garnet_primary_fb_dpms_blanked() && gAutoLock) {
+		IOLockLock(gAutoLock);
+		ensure_sm_inited_locked();
+		if (garnet_primary_fb_dpms_blanked()) {
+			gAutoSm.defer_probe_for_primary_dpms();
+			gAutoBootProbePending = false;
+			gAutoReprobePending = false;
+			IOLockUnlock(gAutoLock);
+			publish_sm_properties(owner);
+			RDNA4LOG("multi-display: deferring secondary bringup while primary OTG is DPMS-blanked");
+			return;
+		}
+		IOLockUnlock(gAutoLock);
+	}
 	uint32_t probeGen = 0u;
 	bool probeStarted = false;
 	if (isHpdReprobe && gAutoLock) {
@@ -2131,6 +2213,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 				gActiveSlots[dispIdx - 1u] = slot;
 				sync_owned_resource_masks_locked();
 				IOLockUnlock(gAutoLock);
+				sync_secondary_df_cstate_hold(owner);
 
 				if (activeSnapCount < kMaxSecondarySlots) {
 					activeSnap[activeSnapCount++] = slot;
@@ -2565,11 +2648,11 @@ void autoPreparePersistentSlots(GarnetDriver *owner) {
 	if (bind(owner) != 0u) return;
 
 	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
-	rdna4aux::ActiveOutput priOut {};
-	const bool priFound = read_primary_output_ro(primaryOtg, &priOut);
-	const uint32_t priDig  = priFound ? priOut.dig : 0xFFu;
-	const uint32_t priLink = priFound ? ((priOut.link < 4u) ? priOut.link : priOut.dig) : 0xFFu;
-	const uint32_t priHpd  = priFound ? priOut.hpd : 0xFFu;
+	rdna4hdmiauto::PrimaryExclusion priEx {};
+	(void)read_primary_exclusion(primaryOtg, nullptr, &priEx);
+	const uint32_t priDig  = priEx.valid ? priEx.dig  : 0xFFu;
+	const uint32_t priLink = priEx.valid ? priEx.link : 0xFFu;
+	const uint32_t priHpd  = priEx.valid ? priEx.hpd  : 0xFFu;
 
 	rdna4hdmiauto::SecondaryRoute routes[rdna4det::kNumPipes] {};
 	const uint32_t routeCount = build_routes_from_vfct(
@@ -2619,12 +2702,12 @@ void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh, bool 
 	ensure_auto_lock();
 	if (!gAutoLock) return;
 
-	// Never react to primary display's HPD pin.
+	// Never react to primary display's HPD pin (including while primary is DPMS-blanked).
 	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
-	rdna4aux::ActiveOutput priOut {};
-	const bool priFound = read_primary_output_ro(primaryOtg, &priOut);
-	const uint32_t priHpd = priFound ? priOut.hpd : 0xFFu;
-	if (priFound && priHpd == hpd) return;
+	rdna4hdmiauto::PrimaryExclusion priEx {};
+	(void)read_primary_exclusion(primaryOtg, nullptr, &priEx);
+	const uint32_t priHpd = priEx.valid ? priEx.hpd : 0xFFu;
+	if (priEx.valid && priHpd == hpd) return;
 
 	bool otherNonPrimaryHigh = false;
 	if (!senseHigh) {
@@ -2786,8 +2869,9 @@ void autoSecondaryResumeFromS3(GarnetDriver *owner) {
 
 	auto probeSecondaryHpd = [&]() -> bool {
 		const uint32_t primaryOtg = garnet_primary_fb_active_otg();
-		rdna4aux::ActiveOutput priOut {};
-		const uint32_t priHpd = read_primary_output_ro(primaryOtg, &priOut) ? priOut.hpd : 0xFFu;
+		rdna4hdmiauto::PrimaryExclusion priEx {};
+		(void)read_primary_exclusion(primaryOtg, nullptr, &priEx);
+		const uint32_t priHpd = priEx.valid ? priEx.hpd : 0xFFu;
 		for (uint32_t h = 0u; h < rdna4hpd::kMaxHpdPins; ++h) {
 			if (h == priHpd) continue;
 			if (rdna4hdmiauto::classify_hpd_sense(read_hpd_sense_ro(h)) ==
@@ -2798,14 +2882,16 @@ void autoSecondaryResumeFromS3(GarnetDriver *owner) {
 		return false;
 	};
 
+	const bool priBlankedAtStart = garnet_primary_fb_dpms_blanked();
 	bool anyHpdHigh = probeSecondaryHpd();
 	// After D3cold / BACO reset, secondary HDMI/DP sinks waking from standby may
 	// need up to ~500 ms after 5V/PHY restore before asserting HPD high.
-	if (wasActiveBeforeS3 && !anyHpdHigh) {
+	if (!priBlankedAtStart && wasActiveBeforeS3 && !anyHpdHigh) {
 		constexpr uint32_t kWakeSettleSlices = 20u;
 		constexpr uint32_t kWakeSettleStepMs = 25u;
 		for (uint32_t i = 0u; i < kWakeSettleSlices && !anyHpdHigh; ++i) {
-			if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) break;
+			if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u ||
+			    garnet_primary_fb_dpms_blanked()) break;
 			IOSleep(kWakeSettleStepMs);
 			anyHpdHigh = probeSecondaryHpd();
 		}
@@ -2814,9 +2900,12 @@ void autoSecondaryResumeFromS3(GarnetDriver *owner) {
 	const uint64_t nowMs = now_ns() / 1000000ULL;
 	rdna4hdmiauto::HpdAction act = rdna4hdmiauto::HpdAction::None;
 	bool spawn = false;
+	bool deferred = false;
 	IOLockLock(gAutoLock);
 	ensure_sm_inited_locked();
-	act = gAutoSm.on_s3_resume(anyHpdHigh, nowMs);
+	const bool priBlankedNow = garnet_primary_fb_dpms_blanked();
+	act = gAutoSm.on_s3_resume(anyHpdHigh, nowMs, priBlankedNow);
+	deferred = gAutoSm.deferredForPrimaryDpms;
 	if (act == rdna4hdmiauto::HpdAction::ScheduleReprobe) {
 		gAutoReprobePending = true;
 		spawn = claim_worker_spawn_locked();
@@ -2828,7 +2917,35 @@ void autoSecondaryResumeFromS3(GarnetDriver *owner) {
 			start_claimed_auto_worker(owner);
 		}
 	} else {
+		if (deferred) {
+			RDNA4LOG("multi-display: S3 resume deferred while primary OTG is DPMS-blanked");
+		}
 		publish_sm_properties(owner);
+	}
+}
+
+void autoSecondaryOnPrimaryDpmsUnblank(GarnetDriver *owner) {
+	if (!owner || !multiDisplayLatchedOn() || __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) {
+		return;
+	}
+	ensure_auto_lock();
+	if (!gAutoLock) return;
+	const uint64_t nowMs = now_ns() / 1000000ULL;
+	bool spawn = false;
+	rdna4hdmiauto::HpdAction act = rdna4hdmiauto::HpdAction::None;
+	IOLockLock(gAutoLock);
+	ensure_sm_inited_locked();
+	act = gAutoSm.on_primary_dpms_unblank(nowMs);
+	if (act == rdna4hdmiauto::HpdAction::ScheduleReprobe) {
+		gAutoReprobePending = true;
+		spawn = claim_worker_spawn_locked();
+	}
+	IOLockUnlock(gAutoLock);
+	if (act == rdna4hdmiauto::HpdAction::ScheduleReprobe) {
+		RDNA4LOG("multi-display: primary DPMS unblanked — resuming deferred secondary bringup");
+		if (spawn) {
+			start_claimed_auto_worker(owner);
+		}
 	}
 }
 
@@ -3341,6 +3458,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		return false;
 	}
 
+	amdgpu::ScopedDfCstateGuard dfCstateGuard(owner->deviceContext());
 	SecondaryModesetHpdGuard hpdGuard(sl.route.hpd);
 
 	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
@@ -4648,6 +4766,13 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		}
 
 		// Rebalance DET segments (safe for linear, SW_64KB_2D, and Inline DCC) under display lease.
+		if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch ||
+		    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u ||
+		    garnet_primary_fb_transitions_blocked() ||
+		    displayTransitionBusy()) {
+			break;
+		}
+		amdgpu::ScopedDfCstateGuard dmlDfCstateGuard(owner->deviceContext());
 		SecDpLeaseHolder lease;
 		if (!lease.ensure()) {
 			// Transient display-lease contention: do not permanently memoize failure so the
@@ -4658,7 +4783,9 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			break;
 		}
 		if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch ||
-		    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u) {
+		    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u ||
+		    garnet_primary_fb_transitions_blocked() ||
+		    displayTransitionBusy()) {
 			lease.release();
 			break;
 		}
@@ -4705,7 +4832,9 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			const rdna4det::Status detSt = rdna4det::program_multi_pipe_det(detHw, crbPlan);
 			if (detSt != rdna4det::kOk) {
 				lease.release();
-				memoizeFail();
+				if (!displayTransitionBusy() && !garnet_primary_fb_transitions_blocked()) {
+					memoizeFail();
+				}
 				RDNA4LOG("disp: DML2.1 %u-BPP sw=%u dcc=%u DET rebalance failed disp=%u (status=%u)",
 				         static_cast<unsigned>(targetBpp), static_cast<unsigned>(targetSw),
 				         targetDcc ? 1u : 0u, dispIdx, static_cast<unsigned>(detSt));
@@ -4756,8 +4885,18 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			bool headProgOk = true;
 			if (!peerDeferLiveWrite) {
 				// program_multi_pipe_det may release `lease` across >=1 ms polls inside sec_dp_delay_us;
-				// re-acquire the exclusive display lease before direct dcn41_otg_lock / mcache writes.
-				if (!lease.ensure()) {
+				// re-check primary transition state and re-acquire the exclusive display lease before
+				// direct dcn41_otg_lock / mcache writes.
+				if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch ||
+				    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u ||
+				    garnet_primary_fb_transitions_blocked() ||
+				    displayTransitionBusy() ||
+				    !lease.ensure()) {
+					leaseBusy = true;
+					progOk = false;
+					break;
+				}
+				if (displayTransitionBusy() || garnet_primary_fb_transitions_blocked()) {
 					leaseBusy = true;
 					progOk = false;
 					break;
@@ -5189,6 +5328,7 @@ void autoSecondaryShutdown() {
 		sync_owned_resource_masks_locked();
 		IOLockUnlock(gAutoLock);
 	}
+	sync_secondary_df_cstate_hold(nullptr);
 	GarnetDisplayNub::shutdownAll();
 	teardownAllSecondaryPlanes(nullptr);
 }
