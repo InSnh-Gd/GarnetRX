@@ -605,6 +605,68 @@ static int test_pm4_decomposed_region_origins_and_no_partial_tg() {
     return 0;
 }
 
+static int test_sgpr_spill_zero_page_and_l0_glk_inv() {
+    ++g_tests_run;
+    gm_native_gpu_profile_t prof{};
+    CHECK(gm_native_gpu_profile_from_geometry(&prof, GM_NATIVE_GC_12_0_0_NAVI44, 2u, 32u));
+
+    /* 1. Reject > 16 user SGPRs fail-closed (no silent truncation). */
+    gm_native_shader_rsrc_input_t in{};
+    in.num_vgprs = 16u;
+    in.wave_size = 64u;
+    in.num_user_sgprs = GM_NATIVE_COMPUTE_MAX_USER_SGPRS + 1u;
+    in.exec_size_bytes = 64u;
+    gm_native_shader_rsrc_regs_t regs{};
+    CHECK(!gm_native_derive_shader_rsrc(&prof, &in, &regs));
+
+    /* 2. Exact 16 user SGPR hot-slot ceiling succeeds. */
+    in.num_user_sgprs = GM_NATIVE_COMPUTE_MAX_USER_SGPRS;
+    CHECK(gm_native_derive_shader_rsrc(&prof, &in, &regs));
+
+    /* 3. Unbound buffer slots fall back cleanly to zero-page VA in Stage Table. */
+    const uint64_t zero_va = 0x80000000ull;
+    const uint64_t empty_bufs[1] = {0ull};
+    const uint32_t grid[3] = {1u, 1u, 1u};
+    uint8_t table_bytes[GM_NATIVE_STAGE_TABLE_TOTAL_BYTES] = {};
+    CHECK(gm_native_build_stage_table(table_bytes, empty_bufs, 0u, zero_va, grid));
+    const uint64_t *vas = reinterpret_cast<const uint64_t *>(table_bytes);
+    for (uint32_t s = 0u; s < GM_NATIVE_STAGE_TABLE_MAX_BUFFERS; ++s) {
+        CHECK(vas[s] == zero_va);
+    }
+
+    /* 4. Exact GFX12 cache-invalidation masks: L0 = GLV_INV|GLK_INV (0x180);
+     *    indirect = GL2_WB|GLV_INV|GLK_INV with GL2_INV cleared. */
+    CHECK(GM_NATIVE_GCR_CNTL_L0_COHERENT == (GM_NATIVE_GCR_GLV_INV | GM_NATIVE_GCR_GLK_INV));
+    CHECK(GM_NATIVE_GCR_CNTL_L0_COHERENT == 0x180u);
+    CHECK((GM_NATIVE_GCR_CNTL_INDIRECT & GM_NATIVE_GCR_GL2_INV) == 0u);
+    CHECK((GM_NATIVE_GCR_CNTL_INDIRECT & GM_NATIVE_GCR_GLK_INV) != 0u);
+    CHECK((GM_NATIVE_GCR_CNTL_INDIRECT & GM_NATIVE_GCR_GLV_INV) != 0u);
+
+    /* 5. WAW, RAW, and WAR aliasing on the same BO require L0_COHERENT; disjoint elides. */
+    gm_native_hazard_tracker_t hz{};
+    gm_native_hazard_init(&hz, true);
+    gm_native_bo_access_t w0 = {0xABC000ull, 0u, 256u, GM_NATIVE_HAZARD_ACCESS_WRITE};
+    gm_native_hazard_op_t op_w0{};
+    op_w0.accesses = &w0; op_w0.count = 1u;
+    CHECK(gm_native_hazard_check(&hz, &op_w0) == GM_NATIVE_HAZARD_NONE);
+    gm_native_hazard_record(&hz, &op_w0);
+
+    gm_native_bo_access_t r_disjoint = {0xDEF000ull, 0u, 256u, GM_NATIVE_HAZARD_ACCESS_READ};
+    gm_native_hazard_op_t op_d{};
+    op_d.accesses = &r_disjoint; op_d.count = 1u;
+    CHECK(gm_native_hazard_check(&hz, &op_d) == GM_NATIVE_HAZARD_NONE);
+
+    gm_native_bo_access_t r_alias = {0xABC000ull, 64u, 64u, GM_NATIVE_HAZARD_ACCESS_READ};
+    gm_native_hazard_op_t op_raw{};
+    op_raw.accesses = &r_alias; op_raw.count = 1u;
+    CHECK(gm_native_hazard_check(&hz, &op_raw) == GM_NATIVE_HAZARD_L0_COHERENT);
+
+    gm_native_hazard_op_t op_waw{};
+    op_waw.accesses = &w0; op_waw.count = 1u;
+    CHECK(gm_native_hazard_check(&hz, &op_waw) == GM_NATIVE_HAZARD_L0_COHERENT);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -614,6 +676,7 @@ int main() {
     if (test_shader_rsrc_and_stage_table_zero_page() != 0) return 1;
     if (test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() != 0) return 1;
     if (test_pm4_decomposed_region_origins_and_no_partial_tg() != 0) return 1;
-    std::printf("test_native_compute_m05: %d/6 suites PASS (all 6 RDNA 4 SKUs verified)\n", g_tests_run);
+    if (test_sgpr_spill_zero_page_and_l0_glk_inv() != 0) return 1;
+    std::printf("test_native_compute_m05: %d/7 suites PASS (all 6 RDNA 4 SKUs verified)\n", g_tests_run);
     return 0;
 }

@@ -1067,6 +1067,21 @@ native_m3_tess_test = executable(
 )
 test('native-m3-tess', native_m3_tess_test, suite: ['host', 'metal', 'native'])
 
+native_m3_cap_matrix_test = executable(
+  'garnet-native-m3-cap-matrix-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m3_cap_matrix.cpp',
+    '../../src/garnet-metal/native/gm_native_tile.cpp',
+    '../../src/garnet-metal/native/gm_native_mesh_tess.cpp',
+    '../../src/garnet-metal/native/gm_native_ai_wmma.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_m, dep_threads],
+)
+test('native-m3-cap-matrix', native_m3_cap_matrix_test, suite: ['host', 'metal', 'native'])
+
 if has_vulkan_headers
   issue21_metal_core_test = executable(
     'test-core-issue21-metal',

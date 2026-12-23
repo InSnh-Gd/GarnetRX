@@ -809,6 +809,62 @@ static void test_multimip_dcc_tex2d_compute_route_and_rejects() {
     std::printf("[PASS] test_multimip_dcc_tex2d_compute_route_and_rejects\n");
 }
 
+static void test_subresource_oob_bpp_msaa_and_dcc_cross_layer_matrix() {
+    /* 1. Mip level out of range rejected fail-closed. */
+    TexCopyRouteRequest r = make_tiled_2d_copy_req();
+    r.src.mip_level = 32u;
+    TexCopyRoutePlan p = plan_tex_copy_route(r);
+    assert(p.route == BlitRouteKind::Invalid && p.forbids_cp_dma);
+
+    /* 2. Array slice out of range rejected fail-closed. */
+    r = make_tiled_2d_copy_req();
+    r.src.array_layers = 4u;
+    r.src.array_slice = 4u;
+    p = plan_tex_copy_route(r);
+    assert(p.route == BlitRouteKind::Invalid && p.forbids_cp_dma);
+
+    /* 3. 3D depth Z origin + depth OOB rejected fail-closed. */
+    r = make_tiled_2d_copy_req();
+    r.src.depth = 8u;
+    r.dst.depth = 8u;
+    r.src_origin_z = 6u;
+    r.depth = 4u;
+    p = plan_tex_copy_route(r);
+    assert(p.route == BlitRouteKind::Invalid && p.forbids_cp_dma);
+
+    /* 4. src.bpp != dst.bpp routes off tiled raw-view fast path & forbids CP DMA. */
+    r = make_tiled_2d_copy_req();
+    r.src.bpp = 4u;
+    r.dst.bpp = 8u;
+    p = plan_tex_copy_route(r);
+    assert(p.route == BlitRouteKind::ComputeTexCopy &&
+           p.reason == TexCopyRouteReason::BppMismatch &&
+           p.forbids_cp_dma);
+
+    /* 5. MSAA sample-count mismatch routes off tiled raw-view fast path & forbids CP DMA. */
+    r = make_tiled_2d_copy_req();
+    r.src.sample_count = 4u;
+    r.dst.sample_count = 1u;
+    p = plan_tex_copy_route(r);
+    assert(p.route == BlitRouteKind::ComputeTexCopy &&
+           p.reason == TexCopyRouteReason::SampleCountMismatch &&
+           p.forbids_cp_dma);
+
+    /* 6. Cross-layer DCC array copy strictly forbids CP DMA. */
+    r = make_tiled_2d_copy_req();
+    r.src.has_dcc = true;
+    r.dst.has_dcc = true;
+    r.src.array_layers = 4u;
+    r.dst.array_layers = 4u;
+    r.src.array_slice = 1u;
+    r.dst.array_slice = 2u;
+    r.slice_count = 2u;
+    p = plan_tex_copy_route(r);
+    assert(p.forbids_cp_dma && p.route != BlitRouteKind::CpDmaLinearCopy);
+
+    std::printf("[PASS] test_subresource_oob_bpp_msaa_and_dcc_cross_layer_matrix\n");
+}
+
 int main() {
     test_fused_clear_and_split_edges();
     test_raw_view_tiled_2d_and_fallbacks();
@@ -817,6 +873,7 @@ int main() {
     test_multi_sku_sdma_routing();
     test_buf_tex_blit_routing_and_dcc_depth();
     test_multimip_dcc_tex2d_compute_route_and_rejects();
-    std::printf("test_native_w1_blit_clear: ALL 7 TEST SUITES PASS\n");
+    test_subresource_oob_bpp_msaa_and_dcc_cross_layer_matrix();
+    std::printf("test_native_w1_blit_clear: ALL 8 TEST SUITES PASS\n");
     return 0;
 }

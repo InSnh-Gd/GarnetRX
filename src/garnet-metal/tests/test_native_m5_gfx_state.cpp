@@ -538,6 +538,61 @@ int test_clear_color_all_formats_and_edges() {
     return 0;
 }
 
+static int test_gfx_extensions_dualsrc_mrt_and_viewport_bounds() {
+    ++g_tests_run;
+    /* 1. Exact BGRA8Unorm (80), RGB10A2Unorm (90), RGBA16Float (115) format traits. */
+    const MtlFormatTraits *t80 = lookup_mtl_format_traits(80u);
+    const MtlFormatTraits *t90 = lookup_mtl_format_traits(90u);
+    const MtlFormatTraits *t115 = lookup_mtl_format_traits(115u);
+    CHECK(t80 != nullptr && !t80->is_depth && !t80->is_stencil && !t80->is_compressed && t80->bpe == 4u);
+    CHECK(t90 != nullptr && !t90->is_depth && !t90->is_stencil && !t90->is_compressed && t90->bpe == 4u);
+    CHECK(t115 != nullptr && !t115->is_depth && !t115->is_stencil && !t115->is_compressed && t115->bpe == 8u);
+
+    /* 2. Dual-source blend factors Source1Color..OneMinusSource1Alpha map distinctly. */
+    uint8_t f0 = 0u, f1 = 0u, f2 = 0u, f3 = 0u;
+    CHECK(mtl_blend_factor_to_native(static_cast<uint64_t>(MtlBlendFactor::Source1Color), f0));
+    CHECK(mtl_blend_factor_to_native(static_cast<uint64_t>(MtlBlendFactor::OneMinusSource1Color), f1));
+    CHECK(mtl_blend_factor_to_native(static_cast<uint64_t>(MtlBlendFactor::Source1Alpha), f2));
+    CHECK(mtl_blend_factor_to_native(static_cast<uint64_t>(MtlBlendFactor::OneMinusSource1Alpha), f3));
+    CHECK(f0 != f1 && f1 != f2 && f2 != f3);
+    CHECK(!mtl_blend_factor_to_native(999u, f0));
+    uint8_t op = 0u;
+    CHECK(!mtl_blend_op_to_native(999u, op));
+
+    /* 3. MRT 8-target pipeline with mixed BGRA8 + RGB10A2 + RGBA16F succeeds; bad format fails. */
+    RenderPipelineDescInput rpd{};
+    rpd.has_vertex_function = true;
+    rpd.vertex_function_type = 1ull;   /* MTLFunctionTypeVertex */
+    rpd.has_fragment_function = true;
+    rpd.fragment_function_type = 2ull; /* MTLFunctionTypeFragment */
+    rpd.color_count = kGfx12MaxColorTargets;
+    for (uint32_t i = 0u; i < kGfx12MaxColorTargets; ++i) {
+        rpd.colors[i].pixel_format = (i == 0u) ? 80u : ((i == 1u) ? 90u : 115u);
+        rpd.colors[i].write_mask = 0xFu;
+        rpd.colors[i].blend_enable = (i == 0u);
+        rpd.colors[i].src_rgb = static_cast<uint64_t>(MtlBlendFactor::Source1Color);
+        rpd.colors[i].dst_rgb = static_cast<uint64_t>(MtlBlendFactor::OneMinusSource1Color);
+    }
+    gm_native_gfx_blend_state_t blends[kGfx12MaxColorTargets] = {};
+    std::string err;
+    CHECK(validate_render_pipeline_desc(rpd, blends, err) == MtlStatus::Ok);
+    rpd.colors[7].pixel_format = 99999u;
+    CHECK(validate_render_pipeline_desc(rpd, blends, err) != MtlStatus::Ok);
+
+    /* 4. Viewport NaN/Inf/zero/negative bounds fail closed. */
+    ViewportInput vp{};
+    vp.width = 64.0; vp.height = 64.0; vp.znear = 0.0; vp.zfar = 1.0;
+    gm_native_gfx_viewport_t out_vp{};
+    CHECK(validate_viewport(vp, false, out_vp, err) == MtlStatus::Ok);
+    vp.width = 0.0;
+    CHECK(validate_viewport(vp, false, out_vp, err) != MtlStatus::Ok);
+    vp.width = std::numeric_limits<double>::quiet_NaN();
+    CHECK(validate_viewport(vp, false, out_vp, err) != MtlStatus::Ok);
+    vp.width = std::numeric_limits<double>::infinity();
+    CHECK(validate_viewport(vp, false, out_vp, err) != MtlStatus::Ok);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -551,6 +606,7 @@ int main() {
     rc |= test_texture_blit_validation();
     rc |= test_vertex_format_table();
     rc |= test_clear_color_all_formats_and_edges();
+    rc |= test_gfx_extensions_dualsrc_mrt_and_viewport_bounds();
     if (rc == 0) {
         std::printf("test_native_m5_gfx_state: PASS (%d tests)\n", g_tests_run);
     }
