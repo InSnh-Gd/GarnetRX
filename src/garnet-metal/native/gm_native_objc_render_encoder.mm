@@ -2009,6 +2009,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     const uint32_t rtArrayLen = _rtArrayLen;
     auto pools = std::move(_pools);
     auto updateFences = std::move(_pendingUpdateFences);
+    for (const auto &ct : colors) {
+        if (ct.enabled && ([ct.texture gmHasIoSurface] || [ct.resolveTexture gmHasIoSurface])) {
+            [_cmdBuf gmMarkIoSurfaceWrite];
+            break;
+        }
+    }
     auto startSamples = std::move(_startSampleTimestamps);
     auto endSamples = std::move(_endSampleTimestamps);
     std::shared_ptr<OcclusionScratchState> occState;
@@ -2368,7 +2374,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             if ([ct.texture gmIsLinear]) {
                 const auto &ll = [ct.texture gmLinearLayout];
                 const auto &td = [ct.texture gmValidatedDesc];
-                if (ct.level < ll.mips.size() && td.bpe > 0u &&
+                if (td.mipmap_levels == 1u && !ll.mips.empty() && td.bpe > 0u &&
                     ll.mips[ct.level].pitch_bytes >= static_cast<uint64_t>(rt.width) * td.bpe) {
                     rt.linear_pitch_pixels = ll.mips[ct.level].pitch_bytes / td.bpe;
                 }
