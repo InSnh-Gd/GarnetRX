@@ -810,7 +810,12 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     const uint32_t resolvedDpRefClkHz =
         rdna4hdmiauto::resolve_dpref_clk_hz(pllReq, dpRefDfs, dtoMod);
 
-    amdgpu::ScopedDfCstateGuard dfCstateGuard(drv->deviceContext());
+    if (!dev) {
+        out.status = rdna4hdmi::HdmiSwitchStatus::SnapshotFailed;
+        return out;
+    }
+    amdgpu::ScopedDfCstateGuard dfCstateGuard(dev);
+    amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
     ScopedHdmiDdcModesetGuard ddcModesetGuard(route.ddcLine);
     HdmiLeaseHolder lease;
     HdmiAuditTag audit {

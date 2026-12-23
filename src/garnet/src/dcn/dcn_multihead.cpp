@@ -2,8 +2,10 @@
 // 2:1 ODM combine register programming (garnet-odm=1), and DP MST planning (garnet-mst=1).
 #include "dcn_multihead.h"
 #include "dcn_internal.hpp"
+#include "GarnetDriver.hpp"
 #include "garnet_display_lease.h"
 #include "amd/amdgpu_asic.h"
+#include "amd/amdgpu_smu.h"
 
 namespace rdna4dcn {
 namespace {
@@ -185,7 +187,11 @@ rdna4det::Status applyMultiHeadCrbPlan(GarnetDriver *owner, const rdna4multi::Mu
 		return rdna4det::kSkippedBudget;
 	}
 	if (bind(owner) != 0u) return rdna4det::kIoError;
+	const auto *dev = owner->deviceContext();
+	if (!dev) return rdna4det::kIoError;
 
+	amdgpu::ScopedDfCstateGuard dfCstateGuard(dev);
+	amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
 	GarnetExclusiveDisplayTxn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) return rdna4det::kIoError;
 

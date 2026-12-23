@@ -212,9 +212,13 @@ void AMDGarnetPrimaryFramebuffer::disarmFams2Locked(GarnetDriver *driver,
 void AMDGarnetPrimaryFramebuffer::configureDetForActivePipe(GarnetDriver *driver, uint32_t targetDetSegs) {
     if (!driver || !fDet0Allowed || rdna4dcn::autoSecondaryIsActive()) return;
     if (rdna4dcn::bind(driver) != 0u) return;
+    auto *dev = driver->deviceContext();
+    if (!dev) return;
     const uint32_t otg = activeOtg();
     const uint32_t segs = targetDetSegs ? targetDetSegs : rdna4det::kTargetDet0Segs;
 
+    amdgpu::ScopedDfCstateGuard dfCstateGuard(dev);
+    amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
     rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
     if (!txn.ok) return;
 
@@ -232,6 +236,12 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(
     if (rdna4dcn::bind(driver) != 0u) return;
 
     if (fUclkFloor == UclkFloor::MayBeLowered && !pinUclkForModesetLocked(driver)) return;
+    auto *dev = driver->deviceContext();
+    if (!dev) return;
+    // Hold DF C-state disallow and GFXOFF wake strictly outside DisplayLeaseGuard / rdna4_display_txn
+    // so live DET/CRB/FAMS2/SubVP mutations never race DF C-state or GFXOFF entry.
+    amdgpu::ScopedDfCstateGuard dfCstateGuard(dev);
+    amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
     if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
         disarmFams2Locked(driver, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/false);
     }
@@ -426,7 +436,11 @@ bool AMDGarnetPrimaryFramebuffer::prepareForSecondaryDisplay(GarnetDriver *drive
 
     // 1. Pin UCLK strictly outside any display lease so SmuSeq never nests inside rdna4_display_txn.
     auto *dev = driver->deviceContext();
-    if (dev && dev->smuOnline &&
+    if (!dev) {
+        IOLockUnlock(fFbLock);
+        return false;
+    }
+    if (dev->smuOnline &&
         (fUclkFloor != UclkFloor::Pinned || amdgpu::smu_uclk_is_unpinned(*dev))) {
         if (!pinUclkForModesetLocked(driver)) {
             IOLockUnlock(fFbLock);
@@ -434,112 +448,115 @@ bool AMDGarnetPrimaryFramebuffer::prepareForSecondaryDisplay(GarnetDriver *drive
         }
     }
 
-    // 2. Disarm FAMS2 / SubVP before shrinking primary DET or activating a second pipe.
-    if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
-        disarmFams2Locked(driver, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/false);
-    }
-    ++fUclkWatchGeneration;
+    // Hold DF C-state disallow and GFXOFF wake strictly outside display leases across FAMS2 disarm,
+    // VRR teardown, and live primary DET shrink so OTG0 VUPDATE never races SMU power-gating.
+    {
+        amdgpu::ScopedDfCstateGuard dfCstateGuard(dev);
+        amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
 
-    // secondarySegs == 0u: UCLK re-pin and FAMS2 disarm only (used before unblanking a
-    // secondary plane whose DET segments are already allocated, even while primary is blanked).
-    if (secondarySegs == 0u) {
-        IOLockUnlock(fFbLock);
-        syncUclkWatchdog();
-        return true;
-    }
-
-    // 2b. Disarm active primary VRR before shrinking DET or activating a secondary display head
-    //     so multi-head CRB/DET updates never race extended VRR vtotal or corrupt secondary bringup.
-    if (rdna4hdmiauto::should_disarm_primary_vrr_for_secondary(fVrr.active) && fActiveOutput.found) {
-        if (rdna4dcn::bind(driver) != 0u) {
-            ok = false;
-        } else {
-            rdna4_display_txn vrrTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-            if (!vrrTxn.ok) {
-                ok = false;
-            } else {
-                PrimaryHwCookie vrrCookie {
-                    driver, &fActiveOutput, "primaryfb-sec-vrr-off", fMaxDispClkKhz, fMaxDppClkKhz
-                };
-                const rdna4modeset::Hw msHw = make_modeset_hw(&vrrCookie);
-                rdna4edidmodes::DetailedTiming cur {};
-                const uint32_t vTot = rdna4fbprimary::modeForId(fModes, fCurrentMode, &cur)
-                                          ? static_cast<uint32_t>(cur.vTotal())
-                                          : 0u;
-                if (fActiveOutput.isDp && fActiveOutput.auxValid) {
-                    const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
-                    rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
-                    if (auxTxn.held()) {
-                        rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
-                        rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, "secondary-display");
-                        rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
-                    } else {
-                        rdna4aux::ActiveOutput noAuxOut = fActiveOutput;
-                        noAuxOut.auxValid = false;
-                        rdna4dcn::vrrTeardown(this, fVrr, msHw, noAuxOut, vTot, "secondary-display");
-                    }
-                } else {
-                    rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, "secondary-display");
-                }
-            }
+        // 2. Disarm FAMS2 / SubVP before shrinking primary DET or activating a second pipe.
+        if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
+            disarmFams2Locked(driver, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/false);
         }
-    }
+        ++fUclkWatchGeneration;
 
-    // 3. Shrink expanded single-monitor DET / Inline DCC COMPBUF if needed so primary + secondary fit within 21 CRB segs.
-    const uint32_t otg = activeOtg();
-    if (ok && otg < rdna4det::kNumPipes && rdna4dcn::bind(driver) == 0u) {
-        PrimaryLeaseHolder lease(getRegistryEntryID());
-        if (!lease.ensure()) {
-            RDNA4LOG("primary-fb: prepare for secondary deferred (display lease busy, otg=%u)", otg);
-            ok = false;
-        } else {
-            PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-sec-prep",
-                                     fMaxDispClkKhz, fMaxDppClkKhz, &lease };
-            const rdna4det::Hw detHw = make_det_hw(&cookie);
-            const uint32_t optcSrc = detHw.rdSeg2(
-                detHw.cookie, rdna4det::kSeg2Optc0DataSrcSel + otg * rdna4det::kSeg2OdmStride);
-            const rdna4hdmiauto::PrimaryPipeTopology topo =
-                rdna4hdmiauto::decode_primary_pipe_topology(otg, optcSrc);
-            const uint32_t priPipe = (topo.primaryPipe < rdna4det::kNumPipes) ? topo.primaryPipe : otg;
-            const uint32_t priDetRaw = detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2Det0Ctrl + priPipe);
-            const uint32_t partnerDetRaw = topo.odmActive
-                ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2Det0Ctrl + topo.partnerPipe)
-                : 0u;
-            const uint32_t compRaw = detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2CompbufCtrl);
-            const uint32_t secReq = (secondarySegs >= rdna4hdmiauto::kMinSecondaryDetSegs)
-                ? secondarySegs : rdna4hdmiauto::kMinSecondaryDetSegs;
-
-            const rdna4hdmiauto::PrimaryDetShrinkPlan shrink =
-                rdna4hdmiauto::plan_primary_det_shrink_for_secondary(
-                    priPipe, priDetRaw, topo.odmActive, topo.partnerPipe, partnerDetRaw,
-                    compRaw, secReq, rdna4hdmiauto::kMinPrimaryDetSegs);
-            if (!shrink.feasible) {
-                RDNA4LOG("primary-fb: cannot shrink DET%u for secondary display "
-                         "(pri=%#010x partner=%#010x odm=%u compbuf=%#010x)",
-                         priPipe, priDetRaw, partnerDetRaw, topo.odmActive ? 1u : 0u, compRaw);
-                ok = false;
-            } else if (shrink.needsShrink) {
-                rdna4det::DetDiag diag {};
-                const rdna4det::Status st = rdna4det::program_multi_pipe_det(
-                    detHw, shrink.crbPlan, rdna4det::kDetPollBudgetUs, &diag);
-                if (st != rdna4det::kOk) {
-                    RDNA4LOG("primary-fb: DET%u shrink for secondary failed status=%u block=%u "
-                             "target=%u raw=%#x->%#x compbuf=%#x",
-                             priPipe, static_cast<unsigned>(st), diag.failedBlock, diag.targetSegs,
-                             diag.rawBefore, diag.rawAfter, diag.compbufAfter);
+        // secondarySegs == 0u: UCLK re-pin and FAMS2 disarm only (used before unblanking a
+        // secondary plane whose DET segments are already allocated, even while primary is blanked).
+        if (secondarySegs != 0u) {
+            // 2b. Disarm active primary VRR before shrinking DET or activating a secondary display head
+            //     so multi-head CRB/DET updates never race extended VRR vtotal or corrupt secondary bringup.
+            if (rdna4hdmiauto::should_disarm_primary_vrr_for_secondary(fVrr.active) && fActiveOutput.found) {
+                if (rdna4dcn::bind(driver) != 0u) {
                     ok = false;
                 } else {
-                    fDet0Expanded = (shrink.targetPrimarySegs >= rdna4det::kTargetDet0Segs);
-                    fFams2.mainDetSegs = shrink.targetPrimarySegs;
-                    RDNA4LOG("primary-fb: shrank DET%u for secondary display -> %u segs "
-                             "(partner=%u compbuf=%u)",
-                             priPipe, shrink.targetPrimarySegs, shrink.targetPartnerSegs,
-                             shrink.compbufSegs);
+                    rdna4_display_txn vrrTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+                    if (!vrrTxn.ok) {
+                        ok = false;
+                    } else {
+                        PrimaryHwCookie vrrCookie {
+                            driver, &fActiveOutput, "primaryfb-sec-vrr-off", fMaxDispClkKhz, fMaxDppClkKhz
+                        };
+                        const rdna4modeset::Hw msHw = make_modeset_hw(&vrrCookie);
+                        rdna4edidmodes::DetailedTiming cur {};
+                        const uint32_t vTot = rdna4fbprimary::modeForId(fModes, fCurrentMode, &cur)
+                                                  ? static_cast<uint32_t>(cur.vTotal())
+                                                  : 0u;
+                        if (fActiveOutput.isDp && fActiveOutput.auxValid) {
+                            const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
+                            rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
+                            if (auxTxn.held()) {
+                                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                                rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, "secondary-display");
+                                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+                            } else {
+                                rdna4aux::ActiveOutput noAuxOut = fActiveOutput;
+                                noAuxOut.auxValid = false;
+                                rdna4dcn::vrrTeardown(this, fVrr, msHw, noAuxOut, vTot, "secondary-display");
+                            }
+                        } else {
+                            rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, "secondary-display");
+                        }
+                    }
                 }
             }
+
+            // 3. Shrink expanded single-monitor DET / Inline DCC COMPBUF if needed so primary + secondary fit within 21 CRB segs.
+            const uint32_t otg = activeOtg();
+            if (ok && otg < rdna4det::kNumPipes && rdna4dcn::bind(driver) == 0u) {
+                PrimaryLeaseHolder lease(getRegistryEntryID());
+                if (!lease.ensure()) {
+                    RDNA4LOG("primary-fb: prepare for secondary deferred (display lease busy, otg=%u)", otg);
+                    ok = false;
+                } else {
+                    PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-sec-prep",
+                                             fMaxDispClkKhz, fMaxDppClkKhz, &lease };
+                    const rdna4det::Hw detHw = make_det_hw(&cookie);
+                    const uint32_t optcSrc = detHw.rdSeg2(
+                        detHw.cookie, rdna4det::kSeg2Optc0DataSrcSel + otg * rdna4det::kSeg2OdmStride);
+                    const rdna4hdmiauto::PrimaryPipeTopology topo =
+                        rdna4hdmiauto::decode_primary_pipe_topology(otg, optcSrc);
+                    const uint32_t priPipe = (topo.primaryPipe < rdna4det::kNumPipes) ? topo.primaryPipe : otg;
+                    const uint32_t priDetRaw = detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2Det0Ctrl + priPipe);
+                    const uint32_t partnerDetRaw = topo.odmActive
+                        ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2Det0Ctrl + topo.partnerPipe)
+                        : 0u;
+                    const uint32_t compRaw = detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2CompbufCtrl);
+                    const uint32_t secReq = (secondarySegs >= rdna4hdmiauto::kMinSecondaryDetSegs)
+                        ? secondarySegs : rdna4hdmiauto::kMinSecondaryDetSegs;
+
+                    const rdna4hdmiauto::PrimaryDetShrinkPlan shrink =
+                        rdna4hdmiauto::plan_primary_det_shrink_for_secondary(
+                            priPipe, priDetRaw, topo.odmActive, topo.partnerPipe, partnerDetRaw,
+                            compRaw, secReq, rdna4hdmiauto::kMinPrimaryDetSegs);
+                    if (!shrink.feasible) {
+                        RDNA4LOG("primary-fb: cannot shrink DET%u for secondary display "
+                                 "(pri=%#010x partner=%#010x odm=%u compbuf=%#010x)",
+                                 priPipe, priDetRaw, partnerDetRaw, topo.odmActive ? 1u : 0u, compRaw);
+                        ok = false;
+                    } else if (shrink.needsShrink) {
+                        rdna4det::DetDiag diag {};
+                        const rdna4det::Status st = rdna4det::program_multi_pipe_det(
+                            detHw, shrink.crbPlan, rdna4det::kDetPollBudgetUs, &diag);
+                        if (st != rdna4det::kOk) {
+                            RDNA4LOG("primary-fb: DET%u shrink for secondary failed status=%u block=%u "
+                                     "target=%u raw=%#x->%#x compbuf=%#x",
+                                     priPipe, static_cast<unsigned>(st), diag.failedBlock, diag.targetSegs,
+                                     diag.rawBefore, diag.rawAfter, diag.compbufAfter);
+                            ok = false;
+                        } else {
+                            fDet0Expanded = (shrink.targetPrimarySegs >= rdna4det::kTargetDet0Segs);
+                            fFams2.mainDetSegs = shrink.targetPrimarySegs;
+                            RDNA4LOG("primary-fb: shrank DET%u for secondary display -> %u segs "
+                                     "(partner=%u compbuf=%u)",
+                                     priPipe, shrink.targetPrimarySegs, shrink.targetPartnerSegs,
+                                     shrink.compbufSegs);
+                        }
+                    }
+                }
+            } else {
+                ok = false;
+            }
         }
-    } else {
-        ok = false;
     }
 
     IOLockUnlock(fFbLock);
