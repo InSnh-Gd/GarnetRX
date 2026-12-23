@@ -647,6 +647,8 @@ static bool probe_host_range_readonly(const void *ptr,
     BOOL _aliasable;
     void *_noCopyUserPtr;
     void (^_noCopyDeallocator)(void *, NSUInteger);
+    gm::native::NativePurgeableTracker _purgeableState;
+    std::mutex _purgeableMu;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -899,6 +901,12 @@ static bool probe_host_range_readonly(const void *ptr,
 
 - (BOOL)isAliasable {
     return _aliasable;
+}
+
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    std::lock_guard<std::mutex> lock(_purgeableMu);
+    return static_cast<MTLPurgeableState>(
+        _purgeableState.set_state(static_cast<uint32_t>(state)));
 }
 
 - (BOOL)doesAliasResource:(id)resource {

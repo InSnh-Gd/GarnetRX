@@ -92,6 +92,7 @@ __attribute__((visibility("hidden")))
 
 - (void)makeAliasable;
 - (BOOL)isAliasable;
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state;
 
 - (void)replaceRegion:(MTLRegion)region
           mipmapLevel:(NSUInteger)level
@@ -135,6 +136,7 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmIsLinear;
 - (BOOL)gmHasIoSurface;
 - (BOOL)gmIsIoAccelVram;
+- (BOOL)gmIsIoSurfaceHostImport;
 - (BOOL)gmConsumeIoAccelNeedsGl2Inv;
 - (BOOL)gmSyncIoAccelSeedWithSkipPageon:(BOOL)skipPageon
                                forWrite:(BOOL)forWrite

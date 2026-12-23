@@ -77,7 +77,14 @@
 }
 
 - (void)gmCompletePresentAtTime:(CFTimeInterval)presentationTime {
-    if ([_texture gmHasIoSurface]) {
+    const auto syncMode = gm::native::resolve_drawable_present_sync_mode(
+        [_texture gmHasIoSurface] != NO,
+        [_texture gmIsIoAccelVram] != NO,
+        [_texture gmIsIoSurfaceHostImport] != NO);
+    if (syncMode == gm::native::DrawablePresentSyncMode::IoAccelVramPublishOnly) {
+        [_texture gmPublishIoAccelWriteWithError:nil];
+    } else if (syncMode == gm::native::DrawablePresentSyncMode::LinearMirrorCopy &&
+               [_texture gmHasIoSurface]) {
         [_texture gmSyncToIoSurfaceWithError:nil];
     }
 

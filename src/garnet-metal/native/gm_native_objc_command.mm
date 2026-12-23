@@ -108,6 +108,7 @@ struct PendingAsyncCompletion {
     std::vector<GarnetNativeEvent *> kernelSignaledEvents;
     std::vector<std::pair<GarnetNativeEvent *, uint64_t>> hostSignalEvents;
     std::vector<std::pair<GarnetNativeFence *, uint64_t>> hostSignalFences;
+    std::vector<GarnetNativeTexture *> iosurfaceWriteSyncTextures;
     uint64_t timeoutNS = 10000000000ull;
 };
 
@@ -1358,6 +1359,9 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     for (const auto &p : pending.hostSignalFences) {
         if (p.first) [p.first gmMarkCompletedGeneration:p.second];
     }
+    for (GarnetNativeTexture *tex : pending.iosurfaceWriteSyncTextures) {
+        if (tex) (void)[tex gmSyncToIoSurfaceWithError:nil];
+    }
 }
 
 - (NSError * _Nullable)gmSubmitBatches:(gm::native::mtl::PendingAsyncCompletion &)outPending {
@@ -1506,6 +1510,7 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
         outPending.kernelSignaledEvents.clear();
         outPending.hostSignalEvents.clear();
         outPending.hostSignalFences.clear();
+        outPending.iosurfaceWriteSyncTextures.clear();
         return werr;
     };
 
@@ -1713,6 +1718,52 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
             // image views with the conservative per-dispatch cache barrier.
             if (std::any_of(specs.begin(), specs.end(), [](const auto &d) { return d.custom_stage_table_va != 0; }))
                 opts.hazard_track_override = 0;
+
+            /* Prepare IOSurface textures bound to compute dispatches (outside runnerMutex):
+             * - ioaccel_vram: SYNC_SEED (+ FOR_WRITE when written), PAGEON_DONE -> GL2_INV,
+             *   and defer PUBLISH_WRITE to retirement via iosurfaceWriteSyncTextures.
+             * - host_import: retain until retirement and force synchronous wait on writes
+             *   per docs/INVARIANTS.md (never unlock/return before GPU retires).
+             * - linear mirror: sync from IOSurface before reads and sync back on retirement. */
+            for (const auto &item : batch.dispatches) {
+                for (GarnetNativeTexture *tex : item.textures) {
+                    if (!tex || ![tex gmHasIoSurface]) continue;
+                    retainObj(tex);
+                    const bool isWrite =
+                        std::find(item.writtenTextures.begin(), item.writtenTextures.end(), tex) !=
+                        item.writtenTextures.end();
+                    if ([tex gmIsIoAccelVram]) {
+                        (void)[tex gmSyncIoAccelSeedWithSkipPageon:NO forWrite:(isWrite ? YES : NO) error:nil];
+                        if ([tex gmConsumeIoAccelNeedsGl2Inv]) {
+                            opts.skip_start_barrier = false;
+                        }
+                        if (isWrite &&
+                            std::find(outPending.iosurfaceWriteSyncTextures.begin(),
+                                      outPending.iosurfaceWriteSyncTextures.end(), tex) ==
+                                outPending.iosurfaceWriteSyncTextures.end()) {
+                            outPending.iosurfaceWriteSyncTextures.push_back(tex);
+                        }
+                    } else if ([tex gmIsIoSurfaceHostImport]) {
+                        if (isWrite) {
+                            opts.force_sync_wait = true;
+                            if (std::find(outPending.iosurfaceWriteSyncTextures.begin(),
+                                          outPending.iosurfaceWriteSyncTextures.end(), tex) ==
+                                outPending.iosurfaceWriteSyncTextures.end()) {
+                                outPending.iosurfaceWriteSyncTextures.push_back(tex);
+                            }
+                        }
+                    } else {
+                        (void)[tex gmSyncFromIoSurfaceWithError:nil];
+                        if (isWrite &&
+                            std::find(outPending.iosurfaceWriteSyncTextures.begin(),
+                                      outPending.iosurfaceWriteSyncTextures.end(), tex) ==
+                                outPending.iosurfaceWriteSyncTextures.end()) {
+                            outPending.iosurfaceWriteSyncTextures.push_back(tex);
+                        }
+                    }
+                }
+            }
+
             opts.waits.swap(computeKernelWaits);
 
             /* Fuse immediately preceding and trailing SampleTimestamp batches into this
@@ -2417,6 +2468,16 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
                 holdIn.has_event_segments = true;
                 holdIn.has_pending_waits = true;
                 hasUnsatisfiedWait = true;
+            } else if (b.kind == gm::native::mtl::ExecBatchKind::ComputeDispatches) {
+                for (const auto &d : b.dispatches) {
+                    for (GarnetNativeTexture *t : d.writtenTextures) {
+                        if (t && [t gmHasIoSurface]) {
+                            holdIn.has_ios_writes = true;
+                            break;
+                        }
+                    }
+                    if (holdIn.has_ios_writes) break;
+                }
             } else if (b.kind == gm::native::mtl::ExecBatchKind::External ||
                        b.kind == gm::native::mtl::ExecBatchKind::RenderPass ||
                        b.kind == gm::native::mtl::ExecBatchKind::AsyncWork) {

@@ -739,6 +739,42 @@ private:
     PureVramRecyclePool *pool_  = nullptr;
 };
 
+/* ---- MTLPurgeableState lifecycle state machine ---- */
+
+enum class NativePurgeableState : uint32_t {
+    KeepCurrent = 1u,
+    NonVolatile = 2u,
+    Volatile    = 3u,
+    Empty       = 4u,
+};
+
+struct NativePurgeableTracker {
+    NativePurgeableState state = NativePurgeableState::NonVolatile;
+
+    /* Metal setPurgeableState: contract:
+     * - Returns the previous state.
+     * - KeepCurrent (1) queries without modifying state and is never stored.
+     * - NonVolatile (2) <-> Volatile (3) -> Empty (4); once Empty, contents are
+     *   discarded so state remains Empty.
+     * - Any invalid enum value fails closed (leaves state unchanged, returns current). */
+    NativePurgeableState set_state(uint32_t requested_raw) {
+        const NativePurgeableState prev = state;
+        if (requested_raw == static_cast<uint32_t>(NativePurgeableState::KeepCurrent)) {
+            return prev;
+        }
+        if (requested_raw != static_cast<uint32_t>(NativePurgeableState::NonVolatile) &&
+            requested_raw != static_cast<uint32_t>(NativePurgeableState::Volatile) &&
+            requested_raw != static_cast<uint32_t>(NativePurgeableState::Empty)) {
+            return prev;
+        }
+        if (state == NativePurgeableState::Empty) {
+            return prev;
+        }
+        state = static_cast<NativePurgeableState>(requested_raw);
+        return prev;
+    }
+};
+
 } // namespace gm::native
 
 #endif /* GARNET_METAL_NATIVE_GM_NATIVE_MEM_H */

@@ -737,6 +737,65 @@ inline bool validate_ioaccel_vram_layout_bounds(bool is_linear,
     return true;
 }
 
+/* Pure-C++ eligibility check for multi-plane / unaligned IOSurface host_import NoCopy
+ * fallback: requires non-null page-aligned base address, 256B GFX12 linear row pitch,
+ * and alloc_size <= 256 MiB (kMaxHostImportSpanBytes). */
+inline bool iosurface_host_import_eligible(uint64_t alloc_size,
+                                           uint32_t bytes_per_row,
+                                           uintptr_t base_addr) {
+    if (base_addr == 0u || (base_addr % kPageBytes) != 0u) {
+        return false;
+    }
+    if (alloc_size == 0ull || alloc_size > kMaxHostImportSpanBytes) {
+        return false;
+    }
+    if (bytes_per_row == 0u || (bytes_per_row % 256u) != 0u) {
+        return false;
+    }
+    return true;
+}
+
+/* Full host_import fallback gate: never bypass IoSurfaceBackingPath::Rejected
+ * (e.g. ProtectedSurface) and require bytes_per_row divisible by bpe. */
+inline bool iosurface_host_import_allowed(IoSurfaceBackingPath plan_path,
+                                          uint64_t alloc_size,
+                                          uint32_t bytes_per_row,
+                                          uint32_t bpe,
+                                          uintptr_t base_addr) {
+    if (plan_path == IoSurfaceBackingPath::Rejected || bpe == 0u || (bytes_per_row % bpe) != 0u) {
+        return false;
+    }
+    return iosurface_host_import_eligible(alloc_size, bytes_per_row, base_addr);
+}
+
+/* Non-ioaccel_vram IOSurface linear mirror BOs strictly stay in GTT (never WC BAR0 VRAM)
+ * on both Full-BAR and Small-BAR to prevent Issue #21 WC BAR0 CPU readback cliffs. */
+inline constexpr bool iosurface_mirror_uses_gtt_only(BarClass /*bar_class*/) {
+    return true;
+}
+
+enum class DrawablePresentSyncMode : uint8_t {
+    LinearMirrorCopy       = 0u,
+    IoAccelVramPublishOnly = 1u,
+    HostImportZeroCopy     = 2u,
+};
+
+inline constexpr DrawablePresentSyncMode resolve_drawable_present_sync_mode(
+    bool has_iosurface,
+    bool is_ioaccel_vram,
+    bool is_host_import) {
+    if (!has_iosurface) {
+        return DrawablePresentSyncMode::LinearMirrorCopy;
+    }
+    if (is_ioaccel_vram) {
+        return DrawablePresentSyncMode::IoAccelVramPublishOnly;
+    }
+    if (is_host_import) {
+        return DrawablePresentSyncMode::HostImportZeroCopy;
+    }
+    return DrawablePresentSyncMode::LinearMirrorCopy;
+}
+
 /* ---- WindowServer commitAndHold Semantics & Bounded 1 ms Flush Queue ---- */
 
 inline constexpr uint64_t kHeldCbFlushTimeoutNs = 1000000ull; /* 1 ms */

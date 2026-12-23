@@ -570,7 +570,7 @@ struct SlotBinding {
         }
         GarnetNativeTexture *tex = static_cast<GarnetNativeTexture *>(texObject);
         if (!tex || tex.textureType != MTLTextureType2D || tex.sampleCount != 1 || tex.framebufferOnly ||
-            tex.iosurface || [tex isAliasable] || [tex.parentTexture isAliasable] ||
+            [tex isAliasable] || [tex.parentTexture isAliasable] ||
             (tex.usage && (tex.usage & required) != required) ||
             ((access & 2) && ([tex gmValidatedDesc].is_depth || [tex gmValidatedDesc].is_stencil)))
             return make_native_objc_error(5, [NSString stringWithFormat:@"missing or incompatible texture %zu", i]);
@@ -579,6 +579,9 @@ struct SlotBinding {
             !write_texture_descriptor(table.bytes, sizeof(table.bytes), i, desc))
             return error ?: make_native_objc_error(4, @"invalid compute texture descriptor");
         item.textures.push_back(tex);
+        if (access & 2) {
+            item.writtenTextures.push_back(tex);
+        }
     }
     for (size_t i = 0; i < kNativeComputeSampDescLimit; ++i) {
         if (!(resources.samplerMask & (1u << i))) continue;

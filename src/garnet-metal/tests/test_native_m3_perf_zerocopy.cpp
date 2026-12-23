@@ -21,6 +21,7 @@
 #include "native/gm_native_compute_runner.h"
 #include "native/gm_native_gfx_runner.h"
 #include "native/gm_native_iosurface.h"
+#include "native/gm_native_mtl_gfx_state.h"
 #include "native/gm_native_hazard.h"
 #include "native/gm_native_hybrid_blit.h"
 #include "native/gm_native_render_arena.h"
@@ -1681,6 +1682,83 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
           "PrePassGl2Inv: render pass with emit_pre_pass_gl2_inv encodes cleanly");
     CHECK(r_inv.oracle.acquire_mem_pkts == r_no_inv.oracle.acquire_mem_pkts + 1u,
           "PrePassGl2Inv: emit_pre_pass_gl2_inv emits exactly one pre-pass GL2_INV ACQUIRE_MEM");
+
+    /* 6. Issue #21 GttOnly mirror placement + host_import fallback eligibility. */
+    CHECK(iosurface_mirror_uses_gtt_only(BarClass::FullBar) &&
+              iosurface_mirror_uses_gtt_only(BarClass::SmallBar),
+          "MirrorPlacement: IOSurface linear mirror strictly stays GttOnly on Full-BAR and Small-BAR");
+    CHECK(iosurface_host_import_eligible(4096ull * 1024ull, 1024u, 0x100000ull),
+          "HostImportFallback: page-aligned, 256B pitch, <= 256 MiB eligible");
+    CHECK(!iosurface_host_import_eligible(4096ull * 1024ull, 1024u, 0x100040ull),
+          "HostImportFallback: non-page-aligned base rejected");
+    CHECK(!iosurface_host_import_eligible(4096ull * 1024ull, 300u, 0x100000ull),
+          "HostImportFallback: non-256B-aligned bytes_per_row rejected");
+    CHECK(!iosurface_host_import_eligible(kMaxHostImportSpanBytes + 4096ull, 1024u, 0x100000ull),
+          "HostImportFallback: > 256 MiB alloc_size rejected");
+    CHECK(!iosurface_host_import_eligible(0ull, 1024u, 0x100000ull),
+          "HostImportFallback: zero alloc_size rejected");
+    CHECK(!iosurface_host_import_allowed(
+              IoSurfaceBackingPath::Rejected, 4096ull * 1024ull, 1024u, 4u, 0x100000ull),
+          "HostImportFallback: Rejected (e.g. ProtectedSurface) never bypasses into host_import");
+    CHECK(!iosurface_host_import_allowed(
+              IoSurfaceBackingPath::HostImport, 4096ull * 1024ull, 256u, 3u, 0x100000ull),
+          "HostImportFallback: bytes_per_row not divisible by bpe rejected");
+    CHECK(iosurface_host_import_allowed(
+              IoSurfaceBackingPath::HostImport, 4096ull * 1024ull, 1024u, 4u, 0x100000ull),
+          "HostImportFallback: non-Rejected page/256B/bpe aligned <= 256 MiB allowed");
+
+    /* 7. SkyLight / X6000 alignment query helpers. */
+    CHECK(gm::native::mtl::native_iosurface_texture_alignment_bytes(false) == 16u &&
+              gm::native::mtl::native_iosurface_texture_alignment_bytes(true) == 16u,
+          "Alignment: iosurfaceTextureAlignmentBytes == 16 (RW & RO)");
+    CHECK(gm::native::mtl::native_min_linear_texture_alignment_for_bpe(4u) == 256u &&
+              gm::native::mtl::native_min_linear_texture_alignment_for_bpe(16u) == 256u &&
+              gm::native::mtl::native_min_texture_buffer_alignment_for_bpe(4u) == 256u,
+          "Alignment: minimumLinearTextureAlignment / minimumTextureBufferAlignment == 256");
+
+    /* 8. NativePurgeableTracker full transition matrix (KeepCurrent, NonVolatile <-> Volatile -> Empty, invalid). */
+    NativePurgeableTracker pt{};
+    CHECK(pt.state == NativePurgeableState::NonVolatile,
+          "Purgeable: starts NonVolatile");
+    CHECK(pt.set_state(static_cast<uint32_t>(NativePurgeableState::KeepCurrent)) ==
+                  NativePurgeableState::NonVolatile &&
+              pt.state == NativePurgeableState::NonVolatile,
+          "Purgeable: KeepCurrent queries without mutating state");
+    CHECK(pt.set_state(static_cast<uint32_t>(NativePurgeableState::Volatile)) ==
+                  NativePurgeableState::NonVolatile &&
+              pt.state == NativePurgeableState::Volatile,
+          "Purgeable: NonVolatile -> Volatile returns NonVolatile");
+    CHECK(pt.set_state(static_cast<uint32_t>(NativePurgeableState::KeepCurrent)) ==
+                  NativePurgeableState::Volatile &&
+              pt.state == NativePurgeableState::Volatile,
+          "Purgeable: KeepCurrent never stored as state");
+    CHECK(pt.set_state(0u) == NativePurgeableState::Volatile &&
+              pt.set_state(99u) == NativePurgeableState::Volatile &&
+              pt.state == NativePurgeableState::Volatile,
+          "Purgeable: invalid enum values fail closed and preserve Volatile");
+    CHECK(pt.set_state(static_cast<uint32_t>(NativePurgeableState::NonVolatile)) ==
+                  NativePurgeableState::Volatile &&
+              pt.state == NativePurgeableState::NonVolatile,
+          "Purgeable: Volatile -> NonVolatile returns Volatile");
+    CHECK(pt.set_state(static_cast<uint32_t>(NativePurgeableState::Empty)) ==
+                  NativePurgeableState::NonVolatile &&
+              pt.state == NativePurgeableState::Empty,
+          "Purgeable: NonVolatile -> Empty returns NonVolatile");
+    CHECK(pt.set_state(static_cast<uint32_t>(NativePurgeableState::NonVolatile)) ==
+                  NativePurgeableState::Empty &&
+              pt.state == NativePurgeableState::Empty,
+          "Purgeable: Empty stays Empty on NonVolatile request");
+
+    /* 9. Drawable present sync mode selection. */
+    CHECK(resolve_drawable_present_sync_mode(true, true, false) ==
+              DrawablePresentSyncMode::IoAccelVramPublishOnly,
+          "DrawablePresent: ioaccel_vram selects publish-only (no CPU memcpy)");
+    CHECK(resolve_drawable_present_sync_mode(true, false, true) ==
+              DrawablePresentSyncMode::HostImportZeroCopy,
+          "DrawablePresent: host_import skips CPU memcpy");
+    CHECK(resolve_drawable_present_sync_mode(true, false, false) ==
+              DrawablePresentSyncMode::LinearMirrorCopy,
+          "DrawablePresent: linear mirror retains CPU sync");
 }
 
 } // namespace

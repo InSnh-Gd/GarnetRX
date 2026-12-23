@@ -225,6 +225,22 @@ struct LinearTexLayout {
 
 uint32_t tex_max_mip_levels(uint32_t w, uint32_t h, uint32_t d);
 
+/* SkyLight / WindowServer / X6000 alignment query constants & helpers (docs/INVARIANTS.md). */
+inline constexpr uint32_t kNativeIoSurfaceTextureAlignmentBytes = 16u;
+inline constexpr uint32_t kNativeMinLinearTextureAlignmentBytes = 256u;
+
+inline constexpr uint32_t native_iosurface_texture_alignment_bytes(bool /*read_only*/ = false) {
+    return kNativeIoSurfaceTextureAlignmentBytes;
+}
+
+inline constexpr uint32_t native_min_linear_texture_alignment_for_bpe(uint32_t bpe) {
+    return (bpe > kNativeMinLinearTextureAlignmentBytes) ? bpe : kNativeMinLinearTextureAlignmentBytes;
+}
+
+inline constexpr uint32_t native_min_texture_buffer_alignment_for_bpe(uint32_t bpe) {
+    return (bpe > kNativeMinLinearTextureAlignmentBytes) ? bpe : kNativeMinLinearTextureAlignmentBytes;
+}
+
 MtlStatus validate_texture_desc(const TexDescInput &in,
                                 uint64_t max_device_bytes,
                                 ValidatedTexDesc &out,

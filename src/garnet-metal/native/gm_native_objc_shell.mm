@@ -1796,6 +1796,39 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
     return res;
 }
 
+/* SkyLight / WindowServer / X6000 alignment selectors (docs/INVARIANTS.md). */
+- (NSUInteger)iosurfaceTextureAlignmentBytes {
+    return static_cast<NSUInteger>(gm::native::mtl::native_iosurface_texture_alignment_bytes(false));
+}
+
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {
+    return static_cast<NSUInteger>(gm::native::mtl::native_iosurface_texture_alignment_bytes(true));
+}
+
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
+    const auto *traits = gm::native::mtl::lookup_mtl_format_traits(static_cast<uint32_t>(format));
+    const uint32_t bpe = traits ? static_cast<uint32_t>(traits->bpe) : 0u;
+    return static_cast<NSUInteger>(gm::native::mtl::native_min_linear_texture_alignment_for_bpe(bpe));
+}
+
+- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
+    const auto *traits = gm::native::mtl::lookup_mtl_format_traits(static_cast<uint32_t>(format));
+    const uint32_t bpe = traits ? static_cast<uint32_t>(traits->bpe) : 0u;
+    return static_cast<NSUInteger>(gm::native::mtl::native_min_texture_buffer_alignment_for_bpe(bpe));
+}
+
+- (NSUInteger)minLinearTexturePitchAlignmentForDescriptor:(id)desc
+                                        mustMatchExactly:(NSUInteger *)mustMatchExactly {
+    if (mustMatchExactly) {
+        *mustMatchExactly = 0u;
+    }
+    MTLPixelFormat pf = MTLPixelFormatBGRA8Unorm;
+    if (desc && [desc respondsToSelector:@selector(pixelFormat)]) {
+        pf = [(MTLTextureDescriptor *)desc pixelFormat];
+    }
+    return [self minimumLinearTextureAlignmentForPixelFormat:pf];
+}
+
 - (nullable id)newEvent {
     if (!_core || !_ready) {
         return nil;

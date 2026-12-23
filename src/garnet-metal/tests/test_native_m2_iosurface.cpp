@@ -1016,6 +1016,20 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     st.note_cpu_sync_completed();
     CHECK(!st.requires_cpu_read_sync());
 
+    /* 6. Issue #21 GttOnly mirror placement, host_import fallback eligibility, and drawable present mode. */
+    CHECK(iosurface_mirror_uses_gtt_only(BarClass::FullBar));
+    CHECK(iosurface_mirror_uses_gtt_only(BarClass::SmallBar));
+    CHECK(iosurface_host_import_eligible(4096ull * 1024ull, 1024u, 0x100000ull));
+    CHECK(!iosurface_host_import_eligible(4096ull * 1024ull, 1024u, 0x100040ull));
+    CHECK(!iosurface_host_import_eligible(4096ull * 1024ull, 300u, 0x100000ull));
+    CHECK(!iosurface_host_import_eligible(kMaxHostImportSpanBytes + 4096ull, 1024u, 0x100000ull));
+    CHECK(resolve_drawable_present_sync_mode(true, true, false) ==
+          DrawablePresentSyncMode::IoAccelVramPublishOnly);
+    CHECK(resolve_drawable_present_sync_mode(true, false, true) ==
+          DrawablePresentSyncMode::HostImportZeroCopy);
+    CHECK(resolve_drawable_present_sync_mode(true, false, false) ==
+          DrawablePresentSyncMode::LinearMirrorCopy);
+
     ++g_suites_passed;
     return 0;
 }

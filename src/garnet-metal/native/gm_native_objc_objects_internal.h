@@ -64,6 +64,7 @@ struct ComputeDispatchItem {
     std::vector<GarnetNativeBuffer *> retainedBuffers;
     uint64_t imageTableVA = 0;
     std::vector<GarnetNativeTexture *> textures;
+    std::vector<GarnetNativeTexture *> writtenTextures;
     std::vector<GarnetNativeSparseTexture *> sparseTextures;
     uint32_t dynamicLdsBytes = 0u;
 };
