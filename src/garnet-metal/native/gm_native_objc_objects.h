@@ -98,6 +98,11 @@ struct GarnetDeviceCore {
     /* Cached GFX12 Private instanceDescriptorBuffer transpose kernel (guarded by runnerMutex). */
     gm::native::NativeCompiledKernel metaRtInstanceTranspose = {};
     bool metaRtInstanceTransposeReady = false;
+    /* Cached GFX12 vectorized 16B/lane buffer copy/fill meta kernels (guarded by runnerMutex). */
+    gm::native::NativeCompiledKernel metaBufferCopy = {};
+    gm::native::NativeCompiledKernel metaBufferFill = {};
+    bool metaBufferCopyReady = false;
+    bool metaBufferFillReady = false;
     gm::native::NativeSurfaceContext surfaceCtx;
     bool surfaceCtxReady = false;
     gm::native::NativeIoAccelNegCache ioAccelNegCache;

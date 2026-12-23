@@ -1139,6 +1139,210 @@ static inline uint64_t gm_native_sdma7_next_const_fill_chunk(uint64_t rem_bytes)
                : aligned;
 }
 
+/* ---- Built-In Compute Meta-Shader Buffer Copy/Fill Policy & ABI Helpers ---- */
+
+#define GM_NATIVE_COMPUTE_BLIT_DEFAULT_MIN_BYTES (256ull * 1024ull)
+#define GM_NATIVE_COMPUTE_BLIT_BYTES_PER_WG      1024ull /* 64 lanes * 16B/lane */
+
+typedef struct gm_native_compute_blit_config {
+    bool     enabled;
+    uint64_t min_bytes;
+} gm_native_compute_blit_config_t;
+
+static inline gm_native_compute_blit_config_t gm_native_compute_blit_config_from_env(
+    const char *env_enable,
+    const char *env_min_bytes) {
+    gm_native_compute_blit_config_t cfg;
+    cfg.enabled = true;
+    cfg.min_bytes = GM_NATIVE_COMPUTE_BLIT_DEFAULT_MIN_BYTES;
+    if (env_enable && env_enable[0] != '\0') {
+        if (strcmp(env_enable, "0") == 0 || strcmp(env_enable, "false") == 0 ||
+            strcmp(env_enable, "FALSE") == 0 || strcmp(env_enable, "off") == 0 ||
+            strcmp(env_enable, "OFF") == 0 || strcmp(env_enable, "no") == 0 ||
+            strcmp(env_enable, "NO") == 0) {
+            cfg.enabled = false;
+        }
+    }
+    if (env_min_bytes && env_min_bytes[0] != '\0') {
+        char *endp = NULL;
+        unsigned long long v = strtoull(env_min_bytes, &endp, 0);
+        if (endp && endp != env_min_bytes && *endp == '\0') {
+            cfg.min_bytes = (uint64_t)v;
+        }
+    }
+    return cfg;
+}
+
+static inline uint32_t gm_native_compute_blit_groups_x(uint64_t byte_count) {
+    if (byte_count == 0ull)
+        return 0u;
+    const uint64_t groups =
+        (byte_count / GM_NATIVE_COMPUTE_BLIT_BYTES_PER_WG) +
+        (((byte_count % GM_NATIVE_COMPUTE_BLIT_BYTES_PER_WG) != 0ull) ? 1ull : 0ull);
+    if (groups == 0ull || groups > (uint64_t)UINT32_MAX)
+        return 0u;
+    return (uint32_t)groups;
+}
+
+static inline bool gm_native_blit_ranges_overlap(uint64_t a_va,
+                                                 uint64_t b_va,
+                                                 uint64_t byte_count) {
+    if (byte_count == 0ull)
+        return false;
+    if (a_va > UINT64_MAX - byte_count || b_va > UINT64_MAX - byte_count)
+        return true;
+    return (a_va < b_va + byte_count) && (b_va < a_va + byte_count);
+}
+
+static inline bool gm_native_blit_use_compute_copy(
+    const gm_native_compute_blit_config_t *cfg,
+    uint64_t src_va,
+    uint64_t dst_va,
+    uint64_t byte_count) {
+    if (!cfg || !cfg->enabled || byte_count == 0ull || byte_count < cfg->min_bytes)
+        return false;
+    if (!gm_native_blit_va_range_valid(src_va, 0ull, byte_count, NULL) ||
+        !gm_native_blit_va_range_valid(dst_va, 0ull, byte_count, NULL))
+        return false;
+    if (gm_native_blit_ranges_overlap(src_va, dst_va, byte_count))
+        return false;
+    return gm_native_compute_blit_groups_x(byte_count) != 0u;
+}
+
+static inline bool gm_native_blit_use_compute_fill(
+    const gm_native_compute_blit_config_t *cfg,
+    uint64_t dst_va,
+    uint64_t byte_count) {
+    if (!cfg || !cfg->enabled || byte_count == 0ull || byte_count < cfg->min_bytes)
+        return false;
+    if (!gm_native_blit_va_range_valid(dst_va, 0ull, byte_count, NULL))
+        return false;
+    return gm_native_compute_blit_groups_x(byte_count) != 0u;
+}
+
+/* Pack user SGPRs for gm_meta_compile_buffer_copy (6 SGPRs):
+ *   s[0:1] = src_va, s[2:3] = dst_va, s[4:5] = byte_count. */
+static inline void gm_native_compute_blit_pack_copy_sgprs(uint64_t src_va,
+                                                          uint64_t dst_va,
+                                                          uint64_t byte_count,
+                                                          uint32_t out_sgprs[6]) {
+    out_sgprs[0] = (uint32_t)(src_va & 0xFFFFFFFFull);
+    out_sgprs[1] = (uint32_t)(src_va >> 32);
+    out_sgprs[2] = (uint32_t)(dst_va & 0xFFFFFFFFull);
+    out_sgprs[3] = (uint32_t)(dst_va >> 32);
+    out_sgprs[4] = (uint32_t)(byte_count & 0xFFFFFFFFull);
+    out_sgprs[5] = (uint32_t)(byte_count >> 32);
+}
+
+/* Pack user SGPRs for gm_meta_compile_buffer_fill (5 SGPRs):
+ *   s[0:1] = dst_va, s[2:3] = byte_count, s[4] = u8_value * 0x01010101u. */
+static inline void gm_native_compute_blit_pack_fill_sgprs(uint64_t dst_va,
+                                                          uint64_t byte_count,
+                                                          uint8_t u8_value,
+                                                          uint32_t out_sgprs[5]) {
+    out_sgprs[0] = (uint32_t)(dst_va & 0xFFFFFFFFull);
+    out_sgprs[1] = (uint32_t)(dst_va >> 32);
+    out_sgprs[2] = (uint32_t)(byte_count & 0xFFFFFFFFull);
+    out_sgprs[3] = (uint32_t)(byte_count >> 32);
+    out_sgprs[4] = 0x01010101u * (uint32_t)u8_value;
+}
+
+/* ---- SDMA v7.0 Batched Fill Submission Planner (preserves exact program order) ---- */
+typedef struct gm_native_sdma7_fill_req {
+    uint64_t dst_va;
+    uint64_t byte_count;
+    uint8_t  u8_value;
+} gm_native_sdma7_fill_req_t;
+
+typedef enum gm_native_sdma7_fill_action_kind {
+    GM_NATIVE_SDMA7_FILL_ACTION_FLUSH_ALIGNED = 0,
+    GM_NATIVE_SDMA7_FILL_ACTION_EDGE_COPY     = 1,
+} gm_native_sdma7_fill_action_kind_t;
+
+typedef struct gm_native_sdma7_fill_action {
+    gm_native_sdma7_fill_action_kind_t kind;
+    uint32_t aligned_op_count; /* For FLUSH_ALIGNED: number of CONST_FILL ops in this submit */
+    uint32_t req_index;        /* For EDGE_COPY: originating request index */
+    bool     has_head;
+    bool     has_tail;
+} gm_native_sdma7_fill_action_t;
+
+static inline bool gm_native_sdma7_plan_batched_fills(
+    const gm_native_sdma7_fill_req_t *reqs,
+    size_t req_count,
+    size_t max_ops_per_batch,
+    gm_native_sdma7_fill_action_t *out_actions,
+    size_t max_actions,
+    size_t *out_action_count) {
+    if (!out_action_count || max_ops_per_batch == 0u || (req_count > 0u && !reqs))
+        return false;
+    *out_action_count = 0u;
+    size_t pending_aligned = 0u;
+
+    for (size_t i = 0u; i < req_count; ++i) {
+        gm_native_sdma7_const_fill_plan_t fp;
+        if (!gm_native_sdma7_plan_buffer_fill(reqs[i].dst_va, reqs[i].byte_count,
+                                             reqs[i].u8_value, &fp)) {
+            return false;
+        }
+        if (fp.has_head && pending_aligned > 0u) {
+            if (*out_action_count >= max_actions) return false;
+            gm_native_sdma7_fill_action_t a;
+            memset(&a, 0, sizeof(a));
+            a.kind = GM_NATIVE_SDMA7_FILL_ACTION_FLUSH_ALIGNED;
+            a.aligned_op_count = (uint32_t)pending_aligned;
+            out_actions[(*out_action_count)++] = a;
+            pending_aligned = 0u;
+        }
+        if (fp.has_aligned_fill) {
+            uint64_t rem = fp.aligned_bytes;
+            while (rem > 0ull) {
+                const uint64_t chunk = gm_native_sdma7_next_const_fill_chunk(rem);
+                if (chunk == 0ull) break;
+                rem -= chunk;
+                ++pending_aligned;
+                if (pending_aligned >= max_ops_per_batch) {
+                    if (*out_action_count >= max_actions) return false;
+                    gm_native_sdma7_fill_action_t a;
+                    memset(&a, 0, sizeof(a));
+                    a.kind = GM_NATIVE_SDMA7_FILL_ACTION_FLUSH_ALIGNED;
+                    a.aligned_op_count = (uint32_t)pending_aligned;
+                    out_actions[(*out_action_count)++] = a;
+                    pending_aligned = 0u;
+                }
+            }
+        }
+        if (fp.has_head || fp.has_tail) {
+            if (pending_aligned > 0u) {
+                if (*out_action_count >= max_actions) return false;
+                gm_native_sdma7_fill_action_t a;
+                memset(&a, 0, sizeof(a));
+                a.kind = GM_NATIVE_SDMA7_FILL_ACTION_FLUSH_ALIGNED;
+                a.aligned_op_count = (uint32_t)pending_aligned;
+                out_actions[(*out_action_count)++] = a;
+                pending_aligned = 0u;
+            }
+            if (*out_action_count >= max_actions) return false;
+            gm_native_sdma7_fill_action_t e;
+            memset(&e, 0, sizeof(e));
+            e.kind = GM_NATIVE_SDMA7_FILL_ACTION_EDGE_COPY;
+            e.req_index = (uint32_t)i;
+            e.has_head = fp.has_head;
+            e.has_tail = fp.has_tail;
+            out_actions[(*out_action_count)++] = e;
+        }
+    }
+    if (pending_aligned > 0u) {
+        if (*out_action_count >= max_actions) return false;
+        gm_native_sdma7_fill_action_t a;
+        memset(&a, 0, sizeof(a));
+        a.kind = GM_NATIVE_SDMA7_FILL_ACTION_FLUSH_ALIGNED;
+        a.aligned_op_count = (uint32_t)pending_aligned;
+        out_actions[(*out_action_count)++] = a;
+    }
+    return true;
+}
+
 /* ---- SDMA v7.0 COPY_LINEAR_SUB_WINDOW descriptor (13 DW, pitch_shift=16 per Mesa) ---- */
 typedef struct gm_native_sdma7_linear_sw_op {
     uint64_t src_va;

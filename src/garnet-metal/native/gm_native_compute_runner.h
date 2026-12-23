@@ -135,6 +135,9 @@ struct NativeDispatchSpec {
     uint64_t tier2_heap_va = 0;
     uint64_t custom_stage_table_va = 0;          /* Optional caller-populated Stage Table VA (e.g. 8 KiB FSR3 T#/S#) */
     uint32_t dynamic_lds_bytes = 0;              /* Optional dynamic threadgroup memory (LDS) bytes */
+    bool     use_raw_user_data = false;          /* Meta shaders with direct user SGPR ABI (no stage table) */
+    uint32_t raw_user_data[16] = {};
+    uint32_t raw_num_user_sgprs = 0u;
     std::vector<uint64_t> buffer_vas;            /* [[buffer(0..N-1)]]; 0 => zero-page BO */
     std::vector<uint32_t> buffer_access_flags;   /* Empty => conservative READ|WRITE */
     std::vector<gm_native_bo_access_t> buffer_ranges; /* Optional range-accurate BO accesses */

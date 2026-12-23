@@ -2049,6 +2049,90 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
                   translate_vm(abs_io) == (kAmdgpuPageReadable | kAmdgpuPageWriteable),
               "VmFlagTranslation: host_import (RW/RO) and ioaccel_vram map to real AMDGPU_VM_PAGE_* bits");
     }
+
+    /* 16. Compute meta-blit policy, grid/SGPR packing, and SDMA BlitFill multi-op batching. */
+    {
+        const auto def_cfg = gm_native_compute_blit_config_from_env(nullptr, nullptr);
+        CHECK(def_cfg.enabled && def_cfg.min_bytes == GM_NATIVE_COMPUTE_BLIT_DEFAULT_MIN_BYTES,
+              "ComputeBlit: default-ON with 256 KiB threshold");
+
+        const auto off_cfg = gm_native_compute_blit_config_from_env("0", nullptr);
+        CHECK(!off_cfg.enabled, "ComputeBlit: GARNET_NATIVE_COMPUTE_BLIT=0 kill-switch disables compute path");
+
+        const auto custom_cfg = gm_native_compute_blit_config_from_env("1", "1048576");
+        CHECK(custom_cfg.enabled && custom_cfg.min_bytes == 1048576ull,
+              "ComputeBlit: GARNET_NATIVE_COMPUTE_BLIT_MIN_BYTES overrides threshold");
+
+        const uint64_t kSrc = 0x100000000ull;
+        const uint64_t kDst = 0x200000000ull;
+        CHECK(!gm_native_blit_use_compute_copy(&def_cfg, kSrc, kDst, 256ull * 1024ull - 1ull),
+              "ComputeBlitCopy: below 256 KiB stays on SDMA");
+        CHECK(gm_native_blit_use_compute_copy(&def_cfg, kSrc, kDst, 256ull * 1024ull),
+              "ComputeBlitCopy: >= 256 KiB routes to Compute");
+        CHECK(!gm_native_blit_use_compute_copy(&off_cfg, kSrc, kDst, 64ull * 1024ull * 1024ull),
+              "ComputeBlitCopy: kill-switch forces SDMA even for 64 MiB");
+        CHECK(!gm_native_blit_use_compute_copy(&def_cfg, kSrc, kSrc + 1024ull, 1024ull * 1024ull),
+              "ComputeBlitCopy: overlapping src/dst falls back to SDMA");
+
+        CHECK(!gm_native_blit_use_compute_fill(&def_cfg, kDst, 64ull * 1024ull),
+              "ComputeBlitFill: below 256 KiB stays on SDMA");
+        CHECK(gm_native_blit_use_compute_fill(&def_cfg, kDst + 1ull, 64ull * 1024ull * 1024ull),
+              "ComputeBlitFill: >= 256 KiB (including unaligned start) routes to Compute");
+        CHECK(!gm_native_blit_use_compute_fill(&off_cfg, kDst, 64ull * 1024ull * 1024ull),
+              "ComputeBlitFill: kill-switch forces SDMA even for 64 MiB");
+
+        CHECK(gm_native_compute_blit_groups_x(0ull) == 0u &&
+                  gm_native_compute_blit_groups_x(1ull) == 1u &&
+                  gm_native_compute_blit_groups_x(1024ull) == 1u &&
+                  gm_native_compute_blit_groups_x(1025ull) == 2u &&
+                  gm_native_compute_blit_groups_x(64ull * 1024ull * 1024ull) == 65536u,
+              "ComputeBlit: dispatch grid groups_x == ceil(size / 1024)");
+
+        uint32_t c_sgprs[6] = {};
+        gm_native_compute_blit_pack_copy_sgprs(0x0000123456789ABCull, 0x0000FEDCBA987654ull,
+                                               0x0000000104000000ull, c_sgprs);
+        CHECK(c_sgprs[0] == 0x56789ABCu && c_sgprs[1] == 0x00001234u &&
+                  c_sgprs[2] == 0xBA987654u && c_sgprs[3] == 0x0000FEDCu &&
+                  c_sgprs[4] == 0x04000000u && c_sgprs[5] == 0x00000001u,
+              "ComputeBlitCopy: 6 user SGPRs pack src_va, dst_va, byte_count");
+
+        uint32_t f_sgprs[5] = {};
+        gm_native_compute_blit_pack_fill_sgprs(0x0000ABCD11223344ull, 64ull * 1024ull * 1024ull,
+                                               0x5Au, f_sgprs);
+        CHECK(f_sgprs[0] == 0x11223344u && f_sgprs[1] == 0x0000ABCDu &&
+                  f_sgprs[2] == 0x04000000u && f_sgprs[3] == 0x00000000u &&
+                  f_sgprs[4] == 0x5A5A5A5Au,
+              "ComputeBlitFill: 5 user SGPRs pack dst_va, byte_count, u8*0x01010101");
+
+        /* SDMA BlitFill batching: 20 aligned fills collapse into 1 single SDMA submit. */
+        gm_native_sdma7_fill_req_t aligned20[20] = {};
+        for (size_t i = 0; i < 20; ++i) {
+            aligned20[i] = {kDst + i * 4096ull, 4096ull, static_cast<uint8_t>(i)};
+        }
+        gm_native_sdma7_fill_action_t acts[32] = {};
+        size_t n_acts = 0;
+        CHECK(gm_native_sdma7_plan_batched_fills(aligned20, 20u, 64u, acts, 32u, &n_acts) &&
+                  n_acts == 1u &&
+                  acts[0].kind == GM_NATIVE_SDMA7_FILL_ACTION_FLUSH_ALIGNED &&
+                  acts[0].aligned_op_count == 20u,
+              "SdmaFillBatch: 20 aligned fills submit in 1 batched SDMA IB");
+
+        /* Unaligned head/tail flushes prior aligned fills before edge copy, then batches trailing fills. */
+        gm_native_sdma7_fill_req_t mixed[4] = {
+            {kDst + 0x0000ull, 4096ull, 0x11u}, /* aligned -> pending=1 */
+            {kDst + 0x1000ull, 4096ull, 0x22u}, /* aligned -> pending=2 */
+            {kDst + 0x2001ull, 10ull, 0x33u},   /* head(3B)+aligned(4B)+tail(3B) -> flush(2), flush(1), edge(req 2) */
+            {kDst + 0x3000ull, 4096ull, 0x44u}, /* aligned -> flush(1) at end */
+        };
+        CHECK(gm_native_sdma7_plan_batched_fills(mixed, 4u, 64u, acts, 32u, &n_acts) &&
+                  n_acts == 4u &&
+                  acts[0].kind == GM_NATIVE_SDMA7_FILL_ACTION_FLUSH_ALIGNED && acts[0].aligned_op_count == 2u &&
+                  acts[1].kind == GM_NATIVE_SDMA7_FILL_ACTION_FLUSH_ALIGNED && acts[1].aligned_op_count == 1u &&
+                  acts[2].kind == GM_NATIVE_SDMA7_FILL_ACTION_EDGE_COPY && acts[2].req_index == 2u &&
+                  acts[2].has_head && acts[2].has_tail &&
+                  acts[3].kind == GM_NATIVE_SDMA7_FILL_ACTION_FLUSH_ALIGNED && acts[3].aligned_op_count == 1u,
+              "SdmaFillBatch: unaligned head/tail flushes prior aligned ops in exact program order");
+    }
 }
 
 } // namespace

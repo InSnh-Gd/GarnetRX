@@ -347,6 +347,8 @@ bool NativeComputeRunner::init(std::string &out_error) {
 
     std::memset(&impl_->nir_opts, 0, sizeof(impl_->nir_opts));
     ac_nir_set_options(&impl_->rad_info.compiler_info, false, &impl_->nir_opts);
+    impl_->nir_opts.max_unroll_iterations = 32;
+    impl_->nir_opts.max_unroll_iterations_aggressive = 128;
 
     gpu_profile_ = gpu_profile_from_radeon_info(impl_->rad_info);
     marketing_name_ = impl_->rad_info.marketing_name;
@@ -2505,7 +2507,9 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
             uint64_t slot_va = 0ull;
             uint64_t num_wg_va = 0ull;
 
-            if (spec.custom_stage_table_va != 0ull) {
+            if (spec.use_raw_user_data) {
+                /* Direct user SGPR ABI (meta compute shaders): no stage table needed. */
+            } else if (spec.custom_stage_table_va != 0ull) {
                 slot_va = spec.custom_stage_table_va;
                 num_wg_va = slot_va + kNumWorkgroupsOffsetInSlot;
             } else if (impl_->stage_table_lru.lookup(
@@ -2588,17 +2592,27 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
             d.partial_tg_requested = false;
             d.ordered = spec.ordered;
 
-            const uint64_t s2_s3 = spec.tier2_heap_va ? spec.tier2_heap_va : num_wg_va;
-            uint32_t packed_sgprs = 0u;
-            if (!gm_native_pack_inline_user_sgprs(
-                    slot_va, s2_s3, k.inline_buffer_mask,
-                    spec.buffer_vas.empty() ? nullptr : spec.buffer_vas.data(),
-                    static_cast<uint32_t>(spec.buffer_vas.size()),
-                    zero_page_bo_.gpu_va, d.user_data, &packed_sgprs)) {
-                res.error = "gm_native_pack_inline_user_sgprs failed";
-                return res;
+            if (spec.use_raw_user_data) {
+                if (spec.raw_num_user_sgprs == 0u || spec.raw_num_user_sgprs > 16u) {
+                    res.error = "invalid raw_num_user_sgprs";
+                    return res;
+                }
+                std::memcpy(d.user_data, spec.raw_user_data,
+                            spec.raw_num_user_sgprs * sizeof(uint32_t));
+                d.num_user_sgprs = spec.raw_num_user_sgprs;
+            } else {
+                const uint64_t s2_s3 = spec.tier2_heap_va ? spec.tier2_heap_va : num_wg_va;
+                uint32_t packed_sgprs = 0u;
+                if (!gm_native_pack_inline_user_sgprs(
+                        slot_va, s2_s3, k.inline_buffer_mask,
+                        spec.buffer_vas.empty() ? nullptr : spec.buffer_vas.data(),
+                        static_cast<uint32_t>(spec.buffer_vas.size()),
+                        zero_page_bo_.gpu_va, d.user_data, &packed_sgprs)) {
+                    res.error = "gm_native_pack_inline_user_sgprs failed";
+                    return res;
+                }
+                d.num_user_sgprs = std::max(k.num_user_sgprs, packed_sgprs);
             }
-            d.num_user_sgprs = std::max(k.num_user_sgprs, packed_sgprs);
 
             const gm_native_hazard_op_t *reg_hazard = (reg_i == 0u) ? &h_op : nullptr;
             if (spec.is_indirect) {
