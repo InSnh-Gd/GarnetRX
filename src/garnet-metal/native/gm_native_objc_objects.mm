@@ -2399,6 +2399,10 @@ supportIndirectCommandBuffers:supportIcb
     return _function;
 }
 
+- (void)gmLimitTotalThreads:(NSUInteger)limit {
+    if (limit) _maxTotalThreads = std::min(_maxTotalThreads, limit);
+}
+
 - (nullable id)functionHandleWithFunction:(id)function {
     if (![function isKindOfClass:[GarnetNativeFunction class]]) {
         return nil;

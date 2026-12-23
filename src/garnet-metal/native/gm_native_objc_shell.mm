@@ -1093,9 +1093,6 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         if (stage.attributes[i].format != MTLAttributeFormatInvalid)
             return [self unsupportedSelector:_cmd error:error];
     }
-    if (descriptor.maxTotalThreadsPerThreadgroup) {
-        return [self unsupportedSelector:_cmd error:error];
-    }
     std::vector<gm::native::NativeExternalLinkedTarget> extTargets;
     if (descriptor.preloadedLibraries.count || linked.binaryFunctions.count) {
         if (!gm::native::dynlib::native_dynlib_ready(
@@ -1284,7 +1281,7 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
                     }
                     gm::native::ba::ArchiveComputePayload payload;
                     if ([arch gmLookupComputePayloadForKey:key outPayload:payload]) {
-                        return [[GarnetNativeComputePipelineState alloc]
+                        GarnetNativeComputePipelineState *pso = [[GarnetNativeComputePipelineState alloc]
                             initWithCore:_core
                                   device:self
                                 function:static_cast<GarnetNativeFunction *>(fn)
@@ -1296,7 +1293,7 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
             }
         }
     }
-    return [[GarnetNativeComputePipelineState alloc]
+    GarnetNativeComputePipelineState *pso = [[GarnetNativeComputePipelineState alloc]
         initWithCore:_core
               device:self
             function:static_cast<GarnetNativeFunction *>(fn)
@@ -1305,6 +1302,8 @@ linkedFunctionGroups:linkedGroups.empty() ? nullptr : &linkedGroups
 externalLinkedTargets:extTargets.empty() ? nullptr : &extTargets
 supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : NO)
                error:error];
+    [pso gmLimitTotalThreads:descriptor.maxTotalThreadsPerThreadgroup];
+    return pso;
 }
 
 - (nullable id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor

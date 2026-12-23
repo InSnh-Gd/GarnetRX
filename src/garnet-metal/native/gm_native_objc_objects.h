@@ -355,6 +355,8 @@ __attribute__((visibility("hidden")))
               externalLinkedTargets:(const std::vector<gm::native::NativeExternalLinkedTarget> * _Nullable)externalTargets
         supportIndirectCommandBuffers:(BOOL)supportIcb
                                 error:(NSError * _Nullable * _Nullable)error;
+/* Apply the descriptor's maxTotalThreadsPerThreadgroup; 0 keeps the compiled limit. */
+- (void)gmLimitTotalThreads:(NSUInteger)limit;
 - (nullable id)functionHandleWithFunction:(id)function;
 - (nullable id)newVisibleFunctionTableWithDescriptor:(id)descriptor;
 - (nullable id)newIntersectionFunctionTableWithDescriptor:(id)descriptor;
