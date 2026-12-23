@@ -54,6 +54,7 @@ jobs:
       - name: Run unified static, version SSOT, and hygiene checks
         run: |
           python3 tools/ci/test_check_all.py
+          python3 tools/ci/test_require_ci_success.py
           python3 tools/ci/check-all.py --ci-fast
           shellcheck -S error tools/ci/check-public-hygiene.sh
 
@@ -68,6 +69,8 @@ jobs:
           make -C src/garnet-accel/tests BUILD="$RUNNER_TEMP/accel-tests" test
           make -C src/garnet-pci-compat BUILD="$RUNNER_TEMP/pci-tests" test
           make -C src/garnet-recover-efi BUILD="$RUNNER_TEMP/recover-efi-tests" test
+          make -C src/garnet-smc BUILD="$RUNNER_TEMP/smc-tests" test
+          make -C src/garnet-hdau/tests BUILD="$RUNNER_TEMP/hdau-tests" test
 
       - name: Cache and fetch pinned Khronos Vulkan Headers
         id: vk-headers-cache
@@ -116,6 +119,8 @@ jobs:
           python3 tools/rdna4/tests/build-identity-test.py -v
           python3 tools/rdna4/tests/anchor-injector-test.py -v
           python3 tools/ioaccel-layout/test_extract_fileset.py -v
+          python3 tools/rdna4/tests/check-dep-abi-test.py
+          python3 tools/rdna4/tests/check-dep-abi-opt-pm4-test.py
           for script in \
             tools/rdna4/tests/bench-compute-test.sh \
             tools/rdna4/tests/build-opt-flags-test.sh \
@@ -125,6 +130,7 @@ jobs:
             tools/rdna4/tests/radv-app-test.sh \
             tools/rdna4/tests/radv-guard-test.sh \
             tools/rdna4/tests/recover-uninstall-test.sh \
+            tools/rdna4/tests/release-gates-test.sh \
             tools/rdna4/tests/wine-wgl-zink-test.sh \
             tools/rdna4/tests/m2vrt-guard-test.sh; do
             echo "==> Running $script"

@@ -18,6 +18,23 @@ struct GarnetCoreTestsRunner {
         }
     }
 
+    static func runDevelopmentMetalBundleTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let bundle = tempRoot.appendingPathComponent("dev-bundle/GarnetMetal.bundle")
+        let macOS = bundle.appendingPathComponent("Contents/MacOS")
+        try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
+        let executable = macOS.appendingPathComponent("GarnetMetal")
+        func accepted(_ environment: [String: String]) -> Bool {
+            (try? SystemDiskInstaller.requireReleaseMetalBundle(at: bundle, environment: environment)) != nil
+        }
+        try Data("release build".utf8).write(to: executable)
+        check("Release GarnetMetal.bundle is accepted", accepted([:]))
+        try Data("\0GARNET LOCK ORDER VIOLATION: fixture\0".utf8).write(to: executable)
+        check("Development GarnetMetal.bundle is refused", !accepted([:]))
+        check("GARNET_ALLOW_DEV_BUNDLE=1 accepts a development bundle",
+              accepted(["GARNET_ALLOW_DEV_BUNDLE": "1"]))
+    }
+
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -8487,6 +8504,7 @@ struct GarnetCoreTestsRunner {
             try runPowerFeatureTests(tempRoot: tempRoot)
             try runMultiDisplayTests(tempRoot: tempRoot)
             try runDisplayOptionsTests(tempRoot: tempRoot)
+            try runDevelopmentMetalBundleTests(tempRoot: tempRoot)
             try runDiagnosticsProcessAndTraceTests(tempRoot: tempRoot)
             try runDiagnosticsProvenanceAndRecoveryTests(tempRoot: tempRoot)
             try runDiagnosticsTimeoutTests(tempRoot: tempRoot)

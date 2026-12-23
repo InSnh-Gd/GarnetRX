@@ -1127,6 +1127,17 @@ def verify_vulkan_loader_payload(vk_dir):
         raise IdentityError("missing or empty optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib")
 
 
+def _refuse_development_metal_bundle(bundle_tar):
+    # Development builds of GarnetMetal keep lock-order checks that abort() the
+    # host process; their message survives in the (uncompressed) bundle tar.
+    if b"GARNET LOCK ORDER VIOLATION" not in bundle_tar.read_bytes():
+        return
+    message = "{} holds a development build (no RDNA4_RELEASE=1)".format(bundle_tar.name)
+    if os.environ.get("GARNET_ALLOW_DEV_BUNDLE") != "1":
+        raise IdentityError(message + "; rebuild it, or set GARNET_ALLOW_DEV_BUNDLE=1 to accept it")
+    print("WARNING: " + message + " (GARNET_ALLOW_DEV_BUNDLE=1)", file=sys.stderr)
+
+
 def command_verify_release_payload(args):
     payload = Path(args.payload).resolve()
     if not payload.is_dir():
@@ -1223,6 +1234,7 @@ def command_verify_release_payload(args):
         p = payload / rel
         if not p.is_file() or p.stat().st_size == 0 and rel not in ("default-app-denylist.txt",):
             raise IdentityError("missing or empty required release file: {}".format(rel))
+    _refuse_development_metal_bundle(payload / "GarnetMetal.bundle.tar")
     if (payload / "GarnetAccel.kext").exists():
         raise IdentityError("Release payload must place GarnetAccel.kext under variants/<shortId>/ only")
 

@@ -546,6 +546,22 @@ public enum SystemDiskInstaller {
         return (barMode, detected, detected == .bootkc)
     }
 
+    /// Refuses a GarnetMetal.bundle built without RDNA4_RELEASE=1: it keeps lock-order checks
+    /// that abort() the host process, WindowServer included. Their message identifies the build.
+    public static func requireReleaseMetalBundle(
+        at bundle: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
+        let executable = bundle.appendingPathComponent("Contents/MacOS/GarnetMetal")
+        // A missing executable is left to the code-signature verification.
+        guard FileManager.default.fileExists(atPath: executable.path) else { return }
+        let data = try Data(contentsOf: executable, options: .mappedIfSafe)
+        guard data.range(of: Data("GARNET LOCK ORDER VIOLATION".utf8)) != nil,
+              environment["GARNET_ALLOW_DEV_BUNDLE"] != "1" else { return }
+        throw SystemInstallError.payloadInvalid(
+            "GarnetMetal.bundle is a development build (no RDNA4_RELEASE=1); rebuild it, or set GARNET_ALLOW_DEV_BUNDLE=1 to install it anyway")
+    }
+
     /// Recursively strips `com.apple.quarantine` extended attributes without following symlinks
     /// so browser-downloaded DMG payloads never leave quarantined bundles/dylibs on disk.
     public static func stripQuarantineXattr(at url: URL) {
@@ -1258,6 +1274,7 @@ public enum SystemDiskInstaller {
             throw SystemInstallError.payloadInvalid("GarnetMetal.bundle missing after extracting tarball")
         }
         stripQuarantineXattr(at: stagedMetal)
+        try requireReleaseMetalBundle(at: stagedMetal)
         if useSigVerify {
             let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedMetal.path])
             if cs.exitCode != 0 {
