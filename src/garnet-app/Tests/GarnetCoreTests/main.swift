@@ -8702,6 +8702,45 @@ struct GarnetCoreTestsRunner {
               && res.message.contains("/Library/GPUBundles/GarnetMetal.bundle"))
     }
 
+    static func runMissingForeignKextTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let sysRoot = tempRoot.appendingPathComponent("missing-foreign")
+        try fm.createDirectory(at: sysRoot, withIntermediateDirectories: true)
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let fix = try buildSyntheticKCsAndPayload(root: sysRoot, iopciData: iopci)
+        let mock = MockCommandRunner()
+        mock.foreignAuxKexts = [("com.example.gone", "/Library/Extensions/Gone.kext")]
+        let env = HostEnvironment(sysRoot: sysRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: mock, effectiveUID: 501)
+
+        var installError = ""
+        let kcDir = sysRoot.appendingPathComponent("Library/KernelCollections")
+        try fm.createDirectory(at: kcDir, withIntermediateDirectories: true)
+        try Data("aux".utf8).write(to: kcDir.appendingPathComponent("AuxiliaryKernelExtensions.kc"))
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: fix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true),
+                env: env)
+        } catch { installError = "\(error)" }
+        check("install names a missing third-party AuxKC kext and what to do",
+              installError.contains("com.example.gone") && installError.contains("/Library/Extensions/Gone.kext")
+              && installError.contains("Reinstall"))
+
+        let garnetKext = sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext/Contents")
+        try fm.createDirectory(at: garnetKext, withIntermediateDirectories: true)
+        try Data("k".utf8).write(to: garnetKext.appendingPathComponent("Info.plist"))
+        var message = ""
+        do {
+            message = try SystemDiskInstaller.uninstall(
+                options: UninstallOptions(dryRun: false, allowNonRootSandbox: true), env: env).message
+        } catch { message = "threw: \(error)" }
+        check("uninstall goes ahead past a missing third-party AuxKC kext and says so",
+              !message.hasPrefix("threw") && message.contains("com.example.gone")
+              && !fm.fileExists(atPath: garnetKext.path))
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -8719,6 +8758,7 @@ struct GarnetCoreTestsRunner {
             try runRestoreMissingKextTests(tempRoot: tempRoot)
             try runVaultRefusalTests(tempRoot: tempRoot)
             try runRecoveryUninstallSIPTests(tempRoot: tempRoot)
+            try runMissingForeignKextTests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runSIP0003AndRebuildAuxTests(tempRoot: tempRoot)
             try runBootKCFullSIPTests(tempRoot: tempRoot)

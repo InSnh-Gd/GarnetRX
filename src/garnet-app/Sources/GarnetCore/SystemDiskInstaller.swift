@@ -346,16 +346,17 @@ public enum SystemDiskInstaller {
 
     private static func inspectAuxKCState(
         env: HostEnvironment,
-        allowUnreadableInDryRun: Bool = false
-    ) throws -> (hasGarnetOrRetired: Bool, foreignKexts: [AuxKCForeignKext]) {
+        allowUnreadableInDryRun: Bool = false,
+        skipMissingForeign: Bool = false
+    ) throws -> (hasGarnetOrRetired: Bool, foreignKexts: [AuxKCForeignKext], missingForeign: [AuxKCForeignKext]) {
         let auxURL = env.url(forSystemPath: auxKCPath)
         let fm = FileManager.default
         guard fm.fileExists(atPath: auxURL.path) else {
-            return (false, [])
+            return (false, [], [])
         }
         try assertNotSymlink(url: auxURL)
         if allowUnreadableInDryRun && env.effectiveUID != 0 && env.sysRoot.path == "/" && !fm.isReadableFile(atPath: auxURL.path) {
-            return (false, [])
+            return (false, [], [])
         }
 
         let inspectRes = env.runner.run("/usr/bin/kmutil", [
@@ -363,7 +364,7 @@ public enum SystemDiskInstaller {
         ])
         if inspectRes.exitCode != 0 {
             if allowUnreadableInDryRun && env.effectiveUID != 0 {
-                return (false, [])
+                return (false, [], [])
             }
             throw SystemInstallError.kmutilFailed("kmutil inspect \(auxURL.path) exited \(inspectRes.exitCode): \(inspectRes.stderr)")
         }
@@ -372,6 +373,7 @@ public enum SystemDiskInstaller {
         var hasGarnetOrRetired = false
         var result: [AuxKCForeignKext] = []
         var seenIDs: Set<String> = []
+        var missing: [AuxKCForeignKext] = []
         for (bundleID, bundlePath) in entries {
             if ourAuxKCBundleIDs.contains(bundleID) {
                 hasGarnetOrRetired = true
@@ -381,12 +383,16 @@ public enum SystemDiskInstaller {
             let resolvedURL = resolveForeignKextURL(bundlePath, env: env)
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: resolvedURL.path, isDirectory: &isDir), isDir.boolValue else {
-                throw SystemInstallError.kmutilFailed("Foreign AuxKC kext missing or not a directory: \(bundleID) at \(bundlePath)")
+                if skipMissingForeign {
+                    missing.append(AuxKCForeignKext(bundleID: bundleID, bundlePath: bundlePath))
+                    continue
+                }
+                throw SystemInstallError.kmutilFailed("Foreign AuxKC kext missing or not a directory: \(bundleID) at \(bundlePath). Reinstall that kext at this path, then try again; uninstalling Garnet works without it.")
             }
             try assertNotSymlink(url: resolvedURL)
             result.append(AuxKCForeignKext(bundleID: bundleID, bundlePath: bundlePath))
         }
-        return (hasGarnetOrRetired, result)
+        return (hasGarnetOrRetired, result, missing)
     }
 
     public static func inspectAuxKCForeignKexts(env: HostEnvironment, allowUnreadableInDryRun: Bool = false) throws -> [AuxKCForeignKext] {
@@ -2044,7 +2050,8 @@ public enum SystemDiskInstaller {
             }
         }
 
-        let auxState = try inspectAuxKCState(env: env, allowUnreadableInDryRun: options.dryRun)
+        // A third-party kext that is gone cannot be relinked, and must not keep Garnet installed.
+        let auxState = try inspectAuxKCState(env: env, allowUnreadableInDryRun: options.dryRun, skipMissingForeign: true)
         let foreignKexts = auxState.foreignKexts
         let fm = FileManager.default
         let openclPaths = resolvedOpenCLPaths(env: env)
@@ -2054,6 +2061,9 @@ public enum SystemDiskInstaller {
             + retiredSystemPaths.filter { $0.hasPrefix("\(extensionsDir)/") })
             .contains { fm.fileExists(atPath: env.url(forSystemPath: $0).path) }
         let needsAuxKCMutation = auxState.hasGarnetOrRetired || hasGarnetOrRetiredInLE
+        let missingForeignNote = !needsAuxKCMutation || auxState.missingForeign.isEmpty ? "" :
+            " WARNING: left out of the AuxKC because the kext is no longer on disk: "
+            + auxState.missingForeign.map { "\($0.bundleID) (\($0.bundlePath))" }.joined(separator: ", ") + "."
 
         var managedPaths = [
             "\(extensionsDir)/Garnet.kext",
@@ -2183,9 +2193,10 @@ public enum SystemDiskInstaller {
                 preservedForeignAuxKexts: foreignKexts,
                 auxKCRemoved: auxRemoved,
                 backupDirectory: nil,
-                message: needsAuxKCMutation
+                message: (needsAuxKCMutation
                     ? "Dry-run: would remove \(existingTargets.count) path(s), preserve \(foreignKexts.count) foreign AuxKC kext(s); ESP untouched"
-                    : "Dry-run: would remove \(existingTargets.count) path(s); AuxKC untouched (no Garnet kexts in AuxKC or /Library/Extensions); ESP untouched"
+                    : "Dry-run: would remove \(existingTargets.count) path(s); AuxKC untouched (no Garnet kexts in AuxKC or /Library/Extensions); ESP untouched")
+                    + missingForeignNote
             )
         }
 
@@ -2365,6 +2376,7 @@ public enum SystemDiskInstaller {
             backupDirectory: backupDir.path,
             message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote)\(nvramNote)\(vkNote)\(glNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
                 + (residualPaths.isEmpty ? "" : " SIP-protected paths were NOT removed: \(residualPaths.joined(separator: ", ")). Remove them with Filesystem Protections off (csr-active-config 0x0002) or from macOS Recovery.")
+                + missingForeignNote
         )
     }
 
