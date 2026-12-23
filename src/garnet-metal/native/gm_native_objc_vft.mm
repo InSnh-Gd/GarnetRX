@@ -10,7 +10,9 @@
 
 #include "gm_native_compute_runner.h"
 
+#include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 @implementation GarnetNativeFunctionHandle {
@@ -52,6 +54,8 @@
     uint32_t _targetCount;
     const void *_ownerToken;
     gm::native::NativeBuffer _bo;
+    std::mutex _bufMu;
+    NSMutableArray<id> *_boundBuffers;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -71,10 +75,11 @@
         return nil;
     }
 
-    uint64_t allocBytes = 0ull;
+    gm::native::vft::GvftLayout layout{};
     std::string verr;
-    if (!gm::native::vft::validate_vft_descriptor(
-            static_cast<uint64_t>(functionCount), allocBytes, verr)) {
+    if (!gm::native::vft::plan_gvft_layout(
+            static_cast<uint64_t>(functionCount),
+            gm::native::vft::kGmNativeVftMaxBufferSlots, layout, verr)) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
                 5, [NSString stringWithUTF8String:verr.c_str()]);
@@ -88,12 +93,16 @@
     _targetCount = targetCount;
     _ownerToken = ownerToken;
     _bo = {};
+    _boundBuffers = [NSMutableArray arrayWithCapacity:gm::native::vft::kGmNativeVftMaxBufferSlots];
+    for (uint32_t i = 0u; i < gm::native::vft::kGmNativeVftMaxBufferSlots; ++i) {
+        [_boundBuffers addObject:[NSNull null]];
+    }
 
     std::string aerr;
     {
         std::lock_guard<std::mutex> runLock(_core->runnerMutex);
         if (!_core->runner || !_core->runner->is_initialized() ||
-            !_core->runner->alloc_buffer(allocBytes, true, _bo, aerr) || !_bo.cpu) {
+            !_core->runner->alloc_buffer(layout.alloc_bytes, true, _bo, aerr) || !_bo.cpu) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     2, [NSString stringWithFormat:@"VFT remap BO alloc failed: %s",
@@ -104,9 +113,9 @@
     }
 
     std::memset(_bo.cpu, 0, static_cast<size_t>(_bo.size));
-    if (!gm::native::vft::init_vft_remap_buffer(
+    if (!gm::native::vft::init_gvft_remap_buffer_v2(
             static_cast<uint8_t *>(_bo.cpu), static_cast<size_t>(_bo.size),
-            _functionCount, verr)) {
+            layout, verr)) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
                 4, [NSString stringWithUTF8String:verr.c_str()]);
@@ -169,20 +178,50 @@
 }
 
 - (void)setBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    (void)offset; (void)index;
-    // shortcut: remap-table VFTs do not bind private per-table resource slots yet;
-    // follow up with per-table slot backing if a caller binds non-nil buffers.
-    if (buffer != nil) {
-        NSLog(@"GarnetNativeVisibleFunctionTable: setBuffer:atIndex:%lu ignored (unsupported on GVFT remap table)",
-              static_cast<unsigned long>(index));
+    if (!_bo.cpu || index >= gm::native::vft::kGmNativeVftMaxBufferSlots) {
+        return;
     }
+    uint64_t bufVA = 0ull;
+    uint64_t bufLen = 0ull;
+    id retainObj = [NSNull null];
+    if (buffer != nil) {
+        if (![buffer isKindOfClass:[GarnetNativeBuffer class]] ||
+            [(GarnetNativeBuffer *)buffer device] != _device) {
+            return;
+        }
+        auto *nb = static_cast<GarnetNativeBuffer *>(buffer);
+        bufVA = [nb gmBaseGpuVA];
+        if (bufVA == 0ull) {
+            return;
+        }
+        bufLen = static_cast<uint64_t>(nb.length);
+        retainObj = nb;
+    }
+    uint64_t effVA = 0ull;
+    std::string verr;
+    if (!gm::native::vft::validate_gvft_buffer_bind(
+            bufVA, bufLen, static_cast<uint64_t>(offset),
+            static_cast<uint32_t>(index), gm::native::vft::kGmNativeVftMaxBufferSlots,
+            effVA, verr)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_bufMu);
+    if (!gm::native::vft::write_gvft_buffer_slot(
+            static_cast<uint8_t *>(_bo.cpu), static_cast<size_t>(_bo.size),
+            static_cast<uint32_t>(index), effVA, verr)) {
+        return;
+    }
+    _boundBuffers[index] = retainObj;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
 - (void)setBuffers:(const id _Nullable __unsafe_unretained * _Nullable)buffers
            offsets:(const NSUInteger * _Nullable)offsets
          withRange:(NSRange)range {
-    if (!buffers) return;
-    for (NSUInteger i = 0; i < range.length; ++i) {
+    if (!buffers || range.location >= gm::native::vft::kGmNativeVftMaxBufferSlots) return;
+    const NSUInteger count = std::min<NSUInteger>(
+        range.length, gm::native::vft::kGmNativeVftMaxBufferSlots - range.location);
+    for (NSUInteger i = 0; i < count; ++i) {
         [self setBuffer:buffers[i] offset:(offsets ? offsets[i] : 0) atIndex:(range.location + i)];
     }
 }

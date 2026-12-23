@@ -1090,7 +1090,7 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         if (stage.attributes[i].format != MTLAttributeFormatInvalid)
             return [self unsupportedSelector:_cmd error:error];
     }
-    if (linked.groups.count || descriptor.maxTotalThreadsPerThreadgroup) {
+    if (descriptor.maxTotalThreadsPerThreadgroup) {
         return [self unsupportedSelector:_cmd error:error];
     }
     std::vector<gm::native::NativeExternalLinkedTarget> extTargets;
@@ -1206,7 +1206,8 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         }
     }
     NSMutableArray<id> *linkedFuncs = nil;
-    if (linked.functions.count || linked.privateFunctions.count) {
+    std::unordered_map<std::string, std::vector<std::string>> linkedGroups;
+    if (linked.functions.count || linked.privateFunctions.count || linked.groups.count) {
         if (!gm::native::vft::native_vft_ready(
                 gm::native::mtl::is_current_process_window_server(),
                 std::getenv("GARNET_NATIVE_VFT")) &&
@@ -1216,6 +1217,49 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         linkedFuncs = [NSMutableArray array];
         if (linked.functions.count) [linkedFuncs addObjectsFromArray:linked.functions];
         if (linked.privateFunctions.count) [linkedFuncs addObjectsFromArray:linked.privateFunctions];
+        if (linked.groups.count) {
+            for (id gkey in linked.groups) {
+                if (![gkey isKindOfClass:[NSString class]] || [(NSString *)gkey length] == 0) {
+                    if (error) {
+                        *error = make_native_error(GMNativeMetalErrorInvalidArgument,
+                                                   @"linkedFunctions.groups key must be a non-empty NSString");
+                    }
+                    return nil;
+                }
+                id gval = linked.groups[gkey];
+                if (![gval isKindOfClass:[NSArray class]]) {
+                    if (error) {
+                        *error = make_native_error(GMNativeMetalErrorInvalidArgument,
+                                                   @"linkedFunctions.groups value must be an NSArray");
+                    }
+                    return nil;
+                }
+                std::vector<std::string> members;
+                for (id gfObj in static_cast<NSArray *>(gval)) {
+                    if (![gfObj isKindOfClass:[GarnetNativeFunction class]] ||
+                        [(GarnetNativeFunction *)gfObj device] != self) {
+                        if (error) {
+                            *error = make_native_error(GMNativeMetalErrorInvalidArgument,
+                                                       @"linkedFunctions.groups function must belong to this device");
+                        }
+                        return nil;
+                    }
+                    NSString *gen = [static_cast<GarnetNativeFunction *>(gfObj) gmEntryName];
+                    if (!gen || gen.length == 0) {
+                        if (error) {
+                            *error = make_native_error(GMNativeMetalErrorInvalidArgument,
+                                                       @"linkedFunctions.groups function missing entry name");
+                        }
+                        return nil;
+                    }
+                    members.emplace_back(gen.UTF8String);
+                    [linkedFuncs addObject:gfObj];
+                }
+                if (!members.empty()) {
+                    linkedGroups.emplace(std::string([(NSString *)gkey UTF8String]), std::move(members));
+                }
+            }
+        }
     }
     if (!linkedFuncs && extTargets.empty() && descriptor.preloadedLibraries.count == 0 &&
         descriptor.binaryArchives.count > 0) {
@@ -1253,6 +1297,7 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
               device:self
             function:static_cast<GarnetNativeFunction *>(fn)
      linkedFunctions:linkedFuncs
+linkedFunctionGroups:linkedGroups.empty() ? nullptr : &linkedGroups
 externalLinkedTargets:extTargets.empty() ? nullptr : &extTargets
 supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : NO)
                error:error];

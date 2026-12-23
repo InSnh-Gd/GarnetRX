@@ -7,6 +7,7 @@
  * NativeMetal-AMD (AIR -> NIR -> ACO).
  */
 #include "gm_native_compute_runner.h"
+#include "gm_native_dynlib_pure.h"
 #include "gm_native_counter_pure.h"
 #include "gm_native_hybrid_blit.h"
 #include "gm_native_mem.h"
@@ -975,7 +976,8 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     std::vector<uint32_t> *out_code_dwords,
     const std::vector<std::string> *linked_function_names,
     const std::vector<NativeExternalLinkedTarget> *external_linked_targets,
-    bool enable_rt_sidecar) {
+    bool enable_rt_sidecar,
+    const std::unordered_map<std::string, std::vector<std::string>> *linked_function_groups) {
     out_kernel = {};
     if (!initialized_) {
         out_error = "runner is not initialized";
@@ -1048,40 +1050,40 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
         low_opts.rt_enable_sidecar_curves_motion = true;
         low_opts.rt_sidecar_slot = rt::kNativeRtSidecarSlot;
     }
-    if (linked_function_names && !linked_function_names->empty()) {
-        /* Enable GVFT runtime remap table ABI for dynamic slot swaps, nil, and OOB safety. */
-        low_opts.rt_vft_use_remap_table = true;
-        std::vector<gm::air::GmAirLinkedFunctionTarget> targets;
-        targets.reserve(linked_function_names->size());
-        for (const auto &lname : *linked_function_names) {
-            gm::air::GmAirLinkedFunctionTarget t{};
-            t.module = mod;
-            t.entry_name = lname;
-            targets.push_back(std::move(t));
-        }
-        for (uint32_t slot = 0u; slot < 31u; ++slot) {
-            low_opts.visible_function_tables[slot] = targets;
-            low_opts.intersection_function_tables[slot] = targets;
-        }
-    }
     if (external_linked_targets && !external_linked_targets->empty()) {
-        std::vector<std::shared_ptr<gm::air::AirModule>> ext_mods;
-        ext_mods.reserve(external_linked_targets->size());
+        struct ParsedExtMod {
+            const std::vector<uint8_t> *bitcode = nullptr;
+            std::shared_ptr<gm::air::AirModule> mod;
+        };
+        std::unordered_map<uint64_t, std::vector<ParsedExtMod>> parsed_mod_cache;
         for (const auto &ext : *external_linked_targets) {
             if (ext.bitcode.empty() || ext.entry_name.empty()) {
                 out_error = "external linked target missing bitcode or entry name";
                 return false;
             }
-            const uint8_t *ext_raw = nullptr;
-            size_t ext_size = 0u;
-            if (!gm::air::unwrap_bitcode(ext.bitcode.data(), ext.bitcode.size(),
-                                         ext_raw, ext_size, out_error)) {
-                return false;
+            const uint64_t bhash = dynlib::fnv1a_bitcode_hash(ext.bitcode.data(), ext.bitcode.size());
+            std::shared_ptr<gm::air::AirModule> emod;
+            auto &bucket = parsed_mod_cache[bhash];
+            for (const auto &pm : bucket) {
+                if (pm.bitcode->size() == ext.bitcode.size() &&
+                    std::memcmp(pm.bitcode->data(), ext.bitcode.data(), ext.bitcode.size()) == 0) {
+                    emod = pm.mod;
+                    break;
+                }
             }
-            auto emod = std::make_shared<gm::air::AirModule>();
-            if (!gm::air::parse_air_bitcode(ext_raw, ext_size, *emod, out_error) ||
-                !gm::air::parse_air_metadata(*emod, out_error)) {
-                return false;
+            if (!emod) {
+                const uint8_t *ext_raw = nullptr;
+                size_t ext_size = 0u;
+                if (!gm::air::unwrap_bitcode(ext.bitcode.data(), ext.bitcode.size(),
+                                             ext_raw, ext_size, out_error)) {
+                    return false;
+                }
+                emod = std::make_shared<gm::air::AirModule>();
+                if (!gm::air::parse_air_bitcode(ext_raw, ext_size, *emod, out_error) ||
+                    !gm::air::parse_air_metadata(*emod, out_error)) {
+                    return false;
+                }
+                bucket.push_back({&ext.bitcode, emod});
             }
             const std::string wantBase = gm::air::extract_itanium_base_name(ext.entry_name);
             std::string matchedEntry;
@@ -1104,8 +1106,31 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
             if (matchedEntry != ext.entry_name) {
                 low_opts.linked_functions[matchedEntry] = std::move(t);
             }
-            ext_mods.push_back(std::move(emod));
         }
+    }
+    if (linked_function_names && !linked_function_names->empty()) {
+        /* Enable GVFT runtime remap table ABI for dynamic slot swaps, nil, and OOB safety. */
+        low_opts.rt_vft_use_remap_table = true;
+        std::vector<gm::air::GmAirLinkedFunctionTarget> targets;
+        targets.reserve(linked_function_names->size());
+        for (const auto &lname : *linked_function_names) {
+            auto eit = low_opts.linked_functions.find(lname);
+            if (eit != low_opts.linked_functions.end()) {
+                targets.push_back(eit->second);
+            } else {
+                gm::air::GmAirLinkedFunctionTarget t{};
+                t.module = mod;
+                t.entry_name = lname;
+                targets.push_back(std::move(t));
+            }
+        }
+        for (uint32_t slot = 0u; slot < 31u; ++slot) {
+            low_opts.visible_function_tables[slot] = targets;
+            low_opts.intersection_function_tables[slot] = targets;
+        }
+    }
+    if (linked_function_groups && !linked_function_groups->empty()) {
+        low_opts.linked_function_groups = *linked_function_groups;
     }
 
     gm::air::GmAirNirOutput nir_out = gm::air::lower_air_to_nir(comp_opts, *mod, *entry, low_opts);

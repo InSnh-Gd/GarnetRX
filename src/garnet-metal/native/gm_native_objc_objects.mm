@@ -21,6 +21,7 @@
 #include "gm_air_mpp.h"
 #include "gm_bitcode_reader.h"
 #include "gm_mtlb_parser.h"
+#include "gm_native_dynlib_pure.h"
 #include "gm_native_icb.h"
 #include "gm_native_rt_cm_pure.h"
 
@@ -1317,6 +1318,7 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
     GarnetNativeFunction *_function;
     NSArray<GarnetNativeFunction *> *_linkedFunctions;
     std::vector<std::string> _linkedFunctionNames;
+    std::unordered_map<std::string, std::vector<std::string>> _linkedFunctionGroups;
     std::vector<gm::native::NativeExternalLinkedTarget> _externalLinkedTargets;
     gm::native::NativeCompiledKernel _defaultKernel;
     std::mutex _cacheMutex;
@@ -1379,6 +1381,24 @@ supportIndirectCommandBuffers:supportIcb
               externalLinkedTargets:(const std::vector<gm::native::NativeExternalLinkedTarget> * _Nullable)externalTargets
         supportIndirectCommandBuffers:(BOOL)supportIcb
                                 error:(NSError * _Nullable * _Nullable)error {
+    return [self initWithCore:std::move(core)
+                       device:device
+                     function:function
+              linkedFunctions:linkedFunctions
+         linkedFunctionGroups:nullptr
+        externalLinkedTargets:externalTargets
+supportIndirectCommandBuffers:supportIcb
+                        error:error];
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                             function:(GarnetNativeFunction *)function
+                      linkedFunctions:(nullable NSArray<id> *)linkedFunctions
+                 linkedFunctionGroups:(const std::unordered_map<std::string, std::vector<std::string>> * _Nullable)linkedGroups
+              externalLinkedTargets:(const std::vector<gm::native::NativeExternalLinkedTarget> * _Nullable)externalTargets
+        supportIndirectCommandBuffers:(BOOL)supportIcb
+                                error:(NSError * _Nullable * _Nullable)error {
     self = [super init];
     if (!self) {
         return nil;
@@ -1398,6 +1418,15 @@ supportIndirectCommandBuffers:supportIcb
         return nil;
     }
 
+    if (externalTargets) {
+        _externalLinkedTargets = *externalTargets;
+    }
+    std::unordered_set<std::string> existingExtSyms;
+    for (const auto &et : _externalLinkedTargets) {
+        existingExtSyms.insert(et.entry_name);
+    }
+
+    std::vector<gm::native::dynlib::CrossLibLinkedCandidate> candidates;
     std::vector<std::string> pubNames;
     NSMutableArray<GarnetNativeFunction *> *validatedLinked = [NSMutableArray array];
     NSData *entryBC = [function gmBitcodeData];
@@ -1411,14 +1440,6 @@ supportIndirectCommandBuffers:supportIcb
             return nil;
         }
         auto *lfn = static_cast<GarnetNativeFunction *>(lfObj);
-        NSData *lbc = [lfn gmBitcodeData];
-        if (!entryBC || !lbc || ![lbc isEqualToData:entryBC]) {
-            if (error) {
-                *error = gm::native::mtl::make_native_objc_error(
-                    1, @"UNSUPPORTED: cross-library linkedFunctions require same MTLLibrary");
-            }
-            return nil;
-        }
         NSString *ename = [lfn gmEntryName];
         if (!ename || ename.length == 0) {
             if (error) {
@@ -1426,21 +1447,56 @@ supportIndirectCommandBuffers:supportIcb
             }
             return nil;
         }
-        pubNames.emplace_back(ename.UTF8String);
+        NSData *lbc = [lfn gmBitcodeData];
+        const bool sameLib = (entryBC && lbc && [lbc isEqualToData:entryBC]);
+        if (!sameLib && (!lbc || lbc.length == 0)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, @"cross-library linked function missing AIR bitcode");
+            }
+            return nil;
+        }
+        gm::native::dynlib::CrossLibLinkedCandidate cand;
+        cand.entry_name.assign(ename.UTF8String);
+        cand.bitcode = (!sameLib && lbc) ? static_cast<const uint8_t *>(lbc.bytes) : nullptr;
+        cand.bitcode_len = (!sameLib && lbc) ? static_cast<size_t>(lbc.length) : 0u;
+        cand.same_library = sameLib;
+        pubNames.push_back(cand.entry_name);
+        candidates.push_back(std::move(cand));
         [validatedLinked addObject:lfn];
     }
     std::string lerr;
-    if (!pubNames.empty() &&
-        !gm::native::vft::collect_linked_function_names(pubNames, {}, _linkedFunctionNames, lerr)) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(5, @(lerr.c_str()));
+    if (!candidates.empty()) {
+        gm::native::dynlib::CrossLibLinkedPlan crossPlan;
+        if (!gm::native::dynlib::plan_cross_library_linked_targets(candidates, crossPlan, lerr)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(5, @(lerr.c_str()));
+            }
+            return nil;
         }
-        return nil;
+        for (size_t idx : crossPlan.external_candidate_idxs) {
+            const auto &c = candidates[idx];
+            if (!existingExtSyms.insert(c.entry_name).second) {
+                continue;
+            }
+            gm::native::NativeExternalLinkedTarget et;
+            et.bitcode.assign(c.bitcode, c.bitcode + c.bitcode_len);
+            et.entry_name = c.entry_name;
+            _externalLinkedTargets.push_back(std::move(et));
+        }
+    }
+    if (!pubNames.empty() || (linkedGroups && !linkedGroups->empty())) {
+        static const std::unordered_map<std::string, std::vector<std::string>> kEmptyGroups;
+        if (!gm::native::vft::collect_linked_function_groups(
+                pubNames, {}, linkedGroups ? *linkedGroups : kEmptyGroups,
+                _linkedFunctionNames, _linkedFunctionGroups, lerr)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(5, @(lerr.c_str()));
+            }
+            return nil;
+        }
     }
     _linkedFunctions = [validatedLinked copy];
-    if (externalTargets) {
-        _externalLinkedTargets = *externalTargets;
-    }
 
     _core = std::move(core);
     _device = device;
@@ -1666,7 +1722,8 @@ supportIndirectCommandBuffers:supportIcb
         gm::native::rt::native_rt_motion_ready(isWs, std::getenv("GARNET_RT_MOTION"), true);
     const bool canUseDiskCache =
         gm::native::native_disk_cache_ready(isWs, std::getenv("GARNET_NATIVE_DISK_CACHE")) &&
-        _linkedFunctionNames.empty() && _externalLinkedTargets.empty();
+        _linkedFunctionNames.empty() && _linkedFunctionGroups.empty() &&
+        _externalLinkedTargets.empty();
     gm::native::ba::ArchiveEnv cacheEnv{};
     gm::native::Sha256Digest cacheKey{};
     bool haveCacheKey = false;
@@ -1764,7 +1821,8 @@ supportIndirectCommandBuffers:supportIcb
                     haveCacheKey ? &codeDwords : nullptr,
                     _linkedFunctionNames.empty() ? nullptr : &_linkedFunctionNames,
                     _externalLinkedTargets.empty() ? nullptr : &_externalLinkedTargets,
-                    rtSidecar)) {
+                    rtSidecar,
+                    _linkedFunctionGroups.empty() ? nullptr : &_linkedFunctionGroups)) {
                 if (error) {
                     *error = gm::native::mtl::make_native_objc_error(
                         3, [NSString stringWithFormat:@"AIR->NIR->ACO compile failed: %s", err.c_str()]);

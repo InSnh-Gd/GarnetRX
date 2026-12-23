@@ -347,6 +347,7 @@ struct GmAirLoweringOptions {
     uint32_t local_size_override[3] = {0, 0, 0};
     std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
     std::unordered_map<std::string, GmAirLinkedFunctionTarget> linked_functions;
+    std::unordered_map<std::string, std::vector<std::string>> linked_function_groups;
     std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> visible_function_tables;
     std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> intersection_function_tables;
 };

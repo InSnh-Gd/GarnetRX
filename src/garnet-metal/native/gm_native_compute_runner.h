@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct radeon_info;
@@ -487,7 +488,8 @@ public:
                                 std::vector<uint32_t> *out_code_dwords = nullptr,
                                 const std::vector<std::string> *linked_function_names = nullptr,
                                 const std::vector<NativeExternalLinkedTarget> *external_linked_targets = nullptr,
-                                bool enable_rt_sidecar = false);
+                                bool enable_rt_sidecar = false,
+                                const std::unordered_map<std::string, std::vector<std::string>> *linked_function_groups = nullptr);
 
     /* Compile a pure-native GFX12 Wave32 16x16x16 WMMA GEMM kernel directly from
      * NativeMetal-AMD gm_meta_build_mlx_gemm_wmma_nir (zero SPIR-V, zero m2v). */

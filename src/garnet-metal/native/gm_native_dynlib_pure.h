@@ -595,6 +595,105 @@ inline DynlibStatus resolve_dynlib_symbols(
     return DynlibStatus::Ok;
 }
 
+inline uint64_t fnv1a_bitcode_hash(const uint8_t *data, size_t len) {
+    uint64_t h = 14695981039346656037ull;
+    if (!data) {
+        return h;
+    }
+    for (size_t i = 0u; i < len; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+struct CrossLibLinkedCandidate {
+    std::string entry_name;
+    const uint8_t *bitcode = nullptr;
+    size_t bitcode_len = 0u;
+    bool same_library = false;
+};
+
+struct CrossLibLinkedPlan {
+    std::vector<std::string> all_names;
+    std::vector<size_t> external_candidate_idxs;
+    size_t unique_external_modules = 0u;
+};
+
+/* Deduplicate same-library and cross-library linkedFunctions candidates, hashing
+ * bitcode blobs with exact byte-comparison fallback so distinct MTLLibraries
+ * never collide and identical blobs are counted once. */
+inline bool plan_cross_library_linked_targets(
+    const std::vector<CrossLibLinkedCandidate> &candidates,
+    CrossLibLinkedPlan &out,
+    std::string &out_error) {
+    out = {};
+    struct SeenSym {
+        bool same_library = false;
+        uint64_t hash = 0ull;
+        const uint8_t *bitcode = nullptr;
+        size_t bitcode_len = 0u;
+    };
+    std::unordered_map<std::string, SeenSym> seen_syms;
+    struct SeenMod {
+        const uint8_t *bitcode = nullptr;
+        size_t bitcode_len = 0u;
+    };
+    std::unordered_map<uint64_t, std::vector<SeenMod>> seen_mods;
+
+    auto same_bytes = [](const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) -> bool {
+        if (alen != blen) return false;
+        if (a == b || alen == 0u) return true;
+        return std::memcmp(a, b, alen) == 0;
+    };
+
+    for (size_t i = 0u; i < candidates.size(); ++i) {
+        const auto &c = candidates[i];
+        if (c.entry_name.empty() || c.entry_name.find('\0') != std::string::npos) {
+            out = {};
+            out_error = "linked function missing or invalid entry name";
+            return false;
+        }
+        if (!c.same_library && (!c.bitcode || c.bitcode_len == 0u)) {
+            out = {};
+            out_error = "cross-library linked function missing AIR bitcode: " + c.entry_name;
+            return false;
+        }
+        const uint64_t h = c.same_library ? 0ull : fnv1a_bitcode_hash(c.bitcode, c.bitcode_len);
+        auto sit = seen_syms.find(c.entry_name);
+        if (sit != seen_syms.end()) {
+            if (sit->second.same_library != c.same_library ||
+                (!c.same_library &&
+                 (sit->second.hash != h ||
+                  !same_bytes(sit->second.bitcode, sit->second.bitcode_len,
+                              c.bitcode, c.bitcode_len)))) {
+                out = {};
+                out_error = "ambiguous linked function across libraries: " + c.entry_name;
+                return false;
+            }
+            continue;
+        }
+        seen_syms.emplace(c.entry_name, SeenSym{c.same_library, h, c.bitcode, c.bitcode_len});
+        out.all_names.push_back(c.entry_name);
+        if (!c.same_library) {
+            out.external_candidate_idxs.push_back(i);
+            auto &bucket = seen_mods[h];
+            bool found_mod = false;
+            for (const auto &m : bucket) {
+                if (same_bytes(m.bitcode, m.bitcode_len, c.bitcode, c.bitcode_len)) {
+                    found_mod = true;
+                    break;
+                }
+            }
+            if (!found_mod) {
+                bucket.push_back({c.bitcode, c.bitcode_len});
+                ++out.unique_external_modules;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace gm::native::dynlib
 
 #endif /* GARNET_METAL_NATIVE_GM_NATIVE_DYNLIB_PURE_H */

@@ -318,6 +318,14 @@ __attribute__((visibility("hidden")))
                                device:(GarnetDevice *)device
                              function:(GarnetNativeFunction *)function
                       linkedFunctions:(nullable NSArray<id> *)linkedFunctions
+                linkedFunctionGroups:(const std::unordered_map<std::string, std::vector<std::string>> * _Nullable)linkedGroups
+              externalLinkedTargets:(const std::vector<gm::native::NativeExternalLinkedTarget> * _Nullable)externalTargets
+        supportIndirectCommandBuffers:(BOOL)supportIcb
+                                error:(NSError * _Nullable * _Nullable)error;
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                             function:(GarnetNativeFunction *)function
+                      linkedFunctions:(nullable NSArray<id> *)linkedFunctions
               externalLinkedTargets:(const std::vector<gm::native::NativeExternalLinkedTarget> * _Nullable)externalTargets
         supportIndirectCommandBuffers:(BOOL)supportIcb
                                 error:(NSError * _Nullable * _Nullable)error;

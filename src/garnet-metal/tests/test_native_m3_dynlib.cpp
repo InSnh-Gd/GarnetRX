@@ -199,10 +199,57 @@ static void test_secure_file_io_and_symbol_resolution() {
     ++g_pass;
 }
 
+static void test_cross_library_linked_target_dedup() {
+    std::string err;
+    std::vector<uint8_t> bcLibA = make_fake_bitcode(0x11u);
+    std::vector<uint8_t> bcLibACopy = bcLibA;
+    std::vector<uint8_t> bcLibB = make_fake_bitcode(0x22u);
+
+    std::vector<CrossLibLinkedCandidate> cands = {
+        {"same_fn", nullptr, 0u, true},
+        {"ext_a1", bcLibA.data(), bcLibA.size(), false},
+        {"ext_a2", bcLibACopy.data(), bcLibACopy.size(), false},
+        {"ext_a1", bcLibACopy.data(), bcLibACopy.size(), false}, /* duplicate same sym+mod */
+        {"ext_b1", bcLibB.data(), bcLibB.size(), false},
+    };
+    CrossLibLinkedPlan plan;
+    CHECK(plan_cross_library_linked_targets(cands, plan, err),
+          "cross-library linked target plan succeeds");
+    CHECK(plan.all_names.size() == 4u &&
+              plan.external_candidate_idxs.size() == 3u &&
+              plan.unique_external_modules == 2u,
+          "dedups duplicate symbol and counts distinct external modules");
+
+    /* Ambiguous symbol across two different external libraries fails closed. */
+    std::vector<CrossLibLinkedCandidate> ambigExt = {
+        {"clash", bcLibA.data(), bcLibA.size(), false},
+        {"clash", bcLibB.data(), bcLibB.size(), false},
+    };
+    CHECK(!plan_cross_library_linked_targets(ambigExt, plan, err),
+          "ambiguous symbol across external libraries rejected");
+
+    /* Ambiguous symbol between caller library and external library fails closed. */
+    std::vector<CrossLibLinkedCandidate> ambigSelf = {
+        {"clash", nullptr, 0u, true},
+        {"clash", bcLibA.data(), bcLibA.size(), false},
+    };
+    CHECK(!plan_cross_library_linked_targets(ambigSelf, plan, err),
+          "ambiguous symbol between caller and external library rejected");
+
+    /* Cross-library candidate without bitcode fails closed. */
+    std::vector<CrossLibLinkedCandidate> missingBc = {
+        {"ext_nobc", nullptr, 0u, false},
+    };
+    CHECK(!plan_cross_library_linked_targets(missingBc, plan, err),
+          "cross-library function missing bitcode rejected");
+    ++g_pass;
+}
+
 int main() {
     test_gate_and_install_name();
     test_grdl_roundtrip_and_tamper_guards();
     test_secure_file_io_and_symbol_resolution();
+    test_cross_library_linked_target_dedup();
     std::printf("test_native_m3_dynlib: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
