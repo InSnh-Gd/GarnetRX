@@ -39,6 +39,7 @@ Maintenance release for `main`. The source is complete, but **it has not been co
 - **Display and audio**
   - HDMI links above 340 MHz get a full modeset when the display wakes.
   - Unplugging or sleeping with a second display on HDMI 2.1 FRL now releases the link clocks before powering the output off, and a plain HDMI monitor can be used on that connector afterwards.
+  - A display started in an HDMI 2.1 FRL mode can change to a plain HDMI mode without staying black.
   - A display that cannot be powered off is left untouched, and a wake that cannot reprogram the hardware is retried instead of being reported as successful.
   - Brightness and volume changes made while the monitor bus was busy are written afterwards.
   - DisplayPort link repeaters are returned to transparent mode before 8b/10b training, and the DP 2.x MST enable is written to the correct register.
@@ -67,7 +68,6 @@ Maintenance release for `main`. The source is complete, but **it has not been co
 ### Known limitations and unverified scope
 - Host tests and object compilation on Linux passed. The macOS build, the Swift tests on macOS and all hardware checks of the merged tree are pending.
 - The DP 2.x MST enable needs a display with UHBR link rates, and display audio needs a monitor with speakers; neither was available.
-- Not fixed: changing a second display from an HDMI 2.1 FRL mode it was started in to a TMDS mode may leave it black until it is replugged.
 - Limitations listed for `0.3.0` still apply.
 
 ## [0.3.0] - 2026-12-22

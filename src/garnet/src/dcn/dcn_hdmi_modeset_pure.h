@@ -2149,6 +2149,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			(void)safe_rmw(hw, 1u, rdna4hdmiauto::kSeg1DtbclkPCntl, dtbMask, snap.dtbclkPCntl & dtbMask);
 		}
 
+		// Undo a DIG back end enabled by this change (no-op otherwise).
+		dio.restore(hw, route.link, route.dig);
+
 		// Disable failed FRL PHY cleanly before restoring prior SCDC & TMDS/FRL PHY.
 		if (touchedFrlPhy && !frlPhyDisabledInRollback &&
 		    plan.transport == HdmiTransport::HdmiFrl && hw.frlPhyOp) {
@@ -2340,6 +2343,12 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		return res;
 	}
 
+	// A head started in FRL never enabled its DIG back end, so the first live change to TMDS
+	// has to. SYMCLK[link] is read because DIG_BE itself may have no clock.
+	const bool digBeOff = !coldStart && prior.transport == HdmiTransport::HdmiFrl &&
+	                      plan.transport != HdmiTransport::HdmiFrl &&
+	                      (hw.rdSeg(hw.cookie, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.link) & 1u) == 0u;
+
 	auto scdcWriteBounded = [&](uint8_t off, const uint8_t *src, uint32_t len) -> bool {
 		if (!hw.scdcWrite) return false;
 		for (uint32_t attempt = 0u; attempt < kFrlScdcMaxRetries; ++attempt) {
@@ -2507,6 +2516,12 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 				const uint8_t frlZero = 0u;
 				(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcConfig1, &frlZero, 1u);
 			}
+			if (digBeOff && !dio.enable(hw, route.link, route.dig, route.hpd, digMode)) {
+				res.status = HdmiSwitchStatus::ClockDmubFailed;
+				res.failSubstage = HdmiFailSubstage::DigBeSetup;
+				rollback();
+				return res;
+			}
 		}
 		if (plan.scrambling || prior.scdcPresent) {
 			if (hw.scdcWrite) {
@@ -2534,6 +2549,12 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		                                      plan.pixelEncoding)) {
 			res.status = HdmiSwitchStatus::ClockDmubFailed;
 			res.failSubstage = tmdsSub;
+			rollback();
+			return res;
+		}
+		if (digBeOff && !dio.enable_symclk(hw, route.link, route.dig)) {
+			res.status = HdmiSwitchStatus::ClockDmubFailed;
+			res.failSubstage = HdmiFailSubstage::DigBeSetup;
 			rollback();
 			return res;
 		}
@@ -2729,7 +2750,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	} else {
 		// Update DIO HDMI_CONTROL (packet gen, keepout, no-extra-null, deep color, scrambling, 1/40 clock)
 		// and HDMI_VBI_PACKET_CONTROL (NULL_SEND, GC_SEND, GC_CONT; clear ACP_SEND).
-		uint32_t nextHdmiCtrl = (coldStart ? 0u : snap.hdmiCtrl) &
+		uint32_t nextHdmiCtrl = ((coldStart || digBeOff) ? 0u : snap.hdmiCtrl) &
 		                        ~(kHdmiCtrlKeepoutModeBit | kHdmiCtrlScrambleEnBit |
 		                          kHdmiCtrlClkRatio40Bit | kHdmiCtrlNoExtraNullBit |
 		                          kHdmiCtrlPacketGenV1 | kHdmiCtrlPixelEncMask |
@@ -2747,7 +2768,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		}
 		wrOk &= safe_wr(hw, 2u, kSeg2Dig0HdmiControl + digBase, nextHdmiCtrl);
 		if (plan.transport != HdmiTransport::DviTmds) {
-			const uint32_t nextVbi = ((coldStart ? 0u : snap.hdmiVbiPktCtrl) & ~kHdmiVbiAcpSendBit) |
+			const uint32_t nextVbi = (((coldStart || digBeOff) ? 0u : snap.hdmiVbiPktCtrl) & ~kHdmiVbiAcpSendBit) |
 			                         kHdmiVbiNullSendBit | kHdmiVbiGcSendBit | kHdmiVbiGcContBit;
 			wrOk &= safe_wr(hw, 2u, kSeg2Dig0HdmiVbiPktCtrl + digBase, nextVbi);
 		}
@@ -2838,7 +2859,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		}
 		res.aviUploaded = true;
 
-		const uint32_t baseGen0 = coldStart ? 0u : snap.hdmiGen0;
+		const uint32_t baseGen0 = (coldStart || digBeOff) ? 0u : snap.hdmiGen0;
 		uint32_t gen0 = (baseGen0 & ~(kHdmiGen0SendBit | kHdmiGen0ContBit |
 		                              kHdmiGen1SendBit | kHdmiGen1ContBit |
 		                              kHdmiGen3SendBit | kHdmiGen3ContBit)) |
@@ -2887,7 +2908,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 
 	// 6. Enable OTG, reconnect DIO or HPO stream encoder, resync FIFO, clear AVMUTE.
 	if (plan.transport != HdmiTransport::HdmiFrl) {
-		if (coldStart) {
+		if (coldStart || digBeOff) {
 			if (!dio.enable_symclk(hw, route.link, route.dig) ||
 			    !dio.bind(hw, route.link, route.dig, route.hpd, digMode)) {
 				res.status = HdmiSwitchStatus::ClockDmubFailed;

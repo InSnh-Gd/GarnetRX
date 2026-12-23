@@ -4107,6 +4107,59 @@ void test_secondary_frl_release_on_switch_and_failed_start() {
 	}
 }
 
+// A head started in FRL never enabled its DIG back end, so the first live change to TMDS must.
+void test_frl_started_head_changes_to_tmds() {
+	using namespace rdna4hdmi;
+	HdmiPriorLink frl {};
+	frl.transport = HdmiTransport::HdmiFrl;
+	frl.pixelClockKhz = 1188000u;
+	frl.bpc = 8u;
+	frl.frlRate = FrlRate::R4x12;
+	frl.scdcPresent = true;
+	const uint32_t be = rdna4modeset::kSeg2DigStride;
+	{
+		SecondaryHead h;
+		(void)h.start(k4k120, true);
+		expect((h.reg(1u, rdna4modeset::kSeg1SymClkAClkEn + 1u) & 1u) == 0u &&
+		       (h.reg(2u, rdna4modeset::kSeg2Dig0BeEnCntl + be) & 1u) == 0u,
+		       "an FRL start leaves the DIG back end off");
+		h.hw.activeFramePeriodUs = 16667ULL;
+		h.hw.mmioTrace.clear();
+		const auto res = h.start(k4k60, false, &frl);
+		const uint32_t beCntl = h.reg(2u, rdna4modeset::kSeg2Dig0BeCntl + be);
+		expect(res.status == HdmiSwitchStatus::Ok &&
+		       (h.reg(1u, rdna4modeset::kSeg1SymClkAClkEn + 1u) & 0x711u) == 0x111u &&
+		       (h.reg(2u, rdna4modeset::kSeg2Dig0BeClkCntl + be) & 0x10u) != 0u &&
+		       (h.reg(2u, rdna4modeset::kSeg2Dig0BeEnCntl + be) & 1u) == 1u &&
+		       (beCntl & 0x7f00u) == 0x200u && (beCntl >> 28) == h.route.hpd,
+		       "changing an FRL-started head to TMDS enables the DIG back end");
+		size_t dmub = 0u, symOn = SIZE_MAX, beOn = SIZE_MAX, lastDmub = 0u;
+		for (const auto &a : h.hw.mmioTrace) {
+			if (a.segIdx == FakeHdmiHw::kTraceDmub) lastDmub = dmub;
+			if (a.isWrite && a.segIdx == 1u && a.off == rdna4modeset::kSeg1SymClkAClkEn + 1u &&
+			    (a.val & 1u) != 0u && symOn == SIZE_MAX) symOn = dmub;
+			if (a.isWrite && a.segIdx == 2u && a.off == rdna4modeset::kSeg2Dig0BeEnCntl + be &&
+			    beOn == SIZE_MAX) beOn = dmub;
+			++dmub;
+		}
+		expect(beOn < lastDmub && symOn != SIZE_MAX && symOn > lastDmub,
+		       "the back end is bound on REFCLK and moves to the PHY clock after the PHY is on");
+		expect(h.stop(false) && (h.reg(1u, rdna4modeset::kSeg1SymClkAClkEn + 1u) & 0x11u) == 0u,
+		       "the TMDS teardown turns that head off again");
+	}
+	{
+		SecondaryHead h;
+		(void)h.start(k4k120, true);
+		h.hw.activeFramePeriodUs = 16667ULL;
+		h.hw.failOtgEnable = true;
+		const auto res = h.start(k4k60, false, &frl);
+		expect(res.status != HdmiSwitchStatus::Ok && res.activeTransport == HdmiTransport::HdmiFrl &&
+		       (h.reg(1u, rdna4modeset::kSeg1SymClkAClkEn + 1u) & 1u) == 0u &&
+		       (h.reg(2u, rdna4modeset::kSeg2Dig0BeEnCntl + be) & 1u) == 0u,
+		       "a failed change puts the DIG back end back to off");
+	}
+}
+
 struct TeardownStep {
 	uint32_t write;
 	uint32_t seg;
@@ -4235,6 +4288,7 @@ int main() {
 	test_secondary_frl_teardown_order();
 	test_secondary_frl_teardown_failures();
 	test_secondary_frl_release_on_switch_and_failed_start();
+	test_frl_started_head_changes_to_tmds();
 	test_secondary_tmds_and_dp_teardown_unchanged();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
