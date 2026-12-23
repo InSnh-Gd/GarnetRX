@@ -146,8 +146,34 @@ Diagnosing end-to-end display/compositor/video jitter requires measuring each fr
 
 ---
 
+## 7. Prefer 2 MiB Placement for Every Large VRAM Buffer
+
+- **Status**: Accepted (measured on RX 9060 XT)
+- **Date**: 2026-12-23
+- **Repos**: `Garnet` (`src/garnet/src/amd/{amdgpu_vram.h,garnet_submit_pure.h,garnet_vram_slab.cpp,garnet_vram_alloc.cpp}`)
+
+### Context
+Only buffers whose size was an exact multiple of 2 MiB were placed on a 2 MiB boundary. Any other large buffer usually started off one and was mapped with 4 KiB PTEs. Random GPU reads over such buffers were slower than over aligned ones by 2.15x at 64 MiB, 1.75x at 128 MiB, 1.74x at 256 MiB and 1.63x at 512 MiB.
+
+### Decision
+- Ask for 2 MiB placement for every range-allocated buffer of at least 2 MiB, without growing its size. If no span allows it, use the alignment the buffer needs.
+- A size that is not a multiple of 2 MiB leaves a gap. Those sizes stop asking once less than a fifth of the pool is free, because a buffer that no longer fits moves to system memory, which costs more than the TLB misses.
+- `garnet-align2m=0` restores the old placement.
+
+### Alternatives Considered
+- **Buddy allocator**: rejected in an allocation simulation, before any hardware run.
+- **Two-ended placement (small and large buffers from opposite ends)**: no advantage over preferred alignment in the same simulation, and more code.
+- **PTE fragments for the remaining 4 KiB mappings**: not implemented. Random reads over 512 separate 1 MiB buffers were 8% slower than over one buffer of the same span, below the 10% set as the reason to take on the extra page-table work.
+
+### Consequences
+- The same probe measures 0.999x to 1.003x at all four sizes. Copy bandwidth matches the previous kernel when both are measured in the same state after a reboot.
+- A nearly full or fragmented pool still produces 4 KiB mappings.
+
+---
+
 ## Change Log
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.
 - `2026-12-18`: Verified `PtShadowPool` live boot/churn, `Garnet,PspAsdLoaded = Yes (sid=0)` on Navi 44 PSP `14.0.2`, and added Decision 5 documenting the standalone `garnet-framepath` internal CLI profiler.
 - `2026-12-18`: Implemented Decision 4 dynamic `hw.memsize / 3` GTT scaling and deterministic BootKC `IOBSD` matching notification, and added Decision 6 documenting the per-session read-only shared timeline counter page (`0x80000004`).
+- `2026-12-23`: Added Decision 7 on preferred 2 MiB placement for large VRAM buffers.
