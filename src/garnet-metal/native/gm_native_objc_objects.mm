@@ -2465,6 +2465,8 @@ supportIndirectCommandBuffers:supportIcb
                error:nil];
 }
 
+- (BOOL)gmChecksAddresses { return NO; }
+
 - (BOOL)gmMatchesMlxWmma:(gm::native::NativeWmmaKernelMatch &)outMatch {
     outMatch = {};
     if (!_function) return NO;

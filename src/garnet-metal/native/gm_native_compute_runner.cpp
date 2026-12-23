@@ -271,6 +271,7 @@ bool NativeComputeRunner::alloc_internal_bo(uint64_t size_bytes,
         out_buf.is_vram && !cpu_map &&
         ((req.flags & AMDGPU_GEM_CREATE_GFX12_DCC) != 0ull) &&
         ((req.flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0ull);
+    live_ranges_.add(gpu_va, aligned_size);
     return true;
 #endif
 }
@@ -288,6 +289,7 @@ void NativeComputeRunner::free_internal_bo(NativeBuffer &buf) {
     }
     const uint64_t unmap_va = (buf.mapped_va != 0ull) ? buf.mapped_va : buf.gpu_va;
     const uint64_t unmap_size = (buf.mapped_size != 0ull) ? buf.mapped_size : buf.size;
+    live_ranges_.remove(unmap_va);
     if (buf.kms_handle && unmap_va && unmap_size) {
         ac_drm_bo_va_op_raw(impl_->drm_dev, buf.kms_handle, 0ull, unmap_size,
                             unmap_va, 0ull, AMDGPU_VA_OP_UNMAP);
@@ -640,6 +642,7 @@ bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
         out_buf.va_opaque = bo.va_opaque;
         out_buf.is_vram = (bo.domain == MemDomain::Vram);
         out_buf.is_pool_eligible = true;
+        live_ranges_.add(bo.gpu_va, bo.size);
         out_buf.owner_id = owner_id;
         out_buf.vm_flags = vm_flags;
         allocated_bytes_ += out_buf.size;
@@ -743,6 +746,7 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
         out_buf.va_opaque = bo.va_opaque;
         out_buf.is_vram = (bo.domain == MemDomain::Vram);
         out_buf.is_pool_eligible = true;
+        live_ranges_.add(bo.gpu_va, bo.size);
         out_buf.owner_id = owner_id;
         out_buf.vm_flags = vm_flags;
         allocated_bytes_ += out_buf.size;
@@ -844,6 +848,7 @@ bool NativeComputeRunner::import_host_buffer(void *user_ptr,
     out_buf.is_vram = false;
     out_buf.is_host_import = true;
     out_buf.is_read_only = read_only;
+    live_ranges_.add(base_gpu_va, span.page_span);
     allocated_bytes_ += out_buf.size;
     return true;
 #endif
@@ -920,6 +925,7 @@ bool NativeComputeRunner::import_ioaccel_vram_buffer(uint32_t kms_handle,
     out_buf.is_vram = true;
     out_buf.is_ioaccel_vram = true;
     out_buf.has_gfx12_dcc = has_dcc;
+    live_ranges_.add(gpu_va, eff_size);
     allocated_bytes_ += out_buf.size;
     return true;
 #endif
@@ -988,6 +994,7 @@ void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
         bo.owner_id = buf.owner_id;
         bo.cpu_mapped = (buf.cpu != nullptr);
         bo.zeroed = false;
+        live_ranges_.remove(bo.gpu_va);
         impl_->recycle_pool->recycle(bo);
         buf = {};
         if (sz > 0ull) {
@@ -2282,6 +2289,17 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         if (!ensure_scratch_bo(max_scratch, opts.timeout_ns, res.error)) {
             return res;
         }
+    }
+    for (const auto &d : dispatches) {
+        if (d.address_check.label.empty()) continue;
+        res.error = check_native_addresses(live_ranges_, d.address_check);
+        if (res.error.empty() && !live_ranges_.covers(d.kernel->code_va, d.kernel->code_size))
+            res.error = d.address_check.label + ": shader code is not in live GPU memory";
+        if (res.error.empty() && d.kernel->scratch_bytes_per_wave != 0u &&
+            !live_ranges_.covers(scratch_bo_.gpu_va, uint64_t(gpu_profile_.max_scratch_waves) *
+                                                         scratch_bytes_per_wave_))
+            res.error = d.address_check.label + ": scratch is not in live GPU memory";
+        if (!res.error.empty()) return res;
     }
 
     uint32_t ring_slot = 0u;

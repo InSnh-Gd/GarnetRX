@@ -380,6 +380,8 @@ __attribute__((visibility("hidden")))
 - (GarnetNativeFunction *)gmFunction;
 - (const std::shared_ptr<const gm::native::NativeKernelBindings> &)gmBindings;
 - (BOOL)gmMatchesMlxWmma:(gm::native::NativeWmmaKernelMatch &)outMatch;
+/* Dispatches of these pipelines have all their addresses checked before submission. */
+- (BOOL)gmChecksAddresses;
 
 @end
 

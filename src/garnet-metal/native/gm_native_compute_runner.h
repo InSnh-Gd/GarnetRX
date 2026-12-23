@@ -9,6 +9,7 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_COMPUTE_RUNNER_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_COMPUTE_RUNNER_H
 
+#include "gm_native_address_check.h"
 #include "gm_native_kernel_bindings.h"
 #include "gm_native_blit_pure.h"
 #include "gm_native_compute_pure.h"
@@ -144,6 +145,7 @@ struct NativeDispatchSpec {
     std::vector<uint64_t> buffer_vas;            /* [[buffer(0..N-1)]]; 0 => zero-page BO */
     std::vector<uint32_t> buffer_access_flags;   /* Empty => conservative READ|WRITE */
     std::vector<gm_native_bo_access_t> buffer_ranges; /* Optional range-accurate BO accesses */
+    NativeAddressCheckInput address_check;       /* Labelled dispatches are checked before submission */
 };
 
 /*
@@ -710,6 +712,7 @@ private:
     NativeBuffer zero_page_bo_ = {};
     NativeBuffer ib_bo_ = {};
     NativeBuffer stage_table_bo_ = {};
+    NativeLiveRanges live_ranges_;
 
     NativeBuffer scratch_bo_ = {};
     uint32_t     scratch_bytes_per_wave_ = 0;

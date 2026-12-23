@@ -20,12 +20,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifdef __APPLE__
-extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
-#endif
-
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#ifdef __APPLE__
+extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
 #endif
 
 enum {

@@ -63,6 +63,7 @@ struct ComputeDispatchItem {
     std::vector<BindingRef> bindingRefs;
     std::vector<GarnetNativeBuffer *> retainedBuffers;
     uint64_t imageTableVA = 0;
+    gm::native::NativeAddressCheckInput addressCheck;
     std::vector<GarnetNativeTexture *> textures;
     std::vector<GarnetNativeTexture *> writtenTextures;
     std::vector<GarnetNativeSparseTexture *> sparseTextures;

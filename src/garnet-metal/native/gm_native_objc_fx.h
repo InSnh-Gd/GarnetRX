@@ -2,10 +2,10 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * gm_native_objc_fx.h - Internal (hidden-visibility) pure-native MetalFX
- * FSR 3.1.6 bridge (MTLFXTemporalScaler, MTLFXFrameInterpolator) backed by
- * gm_native_fx_runner.*, gm_native_fsr3_layout.*, and verified zero-SPIR-V
- * fsr3_gfx12.gmnirb1 serialized-NIR bundle.
+ * gm_native_objc_fx.h - Internal (hidden-visibility) MetalFX objects of the
+ * native backend: temporal scaler, frame interpolator and temporal denoised
+ * scaler, each for Metal 3 and Metal 4 command buffers. The work is recorded by
+ * gm_native_objc_fx_backend.*.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_OBJC_FX_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_FX_H
@@ -13,93 +13,33 @@
 #import "gm_native_objc_objects.h"
 #import "gm_native_objc_shell.h"
 
-#include "gm_native_fsr3_layout.h"
-#include "gm_native_fx_runner.h"
-
 NS_ASSUME_NONNULL_BEGIN
 
-__attribute__((visibility("hidden")))
-@interface GarnetNativeFXTemporalScaler : NSObject
-
-@property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
-@property (nonatomic, readonly) NSUInteger inputWidth;
-@property (nonatomic, readonly) NSUInteger inputHeight;
-@property (nonatomic, readonly) NSUInteger outputWidth;
-@property (nonatomic, readonly) NSUInteger outputHeight;
-@property (nonatomic, readonly) MTLPixelFormat colorTextureFormat;
-@property (nonatomic, readonly) MTLPixelFormat depthTextureFormat;
-@property (nonatomic, readonly) MTLPixelFormat motionTextureFormat;
-@property (nonatomic, readonly) MTLPixelFormat outputTextureFormat;
-
-@property (nonatomic, strong, nullable) id colorTexture;
-@property (nonatomic, strong, nullable) id depthTexture;
-@property (nonatomic, strong, nullable) id motionTexture;
-@property (nonatomic, strong, nullable) id reactiveMaskTexture;
-@property (nonatomic, strong, nullable) id outputTexture;
-@property (nonatomic, strong, nullable) id fence;
-
-@property (nonatomic) float jitterOffsetX;
-@property (nonatomic) float jitterOffsetY;
-@property (nonatomic) float motionVectorScaleX;
-@property (nonatomic) float motionVectorScaleY;
-@property (nonatomic) BOOL depthReversed;
-@property (nonatomic) BOOL reset;
-
-- (void)encodeToCommandBuffer:(id)commandBuffer;
-
-/* Honest diagnostic accessors verifying real GMNIRB1 FSR 3.1.6 execution. */
+/* Diagnostics shared by all effects. */
+@protocol GarnetNativeFXDiagnostics <NSObject>
 - (NSUInteger)gmLoadedBundleEntries;
+/* Bundle entry of the last recorded kernel. */
 - (NSString *)gmPlannedEntryName;
+/* Kernels recorded since the effect was created. */
 - (uint32_t)gmDispatchedPassCount;
-
 @end
 
-__attribute__((visibility("hidden")))
-@interface GarnetNativeFXFrameInterpolator : NSObject
-
-@property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
-@property (nonatomic, readonly) NSUInteger inputWidth;
-@property (nonatomic, readonly) NSUInteger inputHeight;
-@property (nonatomic, readonly) NSUInteger outputWidth;
-@property (nonatomic, readonly) NSUInteger outputHeight;
-@property (nonatomic, readonly) MTLPixelFormat colorTextureFormat;
-@property (nonatomic, readonly) MTLPixelFormat depthTextureFormat;
-@property (nonatomic, readonly) MTLPixelFormat motionTextureFormat;
-@property (nonatomic, readonly) MTLPixelFormat outputTextureFormat;
-
-@property (nonatomic, strong, nullable) id prevColorTexture;
-@property (nonatomic, strong, nullable) id colorTexture;
-@property (nonatomic, strong, nullable) id depthTexture;
-@property (nonatomic, strong, nullable) id motionTexture;
-@property (nonatomic, strong, nullable) id outputTexture;
-@property (nonatomic, strong, nullable) id fence;
-
-@property (nonatomic) float jitterOffsetX;
-@property (nonatomic) float jitterOffsetY;
-@property (nonatomic) float motionVectorScaleX;
-@property (nonatomic) float motionVectorScaleY;
-@property (nonatomic) BOOL depthReversed;
-@property (nonatomic) BOOL shouldResetHistory;
-@property (nonatomic) float deltaTime;
-@property (nonatomic) float nearPlane;
-@property (nonatomic) float farPlane;
-@property (nonatomic) float fieldOfView;
-@property (nonatomic) float aspectRatio;
-
-- (void)encodeToCommandBuffer:(id)commandBuffer;
-
-- (NSUInteger)gmLoadedBundleEntries;
-- (NSString *)gmPlannedEntryName;
-- (uint32_t)gmDispatchedPassCount;
-
-@end
-
-@interface GarnetDevice (GarnetM5Fx)
+@interface GarnetDevice (GarnetNativeFX)
 - (BOOL)supportsMetalFXTemporalScaler;
 - (BOOL)supportsMetalFXFrameInterpolator;
-- (nullable id)newTemporalScalerWithDescriptor:(id)descriptor;
-- (nullable id)newFrameInterpolatorWithDescriptor:(id)descriptor;
+- (BOOL)supportsMetalFXTemporalDenoisedScaler;
+/* Return nil and log the reason when the descriptor cannot be served. */
+- (nullable id)newTemporalScalerWithDescriptor:(id)descriptor NS_RETURNS_RETAINED;
+- (nullable id)newFrameInterpolatorWithDescriptor:(id)descriptor NS_RETURNS_RETAINED;
+- (nullable id)newTemporalDenoisedScalerWithDescriptor:(id)descriptor NS_RETURNS_RETAINED;
+- (nullable id)gmNewMetal4TemporalScalerWithDescriptor:(id)descriptor NS_RETURNS_RETAINED;
+- (nullable id)gmNewMetal4FrameInterpolatorWithDescriptor:(id)descriptor NS_RETURNS_RETAINED;
+- (nullable id)gmNewMetal4TemporalDenoisedScalerWithDescriptor:(id)descriptor NS_RETURNS_RETAINED;
 @end
+
+/* Makes the MetalFX descriptor factories return the objects above for a GarnetDevice, unless
+ * the user's MetalFX settings select another implementation. Safe to call repeatedly. */
+__attribute__((visibility("hidden"))) void gm_native_fx_install_hooks(void);
 
 NS_ASSUME_NONNULL_END
 

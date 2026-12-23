@@ -180,14 +180,28 @@ bool native_fsr3_decode_layout(const uint8_t *data, size_t size, NativeFsr3Layou
     return true;
 }
 
-bool native_fsr3_plan_dispatch(const Gmnirb1Bundle &bundle,
-                               NativeFsr3Effect effect,
-                               uint32_t pass,
-                               uint32_t options,
-                               const uint32_t groups[3],
-                               uint32_t optical_search_wave,
-                               NativeFsr3DispatchPlan &out_plan) {
-    out_plan = {};
+bool native_fx_kernel_select(NativeFxKernel kernel, NativeFsr3Selection &out_sel) {
+    static constexpr const char *kNames[kNativeFxKernelCount] = {
+        "frame_ui", "spatial_denoise", "temporal_denoise", "clear", "convert",
+    };
+    out_sel = {};
+    const uint32_t index = static_cast<uint32_t>(kernel);
+    if (index >= kNativeFxKernelCount)
+        return false;
+    out_sel.nir_entry_name = std::string("fx:") + kNames[index];
+    out_sel.meta_entry_name = std::string("fxm:") + kNames[index];
+    out_sel.variant_key = (0xFFull << 16u) | index;
+    return true;
+}
+
+namespace {
+
+/* `subgroup_override` (0/32/64) wins over the size recorded in the bundle. */
+bool plan_selection(const Gmnirb1Bundle &bundle,
+                    const NativeFsr3Selection &sel,
+                    const uint32_t groups[3],
+                    uint32_t subgroup_override,
+                    NativeFsr3DispatchPlan &out_plan) {
     if (!bundle.is_loaded() || !groups)
         return false;
     if (groups[0] == 0u || groups[1] == 0u || groups[2] == 0u ||
@@ -196,13 +210,6 @@ bool native_fsr3_plan_dispatch(const Gmnirb1Bundle &bundle,
         groups[2] > kNativeFsr3MaxGroupsPerDim) {
         return false;
     }
-    if (!valid_subgroup_size(optical_search_wave))
-        return false;
-
-    NativeFsr3Selection sel;
-    if (!native_fsr3_select(effect, pass, options, sel))
-        return false;
-
     const Gmnirb1EntryView *nir_view = bundle.find(sel.nir_entry_name);
     const Gmnirb1EntryView *meta_view = bundle.find(sel.meta_entry_name);
     if (!nir_view || !meta_view)
@@ -232,9 +239,8 @@ bool native_fsr3_plan_dispatch(const Gmnirb1Bundle &bundle,
     else if (wave_flags == GMNIRB1_FLAG_REQUIRE_WAVE32)
         req_sg = 32u;
 
-    /* Preserve optical_search_wave permutation policy for OpticalFlow search pass 4. */
-    if (effect == NativeFsr3Effect::OpticalFlow && pass == 4u && optical_search_wave != 0u)
-        req_sg = optical_search_wave;
+    if (subgroup_override != 0u)
+        req_sg = subgroup_override;
 
     out_plan.nir_entry_name = sel.nir_entry_name;
     out_plan.variant_key = sel.variant_key;
@@ -245,6 +251,33 @@ bool native_fsr3_plan_dispatch(const Gmnirb1Bundle &bundle,
     out_plan.nir_entry = nir_view;
     out_plan.layout = layout;
     return true;
+}
+
+} // namespace
+
+bool native_fsr3_plan_dispatch(const Gmnirb1Bundle &bundle,
+                               NativeFsr3Effect effect,
+                               uint32_t pass,
+                               uint32_t options,
+                               const uint32_t groups[3],
+                               uint32_t optical_search_wave,
+                               NativeFsr3DispatchPlan &out_plan) {
+    out_plan = {};
+    NativeFsr3Selection sel;
+    if (!valid_subgroup_size(optical_search_wave) || !native_fsr3_select(effect, pass, options, sel))
+        return false;
+    /* Only the optical flow search pass can run at either wave size. */
+    const bool search = effect == NativeFsr3Effect::OpticalFlow && pass == 4u;
+    return plan_selection(bundle, sel, groups, search ? optical_search_wave : 0u, out_plan);
+}
+
+bool native_fx_plan_kernel(const Gmnirb1Bundle &bundle,
+                           NativeFxKernel kernel,
+                           const uint32_t groups[3],
+                           NativeFsr3DispatchPlan &out_plan) {
+    out_plan = {};
+    NativeFsr3Selection sel;
+    return native_fx_kernel_select(kernel, sel) && plan_selection(bundle, sel, groups, 0u, out_plan);
 }
 
 } // namespace gm::native
