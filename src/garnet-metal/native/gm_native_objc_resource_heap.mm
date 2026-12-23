@@ -1,0 +1,159 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ */
+#import "gm_native_objc_resource_heap.h"
+
+#import "gm_native_objc_objects.h"
+#import "gm_native_objc_sparse.h"
+#import "gm_native_objc_texture.h"
+
+#import <objc/runtime.h>
+
+#include <algorithm>
+#include <cstring>
+
+namespace gm::native::mtl {
+
+/* Reads return zero and writes are dropped: no address is involved. */
+static constexpr uint32_t kNullDescriptor[8] = {0u, 0u, 0u, 0x80000000u, 0u, 0u, 0u, 0u};
+
+void ResourceHeap::mirror(uint32_t slot, const uint32_t desc[8]) {
+    /* The newest backing belongs to heap_; older ones keep their last entry as clamp target. */
+    for (size_t i = 0u; i + 1u < backings_.size(); ++i) {
+        if (slot + 1u < backings_[i].count)
+            std::memcpy(static_cast<uint32_t *>(backings_[i].bo.cpu) + size_t{slot} * 8u, desc, 32u);
+    }
+}
+
+bool ResourceHeap::alloc(GarnetDeviceCore &core, const uint32_t desc[8], uint64_t &out_id,
+                         std::string &out_error) {
+    for (;;) {
+        uint32_t have = 0u;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            uint32_t slot = 0u;
+            if (heap_.is_initialized() && heap_.alloc_slot(slot)) {
+                if (!heap_.write_descriptor(slot, desc)) {
+                    out_error = "resource heap write failed";
+                    return false;
+                }
+                mirror(slot, desc);
+                std::atomic_thread_fence(std::memory_order_release);
+                out_id = (static_cast<uint64_t>(generation_[slot]) << 32) | slot;
+                return true;
+            }
+            have = heap_.is_initialized() ? heap_.heap_count() : 0u;
+        }
+        if (have == kMaxCount) {
+            out_error = "resource heap is full";
+            return false;
+        }
+        /* Allocate outside mu_: a resource may be released by a thread that holds runnerMutex. */
+        const uint32_t want = have ? std::min(have * 2u, kMaxCount) : kFirstCount;
+        NativeBuffer bo{};
+        std::lock_guard<std::mutex> run(core.runnerMutex);
+        if (!core.runner || !core.runner->is_initialized() ||
+            !core.runner->alloc_buffer(uint64_t{want} * 32u, false, bo, out_error) || !bo.cpu) {
+            if (bo.gpu_va) core.runner->free_buffer(bo);
+            if (out_error.empty()) out_error = "resource heap allocation failed";
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        const uint32_t now = heap_.is_initialized() ? heap_.heap_count() : 0u;
+        if (now != have) {
+            core.runner->free_buffer(bo); /* Another thread grew it first. */
+            continue;
+        }
+        auto *cpu = static_cast<uint32_t *>(bo.cpu);
+        uint32_t reserved = 1u;
+        const bool ok = have ? heap_.grow(cpu, bo.gpu_va, want)
+                             : heap_.init(cpu, bo.gpu_va, want, 8u, kNullDescriptor, out_error) &&
+                                   heap_.alloc_slot(reserved) && reserved == 0u;
+        if (!ok) {
+            core.runner->free_buffer(bo);
+            if (out_error.empty()) out_error = "resource heap setup failed";
+            return false;
+        }
+        generation_.resize(want, 1u);
+        backings_.push_back({bo, want});
+        std::atomic_thread_fence(std::memory_order_release);
+        user_value_.store(bo.gpu_va | (static_cast<uint64_t>(want / kCountUnit) << 48),
+                          std::memory_order_release);
+    }
+}
+
+void ResourceHeap::free(uint64_t id) {
+    const uint32_t slot = static_cast<uint32_t>(id);
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!slot || !heap_.free_slot(slot)) return;
+    ++generation_[slot];
+    mirror(slot, kNullDescriptor);
+}
+
+void ResourceHeap::destroy(NativeComputeRunner &runner) {
+    std::lock_guard<std::mutex> lock(mu_);
+    user_value_.store(0ull, std::memory_order_release);
+    for (auto &b : backings_) runner.free_buffer(b.bo);
+    backings_.clear();
+}
+
+} // namespace gm::native::mtl
+
+/* Associated with the resource; returns the slot when the resource goes away. */
+@interface GarnetNativeHeapSlot : NSObject {
+@public
+    std::weak_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    uint64_t _rid;
+}
+@end
+@implementation GarnetNativeHeapSlot
+- (void)dealloc {
+    if (auto core = _core.lock()) core->resourceHeap.free(_rid);
+}
+@end
+
+namespace gm::native::mtl {
+
+uint64_t resource_heap_id(const std::shared_ptr<GarnetDeviceCore> &core, id object) {
+    static char key;
+    if (!core || !object) return 0ull;
+    @synchronized(object) {
+        GarnetNativeHeapSlot *slot = objc_getAssociatedObject(object, &key);
+        if (slot) return slot->_rid;
+        uint32_t desc[8] = {};
+        NSError *error = nil;
+        if ([object isKindOfClass:GarnetNativeSamplerState.class]) {
+            [static_cast<GarnetNativeSamplerState *>(object) gmCopySqImgSamp:desc];
+        } else if ([object isKindOfClass:GarnetNativeSparseTexture.class]) {
+            if (![static_cast<GarnetNativeSparseTexture *>(object) gmBuildSqImgRsrc:desc error:&error]) return 0ull;
+        } else if (![static_cast<GarnetNativeTexture *>(object) gmBuildSqImgRsrc:desc error:&error]) {
+            NSLog(@"GarnetMetal: no resource ID for texture: %@", error.localizedDescription);
+            return 0ull;
+        }
+        uint64_t rid = 0ull;
+        std::string err;
+        if (!core->resourceHeap.alloc(*core, desc, rid, err)) {
+            NSLog(@"GarnetMetal: no resource ID: %s", err.c_str());
+            return 0ull;
+        }
+        slot = [GarnetNativeHeapSlot new];
+        slot->_core = core;
+        slot->_rid = rid;
+        {
+            std::lock_guard<std::mutex> lock(core->imageMutex);
+            if (!core->images) core->images = [NSMapTable strongToWeakObjectsMapTable];
+            [core->images setObject:object forKey:@(rid)];
+        }
+        objc_setAssociatedObject(object, &key, slot, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return rid;
+    }
+}
+
+id resource_heap_object(GarnetDeviceCore &core, uint64_t rid) {
+    if (!rid) return nil;
+    std::lock_guard<std::mutex> lock(core.imageMutex);
+    return [core.images objectForKey:@(rid)];
+}
+
+} // namespace gm::native::mtl

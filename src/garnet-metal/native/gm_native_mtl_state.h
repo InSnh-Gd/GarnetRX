@@ -322,6 +322,8 @@ struct LazyLibraryEntryIndex {
     std::string alias_name;
     uint64_t    bitcode_offset = 0ull;
     uint64_t    bitcode_size   = 0ull;
+    uint64_t    reflection_offset = 0ull;
+    uint64_t    reflection_size   = 0ull;
     uint8_t     mtlb_type      = 0u;
 };
 

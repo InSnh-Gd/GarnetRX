@@ -11,6 +11,7 @@
 #import "gm_native_objc_render_internal.h"
 #import "gm_native_objc_texture.h"
 
+#include "gm_native_inline_sampler.h"
 #include "gm_air_to_nir.h"
 
 #include <cstdlib>
@@ -121,12 +122,10 @@ struct TileBufSlot {
                         error:(NSError * _Nullable * _Nullable)error {
     if (error) *error = nil;
     if (!table || !_computePso) return YES;
-    const auto &resources = [_computePso gmFunction].gmComputeResources;
-    if (!resources.hasInlineSamplers) return YES;
-    gm::native::NativeSamplerDesc desc;
-    uint32_t words[4] = {};
+    const auto &bindings = [_computePso gmBindings];
     std::string samplerError;
-    if (!core.surfaceCtx.build_sampler_descriptor(desc, words, samplerError)) {
+    if (bindings && !gm::native::write_inline_samplers(core.surfaceCtx, *bindings, static_cast<uint8_t *>(table),
+                                                       gm::native::render_detail::kStVtxStrideBase, samplerError)) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
                 4, [NSString stringWithFormat:@"tile inline sampler build failed: %s",
@@ -134,11 +133,6 @@ struct TileBufSlot {
         }
         return NO;
     }
-    constexpr size_t kInlineSamplerOffset =
-        gm::native::render_detail::kStSampBase +
-        (gm::air::kGmInlineSamplerSlotBase - gm::air::kGmSamplerSlotBase) * 16u;
-    static_assert(kInlineSamplerOffset + 16u <= gm::native::render_detail::kStVtxStrideBase);
-    std::memcpy(static_cast<uint8_t *>(table) + kInlineSamplerOffset, words, sizeof(words));
     return YES;
 }
 

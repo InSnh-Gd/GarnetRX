@@ -2487,6 +2487,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             const bool hasGfxDraw = (firstDrawIdx < draws.size());
             const RecordedDraw &firstDraw = hasGfxDraw ? draws[firstDrawIdx] : draws[0];
             gm::native::NativeGfxSubpassSpec msp;
+            const uint64_t heapVal = core->resourceHeap.user_value(zeroPageVA);
             msp.screen_scissor = {0u, 0u, targetW, targetH};
             msp.initial_viewport = hasGfxDraw
                 ? firstDraw.viewport
@@ -2654,11 +2655,14 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     std::memcpy(tStBytes + GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE, numWg, sizeof(numWg));
                     std::memcpy(tStBytes + GM_NATIVE_STAGE_TABLE_LOCAL_SIZE_BASE, localSz, sizeof(localSz));
                     uint32_t packedTileSgprs = 0u;
+                    const auto tileBindings = [[rd.tilePipeline gmComputePipeline] gmBindings];
                     const uint32_t numTileBufs = std::min<uint32_t>(
                         static_cast<uint32_t>(gm::native::mtl::kMaxBufferBindings),
                         GM_NATIVE_STAGE_TABLE_MAX_BUFFERS);
                     if (!gm_native_pack_inline_user_sgprs(
-                            tStVA, tStVA + GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE,
+                            tStVA,
+                            tileBindings && tileBindings->uses_heap
+                                ? heapVal : tStVA + GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE,
                             tcall.tile_plan.inline_buffer_mask, rd.vsBufVAs, numTileBufs,
                             zeroPageVA, tcall.tile_req.user_data, &packedTileSgprs)) {
                         return gm::native::mtl::make_native_objc_error(
@@ -2788,8 +2792,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         call.task_user_data = {
                             static_cast<uint32_t>(objStVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(objStVA >> 32),
-                            static_cast<uint32_t>(zeroPageVA & 0xFFFFFFFFull),
-                            static_cast<uint32_t>(zeroPageVA >> 32),
+                            static_cast<uint32_t>(heapVal & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(heapVal >> 32),
                             static_cast<uint32_t>(taskRingOffVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(taskRingOffVA >> 32),
                             static_cast<uint32_t>(nwgVA & 0xFFFFFFFFull),
@@ -2862,8 +2866,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         call.gs_user_data = {
                             static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(vsStVA >> 32),
-                            static_cast<uint32_t>(zeroPageVA & 0xFFFFFFFFull),
-                            static_cast<uint32_t>(zeroPageVA >> 32),
+                            static_cast<uint32_t>(heapVal & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(heapVal >> 32),
                             static_cast<uint32_t>(meshNwgVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(meshNwgVA >> 32),
                             static_cast<uint32_t>(di),
@@ -2899,15 +2903,16 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         call.gs_user_data = {
                             static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(vsStVA >> 32),
-                            0u, 0u,
+                            static_cast<uint32_t>(heapVal & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(heapVal >> 32),
                             call.tess_offchip_layout,
                             0u,
                         };
                     } else {
                         call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull));
                         call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA >> 32));
-                        call.gs_user_data.push_back(0u);
-                        call.gs_user_data.push_back(0u);
+                        call.gs_user_data.push_back(static_cast<uint32_t>(heapVal & 0xFFFFFFFFull));
+                        call.gs_user_data.push_back(static_cast<uint32_t>(heapVal >> 32));
                         call.gs_user_data.push_back(static_cast<uint32_t>(call.base_vertex));
                         call.gs_user_data.push_back(call.base_instance);
                         call.gs_user_data.push_back(static_cast<uint32_t>(di));
@@ -2958,8 +2963,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         call.ps_user_start = 0u;
                         call.ps_user_data.push_back(static_cast<uint32_t>(fsStVA & 0xFFFFFFFFull));
                         call.ps_user_data.push_back(static_cast<uint32_t>(fsStVA >> 32));
-                        call.ps_user_data.push_back(0u);
-                        call.ps_user_data.push_back(0u);
+                        call.ps_user_data.push_back(static_cast<uint32_t>(heapVal & 0xFFFFFFFFull));
+                        call.ps_user_data.push_back(static_cast<uint32_t>(heapVal >> 32));
                         const uint8_t fsInCnt = rd.meshPipeline
                                                     ? [rd.meshPipeline gmFsInlineCount]
                                                     : [rd.pipeline gmFsInlineCount];

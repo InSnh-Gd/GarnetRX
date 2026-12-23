@@ -10,6 +10,8 @@
 
 #import "gm_native_objc_objects.h"
 
+namespace gm::native::mtl { struct ArgumentLayout; }
+
 NS_ASSUME_NONNULL_BEGIN
 
 __attribute__((visibility("hidden")))
@@ -50,9 +52,8 @@ __attribute__((visibility("hidden")))
 
 __attribute__((visibility("hidden")))
 @interface GarnetNativeArgumentEncoder : NSObject
-- (nullable instancetype)initWithFunction:(GarnetNativeFunction *)function
-                              bufferIndex:(NSUInteger)bufferIndex;
-- (void)setAccelerationStructure:(nullable id)as atIndex:(NSUInteger)index;
+- (nullable instancetype)initWithLayout:(std::shared_ptr<const gm::native::mtl::ArgumentLayout>)layout
+                                 device:(GarnetDevice *)device;
 @end
 
 NS_ASSUME_NONNULL_END

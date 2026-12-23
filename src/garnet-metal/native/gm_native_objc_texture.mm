@@ -710,7 +710,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 
     /* Compute authoritative GFX12 ac_surface layout via Mesa libaddrlib when available. */
     const gm::native::NativeTextureDesc surfDesc = make_native_tex_desc(_desc);
-    if (core->surfaceCtxReady) {
+    if (core->surfaceCtxReady && _desc.texture_type != gm::native::mtl::MtlTextureType::TexBuffer) {
         if (!core->surfaceCtx.compute_layout(surfDesc, _surfaceLayout, err)) {
             if (_iosurface) {
                 CFRelease(_iosurface);
@@ -967,7 +967,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         }
         return nil;
     }
-    if (core->surfaceCtxReady) {
+    if (core->surfaceCtxReady && _desc.texture_type != gm::native::mtl::MtlTextureType::TexBuffer) {
         gm::native::NativeTextureDesc surfDesc = make_native_tex_desc(_desc);
         /* Mixed MTLHeap sub-allocations share one backing BO without per-range PTE.DCC. */
         surfDesc.allow_dcc = false;
@@ -1066,18 +1066,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         }
         _swizzle = reqSwz;
     }
-    /* Texture-buffer views without full buffer-texture descriptor wiring fail closed. */
-    if (in.texture_type == static_cast<uint64_t>(MTLTextureTypeTextureBuffer)) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(1, @"buffer-backed MTLTextureTypeTextureBuffer unsupported");
-        }
-        return nil;
-    }
-
+    const bool texelBuffer = in.texture_type == static_cast<uint64_t>(MTLTextureTypeTextureBuffer);
     std::string err;
     const auto vst = gm::native::mtl::validate_texture_desc(in, core->maxWorkingSetBytes, _desc, err);
     if (vst != gm::native::mtl::MtlStatus::Ok ||
-        _desc.texture_type != gm::native::mtl::MtlTextureType::Tex2D ||
+        (_desc.texture_type != gm::native::mtl::MtlTextureType::Tex2D && !texelBuffer) ||
         _desc.mipmap_levels != 1u || _desc.array_length != 1u || _desc.bpe == 0u) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
@@ -1087,6 +1080,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return nil;
     }
     const uint64_t minRow = static_cast<uint64_t>(_desc.width) * _desc.bpe;
+    if (texelBuffer && !bytesPerRow) bytesPerRow = minRow;
     if (bytesPerRow < minRow || (bytesPerRow % _desc.bpe) != 0u || _desc.height == 0u) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(5, @"invalid buffer texture bytesPerRow");
@@ -1119,6 +1113,21 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _linearLayout.mips = {mip};
     _linearLayout.slice_stride_bytes = mip.slice_bytes;
     _linearLayout.total_bytes = mip.slice_bytes;
+
+    if (!texelBuffer && core->surfaceCtxReady) {
+        gm::native::NativeTextureDesc surface = make_native_tex_desc(_desc);
+        surface.linear = true;
+        surface.allow_dcc = false;
+        if (!core->surfaceCtx.compute_layout(surface, _surfaceLayout, err)) {
+            if (error) *error = gm::native::mtl::make_native_objc_error(4, @"buffer texture layout unavailable");
+            return nil;
+        }
+        /* The caller, not the surface library, chose the row pitch. */
+        _surfaceLayout.surf_pitch = static_cast<uint32_t>(bytesPerRow / _desc.bpe);
+        _surfaceLayout.surf_size = _surfaceLayout.surf_slice_size = _surfaceLayout.total_size = mip.slice_bytes;
+        _surfaceLayout.gfx12_dcc_enabled = false;
+        _surfaceLayout.dcc_max_compressed_block_size = 0u;
+    }
 
     _core = std::move(core);
     _device = device;
@@ -1296,6 +1305,18 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return NO;
     }
     if (_hasCachedSqImgRsrc) {
+        std::memcpy(outDesc8, _cachedSqImgRsrc, sizeof(_cachedSqImgRsrc));
+        return YES;
+    }
+    if (_core && _desc.texture_type == gm::native::mtl::MtlTextureType::TexBuffer) {
+        std::string detail;
+        if (!_core->surfaceCtx.build_buffer_texture_descriptor(to_surface_pixel_format(_desc.pixel_format),
+                                                               [self gmBaseGpuVA], _desc.width, _cachedSqImgRsrc,
+                                                               detail)) {
+            if (error) *error = gm::native::mtl::make_native_objc_error(4, @(detail.c_str()));
+            return NO;
+        }
+        _hasCachedSqImgRsrc = YES;
         std::memcpy(outDesc8, _cachedSqImgRsrc, sizeof(_cachedSqImgRsrc));
         return YES;
     }

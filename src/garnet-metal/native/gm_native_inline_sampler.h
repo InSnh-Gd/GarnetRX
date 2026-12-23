@@ -2,9 +2,13 @@
 #pragma once
 
 #include "gm_air_to_nir.h"
+#include "gm_native_compute_descriptors.h"
+#include "gm_native_kernel_bindings.h"
 #include "gm_native_surface.h"
 
 #include <cmath>
+#include <cstring>
+#include <string>
 
 namespace gm::native {
 
@@ -35,6 +39,27 @@ inline bool decode_inline_sampler(const gm::air::GmAirInlineSamplerInfo &s, Nati
     out.lod_min_clamp = s.lod_min;
     out.lod_max_clamp = s.lod_max;
     out.border_color = static_cast<SamplerBorderColor>(s.border_color);
+    return true;
+}
+
+/* Fills the constexpr sampler area of a stage table. */
+inline bool write_inline_samplers(const NativeSurfaceContext &ctx, const NativeKernelBindings &bindings,
+                                  uint8_t *table, size_t table_bytes, std::string &error) {
+    constexpr size_t base = kNativeComputeSampDescBase +
+        (gm::air::kGmInlineSamplerSlotBase - gm::air::kGmSamplerSlotBase) * kNativeComputeSampDescStride;
+    for (const auto &s : bindings.inline_samplers) {
+        gm::air::GmAirInlineSamplerInfo info;
+        gm::air::decode_air_sampler_state(s.state[0], s.state[1], info);
+        NativeSamplerDesc desc;
+        uint32_t words[4] = {};
+        const size_t offset = base + size_t{s.slot} * kNativeComputeSampDescStride;
+        if (offset + sizeof(words) > table_bytes || !decode_inline_sampler(info, desc)) {
+            error = "invalid constexpr sampler state";
+            return false;
+        }
+        if (!ctx.build_sampler_descriptor(desc, words, error)) return false;
+        std::memcpy(table + offset, words, sizeof(words));
+    }
     return true;
 }
 

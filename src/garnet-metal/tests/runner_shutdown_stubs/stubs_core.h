@@ -320,6 +320,9 @@ struct gm_aco_compiled_shader {
     uint32_t inline_buffer_mask = 0;
     bool uses_tg_size_sgpr = false;
     bool uses_grid_tiles = false;
+    bool uses_tier2_heap = false;
+    bool reads_memory_pointers = false;
+    bool writes_memory_pointers = false;
     std::string disasm;
 };
 
@@ -378,11 +381,19 @@ struct GmAirLoweringOptions {
     std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> visible_function_tables;
     std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> intersection_function_tables;
 };
-struct GmAirMeta { bool requires_simdgroup_32 = false; };
+inline constexpr uint32_t kGmTexSlotBase = 32u, kGmSamplerSlotBase = 160u, kGmInlineSamplerSlotBase = 176u;
+enum : uint32_t { GM_AIR_BIND_TEXTURE = 3, GM_AIR_BIND_SAMPLER = 4 };
+struct GmAirBinding { uint32_t kind = 0, desc_set = 0, desc_slot = 0, access = 0, tex_dim = 0; };
+struct GmAirInlineSamplerInfo { uint32_t desc_slot = 0; uint64_t raw_state[2] = {}; };
+struct GmAirReflectionMeta {
+    bool requires_simdgroup_32 = false;
+    std::vector<GmAirBinding> bindings;
+    std::vector<GmAirInlineSamplerInfo> inline_samplers;
+};
 struct GmAirNirOutput {
     GmAirStatus status = GM_AIR_OK;
     nir_shader *nir = nullptr;
-    GmAirMeta meta = {};
+    GmAirReflectionMeta meta = {};
     std::string error_detail;
 };
 struct MtlbFunctionEntry {

@@ -10,6 +10,7 @@
  * bytecode converter, and zero fake-success stubs: unimplemented Metal
  * selectors fail closed with UNSUPPORTED telemetry.
  */
+#import "gm_native_objc_reflection.h"
 #import "gm_native_objc_shell.h"
 #import "gm_native_objc_fx.h"
 #import <objc/message.h>
@@ -226,6 +227,9 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
 }
 
 } // namespace
+
+/* Same values as MTLPipelineOptionBindingInfo / BufferTypeInfo. */
+static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo;
 
 @implementation GarnetDevice {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
@@ -1321,8 +1325,14 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
                                                @"compute pipeline descriptor is nil");
         return nil;
     }
-    if (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) {
-        return [self unsupportedSelector:_cmd error:error];
+    if (options & kReflectionOptions) {
+        id pso = [self newComputePipelineStateWithDescriptor:descriptor options:(options & ~kReflectionOptions) reflection:nil error:error];
+        if (!pso) return nil;
+        id info = gm::native::mtl::compute_reflection(self, descriptor.computeFunction, descriptor.stageInputDescriptor, options, error);
+        if (!info) return nil;
+        [pso gmSetReflection:info];
+        if (reflection) *reflection = info;
+        return pso;
     }
     if (options & MTLPipelineOptionFailOnBinaryArchiveMiss) {
         id<MTLFunction> fn = descriptor.computeFunction;
@@ -1425,10 +1435,14 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
     if (reflection) {
         *reflection = nil;
     }
-    (void)options;
-    /* Do not fabricate fake reflection data when caller asks for reflection. */
-    if (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) {
-        return [self unsupportedSelector:_cmd error:error];
+    if (options & kReflectionOptions) {
+        id pso = [self newComputePipelineStateWithFunction:computeFunction error:error];
+        if (!pso) return nil;
+        id info = gm::native::mtl::compute_reflection(self, computeFunction, nil, options, error);
+        if (!info) return nil;
+        [pso gmSetReflection:info];
+        if (reflection) *reflection = info;
+        return pso;
     }
     return [self newComputePipelineStateWithFunction:computeFunction error:error];
 }
@@ -1539,8 +1553,14 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
     if (error) {
         *error = nil;
     }
-    if (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) {
-        return [self unsupportedSelector:_cmd error:error];
+    if (options & kReflectionOptions) {
+        id pso = [self newRenderPipelineStateWithDescriptor:descriptor options:(options & ~kReflectionOptions) reflection:nil error:error];
+        if (!pso) return nil;
+        id info = gm::native::mtl::render_reflection(self, descriptor, options, error);
+        if (!info) return nil;
+        [pso gmSetReflection:info];
+        if (reflection) *reflection = info;
+        return pso;
     }
     if (options & MTLPipelineOptionFailOnBinaryArchiveMiss) {
         if (!_core || !_ready || ![descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]]) {
@@ -1617,8 +1637,14 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
     if (error) {
         *error = nil;
     }
-    if (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) {
-        return [self unsupportedSelector:_cmd error:error];
+    if (options & kReflectionOptions) {
+        id pso = [self newRenderPipelineStateWithMeshDescriptor:descriptor options:(options & ~kReflectionOptions) reflection:nil error:error];
+        if (!pso) return nil;
+        id info = gm::native::mtl::render_reflection(self, descriptor, options, error);
+        if (!info) return nil;
+        [pso gmSetReflection:info];
+        if (reflection) *reflection = info;
+        return pso;
     }
     if (!_core || !_ready) {
         if (error) {
@@ -1651,8 +1677,14 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
                                                   error:(NSError * _Nullable * _Nullable)error {
     if (reflection) *reflection = nil;
     if (error) *error = nil;
-    if (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) {
-        return [self unsupportedSelector:_cmd error:error];
+    if (options & kReflectionOptions) {
+        id pso = [self newRenderPipelineStateWithTileDescriptor:descriptor options:(options & ~kReflectionOptions) reflection:nil error:error];
+        if (!pso) return nil;
+        id info = gm::native::mtl::render_reflection(self, descriptor, options, error);
+        if (!info) return nil;
+        [pso gmSetReflection:info];
+        if (reflection) *reflection = info;
+        return pso;
     }
     if (!_core || !_ready) {
         if (error) {

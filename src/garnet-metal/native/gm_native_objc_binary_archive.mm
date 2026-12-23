@@ -27,7 +27,7 @@
 
 namespace {
 
-static constexpr uint32_t kNativeBinaryArchiveAbiVer = 2u;
+static constexpr uint32_t kNativeBinaryArchiveAbiVer = 3u;
 
 void add_ba_protocol(Class cls) {
     Protocol *p = objc_getProtocol("MTLBinaryArchive");
@@ -460,6 +460,7 @@ void copy_func_constants(GarnetNativeFunction *fn,
                     (up.uses_simdgroup_32 ? 2u : 0u) |
                     (up.uses_grid_tiles ? 4u : 0u) |
                     (descriptor.supportIndirectCommandBuffers ? 8u : 0u);
+    payload.bindings = up.bindings->to_words();
     payload.local_size[0] = defLocal[0];
     payload.local_size[1] = defLocal[1];
     payload.local_size[2] = defLocal[2];

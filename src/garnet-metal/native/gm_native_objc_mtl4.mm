@@ -73,31 +73,15 @@ static GarnetNativeTensor * _Nullable lookup_tensor(uint64_t rid) {
     return t;
 }
 
-// A resource owns its opaque ID. The device registry holds only weak references.
-// Do not derive IDs from VA or object addresses, which can both be recycled.
 static MTLResourceID image_id(GarnetDevice *device, id object) {
-    static char key;
-    static std::atomic<uint64_t> serial{1ull << 62};
-    auto core = [device gmDeviceCore];
     MTLResourceID value = {};
-    if (!core) return value;
-    std::lock_guard<std::mutex> lock(core->imageMutex);
-    NSNumber *rid = objc_getAssociatedObject(object, &key);
-    if (!rid) {
-        rid = @(serial.fetch_add(1, std::memory_order_relaxed));
-        if (!core->images) core->images = [NSMapTable strongToWeakObjectsMapTable];
-        [core->images setObject:object forKey:rid];
-        objc_setAssociatedObject(object, &key, rid, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    value._impl = rid.unsignedLongLongValue;
+    value._impl = gm::native::mtl::resource_heap_id([device gmDeviceCore], object);
     return value;
 }
 
 static id lookup_image(GarnetDevice *device, uint64_t rid) {
     auto core = [device gmDeviceCore];
-    if (!rid || !core) return nil;
-    std::lock_guard<std::mutex> lock(core->imageMutex);
-    return [core->images objectForKey:@(rid)];
+    return core ? gm::native::mtl::resource_heap_object(*core, rid) : nil;
 }
 
 static NSInteger get_int_prop(id obj, const char *selName, NSInteger fallback = 0) {
@@ -951,12 +935,11 @@ __attribute__((visibility("hidden")))
         }
     }
     _boundBufferMask = mask;
-    if (resources.hasImages) {
-        for (size_t i = 0; i < gm::native::kNativeComputeTexDescLimit; ++i) {
-            if (resources.textureAccess[i]) [_innerCompute setTexture:[_argTable gmTextureAtIndex:i] atIndex:i];
-        }
+    if (const auto &bindings = [wrapped gmBindings]) {
+        for (const auto &image : bindings->images)
+            [_innerCompute setTexture:[_argTable gmTextureAtIndex:image.slot] atIndex:image.slot];
         for (size_t i = 0; i < gm::native::kNativeComputeSampDescLimit; ++i) {
-            if (resources.samplerMask & (1u << i))
+            if (bindings->sampler_mask & (1u << i))
                 [_innerCompute setSamplerState:[_argTable gmSamplerAtIndex:i] atIndex:i];
         }
     }
