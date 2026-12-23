@@ -143,7 +143,7 @@ struct DpcdCaps {
 	uint8_t extMaxLaneCountRaw; // 0x2202 raw (for stuck-high 0xFF validation)
 	uint8_t uhbrAuxRdInt;       // 0x2216 (128B132B_TRAINING_AUX_RD_INTERVAL)
 	uint8_t sinkStatus;         // 0x0205 (bit 3 = INTRA_HOP_AUX_REPLY_INDICATION)
-	uint8_t mstmCtrl;           // 0x0021 (MSTM_CTRL)
+	uint8_t mstmCtrl;           // 0x0021 (MSTM_CAP, read-only)
 	bool lttprPresent;          // 0xF0000..0xF0007 valid with repeaterCount 1..8
 	uint8_t lttprRev;           // 0xF0000
 	uint8_t lttprMaxLinkRate;   // 0xF0001

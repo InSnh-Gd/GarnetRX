@@ -1667,6 +1667,12 @@ __attribute__((noinline)) inline bool trainDpLink(const Hw &hw, const rdna4aux::
 			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, rdna4uhbr::kDpcdPhyRepeaterMode,
 			                          &transparent, 1u);
 		}
+		// A 128b/132b link sets MST_EN. The sink keeps it across a warm reboot or a teardown that
+		// could not reach it, and would then reject the SST stream.
+		if ((dpcd.codingCap & 0x02u) != 0u) {
+			const uint8_t mstmOff = 0x00u;
+			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, rdna4uhbr::kDpcdMstmCtrl, &mstmOff, 1u);
+		}
 		if ((dpcd.fecCap & 1u) != 0u) {
 			const uint8_t fecReady = enableFec ? 1u : 0u;
 			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0120u, &fecReady, 1u);
