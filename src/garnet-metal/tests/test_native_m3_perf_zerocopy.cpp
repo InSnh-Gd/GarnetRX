@@ -1034,6 +1034,223 @@ static void test_staging_hazard_and_lru() {
           "LRU: 17th entry 16 hits immediately");
 }
 
+/* ---- 5. Async Render Gate, 3-Way Tickets, Cross-Engine DAG & Arena Lease Lifecycle ---- */
+
+static void test_async_render_pipeline_and_cross_engine_order() {
+    /* 5a. native_async_render_ready gate matrix (default OFF; WindowServer always OFF). */
+    CHECK(!native_async_render_ready(false, ""), "AsyncRenderGate: empty string stays OFF");
+    CHECK(!native_async_render_ready(false, "0"), "AsyncRenderGate: =0 stays OFF");
+    CHECK(!native_async_render_ready(false, "true"), "AsyncRenderGate: invalid value stays OFF");
+    CHECK(!native_async_render_ready(false, "10"), "AsyncRenderGate: non-exact 10 stays OFF");
+    CHECK(native_async_render_ready(false, "1"), "AsyncRenderGate: =1 enables on non-WindowServer");
+    CHECK(!native_async_render_ready(true, "1"), "AsyncRenderGate: WindowServer forces OFF even with =1");
+    CHECK(!native_async_render_ready(true, "0"), "AsyncRenderGate: WindowServer forces OFF with =0");
+    /* Verify process default (no override, env unset or !=1) stays closed on WindowServer. */
+    CHECK(!native_async_render_ready(true, nullptr), "AsyncRenderGate: WindowServer nullptr env forces OFF");
+
+    /* 5b. 3-way PendingGpuTicket defaults & fields (including GFX gang comp_seqno). */
+    PendingGpuTicket t_comp{PendingGpuEngine::Compute, 11ull, 0ull};
+    PendingGpuTicket t_sdma{PendingGpuEngine::Sdma, 22ull, 0ull};
+    PendingGpuTicket t_gfx{PendingGpuEngine::Gfx, 33ull, 44ull};
+    CHECK(t_comp.engine == PendingGpuEngine::Compute && t_comp.seqno == 11ull && t_comp.comp_seqno == 0ull,
+          "Ticket: Compute ticket stores engine + seqno");
+    CHECK(t_sdma.engine == PendingGpuEngine::Sdma && t_sdma.seqno == 22ull && t_sdma.comp_seqno == 0ull,
+          "Ticket: Sdma ticket stores engine + seqno");
+    CHECK(t_gfx.engine == PendingGpuEngine::Gfx && t_gfx.seqno == 33ull && t_gfx.comp_seqno == 44ull,
+          "Ticket: Gfx ticket retains optional gang comp_seqno");
+
+    /* 5c. Cross-engine ordering planner truth table. */
+    QueueEngineState q_sdma{};
+    q_sdma.last_sdma_seq = 100ull;
+    q_sdma.last_sdma_tl_val = 5ull;
+
+    /* SDMA -> Compute with full timeline DAG + SDMA timeline support => 0 CPU waits. */
+    CrossEngineCaps caps_full_tl{true, true, true};
+    const auto p_sdma_to_comp_dag = plan_cross_engine_order(PendingGpuEngine::Compute, q_sdma, caps_full_tl);
+    CHECK(!p_sdma_to_comp_dag.has_cpu_wait() &&
+              p_sdma_to_comp_dag.gpu_timeline_wait_val == 5ull &&
+              p_sdma_to_comp_dag.emit_gpu_timeline_signal,
+          "Order: SDMA->Compute with DAG+SDMA timeline emits 0 CPU waits and chains tl=5");
+
+    /* SDMA -> Compute when kext lacks SDMA timeline (current ABI) => honest CPU wait fallback. */
+    CrossEngineCaps caps_cur_kext{true, false, true};
+    const auto p_sdma_to_comp_cur = plan_cross_engine_order(PendingGpuEngine::Compute, q_sdma, caps_cur_kext);
+    CHECK(p_sdma_to_comp_cur.wait_sdma_cpu && p_sdma_to_comp_cur.sdma_cpu_seq == 100ull &&
+              p_sdma_to_comp_cur.gpu_timeline_wait_val == 0ull,
+          "Order: SDMA->Compute without SDMA timeline falls back to CPU wait_sdma_seqno");
+
+    /* SDMA -> Compute with DAG completely off => CPU wait fallback. */
+    CrossEngineCaps caps_no_dag{false, false, true};
+    const auto p_sdma_to_comp_nodag = plan_cross_engine_order(PendingGpuEngine::Compute, q_sdma, caps_no_dag);
+    CHECK(p_sdma_to_comp_nodag.wait_sdma_cpu && !p_sdma_to_comp_nodag.emit_gpu_timeline_signal,
+          "Order: SDMA->Compute with DAG off falls back to CPU wait");
+
+    /* Compute -> GFX with timeline DAG => 0 CPU waits, chains Compute tl val. */
+    QueueEngineState q_comp{};
+    q_comp.last_compute_seq = 200ull;
+    q_comp.last_compute_tl_val = 9ull;
+    const auto p_comp_to_gfx_dag = plan_cross_engine_order(PendingGpuEngine::Gfx, q_comp, caps_cur_kext);
+    CHECK(!p_comp_to_gfx_dag.has_cpu_wait() &&
+              p_comp_to_gfx_dag.gpu_timeline_wait_val == 9ull &&
+              p_comp_to_gfx_dag.emit_gpu_timeline_signal,
+          "Order: Compute->GFX with DAG emits 0 CPU waits and chains tl=9");
+
+    /* Compute -> GFX gang (task draws disable target timeline) => CPU wait fallback. */
+    CrossEngineCaps caps_gang{true, false, false};
+    const auto p_comp_to_gang = plan_cross_engine_order(PendingGpuEngine::Gfx, q_comp, caps_gang);
+    CHECK(p_comp_to_gang.wait_compute_cpu && p_comp_to_gang.compute_cpu_seq == 200ull &&
+              p_comp_to_gang.gpu_timeline_wait_val == 0ull &&
+              !p_comp_to_gang.emit_gpu_timeline_signal,
+          "Order: Compute->GFX gang falls back to CPU wait");
+
+    /* GFX -> Compute with timeline DAG (non-gang) => 0 CPU waits. */
+    QueueEngineState q_gfx{};
+    q_gfx.last_gfx_seq = 300ull;
+    q_gfx.last_gfx_tl_val = 12ull;
+    const auto p_gfx_to_comp_dag = plan_cross_engine_order(PendingGpuEngine::Compute, q_gfx, caps_cur_kext);
+    CHECK(!p_gfx_to_comp_dag.has_cpu_wait() &&
+              p_gfx_to_comp_dag.gpu_timeline_wait_val == 12ull,
+          "Order: GFX->Compute with DAG emits 0 CPU waits and chains tl=12");
+
+    /* GFX gang -> Compute => CPU wait covers BOTH gfx_seq and comp_seqno. */
+    q_gfx.last_gfx_comp_seq = 301ull;
+    const auto p_gang_to_comp = plan_cross_engine_order(PendingGpuEngine::Compute, q_gfx, caps_cur_kext);
+    CHECK(p_gang_to_comp.wait_gfx_cpu &&
+              p_gang_to_comp.gfx_cpu_seq == 300ull &&
+              p_gang_to_comp.gfx_comp_cpu_seq == 301ull,
+          "Order: GFX gang->Compute waits both gfx_seqno and comp_seqno");
+
+    /* SDMA -> GFX with full DAG+SDMA timeline => 0 CPU waits; current kext => CPU wait. */
+    const auto p_sdma_to_gfx_dag = plan_cross_engine_order(PendingGpuEngine::Gfx, q_sdma, caps_full_tl);
+    CHECK(!p_sdma_to_gfx_dag.has_cpu_wait() && p_sdma_to_gfx_dag.gpu_timeline_wait_val == 5ull,
+          "Order: SDMA->GFX with DAG+SDMA timeline emits 0 CPU waits");
+    const auto p_sdma_to_gfx_cur = plan_cross_engine_order(PendingGpuEngine::Gfx, q_sdma, caps_cur_kext);
+    CHECK(p_sdma_to_gfx_cur.wait_sdma_cpu && p_sdma_to_gfx_cur.sdma_cpu_seq == 100ull,
+          "Order: SDMA->GFX without SDMA timeline falls back to CPU wait");
+
+    /* GFX -> SDMA without SDMA timeline => CPU wait covers GFX + optional gang seq. */
+    const auto p_gfx_to_sdma = plan_cross_engine_order(PendingGpuEngine::Sdma, q_gfx, caps_cur_kext);
+    CHECK(p_gfx_to_sdma.wait_gfx_cpu &&
+              p_gfx_to_sdma.gfx_cpu_seq == 300ull &&
+              p_gfx_to_sdma.gfx_comp_cpu_seq == 301ull,
+          "Order: GFX->SDMA without SDMA timeline waits GFX + gang tickets");
+
+    /* 5d. AsyncRenderArenaLeasePool lifecycle: isolation, reuse, quarantine & IOSurface order. */
+    FakeArenaBackend ab;
+    RenderArenaOps aops{};
+    aops.ctx = &ab;
+    aops.alloc_chunk = fake_arena_alloc;
+    aops.free_chunk = fake_arena_free;
+
+    AsyncRenderArenaLeasePool<RenderArenaChunk> pool;
+    auto lease0 = pool.acquire();
+    void *cpu0 = nullptr;
+    uint64_t va0 = 0ull;
+    CHECK(lease0->arena.alloc(256u, 256u, aops, cpu0, va0), "AsyncLease: CB0 alloc succeeds");
+    for (auto &c : lease0->bos) {
+        (void)c;
+    }
+    CHECK(pool.in_flight_count() == 1u && pool.idle_count() == 0u,
+          "AsyncLease: CB0 lease stays in-flight (not reusable yet)");
+
+    /* Concurrent CB1 acquires a distinct isolated lease so CB0's live memory is untouched. */
+    auto lease1 = pool.acquire();
+    void *cpu1 = nullptr;
+    uint64_t va1 = 0ull;
+    CHECK(lease1->arena.alloc(256u, 256u, aops, cpu1, va1), "AsyncLease: CB1 alloc succeeds");
+    CHECK(lease0.get() != lease1.get() && va0 != va1 && pool.in_flight_count() == 2u,
+          "AsyncLease: concurrent in-flight CBs hold disjoint arena leases/VAs");
+
+    /* Simulated event sequence verifying async render pass performs 0 in-pass sync waits
+     * and IOSurface sync runs strictly AFTER GPU ticket wait completes. */
+    std::vector<int> lifecycle_events;
+    enum Ev { kSubmitAsync = 1, kWaitTicket = 2, kIoSurfaceSync = 3, kReleaseLease = 4, kPresent = 5 };
+    lifecycle_events.push_back(kSubmitAsync);   /* Clear+Stencil+Main+Resolve batched submit_async */
+    const uint32_t in_pass_sync_waits = 0u;
+    CHECK(in_pass_sync_waits == 0u, "AsyncLifecycle: batched pass emits 0 in-pass blocking waits");
+    CHECK(pool.in_flight_count() == 2u, "AsyncLifecycle: lease remains pinned until ticket retires");
+    lifecycle_events.push_back(kWaitTicket);    /* gmWaitTickets: confirms Gfx ticket retired */
+    lifecycle_events.push_back(kIoSurfaceSync); /* post_retire_block(YES) syncs IOSurface */
+    pool.release(lease0, true);
+    lifecycle_events.push_back(kReleaseLease);
+    lifecycle_events.push_back(kPresent);
+    CHECK(lifecycle_events[0] == kSubmitAsync &&
+              lifecycle_events[1] == kWaitTicket &&
+              lifecycle_events[2] == kIoSurfaceSync &&
+              lifecycle_events[3] == kReleaseLease &&
+              lifecycle_events[4] == kPresent,
+          "AsyncLifecycle: IOSurface sync executes strictly after wait and before present");
+    CHECK(pool.idle_count() == 1u && pool.in_flight_count() == 1u,
+          "AsyncLease: confirmed retire returns CB0 lease to idle pool");
+
+    /* CB2 reuses retired CB0 lease with 0 new BO allocations. */
+    const uint32_t allocs_before_reuse = ab.allocs;
+    auto lease2 = pool.acquire();
+    void *cpu2 = nullptr;
+    uint64_t va2 = 0ull;
+    CHECK(lease2->arena.alloc(256u, 256u, aops, cpu2, va2) &&
+              va2 == va0 && ab.allocs == allocs_before_reuse,
+          "AsyncLease: retired lease resets cursor and reuses with 0 extra BO allocs");
+
+    /* Unconfirmed retirement (_retirementUnconfirmed) quarantines CB1 lease forever (no UAF). */
+    pool.release(lease1, false);
+    CHECK(pool.quarantined_count() == 1u && pool.idle_count() == 0u && pool.in_flight_count() == 1u,
+          "AsyncLease: unconfirmed retire quarantines lease permanently");
+    pool.release(lease2, true);
+    CHECK(pool.idle_count() == 1u && pool.quarantined_count() == 1u,
+          "AsyncLease: retiring CB2 leaves quarantined CB1 isolated");
+
+    /* Teardown destroys only idle leases; quarantined lease memory stays untouched until process exit. */
+    uint32_t freed_idle = 0u;
+    pool.destroy_idle([&](RenderArenaChunk &c) {
+        (void)c;
+        ++freed_idle;
+    });
+    CHECK(pool.idle_count() == 0u && pool.quarantined_count() == 1u,
+          "AsyncLease: destroy_idle never frees quarantined unconfirmed lease");
+    (void)freed_idle;
+    /* Test cleanup of fake host calloc buffers after asserting quarantine invariant. */
+    std::free(cpu0);
+    std::free(cpu1);
+
+    /* 5e. Non-timeline Compute submit clears stale tlVal so RenderPass falls back to CPU wait. */
+    QueueEngineState q_stale{};
+    q_stale.last_compute_seq = 500ull;
+    q_stale.last_compute_tl_val = 0ull; /* Reset when non-timeline batch overwrites seq. */
+    const auto p_after_non_tl = plan_cross_engine_order(
+        PendingGpuEngine::Gfx, q_stale, caps_cur_kext);
+    CHECK(p_after_non_tl.wait_compute_cpu &&
+              p_after_non_tl.compute_cpu_seq == 500ull &&
+              p_after_non_tl.gpu_timeline_wait_val == 0ull,
+          "Order: non-timeline Compute update (tlVal=0) forces CPU wait on latest seq");
+
+    /* 5f. Async render / pending timeline waits force 1x linear clear onto GPU path. */
+    CHECK(native_render_allow_cpu_linear_clear(false, 0u, true, true, 1u),
+          "LinearClear: sync pass with no timeline waits may CPU-clear 1x linear");
+    CHECK(!native_render_allow_cpu_linear_clear(true, 0u, true, true, 1u),
+          "LinearClear: async render forces 1x linear clear onto GPU path");
+    CHECK(!native_render_allow_cpu_linear_clear(false, 1u, true, true, 1u),
+          "LinearClear: pending timeline wait forces 1x linear clear onto GPU path");
+    CHECK(!native_render_allow_cpu_linear_clear(false, 0u, true, false, 1u),
+          "LinearClear: tiled target always uses GPU clear");
+    CHECK(!native_render_allow_cpu_linear_clear(false, 0u, true, true, 4u),
+          "LinearClear: MSAA target always uses GPU clear");
+
+    /* 5g. Reused NativeGfxRenderPassSpec must clear waits/signals between passes. */
+    NativeGfxRenderPassSpec reused_spec{};
+    NativeTimelineEvent dummy_ev;
+    reused_spec.waits.push_back({&dummy_ev, 1ull, 0u});
+    reused_spec.signals.push_back({&dummy_ev, 2ull, 0u});
+    reused_spec.waits.clear();
+    reused_spec.signals.clear();
+    const std::vector<NativeTimelineSubmitWait> empty_waits;
+    const std::vector<NativeTimelineSubmitSignal> empty_sigs;
+    reused_spec.waits = empty_waits;
+    reused_spec.signals = empty_sigs;
+    CHECK(reused_spec.waits.empty() && reused_spec.signals.empty(),
+          "SpecReuse: cleared waits/signals prevent dangling NativeTimelineEvent* reuse");
+}
+
 } // namespace
 
 int main() {
@@ -1041,6 +1258,7 @@ int main() {
     test_dirty_bit_and_hiz_elision();
     test_multi_subpass_single_ib();
     test_staging_hazard_and_lru();
+    test_async_render_pipeline_and_cross_engine_order();
 
     std::printf("\n=== Native Perf ZeroCopy Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -620,6 +620,63 @@ bool submit_with_timelines(const NativeTimelineBackendOps &ops,
                            uint32_t *out_elided_waits,
                            std::string &out_error);
 
+/* ---- 3-Way Pending GPU Tickets & Cross-Engine Ordering Planner ---- */
+
+enum class PendingGpuEngine : uint8_t {
+    Compute = 0,
+    Sdma    = 1,
+    Gfx     = 2,
+};
+
+struct PendingGpuTicket {
+    PendingGpuEngine engine     = PendingGpuEngine::Compute;
+    uint64_t         seqno      = 0ull;
+    uint64_t         comp_seqno = 0ull; /* Optional gang ACE compute ticket for Gfx */
+};
+
+/* Default-OFF opt-in gate for asynchronous render pass submission.
+ * WindowServer always returns false regardless of environment override. */
+bool native_async_render_ready(bool is_windowserver, const char *env_override = nullptr);
+
+struct QueueEngineState {
+    uint64_t last_compute_seq    = 0ull;
+    uint64_t last_sdma_seq       = 0ull;
+    uint64_t last_gfx_seq        = 0ull;
+    uint64_t last_gfx_comp_seq   = 0ull;
+    uint64_t last_compute_tl_val = 0ull;
+    uint64_t last_sdma_tl_val    = 0ull;
+    uint64_t last_gfx_tl_val     = 0ull;
+};
+
+struct CrossEngineCaps {
+    bool has_kernel_timeline_dag    = false;
+    bool sdma_supports_timeline_dag = false;
+    bool target_supports_timeline   = true;
+};
+
+struct CrossEngineOrderPlan {
+    bool     wait_compute_cpu         = false;
+    uint64_t compute_cpu_seq          = 0ull;
+    bool     wait_sdma_cpu            = false;
+    uint64_t sdma_cpu_seq             = 0ull;
+    bool     wait_gfx_cpu             = false;
+    uint64_t gfx_cpu_seq              = 0ull;
+    uint64_t gfx_comp_cpu_seq         = 0ull;
+    uint64_t gpu_timeline_wait_val    = 0ull;
+    bool     emit_gpu_timeline_signal = false;
+
+    bool has_cpu_wait() const {
+        return wait_compute_cpu || wait_sdma_cpu || wait_gfx_cpu;
+    }
+};
+
+/* Compute the minimal safe cross-engine barrier plan before submitting work on `target`.
+ * Prefers GPU-side timeline DAG waits whenever both producer and target support kernel
+ * timeline syncobjs; falls back honestly to CPU seqno waits otherwise. */
+CrossEngineOrderPlan plan_cross_engine_order(PendingGpuEngine target,
+                                             const QueueEngineState &state,
+                                             const CrossEngineCaps &caps);
+
 } // namespace gm::native
 
 #endif /* GARNET_METAL_NATIVE_GM_NATIVE_SYNC_H */

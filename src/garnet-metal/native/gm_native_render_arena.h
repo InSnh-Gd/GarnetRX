@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <type_traits>
 #include <vector>
 
@@ -514,6 +515,103 @@ private:
     uint64_t fs_stage_key_ = 0ull;
     uint64_t obj_stage_key_ = 0ull;
 };
+
+/* -------------------------------------------------------------------------
+ * AsyncRenderArenaLeasePool: isolates per-pass RenderStageArena BO ownership
+ * across concurrent in-flight async command buffers. Retired leases reset and
+ * recycle with zero BO churn; unconfirmed leases are quarantined permanently
+ * to guarantee zero UAF on timeout or device-lost recovery.
+ * Caller holds the owning device lock (e.g. core->gfxMutex).
+ * ------------------------------------------------------------------------- */
+template <typename BoType>
+struct AsyncRenderArenaLease {
+    RenderStageArena    arena;
+    std::vector<BoType> bos;
+    bool                in_flight = false;
+    bool                quarantined = false;
+};
+
+template <typename BoType>
+class AsyncRenderArenaLeasePool {
+public:
+    using Lease = AsyncRenderArenaLease<BoType>;
+
+    std::shared_ptr<Lease> acquire() {
+        std::shared_ptr<Lease> lease;
+        if (!idle_.empty()) {
+            lease = std::move(idle_.back());
+            idle_.pop_back();
+            lease->arena.reset_cursor();
+        } else {
+            lease = std::make_shared<Lease>();
+        }
+        lease->in_flight = true;
+        lease->quarantined = false;
+        ++in_flight_count_;
+        return lease;
+    }
+
+    void release(std::shared_ptr<Lease> &lease, bool confirmed_retired) {
+        if (!lease || !lease->in_flight) {
+            return;
+        }
+        lease->in_flight = false;
+        if (in_flight_count_ > 0u) {
+            --in_flight_count_;
+        }
+        if (confirmed_retired) {
+            lease->arena.reset_cursor();
+            idle_.push_back(std::move(lease));
+        } else {
+            lease->quarantined = true;
+            quarantined_.push_back(std::move(lease));
+        }
+    }
+
+    template <typename FreeFn>
+    void destroy_idle(FreeFn &&free_bo) {
+        for (auto &lease : idle_) {
+            if (!lease) continue;
+            for (auto &bo : lease->bos) {
+                free_bo(bo);
+            }
+            lease->bos.clear();
+            lease->arena.reset_cursor();
+        }
+        idle_.clear();
+    }
+
+    size_t idle_count() const { return idle_.size(); }
+    size_t in_flight_count() const { return in_flight_count_; }
+    size_t quarantined_count() const { return quarantined_.size(); }
+
+    uint64_t total_bo_allocs() const {
+        uint64_t total = 0ull;
+        for (const auto &l : idle_) {
+            if (l) total += l->arena.bo_alloc_calls();
+        }
+        for (const auto &l : quarantined_) {
+            if (l) total += l->arena.bo_alloc_calls();
+        }
+        return total;
+    }
+
+private:
+    std::vector<std::shared_ptr<Lease>> idle_;
+    std::vector<std::shared_ptr<Lease>> quarantined_;
+    size_t in_flight_count_ = 0u;
+};
+
+/* Avoid racing CPU linear clears against in-flight GPU work when async render
+ * or pending GPU timeline waits are active for the pass. */
+inline bool native_render_allow_cpu_linear_clear(bool allow_async_render,
+                                                 size_t pending_timeline_waits,
+                                                 bool has_cpu_ptr,
+                                                 bool is_linear,
+                                                 uint32_t sample_count) {
+    return !allow_async_render && pending_timeline_waits == 0u &&
+           has_cpu_ptr && is_linear && sample_count == 1u;
+}
 
 } // namespace gm::native
 

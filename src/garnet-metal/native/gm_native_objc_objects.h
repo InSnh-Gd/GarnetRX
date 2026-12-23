@@ -109,9 +109,8 @@ struct GarnetDeviceCore {
     gm::native::NativeChunkedStagingRing stagingRing;
     gm::native::StagingGenTracker stagingGenTracker;
 
-    /* Render hot-path stage-table bump arena and flat encoder pool recycling (under gfxMutex). */
-    gm::native::RenderStageArena renderStageArena;
-    std::vector<gm::native::NativeBo> renderArenaBOs;
+    /* Render hot-path stage-table bump arena lease pool and flat encoder pool recycling (under gfxMutex). */
+    gm::native::AsyncRenderArenaLeasePool<gm::native::NativeBo> renderArenaPool;
     std::shared_ptr<RecycledRenderPoolsHolder> recycledRenderPools;
 
     /* Opt-in GRBA v3 persistent disk ISA cache (GARNET_NATIVE_DISK_CACHE=1; WS always OFF). */
@@ -120,6 +119,19 @@ struct GarnetDeviceCore {
     bool diskCacheInitDone = false;
 
     ~GarnetDeviceCore();
+};
+
+struct RenderPassSubmitCtx {
+    bool allow_async_render = false;
+    std::vector<gm::native::NativeTimelineSubmitWait> timeline_waits;
+    std::vector<gm::native::NativeTimelineSubmitSignal> timeline_signals;
+};
+
+struct RenderPassSubmitOut {
+    gm::native::PendingGpuTicket ticket{};
+    bool signal_committed = false;
+    std::vector<id> retained_objects;
+    void (^post_retire_block)(BOOL confirmed) = nil;
 };
 
 /* Caller holds core.gfxMutex. Lazily initializes NativeGfxRunner on first render use. */
@@ -328,8 +340,18 @@ __attribute__((visibility("hidden")))
 - (dispatch_queue_t)gmExecQueue;
 - (uint64_t)gmLastComputeSeq;
 - (void)gmSetLastComputeSeq:(uint64_t)seq;
+- (void)gmSetLastComputeSeq:(uint64_t)seq tlVal:(uint64_t)tlVal;
 - (uint64_t)gmLastSdmaSeq;
 - (void)gmSetLastSdmaSeq:(uint64_t)seq;
+- (void)gmSetLastSdmaSeq:(uint64_t)seq tlVal:(uint64_t)tlVal;
+- (uint64_t)gmLastGfxSeq;
+- (uint64_t)gmLastGfxCompSeq;
+- (void)gmSetLastGfxSeq:(uint64_t)seq compSeq:(uint64_t)compSeq tlVal:(uint64_t)tlVal;
+- (gm::native::QueueEngineState)gmEngineStateSnapshot;
+- (void)gmClearWaitedEngines:(const gm::native::CrossEngineOrderPlan &)plan;
+- (nullable gm::native::NativeTimelineEvent *)gmEnsureQueueTimeline:(const gm::native::NativeTimelineBackendOps &)ops
+                                                             roPage:(const gm::native::NativeTimelineRoPage * _Nullable)roPage;
+- (uint64_t)gmAllocQueueTimelineVal;
 - (BOOL)gmTryHoldCommandBuffer:(GarnetNativeCommandBuffer *)cb
                          input:(const gm::native::CommitAndHoldInput &)input;
 - (void)gmFlushHeldCommandBuffers;
@@ -373,6 +395,9 @@ __attribute__((visibility("hidden")))
 - (void)gmRetainInFlight:(id)obj;
 - (BOOL)gmRetainResidencySnapshot:(NSArray *)snapshot;
 - (void)gmAppendExternalBatch:(NSError * _Nullable (^)(void))block;
+- (void)gmAppendRenderPassBatch:(NSError * _Nullable (^)(const gm::native::mtl::RenderPassSubmitCtx &,
+                                                           gm::native::mtl::RenderPassSubmitOut &))block
+                   hasTaskDraws:(BOOL)hasTaskDraws;
 - (void)gmAppendSignalFence:(id)fence generation:(uint64_t)gen;
 - (void)gmAppendWaitFence:(id)fence generation:(uint64_t)gen;
 - (void)gmAppendSampleTimestamp:(id)sampleBuffer

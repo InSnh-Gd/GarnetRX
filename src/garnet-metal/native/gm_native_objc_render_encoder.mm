@@ -118,7 +118,14 @@ struct RenderEncoderPools : gm::native::mtl::RecycledRenderPoolsHolder {
         batchSpec.subpasses.clear();
         batchSpec.color_targets.clear();
         batchSpec.draws.clear();
+        batchSpec.waits.clear();
+        batchSpec.signals.clear();
     }
+};
+
+struct RenderArenaAllocCtx {
+    gm::native::mtl::GarnetDeviceCore *core = nullptr;
+    gm::native::AsyncRenderArenaLease<gm::native::NativeBo> *lease = nullptr;
 };
 
 static bool render_arena_alloc_chunk(void *ctx,
@@ -126,25 +133,25 @@ static bool render_arena_alloc_chunk(void *ctx,
                                      uint64_t align,
                                      gm::native::RenderArenaChunk &out) {
     (void)align;
-    auto *core = static_cast<gm::native::mtl::GarnetDeviceCore *>(ctx);
-    if (!core || !core->gfxRunner) {
+    auto *ac = static_cast<RenderArenaAllocCtx *>(ctx);
+    if (!ac || !ac->core || !ac->core->gfxRunner || !ac->lease) {
         return false;
     }
     gm::native::NativeBo bo = {};
     std::string err;
-    if (!core->gfxRunner->alloc_buffer(min_bytes, gm::native::StorageMode::Shared, bo, err) ||
+    if (!ac->core->gfxRunner->alloc_buffer(min_bytes, gm::native::StorageMode::Shared, bo, err) ||
         !bo.cpu || bo.gpu_va == 0ull) {
         if (bo.gpu_va != 0ull) {
-            core->gfxRunner->free_buffer(bo);
+            ac->core->gfxRunner->free_buffer(bo);
         }
         return false;
     }
-    core->renderArenaBOs.push_back(bo);
+    ac->lease->bos.push_back(bo);
     out.cpu = bo.cpu;
     out.gpu_va = bo.gpu_va;
     out.capacity = bo.size;
     out.offset = 0ull;
-    out.handle = core->renderArenaBOs.size() - 1u;
+    out.handle = ac->lease->bos.size() - 1u;
     return true;
 }
 
@@ -1525,7 +1532,19 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     auto updateFences = std::move(_pendingUpdateFences);
     auto endSamples = std::move(_endSampleTimestamps);
 
-    [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+    bool hasTaskDraws = false;
+    if (pools) {
+        for (const auto &rd : pools->draws) {
+            if (rd.call.has_task_shader) {
+                hasTaskDraws = true;
+                break;
+            }
+        }
+    }
+
+    [_cmdBuf gmAppendRenderPassBatch:^NSError * _Nullable (
+                 const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
+                 gm::native::mtl::RenderPassSubmitOut &submitOut) {
         struct PoolsReturnGuard {
             std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
             std::shared_ptr<RenderEncoderPools> pools;
@@ -1565,7 +1584,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     static_cast<uint32_t>(ct.texture.pixelFormat)));
             if (ct.loadAction == MTLLoadActionClear) {
                 void *cpu = [ct.texture gmCpuPointer];
-                if (cpu && [ct.texture gmIsLinear] && targetSamples == 1u) {
+                if (gm::native::native_render_allow_cpu_linear_clear(
+                        submitCtx.allow_async_render,
+                        submitCtx.timeline_waits.size(),
+                        cpu != nullptr,
+                        [ct.texture gmIsLinear] != NO,
+                        targetSamples)) {
                     const auto &ll = [ct.texture gmLinearLayout];
                     if (ct.level >= ll.mips.size()) {
                         return gm::native::mtl::make_native_objc_error(5, @"color attachment mip level out of bounds");
@@ -1608,6 +1632,16 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
         if (draws.empty() && gpuClearColorMask == 0u && !needGpuDepthClear &&
             !needGpuStencilClear && !anyResolve) {
+            /* Never silently drop pending timeline waits on an empty render pass. */
+            for (const auto &kw : submitCtx.timeline_waits) {
+                if (!kw.event) continue;
+                const auto ws = kw.event->wait(kw.value, 10000000000ull, nullptr);
+                if (ws != gm::native::TimelineWaitStatus::Satisfied) {
+                    return gm::native::mtl::make_native_objc_error(
+                        4, [NSString stringWithFormat:@"empty render pass timeline wait failed (%u)",
+                                                      static_cast<unsigned>(ws)]);
+                }
+            }
             for (const auto &ct : colors) {
                 if (ct.enabled && ct.texture && [ct.texture gmHasIoSurface]) {
                     [ct.texture gmSyncToIoSurfaceWithError:nil];
@@ -1651,7 +1685,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             }
         }
 
-        /* 2. Ensure NativeGfxRunner is live and borrow RenderStageArena cursor. */
+        /* 2. Ensure NativeGfxRunner is live and acquire an isolated RenderStageArena lease. */
         std::lock_guard<std::mutex> gfxLock(core->gfxMutex);
         std::string err;
         if (!gm::native::mtl::ensure_gfx_runner(*core, err)) {
@@ -1659,11 +1693,20 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 2, [NSString stringWithFormat:@"NativeGfxRunner init failed: %s", err.c_str()]);
         }
 
-        struct ArenaCursorGuard {
-            gm::native::RenderStageArena &arena;
-            ~ArenaCursorGuard() { arena.reset_cursor(); }
-        } arenaGuard{core->renderStageArena};
-        const gm::native::RenderArenaOps arenaOps{core.get(), render_arena_alloc_chunk, nullptr};
+        auto lease = core->renderArenaPool.acquire();
+        struct LeaseReturnGuard {
+            std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
+            std::shared_ptr<gm::native::AsyncRenderArenaLease<gm::native::NativeBo>> lease;
+            bool transferred = false;
+            ~LeaseReturnGuard() {
+                if (!transferred && core && lease) {
+                    /* Runs while gfxLock is still held (declared after gfxLock). */
+                    core->renderArenaPool.release(lease, true);
+                }
+            }
+        } leaseGuard{core, lease, false};
+        RenderArenaAllocCtx allocCtx{core.get(), lease.get()};
+        const gm::native::RenderArenaOps arenaOps{&allocCtx, render_arena_alloc_chunk, nullptr};
 
         auto buildColorTarget = [&](const RecordedColorTarget &ct, const gm_native_gfx_blend_state_t &blend) {
             gm_native_gfx_color_target_t rt = {};
@@ -1745,6 +1788,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         batchSpec.enable_hazard_tracking = true;
         batchSpec.required_scratch_bytes_per_wave = 0u;
         batchSpec.subpasses.clear();
+        batchSpec.waits.clear();
+        batchSpec.signals.clear();
 
         /* 2a. Subpass: GPU meta clear for Private/tiled/MSAA color and/or depth attachments. */
         if (gpuClearColorMask != 0u || needGpuDepthClear) {
@@ -1767,7 +1812,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
             void *paramCpu = nullptr;
             uint64_t paramVA = 0ull;
-            if (!core->renderStageArena.alloc(256ull, 256ull, arenaOps, paramCpu, paramVA)) {
+            if (!lease->arena.alloc(256ull, 256ull, arenaOps, paramCpu, paramVA)) {
                 return gm::native::mtl::make_native_objc_error(4, @"meta clear param arena alloc failed");
             }
             std::memcpy(paramCpu, clearParams, sizeof(clearParams));
@@ -1775,7 +1820,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             uint64_t clearStVA = zeroPageVA;
             if (clearMeta->fs_uses_stage_table) {
                 void *clearStCpu = nullptr;
-                if (!core->renderStageArena.alloc(kStageTableAllocBytes, 256ull, arenaOps, clearStCpu, clearStVA)) {
+                if (!lease->arena.alloc(kStageTableAllocBytes, 256ull, arenaOps, clearStCpu, clearStVA)) {
                     return gm::native::mtl::make_native_objc_error(4, @"meta clear stage table arena alloc failed");
                 }
                 uint64_t bvas[gm::native::mtl::kMaxBufferBindings] = {};
@@ -2005,7 +2050,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                             objStVA = objStCache.stage_table_va;
                         } else {
                             void *oStCpu = nullptr;
-                            if (!core->renderStageArena.alloc(kStageTableAllocBytes, 256ull, arenaOps, oStCpu, objStVA)) {
+                            if (!lease->arena.alloc(kStageTableAllocBytes, 256ull, arenaOps, oStCpu, objStVA)) {
                                 return gm::native::mtl::make_native_objc_error(4, @"Object stage table arena alloc failed");
                             }
                             populate_stage_table(
@@ -2022,7 +2067,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     uint64_t nwgVA = zeroPageVA;
                     if (call.kind == gm::native::NativeGfxDrawKind::MeshDirect) {
                         void *nwgCpu = nullptr;
-                        if (!core->renderStageArena.alloc(16ull, 16ull, arenaOps, nwgCpu, nwgVA)) {
+                        if (!lease->arena.alloc(16ull, 16ull, arenaOps, nwgCpu, nwgVA)) {
                             return gm::native::mtl::make_native_objc_error(4, @"Object num_work_groups arena alloc failed");
                         }
                         const uint32_t dims[4] = {
@@ -2056,7 +2101,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         vsStVA = vsStCache.stage_table_va;
                     } else {
                         void *stCpu = nullptr;
-                        if (!core->renderStageArena.alloc(kStageTableAllocBytes, 256ull, arenaOps, stCpu, vsStVA)) {
+                        if (!lease->arena.alloc(kStageTableAllocBytes, 256ull, arenaOps, stCpu, vsStVA)) {
                             return gm::native::mtl::make_native_objc_error(4, @"VS/Mesh stage table arena alloc failed");
                         }
                         populate_stage_table(
@@ -2117,7 +2162,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                             fsStVA = fsStCache.stage_table_va;
                         } else {
                             void *stCpu = nullptr;
-                            if (!core->renderStageArena.alloc(kStageTableAllocBytes, 256ull, arenaOps, stCpu, fsStVA)) {
+                            if (!lease->arena.alloc(kStageTableAllocBytes, 256ull, arenaOps, stCpu, fsStVA)) {
                                 return gm::native::mtl::make_native_objc_error(4, @"FS stage table arena alloc failed");
                             }
                             populate_stage_table(
@@ -2187,7 +2232,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
                 void *rStCpu = nullptr;
                 uint64_t rStVA = 0ull;
-                if (!core->renderStageArena.alloc(kStageTableAllocBytes, 256ull, arenaOps, rStCpu, rStVA)) {
+                if (!lease->arena.alloc(kStageTableAllocBytes, 256ull, arenaOps, rStCpu, rStVA)) {
                     return gm::native::mtl::make_native_objc_error(4, @"MSAA resolve stage table arena alloc failed");
                 }
                 uint64_t bvas[gm::native::mtl::kMaxBufferBindings] = {};
@@ -2244,15 +2289,100 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         }
 
         if (!batchSpec.subpasses.empty()) {
+            batchSpec.waits = submitCtx.timeline_waits;
+            batchSpec.signals = submitCtx.timeline_signals;
             gm::native::flush_write_combined_store_fence();
+
+            if (submitCtx.allow_async_render) {
+                uint64_t gfxSeq = 0ull;
+                const gm::native::NativeGfxSubmitResult res =
+                    core->gfxRunner->submit_async(batchSpec, gfxSeq);
+                if (gfxSeq != 0ull || res.comp_seqno != 0ull) {
+                    submitOut.ticket = {gm::native::PendingGpuEngine::Gfx, gfxSeq, res.comp_seqno};
+                    submitOut.signal_committed = (res.ok && !batchSpec.signals.empty());
+
+                    /* Retain every ObjC resource referenced by this in-flight render pass
+                     * until gmFinishWithError: confirms GPU retirement. */
+                    std::vector<GarnetNativeTexture *> ioSyncTextures;
+                    for (const auto &ct : colors) {
+                        if (!ct.enabled) continue;
+                        if (ct.texture) {
+                            submitOut.retained_objects.push_back(ct.texture);
+                            if ([ct.texture gmHasIoSurface]) {
+                                ioSyncTextures.push_back(ct.texture);
+                            }
+                        }
+                        if (ct.needsResolve && ct.resolveTexture) {
+                            submitOut.retained_objects.push_back(ct.resolveTexture);
+                            if ([ct.resolveTexture gmHasIoSurface]) {
+                                ioSyncTextures.push_back(ct.resolveTexture);
+                            }
+                        }
+                    }
+                    if (depthTex) submitOut.retained_objects.push_back(depthTex);
+                    if (stencilTex) submitOut.retained_objects.push_back(stencilTex);
+                    for (const auto &rd : draws) {
+                        if (rd.pipeline) submitOut.retained_objects.push_back(rd.pipeline);
+                        if (rd.meshPipeline) submitOut.retained_objects.push_back(rd.meshPipeline);
+                        const uint32_t bc = pools->bufPool.slice_count(rd.retainedBuffers);
+                        const auto *bp = pools->bufPool.slice_data(rd.retainedBuffers);
+                        for (uint32_t i = 0u; i < bc; ++i) {
+                            if (bp[i]) submitOut.retained_objects.push_back(bp[i]);
+                        }
+                        auto retainTexSlice = [&](gm::native::RenderSliceRange rng) {
+                            const uint32_t tc = pools->texPool.slice_count(rng);
+                            const auto *tp = pools->texPool.slice_data(rng);
+                            for (uint32_t i = 0u; i < tc; ++i) {
+                                if (tp[i].second) submitOut.retained_objects.push_back(tp[i].second);
+                            }
+                        };
+                        retainTexSlice(rd.vsTextures);
+                        retainTexSlice(rd.fsTextures);
+                        retainTexSlice(rd.objTextures);
+                        auto retainSampSlice = [&](gm::native::RenderSliceRange rng) {
+                            const uint32_t sc = pools->sampPool.slice_count(rng);
+                            const auto *sp = pools->sampPool.slice_data(rng);
+                            for (uint32_t i = 0u; i < sc; ++i) {
+                                if (sp[i].second) submitOut.retained_objects.push_back(sp[i].second);
+                            }
+                        };
+                        retainSampSlice(rd.vsSamplers);
+                        retainSampSlice(rd.fsSamplers);
+                        retainSampSlice(rd.objSamplers);
+                    }
+
+                    /* Transfer arena lease lifetime to post_retire_block: recycled ONLY after
+                     * gmWaitTickets: confirms retirement; quarantined forever on unconfirmed. */
+                    leaseGuard.transferred = true;
+                    auto asyncCore = core;
+                    __block auto asyncLease = lease;
+                    submitOut.post_retire_block = [^(BOOL confirmed) {
+                        if (confirmed) {
+                            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                            for (GarnetNativeTexture *tex : ioSyncTextures) {
+                                [tex gmSyncToIoSurfaceWithError:nil];
+                            }
+                        }
+                        std::lock_guard<std::mutex> gLock(asyncCore->gfxMutex);
+                        asyncCore->renderArenaPool.release(asyncLease, confirmed != NO);
+                    } copy];
+                }
+                if (!res.ok) {
+                    return gm::native::mtl::make_native_objc_error(
+                        4, [NSString stringWithFormat:@"GFX12 async batched render pass failed: %s", res.error.c_str()]);
+                }
+                return nil;
+            }
+
             const gm::native::NativeGfxSubmitResult res = core->gfxRunner->run_render_pass(batchSpec);
             if (!res.ok) {
                 return gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"GFX12 batched render pass failed: %s", res.error.c_str()]);
             }
+            submitOut.signal_committed = !batchSpec.signals.empty();
         }
 
-        /* 5. Sync IOSurface-backed render targets and resolve targets back to host. */
+        /* 5. Sync IOSurface-backed render targets and resolve targets back to host (sync path). */
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         for (const auto &ct : colors) {
             if (ct.enabled && ct.texture && [ct.texture gmHasIoSurface]) {
@@ -2263,7 +2393,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             }
         }
         return nil;
-    }];
+    } hasTaskDraws:(hasTaskDraws ? YES : NO)];
 
     for (const auto &s : endSamples) {
         [_cmdBuf gmAppendSampleTimestamp:s.sampleBuffer

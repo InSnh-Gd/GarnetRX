@@ -976,4 +976,94 @@ bool submit_with_timelines(const NativeTimelineBackendOps &ops,
     return true;
 }
 
+bool native_async_render_ready(bool is_windowserver, const char *env_override) {
+    if (is_windowserver) {
+        return false;
+    }
+    const char *val = env_override ? env_override : std::getenv("GARNET_NATIVE_ASYNC_RENDER");
+    return val != nullptr && val[0] == '1' && val[1] == '\0';
+}
+
+CrossEngineOrderPlan plan_cross_engine_order(PendingGpuEngine target,
+                                             const QueueEngineState &state,
+                                             const CrossEngineCaps &caps) {
+    CrossEngineOrderPlan plan{};
+    auto add_gpu_wait = [&](uint64_t tl_val) {
+        if (tl_val > plan.gpu_timeline_wait_val) {
+            plan.gpu_timeline_wait_val = tl_val;
+        }
+    };
+
+    switch (target) {
+    case PendingGpuEngine::Compute:
+        if (caps.has_kernel_timeline_dag && caps.sdma_supports_timeline_dag &&
+            caps.target_supports_timeline && state.last_sdma_tl_val != 0ull) {
+            add_gpu_wait(state.last_sdma_tl_val);
+        } else if (state.last_sdma_seq != 0ull) {
+            plan.wait_sdma_cpu = true;
+            plan.sdma_cpu_seq = state.last_sdma_seq;
+        }
+
+        if (caps.has_kernel_timeline_dag && caps.target_supports_timeline &&
+            state.last_gfx_tl_val != 0ull && state.last_gfx_comp_seq == 0ull) {
+            add_gpu_wait(state.last_gfx_tl_val);
+        } else if (state.last_gfx_seq != 0ull || state.last_gfx_comp_seq != 0ull) {
+            plan.wait_gfx_cpu = true;
+            plan.gfx_cpu_seq = state.last_gfx_seq;
+            plan.gfx_comp_cpu_seq = state.last_gfx_comp_seq;
+        }
+
+        plan.emit_gpu_timeline_signal =
+            caps.has_kernel_timeline_dag && caps.target_supports_timeline;
+        break;
+
+    case PendingGpuEngine::Gfx:
+        if (caps.has_kernel_timeline_dag && caps.sdma_supports_timeline_dag &&
+            caps.target_supports_timeline && state.last_sdma_tl_val != 0ull) {
+            add_gpu_wait(state.last_sdma_tl_val);
+        } else if (state.last_sdma_seq != 0ull) {
+            plan.wait_sdma_cpu = true;
+            plan.sdma_cpu_seq = state.last_sdma_seq;
+        }
+
+        if (caps.has_kernel_timeline_dag && caps.target_supports_timeline &&
+            state.last_compute_tl_val != 0ull) {
+            add_gpu_wait(state.last_compute_tl_val);
+        } else if (state.last_compute_seq != 0ull) {
+            plan.wait_compute_cpu = true;
+            plan.compute_cpu_seq = state.last_compute_seq;
+        }
+
+        plan.emit_gpu_timeline_signal =
+            caps.has_kernel_timeline_dag && caps.target_supports_timeline;
+        break;
+
+    case PendingGpuEngine::Sdma:
+        if (caps.has_kernel_timeline_dag && caps.sdma_supports_timeline_dag &&
+            caps.target_supports_timeline && state.last_compute_tl_val != 0ull) {
+            add_gpu_wait(state.last_compute_tl_val);
+        } else if (state.last_compute_seq != 0ull) {
+            plan.wait_compute_cpu = true;
+            plan.compute_cpu_seq = state.last_compute_seq;
+        }
+
+        if (caps.has_kernel_timeline_dag && caps.sdma_supports_timeline_dag &&
+            caps.target_supports_timeline && state.last_gfx_tl_val != 0ull &&
+            state.last_gfx_comp_seq == 0ull) {
+            add_gpu_wait(state.last_gfx_tl_val);
+        } else if (state.last_gfx_seq != 0ull || state.last_gfx_comp_seq != 0ull) {
+            plan.wait_gfx_cpu = true;
+            plan.gfx_cpu_seq = state.last_gfx_seq;
+            plan.gfx_comp_cpu_seq = state.last_gfx_comp_seq;
+        }
+
+        plan.emit_gpu_timeline_signal =
+            caps.has_kernel_timeline_dag && caps.sdma_supports_timeline_dag &&
+            caps.target_supports_timeline;
+        break;
+    }
+
+    return plan;
+}
+
 } // namespace gm::native
