@@ -1292,6 +1292,8 @@ cat > "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/Info.plist" <<'EOF'
 </dict></plist>
 EOF
 cp "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/Info.plist" "$ESP44/EFI/OC/Kexts/GarnetHDAU.kext/Contents/Info.plist"
+ESP44_PLIST="$WORK/hdau-info.plist"
+cp "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/Info.plist" "$ESP44_PLIST"
 cat > "$SYS44/Library/Extensions/SMCGarnetGPU.kext/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1637,4 +1639,96 @@ GARNET_WATCHDOG_AUTO_REBOOT=0 \
 grep -Fq 'refusing symbolic-link or non-regular strike file' "$LOGS49/recovery.log" \
     || fail "Case 49 missing symlink refusal log"
 
-printf 'PASS recover-uninstall-test (49/49 cases)\n'
+# Case 50: a vaulted OpenCore is never changed, and the report says what to do instead.
+SYS50="$WORK/sys50"
+STATE50="$WORK/state50"
+LOGS50="$WORK/logs50"
+ESP50="$WORK/esp50"
+mkdir -p "$SYS50/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS" \
+         "$ESP50/EFI/OC/Kexts/GarnetHDAU.kext/Contents/MacOS"
+cp "$SYS45/Library/GPUBundles/GarnetMetal.bundle/Contents/Info.plist" \
+   "$SYS50/Library/GPUBundles/GarnetMetal.bundle/Contents/Info.plist"
+cp "$ESP44_PLIST" "$ESP50/EFI/OC/Kexts/GarnetHDAU.kext/Contents/Info.plist"
+sed 's/<false\/>/<true\/>/g' "$WORK/esp45/EFI/OC/config.plist" > "$ESP50/EFI/OC/config.plist"
+cp "$ESP50/EFI/OC/config.plist" "$WORK/config50.orig"
+printf 'vault\n' > "$ESP50/EFI/OC/vault.plist"
+seed "$STATE50" "$ACTION_KEY" 'uninstall' "$STATUS_KEY" 'skipped-vaulted'
+MOCK_NVRAM_STATE="$STATE50" MOCK_NVRAM_LOG="$WORK/nvram50.log" \
+MOCK_KMUTIL_OUT="$WORK/km44.out" MOCK_IOREG_OUT="$WORK/ioreg44.out" MOCK_CTL_LOG="$WORK/ctl50.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_IOREG_BIN="$WORK/mock-ioreg" GARNET_PLISTBUDDY_BIN="$WORK/mock-plistbuddy" \
+GARNET_CSRUTIL_BIN="$WORK/mock-csrutil-full" GARNET_LS_BIN="$WORK/mock-ls-restricted" \
+GARNET_SYSROOT="$SYS50" GARNET_ESP_CONFIG="$ESP50/EFI/OC/config.plist" GARNET_RECOVERY_ESP_MOUNT="$ESP50" \
+GARNET_LOGS_DIR="$LOGS50" \
+    bash "$SCRIPT" > /dev/null || [ "$?" -eq 3 ] || fail "Case 50 unexpected exit"
+cmp -s "$WORK/config50.orig" "$ESP50/EFI/OC/config.plist" || fail "Case 50 changed config.plist on a vaulted ESP"
+[ -d "$ESP50/EFI/OC/Kexts/GarnetHDAU.kext" ] || fail "Case 50 removed a kext from a vaulted ESP"
+grep -Fq 'OpenCore is vaulted' "$LOGS50/recovery-complete.txt" || fail "Case 50 report does not say the ESP is vaulted"
+
+# Cases 51-54: garnetctl uninstall fails. The ESP is degraded to a config that boots, a report is
+# written and the uninstall is retried once, never more, also without a usable attempt counter.
+failed_uninstall_run() {  # $1 case dir
+    local d=$1 rc=0
+    MOCK_NVRAM_STATE="$d/state" MOCK_NVRAM_LOG="$d/nvram.log" MOCK_CTL_EXIT=1 \
+    MOCK_KMUTIL_OUT="$WORK/km44.out" MOCK_IOREG_OUT="$WORK/ioreg44.out" MOCK_CTL_LOG="$d/ctl.log" \
+    GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+    GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+    GARNET_IOREG_BIN="$WORK/mock-ioreg" GARNET_PLISTBUDDY_BIN="$WORK/mock-plistbuddy" \
+    GARNET_SYSROOT="$d/sys" GARNET_ESP_CONFIG="$d/config.plist" GARNET_LOGS_DIR="$d/logs" \
+        bash "$SCRIPT" > /dev/null 2>&1 || rc=$?
+    printf '%s' "$rc"
+}
+failed_uninstall_setup() {  # $1 case dir
+    mkdir -p "$1/sys/Library/Application Support/Garnet" "$1/state"
+    : > "$1/ctl.log"
+    cat > "$1/config.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Kernel</key><dict><key>Add</key><array>
+    <dict><key>BundlePath</key><string>Lilu.kext</string><key>Enabled</key><true/></dict>
+    <dict><key>BundlePath</key><string>GarnetPCIBarCompat.kext</string><key>Enabled</key><true/></dict>
+    <dict><key>BundlePath</key><string>Garnet.kext</string><key>Enabled</key><true/></dict>
+    <dict><key>BundlePath</key><string>GarnetAccel.kext</string><key>Enabled</key><true/></dict>
+  </array></dict>
+</dict></plist>
+PLIST
+    seed "$1/state" "$ACTION_KEY" 'uninstall'
+}
+enabled_map() {
+    python3 -c 'import plistlib, sys; d = plistlib.load(open(sys.argv[1], "rb")); print(",".join("%s=%d" % (e["BundlePath"].split(".")[0], e["Enabled"]) for e in d["Kernel"]["Add"]))' "$1"
+}
+
+D51="$WORK/case51"
+failed_uninstall_setup "$D51"
+[ "$(failed_uninstall_run "$D51")" -eq 1 ] || fail "Case 51 must exit with garnetctl's status"
+grep -Fqx 'status=UNINSTALL_FAILED' "$D51/logs/recovery-complete.txt" || fail "Case 51 missing failure report"
+grep -Fqx 'retry_scheduled=yes' "$D51/logs/recovery-complete.txt" || fail "Case 51 should schedule one retry"
+grep -Fqx 'esp_modified=yes' "$D51/logs/recovery-complete.txt" || fail "Case 51 missing esp_modified=yes"
+[ "$(cat "$D51/state/$ACTION_KEY" 2>/dev/null)" = uninstall ] || fail "Case 51 did not re-arm the trigger"
+# GarnetPCIBarCompat stays: without it a Full-BAR host hangs during PCI setup.
+[ "$(enabled_map "$D51/config.plist")" = 'Lilu=1,GarnetPCIBarCompat=1,Garnet=0,GarnetAccel=0' ] \
+    || fail "Case 51 wrong ESP entries: $(enabled_map "$D51/config.plist")"
+[ "$(failed_uninstall_run "$D51")" -eq 1 ] || fail "Case 52 second attempt"
+grep -Fqx 'retry_scheduled=no' "$D51/logs/recovery-complete.txt" || fail "Case 52 must not schedule a third attempt"
+assert_absent "$D51/state/$ACTION_KEY"
+[ "$(failed_uninstall_run "$D51")" -eq 0 ] || fail "Case 52 third boot"
+[ "$(grep -c 'garnetctl uninstall' "$D51/ctl.log")" -eq 2 ] || fail "Case 52 ran garnetctl more than twice"
+
+# Case 53: the attempt counter cannot be written, so there is no retry.
+D53="$WORK/case53"
+failed_uninstall_setup "$D53"
+mkdir "$D53/sys/Library/Application Support/Garnet/.recovery-uninstall-attempts"
+failed_uninstall_run "$D53" > /dev/null
+grep -Fqx 'retry_scheduled=no' "$D53/logs/recovery-complete.txt" || fail "Case 53 retried without a counter"
+assert_absent "$D53/state/$ACTION_KEY"
+
+# Case 54: no ESP to edit; the report must not claim that OpenCore was changed.
+D54="$WORK/case54"
+failed_uninstall_setup "$D54"
+rm "$D54/config.plist"
+failed_uninstall_run "$D54" > /dev/null
+grep -Fqx 'esp_modified=no' "$D54/logs/recovery-complete.txt" || fail "Case 54 claimed an ESP change"
+grep -Fq 'OpenCore was NOT changed' "$D54/logs/recovery-complete.txt" || fail "Case 54 does not say OpenCore is unchanged"
+
+printf 'PASS recover-uninstall-test (54/54 cases)\n'

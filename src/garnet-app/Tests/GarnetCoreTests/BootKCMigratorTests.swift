@@ -13,6 +13,7 @@ private final class BootKCRunnerTestMock: CommandRunning, @unchecked Sendable {
     var accelIoreg: String = ""
     var loadedKexts: String = ""
     var kmutilInspectOut: String = ""
+    var kmutilInspectExit: Int32 = 0
 
     func run(_ executable: String, arguments: [String], environment: [String: String]? = nil) -> CommandResult {
         if executable == "/usr/sbin/sysctl", arguments == ["-n", "kern.osrelease"] {
@@ -43,7 +44,7 @@ private final class BootKCRunnerTestMock: CommandRunning, @unchecked Sendable {
                 return CommandResult(exitCode: 0, stdout: loadedKexts, stderr: "")
             }
             if arguments.first == "inspect" {
-                return CommandResult(exitCode: 0, stdout: kmutilInspectOut, stderr: "")
+                return CommandResult(exitCode: kmutilInspectExit, stdout: kmutilInspectOut, stderr: "")
             }
         }
         return CommandResult(exitCode: 0, stdout: "", stderr: "")
@@ -687,6 +688,26 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
     runnerMock.loadedKexts = "org.garnet.driver\norg.garnet.accel\n"
 
     let statusAfterStep1 = BootKCMigrationRunner.collectHostStatus(env: runnerEnv, configURL: runnerConfigURL)
+    // An AuxKC that cannot be listed may hold third-party kexts: nothing may be removed.
+    let auxKC = runnerSysRoot.appendingPathComponent(String(GarnetPaths.auxKCPath.dropFirst()))
+    try fm.createDirectory(at: auxKC.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("aux".utf8).write(to: auxKC)
+    var unlisted: [Bool] = []
+    for (exit, output) in [(Int32(1), ""), (Int32(0), "org.garnet.driver, not a plist")] {
+        runnerMock.kmutilInspectExit = exit
+        runnerMock.kmutilInspectOut = output
+        var threw = false
+        do {
+            _ = try BootKCMigrationRunner.verifyAndPurgeLegacy(
+                dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, env: runnerEnv)
+        } catch { threw = true }
+        unlisted.append(threw && fm.fileExists(atPath: auxKC.path) && fm.fileExists(atPath: legacyGarnetExt.path))
+    }
+    check("legacy purge aborts, changing nothing, when the AuxKC cannot be listed", unlisted == [true, true])
+    runnerMock.kmutilInspectExit = 0
+    runnerMock.kmutilInspectOut = ""
+    try fm.removeItem(at: auxKC)
+
     let execPurge = try BootKCMigrationRunner.verifyAndPurgeLegacy(
         payloadURL: nil,
         dryRun: false,

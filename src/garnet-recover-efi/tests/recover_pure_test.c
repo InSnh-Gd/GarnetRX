@@ -735,6 +735,85 @@ static void test_sanitize_missing_kexts(void) {
     );
 }
 
+/* In-memory model of the two files, with the failures a FAT driver can produce. */
+typedef struct {
+    const char *live;
+    const char *fresh;
+    bool fail_new_write, fail_remove, fail_rename, keep_on_remove;
+    int fail_live_writes;
+    bool lost_live; /* set if a moment without any complete config file occurs */
+    char live_buf[64], fresh_buf[64];
+} fake_esp_t;
+
+static bool fake_write(void *ctx, garnet_config_file_t file, const uint8_t *data, size_t len) {
+    fake_esp_t *esp = (fake_esp_t *)ctx;
+    if (file == GARNET_CONFIG_NEW) {
+        if (esp->fail_new_write) { esp->fresh = NULL; return false; }
+        memcpy(esp->fresh_buf, data, len); esp->fresh_buf[len] = '\0'; esp->fresh = esp->fresh_buf;
+        return true;
+    }
+    if (esp->fail_live_writes > 0) {
+        esp->fail_live_writes--;
+        esp->live = "partial";
+        return false;
+    }
+    memcpy(esp->live_buf, data, len); esp->live_buf[len] = '\0'; esp->live = esp->live_buf;
+    return true;
+}
+
+static bool fake_matches(void *ctx, garnet_config_file_t file, const uint8_t *data, size_t len) {
+    fake_esp_t *esp = (fake_esp_t *)ctx;
+    const char *s = (file == GARNET_CONFIG_NEW) ? esp->fresh : esp->live;
+    return s != NULL && strlen(s) == len && memcmp(s, data, len) == 0;
+}
+
+static bool fake_remove(void *ctx, garnet_config_file_t file) {
+    fake_esp_t *esp = (fake_esp_t *)ctx;
+    if (file == GARNET_CONFIG_NEW) { esp->fresh = NULL; return true; }
+    if (esp->fail_remove) return false;
+    if (esp->fresh == NULL) esp->lost_live = true;
+    if (!esp->keep_on_remove) esp->live = NULL;
+    return true;
+}
+
+static bool fake_rename(void *ctx) {
+    fake_esp_t *esp = (fake_esp_t *)ctx;
+    if (esp->fail_rename || esp->live != NULL) return false; /* SetInfo refuses an existing target */
+    strcpy(esp->live_buf, esp->fresh); esp->live = esp->live_buf; esp->fresh = NULL;
+    return true;
+}
+
+static void test_replace_config(void) {
+    static const garnet_config_ops_t ops = { fake_write, fake_matches, fake_remove, fake_rename };
+    const uint8_t *next = (const uint8_t *)"next";
+    const uint8_t *old = (const uint8_t *)"old";
+#define RUN(esp_) garnet_recover_replace_config(&ops, &(esp_), next, 4u, old, 3u)
+#define LIVE_IS(esp_, s_) ((esp_).live != NULL && strcmp((esp_).live, (s_)) == 0)
+    fake_esp_t ok = { .live = "old" };
+    expect_true(RUN(ok) == GARNET_REPLACE_OK && LIVE_IS(ok, "next") && ok.fresh == NULL && !ok.lost_live,
+                "replace: write, rename, and no leftover .new");
+    fake_esp_t no_new = { .live = "old", .fail_new_write = true };
+    expect_true(RUN(no_new) == GARNET_REPLACE_UNCHANGED && LIVE_IS(no_new, "old"),
+                "replace: a failed .new write leaves config.plist alone");
+    fake_esp_t no_remove = { .live = "old", .fail_remove = true };
+    expect_true(RUN(no_remove) == GARNET_REPLACE_UNCHANGED && LIVE_IS(no_remove, "old") && no_remove.fresh == NULL,
+                "replace: a config that cannot be deleted stays");
+    fake_esp_t no_rename = { .live = "old", .fail_rename = true };
+    expect_true(RUN(no_rename) == GARNET_REPLACE_OK && LIVE_IS(no_rename, "next"),
+                "replace: a failed rename writes config.plist directly");
+    fake_esp_t sticky = { .live = "old", .keep_on_remove = true };
+    expect_true(RUN(sticky) == GARNET_REPLACE_OK && LIVE_IS(sticky, "next"),
+                "replace: a delete that leaves the entry behind still ends with the new config");
+    fake_esp_t one_bad = { .live = "old", .fail_rename = true, .fail_live_writes = 1 };
+    expect_true(RUN(one_bad) == GARNET_REPLACE_ROLLED_BACK && LIVE_IS(one_bad, "old"),
+                "replace: a failed direct write puts the previous config back");
+    fake_esp_t dead = { .live = "old", .fail_rename = true, .fail_live_writes = 2 };
+    expect_true(RUN(dead) == GARNET_REPLACE_NO_VALID_CONFIG && dead.fresh != NULL,
+                "replace: when nothing can be written the .new copy is kept and reported");
+#undef RUN
+#undef LIVE_IS
+}
+
 int main(void) {
     test_empty_and_null_boot_args();
     test_strip_and_preserve_tokens();
@@ -748,6 +827,7 @@ int main(void) {
     test_small_bar_patch_missing_key_insertions();
     test_small_bar_patch_fail_closed();
     test_sanitize_missing_kexts();
+    test_replace_config();
 
     if (g_failures != 0) {
         fprintf(stderr, "recover_pure_test: %d failure(s)\n", g_failures);
