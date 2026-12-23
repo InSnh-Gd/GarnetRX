@@ -189,6 +189,10 @@ id gm_framework_getter(GarnetNativeFunction *function, const char *name) {
     if (![descriptor isKindOfClass:MTLStitchedLibraryDescriptor.class]) return fail(@"invalid stitched library descriptor");
     auto core = [self gmDeviceCore];
     if (!core || !self.isReady) return fail(@"GarnetDevice is not initialized");
+    if (@available(macOS 15.0, *)) {
+        if (descriptor.options & MTLStitchedLibraryOptionFailOnBinaryArchiveMiss)
+            return fail(@"binary archives cannot hold stitched libraries");
+    }
     NSMutableArray<id<MTLFunction>> *functions = [NSMutableArray array];
     for (id function in descriptor.functions) {
         if (![function isKindOfClass:GarnetNativeFunction.class] || [(GarnetNativeFunction *)function device] != self)
