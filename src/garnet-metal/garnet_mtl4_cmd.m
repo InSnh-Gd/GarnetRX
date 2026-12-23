@@ -989,7 +989,8 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
 
 @implementation RDNA4MTL4CommandQueue {
     dispatch_queue_t _work, _retirement, _feedbackQueue;
-    _Atomic int _fault;
+    _Atomic int _fault;          // Sticky: the queue is finished.
+    VkResult _nextCommitFault;   // _work only: reported by the next commit, then cleared.
     NSMutableSet<RDNA4ResidencySet *> *_residency;
     VkSemaphore _orderSem;
     uint32_t _orderTlKhandle;
@@ -1181,6 +1182,11 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
         dispatch_async(_work, ^{
             VkFence fence = VK_NULL_HANDLE;
             VkResult result = (VkResult)atomic_load(&self->_fault);
+            BOOL stopsQueue = NO;
+            if (result == VK_SUCCESS) {
+                result = self->_nextCommitFault;
+                self->_nextCommitFault = VK_SUCCESS;
+            }
             BOOL submitted = NO;
             uint64_t submissionEpoch = 0;
             uint64_t earliest = 0;
@@ -1287,6 +1293,7 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
                         .commandBufferCount = runs[r].count,
                         .pCommandBuffers = runCmds + runs[r].offset,
                     };
+                    const garnet_async_qorder_t orderBefore = self->_order;
                     garnet_async_submit_order_t ord = {0u, 0u};
                     VkSemaphore sigSems[2];
                     uint64_t sigVals[2];
@@ -1380,12 +1387,18 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
                     if (isComp) rdna4_compute_qlock();
                     else rdna4_qlock();
                     result = (VkResult)atomic_load(&rdna4_submit_fault);
+                    if (result != VK_SUCCESS) stopsQueue = YES;  // The device is quarantined.
                     if (result == VK_SUCCESS) {
                         if (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF)
                             gm_wc_sfence();
                         if (r == 0 && timing.queries) earliest = rdna4_now();
                         result = vkQueueSubmit(isComp ? RDNA4R.computeQ : RDNA4R.q, 1, &si, runFence);
                         if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) submitted = YES;
+                        if (result != VK_SUCCESS) {
+                            stopsQueue = rdna4mtl4_fault_stops_queue(result, true);
+                            // Nothing will signal the reserved value, so a later submit must not wait for it.
+                            self->_order = orderBefore;
+                        }
                         if (result == VK_SUCCESS && self->_orderSem != VK_NULL_HANDLE)
                             lastSignalVal = ord.signal_value;
                         if (result == VK_SUCCESS && r + 1u == runCount)
@@ -1408,7 +1421,8 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
                                         fenceValue:lastSignalVal];
             if (result != VK_SUCCESS) {
                 for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4AbortAsyncResSyncCommit];
-                atomic_store(&self->_fault, result);
+                if (stopsQueue || rdna4mtl4_fault_stops_queue(result, false))
+                    atomic_store(&self->_fault, result);
             }
             dispatch_async(self->_retirement, ^{
                 VkResult retired = result;
@@ -1423,10 +1437,10 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
                 }
                 if (retired == VK_SUCCESS && timing.queries) rdna4_mtl4_resolve_timing(timing, earliest, retiredHost, times);
                 if (retired != VK_SUCCESS) {
-                    atomic_store(&self->_fault, retired);
-                    RDNA4LOG_ERR("Metal 4 queue failed (%d)", retired);
+                    RDNA4LOG_ERR("Metal 4 commit failed (%d)", retired);
                     for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4FailFences:retired];
                     if (submitted) {
+                        atomic_store(&self->_fault, retired);
                         rdna4_quarantine(@[batch, retained, [NSValue valueWithPointer:fence],
                             [NSValue valueWithPointer:timing.pool], [NSValue valueWithPointer:timing.queries],
                             [NSValue valueWithPointer:uploadPool]], retired);
@@ -1470,8 +1484,10 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
     if (!event || (event.device && event.device != _device) || !rdna4_event_is_shared(event))
         [NSException raise:NSInvalidArgumentException format:@"Metal 4 wait requires a shared event on the same device"];
     dispatch_async(_work, ^{
-        if (atomic_load(&self->_fault) == VK_SUCCESS && ![(id<MTLSharedEvent>)event waitUntilSignaledValue:value timeoutMS:60000])
-            atomic_store(&self->_fault, VK_TIMEOUT);
+        if (atomic_load(&self->_fault) == VK_SUCCESS && ![(id<MTLSharedEvent>)event waitUntilSignaledValue:value timeoutMS:60000]) {
+            self->_nextCommitFault = VK_TIMEOUT;
+            RDNA4LOG_ERR("Metal 4 queue waitForEvent timed out");
+        }
     });
 }
 
@@ -1510,7 +1526,6 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
         });
     });
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC))) != 0) {
-        atomic_store(&_fault, VK_TIMEOUT);
         RDNA4LOG_ERR("Metal 4 queue signalDrawable timed out");
     }
 }
@@ -1528,16 +1543,20 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
     if (!waitSeq) return;
     dispatch_async(_work, ^{
         VkResult result = rdna4_mtl4_wait_surface(surfaceID, waitSeq, &self->_fault);
-        if (result != VK_SUCCESS) atomic_store(&self->_fault, result);
+        if (result != VK_SUCCESS) self->_nextCommitFault = result;
     });
 }
-- (void)rdna4DrainRetirementForSparse {
+- (BOOL)rdna4DrainRetirementForSparse {
     // Runs on _work; ensures all prior submitted command buffers on this queue have retired
     // before vkQueueBindSparse mutates PRT mappings, maintaining strict Metal 4 queue order.
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(_retirement, ^{ dispatch_semaphore_signal(done); });
-    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC))) != 0)
-        atomic_store(&_fault, VK_TIMEOUT);
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC))) != 0) {
+        _nextCommitFault = VK_TIMEOUT;
+        RDNA4LOG_ERR("Metal 4 sparse mapping update skipped: earlier work did not retire");
+        return NO;
+    }
+    return atomic_load(&_fault) == VK_SUCCESS;
 }
 
 - (void)updateTextureMappings:(id<MTLTexture>)texture heap:(nullable id<MTLHeap>)heap
@@ -1574,8 +1593,7 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
     }
     dispatch_async(_work, ^{
         if (atomic_load(&self->_fault) != VK_SUCCESS) return;
-        [self rdna4DrainRetirementForSparse];
-        if (atomic_load(&self->_fault) != VK_SUCCESS) return;
+        if (![self rdna4DrainRetirementForSparse]) return;
         const MTL4UpdateSparseTextureMappingOperation *ops = opsCopy.bytes;
         for (NSUInteger i = 0; i < count; ++i) {
             const MTL4UpdateSparseTextureMappingOperation op = ops[i];
@@ -1587,7 +1605,7 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
             if (![stex rdna4ExecutePlacementTextureUpdate:op.mode region:reg mipLevel:(uint64_t)op.textureLevel
                                                     slice:(uint64_t)op.textureSlice heap:heap
                                                heapOffset:(uint64_t)op.heapOffset error:&bindErr]) {
-                atomic_store(&self->_fault, VK_ERROR_UNKNOWN);
+                self->_nextCommitFault = VK_ERROR_UNKNOWN;
                 RDNA4LOG_ERR("Metal 4 updateTextureMappings failed: %s", bindErr.localizedDescription.UTF8String ?: "unknown");
                 break;
             }
@@ -1609,8 +1627,7 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
     NSData *opsCopy = [NSData dataWithBytes:operations length:count * sizeof(*operations)];
     dispatch_async(_work, ^{
         if (atomic_load(&self->_fault) != VK_SUCCESS) return;
-        [self rdna4DrainRetirementForSparse];
-        if (atomic_load(&self->_fault) != VK_SUCCESS) return;
+        if (![self rdna4DrainRetirementForSparse]) return;
         const MTL4CopySparseTextureMappingOperation *ops = opsCopy.bytes;
         rdna4sp_region *sRegs = (rdna4sp_region *)calloc(count, sizeof(*sRegs));
         uint64_t *sLvls = (uint64_t *)calloc(count, sizeof(*sLvls));
@@ -1619,7 +1636,7 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
         uint64_t *dLvls = (uint64_t *)calloc(count, sizeof(*dLvls));
         uint64_t *dSls  = (uint64_t *)calloc(count, sizeof(*dSls));
         if (!sRegs || !sLvls || !sSls || !dOrigs || !dLvls || !dSls) {
-            atomic_store(&self->_fault, VK_ERROR_OUT_OF_HOST_MEMORY);
+            self->_nextCommitFault = VK_ERROR_OUT_OF_HOST_MEMORY;
         } else {
             for (NSUInteger i = 0; i < count; ++i) {
                 sRegs[i] = (rdna4sp_region){
@@ -1635,7 +1652,7 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
             NSError *copyErr = nil;
             if (![dstTex rdna4CopySparseMappingsFrom:srcTex srcRegions:sRegs srcLevels:sLvls srcSlices:sSls
                                           dstOrigins:dOrigs dstLevels:dLvls dstSlices:dSls count:count error:&copyErr]) {
-                atomic_store(&self->_fault, VK_ERROR_UNKNOWN);
+                self->_nextCommitFault = VK_ERROR_UNKNOWN;
                 RDNA4LOG_ERR("Metal 4 copyTextureMappings failed: %s", copyErr.localizedDescription.UTF8String ?: "unknown");
             }
         }
@@ -1660,14 +1677,13 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
     NSData *opsCopy = [NSData dataWithBytes:operations length:count * sizeof(*operations)];
     dispatch_async(_work, ^{
         if (atomic_load(&self->_fault) != VK_SUCCESS) return;
-        [self rdna4DrainRetirementForSparse];
-        if (atomic_load(&self->_fault) != VK_SUCCESS) return;
+        if (![self rdna4DrainRetirementForSparse]) return;
         const MTL4UpdateSparseBufferMappingOperation *ops = opsCopy.bytes;
         for (NSUInteger i = 0; i < count; ++i) {
             NSError *bindErr = nil;
             if (![sbuf rdna4UpdateSparseRange:ops[i].bufferRange mode:ops[i].mode
                                          heap:heap heapOffset:ops[i].heapOffset error:&bindErr]) {
-                atomic_store(&self->_fault, VK_ERROR_UNKNOWN);
+                self->_nextCommitFault = VK_ERROR_UNKNOWN;
                 RDNA4LOG_ERR("Metal 4 updateBufferMappings failed: %s", bindErr.localizedDescription.UTF8String ?: "unknown");
                 break;
             }
@@ -1695,14 +1711,13 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
     NSData *opsCopy = [NSData dataWithBytes:operations length:count * sizeof(*operations)];
     dispatch_async(_work, ^{
         if (atomic_load(&self->_fault) != VK_SUCCESS) return;
-        [self rdna4DrainRetirementForSparse];
-        if (atomic_load(&self->_fault) != VK_SUCCESS) return;
+        if (![self rdna4DrainRetirementForSparse]) return;
         const MTL4CopySparseBufferMappingOperation *ops = opsCopy.bytes;
         for (NSUInteger i = 0; i < count; ++i) {
             NSError *copyErr = nil;
             if (![dstBuf rdna4CopySparseRange:ops[i].sourceRange fromBuffer:srcBuf
                                      toOffset:ops[i].destinationOffset error:&copyErr]) {
-                atomic_store(&self->_fault, VK_ERROR_UNKNOWN);
+                self->_nextCommitFault = VK_ERROR_UNKNOWN;
                 RDNA4LOG_ERR("Metal 4 copyBufferMappings failed: %s", copyErr.localizedDescription.UTF8String ?: "unknown");
                 break;
             }
