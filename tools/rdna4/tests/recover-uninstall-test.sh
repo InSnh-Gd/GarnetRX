@@ -1637,4 +1637,118 @@ GARNET_WATCHDOG_AUTO_REBOOT=0 \
 grep -Fq 'refusing symbolic-link or non-regular strike file' "$LOGS49/recovery.log" \
     || fail "Case 49 missing symlink refusal log"
 
-printf 'PASS recover-uninstall-test (49/49 cases)\n'
+# Case 50a: Healthy desktop demotes parked GarnetBootWatchdog 2 -> 1 before the dwell sleep.
+STATE50A="$WORK/state50a"
+LOGS50A="$WORK/logs50a"
+seed "$STATE50A" "$WATCHDOG_KEY" '2'
+: > "$WORK/nvram50a.log"
+: > "$WORK/reboot50a.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km50.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n  "Garnet,AutoDisarmCause" = "none"\n' > "$WORK/ioreg50.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg50-pci.out"
+mkdir -p "$WORK/dwell-interrupt-bin"
+cat > "$WORK/dwell-interrupt-bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+cat "$MOCK_NVRAM_STATE/$MOCK_WATCHDOG_KEY" > "$MOCK_DWELL_SNAPSHOT"
+exit 1
+EOF
+chmod 755 "$WORK/dwell-interrupt-bin/sleep"
+rc50a=0
+PATH="$WORK/dwell-interrupt-bin:$PATH" \
+MOCK_NVRAM_STATE="$STATE50A" MOCK_NVRAM_LOG="$WORK/nvram50a.log" MOCK_REBOOT_LOG="$WORK/reboot50a.log" \
+MOCK_WATCHDOG_KEY="$WATCHDOG_KEY" MOCK_DWELL_SNAPSHOT="$WORK/dwell50a.snapshot" \
+MOCK_KMUTIL_OUT="$WORK/km50.out" MOCK_IOREG_OUT="$WORK/ioreg50.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg50-pci.out" \
+MOCK_IOREG_ACCEL_OUT="$WORK/ioreg-accel-armed-ok.out" MOCK_CTL_LOG="$WORK/ctl50a.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Ss' \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS50A" \
+GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=9 \
+    bash "$SCRIPT" || rc50a=$?
+[ "$rc50a" -ne 0 ] || fail "Case 50a simulated dwell interruption should abort script"
+[ "$(cat "$WORK/dwell50a.snapshot" 2>/dev/null || true)" = '1' ] \
+    || fail "Case 50a did not demote watchdog 2 -> 1 before dwell sleep"
+[ "$(cat "$STATE50A/$WATCHDOG_KEY" 2>/dev/null || true)" = '1' ] \
+    || fail "Case 50a interrupted dwell did not leave watchdog at 1"
+grep -Fq 'Demoted' "$LOGS50A/recovery.log" || fail "Case 50a missing demotion log"
+! grep -Fq 'Disarmed' "$LOGS50A/recovery.log" || fail "Case 50a disarmed before dwell completed"
+[ ! -s "$WORK/reboot50a.log" ] || fail "Case 50a unexpected reboot"
+
+# Case 50b: Healthy desktop after full dwell still deletes the demoted watchdog key.
+STATE50B="$WORK/state50b"
+LOGS50B="$WORK/logs50b"
+seed "$STATE50B" "$WATCHDOG_KEY" '2'
+: > "$WORK/nvram50b.log"
+: > "$WORK/reboot50b.log"
+MOCK_NVRAM_STATE="$STATE50B" MOCK_NVRAM_LOG="$WORK/nvram50b.log" MOCK_REBOOT_LOG="$WORK/reboot50b.log" \
+MOCK_KMUTIL_OUT="$WORK/km50.out" MOCK_IOREG_OUT="$WORK/ioreg50.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg50-pci.out" \
+MOCK_IOREG_ACCEL_OUT="$WORK/ioreg-accel-armed-ok.out" MOCK_CTL_LOG="$WORK/ctl50b.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Ss' \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS50B" \
+GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=1 \
+    bash "$SCRIPT"
+assert_absent "$STATE50B/$WATCHDOG_KEY"
+[ ! -s "$WORK/reboot50b.log" ] || fail "Case 50b unexpectedly rebooted"
+grep -Fq 'Demoted' "$LOGS50B/recovery.log" || fail "Case 50b missing demotion log"
+grep -Fq 'Disarmed' "$LOGS50B/recovery.log" || fail "Case 50b missing disarm log"
+demote50b=$(grep -nF -- "${WATCHDOG_KEY}=1" "$WORK/nvram50b.log" | head -n 1 | cut -d: -f1)
+delete50b=$(grep -nF -- "nvram -d ${WATCHDOG_KEY}" "$WORK/nvram50b.log" | head -n 1 | cut -d: -f1)
+[ -n "$demote50b" ] && [ -n "$delete50b" ] || fail "Case 50b missing demotion write or delete in nvram log"
+[ "$demote50b" -lt "$delete50b" ] || fail "Case 50b demotion did not precede delete"
+
+# Case 51: Unhealthy boot at count=2 while armed still parks and triggers one-shot recovery reboot.
+STATE51="$WORK/state51"
+LOGS51="$WORK/logs51"
+seed "$STATE51" "$WATCHDOG_KEY" '2'
+: > "$WORK/nvram51.log"
+: > "$WORK/reboot51.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km51.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg51.out"
+MOCK_NVRAM_STATE="$STATE51" MOCK_NVRAM_LOG="$WORK/nvram51.log" MOCK_REBOOT_LOG="$WORK/reboot51.log" \
+MOCK_KMUTIL_OUT="$WORK/km51.out" MOCK_IOREG_OUT="$WORK/ioreg51.out" MOCK_CTL_LOG="$WORK/ctl51.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS51" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE51/$WATCHDOG_KEY")" = '2' ] || fail "Case 51 armed count=2 unhealthy boot did not keep parked count"
+[ "$(wc -l < "$WORK/reboot51.log" | tr -d ' ')" = '1' ] || fail "Case 51 armed count=2 unhealthy boot did not trigger one-shot reboot"
+grep -Fq 'triggering one-shot safe recovery reboot' "$LOGS51/recovery.log" \
+    || fail "Case 51 missing recovery reboot log"
+[ ! -e "$LOGS51/recovery-complete.txt" ] || fail "Case 51 must not write recovery-complete.txt"
+
+# Case 52: Parked boot (driver detached, NVRAM >= 2) prints actionable watchdog reset hint.
+STATE52="$WORK/state52"
+LOGS52="$WORK/logs52"
+seed "$STATE52" "$WATCHDOG_KEY" '3'
+: > "$WORK/nvram52.log"
+: > "$WORK/reboot52.log"
+printf 'com.apple.kpi.bsd\n' > "$WORK/km52.out"
+: > "$WORK/ioreg52.out"
+rc52=0
+MOCK_NVRAM_STATE="$STATE52" MOCK_NVRAM_LOG="$WORK/nvram52.log" MOCK_REBOOT_LOG="$WORK/reboot52.log" \
+MOCK_KMUTIL_OUT="$WORK/km52.out" MOCK_IOREG_OUT="$WORK/ioreg52.out" MOCK_CTL_LOG="$WORK/ctl52.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS52" \
+GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT" 2>"$WORK/err52.log" || rc52=$?
+[ "$rc52" -eq 0 ] || fail "Case 52 parked boot exited $rc52"
+[ "$(cat "$STATE52/$WATCHDOG_KEY")" = '3' ] || fail "Case 52 parked boot changed watchdog counter"
+grep -Fq 'GarnetBootWatchdog=3' "$WORK/err52.log" || fail "Case 52 parked hint missing watchdog count"
+grep -Fq 'sudo garnetctl watchdog reset' "$WORK/err52.log" || fail "Case 52 parked hint missing reset guidance"
+[ ! -e "$LOGS52" ] || fail "Case 52 parked boot should exit before preparing logs"
+[ ! -s "$WORK/reboot52.log" ] || fail "Case 52 parked boot unexpectedly rebooted"
+
+printf 'PASS recover-uninstall-test (52/52 cases)\n'

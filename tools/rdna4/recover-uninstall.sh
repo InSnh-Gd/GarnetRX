@@ -730,7 +730,13 @@ run_watchdog_phase() {
     esac
 
     # A parked or manually safe-booted system must stay parked until the user resets it.
-    driver_attached || exit 0
+    if ! driver_attached; then
+        if [ "$watchdog" -ge 2 ]; then
+            # Parked boots exit before preparing logs; launchd records stderr in recovery.stderr.
+            printf 'Garnet boot watchdog is parked in NVRAM (GarnetBootWatchdog=%s); acceleration stays paused. Run sudo garnetctl watchdog reset and reboot.\n' "$watchdog" >&2
+        fi
+        exit 0
+    fi
 
     local standby=0
     if [ "$watchdog" -eq 0 ]; then
@@ -757,6 +763,27 @@ run_watchdog_phase() {
         fi
         sleep "$WATCHDOG_POLL_SEC"
     done
+
+    # Demote a parked persisted count before the dwell so a clean reboot during
+    # the dwell window leaves 1 (next boot arms normally) instead of 2 (parked).
+    local demote_from
+    demote_from=$(nvram_value "$WATCHDOG_KEY")
+    case "$demote_from" in
+        ''|*[!0-9]*) demote_from=0 ;;
+    esac
+    if [ "$demote_from" -ge 2 ] && driver_watchdog_armed; then
+        local demoted
+        if "$NVRAM_BIN" "${WATCHDOG_KEY}=1" >> "$LOG_FILE" 2>&1; then
+            demoted=$(nvram_value "$WATCHDOG_KEY")
+            if [ "$demoted" = "1" ]; then
+                log_line "Demoted $WATCHDOG_KEY $demote_from -> 1 before dwell; clean reboot arms normally"
+            else
+                log_line "WARN: $WATCHDOG_KEY demotion to 1 not verified (read back ${demoted:-<empty>})"
+            fi
+        else
+            log_line "WARN: failed to demote $WATCHDOG_KEY $demote_from -> 1 before dwell"
+        fi
+    fi
 
     if [ "$WATCHDOG_DWELL_SEC" -gt 0 ]; then
         sleep "$WATCHDOG_DWELL_SEC"
