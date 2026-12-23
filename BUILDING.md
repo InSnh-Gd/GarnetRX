@@ -139,9 +139,10 @@ export GARNET_MESA_SRC="$HOME/garnet-deps/mesa"
 export GARNET_M2V_SRC="$HOME/garnet-deps/metal2vulkan"
 ```
 
-`deps/deps.lock` pins four upstream dependencies:
+`deps/deps.lock` pins these upstream dependencies:
 
-- `MESA_COMMIT`: Mesa [Darwin fork](https://github.com/InSnh-Gd/mesa) (`garnet-radv-darwin-v27-v030`, MIT) for `libvulkan_radeon.dylib` and Zink OpenGL.
+- `MESA_COMMIT`: Mesa [Darwin fork](https://github.com/InSnh-Gd/mesa) (`garnet-native-metal-amd`, MIT) for `libvulkan_radeon.dylib`, Zink OpenGL, and the NIR/ACO libraries of the pure-native Metal bundle.
+- `NATIVEMETAL_AMD_COMMIT`: [NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (`main`, BSD-2-Clause-Patent), the AIR compiler that `tools/rdna4/build-native-metal.sh` links. `fetch-deps.sh` does not fetch it; clone it and check out this commit. Its Mesa calls must exist in `MESA_COMMIT`, so update both pins together.
 - `M2V_COMMIT`: [metal2vulkan fork](https://github.com/InSnh-Gd/metal2vulkan) (`garnet-v030-runtime`, LGPL-3.0-or-later) for the dynamically loaded `libgarnet_m2vrt.dylib` translator/runtime.
 - `VULKAN_LOADER_COMMIT`: Khronos [Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader) (`v1.4.328`) used by `tools/rdna4/build-vulkan-loader.sh` for `/Library/Vulkan/lib/libvulkan.1.dylib`.
 - `GLFW_COMMIT`: [GLFW](https://github.com/glfw/glfw) (`3.4`) used by `tools/rdna4/build-zink-gl.sh` for the Zink OpenGL test harness and EGL window integration.
