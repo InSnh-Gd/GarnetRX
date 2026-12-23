@@ -1,0 +1,27 @@
+; Non-uniform NDRange mode without a global offset slot: get_global_id() adds only the region
+; offset, so the region offset has to carry the enqueued global offset.
+               OpCapability Shader
+               OpExtension "SPV_KHR_non_semantic_info"
+       %refl = OpExtInstImport "NonSemantic.ClspvReflection.5"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "region_only" %gid
+               OpExecutionMode %main LocalSize 4 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %pc Block
+               OpMemberDecorate %pc 0 Offset 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+      %v3u32 = OpTypeVector %u32 3
+         %c0 = OpConstant %u32 0
+        %c12 = OpConstant %u32 12
+         %pc = OpTypeStruct %v3u32
+       %p_pc = OpTypePointer PushConstant %pc
+    %p_in_v3 = OpTypePointer Input %v3u32
+        %gid = OpVariable %p_in_v3 Input
+     %params = OpVariable %p_pc PushConstant
+         %r0 = OpExtInst %void %refl PushConstantRegionOffset %c0 %c12
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

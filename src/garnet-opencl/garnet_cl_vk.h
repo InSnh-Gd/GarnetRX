@@ -211,6 +211,7 @@ bool garnet_vk_image_copy(garnet_vk_device *dev, garnet_vk_image *src, const siz
 typedef struct garnet_vk_ndrange {
     uint32_t groups[3]; /* of the whole range; recorded in parts if above the device limit */
     size_t local[3];
+    size_t offset[3]; /* global_work_offset; clspv expects it inside the region offset */
     const garnet_spv_ndrange *layout; /* where the part offsets go in the push constants */
 } garnet_vk_ndrange;
 

@@ -919,7 +919,7 @@ static void test_global_offset(cl_device_id dev) {
     expect_push3(d, 16u, 5u, 7u, 0u);  /* global offset */
     expect_push3(d, 32u, 8u, 4u, 1u);  /* enqueued local size */
     expect_push3(d, 48u, 64u, 32u, 1u); /* global size */
-    expect_push3(d, 64u, 0u, 0u, 0u);  /* region offset */
+    expect_push3(d, 64u, 5u, 7u, 0u);  /* region offset: carries the global offset */
     expect_push3(d, 80u, 8u, 8u, 1u);  /* number of work-groups */
     expect_push3(d, 96u, 0u, 0u, 0u);  /* region group offset */
     assert(spec_of(d, 5u) == 2u);      /* work dimension */
@@ -937,6 +937,11 @@ static void test_global_offset(cl_device_id dev) {
     assert(spec_of(nd_one(), 6u) == 10u);
     assert(nd_run(&f, 1u, NULL, &g8, NULL) == CL_SUCCESS);
     assert(spec_of(nd_one(), 6u) == 0u);
+    nd_close(&f);
+
+    f = nd_open(dev, "region_only");
+    assert(nd_run(&f, 1u, &nine, &g8, NULL) == CL_SUCCESS);
+    expect_push3(nd_one(), 0u, 9u, 0u, 0u);
     nd_close(&f);
 
     /* A module with no way to receive the offset is refused, not run at offset 0. */
@@ -976,7 +981,7 @@ static void test_split_dispatch(cl_device_id dev) {
         assert(user == scalar);
         expect_push3(&d[i], 16u, 3u, 10u, 0u);
         expect_push3(&d[i], 48u, 16u, 400000u, 1u);
-        expect_push3(&d[i], 64u, 0u, i * 65535u * 2u, 0u);
+        expect_push3(&d[i], 64u, 3u, 10u + i * 65535u * 2u, 0u);
         expect_push3(&d[i], 80u, 2u, 200000u, 1u);
         expect_push3(&d[i], 96u, 0u, i * 65535u, 0u);
     }

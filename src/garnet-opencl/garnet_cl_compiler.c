@@ -215,7 +215,7 @@ cl_int garnet_cl_compile_opencl_c(const char *source, size_t source_len, const c
     }
 
     /* Build argv directly without any shell invocation */
-    char *argv[GARNET_CL_MAX_OPT_TOKENS + 7u];
+    char *argv[GARNET_CL_MAX_OPT_TOKENS + 8u];
     size_t argc = 0u;
     argv[argc++] = compiler_path;
     argv[argc++] = src_path;
@@ -224,6 +224,10 @@ cl_int garnet_cl_compile_opencl_c(const char *source, size_t source_len, const c
     /* Without this clspv compiles get_global_offset() to 0 and ignores the enqueued offset. */
     static char global_offset_flag[] = "-global-offset";
     argv[argc++] = global_offset_flag;
+    /* Without region offsets (which clspv otherwise emits only from CL2.0 on) a range above the
+     * device's group-count limit cannot be split. */
+    static char region_offsets_flag[] = "-cl-arm-non-uniform-work-group-size";
+    argv[argc++] = region_offsets_flag;
     for (size_t i = 0u; i < opt_count; ++i) {
         argv[argc++] = opt_tokens[i];
     }

@@ -1040,13 +1040,15 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
 
     const garnet_spv_ndrange *nd = &kernel->info.ndrange;
     const uint32_t offset_push_size = nd->push[GARNET_SPV_PUSH_GLOBAL_OFFSET].size;
+    const uint32_t region_push_size = nd->push[GARNET_SPV_PUSH_REGION_OFFSET].size;
     for (cl_uint d = 0u; d < work_dim; ++d) {
         if (offset[d] != 0u) {
             /* get_global_id() would silently start at 0 in a module that cannot be told. */
-            if (nd->uses_global_id && !offset_push_size && !nd->has_spec_global_offset) {
+            if (nd->uses_global_id && !offset_push_size && !region_push_size && !nd->has_spec_global_offset) {
                 return CL_INVALID_GLOBAL_OFFSET;
             }
-            if (offset[d] > UINT32_MAX && (nd->has_spec_global_offset || offset_push_size == 12u)) {
+            if (offset[d] > UINT32_MAX &&
+                (nd->has_spec_global_offset || offset_push_size == 12u || region_push_size == 12u)) {
                 return CL_INVALID_GLOBAL_OFFSET;
             }
         }
@@ -1105,10 +1107,9 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
     for (cl_uint d = 0u; d < 3u && !empty; ++d) {
         const uint32_t limit = vk->max_work_group_count[d];
         if (groups[d] <= limit) continue;
-        const uint32_t region_size = nd->push[GARNET_SPV_PUSH_REGION_OFFSET].size;
-        if (nd->uses_num_workgroups || (nd->uses_global_id && !region_size) ||
+        if (nd->uses_num_workgroups || (nd->uses_global_id && !region_push_size) ||
             (nd->uses_workgroup_id && !nd->push[GARNET_SPV_PUSH_REGION_GROUP_OFFSET].size) ||
-            (region_size == 12u && gws[d] > UINT32_MAX)) {
+            (region_push_size == 12u && gws[d] > UINT32_MAX)) {
             return CL_INVALID_GLOBAL_WORK_SIZE;
         }
         parts *= ((uint64_t)groups[d] + limit - 1u) / limit;
@@ -1248,7 +1249,8 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
     const cl_ulong sub_ns = garnet_cl_monotonic_ns();
     garnet_vk_dispatch_timestamps ts;
     const bool profile = (command_queue->properties & CL_QUEUE_PROFILING_ENABLE) != 0u;
-    const garnet_vk_ndrange range = { { groups[0], groups[1], groups[2] }, { lws[0], lws[1], lws[2] }, nd };
+    const garnet_vk_ndrange range = { { groups[0], groups[1], groups[2] }, { lws[0], lws[1], lws[2] },
+                                    { offset[0], offset[1], offset[2] }, nd };
     const bool ok = garnet_vk_compute_dispatch(vk, kernel->pipeline, kernel->pipeline_layout, kernel->desc_layout,
                                                bindings, binding_count, push_size > 0u ? push_buf : NULL, push_size,
                                                &range, profile, &ts);

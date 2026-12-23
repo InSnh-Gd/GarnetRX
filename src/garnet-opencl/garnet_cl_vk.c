@@ -1286,7 +1286,7 @@ static bool record_compute_dispatch(garnet_vk_device *dev, VkCommandBuffer cmd, 
                     const uint64_t left = r->groups[d] - base[d];
                     count[d] = left < limit[d] ? (uint32_t)left : limit[d];
                     group_offset[d] = (size_t)base[d];
-                    item_offset[d] = (size_t)base[d] * r->local[d];
+                    item_offset[d] = r->offset[d] + (size_t)base[d] * r->local[d];
                 }
                 if (push_size > 0u) {
                     garnet_spv_put_ndrange(r->layout, GARNET_SPV_PUSH_REGION_OFFSET, item_offset, push);
