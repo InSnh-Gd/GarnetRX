@@ -374,8 +374,10 @@ bool assign_sidecar_expand_offsets(std::vector<RtCurveBuildItem> &curveItems,
     return true;
 }
 
+/* Caller holds runnerMutex, so the kernels come in ready: ensureKernelForPass takes _mu then runnerMutex. */
 bool expand_sidecar_items_on_gpu(
-    GarnetNativeRtBundleRuntime *rt,
+    const gm::native::NativeCompiledKernel &kCurves,
+    const gm::native::NativeCompiledKernel &kMotion,
     gm::native::NativeComputeRunner &runner,
     const std::vector<RtCurveBuildItem> &curveItems,
     const std::vector<RtMotionBuildItem> &motionItems,
@@ -398,11 +400,6 @@ bool expand_sidecar_items_on_gpu(
     auto *sidecarCpu = static_cast<uint8_t *>(bSidecar.cpu);
     auto *pcBytesPtr = static_cast<uint8_t *>(bPc.cpu);
     if (!curveItems.empty()) {
-        gm::native::NativeCompiledKernel kCurves{};
-        if (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::CurvesExpand
-                           outKernel:kCurves error:outError]) {
-            return false;
-        }
         for (const auto &item : curveItems) {
             if (item.geomIndex >= layout.slots.size() || !layout.slots[item.geomIndex].active) {
                 if (outError) *outError = gm::native::mtl::make_native_objc_error(5, @"missing curve sidecar slot");
@@ -433,11 +430,6 @@ bool expand_sidecar_items_on_gpu(
         }
     }
     if (!motionItems.empty()) {
-        gm::native::NativeCompiledKernel kMotion{};
-        if (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::MotionBlasExpand
-                           outKernel:kMotion error:outError]) {
-            return false;
-        }
         auto *kfCpu = static_cast<uint8_t *>(bKfAddrs.cpu);
         for (const auto &item : motionItems) {
             if (item.geomIndex >= layout.slots.size() || !layout.slots[item.geomIndex].active) {
@@ -1544,7 +1536,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         if (!rt) return rtErr;
 
         gm::native::NativeCompiledKernel kLeaf{}, kMorton{}, kLbvh{}, kGenIr{}, kHploc{},
-            kEnc{}, kEncTri{}, kEncRetry{}, kHdr{};
+            kEnc{}, kEncTri{}, kEncRetry{}, kHdr{}, kCurves{}, kMotion{};
         gm::native::NativeRtBvh8Pass mortonPass = gm::native::NativeRtBvh8Pass::MortonSort32;
         bool usesHploc = false;
         gm::native::rt::select_bvh8_sort_and_builder(isTlas, mortonPass, usesHploc);
@@ -1563,7 +1555,11 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             (usesBatchCompact &&
              (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::EncodeCompact outKernel:kEncTri error:&rtErr] ||
               ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::EncodeCompactRetry outKernel:kEncRetry error:&rtErr])) ||
-            ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::HeaderInit outKernel:kHdr error:&rtErr]) {
+            ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::HeaderInit outKernel:kHdr error:&rtErr] ||
+            (!curveItems.empty() &&
+             ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::CurvesExpand outKernel:kCurves error:&rtErr]) ||
+            (!motionItems.empty() &&
+             ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::MotionBlasExpand outKernel:kMotion error:&rtErr])) {
             return rtErr;
         }
 
@@ -1721,7 +1717,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                     2, [NSString stringWithFormat:@"RT curve/motion sidecar alloc failed: %s", aerr.c_str()]);
             }
             if (!expand_sidecar_items_on_gpu(
-                    rt, runner, curveItems, motionItems, sidecarLayout,
+                    kCurves, kMotion, runner, curveItems, motionItems, sidecarLayout,
                     bAuxAabb, bSidecar, bKfAddrs, bPc, localGeomDatas, &rtErr)) {
                 cleanup();
                 return rtErr;
@@ -2131,8 +2127,12 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         GarnetNativeRtBundleRuntime *rt =
             [GarnetNativeRtBundleRuntime sharedRuntimeForCore:core error:&rtErr];
         if (!rt) return rtErr;
-        gm::native::NativeCompiledKernel kUpdate{};
-        if (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::Update outKernel:kUpdate error:&rtErr]) {
+        gm::native::NativeCompiledKernel kUpdate{}, kCurves{}, kMotion{};
+        if (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::Update outKernel:kUpdate error:&rtErr] ||
+            (!curveItems.empty() &&
+             ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::CurvesExpand outKernel:kCurves error:&rtErr]) ||
+            (!motionItems.empty() &&
+             ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::MotionBlasExpand outKernel:kMotion error:&rtErr])) {
             return rtErr;
         }
         gm::native::NativeBuffer bPc{}, bReady{}, bGeomData{}, bAuxAabb{}, bSidecar{}, bKfAddrs{};
@@ -2181,7 +2181,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                     2, [NSString stringWithFormat:@"RT refit sidecar alloc failed: %s", aerr.c_str()]);
             }
             if (!expand_sidecar_items_on_gpu(
-                    rt, runner, curveItems, motionItems, srcMeta.sidecar_layout,
+                    kCurves, kMotion, runner, curveItems, motionItems, srcMeta.sidecar_layout,
                     bAuxAabb, bSidecar, bKfAddrs, bPc, localGeomDatas, &rtErr)) {
                 cleanup();
                 return rtErr;
