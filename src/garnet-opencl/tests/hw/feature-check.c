@@ -196,6 +196,67 @@ static void buffers(void) {
     const arg wide[] = { ARG(o), ARG(big) };
     if (run("wide_ints", wide, 2u, 1u, &N8, NULL)) expect_bytes("wide_ints", o, lwant, sizeof(lwant));
 
+    const cl_ushort halves[8] = { 0x0000, 0x3c00, 0x4000, 0xc000, 0x3800, 0x4248, 0x7000, 0x0400 };
+    cl_ushort doubled[8] = { 0 };
+    const cl_float half_values[8] = { 0.0f, 1.0f, 2.0f, -2.0f, 0.5f, 3.140625f, 8192.0f, 0x1p-14f };
+    for (int n = 1; n < 8; ++n) doubled[n] = (cl_ushort)(halves[n] + 0x400); /* exponent plus one */
+    cl_mem h = buffer(sizeof(halves), halves);
+    o = buffer(sizeof(half_values), NULL);
+    const arg half_args[] = { ARG(h), ARG(o) };
+    if (run("half_floats", half_args, 2u, 1u, &N8, NULL)) {
+        expect_floats("half_floats load", o, half_values, 8u, 0.0f);
+        expect_bytes("half_floats store", h, doubled, sizeof(doubled));
+    }
+
+    typedef struct {
+        cl_float p[4], m;
+        cl_short id;
+        cl_uchar tag, pad[9];
+    } body;
+    body bodies[4], moved[4];
+    memset(bodies, 0, sizeof(bodies));
+    for (int n = 0; n < 4; ++n) {
+        for (int c = 0; c < 4; ++c) bodies[n].p[c] = (float)(n * 4 + c);
+        bodies[n].m = 0.5f + (float)n;
+        bodies[n].id = (cl_short)(n * 1000);
+        bodies[n].tag = (cl_uchar)(n * 60);
+        moved[n] = bodies[n];
+        for (int c = 0; c < 4; ++c) moved[n].p[c] += bodies[n].m;
+        moved[n].id = (cl_short)-bodies[n].id;
+        moved[n].tag ^= 0xffu;
+    }
+    o = buffer(sizeof(bodies), bodies);
+    const arg body_args[] = { ARG(o) };
+    if (run("struct_buffer", body_args, 1u, 1u, &four, NULL)) expect_bytes("struct_buffer", o, moved, sizeof(moved));
+
+    const cl_int steps = 8;
+    for (int n = 0; n < 8; ++n) want[n] = 7 - n;
+    o = buffer(sizeof(want), NULL);
+    const arg walk[] = { ARG(o), ARG(steps) };
+    if (run("walk_pointer", walk, 2u, 1u, &one, NULL)) expect_bytes("walk_pointer", o, want, sizeof(want));
+
+    const cl_uint words[4] = { 0u, 1u, 0x80000001u, 0xffffffffu };
+    cl_uint bits[16];
+    for (int n = 0; n < 4; ++n) {
+        const cl_uint w = words[n];
+        cl_uint zeros = 0u, ones = 0u;
+        for (int b = 31; b >= 0 && !(w >> b & 1u); --b) zeros++;
+        for (int b = 0; b < 32; ++b) ones += w >> b & 1u;
+        bits[4 * n] = w << 5 | w >> 27;
+        bits[4 * n + 1] = zeros;
+        bits[4 * n + 2] = (cl_uint)((cl_ulong)w * 0x10001u >> 32);
+        bits[4 * n + 3] = ones + (w > 0xfu ? 0xffffffffu : w + 0xfffffff0u);
+    }
+    cl_mem w4 = buffer(sizeof(words), words);
+    o = buffer(sizeof(bits), NULL);
+    const arg bit_args[] = { ARG(w4), ARG(o) };
+    if (run("bit_ops", bit_args, 2u, 1u, &four, NULL)) expect_bytes("bit_ops", o, bits, sizeof(bits));
+
+    for (int n = 0; n < 8; ++n) want[n] = in[7 - n];
+    o = buffer(sizeof(want), NULL);
+    const arg copy[] = { ARG(a), ARG(o), { sizeof(want), NULL } };
+    if (run("group_copy", copy, 3u, 1u, &N8, &N8)) expect_bytes("group_copy", o, want, sizeof(want));
+
     const size_t global = 32u, local = 8u;
     const cl_int awant[3] = { 4 * 28, 31, 32 };
     o = buffer(sizeof(awant), NULL);
@@ -297,6 +358,31 @@ static void images(void) {
         }
         clReleaseSampler(s);
     }
+    const cl_int sizes[4] = { 4, 4, 4, 4 };
+    const size_t one = 1u;
+    o = buffer(sizeof(sizes), NULL);
+    const arg size_args[] = { ARG(img2), ARG(img3), ARG(o) };
+    if (run("image_sizes", size_args, 3u, 1u, &one, NULL)) expect_bytes("image_sizes", o, sizes, sizeof(sizes));
+
+    memset(&desc, 0, sizeof(desc));
+    desc.image_type = CL_MEM_OBJECT_IMAGE1D;
+    desc.image_width = 4u;
+    cl_mem img1 = clCreateImage(g_ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fmt, &desc, texels, NULL);
+    desc.image_type = CL_MEM_OBJECT_IMAGE2D_ARRAY;
+    desc.image_height = 4u;
+    desc.image_array_size = 4u;
+    cl_mem layers = clCreateImage(g_ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &fmt, &desc, texels, NULL);
+    cl_sampler nearest = clCreateSampler(g_ctx, CL_FALSE, CL_ADDRESS_CLAMP_TO_EDGE, CL_FILTER_NEAREST, NULL);
+    check(img1 && layers && nearest, "clCreateImage");
+    o = buffer(16u * 4u, NULL);
+    const arg line[] = { ARG(img1), ARG(nearest), ARG(o) };
+    if (run("image1d", line, 3u, 1u, range, NULL)) expect_floats("image1d", o, texels, 16u, 0.0f);
+    o = buffer(64u * 16u, NULL);
+    const arg layer_args[] = { ARG(layers), ARG(nearest), ARG(o) };
+    if (run("image2d_layers", layer_args, 3u, 3u, range, NULL)) expect_floats("image2d_layers", o, texels, 256u, 0.0f);
+    clReleaseSampler(nearest);
+    clReleaseMemObject(img1);
+    clReleaseMemObject(layers);
     clReleaseMemObject(img2);
     clReleaseMemObject(img3);
     clReleaseMemObject(dst);

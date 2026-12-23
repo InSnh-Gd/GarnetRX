@@ -83,3 +83,47 @@ __kernel void image3d_sampler(read_only image3d_t img, sampler_t s, __global flo
     size_t i = get_global_id(0);
     o[i] = read_imagef(img, s, (float4)(((float)i - 1.0f) * scale, 1.5f * scale, 2.5f * scale, 0.0f));
 }
+__kernel void image_sizes(read_only image2d_t a, read_only image3d_t b, __global int *o) {
+    o[0] = get_image_width(a);
+    o[1] = get_image_height(a);
+    o[2] = get_image_width(b);
+    o[3] = get_image_depth(b);
+}
+__kernel void image1d(read_only image1d_t img, sampler_t s, __global float4 *o) {
+    int i = get_global_id(0);
+    o[i] = read_imagef(img, s, i);
+}
+__kernel void image2d_layers(read_only image2d_array_t img, sampler_t s, __global float4 *o) {
+    int4 p = (int4)(get_global_id(0), get_global_id(1), get_global_id(2), 0);
+    o[p.x + 4 * (p.y + 4 * p.z)] = read_imagef(img, s, p);
+}
+__kernel void half_floats(__global half *h, __global float *o) {
+    size_t i = get_global_id(0);
+    o[i] = vload_half(i, h);
+    vstore_half(o[i] * 2.0f, i, h);
+}
+__kernel void group_copy(__global const int *a, __global int *o, __local int *l) {
+    event_t e = async_work_group_copy(l, a, get_local_size(0), 0);
+    wait_group_events(1, &e);
+    o[get_global_id(0)] = l[get_local_size(0) - 1 - get_local_id(0)];
+}
+typedef struct { float4 p; float m; short id; uchar tag; } body;
+__kernel void struct_buffer(__global body *b) {
+    size_t i = get_global_id(0);
+    body x = b[i];
+    x.p += x.m;
+    x.id = -x.id;
+    x.tag ^= 0xff;
+    b[i] = x;
+}
+__kernel void walk_pointer(__global int *a, int n) {
+    __global int *p = a;
+    while (n--) *p++ = n;
+}
+__kernel void bit_ops(__global const uint *a, __global uint *o) {
+    size_t i = get_global_id(0);
+    o[4 * i] = rotate(a[i], 5u);
+    o[4 * i + 1] = clz(a[i]);
+    o[4 * i + 2] = mul_hi(a[i], 0x10001u);
+    o[4 * i + 3] = popcount(a[i]) + add_sat(a[i], 0xfffffff0u);
+}
