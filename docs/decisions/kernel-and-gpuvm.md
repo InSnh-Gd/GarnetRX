@@ -163,7 +163,7 @@ Only buffers whose size was an exact multiple of 2 MiB were placed on a 2 MiB bo
 ### Alternatives Considered
 - **Buddy allocator**: rejected in an allocation simulation, before any hardware run.
 - **Two-ended placement (small and large buffers from opposite ends)**: no advantage over preferred alignment in the same simulation, and more code.
-- **PTE fragments for the remaining 4 KiB mappings**: not implemented. Random reads over 512 separate 1 MiB buffers were 8% slower than over one buffer of the same span, below the 10% set as the reason to take on the extra page-table work.
+- **PTE fragments for the remaining 4 KiB mappings**: not implemented. Random reads over 512 separate 1 MiB buffers were 8% to 9% slower than over one buffer of the same span. `GarnetMetal` now places Private buffers of up to 1 MiB in its 4 MiB slabs (`GM_POOL_PRIVATE_SUBALLOC_MAX_BYTES`), which removes that gap without touching the page-table code. Mapped memory keeps the 256 KiB limit.
 
 ### Consequences
 - The same probe measures 0.999x to 1.003x at all four sizes. Copy bandwidth matches the previous kernel when both are measured in the same state after a reboot.

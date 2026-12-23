@@ -304,7 +304,8 @@ Metal has no per-axis threadgroup limit, while RADV reports 65535 for Y and Z. A
 - **Always running the folded kernel**: every in-range dispatch would pay for the divisions.
 
 ### Consequences
-- An in-range indirect dispatch costs at most 2 us more GPU time on average and about 2.9 us more CPU time to encode.
+- An in-range indirect dispatch costs at most 2 us more GPU time on average.
+- Encoding one takes about 1.9 us of CPU time, 1.25 us more than with `GARNET_INDIRECT_FOLD=0`. It was 3.5 us when every bind wrote the Set-0 descriptors again. The folded and the plain kernel declare the same bindings, so the encoder keeps the written slice until a binding changes and binds it for both.
 - The probe covers direct, indirect, ICB, fixed-size and randomized grids.
 
 ### Rejected in the Same Work
