@@ -1990,6 +1990,7 @@ static const void *gm_resource_root(id obj) {
                 spec.dispatch_threads[1] = item.grid[1];
                 spec.dispatch_threads[2] = item.grid[2];
                 spec.custom_stage_table_va = item.imageTableVA;
+                spec.address_check = item.addressCheck;
                 spec.dynamic_lds_bytes = item.dynamicLdsBytes;
                 spec.buffer_vas = item.bufferVAs;
                 spec.buffer_access_flags = item.bufferAccessFlags;

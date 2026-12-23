@@ -7,6 +7,7 @@
  */
 #undef NDEBUG
 #include "../../garnet-fx/garnet_fx_denoise_params.h"
+#include "../native/gm_native_address_check.h"
 #include "../native/gm_native_fsr3_layout.h"
 #include "../native/gm_native_fx_pure.h"
 
@@ -158,7 +159,47 @@ static void test_kernel_keys() {
     assert(!native_fx_plan_kernel(empty, NativeFxKernel::Clear, groups, plan) && !plan.nir_entry);
 }
 
+static void test_address_check() {
+    NativeLiveRanges live;
+    live.add(0x100000, 0x2000);  /* binding table */
+    live.add(0x200000, 0x1000);  /* buffer */
+    live.add(0x4000000000, 0x10000); /* image above 256 GiB, so the high address byte counts */
+    assert(live.covers(0x200000, 0x1000) && live.covers(0x200ff0, 0x10));
+    assert(!live.covers(0x200ff0, 0x11) && !live.covers(0x201000, 1) && !live.covers(0x1fffff, 1));
+    assert(!live.covers(0x200000, UINT64_MAX) && !live.covers(0, 1) && !live.covers(0x200000, 0));
+
+    uint8_t table[5632] = {};
+    const uint64_t buffer = 0x200100;
+    std::memcpy(table + 2 * sizeof(buffer), &buffer, sizeof(buffer));
+    const uint32_t words[8] = {0x40000010u, 0xffffff00u};
+    assert(native_image_descriptor_va(words) == 0x4000001000);
+    assert(write_texture_descriptor(table, sizeof(table), 64, words));
+    NativeAddressCheckInput in{"pass", table, 0x100000, sizeof(table), {{2, buffer, 0x100}},
+                               {{64, 0x4000000000, 0x10000}}};
+    assert(check_native_addresses(live, in).empty());
+
+    const auto rejects = [&](const NativeAddressCheckInput &bad, const char *what) {
+        const std::string error = check_native_addresses(live, bad);
+        assert(error.rfind("pass: ", 0) == 0 && error.find(what) != std::string::npos);
+    };
+    auto bad = in;
+    bad.table_va = 0x101000; /* the samplers on the second page would be unmapped */
+    rejects(bad, "binding table");
+    bad = in;
+    bad.buffers[0].bytes = 0x1000;
+    rejects(bad, "buffer 2");
+    bad = in;
+    bad.buffers.push_back({3, 0, 0}); /* declared by the kernel, never bound */
+    rejects(bad, "buffer 3");
+    bad = in;
+    bad.images.push_back({65, 0x4000000000, 0x10000}); /* descriptor never written */
+    rejects(bad, "image 65");
+    live.remove(0x4000000000); /* freed before submission */
+    rejects(in, "image 64");
+}
+
 int main() {
+    test_address_check();
     test_formats();
     test_effects();
     test_frames();

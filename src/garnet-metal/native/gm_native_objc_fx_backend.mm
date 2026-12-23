@@ -195,6 +195,7 @@ __attribute__((visibility("hidden")))
     return NSUInteger(_fxLayout.local_size[0]) * _fxLayout.local_size[1] * _fxLayout.local_size[2];
 }
 - (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)gmChecksAddresses { return YES; }
 - (uint64_t)gmEnsureIcbMirrorGpuVA { return 0ull; }
 - (BOOL)gmMatchesMlxWmma:(gm::native::NativeWmmaKernelMatch &)outMatch {
     (void)outMatch;

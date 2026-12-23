@@ -374,6 +374,8 @@ __attribute__((visibility("hidden")))
                              error:(NSError * _Nullable * _Nullable)error;
 - (GarnetNativeFunction *)gmFunction;
 - (BOOL)gmMatchesMlxWmma:(gm::native::NativeWmmaKernelMatch &)outMatch;
+/* Dispatches of these pipelines have all their addresses checked before submission. */
+- (BOOL)gmChecksAddresses;
 
 @end
 

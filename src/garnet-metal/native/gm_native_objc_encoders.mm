@@ -541,6 +541,7 @@ struct SlotBinding {
     if (resources.unsupported)
         return make_native_objc_error(1, @"unsupported compute resource layout");
     if (!resources.hasImages) return nil;
+    const bool checked = [_pipeline gmChecksAddresses];
 
     auto core = [_cmdBuf gmCore];
     mtl::ComputeImageTable table;
@@ -581,6 +582,8 @@ struct SlotBinding {
             !write_texture_descriptor(table.bytes, sizeof(table.bytes), i, desc))
             return error ?: make_native_objc_error(4, @"invalid compute texture descriptor");
         item.textures.push_back(tex);
+        if (checked)
+            item.addressCheck.images.push_back({uint32_t(i), [tex gmBaseGpuVA], [tex gmAllocationSize]});
         if (access & 2) {
             item.writtenTextures.push_back(tex);
         }
@@ -603,9 +606,24 @@ struct SlotBinding {
             (gm::air::kGmInlineSamplerSlotBase - gm::air::kGmSamplerSlotBase) * kNativeComputeSampDescStride;
         std::memcpy(table.bytes + inlineOffset, words, sizeof(words));
     }
+    const void *tableCPU = nullptr;
     if (![_cmdBuf gmAllocateTransientBytes:table.bytes length:sizeof(table.bytes)
-                                  outGpuVA:item.imageTableVA error:&error])
+                                  outGpuVA:item.imageTableVA outCpuPtr:&tableCPU error:&error])
         return error ?: make_native_objc_error(4, @"image table allocation failed");
+    if (checked) {
+        auto &check = item.addressCheck;
+        check.label = _pipeline.label.UTF8String ?: "unnamed kernel";
+        check.table = static_cast<const uint8_t *>(tableCPU);
+        check.table_va = item.imageTableVA;
+        check.table_bytes = sizeof(table.bytes);
+        const uint32_t used = resources.bufferReadOnlyMask | resources.bufferWriteMask;
+        for (uint32_t i = 0u; i < 31u; ++i) {
+            if (!(used & (1u << i))) continue;
+            const bool bound = i < _maxBoundSlotPlusOne;
+            check.buffers.push_back({i, bound ? _slots[i].effectiveVA : 0ull,
+                                     bound ? _slots[i].length - _slots[i].offset : 0ull});
+        }
+    }
     return nil;
 }
 
