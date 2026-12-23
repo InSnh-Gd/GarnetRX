@@ -796,6 +796,39 @@ cl_int clGetKernelArgInfo(cl_kernel kernel, cl_uint arg_indx, cl_kernel_arg_info
     }
 }
 
+static void spec_set_put(garnet_cl_spec_set *set, uint32_t id, const void *value, size_t size) {
+    uint32_t i = 0u;
+    while (i < set->count && set->entries[i].constantID != id) i++;
+    if (i == GARNET_CL_MAX_SPEC_ENTRIES || size > 8u) return;
+    if (i == set->count) set->count++;
+    set->entries[i].constantID = id;
+    set->entries[i].offset = i * 8u;
+    set->entries[i].size = size;
+    memset(set->data + i * 8u, 0, 8u);
+    memcpy(set->data + i * 8u, value, size);
+}
+
+static void spec_set_put_u32(garnet_cl_spec_set *set, uint32_t id, size_t value) {
+    const uint32_t v = (uint32_t)value;
+    spec_set_put(set, id, &v, sizeof(v));
+}
+
+/* The work-group size the kernel insists on in dimension d, or 0 if the dispatch may choose. A
+ * size constant the application specialised itself counts as required. */
+static size_t required_local_size(cl_kernel kernel, uint32_t d) {
+    if (!kernel->info.has_local_size) return 0u;
+    if (!kernel->info.local_is_spec[d]) return kernel->info.local_size[d];
+    for (uint32_t i = 0u; i < kernel->program->spec_override_count; ++i) {
+        const garnet_cl_spec_override *ov = &kernel->program->spec_overrides[i];
+        if (ov->set && ov->spec_id == kernel->info.local_spec_id[d] && ov->size_bytes == sizeof(uint32_t)) {
+            uint32_t v = 0u;
+            memcpy(&v, ov->value, sizeof(v));
+            return v;
+        }
+    }
+    return 0u;
+}
+
 cl_int clGetKernelWorkGroupInfo(cl_kernel kernel, cl_device_id device, cl_kernel_work_group_info param_name,
                                 size_t param_value_size, void *param_value, size_t *param_value_size_ret) {
     if (!garnet_cl_valid_kernel(kernel)) return CL_INVALID_KERNEL;
@@ -812,11 +845,9 @@ cl_int clGetKernelWorkGroupInfo(cl_kernel kernel, cl_device_id device, cl_kernel
             return garnet_cl_copy_info(&wg, sizeof(wg), param_value_size, param_value, param_value_size_ret);
         }
         case CL_KERNEL_COMPILE_WORK_GROUP_SIZE: {
-            const size_t cwg[3] = {
-                kernel->info.has_local_size ? kernel->info.local_size[0] : 0u,
-                kernel->info.has_local_size ? kernel->info.local_size[1] : 0u,
-                kernel->info.has_local_size ? kernel->info.local_size[2] : 0u,
-            };
+            size_t cwg[3] = { required_local_size(kernel, 0u), required_local_size(kernel, 1u),
+                              required_local_size(kernel, 2u) };
+            if (!cwg[0] || !cwg[1] || !cwg[2]) memset(cwg, 0, sizeof(cwg));
             return garnet_cl_copy_info(cwg, sizeof(cwg), param_value_size, param_value, param_value_size_ret);
         }
         case CL_KERNEL_LOCAL_MEM_SIZE: {
@@ -899,8 +930,9 @@ static VkDescriptorType map_spv_arg_vk_desc(garnet_spv_arg_kind kind) {
     }
 }
 
-static bool ensure_kernel_pipeline(cl_kernel kernel, garnet_vk_device *vk) {
-    if (kernel->pipeline) return true;
+static bool ensure_kernel_pipeline(cl_kernel kernel, garnet_vk_device *vk, const garnet_cl_spec_set *spec) {
+    if (kernel->pipeline && memcmp(&kernel->pipeline_spec, spec, sizeof(*spec)) == 0) return true;
+    kernel_destroy_vk_pipeline(kernel); /* dispatches are synchronous, so it is idle */
     if (!kernel->program->shader_module) return false;
 
     VkDescriptorSetLayoutBinding dsl_bindings[GARNET_SPV_MAX_ARGS];
@@ -949,27 +981,12 @@ static bool ensure_kernel_pipeline(cl_kernel kernel, garnet_vk_device *vk) {
         return false;
     }
 
-    VkSpecializationMapEntry spec_entries[GARNET_SPV_MAX_SPEC_CONSTANTS];
-    uint8_t spec_data[GARNET_SPV_MAX_SPEC_CONSTANTS * 8u];
-    uint32_t spec_count = 0u;
-    size_t spec_off = 0u;
-    for (uint32_t i = 0u; i < kernel->program->spec_override_count; ++i) {
-        const garnet_cl_spec_override *ov = &kernel->program->spec_overrides[i];
-        if (!ov->set || spec_off + ov->size_bytes > sizeof(spec_data)) continue;
-        spec_entries[spec_count].constantID = ov->spec_id;
-        spec_entries[spec_count].offset = (uint32_t)spec_off;
-        spec_entries[spec_count].size = ov->size_bytes;
-        memcpy(spec_data + spec_off, ov->value, ov->size_bytes);
-        spec_off += ov->size_bytes;
-        spec_count++;
-    }
-
     VkSpecializationInfo spec_info;
     memset(&spec_info, 0, sizeof(spec_info));
-    spec_info.mapEntryCount = spec_count;
-    spec_info.pMapEntries = spec_entries;
-    spec_info.dataSize = spec_off;
-    spec_info.pData = spec_data;
+    spec_info.mapEntryCount = spec->count;
+    spec_info.pMapEntries = spec->entries;
+    spec_info.dataSize = (size_t)spec->count * 8u;
+    spec_info.pData = spec->data;
 
     VkComputePipelineCreateInfo cpci;
     memset(&cpci, 0, sizeof(cpci));
@@ -978,13 +995,14 @@ static bool ensure_kernel_pipeline(cl_kernel kernel, garnet_vk_device *vk) {
     cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpci.stage.module = kernel->program->shader_module;
     cpci.stage.pName = kernel->info.name;
-    if (spec_count > 0u) cpci.stage.pSpecializationInfo = &spec_info;
+    if (spec->count > 0u) cpci.stage.pSpecializationInfo = &spec_info;
     cpci.layout = kernel->pipeline_layout;
 
     if (vk->fn.create_compute_pipelines(vk->device, VK_NULL_HANDLE, 1u, &cpci, NULL, &kernel->pipeline) != VK_SUCCESS) {
         kernel_destroy_vk_pipeline(kernel);
         return false;
     }
+    memcpy(&kernel->pipeline_spec, spec, sizeof(*spec));
     return true;
 }
 
@@ -1020,29 +1038,41 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
         }
     }
 
+    size_t required[3];
+    for (cl_uint d = 0u; d < 3u; ++d) {
+        required[d] = required_local_size(kernel, d);
+        /* A dimension the range does not have holds one work-item per group. */
+        if (d >= work_dim && required[d] > 1u) return CL_INVALID_WORK_GROUP_SIZE;
+    }
+
+    size_t total_wg = 1u;
     if (local_work_size) {
-        size_t total_wg = 1u;
         for (cl_uint d = 0u; d < work_dim; ++d) {
             if (local_work_size[d] == 0u) return CL_INVALID_WORK_GROUP_SIZE;
             if (local_work_size[d] > vk->max_work_item_sizes[d]) return CL_INVALID_WORK_ITEM_SIZE;
+            if (required[d] && local_work_size[d] != required[d]) return CL_INVALID_WORK_GROUP_SIZE;
             if (total_wg > SIZE_MAX / local_work_size[d]) return CL_INVALID_WORK_GROUP_SIZE;
             total_wg *= local_work_size[d];
             if ((gws[d] % local_work_size[d]) != 0u) return CL_INVALID_WORK_GROUP_SIZE;
             lws[d] = local_work_size[d];
         }
-        if (total_wg > vk->max_work_group_size) return CL_INVALID_WORK_GROUP_SIZE;
-    } else if (kernel->info.has_local_size && kernel->info.local_size[0] > 0u && kernel->info.local_size[1] > 0u &&
-               kernel->info.local_size[2] > 0u) {
-        for (cl_uint d = 0u; d < work_dim; ++d) {
-            lws[d] = kernel->info.local_size[d];
-        }
     } else {
-        size_t rem = vk->max_work_group_size;
         for (cl_uint d = 0u; d < work_dim; ++d) {
-            lws[d] = pick_auto_local_dim(gws[d], vk->max_work_item_sizes[d], rem);
-            rem = lws[d] > 0u ? (rem / lws[d]) : 1u;
+            if (!required[d]) continue;
+            if (required[d] > vk->max_work_item_sizes[d] || total_wg > vk->max_work_group_size) {
+                return CL_INVALID_WORK_GROUP_SIZE;
+            }
+            lws[d] = required[d];
+            total_wg *= required[d];
+        }
+        for (cl_uint d = 0u; d < work_dim; ++d) {
+            if (required[d]) continue;
+            const size_t room = vk->max_work_group_size / total_wg;
+            lws[d] = pick_auto_local_dim(gws[d], vk->max_work_item_sizes[d], room);
+            total_wg *= lws[d];
         }
     }
+    if (total_wg > vk->max_work_group_size) return CL_INVALID_WORK_GROUP_SIZE;
 
     uint32_t groups[3] = { 1u, 1u, 1u };
     for (cl_uint d = 0u; d < work_dim; ++d) {
@@ -1124,7 +1154,17 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
         }
     }
 
-    if (!ensure_kernel_pipeline(kernel, vk)) {
+    garnet_cl_spec_set spec_set;
+    memset(&spec_set, 0, sizeof(spec_set));
+    for (uint32_t i = 0u; i < kernel->program->spec_override_count; ++i) {
+        const garnet_cl_spec_override *ov = &kernel->program->spec_overrides[i];
+        if (ov->set) spec_set_put(&spec_set, ov->spec_id, ov->value, ov->size_bytes);
+    }
+    for (uint32_t d = 0u; d < 3u; ++d) {
+        if (kernel->info.local_is_spec[d]) spec_set_put_u32(&spec_set, kernel->info.local_spec_id[d], lws[d]);
+    }
+
+    if (!ensure_kernel_pipeline(kernel, vk, &spec_set)) {
         pthread_mutex_unlock(&kernel->lock);
         return CL_OUT_OF_RESOURCES;
     }

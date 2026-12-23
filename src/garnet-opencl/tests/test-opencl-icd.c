@@ -1,6 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include "garnet_cl_spv_pure.h"
 #include "garnet_cl_types.h"
+#include "mock_vulkan_log.h"
+
+#include <dlfcn.h>
 
 #include <assert.h>
 #include <math.h>
@@ -638,6 +641,188 @@ static void test_program_create_on_small_stack(cl_device_id dev, const uint8_t *
     printf("[PASS] test_program_create_on_small_stack\n");
 }
 
+/* NDRange shaping: what actually reaches vkCmdDispatch is read back from the mock ICD. */
+static const char *g_fixture_dir;
+static garnet_mock_get_dispatches_fn g_get_dispatches;
+static garnet_mock_reset_dispatches_fn g_reset_dispatches;
+
+static void load_mock_log(void) {
+    void *mock = dlopen(getenv("GARNET_OPENCL_VK_ICD"), RTLD_NOW);
+    assert(mock != NULL);
+    g_get_dispatches = (garnet_mock_get_dispatches_fn)dlsym(mock, "garnet_mock_get_dispatches");
+    g_reset_dispatches = (garnet_mock_reset_dispatches_fn)dlsym(mock, "garnet_mock_reset_dispatches");
+    assert(g_get_dispatches != NULL && g_reset_dispatches != NULL);
+}
+
+typedef struct nd_fixture {
+    cl_context ctx;
+    cl_command_queue q;
+    cl_program prog;
+    cl_kernel kern;
+} nd_fixture;
+
+static nd_fixture nd_open(cl_device_id dev, const char *name) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.spv", g_fixture_dir, name);
+    size_t len = 0u;
+    uint8_t *spv = read_file_all(path, &len);
+    nd_fixture f;
+    cl_int err = 0;
+    f.ctx = clCreateContext(NULL, 1u, &dev, NULL, NULL, &err);
+    assert(f.ctx != NULL);
+    f.q = clCreateCommandQueue(f.ctx, dev, 0u, &err);
+    assert(f.q != NULL);
+    f.prog = clCreateProgramWithIL(f.ctx, spv, len, &err);
+    assert(f.prog != NULL && err == CL_SUCCESS);
+    free(spv);
+    assert(clBuildProgram(f.prog, 1u, &dev, "", NULL, NULL) == CL_SUCCESS);
+    f.kern = clCreateKernel(f.prog, name, &err);
+    assert(f.kern != NULL && err == CL_SUCCESS);
+    g_reset_dispatches();
+    return f;
+}
+
+static void nd_close(nd_fixture *f) {
+    assert(clReleaseKernel(f->kern) == CL_SUCCESS);
+    assert(clReleaseProgram(f->prog) == CL_SUCCESS);
+    assert(clReleaseCommandQueue(f->q) == CL_SUCCESS);
+    assert(clReleaseContext(f->ctx) == CL_SUCCESS);
+}
+
+static cl_int nd_run(nd_fixture *f, cl_uint dim, const size_t *off, const size_t *gws, const size_t *lws) {
+    g_reset_dispatches();
+    return clEnqueueNDRangeKernel(f->q, f->kern, dim, off, gws, lws, 0u, NULL, NULL);
+}
+
+/* The only dispatch of the last enqueue. */
+static const garnet_mock_dispatch *nd_one(void) {
+    uint32_t n = 0u;
+    const garnet_mock_dispatch *d = g_get_dispatches(&n);
+    assert(n == 1u);
+    return d;
+}
+
+static uint32_t nd_dispatch_count(void) {
+    uint32_t n = 0u;
+    (void)g_get_dispatches(&n);
+    return n;
+}
+
+static uint32_t spec_of(const garnet_mock_dispatch *d, uint32_t id) {
+    uint32_t hits = 0u, value = 0u;
+    for (uint32_t i = 0u; i < d->spec_count; ++i) {
+        if (d->spec_id[i] == id) {
+            value = d->spec_value[i];
+            hits++;
+        }
+    }
+    assert(hits == 1u);
+    return value;
+}
+
+static void expect_groups(const garnet_mock_dispatch *d, uint32_t x, uint32_t y, uint32_t z) {
+    assert(d->groups[0] == x && d->groups[1] == y && d->groups[2] == z);
+}
+
+static void expect_wg(const garnet_mock_dispatch *d, uint32_t x, uint32_t y, uint32_t z) {
+    assert(spec_of(d, 0u) == x && spec_of(d, 1u) == y && spec_of(d, 2u) == z);
+}
+
+static void test_work_group_size(cl_device_id dev, const uint8_t *vec_spv, size_t vec_len) {
+    nd_fixture f = nd_open(dev, "wg_spec");
+    cl_mem buf = clCreateBuffer(f.ctx, CL_MEM_READ_WRITE, 4096u, NULL, NULL);
+    assert(clSetKernelArg(f.kern, 0u, sizeof(buf), &buf) == CL_SUCCESS);
+
+    size_t cwg[3] = { 9u, 9u, 9u };
+    assert(clGetKernelWorkGroupInfo(f.kern, dev, CL_KERNEL_COMPILE_WORK_GROUP_SIZE, sizeof(cwg), cwg, NULL) ==
+           CL_SUCCESS);
+    assert(cwg[0] == 0u && cwg[1] == 0u && cwg[2] == 0u);
+
+    const size_t g2[2] = { 64u, 32u };
+    const size_t l2[2] = { 8u, 4u };
+    assert(nd_run(&f, 2u, NULL, g2, l2) == CL_SUCCESS);
+    expect_groups(nd_one(), 8u, 8u, 1u);
+    expect_wg(nd_one(), 8u, 4u, 1u);
+
+    const size_t l2b[2] = { 16u, 2u }; /* a new size needs a new pipeline */
+    assert(nd_run(&f, 2u, NULL, g2, l2b) == CL_SUCCESS);
+    expect_groups(nd_one(), 4u, 16u, 1u);
+    expect_wg(nd_one(), 16u, 2u, 1u);
+
+    const size_t g3[3] = { 6u, 10u, 14u };
+    const size_t l3[3] = { 2u, 5u, 7u };
+    assert(nd_run(&f, 3u, NULL, g3, l3) == CL_SUCCESS);
+    expect_groups(nd_one(), 3u, 2u, 2u);
+    expect_wg(nd_one(), 2u, 5u, 7u);
+
+    const size_t g1 = 1000u; /* NULL local size: whatever is picked must reach the shader */
+    assert(nd_run(&f, 1u, NULL, &g1, NULL) == CL_SUCCESS);
+    const garnet_mock_dispatch *d = nd_one();
+    assert(spec_of(d, 0u) * d->groups[0] == 1000u && spec_of(d, 1u) == 1u && spec_of(d, 2u) == 1u);
+
+    const size_t l7 = 7u;
+    assert(nd_run(&f, 1u, NULL, &g1, &l7) == CL_INVALID_WORK_GROUP_SIZE);
+    assert(nd_dispatch_count() == 0u);
+
+    assert(clReleaseMemObject(buf) == CL_SUCCESS);
+    nd_close(&f);
+
+    /* A size the application specialised itself is a required size. */
+    f = nd_open(dev, "wg_spec");
+    buf = clCreateBuffer(f.ctx, CL_MEM_READ_WRITE, 4096u, NULL, NULL);
+    assert(clSetKernelArg(f.kern, 0u, sizeof(buf), &buf) == CL_SUCCESS);
+    const uint32_t sixteen = 16u;
+    assert(clSetProgramSpecializationConstant(f.prog, 0u, sizeof(sixteen), &sixteen) == CL_SUCCESS);
+    const size_t g64 = 64u, l8 = 8u;
+    assert(nd_run(&f, 1u, NULL, &g64, &l8) == CL_INVALID_WORK_GROUP_SIZE);
+    assert(nd_run(&f, 1u, NULL, &g64, NULL) == CL_SUCCESS);
+    expect_groups(nd_one(), 4u, 1u, 1u);
+    expect_wg(nd_one(), 16u, 1u, 1u);
+    assert(clReleaseMemObject(buf) == CL_SUCCESS);
+    nd_close(&f);
+
+    /* Sizes fixed in the module. */
+    f = nd_open(dev, "wg_fixed");
+    assert(clGetKernelWorkGroupInfo(f.kern, dev, CL_KERNEL_COMPILE_WORK_GROUP_SIZE, sizeof(cwg), cwg, NULL) ==
+           CL_SUCCESS);
+    assert(cwg[0] == 8u && cwg[1] == 4u && cwg[2] == 1u);
+    const size_t fg[2] = { 16u, 8u };
+    const size_t ok[2] = { 8u, 4u };
+    const size_t wrong[2] = { 4u, 4u };
+    assert(nd_run(&f, 2u, NULL, fg, ok) == CL_SUCCESS);
+    expect_groups(nd_one(), 2u, 2u, 1u);
+    assert(nd_run(&f, 2u, NULL, fg, NULL) == CL_SUCCESS);
+    expect_groups(nd_one(), 2u, 2u, 1u);
+    assert(nd_run(&f, 2u, NULL, fg, wrong) == CL_INVALID_WORK_GROUP_SIZE);
+    /* a 1D range cannot satisfy a required height of 4 */
+    assert(nd_run(&f, 1u, NULL, fg, ok) == CL_INVALID_WORK_GROUP_SIZE);
+    assert(nd_run(&f, 1u, NULL, fg, NULL) == CL_INVALID_WORK_GROUP_SIZE);
+    assert(nd_dispatch_count() == 0u);
+    nd_close(&f);
+
+    /* LocalSize 64,1,1 with a different local_work_size */
+    cl_int err = 0;
+    cl_context ctx = clCreateContext(NULL, 1u, &dev, NULL, NULL, &err);
+    cl_command_queue q = clCreateCommandQueue(ctx, dev, 0u, &err);
+    cl_program prog = clCreateProgramWithIL(ctx, vec_spv, vec_len, &err);
+    assert(clBuildProgram(prog, 1u, &dev, "", NULL, NULL) == CL_SUCCESS);
+    cl_kernel k = clCreateKernel(prog, "vec_add_scale", &err);
+    buf = clCreateBuffer(ctx, CL_MEM_READ_WRITE, 1024u, NULL, NULL);
+    const uint32_t zero = 0u;
+    for (cl_uint a = 0u; a < 3u; ++a) assert(clSetKernelArg(k, a, sizeof(buf), &buf) == CL_SUCCESS);
+    assert(clSetKernelArg(k, 3u, sizeof(zero), &zero) == CL_SUCCESS);
+    assert(clSetKernelArg(k, 4u, sizeof(zero), &zero) == CL_SUCCESS);
+    assert(clSetKernelArg(k, 5u, 256u, NULL) == CL_SUCCESS);
+    const size_t g256 = 256u, l32 = 32u;
+    assert(clEnqueueNDRangeKernel(q, k, 1u, NULL, &g256, &l32, 0u, NULL, NULL) == CL_INVALID_WORK_GROUP_SIZE);
+    assert(clReleaseMemObject(buf) == CL_SUCCESS);
+    assert(clReleaseKernel(k) == CL_SUCCESS);
+    assert(clReleaseProgram(prog) == CL_SUCCESS);
+    assert(clReleaseCommandQueue(q) == CL_SUCCESS);
+    assert(clReleaseContext(ctx) == CL_SUCCESS);
+    printf("[PASS] test_work_group_size\n");
+}
+
 /* 6. Optional clCreateProgramWithSource & external clspv compiler hook */
 static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, const char *mock_clspv_path) {
     cl_int err = 0;
@@ -711,8 +896,8 @@ static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, con
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: %s <vec_add_scale.spv> <mock_clspv.sh>\n", argv[0]);
+    if (argc < 4) {
+        fprintf(stderr, "Usage: %s <vec_add_scale.spv> <mock_clspv.sh> <fixture-dir>\n", argv[0]);
         return 2;
     }
 
@@ -728,6 +913,9 @@ int main(int argc, char **argv) {
     test_end_to_end_dispatch(plat, dev, spv_bytes, spv_len);
     test_source_compiler_hook(plat, dev, argv[2]);
     test_program_create_on_small_stack(dev, spv_bytes, spv_len, argv[2]);
+    g_fixture_dir = argv[3];
+    load_mock_log();
+    test_work_group_size(dev, spv_bytes, spv_len);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");

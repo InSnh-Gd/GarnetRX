@@ -33,6 +33,8 @@
 #define GARNET_SPV_OP_TYPE_STRUCT 30u
 #define GARNET_SPV_OP_TYPE_POINTER 32u
 #define GARNET_SPV_OP_CONSTANT 43u
+#define GARNET_SPV_OP_CONSTANT_COMPOSITE 44u
+#define GARNET_SPV_OP_SPEC_CONSTANT_COMPOSITE 51u
 #define GARNET_SPV_OP_SPEC_CONSTANT_TRUE 48u
 #define GARNET_SPV_OP_SPEC_CONSTANT_FALSE 49u
 #define GARNET_SPV_OP_SPEC_CONSTANT 50u
@@ -59,6 +61,8 @@
 #define GARNET_SPV_DEC_SPEC_ID 1u
 #define GARNET_SPV_DEC_BLOCK 2u
 #define GARNET_SPV_DEC_BUFFER_BLOCK 3u
+#define GARNET_SPV_DEC_BUILTIN 11u
+#define GARNET_SPV_BUILTIN_WORKGROUP_SIZE 25u
 #define GARNET_SPV_DEC_BINDING 33u
 #define GARNET_SPV_DEC_DESCRIPTOR_SET 34u
 #define GARNET_SPV_DEC_OFFSET 35u
@@ -112,8 +116,12 @@ typedef struct garnet_spv_kernel {
     uint32_t entry_id;
     uint32_t exec_model;
     char name[GARNET_SPV_MAX_NAME];
+    /* From the WorkgroupSize built-in if the module has one (it overrides LocalSize). Where
+     * local_is_spec is set, local_size is only the default and the dispatch supplies the size. */
     uint32_t local_size[3];
     bool has_local_size;
+    bool local_is_spec[3];
+    uint32_t local_spec_id[3];
     uint32_t arg_count;
     garnet_spv_arg args[GARNET_SPV_MAX_ARGS];
     uint32_t push_constant_size;
@@ -287,6 +295,8 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
     }
 
     garnet_spv_status status = GARNET_SPV_OK;
+    uint32_t wg_size_id = 0u;
+    uint32_t wg_component_ids[3] = { 0u, 0u, 0u };
 
     /* Pass 2: collect entry points, execution modes, decorations, names, types, variables, spec constants */
     pos = 5u;
@@ -410,6 +420,14 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
                     }
                     vars[target].has_spec_id = true;
                     vars[target].spec_id = garnet_spv_read_u32(bytes, pos + 3u);
+                } else if (dec == GARNET_SPV_DEC_BUILTIN) {
+                    if (wc < 4u) {
+                        status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                        break;
+                    }
+                    if (garnet_spv_read_u32(bytes, pos + 3u) == GARNET_SPV_BUILTIN_WORKGROUP_SIZE) {
+                        wg_size_id = target;
+                    }
                 } else if (dec == GARNET_SPV_DEC_BUFFER_BLOCK) {
                     types[target].is_buffer_block = true;
                 }
@@ -584,6 +602,15 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
                 }
                 break;
             }
+            case GARNET_SPV_OP_CONSTANT_COMPOSITE:
+            case GARNET_SPV_OP_SPEC_CONSTANT_COMPOSITE: {
+                if (wc == 6u && wg_size_id != 0u && garnet_spv_read_u32(bytes, pos + 2u) == wg_size_id) {
+                    for (uint32_t d = 0u; d < 3u; ++d) {
+                        wg_component_ids[d] = garnet_spv_read_u32(bytes, pos + 3u + d);
+                    }
+                }
+                break;
+            }
             case GARNET_SPV_OP_VARIABLE: {
                 if (wc < 4u) {
                     status = GARNET_SPV_ERR_BAD_WORD_COUNT;
@@ -609,6 +636,22 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
 
     if (status == GARNET_SPV_OK && out->kernel_count == 0u) {
         status = GARNET_SPV_ERR_NO_ENTRY_POINT;
+    }
+
+    if (status == GARNET_SPV_OK && wg_size_id != 0u) {
+        for (uint32_t d = 0u; d < 3u && status == GARNET_SPV_OK; ++d) {
+            const uint32_t id = wg_component_ids[d];
+            if (id == 0u || id >= bound || !has_const_u32[id]) {
+                status = GARNET_SPV_ERR_INVALID_ID;
+                break;
+            }
+            for (uint32_t k = 0u; k < out->kernel_count; ++k) {
+                out->kernels[k].local_size[d] = const_u32[id];
+                out->kernels[k].local_is_spec[d] = vars[id].has_spec_id;
+                out->kernels[k].local_spec_id[d] = vars[id].spec_id;
+                out->kernels[k].has_local_size = true;
+            }
+        }
     }
 
     /* Pass 3: synthesize reflected argument table for every compute entry point */

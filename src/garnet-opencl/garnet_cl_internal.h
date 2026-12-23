@@ -140,6 +140,16 @@ typedef struct garnet_cl_spec_override {
     uint8_t value[8];
 } garnet_cl_spec_override;
 
+/* One entry per specialised constant: the application overrides, plus what the dispatch
+ * supplies (work-group size). Entry i keeps its value at data + 8 * i. */
+#define GARNET_CL_MAX_SPEC_ENTRIES (2u * GARNET_SPV_MAX_SPEC_CONSTANTS + 8u)
+
+typedef struct garnet_cl_spec_set {
+    uint32_t count;
+    VkSpecializationMapEntry entries[GARNET_CL_MAX_SPEC_ENTRIES];
+    uint8_t data[GARNET_CL_MAX_SPEC_ENTRIES * 8u];
+} garnet_cl_spec_set;
+
 struct _cl_program {
     const cl_icd_dispatch *dispatch;
     uint32_t magic;
@@ -188,6 +198,7 @@ struct _cl_kernel {
     VkDescriptorSetLayout desc_layout;
     VkPipelineLayout pipeline_layout;
     VkPipeline pipeline;
+    garnet_cl_spec_set pipeline_spec; /* what `pipeline` was specialised with */
 };
 
 typedef struct garnet_cl_event_cb {

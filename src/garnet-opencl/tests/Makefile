@@ -39,6 +39,7 @@ endif
 LIB_OPENCL := $(BUILD)/libgarnetopencl.$(SHLIB_EXT)
 MOCK_VK := $(BUILD)/libmock_radv_vk.$(SHLIB_EXT)
 SPV_BIN := $(BUILD)/vec_add_scale.spv
+SPV_FIXTURES := $(BUILD)/wg_spec.spv $(BUILD)/wg_fixed.spv
 MOCK_CLSPV := $(BUILD)/mock_clspv.sh
 TEST_BIN := $(BUILD)/test-opencl-icd
 PROBE_TEST_BIN := $(BUILD)/test-opencl-probe
@@ -53,29 +54,29 @@ $(BUILD):
 $(LIB_OPENCL): $(LIB_SRCS) $(LIB_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fvisibility=hidden $(LIB_SRCS) $(SHLIB_FLAGS) -o "$@"
 
-$(MOCK_VK): mock_vulkan_icd.c Makefile | $(BUILD)
+$(MOCK_VK): mock_vulkan_icd.c mock_vulkan_log.h Makefile | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fvisibility=hidden mock_vulkan_icd.c $(SHLIB_FLAGS) -o "$@"
 
-$(SPV_BIN): vec_add_scale.spvasm Makefile | $(BUILD)
-	$(SPIRV_AS) --target-env vulkan1.2 vec_add_scale.spvasm -o "$@"
+$(BUILD)/%.spv: %.spvasm Makefile | $(BUILD)
+	$(SPIRV_AS) --target-env vulkan1.2 $< -o "$@"
 
 $(MOCK_CLSPV): $(SPV_BIN) Makefile | $(BUILD)
 	printf '#!/usr/bin/env bash\nset -euo pipefail\nout=""\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "-o" ]; then out="$$2"; shift 2; else shift; fi\ndone\ncp "%s" "$$out"\n' "$(SPV_BIN)" > "$@"
 	chmod 755 "$@"
 
-$(TEST_BIN): test-opencl-icd.c $(LIB_OPENCL) ../garnet_cl_types.h ../garnet_cl_spv_pure.h Makefile | $(BUILD)
+$(TEST_BIN): test-opencl-icd.c $(LIB_OPENCL) ../garnet_cl_types.h ../garnet_cl_spv_pure.h mock_vulkan_log.h Makefile | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) test-opencl-icd.c $(TEST_LINK) -o "$@"
 
 $(PROBE_TEST_BIN): test-opencl-probe.c ../garnet_cl_probe_pure.h Makefile | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) test-opencl-probe.c -o "$@"
 
-test: $(TEST_BIN) $(PROBE_TEST_BIN) $(MOCK_VK) $(SPV_BIN) $(MOCK_CLSPV)
+test: $(TEST_BIN) $(PROBE_TEST_BIN) $(MOCK_VK) $(SPV_BIN) $(SPV_FIXTURES) $(MOCK_CLSPV)
 	"$(PROBE_TEST_BIN)"
 	GARNET_OPENCL_VK_ICD="$(MOCK_VK)" \
 	GARNET_MOCK_VK_NAME="Garnet Simulated Compute GPU" \
 	GARNET_MOCK_VK_CUS="48" \
 	GARNET_MOCK_VK_TIMESTAMP_PERIOD_NS="0.4" \
-	"$(TEST_BIN)" "$(SPV_BIN)" "$(MOCK_CLSPV)"
+	"$(TEST_BIN)" "$(SPV_BIN)" "$(MOCK_CLSPV)" "$(BUILD)"
 
 clean:
 	rm -rf "$(BUILD)"

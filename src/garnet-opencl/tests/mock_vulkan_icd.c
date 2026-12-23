@@ -4,6 +4,8 @@
 #endif
 #include <vulkan/vulkan.h>
 
+#include "mock_vulkan_log.h"
+
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -66,6 +68,8 @@ typedef struct mock_pipeline_layout {
 typedef struct mock_pipeline {
     char entry_name[128];
     uint32_t spec_count;
+    uint32_t spec_id[GARNET_MOCK_MAX_SPEC];
+    uint32_t spec_value[GARNET_MOCK_MAX_SPEC];
 } mock_pipeline;
 
 typedef struct mock_desc_binding {
@@ -140,6 +144,35 @@ typedef struct mock_instance {
 } mock_instance;
 
 static mock_instance *g_inst_singleton = NULL;
+static garnet_mock_dispatch g_dispatches[GARNET_MOCK_MAX_DISPATCHES];
+static uint32_t g_dispatch_count = 0u;
+
+MOCK_EXPORT const garnet_mock_dispatch *garnet_mock_get_dispatches(uint32_t *count) {
+    *count = g_dispatch_count;
+    return g_dispatches;
+}
+
+MOCK_EXPORT void garnet_mock_reset_dispatches(void) {
+    g_dispatch_count = 0u;
+    memset(g_dispatches, 0, sizeof(g_dispatches));
+}
+
+static void log_dispatch(const mock_cmd_entry *e) {
+    if (g_dispatch_count >= GARNET_MOCK_MAX_DISPATCHES || !e->pipeline) return;
+    garnet_mock_dispatch *d = &g_dispatches[g_dispatch_count++];
+    snprintf(d->entry, sizeof(d->entry), "%.31s", e->pipeline->entry_name);
+    d->groups[0] = e->gx;
+    d->groups[1] = e->gy;
+    d->groups[2] = e->gz;
+    d->spec_count = e->pipeline->spec_count;
+    memcpy(d->spec_id, e->pipeline->spec_id, sizeof(d->spec_id));
+    memcpy(d->spec_value, e->pipeline->spec_value, sizeof(d->spec_value));
+    d->push_size = e->push_size;
+    memcpy(d->push, e->push_data, e->push_size);
+    if (e->desc_set && e->desc_set->bindings[0].bound && e->desc_set->bindings[0].buf) {
+        d->binding0_range = e->desc_set->bindings[0].range;
+    }
+}
 
 static uint32_t format_elem_size(VkFormat fmt) {
     switch (fmt) {
@@ -829,8 +862,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateComputePipelines(VkDevice dev
         mock_pipeline *p = (mock_pipeline *)calloc(1u, sizeof(*p));
         if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
         snprintf(p->entry_name, sizeof(p->entry_name), "%s", pInfos[i].stage.pName ? pInfos[i].stage.pName : "");
-        if (pInfos[i].stage.pSpecializationInfo) {
-            p->spec_count = pInfos[i].stage.pSpecializationInfo->mapEntryCount;
+        const VkSpecializationInfo *si = pInfos[i].stage.pSpecializationInfo;
+        if (si) {
+            p->spec_count = si->mapEntryCount;
+            for (uint32_t k = 0u; k < si->mapEntryCount && k < GARNET_MOCK_MAX_SPEC; ++k) {
+                const VkSpecializationMapEntry *me = &si->pMapEntries[k];
+                p->spec_id[k] = me->constantID;
+                memcpy(&p->spec_value[k], (const uint8_t *)si->pData + me->offset,
+                       me->size < sizeof(uint32_t) ? me->size : sizeof(uint32_t));
+            }
         }
         atomic_fetch_add(&dev->live_objects, 1);
         pPipelines[i] = (VkPipeline)p;
@@ -1128,6 +1168,7 @@ static void exec_cmd_entry(mock_device *dev, const mock_cmd_entry *e) {
             atomic_fetch_add(&dev->clock_ticks, 600ull);
             break;
         case MOCK_OP_DISPATCH:
+            log_dispatch(e);
             if (e->pipeline && strcmp(e->pipeline->entry_name, "vec_add_scale") == 0 && e->desc_set &&
                 e->desc_set->bindings[0].bound && e->desc_set->bindings[1].bound && e->desc_set->bindings[2].bound &&
                 e->push_size >= 8u) {
