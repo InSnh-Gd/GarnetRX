@@ -39,7 +39,8 @@ endif
 LIB_OPENCL := $(BUILD)/libgarnetopencl.$(SHLIB_EXT)
 MOCK_VK := $(BUILD)/libmock_radv_vk.$(SHLIB_EXT)
 SPV_BIN := $(BUILD)/vec_add_scale.spv
-SPV_FIXTURES := $(BUILD)/wg_spec.spv $(BUILD)/wg_fixed.spv $(BUILD)/local_args.spv
+SPV_FIXTURES := $(BUILD)/wg_spec.spv $(BUILD)/wg_fixed.spv $(BUILD)/local_args.spv \
+	$(BUILD)/ndrange.spv $(BUILD)/offset_spec.spv
 MOCK_CLSPV := $(BUILD)/mock_clspv.sh
 TEST_BIN := $(BUILD)/test-opencl-icd
 PROBE_TEST_BIN := $(BUILD)/test-opencl-probe
@@ -61,7 +62,7 @@ $(BUILD)/%.spv: %.spvasm Makefile | $(BUILD)
 	$(SPIRV_AS) --target-env vulkan1.2 $< -o "$@"
 
 $(MOCK_CLSPV): $(SPV_BIN) Makefile | $(BUILD)
-	printf '#!/usr/bin/env bash\nset -euo pipefail\nout=""\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "-o" ]; then out="$$2"; shift 2; else shift; fi\ndone\ncp "%s" "$$out"\n' "$(SPV_BIN)" > "$@"
+	printf '#!/usr/bin/env bash\nset -euo pipefail\nout=""\noffsets=0\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "-o" ]; then out="$$2"; shift 2; else if [ "$$1" = "-global-offset" ]; then offsets=1; fi; shift; fi\ndone\n[ "$$offsets" = 1 ] || { echo "mock clspv: global offsets not enabled"; exit 1; }\ncp "%s" "$$out"\n' "$(SPV_BIN)" > "$@"
 	chmod 755 "$@"
 
 $(TEST_BIN): test-opencl-icd.c $(LIB_OPENCL) ../garnet_cl_types.h ../garnet_cl_spv_pure.h mock_vulkan_log.h Makefile | $(BUILD)

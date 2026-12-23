@@ -215,12 +215,15 @@ cl_int garnet_cl_compile_opencl_c(const char *source, size_t source_len, const c
     }
 
     /* Build argv directly without any shell invocation */
-    char *argv[GARNET_CL_MAX_OPT_TOKENS + 6u];
+    char *argv[GARNET_CL_MAX_OPT_TOKENS + 7u];
     size_t argc = 0u;
     argv[argc++] = compiler_path;
     argv[argc++] = src_path;
     argv[argc++] = "-o";
     argv[argc++] = spv_path;
+    /* Without this clspv compiles get_global_offset() to 0 and ignores the enqueued offset. */
+    static char global_offset_flag[] = "-global-offset";
+    argv[argc++] = global_offset_flag;
     for (size_t i = 0u; i < opt_count; ++i) {
         argv[argc++] = opt_tokens[i];
     }

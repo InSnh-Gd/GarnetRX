@@ -32,6 +32,8 @@
 #define GARNET_SPV_OP_TYPE_RUNTIME_ARRAY 29u
 #define GARNET_SPV_OP_TYPE_STRUCT 30u
 #define GARNET_SPV_OP_TYPE_POINTER 32u
+#define GARNET_SPV_OP_EXT_INST_IMPORT 11u
+#define GARNET_SPV_OP_EXT_INST 12u
 #define GARNET_SPV_OP_CONSTANT 43u
 #define GARNET_SPV_OP_CONSTANT_COMPOSITE 44u
 #define GARNET_SPV_OP_SPEC_CONSTANT_COMPOSITE 51u
@@ -62,7 +64,15 @@
 #define GARNET_SPV_DEC_BLOCK 2u
 #define GARNET_SPV_DEC_BUFFER_BLOCK 3u
 #define GARNET_SPV_DEC_BUILTIN 11u
+#define GARNET_SPV_BUILTIN_NUM_WORKGROUPS 24u
 #define GARNET_SPV_BUILTIN_WORKGROUP_SIZE 25u
+#define GARNET_SPV_BUILTIN_WORKGROUP_ID 26u
+#define GARNET_SPV_BUILTIN_GLOBAL_INVOCATION_ID 28u
+
+/* NonSemantic.ClspvReflection instructions that ask the runtime for NDRange values */
+#define GARNET_SPV_REFL_SPEC_GLOBAL_OFFSET 13u
+#define GARNET_SPV_REFL_SPEC_WORK_DIM 14u
+#define GARNET_SPV_REFL_PUSH_FIRST 15u /* 15..20, in garnet_spv_ndrange_push order */
 #define GARNET_SPV_DEC_BINDING 33u
 #define GARNET_SPV_DEC_DESCRIPTOR_SET 34u
 #define GARNET_SPV_DEC_OFFSET 35u
@@ -113,6 +123,31 @@ typedef struct garnet_spv_spec_const {
     uint32_t default_value;
 } garnet_spv_spec_const;
 
+typedef enum garnet_spv_ndrange_push {
+    GARNET_SPV_PUSH_GLOBAL_OFFSET = 0,
+    GARNET_SPV_PUSH_ENQUEUED_LOCAL_SIZE = 1,
+    GARNET_SPV_PUSH_GLOBAL_SIZE = 2,
+    GARNET_SPV_PUSH_REGION_OFFSET = 3,
+    GARNET_SPV_PUSH_NUM_WORKGROUPS = 4,
+    GARNET_SPV_PUSH_REGION_GROUP_OFFSET = 5,
+    GARNET_SPV_PUSH_COUNT = 6
+} garnet_spv_ndrange_push;
+
+/* Where the module expects the NDRange values it cannot read from Vulkan built-ins. */
+typedef struct garnet_spv_ndrange {
+    bool uses_global_id;
+    bool uses_workgroup_id;
+    bool uses_num_workgroups;
+    bool has_spec_global_offset;
+    uint32_t spec_global_offset[3];
+    bool has_spec_work_dim;
+    uint32_t spec_work_dim;
+    struct {
+        uint32_t offset;
+        uint32_t size; /* three 32-bit or 64-bit values; 0 when not requested */
+    } push[GARNET_SPV_PUSH_COUNT];
+} garnet_spv_ndrange;
+
 typedef struct garnet_spv_kernel {
     uint32_t entry_id;
     uint32_t exec_model;
@@ -129,6 +164,7 @@ typedef struct garnet_spv_kernel {
     uint32_t descriptor_count;
     uint32_t max_descriptor_set;
     uint32_t static_local_bytes; /* __local arrays declared inside kernels of this module */
+    garnet_spv_ndrange ndrange;
 } garnet_spv_kernel;
 
 typedef struct garnet_spv_module {
@@ -299,6 +335,9 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
     garnet_spv_status status = GARNET_SPV_OK;
     uint32_t wg_size_id = 0u;
     uint32_t wg_component_ids[3] = { 0u, 0u, 0u };
+    uint32_t reflection_id = 0u;
+    garnet_spv_ndrange ndrange;
+    memset(&ndrange, 0, sizeof(ndrange));
 
     /* Pass 2: collect entry points, execution modes, decorations, names, types, variables, spec constants */
     pos = 5u;
@@ -427,9 +466,11 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
                         status = GARNET_SPV_ERR_BAD_WORD_COUNT;
                         break;
                     }
-                    if (garnet_spv_read_u32(bytes, pos + 3u) == GARNET_SPV_BUILTIN_WORKGROUP_SIZE) {
-                        wg_size_id = target;
-                    }
+                    const uint32_t builtin = garnet_spv_read_u32(bytes, pos + 3u);
+                    if (builtin == GARNET_SPV_BUILTIN_WORKGROUP_SIZE) wg_size_id = target;
+                    if (builtin == GARNET_SPV_BUILTIN_GLOBAL_INVOCATION_ID) ndrange.uses_global_id = true;
+                    if (builtin == GARNET_SPV_BUILTIN_WORKGROUP_ID) ndrange.uses_workgroup_id = true;
+                    if (builtin == GARNET_SPV_BUILTIN_NUM_WORKGROUPS) ndrange.uses_num_workgroups = true;
                 } else if (dec == GARNET_SPV_DEC_BUFFER_BLOCK) {
                     types[target].is_buffer_block = true;
                 }
@@ -604,6 +645,57 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
                 }
                 break;
             }
+            case GARNET_SPV_OP_EXT_INST_IMPORT: {
+                static const char prefix[] = "NonSemantic.ClspvReflection.";
+                char set_name[GARNET_SPV_MAX_NAME];
+                if (wc >= 3u &&
+                    garnet_spv_read_string(bytes, pos + 2u, pos + wc, set_name, sizeof(set_name), NULL) &&
+                    strncmp(set_name, prefix, sizeof(prefix) - 1u) == 0) {
+                    reflection_id = garnet_spv_read_u32(bytes, pos + 1u);
+                }
+                break;
+            }
+            case GARNET_SPV_OP_EXT_INST: {
+                if (wc < 5u || reflection_id == 0u || garnet_spv_read_u32(bytes, pos + 3u) != reflection_id) break;
+                const uint32_t what = garnet_spv_read_u32(bytes, pos + 4u);
+                uint32_t want = 0u;
+                if (what == GARNET_SPV_REFL_SPEC_GLOBAL_OFFSET) want = 3u;
+                if (what == GARNET_SPV_REFL_SPEC_WORK_DIM) want = 1u;
+                if (what >= GARNET_SPV_REFL_PUSH_FIRST && what < GARNET_SPV_REFL_PUSH_FIRST + GARNET_SPV_PUSH_COUNT) {
+                    want = 2u;
+                }
+                if (want == 0u) break;
+                if (wc < 5u + want) {
+                    status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                    break;
+                }
+                uint32_t value[3] = { 0u, 0u, 0u };
+                for (uint32_t i = 0u; i < want; ++i) {
+                    const uint32_t id = garnet_spv_read_u32(bytes, pos + 5u + i);
+                    if (id >= bound || !has_const_u32[id]) {
+                        status = GARNET_SPV_ERR_INVALID_ID;
+                        break;
+                    }
+                    value[i] = const_u32[id];
+                }
+                if (status != GARNET_SPV_OK) break;
+                if (what == GARNET_SPV_REFL_SPEC_GLOBAL_OFFSET) {
+                    ndrange.has_spec_global_offset = true;
+                    memcpy(ndrange.spec_global_offset, value, sizeof(value));
+                } else if (what == GARNET_SPV_REFL_SPEC_WORK_DIM) {
+                    ndrange.has_spec_work_dim = true;
+                    ndrange.spec_work_dim = value[0];
+                } else {
+                    /* 256 is the largest push block the runtime fills (GARNET_CL_MAX_PUSH_BYTES). */
+                    if ((value[1] != 12u && value[1] != 24u) || value[0] > 256u - value[1]) {
+                        status = GARNET_SPV_ERR_OVERFLOW;
+                        break;
+                    }
+                    ndrange.push[what - GARNET_SPV_REFL_PUSH_FIRST].offset = value[0];
+                    ndrange.push[what - GARNET_SPV_REFL_PUSH_FIRST].size = value[1];
+                }
+                break;
+            }
             case GARNET_SPV_OP_CONSTANT_COMPOSITE:
             case GARNET_SPV_OP_SPEC_CONSTANT_COMPOSITE: {
                 if (wc == 6u && wg_size_id != 0u && garnet_spv_read_u32(bytes, pos + 2u) == wg_size_id) {
@@ -727,6 +819,18 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
                         status = GARNET_SPV_ERR_OVERFLOW;
                         break;
                     }
+                    bool runtime_filled = false;
+                    for (uint32_t p = 0u; p < GARNET_SPV_PUSH_COUNT; ++p) {
+                        if (ndrange.push[p].size != 0u && off >= ndrange.push[p].offset &&
+                            off - ndrange.push[p].offset < ndrange.push[p].size) {
+                            runtime_filled = true;
+                        }
+                    }
+                    if (runtime_filled) {
+                        running_off = off + msz;
+                        if (running_off > max_push_end) max_push_end = running_off;
+                        continue;
+                    }
                     if (collected_count >= GARNET_SPV_MAX_ARGS) {
                         status = GARNET_SPV_ERR_TOO_MANY_ARGS;
                         break;
@@ -783,6 +887,13 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
             }
         }
 
+        for (uint32_t p = 0u; p < GARNET_SPV_PUSH_COUNT; ++p) {
+            /* a requested value outside every push block would be written nowhere */
+            if (ndrange.push[p].size != 0u && ndrange.push[p].offset + ndrange.push[p].size > max_push_end) {
+                status = GARNET_SPV_ERR_OVERFLOW;
+            }
+        }
+
         if (status == GARNET_SPV_OK) {
             /* Deterministic insertion sort: descriptors (set, binding), push scalars (offset), local mem */
             for (uint32_t i = 1u; i < collected_count; ++i) {
@@ -809,6 +920,7 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
                     out->kernels[k].descriptor_count = desc_count;
                     out->kernels[k].max_descriptor_set = max_set;
                     out->kernels[k].static_local_bytes = static_local;
+                    out->kernels[k].ndrange = ndrange;
                 }
             }
         }

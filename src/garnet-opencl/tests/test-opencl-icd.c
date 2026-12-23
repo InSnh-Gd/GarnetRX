@@ -890,6 +890,68 @@ static void test_null_buffer_arg(cl_device_id dev) {
     printf("[PASS] test_null_buffer_arg\n");
 }
 
+static void expect_push3(const garnet_mock_dispatch *d, uint32_t offset, uint32_t x, uint32_t y, uint32_t z) {
+    uint32_t v[3];
+    assert(offset + sizeof(v) <= d->push_size);
+    memcpy(v, d->push + offset, sizeof(v));
+    assert(v[0] == x && v[1] == y && v[2] == z);
+}
+
+static void test_global_offset(cl_device_id dev) {
+    nd_fixture f = nd_open(dev, "ndrange");
+    cl_uint nargs = 0u;
+    assert(clGetKernelInfo(f.kern, CL_KERNEL_NUM_ARGS, sizeof(nargs), &nargs, NULL) == CL_SUCCESS);
+    assert(nargs == 2u); /* the runtime-filled push constants are not arguments */
+    cl_mem buf = clCreateBuffer(f.ctx, CL_MEM_READ_WRITE, 64u, NULL, NULL);
+    const uint32_t scalar = 0xABCD1234u;
+    assert(clSetKernelArg(f.kern, 0u, sizeof(buf), &buf) == CL_SUCCESS);
+    assert(clSetKernelArg(f.kern, 1u, sizeof(scalar), &scalar) == CL_SUCCESS);
+
+    const size_t off[2] = { 5u, 7u };
+    const size_t gws[2] = { 64u, 32u };
+    const size_t lws[2] = { 8u, 4u };
+    assert(nd_run(&f, 2u, off, gws, lws) == CL_SUCCESS);
+    const garnet_mock_dispatch *d = nd_one();
+    expect_groups(d, 8u, 8u, 1u);
+    uint32_t user = 0u;
+    memcpy(&user, d->push, sizeof(user));
+    assert(user == scalar);
+    expect_push3(d, 16u, 5u, 7u, 0u);  /* global offset */
+    expect_push3(d, 32u, 8u, 4u, 1u);  /* enqueued local size */
+    expect_push3(d, 48u, 64u, 32u, 1u); /* global size */
+    expect_push3(d, 64u, 0u, 0u, 0u);  /* region offset */
+    expect_push3(d, 80u, 8u, 8u, 1u);  /* number of work-groups */
+    expect_push3(d, 96u, 0u, 0u, 0u);  /* region group offset */
+    assert(spec_of(d, 5u) == 2u);      /* work dimension */
+
+    const size_t huge = (size_t)UINT32_MAX + 1u, four = 4u;
+    assert(nd_run(&f, 1u, &huge, &four, &four) == CL_INVALID_GLOBAL_OFFSET);
+    assert(clReleaseMemObject(buf) == CL_SUCCESS);
+    nd_close(&f);
+
+    f = nd_open(dev, "offset_spec");
+    const size_t nine = 9u, ten = 10u, g8 = 8u;
+    assert(nd_run(&f, 1u, &nine, &g8, NULL) == CL_SUCCESS);
+    assert(spec_of(nd_one(), 6u) == 9u && spec_of(nd_one(), 7u) == 0u && spec_of(nd_one(), 8u) == 0u);
+    assert(nd_run(&f, 1u, &ten, &g8, NULL) == CL_SUCCESS);
+    assert(spec_of(nd_one(), 6u) == 10u);
+    assert(nd_run(&f, 1u, NULL, &g8, NULL) == CL_SUCCESS);
+    assert(spec_of(nd_one(), 6u) == 0u);
+    nd_close(&f);
+
+    /* A module with no way to receive the offset is refused, not run at offset 0. */
+    f = nd_open(dev, "wg_spec");
+    buf = clCreateBuffer(f.ctx, CL_MEM_READ_WRITE, 64u, NULL, NULL);
+    assert(clSetKernelArg(f.kern, 0u, sizeof(buf), &buf) == CL_SUCCESS);
+    const size_t zero = 0u;
+    assert(nd_run(&f, 1u, &nine, &g8, NULL) == CL_INVALID_GLOBAL_OFFSET);
+    assert(nd_dispatch_count() == 0u);
+    assert(nd_run(&f, 1u, &zero, &g8, NULL) == CL_SUCCESS);
+    assert(clReleaseMemObject(buf) == CL_SUCCESS);
+    nd_close(&f);
+    printf("[PASS] test_global_offset\n");
+}
+
 /* 6. Optional clCreateProgramWithSource & external clspv compiler hook */
 static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, const char *mock_clspv_path) {
     cl_int err = 0;
@@ -986,6 +1048,7 @@ int main(int argc, char **argv) {
     test_local_pointer_args(dev);
     test_empty_ndrange(dev);
     test_null_buffer_arg(dev);
+    test_global_offset(dev);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");

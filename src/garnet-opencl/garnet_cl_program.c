@@ -1016,6 +1016,19 @@ static size_t pick_auto_local_dim(size_t global_dim, size_t max_dim, size_t rema
     return 1u;
 }
 
+/* Writes the three values a module asked for, at the width it declared. */
+static void put_ndrange_push(const garnet_spv_ndrange *nd, garnet_spv_ndrange_push which, const size_t value[3],
+                             uint8_t *push) {
+    const uint32_t size = nd->push[which].size;
+    for (uint32_t d = 0u; d < 3u && size != 0u; ++d) {
+        const uint64_t wide = value[d];
+        const uint32_t narrow = (uint32_t)value[d];
+        const size_t width = size / 3u;
+        memcpy(push + nd->push[which].offset + d * width,
+               width == sizeof(wide) ? (const void *)&wide : (const void *)&narrow, width);
+    }
+}
+
 cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, cl_uint work_dim,
                               const size_t *global_work_offset, const size_t *global_work_size,
                               const size_t *local_work_size, cl_uint num_events_in_wait_list,
@@ -1028,13 +1041,30 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
     garnet_vk_device *vk = command_queue->device->vk;
     size_t gws[3] = { 1u, 1u, 1u };
     size_t lws[3] = { 1u, 1u, 1u };
+    size_t offset[3] = { 0u, 0u, 0u };
     bool empty = false; /* a NULL or zero global size runs no work-items */
 
     for (cl_uint d = 0u; d < work_dim; ++d) {
         gws[d] = global_work_size ? global_work_size[d] : 0u;
         if (gws[d] == 0u) empty = true;
-        if (global_work_offset && global_work_offset[d] > SIZE_MAX - gws[d]) {
-            return CL_INVALID_GLOBAL_OFFSET;
+        offset[d] = global_work_offset ? global_work_offset[d] : 0u;
+        if (offset[d] > SIZE_MAX - gws[d]) return CL_INVALID_GLOBAL_OFFSET;
+    }
+
+    const garnet_spv_ndrange *nd = &kernel->info.ndrange;
+    const uint32_t offset_push_size = nd->push[GARNET_SPV_PUSH_GLOBAL_OFFSET].size;
+    for (cl_uint d = 0u; d < work_dim; ++d) {
+        if (offset[d] != 0u) {
+            /* get_global_id() would silently start at 0 in a module that cannot be told. */
+            if (nd->uses_global_id && !offset_push_size && !nd->has_spec_global_offset) {
+                return CL_INVALID_GLOBAL_OFFSET;
+            }
+            if (offset[d] > UINT32_MAX && (nd->has_spec_global_offset || offset_push_size == 12u)) {
+                return CL_INVALID_GLOBAL_OFFSET;
+            }
+        }
+        if (gws[d] > UINT32_MAX && nd->push[GARNET_SPV_PUSH_GLOBAL_SIZE].size == 12u) {
+            return CL_INVALID_GLOBAL_WORK_SIZE;
         }
     }
 
@@ -1161,6 +1191,12 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
         }
     }
 
+    size_t group_count[3] = { groups[0], groups[1], groups[2] };
+    put_ndrange_push(nd, GARNET_SPV_PUSH_GLOBAL_OFFSET, offset, push_buf);
+    put_ndrange_push(nd, GARNET_SPV_PUSH_ENQUEUED_LOCAL_SIZE, lws, push_buf);
+    put_ndrange_push(nd, GARNET_SPV_PUSH_GLOBAL_SIZE, gws, push_buf);
+    put_ndrange_push(nd, GARNET_SPV_PUSH_NUM_WORKGROUPS, group_count, push_buf);
+
     if (empty) {
         pthread_mutex_unlock(&kernel->lock);
         if (event) {
@@ -1180,6 +1216,11 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
     for (uint32_t d = 0u; d < 3u; ++d) {
         if (kernel->info.local_is_spec[d]) spec_set_put_u32(&spec_set, kernel->info.local_spec_id[d], lws[d]);
     }
+
+    for (uint32_t d = 0u; d < 3u && nd->has_spec_global_offset; ++d) {
+        spec_set_put_u32(&spec_set, nd->spec_global_offset[d], offset[d]);
+    }
+    if (nd->has_spec_work_dim) spec_set_put_u32(&spec_set, nd->spec_work_dim, work_dim);
 
     uint64_t local_arg_bytes = 0u;
     for (uint32_t i = 0u; i < kernel->info.arg_count; ++i) {
