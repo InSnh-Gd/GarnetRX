@@ -364,6 +364,7 @@ void copy_color(MTL4RenderPipelineColorAttachmentDescriptor *src, MTLRenderPipel
         if (archives) p.binaryArchives = archives;
         id pso = [(id<MTLDevice>)dev newComputePipelineStateWithDescriptor:p options:legacyOptions
                                                                 reflection:nil error:error];
+        if (pso && d.label) [pso setLabel:d.label];
         if (pso && self.gmSerializer)
             [((GarnetNativeMTL4PipelineDataSetSerializer *)self.gmSerializer).archive
                 addComputePipelineFunctionsWithDescriptor:p error:nil];

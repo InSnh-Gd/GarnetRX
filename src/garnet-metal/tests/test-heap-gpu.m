@@ -808,10 +808,12 @@ int main(int argc, const char *argv[]) {
         }
         require(device != nil, "Metal device creation");
         /* A backend without the private backing probes is held to the public heap semantics. */
-        if (!gReferenceMode && ![(id)makeHeap(device, 64 * 1024, @"heap-gpu-probe")
-                                    respondsToSelector:@selector(rdna4BackingBytes)]) {
-            puts("HEAP_GPU_NOTE backing probes unavailable; checking public heap behavior only");
-            gReferenceMode = YES;
+        @autoreleasepool {
+            if (!gReferenceMode && ![(id)makeHeap(device, 64 * 1024, @"heap-gpu-probe")
+                                        respondsToSelector:@selector(rdna4BackingBytes)]) {
+                puts("HEAP_GPU_NOTE backing probes unavailable; checking public heap behavior only");
+                gReferenceMode = YES;
+            }
         }
         id<MTLCommandQueue> queue = [device newCommandQueue];
         require(queue != nil, "command queue creation");
