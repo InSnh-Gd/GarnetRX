@@ -24,6 +24,7 @@
 #include "dcn/dcn41_dml21_bridge.h"
 #include "dcn/dcn41_dml21_soc.h"
 #include "dcn/dcn41_dpms_pure.h"
+#include "dcn/dcn41_hdmi_frl_pure.h"
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
 #include "dcn/dcn41_modeset.h"
 #include "dcn/dcn41_uhbr_pure.h"
@@ -1075,8 +1076,9 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                 }
                 if (!planeOk && !mmioUnavailable) {
                     const rdna4modeset::Hw rbHw = make_modeset_hw(&planeCk);
-                    (void)rdna4hdmiauto::disable_secondary_link_hw(
+                    (void)rdna4hdmifrl::disable_secondary_head_hw(
                         rbHw, cand, /*primaryOtg=*/0xFFFFFFFFu,
+                        !cand.isDp && hdmiPlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl,
                         trainedRate ? trainedRate : 0x06u,
                         mode.dpLanes ? mode.dpLanes : 4u);
                 }
