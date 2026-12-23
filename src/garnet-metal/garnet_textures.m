@@ -1287,13 +1287,13 @@ static BOOL gm_ios_standin_alias_pair_ok(RDNA4Texture *root, RDNA4Texture *write
     if (!root || !writer || root == writer) return NO;
     return gm_ios_standin_alias_copy_compatible(
         root->_ios != NULL, root->_iosId, (uint32_t)root->_iosPlane,
-        (const void *)root, root->_img != VK_NULL_HANDLE,
+        (__bridge const void *)root, root->_img != VK_NULL_HANDLE,
         root->_ioAccelSharedVram ? true : false,
         root->_vsOwned ? true : false,
         root->_iosLinear ? true : false,
         (uint64_t)root->_w, (uint64_t)root->_h, (uint32_t)root->_pf,
         writer->_ios != NULL, writer->_iosId, (uint32_t)writer->_iosPlane,
-        (const void *)writer, writer->_img != VK_NULL_HANDLE,
+        (__bridge const void *)writer, writer->_img != VK_NULL_HANDLE,
         writer->_ioAccelSharedVram ? true : false,
         writer->_vsOwned ? true : false,
         writer->_iosLinear ? true : false,
