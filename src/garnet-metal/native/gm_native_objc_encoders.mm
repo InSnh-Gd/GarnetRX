@@ -16,6 +16,7 @@
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_vft.h"
 
+#include "gm_native_inline_sampler.h"
 #include "gm_air_metadata.h"
 #include "gm_air_to_nir.h"
 #include "gm_native_icb.h"
@@ -55,6 +56,7 @@ struct SlotBinding {
     GarnetNativeComputePipelineState *_pipeline;
     gm::native::mtl::SlotBinding _slots[gm::native::mtl::kMaxBufferBindings];
     id _textures[gm::native::kNativeComputeTexDescLimit];
+    std::vector<std::pair<GarnetNativeTexture *, bool>> _usedSurfaces; /* IOSurface, written */
     GarnetNativeSamplerState *_samplers[gm::native::kNativeComputeSampDescLimit];
     uint32_t _maxBoundSlotPlusOne;
     int32_t _rtSidecarOwnerSlot;
@@ -537,10 +539,19 @@ struct SlotBinding {
 - (NSError *)gmSnapshotImages:(gm::native::mtl::ComputeDispatchItem &)item {
     using namespace gm::native;
     using mtl::make_native_objc_error;
-    const auto resources = [_pipeline gmFunction].gmComputeResources;
+    const auto &resources = [_pipeline gmFunction].gmComputeResources;
     if (resources.unsupported)
         return make_native_objc_error(1, @"unsupported compute resource layout");
-    if (!resources.hasImages) return nil;
+    const auto &bindings = [_pipeline gmBindings];
+    if (!bindings) return nil;
+    if (bindings->uses_heap) {
+        /* Shared surfaces reached through an argument buffer still need their CPU copy synced. */
+        for (const auto &used : _usedSurfaces) {
+            item.textures.push_back(used.first);
+            if (used.second) item.writtenTextures.push_back(used.first);
+        }
+    }
+    if (!bindings->needs_table()) return nil;
     const bool checked = [_pipeline gmChecksAddresses];
 
     auto core = [_cmdBuf gmCore];
@@ -554,58 +565,56 @@ struct SlotBinding {
                                ? sizeof(NativeTensorGpuDescriptor) : _slots[i].length - _slots[i].offset);
 
     NSError *error = nil;
-    for (size_t i = 0; i < kNativeComputeTexDescLimit; ++i) {
-        const uint8_t access = resources.textureAccess[i];
-        if (!access) continue;
-        id texObject = _textures[i];
-        const NSUInteger required = ((access & 1) ? MTLTextureUsageShaderRead : 0) |
-                                    ((access & 2) ? MTLTextureUsageShaderWrite : 0);
-        if ([texObject isKindOfClass:GarnetNativeSparseTexture.class]) {
-            GarnetNativeSparseTexture *sparse = static_cast<GarnetNativeSparseTexture *>(texObject);
-            uint32_t desc[8];
-            if ((sparse.usage && (sparse.usage & required) != required) ||
-                ![sparse gmBuildSqImgRsrc:desc error:&error] ||
-                !write_texture_descriptor(table.bytes, sizeof(table.bytes), i, desc))
-                return error ?: make_native_objc_error(5, @"invalid sparse compute texture");
-            item.sparseTextures.push_back(sparse);
-            continue;
+    for (const auto &image : bindings->images) {
+        id object = _textures[image.slot];
+        const bool bufferView = object && [(id<MTLTexture>)object textureType] == MTLTextureTypeTextureBuffer;
+        /* Driver kernels always bind a live 2D image; the null descriptor is only for Metal kernels. */
+        if (checked && (![object isKindOfClass:GarnetNativeTexture.class] ||
+                        [(id<MTLTexture>)object textureType] != MTLTextureType2D ||
+                        [(id<MTLTexture>)object sampleCount] != 1 || [(id<MTLTexture>)object isAliasable]))
+            return make_native_objc_error(5, [NSString stringWithFormat:@"missing or incompatible texture %u", image.slot]);
+        uint32_t desc[8] = {0u, 0u, 0u, 0x80000000u}; /* reads zero, drops writes */
+        /* V# and T# are different descriptors; a mismatched object must not reach the shader. */
+        if (object && bufferView == (image.dim == NativeKernelBindings::kDimBuffer)) {
+            const NSUInteger required = ((image.access & 1u) ? MTLTextureUsageShaderRead : 0) |
+                                        ((image.access & 2u) ? MTLTextureUsageShaderWrite : 0);
+            const NSUInteger usage = [(id<MTLTexture>)object usage];
+            if (usage && (usage & required) != required)
+                return make_native_objc_error(5, [NSString stringWithFormat:@"texture %u lacks the shader usage", image.slot]);
+            if ([object isKindOfClass:GarnetNativeSparseTexture.class]) {
+                GarnetNativeSparseTexture *sparse = static_cast<GarnetNativeSparseTexture *>(object);
+                if (![sparse gmBuildSqImgRsrc:desc error:&error])
+                    return error ?: make_native_objc_error(5, @"invalid sparse compute texture");
+                item.sparseTextures.push_back(sparse);
+            } else {
+                GarnetNativeTexture *tex = static_cast<GarnetNativeTexture *>(object);
+                if (tex.framebufferOnly || ((image.access & 2u) && [tex gmIsReadOnly]))
+                    return make_native_objc_error(5, [NSString stringWithFormat:@"texture %u is not usable here", image.slot]);
+                if (![tex gmBuildSqImgRsrc:desc error:&error])
+                    return error ?: make_native_objc_error(4, @"invalid compute texture descriptor");
+                item.textures.push_back(tex);
+                if (checked)
+                    item.addressCheck.images.push_back({image.slot, [tex gmBaseGpuVA], [tex gmAllocationSize]});
+                if (image.access & 2u) item.writtenTextures.push_back(tex);
+            }
         }
-        GarnetNativeTexture *tex = static_cast<GarnetNativeTexture *>(texObject);
-        if (!tex || tex.textureType != MTLTextureType2D || tex.sampleCount != 1 || tex.framebufferOnly ||
-            [tex isAliasable] || [tex.parentTexture isAliasable] ||
-            (tex.usage && (tex.usage & required) != required) ||
-            ((access & 2) && [tex gmIsReadOnly]) ||
-            ((access & 2) && ([tex gmValidatedDesc].is_depth || [tex gmValidatedDesc].is_stencil)))
-            return make_native_objc_error(5, [NSString stringWithFormat:@"missing or incompatible texture %zu", i]);
-        uint32_t desc[8];
-        if (![tex gmBuildSqImgRsrc:desc error:&error] ||
-            !write_texture_descriptor(table.bytes, sizeof(table.bytes), i, desc))
-            return error ?: make_native_objc_error(4, @"invalid compute texture descriptor");
-        item.textures.push_back(tex);
-        if (checked)
-            item.addressCheck.images.push_back({uint32_t(i), [tex gmBaseGpuVA], [tex gmAllocationSize]});
-        if (access & 2) {
-            item.writtenTextures.push_back(tex);
-        }
+        if (!write_texture_descriptor(table.bytes, sizeof(table.bytes), image.slot, desc))
+            return make_native_objc_error(4, @"invalid compute texture slot");
     }
+    std::string samplerError;
     for (size_t i = 0; i < kNativeComputeSampDescLimit; ++i) {
-        if (!(resources.samplerMask & (1u << i))) continue;
-        if (!_samplers[i]) return make_native_objc_error(5, @"missing compute sampler");
-        uint32_t desc[4];
-        [_samplers[i] gmCopySqImgSamp:desc];
+        if (!(bindings->sampler_mask & (1u << i))) continue;
+        uint32_t desc[4] = {};
+        if (_samplers[i]) {
+            [_samplers[i] gmCopySqImgSamp:desc];
+        } else if (!core->surfaceCtx.build_sampler_descriptor(NativeSamplerDesc{}, desc, samplerError)) {
+            return make_native_objc_error(4, @(samplerError.c_str()));
+        }
         if (!write_sampler_descriptor(table.bytes, sizeof(table.bytes), i, desc))
             return make_native_objc_error(4, @"invalid compute sampler descriptor");
     }
-    if (resources.hasInlineSamplers) {
-        gm::native::NativeSamplerDesc desc;
-        uint32_t words[4] = {};
-        std::string samplerError;
-        if (!core->surfaceCtx.build_sampler_descriptor(desc, words, samplerError))
-            return make_native_objc_error(4, [NSString stringWithUTF8String:samplerError.c_str()]);
-        constexpr size_t inlineOffset = kNativeComputeSampDescBase +
-            (gm::air::kGmInlineSamplerSlotBase - gm::air::kGmSamplerSlotBase) * kNativeComputeSampDescStride;
-        std::memcpy(table.bytes + inlineOffset, words, sizeof(words));
-    }
+    if (!write_inline_samplers(core->surfaceCtx, *bindings, table.bytes, sizeof(table.bytes), samplerError))
+        return make_native_objc_error(4, @(samplerError.c_str()));
     const void *tableCPU = nullptr;
     if (![_cmdBuf gmAllocateTransientBytes:table.bytes length:sizeof(table.bytes)
                                   outGpuVA:item.imageTableVA outCpuPtr:&tableCPU error:&error])
@@ -880,6 +889,14 @@ struct SlotBinding {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, @"useResource requires a compatible device resource")];
         return;
+    }
+    if ([resource isKindOfClass:GarnetNativeTexture.class] && [(GarnetNativeTexture *)resource gmHasIoSurface]) {
+        auto *tex = (GarnetNativeTexture *)resource;
+        const bool write = (usage & MTLResourceUsageWrite) != 0u;
+        auto it = std::find_if(_usedSurfaces.begin(), _usedSurfaces.end(),
+                               [tex](const auto &u) { return u.first == tex; });
+        if (it == _usedSurfaces.end()) _usedSurfaces.emplace_back(tex, write);
+        else it->second = it->second || write;
     }
     [_cmdBuf gmRetainInFlight:resource];
 }

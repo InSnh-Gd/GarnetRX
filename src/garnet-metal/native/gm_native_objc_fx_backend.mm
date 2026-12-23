@@ -139,6 +139,9 @@ __attribute__((visibility("hidden")))
                                kernel:(const gm::native::NativeCompiledKernel &)kernel {
     gm::native::mtl::ComputeResources resources;
     resources.hasImages = true;
+    /* The encoder builds the binding table from this; compiled kernels get theirs from AIR. */
+    auto bindings = std::make_shared<gm::native::NativeKernelBindings>();
+    constexpr uint8_t kDim2D = 2u;
     for (uint32_t i = 0u; i < layout.binding_count; ++i) {
         const auto &binding = layout.bindings[i];
         switch (binding.kind) {
@@ -146,11 +149,12 @@ __attribute__((visibility("hidden")))
         case NativeFsr3DescKind::StorageImage:
             if (binding.slot >= gm::native::kNativeComputeTexDescLimit) return nil;
             /* Storage images may also be read; the texture only has to allow writes. */
-            resources.textureAccess[binding.slot] = binding.kind == NativeFsr3DescKind::SampledImage ? 1u : 2u;
+            bindings->images.push_back({static_cast<uint8_t>(binding.slot), kDim2D,
+                                        static_cast<uint8_t>(binding.kind == NativeFsr3DescKind::SampledImage ? 1u : 2u)});
             break;
         case NativeFsr3DescKind::Sampler:
             if (binding.slot < 192u || binding.slot > 193u) return nil;
-            resources.samplerMask |= static_cast<uint16_t>(1u << (binding.slot - 192u));
+            bindings->sampler_mask |= 1u << (binding.slot - 192u);
             break;
         default: {
             const uint32_t slot = gm_fsr3_buffer_slot(binding.slot);
@@ -167,6 +171,7 @@ __attribute__((visibility("hidden")))
     _fxDevice = device;
     _fxLayout = layout;
     _fxKernel = kernel;
+    _fxKernel.bindings = std::move(bindings);
     _entry = name;
     NSString *label = @(name.c_str());
     _fxFunction = [[GarnetNativeFunction alloc] initWithCore:std::move(core)
@@ -196,6 +201,7 @@ __attribute__((visibility("hidden")))
 }
 - (BOOL)supportIndirectCommandBuffers { return NO; }
 - (BOOL)gmChecksAddresses { return YES; }
+- (const std::shared_ptr<const gm::native::NativeKernelBindings> &)gmBindings { return _fxKernel.bindings; }
 - (uint64_t)gmEnsureIcbMirrorGpuVA { return 0ull; }
 - (BOOL)gmMatchesMlxWmma:(gm::native::NativeWmmaKernelMatch &)outMatch {
     (void)outMatch;

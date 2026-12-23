@@ -1552,6 +1552,7 @@ static const void *gm_resource_root(id obj) {
                               error:(nullable NSError *)err {
     if (err) {
         NSString *reason = err.localizedDescription ?: @"command buffer failed";
+        for (GarnetNativeTexture *tex : pending.iosurfaceWriteSyncTextures) [tex gmAbandonIoSurfaceWrite];
         for (GarnetNativeEvent *ev : pending.kernelSignaledEvents) {
             if (ev) [ev gmPoisonWithReason:reason];
         }
@@ -1933,11 +1934,6 @@ static const void *gm_resource_root(id obj) {
                     retainObj(rb);
                 }
                 for (GarnetNativeTexture *tex : item.textures) {
-                    if ([tex isAliasable] || [tex.parentTexture isAliasable]) {
-                        NSError *ret = gm::native::mtl::make_native_objc_error(5, @"compute texture became aliasable");
-                        poisonAllRemaining(batchIdx, ret);
-                        return ret;
-                    }
                     retainObj(tex);
                 }
                 for (auto tex : item.sparseTextures) {
@@ -1974,6 +1970,7 @@ static const void *gm_resource_root(id obj) {
 
             std::vector<gm::native::NativeDispatchSpec> specs;
             specs.reserve(batch.dispatches.size());
+            bool heapImages = false;
             for (size_t i = 0; i < batch.dispatches.size(); ++i) {
                 const auto &item = batch.dispatches[i];
                 gm::native::NativeDispatchSpec spec;
@@ -1991,6 +1988,10 @@ static const void *gm_resource_root(id obj) {
                 spec.dispatch_threads[2] = item.grid[2];
                 spec.custom_stage_table_va = item.imageTableVA;
                 spec.address_check = item.addressCheck;
+                if (kernels[i].bindings && kernels[i].bindings->uses_heap) {
+                    spec.tier2_heap_va = _core->resourceHeap.user_value(_core->runner->zero_page_va());
+                    heapImages = true;
+                }
                 spec.dynamic_lds_bytes = item.dynamicLdsBytes;
                 spec.buffer_vas = item.bufferVAs;
                 spec.buffer_access_flags = item.bufferAccessFlags;
@@ -2002,7 +2003,7 @@ static const void *gm_resource_root(id obj) {
             opts.partial_tg_override = anyPartial ? 1 : -1;
             // The runner tracks buffer VAs only. Preserve RAW/WAW ordering for
             // image views with the conservative per-dispatch cache barrier.
-            if (std::any_of(specs.begin(), specs.end(), [](const auto &d) { return d.custom_stage_table_va != 0; }))
+            if (heapImages || std::any_of(specs.begin(), specs.end(), [](const auto &d) { return d.custom_stage_table_va != 0; }))
                 opts.hazard_track_override = 0;
 
             /* Prepare IOSurface textures bound to compute dispatches (outside runnerMutex):
@@ -2039,13 +2040,12 @@ static const void *gm_resource_root(id obj) {
                             }
                         }
                     } else {
-                        (void)[tex gmSyncFromIoSurfaceWithError:nil];
-                        if (isWrite &&
-                            std::find(outPending.iosurfaceWriteSyncTextures.begin(),
-                                      outPending.iosurfaceWriteSyncTextures.end(), tex) ==
-                                outPending.iosurfaceWriteSyncTextures.end()) {
-                            outPending.iosurfaceWriteSyncTextures.push_back(tex);
-                        }
+                        const bool firstWrite =
+                            isWrite && std::find(outPending.iosurfaceWriteSyncTextures.begin(),
+                                                 outPending.iosurfaceWriteSyncTextures.end(), tex) ==
+                                           outPending.iosurfaceWriteSyncTextures.end();
+                        [tex gmBeginIoSurfaceUse:firstWrite overwrite:NO];
+                        if (firstWrite) outPending.iosurfaceWriteSyncTextures.push_back(tex);
                     }
                 }
             }

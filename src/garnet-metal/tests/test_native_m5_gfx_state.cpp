@@ -41,6 +41,12 @@ int test_format_traits_and_mappings() {
     CHECK(mtl_format_to_gfx_format(115u) == GM_NATIVE_FMT_RGBA16_FLOAT);
     CHECK(mtl_format_to_gfx_format(125u) == GM_NATIVE_FMT_RGBA32_FLOAT);
     CHECK(mtl_format_to_gfx_format(252u) == GM_NATIVE_FMT_DEPTH32_FLOAT);
+    /* Every format a fragment shader can target also has a colour buffer encoding. */
+    for (uint32_t f = 0u; f < 256u; ++f) {
+        if (mtl_format_to_color_attachment_fmt(f) == 0u) continue;
+        uint32_t info = 0u;
+        CHECK(gm_native_gfx_encode_cb_color_info(mtl_format_to_gfx_format(f), false, &info));
+    }
     CHECK(mtl_format_to_gfx_format(260u) == GM_NATIVE_FMT_DEPTH32F_S8);
     CHECK(lookup_mtl_format_traits(99999u) == nullptr);
     CHECK(mtl_formats_view_compatible(80u, 81u));

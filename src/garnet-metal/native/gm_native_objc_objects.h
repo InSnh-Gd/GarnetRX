@@ -17,6 +17,7 @@
 
 #include "gm_native_ai_wmma.h"
 #include "gm_native_compute_runner.h"
+#include "gm_native_objc_resource_heap.h"
 #include "gm_native_compute_bindings.h"
 #include "gm_native_gfx_runner.h"
 #include "gm_native_iosurface.h"
@@ -79,6 +80,7 @@ struct GarnetDeviceCore {
     // Per-device weak image IDs never extend the lifetime of a bound resource.
     std::mutex imageMutex;
     NSMapTable<NSNumber *, id> * _Nullable images = nil;
+    ResourceHeap resourceHeap;
     std::mutex bufferMutex;
     std::map<uint64_t, BufferEntry> buffers;
     std::unique_ptr<gm::native::NativeComputeRunner> runner;
@@ -254,6 +256,7 @@ __attribute__((visibility("hidden")))
 
 @property (nonatomic, assign) gm::native::mtl::Mtl4MatmulGrid gmMatmulGrid;
 @property (nonatomic, assign) gm::native::mtl::ComputeResources gmComputeResources;
+@property (atomic, strong, nullable) NSData *reflectionData; /* AIRR; also a private getter clients call */
 
 @property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
 @property (nonatomic, readonly, copy) NSString *name;
@@ -373,6 +376,7 @@ __attribute__((visibility("hidden")))
                          outKernel:(gm::native::NativeCompiledKernel &)outKernel
                              error:(NSError * _Nullable * _Nullable)error;
 - (GarnetNativeFunction *)gmFunction;
+- (const std::shared_ptr<const gm::native::NativeKernelBindings> &)gmBindings;
 - (BOOL)gmMatchesMlxWmma:(gm::native::NativeWmmaKernelMatch &)outMatch;
 /* Dispatches of these pipelines have all their addresses checked before submission. */
 - (BOOL)gmChecksAddresses;

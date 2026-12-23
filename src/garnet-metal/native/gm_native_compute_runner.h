@@ -10,6 +10,7 @@
 #define GARNET_METAL_NATIVE_GM_NATIVE_COMPUTE_RUNNER_H
 
 #include "gm_native_address_check.h"
+#include "gm_native_kernel_bindings.h"
 #include "gm_native_blit_pure.h"
 #include "gm_native_compute_pure.h"
 #include "gm_native_hazard.h"
@@ -111,6 +112,7 @@ struct NativeCompiledKernel {
     bool        uses_simdgroup_32 = false;
     bool        uses_grid_tiles = false;
     bool        is_partial_variant = false;
+    std::shared_ptr<const NativeKernelBindings> bindings; /* null for driver-internal kernels */
     std::string disasm;
 };
 
@@ -263,6 +265,7 @@ struct NativeShaderUploadDesc {
     bool           uses_tg_size_sgpr = false;
     bool           uses_simdgroup_32 = false;
     bool           uses_grid_tiles = false;
+    std::shared_ptr<const NativeKernelBindings> bindings;
     std::string    disasm;
 };
 

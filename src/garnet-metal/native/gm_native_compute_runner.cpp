@@ -1095,6 +1095,7 @@ bool NativeComputeRunner::upload_compiled_shader(const NativeShaderUploadDesc &d
     out_kernel.inline_buffer_mask = desc.inline_buffer_mask;
     out_kernel.uses_simdgroup_32 = desc.uses_simdgroup_32;
     out_kernel.uses_grid_tiles = desc.uses_grid_tiles;
+    out_kernel.bindings = desc.bindings;
     out_kernel.is_partial_variant = false;
     out_kernel.disasm = desc.disasm;
     return true;
@@ -1262,6 +1263,32 @@ bool NativeComputeRunner::compile_air_bitcode_ex(const uint8_t *bc_data,
     return compile_air_bitcode_fc(bc_data, bc_size, entry_name, local_size,
                                   partial_threadgroups, {}, out_kernel, out_error);
 }
+
+#ifdef HAVE_AMDGPU_DARWIN
+static std::shared_ptr<const NativeKernelBindings> kernel_bindings(const gm::air::GmAirReflectionMeta &meta,
+                                                                   const gm_aco_compiled_shader &compiled) {
+    auto out = std::make_shared<NativeKernelBindings>();
+    for (const auto &b : meta.bindings) {
+        if (b.desc_set != 0u) continue; /* argument buffer members live in the resource heap */
+        if (b.kind == gm::air::GM_AIR_BIND_TEXTURE && b.desc_slot >= gm::air::kGmTexSlotBase &&
+            b.desc_slot < gm::air::kGmSamplerSlotBase) {
+            out->images.push_back({static_cast<uint8_t>(b.desc_slot - gm::air::kGmTexSlotBase),
+                                   static_cast<uint8_t>(b.tex_dim),
+                                   static_cast<uint8_t>(b.access ? b.access & 3u : 1u)});
+        } else if (b.kind == gm::air::GM_AIR_BIND_SAMPLER && b.desc_slot >= gm::air::kGmSamplerSlotBase &&
+                   b.desc_slot < gm::air::kGmInlineSamplerSlotBase) {
+            out->sampler_mask |= 1u << (b.desc_slot - gm::air::kGmSamplerSlotBase);
+        }
+    }
+    for (const auto &s : meta.inline_samplers)
+        out->inline_samplers.push_back({s.desc_slot - gm::air::kGmInlineSamplerSlotBase,
+                                        {s.raw_state[0], s.raw_state[1]}});
+    out->uses_heap = compiled.uses_tier2_heap;
+    out->reads_pointers = compiled.reads_memory_pointers;
+    out->writes_pointers = compiled.writes_memory_pointers;
+    return out;
+}
+#endif
 
 bool NativeComputeRunner::compile_air_bitcode_fc(
     const uint8_t *bc_data,
@@ -1449,6 +1476,7 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     out_kernel.uses_simdgroup_32 = nir_out.meta.requires_simdgroup_32;
     out_kernel.uses_grid_tiles = compiled.uses_grid_tiles;
     out_kernel.is_partial_variant = partial_threadgroups;
+    out_kernel.bindings = kernel_bindings(nir_out.meta, compiled);
     out_kernel.disasm = std::move(compiled.disasm);
     if (out_upload_desc) {
         NativeShaderUploadDesc up{};
@@ -1469,6 +1497,7 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
         up.uses_tg_size_sgpr = compiled.uses_tg_size_sgpr;
         up.uses_simdgroup_32 = nir_out.meta.requires_simdgroup_32;
         up.uses_grid_tiles = compiled.uses_grid_tiles;
+        up.bindings = out_kernel.bindings;
         *out_upload_desc = std::move(up);
     }
     if (out_code_dwords) {
@@ -2386,7 +2415,10 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
             }
         }
         const gm_native_hazard_op_t h_op = {
-            h_accesses, h_count, false, false, spec.is_indirect, false,
+            h_accesses, h_count,
+            spec.kernel->bindings && spec.kernel->bindings->reads_pointers,
+            spec.kernel->bindings && spec.kernel->bindings->writes_pointers,
+            spec.is_indirect, false,
         };
 
         /* Plan dispatch regions (single direct/indirect or dispatchThreads partial/decomposed). */

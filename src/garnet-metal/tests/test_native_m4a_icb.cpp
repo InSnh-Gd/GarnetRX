@@ -1290,9 +1290,6 @@ void test_descriptor_and_cpu_slot_validation() {
         cr.hasImages = true;
         EXPECT(!cr.icbStageTableSupported(), "ICB rejects image resources");
         cr.hasImages = false;
-        cr.samplerMask = 1u;
-        EXPECT(!cr.icbStageTableSupported(), "ICB rejects sampler resources");
-        cr.samplerMask = 0u;
         cr.hasInlineSamplers = true;
         EXPECT(!cr.icbStageTableSupported(), "ICB rejects inline samplers");
         cr.hasInlineSamplers = false;

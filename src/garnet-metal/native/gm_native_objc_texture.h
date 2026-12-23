@@ -156,6 +156,10 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmBuildSqImgRsrc:(uint32_t *)outDesc8
                    error:(NSError * _Nullable * _Nullable)error;
 - (void)gmInvalidateSqImgRsrcCache;
+/* Call when a GPU access is about to be submitted: picks up CPU changes to the surface unless an
+ * earlier GPU write is still pending. Each write needs one gmSyncToIoSurface or gmAbandonIoSurfaceWrite. */
+- (void)gmBeginIoSurfaceUse:(BOOL)write overwrite:(BOOL)overwrite;
+- (void)gmAbandonIoSurfaceWrite;
 - (BOOL)gmSyncFromIoSurfaceWithError:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmSyncToIoSurfaceWithError:(NSError * _Nullable * _Nullable)error;
 

@@ -76,6 +76,7 @@ struct ArchiveComputePayload {
     uint32_t              exec_size_bytes = 0u;
     uint32_t              flags = 0u; /* b0=tg_size_sgpr, b1=simd32, b2=grid_tiles, b3=icb, b4=partial */
     uint32_t              local_size[3] = {64u, 1u, 1u};
+    std::vector<uint32_t> bindings; /* NativeKernelBindings::to_words() */
     std::vector<uint32_t> code_dwords;
     std::vector<uint8_t>  elf_bytes;
     std::string           entry_name;
@@ -518,6 +519,8 @@ inline void encode_compute_payload(const ArchiveComputePayload &p, std::vector<u
     detail::append_u32(out, p.local_size[0]);
     detail::append_u32(out, p.local_size[1]);
     detail::append_u32(out, p.local_size[2]);
+    detail::append_u32(out, static_cast<uint32_t>(p.bindings.size()));
+    for (uint32_t w : p.bindings) detail::append_u32(out, w);
     detail::append_u32(out, static_cast<uint32_t>(p.code_dwords.size()));
     for (uint32_t dw : p.code_dwords) {
         detail::append_u32(out, dw);
@@ -530,6 +533,7 @@ inline bool decode_compute_payload(const uint8_t *data, size_t len, ArchiveCompu
     out = {};
     detail::Reader r{data, len, 0u};
     uint32_t n_dw = 0u;
+    uint32_t n_bind = 0u;
     if (!r.read_shader_cfg(out.shader_config) ||
         !r.read_u32(out.wave_size) ||
         !r.read_u32(out.num_user_sgprs) ||
@@ -539,7 +543,14 @@ inline bool decode_compute_payload(const uint8_t *data, size_t len, ArchiveCompu
         !r.read_u32(out.local_size[0]) ||
         !r.read_u32(out.local_size[1]) ||
         !r.read_u32(out.local_size[2]) ||
-        !r.read_u32(n_dw) ||
+        !r.read_u32(n_bind) || (r.len - r.pos) / 4u < n_bind) {
+        return false;
+    }
+    out.bindings.resize(n_bind);
+    for (uint32_t &w : out.bindings) {
+        if (!r.read_u32(w)) return false;
+    }
+    if (!r.read_u32(n_dw) ||
         n_dw > kMaxCodeDwords ||
         (r.len - r.pos) / 4u < n_dw) {
         return false;

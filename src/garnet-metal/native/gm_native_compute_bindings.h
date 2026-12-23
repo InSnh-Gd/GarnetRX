@@ -44,8 +44,6 @@ struct ComputeResources {
     ComputeTensorBindings tensors;
     uint32_t bufferReadOnlyMask = 0;
     uint32_t bufferWriteMask = 0; /* slots declared writable, even when bufferReadOnlyMask is unknown */
-    uint8_t textureAccess[kNativeComputeTexDescLimit] = {};
-    uint16_t samplerMask = 0;
     bool hasImages = false;
     bool unsupported = false;
     bool hasInlineSamplers = false;
@@ -55,7 +53,7 @@ struct ComputeResources {
      * (buffer VAs + grid/workgroup/local-size). Descriptor classes beyond that
      * budget are rejected fail-closed at ICB mirror registration. */
     bool icbStageTableSupported() const {
-        return !unsupported && !hasImages && samplerMask == 0u && !hasInlineSamplers &&
+        return !unsupported && !hasImages && !hasInlineSamplers &&
                tensors.mask == 0u && !hasArgumentBuffer;
     }
 };

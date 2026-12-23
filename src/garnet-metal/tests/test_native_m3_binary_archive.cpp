@@ -7,6 +7,7 @@
  * ELF/zero-SPIR-V validation, WindowServer/kill-switch policy, and
  * hardened O_NOFOLLOW atomic file I/O).
  */
+#include "native/gm_native_kernel_bindings.h"
 #include "native/gm_native_binary_archive_pure.h"
 
 #include <cerrno>
@@ -255,6 +256,27 @@ static void test_round_trip_compute_render_function(void) {
     CHECK(cp2.code_dwords == cp.code_dwords && cp2.wave_size == 32u &&
               cp2.shader_config.rsrc1 == 0x11223344u && cp2.entry_name == "ba_compute_add",
           "compute payload mismatch");
+
+    gm::native::NativeKernelBindings kb, kb2;
+    kb.images = {{3u, 2u, 1u}, {127u, 5u, 3u}};
+    kb.inline_samplers = {{2u, {0x1122334455667788ull, 0x99ull}}};
+    kb.sampler_mask = 0x8001u;
+    kb.uses_heap = kb.writes_pointers = true;
+    ArchiveComputePayload bp = cp, bp2;
+    bp.bindings = kb.to_words();
+    std::vector<uint8_t> bbytes;
+    encode_compute_payload(bp, bbytes);
+    CHECK(decode_compute_payload(bbytes.data(), bbytes.size(), bp2) && bp2.code_dwords == cp.code_dwords &&
+              gm::native::NativeKernelBindings::from_words(bp2.bindings, kb2),
+          "kernel bindings survive the archive");
+    CHECK(kb2.images.size() == 2u && kb2.images[1].slot == 127u && kb2.images[1].dim == 5u &&
+              kb2.images[1].access == 3u && kb2.sampler_mask == 0x8001u && kb2.uses_heap &&
+              !kb2.reads_pointers && kb2.writes_pointers && kb2.inline_samplers.size() == 1u &&
+              kb2.inline_samplers[0].slot == 2u && kb2.inline_samplers[0].state[0] == 0x1122334455667788ull,
+          "kernel bindings round trip");
+    bp2.bindings[2] = 200u;
+    CHECK(!gm::native::NativeKernelBindings::from_words(bp2.bindings, kb2), "bad image count rejected");
+    CHECK(!gm::native::NativeKernelBindings::from_words({}, kb2), "missing bindings rejected");
 
     const ArchiveEntry *hitR = find_archive_entry(loaded, ArchiveEntryKind::Render, re.key);
     CHECK(hitR != nullptr, "render entry must hit");

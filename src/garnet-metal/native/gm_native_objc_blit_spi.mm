@@ -235,7 +235,7 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
                                                  sourceLevel:sourceLevel + l
                                                 sourceOrigin:MTLOriginMake(0, 0, 0)
                                                   sourceSize:size
-                                                   toTexture:dst
+                                                   toTexture:(id<MTLTexture>)dst
                                             destinationSlice:destinationSlice + s
                                             destinationLevel:destinationLevel + l
                                            destinationOrigin:MTLOriginMake(0, 0, 0)];

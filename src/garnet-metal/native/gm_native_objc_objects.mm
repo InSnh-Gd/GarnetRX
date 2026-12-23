@@ -480,6 +480,7 @@ GarnetDeviceCore::~GarnetDeviceCore() {
             runner->free_buffer(bo);
         }
         stagingChunkBOs.clear();
+        resourceHeap.destroy(*runner);
         if (icbPsoTableBO.gpu_va != 0ull) {
             runner->free_buffer(icbPsoTableBO);
         }
@@ -531,6 +532,11 @@ static_assert(gm::air::kGmStageTableLocalSizeBase + 12u <=
 static_assert(gm::air::kGmStageTableTotalBytes <=
               gm::native::kNativeIcbStageTableStrideBytes);
 
+static std::shared_ptr<const NativeKernelBindings> unpack_bindings(const ba::ArchiveComputePayload &payload) {
+    auto out = std::make_shared<NativeKernelBindings>();
+    return NativeKernelBindings::from_words(payload.bindings, *out) ? out : nullptr;
+}
+
 static ComputeResources compute_resources(const gm::air::AirModule &mod,
                                           const gm::air::AirEntryPointMeta &entry) {
     using gm::air::AirArgKind;
@@ -551,9 +557,7 @@ static ComputeResources compute_resources(const gm::air::AirModule &mod,
         if (arg.unused) continue;
         if (arg.kind == AirArgKind::ArgumentBuffer) r.hasArgumentBuffer = true;
         for (const auto &field : arg.argbuf_fields) {
-            if (field.kind == AirArgKind::Texture || field.kind == AirArgKind::Sampler ||
-                field.kind == AirArgKind::Tensor)
-                r.unsupported = true;
+            if (field.kind == AirArgKind::Tensor) r.unsupported = true;
         }
         if (arg.kind == AirArgKind::Buffer) {
             if (arg.has_location_index &&
@@ -570,22 +574,7 @@ static ComputeResources compute_resources(const gm::air::AirModule &mod,
             continue;
         }
         if (arg.kind != AirArgKind::Texture && arg.kind != AirArgKind::Sampler) continue;
-        r.hasImages = true;
-        const uint32_t slot = arg.location_index;
-        if (!arg.has_location_index || arg.location_index_global_val_id != UINT32_MAX ||
-            arg.array_length_global_val_id != UINT32_MAX || arg.fc_pred_global_val_id != UINT32_MAX ||
-            arg.array_length != 1) {
-            r.unsupported = true;
-        } else if (arg.kind == AirArgKind::Texture) {
-            if (slot >= kNativeComputeTexDescLimit || arg.tex_dim != 2 || arg.tex_array || arg.tex_depth)
-                r.unsupported = true;
-            else
-                r.textureAccess[slot] |= arg.access ? arg.access : 1u;
-        } else if (slot < kNativeComputeSampDescLimit) {
-            r.samplerMask |= 1u << slot;
-        } else {
-            r.unsupported = true;
-        }
+        r.hasImages = true; /* slots and types: the compiled kernel's NativeKernelBindings */
     }
     r.bufferWriteMask = bufRwSlots;
     r.bufferReadOnlyMask = (!r.hasArgumentBuffer && !r.unsupported) ? (bufRoCand & ~bufRwSlots) : 0u;
@@ -1417,6 +1406,10 @@ static NSInteger air_patch_cp_count(const gm::air::AirEntryPointMeta &ep) {
             idx.bitcode_offset = bcOff;
             idx.bitcode_size = entry.bitcode_size;
             idx.mtlb_type = entry.type;
+            if (entry.reflection_ptr) {
+                idx.reflection_offset = static_cast<uint64_t>(entry.reflection_ptr - bytes);
+                idx.reflection_size = entry.reflection_size;
+            }
             if (_lazyCache.register_index(std::move(idx))) {
                 [_functionNames addObject:nsName];
             }
@@ -1579,6 +1572,7 @@ static gm::native::NativePretranslatePool *ensure_native_pretranslate_pool(
                 cp.flags = (uploadDesc.uses_tg_size_sgpr ? 1u : 0u) |
                            (uploadDesc.uses_simdgroup_32 ? 2u : 0u) |
                            (uploadDesc.uses_grid_tiles ? 4u : 0u);
+                cp.bindings = uploadDesc.bindings->to_words();
                 cp.local_size[0] = ls[0];
                 cp.local_size[1] = ls[1];
                 cp.local_size[2] = ls[2];
@@ -1690,6 +1684,8 @@ static gm::native::NativePretranslatePool *ensure_native_pretranslate_pool(
                                           maxTotalThreadsPerTG:maxTG
                                            requiresSimdgroup32:reqSimd32];
                 fn.gmComputeResources = resources;
+                if (idx.reflection_size)
+                    fn.reflectionData = [_backingData subdataWithRange:NSMakeRange(idx.reflection_offset, idx.reflection_size)];
                 fn.gmMatmulGrid = grid;
                 [fn gmSetPatchType:patchType controlPointCount:patchCPCount];
                 if (fnType == MTLFunctionTypeKernel && wg[0] > 0u && _core) {
@@ -2008,6 +2004,11 @@ supportIndirectCommandBuffers:supportIcb
     up.uses_tg_size_sgpr = (payload.flags & 1u) != 0u;
     up.uses_simdgroup_32 = (payload.flags & 2u) != 0u;
     up.uses_grid_tiles = (payload.flags & 4u) != 0u;
+    up.bindings = gm::native::mtl::unpack_bindings(payload);
+    if (!up.bindings) {
+        if (error) *error = gm::native::mtl::make_native_objc_error(5, @"invalid compute archive bindings");
+        return nil;
+    }
 
     std::string uerr;
     {
@@ -2238,6 +2239,8 @@ supportIndirectCommandBuffers:supportIcb
             up.uses_tg_size_sgpr = (payload.flags & 1u) != 0u;
             up.uses_simdgroup_32 = (payload.flags & 2u) != 0u;
             up.uses_grid_tiles = (payload.flags & 4u) != 0u;
+            up.bindings = gm::native::mtl::unpack_bindings(payload);
+            if (!up.bindings) return false;
             std::string uerr;
             std::lock_guard<std::mutex> runLock(_core->runnerMutex);
             if (_core->runner && _core->runner->is_initialized() &&
@@ -2334,6 +2337,7 @@ supportIndirectCommandBuffers:supportIcb
                             (uploadDesc.uses_simdgroup_32 ? 2u : 0u) |
                             (uploadDesc.uses_grid_tiles ? 4u : 0u) |
                             (partial ? 16u : 0u);
+            payload.bindings = uploadDesc.bindings->to_words();
             payload.local_size[0] = ls[0];
             payload.local_size[1] = ls[1];
             payload.local_size[2] = ls[2];
@@ -2393,6 +2397,10 @@ supportIndirectCommandBuffers:supportIcb
     _wmmaVariants.emplace(key, compiled);
     outKernel = std::move(compiled);
     return YES;
+}
+
+- (const std::shared_ptr<const gm::native::NativeKernelBindings> &)gmBindings {
+    return _defaultKernel.bindings;
 }
 
 - (GarnetNativeFunction *)gmFunction {

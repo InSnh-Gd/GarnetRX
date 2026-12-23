@@ -143,6 +143,11 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     gm::native::IoAccelVramSurfaceState _ioAccelState;
     std::mutex _ioAccelStateMu;
     BOOL _isIoSurfaceHostImport;
+    /* CPU mirror of an IOSurface (root texture only). */
+    std::mutex _iosMirrorMu;
+    uint32_t _iosMirrorWrites; /* GPU writes not copied to the surface yet */
+    uint32_t _iosMirrorSeed;   /* surface seed the mirror matches */
+    BOOL _iosMirrorSynced;
     gm::native::NativePurgeableTracker _purgeableState;
     std::mutex _purgeableMu;
 }
@@ -710,7 +715,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 
     /* Compute authoritative GFX12 ac_surface layout via Mesa libaddrlib when available. */
     const gm::native::NativeTextureDesc surfDesc = make_native_tex_desc(_desc);
-    if (core->surfaceCtxReady) {
+    if (core->surfaceCtxReady && _desc.texture_type != gm::native::mtl::MtlTextureType::TexBuffer) {
         if (!core->surfaceCtx.compute_layout(surfDesc, _surfaceLayout, err)) {
             if (_iosurface) {
                 CFRelease(_iosurface);
@@ -967,7 +972,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         }
         return nil;
     }
-    if (core->surfaceCtxReady) {
+    if (core->surfaceCtxReady && _desc.texture_type != gm::native::mtl::MtlTextureType::TexBuffer) {
         gm::native::NativeTextureDesc surfDesc = make_native_tex_desc(_desc);
         /* Mixed MTLHeap sub-allocations share one backing BO without per-range PTE.DCC. */
         surfDesc.allow_dcc = false;
@@ -1066,18 +1071,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         }
         _swizzle = reqSwz;
     }
-    /* Texture-buffer views without full buffer-texture descriptor wiring fail closed. */
-    if (in.texture_type == static_cast<uint64_t>(MTLTextureTypeTextureBuffer)) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(1, @"buffer-backed MTLTextureTypeTextureBuffer unsupported");
-        }
-        return nil;
-    }
-
+    const bool texelBuffer = in.texture_type == static_cast<uint64_t>(MTLTextureTypeTextureBuffer);
     std::string err;
     const auto vst = gm::native::mtl::validate_texture_desc(in, core->maxWorkingSetBytes, _desc, err);
     if (vst != gm::native::mtl::MtlStatus::Ok ||
-        _desc.texture_type != gm::native::mtl::MtlTextureType::Tex2D ||
+        (_desc.texture_type != gm::native::mtl::MtlTextureType::Tex2D && !texelBuffer) ||
         _desc.mipmap_levels != 1u || _desc.array_length != 1u || _desc.bpe == 0u) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
@@ -1087,6 +1085,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return nil;
     }
     const uint64_t minRow = static_cast<uint64_t>(_desc.width) * _desc.bpe;
+    if (texelBuffer && !bytesPerRow) bytesPerRow = minRow;
     if (bytesPerRow < minRow || (bytesPerRow % _desc.bpe) != 0u || _desc.height == 0u) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(5, @"invalid buffer texture bytesPerRow");
@@ -1119,6 +1118,21 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _linearLayout.mips = {mip};
     _linearLayout.slice_stride_bytes = mip.slice_bytes;
     _linearLayout.total_bytes = mip.slice_bytes;
+
+    if (!texelBuffer && core->surfaceCtxReady) {
+        gm::native::NativeTextureDesc surface = make_native_tex_desc(_desc);
+        surface.linear = true;
+        surface.allow_dcc = false;
+        if (!core->surfaceCtx.compute_layout(surface, _surfaceLayout, err)) {
+            if (error) *error = gm::native::mtl::make_native_objc_error(4, @"buffer texture layout unavailable");
+            return nil;
+        }
+        /* The caller, not the surface library, chose the row pitch. */
+        _surfaceLayout.surf_pitch = static_cast<uint32_t>(bytesPerRow / _desc.bpe);
+        _surfaceLayout.surf_size = _surfaceLayout.surf_slice_size = _surfaceLayout.total_size = mip.slice_bytes;
+        _surfaceLayout.gfx12_dcc_enabled = false;
+        _surfaceLayout.dcc_max_compressed_block_size = 0u;
+    }
 
     _core = std::move(core);
     _device = device;
@@ -1299,6 +1313,18 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         std::memcpy(outDesc8, _cachedSqImgRsrc, sizeof(_cachedSqImgRsrc));
         return YES;
     }
+    if (_core && _desc.texture_type == gm::native::mtl::MtlTextureType::TexBuffer) {
+        std::string detail;
+        if (!_core->surfaceCtx.build_buffer_texture_descriptor(to_surface_pixel_format(_desc.pixel_format),
+                                                               [self gmBaseGpuVA], _desc.width, _cachedSqImgRsrc,
+                                                               detail)) {
+            if (error) *error = gm::native::mtl::make_native_objc_error(4, @(detail.c_str()));
+            return NO;
+        }
+        _hasCachedSqImgRsrc = YES;
+        std::memcpy(outDesc8, _cachedSqImgRsrc, sizeof(_cachedSqImgRsrc));
+        return YES;
+    }
     if (!_core || !_core->surfaceCtxReady || !_surfaceLayout.valid) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
@@ -1451,6 +1477,28 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     return YES;
 }
 
+- (void)gmBeginIoSurfaceUse:(BOOL)write overwrite:(BOOL)overwrite {
+    GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+    if (!root->_hasIoSurface || root->_isIoSurfaceHostImport) return;
+    if (root->_isIoAccelVram) {
+        (void)[root gmSyncIoAccelSeedWithSkipPageon:overwrite forWrite:write error:nil];
+        return;
+    }
+    std::lock_guard<std::mutex> lock(root->_iosMirrorMu);
+    /* A pending GPU write makes the mirror newer than the surface. */
+    if (!overwrite && !root->_iosMirrorWrites &&
+        (!root->_iosMirrorSynced || root->_iosMirrorSeed != IOSurfaceGetSeed(root->_iosurface)))
+        (void)[root gmSyncFromIoSurfaceWithError:nil];
+    if (write) ++root->_iosMirrorWrites;
+}
+
+- (void)gmAbandonIoSurfaceWrite {
+    GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+    std::lock_guard<std::mutex> lock(root->_iosMirrorMu);
+    if (root->_iosMirrorWrites) --root->_iosMirrorWrites;
+    root->_iosMirrorSynced = NO;
+}
+
 - (BOOL)gmSyncFromIoSurfaceWithError:(NSError * _Nullable * _Nullable)error {
     if ([self gmIsIoAccelVram]) {
         return [self gmSyncIoAccelSeedWithSkipPageon:NO forWrite:NO error:error];
@@ -1461,6 +1509,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if (!_hasIoSurface || !_iosurface || !_bo.cpu || _linearLayout.mips.empty()) {
         return NO;
     }
+    const uint32_t seed = IOSurfaceGetSeed(_iosurface);
     if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(4, @"IOSurfaceLock(read) failed");
@@ -1486,6 +1535,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                         static_cast<size_t>(rowBytes));
         }
         cpu_barrier_release();
+        GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+        root->_iosMirrorSeed = seed;
+        root->_iosMirrorSynced = YES;
     }
     IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, nullptr);
     if (!boundsOk && error) {
@@ -1548,6 +1600,13 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         }
     }
     IOSurfaceUnlock(_iosurface, 0, nullptr);
+    {
+        GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+        std::lock_guard<std::mutex> lock(root->_iosMirrorMu);
+        if (root->_iosMirrorWrites) --root->_iosMirrorWrites;
+        root->_iosMirrorSeed = IOSurfaceGetSeed(_iosurface);
+        root->_iosMirrorSynced = boundsOk ? YES : NO;
+    }
     if (!boundsOk && error) {
         *error = gm::native::mtl::make_native_objc_error(5, @"IOSurface locked plane bounds invalid");
     }
@@ -2317,6 +2376,31 @@ static NSError *encode_depth_copy(GarnetNativeCommandBuffer *cmd,
 
 static constexpr uint64_t kAsyncBlitTimeoutNs = 10000000000ull;
 
+/* The copy must read what the CPU last stored in a shared surface. */
+static void begin_copy_surfaces(GarnetNativeTexture *dst, const std::vector<id> &used) {
+    for (id object : used) {
+        if (object != dst && [object isKindOfClass:GarnetNativeTexture.class])
+            [(GarnetNativeTexture *)object gmBeginIoSurfaceUse:NO overwrite:NO];
+    }
+    [dst gmBeginIoSurfaceUse:YES overwrite:NO];
+}
+
+static void finish_copy_surfaces(GarnetNativeTexture *dst, bool submitted, RenderPassSubmitOut &out) {
+    if (!dst || ![dst gmHasIoSurface]) return;
+    if (!submitted) {
+        [dst gmAbandonIoSurfaceWrite];
+        return;
+    }
+    out.post_retire_block = [^(BOOL confirmed) {
+        if (confirmed) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            [dst gmSyncToIoSurfaceWithError:nil];
+        } else {
+            [dst gmAbandonIoSurfaceWrite];
+        }
+    } copy];
+}
+
 static NSError *submit_tiled_copy_async(GarnetDeviceCore &core,
                                         const hybrid::TiledSdmaPacket &packet,
                                         GarnetNativeTexture *syncDst,
@@ -2324,22 +2408,14 @@ static NSError *submit_tiled_copy_async(GarnetDeviceCore &core,
                                         RenderPassSubmitOut &out) {
     uint64_t seq = 0ull;
     NativeSubmitResult res;
+    begin_copy_surfaces(syncDst, retained);
     {
         std::lock_guard<std::mutex> lock(core.runnerMutex);
         res = core.runner->run_sdma_tiled_sub_window_async(packet, kAsyncBlitTimeoutNs, seq);
     }
     out.retained_objects = std::move(retained);
-    if (seq != 0ull) {
-        out.ticket = {gm::native::PendingGpuEngine::Sdma, seq, 0ull};
-        if (syncDst && [syncDst gmHasIoSurface]) {
-            out.post_retire_block = [^(BOOL confirmed) {
-                if (confirmed) {
-                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                    [syncDst gmSyncToIoSurfaceWithError:nil];
-                }
-            } copy];
-        }
-    }
+    if (seq != 0ull) out.ticket = {gm::native::PendingGpuEngine::Sdma, seq, 0ull};
+    finish_copy_surfaces(syncDst, seq != 0ull, out);
     if (!res.ok) {
         return make_native_objc_error(4, [NSString stringWithFormat:@"SDMA tiled copy failed: %s",
                                                                     res.error.c_str()]);
@@ -2360,8 +2436,15 @@ static NSError *submit_linear_2d_or_rows_async(
     std::vector<id> retained,
     const char *label,
     RenderPassSubmitOut &out) {
+    begin_copy_surfaces(syncDst, retained);
     out.retained_objects = std::move(retained);
     uint64_t lastSeq = 0ull;
+    struct Finish {
+        GarnetNativeTexture *dst;
+        const uint64_t &seq;
+        RenderPassSubmitOut &out;
+        ~Finish() { finish_copy_surfaces(dst, seq != 0ull, out); }
+    } finish{syncDst, lastSeq, out};
     hybrid::LinearSdmaPacket pkt{};
     if (subWinOp && hybrid::build_linear_sub_window_packet(*subWinOp, pkt)) {
         NativeSubmitResult res;
@@ -2409,17 +2492,7 @@ static NSError *submit_linear_2d_or_rows_async(
             }
         }
     }
-    if (syncDst) {
-        [syncDst gmInvalidateHiZ];
-        if (lastSeq != 0ull && [syncDst gmHasIoSurface]) {
-            out.post_retire_block = [^(BOOL confirmed) {
-                if (confirmed) {
-                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                    [syncDst gmSyncToIoSurfaceWithError:nil];
-                }
-            } copy];
-        }
-    }
+    if (syncDst) [syncDst gmInvalidateHiZ];
     return nil;
 }
 

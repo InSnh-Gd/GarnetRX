@@ -124,6 +124,25 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
  * GarnetNativeRenderCommandEncoder
  * ------------------------------------------------------------------------- */
 
+namespace {
+/* Shared surfaces a pass writes. Any not published when the pass gives up are released. */
+struct IoSurfaceWrites {
+    std::vector<GarnetNativeTexture *> textures;
+    void begin(GarnetNativeTexture *tex, bool overwrite) {
+        if (![tex gmHasIoSurface]) return;
+        [tex gmBeginIoSurfaceUse:YES overwrite:overwrite];
+        textures.push_back(tex);
+    }
+    void publish() {
+        for (GarnetNativeTexture *tex : textures) [tex gmSyncToIoSurfaceWithError:nil];
+        textures.clear();
+    }
+    ~IoSurfaceWrites() {
+        for (GarnetNativeTexture *tex : textures) [tex gmAbandonIoSurfaceWrite];
+    }
+};
+} // namespace
+
 @implementation GarnetNativeRenderCommandEncoder
 
 - (nullable instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
@@ -1976,6 +1995,13 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         }
         const auto &draws = pools->draws;
 
+        IoSurfaceWrites surfaceWrites;
+        for (const auto &ct : colors) {
+            if (!ct.enabled) continue;
+            surfaceWrites.begin(ct.texture, ct.loadAction == MTLLoadActionClear);
+            if (ct.needsResolve) surfaceWrites.begin(ct.resolveTexture, true);
+        }
+
         /* 1. Determine GPU clears needed (tiled/MSAA color targets, depth, stencil)
          *    and run fast CPU clears for 1x linear color targets. */
         uint8_t gpuClearColorMask = 0u;
@@ -2062,11 +2088,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                                       static_cast<unsigned>(ws)]);
                 }
             }
-            for (const auto &ct : colors) {
-                if (ct.enabled && ct.texture && [ct.texture gmHasIoSurface]) {
-                    [ct.texture gmSyncToIoSurfaceWithError:nil];
-                }
-            }
+            surfaceWrites.publish();
             return nil;
         }
 
@@ -2165,35 +2187,24 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                                       static_cast<unsigned>(ws)]);
                 }
             }
-            for (const auto &ct : colors) {
-                if (ct.enabled && ct.texture && [ct.texture gmHasIoSurface]) {
-                    [ct.texture gmSyncToIoSurfaceWithError:nil];
-                }
-            }
+            surfaceWrites.publish();
             return nil;
         }
 
-        /* Prepare ioaccel_vram textures outside gfxMutex: SYNC_SEED (SKIP_PAGEON on full Clear/Resolve)
-         * and collect PAGEON_DONE -> GL2_INV propagation before encoding the GFX IB. */
+        /* Bring sampled shared surfaces up to date outside gfxMutex and collect PAGEON_DONE -> GL2_INV propagation before encoding the GFX IB. */
         bool ioAccelNeedsGl2Inv = false;
         for (const auto &ct : colors) {
-            if (ct.enabled && ct.texture && [ct.texture gmIsIoAccelVram]) {
-                const BOOL skipP = (ct.loadAction == MTLLoadActionClear) ? YES : NO;
-                [ct.texture gmSyncIoAccelSeedWithSkipPageon:skipP forWrite:YES error:nil];
-                if ([ct.texture gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
-            }
-            if (ct.enabled && ct.needsResolve && ct.resolveTexture && [ct.resolveTexture gmIsIoAccelVram]) {
-                [ct.resolveTexture gmSyncIoAccelSeedWithSkipPageon:YES forWrite:YES error:nil];
-                if ([ct.resolveTexture gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
-            }
+            if (ct.enabled && [ct.texture gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
+            if (ct.enabled && ct.needsResolve && [ct.resolveTexture gmConsumeIoAccelNeedsGl2Inv])
+                ioAccelNeedsGl2Inv = true;
         }
         auto syncIoSampledSlice = [&](gm::native::RenderSliceRange rng) {
             const uint32_t tc = pools->texPool.slice_count(rng);
             const auto *tp = pools->texPool.slice_data(rng);
             for (uint32_t ti = 0u; ti < tc; ++ti) {
                 GarnetNativeTexture *stex = tp[ti].second;
-                if (stex && [stex gmIsIoAccelVram]) {
-                    [stex gmSyncIoAccelSeedWithSkipPageon:NO forWrite:NO error:nil];
+                if (stex && [stex gmHasIoSurface]) {
+                    [stex gmBeginIoSurfaceUse:NO overwrite:NO];
                     if ([stex gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
                 }
             }
@@ -2487,6 +2498,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             const bool hasGfxDraw = (firstDrawIdx < draws.size());
             const RecordedDraw &firstDraw = hasGfxDraw ? draws[firstDrawIdx] : draws[0];
             gm::native::NativeGfxSubpassSpec msp;
+            const uint64_t heapVal = core->resourceHeap.user_value(zeroPageVA);
             msp.screen_scissor = {0u, 0u, targetW, targetH};
             msp.initial_viewport = hasGfxDraw
                 ? firstDraw.viewport
@@ -2654,11 +2666,14 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     std::memcpy(tStBytes + GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE, numWg, sizeof(numWg));
                     std::memcpy(tStBytes + GM_NATIVE_STAGE_TABLE_LOCAL_SIZE_BASE, localSz, sizeof(localSz));
                     uint32_t packedTileSgprs = 0u;
+                    const auto tileBindings = [[rd.tilePipeline gmComputePipeline] gmBindings];
                     const uint32_t numTileBufs = std::min<uint32_t>(
                         static_cast<uint32_t>(gm::native::mtl::kMaxBufferBindings),
                         GM_NATIVE_STAGE_TABLE_MAX_BUFFERS);
                     if (!gm_native_pack_inline_user_sgprs(
-                            tStVA, tStVA + GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE,
+                            tStVA,
+                            tileBindings && tileBindings->uses_heap
+                                ? heapVal : tStVA + GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE,
                             tcall.tile_plan.inline_buffer_mask, rd.vsBufVAs, numTileBufs,
                             zeroPageVA, tcall.tile_req.user_data, &packedTileSgprs)) {
                         return gm::native::mtl::make_native_objc_error(
@@ -2788,8 +2803,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         call.task_user_data = {
                             static_cast<uint32_t>(objStVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(objStVA >> 32),
-                            static_cast<uint32_t>(zeroPageVA & 0xFFFFFFFFull),
-                            static_cast<uint32_t>(zeroPageVA >> 32),
+                            static_cast<uint32_t>(heapVal & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(heapVal >> 32),
                             static_cast<uint32_t>(taskRingOffVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(taskRingOffVA >> 32),
                             static_cast<uint32_t>(nwgVA & 0xFFFFFFFFull),
@@ -2862,8 +2877,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         call.gs_user_data = {
                             static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(vsStVA >> 32),
-                            static_cast<uint32_t>(zeroPageVA & 0xFFFFFFFFull),
-                            static_cast<uint32_t>(zeroPageVA >> 32),
+                            static_cast<uint32_t>(heapVal & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(heapVal >> 32),
                             static_cast<uint32_t>(meshNwgVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(meshNwgVA >> 32),
                             static_cast<uint32_t>(di),
@@ -2899,15 +2914,16 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         call.gs_user_data = {
                             static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(vsStVA >> 32),
-                            0u, 0u,
+                            static_cast<uint32_t>(heapVal & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(heapVal >> 32),
                             call.tess_offchip_layout,
                             0u,
                         };
                     } else {
                         call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull));
                         call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA >> 32));
-                        call.gs_user_data.push_back(0u);
-                        call.gs_user_data.push_back(0u);
+                        call.gs_user_data.push_back(static_cast<uint32_t>(heapVal & 0xFFFFFFFFull));
+                        call.gs_user_data.push_back(static_cast<uint32_t>(heapVal >> 32));
                         call.gs_user_data.push_back(static_cast<uint32_t>(call.base_vertex));
                         call.gs_user_data.push_back(call.base_instance);
                         call.gs_user_data.push_back(static_cast<uint32_t>(di));
@@ -2958,8 +2974,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         call.ps_user_start = 0u;
                         call.ps_user_data.push_back(static_cast<uint32_t>(fsStVA & 0xFFFFFFFFull));
                         call.ps_user_data.push_back(static_cast<uint32_t>(fsStVA >> 32));
-                        call.ps_user_data.push_back(0u);
-                        call.ps_user_data.push_back(0u);
+                        call.ps_user_data.push_back(static_cast<uint32_t>(heapVal & 0xFFFFFFFFull));
+                        call.ps_user_data.push_back(static_cast<uint32_t>(heapVal >> 32));
                         const uint8_t fsInCnt = rd.meshPipeline
                                                     ? [rd.meshPipeline gmFsInlineCount]
                                                     : [rd.pipeline gmFsInlineCount];
@@ -3094,20 +3110,14 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
                     /* Retain every ObjC resource referenced by this in-flight render pass
                      * until gmFinishWithError: confirms GPU retirement. */
-                    std::vector<GarnetNativeTexture *> ioSyncTextures;
+                    const std::vector<GarnetNativeTexture *> ioSyncTextures = surfaceWrites.textures;
                     for (const auto &ct : colors) {
                         if (!ct.enabled) continue;
                         if (ct.texture) {
                             submitOut.retained_objects.push_back(ct.texture);
-                            if ([ct.texture gmHasIoSurface]) {
-                                ioSyncTextures.push_back(ct.texture);
-                            }
                         }
                         if (ct.needsResolve && ct.resolveTexture) {
                             submitOut.retained_objects.push_back(ct.resolveTexture);
-                            if ([ct.resolveTexture gmHasIoSurface]) {
-                                ioSyncTextures.push_back(ct.resolveTexture);
-                            }
                         }
                     }
                     if (depthTex) submitOut.retained_objects.push_back(depthTex);
@@ -3155,9 +3165,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                             for (GarnetNativeTexture *tex : ioSyncTextures) {
                                 [tex gmSyncToIoSurfaceWithError:nil];
                             }
-                        } else if (asyncOcc) {
+                        } else {
+                            for (GarnetNativeTexture *tex : ioSyncTextures) [tex gmAbandonIoSurfaceWrite];
                             /* Never free scratch VRAM while GPU retirement is unconfirmed. */
-                            asyncOcc->scratchBo = {};
+                            if (asyncOcc) asyncOcc->scratchBo = {};
                         }
                         std::lock_guard<std::mutex> gLock(asyncCore->gfxMutex);
                         asyncCore->renderArenaPool.release(asyncLease, confirmed != NO);
@@ -3168,6 +3179,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         4, [NSString stringWithFormat:@"GFX12 async batched render pass failed: %s", res.error.c_str()]);
                 }
                 if (gfxSeq != 0ull || res.comp_seqno != 0ull || res.retirement_unconfirmed) {
+                    surfaceWrites.textures.clear(); /* the retire block publishes them */
                     return nil;
                 }
                 /* Confirmed deferred submit (res.ok && seqno==0): fall through to mark
@@ -3189,14 +3201,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
         /* 5. Sync IOSurface-backed render targets and resolve targets back to host (sync path). */
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        for (const auto &ct : colors) {
-            if (ct.enabled && ct.texture && [ct.texture gmHasIoSurface]) {
-                [ct.texture gmSyncToIoSurfaceWithError:nil];
-            }
-            if (ct.enabled && ct.needsResolve && ct.resolveTexture && [ct.resolveTexture gmHasIoSurface]) {
-                [ct.resolveTexture gmSyncToIoSurfaceWithError:nil];
-            }
-        }
+        surfaceWrites.publish();
         return nil;
     } hasTaskDraws:(hasTaskDraws ? YES : NO)];
 
