@@ -290,6 +290,8 @@ static VkResult scan_nals(uint32_t fourcc, const uint8_t *data, size_t bytes, ui
             }
         } else {
             if (nalLen < 2u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            /* H.265 7.4.2.2: enhancement layers are ignored, as are reserved types (no branch below takes them). */
+            if ((nal[0] & 1u) || (nal[1] >> 3)) continue;
             const uint8_t t = (nal[0] >> 1) & 0x3fu;
             if (t == 32u) {
                 if (out->vpsCnt < GARNET_VT_H265_MAX_VPS) {
@@ -306,7 +308,7 @@ static VkResult scan_nals(uint32_t fourcc, const uint8_t *data, size_t bytes, ui
                     out->pps[out->ppsCnt] = nal;
                     out->ppsSz[out->ppsCnt++] = nalLen;
                 }
-            } else if (t < 32u) {
+            } else if (t <= 9u || (t >= 16u && t <= 21u)) {
                 if (out->sliceCnt >= GARNET_VT_ENGINE_MAX_SLICES) return VK_INCOMPLETE;
                 out->slices[out->sliceCnt] = nal;
                 out->sliceSz[out->sliceCnt++] = nalLen;

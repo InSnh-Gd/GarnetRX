@@ -3795,6 +3795,14 @@ static void test_unknown_nal_units_are_ignored(void) {
         assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sample, pos, out, sizeof(out), offsets, 8,
                                          &written, &slices) == VK_SUCCESS);
         assert(slices == 1 && written == avcBytes + 4);
+        struct garnet_vt_h264_parameters *current = calloc(1, sizeof(*current));
+        struct garnet_vt_h264_inband_update *inband = calloc(1, sizeof(*inband));
+        assert(current && inband);
+        const VkResult inspected =
+            garnet_vt_h264_inspect_inband_sample(current, 4, test_mem_sample_reader, sample, pos, inband);
+        assert(inspected == VK_SUCCESS && !inband->hasParamSets && inband->hasIdr);
+        free(inband);
+        free(current);
     }
     const uint8_t partition[4] = {0x62u, 1, 2, 3};
     pos = append_avcc_nal(sample, 0, sizeof(sample), partition, sizeof(partition));
