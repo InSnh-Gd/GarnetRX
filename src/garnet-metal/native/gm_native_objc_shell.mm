@@ -281,6 +281,7 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
                   static_cast<uint64_t>(prof.num_cu);
     _core = std::move(core);
     _ready = YES;
+    gm_native_fx_install_hooks();
     return self;
 }
 

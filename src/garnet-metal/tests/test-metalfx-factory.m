@@ -261,6 +261,7 @@ static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     id<MTL4CommandBuffer> batch[1] = {m4Cmd};
     [m4Queue commit:batch count:1 options:opts];
     assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0);
+    if (fbErr) fprintf(stderr, "%s\n", fbErr.localizedDescription.UTF8String);
     assert(!fbErr);
 }
 

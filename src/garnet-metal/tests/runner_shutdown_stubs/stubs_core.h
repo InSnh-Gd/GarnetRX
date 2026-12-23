@@ -428,7 +428,6 @@ inline nir_shader *gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_opt
     return nullptr;
 }
 struct gm_fsr3_stage_table_map {
-    uint32_t ubo_ssbo_binding_offset = 128u;
     uint32_t sampled_image_slot_base = 32u;
     uint32_t storage_image_slot_base = 32u;
     uint32_t sampler_binding_base = 192u;
