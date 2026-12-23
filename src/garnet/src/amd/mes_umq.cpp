@@ -818,9 +818,11 @@ kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
         }
     }
     if (mkr != kIOReturnSuccess) {
-        unmapQueueGartPages(qb.wptrGartPageMc, qb.rptrGartPageMc, /*retain=*/false);
-        freeVram(gmc, qb.mqdGang, /*retain=*/false);
-        rollbackSlotAndProcCtx(/*retainProc=*/false);
+        // A timed-out ADD_QUEUE can still execute later, so its MQD, contexts and GART pages stay allocated.
+        const bool maybeMapped = !gfxGuardFailed && mkr == kIOReturnTimeout;
+        unmapQueueGartPages(qb.wptrGartPageMc, qb.rptrGartPageMc, maybeMapped);
+        freeVram(gmc, qb.mqdGang, maybeMapped);
+        rollbackSlotAndProcCtx(maybeMapped);
         out->status = gfxGuardFailed ? GARNET_UMQ_ERR_ABORTED : static_cast<uint32_t>(mkr);
         return mkr;
     }
