@@ -2,6 +2,7 @@
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
+#include <assert.h>
 #include <vulkan/vulkan.h>
 
 #include "mock_vulkan_log.h"
@@ -1209,7 +1210,8 @@ static void exec_cmd_entry(mock_device *dev, const mock_cmd_entry *e) {
             mock_buffer *buf = to_image ? e->src_buf : e->dst_buf;
             const VkImageSubresourceLayers *sub = &e->bic.imageSubresource;
             const VkExtent3D x = e->bic.imageExtent;
-            uint8_t *linear = buf && buf->mem ? buf->mem->data + buf->mem_offset : NULL;
+            assert(e->bic.bufferOffset % img->elem_size == 0u); /* Vulkan requires a whole number of texels */
+            uint8_t *linear = buf && buf->mem ? buf->mem->data + buf->mem_offset + e->bic.bufferOffset : NULL;
             for (uint32_t z = 0u; linear && z < x.depth * sub->layerCount; ++z) {
                 for (uint32_t y = 0u; y < x.height; ++y) {
                     uint8_t *texels = image_row(img, sub, e->bic.imageOffset, x, z, y);

@@ -1353,6 +1353,152 @@ static uint8_t *constant_word(uint8_t *spv, size_t len, uint32_t value) {
     return NULL;
 }
 
+static void test_dispatch_table(cl_platform_id platform, cl_device_id dev) {
+    /* the ICD loader calls through the table without looking: an empty slot is a crash */
+    void *const *slots = *(void *const **)platform;
+    for (size_t i = 0u; i < sizeof(cl_icd_dispatch) / sizeof(void *); ++i) {
+        if (!slots[i]) fprintf(stderr, "empty dispatch slot %zu\n", i);
+        assert(slots[i] != NULL);
+    }
+
+    cl_int err = 0;
+    cl_context ctx = clCreateContext(NULL, 1u, &dev, NULL, NULL, &err);
+    cl_command_queue q = clCreateCommandQueue(ctx, dev, 0u, &err);
+    const cl_device_partition_property split[] = { 0x1086 /* equally */, 1, 0 };
+    cl_uint count = 7u;
+    assert(clCreateSubDevices(dev, split, 0u, NULL, &count) == CL_INVALID_VALUE);
+    assert(clCreateSubDevices(NULL, split, 0u, NULL, &count) == CL_INVALID_DEVICE);
+    err = 0;
+    assert(clCreateProgramWithBuiltInKernels(ctx, 1u, &dev, "none", &err) == NULL && err == CL_INVALID_VALUE);
+    err = 0;
+    assert(clCreatePipe(ctx, 0u, 4u, 4u, NULL, &err) == NULL && err == CL_INVALID_OPERATION);
+    assert(clSVMAlloc(ctx, 0u, 64u, 0u) == NULL);
+    clSVMFree(ctx, NULL);
+
+    cl_event ev = NULL;
+    assert(clEnqueueMarker(q, NULL) == CL_INVALID_VALUE);
+    assert(clEnqueueMarker(q, &ev) == CL_SUCCESS && ev != NULL);
+    assert(clEnqueueWaitForEvents(q, 1u, &ev) == CL_SUCCESS);
+    assert(clEnqueueWaitForEvents(q, 0u, NULL) == CL_INVALID_VALUE);
+    assert(clEnqueueBarrier(q) == CL_SUCCESS);
+    assert(clSetCommandQueueProperty(q, CL_QUEUE_PROFILING_ENABLE, CL_TRUE, NULL) == CL_INVALID_OPERATION);
+    assert(clReleaseEvent(ev) == CL_SUCCESS);
+    const cl_image_format r8 = { CL_R, CL_UNSIGNED_INT8 };
+    cl_mem flat = clCreateImage2D(ctx, CL_MEM_READ_WRITE, &r8, 4u, 2u, 0u, NULL, &err);
+    cl_mem deep = clCreateImage3D(ctx, CL_MEM_READ_WRITE, &r8, 4u, 2u, 3u, 0u, 0u, NULL, &err);
+    size_t depth = 0u;
+    assert(flat != NULL && deep != NULL);
+    assert(clGetImageInfo(deep, CL_IMAGE_DEPTH, sizeof(depth), &depth, NULL) == CL_SUCCESS && depth == 3u);
+    assert(clReleaseMemObject(flat) == CL_SUCCESS && clReleaseMemObject(deep) == CL_SUCCESS);
+    assert(clReleaseCommandQueue(q) == CL_SUCCESS && clReleaseContext(ctx) == CL_SUCCESS);
+    printf("[PASS] test_dispatch_table\n");
+}
+
+/* fills one texel and compares its bytes */
+static void expect_fill(cl_context ctx, cl_command_queue q, cl_channel_order order, cl_channel_type type,
+                        const void *color, const void *want, size_t bytes) {
+    const cl_image_format fmt = { order, type };
+    const size_t zero[3] = { 0u, 0u, 0u }, one[3] = { 1u, 1u, 1u };
+    cl_mem img = clCreateImage2D(ctx, CL_MEM_READ_WRITE, &fmt, 2u, 2u, 0u, NULL, NULL);
+    assert(img != NULL);
+    uint8_t got[16] = { 0 };
+    assert(clEnqueueFillImage(q, img, color, zero, one, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(clEnqueueReadImage(q, img, CL_TRUE, zero, one, 0u, 0u, got, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(memcmp(got, want, bytes) == 0);
+    assert(clReleaseMemObject(img) == CL_SUCCESS);
+}
+
+static void test_image_commands(cl_device_id dev) {
+    cl_int err = 0;
+    cl_context ctx = clCreateContext(NULL, 1u, &dev, NULL, NULL, &err);
+    cl_command_queue q = clCreateCommandQueue(ctx, dev, 0u, &err);
+    assert(ctx != NULL && q != NULL);
+
+    const float color[4] = { 0.5f, 2.0f, -1.0f, 1.0f };
+    expect_fill(ctx, q, CL_RGBA, CL_UNORM_INT8, color, (const uint8_t[]){ 128, 255, 0, 255 }, 4u);
+    expect_fill(ctx, q, CL_BGRA, CL_UNORM_INT8, color, (const uint8_t[]){ 0, 255, 128, 255 }, 4u);
+    expect_fill(ctx, q, CL_RG, CL_FLOAT, color, color, 8u);
+    const float halves[4] = { 1.0f, 65536.0f, 0x1.8p-24f, -0x1.ff8p-15f };
+    expect_fill(ctx, q, CL_RGBA, CL_HALF_FLOAT, halves, (const uint16_t[]){ 0x3c00, 0x7c00, 0x0002, 0x83ff }, 8u);
+    const cl_int ints[4] = { -200, 100, 300, -1 };
+    expect_fill(ctx, q, CL_RGBA, CL_SIGNED_INT8, ints, (const int8_t[]){ -128, 100, 127, -1 }, 4u);
+    expect_fill(ctx, q, CL_RGBA, CL_SIGNED_INT32, ints, ints, 16u);
+    const cl_uint uints[4] = { 300u, 7u, 0u, 255u };
+    expect_fill(ctx, q, CL_RGBA, CL_UNSIGNED_INT8, uints, (const uint8_t[]){ 255, 7, 0, 255 }, 4u);
+
+    /* 4x3x2, texel value = its index + 1 */
+    const cl_image_format r32 = { CL_R, CL_UNSIGNED_INT32 };
+    cl_uint texels[24], got[24];
+    for (cl_uint i = 0u; i < 24u; ++i) texels[i] = i + 1u;
+    cl_mem img = clCreateImage3D(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, &r32, 4u, 3u, 2u, 0u, 0u, texels, &err);
+    assert(img != NULL);
+    uint8_t zeros[512] = { 0 };
+    cl_mem buf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(zeros), zeros, &err);
+    const size_t at[3] = { 1u, 1u, 0u }, box[3] = { 2u, 2u, 2u };
+    const cl_uint boxed[8] = { 6u, 7u, 10u, 11u, 18u, 19u, 22u, 23u };
+    for (size_t offset = 32u; offset <= 33u; ++offset) { /* Vulkan cannot copy to the second offset directly */
+        assert(clEnqueueCopyImageToBuffer(q, img, buf, at, box, offset, 0u, NULL, NULL) == CL_SUCCESS);
+        assert(clEnqueueReadBuffer(q, buf, CL_TRUE, offset, sizeof(boxed), got, 0u, NULL, NULL) == CL_SUCCESS);
+        assert(memcmp(got, boxed, sizeof(boxed)) == 0);
+    }
+    assert(clEnqueueCopyImageToBuffer(q, img, buf, at, box, sizeof(zeros) - 31u, 0u, NULL, NULL) == CL_INVALID_VALUE);
+    const cl_buffer_region upper = { 256u, 64u };
+    cl_mem sub = clCreateSubBuffer(buf, 0u, CL_BUFFER_CREATE_TYPE_REGION, &upper, &err);
+    assert(sub != NULL);
+    const cl_uint fresh[8] = { 91u, 92u, 93u, 94u, 95u, 96u, 97u, 98u };
+    const size_t zero[3] = { 0u, 0u, 0u }, all[3] = { 4u, 3u, 2u };
+    for (size_t offset = 4u; offset <= 5u; ++offset) {
+        cl_uint fill = 0u;
+        assert(clEnqueueFillImage(q, img, &fill, zero, all, 0u, NULL, NULL) == CL_SUCCESS);
+        assert(clEnqueueWriteBuffer(q, sub, CL_TRUE, offset, sizeof(fresh), fresh, 0u, NULL, NULL) == CL_SUCCESS);
+        assert(clEnqueueCopyBufferToImage(q, sub, img, offset, at, box, 0u, NULL, NULL) == CL_SUCCESS);
+        assert(clEnqueueReadImage(q, img, CL_TRUE, at, box, 0u, 0u, got, 0u, NULL, NULL) == CL_SUCCESS);
+        assert(memcmp(got, fresh, sizeof(fresh)) == 0);
+        assert(clEnqueueReadImage(q, img, CL_TRUE, zero, all, 0u, 0u, got, 0u, NULL, NULL) == CL_SUCCESS);
+        assert(got[0] == 0u && got[3] == 0u && got[5] == 91u);
+    }
+
+    /* mapping: read what is there, write back only the mapped box */
+    size_t row = 0u, slice = 0u;
+    assert(clEnqueueWriteImage(q, img, CL_TRUE, zero, all, 0u, 0u, texels, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(clEnqueueMapImage(q, img, CL_TRUE, CL_MAP_READ, at, box, &row, NULL, 0u, NULL, NULL, &err) == NULL);
+    assert(err == CL_INVALID_VALUE); /* a 3D image needs somewhere to put the slice pitch */
+    uint8_t *map = (uint8_t *)clEnqueueMapImage(q, img, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, at, box, &row, &slice, 0u,
+                                                NULL, NULL, &err);
+    assert(map != NULL && err == CL_SUCCESS && row >= 8u && slice >= 2u * row);
+    cl_uint *last = (cl_uint *)(void *)(map + slice + row + 4u);
+    assert(*(cl_uint *)(void *)map == 6u && *last == 23u);
+    *last = 77u;
+    assert(clEnqueueUnmapMemObject(q, img, map, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(clEnqueueReadImage(q, img, CL_TRUE, zero, all, 0u, 0u, got, 0u, NULL, NULL) == CL_SUCCESS);
+    for (cl_uint i = 0u; i < 24u; ++i) assert(got[i] == (i == 22u ? 77u : i + 1u));
+
+    /* an image over host memory maps to that memory, at its pitches */
+    cl_uint host[2 * 8] = { 0u };
+    cl_image_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.image_type = CL_MEM_OBJECT_IMAGE2D;
+    desc.image_width = 4u;
+    desc.image_height = 2u;
+    desc.image_row_pitch = 32u;
+    cl_mem over = clCreateImage(ctx, CL_MEM_READ_WRITE | CL_MEM_USE_HOST_PTR, &r32, &desc, host, &err);
+    assert(over != NULL);
+    const size_t plane[3] = { 4u, 2u, 1u }, corner[3] = { 1u, 1u, 0u }, one[3] = { 1u, 1u, 1u };
+    const cl_uint nine = 9u;
+    assert(clEnqueueFillImage(q, over, &nine, zero, plane, 0u, NULL, NULL) == CL_SUCCESS);
+    slice = 1u;
+    map = (uint8_t *)clEnqueueMapImage(q, over, CL_TRUE, CL_MAP_READ, corner, one, &row, &slice, 0u, NULL, NULL, &err);
+    assert(map == (uint8_t *)&host[9] && row == 32u && slice == 0u && host[9] == 9u);
+    assert(clEnqueueUnmapMemObject(q, over, map, 0u, NULL, NULL) == CL_SUCCESS);
+
+    cl_mem objects[] = { img, buf, sub, over };
+    assert(clEnqueueFillImage(q, buf, &nine, zero, plane, 0u, NULL, NULL) == CL_INVALID_MEM_OBJECT);
+    assert(clEnqueueFillImage(q, img, NULL, zero, all, 0u, NULL, NULL) == CL_INVALID_VALUE);
+    for (size_t i = 0u; i < 4u; ++i) assert(clReleaseMemObject(objects[i]) == CL_SUCCESS);
+    assert(clReleaseCommandQueue(q) == CL_SUCCESS && clReleaseContext(ctx) == CL_SUCCESS);
+    printf("[PASS] test_image_commands\n");
+}
+
 static void test_image_arrays(cl_device_id dev) {
     garnet_mock_last_view_type_fn view_type = (garnet_mock_last_view_type_fn)dlsym(
         dlopen(getenv("GARNET_OPENCL_VK_ICD"), RTLD_NOW), "garnet_mock_last_view_type");
@@ -1650,6 +1796,8 @@ int main(int argc, char **argv) {
     test_literal_samplers(dev);
     test_sampler_mask(dev);
     test_image_arrays(dev);
+    test_image_commands(dev);
+    test_dispatch_table(plat, dev);
     test_32bit_limits(dev);
 
     free(spv_bytes);

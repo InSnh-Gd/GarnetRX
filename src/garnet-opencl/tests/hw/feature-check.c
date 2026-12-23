@@ -291,6 +291,59 @@ static void sampled(cl_addressing_mode mode, cl_filter_mode filter, int y, int z
     }
 }
 
+/* Commands that move whole texels: the corner box of a 3D image or a layered one. */
+static void image_commands(const char *kind, cl_mem img) {
+    const size_t zero[3] = { 0u, 0u, 0u }, all[3] = { 4u, 4u, 4u };
+    const size_t at[3] = { 1u, 2u, 1u }, box[3] = { 3u, 2u, 3u };
+    float was[256], got[256], boxed[72];
+    char name[64];
+    check(clEnqueueReadImage(g_queue, img, CL_TRUE, zero, all, 0u, 0u, was, 0u, NULL, NULL) == CL_SUCCESS, "read image");
+    for (size_t n = 0u; n < 18u; ++n) {
+        const size_t x = 1u + n % 3u, y = 2u + n / 3u % 2u, z = 1u + n / 6u;
+        memcpy(boxed + 4u * n, was + 4u * (x + 4u * y + 16u * z), 16u);
+    }
+
+    cl_mem o = buffer(sizeof(boxed) + 32u, NULL);
+    for (size_t offset = 16u; offset <= 20u; offset += 4u) { /* on and off a texel boundary */
+        snprintf(name, sizeof(name), "%s to buffer at %zu", kind, offset);
+        check(clEnqueueCopyImageToBuffer(g_queue, img, o, at, box, offset, 0u, NULL, NULL) == CL_SUCCESS, name);
+        check(clEnqueueReadBuffer(g_queue, o, CL_TRUE, offset, sizeof(boxed), got, 0u, NULL, NULL) == CL_SUCCESS, name);
+        report(name, memcmp(got, boxed, sizeof(boxed)) == 0, "wrong texels");
+
+        const float color[4] = { 7.0f, -2.0f, 0.5f, 1.0f };
+        check(clEnqueueFillImage(g_queue, img, color, at, box, 0u, NULL, NULL) == CL_SUCCESS, "fill image");
+        check(clEnqueueReadImage(g_queue, img, CL_TRUE, zero, all, 0u, 0u, got, 0u, NULL, NULL) == CL_SUCCESS, "read image");
+        int ok = 1;
+        for (size_t n = 0u; n < 64u; ++n) {
+            const int inside = n % 4u >= 1u && n / 4u % 4u >= 2u && n / 16u >= 1u;
+            ok &= memcmp(got + 4u * n, inside ? color : was + 4u * n, 16u) == 0;
+        }
+        snprintf(name, sizeof(name), "%s fill", kind);
+        report(name, ok, "wrong texels");
+
+        snprintf(name, sizeof(name), "%s from buffer at %zu", kind, offset);
+        check(clEnqueueCopyBufferToImage(g_queue, o, img, offset, at, box, 0u, NULL, NULL) == CL_SUCCESS, name);
+        check(clEnqueueReadImage(g_queue, img, CL_TRUE, zero, all, 0u, 0u, got, 0u, NULL, NULL) == CL_SUCCESS, "read image");
+        report(name, memcmp(got, was, sizeof(was)) == 0, "wrong texels");
+    }
+    clReleaseMemObject(o);
+
+    size_t row = 0u, slice = 0u;
+    snprintf(name, sizeof(name), "%s map", kind);
+    char *map = clEnqueueMapImage(g_queue, img, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, at, box, &row, &slice, 0u, NULL,
+                                  NULL, NULL);
+    check(map != NULL, name);
+    if (!map) return;
+    float *texel = (float *)(void *)(map + 2u * slice + row + 2u * 16u); /* the last one of the image */
+    int ok = memcmp(texel, was + 4u * 63u, 16u) == 0;
+    texel[0] = 123.0f;
+    check(clEnqueueUnmapMemObject(g_queue, img, map, 0u, NULL, NULL) == CL_SUCCESS, "unmap image");
+    check(clEnqueueReadImage(g_queue, img, CL_TRUE, zero, all, 0u, 0u, got, 0u, NULL, NULL) == CL_SUCCESS, "read image");
+    ok &= got[252] == 123.0f;
+    got[252] = was[252];
+    report(name, ok && memcmp(got, was, sizeof(was)) == 0, "wrong texels");
+}
+
 static void images(void) {
     const cl_image_format fmt = { CL_RGBA, CL_FLOAT };
     float texels[4 * 4 * 4 * 4];
@@ -380,6 +433,8 @@ static void images(void) {
     o = buffer(64u * 16u, NULL);
     const arg layer_args[] = { ARG(layers), ARG(nearest), ARG(o) };
     if (run("image2d_layers", layer_args, 3u, 3u, range, NULL)) expect_floats("image2d_layers", o, texels, 256u, 0.0f);
+    image_commands("3D image", img3);
+    image_commands("layered image", layers);
     clReleaseSampler(nearest);
     clReleaseMemObject(img1);
     clReleaseMemObject(layers);

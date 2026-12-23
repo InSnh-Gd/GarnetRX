@@ -1240,6 +1240,7 @@ static uint32_t image_region(const garnet_vk_image *img, const size_t origin[3],
 typedef struct img_xfer_ctx {
     garnet_vk_image *img;
     VkBuffer staging;
+    uint64_t offset;
     size_t origin[3];
     size_t region[3];
     bool is_write;
@@ -1249,6 +1250,7 @@ static bool record_img_xfer(garnet_vk_device *dev, VkCommandBuffer cmd, void *ra
     const img_xfer_ctx *c = (const img_xfer_ctx *)raw;
     VkBufferImageCopy bic;
     memset(&bic, 0, sizeof(bic));
+    bic.bufferOffset = c->offset;
     bic.imageExtent.width = (uint32_t)c->region[0];
     bic.imageExtent.height = (uint32_t)c->region[1];
     bic.imageExtent.depth = image_region(c->img, c->origin, c->region, &bic.imageSubresource, &bic.imageOffset);
@@ -1295,6 +1297,7 @@ bool garnet_vk_image_transfer(garnet_vk_device *dev, garnet_vk_image *img, const
     img_xfer_ctx ctx;
     ctx.img = img;
     ctx.staging = staging.buffer;
+    ctx.offset = 0u;
     memcpy(ctx.origin, origin, sizeof(ctx.origin));
     memcpy(ctx.region, region, sizeof(ctx.region));
     ctx.is_write = is_write;
@@ -1312,6 +1315,19 @@ bool garnet_vk_image_transfer(garnet_vk_device *dev, garnet_vk_image *img, const
 
     garnet_vk_buffer_destroy(dev, &staging);
     return ok;
+}
+
+bool garnet_vk_image_buffer_copy(garnet_vk_device *dev, garnet_vk_image *img, const size_t origin[3],
+                                 const size_t region[3], garnet_vk_buffer *buf, uint64_t offset, bool to_image,
+                                 bool profile, garnet_vk_dispatch_timestamps *ts) {
+    img_xfer_ctx ctx;
+    ctx.img = img;
+    ctx.staging = buf->buffer;
+    ctx.offset = offset;
+    memcpy(ctx.origin, origin, sizeof(ctx.origin));
+    memcpy(ctx.region, region, sizeof(ctx.region));
+    ctx.is_write = to_image;
+    return submit_one_shot(dev, record_img_xfer, &ctx, profile, ts);
 }
 
 typedef struct img_copy_ctx {

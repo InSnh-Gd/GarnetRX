@@ -867,6 +867,35 @@ cl_int clEnqueueCopyBufferRect(cl_command_queue command_queue, cl_mem src_buffer
     return CL_SUCCESS;
 }
 
+static cl_int check_map_flags(cl_mem mem, cl_map_flags flags) {
+    const cl_map_flags valid = CL_MAP_READ | CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION;
+    if (flags == 0u || (flags & ~valid) != 0u ||
+        ((flags & CL_MAP_WRITE_INVALIDATE_REGION) != 0u && (flags & (CL_MAP_READ | CL_MAP_WRITE)) != 0u)) {
+        return CL_INVALID_VALUE;
+    }
+    if ((flags & CL_MAP_READ) != 0u && (mem->flags & (CL_MEM_HOST_WRITE_ONLY | CL_MEM_HOST_NO_ACCESS)) != 0u) {
+        return CL_INVALID_OPERATION;
+    }
+    if ((flags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION)) != 0u &&
+        (mem->flags & (CL_MEM_HOST_READ_ONLY | CL_MEM_HOST_NO_ACCESS)) != 0u) {
+        return CL_INVALID_OPERATION;
+    }
+    return CL_SUCCESS;
+}
+
+static bool add_mapping(cl_mem mem, const garnet_cl_mem_mapping *entry) {
+    bool added = false;
+    pthread_mutex_lock(&mem->lock);
+    for (uint32_t i = 0u; i < GARNET_CL_MAX_ACTIVE_MAPS && !added; ++i) {
+        if (mem->mappings[i].active) continue;
+        mem->mappings[i] = *entry;
+        mem->map_count++;
+        added = true;
+    }
+    pthread_mutex_unlock(&mem->lock);
+    return added;
+}
+
 void *clEnqueueMapBuffer(cl_command_queue command_queue, cl_mem buffer, cl_bool blocking_map, cl_map_flags map_flags,
                          size_t offset, size_t size, cl_uint num_events_in_wait_list, const cl_event *event_wait_list,
                          cl_event *event, cl_int *errcode_ret) {
@@ -883,20 +912,10 @@ void *clEnqueueMapBuffer(cl_command_queue command_queue, cl_mem buffer, cl_bool 
         if (errcode_ret) *errcode_ret = CL_INVALID_CONTEXT;
         return NULL;
     }
-    const cl_map_flags valid_map = CL_MAP_READ | CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION;
-    if (map_flags == 0u || (map_flags & ~valid_map) != 0u ||
-        ((map_flags & CL_MAP_WRITE_INVALIDATE_REGION) != 0u && (map_flags & (CL_MAP_READ | CL_MAP_WRITE)) != 0u) ||
-        size == 0u || range_overflow(offset, size, buffer->size)) {
-        if (errcode_ret) *errcode_ret = CL_INVALID_VALUE;
-        return NULL;
-    }
-    if ((map_flags & CL_MAP_READ) != 0u && (buffer->flags & (CL_MEM_HOST_WRITE_ONLY | CL_MEM_HOST_NO_ACCESS)) != 0u) {
-        if (errcode_ret) *errcode_ret = CL_INVALID_OPERATION;
-        return NULL;
-    }
-    if ((map_flags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION)) != 0u &&
-        (buffer->flags & (CL_MEM_HOST_READ_ONLY | CL_MEM_HOST_NO_ACCESS)) != 0u) {
-        if (errcode_ret) *errcode_ret = CL_INVALID_OPERATION;
+    cl_int ferr = check_map_flags(buffer, map_flags);
+    if (size == 0u || range_overflow(offset, size, buffer->size)) ferr = CL_INVALID_VALUE;
+    if (ferr != CL_SUCCESS) {
+        if (errcode_ret) *errcode_ret = ferr;
         return NULL;
     }
 
@@ -940,28 +959,14 @@ void *clEnqueueMapBuffer(cl_command_queue command_queue, cl_mem buffer, cl_bool 
         }
     }
 
-    pthread_mutex_lock(&buffer->lock);
-    uint32_t slot = GARNET_CL_MAX_ACTIVE_MAPS;
-    for (uint32_t i = 0u; i < GARNET_CL_MAX_ACTIVE_MAPS; ++i) {
-        if (!buffer->mappings[i].active) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot == GARNET_CL_MAX_ACTIVE_MAPS) {
-        pthread_mutex_unlock(&buffer->lock);
+    const garnet_cl_mem_mapping entry = {
+        .active = true, .host_ptr = mapped, .owns_alloc = owns_alloc, .offset = offset, .size = size, .flags = map_flags
+    };
+    if (!add_mapping(buffer, &entry)) {
         if (owns_alloc) free(mapped);
         if (errcode_ret) *errcode_ret = CL_OUT_OF_RESOURCES;
         return NULL;
     }
-    buffer->mappings[slot].active = true;
-    buffer->mappings[slot].host_ptr = mapped;
-    buffer->mappings[slot].owns_alloc = owns_alloc;
-    buffer->mappings[slot].offset = offset;
-    buffer->mappings[slot].size = size;
-    buffer->mappings[slot].flags = map_flags;
-    buffer->map_count++;
-    pthread_mutex_unlock(&buffer->lock);
 
     if (event) {
         *event = garnet_cl_event_create_completed(command_queue, CL_COMMAND_MAP_BUFFER, q_ns, garnet_cl_monotonic_ns(),
@@ -1003,7 +1008,11 @@ cl_int clEnqueueUnmapMemObject(cl_command_queue command_queue, cl_mem memobj, vo
 
     const cl_ulong sub_ns = garnet_cl_monotonic_ns();
     bool ok = true;
-    if (!memobj->is_image && (found.flags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION)) != 0u) {
+    const bool written = (found.flags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION)) != 0u;
+    if (memobj->is_image && written) {
+        ok = garnet_vk_image_transfer(command_queue->device->vk, &memobj->vk_img, found.origin, found.region,
+                                      found.row_pitch, found.slice_pitch, found.host_ptr, true, false, NULL);
+    } else if (written) {
         size_t base_off = 0u;
         garnet_vk_buffer *vk_buf = mem_backing_vk_buf(memobj, &base_off);
         if (found.owns_alloc || memobj->host_ptr != NULL) {
@@ -1141,6 +1150,228 @@ cl_int clEnqueueCopyImage(cl_command_queue command_queue, cl_mem src_image, cl_m
         if (!*event) return CL_OUT_OF_HOST_MEMORY;
     }
     return CL_SUCCESS;
+}
+
+static uint16_t half_from_float(float value) {
+    uint32_t f;
+    memcpy(&f, &value, sizeof(f));
+    const uint16_t sign = (uint16_t)(f >> 16u & 0x8000u);
+    const uint32_t mag = f & 0x7fffffffu;
+    if (mag > 0x7f800000u) return sign | 0x7e00u;
+    if (mag >= 0x477ff000u) return sign | 0x7c00u; /* rounds to 65536 or more */
+    if (mag < 0x33000000u) return sign;            /* below half the smallest denormal */
+    uint32_t mant = mag & 0x7fffffu, shift = 13u, base = (mag >> 23u) - 112u;
+    if (mag < 0x38800000u) {
+        mant |= 0x800000u;
+        shift = 126u - (mag >> 23u);
+        base = 0u;
+    }
+    uint32_t half = (base << 10u) + (mant >> shift);
+    const uint32_t rest = mant & ((1u << shift) - 1u), tie = 1u << (shift - 1u);
+    if (rest > tie || (rest == tie && (half & 1u) != 0u)) half++;
+    return sign | (uint16_t)half;
+}
+
+/* The bytes of one texel of the colour a fill command was given; returns their number. */
+static size_t pack_fill_color(const cl_image_format *fmt, const void *color, uint8_t out[16]) {
+    float f[4];
+    int32_t i[4];
+    uint32_t u[4];
+    const size_t channels = fmt->image_channel_order == CL_R ? 1u : fmt->image_channel_order == CL_RG ? 2u : 4u;
+    memcpy(f, color, channels * 4u);
+    memcpy(i, color, channels * 4u);
+    memcpy(u, color, channels * 4u);
+    for (size_t c = 0u; c < channels; ++c) {
+        const size_t at = fmt->image_channel_order == CL_BGRA && c < 3u ? 2u - c : c;
+        switch (fmt->image_channel_data_type) {
+            case CL_UNORM_INT8:
+                out[at] = f[c] >= 1.0f ? 255u : f[c] > 0.0f ? (uint8_t)(f[c] * 255.0f + 0.5f) : 0u;
+                break;
+            case CL_UNSIGNED_INT8:
+                out[at] = u[c] > 255u ? 255u : (uint8_t)u[c];
+                break;
+            case CL_SIGNED_INT8:
+                out[at] = (uint8_t)(int8_t)(i[c] > 127 ? 127 : i[c] < -128 ? -128 : i[c]);
+                break;
+            case CL_HALF_FLOAT: {
+                const uint16_t h = half_from_float(f[c]);
+                memcpy(out + 2u * at, &h, sizeof(h));
+                break;
+            }
+            default: /* 32-bit channels take the value as it is */
+                memcpy(out + 4u * at, &u[c], sizeof(u[c]));
+                break;
+        }
+    }
+    return find_image_format(fmt)->elem_size;
+}
+
+cl_int clEnqueueFillImage(cl_command_queue command_queue, cl_mem image, const void *fill_color, const size_t *origin,
+                          const size_t *region, cl_uint num_events_in_wait_list, const cl_event *event_wait_list,
+                          cl_event *event) {
+    if (!garnet_cl_valid_queue(command_queue)) return CL_INVALID_COMMAND_QUEUE;
+    if (!garnet_cl_valid_mem(image) || !image->is_image) return CL_INVALID_MEM_OBJECT;
+    if (image->context != command_queue->context) return CL_INVALID_CONTEXT;
+    size_t at[3], extent[3];
+    if (!fill_color || !image_box(&image->vk_img, origin, region, at, extent)) return CL_INVALID_VALUE;
+
+    const cl_ulong q_ns = garnet_cl_monotonic_ns();
+    const cl_int werr = garnet_cl_wait_event_list(command_queue->context, num_events_in_wait_list, event_wait_list);
+    if (werr != CL_SUCCESS) return werr;
+
+    uint8_t texel[16];
+    const size_t size = pack_fill_color(&image->img_format, fill_color, texel);
+    const size_t count = extent[0] * extent[1] * extent[2];
+    uint8_t *texels = (uint8_t *)malloc(count * size);
+    if (!texels) return CL_OUT_OF_HOST_MEMORY;
+    for (size_t i = 0u; i < count; ++i) memcpy(texels + i * size, texel, size);
+
+    const cl_ulong sub_ns = garnet_cl_monotonic_ns();
+    garnet_vk_dispatch_timestamps ts;
+    const bool profile = (command_queue->properties & CL_QUEUE_PROFILING_ENABLE) != 0u;
+    const bool ok = garnet_vk_image_transfer(command_queue->device->vk, &image->vk_img, at, extent, 0u, 0u, texels,
+                                             true, profile, &ts);
+    free(texels);
+    if (!ok) return CL_OUT_OF_RESOURCES;
+
+    if (event) {
+        *event = garnet_cl_event_create_completed(command_queue, CL_COMMAND_FILL_IMAGE, q_ns, sub_ns, &ts);
+        if (!*event) return CL_OUT_OF_HOST_MEMORY;
+    }
+    return CL_SUCCESS;
+}
+
+static cl_int copy_image_buffer(cl_command_queue queue, cl_mem image, cl_mem buffer, const size_t *origin,
+                                const size_t *region, size_t offset, bool to_image, cl_uint num_events,
+                                const cl_event *events, cl_event *event) {
+    if (!garnet_cl_valid_queue(queue)) return CL_INVALID_COMMAND_QUEUE;
+    if (!garnet_cl_valid_mem(image) || !image->is_image || !garnet_cl_valid_mem(buffer) || buffer->is_image) {
+        return CL_INVALID_MEM_OBJECT;
+    }
+    if (image->context != queue->context || buffer->context != queue->context) return CL_INVALID_CONTEXT;
+    size_t at[3], extent[3];
+    if (!image_box(&image->vk_img, origin, region, at, extent)) return CL_INVALID_VALUE;
+    const size_t size = extent[0] * extent[1] * extent[2] * image->img_elem_size;
+    if (range_overflow(offset, size, buffer->size)) return CL_INVALID_VALUE;
+
+    const cl_ulong q_ns = garnet_cl_monotonic_ns();
+    const cl_int werr = garnet_cl_wait_event_list(queue->context, num_events, events);
+    if (werr != CL_SUCCESS) return werr;
+
+    size_t base = 0u;
+    garnet_vk_device *vk = queue->device->vk;
+    garnet_vk_buffer *vk_buf = mem_backing_vk_buf(buffer, &base);
+    base += offset;
+    const cl_ulong sub_ns = garnet_cl_monotonic_ns();
+    garnet_vk_dispatch_timestamps ts;
+    memset(&ts, 0, sizeof(ts));
+    const bool profile = (queue->properties & CL_QUEUE_PROFILING_ENABLE) != 0u;
+    bool ok;
+    if (base % image->img_elem_size == 0u) {
+        ok = garnet_vk_image_buffer_copy(vk, &image->vk_img, at, extent, vk_buf, base, to_image, profile, &ts);
+    } else { /* Vulkan wants the offset on a texel boundary, OpenCL does not */
+        void *host = malloc(size);
+        if (!host) return CL_OUT_OF_HOST_MEMORY;
+        if (to_image) {
+            ok = garnet_vk_buffer_read(vk, vk_buf, base, size, host, false, NULL) &&
+                 garnet_vk_image_transfer(vk, &image->vk_img, at, extent, 0u, 0u, host, true, profile, &ts);
+        } else {
+            ok = garnet_vk_image_transfer(vk, &image->vk_img, at, extent, 0u, 0u, host, false, false, NULL) &&
+                 garnet_vk_buffer_write(vk, vk_buf, base, size, host, profile, &ts);
+        }
+        free(host);
+    }
+    if (!ok) return CL_OUT_OF_RESOURCES;
+
+    if (event) {
+        *event = garnet_cl_event_create_completed(
+            queue, to_image ? CL_COMMAND_COPY_BUFFER_TO_IMAGE : CL_COMMAND_COPY_IMAGE_TO_BUFFER, q_ns, sub_ns, &ts);
+        if (!*event) return CL_OUT_OF_HOST_MEMORY;
+    }
+    return CL_SUCCESS;
+}
+
+cl_int clEnqueueCopyImageToBuffer(cl_command_queue command_queue, cl_mem src_image, cl_mem dst_buffer,
+                                  const size_t *src_origin, const size_t *region, size_t dst_offset,
+                                  cl_uint num_events_in_wait_list, const cl_event *event_wait_list, cl_event *event) {
+    return copy_image_buffer(command_queue, src_image, dst_buffer, src_origin, region, dst_offset, false,
+                             num_events_in_wait_list, event_wait_list, event);
+}
+
+cl_int clEnqueueCopyBufferToImage(cl_command_queue command_queue, cl_mem src_buffer, cl_mem dst_image,
+                                  size_t src_offset, const size_t *dst_origin, const size_t *region,
+                                  cl_uint num_events_in_wait_list, const cl_event *event_wait_list, cl_event *event) {
+    return copy_image_buffer(command_queue, dst_image, src_buffer, dst_origin, region, src_offset, true,
+                             num_events_in_wait_list, event_wait_list, event);
+}
+
+static cl_int map_image(cl_command_queue queue, cl_mem image, cl_map_flags flags, const size_t *origin,
+                        const size_t *region, size_t *row_pitch, size_t *slice_pitch, cl_uint num_events,
+                        const cl_event *events, cl_event *event, garnet_cl_mem_mapping *m) {
+    if (!garnet_cl_valid_queue(queue)) return CL_INVALID_COMMAND_QUEUE;
+    if (!garnet_cl_valid_mem(image) || !image->is_image) return CL_INVALID_MEM_OBJECT;
+    if (image->context != queue->context) return CL_INVALID_CONTEXT;
+    const cl_int ferr = check_map_flags(image, flags);
+    if (ferr != CL_SUCCESS) return ferr;
+    const bool has_slices = image->vk_img.is_array || image->vk_img.image_type == VK_IMAGE_TYPE_3D;
+    if (!row_pitch || (has_slices && !slice_pitch) ||
+        !image_box(&image->vk_img, origin, region, m->origin, m->region)) {
+        return CL_INVALID_VALUE;
+    }
+
+    const cl_ulong q_ns = garnet_cl_monotonic_ns();
+    const cl_int werr = garnet_cl_wait_event_list(queue->context, num_events, events);
+    if (werr != CL_SUCCESS) return werr;
+
+    m->active = true;
+    m->flags = flags;
+    if (image->host_ptr) {
+        m->row_pitch = image->img_row_pitch;
+        m->slice_pitch = image->img_slice_pitch;
+        m->host_ptr = (uint8_t *)image->host_ptr + m->origin[2] * m->slice_pitch + m->origin[1] * m->row_pitch +
+                      m->origin[0] * image->img_elem_size;
+    } else {
+        m->row_pitch = m->region[0] * image->img_elem_size;
+        m->slice_pitch = m->row_pitch * m->region[1];
+        m->host_ptr = malloc(m->slice_pitch * m->region[2]);
+        if (!m->host_ptr) return CL_OUT_OF_HOST_MEMORY;
+        m->owns_alloc = true;
+    }
+    cl_int err = CL_SUCCESS;
+    if ((flags & CL_MAP_WRITE_INVALIDATE_REGION) == 0u &&
+        !garnet_vk_image_transfer(queue->device->vk, &image->vk_img, m->origin, m->region, m->row_pitch,
+                                  m->slice_pitch, m->host_ptr, false, false, NULL)) {
+        err = CL_MAP_FAILURE;
+    } else if (!add_mapping(image, m)) {
+        err = CL_OUT_OF_RESOURCES;
+    }
+    if (err != CL_SUCCESS) {
+        if (m->owns_alloc) free(m->host_ptr);
+        return err;
+    }
+    *row_pitch = m->row_pitch;
+    if (slice_pitch) *slice_pitch = has_slices ? m->slice_pitch : 0u;
+    if (event) {
+        *event = garnet_cl_event_create_completed(queue, CL_COMMAND_MAP_IMAGE, q_ns, garnet_cl_monotonic_ns(), NULL);
+        if (!*event) { /* the caller gets no pointer to unmap */
+            clEnqueueUnmapMemObject(queue, image, m->host_ptr, 0u, NULL, NULL);
+            return CL_OUT_OF_HOST_MEMORY;
+        }
+    }
+    return CL_SUCCESS;
+}
+
+void *clEnqueueMapImage(cl_command_queue command_queue, cl_mem image, cl_bool blocking_map, cl_map_flags map_flags,
+                        const size_t *origin, const size_t *region, size_t *image_row_pitch, size_t *image_slice_pitch,
+                        cl_uint num_events_in_wait_list, const cl_event *event_wait_list, cl_event *event,
+                        cl_int *errcode_ret) {
+    (void)blocking_map;
+    garnet_cl_mem_mapping m;
+    memset(&m, 0, sizeof(m));
+    const cl_int err = map_image(command_queue, image, map_flags, origin, region, image_row_pitch, image_slice_pitch,
+                                 num_events_in_wait_list, event_wait_list, event, &m);
+    if (errcode_ret) *errcode_ret = err;
+    return err == CL_SUCCESS ? m.host_ptr : NULL;
 }
 
 cl_int clEnqueueMigrateMemObjects(cl_command_queue command_queue, cl_uint num_mem_objects, const cl_mem *mem_objects,

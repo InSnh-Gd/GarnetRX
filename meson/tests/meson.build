@@ -95,6 +95,7 @@ if has_vulkan_headers and prog_spirv_as.found()
       '../../src/garnet-opencl/garnet_cl_runtime.c',
       '../../src/garnet-opencl/garnet_cl_mem.c',
       '../../src/garnet-opencl/garnet_cl_program.c',
+      '../../src/garnet-opencl/garnet_cl_optional.c',
     ),
     include_directories: inc_opencl,
     override_options: ['b_lundef=false'],

@@ -209,6 +209,10 @@ void garnet_vk_image_destroy(garnet_vk_device *dev, garnet_vk_image *img);
 bool garnet_vk_image_transfer(garnet_vk_device *dev, garnet_vk_image *img, const size_t origin[3],
                               const size_t region[3], size_t row_pitch, size_t slice_pitch, void *host_ptr,
                               bool is_write, bool profile, garnet_vk_dispatch_timestamps *ts);
+/* Tightly packed; offset is a multiple of the texel size. */
+bool garnet_vk_image_buffer_copy(garnet_vk_device *dev, garnet_vk_image *img, const size_t origin[3],
+                                 const size_t region[3], garnet_vk_buffer *buf, uint64_t offset, bool to_image,
+                                 bool profile, garnet_vk_dispatch_timestamps *ts);
 bool garnet_vk_image_copy(garnet_vk_device *dev, garnet_vk_image *src, const size_t src_origin[3],
                           garnet_vk_image *dst, const size_t dst_origin[3], const size_t region[3], bool profile,
                           garnet_vk_dispatch_timestamps *ts);

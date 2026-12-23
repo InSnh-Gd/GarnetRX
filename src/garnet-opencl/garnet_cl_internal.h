@@ -88,6 +88,10 @@ typedef struct garnet_cl_mem_mapping {
     size_t offset;
     size_t size;
     cl_map_flags flags;
+    size_t origin[3]; /* images: the mapped box and the pitches of host_ptr */
+    size_t region[3];
+    size_t row_pitch;
+    size_t slice_pitch;
 } garnet_cl_mem_mapping;
 
 struct _cl_mem {
@@ -258,5 +262,12 @@ cl_event garnet_cl_event_create_completed(cl_command_queue queue, cl_command_typ
                                           cl_ulong submit_ns, const garnet_vk_dispatch_timestamps *ts);
 bool garnet_cl_context_has_device(cl_context ctx, cl_device_id dev);
 garnet_vk_device *garnet_cl_context_primary_vk(cl_context ctx);
+
+/* Stand-ins for the dispatch slots of features the library does not have (garnet_cl_optional.c) */
+cl_int garnet_cl_unsupported(void);
+void *garnet_cl_unsupported_create3(uintptr_t a, uintptr_t b, cl_int *errcode_ret);
+void *garnet_cl_unsupported_create4(uintptr_t a, uintptr_t b, uintptr_t c, cl_int *errcode_ret);
+void *garnet_cl_unsupported_create5(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, cl_int *errcode_ret);
+void *garnet_cl_unsupported_create6(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, cl_int *errcode_ret);
 
 #endif /* GARNET_CL_INTERNAL_H */
