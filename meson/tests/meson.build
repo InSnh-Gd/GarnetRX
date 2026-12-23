@@ -903,6 +903,15 @@ native_w1_blit_clear_test = executable(
 )
 test('native-w1-blit-clear', native_w1_blit_clear_test, suite: ['host', 'metal', 'native'])
 
+native_copy_plan_test = executable(
+  'garnet-native-copy-plan-test',
+  files('../../src/garnet-metal/tests/test_native_copy_plan.cpp'),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('native-copy-plan', native_copy_plan_test, suite: ['host', 'metal', 'native'])
+
 native_w2_hiz_test = executable(
   'garnet-native-w2-hiz-test',
   files(

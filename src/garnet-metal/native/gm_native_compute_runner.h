@@ -671,10 +671,8 @@ public:
                                               const NativeSubmitOptions &opts);
 
     struct ImageCopy {
-        uint32_t descriptors[16] = {};
-        uint32_t args[7] = {};  /* User SGPRs after the descriptor table address. */
-        uint32_t width = 0;
-        uint32_t height = 0;
+        uint32_t table[36] = {}; /* two SQ_IMG_RSRC, then gm_meta_image_copy_params */
+        uint32_t groups[3] = {};
     };
     NativeSubmitResult run_meta_image_copy(const NativeCompiledKernel &kernel, const ImageCopy &copy);
 

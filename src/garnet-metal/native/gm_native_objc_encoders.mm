@@ -1408,8 +1408,8 @@ struct SlotBinding {
      destinationOrigin:(MTLOrigin)destinationOrigin
                 options:(MTLBlitOption)options {
     if (_ended) return;
-    if (options || gm::native::mtl::has_stencil_aspect(destinationTexture)) {
-        gm::native::mtl::record_stencil_buffer_copy(
+    if (options || gm::native::mtl::has_depth_stencil_aspect(destinationTexture)) {
+        gm::native::mtl::record_depth_stencil_buffer_copy(
             _cmdBuf, true, sourceBuffer, sourceOffset, sourceBytesPerRow, sourceBytesPerImage,
             destinationTexture, destinationSlice, destinationLevel, destinationOrigin, sourceSize, options);
         return;
@@ -1445,8 +1445,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                 options:(MTLBlitOption)options {
     if (_ended) return;
-    if (options || gm::native::mtl::has_stencil_aspect(sourceTexture)) {
-        gm::native::mtl::record_stencil_buffer_copy(
+    if (options || gm::native::mtl::has_depth_stencil_aspect(sourceTexture)) {
+        gm::native::mtl::record_depth_stencil_buffer_copy(
             _cmdBuf, false, destinationBuffer, destinationOffset, destinationBytesPerRow, destinationBytesPerImage,
             sourceTexture, sourceSlice, sourceLevel, sourceOrigin, sourceSize, options);
         return;
@@ -1467,10 +1467,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin {
     if (_ended) return;
-    if (gm::native::mtl::has_stencil_aspect(sourceTexture) ||
-        gm::native::mtl::has_stencil_aspect(destinationTexture)) {
-        gm::native::mtl::record_stencil_texture_copy(_cmdBuf, sourceTexture, sourceSlice, sourceLevel, sourceOrigin,
-            destinationTexture, destinationSlice, destinationLevel, destinationOrigin, sourceSize);
+    if (gm::native::mtl::has_depth_stencil_aspect(sourceTexture) ||
+        gm::native::mtl::has_depth_stencil_aspect(destinationTexture)) {
+        gm::native::mtl::record_depth_stencil_texture_copy(_cmdBuf, sourceTexture, sourceSlice, sourceLevel,
+            sourceOrigin, destinationTexture, destinationSlice, destinationLevel, destinationOrigin, sourceSize,
+            MTLBlitOptionNone);
         return;
     }
     gm::native::mtl::record_blit_tex_to_tex(

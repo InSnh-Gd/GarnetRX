@@ -3171,8 +3171,7 @@ NativeSubmitResult NativeComputeRunner::submit_meta_copies(
     return res;
 #else
     if (!initialized_ || k.code_va == 0ull || (!image && copies.empty()) ||
-        (image && (!image->width || !image->height || image->width > 65535 || image->height > 65535 ||
-                   (k.num_user_sgprs != 7 && k.num_user_sgprs != 9)))) {
+        (image && (!image->groups[0] || !image->groups[1] || !image->groups[2] || k.num_user_sgprs != 2))) {
         res.error = "invalid meta copy request";
         return res;
     }
@@ -3243,17 +3242,15 @@ NativeSubmitResult NativeComputeRunner::submit_meta_copies(
         /* Retire the descriptor pair with the same ring slot as the dispatch. */
         const uint64_t offset = static_cast<uint64_t>(ring_slot) * kStageTableSliceBytes;
         const uint64_t va = stage_table_bo_.gpu_va + offset;
-        std::memcpy(static_cast<uint8_t *>(stage_table_bo_.cpu) + offset,
-                    image->descriptors, sizeof(image->descriptors));
+        static_assert(sizeof(image->table) <= kStageTableSliceBytes, "image copy table");
+        std::memcpy(static_cast<uint8_t *>(stage_table_bo_.cpu) + offset, image->table, sizeof(image->table));
         auto d = base;
         d.threads[0] = d.threads[1] = 8;
-        d.threads[2] = d.groups[2] = 1;
-        d.groups[0] = (image->width + 7) / 8;
-        d.groups[1] = (image->height + 7) / 8;
+        d.threads[2] = 1;
+        for (unsigned i = 0; i < 3; ++i) d.groups[i] = image->groups[i];
         d.user_data[0] = static_cast<uint32_t>(va);
         d.user_data[1] = static_cast<uint32_t>(va >> 32);
         d.num_user_sgprs = k.num_user_sgprs;
-        std::copy_n(image->args, k.num_user_sgprs - 2, d.user_data + 2);
         const gm_native_hazard_op_t op = {nullptr, 0u, true, true, false, false};
         if (!gm_native_encoder_emit_dispatch(&enc, &d, &op)) {
             res.error = "meta image copy emit failed";
