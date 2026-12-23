@@ -548,10 +548,11 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
         return false;
     }
 
-    VkDescriptorPoolSize pool_sizes[4] = {
+    VkDescriptorPoolSize pool_sizes[5] = {
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256u },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64u },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64u },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 64u },
         { VK_DESCRIPTOR_TYPE_SAMPLER, 64u },
     };
     VkDescriptorPoolCreateInfo dpci;
@@ -559,7 +560,7 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     dpci.maxSets = 256u;
-    dpci.poolSizeCount = 4u;
+    dpci.poolSizeCount = 5u;
     dpci.pPoolSizes = pool_sizes;
     if (dev->fn.create_descriptor_pool(dev->device, &dpci, NULL, &dev->descriptor_pool) != VK_SUCCESS) {
         dev->fn.destroy_command_pool(dev->device, dev->command_pool, NULL);
@@ -1256,7 +1257,8 @@ bool garnet_vk_image_copy(garnet_vk_device *dev, garnet_vk_image *src, const siz
 typedef struct compute_dispatch_ctx {
     VkPipeline pipeline;
     VkPipelineLayout pipeline_layout;
-    VkDescriptorSet desc_set;
+    const VkDescriptorSet *desc_sets;
+    uint32_t set_count;
     const void *push_data;
     uint32_t push_size;
     const garnet_vk_ndrange *range;
@@ -1265,9 +1267,9 @@ typedef struct compute_dispatch_ctx {
 static bool record_compute_dispatch(garnet_vk_device *dev, VkCommandBuffer cmd, void *raw) {
     const compute_dispatch_ctx *c = (const compute_dispatch_ctx *)raw;
     dev->fn.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline);
-    if (c->desc_set) {
-        dev->fn.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline_layout, 0u, 1u,
-                                         &c->desc_set, 0u, NULL);
+    if (c->set_count > 0u) {
+        dev->fn.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline_layout, 0u, c->set_count,
+                                         c->desc_sets, 0u, NULL);
     }
     uint8_t push[256];
     const uint32_t push_size = c->push_data && c->push_size <= sizeof(push) ? c->push_size : 0u;
@@ -1312,40 +1314,34 @@ static bool record_compute_dispatch(garnet_vk_device *dev, VkCommandBuffer cmd, 
 }
 
 bool garnet_vk_compute_dispatch(garnet_vk_device *dev, VkPipeline pipeline, VkPipelineLayout pipeline_layout,
-                                VkDescriptorSetLayout desc_layout, const garnet_vk_desc_binding *bindings,
-                                uint32_t binding_count, const void *push_data, uint32_t push_size,
+                                const VkDescriptorSetLayout *set_layouts, uint32_t set_count,
+                                const garnet_vk_desc_binding *bindings, uint32_t binding_count, const void *push_data, uint32_t push_size,
                                 const garnet_vk_ndrange *range, bool profile, garnet_vk_dispatch_timestamps *ts) {
     if (!dev || !dev->device || !pipeline || !pipeline_layout || !range || !range->layout || range->groups[0] == 0u ||
-        range->groups[1] == 0u || range->groups[2] == 0u) {
+        range->groups[1] == 0u || range->groups[2] == 0u || set_count > GARNET_SPV_MAX_SETS || binding_count > GARNET_SPV_MAX_ARGS) {
         return false;
     }
 
-    VkDescriptorSet desc_set = VK_NULL_HANDLE;
-    if (desc_layout && binding_count > 0u) {
+    VkDescriptorSet desc_sets[GARNET_SPV_MAX_SETS] = { VK_NULL_HANDLE };
+    if (set_count > 0u) {
         pthread_mutex_lock(&dev->queue_lock);
         VkDescriptorSetAllocateInfo dsai;
         memset(&dsai, 0, sizeof(dsai));
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         dsai.descriptorPool = dev->descriptor_pool;
-        dsai.descriptorSetCount = 1u;
-        dsai.pSetLayouts = &desc_layout;
-        const VkResult ares = dev->fn.allocate_descriptor_sets(dev->device, &dsai, &desc_set);
+        dsai.descriptorSetCount = set_count;
+        dsai.pSetLayouts = set_layouts;
+        const VkResult ares = dev->fn.allocate_descriptor_sets(dev->device, &dsai, desc_sets);
         pthread_mutex_unlock(&dev->queue_lock);
         if (ares != VK_SUCCESS) return false;
 
         VkWriteDescriptorSet writes[GARNET_SPV_MAX_ARGS];
         VkDescriptorBufferInfo buf_infos[GARNET_SPV_MAX_ARGS];
         VkDescriptorImageInfo img_infos[GARNET_SPV_MAX_ARGS];
-        if (binding_count > GARNET_SPV_MAX_ARGS) {
-            pthread_mutex_lock(&dev->queue_lock);
-            dev->fn.free_descriptor_sets(dev->device, dev->descriptor_pool, 1u, &desc_set);
-            pthread_mutex_unlock(&dev->queue_lock);
-            return false;
-        }
         for (uint32_t i = 0u; i < binding_count; ++i) {
             memset(&writes[i], 0, sizeof(writes[i]));
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[i].dstSet = desc_set;
+            writes[i].dstSet = desc_sets[bindings[i].set];
             writes[i].dstBinding = bindings[i].binding;
             writes[i].descriptorCount = 1u;
             writes[i].descriptorType = bindings[i].type;
@@ -1365,12 +1361,12 @@ bool garnet_vk_compute_dispatch(garnet_vk_device *dev, VkPipeline pipeline, VkPi
         dev->fn.update_descriptor_sets(dev->device, binding_count, writes, 0u, NULL);
     }
 
-    compute_dispatch_ctx ctx = { pipeline, pipeline_layout, desc_set, push_data, push_size, range };
+    compute_dispatch_ctx ctx = { pipeline, pipeline_layout, desc_sets, set_count, push_data, push_size, range };
     const bool ok = submit_one_shot(dev, record_compute_dispatch, &ctx, profile, ts);
 
-    if (desc_set) {
+    if (set_count > 0u) {
         pthread_mutex_lock(&dev->queue_lock);
-        dev->fn.free_descriptor_sets(dev->device, dev->descriptor_pool, 1u, &desc_set);
+        dev->fn.free_descriptor_sets(dev->device, dev->descriptor_pool, set_count, desc_sets);
         pthread_mutex_unlock(&dev->queue_lock);
     }
     return ok;

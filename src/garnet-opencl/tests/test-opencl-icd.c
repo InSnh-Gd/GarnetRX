@@ -661,7 +661,7 @@ typedef struct nd_fixture {
     cl_kernel kern;
 } nd_fixture;
 
-static nd_fixture nd_open(cl_device_id dev, const char *name) {
+static nd_fixture nd_open_kernel(cl_device_id dev, const char *name, const char *kernel) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/%s.spv", g_fixture_dir, name);
     size_t len = 0u;
@@ -676,10 +676,14 @@ static nd_fixture nd_open(cl_device_id dev, const char *name) {
     assert(f.prog != NULL && err == CL_SUCCESS);
     free(spv);
     assert(clBuildProgram(f.prog, 1u, &dev, "", NULL, NULL) == CL_SUCCESS);
-    f.kern = clCreateKernel(f.prog, name, &err);
+    f.kern = clCreateKernel(f.prog, kernel, &err);
     assert(f.kern != NULL && err == CL_SUCCESS);
     g_reset_dispatches();
     return f;
+}
+
+static nd_fixture nd_open(cl_device_id dev, const char *name) {
+    return nd_open_kernel(dev, name, name);
 }
 
 static void nd_close(nd_fixture *f) {
@@ -1102,6 +1106,162 @@ static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, con
     printf("[PASS] test_source_compiler_hook\n");
 }
 
+static const garnet_mock_descriptor *find_descriptor(const garnet_mock_dispatch *d, uint32_t set, uint32_t binding) {
+    for (uint32_t i = 0u; i < d->descriptor_count; ++i) {
+        if (d->descriptors[i].set == set && d->descriptors[i].binding == binding) return &d->descriptors[i];
+    }
+    return NULL;
+}
+
+static void expect_descriptor(const garnet_mock_dispatch *d, uint32_t set, uint32_t binding, uint32_t type) {
+    const garnet_mock_descriptor *e = find_descriptor(d, set, binding);
+    assert(e != NULL && e->type == type);
+}
+
+static void expect_arg_name(cl_kernel k, cl_uint index, const char *name) {
+    char got[64] = "";
+    assert(clGetKernelArgInfo(k, index, CL_KERNEL_ARG_NAME, sizeof(got), got, NULL) == CL_SUCCESS);
+    assert(strcmp(got, name) == 0);
+}
+
+static void test_reflected_arguments(cl_device_id dev) {
+    /* VkDescriptorType values */
+    const uint32_t sampler_type = 0u, sampled_type = 2u, storage_image_type = 3u, uniform_type = 6u,
+                   storage_type = 7u;
+
+    nd_fixture f = nd_open_kernel(dev, "reflect", "first");
+    cl_uint nargs = 0u;
+    assert(clGetKernelInfo(f.kern, CL_KERNEL_NUM_ARGS, sizeof(nargs), &nargs, NULL) == CL_SUCCESS);
+    assert(nargs == 5u);
+    expect_arg_name(f.kern, 0u, "out");
+    expect_arg_name(f.kern, 2u, "scale");
+    expect_arg_name(f.kern, 3u, "bias");
+    expect_arg_name(f.kern, 4u, "scratch");
+
+    cl_mem buf = clCreateBuffer(f.ctx, CL_MEM_READ_WRITE, 256u, NULL, NULL);
+    const cl_uint scale = 7u, ignored = 0u;
+    const float bias = 1.5f;
+    const size_t one = 1u;
+    assert(clSetKernelArg(f.kern, 0u, sizeof(buf), &buf) == CL_SUCCESS);
+    assert(clSetKernelArg(f.kern, 2u, sizeof(scale), &scale) == CL_SUCCESS);
+    assert(clSetKernelArg(f.kern, 3u, sizeof(bias), &bias) == CL_SUCCESS);
+    assert(clSetKernelArg(f.kern, 4u, 64u, NULL) == CL_SUCCESS);
+    /* the compiler dropped argument 1; it still has to be set, as any argument does */
+    assert(nd_run(&f, 1u, NULL, &one, NULL) == CL_INVALID_KERNEL_ARGS);
+    assert(clSetKernelArg(f.kern, 1u, sizeof(ignored), &ignored) == CL_SUCCESS);
+    assert(nd_run(&f, 1u, NULL, &one, NULL) == CL_SUCCESS);
+    const garnet_mock_dispatch *d = nd_one();
+    assert(d->descriptor_count == 2u);
+    expect_descriptor(d, 0u, 0u, storage_type);
+    expect_descriptor(d, 0u, 1u, storage_type);
+    assert(find_descriptor(d, 0u, 0u)->range == 256u);
+    const uint8_t *pod = find_descriptor(d, 0u, 1u)->head;
+    assert(memcmp(pod, &bias, 4u) == 0 && memcmp(pod + 4u, &scale, 4u) == 0);
+    assert(spec_of(d, 3u) == 16u);
+
+    cl_int err = 0;
+    cl_kernel second = clCreateKernel(f.prog, "second", &err);
+    assert(second != NULL);
+    assert(clGetKernelInfo(second, CL_KERNEL_NUM_ARGS, sizeof(nargs), &nargs, NULL) == CL_SUCCESS);
+    assert(nargs == 6u);
+    static const char *const names[] = { "src", "samp", "dst", "table", "count", "dir" };
+    for (cl_uint a = 0u; a < 6u; ++a) expect_arg_name(second, a, names[a]);
+    cl_kernel_arg_access_qualifier access = 0u;
+    assert(clGetKernelArgInfo(second, 0u, CL_KERNEL_ARG_ACCESS_QUALIFIER, sizeof(access), &access, NULL) ==
+           CL_SUCCESS);
+    assert(access == CL_KERNEL_ARG_ACCESS_READ_ONLY);
+
+    const cl_image_format fmt = { CL_RGBA, CL_UNORM_INT8 };
+    cl_image_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.image_type = CL_MEM_OBJECT_IMAGE2D;
+    desc.image_width = 4u;
+    desc.image_height = 4u;
+    cl_mem src = clCreateImage(f.ctx, CL_MEM_READ_ONLY, &fmt, &desc, NULL, &err);
+    assert(src != NULL);
+    cl_mem dst = clCreateImage(f.ctx, CL_MEM_WRITE_ONLY, &fmt, &desc, NULL, &err);
+    assert(dst != NULL);
+    cl_sampler samp = clCreateSampler(f.ctx, CL_FALSE, CL_ADDRESS_CLAMP, CL_FILTER_NEAREST, &err);
+    assert(samp != NULL);
+    const cl_uint count = 9u;
+    const cl_uint dir[4] = { 1u, 2u, 3u, 4u }; /* a uint3 argument is passed as four components */
+    assert(clSetKernelArg(second, 0u, sizeof(src), &src) == CL_SUCCESS);
+    assert(clSetKernelArg(second, 1u, sizeof(samp), &samp) == CL_SUCCESS);
+    assert(clSetKernelArg(second, 2u, sizeof(dst), &dst) == CL_SUCCESS);
+    assert(clSetKernelArg(second, 3u, sizeof(buf), &buf) == CL_SUCCESS);
+    assert(clSetKernelArg(second, 4u, sizeof(count), &count) == CL_SUCCESS);
+    assert(clSetKernelArg(second, 5u, 8u, dir) == CL_INVALID_ARG_SIZE);
+    assert(clSetKernelArg(second, 5u, sizeof(dir), dir) == CL_SUCCESS);
+    g_reset_dispatches();
+    assert(clEnqueueNDRangeKernel(f.q, second, 1u, NULL, &one, NULL, 0u, NULL, NULL) == CL_SUCCESS);
+    d = nd_one();
+    assert(d->descriptor_count == 5u);
+    expect_descriptor(d, 1u, 0u, sampled_type);
+    expect_descriptor(d, 1u, 1u, sampler_type);
+    expect_descriptor(d, 1u, 2u, storage_image_type);
+    expect_descriptor(d, 0u, 0u, uniform_type);
+    expect_descriptor(d, 1u, 3u, uniform_type);
+    assert(memcmp(find_descriptor(d, 1u, 3u)->head, dir, 12u) == 0);
+    assert(d->push_size == 4u && memcmp(d->push, &count, 4u) == 0);
+
+    assert(clReleaseSampler(samp) == CL_SUCCESS);
+    assert(clReleaseMemObject(dst) == CL_SUCCESS);
+    assert(clReleaseMemObject(src) == CL_SUCCESS);
+    assert(clReleaseMemObject(buf) == CL_SUCCESS);
+    assert(clReleaseKernel(second) == CL_SUCCESS);
+    nd_close(&f);
+
+    /* A damaged module is parsed or rejected, never read out of bounds. */
+    char fuzz_path[1024];
+    snprintf(fuzz_path, sizeof(fuzz_path), "%s/reflect.spv", g_fixture_dir);
+    size_t fuzz_len = 0u;
+    uint8_t *good = read_file_all(fuzz_path, &fuzz_len);
+    garnet_spv_module *module = (garnet_spv_module *)malloc(sizeof(*module));
+    assert(module != NULL);
+    for (size_t w = 5u; w < fuzz_len / 4u; ++w) {
+        static const uint32_t values[] = { 0u, 1u, 7u, 63u, 65u, 0x7FFFFFFFu, 0xFFFFFFFFu };
+        uint32_t saved;
+        memcpy(&saved, good + w * 4u, 4u);
+        for (size_t v = 0u; v < sizeof(values) / sizeof(values[0]); ++v) {
+            memcpy(good + w * 4u, &values[v], 4u);
+            (void)garnet_spv_parse(good, fuzz_len, module);
+        }
+        memcpy(good + w * 4u, &saved, 4u);
+    }
+    free(module);
+    free(good);
+
+    /* reqd_work_group_size known only from reflection */
+    f = nd_open(dev, "reflect_reqd");
+    size_t cwg[3] = { 0u, 0u, 0u };
+    assert(clGetKernelWorkGroupInfo(f.kern, dev, CL_KERNEL_COMPILE_WORK_GROUP_SIZE, sizeof(cwg), cwg, NULL) ==
+           CL_SUCCESS);
+    assert(cwg[0] == 8u && cwg[1] == 4u && cwg[2] == 1u);
+    const size_t fit[2] = { 16u, 8u }, other[2] = { 4u, 4u };
+    assert(nd_run(&f, 2u, NULL, fit, other) == CL_INVALID_WORK_GROUP_SIZE);
+    assert(nd_run(&f, 2u, NULL, fit, NULL) == CL_SUCCESS);
+    expect_wg(nd_one(), 8u, 4u, 1u);
+    nd_close(&f);
+
+    /* Reflection the runtime cannot honour: the module is refused with a reason, never run. */
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/reflect_refused.spv", g_fixture_dir);
+    size_t len = 0u;
+    uint8_t *spv = read_file_all(path, &len);
+    cl_context ctx = clCreateContext(NULL, 1u, &dev, NULL, NULL, &err);
+    cl_program prog = clCreateProgramWithIL(ctx, spv, len, &err);
+    assert(prog != NULL && err == CL_SUCCESS);
+    free(spv);
+    assert(clBuildProgram(prog, 1u, &dev, "", NULL, NULL) == CL_BUILD_PROGRAM_FAILURE);
+    char log[512] = "";
+    assert(clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, sizeof(log), log, NULL) == CL_SUCCESS);
+    assert(strstr(log, "LiteralSampler") != NULL);
+    assert(clCreateKernel(prog, "reflect_refused", &err) == NULL && err == CL_INVALID_PROGRAM_EXECUTABLE);
+    assert(clReleaseProgram(prog) == CL_SUCCESS);
+    assert(clReleaseContext(ctx) == CL_SUCCESS);
+    printf("[PASS] test_reflected_arguments\n");
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "Usage: %s <vec_add_scale.spv> <mock_clspv.sh> <fixture-dir>\n", argv[0]);
@@ -1128,6 +1288,7 @@ int main(int argc, char **argv) {
     test_null_buffer_arg(dev);
     test_global_offset(dev);
     test_split_dispatch(dev);
+    test_reflected_arguments(dev);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");

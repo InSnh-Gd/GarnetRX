@@ -169,6 +169,7 @@ typedef struct garnet_vk_image {
 } garnet_vk_image;
 
 typedef struct garnet_vk_desc_binding {
+    uint32_t set; /* below the set_count of the dispatch */
     uint32_t binding;
     VkDescriptorType type;
     VkBuffer buffer;
@@ -216,8 +217,8 @@ typedef struct garnet_vk_ndrange {
 } garnet_vk_ndrange;
 
 bool garnet_vk_compute_dispatch(garnet_vk_device *dev, VkPipeline pipeline, VkPipelineLayout pipeline_layout,
-                                VkDescriptorSetLayout desc_layout, const garnet_vk_desc_binding *bindings,
-                                uint32_t binding_count, const void *push_data, uint32_t push_size,
+                                const VkDescriptorSetLayout *set_layouts, uint32_t set_count,
+                                const garnet_vk_desc_binding *bindings, uint32_t binding_count, const void *push_data, uint32_t push_size,
                                 const garnet_vk_ndrange *range, bool profile, garnet_vk_dispatch_timestamps *ts);
 
 uint64_t garnet_cl_monotonic_ns(void);

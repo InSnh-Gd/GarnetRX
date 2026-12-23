@@ -112,12 +112,12 @@ cl_program clCreateProgramWithIL(cl_context context, const void *il, size_t leng
     prog->has_il = true;
     /* The reflected module is several hundred KiB: parse into the program, never onto the stack. */
     const garnet_spv_status parsed = garnet_spv_parse(il, length, &prog->spv);
-    if (parsed != GARNET_SPV_OK) {
+    if (parsed != GARNET_SPV_OK && parsed != GARNET_SPV_ERR_UNSUPPORTED) {
         clReleaseProgram(prog);
         if (errcode_ret) *errcode_ret = parsed == GARNET_SPV_ERR_OUT_OF_MEMORY ? CL_OUT_OF_HOST_MEMORY : CL_INVALID_VALUE;
         return NULL;
     }
-    prog->spv_valid = true;
+    prog->spv_valid = parsed == GARNET_SPV_OK;
 
     if (errcode_ret) *errcode_ret = CL_SUCCESS;
     return prog;
@@ -162,7 +162,7 @@ cl_program clCreateProgramWithBinary(cl_context context, cl_uint num_devices, co
     prog->il_len = lengths[0];
     prog->has_il = true;
     const garnet_spv_status parsed = garnet_spv_parse(copy, lengths[0], &prog->spv);
-    if (parsed != GARNET_SPV_OK) {
+    if (parsed != GARNET_SPV_OK && parsed != GARNET_SPV_ERR_UNSUPPORTED) {
         const cl_int err = parsed == GARNET_SPV_ERR_OUT_OF_MEMORY ? CL_OUT_OF_HOST_MEMORY : CL_INVALID_BINARY;
         clReleaseProgram(prog);
         for (cl_uint i = 0u; i < num_devices; ++i) {
@@ -171,8 +171,8 @@ cl_program clCreateProgramWithBinary(cl_context context, cl_uint num_devices, co
         if (errcode_ret) *errcode_ret = err;
         return NULL;
     }
-    prog->spv_valid = true;
-    prog->binary_type = CL_PROGRAM_BINARY_TYPE_EXECUTABLE;
+    prog->spv_valid = parsed == GARNET_SPV_OK;
+    if (prog->spv_valid) prog->binary_type = CL_PROGRAM_BINARY_TYPE_EXECUTABLE;
     for (cl_uint i = 0u; i < num_devices; ++i) {
         if (binary_status) binary_status[i] = CL_SUCCESS;
     }
@@ -253,11 +253,13 @@ cl_int clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_i
             if (pfn_notify) pfn_notify(program, user_data);
             return cerr;
         }
-        if (garnet_spv_parse(compiled_spv, compiled_len, &program->spv) != GARNET_SPV_OK) {
+        const garnet_spv_status parsed = garnet_spv_parse(compiled_spv, compiled_len, &program->spv);
+        if (parsed != GARNET_SPV_OK) {
             free(compiled_spv);
             program->build_status = CL_BUILD_ERROR;
-            snprintf(program->build_log, sizeof(program->build_log),
-                     "garnet-opencl: compiler produced invalid SPIR-V module");
+            snprintf(program->build_log, sizeof(program->build_log), "garnet-opencl: %s",
+                     parsed == GARNET_SPV_ERR_UNSUPPORTED ? program->spv.reject_reason
+                                                          : "compiler produced invalid SPIR-V module");
             pthread_mutex_unlock(&program->lock);
             if (pfn_notify) pfn_notify(program, user_data);
             return CL_BUILD_PROGRAM_FAILURE;
@@ -275,6 +277,9 @@ cl_int clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_i
     garnet_vk_device *vk = garnet_cl_context_primary_vk(program->context);
     if (!vk || !program->spv_valid) {
         program->build_status = CL_BUILD_ERROR;
+        if (program->spv.reject_reason[0] != '\0') {
+            snprintf(program->build_log, sizeof(program->build_log), "garnet-opencl: %s", program->spv.reject_reason);
+        }
         pthread_mutex_unlock(&program->lock);
         return CL_BUILD_PROGRAM_FAILURE;
     }
@@ -504,10 +509,13 @@ static void kernel_destroy_vk_pipeline(cl_kernel k) {
     if (!vk) return;
     if (k->pipeline) vk->fn.destroy_pipeline(vk->device, k->pipeline, NULL);
     if (k->pipeline_layout) vk->fn.destroy_pipeline_layout(vk->device, k->pipeline_layout, NULL);
-    if (k->desc_layout) vk->fn.destroy_descriptor_set_layout(vk->device, k->desc_layout, NULL);
+    for (uint32_t s = 0u; s < k->set_count; ++s) {
+        if (k->desc_layouts[s]) vk->fn.destroy_descriptor_set_layout(vk->device, k->desc_layouts[s], NULL);
+        k->desc_layouts[s] = VK_NULL_HANDLE;
+    }
+    k->set_count = 0u;
     k->pipeline = VK_NULL_HANDLE;
     k->pipeline_layout = VK_NULL_HANDLE;
-    k->desc_layout = VK_NULL_HANDLE;
 }
 
 static void kernel_release_bound_args(cl_kernel k) {
@@ -689,12 +697,14 @@ cl_int clSetKernelArg(cl_kernel kernel, cl_uint arg_index, size_t arg_size, cons
                 pthread_mutex_unlock(&kernel->lock);
                 return CL_INVALID_ARG_VALUE;
             }
-            if (arg_size != spec->size_bytes || arg_size > sizeof(slot->scalar)) {
+            /* a 3-component vector is passed as four components; the module may keep only three */
+            const bool padded_vec3 = spec->size_bytes % 3u == 0u && arg_size == (size_t)spec->size_bytes / 3u * 4u;
+            if ((arg_size != spec->size_bytes && !padded_vec3) || spec->size_bytes > sizeof(slot->scalar)) {
                 pthread_mutex_unlock(&kernel->lock);
                 return CL_INVALID_ARG_SIZE;
             }
-            memcpy(slot->scalar, arg_value, arg_size);
-            slot->scalar_size = arg_size;
+            memcpy(slot->scalar, arg_value, spec->size_bytes);
+            slot->scalar_size = spec->size_bytes;
             slot->is_set = true;
             break;
         }
@@ -708,6 +718,15 @@ cl_int clSetKernelArg(cl_kernel kernel, cl_uint arg_index, size_t arg_size, cons
                 return CL_INVALID_ARG_SIZE;
             }
             slot->local_size = arg_size;
+            slot->is_set = true;
+            break;
+        }
+        case GARNET_SPV_ARG_UNUSED: {
+            /* nothing is known about it, and nothing reads it */
+            if (arg_size == 0u) {
+                pthread_mutex_unlock(&kernel->lock);
+                return CL_INVALID_ARG_SIZE;
+            }
             slot->is_set = true;
             break;
         }
@@ -766,8 +785,9 @@ cl_int clGetKernelArgInfo(cl_kernel kernel, cl_uint arg_indx, cl_kernel_arg_info
             return garnet_cl_copy_info(&q, sizeof(q), param_value_size, param_value, param_value_size_ret);
         }
         case CL_KERNEL_ARG_ACCESS_QUALIFIER: {
-            const cl_kernel_arg_access_qualifier q =
-                (spec->kind == GARNET_SPV_ARG_IMAGE) ? CL_KERNEL_ARG_ACCESS_READ_WRITE : CL_KERNEL_ARG_ACCESS_NONE;
+            const cl_kernel_arg_access_qualifier q = spec->kind != GARNET_SPV_ARG_IMAGE ? CL_KERNEL_ARG_ACCESS_NONE
+                                                     : spec->sampled ? CL_KERNEL_ARG_ACCESS_READ_ONLY
+                                                                     : CL_KERNEL_ARG_ACCESS_READ_WRITE;
             return garnet_cl_copy_info(&q, sizeof(q), param_value_size, param_value, param_value_size_ret);
         }
         case CL_KERNEL_ARG_TYPE_QUALIFIER: {
@@ -816,6 +836,7 @@ static void spec_set_put_u32(garnet_cl_spec_set *set, uint32_t id, size_t value)
 /* The work-group size the kernel insists on in dimension d, or 0 if the dispatch may choose. A
  * size constant the application specialised itself counts as required. */
 static size_t required_local_size(cl_kernel kernel, uint32_t d) {
+    if (kernel->info.has_reqd_size) return kernel->info.reqd_size[d];
     if (!kernel->info.has_local_size) return 0u;
     if (!kernel->info.local_is_spec[d]) return kernel->info.local_size[d];
     for (uint32_t i = 0u; i < kernel->program->spec_override_count; ++i) {
@@ -916,18 +937,34 @@ cl_int clGetKernelSubGroupInfo(cl_kernel kernel, cl_device_id device, cl_kernel_
 
 /* Compute pipeline compilation & NDRange dispatch */
 
-static VkDescriptorType map_spv_arg_vk_desc(garnet_spv_arg_kind kind) {
-    switch (kind) {
+static VkDescriptorType map_spv_arg_vk_desc(const garnet_spv_arg *a) {
+    switch (a->kind) {
         case GARNET_SPV_ARG_UNIFORM_BUFFER:
             return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         case GARNET_SPV_ARG_IMAGE:
-            return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            return a->sampled ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         case GARNET_SPV_ARG_SAMPLER:
             return VK_DESCRIPTOR_TYPE_SAMPLER;
+        case GARNET_SPV_ARG_SCALAR:
+            return a->pod == GARNET_SPV_POD_UNIFORM ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                                    : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         case GARNET_SPV_ARG_BUFFER:
         default:
             return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     }
+}
+
+/* True for the first argument of a descriptor; plain values packed into one buffer share it. */
+static bool arg_opens_descriptor(const garnet_spv_kernel *info, uint32_t index) {
+    const garnet_spv_arg *a = &info->args[index];
+    if (!garnet_spv_arg_uses_descriptor(a)) return false;
+    for (uint32_t j = 0u; j < index; ++j) {
+        const garnet_spv_arg *b = &info->args[j];
+        if (garnet_spv_arg_uses_descriptor(b) && b->descriptor_set == a->descriptor_set && b->binding == a->binding) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool ensure_kernel_pipeline(cl_kernel kernel, garnet_vk_device *vk, const garnet_cl_spec_set *spec) {
@@ -935,26 +972,29 @@ static bool ensure_kernel_pipeline(cl_kernel kernel, garnet_vk_device *vk, const
     kernel_destroy_vk_pipeline(kernel); /* dispatches are synchronous, so it is idle */
     if (!kernel->program->shader_module) return false;
 
-    VkDescriptorSetLayoutBinding dsl_bindings[GARNET_SPV_MAX_ARGS];
-    uint32_t binding_count = 0u;
-    for (uint32_t i = 0u; i < kernel->info.arg_count; ++i) {
-        const garnet_spv_arg *a = &kernel->info.args[i];
-        if (a->kind == GARNET_SPV_ARG_SCALAR || a->kind == GARNET_SPV_ARG_LOCAL_MEM) continue;
-        memset(&dsl_bindings[binding_count], 0, sizeof(dsl_bindings[binding_count]));
-        dsl_bindings[binding_count].binding = a->binding;
-        dsl_bindings[binding_count].descriptorType = map_spv_arg_vk_desc(a->kind);
-        dsl_bindings[binding_count].descriptorCount = 1u;
-        dsl_bindings[binding_count].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        binding_count++;
-    }
-
-    if (binding_count > 0u) {
+    const uint32_t set_count = kernel->info.descriptor_count ? kernel->info.max_descriptor_set + 1u : 0u;
+    if (set_count > GARNET_SPV_MAX_SETS) return false;
+    for (uint32_t s = 0u; s < set_count; ++s) { /* a set the kernel skips gets an empty layout */
+        VkDescriptorSetLayoutBinding dsl_bindings[GARNET_SPV_MAX_ARGS];
+        uint32_t binding_count = 0u;
+        for (uint32_t i = 0u; i < kernel->info.arg_count; ++i) {
+            const garnet_spv_arg *a = &kernel->info.args[i];
+            if (!arg_opens_descriptor(&kernel->info, i) || a->descriptor_set != s) continue;
+            memset(&dsl_bindings[binding_count], 0, sizeof(dsl_bindings[binding_count]));
+            dsl_bindings[binding_count].binding = a->binding;
+            dsl_bindings[binding_count].descriptorType = map_spv_arg_vk_desc(a);
+            dsl_bindings[binding_count].descriptorCount = 1u;
+            dsl_bindings[binding_count].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            binding_count++;
+        }
         VkDescriptorSetLayoutCreateInfo dslci;
         memset(&dslci, 0, sizeof(dslci));
         dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         dslci.bindingCount = binding_count;
         dslci.pBindings = dsl_bindings;
-        if (vk->fn.create_descriptor_set_layout(vk->device, &dslci, NULL, &kernel->desc_layout) != VK_SUCCESS) {
+        kernel->set_count = s + 1u;
+        if (vk->fn.create_descriptor_set_layout(vk->device, &dslci, NULL, &kernel->desc_layouts[s]) != VK_SUCCESS) {
+            kernel_destroy_vk_pipeline(kernel);
             return false;
         }
     }
@@ -968,9 +1008,9 @@ static bool ensure_kernel_pipeline(cl_kernel kernel, garnet_vk_device *vk, const
     VkPipelineLayoutCreateInfo plci;
     memset(&plci, 0, sizeof(plci));
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    if (kernel->desc_layout) {
-        plci.setLayoutCount = 1u;
-        plci.pSetLayouts = &kernel->desc_layout;
+    if (kernel->set_count > 0u) {
+        plci.setLayoutCount = kernel->set_count;
+        plci.pSetLayouts = kernel->desc_layouts;
     }
     if (pcr.size > 0u) {
         plci.pushConstantRangeCount = 1u;
@@ -1014,6 +1054,49 @@ static size_t pick_auto_local_dim(size_t global_dim, size_t max_dim, size_t rema
         if ((global_dim % d) == 0u) return d;
     }
     return 1u;
+}
+
+/* Plain arguments the module keeps in a buffer: one buffer per descriptor, filled for this dispatch.
+ * The caller destroys the `*pod_count` buffers, also on failure. */
+static bool build_pod_buffers(cl_kernel kernel, garnet_vk_device *vk, garnet_vk_buffer *pods, uint32_t *pod_count,
+                              garnet_vk_desc_binding *bindings, uint32_t *binding_count) {
+    const garnet_spv_kernel *info = &kernel->info;
+    for (uint32_t first = 0u; first < info->arg_count; ++first) {
+        const garnet_spv_arg *a = &info->args[first];
+        if (a->kind != GARNET_SPV_ARG_SCALAR || !arg_opens_descriptor(info, first)) continue;
+        size_t size = 0u;
+        for (uint32_t i = first; i < info->arg_count; ++i) {
+            const garnet_spv_arg *b = &info->args[i];
+            if (!garnet_spv_arg_uses_descriptor(b) || b->descriptor_set != a->descriptor_set || b->binding != a->binding) {
+                continue;
+            }
+            if ((size_t)b->push_offset + b->size_bytes > size) size = (size_t)b->push_offset + b->size_bytes;
+        }
+        size = (size + 15u) & ~(size_t)15u; /* covers the block's tail padding */
+        uint8_t *data = (uint8_t *)calloc(1u, size);
+        if (!data) return false;
+        for (uint32_t i = first; i < info->arg_count; ++i) {
+            const garnet_spv_arg *b = &info->args[i];
+            if (!garnet_spv_arg_uses_descriptor(b) || b->descriptor_set != a->descriptor_set || b->binding != a->binding) {
+                continue;
+            }
+            memcpy(data + b->push_offset, kernel->args[i].scalar, b->size_bytes);
+        }
+        garnet_vk_buffer *pod = &pods[*pod_count];
+        const bool made = garnet_vk_buffer_create(vk, size, true, pod);
+        if (made) (*pod_count)++;
+        const bool filled = made && garnet_vk_buffer_write(vk, pod, 0u, size, data, false, NULL);
+        free(data);
+        if (!filled) return false;
+        garnet_vk_desc_binding *out = &bindings[(*binding_count)++];
+        memset(out, 0, sizeof(*out));
+        out->set = a->descriptor_set;
+        out->binding = a->binding;
+        out->type = map_spv_arg_vk_desc(a);
+        out->buffer = pod->buffer;
+        out->range = size;
+    }
+    return true;
 }
 
 cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, cl_uint work_dim,
@@ -1142,7 +1225,7 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
             pthread_mutex_unlock(&kernel->lock);
             return CL_INVALID_KERNEL_ARGS;
         }
-        if (spec->kind == GARNET_SPV_ARG_SCALAR) {
+        if (spec->kind == GARNET_SPV_ARG_SCALAR && spec->pod == GARNET_SPV_POD_PUSH) {
             if (spec->push_offset + spec->size_bytes > push_size) {
                 pthread_mutex_unlock(&kernel->lock);
                 return CL_INVALID_KERNEL_ARGS;
@@ -1161,8 +1244,9 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
                 pthread_mutex_unlock(&kernel->lock);
                 return CL_OUT_OF_RESOURCES;
             }
+            bindings[binding_count].set = spec->descriptor_set;
             bindings[binding_count].binding = spec->binding;
-            bindings[binding_count].type = map_spv_arg_vk_desc(spec->kind);
+            bindings[binding_count].type = map_spv_arg_vk_desc(spec);
             bindings[binding_count].buffer = target->buffer;
             bindings[binding_count].offset = target_offset;
             bindings[binding_count].range = target_size;
@@ -1174,8 +1258,9 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
                 pthread_mutex_unlock(&kernel->lock);
                 return CL_INVALID_KERNEL_ARGS;
             }
+            bindings[binding_count].set = spec->descriptor_set;
             bindings[binding_count].binding = spec->binding;
-            bindings[binding_count].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            bindings[binding_count].type = map_spv_arg_vk_desc(spec);
             bindings[binding_count].buffer = VK_NULL_HANDLE;
             bindings[binding_count].offset = 0u;
             bindings[binding_count].range = 0u;
@@ -1187,6 +1272,7 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
                 pthread_mutex_unlock(&kernel->lock);
                 return CL_INVALID_KERNEL_ARGS;
             }
+            bindings[binding_count].set = spec->descriptor_set;
             bindings[binding_count].binding = spec->binding;
             bindings[binding_count].type = VK_DESCRIPTOR_TYPE_SAMPLER;
             bindings[binding_count].buffer = VK_NULL_HANDLE;
@@ -1248,14 +1334,23 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
         return CL_OUT_OF_RESOURCES;
     }
 
+    garnet_vk_buffer pods[GARNET_SPV_MAX_ARGS];
+    uint32_t pod_count = 0u;
+    if (!build_pod_buffers(kernel, vk, pods, &pod_count, bindings, &binding_count)) {
+        for (uint32_t i = 0u; i < pod_count; ++i) garnet_vk_buffer_destroy(vk, &pods[i]);
+        pthread_mutex_unlock(&kernel->lock);
+        return CL_OUT_OF_RESOURCES;
+    }
+
     const cl_ulong sub_ns = garnet_cl_monotonic_ns();
     garnet_vk_dispatch_timestamps ts;
     const bool profile = (command_queue->properties & CL_QUEUE_PROFILING_ENABLE) != 0u;
     const garnet_vk_ndrange range = { { groups[0], groups[1], groups[2] }, { lws[0], lws[1], lws[2] },
                                     { offset[0], offset[1], offset[2] }, nd };
-    const bool ok = garnet_vk_compute_dispatch(vk, kernel->pipeline, kernel->pipeline_layout, kernel->desc_layout,
-                                               bindings, binding_count, push_size > 0u ? push_buf : NULL, push_size,
+    const bool ok = garnet_vk_compute_dispatch(vk, kernel->pipeline, kernel->pipeline_layout, kernel->desc_layouts,
+                                               kernel->set_count, bindings, binding_count, push_size > 0u ? push_buf : NULL, push_size,
                                                &range, profile, &ts);
+    for (uint32_t i = 0u; i < pod_count; ++i) garnet_vk_buffer_destroy(vk, &pods[i]);
     pthread_mutex_unlock(&kernel->lock);
 
     if (!ok) return CL_OUT_OF_RESOURCES;

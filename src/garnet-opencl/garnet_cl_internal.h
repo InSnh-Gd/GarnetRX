@@ -181,7 +181,7 @@ typedef struct garnet_cl_bound_arg {
     bool is_set;
     cl_mem mem;
     cl_sampler sampler;
-    uint8_t scalar[64];
+    uint8_t scalar[GARNET_SPV_MAX_POD_BYTES];
     size_t scalar_size;
     size_t local_size;
 } garnet_cl_bound_arg;
@@ -196,7 +196,8 @@ struct _cl_kernel {
     garnet_spv_kernel info;
     garnet_cl_bound_arg args[GARNET_SPV_MAX_ARGS];
 
-    VkDescriptorSetLayout desc_layout;
+    VkDescriptorSetLayout desc_layouts[GARNET_SPV_MAX_SETS];
+    uint32_t set_count;
     VkPipelineLayout pipeline_layout;
     VkPipeline pipeline;
     garnet_cl_spec_set pipeline_spec; /* what `pipeline` was specialised with */

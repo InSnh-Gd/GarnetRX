@@ -1,0 +1,18 @@
+; A literal sampler declared in the source: the runtime cannot create it.
+               OpCapability Shader
+               OpExtension "SPV_KHR_non_semantic_info"
+       %refl = OpExtInstImport "NonSemantic.ClspvReflection.5"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "reflect_refused"
+               OpExecutionMode %main LocalSize 1 1 1
+       %name = OpString "reflect_refused"
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+         %c0 = OpConstant %u32 0
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd
+          %k = OpExtInst %void %refl Kernel %main %name %c0 %c0
+          %s = OpExtInst %void %refl LiteralSampler %c0 %c0 %c0

@@ -113,7 +113,7 @@ typedef struct mock_cmd_entry {
     VkBufferImageCopy bic;
     VkImageCopy ic;
     mock_pipeline *pipeline;
-    mock_desc_set *desc_set;
+    mock_desc_set *desc_sets[GARNET_MOCK_MAX_SETS];
     uint8_t push_data[MOCK_MAX_PUSH];
     uint32_t push_size;
     uint32_t gx, gy, gz;
@@ -125,7 +125,7 @@ typedef struct mock_cmd_buf {
     mock_cmd_entry cmds[MOCK_MAX_CMDS];
     uint32_t cmd_count;
     mock_pipeline *cur_pipeline;
-    mock_desc_set *cur_desc_set;
+    mock_desc_set *cur_desc_sets[GARNET_MOCK_MAX_SETS];
     uint8_t cur_push[MOCK_MAX_PUSH];
     uint32_t cur_push_size;
 } mock_cmd_buf;
@@ -169,8 +169,26 @@ static void log_dispatch(const mock_cmd_entry *e) {
     memcpy(d->spec_value, e->pipeline->spec_value, sizeof(d->spec_value));
     d->push_size = e->push_size;
     memcpy(d->push, e->push_data, e->push_size);
-    if (e->desc_set && e->desc_set->bindings[0].bound && e->desc_set->bindings[0].buf) {
-        d->binding0_range = e->desc_set->bindings[0].range;
+    if (e->desc_sets[0] && e->desc_sets[0]->bindings[0].bound && e->desc_sets[0]->bindings[0].buf) {
+        d->binding0_range = e->desc_sets[0]->bindings[0].range;
+    }
+    for (uint32_t s = 0u; s < GARNET_MOCK_MAX_SETS; ++s) {
+        for (uint32_t b = 0u; e->desc_sets[s] && b < MOCK_MAX_BINDINGS; ++b) {
+            const mock_desc_binding *mb = &e->desc_sets[s]->bindings[b];
+            if (!mb->bound || d->descriptor_count >= GARNET_MOCK_MAX_DESCRIPTORS) continue;
+            garnet_mock_descriptor *out = &d->descriptors[d->descriptor_count++];
+            out->set = s;
+            out->binding = b;
+            out->type = (uint32_t)mb->type;
+            out->range = mb->buf ? mb->range : 0u;
+            if (mb->buf && mb->buf->mem && mb->buf->mem->data) {
+                const uint64_t at = mb->buf->mem_offset + mb->offset;
+                const uint64_t n = mb->range < sizeof(out->head) ? mb->range : sizeof(out->head);
+                if (at <= mb->buf->mem->size && n <= mb->buf->mem->size - at) {
+                    memcpy(out->head, mb->buf->mem->data + at, (size_t)n);
+                }
+            }
+        }
     }
 }
 
@@ -932,10 +950,11 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkCmdBindDescriptorSets(VkCommandBuffer c
                                                                uint32_t dynCount, const uint32_t *pDynOffsets) {
     (void)bp;
     (void)layout;
-    (void)firstSet;
     (void)dynCount;
     (void)pDynOffsets;
-    if (setCount > 0u && pSets) ((mock_cmd_buf *)cmd)->cur_desc_set = (mock_desc_set *)pSets[0];
+    for (uint32_t i = 0u; pSets && i < setCount && firstSet + i < GARNET_MOCK_MAX_SETS; ++i) {
+        ((mock_cmd_buf *)cmd)->cur_desc_sets[firstSet + i] = (mock_desc_set *)pSets[i];
+    }
 }
 
 static VKAPI_ATTR void VKAPI_CALL mock_vkCmdPushConstants(VkCommandBuffer cmd, VkPipelineLayout layout,
@@ -957,7 +976,7 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkCmdDispatch(VkCommandBuffer cmd, uint32
     memset(e, 0, sizeof(*e));
     e->op = MOCK_OP_DISPATCH;
     e->pipeline = cb->cur_pipeline;
-    e->desc_set = cb->cur_desc_set;
+    memcpy(e->desc_sets, cb->cur_desc_sets, sizeof(e->desc_sets));
     e->push_size = cb->cur_push_size;
     if (e->push_size > 0u) memcpy(e->push_data, cb->cur_push, e->push_size);
     e->gx = gx;
@@ -1169,16 +1188,16 @@ static void exec_cmd_entry(mock_device *dev, const mock_cmd_entry *e) {
             break;
         case MOCK_OP_DISPATCH:
             log_dispatch(e);
-            if (e->pipeline && strcmp(e->pipeline->entry_name, "vec_add_scale") == 0 && e->desc_set &&
-                e->desc_set->bindings[0].bound && e->desc_set->bindings[1].bound && e->desc_set->bindings[2].bound &&
+            if (e->pipeline && strcmp(e->pipeline->entry_name, "vec_add_scale") == 0 && e->desc_sets[0] &&
+                e->desc_sets[0]->bindings[0].bound && e->desc_sets[0]->bindings[1].bound && e->desc_sets[0]->bindings[2].bound &&
                 e->push_size >= 8u) {
                 uint32_t count = 0u;
                 float scale = 1.0f;
                 memcpy(&count, e->push_data + 0u, 4u);
                 memcpy(&scale, e->push_data + 4u, 4u);
-                const mock_desc_binding *ba = &e->desc_set->bindings[0];
-                const mock_desc_binding *bb = &e->desc_set->bindings[1];
-                const mock_desc_binding *bc = &e->desc_set->bindings[2];
+                const mock_desc_binding *ba = &e->desc_sets[0]->bindings[0];
+                const mock_desc_binding *bb = &e->desc_sets[0]->bindings[1];
+                const mock_desc_binding *bc = &e->desc_sets[0]->bindings[2];
                 if (ba->buf && bb->buf && bc->buf && ba->buf->mem && bb->buf->mem && bc->buf->mem) {
                     const float *fa = (const float *)(ba->buf->mem->data + ba->buf->mem_offset + ba->offset);
                     const float *fb = (const float *)(bb->buf->mem->data + bb->buf->mem_offset + bb->offset);

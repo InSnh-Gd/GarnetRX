@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,6 +16,8 @@
 #define GARNET_SPV_MAX_SPEC_CONSTANTS 64u
 #define GARNET_SPV_MAX_NAME 128u
 #define GARNET_SPV_MAX_BOUND 1048576u
+#define GARNET_SPV_MAX_SETS 4u /* every Vulkan device binds at least this many */
+#define GARNET_SPV_MAX_POD_BYTES 128u /* the largest built-in OpenCL type, double16 */
 
 /* SPIR-V opcodes used for compute reflection */
 #define GARNET_SPV_OP_ENTRY_POINT 15u
@@ -44,6 +47,7 @@
 #define GARNET_SPV_OP_DECORATE 71u
 #define GARNET_SPV_OP_MEMBER_DECORATE 72u
 #define GARNET_SPV_OP_NAME 5u
+#define GARNET_SPV_OP_STRING 7u
 #define GARNET_SPV_OP_MEMBER_NAME 6u
 
 /* SPIR-V execution models & modes */
@@ -69,7 +73,22 @@
 #define GARNET_SPV_BUILTIN_WORKGROUP_ID 26u
 #define GARNET_SPV_BUILTIN_GLOBAL_INVOCATION_ID 28u
 
-/* NonSemantic.ClspvReflection instructions that ask the runtime for NDRange values */
+/* NonSemantic.ClspvReflection instructions */
+#define GARNET_SPV_REFL_KERNEL 1u
+#define GARNET_SPV_REFL_ARG_INFO 2u
+#define GARNET_SPV_REFL_ARG_STORAGE_BUFFER 3u
+#define GARNET_SPV_REFL_ARG_UNIFORM 4u
+#define GARNET_SPV_REFL_ARG_POD_STORAGE_BUFFER 5u
+#define GARNET_SPV_REFL_ARG_POD_UNIFORM 6u
+#define GARNET_SPV_REFL_ARG_POD_PUSH_CONSTANT 7u
+#define GARNET_SPV_REFL_ARG_SAMPLED_IMAGE 8u
+#define GARNET_SPV_REFL_ARG_STORAGE_IMAGE 9u
+#define GARNET_SPV_REFL_ARG_SAMPLER 10u
+#define GARNET_SPV_REFL_ARG_WORKGROUP 11u
+#define GARNET_SPV_REFL_SPEC_WG_SIZE 12u
+#define GARNET_SPV_REFL_REQUIRED_WG_SIZE 24u
+#define GARNET_SPV_REFL_WORKGROUP_VARIABLE_SIZE 42u
+/* ... and the ones that ask the runtime for NDRange values */
 #define GARNET_SPV_REFL_SPEC_GLOBAL_OFFSET 13u
 #define GARNET_SPV_REFL_SPEC_WORK_DIM 14u
 #define GARNET_SPV_REFL_PUSH_FIRST 15u /* 15..20, in garnet_spv_ndrange_push order */
@@ -92,7 +111,8 @@ typedef enum garnet_spv_status {
     GARNET_SPV_ERR_TOO_MANY_ARGS = -11,
     GARNET_SPV_ERR_DUPLICATE_BINDING = -12,
     GARNET_SPV_ERR_OVERFLOW = -13,
-    GARNET_SPV_ERR_OUT_OF_MEMORY = -14
+    GARNET_SPV_ERR_OUT_OF_MEMORY = -14,
+    GARNET_SPV_ERR_UNSUPPORTED = -15 /* reject_reason says what */
 } garnet_spv_status;
 
 typedef enum garnet_spv_arg_kind {
@@ -101,8 +121,16 @@ typedef enum garnet_spv_arg_kind {
     GARNET_SPV_ARG_IMAGE = 2,
     GARNET_SPV_ARG_SAMPLER = 3,
     GARNET_SPV_ARG_SCALAR = 4,
-    GARNET_SPV_ARG_LOCAL_MEM = 5
+    GARNET_SPV_ARG_LOCAL_MEM = 5,
+    GARNET_SPV_ARG_UNUSED = 6 /* the compiler dropped it: it takes a value nothing reads */
 } garnet_spv_arg_kind;
+
+/* Where a GARNET_SPV_ARG_SCALAR value lives; push_offset is its offset there. */
+typedef enum garnet_spv_pod {
+    GARNET_SPV_POD_PUSH = 0,
+    GARNET_SPV_POD_STORAGE = 1,
+    GARNET_SPV_POD_UNIFORM = 2
+} garnet_spv_pod;
 
 typedef struct garnet_spv_arg {
     garnet_spv_arg_kind kind;
@@ -112,6 +140,8 @@ typedef struct garnet_spv_arg {
     uint32_t size_bytes;
     uint32_t spec_id;
     bool has_spec_id;
+    garnet_spv_pod pod;
+    bool sampled; /* an image the module reads through a sampled-image descriptor */
     uint32_t elem_bytes; /* __local pointer: element size, to turn an argument size into an array length */
     char name[GARNET_SPV_MAX_NAME];
 } garnet_spv_arg;
@@ -171,6 +201,8 @@ typedef struct garnet_spv_kernel {
     bool has_local_size;
     bool local_is_spec[3];
     uint32_t local_spec_id[3];
+    bool has_reqd_size; /* reqd_work_group_size, from reflection */
+    uint32_t reqd_size[3];
     uint32_t arg_count;
     garnet_spv_arg args[GARNET_SPV_MAX_ARGS];
     uint32_t push_constant_size;
@@ -184,6 +216,8 @@ typedef struct garnet_spv_module {
     uint32_t version_major;
     uint32_t version_minor;
     uint32_t bound;
+    bool reflected; /* argument tables come from NonSemantic.ClspvReflection */
+    char reject_reason[192];
     uint32_t kernel_count;
     garnet_spv_kernel kernels[GARNET_SPV_MAX_KERNELS];
     uint32_t spec_const_count;
@@ -284,6 +318,11 @@ static inline uint32_t garnet_spv_type_size_bytes(const garnet_spv_type_info *ty
     }
 }
 
+static inline bool garnet_spv_arg_uses_descriptor(const garnet_spv_arg *a) {
+    if (a->kind == GARNET_SPV_ARG_SCALAR) return a->pod != GARNET_SPV_POD_PUSH;
+    return a->kind != GARNET_SPV_ARG_LOCAL_MEM && a->kind != GARNET_SPV_ARG_UNUSED;
+}
+
 static inline int garnet_spv_arg_compare(const garnet_spv_arg *a, const garnet_spv_arg *b) {
     const int a_cat = (a->kind == GARNET_SPV_ARG_SCALAR) ? 1 : ((a->kind == GARNET_SPV_ARG_LOCAL_MEM) ? 2 : 0);
     const int b_cat = (b->kind == GARNET_SPV_ARG_SCALAR) ? 1 : ((b->kind == GARNET_SPV_ARG_LOCAL_MEM) ? 2 : 0);
@@ -300,6 +339,258 @@ static inline int garnet_spv_arg_compare(const garnet_spv_arg *a, const garnet_s
     if (a->has_spec_id != b->has_spec_id) return a->has_spec_id ? -1 : 1;
     if (a->spec_id != b->spec_id) return (a->spec_id < b->spec_id) ? -1 : 1;
     return 0;
+}
+
+/* NonSemantic.ClspvReflection: instruction numbers and operand order as in SPIRV-Headers
+ * NonSemanticClspvReflection.h and clspv's SPIRVProducerPass.cpp. */
+static inline const char *garnet_spv_refl_name(uint32_t what) {
+    static const char *const names[] = {
+        "?", "Kernel", "ArgumentInfo", "ArgumentStorageBuffer", "ArgumentUniform", "ArgumentPodStorageBuffer",
+        "ArgumentPodUniform", "ArgumentPodPushConstant", "ArgumentSampledImage", "ArgumentStorageImage",
+        "ArgumentSampler", "ArgumentWorkgroup", "SpecConstantWorkgroupSize", "SpecConstantGlobalOffset",
+        "SpecConstantWorkDim", "PushConstantGlobalOffset", "PushConstantEnqueuedLocalSize", "PushConstantGlobalSize",
+        "PushConstantRegionOffset", "PushConstantNumWorkgroups", "PushConstantRegionGroupOffset",
+        "ConstantDataStorageBuffer", "ConstantDataUniform", "LiteralSampler", "PropertyRequiredWorkgroupSize",
+        "SpecConstantSubgroupMaxSize", "ArgumentPointerPushConstant", "ArgumentPointerUniform",
+        "ProgramScopeVariablesStorageBuffer", "ProgramScopeVariablePointerRelocation",
+        "ImageArgumentInfoChannelOrderPushConstant", "ImageArgumentInfoChannelDataTypePushConstant",
+        "ImageArgumentInfoChannelOrderUniform", "ImageArgumentInfoChannelDataTypeUniform",
+        "ArgumentStorageTexelBuffer", "ArgumentUniformTexelBuffer", "ConstantDataPointerPushConstant",
+        "ProgramScopeVariablePointerPushConstant", "PrintfInfo", "PrintfBufferStorageBuffer",
+        "PrintfBufferPointerPushConstant", "NormalizedSamplerMaskPushConstant", "WorkgroupVariableSize",
+    };
+    return what < sizeof(names) / sizeof(names[0]) ? names[what] : "?";
+}
+
+/* Refuses a module the runtime would otherwise run wrongly; the reason goes into the build log. */
+static inline garnet_spv_status garnet_spv_refuse(garnet_spv_module *out, const char *what, const char *detail) {
+    snprintf(out->reject_reason, sizeof(out->reject_reason), "%s%s%s", what, detail[0] ? ": " : "", detail);
+    return GARNET_SPV_ERR_UNSUPPORTED;
+}
+
+/* One Argument* instruction. `value` holds its operands after the kernel declaration. */
+static inline garnet_spv_status garnet_spv_reflect_arg(garnet_spv_module *out, garnet_spv_kernel *k, uint32_t what,
+                                                       const uint32_t *value) {
+    const uint32_t ordinal = value[0];
+    if (ordinal >= k->arg_count || k->args[ordinal].kind != GARNET_SPV_ARG_UNUSED) return GARNET_SPV_ERR_INVALID_ID;
+    garnet_spv_arg *a = &k->args[ordinal];
+    a->size_bytes = (uint32_t)sizeof(void *);
+    bool has_binding = true;
+    switch (what) {
+        case GARNET_SPV_REFL_ARG_STORAGE_BUFFER:
+            a->kind = GARNET_SPV_ARG_BUFFER;
+            break;
+        case GARNET_SPV_REFL_ARG_UNIFORM:
+            a->kind = GARNET_SPV_ARG_UNIFORM_BUFFER;
+            break;
+        case GARNET_SPV_REFL_ARG_SAMPLED_IMAGE:
+        case GARNET_SPV_REFL_ARG_STORAGE_IMAGE:
+            a->kind = GARNET_SPV_ARG_IMAGE;
+            a->sampled = what == GARNET_SPV_REFL_ARG_SAMPLED_IMAGE;
+            break;
+        case GARNET_SPV_REFL_ARG_SAMPLER:
+            a->kind = GARNET_SPV_ARG_SAMPLER;
+            break;
+        case GARNET_SPV_REFL_ARG_POD_STORAGE_BUFFER:
+        case GARNET_SPV_REFL_ARG_POD_UNIFORM:
+        case GARNET_SPV_REFL_ARG_POD_PUSH_CONSTANT: {
+            has_binding = what != GARNET_SPV_REFL_ARG_POD_PUSH_CONSTANT;
+            const uint32_t offset = value[has_binding ? 3 : 1];
+            const uint32_t size = value[has_binding ? 4 : 2];
+            const uint32_t limit = has_binding ? 65536u : 256u;
+            if (size == 0u || size > GARNET_SPV_MAX_POD_BYTES || offset > limit - size) {
+                return garnet_spv_refuse(out, "unsupported plain argument size or offset in kernel", k->name);
+            }
+            a->kind = GARNET_SPV_ARG_SCALAR;
+            a->pod = !has_binding ? GARNET_SPV_POD_PUSH
+                     : what == GARNET_SPV_REFL_ARG_POD_UNIFORM ? GARNET_SPV_POD_UNIFORM
+                                                                : GARNET_SPV_POD_STORAGE;
+            a->push_offset = offset;
+            a->size_bytes = size;
+            break;
+        }
+        case GARNET_SPV_REFL_ARG_WORKGROUP:
+            has_binding = false;
+            if (value[2] == 0u) return GARNET_SPV_ERR_INVALID_ID;
+            a->kind = GARNET_SPV_ARG_LOCAL_MEM;
+            a->has_spec_id = true;
+            a->spec_id = value[1];
+            a->elem_bytes = value[2];
+            a->size_bytes = value[2];
+            break;
+        default:
+            return GARNET_SPV_ERR_INVALID_ID;
+    }
+    if (has_binding) {
+        if (value[1] >= GARNET_SPV_MAX_SETS) {
+            return garnet_spv_refuse(out, "descriptor set number too high in kernel", k->name);
+        }
+        a->descriptor_set = value[1];
+        a->binding = value[2];
+    }
+    return GARNET_SPV_OK;
+}
+
+/* Arguments may share a descriptor only when they are plain values packed into one buffer. */
+static inline garnet_spv_status garnet_spv_count_descriptors(garnet_spv_kernel *k) {
+    for (uint32_t i = 0u; i < k->arg_count; ++i) {
+        const garnet_spv_arg *a = &k->args[i];
+        if (!garnet_spv_arg_uses_descriptor(a)) continue;
+        bool shared = false;
+        for (uint32_t j = 0u; j < i; ++j) {
+            const garnet_spv_arg *b = &k->args[j];
+            if (!garnet_spv_arg_uses_descriptor(b) || b->descriptor_set != a->descriptor_set ||
+                b->binding != a->binding) {
+                continue;
+            }
+            if (a->kind != GARNET_SPV_ARG_SCALAR || b->kind != GARNET_SPV_ARG_SCALAR || a->pod != b->pod) {
+                return GARNET_SPV_ERR_DUPLICATE_BINDING;
+            }
+            shared = true;
+        }
+        if (shared) continue;
+        k->descriptor_count++;
+        if (a->descriptor_set > k->max_descriptor_set) k->max_descriptor_set = a->descriptor_set;
+    }
+    return GARNET_SPV_OK;
+}
+
+/* Builds each kernel's argument list from the module's reflection. A module without Kernel
+ * instructions leaves `reflected` false and keeps the table synthesised from its variables. */
+static inline garnet_spv_status garnet_spv_reflect(const uint8_t *bytes, size_t word_count, uint32_t bound,
+                                                   uint32_t reflection_id, const uint32_t *const_u32,
+                                                   const bool *has_const_u32, garnet_spv_module *out) {
+    /* For an OpString its word position, for an ArgumentInfo that of its name string. */
+    size_t *string_at = (size_t *)calloc(bound, sizeof(*string_at));
+    uint8_t *kernel_of = (uint8_t *)calloc(bound, sizeof(*kernel_of)); /* Kernel result -> index + 1 */
+    if (!string_at || !kernel_of) {
+        free(string_at);
+        free(kernel_of);
+        return GARNET_SPV_ERR_OUT_OF_MEMORY;
+    }
+    bool described[GARNET_SPV_MAX_KERNELS] = { false };
+    bool wants_kernel = false;
+    garnet_spv_status status = GARNET_SPV_OK;
+
+    for (size_t pos = 5u; pos < word_count && status == GARNET_SPV_OK;) {
+        const uint32_t inst = garnet_spv_read_u32(bytes, pos);
+        const uint32_t wc = inst >> 16u;
+        const size_t at = pos;
+        pos += wc;
+        if ((inst & 0xFFFFu) == GARNET_SPV_OP_STRING && wc >= 3u) {
+            const uint32_t id = garnet_spv_read_u32(bytes, at + 1u);
+            if (id < bound) string_at[id] = at;
+            continue;
+        }
+        if ((inst & 0xFFFFu) != GARNET_SPV_OP_EXT_INST || wc < 5u ||
+            garnet_spv_read_u32(bytes, at + 3u) != reflection_id) {
+            continue;
+        }
+        const uint32_t result = garnet_spv_read_u32(bytes, at + 2u);
+        const uint32_t what = garnet_spv_read_u32(bytes, at + 4u);
+        const uint32_t operands = wc - 5u;
+        uint32_t id[7] = { 0u };
+        for (uint32_t i = 0u; i < operands && i < 7u; ++i) id[i] = garnet_spv_read_u32(bytes, at + 5u + i);
+        if (result >= bound) {
+            status = GARNET_SPV_ERR_INVALID_ID;
+        } else if (what == GARNET_SPV_REFL_KERNEL) {
+            if (operands < 3u) {
+                status = garnet_spv_refuse(out, "reflection without an argument count (compiler too old)", "");
+                break;
+            }
+            uint32_t k = 0u;
+            while (k < out->kernel_count && out->kernels[k].entry_id != id[0]) k++;
+            if (k == out->kernel_count || described[k] || id[2] >= bound || !has_const_u32[id[2]]) {
+                status = GARNET_SPV_ERR_INVALID_ID;
+                break;
+            }
+            if (const_u32[id[2]] > GARNET_SPV_MAX_ARGS) {
+                status = garnet_spv_refuse(out, "too many arguments in kernel", out->kernels[k].name);
+                break;
+            }
+            if (operands >= 4u && id[3] < bound && (const_u32[id[3]] & 1u) != 0u) {
+                status = garnet_spv_refuse(out, "printf is not supported, used by kernel", out->kernels[k].name);
+                break;
+            }
+            described[k] = true;
+            out->reflected = true;
+            kernel_of[result] = (uint8_t)(k + 1u);
+            out->kernels[k].arg_count = const_u32[id[2]];
+            for (uint32_t i = 0u; i < GARNET_SPV_MAX_ARGS; ++i) out->kernels[k].args[i].kind = GARNET_SPV_ARG_UNUSED;
+        } else if (what == GARNET_SPV_REFL_ARG_INFO) {
+            if (operands >= 1u && id[0] < bound) string_at[result] = string_at[id[0]];
+        } else if ((what >= GARNET_SPV_REFL_ARG_STORAGE_BUFFER && what <= GARNET_SPV_REFL_ARG_WORKGROUP) ||
+                   what == GARNET_SPV_REFL_REQUIRED_WG_SIZE) {
+            wants_kernel = true;
+            /* operands after the kernel declaration; an ArgumentInfo may follow them */
+            uint32_t need = 3u; /* ordinal, set, binding; or ordinal, offset, size */
+            if (what == GARNET_SPV_REFL_ARG_POD_STORAGE_BUFFER || what == GARNET_SPV_REFL_ARG_POD_UNIFORM) need = 5u;
+            if (operands < need + 1u) {
+                status = GARNET_SPV_ERR_BAD_WORD_COUNT;
+                break;
+            }
+            const uint32_t k = id[0] < bound ? kernel_of[id[0]] : 0u;
+            if (k == 0u) {
+                status = GARNET_SPV_ERR_INVALID_ID;
+                break;
+            }
+            uint32_t value[5] = { 0u };
+            for (uint32_t i = 0u; i < need && status == GARNET_SPV_OK; ++i) {
+                if (id[i + 1u] >= bound || !has_const_u32[id[i + 1u]]) status = GARNET_SPV_ERR_INVALID_ID;
+                else value[i] = const_u32[id[i + 1u]];
+            }
+            if (status != GARNET_SPV_OK) break;
+            garnet_spv_kernel *kernel = &out->kernels[k - 1u];
+            if (what == GARNET_SPV_REFL_REQUIRED_WG_SIZE) {
+                for (uint32_t d = 0u; d < 3u; ++d) {
+                    if (value[d] == 0u || !kernel->has_local_size ||
+                        (!kernel->local_is_spec[d] && kernel->local_size[d] != value[d])) {
+                        status = garnet_spv_refuse(out, "required work-group size contradicts the module in kernel",
+                                                   kernel->name);
+                        break;
+                    }
+                    kernel->reqd_size[d] = value[d];
+                }
+                kernel->has_reqd_size = status == GARNET_SPV_OK;
+                continue;
+            }
+            status = garnet_spv_reflect_arg(out, kernel, what, value);
+            const uint32_t info = operands > need + 1u ? id[need + 1u] : 0u;
+            if (status == GARNET_SPV_OK && info != 0u && info < bound && string_at[info] != 0u) {
+                const size_t s = string_at[info];
+                const uint32_t swc = garnet_spv_read_u32(bytes, s) >> 16u;
+                garnet_spv_arg *a = &kernel->args[value[0]];
+                if (!garnet_spv_read_string(bytes, s + 2u, s + swc, a->name, sizeof(a->name), NULL)) a->name[0] = '\0';
+            }
+        } else if (what == GARNET_SPV_REFL_SPEC_WG_SIZE) {
+            for (uint32_t d = 0u; d < 3u && status == GARNET_SPV_OK; ++d) {
+                if (operands < 3u || id[d] >= bound || !has_const_u32[id[d]]) {
+                    status = GARNET_SPV_ERR_INVALID_ID;
+                    break;
+                }
+                for (uint32_t k = 0u; k < out->kernel_count; ++k) {
+                    if (!out->kernels[k].local_is_spec[d] || out->kernels[k].local_spec_id[d] != const_u32[id[d]]) {
+                        status = garnet_spv_refuse(out, "work-group size specialisation constants not found", "");
+                    }
+                }
+            }
+        } else if (!(what >= GARNET_SPV_REFL_SPEC_GLOBAL_OFFSET &&
+                     what < GARNET_SPV_REFL_PUSH_FIRST + GARNET_SPV_PUSH_COUNT) &&
+                   what != GARNET_SPV_REFL_WORKGROUP_VARIABLE_SIZE) {
+            char detail[96];
+            snprintf(detail, sizeof(detail), "%s (%u)", garnet_spv_refl_name(what), what);
+            status = garnet_spv_refuse(out, "unsupported reflection instruction", detail);
+        }
+    }
+
+    if (status == GARNET_SPV_OK && !out->reflected && wants_kernel) status = GARNET_SPV_ERR_INVALID_ID;
+    for (uint32_t k = 0u; k < out->kernel_count && status == GARNET_SPV_OK && out->reflected; ++k) {
+        status = described[k] ? garnet_spv_count_descriptors(&out->kernels[k])
+                              : garnet_spv_refuse(out, "no reflection for kernel", out->kernels[k].name);
+    }
+    free(string_at);
+    free(kernel_of);
+    return status;
 }
 
 static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_len, garnet_spv_module *out) {
@@ -761,7 +1052,11 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
         }
     }
 
-    /* Pass 3: synthesize reflected argument table for every compute entry point */
+    if (status == GARNET_SPV_OK && reflection_id != 0u) {
+        status = garnet_spv_reflect(bytes, word_count, bound, reflection_id, const_u32, has_const_u32, out);
+    }
+
+    /* Pass 3: push block size, static __local bytes, and the argument table of an unreflected module */
     if (status == GARNET_SPV_OK) {
         garnet_spv_arg collected[GARNET_SPV_MAX_ARGS];
         uint32_t collected_count = 0u;
@@ -780,7 +1075,7 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
 
             if (sc == GARNET_SPV_STORAGE_STORAGE_BUFFER || sc == GARNET_SPV_STORAGE_UNIFORM ||
                 sc == GARNET_SPV_STORAGE_UNIFORM_CONSTANT) {
-                if (!vars[id].has_binding) continue;
+                if (out->reflected || !vars[id].has_binding) continue;
                 const uint32_t dset = vars[id].has_set ? vars[id].descriptor_set : 0u;
                 const uint32_t dbind = vars[id].binding;
 
@@ -832,7 +1127,7 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
                         status = GARNET_SPV_ERR_OVERFLOW;
                         break;
                     }
-                    bool runtime_filled = false;
+                    bool runtime_filled = out->reflected; /* or described by reflection */
                     for (uint32_t p = 0u; p < GARNET_SPV_PUSH_COUNT; ++p) {
                         if (ndrange.push[p].size != 0u && off >= ndrange.push[p].offset &&
                             off - ndrange.push[p].offset < ndrange.push[p].size) {
@@ -885,6 +1180,7 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
                     static_local = bytes > UINT32_MAX - static_local ? UINT32_MAX : static_local + bytes;
                     continue;
                 }
+                if (out->reflected) continue;
                 if (collected_count >= GARNET_SPV_MAX_ARGS) {
                     status = GARNET_SPV_ERR_TOO_MANY_ARGS;
                     break;
@@ -925,13 +1221,23 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
             } else {
                 const uint32_t aligned_push = (max_push_end + 3u) & ~3u;
                 for (uint32_t k = 0u; k < out->kernel_count; ++k) {
-                    out->kernels[k].arg_count = collected_count;
-                    if (collected_count > 0u) {
-                        memcpy(out->kernels[k].args, collected, collected_count * sizeof(garnet_spv_arg));
+                    garnet_spv_kernel *kernel = &out->kernels[k];
+                    uint32_t push_end = aligned_push;
+                    if (out->reflected) {
+                        for (uint32_t i = 0u; i < kernel->arg_count; ++i) {
+                            const garnet_spv_arg *a = &kernel->args[i];
+                            const uint32_t end = (a->push_offset + a->size_bytes + 3u) & ~3u;
+                            if (a->kind == GARNET_SPV_ARG_SCALAR && a->pod == GARNET_SPV_POD_PUSH && end > push_end) {
+                                push_end = end;
+                            }
+                        }
+                    } else {
+                        kernel->arg_count = collected_count;
+                        memcpy(kernel->args, collected, collected_count * sizeof(garnet_spv_arg));
+                        kernel->descriptor_count = desc_count;
+                        kernel->max_descriptor_set = max_set;
                     }
-                    out->kernels[k].push_constant_size = aligned_push;
-                    out->kernels[k].descriptor_count = desc_count;
-                    out->kernels[k].max_descriptor_set = max_set;
+                    kernel->push_constant_size = push_end;
                     out->kernels[k].static_local_bytes = static_local;
                     out->kernels[k].ndrange = ndrange;
                 }

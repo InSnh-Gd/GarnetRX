@@ -1,0 +1,112 @@
+; Two kernels described by NonSemantic.ClspvReflection. They reuse (set 0, binding 0) with
+; different descriptor types, keep plain arguments in a storage buffer, a uniform buffer and push
+; constants, and the second kernel uses descriptor set 1.
+               OpCapability Shader
+               OpExtension "SPV_KHR_non_semantic_info"
+       %refl = OpExtInstImport "NonSemantic.ClspvReflection.5"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %first "first"
+               OpEntryPoint GLCompute %second "second"
+               OpExecutionMode %first LocalSize 1 1 1
+               OpExecutionMode %second LocalSize 1 1 1
+     %s_first = OpString "first"
+    %s_second = OpString "second"
+       %s_out = OpString "out"
+    %s_unused = OpString "unused"
+     %s_scale = OpString "scale"
+      %s_bias = OpString "bias"
+   %s_scratch = OpString "scratch"
+       %s_src = OpString "src"
+      %s_samp = OpString "samp"
+       %s_dst = OpString "dst"
+     %s_table = OpString "table"
+     %s_count = OpString "count"
+       %s_dir = OpString "dir"
+               OpDecorate %len SpecId 3
+               OpDecorate %buf_st Block
+               OpMemberDecorate %buf_st 0 Offset 0
+               OpDecorate %pc_st Block
+               OpMemberDecorate %pc_st 0 Offset 0
+               OpDecorate %rt ArrayStride 4
+               OpDecorate %v_out DescriptorSet 0
+               OpDecorate %v_out Binding 0
+               OpDecorate %v_pod DescriptorSet 0
+               OpDecorate %v_pod Binding 1
+               OpDecorate %v_table DescriptorSet 0
+               OpDecorate %v_table Binding 0
+               OpDecorate %v_src DescriptorSet 1
+               OpDecorate %v_src Binding 0
+               OpDecorate %v_samp DescriptorSet 1
+               OpDecorate %v_samp Binding 1
+               OpDecorate %v_dst DescriptorSet 1
+               OpDecorate %v_dst Binding 2
+               OpDecorate %v_dir DescriptorSet 1
+               OpDecorate %v_dir Binding 3
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+        %f32 = OpTypeFloat 32
+         %c0 = OpConstant %u32 0
+         %c1 = OpConstant %u32 1
+         %c2 = OpConstant %u32 2
+         %c3 = OpConstant %u32 3
+         %c4 = OpConstant %u32 4
+         %c5 = OpConstant %u32 5
+         %c6 = OpConstant %u32 6
+         %c8 = OpConstant %u32 8
+        %c12 = OpConstant %u32 12
+        %len = OpSpecConstant %u32 1
+         %rt = OpTypeRuntimeArray %u32
+     %buf_st = OpTypeStruct %rt
+      %pc_st = OpTypeStruct %u32
+      %p_buf = OpTypePointer StorageBuffer %buf_st
+      %p_ubo = OpTypePointer Uniform %pc_st
+       %p_pc = OpTypePointer PushConstant %pc_st
+        %arr = OpTypeArray %f32 %len
+     %p_work = OpTypePointer Workgroup %arr
+    %sampled = OpTypeImage %f32 2D 0 0 0 1 Unknown
+    %storage = OpTypeImage %f32 2D 0 0 0 2 Rgba8
+    %sampler = OpTypeSampler
+  %p_sampled = OpTypePointer UniformConstant %sampled
+  %p_storage = OpTypePointer UniformConstant %storage
+  %p_sampler = OpTypePointer UniformConstant %sampler
+      %v_out = OpVariable %p_buf StorageBuffer
+      %v_pod = OpVariable %p_buf StorageBuffer
+    %v_table = OpVariable %p_ubo Uniform
+      %v_dir = OpVariable %p_ubo Uniform
+       %v_pc = OpVariable %p_pc PushConstant
+     %v_work = OpVariable %p_work Workgroup
+      %v_src = OpVariable %p_sampled UniformConstant
+      %v_dst = OpVariable %p_storage UniformConstant
+     %v_samp = OpVariable %p_sampler UniformConstant
+      %first = OpFunction %void None %fn
+         %l1 = OpLabel
+               OpReturn
+               OpFunctionEnd
+     %second = OpFunction %void None %fn
+         %l2 = OpLabel
+               OpReturn
+               OpFunctionEnd
+         %k1 = OpExtInst %void %refl Kernel %first %s_first %c5 %c0
+      %i_out = OpExtInst %void %refl ArgumentInfo %s_out
+   %i_unused = OpExtInst %void %refl ArgumentInfo %s_unused
+    %i_scale = OpExtInst %void %refl ArgumentInfo %s_scale
+     %i_bias = OpExtInst %void %refl ArgumentInfo %s_bias
+  %i_scratch = OpExtInst %void %refl ArgumentInfo %s_scratch
+         %a0 = OpExtInst %void %refl ArgumentStorageBuffer %k1 %c0 %c0 %c0 %i_out
+         %a2 = OpExtInst %void %refl ArgumentPodStorageBuffer %k1 %c2 %c0 %c1 %c4 %c4 %i_scale
+         %a3 = OpExtInst %void %refl ArgumentPodStorageBuffer %k1 %c3 %c0 %c1 %c0 %c4 %i_bias
+         %a4 = OpExtInst %void %refl ArgumentWorkgroup %k1 %c4 %c3 %c4 %i_scratch
+         %k2 = OpExtInst %void %refl Kernel %second %s_second %c6 %c0
+      %i_src = OpExtInst %void %refl ArgumentInfo %s_src
+     %i_samp = OpExtInst %void %refl ArgumentInfo %s_samp
+      %i_dst = OpExtInst %void %refl ArgumentInfo %s_dst
+    %i_table = OpExtInst %void %refl ArgumentInfo %s_table
+    %i_count = OpExtInst %void %refl ArgumentInfo %s_count
+      %i_dir = OpExtInst %void %refl ArgumentInfo %s_dir
+         %b0 = OpExtInst %void %refl ArgumentSampledImage %k2 %c0 %c1 %c0 %i_src
+         %b1 = OpExtInst %void %refl ArgumentSampler %k2 %c1 %c1 %c1 %i_samp
+         %b2 = OpExtInst %void %refl ArgumentStorageImage %k2 %c2 %c1 %c2 %i_dst
+         %b3 = OpExtInst %void %refl ArgumentUniform %k2 %c3 %c0 %c0 %i_table
+         %b4 = OpExtInst %void %refl ArgumentPodPushConstant %k2 %c4 %c0 %c4 %i_count
+         %b5 = OpExtInst %void %refl ArgumentPodUniform %k2 %c5 %c1 %c3 %c0 %c12 %i_dir
