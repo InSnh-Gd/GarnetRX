@@ -991,6 +991,21 @@ static void test_sha_key_disk_fallback_and_spv_fallback_module(void) {
     assert(!gm_xlate_key_valid("../escape"));
     assert(!gm_xlate_key_valid("short"));
 
+    /* A new translator, OS build or device profile must not read the previous one's shaders. */
+    uint8_t fp[32] = { 1u };
+    char base_key[65], other_key[65];
+    gm_xlate_dir_key(base_key, "0011", "25G332", fp);
+    assert(gm_xlate_key_valid(base_key));
+    gm_xlate_dir_key(other_key, "0011", "25G332", fp);
+    assert(strcmp(base_key, other_key) == 0);
+    gm_xlate_dir_key(other_key, "0012", "25G332", fp);
+    assert(strcmp(base_key, other_key) != 0);
+    gm_xlate_dir_key(other_key, "0011", "25G333", fp);
+    assert(strcmp(base_key, other_key) != 0);
+    fp[0] = 2u;
+    gm_xlate_dir_key(other_key, "0011", "25G332", fp);
+    assert(strcmp(base_key, other_key) != 0);
+
     /* Disk cache selection, atomic write, and LRU trim. */
     char tpl[] = "/tmp/gm_scache_XXXXXX";
     char *dir = mkdtemp(tpl);

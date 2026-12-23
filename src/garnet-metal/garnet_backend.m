@@ -2597,11 +2597,11 @@ static void gm_open_radv_attempt(void) {
                           pcKey, sizeof(pcKey));
     (void)pcKey;
 
-    /* Recompute xlate key with live device feature profile & write .keymeta for UUID-aware pruning. */
+    /* Add the live device feature profile to the xlate key & write .keymeta for UUID-aware pruning. */
     char liveXlateKey[65];
     uint8_t profFp[32] = { 0 };
     (void)rdna4x_v4_profile_fingerprint(profFp);
-    gm_hex_encode(profFp, sizeof(profFp), liveXlateKey);
+    gm_xlate_dir_key(liveXlateKey, xlUuidHex, RDNA4R.osVersion, profFp);
     gm_cache_plan_tiers(rdna4_is_ws() ? true : false, rdna4x_sandboxed() ? true : false,
                         noDisk, getenv("HOME"), userCacheDir[0] ? userCacheDir : NULL,
                         garnet_getenv("GARNET_PCACHE_DIR"), getprogname(),

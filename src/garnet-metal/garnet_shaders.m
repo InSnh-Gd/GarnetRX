@@ -612,8 +612,12 @@ GARNET_INTERNAL NSString *rdna4x_v4_user_dir(void) {
     char outDir[GM_XLATE_PATH_MAX] = { 0 };
     uint8_t fpBytes[32];
     char fpSha[65];
+    uint8_t xlUuid[16];
+    char xlUuidHex[33] = { 0 };
+    if (rdna4x_file_uuid(rdna4x_xlib_path().fileSystemRepresentation, xlUuid))
+        gm_hex_encode(xlUuid, sizeof(xlUuid), xlUuidHex);
     (void)rdna4x_v4_profile_fingerprint(fpBytes);
-    gm_hex_encode(fpBytes, sizeof(fpBytes), fpSha);
+    gm_xlate_dir_key(fpSha, xlUuidHex, RDNA4R.osVersion, fpBytes);
     const char *tmpEnv = getenv("TMPDIR");
     char tmpReal[PATH_MAX];
     const char *tmpBase = (tmpEnv && tmpEnv[0]) ? tmpEnv : "/private/tmp";
