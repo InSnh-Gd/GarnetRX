@@ -102,6 +102,7 @@ typedef struct garnet_spv_arg {
     uint32_t size_bytes;
     uint32_t spec_id;
     bool has_spec_id;
+    uint32_t elem_bytes; /* __local pointer: element size, to turn an argument size into an array length */
     char name[GARNET_SPV_MAX_NAME];
 } garnet_spv_arg;
 
@@ -127,6 +128,7 @@ typedef struct garnet_spv_kernel {
     uint32_t push_constant_size;
     uint32_t descriptor_count;
     uint32_t max_descriptor_set;
+    uint32_t static_local_bytes; /* __local arrays declared inside kernels of this module */
 } garnet_spv_kernel;
 
 typedef struct garnet_spv_module {
@@ -661,6 +663,7 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
         uint32_t max_push_end = 0u;
         uint32_t desc_count = 0u;
         uint32_t max_set = 0u;
+        uint32_t static_local = 0u;
 
         for (uint32_t id = 1u; id < bound && status == GARNET_SPV_OK; ++id) {
             if (!vars[id].present) continue;
@@ -742,7 +745,29 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
                     running_off = off + msz;
                     if (running_off > max_push_end) max_push_end = running_off;
                 }
-            } else if (sc == GARNET_SPV_STORAGE_WORKGROUP) {
+            } else if (sc == GARNET_SPV_STORAGE_WORKGROUP && pointee_id > 0u && pointee_id < bound) {
+                /* A __local pointer argument is an array whose length is a specialisation
+                 * constant. Any other Workgroup variable is declared inside a kernel. */
+                uint32_t len_id = 0u;
+                uint32_t elem_sz = 0u;
+                uint32_t bytes = 0u;
+                if (types[pointee_id].opcode == GARNET_SPV_OP_TYPE_ARRAY) {
+                    elem_sz = garnet_spv_type_size_bytes(types, bound, types[pointee_id].elem_type_id, 0u);
+                    len_id = types[pointee_id].count;
+                    if (len_id > 0u && len_id < bound && has_const_u32[len_id] && elem_sz > 0u) {
+                        if (const_u32[len_id] > UINT32_MAX / elem_sz) {
+                            status = GARNET_SPV_ERR_OVERFLOW;
+                            break;
+                        }
+                        bytes = elem_sz * const_u32[len_id];
+                    }
+                } else {
+                    bytes = garnet_spv_type_size_bytes(types, bound, pointee_id, 0u);
+                }
+                if (len_id == 0u || len_id >= bound || !vars[len_id].has_spec_id) {
+                    static_local = bytes > UINT32_MAX - static_local ? UINT32_MAX : static_local + bytes;
+                    continue;
+                }
                 if (collected_count >= GARNET_SPV_MAX_ARGS) {
                     status = GARNET_SPV_ERR_TOO_MANY_ARGS;
                     break;
@@ -751,26 +776,10 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
                 memset(a, 0, sizeof(*a));
                 a->kind = GARNET_SPV_ARG_LOCAL_MEM;
                 memcpy(a->name, vars[id].name, sizeof(a->name));
-                if (pointee_id > 0u && pointee_id < bound && types[pointee_id].opcode == GARNET_SPV_OP_TYPE_ARRAY) {
-                    const uint32_t elem_sz =
-                        garnet_spv_type_size_bytes(types, bound, types[pointee_id].elem_type_id, 0u);
-                    const uint32_t len_id = types[pointee_id].count;
-                    if (len_id > 0u && len_id < bound) {
-                        if (vars[len_id].has_spec_id) {
-                            a->has_spec_id = true;
-                            a->spec_id = vars[len_id].spec_id;
-                        }
-                        if (has_const_u32[len_id] && elem_sz > 0u) {
-                            if (const_u32[len_id] > UINT32_MAX / elem_sz) {
-                                status = GARNET_SPV_ERR_OVERFLOW;
-                                break;
-                            }
-                            a->size_bytes = elem_sz * const_u32[len_id];
-                        }
-                    }
-                } else if (pointee_id > 0u && pointee_id < bound) {
-                    a->size_bytes = garnet_spv_type_size_bytes(types, bound, pointee_id, 0u);
-                }
+                a->has_spec_id = true;
+                a->spec_id = vars[len_id].spec_id;
+                a->elem_bytes = elem_sz;
+                a->size_bytes = bytes;
             }
         }
 
@@ -799,6 +808,7 @@ static inline garnet_spv_status garnet_spv_parse(const void *data, size_t byte_l
                     out->kernels[k].push_constant_size = aligned_push;
                     out->kernels[k].descriptor_count = desc_count;
                     out->kernels[k].max_descriptor_set = max_set;
+                    out->kernels[k].static_local_bytes = static_local;
                 }
             }
         }

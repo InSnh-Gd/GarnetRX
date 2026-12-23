@@ -851,7 +851,7 @@ cl_int clGetKernelWorkGroupInfo(cl_kernel kernel, cl_device_id device, cl_kernel
             return garnet_cl_copy_info(cwg, sizeof(cwg), param_value_size, param_value, param_value_size_ret);
         }
         case CL_KERNEL_LOCAL_MEM_SIZE: {
-            cl_ulong local_bytes = 0u;
+            cl_ulong local_bytes = kernel->info.static_local_bytes;
             pthread_mutex_lock(&kernel->lock);
             for (uint32_t i = 0u; i < kernel->info.arg_count; ++i) {
                 if (kernel->info.args[i].kind == GARNET_SPV_ARG_LOCAL_MEM) {
@@ -1162,6 +1162,20 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
     }
     for (uint32_t d = 0u; d < 3u; ++d) {
         if (kernel->info.local_is_spec[d]) spec_set_put_u32(&spec_set, kernel->info.local_spec_id[d], lws[d]);
+    }
+
+    uint64_t local_arg_bytes = 0u;
+    for (uint32_t i = 0u; i < kernel->info.arg_count; ++i) {
+        const garnet_spv_arg *a = &kernel->info.args[i];
+        if (a->kind != GARNET_SPV_ARG_LOCAL_MEM) continue;
+        /* clSetKernelArg bounded each size by the device limit, so this cannot wrap. */
+        const uint64_t length = a->elem_bytes ? (kernel->args[i].local_size + a->elem_bytes - 1u) / a->elem_bytes : 0u;
+        local_arg_bytes += length * a->elem_bytes;
+        if (length == 0u || local_arg_bytes > vk->local_mem_size) {
+            pthread_mutex_unlock(&kernel->lock);
+            return CL_OUT_OF_RESOURCES;
+        }
+        spec_set_put_u32(&spec_set, a->spec_id, (size_t)length);
     }
 
     if (!ensure_kernel_pipeline(kernel, vk, &spec_set)) {

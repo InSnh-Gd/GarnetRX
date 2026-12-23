@@ -1,0 +1,29 @@
+; Two __local pointer arguments (array length = specialisation constant) and one
+; __local array declared in the kernel body, which is not an argument.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "local_args"
+               OpExecutionMode %main LocalSize 4 1 1
+               OpDecorate %len_a SpecId 3
+               OpDecorate %len_b SpecId 4
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+        %f32 = OpTypeFloat 32
+      %v4u32 = OpTypeVector %u32 4
+      %len_a = OpSpecConstant %u32 1
+      %len_b = OpSpecConstant %u32 1
+        %c16 = OpConstant %u32 16
+      %arr_a = OpTypeArray %f32 %len_a
+      %arr_b = OpTypeArray %v4u32 %len_b
+      %arr_s = OpTypeArray %u32 %c16
+        %p_a = OpTypePointer Workgroup %arr_a
+        %p_b = OpTypePointer Workgroup %arr_b
+        %p_s = OpTypePointer Workgroup %arr_s
+          %a = OpVariable %p_a Workgroup
+          %b = OpVariable %p_b Workgroup
+    %scratch = OpVariable %p_s Workgroup
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

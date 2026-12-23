@@ -823,6 +823,36 @@ static void test_work_group_size(cl_device_id dev, const uint8_t *vec_spv, size_
     printf("[PASS] test_work_group_size\n");
 }
 
+static void test_local_pointer_args(cl_device_id dev) {
+    nd_fixture f = nd_open(dev, "local_args");
+    cl_uint nargs = 0u;
+    assert(clGetKernelInfo(f.kern, CL_KERNEL_NUM_ARGS, sizeof(nargs), &nargs, NULL) == CL_SUCCESS);
+    assert(nargs == 2u); /* the in-kernel array is not an argument */
+
+    const size_t four = 4u;
+    assert(clSetKernelArg(f.kern, 0u, 100u, NULL) == CL_SUCCESS);
+    assert(clSetKernelArg(f.kern, 1u, 160u, NULL) == CL_SUCCESS);
+    assert(nd_run(&f, 1u, NULL, &four, &four) == CL_SUCCESS);
+    assert(spec_of(nd_one(), 3u) == 25u && spec_of(nd_one(), 4u) == 10u);
+
+    cl_ulong bytes = 0u;
+    assert(clGetKernelWorkGroupInfo(f.kern, dev, CL_KERNEL_LOCAL_MEM_SIZE, sizeof(bytes), &bytes, NULL) ==
+           CL_SUCCESS);
+    assert(bytes == 100u + 160u + 64u);
+
+    assert(clSetKernelArg(f.kern, 0u, 10u, NULL) == CL_SUCCESS); /* rounds up to whole elements */
+    assert(nd_run(&f, 1u, NULL, &four, &four) == CL_SUCCESS);
+    assert(spec_of(nd_one(), 3u) == 3u && spec_of(nd_one(), 4u) == 10u);
+
+    cl_ulong limit = 0u;
+    assert(clGetDeviceInfo(dev, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(limit), &limit, NULL) == CL_SUCCESS);
+    assert(clSetKernelArg(f.kern, 0u, (size_t)limit, NULL) == CL_SUCCESS); /* plus argument 1 is too much */
+    assert(nd_run(&f, 1u, NULL, &four, &four) == CL_OUT_OF_RESOURCES);
+    assert(nd_dispatch_count() == 0u);
+    nd_close(&f);
+    printf("[PASS] test_local_pointer_args\n");
+}
+
 /* 6. Optional clCreateProgramWithSource & external clspv compiler hook */
 static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, const char *mock_clspv_path) {
     cl_int err = 0;
@@ -916,6 +946,7 @@ int main(int argc, char **argv) {
     g_fixture_dir = argv[3];
     load_mock_log();
     test_work_group_size(dev, spv_bytes, spv_len);
+    test_local_pointer_args(dev);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");
