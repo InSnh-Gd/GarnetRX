@@ -3802,6 +3802,47 @@ static void test_unknown_nal_units_are_ignored(void) {
                                      &written, &slices) != VK_SUCCESS);
 }
 
+/* AV1 decoders ignore reserved OBU types (0 and 9..14), in av1C and in temporal units. */
+static void test_av1_reserved_obus_are_ignored(void) {
+    static const uint8_t types[] = {0, 9, 10, 11, 12, 13, 14};
+    uint8_t seqObu[64], seqPayload[64];
+    size_t seqLen = 0;
+    const size_t seqObuLen = build_av1_seq_obu(seqObu, sizeof(seqObu), 320, 180, seqPayload, &seqLen);
+    struct garnet_vt_av1_parameters params, updated;
+    assert(garnet_vt_av1_parse_sequence(&params, seqPayload, seqLen) == VK_SUCCESS);
+    for (size_t i = 0; i < sizeof(types); ++i) {
+        const uint8_t reserved[] = {(uint8_t)((types[i] << 3) | 0x02u), 2, 0x5a, 0x5a};
+
+        uint8_t config[128] = {0x81, 0x08, 0x0c, 0x00};
+        size_t n = 4;
+        memcpy(config + n, reserved, sizeof(reserved));
+        n += sizeof(reserved);
+        memcpy(config + n, seqObu, seqObuLen);
+        n += seqObuLen;
+        struct garnet_vt_av1_parameters fromConfig;
+        const VkResult configResult = garnet_vt_av1_config(&fromConfig, config, n);
+        assert(configResult == VK_SUCCESS);
+
+        uint8_t tu[256];
+        size_t len = 0;
+        memcpy(tu + len, reserved, sizeof(reserved));
+        len += sizeof(reserved);
+        len += build_av1_frame_obu(tu + len, sizeof(tu) - len, true, 0, false, 320, 180);
+        memcpy(tu + len, reserved, sizeof(reserved));
+        len += sizeof(reserved);
+
+        const struct garnet_vt_av1_dpb dpb = {0};
+        struct garnet_vt_av1_tu_result summary = {0};
+        assert(garnet_vt_inspect_av1_tu(&params, tu, len, (VkExtent2D){320, 180}, &dpb, &summary) == VK_SUCCESS);
+        assert(summary.frameCount == 1);
+        struct garnet_vt_av1_native_plan plan;
+        uint32_t planCount = 0;
+        assert(garnet_vt_av1_plan_tu(&params, tu, len, (VkExtent2D){320, 180}, &dpb, &plan, 1, &planCount,
+                                     &updated) == VK_SUCCESS);
+        assert(planCount == 1);
+    }
+}
+
 int main(void) {
     test_h264_vui_hrd_and_scaling();
     puts("PASS 1/12 H.264 VUI HRD and custom scaling matrices");
@@ -3834,6 +3875,8 @@ int main(void) {
     puts("PASS 14/14 H.264 IDR 360p->720p->360p resize, same-ID in-band SPS/PPS updates, and OOM rollback");
     test_unknown_nal_units_are_ignored();
     puts("PASS 15/15 Reserved, unspecified and enhancement-layer NAL units are ignored");
-    puts("ALL 15/15 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
+    test_av1_reserved_obus_are_ignored();
+    puts("PASS 16/16 Reserved AV1 OBU types are ignored");
+    puts("ALL 16/16 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
     return 0;
 }

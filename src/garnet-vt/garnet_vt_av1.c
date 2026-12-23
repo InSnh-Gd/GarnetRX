@@ -227,7 +227,7 @@ VkResult garnet_vt_av1_config(struct garnet_vt_av1_parameters *parameters, const
             memcpy(parameters->sequencePayload, configuration + cursor, payload);
             parameters->sequenceBytes = payload;
             haveSequence = true;
-        } else if (type != 5 && type != 15) {
+        } else if (type != 5 && type != 15 && !garnet_vt_av1_obu_reserved(type)) {
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         }
         cursor += payload;

@@ -1237,7 +1237,7 @@ static VkResult walk_av1_tu(const struct garnet_video_device *device, const stru
                 if (fl != VK_SUCCESS) return fl;
                 openFrame = false;
             }
-        } else if (type != 2 && type != 5 && type != 7 && type != 15) {
+        } else if (type != 2 && type != 5 && type != 7 && type != 15 && !garnet_vt_av1_obu_reserved(type)) {
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         }
         cursor = end;
@@ -1572,7 +1572,7 @@ VkResult garnet_vt_av1_plan_tu(const struct garnet_vt_av1_parameters *parameters
                 count++;
                 openFrame = false;
             }
-        } else if (type != 2 && type != 5 && type != 7 && type != 15) {
+        } else if (type != 2 && type != 5 && type != 7 && type != 15 && !garnet_vt_av1_obu_reserved(type)) {
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         }
         cursor = end;
