@@ -476,10 +476,12 @@ IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc) {
             finalRc = flush_vmid(vmid);
         }
         if (finalRc != kIOReturnSuccess) {
-            ScopedLock vp(gVramPoolLock);
-            PtMem mem{ &gClearSess };
-            pt_unmap(gClearSess.rootPa, dstVa, chunkPages, mem);
-            storeFence();
+            {
+                ScopedLock vp(gVramPoolLock);
+                PtMem mem{ &gClearSess };
+                pt_unmap(gClearSess.rootPa, dstVa, chunkPages, mem);
+                storeFence();
+            }
             if (vmid != 0u) {
                 ScopedLock vl(gVmidLock);
                 gVmidPool.endSubmit(vmid);

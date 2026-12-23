@@ -23,7 +23,7 @@ Acquire locks strictly in ascending rank order and never wait on GPU fences whil
 | --- | --- | --- |
 | Rank 0 | `ScopedGfxOffGuard` (`SmuSeq`) | Acquire outside Ranks 2 to 4 and outside `rdna4_display_txn`; never acquire on `irqWorkLoop`. |
 | Rank 1 | `Session::lock` | Per-session BO, VA, context, fence, and execHint tables; never nest a second session lock. |
-| Rank 2 | `gSessionTableLock` -> `gVramPoolLock` -> `gVmidLock` | Follow this intra-rank order; never nest `gMesUmq.lock_` inside `gVmidLock`. |
+| Rank 2 | `gSessionTableLock` -> `gVramPoolLock` or `gVmidLock` | Take the session table lock first. Never hold `gVramPoolLock` and `gVmidLock` together: VMID reuse takes the SDMA lock under `gVmidLock`, and SDMA ring allocation takes `gVramPoolLock` under the SDMA lock. Never nest `gMesUmq.lock_` inside `gVmidLock`. |
 | Rank 3 | `gRingLock`, `gKcqRingLock`, `gSdmaLock` | Independent sibling queue locks; never re-enter Rank 0 while held. |
 | Rank 3.5 | `gMesPipeLock[pipe]` | Held by `mes_submit_pkt` from fence clear to fence match; acquire under Rank 3 and never acquire Ranks 0 to 3 underneath. |
 | Rank 4 | `gHangLock`, `gTlbLock`, `gWaitLock` | Leaf locks; acquire no lock underneath. |
