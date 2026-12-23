@@ -985,6 +985,12 @@ static int accel_sessstat(const char *arg) {
                " fail(reset=%" PRIu64 " map=%" PRIu64 " probe=%" PRIu64 ")"
                " kcq_ok=%" PRIu64 "/%" PRIu64 "\n",
                out[0] ? 1u : 0u, out[2], out[1], out[3], out[4], out[5], out[7], out[6]);
+    } else if (page == 2ull) {
+        printf("accel sessstat (page 2): resets that dropped jobs=%" PRIu64 " jobs=%" PRIu64
+               " sessions=%" PRIu64 " unattributed=%" PRIu64 "\n", out[0], out[1], out[2], out[3]);
+    } else if (page >= 0x100ull && page < 0x200ull) {
+        printf("accel sessstat (slot %" PRIu64 "): session=%" PRIu64 " dropped jobs=%" PRIu64
+               " last reset=%" PRIu64 "\n", page - 0x100ull, out[0], out[1], out[2]);
     } else {
         printf("accel sessstat (page %" PRIu64 "): HUNG: %" PRIu64 " gfx %" PRIu64 "/%" PRIu64
                " kcq %" PRIu64 "/%" PRIu64 " sessions=%" PRIu64

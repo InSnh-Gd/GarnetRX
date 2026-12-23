@@ -125,6 +125,7 @@ Hang             gHang         {};
 Hang             gKcqHang      {};
 G2ResetCounters  gG2Stat       {};
 KcqResetCounters gKcqResetStat {};
+rdna4native::g2::ResetImpact gResetImpact {};
 G5CreditState    gG5State      {};
 uint32_t         gWsSessId     { 0u };
 

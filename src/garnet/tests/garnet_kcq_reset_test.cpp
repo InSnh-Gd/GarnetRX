@@ -526,6 +526,7 @@ uint64_t gParkRootPa = 0ull, gSeqSlot = 0ull;
 rdna4native::s1c::Hang gKcqHang {};
 ResetStat gG2Stat {}, gKcqResetStat {};
 rdna4native::g2::OwnerLog gKcqOwners {};
+rdna4native::g2::ResetImpact gResetImpact {};
 VmidPool gVmidPool;
 TimelineMgr gTimelineMgr;
 garnet_telem::RingAcctState gKcqAcct {};
@@ -584,7 +585,8 @@ IOReturn wait_gfx_seq(uint64_t, uint64_t, uint64_t *) { return kIOReturnSuccess;
 IOReturn kcq_wait(uint64_t, uint64_t, uint64_t *, const bool *abortFlag = nullptr);
 IOReturn ring_drain(bool, uint64_t, uint64_t, bool suspending = false);
 
-#define AMDGPU_LOG(...) ((void)0)
+template <class... Args> void log_sink(const Args &...) {}
+#define AMDGPU_LOG(...) log_sink(__VA_ARGS__)
 #define trace_ring_emit(...) ((void)0)
 #define pcie_link_lost link_ok
 #define pcie_poll_link_lost link_ok
@@ -618,6 +620,7 @@ void stall() {
     gKcqEmitted = 5u;
     gSeqSlot = 2u;
     gG2Stat = gKcqResetStat = ResetStat {};
+    gResetImpact = {};
     gTimelineMgr.completions = 0u;
     gHung = false;
     gResets = 0u;
@@ -630,6 +633,9 @@ void test_one_reset_per_stall() {
     expect(gResets == 1u && gSeqSlot == 5u && gTimelineMgr.completions == 1u,
            "a stalled queue is reset once and its jobs are retired");
 
+    expect(gResetImpact.resets == 1u && gResetImpact.jobs == 3u && gResetImpact.sessions == 1u &&
+           gResetImpact.sessId[3] == 7u && gResetImpact.sessJobs[3] == 3u, "the reset records the 3 jobs it dropped");
+
     // A second waiter saw the same stall, but the first one finished its reset and new
     // work is already queued by the time the second gets the ring lock.
     stall();
@@ -640,6 +646,7 @@ void test_one_reset_per_stall() {
     };
     expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnSuccess, "second waiter reports recovery");
     expect(gResets == 1u, "the second waiter does not reset the queue again");
+    expect(gResetImpact.jobs == 3u, "dropped jobs are recorded once");
     expect(gSeqSlot == 5u && gTimelineMgr.completions == 1u,
            "work submitted after the first reset is not retired");
 

@@ -387,6 +387,7 @@ extern Hang             gHang;
 extern Hang             gKcqHang;
 extern G2ResetCounters  gG2Stat;
 extern KcqResetCounters gKcqResetStat;
+extern rdna4native::g2::ResetImpact gResetImpact; // guarded by gHangLock
 extern G5CreditState    gG5State;
 extern uint32_t         gWsSessId;
 

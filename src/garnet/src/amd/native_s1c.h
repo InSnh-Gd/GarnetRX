@@ -124,6 +124,9 @@ IOReturn n1c_sdma_copy_tiled_locked(BringupContext &ctx, const SDMATiledSubWindo
 
 // ---- Diagnostic verbs (G1/G2/G4/G5 + app selector stats) -------------------
 IOReturn n1c_g1_verb(uint32_t action, uint64_t arg, BringupContext &ctx, uint64_t *o);
+// Pages: 0 reset counters, 1 ring progress, 2 jobs dropped by resets, and from
+// kResetImpactSlotPage on the same per session slot.
+constexpr uint64_t kResetImpactSlotPage = 0x100ull;
 IOReturn n1c_g2_stat(uint64_t page, uint64_t *o);
 IOReturn n1c_app_verb(uint64_t arg, uint64_t *o);
 IOReturn n1c_app_deny_verb(uint64_t arg, uint64_t *o);

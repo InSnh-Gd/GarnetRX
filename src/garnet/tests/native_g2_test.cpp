@@ -105,6 +105,25 @@ void test_owner_log_and_recovery(Suite &s) {
             "slot 255 owner attribution does not collide with kOwnerKernel");
     s.check(!guilty_of(log, 11u, 11u).known, "no guilty when retired==emitted");
     s.check(!guilty_of(log, 0u, kOwnerN + 1u).known, "wrapped owner log reports unknown guilty");
+
+    // Two sessions and one kernel job are queued behind retired job 20 when the queue is reset.
+    static OwnerLog lost {};
+    static ResetImpact impact {};
+    owner_note(lost, 20u, 5u, 500u, 0u);
+    owner_note(lost, 21u, 3u, 103u, 0u);
+    owner_note(lost, 22u, 4u, 104u, 0u);
+    owner_note(lost, 23u, kOwnerKernel, 0u, 0u);
+    owner_note(lost, 24u, 4u, 104u, 0u);
+    s.check(reset_impact_note(impact, lost, 20u, 24u) == 2u && impact.resets == 1u && impact.jobs == 4u &&
+            impact.sessions == 2u && impact.unattributed == 1u, "a reset counts dropped jobs and their sessions");
+    s.check(impact.sessJobs[3] == 1u && impact.sessJobs[4] == 2u && impact.sessJobs[5] == 0u,
+            "dropped jobs belong to their sessions, finished jobs to nobody");
+    s.check(reset_impact_note(impact, lost, 24u, 24u) == 0u && impact.resets == 1u, "an idle queue drops nothing");
+    owner_note(lost, 25u, 4u, 105u, 0u);
+    s.check(reset_impact_note(impact, lost, 24u, 25u) == 1u && impact.sessId[4] == 105u && impact.sessJobs[4] == 1u,
+            "a new session in the slot starts at zero");
+    s.check(reset_impact_note(impact, lost, 25u, 25u + 2u * kOwnerN) == 0u &&
+            impact.unattributed == 1u + 2u * kOwnerN, "jobs beyond the owner log stay unattributed");
     s.check(collateral(10u, 13u) == 3u, "collateral counts submissions queued behind guilty");
 
     // Recovery decisions & budget cap (kMaxAutoRecoveries == 3)

@@ -351,6 +351,8 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
     }
 
     const char *failTag = nullptr;
+    uint64_t lostFrom = 0ull;
+    uint32_t sessionsHit = 0u;
     {
         ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         if (!gfxGuard.ok()) {
@@ -418,6 +420,7 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
                 *reinterpret_cast<volatile uint64_t *>(
                     static_cast<uint8_t *>(cq.wb_cpu) + kCPWBOffsetWptr) = 0ull;
             }
+            lostFrom = kcq_seq_read();
             if (volatile uint64_t *slot = kcq_seq_slot()) {
                 *slot = emitted;
                 sysmem_wmb();
@@ -456,6 +459,7 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
                 gKcqHang.hung        = false;
                 gKcqHang.lastRetired = emitted;
                 gKcqHang.tProgress   = recNowNs;
+                sessionsHit = rdna4native::g2::reset_impact_note(gResetImpact, gKcqOwners, lostFrom, emitted);
             }
             ++gKcqResetStat.ok;
             __atomic_fetch_add(&gKcqRecoverCount, 1ull, __ATOMIC_RELAXED);
@@ -470,7 +474,9 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
     }
     gTimelineMgr.completeOnRingReset(/*ringKind=*/1u, emitted);
     n1c_irq_notify();
-    AMDGPU_LOG("native", "kcq_recover OK why=%s guiltySlot=%u id=%u", why ? why : "?", guiltySlot, guiltyId);
+    AMDGPU_LOG("native", "kcq_recover OK why=%s guiltySlot=%u id=%u dropped jobs=%llu sessions=%u",
+               why ? why : "?", guiltySlot, guiltyId,
+               static_cast<unsigned long long>(emitted > lostFrom ? emitted - lostFrom : 0ull), sessionsHit);
     return kIOReturnSuccess;
 }
 
