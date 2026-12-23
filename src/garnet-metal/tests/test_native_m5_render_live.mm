@@ -278,7 +278,7 @@ int main(int argc, char **argv) {
         }
         std::printf("DEVICE name=\"%s\" supportsMetal3=%d\n",
                     [dev name].UTF8String, [dev supportsFamily:MTLGPUFamilyMetal3] ? 1 : 0);
-        if ([dev supportsFamily:MTLGPUFamilyMetal3]) return fail("supportsFamily must stay honest NO");
+        if (![dev supportsFamily:MTLGPUFamilyMetal3]) return fail("Metal 3 must be supported");
 
         if (!std::strcmp(argv[2], "--vertex-formats")) return test_vertex_formats(dev, false);
         id queue = [dev newCommandQueue];

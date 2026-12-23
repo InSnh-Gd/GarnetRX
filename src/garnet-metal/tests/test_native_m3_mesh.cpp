@@ -54,7 +54,7 @@ static void test_mesh_policy_and_object_reject() {
     CHECK(!native_mesh_enabled("0"), "GARNET_NATIVE_MESH=0 disables mesh");
 
     CHECK(!native_mesh_ready(false, nullptr, false),
-          "mesh_tess_ready must remain false until live verified");
+          "mesh_tess_ready needs a working render path");
     CHECK(!native_mesh_ready(true, nullptr, true),
           "mesh_tess_ready must remain false in WindowServer");
     CHECK(!native_mesh_ready(false, "0", true),

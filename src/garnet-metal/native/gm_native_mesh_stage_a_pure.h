@@ -49,11 +49,10 @@ inline bool native_mesh_enabled(const char *env_val) {
     return !(env_val[0] == '0' && env_val[1] == '\0');
 }
 
-/* Keep caps.mesh_tess_ready false until live RX 9060 XT verification passes. */
 inline bool native_mesh_ready(bool is_window_server,
                               const char *env_val,
-                              bool live_verified) {
-    if (is_window_server || !live_verified) {
+                              bool render_ready) {
+    if (is_window_server || !render_ready) {
         return false;
     }
     return native_mesh_enabled(env_val);

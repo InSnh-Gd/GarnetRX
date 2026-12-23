@@ -184,7 +184,7 @@ int main(int argc, char **argv) {
 
         if ([dev hasUnifiedMemory]) return fail("discrete GPU must report hasUnifiedMemory=NO");
         id<MTLDevice> device = dev;
-        if (device.supportsRaytracing) return fail("unexpected ray tracing support");
+        if (!device.supportsRaytracing) return fail("ray tracing must be supported");
         if (device.sparseTileSizeInBytes != 65536 ||
             [device sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize16] != 16384 ||
             [device sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize64] != 65536 ||
@@ -195,7 +195,7 @@ int main(int argc, char **argv) {
                                                       sampleCount:1 sparsePageSize:MTLSparsePageSize64];
         if (tile.width != 128 || tile.height != 128 || tile.depth != 1)
             return fail("unexpected sparse tile geometry");
-        if ([dev supportsFamily:MTLGPUFamilyMetal3]) return fail("must report honest supportsFamily=NO");
+        if (![dev supportsFamily:MTLGPUFamilyMetal3]) return fail("Metal 3 must be supported");
         if (maxTG.width == 0 || maxTG.height == 0 || maxTG.depth == 0) return fail("invalid maxTG");
 
         /* 1. Load .metallib via newLibraryWithURL: and newLibraryWithData: */

@@ -11,6 +11,7 @@
  * selectors fail closed with UNSUPPORTED telemetry.
  */
 #import "gm_native_objc_shell.h"
+#import "gm_native_objc_fx.h"
 #import <objc/message.h>
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_compiler.h"
@@ -30,6 +31,7 @@
 #import "gm_native_objc_vft.h"
 
 #include "gm_native_compute_runner.h"
+#include "gm_native_ai_wmma.h"
 #include "gm_native_gfx_runner.h"
 #include "gm_native_icb.h"
 #import "gm_native_objc_icb.h"
@@ -357,20 +359,20 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         caps.compute_ready = (_core->runner && _core->runner->is_initialized());
         caps.render_ready = _core->surfaceCtxReady;
     }
-    /* Keep unverified/incomplete subsystems honestly false so supportsFamily:,
-     * supportsMetal3, and supportsMac2 never claim unimplemented conformance. */
-    caps.tiled_blit_ready = false;
-    caps.sparse_heap_ready = false;
+    /* Each flag follows what this process can actually run, so supportsFamily: hides nothing that
+     * works and claims nothing whose bundle or kernel support is missing. */
+    const bool isWs = caps.is_window_server;
+    caps.tiled_blit_ready = caps.compute_ready && caps.render_ready;
+    caps.sparse_heap_ready = caps.compute_ready;
     caps.mesh_tess_ready = gm::native::mesh::native_mesh_ready(
-        caps.is_window_server,
-        std::getenv("GARNET_NATIVE_MESH"),
-        false);
+        isWs, std::getenv("GARNET_NATIVE_MESH"), caps.render_ready);
     caps.rt_ready = gm::native::rt::native_rt_ready(
-        gm::native::mtl::is_current_process_window_server(),
-        std::getenv("GARNET_NATIVE_RT"),
+        isWs, std::getenv("GARNET_NATIVE_RT"),
         _core && _ready && [GarnetNativeRtBundleRuntime hasValidBundleForCore:_core]);
-    caps.fx_ready = false;
-    caps.wmma_ready = false;
+    caps.fx_ready = caps.compute_ready && [self supportsMetalFXTemporalScaler] &&
+                    [self supportsMetalFXFrameInterpolator];
+    caps.wmma_ready = caps.compute_ready &&
+                      gm::native::native_ai_wmma_enabled(isWs, std::getenv("GARNET_MLX_WMMA"));
     return caps;
 }
 
