@@ -364,7 +364,8 @@ MtlStatus validate_buf_copy(uint64_t src_va,
                             uint64_t dst_offset,
                             uint64_t size,
                             BufferCopyValidation &out,
-                            std::string &out_error) {
+                            std::string &out_error,
+                            bool dst_read_only) {
     out = {};
     if (src_offset > src_length || dst_offset > dst_length) {
         out_error = "copyFromBuffer offset exceeds buffer length";
@@ -383,7 +384,7 @@ MtlStatus validate_buf_copy(uint64_t src_va,
     req.dst_offset = dst_offset;
     req.dst_len = dst_length;
     req.size = size;
-    req.dst_read_only = false;
+    req.dst_read_only = dst_read_only;
 
     gm_native_blit_buf_copy_plan_t plan = {};
     const gm_native_blit_status_t st = gm_native_blit_plan_buf_copy(&req, &plan);
@@ -402,6 +403,9 @@ MtlStatus validate_buf_copy(uint64_t src_va,
     case GM_NATIVE_BLIT_ERR_OVERLAP:
         out_error = "copyFromBuffer source and destination ranges overlap";
         return MtlStatus::Overlap;
+    case GM_NATIVE_BLIT_ERR_READ_ONLY:
+        out_error = "copyFromBuffer destination is a read-only no-copy buffer";
+        return MtlStatus::InvalidArgument;
     default:
         out_error = "copyFromBuffer invalid arguments";
         return MtlStatus::InvalidArgument;
@@ -413,7 +417,8 @@ MtlStatus validate_buf_fill(uint64_t dst_va,
                             uint64_t dst_offset,
                             uint64_t size,
                             BufferFillValidation &out,
-                            std::string &out_error) {
+                            std::string &out_error,
+                            bool dst_read_only) {
     out = {};
     if (dst_offset > dst_length) {
         out_error = "fillBuffer range location exceeds buffer length";
@@ -430,7 +435,7 @@ MtlStatus validate_buf_fill(uint64_t dst_va,
     req.dst_len = dst_length;
     req.size = size;
     req.value = 0u;
-    req.dst_read_only = false;
+    req.dst_read_only = dst_read_only;
 
     gm_native_blit_buf_fill_plan_t plan = {};
     const gm_native_blit_status_t st = gm_native_blit_plan_buf_fill(&req, &plan);
@@ -444,6 +449,9 @@ MtlStatus validate_buf_fill(uint64_t dst_va,
         return MtlStatus::OutOfBounds;
     case GM_NATIVE_BLIT_ERR_BAD_VA:
         out_error = "fillBuffer destination VA is invalid or non-canonical";
+        return MtlStatus::InvalidArgument;
+    case GM_NATIVE_BLIT_ERR_READ_ONLY:
+        out_error = "fillBuffer destination is a read-only no-copy buffer";
         return MtlStatus::InvalidArgument;
     default:
         out_error = "fillBuffer invalid arguments";

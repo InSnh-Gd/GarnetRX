@@ -587,6 +587,7 @@ static ComputeResources compute_resources(const gm::air::AirModule &mod,
             r.unsupported = true;
         }
     }
+    r.bufferWriteMask = bufRwSlots;
     r.bufferReadOnlyMask = (!r.hasArgumentBuffer && !r.unsupported) ? (bufRoCand & ~bufRwSlots) : 0u;
     r.hasInlineSamplers = !mod.inline_sampler_global_idx.empty();
     return r;
@@ -1151,6 +1152,11 @@ static bool probe_host_range_readonly(const void *ptr,
 
 - (BOOL)gmIsPrivate {
     return (_storageMode == MTLStorageModePrivate);
+}
+
+/* Imported from CPU pages without write permission: the GPU mapping is read-only too. */
+- (BOOL)gmIsReadOnly {
+    return _bo.is_read_only ? YES : NO;
 }
 
 - (nullable id)newTextureWithDescriptor:(id)descriptor

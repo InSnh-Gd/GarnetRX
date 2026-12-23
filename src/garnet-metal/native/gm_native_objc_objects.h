@@ -240,6 +240,7 @@ __attribute__((visibility("hidden")))
 - (void)didModifyRange:(NSRange)range;
 - (uint64_t)gmBaseGpuVA;
 - (BOOL)gmIsPrivate;
+- (BOOL)gmIsReadOnly;
 - (void)gmPinManagedBda:(gm::native::BdaPinSite)site;
 - (BOOL)gmIsManagedDualCopy;
 - (BOOL)gmSyncManagedUploadIfNeeded:(NSError * _Nullable * _Nullable)error;

@@ -43,6 +43,7 @@ struct ComputeTensorBindings {
 struct ComputeResources {
     ComputeTensorBindings tensors;
     uint32_t bufferReadOnlyMask = 0;
+    uint32_t bufferWriteMask = 0; /* slots declared writable, even when bufferReadOnlyMask is unknown */
     uint8_t textureAccess[kNativeComputeTexDescLimit] = {};
     uint16_t samplerMask = 0;
     bool hasImages = false;

@@ -573,6 +573,7 @@ struct SlotBinding {
         if (!tex || tex.textureType != MTLTextureType2D || tex.sampleCount != 1 || tex.framebufferOnly ||
             [tex isAliasable] || [tex.parentTexture isAliasable] ||
             (tex.usage && (tex.usage & required) != required) ||
+            ((access & 2) && [tex gmIsReadOnly]) ||
             ((access & 2) && ([tex gmValidatedDesc].is_depth || [tex gmValidatedDesc].is_stencil)))
             return make_native_objc_error(5, [NSString stringWithFormat:@"missing or incompatible texture %zu", i]);
         uint32_t desc[8];
@@ -633,6 +634,11 @@ struct SlotBinding {
                 {_slots[i].backingBaseVA, _slots[i].backingOffset, _slots[i].backingSpan, flags});
         }
         if (_slots[i].buffer) {
+            if (i < 32u && (resources.bufferWriteMask & (1u << i)) && [_slots[i].buffer gmIsReadOnly]) {
+                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, [NSString stringWithFormat:@"compute buffer %u is a read-only no-copy buffer bound for writing", i])];
+                return;
+            }
             item.retainedBuffers.push_back(_slots[i].buffer);
         }
     }
@@ -670,6 +676,7 @@ struct SlotBinding {
             }
             constexpr uint32_t kMlxMask = (1u << 0u) | (1u << 1u) | (1u << 3u) | (1u << 4u);
             if ((boundMask & kMlxMask) == kMlxMask &&
+                ![_slots[3].buffer gmIsReadOnly] &&
                 _slots[4].cpuPtr && _slots[4].length >= sizeof(gm::native::NativeMlxGemmParams)) {
                 auto core = [_cmdBuf gmCore];
                 gm_native_gpu_profile_t prof{};
@@ -1164,7 +1171,7 @@ struct SlotBinding {
     const auto st = gm::native::mtl::validate_buf_copy(
         [src gmBaseGpuVA], static_cast<uint64_t>(src.length), static_cast<uint64_t>(sourceOffset),
         [dst gmBaseGpuVA], static_cast<uint64_t>(dst.length), static_cast<uint64_t>(destinationOffset),
-        static_cast<uint64_t>(size), v, err);
+        static_cast<uint64_t>(size), v, err, [dst gmIsReadOnly]);
     if (st != gm::native::mtl::MtlStatus::Ok) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             gm::native::objc_detail::status_to_err_code(st),
@@ -1296,7 +1303,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         static_cast<uint64_t>(dst.length),
         static_cast<uint64_t>(range.location),
         static_cast<uint64_t>(range.length),
-        v, err);
+        v, err, [dst gmIsReadOnly]);
     if (st != gm::native::mtl::MtlStatus::Ok) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             gm::native::objc_detail::status_to_err_code(st),

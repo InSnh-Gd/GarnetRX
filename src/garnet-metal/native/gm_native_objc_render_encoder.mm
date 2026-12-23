@@ -451,6 +451,14 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         [cmdBuf gmRetainInFlight:visBuf];
     }
 
+    /* The app keeps a usable encoder; the command buffer fails and nothing of this pass is submitted. */
+    bool readOnlyTarget = [visBuf gmIsReadOnly] || [_depthTex gmIsReadOnly] || [_stencilTex gmIsReadOnly];
+    for (const auto &c : _colors)
+        readOnlyTarget = readOnlyTarget || [c.texture gmIsReadOnly] || [c.resolveTexture gmIsReadOnly];
+    if (readOnlyTarget)
+        [cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"render pass writes a read-only no-copy buffer")];
+
     _cmdBuf = cmdBuf;
     _core = [cmdBuf gmCore];
     _device = device;

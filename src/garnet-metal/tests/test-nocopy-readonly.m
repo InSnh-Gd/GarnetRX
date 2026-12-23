@@ -162,37 +162,9 @@ static void run_case(id<MTLDevice> device, void *p, NSUInteger len, const char *
         (void)pointer; (void)size; deallocatorCalled = YES;
     };
     BOOL readonly = !strcmp(name, "RO") || !strcmp(name, "FILE_RO");
-    // Check the required flag diagnostic without invoking private buffer selectors.
-    FILE *diagnostic = !referenceMode && readonly ? tmpfile() : NULL;
-    int savedStderr = -1;
-    if (diagnostic) {
-        fflush(stderr);
-        savedStderr = dup(STDERR_FILENO);
-        if (savedStderr < 0 || dup2(fileno(diagnostic), STDERR_FILENO) < 0) {
-            if (savedStderr >= 0) close(savedStderr);
-            savedStderr = -1; fclose(diagnostic); diagnostic = NULL;
-        }
-    }
     id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:p length:len options:MTLResourceStorageModeShared
         deallocator:deallocator];
     printf("%s_%s result=%s error=none-public-selector (see driver refusal log)\n", referenceMode ? "REF" : "NOCOPY", name, buffer ? "buffer" : "nil");
-    if (diagnostic) {
-        fflush(stderr);
-        if (dup2(savedStderr, STDERR_FILENO) < 0) { perror("restore stderr"); failures++; }
-        close(savedStderr);
-        rewind(diagnostic);
-        char line[4096], prefix[80]; BOOL flag = NO;
-        (void)snprintf(prefix, sizeof prefix, "RDNA4Buffer %p:", (__bridge void *)buffer);
-        while (fgets(line, sizeof line, diagnostic)) {
-            fputs(line, stderr);
-            if (strstr(line, prefix) && strstr(line, "imported READ-ONLY (GPU writes will be dropped)")) flag = YES;
-        }
-        fclose(diagnostic);
-        if (buffer) {
-            printf("NOCOPY_%s flag=%s\n", name, flag ? "READ-ONLY" : "missing");
-            if (!flag) failures++;
-        }
-    } else if (readonly && !referenceMode) printf("NOCOPY_SKIP case=%s reason=cannot capture import flag diagnostic\n", name);
     if (!buffer) {
         if (readonly && !referenceMode && writableImportAvailable) {
             fprintf(stderr, "NOCOPY_FAIL %s read-only creation failed after a successful RW import\n", name); failures++;

@@ -430,7 +430,8 @@ MtlStatus validate_buf_copy(uint64_t src_va,
                             uint64_t dst_offset,
                             uint64_t size,
                             BufferCopyValidation &out,
-                            std::string &out_error);
+                            std::string &out_error,
+                            bool dst_read_only = false);
 
 /* Validate fillBuffer:range:value:. */
 MtlStatus validate_buf_fill(uint64_t dst_va,
@@ -438,7 +439,8 @@ MtlStatus validate_buf_fill(uint64_t dst_va,
                             uint64_t dst_offset,
                             uint64_t size,
                             BufferFillValidation &out,
-                            std::string &out_error);
+                            std::string &out_error,
+                            bool dst_read_only = false);
 
 /* Choose pattern BO byte size for SDMA-backed fillBuffer (page-aligned). */
 uint64_t choose_fill_pattern_bytes(uint64_t fill_size);

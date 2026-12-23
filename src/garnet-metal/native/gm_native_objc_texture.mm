@@ -1224,6 +1224,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 - (BOOL)gmIsLinear { return _desc.prefer_linear ? YES : NO; }
 - (BOOL)gmHasIoSurface { return _hasIoSurface; }
+/* Only buffer-backed textures inherit a read-only mapping; IOSurface imports stay GPU-writable. */
+- (BOOL)gmIsReadOnly {
+    return _parentTexture ? [_parentTexture gmIsReadOnly] : [_parentBuffer gmIsReadOnly];
+}
 - (BOOL)gmHasHiZ {
     if (_parentTexture) return [_parentTexture gmHasHiZ];
     return (_surfaceLayout.valid && _surfaceLayout.has_hiz && _surfaceLayout.hiz_size > 0u &&
@@ -2399,6 +2403,10 @@ void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
         return;
     }
     if (v.is_noop) return;
+    if ([dst gmIsReadOnly]) {
+        [cmdBuf gmRecordEncodeError:make_native_objc_error(5, @"copyFromBuffer:toTexture: destination is read-only")];
+        return;
+    }
     if ([dst gmHasIoSurface]) {
         [cmdBuf gmMarkIoSurfaceWrite];
     }
@@ -2551,6 +2559,10 @@ void record_blit_tex_to_buf(GarnetNativeCommandBuffer *cmdBuf,
         return;
     }
     if (v.is_noop) return;
+    if ([dst gmIsReadOnly]) {
+        [cmdBuf gmRecordEncodeError:make_native_objc_error(5, @"copyFromTexture:toBuffer: destination is a read-only no-copy buffer")];
+        return;
+    }
 
     auto core = [cmdBuf gmCore];
     const auto &td = [src gmValidatedDesc];
@@ -2699,6 +2711,10 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
         return;
     }
     if (isNoop) return;
+    if ([dst gmIsReadOnly]) {
+        [cmdBuf gmRecordEncodeError:make_native_objc_error(5, @"copyFromTexture:toTexture: destination is read-only")];
+        return;
+    }
     if ([dst gmHasIoSurface]) {
         [cmdBuf gmMarkIoSurfaceWrite];
     }

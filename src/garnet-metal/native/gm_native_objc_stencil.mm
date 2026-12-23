@@ -164,6 +164,10 @@ void record_stencil_buffer_copy(GarnetNativeCommandBuffer *cmd, bool upload,
         return;
     }
     if (v.is_noop) return;
+    if (upload ? [tex gmIsReadOnly] : [buf gmIsReadOnly]) {
+        [cmd gmRecordEncodeError:make_native_objc_error(5, @"stencil blit destination is read-only")];
+        return;
+    }
     NSError *failure = upload
         ? draw_plane(cmd, stencil, size, nil, {}, tex, origin, buf, offset, v.buf_row_stride)
         : draw_plane(cmd, stencil, size, tex, origin, nil, {}, buf, offset, v.buf_row_stride);

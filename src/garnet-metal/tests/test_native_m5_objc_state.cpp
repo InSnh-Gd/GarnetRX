@@ -300,6 +300,12 @@ void test_blit_copy_and_fill_planning() {
     assert(fv.is_noop);
     assert(validate_buf_fill(kCanonBaseA, 4096, 4000, 200, fv, err) == MtlStatus::OutOfBounds);
 
+    /* A read-only host import must be refused at encode time: the GPU PTE has no write bit and would fault. */
+    assert(validate_buf_copy(kCanonBaseA, 4096, 0, kCanonBaseB, 4096, 0, 1024, cv, err, true) == MtlStatus::InvalidArgument);
+    assert(err.find("read-only") != std::string::npos);
+    assert(validate_buf_fill(kCanonBaseA, 4096, 0, 1024, fv, err, true) == MtlStatus::InvalidArgument);
+    assert(err.find("read-only") != std::string::npos);
+
     assert(choose_fill_pattern_bytes(0) == 0ull);
     assert(choose_fill_pattern_bytes(17) == kFillMinPatternBytes);
     assert(choose_fill_pattern_bytes(5000) == 8192ull);
