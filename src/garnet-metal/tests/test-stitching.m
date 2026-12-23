@@ -235,7 +235,7 @@ int main(int argc, const char *argv[]) {
         if (!function || error) fail([NSString stringWithFormat:@"source: %@", error]);
 
         id compiler = reference ? ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("compiler")) :
-            [NSClassFromString(@"RDNA4ReflectionCompiler") new];
+            [(NSClassFromString(@"RDNA4ReflectionCompiler") ?: NSClassFromString(@"GarnetNativeReflectionCompiler")) new];
         if (!compiler) fail(@"reflection compiler unavailable");
         NSUInteger replyStatus = NSUIntegerMax;
         NSString *replyError = nil;
@@ -322,8 +322,8 @@ int main(int argc, const char *argv[]) {
 
             id deviceObj = device;
             id devCompiler = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("compiler"));
-            if (!devCompiler || ![devCompiler isKindOfClass:NSClassFromString(@"RDNA4ReflectionCompiler")])
-                fail(@"GarnetDevice -compiler did not return RDNA4ReflectionCompiler");
+            if (!devCompiler || ![devCompiler isKindOfClass:[compiler class]])
+                fail(@"GarnetDevice -compiler did not return the reflection compiler");
             [deviceObj allowLibrariesFromOtherPlatforms];
             [compiler allowLibrariesFromOtherPlatforms];
             [deviceObj unloadShaderCaches];
