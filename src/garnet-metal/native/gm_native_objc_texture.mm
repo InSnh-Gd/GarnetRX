@@ -1922,8 +1922,16 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
  * GarnetNativeSamplerState
  * ------------------------------------------------------------------------- */
 
+id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMax,
+                                 const float * _Nullable bias) {
+    if (![sampler isKindOfClass:GarnetNativeSamplerState.class]) return sampler;
+    return [(GarnetNativeSamplerState *)sampler gmVariantWithLodMin:lodMin max:lodMax bias:bias] ?: sampler;
+}
+
 @implementation GarnetNativeSamplerState {
     uint32_t _sqSamp[4];
+    gm::native::NativeSamplerDesc _desc;
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -1991,9 +1999,32 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             return nil;
         }
     }
+    _desc = ns;
+    _core = core;
     _device = device;
     _label = [sd.label copy];
     return self;
+}
+
+- (nullable GarnetNativeSamplerState *)gmVariantWithLodMin:(float)lodMin max:(float)lodMax
+                                                      bias:(const float * _Nullable)bias {
+    gm::native::NativeSamplerDesc desc = _desc;
+    desc.lod_min_clamp = lodMin;
+    desc.lod_max_clamp = lodMax;
+    if (bias) desc.lod_bias = *bias;
+    if (desc.lod_min_clamp == _desc.lod_min_clamp && desc.lod_max_clamp == _desc.lod_max_clamp &&
+        desc.lod_bias == _desc.lod_bias)
+        return self;
+    GarnetNativeSamplerState *out = [[GarnetNativeSamplerState alloc] init];
+    std::string err;
+    if (!_core || !_core->surfaceCtxReady ||
+        !_core->surfaceCtx.build_sampler_descriptor(desc, out->_sqSamp, err))
+        return nil;
+    out->_desc = desc;
+    out->_core = _core;
+    out->_device = _device;
+    out->_label = _label;
+    return out;
 }
 
 - (void)gmCopySqImgSamp:(uint32_t *)outDesc4 {

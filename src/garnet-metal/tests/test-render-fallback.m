@@ -89,7 +89,8 @@ int main(int argc, const char *argv[]) {
         NSError *error = nil;
         if (![[NSBundle bundleWithPath:@(argv[1])] loadAndReturnError:&error]) fail(error.description);
         id<MTLDevice> device = [[objc_getClass("GarnetDevice") alloc] init];
-        ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+        if ([(id)device respondsToSelector:sel_registerName("initLimits")])
+            ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
         id<MTLCommandQueue> queue = [device newCommandQueue];
         if (!device || !queue) fail(@"device or queue unavailable");
         NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"

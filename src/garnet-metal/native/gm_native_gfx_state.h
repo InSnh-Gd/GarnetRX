@@ -130,6 +130,13 @@ typedef struct gm_native_gfx_raster_state {
     float                             line_width_px;       /* Default 1.0f */
     bool                              line_diamond_exit;   /* DX10/Metal diamond exit rule */
     bool                              depth_bias_enable;
+    float                             depth_bias_constant;
+    float                             depth_bias_slope;
+    float                             depth_bias_clamp;
+    bool                              depth_bias_unorm16;  /* Depth16 attachment */
+    bool                              split_fill_mode;     /* back faces use fill_mode_back */
+    gm_native_fill_mode_t             fill_mode_back;
+    bool                              viewport_transform_disabled; /* positions are window coords */
 } gm_native_gfx_raster_state_t;
 
 static inline gm_native_gfx_raster_state_t gm_native_gfx_default_metal_raster_state(void) {
@@ -1083,14 +1090,16 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
     if (screen_cw_is_front)
         sc_mode |= GM_NATIVE_PA_SU_SC_FACE_CW;
 
-    if (rs->fill_mode == GM_NATIVE_FILL_LINES) {
-        sc_mode |= GM_NATIVE_PA_SU_SC_POLY_MODE_DUAL |
-                   GM_NATIVE_PA_SU_SC_POLYMODE_FRONT(GM_NATIVE_POLYMODE_PTYPE_LINES) |
-                   GM_NATIVE_PA_SU_SC_POLYMODE_BACK(GM_NATIVE_POLYMODE_PTYPE_LINES);
-    } else {
-        sc_mode |= GM_NATIVE_PA_SU_SC_POLYMODE_FRONT(GM_NATIVE_POLYMODE_PTYPE_TRIANGLES) |
-                   GM_NATIVE_PA_SU_SC_POLYMODE_BACK(GM_NATIVE_POLYMODE_PTYPE_TRIANGLES);
-    }
+    const gm_native_fill_mode_t front = rs->fill_mode;
+    const gm_native_fill_mode_t back = rs->split_fill_mode ? rs->fill_mode_back : front;
+    if (front == GM_NATIVE_FILL_LINES || back == GM_NATIVE_FILL_LINES)
+        sc_mode |= GM_NATIVE_PA_SU_SC_POLY_MODE_DUAL;
+    sc_mode |= GM_NATIVE_PA_SU_SC_POLYMODE_FRONT(front == GM_NATIVE_FILL_LINES
+                                                     ? GM_NATIVE_POLYMODE_PTYPE_LINES
+                                                     : GM_NATIVE_POLYMODE_PTYPE_TRIANGLES) |
+               GM_NATIVE_PA_SU_SC_POLYMODE_BACK(back == GM_NATIVE_FILL_LINES
+                                                    ? GM_NATIVE_POLYMODE_PTYPE_LINES
+                                                    : GM_NATIVE_POLYMODE_PTYPE_TRIANGLES);
 
     if (rs->provoking_vertex == GM_NATIVE_PROVOKING_LAST)
         sc_mode |= GM_NATIVE_PA_SU_SC_PROVOKING_VTX_LAST;
@@ -1114,7 +1123,9 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
         clip_cntl |= GM_NATIVE_PA_CL_CLIP_DX_RAST_KILL;
 
     /* PA_CL_VTE_CNTL */
-    const uint32_t vte_cntl = GM_NATIVE_PA_CL_VTE_DEFAULT_3D;
+    const uint32_t vte_cntl = rs->viewport_transform_disabled
+                                  ? GM_NATIVE_PA_CL_VTE_VTX_W0_FMT | (1u << 8) | (1u << 9) /* XY_FMT, Z_FMT */
+                                  : GM_NATIVE_PA_CL_VTE_DEFAULT_3D;
 
     /* PA_CL_VS_OUT_CNTL: clip/cull distances, point size, VRS export */
     uint32_t vs_out = rs->linked_vs_out_cntl
@@ -1143,6 +1154,22 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
                                    rs->depth_clip_mode == GM_NATIVE_DEPTH_CLAMP ? 0u : 1u)) {
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
+
+    if (rs->depth_bias_enable) {
+        /* Same packing as the hardware D3D rule: slope in 1/16 units, constant in depth LSBs. */
+        const float values[5] = {rs->depth_bias_clamp, rs->depth_bias_slope * 16.0f,
+                                 rs->depth_bias_constant, rs->depth_bias_slope * 16.0f,
+                                 rs->depth_bias_constant};
+        uint32_t bias_seq[6];
+        bias_seq[0] = rs->depth_bias_unorm16 ? (uint32_t)(uint8_t)-16
+                                             : (uint32_t)(uint8_t)-23 | (1u << 8); /* float Z */
+        memcpy(&bias_seq[1], values, sizeof(values));
+        if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028B78_PA_SU_POLY_OFFSET_DB_FMT_CNTL,
+                                           bias_seq, 6u)) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
+            return false;
+        }
     }
 
     /* Point size / min-max & line width / diamond exit rule */
@@ -2479,6 +2506,17 @@ static inline bool gm_native_gfx_encoder_handle_hazard(gm_native_gfx_encoder_t *
     }
     gm_native_hazard_record(enc->hazard, hazard_op);
     return true;
+}
+
+static inline bool gm_native_gfx_encoder_set_prim_restart(gm_native_gfx_encoder_t *enc,
+                                                          bool enable, uint32_t index) {
+    gm_native_gfx_encoder_begin_batch(enc);
+    /* DISABLE_FOR_AUTO_INDEX keeps non-indexed draws unaffected. */
+    bool ok = gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_03092C_GE_MULTI_PRIM_IB_RESET_EN,
+                                         (enable ? 1u : 0u) | (1u << 2));
+    if (ok && enable)
+        ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02840C_VGT_MULTI_PRIM_IB_RESET_IDX, index);
+    return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
 /* 7. Draw Packet Emitters (Direct Auto, Indexed DRAW_INDEX_2, Direct/Indexed Indirect) */

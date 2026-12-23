@@ -75,7 +75,8 @@ int main(int argc, char **argv) {
         method_setImplementation(commit, (IMP)preparationCommit);
         preparationDevice = [[objc_getClass("GarnetDevice") alloc] init];
         if (!preparationDevice) return 1;
-        ((void (*)(id, SEL))objc_msgSend)(preparationDevice, sel_registerName("initLimits"));
+        if ([(id)preparationDevice respondsToSelector:sel_registerName("initLimits")])
+            ((void (*)(id, SEL))objc_msgSend)(preparationDevice, sel_registerName("initLimits"));
         argv[1] = argv[0];
         int result = garnet_probe_dispatch(preparationDevice, argc - 1, argv + 1);
         fprintf(stderr, "RENDER_PREPARATION_FAIL command=%s returned=%d without reaching commit\n",

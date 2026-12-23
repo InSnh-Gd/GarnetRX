@@ -69,7 +69,8 @@ int main(int argc, const char **argv) {
             Class cls = objc_getClass("GarnetDevice");
             require(cls != Nil, @"Metal class missing");
             device = [[cls alloc] init];
-            if (device) ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+            if (device) if ([(id)device respondsToSelector:sel_registerName("initLimits")])
+                ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
         }
         require(device != nil, @"Metal device unavailable");
         NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"

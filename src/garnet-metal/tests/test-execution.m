@@ -527,7 +527,8 @@ int main(int argc, const char *argv[]) {
             if (![[NSBundle bundleWithPath:@(argv[1])] loadAndReturnError:&error]) fail(error.description);
             device = [[objc_getClass("GarnetDevice") alloc] init];
             // Generic init isolates these tests from accelerator-port admission.
-            ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+            if ([(id)device respondsToSelector:sel_registerName("initLimits")])
+                ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
         }
         if (!device) fail(@"Metal device unavailable");
         if (noBackend) {

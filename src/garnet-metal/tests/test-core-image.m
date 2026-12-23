@@ -54,7 +54,8 @@ int main(int argc, const char *argv[]) {
         id<MTLDevice> device = [[objc_getClass("GarnetDevice") alloc] init];
         if (!device) fail(@"generic native device unavailable");
         // Generic init bypasses MTLIOAccelDevice's accelerator initialization.
-        ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+        if ([(id)device respondsToSelector:sel_registerName("initLimits")])
+            ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
         printf("CORE_IMAGE_ENV %s\n", getenv("CI_USE_MTL_DAG_FOR_CIKL_SRC") ?: "unset");
         id<MTLCommandQueue> queue = [device newCommandQueue];
         if (!queue) fail(@"native command queue unavailable");

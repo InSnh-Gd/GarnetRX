@@ -40,6 +40,7 @@ enum class NativeGfxDrawKind : uint8_t {
     TileDispatch       = 9u,
     TessPatches        = 10u,
     TessIndexedPatches = 11u,
+    Barrier            = 12u, /* textureBarrier / memoryBarrier between draws */
 };
 
 struct NativeGfxTimestampSample {
@@ -70,6 +71,9 @@ struct NativeGfxDrawCall {
     uint32_t index_type = GM_NATIVE_INDEX_TYPE_U16;
     uint64_t index_va = 0ull;
     uint32_t max_index_count = 0u;
+    /* Strip cut: Metal restarts strips at the all-ones index of the index type. */
+    bool     prim_restart = false;
+    uint32_t prim_restart_index = 0xFFFFFFFFu;
 
     /* Indirect buffer binding */
     uint64_t indirect_va = 0ull;
@@ -164,6 +168,8 @@ struct NativeGfxDrawCall {
     uint32_t        tess_patch_count = 0u;
     uint64_t        tess_factor_va = 0ull;
     uint64_t        tess_patch_index_va = 0ull;
+    /* Indirect patch draws: draw arguments built by a compute prepass; dword 5 is patchStart. */
+    uint64_t        tess_indirect_va = 0ull;
     uint32_t        tess_factor_stride = 0u;
     uint32_t        tess_factor_patch_stride = 0u;
     float           tess_factor_scale = 1.0f;

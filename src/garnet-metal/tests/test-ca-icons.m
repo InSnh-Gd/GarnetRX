@@ -34,7 +34,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
         NSError *error = nil;
         if (![[NSBundle bundleWithPath:@(argv[1])] loadAndReturnError:&error]) fail(error.description);
         device = [[objc_getClass("GarnetDevice") alloc] init];
-        ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+        if ([(id)device respondsToSelector:sel_registerName("initLimits")])
+            ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
     }
     id<MTLCommandQueue> queue = [device newCommandQueue];
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:

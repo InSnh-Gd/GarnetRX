@@ -9,7 +9,9 @@
  */
 #import "gm_native_objc_tess.h"
 #import "gm_native_objc_objects_internal.h"
+#import "gm_native_objc_render_encoder_internal.h"
 #import <objc/runtime.h>
+#include <simd/simd.h>
 
 #include "gm_native_mesh_tess.h"
 
@@ -918,6 +920,213 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     if (ts.factorBuffer) [retained addObject:ts.factorBuffer];
     if (patchIndexBuffer) [retained addObject:static_cast<GarnetNativeBuffer *>(patchIndexBuffer)];
     [self gmRecordTessDraw:call retainedBuffers:retained];
+}
+
+- (void)gmDrawPatchesIndirect:(NSUInteger)cpCount
+             patchIndexBuffer:(nullable id)patchIndexBuffer
+       patchIndexBufferOffset:(NSUInteger)patchIndexOffset
+                   indexBuffer:(nullable id)indexBuffer
+             indexBufferOffset:(NSUInteger)indexOffset
+                       indexed:(BOOL)indexed
+                indirectBuffer:(id)indirectBuffer
+          indirectBufferOffset:(NSUInteger)indirectOffset {
+    if ([self gmIsEnded]) return;
+    GarnetNativeCommandBuffer *cb = [self gmCommandBuffer];
+    auto fail = [&](NSString *why) {
+        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, why)];
+    };
+    auto bufferOk = [&](id b, NSUInteger off) {
+        return [b isKindOfClass:GarnetNativeBuffer.class] &&
+               static_cast<GarnetNativeBuffer *>(b).device == self.device &&
+               off <= static_cast<GarnetNativeBuffer *>(b).length;
+    };
+    if (!bufferOk(indirectBuffer, indirectOffset) || (indirectOffset & 3u) ||
+        static_cast<GarnetNativeBuffer *>(indirectBuffer).length - indirectOffset <
+            sizeof(MTLDrawPatchIndirectArguments)) {
+        fail(@"indirect patch draw: invalid indirectBuffer or offset");
+        return;
+    }
+    if ((patchIndexBuffer && !bufferOk(patchIndexBuffer, patchIndexOffset)) ||
+        (indexed && !bufferOk(indexBuffer, indexOffset))) {
+        fail(@"indirect patch draw: invalid patch or control point index buffer");
+        return;
+    }
+    GarnetNativeRenderPipelineState *pso = [self gmActiveRenderPipeline];
+    gm::native::mtl::TessPipelineMeta meta{};
+    if (!gm::native::mtl::get_tess_pipeline_meta(pso, meta) || !meta.regs.valid ||
+        cpCount != meta.input_control_points || cpCount == 0) {
+        fail(@"indirect patch draw requires a matching tessellation pipeline");
+        return;
+    }
+    if (indexed && meta.cp_index_type != 1u && meta.cp_index_type != 2u) {
+        fail(@"drawIndexedPatches requires explicit controlPointIndexType (UInt16/UInt32)");
+        return;
+    }
+    GarnetNativeTessEncoderState *ts = get_tess_state(self);
+    std::string err;
+    if (!ts.factorBuffer || gm::native::validate_tess_factor_buffer_binding(
+                                ts.factorBuffer.gpuAddress, ts.factorBuffer.length, ts.factorOffset,
+                                ts.factorInstanceStride, &err) != gm::native::MeshTessStatus::Ok) {
+        fail(@"indirect patch draw requires a valid tessellation factor buffer");
+        return;
+    }
+    uint64_t hsCodeVA = 0ull;
+    uint32_t hsR1 = 0u, hsR2 = 0u, hsR3 = 0u, hsR4 = 0u;
+    NSError *hsErr = nil;
+    if (!ensure_hs_code_for_draw(pso, (patchIndexBuffer != nil), meta,
+                                 hsCodeVA, hsR1, hsR2, hsR3, hsR4, &hsErr)) {
+        [cb gmRecordEncodeError:hsErr ?: gm::native::mtl::make_native_objc_error(
+            3, @"indirect patch draw failed to prepare the LS+HS shader")];
+        return;
+    }
+
+    /* GPU-written arguments are clamped to what the bound buffers can feed. */
+    const uint32_t cpStride = meta.cp_index_type == 2u ? 4u : 2u;
+    uint64_t maxPatches = UINT32_MAX / cpCount;
+    if (meta.factor_patch_stride)
+        maxPatches = std::min<uint64_t>(maxPatches, (ts.factorBuffer.length - ts.factorOffset) /
+                                                        meta.factor_patch_stride);
+    if (patchIndexBuffer)
+        maxPatches = std::min<uint64_t>(
+            maxPatches,
+            (static_cast<GarnetNativeBuffer *>(patchIndexBuffer).length - patchIndexOffset) / 4u);
+    uint64_t maxIndices = 0;
+    if (indexed) {
+        maxIndices = (static_cast<GarnetNativeBuffer *>(indexBuffer).length - indexOffset) / cpStride;
+        maxPatches = std::min<uint64_t>(maxPatches, maxIndices / cpCount);
+    }
+    const uint64_t instanceStride = meta.factor_per_instance ? ts.factorInstanceStride : 0u;
+    GarnetNativeBuffer *out = (GarnetNativeBuffer *)[(id<MTLDevice>)self.device
+        newBufferWithLength:32 options:MTLResourceStorageModeShared];
+    if (!out) {
+        fail(@"indirect patch draw: argument buffer allocation failed");
+        return;
+    }
+    gm::native::render_detail::PatchPrepass pre;
+    pre.args = static_cast<GarnetNativeBuffer *>(indirectBuffer);
+    pre.argsOffset = indirectOffset;
+    pre.out = out;
+    pre.controlPoints = static_cast<uint32_t>(cpCount);
+    pre.maxPatches = static_cast<uint32_t>(maxPatches);
+    pre.maxInstances = instanceStride
+        ? static_cast<uint32_t>(std::min<uint64_t>(
+              (ts.factorBuffer.length - ts.factorOffset) / instanceStride, UINT32_MAX))
+        : UINT32_MAX;
+    pre.indexed = indexed;
+    _patchPrepasses.push_back(pre);
+
+    gm::native::NativeGfxDrawCall call{};
+    call.kind = indexed ? gm::native::NativeGfxDrawKind::TessIndexedPatches
+                        : gm::native::NativeGfxDrawKind::TessPatches;
+    call.prim_type = GM_NATIVE_PRIM_PATCH;
+    if (indexed) {
+        call.index_type = meta.cp_index_type == 2u ? GM_NATIVE_INDEX_TYPE_U32 : GM_NATIVE_INDEX_TYPE_U16;
+        call.index_va = static_cast<GarnetNativeBuffer *>(indexBuffer).gpuAddress + indexOffset;
+        call.max_index_count = static_cast<uint32_t>(std::min<uint64_t>(maxIndices, UINT32_MAX));
+    }
+    call.tess_indirect_va = out.gpuAddress;
+    call.is_indirect_hazard = true;
+    call.has_tess_config = true;
+    call.tess_regs = meta.regs;
+    call.hs_code_va = hsCodeVA;
+    call.hs_rsrc1 = hsR1;
+    call.hs_rsrc2 = hsR2;
+    call.hs_rsrc3 = hsR3;
+    call.hs_rsrc4 = hsR4;
+    call.tess_offchip_layout = meta.tcs_offchip_layout;
+    call.tess_cp_count = static_cast<uint32_t>(cpCount);
+    call.tess_factor_va = ts.factorBuffer.gpuAddress + ts.factorOffset;
+    call.tess_patch_index_va = patchIndexBuffer
+        ? static_cast<GarnetNativeBuffer *>(patchIndexBuffer).gpuAddress + patchIndexOffset
+        : 0ull;
+    call.tess_factor_stride = static_cast<uint32_t>(instanceStride);
+    call.tess_factor_patch_stride = meta.factor_patch_stride;
+    call.tess_factor_scale = ts.factorScale;
+
+    NSMutableArray<GarnetNativeBuffer *> *retained = [NSMutableArray array];
+    [retained addObject:out];
+    [retained addObject:ts.factorBuffer];
+    if (indexed) [retained addObject:static_cast<GarnetNativeBuffer *>(indexBuffer)];
+    if (patchIndexBuffer) [retained addObject:static_cast<GarnetNativeBuffer *>(patchIndexBuffer)];
+    [self gmRecordTessDraw:call retainedBuffers:retained];
+}
+
+- (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
+          patchIndexBuffer:(nullable id)patchIndexBuffer
+    patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+            indirectBuffer:(id)indirectBuffer
+      indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    [self gmDrawPatchesIndirect:numberOfPatchControlPoints patchIndexBuffer:patchIndexBuffer
+         patchIndexBufferOffset:patchIndexBufferOffset indexBuffer:nil indexBufferOffset:0 indexed:NO
+                 indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset];
+}
+
+- (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
+          patchIndexBuffer:(nullable id)patchIndexBuffer
+    patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+   controlPointIndexBuffer:(id)controlPointIndexBuffer
+controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+            indirectBuffer:(id)indirectBuffer
+      indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    [self gmDrawPatchesIndirect:numberOfPatchControlPoints patchIndexBuffer:patchIndexBuffer
+         patchIndexBufferOffset:patchIndexBufferOffset indexBuffer:controlPointIndexBuffer
+              indexBufferOffset:controlPointIndexBufferOffset indexed:YES
+                 indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset];
+}
+
+@end
+
+@implementation GarnetNativeRenderCommandEncoder (PatchPrepass)
+
+- (void)gmEncodePatchPrepasses {
+    if (_patchPrepasses.empty()) return;
+    static NSString *const source = @R"(
+#include <metal_stdlib>
+using namespace metal;
+/* p = control points, max patches, max instances, indexed */
+kernel void gm_patch_args(device const uint *a [[buffer(0)]], device uint *o [[buffer(1)]],
+                          constant uint4 &p [[buffer(2)]]) {
+    uint count = a[0], instances = min(a[1], p.z), start = a[2];
+    if (start > p.y || count > p.y - start) { count = 0; start = 0; }
+    o[0] = count * p.x;
+    o[1] = instances;
+    o[2] = start * p.x;
+    o[3] = p.w ? 0 : a[3];
+    o[4] = a[3];
+    o[5] = start;
+})";
+    id<MTLDevice> device = (id<MTLDevice>)self.device;
+    static char key;
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = nil;
+    @synchronized (device) {
+        pipeline = objc_getAssociatedObject(device, &key);
+        if (!pipeline) {
+            id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
+            id<MTLFunction> fn = [library newFunctionWithName:@"gm_patch_args"];
+            if (fn) pipeline = [device newComputePipelineStateWithFunction:fn error:&error];
+            if (pipeline) objc_setAssociatedObject(device, &key, pipeline, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    [_cmdBuf gmEndActiveEncoder:self];
+    id<MTLComputeCommandEncoder> encoder =
+        pipeline ? [(id<MTLCommandBuffer>)_cmdBuf computeCommandEncoder] : nil;
+    if (!encoder) {
+        [_cmdBuf gmRecordEncodeError:error ?: gm::native::mtl::make_native_objc_error(
+            3, @"indirect patch draw: prepass unavailable")];
+        return;
+    }
+    [encoder setComputePipelineState:pipeline];
+    for (const auto &pre : _patchPrepasses) {
+        const simd_uint4 p = simd_make_uint4(pre.controlPoints, pre.maxPatches, pre.maxInstances,
+                                             pre.indexed ? 1u : 0u);
+        [encoder setBuffer:(id<MTLBuffer>)pre.args offset:pre.argsOffset atIndex:0];
+        [encoder setBuffer:(id<MTLBuffer>)pre.out offset:0 atIndex:1];
+        [encoder setBytes:&p length:sizeof(p) atIndex:2];
+        [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    }
+    [encoder endEncoding];
+    _patchPrepasses.clear();
 }
 
 @end
