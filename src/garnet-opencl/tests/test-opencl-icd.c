@@ -1178,6 +1178,11 @@ static void expect_arg_name(cl_kernel k, cl_uint index, const char *name) {
     assert(strcmp(got, name) == 0);
 }
 
+static void count_notification(cl_program program, void *user_data) {
+    (void)program;
+    ++*(int *)user_data;
+}
+
 static void test_reflected_arguments(cl_device_id dev) {
     /* VkDescriptorType values */
     const uint32_t sampler_type = 0u, sampled_type = 2u, storage_image_type = 3u, uniform_type = 6u,
@@ -1306,7 +1311,9 @@ static void test_reflected_arguments(cl_device_id dev) {
     cl_program prog = clCreateProgramWithIL(ctx, spv, len, &err);
     assert(prog != NULL && err == CL_SUCCESS);
     free(spv);
-    assert(clBuildProgram(prog, 1u, &dev, "", NULL, NULL) == CL_BUILD_PROGRAM_FAILURE);
+    int notified = 0; /* every failed build reports through the callback */
+    assert(clBuildProgram(prog, 1u, &dev, "", count_notification, &notified) == CL_BUILD_PROGRAM_FAILURE);
+    assert(notified == 1);
     char log[512] = "";
     assert(clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, sizeof(log), log, NULL) == CL_SUCCESS);
     assert(strstr(log, "LiteralSampler") != NULL);

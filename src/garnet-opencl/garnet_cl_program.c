@@ -314,6 +314,7 @@ cl_int clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_i
             snprintf(program->build_log, sizeof(program->build_log), "garnet-opencl: %s", program->spv.reject_reason);
         }
         pthread_mutex_unlock(&program->lock);
+        if (pfn_notify) pfn_notify(program, user_data);
         return CL_BUILD_PROGRAM_FAILURE;
     }
 
