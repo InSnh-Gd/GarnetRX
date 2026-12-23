@@ -1078,6 +1078,8 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
     } else {
         for (cl_uint d = 0u; d < work_dim; ++d) {
             if (!required[d]) continue;
+            /* A range the module's size does not divide would run work-items that do not exist. */
+            if (gws[d] % required[d] != 0u) return CL_INVALID_WORK_GROUP_SIZE;
             if (required[d] > vk->max_work_item_sizes[d] || total_wg > vk->max_work_group_size) {
                 return CL_INVALID_WORK_GROUP_SIZE;
             }

@@ -576,7 +576,7 @@ static void test_end_to_end_dispatch(cl_platform_id plat, cl_device_id dev, cons
     /* Also test cloned kernel with NULL local_work_size & 2D dispatch */
     cl_kernel clone = clCloneKernel(kern, &err);
     assert(clone != NULL && err == CL_SUCCESS);
-    const size_t gws2[2] = { 16u, 16u };
+    const size_t gws2[2] = { 64u, 16u };
     assert(clEnqueueNDRangeKernel(q, clone, 2u, NULL, gws2, NULL, 0u, NULL, NULL) == CL_SUCCESS);
 
     size_t sg_max = 0u;
@@ -797,6 +797,10 @@ static void test_work_group_size(cl_device_id dev, const uint8_t *vec_spv, size_
     /* a 1D range cannot satisfy a required height of 4 */
     assert(nd_run(&f, 1u, NULL, fg, ok) == CL_INVALID_WORK_GROUP_SIZE);
     assert(nd_run(&f, 1u, NULL, fg, NULL) == CL_INVALID_WORK_GROUP_SIZE);
+    /* NULL local size with a fixed size that does not divide the range: rounding up would run
+     * work-items that do not exist. */
+    const size_t uneven[2] = { 16u, 6u };
+    assert(nd_run(&f, 2u, NULL, uneven, NULL) == CL_INVALID_WORK_GROUP_SIZE);
     assert(nd_dispatch_count() == 0u);
     nd_close(&f);
 
