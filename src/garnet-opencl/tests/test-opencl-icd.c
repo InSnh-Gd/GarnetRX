@@ -1421,6 +1421,38 @@ static void test_literal_samplers(cl_device_id dev) {
     printf("[PASS] test_literal_samplers\n");
 }
 
+/* size_t is 32 bits in kernels, so nothing may be larger than it can express. */
+static void test_32bit_limits(cl_device_id dev) {
+    nd_fixture f = nd_open(dev, "ndrange");
+    cl_ulong max_alloc = 0u;
+    assert(clGetDeviceInfo(dev, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(max_alloc), &max_alloc, NULL) == CL_SUCCESS);
+    assert(max_alloc == UINT32_MAX);
+    cl_int err = CL_SUCCESS;
+    assert(clCreateBuffer(f.ctx, CL_MEM_READ_WRITE, (size_t)UINT32_MAX + 1u, NULL, &err) == NULL);
+    assert(err == CL_INVALID_BUFFER_SIZE);
+
+    cl_mem buf = clCreateBuffer(f.ctx, CL_MEM_READ_WRITE, 64u, NULL, NULL);
+    const uint32_t scalar = 1u;
+    assert(clSetKernelArg(f.kern, 0u, sizeof(buf), &buf) == CL_SUCCESS);
+    assert(clSetKernelArg(f.kern, 1u, sizeof(scalar), &scalar) == CL_SUCCESS);
+    for (uint32_t d = 0u; d < 3u; ++d) {
+        size_t gws[3] = { 4u, 4u, 4u };
+        gws[d] = (size_t)UINT32_MAX + 1u;
+        assert(nd_run(&f, 3u, NULL, gws, NULL) == CL_INVALID_GLOBAL_WORK_SIZE);
+        /* offset plus size has to be representable as well */
+        size_t off[3] = { 0u, 0u, 0u };
+        gws[d] = 4u;
+        off[d] = UINT32_MAX - 3u;
+        assert(nd_run(&f, 3u, off, gws, NULL) == CL_INVALID_GLOBAL_OFFSET);
+        assert(nd_dispatch_count() == 0u);
+        off[d] = UINT32_MAX - 4u;
+        assert(nd_run(&f, 3u, off, gws, NULL) == CL_SUCCESS);
+    }
+    assert(clReleaseMemObject(buf) == CL_SUCCESS);
+    nd_close(&f);
+    printf("[PASS] test_32bit_limits\n");
+}
+
 static void test_device_features(cl_device_id dev) {
     void *mock = dlopen(getenv("GARNET_OPENCL_VK_ICD"), RTLD_NOW);
     assert(mock != NULL);
@@ -1489,6 +1521,7 @@ int main(int argc, char **argv) {
     test_reflected_arguments(dev);
     test_device_features(dev);
     test_literal_samplers(dev);
+    test_32bit_limits(dev);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");

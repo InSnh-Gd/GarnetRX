@@ -469,7 +469,8 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
         maint3_props.maxMemoryAllocationSize == 0u) {
         max_alloc = base_props.limits.maxStorageBufferRange;
     }
-    dev->max_mem_alloc_size = max_alloc;
+    /* a buffer has to be addressable with the 32-bit size_t of the compiled kernels */
+    dev->max_mem_alloc_size = max_alloc > UINT32_MAX ? UINT32_MAX : max_alloc;
     dev->unified_memory = all_host_visible;
 
     uint64_t align_bytes = base_props.limits.minStorageBufferOffsetAlignment;

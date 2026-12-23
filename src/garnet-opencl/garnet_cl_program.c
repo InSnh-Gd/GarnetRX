@@ -1237,25 +1237,19 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
         gws[d] = global_work_size ? global_work_size[d] : 0u;
         if (gws[d] == 0u) empty = true;
         offset[d] = global_work_offset ? global_work_offset[d] : 0u;
-        if (offset[d] > SIZE_MAX - gws[d]) return CL_INVALID_GLOBAL_OFFSET;
+        /* size_t has 32 bits on this device (CL_DEVICE_ADDRESS_BITS) */
+        if (gws[d] > UINT32_MAX) return CL_INVALID_GLOBAL_WORK_SIZE;
+        if (offset[d] > UINT32_MAX - gws[d]) return CL_INVALID_GLOBAL_OFFSET;
     }
 
     const garnet_spv_ndrange *nd = &kernel->info.ndrange;
     const uint32_t offset_push_size = nd->push[GARNET_SPV_PUSH_GLOBAL_OFFSET].size;
     const uint32_t region_push_size = nd->push[GARNET_SPV_PUSH_REGION_OFFSET].size;
     for (cl_uint d = 0u; d < work_dim; ++d) {
-        if (offset[d] != 0u) {
-            /* get_global_id() would silently start at 0 in a module that cannot be told. */
-            if (nd->uses_global_id && !offset_push_size && !region_push_size && !nd->has_spec_global_offset) {
-                return CL_INVALID_GLOBAL_OFFSET;
-            }
-            if (offset[d] > UINT32_MAX &&
-                (nd->has_spec_global_offset || offset_push_size == 12u || region_push_size == 12u)) {
-                return CL_INVALID_GLOBAL_OFFSET;
-            }
-        }
-        if (gws[d] > UINT32_MAX && nd->push[GARNET_SPV_PUSH_GLOBAL_SIZE].size == 12u) {
-            return CL_INVALID_GLOBAL_WORK_SIZE;
+        /* get_global_id() would silently start at 0 in a module that cannot be told. */
+        if (offset[d] != 0u && nd->uses_global_id && !offset_push_size && !region_push_size &&
+            !nd->has_spec_global_offset) {
+            return CL_INVALID_GLOBAL_OFFSET;
         }
     }
 
@@ -1300,7 +1294,7 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
     uint32_t groups[3] = { 1u, 1u, 1u };
     for (cl_uint d = 0u; d < work_dim; ++d) {
         const size_t g = (gws[d] + lws[d] - 1u) / lws[d];
-        if ((g == 0u && !empty) || g > UINT32_MAX) return CL_INVALID_GLOBAL_WORK_SIZE;
+        if (g == 0u && !empty) return CL_INVALID_GLOBAL_WORK_SIZE;
         groups[d] = (uint32_t)g;
     }
 
@@ -1312,8 +1306,7 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
         const uint32_t limit = vk->max_work_group_count[d];
         if (groups[d] <= limit) continue;
         if (nd->uses_num_workgroups || (nd->uses_global_id && !region_push_size) ||
-            (nd->uses_workgroup_id && !nd->push[GARNET_SPV_PUSH_REGION_GROUP_OFFSET].size) ||
-            (region_push_size == 12u && gws[d] > UINT32_MAX)) {
+            (nd->uses_workgroup_id && !nd->push[GARNET_SPV_PUSH_REGION_GROUP_OFFSET].size)) {
             return CL_INVALID_GLOBAL_WORK_SIZE;
         }
         parts *= ((uint64_t)groups[d] + limit - 1u) / limit;
