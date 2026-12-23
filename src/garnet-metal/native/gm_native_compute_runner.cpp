@@ -3071,8 +3071,8 @@ bool NativeComputeRunner::compile_meta_buffer_copy(NativeCompiledKernel &out_ker
     return true;
 }
 
-bool NativeComputeRunner::compile_meta_icb_expand_compute(NativeCompiledKernel &out_kernel,
-                                                           std::string &out_error) {
+bool NativeComputeRunner::compile_meta_icb_expand(bool draw, NativeCompiledKernel &out_kernel,
+                                                  std::string &out_error) {
     out_kernel = {};
     if (!initialized_) {
         out_error = "runner is not initialized";
@@ -3082,9 +3082,10 @@ bool NativeComputeRunner::compile_meta_icb_expand_compute(NativeCompiledKernel &
     mopts.record_asm = true;
     mopts.record_ir = false;
     gm_aco_compiled_shader compiled =
-        gm_meta_compile_icb_expand_compute(impl_->rad_info.family, mopts);
+        draw ? gm_meta_compile_icb_expand_draw(impl_->rad_info.family, mopts)
+             : gm_meta_compile_icb_expand_compute(impl_->rad_info.family, mopts);
     if (!compiled.ok || compiled.code.empty()) {
-        out_error = "gm_meta_compile_icb_expand_compute failed: " + compiled.error;
+        out_error = "ICB expander compile failed: " + compiled.error;
         return false;
     }
 
@@ -3124,11 +3125,11 @@ bool NativeComputeRunner::compile_meta_icb_expand_compute(NativeCompiledKernel &
 
     gm_native_shader_rsrc_regs_t regs = {};
     if (!gm_native_derive_shader_rsrc(&gpu_profile_, &rsrc_in, &regs)) {
-        out_error = "gm_native_derive_shader_rsrc failed for icb_expand_compute";
+        out_error = "gm_native_derive_shader_rsrc failed for the ICB expander";
         return false;
     }
 
-    out_kernel.name = "gm_meta_icb_expand_compute";
+    out_kernel.name = draw ? "gm_meta_icb_expand_draw" : "gm_meta_icb_expand_compute";
     out_kernel.code_va = code_heap_bo_.gpu_va + aligned_off;
     out_kernel.code_size = static_cast<uint32_t>(code_bytes);
     out_kernel.wave_size = rsrc_in.wave_size;

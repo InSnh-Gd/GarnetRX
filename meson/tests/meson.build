@@ -749,6 +749,7 @@ native_m4a_icb_test = executable(
   files(
     '../../src/garnet-metal/tests/test_native_m4a_icb.cpp',
     '../../src/garnet-metal/native/gm_native_icb.cpp',
+    '../../src/garnet-metal/native/gm_native_icb_draw.cpp',
     '../../src/garnet-metal/native/gm_native_nir_bundle.cpp',
   ),
   include_directories: [inc_garnet_metal, inc_emu_rdna4],

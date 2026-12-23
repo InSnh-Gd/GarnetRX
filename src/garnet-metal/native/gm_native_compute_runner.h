@@ -665,7 +665,7 @@ public:
      * (6 user SGPRs: s[0:1]=src_va, s[2:3]=dst_va, s[4:5]=byte_count, ACCESS_NON_TEMPORAL). */
     bool compile_meta_buffer_copy(NativeCompiledKernel &out_kernel, std::string &out_error);
     /* Compile NativeMetal-AMD Class A zero-SPIR-V compute ICB expander (icb_expand_compute). */
-    bool compile_meta_icb_expand_compute(NativeCompiledKernel &out_kernel, std::string &out_error);
+    bool compile_meta_icb_expand(bool draw, NativeCompiledKernel &out_kernel, std::string &out_error);
     NativeSubmitResult run_meta_buffer_copies(const NativeCompiledKernel &meta_copy_kernel,
                                               const std::vector<NativeSdmaCopySpec> &copies,
                                               const NativeSubmitOptions &opts);

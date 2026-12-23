@@ -7,6 +7,7 @@
  */
 #import "gm_native_objc_compiler.h"
 #import "gm_native_objc_icb.h"
+#import "gm_native_objc_icb_render.h"
 #import "gm_native_objc_ift.h"
 #import "gm_native_objc_mtl4.h"
 #import "gm_native_objc_reflection.h"
@@ -93,7 +94,8 @@ static void bad_argument(NSString *reason) {
     const auto &field = [self gmFieldAtIndex:index];
     switch (field.type) {
     case MTLDataTypePointer: case MTLDataTypeTexture: case MTLDataTypeSampler: case MTLDataTypeRenderPipeline:
-    case MTLDataTypeComputePipeline: case MTLDataTypeIndirectCommandBuffer: case MTLDataTypeVisibleFunctionTable:
+    case MTLDataTypeComputePipeline:
+    case MTLDataTypeIndirectCommandBuffer: case MTLDataTypeVisibleFunctionTable:
     case MTLDataTypeIntersectionFunctionTable: case MTLDataTypePrimitiveAccelerationStructure:
     case MTLDataTypeInstanceAccelerationStructure:
         bad_argument([NSString stringWithFormat:@"argument ID %lu is not constant data", (unsigned long)index]);
@@ -145,6 +147,17 @@ static void bad_argument(NSString *reason) {
     [self gmStore:va atIndex:index types:{MTLDataTypeComputePipeline}];
 }
 
+- (void)setRenderPipelineState:(nullable id)pipeline atIndex:(NSUInteger)index {
+    uint64_t va = 0;
+    if ([self gmCheck:pipeline isKind:{GarnetNativeRenderPipelineState.class}]) {
+        auto *pso = static_cast<GarnetNativeRenderPipelineState *>(pipeline);
+        if (pso.supportIndirectCommandBuffers) {
+            gm::native::mtl::register_render_icb_pipeline(*[pso gmCore], pso, &va);
+        }
+    }
+    [self gmStore:va atIndex:index types:{MTLDataTypeRenderPipeline}];
+}
+
 - (void)setAccelerationStructure:(nullable id)structure atIndex:(NSUInteger)index {
     const uint64_t va = [self gmCheck:structure isKind:{GarnetNativeAccelerationStructure.class}]
                             ? [(GarnetNativeAccelerationStructure *)structure gmBaseGpuVA] : 0;
@@ -176,6 +189,7 @@ GM_RANGE_SETTER(setTextures, setTexture)
 GM_RANGE_SETTER(setSamplerStates, setSamplerState)
 GM_RANGE_SETTER(setIndirectCommandBuffers, setIndirectCommandBuffer)
 GM_RANGE_SETTER(setComputePipelineStates, setComputePipelineState)
+GM_RANGE_SETTER(setRenderPipelineStates, setRenderPipelineState)
 GM_RANGE_SETTER(setVisibleFunctionTables, setVisibleFunctionTable)
 GM_RANGE_SETTER(setIntersectionFunctionTables, setIntersectionFunctionTable)
 #undef GM_RANGE_SETTER

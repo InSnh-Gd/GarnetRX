@@ -72,7 +72,7 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
     const auto &prof = runner.gpu_profile();
     if (!core.icbExpandKernelReady) {
         std::string err;
-        if (!runner.compile_meta_icb_expand_compute(core.icbExpandKernel, err)) {
+        if (!runner.compile_meta_icb_expand(false, core.icbExpandKernel, err)) {
             return gm::native::mtl::make_native_objc_error(
                 3, [NSString stringWithFormat:@"ICB expander compile failed: %s", err.c_str()]);
         }

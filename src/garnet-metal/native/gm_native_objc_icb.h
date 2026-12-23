@@ -34,6 +34,11 @@ __attribute__((visibility("hidden")))
 - (uint32_t)gmCommandTypes;
 - (uint32_t)gmMaxCommandCount;
 - (uint32_t)gmMaxKernelBufferBindCount;
+- (uint32_t)gmMaxVertexBufferBindCount;
+- (uint32_t)gmMaxFragmentBufferBindCount;
+/* Above 65536 commands the slots live in host memory and are copied per execution. */
+- (BOOL)gmIsSparse;
+- (void)gmCopySparseSlots:(NSRange)range to:(void *)destination;
 - (uint32_t)gmSlotStrideBytes;
 - (BOOL)gmInheritPipelineState;
 - (BOOL)gmInheritBuffers;

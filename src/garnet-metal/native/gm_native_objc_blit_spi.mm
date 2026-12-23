@@ -351,6 +351,11 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
     if (!cmd) return;
     GarnetNativeIndirectCommandBuffer *buffer = [self gmIcb:icb range:range command:cmd];
     if (!buffer || !range.length) return;
+    if ([buffer gmIsSparse]) {
+        [cmd gmRecordEncodeError:make_native_objc_error(
+            5, @"resetCommandsInBuffer: unsupported above 65536 commands")];
+        return;
+    }
     [cmd gmRetainInFlight:buffer];
     gm::native::mtl::BlitFillItem item;
     item.dstVA = [buffer gmGpuAddress] + static_cast<uint64_t>(range.location) * [buffer gmSlotStrideBytes];
@@ -369,7 +374,13 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
     GarnetNativeIndirectCommandBuffer *dst =
         [self gmIcb:destination range:NSMakeRange(destinationIndex, range.length) command:cmd];
     if (!dst || !range.length) return;
+    if ([src gmIsSparse] || [dst gmIsSparse]) {
+        [cmd gmRecordEncodeError:make_native_objc_error(
+            5, @"copyIndirectCommandBuffer: unsupported above 65536 commands")];
+        return;
+    }
     if ([src gmSlotStrideBytes] != [dst gmSlotStrideBytes] ||
+        ([src gmCommandTypes] & ~[dst gmCommandTypes]) != 0u ||
         (src == dst && destinationIndex < NSMaxRange(range) && range.location < destinationIndex + range.length)) {
         [cmd gmRecordEncodeError:make_native_objc_error(
             5, @"copyIndirectCommandBuffer: incompatible layouts or overlapping ranges")];

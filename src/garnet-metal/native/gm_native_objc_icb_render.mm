@@ -1,0 +1,703 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_objc_icb_render.mm - Render indirect command buffers.
+ *
+ * Commands are 640-byte slots written by the CPU or by compute shaders. At
+ * execution a compute expander turns the range into a PM4 chain: for every
+ * command the pipeline's register state block (recorded from the live pass
+ * state) followed by the command's user data and draw. The pass runs the chain
+ * as an IB2.
+ */
+#import "gm_native_objc_icb_render.h"
+#import "gm_native_objc_objects.h"
+#import "gm_native_objc_render_internal.h"
+#import "gm_native_objc_tess.h"
+
+#include "gm_native_gfx_icb.h"
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+
+namespace {
+
+using gm::native::NativeIcbDrawKind;
+using gm::native::NativeIcbDrawSlot;
+using gm::native::NativeIcbRenderPsoMirror;
+
+constexpr uint32_t kHandleRecordBytes = 64u;
+constexpr uint32_t kTemplateMinBytes = 640u;
+constexpr uint64_t kMaxStageTableBytes = 256ull * 1024ull * 1024ull;
+
+NSError *icb_error(NSInteger code, NSString *detail) {
+    return gm::native::mtl::make_native_objc_error(code, detail);
+}
+
+uint64_t align_bytes(uint64_t v, uint64_t a) { return (v + a - 1ull) & ~(a - 1ull); }
+
+bool is_tess_pipeline(GarnetNativeRenderPipelineState *pso) {
+    gm::native::mtl::TessPipelineMeta meta;
+    return gm::native::mtl::get_tess_pipeline_meta(pso, meta);
+}
+
+} // namespace
+
+/* The IB chain and stage tables of one execution, freed when the pass is done. */
+__attribute__((visibility("hidden")))
+@interface GarnetNativeIcbExecBuffers : NSObject {
+@public
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
+    gm::native::NativeBuffer ib;
+    gm::native::NativeBuffer stages;
+}
+@end
+
+@implementation GarnetNativeIcbExecBuffers
+- (void)dealloc {
+    if (!core) return;
+    std::lock_guard<std::mutex> lock(core->runnerMutex);
+    if (!core->runner) return;
+    if (ib.gpu_va != 0ull) core->runner->free_buffer(ib);
+    if (stages.gpu_va != 0ull) core->runner->free_buffer(stages);
+}
+@end
+
+namespace gm::native::mtl {
+
+uint32_t register_render_icb_pipeline(GarnetDeviceCore &core,
+                                      GarnetNativeRenderPipelineState *pipeline,
+                                      uint64_t *outHandleVA) {
+    if (outHandleVA) *outHandleVA = 0ull;
+    if (!pipeline) return UINT32_MAX;
+    RenderIcbRegistry &reg = core.renderIcb;
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    if (reg.handles.gpu_va == 0ull) {
+        std::lock_guard<std::mutex> runLock(core.runnerMutex);
+        std::string err;
+        const uint64_t bytes = uint64_t(kNativeIcbMaxPsoCount) * kHandleRecordBytes;
+        if (!core.runner || !core.runner->alloc_buffer(bytes, false, reg.handles, err) ||
+            !reg.handles.cpu) {
+            return UINT32_MAX;
+        }
+        std::memset(reg.handles.cpu, 0, static_cast<size_t>(bytes));
+    }
+    uint32_t id = UINT32_MAX;
+    for (uint32_t i = 0u; i < reg.pipelines.size(); ++i) {
+        GarnetNativeRenderPipelineState *live = reg.pipelines[i];
+        if (live == pipeline) {
+            id = i;
+            break;
+        }
+        if (!live && id == UINT32_MAX) id = i;
+    }
+    if (id == UINT32_MAX) {
+        if (reg.pipelines.size() >= kNativeIcbMaxPsoCount) return UINT32_MAX;
+        id = static_cast<uint32_t>(reg.pipelines.size());
+        reg.pipelines.push_back(pipeline);
+    } else {
+        reg.pipelines[id] = pipeline;
+    }
+    auto *record = static_cast<uint32_t *>(reg.handles.cpu) + id * (kHandleRecordBytes / 4u);
+    record[15] = id;
+    std::atomic_thread_fence(std::memory_order_release);
+    if (outHandleVA) *outHandleVA = reg.handles.gpu_va + uint64_t(id) * kHandleRecordBytes;
+    return id;
+}
+
+uint32_t render_icb_max_scratch(GarnetDeviceCore &core) {
+    std::lock_guard<std::mutex> lock(core.renderIcb.mutex);
+    uint32_t most = 0u;
+    for (GarnetNativeRenderPipelineState *pso : core.renderIcb.pipelines) {
+        if (pso) most = std::max(most, [pso gmMaxScratchBytesPerWave]);
+    }
+    return most;
+}
+
+} // namespace gm::native::mtl
+
+namespace {
+
+using gm::native::mtl::GarnetDeviceCore;
+using gm::native::mtl::RenderIcbExec;
+using gm::native::render_detail::RecordedDraw;
+
+/* What one pipeline contributes to the upload buffer. */
+struct PipelineBlock {
+    NativeIcbRenderPsoMirror entry;
+    std::vector<uint32_t> state;
+    std::vector<uint8_t> vsTemplate, psTemplate;
+};
+
+/* The stage binding table a command starts from: zero page or inherited buffers,
+ * no textures, the pipeline's inline samplers. Only the used prefix is kept. */
+std::vector<uint8_t> stage_template(GarnetNativeRenderPipelineState *pso, const RecordedDraw &draw,
+                                    bool fragment, bool inherit, uint64_t zeroPageVA) {
+    using namespace gm::native::render_detail;
+    static const uint64_t noVAs[gm::native::mtl::kMaxBufferBindings] = {};
+    static const uint32_t noLens[gm::native::mtl::kMaxBufferBindings] = {};
+    std::vector<uint8_t> table(kStageTableAllocBytes, 0u);
+    populate_stage_table(table.data(), zeroPageVA,
+                         inherit ? (fragment ? draw.fsBufVAs : draw.vsBufVAs) : noVAs,
+                         inherit ? (fragment ? draw.fsBufLens : draw.vsBufLens) : noLens,
+                         nullptr, 0u, nullptr, 0u);
+    if (!fragment)
+        std::memcpy(table.data() + kStVtxStrideBase, draw.vsStrides, sizeof(draw.vsStrides));
+    [pso gmWriteInlineSamplers:table.data() fragment:fragment ? YES : NO];
+    size_t used = table.size();
+    while (used > kTemplateMinBytes && table[used - 1u] == 0u) --used;
+    table.resize(align_bytes(used, 16u));
+    return table;
+}
+
+bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRenderPipelineState *pso,
+                          const RecordedDraw &draw, const RenderIcbExec &exec, uint32_t colorMask,
+                          uint64_t heapVA, uint64_t zeroPageVA, PipelineBlock &out,
+                          std::string &error) {
+    using namespace gm::native;
+    const auto &state = [pso gmGfxPipelineState];
+    gm_native_gfx_raster_state_t raster = draw.raster;
+    raster.linked_vs_out_cntl = state.pa_cl_vs_out_cntl;
+    raster.point_sprite_enable = state.fs_uses_point_coord;
+    raster.vs_writes_point_size = state.vs_writes_point_size;
+    gm_native_gfx_depth_stencil_state_t ds = draw.depthStencil;
+    ds.ps_uses_discard = [pso gmFsUsesDiscard] ? true : false;
+    ds.ps_exports_depth = [pso gmFsWritesDepth] ? true : false;
+    ds.ps_exports_stencil = [pso gmFsWritesStencil] ? true : false;
+    ds.alpha_to_coverage = [pso gmAlphaToCoverage] ? true : false;
+    ds.alpha_to_one = [pso gmAlphaToOne] ? true : false;
+    gm_native_gfx_blend_state_t blends[mtl::kGfx12MaxColorTargets] = {};
+    for (uint32_t i = 0u; i < mtl::kGfx12MaxColorTargets; ++i) {
+        if ((colorMask & (1u << i)) != 0u) blends[i] = [pso gmBlendForAttachment:i];
+    }
+    GfxIcbStateBlock block;
+    if (!build_gfx_icb_state_block(enc, state, &[pso gmBakedPipelinePm4], raster, ds, blends,
+                                   block)) {
+        error = "indirect command buffer: pipeline state encode failed";
+        return false;
+    }
+    if (block.barrier_dw + block.state_dw > kNativeIcbMaxStateDwords) {
+        error = "indirect command buffer: pipeline state block too large";
+        return false;
+    }
+
+    const bool inherit = [exec.icb gmInheritBuffers];
+    const bool hasPs = [pso gmHasFragmentStage];
+    NativeIcbRenderPsoMirror &e = out.entry;
+    out.state = std::move(block.dwords);
+    e.barrier_dw = block.barrier_dw;
+    e.state_dw = block.state_dw;
+    e.flags = NATIVE_ICB_RPSO_VALID | (hasPs ? NATIVE_ICB_RPSO_HAS_PS : 0u) |
+              (block.post_draw_bop ? NATIVE_ICB_RPSO_POST_DRAW_BOP : 0u);
+    if (exec.restartOverride)
+        e.flags |= exec.restartEnabled ? NATIVE_ICB_RPSO_RESTART_FORCE_ON
+                                       : NATIVE_ICB_RPSO_RESTART_FORCE_OFF;
+    e.restart_index = exec.restartOverride ? exec.restartIndex : 0xFFFFFFFFu;
+    if ([pso gmVsUsesStageTable]) {
+        e.flags |= NATIVE_ICB_RPSO_VS_STAGE_TABLE;
+        out.vsTemplate = stage_template(pso, draw, false, inherit, zeroPageVA);
+    }
+    if (hasPs && [pso gmFsUsesStageTable]) {
+        e.flags |= NATIVE_ICB_RPSO_PS_STAGE_TABLE;
+        out.psTemplate = stage_template(pso, draw, true, inherit, zeroPageVA);
+    }
+
+    /* The user SGPRs of a normal draw; the expander patches the per-command ones. */
+    auto put = [](uint32_t *dst, uint64_t v) {
+        dst[0] = static_cast<uint32_t>(v);
+        dst[1] = static_cast<uint32_t>(v >> 32);
+    };
+    const uint32_t vsInline = std::min<uint32_t>([pso gmVsInlineCount], 4u);
+    put(&e.vs_ud[0], zeroPageVA);
+    put(&e.vs_ud[2], heapVA);
+    e.vs_ud_count = 8u + 2u * vsInline;
+    for (uint32_t k = 0u; k < vsInline; ++k) {
+        const uint8_t slot = [pso gmVsInlineSlot:static_cast<uint8_t>(k)];
+        e.vs_inline_slot[k] = slot;
+        const uint64_t va = slot < mtl::kMaxBufferBindings ? draw.vsBufVAs[slot] : 0ull;
+        put(&e.vs_ud[8u + 2u * k], va ? va : zeroPageVA);
+    }
+    if (hasPs) {
+        const uint32_t fsInline = std::min<uint32_t>([pso gmFsInlineCount], 5u);
+        put(&e.ps_ud[0], zeroPageVA);
+        put(&e.ps_ud[2], heapVA);
+        e.ps_ud_count = 4u + 2u * fsInline;
+        for (uint32_t k = 0u; k < fsInline; ++k) {
+            const uint8_t slot = [pso gmFsInlineSlot:static_cast<uint8_t>(k)];
+            e.ps_inline_slot[k] = slot;
+            const uint64_t va = slot < mtl::kMaxBufferBindings ? draw.fsBufVAs[slot] : 0ull;
+            put(&e.ps_ud[4u + 2u * k], va ? va : zeroPageVA);
+        }
+    }
+    return true;
+}
+
+/* Builds the execution tables, runs the expander and waits for it. */
+bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
+                       const gm_native_gfx_encoder_t &enc, const RecordedDraw &draw,
+                       const RenderIcbExec &exec, uint32_t colorMask, uint64_t heapVA,
+                       uint64_t zeroPageVA, NSMutableArray *keep, uint64_t &ibVA, uint32_t &ibDw,
+                       std::string &error) {
+    using namespace gm::native;
+    ibVA = 0ull;
+    ibDw = 0u;
+    GarnetNativeIndirectCommandBuffer *icb = exec.icb;
+    std::vector<GarnetNativeRenderPipelineState *> pipelines;
+    {
+        std::lock_guard<std::mutex> lock(core->renderIcb.mutex);
+        for (GarnetNativeRenderPipelineState *pso : core->renderIcb.pipelines)
+            pipelines.push_back(pso);
+    }
+    if (pipelines.empty()) return true; /* no command can name a pipeline */
+
+    std::vector<PipelineBlock> blocks(pipelines.size());
+    uint32_t templateMax = 0u;
+    for (size_t i = 0; i < pipelines.size(); ++i) {
+        GarnetNativeRenderPipelineState *pso = pipelines[i];
+        if (!pso || is_tess_pipeline(pso)) continue;
+        if (!build_pipeline_block(enc, pso, draw, exec, colorMask, heapVA, zeroPageVA, blocks[i],
+                                  error))
+            return false;
+        templateMax = std::max({templateMax, static_cast<uint32_t>(blocks[i].vsTemplate.size()),
+                                static_cast<uint32_t>(blocks[i].psTemplate.size())});
+    }
+
+    const bool sparse = [icb gmIsSparse];
+    const bool indirect = exec.indirectRangeVA != 0ull;
+    const uint32_t maxCommands = sparse ? exec.length : [icb gmMaxCommandCount];
+    const uint32_t slotCount = indirect ? maxCommands : exec.length;
+    if (slotCount == 0u) return true;
+
+    /* One upload buffer: params, entry table, state blocks, templates, sparse commands. */
+    uint64_t at = align_bytes(sizeof(NativeIcbRangeParams), 256u);
+    const uint64_t tableAt = at;
+    at = align_bytes(at + blocks.size() * sizeof(NativeIcbRenderPsoMirror), 256u);
+    std::vector<uint64_t> stateAt(blocks.size()), vsAt(blocks.size()), psAt(blocks.size());
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        stateAt[i] = at;
+        at = align_bytes(at + blocks[i].state.size() * 4ull, 16u);
+        vsAt[i] = at;
+        at += blocks[i].vsTemplate.size();
+        psAt[i] = at;
+        at += blocks[i].psTemplate.size();
+    }
+    const uint64_t slotsAt = align_bytes(at, 256u);
+    const uint64_t uploadBytes = slotsAt + (sparse ? uint64_t(exec.length) * sizeof(NativeIcbDrawSlot)
+                                                   : 0ull);
+
+    const uint32_t perIb = std::max(kNativeIcbDefaultMaxCmdsPerIb,
+                                    (slotCount + kNativeIcbMaxIbChunks - 1u) / kNativeIcbMaxIbChunks);
+    const uint32_t chunks = (slotCount + perIb - 1u) / perIb;
+    const uint64_t ibBytes =
+        uint64_t(chunks) * align_bytes((uint64_t(std::min(perIb, slotCount)) *
+                                            kNativeIcbDrawSlotPm4Dwords +
+                                        kNativeIcbChainTailDwords) * 4ull,
+                                       kNativeIcbIbChunkAlignBytes);
+    const uint32_t stageStride =
+        static_cast<uint32_t>(align_bytes(std::max(templateMax, kTemplateMinBytes), 256u));
+    const uint64_t stageBytes = uint64_t(slotCount) * 2ull * stageStride;
+    if (ibBytes > kNativeIcbMaxTotalIbBytes || stageBytes > kMaxStageTableBytes) {
+        error = "indirect command buffer range exceeds the expansion memory budget";
+        return false;
+    }
+
+    GarnetNativeIcbExecBuffers *buffers = [[GarnetNativeIcbExecBuffers alloc] init];
+    buffers->core = core;
+    NativeBuffer upload{};
+    std::unique_lock<std::mutex> runLock(core->runnerMutex);
+    if (!core->runner || !core->runner->is_initialized()) {
+        error = "compute runner not initialized";
+        return false;
+    }
+    NativeComputeRunner &runner = *core->runner;
+    if (!core->renderIcb.expanderReady) {
+        if (!runner.compile_meta_icb_expand(true, core->renderIcb.expander, error)) return false;
+        core->renderIcb.expanderReady = true;
+    }
+    std::string err;
+    if (!runner.alloc_exec_buffer(ibBytes, false, buffers->ib, err) ||
+        !runner.alloc_buffer(stageBytes, false, buffers->stages, err) ||
+        !runner.alloc_buffer(uploadBytes, false, upload, err) || !upload.cpu) {
+        if (upload.gpu_va != 0ull) runner.free_buffer(upload);
+        error = "indirect command buffer allocation failed: " + err;
+        runLock.unlock(); /* buffers frees under runnerMutex */
+        return false;
+    }
+
+    auto *bytes = static_cast<uint8_t *>(upload.cpu);
+    std::memset(bytes, 0, static_cast<size_t>(uploadBytes));
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        PipelineBlock &b = blocks[i];
+        if ((b.entry.flags & NATIVE_ICB_RPSO_VALID) == 0u) continue;
+        b.entry.state_va = upload.gpu_va + stateAt[i];
+        std::memcpy(bytes + stateAt[i], b.state.data(), b.state.size() * 4u);
+        if (!b.vsTemplate.empty()) {
+            b.entry.vs_template_va = upload.gpu_va + vsAt[i];
+            b.entry.vs_template_bytes = static_cast<uint32_t>(b.vsTemplate.size());
+            std::memcpy(bytes + vsAt[i], b.vsTemplate.data(), b.vsTemplate.size());
+        }
+        if (!b.psTemplate.empty()) {
+            b.entry.ps_template_va = upload.gpu_va + psAt[i];
+            b.entry.ps_template_bytes = static_cast<uint32_t>(b.psTemplate.size());
+            std::memcpy(bytes + psAt[i], b.psTemplate.data(), b.psTemplate.size());
+        }
+        std::memcpy(bytes + tableAt + i * sizeof(NativeIcbRenderPsoMirror), &b.entry,
+                    sizeof(b.entry));
+    }
+    if (sparse) [icb gmCopySparseSlots:NSMakeRange(exec.location, exec.length) to:bytes + slotsAt];
+
+    NativeIcbExpandPlanRequest req{};
+    req.flags = ([icb gmInheritPipelineState] ? NATIVE_ICB_FLAG_INHERIT_PIPELINE : 0u) |
+                ([icb gmInheritBuffers] ? NATIVE_ICB_FLAG_INHERIT_BUFFERS : 0u) |
+                (indirect ? NATIVE_ICB_FLAG_USE_INDIRECT_RANGE : 0u);
+    req.direct_location = sparse ? 0u : exec.location;
+    req.direct_length = indirect ? 0u : exec.length;
+    req.max_commands = maxCommands;
+    req.max_commands_per_ib = perIb;
+    req.pso_table_count = static_cast<uint32_t>(blocks.size());
+    req.parent_pso_id = exec.parentId;
+    req.allowed_cmd_mask = [icb gmCommandTypes] & NATIVE_ICB_CMD_MASK_RENDER;
+    req.icb_slots_va = sparse ? upload.gpu_va + slotsAt : [icb gmGpuAddress];
+    req.icb_slots_bytes = uint64_t(maxCommands) * sizeof(NativeIcbDrawSlot);
+    req.pso_table_va = upload.gpu_va + tableAt;
+    req.pso_table_bytes = blocks.size() * sizeof(NativeIcbRenderPsoMirror);
+    req.indirect_range_va = exec.indirectRangeVA;
+    req.indirect_range_bytes = indirect ? sizeof(NativeIcbIndirectRange) : 0ull;
+    req.out_ib_base_va = buffers->ib.gpu_va;
+    req.out_ib_budget_bytes = ibBytes;
+    req.out_stage_table_base_va = buffers->stages.gpu_va;
+    req.out_stage_table_bytes = stageBytes;
+    req.draw_stage_stride_bytes = stageStride;
+    req.zero_page_va = zeroPageVA;
+    req.zero_page_bytes = 4096ull;
+    NativeIcbExpandDispatchPlan plan{};
+    const auto status = native_icb_plan_draw_expand(runner.gpu_profile(), req, plan);
+    if (status != NativeIcbStatus::Ok) {
+        runner.free_buffer(upload);
+        error = std::string("indirect command buffer expansion plan failed: ") +
+                native_icb_status_name(status);
+        runLock.unlock();
+        return false;
+    }
+    std::memcpy(bytes, &plan.params, sizeof(plan.params));
+    std::atomic_thread_fence(std::memory_order_release);
+
+    NativeDispatchSpec dispatch{};
+    dispatch.kernel = &core->renderIcb.expander;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        dispatch.threads[i] = plan.threads[i];
+        dispatch.groups[i] = plan.groups[i];
+    }
+    dispatch.buffer_vas = {upload.gpu_va};
+    NativeSubmitOptions options;
+    options.force_async_submit = true;
+    uint64_t seq = 0ull;
+    const NativeSubmitResult submitted = runner.run_dispatches_async({dispatch}, options, seq);
+    if (!submitted.ok || seq == 0ull) {
+        runner.free_buffer(upload);
+        error = "indirect command buffer expander dispatch failed: " + submitted.error;
+        runLock.unlock();
+        return false;
+    }
+    runLock.unlock();
+    std::string waitError;
+    const bool done = runner.wait_seqno(seq, options.timeout_ns, waitError);
+    runLock.lock();
+    if (!done) {
+        /* The GPU may still write these; hand them to the runner instead of freeing. */
+        runner.defer_free_buffer(upload, seq);
+        runner.defer_free_buffer(buffers->ib, seq);
+        runner.defer_free_buffer(buffers->stages, seq);
+        buffers->core.reset();
+        error = "indirect command buffer expander timed out: " + waitError;
+        return false;
+    }
+    runner.free_buffer(upload);
+    [keep addObject:buffers];
+    ibVA = buffers->ib.gpu_va;
+    ibDw = std::min(plan.commands_per_ib, plan.output_slot_count) * kNativeIcbDrawSlotPm4Dwords +
+           (plan.ib_chunk_count > 1u ? kNativeIcbChainTailDwords : 0u);
+    return true;
+}
+
+} // namespace
+
+namespace gm::native::mtl {
+
+void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const RecordedDraw &draw,
+                             uint32_t colorEnableMask, uint64_t heapVA, uint64_t zeroPageVA,
+                             NSMutableArray *keep, gm::native::NativeGfxDrawCall &call) {
+    /* draw outlives the pass encode that calls this. */
+    const RecordedDraw *recorded = &draw;
+    call.icb_prepare = [core, recorded, colorEnableMask, heapVA, zeroPageVA, keep](
+                           const gm_native_gfx_encoder_t &enc, uint64_t &ibVA, uint32_t &ibDw,
+                           std::string &error) {
+        return expand_render_icb(core, enc, *recorded, *recorded->icb, colorEnableMask, heapVA,
+                                 zeroPageVA, keep, ibVA, ibDw, error);
+    };
+}
+
+} // namespace gm::native::mtl
+
+/* -------------------------------------------------------------------------
+ * Encoder: executeCommandsInBuffer
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeRenderCommandEncoder (IndirectCommands)
+
+- (void)gmExecuteRenderIcb:(id)object
+                  location:(NSUInteger)location
+                    length:(NSUInteger)length
+                   rangeVA:(uint64_t)rangeVA
+               rangeBuffer:(nullable GarnetNativeBuffer *)rangeBuffer {
+    if (_ended) return;
+    auto reject = [&](NSString *why) { [_cmdBuf gmRecordEncodeError:icb_error(5, why)]; };
+    if (![object isKindOfClass:[GarnetNativeIndirectCommandBuffer class]])
+        return reject(@"executeCommandsInBuffer: not an indirect command buffer");
+    GarnetNativeIndirectCommandBuffer *icb = object;
+    if (icb.device != self.device || ([icb gmCommandTypes] & gm::native::NATIVE_ICB_CMD_MASK_RENDER) == 0u)
+        return reject(@"executeCommandsInBuffer: not a render indirect command buffer of this device");
+    if (!rangeVA) {
+        if (location > [icb gmMaxCommandCount] || length > [icb gmMaxCommandCount] - location)
+            return reject(@"executeCommandsInBuffer: range exceeds maxCommandCount");
+        if (length > gm::native::kNativeIcbMaxExecuteRange)
+            return reject(@"executeCommandsInBuffer: range-mac2-limit (at most 16384 commands)");
+        if (length == 0u) return;
+    } else if ([icb gmIsSparse]) {
+        return reject(@"executeCommandsInBuffer: indirect ranges are unsupported above 65536 commands");
+    }
+    if (NSError *deferred = [icb gmDeferredError]) {
+        [_cmdBuf gmRecordEncodeError:deferred];
+        return;
+    }
+    if (_ampCount > 1u)
+        return reject(@"executeCommandsInBuffer: vertex amplification is unsupported");
+
+    auto exec = std::make_shared<gm::native::mtl::RenderIcbExec>();
+    exec->icb = icb;
+    exec->location = static_cast<uint32_t>(location);
+    exec->length = static_cast<uint32_t>(length);
+    exec->indirectRangeVA = rangeVA;
+    exec->restartOverride = _restartOverride;
+    exec->restartEnabled = _restartEnabled;
+    exec->restartIndex = _restartIndex;
+    if ([icb gmInheritPipelineState]) {
+        if (!_pipeline || is_tess_pipeline(_pipeline))
+            return reject(@"executeCommandsInBuffer: inherited pipeline must be a vertex render pipeline");
+        exec->parentId =
+            gm::native::mtl::register_render_icb_pipeline(*_core, _pipeline, nullptr);
+        if (exec->parentId == UINT32_MAX)
+            return reject(@"executeCommandsInBuffer: pipeline registration failed");
+    }
+
+    [self gmEnsureOcclusionBeginEmitted];
+    _pools->draws.emplace_back();
+    gm::native::render_detail::RecordedDraw &d = _pools->draws.back();
+    d.retainedBuffers = _pools->bufPool.begin_slice();
+    d.call.kind = gm::native::NativeGfxDrawKind::ExecuteIcb;
+    [self gmSnapshotDraw:d extraRetain:rangeBuffer];
+    d.meshPipeline = nil;
+    d.icb = exec;
+    [_cmdBuf gmRetainInFlight:icb];
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeIndirectRenderCommand (CPU recording)
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeIndirectRenderCommand {
+    GarnetNativeIndirectCommandBuffer *_icb;
+    NSUInteger _index;
+}
+
+- (instancetype)initWithCommandBuffer:(GarnetNativeIndirectCommandBuffer *)icb
+                                index:(NSUInteger)index {
+    self = [super init];
+    if (!self) return nil;
+    _icb = icb;
+    _index = index;
+    return self;
+}
+
+- (void)gmReject:(NSString *)why {
+    [_icb gmRecordDeferredError:icb_error(5, why)];
+}
+
+- (nullable NativeIcbDrawSlot *)gmSlot {
+    if (_index >= [_icb gmMaxCommandCount]) {
+        [self gmReject:@"indirect render command index out of bounds"];
+        return nullptr;
+    }
+    return static_cast<NativeIcbDrawSlot *>([_icb gmCpuSlotAtIndex:_index]);
+}
+
+- (void)reset {
+    if (NativeIcbDrawSlot *slot = [self gmSlot]) std::memset(slot, 0, sizeof(*slot));
+}
+
+- (void)setRenderPipelineState:(nullable id)pipelineState {
+    NativeIcbDrawSlot *slot = [self gmSlot];
+    if (!slot) return;
+    GarnetNativeRenderPipelineState *pso =
+        [pipelineState isKindOfClass:[GarnetNativeRenderPipelineState class]] ? pipelineState : nil;
+    uint32_t id = UINT32_MAX;
+    if (pso && pso.device == _icb.device && pso.supportIndirectCommandBuffers &&
+        ![_icb gmInheritPipelineState]) {
+        id = gm::native::mtl::register_render_icb_pipeline(*[_icb gmCore], pso, nullptr);
+    }
+    if (id == UINT32_MAX) {
+        slot->flags |= gm::native::NATIVE_ICB_SLOT_FLAG_INVALID;
+        [self gmReject:@"render pipeline does not support indirect command buffers, "
+                        "or the buffer inherits its pipeline"];
+        return;
+    }
+    slot->pso_id = id;
+    slot->flags |= gm::native::NATIVE_ICB_SLOT_FLAG_PIPELINE_SET;
+}
+
+- (void)gmSetBuffer:(nullable id)buffer
+             offset:(NSUInteger)offset
+            atIndex:(NSUInteger)index
+           fragment:(BOOL)fragment {
+    NativeIcbDrawSlot *slot = [self gmSlot];
+    if (!slot) return;
+    const uint32_t limit =
+        fragment ? [_icb gmMaxFragmentBufferBindCount] : [_icb gmMaxVertexBufferBindCount];
+    if (index >= limit || [_icb gmInheritBuffers])
+        return [self gmReject:@"ICB buffer index exceeds the descriptor limit, or buffers are inherited"];
+    uint64_t va = 0ull;
+    if (buffer) {
+        GarnetNativeBuffer *bound =
+            [buffer isKindOfClass:[GarnetNativeBuffer class]] ? buffer : nil;
+        if (!bound || bound.device != _icb.device || [bound isAliasable] || offset > bound.length)
+            return [self gmReject:@"invalid ICB buffer, device or offset"];
+        [bound gmPinManagedBda:gm::native::BdaPinSite::IndirectCommandBuffer];
+        va = [bound gmBaseGpuVA] + offset;
+    }
+    (fragment ? slot->fragment_buffer_vas : slot->vertex_buffer_vas)[index] = va;
+    (fragment ? slot->fragment_bind_mask : slot->vertex_bind_mask) |= 1u << index;
+}
+
+- (void)setVertexBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    [self gmSetBuffer:buffer offset:offset atIndex:index fragment:NO];
+}
+
+- (void)setFragmentBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    [self gmSetBuffer:buffer offset:offset atIndex:index fragment:YES];
+}
+
+- (void)setVertexBuffer:(nullable id)buffer
+                 offset:(NSUInteger)offset
+        attributeStride:(NSUInteger)stride
+                atIndex:(NSUInteger)index {
+    (void)stride;
+    [self gmReject:@"per-command attribute strides are unsupported"];
+    [self gmSetBuffer:buffer offset:offset atIndex:index fragment:NO];
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)type
+           vertexStart:(NSUInteger)start
+           vertexCount:(NSUInteger)count
+         instanceCount:(NSUInteger)instances
+          baseInstance:(NSUInteger)baseInstance {
+    NativeIcbDrawSlot *slot = [self gmSlot];
+    if (!slot) return;
+    if (type > MTLPrimitiveTypeTriangleStrip || start > UINT32_MAX || count > UINT32_MAX ||
+        instances > UINT32_MAX || baseInstance > UINT32_MAX)
+        return [self gmReject:@"invalid ICB draw arguments"];
+    slot->primitive_type = static_cast<uint32_t>(type);
+    slot->first_vertex_or_index = static_cast<uint32_t>(start);
+    slot->vertex_or_index_count = static_cast<uint32_t>(count);
+    slot->instance_count = static_cast<uint32_t>(instances);
+    slot->base_instance = static_cast<uint32_t>(baseInstance);
+    slot->base_vertex = 0;
+    slot->kind = static_cast<uint32_t>(NativeIcbDrawKind::Draw);
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type
+                   indexCount:(NSUInteger)count
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id)indexBuffer
+            indexBufferOffset:(NSUInteger)offset
+                instanceCount:(NSUInteger)instances
+                   baseVertex:(NSInteger)baseVertex
+                 baseInstance:(NSUInteger)baseInstance {
+    NativeIcbDrawSlot *slot = [self gmSlot];
+    if (!slot) return;
+    const NSUInteger elem = indexType == MTLIndexTypeUInt32 ? 4u : 2u;
+    GarnetNativeBuffer *indices =
+        [indexBuffer isKindOfClass:[GarnetNativeBuffer class]] ? indexBuffer : nil;
+    if (type > MTLPrimitiveTypeTriangleStrip || indexType > MTLIndexTypeUInt32 || !indices ||
+        indices.device != _icb.device || (offset % elem) != 0u || offset > indices.length ||
+        count > (indices.length - offset) / elem || count > UINT32_MAX || instances > UINT32_MAX ||
+        baseInstance > UINT32_MAX || baseVertex < INT32_MIN || baseVertex > INT32_MAX) {
+        slot->flags |= gm::native::NATIVE_ICB_SLOT_FLAG_INVALID;
+        return [self gmReject:@"invalid ICB indexed draw arguments"];
+    }
+    [indices gmPinManagedBda:gm::native::BdaPinSite::IndirectCommandBuffer];
+    slot->primitive_type = static_cast<uint32_t>(type);
+    slot->index_type = static_cast<uint32_t>(indexType);
+    slot->index_buffer_va = [indices gmBaseGpuVA] + offset;
+    slot->max_index_count =
+        static_cast<uint32_t>(std::min<NSUInteger>((indices.length - offset) / elem, UINT32_MAX));
+    slot->first_vertex_or_index = 0u;
+    slot->vertex_or_index_count = static_cast<uint32_t>(count);
+    slot->instance_count = static_cast<uint32_t>(instances);
+    slot->base_vertex = static_cast<int32_t>(baseVertex);
+    slot->base_instance = static_cast<uint32_t>(baseInstance);
+    slot->kind = static_cast<uint32_t>(NativeIcbDrawKind::DrawIndexed);
+}
+
+- (void)setBarrier {
+    if (NativeIcbDrawSlot *slot = [self gmSlot])
+        slot->flags |= gm::native::NATIVE_ICB_SLOT_FLAG_BARRIER;
+}
+
+- (void)clearBarrier {
+    if (NativeIcbDrawSlot *slot = [self gmSlot])
+        slot->flags &= ~gm::native::NATIVE_ICB_SLOT_FLAG_BARRIER;
+}
+
+/* Command kinds and per-command state the expander does not produce. */
+#define GM_UNSUPPORTED(what) \
+    { [self gmReject:@"unsupported in native indirect render commands: " what]; }
+
+- (void)drawPatches:(NSUInteger)points patchStart:(NSUInteger)start patchCount:(NSUInteger)count
+    patchIndexBuffer:(nullable id)indices patchIndexBufferOffset:(NSUInteger)offset
+       instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
+    tessellationFactorBuffer:(id)factors tessellationFactorBufferOffset:(NSUInteger)factorOffset
+    tessellationFactorBufferInstanceStride:(NSUInteger)stride
+    GM_UNSUPPORTED("patch draws")
+- (void)drawIndexedPatches:(NSUInteger)points patchStart:(NSUInteger)start
+                patchCount:(NSUInteger)count patchIndexBuffer:(nullable id)indices
+    patchIndexBufferOffset:(NSUInteger)offset controlPointIndexBuffer:(id)controlPoints
+    controlPointIndexBufferOffset:(NSUInteger)controlOffset instanceCount:(NSUInteger)instances
+              baseInstance:(NSUInteger)baseInstance tessellationFactorBuffer:(id)factors
+    tessellationFactorBufferOffset:(NSUInteger)factorOffset
+    tessellationFactorBufferInstanceStride:(NSUInteger)stride
+    GM_UNSUPPORTED("patch draws")
+- (void)drawMeshThreadgroups:(MTLSize)grid
+    threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh
+    GM_UNSUPPORTED("mesh draws")
+- (void)drawMeshThreads:(MTLSize)grid
+    threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh
+    GM_UNSUPPORTED("mesh draws")
+- (void)setObjectBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+    GM_UNSUPPORTED("object buffers")
+- (void)setMeshBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+    GM_UNSUPPORTED("mesh buffers")
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
+    GM_UNSUPPORTED("object threadgroup memory")
+- (void)setCullMode:(MTLCullMode)mode GM_UNSUPPORTED("per-command cull mode")
+- (void)setFrontFacingWinding:(MTLWinding)winding GM_UNSUPPORTED("per-command winding")
+- (void)setTriangleFillMode:(MTLTriangleFillMode)mode GM_UNSUPPORTED("per-command fill mode")
+- (void)setDepthClipMode:(MTLDepthClipMode)mode GM_UNSUPPORTED("per-command depth clip mode")
+- (void)setDepthStencilState:(nullable id)state GM_UNSUPPORTED("per-command depth stencil state")
+- (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp
+    GM_UNSUPPORTED("per-command depth bias")
+#undef GM_UNSUPPORTED
+
+@end

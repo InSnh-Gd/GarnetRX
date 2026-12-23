@@ -80,36 +80,74 @@ gm::native::NativeIcbComputePsoMirror make_valid_compute_pso(uint64_t code_va,
     return p;
 }
 
-gm::native::NativeIcbRenderPsoMirror make_valid_render_pso(uint64_t gs_va,
-                                                           uint64_t ps_va,
-                                                           bool vrs_export = false,
-                                                           uint32_t gs_inline = 0u,
+/* Host memory behind the VAs a render execution entry points at. */
+constexpr uint64_t kStateVA = 0x0000000280000000ull;
+constexpr uint64_t kVsTemplateVA = 0x0000000281000000ull;
+constexpr uint64_t kPsTemplateVA = 0x0000000282000000ull;
+constexpr uint32_t kTemplateBytes = 640u;
+
+const uint32_t *read_test_memory(uint64_t va, uint32_t dwords) {
+    static std::vector<uint32_t> state, vs_tmpl, ps_tmpl;
+    if (state.empty()) {
+        /* 2-dword barrier prefix, then one context register write. */
+        state = {gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_EVENT_WRITE, 0u),
+                 GM_NATIVE_EVENT_PS_PARTIAL_FLUSH | (4u << 8u),
+                 gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_SET_CONTEXT_REG, 1u), 0u, 0u};
+        for (uint32_t i = 0u; i < kTemplateBytes / 4u; ++i) {
+            vs_tmpl.push_back(0x11000000u + i);
+            ps_tmpl.push_back(0x22000000u + i);
+        }
+    }
+    const struct { uint64_t base; const std::vector<uint32_t> *mem; } blocks[] = {
+        {kStateVA, &state}, {kVsTemplateVA, &vs_tmpl}, {kPsTemplateVA, &ps_tmpl}};
+    for (const auto &b : blocks) {
+        if (va >= b.base && va + dwords * 4ull <= b.base + b.mem->size() * 4ull)
+            return b.mem->data() + (va - b.base) / 4ull;
+    }
+    return nullptr;
+}
+
+gm::native::NativeIcbRenderPsoMirror make_valid_render_pso(bool post_draw_bop = false,
+                                                           uint32_t vs_inline = 0u,
                                                            uint32_t ps_inline = 0u,
-                                                           uint32_t gs_sgprs = 4u,
-                                                           uint32_t ps_sgprs = 4u) {
-    gm::native::NativeIcbRenderPsoMirror p{};
-    p.gs_code_va = gs_va;
-    p.ps_code_va = ps_va;
-    p.gs_rsrc1 = 0x002C0041u;
-    p.gs_rsrc2 = 0x0000008Cu;
-    p.gs_rsrc3 = 0xFFFFFDFDu;
-    p.gs_rsrc4 = (127u << 16u) | (1u << 11u) | 0x3FFu;
-    p.ps_rsrc1 = 0x002C0040u;
-    p.ps_rsrc2 = 0x00000084u;
-    p.ps_rsrc3 = 0x0000FFFFu;
-    p.ps_rsrc4 = (1u << 10u) | 0x3FFu;
-    p.spi_gs_out_config_ps = 0x00000002u;
-    p.gs_num_user_sgprs = gs_sgprs;
-    p.ps_num_user_sgprs = ps_sgprs;
-    p.gs_inline_buffer_mask = gs_inline;
-    p.ps_inline_buffer_mask = ps_inline;
-    p.flags = gm::native::NATIVE_ICB_PSO_FLAG_VALID |
-              gm::native::NATIVE_ICB_PSO_FLAG_GS_WAVE32 |
-              gm::native::NATIVE_ICB_PSO_FLAG_PS_WAVE32 |
-              (vrs_export ? gm::native::NATIVE_ICB_PSO_FLAG_HAS_VRS_EXPORT : 0u);
-    p.elf_e_flags = GM_NATIVE_EF_AMDGPU_MACH_GFX1201;
-    p.address32_hi = static_cast<uint32_t>(gs_va >> 32u);
+                                                           bool has_ps = true) {
+    using namespace gm::native;
+    NativeIcbRenderPsoMirror p{};
+    p.state_va = kStateVA;
+    p.barrier_dw = 2u;
+    p.state_dw = 3u;
+    p.flags = NATIVE_ICB_RPSO_VALID | NATIVE_ICB_RPSO_VS_STAGE_TABLE |
+              (has_ps ? (NATIVE_ICB_RPSO_HAS_PS | NATIVE_ICB_RPSO_PS_STAGE_TABLE) : 0u) |
+              (post_draw_bop ? NATIVE_ICB_RPSO_POST_DRAW_BOP : 0u);
+    p.vs_template_va = kVsTemplateVA;
+    p.ps_template_va = has_ps ? kPsTemplateVA : 0ull;
+    p.vs_template_bytes = kTemplateBytes;
+    p.ps_template_bytes = has_ps ? kTemplateBytes : 0u;
+    p.vs_ud_count = 8u + 2u * vs_inline;
+    p.ps_ud_count = has_ps ? 4u + 2u * ps_inline : 0u;
+    for (uint32_t i = 0u; i < vs_inline; ++i)
+        p.vs_inline_slot[i] = static_cast<uint8_t>(i * 2u);
+    for (uint32_t i = 0u; i < ps_inline; ++i)
+        p.ps_inline_slot[i] = static_cast<uint8_t>(i + 1u);
+    for (uint32_t i = 0u; i < 16u; ++i)
+        p.vs_ud[i] = 0xA0000000u + i;
+    for (uint32_t i = 0u; i < 14u; ++i)
+        p.ps_ud[i] = 0xB0000000u + i;
     return p;
+}
+
+gm::native::NativeIcbExpandResult expand_draws(const gm_native_gpu_profile_t &prof,
+                                               const gm::native::NativeIcbRangeParams &params,
+                                               const std::vector<gm::native::NativeIcbDrawSlot> &slots,
+                                               const std::vector<gm::native::NativeIcbRenderPsoMirror> &psos,
+                                               const gm::native::NativeIcbIndirectRange *range = nullptr,
+                                               std::vector<uint32_t> *stage_out = nullptr) {
+    std::vector<uint32_t> stages;
+    gm::native::NativeIcbExpandResult res{};
+    (void)gm::native::native_icb_expand_draw_ref(prof, params, slots.data(), slots.size(),
+                                                 psos.data(), psos.size(), range, read_test_memory,
+                                                 stage_out ? *stage_out : stages, res);
+    return res;
 }
 
 gm::native::NativeIcbExpandPlanRequest make_base_compute_req(uint32_t max_cmds,
@@ -152,10 +190,11 @@ gm::native::NativeIcbExpandPlanRequest make_base_draw_req(uint32_t max_cmds,
     r.pso_table_va = 0x0000000210000000ull;
     r.pso_table_bytes = static_cast<uint64_t>(pso_cnt) * sizeof(gm::native::NativeIcbRenderPsoMirror);
     r.out_ib_base_va = 0x0000000220000000ull;
-    r.out_ib_budget_bytes = 16ull * 1024ull * 1024ull;
+    r.out_ib_budget_bytes = 128ull * 1024ull * 1024ull;
     r.out_stage_table_base_va = 0x0000000230000000ull;
     r.out_stage_table_bytes =
-        static_cast<uint64_t>(max_cmds) * 2ull * gm::native::kNativeIcbStageTableStrideBytes;
+        static_cast<uint64_t>(max_cmds) * 2ull * 768u;
+    r.draw_stage_stride_bytes = 768u;
     r.zero_page_va = 0x0000000240000000ull;
     r.zero_page_bytes = 4096ull;
     return r;
@@ -248,8 +287,8 @@ void test_valid_compute_icb_slots() {
     EXPECT(res.barriers_emitted == 1u && res.chunks.size() == 1u, "barrier + single chunk");
 
     NativeIcbPm4ValidationStats vstats{};
-    EXPECT(native_icb_validate_pm4_chain(res.chunks, false, plan.params.out_ib_budget_bytes,
-                                         psos.data(), psos.size(), nullptr, 0u, &vstats) ==
+    EXPECT(native_icb_validate_pm4_chain(res.chunks, plan.params.out_ib_budget_bytes,
+                                         psos.data(), psos.size(), &vstats) ==
                NativeIcbStatus::Ok,
            "validate compute PM4");
     EXPECT(vstats.dispatch_pkts == 2u && vstats.barrier_pkts == 2u, "dispatch + barrier packets");
@@ -289,8 +328,8 @@ void test_valid_compute_icb_slots() {
                NativeIcbStatus::Ok,
            "expand indirect inherit compute");
     EXPECT(ires.active_cmds == 2u && ires.nop_slots == 6u && ires.rejected_slots == 0u, "indirect range counts");
-    EXPECT(native_icb_validate_pm4_chain(ires.chunks, false, iplan.params.out_ib_budget_bytes,
-                                         psos.data(), psos.size(), nullptr, 0u, nullptr) ==
+    EXPECT(native_icb_validate_pm4_chain(ires.chunks, iplan.params.out_ib_budget_bytes,
+                                         psos.data(), psos.size(), nullptr) ==
                NativeIcbStatus::Ok,
            "validate indirect compute PM4");
 
@@ -304,8 +343,9 @@ void test_valid_render_icb_slots() {
 
     gm_native_gpu_profile_t prof = profile_from_emu_sku(RDNA4_SKU_NAVI48_16G_FULL_BAR);
     std::vector<NativeIcbRenderPsoMirror> psos = {
-        make_valid_render_pso(0x0000000280000000ull, 0x0000000280010000ull, false, (1u << 0u), (1u << 1u), 6u, 6u),
-        make_valid_render_pso(0x0000000280020000ull, 0x0000000280030000ull, true, 0u, 0u, 4u, 4u),
+        make_valid_render_pso(false, 1u, 1u),
+        make_valid_render_pso(true),
+        make_valid_render_pso(false, 1u, 0u, false), /* no fragment function */
     };
 
     auto req = make_base_draw_req(6u, 6u, static_cast<uint32_t>(psos.size()));
@@ -362,22 +402,60 @@ void test_valid_render_icb_slots() {
     slots[5].vertex_or_index_count = 3u;
     slots[5].instance_count = 0u;
 
-    NativeIcbExpandResult res{};
-    EXPECT(native_icb_expand_draw_ref(prof, plan.params, slots.data(), slots.size(),
-                                      psos.data(), psos.size(), nullptr,
-                                      nullptr, 0u, nullptr, 0u, res) == NativeIcbStatus::Ok,
-           "expand draw valid");
-    EXPECT(res.active_cmds == 3u && res.nop_slots == 3u && res.rejected_slots == 0u, "draw counts");
-
-    NativeIcbPm4ValidationStats vstats{};
-    EXPECT(native_icb_validate_pm4_chain(res.chunks, true, plan.params.out_ib_budget_bytes,
-                                         nullptr, 0u, psos.data(), psos.size(), &vstats) ==
-               NativeIcbStatus::Ok,
-           "validate draw PM4");
-    EXPECT(vstats.draw_auto_pkts == 1u && vstats.draw_indexed_pkts == 2u && vstats.barrier_pkts == 1u,
-           "draw packet telemetry + VRS BOP");
+    std::vector<uint32_t> stages;
+    NativeIcbExpandResult res = expand_draws(prof, plan.params, slots, psos, nullptr, &stages);
+    EXPECT(res.status == NativeIcbStatus::Ok, "expand draw valid");
+    EXPECT(res.active_cmds == 3u && res.nop_slots == 3u, "draw counts");
     EXPECT(cross_check_draw_chunks_with_gfx_oracle(res.chunks, 1u, 2u, 0u),
            "cross-check draw IB with gm_native_oracle_parse_chunk");
+
+    /* Slot 0: state block, then user data with stage table, bases and inline buffers. */
+    const uint32_t *d = res.chunks[0].dwords.data();
+    const uint64_t zero = plan.params.zero_page_va;
+    const uint64_t table = plan.params.out_stage_table_base_va;
+    EXPECT(d[0] == gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_SET_CONTEXT_REG, 1u),
+           "no barrier: the prefix is skipped");
+    EXPECT(d[3] == gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_SET_SH_REG, 10u), "10 GS user SGPRs");
+    const uint32_t *gs = d + 5;
+    EXPECT(gs[0] == static_cast<uint32_t>(table) && gs[1] == static_cast<uint32_t>(table >> 32u),
+           "VS stage table");
+    EXPECT(gs[2] == 0xA0000002u && gs[3] == 0xA0000003u && gs[6] == 0xA0000006u && gs[7] == 0xA0000007u,
+           "heap, draw id and ngg state come from the prototype");
+    EXPECT(gs[4] == 12u && gs[5] == 2u, "first vertex and base instance");
+    EXPECT(gs[8] == 0x90000000u && gs[9] == 0x2u, "inline vertex buffer 0");
+    const uint32_t *st = stages.data();
+    EXPECT(st[0] == 0x90000000u && st[2] == static_cast<uint32_t>(zero), "VA table");
+    EXPECT(st[128] == kNativeIcbBoundBufferLength && st[129] == 0u, "buffer lengths");
+    EXPECT(st[100] == 0x11000000u + 100u, "template outside the patched ranges is kept");
+    /* Slot 1: indexed, strip restart, base vertex from the command. */
+    const uint32_t *d1 = d + kNativeIcbDrawSlotPm4Dwords;
+    EXPECT(d1[5 + 4] == static_cast<uint32_t>(-3), "base vertex");
+
+    /* The barrier prefix is copied only for slots that ask for it. */
+    slots[0].flags |= NATIVE_ICB_SLOT_FLAG_BARRIER;
+    res = expand_draws(prof, plan.params, slots, psos);
+    EXPECT(res.barriers_emitted == 1u &&
+               res.chunks[0].dwords[0] == gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_EVENT_WRITE, 0u),
+           "barrier prefix");
+
+    /* A depth-only pipeline writes no PS user data; inherited buffers keep the prototype. */
+    slots[0].flags &= ~NATIVE_ICB_SLOT_FLAG_BARRIER;
+    slots[0].pso_id = 2u;
+    auto iparams = plan.params;
+    iparams.flags |= NATIVE_ICB_FLAG_INHERIT_BUFFERS;
+    res = expand_draws(prof, iparams, slots, psos, nullptr, &stages);
+    d = res.chunks[0].dwords.data();
+    EXPECT(d[5 + 8] == 0xA0000008u && d[5 + 9] == 0xA0000009u, "inherited inline VA");
+    EXPECT(d[15] == gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_SET_UCONFIG_REG_INDEX, 1u),
+           "primitive type follows GS user data when there is no PS");
+    EXPECT(stages[0] == 0x11000000u, "inherited stage table is the template");
+
+    /* Invalid entries, ids and states expand to NOPs. */
+    slots[0].pso_id = 3u;
+    EXPECT(expand_draws(prof, plan.params, slots, psos).active_cmds == 2u, "out-of-range id");
+    slots[0].pso_id = 0u;
+    psos[0].state_dw = kNativeIcbMaxStateDwords + 1u;
+    EXPECT(expand_draws(prof, plan.params, slots, psos).active_cmds == 1u, "oversized state block");
 
     ++g_pass;
     std::printf("[PASS] test_valid_render_icb_slots\n");
@@ -389,7 +467,7 @@ void test_empty_and_disabled_slots_clean_nops() {
 
     gm_native_gpu_profile_t prof = profile_from_emu_sku(RDNA4_SKU_NAVI44_SMALL_BAR);
     auto cpso = make_valid_compute_pso(0x0000000180000000ull);
-    auto rpso = make_valid_render_pso(0x0000000280000000ull, 0x0000000280010000ull);
+    const std::vector<NativeIcbRenderPsoMirror> rpsos = {make_valid_render_pso()};
 
     auto creq = make_base_compute_req(4u, 4u, 1u);
     NativeIcbExpandDispatchPlan cplan{};
@@ -406,8 +484,8 @@ void test_empty_and_disabled_slots_clean_nops() {
            "expand all-empty compute");
     EXPECT(cres.active_cmds == 0u && cres.nop_slots == 4u && cres.rejected_slots == 0u, "all compute NOPs");
     NativeIcbPm4ValidationStats cstats{};
-    EXPECT(native_icb_validate_pm4_chain(cres.chunks, false, cplan.params.out_ib_budget_bytes,
-                                         &cpso, 1u, nullptr, 0u, &cstats) == NativeIcbStatus::Ok,
+    EXPECT(native_icb_validate_pm4_chain(cres.chunks, cplan.params.out_ib_budget_bytes,
+                                         &cpso, 1u, &cstats) == NativeIcbStatus::Ok,
            "validate empty compute PM4");
     EXPECT(cstats.dispatch_pkts == 0u && cstats.set_sh_pkts == 0u && cstats.nop_pkts == 4u,
            "strictly 4 multi-dw compute NOPs");
@@ -421,18 +499,9 @@ void test_empty_and_disabled_slots_clean_nops() {
     dslots[2].vertex_or_index_count = 3u;
     dslots[2].instance_count = 1u;
 
-    NativeIcbExpandResult dres{};
-    EXPECT(native_icb_expand_draw_ref(prof, dplan.params, dslots.data(), dslots.size(),
-                                      &rpso, 1u, nullptr, nullptr, 0u, nullptr, 0u, dres) ==
-               NativeIcbStatus::Ok,
-           "expand all-empty draw");
-    EXPECT(dres.active_cmds == 0u && dres.nop_slots == 4u && dres.rejected_slots == 0u, "all draw NOPs");
-    NativeIcbPm4ValidationStats dstats{};
-    EXPECT(native_icb_validate_pm4_chain(dres.chunks, true, dplan.params.out_ib_budget_bytes,
-                                         nullptr, 0u, &rpso, 1u, &dstats) == NativeIcbStatus::Ok,
-           "validate empty draw PM4");
-    EXPECT(dstats.draw_auto_pkts == 0u && dstats.draw_indexed_pkts == 0u && dstats.nop_pkts == 4u,
-           "strictly 4 multi-dw draw NOPs");
+    const NativeIcbExpandResult dres = expand_draws(prof, dplan.params, dslots, rpsos);
+    EXPECT(dres.status == NativeIcbStatus::Ok, "expand all-empty draw");
+    EXPECT(dres.active_cmds == 0u && dres.nop_slots == 4u, "all draw NOPs");
     EXPECT(cross_check_draw_chunks_with_gfx_oracle(dres.chunks, 0u, 0u, 0u), "oracle empty draw");
 
     /* Direct length == 0 produces clean is_noop plan and 0-chunk ref output. */
@@ -456,7 +525,7 @@ void test_fail_closed_security_boundaries() {
 
     gm_native_gpu_profile_t prof = profile_from_emu_sku(RDNA4_SKU_NAVI44_FULL_BAR);
     auto cpso = make_valid_compute_pso(0x0000000180000000ull, 32u, (1u << 0u), 6u);
-    auto rpso = make_valid_render_pso(0x0000000280000000ull, 0x0000000280010000ull);
+    const std::vector<NativeIcbRenderPsoMirror> rpsos = {make_valid_render_pso()};
 
     /* A. Host PSO mirror validation failures */
     auto bad_cpso = cpso;
@@ -471,11 +540,6 @@ void test_fail_closed_security_boundaries() {
     bad_cpso.elf_e_flags = 0x3Fu; /* Non-GFX12 mach */
     EXPECT(native_icb_validate_compute_pso_mirror(prof, bad_cpso) == NativeIcbStatus::InvalidPsoMirror,
            "reject non-GFX12 elf mach");
-
-    auto bad_rpso = rpso;
-    bad_rpso.address32_hi = 0x00000003u; /* Mismatches gs/ps code_va >> 32 */
-    EXPECT(native_icb_validate_render_pso_mirror(prof, bad_rpso) == NativeIcbStatus::InvalidPsoMirror,
-           "reject address32_hi mismatch");
 
     /* B. Planner fail-closed checks */
     NativeIcbExpandDispatchPlan plan{};
@@ -556,8 +620,8 @@ void test_fail_closed_security_boundaries() {
                cres.oob_pso_slots == 1u && cres.invalid_va_slots == 1u &&
                cres.invalid_field_slots == 1u,
            "exact fail-closed rejection telemetry");
-    EXPECT(native_icb_validate_pm4_chain(cres.chunks, false, plan.params.out_ib_budget_bytes,
-                                         cpsos, 2u, nullptr, 0u, nullptr) == NativeIcbStatus::Ok,
+    EXPECT(native_icb_validate_pm4_chain(cres.chunks, plan.params.out_ib_budget_bytes,
+                                         cpsos, 2u, nullptr) == NativeIcbStatus::Ok,
            "PM4 remains 100% valid after NOP substitution");
 
     /* Strict mode returns PsoIdOutOfBounds while still producing a valid NOP-filled IB. */
@@ -568,15 +632,14 @@ void test_fail_closed_security_boundaries() {
                                          cpsos, 2u, nullptr, nullptr, 0u, strict_res) ==
                NativeIcbStatus::PsoIdOutOfBounds,
            "strict fail-closed returns PsoIdOutOfBounds");
-    EXPECT(native_icb_validate_pm4_chain(strict_res.chunks, false, strict_params.out_ib_budget_bytes,
-                                         cpsos, 2u, nullptr, 0u, nullptr) == NativeIcbStatus::Ok,
+    EXPECT(native_icb_validate_pm4_chain(strict_res.chunks, strict_params.out_ib_budget_bytes,
+                                         cpsos, 2u, nullptr) == NativeIcbStatus::Ok,
            "strict error IB still contains valid NOP PM4");
 
     /* Draw slot with misaligned U32 index buffer VA (2B aligned instead of 4B) fails closed. */
     auto dreq = make_base_draw_req(4u, 4u, 1u);
-    dreq.flags = NATIVE_ICB_FLAG_STRICT_FAIL_CLOSED;
     NativeIcbExpandDispatchPlan dplan{};
-    EXPECT(native_icb_plan_draw_expand(prof, dreq, dplan) == NativeIcbStatus::Ok, "plan strict draw");
+    EXPECT(native_icb_plan_draw_expand(prof, dreq, dplan) == NativeIcbStatus::Ok, "plan draw");
     std::vector<NativeIcbDrawSlot> dslots(4u);
     dslots[0].kind = static_cast<uint32_t>(NativeIcbDrawKind::DrawIndexed);
     dslots[0].primitive_type = static_cast<uint32_t>(NativeIcbPrimitiveType::Triangle);
@@ -587,13 +650,9 @@ void test_fail_closed_security_boundaries() {
     dslots[0].instance_count = 1u;
     dslots[0].index_buffer_va = 0x0000000290000002ull; /* Misaligned for U32! */
 
-    NativeIcbExpandResult dres{};
-    EXPECT(native_icb_expand_draw_ref(prof, dplan.params, dslots.data(), dslots.size(),
-                                      &rpso, 1u, nullptr, nullptr, 0u, nullptr, 0u, dres) ==
-               NativeIcbStatus::MisalignedAddress,
-           "strict draw rejects misaligned U32 index VA");
-    EXPECT(dres.active_cmds == 0u && dres.invalid_va_slots == 1u, "draw misaligned VA rejected");
-    EXPECT(cross_check_draw_chunks_with_gfx_oracle(dres.chunks, 0u, 0u, 0u), "oracle strict draw NOPs");
+    const NativeIcbExpandResult dres = expand_draws(prof, dplan.params, dslots, rpsos);
+    EXPECT(dres.status == NativeIcbStatus::Ok && dres.active_cmds == 0u, "misaligned index VA is a NOP");
+    EXPECT(cross_check_draw_chunks_with_gfx_oracle(dres.chunks, 0u, 0u, 0u), "oracle draw NOPs");
 
     ++g_pass;
     std::printf("[PASS] test_fail_closed_security_boundaries\n");
@@ -605,7 +664,7 @@ void test_ib_chain_splitting() {
 
     gm_native_gpu_profile_t prof = profile_from_emu_sku(RDNA4_SKU_NAVI48_32G_FULL_BAR);
     auto cpso = make_valid_compute_pso(0x0000000180000000ull);
-    auto rpso = make_valid_render_pso(0x0000000280000000ull, 0x0000000280010000ull);
+    const std::vector<NativeIcbRenderPsoMirror> rpsos = {make_valid_render_pso()};
 
     /* Compute: 700 commands / 128 per IB => 6 chunks, 5 INDIRECT_BUFFER chain hops */
     const uint32_t kCompCmds = 700u;
@@ -635,8 +694,8 @@ void test_ib_chain_splitting() {
     EXPECT(cres.chunks.size() == 6u && cres.chain_hops == 5u && cres.active_cmds == kCompCmds,
            "compute chain stats");
     NativeIcbPm4ValidationStats cstats{};
-    EXPECT(native_icb_validate_pm4_chain(cres.chunks, false, cplan.params.out_ib_budget_bytes,
-                                         &cpso, 1u, nullptr, 0u, &cstats) == NativeIcbStatus::Ok,
+    EXPECT(native_icb_validate_pm4_chain(cres.chunks, cplan.params.out_ib_budget_bytes,
+                                         &cpso, 1u, &cstats) == NativeIcbStatus::Ok,
            "validate compute chain PM4");
     EXPECT(cstats.chunks_validated == 6u && cstats.chain_pkts == 5u && cstats.dispatch_pkts == kCompCmds,
            "compute chain validator stats");
@@ -667,19 +726,10 @@ void test_ib_chain_splitting() {
         dslots[i].instance_count = 1u;
     }
 
-    NativeIcbExpandResult dres{};
-    EXPECT(native_icb_expand_draw_ref(prof, dplan.params, dslots.data(), dslots.size(),
-                                      &rpso, 1u, nullptr, nullptr, 0u, nullptr, 0u, dres) ==
-               NativeIcbStatus::Ok,
-           "expand draw chain");
+    const NativeIcbExpandResult dres = expand_draws(prof, dplan.params, dslots, rpsos);
+    EXPECT(dres.status == NativeIcbStatus::Ok, "expand draw chain");
     EXPECT(dres.chunks.size() == 6u && dres.chain_hops == 5u && dres.active_cmds == kDrawCmds,
            "draw chain stats");
-    NativeIcbPm4ValidationStats dstats{};
-    EXPECT(native_icb_validate_pm4_chain(dres.chunks, true, dplan.params.out_ib_budget_bytes,
-                                         nullptr, 0u, &rpso, 1u, &dstats) == NativeIcbStatus::Ok,
-           "validate draw chain PM4");
-    EXPECT(dstats.chunks_validated == 6u && dstats.chain_pkts == 5u && dstats.draw_auto_pkts == kDrawCmds,
-           "draw chain validator stats");
     EXPECT(cross_check_draw_chunks_with_gfx_oracle(dres.chunks, kDrawCmds, 0u, 5u),
            "cross-check 6-chunk draw IB chain with GFX oracle");
 
@@ -726,8 +776,8 @@ void test_compute_ref_expander_lds_size_parity() {
                                              psos.data(), psos.size(), nullptr, nullptr, 0u, res) ==
                    NativeIcbStatus::Ok,
                "expand LDS parity");
-        EXPECT(native_icb_validate_pm4_chain(res.chunks, false, plan.params.out_ib_budget_bytes,
-                                             psos.data(), psos.size(), nullptr, 0u, nullptr) ==
+        EXPECT(native_icb_validate_pm4_chain(res.chunks, plan.params.out_ib_budget_bytes,
+                                             psos.data(), psos.size(), nullptr) ==
                    NativeIcbStatus::Ok,
                "validate LDS parity PM4");
         const uint32_t rsrc1_hdr = gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_SET_SH_REG, 2u);
@@ -799,7 +849,7 @@ void test_all_six_rdna4_skus_and_gmnirb1_entries() {
     EXPECT(bundle.load_from_bytes(bundle_bytes, kAbi) == Gmnirb1Status::Ok, "load GMNIRB1");
 
     auto cpso = make_valid_compute_pso(0x0000000180000000ull, 32u, 0u, 4u);
-    auto rpso = make_valid_render_pso(0x0000000280000000ull, 0x0000000280010000ull);
+    const std::vector<NativeIcbRenderPsoMirror> rpsos = {make_valid_render_pso()};
 
     for (int i = 0; i < RDNA4_SKU_COUNT; ++i) {
         const auto sku_id = static_cast<rdna4_sku_id_t>(i);
@@ -811,7 +861,6 @@ void test_all_six_rdna4_skus_and_gmnirb1_entries() {
         /* Test ELF mach acceptance for both GFX1200 (Navi 44) and GFX1201 (Navi 48) */
         cpso.elf_e_flags = sku->is_navi48 ? GM_NATIVE_EF_AMDGPU_MACH_GFX1201
                                           : GM_NATIVE_EF_AMDGPU_MACH_GFX1200;
-        rpso.elf_e_flags = cpso.elf_e_flags;
 
         auto creq = make_base_compute_req(32u, 16u, 1u);
         creq.max_commands_per_ib = 8u;
@@ -836,8 +885,8 @@ void test_all_six_rdna4_skus_and_gmnirb1_entries() {
                                              &cpso, 1u, nullptr, nullptr, 0u, cres) == NativeIcbStatus::Ok,
                "expand compute across SKU");
         EXPECT(cres.chunks.size() == 2u && cres.active_cmds == 16u, "2 chunks on SKU");
-        EXPECT(native_icb_validate_pm4_chain(cres.chunks, false, cplan.params.out_ib_budget_bytes,
-                                             &cpso, 1u, nullptr, 0u, nullptr) == NativeIcbStatus::Ok,
+        EXPECT(native_icb_validate_pm4_chain(cres.chunks, cplan.params.out_ib_budget_bytes,
+                                             &cpso, 1u, nullptr) == NativeIcbStatus::Ok,
                "validate compute PM4 across SKU");
 
         auto dreq = make_base_draw_req(24u, 12u, 1u);
@@ -855,15 +904,9 @@ void test_all_six_rdna4_skus_and_gmnirb1_entries() {
             dslots[k].vertex_or_index_count = 3u;
             dslots[k].instance_count = 1u;
         }
-        NativeIcbExpandResult dres{};
-        EXPECT(native_icb_expand_draw_ref(prof, dplan.params, dslots.data(), dslots.size(),
-                                          &rpso, 1u, nullptr, nullptr, 0u, nullptr, 0u, dres) ==
-                   NativeIcbStatus::Ok,
-               "expand draw across SKU");
+        const NativeIcbExpandResult dres = expand_draws(prof, dplan.params, dslots, rpsos);
+        EXPECT(dres.status == NativeIcbStatus::Ok, "expand draw across SKU");
         EXPECT(dres.chunks.size() == 2u && dres.active_cmds == 12u, "2 draw chunks on SKU");
-        EXPECT(native_icb_validate_pm4_chain(dres.chunks, true, dplan.params.out_ib_budget_bytes,
-                                             nullptr, 0u, &rpso, 1u, nullptr) == NativeIcbStatus::Ok,
-               "validate draw PM4 across SKU");
         EXPECT(cross_check_draw_chunks_with_gfx_oracle(dres.chunks, 12u, 0u, 1u),
                "oracle check across SKU");
     }
@@ -1051,8 +1094,8 @@ void test_deterministic_10000_iteration_fuzz() {
             if (!res.chunks.empty()) {
                 NativeIcbPm4ValidationStats vstats{};
                 const NativeIcbStatus vst = native_icb_validate_pm4_chain(
-                    res.chunks, false, plan.params.out_ib_budget_bytes,
-                    psos.data(), psos.size(), nullptr, 0u, &vstats);
+                    res.chunks, plan.params.out_ib_budget_bytes,
+                    psos.data(), psos.size(), &vstats);
                 EXPECT(vst == NativeIcbStatus::Ok, "fuzz compute PM4 valid & zero SPIR-V");
                 EXPECT(vstats.dispatch_pkts == res.active_cmds, "fuzz compute dispatch parity");
                 EXPECT(vstats.chain_pkts == res.chain_hops, "fuzz compute chain parity");
@@ -1071,13 +1114,8 @@ void test_deterministic_10000_iteration_fuzz() {
         } else {
             std::vector<NativeIcbRenderPsoMirror> psos(pso_cnt);
             for (uint32_t p = 0u; p < pso_cnt; ++p) {
-                const bool vrs = (rng.next_u32() % 4u) == 0u;
-                const uint32_t gs_in = (rng.next_u32() % 3u == 0u) ? (1u << 0u) : 0u;
-                const uint32_t ps_in = (rng.next_u32() % 3u == 0u) ? (1u << 1u) : 0u;
-                const uint64_t gs_va = 0x0000000280000000ull + static_cast<uint64_t>(p) * 0x20000ull;
-                const uint64_t ps_va = gs_va + 0x10000ull;
-                psos[p] = make_valid_render_pso(gs_va, ps_va, vrs, gs_in, ps_in,
-                                                gs_in ? 6u : 4u, ps_in ? 6u : 4u);
+                psos[p] = make_valid_render_pso((rng.next_u32() % 4u) == 0u, rng.range(0u, 4u),
+                                                rng.range(0u, 5u), (rng.next_u32() % 5u) != 0u);
                 if (p > 0u && (rng.next_u32() % 8u) == 0u)
                     psos[p].flags = 0u;
             }
@@ -1123,28 +1161,22 @@ void test_deterministic_10000_iteration_fuzz() {
                 sl.fragment_buffer_vas[1] = make_fuzz_va(3ull);
             }
 
-            const uint64_t parent_vb[4] = {0x00000002A0000000ull, 0ull, 0ull, 0ull};
-            const uint64_t parent_fb[4] = {0ull, 0x00000002A0010000ull, 0ull, 0ull};
-            NativeIcbExpandResult res{};
-            const NativeIcbStatus est = native_icb_expand_draw_ref(
-                prof, plan.params, slots.data(), slots.size(),
-                psos.data(), psos.size(), use_indirect ? &ind_range : nullptr,
-                parent_vb, 4u, parent_fb, 4u, res);
-            EXPECT(est == NativeIcbStatus::Ok, "fuzz draw expand ok");
+            const NativeIcbExpandResult res = expand_draws(prof, plan.params, slots, psos,
+                                                           use_indirect ? &ind_range : nullptr);
+            EXPECT(res.status == NativeIcbStatus::Ok, "fuzz draw expand ok");
             EXPECT(res.total_ib_bytes <= plan.params.out_ib_budget_bytes, "fuzz draw within budget");
 
             if (!res.chunks.empty()) {
-                NativeIcbPm4ValidationStats vstats{};
-                const NativeIcbStatus vst = native_icb_validate_pm4_chain(
-                    res.chunks, true, plan.params.out_ib_budget_bytes,
-                    nullptr, 0u, psos.data(), psos.size(), &vstats);
-                EXPECT(vst == NativeIcbStatus::Ok, "fuzz draw PM4 valid & zero SPIR-V");
-                EXPECT(vstats.draw_auto_pkts + vstats.draw_indexed_pkts == res.active_cmds,
-                       "fuzz draw count parity");
-                EXPECT(vstats.chain_pkts == res.chain_hops, "fuzz draw chain parity");
+                uint32_t autos = 0u, indexed = 0u;
+                for (const auto &ch : res.chunks) {
+                    for (uint32_t w : ch.dwords) {
+                        autos += w == gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_DRAW_INDEX_AUTO, 1u);
+                        indexed += w == gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_DRAW_INDEX_2, 4u);
+                    }
+                }
+                EXPECT(autos + indexed == res.active_cmds, "fuzz draw count parity");
                 EXPECT(cross_check_draw_chunks_with_gfx_oracle(
-                           res.chunks, vstats.draw_auto_pkts, vstats.draw_indexed_pkts,
-                           vstats.chain_pkts),
+                           res.chunks, autos, indexed, res.chain_hops),
                        "fuzz draw GFX oracle parity");
             } else {
                 EXPECT(plan.is_noop && res.active_cmds == 0u, "fuzz draw empty only when noop");

@@ -737,6 +737,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     uint32_t _fsScratchBytesPerWave;
     uint32_t _sampleCount;
     uint32_t _maxVertexAmplificationCount;
+    BOOL _supportsIcb;
     BOOL _alphaToCoverage;
     BOOL _alphaToOne;
     BOOL _fsUsesDiscard;
@@ -775,6 +776,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     }
 
     MTLRenderPipelineDescriptor *rpd = static_cast<MTLRenderPipelineDescriptor *>(descriptor);
+    _supportsIcb = rpd.supportIndirectCommandBuffers;
     id vsObj = rpd.vertexFunction;
     id fsObj = rpd.fragmentFunction;
     if (vsObj && ![vsObj isKindOfClass:[GarnetNativeFunction class]]) {
@@ -1425,6 +1427,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     if (!self) {
         return nil;
     }
+    _supportsIcb = [descriptor respondsToSelector:@selector(supportIndirectCommandBuffers)] &&
+                   [(MTLRenderPipelineDescriptor *)descriptor supportIndirectCommandBuffers];
     if (![self gmApplyArchivePayload:payload
                                 core:std::move(core)
                               device:device
@@ -1596,7 +1600,12 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 128; }
 - (NSUInteger)threadExecutionWidth { return _gfxPso.ps_wave32 ? 32 : 64; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore { return _core; }
+- (BOOL)supportIndirectCommandBuffers {
+    /* Tessellation draws cannot be recorded into commands. */
+    gm::native::mtl::TessPipelineMeta tess;
+    return _supportsIcb && !gm::native::mtl::get_tess_pipeline_meta(self, tess);
+}
 - (const gm_native_gfx_pipeline_state_t &)gmGfxPipelineState { return _gfxPso; }
 - (const gm_native_gfx_pso_pm4_chunk_t &)gmBakedPipelinePm4 { return _bakedPsoPm4; }
 - (const gm_native_gfx_blend_state_t &)gmBlendForAttachment:(NSUInteger)index {

@@ -21,6 +21,10 @@
 #include <array>
 #include <vector>
 
+namespace gm::native::mtl {
+struct RenderIcbExec;
+}
+
 namespace gm::native::render_detail {
 
 struct StageBindSlot {
@@ -66,6 +70,7 @@ struct PatchPrepass {
 };
 
 struct RecordedDraw {
+    std::shared_ptr<gm::native::mtl::RenderIcbExec> icb; /* ExecuteIcb draws */
     GarnetNativeRenderPipelineState *pipeline = nil;
     GarnetNativeMeshRenderPipelineState *meshPipeline = nil;
     GarnetNativeTileRenderPipelineState *tilePipeline = nil;
@@ -244,6 +249,15 @@ using gm::native::render_detail::StageBindSlot;
                        slice:(NSUInteger)slice source:(GarnetNativeTexture *)source;
 /* Encodes the depth, stencil and y-inverted colour resolves once the main pass is recorded. */
 - (void)gmEncodeSeparateResolves:(uint32_t)layers;
+@end
+
+@interface GarnetNativeRenderCommandEncoder (IndirectCommands)
+/* rangeVA non-zero takes the execution range from GPU memory. */
+- (void)gmExecuteRenderIcb:(nullable id)icb
+                  location:(NSUInteger)location
+                    length:(NSUInteger)length
+                   rangeVA:(uint64_t)rangeVA
+               rangeBuffer:(nullable GarnetNativeBuffer *)rangeBuffer;
 @end
 
 @interface GarnetNativeRenderCommandEncoder (PatchPrepass)
