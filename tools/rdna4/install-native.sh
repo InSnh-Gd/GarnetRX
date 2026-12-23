@@ -672,6 +672,7 @@ verify_bundle_identity "$extracted/$METAL_BUNDLE" "$METAL_BUNDLE_ID" GarnetMetal
     "payload $METAL_BUNDLE"
 codesign --verify --deep --strict "$extracted/$METAL_BUNDLE" \
     || fail "$METAL_BUNDLE signature failed"
+require_release_metal_bundle "$extracted/$METAL_BUNDLE"
 "$work/native-bundle-check" "$extracted/$METAL_BUNDLE" >/dev/null \
     || fail "$METAL_BUNDLE load-only check failed"
 

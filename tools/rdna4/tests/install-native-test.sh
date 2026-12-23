@@ -642,6 +642,13 @@ elif mode == "omit-manifest-checksum":
              if not line.endswith("  ./MANIFEST.txt\n")]
     assert len(lines) == len(sums.read_text().splitlines()) - 1
     sums.write_text("".join(lines))
+elif mode == "dev-metal-payload":
+    bundle = base_arg / metal
+    with (bundle / "Contents/MacOS/GarnetMetal").open("ab") as binary:
+        binary.write(b"\0GARNET LOCK ORDER VIOLATION: fixture\0")
+    with tarfile.open(payload / (metal + ".tar"), "w") as archive:
+        archive.add(bundle, arcname=bundle.name)
+    write_checksums(payload)
 elif mode == "manifest-not-standalone":
     write_manifest(payload, garnet_standalone="false")
     write_checksums(payload)
@@ -1253,6 +1260,18 @@ case_tampered_payload() {
     expect_failure 'Payload checksum verification failed' deploy install
     check snapshot > "$base/after"
     cmp "$base/before" "$base/after"
+}
+case_dev_metal_bundle_refused() {
+    fresh dev-metal-bundle
+    check dev-metal-payload
+    before
+    expect_failure 'development build' deploy install
+    check snapshot > "$base/after"
+    cmp "$base/before" "$base/after"
+    expect_failure 'development build' deploy install --check
+    GARNET_ALLOW_DEV_BUNDLE=1 deploy install
+    grep -Fq 'WARNING: installing a development build' "$base/output"
+    [ -f "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal" ]
 }
 case_install_rollback() {
     fresh install-rollback
@@ -2760,5 +2779,6 @@ run_case z15-hdau-smc-auxkc-install-and-uninstall case_hdau_smc_auxkc_install_an
 run_case z16-hdau-smc-bootkc-install-and-uninstall case_hdau_smc_bootkc_install_and_uninstall
 run_case z17-hdau-smc-security-and-version-gates case_hdau_smc_security_and_version_gates
 run_case z18-esp-free-space-preflight case_esp_free_space_preflight
-printf 'DEPLOY_SUITE cases=53 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z19-dev-metal-bundle-refused case_dev_metal_bundle_refused
+printf 'DEPLOY_SUITE cases=54 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

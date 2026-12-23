@@ -120,10 +120,16 @@ jobs:
           cp -R "$RUNNER_TEMP/accel-lb/GarnetAccel.kext" "$STAGE/components/"
 
           # Build x86_64 GarnetMetal.bundle, GarnetDisplayAudio.driver, and libgarnetopencl.dylib.
+          RDNA4_RELEASE=1 \
           RDNA4_VK_INC="$RUNNER_TEMP/Vulkan-Headers/include" \
           GARNET_METAL_OUT="$RUNNER_TEMP/garnet-metal" \
           SIGN=1 \
             bash src/garnet-metal/build.sh
+          # Never publish a development build (its lock-order checks abort() the host process).
+          if grep -q -F 'GARNET LOCK ORDER VIOLATION' "$RUNNER_TEMP/garnet-metal/GarnetMetal.bundle/Contents/MacOS/GarnetMetal"; then
+            echo "FAIL: GarnetMetal.bundle is a development build" >&2
+            exit 1
+          fi
           cp -R "$RUNNER_TEMP/garnet-metal/GarnetMetal.bundle" "$STAGE/components/"
 
           make -C src/garnet-display-audio BUILD="$RUNNER_TEMP/audio" bundle

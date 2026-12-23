@@ -1131,6 +1131,20 @@ class BuildIdentityTests(unittest.TestCase):
         (payload / "optional" / "GarnetRecover.efi").write_bytes(orig_efi)
         self._write_sha256sums(payload)
 
+    def test_verify_release_payload_refuses_development_metal_bundle(self):
+        payload = self._make_release_payload(self.root)
+        (payload / "GarnetMetal.bundle.tar").write_bytes(b"tar\0GARNET LOCK ORDER VIOLATION: fixture\0")
+        self._write_sha256sums(payload)
+        clean_env = {k: v for k, v in os.environ.items() if k != "GARNET_ALLOW_DEV_BUNDLE"}
+        refused = self.run_cli("verify-release-payload", str(payload), env=clean_env)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("development build", refused.stderr)
+        allowed = self.run_cli(
+            "verify-release-payload", str(payload), env=dict(clean_env, GARNET_ALLOW_DEV_BUNDLE="1")
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertIn("development build", allowed.stderr)
+
     def test_release_payload_trust_anchor_dual_track(self):
         payload = self._make_release_payload(self.root / "anchor-case")
         # Build a codeless GarnetAnchorInjector.kext fixture
