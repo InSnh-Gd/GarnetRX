@@ -348,8 +348,8 @@ static int cmd_dispatch(id<MTLDevice> dev, id<MTLCommandQueue> q) {
         { "icb_range_y_70000", kRouteICBRange, MTLSizeMake(3, 70000, 1), MTLSizeMake(4, 2, 1) },
         { "icb_range_z_70000", kRouteICBRange, MTLSizeMake(2, 1, 70000), one },
         { "icb_threads_ragged", kRouteICBThreads, MTLSizeMake(3, 140001, 1), MTLSizeMake(2, 2, 1) },
-        { "icb_gpu_xyz", kRouteICBGPU, MTLSizeMake(7, 11, 13), MTLSizeMake(4, 2, 1) },
-        { "icb_gpu_y_70000", kRouteICBGPU, MTLSizeMake(3, 70000, 1), MTLSizeMake(4, 2, 1) },
+        { "icb_gpu_xyz", kRouteICBGPU, MTLSizeMake(7, 11, 13), MTLSizeMake(8, 8, 1) },
+        { "icb_gpu_y_70000", kRouteICBGPU, MTLSizeMake(3, 70000, 1), MTLSizeMake(8, 8, 1) },
         { "icb_gpu_z_70000", kRouteICBGPU, MTLSizeMake(2, 1, 70000), one },
     };
     MTLComputePipelineDescriptor *icbDesc = [MTLComputePipelineDescriptor new];
