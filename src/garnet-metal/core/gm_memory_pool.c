@@ -996,8 +996,9 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     const uint64_t ready_limit = gm_memory_pool_idle_reap_limit(p, completed);
     gm_pool_reap_locked(p, completed, now_ns, &dlist, can_run_cbs ? &cbs : NULL);
 
-    /* 1. Try slab sub-allocation for small allocations (<= 256 KiB). */
-    if (allow_suballoc && size <= GM_POOL_SUBALLOC_MAX_BYTES) {
+    /* 1. Try slab sub-allocation for small allocations. */
+    if (allow_suballoc && size <= (is_dev_local && !map_host ? GM_POOL_PRIVATE_SUBALLOC_MAX_BYTES
+                                                             : GM_POOL_SUBALLOC_MAX_BYTES)) {
         for (size_t i = 0u; i < p->nslabs; ++i) {
             gm_slab_t *s = &p->slabs[i];
             if (!s->active || s->mem_type != mem_type) continue;
