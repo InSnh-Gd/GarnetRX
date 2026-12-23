@@ -27,6 +27,7 @@ namespace gm::native::mtl {
 /* ---- Hardware-derived GFX12 graphics/texture bounds (no arbitrary caps) ---- */
 inline constexpr uint32_t kGfx12MaxTexDim1D2D      = 16384u;
 inline constexpr uint32_t kGfx12MaxTexDim3D        = 2048u;
+inline constexpr uint64_t kMaxTextureBufferTexels = 1ull << 28; /* Metal feature set table */
 inline constexpr uint32_t kGfx12MaxTexArrayLayers  = 2048u;
 inline constexpr uint32_t kGfx12MaxColorTargets    = 8u;
 inline constexpr uint32_t kGfx12MaxTexBindings     = 128u;

@@ -560,6 +560,7 @@ static inline uint64_t gm_native_occlusion_query_bytes(uint32_t rb_count) {
 #define GM_NATIVE_CB_FMT_32_32                         11u
 #define GM_NATIVE_CB_FMT_16_16_16_16                   12u
 #define GM_NATIVE_CB_FMT_32_32_32_32                   14u
+#define GM_NATIVE_CB_FMT_5_9_9_9                       24u
 
 #define GM_NATIVE_CB_NUM_UNORM                         0u
 #define GM_NATIVE_CB_NUM_SNORM                         1u

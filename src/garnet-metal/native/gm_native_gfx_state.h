@@ -883,8 +883,59 @@ static inline bool gm_native_gfx_encode_cb_color_info(gm_native_gfx_format_t fmt
         blend_clamp = false;
         simple_float = true;
         break;
-    default:
-        return false;
+    default: {
+        /* Remaining colour-renderable formats in component order (enum value = MTLPixelFormat). */
+        static const struct { uint16_t mtl; uint8_t hw, num; } kPlain[] = {
+            {10u, GM_NATIVE_CB_FMT_8, GM_NATIVE_CB_NUM_UNORM},
+            {11u, GM_NATIVE_CB_FMT_8, GM_NATIVE_CB_NUM_SRGB},
+            {12u, GM_NATIVE_CB_FMT_8, GM_NATIVE_CB_NUM_SNORM},
+            {13u, GM_NATIVE_CB_FMT_8, GM_NATIVE_CB_NUM_UINT},
+            {14u, GM_NATIVE_CB_FMT_8, GM_NATIVE_CB_NUM_SINT},
+            {20u, GM_NATIVE_CB_FMT_16, GM_NATIVE_CB_NUM_UNORM},
+            {22u, GM_NATIVE_CB_FMT_16, GM_NATIVE_CB_NUM_SNORM},
+            {23u, GM_NATIVE_CB_FMT_16, GM_NATIVE_CB_NUM_UINT},
+            {24u, GM_NATIVE_CB_FMT_16, GM_NATIVE_CB_NUM_SINT},
+            {25u, GM_NATIVE_CB_FMT_16, GM_NATIVE_CB_NUM_FLOAT},
+            {30u, GM_NATIVE_CB_FMT_8_8, GM_NATIVE_CB_NUM_UNORM},
+            {31u, GM_NATIVE_CB_FMT_8_8, GM_NATIVE_CB_NUM_SRGB},
+            {32u, GM_NATIVE_CB_FMT_8_8, GM_NATIVE_CB_NUM_SNORM},
+            {33u, GM_NATIVE_CB_FMT_8_8, GM_NATIVE_CB_NUM_UINT},
+            {34u, GM_NATIVE_CB_FMT_8_8, GM_NATIVE_CB_NUM_SINT},
+            {53u, GM_NATIVE_CB_FMT_32, GM_NATIVE_CB_NUM_UINT},
+            {54u, GM_NATIVE_CB_FMT_32, GM_NATIVE_CB_NUM_SINT},
+            {60u, GM_NATIVE_CB_FMT_16_16, GM_NATIVE_CB_NUM_UNORM},
+            {62u, GM_NATIVE_CB_FMT_16_16, GM_NATIVE_CB_NUM_SNORM},
+            {63u, GM_NATIVE_CB_FMT_16_16, GM_NATIVE_CB_NUM_UINT},
+            {64u, GM_NATIVE_CB_FMT_16_16, GM_NATIVE_CB_NUM_SINT},
+            {65u, GM_NATIVE_CB_FMT_16_16, GM_NATIVE_CB_NUM_FLOAT},
+            {72u, GM_NATIVE_CB_FMT_8_8_8_8, GM_NATIVE_CB_NUM_SNORM},
+            {73u, GM_NATIVE_CB_FMT_8_8_8_8, GM_NATIVE_CB_NUM_UINT},
+            {74u, GM_NATIVE_CB_FMT_8_8_8_8, GM_NATIVE_CB_NUM_SINT},
+            {91u, GM_NATIVE_CB_FMT_2_10_10_10, GM_NATIVE_CB_NUM_UINT},
+            {92u, GM_NATIVE_CB_FMT_10_11_11, GM_NATIVE_CB_NUM_FLOAT},
+            {93u, GM_NATIVE_CB_FMT_5_9_9_9, GM_NATIVE_CB_NUM_FLOAT},
+            {103u, GM_NATIVE_CB_FMT_32_32, GM_NATIVE_CB_NUM_UINT},
+            {104u, GM_NATIVE_CB_FMT_32_32, GM_NATIVE_CB_NUM_SINT},
+            {105u, GM_NATIVE_CB_FMT_32_32, GM_NATIVE_CB_NUM_FLOAT},
+            {110u, GM_NATIVE_CB_FMT_16_16_16_16, GM_NATIVE_CB_NUM_UNORM},
+            {112u, GM_NATIVE_CB_FMT_16_16_16_16, GM_NATIVE_CB_NUM_SNORM},
+            {113u, GM_NATIVE_CB_FMT_16_16_16_16, GM_NATIVE_CB_NUM_UINT},
+            {114u, GM_NATIVE_CB_FMT_16_16_16_16, GM_NATIVE_CB_NUM_SINT},
+            {123u, GM_NATIVE_CB_FMT_32_32_32_32, GM_NATIVE_CB_NUM_UINT},
+            {124u, GM_NATIVE_CB_FMT_32_32_32_32, GM_NATIVE_CB_NUM_SINT},
+        };
+        for (uint32_t i = 0u; i < sizeof(kPlain) / sizeof(kPlain[0]); ++i) {
+            if (kPlain[i].mtl == (uint32_t)fmt) {
+                hw_fmt = kPlain[i].hw;
+                num_type = kPlain[i].num;
+            }
+        }
+        if (hw_fmt == GM_NATIVE_CB_FMT_INVALID)
+            return false;
+        blend_clamp = num_type == GM_NATIVE_CB_NUM_UNORM || num_type == GM_NATIVE_CB_NUM_SNORM ||
+                      num_type == GM_NATIVE_CB_NUM_SRGB;
+        break;
+    }
     }
 
     /* On GFX12, linear vs swizzled CB layout is selected via CB_COLOR0_ATTRIB3.COLOR_SW_MODE;
@@ -897,6 +948,8 @@ static inline bool gm_native_gfx_encode_cb_color_info(gm_native_gfx_format_t fmt
                     GM_NATIVE_CB_INFO_SIMPLE_FLOAT;
     if (blend_clamp)
         info |= GM_NATIVE_CB_INFO_BLEND_CLAMP;
+    if (num_type == GM_NATIVE_CB_NUM_UINT || num_type == GM_NATIVE_CB_NUM_SINT)
+        info |= GM_NATIVE_CB_INFO_BLEND_BYPASS;
     *out_info = info;
     return true;
 }
@@ -2574,9 +2627,12 @@ static inline bool gm_native_gfx_encoder_draw_auto(gm_native_gfx_encoder_t *enc,
     if (!gm_native_gfx_encoder_set_num_instances(enc, instance_count))
         return false;
     gm_native_gfx_encoder_begin_batch(enc);
+    /* The vertex shader adds both bases from its user data; the hardware must not add them again. */
+    (void)base_vertex;
+    (void)base_instance;
     const bool ok_u =
-        gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030928_GE_INDX_OFFSET, base_vertex) &&
-        gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030968_VGT_INSTANCE_BASE_ID, base_instance);
+        gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030928_GE_INDX_OFFSET, 0u) &&
+        gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030968_VGT_INSTANCE_BASE_ID, 0u);
     if (!gm_native_gfx_encoder_end_batch(enc) || !ok_u)
         return false;
 
@@ -2616,9 +2672,12 @@ static inline bool gm_native_gfx_encoder_draw_indexed(gm_native_gfx_encoder_t *e
     if (!gm_native_gfx_encoder_set_num_instances(enc, instance_count))
         return false;
     gm_native_gfx_encoder_begin_batch(enc);
+    /* The vertex shader adds both bases from its user data; the hardware must not add them again. */
+    (void)vertex_offset;
+    (void)base_instance;
     const bool ok_u =
-        gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030928_GE_INDX_OFFSET, (uint32_t)vertex_offset) &&
-        gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030968_VGT_INSTANCE_BASE_ID, base_instance);
+        gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030928_GE_INDX_OFFSET, 0u) &&
+        gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030968_VGT_INSTANCE_BASE_ID, 0u);
     if (!gm_native_gfx_encoder_end_batch(enc) || !ok_u)
         return false;
 

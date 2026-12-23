@@ -444,6 +444,44 @@ gm_native_gfx_format_t mtl_format_to_gfx_format(uint32_t mtl_pixel_format) {
     case 253u: return GM_NATIVE_FMT_STENCIL8;
     case 255u: return GM_NATIVE_FMT_DEPTH32F_S8; /* D24S8 backed by native GFX12 D32F_S8 */
     case 260u: return GM_NATIVE_FMT_DEPTH32F_S8;
+    case 10u:
+    case 11u:
+    case 12u:
+    case 13u:
+    case 14u:
+    case 20u:
+    case 22u:
+    case 23u:
+    case 24u:
+    case 25u:
+    case 30u:
+    case 31u:
+    case 32u:
+    case 33u:
+    case 34u:
+    case 53u:
+    case 54u:
+    case 60u:
+    case 62u:
+    case 63u:
+    case 64u:
+    case 65u:
+    case 72u:
+    case 73u:
+    case 74u:
+    case 91u:
+    case 92u:
+    case 93u:
+    case 103u:
+    case 104u:
+    case 105u:
+    case 110u:
+    case 112u:
+    case 113u:
+    case 114u:
+    case 123u:
+    case 124u:
+        return static_cast<gm_native_gfx_format_t>(mtl_pixel_format);
     default:   return GM_NATIVE_FMT_INVALID;
     }
 }
@@ -468,6 +506,25 @@ uint8_t mtl_format_to_color_attachment_fmt(uint32_t mtl_pixel_format) {
     case 123u: return 12u; /* GM_COLOR_FMT_RGBA32_UINT */
     case 124u: return 13u; /* GM_COLOR_FMT_RGBA32_SINT */
     case 1u:   return 14u; /* GM_COLOR_FMT_A8_UNORM */
+    /* Other formats share the export layout of the class that carries their range. */
+    case 10u: case 11u: case 12u: case 30u: case 31u: case 32u: case 72u:
+        return 2u; /* 8-bit normalized */
+    case 25u: case 65u: case 92u: case 93u:
+        return 4u; /* half / packed float */
+    case 20u: case 22u: case 60u: case 62u: case 110u: case 112u:
+        return 5u; /* 16-bit normalized needs the 32-bit export for full precision */
+    case 13u: case 33u:
+        return 8u;
+    case 14u: case 34u:
+        return 9u;
+    case 23u: case 63u:
+        return 10u;
+    case 24u: case 64u:
+        return 11u;
+    case 53u: case 91u: case 103u:
+        return 12u;
+    case 54u: case 104u:
+        return 13u;
     default:   return 0u;  /* GM_COLOR_FMT_NONE */
     }
 }
@@ -501,7 +558,7 @@ MtlStatus validate_texture_desc(const TexDescInput &in,
         out_error = "unsupported MTLPixelFormat";
         return MtlStatus::Unsupported;
     }
-    if (in.texture_type > static_cast<uint64_t>(MtlTextureType::Tex2DMultisampleArray)) {
+    if (in.texture_type > static_cast<uint64_t>(MtlTextureType::TexBuffer)) {
         out_error = "unsupported MTLTextureType";
         return MtlStatus::Unsupported;
     }
@@ -610,6 +667,15 @@ MtlStatus validate_texture_desc(const TexDescInput &in,
         max_h = kGfx12MaxTexDim3D;
         max_d = kGfx12MaxTexDim3D;
         break;
+    case MtlTextureType::TexBuffer:
+        if (in.height != 1ull || in.depth != 1ull || in.array_length != 1ull || in.mipmap_levels != 1ull ||
+            ft->is_compressed || ft->is_depth || ft->is_stencil) {
+            out_error = "texture buffer requires one row, one mip level and a plain color format";
+            return MtlStatus::InvalidArgument;
+        }
+        max_w = kMaxTextureBufferTexels;
+        max_h = 1ull;
+        break;
     default:
         out_error = "unsupported MTLTextureType";
         return MtlStatus::Unsupported;
@@ -658,6 +724,7 @@ MtlStatus validate_texture_desc(const TexDescInput &in,
     out.is_stencil = ft->is_stencil;
     out.is_compressed = ft->is_compressed;
     out.prefer_linear = in.iosurface_backed ||
+                        ttype == MtlTextureType::TexBuffer ||
                         storage == MtlStorageMode::Shared ||
                         storage == MtlStorageMode::Managed;
 

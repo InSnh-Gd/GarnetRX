@@ -22,6 +22,7 @@ struct VIn { float2 p [[attribute(0)]]; };
 struct V { float4 p [[position]]; };
 vertex V vs(VIn in [[stage_in]], constant float &z [[buffer(1)]]) { return { float4(in.p, z, 1) }; }
 fragment float4 fs(constant float4 &c [[buffer(0)]]) { return c; }
+fragment uint4 fs_uint() { return uint4(7, 9, 11, 13); }
 fragment float4 fs_tex(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
     return t.sample(s, float2(0.5));
 }
@@ -262,6 +263,53 @@ int main(void) {
         finish(cb);
         CHECK(pixel(out, 1, 8) == RED && pixel(out, 14, 8) == GREEN, "lod clamp %08x %08x",
               pixel(out, 1, 8), pixel(out, 14, 8));
+
+        /* Narrow, packed, integer and 16-bit normalized colour attachments. */
+        const float value[4] = {0.5f, 0.25f, 0.75f, 1.0f};
+        const struct {
+            MTLPixelFormat format;
+            NSUInteger bytes;
+            uint8_t expect[8];
+        } formats[] = {
+            {MTLPixelFormatR8Unorm, 1, {128}},
+            {MTLPixelFormatRG8Unorm, 2, {128, 64}},
+            {MTLPixelFormatRG16Float, 4, {0x00, 0x38, 0x00, 0x34}},
+            {MTLPixelFormatRGBA16Unorm, 8, {0x00, 0x80, 0x00, 0x40, 0xFF, 0xBF, 0xFF, 0xFF}},
+            {MTLPixelFormatR32Uint, 4, {7, 0, 0, 0}},
+            {MTLPixelFormatRG16Uint, 4, {7, 0, 9, 0}},
+            {MTLPixelFormatR8Uint, 1, {7}},
+        };
+        for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i) {
+            const BOOL integer = formats[i].format == MTLPixelFormatR32Uint ||
+                                 formats[i].format == MTLPixelFormatRG16Uint ||
+                                 formats[i].format == MTLPixelFormatR8Uint;
+            pd.fragmentFunction = [lib newFunctionWithName:integer ? @"fs_uint" : @"fs"];
+            pd.colorAttachments[0].pixelFormat = formats[i].format;
+            id<MTLRenderPipelineState> p = [d newRenderPipelineStateWithDescriptor:pd error:&error];
+            CHECK(p, "format %lu: %s", (unsigned long)formats[i].format, error.description.UTF8String);
+            if (!p) continue;
+            id<MTLTexture> t = texture(d, formats[i].format, 1);
+            id<MTLBuffer> b = [d newBufferWithLength:W * W * 8 options:MTLResourceStorageModeShared];
+            cb = [queue commandBuffer];
+            e = [cb renderCommandEncoderWithDescriptor:colorPass(t)];
+            [e setRenderPipelineState:p];
+            [e setVertexBytes:quad length:sizeof(quad) atIndex:0];
+            [e setVertexBytes:&z length:sizeof(z) atIndex:1];
+            [e setFragmentBytes:value length:sizeof(value) atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            [e endEncoding];
+            id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
+            [copy copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(W, W, 1) toBuffer:b destinationOffset:0
+           destinationBytesPerRow:W * formats[i].bytes
+         destinationBytesPerImage:W * W * formats[i].bytes];
+            [copy endEncoding];
+            finish(cb);
+            const uint8_t *got = (const uint8_t *)b.contents + (8 * W + 8) * formats[i].bytes;
+            for (NSUInteger c = 0; c < formats[i].bytes; ++c)
+                CHECK(abs((int)got[c] - (int)formats[i].expect[c]) <= 1, "format %lu byte %lu: %u",
+                      (unsigned long)formats[i].format, (unsigned long)c, got[c]);
+        }
     }
     if (failures) return 1;
     printf("ENCODER_STATE_OK\n");
