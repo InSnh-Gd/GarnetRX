@@ -113,6 +113,8 @@ struct FakeHdmiHw {
 	bool sawUnderflowClear { false };
 	bool failMasterLock { false };
 	bool strictColdStartHw { false };
+	bool strictCrbHw { false };
+	bool failNextDetGrowOnce { false };
 	bool phyPllRunning { false };
 	uint32_t faultAt { UINT32_MAX };
 	bool failRaiseClocks { false };
@@ -410,13 +412,16 @@ struct FakeHdmiHw {
 		const uint32_t odmB = s->otgIdx * rdna4modeset::kSeg2OdmStride;
 		const uint32_t db = s->digIdx * rdna4modeset::kSeg2DigStride;
 
-		// Emulate DOMAIN<otg>_PG ungate + concurrent bit on DC_IP_REQUEST_CNTL.
-		if (absDw == seg2 + rdna4hdmiauto::kSeg2Domain0PgConfig + s->otgIdx * 2u) {
-			if ((val & 1u) != 0u && (val & (1u << 8)) == 0u) {
-				s->regs[seg2 + rdna4hdmiauto::kSeg2Domain0PgStatus + s->otgIdx * 2u] = 0u;
-				if (s->injectConcurrentIpReqBit) {
-					s->regs[seg2 + rdna4modeset::kSeg2DcIpReqCntl] |= (1u << 4);
+		// Emulate DOMAIN<0..3>_PG ungate + concurrent bit on DC_IP_REQUEST_CNTL.
+		for (uint32_t pipe = 0u; pipe < rdna4det::kNumPipes; ++pipe) {
+			if (absDw == seg2 + rdna4hdmiauto::kSeg2Domain0PgConfig + pipe * 2u) {
+				if ((val & 1u) != 0u && (val & (1u << 8)) == 0u) {
+					s->regs[seg2 + rdna4hdmiauto::kSeg2Domain0PgStatus + pipe * 2u] = 0u;
+					if (pipe == s->otgIdx && s->injectConcurrentIpReqBit) {
+						s->regs[seg2 + rdna4modeset::kSeg2DcIpReqCntl] |= (1u << 4);
+					}
 				}
+				break;
 			}
 		}
 		const uint32_t seg1 = segBase(1u);
@@ -485,11 +490,49 @@ struct FakeHdmiHw {
 			      (locked ? rdna4modeset::kOtgLockStatusMask : 0u);
 		}
 		// Emulate COMPBUF_CTRL / DET0..3_CTRL *_SIZE_CURRENT [12:8] latching *_SIZE [4:0] on write.
-		if (absDw == seg2 + rdna4det::kSeg2CompbufCtrl ||
-		    (absDw >= seg2 + rdna4det::kSeg2Det0Ctrl &&
-		     absDw < seg2 + rdna4det::kSeg2Det0Ctrl + rdna4det::kNumPipes)) {
+		if (absDw == seg2 + rdna4det::kSeg2CompbufCtrl) {
 			const uint32_t sz = val & rdna4det::kDetSizeMask;
 			val = (val & ~rdna4det::kDetCurMask) | (sz << rdna4det::kDetCurShift);
+		} else if (absDw >= seg2 + rdna4det::kSeg2Det0Ctrl &&
+		           absDw < seg2 + rdna4det::kSeg2Det0Ctrl + rdna4det::kNumPipes) {
+			const uint32_t pipe = absDw - (seg2 + rdna4det::kSeg2Det0Ctrl);
+			const uint32_t prevRaw = s->regs[absDw];
+			const uint32_t prevCur = (prevRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+			const uint32_t sz = val & rdna4det::kDetSizeMask;
+			bool canLatch = true;
+			if (s->failNextDetGrowOnce && sz > prevCur) {
+				s->failNextDetGrowOnce = false;
+				canLatch = false;
+			} else if (s->strictCrbHw) {
+				if (sz > 0u) {
+					const uint32_t otgCtrl = s->regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob];
+					const uint32_t vtgCtrl = s->regs[seg2 + rdna4modeset::kSeg2Vtg0Control + s->otgIdx];
+					const uint32_t srcSel  = s->regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB];
+					const uint32_t pgStat  = s->regs[seg2 + rdna4hdmiauto::kSeg2Domain0PgStatus + pipe * 2u];
+					const uint32_t hb      = pipe * rdna4modeset::kSeg2HubpStride;
+					const uint32_t hubpClk = s->regs[seg2 + rdna4modeset::kSeg2Hubp0ClkCntl + hb];
+					const uint32_t hubpCtl = s->regs[seg2 + 0x05f4u + hb];
+					bool mapped = false;
+					if (srcSel != 0u && srcSel != 0xFFFFFFFFu) {
+						const uint32_t nSeg = (srcSel & 3u) + 1u;
+						for (uint32_t seg = 0u; seg < nSeg && seg < 4u; ++seg) {
+							if (((srcSel >> (16u + seg * 4u)) & 0xFu) == pipe) mapped = true;
+						}
+					}
+					canLatch = mapped &&
+					           (otgCtrl & (1u << 16)) != 0u &&
+					           (vtgCtrl & (1u << 31)) != 0u &&
+					           (pgStat & rdna4det::kDomainPgPwrStatusMask) == 0u &&
+					           (hubpClk & rdna4modeset::kHubpClkEnableBit) != 0u &&
+					           (hubpCtl & rdna4modeset::kHubpBlankEnBit) == 0u;
+				} else if (prevCur > 0u) {
+					const uint32_t hb = pipe * rdna4modeset::kSeg2HubpStride;
+					const uint32_t hubpClk = s->regs[seg2 + rdna4modeset::kSeg2Hubp0ClkCntl + hb];
+					canLatch = (hubpClk & rdna4modeset::kHubpClkEnableBit) != 0u;
+				}
+			}
+			const uint32_t nextCur = canLatch ? sz : prevCur;
+			val = (val & ~rdna4det::kDetCurMask) | (nextCur << rdna4det::kDetCurShift);
 		}
 		// Capture VPG SRAM writes (DIO VPG0..3 and HPO HDMI VPG4)
 		const uint32_t seg3 = segBase(3u);
@@ -4265,6 +4308,199 @@ void test_secondary_tmds_and_dp_teardown_unchanged() {
 	       "DisplayPort secondary teardown sequence is unchanged");
 }
 
+void test_hdmi_frl_odm_crb_commit_and_rollback_recovery() {
+	using namespace rdna4hdmi;
+
+	const uint32_t seg2 = FakeHdmiHw::segBase(2u);
+	const uint32_t seg3 = FakeHdmiHw::segBase(3u);
+	const HdmiRoute route { 0u, 2u, 2u, 2u, 2u, 2u };
+	const auto t4k60  = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+	const auto t4k120 = make_timing(3840u, 2160u, 560u, 90u, 1188000000ULL);
+	const auto t4k160 = make_timing(3840u, 2160u, 80u, 172u, 1462630000ULL);
+
+	rdna4hdmiauto::HdmiSinkCaps sink = make_hdmi21_caps(5u, 600000u); // up to 4x10G
+	sink.dsc12Supported = true;
+	sink.dsc10bpc = true;
+	sink.dscMaxFrlRateCode = 5u;
+	sink.dscMaxSlicesCode = 4u; // 8 slices @ 340 MHz/slice -> 4K160 requires Dual-DSC 2:1 ODM
+	sink.dscTotalChunkKBytesValid = true;
+	sink.dscTotalChunkKBytes = 30u;
+	const auto scdc = make_scdc_ok();
+
+	auto planOdm = plan_hdmi_mode(t4k160, sink, scdc, 10u, false, true, 0u, /*allowDualDsc=*/true, 1200000u);
+	expect(planOdm.status == HdmiPlanStatus::Ok && planOdm.transport == HdmiTransport::HdmiFrl &&
+	       planOdm.useDsc && planOdm.dscDualEngine && planOdm.dscSlicesH == 8u,
+	       "4K160 10bpc plans HDMI 2.1 FRL 2:1 ODM Dual-DSC");
+
+	auto planSingle120 = plan_hdmi_mode(t4k120, sink, scdc, 8u, false, true, 0u, /*allowDualDsc=*/true, 1200000u);
+	expect(planSingle120.status == HdmiPlanStatus::Ok && planSingle120.transport == HdmiTransport::HdmiFrl &&
+	       !planSingle120.useDsc && !planSingle120.dscDualEngine,
+	       "4K120 8bpc plans single-pipe uncompressed HDMI 2.1 FRL");
+
+	auto seedActiveFrl60 = [&](FakeHdmiHw &hw, uint32_t det0Segs) {
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.seed_resize_pipe(0u, 3840u, 2160u, 3840u, det0Segs, 1u, route.otg);
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control] = 0x00010001u |
+		                                                (DCN41_OTG_OUT_MUX_HPO << DCN41_OTG_OUT_MUX_SHIFT);
+		hw.regs[seg2 + rdna4modeset::kSeg2Vtg0Control + route.otg] = (1u << 31);
+		hw.regs[seg2 + rdna4modeset::kSeg2Hubp0ClkCntl] = rdna4modeset::kHubpClkEnableBit;
+		hw.regs[seg2 + 0x05f4u] = 0u; // HUBP0 unblanked
+		hw.regs[seg2 + rdna4modeset::kSeg2Dpg0Control] = 0u;
+		hw.regs[seg2 + rdna4modeset::kSeg2OptcMemCfg] = 0u;
+		// Seed active Seg3 HPO HDMI 2.1 FRL stream (4K60 10bpc uncompressed).
+		hw.regs[seg3 + DCN41_SEG3_HDMI_STREAM_ENC_CLOCK_CONTROL] =
+		    DCN41_HDMI_SE_CLK_EN_MASK | DCN41_HDMI_SE_CLK_ON_DISPCLK_MASK | DCN41_HDMI_SE_CLK_ON_HDMISTREAMCLK_MASK;
+		hw.regs[seg3 + DCN41_SEG3_HDMI_STREAM_ENC_INPUT_MUX_CTRL] = route.otg;
+		hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_H_ACTIVE_BLANK] = (3840u) | (560u << 16);
+		hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_HC_ACTIVE_BLANK] = 0u;
+		hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_MODE] = 0u;
+		hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_PACKET_CONTROL] = 16u;
+		hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT] =
+		    DCN41_HDMI_TB_PF_DEEP_COLOR_EN_MASK | (1u << DCN41_HDMI_TB_PF_DEEP_COLOR_DEPTH_SHIFT);
+		hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_VBI_PACKET_CONTROL1] =
+		    DCN41_HDMI_TB_VBI1_GC_SEND_MASK | DCN41_HDMI_TB_VBI1_GC_CONT_MASK;
+		hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_CONTROL] = DCN41_HDMI_TB_CTRL_EN_MASK;
+		hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_GC_CONTROL] = 0u;
+		hw.regs[seg3 + DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0] = DCN41_HDMI_SE_FIFO_ENABLE_MASK;
+	};
+
+	rdna4dml::PipeHubpRegs hubp0 {}, hubp1 {};
+	hubp0.valid = true;
+	hubp1.valid = true;
+	rdna4det::HubpTtuTiming ttu0 {}, ttu1 {};
+	rdna4modeset::ModeGeometry odmGeom {};
+	odmGeom.enableResize = true;
+	odmGeom.allowOdmCombine = true;
+	odmGeom.pitchPixels = 3840u;
+	odmGeom.dchubRefClkKhz = 50000u;
+	odmGeom.compbufSegs = 1u;
+	odmGeom.detSegsPrimary = 10u;
+	odmGeom.detSegsPartner = 10u;
+	odmGeom.hubpRegsPrimary = &hubp0;
+	odmGeom.hubpRegsPartner = &hubp1;
+	odmGeom.ttuPrimary = &ttu0;
+	odmGeom.ttuPartner = &ttu1;
+
+	HdmiPriorLink priorFrl60 {};
+	priorFrl60.transport = HdmiTransport::HdmiFrl;
+	priorFrl60.pixelClockKhz = 594000u;
+	priorFrl60.bpc = 10u;
+	priorFrl60.frlRate = FrlRate::R4x6;
+	priorFrl60.scdcPresent = true;
+	priorFrl60.odmCombined = false;
+	priorFrl60.pixelEncoding = HdmiPixelEncoding::Rgb444;
+	AviInfoParams avi {};
+
+	// 1. Primary HDMI 2.1 FRL 2:1 ODM CRB commit with power-gated partner DOMAIN1_PG:
+	//    must ungate DOMAIN1_PG, wire OPTC_MEM_CFG -> OPTC_DATA_SOURCE_SELECT -> VTG_ENABLE -> OTG_ENABLE
+	//    BEFORE program_multi_pipe_det(), and commit DET0=10 / DET1=10 / COMPBUF=1 cleanly.
+	{
+		FakeHdmiHw hw {};
+		seedActiveFrl60(hw, 20u);
+		hw.regs[seg2 + rdna4hdmiauto::kSeg2Domain0PgStatus + 1u * 2u] = (2u << 30); // DOMAIN1 power-gated OFF
+		hw.strictCrbHw = true;
+		hw.activeFramePeriodUs = 6250ULL;
+		hw.frlScript = { { 0x00u, 0x00u } };
+
+		HdmiModePlan p = planOdm;
+		p.geom = &odmGeom;
+		const auto res = switch_hdmi_mode(hw.iface(), route, t4k160, p, priorFrl60, avi);
+		const uint32_t det0 = hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + 0u];
+		const uint32_t det1 = hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + 1u];
+		const uint32_t pg1  = hw.regs[seg2 + rdna4hdmiauto::kSeg2Domain0PgStatus + 1u * 2u];
+		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack &&
+		       res.resized && res.odmCombined && res.partnerPipe == 1u &&
+		       !hw.sawHazard && !hw.sawDisallowed &&
+		       (pg1 & rdna4det::kDomainPgPwrStatusMask) == 0u &&
+		       ((det0 & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 10u &&
+		       ((det1 & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 10u,
+		       "HDMI 2.1 FRL 2:1 ODM ungates partner DOMAIN_PG, wires OPTC/VTG/OTG before CRB, and commits DET0/DET1");
+	}
+
+	// 2. Injected ResizeCrbCommit (crb=4, kPollTimeout) failure on 2:1 ODM FRL->FRL switch:
+	//    rollback must unblank DPG0, restore 1-segment OPTC0_DATA_SOURCE_SELECT/MEM_CFG,
+	//    restore DET0=20/DET1=0 BEFORE disabling partner pipe 1, restore & re-enable HPO FRL stream,
+	//    AND a subsequent single-pipe 4K120 FRL resize must succeed cleanly.
+	{
+		FakeHdmiHw hw {};
+		seedActiveFrl60(hw, 20u);
+		const uint32_t priorPixFmt = hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT];
+		hw.strictCrbHw = true;
+		hw.failNextDetGrowOnce = true;
+		hw.activeFramePeriodUs = 6250ULL;
+		hw.frlScript = { { 0x00u, 0x00u } };
+
+		HdmiModePlan p = planOdm;
+		p.geom = &odmGeom;
+		const auto resFail = switch_hdmi_mode(hw.iface(), route, t4k160, p, priorFrl60, avi);
+		const uint32_t optcSrcAfter = hw.regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel];
+		const uint32_t optcMemAfter = hw.regs[seg2 + rdna4modeset::kSeg2OptcMemCfg];
+		const uint32_t dpg0After    = hw.regs[seg2 + rdna4modeset::kSeg2Dpg0Control];
+		const uint32_t dpg1After    = hw.regs[seg2 + rdna4modeset::kSeg2Dpg0Control + rdna4modeset::kSeg2DpgStride];
+		const uint32_t hubp1Cntl    = hw.regs[seg2 + 0x05f4u + rdna4modeset::kSeg2HubpStride];
+		const uint32_t hubp1Clk     = hw.regs[seg2 + rdna4modeset::kSeg2Hubp0ClkCntl + rdna4modeset::kSeg2HubpStride];
+		const uint32_t opp1Ctrl     = hw.regs[seg2 + rdna4modeset::kSeg2OppPipe0Control + rdna4modeset::kSeg2OppPipeStride];
+		const uint32_t det0After    = hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + 0u];
+		const uint32_t det1After    = hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + 1u];
+		const uint32_t tbCtrlAfter  = hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_CONTROL];
+		const uint32_t fifoAfter    = hw.regs[seg3 + DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0];
+		const uint32_t gcAfter      = hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_GC_CONTROL];
+		const uint32_t pixFmtAfter  = hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT];
+
+		expect(resFail.status == HdmiSwitchStatus::ResizeFailed &&
+		       resFail.failSubstage == HdmiFailSubstage::ResizeCrbCommit &&
+		       resFail.crbStatus == rdna4det::kPollTimeout &&
+		       resFail.diagReg != 0u &&
+		       resFail.rolledBack &&
+		       !resFail.odmCombined &&
+		       !resFail.dscConfigured &&
+		       dpg0After == 0u &&
+		       dpg1After == 0u &&
+		       (optcSrcAfter & 3u) == rdna4modeset::kOptcNumSeg1 &&
+		       ((optcSrcAfter >> 16u) & 0xFu) == 0u &&
+		       ((optcSrcAfter >> 20u) & 0xFu) == rdna4modeset::kOptcSegSrcNone &&
+		       optcMemAfter == 0u &&
+		       (hubp1Cntl & rdna4modeset::kHubpBlankEnBit) != 0u &&
+		       (hubp1Clk & rdna4modeset::kHubpClkEnableBit) == 0u &&
+		       (opp1Ctrl & rdna4modeset::kOppPipeClockEnableBit) == 0u &&
+		       ((det0After & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 20u &&
+		       ((det1After & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 0u &&
+		       (tbCtrlAfter & DCN41_HDMI_TB_CTRL_EN_MASK) != 0u &&
+		       (fifoAfter & DCN41_HDMI_SE_FIFO_ENABLE_MASK) != 0u &&
+		       gcAfter == 0u &&
+		       pixFmtAfter == priorPixFmt,
+		       "ResizeCrbCommit (crb=4) rollback unblanks DPG0, restores 1-seg OPTC/CRB, disables partner pipe 1, and re-enables HPO FRL stream");
+
+		// Subsequent single-pipe 4K120 FRL resize on the same hardware must succeed cleanly.
+		rdna4modeset::ModeGeometry singleGeom {};
+		singleGeom.enableResize = true;
+		singleGeom.allowOdmCombine = false;
+		singleGeom.pitchPixels = 3840u;
+		singleGeom.dchubRefClkKhz = 50000u;
+		singleGeom.compbufSegs = 1u;
+		singleGeom.detSegsPrimary = 20u;
+		singleGeom.hubpRegsPrimary = &hubp0;
+		singleGeom.ttuPrimary = &ttu0;
+
+		hw.activeFramePeriodUs = 8333ULL; // 120 Hz
+		hw.frlStepCursor = 0u;
+		hw.frlScript = { { 0x00u, 0x00u } };
+		HdmiModePlan p120 = planSingle120;
+		p120.geom = &singleGeom;
+		const auto res120 = switch_hdmi_mode(hw.iface(), route, t4k120, p120, priorFrl60, avi);
+		const uint32_t src120  = hw.regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel];
+		const uint32_t det0120 = hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + 0u];
+		const uint32_t det1120 = hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + 1u];
+		expect(res120.status == HdmiSwitchStatus::Ok && !res120.rolledBack &&
+		       res120.resized && !res120.odmCombined &&
+		       (src120 & 3u) == rdna4modeset::kOptcNumSeg1 &&
+		       ((src120 >> 16u) & 0xFu) == 0u &&
+		       ((det0120 & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 20u &&
+		       ((det1120 & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 0u,
+		       "subsequent single-pipe 4K120 HDMI 2.1 FRL resize succeeds cleanly after 2:1 ODM CRB rollback");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -4290,6 +4526,7 @@ int main() {
 	test_secondary_frl_release_on_switch_and_failed_start();
 	test_frl_started_head_changes_to_tmds();
 	test_secondary_tmds_and_dp_teardown_unchanged();
+	test_hdmi_frl_odm_crb_commit_and_rollback_recovery();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

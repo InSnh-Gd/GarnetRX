@@ -481,16 +481,43 @@ inline bool enableOdmPartnerPipe(const ResizeIo &io, uint32_t otg,
 	const uint32_t c1 = partnerPipe * kSeg2DppStride;
 	const uint32_t opp1 = partnerPipe * kSeg2OppPipeStride;
 
-	// 1. Enable partner DPP clock (DCCG gate disable + unit DTO + DPPCLK_CTRL + DPP_TOP).
+	// 1. Enable partner DPP root clock and ungate partner DOMAIN<pipe>_PG if power-gated.
 	const uint32_t gate6 = resizeRd(io, 1u, kSeg1DccgGateDisable6);
-	const uint32_t dppCtrl = resizeRd(io, 1u, kSeg1DppClkCtrl);
-	const uint32_t dppTop = resizeRd(io, 2u, kSeg2DppTop0Control + c1);
-	if (gate6 == 0xffffffffu || dppCtrl == 0xffffffffu || dppTop == 0xffffffffu) return false;
+	if (gate6 == 0xffffffffu) return false;
 	const uint32_t rootBit = 1u << partnerPipe;
 	if ((gate6 & rootBit) == 0u) {
 		if (!resizeWr(io, 1u, kSeg1DccgGateDisable6, gate6 | rootBit)) return false;
 		if (io.delayUs) io.delayUs(io.cookie, 10u);
 	}
+	const uint32_t pgCfgReg = 0x0080u + partnerPipe * rdna4det::kSeg2DomainPgStride;
+	const uint32_t pgStatReg = rdna4det::kSeg2Domain0PgStatus + partnerPipe * rdna4det::kSeg2DomainPgStride;
+	uint32_t pgStat = resizeRd(io, 2u, pgStatReg);
+	if (pgStat == 0xffffffffu) return false;
+	if ((pgStat & rdna4det::kDomainPgPwrStatusMask) != 0u) {
+		const uint32_t pgCfg = resizeRd(io, 2u, pgCfgReg);
+		const uint32_t ipReq = resizeRd(io, 2u, 0x00a0u);
+		if (pgCfg == 0xffffffffu || ipReq == 0xffffffffu) return false;
+		const bool enableIpReq = (ipReq & 1u) == 0u;
+		if (enableIpReq && !resizeWr(io, 2u, 0x00a0u, ipReq | 1u)) return false;
+		const bool issued = resizeWr(io, 2u, pgCfgReg, (pgCfg & ~0x100u) | 1u);
+		if (issued) {
+			for (uint32_t poll = 0u; poll < 2000u; ++poll) {
+				pgStat = resizeRd(io, 2u, pgStatReg);
+				if (pgStat == 0xffffffffu || (pgStat & rdna4det::kDomainPgPwrStatusMask) == 0u) break;
+				if (io.delayUs) io.delayUs(io.cookie, 10u);
+			}
+		}
+		if (enableIpReq) {
+			const uint32_t curReq = resizeRd(io, 2u, 0x00a0u);
+			if (curReq != 0xffffffffu) (void)resizeWr(io, 2u, 0x00a0u, curReq & ~1u);
+		}
+		if (!issued || pgStat == 0xffffffffu || (pgStat & rdna4det::kDomainPgPwrStatusMask) != 0u) {
+			return false;
+		}
+	}
+	const uint32_t dppCtrl = resizeRd(io, 1u, kSeg1DppClkCtrl);
+	const uint32_t dppTop = resizeRd(io, 2u, kSeg2DppTop0Control + c1);
+	if (dppCtrl == 0xffffffffu || dppTop == 0xffffffffu) return false;
 	if (!resizeWr(io, 1u, kSeg1DppClk0DtoParam + partnerPipe, kDppClkDtoUnit)) return false;
 	if (!resizeWr(io, 1u, kSeg1DppClkCtrl, dppCtrl | (1u << (3u * partnerPipe)))) return false;
 	if (!resizeWr(io, 2u, kSeg2DppTop0Control + c1, dppTop | kDppClockEnableBit)) return false;
