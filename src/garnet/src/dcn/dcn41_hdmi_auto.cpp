@@ -664,6 +664,10 @@ void rollback_blanked_secondary_det_hw(GarnetDriver *owner, uint32_t secPipe) {
 	}
 	(void)wait_display_transition_idle();
 	if (garnet_primary_fb_transitions_blocked()) return;
+	const auto *dev = owner->deviceContext();
+	if (!dev) return;
+	amdgpu::ScopedDfCstateGuard dfCstateGuard(dev);
+	amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
 	SecDpLeaseHolder lease;
 	if (!lease.ensure()) {
 		RDNA4LOG("multi-display: DET%u blanked rollback skipped (lease busy)", secPipe);
@@ -689,6 +693,10 @@ void rollback_secondary_det_hw(GarnetDriver *owner, uint32_t secPipe) {
 	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
 		return;
 	}
+	const auto *dev = owner->deviceContext();
+	if (!dev) return;
+	amdgpu::ScopedDfCstateGuard dfCstateGuard(dev);
+	amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
 	SecDpLeaseHolder lease;
 	if (!lease.ensure()) {
 		RDNA4LOG("multi-display: DET%u rollback skipped (lease busy)", secPipe);
@@ -796,92 +804,100 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 	if (tearCount > 0u && owner && !wait_display_transition_idle()) {
 		RDNA4LOG("multi-display: teardown_secondary_slots proceeding while primary transition busy/stopped");
 	}
-	amdgpu::ScopedDfCstateGuard tearDfCstateGuard(
-	    (tearCount > 0u && owner) ? owner->deviceContext() : nullptr);
-	bool anyNubQuiesced = false;
-	uint32_t deferredNotify[kMaxSecondarySlots] {};
-	uint32_t deferredNotifyCount = 0u;
-	for (uint32_t i = 0u; i < tearCount; ++i) {
-		const ActiveSecondarySlot &sl = toTear[i];
-		if (sl.otg < DCN41_NUM_PIPES) {
-			vblInvalidateOtg(sl.otg);
-			amdgpu::smu_dal_clear_pipe_display_clocks(sl.otg);
-		}
-		if (sl.odmCombined && sl.partnerPipe < DCN41_NUM_PIPES && sl.partnerPipe != sl.otg) {
-			amdgpu::smu_dal_clear_pipe_display_clocks(sl.partnerPipe);
-		}
-		if (sl.displayIndex >= 1u && sl.displayIndex <= GARNET_DISP_INDEX_MAX) {
-			// Transition persistent slot offline in place (never call synchronous
-			// terminate() on unplug, S3, or S5), deferring WindowServer connect-change
-			// until DCN/CRB/HPO/DMUB teardown finishes so primary modeset cannot interleave.
-			if (GarnetDisplayNub::quiesce(sl.displayIndex, /*notifyOs=*/!forPowerEvent,
-			                              /*deferConnectNotify=*/true) &&
-			    deferredNotifyCount < kMaxSecondarySlots) {
-				deferredNotify[deferredNotifyCount++] = sl.displayIndex;
+	auto runTeardown = [&]() {
+		bool anyNubQuiesced = false;
+		uint32_t deferredNotify[kMaxSecondarySlots] {};
+		uint32_t deferredNotifyCount = 0u;
+		for (uint32_t i = 0u; i < tearCount; ++i) {
+			const ActiveSecondarySlot &sl = toTear[i];
+			if (sl.otg < DCN41_NUM_PIPES) {
+				vblInvalidateOtg(sl.otg);
+				amdgpu::smu_dal_clear_pipe_display_clocks(sl.otg);
 			}
-			anyNubQuiesced = true;
-			(void)teardownSecondaryPlane(owner, sl.displayIndex);
-		}
-		const uint32_t rollbackPipe = (sl.hubp < rdna4det::kNumPipes) ? sl.hubp : sl.otg;
-		const uint32_t rollbackPartner = (sl.odmCombined && sl.partnerPipe < rdna4det::kNumPipes &&
-		                                  sl.partnerPipe != rollbackPipe)
-		                                     ? sl.partnerPipe
-		                                     : rdna4multi::kPipeNone;
-		if (owner && rollbackPipe < rdna4det::kNumPipes) {
-			// Release DET_SIZE_CURRENT -> 0 while OTG is still ticking and HUBP is blanked/drained.
-			rollback_blanked_secondary_det_hw(owner, rollbackPipe);
-			if (rollbackPartner < rdna4det::kNumPipes) {
-				rollback_blanked_secondary_det_hw(owner, rollbackPartner);
+			if (sl.odmCombined && sl.partnerPipe < DCN41_NUM_PIPES && sl.partnerPipe != sl.otg) {
+				amdgpu::smu_dal_clear_pipe_display_clocks(sl.partnerPipe);
 			}
-		}
-		if (owner && sl.otg < DCN41_NUM_PIPES) {
-			if (!sl.route.isDp && (sl.mode.dscEnabled || rollbackPartner < rdna4det::kNumPipes)) {
-				SecDpLeaseHolder dscLease;
-				if (dscLease.ensure()) {
-					SecDpHwCookie dscCk {
-						owner,
-						rdna4hdmiauto::active_output_for_route(sl.route, true),
-						&dscLease, 0u, 0u
-					};
-					const rdna4modeset::Hw dscHw = make_sec_dp_hw(&dscCk);
-					(void)rdna4hdmifrl::configure_hdmi_hpo_dsc(
-					    dscHw, rollbackPipe, sl.otg, false, nullptr,
-					    rollbackPartner < rdna4det::kNumPipes, rollbackPartner);
-					if (rollbackPartner < rdna4det::kNumPipes) {
-						(void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(rollbackPartner);
-						(void)dscHw.wrSeg(dscHw.cookie, 2u,
-						                  rdna4modeset::kSeg2Otg0HTimingCntl +
-						                      sl.otg * rdna4modeset::kSeg2OtgStride,
-						                  0u);
-					}
-					dscLease.release();
+			if (sl.displayIndex >= 1u && sl.displayIndex <= GARNET_DISP_INDEX_MAX) {
+				// Transition persistent slot offline in place (never call synchronous
+				// terminate() on unplug, S3, or S5), deferring WindowServer connect-change
+				// until DCN/CRB/HPO/DMUB teardown finishes so primary modeset cannot interleave.
+				if (GarnetDisplayNub::quiesce(sl.displayIndex, /*notifyOs=*/!forPowerEvent,
+				                              /*deferConnectNotify=*/true) &&
+				    deferredNotifyCount < kMaxSecondarySlots) {
+					deferredNotify[deferredNotifyCount++] = sl.displayIndex;
+				}
+				anyNubQuiesced = true;
+				(void)teardownSecondaryPlane(owner, sl.displayIndex);
+			}
+			const uint32_t rollbackPipe = (sl.hubp < rdna4det::kNumPipes) ? sl.hubp : sl.otg;
+			const uint32_t rollbackPartner = (sl.odmCombined && sl.partnerPipe < rdna4det::kNumPipes &&
+			                                  sl.partnerPipe != rollbackPipe)
+			                                     ? sl.partnerPipe
+			                                     : rdna4multi::kPipeNone;
+			if (owner && rollbackPipe < rdna4det::kNumPipes) {
+				// Release DET_SIZE_CURRENT -> 0 while OTG is still ticking and HUBP is blanked/drained.
+				rollback_blanked_secondary_det_hw(owner, rollbackPipe);
+				if (rollbackPartner < rdna4det::kNumPipes) {
+					rollback_blanked_secondary_det_hw(owner, rollbackPartner);
 				}
 			}
-			if (!disable_secondary_link_hw(owner, sl.route, sl.otg, sl.route.dig, primaryOtg,
-			                               sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
-			                               sl.mode.dpLanes,
-			                               sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl)) break;
-		}
-		if (owner && rollbackPipe < rdna4det::kNumPipes) {
-			rollback_secondary_det_hw(owner, rollbackPipe);
-			if (rollbackPartner < rdna4det::kNumPipes) {
-				rollback_secondary_det_hw(owner, rollbackPartner);
+			if (owner && sl.otg < DCN41_NUM_PIPES) {
+				if (!sl.route.isDp && (sl.mode.dscEnabled || rollbackPartner < rdna4det::kNumPipes)) {
+					SecDpLeaseHolder dscLease;
+					if (dscLease.ensure()) {
+						SecDpHwCookie dscCk {
+							owner,
+							rdna4hdmiauto::active_output_for_route(sl.route, true),
+							&dscLease, 0u, 0u
+						};
+						const rdna4modeset::Hw dscHw = make_sec_dp_hw(&dscCk);
+						(void)rdna4hdmifrl::configure_hdmi_hpo_dsc(
+						    dscHw, rollbackPipe, sl.otg, false, nullptr,
+						    rollbackPartner < rdna4det::kNumPipes, rollbackPartner);
+						if (rollbackPartner < rdna4det::kNumPipes) {
+							(void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(rollbackPartner);
+							(void)dscHw.wrSeg(dscHw.cookie, 2u,
+							                  rdna4modeset::kSeg2Otg0HTimingCntl +
+							                      sl.otg * rdna4modeset::kSeg2OtgStride,
+							                  0u);
+						}
+						dscLease.release();
+					}
+				}
+				if (!disable_secondary_link_hw(owner, sl.route, sl.otg, sl.route.dig, primaryOtg,
+				                               sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
+				                               sl.mode.dpLanes,
+				                               sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl)) break;
+			}
+			if (owner && rollbackPipe < rdna4det::kNumPipes) {
+				rollback_secondary_det_hw(owner, rollbackPipe);
+				if (rollbackPartner < rdna4det::kNumPipes) {
+					rollback_secondary_det_hw(owner, rollbackPartner);
+				}
 			}
 		}
-	}
-	if (refreshPipes && anyNubQuiesced) {
-		(void)rdna4disp_refresh_pipes();
-	}
-	for (uint32_t i = 0u; i < deferredNotifyCount; ++i) {
-		GarnetDisplayNub::notifyConnectChange(deferredNotify[i]);
-	}
-	sync_secondary_df_cstate_hold(owner);
-	if (!forPowerEvent && tearCount > 0u && owner && !owner->s3SuspendedOrQuarantined() &&
-	    !garnet_primary_fb_transitions_blocked() && !displayTransitionBusy()) {
-		if (const auto *dev = owner->deviceContext()) {
-			(void)amdgpu::smu_dal_lower_display_clocks_to_floors(*dev);
+		if (refreshPipes && anyNubQuiesced) {
+			(void)rdna4disp_refresh_pipes();
 		}
-		schedule_sec_pm_sync_async();
+		for (uint32_t i = 0u; i < deferredNotifyCount; ++i) {
+			GarnetDisplayNub::notifyConnectChange(deferredNotify[i]);
+		}
+		sync_secondary_df_cstate_hold(owner);
+		if (!forPowerEvent && tearCount > 0u && owner && !owner->s3SuspendedOrQuarantined() &&
+		    !garnet_primary_fb_transitions_blocked() && !displayTransitionBusy()) {
+			if (const auto *dev = owner->deviceContext()) {
+				(void)amdgpu::smu_dal_lower_display_clocks_to_floors(*dev);
+			}
+			schedule_sec_pm_sync_async();
+		}
+	};
+	const auto *dev = (tearCount > 0u && owner) ? owner->deviceContext() : nullptr;
+	if (dev) {
+		amdgpu::ScopedDfCstateGuard tearDfCstateGuard(dev);
+		amdgpu::ScopedGfxOffGuard tearGfxOffGuard(*dev);
+		runTeardown();
+	} else {
+		runTeardown();
 	}
 }
 
@@ -1187,7 +1203,10 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		return rdna4hdmiauto::Reason::Busy;
 	}
 
-	amdgpu::ScopedDfCstateGuard dfCstateGuard(owner ? owner->deviceContext() : nullptr);
+	const auto *dev = owner->deviceContext();
+	if (!dev) return rdna4hdmiauto::Reason::PrimaryNotReady;
+	amdgpu::ScopedDfCstateGuard dfCstateGuard(dev);
+	amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
 	SecondaryModesetHpdGuard hpdGuard(route.hpd);
 	uint8_t trainedRate = mode.dpLinkRate;
 	bool linkIsFrl = false;
@@ -2036,7 +2055,8 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 	}
 
 	do {
-		if (owner->ensureAwakeForDisplay() != kIOReturnSuccess || bind(owner) != 0u) {
+		const auto *dev = owner->deviceContext();
+		if (!dev || owner->ensureAwakeForDisplay() != kIOReturnSuccess || bind(owner) != 0u) {
 			IOLockLock(gAutoLock);
 			ensure_sm_inited_locked();
 			if (!probeStarted || gAutoSm.can_commit_probe(probeGen)) {
@@ -2206,14 +2226,26 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 
 			ActiveSecondarySlot slot {};
 			bool abortLoop = false;
-			if (probe_and_bringup_candidate(owner, pctx, activeSnap, activeSnapCount,
-			                                cand, dispIdx, secPrefOtg, probeStarted, probeGen,
-			                                &preparedSecDetSegs, frlBudget, &slot, &lastFail, &abortLoop)) {
-				IOLockLock(gAutoLock);
-				gActiveSlots[dispIdx - 1u] = slot;
-				sync_owned_resource_masks_locked();
-				IOLockUnlock(gAutoLock);
-				sync_secondary_df_cstate_hold(owner);
+			bool candBroughtUp = false;
+			{
+				// Span prepareForSecondaryDisplay -> bringup_route -> gActiveSlots commit ->
+				// sync_secondary_df_cstate_hold so DF C-state never bounces 0 -> 1 -> 0 while
+				// dual-display is live, and GC stays awake across all DCN CRB/DET/OTG writes.
+				amdgpu::ScopedDfCstateGuard candDfCstateGuard(dev);
+				amdgpu::ScopedGfxOffGuard candGfxOffGuard(*dev);
+				candBroughtUp = probe_and_bringup_candidate(
+				    owner, pctx, activeSnap, activeSnapCount,
+				    cand, dispIdx, secPrefOtg, probeStarted, probeGen,
+				    &preparedSecDetSegs, frlBudget, &slot, &lastFail, &abortLoop);
+				if (candBroughtUp) {
+					IOLockLock(gAutoLock);
+					gActiveSlots[dispIdx - 1u] = slot;
+					sync_owned_resource_masks_locked();
+					IOLockUnlock(gAutoLock);
+					sync_secondary_df_cstate_hold(owner);
+				}
+			}
+			if (candBroughtUp) {
 
 				if (activeSnapCount < kMaxSecondarySlots) {
 					activeSnap[activeSnapCount++] = slot;
@@ -2319,22 +2351,31 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 		sync_owned_resource_masks_locked();
 		IOLockUnlock(gAutoLock);
 
-		if (needAbortTeardown) {
-			teardown_secondary_slots(owner, abortHpdMask, /*refreshPipes=*/true);
-			IOLockLock(gAutoLock);
-			gAutoTeardownInProgress = false;
-			IOLockUnlock(gAutoLock);
-		}
+		auto runAbortAndNotify = [&]() {
+			if (needAbortTeardown) {
+				teardown_secondary_slots(owner, abortHpdMask, /*refreshPipes=*/true);
+				IOLockLock(gAutoLock);
+				gAutoTeardownInProgress = false;
+				IOLockUnlock(gAutoLock);
+			}
 
-		uint32_t finalActiveCount = 0u;
-		IOLockLock(gAutoLock);
-		finalActiveCount = count_active_slots_locked();
-		IOLockUnlock(gAutoLock);
-		if (finalActiveCount == 0u) {
-			// Restore primary DET0 whenever zero secondary displays remain active.
-			garnet_primary_fb_notify_secondary_inactive(owner);
-		} else if (broughtUpNew) {
-			schedule_sec_pm_sync_async();
+			uint32_t finalActiveCount = 0u;
+			IOLockLock(gAutoLock);
+			finalActiveCount = count_active_slots_locked();
+			IOLockUnlock(gAutoLock);
+			if (finalActiveCount == 0u) {
+				// Restore primary DET0 whenever zero secondary displays remain active.
+				garnet_primary_fb_notify_secondary_inactive(owner);
+			} else if (broughtUpNew) {
+				schedule_sec_pm_sync_async();
+			}
+		};
+		if (needAbortTeardown) {
+			amdgpu::ScopedDfCstateGuard abortDfGuard(dev);
+			amdgpu::ScopedGfxOffGuard abortGfxGuard(*dev);
+			runAbortAndNotify();
+		} else {
+			runAbortAndNotify();
 		}
 	} while (false);
 
@@ -2425,6 +2466,10 @@ void check_active_secondary_dp_link(GarnetDriver *owner) {
 		// Try in-place DP link retrain first without taking GarnetDisplayNub offline.
 		bool recoveredInPlace = false;
 		if (sl.otg < DCN41_NUM_PIPES && sl.otg != primaryOtg) {
+			const auto *dev = owner->deviceContext();
+			if (!dev) continue;
+			amdgpu::ScopedDfCstateGuard retrainDfGuard(dev);
+			amdgpu::ScopedGfxOffGuard retrainGfxGuard(*dev);
 			SecondaryModesetHpdGuard hpdGuard(activeRt.hpd);
 			uint32_t maxDispKhz = 0u, maxDppKhz = 0u;
 			const uint32_t dprefClkHz = resolve_live_dpref_clk_hz(owner, primaryOtg, &maxDispKhz, &maxDppKhz);
@@ -2568,22 +2613,39 @@ void auto_worker_main(void *arg, wait_result_t) {
 				effectiveMask = forcePins | confirmedUnplug;
 			}
 			if (effectiveMask != 0u) {
-				teardown_secondary_slots(owner, effectiveMask, /*refreshPipes=*/true);
-			}
-			uint32_t remaining = 0u;
-			const uint64_t nowMs = now_ns() / 1000000ULL;
-			IOLockLock(gAutoLock);
-			gAutoTeardownInProgress = false;
-			remaining = count_active_slots_locked();
-			if (remaining == 0u && effectiveMask != 0u &&
-			    gAutoSm.state == rdna4hdmiauto::DualDisplayState::Active) {
-				(void)gAutoSm.on_hpd_event(false, nowMs, false);
-				strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
-			}
-			IOLockUnlock(gAutoLock);
-			publish_sm_properties(owner);
-			if (remaining == 0u && effectiveMask != 0u) {
-				garnet_primary_fb_notify_secondary_inactive(owner);
+				auto runTeardownAndNotify = [&]() {
+					teardown_secondary_slots(owner, effectiveMask, /*refreshPipes=*/true);
+					uint32_t remaining = 0u;
+					const uint64_t nowMs = now_ns() / 1000000ULL;
+					IOLockLock(gAutoLock);
+					gAutoTeardownInProgress = false;
+					remaining = count_active_slots_locked();
+					if (remaining == 0u &&
+					    gAutoSm.state == rdna4hdmiauto::DualDisplayState::Active) {
+						(void)gAutoSm.on_hpd_event(false, nowMs, false);
+						strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
+					}
+					IOLockUnlock(gAutoLock);
+					publish_sm_properties(owner);
+					if (remaining == 0u) {
+						garnet_primary_fb_notify_secondary_inactive(owner);
+					}
+				};
+				const auto *dev = owner ? owner->deviceContext() : nullptr;
+				if (dev) {
+					// Hold DF C-state disallow + GFXOFF wake across teardown AND primary DET0 re-expand
+					// so DF C-state is re-allowed only after onSecondaryDisplayInactive finishes.
+					amdgpu::ScopedDfCstateGuard tearOuterDfGuard(dev);
+					amdgpu::ScopedGfxOffGuard tearOuterGfxGuard(*dev);
+					runTeardownAndNotify();
+				} else {
+					runTeardownAndNotify();
+				}
+			} else {
+				IOLockLock(gAutoLock);
+				gAutoTeardownInProgress = false;
+				IOLockUnlock(gAutoLock);
+				publish_sm_properties(owner);
 			}
 		} else if (doCheckLink) {
 			AutoHwLockGuard hwGuard;
@@ -3458,7 +3520,10 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		return false;
 	}
 
-	amdgpu::ScopedDfCstateGuard dfCstateGuard(owner->deviceContext());
+	const auto *dev = owner->deviceContext();
+	if (!dev) return false;
+	amdgpu::ScopedDfCstateGuard dfCstateGuard(dev);
+	amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
 	SecondaryModesetHpdGuard hpdGuard(sl.route.hpd);
 
 	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
@@ -4772,7 +4837,10 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		    displayTransitionBusy()) {
 			break;
 		}
-		amdgpu::ScopedDfCstateGuard dmlDfCstateGuard(owner->deviceContext());
+		const auto *dev = owner->deviceContext();
+		if (!dev) break;
+		amdgpu::ScopedDfCstateGuard dmlDfCstateGuard(dev);
+		amdgpu::ScopedGfxOffGuard dmlGfxOffGuard(*dev);
 		SecDpLeaseHolder lease;
 		if (!lease.ensure()) {
 			// Transient display-lease contention: do not permanently memoize failure so the

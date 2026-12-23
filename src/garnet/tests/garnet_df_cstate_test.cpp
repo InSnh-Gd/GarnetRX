@@ -124,6 +124,60 @@ int main() {
 		       "reset_all clears all state");
 	}
 
+	// 6. Secondary bringup handoff: outer scoped guard -> nested prepare/bringup ->
+	//    Client::SecondaryDisplay=true -> outer scoped release emits zero Allow bounce.
+	{
+		State st {};
+		expect(st.acquire_scoped() == Action::Disallow, "outer candidate guard disallows DF C-state");
+		st.commit_disallow();
+
+		// Nested prepareForSecondaryDisplay DET shrink + bringup_route guards.
+		expect(st.acquire_scoped() == Action::None, "nested prepareForSecondaryDisplay guard is no-op");
+		expect(st.release_scoped() == Action::None, "prepareForSecondaryDisplay release keeps DF C-state disallowed");
+		expect(st.acquire_scoped() == Action::None, "nested bringup_route guard is no-op");
+		expect(st.release_scoped() == Action::None, "bringup_route release keeps DF C-state disallowed");
+
+		// Commit gActiveSlots + sync_secondary_df_cstate_hold while outer guard is still held.
+		expect(st.set_client(Client::SecondaryDisplay, true) == Action::None,
+		       "SecondaryDisplay client hold takes over with zero redundant Disallow");
+		expect(st.release_scoped() == Action::None,
+		       "outer candidate guard release emits zero Allow bounce after SecondaryDisplay handoff");
+		expect(st.hwDisallowed && st.want_disallowed() && st.scopedCount == 0u &&
+		           st.clientMask == static_cast<uint32_t>(Client::SecondaryDisplay) &&
+		           st.underflowCount == 0u,
+		       "dual-display remains continuously DF C-state disallowed across handoff");
+	}
+
+	// 7. Secondary teardown + DET0 re-expand: outer teardown guard -> Client::SecondaryDisplay=false ->
+	//    nested DET0 re-expand -> outer teardown release emits Allow ONLY after DET0 re-expand completes.
+	{
+		State st {};
+		expect(st.set_client(Client::SecondaryDisplay, true) == Action::Disallow,
+		       "dual-display active holds SecondaryDisplay");
+		st.commit_disallow();
+
+		expect(st.acquire_scoped() == Action::None, "outer teardown guard acquires with zero RPC");
+		expect(st.acquire_scoped() == Action::None, "inner teardown_secondary_slots guard acquires with zero RPC");
+		expect(st.set_client(Client::SecondaryDisplay, false) == Action::None,
+		       "dropping SecondaryDisplay inside teardown does NOT emit Allow yet");
+		expect(st.release_scoped() == Action::None,
+		       "inner teardown_secondary_slots release keeps DF C-state disallowed for DET0 re-expand");
+
+		// onSecondaryDisplayInactive -> configureDmlFams2AndDetLocked expands DET0 back up.
+		expect(st.acquire_scoped() == Action::None, "nested DET0 re-expand guard acquires with zero RPC");
+		expect(st.release_scoped() == Action::None,
+		       "DET0 re-expand inner release still guarded by outer teardown scope");
+		expect(st.hwDisallowed && st.want_disallowed(),
+		       "DF C-state remains disallowed until teardown + DET0 re-expand finish");
+
+		expect(st.release_scoped() == Action::Allow,
+		       "outer teardown release emits Allow only after teardown and DET0 re-expand complete");
+		st.commit_allow();
+		expect(!st.hwDisallowed && !st.want_disallowed() && st.scopedCount == 0u &&
+		           st.clientMask == 0u && st.underflowCount == 0u,
+		       "clean return to single-display idle after teardown + DET0 re-expand");
+	}
+
 	std::printf("garnet_df_cstate_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

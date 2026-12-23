@@ -953,6 +953,8 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                 continue;
             }
 
+            amdgpu::ScopedDfCstateGuard dfCstateGuard(dev);
+            amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
             rdna4dcn::ScopedDisplayTransition transGuard;
             const rdna4aux::ActiveOutput candOut = rdna4hdmiauto::active_output_for_route(
                 cand, !cand.isDp && mode.isHdmiMode);
