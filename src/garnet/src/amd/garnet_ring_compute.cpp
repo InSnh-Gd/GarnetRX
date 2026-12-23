@@ -371,6 +371,10 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
         }
 
         ScopedLock rl(gKcqRingLock);
+        // The poller and fence waiter can both observe the same stall. Keep
+        // submissions made after the first successful reset on the new queue.
+        if (n1c_hung()) return kIOReturnAborted;
+        if (!isDiag && kcq_seq_read() >= emitted) return kIOReturnSuccess;
         gKcqLastSessionId = 0u;
         gKcqLastVmid      = 0u;
         gKcqLastNSigs     = 0u;
