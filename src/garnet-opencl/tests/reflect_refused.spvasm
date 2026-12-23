@@ -1,4 +1,4 @@
-; A literal sampler declared in the source: the runtime cannot create it.
+; Program-scope constant data in a buffer: the runtime does not provide it.
                OpCapability Shader
                OpExtension "SPV_KHR_non_semantic_info"
        %refl = OpExtInstImport "NonSemantic.ClspvReflection.5"
@@ -6,6 +6,7 @@
                OpEntryPoint GLCompute %main "reflect_refused"
                OpExecutionMode %main LocalSize 1 1 1
        %name = OpString "reflect_refused"
+       %data = OpString "0000"
        %void = OpTypeVoid
          %fn = OpTypeFunction %void
         %u32 = OpTypeInt 32 0
@@ -15,4 +16,4 @@
                OpReturn
                OpFunctionEnd
           %k = OpExtInst %void %refl Kernel %main %name %c0 %c0
-          %s = OpExtInst %void %refl LiteralSampler %c0 %c0 %c0
+          %s = OpExtInst %void %refl ConstantDataStorageBuffer %c0 %c0 %data

@@ -50,6 +50,7 @@ typedef struct mock_image_view {
 
 typedef struct mock_sampler {
     uint32_t magic;
+    uint32_t created_as;
 } mock_sampler;
 
 typedef struct mock_shader_module {
@@ -79,6 +80,7 @@ typedef struct mock_desc_binding {
     uint64_t offset;
     uint64_t range;
     mock_image_view *view;
+    uint32_t sampler;
 } mock_desc_binding;
 
 typedef struct mock_desc_set {
@@ -181,6 +183,7 @@ static void log_dispatch(const mock_cmd_entry *e) {
             out->binding = b;
             out->type = (uint32_t)mb->type;
             out->range = mb->buf ? mb->range : 0u;
+            out->sampler = mb->sampler;
             if (mb->buf && mb->buf->mem && mb->buf->mem->data) {
                 const uint64_t at = mb->buf->mem_offset + mb->offset;
                 const uint64_t n = mb->range < sizeof(out->head) ? mb->range : sizeof(out->head);
@@ -706,13 +709,21 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkDestroyImageView(VkDevice device, VkIma
     free((void *)view);
 }
 
+static _Atomic int g_live_samplers = 0;
+
+MOCK_EXPORT int garnet_mock_live_samplers(void) {
+    return atomic_load(&g_live_samplers);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateSampler(VkDevice device, const VkSamplerCreateInfo *pInfo,
                                                            const VkAllocationCallbacks *pAlloc, VkSampler *pSampler) {
-    (void)pInfo;
     (void)pAlloc;
     mock_sampler *s = (mock_sampler *)calloc(1u, sizeof(*s));
     if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->magic = 0x534D504Cu;
+    s->created_as = GARNET_MOCK_SAMPLER(pInfo->magFilter == VK_FILTER_LINEAR, pInfo->addressModeU,
+                                        pInfo->unnormalizedCoordinates);
+    atomic_fetch_add(&g_live_samplers, 1);
     atomic_fetch_add(&((mock_device *)device)->live_objects, 1);
     *pSampler = (VkSampler)s;
     return VK_SUCCESS;
@@ -722,6 +733,7 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkDestroySampler(VkDevice device, VkSampl
                                                         const VkAllocationCallbacks *pAlloc) {
     (void)pAlloc;
     if (!sampler) return;
+    atomic_fetch_sub(&g_live_samplers, 1);
     atomic_fetch_sub(&((mock_device *)device)->live_objects, 1);
     free((void *)sampler);
 }
@@ -908,6 +920,8 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkUpdateDescriptorSets(VkDevice device, u
         }
         if (pWrites[i].pImageInfo) {
             ds->bindings[b].view = (mock_image_view *)pWrites[i].pImageInfo[0].imageView;
+            const mock_sampler *ms = (const mock_sampler *)pWrites[i].pImageInfo[0].sampler;
+            ds->bindings[b].sampler = ms ? ms->created_as : 0u;
         }
     }
 }

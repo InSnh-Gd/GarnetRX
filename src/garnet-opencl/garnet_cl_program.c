@@ -7,13 +7,51 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Destroys the Vulkan objects a successful build made: the shader module and the literal samplers. */
 static void program_destroy_vk_shader(cl_program prog) {
-    if (!prog || !prog->shader_module) return;
+    if (!prog) return;
     garnet_vk_device *vk = garnet_cl_context_primary_vk(prog->context);
-    if (vk && vk->fn.destroy_shader_module) {
+    if (vk && vk->fn.destroy_shader_module && prog->shader_module) {
         vk->fn.destroy_shader_module(vk->device, prog->shader_module, NULL);
     }
     prog->shader_module = VK_NULL_HANDLE;
+    for (uint32_t i = 0u; i < GARNET_SPV_MAX_LITERAL_SAMPLERS; ++i) {
+        if (vk && prog->literal_samplers[i]) vk->fn.destroy_sampler(vk->device, prog->literal_samplers[i], NULL);
+        prog->literal_samplers[i] = VK_NULL_HANDLE;
+    }
+}
+
+/* The parser has refused every mask Vulkan cannot express. */
+static bool program_create_literal_samplers(cl_program prog, garnet_vk_device *vk) {
+    for (uint32_t i = 0u; i < prog->spv.literal_sampler_count; ++i) {
+        const uint32_t mask = prog->spv.literal_samplers[i].mask;
+        VkSamplerCreateInfo sci;
+        memset(&sci, 0, sizeof(sci));
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = (mask & GARNET_SPV_SAMPLER_FILTER_MASK) == GARNET_SPV_SAMPLER_LINEAR ? VK_FILTER_LINEAR
+                                                                                            : VK_FILTER_NEAREST;
+        sci.minFilter = sci.magFilter;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        switch (mask & GARNET_SPV_SAMPLER_ADDRESS_MASK) { /* as clCreateSampler maps the same modes */
+            case GARNET_SPV_SAMPLER_CLAMP:
+                sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+                break;
+            case GARNET_SPV_SAMPLER_REPEAT:
+                sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+                break;
+            case GARNET_SPV_SAMPLER_MIRRORED_REPEAT:
+                sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+                break;
+            default: /* none, or clamp to edge */
+                sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                break;
+        }
+        sci.addressModeV = sci.addressModeU;
+        sci.addressModeW = sci.addressModeU;
+        sci.unnormalizedCoordinates = (mask & GARNET_SPV_SAMPLER_NORMALIZED) ? VK_FALSE : VK_TRUE;
+        if (vk->fn.create_sampler(vk->device, &sci, NULL, &prog->literal_samplers[i]) != VK_SUCCESS) return false;
+    }
+    return true;
 }
 
 /* NULL if the device was set up for every capability the module declares, else the first it was not. */
@@ -340,6 +378,14 @@ cl_int clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_i
     if (vk->fn.create_shader_module(vk->device, &smci, NULL, &program->shader_module) != VK_SUCCESS) {
         program->build_status = CL_BUILD_ERROR;
         snprintf(program->build_log, sizeof(program->build_log), "garnet-opencl: vkCreateShaderModule failed");
+        pthread_mutex_unlock(&program->lock);
+        if (pfn_notify) pfn_notify(program, user_data);
+        return CL_BUILD_PROGRAM_FAILURE;
+    }
+    if (!program_create_literal_samplers(program, vk)) {
+        program_destroy_vk_shader(program);
+        program->build_status = CL_BUILD_ERROR;
+        snprintf(program->build_log, sizeof(program->build_log), "garnet-opencl: vkCreateSampler failed");
         pthread_mutex_unlock(&program->lock);
         if (pfn_notify) pfn_notify(program, user_data);
         return CL_BUILD_PROGRAM_FAILURE;
@@ -1050,6 +1096,16 @@ static bool ensure_kernel_pipeline(cl_kernel kernel, garnet_vk_device *vk, const
             dsl_bindings[binding_count].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
             binding_count++;
         }
+        const garnet_spv_module *spv = &kernel->program->spv;
+        for (uint32_t i = 0u; i < spv->literal_sampler_count; ++i) {
+            if (spv->literal_samplers[i].descriptor_set != s) continue;
+            memset(&dsl_bindings[binding_count], 0, sizeof(dsl_bindings[binding_count]));
+            dsl_bindings[binding_count].binding = spv->literal_samplers[i].binding;
+            dsl_bindings[binding_count].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            dsl_bindings[binding_count].descriptorCount = 1u;
+            dsl_bindings[binding_count].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            binding_count++;
+        }
         VkDescriptorSetLayoutCreateInfo dslci;
         memset(&dslci, 0, sizeof(dslci));
         dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -1345,6 +1401,16 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
             bindings[binding_count].sampler = bound->sampler->vk_sampler;
             binding_count++;
         }
+    }
+
+    const garnet_spv_module *module = &kernel->program->spv;
+    for (uint32_t i = 0u; i < module->literal_sampler_count; ++i) {
+        garnet_vk_desc_binding *literal = &bindings[binding_count++];
+        memset(literal, 0, sizeof(*literal));
+        literal->set = module->literal_samplers[i].descriptor_set;
+        literal->binding = module->literal_samplers[i].binding;
+        literal->type = VK_DESCRIPTOR_TYPE_SAMPLER;
+        literal->sampler = kernel->program->literal_samplers[i];
     }
 
     size_t group_count[3] = { groups[0], groups[1], groups[2] };

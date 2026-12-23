@@ -10,12 +10,18 @@
 #define GARNET_MOCK_MAX_SETS 4u
 #define GARNET_MOCK_MAX_DESCRIPTORS 8u
 
+/* How a bound VkSampler was created: linear filter, VkSamplerAddressMode, unnormalized coordinates. */
+#define GARNET_MOCK_SAMPLER(linear, address, unnormalized) \
+    ((uint32_t)(linear) | (uint32_t)(address) << 4u | (uint32_t)(unnormalized) << 8u)
+typedef int (*garnet_mock_live_samplers_fn)(void);
+
 typedef struct garnet_mock_descriptor {
     uint32_t set;
     uint32_t binding;
     uint32_t type; /* VkDescriptorType */
     uint64_t range;
     uint8_t head[32]; /* the first bytes of a bound buffer */
+    uint32_t sampler; /* GARNET_MOCK_SAMPLER() of a bound sampler */
 } garnet_mock_descriptor;
 
 typedef struct garnet_mock_dispatch {

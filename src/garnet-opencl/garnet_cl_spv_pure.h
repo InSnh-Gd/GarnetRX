@@ -17,6 +17,7 @@
 #define GARNET_SPV_MAX_NAME 128u
 #define GARNET_SPV_MAX_BOUND 1048576u
 #define GARNET_SPV_MAX_CAPABILITIES 64u
+#define GARNET_SPV_MAX_LITERAL_SAMPLERS 16u /* every Vulkan device binds at least this many */
 #define GARNET_SPV_MAX_SETS 4u /* every Vulkan device binds at least this many */
 #define GARNET_SPV_MAX_POD_BYTES 128u /* the largest built-in OpenCL type, double16 */
 
@@ -88,8 +89,19 @@
 #define GARNET_SPV_REFL_ARG_SAMPLER 10u
 #define GARNET_SPV_REFL_ARG_WORKGROUP 11u
 #define GARNET_SPV_REFL_SPEC_WG_SIZE 12u
+#define GARNET_SPV_REFL_LITERAL_SAMPLER 23u
 #define GARNET_SPV_REFL_REQUIRED_WG_SIZE 24u
 #define GARNET_SPV_REFL_WORKGROUP_VARIABLE_SIZE 42u
+/* literal sampler mask bits, as in clspv's include/clspv/Sampler.h */
+#define GARNET_SPV_SAMPLER_NORMALIZED 0x01u
+#define GARNET_SPV_SAMPLER_ADDRESS_MASK 0x0Eu
+#define GARNET_SPV_SAMPLER_CLAMP_TO_EDGE 0x02u
+#define GARNET_SPV_SAMPLER_CLAMP 0x04u
+#define GARNET_SPV_SAMPLER_REPEAT 0x06u
+#define GARNET_SPV_SAMPLER_MIRRORED_REPEAT 0x08u
+#define GARNET_SPV_SAMPLER_FILTER_MASK 0x30u
+#define GARNET_SPV_SAMPLER_NEAREST 0x10u
+#define GARNET_SPV_SAMPLER_LINEAR 0x20u
 /* ... and the ones that ask the runtime for NDRange values */
 #define GARNET_SPV_REFL_SPEC_GLOBAL_OFFSET 13u
 #define GARNET_SPV_REFL_SPEC_WORK_DIM 14u
@@ -193,6 +205,13 @@ static inline void garnet_spv_put_ndrange(const garnet_spv_ndrange *nd, garnet_s
     }
 }
 
+/* A sampler declared in the source: the runtime creates it and binds it for every kernel. */
+typedef struct garnet_spv_literal_sampler {
+    uint32_t descriptor_set;
+    uint32_t binding;
+    uint32_t mask;
+} garnet_spv_literal_sampler;
+
 typedef struct garnet_spv_kernel {
     uint32_t entry_id;
     uint32_t exec_model;
@@ -222,6 +241,8 @@ typedef struct garnet_spv_module {
     char reject_reason[192];
     uint32_t capability_count;
     uint32_t capabilities[GARNET_SPV_MAX_CAPABILITIES];
+    uint32_t literal_sampler_count;
+    garnet_spv_literal_sampler literal_samplers[GARNET_SPV_MAX_LITERAL_SAMPLERS];
     uint32_t kernel_count;
     garnet_spv_kernel kernels[GARNET_SPV_MAX_KERNELS];
     uint32_t spec_const_count;
@@ -436,7 +457,19 @@ static inline garnet_spv_status garnet_spv_reflect_arg(garnet_spv_module *out, g
 }
 
 /* Arguments may share a descriptor only when they are plain values packed into one buffer. */
-static inline garnet_spv_status garnet_spv_count_descriptors(garnet_spv_kernel *k) {
+static inline garnet_spv_status garnet_spv_count_descriptors(garnet_spv_module *out, garnet_spv_kernel *k) {
+    for (uint32_t i = 0u; i < out->literal_sampler_count; ++i) {
+        const garnet_spv_literal_sampler *s = &out->literal_samplers[i];
+        for (uint32_t j = 0u; j < k->arg_count; ++j) {
+            const garnet_spv_arg *a = &k->args[j];
+            if (garnet_spv_arg_uses_descriptor(a) && a->descriptor_set == s->descriptor_set &&
+                a->binding == s->binding) {
+                return garnet_spv_refuse(out, "literal sampler shares a binding with an argument of kernel", k->name);
+            }
+        }
+        k->descriptor_count++;
+        if (s->descriptor_set > k->max_descriptor_set) k->max_descriptor_set = s->descriptor_set;
+    }
     for (uint32_t i = 0u; i < k->arg_count; ++i) {
         const garnet_spv_arg *a = &k->args[i];
         if (!garnet_spv_arg_uses_descriptor(a)) continue;
@@ -456,7 +489,27 @@ static inline garnet_spv_status garnet_spv_count_descriptors(garnet_spv_kernel *
         k->descriptor_count++;
         if (a->descriptor_set > k->max_descriptor_set) k->max_descriptor_set = a->descriptor_set;
     }
+    /* a dispatch writes them all in one call */
+    if (k->descriptor_count > GARNET_SPV_MAX_ARGS) {
+        return garnet_spv_refuse(out, "too many descriptors in kernel", k->name);
+    }
     return GARNET_SPV_OK;
+}
+
+/* NULL if Vulkan can express the sampler, else why not. */
+static inline const char *garnet_spv_sampler_problem(uint32_t mask) {
+    if (mask & ~(GARNET_SPV_SAMPLER_NORMALIZED | GARNET_SPV_SAMPLER_ADDRESS_MASK | GARNET_SPV_SAMPLER_FILTER_MASK)) {
+        return "unknown bits";
+    }
+    const uint32_t address = mask & GARNET_SPV_SAMPLER_ADDRESS_MASK;
+    const uint32_t filter = mask & GARNET_SPV_SAMPLER_FILTER_MASK;
+    if (address > GARNET_SPV_SAMPLER_MIRRORED_REPEAT) return "unknown addressing mode";
+    if (filter != GARNET_SPV_SAMPLER_NEAREST && filter != GARNET_SPV_SAMPLER_LINEAR) return "unknown filter mode";
+    if (!(mask & GARNET_SPV_SAMPLER_NORMALIZED) &&
+        (address == GARNET_SPV_SAMPLER_REPEAT || address == GARNET_SPV_SAMPLER_MIRRORED_REPEAT)) {
+        return "unnormalized coordinates cannot repeat";
+    }
+    return NULL;
 }
 
 /* Builds each kernel's argument list from the module's reflection. A module without Kernel
@@ -566,6 +619,32 @@ static inline garnet_spv_status garnet_spv_reflect(const uint8_t *bytes, size_t 
                 garnet_spv_arg *a = &kernel->args[value[0]];
                 if (!garnet_spv_read_string(bytes, s + 2u, s + swc, a->name, sizeof(a->name), NULL)) a->name[0] = '\0';
             }
+        } else if (what == GARNET_SPV_REFL_LITERAL_SAMPLER) {
+            uint32_t value[3] = { 0u };
+            for (uint32_t i = 0u; i < 3u && status == GARNET_SPV_OK; ++i) {
+                if (operands < 3u || id[i] >= bound || !has_const_u32[id[i]]) status = GARNET_SPV_ERR_INVALID_ID;
+                else value[i] = const_u32[id[i]];
+            }
+            if (status != GARNET_SPV_OK) break;
+            const char *problem = garnet_spv_sampler_problem(value[2]);
+            if (problem) {
+                status = garnet_spv_refuse(out, "literal sampler cannot be created", problem);
+                break;
+            }
+            if (value[0] >= GARNET_SPV_MAX_SETS || out->literal_sampler_count >= GARNET_SPV_MAX_LITERAL_SAMPLERS) {
+                status = garnet_spv_refuse(out, "literal sampler set number or count too high", "");
+                break;
+            }
+            for (uint32_t i = 0u; i < out->literal_sampler_count; ++i) {
+                if (out->literal_samplers[i].descriptor_set == value[0] &&
+                    out->literal_samplers[i].binding == value[1]) {
+                    status = GARNET_SPV_ERR_DUPLICATE_BINDING;
+                }
+            }
+            garnet_spv_literal_sampler *s = &out->literal_samplers[out->literal_sampler_count++];
+            s->descriptor_set = value[0];
+            s->binding = value[1];
+            s->mask = value[2];
         } else if (what == GARNET_SPV_REFL_SPEC_WG_SIZE) {
             for (uint32_t d = 0u; d < 3u && status == GARNET_SPV_OK; ++d) {
                 if (operands < 3u || id[d] >= bound || !has_const_u32[id[d]]) {
@@ -587,9 +666,11 @@ static inline garnet_spv_status garnet_spv_reflect(const uint8_t *bytes, size_t 
         }
     }
 
-    if (status == GARNET_SPV_OK && !out->reflected && wants_kernel) status = GARNET_SPV_ERR_INVALID_ID;
+    if (status == GARNET_SPV_OK && !out->reflected && (wants_kernel || out->literal_sampler_count != 0u)) {
+        status = GARNET_SPV_ERR_INVALID_ID;
+    }
     for (uint32_t k = 0u; k < out->kernel_count && status == GARNET_SPV_OK && out->reflected; ++k) {
-        status = described[k] ? garnet_spv_count_descriptors(&out->kernels[k])
+        status = described[k] ? garnet_spv_count_descriptors(out, &out->kernels[k])
                               : garnet_spv_refuse(out, "no reflection for kernel", out->kernels[k].name);
     }
     free(string_at);

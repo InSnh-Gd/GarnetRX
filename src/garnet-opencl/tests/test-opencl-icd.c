@@ -1316,11 +1316,109 @@ static void test_reflected_arguments(cl_device_id dev) {
     assert(notified == 1);
     char log[512] = "";
     assert(clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, sizeof(log), log, NULL) == CL_SUCCESS);
-    assert(strstr(log, "LiteralSampler") != NULL);
+    assert(strstr(log, "ConstantDataStorageBuffer") != NULL);
     assert(clCreateKernel(prog, "reflect_refused", &err) == NULL && err == CL_INVALID_PROGRAM_EXECUTABLE);
     assert(clReleaseProgram(prog) == CL_SUCCESS);
     assert(clReleaseContext(ctx) == CL_SUCCESS);
     printf("[PASS] test_reflected_arguments\n");
+}
+
+/* A build of `spv` must fail and say why. */
+static void expect_refused(cl_device_id dev, const uint8_t *spv, size_t len, const char *reason) {
+    cl_int err = 0;
+    cl_context ctx = clCreateContext(NULL, 1u, &dev, NULL, NULL, &err);
+    cl_program prog = clCreateProgramWithIL(ctx, spv, len, &err);
+    assert(prog != NULL && err == CL_SUCCESS);
+    assert(clBuildProgram(prog, 1u, &dev, "", NULL, NULL) == CL_BUILD_PROGRAM_FAILURE);
+    char log[512] = "";
+    assert(clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, sizeof(log), log, NULL) == CL_SUCCESS);
+    assert(strstr(log, reason) != NULL);
+    assert(clReleaseProgram(prog) == CL_SUCCESS);
+    assert(clReleaseContext(ctx) == CL_SUCCESS);
+}
+
+/* The value word of the OpConstant holding `value`; the fixture uses each such constant for one thing. */
+static uint8_t *constant_word(uint8_t *spv, size_t len, uint32_t value) {
+    for (size_t w = 5u; w < len / 4u;) {
+        uint32_t inst = 0u, found = 0u;
+        memcpy(&inst, spv + w * 4u, 4u);
+        if ((inst & 0xFFFFu) == 43u && (inst >> 16u) == 4u) {
+            memcpy(&found, spv + (w + 3u) * 4u, 4u);
+            if (found == value) return spv + (w + 3u) * 4u;
+        }
+        assert((inst >> 16u) != 0u);
+        w += inst >> 16u;
+    }
+    assert(!"constant not found");
+    return NULL;
+}
+
+static void test_literal_samplers(cl_device_id dev) {
+    void *mock = dlopen(getenv("GARNET_OPENCL_VK_ICD"), RTLD_NOW);
+    assert(mock != NULL);
+    garnet_mock_live_samplers_fn live = (garnet_mock_live_samplers_fn)dlsym(mock, "garnet_mock_live_samplers");
+    assert(live != NULL);
+    const int before = live();
+
+    nd_fixture f = nd_open(dev, "reflect_sampler");
+    assert(live() == before + 4);
+    cl_mem buf = clCreateBuffer(f.ctx, CL_MEM_READ_WRITE, 64u, NULL, NULL);
+    assert(clSetKernelArg(f.kern, 0u, sizeof(buf), &buf) == CL_SUCCESS);
+    const size_t one = 1u;
+    assert(nd_run(&f, 1u, NULL, &one, NULL) == CL_SUCCESS);
+    const garnet_mock_dispatch *d = nd_one();
+    assert(d->descriptor_count == 5u);
+    /* masks 37, 19, 20, 21 at bindings 0..3 */
+    static const uint32_t expected[4] = {
+        GARNET_MOCK_SAMPLER(1, 3 /* clamp to border */, 0),
+        GARNET_MOCK_SAMPLER(0, 2 /* clamp to edge */, 0),
+        GARNET_MOCK_SAMPLER(0, 3 /* clamp to border */, 1),
+        GARNET_MOCK_SAMPLER(0, 3 /* clamp to border */, 0),
+    };
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        const garnet_mock_descriptor *s = find_descriptor(d, 0u, b);
+        assert(s != NULL && s->type == 0u /* sampler */ && s->sampler == expected[b]);
+    }
+    assert(find_descriptor(d, 1u, 0u) != NULL);
+
+    /* a kernel without arguments gets them too */
+    cl_int err = 0;
+    cl_kernel noargs = clCreateKernel(f.prog, "noargs", &err);
+    assert(noargs != NULL);
+    g_reset_dispatches();
+    assert(clEnqueueNDRangeKernel(f.q, noargs, 1u, NULL, &one, NULL, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(nd_one()->descriptor_count == 4u);
+    assert(clReleaseKernel(noargs) == CL_SUCCESS);
+    assert(clReleaseMemObject(buf) == CL_SUCCESS);
+    nd_close(&f);
+    assert(live() == before);
+
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/reflect_sampler.spv", g_fixture_dir);
+    size_t len = 0u;
+    uint8_t *spv = read_file_all(path, &len);
+    static const uint32_t bad[] = {
+        0x16u, /* unnormalized coordinates with repeat */
+        0x18u, /* unnormalized coordinates with mirrored repeat */
+        0x1Bu, /* no such addressing mode */
+        0x05u, /* no filter mode */
+        0x35u, /* two filter modes */
+        0x55u, /* unknown bit */
+    };
+    uint8_t *mask = constant_word(spv, len, 37u);
+    for (size_t i = 0u; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        memcpy(mask, &bad[i], 4u);
+        expect_refused(dev, spv, len, "literal sampler");
+    }
+    free(spv);
+
+    /* moved to set 1 the first sampler collides with the kernel's argument */
+    spv = read_file_all(path, &len);
+    const uint32_t set_one = 1u;
+    memcpy(constant_word(spv, len, 0u), &set_one, 4u); /* the first zero constant is the samplers' set */
+    expect_refused(dev, spv, len, "shares a binding");
+    free(spv);
+    printf("[PASS] test_literal_samplers\n");
 }
 
 static void test_device_features(cl_device_id dev) {
@@ -1390,6 +1488,7 @@ int main(int argc, char **argv) {
     test_split_dispatch(dev);
     test_reflected_arguments(dev);
     test_device_features(dev);
+    test_literal_samplers(dev);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");

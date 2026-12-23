@@ -174,6 +174,8 @@ struct _cl_program {
     char build_log[GARNET_CL_BUILD_LOG_CAP];
 
     VkShaderModule shader_module;
+    /* created with shader_module from spv.literal_samplers, destroyed with it */
+    VkSampler literal_samplers[GARNET_SPV_MAX_LITERAL_SAMPLERS];
     garnet_cl_spec_override spec_overrides[GARNET_SPV_MAX_SPEC_CONSTANTS];
     uint32_t spec_override_count;
 };
