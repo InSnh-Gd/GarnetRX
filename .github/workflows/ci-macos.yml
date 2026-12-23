@@ -70,17 +70,34 @@ jobs:
           OBJDUMP="$(xcrun -f objdump)"
           NM="$(xcrun -f nm)"
 
+          # `! nm | grep -q` never stops the step: errexit ignores negated pipelines.
+          no_nvram_sync() {
+            local syms
+            syms="$("$NM" -u -arch x86_64 "$1")" || { echo "::error::nm failed on $1"; return 1; }
+            if grep 'IODTNVRAM.*sync' <<< "$syms"; then
+              echo "$1 references IODTNVRAM::sync directly"
+              return 1
+            fi
+          }
+          # The gate must reject an object that does call IODTNVRAM::sync().
+          printf 'struct IODTNVRAM { void sync(); }; void f(IODTNVRAM *p) { p->sync(); }\n' \
+            | "$(xcrun -f clang++)" -arch x86_64 -x c++ -c - -o "$RUNNER_TEMP/nvram-sync-probe.o"
+          gate_rc=0
+          (no_nvram_sync "$RUNNER_TEMP/nvram-sync-probe.o") || gate_rc=$?
+          "$NM" -u -arch x86_64 "$RUNNER_TEMP/nvram-sync-probe.o" > /dev/null
+          test "$gate_rc" = "1"
+
           # 1. GarnetPCIBarCompat.kext
           make -C src/garnet-pci-compat MKSDK="$MKSDK" BUILD="$RUNNER_TEMP/pci-kext" SIGN=0 all
           pci_bin="$RUNNER_TEMP/pci-kext/GarnetPCIBarCompat.kext/Contents/MacOS/GarnetPCIBarCompat"
           test "$(python3 tools/dcn41/fpu_count.py "$OBJDUMP" "$pci_bin")" = "0"
-          ! "$NM" -u -arch x86_64 "$pci_bin" | grep -q 'IODTNVRAM.*sync'
+          no_nvram_sync "$pci_bin"
 
           # 2. GarnetAccel.kext (BootKC late-bind mode; requires no host KC layout dump)
           make -C src/garnet-accel MKSDK="$MKSDK" GARNET_BOOTKC_LATEBIND=1 BUILD="$RUNNER_TEMP/accel-latebind" SIGN=0 all
           accel_bin="$RUNNER_TEMP/accel-latebind/GarnetAccel.kext/Contents/MacOS/GarnetAccel"
           test "$(python3 tools/dcn41/fpu_count.py "$OBJDUMP" "$accel_bin")" = "0"
-          ! "$NM" -u -arch x86_64 "$accel_bin" | grep -q 'IODTNVRAM.*sync'
+          no_nvram_sync "$accel_bin"
 
           # 3. Garnet.kext (GARNET_EMBED_FW=0 compilation + binary hygiene gates in AuxKC and BootKC modes)
           # Synthetic placeholder files satisfy gen-fw-manifest.py during CI-only compilation checks; never shipped.
@@ -106,7 +123,7 @@ jobs:
               BUILD="$bdir" \
               SIGN=0 \
               all check-kernel-fp check-dml21-kernel
-            ! "$NM" -u -arch x86_64 "$bdir/Garnet.kext/Contents/MacOS/Garnet" | grep -q 'IODTNVRAM.*sync'
+            no_nvram_sync "$bdir/Garnet.kext/Contents/MacOS/Garnet"
           done
 
       - name: Cache and fetch pinned Khronos Vulkan Headers
