@@ -861,6 +861,34 @@ void test_will_power_on_and_running_wake_decisions() {
            "HasPoweredOn without PSP sample does not clear quarantine when PSP was alive");
 }
 
+void test_s3_dcc_copy_mode_and_fallback_fail_closed() {
+    using namespace garnets3;
+
+    // Inline DCC chunks MUST use SDMA7 DMA even for < 64 KiB visible chunks and never BAR0 CPU.
+    expect(select_s3_vram_copy_mode(4096ull, true, true, true, /*dcc=*/true) == S3VramCopyMode::SdmaDma,
+           "4 KiB visible Inline DCC chunk requires SDMA7 DMA (no BAR0 CPU)");
+    expect(select_s3_vram_copy_mode(16ull << 20, true, true, true, /*dcc=*/true) == S3VramCopyMode::SdmaDma,
+           "16 MiB visible Inline DCC chunk uses SDMA7 DMA");
+    expect(select_s3_vram_copy_mode(4096ull, false, true, true, /*dcc=*/true) == S3VramCopyMode::SdmaDma,
+           "4 KiB high Inline DCC chunk uses SDMA7 DMA");
+    expect(select_s3_vram_copy_mode(4096ull, true, false, true, /*dcc=*/true) == S3VramCopyMode::Unavailable,
+           "Inline DCC chunk fails closed Unavailable when SDMA is not ready");
+    expect(select_s3_vram_copy_mode(100000ull, true, true, false, /*dcc=*/true) == S3VramCopyMode::Unavailable,
+           "unaligned Inline DCC chunk fails closed Unavailable");
+    expect(select_s3_vram_copy_mode(0ull, true, true, true, /*dcc=*/true) == S3VramCopyMode::Unavailable,
+           "zero-length Inline DCC chunk fails closed Unavailable");
+
+    // Non-DCC behavior preserved.
+    expect(select_s3_vram_copy_mode(4096ull, true, true, true, /*dcc=*/false) == S3VramCopyMode::Bar0CpuFallback,
+           "4 KiB non-DCC visible chunk keeps BAR0 CPU path");
+
+    // Inline DCC chunks MUST NEVER fall back to BAR0 CPU on any SDMA error.
+    expect(!s3_sdma_fallback_allowed(true, false, false, false, /*dcc=*/true),
+           "Inline DCC forbids BAR0 CPU fallback on SDMA error");
+    expect(s3_sdma_fallback_allowed(true, false, false, false, /*dcc=*/false),
+           "non-DCC visible chunk still permits BAR0 CPU fallback on setup error");
+}
+
 } // namespace
 
 int main() {
@@ -872,6 +900,7 @@ int main() {
     test_will_not_sleep_unwind_matrix();
     test_suspend_barrier_underflow_and_wake_pci_hardening();
     test_will_power_on_and_running_wake_decisions();
+    test_s3_dcc_copy_mode_and_fallback_fail_closed();
 
     if (gFail != 0) {
         std::fprintf(stderr, "garnet_s3_pm_test: %d/%d FAILED\n", gFail, gRun);

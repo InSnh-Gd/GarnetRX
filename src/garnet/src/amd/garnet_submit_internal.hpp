@@ -173,10 +173,12 @@ struct SubmitStampEntry {
 };
 
 struct S3EvictChunk {
-    IOBufferMemoryDescriptor *md   { nullptr };
-    uint64_t                  mc   { 0ull };
-    uint64_t                  size { 0ull };
-    bool                      hi   { false };
+    IOBufferMemoryDescriptor *md          { nullptr };
+    uint64_t                  mc          { 0ull };
+    uint64_t                  size        { 0ull };
+    bool                      hi          { false };
+    bool                      dcc         { false };
+    uint8_t                   dccMaxBlock { kSDMA7DccMaxBlock256B };
 };
 
 struct Session {
@@ -311,6 +313,7 @@ extern rdna4utcl2::VmidQuarantineTable gUtcl2Quarantine;
 extern uint64_t                        gFenceWinBaseMc;
 extern uint64_t                        gUmqGartBaseMc;
 extern uint64_t         gS3StageGartMc;
+extern uint64_t         gS3DccVramGartMc;
 extern uint64_t         gParkRootPa;
 extern VRAMAllocation   gParkRootVram;
 

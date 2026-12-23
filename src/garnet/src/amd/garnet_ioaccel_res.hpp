@@ -18,7 +18,8 @@
 namespace amdgpu {
 namespace ioaccel_res {
 
-using S3PushRangeFn = bool (*)(void *ctx, uint64_t mc, uint64_t size, bool hi);
+using S3PushRangeFn = bool (*)(void *ctx, uint64_t mc, uint64_t size, bool hi,
+                               bool dcc, uint8_t dccMaxBlock);
 
 // True when default-ON (unless garnet-ioaccel-res=0), GPU not hung, and offset prober is kValid.
 bool is_enabled();

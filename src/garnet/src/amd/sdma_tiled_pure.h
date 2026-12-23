@@ -105,6 +105,22 @@ inline bool build_sdma7_dcc_meta_config(const SDMATiledSubWindowOp &op, uint32_t
     return true;
 }
 
+// Encodes DW7 metadata config for GFX12 SDMA v7.0 COPY_LINEAR over a PTE.D=1 GART window.
+// - vramToSys=true  (S3 evict):   READ_CM(2) decompresses Inline DCC reads into linear SysMem.
+// - vramToSys=false (S3 restore): WRITE_CM(2) writes format-agnostic uncompressed DCC-tagged blocks.
+// Rejects dccMaxBlock > 2 (0=64B, 1=128B, 2=256B) fail-closed.
+inline bool build_sdma7_linear_dcc_meta_config(bool vramToSys, uint8_t dccMaxBlock,
+                                               uint32_t *outMeta) {
+    if (!outMeta || dccMaxBlock > kSDMA7DccMaxBlock256B) return false;
+    const uint32_t cmField = vramToSys
+        ? (kSDMA7DccReadCmDecompress << kSDMA7DccReadCmShift)
+        : (kSDMA7DccWriteCmUncompressed << kSDMA7DccWriteCmShift);
+    *outMeta = cmField |
+               ((static_cast<uint32_t>(dccMaxBlock) & 0x3u) << kSDMA7DccMaxComShift) |
+               (1u << kSDMA7DccMaxUcomShift);
+    return true;
+}
+
 // Encodes a 14-dword (uncompressed) or 15-dword (GFX12 Inline DCC) SDMA v7.0 COPY_TILED_SUB_WINDOW packet.
 // Bit layout matches Mesa ac_emit_sdma_copy_tiled_sub_window for SDMA_7_0.
 inline bool build_sdma7_tiled_sub_window_pkt_ex(const SDMATiledSubWindowOp &op,
