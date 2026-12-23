@@ -76,6 +76,21 @@ static float rt_target_gain(struct garnet_rt_slot *rt) {
 	return gain;
 }
 
+_Static_assert(kAudioChannelLabel_Left == 1 && kAudioChannelLabel_Right == 2 &&
+                   kAudioChannelLabel_Center == 3 && kAudioChannelLabel_LFEScreen == 4 &&
+                   kAudioChannelLabel_LeftSurround == 5 &&
+                   kAudioChannelLabel_RightSurround == 6 &&
+                   kAudioChannelLabel_RearSurroundLeft == 33 &&
+                   kAudioChannelLabel_RearSurroundRight == 34,
+               "channel label values in garnet_display_audio_hda_pure.h");
+
+/* Stereo uses the tag alone; more channels describe every slot. */
+static UInt32 channel_layout_size(uint32_t channels) {
+	const uint32_t described = (channels == 2u) ? 0u : channels;
+	return (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) +
+	                described * sizeof(AudioChannelDescription));
+}
+
 static AudioServerPlugInHostRef g_host = NULL;
 static _Atomic uint32_t g_ref_count = 0u;
 /* Lock order: g_hda_lock -> g_state_lock. Never perform HDA IOKit IPC under g_state_lock. */
@@ -1725,6 +1740,7 @@ static OSStatus GarnetAudio_GetPropertyDataSize(AudioServerPlugInDriverRef inDri
 		return kAudioHardwareBadObjectError;
 	}
 	const uint32_t rate_count = garnet_audio_enumerate_rates(dev->sample_rate_mask, NULL, 0u);
+	const uint32_t channels = dev->max_channels;
 	os_unfair_lock_unlock(&g_state_lock);
 
 	switch (kind) {
@@ -1781,7 +1797,7 @@ static OSStatus GarnetAudio_GetPropertyDataSize(AudioServerPlugInDriverRef inDri
 			*outDataSize = (UInt32)(2u * sizeof(UInt32));
 			return kAudioHardwareNoError;
 		case kAudioDevicePropertyPreferredChannelLayout:
-			*outDataSize = (UInt32)offsetof(AudioChannelLayout, mChannelDescriptions);
+			*outDataSize = channel_layout_size(channels);
 			return kAudioHardwareNoError;
 		default:
 			return kAudioHardwareUnknownPropertyError;
@@ -2178,16 +2194,21 @@ static OSStatus GarnetAudio_GetPropertyData(AudioServerPlugInDriverRef inDriver,
 			*outDataSize = (UInt32)(2u * sizeof(UInt32));
 			return kAudioHardwareNoError;
 		case kAudioDevicePropertyPreferredChannelLayout: {
-			const UInt32 needed = (UInt32)offsetof(AudioChannelLayout, mChannelDescriptions);
+			const UInt32 needed = channel_layout_size(snap.max_channels);
 			if (inDataSize < needed) {
 				return kAudioHardwareBadPropertySizeError;
 			}
 			AudioChannelLayout *layout = (AudioChannelLayout *)outData;
 			memset(layout, 0, needed);
-			layout->mChannelLayoutTag =
-			    (snap.max_channels == 2u)
-			        ? kAudioChannelLayoutTag_Stereo
-			        : (kAudioChannelLayoutTag_DiscreteInOrder | snap.max_channels);
+			if (snap.max_channels == 2u) {
+				layout->mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+			} else {
+				layout->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
+				layout->mNumberChannelDescriptions = snap.max_channels;
+				for (UInt32 i = 0u; i < snap.max_channels; ++i) {
+					layout->mChannelDescriptions[i].mChannelLabel = garnet_hda_channel_label(i);
+				}
+			}
 			*outDataSize = needed;
 			return kAudioHardwareNoError;
 		}

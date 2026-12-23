@@ -62,6 +62,22 @@ static inline uint32_t garnet_hda_zero_pcm(int16_t *dst, uint32_t dst_frames,
 	return frames;
 }
 
+// CoreAudio AudioChannelLabel of each HDMI/DP slot. The driver declares CTA-861
+// channel allocations 0x03, 0x0b and 0x13, which all start FL FR LFE FC.
+static inline uint32_t garnet_hda_channel_label(uint32_t index) {
+	static const uint32_t labels[8] = {
+		1u,  /* Left */
+		2u,  /* Right */
+		4u,  /* LFEScreen */
+		3u,  /* Center */
+		5u,  /* LeftSurround */
+		6u,  /* RightSurround */
+		33u, /* RearSurroundLeft */
+		34u, /* RearSurroundRight */
+	};
+	return index < 8u ? labels[index] : 0xffffffffu; /* Unknown */
+}
+
 // Per-frame gain change that crosses the full range in 5 ms.
 static inline float garnet_hda_volume_ramp_step(uint32_t sample_rate_hz) {
 	return 1.0f / ((float)(sample_rate_hz ? sample_rate_hz : 48000u) * 0.005f);
