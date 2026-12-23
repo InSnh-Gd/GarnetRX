@@ -835,7 +835,8 @@ void testFailClosedUhbrGatingAndZeroNonUhbrWrites() {
 		expect(r.status == rdna4modeset::kOk && !r.uhbrActive && !r.rolledBack,
 		       "DP 1.4 sink applyMode 4K@160Hz succeeds purely on 8b/10b HBR3+DSC");
 		expect(!mock.wroteDpcd(0x0108u, 0x02u), "DP 1.4 sink: NEVER writes DPCD 0x0108=0x02 (128b/132b)");
-		expect(!mock.wroteDpcdAddr(0x0021u), "DP 1.4 sink: NEVER writes DPCD 0x0021 (MSTM_CTRL)");
+		expect(!mock.wroteDpcdAddr(0x0111u), "DP 1.4 sink: NEVER writes DPCD 0x0111 (MSTM_CTRL)");
+		expect(!mock.wroteDpcdAddr(0x0021u), "DP 1.4 sink: NEVER writes DPCD 0x0021 (read-only MSTM_CAP)");
 		expect(!mock.wroteAnyAbsRange(kSeg2 + rdna4uhbr::kSeg2DpStreamEnc0ClkCntl,
 		                              kSeg2 + rdna4uhbr::kSeg2DpDphySym320TpConfig + 3u * rdna4uhbr::kSeg2HpoStride),
 		       "DP 1.4 sink: ZERO writes to HPO / DP_SYM32_ENC / DP_DPHY_SYM32 / APG / VPG5..8");
@@ -926,7 +927,8 @@ void test128b132bTrainingAndPayloadMath() {
 		const uint32_t hblankSym = computeHblankMinSymbolWidth(t160, 10u, false, 0u, kDpLinkRateUhbr20, 4u);
 		expect(programUhbrPayload(hpoHw, out, 0u, 1u, pp, hblankSym),
 		       "programUhbrPayload writes MSTM_CTRL, 0x2C0/0x1C0..0x1C2, SAT_VC0, SAT_UPDATE, ACT, VC_RATE");
-		expect(mock.wroteDpcd(0x0021u, 0x01u), "Mandatory SST MST framing DPCD 0x0021=1 written");
+		expect(mock.wroteDpcd(0x0111u, 0x01u), "Mandatory SST MST framing DPCD 0x0111=1 written");
+		expect(!mock.wroteDpcdAddr(0x0021u), "read-only MSTM_CAP (0x0021) is never written");
 		expect(mock.wroteDpcd(0x01c0u, 0x01u) && mock.dpcd[0x01c1u] == 1u && mock.dpcd[0x01c2u] == pp.slots,
 		       "DPCD payload table 0x01C0..0x01C2 allocated VCID=1 start=1 slots=pp.slots");
 		expect(((mock.regs[kSeg2 + kSeg2DpDphySym320SatVc0 + 1u * kSeg2HpoStride] >> 8) & 0x7fu) == pp.slots,
@@ -953,14 +955,20 @@ void test128b132bTrainingAndPayloadMath() {
 		(void)trainUhbrLink(hpoHw, out, dpcd, kDpLinkRateUhbr20, 4u, 0u, 1u);
 		const size_t mark = mock.dpcdWriteLog.size();
 		(void)rdna4modeset::trainDpLink(hw, out, dpcd, 0x1eu, 4u, false);
-		size_t transparentAt = SIZE_MAX, linkCfgAt = SIZE_MAX;
+		size_t transparentAt = SIZE_MAX, linkCfgAt = SIZE_MAX, mstOffAt = SIZE_MAX;
 		for (size_t i = mark; i < mock.dpcdWriteLog.size(); ++i) {
 			const auto &kv = mock.dpcdWriteLog[i];
 			if (kv.first == 0xf0003u && kv.second == 0x55u && transparentAt == SIZE_MAX) transparentAt = i;
+			if (kv.first == 0x0111u && kv.second == 0x00u && mstOffAt == SIZE_MAX) mstOffAt = i;
 			if (kv.first == 0x0100u && linkCfgAt == SIZE_MAX) linkCfgAt = i;
 		}
 		expect(linkCfgAt != SIZE_MAX && transparentAt < linkCfgAt,
 		       "8b/10b training writes 0xF0003=0x55 before the link configuration");
+		expect(mstOffAt < linkCfgAt, "8b/10b training clears MSTM_CTRL (0x0111) before the link configuration");
+		mock.dpcdWriteLog.clear();
+		teardownHpoToDio(hpoHw, out, 0u, 1u, 0u, /*resetDpcdTo8b10b=*/true);
+		expect(mock.wroteDpcd(0x0111u, 0x00u) && !mock.wroteDpcdAddr(0x0021u),
+		       "HPO teardown clears MSTM_CTRL at 0x0111");
 
 		MockUhbrDcn plain;
 		plain.initLiveDio4k60();

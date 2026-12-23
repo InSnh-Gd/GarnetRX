@@ -87,7 +87,7 @@ constexpr uint32_t kOtgOutMuxDio              = 0u;
 constexpr uint32_t kOtgOutMuxHpoDp            = 2u;
 
 // DPCD addresses for 128b/132b LT and SST MST-framed payload allocation
-constexpr uint32_t kDpcdMstmCtrl              = 0x0021u;
+constexpr uint32_t kDpcdMstmCtrl              = 0x0111u; // 0x0021 is the read-only MSTM_CAP
 constexpr uint32_t kDpcdLinkBwSet             = 0x0100u;
 constexpr uint32_t kDpcdLaneCountSet          = 0x0101u;
 constexpr uint32_t kDpcdTrainingPatternSet    = 0x0102u;
@@ -583,7 +583,7 @@ __attribute__((noinline)) inline bool programUhbrPayload(const HpoHw &hw, const 
 	const uint32_t loff = le * kSeg2HpoStride;
 	const uint32_t soff = se * kSeg2HpoStride;
 
-	// 1. Sink DPCD: MSTM_CTRL (0x0021) = 1 (SST MST-framed), clear 0x02C0, write 0x01C0..0x01C2.
+	// 1. Sink DPCD: MSTM_CTRL (0x0111) = 1 (SST MST-framed), clear 0x02C0, write 0x01C0..0x01C2.
 	const uint8_t mstmEn = 0x01u;
 	const uint8_t clrUpd = 0x01u;
 	const uint8_t alloc[3] = { 1u, 1u, static_cast<uint8_t>(plan.slots) }; // VCID=1, start=1, count=slots
