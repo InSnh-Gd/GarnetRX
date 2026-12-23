@@ -356,12 +356,12 @@ IoSurfaceImportPlan plan_iosurface_import(const NativeSurfaceContext &surf_ctx,
         plan.diagnostic = "unsupported Metal pixel format or BPE mismatch";
         return plan;
     }
-    if (desc.enforce_x6000_whitelist &&
-        !is_x6000_displayable_fourcc(desc.fourcc, desc.bytes_per_elem)) {
+    if (desc.enforce_displayable_fourcc &&
+        !is_displayable_scanout_fourcc(desc.fourcc, desc.bytes_per_elem)) {
         plan.path = IoSurfaceBackingPath::HostImport;
         plan.reject_reason = IoSurfaceImportReject::UnsupportedFormat;
         plan.linear_fallback = true;
-        plan.diagnostic = "FourCC not in X6000 displayable whitelist; routing to host_import";
+        plan.diagnostic = "FourCC not in displayable scanout whitelist; routing to host_import";
         return plan;
     }
 

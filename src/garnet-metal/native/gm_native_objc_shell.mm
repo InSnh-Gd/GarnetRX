@@ -1797,7 +1797,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
     return res;
 }
 
-/* SkyLight / WindowServer / X6000 alignment selectors (docs/INVARIANTS.md). */
+/* SkyLight / WindowServer alignment selectors (docs/INVARIANTS.md). */
 - (NSUInteger)iosurfaceTextureAlignmentBytes {
     return static_cast<NSUInteger>(gm::native::mtl::native_iosurface_texture_alignment_bytes(false));
 }

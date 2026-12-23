@@ -856,24 +856,24 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     CHECK(!native_iosurface_zerocopy_ready(true, nullptr));
     CHECK(!native_iosurface_zerocopy_ready(true, "1"));
 
-    /* 2. X6000 Displayable FourCC whitelist (7 allowed + non-whitelist rejected). */
+    /* 2. Displayable FourCC whitelist (7 allowed + non-whitelist rejected). */
     const uint32_t allowed4[6] = {
         kIosFourccARGB, kIosFourccXRGB, kIosFourccBGRA,
         kIosFourccBGRX, kIosFourccL10R, kIosFourccW30R,
     };
     for (uint32_t fcc : allowed4) {
-        CHECK(is_x6000_displayable_fourcc(fcc, 4u));
-        CHECK(!is_x6000_displayable_fourcc(fcc, 8u));
+        CHECK(is_displayable_scanout_fourcc(fcc, 4u));
+        CHECK(!is_displayable_scanout_fourcc(fcc, 8u));
         CHECK(resolve_dcn_scanout_format(fcc, 4u).scanout_eligible);
     }
-    CHECK(is_x6000_displayable_fourcc(kIosFourccRGhA, 8u));
-    CHECK(!is_x6000_displayable_fourcc(kIosFourccRGhA, 4u));
-    CHECK(!is_x6000_displayable_fourcc(kIosFourccRGBA, 4u));
-    CHECK(!is_x6000_displayable_fourcc(kIosFourccAB30, 4u));
-    CHECK(!is_x6000_displayable_fourcc(kIosFourccNV12_420v, 1u));
-    CHECK(!is_x6000_displayable_fourcc(0x52382020u /* 'R8  ' */, 1u));
+    CHECK(is_displayable_scanout_fourcc(kIosFourccRGhA, 8u));
+    CHECK(!is_displayable_scanout_fourcc(kIosFourccRGhA, 4u));
+    CHECK(!is_displayable_scanout_fourcc(kIosFourccRGBA, 4u));
+    CHECK(!is_displayable_scanout_fourcc(kIosFourccAB30, 4u));
+    CHECK(!is_displayable_scanout_fourcc(kIosFourccNV12_420v, 1u));
+    CHECK(!is_displayable_scanout_fourcc(0x52382020u /* 'R8  ' */, 1u));
 
-    /* 3. protectionOptions rejection, X6000 whitelist routing, plane_count > 1, F_WRITABLE vs PTE. */
+    /* 3. protectionOptions rejection, scanout whitelist routing, plane_count > 1, F_WRITABLE vs PTE. */
     const rdna4_sku_profile_t *sku = rdna4_get_sku_profile(static_cast<rdna4_sku_id_t>(0));
     CHECK(sku != nullptr);
     NativeSurfaceContext ctx;
@@ -893,12 +893,12 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     CHECK(p_prot.path == IoSurfaceBackingPath::Rejected &&
           p_prot.reject_reason == IoSurfaceImportReject::ProtectedSurface);
 
-    IoSurfaceDesc non_x6000 = prot;
-    non_x6000.protection_options = 0u;
-    non_x6000.fourcc = kIosFourccRGBA;
-    non_x6000.mtl_format = PixelFormat::RGBA8Unorm;
-    non_x6000.enforce_x6000_whitelist = true;
-    const IoSurfaceImportPlan p_non_wl = plan_iosurface_import(ctx, non_x6000);
+    IoSurfaceDesc non_displayable = prot;
+    non_displayable.protection_options = 0u;
+    non_displayable.fourcc = kIosFourccRGBA;
+    non_displayable.mtl_format = PixelFormat::RGBA8Unorm;
+    non_displayable.enforce_displayable_fourcc = true;
+    const IoSurfaceImportPlan p_non_wl = plan_iosurface_import(ctx, non_displayable);
     CHECK(p_non_wl.path == IoSurfaceBackingPath::HostImport &&
           p_non_wl.reject_reason == IoSurfaceImportReject::UnsupportedFormat);
 
@@ -920,7 +920,7 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     ro_tex.protection_options = 0u;
     ro_tex.mtl_usage = kMtlTexUsageShaderRead;
     ro_tex.prefer_dcc_128b = true;
-    ro_tex.enforce_x6000_whitelist = true;
+    ro_tex.enforce_displayable_fourcc = true;
     const IoSurfaceImportPlan p_ro = plan_iosurface_import(ctx, ro_tex);
     CHECK(p_ro.path == IoSurfaceBackingPath::IoAccelVram &&
           !p_ro.kernel_writable && p_ro.gpu_pte_writable &&

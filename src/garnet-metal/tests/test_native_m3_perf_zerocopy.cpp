@@ -1540,20 +1540,20 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
     CHECK(native_iosurface_zerocopy_ready(false, "1"), "ZeroCopyGate: non-WS =1 ON");
     CHECK(!native_iosurface_zerocopy_ready(true, "1"), "ZeroCopyGate: WindowServer always OFF");
 
-    /* 2. X6000 Displayable FourCC whitelist (7 allowed + non-whitelist rejected). */
+    /* 2. Displayable FourCC whitelist (7 allowed + non-whitelist rejected). */
     const uint32_t wl4[6] = {
         kIosFourccARGB, kIosFourccXRGB, kIosFourccBGRA,
         kIosFourccBGRX, kIosFourccL10R, kIosFourccW30R,
     };
     bool wl_ok = true;
     for (uint32_t fcc : wl4) {
-        wl_ok = wl_ok && is_x6000_displayable_fourcc(fcc, 4u) && !is_x6000_displayable_fourcc(fcc, 8u);
+        wl_ok = wl_ok && is_displayable_scanout_fourcc(fcc, 4u) && !is_displayable_scanout_fourcc(fcc, 8u);
     }
-    CHECK(wl_ok && is_x6000_displayable_fourcc(kIosFourccRGhA, 8u) &&
-              !is_x6000_displayable_fourcc(kIosFourccRGhA, 4u) &&
-              !is_x6000_displayable_fourcc(kIosFourccRGBA, 4u) &&
-              !is_x6000_displayable_fourcc(kIosFourccNV12_420v, 1u),
-          "ZeroCopyX6000: 7-format displayable FourCC whitelist exact");
+    CHECK(wl_ok && is_displayable_scanout_fourcc(kIosFourccRGhA, 8u) &&
+              !is_displayable_scanout_fourcc(kIosFourccRGhA, 4u) &&
+              !is_displayable_scanout_fourcc(kIosFourccRGBA, 4u) &&
+              !is_displayable_scanout_fourcc(kIosFourccNV12_420v, 1u),
+          "ZeroCopyScanout: 7-format displayable FourCC whitelist exact");
     CHECK(ioaccel_import_kernel_writable(kMtlTexUsageUnknown) &&
               !ioaccel_import_kernel_writable(kMtlTexUsageShaderRead) &&
               ioaccel_import_kernel_writable(kMtlTexUsageShaderWrite) &&
@@ -1707,7 +1707,7 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               IoSurfaceBackingPath::HostImport, 4096ull * 1024ull, 1024u, 4u, 0x100000ull),
           "HostImportFallback: non-Rejected page/256B/bpe aligned <= 256 MiB allowed");
 
-    /* 7. SkyLight / X6000 alignment query helpers. */
+    /* 7. SkyLight / WindowServer alignment query helpers. */
     CHECK(gm::native::mtl::native_iosurface_texture_alignment_bytes(false) == 16u &&
               gm::native::mtl::native_iosurface_texture_alignment_bytes(true) == 16u,
           "Alignment: iosurfaceTextureAlignmentBytes == 16 (RW & RO)");

@@ -59,8 +59,8 @@ inline bool native_iosurface_zerocopy_ready(bool is_windowserver, const char *en
     return env_override && env_override[0] == '1' && env_override[1] == '\0';
 }
 
-/* X6000 Displayable FourCC whitelist for ioaccel_vram zero-copy scanout. */
-constexpr bool is_x6000_displayable_fourcc(uint32_t fourcc, uint32_t bpe) {
+/* Displayable FourCC whitelist for ioaccel_vram zero-copy scanout. */
+constexpr bool is_displayable_scanout_fourcc(uint32_t fourcc, uint32_t bpe) {
     if (bpe == 8u) {
         return fourcc == kIosFourccRGhA;
     }
@@ -240,7 +240,7 @@ struct IoSurfaceDesc {
     bool        allow_tiled        = true;
     bool        allow_dcc          = true;
     bool        prefer_dcc_128b    = false;
-    bool        enforce_x6000_whitelist = false;
+    bool        enforce_displayable_fourcc = false;
     bool        mutable_format     = false;
     bool        has_srgb_partner   = false;
 };

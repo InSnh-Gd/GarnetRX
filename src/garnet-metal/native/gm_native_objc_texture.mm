@@ -418,7 +418,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         iosDesc.allow_tiled = zeroCopyOn;
         iosDesc.allow_dcc = zeroCopyOn;
         iosDesc.prefer_dcc_128b = zeroCopyOn;
-        iosDesc.enforce_x6000_whitelist = zeroCopyOn;
+        iosDesc.enforce_displayable_fourcc = zeroCopyOn;
         iosDesc.protection_options = query_iosurface_protection_options(surface);
 
         if (core->surfaceCtxReady) {
