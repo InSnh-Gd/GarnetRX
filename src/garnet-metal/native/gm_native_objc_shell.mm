@@ -283,6 +283,10 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     return self;
 }
 
+- (instancetype)init {
+    return [self initLiveWithError:nil];
+}
+
 - (void)dealloc {
     /* _core is released via shared_ptr so in-flight buffers/queues stay safe. */
     _core.reset();

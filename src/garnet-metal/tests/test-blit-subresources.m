@@ -177,7 +177,8 @@ int main(int argc, const char *argv[]) {
                     if (!device && error) fail(error.description);
                 } else {
                     device = [[cls alloc] init];
-                    ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+                    if ([(id)device respondsToSelector:sel_registerName("initLimits")])
+                        ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
                 }
             }
             id<MTLCommandQueue> queue = [device newCommandQueue];

@@ -29,7 +29,8 @@ static double seconds(void) {
 }
 
 static void compileAndExecute(id<MTLDevice> device) {
-    ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+    if ([(id)device respondsToSelector:sel_registerName("initLimits")])
+        ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
     NSError *error = nil;
     double start = seconds();
     id<MTLLibrary> library = [device newLibraryWithSource:

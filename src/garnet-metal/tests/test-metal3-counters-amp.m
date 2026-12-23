@@ -119,7 +119,7 @@ int main(int argc, const char **argv) {
         if (![dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary] ||
             ![dev supportsCounterSampling:MTLCounterSamplingPointAtDispatchBoundary] ||
             ![dev supportsCounterSampling:MTLCounterSamplingPointAtBlitBoundary] ||
-            [dev supportsCounterSampling:MTLCounterSamplingPointAtDrawBoundary] ||
+            ![dev supportsCounterSampling:MTLCounterSamplingPointAtDrawBoundary] ||
             [dev supportsCounterSampling:MTLCounterSamplingPointAtTileDispatchBoundary]) {
             fprintf(stderr, "COUNTERS_AMP_FAIL unexpected supportsCounterSampling matrix\n");
             return 1;

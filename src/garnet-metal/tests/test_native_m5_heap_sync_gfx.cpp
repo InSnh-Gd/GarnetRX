@@ -442,6 +442,17 @@ static int test_depth24_msaa_resolve_and_gfx_packets() {
            GM_NATIVE_DB_RC_PS_INVOKE_DIS) == 0u);
     CHECK(ctx_val(GM_NATIVE_R_028654_SPI_SHADER_COL_FORMAT) == 4u);
 
+    /* A shader writing attachments 0 and 2 exports two packed colors, whatever else is bound. */
+    pso.spi_shader_col_format = 0x904u;
+    CHECK(gm_native_gfx_encoder_set_pipeline(&enc, &pso));
+    CHECK(ctx_val(GM_NATIVE_R_028654_SPI_SHADER_COL_FORMAT) == 0x94u);
+    CHECK(ctx_val(GM_NATIVE_R_028854_CB_SHADER_MASK) == 0xF0Fu);
+    gm_native_gfx_blend_state_t mrt_blends[GM_NATIVE_MAX_COLOR_TARGETS] = {};
+    for (auto &bl : mrt_blends) bl.write_mask = 0xFu;
+    CHECK(gm_native_gfx_encoder_set_blend_states(&enc, mrt_blends, 0x7u));
+    CHECK(ctx_val(GM_NATIVE_R_028850_CB_TARGET_MASK) == 0xFFFu);
+    CHECK(ctx_val(GM_NATIVE_R_028854_CB_SHADER_MASK) == 0xF0Fu);
+
     /* Tiled color target must reject non-64KiB-aligned VA and accept 64KiB-aligned VA. */
     gm_native_gfx_color_target_t ct = {};
     ct.enabled = true;

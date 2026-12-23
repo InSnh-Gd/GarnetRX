@@ -1,0 +1,252 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_objc_render_encoder_internal.h - Render encoder state shared by
+ * the encoder and its categories.
+ */
+#ifndef GARNET_METAL_NATIVE_GM_NATIVE_OBJC_RENDER_ENCODER_INTERNAL_H
+#define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_RENDER_ENCODER_INTERNAL_H
+
+#import "gm_native_objc_render_internal.h"
+#import "gm_native_objc_counters.h"
+#import "gm_native_objc_mesh.h"
+#import "gm_native_objc_objects_internal.h"
+#import "gm_native_objc_sync.h"
+#import "gm_native_objc_tile.h"
+
+#include "gm_native_mtl_heap_sync_state.h"
+#include "gm_native_render_arena.h"
+
+#include <array>
+#include <vector>
+
+namespace gm::native::render_detail {
+
+struct StageBindSlot {
+    GarnetNativeBuffer *buffer = nil;
+    uint64_t baseVA = 0ull;
+    uint64_t effectiveVA = 0ull;
+    uint64_t length = 0ull;
+    bool isTransient = false;
+};
+
+struct RecordedColorTarget {
+    GarnetNativeTexture *texture = nil;
+    NSUInteger level = 0;
+    NSUInteger slice = 0;
+    GarnetNativeTexture *resolveTexture = nil;
+    NSUInteger resolveLevel = 0;
+    NSUInteger resolveSlice = 0;
+    bool needsResolve = false;
+    MTLLoadAction loadAction = MTLLoadActionDontCare;
+    MTLStoreAction storeAction = MTLStoreActionDontCare;
+    MTLClearColor clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+    bool enabled = false;
+};
+
+/* A depth or stencil resolve, or a y-inverted colour resolve, run as its own pass after this one. */
+struct RecordedResolve {
+    GarnetNativeTexture *texture = nil;
+    NSUInteger level = 0;
+    NSUInteger slice = 0;
+    NSUInteger filter = 0; /* MTLMultisampleDepthResolveFilter / StencilResolveFilter */
+    bool yInvert = false;
+};
+
+/* Turns MTLDrawPatchIndirectArguments into hardware draw arguments ahead of the pass. */
+struct PatchPrepass {
+    GarnetNativeBuffer *args = nil;
+    NSUInteger argsOffset = 0;
+    GarnetNativeBuffer *out = nil;
+    uint32_t controlPoints = 0;
+    uint32_t maxPatches = 0;
+    uint32_t maxInstances = 0;
+    bool indexed = false;
+};
+
+struct RecordedDraw {
+    GarnetNativeRenderPipelineState *pipeline = nil;
+    GarnetNativeMeshRenderPipelineState *meshPipeline = nil;
+    GarnetNativeTileRenderPipelineState *tilePipeline = nil;
+    GarnetNativeCounterSampleBuffer *sampleBuffer = nil;
+    NSUInteger sampleIndex = 0u;
+    uint32_t occlusionQueryIndex = 0u;
+    gm::native::NativeGfxDrawCall call;
+    gm_native_gfx_viewport_t viewport = {};
+    gm_native_gfx_scissor_t scissor = {};
+    gm_native_gfx_raster_state_t raster = {};
+    gm_native_gfx_depth_stencil_state_t depthStencil = {};
+    float blendConstants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool hasBlendConstants = false;
+
+    uint64_t vsBindVer = 0ull;
+    uint64_t fsBindVer = 0ull;
+    uint64_t objBindVer = 0ull;
+    uint64_t vsBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
+    uint32_t vsBufLens[gm::native::mtl::kMaxBufferBindings] = {};
+    uint32_t vsStrides[gm::native::mtl::kMaxBufferBindings] = {}; /* dynamic vertex strides */
+    uint64_t fsBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
+    uint32_t fsBufLens[gm::native::mtl::kMaxBufferBindings] = {};
+    uint64_t objBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
+    uint32_t objBufLens[gm::native::mtl::kMaxBufferBindings] = {};
+    gm::native::RenderSliceRange vsTextures;
+    gm::native::RenderSliceRange fsTextures;
+    gm::native::RenderSliceRange objTextures;
+    gm::native::RenderSliceRange vsSamplers;
+    gm::native::RenderSliceRange fsSamplers;
+    gm::native::RenderSliceRange objSamplers;
+    gm::native::RenderSliceRange retainedBuffers;
+    uint32_t ampCount = 1u;
+    gm::native::mtl::VertexAmpViewMapping ampMappings[gm::native::mtl::kMaxVertexAmpCount] = {};
+    gm::native::RenderSliceRange extraViewports;
+    gm::native::RenderSliceRange extraScissors;
+};
+
+struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoolsHolder {
+    std::vector<RecordedDraw> draws;
+    gm::native::FlatSlicePool<std::pair<uint32_t, GarnetNativeTexture *>> texPool;
+    gm::native::FlatSlicePool<std::pair<uint32_t, GarnetNativeSamplerState *>> sampPool;
+    gm::native::FlatSlicePool<GarnetNativeBuffer *> bufPool;
+    gm::native::FlatSlicePool<gm_native_gfx_viewport_t> vpPool;
+    gm::native::FlatSlicePool<gm_native_gfx_scissor_t> scPool;
+    std::vector<gm::native::NativeGfxDrawCall> scratchMainDraws;
+    gm::native::NativeGfxRenderPassSpec batchSpec;
+
+    RenderEncoderPools() {
+        draws.reserve(1024u);
+        texPool.reserve(2048u);
+        sampPool.reserve(2048u);
+        bufPool.reserve(4096u);
+        vpPool.reserve(64u);
+        scPool.reserve(64u);
+        scratchMainDraws.reserve(1024u);
+        batchSpec.subpasses.reserve(8u);
+    }
+
+    void clear_keep_capacity() {
+        draws.clear();
+        texPool.clear();
+        sampPool.clear();
+        bufPool.clear();
+        vpPool.clear();
+        scPool.clear();
+        scratchMainDraws.clear();
+        for (auto &sp : batchSpec.subpasses) {
+            sp.draws.clear();
+            sp.color_targets.clear();
+        }
+        batchSpec.subpasses.clear();
+        batchSpec.color_targets.clear();
+        batchSpec.draws.clear();
+        batchSpec.start_timestamps.clear();
+        batchSpec.end_timestamps.clear();
+        batchSpec.waits.clear();
+        batchSpec.signals.clear();
+    }
+};
+
+} // namespace gm::native::render_detail
+
+using gm::native::render_detail::RecordedColorTarget;
+using gm::native::render_detail::RenderEncoderPools;
+using gm::native::render_detail::StageBindSlot;
+
+@interface GarnetNativeRenderCommandEncoder () {
+@public
+
+    GarnetNativeCommandBuffer *_cmdBuf;
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    uint32_t _targetW;
+    uint32_t _targetH;
+    uint32_t _targetSamples;
+    uint32_t _rtArrayLen;
+    std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> _colors;
+    GarnetNativeTexture *_depthTex;
+    uint32_t _depthSlice;
+    MTLLoadAction _depthLoad;
+    MTLStoreAction _depthStore;
+    double _clearDepth;
+    GarnetNativeTexture *_stencilTex;
+    uint32_t _stencilSlice;
+    MTLLoadAction _stencilLoad;
+    MTLStoreAction _stencilStore;
+    uint32_t _clearStencil;
+    std::vector<std::pair<GarnetNativeFence *, uint64_t>> _pendingUpdateFences;
+
+    GarnetNativeRenderPipelineState *_pipeline;
+    GarnetNativeMeshRenderPipelineState *_meshPipeline;
+    GarnetNativeTileEncoderState *_tileState;
+    gm_native_gfx_viewport_t _viewport;
+    gm_native_gfx_viewport_t _viewports[gm::native::mtl::kMaxRenderViewports];
+    uint32_t _viewportCount;
+    gm_native_gfx_scissor_t _scissor;
+    gm_native_gfx_scissor_t _scissors[gm::native::mtl::kMaxRenderViewports];
+    uint32_t _scissorCount;
+    uint32_t _ampCount;
+    gm::native::mtl::VertexAmpViewMapping _ampMappings[gm::native::mtl::kMaxVertexAmpCount];
+    gm_native_gfx_raster_state_t _raster;
+    gm_native_gfx_depth_stencil_state_t _depthStencil;
+    float _blendConst[4];
+    bool _hasBlendConst;
+
+    StageBindSlot _vsBuffers[gm::native::mtl::kMaxBufferBindings];
+    StageBindSlot _fsBuffers[gm::native::mtl::kMaxBufferBindings];
+    StageBindSlot _objBuffers[gm::native::mtl::kMaxBufferBindings];
+    uint32_t _objTgMemBytes[gm::native::mtl::kMaxBufferBindings];
+    GarnetNativeTexture *_vsTextures[gm::native::mtl::kGfx12MaxTexBindings];
+    GarnetNativeTexture *_fsTextures[gm::native::mtl::kGfx12MaxTexBindings];
+    GarnetNativeTexture *_objTextures[gm::native::mtl::kGfx12MaxTexBindings];
+    GarnetNativeSamplerState *_vsSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
+    GarnetNativeSamplerState *_fsSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
+    GarnetNativeSamplerState *_objSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
+    uint64_t _vsBindVer;
+    uint64_t _fsBindVer;
+    uint64_t _objBindVer;
+
+    std::shared_ptr<RenderEncoderPools> _pools;
+    std::vector<gm::native::mtl::PassSampleRequest> _startSampleTimestamps;
+    std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
+    GarnetNativeBuffer *_visResultBuffer;
+    std::vector<gm::native::mtl::OcclusionQueryRecord> _occQueries;
+    bool _occQueryActive;
+    uint32_t _occCurrentQueryIdx;
+    bool _occCurrentEmittedBegin;
+    BOOL _ended;
+    uint32_t _vsStrides[gm::native::mtl::kMaxBufferBindings];
+    bool _restartOverride;
+    bool _restartEnabled;
+    uint32_t _restartIndex;
+    gm::native::render_detail::RecordedResolve _depthResolve;
+    gm::native::render_detail::RecordedResolve _stencilResolve;
+    std::vector<gm::native::render_detail::PatchPrepass> _patchPrepasses;
+    bool _colorResolveYInvert[gm::native::mtl::kGfx12MaxColorTargets];
+}
+- (void)setObjectSamplerState:(nullable id)sampler atIndex:(NSUInteger)index;
+- (void)setObjectVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)index;
+- (void)setObjectIntersectionFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)index;
+- (void)setMeshSamplerState:(nullable id)sampler atIndex:(NSUInteger)index;
+- (void)setMeshVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)index;
+- (void)setMeshIntersectionFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)index;
+- (BOOL)gmValidStageBufferIndex:(NSUInteger)index;
+- (uint32_t)gmMaxAmplificationRtSlices;
+- (BOOL)gmValidateAmpForCurrentDraw;
+- (void)gmEnsureOcclusionBeginEmitted;
+- (void)gmSnapshotDraw:(gm::native::render_detail::RecordedDraw &)d
+           extraRetain:(nullable GarnetNativeBuffer *)extraBuf;
+@end
+
+@interface GarnetNativeRenderCommandEncoder (Resolve)
+/* Checks a resolve destination against its multisample source; records an error on mismatch. */
+- (BOOL)gmValidResolveTarget:(GarnetNativeTexture *)target level:(NSUInteger)level
+                       slice:(NSUInteger)slice source:(GarnetNativeTexture *)source;
+/* Encodes the depth, stencil and y-inverted colour resolves once the main pass is recorded. */
+- (void)gmEncodeSeparateResolves:(uint32_t)layers;
+@end
+
+@interface GarnetNativeRenderCommandEncoder (PatchPrepass)
+/* Encodes the queued compute prepasses; the render pass itself is appended afterwards. */
+- (void)gmEncodePatchPrepasses;
+@end
+
+#endif

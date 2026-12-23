@@ -755,8 +755,29 @@ int test_vertex_amplification_gate_and_validation() {
 
 } // namespace
 
+/* GPU linear placement: the smallest mip first, one pitch per level. */
+static int test_hw_linear_mip_layout() {
+    TexDescInput in;
+    in.texture_type = static_cast<uint64_t>(MtlTextureType::Tex2D);
+    in.pixel_format = 70u; /* RGBA8Unorm */
+    in.width = 2; in.height = 2; in.mipmap_levels = 2;
+    ValidatedTexDesc desc;
+    std::string err;
+    CHECK(validate_texture_desc(in, 0, desc, err) == MtlStatus::Ok);
+    LinearTexLayout layout;
+    CHECK(compute_linear_texture_layout(desc, kGfx12LinearRowAlign, layout, err) == MtlStatus::Ok);
+    const uint64_t offsets[2] = {256u, 0u};
+    const uint32_t pitches[2] = {64u, 32u};
+    apply_hw_linear_layout(layout, desc, offsets, pitches, 768u);
+    CHECK(layout.mips[0].byte_offset == 256u && layout.mips[0].pitch_bytes == 256u);
+    CHECK(layout.mips[1].byte_offset == 0u && layout.mips[1].pitch_bytes == 128u);
+    CHECK(layout.slice_stride_bytes == 768u && layout.total_bytes == 768u);
+    return 0;
+}
+
 int main() {
     int rc = 0;
+    rc |= test_hw_linear_mip_layout();
     rc |= test_format_traits_and_mappings();
     rc |= test_texture_desc_validation_all_types();
     rc |= test_linear_layout_region_cpu_roundtrip();

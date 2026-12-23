@@ -413,9 +413,11 @@ static void test_multi_pso_cb_blend_updates() {
         GM_NATIVE_BLEND_ONE, GM_NATIVE_BLEND_SRC1_ALPHA, GM_NATIVE_BLEND_OP_ADD, 0x3u
     };
 
-    const gm_native_gfx_pipeline_state_t pso_a = make_pso(0x100000ull, 0x200000ull);
-    const gm_native_gfx_pipeline_state_t pso_b = make_pso(0x300000ull, 0x400000ull);
-    const gm_native_gfx_pipeline_state_t pso_c = make_pso(0x500000ull, 0x600000ull);
+    gm_native_gfx_pipeline_state_t pso_a = make_pso(0x100000ull, 0x200000ull);
+    gm_native_gfx_pipeline_state_t pso_b = make_pso(0x300000ull, 0x400000ull);
+    gm_native_gfx_pipeline_state_t pso_c = make_pso(0x500000ull, 0x600000ull);
+    pso_a.spi_shader_col_format = pso_b.spi_shader_col_format = 0x4u;
+    pso_c.spi_shader_col_format = 0x44u; /* both dual-source outputs */
 
     gm_native_gfx_color_target_t ct = {};
     ct.enabled = true;

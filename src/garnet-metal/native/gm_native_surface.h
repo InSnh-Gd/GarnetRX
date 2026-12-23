@@ -223,6 +223,9 @@ struct NativeSurfaceLayout {
     uint8_t           hiz_alignment_log2  = 0;
     bool              valid           = false;
 
+    /* Per-level placement inside a slice of a linear surface; pitch is in blocks. */
+    void linear_level(uint32_t level, uint64_t &offset, uint32_t &pitch) const;
+
     const struct radeon_surf *radeon_surface() const;
     struct radeon_surf *radeon_surface_mut();
 
@@ -334,6 +337,13 @@ public:
                                 uint32_t out_desc[8],
                                 std::string &out_error) const;
 
+    /* Typed buffer view (V#, 4 DW, rest zero): texture_buffer accesses are buffer instructions. */
+    bool build_buffer_texture_descriptor(PixelFormat format,
+                                         uint64_t gpu_va,
+                                         uint64_t elements,
+                                         uint32_t out_desc[8],
+                                         std::string &out_error) const;
+
     /* Materialize GFX12 4-DW SQ_IMG_SAMP descriptor via Mesa ac_descriptors. */
     bool build_sampler_descriptor(const NativeSamplerDesc &desc,
                                   uint32_t out_desc[4],
@@ -373,6 +383,10 @@ public:
               uint32_t stride_dwords,
               const uint32_t *sentinel_desc,
               std::string &out_error);
+
+    /* Move to a larger backing. Indices stay valid; the caller keeps the old backing alive for
+     * work already submitted with its address. */
+    bool grow(uint32_t *cpu_backing, uint64_t gpu_va, uint32_t heap_count);
 
     bool alloc_slot(uint32_t &out_index);
     bool write_descriptor(uint32_t index, const uint32_t *desc_dwords);

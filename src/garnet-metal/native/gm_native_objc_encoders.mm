@@ -1150,6 +1150,8 @@ struct SlotBinding {
     _endSampleTimestamps = std::move(endSamples);
 }
 
+- (GarnetNativeCommandBuffer *)gmLiveCommandBuffer { return _ended ? nil : _cmdBuf; }
+
 - (void)copyFromBuffer:(id)sourceBuffer
           sourceOffset:(NSUInteger)sourceOffset
               toBuffer:(id)destinationBuffer

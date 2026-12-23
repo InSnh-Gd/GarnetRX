@@ -340,7 +340,14 @@ inline bool raster_equal(const gm_native_gfx_raster_state_t &a,
            a.point_size_max_px == b.point_size_max_px &&
            a.line_width_px == b.line_width_px &&
            a.line_diamond_exit == b.line_diamond_exit &&
-           a.depth_bias_enable == b.depth_bias_enable;
+           a.depth_bias_enable == b.depth_bias_enable &&
+           a.depth_bias_constant == b.depth_bias_constant &&
+           a.depth_bias_slope == b.depth_bias_slope &&
+           a.depth_bias_clamp == b.depth_bias_clamp &&
+           a.depth_bias_unorm16 == b.depth_bias_unorm16 &&
+           a.split_fill_mode == b.split_fill_mode &&
+           a.fill_mode_back == b.fill_mode_back &&
+           a.viewport_transform_disabled == b.viewport_transform_disabled;
 }
 
 inline bool stencil_face_equal(const gm_native_gfx_stencil_face_t &a,

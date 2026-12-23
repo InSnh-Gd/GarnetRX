@@ -130,6 +130,13 @@ typedef struct gm_native_gfx_raster_state {
     float                             line_width_px;       /* Default 1.0f */
     bool                              line_diamond_exit;   /* DX10/Metal diamond exit rule */
     bool                              depth_bias_enable;
+    float                             depth_bias_constant;
+    float                             depth_bias_slope;
+    float                             depth_bias_clamp;
+    bool                              depth_bias_unorm16;  /* Depth16 attachment */
+    bool                              split_fill_mode;     /* back faces use fill_mode_back */
+    gm_native_fill_mode_t             fill_mode_back;
+    bool                              viewport_transform_disabled; /* positions are window coords */
 } gm_native_gfx_raster_state_t;
 
 static inline gm_native_gfx_raster_state_t gm_native_gfx_default_metal_raster_state(void) {
@@ -346,6 +353,8 @@ typedef struct gm_native_gfx_encoder {
     uint32_t pass_db_render_cntl_base;
     bool     pass_pipeline_exports_vrs;
     bool     pass_dual_source_blend;
+    bool     pso_shader_mask_valid; /* CB_SHADER_MASK belongs to the bound pipeline once there is one */
+    uint32_t pso_shader_mask;
     uint32_t pass_color_enable_mask;
     bool     pass_msaa_enable;
 
@@ -1083,14 +1092,16 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
     if (screen_cw_is_front)
         sc_mode |= GM_NATIVE_PA_SU_SC_FACE_CW;
 
-    if (rs->fill_mode == GM_NATIVE_FILL_LINES) {
-        sc_mode |= GM_NATIVE_PA_SU_SC_POLY_MODE_DUAL |
-                   GM_NATIVE_PA_SU_SC_POLYMODE_FRONT(GM_NATIVE_POLYMODE_PTYPE_LINES) |
-                   GM_NATIVE_PA_SU_SC_POLYMODE_BACK(GM_NATIVE_POLYMODE_PTYPE_LINES);
-    } else {
-        sc_mode |= GM_NATIVE_PA_SU_SC_POLYMODE_FRONT(GM_NATIVE_POLYMODE_PTYPE_TRIANGLES) |
-                   GM_NATIVE_PA_SU_SC_POLYMODE_BACK(GM_NATIVE_POLYMODE_PTYPE_TRIANGLES);
-    }
+    const gm_native_fill_mode_t front = rs->fill_mode;
+    const gm_native_fill_mode_t back = rs->split_fill_mode ? rs->fill_mode_back : front;
+    if (front == GM_NATIVE_FILL_LINES || back == GM_NATIVE_FILL_LINES)
+        sc_mode |= GM_NATIVE_PA_SU_SC_POLY_MODE_DUAL;
+    sc_mode |= GM_NATIVE_PA_SU_SC_POLYMODE_FRONT(front == GM_NATIVE_FILL_LINES
+                                                     ? GM_NATIVE_POLYMODE_PTYPE_LINES
+                                                     : GM_NATIVE_POLYMODE_PTYPE_TRIANGLES) |
+               GM_NATIVE_PA_SU_SC_POLYMODE_BACK(back == GM_NATIVE_FILL_LINES
+                                                    ? GM_NATIVE_POLYMODE_PTYPE_LINES
+                                                    : GM_NATIVE_POLYMODE_PTYPE_TRIANGLES);
 
     if (rs->provoking_vertex == GM_NATIVE_PROVOKING_LAST)
         sc_mode |= GM_NATIVE_PA_SU_SC_PROVOKING_VTX_LAST;
@@ -1114,7 +1125,9 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
         clip_cntl |= GM_NATIVE_PA_CL_CLIP_DX_RAST_KILL;
 
     /* PA_CL_VTE_CNTL */
-    const uint32_t vte_cntl = GM_NATIVE_PA_CL_VTE_DEFAULT_3D;
+    const uint32_t vte_cntl = rs->viewport_transform_disabled
+                                  ? GM_NATIVE_PA_CL_VTE_VTX_W0_FMT | (1u << 8) | (1u << 9) /* XY_FMT, Z_FMT */
+                                  : GM_NATIVE_PA_CL_VTE_DEFAULT_3D;
 
     /* PA_CL_VS_OUT_CNTL: clip/cull distances, point size, VRS export */
     uint32_t vs_out = rs->linked_vs_out_cntl
@@ -1143,6 +1156,22 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
                                    rs->depth_clip_mode == GM_NATIVE_DEPTH_CLAMP ? 0u : 1u)) {
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
+
+    if (rs->depth_bias_enable) {
+        /* Same packing as the hardware D3D rule: slope in 1/16 units, constant in depth LSBs. */
+        const float values[5] = {rs->depth_bias_clamp, rs->depth_bias_slope * 16.0f,
+                                 rs->depth_bias_constant, rs->depth_bias_slope * 16.0f,
+                                 rs->depth_bias_constant};
+        uint32_t bias_seq[6];
+        bias_seq[0] = rs->depth_bias_unorm16 ? (uint32_t)(uint8_t)-16
+                                             : (uint32_t)(uint8_t)-23 | (1u << 8); /* float Z */
+        memcpy(&bias_seq[1], values, sizeof(values));
+        if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028B78_PA_SU_POLY_OFFSET_DB_FMT_CNTL,
+                                           bias_seq, 6u)) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
+            return false;
+        }
     }
 
     /* Point size / min-max & line width / diamond exit rule */
@@ -1588,6 +1617,30 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
     return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
+/* spi_shader_col_format in a pipeline has one nibble per attachment, zero when the shader leaves that
+ * attachment unwritten. The pixel shader exports only the written ones, packed to the front, and the
+ * hardware waits forever if SPI_SHADER_COL_FORMAT announces an export that never arrives.
+ * CB_SHADER_MASK tells it which attachment each packed export belongs to. */
+static inline uint32_t gm_native_gfx_pack_col_format(uint32_t col_format) {
+    uint32_t packed = 0u, n = 0u;
+    for (uint32_t i = 0u; i < GM_NATIVE_MAX_COLOR_TARGETS; ++i) {
+        const uint32_t f = (col_format >> (i * 4u)) & 0xFu;
+        if (f != 0u)
+            packed |= f << (4u * n++);
+    }
+    return packed;
+}
+
+static inline uint32_t gm_native_gfx_cb_shader_mask(uint32_t col_format) {
+    uint32_t mask = 0u;
+    for (uint32_t i = 0u; i < GM_NATIVE_MAX_COLOR_TARGETS; ++i) {
+        const uint32_t f = (col_format >> (i * 4u)) & 0xFu;
+        const uint32_t comps = f == 0u ? 0u : f == 1u ? 0x1u : f == 2u ? 0x3u : f == 3u ? 0x9u : 0xFu;
+        mask |= comps << (i * 4u);
+    }
+    return mask;
+}
+
 /* 4. Color Targets CB_COLOR0..7 + Dual-Source Blend + Write Masks + Inline DCC */
 /* Shared CB blend / SX blend-opt / target+shader mask emitter for pass setup and PSO swaps. */
 static inline bool gm_native_gfx_emit_blend_regs(
@@ -1623,6 +1676,8 @@ static inline bool gm_native_gfx_emit_blend_regs(
         }
     }
 
+    if (enc->pso_shader_mask_valid)
+        shader_mask = enc->pso_shader_mask;
     const uint32_t cb_global[3] = { target_mask, shader_mask, cb_color_cntl };
     const uint32_t global_cnt = write_cb_color_cntl ? 3u : 2u;
     const bool ok =
@@ -1875,6 +1930,7 @@ typedef struct gm_native_gfx_pso_pm4_chunk {
     uint32_t             ctx_reg_count;
     gm_native_reg_pair_t ucfg_regs[GM_NATIVE_PSO_MAX_UCFG_REGS];
     uint32_t             ucfg_reg_count;
+    uint32_t             cb_shader_mask;
 } gm_native_gfx_pso_pm4_chunk_t;
 
 static inline bool gm_native_gfx_push_reg_pair(gm_native_reg_pair_t *arr,
@@ -1947,7 +2003,11 @@ static inline bool gm_native_gfx_collect_pipeline_regs(const gm_native_gfx_pipel
     GM_PUSH_CTX(GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT, pso->spi_shader_idx_format ? pso->spi_shader_idx_format : 1u);
     GM_PUSH_CTX(GM_NATIVE_R_02864C_SPI_SHADER_POS_FORMAT, pso->spi_shader_pos_format ? pso->spi_shader_pos_format : 4u);
     GM_PUSH_CTX(GM_NATIVE_R_028650_SPI_SHADER_Z_FORMAT, pso->spi_shader_z_format);
-    GM_PUSH_CTX(GM_NATIVE_R_028654_SPI_SHADER_COL_FORMAT, has_ps ? pso->spi_shader_col_format : 0u);
+    GM_PUSH_CTX(GM_NATIVE_R_028654_SPI_SHADER_COL_FORMAT,
+                has_ps ? gm_native_gfx_pack_col_format(pso->spi_shader_col_format) : 0u);
+    out->cb_shader_mask = (extra && extra->has_cb_shader_mask) ? extra->cb_shader_mask
+                          : has_ps ? gm_native_gfx_cb_shader_mask(pso->spi_shader_col_format) : 0u;
+    GM_PUSH_CTX(GM_NATIVE_R_028854_CB_SHADER_MASK, out->cb_shader_mask);
     GM_PUSH_CTX(GM_NATIVE_R_028658_SPI_BARYC_CNTL, 0u);
     GM_PUSH_CTX(GM_NATIVE_R_02865C_SPI_PS_INPUT_ENA, has_ps ? pso->spi_ps_input_ena : 0u);
     GM_PUSH_CTX(GM_NATIVE_R_028660_SPI_PS_INPUT_ADDR, has_ps ? pso->spi_ps_input_addr : 0u);
@@ -1969,9 +2029,6 @@ static inline bool gm_native_gfx_collect_pipeline_regs(const gm_native_gfx_pipel
     GM_PUSH_CTX(GM_NATIVE_R_028B4C_GE_NGG_SUBGRP_CNTL, pso->ge_ngg_subgrp_cntl ? pso->ge_ngg_subgrp_cntl : 1u);
 
     if (extra) {
-        if (extra->has_cb_shader_mask) {
-            GM_PUSH_CTX(GM_NATIVE_R_028854_CB_SHADER_MASK, extra->cb_shader_mask);
-        }
         if (extra->has_cb_blend) {
             for (uint32_t i = 0u; i < GM_NATIVE_MAX_COLOR_TARGETS; ++i) {
                 GM_PUSH_CTX(GM_NATIVE_R_028780_CB_BLEND0_CONTROL + i * 4u, extra->cb_blend_control[i]);
@@ -2144,6 +2201,8 @@ static inline bool gm_native_gfx_encoder_bind_baked_pipeline(
             return false;
     }
 
+    enc->pso_shader_mask = baked->cb_shader_mask;
+    enc->pso_shader_mask_valid = true;
     if (pso)
         enc->pass_pipeline_exports_vrs = pso->has_vrs_export;
     if (pso) {
@@ -2252,12 +2311,15 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
         pso->spi_shader_idx_format ? pso->spi_shader_idx_format : 1u, /* IDX0 = 1COMP */
         pso->spi_shader_pos_format ? pso->spi_shader_pos_format : 4u, /* POS0 = 4COMP */
         pso->spi_shader_z_format,
-        has_ps ? pso->spi_shader_col_format : 0u,
+        has_ps ? gm_native_gfx_pack_col_format(pso->spi_shader_col_format) : 0u,
         pso->sample_shading ? (2u << 16) : 0u, /* SPI_BARYC_CNTL */
         has_ps ? pso->spi_ps_input_ena : 0u,
         has_ps ? pso->spi_ps_input_addr : 0u
     };
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT, spi_blk, 7u)) {
+    enc->pso_shader_mask = has_ps ? gm_native_gfx_cb_shader_mask(pso->spi_shader_col_format) : 0u;
+    enc->pso_shader_mask_valid = true;
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028854_CB_SHADER_MASK, enc->pso_shader_mask) ||
+        !gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT, spi_blk, 7u)) {
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
     }
@@ -2479,6 +2541,17 @@ static inline bool gm_native_gfx_encoder_handle_hazard(gm_native_gfx_encoder_t *
     }
     gm_native_hazard_record(enc->hazard, hazard_op);
     return true;
+}
+
+static inline bool gm_native_gfx_encoder_set_prim_restart(gm_native_gfx_encoder_t *enc,
+                                                          bool enable, uint32_t index) {
+    gm_native_gfx_encoder_begin_batch(enc);
+    /* DISABLE_FOR_AUTO_INDEX keeps non-indexed draws unaffected. */
+    bool ok = gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_03092C_GE_MULTI_PRIM_IB_RESET_EN,
+                                         (enable ? 1u : 0u) | (1u << 2));
+    if (ok && enable)
+        ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02840C_VGT_MULTI_PRIM_IB_RESET_IDX, index);
+    return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
 /* 7. Draw Packet Emitters (Direct Auto, Indexed DRAW_INDEX_2, Direct/Indexed Indirect) */

@@ -42,6 +42,8 @@ __attribute__((visibility("hidden")))
                                 error:(NSError * _Nullable * _Nullable)error;
 
 - (nullable NSData *)resolveCounterRange:(NSRange)range;
+/* Blit resolves are allowed for private sample buffers too. */
+- (nullable NSData *)gmResolveForBlit:(NSRange)range;
 
 /* Internal recording/submit helpers (hidden). */
 - (BOOL)gmValidateSampleIndex:(NSUInteger)sampleIndex

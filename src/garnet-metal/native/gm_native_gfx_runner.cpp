@@ -629,7 +629,7 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
         const gm_native_hazard_op_t *h_ptr = nullptr;
         if (d.is_indirect_hazard && d.accesses.empty() &&
             (d.kind == NativeGfxDrawKind::Indirect ||
-             d.kind == NativeGfxDrawKind::IndexedIndirect)) {
+             d.kind == NativeGfxDrawKind::IndexedIndirect || d.tess_indirect_va != 0ull)) {
             if (!gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_INDIRECT, true, true, true)) {
                 out_error = "indirect draw barrier emission failed";
                 return false;
@@ -650,13 +650,23 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
         case NativeGfxDrawKind::TileDispatch:
             ok = true;
             break;
+        case NativeGfxDrawKind::Barrier:
+            ok = gm_native_gfx_encoder_end_batch(&enc) &&
+                 gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT, true, true, true);
+            if (ok) {
+                const uint64_t elided = hazard.barriers_elided;
+                gm_native_hazard_reset(&hazard);
+                hazard.barriers_elided = elided;
+            }
+            break;
         case NativeGfxDrawKind::Auto:
             ok = gm_native_gfx_encoder_draw_auto(
                 &enc, d.prim_type, d.vertex_count, d.instance_count,
                 static_cast<uint32_t>(d.base_vertex), d.base_instance, h_ptr);
             break;
         case NativeGfxDrawKind::Indexed:
-            ok = gm_native_gfx_encoder_draw_indexed(
+            ok = gm_native_gfx_encoder_set_prim_restart(&enc, d.prim_restart, d.prim_restart_index) &&
+                 gm_native_gfx_encoder_draw_indexed(
                 &enc, d.prim_type, d.index_type, d.index_va, d.max_index_count,
                 d.index_count, d.instance_count, d.base_vertex, d.base_instance, h_ptr);
             break;
@@ -665,7 +675,8 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                 &enc, d.prim_type, d.indirect_va, d.base_vtx_sh_reg, d.base_inst_sh_reg, h_ptr);
             break;
         case NativeGfxDrawKind::IndexedIndirect:
-            ok = gm_native_gfx_encoder_draw_indexed_indirect(
+            ok = gm_native_gfx_encoder_set_prim_restart(&enc, d.prim_restart, d.prim_restart_index) &&
+                 gm_native_gfx_encoder_draw_indexed_indirect(
                 &enc, d.prim_type, d.index_type, d.index_va, d.max_index_count,
                 d.indirect_va, d.base_vtx_sh_reg, d.base_inst_sh_reg, h_ptr);
             break;
@@ -787,13 +798,14 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                 return false;
             }
             if (d.tess_cp_count == 0u || d.tess_cp_count > kTessMaxControlPoints ||
-                d.tess_patch_count == 0u || d.instance_count == 0u) {
+                (d.tess_indirect_va == 0ull &&
+                 (d.tess_patch_count == 0u || d.instance_count == 0u))) {
                 out_error = "tess patch draw control points, patch count, or instance count invalid";
                 return false;
             }
             const uint64_t total_verts =
                 static_cast<uint64_t>(d.tess_patch_count) * static_cast<uint64_t>(d.tess_cp_count);
-            if (total_verts == 0ull || total_verts > UINT32_MAX) {
+            if (d.tess_indirect_va == 0ull && (total_verts == 0ull || total_verts > UINT32_MAX)) {
                 out_error = "tess patch draw vertex count overflow";
                 return false;
             }
@@ -847,7 +859,28 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
             }
             const uint32_t patch_prim =
                 GM_NATIVE_PRIM_PATCH | ((d.tess_cp_count & 0x3Fu) << 6u);
-            if (d.kind == NativeGfxDrawKind::TessPatches) {
+            /* HS user SGPR 11/12 are unused; they take the CP's base vertex/instance writes. */
+            constexpr uint32_t kHsUser = GM_NATIVE_R_00B430_SPI_SHADER_USER_DATA_HS_0;
+            if (d.tess_indirect_va != 0ull) {
+                /* The shader's patch base (SGPR 9) is only known on the GPU. */
+                if (!gm_native_gfx_ib_reserve(enc.chain, 6u)) {
+                    out_error = "IB overflow emitting tess patch base";
+                    return false;
+                }
+                const uint64_t src = d.tess_indirect_va + 5u * 4u;
+                gm_native_gfx_ib_emit_dw(enc.chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_COPY_DATA, 4u));
+                gm_native_gfx_ib_emit_dw(enc.chain, 2u /* src: GL2 */ | (1u << 20) /* WR_CONFIRM */);
+                gm_native_gfx_ib_emit_dw(enc.chain, static_cast<uint32_t>(src));
+                gm_native_gfx_ib_emit_dw(enc.chain, static_cast<uint32_t>(src >> 32));
+                gm_native_gfx_ib_emit_dw(enc.chain, (kHsUser + 9u * 4u) >> 2);
+                gm_native_gfx_ib_emit_dw(enc.chain, 0u);
+                ok = d.kind == NativeGfxDrawKind::TessPatches
+                         ? gm_native_gfx_encoder_draw_indirect(&enc, patch_prim, d.tess_indirect_va,
+                                                               kHsUser + 44u, kHsUser + 48u, h_ptr)
+                         : gm_native_gfx_encoder_draw_indexed_indirect(
+                               &enc, patch_prim, d.index_type, d.index_va, d.max_index_count,
+                               d.tess_indirect_va, kHsUser + 44u, kHsUser + 48u, h_ptr);
+            } else if (d.kind == NativeGfxDrawKind::TessPatches) {
                 const uint64_t start_vtx =
                     static_cast<uint64_t>(d.tess_patch_start) * static_cast<uint64_t>(d.tess_cp_count);
                 if (start_vtx > UINT32_MAX) {

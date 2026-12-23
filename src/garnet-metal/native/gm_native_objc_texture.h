@@ -161,6 +161,10 @@ __attribute__((visibility("hidden")))
 
 @end
 
+/* Passes through anything that is not a native sampler so the setter reports it. */
+id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMax,
+                                 const float * _Nullable bias);
+
 __attribute__((visibility("hidden")))
 @interface GarnetNativeSamplerState : NSObject
 
@@ -173,6 +177,10 @@ __attribute__((visibility("hidden")))
                                 error:(NSError * _Nullable * _Nullable)error;
 
 - (void)gmCopySqImgSamp:(uint32_t *)outDesc4;
+
+/* This sampler with other LOD limits (MTL setSamplerState:lodMinClamp:...); bias nil keeps its own. */
+- (nullable GarnetNativeSamplerState *)gmVariantWithLodMin:(float)lodMin max:(float)lodMax
+                                                      bias:(const float * _Nullable)bias;
 
 @end
 

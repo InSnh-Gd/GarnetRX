@@ -77,6 +77,19 @@ static void cpu_barrier_acquire() {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
 }
 
+static void gm_sync_hw_linear_layout(gm::native::mtl::LinearTexLayout &layout,
+                                     const gm::native::mtl::ValidatedTexDesc &desc,
+                                     const gm::native::NativeSurfaceLayout &surf) {
+    if (!desc.prefer_linear || !surf.valid || !surf.is_linear || !surf.surf_slice_size ||
+        layout.mips.empty() || (layout.mips.size() == 1u && desc.effective_slices == 1u && desc.depth == 1u)) {
+        return;
+    }
+    std::vector<uint64_t> offsets(layout.mips.size());
+    std::vector<uint32_t> pitches(layout.mips.size());
+    for (uint32_t l = 0u; l < layout.mips.size(); ++l) surf.linear_level(l, offsets[l], pitches[l]);
+    gm::native::mtl::apply_hw_linear_layout(layout, desc, offsets.data(), pitches.data(), surf.surf_slice_size);
+}
+
 static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     switch (st) {
     case gm::native::mtl::MtlStatus::Unsupported:
@@ -722,6 +735,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 _linearLayout.total_bytes = _linearLayout.mips[0].total_bytes;
             }
         }
+        gm_sync_hw_linear_layout(_linearLayout, _desc, _surfaceLayout);
         _surfaceLayout.gfx12_dcc_enabled = false;
         _surfaceLayout.dcc_max_compressed_block_size = 0u;
     }
@@ -799,6 +813,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 _ownsHiZMetaBO = YES;
             }
         }
+        gm_sync_hw_linear_layout(_linearLayout, _desc, _surfaceLayout);
         _surfaceLayout.gfx12_dcc_enabled = false;
         _surfaceLayout.dcc_max_compressed_block_size = 0u;
     }
@@ -876,13 +891,15 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _iosBytesPerRow = parent->_iosBytesPerRow;
     _hasIoSurface = parent->_hasIoSurface;
 
-    std::string err;
-    const uint32_t rowAlign = vdesc.prefer_linear ? gm::native::mtl::kGfx12LinearRowAlign : 1u;
-    gm::native::mtl::compute_linear_texture_layout(vdesc, rowAlign, _linearLayout, err);
-    if (levelStart < parent->_linearLayout.mips.size()) {
-        _viewOffsetBytes =
-            static_cast<uint64_t>(sliceStart) * parent->_linearLayout.slice_stride_bytes +
-            parent->_linearLayout.mips[levelStart].byte_offset;
+    /* A view keeps the parent's level placement; only the first slice moves its base. */
+    const auto &pl = parent->_linearLayout;
+    if (levelStart + vdesc.mipmap_levels <= pl.mips.size()) {
+        _linearLayout.mips.assign(pl.mips.begin() + levelStart,
+                                  pl.mips.begin() + levelStart + vdesc.mipmap_levels);
+        _linearLayout.slice_stride_bytes = pl.slice_stride_bytes;
+        _linearLayout.effective_slices = vdesc.effective_slices;
+        _linearLayout.total_bytes = pl.slice_stride_bytes * std::max(vdesc.effective_slices, vdesc.depth);
+        _viewOffsetBytes = static_cast<uint64_t>(sliceStart) * pl.slice_stride_bytes;
     }
     return self;
 }
@@ -973,6 +990,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 _linearLayout.total_bytes = _linearLayout.mips[0].total_bytes;
             }
         }
+        gm_sync_hw_linear_layout(_linearLayout, _desc, _surfaceLayout);
         _surfaceLayout.gfx12_dcc_enabled = false;
         _surfaceLayout.dcc_max_compressed_block_size = 0u;
     }
@@ -1543,7 +1561,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             withBytes:(const void *)pixelBytes
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage {
-    if (!pixelBytes) {
+    /* Read-only host imports are not CPU-writable through the texture. */
+    if (!pixelBytes || [self gmIsReadOnly]) {
         return;
     }
     gm::native::mtl::TexRegionInput ri;
@@ -1922,8 +1941,16 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
  * GarnetNativeSamplerState
  * ------------------------------------------------------------------------- */
 
+id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMax,
+                                 const float * _Nullable bias) {
+    if (![sampler isKindOfClass:GarnetNativeSamplerState.class]) return sampler;
+    return [(GarnetNativeSamplerState *)sampler gmVariantWithLodMin:lodMin max:lodMax bias:bias] ?: sampler;
+}
+
 @implementation GarnetNativeSamplerState {
     uint32_t _sqSamp[4];
+    gm::native::NativeSamplerDesc _desc;
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -1991,9 +2018,32 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             return nil;
         }
     }
+    _desc = ns;
+    _core = core;
     _device = device;
     _label = [sd.label copy];
     return self;
+}
+
+- (nullable GarnetNativeSamplerState *)gmVariantWithLodMin:(float)lodMin max:(float)lodMax
+                                                      bias:(const float * _Nullable)bias {
+    gm::native::NativeSamplerDesc desc = _desc;
+    desc.lod_min_clamp = lodMin;
+    desc.lod_max_clamp = lodMax;
+    if (bias) desc.lod_bias = *bias;
+    if (desc.lod_min_clamp == _desc.lod_min_clamp && desc.lod_max_clamp == _desc.lod_max_clamp &&
+        desc.lod_bias == _desc.lod_bias)
+        return self;
+    GarnetNativeSamplerState *out = [[GarnetNativeSamplerState alloc] init];
+    std::string err;
+    if (!_core || !_core->surfaceCtxReady ||
+        !_core->surfaceCtx.build_sampler_descriptor(desc, out->_sqSamp, err))
+        return nil;
+    out->_desc = desc;
+    out->_core = _core;
+    out->_device = _device;
+    out->_label = _label;
+    return out;
 }
 
 - (void)gmCopySqImgSamp:(uint32_t *)outDesc4 {

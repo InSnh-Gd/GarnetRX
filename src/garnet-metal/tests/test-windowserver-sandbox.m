@@ -51,7 +51,8 @@ int main(int argc, const char *argv[]) {
         NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
         if (![bundle loadAndReturnError:&error]) fail(error.description);
         id<MTLDevice> device = [[objc_getClass("GarnetDevice") alloc] init];
-        ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+        if ([(id)device respondsToSelector:sel_registerName("initLimits")])
+            ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
         if (!device) fail(@"device unavailable");
         NSString *suffix = [NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""];
         NSString *kernel = [@"sandbox_write_" stringByAppendingString:suffix];

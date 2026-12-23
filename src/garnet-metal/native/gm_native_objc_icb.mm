@@ -210,6 +210,8 @@ uint8_t *mapped_contents(id buffer) {
     }
 }
 
+- (NSUInteger)allocatedSize { return static_cast<NSUInteger>(_bo.size); }
+
 - (uint64_t)gmGpuAddress { return _bo.gpu_va; }
 - (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore { return _core; }
 - (uint32_t)gmCommandTypes { return _commandTypes; }

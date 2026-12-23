@@ -685,6 +685,25 @@ static int test_surface_descriptors_and_tier2_heap() {
     CHECK(desc_heap.read_descriptor(ids[0], readback));
     CHECK(std::memcmp(readback, sentinel, sizeof(sentinel)) == 0);
 
+    /* Growing keeps live descriptors and turns the old sentinel slot into an ordinary one. */
+    CHECK(desc_heap.write_descriptor(ids[1], custom_desc));
+    std::vector<uint32_t> grown_mem(2u * kHeapCount * NativeDescriptorHeap::kImageDescDwords, 0xDEADBEEFu);
+    CHECK(!desc_heap.grow(grown_mem.data(), aligned_va, kHeapCount));
+    CHECK(desc_heap.grow(grown_mem.data(), aligned_va, 2u * kHeapCount));
+    CHECK(desc_heap.sentinel_index() == 2u * kHeapCount - 1u);
+    CHECK(desc_heap.read_descriptor(ids[1], readback));
+    CHECK(std::memcmp(readback, custom_desc, sizeof(custom_desc)) == 0);
+    std::vector<uint8_t> seen(2u * kHeapCount, 0u);
+    for (uint32_t i = 0u; i < kHeapCount + 1u; ++i) {
+        uint32_t id = 0u;
+        CHECK(desc_heap.alloc_slot(id));
+        CHECK(id < desc_heap.sentinel_index() && !seen[id] && id != ids[1]);
+        seen[id] = 1u;
+        CHECK(desc_heap.read_descriptor(id, readback));
+        CHECK(std::memcmp(readback, sentinel, sizeof(sentinel)) == 0);
+    }
+    CHECK(!desc_heap.alloc_slot(overflow_id));
+
     ++g_suites_passed;
     return 0;
 }

@@ -962,7 +962,8 @@ int main(int argc, const char *argv[]) {
                 if (![[NSBundle bundleWithPath:@(argv[1])] loadAndReturnError:&loadError])
                     fail(loadError.description);
                 device = [[objc_getClass("GarnetDevice") alloc] init];
-                ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+                if ([(id)device respondsToSelector:sel_registerName("initLimits")])
+                    ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
             }
             if (!device) fail(@"device unavailable");
             id<MTLCommandQueue> queue = [device newCommandQueue];

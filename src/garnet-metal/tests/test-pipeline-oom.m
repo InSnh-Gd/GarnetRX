@@ -57,7 +57,8 @@ int main(int argc, const char *argv[]) {
         NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
         GarnetDevice *device = [GarnetDevice new];
         require(device != nil, "production Metal device");
-        ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+        if ([(id)device respondsToSelector:sel_registerName("initLimits")])
+            ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
         NSError *error = nil;
         require(rdna4_radv_open(&error), "native RADV open");
         int memoryType = rdna4_find_mem(UINT32_MAX, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |

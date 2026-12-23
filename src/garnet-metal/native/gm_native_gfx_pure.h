@@ -37,6 +37,7 @@ extern "C" {
 #define GM_NATIVE_PM4_OP_INDEX_BUFFER_SIZE          0x13u
 #define GM_NATIVE_PM4_OP_COND_EXEC                  0x22u
 #define GM_NATIVE_PM4_OP_DRAW_INDIRECT              0x24u
+#define GM_NATIVE_PM4_OP_COPY_DATA                  0x40u
 #define GM_NATIVE_PM4_OP_DRAW_INDEX_INDIRECT        0x25u
 #define GM_NATIVE_PM4_OP_INDEX_BASE                 0x26u
 #define GM_NATIVE_PM4_OP_DRAW_INDEX_2               0x27u
@@ -212,6 +213,7 @@ static inline uint64_t gm_native_occlusion_query_bytes(uint32_t rb_count) {
 #define GM_NATIVE_R_02835C_PA_SC_TILE_STEERING_OVRD    0x0002835Cu
 #define GM_NATIVE_R_0283E0_PA_SC_VRS_INFO              0x000283E0u
 #define GM_NATIVE_R_02840C_VGT_MULTI_PRIM_IB_RESET_IDX 0x0002840Cu
+#define GM_NATIVE_R_028B78_PA_SU_POLY_OFFSET_DB_FMT_CNTL 0x00028B78u
 #define GM_NATIVE_R_028410_CB_RMI_GL2_CACHE_CONTROL    0x00028410u
 #define GM_NATIVE_R_028414_CB_BLEND_RED                0x00028414u
 #define GM_NATIVE_R_028418_CB_BLEND_GREEN              0x00028418u

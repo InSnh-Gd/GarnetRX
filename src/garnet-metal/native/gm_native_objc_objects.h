@@ -378,7 +378,17 @@ __attribute__((visibility("hidden")))
 @end
 
 __attribute__((visibility("hidden")))
-@interface GarnetNativeCommandQueue : NSObject
+@interface GarnetNativeCommandQueue : NSObject {
+@package
+    /* Queue SPI state; see gm_native_objc_command_spi.mm. */
+    dispatch_queue_t _completionQueue;
+    dispatch_queue_t _submissionQueue;
+    NSUInteger _gpuPriority;
+    NSUInteger _bgPriority;
+    BOOL _skipRender;
+    BOOL _profilingEnabled;
+    BOOL _openGLQueue;
+}
 
 @property (nonatomic, readonly, nullable, strong) GarnetDevice *device;
 @property (nonatomic, copy, nullable) NSString *label;
@@ -414,7 +424,17 @@ __attribute__((visibility("hidden")))
 @end
 
 __attribute__((visibility("hidden")))
-@interface GarnetNativeCommandBuffer : NSObject
+@interface GarnetNativeCommandBuffer : NSObject {
+@package
+    /* Host-clock seconds, as CACurrentMediaTime(). */
+    std::atomic<double> _kernelStartTime;
+    std::atomic<double> _kernelEndTime;
+    std::atomic<double> _gpuStartTime;
+    std::atomic<double> _gpuEndTime;
+    BOOL _unretainedReferences;
+    NSUInteger _errorOptions;
+    NSUInteger _protectionOptions;
+}
 
 @property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
 /* Metal keeps the queue alive for as long as any of its command buffers is. */
@@ -441,6 +461,10 @@ __attribute__((visibility("hidden")))
 - (void)commit;
 - (void)commitAndHold;
 - (void)gmMarkIoSurfaceWrite;
+- (BOOL)gmHasStagedIoSurfaceWrite;
+- (void)gmRunCompletionHandlers;
+- (void)encodeWaitForEvent:(id)event value:(uint64_t)value timeout:(uint32_t)timeoutMS;
+- (void)presentDrawable:(id)drawable afterMinimumDuration:(CFTimeInterval)duration;
 - (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
 - (void)addScheduledHandler:(void (^)(id commandBuffer))block;

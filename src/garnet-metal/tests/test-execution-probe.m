@@ -71,7 +71,8 @@ int main(int argc, char **argv) {
                 _exit(1);
             }
             executionDevice = [[objc_getClass("GarnetDevice") alloc] init];
-            ((void (*)(id, SEL))objc_msgSend)(executionDevice, sel_registerName("initLimits"));
+            if ([(id)executionDevice respondsToSelector:sel_registerName("initLimits")])
+                ((void (*)(id, SEL))objc_msgSend)(executionDevice, sel_registerName("initLimits"));
         }
         if (!executionDevice) {
             fputs("PROBE_EXECUTION_FAIL no Metal device\n", stderr);

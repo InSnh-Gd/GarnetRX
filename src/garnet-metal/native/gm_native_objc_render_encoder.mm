@@ -16,6 +16,7 @@
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_tile.h"
 #import "gm_native_objc_vft.h"
+#import "gm_native_objc_render_encoder_internal.h"
 
 #include "gm_mesa_gfx_bridge.h"
 #include "gm_native_mem.h"
@@ -39,108 +40,7 @@ using gm::native::render_detail::kStageTableAllocBytes;
 using gm::native::render_detail::meta_to_gfx_pso;
 using gm::native::render_detail::populate_stage_table;
 using gm::native::render_detail::status_code;
-
-struct StageBindSlot {
-    GarnetNativeBuffer *buffer = nil;
-    uint64_t baseVA = 0ull;
-    uint64_t effectiveVA = 0ull;
-    uint64_t length = 0ull;
-    bool isTransient = false;
-};
-
-struct RecordedColorTarget {
-    GarnetNativeTexture *texture = nil;
-    NSUInteger level = 0;
-    NSUInteger slice = 0;
-    GarnetNativeTexture *resolveTexture = nil;
-    NSUInteger resolveLevel = 0;
-    NSUInteger resolveSlice = 0;
-    bool needsResolve = false;
-    MTLLoadAction loadAction = MTLLoadActionDontCare;
-    MTLStoreAction storeAction = MTLStoreActionDontCare;
-    MTLClearColor clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
-    bool enabled = false;
-};
-
-struct RecordedDraw {
-    GarnetNativeRenderPipelineState *pipeline = nil;
-    GarnetNativeMeshRenderPipelineState *meshPipeline = nil;
-    GarnetNativeTileRenderPipelineState *tilePipeline = nil;
-    GarnetNativeCounterSampleBuffer *sampleBuffer = nil;
-    NSUInteger sampleIndex = 0u;
-    uint32_t occlusionQueryIndex = 0u;
-    gm::native::NativeGfxDrawCall call;
-    gm_native_gfx_viewport_t viewport = {};
-    gm_native_gfx_scissor_t scissor = {};
-    gm_native_gfx_raster_state_t raster = {};
-    gm_native_gfx_depth_stencil_state_t depthStencil = {};
-    float blendConstants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    bool hasBlendConstants = false;
-
-    uint64_t vsBindVer = 0ull;
-    uint64_t fsBindVer = 0ull;
-    uint64_t objBindVer = 0ull;
-    uint64_t vsBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
-    uint32_t vsBufLens[gm::native::mtl::kMaxBufferBindings] = {};
-    uint64_t fsBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
-    uint32_t fsBufLens[gm::native::mtl::kMaxBufferBindings] = {};
-    uint64_t objBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
-    uint32_t objBufLens[gm::native::mtl::kMaxBufferBindings] = {};
-    gm::native::RenderSliceRange vsTextures;
-    gm::native::RenderSliceRange fsTextures;
-    gm::native::RenderSliceRange objTextures;
-    gm::native::RenderSliceRange vsSamplers;
-    gm::native::RenderSliceRange fsSamplers;
-    gm::native::RenderSliceRange objSamplers;
-    gm::native::RenderSliceRange retainedBuffers;
-    uint32_t ampCount = 1u;
-    gm::native::mtl::VertexAmpViewMapping ampMappings[gm::native::mtl::kMaxVertexAmpCount] = {};
-    gm::native::RenderSliceRange extraViewports;
-    gm::native::RenderSliceRange extraScissors;
-};
-
-struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoolsHolder {
-    std::vector<RecordedDraw> draws;
-    gm::native::FlatSlicePool<std::pair<uint32_t, GarnetNativeTexture *>> texPool;
-    gm::native::FlatSlicePool<std::pair<uint32_t, GarnetNativeSamplerState *>> sampPool;
-    gm::native::FlatSlicePool<GarnetNativeBuffer *> bufPool;
-    gm::native::FlatSlicePool<gm_native_gfx_viewport_t> vpPool;
-    gm::native::FlatSlicePool<gm_native_gfx_scissor_t> scPool;
-    std::vector<gm::native::NativeGfxDrawCall> scratchMainDraws;
-    gm::native::NativeGfxRenderPassSpec batchSpec;
-
-    RenderEncoderPools() {
-        draws.reserve(1024u);
-        texPool.reserve(2048u);
-        sampPool.reserve(2048u);
-        bufPool.reserve(4096u);
-        vpPool.reserve(64u);
-        scPool.reserve(64u);
-        scratchMainDraws.reserve(1024u);
-        batchSpec.subpasses.reserve(8u);
-    }
-
-    void clear_keep_capacity() {
-        draws.clear();
-        texPool.clear();
-        sampPool.clear();
-        bufPool.clear();
-        vpPool.clear();
-        scPool.clear();
-        scratchMainDraws.clear();
-        for (auto &sp : batchSpec.subpasses) {
-            sp.draws.clear();
-            sp.color_targets.clear();
-        }
-        batchSpec.subpasses.clear();
-        batchSpec.color_targets.clear();
-        batchSpec.draws.clear();
-        batchSpec.start_timestamps.clear();
-        batchSpec.end_timestamps.clear();
-        batchSpec.waits.clear();
-        batchSpec.signals.clear();
-    }
-};
+using gm::native::render_detail::RecordedDraw;
 
 struct RenderArenaAllocCtx {
     gm::native::mtl::GarnetDeviceCore *core = nullptr;
@@ -204,7 +104,8 @@ static uint32_t texture_total_slices(GarnetNativeTexture *tex) {
 static inline bool is_pseudo_draw_kind(gm::native::NativeGfxDrawKind kind) {
     return kind == gm::native::NativeGfxDrawKind::TimestampSample ||
            kind == gm::native::NativeGfxDrawKind::OcclusionBegin ||
-           kind == gm::native::NativeGfxDrawKind::OcclusionEnd;
+           kind == gm::native::NativeGfxDrawKind::OcclusionEnd ||
+           kind == gm::native::NativeGfxDrawKind::Barrier;
 }
 
 static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
@@ -223,66 +124,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
  * GarnetNativeRenderCommandEncoder
  * ------------------------------------------------------------------------- */
 
-@implementation GarnetNativeRenderCommandEncoder {
-    GarnetNativeCommandBuffer *_cmdBuf;
-    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
-    uint32_t _targetW;
-    uint32_t _targetH;
-    uint32_t _targetSamples;
-    uint32_t _rtArrayLen;
-    std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> _colors;
-    GarnetNativeTexture *_depthTex;
-    uint32_t _depthSlice;
-    MTLLoadAction _depthLoad;
-    MTLStoreAction _depthStore;
-    double _clearDepth;
-    GarnetNativeTexture *_stencilTex;
-    uint32_t _stencilSlice;
-    MTLLoadAction _stencilLoad;
-    MTLStoreAction _stencilStore;
-    uint32_t _clearStencil;
-    std::vector<std::pair<GarnetNativeFence *, uint64_t>> _pendingUpdateFences;
-
-    GarnetNativeRenderPipelineState *_pipeline;
-    GarnetNativeMeshRenderPipelineState *_meshPipeline;
-    GarnetNativeTileEncoderState *_tileState;
-    gm_native_gfx_viewport_t _viewport;
-    gm_native_gfx_viewport_t _viewports[gm::native::mtl::kMaxRenderViewports];
-    uint32_t _viewportCount;
-    gm_native_gfx_scissor_t _scissor;
-    gm_native_gfx_scissor_t _scissors[gm::native::mtl::kMaxRenderViewports];
-    uint32_t _scissorCount;
-    uint32_t _ampCount;
-    gm::native::mtl::VertexAmpViewMapping _ampMappings[gm::native::mtl::kMaxVertexAmpCount];
-    gm_native_gfx_raster_state_t _raster;
-    gm_native_gfx_depth_stencil_state_t _depthStencil;
-    float _blendConst[4];
-    bool _hasBlendConst;
-
-    StageBindSlot _vsBuffers[gm::native::mtl::kMaxBufferBindings];
-    StageBindSlot _fsBuffers[gm::native::mtl::kMaxBufferBindings];
-    StageBindSlot _objBuffers[gm::native::mtl::kMaxBufferBindings];
-    uint32_t _objTgMemBytes[gm::native::mtl::kMaxBufferBindings];
-    GarnetNativeTexture *_vsTextures[gm::native::mtl::kGfx12MaxTexBindings];
-    GarnetNativeTexture *_fsTextures[gm::native::mtl::kGfx12MaxTexBindings];
-    GarnetNativeTexture *_objTextures[gm::native::mtl::kGfx12MaxTexBindings];
-    GarnetNativeSamplerState *_vsSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
-    GarnetNativeSamplerState *_fsSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
-    GarnetNativeSamplerState *_objSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
-    uint64_t _vsBindVer;
-    uint64_t _fsBindVer;
-    uint64_t _objBindVer;
-
-    std::shared_ptr<RenderEncoderPools> _pools;
-    std::vector<gm::native::mtl::PassSampleRequest> _startSampleTimestamps;
-    std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
-    GarnetNativeBuffer *_visResultBuffer;
-    std::vector<gm::native::mtl::OcclusionQueryRecord> _occQueries;
-    bool _occQueryActive;
-    uint32_t _occCurrentQueryIdx;
-    bool _occCurrentEmittedBegin;
-    BOOL _ended;
-}
+@implementation GarnetNativeRenderCommandEncoder
 
 - (nullable instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
                                         device:(GarnetDevice *)device
@@ -417,6 +259,24 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
             check.depth_h = static_cast<uint32_t>(stTex.height);
             check.depth_samples = static_cast<uint32_t>(stTex.sampleCount);
         }
+    }
+
+    auto captureResolve = [&](MTLRenderPassAttachmentDescriptor *a, NSUInteger filter,
+                              gm::native::render_detail::RecordedResolve &out) {
+        if (!a.texture || !a.resolveTexture) return true;
+        if (![a.resolveTexture isKindOfClass:GarnetNativeTexture.class]) return false;
+        out.texture = static_cast<GarnetNativeTexture *>(a.resolveTexture);
+        out.level = a.resolveLevel;
+        out.slice = a.resolveSlice;
+        out.filter = filter;
+        return true;
+    };
+    if (!captureResolve(rpd.depthAttachment, rpd.depthAttachment.depthResolveFilter, _depthResolve) ||
+        !captureResolve(rpd.stencilAttachment, rpd.stencilAttachment.stencilResolveFilter,
+                        _stencilResolve)) {
+        if (error) *error = gm::native::mtl::make_native_objc_error(
+            5, @"resolveTexture must be a GarnetNativeTexture");
+        return nil;
     }
 
     std::string err;
@@ -1522,6 +1382,14 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         d.raster.point_sprite_enable = false;
         d.raster.vs_writes_point_size = false;
     }
+    d.raster.depth_bias_unorm16 = _depthTex && _depthTex.pixelFormat == MTLPixelFormatDepth16Unorm;
+    if (d.call.kind == gm::native::NativeGfxDrawKind::Indexed ||
+        d.call.kind == gm::native::NativeGfxDrawKind::IndexedIndirect) {
+        const bool strip = d.call.prim_type == GM_NATIVE_PRIM_LINESTRIP ||
+                           d.call.prim_type == GM_NATIVE_PRIM_TRISTRIP;
+        d.call.prim_restart = _restartOverride ? _restartEnabled : strip;
+        d.call.prim_restart_index = _restartOverride ? _restartIndex : 0xFFFFFFFFu;
+    }
     d.depthStencil = _depthStencil;
     if (_meshPipeline) {
         d.depthStencil.ps_uses_discard = [_meshPipeline gmFsUsesDiscard] ? true : false;
@@ -1563,6 +1431,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         d.vsBufVAs[i] = _vsBuffers[i].effectiveVA;
         d.vsBufLens[i] = static_cast<uint32_t>(std::min<uint64_t>(_vsBuffers[i].length, UINT32_MAX));
         if (_vsBuffers[i].buffer) _pools->bufPool.push(_vsBuffers[i].buffer, d.retainedBuffers);
+        d.vsStrides[i] = _vsStrides[i];
         d.fsBufVAs[i] = _fsBuffers[i].effectiveVA;
         d.fsBufLens[i] = static_cast<uint32_t>(std::min<uint64_t>(_fsBuffers[i].length, UINT32_MAX));
         if (_fsBuffers[i].buffer) _pools->bufPool.push(_fsBuffers[i].buffer, d.retainedBuffers);
@@ -2009,6 +1878,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     const uint32_t rtArrayLen = _rtArrayLen;
     auto pools = std::move(_pools);
     auto updateFences = std::move(_pendingUpdateFences);
+    for (const auto &ct : colors) {
+        if (ct.enabled && ([ct.texture gmHasIoSurface] || [ct.resolveTexture gmHasIoSurface])) {
+            [_cmdBuf gmMarkIoSurfaceWrite];
+            break;
+        }
+    }
     auto startSamples = std::move(_startSampleTimestamps);
     auto endSamples = std::move(_endSampleTimestamps);
     std::shared_ptr<OcclusionScratchState> occState;
@@ -2021,6 +1896,45 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         _occQueries.clear();
     }
 
+    /* Layered and amplified passes resolve every layer they can write, one view per layer. */
+    uint32_t layers = std::max(1u, rtArrayLen);
+    if (pools) {
+        for (const auto &rd : pools->draws) {
+            for (uint32_t ai = 0u; rd.ampCount > 1u && ai < rd.ampCount; ++ai)
+                layers = std::max(layers, rd.ampMappings[ai].render_target_array_index_offset + 1u);
+        }
+    }
+    struct ResolveSource {
+        uint32_t target;
+        uint32_t layer;
+        GarnetNativeTexture *view;
+    };
+    std::vector<ResolveSource> resolveSources;
+    for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
+        const auto &ct = colors[i];
+        if (!ct.enabled || !ct.needsResolve || !ct.texture || !ct.resolveTexture ||
+            _colorResolveYInvert[i])
+            continue;
+        const uint32_t dstSlices = texture_total_slices(ct.resolveTexture);
+        for (uint32_t layer = 0u; layer < layers; ++layer) {
+            GarnetNativeTexture *view = ct.texture;
+            if (layers > 1u || ct.slice != 0u || ct.texture.textureType == MTLTextureType2DMultisampleArray) {
+                view = (GarnetNativeTexture *)[(id<MTLTexture>)ct.texture
+                    newTextureViewWithPixelFormat:ct.texture.pixelFormat
+                                      textureType:MTLTextureType2DMultisample
+                                           levels:NSMakeRange(0, 1)
+                                           slices:NSMakeRange(ct.slice + layer, 1)];
+            }
+            if (!view || ct.resolveSlice + layer >= dstSlices) {
+                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"MSAA resolve layer is outside the source or resolve texture")];
+                break;
+            }
+            [_cmdBuf gmRetainInFlight:view];
+            resolveSources.push_back({i, layer, view});
+        }
+    }
+
     bool hasTaskDraws = false;
     if (pools) {
         for (const auto &rd : pools->draws) {
@@ -2031,6 +1945,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         }
     }
 
+    [self gmEncodePatchPrepasses];
     [_cmdBuf gmAppendRenderPassBatch:^NSError * _Nullable (
                  const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
                  gm::native::mtl::RenderPassSubmitOut &submitOut) {
@@ -2111,13 +2026,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
              (effDepthTex.pixelFormat == MTLPixelFormatStencil8 ||
               effDepthTex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
               effDepthTex.pixelFormat == MTLPixelFormatDepth24Unorm_Stencil8));
-        bool anyResolve = false;
-        for (const auto &ct : colors) {
-            if (ct.enabled && ct.needsResolve && ct.texture && ct.resolveTexture) {
-                anyResolve = true;
-                break;
-            }
-        }
+        const bool anyResolve = !resolveSources.empty();
 
         std::vector<gm::native::mtl::PassSampleRequest> allSamples;
         allSamples.reserve(startSamples.size() + endSamples.size() + 4u);
@@ -2331,14 +2240,6 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 }
             }
         }
-        if (anyAmpLayerOffset) {
-            for (const auto &ct : colors) {
-                if (ct.enabled && ct.needsResolve) {
-                    return gm::native::mtl::make_native_objc_error(
-                        5, @"UNSUPPORTED: multi-slice MSAA resolve with vertex amplification layer offsets");
-                }
-            }
-        }
         auto buildColorTarget = [&](const RecordedColorTarget &ct, const gm_native_gfx_blend_state_t &blend) {
             gm_native_gfx_color_target_t rt = {};
             if (!ct.enabled || !ct.texture) return rt;
@@ -2368,7 +2269,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             if ([ct.texture gmIsLinear]) {
                 const auto &ll = [ct.texture gmLinearLayout];
                 const auto &td = [ct.texture gmValidatedDesc];
-                if (ct.level < ll.mips.size() && td.bpe > 0u &&
+                if (td.mipmap_levels == 1u && !ll.mips.empty() && td.bpe > 0u &&
                     ll.mips[ct.level].pitch_bytes >= static_cast<uint64_t>(rt.width) * td.bpe) {
                     rt.linear_pitch_pixels = ll.mips[ct.level].pitch_bytes / td.bpe;
                 }
@@ -2686,7 +2587,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             pools->scratchMainDraws.clear();
             for (size_t di = 0; di < draws.size(); ++di) {
                 const auto &rd = draws[di];
-                if (rd.call.kind == gm::native::NativeGfxDrawKind::TimestampSample) {
+                if (rd.call.kind == gm::native::NativeGfxDrawKind::TimestampSample ||
+                    rd.call.kind == gm::native::NativeGfxDrawKind::Barrier) {
                     pools->scratchMainDraws.push_back(rd.call);
                     continue;
                 }
@@ -2917,6 +2819,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                 pools->texPool.slice_count(rd.vsTextures),
                                 pools->sampPool.slice_data(rd.vsSamplers),
                                 pools->sampPool.slice_count(rd.vsSamplers));
+                            std::memcpy(static_cast<uint8_t *>(stCpu) +
+                                            gm::native::render_detail::kStVtxStrideBase,
+                                        rd.vsStrides, sizeof(rd.vsStrides));
                             if (ampLoop > 1u) {
                                 std::memcpy(
                                     static_cast<uint8_t *>(stCpu) +
@@ -3091,8 +2996,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
         /* 4. Subpass(es): Real MSAA resolve passes (2x/4x/8x -> 1x resolveTexture via GFX12 txf_ms). */
         if (anyResolve) {
-            for (const auto &ct : colors) {
-                if (!ct.enabled || !ct.needsResolve || !ct.texture || !ct.resolveTexture) continue;
+            for (const auto &src : resolveSources) {
+                const auto &ct = colors[src.target];
                 const auto cfmt = static_cast<GmColorAttachmentFormat>(
                     gm::native::mtl::mtl_format_to_color_attachment_fmt(
                         static_cast<uint32_t>(ct.resolveTexture.pixelFormat)));
@@ -3110,7 +3015,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 }
                 uint64_t bvas[gm::native::mtl::kMaxBufferBindings] = {};
                 uint32_t blens[gm::native::mtl::kMaxBufferBindings] = {};
-                const std::pair<uint32_t, GarnetNativeTexture *> rTexPair{0u, ct.texture};
+                const std::pair<uint32_t, GarnetNativeTexture *> rTexPair{0u, src.view};
                 populate_stage_table(static_cast<uint8_t *>(rStCpu), zeroPageVA,
                                      bvas, blens, &rTexPair, 1u, nullptr, 0u);
 
@@ -3137,8 +3042,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 rt.depth = 1u;
                 rt.mip_level = static_cast<uint32_t>(ct.resolveLevel);
                 rt.max_mip = static_cast<uint32_t>(ct.resolveTexture.mipmapLevelCount > 0 ? ct.resolveTexture.mipmapLevelCount - 1 : 0);
-                rt.slice_start = static_cast<uint32_t>(ct.resolveSlice);
-                rt.slice_max = static_cast<uint32_t>(ct.resolveSlice);
+                rt.slice_start = static_cast<uint32_t>(ct.resolveSlice) + src.layer;
+                rt.slice_max = static_cast<uint32_t>(ct.resolveSlice) + src.layer;
                 rt.sample_count = 1u;
                 rt.swizzle_mode = rsl.valid ? rsl.swizzle_mode : ([ct.resolveTexture gmIsLinear] ? 0u : 3u);
                 rt.tile_swizzle = rsl.valid ? rsl.tile_swizzle : 0u;
@@ -3395,6 +3300,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
 
     [_cmdBuf gmEndActiveEncoder:self];
+    [self gmEncodeSeparateResolves:layers];
 }
 
 - (GarnetNativeTileEncoderState *)gmEnsureTileState {

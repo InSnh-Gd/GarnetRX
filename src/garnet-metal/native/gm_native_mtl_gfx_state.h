@@ -246,6 +246,15 @@ MtlStatus validate_texture_desc(const TexDescInput &in,
                                 ValidatedTexDesc &out,
                                 std::string &out_error);
 
+/* Replace the packed layout with the one the GPU derives for a linear surface
+ * that has several levels or slices: smaller mips come first, and every level
+ * has its own pitch. Offsets are relative to a slice; pitches are in blocks. */
+void apply_hw_linear_layout(LinearTexLayout &layout,
+                            const ValidatedTexDesc &desc,
+                            const uint64_t *level_offsets,
+                            const uint32_t *level_pitches,
+                            uint64_t slice_size);
+
 MtlStatus compute_linear_texture_layout(const ValidatedTexDesc &desc,
                                         uint32_t row_align_bytes,
                                         LinearTexLayout &out,

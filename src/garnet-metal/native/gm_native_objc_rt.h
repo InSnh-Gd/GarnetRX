@@ -14,6 +14,7 @@
 #import <Metal/Metal.h>
 
 #include "gm_native_objc_objects.h"
+#include "gm_native_objc_counters.h"
 #include "gm_native_rt_accel_pure.h"
 #include "gm_native_rt_bvh8.h"
 #include "gm_native_rt_cm_pure.h"
@@ -54,6 +55,15 @@ __attribute__((visibility("hidden")))
                                  size:(NSUInteger)size
                                 error:(NSError * _Nullable * _Nullable)error;
 
+/* Placed in an MTLHeap: bo is a range of the heap's backing BO, released by handle. */
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                                 size:(NSUInteger)size
+                                 heap:(id)heap
+                                   bo:(const gm::native::NativeBuffer &)bo
+                               offset:(NSUInteger)offset
+                           heapHandle:(uint64_t)handle;
+
 - (uint64_t)gmBaseGpuVA;
 - (uint64_t)gmSidecarGpuVA;
 - (uint64_t)gmSidecarSize;
@@ -89,6 +99,7 @@ __attribute__((visibility("hidden")))
 
 - (nullable instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
                                         device:(GarnetDevice *)device;
+- (void)gmSetEndSampleTimestamps:(std::vector<gm::native::mtl::PassSampleRequest>)endSamples;
 
 - (void)buildAccelerationStructure:(id)accelerationStructure
                         descriptor:(MTLAccelerationStructureDescriptor *)descriptor
