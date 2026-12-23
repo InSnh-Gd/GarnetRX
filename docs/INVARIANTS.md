@@ -25,6 +25,7 @@ Acquire locks strictly in ascending rank order and never wait on GPU fences whil
 | Rank 1 | `Session::lock` | Per-session BO, VA, context, fence, and execHint tables; never nest a second session lock. |
 | Rank 2 | `gSessionTableLock` -> `gVramPoolLock` -> `gVmidLock` | Follow this intra-rank order; never nest `gMesUmq.lock_` inside `gVmidLock`. |
 | Rank 3 | `gRingLock`, `gKcqRingLock`, `gSdmaLock` | Independent sibling queue locks; never re-enter Rank 0 while held. |
+| Rank 3.5 | `gMesPipeLock[pipe]` | Held by `mes_submit_pkt` from fence clear to fence match; acquire under Rank 3 and never acquire Ranks 0 to 3 underneath. |
 | Rank 4 | `gHangLock`, `gTlbLock`, `gWaitLock` | Leaf locks; acquire no lock underneath. |
 
 ### Invariants

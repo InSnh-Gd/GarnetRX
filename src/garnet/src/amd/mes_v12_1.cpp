@@ -7,6 +7,7 @@
 
 #include <string.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 
 #include "amdgpu_mes.h"
 #include "amdgpu_gmc.h"
@@ -22,6 +23,31 @@ namespace {
 
 volatile uint32_t gMesFenceSeq    = 0u;
 volatile uint32_t gMesTimeoutSeen = 0u;
+
+// One innermost lock per MES pipe: callers arrive under different queue locks, but share one ring,
+// one write pointer and one pair of fence slots.
+IOLock *gMesPipeLock[kMaxMESPipes] {};
+
+IOLock *mes_pipe_lock(uint32_t pipe) {
+    IOLock *lock = __atomic_load_n(&gMesPipeLock[pipe], __ATOMIC_ACQUIRE);
+    if (lock != nullptr) return lock;
+    IOLock *fresh = IOLockAlloc();
+    if (fresh == nullptr) return nullptr;
+    if (__atomic_compare_exchange_n(&gMesPipeLock[pipe], &lock, fresh, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return lock;
+}
+
+struct ScopedMesPipe {
+    explicit ScopedMesPipe(uint32_t pipe) : lock(mes_pipe_lock(pipe)) { if (lock) IOLockLock(lock); }
+    ~ScopedMesPipe() { if (lock) IOLockUnlock(lock); }
+    ScopedMesPipe(const ScopedMesPipe &) = delete;
+    ScopedMesPipe &operator=(const ScopedMesPipe &) = delete;
+    IOLock *lock;
+};
 
 inline uint32_t mes_reg(const DeviceContext &dev, MESRegs::Register reg) {
     return SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, reg.baseIndex, reg.offset);
@@ -493,6 +519,9 @@ kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe 
     } else if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) {
         return kIOReturnNotReady;
     }
+
+    const ScopedMesPipe pipeGuard(p);
+    if (!pipeGuard.lock) return kIOReturnNoMemory;
 
     auto *wbBytes    = static_cast<uint8_t *>(inst.wb_cpu);
     auto *apiSlot    = reinterpret_cast<volatile uint64_t *>(wbBytes + 0xC0u);
