@@ -72,9 +72,10 @@ bool valid_snapshot(NSArray *allocations) {
     [self gmChange:allocations count:count add:NO];
 }
 - (void)removeAllAllocations { @synchronized (self) { [_pending removeAllObjects]; } }
-- (BOOL)containsAllocation:(id)allocation { @synchronized (self) { return [_committed containsObject:allocation]; } }
-- (NSArray *)allAllocations { @synchronized (self) { return _committed; } }
-- (NSUInteger)allocationCount { @synchronized (self) { return _committed.count; } }
+/* Membership queries include uncommitted changes (MTLResidencySet.h); only allocatedSize reports the last commit. */
+- (BOOL)containsAllocation:(id)allocation { @synchronized (self) { return [_pending containsObject:allocation]; } }
+- (NSArray *)allAllocations { @synchronized (self) { return _pending.allObjects; } }
+- (NSUInteger)allocationCount { @synchronized (self) { return _pending.count; } }
 - (uint64_t)allocatedSize { @synchronized (self) { return _size; } }
 
 - (void)commit {

@@ -127,8 +127,9 @@ int main(int argc, char **argv) {
 
             [rset addAllocation:a];
             [rset addAllocation:b];
-            require(rset.allocationCount == 0 && ![rset containsAllocation:a],
-                    @"uncommitted adds must not appear before commit");
+            /* MTLResidencySet.h: membership queries include uncommitted changes, allocatedSize does not. */
+            require(rset.allocationCount == 2 && [rset containsAllocation:a] && rset.allocatedSize == 0,
+                    @"uncommitted adds must be visible but not yet resident");
             [rset commit];
             require(rset.allocationCount == 2 &&
                     [rset containsAllocation:a] && [rset containsAllocation:b] &&
@@ -138,13 +139,14 @@ int main(int argc, char **argv) {
 
             [rset requestResidency];
             [rset removeAllocation:a];
-            require([rset containsAllocation:a] && rset.allocationCount == 2,
-                    @"uncommitted remove must not mutate committed set before commit");
+            require(![rset containsAllocation:a] && rset.allocationCount == 1 &&
+                    rset.allocatedSize >= 4096 + 8192,
+                    @"uncommitted remove must be visible without shrinking the committed size");
             [rset commit];
             require(![rset containsAllocation:a] && [rset containsAllocation:b] && rset.allocationCount == 1,
                     @"committed remove failed");
             [rset removeAllAllocations];
-            require(rset.allocationCount == 1, @"uncommitted removeAll mutated committed count");
+            require(rset.allocationCount == 0 && rset.allocatedSize != 0, @"uncommitted removeAll not visible");
             [rset commit];
             require(rset.allocationCount == 0 && rset.allocatedSize == 0, @"removeAll+commit must empty set");
             [rset endResidency];
