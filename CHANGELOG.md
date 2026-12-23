@@ -50,6 +50,7 @@ Maintenance release for `main`. The source is complete, but **it has not been co
   - An IOSurface whose write-back fails stays dirty and is written again.
   - Metal 4: CPU writes to Managed buffers (`didModifyRange:`) reach the GPU, and a command queue stops for good only when the device is lost.
   - Cached shaders are translated again after a translator update.
+  - Shaders that ask whether a sparse texture tile is resident get the real answer again.
 - **Video**
   - AV1: reserved OBU types are ignored instead of failing configuration or decode. H.264/HEVC: reserved, unspecified and enhancement-layer NAL units are skipped.
   - Encoding: a picture that does not fit the output buffer fails instead of being truncated, and the next H.264/HEVC frame restarts from an IDR. Every accepted frame gets exactly one callback. Automatic levels pick the lowest level that fits the stream (Main tier).
