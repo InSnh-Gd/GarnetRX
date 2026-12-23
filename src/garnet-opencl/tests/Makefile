@@ -45,6 +45,8 @@ SPV_FIXTURES := $(BUILD)/wg_spec.spv $(BUILD)/wg_fixed.spv $(BUILD)/local_args.s
 MOCK_CLSPV := $(BUILD)/mock_clspv.sh
 TEST_BIN := $(BUILD)/test-opencl-icd
 PROBE_TEST_BIN := $(BUILD)/test-opencl-probe
+# The library under test also finds clspv through the environment and PATH; release builds never do.
+TEST_DEFS := -DGARNET_OPENCL_TEST_CLSPV_LOOKUP
 # Built with the tests but not run by them: it needs a real GPU and compiler (see hw/ndrange-check.c).
 HW_CHECK_BIN := $(BUILD)/ndrange-check
 
@@ -56,7 +58,7 @@ $(BUILD):
 	mkdir -p "$(BUILD)"
 
 $(LIB_OPENCL): $(LIB_SRCS) $(LIB_HEADERS) Makefile | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -fvisibility=hidden $(LIB_SRCS) $(SHLIB_FLAGS) -o "$@"
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(TEST_DEFS) -fvisibility=hidden $(LIB_SRCS) $(SHLIB_FLAGS) -o "$@"
 
 $(MOCK_VK): mock_vulkan_icd.c mock_vulkan_log.h Makefile | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fvisibility=hidden mock_vulkan_icd.c $(SHLIB_FLAGS) -o "$@"
@@ -71,8 +73,8 @@ $(MOCK_CLSPV): $(SPV_BIN) Makefile | $(BUILD)
 $(TEST_BIN): test-opencl-icd.c $(LIB_OPENCL) ../garnet_cl_types.h ../garnet_cl_spv_pure.h mock_vulkan_log.h Makefile | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) test-opencl-icd.c $(TEST_LINK) -o "$@"
 
-$(PROBE_TEST_BIN): test-opencl-probe.c ../garnet_cl_probe_pure.h Makefile | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) test-opencl-probe.c -o "$@"
+$(PROBE_TEST_BIN): test-opencl-probe.c ../garnet_cl_compiler.c ../garnet_cl_compiler.h ../garnet_cl_probe_pure.h Makefile | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) test-opencl-probe.c ../garnet_cl_compiler.c -o "$@"
 
 $(HW_CHECK_BIN): hw/ndrange-check.c hw/ndrange_expect.h $(LIB_OPENCL) ../garnet_cl_types.h Makefile | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) hw/ndrange-check.c $(TEST_LINK) -o "$@"

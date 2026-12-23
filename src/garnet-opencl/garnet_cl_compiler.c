@@ -122,15 +122,23 @@ bool garnet_cl_validate_build_options(const char *options) {
 
 bool garnet_cl_compiler_available(char *path_out, size_t path_cap) {
     char candidates[GARNET_CL_PROBE_MAX_CANDIDATES][GARNET_CL_PROBE_PATH_MAX];
-    const size_t n = garnet_cl_collect_clspv_candidates(
-        getenv("GARNET_OPENCL_CLSPV"),
-        getenv("GARNET_CLSPV"),
-        getenv("PATH"),
-        candidates,
-        GARNET_CL_PROBE_MAX_CANDIDATES);
+    const char *opencl_env = NULL;
+    const char *garnet_env = NULL;
+    const char *path_env = NULL;
+#ifdef GARNET_OPENCL_TEST_CLSPV_LOOKUP /* set by tests/Makefile only */
+    opencl_env = getenv("GARNET_OPENCL_CLSPV");
+    garnet_env = getenv("GARNET_CLSPV");
+    path_env = getenv("PATH");
+#endif
+    const size_t n = garnet_cl_collect_clspv_candidates(opencl_env, garnet_env, path_env, candidates,
+                                                        GARNET_CL_PROBE_MAX_CANDIDATES);
     for (size_t i = 0u; i < n; ++i) {
         struct stat st;
-        if (stat(candidates[i], &st) == 0 && S_ISREG(st.st_mode) && access(candidates[i], X_OK) == 0) {
+        const bool usable =
+            strcmp(candidates[i], GARNET_CL_CLSPV_INSTALL_PATH) == 0
+                ? garnet_cl_probe_trusted_exec("", candidates[i], 0)
+                : stat(candidates[i], &st) == 0 && S_ISREG(st.st_mode) && access(candidates[i], X_OK) == 0;
+        if (usable) {
             if (path_out && path_cap > 0u) snprintf(path_out, path_cap, "%s", candidates[i]);
             return true;
         }
@@ -173,8 +181,9 @@ cl_int garnet_cl_compile_opencl_c(const char *source, size_t source_len, const c
     if (!garnet_cl_compiler_available(compiler_path, sizeof(compiler_path))) {
         if (log_out && log_cap > 0u) {
             snprintf(log_out, log_cap,
-                     "garnet-opencl: online OpenCL C compiler (clspv) unavailable; set GARNET_CLSPV (or put clspv on "
-                     "PATH) or use clCreateProgramWithIL with SPIR-V");
+                     "garnet-opencl: online OpenCL C compiler (clspv) unavailable; it has to be installed at "
+                     GARNET_CL_CLSPV_INSTALL_PATH " with every path component owned by root, not writable by "
+                     "others and not a symlink. clCreateProgramWithIL with SPIR-V needs no compiler");
         }
         return CL_COMPILER_NOT_AVAILABLE;
     }

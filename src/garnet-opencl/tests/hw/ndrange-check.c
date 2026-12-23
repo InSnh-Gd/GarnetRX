@@ -1,6 +1,6 @@
 /* Runs ndrange.cl and ndrange_reqd.cl on the first OpenCL GPU and compares every value.
  * Build: make -C src/garnet-opencl test (the binary is left in the test build directory).
- * Usage: ndrange-check <directory holding the .cl files>, with clspv available to the library.
+ * Usage: ndrange-check <directory holding the .cl files>, with clspv installed for the library.
  * Exit status: 0 all cases matched, 1 wrong results or an unexpected error, 2 setup failed. */
 #include "../../garnet_cl_types.h"
 #include "ndrange_expect.h"

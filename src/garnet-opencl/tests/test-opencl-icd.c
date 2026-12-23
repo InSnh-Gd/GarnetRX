@@ -1050,7 +1050,8 @@ static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, con
     assert(clBuildProgram(prog, 1u, &dev, "-cl-std=CL3.0 -DGAIN=2", NULL, NULL) == CL_COMPILER_NOT_AVAILABLE);
     char log[512];
     assert(clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, sizeof(log), log, NULL) == CL_SUCCESS);
-    assert(strstr(log, "clspv") != NULL);
+    assert(strstr(log, "/Library/Application Support/Garnet/bin/clspv") != NULL);
+    assert(strstr(log, "GARNET_CLSPV") == NULL);
 
     /* Valid external clspv script succeeds cleanly via GARNET_OPENCL_CLSPV, GARNET_CLSPV, and PATH */
     setenv("GARNET_OPENCL_CLSPV", mock_clspv_path, 1);
