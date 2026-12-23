@@ -10,6 +10,8 @@
 #include "native/gm_native_gfx_pure.h"
 #include "native/gm_native_gfx_runner.h"
 #include "native/gm_native_gfx_state.h"
+#include "native/gm_native_render_arena.h"
+#include "native/gm_native_vft_pure.h"
 #include "rdna4_emu_types.h"
 
 #include <cmath>
@@ -946,6 +948,203 @@ static int test_draw_packets_barriers_and_runner_linux_contract() {
     return 0;
 }
 
+static int test_indirect_sgpr_timestamps_and_ift_contracts() {
+    g_tests_run++;
+
+    /* 1. Render timestamp emitter fail-closed checks (null, misaligned, non-canonical, overflow). */
+    std::vector<uint32_t> tiny_buf(64u, 0xCAFEBABEu);
+    gm_native_gfx_ib_chain_t tiny_chain;
+    gm_native_gfx_ib_chain_init(&tiny_chain, 64u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&tiny_chain, tiny_buf.data(), 0x0000000200000000ull,
+                                           static_cast<uint32_t>(tiny_buf.size())));
+    tiny_chain.chunks[0].len_dw = 58u; /* Only 6 dw free: 8-dw RELEASE_MEM must fail without write. */
+    CHECK(!gm_native_gfx_emit_timestamp_sample(&tiny_chain, 0ull, false, false));
+    CHECK(!gm_native_gfx_emit_timestamp_sample(&tiny_chain, 0x0000000240000004ull, false, false));
+    CHECK(!gm_native_gfx_emit_timestamp_sample(&tiny_chain, (1ull << 50), false, false));
+    CHECK(!gm_native_gfx_emit_timestamp_sample(&tiny_chain, 0x0000000240000000ull, false, false));
+    CHECK(tiny_chain.chunks[0].len_dw == 58u);
+    CHECK(tiny_buf[58] == 0xCAFEBABEu);
+
+    /* 2. Full render pass: pass-start TS, untracked Indirect (GS_4/GS_5 + 0x18180),
+     *    mid-pass TS (withBarrier), untracked IndexedIndirect (GS_4/GS_5 + 0x18180),
+     *    and pass-end TS (withBarrier). */
+    std::vector<uint32_t> ib_buf(8192u, 0u);
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, 512u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, ib_buf.data(), 0x0000000201000000ull,
+                                           static_cast<uint32_t>(ib_buf.size())));
+
+    gm_native_gpu_profile_t prof = {};
+    CHECK(gm_native_gpu_profile_from_geometry(&prof, GM_NATIVE_GC_12_0_0_NAVI44, 2u, 32u));
+    gm_native_gfx12_preamble_config_t pre = {};
+    pre.gpu_profile = prof;
+    pre.attr_ring_va = 0x0000000100000000ull;
+    pre.address32_hi = 0x00000001u;
+    pre.border_color_va = 0x0000000110010000ull;
+    pre.max_render_backends = 8u;
+    pre.wa = gm_native_gfx12_default_wa_config(2680u);
+
+    const uint64_t kTsStartVA = 0x0000000240000000ull;
+    const uint64_t kTsMidVA   = 0x0000000240000008ull;
+    const uint64_t kTsEndVA   = 0x0000000240000010ull;
+    const uint32_t kGs4Reg = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u * 4u;
+    const uint32_t kGs5Reg = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 5u * 4u;
+
+    gm::native::NativeGfxRenderPassSpec spec;
+    spec.screen_scissor = {0u, 0u, 256u, 256u};
+    spec.initial_viewport = {0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f, true};
+    spec.initial_scissor = {0u, 0u, 256u, 256u};
+    spec.initial_raster = gm_native_gfx_default_metal_raster_state();
+    spec.initial_depth_stencil.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
+    spec.initial_depth_stencil.early_z_enable = true;
+    spec.initial_pipeline = make_basic_pipeline(false);
+    gm_native_gfx_color_target_t rt = {};
+    rt.enabled = true;
+    rt.gpu_va = 0x0000000210000000ull;
+    rt.format = GM_NATIVE_FMT_RGBA8_UNORM;
+    rt.width = 256u; rt.height = 256u; rt.depth = 1u; rt.sample_count = 1u; rt.swizzle_mode = 3u;
+    rt.blend.write_mask = 0xFu;
+    spec.color_targets.push_back(rt);
+    spec.validate_with_oracle = true;
+    spec.start_timestamps.push_back({kTsStartVA, false, false});
+    spec.end_timestamps.push_back({kTsEndVA, true, false});
+
+    {
+        gm::native::NativeGfxDrawCall d;
+        d.kind = gm::native::NativeGfxDrawKind::Indirect;
+        d.prim_type = GM_NATIVE_PRIM_TRILIST;
+        d.indirect_va = 0x0000000221000000ull;
+        d.base_vtx_sh_reg = kGs4Reg;
+        d.base_inst_sh_reg = kGs5Reg;
+        d.is_indirect_hazard = true;
+        spec.draws.push_back(d);
+    }
+    {
+        gm::native::NativeGfxDrawCall ts;
+        ts.kind = gm::native::NativeGfxDrawKind::TimestampSample;
+        ts.timestamp = {kTsMidVA, true, false};
+        spec.draws.push_back(ts);
+    }
+    {
+        gm::native::NativeGfxDrawCall d;
+        d.kind = gm::native::NativeGfxDrawKind::IndexedIndirect;
+        d.prim_type = GM_NATIVE_PRIM_TRILIST;
+        d.index_type = GM_NATIVE_INDEX_TYPE_U32;
+        d.index_va = 0x0000000222000000ull;
+        d.max_index_count = 64u;
+        d.indirect_va = 0x0000000223000000ull;
+        d.base_vtx_sh_reg = kGs4Reg;
+        d.base_inst_sh_reg = kGs5Reg;
+        d.is_indirect_hazard = true;
+        spec.draws.push_back(d);
+    }
+
+    gm::native::NativeGfxSubmitResult res;
+    CHECK(gm::native::encode_gfx_render_pass(spec, &pre, chain, res));
+    CHECK(res.ok);
+    CHECK(res.oracle.malformed_packets == 0u);
+    CHECK(res.oracle.out_of_range_regs == 0u);
+    CHECK(res.oracle.draw_indirect_count == 1u);
+    CHECK(res.oracle.draw_index_indirect_count == 1u);
+    CHECK(res.oracle.acquire_indirect_pkts == 2u); /* Both untracked indirect draws emit 0x18180 */
+    CHECK(res.oracle.ts_release_mem_pkts == 3u);
+    CHECK(res.oracle.wa_bop_pkts == 0u);           /* Timestamps must not inflate wa_bop_pkts */
+    CHECK(res.oracle.last_ts_release_mem_va == kTsEndVA);
+    CHECK((res.oracle.last_ts_release_mem_dw1 & 0x3Fu) == GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS);
+    CHECK(((res.oracle.last_ts_release_mem_dw1 >> 8) & 0xFu) == 5u);
+    CHECK((res.oracle.last_ts_release_mem_dw1 & (1u << 21)) != 0u); /* GL2_WB */
+    CHECK((res.oracle.last_ts_release_mem_dw1 & (1u << 22)) != 0u); /* SEQ_FORWARD */
+    CHECK(((res.oracle.last_ts_release_mem_dw1 >> 25) & 3u) == 3u); /* CACHE_POLICY_BYPASS */
+    CHECK(((res.oracle.last_ts_release_mem_dw2 >> 29) & 7u) == 3u); /* DATA_SEL = 64-bit clock */
+    CHECK(((res.oracle.last_ts_release_mem_dw2 >> 24) & 3u) == 3u); /* SEND_DATA_AFTER_WR_CONFIRM */
+    CHECK(((res.oracle.last_ts_release_mem_dw2 >> 16) & 3u) == 0u); /* DST_SEL = memory */
+
+    /* Walk raw PM4 to verify chronological order, flush events, and GS_4/GS_5 offsets. */
+    std::vector<uint64_t> ts_vas;
+    std::vector<uint32_t> order; /* 1=ts, 2=ind, 3=idx_ind */
+    uint32_t ind_vtx_off = 0u, ind_inst_off = 0u;
+    uint32_t idx_vtx_off = 0u, idx_inst_off = 0u;
+    uint32_t ps_flushes_before_mid = 0u, cs_flushes_before_mid = 0u;
+    uint32_t ps_flushes_before_end = 0u, cs_flushes_before_end = 0u;
+    uint32_t cur_ps_flush = 0u, cur_cs_flush = 0u;
+    for (uint32_t i = 0u; i < chain.chunks[0].len_dw;) {
+        const uint32_t hdr = ib_buf[i];
+        CHECK((hdr >> 30) == 3u);
+        const uint32_t op = (hdr >> 8) & 0xFFu;
+        const uint32_t payload = ((hdr >> 16) & 0x3FFFu) + 1u;
+        const uint32_t *p = &ib_buf[i + 1u];
+        if (op == GM_NATIVE_PM4_OP_EVENT_WRITE && payload >= 1u) {
+            const uint32_t ev = p[0] & 0x3Fu;
+            if (ev == GM_NATIVE_EVENT_PS_PARTIAL_FLUSH) cur_ps_flush++;
+            if (ev == GM_NATIVE_EVENT_CS_PARTIAL_FLUSH) cur_cs_flush++;
+        } else if (op == GM_NATIVE_PM4_OP_RELEASE_MEM && payload >= 4u &&
+                   (p[0] & 0x3Fu) == GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS &&
+                   ((p[1] >> 29) & 7u) == 3u) {
+            const uint64_t va = (uint64_t)(p[2] & 0xFFFFFFF8u) | ((uint64_t)p[3] << 32);
+            ts_vas.push_back(va);
+            order.push_back(1u);
+            if (va == kTsMidVA) {
+                ps_flushes_before_mid = cur_ps_flush;
+                cs_flushes_before_mid = cur_cs_flush;
+            } else if (va == kTsEndVA) {
+                ps_flushes_before_end = cur_ps_flush;
+                cs_flushes_before_end = cur_cs_flush;
+            }
+        } else if (op == GM_NATIVE_PM4_OP_DRAW_INDIRECT && payload >= 4u) {
+            ind_vtx_off = p[1];
+            ind_inst_off = p[2];
+            order.push_back(2u);
+        } else if (op == GM_NATIVE_PM4_OP_DRAW_INDEX_INDIRECT && payload >= 4u) {
+            idx_vtx_off = p[1];
+            idx_inst_off = p[2];
+            order.push_back(3u);
+        }
+        i += 1u + payload;
+    }
+    const uint32_t exp_vtx_off = gm_native_gfx12_sh_reg_off(kGs4Reg);
+    const uint32_t exp_inst_off = gm_native_gfx12_sh_reg_off(kGs5Reg);
+    CHECK(ind_vtx_off == exp_vtx_off && ind_inst_off == exp_inst_off);
+    CHECK(idx_vtx_off == exp_vtx_off && idx_inst_off == exp_inst_off);
+    CHECK(ts_vas.size() == 3u && ts_vas[0] == kTsStartVA && ts_vas[1] == kTsMidVA && ts_vas[2] == kTsEndVA);
+    CHECK(order.size() == 5u && order[0] == 1u && order[1] == 2u && order[2] == 1u && order[3] == 3u && order[4] == 1u);
+    CHECK(ps_flushes_before_mid >= 1u && cs_flushes_before_mid >= 1u);
+    CHECK(ps_flushes_before_end > ps_flushes_before_mid && cs_flushes_before_end > cs_flushes_before_mid);
+
+    /* 3. Empty render pass with only start/end timestamps emits 2 valid RELEASE_MEM packets. */
+    gm_native_gfx_ib_chain_init(&chain, 512u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, ib_buf.data(), 0x0000000201000000ull,
+                                           static_cast<uint32_t>(ib_buf.size())));
+    gm::native::NativeGfxRenderPassSpec empty_spec;
+    empty_spec.validate_with_oracle = true;
+    empty_spec.start_timestamps.push_back({kTsStartVA, false, false});
+    empty_spec.end_timestamps.push_back({kTsEndVA, true, false});
+    gm::native::NativeGfxSubmitResult empty_res;
+    CHECK(gm::native::encode_gfx_render_pass(empty_spec, &pre, chain, empty_res));
+    CHECK(empty_res.ok && empty_res.oracle.ts_release_mem_pkts == 2u);
+    CHECK(empty_res.oracle.malformed_packets == 0u);
+
+    /* 4. VS/FS IFT bind validation and StageTableReuseCache invalidation on bind version bump. */
+    uint64_t out_va = 0ull, out_len = 0ull;
+    CHECK(gm::native::vft::validate_vft_bind_slot(0x0000000250000000ull, 64ull, 3u, 31u, out_va, out_len));
+    CHECK(out_va == 0x0000000250000000ull && out_len == 64ull);
+    CHECK(gm::native::vft::validate_vft_bind_slot(0ull, 0ull, 3u, 31u, out_va, out_len));
+    CHECK(out_va == 0ull && out_len == 0ull);
+    CHECK(!gm::native::vft::validate_vft_bind_slot(0x0000000250000000ull, 0ull, 3u, 31u, out_va, out_len));
+    CHECK(!gm::native::vft::validate_vft_bind_slot(0x0000000250000004ull, 64ull, 3u, 31u, out_va, out_len));
+    CHECK(!gm::native::vft::validate_vft_bind_slot(0x0000000250000000ull, 64ull, 31u, 31u, out_va, out_len));
+    CHECK(!gm::native::vft::validate_vft_bind_slot((1ull << 50), 64ull, 3u, 31u, out_va, out_len));
+
+    gm::native::StageTableReuseCache cache;
+    uint64_t bind_ver = 1ull;
+    cache.record(0xABCDull, bind_ver, 0x0000000260000000ull);
+    CHECK(cache.can_reuse(0xABCDull, bind_ver));
+    ++bind_ver; /* Simulates setVertex/FragmentIntersectionFunctionTable bumping _vsBindVer/_fsBindVer. */
+    CHECK(!cache.can_reuse(0xABCDull, bind_ver));
+    cache.record(0xABCDull, bind_ver, 0x0000000260002000ull);
+    CHECK(cache.can_reuse(0xABCDull, bind_ver));
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -961,8 +1160,10 @@ int main() {
         return 1;
     if (test_draw_packets_barriers_and_runner_linux_contract() != 0)
         return 1;
+    if (test_indirect_sgpr_timestamps_and_ift_contracts() != 0)
+        return 1;
 
-    std::printf("PASS: test_native_m2_gfx (%d/6 suites passed across all 6 RDNA 4 SKUs)\n",
+    std::printf("PASS: test_native_m2_gfx (%d/7 suites passed across all 6 RDNA 4 SKUs)\n",
                 g_tests_run);
     return 0;
 }

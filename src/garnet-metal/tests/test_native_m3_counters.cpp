@@ -105,16 +105,16 @@ void test_supports_counter_sampling_matrix() {
     EXPECT(cap_ok.valid_bits == 64u, "valid_bits preserved");
     EXPECT(cap_ok.period_ns == 10.0, "100,000 kHz must yield 10.0 ns/tick");
 
-    /* Honest matrix: Stage (Compute/Blit/Render pass start/end), Dispatch, and Blit YES;
-     * Draw (per-draw render) and TileDispatch remain NO until wired. */
+    /* Honest matrix: Stage (Compute/Blit/Render pass start/end), Draw (render in-IB),
+     * Dispatch, and Blit YES; TileDispatch remains NO. */
     EXPECT(native_counter_supports_sampling_point(cap_ok, RDNA4CNT_SP_STAGE),
            "AtStageBoundary supported across compute/blit/render passes");
     EXPECT(native_counter_supports_sampling_point(cap_ok, RDNA4CNT_SP_DISPATCH),
            "AtDispatchBoundary supported on compute");
     EXPECT(native_counter_supports_sampling_point(cap_ok, RDNA4CNT_SP_BLIT),
            "AtBlitBoundary supported via SampleTimestamp batch");
-    EXPECT(!native_counter_supports_sampling_point(cap_ok, RDNA4CNT_SP_DRAW),
-           "AtDrawBoundary must stay false until per-draw render GFX RELEASE_MEM wired");
+    EXPECT(native_counter_supports_sampling_point(cap_ok, RDNA4CNT_SP_DRAW),
+           "AtDrawBoundary supported via inline render GFX RELEASE_MEM");
     EXPECT(!native_counter_supports_sampling_point(cap_ok, RDNA4CNT_SP_TILE_DISPATCH),
            "AtTileDispatchBoundary must stay false");
     EXPECT(!native_counter_supports_sampling_point(cap_ok, 99u),
@@ -123,6 +123,8 @@ void test_supports_counter_sampling_matrix() {
     /* Kill-switch suppresses all points even with valid caps. */
     EXPECT(!native_counter_supports_sampling_point(cap_ok, RDNA4CNT_SP_STAGE, "0"),
            "kill-switch disables AtStageBoundary");
+    EXPECT(!native_counter_supports_sampling_point(cap_ok, RDNA4CNT_SP_DRAW, "0"),
+           "kill-switch disables AtDrawBoundary");
     EXPECT(!native_counter_supports_sampling_point(cap_ok, RDNA4CNT_SP_DISPATCH, "0"),
            "kill-switch disables AtDispatchBoundary");
     EXPECT(!native_counter_supports_sampling_point(cap_ok, RDNA4CNT_SP_BLIT, "0"),

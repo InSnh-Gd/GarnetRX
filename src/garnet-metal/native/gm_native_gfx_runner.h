@@ -33,6 +33,13 @@ enum class NativeGfxDrawKind : uint8_t {
     IndexedIndirect = 3u,
     MeshDirect      = 4u,
     MeshIndirect    = 5u,
+    TimestampSample = 6u,
+};
+
+struct NativeGfxTimestampSample {
+    uint64_t dst_gpu_va = 0ull;
+    bool     with_barrier = false;
+    bool     inv_l2 = false;
 };
 
 struct NativeGfxSurface {
@@ -60,8 +67,11 @@ struct NativeGfxDrawCall {
 
     /* Indirect buffer binding */
     uint64_t indirect_va = 0ull;
-    uint32_t base_vtx_sh_reg = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0;
-    uint32_t base_inst_sh_reg = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u;
+    uint32_t base_vtx_sh_reg = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u * 4u;
+    uint32_t base_inst_sh_reg = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 5u * 4u;
+
+    /* In-IB GPU timestamp sample (used when kind == TimestampSample). */
+    NativeGfxTimestampSample timestamp = {};
 
     /* Optional per-draw state overrides (dirty-state shadow elides unchanged writes) */
     bool has_viewport = false;
@@ -167,6 +177,10 @@ struct NativeGfxRenderPassSpec {
     bool     enable_hazard_tracking = true;
     bool     validate_with_oracle = false;
     gm_native_gfx12_wa_config_t wa = gm_native_gfx12_default_wa_config(2680u);
+
+    /* Optional in-IB GFX12 RELEASE_MEM(BOTTOM_OF_PIPE_TS) pass-start / pass-end samples. */
+    std::vector<NativeGfxTimestampSample> start_timestamps;
+    std::vector<NativeGfxTimestampSample> end_timestamps;
 
     /* Optional timeline wait / signal dependencies */
     std::vector<NativeTimelineSubmitWait>   waits;

@@ -593,6 +593,84 @@ static int test_gfx_extensions_dualsrc_mrt_and_viewport_bounds() {
     return 0;
 }
 
+static int test_draw_indirect_validation() {
+    ++g_tests_run;
+    std::string err;
+    uint32_t prim_gfx = 0u, idx_gfx = 0u, max_idx = 0u;
+    uint64_t eff_ind = 0ull, eff_idx = 0ull;
+    const uint64_t kIndVA = 0x0000000210000000ull;
+    const uint64_t kIdxVA = 0x0000000220000000ull;
+
+    /* Valid non-indexed indirect draw (16B aligned). */
+    CHECK(validate_draw_indirect(static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+                                 kIndVA, 64ull, 16ull, prim_gfx, eff_ind, err) == MtlStatus::Ok);
+    CHECK(eff_ind == kIndVA + 16ull);
+    /* Exact end boundary (16B left). */
+    CHECK(validate_draw_indirect(static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+                                 kIndVA, 32ull, 16ull, prim_gfx, eff_ind, err) == MtlStatus::Ok);
+    /* Fail closed: unaligned offset, short buffer, zero VA, non-canonical VA, bad prim. */
+    CHECK(validate_draw_indirect(static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+                                 kIndVA, 64ull, 2ull, prim_gfx, eff_ind, err) == MtlStatus::InvalidArgument);
+    CHECK(validate_draw_indirect(static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+                                 kIndVA, 15ull, 0ull, prim_gfx, eff_ind, err) == MtlStatus::OutOfBounds);
+    CHECK(validate_draw_indirect(static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+                                 kIndVA, 32ull, 20ull, prim_gfx, eff_ind, err) == MtlStatus::OutOfBounds);
+    CHECK(validate_draw_indirect(static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+                                 0ull, 64ull, 0ull, prim_gfx, eff_ind, err) == MtlStatus::OutOfBounds);
+    CHECK(validate_draw_indirect(static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+                                 (1ull << 50), 64ull, 0ull, prim_gfx, eff_ind, err) == MtlStatus::OutOfBounds);
+    CHECK(validate_draw_indirect(99ull, kIndVA, 64ull, 0ull, prim_gfx, eff_ind, err) == MtlStatus::Unsupported);
+
+    /* Valid indexed indirect draw (20B aligned + UInt16/UInt32). */
+    CHECK(validate_draw_indexed_indirect(
+              static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+              static_cast<uint64_t>(MtlIndexType::UInt16),
+              kIdxVA, 128ull, 2ull, kIndVA, 64ull, 4ull,
+              prim_gfx, idx_gfx, eff_idx, max_idx, eff_ind, err) == MtlStatus::Ok);
+    CHECK(eff_idx == kIdxVA + 2ull);
+    CHECK(max_idx == 63u);
+    CHECK(eff_ind == kIndVA + 4ull);
+    CHECK(validate_draw_indexed_indirect(
+              static_cast<uint64_t>(MtlPrimitiveType::TriangleStrip),
+              static_cast<uint64_t>(MtlIndexType::UInt32),
+              kIdxVA, 64ull, 4ull, kIndVA, 24ull, 4ull,
+              prim_gfx, idx_gfx, eff_idx, max_idx, eff_ind, err) == MtlStatus::Ok);
+    CHECK(max_idx == 15u);
+
+    /* Fail closed: 19B indirect buffer, misaligned index offset, empty index buffer, bad VA. */
+    CHECK(validate_draw_indexed_indirect(
+              static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+              static_cast<uint64_t>(MtlIndexType::UInt32),
+              kIdxVA, 64ull, 0ull, kIndVA, 19ull, 0ull,
+              prim_gfx, idx_gfx, eff_idx, max_idx, eff_ind, err) == MtlStatus::OutOfBounds);
+    CHECK(validate_draw_indexed_indirect(
+              static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+              static_cast<uint64_t>(MtlIndexType::UInt32),
+              kIdxVA, 64ull, 2ull, kIndVA, 64ull, 0ull,
+              prim_gfx, idx_gfx, eff_idx, max_idx, eff_ind, err) == MtlStatus::InvalidArgument);
+    CHECK(validate_draw_indexed_indirect(
+              static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+              static_cast<uint64_t>(MtlIndexType::UInt16),
+              kIdxVA, 64ull, 64ull, kIndVA, 64ull, 0ull,
+              prim_gfx, idx_gfx, eff_idx, max_idx, eff_ind, err) == MtlStatus::OutOfBounds);
+    CHECK(validate_draw_indexed_indirect(
+              static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+              static_cast<uint64_t>(MtlIndexType::UInt32),
+              kIdxVA, 64ull, 0ull, kIndVA, 64ull, 2ull,
+              prim_gfx, idx_gfx, eff_idx, max_idx, eff_ind, err) == MtlStatus::InvalidArgument);
+    CHECK(validate_draw_indexed_indirect(
+              static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+              static_cast<uint64_t>(MtlIndexType::UInt32),
+              0ull, 64ull, 0ull, kIndVA, 64ull, 0ull,
+              prim_gfx, idx_gfx, eff_idx, max_idx, eff_ind, err) == MtlStatus::OutOfBounds);
+    CHECK(validate_draw_indexed_indirect(
+              static_cast<uint64_t>(MtlPrimitiveType::Triangle),
+              static_cast<uint64_t>(MtlIndexType::UInt32),
+              kIdxVA, 64ull, 0ull, (1ull << 50), 64ull, 0ull,
+              prim_gfx, idx_gfx, eff_idx, max_idx, eff_ind, err) == MtlStatus::OutOfBounds);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -607,6 +685,7 @@ int main() {
     rc |= test_vertex_format_table();
     rc |= test_clear_color_all_formats_and_edges();
     rc |= test_gfx_extensions_dualsrc_mrt_and_viewport_bounds();
+    rc |= test_draw_indirect_validation();
     if (rc == 0) {
         std::printf("test_native_m5_gfx_state: PASS (%d tests)\n", g_tests_run);
     }

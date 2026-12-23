@@ -1393,6 +1393,47 @@ static inline bool gm_native_gfx_emit_wa_bop_ts(gm_native_gfx_ib_chain_t *chain)
     return !chain->overflowed;
 }
 
+/* Emit GFX12 RELEASE_MEM BOTTOM_OF_PIPE_TS (64-bit GPU clock) for render timestamp counters.
+ * Optional with_barrier emits PS_PARTIAL_FLUSH + CS_PARTIAL_FLUSH before RELEASE_MEM so
+ * prior draw/dispatch work drains before the timestamp is captured. Rejects null, misaligned,
+ * non-canonical 48-bit VAs, and insufficient IB space without writing partial dwords. */
+static inline bool gm_native_gfx_emit_timestamp_sample(gm_native_gfx_ib_chain_t *chain,
+                                                       uint64_t dst_gpu_va,
+                                                       bool with_barrier,
+                                                       bool inv_l2) {
+    if (!chain || dst_gpu_va == 0ull || (dst_gpu_va & 7ull) != 0ull ||
+        !gm_native_va_is_canonical_48(dst_gpu_va)) {
+        return false;
+    }
+    const uint32_t need_dw = with_barrier ? (2u + 2u + 8u) : 8u;
+    if (!gm_native_gfx_ib_reserve(chain, need_dw))
+        return false;
+    if (with_barrier) {
+        if (!gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_PS_PARTIAL_FLUSH, 4u) ||
+            !gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_CS_PARTIAL_FLUSH, 4u)) {
+            return false;
+        }
+    }
+    const uint32_t dw1 =
+        GM_NATIVE_EVENT_WORD(GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS, 5u) |
+        (inv_l2 ? (1u << 20) : 0u) | /* GL2_INV */
+        (1u << 21) |                 /* GL2_WB */
+        (1u << 22) |                 /* SEQ_FORWARD */
+        (3u << 25);                  /* CACHE_POLICY_BYPASS */
+    const uint32_t dw2 =
+        (3u << 29) |                 /* DATA_SEL = 64-bit GPU clock */
+        (3u << 24);                  /* INT_SEL = SEND_DATA_AFTER_WR_CONFIRM, DST_SEL = 0 (memory) */
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_RELEASE_MEM, 6u));
+    gm_native_gfx_ib_emit_dw(chain, dw1);
+    gm_native_gfx_ib_emit_dw(chain, dw2);
+    gm_native_gfx_ib_emit_dw(chain, (uint32_t)(dst_gpu_va & 0xFFFFFFF8ull));
+    gm_native_gfx_ib_emit_dw(chain, (uint32_t)(dst_gpu_va >> 32));
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    return !chain->overflowed;
+}
+
 /* Emit GFX12 RELEASE_MEM CACHE_FLUSH_AND_INV_TS_EVENT (optionally writing a 64-bit fence value). */
 static inline bool gm_native_gfx_emit_cache_flush_ts(gm_native_gfx_ib_chain_t *chain,
                                                      uint64_t dst_va,
@@ -1943,6 +1984,10 @@ typedef struct gm_native_gfx_ib_oracle {
     uint32_t event_writes;
     uint32_t release_mem_pkts;
     uint32_t wa_bop_pkts;
+    uint32_t ts_release_mem_pkts;
+    uint64_t last_ts_release_mem_va;
+    uint32_t last_ts_release_mem_dw1;
+    uint32_t last_ts_release_mem_dw2;
     uint32_t acquire_mem_pkts;
     uint32_t acquire_l0_pkts;
     uint32_t acquire_indirect_pkts;
@@ -2183,7 +2228,15 @@ static inline bool gm_native_oracle_parse_chunk(gm_native_gfx_ib_oracle_t *o,
             if (payload_dw >= 1u &&
                 (p[0] & 0x3Fu) == GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS &&
                 (p[0] & GM_NATIVE_RELEASE_MEM_PWS_ENABLE) == 0u) {
-                o->wa_bop_pkts++;
+                if (payload_dw >= 4u && ((p[1] >> 29) & 7u) == 3u) {
+                    o->ts_release_mem_pkts++;
+                    o->last_ts_release_mem_dw1 = p[0];
+                    o->last_ts_release_mem_dw2 = p[1];
+                    o->last_ts_release_mem_va =
+                        (uint64_t)(p[2] & 0xFFFFFFF8u) | ((uint64_t)p[3] << 32);
+                } else {
+                    o->wa_bop_pkts++;
+                }
             }
             break;
         case GM_NATIVE_PM4_OP_ACQUIRE_MEM:

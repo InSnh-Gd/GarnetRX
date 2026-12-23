@@ -71,16 +71,16 @@ inline NativeCounterErrorCode native_counter_validate_desc(uint64_t sample_count
 }
 
 /* Populate honest sampling-point matrix matching wired GPU RELEASE_MEM(TIMESTAMP) seams:
- *   - Stage: Compute/Blit/Render pass start/end sampleBufferAttachments wired
+ *   - Stage: Compute/Blit/Render pass start/end sampleBufferAttachments wired (GFX in-IB)
+ *   - Draw: Render sampleCountersInBuffer: wired inline inside GFX IB
  *   - Dispatch: Compute sampleCountersInBuffer: wired inside compute IB
  *   - Blit: Blit sampleCountersInBuffer: wired via SampleTimestamp batch
- *   - Draw: Per-draw render GFX RELEASE_MEM not yet wired (stays false)
  *   - TileDispatch: Not supported (stays false) */
 inline void native_counter_apply_supported_points(NativeCounterCaps &caps) {
     caps.supports_stage = caps.supported;
     caps.supports_dispatch = caps.supported;
     caps.supports_blit = caps.supported;
-    caps.supports_draw = false;
+    caps.supports_draw = caps.supported;
     caps.supports_tile_dispatch = false;
 }
 

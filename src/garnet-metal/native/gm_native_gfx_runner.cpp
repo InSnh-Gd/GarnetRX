@@ -334,6 +334,14 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
     }
 
     for (const auto &d : *sp.draws) {
+        if (d.kind == NativeGfxDrawKind::TimestampSample) {
+            if (!gm_native_gfx_emit_timestamp_sample(
+                    &chain, d.timestamp.dst_gpu_va, d.timestamp.with_barrier, d.timestamp.inv_l2)) {
+                out_error = "in-IB GFX timestamp RELEASE_MEM failed (invalid VA or IB overflow)";
+                return false;
+            }
+            continue;
+        }
         if (d.has_viewport && !gm_native_gfx_encoder_set_viewport(&enc, 0u, &d.viewport)) {
             out_error = "per-draw set_viewport failed";
             return false;
@@ -392,7 +400,15 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
 
         gm_native_hazard_op_t h_op = {};
         const gm_native_hazard_op_t *h_ptr = nullptr;
-        if (!d.accesses.empty() || d.is_indirect_hazard) {
+        if (d.is_indirect_hazard && d.accesses.empty() &&
+            (d.kind == NativeGfxDrawKind::Indirect ||
+             d.kind == NativeGfxDrawKind::IndexedIndirect)) {
+            if (!gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_INDIRECT, true, true, true)) {
+                out_error = "indirect draw barrier emission failed";
+                return false;
+            }
+            gm_native_hazard_on_barrier(&hazard, GM_NATIVE_HAZARD_INDIRECT);
+        } else if (!d.accesses.empty() || d.is_indirect_hazard) {
             h_op.accesses = d.accesses.empty() ? nullptr : d.accesses.data();
             h_op.count = static_cast<uint32_t>(d.accesses.size());
             h_op.is_indirect_dispatch = d.is_indirect_hazard;
@@ -401,6 +417,9 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
 
         bool ok = false;
         switch (d.kind) {
+        case NativeGfxDrawKind::TimestampSample:
+            ok = true;
+            break;
         case NativeGfxDrawKind::Auto:
             ok = gm_native_gfx_encoder_draw_auto(
                 &enc, d.prim_type, d.vertex_count, d.instance_count,
@@ -589,6 +608,14 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         }
     }
 
+    for (const auto &ts : spec.start_timestamps) {
+        if (!gm_native_gfx_emit_timestamp_sample(
+                &chain, ts.dst_gpu_va, ts.with_barrier, ts.inv_l2)) {
+            out_result.error = "pass-start GFX timestamp RELEASE_MEM failed (invalid VA or IB overflow)";
+            return false;
+        }
+    }
+
     if (!spec.subpasses.empty()) {
         for (size_t sp_idx = 0u; sp_idx < spec.subpasses.size(); ++sp_idx) {
             const auto &sp = spec.subpasses[sp_idx];
@@ -610,7 +637,8 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                 return false;
             }
         }
-    } else {
+    } else if (!spec.draws.empty() ||
+               (spec.start_timestamps.empty() && spec.end_timestamps.empty())) {
         SubpassView view;
         view.screen_scissor = &spec.screen_scissor;
         view.initial_viewport = &spec.initial_viewport;
@@ -624,6 +652,14 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         view.depth_target = spec.depth_target;
         view.draws = &spec.draws;
         if (!encode_gfx_subpass(enc, hazard, chain, view, false, out_result.error)) {
+            return false;
+        }
+    }
+
+    for (const auto &ts : spec.end_timestamps) {
+        if (!gm_native_gfx_emit_timestamp_sample(
+                &chain, ts.dst_gpu_va, ts.with_barrier, ts.inv_l2)) {
+            out_result.error = "pass-end GFX timestamp RELEASE_MEM failed (invalid VA or IB overflow)";
             return false;
         }
     }

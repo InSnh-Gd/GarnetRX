@@ -111,6 +111,9 @@ __attribute__((visibility("hidden")))
 - (void)setVertexVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex;
 - (void)setVertexVisibleFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)tables
                        withBufferRange:(NSRange)range;
+- (void)setVertexIntersectionFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex;
+- (void)setVertexIntersectionFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)tables
+                            withBufferRange:(NSRange)range;
 - (void)setVertexAccelerationStructure:(nullable id)accelerationStructure
                          atBufferIndex:(NSUInteger)bufferIndex;
 
@@ -122,6 +125,9 @@ __attribute__((visibility("hidden")))
 - (void)setFragmentVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex;
 - (void)setFragmentVisibleFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)tables
                          withBufferRange:(NSRange)range;
+- (void)setFragmentIntersectionFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex;
+- (void)setFragmentIntersectionFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)tables
+                              withBufferRange:(NSRange)range;
 - (void)setFragmentAccelerationStructure:(nullable id)accelerationStructure
                            atBufferIndex:(NSUInteger)bufferIndex;
 - (void)useResource:(nullable id)resource usage:(MTLResourceUsage)usage;
@@ -187,6 +193,20 @@ __attribute__((visibility("hidden")))
                 instanceCount:(NSUInteger)instanceCount
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance;
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+        indirectBuffer:(id)indirectBuffer
+  indirectBufferOffset:(NSUInteger)indirectBufferOffset;
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+               indirectBuffer:(id)indirectBuffer
+         indirectBufferOffset:(NSUInteger)indirectBufferOffset;
+
+- (void)sampleCountersInBuffer:(id)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier;
 
 - (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages;
 - (void)waitForFence:(id)fence beforeStages:(MTLRenderStages)stages;

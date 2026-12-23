@@ -51,6 +51,7 @@ __attribute__((visibility("hidden")))
                      timeoutNS:(uint64_t)timeoutNS
                          error:(NSError * _Nullable * _Nullable)error;
 - (void)gmMarkSlotSampled:(NSUInteger)sampleIndex retireSeq:(uint64_t)seq;
+- (void)gmMarkSlotSampled:(NSUInteger)sampleIndex gfxRetireSeq:(uint64_t)seq;
 
 @end
 

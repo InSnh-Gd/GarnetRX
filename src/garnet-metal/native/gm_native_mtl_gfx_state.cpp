@@ -1661,6 +1661,102 @@ MtlStatus validate_draw_indexed(uint64_t prim_type,
     return MtlStatus::Ok;
 }
 
+MtlStatus validate_draw_indirect(uint64_t prim_type,
+                                 uint64_t indirect_buf_va,
+                                 uint64_t indirect_buf_len,
+                                 uint64_t indirect_buf_offset,
+                                 uint32_t &out_prim_gfx12,
+                                 uint64_t &out_eff_indirect_va,
+                                 std::string &out_error) {
+    out_eff_indirect_va = 0ull;
+    uint32_t vpp = 1u;
+    if (!mtl_primitive_type_to_gfx12(prim_type, out_prim_gfx12, vpp)) {
+        out_error = "unsupported MTLPrimitiveType";
+        return MtlStatus::Unsupported;
+    }
+    if ((indirect_buf_offset & 3ull) != 0ull) {
+        out_error = "indirectBufferOffset must be 4-byte aligned";
+        return MtlStatus::InvalidArgument;
+    }
+    if (indirect_buf_va == 0ull || indirect_buf_offset > indirect_buf_len ||
+        kMtlDrawPrimitivesIndirectArgsBytes > indirect_buf_len - indirect_buf_offset) {
+        out_error = "indirect draw exceeds indirectBuffer bounds (requires 16 bytes)";
+        return MtlStatus::OutOfBounds;
+    }
+    if (!gm_native_blit_va_range_valid(indirect_buf_va, indirect_buf_offset,
+                                       kMtlDrawPrimitivesIndirectArgsBytes,
+                                       &out_eff_indirect_va) ||
+        (out_eff_indirect_va & 3ull) != 0ull) {
+        out_error = "indirectBuffer VA + offset overflows, is misaligned, or is not canonical 48-bit";
+        return MtlStatus::OutOfBounds;
+    }
+    return MtlStatus::Ok;
+}
+
+MtlStatus validate_draw_indexed_indirect(uint64_t prim_type,
+                                         uint64_t index_type,
+                                         uint64_t index_buf_va,
+                                         uint64_t index_buf_len,
+                                         uint64_t index_buf_offset,
+                                         uint64_t indirect_buf_va,
+                                         uint64_t indirect_buf_len,
+                                         uint64_t indirect_buf_offset,
+                                         uint32_t &out_prim_gfx12,
+                                         uint32_t &out_idx_type_gfx12,
+                                         uint64_t &out_eff_index_va,
+                                         uint32_t &out_max_indices,
+                                         uint64_t &out_eff_indirect_va,
+                                         std::string &out_error) {
+    out_eff_index_va = 0ull;
+    out_max_indices = 0u;
+    out_eff_indirect_va = 0ull;
+    uint32_t vpp = 1u;
+    if (!mtl_primitive_type_to_gfx12(prim_type, out_prim_gfx12, vpp)) {
+        out_error = "unsupported MTLPrimitiveType";
+        return MtlStatus::Unsupported;
+    }
+    uint32_t bpi = 0u;
+    if (!mtl_index_type_to_gfx12(index_type, out_idx_type_gfx12, bpi)) {
+        out_error = "unsupported MTLIndexType";
+        return MtlStatus::Unsupported;
+    }
+    if ((index_buf_offset % bpi) != 0ull) {
+        out_error = "indexBufferOffset must be aligned to index element size";
+        return MtlStatus::InvalidArgument;
+    }
+    if (index_buf_va == 0ull || index_buf_offset > index_buf_len ||
+        index_buf_len - index_buf_offset < bpi) {
+        out_error = "indexed indirect draw exceeds indexBuffer bounds";
+        return MtlStatus::OutOfBounds;
+    }
+    const uint64_t avail_bytes = index_buf_len - index_buf_offset;
+    if (!gm_native_blit_va_range_valid(index_buf_va, index_buf_offset, avail_bytes,
+                                       &out_eff_index_va) ||
+        (out_eff_index_va & (static_cast<uint64_t>(bpi) - 1ull)) != 0ull) {
+        out_error = "indexBuffer VA + offset overflows, is misaligned, or is not canonical 48-bit";
+        return MtlStatus::OutOfBounds;
+    }
+    if ((indirect_buf_offset & 3ull) != 0ull) {
+        out_error = "indirectBufferOffset must be 4-byte aligned";
+        return MtlStatus::InvalidArgument;
+    }
+    if (indirect_buf_va == 0ull || indirect_buf_offset > indirect_buf_len ||
+        kMtlDrawIndexedPrimitivesIndirectArgsBytes > indirect_buf_len - indirect_buf_offset) {
+        out_error = "indexed indirect draw exceeds indirectBuffer bounds (requires 20 bytes)";
+        return MtlStatus::OutOfBounds;
+    }
+    if (!gm_native_blit_va_range_valid(indirect_buf_va, indirect_buf_offset,
+                                       kMtlDrawIndexedPrimitivesIndirectArgsBytes,
+                                       &out_eff_indirect_va) ||
+        (out_eff_indirect_va & 3ull) != 0ull) {
+        out_error = "indirectBuffer VA + offset overflows, is misaligned, or is not canonical 48-bit";
+        return MtlStatus::OutOfBounds;
+    }
+    const uint64_t avail_indices = avail_bytes / bpi;
+    out_max_indices = static_cast<uint32_t>(std::min<uint64_t>(avail_indices, UINT32_MAX));
+    return MtlStatus::Ok;
+}
+
 MtlStatus validate_buf_tex_copy(bool buf_to_tex,
                                 uint64_t buf_len,
                                 uint64_t buf_offset,

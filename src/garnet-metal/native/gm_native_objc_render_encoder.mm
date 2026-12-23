@@ -8,6 +8,7 @@
 #import "gm_native_objc_render_internal.h"
 #import <objc/message.h>
 #import "gm_native_objc_counters.h"
+#import "gm_native_objc_ift.h"
 #import "gm_native_objc_mesh.h"
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sparse.h"
@@ -62,6 +63,8 @@ struct RecordedColorTarget {
 struct RecordedDraw {
     GarnetNativeRenderPipelineState *pipeline = nil;
     GarnetNativeMeshRenderPipelineState *meshPipeline = nil;
+    GarnetNativeCounterSampleBuffer *sampleBuffer = nil;
+    NSUInteger sampleIndex = 0u;
     gm::native::NativeGfxDrawCall call;
     gm_native_gfx_viewport_t viewport = {};
     gm_native_gfx_scissor_t scissor = {};
@@ -118,6 +121,8 @@ struct RenderEncoderPools : gm::native::mtl::RecycledRenderPoolsHolder {
         batchSpec.subpasses.clear();
         batchSpec.color_targets.clear();
         batchSpec.draws.clear();
+        batchSpec.start_timestamps.clear();
+        batchSpec.end_timestamps.clear();
         batchSpec.waits.clear();
         batchSpec.signals.clear();
     }
@@ -213,6 +218,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     uint64_t _objBindVer;
 
     std::shared_ptr<RenderEncoderPools> _pools;
+    std::vector<gm::native::mtl::PassSampleRequest> _startSampleTimestamps;
     std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
     BOOL _ended;
 }
@@ -389,14 +395,9 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         _pools = std::make_shared<RenderEncoderPools>();
     }
     _pools->clear_keep_capacity();
+    _startSampleTimestamps = std::move(startSamples);
     _endSampleTimestamps = std::move(endSamples);
     _ended = NO;
-    for (const auto &s : startSamples) {
-        [_cmdBuf gmAppendSampleTimestamp:s.sampleBuffer
-                             sampleIndex:s.sampleIndex
-                                dstGpuVA:s.dstGpuVA
-                                   invL2:NO];
-    }
     return self;
 }
 
@@ -766,6 +767,66 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     if (_ended || !tables) return;
     for (NSUInteger i = 0; i < range.length; ++i) {
         [self setFragmentVisibleFunctionTable:tables[i] atBufferIndex:(range.location + i)];
+    }
+}
+
+- (void)gmSetStageIft:(StageBindSlot *)table
+                table:(nullable id)iftObj
+                index:(NSUInteger)index {
+    if (_ended) return;
+    if (![self gmValidStageBufferIndex:index]) return;
+    if (iftObj != nil &&
+        (![iftObj isKindOfClass:[GarnetNativeIntersectionFunctionTable class]] ||
+         [(GarnetNativeIntersectionFunctionTable *)iftObj device] != _device)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid intersection function table or device")];
+        return;
+    }
+    auto *ift = static_cast<GarnetNativeIntersectionFunctionTable *>(iftObj);
+    uint64_t outVA = 0ull;
+    uint64_t outLen = 0ull;
+    if (!gm::native::vft::validate_vft_bind_slot(
+            ift ? [ift gmBaseGpuVA] : 0ull,
+            ift ? [ift gmByteSize] : 0ull,
+            static_cast<uint32_t>(index),
+            static_cast<uint32_t>(gm::native::mtl::kMaxBufferBindings),
+            outVA,
+            outLen)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid intersection function table VA, size, or slot")];
+        return;
+    }
+    auto &slot = table[index];
+    slot.buffer = nil;
+    slot.baseVA = outVA;
+    slot.effectiveVA = outVA;
+    slot.length = outLen;
+    slot.isTransient = false;
+    if (table == _vsBuffers) ++_vsBindVer;
+    else if (table == _fsBuffers) ++_fsBindVer;
+    else if (table == _objBuffers) ++_objBindVer;
+    if (ift) {
+        [_cmdBuf gmRetainInFlight:ift];
+    }
+}
+- (void)setVertexIntersectionFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex {
+    [self gmSetStageIft:_vsBuffers table:table index:bufferIndex];
+}
+- (void)setVertexIntersectionFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)tables
+                            withBufferRange:(NSRange)range {
+    if (_ended || !tables) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setVertexIntersectionFunctionTable:tables[i] atBufferIndex:(range.location + i)];
+    }
+}
+- (void)setFragmentIntersectionFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)bufferIndex {
+    [self gmSetStageIft:_fsBuffers table:table index:bufferIndex];
+}
+- (void)setFragmentIntersectionFunctionTables:(const id _Nullable __unsafe_unretained * _Nullable)tables
+                              withBufferRange:(NSRange)range {
+    if (_ended || !tables) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentIntersectionFunctionTable:tables[i] atBufferIndex:(range.location + i)];
     }
 }
 
@@ -1467,6 +1528,138 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     [self gmSnapshotDraw:d extraRetain:ib];
 }
 
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+        indirectBuffer:(id)indirectBuffer
+  indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (_ended) return;
+    if (!_pipeline) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            4, @"drawPrimitives:indirectBuffer: called without render pipeline state")];
+        return;
+    }
+    if (!indirectBuffer || ![indirectBuffer isKindOfClass:[GarnetNativeBuffer class]] ||
+        [(GarnetNativeBuffer *)indirectBuffer device] != _device) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawPrimitives:indirectBuffer: requires a valid same-device GarnetNativeBuffer")];
+        return;
+    }
+    GarnetNativeBuffer *indBuf = static_cast<GarnetNativeBuffer *>(indirectBuffer);
+    uint32_t primGfx12 = 0u;
+    uint64_t effIndirectVA = 0ull;
+    std::string err;
+    const auto st = gm::native::mtl::validate_draw_indirect(
+        static_cast<uint64_t>(primitiveType),
+        [indBuf gmBaseGpuVA], static_cast<uint64_t>(indBuf.length),
+        static_cast<uint64_t>(indirectBufferOffset),
+        primGfx12, effIndirectVA, err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            status_code(st), [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+
+    _pools->draws.emplace_back();
+    RecordedDraw &d = _pools->draws.back();
+    d.retainedBuffers = _pools->bufPool.begin_slice();
+    d.call.kind = gm::native::NativeGfxDrawKind::Indirect;
+    d.call.prim_type = primGfx12;
+    d.call.indirect_va = effIndirectVA;
+    d.call.base_vtx_sh_reg = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u * 4u;
+    d.call.base_inst_sh_reg = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 5u * 4u;
+    d.call.is_indirect_hazard = true;
+    [self gmSnapshotDraw:d extraRetain:indBuf];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+               indirectBuffer:(id)indirectBuffer
+         indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (_ended) return;
+    if (!_pipeline) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            4, @"drawIndexedPrimitives:indirectBuffer: called without render pipeline state")];
+        return;
+    }
+    if (!indexBuffer || ![indexBuffer isKindOfClass:[GarnetNativeBuffer class]] ||
+        [(GarnetNativeBuffer *)indexBuffer device] != _device) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawIndexedPrimitives:indirectBuffer: requires a valid same-device indexBuffer")];
+        return;
+    }
+    if (!indirectBuffer || ![indirectBuffer isKindOfClass:[GarnetNativeBuffer class]] ||
+        [(GarnetNativeBuffer *)indirectBuffer device] != _device) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawIndexedPrimitives:indirectBuffer: requires a valid same-device indirectBuffer")];
+        return;
+    }
+    GarnetNativeBuffer *idxBuf = static_cast<GarnetNativeBuffer *>(indexBuffer);
+    GarnetNativeBuffer *indBuf = static_cast<GarnetNativeBuffer *>(indirectBuffer);
+    uint32_t primGfx12 = 0u, idxGfx12 = 0u, maxIdx = 0u;
+    uint64_t effIdxVA = 0ull, effIndirectVA = 0ull;
+    std::string err;
+    const auto st = gm::native::mtl::validate_draw_indexed_indirect(
+        static_cast<uint64_t>(primitiveType), static_cast<uint64_t>(indexType),
+        [idxBuf gmBaseGpuVA], static_cast<uint64_t>(idxBuf.length),
+        static_cast<uint64_t>(indexBufferOffset),
+        [indBuf gmBaseGpuVA], static_cast<uint64_t>(indBuf.length),
+        static_cast<uint64_t>(indirectBufferOffset),
+        primGfx12, idxGfx12, effIdxVA, maxIdx, effIndirectVA, err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            status_code(st), [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+
+    _pools->draws.emplace_back();
+    RecordedDraw &d = _pools->draws.back();
+    d.retainedBuffers = _pools->bufPool.begin_slice();
+    d.call.kind = gm::native::NativeGfxDrawKind::IndexedIndirect;
+    d.call.prim_type = primGfx12;
+    d.call.index_type = idxGfx12;
+    d.call.index_va = effIdxVA;
+    d.call.max_index_count = maxIdx;
+    d.call.indirect_va = effIndirectVA;
+    d.call.base_vtx_sh_reg = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u * 4u;
+    d.call.base_inst_sh_reg = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 5u * 4u;
+    d.call.is_indirect_hazard = true;
+    [self gmSnapshotDraw:d extraRetain:indBuf];
+    _pools->bufPool.push(idxBuf, d.retainedBuffers);
+}
+
+- (void)sampleCountersInBuffer:(id)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier {
+    if (_ended) {
+        return;
+    }
+    if (!sampleBuffer || ![sampleBuffer isKindOfClass:[GarnetNativeCounterSampleBuffer class]] ||
+        static_cast<GarnetNativeCounterSampleBuffer *>(sampleBuffer).device != _device) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"render sampleCountersInBuffer requires a valid same-device GarnetNativeCounterSampleBuffer")];
+        return;
+    }
+    GarnetNativeCounterSampleBuffer *csb =
+        static_cast<GarnetNativeCounterSampleBuffer *>(sampleBuffer);
+    uint64_t dstVA = 0ull;
+    NSError *err = nil;
+    if (![csb gmValidateSampleIndex:sampleIndex outGpuVA:dstVA error:&err]) {
+        [_cmdBuf gmRecordEncodeError:err ?: gm::native::mtl::make_native_objc_error(
+            5, @"render sampleCountersInBuffer sampleIndex out of bounds")];
+        return;
+    }
+    _pools->draws.emplace_back();
+    RecordedDraw &d = _pools->draws.back();
+    d.sampleBuffer = csb;
+    d.sampleIndex = sampleIndex;
+    d.call.kind = gm::native::NativeGfxDrawKind::TimestampSample;
+    d.call.timestamp.dst_gpu_va = dstVA;
+    d.call.timestamp.with_barrier = (barrier == YES);
+    d.call.timestamp.inv_l2 = false;
+    [_cmdBuf gmRetainInFlight:csb];
+}
+
 - (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages {
     (void)stages;
     if (_ended) return;
@@ -1530,6 +1723,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     const uint32_t targetSamples = _targetSamples;
     auto pools = std::move(_pools);
     auto updateFences = std::move(_pendingUpdateFences);
+    auto startSamples = std::move(_startSampleTimestamps);
     auto endSamples = std::move(_endSampleTimestamps);
 
     bool hasTaskDraws = false;
@@ -1630,8 +1824,26 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             }
         }
 
-        if (draws.empty() && gpuClearColorMask == 0u && !needGpuDepthClear &&
-            !needGpuStencilClear && !anyResolve) {
+        std::vector<gm::native::mtl::PassSampleRequest> allSamples;
+        allSamples.reserve(startSamples.size() + endSamples.size() + 4u);
+        for (const auto &s : startSamples) allSamples.push_back(s);
+        size_t firstDrawIdx = draws.size();
+        bool hasRealDraw = false;
+        for (size_t di = 0; di < draws.size(); ++di) {
+            if (draws[di].call.kind == gm::native::NativeGfxDrawKind::TimestampSample) {
+                if (draws[di].sampleBuffer) {
+                    allSamples.push_back({draws[di].sampleBuffer, draws[di].sampleIndex,
+                                          draws[di].call.timestamp.dst_gpu_va});
+                }
+            } else if (!hasRealDraw) {
+                firstDrawIdx = di;
+                hasRealDraw = true;
+            }
+        }
+        for (const auto &s : endSamples) allSamples.push_back(s);
+
+        if (!hasRealDraw && gpuClearColorMask == 0u && !needGpuDepthClear &&
+            !needGpuStencilClear && !anyResolve && allSamples.empty()) {
             /* Never silently drop pending timeline waits on an empty render pass. */
             for (const auto &kw : submitCtx.timeline_waits) {
                 if (!kw.event) continue;
@@ -1648,6 +1860,19 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 }
             }
             return nil;
+        }
+
+        /* Prepare counter sample slots outside gfxMutex so waiting on prior compute or
+         * GFX retirement tickets cannot deadlock with concurrent encoders. */
+        for (const auto &s : allSamples) {
+            if (!s.sampleBuffer) continue;
+            NSError *prepErr = nil;
+            if (![s.sampleBuffer gmPrepareSlotForSample:s.sampleIndex
+                                              timeoutNS:10000000000ull
+                                                  error:&prepErr]) {
+                return prepErr ?: gm::native::mtl::make_native_objc_error(
+                    4, @"failed to prepare render timestamp slot");
+            }
         }
 
         /* Grab GFX12 family & chip_rev under runnerMutex before taking gfxMutex,
@@ -1788,8 +2013,23 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         batchSpec.enable_hazard_tracking = true;
         batchSpec.required_scratch_bytes_per_wave = 0u;
         batchSpec.subpasses.clear();
+        batchSpec.start_timestamps.clear();
+        batchSpec.end_timestamps.clear();
         batchSpec.waits.clear();
         batchSpec.signals.clear();
+        for (const auto &s : startSamples) {
+            batchSpec.start_timestamps.push_back({s.dstGpuVA, false, false});
+        }
+        if (!hasRealDraw) {
+            for (const auto &rd : draws) {
+                if (rd.call.kind == gm::native::NativeGfxDrawKind::TimestampSample) {
+                    batchSpec.end_timestamps.push_back(rd.call.timestamp);
+                }
+            }
+        }
+        for (const auto &s : endSamples) {
+            batchSpec.end_timestamps.push_back({s.dstGpuVA, true, false});
+        }
 
         /* 2a. Subpass: GPU meta clear for Private/tiled/MSAA color and/or depth attachments. */
         if (gpuClearColorMask != 0u || needGpuDepthClear) {
@@ -1913,20 +2153,21 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         }
 
         /* 3. Subpass: Main draws with dirty-bit state short-circuit and stage-table caching. */
-        if (!draws.empty()) {
+        if (hasRealDraw) {
+            const RecordedDraw &firstDraw = draws[firstDrawIdx];
             gm::native::NativeGfxSubpassSpec msp;
             msp.screen_scissor = {0u, 0u, targetW, targetH};
-            msp.initial_viewport = draws[0].viewport;
-            msp.initial_scissor = draws[0].scissor;
-            msp.initial_raster = draws[0].raster;
-            msp.initial_depth_stencil = draws[0].depthStencil;
+            msp.initial_viewport = firstDraw.viewport;
+            msp.initial_scissor = firstDraw.scissor;
+            msp.initial_raster = firstDraw.raster;
+            msp.initial_depth_stencil = firstDraw.depthStencil;
             msp.hiz_is_meta_op = false;
 
-            if (draws[0].meshPipeline) {
-                msp.initial_pipeline = [draws[0].meshPipeline gmGfxPipelineState];
+            if (firstDraw.meshPipeline) {
+                msp.initial_pipeline = [firstDraw.meshPipeline gmGfxPipelineState];
                 msp.initial_baked_pso_pm4 = nullptr;
             } else {
-                GarnetNativeRenderPipelineState *firstPso = draws[0].pipeline;
+                GarnetNativeRenderPipelineState *firstPso = firstDraw.pipeline;
                 msp.initial_pipeline = [firstPso gmGfxPipelineState];
                 msp.initial_baked_pso_pm4 = &[firstPso gmBakedPipelinePm4];
             }
@@ -1936,9 +2177,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             gm_native_gfx_blend_state_t initBlends[gm::native::mtl::kGfx12MaxColorTargets] = {};
             for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
                 if (colors[i].enabled && colors[i].texture) {
-                    const auto blend = draws[0].meshPipeline
-                                           ? [draws[0].meshPipeline gmBlendForAttachment:i]
-                                           : [draws[0].pipeline gmBlendForAttachment:i];
+                    const auto blend = firstDraw.meshPipeline
+                                           ? [firstDraw.meshPipeline gmBlendForAttachment:i]
+                                           : [firstDraw.pipeline gmBlendForAttachment:i];
                     msp.color_targets[i] = buildColorTarget(colors[i], blend);
                     initBlends[i] = blend;
                     colorEnableMask |= (1u << i);
@@ -1953,6 +2194,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             }
 
             for (size_t di = 0; di < draws.size(); ++di) {
+                if (draws[di].call.kind == gm::native::NativeGfxDrawKind::TimestampSample) {
+                    continue;
+                }
                 const BOOL hasFrag = draws[di].meshPipeline
                                          ? [draws[di].meshPipeline gmHasFragmentStage]
                                          : [draws[di].pipeline gmHasFragmentStage];
@@ -1979,7 +2223,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
             gm::native::RenderDirtyStateTracker dirtyTracker;
             dirtyTracker.seed_initial(
-                pipeKeyFor(draws[0]),
+                pipeKeyFor(firstDraw),
                 msp.initial_viewport, msp.initial_scissor,
                 msp.initial_raster, msp.initial_depth_stencil,
                 colorEnableMask, initBlends);
@@ -1991,6 +2235,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             pools->scratchMainDraws.clear();
             for (size_t di = 0; di < draws.size(); ++di) {
                 const auto &rd = draws[di];
+                if (rd.call.kind == gm::native::NativeGfxDrawKind::TimestampSample) {
+                    pools->scratchMainDraws.push_back(rd.call);
+                    continue;
+                }
                 gm::native::NativeGfxDrawCall call = rd.call;
                 const uint64_t pipeKey = pipeKeyFor(rd);
 
@@ -2288,7 +2536,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             }
         }
 
-        if (!batchSpec.subpasses.empty()) {
+        if (!batchSpec.subpasses.empty() || !batchSpec.start_timestamps.empty() ||
+            !batchSpec.end_timestamps.empty()) {
             batchSpec.waits = submitCtx.timeline_waits;
             batchSpec.signals = submitCtx.timeline_signals;
             gm::native::flush_write_combined_store_fence();
@@ -2300,6 +2549,15 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 if (gfxSeq != 0ull || res.comp_seqno != 0ull) {
                     submitOut.ticket = {gm::native::PendingGpuEngine::Gfx, gfxSeq, res.comp_seqno};
                     submitOut.signal_committed = (res.ok && !batchSpec.signals.empty());
+                    for (const auto &s : allSamples) {
+                        if (s.sampleBuffer) {
+                            submitOut.retained_objects.push_back(s.sampleBuffer);
+                            if (res.ok && gfxSeq != 0ull) {
+                                [s.sampleBuffer gmMarkSlotSampled:s.sampleIndex
+                                                     gfxRetireSeq:gfxSeq];
+                            }
+                        }
+                    }
 
                     /* Retain every ObjC resource referenced by this in-flight render pass
                      * until gmFinishWithError: confirms GPU retirement. */
@@ -2379,6 +2637,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 return gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"GFX12 batched render pass failed: %s", res.error.c_str()]);
             }
+            for (const auto &s : allSamples) {
+                if (s.sampleBuffer) {
+                    [s.sampleBuffer gmMarkSlotSampled:s.sampleIndex gfxRetireSeq:0ull];
+                }
+            }
             submitOut.signal_committed = !batchSpec.signals.empty();
         }
 
@@ -2394,13 +2657,6 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         }
         return nil;
     } hasTaskDraws:(hasTaskDraws ? YES : NO)];
-
-    for (const auto &s : endSamples) {
-        [_cmdBuf gmAppendSampleTimestamp:s.sampleBuffer
-                             sampleIndex:s.sampleIndex
-                                dstGpuVA:s.dstGpuVA
-                                   invL2:NO];
-    }
 
     for (const auto &uf : updateFences) {
         [_cmdBuf gmAppendSignalFence:uf.first generation:uf.second];

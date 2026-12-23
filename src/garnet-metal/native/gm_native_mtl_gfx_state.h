@@ -472,6 +472,32 @@ MtlStatus validate_draw_indexed(uint64_t prim_type,
                                 uint32_t &out_max_indices,
                                 std::string &out_error);
 
+inline constexpr uint64_t kMtlDrawPrimitivesIndirectArgsBytes        = 16ull;
+inline constexpr uint64_t kMtlDrawIndexedPrimitivesIndirectArgsBytes = 20ull;
+
+MtlStatus validate_draw_indirect(uint64_t prim_type,
+                                 uint64_t indirect_buf_va,
+                                 uint64_t indirect_buf_len,
+                                 uint64_t indirect_buf_offset,
+                                 uint32_t &out_prim_gfx12,
+                                 uint64_t &out_eff_indirect_va,
+                                 std::string &out_error);
+
+MtlStatus validate_draw_indexed_indirect(uint64_t prim_type,
+                                         uint64_t index_type,
+                                         uint64_t index_buf_va,
+                                         uint64_t index_buf_len,
+                                         uint64_t index_buf_offset,
+                                         uint64_t indirect_buf_va,
+                                         uint64_t indirect_buf_len,
+                                         uint64_t indirect_buf_offset,
+                                         uint32_t &out_prim_gfx12,
+                                         uint32_t &out_idx_type_gfx12,
+                                         uint64_t &out_eff_index_va,
+                                         uint32_t &out_max_indices,
+                                         uint64_t &out_eff_indirect_va,
+                                         std::string &out_error);
+
 /* ---- Linear texture<->buffer & texture<->texture blit validation ---- */
 struct BufTexCopyValidation {
     bool     is_noop          = false;

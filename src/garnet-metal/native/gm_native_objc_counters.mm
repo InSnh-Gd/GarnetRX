@@ -7,6 +7,7 @@
  * by GFX12 RELEASE_MEM(TIMESTAMP) and SMUIO Golden TSC.
  */
 #import "gm_native_objc_counters.h"
+#include "gm_native_gfx_runner.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -114,6 +115,7 @@ void full_cpu_fence() {
     gm::native::NativeBuffer _bo;
     rdna4cnt_pool_state _state;
     std::vector<uint64_t> _slotLastSeq;
+    std::vector<uint64_t> _slotLastGfxSeq;
     std::mutex _mu;
     NSString *_lbl;
     NSUInteger _sampleCount;
@@ -243,6 +245,7 @@ void full_cpu_fence() {
     _sampleCount = d.sampleCount;
     _storageMode = d.storageMode;
     _slotLastSeq.assign(static_cast<size_t>(d.sampleCount), 0ull);
+    _slotLastGfxSeq.assign(static_cast<size_t>(d.sampleCount), 0ull);
     return self;
 }
 
@@ -312,9 +315,11 @@ void full_cpu_fence() {
     }
     while (true) {
         uint64_t prevSeq = 0ull;
+        uint64_t prevGfxSeq = 0ull;
         {
             std::lock_guard<std::mutex> lock(_mu);
             prevSeq = _slotLastSeq[static_cast<size_t>(sampleIndex)];
+            prevGfxSeq = _slotLastGfxSeq[static_cast<size_t>(sampleIndex)];
         }
         if (prevSeq != 0ull) {
             if (!_core || !_core->runner) {
@@ -340,14 +345,44 @@ void full_cpu_fence() {
                 return NO;
             }
         }
-        /* Re-verify _slotLastSeq under _mu; if another queue submitted a newer write
+        if (prevGfxSeq != 0ull) {
+            gm::native::NativeGfxRunner *gfx = nullptr;
+            if (_core) {
+                std::lock_guard<std::mutex> gLock(_core->gfxMutex);
+                gfx = _core->gfxRunner.get();
+            }
+            if (!gfx) {
+                if (error) {
+                    *error = make_counter_error(
+                        MTLCounterSampleBufferErrorInternal,
+                        @"GFX runner unavailable while waiting on prior render timestamp slot write");
+                }
+                return NO;
+            }
+            /* Wait outside _mu and gfxMutex; fail closed on timeout/error. */
+            std::string werr;
+            if (!gfx->wait_seqno(prevGfxSeq, timeoutNS, werr)) {
+                if (error) {
+                    *error = make_counter_error(
+                        MTLCounterSampleBufferErrorInternal,
+                        [NSString stringWithFormat:
+                                      @"prior render timestamp write wait failed for slot %lu: %s",
+                                      static_cast<unsigned long>(sampleIndex),
+                                      werr.c_str()]);
+                }
+                return NO;
+            }
+        }
+        /* Re-verify both sequence tickets under _mu; if another queue submitted a newer write
          * while we waited, loop and wait for that ticket before resetting sentinel. */
         std::lock_guard<std::mutex> lock(_mu);
-        if (_slotLastSeq[static_cast<size_t>(sampleIndex)] == prevSeq) {
+        if (_slotLastSeq[static_cast<size_t>(sampleIndex)] == prevSeq &&
+            _slotLastGfxSeq[static_cast<size_t>(sampleIndex)] == prevGfxSeq) {
             auto *slots = static_cast<uint64_t *>(_bo.cpu);
             __atomic_store_n(&slots[sampleIndex], RDNA4CNT_ERROR_VALUE, __ATOMIC_RELEASE);
             rdna4cnt_slot_clear(&_state, static_cast<uint32_t>(sampleIndex));
             _slotLastSeq[static_cast<size_t>(sampleIndex)] = 0ull;
+            _slotLastGfxSeq[static_cast<size_t>(sampleIndex)] = 0ull;
             return YES;
         }
     }
@@ -361,6 +396,17 @@ void full_cpu_fence() {
     rdna4cnt_slot_mark_sampled(&_state, static_cast<uint32_t>(sampleIndex));
     if (seq != 0ull) {
         _slotLastSeq[static_cast<size_t>(sampleIndex)] = seq;
+    }
+}
+
+- (void)gmMarkSlotSampled:(NSUInteger)sampleIndex gfxRetireSeq:(uint64_t)seq {
+    if (sampleIndex >= _sampleCount) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_mu);
+    rdna4cnt_slot_mark_sampled(&_state, static_cast<uint32_t>(sampleIndex));
+    if (seq != 0ull) {
+        _slotLastGfxSeq[static_cast<size_t>(sampleIndex)] = seq;
     }
 }
 
