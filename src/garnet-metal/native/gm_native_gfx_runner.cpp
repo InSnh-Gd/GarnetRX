@@ -96,19 +96,14 @@ gm_native_gpu_profile_t gpu_profile_from_radeon_info(const struct radeon_info &i
 
 } // namespace
 
-bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
-                          uint64_t task_ctrlbuf_va,
-                          uint32_t *ace_buf,
-                          uint32_t ace_cap_dw,
-                          uint32_t &out_ace_len_dw,
-                          std::string &out_error) {
-    out_ace_len_dw = 0u;
-    if (!ace_buf || ace_cap_dw == 0u) {
-        out_error = "encode_ace_task_pass: invalid ACE IB buffer";
-        return false;
-    }
-    bool emitted_init = false;
-    for (const auto &d : spec.draws) {
+static bool encode_ace_task_draw_list(const std::vector<NativeGfxDrawCall> &draws,
+                                      uint64_t task_ctrlbuf_va,
+                                      uint32_t *ace_buf,
+                                      uint32_t ace_cap_dw,
+                                      uint32_t &out_ace_len_dw,
+                                      bool &emitted_init,
+                                      std::string &out_error) {
+    for (const auto &d : draws) {
         if (!d.has_task_shader) {
             continue;
         }
@@ -201,147 +196,159 @@ bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
     return true;
 }
 
-bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
-                            const gm_native_gfx12_preamble_config_t *preamble_cfg,
-                            gm_native_gfx_ib_chain_t &chain,
-                            NativeGfxSubmitResult &out_result,
-                            uint64_t task_ctrlbuf_va) {
-    out_result = {};
-    const auto t0 = std::chrono::steady_clock::now();
-
-    if (chain.chunk_count == 0u) {
-        out_result.error = "encode_gfx_render_pass: IB chain has no chunks";
+bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
+                          uint64_t task_ctrlbuf_va,
+                          uint32_t *ace_buf,
+                          uint32_t ace_cap_dw,
+                          uint32_t &out_ace_len_dw,
+                          std::string &out_error) {
+    out_ace_len_dw = 0u;
+    if (!ace_buf || ace_cap_dw == 0u) {
+        out_error = "encode_ace_task_pass: invalid ACE IB buffer";
         return false;
     }
-
-    gm_native_hazard_tracker_t hazard;
-    gm_native_hazard_init(&hazard, spec.enable_hazard_tracking);
-
-    gm_native_gfx_encoder_t enc;
-    gm_native_gfx_encoder_init(&enc, &chain, &hazard, &spec.wa);
-
-    if (spec.emit_preamble && preamble_cfg != nullptr) {
-        if (!gm_native_gfx_emit_preamble(&chain, preamble_cfg, nullptr)) {
-            out_result.error = "gm_native_gfx_emit_preamble failed";
-            return false;
-        }
-    }
-
-    bool has_task_draws = false;
-    for (const auto &d : spec.draws) {
-        if (d.has_task_shader) {
-            has_task_draws = true;
-            break;
-        }
-    }
-    if (has_task_draws) {
-        if (task_ctrlbuf_va == 0ull) {
-            out_result.error = "task+mesh render pass requires non-zero task control buffer VA";
-            return false;
-        }
-        uint32_t init_dw[3] = {};
-        uint32_t init_len = 0u;
-        if (!mesh::emit_task_state_init_pm4(init_dw, 3u, init_len, task_ctrlbuf_va, false,
-                                            out_result.error) ||
-            !gm_native_gfx_ib_reserve(&chain, init_len)) {
-            if (out_result.error.empty()) {
-                out_result.error = "IB overflow emitting GFX DISPATCH_TASK_STATE_INIT";
+    bool emitted_init = false;
+    if (!spec.subpasses.empty()) {
+        for (const auto &sp : spec.subpasses) {
+            if (!encode_ace_task_draw_list(sp.draws, task_ctrlbuf_va, ace_buf, ace_cap_dw,
+                                           out_ace_len_dw, emitted_init, out_error)) {
+                return false;
             }
+        }
+        return true;
+    }
+    return encode_ace_task_draw_list(spec.draws, task_ctrlbuf_va, ace_buf, ace_cap_dw,
+                                     out_ace_len_dw, emitted_init, out_error);
+}
+
+namespace {
+
+struct SubpassView {
+    const gm_native_gfx_scissor_t *screen_scissor = nullptr;
+    const gm_native_gfx_viewport_t *initial_viewport = nullptr;
+    const gm_native_gfx_scissor_t *initial_scissor = nullptr;
+    const gm_native_gfx_raster_state_t *initial_raster = nullptr;
+    const gm_native_gfx_depth_stencil_state_t *initial_depth_stencil = nullptr;
+    const gm_native_gfx_pipeline_state_t *initial_pipeline = nullptr;
+    const gm_native_gfx_pso_pm4_chunk_t *initial_baked_pso_pm4 = nullptr;
+    const std::vector<gm_native_gfx_color_target_t> *color_targets = nullptr;
+    bool has_depth_target = false;
+    gm_native_gfx_depth_target_t depth_target = {};
+    bool emit_pre_barrier_cb_db_to_tc = false;
+    const std::vector<NativeGfxDrawCall> *draws = nullptr;
+};
+
+static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
+                               gm_native_hazard_tracker_t &hazard,
+                               gm_native_gfx_ib_chain_t &chain,
+                               const SubpassView &sp,
+                               bool is_subsequent_subpass,
+                               std::string &out_error) {
+    if (is_subsequent_subpass || sp.emit_pre_barrier_cb_db_to_tc) {
+        if (!gm_native_gfx_encoder_end_batch(&enc)) {
+            out_error = "IB flush failed before subpass barrier";
             return false;
         }
-        for (uint32_t w = 0u; w < init_len; ++w) {
-            gm_native_gfx_ib_emit_dw(&chain, init_dw[w]);
+        /* Flush CB/DB outputs to coherent GL2 and invalidate TC/L0 before next subpass. */
+        if (!gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT,
+                                        true, true, false)) {
+            out_error = "subpass CB/DB -> TC/L0 barrier emission failed";
+            return false;
         }
+        const uint64_t saved_elided = hazard.barriers_elided;
+        gm_native_hazard_reset(&hazard);
+        hazard.barriers_elided = saved_elided;
+        enc.pass_ds_state_set = false;
     }
 
-    if (spec.screen_scissor.width > 0u && spec.screen_scissor.height > 0u) {
-        if (!gm_native_gfx_encoder_set_screen_scissor(&enc, &spec.screen_scissor)) {
-            out_result.error = "set_screen_scissor failed";
+    if (sp.screen_scissor->width > 0u && sp.screen_scissor->height > 0u) {
+        if (!gm_native_gfx_encoder_set_screen_scissor(&enc, sp.screen_scissor)) {
+            out_error = "set_screen_scissor failed";
             return false;
         }
     }
 
     if (!gm_native_gfx_encoder_set_color_targets(
             &enc,
-            spec.color_targets.empty() ? nullptr : spec.color_targets.data(),
-            static_cast<uint32_t>(spec.color_targets.size()))) {
-        out_result.error = "set_color_targets failed";
+            sp.color_targets->empty() ? nullptr : sp.color_targets->data(),
+            static_cast<uint32_t>(sp.color_targets->size()))) {
+        out_error = "set_color_targets failed";
         return false;
     }
 
-    if (spec.has_depth_target) {
-        if (!gm_native_gfx_encoder_set_depth_target(&enc, &spec.depth_target)) {
-            out_result.error = "set_depth_target failed";
+    if (sp.has_depth_target) {
+        if (!gm_native_gfx_encoder_set_depth_target(&enc, &sp.depth_target)) {
+            out_error = "set_depth_target failed";
             return false;
         }
     } else {
         if (!gm_native_gfx_encoder_set_depth_target(&enc, nullptr)) {
-            out_result.error = "clear depth target failed";
+            out_error = "clear depth target failed";
             return false;
         }
     }
 
     uint32_t max_samples = 1u;
-    for (const auto &ct : spec.color_targets) {
+    for (const auto &ct : *sp.color_targets) {
         if (ct.enabled && ct.sample_count > max_samples) {
             max_samples = ct.sample_count;
         }
     }
-    if (spec.has_depth_target && spec.depth_target.sample_count > max_samples) {
-        max_samples = spec.depth_target.sample_count;
+    if (sp.has_depth_target && sp.depth_target.sample_count > max_samples) {
+        max_samples = sp.depth_target.sample_count;
     }
     if (!gm_native_gfx_encoder_set_msaa_state(&enc, max_samples)) {
-        out_result.error = "set_msaa_state failed";
+        out_error = "set_msaa_state failed";
         return false;
     }
 
-    if (spec.initial_viewport.width > 0.0f && spec.initial_viewport.height > 0.0f) {
-        if (!gm_native_gfx_encoder_set_viewport(&enc, 0u, &spec.initial_viewport)) {
-            out_result.error = "set_viewport failed";
+    if (sp.initial_viewport->width > 0.0f && sp.initial_viewport->height > 0.0f) {
+        if (!gm_native_gfx_encoder_set_viewport(&enc, 0u, sp.initial_viewport)) {
+            out_error = "set_viewport failed";
             return false;
         }
     }
-    if (!gm_native_gfx_encoder_set_scissor(&enc, 0u, &spec.initial_scissor)) {
-        out_result.error = "set_scissor failed";
+    if (!gm_native_gfx_encoder_set_scissor(&enc, 0u, sp.initial_scissor)) {
+        out_error = "set_scissor failed";
         return false;
     }
-    if (!gm_native_gfx_encoder_set_raster_state(&enc, &spec.initial_raster)) {
-        out_result.error = "set_raster_state failed";
+    if (!gm_native_gfx_encoder_set_raster_state(&enc, sp.initial_raster)) {
+        out_error = "set_raster_state failed";
         return false;
     }
-    if (!gm_native_gfx_encoder_set_depth_stencil_state(&enc, &spec.initial_depth_stencil)) {
-        out_result.error = "set_depth_stencil_state failed";
+    if (!gm_native_gfx_encoder_set_depth_stencil_state(&enc, sp.initial_depth_stencil)) {
+        out_error = "set_depth_stencil_state failed";
         return false;
     }
-    if (spec.initial_baked_pso_pm4 != nullptr && spec.initial_baked_pso_pm4->valid) {
-        if (!gm_native_gfx_encoder_bind_baked_pipeline(&enc, &spec.initial_pipeline,
-                                                       spec.initial_baked_pso_pm4)) {
-            out_result.error = "bind_baked_pipeline failed";
+    if (sp.initial_baked_pso_pm4 != nullptr && sp.initial_baked_pso_pm4->valid) {
+        if (!gm_native_gfx_encoder_bind_baked_pipeline(&enc, sp.initial_pipeline,
+                                                       sp.initial_baked_pso_pm4)) {
+            out_error = "bind_baked_pipeline failed";
             return false;
         }
-    } else if (spec.initial_pipeline.gs_code_va != 0ull) {
-        if (!gm_native_gfx_encoder_set_pipeline(&enc, &spec.initial_pipeline)) {
-            out_result.error = "set_pipeline failed";
+    } else if (sp.initial_pipeline->gs_code_va != 0ull) {
+        if (!gm_native_gfx_encoder_set_pipeline(&enc, sp.initial_pipeline)) {
+            out_error = "set_pipeline failed";
             return false;
         }
     }
 
-    for (const auto &d : spec.draws) {
+    for (const auto &d : *sp.draws) {
         if (d.has_viewport && !gm_native_gfx_encoder_set_viewport(&enc, 0u, &d.viewport)) {
-            out_result.error = "per-draw set_viewport failed";
+            out_error = "per-draw set_viewport failed";
             return false;
         }
         if (d.has_scissor && !gm_native_gfx_encoder_set_scissor(&enc, 0u, &d.scissor)) {
-            out_result.error = "per-draw set_scissor failed";
+            out_error = "per-draw set_scissor failed";
             return false;
         }
         if (d.has_raster && !gm_native_gfx_encoder_set_raster_state(&enc, &d.raster)) {
-            out_result.error = "per-draw set_raster_state failed";
+            out_error = "per-draw set_raster_state failed";
             return false;
         }
         if (d.has_depth_stencil &&
             !gm_native_gfx_encoder_set_depth_stencil_state(&enc, &d.depth_stencil)) {
-            out_result.error = "per-draw set_depth_stencil_state failed";
+            out_error = "per-draw set_depth_stencil_state failed";
             return false;
         }
         if (d.has_pipeline) {
@@ -350,13 +357,13 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                                            &enc, &d.pipeline, d.baked_pso_pm4)
                                      : gm_native_gfx_encoder_set_pipeline(&enc, &d.pipeline);
             if (!pipe_ok) {
-                out_result.error = "per-draw set_pipeline failed";
+                out_error = "per-draw set_pipeline failed";
                 return false;
             }
         }
         if (d.has_color_blends &&
             !gm_native_gfx_encoder_set_blend_states(&enc, d.color_blends, enc.pass_color_enable_mask)) {
-            out_result.error = "per-draw set_blend_states failed";
+            out_error = "per-draw set_blend_states failed";
             return false;
         }
         if (d.has_blend_constants &&
@@ -365,21 +372,21 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                                                        d.blend_constants[1],
                                                        d.blend_constants[2],
                                                        d.blend_constants[3])) {
-            out_result.error = "per-draw set_blend_constants failed";
+            out_error = "per-draw set_blend_constants failed";
             return false;
         }
         if (!d.gs_user_data.empty() &&
             !gm_native_gfx_encoder_set_user_data_gs(&enc, d.gs_user_start,
                                                     d.gs_user_data.data(),
                                                     static_cast<uint32_t>(d.gs_user_data.size()))) {
-            out_result.error = "per-draw set_user_data_gs failed";
+            out_error = "per-draw set_user_data_gs failed";
             return false;
         }
         if (!d.ps_user_data.empty() &&
             !gm_native_gfx_encoder_set_user_data_ps(&enc, d.ps_user_start,
                                                     d.ps_user_data.data(),
                                                     static_cast<uint32_t>(d.ps_user_data.size()))) {
-            out_result.error = "per-draw set_user_data_ps failed";
+            out_error = "per-draw set_user_data_ps failed";
             return false;
         }
 
@@ -416,22 +423,22 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         case NativeGfxDrawKind::MeshDirect:
         case NativeGfxDrawKind::MeshIndirect: {
             if (!d.has_mesh_plan || !d.mesh_plan.valid) {
-                out_result.error = "mesh draw missing valid MeshDispatchPlan";
+                out_error = "mesh draw missing valid MeshDispatchPlan";
                 return false;
             }
             if (!gm_native_gfx_encoder_end_batch(&enc)) {
-                out_result.error = "IB flush failed before mesh draw";
+                out_error = "IB flush failed before mesh draw";
                 return false;
             }
             std::string merr;
             if (emit_mesh_state_pm4(enc.chain, d.mesh_plan, &merr) != MeshTessStatus::Ok) {
-                out_result.error = merr.empty() ? "emit_mesh_state_pm4 failed" : merr;
+                out_error = merr.empty() ? "emit_mesh_state_pm4 failed" : merr;
                 return false;
             }
             ok = true;
             for (uint32_t pass = 0u; pass < d.mesh_plan.split_factor; ++pass) {
                 if (emit_mesh_subpass_state_pm4(enc.chain, d.mesh_plan, pass, &merr) != MeshTessStatus::Ok) {
-                    out_result.error = merr.empty() ? "emit_mesh_subpass_state_pm4 failed" : merr;
+                    out_error = merr.empty() ? "emit_mesh_subpass_state_pm4 failed" : merr;
                     return false;
                 }
                 if (pass == 1u && d.has_mesh_pass1_pipeline && d.mesh_pass1_pipeline.gs_code_va != 0ull) {
@@ -446,7 +453,7 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                         !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B224_SPI_SHADER_PGM_LO_ES, gs_pgm_lo) ||
                         !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B228_SPI_SHADER_PGM_RSRC1_GS, p1.gs_rsrc1) ||
                         !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B22C_SPI_SHADER_PGM_RSRC2_GS, p1.gs_rsrc2)) {
-                        out_result.error = "IB overflow switching mesh pass-1 shader";
+                        out_error = "IB overflow switching mesh pass-1 shader";
                         return false;
                     }
                     if (p1.ps_code_va != 0ull) {
@@ -461,7 +468,7 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                             !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B028_SPI_SHADER_PGM_RSRC1_PS, p1.ps_rsrc1) ||
                             !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B02C_SPI_SHADER_PGM_RSRC2_PS, p1.ps_rsrc2) ||
                             !gm_native_gfx_emit_set_sh_reg(enc.chain, GM_NATIVE_R_00B0C4_SPI_SHADER_GS_OUT_CONFIG_PS, p1.spi_gs_out_config_ps)) {
-                            out_result.error = "IB overflow switching mesh pass-1 PS shader";
+                            out_error = "IB overflow switching mesh pass-1 PS shader";
                             return false;
                         }
                         uint32_t ps_in_cntl = p1.spi_ps_in_control;
@@ -469,14 +476,14 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                         if (!gm_native_gfx_emit_set_ctx_reg(enc.chain, GM_NATIVE_R_028640_SPI_PS_IN_CONTROL, ps_in_cntl) ||
                             !gm_native_gfx_emit_set_ctx_reg(enc.chain, GM_NATIVE_R_02865C_SPI_PS_INPUT_ENA, p1.spi_ps_input_ena) ||
                             !gm_native_gfx_emit_set_ctx_reg(enc.chain, GM_NATIVE_R_028660_SPI_PS_INPUT_ADDR, p1.spi_ps_input_addr)) {
-                            out_result.error = "IB overflow switching mesh pass-1 PS input state";
+                            out_error = "IB overflow switching mesh pass-1 PS input state";
                             return false;
                         }
                         if (p1.num_ps_inputs > 0u &&
                             !gm_native_gfx_emit_set_ctx_reg_seq(enc.chain, GM_NATIVE_R_028664_SPI_PS_INPUT_CNTL_0,
                                                                 p1.spi_ps_input_cntl,
                                                                 std::min<uint32_t>(p1.num_ps_inputs, 32u))) {
-                            out_result.error = "IB overflow switching mesh pass-1 PS input cntl";
+                            out_error = "IB overflow switching mesh pass-1 PS input cntl";
                             return false;
                         }
                     }
@@ -495,7 +502,7 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                                                                           d.mesh_indirect_desc, &merr);
                 }
                 if (dst_st != MeshTessStatus::Ok) {
-                    out_result.error = merr.empty() ? "mesh draw packet emission failed" : merr;
+                    out_error = merr.empty() ? "mesh draw packet emission failed" : merr;
                     ok = false;
                     break;
                 }
@@ -505,7 +512,118 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         }
         }
         if (!ok) {
-            out_result.error = "draw packet emission failed (or IB chain exhausted)";
+            out_error = "draw packet emission failed (or IB chain exhausted)";
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
+                            const gm_native_gfx12_preamble_config_t *preamble_cfg,
+                            gm_native_gfx_ib_chain_t &chain,
+                            NativeGfxSubmitResult &out_result,
+                            uint64_t task_ctrlbuf_va,
+                            const gm_native_gfx12_wa_config_t *wa_override) {
+    out_result = {};
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (chain.chunk_count == 0u) {
+        out_result.error = "encode_gfx_render_pass: IB chain has no chunks";
+        return false;
+    }
+
+    const gm_native_gfx12_wa_config_t &eff_wa = wa_override ? *wa_override : spec.wa;
+
+    gm_native_hazard_tracker_t hazard;
+    gm_native_hazard_init(&hazard, spec.enable_hazard_tracking);
+
+    gm_native_gfx_encoder_t enc;
+    gm_native_gfx_encoder_init(&enc, &chain, &hazard, &eff_wa);
+
+    if (spec.emit_preamble && preamble_cfg != nullptr) {
+        if (!gm_native_gfx_emit_preamble(&chain, preamble_cfg, nullptr)) {
+            out_result.error = "gm_native_gfx_emit_preamble failed";
+            return false;
+        }
+    }
+
+    bool has_task_draws = false;
+    if (!spec.subpasses.empty()) {
+        for (const auto &sp : spec.subpasses) {
+            for (const auto &d : sp.draws) {
+                if (d.has_task_shader) {
+                    has_task_draws = true;
+                    break;
+                }
+            }
+            if (has_task_draws) break;
+        }
+    } else {
+        for (const auto &d : spec.draws) {
+            if (d.has_task_shader) {
+                has_task_draws = true;
+                break;
+            }
+        }
+    }
+    if (has_task_draws) {
+        if (task_ctrlbuf_va == 0ull) {
+            out_result.error = "task+mesh render pass requires non-zero task control buffer VA";
+            return false;
+        }
+        uint32_t init_dw[3] = {};
+        uint32_t init_len = 0u;
+        if (!mesh::emit_task_state_init_pm4(init_dw, 3u, init_len, task_ctrlbuf_va, false,
+                                            out_result.error) ||
+            !gm_native_gfx_ib_reserve(&chain, init_len)) {
+            if (out_result.error.empty()) {
+                out_result.error = "IB overflow emitting GFX DISPATCH_TASK_STATE_INIT";
+            }
+            return false;
+        }
+        for (uint32_t w = 0u; w < init_len; ++w) {
+            gm_native_gfx_ib_emit_dw(&chain, init_dw[w]);
+        }
+    }
+
+    if (!spec.subpasses.empty()) {
+        for (size_t sp_idx = 0u; sp_idx < spec.subpasses.size(); ++sp_idx) {
+            const auto &sp = spec.subpasses[sp_idx];
+            SubpassView view;
+            view.screen_scissor = &sp.screen_scissor;
+            view.initial_viewport = &sp.initial_viewport;
+            view.initial_scissor = &sp.initial_scissor;
+            view.initial_raster = &sp.initial_raster;
+            view.initial_depth_stencil = &sp.initial_depth_stencil;
+            view.initial_pipeline = &sp.initial_pipeline;
+            view.initial_baked_pso_pm4 = sp.initial_baked_pso_pm4;
+            view.color_targets = &sp.color_targets;
+            view.has_depth_target = sp.has_depth_target;
+            view.depth_target = sp.depth_target;
+            view.depth_target.hiz_is_meta_op = sp.hiz_is_meta_op;
+            view.emit_pre_barrier_cb_db_to_tc = sp.emit_pre_barrier_cb_db_to_tc;
+            view.draws = &sp.draws;
+            if (!encode_gfx_subpass(enc, hazard, chain, view, sp_idx > 0u, out_result.error)) {
+                return false;
+            }
+        }
+    } else {
+        SubpassView view;
+        view.screen_scissor = &spec.screen_scissor;
+        view.initial_viewport = &spec.initial_viewport;
+        view.initial_scissor = &spec.initial_scissor;
+        view.initial_raster = &spec.initial_raster;
+        view.initial_depth_stencil = &spec.initial_depth_stencil;
+        view.initial_pipeline = &spec.initial_pipeline;
+        view.initial_baked_pso_pm4 = spec.initial_baked_pso_pm4;
+        view.color_targets = &spec.color_targets;
+        view.has_depth_target = spec.has_depth_target;
+        view.depth_target = spec.depth_target;
+        view.draws = &spec.draws;
+        if (!encode_gfx_subpass(enc, hazard, chain, view, false, out_result.error)) {
             return false;
         }
     }
@@ -541,6 +659,7 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
     out_result.ucfg_reg_writes = enc.ucfg_reg_writes;
     out_result.ucfg_reg_elisions = enc.ucfg_reg_elisions;
     out_result.wa_bop_emitted = enc.wa_bop_emitted;
+    out_result.cond_exec_emitted = enc.cond_exec_emitted;
     out_result.barriers_elided = static_cast<uint32_t>(hazard.barriers_elided);
     return true;
 }
@@ -1311,19 +1430,29 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     }
     bool has_task_draws = false;
     uint32_t max_task_payload = 0u;
-    for (const auto &d : spec.draws) {
-        if ((d.kind == NativeGfxDrawKind::MeshDirect ||
-             d.kind == NativeGfxDrawKind::MeshIndirect) &&
-            d.has_mesh_plan &&
-            (d.mesh_plan.vgt_shader_stages_en & kVgtStagesNggWaveIdEn) != 0u) {
-            if (!ensure_mesh_scratch_ring(res.error)) {
-                return res;
+    auto inspectDrawList = [&](const std::vector<NativeGfxDrawCall> &draws) -> bool {
+        for (const auto &d : draws) {
+            if ((d.kind == NativeGfxDrawKind::MeshDirect ||
+                 d.kind == NativeGfxDrawKind::MeshIndirect) &&
+                d.has_mesh_plan &&
+                (d.mesh_plan.vgt_shader_stages_en & kVgtStagesNggWaveIdEn) != 0u) {
+                if (!ensure_mesh_scratch_ring(res.error)) {
+                    return false;
+                }
+            }
+            if (d.has_task_shader) {
+                has_task_draws = true;
+                max_task_payload = std::max<uint32_t>(max_task_payload, kMeshMaxPayloadBytes);
             }
         }
-        if (d.has_task_shader) {
-            has_task_draws = true;
-            max_task_payload = std::max<uint32_t>(max_task_payload, kMeshMaxPayloadBytes);
+        return true;
+    };
+    if (!spec.subpasses.empty()) {
+        for (const auto &sp : spec.subpasses) {
+            if (!inspectDrawList(sp.draws)) return res;
         }
+    } else if (!inspectDrawList(spec.draws)) {
+        return res;
     }
     if (has_task_draws) {
         if (!ensure_task_rings(max_task_payload, res.error)) {
@@ -1385,14 +1514,14 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         pre.gfx_scratch_bpw = 0u;
         pre.gfx_scratch_va = 0ull;
     }
-    NativeGfxRenderPassSpec eff_spec = spec;
+    gm_native_gfx12_wa_config_t eff_wa = spec.wa;
     if (preamble_cfg_.wa.is_chip_rev_0)
-        eff_spec.wa.is_chip_rev_0 = true;
-    pre.wa = eff_spec.wa;
+        eff_wa.is_chip_rev_0 = true;
+    pre.wa = eff_wa;
     if (pre.wa.pfp_fw_version == 0u)
         pre.wa.pfp_fw_version = preamble_cfg_.wa.pfp_fw_version;
-    if (!encode_gfx_render_pass(eff_spec, eff_spec.emit_preamble ? &pre : nullptr, chain, res,
-                                has_task_draws ? task_ring_bo_.gpu_va : 0ull)) {
+    if (!encode_gfx_render_pass(spec, spec.emit_preamble ? &pre : nullptr, chain, res,
+                                has_task_draws ? task_ring_bo_.gpu_va : 0ull, &eff_wa)) {
         impl_->ib_ring.abort(ring_slot);
         return res;
     }
@@ -1409,7 +1538,7 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         auto *ace_cpu = reinterpret_cast<uint32_t *>(
             static_cast<uint8_t *>(ace_ib_chunks_[0].cpu) + slice_off);
         ace_va = ace_ib_chunks_[0].gpu_va + slice_off;
-        if (!encode_ace_task_pass(eff_spec, task_ring_bo_.gpu_va, ace_cpu,
+        if (!encode_ace_task_pass(spec, task_ring_bo_.gpu_va, ace_cpu,
                                   static_cast<uint32_t>(kGfxIbChunkBytes / sizeof(uint32_t)),
                                   ace_len_dw, res.error)) {
             impl_->ib_ring.abort(ring_slot);

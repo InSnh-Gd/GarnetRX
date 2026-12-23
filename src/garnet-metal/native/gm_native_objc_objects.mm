@@ -365,13 +365,26 @@ static bool build_compute_disk_cache_key(const std::shared_ptr<GarnetDeviceCore>
 }
 
 GarnetDeviceCore::~GarnetDeviceCore() {
-    if (stagingRingBO.gpu_va != 0ull && runner) {
-        std::lock_guard<std::mutex> lock(runnerMutex);
-        runner->free_buffer(stagingRingBO);
+    {
+        std::lock_guard<std::mutex> gLock(gfxMutex);
+        recycledRenderPools.reset();
+        if (gfxRunner) {
+            for (auto &bo : renderArenaBOs) {
+                gfxRunner->free_buffer(bo);
+            }
+        }
+        renderArenaBOs.clear();
+        renderStageArena.reset_cursor();
     }
-    if (icbPsoTableBO.gpu_va != 0ull && runner) {
+    if (runner) {
         std::lock_guard<std::mutex> lock(runnerMutex);
-        runner->free_buffer(icbPsoTableBO);
+        for (auto &bo : stagingChunkBOs) {
+            runner->free_buffer(bo);
+        }
+        stagingChunkBOs.clear();
+        if (icbPsoTableBO.gpu_va != 0ull) {
+            runner->free_buffer(icbPsoTableBO);
+        }
     }
 }
 
@@ -434,6 +447,8 @@ static ComputeResources compute_resources(const gm::air::AirModule &mod,
             !r.tensors.add(t.metal_index, t.rank, t.element_type, t.element_bytes, descriptor))
             r.unsupported = true;
     }
+    uint32_t bufRoCand = 0u;
+    uint32_t bufRwSlots = 0u;
     for (const auto &arg : entry.inputs) {
         if (arg.unused) continue;
         if (arg.kind == AirArgKind::ArgumentBuffer) r.hasArgumentBuffer = true;
@@ -441,6 +456,20 @@ static ComputeResources compute_resources(const gm::air::AirModule &mod,
             if (field.kind == AirArgKind::Texture || field.kind == AirArgKind::Sampler ||
                 field.kind == AirArgKind::Tensor)
                 r.unsupported = true;
+        }
+        if (arg.kind == AirArgKind::Buffer) {
+            if (arg.has_location_index &&
+                arg.location_index < gm::native::kNativeMtl4MaxBindings &&
+                arg.location_index_global_val_id == UINT32_MAX &&
+                arg.array_length == 1u) {
+                const uint32_t bit = 1u << arg.location_index;
+                if (arg.address_space == 2u || arg.access == 1u) {
+                    bufRoCand |= bit;
+                } else {
+                    bufRwSlots |= bit;
+                }
+            }
+            continue;
         }
         if (arg.kind != AirArgKind::Texture && arg.kind != AirArgKind::Sampler) continue;
         r.hasImages = true;
@@ -460,6 +489,7 @@ static ComputeResources compute_resources(const gm::air::AirModule &mod,
             r.unsupported = true;
         }
     }
+    r.bufferReadOnlyMask = (!r.hasArgumentBuffer && !r.unsupported) ? (bufRoCand & ~bufRwSlots) : 0u;
     r.hasInlineSamplers = !mod.inline_sampler_global_idx.empty();
     return r;
 }

@@ -1,0 +1,520 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_render_arena.h - Pure C++ render hot-path arenas, flat pools,
+ * stage-table version cache, and dirty-bit state tracker.
+ *
+ * Zero Objective-C / Darwin / Mesa runtime dependencies so all hot-path
+ * invariants (zero heap alloc, zero BO alloc after warmup, exact PM4 dirty
+ * state elision) run under Linux ASan + UBSan unit benchmarks.
+ */
+#ifndef GARNET_METAL_NATIVE_GM_NATIVE_RENDER_ARENA_H
+#define GARNET_METAL_NATIVE_GM_NATIVE_RENDER_ARENA_H
+
+#include "gm_native_gfx_state.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <type_traits>
+#include <vector>
+
+namespace gm::native {
+
+/* -------------------------------------------------------------------------
+ * SmallInlineVec: zero-heap inline vector for <= N trivial elements, spilling
+ * seamlessly to std::vector while retaining capacity across clear().
+ * ------------------------------------------------------------------------- */
+template <typename T, size_t N>
+class SmallInlineVec {
+    static_assert(std::is_trivially_copyable_v<T>, "SmallInlineVec requires trivially copyable T");
+
+public:
+    SmallInlineVec() = default;
+    SmallInlineVec(std::initializer_list<T> init) { assign(init.begin(), init.end()); }
+
+    SmallInlineVec &operator=(std::initializer_list<T> init) {
+        assign(init.begin(), init.end());
+        return *this;
+    }
+
+    bool empty() const { return size() == 0u; }
+    size_t size() const { return spilled_ ? overflow_.size() : count_; }
+
+    T *data() { return spilled_ ? overflow_.data() : inline_.data(); }
+    const T *data() const { return spilled_ ? overflow_.data() : inline_.data(); }
+
+    T *begin() { return data(); }
+    const T *begin() const { return data(); }
+    T *end() { return data() + size(); }
+    const T *end() const { return data() + size(); }
+
+    T &operator[](size_t i) { return data()[i]; }
+    const T &operator[](size_t i) const { return data()[i]; }
+
+    void clear() {
+        spilled_ = false;
+        count_ = 0u;
+        overflow_.clear();
+    }
+
+    void push_back(const T &val) {
+        if (!spilled_) {
+            if (count_ < N) {
+                inline_[count_++] = val;
+                return;
+            }
+            overflow_.clear();
+            overflow_.reserve(N * 2u);
+            overflow_.insert(overflow_.end(), inline_.data(), inline_.data() + count_);
+            spilled_ = true;
+        }
+        overflow_.push_back(val);
+    }
+
+    template <typename Iter>
+    void assign(Iter first, Iter last) {
+        clear();
+        const auto dist = static_cast<size_t>(std::distance(first, last));
+        if (dist <= N) {
+            for (Iter it = first; it != last; ++it) {
+                inline_[count_++] = *it;
+            }
+        } else {
+            spilled_ = true;
+            overflow_.assign(first, last);
+        }
+    }
+
+private:
+    std::array<T, N> inline_{};
+    size_t count_ = 0u;
+    bool spilled_ = false;
+    std::vector<T> overflow_;
+};
+
+/* -------------------------------------------------------------------------
+ * RenderStageArena: chunked bump-ring for render stage tables and clear params.
+ * Once pre-warmed to a pass's peak chunk count, reset_cursor() rewinds all
+ * chunk offsets with zero BO allocations and zero heap allocations.
+ * ------------------------------------------------------------------------- */
+struct RenderArenaChunk {
+    void    *cpu = nullptr;
+    uint64_t gpu_va = 0ull;
+    uint64_t capacity = 0ull;
+    uint64_t offset = 0ull;
+    uint64_t handle = 0ull;
+};
+
+struct RenderArenaOps {
+    void *ctx = nullptr;
+    bool (*alloc_chunk)(void *ctx, uint64_t min_bytes, uint64_t align, RenderArenaChunk &out) = nullptr;
+    void (*free_chunk)(void *ctx, RenderArenaChunk &chunk) = nullptr;
+};
+
+class RenderStageArena {
+public:
+    static constexpr uint64_t kDefaultChunkBytes = 512ull * 1024ull;
+    static constexpr size_t   kPreReservedChunks = 16u;
+
+    RenderStageArena() { chunks_.reserve(kPreReservedChunks); }
+
+    void reset_cursor() {
+        for (auto &c : chunks_) {
+            c.offset = 0ull;
+        }
+        active_idx_ = 0u;
+    }
+
+    bool alloc(uint64_t size_bytes,
+               uint64_t align,
+               const RenderArenaOps &ops,
+               void *&out_cpu,
+               uint64_t &out_va) {
+        out_cpu = nullptr;
+        out_va = 0ull;
+        if (size_bytes == 0ull) {
+            return false;
+        }
+        const uint64_t eff_align =
+            (align > 1ull && (align & (align - 1ull)) == 0ull) ? align : 256ull;
+        const uint64_t mask = eff_align - 1ull;
+
+        /* Scan existing chunks starting at active_idx_ before growing. */
+        for (size_t idx = active_idx_; idx < chunks_.size(); ++idx) {
+            RenderArenaChunk &c = chunks_[idx];
+            if (!c.cpu || c.gpu_va == 0ull || c.capacity < size_bytes ||
+                c.offset > UINT64_MAX - mask) {
+                continue;
+            }
+            const uint64_t aligned_off = (c.offset + mask) & ~mask;
+            if (aligned_off <= c.capacity && size_bytes <= c.capacity - aligned_off) {
+                c.offset = aligned_off + size_bytes;
+                active_idx_ = idx;
+                out_cpu = static_cast<uint8_t *>(c.cpu) + aligned_off;
+                out_va = c.gpu_va + aligned_off;
+                ++allocs_served_;
+                return true;
+            }
+        }
+
+        if (!ops.alloc_chunk) {
+            return false;
+        }
+        const uint64_t req = std::max<uint64_t>(kDefaultChunkBytes, size_bytes + eff_align);
+        RenderArenaChunk fresh{};
+        if (!ops.alloc_chunk(ops.ctx, req, eff_align, fresh) ||
+            !fresh.cpu || fresh.gpu_va == 0ull || fresh.capacity < size_bytes) {
+            if (ops.free_chunk && fresh.gpu_va != 0ull) {
+                ops.free_chunk(ops.ctx, fresh);
+            }
+            return false;
+        }
+        fresh.offset = size_bytes;
+        chunks_.push_back(fresh);
+        active_idx_ = chunks_.size() - 1u;
+        ++bo_alloc_calls_;
+        ++allocs_served_;
+        out_cpu = fresh.cpu;
+        out_va = fresh.gpu_va;
+        return true;
+    }
+
+    void destroy(const RenderArenaOps &ops) {
+        if (ops.free_chunk) {
+            for (auto &c : chunks_) {
+                if (c.gpu_va != 0ull) {
+                    ops.free_chunk(ops.ctx, c);
+                }
+            }
+        }
+        chunks_.clear();
+        active_idx_ = 0u;
+    }
+
+    size_t chunk_count() const { return chunks_.size(); }
+    uint64_t bo_alloc_calls() const { return bo_alloc_calls_; }
+    uint64_t allocs_served() const { return allocs_served_; }
+
+private:
+    std::vector<RenderArenaChunk> chunks_;
+    size_t active_idx_ = 0u;
+    uint64_t bo_alloc_calls_ = 0ull;
+    uint64_t allocs_served_ = 0ull;
+};
+
+/* -------------------------------------------------------------------------
+ * StageTableReuseCache: per-stage VA memoization keyed by (pipeline, version).
+ * ------------------------------------------------------------------------- */
+struct StageTableReuseCache {
+    uint64_t pipeline_key = 0ull;
+    uint64_t binding_ver = 0ull;
+    uint64_t stage_table_va = 0ull;
+    bool valid = false;
+
+    bool can_reuse(uint64_t cur_pipeline, uint64_t cur_ver) const {
+        return valid && pipeline_key == cur_pipeline && binding_ver == cur_ver;
+    }
+
+    void record(uint64_t cur_pipeline, uint64_t cur_ver, uint64_t va) {
+        valid = (va != 0ull);
+        pipeline_key = cur_pipeline;
+        binding_ver = cur_ver;
+        stage_table_va = va;
+    }
+
+    void reset() {
+        valid = false;
+        pipeline_key = 0ull;
+        binding_ver = 0ull;
+        stage_table_va = 0ull;
+    }
+};
+
+/* -------------------------------------------------------------------------
+ * FlatSlicePool: contiguous capacity-retaining pool replacing per-draw vectors.
+ * ------------------------------------------------------------------------- */
+struct RenderSliceRange {
+    uint32_t offset = 0u;
+    uint32_t count = 0u;
+};
+
+template <typename T>
+class FlatSlicePool {
+public:
+    void reserve(size_t n) { items_.reserve(n); }
+    void clear() { items_.clear(); }
+    size_t size() const { return items_.size(); }
+    size_t capacity() const { return items_.capacity(); }
+
+    RenderSliceRange begin_slice() const {
+        return {static_cast<uint32_t>(items_.size()), 0u};
+    }
+
+    void push(const T &v, RenderSliceRange &range) {
+        items_.push_back(v);
+        ++range.count;
+    }
+
+    template <typename U>
+    void push(U &&v, RenderSliceRange &range) {
+        items_.push_back(std::forward<U>(v));
+        ++range.count;
+    }
+
+    const T *slice_data(const RenderSliceRange &range) const {
+        if (range.count == 0u || range.offset >= items_.size()) {
+            return nullptr;
+        }
+        return items_.data() + range.offset;
+    }
+
+    uint32_t slice_count(const RenderSliceRange &range) const {
+        if (range.offset > items_.size()) {
+            return 0u;
+        }
+        const size_t avail = items_.size() - range.offset;
+        return static_cast<uint32_t>(std::min<size_t>(range.count, avail));
+    }
+
+private:
+    std::vector<T> items_;
+};
+
+/* -------------------------------------------------------------------------
+ * RenderDirtyStateTracker: bitmask-keyed state elision across draws.
+ * Eliminates redundant baked_pso_pm4, blend, raster, viewport, scissor, and
+ * set_depth_stencil_state (HiZ FULL_REZ CP_COND_EXEC) emission.
+ * ------------------------------------------------------------------------- */
+enum RenderDirtyBits : uint32_t {
+    kRenderDirtyPipeline      = 1u << 0,
+    kRenderDirtyViewport      = 1u << 1,
+    kRenderDirtyScissor       = 1u << 2,
+    kRenderDirtyRaster        = 1u << 3,
+    kRenderDirtyDepthStencil  = 1u << 4,
+    kRenderDirtyBlendConst    = 1u << 5,
+    kRenderDirtyColorBlends   = 1u << 6,
+    kRenderDirtyStageTableVs  = 1u << 7,
+    kRenderDirtyStageTableFs  = 1u << 8,
+    kRenderDirtyStageTableObj = 1u << 9,
+};
+
+inline bool viewport_equal(const gm_native_gfx_viewport_t &a,
+                           const gm_native_gfx_viewport_t &b) {
+    return a.origin_x == b.origin_x && a.origin_y == b.origin_y &&
+           a.width == b.width && a.height == b.height &&
+           a.znear == b.znear && a.zfar == b.zfar &&
+           a.y_flip == b.y_flip;
+}
+
+inline bool scissor_equal(const gm_native_gfx_scissor_t &a,
+                          const gm_native_gfx_scissor_t &b) {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+inline bool raster_equal(const gm_native_gfx_raster_state_t &a,
+                         const gm_native_gfx_raster_state_t &b) {
+    return a.front_face == b.front_face &&
+           a.cull_mode == b.cull_mode &&
+           a.fill_mode == b.fill_mode &&
+           a.depth_clip_mode == b.depth_clip_mode &&
+           a.provoking_vertex == b.provoking_vertex &&
+           a.y_flip == b.y_flip &&
+           a.rasterizer_discard == b.rasterizer_discard &&
+           a.point_sprite_enable == b.point_sprite_enable &&
+           a.vs_writes_point_size == b.vs_writes_point_size &&
+           a.vs_writes_vrs_rate == b.vs_writes_vrs_rate &&
+           a.linked_vs_out_cntl == b.linked_vs_out_cntl &&
+           a.clip_distance_mask == b.clip_distance_mask &&
+           a.cull_distance_mask == b.cull_distance_mask &&
+           a.point_size_px == b.point_size_px &&
+           a.point_size_min_px == b.point_size_min_px &&
+           a.point_size_max_px == b.point_size_max_px &&
+           a.line_width_px == b.line_width_px &&
+           a.line_diamond_exit == b.line_diamond_exit &&
+           a.depth_bias_enable == b.depth_bias_enable;
+}
+
+inline bool stencil_face_equal(const gm_native_gfx_stencil_face_t &a,
+                               const gm_native_gfx_stencil_face_t &b) {
+    return a.compare_func == b.compare_func &&
+           a.fail_op == b.fail_op &&
+           a.depth_fail_op == b.depth_fail_op &&
+           a.pass_op == b.pass_op &&
+           a.read_mask == b.read_mask &&
+           a.write_mask == b.write_mask &&
+           a.ref_value == b.ref_value;
+}
+
+inline bool depth_stencil_equal(const gm_native_gfx_depth_stencil_state_t &a,
+                                const gm_native_gfx_depth_stencil_state_t &b) {
+    return a.depth_test_enable == b.depth_test_enable &&
+           a.depth_write_enable == b.depth_write_enable &&
+           a.depth_compare_func == b.depth_compare_func &&
+           a.stencil_enable == b.stencil_enable &&
+           stencil_face_equal(a.front_stencil, b.front_stencil) &&
+           stencil_face_equal(a.back_stencil, b.back_stencil) &&
+           a.ps_exports_depth == b.ps_exports_depth &&
+           a.ps_exports_stencil == b.ps_exports_stencil &&
+           a.ps_uses_discard == b.ps_uses_discard &&
+           a.alpha_to_coverage == b.alpha_to_coverage &&
+           a.alpha_to_one == b.alpha_to_one &&
+           a.early_z_enable == b.early_z_enable;
+}
+
+inline bool blend_state_equal(const gm_native_gfx_blend_state_t &a,
+                              const gm_native_gfx_blend_state_t &b) {
+    return a.blend_enable == b.blend_enable &&
+           a.src_rgb == b.src_rgb &&
+           a.dst_rgb == b.dst_rgb &&
+           a.op_rgb == b.op_rgb &&
+           a.src_alpha == b.src_alpha &&
+           a.dst_alpha == b.dst_alpha &&
+           a.op_alpha == b.op_alpha &&
+           a.write_mask == b.write_mask;
+}
+
+inline bool color_blends_equal(const gm_native_gfx_blend_state_t *a,
+                               const gm_native_gfx_blend_state_t *b,
+                               uint32_t enable_mask) {
+    for (uint32_t i = 0u; i < GM_NATIVE_MAX_COLOR_TARGETS; ++i) {
+        if ((enable_mask & (1u << i)) != 0u && !blend_state_equal(a[i], b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+class RenderDirtyStateTracker {
+public:
+    void reset() { initialized_ = false; }
+
+    void seed_initial(uint64_t pipeline_key,
+                      const gm_native_gfx_viewport_t &vp,
+                      const gm_native_gfx_scissor_t &sc,
+                      const gm_native_gfx_raster_state_t &rs,
+                      const gm_native_gfx_depth_stencil_state_t &ds,
+                      uint32_t color_enable_mask,
+                      const gm_native_gfx_blend_state_t blends[GM_NATIVE_MAX_COLOR_TARGETS]) {
+        initialized_ = true;
+        pipeline_key_ = pipeline_key;
+        vp_ = vp;
+        sc_ = sc;
+        rs_ = rs;
+        ds_ = ds;
+        color_mask_ = color_enable_mask;
+        for (uint32_t i = 0u; i < GM_NATIVE_MAX_COLOR_TARGETS; ++i) {
+            blends_[i] = blends[i];
+        }
+        has_blend_const_ = false;
+        for (float &c : blend_const_) c = 0.0f;
+        vs_stage_key_ = 0ull;
+        fs_stage_key_ = 0ull;
+        obj_stage_key_ = 0ull;
+    }
+
+    uint32_t diff_draw(uint64_t pipeline_key,
+                       const gm_native_gfx_viewport_t &vp,
+                       const gm_native_gfx_scissor_t &sc,
+                       const gm_native_gfx_raster_state_t &rs,
+                       const gm_native_gfx_depth_stencil_state_t &ds,
+                       bool has_blend_const,
+                       const float blend_const[4],
+                       uint32_t color_enable_mask,
+                       const gm_native_gfx_blend_state_t blends[GM_NATIVE_MAX_COLOR_TARGETS],
+                       uint64_t vs_st_va = 0ull,
+                       uint64_t fs_st_va = 0ull,
+                       uint64_t obj_st_va = 0ull) {
+        if (!initialized_) {
+            seed_initial(pipeline_key, vp, sc, rs, ds, color_enable_mask, blends);
+            if (has_blend_const) {
+                has_blend_const_ = true;
+                for (uint32_t i = 0u; i < 4u; ++i) blend_const_[i] = blend_const[i];
+            }
+            vs_stage_key_ = vs_st_va;
+            fs_stage_key_ = fs_st_va;
+            obj_stage_key_ = obj_st_va;
+            return kRenderDirtyPipeline | kRenderDirtyViewport | kRenderDirtyScissor |
+                   kRenderDirtyRaster | kRenderDirtyDepthStencil |
+                   (has_blend_const ? kRenderDirtyBlendConst : 0u) |
+                   (color_enable_mask ? kRenderDirtyColorBlends : 0u) |
+                   (vs_st_va ? kRenderDirtyStageTableVs : 0u) |
+                   (fs_st_va ? kRenderDirtyStageTableFs : 0u) |
+                   (obj_st_va ? kRenderDirtyStageTableObj : 0u);
+        }
+
+        uint32_t dirty = 0u;
+        if (pipeline_key != pipeline_key_) {
+            dirty |= kRenderDirtyPipeline;
+            pipeline_key_ = pipeline_key;
+        }
+        if (!viewport_equal(vp, vp_)) {
+            dirty |= kRenderDirtyViewport;
+            vp_ = vp;
+        }
+        if (!scissor_equal(sc, sc_)) {
+            dirty |= kRenderDirtyScissor;
+            sc_ = sc;
+        }
+        if (!raster_equal(rs, rs_)) {
+            dirty |= kRenderDirtyRaster;
+            rs_ = rs;
+        }
+        if (!depth_stencil_equal(ds, ds_)) {
+            dirty |= kRenderDirtyDepthStencil;
+            ds_ = ds;
+        }
+        if (has_blend_const &&
+            (!has_blend_const_ ||
+             blend_const[0] != blend_const_[0] || blend_const[1] != blend_const_[1] ||
+             blend_const[2] != blend_const_[2] || blend_const[3] != blend_const_[3])) {
+            dirty |= kRenderDirtyBlendConst;
+            has_blend_const_ = true;
+            for (uint32_t i = 0u; i < 4u; ++i) blend_const_[i] = blend_const[i];
+        }
+        if (color_enable_mask != 0u &&
+            (color_enable_mask != color_mask_ ||
+             !color_blends_equal(blends, blends_, color_enable_mask))) {
+            dirty |= kRenderDirtyColorBlends;
+            color_mask_ = color_enable_mask;
+            for (uint32_t i = 0u; i < GM_NATIVE_MAX_COLOR_TARGETS; ++i) {
+                blends_[i] = blends[i];
+            }
+        }
+        if (vs_st_va != vs_stage_key_) {
+            dirty |= kRenderDirtyStageTableVs;
+            vs_stage_key_ = vs_st_va;
+        }
+        if (fs_st_va != fs_stage_key_) {
+            dirty |= kRenderDirtyStageTableFs;
+            fs_stage_key_ = fs_st_va;
+        }
+        if (obj_st_va != obj_stage_key_) {
+            dirty |= kRenderDirtyStageTableObj;
+            obj_stage_key_ = obj_st_va;
+        }
+        return dirty;
+    }
+
+private:
+    bool initialized_ = false;
+    uint64_t pipeline_key_ = 0ull;
+    gm_native_gfx_viewport_t vp_{};
+    gm_native_gfx_scissor_t sc_{};
+    gm_native_gfx_raster_state_t rs_{};
+    gm_native_gfx_depth_stencil_state_t ds_{};
+    bool has_blend_const_ = false;
+    float blend_const_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t color_mask_ = 0u;
+    gm_native_gfx_blend_state_t blends_[GM_NATIVE_MAX_COLOR_TARGETS]{};
+    uint64_t vs_stage_key_ = 0ull;
+    uint64_t fs_stage_key_ = 0ull;
+    uint64_t obj_stage_key_ = 0ull;
+};
+
+} // namespace gm::native
+
+#endif /* GARNET_METAL_NATIVE_GM_NATIVE_RENDER_ARENA_H */

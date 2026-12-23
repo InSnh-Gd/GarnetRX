@@ -1,0 +1,1047 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * test_native_m3_perf_zerocopy.cpp - Offline zero-copy / dirty-bit / multi-subpass /
+ * chunked-staging / range-hazard / LRU regression suite:
+ *  1. RenderStageArena + StageTableReuseCache + FlatSlicePool + SmallInlineVec +
+ *     NativeChunkedStagingRing + StagingGenTracker + encode_gfx_render_pass:
+ *     1,000 warmed draws + 1,000 staging slices with 0 operator new and 0 BO allocs.
+ *  2. RenderDirtyStateTracker + HiZ FULL_REZ COND_EXEC elision across 100 identical-PSO
+ *     draws (>= 50% PM4 DW savings vs unelided baseline, cond_exec_pkts == 1), plus
+ *     mid-pass PSO/Blend/DepthStencil/Viewport/Scissor switches verified via oracle.
+ *  3. Multi-subpass batching (Color/Depth Clear + Stencil Clear + Main Draws + MSAA
+ *     Resolve) in 1 GFX IB: 1 preamble, 1 host end barrier, L0 CB/DB->TC barrier before
+ *     Resolve, PA_SC_MODE_CNTL_0.MSAA_ENABLE & PA_SC_SAMPLE_PROPERTIES transitions,
+ *     and HiZ meta-op toggling.
+ *  4. NativeChunkedStagingRing multi-chunk growth/wrap + out-of-order StagingGenTracker
+ *     reclaim, gm_native_hazard_tracker_t same-BO range-disjointness + RAR = 0 barriers,
+ *     and ComputeStageTableLru<16> A-B-A + 16/17-way LRU eviction.
+ */
+#include "native/gm_native_compute_runner.h"
+#include "native/gm_native_gfx_runner.h"
+#include "native/gm_native_hazard.h"
+#include "native/gm_native_render_arena.h"
+#include "native/gm_native_sync.h"
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <vector>
+
+namespace {
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+static std::atomic<bool> g_count_allocs{false};
+static std::atomic<uint64_t> g_new_count{0};
+
+} // namespace
+
+void *operator new(std::size_t sz) {
+    if (g_count_allocs.load(std::memory_order_relaxed)) {
+        g_new_count.fetch_add(1u, std::memory_order_relaxed);
+    }
+    void *p = std::malloc(sz ? sz : 1u);
+    if (!p) {
+        std::abort();
+    }
+    return p;
+}
+
+void *operator new[](std::size_t sz) {
+    if (g_count_allocs.load(std::memory_order_relaxed)) {
+        g_new_count.fetch_add(1u, std::memory_order_relaxed);
+    }
+    void *p = std::malloc(sz ? sz : 1u);
+    if (!p) {
+        std::abort();
+    }
+    return p;
+}
+
+void operator delete(void *p) noexcept {
+    std::free(p);
+}
+
+void operator delete(void *p, std::size_t) noexcept {
+    std::free(p);
+}
+
+void operator delete[](void *p) noexcept {
+    std::free(p);
+}
+
+void operator delete[](void *p, std::size_t) noexcept {
+    std::free(p);
+}
+
+namespace {
+
+#define CHECK(cond, msg)                                                       \
+    do {                                                                       \
+        if (cond) {                                                            \
+            ++g_pass;                                                          \
+        } else {                                                               \
+            ++g_fail;                                                          \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__,     \
+                         (msg));                                               \
+        }                                                                      \
+    } while (0)
+
+using namespace gm::native;
+
+struct FakeArenaBackend {
+    uint64_t next_va = 0x0000000200000000ull;
+    uint32_t allocs = 0u;
+};
+
+static bool fake_arena_alloc(void *ctx,
+                             uint64_t min_bytes,
+                             uint64_t align,
+                             RenderArenaChunk &out) {
+    auto *b = static_cast<FakeArenaBackend *>(ctx);
+    const uint64_t sz = (min_bytes + 4095ull) & ~4095ull;
+    const uint64_t eff_align = (align > 256ull) ? align : 256ull;
+    b->next_va = (b->next_va + eff_align - 1ull) & ~(eff_align - 1ull);
+    auto *mem = static_cast<uint8_t *>(std::calloc(1u, sz));
+    if (!mem) {
+        return false;
+    }
+    ++b->allocs;
+    out.cpu = mem;
+    out.gpu_va = b->next_va;
+    out.capacity = sz;
+    out.offset = 0ull;
+    out.handle = b->allocs;
+    b->next_va += sz;
+    return true;
+}
+
+static void fake_arena_free(void *ctx, RenderArenaChunk &chunk) {
+    (void)ctx;
+    std::free(chunk.cpu);
+    chunk.cpu = nullptr;
+    chunk.gpu_va = 0ull;
+}
+
+static gm_native_gfx_pipeline_state_t make_pso(uint64_t gs_va,
+                                               uint64_t ps_va,
+                                               uint32_t col_fmt = 0x4u) {
+    gm_native_gfx_pipeline_state_t p = {};
+    p.gs_code_va = gs_va;
+    p.gs_rsrc1 = 0x10u;
+    p.gs_rsrc2 = 0x8u;
+    p.gs_rsrc4 = 0x3FFu;
+    p.gs_wave32 = true;
+    p.ps_code_va = ps_va;
+    p.ps_rsrc1 = 0x10u;
+    p.ps_rsrc2 = 0x8u;
+    p.ps_rsrc4 = 0x3FFu;
+    p.ps_wave32 = true;
+    p.spi_ps_input_ena = 0x2u;
+    p.spi_ps_input_addr = 0x2u;
+    p.spi_shader_col_format = col_fmt;
+    return p;
+}
+
+static gm_native_gfx12_preamble_config_t make_preamble_cfg() {
+    gm_native_gfx12_preamble_config_t cfg = {};
+    gm_native_gpu_profile_from_geometry(&cfg.gpu_profile, GM_NATIVE_GC_12_0_0_NAVI44, 2u, 32u);
+    cfg.attr_ring_va = 0x0000000100100000ull;
+    cfg.address32_hi = static_cast<uint32_t>(cfg.attr_ring_va >> 32u);
+    cfg.ring_offsets_va = 0x0000000100200000ull;
+    cfg.border_color_va = 0x0000000100300000ull;
+    cfg.max_render_backends = 8u;
+    cfg.wa = gm_native_gfx12_default_wa_config(2680u);
+    return cfg;
+}
+
+struct IbScanStats {
+    bool     valid_packets = true;
+    uint32_t preamble_attr_writes = 0u;
+    uint32_t ps_partial_flushes = 0u;
+    uint32_t db_cache_flushes = 0u;
+    uint32_t cb_cache_flushes = 0u;
+    uint32_t l0_acquires = 0u;
+    uint32_t host_acquires = 0u;
+    std::vector<uint32_t> msaa_mode0_history;
+    std::vector<uint32_t> sample_props_history;
+    std::vector<uint32_t> hiz_info_history;
+    std::vector<uint32_t> draw_packet_positions;
+    uint32_t last_l0_barrier_pos = 0u;
+    uint32_t saw_ps_flush_before_l0 = 0u;
+    uint32_t saw_db_flush_before_l0 = 0u;
+    uint32_t saw_cb_flush_before_l0 = 0u;
+};
+
+static IbScanStats scan_ib_chunk(const gm_native_gfx_ib_chunk_t &ch) {
+    IbScanStats st;
+    uint32_t pos = 0u;
+    uint32_t recent_ps_flush_pos = 0u;
+    uint32_t recent_db_flush_pos = 0u;
+    uint32_t recent_cb_flush_pos = 0u;
+    while (pos < ch.len_dw) {
+        const uint32_t hdr = ch.buf[pos];
+        if ((hdr >> 30u) == 2u || hdr == GM_NATIVE_PM4_PKT3_NOP1) {
+            ++pos;
+            continue;
+        }
+        if ((hdr >> 30u) != GM_NATIVE_PM4_TYPE3) {
+            st.valid_packets = false;
+            return st;
+        }
+        const uint32_t op = (hdr >> 8u) & 0xFFu;
+        const uint32_t cnt = ((hdr >> 16u) & 0x3FFFu) + 1u;
+        if (pos + 1u + cnt > ch.len_dw) {
+            st.valid_packets = false;
+            return st;
+        }
+        const uint32_t *p = &ch.buf[pos + 1u];
+        auto record_reg = [&](uint32_t addr, uint32_t val) {
+            if (addr == GM_NATIVE_R_031118_SPI_ATTRIBUTE_RING_BASE) {
+                ++st.preamble_attr_writes;
+            } else if (addr == GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0) {
+                st.msaa_mode0_history.push_back(val);
+            } else if (addr == GM_NATIVE_R_028C5C_PA_SC_SAMPLE_PROPERTIES) {
+                st.sample_props_history.push_back(val);
+            } else if (addr == GM_NATIVE_R_028B94_PA_SC_HIZ_INFO) {
+                st.hiz_info_history.push_back(val);
+            }
+        };
+        if (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG && cnt >= 2u) {
+            const uint32_t base = GM_NATIVE_GFX12_CONTEXT_REG_BASE + ((p[0] & 0xFFFFu) << 2u);
+            for (uint32_t k = 1u; k < cnt; ++k) {
+                record_reg(base + ((k - 1u) << 2u), p[k]);
+            }
+        } else if (op == GM_NATIVE_PM4_OP_SET_UCONFIG_REG && cnt >= 2u) {
+            const uint32_t base = GM_NATIVE_GFX12_UCONFIG_REG_BASE + ((p[0] & 0xFFFFu) << 2u);
+            for (uint32_t k = 1u; k < cnt; ++k) {
+                record_reg(base + ((k - 1u) << 2u), p[k]);
+            }
+        } else if ((op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS ||
+                    op == GM_NATIVE_PM4_OP_SET_UCONFIG_REG_PAIRS) &&
+                   cnt >= 2u) {
+            const uint32_t base = (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS)
+                                      ? GM_NATIVE_GFX12_CONTEXT_REG_BASE
+                                      : GM_NATIVE_GFX12_UCONFIG_REG_BASE;
+            for (uint32_t k = 0u; k + 1u < cnt; k += 2u) {
+                record_reg(base + (p[k] << 2u), p[k + 1u]);
+            }
+        } else if (op == GM_NATIVE_PM4_OP_EVENT_WRITE && cnt >= 1u) {
+            const uint32_t ev = p[0] & 0x3Fu;
+            if (ev == GM_NATIVE_EVENT_PS_PARTIAL_FLUSH) {
+                ++st.ps_partial_flushes;
+                recent_ps_flush_pos = pos;
+            } else if (ev == GM_NATIVE_EVENT_DB_CACHE_FLUSH_AND_INV) {
+                ++st.db_cache_flushes;
+                recent_db_flush_pos = pos;
+            } else if (ev == GM_NATIVE_EVENT_CACHE_FLUSH_AND_INV) {
+                ++st.cb_cache_flushes;
+                recent_cb_flush_pos = pos;
+            }
+        } else if (op == GM_NATIVE_PM4_OP_ACQUIRE_MEM && cnt >= 7u) {
+            const uint32_t gcr = p[6];
+            if (gcr == GM_NATIVE_GCR_CNTL_L0_COHERENT) {
+                ++st.l0_acquires;
+                st.last_l0_barrier_pos = pos;
+                st.saw_ps_flush_before_l0 = (recent_ps_flush_pos > 0u && recent_ps_flush_pos < pos) ? 1u : 0u;
+                st.saw_db_flush_before_l0 = (recent_db_flush_pos > 0u && recent_db_flush_pos < pos) ? 1u : 0u;
+                st.saw_cb_flush_before_l0 = (recent_cb_flush_pos > 0u && recent_cb_flush_pos < pos) ? 1u : 0u;
+            } else if (gcr == GM_NATIVE_GCR_CNTL_HOST_VISIBLE) {
+                ++st.host_acquires;
+            }
+        } else if (op == GM_NATIVE_PM4_OP_DRAW_INDEX_AUTO ||
+                   op == GM_NATIVE_PM4_OP_DRAW_INDEX_2 ||
+                   op == GM_NATIVE_PM4_OP_DRAW_INDIRECT ||
+                   op == GM_NATIVE_PM4_OP_DRAW_INDEX_INDIRECT) {
+            st.draw_packet_positions.push_back(pos);
+        }
+        pos += 1u + cnt;
+    }
+    return st;
+}
+
+/* ---- 1. Zero-BO / Zero-Heap Render + Staging Hot Path (1,000 draws + 1,000 setBytes) ---- */
+
+static void test_zero_alloc_hot_path() {
+    FakeArenaBackend backend;
+    RenderArenaOps ops{};
+    ops.ctx = &backend;
+    ops.alloc_chunk = fake_arena_alloc;
+    ops.free_chunk = fake_arena_free;
+
+    RenderStageArena arena;
+    StageTableReuseCache vs_cache, fs_cache;
+    FlatSlicePool<uint64_t> slice_vas;
+    FlatSlicePool<uint32_t> user_sgprs;
+    slice_vas.reserve(8192u);
+    user_sgprs.reserve(16384u);
+
+    std::vector<uint8_t> staging_mem(262144u, 0u);
+    const uint64_t staging_base_va = 0x0000000300000000ull;
+    NativeChunkedStagingRing staging_ring;
+    staging_ring.reset(256u, 4u);
+    CHECK(staging_ring.add_chunk(staging_mem.size()) == 0u,
+          "ZeroAlloc: staging chunk 0 registered");
+    StagingGenTracker gen_tracker;
+    gen_tracker.reset();
+
+    const gm_native_gfx_pipeline_state_t pso = make_pso(0x100000ull, 0x200000ull);
+    gm_native_gfx_pso_pm4_chunk_t baked_pso = {};
+    CHECK(gm_native_gfx_bake_pipeline_pm4(&pso, nullptr, true, &baked_pso), "ZeroAlloc: bake PSO");
+
+    gm_native_gfx_color_target_t ct = {};
+    ct.enabled = true;
+    ct.gpu_va = 0x10000000ull;
+    ct.format = GM_NATIVE_FMT_BGRA8_UNORM;
+    ct.width = 512u;
+    ct.height = 512u;
+    ct.sample_count = 1u;
+    ct.swizzle_mode = 3u;
+    ct.blend.write_mask = 0xFu;
+
+    NativeGfxRenderPassSpec spec;
+    spec.screen_scissor = {0u, 0u, 512u, 512u};
+    spec.initial_viewport = {0.0f, 0.0f, 512.0f, 512.0f, 0.0f, 1.0f, true};
+    spec.initial_scissor = {0u, 0u, 512u, 512u};
+    spec.initial_raster = gm_native_gfx_default_metal_raster_state();
+    spec.initial_depth_stencil.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
+    spec.initial_pipeline = pso;
+    spec.initial_baked_pso_pm4 = &baked_pso;
+    spec.color_targets.push_back(ct);
+    spec.emit_preamble = false;
+    spec.emit_host_end_barrier = false;
+    spec.max_draws_per_ib = 2048u;
+    spec.draws.reserve(1024u);
+
+    std::vector<uint32_t> ib_words(131072u, 0u);
+
+    /* Warmup pass (allocates chunk 0 once). */
+    void *warm_cpu = nullptr;
+    uint64_t warm_va = 0ull;
+    CHECK(arena.alloc(256u, 256u, ops, warm_cpu, warm_va), "ZeroAlloc: warmup arena alloc succeeds");
+    CHECK(arena.bo_alloc_calls() == 1u && backend.allocs == 1u, "ZeroAlloc: warmup allocated 1 chunk");
+    arena.reset_cursor();
+    vs_cache.reset();
+    fs_cache.reset();
+    slice_vas.clear();
+    user_sgprs.clear();
+    staging_ring.reclaim(UINT64_MAX);
+
+    const uint64_t bo_before = arena.bo_alloc_calls();
+    g_new_count.store(0u, std::memory_order_relaxed);
+    g_count_allocs.store(true, std::memory_order_relaxed);
+
+    RenderDirtyStateTracker dirty;
+    const gm_native_gfx_blend_state_t blends[GM_NATIVE_MAX_COLOR_TARGETS] = {ct.blend};
+    const float bc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    dirty.seed_initial(0x1111ull, spec.initial_viewport, spec.initial_scissor,
+                       spec.initial_raster, spec.initial_depth_stencil, 0x1u, blends);
+
+    uint64_t vs_ver = 1ull;
+    const uint64_t fs_ver = 1ull;
+    for (uint32_t i = 0u; i < 1000u; ++i) {
+        /* Simulated 256B setBytes: via NativeChunkedStagingRing + gen watermark. */
+        const uint64_t gen = gen_tracker.alloc_gen();
+        NativeChunkedStagingRing::ChunkSlice s = {};
+        if (!staging_ring.try_alloc(256u, gen, s)) {
+            g_count_allocs.store(false, std::memory_order_relaxed);
+            CHECK(false, "ZeroAlloc: staging try_alloc failed inside warmed loop");
+            break;
+        }
+        std::memset(staging_mem.data() + s.offset, static_cast<int>(i & 0xFFu), 256u);
+        staging_ring.mark_submitted(s.ticket_id, gen);
+        const uint64_t wm = gen_tracker.mark_retired(gen);
+        if ((i & 63u) == 63u) {
+            staging_ring.reclaim(wm);
+        }
+
+        /* Re-record stage table slice on every 10th draw; reuse VA on the other 9. */
+        if ((i % 10u) == 0u) {
+            ++vs_ver;
+        }
+        uint64_t vs_va = vs_cache.stage_table_va;
+        if (!vs_cache.can_reuse(0x1111ull, vs_ver)) {
+            void *st_cpu = nullptr;
+            if (!arena.alloc(256u, 256u, ops, st_cpu, vs_va)) {
+                g_count_allocs.store(false, std::memory_order_relaxed);
+                CHECK(false, "ZeroAlloc: arena alloc failed inside warmed loop");
+                break;
+            }
+            std::memset(st_cpu, 0, 256u);
+            vs_cache.record(0x1111ull, vs_ver, vs_va);
+        }
+        uint64_t fs_va = fs_cache.stage_table_va;
+        if (!fs_cache.can_reuse(0x1111ull, fs_ver)) {
+            void *st_cpu = nullptr;
+            if (!arena.alloc(256u, 256u, ops, st_cpu, fs_va)) {
+                g_count_allocs.store(false, std::memory_order_relaxed);
+                CHECK(false, "ZeroAlloc: FS arena alloc failed inside warmed loop");
+                break;
+            }
+            fs_cache.record(0x1111ull, fs_ver, fs_va);
+        }
+
+        const uint64_t staging_va = staging_base_va + s.offset;
+        RenderSliceRange va_slice = slice_vas.begin_slice();
+        slice_vas.push(staging_va, va_slice);
+        slice_vas.push(vs_va, va_slice);
+        RenderSliceRange sgpr_slice = user_sgprs.begin_slice();
+        user_sgprs.push(static_cast<uint32_t>(vs_va & 0xFFFFFFFFu), sgpr_slice);
+        user_sgprs.push(static_cast<uint32_t>(vs_va >> 32u), sgpr_slice);
+
+        const uint32_t dmask = dirty.diff_draw(
+            0x1111ull, spec.initial_viewport, spec.initial_scissor,
+            spec.initial_raster, spec.initial_depth_stencil,
+            false, bc, 0x1u, blends, vs_va, fs_va, 0ull);
+
+        NativeGfxDrawCall dc;
+        dc.kind = NativeGfxDrawKind::Auto;
+        dc.vertex_count = 3u;
+        dc.instance_count = 1u;
+        dc.has_pipeline = (dmask & kRenderDirtyPipeline) != 0u;
+        dc.pipeline = pso;
+        dc.baked_pso_pm4 = dc.has_pipeline ? &baked_pso : nullptr;
+        dc.has_viewport = (dmask & kRenderDirtyViewport) != 0u;
+        dc.has_scissor = (dmask & kRenderDirtyScissor) != 0u;
+        dc.has_raster = (dmask & kRenderDirtyRaster) != 0u;
+        dc.has_depth_stencil = (dmask & kRenderDirtyDepthStencil) != 0u;
+        dc.has_color_blends = (dmask & kRenderDirtyColorBlends) != 0u;
+        const uint32_t *sgpr_ptr = user_sgprs.slice_data(sgpr_slice);
+        const uint32_t sgpr_n = user_sgprs.slice_count(sgpr_slice);
+        dc.gs_user_start = 2u;
+        dc.gs_user_data.assign(sgpr_ptr, sgpr_ptr + sgpr_n);
+        dc.ps_user_start = 2u;
+        dc.ps_user_data.assign(sgpr_ptr, sgpr_ptr + sgpr_n);
+        const gm_native_bo_access_t acc = {
+            1u, s.offset, 256ull, GM_NATIVE_HAZARD_ACCESS_READ
+        };
+        dc.accesses.push_back(acc);
+        spec.draws.push_back(dc);
+    }
+
+    gm_native_gfx_ib_chain_t chain = {};
+    gm_native_gfx_ib_chain_init(&chain, 2048u);
+    gm_native_gfx_ib_chain_add_chunk(&chain, ib_words.data(), 0x40000000ull,
+                                     static_cast<uint32_t>(ib_words.size()));
+    NativeGfxSubmitResult res;
+    const bool enc_ok = encode_gfx_render_pass(spec, nullptr, chain, res);
+
+    g_count_allocs.store(false, std::memory_order_relaxed);
+    const uint64_t new_calls = g_new_count.load(std::memory_order_relaxed);
+    const uint64_t bo_delta = arena.bo_alloc_calls() - bo_before;
+
+    CHECK(enc_ok && res.ok && res.draws_emitted == 1000u, "ZeroAlloc: 1,000 draws encoded successfully");
+    CHECK(new_calls == 0ull, "ZeroAlloc: 0 operator new calls across 1,000 draws + 1,000 setBytes");
+    CHECK(bo_delta == 0ull, "ZeroAlloc: 0 BO allocations after warmup");
+    CHECK(vs_cache.stage_table_va != 0ull && arena.allocs_served() == 102u,
+          "ZeroAlloc: StageTableReuseCache elided 90% of VS arena allocs");
+
+    arena.destroy(ops);
+}
+
+/* ---- 2. Dirty-Bit Short-Circuit + HiZ FULL_REZ COND_EXEC + Mid-Pass Switch Oracle ---- */
+
+static void test_dirty_bit_and_hiz_elision() {
+    const gm_native_gfx_pipeline_state_t pso_a = make_pso(0x100000ull, 0x200000ull, 0x4u);
+    const gm_native_gfx_pipeline_state_t pso_b = make_pso(0x300000ull, 0x400000ull, 0xFu);
+    gm_native_gfx_pso_pm4_chunk_t baked_a = {}, baked_b = {};
+    CHECK(gm_native_gfx_bake_pipeline_pm4(&pso_a, nullptr, true, &baked_a), "Dirty: bake PSO A");
+    CHECK(gm_native_gfx_bake_pipeline_pm4(&pso_b, nullptr, true, &baked_b), "Dirty: bake PSO B");
+
+    gm_native_gfx_color_target_t ct = {};
+    ct.enabled = true;
+    ct.gpu_va = 0x10000000ull;
+    ct.format = GM_NATIVE_FMT_BGRA8_UNORM;
+    ct.width = 256u;
+    ct.height = 256u;
+    ct.sample_count = 1u;
+    ct.swizzle_mode = 3u;
+    ct.blend.write_mask = 0xFu;
+
+    gm_native_gfx_depth_target_t dt = {};
+    dt.z_gpu_va = 0x20000000ull;
+    dt.hiz_gpu_va = 0x22000000ull;
+    dt.hiz_metadata_va = 0x22100000ull;
+    dt.format = GM_NATIVE_FMT_DEPTH32_FLOAT;
+    dt.width = 256u;
+    dt.height = 256u;
+    dt.sample_count = 1u;
+    dt.hiz_width_in_tiles = 32u;
+    dt.hiz_height_in_tiles = 32u;
+    dt.z_swizzle_mode = 3u;
+    dt.hiz_swizzle_mode = 3u;
+    dt.hiz_enabled = true;
+
+    gm_native_gfx_depth_stencil_state_t ds_a = {};
+    ds_a.depth_test_enable = true;
+    ds_a.depth_write_enable = true;
+    ds_a.depth_compare_func = GM_NATIVE_CMP_LESS;
+    ds_a.stencil_enable = false;
+
+    auto build_100 = [&](bool use_dirty_tracker) {
+        NativeGfxRenderPassSpec spec;
+        spec.screen_scissor = {0u, 0u, 256u, 256u};
+        spec.initial_viewport = {0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f, true};
+        spec.initial_scissor = {0u, 0u, 256u, 256u};
+        spec.initial_raster = gm_native_gfx_default_metal_raster_state();
+        spec.initial_depth_stencil = ds_a;
+        spec.initial_pipeline = pso_a;
+        spec.initial_baked_pso_pm4 = &baked_a;
+        spec.color_targets.push_back(ct);
+        spec.has_depth_target = true;
+        spec.depth_target = dt;
+        spec.emit_preamble = false;
+        spec.emit_host_end_barrier = false;
+        spec.validate_with_oracle = true;
+        spec.wa = gm_native_gfx12_default_wa_config(2680u); /* FULL_REZ + COND_EXEC */
+
+        RenderDirtyStateTracker tracker;
+        const gm_native_gfx_blend_state_t blends[GM_NATIVE_MAX_COLOR_TARGETS] = {ct.blend};
+        const float bc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        tracker.seed_initial(0xAAAAull, spec.initial_viewport, spec.initial_scissor,
+                             spec.initial_raster, ds_a, 0x1u, blends);
+
+        for (uint32_t i = 0u; i < 100u; ++i) {
+            NativeGfxDrawCall dc;
+            dc.kind = NativeGfxDrawKind::Auto;
+            dc.vertex_count = 3u;
+            dc.instance_count = 1u;
+            dc.gs_user_start = 2u;
+            dc.gs_user_data.push_back(i);
+            dc.gs_user_data.push_back(0u);
+            if (!use_dirty_tracker) {
+                dc.has_pipeline = true;
+                dc.pipeline = pso_a;
+                dc.baked_pso_pm4 = &baked_a;
+                dc.has_viewport = true;
+                dc.viewport = spec.initial_viewport;
+                dc.has_scissor = true;
+                dc.scissor = spec.initial_scissor;
+                dc.has_raster = true;
+                dc.raster = spec.initial_raster;
+                dc.has_depth_stencil = true;
+                dc.depth_stencil = ds_a;
+                dc.has_color_blends = true;
+                dc.color_blends[0] = ct.blend;
+            } else {
+                const uint32_t mask = tracker.diff_draw(
+                    0xAAAAull, spec.initial_viewport, spec.initial_scissor,
+                    spec.initial_raster, ds_a, false, bc, 0x1u, blends);
+                dc.has_pipeline = (mask & kRenderDirtyPipeline) != 0u;
+                dc.pipeline = pso_a;
+                dc.baked_pso_pm4 = dc.has_pipeline ? &baked_a : nullptr;
+                dc.has_viewport = (mask & kRenderDirtyViewport) != 0u;
+                dc.has_scissor = (mask & kRenderDirtyScissor) != 0u;
+                dc.has_raster = (mask & kRenderDirtyRaster) != 0u;
+                dc.has_depth_stencil = (mask & kRenderDirtyDepthStencil) != 0u;
+                dc.has_color_blends = (mask & kRenderDirtyColorBlends) != 0u;
+            }
+            spec.draws.push_back(dc);
+        }
+
+        std::vector<uint32_t> ib(32768u, 0u);
+        gm_native_gfx_ib_chain_t chain = {};
+        gm_native_gfx_ib_chain_init(&chain, 256u);
+        gm_native_gfx_ib_chain_add_chunk(&chain, ib.data(), 0x40000000ull,
+                                         static_cast<uint32_t>(ib.size()));
+        NativeGfxSubmitResult res;
+        CHECK(encode_gfx_render_pass(spec, nullptr, chain, res),
+              use_dirty_tracker ? "Dirty: 100 elided draws encoded" : "Dirty: 100 baseline draws encoded");
+        return res;
+    };
+
+    const NativeGfxSubmitResult base_res = build_100(false);
+    const NativeGfxSubmitResult fast_res = build_100(true);
+
+    CHECK(base_res.draws_emitted == 100u && fast_res.draws_emitted == 100u,
+          "Dirty: both passes emitted 100 draws");
+    CHECK(base_res.total_ib_dwords > fast_res.total_ib_dwords &&
+              (base_res.total_ib_dwords - fast_res.total_ib_dwords) * 100u >=
+                  base_res.total_ib_dwords * 50u,
+          "Dirty: >= 50% PM4 DW savings across 100 identical-PSO draws");
+    CHECK(base_res.oracle.cond_exec_pkts >= 100u,
+          "Dirty: unelided baseline thrashes HiZ CP_COND_EXEC >= 100 times");
+    CHECK(fast_res.oracle.cond_exec_pkts == 1u && fast_res.cond_exec_emitted == 1u,
+          "Dirty: HiZ FULL_REZ CP_COND_EXEC emitted strictly once for 100 draws");
+
+    /* Mid-pass PSO / Blend / DepthStencil / Viewport / Scissor switches -> zero missed regs. */
+    const gm_native_gfx_viewport_t vp_a = {0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f, true};
+    const gm_native_gfx_viewport_t vp_b = {16.0f, 32.0f, 128.0f, 96.0f, 0.1f, 0.9f, true};
+    const gm_native_gfx_scissor_t sc_a = {0u, 0u, 256u, 256u};
+    const gm_native_gfx_scissor_t sc_b = {8u, 12u, 120u, 80u};
+    const gm_native_gfx_raster_state_t rs_a = gm_native_gfx_default_metal_raster_state();
+    gm_native_gfx_raster_state_t rs_b = rs_a;
+    rs_b.cull_mode = GM_NATIVE_CULL_BACK;
+
+    gm_native_gfx_depth_stencil_state_t ds_b = ds_a;
+    ds_b.depth_compare_func = GM_NATIVE_CMP_GREATER_EQUAL;
+
+    gm_native_gfx_blend_state_t blend_b = ct.blend;
+    blend_b.blend_enable = true;
+    blend_b.src_rgb = GM_NATIVE_BLEND_SRC_ALPHA;
+    blend_b.dst_rgb = GM_NATIVE_BLEND_ONE_MINUS_SRC_ALPHA;
+    blend_b.op_rgb = GM_NATIVE_BLEND_OP_ADD;
+    blend_b.src_alpha = GM_NATIVE_BLEND_ONE;
+    blend_b.dst_alpha = GM_NATIVE_BLEND_ONE_MINUS_SRC_ALPHA;
+    blend_b.op_alpha = GM_NATIVE_BLEND_OP_ADD;
+    blend_b.write_mask = 0x7u;
+
+    NativeGfxRenderPassSpec sw;
+    sw.screen_scissor = sc_a;
+    sw.initial_viewport = vp_a;
+    sw.initial_scissor = sc_a;
+    sw.initial_raster = rs_a;
+    sw.initial_depth_stencil = ds_a;
+    sw.initial_pipeline = pso_a;
+    sw.initial_baked_pso_pm4 = &baked_a;
+    sw.color_targets.push_back(ct);
+    sw.has_depth_target = true;
+    sw.depth_target = dt;
+    sw.emit_preamble = false;
+    sw.emit_host_end_barrier = false;
+    sw.validate_with_oracle = true;
+
+    RenderDirtyStateTracker sw_tracker;
+    gm_native_gfx_blend_state_t blends_a[GM_NATIVE_MAX_COLOR_TARGETS] = {ct.blend};
+    gm_native_gfx_blend_state_t blends_b[GM_NATIVE_MAX_COLOR_TARGETS] = {blend_b};
+    const float bc_a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float bc_b[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    sw_tracker.seed_initial(0x1ull, vp_a, sc_a, rs_a, ds_a, 0x1u, blends_a);
+
+    auto append_sw_draw = [&](uint64_t pkey,
+                              const gm_native_gfx_pipeline_state_t &pso,
+                              const gm_native_gfx_pso_pm4_chunk_t &baked,
+                              const gm_native_gfx_viewport_t &vp,
+                              const gm_native_gfx_scissor_t &sc,
+                              const gm_native_gfx_raster_state_t &rs,
+                              const gm_native_gfx_depth_stencil_state_t &ds,
+                              bool has_bc,
+                              const float bc[4],
+                              const gm_native_gfx_blend_state_t blends[GM_NATIVE_MAX_COLOR_TARGETS]) {
+        const uint32_t m = sw_tracker.diff_draw(pkey, vp, sc, rs, ds, has_bc, bc, 0x1u, blends);
+        NativeGfxDrawCall dc;
+        dc.kind = NativeGfxDrawKind::Auto;
+        dc.vertex_count = 3u;
+        dc.instance_count = 1u;
+        dc.has_pipeline = (m & kRenderDirtyPipeline) != 0u;
+        dc.pipeline = pso;
+        dc.baked_pso_pm4 = dc.has_pipeline ? &baked : nullptr;
+        dc.has_viewport = (m & kRenderDirtyViewport) != 0u;
+        dc.viewport = vp;
+        dc.has_scissor = (m & kRenderDirtyScissor) != 0u;
+        dc.scissor = sc;
+        dc.has_raster = (m & kRenderDirtyRaster) != 0u;
+        dc.raster = rs;
+        dc.has_depth_stencil = (m & kRenderDirtyDepthStencil) != 0u;
+        dc.depth_stencil = ds;
+        dc.has_blend_constants = (m & kRenderDirtyBlendConst) != 0u;
+        for (int i = 0; i < 4; ++i) dc.blend_constants[i] = bc[i];
+        dc.has_color_blends = (m & kRenderDirtyColorBlends) != 0u;
+        dc.color_blends[0] = blends[0];
+        sw.draws.push_back(dc);
+    };
+
+    append_sw_draw(0x1ull, pso_a, baked_a, vp_a, sc_a, rs_a, ds_a, false, bc_a, blends_a);
+    append_sw_draw(0x2ull, pso_b, baked_b, vp_b, sc_b, rs_b, ds_b, true, bc_b, blends_b);
+    append_sw_draw(0x2ull, pso_b, baked_b, vp_b, sc_b, rs_b, ds_b, true, bc_b, blends_b); /* elided */
+
+    std::vector<uint32_t> sw_ib(8192u, 0u);
+    gm_native_gfx_ib_chain_t sw_chain = {};
+    gm_native_gfx_ib_chain_init(&sw_chain, 64u);
+    gm_native_gfx_ib_chain_add_chunk(&sw_chain, sw_ib.data(), 0x40000000ull,
+                                     static_cast<uint32_t>(sw_ib.size()));
+    NativeGfxSubmitResult sw_res;
+    CHECK(encode_gfx_render_pass(sw, nullptr, sw_chain, sw_res), "Dirty: mid-pass switch IB encoded");
+
+    uint32_t reg_blend0 = 0u, reg_depth = 0u, reg_sc_tl = 0u, reg_vp = 0u, reg_bc_r = 0u;
+    CHECK(gm_native_oracle_get_reg(&sw_res.oracle, GM_NATIVE_R_028780_CB_BLEND0_CONTROL, &reg_blend0) &&
+              reg_blend0 == gm_native_gfx_encode_blend_control(&blend_b),
+          "Dirty: mid-pass CB_BLEND0_CONTROL updated accurately");
+    CHECK(gm_native_oracle_get_reg(&sw_res.oracle, GM_NATIVE_R_028070_DB_DEPTH_CONTROL, &reg_depth) &&
+              ((reg_depth >> 4u) & 0x7u) == GM_NATIVE_CMP_GREATER_EQUAL,
+          "Dirty: mid-pass DB_DEPTH_CONTROL updated accurately");
+    CHECK(gm_native_oracle_get_reg(&sw_res.oracle, GM_NATIVE_R_028250_PA_SC_VPORT_SCISSOR_0_TL, &reg_sc_tl) &&
+              (reg_sc_tl & 0x7FFFu) == 8u && ((reg_sc_tl >> 16u) & 0x7FFFu) == 12u,
+          "Dirty: mid-pass PA_SC_VPORT_SCISSOR_0_TL updated accurately");
+    uint32_t expected_vp_xscale = 0u;
+    const float vp_xscale_f = 64.0f; /* 128 * 0.5 */
+    std::memcpy(&expected_vp_xscale, &vp_xscale_f, 4u);
+    CHECK(gm_native_oracle_get_reg(&sw_res.oracle, GM_NATIVE_R_02843C_PA_CL_VPORT_XSCALE, &reg_vp) &&
+              reg_vp == expected_vp_xscale,
+          "Dirty: mid-pass PA_CL_VPORT_XSCALE updated accurately");
+    uint32_t expected_bc_r = 0u;
+    std::memcpy(&expected_bc_r, &bc_b[0], 4u);
+    CHECK(gm_native_oracle_get_reg(&sw_res.oracle, GM_NATIVE_R_028414_CB_BLEND_RED, &reg_bc_r) &&
+              reg_bc_r == expected_bc_r,
+          "Dirty: mid-pass CB_BLEND_RED constant updated accurately");
+
+    /* 2-pass Mesh draw overwrites SH shader regs with pass-1 shader & resets backend shadow;
+     * dirtyTracker.reset() must force the next draw (even same PSO key) to re-emit pso_a. */
+    gm_native_gpu_profile_t mesh_prof{};
+    gm_native_gpu_profile_from_geometry(&mesh_prof, GM_NATIVE_GC_12_0_0_NAVI44, 2u, 32u);
+    MeshDispatchPlanRequest mreq{};
+    mreq.has_object_stage = false;
+    mreq.mesh_threads[0] = 32u; mreq.mesh_threads[1] = 1u; mreq.mesh_threads[2] = 1u;
+    mreq.grid_dims[0] = 1u; mreq.grid_dims[1] = 1u; mreq.grid_dims[2] = 1u;
+    mreq.max_output_vertices = 256u;
+    mreq.max_output_primitives = 400u; /* 2-pass split */
+    mreq.topology = MeshOutputTopology::Triangle;
+    mreq.mesh_wave32 = true;
+    MeshDispatchPlan mplan{};
+    CHECK(plan_mesh_dispatch(&mesh_prof, mreq, mplan) == MeshTessStatus::Ok &&
+              mplan.split_factor == 2u,
+          "Dirty: 2-pass mesh plan succeeds");
+
+    const gm_native_gfx_pipeline_state_t pso_pass1 = make_pso(0x700000ull, 0x800000ull, 0x4u);
+    NativeGfxRenderPassSpec mspec;
+    mspec.screen_scissor = sc_a;
+    mspec.initial_viewport = vp_a;
+    mspec.initial_scissor = sc_a;
+    mspec.initial_raster = rs_a;
+    mspec.initial_depth_stencil = ds_a;
+    mspec.initial_pipeline = pso_a;
+    mspec.color_targets.push_back(ct);
+    mspec.emit_preamble = false;
+    mspec.emit_host_end_barrier = false;
+    mspec.validate_with_oracle = true;
+
+    RenderDirtyStateTracker mesh_tracker;
+    mesh_tracker.seed_initial(0x99ull, vp_a, sc_a, rs_a, ds_a, 0x1u, blends_a);
+    const uint32_t dmask_mesh = mesh_tracker.diff_draw(
+        0x99ull, vp_a, sc_a, rs_a, ds_a, false, bc_a, 0x1u, blends_a);
+    CHECK((dmask_mesh & kRenderDirtyPipeline) == 0u,
+          "Dirty: before mesh reset identical PSO is elided");
+
+    NativeGfxDrawCall mesh_dc;
+    mesh_dc.kind = NativeGfxDrawKind::MeshDirect;
+    mesh_dc.has_pipeline = (dmask_mesh & kRenderDirtyPipeline) != 0u;
+    mesh_dc.pipeline = pso_a;
+    mesh_dc.has_mesh_plan = true;
+    mesh_dc.mesh_plan = mplan;
+    mesh_dc.has_mesh_pass1_pipeline = true;
+    mesh_dc.mesh_pass1_pipeline = pso_pass1;
+    mspec.draws.push_back(mesh_dc);
+
+    /* Simulate render_encoder post-mesh dirtyTracker.reset(). */
+    mesh_tracker.reset();
+    const uint32_t dmask_after_mesh = mesh_tracker.diff_draw(
+        0x99ull, vp_a, sc_a, rs_a, ds_a, false, bc_a, 0x1u, blends_a);
+    CHECK((dmask_after_mesh & kRenderDirtyPipeline) != 0u,
+          "Dirty: post-mesh reset forces pipeline re-emission on identical PSO key");
+
+    NativeGfxDrawCall follow_dc;
+    follow_dc.kind = NativeGfxDrawKind::Auto;
+    follow_dc.vertex_count = 3u;
+    follow_dc.instance_count = 1u;
+    follow_dc.has_pipeline = (dmask_after_mesh & kRenderDirtyPipeline) != 0u;
+    follow_dc.pipeline = pso_a;
+    follow_dc.has_viewport = (dmask_after_mesh & kRenderDirtyViewport) != 0u;
+    follow_dc.viewport = vp_a;
+    follow_dc.has_scissor = (dmask_after_mesh & kRenderDirtyScissor) != 0u;
+    follow_dc.scissor = sc_a;
+    follow_dc.has_raster = (dmask_after_mesh & kRenderDirtyRaster) != 0u;
+    follow_dc.raster = rs_a;
+    follow_dc.has_depth_stencil = (dmask_after_mesh & kRenderDirtyDepthStencil) != 0u;
+    follow_dc.depth_stencil = ds_a;
+    follow_dc.has_color_blends = (dmask_after_mesh & kRenderDirtyColorBlends) != 0u;
+    follow_dc.color_blends[0] = blends_a[0];
+    mspec.draws.push_back(follow_dc);
+
+    std::vector<uint32_t> m_ib(8192u, 0u);
+    gm_native_gfx_ib_chain_t m_chain = {};
+    gm_native_gfx_ib_chain_init(&m_chain, 64u);
+    gm_native_gfx_ib_chain_add_chunk(&m_chain, m_ib.data(), 0x40000000ull,
+                                     static_cast<uint32_t>(m_ib.size()));
+    NativeGfxSubmitResult m_res;
+    CHECK(encode_gfx_render_pass(mspec, nullptr, m_chain, m_res) && m_res.ok,
+          "Dirty: 2-pass mesh + subsequent same-PSO draw encoded");
+    uint32_t es_lo = 0u, ps_lo = 0u;
+    CHECK(gm_native_oracle_get_reg(&m_res.oracle, GM_NATIVE_R_00B224_SPI_SHADER_PGM_LO_ES, &es_lo) &&
+              es_lo == static_cast<uint32_t>(pso_a.gs_code_va >> 8u),
+          "Dirty: subsequent draw restored pso_a ES shader (not leftover pass1 0x700000)");
+    CHECK(gm_native_oracle_get_reg(&m_res.oracle, GM_NATIVE_R_00B020_SPI_SHADER_PGM_LO_PS, &ps_lo) &&
+              ps_lo == static_cast<uint32_t>(pso_a.ps_code_va >> 8u),
+          "Dirty: subsequent draw restored pso_a PS shader (not leftover pass1 0x800000)");
+}
+
+/* ---- 3. Multi-Subpass Batching in 1 GFX IB (Clear -> Stencil -> Main -> Resolve) ---- */
+
+static void test_multi_subpass_single_ib() {
+    const gm_native_gfx12_preamble_config_t pre = make_preamble_cfg();
+    const gm_native_gfx_pipeline_state_t pso_meta = make_pso(0x100000ull, 0x200000ull, 0x4u);
+    const gm_native_gfx_pipeline_state_t pso_main = make_pso(0x300000ull, 0x400000ull, 0x4u);
+
+    gm_native_gfx_color_target_t ct_4x = {};
+    ct_4x.enabled = true;
+    ct_4x.gpu_va = 0x10000000ull;
+    ct_4x.format = GM_NATIVE_FMT_BGRA8_UNORM;
+    ct_4x.width = 512u;
+    ct_4x.height = 512u;
+    ct_4x.sample_count = 4u;
+    ct_4x.swizzle_mode = 3u;
+    ct_4x.blend.write_mask = 0xFu;
+
+    gm_native_gfx_color_target_t ct_1x = ct_4x;
+    ct_1x.gpu_va = 0x14000000ull;
+    ct_1x.sample_count = 1u;
+
+    gm_native_gfx_depth_target_t dt_4x = {};
+    dt_4x.z_gpu_va = 0x20000000ull;
+    dt_4x.stencil_gpu_va = 0x21000000ull;
+    dt_4x.hiz_gpu_va = 0x22000000ull;
+    dt_4x.hiz_metadata_va = 0x22100000ull;
+    dt_4x.format = GM_NATIVE_FMT_DEPTH32F_S8;
+    dt_4x.width = 512u;
+    dt_4x.height = 512u;
+    dt_4x.sample_count = 4u;
+    dt_4x.hiz_width_in_tiles = 64u;
+    dt_4x.hiz_height_in_tiles = 64u;
+    dt_4x.z_swizzle_mode = 3u;
+    dt_4x.s_swizzle_mode = 3u;
+    dt_4x.hiz_swizzle_mode = 3u;
+    dt_4x.hiz_enabled = true;
+
+    auto make_simple_draw = [&]() {
+        NativeGfxDrawCall dc;
+        dc.kind = NativeGfxDrawKind::Auto;
+        dc.vertex_count = 3u;
+        dc.instance_count = 1u;
+        return dc;
+    };
+
+    NativeGfxSubpassSpec sp_clear_cd;
+    sp_clear_cd.screen_scissor = {0u, 0u, 512u, 512u};
+    sp_clear_cd.initial_viewport = {0.0f, 0.0f, 512.0f, 512.0f, 0.0f, 1.0f, true};
+    sp_clear_cd.initial_scissor = {0u, 0u, 512u, 512u};
+    sp_clear_cd.initial_raster = gm_native_gfx_default_metal_raster_state();
+    sp_clear_cd.initial_depth_stencil.depth_test_enable = true;
+    sp_clear_cd.initial_depth_stencil.depth_write_enable = true;
+    sp_clear_cd.initial_depth_stencil.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
+    sp_clear_cd.initial_pipeline = pso_meta;
+    sp_clear_cd.color_targets.push_back(ct_4x);
+    sp_clear_cd.has_depth_target = true;
+    sp_clear_cd.depth_target = dt_4x;
+    sp_clear_cd.hiz_is_meta_op = true;
+    sp_clear_cd.draws.push_back(make_simple_draw());
+
+    NativeGfxSubpassSpec sp_clear_s = sp_clear_cd;
+    sp_clear_s.initial_depth_stencil.depth_test_enable = false;
+    sp_clear_s.initial_depth_stencil.depth_write_enable = false;
+    sp_clear_s.initial_depth_stencil.stencil_enable = true;
+    sp_clear_s.hiz_is_meta_op = true;
+
+    NativeGfxSubpassSpec sp_main = sp_clear_cd;
+    sp_main.initial_pipeline = pso_main;
+    sp_main.initial_depth_stencil.depth_compare_func = GM_NATIVE_CMP_LESS;
+    sp_main.hiz_is_meta_op = false;
+    sp_main.draws.clear();
+    sp_main.draws.push_back(make_simple_draw());
+    sp_main.draws.push_back(make_simple_draw());
+    sp_main.draws.push_back(make_simple_draw());
+
+    NativeGfxSubpassSpec sp_resolve;
+    sp_resolve.screen_scissor = {0u, 0u, 512u, 512u};
+    sp_resolve.initial_viewport = {0.0f, 0.0f, 512.0f, 512.0f, 0.0f, 1.0f, true};
+    sp_resolve.initial_scissor = {0u, 0u, 512u, 512u};
+    sp_resolve.initial_raster = gm_native_gfx_default_metal_raster_state();
+    sp_resolve.initial_depth_stencil.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
+    sp_resolve.initial_pipeline = pso_meta;
+    sp_resolve.color_targets.push_back(ct_1x);
+    sp_resolve.has_depth_target = false;
+    sp_resolve.hiz_is_meta_op = true;
+    sp_resolve.emit_pre_barrier_cb_db_to_tc = true;
+    sp_resolve.draws.push_back(make_simple_draw());
+
+    NativeGfxRenderPassSpec spec;
+    spec.screen_scissor = {0u, 0u, 512u, 512u};
+    spec.emit_preamble = true;
+    spec.emit_host_end_barrier = true;
+    spec.validate_with_oracle = true;
+    spec.subpasses = {sp_clear_cd, sp_clear_s, sp_main, sp_resolve};
+
+    std::vector<uint32_t> ib(16384u, 0u);
+    gm_native_gfx_ib_chain_t chain = {};
+    gm_native_gfx_ib_chain_init(&chain, 64u);
+    gm_native_gfx_ib_chain_add_chunk(&chain, ib.data(), 0x40000000ull,
+                                     static_cast<uint32_t>(ib.size()));
+
+    NativeGfxSubmitResult res;
+    CHECK(encode_gfx_render_pass(spec, &pre, chain, res), "Subpass: 4-subpass single-IB encode succeeded");
+    CHECK(res.ok && res.chunks_used == 1u && res.draws_emitted == 6u,
+          "Subpass: single IB chunk emitted all 6 draws (1+1+3+1)");
+    CHECK(res.oracle.acquire_host_pkts == 1u, "Subpass: single IB-end host ACQUIRE_MEM");
+    CHECK(res.oracle.malformed_packets == 0u, "Subpass: 0 malformed PM4 packets");
+
+    const IbScanStats scan = scan_ib_chunk(chain.chunks[0]);
+    CHECK(scan.valid_packets, "Subpass: PM4 scanner validated every packet");
+    CHECK(scan.preamble_attr_writes == 1u, "Subpass: SPI_ATTRIBUTE_RING_BASE preamble emitted once");
+    CHECK(scan.l0_acquires >= 1u && scan.saw_ps_flush_before_l0 == 1u &&
+              scan.saw_db_flush_before_l0 == 1u && scan.saw_cb_flush_before_l0 == 1u,
+          "Subpass: PS_PARTIAL_FLUSH + DB_CACHE_FLUSH_AND_INV + CACHE_FLUSH_AND_INV + L0 ACQUIRE_MEM emitted before Resolve");
+    CHECK(scan.draw_packet_positions.size() == 6u &&
+              scan.last_l0_barrier_pos > scan.draw_packet_positions[4] &&
+              scan.last_l0_barrier_pos < scan.draw_packet_positions[5],
+          "Subpass: L0 CB/DB->TC barrier sits strictly between last Main draw and Resolve draw");
+
+    CHECK(!scan.msaa_mode0_history.empty() &&
+              (scan.msaa_mode0_history.front() & GM_NATIVE_PA_SC_MODE0_MSAA_EN) != 0u &&
+              (scan.msaa_mode0_history.back() & GM_NATIVE_PA_SC_MODE0_MSAA_EN) == 0u,
+          "Subpass: PA_SC_MODE_CNTL_0.MSAA_ENABLE transitions 1 -> 0 for Resolve");
+
+    CHECK(!scan.sample_props_history.empty() &&
+              (scan.sample_props_history.front() & 0xFu) == 6u &&
+              (scan.sample_props_history.back() & 0xFu) == 0u,
+          "Subpass: PA_SC_SAMPLE_PROPERTIES.MAX_SAMPLE_DIST transitions 6 (4x) -> 0 (1x)");
+
+    /* HiZ meta op (clear) keeps SURFACE_ENABLE=1; main draw toggles via FULL_REZ WA. */
+    bool saw_hiz_enabled = false, saw_hiz_disabled_transient = false;
+    for (uint32_t v : scan.hiz_info_history) {
+        if ((v & GM_NATIVE_PA_SC_HIZ_SURFACE_ENABLE) != 0u) {
+            saw_hiz_enabled = true;
+        } else {
+            saw_hiz_disabled_transient = true;
+        }
+    }
+    CHECK(saw_hiz_enabled && saw_hiz_disabled_transient,
+          "Subpass: PA_SC_HIZ_INFO toggles between hiz_is_meta_op=true and main FULL_REZ draw");
+}
+
+/* ---- 4. Chunked Staging Ring + Range Hazard + 16-Entry Compute Stage Table LRU ---- */
+
+static void test_staging_hazard_and_lru() {
+    /* 4a. Multi-chunk staging ring growth + wrap + out-of-order O(1) gen reclaim. */
+    NativeChunkedStagingRing ring;
+    ring.reset(256u, 3u); /* bounded to 3 chunks max */
+    CHECK(ring.add_chunk(1024u) == 0u, "Staging: add chunk 0");
+
+    StagingGenTracker gens;
+    gens.reset();
+    NativeChunkedStagingRing::ChunkSlice s = {};
+
+    const uint64_t g1 = gens.alloc_gen();
+    const uint64_t g2 = gens.alloc_gen();
+    const uint64_t g3 = gens.alloc_gen();
+    const uint64_t g4 = gens.alloc_gen();
+    CHECK(ring.try_alloc(512u, gens.watermark(), s), "Staging: g1 512B in chunk 0");
+    ring.mark_submitted(s.ticket_id, g1);
+    CHECK(ring.try_alloc(512u, gens.watermark(), s), "Staging: g2 512B fills chunk 0");
+    ring.mark_submitted(s.ticket_id, g2);
+    CHECK(!ring.try_alloc(512u, gens.watermark(), s), "Staging: chunk 0 full triggers growth");
+    CHECK(ring.add_chunk(1024u) == 1u, "Staging: add chunk 1");
+    CHECK(ring.try_alloc(512u, gens.watermark(), s) && s.chunk_index == 1u && s.offset == 0ull,
+          "Staging: g3 lands in chunk 1");
+    ring.mark_submitted(s.ticket_id, g3);
+
+    /* Uncommitted cancel check: g4_tmp fills remaining 512B of chunk 1 and is cancelled,
+     * forcing real g4 into chunk 2; retiring g1..g4 reclaims cancelled g4_tmp too. */
+    CHECK(ring.add_chunk(1024u) == 2u, "Staging: add chunk 2");
+    CHECK(ring.add_chunk(1024u) == UINT32_MAX,
+          "Staging: bounded max_chunks=3 rejects 4th chunk");
+    CHECK(ring.try_alloc(512u, gens.watermark(), s) && s.chunk_index == 1u && s.offset == 512ull,
+          "Staging: uncommitted g4_tmp fills remaining tail of chunk 1");
+    ring.cancel_uncommitted(s.ticket_id);
+
+    /* Allocate real g4 in chunk 2 and test out-of-order retirement: 3, 1, 4, 2 -> 0, 1, 1, 4. */
+    CHECK(ring.try_alloc(512u, gens.watermark(), s) && s.chunk_index == 2u && s.offset == 0ull,
+          "Staging: g4 overflows into chunk 2 after cancelled tail in chunk 1");
+    ring.mark_submitted(s.ticket_id, g4);
+
+    CHECK(gens.mark_retired(g3) == 0ull, "GenTracker: out-of-order g3 keeps watermark at 0");
+    CHECK(gens.mark_retired(g1) == 1ull, "GenTracker: retiring g1 advances watermark to 1");
+    CHECK(gens.mark_retired(g4) == 1ull, "GenTracker: g4 waits on g2 at watermark 1");
+    CHECK(gens.mark_retired(g2) == 4ull, "GenTracker: retiring g2 jumps watermark to 4");
+    ring.reclaim(gens.watermark());
+    CHECK(ring.total_used_bytes() == 0ull, "Staging: O(1) reclaim returns all chunks (incl. cancelled) to 0 used");
+
+    /* Verify wrap-around to offset 0 inside an active chunk when tail reaches capacity. */
+    const uint64_t g5 = gens.alloc_gen();
+    const uint64_t g6 = gens.alloc_gen();
+    const uint64_t g7 = gens.alloc_gen();
+    CHECK(ring.try_alloc(512u, gens.watermark(), s) && s.offset == 0ull,
+          "Staging: post-reclaim alloc g5 starts at offset 0");
+    const uint32_t wrap_chunk = s.chunk_index;
+    ring.mark_submitted(s.ticket_id, g5);
+    CHECK(ring.try_alloc(512u, gens.watermark(), s) && s.chunk_index == wrap_chunk && s.offset == 512ull,
+          "Staging: g6 reaches end of chunk");
+    ring.mark_submitted(s.ticket_id, g6);
+    CHECK(gens.mark_retired(g5) == g5, "GenTracker: retire g5 frees front half of wrap_chunk");
+    CHECK(ring.try_alloc(512u, gens.watermark(), s) && s.chunk_index == wrap_chunk && s.offset == 0ull,
+          "Staging: g7 wraps cleanly back to offset 0 in same chunk");
+    ring.mark_submitted(s.ticket_id, g7);
+    (void)gens.mark_retired(g6);
+    CHECK(gens.mark_retired(g7) == g7, "GenTracker: retire remaining gens to g7");
+
+    /* 4b. Range-accurate BO hazard tracker: disjoint ranges & RAR = 0 barriers; overlap W->R = L0. */
+    gm_native_hazard_tracker_t ht = {};
+    gm_native_hazard_init(&ht, true);
+    const gm_native_bo_access_t wr0 = {7u, 0ull, 4096ull, GM_NATIVE_HAZARD_ACCESS_WRITE};
+    const gm_native_bo_access_t rd_disjoint = {7u, 4096ull, 4096ull, GM_NATIVE_HAZARD_ACCESS_READ};
+    const gm_native_bo_access_t rd_overlap = {7u, 2048ull, 4096ull, GM_NATIVE_HAZARD_ACCESS_READ};
+    const gm_native_bo_access_t rd_only_a = {8u, 0ull, 1024ull, GM_NATIVE_HAZARD_ACCESS_READ};
+    const gm_native_bo_access_t rd_only_b = {8u, 0ull, 1024ull, GM_NATIVE_HAZARD_ACCESS_READ};
+
+    const gm_native_hazard_op_t op_wr0 = {&wr0, 1u, false, false, false, false};
+    const gm_native_hazard_op_t op_rd_a = {&rd_only_a, 1u, false, false, false, false};
+    const gm_native_hazard_op_t op_rd_disjoint = {&rd_disjoint, 1u, false, false, false, false};
+    const gm_native_hazard_op_t op_rd_b = {&rd_only_b, 1u, false, false, false, false};
+    const gm_native_hazard_op_t op_rd_overlap = {&rd_overlap, 1u, false, false, false, false};
+
+    gm_native_hazard_record(&ht, &op_wr0);
+    gm_native_hazard_record(&ht, &op_rd_a);
+    CHECK(gm_native_hazard_check(&ht, &op_rd_disjoint) == GM_NATIVE_HAZARD_NONE,
+          "Hazard: disjoint range [4096,8192) on same BO 7 emits 0 barriers");
+    CHECK(gm_native_hazard_check(&ht, &op_rd_b) == GM_NATIVE_HAZARD_NONE,
+          "Hazard: RAR on same BO 8 emits 0 barriers");
+    CHECK(gm_native_hazard_check(&ht, &op_rd_overlap) == GM_NATIVE_HAZARD_L0_COHERENT,
+          "Hazard: overlapping W->R [2048,6144) on BO 7 requires L0 barrier");
+
+    /* 4c. 16-entry ComputeStageTableLru: A-B-A hit + 16/17-way LRU eviction. */
+    ComputeStageTableLru<16u> lru;
+    lru.reset();
+    const uint32_t g[3] = {1u, 1u, 1u};
+    const uint32_t wg[3] = {64u, 1u, 1u};
+    uint64_t out_slot = 0ull, out_wg = 0ull;
+
+    for (uint64_t i = 0u; i < 16u; ++i) {
+        const uint64_t vas[2] = {0x1000000ull + i * 0x1000ull, 0x2000000ull + i * 0x1000ull};
+        lru.insert(vas, 2u, g, wg, 0x8000000ull + i * 0x100ull, 0x9000000ull + i * 0x100ull);
+    }
+    /* A-B-A alternating lookup + make entry 0 MRU so entry 1 becomes LRU. */
+    const uint64_t va0[2] = {0x1000000ull, 0x2000000ull};
+    const uint64_t va1[2] = {0x1001000ull, 0x2001000ull};
+    const uint64_t va2[2] = {0x1002000ull, 0x2002000ull};
+    CHECK(lru.lookup(va2, 2u, g, wg, out_slot, out_wg) && out_slot == 0x8000200ull,
+          "LRU: entry 2 hit");
+    CHECK(lru.lookup(va0, 2u, g, wg, out_slot, out_wg) && out_slot == 0x8000000ull,
+          "LRU: entry 0 A-B-A hit refreshes MRU");
+    CHECK(lru.lookup(va2, 2u, g, wg, out_slot, out_wg) && out_slot == 0x8000200ull,
+          "LRU: entry 2 A-B-A repeat hit");
+
+    /* Entries 3..15 had higher stamp than 1, and 0 & 2 were just touched -> entry 1 is LRU! */
+    const uint64_t va16[2] = {0x1010000ull, 0x2010000ull};
+    lru.insert(va16, 2u, g, wg, 0x8001000ull, 0x9001000ull);
+    CHECK(!lru.lookup(va1, 2u, g, wg, out_slot, out_wg),
+          "LRU: 17th unique insert evicts least-recently-used entry 1");
+    CHECK(lru.lookup(va0, 2u, g, wg, out_slot, out_wg) && out_slot == 0x8000000ull,
+          "LRU: MRU entry 0 stays cached after 17th insert");
+    CHECK(lru.lookup(va16, 2u, g, wg, out_slot, out_wg) && out_slot == 0x8001000ull,
+          "LRU: 17th entry 16 hits immediately");
+}
+
+} // namespace
+
+int main() {
+    test_zero_alloc_hot_path();
+    test_dirty_bit_and_hiz_elision();
+    test_multi_subpass_single_ib();
+    test_staging_hazard_and_lru();
+
+    std::printf("\n=== Native Perf ZeroCopy Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

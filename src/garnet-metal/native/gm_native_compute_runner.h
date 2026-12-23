@@ -114,6 +114,104 @@ struct NativeDispatchSpec {
     uint32_t dynamic_lds_bytes = 0;              /* Optional dynamic threadgroup memory (LDS) bytes */
     std::vector<uint64_t> buffer_vas;            /* [[buffer(0..N-1)]]; 0 => zero-page BO */
     std::vector<uint32_t> buffer_access_flags;   /* Empty => conservative READ|WRITE */
+    std::vector<gm_native_bo_access_t> buffer_ranges; /* Optional range-accurate BO accesses */
+};
+
+/*
+ * 16-entry fixed-storage LRU cache for compute stage tables inside an IB.
+ * Zero heap allocations; catches A-B-A alternating kernel patterns.
+ */
+template <size_t kCapacity = 16u>
+class ComputeStageTableLru {
+public:
+    struct Entry {
+        bool     valid = false;
+        uint64_t lru_stamp = 0ull;
+        uint64_t slot_va = 0ull;
+        uint64_t num_wg_va = 0ull;
+        uint32_t grid[3] = {0u, 0u, 0u};
+        uint32_t groups[3] = {0u, 0u, 0u};
+        uint32_t num_buffers = 0u;
+        uint64_t buffer_vas[GM_NATIVE_STAGE_TABLE_MAX_BUFFERS] = {};
+    };
+
+    void reset() {
+        clock_ = 0ull;
+        for (auto &e : entries_) {
+            e.valid = false;
+        }
+    }
+
+    bool lookup(const uint64_t *vas,
+                uint32_t num_vas,
+                const uint32_t g[3],
+                const uint32_t wg[3],
+                uint64_t &out_slot_va,
+                uint64_t &out_num_wg_va) {
+        if (num_vas > GM_NATIVE_STAGE_TABLE_MAX_BUFFERS || (num_vas > 0u && !vas)) {
+            return false;
+        }
+        for (auto &e : entries_) {
+            if (!e.valid || e.num_buffers != num_vas ||
+                e.grid[0] != g[0] || e.grid[1] != g[1] || e.grid[2] != g[2] ||
+                e.groups[0] != wg[0] || e.groups[1] != wg[1] || e.groups[2] != wg[2]) {
+                continue;
+            }
+            bool match = true;
+            for (uint32_t i = 0u; i < num_vas; ++i) {
+                if (e.buffer_vas[i] != vas[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                e.lru_stamp = ++clock_;
+                out_slot_va = e.slot_va;
+                out_num_wg_va = e.num_wg_va;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void insert(const uint64_t *vas,
+                uint32_t num_vas,
+                const uint32_t g[3],
+                const uint32_t wg[3],
+                uint64_t slot_va,
+                uint64_t num_wg_va) {
+        if (num_vas > GM_NATIVE_STAGE_TABLE_MAX_BUFFERS || (num_vas > 0u && !vas)) {
+            return;
+        }
+        Entry *victim = &entries_[0];
+        for (auto &e : entries_) {
+            if (!e.valid) {
+                victim = &e;
+                break;
+            }
+            if (e.lru_stamp < victim->lru_stamp) {
+                victim = &e;
+            }
+        }
+        victim->valid = true;
+        victim->lru_stamp = ++clock_;
+        victim->slot_va = slot_va;
+        victim->num_wg_va = num_wg_va;
+        victim->grid[0] = g[0];
+        victim->grid[1] = g[1];
+        victim->grid[2] = g[2];
+        victim->groups[0] = wg[0];
+        victim->groups[1] = wg[1];
+        victim->groups[2] = wg[2];
+        victim->num_buffers = num_vas;
+        for (uint32_t i = 0u; i < num_vas; ++i) {
+            victim->buffer_vas[i] = vas[i];
+        }
+    }
+
+private:
+    uint64_t clock_ = 0ull;
+    Entry entries_[kCapacity] = {};
 };
 
 struct NativeShaderUploadDesc {

@@ -56,6 +56,8 @@ struct ComputeDispatchItem {
     bool useDispatchThreads = false;
     bool isNonUniform = false;
     std::vector<uint64_t> bufferVAs;
+    std::vector<uint32_t> bufferAccessFlags;
+    std::vector<gm_native_bo_access_t> bufferRanges;
     std::vector<BindingRef> bindingRefs;
     std::vector<GarnetNativeBuffer *> retainedBuffers;
     uint64_t imageTableVA = 0;

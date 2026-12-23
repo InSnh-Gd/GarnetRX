@@ -146,6 +146,7 @@ __attribute__((visibility("hidden")))
 - (const gm::native::IoSurfaceImportPlan &)gmIoSurfacePlan;
 - (BOOL)gmBuildSqImgRsrc:(uint32_t *)outDesc8
                    error:(NSError * _Nullable * _Nullable)error;
+- (void)gmInvalidateSqImgRsrcCache;
 - (BOOL)gmSyncFromIoSurfaceWithError:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmSyncToIoSurfaceWithError:(NSError * _Nullable * _Nullable)error;
 

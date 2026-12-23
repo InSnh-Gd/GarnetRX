@@ -23,6 +23,7 @@
 #include "gm_native_mem.h"
 #include "gm_native_mtl_apps_state.h"
 #include "gm_native_mtl_state.h"
+#include "gm_native_render_arena.h"
 #include "gm_native_surface.h"
 
 #include <atomic>
@@ -97,13 +98,21 @@ struct GarnetDeviceCore {
     gm::native::NativeCompiledKernel icbExpandKernel = {};
     bool icbExpandKernelReady = false;
 
-    /* Bounded FIFO staging ring for small setBytes: slices (reclaimed after retire_seq). */
+    /* Base type for render-encoder flat pool recycling held under gfxMutex. */
+    struct RecycledRenderPoolsHolder {
+        virtual ~RecycledRenderPoolsHolder() = default;
+    };
+
+    /* Bounded FIFO chunked staging ring for small setBytes: slices (reclaimed after retire_seq). */
     std::mutex stagingMutex;
-    gm::native::NativeBuffer stagingRingBO = {};
-    gm::native::NativeStagingRing stagingRing;
-    uint64_t nextStagingGen = 1ull;
-    uint64_t retiredStagingGen = 0ull;
-    std::vector<uint64_t> pendingStagingGens;
+    std::vector<gm::native::NativeBuffer> stagingChunkBOs;
+    gm::native::NativeChunkedStagingRing stagingRing;
+    gm::native::StagingGenTracker stagingGenTracker;
+
+    /* Render hot-path stage-table bump arena and flat encoder pool recycling (under gfxMutex). */
+    gm::native::RenderStageArena renderStageArena;
+    std::vector<gm::native::NativeBo> renderArenaBOs;
+    std::shared_ptr<RecycledRenderPoolsHolder> recycledRenderPools;
 
     /* Opt-in GRBA v3 persistent disk ISA cache (GARNET_NATIVE_DISK_CACHE=1; WS always OFF). */
     std::mutex diskCacheMutex;
@@ -376,6 +385,11 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmAllocateTransientBytes:(const void *)bytes
                           length:(uint64_t)length
                         outGpuVA:(uint64_t &)outVA
+                           error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmAllocateTransientBytes:(const void *)bytes
+                          length:(uint64_t)length
+                        outGpuVA:(uint64_t &)outVA
+                       outCpuPtr:(const void * _Nullable * _Nullable)outCpuPtr
                            error:(NSError * _Nullable * _Nullable)error;
 - (void)gmEndActiveEncoder:(id)encoder;
 - (void)gmAppendPrebuiltKernelDispatch:(const gm::native::NativeCompiledKernel &)kernel

@@ -14,6 +14,7 @@
 #include "gm_native_mem.h"
 #include "gm_native_mesh_gang_pure.h"
 #include "gm_native_mesh_tess.h"
+#include "gm_native_render_arena.h"
 #include "gm_native_surface.h"
 #include "gm_native_sync.h"
 
@@ -87,12 +88,12 @@ struct NativeGfxDrawCall {
 
     /* Optional per-draw shader user SGPRs */
     uint32_t gs_user_start = 0u;
-    std::vector<uint32_t> gs_user_data;
+    SmallInlineVec<uint32_t, 20> gs_user_data;
     uint32_t ps_user_start = 0u;
-    std::vector<uint32_t> ps_user_data;
+    SmallInlineVec<uint32_t, 20> ps_user_data;
 
     /* Optional resource hazard accesses */
-    std::vector<gm_native_bo_access_t> accesses;
+    SmallInlineVec<gm_native_bo_access_t, 4> accesses;
     bool is_indirect_hazard = false;
 
     /* Optional mesh-only draw plan and pass-1 pipeline (for >256-primitive 2-pass split). */
@@ -116,8 +117,26 @@ struct NativeGfxDrawCall {
         bool     wave32        = true;
     } task_shader;
     uint32_t                       task_grid_dims[3] = {0u, 0u, 0u};
-    std::vector<uint32_t>          task_user_data;
+    SmallInlineVec<uint32_t, 12>   task_user_data;
     mesh::TaskIndirectMultiAceDesc task_indirect_desc = {};
+};
+
+struct NativeGfxSubpassSpec {
+    gm_native_gfx_scissor_t             screen_scissor = {};
+    gm_native_gfx_viewport_t            initial_viewport = {};
+    gm_native_gfx_scissor_t             initial_scissor = {};
+    gm_native_gfx_raster_state_t        initial_raster = {};
+    gm_native_gfx_depth_stencil_state_t initial_depth_stencil = {};
+    gm_native_gfx_pipeline_state_t      initial_pipeline = {};
+    const gm_native_gfx_pso_pm4_chunk_t *initial_baked_pso_pm4 = nullptr;
+
+    std::vector<gm_native_gfx_color_target_t> color_targets;
+    bool                         has_depth_target = false;
+    gm_native_gfx_depth_target_t depth_target = {};
+    bool                         hiz_is_meta_op = false;
+    bool                         emit_pre_barrier_cb_db_to_tc = false;
+
+    std::vector<NativeGfxDrawCall> draws;
 };
 
 struct NativeGfxRenderPassSpec {
@@ -133,7 +152,11 @@ struct NativeGfxRenderPassSpec {
     bool                         has_depth_target = false;
     gm_native_gfx_depth_target_t depth_target = {};
 
-    std::vector<NativeGfxDrawCall> draws;
+    std::vector<NativeGfxDrawCall>    draws;
+    /* Optional multi-subpass batch encoded into a single GFX IB. When non-empty,
+     * encode_gfx_render_pass executes subpasses sequentially with one preamble
+     * and one IB-end host barrier. */
+    std::vector<NativeGfxSubpassSpec> subpasses;
 
     /* Execution & TDR guard options */
     uint32_t max_draws_per_ib = GM_NATIVE_GFX_DEFAULT_MAX_DRAWS_PER_IB;
@@ -165,6 +188,7 @@ struct NativeGfxSubmitResult {
     uint32_t ucfg_reg_writes = 0u;
     uint32_t ucfg_reg_elisions = 0u;
     uint32_t wa_bop_emitted = 0u;
+    uint32_t cond_exec_emitted = 0u;
     uint32_t barriers_elided = 0u;
     double   encode_us = 0.0;
     double   submit_wait_us = 0.0;
@@ -180,7 +204,8 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                             const gm_native_gfx12_preamble_config_t *preamble_cfg,
                             gm_native_gfx_ib_chain_t &chain,
                             NativeGfxSubmitResult &out_result,
-                            uint64_t task_ctrlbuf_va = 0ull);
+                            uint64_t task_ctrlbuf_va = 0ull,
+                            const gm_native_gfx12_wa_config_t *wa_override = nullptr);
 
 bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
                           uint64_t task_ctrlbuf_va,

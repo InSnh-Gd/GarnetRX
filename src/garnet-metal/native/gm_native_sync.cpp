@@ -576,14 +576,46 @@ void NativeStagingRing::reset(uint64_t capacity_bytes, uint64_t alignment) {
     tail_ = 0ull;
     used_ = 0ull;
     next_ticket_ = 1ull;
-    in_flight_.clear();
+    ring_head_ = 0u;
+    ring_count_ = 0u;
+    if (capacity_bytes > 0ull && ring_.size() < 64u) {
+        ring_.resize(64u);
+    }
+}
+
+void NativeStagingRing::ensure_ring_space() {
+    if (ring_count_ < ring_.size()) {
+        return;
+    }
+    const size_t new_cap = ring_.empty() ? 64u : ring_.size() * 2u;
+    std::vector<Entry> next(new_cap);
+    for (size_t i = 0u; i < ring_count_; ++i) {
+        next[i] = ring_[(ring_head_ + i) % ring_.size()];
+    }
+    ring_.swap(next);
+    ring_head_ = 0u;
+}
+
+NativeStagingRing::Entry *NativeStagingRing::find_ticket_o1(uint64_t ticket_id) {
+    if (ticket_id == 0ull || ring_count_ == 0u || ring_.empty()) {
+        return nullptr;
+    }
+    const uint64_t head_tid = ring_[ring_head_].ticket_id;
+    if (ticket_id < head_tid) {
+        return nullptr;
+    }
+    const uint64_t dist = ticket_id - head_tid;
+    if (dist >= ring_count_) {
+        return nullptr;
+    }
+    Entry &e = ring_[(ring_head_ + static_cast<size_t>(dist)) % ring_.size()];
+    return (e.ticket_id == ticket_id) ? &e : nullptr;
 }
 
 uint32_t NativeStagingRing::reclaim(uint64_t completed_seq) {
     uint32_t reclaimed = 0u;
-    size_t pop_count = 0u;
-    while (pop_count < in_flight_.size()) {
-        const Entry &e = in_flight_[pop_count];
+    while (ring_count_ > 0u) {
+        const Entry &e = ring_[ring_head_];
         const bool retired = e.cancelled || (e.retire_seq > 0ull && completed_seq >= e.retire_seq);
         if (!retired) {
             break;
@@ -591,13 +623,11 @@ uint32_t NativeStagingRing::reclaim(uint64_t completed_seq) {
         const uint64_t total = e.size + e.pad;
         used_ = (total <= used_) ? (used_ - total) : 0ull;
         tail_ = capacity_ ? ((e.offset + e.size) % capacity_) : 0ull;
-        ++pop_count;
+        ring_head_ = (ring_head_ + 1u) % ring_.size();
+        --ring_count_;
         ++reclaimed;
     }
-    if (pop_count > 0u) {
-        in_flight_.erase(in_flight_.begin(), in_flight_.begin() + static_cast<ptrdiff_t>(pop_count));
-    }
-    if (in_flight_.empty()) {
+    if (ring_count_ == 0u) {
         head_ = 0ull;
         tail_ = 0ull;
         used_ = 0ull;
@@ -633,13 +663,14 @@ bool NativeStagingRing::try_alloc(uint64_t size_bytes, uint64_t completed_seq, S
     if (used_ + need > capacity_) {
         return false;
     }
-    if (!in_flight_.empty() && offset == 0ull && pad == (capacity_ - head_)) {
-        const Entry &oldest = in_flight_.front();
+    if (ring_count_ > 0u && offset == 0ull && pad == (capacity_ - head_)) {
+        const Entry &oldest = ring_[ring_head_];
         if (aligned_sz > oldest.offset) {
             return false;
         }
     }
 
+    ensure_ring_space();
     const uint64_t tid = next_ticket_++;
     Entry e{};
     e.offset = offset;
@@ -648,7 +679,9 @@ bool NativeStagingRing::try_alloc(uint64_t size_bytes, uint64_t completed_seq, S
     e.ticket_id = tid;
     e.retire_seq = 0ull;
     e.cancelled = false;
-    in_flight_.push_back(e);
+    const size_t tail_idx = (ring_head_ + ring_count_) % ring_.size();
+    ring_[tail_idx] = e;
+    ++ring_count_;
 
     head_ = (offset + aligned_sz) % capacity_;
     used_ += need;
@@ -663,11 +696,8 @@ void NativeStagingRing::mark_submitted(uint64_t ticket_id, uint64_t retire_seq) 
     if (ticket_id == 0ull || retire_seq == 0ull) {
         return;
     }
-    for (auto &e : in_flight_) {
-        if (e.ticket_id == ticket_id) {
-            e.retire_seq = retire_seq;
-            return;
-        }
+    if (Entry *e = find_ticket_o1(ticket_id)) {
+        e->retire_seq = retire_seq;
     }
 }
 
@@ -675,12 +705,152 @@ void NativeStagingRing::cancel_uncommitted(uint64_t ticket_id) {
     if (ticket_id == 0ull) {
         return;
     }
-    for (auto &e : in_flight_) {
-        if (e.ticket_id == ticket_id && e.retire_seq == 0ull) {
-            e.cancelled = true;
-            return;
+    if (Entry *e = find_ticket_o1(ticket_id)) {
+        if (e->retire_seq == 0ull) {
+            e->cancelled = true;
         }
     }
+}
+
+/* ---- StagingGenTracker ---- */
+
+void StagingGenTracker::reset() {
+    next_gen_ = 1ull;
+    head_gen_ = 1ull;
+    retired_watermark_ = 0ull;
+    head_idx_ = 0u;
+    count_ = 0u;
+    if (done_.size() < 64u) {
+        done_.assign(64u, 0u);
+    }
+}
+
+void StagingGenTracker::grow() {
+    const size_t new_cap = done_.empty() ? 64u : done_.size() * 2u;
+    std::vector<uint8_t> next(new_cap, 0u);
+    for (size_t i = 0u; i < count_; ++i) {
+        next[i] = done_[(head_idx_ + i) % done_.size()];
+    }
+    done_.swap(next);
+    head_idx_ = 0u;
+}
+
+uint64_t StagingGenTracker::alloc_gen() {
+    if (count_ == done_.size()) {
+        grow();
+    }
+    const size_t tail_idx = (head_idx_ + count_) % done_.size();
+    done_[tail_idx] = 0u;
+    ++count_;
+    return next_gen_++;
+}
+
+uint64_t StagingGenTracker::mark_retired(uint64_t gen) {
+    if (gen == 0ull || gen < head_gen_ || (gen - head_gen_) >= count_) {
+        return retired_watermark_;
+    }
+    const size_t idx = (head_idx_ + static_cast<size_t>(gen - head_gen_)) % done_.size();
+    done_[idx] = 1u;
+    while (count_ > 0u && done_[head_idx_] != 0u) {
+        done_[head_idx_] = 0u;
+        head_idx_ = (head_idx_ + 1u) % done_.size();
+        --count_;
+        ++head_gen_;
+    }
+    if (head_gen_ > 1ull && (head_gen_ - 1ull) > retired_watermark_) {
+        retired_watermark_ = head_gen_ - 1ull;
+    }
+    return retired_watermark_;
+}
+
+/* ---- NativeChunkedStagingRing ---- */
+
+void NativeChunkedStagingRing::reset(uint64_t alignment, uint32_t max_chunks) {
+    align_ = (alignment > 1u && (alignment & (alignment - 1u)) == 0u) ? alignment : 256ull;
+    max_chunks_ = max_chunks ? max_chunks : kDefaultMaxChunks;
+    alloc_cursor_ = 0u;
+    chunks_.clear();
+}
+
+uint32_t NativeChunkedStagingRing::add_chunk(uint64_t capacity_bytes) {
+    if (capacity_bytes == 0ull || chunks_.size() >= max_chunks_) {
+        return UINT32_MAX;
+    }
+    chunks_.emplace_back(capacity_bytes, align_);
+    return static_cast<uint32_t>(chunks_.size() - 1u);
+}
+
+bool NativeChunkedStagingRing::try_alloc(uint64_t size_bytes,
+                                         uint64_t completed_gen,
+                                         ChunkSlice &out_slice) {
+    out_slice = {};
+    if (chunks_.empty() || size_bytes == 0ull) {
+        return false;
+    }
+    const size_t n = chunks_.size();
+    for (size_t step = 0u; step < n; ++step) {
+        const size_t idx = (alloc_cursor_ + step) % n;
+        NativeStagingRing::Slice s{};
+        if (chunks_[idx].try_alloc(size_bytes, completed_gen, s)) {
+            if ((s.ticket_id >> 48) != 0ull) {
+                chunks_[idx].cancel_uncommitted(s.ticket_id);
+                return false;
+            }
+            alloc_cursor_ = idx;
+            out_slice.chunk_index = static_cast<uint32_t>(idx);
+            out_slice.offset = s.offset;
+            out_slice.size = s.size;
+            out_slice.ticket_id = (static_cast<uint64_t>(idx) << 48) | s.ticket_id;
+            return true;
+        }
+    }
+    return false;
+}
+
+void NativeChunkedStagingRing::mark_submitted(uint64_t packed_ticket_id, uint64_t retire_seq) {
+    if (packed_ticket_id == 0ull || retire_seq == 0ull) {
+        return;
+    }
+    const uint32_t idx = static_cast<uint32_t>(packed_ticket_id >> 48);
+    const uint64_t local_tid = packed_ticket_id & 0xFFFFFFFFFFFFull;
+    if (idx < chunks_.size()) {
+        chunks_[idx].mark_submitted(local_tid, retire_seq);
+    }
+}
+
+void NativeChunkedStagingRing::cancel_uncommitted(uint64_t packed_ticket_id) {
+    if (packed_ticket_id == 0ull) {
+        return;
+    }
+    const uint32_t idx = static_cast<uint32_t>(packed_ticket_id >> 48);
+    const uint64_t local_tid = packed_ticket_id & 0xFFFFFFFFFFFFull;
+    if (idx < chunks_.size()) {
+        chunks_[idx].cancel_uncommitted(local_tid);
+    }
+}
+
+uint32_t NativeChunkedStagingRing::reclaim(uint64_t completed_gen) {
+    uint32_t total = 0u;
+    for (auto &c : chunks_) {
+        total += c.reclaim(completed_gen);
+    }
+    return total;
+}
+
+uint64_t NativeChunkedStagingRing::total_capacity() const {
+    uint64_t sum = 0ull;
+    for (const auto &c : chunks_) {
+        sum += c.capacity();
+    }
+    return sum;
+}
+
+uint64_t NativeChunkedStagingRing::total_used_bytes() const {
+    uint64_t sum = 0ull;
+    for (const auto &c : chunks_) {
+        sum += c.used_bytes();
+    }
+    return sum;
 }
 
 /* ---- Timeline Submission Helper ---- */

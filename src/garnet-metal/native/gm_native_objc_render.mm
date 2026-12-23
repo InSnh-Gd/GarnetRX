@@ -126,8 +126,10 @@ void populate_stage_table(uint8_t *cpu,
                                  uint64_t zeroPageVA,
                                  const uint64_t bufVAs[gm::native::mtl::kMaxBufferBindings],
                                  const uint32_t bufLens[gm::native::mtl::kMaxBufferBindings],
-                                 const std::vector<std::pair<uint32_t, GarnetNativeTexture *>> &textures,
-                                 const std::vector<std::pair<uint32_t, GarnetNativeSamplerState *>> &samplers) {
+                                 const std::pair<uint32_t, GarnetNativeTexture *> * _Nullable textures,
+                                 size_t texCount,
+                                 const std::pair<uint32_t, GarnetNativeSamplerState *> * _Nullable samplers,
+                                 size_t sampCount) {
     std::memset(cpu, 0, static_cast<size_t>(kStageTableAllocBytes));
     auto *vaTbl = reinterpret_cast<uint64_t *>(cpu + kStBufVaBase);
     auto *lenTbl = reinterpret_cast<uint32_t *>(cpu + kStBufLenBase);
@@ -140,26 +142,34 @@ void populate_stage_table(uint8_t *cpu,
             lenTbl[i] = 0u;
         }
     }
-    for (const auto &kv : textures) {
-        if (kv.first < gm::native::mtl::kGfx12MaxTexBindings && kv.second) {
-            uint32_t desc[8] = {};
-            if ([kv.second gmBuildSqImgRsrc:desc error:nil]) {
-                std::memcpy(cpu + kStTexBase + static_cast<size_t>(kv.first) * 32u, desc, sizeof(desc));
+    if (textures) {
+        for (size_t idx = 0u; idx < texCount; ++idx) {
+            const auto &kv = textures[idx];
+            if (kv.first < gm::native::mtl::kGfx12MaxTexBindings && kv.second) {
+                uint32_t desc[8] = {};
+                if ([kv.second gmBuildSqImgRsrc:desc error:nil]) {
+                    std::memcpy(cpu + kStTexBase + static_cast<size_t>(kv.first) * 32u, desc, sizeof(desc));
+                }
             }
         }
     }
-    for (const auto &kv : samplers) {
-        if (kv.first < gm::native::mtl::kGfx12MaxSamplerBindings && kv.second) {
-            uint32_t desc[4] = {};
-            [kv.second gmCopySqImgSamp:desc];
-            std::memcpy(cpu + kStSampBase + static_cast<size_t>(kv.first) * 16u, desc, sizeof(desc));
+    if (samplers) {
+        for (size_t idx = 0u; idx < sampCount; ++idx) {
+            const auto &kv = samplers[idx];
+            if (kv.first < gm::native::mtl::kGfx12MaxSamplerBindings && kv.second) {
+                uint32_t desc[4] = {};
+                [kv.second gmCopySqImgSamp:desc];
+                std::memcpy(cpu + kStSampBase + static_cast<size_t>(kv.first) * 16u, desc, sizeof(desc));
+            }
         }
     }
     (void)kStVtxStrideBase;
 }
 
-gm_native_gfx_pipeline_state_t meta_to_gfx_pso(const gm::native::mtl::CachedMetaGfxPipeline &m) {
+gm_native_gfx_pipeline_state_t meta_to_gfx_pso(const gm::native::mtl::CachedMetaGfxPipeline &m,
+                                               uint32_t raster_samples) {
     gm_native_gfx_pipeline_state_t p = {};
+    p.raster_samples = raster_samples ? raster_samples : 1u;
     p.gs_code_va = m.vs_code_va;
     p.gs_rsrc1 = m.vs_rsrc1;
     p.gs_rsrc2 = m.vs_rsrc2;

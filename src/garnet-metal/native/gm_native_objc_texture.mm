@@ -111,6 +111,8 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     NSUInteger _parentRelSlice;
     uint64_t _viewOffsetBytes;
     MTLTextureSwizzleChannels _swizzle;
+    uint32_t _cachedSqImgRsrc[8];
+    BOOL _hasCachedSqImgRsrc;
 }
 
 static inline MTLTextureSwizzleChannels gm_identity_swizzle() {
@@ -838,10 +840,18 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 - (const gm::native::NativeSurfaceLayout &)gmSurfaceLayout { return _surfaceLayout; }
 - (const gm::native::IoSurfaceImportPlan &)gmIoSurfacePlan { return _iosPlan; }
 
+- (void)gmInvalidateSqImgRsrcCache {
+    _hasCachedSqImgRsrc = NO;
+}
+
 - (BOOL)gmBuildSqImgRsrc:(uint32_t *)outDesc8
                    error:(NSError * _Nullable * _Nullable)error {
     if (!outDesc8) {
         return NO;
+    }
+    if (_hasCachedSqImgRsrc) {
+        std::memcpy(outDesc8, _cachedSqImgRsrc, sizeof(_cachedSqImgRsrc));
+        return YES;
     }
     if (!_core || !_core->surfaceCtxReady || !_surfaceLayout.valid) {
         if (error) {
@@ -863,13 +873,17 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     vd.swizzle.b = static_cast<gm::native::SwizzleChannel>(_swizzle.blue);
     vd.swizzle.a = static_cast<gm::native::SwizzleChannel>(_swizzle.alpha);
     std::string err;
-    if (!_core->surfaceCtx.build_image_descriptor(_surfaceLayout, _bo.gpu_va, vd, outDesc8, err)) {
+    uint32_t built[8] = {};
+    if (!_core->surfaceCtx.build_image_descriptor(_surfaceLayout, _bo.gpu_va, vd, built, err)) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
                 4, [NSString stringWithFormat:@"build_image_descriptor failed: %s", err.c_str()]);
         }
         return NO;
     }
+    std::memcpy(_cachedSqImgRsrc, built, sizeof(built));
+    _hasCachedSqImgRsrc = YES;
+    std::memcpy(outDesc8, built, sizeof(built));
     return YES;
 }
 

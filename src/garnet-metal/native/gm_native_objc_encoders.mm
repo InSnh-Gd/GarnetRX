@@ -36,9 +36,11 @@ struct SlotBinding {
     uint64_t tensorVA = 0ull;
     uint64_t offset = 0ull;
     uint64_t length = 0ull;
+    uint64_t backingBaseVA = 0ull;
+    uint64_t backingOffset = 0ull;
+    uint64_t backingSpan = 0ull;
     bool isTransient = false;
     const uint8_t *cpuPtr = nullptr;
-    std::vector<uint8_t> inlineBytes;
 };
 
 } // namespace gm::native::mtl
@@ -189,8 +191,16 @@ struct SlotBinding {
     slot.tensorVA = 0;
     slot.offset = static_cast<uint64_t>(offset);
     slot.length = gbuf ? static_cast<uint64_t>(gbuf.length) : 0ull;
+    if (gbuf && gbuf.heap && [gbuf.heap isKindOfClass:[GarnetNativeHeap class]]) {
+        auto *parentHeap = static_cast<GarnetNativeHeap *>(gbuf.heap);
+        slot.backingBaseVA = [parentHeap gmBackingBO].gpu_va;
+        slot.backingOffset = static_cast<uint64_t>(gbuf.heapOffset) + static_cast<uint64_t>(offset);
+    } else {
+        slot.backingBaseVA = slot.baseVA;
+        slot.backingOffset = static_cast<uint64_t>(offset);
+    }
+    slot.backingSpan = (slot.length > slot.offset) ? (slot.length - slot.offset) : 1ull;
     slot.isTransient = false;
-    slot.inlineBytes.clear();
     slot.cpuPtr = (gbuf && [gbuf contents])
                       ? (static_cast<const uint8_t *>([gbuf contents]) + offset)
                       : nullptr;
@@ -284,8 +294,10 @@ struct SlotBinding {
     slot.tensorVA = 0ull;
     slot.offset = 0ull;
     slot.length = outLen;
+    slot.backingBaseVA = outVA;
+    slot.backingOffset = 0ull;
+    slot.backingSpan = outLen ? outLen : 1ull;
     slot.isTransient = false;
-    slot.inlineBytes.clear();
     slot.cpuPtr = nullptr;
     constexpr uint32_t kScSlot = gm::native::rt::kNativeRtSidecarSlot;
     const uint64_t sidecarVA = as ? [as gmSidecarGpuVA] : 0ull;
@@ -305,8 +317,10 @@ struct SlotBinding {
         sc.tensorVA = 0ull;
         sc.offset = 0ull;
         sc.length = 0ull;
+        sc.backingBaseVA = 0ull;
+        sc.backingOffset = 0ull;
+        sc.backingSpan = 0ull;
         sc.isTransient = false;
-        sc.inlineBytes.clear();
         sc.cpuPtr = nullptr;
         _rtSidecarOwnerSlot = -1;
     } else if (sidecarVA != 0ull) {
@@ -328,8 +342,10 @@ struct SlotBinding {
         sc.tensorVA = 0ull;
         sc.offset = 0ull;
         sc.length = static_cast<uint64_t>([as gmSidecarSize]);
+        sc.backingBaseVA = sidecarVA;
+        sc.backingOffset = 0ull;
+        sc.backingSpan = sc.length ? sc.length : 1ull;
         sc.isTransient = false;
-        sc.inlineBytes.clear();
         sc.cpuPtr = nullptr;
         _rtSidecarOwnerSlot = static_cast<int32_t>(bufferIndex);
         if (kScSlot + 1u > _maxBoundSlotPlusOne) {
@@ -379,8 +395,10 @@ struct SlotBinding {
     slot.tensorVA = 0ull;
     slot.offset = 0ull;
     slot.length = outLen;
+    slot.backingBaseVA = outVA;
+    slot.backingOffset = 0ull;
+    slot.backingSpan = outLen ? outLen : 1ull;
     slot.isTransient = false;
-    slot.inlineBytes.clear();
     slot.cpuPtr = nullptr;
     if (vft) {
         [_cmdBuf gmRetainInFlight:vft];
@@ -437,8 +455,10 @@ struct SlotBinding {
     slot.tensorVA = 0ull;
     slot.offset = 0ull;
     slot.length = outLen;
+    slot.backingBaseVA = outVA;
+    slot.backingOffset = 0ull;
+    slot.backingSpan = outLen ? outLen : 1ull;
     slot.isTransient = false;
-    slot.inlineBytes.clear();
     slot.cpuPtr = nullptr;
     if (ift) {
         [_cmdBuf gmRetainInFlight:ift];
@@ -484,10 +504,12 @@ struct SlotBinding {
     }
 
     uint64_t gpuVA = 0ull;
+    const void *cpuPtr = nullptr;
     NSError *allocErr = nil;
     if (![_cmdBuf gmAllocateTransientBytes:bytes
                                     length:static_cast<uint64_t>(length)
                                   outGpuVA:gpuVA
+                                 outCpuPtr:&cpuPtr
                                      error:&allocErr]) {
         [_cmdBuf gmRecordEncodeError:allocErr ?: gm::native::mtl::make_native_objc_error(
             4, @"setBytes transient upload failed")];
@@ -501,10 +523,11 @@ struct SlotBinding {
     slot.tensorVA = 0;
     slot.offset = 0ull;
     slot.length = static_cast<uint64_t>(length);
+    slot.backingBaseVA = gpuVA;
+    slot.backingOffset = 0ull;
+    slot.backingSpan = length ? static_cast<uint64_t>(length) : 1ull;
     slot.isTransient = true;
-    slot.inlineBytes.assign(static_cast<const uint8_t *>(bytes),
-                            static_cast<const uint8_t *>(bytes) + length);
-    slot.cpuPtr = slot.inlineBytes.data();
+    slot.cpuPtr = static_cast<const uint8_t *>(cpuPtr);
     if (index + 1u > _maxBoundSlotPlusOne) {
         _maxBoundSlotPlusOne = static_cast<uint32_t>(index + 1u);
     }
@@ -582,24 +605,34 @@ struct SlotBinding {
 }
 
 - (void)gmSnapshotAndAppendItem:(gm::native::mtl::ComputeDispatchItem &)item {
+    const auto &resources = [_pipeline gmFunction].gmComputeResources;
     item.pipeline = _pipeline;
     item.dynamicLdsBytes = _dynamicTgBytes;
     item.bufferVAs.resize(_maxBoundSlotPlusOne, 0ull);
+    item.bufferAccessFlags.resize(_maxBoundSlotPlusOne,
+                                  GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
     item.bindingRefs.reserve(_maxBoundSlotPlusOne);
+    item.bufferRanges.reserve(_maxBoundSlotPlusOne);
     uint32_t tensorMask = 0;
     for (uint32_t i = 0u; i < _maxBoundSlotPlusOne; ++i) {
         const uint64_t tensor = _slots[i].tensorVA;
         if (tensor) tensorMask |= 1u << i;
         item.bufferVAs[i] = tensor ? tensor : _slots[i].effectiveVA;
-        if (_slots[i].baseVA != 0ull) {
+        const uint32_t flags = (i < 31u && (resources.bufferReadOnlyMask & (1u << i)) != 0u)
+                                   ? GM_NATIVE_HAZARD_ACCESS_READ
+                                   : (GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
+        item.bufferAccessFlags[i] = flags;
+        if (_slots[i].backingBaseVA != 0ull) {
             item.bindingRefs.push_back(
-                {_slots[i].baseVA, _slots[i].offset, _slots[i].length});
+                {_slots[i].backingBaseVA, _slots[i].backingOffset, _slots[i].backingSpan});
+            item.bufferRanges.push_back(
+                {_slots[i].backingBaseVA, _slots[i].backingOffset, _slots[i].backingSpan, flags});
         }
         if (_slots[i].buffer) {
             item.retainedBuffers.push_back(_slots[i].buffer);
         }
     }
-    if (tensorMask != [_pipeline gmFunction].gmComputeResources.tensors.mask) {
+    if (tensorMask != resources.tensors.mask) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"missing or stale tensor binding")];
         return;
     }
@@ -691,9 +724,9 @@ struct SlotBinding {
                             pushVA,
                         };
                         std::vector<gm::native::mtl::BindingRef> refs = {
-                            {_slots[0].baseVA, _slots[0].offset, _slots[0].length},
-                            {_slots[1].baseVA, _slots[1].offset, _slots[1].length},
-                            {_slots[3].baseVA, _slots[3].offset, _slots[3].length},
+                            {_slots[0].backingBaseVA, _slots[0].backingOffset, _slots[0].backingSpan},
+                            {_slots[1].backingBaseVA, _slots[1].backingOffset, _slots[1].backingSpan},
+                            {_slots[3].backingBaseVA, _slots[3].backingOffset, _slots[3].backingSpan},
                             {pushVA, 0ull, sizeof(plan.push)},
                         };
                         std::vector<GarnetNativeBuffer *> ret;

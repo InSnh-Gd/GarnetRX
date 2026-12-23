@@ -1232,6 +1232,73 @@ int main() {
         check(g_fault.all_balanced(), "RunnerFixes: balanced BO/VA/map/dev after shutdown");
     }
 
+    /* End-to-end Compute range hazard + 16-entry stage table LRU inside run_dispatches_async. */
+    {
+        g_fault.reset_scenario();
+        g_fault.submit_ok = true;
+        NativeComputeRunner r;
+        check(r.init(err) && r.is_initialized(), "ComputeOpt: runner init succeeds");
+
+        NativeCompiledKernel k_a, k_b;
+        k_a.name = "opt_a";
+        k_a.code_va = 0x0000000100200000ull;
+        k_a.code_size = 64u;
+        k_a.wave_size = 64u;
+        k_a.num_vgprs = 8u;
+        k_a.num_sgprs = 8u;
+        k_a.rsrc1 = 0x00000041u;
+        k_a.num_user_sgprs = 4u;
+        k_b = k_a;
+        k_b.name = "opt_b";
+        k_b.code_va = 0x0000000100210000ull;
+
+        const uint64_t heap_va = 0x0000000200000000ull;
+        NativeDispatchSpec d0;
+        d0.kernel = &k_a;
+        d0.threads[0] = 64u; d0.groups[0] = 1u;
+        d0.buffer_vas = {heap_va};
+        d0.buffer_access_flags = {GM_NATIVE_HAZARD_ACCESS_WRITE | GM_NATIVE_HAZARD_ACCESS_READ};
+        d0.buffer_ranges = {{77u, 0ull, 4096ull, GM_NATIVE_HAZARD_ACCESS_WRITE | GM_NATIVE_HAZARD_ACCESS_READ}};
+
+        NativeDispatchSpec d1;
+        d1.kernel = &k_b;
+        d1.threads[0] = 64u; d1.groups[0] = 1u;
+        d1.buffer_vas = {heap_va + 4096ull};
+        d1.buffer_access_flags = {GM_NATIVE_HAZARD_ACCESS_READ};
+        d1.buffer_ranges = {{77u, 4096ull, 4096ull, GM_NATIVE_HAZARD_ACCESS_READ}};
+
+        /* Disjoint range on same MTLHeap BO 77 -> zero L0 barrier + barrier elided. */
+        NativeSubmitOptions opts;
+        opts.force_async_submit = true;
+        opts.hazard_track_override = 1;
+        uint64_t seq0 = 0ull;
+        const auto r_disjoint = r.run_dispatches_async({d0, d1}, opts, seq0);
+        check(r_disjoint.ok && seq0 != 0ull, "ComputeOpt: disjoint range dispatch submit ok");
+        check(r_disjoint.l0_barriers == 0u && r_disjoint.barriers_elided == 1u,
+              "ComputeOpt: disjoint MTLHeap subranges emit l0_barriers==0 & barriers_elided==1");
+        g_fault.gpu_completed_seq = seq0;
+
+        /* Alternating A-B-A-B stage tables in 1 IB hit 16-entry LRU twice. */
+        NativeDispatchSpec a0 = d0;
+        a0.buffer_access_flags = {GM_NATIVE_HAZARD_ACCESS_READ};
+        a0.buffer_ranges = {{80u, 0ull, 4096ull, GM_NATIVE_HAZARD_ACCESS_READ}};
+        a0.buffer_vas = {0x0000000201000000ull};
+        NativeDispatchSpec b0 = d1;
+        b0.buffer_access_flags = {GM_NATIVE_HAZARD_ACCESS_READ};
+        b0.buffer_ranges = {{81u, 0ull, 4096ull, GM_NATIVE_HAZARD_ACCESS_READ}};
+        b0.buffer_vas = {0x0000000202000000ull};
+
+        uint64_t seq1 = 0ull;
+        const auto r_lru = r.run_dispatches_async({a0, b0, a0, b0}, opts, seq1);
+        check(r_lru.ok && seq1 != 0ull, "ComputeOpt: A-B-A-B alternating submit ok");
+        check(r_lru.stage_table_reuses == 2u,
+              "ComputeOpt: A-B-A-B dispatches hit 16-entry stage table LRU twice");
+        g_fault.gpu_completed_seq = seq1;
+
+        r.shutdown();
+        check(g_fault.all_balanced(), "ComputeOpt: balanced after shutdown");
+    }
+
     std::printf("\n=== Native Runner Shutdown Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

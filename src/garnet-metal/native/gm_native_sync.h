@@ -459,7 +459,8 @@ private:
 
 /*
  * FIFO byte-range ring allocator for transient setBytes: / push-constant staging.
- * Slices are reclaimed strictly in order after completed_seq >= slice.retire_seq.
+ * Uses a circular queue with monotonic ticket_id -> slot O(1) indexing so
+ * alloc, mark_submitted, cancel_uncommitted, and reclaim are all O(1).
  */
 class NativeStagingRing {
 public:
@@ -477,18 +478,18 @@ public:
     void reset(uint64_t capacity_bytes, uint64_t alignment = 256ull);
     uint64_t capacity() const { return capacity_; }
     uint64_t used_bytes() const { return used_; }
-    size_t live_slices() const { return in_flight_.size(); }
+    size_t live_slices() const { return ring_count_; }
 
     /* Reclaim all head slices whose retire_seq > 0 && completed_seq >= retire_seq. */
     uint32_t reclaim(uint64_t completed_seq);
 
-    /* Allocate an aligned slice; returns false when ring is full (caller falls back to standalone BO). */
+    /* Allocate an aligned slice; returns false when ring is full (caller grows or falls back). */
     bool try_alloc(uint64_t size_bytes, uint64_t completed_seq, Slice &out_slice);
 
-    /* Bind a slice (or ticket_id) to a real hardware retirement sequence number. */
+    /* Bind a slice (or ticket_id) to a real hardware retirement sequence number in O(1). */
     void mark_submitted(uint64_t ticket_id, uint64_t retire_seq);
 
-    /* Cancel an uncommitted slice if recording/submit fails (only safe before GPU sees it). */
+    /* Cancel an uncommitted slice in O(1) if recording/submit fails. */
     void cancel_uncommitted(uint64_t ticket_id);
 
 private:
@@ -500,13 +501,74 @@ private:
         uint64_t retire_seq = 0ull; /* 0 = uncommitted (held by CPU encoder) */
         bool     cancelled  = false;
     };
+    Entry *find_ticket_o1(uint64_t ticket_id);
+    void ensure_ring_space();
+
     uint64_t capacity_ = 0ull;
     uint64_t align_ = 256ull;
     uint64_t head_ = 0ull;
     uint64_t tail_ = 0ull;
     uint64_t used_ = 0ull;
     uint64_t next_ticket_ = 1ull;
-    std::vector<Entry> in_flight_;
+    std::vector<Entry> ring_;
+    size_t ring_head_ = 0u;
+    size_t ring_count_ = 0u;
+};
+
+/*
+ * O(1) amortized monotonic command-buffer generation tracker for contiguous
+ * staging-ring watermark reclamation even under out-of-order completion.
+ */
+class StagingGenTracker {
+public:
+    void reset();
+    uint64_t alloc_gen();
+    uint64_t mark_retired(uint64_t gen);
+    uint64_t watermark() const { return retired_watermark_; }
+    size_t pending_count() const { return count_; }
+
+private:
+    void grow();
+    uint64_t next_gen_ = 1ull;
+    uint64_t head_gen_ = 1ull;
+    uint64_t retired_watermark_ = 0ull;
+    std::vector<uint8_t> done_;
+    size_t head_idx_ = 0u;
+    size_t count_ = 0u;
+};
+
+/*
+ * Multi-chunk O(1) wrapper over NativeStagingRing supporting safe bounded
+ * chunk growth before falling back to standalone BO allocations.
+ */
+class NativeChunkedStagingRing {
+public:
+    static constexpr uint32_t kDefaultMaxChunks = 16u;
+
+    struct ChunkSlice {
+        uint32_t chunk_index = 0u;
+        uint64_t offset      = 0ull;
+        uint64_t size        = 0ull;
+        uint64_t ticket_id   = 0ull;
+    };
+
+    void reset(uint64_t alignment = 256ull, uint32_t max_chunks = kDefaultMaxChunks);
+    uint32_t add_chunk(uint64_t capacity_bytes);
+    bool can_add_chunk() const { return chunks_.size() < max_chunks_; }
+    bool try_alloc(uint64_t size_bytes, uint64_t completed_gen, ChunkSlice &out_slice);
+    void mark_submitted(uint64_t packed_ticket_id, uint64_t retire_seq);
+    void cancel_uncommitted(uint64_t packed_ticket_id);
+    uint32_t reclaim(uint64_t completed_gen);
+
+    size_t chunk_count() const { return chunks_.size(); }
+    uint64_t total_capacity() const;
+    uint64_t total_used_bytes() const;
+
+private:
+    uint64_t align_ = 256ull;
+    uint32_t max_chunks_ = kDefaultMaxChunks;
+    size_t alloc_cursor_ = 0u;
+    std::vector<NativeStagingRing> chunks_;
 };
 
 struct NativeTimelineSubmitWait {

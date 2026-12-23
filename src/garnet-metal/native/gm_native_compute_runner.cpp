@@ -122,24 +122,6 @@ inline void cpu_store_fence() {
     return p;
 }
 
-struct StageSlotSnapshot {
-    bool valid = false;
-    uint64_t slot_va = 0;
-    uint64_t num_wg_va = 0;
-    uint32_t grid[3] = {0, 0, 0};
-    uint32_t groups[3] = {0, 0, 0};
-    std::vector<uint64_t> buffer_vas;
-
-    bool matches(const std::vector<uint64_t> &vas,
-                 const uint32_t g[3],
-                 const uint32_t wg[3]) const {
-        return valid &&
-               grid[0] == g[0] && grid[1] == g[1] && grid[2] == g[2] &&
-               groups[0] == wg[0] && groups[1] == wg[1] && groups[2] == wg[2] &&
-               buffer_vas == vas;
-    }
-};
-
 } // namespace
 
 struct NativeComputeRunner::Impl {
@@ -158,6 +140,7 @@ struct NativeComputeRunner::Impl {
     SlotKind slot_kinds[kIbRingSlots] = {};
     std::atomic<uint64_t> last_retired_compute_seq{0ull};
     std::atomic<uint64_t> last_retired_sdma_seq{0ull};
+    ComputeStageTableLru<16u> stage_table_lru;
     NativeTimelineBackendOps timeline_ops = {};
 #if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
     NativeTimelineRoPage tl_ro_page;
@@ -2113,7 +2096,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
     }
 
     uint32_t next_stage_slot = 0u;
-    StageSlotSnapshot last_slot;
+    impl_->stage_table_lru.reset();
 
     for (size_t idx = 0; idx < dispatches.size(); ++idx) {
         const NativeDispatchSpec &spec = dispatches[idx];
@@ -2126,20 +2109,29 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
             }
         }
 
-        /* Build hazard access list for this dispatch. */
+        /* Build range-accurate hazard access list for this dispatch. */
         gm_native_bo_access_t h_accesses[GM_NATIVE_STAGE_TABLE_MAX_BUFFERS];
         uint32_t h_count = 0u;
-        for (size_t b = 0; b < spec.buffer_vas.size() && h_count < GM_NATIVE_STAGE_TABLE_MAX_BUFFERS; ++b) {
-            if (spec.buffer_vas[b] == 0ull)
-                continue;
-            uint32_t flags = (b < spec.buffer_access_flags.size())
-                                 ? spec.buffer_access_flags[b]
-                                 : (GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
-            h_accesses[h_count].bo_id = spec.buffer_vas[b];
-            h_accesses[h_count].offset = 0ull;
-            h_accesses[h_count].size = 0ull;
-            h_accesses[h_count].flags = flags;
-            ++h_count;
+        if (!spec.buffer_ranges.empty()) {
+            for (size_t b = 0; b < spec.buffer_ranges.size() && h_count < GM_NATIVE_STAGE_TABLE_MAX_BUFFERS; ++b) {
+                const gm_native_bo_access_t &r = spec.buffer_ranges[b];
+                if (r.bo_id == 0ull)
+                    continue;
+                h_accesses[h_count++] = r;
+            }
+        } else {
+            for (size_t b = 0; b < spec.buffer_vas.size() && h_count < GM_NATIVE_STAGE_TABLE_MAX_BUFFERS; ++b) {
+                if (spec.buffer_vas[b] == 0ull)
+                    continue;
+                uint32_t flags = (b < spec.buffer_access_flags.size())
+                                     ? spec.buffer_access_flags[b]
+                                     : (GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
+                h_accesses[h_count].bo_id = spec.buffer_vas[b];
+                h_accesses[h_count].offset = 0ull;
+                h_accesses[h_count].size = 0ull;
+                h_accesses[h_count].flags = flags;
+                ++h_count;
+            }
         }
         const gm_native_hazard_op_t h_op = {
             h_accesses, h_count, false, false, spec.is_indirect, false,
@@ -2200,9 +2192,10 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
             if (spec.custom_stage_table_va != 0ull) {
                 slot_va = spec.custom_stage_table_va;
                 num_wg_va = slot_va + kNumWorkgroupsOffsetInSlot;
-            } else if (last_slot.matches(spec.buffer_vas, dt_plan.grid_dims, reg.groups)) {
-                slot_va = last_slot.slot_va;
-                num_wg_va = last_slot.num_wg_va;
+            } else if (impl_->stage_table_lru.lookup(
+                           spec.buffer_vas.empty() ? nullptr : spec.buffer_vas.data(),
+                           static_cast<uint32_t>(spec.buffer_vas.size()),
+                           dt_plan.grid_dims, reg.groups, slot_va, num_wg_va)) {
                 res.stage_table_reuses++;
             } else {
                 if (next_stage_slot >= kMaxStageTableSlots) {
@@ -2226,18 +2219,17 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
                 num_wg_va = slot_va + kNumWorkgroupsOffsetInSlot;
                 ++next_stage_slot;
 
-                last_slot.valid = true;
-                last_slot.slot_va = slot_va;
-                last_slot.num_wg_va = num_wg_va;
-                std::memcpy(last_slot.grid, dt_plan.grid_dims, sizeof(last_slot.grid));
-                std::memcpy(last_slot.groups, reg.groups, sizeof(last_slot.groups));
-                last_slot.buffer_vas = spec.buffer_vas;
+                impl_->stage_table_lru.insert(
+                    spec.buffer_vas.empty() ? nullptr : spec.buffer_vas.data(),
+                    static_cast<uint32_t>(spec.buffer_vas.size()),
+                    dt_plan.grid_dims, reg.groups, slot_va, num_wg_va);
             }
 
             const uint32_t tg_threads = reg.local[0] * reg.local[1] * reg.local[2];
             const uint32_t waves_per_wg = (tg_threads + k.wave_size - 1u) / k.wave_size;
             const uint32_t pure_limits =
                 gm_native_derive_compute_resource_limits(&gpu_profile_, waves_per_wg, 0u);
+#ifndef NDEBUG
             const uint32_t mesa_limits =
                 ac_get_compute_resource_limits(&impl_->rad_info, waves_per_wg, 0u);
             if (pure_limits != mesa_limits) {
@@ -2248,6 +2240,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
                 res.error = msg;
                 return res;
             }
+#endif
 
             gm_native_compute_dispatch_t d = {};
             d.code_va = k.code_va;

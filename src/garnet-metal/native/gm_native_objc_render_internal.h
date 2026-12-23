@@ -39,11 +39,14 @@ void populate_stage_table(
     uint64_t zeroPageVA,
     const uint64_t bufVAs[gm::native::mtl::kMaxBufferBindings],
     const uint32_t bufLens[gm::native::mtl::kMaxBufferBindings],
-    const std::vector<std::pair<uint32_t, GarnetNativeTexture *>> &textures,
-    const std::vector<std::pair<uint32_t, GarnetNativeSamplerState *>> &samplers);
+    const std::pair<uint32_t, GarnetNativeTexture *> * _Nullable textures,
+    size_t texCount,
+    const std::pair<uint32_t, GarnetNativeSamplerState *> * _Nullable samplers,
+    size_t sampCount);
 
 __attribute__((visibility("hidden")))
-gm_native_gfx_pipeline_state_t meta_to_gfx_pso(const gm::native::mtl::CachedMetaGfxPipeline &m);
+gm_native_gfx_pipeline_state_t meta_to_gfx_pso(const gm::native::mtl::CachedMetaGfxPipeline &m,
+                                               uint32_t raster_samples = 1u);
 
 __attribute__((visibility("hidden")))
 const gm::native::mtl::CachedMetaGfxPipeline * _Nullable get_clear_meta_pipeline(

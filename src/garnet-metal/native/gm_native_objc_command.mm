@@ -27,14 +27,19 @@
 
 namespace gm::native::mtl {
 
-inline constexpr uint64_t kStagingRingBytes = 1024ull * 1024ull;     /* 1 MiB shared setBytes: ring */
+inline constexpr uint64_t kStagingRingBytes = 1024ull * 1024ull;     /* 1 MiB per staging ring chunk */
 inline constexpr uint64_t kStagingRingMaxSliceBytes = 64ull * 1024ull;
 
-static bool ensure_staging_ring(GarnetDeviceCore &core) {
+static bool ensure_staging_chunk(GarnetDeviceCore &core, uint64_t min_bytes = kStagingRingBytes) {
     /* Caller holds core.stagingMutex. */
-    if (core.stagingRingBO.gpu_va != 0ull && core.stagingRingBO.cpu != nullptr) {
+    if (!core.stagingChunkBOs.empty() && core.stagingRing.chunk_count() > 0u) {
         return true;
     }
+    if (core.stagingRing.chunk_count() == 0u) {
+        core.stagingRing.reset(256ull, gm::native::NativeChunkedStagingRing::kDefaultMaxChunks);
+        core.stagingGenTracker.reset();
+    }
+    const uint64_t cap = std::max<uint64_t>(kStagingRingBytes, min_bytes);
     gm::native::NativeBuffer bo = {};
     std::string err;
     {
@@ -42,7 +47,7 @@ static bool ensure_staging_ring(GarnetDeviceCore &core) {
         if (!core.runner || !core.runner->is_initialized()) {
             return false;
         }
-        if (!core.runner->alloc_buffer(kStagingRingBytes, false, bo, err)) {
+        if (!core.runner->alloc_buffer(cap, false, bo, err)) {
             return false;
         }
         if (!bo.cpu) {
@@ -50,32 +55,52 @@ static bool ensure_staging_ring(GarnetDeviceCore &core) {
             return false;
         }
     }
-    core.stagingRingBO = bo;
-    core.stagingRing.reset(bo.size, 256ull);
+    if (core.stagingRing.add_chunk(bo.size) == UINT32_MAX) {
+        std::lock_guard<std::mutex> runLock(core.runnerMutex);
+        if (core.runner) core.runner->free_buffer(bo);
+        return false;
+    }
+    core.stagingChunkBOs.push_back(bo);
+    return true;
+}
+
+static bool grow_staging_chunk(GarnetDeviceCore &core, uint64_t min_bytes = kStagingRingBytes) {
+    /* Caller holds core.stagingMutex. */
+    if (!core.stagingRing.can_add_chunk()) {
+        return false;
+    }
+    const uint64_t cap = std::max<uint64_t>(kStagingRingBytes, min_bytes);
+    gm::native::NativeBuffer bo = {};
+    std::string err;
+    {
+        std::lock_guard<std::mutex> runLock(core.runnerMutex);
+        if (!core.runner || !core.runner->is_initialized()) {
+            return false;
+        }
+        if (!core.runner->alloc_buffer(cap, false, bo, err)) {
+            return false;
+        }
+        if (!bo.cpu) {
+            core.runner->free_buffer(bo);
+            return false;
+        }
+    }
+    if (core.stagingRing.add_chunk(bo.size) == UINT32_MAX) {
+        std::lock_guard<std::mutex> runLock(core.runnerMutex);
+        if (core.runner) core.runner->free_buffer(bo);
+        return false;
+    }
+    core.stagingChunkBOs.push_back(bo);
     return true;
 }
 
 static void retire_staging_gen_locked(GarnetDeviceCore &core, uint64_t gen) {
-    /* Caller holds core.stagingMutex. Advances retired watermark contiguously. */
+    /* Caller holds core.stagingMutex. O(1) amortized contiguous watermark advance. */
     if (gen == 0ull) {
         return;
     }
-    auto it = std::find(core.pendingStagingGens.begin(), core.pendingStagingGens.end(), gen);
-    if (it != core.pendingStagingGens.end()) {
-        core.pendingStagingGens.erase(it);
-    }
-    uint64_t newWatermark = core.nextStagingGen > 0ull ? (core.nextStagingGen - 1ull) : 0ull;
-    if (!core.pendingStagingGens.empty()) {
-        uint64_t minPending = core.pendingStagingGens.front();
-        for (uint64_t g : core.pendingStagingGens) {
-            if (g < minPending) minPending = g;
-        }
-        newWatermark = (minPending > 0ull) ? (minPending - 1ull) : 0ull;
-    }
-    if (newWatermark > core.retiredStagingGen) {
-        core.retiredStagingGen = newWatermark;
-    }
-    (void)core.stagingRing.reclaim(core.retiredStagingGen);
+    const uint64_t watermark = core.stagingGenTracker.mark_retired(gen);
+    (void)core.stagingRing.reclaim(watermark);
 }
 
 struct PendingGpuTicket {
@@ -127,7 +152,6 @@ struct PendingDrawable {
 struct ExecBatch {
     ExecBatchKind kind = ExecBatchKind::Compute;
     std::vector<ComputeDispatchItem> dispatches;
-    std::vector<std::vector<BindingRef>> dispatchBindings;
     std::vector<BlitCopyItem> copies;
     std::vector<BlitFillItem> fills;
     NSError * _Nullable (^externalBlock)(void) = nil;
@@ -404,7 +428,7 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
             for (uint64_t tid : sliceTickets) {
                 _core->stagingRing.cancel_uncommitted(tid);
             }
-            (void)_core->stagingRing.reclaim(_core->retiredStagingGen);
+            (void)_core->stagingRing.reclaim(_core->stagingGenTracker.watermark());
         }
     }
     if (!toFree.empty() && _core) {
@@ -776,7 +800,20 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
                           length:(uint64_t)length
                         outGpuVA:(uint64_t &)outVA
                            error:(NSError * _Nullable * _Nullable)error {
+    return [self gmAllocateTransientBytes:bytes
+                                   length:length
+                                 outGpuVA:outVA
+                                outCpuPtr:nullptr
+                                    error:error];
+}
+
+- (BOOL)gmAllocateTransientBytes:(const void *)bytes
+                          length:(uint64_t)length
+                        outGpuVA:(uint64_t &)outVA
+                       outCpuPtr:(const void * _Nullable * _Nullable)outCpuPtr
+                           error:(NSError * _Nullable * _Nullable)error {
     outVA = 0ull;
+    if (outCpuPtr) *outCpuPtr = nullptr;
     if (!bytes || length == 0ull) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(5, @"setBytes staging requires non-empty bytes");
@@ -790,17 +827,24 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
         return NO;
     }
 
-    /* Fast-path: sub-allocate a 256B-aligned slice from the bounded staging ring,
-     * reclaimed strictly after this CB's retire_seq completes on GPU. */
+    /* Fast-path: sub-allocate a 256B-aligned slice from the bounded chunked staging ring,
+     * flushed once per CB submit boundary and reclaimed via O(1) CB generation watermark. */
     if (length <= gm::native::mtl::kStagingRingMaxSliceBytes) {
         std::lock_guard<std::mutex> sLock(_core->stagingMutex);
-        if (gm::native::mtl::ensure_staging_ring(*_core)) {
-            gm::native::NativeStagingRing::Slice slice{};
-            if (_core->stagingRing.try_alloc(length, _core->retiredStagingGen, slice)) {
-                auto *dst = static_cast<uint8_t *>(_core->stagingRingBO.cpu) + slice.offset;
+        if (gm::native::mtl::ensure_staging_chunk(*_core)) {
+            gm::native::NativeChunkedStagingRing::ChunkSlice slice{};
+            const uint64_t watermark = _core->stagingGenTracker.watermark();
+            if (!_core->stagingRing.try_alloc(length, watermark, slice)) {
+                if (gm::native::mtl::grow_staging_chunk(*_core)) {
+                    (void)_core->stagingRing.try_alloc(length, watermark, slice);
+                }
+            }
+            if (slice.ticket_id != 0ull && slice.chunk_index < _core->stagingChunkBOs.size()) {
+                const auto &chunkBO = _core->stagingChunkBOs[slice.chunk_index];
+                auto *dst = static_cast<uint8_t *>(chunkBO.cpu) + slice.offset;
                 std::memcpy(dst, bytes, static_cast<size_t>(length));
-                __atomic_thread_fence(__ATOMIC_RELEASE);
-                outVA = _core->stagingRingBO.gpu_va + slice.offset;
+                outVA = chunkBO.gpu_va + slice.offset;
+                if (outCpuPtr) *outCpuPtr = dst;
                 std::lock_guard<std::mutex> lock(_stateMutex);
                 _transientSliceTickets.push_back(slice.ticket_id);
                 return YES;
@@ -838,8 +882,8 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
         return NO;
     }
     std::memcpy(bo.cpu, bytes, static_cast<size_t>(length));
-    __atomic_thread_fence(__ATOMIC_RELEASE);
     outVA = bo.gpu_va;
+    if (outCpuPtr) *outCpuPtr = bo.cpu;
 
     std::lock_guard<std::mutex> lock(_stateMutex);
     _transientBuffers.push_back(bo);
@@ -876,19 +920,12 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
 
 - (void)gmAppendComputeDispatch:(gm::native::mtl::ComputeDispatchItem)item {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    const bool split =
-        _batches.empty() ||
-        _batches.back().kind != gm::native::mtl::ExecBatchKind::Compute ||
-        gm::native::mtl::batch_has_same_bo_diff_offset(_batches.back().dispatchBindings,
-                                                       item.bindingRefs);
-    if (split) {
+    if (_batches.empty() || _batches.back().kind != gm::native::mtl::ExecBatchKind::Compute) {
         gm::native::mtl::ExecBatch batch;
         batch.kind = gm::native::mtl::ExecBatchKind::Compute;
         _batches.push_back(std::move(batch));
     }
-    auto &batch = _batches.back();
-    batch.dispatchBindings.push_back(item.bindingRefs);
-    batch.dispatches.push_back(std::move(item));
+    _batches.back().dispatches.push_back(std::move(item));
 }
 
 - (void)gmAppendBlitCopy:(gm::native::mtl::BlitCopyItem)item {
@@ -941,6 +978,18 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     item.groups[2] = groups[2];
     item.bufferVAs = bufferVAs;
     item.bindingRefs = refs;
+    item.bufferRanges.reserve(refs.size());
+    for (size_t ri = 0; ri < refs.size(); ++ri) {
+        const auto &ref = refs[ri];
+        if (ref.bo_id == 0ull) continue;
+        const uint64_t rLen = ref.length ? ref.length : 1ull;
+        /* MLX WMMA binding contract (encoders.mm / mtl4.mm): refs[0]=A, refs[1]=B,
+         * refs[2]=C output (read/write), refs[3]=optional bias (read-only). */
+        const uint32_t flags = (usedWmma && ri != 2u)
+                                   ? GM_NATIVE_HAZARD_ACCESS_READ
+                                   : (GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
+        item.bufferRanges.push_back({ref.bo_id, ref.offset, rLen, flags});
+    }
     item.retainedBuffers = retained;
     if (usedWmma) {
         std::lock_guard<std::mutex> lock(_stateMutex);
@@ -1359,9 +1408,8 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
                 spec.custom_stage_table_va = item.imageTableVA;
                 spec.dynamic_lds_bytes = item.dynamicLdsBytes;
                 spec.buffer_vas = item.bufferVAs;
-                spec.buffer_access_flags.assign(
-                    item.bufferVAs.size(),
-                    GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
+                spec.buffer_access_flags = item.bufferAccessFlags;
+                spec.buffer_ranges = item.bufferRanges;
                 specs.push_back(std::move(spec));
             }
 
@@ -1818,7 +1866,8 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
         }
     }
 
-    /* Bind any staged setBytes: ring slices to a monotonic retirement generation before submit. */
+    /* Flush staged CPU stores once at CB submit boundary and bind slices to one monotonic CB gen. */
+    gm::native::flush_write_combined_store_fence();
     if (_core) {
         std::vector<uint64_t> sliceTickets;
         {
@@ -1827,8 +1876,7 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
         }
         if (!sliceTickets.empty()) {
             std::lock_guard<std::mutex> sLock(_core->stagingMutex);
-            const uint64_t gen = _core->nextStagingGen++;
-            _core->pendingStagingGens.push_back(gen);
+            const uint64_t gen = _core->stagingGenTracker.alloc_gen();
             for (uint64_t tid : sliceTickets) {
                 _core->stagingRing.mark_submitted(tid, gen);
             }
