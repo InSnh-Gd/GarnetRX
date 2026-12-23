@@ -1552,6 +1552,7 @@ static const void *gm_resource_root(id obj) {
                               error:(nullable NSError *)err {
     if (err) {
         NSString *reason = err.localizedDescription ?: @"command buffer failed";
+        for (GarnetNativeTexture *tex : pending.iosurfaceWriteSyncTextures) [tex gmAbandonIoSurfaceWrite];
         for (GarnetNativeEvent *ev : pending.kernelSignaledEvents) {
             if (ev) [ev gmPoisonWithReason:reason];
         }
@@ -2038,13 +2039,12 @@ static const void *gm_resource_root(id obj) {
                             }
                         }
                     } else {
-                        (void)[tex gmSyncFromIoSurfaceWithError:nil];
-                        if (isWrite &&
-                            std::find(outPending.iosurfaceWriteSyncTextures.begin(),
-                                      outPending.iosurfaceWriteSyncTextures.end(), tex) ==
-                                outPending.iosurfaceWriteSyncTextures.end()) {
-                            outPending.iosurfaceWriteSyncTextures.push_back(tex);
-                        }
+                        const bool firstWrite =
+                            isWrite && std::find(outPending.iosurfaceWriteSyncTextures.begin(),
+                                                 outPending.iosurfaceWriteSyncTextures.end(), tex) ==
+                                           outPending.iosurfaceWriteSyncTextures.end();
+                        [tex gmBeginIoSurfaceUse:firstWrite overwrite:NO];
+                        if (firstWrite) outPending.iosurfaceWriteSyncTextures.push_back(tex);
                     }
                 }
             }
