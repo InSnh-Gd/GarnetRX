@@ -54,6 +54,7 @@ jobs:
       - name: Run unified static, version SSOT, and hygiene checks
         run: |
           python3 tools/ci/test_check_all.py
+          python3 tools/ci/test_require_ci_success.py
           python3 tools/ci/check-all.py --ci-fast
           shellcheck -S error tools/ci/check-public-hygiene.sh
 

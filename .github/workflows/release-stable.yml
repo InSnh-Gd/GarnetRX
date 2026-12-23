@@ -19,6 +19,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: release-stable-${{ github.ref_name }}
@@ -98,6 +99,17 @@ jobs:
           echo "version=${SEMVER}" >> "$GITHUB_OUTPUT"
           echo "build_uuid=${BUILD_UUID}" >> "$GITHUB_OUTPUT"
           echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Require successful CI results for the release commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Taken from the workflow's own commit: the checked-out release commit may predate the script.
+          git show "${GITHUB_SHA}:tools/ci/require-ci-success.py" > "$RUNNER_TEMP/require-ci-success.py"
+          python3 "$RUNNER_TEMP/require-ci-success.py" \
+            --sha "${{ steps.resolve.outputs.target_sha }}" ci-linux.yml ci-macos.yml
 
       - name: Generate structured release notes and provenance bundle
         run: |
