@@ -2487,6 +2487,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
             }
             if (!blank && wasBlank && rc == kIOReturnSuccess) {
                 syncGammaForDisplayTransition(false);
+                if (GarnetDriver *drv = retainOwnerDriver()) {
+                    rdna4dcn::autoSecondaryOnPrimaryDpmsUnblank(drv);
+                    drv->release();
+                }
             }
             // A wake that failed stays blanked: keep delivering VBL to DisplayPipe until the retry.
             scheduleVblTimerIfEnabled(/*beginBlankDrain=*/(blank && !wasBlank) ||
@@ -2855,6 +2859,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
             }
             if (!blank && wasBlank && rc == kIOReturnSuccess) {
                 syncGammaForDisplayTransition(false);
+                if (GarnetDriver *drv = retainOwnerDriver()) {
+                    rdna4dcn::autoSecondaryOnPrimaryDpmsUnblank(drv);
+                    drv->release();
+                }
             }
             // A wake that failed stays blanked: keep delivering VBL to DisplayPipe until the retry.
             scheduleVblTimerIfEnabled(/*beginBlankDrain=*/(blank && !wasBlank) ||
@@ -3531,6 +3539,16 @@ uint32_t garnet_primary_fb_active_otg() {
         fb->release();
     }
     return otg;
+}
+
+bool garnet_primary_fb_reserved_output(uint32_t *otgOut, uint32_t *digOut,
+                                       uint32_t *linkOut, uint32_t *hpdOut) {
+    bool valid = false;
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
+        valid = fb->reservedOutput(otgOut, digOut, linkOut, hpdOut);
+        fb->release();
+    }
+    return valid;
 }
 
 bool garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut) {

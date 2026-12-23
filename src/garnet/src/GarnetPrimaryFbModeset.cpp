@@ -1089,6 +1089,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
 
             // Commit live primary output, EDID, console geometry, and mode table.
             fActiveOutput = candOut;
+            publishReservedOutputLocked(fActiveOutput);
             __atomic_store_n(&fActiveOutputFoundAtomic, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&fVblOtg, cand.otg, __ATOMIC_RELEASE);
             __atomic_store_n(&fHpdPin, cand.hpd, __ATOMIC_RELEASE);

@@ -2941,6 +2941,125 @@ void test_secondary_same_timing_fmt_and_dp_hdr_exit_hold() {
 	}
 }
 
+void test_darkwake_primary_exclusion_and_dpms_deferral() {
+	using namespace rdna4hdmiauto;
+
+	// 1. Pack/unpack + resolve_primary_exclusion: live overrides reserved; DPMS-blanked
+	//    (liveFound=false) falls back to primary FB's reserved output so secondary never
+	//    hijacks primary's DIG/link/HPD during DarkWake or display sleep.
+	{
+		const uint32_t packed = pack_reserved_primary_output(/*otg=*/0u, /*dig=*/1u, /*link=*/1u, /*hpd=*/1u);
+		PrimaryExclusion unp {};
+		expect(unpack_reserved_primary_output(packed, &unp) && unp.valid &&
+		       unp.otg == 0u && unp.dig == 1u && unp.link == 1u && unp.hpd == 1u,
+		       "pack/unpack reserved primary output round-trips exact OTG/DIG/link/HPD");
+
+		PrimaryExclusion empty {};
+		expect(!unpack_reserved_primary_output(0xFFFFFFFFu, &empty) && !empty.valid &&
+		       empty.otg == 0xFFu && empty.dig == 0xFFu && empty.link == 0xFFu && empty.hpd == 0xFFu,
+		       "0xFFFFFFFF packed reserved output decodes as invalid");
+
+		const PrimaryExclusion blankedEx = resolve_primary_exclusion(
+		    /*liveFound=*/false, 0xFFu, 0xFFu, 0xFFu, 0xFFu,
+		    /*reservedValid=*/true, unp.otg, unp.dig, unp.link, unp.hpd);
+		expect(blankedEx.valid && blankedEx.otg == 0u && blankedEx.dig == 1u &&
+		       blankedEx.link == 1u && blankedEx.hpd == 1u,
+		       "DPMS-blanked primary falls back to reserved OTG/DIG/link/HPD");
+
+		const PrimaryExclusion liveEx = resolve_primary_exclusion(
+		    /*liveFound=*/true, /*liveOtg=*/0u, /*liveDig=*/2u, /*liveLink=*/2u, /*liveHpd=*/2u,
+		    /*reservedValid=*/true, 0u, 1u, 1u, 1u);
+		expect(liveEx.valid && liveEx.dig == 2u && liveEx.link == 2u && liveEx.hpd == 2u,
+		       "live primary detection takes precedence over stale reserved output");
+
+		// Verify AtomBIOS secondary route builder excludes reserved primary DP (DIG1/PHY1/HPD1)
+		// when primary OTG0 is DPMS-blanked and keeps HDMI (DIG2/PHY2/HPD2) available.
+		rdna4atom::DisplayTopology topo {};
+		topo.valid = true;
+		topo.count = 3u;
+		topo.connectors[0].kind = rdna4atom::ConnectorKind::DisplayPort;
+		topo.connectors[0].dig = 0u; topo.connectors[0].phy = 0u; topo.connectors[0].hpdIndex = 0u; topo.connectors[0].ddcLine = 0u; topo.connectors[0].maxLinkRateMbps = 8100u;
+		topo.connectors[1].kind = rdna4atom::ConnectorKind::DisplayPort;
+		topo.connectors[1].dig = 1u; topo.connectors[1].phy = 1u; topo.connectors[1].hpdIndex = 1u; topo.connectors[1].ddcLine = 1u; topo.connectors[1].maxLinkRateMbps = 8100u;
+		topo.connectors[2].kind = rdna4atom::ConnectorKind::Hdmi;
+		topo.connectors[2].dig = 2u; topo.connectors[2].phy = 2u; topo.connectors[2].hpdIndex = 2u; topo.connectors[2].ddcLine = 2u; topo.connectors[2].maxLinkRateMbps = 12000u;
+		SecondaryRoute routes[rdna4det::kNumPipes] {};
+		const uint32_t n = build_secondary_routes_from_topology(
+		    &topo, /*primaryOtg=*/0u, blankedEx.dig, blankedEx.link, blankedEx.hpd, routes);
+		expect(n == 2u, "topology builder yields 2 non-primary routes while primary is DPMS-blanked");
+		bool sawPrimaryDp = false;
+		bool sawSecondaryHdmi = false;
+		for (uint32_t i = 0u; i < n; ++i) {
+			if (routes[i].dig == 1u || routes[i].link == 1u || routes[i].hpd == 1u) sawPrimaryDp = true;
+			if (!routes[i].isDp && routes[i].dig == 2u && routes[i].hpd == 2u) sawSecondaryHdmi = true;
+			expect(!route_conflicts_primary(routes[i], 0u, blankedEx.dig, blankedEx.link, blankedEx.hpd),
+			       "every secondary route avoids DPMS-blanked primary resources");
+		}
+		expect(!sawPrimaryDp && sawSecondaryHdmi,
+		       "DPMS-blanked primary DP connector is excluded and HDMI secondary route is preserved");
+	}
+
+	// 2. DarkWake S3 resume while primary is already DPMS-blanked -> defers cleanly
+	//    until primary DPMS unblanks (FullWake).
+	{
+		DualDisplayStateMachine sm {};
+		sm.init(true);
+		SecondaryRoute r {};
+		r.otg = 2u; r.dig = 2u; r.link = 2u; r.pll = 2u; r.hpd = 2u; r.ddcLine = 2u;
+		HdmiNegotiatedMode m {};
+		m.ok = true; m.isHdmiMode = true;
+		expect(sm.begin_boot_probe(true, true), "boot probe enters Probing");
+		sm.complete_probe(r, m, true, true);
+		expect(sm.state == DualDisplayState::Active, "secondary active before S3");
+		expect(sm.on_s3_suspend() && sm.wasActiveBeforeS3, "S3 suspend records active secondary");
+
+		// DarkWake: primary already DPMS-blanked when autoSecondaryResumeFromS3 runs.
+		expect(sm.on_s3_resume(/*hpdHigh=*/false, 1000ULL, /*primaryDpmsBlanked=*/true) == HpdAction::None &&
+		       sm.deferredForPrimaryDpms && sm.state == DualDisplayState::DpmsOff && !sm.s3Suspended,
+		       "DarkWake S3 resume with blanked primary defers secondary instead of probing");
+
+		// FullWake: primary DPMS unblanks -> schedules deferred secondary reprobe.
+		expect(sm.on_primary_dpms_unblank(2000ULL) == HpdAction::ScheduleReprobe &&
+		       !sm.deferredForPrimaryDpms && sm.reprobePending && sm.state == DualDisplayState::Unplugged,
+		       "primary DPMS unblank triggers deferred secondary reprobe");
+		expect(sm.poll_reprobe_due(2000ULL + sm.debounceMs) && sm.state == DualDisplayState::Probing,
+		       "deferred reprobe enters Probing after debounce");
+		expect(sm.on_primary_dpms_unblank(3000ULL) == HpdAction::None,
+		       "subsequent primary DPMS unblank is a no-op when nothing is deferred");
+	}
+
+	// 3. DarkWake race: autoSecondaryResumeFromS3 schedules reprobe before primary blanks,
+	//    then primary DPMS-blanks during the 150 ms debounce -> run_probe_and_bringup defers,
+	//    and later FullWake (or DarkWake -> S3 -> FullWake) recovers cleanly.
+	{
+		DualDisplayStateMachine sm {};
+		sm.init(true);
+		SecondaryRoute r {};
+		r.otg = 2u; r.dig = 2u; r.link = 2u; r.pll = 2u; r.hpd = 2u; r.ddcLine = 2u;
+		HdmiNegotiatedMode m {};
+		m.ok = true; m.isHdmiMode = true;
+		expect(sm.begin_boot_probe(true, true), "boot probe enters Probing (race case)");
+		sm.complete_probe(r, m, true, true);
+		expect(sm.on_s3_suspend(), "S3 suspend before DarkWake race");
+		expect(sm.on_s3_resume(/*hpdHigh=*/true, 5000ULL, /*primaryDpmsBlanked=*/false) == HpdAction::ScheduleReprobe,
+		       "S3 resume initially schedules reprobe before primary blanks");
+
+		// Primary DPMS-blanks during debounce; worker defers cleanly.
+		sm.defer_probe_for_primary_dpms();
+		expect(sm.deferredForPrimaryDpms && !sm.reprobePending && sm.state == DualDisplayState::DpmsOff,
+		       "mid-debounce primary DPMS blank defers secondary cleanly without faulting");
+
+		// DarkWake goes straight back to S3 without FullWake -> wasActiveBeforeS3 preserved.
+		expect(sm.on_s3_suspend() && sm.wasActiveBeforeS3 && !sm.deferredForPrimaryDpms,
+		       "DarkWake re-sleep preserves wasActiveBeforeS3 across deferred state");
+
+		// Next wake is FullWake -> schedules reprobe immediately.
+		expect(sm.on_s3_resume(/*hpdHigh=*/true, 9000ULL, /*primaryDpmsBlanked=*/false) == HpdAction::ScheduleReprobe &&
+		       !sm.deferredForPrimaryDpms,
+		       "FullWake after DarkWake re-sleep schedules secondary reprobe");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -2958,6 +3077,7 @@ int main() {
 	test_primary_hotplug_secondary_isolation_and_otg_reset();
 	test_secondary_scanout_lit_dpms_and_runpm();
 	test_secondary_same_timing_fmt_and_dp_hdr_exit_hold();
+	test_darkwake_primary_exclusion_and_dpms_deferral();
 	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

@@ -33,6 +33,8 @@ void     garnet_primary_fb_resume_system_transitions();
 bool     garnet_primary_fb_transitions_blocked();
 void     garnet_primary_fb_drain_system_transitions();
 uint32_t garnet_primary_fb_active_otg();
+bool     garnet_primary_fb_reserved_output(uint32_t *otgOut, uint32_t *digOut,
+                                           uint32_t *linkOut, uint32_t *hpdOut);
 bool     garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut);
 void     garnet_primary_fb_apply_hdr_refwhite(uint32_t effNits, uint32_t peakNits);
 bool     garnet_primary_fb_dpms_blanked();
@@ -178,6 +180,25 @@ public:
     void     onVrrInactive(GarnetDriver *driver);
     void     drainSystemTransitions();
     uint32_t activeOtg() const { return __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE); }
+    bool     reservedOutput(uint32_t *otgOut, uint32_t *digOut,
+                            uint32_t *linkOut, uint32_t *hpdOut) const {
+        rdna4hdmiauto::PrimaryExclusion ex {};
+        if (!rdna4hdmiauto::unpack_reserved_primary_output(
+                __atomic_load_n(&fReservedOutputAtomic, __ATOMIC_ACQUIRE), &ex)) {
+            return false;
+        }
+        if (otgOut)  *otgOut  = ex.otg;
+        if (digOut)  *digOut  = ex.dig;
+        if (linkOut) *linkOut = ex.link;
+        if (hpdOut)  *hpdOut  = ex.hpd;
+        return true;
+    }
+    void     publishReservedOutputLocked(const rdna4aux::ActiveOutput &out) {
+        if (!out.found) return;
+        const uint32_t packed = rdna4hdmiauto::pack_reserved_primary_output(
+            out.otg, out.dig, (out.link < 4u) ? out.link : out.dig, out.hpd);
+        __atomic_store_n(&fReservedOutputAtomic, packed, __ATOMIC_RELEASE);
+    }
     bool     hdrState(uint32_t *refWhiteNitsOut) const;
     void     applyHdrRefWhite(uint32_t effNits, uint32_t peakNits);
     bool     dpmsBlanked() const { return __atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u; }
@@ -392,6 +413,7 @@ private:
     // Always use fVblOtg (never fActiveOtg) for active OTG identity!
     volatile uint32_t           fVblOtg       { 0u };
     volatile uint32_t           fHpdPin       { 0u };
+    volatile uint32_t           fReservedOutputAtomic { 0xFFFFFFFFu };
     uint32_t                    fAuxInst      { 0u };
     uint32_t                    fDdcLine      { 0u };
     bool                        fIsDp         { true };

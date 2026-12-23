@@ -1114,6 +1114,12 @@ void AMDGarnetPrimaryFramebuffer::onWakeRetry() {
         if (drv) drv->release();
     }
     if (rc == kIOReturnSuccess) syncGammaForDisplayTransition(false);
+    if (wasBlank && rc == kIOReturnSuccess) {
+        if (GarnetDriver *drv = retainOwnerDriver()) {
+            rdna4dcn::autoSecondaryOnPrimaryDpmsUnblank(drv);
+            drv->release();
+        }
+    }
     scheduleVblTimerIfEnabled(/*beginBlankDrain=*/rc != kIOReturnSuccess);
     syncUclkWatchdog();
     syncHdrExitTimer();
