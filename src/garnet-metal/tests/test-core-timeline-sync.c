@@ -13,9 +13,13 @@
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 typedef struct {
     uint64_t now_ns;
@@ -672,6 +676,82 @@ static void *ro_aba_writer_thread(void *arg) {
     return NULL;
 }
 
+/* The value load of a slot faults exactly once. The handler recycles the slot, so the reader has
+ * already seen the old generation and is about to read the value of the next one. */
+static struct {
+    struct rdna4n_timeline_ro_slot *slot;
+    void                           *page;
+    size_t                          page_size;
+    uint64_t                        next_gen;
+    uint64_t                        next_value;
+    volatile sig_atomic_t           faults;
+} g_ro_recycle;
+
+static void ro_recycle_on_fault(int sig, siginfo_t *info, void *uc) {
+    (void)uc;
+    const uintptr_t at = (uintptr_t)info->si_addr;
+    const uintptr_t lo = (uintptr_t)g_ro_recycle.page;
+    if (at < lo || at >= lo + g_ro_recycle.page_size || g_ro_recycle.faults != 0 ||
+        mprotect(g_ro_recycle.page, g_ro_recycle.page_size, PROT_READ | PROT_WRITE) != 0) {
+        signal(sig, SIG_DFL);
+        return;
+    }
+    g_ro_recycle.faults = 1;
+    __atomic_store_n(&g_ro_recycle.slot->handle_gen, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ro_recycle.slot->value, g_ro_recycle.next_value, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ro_recycle.slot->handle_gen, g_ro_recycle.next_gen, __ATOMIC_RELEASE);
+}
+
+static void test_timeline_ro_rejects_recycle_between_loads(void) {
+    typedef struct rdna4n_timeline_ro_slot slot_t;
+    RDNA4N_STATIC_ASSERT(offsetof(slot_t, value) == 0u && offsetof(slot_t, handle_gen) == 8u,
+                         "value must precede handle_gen for the page split below");
+    const uint32_t h = 7u;
+    const size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t *map = mmap(NULL, 2u * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(map != MAP_FAILED);
+
+    /* Put the page boundary between value (first page) and handle_gen (second page). */
+    const size_t slot_off = offsetof(struct rdna4n_timeline_ro_page, slots) + (h - 1u) * sizeof(slot_t);
+    struct rdna4n_timeline_ro_page *pg =
+        (struct rdna4n_timeline_ro_page *)(void *)(map + ps - 8u - slot_off);
+    gm_timeline_sync_t ts;
+    memset(&ts, 0, sizeof(ts));
+    ts.tl_ro_page = pg;
+    ts.tl_ro_slots = 64u;
+    slot_t *slot = &pg->slots[h - 1u];
+
+    struct sigaction sa, old_segv, old_bus;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = ro_recycle_on_fault;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    assert(sigaction(SIGSEGV, &sa, &old_segv) == 0 && sigaction(SIGBUS, &sa, &old_bus) == 0);
+
+    const uint64_t old_gen = (UINT64_C(1) << 32) | h;
+    const uint64_t next_gens[] = {(UINT64_C(2) << 32) | h, 0ull, old_gen};
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        slot->value = 11ull;
+        slot->handle_gen = old_gen;
+        g_ro_recycle.slot = slot;
+        g_ro_recycle.page = map;
+        g_ro_recycle.page_size = ps;
+        g_ro_recycle.next_gen = next_gens[i];
+        g_ro_recycle.next_value = 22ull;
+        g_ro_recycle.faults = 0;
+        assert(mprotect(map, ps, PROT_NONE) == 0);
+        uint64_t v = 77ull;
+        const bool ok = gm_timeline_sync_try_read_ro(&ts, h, &v);
+        assert(g_ro_recycle.faults == 1);
+        /* Recycled or destroyed: reject and leave the output alone. Unchanged generation: accept. */
+        if (next_gens[i] == old_gen) assert(ok && v == 22ull);
+        else assert(!ok && v == 77ull);
+    }
+
+    assert(sigaction(SIGSEGV, &old_segv, NULL) == 0 && sigaction(SIGBUS, &old_bus, NULL) == 0);
+    assert(munmap(map, 2u * ps) == 0);
+}
+
 static void test_timeline_ro_page_zero_syscall_and_fallback(void) {
     fake_tier_ctx_t f;
     memset(&f, 0, sizeof(f));
@@ -815,6 +895,7 @@ int main(void) {
     test_timeline_syncobj_and_async_notify();
     test_seqno_ro_page_and_bar2_deny();
     test_timeline_ro_page_zero_syscall_and_fallback();
+    test_timeline_ro_rejects_recycle_between_loads();
     test_vram_pressure_and_mes_umq();
     test_ws_radv_session_routing_and_retryable_open();
     test_shared_event_timeline_chaining_and_coherence();
