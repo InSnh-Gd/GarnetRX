@@ -169,6 +169,14 @@ void gm_vs_cache_destroy(gm_vram_surf_cache_t *vc);
 /* Exclude screen-capture / readback callers from staying resident in OPTIMAL VRAM. */
 bool gm_vs_caller_is_capture(const char *caller_sym);
 
+/* Class 2 owns a private OPTIMAL VRAM copy for single-plane WindowServer intermediates;
+ * multi-plane (e.g. 420v/420f YCbCr) IOSurfaces are cross-process media/capture surfaces
+ * and must stay on staging writeback so plane 0 and plane 1 never split-brain. */
+static inline bool gm_vs_plane_allowed(uint32_t plane, uint32_t plane_count) {
+    if (plane != 0u) return false;
+    return plane_count <= 1u; /* 0 and 1 both denote single-plane IOSurfaces */
+}
+
 /* ---- Refcounted LRU Cache for Imported Producer GPU Timeline Fences ---- */
 #define GM_SHADOW_FENCE_CACHE_CAP 32u
 

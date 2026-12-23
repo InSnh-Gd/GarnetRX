@@ -3096,7 +3096,22 @@ static void test_v030_mesh_linked_and_vscache_hardening_pins(void) {
     free(tex_src);
 }
 
+static void test_vs_plane_allowed(void) {
+    /* Single-plane surfaces (plane_count 0 or 1) allow plane 0 only. */
+    assert(gm_vs_plane_allowed(0u, 0u));
+    assert(gm_vs_plane_allowed(0u, 1u));
+
+    /* Multi-plane YCbCr surfaces stay off Class 2, and plane 1 is never allowed. */
+    assert(!gm_vs_plane_allowed(0u, 2u));
+    assert(!gm_vs_plane_allowed(0u, 3u));
+    assert(!gm_vs_plane_allowed(1u, 0u));
+    assert(!gm_vs_plane_allowed(1u, 1u));
+    assert(!gm_vs_plane_allowed(1u, 2u));
+    assert(!gm_vs_plane_allowed(1u, 3u));
+}
+
 int main(void) {
+    test_vs_plane_allowed();
     test_ws_vram_surface_cache_and_dcc();
     test_impcache_and_hic_bounds();
     test_ws_vram_idle_flush_quiescence();

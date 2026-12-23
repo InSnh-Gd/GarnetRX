@@ -641,7 +641,9 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
     /* _disp display swapchain surfaces never enter g_vsCache (retired in 0.3.0):
      * unified GarnetDisplayPipe ioaccel_vram handles zero-copy GFX12 SW_64KB_2D + Inline DCC
      * scanout, and non-ioaccel fallback uses generic host_import CPU staging directly. */
-    if (!tex || !tex->_ios || tex->_iosPlane > 0u || tex->_ioAccelSharedVram || tex->_disp || !RDNA4R.ok) return NO;
+    if (!tex || !tex->_ios || tex->_ioAccelSharedVram || tex->_disp || !RDNA4R.ok) return NO;
+    if (!gm_vs_plane_allowed((uint32_t)tex->_iosPlane,
+                             (uint32_t)IOSurfaceGetPlaneCount(tex->_ios))) return NO;
     if (!gm_surface_ensure_init()) return NO;
 
     const uint64_t nowNs = rdna4_now();
@@ -721,7 +723,9 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
      * (SkyLight layers/backdrops + HDRProcessor), bounded by 2-write admission and VRAM
      * pressure caps (kill-switch GARNET_NO_WS_CLASS2_VRAM=1; GARNET_WS_VRAM_SURF=0 disables all). */
     if (!wantWrite || !vsAllowed || tex->_pf == MTLPixelFormatA8Unorm ||
-        tex->_iosPlane > 0u || tex->_w < GM_VS_CLASS2_MIN_DIM || tex->_h < GM_VS_CLASS2_MIN_DIM) {
+        !gm_vs_plane_allowed((uint32_t)tex->_iosPlane,
+                             (uint32_t)IOSurfaceGetPlaneCount(tex->_ios)) ||
+        tex->_w < GM_VS_CLASS2_MIN_DIM || tex->_h < GM_VS_CLASS2_MIN_DIM) {
         return NO;
     }
     if (!explicitClass2 && g_surfNoClass2) {
