@@ -436,6 +436,56 @@ struct MeshTessPm4ValidationResult {
     std::string    error;
 };
 
+/*
+ * Decision 4 opt-in gate for pure-native Tessellation runtime wiring:
+ * - Default OFF until live RX 9060 XT verification passes.
+ * - Requires exact GARNET_NATIVE_TESS="1".
+ * - WindowServer is always disabled.
+ */
+bool native_tess_enabled(const char *env_override = nullptr);
+bool native_tess_ready(bool is_windowserver, const char *env_override = nullptr);
+
+struct TessDescriptorValidationInput {
+    uint64_t max_tess_factor        = 16u; /* Must be 1..64 */
+    uint32_t factor_format          = 0u;  /* 0=Half (matches Metal MTLTessellationFactorFormatHalf) */
+    uint32_t cp_index_type          = 0u;  /* 0=None, 1=UInt16, 2=UInt32 */
+    uint32_t step_function          = 0u;  /* 0=Constant, 1=PerPatch, 2=PerInstance, 3=PerPatchAndPerInstance */
+    uint32_t winding                = 0u;  /* 0=CW, 1=CCW */
+    uint32_t partition_mode         = 0u;  /* 0=Pow2, 1=Integer, 2=FractionalOdd, 3=FractionalEven */
+    uint32_t input_control_points   = 0u;  /* 0..32 */
+};
+
+MeshTessStatus validate_tess_descriptor_params(const TessDescriptorValidationInput &in,
+                                               std::string *out_error = nullptr);
+
+MeshTessStatus validate_tess_factor_scale(float scale, std::string *out_error = nullptr);
+
+MeshTessStatus validate_tess_factor_buffer_binding(uint64_t gpu_va,
+                                                   uint64_t length,
+                                                   uint64_t offset,
+                                                   uint64_t instance_stride,
+                                                   std::string *out_error = nullptr);
+
+struct TessDrawPatchesValidationInput {
+    uint64_t control_points_per_patch = 0u;  /* 1..32 */
+    uint64_t patch_start              = 0u;
+    uint64_t patch_count              = 0u;  /* >= 1 */
+    uint64_t instance_count           = 1u;  /* >= 1 */
+    uint64_t base_instance            = 0u;
+    bool     has_patch_index_buffer   = false;
+    uint64_t patch_index_va           = 0ull;
+    uint64_t patch_index_len          = 0ull;
+    uint64_t patch_index_offset       = 0ull;
+    bool     indexed_control_points   = false;
+    uint64_t cp_index_va              = 0ull;
+    uint64_t cp_index_len             = 0ull;
+    uint64_t cp_index_offset          = 0ull;
+    uint32_t cp_index_stride          = 0u;  /* 2 (UInt16) or 4 (UInt32) when indexed */
+};
+
+MeshTessStatus validate_draw_patches_args(const TessDrawPatchesValidationInput &in,
+                                          std::string *out_error = nullptr);
+
 MeshTessPm4ValidationResult validate_mesh_tess_pm4(const uint32_t *dwords, uint32_t len_dw);
 
 } // namespace gm::native

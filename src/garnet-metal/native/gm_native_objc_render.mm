@@ -3459,5 +3459,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
     if (!_ended) [[self gmEnsureTileState] dispatchThreadsPerTile:threadsPerTile];
 }
+- (GarnetNativeCommandBuffer *)gmCommandBuffer { return _cmdBuf; }
+- (BOOL)gmIsEnded { return _ended; }
 
 @end

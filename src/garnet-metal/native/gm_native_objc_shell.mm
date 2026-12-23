@@ -20,6 +20,7 @@
 #import "gm_native_objc_io_queue.h"
 #import "gm_native_objc_mesh.h"
 #import "gm_native_objc_tile.h"
+#import "gm_native_objc_tess.h"
 #import "gm_native_objc_objects.h"
 #import "gm_native_objc_render.h"
 #import "gm_native_objc_rt.h"
@@ -1438,6 +1439,10 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
     }
     if ([descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]]) {
         auto *rpd = static_cast<MTLRenderPipelineDescriptor *>(descriptor);
+        if (!gm::native::mtl::validate_tess_render_descriptor(
+                rpd, gm::native::mtl::is_current_process_window_server(), error)) {
+            return nil;
+        }
         if (!render_desc_has_linked_functions(rpd) && rpd.binaryArchives.count > 0) {
             gm::native::ba::ArchiveEnv env;
             gm::native::Sha256Digest key;

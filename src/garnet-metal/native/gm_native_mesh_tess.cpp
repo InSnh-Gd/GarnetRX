@@ -9,6 +9,7 @@
 #include "gm_native_mesh_tess.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace gm::native {
@@ -1117,6 +1118,134 @@ MeshTessStatus emit_dispatch_mesh_indirect_multi_pm4(gm_native_gfx_ib_chain_t *c
             emit_dispatch_mesh_indirect_multi_pass_pm4(chain, plan, pass, desc, out_error);
         if (st != MeshTessStatus::Ok)
             return st;
+    }
+    return MeshTessStatus::Ok;
+}
+
+bool native_tess_enabled(const char *env_override) {
+    const char *env = env_override ? env_override : std::getenv("GARNET_NATIVE_TESS");
+    return env && env[0] == '1' && env[1] == '\0';
+}
+
+bool native_tess_ready(bool is_windowserver, const char *env_override) {
+    if (is_windowserver)
+        return false;
+    return native_tess_enabled(env_override);
+}
+
+MeshTessStatus validate_tess_descriptor_params(const TessDescriptorValidationInput &in,
+                                               std::string *out_error) {
+    if (in.max_tess_factor < kTessMinPatchCount || in.max_tess_factor > kTessMaxPatchCount)
+        return fail_with(MeshTessStatus::InvalidTessConfig,
+                           "maxTessellationFactor must be in [1, 64]", out_error);
+    if (in.factor_format != 0u)
+        return fail_with(MeshTessStatus::InvalidTessConfig,
+                           "invalid tessellationFactorFormat (only Half=0 is defined)", out_error);
+    if (in.cp_index_type > 2u)
+        return fail_with(MeshTessStatus::InvalidTessConfig,
+                           "invalid tessellationControlPointIndexType", out_error);
+    if (in.step_function > 3u)
+        return fail_with(MeshTessStatus::InvalidTessConfig,
+                           "invalid tessellationFactorStepFunction", out_error);
+    if (in.winding > 1u)
+        return fail_with(MeshTessStatus::InvalidTessConfig,
+                           "invalid tessellationOutputWindingOrder", out_error);
+    if (in.partition_mode > 3u)
+        return fail_with(MeshTessStatus::InvalidTessConfig,
+                           "invalid tessellationPartitionMode", out_error);
+    if (in.input_control_points > kTessMaxControlPoints)
+        return fail_with(MeshTessStatus::InvalidTessConfig,
+                           "input control point count exceeds 32", out_error);
+    return MeshTessStatus::Ok;
+}
+
+MeshTessStatus validate_tess_factor_scale(float scale, std::string *out_error) {
+    if (!std::isfinite(scale) || scale < 0.0f)
+        return fail_with(MeshTessStatus::InvalidTessConfig,
+                           "tessellationFactorScale must be finite and non-negative", out_error);
+    return MeshTessStatus::Ok;
+}
+
+MeshTessStatus validate_tess_factor_buffer_binding(uint64_t gpu_va,
+                                                   uint64_t length,
+                                                   uint64_t offset,
+                                                   uint64_t instance_stride,
+                                                   std::string *out_error) {
+    if (gpu_va == 0ull)
+        return fail_with(MeshTessStatus::InvalidArg,
+                           "tessellation factor buffer GPU VA is null", out_error);
+    if (offset > length)
+        return fail_with(MeshTessStatus::InvalidArg,
+                           "tessellation factor buffer offset out of bounds", out_error);
+    if (gpu_va > UINT64_MAX - offset)
+        return fail_with(MeshTessStatus::InvalidArg,
+                           "tessellation factor buffer VA overflow", out_error);
+    if (((gpu_va + offset) & 3ull) != 0ull || (offset & 3ull) != 0ull)
+        return fail_with(MeshTessStatus::MisalignedAddress,
+                           "tessellation factor buffer offset must be 4-byte aligned", out_error);
+    if ((instance_stride & 3ull) != 0ull)
+        return fail_with(MeshTessStatus::MisalignedAddress,
+                           "tessellation factor instanceStride must be 4-byte aligned", out_error);
+    return MeshTessStatus::Ok;
+}
+
+MeshTessStatus validate_draw_patches_args(const TessDrawPatchesValidationInput &in,
+                                          std::string *out_error) {
+    if (in.control_points_per_patch == 0u || in.control_points_per_patch > kTessMaxControlPoints)
+        return fail_with(MeshTessStatus::InvalidTessConfig,
+                           "numberOfPatchControlPoints must be in [1, 32]", out_error);
+    if (in.patch_count == 0u || in.instance_count == 0u)
+        return fail_with(MeshTessStatus::InvalidArg,
+                           "patchCount and instanceCount must be non-zero", out_error);
+    if (in.patch_start > UINT32_MAX || in.patch_count > UINT32_MAX ||
+        in.instance_count > UINT32_MAX || in.base_instance > UINT32_MAX) {
+        return fail_with(MeshTessStatus::InvalidArg,
+                           "drawPatches argument exceeds uint32_t range", out_error);
+    }
+    if (in.patch_start > UINT32_MAX - in.patch_count ||
+        in.base_instance > UINT32_MAX - in.instance_count) {
+        return fail_with(MeshTessStatus::InvalidArg,
+                           "drawPatches patch/instance range overflow", out_error);
+    }
+    const uint64_t patch_end = in.patch_start + in.patch_count;
+    if (in.has_patch_index_buffer) {
+        if (in.patch_index_va == 0ull || in.patch_index_offset > in.patch_index_len ||
+            in.patch_index_va > UINT64_MAX - in.patch_index_offset) {
+            return fail_with(MeshTessStatus::InvalidArg,
+                               "patchIndexBuffer invalid or offset out of bounds", out_error);
+        }
+        if ((in.patch_index_offset & 3ull) != 0ull ||
+            ((in.patch_index_va + in.patch_index_offset) & 3ull) != 0ull)
+            return fail_with(MeshTessStatus::MisalignedAddress,
+                               "patchIndexBuffer must be 4-byte aligned", out_error);
+        if (patch_end > (in.patch_index_len - in.patch_index_offset) / 4ull)
+            return fail_with(MeshTessStatus::InvalidArg,
+                               "patchIndexBuffer too small for patchStart + patchCount", out_error);
+    }
+    if (in.indexed_control_points) {
+        if (in.cp_index_stride != 2u && in.cp_index_stride != 4u)
+            return fail_with(MeshTessStatus::InvalidArg,
+                               "controlPointIndexBuffer stride must be 2 or 4 bytes", out_error);
+        if (in.cp_index_va == 0ull || in.cp_index_offset > in.cp_index_len ||
+            in.cp_index_va > UINT64_MAX - in.cp_index_offset) {
+            return fail_with(MeshTessStatus::InvalidArg,
+                               "controlPointIndexBuffer invalid or offset out of bounds", out_error);
+        }
+        if ((in.cp_index_offset & (in.cp_index_stride - 1ull)) != 0ull ||
+            ((in.cp_index_va + in.cp_index_offset) & (in.cp_index_stride - 1ull)) != 0ull)
+            return fail_with(MeshTessStatus::MisalignedAddress,
+                               "controlPointIndexBuffer misaligned", out_error);
+        const uint64_t max_indices =
+            (in.cp_index_len - in.cp_index_offset) / in.cp_index_stride;
+        if (in.has_patch_index_buffer) {
+            /* With patchIndexBuffer, patch indices are indirect; require at least one patch worth of CP indices. */
+            if (max_indices < in.control_points_per_patch)
+                return fail_with(MeshTessStatus::InvalidArg,
+                                 "controlPointIndexBuffer too small for one patch", out_error);
+        } else if (patch_end > max_indices / in.control_points_per_patch) {
+            return fail_with(MeshTessStatus::InvalidArg,
+                               "controlPointIndexBuffer too small for patch range", out_error);
+        }
     }
     return MeshTessStatus::Ok;
 }

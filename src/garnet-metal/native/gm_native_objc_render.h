@@ -191,6 +191,8 @@ __attribute__((visibility("hidden")))
 - (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages;
 - (void)waitForFence:(id)fence beforeStages:(MTLRenderStages)stages;
 - (void)endEncoding;
+- (GarnetNativeCommandBuffer *)gmCommandBuffer;
+- (BOOL)gmIsEnded;
 
 @end
 
