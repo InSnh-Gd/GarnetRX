@@ -799,6 +799,20 @@ inline constexpr DrawablePresentSyncMode resolve_drawable_present_sync_mode(
 /* ---- WindowServer commitAndHold Semantics & Bounded 1 ms Flush Queue ---- */
 
 inline constexpr uint64_t kHeldCbFlushTimeoutNs = 1000000ull; /* 1 ms */
+inline constexpr const char *kNativeCommitHoldEnvVar = "GARNET_NATIVE_COMMIT_HOLD";
+
+inline bool native_commit_hold_ready(bool is_windowserver, const char *env_override) {
+    if (is_windowserver || !env_override) {
+        return false;
+    }
+    return (env_override[0] == '1' && env_override[1] == '\0');
+}
+
+struct CommitAndHoldCoalescePlan {
+    bool     can_hold       = false;
+    bool     must_flush_now = false;
+    uint32_t batch_count    = 0u;
+};
 
 struct CommitAndHoldInput {
     bool env_hold_allowed       = true; /* false when GARNET_NO_COMMIT_AND_HOLD=1 */
@@ -818,6 +832,47 @@ struct CommitAndHoldInput {
 
 /* Fail-closed deferral gate matching gm_cb_commit_and_hold_can_defer. */
 bool commit_and_hold_can_defer(const CommitAndHoldInput &in);
+
+inline constexpr bool commit_and_hold_can_defer_pure(const CommitAndHoldInput &in) {
+    return in.env_hold_allowed &&
+           in.has_queue &&
+           !in.is_metal4 &&
+           !in.has_error &&
+           !in.already_committed &&
+           !in.already_held &&
+           !in.has_present_drawables &&
+           !in.has_event_segments &&
+           !in.has_pending_signals &&
+           !in.has_pending_waits &&
+           !in.has_scheduled_handlers &&
+           !in.has_completed_handlers &&
+           !in.has_ios_writes;
+}
+
+inline CommitAndHoldCoalescePlan plan_commit_and_hold_coalesce(
+    const CommitAndHoldInput &in,
+    uint32_t currently_held_count,
+    uint32_t max_held_batch = 8u) {
+    CommitAndHoldCoalescePlan p{};
+    const uint32_t eff_max = max_held_batch ? max_held_batch : 1u;
+    if (commit_and_hold_can_defer_pure(in)) {
+        const uint32_t next_count = currently_held_count + 1u;
+        if (next_count >= eff_max) {
+            p.can_hold = false;
+            p.must_flush_now = true;
+            p.batch_count = next_count;
+        } else {
+            p.can_hold = true;
+            p.must_flush_now = false;
+            p.batch_count = next_count;
+        }
+    } else {
+        p.can_hold = false;
+        p.must_flush_now = true;
+        p.batch_count = currently_held_count + 1u;
+    }
+    return p;
+}
 
 /* Polling status/timestamps/error on a held CB must flush the queue immediately. */
 constexpr bool commit_and_hold_should_flush_on_query(bool held_on_queue) {

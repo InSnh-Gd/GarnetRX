@@ -137,6 +137,11 @@ struct GarnetDeviceCore {
     std::unique_ptr<gm::native::Nmairpk1Reader> shaderPack;
     bool shaderPackInitDone = false;
 
+    /* Opt-in lazy-start background pretranslation pool (GARNET_NATIVE_PRETRANSLATE=1). */
+    std::mutex pretranslateMutex;
+    std::unique_ptr<gm::native::NativePretranslatePool> pretranslatePool;
+    bool pretranslateInitDone = false;
+
     ~GarnetDeviceCore();
 };
 
@@ -420,6 +425,8 @@ __attribute__((visibility("hidden")))
 - (void)encodeWaitForEvent:(id)event value:(uint64_t)value;
 - (void)enqueue;
 - (void)commit;
+- (void)commitAndHold;
+- (void)gmMarkIoSurfaceWrite;
 - (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
 - (void)addScheduledHandler:(void (^)(id commandBuffer))block;

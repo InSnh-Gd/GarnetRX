@@ -11,6 +11,7 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_CACHE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_CACHE_H
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -371,6 +372,21 @@ bool pretranslate_should_enable(bool is_windowserver,
                                 bool is_sandboxed,
                                 const char *env_override = nullptr);
 
+inline constexpr const char *kNativePretranslateEnvVar = "GARNET_NATIVE_PRETRANSLATE";
+
+/* Strict default-OFF gate for pure-native background pretranslation:
+ * - Default false.
+ * - WindowServer and sandboxed processes always false.
+ * - Enabled only when non-WS, non-sandboxed, and GARNET_NATIVE_PRETRANSLATE == "1". */
+inline bool native_pretranslate_ready(bool is_windowserver,
+                                      bool is_sandboxed,
+                                      const char *env_override) {
+    if (is_windowserver || is_sandboxed || !env_override) {
+        return false;
+    }
+    return (env_override[0] == '1' && env_override[1] == '\0');
+}
+
 enum class PretranslateState : uint8_t {
     Queued  = 0,
     Running = 1,
@@ -430,42 +446,220 @@ public:
     };
 
     NativePretranslatePool() = default;
-    ~NativePretranslatePool();
+    ~NativePretranslatePool() { shutdown(); }
 
     NativePretranslatePool(const NativePretranslatePool &) = delete;
     NativePretranslatePool &operator=(const NativePretranslatePool &) = delete;
 
-    bool init(bool enabled,
-              uint32_t worker_count,
-              uint32_t max_queued,
-              PretranslateWorkFn work_fn);
-    void shutdown();
+    /* Lazy-start init: spawns 0 worker threads until the first valid enqueue(). */
+    inline bool init(bool enabled,
+                     uint32_t worker_count,
+                     uint32_t max_queued,
+                     PretranslateWorkFn work_fn) {
+        shutdown();
+        if (!work_fn)
+            return false;
+
+        std::lock_guard<std::mutex> lock(mu_);
+        enabled_ = enabled;
+        stopping_ = false;
+        max_queued_ = max_queued ? max_queued : 128u;
+        target_worker_count_ = std::clamp(worker_count ? worker_count : 1u, 1u, 4u);
+        work_fn_ = std::move(work_fn);
+        table_.clear();
+        fifo_.clear();
+        stats_ = {};
+        running_bg_ = 0u;
+        fg_active_.store(0u, std::memory_order_release);
+        initialized_ = true;
+        return true;
+    }
+
+    inline void shutdown() {
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!initialized_)
+                return;
+            stopping_ = true;
+            while (!fifo_.empty()) {
+                const std::string k = std::move(fifo_.front());
+                fifo_.pop_front();
+                auto it = table_.find(k);
+                if (it != table_.end() && it->second.state == PretranslateState::Queued) {
+                    stats_.bg_canceled++;
+                    table_.erase(it);
+                }
+            }
+            to_join.swap(workers_);
+        }
+        work_cv_.notify_all();
+        state_cv_.notify_all();
+
+        for (auto &t : to_join) {
+            if (t.joinable())
+                t.join();
+        }
+
+        std::lock_guard<std::mutex> lock(mu_);
+        table_.clear();
+        fifo_.clear();
+        initialized_ = false;
+        enabled_ = false;
+        stopping_ = false;
+    }
 
     bool is_enabled() const { return enabled_; }
-    uint32_t worker_count() const { return static_cast<uint32_t>(workers_.size()); }
+    size_t worker_thread_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return workers_.size();
+    }
+    uint32_t worker_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return (initialized_ && enabled_) ? target_worker_count_ : 0u;
+    }
     uint32_t foreground_active_count() const {
         return fg_active_.load(std::memory_order_acquire);
     }
 
-    /* Atomic foreground-preemption counter controls. */
-    void foreground_begin();
-    void foreground_end();
+    inline void foreground_begin() {
+        fg_active_.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    inline void foreground_end() {
+        const uint32_t prev = fg_active_.fetch_sub(1u, std::memory_order_acq_rel);
+        if (prev == 1u) {
+            std::lock_guard<std::mutex> lock(mu_);
+            work_cv_.notify_all();
+        }
+    }
 
-    /* Non-blocking background enqueue with single-flight dedup and bounded queue. */
-    PretranslateEnqueueRc enqueue(const Sha256Digest &key, std::vector<uint8_t> payload);
+    inline PretranslateEnqueueRc enqueue(const Sha256Digest &key, std::vector<uint8_t> payload) {
+        const std::string key_hex = digest_hex(key);
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!initialized_ || stopping_ || !enabled_)
+            return PretranslateEnqueueRc::Disabled;
 
-    /*
-     * Foreground single-flight compile/acquire:
-     * - Automatically increments fg_active_ so background workers pause while foreground runs.
-     * - DONE -> Hit; QUEUED -> Stolen; RUNNING -> Joined; absent -> Translated.
-     */
-    PretranslateFgRc acquire_foreground(const Sha256Digest &key,
-                                        const std::vector<uint8_t> &fallback_payload,
-                                        int &out_work_rc,
-                                        std::string &out_error);
+        if (table_.find(key_hex) != table_.end()) {
+            stats_.dedup_hits++;
+            return PretranslateEnqueueRc::Duplicate;
+        }
+        if (fifo_.size() >= max_queued_) {
+            stats_.backpressure_drops++;
+            return PretranslateEnqueueRc::Full;
+        }
 
-    void wait_idle();
-    PretranslateStats stats() const;
+        ensure_workers_started_locked();
+
+        Job job;
+        job.key_hex = key_hex;
+        job.state = PretranslateState::Queued;
+        job.payload = std::move(payload);
+        table_.emplace(key_hex, std::move(job));
+        fifo_.push_back(key_hex);
+        stats_.enqueued++;
+        work_cv_.notify_one();
+        return PretranslateEnqueueRc::Ok;
+    }
+
+    inline PretranslateFgRc acquire_foreground(const Sha256Digest &key,
+                                               const std::vector<uint8_t> &fallback_payload,
+                                               int &out_work_rc,
+                                               std::string &out_error) {
+        out_work_rc = 0;
+        out_error.clear();
+
+        ScopedForegroundPreempt preempt(this);
+        const std::string key_hex = digest_hex(key);
+
+        std::vector<uint8_t> work_payload;
+        PretranslateFgRc result_kind = PretranslateFgRc::Miss;
+
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            if (!initialized_ || stopping_)
+                return PretranslateFgRc::Miss;
+
+            auto it = table_.find(key_hex);
+            if (it != table_.end()) {
+                if (it->second.state == PretranslateState::Done) {
+                    out_work_rc = it->second.rc;
+                    out_error = it->second.error;
+                    stats_.fg_hits++;
+                    return PretranslateFgRc::Hit;
+                }
+                if (it->second.state == PretranslateState::Running) {
+                    stats_.fg_joins++;
+                    state_cv_.wait(lock, [&] {
+                        auto cur = table_.find(key_hex);
+                        return stopping_ || cur == table_.end() ||
+                               cur->second.state == PretranslateState::Done;
+                    });
+                    auto cur = table_.find(key_hex);
+                    if (cur != table_.end() && cur->second.state == PretranslateState::Done) {
+                        out_work_rc = cur->second.rc;
+                        out_error = cur->second.error;
+                        return PretranslateFgRc::Joined;
+                    }
+                    return PretranslateFgRc::Miss;
+                }
+                it->second.state = PretranslateState::Running;
+                const auto fifo_it = std::find(fifo_.begin(), fifo_.end(), key_hex);
+                if (fifo_it != fifo_.end())
+                    fifo_.erase(fifo_it);
+                work_payload = std::move(it->second.payload);
+                stats_.fg_steals++;
+                result_kind = PretranslateFgRc::Stolen;
+            } else {
+                Job job;
+                job.key_hex = key_hex;
+                job.state = PretranslateState::Running;
+                table_.emplace(key_hex, std::move(job));
+                work_payload = fallback_payload;
+                stats_.fg_translated++;
+                result_kind = PretranslateFgRc::Translated;
+            }
+        }
+
+        std::string err;
+        const int rc = work_fn_(key_hex, work_payload, err);
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            auto it = table_.find(key_hex);
+            if (it != table_.end()) {
+                it->second.state = PretranslateState::Done;
+                it->second.rc = rc;
+                it->second.error = err;
+                it->second.payload.clear();
+            }
+        }
+        state_cv_.notify_all();
+
+        out_work_rc = rc;
+        out_error = std::move(err);
+        return result_kind;
+    }
+
+    inline void wait_idle() {
+        std::unique_lock<std::mutex> lock(mu_);
+        state_cv_.wait(lock, [&] {
+            if (stopping_)
+                return true;
+            if (running_bg_ > 0u)
+                return false;
+            for (const auto &k : fifo_) {
+                auto it = table_.find(k);
+                if (it != table_.end() && it->second.state == PretranslateState::Queued)
+                    return false;
+            }
+            return true;
+        });
+    }
+
+    inline PretranslateStats stats() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return stats_;
+    }
 
 private:
     struct Job {
@@ -476,7 +670,80 @@ private:
         std::string error;
     };
 
-    void worker_loop();
+    static inline std::string digest_hex(const Sha256Digest &d) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out(64u, '0');
+        for (size_t i = 0u; i < 32u; ++i) {
+            out[i * 2u] = kHex[(d[i] >> 4u) & 0xFu];
+            out[i * 2u + 1u] = kHex[d[i] & 0xFu];
+        }
+        return out;
+    }
+
+    inline void ensure_workers_started_locked() {
+        if (!workers_.empty() || !enabled_ || stopping_) {
+            return;
+        }
+        workers_.reserve(target_worker_count_);
+        for (uint32_t i = 0u; i < target_worker_count_; ++i) {
+            workers_.emplace_back(&NativePretranslatePool::worker_loop, this);
+        }
+    }
+
+    inline void worker_loop() {
+        while (true) {
+            std::string key_hex;
+            std::vector<uint8_t> payload;
+
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                while (!stopping_) {
+                    if (fifo_.empty()) {
+                        work_cv_.wait(lock);
+                        continue;
+                    }
+                    if (fg_active_.load(std::memory_order_acquire) > 0u) {
+                        stats_.fg_preempt_pauses++;
+                        work_cv_.wait(lock, [&] {
+                            return stopping_ || fg_active_.load(std::memory_order_acquire) == 0u;
+                        });
+                        continue;
+                    }
+
+                    key_hex = std::move(fifo_.front());
+                    fifo_.pop_front();
+                    auto it = table_.find(key_hex);
+                    if (it == table_.end() || it->second.state != PretranslateState::Queued) {
+                        key_hex.clear();
+                        continue;
+                    }
+                    it->second.state = PretranslateState::Running;
+                    payload = std::move(it->second.payload);
+                    ++running_bg_;
+                    break;
+                }
+                if (stopping_)
+                    return;
+            }
+
+            std::string err;
+            const int rc = work_fn_(key_hex, payload, err);
+
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                auto it = table_.find(key_hex);
+                if (it != table_.end()) {
+                    it->second.state = PretranslateState::Done;
+                    it->second.rc = rc;
+                    it->second.error = std::move(err);
+                    it->second.payload.clear();
+                }
+                stats_.bg_completed++;
+                --running_bg_;
+            }
+            state_cv_.notify_all();
+        }
+    }
 
     mutable std::mutex mu_;
     std::condition_variable work_cv_;
@@ -485,6 +752,7 @@ private:
     bool initialized_ = false;
     bool enabled_     = false;
     bool stopping_    = false;
+    uint32_t target_worker_count_ = 1u;
     uint32_t max_queued_ = 128u;
     uint32_t running_bg_ = 0u;
     PretranslateWorkFn work_fn_;

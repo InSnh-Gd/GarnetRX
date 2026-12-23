@@ -19,7 +19,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #if defined(__APPLE__)
 #include <stdlib.h>
@@ -283,6 +285,91 @@ MtlStatus validate_blit_synchronize_texture(bool texture_non_null,
                                             uint64_t mipmap_levels,
                                             bool &out_needs_host_sync,
                                             std::string &out_error);
+
+/* ---- Lazy .metallib Function Entry Index & Single-Parse Cache ---- */
+
+struct LazyLibraryEntryIndex {
+    std::string name;
+    std::string alias_name;
+    uint64_t    bitcode_offset = 0ull;
+    uint64_t    bitcode_size   = 0ull;
+    uint8_t     mtlb_type      = 0u;
+};
+
+template <typename ValueT>
+class LazyLibraryEntryCache {
+public:
+    bool register_index(LazyLibraryEntryIndex idx) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (idx.name.empty() || exact_idx_.find(idx.name) != exact_idx_.end()) {
+            return false;
+        }
+        const size_t slot = entries_.size();
+        const std::string name = idx.name;
+        const std::string alias = idx.alias_name;
+        entries_.push_back({std::move(idx), false, ValueT{}});
+        exact_idx_.emplace(name, slot);
+        if (!alias.empty() && alias != name && alias_idx_.find(alias) == alias_idx_.end()) {
+            alias_idx_.emplace(alias, slot);
+        }
+        return true;
+    }
+
+    template <typename ParseFn>
+    bool get_or_parse(const std::string &name, ParseFn &&parse_fn, ValueT &out_val) {
+        std::lock_guard<std::mutex> lock(mu_);
+        size_t slot = entries_.size();
+        auto it = exact_idx_.find(name);
+        if (it != exact_idx_.end()) {
+            slot = it->second;
+        } else {
+            auto ait = alias_idx_.find(name);
+            if (ait != alias_idx_.end()) {
+                slot = ait->second;
+            }
+        }
+        if (slot >= entries_.size()) {
+            return false;
+        }
+        Entry &e = entries_[slot];
+        if (!e.parsed) {
+            e.value = parse_fn(e.index);
+            e.parsed = true;
+            ++parse_count_;
+        }
+        out_val = e.value;
+        return true;
+    }
+
+    size_t entry_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return entries_.size();
+    }
+
+    uint64_t parse_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return parse_count_;
+    }
+
+    bool contains(const std::string &name) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return exact_idx_.find(name) != exact_idx_.end() ||
+               alias_idx_.find(name) != alias_idx_.end();
+    }
+
+private:
+    struct Entry {
+        LazyLibraryEntryIndex index;
+        bool                  parsed = false;
+        ValueT                value{};
+    };
+
+    mutable std::mutex mu_;
+    std::vector<Entry> entries_;
+    std::unordered_map<std::string, size_t> exact_idx_;
+    std::unordered_map<std::string, size_t> alias_idx_;
+    uint64_t parse_count_ = 0ull;
+};
 
 /* Validate dispatchThreadgroups:threadsPerThreadgroup:. */
 MtlStatus validate_dispatch_threadgroups(uint64_t groups_x,

@@ -336,6 +336,9 @@ static BOOL build_fsr3_stage_table_and_dispatch(
             5, @"MTLFXTemporalScaler missing required color/depth/motion/output texture")];
         return;
     }
+    if ([_outputTexture gmHasIoSurface]) {
+        [cb gmMarkIoSurfaceWrite];
+    }
 
     [cb gmAppendExternalBatch:^NSError * _Nullable {
         std::string err;
@@ -450,6 +453,9 @@ static BOOL build_fsr3_stage_table_and_dispatch(
         [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, @"MTLFXFrameInterpolator missing required input/output texture")];
         return;
+    }
+    if ([_outputTexture gmHasIoSurface]) {
+        [cb gmMarkIoSurfaceWrite];
     }
 
     [cb gmAppendExternalBatch:^NSError * _Nullable {

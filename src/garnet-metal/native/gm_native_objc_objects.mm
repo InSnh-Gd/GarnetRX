@@ -456,6 +456,13 @@ static bool build_compute_disk_cache_key(const std::shared_ptr<GarnetDeviceCore>
 
 GarnetDeviceCore::~GarnetDeviceCore() {
     {
+        std::lock_guard<std::mutex> pLock(pretranslateMutex);
+        if (pretranslatePool) {
+            pretranslatePool->shutdown();
+            pretranslatePool.reset();
+        }
+    }
+    {
         std::lock_guard<std::mutex> gLock(gfxMutex);
         recycledRenderPools.reset();
         renderArenaPool.destroy_idle([this](gm::native::NativeBo &bo) {
@@ -1278,6 +1285,8 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
     NSMutableDictionary<NSString *, GarnetNativeFunction *> *_exactFunctions;
     NSMutableDictionary<NSString *, GarnetNativeFunction *> *_aliasFunctions;
     NSMutableArray<NSString *> *_functionNames;
+    gm::native::mtl::LazyLibraryEntryCache<GarnetNativeFunction *> _lazyCache;
+    std::mutex _libMutex;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -1342,65 +1351,31 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
             }
             return nil;
         }
+        /* Two-stage lazy .metallib load: record function table index only (0 upfront AIR parses
+         * and 0 bitcode NSData copies). Individual functions parse on first newFunctionWithName:. */
         for (const auto &entry : archive.functions) {
             if (!entry.has_bitcode || !entry.bitcode_ptr || entry.bitcode_size == 0u) {
                 continue;
             }
-            NSData *bcCopy = [NSData dataWithBytes:entry.bitcode_ptr length:entry.bitcode_size];
-            uint32_t wg[3] = {0u, 0u, 0u};
-            uint32_t maxTG = 0u;
-            BOOL reqSimd32 = NO;
-            gm::native::mtl::Mtl4MatmulGrid grid{};
-            gm::native::mtl::ComputeResources resources;
-            MTLFunctionType fnType =
-                static_cast<MTLFunctionType>(gm::native::mtl::map_mtlb_function_type(entry.type));
-
-            const uint8_t *rawBc = nullptr;
-            size_t rawSize = 0u;
-            std::string airErr;
-            if (gm::air::unwrap_bitcode(entry.bitcode_ptr, entry.bitcode_size, rawBc, rawSize, airErr)) {
-                gm::air::AirModule mod;
-                if (gm::air::parse_air_bitcode(rawBc, rawSize, mod, airErr) &&
-                    gm::air::parse_air_metadata(mod, airErr)) {
-                    const std::string base = gm::air::extract_itanium_base_name(entry.name);
-                    for (const auto &ep : mod.entries) {
-                        if (ep.func_name == entry.name ||
-                            (!base.empty() && gm::air::extract_itanium_base_name(ep.func_name) == base)) {
-                            if (ep.func_name == entry.name) grid = mpp_grid(mod, ep);
-                            resources = gm::native::mtl::compute_resources(mod, ep);
-                            wg[0] = ep.reqd_workgroup_size[0];
-                            wg[1] = ep.reqd_workgroup_size[1];
-                            wg[2] = ep.reqd_workgroup_size[2];
-                            maxTG = ep.max_total_threads_per_threadgroup;
-                            reqSimd32 = ep.requires_simdgroup_32 ? YES : NO;
-                            if (fnType == 0) {
-                                fnType = gm::native::mtl::air_stage_to_mtl_type(ep.stage);
-                            }
-                            break;
-                        }
-                    }
-                }
+            if (entry.bitcode_ptr < bytes ||
+                static_cast<size_t>(entry.bitcode_ptr - bytes) > size ||
+                entry.bitcode_size > size - static_cast<size_t>(entry.bitcode_ptr - bytes)) {
+                continue;
             }
-
             NSString *nsName = [NSString stringWithUTF8String:entry.name.c_str()];
             if (!nsName) {
                 continue;
             }
-            GarnetNativeFunction *fn =
-                [[GarnetNativeFunction alloc] initWithCore:core
-                                                    device:device
-                                                      name:nsName
-                                                 entryName:nsName
-                                              functionType:fnType
-                                               bitcodeData:bcCopy
-                                               reqdWGSize0:wg[0]
-                                               reqdWGSize1:wg[1]
-                                               reqdWGSize2:wg[2]
-                                      maxTotalThreadsPerTG:maxTG
-                                       requiresSimdgroup32:reqSimd32];
-            fn.gmComputeResources = resources;
-            fn.gmMatmulGrid = grid;
-            registerFunc(fn, entry.name);
+            const uint64_t bcOff = static_cast<uint64_t>(entry.bitcode_ptr - bytes);
+            gm::native::mtl::LazyLibraryEntryIndex idx{};
+            idx.name = entry.name;
+            idx.alias_name = gm::air::extract_itanium_base_name(entry.name);
+            idx.bitcode_offset = bcOff;
+            idx.bitcode_size = entry.bitcode_size;
+            idx.mtlb_type = entry.type;
+            if (_lazyCache.register_index(std::move(idx))) {
+                [_functionNames addObject:nsName];
+            }
         }
     } else {
         const uint8_t *rawBc = nullptr;
@@ -1459,15 +1434,242 @@ static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
     return [_functionNames copy];
 }
 
+static gm::native::NativePretranslatePool *ensure_native_pretranslate_pool(
+    const std::shared_ptr<gm::native::mtl::GarnetDeviceCore> &core) {
+    if (!core) return nullptr;
+    std::lock_guard<std::mutex> pLock(core->pretranslateMutex);
+    if (!core->pretranslateInitDone) {
+        core->pretranslateInitDone = true;
+        const bool isWs = gm::native::mtl::is_current_process_window_server();
+        const bool isSandboxed = (std::getenv("APP_SANDBOX_CONTAINER_ID") != nullptr);
+        if (gm::native::native_pretranslate_ready(
+                isWs, isSandboxed, std::getenv(gm::native::kNativePretranslateEnvVar))) {
+            std::weak_ptr<gm::native::mtl::GarnetDeviceCore> weakCore = core;
+            auto pool = std::make_unique<gm::native::NativePretranslatePool>();
+            auto workFn = [weakCore](const std::string &,
+                                     const std::vector<uint8_t> &payload,
+                                     std::string &outErr) -> int {
+                auto lockedCore = weakCore.lock();
+                if (!lockedCore) {
+                    outErr = "device core destroyed";
+                    return -1;
+                }
+                /* Never destroy the last GarnetDeviceCore ref on a NativePretranslatePool
+                 * worker thread (would self-join in ~GarnetDeviceCore -> shutdown()). */
+                struct DeferredCoreRelease {
+                    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> ptr;
+                    ~DeferredCoreRelease() {
+                        if (ptr) {
+                            auto moved = std::move(ptr);
+                            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                                (void)moved;
+                            });
+                        }
+                    }
+                } coreGuard{std::move(lockedCore)};
+                auto &coreRef = *coreGuard.ptr;
+
+                if (payload.size() < 56u) {
+                    outErr = "invalid pretranslate payload header";
+                    return -2;
+                }
+                uint32_t ls[3] = {1u, 1u, 1u};
+                uint32_t nameLen = 0u;
+                uint32_t gfxLevel = 0u;
+                uint32_t abiVersion = 0u;
+                std::memcpy(ls, payload.data(), 12u);
+                std::memcpy(&nameLen, payload.data() + 12u, 4u);
+                std::memcpy(&gfxLevel, payload.data() + 16u, 4u);
+                std::memcpy(&abiVersion, payload.data() + 20u, 4u);
+                gm::native::Sha256Digest cacheKey{};
+                std::memcpy(cacheKey.data(), payload.data() + 24u, 32u);
+                if (nameLen == 0u || 56u + nameLen >= payload.size()) {
+                    outErr = "corrupt pretranslate payload bounds";
+                    return -2;
+                }
+                std::string entryName(reinterpret_cast<const char *>(payload.data() + 56u), nameLen);
+                const uint8_t *bcPtr = payload.data() + 56u + nameLen;
+                const size_t bcLen = payload.size() - 56u - nameLen;
+
+                gm::native::NativeCompiledKernel compiled{};
+                gm::native::NativeShaderUploadDesc uploadDesc{};
+                std::vector<uint32_t> codeDwords;
+                {
+                    std::lock_guard<std::mutex> runLock(coreRef.runnerMutex);
+                    if (!coreRef.runner || !coreRef.runner->is_initialized()) {
+                        outErr = "runner unavailable for pretranslate";
+                        return -3;
+                    }
+                    const std::vector<gm::native::NativeFuncConstBinding> emptyFcs;
+                    if (!coreRef.runner->compile_air_bitcode_fc(
+                            bcPtr, bcLen, entryName, ls, false, emptyFcs, compiled, outErr,
+                            false, &uploadDesc, &codeDwords)) {
+                        return -4;
+                    }
+                }
+                if (codeDwords.empty()) {
+                    outErr = "pretranslate produced empty ISA";
+                    return -5;
+                }
+                gm::native::ba::ArchiveComputePayload cp{};
+                cp.shader_config.num_sgprs = uploadDesc.num_sgprs;
+                cp.shader_config.num_vgprs = uploadDesc.num_vgprs;
+                cp.shader_config.num_shared_vgprs = uploadDesc.num_shared_vgprs;
+                cp.shader_config.spilled_sgprs = uploadDesc.spilled_sgprs;
+                cp.shader_config.spilled_vgprs = uploadDesc.spilled_vgprs;
+                cp.shader_config.lds_size = uploadDesc.lds_bytes;
+                cp.shader_config.float_mode = uploadDesc.float_mode;
+                cp.shader_config.scratch_bytes_per_wave = uploadDesc.scratch_bytes_per_wave;
+                cp.shader_config.rsrc1 = compiled.rsrc1;
+                cp.shader_config.rsrc2 = compiled.rsrc2;
+                cp.shader_config.rsrc3 = compiled.rsrc3;
+                cp.shader_config.flags = uploadDesc.wgp_mode ? 1u : 0u;
+                cp.shader_config.wave_size = uploadDesc.wave_size ? uploadDesc.wave_size : 64u;
+                cp.shader_config.exec_size_bytes = uploadDesc.exec_size_bytes;
+                cp.wave_size = cp.shader_config.wave_size;
+                cp.num_user_sgprs = uploadDesc.num_user_sgprs ? uploadDesc.num_user_sgprs : 4u;
+                cp.inline_buffer_mask = uploadDesc.inline_buffer_mask;
+                cp.exec_size_bytes = uploadDesc.exec_size_bytes;
+                cp.flags = (uploadDesc.uses_tg_size_sgpr ? 1u : 0u) |
+                           (uploadDesc.uses_simdgroup_32 ? 2u : 0u) |
+                           (uploadDesc.uses_grid_tiles ? 4u : 0u);
+                cp.local_size[0] = ls[0];
+                cp.local_size[1] = ls[1];
+                cp.local_size[2] = ls[2];
+                cp.code_dwords = std::move(codeDwords);
+                cp.entry_name = uploadDesc.name.empty() ? entryName : uploadDesc.name;
+
+                gm::native::IsaCacheEntry newEntry{};
+                newEntry.key = cacheKey;
+                newEntry.gfx_level = gfxLevel;
+                newEntry.garnet_abi_version = abiVersion;
+                newEntry.shader_config = cp.shader_config;
+                gm::native::ba::encode_compute_payload(cp, newEntry.reflection_bytes);
+                std::lock_guard<std::mutex> dcLock(coreRef.diskCacheMutex);
+                if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(coreRef, false)) {
+                    (void)dc->put(newEntry, nullptr);
+                }
+                return 0;
+            };
+            if (pool->init(true, 1u, 64u, std::move(workFn))) {
+                core->pretranslatePool = std::move(pool);
+            }
+        }
+    }
+    return core->pretranslatePool.get();
+}
+
 - (nullable id)newFunctionWithName:(NSString *)functionName {
     if (!functionName || functionName.length == 0) {
         return nil;
     }
-    GarnetNativeFunction *fn = _exactFunctions[functionName];
-    if (!fn) {
-        fn = _aliasFunctions[functionName];
+    {
+        std::lock_guard<std::mutex> lock(_libMutex);
+        GarnetNativeFunction *fn = _exactFunctions[functionName];
+        if (!fn) {
+            fn = _aliasFunctions[functionName];
+        }
+        if (fn) {
+            return fn;
+        }
     }
-    return fn;
+    const char *utf8 = functionName.UTF8String;
+    if (!utf8 || !_backingData) {
+        return nil;
+    }
+    const auto *baseBytes = static_cast<const uint8_t *>(_backingData.bytes);
+    const size_t totalBytes = static_cast<size_t>(_backingData.length);
+    GarnetNativeFunction *resolved = nil;
+    if (_lazyCache.get_or_parse(
+            std::string(utf8),
+            [&](const gm::native::mtl::LazyLibraryEntryIndex &idx) -> GarnetNativeFunction * {
+                if (idx.bitcode_offset > totalBytes ||
+                    idx.bitcode_size > totalBytes - idx.bitcode_offset) {
+                    return nil;
+                }
+                const uint8_t *bcPtr = baseBytes + idx.bitcode_offset;
+                const size_t bcLen = static_cast<size_t>(idx.bitcode_size);
+                NSData *bcSlice = [_backingData subdataWithRange:NSMakeRange(
+                    static_cast<NSUInteger>(idx.bitcode_offset),
+                    static_cast<NSUInteger>(idx.bitcode_size))];
+                uint32_t wg[3] = {0u, 0u, 0u};
+                uint32_t maxTG = 0u;
+                BOOL reqSimd32 = NO;
+                gm::native::mtl::Mtl4MatmulGrid grid{};
+                gm::native::mtl::ComputeResources resources;
+                MTLFunctionType fnType =
+                    static_cast<MTLFunctionType>(gm::native::mtl::map_mtlb_function_type(idx.mtlb_type));
+                const uint8_t *rawBc = nullptr;
+                size_t rawSize = 0u;
+                std::string airErr;
+                if (gm::air::unwrap_bitcode(bcPtr, bcLen, rawBc, rawSize, airErr)) {
+                    gm::air::AirModule mod;
+                    if (gm::air::parse_air_bitcode(rawBc, rawSize, mod, airErr) &&
+                        gm::air::parse_air_metadata(mod, airErr)) {
+                        for (const auto &ep : mod.entries) {
+                            if (ep.func_name == idx.name ||
+                                (!idx.alias_name.empty() &&
+                                 gm::air::extract_itanium_base_name(ep.func_name) == idx.alias_name)) {
+                                if (ep.func_name == idx.name) grid = mpp_grid(mod, ep);
+                                resources = gm::native::mtl::compute_resources(mod, ep);
+                                wg[0] = ep.reqd_workgroup_size[0];
+                                wg[1] = ep.reqd_workgroup_size[1];
+                                wg[2] = ep.reqd_workgroup_size[2];
+                                maxTG = ep.max_total_threads_per_threadgroup;
+                                reqSimd32 = ep.requires_simdgroup_32 ? YES : NO;
+                                if (fnType == 0) {
+                                    fnType = gm::native::mtl::air_stage_to_mtl_type(ep.stage);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                NSString *nsName = [NSString stringWithUTF8String:idx.name.c_str()];
+                if (!nsName) return nil;
+                GarnetNativeFunction *fn =
+                    [[GarnetNativeFunction alloc] initWithCore:_core
+                                                        device:_device
+                                                          name:nsName
+                                                     entryName:nsName
+                                                  functionType:fnType
+                                                   bitcodeData:bcSlice
+                                                   reqdWGSize0:wg[0]
+                                                   reqdWGSize1:wg[1]
+                                                   reqdWGSize2:wg[2]
+                                          maxTotalThreadsPerTG:maxTG
+                                           requiresSimdgroup32:reqSimd32];
+                fn.gmComputeResources = resources;
+                fn.gmMatmulGrid = grid;
+                if (fnType == MTLFunctionTypeKernel && wg[0] > 0u && _core) {
+                    if (auto *ptPool = ensure_native_pretranslate_pool(_core)) {
+                        const uint32_t ls[3] = {
+                            wg[0], wg[1] ? wg[1] : 1u, wg[2] ? wg[2] : 1u
+                        };
+                        gm::native::ba::ArchiveEnv cacheEnv{};
+                        gm::native::Sha256Digest cacheKey{};
+                        if (gm::native::mtl::build_compute_disk_cache_key(
+                                _core, fn, bcSlice, nsName, ls, false, false, cacheEnv, cacheKey)) {
+                            const uint32_t nameLen = static_cast<uint32_t>(idx.name.size());
+                            std::vector<uint8_t> jobPayload;
+                            jobPayload.resize(56u + nameLen + bcLen);
+                            std::memcpy(jobPayload.data(), ls, 12u);
+                            std::memcpy(jobPayload.data() + 12u, &nameLen, 4u);
+                            std::memcpy(jobPayload.data() + 16u, &cacheEnv.gfx_level, 4u);
+                            std::memcpy(jobPayload.data() + 20u, &cacheEnv.garnet_abi_version, 4u);
+                            std::memcpy(jobPayload.data() + 24u, cacheKey.data(), 32u);
+                            std::memcpy(jobPayload.data() + 56u, idx.name.data(), nameLen);
+                            std::memcpy(jobPayload.data() + 56u + nameLen, bcPtr, bcLen);
+                            (void)ptPool->enqueue(cacheKey, std::move(jobPayload));
+                        }
+                    }
+                }
+                return fn;
+            },
+            resolved)) {
+        return resolved;
+    }
+    return nil;
 }
 
 - (NSData *)gmBitcodeData { return _backingData ?: [NSData data]; }
@@ -1965,6 +2167,8 @@ supportIndirectCommandBuffers:supportIcb
     }
 
     if (!cacheHit) {
+        gm::native::NativePretranslatePool *ptPool = ensure_native_pretranslate_pool(_core);
+        gm::native::NativePretranslatePool::ScopedForegroundPreempt fgPreempt(ptPool);
         gm::native::NativeShaderUploadDesc uploadDesc{};
         std::vector<uint32_t> codeDwords;
         {

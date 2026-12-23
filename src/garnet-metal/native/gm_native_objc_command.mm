@@ -112,21 +112,6 @@ struct PendingAsyncCompletion {
     uint64_t timeoutNS = 10000000000ull;
 };
 
-struct BlitCopyItem {
-    GarnetNativeBuffer *srcBuf = nil;
-    GarnetNativeBuffer *dstBuf = nil;
-    uint64_t srcVA = 0ull;
-    uint64_t dstVA = 0ull;
-    uint64_t size = 0ull;
-};
-
-struct BlitFillItem {
-    GarnetNativeBuffer *dstBuf = nil;
-    uint64_t dstVA = 0ull;
-    uint64_t size = 0ull;
-    uint8_t value = 0u;
-};
-
 enum class ExecBatchKind : uint8_t {
     Compute = 0,
     BlitCopy = 1,
@@ -285,6 +270,11 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     }
     const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     std::lock_guard<std::mutex> lock(_seqMutex);
+    const auto cplan = gm::native::plan_commit_and_hold_coalesce(
+        input, static_cast<uint32_t>(_holdBatcher.held_count()));
+    if (!cplan.can_hold) {
+        return NO;
+    }
     const uint64_t cbId = _nextHoldCbId++;
     if (!_holdBatcher.try_hold(cbId, input, nowNs)) {
         return NO;
@@ -513,6 +503,7 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     std::vector<uint64_t> _transientSliceTickets;
     uint64_t _stagingSubmitGen;
     std::vector<id> _inFlightRetainedObjects;
+    BOOL _hasIoSurfaceWrite;
     std::vector<void (^)(BOOL)> _postRetireCallbacks;
     std::vector<void (^)(id)> _scheduledHandlers;
     std::vector<void (^)(id)> _completedHandlers;
@@ -758,7 +749,38 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
             5, @"failed to create render command encoder")];
         return nil;
     }
+    BOOL writesIoSurface = NO;
+    if (descriptor && [descriptor isKindOfClass:[MTLRenderPassDescriptor class]]) {
+        MTLRenderPassDescriptor *rpd = static_cast<MTLRenderPassDescriptor *>(descriptor);
+        for (NSUInteger ci = 0; ci < 8; ++ci) {
+            MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[ci];
+            if (!ca) continue;
+            if (ca.texture && [ca.texture isKindOfClass:[GarnetNativeTexture class]] &&
+                [static_cast<GarnetNativeTexture *>(ca.texture) gmHasIoSurface]) {
+                writesIoSurface = YES;
+                break;
+            }
+            if (ca.resolveTexture && [ca.resolveTexture isKindOfClass:[GarnetNativeTexture class]] &&
+                [static_cast<GarnetNativeTexture *>(ca.resolveTexture) gmHasIoSurface]) {
+                writesIoSurface = YES;
+                break;
+            }
+        }
+        if (!writesIoSurface && rpd.depthAttachment.texture &&
+            [rpd.depthAttachment.texture isKindOfClass:[GarnetNativeTexture class]] &&
+            [static_cast<GarnetNativeTexture *>(rpd.depthAttachment.texture) gmHasIoSurface]) {
+            writesIoSurface = YES;
+        }
+        if (!writesIoSurface && rpd.stencilAttachment.texture &&
+            [rpd.stencilAttachment.texture isKindOfClass:[GarnetNativeTexture class]] &&
+            [static_cast<GarnetNativeTexture *>(rpd.stencilAttachment.texture) gmHasIoSurface]) {
+            writesIoSurface = YES;
+        }
+    }
     std::lock_guard<std::mutex> lock(_stateMutex);
+    if (writesIoSurface) {
+        _hasIoSurfaceWrite = YES;
+    }
     _activeEncoder = enc;
     return enc;
 }
@@ -1098,6 +1120,11 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     if (!_committed) {
         _inFlightRetainedObjects.push_back(obj);
     }
+}
+
+- (void)gmMarkIoSurfaceWrite {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    _hasIoSurfaceWrite = YES;
 }
 
 - (void)gmAppendComputeBarrier {
@@ -1554,11 +1581,11 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
                 if (NSError *e = syncManagedDualCopyBuf(mbuf)) return e;
             }
         }
-        for (const auto &c : b.blitCopies) {
+        for (const auto &c : b.copies) {
             if (NSError *e = syncManagedDualCopyBuf(c.srcBuf)) return e;
             if (NSError *e = syncManagedDualCopyBuf(c.dstBuf)) return e;
         }
-        for (const auto &f : b.blitFills) {
+        for (const auto &f : b.fills) {
             if (NSError *e = syncManagedDualCopyBuf(f.dstBuf)) return e;
         }
         return nil;
@@ -1566,7 +1593,7 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
 
     for (size_t batchIdx = 0; batchIdx < work.size(); ++batchIdx) {
         const auto &batch = work[batchIdx];
-        if (batch.kind == gm::native::mtl::ExecBatchKind::ComputeDispatches ||
+        if (batch.kind == gm::native::mtl::ExecBatchKind::Compute ||
             batch.kind == gm::native::mtl::ExecBatchKind::BlitCopy ||
             batch.kind == gm::native::mtl::ExecBatchKind::BlitFill ||
             batch.kind == gm::native::mtl::ExecBatchKind::RenderPass ||
@@ -2410,6 +2437,21 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     }
 }
 
+static bool cached_commit_hold_env_ready() {
+    static bool s_ready = false;
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        const bool isWs = gm::native::mtl::is_current_process_window_server();
+        s_ready = gm::native::native_commit_hold_ready(
+            isWs, std::getenv(gm::native::kNativeCommitHoldEnvVar));
+    });
+    return s_ready;
+}
+
+- (void)commitAndHold {
+    [self commit];
+}
+
 - (void)commit {
     NSError *immediateErr = nil;
     GarnetNativeCommandQueue *queue = self.commandQueue;
@@ -2491,8 +2533,7 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
     }
 
     gm::native::CommitAndHoldInput holdIn{};
-    const char *holdEnv = std::getenv("GARNET_NATIVE_COMMIT_HOLD");
-    holdIn.env_hold_allowed = (holdEnv != nullptr && holdEnv[0] == '1' && holdEnv[1] == '\0');
+    holdIn.env_hold_allowed = cached_commit_hold_env_ready();
     holdIn.has_queue = (queue != nil);
     holdIn.is_metal4 = false;
     /* Sample queue in-flight state before taking _stateMutex to keep lock order _seqMutex -> _stateMutex. */
@@ -2504,6 +2545,7 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
         holdIn.has_scheduled_handlers = !_scheduledHandlers.empty();
         holdIn.has_completed_handlers = !_completedHandlers.empty();
         holdIn.already_held = (_holdCbId != 0ull);
+        holdIn.has_ios_writes = (_hasIoSurfaceWrite != NO);
         bool hasUnsatisfiedWait = false;
         for (const auto &b : _batches) {
             if (b.kind == gm::native::mtl::ExecBatchKind::SignalEvent ||
@@ -2515,7 +2557,7 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
                 holdIn.has_event_segments = true;
                 holdIn.has_pending_waits = true;
                 hasUnsatisfiedWait = true;
-            } else if (b.kind == gm::native::mtl::ExecBatchKind::ComputeDispatches) {
+            } else if (b.kind == gm::native::mtl::ExecBatchKind::Compute) {
                 for (const auto &d : b.dispatches) {
                     for (GarnetNativeTexture *t : d.writtenTextures) {
                         if (t && [t gmHasIoSurface]) {
@@ -2525,11 +2567,6 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
                     }
                     if (holdIn.has_ios_writes) break;
                 }
-            } else if (b.kind == gm::native::mtl::ExecBatchKind::External ||
-                       b.kind == gm::native::mtl::ExecBatchKind::RenderPass ||
-                       b.kind == gm::native::mtl::ExecBatchKind::AsyncWork) {
-                /* Conservatively avoid deferring render/IOSurface/RT/async-blit batches. */
-                holdIn.has_ios_writes = true;
             }
         }
         const bool hasHandlers = (!_scheduledHandlers.empty() || !_completedHandlers.empty());

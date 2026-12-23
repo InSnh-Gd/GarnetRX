@@ -20,6 +20,7 @@
  */
 #include "native/gm_native_compute_runner.h"
 #include "native/gm_native_gfx_runner.h"
+#include "native/gm_native_cache.h"
 #include "native/gm_native_iosurface.h"
 #include "native/gm_native_managed_lifecycle.h"
 #include "native/gm_native_mtl_gfx_state.h"
@@ -1907,6 +1908,128 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
     CHECK(gm::native::mtl::plan_tiled_texture_cpu_transfer(
               tdesc, treg, true, false, false, tplan, terr) == gm::native::mtl::MtlStatus::OutOfBounds,
           "TiledCpuTransfer: OOB region rejected fail-closed");
+
+    /* 12. NativePretranslatePool true lazy worker startup + native_pretranslate_ready gate. */
+    CHECK(!native_pretranslate_ready(false, false, nullptr) &&
+              !native_pretranslate_ready(false, false, "0") &&
+              !native_pretranslate_ready(true, false, "1") &&
+              !native_pretranslate_ready(false, true, "1") &&
+              native_pretranslate_ready(false, false, "1"),
+          "PretranslateGate: default OFF, WS/sandboxed always OFF, non-WS/non-sandboxed =1 ON");
+    {
+        NativePretranslatePool pool;
+        std::atomic<uint32_t> ran{0u};
+        CHECK(pool.init(true, 2u, 16u, [&](const std::string &, const std::vector<uint8_t> &, std::string &) {
+            ran.fetch_add(1u, std::memory_order_acq_rel);
+            return 0;
+        }), "PretranslatePool: init succeeds");
+        CHECK(pool.worker_count() == 2u && pool.worker_thread_count() == 0u,
+              "PretranslatePool: init() reports configured worker_count==2 while spawning 0 threads");
+        Sha256Digest k1{};
+        k1[0] = 0x11u;
+        CHECK(pool.enqueue(k1, {1u, 2u, 3u}) == PretranslateEnqueueRc::Ok,
+              "PretranslatePool: first enqueue succeeds");
+        CHECK(pool.worker_thread_count() == 2u,
+              "PretranslatePool: first enqueue lazily starts target worker threads");
+        CHECK(pool.enqueue(k1, {1u, 2u, 3u}) == PretranslateEnqueueRc::Duplicate,
+              "PretranslatePool: duplicate key deduped");
+        pool.wait_idle();
+        CHECK(ran.load(std::memory_order_acquire) == 1u && pool.stats().bg_completed == 1u,
+              "PretranslatePool: enqueued job completed once");
+        pool.shutdown();
+        CHECK(pool.worker_thread_count() == 0u,
+              "PretranslatePool: shutdown joins and clears all workers");
+        /* Init + shutdown with 0 enqueues is safe and leaks 0 threads. */
+        CHECK(pool.init(true, 1u, 8u, [](const std::string &, const std::vector<uint8_t> &, std::string &) {
+            return 0;
+        }) && pool.worker_thread_count() == 0u,
+              "PretranslatePool: idle init+shutdown stays at 0 threads");
+        pool.shutdown();
+    }
+
+    /* 13. LazyLibraryEntryCache: 0 parses on 32-entry load, 1 parse on first fetch, cached thereafter. */
+    {
+        gm::native::mtl::LazyLibraryEntryCache<uint32_t> lcache;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            gm::native::mtl::LazyLibraryEntryIndex idx{};
+            idx.name = "kernel_" + std::to_string(i);
+            idx.alias_name = "alias_" + std::to_string(i);
+            idx.bitcode_offset = static_cast<uint64_t>(i) * 4096ull;
+            idx.bitcode_size = 2048ull;
+            idx.mtlb_type = 2u;
+            lcache.register_index(std::move(idx));
+        }
+        CHECK(lcache.entry_count() == 32u && lcache.parse_count() == 0ull,
+              "LazyMetallib: loading 32-function library performs 0 upfront AIR parses");
+        uint32_t val = 0u;
+        CHECK(lcache.get_or_parse("kernel_7", [](const gm::native::mtl::LazyLibraryEntryIndex &e) {
+            return static_cast<uint32_t>(e.bitcode_offset / 4096ull + 100u);
+        }, val) && val == 107u && lcache.parse_count() == 1ull,
+              "LazyMetallib: first fetch of kernel_7 parses once (parse_count == 1)");
+        uint32_t val2 = 0u;
+        CHECK(lcache.get_or_parse("kernel_7", [](const gm::native::mtl::LazyLibraryEntryIndex &) {
+            return 999u;
+        }, val2) && val2 == 107u && lcache.parse_count() == 1ull,
+              "LazyMetallib: repeated fetch hits cache without reparsing (parse_count == 1)");
+        uint32_t val3 = 0u;
+        CHECK(lcache.get_or_parse("alias_7", [](const gm::native::mtl::LazyLibraryEntryIndex &) {
+            return 888u;
+        }, val3) && val3 == 107u && lcache.parse_count() == 1ull,
+              "LazyMetallib: alias fetch shares same parsed cache entry");
+        /* Alias registered before an exact function of the same name must not suppress exact registration. */
+        gm::native::mtl::LazyLibraryEntryIndex mangled{};
+        mangled.name = "_Z3fooDv4_f";
+        mangled.alias_name = "foo";
+        mangled.bitcode_offset = 1024ull;
+        mangled.bitcode_size = 512ull;
+        gm::native::mtl::LazyLibraryEntryIndex exact{};
+        exact.name = "foo";
+        exact.alias_name = "foo";
+        exact.bitcode_offset = 2048ull;
+        exact.bitcode_size = 512ull;
+        CHECK(lcache.register_index(std::move(mangled)) &&
+                  lcache.register_index(std::move(exact)) &&
+                  !lcache.register_index({"foo", "foo", 0ull, 0ull, 0u}),
+              "LazyMetallib: exact name after prior alias still registers and dedups duplicate exact");
+    }
+
+    /* 14. CommitAndHold gate & coalesce planner. */
+    CHECK(!native_commit_hold_ready(false, nullptr) &&
+              !native_commit_hold_ready(false, "0") &&
+              !native_commit_hold_ready(true, "1") &&
+              native_commit_hold_ready(false, "1"),
+          "CommitAndHold: default OFF, WS always OFF, non-WS =1 ON");
+    {
+        CommitAndHoldInput in{};
+        in.env_hold_allowed = true;
+        in.has_queue = true;
+        const auto p_ok = plan_commit_and_hold_coalesce(in, 0u, 4u);
+        CHECK(p_ok.can_hold && !p_ok.must_flush_now && p_ok.batch_count == 1u,
+              "CommitAndHold: normal CB is held for coalescing");
+        const auto p_cap = plan_commit_and_hold_coalesce(in, 3u, 4u);
+        CHECK(!p_cap.can_hold && p_cap.must_flush_now && p_cap.batch_count == 4u,
+              "CommitAndHold: hitting max batch flushes immediately");
+
+        CommitAndHoldInput ios_in = in;
+        ios_in.has_ios_writes = true;
+        CHECK(!plan_commit_and_hold_coalesce(ios_in, 1u, 4u).can_hold,
+              "CommitAndHold: has_ios_writes flushes immediately");
+
+        CommitAndHoldInput dr_in = in;
+        dr_in.has_present_drawables = true;
+        CHECK(!plan_commit_and_hold_coalesce(dr_in, 1u, 4u).can_hold,
+              "CommitAndHold: presentable drawable flushes immediately");
+
+        CommitAndHoldInput ev_in = in;
+        ev_in.has_event_segments = true;
+        CHECK(!plan_commit_and_hold_coalesce(ev_in, 1u, 4u).can_hold,
+              "CommitAndHold: event segment flushes immediately");
+
+        CommitAndHoldInput hdl_in = in;
+        hdl_in.has_completed_handlers = true;
+        CHECK(!plan_commit_and_hold_coalesce(hdl_in, 1u, 4u).can_hold,
+              "CommitAndHold: completion handler flushes immediately");
+    }
 }
 
 } // namespace

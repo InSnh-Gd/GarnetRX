@@ -2371,6 +2371,9 @@ void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
         return;
     }
     if (v.is_noop) return;
+    if ([dst gmHasIoSurface]) {
+        [cmdBuf gmMarkIoSurfaceWrite];
+    }
 
     auto core = [cmdBuf gmCore];
     const auto &td = [dst gmValidatedDesc];
@@ -2668,6 +2671,9 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
         return;
     }
     if (isNoop) return;
+    if ([dst gmHasIoSurface]) {
+        [cmdBuf gmMarkIoSurfaceWrite];
+    }
 
     auto core = [cmdBuf gmCore];
     gm::native::hybrid::TexCopyRouteRequest req{};
