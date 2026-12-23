@@ -1273,6 +1273,11 @@ static void test_device_features(cl_device_id dev) {
                             GARNET_MOCK_FEATURE_MEMORY_MODEL | GARNET_MOCK_FEATURE_IMAGE_WITHOUT_FORMAT;
     assert(enabled() == wanted);
 
+    /* size_t is 32 bits in what clspv produces by default, which is how sources are compiled here */
+    cl_uint bits = 0u;
+    assert(clGetDeviceInfo(dev, CL_DEVICE_ADDRESS_BITS, sizeof(bits), &bits, NULL) == CL_SUCCESS);
+    assert(bits == 32u);
+
     nd_fixture f = nd_open(dev, "caps"); /* builds */
     nd_close(&f);
 

@@ -317,7 +317,8 @@ cl_int clGetDeviceInfo(cl_device_id device, cl_device_info param_name, size_t pa
         case CL_DEVICE_MAX_CLOCK_FREQUENCY:
             RET_VAL(cl_uint, vk->max_clock_mhz);
         case CL_DEVICE_ADDRESS_BITS:
-            RET_VAL(cl_uint, 64u);
+            /* the size of size_t in kernels: clspv targets 32-bit addressing unless told otherwise */
+            RET_VAL(cl_uint, 32u);
         case CL_DEVICE_MAX_READ_IMAGE_ARGS:
             RET_VAL(cl_uint, 128u);
         case CL_DEVICE_MAX_WRITE_IMAGE_ARGS:
