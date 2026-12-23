@@ -33,20 +33,24 @@ IOReturn ensure_buffer_ib_locked(Session *s) {
     }
 
     uint32_t ptRc = kOk;
+    PtMem mem{ s };
     {
         ScopedLock vp(gVramPoolLock);
-        PtMem mem{ s };
         const PtSnap snap = mem.snapshot();
         const uint64_t lf = leaf_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE, true, false, false);
         ptRc = pt_map(s->rootPa, kBufferIbVa, 1ull, pa_of_mc(a.gpu_va), lf, mem, false);
         if (ptRc != kOk) {
             pt_unmap(s->rootPa, kBufferIbVa, 1ull, mem);
             mem.rollback(snap, s->rootPa, kBufferIbVa, 1ull);
+            mem.hold_rollback();
             gCtx->gmc.vram_alloc.free(a);
             telemetry_v2_sync_vram(gCtx);
-            return static_cast<IOReturn>(ptRc);
         }
         storeFence();
+    }
+    if (ptRc != kOk) {
+        session_settle_rollback(s, mem);
+        return static_cast<IOReturn>(ptRc);
     }
 
     s->bufIbVram = a;
@@ -426,19 +430,26 @@ IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc) {
 
         // 1. Map this <=64 MiB chunk into the clear PT.
         uint32_t mapRc = kOk;
+        PtMem mapMem{ &gClearSess };
         {
             ScopedLock vp(gVramPoolLock);
-            PtMem mem{ &gClearSess };
-            const PtSnap snap = mem.snapshot();
-            mapRc = pt_map(gClearSess.rootPa, dstVa, chunkPages, pa, clearLf, mem, hugeOk);
+            const PtSnap snap = mapMem.snapshot();
+            mapRc = pt_map(gClearSess.rootPa, dstVa, chunkPages, pa, clearLf, mapMem, hugeOk);
             if (mapRc != kOk) {
-                pt_unmap(gClearSess.rootPa, dstVa, chunkPages, mem);
-                mem.rollback(snap, gClearSess.rootPa, dstVa, chunkPages);
+                pt_unmap(gClearSess.rootPa, dstVa, chunkPages, mapMem);
+                mapMem.rollback(snap, gClearSess.rootPa, dstVa, chunkPages);
+                mapMem.hold_rollback();
             } else {
                 storeFence();
             }
         }
         if (mapRc != kOk) {
+            // Without a VMID nothing walks this root, and the next bind flushes.
+            const bool flushed = (vmid == 0u) || (flush_vmid(vmid) == kIOReturnSuccess);
+            {
+                ScopedLock vp(gVramPoolLock);
+                mapMem.finish_rollback(flushed);
+            }
             finalRc = static_cast<IOReturn>(mapRc);
             break;
         }

@@ -1280,13 +1280,15 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         const uint32_t effFlags = host_vm_flags(static_cast<uint32_t>(flags), hostRo);
         const uint64_t lf = leaf_flags(effFlags, false, true, false);
         uint32_t ptRc = kOk;
+        PtMem mem{ s };
         {
             ScopedLock vp(gVramPoolLock);
-            PtMem mem{ s };
             ptRc = pt_map_pages_tx(s->rootPa, va_canonicalize(chk.gpuStripped), chk.pages, b.hpages, lf, mem);
             storeFence();
+            if (ptRc != kOk) mem.hold_rollback();
         }
         if (ptRc != kOk) {
+            session_settle_rollback(s, mem);
             DetachedSysMem d {};
             bo_release_locked(s, handle, kRelNormal, &d);
             IOLockUnlock(s->lock);

@@ -757,16 +757,15 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
         if (idleRc != kIOReturnSuccess) return idleRc;
 
         uint32_t mapped = kOk;
-        bool needRollbackQuarantine = false;
         auto clearSlotPas = [&]() {
             for (uint32_t sl = 0u; sl < kVideoIbSlots; ++sl) {
                 for (uint32_t i = 0u; i < kVideoIbPages; ++i) session.videoIbPa[sl][i] = 0ull;
                 session.videoProbPa[sl] = 0ull;
             }
         };
+        PtMem memory { &session };
         {
             ScopedLock vp(gVramPoolLock);
-            PtMem memory { &session };
             const PtSnap snap = memory.snapshot();
             for (uint32_t sl = 0u; sl < kVideoIbSlots && mapped == kOk; ++sl) {
                 for (uint32_t i = 0u; i < kVideoIbPages; ++i) {
@@ -789,8 +788,10 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
                 }
             }
             if (mapped != kOk) {
+                // Clear finished slots first: their leaves may sit in an older table that stays.
+                pt_unmap(session.rootPa, arenaBaseVa, totalPages, memory);
                 memory.rollback(snap, session.rootPa, arenaBaseVa, totalPages);
-                needRollbackQuarantine = true;
+                memory.hold_rollback();
                 clearSlotPas();
             }
             storeFence();
@@ -800,15 +801,12 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
             const IOReturn flRc = session_flush_if_bound(&session);
             if (flRc != kIOReturnSuccess) {
                 ScopedLock vp(gVramPoolLock);
-                PtMem memory { &session };
                 pt_unmap(session.rootPa, arenaBaseVa, totalPages, memory);
                 clearSlotPas();
                 return flRc;
             }
         } else {
-            if (needRollbackQuarantine) {
-                (void)session_flush_if_bound(&session);
-            }
+            session_settle_rollback(&session, memory);
             return static_cast<IOReturn>(mapped);
         }
     }

@@ -829,6 +829,25 @@ IOReturn session_flush_if_bound(Session *s) {
     return rc;
 }
 
+void session_settle_rollback(Session *s, PtMem &mem) {
+    bool flushed = session_flush_if_bound(s) == kIOReturnSuccess;
+    if (!s->ws) {
+        // A VMID quarantined under this session is skipped by the flush but may still walk its tables.
+        ScopedLock vl(gVmidLock);
+        const uint32_t bv = s->boundVmid;
+        if (bv != 0u && gVmidPool.ownerOf(bv) != reinterpret_cast<uintptr_t>(s)) flushed = false;
+    }
+    const uint32_t held = mem.lastRollbackReturned;
+    {
+        ScopedLock vp(gVramPoolLock);
+        mem.finish_rollback(flushed);
+    }
+    if (!flushed) {
+        AMDGPU_LOG("native", "slot %u: TLB flush after a failed mapping did not complete, %u page-table block(s) quarantined",
+                   s->slot, held);
+    }
+}
+
 IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
     if (!s || !outVmid || !gCtx || !gCtx->dev) return kIOReturnBadArgument;
     *outVmid = 0u;
@@ -1880,6 +1899,19 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         }
     };
 
+    auto unmapPages = [&]() -> uint32_t {
+        PtMem mem{ s };
+        uint32_t urc = kOk;
+        {
+            ScopedLock vp(gVramPoolLock);
+            urc = pt_unmap_tx(s->rootPa, vaCanon, pages, mem);
+            storeFence();
+            if (urc != kOk) mem.hold_rollback();
+        }
+        if (urc != kOk) session_settle_rollback(s, mem);
+        return urc;
+    };
+
     IOReturn rc = kIOReturnSuccess;
     bool needFlush = false;
 
@@ -1894,9 +1926,9 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         }
 
         uint32_t ptRc = kOk;
+        PtMem mem{ s };
         {
             ScopedLock vp(gVramPoolLock);
-            PtMem mem{ s };
             if (prt) {
                 const uint64_t prtLeaf = gmc_vm_pte_flags(0ull, true);
                 ptRc = pt_fill_tx(s->rootPa, vaCanon, pages, prtLeaf, mem);
@@ -1911,8 +1943,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
                 ptRc = pt_map_pages_tx(s->rootPa, vaCanon, pages, bp->hpages + firstPage, lf, mem);
             }
             storeFence();
+            if (ptRc != kOk) mem.hold_rollback();
         }
         if (ptRc != kOk) {
+            session_settle_rollback(s, mem);
             IOLockUnlock(s->lock);
             return static_cast<IOReturn>(ptRc);
         }
@@ -1945,15 +1979,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             IOLockUnlock(s->lock);
             return wrc;
         }
-        {
-            ScopedLock vp(gVramPoolLock);
-            PtMem mem{ s };
-            const uint32_t urc = pt_unmap_tx(s->rootPa, vaCanon, pages, mem);
-            storeFence();
-            if (urc != kOk) {
-                IOLockUnlock(s->lock);
-                return static_cast<IOReturn>(urc);
-            }
+        const uint32_t urc = unmapPages();
+        if (urc != kOk) {
+            IOLockUnlock(s->lock);
+            return static_cast<IOReturn>(urc);
         }
         const uint32_t pos = va_idx_lower_bound(s->maps, s->vaOrder, s->vaCount, q.stripped);
         if (pos < s->vaCount && s->vaOrder[pos] == static_cast<uint16_t>(slot)) {
@@ -1981,15 +2010,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
                 IOLockUnlock(s->lock);
                 return wrc;
             }
-            {
-                ScopedLock vp(gVramPoolLock);
-                PtMem mem{ s };
-                const uint32_t urc = pt_unmap_tx(s->rootPa, vaCanon, pages, mem);
-                storeFence();
-                if (urc != kOk) {
-                    IOLockUnlock(s->lock);
-                    return static_cast<IOReturn>(urc);
-                }
+            const uint32_t urc = unmapPages();
+            if (urc != kOk) {
+                IOLockUnlock(s->lock);
+                return static_cast<IOReturn>(urc);
             }
             (void)va_idx_carve(s->maps, kMaxMaps, s->vaOrder, s->vaCount, s->vaFreeHint, s->vaHighWater,
                                q.stripped, in->map_size, onDelta);
@@ -2017,9 +2041,9 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             }
         }
         uint32_t ptRc = kOk;
+        PtMem mem{ s };
         {
             ScopedLock vp(gVramPoolLock);
-            PtMem mem{ s };
             if (prt) {
                 const uint64_t prtLeaf = gmc_vm_pte_flags(0ull, true);
                 ptRc = pt_fill_tx(s->rootPa, vaCanon, pages, prtLeaf, mem);
@@ -2034,8 +2058,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
                 ptRc = pt_replace_pages_tx(s->rootPa, vaCanon, pages, bp->hpages + firstPage, lf, mem);
             }
             storeFence();
+            if (ptRc != kOk) mem.hold_rollback();
         }
         if (ptRc != kOk) {
+            session_settle_rollback(s, mem);
             IOLockUnlock(s->lock);
             return static_cast<IOReturn>(ptRc);
         }

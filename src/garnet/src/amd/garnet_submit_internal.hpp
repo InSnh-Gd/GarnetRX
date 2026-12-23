@@ -740,6 +740,29 @@ struct PtMem {
             --lastRollbackReturned;
         }
     }
+
+    // Call right after a failed transaction, before gVramPoolLock is dropped. Takes the blocks
+    // that rollback() returned off gPtFree again, so nobody can reuse them before the TLB flush.
+    // s->blk[] still lists them past nblk; the caller keeps s->lock until finish_rollback().
+    void hold_rollback() {
+        if (lastRollbackReturned > gPtFreeN) lastRollbackReturned = gPtFreeN;
+        gPtFreeN -= lastRollbackReturned;
+    }
+
+    // Call with gVramPoolLock held again once the flush was tried. After a failed flush neither
+    // the held blocks nor the detached tail pages of the session's last block are used again.
+    void finish_rollback(bool flushed) {
+        if (!s) return;
+        for (uint32_t i = 0u; i < lastRollbackReturned; ++i) {
+            gPtFree[gPtFreeN++] = s->blk[s->nblk + i];
+        }
+        if (flushed) {
+            lastRollbackReturned = 0u;
+            return;
+        }
+        quarantine_rollback();
+        s->pagesInBlk = 4u;
+    }
 };
 
 // Return a session's page-table blocks (end marker for test-native-ptmem-production.py).
@@ -772,6 +795,10 @@ IOReturn gart_write_pte(uint64_t gartMc, uint64_t physPage);
 void     gart_clear_fence_slots_for_bo(Session *s, uint32_t handle);
 void     gart_reset_all_fence_slots(Session *s);
 IOReturn session_flush_if_bound(Session *s);
+// After a failed page-table transaction and mem.hold_rollback(): flush, then free or quarantine
+// the blocks. Needs s->lock; takes Rank 0, gVmidLock, gTlbLock, then gVramPoolLock, none nested
+// under gVramPoolLock.
+void     session_settle_rollback(Session *s, PtMem &mem);
 IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid);
 void     vmid_end_submit(Session *s, uint32_t vmid);
 void     fault_snap_awake(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr);
