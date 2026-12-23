@@ -30,6 +30,7 @@
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_vft.h"
+#import "gm_native_objc_mtl4_internal.h"
 
 #include "gm_native_compute_runner.h"
 #include "gm_native_ai_wmma.h"
@@ -469,6 +470,11 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
     MTLAccelerationStructureSizes zero = {0, 0, 0};
+    if (@available(macOS 26.0, *)) {
+        if ([descriptor isKindOfClass:MTL4AccelerationStructureDescriptor.class])
+            descriptor = gm_mtl4_as_descriptor(self, (MTL4AccelerationStructureDescriptor *)descriptor,
+                                               NO, nil);
+    }
     if (!descriptor) {
         return zero;
     }

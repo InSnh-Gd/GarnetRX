@@ -556,6 +556,7 @@ struct SlotBinding {
 
     auto core = [_cmdBuf gmCore];
     mtl::ComputeImageTable table;
+    const void *tableCpu = nullptr;
     if (!core || !core->runner ||
         !table.init(item.bufferVAs.data(), _maxBoundSlotPlusOne, core->runner->zero_page_va(),
                     item.local, item.groups, item.grid))
@@ -611,8 +612,12 @@ struct SlotBinding {
     if (!write_inline_samplers(core->surfaceCtx, *bindings, table.bytes, sizeof(table.bytes), samplerError))
         return make_native_objc_error(4, @(samplerError.c_str()));
     if (![_cmdBuf gmAllocateTransientBytes:table.bytes length:sizeof(table.bytes)
-                                  outGpuVA:item.imageTableVA error:&error])
+                                  outGpuVA:item.imageTableVA outCpuPtr:&tableCpu error:&error])
         return error ?: make_native_objc_error(4, @"image table allocation failed");
+    /* Dispatch sizes known only at submit are written into the table then. */
+    item.imageTableCpu = const_cast<uint8_t *>(static_cast<const uint8_t *>(tableCpu));
+    if (item.indirectThreads && !item.imageTableCpu)
+        return make_native_objc_error(1, @"indirect thread dispatch needs a patchable image table");
     return nil;
 }
 
@@ -873,6 +878,18 @@ struct SlotBinding {
         item.indirectOffset = offset;
     }
     item.retainedBuffers.push_back(args);
+    [self gmSnapshotAndAppendItem:item];
+}
+
+/* `arguments` holds MTLDispatchThreadsIndirectArguments by the time the dispatch is
+ * submitted; sizes are filled in there. */
+- (void)gmDispatchThreadsIndirect:(GarnetNativeBuffer *)arguments {
+    if (_ended || !_pipeline) return;
+    gm::native::mtl::ComputeDispatchItem item;
+    item.useDispatchThreads = true;
+    item.indirectThreads = arguments;
+    item.threadLimit = static_cast<uint32_t>(_pipeline.maxTotalThreadsPerThreadgroup);
+    item.retainedBuffers.push_back(arguments);
     [self gmSnapshotAndAppendItem:item];
 }
 

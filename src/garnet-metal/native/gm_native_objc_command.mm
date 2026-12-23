@@ -1859,6 +1859,11 @@ static const void *gm_resource_root(id obj) {
         }
 
         if (batch.kind == gm::native::mtl::ExecBatchKind::Compute) {
+            if (NSError *ie = gm::native::mtl::resolve_indirect_thread_dispatches(work[batchIdx].dispatches)) {
+                poisonAllRemaining(batchIdx, ie);
+                return ie;
+            }
+            if (batch.dispatches.empty()) continue;
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);
                 return he;
