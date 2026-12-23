@@ -514,7 +514,12 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
                                 trace_ring::kTraceFlagRetireTimeout);
             }
             if (capNs >= kHangNs) {
-                return hang_from_wait(0u, kMaxSessions, 0u, "gfx-wait-timeout");
+                bool stalled = false;
+                {
+                    ScopedLock hl(gHangLock);
+                    stalled = wait_cap_stalled(gHang, retired, __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE), nowNs);
+                }
+                if (stalled) return hang_from_wait(0u, kMaxSessions, 0u, "gfx-wait-timeout");
             }
             return kIOReturnTimeout;
         }
@@ -522,7 +527,36 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
     }
 }
 
-IOReturn own_wait(Session *s, uint64_t timeoutNs) {
+uint64_t n1c_busy_drain_deadline() {
+    static uint32_t latch = rdna4latch::kLatchUnset;
+    uint32_t v = __atomic_load_n(&latch, __ATOMIC_ACQUIRE);
+    if (v == rdna4latch::kLatchUnset) {
+        uint32_t arg = 1u;
+        const bool present = PE_parse_boot_argn("garnet-busy-drain", &arg, sizeof(arg));
+        v = rdna4native::irqwait::latch_value(present, arg);
+        __atomic_store_n(&latch, v, __ATOMIC_RELEASE);
+    }
+    return busy_drain_deadline(rdna4native::irqwait::latch_is_on(v), n1c_now_ns());
+}
+
+// Wait until a ring reaches target, for as long as it keeps completing work and the
+// deadline allows. As with a single wait, a successful queue reset reports a timeout.
+// Unless the caller is the suspend itself, a pending suspend ends the wait early.
+IOReturn ring_drain(bool compute, uint64_t target, uint64_t deadlineNs, bool suspending) {
+    for (;;) {
+        const IOReturn rc = compute ? kcq_wait(target, kWaitCapNs, nullptr)
+                                    : wait_gfx_seq(target, kWaitCapNs, nullptr);
+        if (rc != kIOReturnTimeout) return rc;
+        const bool mayWait = !n1c_hung() &&
+            (suspending || gPmBarrier.phase() == garnets3::BarrierPhase::Open);
+        if (!busy_drain_continues(compute ? kcq_seq_read() : gfx_seq_read(), target, mayWait,
+                                  n1c_now_ns(), deadlineNs)) {
+            return rc;
+        }
+    }
+}
+
+IOReturn own_wait(Session *s, uint64_t timeoutNs, uint64_t drainDeadlineNs) {
     if (!s) return kIOReturnBadArgument;
     // Drain all in-flight VCN 5.0 jobs across the session's multi-slot sealed IB ring
     // before allowing bo_free / gem_va / close (handles dual-VCN out-of-order retirement).
@@ -551,12 +585,16 @@ IOReturn own_wait(Session *s, uint64_t timeoutNs) {
     }
     if (s->lastGfxSeq > gfx_seq_read()) {
         uint64_t r = 0ull;
-        const IOReturn rc = wait_gfx_seq(s->lastGfxSeq, timeoutNs, &r);
+        const IOReturn rc = (drainDeadlineNs != 0ull)
+            ? ring_drain(false, s->lastGfxSeq, drainDeadlineNs)
+            : wait_gfx_seq(s->lastGfxSeq, timeoutNs, &r);
         if (rc != kIOReturnSuccess) return rc;
     }
     if (s->lastKcqSeq > kcq_seq_read()) {
         uint64_t r = 0ull;
-        const IOReturn rc = kcq_wait(s->lastKcqSeq, timeoutNs, &r);
+        const IOReturn rc = (drainDeadlineNs != 0ull)
+            ? ring_drain(true, s->lastKcqSeq, drainDeadlineNs)
+            : kcq_wait(s->lastKcqSeq, timeoutNs, &r);
         if (rc != kIOReturnSuccess) return rc;
     }
     if (s->lastSdmaSeq != 0ull && gCtx && gCtx->dev &&

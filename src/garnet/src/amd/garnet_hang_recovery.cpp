@@ -315,6 +315,8 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
     }
 
     const char *failTag = nullptr;
+    uint64_t lostFrom = 0ull;
+    uint32_t sessionsHit = 0u;
     {
         ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         if (!gfxGuard.ok()) {
@@ -400,6 +402,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         }
 
         if (!failTag) {
+            lostFrom = gfx_seq_read();
             if (volatile uint64_t *slot = gfx_seq_slot()) {
                 *slot = emitted;
                 sysmem_wmb();
@@ -412,6 +415,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
                 gHang.hung        = false;
                 gHang.lastRetired = emitted;
                 gHang.tProgress   = recNowNs;
+                sessionsHit = rdna4native::g2::reset_impact_note(gResetImpact, gOwners, lostFrom, emitted);
             }
             ++gG2Stat.ok;
             gmc_clear_vm_faults_awake(dev, gCtx->gmc);
@@ -426,8 +430,9 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
     }
     gTimelineMgr.completeOnRingReset(/*ringKind=*/0u, emitted);
     n1c_irq_notify();
-    AMDGPU_LOG("hang", "g2_recover OK why=%s guiltySlot=%u id=%u vmid=%u",
-               why ? why : "?", guiltySlot, guiltyId, resetVmid);
+    AMDGPU_LOG("hang", "g2_recover OK why=%s guiltySlot=%u id=%u vmid=%u dropped jobs=%llu sessions=%u",
+               why ? why : "?", guiltySlot, guiltyId, resetVmid,
+               static_cast<unsigned long long>(emitted > lostFrom ? emitted - lostFrom : 0ull), sessionsHit);
     return kIOReturnSuccess;
 }
 
@@ -786,6 +791,22 @@ IOReturn n1c_g2_stat(uint64_t page, uint64_t *o) {
         o[5] = gG2Stat.failProbe;
         o[6] = gKcqResetStat.attempts;
         o[7] = gKcqResetStat.ok;
+    } else if (page == 2ull) {
+        // Jobs dropped by successful resets, over all sessions.
+        ScopedLock hl(gHangLock);
+        o[0] = gResetImpact.resets;
+        o[1] = gResetImpact.jobs;
+        o[2] = gResetImpact.sessions;
+        o[3] = gResetImpact.unattributed;
+        o[4] = o[5] = o[6] = o[7] = 0ull;
+    } else if (page >= kResetImpactSlotPage && page < kResetImpactSlotPage + kMaxSessions) {
+        // The same for the session that last lost jobs in one slot.
+        const uint32_t slot = static_cast<uint32_t>(page - kResetImpactSlotPage);
+        ScopedLock hl(gHangLock);
+        o[0] = gResetImpact.sessId[slot];
+        o[1] = gResetImpact.sessJobs[slot];
+        o[2] = gResetImpact.lastReset[slot];
+        o[3] = o[4] = o[5] = o[6] = o[7] = 0ull;
     } else {
         o[0] = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
         o[1] = gfx_seq_read();

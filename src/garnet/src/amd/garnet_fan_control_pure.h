@@ -7,6 +7,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <IOKit/IOReturn.h>
 
 #include "../GarnetSmcOps.h"
 #include "../GarnetUserClientABI.h"
@@ -333,6 +334,7 @@ struct FanArbiter {
     bool              hasLease                = false;
     bool              leaseIncludesPpt        = false;
     uint64_t          leaseOwnerId            = 0ull;
+    uint64_t          pendingReleaseOwner     = 0ull;  // closed client whose settings are still on the card
     bool              overrideThermal         = false;
     bool              overrideStale           = false;
     uint64_t          lastMetricsOkNs         = 0ull;
@@ -428,7 +430,7 @@ struct FanArbiter {
     }
 
     bool watchdog_should_arm() const {
-        return (mode == FanMode::Manual || mode == FanMode::Override) &&
+        return (mode == FanMode::Manual || mode == FanMode::Override || pendingReleaseOwner != 0ull) &&
                allowed && baselineValid && !suspended && !hung;
     }
 
@@ -950,6 +952,7 @@ struct FanArbiter {
                          bool *outResetPpt = nullptr) {
         if (outAction) *outAction = FanAction::None;
         if (outResetPpt) *outResetPpt = false;
+        if (pendingReleaseOwner == ownerId) pendingReleaseOwner = 0ull;
         if (!hasLease || ownerId == 0ull || leaseOwnerId != ownerId) {
             return;
         }
@@ -1214,5 +1217,30 @@ struct FanArbiter {
         return s;
     }
 };
+
+// The SMU was not available and the write never started.
+constexpr bool fan_write_busy(IOReturn kr) {
+    return kr == kIOReturnNotReady || kr == kIOReturnNoResources || kr == kIOReturnBusy;
+}
+
+// Sends the state `arb` has just moved to; `before` is the state it left. If the SMU is busy the
+// move is undone and the caller gets the error. A failed write or readback is tried once more, and
+// only a second failure turns fan control off. write(bool *readbackOk) returns an IOReturn.
+template <class Write>
+inline IOReturn fan_commit_write(FanArbiter &arb, const FanArbiter &before, Write &&write) {
+    bool readbackOk = true;
+    IOReturn kr = write(&readbackOk);
+    if (fan_write_busy(kr)) {
+        arb = before;
+        return kr;
+    }
+    if (kr != kIOReturnSuccess || !readbackOk) {
+        readbackOk = true;
+        kr = write(&readbackOk);
+        if (kr == kIOReturnSuccess && !readbackOk) kr = kIOReturnIOError;
+    }
+    arb.on_write_result(kr == kIOReturnSuccess, readbackOk);
+    return kr;
+}
 
 } // namespace garnet_fan

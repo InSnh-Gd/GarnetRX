@@ -1,23 +1,35 @@
 #include "amdgpu_cp.h"
 #include "amdgpu_doorbell.h"
+#include "amdgpu_gmc.h"
 #include "amdgpu_mes.h"
+#include "amdgpu_psp.h"
 #include "amdgpu_smu.h"
 #include "garnet_native_boot_pure.h"
 #include "mes_umq_pure.h"
+#include "garnet_pcie_linkloss_pure.h"
 #include "rdna4_vmid_pool.h"
+#include <IOKit/IOLocks.h>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <unistd.h>
 
 namespace {
 amdgpu::MESAddQueueInput gLastAddQueue {};
 unsigned gAddQueueCalls = 0u;
-unsigned gDelayCalls = 0u;
+std::atomic<unsigned> gDelayCalls {0u};
 kern_return_t gFakeGfxOffStatus = kIOReturnSuccess;
+// A GFXOFF reference taken while this thread already holds one would be taken under the MES pipe lock.
+thread_local unsigned tGfxOffDepth = 0u;
+std::atomic<unsigned> gNestedGfxOff {0u};
+kern_return_t gInitQueryStatus = kIOReturnSuccess;
+bool gInitTimeoutTolerated = false;
 }
 
 namespace amdgpu {
@@ -33,11 +45,33 @@ kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAdd
     return kIOReturnSuccess;
 }
 ScopedGfxOffGuard::ScopedGfxOffGuard(const DeviceContext &dev, bool active)
-    : dev_(active ? &dev : nullptr), acquired_(false), status_(active ? gFakeGfxOffStatus : kIOReturnSuccess) {}
-ScopedGfxOffGuard::~ScopedGfxOffGuard() { (void)dev_; (void)acquired_; }
-#define MES_LOG(...) ((void)0)
-#define IODelay(us) ((void)(us), ++gDelayCalls)
+    : dev_(active ? &dev : nullptr), acquired_(active && gFakeGfxOffStatus == kIOReturnSuccess),
+      status_(active ? gFakeGfxOffStatus : kIOReturnSuccess) {
+    if (acquired_ && tGfxOffDepth++ != 0u) ++gNestedGfxOff;
+}
+ScopedGfxOffGuard::~ScopedGfxOffGuard() { (void)dev_; if (acquired_) --tGfxOffDepth; }
+
+// Hardware steps around the production mes_init_full; submissions have their own test below.
+kern_return_t mes_alloc_storage(DeviceContext &, MESInstance &, GMCContext &, MESPipe) { return kIOReturnSuccess; }
+kern_return_t mes_kiq_setting(const DeviceContext &, uint32_t, uint32_t, uint32_t) { return kIOReturnSuccess; }
+kern_return_t mes_queue_init(const DeviceContext &, MESContext &, MESPipe) { return kIOReturnSuccess; }
+kern_return_t mes_read_sched_version(const DeviceContext &, MESContext &, MESPipe) { return kIOReturnSuccess; }
+kern_return_t mes_enable_unmapped_doorbell_handling(const DeviceContext &, bool) { return kIOReturnSuccess; }
+kern_return_t mes_init_aggregated_doorbell(const DeviceContext &, const uint32_t *) { return kIOReturnSuccess; }
+kern_return_t mes_unmap_sched_queue(const DeviceContext &, MESContext &, bool) { return kIOReturnSuccess; }
+kern_return_t mes_set_hw_resources(DeviceContext &, MESContext &, GMCContext &, const MESSetHwResourcesInput &,
+                                   MESPipe) { return kIOReturnSuccess; }
+kern_return_t mes_query_sched_status(const DeviceContext &, MESContext &, MESPipe) { return gInitQueryStatus; }
+kern_return_t mes_set_hw_resources_1(DeviceContext &dev, MESContext &mes, GMCContext &, MESPipe pipe) {
+    if (!gInitTimeoutTolerated || pipe != MESPipe::KIQ) return kIOReturnSuccess;
+    const uint32_t frame[kMES_API_FRAME_DWORDS] {};
+    return mes_submit_pkt(dev, mes, pipe, frame, 2u, 100000u);
+}
+#define MES_LOG(...) rdna4_logf(__VA_ARGS__)
+#define IODelay(us) ((void)(us), ++gDelayCalls, std::this_thread::yield())
+#define IOSleep(ms) usleep((ms) * 50u)
 #include "mes_resources_actual.inc"
+#undef IOSleep
 #undef IODelay
 #undef MES_LOG
 }
@@ -358,11 +392,128 @@ static unsigned verify_cp_doorbell_ranges_disjoint_page0() {
     return fail;
 }
 
+// One MES pipe with real rings and write-back memory; consume() answers packets the way firmware does.
+struct FakeMesPipe {
+    std::array<uint32_t, 0x8000> regs {};
+    std::array<uint8_t, 0x1000> bar2 {};
+    std::array<uint32_t, 1024> ring {};
+    alignas(64) std::array<uint8_t, 4096> wb {};
+    amdgpu::DeviceContext dev {};
+    amdgpu::MESContext mes {};
+    std::atomic<bool> stop {false};
+    unsigned malformed = 0u;
+
+    FakeMesPipe() {
+        using namespace amdgpu;
+        dev.ip.setBase(IPBlock::GC, 0, 0x0100u);
+        dev.ip.setBase(IPBlock::GC, 1, 0x2000u);
+        dev.rmmio = regs.data();
+        dev.rmmioSize = regs.size() * sizeof(uint32_t);
+        dev.bar2 = bar2.data();
+        dev.bar2Size = bar2.size();
+        regs[0x2000u + MESRegs::CP_MES_INSTR_PNTR.offset] = 0x42u;
+        for (MESInstance &inst : mes.pipe) {
+            inst.inited = inst.enabled = true;
+            inst.wb_cpu = wb.data();
+            inst.wb_bus = 0x100000ull;
+            inst.ring_cpu = ring.data();
+            inst.ring_size_dwords = static_cast<uint32_t>(ring.size());
+            inst.uc_start_addr = 0x100000ull;
+        }
+        mes.sched_ucode_loaded = mes.kiq_ucode_loaded = true;
+        mes.sched_version = mes.kiq_version = amdgpu::kMES_VERSION_MASK;
+    }
+
+    void consume() {
+        uint64_t rptr = 0u;
+        auto *wptrSlot = reinterpret_cast<uint64_t *>(wb.data() + 0x40u);
+        while (!stop.load()) {
+            const uint64_t wptr = __atomic_load_n(wptrSlot, __ATOMIC_ACQUIRE);
+            if (rptr >= wptr) { std::this_thread::yield(); continue; }
+            amdgpu::MES_QuerySchedStatus pkt {};
+            for (uint32_t i = 0; i < amdgpu::kMES_API_FRAME_DWORDS; ++i) {
+                const uint32_t v = __atomic_load_n(&ring[(rptr + i) & (ring.size() - 1u)], __ATOMIC_RELAXED);
+                memcpy(reinterpret_cast<uint8_t *>(&pkt) + i * 4u, &v, sizeof(v));
+            }
+            rptr += amdgpu::kMES_API_FRAME_DWORDS;
+            const uint64_t off = pkt.api_status.fence_addr - 0x100000ull;
+            if (off != 0xC0u && off != 0xD0u) { ++malformed; continue; }
+            __atomic_store_n(reinterpret_cast<uint64_t *>(wb.data() + off), pkt.api_status.fence_value,
+                             __ATOMIC_RELEASE);
+        }
+    }
+
+    kern_return_t submit(uint64_t timeoutUs, bool callerHolds = false) {
+        const uint32_t frame[amdgpu::kMES_API_FRAME_DWORDS] {};
+        return amdgpu::mes_submit_pkt(dev, mes, amdgpu::MESPipe::Sched, frame,
+                                      offsetof(amdgpu::MES_QuerySchedStatus, api_status) / 4u,
+                                      timeoutUs, callerHolds);
+    }
+};
+
+static unsigned verify_concurrent_submissions() {
+    unsigned fail = 0;
+    static FakeMesPipe pipe;
+    std::atomic<unsigned> ok {0u};
+    std::thread firmware([] { pipe.consume(); });
+    auto caller = [&ok] {
+        for (unsigned i = 0; i < 200u; ++i) {
+            if (pipe.submit(200000u) == kIOReturnSuccess) ++ok;
+        }
+    };
+    std::thread a(caller), b(caller);
+    a.join();
+    b.join();
+    pipe.stop = true;
+    firmware.join();
+    if (ok != 400u || pipe.malformed != 0u || pipe.mes.pipe[0].sw_wptr != 400u * 2u * amdgpu::kMES_API_FRAME_DWORDS) {
+        ++fail;
+        std::printf("FAIL: two callers on one MES pipe: %u/400 succeeded, %u malformed packets, wptr=%llu\n",
+                    ok.load(), pipe.malformed, (unsigned long long)pipe.mes.pipe[0].sw_wptr);
+    }
+    return fail;
+}
+
+static unsigned verify_submit_timeout() {
+    using namespace amdgpu;
+    unsigned fail = 0;
+    static FakeMesPipe pipe;  // nothing consumes the ring
+    static PSPContext psp {};
+    static GMCContext gmc {};
+    auto expect = [&](const char *what, bool cond) {
+        if (!cond) { ++fail; std::printf("FAIL: %s\n", what); }
+    };
+
+    gNestedGfxOff = 0u;
+    expect("an unanswered MES packet times out", pipe.submit(100000u) == kIOReturnTimeout);
+    expect("the timeout is latched", mes_timeout_seen());
+    expect("the timeout dump takes no GFXOFF reference under the pipe lock", gNestedGfxOff == 0u);
+
+    // A failed re-init says nothing good about the firmware: recovery must keep escalating.
+    gInitQueryStatus = kIOReturnTimeout;
+    expect("failed init reports its error", mes_init_full(pipe.dev, psp, gmc, pipe.mes) == kIOReturnTimeout);
+    expect("failed init keeps the timeout latched", mes_timeout_seen());
+
+    // KIQ SET_HW_RESOURCES_1 is allowed to fail; a new timeout there still counts.
+    gInitQueryStatus = kIOReturnSuccess;
+    gInitTimeoutTolerated = true;
+    expect("init tolerates the KIQ timeout", mes_init_full(pipe.dev, psp, gmc, pipe.mes) == kIOReturnSuccess);
+    expect("a timeout during init stays latched", mes_timeout_seen());
+
+    gInitTimeoutTolerated = false;
+    expect("clean init succeeds", mes_init_full(pipe.dev, psp, gmc, pipe.mes) == kIOReturnSuccess);
+    expect("restarted firmware clears the old timeout", !mes_timeout_seen());
+
+    expect("a later timeout latches again", pipe.submit(100000u) == kIOReturnTimeout && mes_timeout_seen());
+    return fail;
+}
+
 int main() {
     const auto resources = amdgpu::queue_resources();
     unsigned failures = verify_wire_layouts() + verify_mes_init_order() +
                         verify_kcq_add_queue_mqd_mc() + verify_mes_enable_startup_hardening() +
-                        verify_cp_doorbell_ranges_disjoint_page0();
+                        verify_cp_doorbell_ranges_disjoint_page0() +
+                        verify_concurrent_submissions() + verify_submit_timeout();
     // GC 12.0.0 and 12.0.1: two MEC pipes, four queues per pipe.
     // Reserve queue 0 per pipe (pipe 0 queue 0 hosts KCQ), matching Linux amdgpu_mes_get_hqd_mask(2, 4, 1).
     for (unsigned pipe = 0; pipe < 8; ++pipe) {

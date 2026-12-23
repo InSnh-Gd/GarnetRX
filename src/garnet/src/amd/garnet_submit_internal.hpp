@@ -387,6 +387,7 @@ extern Hang             gHang;
 extern Hang             gKcqHang;
 extern G2ResetCounters  gG2Stat;
 extern KcqResetCounters gKcqResetStat;
+extern rdna4native::g2::ResetImpact gResetImpact; // guarded by gHangLock
 extern G5CreditState    gG5State;
 extern uint32_t         gWsSessId;
 
@@ -804,9 +805,12 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
                               const timeline::GpuTimelineOp *sigs, uint32_t nSigs,
                               uint64_t *outSeq);
 IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint64_t *outSeq);
-IOReturn own_wait(Session *s, uint64_t timeoutNs);
+// A non-zero drainDeadlineNs keeps waiting past timeoutNs while the rings make progress.
+IOReturn own_wait(Session *s, uint64_t timeoutNs, uint64_t drainDeadlineNs = 0ull);
 IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
                       const bool *abortFlag = nullptr);
+uint64_t n1c_busy_drain_deadline();
+IOReturn ring_drain(bool compute, uint64_t target, uint64_t deadlineNs, bool suspending = false);
 void     account_retired_gfx(uint64_t retiredSeq, uint64_t nowNs);
 void     account_retired_kcq(uint64_t retiredSeq, uint64_t nowNs);
 void     ring_note_submit_stamp(uint64_t seqno, uint32_t slot, uint64_t nowNs);

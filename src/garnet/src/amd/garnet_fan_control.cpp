@@ -495,12 +495,22 @@ IOReturn execute_od_composite_locked(const OdCompositeDesired &desired, bool *ou
     return kIOReturnSuccess;
 }
 
-IOReturn execute_fan_action_locked(FanAction action, const OdFanCurve &,
-                                   bool *outReadbackOk, bool includePptReset = false) {
-    if (outReadbackOk) *outReadbackOk = true;
-    if (action == FanAction::None) return kIOReturnSuccess;
-    const OdCompositeDesired desired = gArbiter.build_composite_desired(includePptReset);
-    return execute_od_composite_locked(desired, outReadbackOk);
+IOReturn commit_od_locked(const FanArbiter &before, const OdCompositeDesired &desired) {
+    return fan_commit_write(gArbiter, before, [&desired](bool *readbackOk) {
+        return execute_od_composite_locked(desired, readbackOk);
+    });
+}
+
+// Returns a closed client's leased settings to stock. If the SMU is busy the watchdog tries again.
+void release_lease_locked(uint64_t ownerId, bool canWrite) {
+    const FanArbiter before = gArbiter;
+    FanAction action = FanAction::None;
+    bool resetPpt = false;
+    gArbiter.on_client_close(ownerId, canWrite, &action, &resetPpt);
+    if (action == FanAction::None) return;
+    if (fan_write_busy(commit_od_locked(before, gArbiter.build_composite_desired(resetPpt)))) {
+        gArbiter.pendingReleaseOwner = ownerId;
+    }
 }
 
 IOReturn validation_error_to_ioreturn(OdValidationError err) {
@@ -555,6 +565,10 @@ void fan_watchdog_cb(thread_call_param_t, thread_call_param_t) {
                 if (n1c_hung()) {
                     gArbiter.on_power_event(PowerEvent::Hung);
                 } else {
+                    if (canWrite && gArbiter.pendingReleaseOwner != 0ull) {
+                        release_lease_locked(gArbiter.pendingReleaseOwner, canWrite);
+                    }
+                    const FanArbiter before = gArbiter;
                     FanAction action = FanAction::None;
                     OdFanCurve curve {};
                     gArbiter.on_watchdog_tick(nowNs, smuSampleFresh,
@@ -563,9 +577,8 @@ void fan_watchdog_cb(thread_call_param_t, thread_call_param_t) {
                                               vramV, v3.vram_temp_c,
                                               canWrite, &action, &curve);
                     if (action != FanAction::None) {
-                        bool rbOk = true;
-                        const IOReturn kr = execute_fan_action_locked(action, curve, &rbOk);
-                        gArbiter.on_write_result(kr == kIOReturnSuccess, rbOk);
+                        // If the SMU is busy the next tick reaches the same decision again.
+                        (void)commit_od_locked(before, gArbiter.build_composite_desired());
                     }
                 }
                 sync_seqlock_locked();
@@ -715,12 +728,11 @@ void fan_init(IOService *owner, DeviceContext &dev, SMUContext &smu) {
     if (hwOk && bootEnabled) {
         OdCompositeDesired reapply {};
         const bool canWrite = can_write_smu_now(&dev, &smu);
+        const FanArbiter before = gArbiter;
         if (gArbiter.plan_s3_reapply(fan_now_ns(), canWrite, &reapply)) {
-            bool rbOk = true;
-            const IOReturn kr = execute_od_composite_locked(reapply, &rbOk);
-            gArbiter.on_write_result(kr == kIOReturnSuccess, rbOk);
-            FAN_LOG("s3-resume: reapply kr=0x%x readback=%u customCurve=%u zeroEn=%u stopT=%u pptActive=%u ppt=%d%%",
-                    (unsigned)kr, rbOk ? 1u : 0u,
+            const IOReturn kr = commit_od_locked(before, reapply);
+            FAN_LOG("s3-resume: reapply kr=0x%x customCurve=%u zeroEn=%u stopT=%u pptActive=%u ppt=%d%%",
+                    (unsigned)kr,
                     gArbiter.customCurveActive ? 1u : 0u,
                     gArbiter.zeroRpmEnable ? 1u : 0u,
                     gArbiter.zeroRpmStopTempC,
@@ -876,6 +888,7 @@ IOReturn fan_set_request(const RDNA4FanRequest &req, uint32_t source, uint64_t o
     SMUContext    *smu = __atomic_load_n(&gFanSmu, __ATOMIC_ACQUIRE);
     const bool canWrite = can_write_smu_now(dev, smu);
 
+    const FanArbiter before = gArbiter;
     FanAction action = FanAction::None;
     OdFanCurve curve {};
     const bool accepted = gArbiter.request_set(req.mode, req.pct, source, lease, ownerId,
@@ -890,9 +903,7 @@ IOReturn fan_set_request(const RDNA4FanRequest &req, uint32_t source, uint64_t o
 
     IOReturn kr = kIOReturnSuccess;
     if (action != FanAction::None) {
-        bool rbOk = true;
-        kr = execute_fan_action_locked(action, curve, &rbOk);
-        gArbiter.on_write_result(kr == kIOReturnSuccess, rbOk);
+        kr = commit_od_locked(before, gArbiter.build_composite_desired());
     }
 
     arm_or_cancel_watchdog_locked();
@@ -950,6 +961,7 @@ IOReturn od_set_request(const RDNA4OdRequest &req, uint32_t source,
     SMUContext    *smu = __atomic_load_n(&gFanSmu, __ATOMIC_ACQUIRE);
     const bool canWrite = can_write_smu_now(dev, smu);
 
+    const FanArbiter before = gArbiter;
     bool needsWrite = false;
     OdCompositeDesired desired {};
     OdValidationError valErr = OdValidationError::Ok;
@@ -971,9 +983,7 @@ IOReturn od_set_request(const RDNA4OdRequest &req, uint32_t source,
 
     IOReturn kr = kIOReturnSuccess;
     if (needsWrite) {
-        bool rbOk = true;
-        kr = execute_od_composite_locked(desired, &rbOk);
-        gArbiter.on_write_result(kr == kIOReturnSuccess, rbOk);
+        kr = commit_od_locked(before, desired);
     }
 
     arm_or_cancel_watchdog_locked();
@@ -991,15 +1001,7 @@ void fan_on_client_close(uint64_t ownerId) {
     IOLockLock(lk);
     DeviceContext *dev = __atomic_load_n(&gFanDev, __ATOMIC_ACQUIRE);
     SMUContext    *smu = __atomic_load_n(&gFanSmu, __ATOMIC_ACQUIRE);
-    FanAction action = FanAction::None;
-    bool resetPpt = false;
-    gArbiter.on_client_close(ownerId, can_write_smu_now(dev, smu), &action, &resetPpt);
-    if (action != FanAction::None) {
-        OdFanCurve unused {};
-        bool rbOk = true;
-        const IOReturn kr = execute_fan_action_locked(action, unused, &rbOk, resetPpt);
-        gArbiter.on_write_result(kr == kIOReturnSuccess, rbOk);
-    }
+    release_lease_locked(ownerId, can_write_smu_now(dev, smu));
     arm_or_cancel_watchdog_locked();
     sync_seqlock_locked();
     publish_registry_locked();

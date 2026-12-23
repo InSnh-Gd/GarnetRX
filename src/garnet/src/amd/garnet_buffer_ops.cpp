@@ -334,9 +334,21 @@ IOReturn ensure_clear_pt_locked() {
     return kIOReturnSuccess;
 }
 
+// The clear job may still be queued, so its command buffer and page table must stay as they
+// are. Leak them and let the next clear build new ones.
+void abandon_clear_pt_locked() {
+    gClearInited          = false;
+    gClearIbVram          = VRAMAllocation {};
+    gClearSess.rootPa     = 0ull;
+    gClearSess.nblk       = 0u;
+    gClearSess.ptPages    = 0u;
+    AMDGPU_LOG("native", "clear job unconfirmed: page table and command buffer retained");
+}
+
 IOReturn grab_clear_vmid(uint32_t *outVmid) {
     if (!outVmid) return kIOReturnBadArgument;
     *outVmid = 0u;
+    const uint64_t drainDeadlineNs = n1c_busy_drain_deadline();
     for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
         rdna4vmid::Grant grant {};
         rdna4vmid::Result gr = rdna4vmid::Result::Busy;
@@ -368,8 +380,7 @@ IOReturn grab_clear_vmid(uint32_t *outVmid) {
         // All pooled VMIDs busy: wait for current GFX submissions to retire and retry.
         const uint64_t target = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
         if (target > gfx_seq_read()) {
-            uint64_t ret = 0ull;
-            const IOReturn wrc = wait_gfx_seq(target, kWaitCapNs, &ret);
+            const IOReturn wrc = ring_drain(false, target, drainDeadlineNs);
             if (wrc != kIOReturnSuccess) return wrc;
         } else {
             IOSleep(1);
@@ -471,8 +482,7 @@ IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc) {
         const IOReturn subRc = ring_submit_kernel(vmid, kBufferIbVa, nDw * 4u, &seq);
         IOReturn waitRc = subRc;
         if (subRc == kIOReturnSuccess) {
-            uint64_t retired = 0ull;
-            waitRc = wait_gfx_seq(seq, kWaitCapNs, &retired);
+            waitRc = ring_drain(false, seq, n1c_busy_drain_deadline());
         }
         if (waitRc != kIOReturnSuccess) {
             // Quarantine VMID on submit/wait timeout so no future session reuses an in-flight VMID.
@@ -481,6 +491,8 @@ IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc) {
                 PtMem mem{ &gClearSess };
                 pt_unmap(gClearSess.rootPa, dstVa, chunkPages, mem);
                 storeFence();
+            } else {
+                abandon_clear_pt_locked();
             }
             {
                 ScopedLock vl(gVmidLock);

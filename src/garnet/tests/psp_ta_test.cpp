@@ -23,6 +23,8 @@ void mock_psp_service_hook();
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace amdgpu {
@@ -428,15 +430,72 @@ struct MockPspHardware {
             }
             write_le32(bar0.data() + psp.cmdVramOff + amdgpu::psp_ta::kPspGfxRespOffset, status);
             write_le32(bar0.data() + psp.cmdVramOff + amdgpu::psp_ta::kPspGfxRespSessionOff, outSid);
+            if (cmd.hdr.cmd_id == amdgpu::PSPGfxCmd::LOAD_IP_FW) {
+                // Placement address: derived from the source address so callers can tell answers apart.
+                uint32_t src[2] {};
+                std::memcpy(src, bar0.data() + psp.cmdVramOff + sizeof(amdgpu::psp_ta::PspGfxCmdHeader), sizeof(src));
+                write_le32(bar0.data() + psp.cmdVramOff + 864u + 8u, src[0] + 0x100u);
+                write_le32(bar0.data() + psp.cmdVramOff + 864u + 12u, src[1]);
+            }
             write_le32(bar0.data() + psp.fenceVramOff, fenceVal);
         }
     }
 };
 
 MockPspHardware *gActiveMockPsp = nullptr;
+std::mutex gMockPspMutex;
 
 void mock_psp_service_hook() {
-    if (gActiveMockPsp) gActiveMockPsp->service();
+    {
+        std::lock_guard<std::mutex> firmware(gMockPspMutex);
+        if (gActiveMockPsp) gActiveMockPsp->service();
+    }
+    std::this_thread::yield();
+}
+
+// Content protection loads and unloads its TA while a video engine reloads its firmware.
+void test_concurrent_ta_and_firmware_loads() {
+    using namespace amdgpu;
+    using namespace amdgpu::psp_ta;
+
+    MockPspHardware hw(2u);
+    gActiveMockPsp = &hw;
+    check(psp_init(hw.dev, hw.psp) == kIOReturnSuccess && psp_adopt_sos_alive(hw.dev, hw.psp) == kIOReturnSuccess &&
+          psp_ring_create(hw.dev, hw.psp) == kIOReturnSuccess && psp_setup_tmr(hw.dev, hw.psp) == kIOReturnSuccess,
+          "PSP ring for concurrent callers is ready");
+    const auto container = make_ta_container_v2({
+        { static_cast<uint32_t>(TaFwType::Hdcp), 0x17000053u, make_signed_ta_blob(8192u, 256u, true, true, 0xA1u) },
+    });
+    const uint64_t shmem = hw.kVramMcBase + 0x00410000ull;
+
+    constexpr unsigned kRounds = 200u;
+    unsigned taOk = 0u, fwOk = 0u;
+    std::thread ta([&] {
+        for (unsigned i = 0u; i < kRounds; ++i) {
+            uint32_t sid = 0u;
+            if (psp_ta_load(hw.dev, hw.psp, TaFwType::Hdcp, container.data(), container.size(), shmem,
+                            kTaHdcpSharedMemBytes, &sid, nullptr) != kIOReturnSuccess) continue;
+            const bool idOk = sid == 0x4000u + i;
+            if (psp_ta_unload(hw.dev, hw.psp, TaFwType::Hdcp) == kIOReturnSuccess && idOk) ++taOk;
+        }
+    });
+    std::thread video([&] {
+        for (unsigned i = 0u; i < kRounds; ++i) {
+            const uint32_t type = (i & 1u) ? PSPGfxFwType::VCN1_RAM : PSPGfxFwType::VCN0_RAM;
+            const uint64_t src  = hw.kVramMcBase + 0x00500000ull + i * 0x1000ull;
+            if (psp_load_ip_fw(hw.dev, hw.psp, src, 4096u, type) == kIOReturnSuccess &&
+                hw.psp.tmr_fw_addr_by_type[type] == src + 0x100ull) ++fwOk;
+        }
+    });
+    ta.join();
+    video.join();
+    if (taOk != kRounds || fwOk != kRounds) {
+        std::fprintf(stderr, "  TA rounds %u/%u, firmware loads %u/%u\n", taOk, kRounds, fwOk, kRounds);
+    }
+    check(taOk == kRounds && fwOk == kRounds, "each PSP caller reads the answer to its own command");
+    check(!hw.psp.ringUnconfirmed && hw.cmds.size() == 3u * kRounds,
+          "no PSP command is lost or left without its fence");
+    gActiveMockPsp = nullptr;
 }
 
 void test_wired_psp_v14_ta_lifecycle(uint8_t pspMinor, const char *skuTag) {
@@ -594,6 +653,7 @@ int main(int argc, char **argv) {
     test_session_lifecycle_and_s3_order();
     test_wired_psp_v14_ta_lifecycle(2u, "Navi44");
     test_wired_psp_v14_ta_lifecycle(3u, "Navi48");
+    test_concurrent_ta_and_firmware_loads();
     test_optional_real_ta_blobs(argc, argv);
 
     std::printf("psp_ta_test: %d passed, %d failed\n", gPassed, gFailed);

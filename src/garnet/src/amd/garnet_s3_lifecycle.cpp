@@ -481,7 +481,7 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
     }
 
     // Close the user-client barrier and drain queues.
-    const IOReturn brc = n1c_pm_begin_suspend(*ctl.bringup, 2000u);
+    const IOReturn brc = n1c_pm_begin_suspend(*ctl.bringup, 2000u, /*waitWhileBusy=*/false);
     if (brc != kIOReturnSuccess) {
         ctl.hysteresis.reset();
         return;

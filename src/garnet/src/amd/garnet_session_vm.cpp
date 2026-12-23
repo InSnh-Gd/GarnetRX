@@ -125,6 +125,7 @@ Hang             gHang         {};
 Hang             gKcqHang      {};
 G2ResetCounters  gG2Stat       {};
 KcqResetCounters gKcqResetStat {};
+rdna4native::g2::ResetImpact gResetImpact {};
 G5CreditState    gG5State      {};
 uint32_t         gWsSessId     { 0u };
 
@@ -1280,12 +1281,13 @@ void n1c_close(const N1cRef &ref, const char *how) {
     const uint32_t sessId = s->id;
 
     // 1. Wait for this session's in-flight GFX/KCQ/SDMA work to retire before tearing down VM.
-    IOReturn idleRc = own_wait(s, kWaitCapNs);
+    const uint64_t drainDeadlineNs = n1c_busy_drain_deadline();
+    IOReturn idleRc = own_wait(s, kWaitCapNs, drainDeadlineNs);
     // A successful queue reset reports a timeout to the original waiter. Only
     // release backing after checking the retirement watermarks and other engines.
     if (idleRc == kIOReturnTimeout && !n1c_hung() &&
         s->lastGfxSeq <= gfx_seq_read() && s->lastKcqSeq <= kcq_seq_read()) {
-        idleRc = own_wait(s, kWaitCapNs);
+        idleRc = own_wait(s, kWaitCapNs, drainDeadlineNs);
     }
     bool mustLeak = n1c_hung() || (idleRc != kIOReturnSuccess);
     const uint64_t sessTok = (static_cast<uint64_t>(slot) << 32) | static_cast<uint64_t>(sessId);
@@ -1938,7 +1940,7 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             IOLockUnlock(s->lock);
             return kIOReturnNotFound;
         }
-        const IOReturn wrc = own_wait(s, kWaitCapNs);
+        const IOReturn wrc = own_wait(s, kWaitCapNs, n1c_busy_drain_deadline());
         if (wrc != kIOReturnSuccess) {
             IOLockUnlock(s->lock);
             return wrc;
@@ -1974,7 +1976,7 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             return kIOReturnNoResources;
         }
         if (plan.overlapping > 0u) {
-            const IOReturn wrc = own_wait(s, kWaitCapNs);
+            const IOReturn wrc = own_wait(s, kWaitCapNs, n1c_busy_drain_deadline());
             if (wrc != kIOReturnSuccess) {
                 IOLockUnlock(s->lock);
                 return wrc;
@@ -2008,7 +2010,7 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             return kIOReturnNoResources;
         }
         if (plan.overlapping > 0u) {
-            const IOReturn wrc = own_wait(s, kWaitCapNs);
+            const IOReturn wrc = own_wait(s, kWaitCapNs, n1c_busy_drain_deadline());
             if (wrc != kIOReturnSuccess) {
                 IOLockUnlock(s->lock);
                 return wrc;
@@ -2113,6 +2115,10 @@ IOReturn n1c_pm_wait_for_open() {
 }
 
 IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
+    return n1c_pm_begin_suspend(ctx, drainTimeoutMs, /*waitWhileBusy=*/true);
+}
+
+IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs, bool waitWhileBusy) {
     if (!gPmBarrier.begin_drain()) return kIOReturnBusy;
 
     const uint64_t deadlineNs = n1c_now_ns() + static_cast<uint64_t>(drainTimeoutMs) * 1000000ull;
@@ -2131,11 +2137,16 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
         return kIOReturnAborted;
     }
 
-    // Drain GFX, KCQ, and VCN queues while barrier prevents new user submits.
+    // Drain GFX, KCQ, and VCN queues while barrier prevents new user submits. Jobs already
+    // queued may need longer than one capped wait: a system sleep lets them finish.
+    const uint64_t busyDeadlineNs = waitWhileBusy ? n1c_busy_drain_deadline() : 0ull;
+    const uint64_t drainNs = static_cast<uint64_t>(drainTimeoutMs) * 1000000ull;
     const uint64_t gfxTarget = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
     if (gfxTarget > gfx_seq_read()) {
         uint64_t retired = 0ull;
-        const IOReturn rc = wait_gfx_seq(gfxTarget, static_cast<uint64_t>(drainTimeoutMs) * 1000000ull, &retired);
+        const IOReturn rc = waitWhileBusy
+            ? ring_drain(false, gfxTarget, busyDeadlineNs, /*suspending=*/true)
+            : wait_gfx_seq(gfxTarget, drainNs, &retired);
         if (rc != kIOReturnSuccess) {
             (void)gPmBarrier.abort_drain();
             n1c_pm_wake_waiters();
@@ -2145,7 +2156,9 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
     const uint64_t kcqTarget = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
     if (kcqTarget > kcq_seq_read()) {
         uint64_t retired = 0ull;
-        const IOReturn rc = kcq_wait(kcqTarget, static_cast<uint64_t>(drainTimeoutMs) * 1000000ull, &retired);
+        const IOReturn rc = waitWhileBusy
+            ? ring_drain(true, kcqTarget, busyDeadlineNs, /*suspending=*/true)
+            : kcq_wait(kcqTarget, drainNs, &retired);
         if (rc != kIOReturnSuccess) {
             (void)gPmBarrier.abort_drain();
             n1c_pm_wake_waiters();
@@ -3114,7 +3127,8 @@ IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
         if (rc == kIOReturnSuccess && !lateFaulted &&
             (gMesUmq.hasQueue(tok, out->queue_id) || gMesUmq.sessionHasLeakedQueue(tok))) {
             sr->umqPins[pinIdx].queue_id = out->queue_id;
-        } else if (!lateFaulted) {
+        } else if (!lateFaulted && !gMesUmq.sessionHasLeakedQueue(tok)) {
+            // After an unanswered request MES may still use these BOs, so they stay pinned until close.
             umq_unpin_slot_locked(sr, pinIdx);
         }
         IOLockUnlock(sr->lock);

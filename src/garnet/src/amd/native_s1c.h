@@ -124,6 +124,9 @@ IOReturn n1c_sdma_copy_tiled_locked(BringupContext &ctx, const SDMATiledSubWindo
 
 // ---- Diagnostic verbs (G1/G2/G4/G5 + app selector stats) -------------------
 IOReturn n1c_g1_verb(uint32_t action, uint64_t arg, BringupContext &ctx, uint64_t *o);
+// Pages: 0 reset counters, 1 ring progress, 2 jobs dropped by resets, and from
+// kResetImpactSlotPage on the same per session slot.
+constexpr uint64_t kResetImpactSlotPage = 0x100ull;
 IOReturn n1c_g2_stat(uint64_t page, uint64_t *o);
 IOReturn n1c_app_verb(uint64_t arg, uint64_t *o);
 IOReturn n1c_app_deny_verb(uint64_t arg, uint64_t *o);
@@ -148,6 +151,9 @@ void     n1c_compute_telemetry_detail(uint64_t *kcqWaits, uint64_t *kcqTimeouts,
                                       uint64_t *gfxEmitted, uint64_t *gfxRetired);
 
 // ---- S3 / Runtime-PM lifecycle hooks (called by garnet_s3_lifecycle.cpp) ---
+// waitWhileBusy lets queued jobs finish as long as the rings make progress. Runtime power
+// management passes false: a busy GPU is not idle. The two-argument form passes true.
+IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs, bool waitWhileBusy);
 using N1cPmWakeFn = IOReturn (*)(void *ctx);
 void     n1c_pm_set_runtime_wake(N1cPmWakeFn fn, void *ctx);
 void     n1c_pm_activity_snapshot(const BringupContext *ctx, uint32_t *computeBusy, uint32_t *vcnBusy, uint32_t *otherBusy);
