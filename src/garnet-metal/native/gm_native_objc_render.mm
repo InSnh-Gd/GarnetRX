@@ -1083,7 +1083,10 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         for (uint32_t i = 0u; i < maxLayouts; ++i) {
             MTLVertexBufferLayoutDescriptor *ld = vd.layouts[i];
             if (!ld || ld.stride == 0) continue;
-            copts.vertex_descriptor.layouts[i].stride = static_cast<uint32_t>(ld.stride);
+            const bool dynamicStride = ld.stride == MTLBufferLayoutStrideDynamic;
+            copts.vertex_descriptor.layouts[i].dynamic_stride = dynamicStride;
+            copts.vertex_descriptor.layouts[i].stride =
+                dynamicStride ? 0u : static_cast<uint32_t>(ld.stride);
             copts.vertex_descriptor.layouts[i].step_rate = static_cast<uint32_t>(ld.stepRate);
             switch (ld.stepFunction) {
             case MTLVertexStepFunctionConstant:

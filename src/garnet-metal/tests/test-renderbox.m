@@ -40,7 +40,8 @@ int main(int argc, const char *argv[]) {
                 printf("FAIL bundle load %s\n", error.description.UTF8String); return 1;
             }
             device = [[objc_getClass("GarnetDevice") alloc] init];
-            ((void(*)(id,SEL))objc_msgSend)(device, sel_getUid("initLimits"));
+            if ([(id)device respondsToSelector:sel_getUid("initLimits")])
+                ((void(*)(id,SEL))objc_msgSend)(device, sel_getUid("initLimits"));
         }
         if (!device) { puts("FAIL Metal device unavailable"); return 1; }
         printf("INFO device %s\n", device.name.UTF8String);

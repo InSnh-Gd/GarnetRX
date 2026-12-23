@@ -28,7 +28,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     NSError *error = nil;
     if (![[NSBundle bundleWithPath:@(argv[1])] loadAndReturnError:&error]) fail(error.description);
     id<MTLDevice> device = [[objc_getClass("GarnetDevice") alloc] init];
-    ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+    if ([(id)device respondsToSelector:sel_registerName("initLimits")])
+        ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
     id<MTLCommandQueue> queue = [device newCommandQueue];
     const NSUInteger width = 330, height = 32, stride = 2816;
     IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{

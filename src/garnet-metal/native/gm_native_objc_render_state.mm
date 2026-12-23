@@ -1,0 +1,348 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_objc_render_state.mm - Render encoder range setters, dynamic
+ * state, store actions, barriers, residency and debug groups.
+ */
+#import "gm_native_objc_render_encoder_internal.h"
+#import "gm_native_objc_heap.h"
+#import "gm_native_objc_sparse.h"
+#import "gm_native_objc_texture.h"
+
+using gm::native::mtl::make_native_objc_error;
+using gm::native::mtl::kMaxBufferBindings;
+using gm::native::render_detail::RecordedDraw;
+
+@implementation GarnetNativeRenderCommandEncoder (State)
+
+- (void)gmFail:(NSString *)reason {
+    [_cmdBuf gmRecordEncodeError:make_native_objc_error(5, reason)];
+}
+
+- (BOOL)gmValidRange:(NSRange)range limit:(NSUInteger)limit {
+    if (range.location <= limit && range.length <= limit - range.location) return YES;
+    [self gmFail:@"render binding range out of bounds"];
+    return NO;
+}
+
+/* ---- Range setters ---- */
+
+#define GM_BUFFER_RANGE(SEL_NAME, SINGLE)                                                     \
+    -(void)SEL_NAME:(const id __unsafe_unretained *)buffers                                  \
+            offsets:(const NSUInteger *)offsets withRange:(NSRange)range {                    \
+        if (_ended || ![self gmValidRange:range limit:kMaxBufferBindings]) return;            \
+        for (NSUInteger i = 0; i < range.length; ++i)                                         \
+            [self SINGLE:buffers ? buffers[i] : nil                                           \
+                  offset:offsets ? offsets[i] : 0 atIndex:range.location + i];                \
+    }
+GM_BUFFER_RANGE(setVertexBuffers, setVertexBuffer)
+GM_BUFFER_RANGE(setFragmentBuffers, setFragmentBuffer)
+#undef GM_BUFFER_RANGE
+
+#define GM_OBJECT_RANGE(SEL_NAME, SINGLE, LIMIT)                                              \
+    -(void)SEL_NAME:(const id __unsafe_unretained *)objects withRange:(NSRange)range {        \
+        if (_ended || ![self gmValidRange:range limit:LIMIT]) return;                         \
+        for (NSUInteger i = 0; i < range.length; ++i)                                         \
+            [self SINGLE:objects ? objects[i] : nil atIndex:range.location + i];              \
+    }
+GM_OBJECT_RANGE(setVertexTextures, setVertexTexture, gm::native::mtl::kGfx12MaxTexBindings)
+GM_OBJECT_RANGE(setFragmentTextures, setFragmentTexture, gm::native::mtl::kGfx12MaxTexBindings)
+GM_OBJECT_RANGE(setVertexSamplerStates, setVertexSamplerState, gm::native::mtl::kGfx12MaxSamplerBindings)
+GM_OBJECT_RANGE(setFragmentSamplerStates, setFragmentSamplerState, gm::native::mtl::kGfx12MaxSamplerBindings)
+#undef GM_OBJECT_RANGE
+
+#define GM_TABLE_RANGE(SEL_NAME, SINGLE)                                                      \
+    -(void)SEL_NAME:(const id __unsafe_unretained *)tables withBufferRange:(NSRange)range {   \
+        if (_ended || ![self gmValidRange:range limit:kMaxBufferBindings]) return;            \
+        for (NSUInteger i = 0; i < range.length; ++i)                                         \
+            [self SINGLE:tables ? tables[i] : nil atBufferIndex:range.location + i];          \
+    }
+GM_TABLE_RANGE(setObjectVisibleFunctionTables, setObjectVisibleFunctionTable)
+GM_TABLE_RANGE(setObjectIntersectionFunctionTables, setObjectIntersectionFunctionTable)
+GM_TABLE_RANGE(setMeshVisibleFunctionTables, setMeshVisibleFunctionTable)
+GM_TABLE_RANGE(setMeshIntersectionFunctionTables, setMeshIntersectionFunctionTable)
+#undef GM_TABLE_RANGE
+
+/* ---- Sampler LOD clamp and bias ---- */
+
+#define GM_SAMPLER_LOD(STAGE)                                                                 \
+    -(void)set##STAGE##SamplerState:(id)sampler lodMinClamp:(float)lodMin                     \
+                        lodMaxClamp:(float)lodMax atIndex:(NSUInteger)index {                 \
+        [self set##STAGE##SamplerState:gm_sampler_with_lod(sampler, lodMin, lodMax, nullptr)  \
+                               atIndex:index];                                                \
+    }                                                                                         \
+    -(void)set##STAGE##SamplerStates:(const id __unsafe_unretained *)samplers                 \
+                       lodMinClamps:(const float *)mins lodMaxClamps:(const float *)maxs      \
+                          withRange:(NSRange)range {                                          \
+        if (_ended || ![self gmValidRange:range limit:gm::native::mtl::kGfx12MaxSamplerBindings]) \
+            return;                                                                           \
+        for (NSUInteger i = 0; i < range.length; ++i)                                         \
+            [self set##STAGE##SamplerState:samplers ? samplers[i] : nil                       \
+                               lodMinClamp:mins ? mins[i] : 0.0f                              \
+                               lodMaxClamp:maxs ? maxs[i] : FLT_MAX                           \
+                                   atIndex:range.location + i];                               \
+    }
+GM_SAMPLER_LOD(Vertex)
+GM_SAMPLER_LOD(Fragment)
+GM_SAMPLER_LOD(Object)
+GM_SAMPLER_LOD(Mesh)
+#undef GM_SAMPLER_LOD
+
+- (void)setVertexSamplerState:(id)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax
+                      lodBias:(float)bias atIndex:(NSUInteger)index {
+    [self setVertexSamplerState:gm_sampler_with_lod(sampler, lodMin, lodMax, &bias) atIndex:index];
+}
+- (void)setFragmentSamplerState:(id)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax
+                        lodBias:(float)bias atIndex:(NSUInteger)index {
+    [self setFragmentSamplerState:gm_sampler_with_lod(sampler, lodMin, lodMax, &bias) atIndex:index];
+}
+
+/* ---- Dynamic vertex strides ---- */
+
+- (BOOL)gmSetVertexStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    if (_ended || ![self gmValidStageBufferIndex:index]) return NO;
+    if (stride == MTLAttributeStrideStatic) stride = 0;
+    if (stride > UINT32_MAX) {
+        [self gmFail:@"vertex attribute stride out of range"];
+        return NO;
+    }
+    _vsStrides[index] = static_cast<uint32_t>(stride);
+    ++_vsBindVer;
+    return YES;
+}
+- (void)setVertexBuffer:(id)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride
+                atIndex:(NSUInteger)index {
+    if ([self gmSetVertexStride:stride atIndex:index])
+        [self setVertexBuffer:buffer offset:offset atIndex:index];
+}
+- (void)setVertexBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride
+                      atIndex:(NSUInteger)index {
+    if ([self gmSetVertexStride:stride atIndex:index])
+        [self setVertexBufferOffset:offset atIndex:index];
+}
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length
+       attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    if ([self gmSetVertexStride:stride atIndex:index])
+        [self setVertexBytes:bytes length:length atIndex:index];
+}
+- (void)setVertexBuffers:(const id __unsafe_unretained *)buffers offsets:(const NSUInteger *)offsets
+        attributeStrides:(const NSUInteger *)strides withRange:(NSRange)range {
+    if (_ended || ![self gmValidRange:range limit:kMaxBufferBindings]) return;
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setVertexBuffer:buffers ? buffers[i] : nil offset:offsets ? offsets[i] : 0
+              attributeStride:strides ? strides[i] : 0 atIndex:range.location + i];
+}
+
+/* ---- Rasterizer state ---- */
+
+- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
+    if (_ended) return;
+    _raster.depth_bias_constant = depthBias;
+    _raster.depth_bias_slope = slopeScale;
+    _raster.depth_bias_clamp = clamp;
+    _raster.depth_bias_enable = depthBias != 0.0f || slopeScale != 0.0f;
+}
+- (void)setClipMode:(NSUInteger)mode { [self setDepthClipMode:(MTLDepthClipMode)mode]; }
+- (void)setDepthClipModeSPI:(NSUInteger)mode { [self setDepthClipMode:(MTLDepthClipMode)mode]; }
+- (void)setTriangleFrontFillMode:(MTLTriangleFillMode)front backFillMode:(MTLTriangleFillMode)back {
+    if (_ended) return;
+    [self setTriangleFillMode:front];
+    _raster.split_fill_mode = true;
+    _raster.fill_mode_back = static_cast<gm_native_fill_mode_t>(back);
+}
+- (void)setLineWidth:(float)width {
+    if (_ended) return;
+    _raster.line_width_px = width > 0.0f ? std::min(width, 8191.0f) : 1.0f;
+}
+- (void)setPointSize:(float)size {
+    if (_ended) return;
+    _raster.point_size_px = size > 0.0f ? std::min(size, 511.0f) : 1.0f;
+}
+- (void)setProvokingVertexMode:(NSUInteger)mode {
+    if (_ended) return;
+    _raster.provoking_vertex = mode ? GM_NATIVE_PROVOKING_LAST : GM_NATIVE_PROVOKING_FIRST;
+}
+- (void)setViewportTransformEnabled:(BOOL)enabled {
+    if (_ended) return;
+    _raster.viewport_transform_disabled = !enabled;
+}
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled {
+    [self setPrimitiveRestartEnabled:enabled index:0xFFFFFFFFu];
+}
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index {
+    if (_ended) return;
+    _restartOverride = true;
+    _restartEnabled = enabled;
+    _restartIndex = static_cast<uint32_t>(index);
+}
+
+/* SPI hints with no rendering effect (the older backend ignores them as well). */
+- (NSUInteger)getType { return 0; }
+- (void)enableNullBufferBinds:(BOOL)enable { (void)enable; }
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+- (void)setDepthCleared {}
+- (void)setStencilCleared {}
+- (void)setAlphaTestReferenceValue:(float)value { (void)value; }
+
+/* ---- Barriers ---- */
+
+- (void)gmRecordBarrier {
+    if (_ended) return;
+    _pools->draws.emplace_back();
+    RecordedDraw &d = _pools->draws.back();
+    d.retainedBuffers = _pools->bufPool.begin_slice();
+    d.call.kind = gm::native::NativeGfxDrawKind::Barrier;
+}
+- (void)textureBarrier { [self gmRecordBarrier]; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after
+                  beforeStages:(MTLRenderStages)before {
+    (void)scope; (void)after; (void)before;
+    [self gmRecordBarrier];
+}
+- (void)memoryBarrierWithResources:(const id __unsafe_unretained *)resources count:(NSUInteger)count
+                       afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+    (void)after; (void)before;
+    if (count && !resources) {
+        [self gmFail:@"memoryBarrierWithResources NULL array"];
+        return;
+    }
+    [self gmRecordBarrier];
+}
+
+/* ---- Residency ---- */
+
+- (void)useHeap:(id)heap {
+    if (_ended || !heap) return;
+    if ((![heap isKindOfClass:GarnetNativeHeap.class] &&
+         ![heap isKindOfClass:GarnetNativeSparseHeap.class]) || [heap device] != (id)self.device) {
+        [self gmFail:@"useHeap requires a heap of this device"];
+        return;
+    }
+    [_cmdBuf gmRetainInFlight:heap];
+}
+- (void)useHeap:(id)heap stages:(MTLRenderStages)stages { (void)stages; [self useHeap:heap]; }
+- (void)useHeaps:(const id __unsafe_unretained *)heaps count:(NSUInteger)count {
+    if (count && !heaps) {
+        [self gmFail:@"useHeaps NULL array"];
+        return;
+    }
+    for (NSUInteger i = 0; i < count; ++i) [self useHeap:heaps[i]];
+}
+- (void)useHeaps:(const id __unsafe_unretained *)heaps count:(NSUInteger)count
+          stages:(MTLRenderStages)stages {
+    (void)stages;
+    [self useHeaps:heaps count:count];
+}
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+    (void)stages;
+    [self useResource:resource usage:usage];
+}
+- (void)useResources:(const id __unsafe_unretained *)resources count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+    (void)stages;
+    [self useResources:resources count:count usage:usage];
+}
+
+/* ---- Deferred store actions and late resolve targets ---- */
+
+- (void)gmUpdateColorResolve:(NSUInteger)index {
+    RecordedColorTarget &c = _colors[index];
+    c.needsResolve = c.resolveTexture &&
+                     (c.storeAction == MTLStoreActionMultisampleResolve ||
+                      c.storeAction == MTLStoreActionStoreAndMultisampleResolve);
+}
+- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
+    if (_ended) return;
+    if (index >= gm::native::mtl::kGfx12MaxColorTargets || !_colors[index].enabled ||
+        action > MTLStoreActionCustomSampleDepthStore) {
+        [self gmFail:@"setColorStoreAction needs a bound colour attachment and a valid action"];
+        return;
+    }
+    _colors[index].storeAction = action;
+    [self gmUpdateColorResolve:index];
+}
+- (void)setDepthStoreAction:(MTLStoreAction)action {
+    if (_ended) return;
+    if (!_depthTex) {
+        [self gmFail:@"setDepthStoreAction needs a depth attachment"];
+        return;
+    }
+    _depthStore = action;
+}
+- (void)setStencilStoreAction:(MTLStoreAction)action {
+    if (_ended) return;
+    if (!_stencilTex) {
+        [self gmFail:@"setStencilStoreAction needs a stencil attachment"];
+        return;
+    }
+    _stencilStore = action;
+}
+/* The only option is custom sample positions for depth, which the store already preserves. */
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index {
+    (void)options; (void)index;
+}
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options { (void)options; }
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options { (void)options; }
+
+- (void)setColorResolveTexture:(id)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)plane
+                         level:(NSUInteger)level yInvert:(BOOL)yInvert atIndex:(NSUInteger)index {
+    (void)plane;
+    if (_ended) return;
+    if (index >= gm::native::mtl::kGfx12MaxColorTargets || !_colors[index].enabled) {
+        [self gmFail:@"setColorResolveTexture needs a bound colour attachment"];
+        return;
+    }
+    RecordedColorTarget &c = _colors[index];
+    if (texture && ![self gmValidResolveTarget:texture level:level slice:slice source:c.texture])
+        return;
+    c.resolveTexture = static_cast<GarnetNativeTexture *>(texture);
+    c.resolveLevel = level;
+    c.resolveSlice = slice;
+    _colorResolveYInvert[index] = yInvert;
+    /* Setting a target on a merged pass is how GL blits request the resolve. */
+    if (texture && c.storeAction == MTLStoreActionStore)
+        c.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+    else if (texture && c.storeAction == MTLStoreActionDontCare)
+        c.storeAction = MTLStoreActionMultisampleResolve;
+    [self gmUpdateColorResolve:index];
+}
+- (void)setColorResolveTexture:(id)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)plane
+                         level:(NSUInteger)level atIndex:(NSUInteger)index {
+    [self setColorResolveTexture:texture slice:slice depthPlane:plane level:level yInvert:NO
+                         atIndex:index];
+}
+
+#define GM_DS_RESOLVE(NAME, SOURCE, RESOLVE, STORE)                                           \
+    -(void)set##NAME##ResolveTexture:(id)texture slice:(NSUInteger)slice                      \
+                          depthPlane:(NSUInteger)plane level:(NSUInteger)level                \
+                             yInvert:(BOOL)yInvert {                                          \
+        (void)plane;                                                                          \
+        if (_ended) return;                                                                   \
+        if (!SOURCE) {                                                                        \
+            [self gmFail:@"resolve texture set without a matching attachment"];               \
+            return;                                                                           \
+        }                                                                                     \
+        if (texture && ![self gmValidResolveTarget:texture level:level slice:slice source:SOURCE]) \
+            return;                                                                           \
+        RESOLVE.texture = static_cast<GarnetNativeTexture *>(texture);                        \
+        RESOLVE.level = level;                                                                \
+        RESOLVE.slice = slice;                                                                \
+        RESOLVE.yInvert = yInvert;                                                            \
+        if (texture && STORE == MTLStoreActionStore) STORE = MTLStoreActionStoreAndMultisampleResolve; \
+        else if (texture && STORE == MTLStoreActionDontCare) STORE = MTLStoreActionMultisampleResolve; \
+    }                                                                                         \
+    -(void)set##NAME##ResolveTexture:(id)texture slice:(NSUInteger)slice                      \
+                          depthPlane:(NSUInteger)plane level:(NSUInteger)level {              \
+        [self set##NAME##ResolveTexture:texture slice:slice depthPlane:plane level:level yInvert:NO]; \
+    }
+GM_DS_RESOLVE(Depth, _depthTex, _depthResolve, _depthStore)
+GM_DS_RESOLVE(Stencil, _stencilTex, _stencilResolve, _stencilStore)
+#undef GM_DS_RESOLVE
+
+/* Debug groups only label captures; there is no GPU capture consumer. */
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(NSString *)string { (void)string; }
+
+@end

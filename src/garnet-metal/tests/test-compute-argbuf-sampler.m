@@ -83,7 +83,8 @@ int main(int argc, const char *argv[]) {
             if (![[NSBundle bundleWithPath:@(argv[1])] loadAndReturnError:&loadError])
                 fail(loadError.localizedDescription ?: @"bundle load failed");
             device = [[objc_getClass("GarnetDevice") alloc] init];
-            if (device) ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
+            if (device) if ([(id)device respondsToSelector:sel_registerName("initLimits")])
+                ((void (*)(id, SEL))objc_msgSend)(device, sel_registerName("initLimits"));
         }
         if (!device) fail(@"Metal device unavailable");
         printf("ARGBUF_SAMPLER_BACKEND mode=%s device=%s\n", reference ? "reference" : live ? "live" : "vm-mock",
