@@ -568,6 +568,30 @@ inline DpWakeResult dpStreamWake(const rdna4modeset::Hw &hw,
 	return res;
 }
 
+// ---- Primary DPMS OFF ordering ----
+enum class PrimaryOffResult : uint32_t {
+	Off         = 0u, // at the gate: go ahead; as the final result: the output is blanked
+	Unsupported = 1u, // this output cannot be blanked; nothing was touched
+	Busy        = 2u, // display lease not available at the gate; nothing was touched
+	Failed      = 3u, // blanking failed after quiescing; restore() has run
+};
+
+inline PrimaryOffResult primary_dpms_off_gate(OutputKind kind) {
+	return can_hw_dpms_kind(kind) ? PrimaryOffResult::Off : PrimaryOffResult::Unsupported;
+}
+
+// gate() must not change any state. quiesce() stops what depends on the output, blank() blanks it
+// and drops every lock it took before returning, restore() undoes quiesce().
+template <class Gate, class Quiesce, class Blank, class Restore>
+inline PrimaryOffResult run_primary_dpms_off(Gate gate, Quiesce quiesce, Blank blank, Restore restore) {
+	const PrimaryOffResult admitted = gate();
+	if (admitted != PrimaryOffResult::Off) return admitted;
+	quiesce();
+	if (blank()) return PrimaryOffResult::Off;
+	restore();
+	return PrimaryOffResult::Failed;
+}
+
 // ---- HDMI TMDS stream DPMS off / wake (fail-closed on unproven HDMI 2.1 FRL) ----
 // Blank HDMI TMDS DIG FE/FIFO, disconnect BE-to-FE and FE SYMCLK, and disable PHY
 // via DMUB DIG1_TRANSMITTER_CONTROL (connObjId=0x0C, mode=2, lanenum=4).

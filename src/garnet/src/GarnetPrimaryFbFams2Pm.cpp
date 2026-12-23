@@ -1081,91 +1081,129 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                                      : 0u;
 
         if (blank) {
-            if (fActiveOutput.isDp) {
-                rdna4dcn::ddc_aux_set_dpms_blanked(static_cast<uint8_t>(fAuxInst), true);
-            }
-            garnet_ddc_on_dpms(0u, true);
-            garnet::dcn::sharedDisplayHdcpController().onDpmsBlank(0u);
-            // Pause HW VBL + drain callbacks, suspend cursor, disarm FAMS2, then blank stream & PHY.
-            syncHardwareVbl(false, drv);
-            vblDispatchDrain();
-            suspendCursorForDpms(drv);
-            rdna4disp_on_primary_modeset(true);
+            bool offLeaseBusy = false;
+            // Ask before touching anything: FRL cannot be blanked and a busy lease changes nothing.
+            const auto gate = [&]() {
+                if (!fActiveOutput.found) return rdna4dpms::PrimaryOffResult::Unsupported;
+                PrimaryLeaseHolder lease(getRegistryEntryID());
+                if (!lease.ensure()) return rdna4dpms::PrimaryOffResult::Busy;
+                PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-dpms-gate", fMaxDispClkKhz, fMaxDppClkKhz };
+                const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                const uint32_t otgCtrl = hw.rdSeg(hw.cookie, 2u,
+                    rdna4modeset::kSeg2Otg0Control + fActiveOutput.otg * rdna4modeset::kSeg2OtgStride);
+                return rdna4dpms::primary_dpms_off_gate(
+                    rdna4dpms::classify_output(fActiveOutput, otgCtrl, pclkKhz));
+            };
+            const auto quiesce = [&]() {
+                if (fActiveOutput.isDp) {
+                    rdna4dcn::ddc_aux_set_dpms_blanked(static_cast<uint8_t>(fAuxInst), true);
+                }
+                garnet_ddc_on_dpms(0u, true);
+                garnet::dcn::sharedDisplayHdcpController().onDpmsBlank(0u);
+                // Pause HW VBL + drain callbacks, suspend cursor, disarm FAMS2, then blank stream & PHY.
+                syncHardwareVbl(false, drv);
+                vblDispatchDrain();
+                suspendCursorForDpms(drv);
+                rdna4disp_on_primary_modeset(true);
 
-            if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
-                ++fUclkWatchGeneration;
-                const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) || pinUclkForModesetLocked(drv);
-                disarmFams2Locked(drv, rdna4fams2rt::DisarmReason::DpmsOff, /*pinUclk=*/!pinned);
-            }
+                if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
+                    ++fUclkWatchGeneration;
+                    const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) || pinUclkForModesetLocked(drv);
+                    disarmFams2Locked(drv, rdna4fams2rt::DisarmReason::DpmsOff, /*pinUclk=*/!pinned);
+                }
 
-            teardownAudioAndVrrLocked(drv, "dpms-off");
-            bool blankOk = false;
-            if (fActiveOutput.found) {
-                rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-                if (txn.ok) {
-                    PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-dpms-off", fMaxDispClkKhz, fMaxDppClkKhz };
-                    const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
-                    const uint32_t otgCtrl = hw.rdSeg(hw.cookie, 2u,
-                        rdna4modeset::kSeg2Otg0Control + fActiveOutput.otg * rdna4modeset::kSeg2OtgStride);
-                    const rdna4dpms::OutputKind kind =
-                        rdna4dpms::classify_output(fActiveOutput, otgCtrl, pclkKhz);
+                teardownAudioAndVrrLocked(drv, "dpms-off");
+            };
+            const auto blankOutput = [&]() {
+                bool blankOk = false;
+                if (fActiveOutput.found) {
+                    PrimaryLeaseHolder lease(getRegistryEntryID());
+                    if (!lease.ensure()) {
+                        offLeaseBusy = true;
+                    } else {
+                        PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-dpms-off", fMaxDispClkKhz, fMaxDppClkKhz };
+                        const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                        const uint32_t otgCtrl = hw.rdSeg(hw.cookie, 2u,
+                            rdna4modeset::kSeg2Otg0Control + fActiveOutput.otg * rdna4modeset::kSeg2OtgStride);
+                        const rdna4dpms::OutputKind kind =
+                            rdna4dpms::classify_output(fActiveOutput, otgCtrl, pclkKhz);
 
-                    if (fHdrExitDefer.pending || (fHdrActive && fActiveOutput.isDp)) {
-                        fHdrExitDefer.cancel();
-                        if (fActiveOutput.isDp) {
-                            (void)rdna4modeset::exitHdr10Signaling(hw, fActiveOutput, 0u);
+                        if (fHdrExitDefer.pending || (fHdrActive && fActiveOutput.isDp)) {
+                            fHdrExitDefer.cancel();
+                            if (fActiveOutput.isDp) {
+                                (void)rdna4modeset::exitHdr10Signaling(hw, fActiveOutput, 0u);
+                            }
+                            if (fHdrActive) {
+                                __atomic_store_n(&fHdrActive, false, __ATOMIC_RELEASE);
+                                fHdrPayloadDirty = false;
+                                rdna4dcn::hdrRefWhiteNoteHeadState(0u, false, false,
+                                                                   fHdrMetaValid ? fHdrMeta.maxLuminance : 0u,
+                                                                   fCtaCaps.maxLum);
+                                // syncHdr10SignalingLocked() early-returns when both sides are
+                                // already false, so release the gamma controller and DDC locks here
+                                // or post-DPMS SDR gamma and brightness stay HDR10-locked.
+                                uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+                                const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
+                                (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
+                                    gammaPipes, gammaPipeCount, false);
+                                garnet_ddc_set_hdr_active(0u, false);
+                            }
                         }
-                        if (fHdrActive) {
-                            __atomic_store_n(&fHdrActive, false, __ATOMIC_RELEASE);
-                            fHdrPayloadDirty = false;
-                            rdna4dcn::hdrRefWhiteNoteHeadState(0u, false, false,
-                                                               fHdrMetaValid ? fHdrMeta.maxLuminance : 0u,
-                                                               fCtaCaps.maxLum);
-                            // syncHdr10SignalingLocked() early-returns when both sides are
-                            // already false, so release the gamma controller and DDC locks here
-                            // or post-DPMS SDR gamma and brightness stay HDR10-locked.
-                            uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
-                            const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
-                            (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
-                                gammaPipes, gammaPipeCount, false);
-                            garnet_ddc_set_hdr_active(0u, false);
-                        }
-                    }
-                    if (kind == rdna4dpms::OutputKind::Dp) {
-                        rdna4dcn::ScopedAuxExclusive auxTxn(static_cast<uint8_t>(fAuxInst));
-                        if (auxTxn.held()) {
-                            rdna4dcn::ddc_aux_set_modeset_active(
-                                static_cast<uint8_t>(fAuxInst), true);
+                        if (kind == rdna4dpms::OutputKind::Dp) {
+                            rdna4dcn::ScopedAuxExclusive auxTxn(static_cast<uint8_t>(fAuxInst));
+                            if (auxTxn.held()) {
+                                rdna4dcn::ddc_aux_set_modeset_active(
+                                    static_cast<uint8_t>(fAuxInst), true);
+                                const rdna4dpms::OffResult off =
+                                    rdna4dpms::dpStreamOff(hw, fActiveOutput, &fDpmsSavedDp);
+                                rdna4dcn::ddc_aux_set_modeset_active(
+                                    static_cast<uint8_t>(fAuxInst), false);
+                                blankOk = off.streamBlanked || off.phyDisabled;
+                                RDNA4LOG("primary-fb: DP DPMS OFF otg=%u blanked=%u d3=%u phyOff=%u",
+                                         fActiveOutput.otg, off.streamBlanked ? 1u : 0u,
+                                         off.sinkD3Written ? 1u : 0u, off.phyDisabled ? 1u : 0u);
+                            }
+                        } else if (kind == rdna4dpms::OutputKind::HdmiTmds) {
                             const rdna4dpms::OffResult off =
-                                rdna4dpms::dpStreamOff(hw, fActiveOutput, &fDpmsSavedDp);
-                            rdna4dcn::ddc_aux_set_modeset_active(
-                                static_cast<uint8_t>(fAuxInst), false);
-                            blankOk = off.streamBlanked || off.phyDisabled;
-                            RDNA4LOG("primary-fb: DP DPMS OFF otg=%u blanked=%u d3=%u phyOff=%u",
-                                     fActiveOutput.otg, off.streamBlanked ? 1u : 0u,
-                                     off.sinkD3Written ? 1u : 0u, off.phyDisabled ? 1u : 0u);
+                                rdna4dpms::hdmiTmdsOff(hw, fActiveOutput, pclkKhz, &fDpmsSavedHdmi);
+                            blankOk = !off.refusedFrl && (off.streamBlanked || off.phyDisabled);
+                            RDNA4LOG("primary-fb: HDMI TMDS DPMS OFF otg=%u blanked=%u phyOff=%u",
+                                     fActiveOutput.otg, off.streamBlanked ? 1u : 0u, off.phyDisabled ? 1u : 0u);
+                        } else if (kind == rdna4dpms::OutputKind::HdmiFrl) {
+                            RDNA4LOG("primary-fb: HDMI FRL DPMS OFF refused fail-closed on otg=%u", fActiveOutput.otg);
                         }
-                    } else if (kind == rdna4dpms::OutputKind::HdmiTmds) {
-                        const rdna4dpms::OffResult off =
-                            rdna4dpms::hdmiTmdsOff(hw, fActiveOutput, pclkKhz, &fDpmsSavedHdmi);
-                        blankOk = !off.refusedFrl && (off.streamBlanked || off.phyDisabled);
-                        RDNA4LOG("primary-fb: HDMI TMDS DPMS OFF otg=%u blanked=%u phyOff=%u",
-                                 fActiveOutput.otg, off.streamBlanked ? 1u : 0u, off.phyDisabled ? 1u : 0u);
-                    } else if (kind == rdna4dpms::OutputKind::HdmiFrl) {
-                        RDNA4LOG("primary-fb: HDMI FRL DPMS OFF refused fail-closed on otg=%u", fActiveOutput.otg);
                     }
                 }
-            }
-            if (!blankOk) {
+                return blankOk;
+            };
+            const auto restore = [&]() {
                 if (fActiveOutput.isDp) {
                     rdna4dcn::ddc_aux_set_dpms_blanked(
                         static_cast<uint8_t>(fAuxInst), false);
                 }
                 garnet_ddc_on_dpms(0u, false);
                 restoreCursorAfterDpms(drv);
+                if (haveTiming) {
+                    syncAudioAndVrrLocked(drv, curTiming);
+                }
+                bool hdrAct = false;
+                syncHdr10SignalingLocked(nullptr, &hdrAct);
+                garnet_ddc_set_hdr_active(0u, hdrAct);
+                garnet::dcn::sharedDisplayHdcpController().onDpmsWake(0u);
+                optimizeDet0AndUclkLocked(drv); // re-arm FAMS2 and restore the UCLK policy
                 syncHardwareVbl(true, drv);
+                transGuard.release();
+                rdna4disp_on_mode_change(); // quiesce tore down the flip state
+            };
+            const rdna4dpms::PrimaryOffResult offResult =
+                rdna4dpms::run_primary_dpms_off(gate, quiesce, blankOutput, restore);
+            if (offResult != rdna4dpms::PrimaryOffResult::Off) {
+                RDNA4LOG("primary-fb: DPMS OFF not done (result=%u leaseBusy=%u otg=%u)",
+                         static_cast<unsigned>(offResult), offLeaseBusy ? 1u : 0u, activeOtg());
                 drv->release();
-                return kIOReturnUnsupported;
+                return (offResult == rdna4dpms::PrimaryOffResult::Busy || offLeaseBusy)
+                           ? kIOReturnBusy
+                           : kIOReturnUnsupported;
             }
         } else {
             // Wake: ensure GPU awake, pin UCLK, restore AUX pads + DPCD D0 + retrain/unblank link.

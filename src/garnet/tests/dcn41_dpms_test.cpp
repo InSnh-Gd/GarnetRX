@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -501,6 +502,37 @@ int main() {
 		       "594 MHz 4:2:0 8 bpc (297 MHz TMDS) keeps the fast wake");
 		expect(!hdmi_wake_requires_full_retrain(HdmiSavedState {}),
 		       "no saved state asks for nothing: the fast wake refuses it by itself");
+	}
+
+	// ---- Primary DPMS OFF: ask first, touch second, undo every touch on failure ----
+	{
+		auto run = [](PrimaryOffResult gate, bool blankOk, std::string &log) {
+			return run_primary_dpms_off(
+			    [&]() { log += "gate "; return gate; },
+			    [&]() { log += "quiesce "; },
+			    [&]() { log += "blank "; return blankOk; },
+			    [&]() { log += "restore "; });
+		};
+		std::string log;
+		expect(run(PrimaryOffResult::Unsupported, true, log) == PrimaryOffResult::Unsupported &&
+		       log == "gate ",
+		       "an output that cannot be blanked (FRL) is refused with no side effects");
+		log.clear();
+		expect(run(PrimaryOffResult::Busy, true, log) == PrimaryOffResult::Busy && log == "gate ",
+		       "a busy display lease at the gate leaves no side effects");
+		log.clear();
+		expect(run(PrimaryOffResult::Off, false, log) == PrimaryOffResult::Failed &&
+		       log == "gate quiesce blank restore ",
+		       "a failed blank is followed by a restore of what was quiesced");
+		log.clear();
+		expect(run(PrimaryOffResult::Off, true, log) == PrimaryOffResult::Off &&
+		       log == "gate quiesce blank ",
+		       "a successful blank restores nothing");
+		expect(primary_dpms_off_gate(OutputKind::Dp) == PrimaryOffResult::Off &&
+		       primary_dpms_off_gate(OutputKind::HdmiTmds) == PrimaryOffResult::Off &&
+		       primary_dpms_off_gate(OutputKind::HdmiFrl) == PrimaryOffResult::Unsupported &&
+		       primary_dpms_off_gate(OutputKind::Unknown) == PrimaryOffResult::Unsupported,
+		       "only DP and HDMI TMDS pass the DPMS OFF gate");
 	}
 
 	// ---- HDMI 2.1 FRL fail-closed refusal (zero HPO / register / DMUB writes) ----
