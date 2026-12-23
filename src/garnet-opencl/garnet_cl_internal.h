@@ -166,6 +166,7 @@ struct _cl_program {
 
     garnet_spv_module spv;
     bool spv_valid;
+    uint32_t live_kernels; /* under lock; the module cannot be rebuilt while there are any */
 
     cl_build_status build_status;
     cl_program_binary_type binary_type;

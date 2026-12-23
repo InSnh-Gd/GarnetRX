@@ -249,8 +249,13 @@ cl_int clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_i
     const cl_int derr = validate_program_devices(program, num_devices, device_list);
     if (derr != CL_SUCCESS) return derr;
 
+    pthread_mutex_lock(&program->lock);
+    if (program->live_kernels != 0u) {
+        pthread_mutex_unlock(&program->lock);
+        return CL_INVALID_OPERATION;
+    }
+
     if (options && options[0] != '\0' && !garnet_cl_validate_build_options(options)) {
-        pthread_mutex_lock(&program->lock);
         program->build_status = CL_BUILD_ERROR;
         snprintf(program->build_log, sizeof(program->build_log),
                  "garnet-opencl: rejected unsafe or unsupported build options");
@@ -258,7 +263,6 @@ cl_int clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_i
         return CL_INVALID_BUILD_OPTIONS;
     }
 
-    pthread_mutex_lock(&program->lock);
     free(program->build_options);
     program->build_options = options ? strdup(options) : strdup("");
     program->build_log[0] = '\0';
@@ -573,7 +577,8 @@ static void kernel_release_bound_args(cl_kernel k) {
     }
 }
 
-static cl_kernel create_kernel_by_index(cl_program program, uint32_t idx, cl_int *errcode_ret) {
+/* The caller holds program->lock, so no build replaces the module meanwhile. */
+static cl_kernel create_kernel_locked(cl_program program, uint32_t idx, cl_int *errcode_ret) {
     struct _cl_kernel *k = (struct _cl_kernel *)calloc(1u, sizeof(*k));
     if (!k) {
         if (errcode_ret) *errcode_ret = CL_OUT_OF_HOST_MEMORY;
@@ -587,6 +592,7 @@ static cl_kernel create_kernel_by_index(cl_program program, uint32_t idx, cl_int
     k->kernel_index = idx;
     k->info = program->spv.kernels[idx];
     clRetainProgram(program);
+    program->live_kernels++;
     if (errcode_ret) *errcode_ret = CL_SUCCESS;
     return k;
 }
@@ -596,40 +602,48 @@ cl_kernel clCreateKernel(cl_program program, const char *kernel_name, cl_int *er
         if (errcode_ret) *errcode_ret = CL_INVALID_PROGRAM;
         return NULL;
     }
+    cl_kernel kernel = NULL;
+    cl_int err = CL_INVALID_KERNEL_NAME;
+    pthread_mutex_lock(&program->lock);
     if (program->build_status != CL_BUILD_SUCCESS || !program->spv_valid) {
-        if (errcode_ret) *errcode_ret = CL_INVALID_PROGRAM_EXECUTABLE;
-        return NULL;
-    }
-    if (!kernel_name || kernel_name[0] == '\0') {
-        if (errcode_ret) *errcode_ret = CL_INVALID_VALUE;
-        return NULL;
-    }
-    for (uint32_t i = 0u; i < program->spv.kernel_count; ++i) {
-        if (strcmp(program->spv.kernels[i].name, kernel_name) == 0) {
-            return create_kernel_by_index(program, i, errcode_ret);
+        err = CL_INVALID_PROGRAM_EXECUTABLE;
+    } else if (!kernel_name || kernel_name[0] == '\0') {
+        err = CL_INVALID_VALUE;
+    } else {
+        for (uint32_t i = 0u; i < program->spv.kernel_count; ++i) {
+            if (strcmp(program->spv.kernels[i].name, kernel_name) == 0) {
+                kernel = create_kernel_locked(program, i, &err);
+                break;
+            }
         }
     }
-    if (errcode_ret) *errcode_ret = CL_INVALID_KERNEL_NAME;
-    return NULL;
+    pthread_mutex_unlock(&program->lock);
+    if (errcode_ret) *errcode_ret = err;
+    return kernel;
 }
 
 cl_int clCreateKernelsInProgram(cl_program program, cl_uint num_kernels, cl_kernel *kernels, cl_uint *num_kernels_ret) {
     if (!garnet_cl_valid_program(program)) return CL_INVALID_PROGRAM;
-    if (program->build_status != CL_BUILD_SUCCESS || !program->spv_valid) return CL_INVALID_PROGRAM_EXECUTABLE;
+    cl_int err = CL_SUCCESS;
+    cl_uint made = 0u;
+    pthread_mutex_lock(&program->lock);
     const cl_uint count = program->spv.kernel_count;
-    if (kernels && num_kernels < count) return CL_INVALID_VALUE;
-    if (num_kernels_ret) *num_kernels_ret = count;
-    if (kernels) {
-        for (cl_uint i = 0u; i < count; ++i) {
-            cl_int err = CL_SUCCESS;
-            kernels[i] = create_kernel_by_index(program, i, &err);
-            if (!kernels[i]) {
-                for (cl_uint j = 0u; j < i; ++j) clReleaseKernel(kernels[j]);
-                return err;
-            }
+    if (program->build_status != CL_BUILD_SUCCESS || !program->spv_valid) {
+        err = CL_INVALID_PROGRAM_EXECUTABLE;
+    } else if (kernels && num_kernels < count) {
+        err = CL_INVALID_VALUE;
+    } else {
+        if (num_kernels_ret) *num_kernels_ret = count;
+        while (kernels && err == CL_SUCCESS && made < count) {
+            kernels[made] = create_kernel_locked(program, made, &err);
+            if (kernels[made]) made++;
         }
     }
-    return CL_SUCCESS;
+    pthread_mutex_unlock(&program->lock);
+    if (err != CL_SUCCESS) { /* releasing takes the lock */
+        for (cl_uint j = 0u; j < made; ++j) clReleaseKernel(kernels[j]);
+    }
+    return err;
 }
 
 cl_kernel clCloneKernel(cl_kernel source_kernel, cl_int *errcode_ret) {
@@ -637,10 +651,12 @@ cl_kernel clCloneKernel(cl_kernel source_kernel, cl_int *errcode_ret) {
         if (errcode_ret) *errcode_ret = CL_INVALID_KERNEL;
         return NULL;
     }
-    cl_kernel clone = create_kernel_by_index(source_kernel->program, source_kernel->kernel_index, errcode_ret);
+    cl_program program = source_kernel->program;
+    pthread_mutex_lock(&program->lock);
+    cl_kernel clone = create_kernel_locked(program, source_kernel->kernel_index, errcode_ret);
+    pthread_mutex_unlock(&program->lock);
     if (!clone) return NULL;
     pthread_mutex_lock(&source_kernel->lock);
-    clone->info = source_kernel->info; /* the program may have been rebuilt since */
     for (uint32_t i = 0u; i < source_kernel->info.arg_count; ++i) {
         clone->args[i] = source_kernel->args[i];
         if (clone->args[i].mem) clRetainMemObject(clone->args[i].mem);
@@ -665,6 +681,9 @@ cl_int clReleaseKernel(cl_kernel kernel) {
         pthread_mutex_destroy(&kernel->lock);
         kernel->magic = 0u;
         free(kernel);
+        pthread_mutex_lock(&prog->lock);
+        prog->live_kernels--;
+        pthread_mutex_unlock(&prog->lock);
         clReleaseProgram(prog);
     }
     return CL_SUCCESS;

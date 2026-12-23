@@ -624,8 +624,7 @@ static void *small_stack_create_programs(void *raw) {
     return NULL;
 }
 
-/* A rebuild that yields no usable module must not leave the program looking executable, and a kernel
- * made before it keeps its own description. */
+/* A rebuild that yields no usable module must not leave the program looking executable. */
 static void test_failed_rebuild(cl_device_id dev, const char *mock_clspv_path) {
     char bad[] = "/tmp/garnet_bad_clspv_XXXXXX";
     const int fd = mkstemp(bad);
@@ -644,7 +643,26 @@ static void test_failed_rebuild(cl_device_id dev, const char *mock_clspv_path) {
     cl_kernel k = clCreateKernel(prog, "vec_add_scale", &err);
     assert(k != NULL);
 
+    /* While any kernel object is alive the program cannot be rebuilt, and nothing about it changes. */
     setenv("GARNET_OPENCL_CLSPV", bad, 1);
+    assert(clBuildProgram(prog, 1u, &dev, "", NULL, NULL) == CL_INVALID_OPERATION);
+    assert(clBuildProgram(prog, 1u, &dev, "$(id)", NULL, NULL) == CL_INVALID_OPERATION);
+    assert(clCompileProgram(prog, 1u, &dev, "", 0u, NULL, NULL, NULL, NULL) == CL_INVALID_OPERATION);
+    cl_build_status built = CL_BUILD_NONE;
+    assert(clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_STATUS, sizeof(built), &built, NULL) == CL_SUCCESS);
+    assert(built == CL_BUILD_SUCCESS);
+    assert(clCreateKernel(prog, "no_such_kernel", &err) == NULL && err == CL_INVALID_KERNEL_NAME);
+    cl_kernel clone = clCloneKernel(k, &err);
+    assert(clone != NULL);
+    cl_kernel all[1] = { NULL };
+    assert(clCreateKernelsInProgram(prog, 1u, all, NULL) == CL_SUCCESS);
+    assert(clRetainKernel(k) == CL_SUCCESS && clReleaseKernel(k) == CL_SUCCESS);
+    assert(clReleaseKernel(k) == CL_SUCCESS);
+    assert(clBuildProgram(prog, 1u, &dev, "", NULL, NULL) == CL_INVALID_OPERATION);
+    assert(clReleaseKernel(clone) == CL_SUCCESS);
+    assert(clBuildProgram(prog, 1u, &dev, "", NULL, NULL) == CL_INVALID_OPERATION);
+    assert(clReleaseKernel(all[0]) == CL_SUCCESS);
+
     assert(clBuildProgram(prog, 1u, &dev, "", NULL, NULL) == CL_BUILD_PROGRAM_FAILURE);
     unsetenv("GARNET_OPENCL_CLSPV");
     assert(unlink(bad) == 0);
@@ -654,17 +672,6 @@ static void test_failed_rebuild(cl_device_id dev, const char *mock_clspv_path) {
     assert(type == CL_PROGRAM_BINARY_TYPE_NONE);
     assert(clCreateKernel(prog, "vec_add_scale", &err) == NULL && err == CL_INVALID_PROGRAM_EXECUTABLE);
 
-    cl_kernel clone = clCloneKernel(k, &err);
-    assert(clone != NULL);
-    cl_uint nargs = 0u;
-    assert(clGetKernelInfo(clone, CL_KERNEL_NUM_ARGS, sizeof(nargs), &nargs, NULL) == CL_SUCCESS);
-    assert(nargs == 6u);
-    char name[64] = "";
-    assert(clGetKernelInfo(clone, CL_KERNEL_FUNCTION_NAME, sizeof(name), name, NULL) == CL_SUCCESS);
-    assert(strcmp(name, "vec_add_scale") == 0);
-
-    assert(clReleaseKernel(clone) == CL_SUCCESS);
-    assert(clReleaseKernel(k) == CL_SUCCESS);
     assert(clReleaseProgram(prog) == CL_SUCCESS);
     assert(clReleaseContext(ctx) == CL_SUCCESS);
     printf("[PASS] test_failed_rebuild\n");
