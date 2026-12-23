@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdint>
+#include <initializer_list>
 #include <thread>
 
 namespace {
@@ -357,6 +358,81 @@ void test_bootarg_and_fail_closed_readback() {
            "subsequent write refused after PmfwReject");
 }
 
+void test_write_retry_and_busy() {
+    FanArbiter arb {};
+    FanAction act = FanAction::None;
+    OdFanCurve curve {};
+    unsigned writes = 0u;
+    // Each attempt takes the next result; -1 stands for a write whose readback did not match.
+    auto commit = [&](const FanArbiter &before, IOReturn first, IOReturn second) {
+        writes = 0u;
+        return fan_commit_write(arb, before, [&](bool *readbackOk) -> IOReturn {
+            const IOReturn kr = (writes++ == 0u) ? first : second;
+            if (kr == -1) { *readbackOk = false; return kIOReturnSuccess; }
+            return kr;
+        });
+    };
+    auto manual = [&](uint32_t pct) {
+        const FanArbiter before = arb;
+        expect(arb.request_set(GARNET_FAN_MODE_MANUAL, pct, GARNET_FAN_SRC_CLI, false, 1ull, 1000ull,
+                               true, &act, &curve), "manual request accepted");
+        return before;
+    };
+
+    // Busy: the previous setting stays, the caller sees the error, and control stays available.
+    for (const IOReturn busy : { kIOReturnNotReady, kIOReturnNoResources, kIOReturnBusy }) {
+        arb = FanArbiter {};
+        arb.reset_init(true, true, FanReason::Ok, make_limits());
+        FanArbiter before = manual(40u);
+        expect(commit(before, kIOReturnSuccess, kIOReturnSuccess) == kIOReturnSuccess && writes == 1u,
+               "a good write is sent once");
+        before = manual(70u);
+        expect(commit(before, busy, kIOReturnSuccess) == busy && writes == 1u, "a busy SMU is reported");
+        expect(arb.allowed && arb.mode == FanMode::Manual && arb.userPct == 40u,
+               "a busy SMU leaves the previous setting in place");
+    }
+
+    // One failure, then success.
+    for (const IOReturn bad : { static_cast<IOReturn>(kIOReturnIOError), static_cast<IOReturn>(-1) }) {
+        const FanArbiter before = manual(60u);
+        expect(commit(before, bad, kIOReturnSuccess) == kIOReturnSuccess && writes == 2u,
+               "one failed write is retried");
+        expect(arb.allowed && arb.mode == FanMode::Manual && arb.userPct == 60u, "the retried setting is active");
+    }
+
+    // Two failures.
+    FanArbiter before = manual(50u);
+    expect(commit(before, kIOReturnIOError, -1) == kIOReturnIOError && writes == 2u,
+           "a second failure is reported and not retried again");
+    expect(!arb.allowed && arb.mode == FanMode::Auto && arb.reason == FanReason::PmfwReject,
+           "a second failure turns fan control off");
+
+    // Overheating while the SMU is busy: the next tick asks for the automatic curve again.
+    arb = FanArbiter {};
+    arb.reset_init(true, true, FanReason::Ok, make_limits());
+    (void)manual(40u);
+    for (const IOReturn kr : { static_cast<IOReturn>(kIOReturnNoResources), static_cast<IOReturn>(kIOReturnSuccess) }) {
+        before = arb;
+        arb.on_watchdog_tick(2000ull, true, true, 95, false, 0, false, 0, true, &act, &curve);
+        expect(act == FanAction::WriteRestoreAuto, "overheating asks for the automatic curve");
+        (void)commit(before, kr, kr);
+    }
+    expect(arb.mode == FanMode::Override && arb.allowed, "the override holds once the SMU accepted it");
+
+    // A client closes while the SMU is busy: the watchdog keeps running until its lease is undone.
+    arb = FanArbiter {};
+    arb.reset_init(true, true, FanReason::Ok, make_limits());
+    arb.hasLease = true;
+    arb.leaseOwnerId = 9ull;
+    arb.pendingReleaseOwner = 9ull;
+    expect(arb.watchdog_should_arm(), "an unfinished release keeps the watchdog armed");
+    arb.on_client_close(5ull, true, &act);
+    expect(arb.watchdog_should_arm() && arb.hasLease, "another client closing does not cancel it");
+    arb.on_client_close(9ull, true, &act);
+    expect(act == FanAction::WriteRestoreAuto && !arb.hasLease && !arb.watchdog_should_arm(),
+           "the repeated release completes");
+}
+
 void test_seqlock_concurrency() {
     FanStateSeqlock cache {};
     std::atomic<bool> stop { false };
@@ -413,6 +489,7 @@ int main() {
     test_persistent_vs_lease_and_last_writer_wins();
     test_power_events_zero_smu_writes_and_gates();
     test_bootarg_and_fail_closed_readback();
+    test_write_retry_and_busy();
     test_seqlock_concurrency();
     std::printf("garnet_fan_control_test: %u checks, %u failed\n", gRun, gFail);
     return gFail ? 1 : 0;
