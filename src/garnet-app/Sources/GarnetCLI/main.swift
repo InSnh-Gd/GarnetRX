@@ -869,7 +869,8 @@ struct GarnetCLI {
         let opts = UninstallOptions(
             removeDenylist: parsed.flags.contains("--remove-denylist"),
             dryRun: parsed.flags.contains("--dry-run"),
-            allowNonRootSandbox: allowSandbox
+            allowNonRootSandbox: allowSandbox,
+            skipRestrictedBundles: ProcessInfo.processInfo.environment["GARNET_RECOVERY_DAEMON"] == "1"
         )
         let res = try SystemDiskInstaller.uninstall(options: opts, env: env)
         if parsed.flags.contains("--json") {
@@ -879,8 +880,12 @@ struct GarnetCLI {
             print("  Denylist preserved: \(res.preservedDenylist)")
             print("  Foreign AuxKC kexts preserved: \(res.preservedForeignAuxKexts.count)")
             print("  Paths removed/planned: \(res.removedPaths.count)")
+            for path in res.residualPaths {
+                print("  RESIDUAL (SIP protected): \(path)")
+            }
         }
-        return 0
+        // 3 tells the recovery script that protected bundles are still there.
+        return res.residualPaths.isEmpty || res.dryRun ? 0 : 3
     }
 
     private static func cmdStatus(_ args: [String]) throws -> Int32 {

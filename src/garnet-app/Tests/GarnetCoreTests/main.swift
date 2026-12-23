@@ -8673,6 +8673,35 @@ struct GarnetCoreTestsRunner {
               !report.valid && report.findings.contains { $0.keyPath == "EFI/OC/vault.plist" && $0.severity == .error })
     }
 
+    static func runRecoveryUninstallSIPTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let sysRoot = tempRoot.appendingPathComponent("recovery-uninstall-sip")
+        let bundle = sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents")
+        let support = sysRoot.appendingPathComponent("Library/Application Support/Garnet/native")
+        try fm.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        try Data("m".utf8).write(to: bundle.appendingPathComponent("Info.plist"))
+        try Data("m".utf8).write(to: support.appendingPathComponent("MANIFEST.txt"))
+        let fullSIP = SIPStatusInfo(
+            csrActiveConfigHex: "00000000", csrValue: 0, kextSigningDisabled: false,
+            fsProtectionsDisabled: false, readyForAuxKC: false, bootArgs: nil, detail: "full SIP")
+        let env = HostEnvironment(sysRoot: sysRoot)
+        func options(dryRun: Bool) -> UninstallOptions {
+            UninstallOptions(dryRun: dryRun, allowNonRootSandbox: true, skipRecoveryDaemonBootout: true,
+                             skipRestrictedBundles: true, sipStatus: fullSIP)
+        }
+        let plan = try SystemDiskInstaller.uninstall(options: options(dryRun: true), env: env)
+        check("recovery uninstall under Full SIP plans around protected bundles",
+              plan.residualPaths == ["/Library/GPUBundles/GarnetMetal.bundle"]
+              && !plan.removedPaths.contains("/Library/GPUBundles/GarnetMetal.bundle"))
+        let res = try SystemDiskInstaller.uninstall(options: options(dryRun: false), env: env)
+        check("recovery uninstall under Full SIP removes the rest and lists what stays",
+              res.residualPaths == ["/Library/GPUBundles/GarnetMetal.bundle"]
+              && fm.fileExists(atPath: bundle.appendingPathComponent("Info.plist").path)
+              && !fm.fileExists(atPath: support.appendingPathComponent("MANIFEST.txt").path)
+              && res.message.contains("/Library/GPUBundles/GarnetMetal.bundle"))
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -8689,6 +8718,7 @@ struct GarnetCoreTestsRunner {
             try runBaselineRotationTests(tempRoot: tempRoot)
             try runRestoreMissingKextTests(tempRoot: tempRoot)
             try runVaultRefusalTests(tempRoot: tempRoot)
+            try runRecoveryUninstallSIPTests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runSIP0003AndRebuildAuxTests(tempRoot: tempRoot)
             try runBootKCFullSIPTests(tempRoot: tempRoot)

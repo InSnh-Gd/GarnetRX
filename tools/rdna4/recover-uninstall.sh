@@ -51,6 +51,9 @@ fi
 LOG_FILE=""
 COMPLETE_FILE=""
 RESIDUAL_PATHS=""
+# What disable_esp_garnet_kexts did: disabled, vaulted, unreachable or failed.
+ESP_DISABLE_RESULT=""
+MAX_UNINSTALL_ATTEMPTS=2
 
 log_line() {
     printf '%s [com.garnet.recovery] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG_FILE"
@@ -262,24 +265,42 @@ esp_vaulted() {
 }
 
 disable_esp_garnet_kexts() {
-    local cfg="$ESP_CONFIG" k
+    local cfg="$ESP_CONFIG" k next ok=1
     if [ -z "$cfg" ] && [ "$SYSROOT" = "/" ] && [ -f "/Volumes/EFI/EFI/OC/config.plist" ]; then
         cfg="/Volumes/EFI/EFI/OC/config.plist"
     fi
-    [ -n "$cfg" ] && [ -f "$cfg" ] && [ ! -L "$cfg" ] || return 0
+    if [ -z "$cfg" ] || [ ! -f "$cfg" ] || [ -L "$cfg" ]; then
+        ESP_DISABLE_RESULT=unreachable
+        log_line "WARN: no OpenCore config.plist is mounted; its Garnet entries were not changed"
+        return 0
+    fi
     if oc_is_vaulted "$(dirname "$cfg")"; then
+        ESP_DISABLE_RESULT=vaulted
         log_line "OpenCore is vaulted; leaving $cfg unchanged"
         return 0
     fi
+    ESP_DISABLE_RESULT=failed
     if ! declare -F kernel_disable_bundle >/dev/null 2>&1; then
         log_line "WARN: kernel_disable_bundle unavailable; cannot disable Garnet Kernel.Add entries in $cfg"
         return 0
     fi
     buddy="$PLISTBUDDY_BIN"
-    for k in Garnet.kext GarnetAccel.kext GarnetPCIBarCompat.kext GarnetAnchorInjector.kext GarnetHDAU.kext; do
-        kernel_disable_bundle "$cfg" "$k" >> "$LOG_FILE" 2>&1 || true
-    done
-    log_line "Disabled Garnet Kernel.Add entries in $cfg for Full-SIP safe degradation"
+    # Edit a copy and rename it over, so a valid config.plist exists at every step.
+    # GarnetPCIBarCompat.kext stays: without it a Full-BAR host hangs during PCI setup.
+    next="$cfg.garnet-next"
+    rm -f "$next" 2>/dev/null || true
+    if cp "$cfg" "$next" 2>/dev/null; then
+        for k in Garnet.kext GarnetAccel.kext GarnetAnchorInjector.kext GarnetHDAU.kext; do
+            kernel_disable_bundle "$next" "$k" >> "$LOG_FILE" 2>&1 || ok=0
+        done
+        if [ "$ok" -eq 1 ] && kernel_add_list "$next" >/dev/null 2>&1 && mv -f "$next" "$cfg"; then
+            ESP_DISABLE_RESULT=disabled
+            log_line "Disabled Garnet Kernel.Add entries in $cfg"
+            return 0
+        fi
+    fi
+    rm -f "$next" 2>/dev/null || true
+    log_line "WARN: failed to disable Garnet Kernel.Add entries in $cfg; it is unchanged"
 }
 
 handle_full_sip_residual_bundle() {  # $1 bundle_path
@@ -409,6 +430,95 @@ cleanup_residual_metal_bundle() {
     cleanup_residual_gpubundle "GarnetMetal.bundle" "org.garnet.metal" "GarnetMetal" "recovery-metal"
 }
 
+uninstall_attempts_file() {
+    printf '%s/.recovery-uninstall-attempts' "$(watchdog_strike_dir)"
+}
+
+# Prints the number of attempts already made, or "unknown" when the counter cannot be trusted.
+read_uninstall_attempts() {
+    local dir file value
+    dir=$(watchdog_strike_dir)
+    file=$(uninstall_attempts_file)
+    if [ -L "$dir" ] || [ -L "$file" ]; then
+        printf 'unknown'
+    elif [ ! -e "$file" ]; then
+        printf '0'
+    else
+        value=$(cat "$file" 2>/dev/null || true)
+        case "$value" in
+            [0-9]) printf '%s' "$value" ;;
+            *) printf 'unknown' ;;
+        esac
+    fi
+}
+
+# Succeeds only when the new count reads back.
+write_uninstall_attempts() {  # $1 count
+    local dir file
+    dir=$(watchdog_strike_dir)
+    file=$(uninstall_attempts_file)
+    [ ! -L "$dir" ] && [ ! -L "$file" ] || return 1
+    mkdir -p "$dir" 2>/dev/null || return 1
+    { printf '%s\n' "$1" > "$file"; } 2>/dev/null || return 1
+    [ "$(cat "$file" 2>/dev/null || true)" = "$1" ] || return 1
+    sync 2>/dev/null || true
+}
+
+clear_uninstall_attempts() {
+    rm -f "$(uninstall_attempts_file)" 2>/dev/null || true
+}
+
+# Leaves OpenCore without Garnet where it can, says what it did, and re-arms the uninstall once.
+fail_uninstall() {  # $1 reason, $2 exit status, $3 retry allowed (yes|no), $4 ESP status token
+    local reason=$1 rc=$2 retry=$3 esp_status=$4 esp_line esp_modified=no next_step
+    disable_esp_garnet_kexts || true
+    case "$ESP_DISABLE_RESULT" in
+        disabled)
+            esp_modified=yes
+            esp_line="The Garnet kext entries in OpenCore config.plist are disabled." ;;
+        vaulted)
+            esp_line="OpenCore is vaulted and was NOT changed." ;;
+        failed)
+            esp_line="Disabling the Garnet entries FAILED, so OpenCore was NOT changed by this run." ;;
+        *)
+            esp_line="The EFI partition is not mounted, so OpenCore was NOT changed by this run." ;;
+    esac
+    if [ "$esp_status" = "restored" ]; then
+        esp_modified=yes
+        esp_line="OpenCore was restored from its pre-Garnet baseline."
+    fi
+
+    if [ "$retry" = "yes" ]; then
+        if ! "$NVRAM_BIN" "${ACTION_KEY}=uninstall" >> "$LOG_FILE" 2>&1 \
+                || [ "$(nvram_value "$ACTION_KEY")" != "uninstall" ]; then
+            log_line "WARN: could not re-arm $ACTION_KEY; no retry"
+            retry=no
+        fi
+    fi
+    if [ "$retry" = "yes" ]; then
+        next_step="Reboot to retry the uninstall once. $esp_line"
+    else
+        next_step="$esp_line The uninstall will not be retried. Boot with Garnet disabled (OpenCore Picker: GarnetRecover [1]) and run: sudo garnetctl uninstall. Details are in $LOG_FILE."
+        # A later, newly requested uninstall starts counting again, unless the trigger is stuck.
+        if [ -z "$(nvram_value "$ACTION_KEY")" ]; then
+            clear_uninstall_attempts
+        fi
+    fi
+
+    {
+        printf 'status=UNINSTALL_FAILED\n'
+        printf 'completed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'reason=%s\n' "$reason"
+        printf 'esp_modified=%s\n' "$esp_modified"
+        printf 'retry_scheduled=%s\n' "$retry"
+        printf 'auto_reboot=no\n'
+        printf 'next_step=%s\n' "$next_step"
+    } > "$COMPLETE_FILE" || log_line "ERROR: could not write $COMPLETE_FILE"
+    chmod 644 "$COMPLETE_FILE" 2>/dev/null || true
+    log_line "Recovery uninstall FAILED: $reason. $next_step"
+    exit "$rc"
+}
+
 run_uninstall_phase() {
     local esp_status
     prepare_logs || exit 1
@@ -426,6 +536,7 @@ run_uninstall_phase() {
     if driver_attached; then
         log_line "REFUSED: Garnet kexts are actively attached; cannot uninstall live kexts."
         log_line "Action: In OpenCore Picker choose GarnetRecover -> [2], then boot macOS directly without rebooting first."
+        clear_uninstall_attempts
         exit 1
     fi
 
@@ -436,8 +547,22 @@ run_uninstall_phase() {
         ctl="$CTL_APP"
     else
         log_line "ERROR: Could not locate self-contained garnetctl ($CTL_SELF) or app garnetctl ($CTL_APP)"
-        exit 1
+        fail_uninstall "garnetctl was not found" 1 no "$esp_status"
     fi
+
+    # Count the attempt before running it, so one that panics or is killed also counts.
+    local previous attempt=0 counted=no
+    previous=$(read_uninstall_attempts)
+    if [ "$previous" != "unknown" ]; then
+        if [ "$previous" -ge "$MAX_UNINSTALL_ATTEMPTS" ]; then
+            fail_uninstall "attempt limit reached (remove $(uninstall_attempts_file) to try again)" 1 no "$esp_status"
+        fi
+        attempt=$((previous + 1))
+        if write_uninstall_attempts "$attempt"; then
+            counted=yes
+        fi
+    fi
+    [ "$counted" = "yes" ] || log_line "WARN: cannot count uninstall attempts; a failure will not be retried"
 
     log_line "Running transactional system-disk uninstall via $ctl"
     local uninstall_rc=0
@@ -449,8 +574,13 @@ run_uninstall_phase() {
 
     if [ "$uninstall_rc" -ne 0 ] && [ "$uninstall_rc" -ne 3 ]; then
         log_line "ERROR: garnetctl uninstall exited $uninstall_rc"
-        exit "$uninstall_rc"
+        local may_retry=no
+        if [ "$counted" = "yes" ] && [ "$attempt" -lt "$MAX_UNINSTALL_ATTEMPTS" ]; then
+            may_retry=yes
+        fi
+        fail_uninstall "garnetctl uninstall exited $uninstall_rc" "$uninstall_rc" "$may_retry" "$esp_status"
     fi
+    clear_uninstall_attempts
 
     if ! cleanup_residual_metal_bundle; then
         log_line "ERROR: residual GarnetMetal.bundle cleanup failed"
@@ -481,6 +611,9 @@ run_uninstall_phase() {
     else
         esp_modified=no
         next_step="Mount your EFI partition and run: garnetctl restore-oc --strip-only --config /Volumes/EFI/EFI/OC/config.plist, then reboot."
+    fi
+    if [ "$ESP_DISABLE_RESULT" = "disabled" ]; then
+        esp_modified=yes
     fi
 
     if [ -n "$RESIDUAL_PATHS" ] || [ "$uninstall_rc" -eq 3 ]; then

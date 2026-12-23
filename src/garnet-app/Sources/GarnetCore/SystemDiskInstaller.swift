@@ -43,13 +43,22 @@ public struct UninstallOptions: Sendable {
     public let dryRun: Bool
     public let allowNonRootSandbox: Bool
     public let skipRecoveryDaemonBootout: Bool
+    /// With Filesystem Protections on, leave /Library/GPUBundles in place and remove the rest
+    /// instead of failing. For the recovery daemon, which has no one to show an error to.
+    public let skipRestrictedBundles: Bool
+    /// SIP state to assume; nil reads the host's (only meaningful on the live system).
+    public let sipStatus: SIPStatusInfo?
 
     public init(
         removeDenylist: Bool = false,
         dryRun: Bool = false,
         allowNonRootSandbox: Bool = false,
-        skipRecoveryDaemonBootout: Bool = false
+        skipRecoveryDaemonBootout: Bool = false,
+        skipRestrictedBundles: Bool = false,
+        sipStatus: SIPStatusInfo? = nil
     ) {
+        self.skipRestrictedBundles = skipRestrictedBundles
+        self.sipStatus = sipStatus
         self.removeDenylist = removeDenylist
         self.dryRun = dryRun
         self.allowNonRootSandbox = allowNonRootSandbox
@@ -127,6 +136,8 @@ public struct UninstallPlanResult: Codable, Equatable, Sendable {
     public let executed: Bool
     public let dryRun: Bool
     public let removedPaths: [String]
+    /// SIP-protected paths left in place because `skipRestrictedBundles` was set.
+    public let residualPaths: [String]
     public let preservedDenylist: Bool
     public let preservedForeignAuxKexts: [AuxKCForeignKext]
     public let auxKCRemoved: Bool
@@ -2146,7 +2157,14 @@ public enum SystemDiskInstaller {
         try assertNotSymlink(url: vaUninstallURL)
         let zinkUninstallURL = env.url(forSystemPath: GarnetPaths.zinkGLBundlePath)
         try assertNotSymlink(url: zinkUninstallURL)
-        let existingTargets = managedPaths.filter { fm.fileExists(atPath: env.url(forSystemPath: $0).path) }
+        var existingTargets = managedPaths.filter { fm.fileExists(atPath: env.url(forSystemPath: $0).path) }
+        var residualPaths: [String] = []
+        if options.skipRestrictedBundles,
+           let sip = options.sipStatus ?? (isSandbox ? nil : env.readSIPStatus()),
+           !sip.filesystemProtectionsDisabled {
+            residualPaths = existingTargets.filter { $0.hasPrefix("\(gpuBundlesDir)/") }
+            existingTargets.removeAll { residualPaths.contains($0) }
+        }
         if existingTargets.contains(GarnetPaths.vaDriverBundlePath) {
             try verifyManagedVADriverIdentity(at: vaUninstallURL)
         }
@@ -2160,6 +2178,7 @@ public enum SystemDiskInstaller {
                 executed: false,
                 dryRun: true,
                 removedPaths: existingTargets,
+                residualPaths: residualPaths,
                 preservedDenylist: !options.removeDenylist,
                 preservedForeignAuxKexts: foreignKexts,
                 auxKCRemoved: auxRemoved,
@@ -2339,11 +2358,13 @@ public enum SystemDiskInstaller {
             executed: true,
             dryRun: false,
             removedPaths: existingTargets,
+            residualPaths: residualPaths,
             preservedDenylist: !options.removeDenylist,
             preservedForeignAuxKexts: foreignKexts,
             auxKCRemoved: auxRemoved,
             backupDirectory: backupDir.path,
             message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote)\(nvramNote)\(vkNote)\(glNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
+                + (residualPaths.isEmpty ? "" : " SIP-protected paths were NOT removed: \(residualPaths.joined(separator: ", ")). Remove them with Filesystem Protections off (csr-active-config 0x0002) or from macOS Recovery.")
         )
     }
 
