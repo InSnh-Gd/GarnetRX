@@ -2138,6 +2138,10 @@ struct GarnetCoreTestsRunner {
         try fm.createDirectory(at: amfiDir, withIntermediateDirectories: true)
         try Data("lilu".utf8).write(to: liluDir.appendingPathComponent("Lilu"))
         try Data("amfi".utf8).write(to: amfiDir.appendingPathComponent("AMFIAnchor"))
+        // The baseline enables these, so they have to exist for it to come back unchanged.
+        for name in ["Lilu.kext", "VirtualSMC.kext", "Garnet.kext"] {
+            try writeESPKext(name, in: ocDir)
+        }
 
         let restRes = try OpenCoreValidator.restore(targetURL: efi16, backupURL: nil, stripOnly: false)
         let restoredSHA = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
@@ -8554,6 +8558,74 @@ struct GarnetCoreTestsRunner {
 
     }
 
+    static func runRestoreMissingKextTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        func enabled(_ url: URL) throws -> [String: Bool] {
+            let root = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), options: [], format: nil) as? [String: Any] ?? [:]
+            let add = ((root["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+            return Dictionary(add.map { (($0["BundlePath"] as? String) ?? "", ($0["Enabled"] as? Bool) ?? false) },
+                              uniquingKeysWith: { a, _ in a })
+        }
+        let oc = tempRoot.appendingPathComponent("efi-restore-missing/EFI/OC")
+        try fm.createDirectory(at: oc, withIntermediateDirectories: true)
+        let cfg = oc.appendingPathComponent("config.plist")
+        let base = oc.appendingPathComponent(OpenCoreValidator.baselineBackupFilename)
+        try writeESPKext("Lilu.kext", in: oc)
+        try writeESPKext("NoExec.kext", in: oc, executable: false)
+        try writeESPKext("Codeless.kext", in: oc, executable: false)
+        try writePlist(makeOCPlist(
+            exts: [("Lilu.kext", true), ("Foo.kext", true), ("NoExec.kext", true), ("Codeless.kext", true), ("GarnetPCIBarCompat.kext", true)],
+            codelessKexts: ["Codeless.kext"], resizeApple: 0
+        ), to: base)
+        // Restore deletes this one, so the restored config must not enable it either.
+        try writeESPKext("GarnetPCIBarCompat.kext", in: oc, bundleID: "org.garnet.pcibarcompat")
+        try writePlist(makeOCPlist(), to: cfg)
+
+        let res = try OpenCoreValidator.restore(targetURL: cfg)
+        let state = try enabled(cfg)
+        check("OC restore disables baseline kexts that are absent from the ESP and reports them",
+              state == ["Lilu.kext": true, "Foo.kext": false, "NoExec.kext": false, "Codeless.kext": true, "GarnetPCIBarCompat.kext": false]
+              && res.disabledKexts == ["Foo.kext", "NoExec.kext", "GarnetPCIBarCompat.kext"],
+              detail: "\(state) \(res.disabledKexts)")
+
+        let explicit = oc.appendingPathComponent("mine.plist")
+        try writePlist(makeOCPlist(exts: [("Foo.kext", true)], resizeApple: 0), to: explicit)
+        let explicitRes = try OpenCoreValidator.restore(targetURL: cfg, backupURL: explicit)
+        check("OC restore applies the same check to an explicit backup",
+              explicitRes.disabledKexts == ["Foo.kext"] && (try? enabled(cfg)) == ["Foo.kext": false])
+
+        // A failure while deleting Garnet files puts the files and the config back.
+        guard geteuid() != 0 else { return }
+        let tools = oc.appendingPathComponent("Tools")
+        try fm.createDirectory(at: tools, withIntermediateDirectories: true)
+        try makeSyntheticPE32PlusEFI().write(to: tools.appendingPathComponent(OpenCoreValidator.recoverToolFilename))
+        try writeESPKext("GarnetPCIBarCompat.kext", in: oc, bundleID: "org.garnet.pcibarcompat")
+        try writePlist(makeOCPlist(), to: cfg)
+        let before = try Data(contentsOf: cfg)
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: tools.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tools.path) }
+        var message = ""
+        do { _ = try OpenCoreValidator.restore(targetURL: cfg, backupURL: explicit) } catch { message = "\(error)" }
+        check("OC restore rolls back config and EFI files when a removal fails",
+              message.contains("restored original") && !message.contains("INCOMPLETE")
+              && (try? Data(contentsOf: cfg)) == before
+              && fm.fileExists(atPath: oc.appendingPathComponent("Kexts/GarnetPCIBarCompat.kext/Contents/MacOS/GarnetPCIBarCompat").path),
+              detail: message)
+    }
+
+    private static func writeESPKext(
+        _ name: String, in oc: URL, bundleID: String = "test.kext", executable: Bool = true
+    ) throws {
+        let fm = FileManager.default
+        let contents = oc.appendingPathComponent("Kexts/\(name)/Contents")
+        try fm.createDirectory(at: contents.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
+        try writePlist(["CFBundleIdentifier": bundleID], to: contents.appendingPathComponent("Info.plist"))
+        if executable {
+            let stem = (name as NSString).deletingPathExtension
+            try Data("x".utf8).write(to: contents.appendingPathComponent("MacOS/\(stem)"))
+        }
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -8568,6 +8640,7 @@ struct GarnetCoreTestsRunner {
             try runOpenCoreValidatorTests(tempRoot: tempRoot)
             try runOpenCoreConfigureTests(tempRoot: tempRoot)
             try runBaselineRotationTests(tempRoot: tempRoot)
+            try runRestoreMissingKextTests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runSIP0003AndRebuildAuxTests(tempRoot: tempRoot)
             try runBootKCFullSIPTests(tempRoot: tempRoot)

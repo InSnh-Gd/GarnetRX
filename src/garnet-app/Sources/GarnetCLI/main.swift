@@ -372,6 +372,9 @@ struct GarnetCLI {
             if let archived = res.archivedBaselinePath {
                 print("  Baseline archived as: \(archived)")
             }
+            for name in res.disabledKexts {
+                print("  WARNING: disabled \(name): its files are not in EFI/OC/Kexts/")
+            }
             print("  Removed Garnet EFI artifacts: \(res.removedArtifacts.count)")
             for item in res.removedArtifacts {
                 print("    - \(item)")
