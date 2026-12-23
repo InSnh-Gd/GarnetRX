@@ -386,6 +386,10 @@ int main() {
 	check(!garnet_watchdog_data_volume_ready(true, true, 1u, 1u),
 	      "directory on the root volume is not ready");
 	check(garnet_watchdog_data_volume_ready(true, true, 1u, 2u), "directory on another volume is ready");
+	check(garnet_watchdog_data_volume_ready(true, true,
+	                                        (26ull << 32) | 16777238ull,
+	                                        (26ull << 32) | 16777233ull),
+	      "distinct APFS mount f_fsid values mark Data volume ready");
 	check(garnet_watchdog_data_volume_ready(true, false, 0u, 0u),
 	      "presence decides when volume ids are unavailable");
 

@@ -24,6 +24,7 @@
 #include <pexpert/i386/boot.h>
 #include <string.h>
 #include <sys/fcntl.h>
+#include <sys/mount.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
@@ -358,12 +359,20 @@ bool write_watchdog_nvram_sig(const char *sig) {
     return stored;
 }
 
-bool vnode_fsid(vnode_t vp, vfs_context_t ctx, uint64_t *out) {
-    struct vnode_attr va {};
-    VATTR_INIT(&va);
-    VATTR_WANTED(&va, va_fsid);
-    if (vnode_getattr(vp, &va, ctx) != 0 || !VATTR_IS_SUPPORTED(&va, va_fsid)) return false;
-    *out = static_cast<uint64_t>(va.va_fsid);
+// APFS volume groups synthesize identical va_fsid (st_dev) for both the sealed root
+// snapshot and firmlinked Data directories, so compare the underlying mount_t's f_fsid.
+bool vnode_mount_id(vnode_t vp, uint64_t *out) {
+    mount_t mp = vnode_mount(vp);
+    if (!mp) return false;
+    if (struct vfsstatfs *sfs = vfs_statfs(mp)) {
+        const uint64_t f0 = static_cast<uint32_t>(sfs->f_fsid.val[0]);
+        const uint64_t f1 = static_cast<uint32_t>(sfs->f_fsid.val[1]);
+        if (f0 != 0ull || f1 != 0ull) {
+            *out = (f1 << 32) | f0;
+            return true;
+        }
+    }
+    *out = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mp));
     return true;
 }
 
@@ -374,10 +383,10 @@ bool watchdog_data_volume_ready(vfs_context_t ctx) {
         return false;
     }
     uint64_t dirFsid = 0ull, rootFsid = 0ull;
-    bool known = vnode_fsid(vp, ctx, &dirFsid);
+    bool known = vnode_mount_id(vp, &dirFsid);
     vnode_close(vp, FREAD, ctx);
     if (vnode_t root = vfs_rootvnode()) {
-        known = vnode_fsid(root, ctx, &rootFsid) && known;
+        known = vnode_mount_id(root, &rootFsid) && known;
         vnode_put(root);
     } else {
         known = false;
