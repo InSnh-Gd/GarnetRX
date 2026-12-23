@@ -390,9 +390,10 @@ inline bool parse_hdmi_cta_caps(const uint8_t *edid, size_t len, HdmiSinkCaps *o
 					out->hasHfVsdb = true;
 					parse_hf_caps_body(ext + pos + 4u, dbLen - 3u, out, &hfMaxKhz);
 				}
-			} else if (tag == 7u && dbLen >= 2u && ext[pos + 1u] == 0x79u) { // CTA-861-H HF-SCDB
+			} else if (tag == 7u && dbLen >= 4u && ext[pos + 1u] == 0x79u) { // CTA-861-H HF-SCDB
+				// Two reserved bytes follow the extended tag; the HF-VSDB body starts after them.
 				out->hasHfScdb = true;
-				parse_hf_caps_body(ext + pos + 2u, dbLen - 1u, out, &hfMaxKhz);
+				parse_hf_caps_body(ext + pos + 4u, dbLen - 3u, out, &hfMaxKhz);
 			}
 			pos += 1u + dbLen;
 		}
