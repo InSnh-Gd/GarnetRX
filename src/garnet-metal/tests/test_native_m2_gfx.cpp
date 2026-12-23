@@ -411,7 +411,7 @@ static int test_metal_graphics_semantics_registers() {
 
     /* Check GFX12 inclusive scissor bounds */
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028250_PA_SC_VPORT_SCISSOR_0_TL, &v));
-    CHECK(v == (16u | (32u << 16)));
+    CHECK(v == (100u | (50u << 16))); /* the scissor (16,32,128,64) cut to the viewport at (100,50) */
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028254_PA_SC_VPORT_SCISSOR_0_BR, &v));
     CHECK(v == ((16u + 128u - 1u) | ((32u + 64u - 1u) << 16)));
 
@@ -420,6 +420,22 @@ static int test_metal_graphics_semantics_registers() {
     CHECK(v == (1u | (1u << 16)));
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028254_PA_SC_VPORT_SCISSOR_0_BR + 8u, &v));
     CHECK(v == 0u);
+
+    /* A viewport is rewritten whole: with only the scales written, following draws got lost. */
+    {
+        const gm_native_gfx_viewport_t inner = {200.0f, 100.0f, 440.0f, 380.0f, 0.1f, 0.9f, true};
+        const uint32_t at = chain.chunks[0].len_dw;
+        CHECK(gm_native_gfx_encoder_set_viewport(&enc, 0u, &inner));
+        CHECK(buf[at] == gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_SET_CONTEXT_REG, 8u));
+        const uint32_t end = chain.chunks[0].len_dw;
+        CHECK(gm_native_gfx_encoder_set_viewport(&enc, 0u, &inner));
+        CHECK(chain.chunks[0].len_dw == end);
+        /* 16384 pixels leave a guard band of (32767 - 8192) / 8192. */
+        const gm_native_gfx_viewport_t big = {0.0f, 0.0f, 16384.0f, 16384.0f, 0.0f, 1.0f, true};
+        CHECK(gm_native_gfx_encoder_set_viewport(&enc, 0u, &big));
+        const uint32_t gb = enc.shadow.ctx_val[gm_native_gfx12_ctx_reg_off(GM_NATIVE_R_02842C_PA_CL_GB_VERT_CLIP_ADJ)];
+        CHECK(gb == gm_native_f32_to_u32((32767.0f - 8192.0f) / 8192.0f));
+    }
 
     /* PA_SU_SC_MODE_CNTL: CCW + Y-flip => FACE_CW=1, CULL_BACK=1, PROVOKING_VTX_LAST=1, VTX_WINDOW_OFFSET_EN=0 */
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_02881C_PA_SU_SC_MODE_CNTL, &v));
