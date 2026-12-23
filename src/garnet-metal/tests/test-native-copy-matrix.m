@@ -519,10 +519,15 @@ static void plane(MTLTextureType type, MTLPixelFormat format, NSUInteger bpe, MT
         }
     [blit endEncoding];
     CHECK(run(cb), @"plane commands %lu", (unsigned long)format);
-    for (NSUInteger i = 0; i < in.count; ++i)
-        CHECK(!memcmp([in[i] contents], [out[i] contents], [in[i] length]),
-              @"plane fmt %lu option %lu slice %lu level %lu", (unsigned long)format, (unsigned long)option,
-              (unsigned long)(i / levels), (unsigned long)(i % levels));
+    for (NSUInteger i = 0; i < in.count; ++i) {
+        const uint8_t *want = [in[i] contents], *got = [out[i] contents];
+        NSUInteger bad = 0, first = 0;
+        for (NSUInteger k = [in[i] length]; k-- > 0;)
+            if (want[k] != got[k]) { ++bad; first = k; }
+        CHECK(!bad, @"plane fmt %lu option %lu slice %lu level %lu: %lu bytes, first %lu want %02x got %02x",
+              (unsigned long)format, (unsigned long)option, (unsigned long)(i / levels),
+              (unsigned long)(i % levels), (unsigned long)bad, (unsigned long)first, want[first], got[first]);
+    }
 }
 
 static void depth_stencil(void) {
