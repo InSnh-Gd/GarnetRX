@@ -29,6 +29,9 @@ static inline uint32_t garnet_hda_buffer_frames_for_channels(uint32_t channels) 
 }
 
 static inline int16_t garnet_hda_float_to_s16(float value) {
+	if (value != value) {
+		return 0; // NaN is silence, not a full-scale click
+	}
 	if (!(value > -1.0f)) {
 		return INT16_MIN;
 	}

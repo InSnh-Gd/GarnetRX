@@ -19,7 +19,7 @@ static void test_float_conversion(void) {
 	assert(garnet_hda_float_to_s16(2.0f) == INT16_MAX);
 	assert(garnet_hda_float_to_s16(-1.0f) == INT16_MIN);
 	assert(garnet_hda_float_to_s16(-2.0f) == INT16_MIN);
-	assert(garnet_hda_float_to_s16(NAN) == INT16_MIN);
+	assert(garnet_hda_float_to_s16(NAN) == 0);
 }
 
 static void test_ring_offset(void) {
