@@ -354,6 +354,48 @@ inline Guilty guilty_of(const OwnerLog &log, uint64_t retired, uint64_t emitted)
     return g;
 }
 
+// ---- Jobs dropped by queue resets ------------------------------------------
+// A reset marks every queued job as finished although it never ran. This keeps count of
+// whose jobs those were. Record only: waits still report the jobs as complete.
+struct ResetImpact {
+    uint64_t resets;             // successful resets that dropped at least one job
+    uint64_t jobs;               // jobs dropped in total
+    uint64_t unattributed;       // of those: kernel jobs, or jobs older than the owner log
+    uint64_t sessions;           // sessions hit, counted once per reset
+    uint32_t sessId[kMaxSessions];
+    uint32_t sessJobs[kMaxSessions];
+    uint64_t lastReset[kMaxSessions];
+};
+
+// Jobs (retired, emitted] were dropped. Returns how many sessions owned some of them.
+inline uint32_t reset_impact_note(ResetImpact &r, const OwnerLog &log, uint64_t retired, uint64_t emitted) {
+    if (retired >= emitted) return 0u;
+    const uint64_t lost = emitted - retired;
+    ++r.resets;
+    r.jobs += lost;
+    uint64_t attributed = 0ull;
+    uint32_t hit = 0u;
+    for (uint64_t i = 0ull; i < lost && i < kOwnerN; ++i) {
+        const uint64_t seq = emitted - i;
+        const OwnerEnt &ent = log.e[seq % kOwnerN];
+        if (ent.seq != seq || ent.slot >= kMaxSessions || ent.sessId == 0u) continue;
+        ++attributed;
+        if (r.sessId[ent.slot] != ent.sessId) {
+            r.sessId[ent.slot]    = ent.sessId;
+            r.sessJobs[ent.slot]  = 0u;
+            r.lastReset[ent.slot] = 0ull;
+        }
+        ++r.sessJobs[ent.slot];
+        if (r.lastReset[ent.slot] != r.resets) {
+            r.lastReset[ent.slot] = r.resets;
+            ++hit;
+        }
+    }
+    r.unattributed += lost - attributed;
+    r.sessions += hit;
+    return hit;
+}
+
 // ---- Stall / recovery decisions --------------------------------------------
 constexpr bool recovery_budget_left(uint64_t attempts) {
     return attempts < kMaxAutoRecoveries;

@@ -73,6 +73,21 @@ static void test_slab_suballoc_recycle_and_nocopy(void) {
     gm_memory_pool_free(&pool, &a1, 1u);
     gm_memory_pool_free(&pool, &a2, 1u);
 
+    /* Unmapped VRAM shares a slab up to 1 MiB; mapped memory of that size still gets its own block. */
+    const int vram_mt = gm_vk_find_mem_type(&dev.mem_props, UINT32_MAX, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u,
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    assert(vram_mt >= 0);
+    gm_mem_alloc_t p1, p2, m1;
+    assert(gm_memory_pool_alloc(&pool, (uint32_t)vram_mt, 1ull << 20, 256u, false, false, true, &p1) == VK_SUCCESS);
+    assert(gm_memory_pool_alloc(&pool, (uint32_t)vram_mt, 1ull << 20, 256u, false, false, true, &p2) == VK_SUCCESS);
+    assert(p1.pooled && p2.pooled && p1.mem == p2.mem);
+    assert(p1.offset + p1.size <= p2.offset || p2.offset + p2.size <= p1.offset);
+    assert(gm_memory_pool_alloc(&pool, (uint32_t)gtt_mt, 1ull << 20, 256u, true, true, true, &m1) == VK_SUCCESS);
+    assert(!m1.pooled);
+    gm_memory_pool_free(&pool, &p1, 1u);
+    gm_memory_pool_free(&pool, &p2, 1u);
+    gm_memory_pool_free(&pool, &m1, 1u);
+
     /* Idle release after serial completes and > 2.0 s passes frees empty slab cleanly. */
     gm_memory_pool_reap(&pool, 1u, mv.mock_clock_ns + GM_POOL_IDLE_RELEASE_NS + 1000ull);
     assert(mock_vk_live_count(&mv, 2u) == 0u);

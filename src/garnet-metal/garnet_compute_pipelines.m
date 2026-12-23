@@ -16,6 +16,7 @@
 #include "garnet_tensor_pure.h"
 #include "garnet_tensor_matrix_pure.h"
 #include "core/gm_shader_cache.h"
+#include "core/gm_dispatch_split.h"
 
 // ---------------------------------------------------------------------------------------------------------------
 // RDNA4ComputePipelineState (11e R2): SPIR-V + meta sidecar from spvcache; ThreadsDynamic modules take the local size as spec ids 0..2.
@@ -1434,6 +1435,7 @@ static VkPipeline gm_v4_fast_cache_lookup(const gm_local_pso_fast_t *fc,
     _icbUsesV4Slots = NO;
     _icbGpuReady = NO;
     _icbAllowFallback = NO;
+    _icbFoldsGroups = NO;
 }
 - (BOOL)rdna4PrepareICBGPUVariant:(NSError **)err {
     [_lock lock];
@@ -1492,8 +1494,11 @@ static VkPipeline gm_v4_fast_cache_lookup(const gm_local_pso_fast_t *fc,
             break;
         }
         char why[256] = "";
+        int folds = 0;
+        const BOOL wantFold = gm_indirect_fold_env_enabled(garnet_getenv("GARNET_INDIRECT_FOLD"));
         if (rdna4s_icb_v4_compute_lower((const uint32_t *)srcSpv.bytes, srcSpv.length / 4u,
-                                        &loweredWords, &loweredCount, why, sizeof why) != 0 ||
+                                        &loweredWords, &loweredCount, wantFold ? &folds : NULL,
+                                        why, sizeof why) != 0 ||
             !loweredWords || loweredCount < 5u) {
             if (err) *err = rdna4_err(42, [NSString stringWithFormat:@"GPU compute ICB ABI v4 SPIR-V lowering failed: %s",
                                            why[0] ? why : "unknown"]);
@@ -1544,6 +1549,9 @@ static VkPipeline gm_v4_fast_cache_lookup(const gm_local_pso_fast_t *fc,
         int allowFallback = 0;
         rdna4s_icb_compute_inspect((const uint32_t *)srcSpv.bytes, srcSpv.length / 4u, NULL, &allowFallback);
         _icbAllowFallback = allowFallback ? YES : NO;
+        _icbFoldsGroups = folds ? YES : NO;
+        if (wantFold && !folds)
+            RDNA4LOG_WARN("GPU compute ICB kernel cannot run more than 65535 threadgroups in Y or Z");
         _icbSpv = [NSData dataWithBytes:loweredWords length:loweredCount * sizeof(uint32_t)];
         if (!_icbSpv) {
             if (err) *err = rdna4_err(49, @"out of memory copying lowered compute ICB SPIR-V");
@@ -1670,6 +1678,7 @@ static VkPipeline gm_v4_fast_cache_lookup(const gm_local_pso_fast_t *fc,
     [_ownedVariants removeAllObjects];
     [_v5Variants removeAllObjects];
     _v5Variants = nil;
+    _foldedPlain = nil;
     rdna4_argument_scan_reflection_plan_destroy(&_scan);
     rdna4vft_refl_destroy(&_vft);
     rdna4rtr_refl_destroy(&_rt);
@@ -1682,6 +1691,7 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (VkPipelineLayout)layout { return _pl; } - (VkDescriptorSetLayout)dsl { return _dsl; } - (const RDNA4PB *)pb { return _pb; } - (uint32_t)npb { return _npb; }
 - (uint64_t)rdna4ICBToken { return _icbToken; }
 - (BOOL)rdna4ICBAllowFallback { return _icbAllowFallback; }
+- (BOOL)rdna4ICBFoldsGroups { return _icbFoldsGroups; }
 - (VkPipelineLayout)icbLayout { return _icbPl; }
 - (VkDescriptorSetLayout)icbDsl { return _icbDsl; }
 - (const RDNA4PB *)icbPb { return _icbPb; }
@@ -1792,14 +1802,28 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 #endif
 - (BOOL)rdna4IsTilePipeline { return _isTile; }
 - (const rdna4x_v5_runtime_facts_t *)rdna4V5Facts { return &_v5Facts; }
+- (RDNA4ComputePipelineState *)rdna4FoldedPlainVariant {
+    const uint8_t state = atomic_load_explicit(&_foldedPlainState, memory_order_acquire);
+    if (state != 0u) return state == 1u ? _foldedPlain : self;
+    static const char kJson[] = "{\"folded_groups\":true}";
+    RDNA4ComputePipelineState *v = [self rdna4V5VariantForJson:[NSData dataWithBytes:kJson length:sizeof(kJson) - 1u]];
+    [_lock lock];
+    if (atomic_load_explicit(&_foldedPlainState, memory_order_relaxed) == 0u) {
+        if (v != self) _foldedPlain = v;
+        atomic_store_explicit(&_foldedPlainState, v != self ? 1u : 2u, memory_order_release);
+    }
+    [_lock unlock];
+    return v;
+}
 - (RDNA4ComputePipelineState *)rdna4V5VariantForJson:(NSData *)variantJson {
     if (!variantJson.length || !_ptgFn || !_dev) return self;
     NSString *key = [[NSString alloc] initWithData:variantJson encoding:NSUTF8StringEncoding];
     if (!key.length) return self;
     [_lock lock];
     if (!_v5Variants) _v5Variants = [NSMutableDictionary dictionary];
-    RDNA4ComputePipelineState *hit = _v5Variants[key];
-    if (!hit) {
+    id known = _v5Variants[key];
+    RDNA4ComputePipelineState *hit = known == NSNull.null ? nil : known;
+    if (!known) {
         NSData *vSpv = nil, *vMetaData = nil;
         NSDictionary *vMetaDict = nil;
         NSError *ve = nil;
@@ -1822,6 +1846,7 @@ RDNA4_DNR(RDNA4ComputePipelineState)
                 _v5Variants[key] = hit;
             }
         }
+        if (!hit) _v5Variants[key] = NSNull.null; /* a refusal is final; do not translate per dispatch */
         if (!hit && ve) {
             RDNA4LOG_WARN("v5 compute/tile variant compilation skipped (%s): %s",
                           key.UTF8String ?: "", ve.localizedDescription.UTF8String ?: "refused");

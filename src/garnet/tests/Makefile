@@ -269,7 +269,7 @@ $(BUILD)/garnet_irq_wait_test: garnet_irq_wait_test.cpp $(SRC)/amd/garnet_irq_wa
 $(BUILD)/dcn41_vbl_irq_test: dcn41_vbl_irq_test.cpp $(SRC)/dcn/dcn41_vbl_irq_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) dcn41_vbl_irq_test.cpp -o $@
 
-$(BUILD)/dcn41_dpms_test: dcn41_dpms_test.cpp $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/dcn41_ddc_pad_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+$(BUILD)/dcn41_dpms_test: dcn41_dpms_test.cpp $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn_hdmi_y420_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/dcn41_ddc_pad_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) dcn41_dpms_test.cpp -o $@
 
 $(BUILD)/garnet_power_policy_test: garnet_power_policy_test.cpp $(SRC)/amd/garnet_power_policy_pure.h $(SRC)/amd/garnet_compute_power_pure.h $(SRC)/amd/garnet_vcn_control_pure.h | $(BUILD)
@@ -290,8 +290,11 @@ $(BUILD)/garnet_gfxoff_guard_test: garnet_gfxoff_guard_test.cpp $(SRC)/amd/garne
 $(BUILD)/garnet_boot_watchdog_test: garnet_boot_watchdog_test.cpp $(SRC)/amd/garnet_boot_watchdog_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_boot_watchdog_test.cpp -o $@
 
-$(BUILD)/garnet_kcq_reset_test: garnet_kcq_reset_test.cpp $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/garnet_hang_recovery_pure.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
+$(BUILD)/kcq_recover_actual.inc: test-kcq-recover-production.py $(SRC)/amd/garnet_ring_compute.cpp $(SRC)/amd/garnet_ring_gfx.cpp | $(BUILD)
+	python3 $< "$@" "$(SRC)/amd/garnet_ring_compute.cpp" "$(SRC)/amd/garnet_ring_gfx.cpp"
+
+$(BUILD)/garnet_kcq_reset_test: garnet_kcq_reset_test.cpp $(BUILD)/kcq_recover_actual.inc $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_telemetry_pure.h $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/garnet_hang_recovery_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
 
 $(BUILD)/garnet_pcie_atomic_test: garnet_pcie_atomic_test.cpp $(SRC)/amd/garnet_pcie_atomic_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_pcie_atomic_test.cpp -o $@
@@ -351,6 +354,7 @@ init-gart: $(BUILD)/init_gart_test
 $(BUILD)/mes_resources_actual.inc: test-mes-production.py $(SRC)/amd/mes_v12_1.cpp | $(BUILD)
 	python3 $< "$@" "$(SRC)/amd/mes_v12_1.cpp"
 
+$(BUILD)/mes_resources_test: CXXFLAGS += -pthread
 $(BUILD)/mes_resources_test: mes_resources_test.cpp $(BUILD)/mes_resources_actual.inc $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_doorbell.cpp $(SRC)/amd/amdgpu_doorbell.h $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/amdgpu_smu.h $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/rdna4_vmid_pool.h $(SRC)/amd/garnet_native_boot_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_doorbell.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
 
@@ -541,7 +545,7 @@ $(BUILD)/dcn41_gamma_test: dcn41_gamma_test.cpp $(SRC)/dcn/dcn41_gamma_hw.cpp $(
 $(BUILD)/dcn_hdr_refwhite_test: dcn_hdr_refwhite_test.cpp $(SRC)/dcn/dcn_hdr_refwhite_pure.h $(SRC)/dcn/dcn41_gamma_pure.h $(SRC)/GarnetUserClientABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) dcn_hdr_refwhite_test.cpp -o $@
 
-$(BUILD)/sdma_user_ring_test: sdma_user_ring_test.cpp $(SRC)/amd/sdma_user_ring.cpp $(SRC)/amd/sdma_user_ring.hpp $(SRC)/amd/sdma_user_ring_pure.h $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp $(SRC)/amd/nbif_v6_3_1.h $(SRC)/amd/amdgpu_sdma.h $(SRC)/amd/amdgpu_regs.h $(SRC)/GarnetNativeABI.h | $(BUILD)
+$(BUILD)/sdma_user_ring_test: sdma_user_ring_test.cpp $(SRC)/amd/sdma_user_ring.cpp $(SRC)/amd/sdma_user_ring.hpp $(SRC)/amd/sdma_user_ring_pure.h $(SRC)/amd/rdna4_vmid_pool.h $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp $(SRC)/amd/nbif_v6_3_1.h $(SRC)/amd/amdgpu_sdma.h $(SRC)/amd/amdgpu_regs.h $(SRC)/GarnetNativeABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffunction-sections -fdata-sections sdma_user_ring_test.cpp $(SRC)/amd/sdma_user_ring.cpp $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
 
 $(BUILD)/kernel_tiers_test: kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/timeline_syncobj.hpp $(SRC)/amd/timeline_syncobj_pure.h $(SRC)/amd/session_seqno_page_pure.h $(SRC)/amd/vram_pressure_pure.h $(SRC)/amd/mes_umq.cpp $(SRC)/amd/mes_umq.hpp $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_vcn_queue_pure.h $(SRC)/amd/cp_pm4_gfx12.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
@@ -592,7 +596,7 @@ $(BUILD)/v030_kern_wire_test: v030_kern_wire_test.cpp $(SRC)/amd/amdgpu_asic.cpp
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) v030_kern_wire_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
 
 $(BUILD)/psp_ta_test: psp_ta_test.cpp $(SRC)/amd/psp_ta_pure.h $(SRC)/amd/amdgpu_psp.h $(SRC)/amd/psp_v14_0.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_ucode_psp.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 psp_ta_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 -pthread psp_ta_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
 
 $(BUILD)/dcn41_hdcp_test: dcn41_hdcp_test.cpp $(SRC)/dcn/dcn41_hdcp_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_hdcp_test.cpp -o $@

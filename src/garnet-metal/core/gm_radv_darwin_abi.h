@@ -151,6 +151,9 @@ typedef int (*gm_radv_import_timeline_syncobj_v1_fn)(VkDevice device, uint64_t e
                                                      VkSemaphore *out_semaphore);
 typedef int (*gm_radv_submit_compute_pm4_v1_fn)(VkDevice device, VkQueue queue,
                                                 const radv_darwin_pm4_submit_v1 *req);
+typedef int (*gm_radv_cmd_begin_dispatch_overflow_v1_fn)(VkCommandBuffer cmd, uint64_t indirect_va,
+                                                           uint32_t in_host_memory);
+typedef int (*gm_radv_cmd_end_dispatch_overflow_v1_fn)(VkCommandBuffer cmd);
 typedef int (*gm_radv_wait_seqno_v1_fn)(VkDevice device, uint32_t queue_class,
                                         uint64_t seqno, uint64_t timeout_ns);
 #endif

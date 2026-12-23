@@ -25,10 +25,11 @@ typedef struct {
     uint32_t last_sid;
 } flush_ctx_t;
 
-static void on_vs_flush(void *ctx, const gm_vram_surf_entry_t *e) {
+static bool on_vs_flush(void *ctx, const gm_vram_surf_entry_t *e) {
     flush_ctx_t *fc = (flush_ctx_t *)ctx;
     fc->flushed_count++;
     fc->last_sid = e->iosurface_id;
+    return true;
 }
 
 static void test_ws_vram_surface_cache_and_dcc(void) {
@@ -218,13 +219,14 @@ typedef struct {
     bool            fail_flush;
 } vs_flush_rank_ctx_t;
 
-static void vs_flush_acquires_queue_mu_cb(void *ctx, const gm_vram_surf_entry_t *e) {
+static bool vs_flush_acquires_queue_mu_cb(void *ctx, const gm_vram_surf_entry_t *e) {
     vs_flush_rank_ctx_t *fc = (vs_flush_rank_ctx_t *)ctx;
     assert(e != NULL && e->dirty_for_ios);
     /* Acquiring Rank 2 queue_mu inside flush_cb would ABORT if surface_mu (Rank 3) were held! */
     gm_mutex_lock(&fc->vkd->queue_mu);
     fc->calls++;
     gm_mutex_unlock(&fc->vkd->queue_mu);
+    return true;
 }
 
 static bool vs_pressure_flush_acquires_queue_mu_cb(void *ctx, const gm_vram_surf_entry_t *e) {
@@ -296,9 +298,10 @@ static void test_v021_vs_cache_refcnt_eviction_and_unlock_flush(void) {
     mock_vk_destroy(&mock);
 }
 
-static void count_flush_one_cb(void *ctx, const gm_vram_surf_entry_t *e) {
+static bool count_flush_one_cb(void *ctx, const gm_vram_surf_entry_t *e) {
     uint32_t *n = (uint32_t *)ctx;
     if (n && e && e->opt_img != VK_NULL_HANDLE) (*n)++;
+    return true;
 }
 
 static void test_class1_display_vram_bind_and_layout(void) {
@@ -842,9 +845,10 @@ static void nested_retire_locks_surface_cb(void *ctx) {
     gm_mutex_unlock(c->mu);
 }
 
-static void flush_with_concurrent_write_cb(void *ctx, const gm_vram_surf_entry_t *e) {
+static bool flush_with_concurrent_write_cb(void *ctx, const gm_vram_surf_entry_t *e) {
     gm_vram_surf_cache_t *vc = (gm_vram_surf_cache_t *)ctx;
     gm_vs_cache_mark_dirty(vc, e->vs_id, 5000ull);
+    return true;
 }
 
 static void test_lock_order_nested_pool_alloc_and_capture_syms(void) {
@@ -3110,8 +3114,79 @@ static void test_vs_plane_allowed(void) {
     assert(!gm_vs_plane_allowed(1u, 3u));
 }
 
+typedef struct {
+    gm_vram_surf_cache_t *vc;
+    bool                  result;
+    bool                  rewrite;
+    uint32_t              calls;
+} vs_writeback_ctx_t;
+
+static bool vs_writeback_cb(void *ctx, const gm_vram_surf_entry_t *e) {
+    vs_writeback_ctx_t *wc = (vs_writeback_ctx_t *)ctx;
+    wc->calls++;
+    /* Same timestamp as the snapshot: only the write generation can tell them apart. */
+    if (wc->rewrite) gm_vs_cache_mark_dirty(wc->vc, e->vs_id, e->last_write_ns);
+    return wc->result;
+}
+
+static bool vs_entry_dirty(const gm_vram_surf_cache_t *vc, uint64_t vs_id) {
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        if (vc->entries[i].occupied && vc->entries[i].vs_id == vs_id) return vc->entries[i].dirty_for_ios;
+    }
+    assert(!"entry missing");
+    return false;
+}
+
+/* Every write-back path keeps the entry dirty on failure or on a write during the copy. */
+static void test_vs_writeback_failure_stays_dirty(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    gm_vk_dispatch_t vk_disp;
+    mock_vk_fill_dispatch(&vk_disp);
+    gm_platform_ops_t plat;
+    mock_vk_fill_platform(&mock, &plat);
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk_disp, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &vkd, 64ull * 1024ull * 1024ull);
+    gm_vram_surf_cache_t vc;
+    gm_vs_cache_init(&vc, &vkd, &pool, true, false);
+
+    VkImage img = VK_NULL_HANDLE;
+    uint64_t vs_id = 0ull;
+    assert(gm_vs_cache_observe_and_bind(&vc, 700u, 512u, 512u, 80u, "WindowServerComposite",
+                                        1000u, &img, &vs_id) == VK_INCOMPLETE);
+    assert(gm_vs_cache_observe_and_bind(&vc, 700u, 512u, 512u, 80u, "WindowServerComposite",
+                                        1010u, &img, &vs_id) == VK_SUCCESS);
+    gm_vs_cache_put(&vc, vs_id);
+
+    const uint64_t written = 100000000ull;
+    const uint64_t idle = written + GM_VS_IDLE_FLUSH_NS + 1ull;
+    for (int rewrite = 0; rewrite < 2; ++rewrite) {
+        vs_writeback_ctx_t wc = { .vc = &vc, .result = rewrite != 0, .rewrite = rewrite != 0 };
+        gm_vs_cache_mark_dirty(&vc, vs_id, written);
+        (void)gm_vs_cache_flush_one(&vc, vs_id, vs_writeback_cb, &wc);
+        assert(wc.calls == 1u && vs_entry_dirty(&vc, vs_id));
+        (void)gm_vs_cache_flush_iosurface(&vc, 700u, vs_writeback_cb, &wc);
+        assert(wc.calls == 2u && vs_entry_dirty(&vc, vs_id));
+        assert(gm_vs_cache_flush_idle(&vc, idle, vs_writeback_cb, &wc) == 0u);
+        assert(wc.calls == 3u && vs_entry_dirty(&vc, vs_id));
+    }
+
+    vs_writeback_ctx_t ok = { .vc = &vc, .result = true };
+    assert(gm_vs_cache_flush_idle(&vc, idle, vs_writeback_cb, &ok) == 1u);
+    assert(!vs_entry_dirty(&vc, vs_id));
+
+    gm_vs_cache_destroy(&vc);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
 int main(void) {
     test_vs_plane_allowed();
+    test_vs_writeback_failure_stays_dirty();
     test_ws_vram_surface_cache_and_dcc();
     test_impcache_and_hic_bounds();
     test_ws_vram_idle_flush_quiescence();

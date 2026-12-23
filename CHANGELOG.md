@@ -4,6 +4,72 @@ All notable user-visible changes to Garnet are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.3.0-alpha` pure-native `NativeMetal-AMD` track).
 
+## [0.3.1] - Unreleased
+
+Maintenance release for `main`. The source is complete, but **it has not been compiled on macOS or run on hardware as a whole**; see "Known limitations and unverified scope" below.
+
+### Upgrade notes
+- Install the user-space payload and the kexts together and update OpenCore `EFI/OC/Kexts/`, then reboot. The `'GRNT'` ABI remains `2.2` and `libgarnet_m2vrt.dylib` remains ABI v2.
+- A Small-BAR install made by `0.3.0` has no Garnet marker in config.plist. If that config holds no Garnet kext or tool entry, the next configure records it as the pre-Garnet baseline and archives the old one.
+
+### Added
+- On machines whose NVRAM does not survive a reboot, repeated failed boots now stop: the third boot keeps basic display output and leaves GPU acceleration off. Reinstalling, or `sudo garnetctl watchdog reset`, turns it back on.
+- `garnettest accel sessstat 2` shows how many jobs queue resets dropped; page 256 plus the slot number shows one session.
+
+### Changed
+- Large VRAM buffers prefer 2 MiB placement, which lowers address-translation cost (`garnet-align2m=0` disables it). Private Metal buffers of up to 1 MiB are placed in VRAM slabs.
+- Metal indirect compute dispatches no longer rewrite descriptors for each dispatch.
+- Freeing memory, closing a program or going to sleep with more than 2 seconds of GPU work queued no longer resets the GPU queue. Garnet waits up to 30 seconds while work completes. `garnet-busy-drain=0` restores a single 2-second wait.
+- Freeing a buffer or an SDMA ring that the GPU is still using can now return busy.
+- Release builds (`RDNA4_RELEASE=1`) refuse a working tree with uncommitted changes and derive `GARNET_BUILD_UUID` from `VERSION.json`, `deps.lock` and the commit.
+- `fetch-firmware.sh` fails on a firmware digest mismatch; `GARNET_ALLOW_FIRMWARE_DRIFT=1` stages the blob anyway.
+- Both release workflows require successful Linux and macOS CI for the release commit. Linux CI also runs the SMC, HDA audio, release-gate and dependency-ABI suites.
+
+### Fixed
+- **Kernel**
+  - Two programs submitting to the GPU scheduler or the security processor at the same time no longer overwrite each other's request.
+  - An unanswered scheduler request when creating a compute queue, or when bringing it back after sleep, no longer frees memory the GPU may still use.
+  - Two threads that notice the same stalled compute queue no longer reset it twice and drop newer work.
+  - A memory mapping that fails because page tables run out no longer frees those tables before the GPU has forgotten them.
+  - Copies that finish out of order on the SDMA queues no longer make a program look idle while an older copy still runs.
+  - The VRAM pool, VMID and SDMA locks can no longer wait for each other in a circle.
+  - One busy or failed reply from the power controller no longer turns fan control off until the next reboot.
+  - Boot failures are now also counted after a `garnet-*` boot argument changes.
+  - Waking after a suspend the driver could not complete no longer continues on a GPU that lost its memory. Running apps lose their GPU device. `garnet-s3-lossy=0` restores the old behaviour.
+- **Display and audio**
+  - HDMI links above 340 MHz get a full modeset when the display wakes.
+  - Unplugging or sleeping with a second display on HDMI 2.1 FRL now releases the link clocks before powering the output off, and a plain HDMI monitor can be used on that connector afterwards.
+  - A display started in an HDMI 2.1 FRL mode can change to a plain HDMI mode without staying black.
+  - A display that cannot be powered off is left untouched, and a wake that cannot reprogram the hardware is retried instead of being reported as successful.
+  - Brightness and volume changes made while the monitor bus was busy are written afterwards.
+  - DisplayPort link repeaters are returned to transparent mode before 8b/10b training, and the DP 2.x MST enable is written to the correct register.
+  - HDMI Forum sink data block parsing, CTA 8K and DCI 4Kp100 timings, DisplayID type II, V, VI and X timings and DisplayID 1.0/1.1 blocks.
+  - Monitors without DDC volume respond to the volume slider and mute; 4, 6 and 8 channel outputs declare the HDMI channel order; invalid samples play as silence.
+- **Metal**
+  - Dispatches with more than 65,535 threadgroups in one dimension now run completely, including indirect dispatches and compute indirect command buffers.
+  - Completion handlers run after a failed `commit`; a submit that fails with anything but out-of-memory quarantines the process's device.
+  - An IOSurface whose write-back fails stays dirty and is written again.
+  - Metal 4: CPU writes to Managed buffers (`didModifyRange:`) reach the GPU, and a command queue stops for good only when the device is lost.
+  - Cached shaders are translated again after a translator update.
+  - Shaders that ask whether a sparse texture tile is resident get the real answer again.
+- **Video**
+  - AV1: reserved OBU types are ignored instead of failing configuration or decode. H.264/HEVC: reserved, unspecified and enhancement-layer NAL units are skipped.
+  - Encoding: a picture that does not fit the output buffer fails instead of being truncated, and the next H.264/HEVC frame restarts from an IDR. Every accepted frame gets exactly one callback. Automatic levels pick the lowest level that fits the stream (Main tier).
+  - AFMF: interpolated frames move content by the full measured distance; a slow motion analysis no longer waits a present semaphore twice.
+- **Installer and recovery**
+  - The pre-Garnet OpenCore baseline is kept current, also during BootKC migration, and restore disables entries whose kext files are missing.
+  - Vaulted OpenCore installations are no longer modified.
+  - Recovery uninstall works under Full SIP and reports and retries a failure. `GarnetRecover.efi` keeps a bootable config.plist while replacing it.
+  - Uninstall finishes when a third-party AuxKC kext is missing from disk; the legacy AuxKC purge aborts when the AuxKC cannot be listed.
+  - Incomplete system-disk rollbacks are reported, and install checks free space first.
+  - `Garnet.app` runs a verified copy of `garnetctl` when asking for administrator rights.
+  - A development build of `GarnetMetal.bundle` is refused by the installers and by release verification unless `GARNET_ALLOW_DEV_BUNDLE=1`.
+
+### Known limitations and unverified scope
+- Host tests and object compilation on Linux passed. The macOS build, the Swift tests on macOS and all hardware checks of the merged tree are pending.
+- The DP 2.x MST enable needs a display with UHBR link rates, and display audio needs a monitor with speakers; neither was available.
+- Limitations listed for `0.3.0` still apply.
+
 ## [0.3.0] - 2026-12-22
 
 Stable `0.3.0` release for RDNA 4 GPUs on macOS 26 (`main` branch). This release builds on `0.3.0b1` and `0.3.0b2` with sparse Darwin Vulkan entrypoint tables in Mesa RADV (eliminating 6,686 weak flat undefined imports and enabling `LC_DYLD_CHAINED_FIXUPS`), `GarnetMetal` cold-start optimizations, a `WindowServer` shared-timeline-waiter bypass, aligned LGPL-3.0 §4 notices, and `sync-version.py` parity for `src/garnet/src/garnet_version.h`.

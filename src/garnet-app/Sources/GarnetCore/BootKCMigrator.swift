@@ -162,6 +162,8 @@ public struct BootKCESPRecoveryState: Codable, Equatable, Sendable {
     public let recoverEFIPresent: Bool
     public let dualSlotRollbackBackupPresent: Bool
     public let rollbackSlotPath: String
+    /// Set when the pre-Garnet baseline was not recorded as a plain copy of config.plist.
+    public var baselineNote: String? = nil
 
     public init(
         recoverEFIPresent: Bool,

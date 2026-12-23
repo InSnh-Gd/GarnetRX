@@ -6,6 +6,7 @@
 #include "sdma_user_ring.hpp"
 #include "amdgpu_smu.h"
 #include "nbif_v6_3_1.h"
+#include "rdna4_vmid_pool.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -870,12 +871,84 @@ static void test_fixed_gart_slot_reuse_and_dummy_unbind() {
     mgr.shutdown(rig.dev, rig.gmc);
 }
 
+static bool sdma_domain_reached(void *ctx, uint32_t domain, uint64_t seq) {
+    return domain < rdna4vmid::kDomainSdma0 || static_cast<SdmaUserRingManager *>(ctx)->isSeqRetired(seq);
+}
+
+static void set_slot_fence(const SdmaUserRingManager &mgr, uint32_t slot, uint32_t seq) {
+    std::memcpy(static_cast<uint8_t *>(mgr.slotRuntime(slot).wb_cpu) + GARNET_SDMA_WB_FENCE_OFFSET, &seq, sizeof(seq));
+}
+
+// A session has job 1 on slot 0 and job 2 on slot 1, and job 2 finishes first.
+static void test_out_of_order_slots_keep_session_busy() {
+    TestRig rig;
+    rig.setup(12u, 0u, 1u, 2u);
+    SdmaUserRingManager mgr;
+    check(mgr.init(rig.dev, rig.sdma) == kIOReturnSuccess, "init for out-of-order test");
+    rdna4vmid::Pool vmids;
+    vmids.init(&sdma_domain_reached, &mgr, 0x7FFFu); // only VMID 15 usable
+    rdna4vmid::Grant g {};
+    check(vmids.grab(1u, 0x1000u, 1u, g) == rdna4vmid::Result::Ok && g.vmid == 15u, "session binds VMID 15");
+
+    uint64_t last[GARNET_SDMA_MAX_SLOTS] {};
+    for (uint32_t slot = 0u; slot < 2u; ++slot) {
+        garnet_sdma_ring_alloc_in in{};
+        in.abi = RDNA4N_ABI_VERSION;
+        in.ring_size_bytes = 16384u;
+        in.preferred_slot = slot;
+        in.flags = GARNET_SDMA_RING_F_KERNEL_ASYNC;
+        garnet_sdma_ring_alloc_out out{};
+        check(mgr.allocUserRing(rig.dev, rig.gmc, 0x55ull, 15u, in, &out) == kIOReturnSuccess, "lease slot");
+        rdna4n_cs_ib ib{};
+        ib.va_start = 0x2000000ull;
+        ib.ib_bytes = 32u;
+        ib.ip_type = GARNET_HW_IP_SDMA;
+        garnet_sdma_submit_in req{};
+        req.abi = RDNA4N_ABI_VERSION;
+        req.slot_index = slot;
+        req.num_ibs = 1u;
+        garnet_sdma_submit_out sout{};
+        CrossQueueFenceMap fmap{};
+        check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0x55ull, 15u, req, &ib, fmap, &sout) == kIOReturnSuccess &&
+                  sout.slot_index == slot, "submit on slot");
+        last[slot] = garnet_seq_raw(sout.seqno);
+        vmids.noteSubmit(15u, rdna4vmid::kDomainSdma0 + slot, last[slot]);
+    }
+    set_slot_fence(mgr, 1u, static_cast<uint32_t>(last[1]));
+
+    bool busy = false;
+    check(mgr.waitSlotSeqs(rig.dev, last, 0u, &busy) == kIOReturnSuccess && busy,
+          "session wait does not pass while job 1 runs");
+    check(last[0] == 1ull && last[1] == 0ull, "only the finished slot is cleared");
+    check(vmids.grab(2u, 0x2000u, 1u, g) == rdna4vmid::Result::Busy, "VMID keeps its owner while job 1 runs");
+
+    // A fault quarantines the VMID: the unfinished copy still holds it back.
+    check(vmids.quarantine(1u, 15u) && !vmids.quarantineDrained(15u), "quarantined VMID waits for job 1");
+
+    // The queue does not drain when the session closes. Job 1 must still count as running.
+    const SDMARegOffsets &t = sdma_regs(rig.dev);
+    rig.regs[rig.qreg(0u, 1u, t.QUEUE0_RB_WPTR)] = 0x40u;
+    check(!mgr.releaseSession(rig.dev, rig.gmc, 0x55ull), "release reports the stuck queue");
+    check(mgr.waitSlotSeqs(rig.dev, last, 0u, &busy) == kIOReturnSuccess && busy && !vmids.quarantineDrained(15u),
+          "stopping an undrained queue does not finish its job");
+
+    set_slot_fence(mgr, 0u, 1u);
+    check(mgr.waitSlotSeqs(rig.dev, last, 0u, &busy) == kIOReturnSuccess && !busy, "wait passes once job 1 finishes");
+    check(vmids.quarantineDrained(15u) && vmids.reclaimQuarantined(15u) &&
+              vmids.grab(2u, 0x2000u, 1u, g) == rdna4vmid::Result::Ok && g.vmid == 15u,
+          "VMID changes owner once job 1 finishes");
+
+    std::free(mgr.slotRuntime(0u).wb_cpu); // kept by design, see the quarantine test
+    mgr.shutdown(rig.dev, rig.gmc);
+}
+
 int main() {
     test_multi_sku_slot_gating();
     test_privilege_vmid_session_and_bounds();
     test_cross_queue_poll_regmem_wraparound_and_cycles();
     test_s3_quiesce_resume_and_hang_quarantine();
     test_fixed_gart_slot_reuse_and_dummy_unbind();
+    test_out_of_order_slots_keep_session_busy();
     check(gGfxOffGuardEnterCount > 0u && gGfxOffGuardEnterCount == gGfxOffGuardExitCount,
           "sdma_ext_queue_program/quiesce symmetrically acquire and release ScopedGfxOffGuard");
 

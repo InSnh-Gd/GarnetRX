@@ -309,6 +309,11 @@ struct OpenCoreAssistantView: View {
                             Text("Pre-restore backup: \(rest.preRestoreBackupPath)")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
+                            if !rest.disabledKexts.isEmpty {
+                                Text("Disabled because their files are missing from EFI/OC/Kexts: \(rest.disabledKexts.joined(separator: ", "))")
+                                    .font(.caption)
+                                    .foregroundColor(.orange)
+                            }
                             if !rest.removedArtifacts.isEmpty {
                                 Text("Removed \(rest.removedArtifacts.count) Garnet EFI file(s).")
                                     .font(.caption)

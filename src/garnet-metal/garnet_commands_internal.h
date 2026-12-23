@@ -695,7 +695,8 @@ GARNET_INTERNAL_EXTERN NSData *rdna4x_v5_build_compute_variant_json(const rdna4x
                                                                     const RDNA4StageState *st,
                                                                     id dev,
                                                                     BOOL wantPartialTg,
-                                                                    BOOL wantEmulatedSimd);
+                                                                    BOOL wantEmulatedSimd,
+                                                                  BOOL wantFolded);
 GARNET_INTERNAL_EXTERN NSData *rdna4x_v5_build_render_variant_json(const rdna4x_v5_runtime_facts_t *facts,
                                                                    uint32_t psoColorMask,
                                                                    const MTLPixelFormat psoColorFmts[8],

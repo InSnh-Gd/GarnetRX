@@ -156,8 +156,25 @@ public:
         if (bytes > UINT64_MAX - (alignment - 1ull)) {
             return false;
         }
-        const uint64_t rounded = (bytes + alignment - 1ull) & ~(alignment - 1ull);
+        return alloc_rounded((bytes + alignment - 1ull) & ~(alignment - 1ull), alignment, out);
+    }
 
+    // Place at `placement` alignment when a span allows it, else at `alignment`. The size is
+    // rounded to `alignment` either way, so a stricter placement costs no memory.
+    bool alloc_preferring(uint64_t bytes, uint64_t alignment, uint64_t placement, VRAMAllocation *out) {
+        if (placement > alignment && (placement & (placement - 1ull)) == 0ull && m_inited && m_pool &&
+            bytes != 0ull && out != nullptr && (alignment & (alignment - 1ull)) == 0ull) {
+            const uint64_t unit = alignment < kMinAlign ? kMinAlign : alignment;
+            if (bytes <= UINT64_MAX - (unit - 1ull) && placement >= unit &&
+                alloc_rounded((bytes + unit - 1ull) & ~(unit - 1ull), placement, out)) {
+                return true;
+            }
+        }
+        return alloc(bytes, alignment, out);
+    }
+
+private:
+    bool alloc_rounded(uint64_t rounded, uint64_t alignment, VRAMAllocation *out) {
         uint32_t prev = kInvalid;
         uint32_t cur = m_head;
         while (cur != kInvalid) {
@@ -192,6 +209,7 @@ public:
         return false;
     }
 
+public:
     bool alloc_at(uint64_t gpuVa, uint64_t bytes, VRAMAllocation *out) {
         if (!m_inited || !m_pool || bytes == 0ull || out == nullptr) {
             return false;

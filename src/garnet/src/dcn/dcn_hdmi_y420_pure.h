@@ -216,9 +216,9 @@ inline bool parse_cta_y420_caps(const uint8_t *edid, size_t len, HdmiY420Caps *o
 				if ((b7 & 0x04u) != 0u) out->dc48bit420 = true;
 			} else if (tag == 7u && dbLen >= 1u) {
 				const uint8_t extTag = ext[pos + 1u];
-				if (extTag == 0x79u && dbLen >= 5u) {
-					// CTA-861-H HF-SCDB byte 5 = ext[pos + 5] (body[3]).
-					const uint8_t b5 = ext[pos + 5u];
+				if (extTag == 0x79u && dbLen >= 7u) {
+					// CTA-861-H HF-SCDB: 2 reserved bytes, then the HF-VSDB body; body[3] = ext[pos + 7].
+					const uint8_t b5 = ext[pos + 7u];
 					if ((b5 & 0x01u) != 0u) out->dc30bit420 = true;
 					if ((b5 & 0x02u) != 0u) out->dc36bit420 = true;
 					if ((b5 & 0x04u) != 0u) out->dc48bit420 = true;

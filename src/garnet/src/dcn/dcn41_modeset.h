@@ -1660,6 +1660,19 @@ __attribute__((noinline)) inline bool trainDpLink(const Hw &hw, const rdna4aux::
 		// Wake sink to D0, set/clear FEC_READY (DPCD 0x0120), exit training, configure coding/spread/link.
 		const uint8_t d0 = 0x01u;
 		(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0600u, &d0, 1u);
+		// 8b/10b link training runs with repeaters transparent; 128b/132b training leaves them
+		// non-transparent.
+		if (dpcd.lttprPresent) {
+			const uint8_t transparent = rdna4uhbr::kLttprModeTransparent;
+			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, rdna4uhbr::kDpcdPhyRepeaterMode,
+			                          &transparent, 1u);
+		}
+		// A 128b/132b link sets MST_EN. The sink keeps it across a warm reboot or a teardown that
+		// could not reach it, and would then reject the SST stream.
+		if ((dpcd.codingCap & 0x02u) != 0u) {
+			const uint8_t mstmOff = 0x00u;
+			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, rdna4uhbr::kDpcdMstmCtrl, &mstmOff, 1u);
+		}
 		if ((dpcd.fecCap & 1u) != 0u) {
 			const uint8_t fecReady = enableFec ? 1u : 0u;
 			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0120u, &fecReady, 1u);

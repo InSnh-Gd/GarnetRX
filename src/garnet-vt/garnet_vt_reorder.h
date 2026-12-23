@@ -99,6 +99,17 @@ void garnet_vt_reorder_flush(struct garnet_vt_reorder_queue *q,
                              struct garnet_vt_reorder_job jobs[GARNET_VT_REORDER_MAX_EMIT],
                              uint32_t *jobCount);
 
+#define GARNET_VT_REORDER_MAX_ABANDON (GARNET_VT_REORDER_MAX_EMIT + GARNET_VT_REORDER_MAX_B)
+
+/*
+ * After jobs[firstJob] failed, list the frames still owed a callback: those of the remaining jobs in decode order,
+ * then the queued inputs, each once. Frames of earlier jobs are delivered by those jobs, except an AV1 hidden
+ * frame, which its later show_existing job stands for. The queue itself is not changed.
+ */
+uint32_t garnet_vt_reorder_abandon(const struct garnet_vt_reorder_queue *q,
+                                   const struct garnet_vt_reorder_job *jobs, uint32_t firstJob, uint32_t jobCount,
+                                   void *frames[GARNET_VT_REORDER_MAX_ABANDON]);
+
 /*
  * Compare two timestamps (<0, 0, >0) using exact 128-bit cross-multiplication.
  */

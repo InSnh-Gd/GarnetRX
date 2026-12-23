@@ -831,7 +831,8 @@ VkResult garnet_vt_h264_inspect_inband_sample(const struct garnet_vt_h264_parame
                 firstSliceOffset = nalOffset;
                 firstSliceLen = length;
             }
-        } else if (nalType >= 6u && nalType <= 13u) {
+        } else if (nalType == 0u || nalType >= 6u) {
+            /* H.264 7.4.1: extensions and reserved or unspecified types do not describe the primary picture. */
             continue;
         } else {
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;

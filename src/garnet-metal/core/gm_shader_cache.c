@@ -1032,6 +1032,19 @@ bool gm_xlate_key_valid(const char *key) {
     return true;
 }
 
+void gm_xlate_dir_key(char out[65], const char *xl_uuid_hex, const char *os_ver,
+                      const uint8_t profile_fp[32]) {
+    const char *parts[] = { GM_XLATE_V4_KEY_TAG, xl_uuid_hex ? xl_uuid_hex : "", os_ver ? os_ver : "" };
+    gm_sha256_ctx_t ctx;
+    gm_sha256_init(&ctx);
+    for (size_t i = 0u; i < 3u; ++i)
+        gm_sha256_update(&ctx, parts[i], strlen(parts[i]) + 1u);
+    gm_sha256_update(&ctx, profile_fp, 32u);
+    uint8_t digest[32];
+    gm_sha256_final(&ctx, digest);
+    gm_hex_encode(digest, sizeof(digest), out);
+}
+
 static int gm_mkdir_p(const char *path, mode_t mode) {
     char tmp[GM_XLATE_PATH_MAX];
     size_t len = strlen(path);

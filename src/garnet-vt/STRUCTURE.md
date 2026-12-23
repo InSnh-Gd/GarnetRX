@@ -42,6 +42,7 @@ All offline tests compile on Linux and macOS with `-fsanitize=address,undefined`
 | Logic unit / pure header | Host test binary (`tests/`) |
 | --- | --- |
 | `garnet_vt_jpeg_pure.h`, `garnet_vt_jpeg.c` | `tests/test-vt-codecs.c` (and kernel ring pair `src/garnet/tests/jpeg5_ring_test.cpp`) |
+| `garnet_vt_level_pure.h` | `tests/test-vt-codecs.c` |
 | `garnet_vt_h264*`, `garnet_vt_h265*`, `garnet_vt_av1*`, `garnet_vt_vp9*`, `garnet_vt_reorder.c`, `garnet_vt_images.c`, `garnet_vt_surface_layout.h` | `tests/test-vt-codecs.c` |
 | `garnet_vt_gate.h`, `garnet_vt_device.c`, `garnet_vt_engine.c`, `garnet_vt_session.c`, `garnet_vt_pipeline.c`, `garnet_vt_import.c` | `tests/test-vt-hardening.c` |
 

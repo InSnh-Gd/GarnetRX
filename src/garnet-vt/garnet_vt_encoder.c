@@ -6,6 +6,7 @@
 #include "garnet_vt_h265_encode.h"
 #include "garnet_vt_images.h"
 #include "garnet_vt_iosurface.h"
+#include "garnet_vt_level_pure.h"
 #include "garnet_vt_pipeline.h"
 #include "garnet_vt_rate.h"
 #include "garnet_vt_reorder.h"
@@ -1023,6 +1024,7 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
     if (state->qp < 0) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
 
     const CFTypeRef frameRate = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_ExpectedFrameRate);
+    const bool frameRateKnown = frameRate || (CMTIME_IS_NUMERIC(duration) && duration.value > 0 && duration.timescale > 0);
     if (frameRate) {
         if (!parse_expected_fps(frameRate, &duration)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     } else if (!CMTIME_IS_NUMERIC(duration) || duration.value <= 0 || duration.timescale <= 0) {
@@ -1074,21 +1076,37 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
     const uint32_t dpbSlots = garnet_vt_reorder_dpb_slots_for_max_b(state->reorder.maxBFrames);
     const uint32_t maxActiveRefs = state->reorder.enabled ? 2u : 1u;
 
+    struct garnet_vt_level_need levelNeed = {
+        .width = coded.width,
+        .height = coded.height,
+        .bitrate = state->rate.info.layerCount ? state->rate.layer.maxBitrate : 0u,
+        .bFrames = state->reorder.enabled ? state->reorder.maxBFrames : 0u,
+    };
+    if (frameRateKnown && duration.value <= UINT32_MAX) {
+        levelNeed.fpsNumerator = (uint32_t)duration.timescale;
+        levelNeed.fpsDenominator = (uint32_t)duration.value;
+    }
+
     struct garnet_vt_h264_encoder parameters;
     struct garnet_vt_h265_encoder hevcParameters;
     struct garnet_vt_av1_encoder av1Parameters;
     const void *codecParameters;
     StdVideoAV1Level av1Level = av1Caps.maxLevel;
     if (av1) {
-        if (!parsedLevel.autoLevel) {
+        if (parsedLevel.autoLevel) {
+            av1Level = garnet_vt_av1_auto_level(&levelNeed, av1Caps.maxLevel);
+        } else {
             if (parsedLevel.av1Level > av1Caps.maxLevel) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
             av1Level = parsedLevel.av1Level;
         }
         result = garnet_vt_av1_encode_parameters_ex(&av1Parameters, coded, depth, av1Level, &color);
         codecParameters = &av1Parameters.info;
     } else if (hevc) {
+        levelNeed.dpbFrames = dpbSlots;
         StdVideoH265LevelIdc hevcLevel = h265.maxLevelIdc;
-        if (!parsedLevel.autoLevel) {
+        if (parsedLevel.autoLevel) {
+            hevcLevel = garnet_vt_h265_auto_level(&levelNeed, h265.maxLevelIdc);
+        } else {
             if (parsedLevel.h265Level > h265.maxLevelIdc) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
             hevcLevel = parsedLevel.h265Level;
         }
@@ -1102,17 +1120,21 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
                                                       (uint8_t)dpbSlots, hevcMaxReorder, hevcSubLayers, &color);
         codecParameters = &hevcParameters.info;
     } else {
-        StdVideoH264LevelIdc h264Level = avc.maxLevelIdc;
-        if (!parsedLevel.autoLevel) {
-            if (parsedLevel.h264Level > avc.maxLevelIdc) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
-            h264Level = parsedLevel.h264Level;
-        }
         const CFTypeRef entropy = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_H264EntropyMode);
         const bool cabac = entropy ? CFEqual(entropy, kVTH264EntropyMode_CABAC)
                                    : (profileId != STD_VIDEO_H264_PROFILE_IDC_BASELINE);
         const uint8_t h264MaxRefs = state->reorder.enabled
             ? (uint8_t)(state->reorder.maxBFrames >= 3u ? 3u : 2u)
             : 1u;
+        levelNeed.dpbFrames = h264MaxRefs;
+        StdVideoH264LevelIdc h264Level = avc.maxLevelIdc;
+        if (parsedLevel.autoLevel) {
+            h264Level = garnet_vt_h264_auto_level(&levelNeed, profileId == STD_VIDEO_H264_PROFILE_IDC_HIGH,
+                                                  avc.maxLevelIdc);
+        } else {
+            if (parsedLevel.h264Level > avc.maxLevelIdc) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+            h264Level = parsedLevel.h264Level;
+        }
         result = garnet_vt_h264_encode_parameters_cropped(&parameters, coded, state->extent, profileId, h264Level, cabac,
                                                           parsedLevel.h264Constrained,
                                                           h264MaxRefs, &color);
@@ -1175,6 +1197,34 @@ static bool describe_encode_pixel_locked(struct encoder *state, CVPixelBufferRef
     return described;
 }
 
+/*
+ * Called with the lock held after a failure. Gives every frame the reorder path still owes its one callback, after
+ * the frames already on the hardware, and drops the lock around each call. An invalidated session gets none.
+ */
+static void abandon_reorder_locked(struct encoder *state, const struct garnet_vt_reorder_job *jobs, uint32_t firstJob,
+                                   uint32_t jobCount, OSStatus error) {
+    void *frames[GARNET_VT_REORDER_MAX_ABANDON];
+    const uint32_t count = garnet_vt_reorder_abandon(&state->reorder, jobs, firstJob, jobCount, frames);
+    state->poisoned = true; /* The queue assumed these pictures exist; nothing later can predict from them. */
+    release_pending_reorder(state);
+    if (!count) return;
+
+    const bool onEmitThread = state->emitting && pthread_equal(state->emitThread, pthread_self());
+    while (!onEmitThread && state->pendingAsyncTasks > 0 && !state->invalidated)
+        pthread_cond_wait(&state->emitCond, &state->lock);
+
+    for (uint32_t i = 0; i < count && !state->invalidated && state->output; ++i) {
+        const encoder_session output = state->output;
+        state->emitting = true;
+        state->emitThread = pthread_self();
+        pthread_mutex_unlock(&state->lock);
+        (void)emit_encoded(output, (encoder_frame)frames[i], error, 0, NULL);
+        pthread_mutex_lock(&state->lock);
+        state->emitting = onEmitThread;
+        pthread_cond_broadcast(&state->emitCond);
+    }
+}
+
 /* Called with state->lock held, !state->poisoned; returns with state->lock unlocked. */
 static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                                  struct garnet_vt_reorder_job *jobs, uint32_t jobCount) {
@@ -1185,7 +1235,8 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
     CFRetain((CFTypeRef)object);
 
     OSStatus status = noErr;
-    for (uint32_t i = 0; i < jobCount; ++i) {
+    uint32_t i = 0; /* On a break, the first job whose frame has not been delivered. */
+    for (; i < jobCount; ++i) {
         struct garnet_vt_reorder_job *job = &jobs[i];
         const CMTime jobPts = CMTimeMake(job->input.pts.value, job->input.pts.timescale);
         const CMTime jobDur = job->input.duration.timescale > 0
@@ -1225,6 +1276,7 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
             if (emitStatus) {
                 state->poisoned = true;
                 status = emitStatus;
+                ++i;
                 break;
             }
             ++state->framesSinceKey;
@@ -1413,7 +1465,8 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
             jobs[j].input.image = NULL;
         }
     }
-    if (state->poisoned) release_pending_reorder(state);
+    if (status != noErr || state->poisoned)
+        abandon_reorder_locked(state, jobs, i, jobCount, status != noErr ? status : kVTVideoEncoderMalfunctionErr);
     if (status != noErr) VT_LOG("GARNET_VT enc reorder fail st=%d poisoned=%d\n", (int)status, (int)state->poisoned);
     pthread_mutex_unlock(&state->lock);
     CFRelease((CFTypeRef)object);
@@ -1439,6 +1492,8 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
         return kVTVideoEncoderMalfunctionErr;
     }
     if (state->poisoned || state->invalidated) {
+        /* A hardware failure can poison the session while frames still wait in the reorder queue. */
+        if (state->poisoned) abandon_reorder_locked(state, NULL, 0, 0, kVTVideoEncoderMalfunctionErr);
         pthread_mutex_unlock(&state->lock);
         return kVTVideoEncoderMalfunctionErr;
     }
@@ -1493,7 +1548,9 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
             pthread_mutex_unlock(&state->lock);
             return noErr;
         }
-        return run_reorder_jobs(object, state, jobs, jobCount);
+        /* The queue has taken the frame, so its outcome arrives through the callback only. */
+        (void)run_reorder_jobs(object, state, jobs, jobCount);
+        return noErr;
     }
 
     const bool needEmpty = garnet_vt_ring_has_inflight_staging(&state->ring);
@@ -1610,6 +1667,7 @@ static OSStatus complete_encoder(CMBaseObjectRef object, CMTime time) {
     if (!state) return kVTParameterErr;
     pthread_mutex_lock(&state->lock);
     if (state->poisoned) {
+        abandon_reorder_locked(state, NULL, 0, 0, kVTVideoEncoderMalfunctionErr);
         pthread_mutex_unlock(&state->lock);
         return kVTVideoEncoderMalfunctionErr;
     }

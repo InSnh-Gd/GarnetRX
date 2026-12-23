@@ -113,6 +113,7 @@ static struct {
 
     uint8_t encodePayload[64];
     size_t encodePayloadLen;
+    uint32_t lastEncodeRefCount;
 } m;
 
 static void mock_init(void) {
@@ -640,8 +641,8 @@ static VKAPI_ATTR void VKAPI_CALL mk_decode_video(VkCommandBuffer c, const VkVid
 static VKAPI_ATTR void VKAPI_CALL mk_encode_video(VkCommandBuffer c, const VkVideoEncodeInfoKHR *i) {
     (void)c;
     atomic_fetch_add(&m.encodeSubmitCount, 1);
-    /* Write deterministic Annex B bytes into the mock destination bitstream buffer mapping if available. */
-    (void)i;
+    /* An IDR picture references nothing; a P picture references one slot. */
+    m.lastEncodeRefCount = i->referenceSlotCount;
 }
 static VKAPI_ATTR void VKAPI_CALL mk_begin_query(VkCommandBuffer c, VkQueryPool q, uint32_t idx, VkQueryControlFlags f) {
     (void)c; (void)q; (void)idx; (void)f;
@@ -1734,6 +1735,71 @@ static void *heic_tile_worker(void *arg) {
     return NULL;
 }
 
+static const uint8_t g_hevcVps[] = {
+    0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x40, 0x00, 0x00, 0x03, 0x00,
+    0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x13, 0x02, 0x40,
+};
+static const uint8_t g_hevcSps[] = {
+    0x42, 0x01, 0x01, 0x01, 0x40, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xa0, 0x0a, 0x08, 0x0b, 0x16, 0x51,
+    0x39, 0x24, 0x6d, 0x12, 0xf6, 0x01, 0x0a, 0x24,
+};
+static const uint8_t g_hevcPps[] = {
+    0x44, 0x01, 0xc0, 0x71, 0x81, 0x12,
+};
+static const uint8_t g_hevcIdr[] = {
+    0x26, 0x01, 0xae,
+};
+
+static size_t append_annexb(uint8_t *out, size_t pos, const uint8_t *nal, size_t len) {
+    static const uint8_t sc[4] = {0, 0, 0, 1};
+    memcpy(out + pos, sc, sizeof(sc));
+    memcpy(out + pos + sizeof(sc), nal, len);
+    return pos + sizeof(sc) + len;
+}
+
+/* The VA/GVA engine must not treat enhancement-layer or reserved HEVC NAL units as parameter sets or slices. */
+static void test_engine_ignores_hevc_extension_nals(void) {
+    mock_init();
+    atomic_store(&mockOwnerRefs, 0);
+    struct garnet_vt_shared_device *sharedDec = NULL;
+    assert(garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_DECODE_BIT_KHR, true, NULL, mk_inst_proc, &sharedDec) ==
+           VK_SUCCESS);
+    struct garnet_vt_device *decDev = garnet_vt_shared_device_get(sharedDec);
+    static const uint8_t layerSps[] = {0x42, 0x09, 0x5a, 0x5a};
+    static const uint8_t layerSlice[] = {0x26, 0x09, 0x5a, 0x5a};
+    static const uint8_t reservedSlice[] = {22u << 1, 0x01, 0x5a, 0x5a};
+    uint8_t annexB[256];
+    size_t len = append_annexb(annexB, 0, g_hevcVps, sizeof(g_hevcVps));
+    len = append_annexb(annexB, len, g_hevcSps, sizeof(g_hevcSps));
+    len = append_annexb(annexB, len, layerSps, sizeof(layerSps));
+    len = append_annexb(annexB, len, g_hevcPps, sizeof(g_hevcPps));
+    len = append_annexb(annexB, len, g_hevcIdr, sizeof(g_hevcIdr));
+    len = append_annexb(annexB, len, reservedSlice, sizeof(reservedSlice));
+    len = append_annexb(annexB, len, layerSlice, sizeof(layerSlice));
+
+    const struct garnet_vt_decode_config cfg = {
+        .fourcc = 'hvc1', .width = 320, .height = 176, .bitDepth = 8, .surfaceOps = make_surface_ops(),
+    };
+    struct garnet_vt_decode_engine *eng = NULL;
+    assert(garnet_vt_decode_engine_create(decDev, &cfg, &eng) == VK_SUCCESS);
+    void *backing = NULL;
+    assert(posix_memalign(&backing, 4096, 512u * 300u) == 0);
+    const struct garnet_vt_surface surf = {
+        .id = 2101, .base = (uintptr_t)backing, .owner = backing,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 320, .height = 176,
+                    .bytes = 512u * 270u, .offset = {0, 512u * 180u}, .pitch = {512, 512} },
+    };
+    const struct garnet_vt_decode_submit req = {.bitstream = annexB, .bitstreamBytes = len, .outputSurface = &surf};
+    uint64_t fence = 0;
+    const VkResult submitted = garnet_vt_decode_engine_submit(eng, &req, &fence);
+    assert(submitted == VK_SUCCESS && fence > 0);
+    assert(garnet_vt_decode_engine_flush(eng, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
+    garnet_vt_decode_engine_destroy(eng);
+    free(backing);
+    garnet_vt_release_shared_device(sharedDec);
+}
+
 static void test_shared_va_gva_engine(void) {
     mock_init();
     atomic_store(&mockOwnerRefs, 0);
@@ -1752,7 +1818,6 @@ static void test_shared_va_gva_engine(void) {
     assert(garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_DECODE_BIT_KHR, true, NULL, mk_inst_proc, &sharedDec) ==
            VK_SUCCESS);
     struct garnet_vt_device *decDev = garnet_vt_shared_device_get(sharedDec);
-
     /* Manual timeline: submit 2 async decode frames, verify PENDING -> COMPLETE transitions. */
     atomic_store(&m.manualTimeline, true);
     const struct garnet_vt_decode_config decCfg = {
@@ -1839,6 +1904,26 @@ static void test_shared_va_gva_engine(void) {
                                                    &st, &bytesOut) == VK_SUCCESS);
         assert(st == GARNET_VT_FENCE_COMPLETE && bytesOut == m.encodePayloadLen);
     }
+    assert(m.lastEncodeRefCount == 1);
+
+    /* A frame that does not fit fails without a partial copy, and the next frame restarts the reference chain. */
+    uint8_t small[8];
+    memset(small, 0xa5, sizeof(small));
+    struct garnet_vt_encode_submit overflow = {
+        .inputSurface = &encSurf, .outBitstream = small, .outBitstreamCapacity = 4,
+    };
+    assert(m.encodePayloadLen > 4);
+    uint64_t overflowFence = 0;
+    assert(garnet_vt_encode_engine_submit(enc, &overflow, &overflowFence) == VK_SUCCESS);
+    size_t overflowBytes = 1;
+    const VkResult overflowResult = garnet_vt_encode_engine_query_fence(enc, overflowFence, true,
+                                                                        GARNET_VT_DEFAULT_TIMEOUT_NS, &st, &overflowBytes);
+    assert(overflowResult != VK_SUCCESS && st == GARNET_VT_FENCE_ERROR && overflowBytes == 0);
+    for (size_t i = 0; i < sizeof(small); ++i) assert(small[i] == 0xa5);
+    overflow.outBitstream = outBs[0];
+    overflow.outBitstreamCapacity = sizeof(outBs[0]);
+    assert(garnet_vt_encode_engine_submit(enc, &overflow, &overflowFence) == VK_SUCCESS);
+    assert(m.lastEncodeRefCount == 0);
     assert(garnet_vt_encode_engine_flush(enc, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
     garnet_vt_encode_engine_destroy(enc);
     free(encBacking);
@@ -3209,6 +3294,7 @@ int main(void) {
     puts("PASS 3/10 Fault recovery, MalfunctionErr mapping, DPB clear, and async wedged-session teardown");
     test_edge_cases_and_telemetry();
     puts("PASS 4/10 Portrait zero-copy IOSurface, VP9 SVC >2x fail-closed, AV1 10/12-bit + grain, HEVC HDR, 1/fps telemetry");
+    test_engine_ignores_hevc_extension_nals();
     test_shared_va_gva_engine();
     puts("PASS 5/10 Shared C H.264/HEVC decode & H.264 encode engine interface with concurrent stress");
     test_pr_encoder_pixel_formats_color_and_props();

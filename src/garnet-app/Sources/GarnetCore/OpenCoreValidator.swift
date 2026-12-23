@@ -170,6 +170,11 @@ public struct OpenCoreRestoreResult: Codable, Equatable, Sendable {
     public let restoredFromBackupPath: String?
     public let stripOnly: Bool
     public let removedArtifacts: [String]
+    /// Where the pre-Garnet baseline used by this restore was archived, if it was.
+    public let archivedBaselinePath: String?
+    /// Kernel.Add entries the restored config had enabled but that are not on the ESP,
+    /// written with Enabled = false.
+    public let disabledKexts: [String]
 }
 
 public struct MultiDisplayToggleResult: Codable, Equatable, Sendable {
@@ -224,6 +229,10 @@ public enum OpenCoreValidator {
     public static let nvramBootGUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
     public static let garnetVendorGUID = "6E727447-6172-4E65-9452-65636F766572"
     public static let baselineBackupFilename = "config.plist.garnet-pre-garnet"
+    public static let maxArchivedBaselines = 3
+    /// Root-level comment key (ignored by OpenCore) written by `configure`, so a configured
+    /// install is recognised even when it has no Garnet kext or tool entry.
+    static let configuredMarkerKey = "#Garnet"
     public static let recoverToolFilename = "GarnetRecover.efi"
     public static let recoverToolDisplayName = "Garnet: Safe Boot & Recovery"
     public static let fullSIPCSRValue: UInt32 = 0x0000
@@ -588,6 +597,7 @@ public enum OpenCoreValidator {
         powerOptions: PowerFeatureOptions
     ) throws -> PowerOptionsUpdateResult {
         let configURL = try resolveConfigURL(from: targetURL)
+        try rejectIfVaulted(ocDir: configURL.deletingLastPathComponent())
         let rawData = try Data(contentsOf: configURL)
         let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
         guard var root = plistAny as? [String: Any] else {
@@ -819,6 +829,7 @@ public enum OpenCoreValidator {
         displayOptions: DisplayFeatureOptions
     ) throws -> DisplayOptionsUpdateResult {
         let configURL = try resolveConfigURL(from: targetURL)
+        try rejectIfVaulted(ocDir: configURL.deletingLastPathComponent())
         let rawData = try Data(contentsOf: configURL)
         let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
         guard var root = plistAny as? [String: Any] else {
@@ -932,6 +943,7 @@ public enum OpenCoreValidator {
         enabled: Bool
     ) throws -> MultiDisplayToggleResult {
         let configURL = try resolveConfigURL(from: targetURL)
+        try rejectIfVaulted(ocDir: configURL.deletingLastPathComponent())
         let rawData = try Data(contentsOf: configURL)
         let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
         guard var root = plistAny as? [String: Any] else {
@@ -1037,6 +1049,7 @@ public enum OpenCoreValidator {
     ) throws -> OpenCoreSIPUpdateResult {
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
+        try rejectIfVaulted(ocDir: configURL.deletingLastPathComponent())
         let rawData = try Data(contentsOf: configURL)
         let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
         guard var root = plistAny as? [String: Any] else {
@@ -1134,6 +1147,25 @@ public enum OpenCoreValidator {
             || bundleID.contains("RDNA4")
     }
 
+    /// The bytes to record as the pre-Garnet baseline for `rawData`: the config itself, or with
+    /// Garnet's entries stripped when it already has them. `data` is nil when the config
+    /// cannot be read well enough to tell; `note` says what was done instead of a plain copy.
+    static func preGarnetBaselineData(from rawData: Data) -> (data: Data?, note: String?) {
+        let unusable = "No pre-Garnet baseline was recorded: config.plist could not be parsed or stripped of Garnet entries."
+        guard var root = (try? PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)) as? [String: Any] else {
+            return (nil, unusable)
+        }
+        guard looksAlreadyGarnetConfigured(root) else {
+            return (sanitizeBaselinePlistData(rawData) ?? rawData, nil)
+        }
+        stripGarnetEntries(from: &root)
+        guard !looksAlreadyGarnetConfigured(root),
+              let stripped = try? PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0) else {
+            return (nil, unusable)
+        }
+        return (stripped, "config.plist already had Garnet entries; they were stripped from the recorded pre-Garnet baseline.")
+    }
+
     /// Removes retired legacy `*RDNA4*.kext` / `Navi48*.kext` entries from a baseline plist so
     /// `GarnetRecover.efi [2]` and `restore` never re-inject deleted pre-Garnet kexts.
     /// Returns `nil` when no legacy entries exist (preserving byte-for-byte baseline SHA).
@@ -1158,11 +1190,21 @@ public enum OpenCoreValidator {
         in kextsDir: URL,
         recordArtifact: ((URL) throws -> Void)? = nil
     ) throws -> [String] {
+        var removed: [String] = []
+        for itemURL in try retiredLegacyESPKexts(in: kextsDir) {
+            try recordArtifact?(itemURL)
+            try FileManager.default.removeItem(at: itemURL)
+            removed.append(itemURL.path)
+        }
+        return removed
+    }
+
+    private static func retiredLegacyESPKexts(in kextsDir: URL) throws -> [URL] {
         try rejectSymlink(at: kextsDir)
         guard isRegularDir(at: kextsDir) else { return [] }
         let fm = FileManager.default
         let items = (try? fm.contentsOfDirectory(at: kextsDir, includingPropertiesForKeys: nil, options: [])) ?? []
-        var removed: [String] = []
+        var found: [URL] = []
         for itemURL in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             let name = itemURL.lastPathComponent
             guard isRetiredLegacyKextName(name) else { continue }
@@ -1176,11 +1218,9 @@ public enum OpenCoreValidator {
                   isRetiredLegacyBundleID(bid) else {
                 continue
             }
-            try recordArtifact?(itemURL)
-            try fm.removeItem(at: itemURL)
-            removed.append(itemURL.path)
+            found.append(itemURL)
         }
-        return removed
+        return found
     }
 
     private static let baseRequiredBootArgs: [String] = []
@@ -1280,6 +1320,13 @@ public enum OpenCoreValidator {
         }
 
         var findings: [OpenCoreFinding] = []
+        if isVaulted(ocDir: configURL.deletingLastPathComponent()) {
+            findings.append(OpenCoreFinding(
+                severity: .error,
+                keyPath: "EFI/OC/vault.plist",
+                message: "OpenCore is vaulted: Garnet cannot change this ESP, and any manual edit needs the vault generated and signed again."
+            ))
+        }
 
         // 1. Kernel -> Add checks (placement contrast, GarnetPCIBarCompat, AMFIAnchor & optional BootKC ordering)
         let kernelAdd = ((root["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
@@ -2194,6 +2241,23 @@ public enum OpenCoreValidator {
         )
     }
 
+    public static let vaultFilename = "vault.plist"
+
+    static func isVaulted(ocDir: URL) -> Bool {
+        var st = stat()
+        return lstat(ocDir.appendingPathComponent(vaultFilename).path, &st) == 0
+    }
+
+    /// OpenCore verifies every file against vault.plist whenever that file exists, whatever
+    /// Misc -> Security -> Vault says, so changing anything under EFI/OC would stop the boot,
+    /// GarnetRecover.efi included. Every ESP write calls this first.
+    static func rejectIfVaulted(ocDir: URL) throws {
+        guard isVaulted(ocDir: ocDir) else { return }
+        throw OpenCoreConfigureError.failed(
+            "\(ocDir.appendingPathComponent(vaultFilename).path) exists, so this OpenCore is vaulted and any change under EFI/OC would stop it from booting. Nothing was changed. Either turn the vault off (Misc -> Security -> Vault = Optional, then remove vault.plist and vault.sig) and retry, or retry that way and afterwards generate and sign the vault again."
+        )
+    }
+
     /// Resolve a user-selected EFI/OC directory or config.plist file without touching symlinks.
     public static func resolveConfigURL(from targetURL: URL) throws -> URL {
         let std = targetURL.standardizedFileURL
@@ -2243,6 +2307,7 @@ public enum OpenCoreValidator {
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
         let ocDir = configURL.deletingLastPathComponent()
+        try rejectIfVaulted(ocDir: ocDir)
         let kextsDir = ocDir.appendingPathComponent("Kexts")
         let toolsDir = ocDir.appendingPathComponent("Tools")
         try rejectSymlink(at: kextsDir)
@@ -2395,6 +2460,7 @@ public enum OpenCoreValidator {
             smcGarnetPresentOnESP: hasSMCInEFI,
             smcDepsMeetMinimum: smcDepsMeetMinimum
         )
+        root[configuredMarkerKey] = "Configured by Garnet"
         applyQuirks(to: &root, mode: mode)
         applySecurityAndNVRAM(
             to: &root,
@@ -2421,7 +2487,12 @@ public enum OpenCoreValidator {
         // backups or mutating EFI/OC/{Kexts,Tools,config.plist}.
         let baselineURL = ocDir.appendingPathComponent(baselineBackupFilename)
         try rejectSymlink(at: baselineURL)
-        let willWriteBaseline = !fm.fileExists(atPath: baselineURL.path) && !wasAlreadyGarnetConfigured
+        // A config without Garnet entries is the user's own current config, so it replaces
+        // any older baseline; a configured install keeps the baseline it already has.
+        let oldBaselineData: Data? = fm.fileExists(atPath: baselineURL.path) ? try Data(contentsOf: baselineURL) : nil
+        let newBaselineData: Data? = wasAlreadyGarnetConfigured ? nil : (sanitizeBaselinePlistData(rawData) ?? rawData)
+        let willWriteBaseline = newBaselineData != nil && newBaselineData != oldBaselineData
+        let willArchiveBaseline = willWriteBaseline && oldBaselineData != nil
         var espArtifactPairs: [(source: URL?, destination: URL?)] = []
         if mode == .full, let payloadURL {
             espArtifactPairs.append((
@@ -2454,6 +2525,7 @@ public enum OpenCoreValidator {
         }
         let configGrowthBytes = max(Int64(0), Int64(newData.count) - Int64(rawData.count))
         let configBackupBytes = Int64(rawData.count) + (willWriteBaseline ? Int64(rawData.count) : Int64(0))
+            + (willArchiveBaseline ? Int64(oldBaselineData?.count ?? 0) : Int64(0))
         _ = try checkESPFreeSpace(
             volumeURL: ocDir,
             artifactPairs: espArtifactPairs,
@@ -2463,15 +2535,19 @@ public enum OpenCoreValidator {
 
         let backupURL = try writeTimestampedBackup(rawData: rawData, nextTo: configURL, label: "garnet-backup")
         var baselineRecordedPath: String?
-        if fm.fileExists(atPath: baselineURL.path) {
-            if let existingBaseline = try? Data(contentsOf: baselineURL),
-               let sanitizedBaseline = sanitizeBaselinePlistData(existingBaseline) {
+        if willWriteBaseline, let newBaselineData {
+            // Copy the old baseline aside first, then replace it in place, so a baseline
+            // exists at every step.
+            if let oldBaselineData {
+                let archived = try writeTimestampedCopy(oldBaselineData, to: ocDir, baseName: baselineBackupFilename)
+                pruneArchivedBaselines(in: ocDir, keeping: archived)
+            }
+            try newBaselineData.write(to: baselineURL, options: .atomic)
+            baselineRecordedPath = baselineURL.path
+        } else if let oldBaselineData {
+            if let sanitizedBaseline = sanitizeBaselinePlistData(oldBaselineData) {
                 try sanitizedBaseline.write(to: baselineURL, options: .atomic)
             }
-            baselineRecordedPath = baselineURL.path
-        } else if !wasAlreadyGarnetConfigured {
-            let baselineOut = sanitizeBaselinePlistData(rawData) ?? rawData
-            try baselineOut.write(to: baselineURL, options: .atomic)
             baselineRecordedPath = baselineURL.path
         }
 
@@ -2716,6 +2792,7 @@ public enum OpenCoreValidator {
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
         let ocDir = configURL.deletingLastPathComponent()
+        try rejectIfVaulted(ocDir: ocDir)
         let kextsDir = ocDir.appendingPathComponent("Kexts")
         let toolsDir = ocDir.appendingPathComponent("Tools")
         try rejectSymlink(at: kextsDir)
@@ -2725,7 +2802,7 @@ public enum OpenCoreValidator {
         let preRestoreBackup = try writeTimestampedBackup(rawData: currentData, nextTo: configURL, label: "garnet-before-restore")
 
         var restoredFrom: String?
-        var effectiveStripOnly = stripOnly
+        var restoredData: Data?
 
         if !stripOnly {
             let candidate: URL?
@@ -2747,57 +2824,112 @@ public enum OpenCoreValidator {
                 guard obj is [String: Any] else {
                     throw OpenCoreConfigureError.failed("Backup plist is not a valid dictionary: \(srcBackup.path)")
                 }
-                let outData = (backupURL == nil) ? (sanitizeBaselinePlistData(bakData) ?? bakData) : bakData
-                try outData.write(to: configURL, options: .atomic)
+                restoredData = (backupURL == nil) ? (sanitizeBaselinePlistData(bakData) ?? bakData) : bakData
                 restoredFrom = srcBackup.path
-            } else {
-                effectiveStripOnly = true
             }
         }
+        let effectiveStripOnly = restoredData == nil
 
-        if effectiveStripOnly {
+        // Find the Garnet-owned EFI items to delete before anything is written. Only verified
+        // ones; Lilu.kext and AMFIAnchor.kext are never touched.
+        var artifacts: [URL] = []
+        for (name, bundleID) in [
+            ("GarnetPCIBarCompat.kext", "org.garnet.pcibarcompat"),
+            ("GarnetAnchorInjector.kext", "org.garnet.anchor-injector"),
+            ("Garnet.kext", SystemDiskInstaller.garnetBundleID),
+            ("GarnetHDAU.kext", "org.garnet.hdau"),
+            ("GarnetAccel.kext", SystemDiskInstaller.accelBundleID),
+            ("SMCGarnetGPU.kext", "org.garnet.smc")
+        ] {
+            let kextURL = kextsDir.appendingPathComponent(name)
+            if try isVerifiedKext(at: kextURL, expectedBundleIDs: [bundleID]) {
+                artifacts.append(kextURL)
+            }
+        }
+        artifacts.append(contentsOf: try retiredLegacyESPKexts(in: kextsDir))
+        let removedKextNames = Set(artifacts.map { $0.lastPathComponent.lowercased() })
+        let recoverToolURL = toolsDir.appendingPathComponent(recoverToolFilename)
+        try rejectSymlink(at: recoverToolURL)
+        if fm.fileExists(atPath: recoverToolURL.path),
+           (try? PayloadVerifier.verifyPE32PlusEFI(at: recoverToolURL)) != nil {
+            artifacts.append(recoverToolURL)
+        }
+
+        var disabledKexts: [String] = []
+        let newData: Data
+        if let restoredData {
+            var format = PropertyListSerialization.PropertyListFormat.xml
+            var root = try PropertyListSerialization.propertyList(from: restoredData, options: [], format: &format) as? [String: Any] ?? [:]
+            disabledKexts = disableMissingKexts(in: &root, kextsDir: kextsDir, removing: removedKextNames)
+            // Keep the backup byte for byte when nothing had to change.
+            newData = disabledKexts.isEmpty
+                ? restoredData
+                : try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
+        } else {
             let plistAny = try PropertyListSerialization.propertyList(from: currentData, options: [], format: nil)
             guard var root = plistAny as? [String: Any] else {
                 throw OpenCoreConfigureError.failed("Root object of \(configURL.path) must be a dictionary")
             }
             stripGarnetEntries(from: &root)
-            let strippedData = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
-            try strippedData.write(to: configURL, options: .atomic)
+            newData = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
         }
 
-        // Remove only verified Garnet-owned artifacts from EFI; never touch Lilu.kext or AMFIAnchor.kext.
+        // Config first, then the files it no longer refers to.
+        let stageDir = fm.temporaryDirectory.appendingPathComponent("garnet-oc-restore-\(UUID().uuidString)")
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        var keepStageDir = false
+        defer { if !keepStageDir { try? fm.removeItem(at: stageDir) } }
+        var journal: [(target: URL, backup: URL)] = []
         var removed: [String] = []
-        let pciCompatURL = kextsDir.appendingPathComponent("GarnetPCIBarCompat.kext")
-        if try removeVerifiedKextIfPresent(at: pciCompatURL, expectedBundleID: "org.garnet.pcibarcompat") {
-            removed.append(pciCompatURL.path)
+        do {
+            try newData.write(to: configURL, options: .atomic)
+            guard try Data(contentsOf: configURL) == newData else {
+                throw OpenCoreConfigureError.failed("Restored config.plist did not read back as written")
+            }
+            for target in artifacts {
+                let backup = stageDir.appendingPathComponent("\(journal.count)-\(target.lastPathComponent)")
+                try fm.copyItem(at: target, to: backup)
+                journal.append((target, backup))
+                try fm.removeItem(at: target)
+                removed.append(target.path)
+            }
+        } catch {
+            var failures: [String] = []
+            for item in journal.reversed() where !fm.contentsEqual(atPath: item.target.path, andPath: item.backup.path) {
+                do {
+                    if fm.fileExists(atPath: item.target.path) { try fm.removeItem(at: item.target) }
+                    try fm.copyItem(at: item.backup, to: item.target)
+                } catch {
+                    failures.append("restore \(item.target.path): \(error.localizedDescription)")
+                }
+            }
+            // The previous config needs those files, so it only goes back when they are all
+            // there. Otherwise the restored config stays: it enables nothing that was deleted.
+            if failures.isEmpty {
+                do {
+                    try currentData.write(to: configURL, options: .atomic)
+                } catch {
+                    failures.append("restore \(configURL.path): \(error.localizedDescription)")
+                }
+            }
+            if failures.isEmpty {
+                throw OpenCoreConfigureError.failed("\(error) (restored original EFI files and config.plist)")
+            }
+            keepStageDir = true
+            throw OpenCoreConfigureError.failed(
+                "\(error) [INCOMPLETE ROLLBACK: \(failures.joined(separator: "; ")). config.plist holds the restored backup, which does not enable the removed files; the previous config is \(preRestoreBackup.path) and EFI file copies are in \(stageDir.path)]"
+            )
         }
-        let anchorInjURL = kextsDir.appendingPathComponent("GarnetAnchorInjector.kext")
-        if try removeVerifiedKextIfPresent(at: anchorInjURL, expectedBundleID: "org.garnet.anchor-injector") {
-            removed.append(anchorInjURL.path)
-        }
-        let bootKCGarnetURL = kextsDir.appendingPathComponent("Garnet.kext")
-        if try removeVerifiedKextIfPresent(at: bootKCGarnetURL, expectedBundleID: SystemDiskInstaller.garnetBundleID) {
-            removed.append(bootKCGarnetURL.path)
-        }
-        let bootKCHdauURL = kextsDir.appendingPathComponent("GarnetHDAU.kext")
-        if try removeVerifiedKextIfPresent(at: bootKCHdauURL, expectedBundleID: "org.garnet.hdau") {
-            removed.append(bootKCHdauURL.path)
-        }
-        let bootKCAccelURL = kextsDir.appendingPathComponent("GarnetAccel.kext")
-        if try removeVerifiedKextIfPresent(at: bootKCAccelURL, expectedBundleID: SystemDiskInstaller.accelBundleID) {
-            removed.append(bootKCAccelURL.path)
-        }
-        let smcGarnetURL = kextsDir.appendingPathComponent("SMCGarnetGPU.kext")
-        if try removeVerifiedKextIfPresent(at: smcGarnetURL, expectedBundleID: "org.garnet.smc") {
-            removed.append(smcGarnetURL.path)
-        }
-        removed.append(contentsOf: try removeRetiredLegacyESPKexts(in: kextsDir))
-        let recoverToolURL = toolsDir.appendingPathComponent(recoverToolFilename)
-        try rejectSymlink(at: recoverToolURL)
-        if fm.fileExists(atPath: recoverToolURL.path) {
-            if (try? PayloadVerifier.verifyPE32PlusEFI(at: recoverToolURL)) != nil {
-                try fm.removeItem(at: recoverToolURL)
-                removed.append(recoverToolURL.path)
+
+        // The baseline has done its job: move it aside so the next configure records the
+        // config the user has by then. On failure it stays and configure archives it instead.
+        var archivedBaselinePath: String?
+        let usedBaseline = ocDir.appendingPathComponent(baselineBackupFilename)
+        if restoredFrom == usedBaseline.path {
+            let archived = unusedURL(in: ocDir, baseName: "\(baselineBackupFilename).\(backupTimestamp())")
+            if (try? fm.moveItem(at: usedBaseline, to: archived)) != nil {
+                archivedBaselinePath = archived.path
+                pruneArchivedBaselines(in: ocDir, keeping: archived)
             }
         }
 
@@ -2806,7 +2938,9 @@ public enum OpenCoreValidator {
             preRestoreBackupPath: preRestoreBackup.path,
             restoredFromBackupPath: restoredFrom,
             stripOnly: effectiveStripOnly,
-            removedArtifacts: removed
+            removedArtifacts: removed,
+            archivedBaselinePath: archivedBaselinePath,
+            disabledKexts: disabledKexts
         )
     }
 
@@ -2938,6 +3072,9 @@ public enum OpenCoreValidator {
     }
 
     private static func looksAlreadyGarnetConfigured(_ root: [String: Any]) -> Bool {
+        if root[configuredMarkerKey] != nil {
+            return true
+        }
         let kernelAdd = ((root["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
         if kernelAdd.contains(where: { entry in
             let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
@@ -3007,21 +3144,47 @@ public enum OpenCoreValidator {
         }
     }
 
-    private static func removeVerifiedKextIfPresent(at kextURL: URL, expectedBundleID: String) throws -> Bool {
-        try removeVerifiedKextIfPresent(at: kextURL, expectedBundleIDs: [expectedBundleID])
+    private static func isVerifiedKext(at kextURL: URL, expectedBundleIDs: Set<String>) throws -> Bool {
+        try rejectSymlink(at: kextURL)
+        guard isRegularDir(at: kextURL) else { return false }
+        try rejectSymlink(at: kextURL.appendingPathComponent("Contents/Info.plist"))
+        return hasVerifiedBundleID(at: kextURL, expectedBundleIDs: expectedBundleIDs)
     }
 
-    private static func removeVerifiedKextIfPresent(at kextURL: URL, expectedBundleIDs: Set<String>) throws -> Bool {
-        try rejectSymlink(at: kextURL)
-        let fm = FileManager.default
-        guard isRegularDir(at: kextURL) else { return false }
-        let plistURL = kextURL.appendingPathComponent("Contents/Info.plist")
-        try rejectSymlink(at: plistURL)
-        guard hasVerifiedBundleID(at: kextURL, expectedBundleIDs: expectedBundleIDs) else {
-            return false
+    /// OpenCore halts on an enabled Kernel.Add entry whose files are missing. Disables such
+    /// entries, counting anything in `removing` as missing, and returns their bundle paths.
+    private static func disableMissingKexts(
+        in root: inout [String: Any], kextsDir: URL, removing: Set<String>
+    ) -> [String] {
+        guard var kernel = root["Kernel"] as? [String: Any],
+              var add = kernel["Add"] as? [[String: Any]] else {
+            return []
         }
-        try fm.removeItem(at: kextURL)
-        return true
+        func isFile(_ url: URL) -> Bool {
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+        }
+        var disabled: [String] = []
+        for idx in add.indices {
+            guard (add[idx]["Enabled"] as? Bool) == true,
+                  let bundlePath = add[idx]["BundlePath"] as? String, !bundlePath.isEmpty else {
+                continue
+            }
+            let bundle = kextsDir.appendingPathComponent(bundlePath)
+            let plistPath = (add[idx]["PlistPath"] as? String) ?? ""
+            let executable = (add[idx]["ExecutablePath"] as? String) ?? ""
+            let topName = bundlePath.split(separator: "/").first.map { $0.lowercased() } ?? ""
+            let present = !removing.contains(topName)
+                && isFile(bundle.appendingPathComponent(plistPath.isEmpty ? "Contents/Info.plist" : plistPath))
+                && (executable.isEmpty || isFile(bundle.appendingPathComponent(executable)))
+            if !present {
+                add[idx]["Enabled"] = false
+                disabled.append(bundlePath)
+            }
+        }
+        kernel["Add"] = add
+        root["Kernel"] = kernel
+        return disabled
     }
 
     private static func rejectSymlink(at url: URL) throws {
@@ -3031,21 +3194,46 @@ public enum OpenCoreValidator {
         }
     }
 
-    private static func writeTimestampedBackup(rawData: Data, nextTo configURL: URL, label: String) throws -> URL {
+    private static func backupTimestamp() -> String {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyyMMdd-HHmmss"
-        let baseName = "\(configURL.lastPathComponent).\(label)-\(df.string(from: Date()))"
-        let dir = configURL.deletingLastPathComponent()
+        return df.string(from: Date())
+    }
 
-        var backupURL = dir.appendingPathComponent(baseName)
+    private static func unusedURL(in dir: URL, baseName: String) -> URL {
+        var url = dir.appendingPathComponent(baseName)
         var suffix = 1
-        while FileManager.default.fileExists(atPath: backupURL.path) {
-            backupURL = dir.appendingPathComponent("\(baseName)-\(suffix)")
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = dir.appendingPathComponent("\(baseName)-\(suffix)")
             suffix += 1
         }
-        try rawData.write(to: backupURL, options: .atomic)
-        return backupURL
+        return url
+    }
+
+    private static func writeTimestampedCopy(_ data: Data, to dir: URL, baseName: String) throws -> URL {
+        let url = unusedURL(in: dir, baseName: "\(baseName).\(backupTimestamp())")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    private static func writeTimestampedBackup(rawData: Data, nextTo configURL: URL, label: String) throws -> URL {
+        try writeTimestampedCopy(
+            rawData,
+            to: configURL.deletingLastPathComponent(),
+            baseName: "\(configURL.lastPathComponent).\(label)"
+        )
+    }
+
+    /// Keeps `maxArchivedBaselines` archived baselines: `newest` and the latest others.
+    private static func pruneArchivedBaselines(in dir: URL, keeping newest: URL) {
+        let prefix = "\(baselineBackupFilename)."
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        let older = names.filter { $0.hasPrefix(prefix) && $0 != newest.lastPathComponent }
+            .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+        for name in older.dropFirst(maxArchivedBaselines - 1) {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
     }
 
     private static func applyRecoveryToolEntry(to root: inout [String: Any]) {
@@ -3385,6 +3573,7 @@ public enum OpenCoreValidator {
     }
 
     private static func stripGarnetEntries(from root: inout [String: Any]) {
+        root.removeValue(forKey: configuredMarkerKey)
         if var kernel = root["Kernel"] as? [String: Any],
            var kernelAdd = kernel["Add"] as? [[String: Any]] {
             kernelAdd.removeAll { entry in

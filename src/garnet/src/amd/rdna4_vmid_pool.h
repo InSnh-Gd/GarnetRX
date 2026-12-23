@@ -8,12 +8,14 @@ namespace rdna4vmid {
 constexpr uint32_t kFirst = 1u;
 constexpr uint32_t kLast = 15u;
 constexpr uint32_t kSlots = 16u;
-constexpr uint32_t kMaxDomains = 5u;
+constexpr uint32_t kMaxDomains = 8u;
 constexpr uint32_t kDomainVcn0 = 0u;
 constexpr uint32_t kDomainVcn1 = 1u;
 constexpr uint32_t kDomainGfx = 2u;
 constexpr uint32_t kDomainCompute = 3u;
-constexpr uint32_t kDomainSdma = 4u;
+// One domain per SDMA user slot: slots finish out of order with respect to each other.
+constexpr uint32_t kDomainSdma0 = 4u;
+constexpr uint32_t kSdmaDomains = 4u;
 constexpr uint32_t kAllVmidsMask      = 0xffffu;
 constexpr uint32_t kMesGfxhubVmidMask = 0x00feu; // VMIDs 1..7 owned by MES GFXHUB
 constexpr uint32_t kMesMmhubVmidMask  = 0x00feu; // VMIDs 1..7 owned by MES MMHUB
@@ -73,6 +75,15 @@ class Pool {
 
     bool usable(uint32_t vmid) const { return vmid >= kFirst && vmid <= kLast && !(reservedMask_ & (1u << vmid)); }
     void touch(Slot &slot) { slot.age = ++age_; }
+    // Detach the owner but keep the submit pins and fences: the work may still be running.
+    void quarantineSlot(Slot &slot) {
+        slot.owner = 0;
+        slot.pd = slot.boundSeq = slot.flushSeq = slot.age = 0;
+        slot.flushPending = false;
+        slot.pinned = true;
+        slot.quarantined = true;
+        ++stats_.quarantines;
+    }
     bool fencesIdle(Slot &slot, uint32_t *waitDomain = nullptr, uint64_t *waitSeq = nullptr) {
         for (uint32_t domain = 0; domain < kMaxDomains; ++domain) {
             if (!slot.fencePending[domain]) continue;
@@ -201,8 +212,16 @@ public:
     bool idle(uint32_t vmid) {
         if (vmid >= kSlots) return true;
         Slot &slot = slots_[vmid];
+        if (slot.quarantined) return true;
         if (slot.inFlight) return false;
         return fencesIdle(slot);
+    }
+
+    // False while work submitted on a quarantined VMID may still run; it must not change owner then.
+    bool quarantineDrained(uint32_t vmid) {
+        if (vmid >= kSlots) return false;
+        Slot &slot = slots_[vmid];
+        return !slot.quarantined || (!slot.inFlight && fencesIdle(slot));
     }
 
     Result grab(uintptr_t owner, uint64_t pd, uint64_t tlbSeq, Grant &out) {
@@ -278,10 +297,7 @@ public:
         if (!owner || vmid < kFirst || vmid > kLast) return false;
         Slot &slot = slots_[vmid];
         if (slot.owner != owner || slot.quarantined) return false;
-        slot = Slot {};
-        slot.pinned = true;
-        slot.quarantined = true;
-        ++stats_.quarantines;
+        quarantineSlot(slot);
         return true;
     }
 
@@ -289,10 +305,7 @@ public:
         if (!usable(vmid)) return false;
         Slot &slot = slots_[vmid];
         if (slot.quarantined) return false;
-        slot = Slot {};
-        slot.pinned = true;
-        slot.quarantined = true;
-        ++stats_.quarantines;
+        quarantineSlot(slot);
         return true;
     }
 
@@ -306,7 +319,7 @@ public:
     }
 
     void noteSubmit(uint32_t vmid, uint32_t domain, uint64_t seq) {
-        if (vmid < kFirst || vmid > kLast || domain >= kMaxDomains || slots_[vmid].quarantined) return;
+        if (vmid < kFirst || vmid > kLast || domain >= kMaxDomains) return;
         Slot &slot = slots_[vmid];
         if (!slot.fencePending[domain] || seq > slot.fenceSeq[domain]) slot.fenceSeq[domain] = seq;
         slot.fencePending[domain] = true;

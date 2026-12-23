@@ -1570,6 +1570,8 @@ static BOOL gm_populate_radv_dispatch_preopen(void *h, gm_vk_dispatch_t *vk) {
     GM_LOAD_SYM(h, radv_import_timeline_syncobj_v1, "radv_darwin_import_timeline_syncobj_v1");
     GM_LOAD_SYM(h, radv_submit_compute_pm4_v1, "radv_darwin_submit_compute_pm4_v1");
     GM_LOAD_SYM(h, radv_wait_seqno_v1, "radv_darwin_wait_seqno_v1");
+    GM_LOAD_SYM(h, radv_cmd_begin_dispatch_overflow_v1, "radv_darwin_cmd_begin_dispatch_overflow_v1");
+    GM_LOAD_SYM(h, radv_cmd_end_dispatch_overflow_v1, "radv_darwin_cmd_end_dispatch_overflow_v1");
     RDNA4R.radvRdna4nCall = (rdna4_darwin_rdna4n_call_fn)dlsym(h, "radv_darwin_rdna4n_call");
     RDNA4R.radvImportVramBo = (rdna4_darwin_import_vram_bo_fn)dlsym(h, "radv_darwin_import_vram_bo");
     RDNA4R.radvImportVramBoV2 = (rdna4_darwin_import_vram_bo_v2_fn)dlsym(h, "radv_darwin_import_vram_bo_v2");
@@ -2595,11 +2597,11 @@ static void gm_open_radv_attempt(void) {
                           pcKey, sizeof(pcKey));
     (void)pcKey;
 
-    /* Recompute xlate key with live device feature profile & write .keymeta for UUID-aware pruning. */
+    /* Add the live device feature profile to the xlate key & write .keymeta for UUID-aware pruning. */
     char liveXlateKey[65];
     uint8_t profFp[32] = { 0 };
     (void)rdna4x_v4_profile_fingerprint(profFp);
-    gm_hex_encode(profFp, sizeof(profFp), liveXlateKey);
+    gm_xlate_dir_key(liveXlateKey, xlUuidHex, RDNA4R.osVersion, profFp);
     gm_cache_plan_tiers(rdna4_is_ws() ? true : false, rdna4x_sandboxed() ? true : false,
                         noDisk, getenv("HOME"), userCacheDir[0] ? userCacheDir : NULL,
                         garnet_getenv("GARNET_PCACHE_DIR"), getprogname(),

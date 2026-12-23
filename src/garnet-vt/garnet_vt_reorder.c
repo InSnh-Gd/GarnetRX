@@ -287,6 +287,21 @@ void garnet_vt_reorder_flush(struct garnet_vt_reorder_queue *q,
     emit_minigop(q, &saved[count - 1u], saved, count - 1u, jobs, jobCount);
 }
 
+static void add_owed_frame(void *frames[GARNET_VT_REORDER_MAX_ABANDON], uint32_t *count, void *frame) {
+    for (uint32_t i = 0; i < *count; ++i)
+        if (frames[i] == frame) return;
+    if (*count < GARNET_VT_REORDER_MAX_ABANDON) frames[(*count)++] = frame;
+}
+
+uint32_t garnet_vt_reorder_abandon(const struct garnet_vt_reorder_queue *q,
+                                   const struct garnet_vt_reorder_job *jobs, uint32_t firstJob, uint32_t jobCount,
+                                   void *frames[GARNET_VT_REORDER_MAX_ABANDON]) {
+    uint32_t count = 0;
+    for (uint32_t i = firstJob; i < jobCount; ++i) add_owed_frame(frames, &count, jobs[i].input.frame);
+    for (uint32_t i = 0; i < q->pendingCount; ++i) add_owed_frame(frames, &count, q->pending[i].frame);
+    return count;
+}
+
 bool garnet_vt_reorder_push(struct garnet_vt_reorder_queue *q,
                             const struct garnet_vt_reorder_input *input,
                             struct garnet_vt_reorder_job jobs[GARNET_VT_REORDER_MAX_EMIT],

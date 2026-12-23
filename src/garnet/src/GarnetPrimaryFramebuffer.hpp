@@ -276,6 +276,11 @@ private:
                                       bool forceReprogram = false);
     void     syncHdrExitTimer();
     void     teardownHdrExitTimer();
+    static void wakeRetryTrampoline(OSObject *target, IOTimerEventSource *sender);
+    void     onWakeRetry();
+    void     armWakeRetryLocked();
+    void     syncWakeRetry();
+    void     teardownWakeRetry();
     void     onHdrExitTimer();
     static void hdrExitTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
     void     syncAudioAndVrrLocked(GarnetDriver *driver, const rdna4edidmodes::DetailedTiming &timing,
@@ -486,6 +491,12 @@ private:
     IOTimerEventSource         *fConnectReplayTimer { nullptr };
     IOTimerEventSource         *fUclkTimer      { nullptr };
     IOTimerEventSource         *fHdrExitTimer   { nullptr };
+    // One delayed retry after a DPMS wake that did not light the output (all under fFbLock).
+    IOTimerEventSource         *fWakeRetryTimer { nullptr };
+    bool                        fWakeRetryAllowed { true };
+    bool                        fWakeRetryPending { false };
+    bool                        fInWakeRetry      { false };
+    bool                        fWakeUnconfirmed  { false };
     IrqSlot                     fVblSlot        {};
     IrqSlot                     fConnectSlot    {};
     rdna4hpd::ConnectOwedLatch  fConnectOwed    {};

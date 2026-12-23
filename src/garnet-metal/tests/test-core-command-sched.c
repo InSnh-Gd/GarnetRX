@@ -1309,7 +1309,134 @@ static void test_standin_iosurface_plane_alias_key_and_dedupe(void) {
     free(texBuf);
 }
 
+static VkResult g_forced_submit_result;
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_forced_queue_submit(
+    VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
+    if (g_forced_submit_result != VK_SUCCESS) return g_forced_submit_result;
+    return g_real_mock_queue_submit(q, count, submits, fence);
+}
+
+/* A failed vkQueueSubmit must not leave a timeline value that nothing will signal. */
+static void test_failed_submit_leaves_no_unsignaled_timeline_value(void) {
+    static const VkResult results[] = {
+        VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+        VK_ERROR_DEVICE_LOST, VK_ERROR_UNKNOWN,
+    };
+    for (unsigned i = 0u; i < sizeof(results) / sizeof(results[0]); ++i) {
+        const bool unchanged = i < 2u;
+        mock_vk_state_t mv;
+        mock_vk_init(&mv);
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        g_real_mock_queue_submit = vk.queue_submit;
+        vk.queue_submit = mock_forced_queue_submit;
+        mock_vk_fill_platform(&mv, &plat);
+
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 32ull << 20);
+        gm_managed_mgr_t mmgr;
+        gm_managed_mgr_init(&mmgr, &dev, &pool, 8ull << 30);
+        gm_cmd_sched_t sched;
+        assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
+
+        gm_cb_state_t failed, next;
+        gm_cb_state_init(&failed, 1u, (VkCommandBuffer)(uintptr_t)0x1000u);
+        gm_cb_state_init(&next, 2u, (VkCommandBuffer)(uintptr_t)0x2000u);
+
+        g_forced_submit_result = results[i];
+        assert(gm_cmd_sched_submit(&sched, &failed) == results[i]);
+        assert(failed.status == GM_CB_STATUS_ERROR);
+        assert(failed.signal_val == 0ull);
+        assert(failed.submit_indeterminate == !unchanged);
+        assert(gm_vk_is_quarantined(&dev) == !unchanged);
+
+        g_forced_submit_result = VK_SUCCESS;
+        if (unchanged) {
+            assert(atomic_load(&sched.gfx_signal_seq) == 0ull);
+            assert(gm_cmd_sched_submit(&sched, &next) == VK_SUCCESS);
+            assert(next.signal_val == 1ull);
+            assert(gm_cmd_sched_complete_up_to(&sched, &next) == 1u);
+        } else {
+            /* Rejected before reaching the queue, so its own state is known. */
+            assert(gm_cmd_sched_submit(&sched, &next) == results[i]);
+            assert(next.signal_val == 0ull);
+            assert(!next.submit_indeterminate);
+        }
+
+        gm_cb_state_destroy(&failed);
+        gm_cb_state_destroy(&next);
+        gm_cmd_sched_destroy(&sched);
+        gm_managed_mgr_destroy(&mmgr);
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mock_vk_destroy(&mv);
+    }
+}
+
+/* The upload path of a queue that submits for itself (Metal 4). */
+static void test_external_managed_upload(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 32ull << 20);
+    gm_managed_mgr_t mgr;
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    gm_managed_buf_t buf;
+    assert(gm_managed_buf_create(&mgr, 1ull << 20, false, NULL, &buf) == VK_SUCCESS);
+    assert(buf.managed_dual);
+    const VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0x1000u;
+    const uint32_t copies = mv.copy_buf_calls;
+    gm_managed_external_upload_t up;
+    VkSemaphore sem = VK_NULL_HANDLE;
+    uint64_t value = 0ull;
+
+    assert(gm_managed_did_modify_range(&mgr, &buf, 0ull, 4096ull));
+    assert(gm_managed_external_upload_begin(&up, &dev, &mgr, &pool, cmd, true) == 1u);
+    assert(mv.copy_buf_calls == copies + 1u);
+    assert(up.signal_val == 1ull && up.serial != 0ull);
+    assert(atomic_load(&buf.last_use_serial) == up.serial);
+    assert(pthread_mutex_trylock(&mgr.submit_mu) != 0);
+    /* A failed submission leaves the ranges dirty and publishes nothing. */
+    gm_managed_external_upload_end(&up, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(buf.dirty.count == 1u && atomic_load(&mgr.any_dirty_count) == 1u);
+    assert(atomic_load(&mgr.managed_upload) == 0ull && atomic_load(&mgr.prep_active) == 0u);
+    assert(!gm_managed_prior_upload_wait(&dev, &mgr, false, &sem, &value));
+
+    assert(gm_managed_external_upload_begin(&up, &dev, &mgr, &pool, cmd, true) == 1u);
+    gm_managed_external_upload_end(&up, VK_SUCCESS);
+    assert(buf.dirty.count == 0u && atomic_load(&mgr.any_dirty_count) == 0u);
+    /* Only the other queue has to wait, and only until the value is reached. */
+    assert(!gm_managed_prior_upload_wait(&dev, &mgr, true, &sem, &value));
+    assert(gm_managed_prior_upload_wait(&dev, &mgr, false, &sem, &value));
+    assert(sem == mgr.managed_timeline && value == 1ull);
+    gm_memory_pool_complete_serial(&pool, up.serial);
+
+    assert(gm_managed_external_upload_begin(&up, &dev, &mgr, &pool, cmd, false) == 0u);
+    assert(up.serial == 0ull && up.signal_val == 0ull);
+    gm_managed_external_upload_end(&up, VK_SUCCESS);
+
+    gm_managed_buf_destroy(&mgr, &buf, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
+    test_external_managed_upload();
+    test_failed_submit_leaves_no_unsignaled_timeline_value();
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
     test_v021_sched_peek_oldest_and_over256_managed_drain();

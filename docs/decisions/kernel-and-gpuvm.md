@@ -146,7 +146,100 @@ Diagnosing end-to-end display/compositor/video jitter requires measuring each fr
 
 ---
 
-## 7. Keep MMHUB/GFXHUB Hardware GART Contexts and DMCUB Resident Across S5 Shutdown
+## 7. Prefer 2 MiB Placement for Every Large VRAM Buffer
+
+- **Status**: Accepted (measured on RX 9060 XT)
+- **Date**: 2026-12-23
+- **Repos**: `Garnet` (`src/garnet/src/amd/{amdgpu_vram.h,garnet_submit_pure.h,garnet_vram_slab.cpp,garnet_vram_alloc.cpp}`)
+
+### Context
+Only buffers whose size was an exact multiple of 2 MiB were placed on a 2 MiB boundary. Any other large buffer usually started off one and was mapped with 4 KiB PTEs. Random GPU reads over such buffers were slower than over aligned ones by 2.15x at 64 MiB, 1.75x at 128 MiB, 1.74x at 256 MiB and 1.63x at 512 MiB.
+
+### Decision
+- Ask for 2 MiB placement for every range-allocated buffer of at least 2 MiB, without growing its size. If no span allows it, use the alignment the buffer needs.
+- A size that is not a multiple of 2 MiB leaves a gap. Those sizes stop asking once less than a fifth of the pool is free, because a buffer that no longer fits moves to system memory, which costs more than the TLB misses.
+- `garnet-align2m=0` restores the old placement.
+
+### Alternatives Considered
+- **Buddy allocator**: rejected in an allocation simulation, before any hardware run.
+- **Two-ended placement (small and large buffers from opposite ends)**: no advantage over preferred alignment in the same simulation, and more code.
+- **PTE fragments for the remaining 4 KiB mappings**: not implemented. Random reads over 512 separate 1 MiB buffers were 8% to 9% slower than over one buffer of the same span. `GarnetMetal` now places Private buffers of up to 1 MiB in its 4 MiB slabs (`GM_POOL_PRIVATE_SUBALLOC_MAX_BYTES`), which removes that gap without touching the page-table code. Mapped memory keeps the 256 KiB limit.
+
+### Consequences
+- The same probe measures 0.999x to 1.003x at all four sizes. Copy bandwidth matches the previous kernel when both are measured in the same state after a reboot.
+- A nearly full or fragmented pool still produces 4 KiB mappings.
+
+---
+
+---
+
+## 8. Queue Waits, Resets, Page-Table Rollback and SDMA Completion (`0.3.1`)
+
+### A 2-second wait is not a hang
+
+- **Decision**: A capped wait resets a queue only if the queue completed nothing for 2 seconds. Free, unmap, close and system sleep keep waiting for up to 30 seconds while work completes. Runtime power management does not.
+- **Why**: The old rule reset queues that were only long, dropped their jobs, and blamed whichever session was first in the queue.
+- **Cost**: Free, unmap and close hold the session lock while they wait, so other threads of the same program can be blocked for about 30 seconds in total, plus a few seconds of final waits. Other programs and the reset path do not need that lock.
+- **At the limit**: Unmap returns a timeout and changes nothing. Free returns busy and keeps the buffer until it is freed again or the session closes, because unmapping under a running job makes it fault. Close keeps all memory of the session until reboot.
+- **Rejected**: Quarantine and unmap on free at the limit. That was safe only while a timeout meant the queue had been reset.
+
+### Dropped jobs are recorded, not reported
+
+- **Decision**: A reset counts the jobs it dropped, in total and per session. Waits still report them as complete.
+- **Why**: Returning an error also reaches the window server and could end the login session.
+- **Not used**: `fAffectedByReset` in the accelerator kext. It is the return value of `affectedByHardwareReset()`, which the system's accelerator code can call, so writing it changes behaviour.
+
+### Unanswered queue requests keep their memory
+
+- **Decision**: A queue whose ADD_QUEUE was submitted but not answered keeps its backing and its slot until reboot, also at wake.
+- **Why**: No recorded reason supported the earlier release at wake, and the firmware may still act on the request.
+- **Cost**: One queue slot and its buffers per event.
+
+### Blocks of a failed mapping wait for the TLB flush
+
+- **Decision**: Hold the blocks off the free list, flush without `gVramPoolLock`, then free or quarantine them.
+- **Why**: The flush needs the GFXOFF guard (Rank 0), so it cannot start under `gVramPoolLock` (Rank 2).
+- **Rejected**: Taking the GFXOFF guard before every mapping. It would add cost to each successful map for a rare failure.
+- **Cost**: One TLB flush per failed mapping. A failed flush loses the new blocks (16 KiB each) until reboot, and up to three pages of the session's last block until it closes.
+
+### One last SDMA sequence number per slot
+
+- **Decision**: Sessions and the VMID pool keep the last job of each of the four slots.
+- **Why**: Each slot is first in, first out, so its last job covers all earlier ones. Slots are independent of each other.
+- **Rejected**: The contiguous watermark. It stops at the oldest unfinished job of any session, so one long copy would make every other session wait, time out on unmap, and hold its VMID.
+- **Cost**: Submit does one extra 8-byte store under a lock it already holds. No added lock, register access or wait. A session grows by 32 bytes and each VMID entry by about 32.
+
+### SDMA work that never finishes
+
+- **Decision**: If a queue does not drain when its session closes, its jobs count as running until their fence arrives, in practice until reboot. The slot, the ring and the session's memory are kept.
+- **Cost**: The rings then also count as busy, so the GPU no longer enters GFXOFF until reboot.
+- **Free**: Freeing a mapped buffer returns busy while SDMA runs. SDMA has no hang recovery of its own, so behind a stuck copy it stays busy until the session closes.
+
+### The VRAM pool lock and the VMID lock are never held together
+
+- **Decision**: The failed-clear path releases `gVramPoolLock` before it takes `gVmidLock`.
+- **Why**: VMID reuse takes the SDMA lock under `gVmidLock`, and SDMA ring allocation takes `gVramPoolLock` under the SDMA lock. A third nesting closes the circle.
+- **Evidence**: Source review of every nesting of the three locks. There is no regression test.
+
+---
+
+---
+
+## 9. Repeated Failed Boots Without Persistent NVRAM (`0.3.1`)
+
+- **Decision**: Acceleration stays off until the strike file on disk was read. An unreadable file closes acceleration for one boot after the timeout and leaves the count alone, so the next boot tries again.
+- **Decision**: Changing the driver, macOS or a garnet boot argument voids old disk strikes, so a repaired install is never kept parked.
+- **Decision**: Argument hashes are added per argument instead of sorting, which gives the same order independence without a sort buffer on the kernel stack.
+
+## 10. Power Loss After an Uncompleted Suspend (`0.3.1`)
+
+- **Decision**: Power loss without any saved state quarantines instead of cold re-initialising, because the VMID 0 page table is random then.
+- **Decision**: A suspend that cannot save user VRAM gives up the sessions and keeps the display. `garnet-s3-lossy=0` restores the refusal.
+- **Open**: Not tested on hardware, including how WindowServer reacts to losing its session.
+
+---
+
+## 11. Keep MMHUB/GFXHUB Hardware GART Contexts and DMCUB Resident Across S5 Shutdown
 
 - **Status**: Accepted and Implemented (`src/garnet/src/amd/amdgpu_init.cpp`)
 - **Date**: 2026-12-23
@@ -170,4 +263,5 @@ During S5 shutdown, macOS keeps the primary OTG/HUBP console scanout live until 
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.
 - `2026-12-18`: Verified `PtShadowPool` live boot/churn, `Garnet,PspAsdLoaded = Yes (sid=0)` on Navi 44 PSP `14.0.2`, and added Decision 5 documenting the standalone `garnet-framepath` internal CLI profiler.
 - `2026-12-18`: Implemented Decision 4 dynamic `hw.memsize / 3` GTT scaling and deterministic BootKC `IOBSD` matching notification, and added Decision 6 documenting the per-session read-only shared timeline counter page (`0x80000004`).
-- `2026-12-23`: Added Decision 7 documenting why S5 shutdown keeps MMHUB/GFXHUB hardware GART contexts and DMCUB resident before `pci_s5_quiesce_device()`, including the VFIO bus-reset trade-off.
+- `2026-12-23`: Added Decision 7 on preferred 2 MiB placement for large VRAM buffers and Decisions 8–10 for `0.3.1` queue/reset/watchdog/S3 behavior.
+- `2026-12-23`: Added Decision 11 documenting why S5 shutdown keeps MMHUB/GFXHUB hardware GART contexts and DMCUB resident before `pci_s5_quiesce_device()`, including the VFIO bus-reset trade-off.

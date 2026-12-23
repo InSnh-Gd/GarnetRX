@@ -154,6 +154,15 @@ Keep watchdog health criteria and dwell unchanged. Match buffered registry outpu
 
 ---
 
+---
+
+## 8. Metal 4 Managed Uploads and Queue Faults (`0.3.1`)
+
+- Metal 4 Managed uploads cover every dirty buffer at commit time, because argument tables hold bare addresses. Rejected: uploading inline while encoding (the behaviour before 2d66cbd6): it cannot see CPU writes made between encoding and commit. Cost: one atomic load per commit when nothing is dirty; with dirty buffers, one transient command pool per commit (pool reuse is the obvious optimisation if a profile shows it).
+- Metal 4 queue faults: sticky only for device loss, quarantine, a submit error that may have left work on the GPU, or retirement that never completes. Event-wait, surface-wait, sparse-drain and sparse-mapping failures are reported by the next commit. A timed-out `waitForEvent:` lets later work run without the dependency; the alternative was a queue dead until the app restarts.
+
+---
+
 ## Change Log
 - `2026-12-22`: Implemented archive-driven sparse RADV Darwin entrypoint tables (`LC_DYLD_CHAINED_FIXUPS`, `-Wl,-undefined,dynamic_lookup` removed) and GarnetMetal cold-start fixes (`LC_UUID`, single pipecache load, lazy pretranslate worker spawn).
 - `2026-12-10`: Initial functional-domain consolidation (`b10f3daf`, `4fe4768d`, `baf78041`, `47d6c187`, `180cc044`, `0ba0ba4e`, `3ced94ac`, Mesa `547855b0870`).

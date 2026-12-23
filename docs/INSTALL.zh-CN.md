@@ -83,7 +83,7 @@ sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode auxkc
 | 将单个应用排除出 Metal 加速 | 将 `.app` 拖入 `Garnet.app` -> Status & Denylist，或执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl denylist add-app /Applications/ProblemApp.app`。 |
 | 导出脱敏诊断包 | 在 Status & Denylist 点击导出，或执行 `garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz`。 |
 | 重建 AuxKC | 执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl rebuild-aux`（加 `--dry-run` 预览），失败时会自动回滚。 |
-| 重置启动看门狗 | 连续两次未能进入桌面时，第三次开机会自动停泊 Garnet 以便安全进入桌面（正常进入桌面 15 秒后计数清零；跨重启需要硬件 UEFI NVRAM）。在 Status & Denylist 重置，或执行 `sudo garnetctl watchdog reset` 后重启。 |
+| 重置启动看门狗 | 连续两次未能进入桌面时，第三次开机会自动停泊 Garnet 以便安全进入桌面（正常进入桌面 15 秒后计数清零）。如果 NVRAM 不能跨重启保存，计数会改存在磁盘上，此时第三次开机保留基本显示，只停用 GPU 加速。重新安装 Garnet 会清除磁盘计数。为减少 NVRAM 擦写，只有在 macOS、Garnet 版本或 `garnet-*` 启动参数变化之后才开始计数；配置没有变化且之前正常的系统，启动失败不会计入 NVRAM。在 Status & Denylist 重置，或执行 `sudo garnetctl watchdog reset` 后重启。 |
 | 从 OpenCore 启动菜单恢复 | 选择 Garnet: Safe Boot & Recovery（`GarnetRecover.efi`）。`[1] Safe Boot Once` 仅通过 NVRAM 临时禁用本次启动，不修改 EFI 文件；`[2] Safe Boot & Uninstall Garnet` 会将当前配置备份为 `config.plist.garnet-before-recover`，还原 `config.plist.garnet-pre-garnet`，并在下次进入桌面时自动卸载（日志位于 `/Library/Logs/Garnet/recovery-complete.txt`）。macOS 安全模式（`-x`）也会自动绕过 Garnet。 |
 | 手动卸载 | 确认文件系统 SIP 已解锁（`0x0002` 或 `0x0003`）以便删除 `/Library/GPUBundles`。点击 Install / Uninstall -> Uninstall Garnet...（或执行 `sudo garnetctl uninstall`），挂载 EFI 分区后点击 OpenCore Assistant -> Restore OpenCore...（或执行 `garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist`，缺少基线备份时加 `--strip-only`）。`restore-oc` 不会删除 `Lilu.kext` 或 `AMFIAnchor.kext`。 |
 

@@ -341,17 +341,19 @@ uint64_t gm_vs_cache_note_barrier(gm_vram_surf_cache_t *vc, uint64_t vs_id,
                                   VkImageLayout layout, bool clear_gfx_att);
 bool gm_vs_cache_seed_matches(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed);
 void gm_vs_cache_set_seed(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed, bool mark_dirty, uint64_t now_ns);
+/* Flush callbacks return false when the write-back failed and must be retried: the entry then
+ * stays dirty, as it does when it is written again while the callback runs. */
 bool gm_vs_cache_flush_one(gm_vram_surf_cache_t *vc, uint64_t vs_id,
-                           void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                           bool (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                            void *ctx);
 uint32_t gm_vs_cache_flush_iosurface(gm_vram_surf_cache_t *vc, uint32_t iosurface_id,
-                                     void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                     bool (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                                      void *ctx);
 
 void gm_vs_cache_put(gm_vram_surf_cache_t *vc, uint64_t vs_id);
 void gm_vs_cache_mark_dirty(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t now_ns);
 uint32_t gm_vs_cache_flush_idle(gm_vram_surf_cache_t *vc, uint64_t now_ns,
-                                void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                bool (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                                 void *ctx);
 
 /* ---- IOSurface Byte-Range Alias Detector ---- */

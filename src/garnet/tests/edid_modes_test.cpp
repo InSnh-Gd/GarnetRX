@@ -79,7 +79,114 @@ bool contains_mode(const rdna4edidmodes::ModeList &list, uint32_t w, uint32_t h)
 
 }  // namespace
 
+// One DisplayID data block in an EDID extension, parsed back into timings.
+static size_t parse_one_displayid(uint8_t version, uint8_t tag, uint8_t rev,
+                                  const uint8_t *body, uint8_t bytes,
+                                  rdna4edidmodes::DetailedTiming *out, size_t maxOut) {
+	uint8_t ext[128] {};
+	ext[0] = 0x70u;
+	ext[1] = version;
+	ext[2] = static_cast<uint8_t>(bytes + 3u);
+	ext[5] = tag;
+	ext[6] = rev;
+	ext[7] = bytes;
+	std::memcpy(ext + 8, body, bytes);
+	uint32_t sum = 0u;
+	for (size_t i = 1u; i < 8u + bytes; ++i) sum += ext[i];
+	ext[8u + bytes] = static_cast<uint8_t>(0u - sum);
+	sum = 0u;
+	for (size_t i = 0u; i < 127u; ++i) sum += ext[i];
+	ext[127] = static_cast<uint8_t>(0u - sum);
+	return rdna4edidmodes::parseDisplayIdBlock(ext, out, maxOut);
+}
+
+// Descriptor layouts as decoded by edid-decode (parse-displayid-block.cpp).
+static void test_displayid_descriptor_layouts() {
+	rdna4edidmodes::DetailedTiming t[4] {};
+
+	// Type II: 2560x1440, hfp/hsync in the high/low nibble, likewise vfp/vsync.
+	const uint8_t type2[11] = { 0x55u, 0x5Eu, 0x00u, 0x08u, 0x3Fu, 0x27u, 0x53u, 0x9Fu, 0x05u, 40u, 0x24u };
+	expect_u("Type II count", parse_one_displayid(0x13u, 0x04u, 0u, type2, 11u, t, 4u), 1u);
+	expect_u("Type II width", t[0].width, 2560u);
+	expect_u("Type II hblank", t[0].hBlank, 160u);
+	expect_u("Type II hfront", t[0].hSyncOffset, 48u);
+	expect_u("Type II hsync", t[0].hSyncWidth, 32u);
+	expect_u("Type II vfront", t[0].vSyncOffset, 3u);
+	expect_u("Type II vsync", t[0].vSyncWidth, 5u);
+
+	// Type VI: bit 7 of the width word is hsync polarity (not interlace) and bit 6 of the third
+	// byte adds 3 size bytes. 5120x2880, the second descriptor 17 bytes long.
+	const uint8_t type6[14 + 17 + 14] = {
+		0xF9u, 0x50u, 0x8Eu, 0xFFu, 0x93u, 0x3Fu, 0x0Bu, 79u, 7u, 0u, 31u, 81u, 7u, 0x07u,
+		0xF9u, 0x50u, 0x4Eu, 0xFFu, 0x13u, 0x3Fu, 0x0Bu, 79u, 7u, 0u, 31u, 81u, 7u, 0x07u, 0u, 0u, 0u,
+		0xF9u, 0x50u, 0x0Eu, 0xFFu, 0x13u, 0x3Fu, 0x0Bu, 79u, 7u, 0u, 31u, 81u, 7u, 0x87u, // interlaced
+	};
+	expect_u("Type VI count", parse_one_displayid(0x13u, 0x13u, 0u, type6, sizeof(type6), t, 4u), 2u);
+	expect_u("Type VI width", t[0].width, 5120u);
+	expect_u("Type VI height", t[0].height, 2880u);
+	expect_u("Type VI clock", t[0].pixelClockHz, 938234000ULL);
+	expect_u("Type VI hblank", t[0].hBlank, 80u);
+	expect_u("Type VI hfront", t[0].hSyncOffset, 8u);
+	expect_u("Type VI hsync", t[0].hSyncWidth, 32u);
+	expect_u("Type VI vblank", t[0].vBlank, 82u);
+	expect_u("Type VI vfront", t[0].vSyncOffset, 8u);
+	expect_u("Type VI vsync", t[0].vSyncWidth, 8u);
+	expect(t[0].hPositive && !t[0].vPositive && t[0].preferred, "Type VI polarity and preferred bits");
+	expect(!t[1].preferred && t[1].width == 5120u, "Type VI 17-byte descriptor keeps the stride");
+
+	// Type V: a reserved byte precedes the active size.
+	const uint8_t type5[7] = { 0x00u, 0x00u, 0xFFu, 0x09u, 0x9Fu, 0x05u, 59u };
+	expect_u("Type V count", parse_one_displayid(0x13u, 0x11u, 0u, type5, 7u, t, 4u), 1u);
+	expect_u("Type V width", t[0].width, 2560u);
+	expect_u("Type V height", t[0].height, 1440u);
+	expect_u("Type V refresh", (t[0].refreshMilliHz() + 500u) / 1000u, 60u);
+
+	// Type X, 7-byte CVT-RB3 descriptor: 300 Hz (bits 9:8 in byte 6), delta-hblank 2 -> 96 px,
+	// 1 x 35 us extra vblank. The second has YCbCr 4:2:0 (bit 7) set, which is not stereo.
+	const uint8_t type10[14] = {
+		0x03u, 0x7Fu, 0x07u, 0x37u, 0x04u, 0x2Bu, 0x29u,
+		0x82u, 0x7Fu, 0x07u, 0x37u, 0x04u, 59u, 0x00u,
+	};
+	expect_u("Type X count", parse_one_displayid(0x20u, 0x2Au, 0x10u, type10, 14u, t, 4u), 2u);
+	expect_u("Type X RB3 hblank", t[0].hBlank, 96u);
+	expect_u("Type X RB3 refresh", (t[0].refreshMilliHz() + 500u) / 1000u, 300u);
+	const auto plain = rdna4edidmodes::makeCvtRbTiming(1920u, 1080u, 300u, false, 16u, 35u);
+	expect_u("Type X RB3 vblank", t[0].vBlank, plain.vBlank);
+	expect_u("Type X 4:2:0 entry refresh", (t[1].refreshMilliHz() + 500u) / 1000u, 60u);
+
+	// Every DisplayID 1.x revision is read, not only 1.2 and 1.3.
+	const uint8_t type1[20] = { 0x01u, 0xE7u, 0x00u, 0x80u, 0xFFu, 0x09u, 0x4Fu, 0x00u, 0x07u, 0x80u,
+	                            0x1Fu, 0x00u, 0x3Fu, 0x0Bu, 0x51u, 0x00u, 0x07u, 0x00u, 0x07u, 0x00u };
+	expect_u("DisplayID 1.0", parse_one_displayid(0x10u, 0x03u, 0u, type1, 20u, t, 4u), 1u);
+	expect_u("DisplayID 1.1", parse_one_displayid(0x11u, 0x03u, 0u, type1, 20u, t, 4u), 1u);
+}
+
 int main() {
+	test_displayid_descriptor_layouts();
+	// CTA-861 8K and DCI 4Kp100 timings (values as listed by Linux drm_edid.c and edid-decode).
+	{
+		struct Row { uint8_t vic; uint32_t hb, hfp, vb, vfp, htotal, vtotal, hz; };
+		static const Row rows[] = {
+			{ 195u, 3120u, 2352u, 80u, 16u, 10800u, 4400u, 25u },
+			{ 196u, 1320u,  552u, 80u, 16u,  9000u, 4400u, 30u },
+			{ 198u, 3120u, 2352u, 80u, 16u, 10800u, 4400u, 50u },
+			{ 199u, 1320u,  552u, 80u, 16u,  9000u, 4400u, 60u },
+			{ 218u, 1184u,  800u, 90u,  8u,  5280u, 2250u, 100u },
+		};
+		for (const Row &r : rows) {
+			rdna4edidmodes::DetailedTiming t {};
+			expect(rdna4edidmodes::ctaVicTiming(r.vic, t), "8K / DCI 4K VIC is known");
+			expect_u("hBlank", t.hBlank, r.hb);
+			expect_u("hSyncOffset", t.hSyncOffset, r.hfp);
+			expect_u("vBlank", t.vBlank, r.vb);
+			expect_u("vSyncOffset", t.vSyncOffset, r.vfp);
+			expect_u("pixel clock = htotal * vtotal * refresh", t.pixelClockHz,
+			         static_cast<uint64_t>(r.htotal) * r.vtotal * r.hz);
+			expect_u("htotal", t.width + t.hBlank, r.htotal);
+			expect_u("vtotal", t.height + t.vBlank, r.vtotal);
+		}
+	}
+
 	// Null / short / corrupt EDID falls back cleanly to console geometry.
 	{
 		rdna4edidmodes::ModeList list {};
@@ -446,7 +553,7 @@ int main() {
 		did[1] = 0x21; // DisplayID 2.1 (>= 0x20)
 		// Sub-blocks:
 		//  (a) Unknown vendor block (tag 0x7F, len 4) -> must skip cleanly without aborting!
-		//  (b) Type X (0x2A) rev=1 (7-byte descriptors): 3840x2160@144Hz CVT-RB2 (alg=1) + 2560x1440@240Hz RB2
+		//  (b) Type X (0x2A), revision byte 0x10 (bits 6:4 = 1: 7-byte descriptors): 3840x2160@144Hz CVT-RB2 (alg=1) + 2560x1440@240Hz RB2
 		//  (c) Type IX (0x24) rev=0 (6-byte descriptors): 3840x2160@120Hz RB2 (alg=1)
 		//  (d) Type VIII (0x23) rev=0 (1-byte DMT code): 0x52 (1920x1080@60)
 		//  (e) Type VII (0x22) rev=4 (>2, tolerated!) with 2 entries:
@@ -456,8 +563,8 @@ int main() {
 		// (a) Unknown block
 		did[pos++] = 0x7Fu; did[pos++] = 0x00u; did[pos++] = 4u;
 		did[pos++] = 0x11u; did[pos++] = 0x22u; did[pos++] = 0x33u; did[pos++] = 0x44u;
-		// (b) Type X (0x2A), rev=1 -> 7B entries (2 entries = 14B)
-		did[pos++] = 0x2Au; did[pos++] = 0x01u; did[pos++] = 14u;
+		// (b) Type X (0x2A), revision bits 6:4 = 1 -> 7B entries (2 entries = 14B)
+		did[pos++] = 0x2Au; did[pos++] = 0x10u; did[pos++] = 14u;
 		// Entry 0: 3840x2160@144Hz CVT-RB2 (alg=1 -> opt=0x01)
 		did[pos++] = 0x01u;
 		did[pos++] = static_cast<uint8_t>((3840u - 1u) & 0xFFu);
@@ -465,7 +572,7 @@ int main() {
 		did[pos++] = static_cast<uint8_t>((2160u - 1u) & 0xFFu);
 		did[pos++] = static_cast<uint8_t>((2160u - 1u) >> 8);
 		did[pos++] = 144u - 1u;
-		did[pos++] = 0u; // extra byte for rev=1
+		did[pos++] = 0u; // 7th byte: refresh bits 9:8 and CVT-RB3 adjustments
 		// Entry 1: 2560x1440@240Hz CVT-RB2 (alg=1)
 		did[pos++] = 0x01u;
 		did[pos++] = static_cast<uint8_t>((2560u - 1u) & 0xFFu);
@@ -590,13 +697,12 @@ int main() {
 		b5[p++] = 0x24u; // RB2 (2<<4) | 16:9 (4)
 		b5[p++] = static_cast<uint8_t>((1920u / 8u) - 1u); // 1920x1080
 		b5[p++] = 100u - 1u; // 100 Hz (bit 7 = 0 progressive)
-		// Type V (0x11): 7 bytes: opt=0 (progressive RB2), ha-1(2B), va-1(2B), vFreq-1(1B), reserved
+		// Type V (0x11): 7 bytes: opt=0 (progressive RB2), reserved, ha-1(2B), va-1(2B), vFreq-1(1B)
 		b5[p++] = 0x11u; b5[p++] = 0x00u; b5[p++] = 7u;
-		b5[p++] = 0x00u;
+		b5[p++] = 0x00u; b5[p++] = 0x00u;
 		b5[p++] = static_cast<uint8_t>((2560u - 1u) & 0xFFu); b5[p++] = static_cast<uint8_t>((2560u - 1u) >> 8);
 		b5[p++] = static_cast<uint8_t>((1440u - 1u) & 0xFFu); b5[p++] = static_cast<uint8_t>((1440u - 1u) >> 8);
 		b5[p++] = 165u - 1u;
-		b5[p++] = 0x00u;
 		b5[2] = static_cast<uint8_t>(p - 5u);
 		b5[3] = 0x03u;
 		b5[4] = 0x00u;

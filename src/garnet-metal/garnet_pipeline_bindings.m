@@ -953,7 +953,7 @@ GARNET_INTERNAL void gm_v4_desc_buf_layout_forget(VkDescriptorSetLayout dsl) {
     pthread_mutex_unlock(&g_dbLayoutMu);
 }
 
-static BOOL gm_v4_dsl_uses_desc_buf(VkDescriptorSetLayout dsl, const rdna4x_v4_bind_plan_t *plan) {
+GARNET_INTERNAL BOOL gm_v4_dsl_uses_desc_buf(VkDescriptorSetLayout dsl, const rdna4x_v4_bind_plan_t *plan) {
     if (RDNA4R.descBufMgr.mode != GM_DB_MODE_DESCRIPTOR_BUFFER || dsl == VK_NULL_HANDLE) return NO;
     return (gm_v4_plan_uses_desc_buf(plan) && gm_db_dsl_is_registered(dsl)) ? YES : NO;
 }
@@ -1417,6 +1417,22 @@ static BOOL gm_v4_stage_desc_oom(RDNA4CommandBuffer *cb, NSString *resource) {
     return NO;
 }
 
+GARNET_INTERNAL BOOL gm_v4_bind_set0_slice(RDNA4CommandBuffer *cb, VkCommandBuffer cmd, VkPipelineBindPoint bp,
+                                           VkPipelineLayout layout, uint32_t bufIdx, VkDeviceSize offset) {
+    if (!cb || !cb->_dbRingsBound) {
+        if (!gm_db_cmd_bind_rings(&RDNA4R.descBufMgr, cmd)) {
+            if (cb) [cb rdna4Fail:rdna4_err(88, @"vkCmdBindDescriptorBuffersEXT failed")];
+            return NO;
+        }
+        if (cb) cb->_dbRingsBound = YES;
+    }
+    if (!gm_db_cmd_set_offsets(&RDNA4R.descBufMgr, cmd, bp, layout, 0u, 1u, &bufIdx, &offset)) {
+        if (cb) [cb rdna4Fail:rdna4_err(88, @"vkCmdSetDescriptorBufferOffsetsEXT failed")];
+        return NO;
+    }
+    return YES;
+}
+
 /* Populate Set-0 descriptors for all descriptor types and update buf_desc_residual in stage inputs. */
 static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
                                    VkCommandBuffer cmd, VkPipelineBindPoint bp,
@@ -1454,19 +1470,7 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, 
             return NO;
         }
 
-        if (!cb || !cb->_dbRingsBound) {
-            if (!gm_db_cmd_bind_rings(&RDNA4R.descBufMgr, cmd)) {
-                if (cb) [cb rdna4Fail:rdna4_err(88, @"vkCmdBindDescriptorBuffersEXT failed")];
-                return NO;
-            }
-            if (cb) cb->_dbRingsBound = YES;
-        }
-        if (!gm_db_cmd_set_offsets(&RDNA4R.descBufMgr, cmd, bp, layout, 0u, 1u,
-                                   &bufIdx, &slice.offset)) {
-            if (cb) [cb rdna4Fail:rdna4_err(88, @"vkCmdSetDescriptorBufferOffsetsEXT failed")];
-            return NO;
-        }
-        return YES;
+        return gm_v4_bind_set0_slice(cb, cmd, bp, layout, bufIdx, slice.offset);
     }
 
     RDNA4Buffer *dummyBuf = rdna4_dummy_buffer(dev);

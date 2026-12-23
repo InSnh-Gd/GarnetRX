@@ -15,9 +15,11 @@ REQUIRED_SYMBOLS=(
     radv_darwin_buffer_wait
 )
 # Optional exports resolved via dlsym with a graceful runtime fallback to a
-# required v1 symbol (allowed absent while deps/deps.lock pins a pre-v2 Mesa).
+# required v1 symbol or path (allowed absent while deps/deps.lock pins an older Mesa).
 OPTIONAL_SYMBOLS=(
     radv_darwin_import_vram_bo_v2
+    radv_darwin_cmd_begin_dispatch_overflow_v1
+    radv_darwin_cmd_end_dispatch_overflow_v1
 )
 consumer_dirs=()
 for dir in \

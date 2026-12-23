@@ -24,6 +24,7 @@
 #include "dcn/dcn41_dml21_bridge.h"
 #include "dcn/dcn41_dml21_soc.h"
 #include "dcn/dcn41_dpms_pure.h"
+#include "dcn/dcn41_hdmi_frl_pure.h"
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
 #include "dcn/dcn41_modeset.h"
 #include "dcn/dcn41_uhbr_pure.h"
@@ -345,8 +346,11 @@ void AMDGarnetPrimaryFramebuffer::syncVrrOnlyLocked(GarnetDriver *driver,
         return;
     }
 
-    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-    if (!txn.ok) return;
+    PrimaryLeaseHolder lease(getRegistryEntryID());
+    if (!lease.ensure()) {
+        RDNA4LOG("primary-fb: VRR sync skipped (display lease busy)");
+        return;
+    }
 
     PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-vrr", fMaxDispClkKhz, fMaxDppClkKhz };
     const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
@@ -381,8 +385,11 @@ void AMDGarnetPrimaryFramebuffer::teardownVrrOnlyLocked(GarnetDriver *driver,
     if (!driver || !fActiveOutput.found || !fVrr.active) return;
     if (rdna4dcn::bind(driver) != 0u) return;
 
-    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-    if (!txn.ok) return;
+    PrimaryLeaseHolder lease(getRegistryEntryID());
+    if (!lease.ensure()) {
+        RDNA4LOG("primary-fb: VRR teardown skipped (display lease busy)");
+        return;
+    }
 
     PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-vrroff", fMaxDispClkKhz, fMaxDppClkKhz };
     const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
@@ -494,8 +501,11 @@ void AMDGarnetPrimaryFramebuffer::syncAudioAndVrrLocked(GarnetDriver *driver,
 
     bool audioApplied = false;
     {
-        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-        if (!txn.ok) return;
+        PrimaryLeaseHolder lease(getRegistryEntryID());
+        if (!lease.ensure()) {
+            RDNA4LOG("primary-fb: audio/VRR sync skipped (display lease busy)");
+            return;
+        }
 
         PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-av", fMaxDispClkKhz, fMaxDppClkKhz };
         const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
@@ -540,8 +550,11 @@ void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(GarnetDriver *driver
     if (!fAudio.active && !fVrr.active) return;
     if (rdna4dcn::bind(driver) != 0u) return;
 
-    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-    if (!txn.ok) return;
+    PrimaryLeaseHolder lease(getRegistryEntryID());
+    if (!lease.ensure()) {
+        RDNA4LOG("primary-fb: audio/VRR teardown skipped (display lease busy)");
+        return;
+    }
 
     PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-avoff", fMaxDispClkKhz, fMaxDppClkKhz };
     const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
@@ -1063,8 +1076,9 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                 }
                 if (!planeOk && !mmioUnavailable) {
                     const rdna4modeset::Hw rbHw = make_modeset_hw(&planeCk);
-                    (void)rdna4hdmiauto::disable_secondary_link_hw(
+                    (void)rdna4hdmifrl::disable_secondary_head_hw(
                         rbHw, cand, /*primaryOtg=*/0xFFFFFFFFu,
+                        !cand.isDp && hdmiPlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl,
                         trainedRate ? trainedRate : 0x06u,
                         mode.dpLanes ? mode.dpLanes : 4u);
                 }

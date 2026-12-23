@@ -104,6 +104,8 @@ typedef struct gm_cb_state {
     uint64_t           wait_compute_val;
     uint64_t           wait_managed_val;
     uint64_t           signal_val;
+    /* vkQueueSubmit failed without guaranteeing that nothing reached the queue. */
+    bool               submit_indeterminate;
 
     /* External GPU timeline waits (e.g., cross-session shadow fences, async-zero timeline). */
     VkSemaphore          ext_wait_sems[GM_CB_MAX_EXT_WAITS];
@@ -389,6 +391,32 @@ uint32_t gm_cmd_sched_prepare_managed_uploads_rb(gm_cmd_sched_t *s, gm_cb_state_
  * Destroys rb after restoration and clears cb->managed_init_cmd when cb != NULL. */
 uint32_t gm_cmd_sched_rollback_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *cb,
                                                gm_managed_upload_rollback_t *rb);
+
+/* Managed uploads for a queue that builds its own VkSubmitInfo and cannot tell which buffers its
+ * work reads (the Metal 4 queue takes addresses from argument tables): every dirty buffer is
+ * uploaded. */
+typedef struct {
+    gm_managed_mgr_t             *mgr;
+    gm_memory_pool_t             *pool;
+    gm_managed_upload_rollback_t  rb;
+    /* Holds demotion off the uploaded buffers: complete it once the GPU has finished. */
+    uint64_t                      serial;
+    VkSemaphore                   signal_sem;  /* The submission must signal this when set. */
+    uint64_t                      signal_val;
+    bool                          compute_queue;
+} gm_managed_external_upload_t;
+
+/* Records into upload_cmd and returns the range count. Holds mgr->submit_mu until _end, so no
+ * other submitter can see the buffers as clean before the upload is on a queue. */
+uint32_t gm_managed_external_upload_begin(gm_managed_external_upload_t *u, gm_vk_device_t *vkd,
+                                          gm_managed_mgr_t *mgr, gm_memory_pool_t *pool,
+                                          VkCommandBuffer upload_cmd, bool compute_queue);
+/* submit_result is that of the submission carrying upload_cmd, or the error that prevented it:
+ * success publishes the upload timeline, anything else marks the ranges dirty again. */
+void gm_managed_external_upload_end(gm_managed_external_upload_t *u, VkResult submit_result);
+/* The pending upload on the other queue that work on this queue has to wait for, if any. */
+bool gm_managed_prior_upload_wait(gm_vk_device_t *vkd, gm_managed_mgr_t *mgr, bool compute_queue,
+                                  VkSemaphore *sem, uint64_t *value);
 
 /* Submit CB into 4-deep bounded FIFO pipeline; fails closed if device quarantined or CB failed. */
 VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb);

@@ -1096,7 +1096,7 @@ void gm_vs_cache_set_seed(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios
 }
 
 bool gm_vs_cache_flush_one(gm_vram_surf_cache_t *vc, uint64_t vs_id,
-                           void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                           bool (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                            void *ctx) {
     if (!vc || vs_id == 0ull || !flush_cb) return false;
     gm_vram_surf_entry_t snap;
@@ -1113,14 +1113,16 @@ bool gm_vs_cache_flush_one(gm_vram_surf_cache_t *vc, uint64_t vs_id,
     }
     gm_mutex_unlock(&vc->surface_mu);
     if (!found) return false;
-    flush_cb(ctx, &snap);
+    const bool flushed = flush_cb(ctx, &snap);
     gm_mutex_lock(&vc->surface_mu);
     for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
         gm_vram_surf_entry_t *e = &vc->entries[i];
         if (e->occupied && e->vs_id == vs_id) {
             if (e->refcnt > 0u) e->refcnt--;
-            e->dirty_for_ios = false;
-            vc->flushes_completed++;
+            if (flushed && e->write_gen == snap.write_gen) {
+                e->dirty_for_ios = false;
+                vc->flushes_completed++;
+            }
             break;
         }
     }
@@ -1129,11 +1131,11 @@ bool gm_vs_cache_flush_one(gm_vram_surf_cache_t *vc, uint64_t vs_id,
 }
 
 uint32_t gm_vs_cache_flush_iosurface(gm_vram_surf_cache_t *vc, uint32_t iosurface_id,
-                                     void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                     bool (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                                      void *ctx) {
     if (!vc || iosurface_id == 0u || !flush_cb) return 0u;
     gm_vram_surf_entry_t snaps[GM_VS_CACHE_CAP];
-    uint64_t snap_gens[GM_VS_CACHE_CAP];
+    bool flushed[GM_VS_CACHE_CAP];
     uint32_t nsnaps = 0u;
 
     gm_mutex_lock(&vc->surface_mu);
@@ -1144,14 +1146,13 @@ uint32_t gm_vs_cache_flush_iosurface(gm_vram_surf_cache_t *vc, uint32_t iosurfac
             e->iosurface_id == iosurface_id && e->dirty_for_ios) {
             e->refcnt++;
             snaps[nsnaps] = *e;
-            snap_gens[nsnaps] = e->write_gen;
             nsnaps++;
         }
     }
     gm_mutex_unlock(&vc->surface_mu);
 
     for (uint32_t k = 0u; k < nsnaps; ++k) {
-        flush_cb(ctx, &snaps[k]);
+        flushed[k] = flush_cb(ctx, &snaps[k]);
     }
 
     if (nsnaps > 0u) {
@@ -1161,8 +1162,10 @@ uint32_t gm_vs_cache_flush_iosurface(gm_vram_surf_cache_t *vc, uint32_t iosurfac
                 gm_vram_surf_entry_t *e = &vc->entries[i];
                 if (e->occupied && e->vs_id == snaps[k].vs_id) {
                     if (e->refcnt > 0u) e->refcnt--;
-                    if (e->write_gen == snap_gens[k]) e->dirty_for_ios = false;
-                    vc->flushes_completed++;
+                    if (flushed[k] && e->write_gen == snaps[k].write_gen) {
+                        e->dirty_for_ios = false;
+                        vc->flushes_completed++;
+                    }
                     break;
                 }
             }
@@ -1298,7 +1301,7 @@ uint32_t gm_vs_cache_evict_class2_for_pressure(gm_vram_surf_cache_t *vc,
 }
 
 uint32_t gm_vs_cache_flush_idle(gm_vram_surf_cache_t *vc, uint64_t now_ns,
-                                void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                bool (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                                 void *ctx) {
     if (!vc) return 0u;
     gm_vram_surf_entry_t snaps[GM_VS_CACHE_CAP];
@@ -1326,8 +1329,9 @@ uint32_t gm_vs_cache_flush_idle(gm_vram_surf_cache_t *vc, uint64_t now_ns,
 
     if (snap_count == 0u) return 0u;
 
+    bool done[GM_VS_CACHE_CAP];
     for (uint32_t i = 0u; i < snap_count; ++i) {
-        if (flush_cb) flush_cb(ctx, &snaps[i]);
+        done[i] = flush_cb && flush_cb(ctx, &snaps[i]);
     }
 
     uint32_t flushed = 0u;
@@ -1337,11 +1341,11 @@ uint32_t gm_vs_cache_flush_idle(gm_vram_surf_cache_t *vc, uint64_t now_ns,
             gm_vram_surf_entry_t *e = &vc->entries[j];
             if (e->occupied && e->vs_id == snaps[i].vs_id) {
                 if (e->refcnt > 0u) e->refcnt--;
-                if (e->last_write_ns == snaps[i].last_write_ns) {
+                if (done[i] && e->write_gen == snaps[i].write_gen) {
                     e->dirty_for_ios = false;
+                    vc->flushes_completed++;
+                    flushed++;
                 }
-                vc->flushes_completed++;
-                flushed++;
                 break;
             }
         }

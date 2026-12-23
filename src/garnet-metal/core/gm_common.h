@@ -105,7 +105,9 @@ static inline void gm_mutex_destroy(gm_mutex_t *m) {
 /* Compile out acyclic lock-rank stack checks in RDNA4_RELEASE=1 unless
  * GARNET_LOCK_RANK_CHECK is defined. Outer gm_mutex_t locks still maintain
  * per-thread depth so gm_memory_pool defers retire callbacks while any ranked
- * mutex is held; leaf gm_fast_mutex_t skips TLS completely on the release path. */
+ * mutex is held; leaf gm_fast_mutex_t skips TLS completely on the release path.
+ * Installers and release checks recognise a development build by the abort
+ * message below, so keep its "GARNET LOCK ORDER VIOLATION" prefix. */
 #if defined(RDNA4_RELEASE) && RDNA4_RELEASE && !defined(GARNET_LOCK_RANK_CHECK)
 #  define GM_LOCK_RANK_CHECK_ENABLED 0
 #else
@@ -450,6 +452,8 @@ typedef struct gm_vk_dispatch {
     gm_radv_import_timeline_syncobj_v1_fn  radv_import_timeline_syncobj_v1;
     gm_radv_submit_compute_pm4_v1_fn       radv_submit_compute_pm4_v1;
     gm_radv_wait_seqno_v1_fn               radv_wait_seqno_v1;
+    gm_radv_cmd_begin_dispatch_overflow_v1_fn radv_cmd_begin_dispatch_overflow_v1;
+    gm_radv_cmd_end_dispatch_overflow_v1_fn   radv_cmd_end_dispatch_overflow_v1;
 } gm_vk_dispatch_t;
 #endif /* GM_HAS_VULKAN */
 

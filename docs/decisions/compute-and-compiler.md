@@ -262,6 +262,55 @@ Interleaved steady-state `garnet_perf_bench` A/B runs on RX 9060 XT showed `GARN
   - `GARNET_NATIVE_PM4=1` (`BLIT=1`, `GFX3D=1`): compute median **`469.57 GB/s`** vs RADV **`474.83 GB/s`** (**`0.9889×`** parity, up ~45% from `310.8–334.0 GB/s`), blit median **`280.61 GB/s`** vs **`280.70 GB/s`** (`0.9997×`), draw median **`10.44 ms`** vs **`11.59 ms`** (~10% faster than RADV).
   - Offline ASan+UBSan: `test_pm4_fastpath` `1598/1598`, `test_pm4_blit` `536/536`, `test_pm4_gfx3d` `140/140`.
 
+## 12. Fold Over-Range Compute ICB Slots in the Expander Instead of Recording Extra Dispatches
+
+- **Status**: Accepted (offline and RX 9060 XT verified)
+- **Date**: 2026-12-23
+- **Repos**: `Garnet` (`src/garnet-metal/{garnet_icb_abi.h,garnet_icb_execute.m,garnet_compute_pipelines.m}`)
+
+### Context
+GFX12 workgroup IDs Y and Z are 16-bit. Direct dispatches are split and indirect dispatches are folded, but a GPU-written compute ICB, or any compute ICB run with an indirect range, takes its counts from GPU data inside the v4 expander. Compute ICBs only take that route: a pipeline prepared for v4 slots is refused by the device-generated-commands path, and the older compute expander is not reached.
+
+### Decision
+- The expander folds a slot with Y or Z above 65535 into `(x * y * z, 1, 1)` and stores Metal's counts and the local size in the slot meta. Every other slot keeps its own counts and a zero fold word.
+- The kernel lowering adds one uniform branch at entry that recovers the three position builtins from the X index. The recorded packets are the same for every slot.
+- A product of 2^32 or more keeps the encoded counts and still wraps. So does a kernel that uses one of the three builtins other than by loading it whole; pipeline creation logs that.
+
+### Alternatives Considered
+- **The conditional over-range dispatch used for indirect dispatches**: it guards a single following dispatch, so it would add packets for every slot and pipeline pair, in range or not.
+- **A second, folded pipeline per bucket**: doubles the indirect dispatches of every ICB, most of them empty.
+- **The translator's `folded_groups` variant for every ICB kernel**: makes in-range slots pay for the divisions, and its `GlobalInvocationId` does not match the active-thread guard.
+
+### Consequences
+- In-range slots: identical dispatch arguments, dispatch count and binds. The expander does a few more ALU operations, one load for each slot and pipeline pair and one store per slot; each ICB kernel gains one load and branch, and its first run after the update recompiles.
+- `GARNET_INDIRECT_FOLD=0` lowers kernels exactly as before and never folds.
+
+## 13. Split Direct and Fold Indirect Dispatches Above the 16-Bit Workgroup ID
+
+- **Status**: Accepted (measured on RX 9060 XT)
+- **Date**: 2026-12-23
+- **Repos**: `Garnet` (`src/garnet-metal/core/gm_dispatch_split.h`, `src/garnet-metal/garnet_compute_blit_encoder.m`), `mesa` (`radv_darwin_cmd_{begin,end}_dispatch_overflow_v1`), `metal2vulkan` (`folded_groups` variant)
+
+### Context
+Metal has no per-axis threadgroup limit, while RADV reports 65535 for Y and Z. A larger count wrapped: the first threadgroups ran again and the rest never ran. The counts of an indirect dispatch are GPU data, so the encoder cannot split them.
+
+### Decision
+- Record a direct dispatch as in-limit pieces that carry their first threadgroup and the whole Metal grid. `GARNET_DISPATCH_SPLIT=0` disables it.
+- Record an indirect dispatch twice, as a folded span and as the plain dispatch, and let the command processor run exactly one of them. The folded kernel recovers Metal's position from the X index. `GARNET_INDIRECT_FOLD=0` disables it, and so does a RADV without the two entry points.
+- Fail a prebuilt kernel that takes no region instead of letting it wrap.
+
+### Alternatives Considered
+- **Reading the counts back on the CPU**: needs a GPU round trip inside the encoder.
+- **Always running the folded kernel**: every in-range dispatch would pay for the divisions.
+
+### Consequences
+- An in-range indirect dispatch costs at most 2 us more GPU time on average.
+- Encoding one takes about 1.9 us of CPU time, 1.25 us more than with `GARNET_INDIRECT_FOLD=0`. It was 3.5 us when every bind wrote the Set-0 descriptors again. The folded and the plain kernel declare the same bindings, so the encoder keeps the written slice until a binding changes and binds it for both.
+- The probe covers direct, indirect, ICB, fixed-size and randomized grids.
+
+### Rejected in the Same Work
+- **Finishing empty command buffers on the committing thread**: the saving did not reach the 30% threshold set for it, so the change was reverted.
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation from live RX 9060 XT measurements and Mesa/Garnet commits (`d38f592a5a5`, `c1591f39be7`, `1f78b9703f3`, `af0cdaa246a`, `baf78041`).
 - `2026-12-11`: Added Decisions 6–8 covering `partial_threadgroups` vs HW `PARTIAL_TG_EN`, RADV GFX12 hardware extension forwarding (`bits 42..61`), and the ABI v5 bridge -> `0.3.0` `metal2vulkan-runtime` migration roadmap.
@@ -271,3 +320,5 @@ Interleaved steady-state `garnet_perf_bench` A/B runs on RX 9060 XT showed `GARN
 - `2026-12-17`: Updated Decision 8 for the completed pure `gm2vrt_*` ABI v2 (`GM2VRT_ABI_VERSION == 2u`) cutover and full `xlate`/`garnetx_*` purge (`feat/v030-purge-xlate`).
 - `2026-12-18`: Recorded live `0.3.0` RX 9060 XT verification for pure `libgarnet_m2vrt.dylib`, MLX `ZERO_ADDRESS` WMMA recovery (`53.66/70.47 TFLOP/s`), built-in FSR 3.1.6 PathTracer 4/4 modes, and interleaved steady-state `GARNET_HAZARD_TRACK` / `GARNET_NATIVE_PM4` A/B benchmarks; corrected `GARNET_HAZARD_TRACK=0` flag name.
 - `2026-12-18`: Added Decision 11 recording the GFX12 L2-preserving native PM4 compute barrier, Set-0 slice reuse, and `COMPUTE_DISPATCH_INTERLEAVE=64` fix with live RX 9060 XT interleaved A/B parity (`0.9889×` compute, `0.9997×` blit, `10.44 ms` vs `11.59 ms` draw).
+- `2026-12-23`: Added Decision 12 on folding over-range compute ICB slots in the v4 expander.
+- `2026-12-23`: Added Decision 13 on direct and indirect dispatches above the 16-bit workgroup ID, and recorded the RX 9060 XT run of Decision 12.

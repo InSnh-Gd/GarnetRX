@@ -128,4 +128,47 @@ for flag in GARNET_ALLOW_NO_OPENCL GARNET_ALLOW_NO_ZINK GARNET_ALLOW_NO_BOOTKC G
     grep -F "$flag=" "$repo/tools/rdna4/build-all.sh" >/dev/null
 done
 
+# 8. RDNA4_RELEASE=1 refuses a tree with uncommitted changes
+tree="$work/tree"
+git init -q "$tree"
+printf 'one\n' > "$tree/tracked"
+git -C "$tree" add tracked
+git -C "$tree" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm init
+verify_release_clean_tree 1 "$tree"
+printf 'two\n' > "$tree/tracked"
+expect_fail "uncommitted changes" verify_release_clean_tree 1 "$tree"
+verify_release_clean_tree 0 "$tree"
+git -C "$tree" checkout -q -- tracked
+: > "$tree/untracked"
+expect_fail "uncommitted changes" verify_release_clean_tree 1 "$tree"
+rm "$tree/untracked"
+expect_fail "cannot read repository status" verify_release_clean_tree 1 "$work/absent"
+
+# 9. fetch-firmware.sh fails on a pinned digest mismatch (run from a copy so the
+# real src/garnet/firmware/ is never written)
+fw_repo="$work/fwrepo"
+mkdir -p "$fw_repo/tools" "$work/linux-firmware/amdgpu"
+cp "$repo/tools/fetch-firmware.sh" "$fw_repo/tools/"
+printf 'not the pinned image\n' > "$work/linux-firmware/amdgpu/dcn_4_0_1_dmcub.bin"
+printf 'not the pinned image\n' > "$work/linux-firmware/amdgpu/vcn_5_0_0.bin"
+fetch_drifted() {
+    CHIPS=none GARNET_ALLOW_FIRMWARE_DRIFT=$1 bash "$fw_repo/tools/fetch-firmware.sh" "$work/linux-firmware"
+}
+expect_fail "digest mismatch" fetch_drifted 0
+[ ! -e "$fw_repo/src/garnet/firmware/dcn_4_0_1_dmcub.bin" ]
+fetch_drifted 1 > "$work/out"
+grep -F "WARN" "$work/out" >/dev/null
+[ -s "$fw_repo/src/garnet/firmware/vcn_5_0_0.bin" ]
+
+# 10. Release builds use the UUID derived from the version and commit
+derived=$(python3 "$repo/tools/build/sync-version.py" --repo-root "$repo" --print-json \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["build_uuid"].replace("-", ""))')
+[ "$(resolve_build_uuid 1 "" "$repo")" = "$derived" ]
+[ "$(resolve_build_uuid 1 "$sha" "$repo")" = "$sha" ]
+dev_uuid=$(resolve_build_uuid 0 "" "$repo")
+[ "${#dev_uuid}" -eq 32 ]
+[ "$dev_uuid" != "$derived" ]
+[ "$dev_uuid" != "$(resolve_build_uuid 0 "" "$repo")" ]
+expect_fail "derive GARNET_BUILD_UUID" resolve_build_uuid 1 "" "$work/absent"
+
 printf 'release-gates-test: all checks passed\n'

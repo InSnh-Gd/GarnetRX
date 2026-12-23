@@ -317,7 +317,11 @@ final class GarnetAppModel: ObservableObject {
 
     private let env = HostEnvironment()
 
+    /// Taken at launch so that a later swap of the bundled binary is not run as root.
+    static let launchCLIDigest: String? = locateBundledCLI().flatMap { try? PayloadVerifier.sha256Hex(fileURL: $0) }
+
     init() {
+        _ = Self.launchCLIDigest
         self.payloadURL = Self.locateEmbeddedPayload()
     }
 
@@ -788,10 +792,11 @@ final class GarnetAppModel: ObservableObject {
         let title = enabled ? "Enable Global Native Vulkan Routing" : "Disable Global Native Vulkan Routing"
         appendLog("Starting \(title): garnetctl \(args.joined(separator: " "))")
 
+        let digest = Self.launchCLIDigest ?? ""
         Task { [weak self] in
             let outcome: (cmd: CommandResult, session: VulkanToggleResult?) = await Task.detached {
                 let runner = ProcessCommandRunner()
-                let cmdLine = ([cliURL.path] + args).map(Self.shellQuote).joined(separator: " ")
+                let cmdLine = ElevatedCLI.shellCommand(cliPath: cliURL.path, expectedSHA256: digest, arguments: args)
                 let appleScript = "do shell script \(Self.appleScriptQuote(cmdLine)) with administrator privileges"
                 let res = runner.run("/usr/bin/osascript", ["-e", appleScript])
                 // Also apply or unset directly inside the current GUI user session.
@@ -999,10 +1004,11 @@ final class GarnetAppModel: ObservableObject {
         let title = enabled ? "Enable OpenGL 4.6 Zink Runtime" : "Disable OpenGL 4.6 Zink Runtime"
         appendLog("Starting \(title): garnetctl \(args.joined(separator: " "))")
 
+        let digest = Self.launchCLIDigest ?? ""
         Task { [weak self] in
             let outcome: (cmd: CommandResult, session: OpenGLToggleResult?) = await Task.detached {
                 let runner = ProcessCommandRunner()
-                let cmdLine = ([cliURL.path] + args).map(Self.shellQuote).joined(separator: " ")
+                let cmdLine = ElevatedCLI.shellCommand(cliPath: cliURL.path, expectedSHA256: digest, arguments: args)
                 let appleScript = "do shell script \(Self.appleScriptQuote(cmdLine)) with administrator privileges"
                 let res = runner.run("/usr/bin/osascript", ["-e", appleScript])
                 let sess = (res.exitCode == 0) ? OpenGLRoutingManager.applySessionEnv(env: currentEnv) : nil
@@ -1996,11 +2002,12 @@ final class GarnetAppModel: ObservableObject {
         isBusy = true
         appendLog("Starting \(title): garnetctl \(args.joined(separator: " "))")
 
+        let digest = Self.launchCLIDigest ?? ""
         Task { [weak self] in
             let res: CommandResult = await Task.detached {
                 let runner = ProcessCommandRunner()
                 if requiresAdmin {
-                    let cmdLine = ([cliURL.path] + args).map(Self.shellQuote).joined(separator: " ")
+                    let cmdLine = ElevatedCLI.shellCommand(cliPath: cliURL.path, expectedSHA256: digest, arguments: args)
                     let appleScript = "do shell script \(Self.appleScriptQuote(cmdLine)) with administrator privileges"
                     return runner.run("/usr/bin/osascript", ["-e", appleScript])
                 } else {

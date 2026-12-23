@@ -6,6 +6,29 @@ import Darwin
 import Glibc
 #endif
 
+/// Runs the app's garnetctl as root. The app bundle is writable without a password, so the root
+/// shell copies the binary into a directory only root can write and runs that copy, and only if it
+/// still has the digest taken when the app started.
+public enum ElevatedCLI {
+    public static func shellCommand(
+        cliPath: String,
+        expectedSHA256: String,
+        arguments: [String],
+        stagingParent: String = "/private/tmp"
+    ) -> String {
+        func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        return [
+            "PATH=/usr/bin:/bin:$PATH",
+            "d=$(mktemp -d \(quote(stagingParent + "/garnetctl.XXXXXX"))) || exit 1",
+            "trap 'rm -rf \"$d\"' EXIT",
+            "cp \(quote(cliPath)) \"$d/garnetctl\" && chmod 500 \"$d/garnetctl\" || exit 1",
+            "set -- $(shasum -a 256 \"$d/garnetctl\")",
+            "[ \"$1\" = \(quote(expectedSHA256)) ] || { echo 'garnetctl changed since Garnet.app started; nothing was run. Reinstall Garnet.app.' >&2; exit 1; }",
+            "\"$d/garnetctl\" " + arguments.map(quote).joined(separator: " ")
+        ].joined(separator: "; ")
+    }
+}
+
 public struct CommandResult: Sendable {
     public let exitCode: Int32
     public let stdout: String

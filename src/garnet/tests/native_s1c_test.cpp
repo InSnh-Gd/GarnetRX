@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "garnet_app_policy_pure.h"
+#include "amdgpu_vram.h"
 #include "garnet_submit_pure.h"
 
 namespace {
@@ -90,6 +91,29 @@ void test_placement_gtt_and_seq_tags(Suite &s) {
             "visible DCC needs GL2 invalidate on free");
     s.check(bo_alloc_align(4ull << 20, kPage, true) == kHuge2mBytes, "2 MiB-multiple BO promoted to 2 MiB align");
     s.check(bo_alloc_align(4ull << 20, kPage, false) == kPage, "hugepage off preserves 4 KiB align");
+    {
+        const uint64_t pool = 1ull << 30, odd = (65ull << 20) + 0x10000ull;
+        s.check(bo_place_align(odd, 0x10000ull, pool, pool, true) == kHuge2mBytes, "odd-sized BO prefers 2 MiB placement");
+        s.check(bo_place_align(odd, 0x10000ull, pool / 5ull - 1ull, pool, true) == 0x10000ull,
+                "odd-sized BO keeps its alignment in a nearly full pool");
+        s.check(bo_place_align(4ull << 20, kPage, 0ull, pool, true) == kHuge2mBytes,
+                "2 MiB-multiple BO prefers 2 MiB placement at any occupancy");
+        s.check(bo_place_align(odd, 0x10000ull, pool, pool, false) == 0x10000ull, "garnet-align2m=0 keeps the alignment");
+        s.check(bo_place_align(1ull << 20, kPage, pool, pool, true) == kPage, "sub-2 MiB BO is unaffected");
+
+        amdgpu::VRAMBumpAllocator pa;
+        pa.init(0x800000000ull, 16ull << 20);
+        amdgpu::VRAMAllocation x {}, y {}, z {};
+        s.check(pa.alloc(0x10000ull, 0x10000ull, &x) &&
+                    pa.alloc_preferring((5ull << 20) + 0x10000ull, 0x10000ull, kHuge2mBytes, &y) &&
+                    (y.gpu_va & (kHuge2mBytes - 1ull)) == 0ull && y.size == (5ull << 20) + 0x10000ull,
+                "preferred placement aligns the start without growing the size");
+        s.check(pa.alloc_preferring((8ull << 20) + 0x90000ull, 0x10000ull, kHuge2mBytes, &z) &&
+                    (z.gpu_va & (kHuge2mBytes - 1ull)) != 0ull,
+                "a span too small for the placement still serves the request");
+        pa.free(x); pa.free(y); pa.free(z);
+        s.check(pa.bytes_used() == 0ull && pa.largest_free_span() == (16ull << 20), "preferred placements free cleanly");
+    }
 
     // Seqno ring tagging (GFX / Compute / VCN)
     const uint64_t cseq = seq_with_ring(42u, true);
@@ -307,6 +331,30 @@ void test_va_index_cs_pm4_and_hang(Suite &s) {
     s.check(!hang_detect(hang, 0u, 1u, 1000ull + kHangNs - 1ull), "before hang threshold not hung");
     s.check(hang_detect(hang, 0u, 1u, 1000ull + kHangNs) && hang.hung, "at hang threshold latches hung");
     s.check(hang_rc(false, true) == kTimeout && hang_rc(true, false) == kAborted, "hang return codes");
+
+    // A ring that completes one job every 100 ms is busy for longer than the cap, not hung.
+    hang = Hang{};
+    hang_kick(hang, 0u, 0u, 1000ull);
+    bool everStalled = false;
+    for (uint64_t job = 1u; job <= 40u; ++job) {
+        everStalled |= wait_cap_stalled(hang, job, 41u, 1000ull + job * 100000000ull);
+    }
+    s.check(!everStalled, "40 jobs at 100 ms each are not a hang");
+    const uint64_t lastNs = 1000ull + 40u * 100000000ull;
+    s.check(!wait_cap_stalled(hang, 40u, 41u, lastNs + kHangNs - 1ull), "no hang before 2 s without progress");
+    s.check(wait_cap_stalled(hang, 40u, 41u, lastNs + kHangNs), "2 s without progress is a hang");
+    s.check(!wait_cap_stalled(hang, 41u, 41u, lastNs + kHangNs), "an idle ring is not hung");
+    hang = Hang{};
+    s.check(!wait_cap_stalled(hang, 0u, 1u, coldUptimeNs) && wait_cap_stalled(hang, 0u, 1u, coldUptimeNs + kHangNs),
+            "a wait on an unseeded tracker needs its own 2 s");
+    hang.hung = true;
+    s.check(wait_cap_stalled(hang, 0u, 1u, coldUptimeNs), "a stall found by the poller counts");
+
+    s.check(busy_drain_deadline(true, 5ull) == 5ull + kBusyDrainCapNs &&
+            busy_drain_deadline(false, 5ull) == 0ull, "garnet-busy-drain=0 turns the longer wait off");
+    s.check(busy_drain_continues(1u, 2u, true, 5ull, 6ull) && !busy_drain_continues(2u, 2u, true, 5ull, 6ull) &&
+            !busy_drain_continues(1u, 2u, false, 5ull, 6ull) && !busy_drain_continues(1u, 2u, true, 6ull, 6ull),
+            "a drain ends on completion, on a pending suspend and at its deadline");
 
     uint64_t target = 0u;
     s.check(wait_resolve(RDNA4N_SEQ_LAST, 55u, &target) == kOk && target == 55u, "SEQ_LAST resolves to emitted");

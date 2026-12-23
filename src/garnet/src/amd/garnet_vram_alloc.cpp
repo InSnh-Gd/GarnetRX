@@ -174,6 +174,7 @@ void log_gtt_create_fail(const char *reason, const Place &p, uint64_t align,
 void vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, uint64_t kcqSeq,
                            bool needWaitForInv) {
     if (a.size == 0ull || !gCtx) return;
+    const uint64_t drainDeadlineNs = n1c_busy_drain_deadline();
     for (uint32_t attempt = 0u; attempt <= rdna4native::g2::kDeferredReclaimMaxRetries; ++attempt) {
         uint64_t waitGfx = 0ull;
         uint64_t waitKcq = 0ull;
@@ -203,8 +204,8 @@ void vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, ui
 
         // Queue full: wait outside gVramPoolLock for oldest entry to retire so concurrent
         // multi-session frees do not silently drop a VRAM range.
-        if (waitGfx > gfx_seq_read()) (void)wait_gfx_seq(waitGfx, kWaitCapNs, nullptr);
-        if (waitKcq > kcq_seq_read()) (void)kcq_wait(waitKcq, kWaitCapNs, nullptr);
+        if (waitGfx > gfx_seq_read()) (void)ring_drain(false, waitGfx, drainDeadlineNs);
+        if (waitKcq > kcq_seq_read()) (void)ring_drain(true, waitKcq, drainDeadlineNs);
         if (n1c_hung()) break;
     }
 
@@ -557,7 +558,8 @@ void bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMe
                         const uint64_t curKcq = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
                         if (curGfx > gfx_seq_read()) (void)wait_gfx_seq(curGfx, kWaitCapNs, nullptr);
                         if (curKcq > kcq_seq_read()) (void)kcq_wait(curKcq, kWaitCapNs, nullptr);
-                        invOk = !n1c_hung();
+                        // A wait can end while the GPU is still busy: reuse only idle memory.
+                        invOk = !n1c_hung() && gfx_seq_read() >= curGfx && kcq_seq_read() >= curKcq;
                     }
                 }
             }
@@ -671,7 +673,8 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
 
     const bool isWs = s->ws;
     const bool isApp = s->isApp;
-    const uint64_t align = bo_alloc_align(p.size, p.align, n1c_hugepage_on());
+    // With preferred placement on, 2 MiB alignment is asked for in vram_pool_alloc_locked and may be refused.
+    const uint64_t align = vram_align2m_on() ? p.align : bo_alloc_align(p.size, p.align, n1c_hugepage_on());
     const bool useDcc = p.dcc && n1c_dcc_on();
 
     if (p.kind == kPlaceGtt) {
@@ -1055,11 +1058,22 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle64) {
     IOReturn waitRc = kIOReturnSuccess;
     IOReturn flushRc = kIOReturnSuccess;
     if (s->bo[handle].mapCount > 0u) {
+        const uint64_t drainDeadlineNs = n1c_busy_drain_deadline();
         for (uint32_t attempt = 0u; ; ++attempt) {
-            waitRc = own_wait(s, kWaitCapNs);
+            waitRc = own_wait(s, kWaitCapNs, drainDeadlineNs);
             waitOk = (waitRc == kIOReturnSuccess);
-            if (!rdna4native::g2::bofree_retry_flush(n1c_hung(), waitOk, attempt)) break;
+            // A pending suspend waits for this call: do not retry.
+            const bool giveUp = n1c_hung() || gPmBarrier.phase() != garnets3::BarrierPhase::Open;
+            if (!rdna4native::g2::bofree_retry_flush(giveUp, waitOk, attempt)) break;
             IODelay(200);
+        }
+        // The session's jobs are still running (not reset, not hung): unmapping now would make
+        // them fault. Keep the BO as it is; it can be freed again or goes when the session closes.
+        if (!waitOk && !n1c_hung() && session_work_pending(s)) {
+            RDNA4LOG("n1c: BoFree refused (Busy): slot %u BO %u GPU still working (wait=0x%x)",
+                     s->slot, handle, static_cast<uint32_t>(waitRc));
+            IOLockUnlock(s->lock);
+            return kIOReturnBusy;
         }
         if (s->rootPa != 0ull && s->maps && s->vaOrder) {
             ScopedLock vp(gVramPoolLock);
@@ -1265,13 +1279,15 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         const uint32_t effFlags = host_vm_flags(static_cast<uint32_t>(flags), hostRo);
         const uint64_t lf = leaf_flags(effFlags, false, true, false);
         uint32_t ptRc = kOk;
+        PtMem mem{ s };
         {
             ScopedLock vp(gVramPoolLock);
-            PtMem mem{ s };
             ptRc = pt_map_pages_tx(s->rootPa, va_canonicalize(chk.gpuStripped), chk.pages, b.hpages, lf, mem);
             storeFence();
+            if (ptRc != kOk) mem.hold_rollback();
         }
         if (ptRc != kOk) {
+            session_settle_rollback(s, mem);
             DetachedSysMem d {};
             bo_release_locked(s, handle, kRelNormal, &d);
             IOLockUnlock(s->lock);
@@ -1523,7 +1539,8 @@ void n1c_s3_discard_evicted() {
     s3_evict_discard_locked();
 }
 
-IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *outChunks) {
+IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *outChunks,
+                           bool pageTablesOnly) {
     if (outBytes) *outBytes = 0ull;
     if (outChunks) *outChunks = 0u;
     if (!ctx.dev) return kIOReturnNotReady;
@@ -1583,7 +1600,7 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
             slots[i] = gSlot[i];
         }
     }
-    for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+    for (uint32_t i = 0u; !pageTablesOnly && i < kMaxSessions; ++i) {
         Session *s = slots[i];
         if (!s || !s->lock) continue;
         ScopedLock sl(s->lock);
@@ -1610,7 +1627,7 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
         auto *fn = static_cast<decltype(pushRange) *>(pCtx);
         return (*fn)(mc, sz, hi);
     };
-    if (!ioaccel_res::s3_collect_vram_ranges(pushSharedCb, &pushRange)) {
+    if (!pageTablesOnly && !ioaccel_res::s3_collect_vram_ranges(pushSharedCb, &pushRange)) {
         freeRanges();
         return kIOReturnNoMemory;
     }

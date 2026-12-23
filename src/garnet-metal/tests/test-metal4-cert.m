@@ -1203,6 +1203,68 @@ static void test_int4_uint4_tensors(CertCtx *ctx) {
     puts("METAL4_CERT_PASS int4_uint4_tensors");
 }
 
+// -----------------------------------------------------------------------------
+// Managed buffers: CPU writes reach a Metal 4 dispatch
+// -----------------------------------------------------------------------------
+API_AVAILABLE(macos(26.0))
+static void test_managed_upload(CertCtx *ctx) {
+    NSError *err = nil;
+    MTL4LibraryDescriptor *libDesc = [MTL4LibraryDescriptor new];
+    libDesc.source =
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "kernel void cert_managed_copy(const device uint *src [[buffer(0)]], device uint *dst [[buffer(1)]],\n"
+         "                              uint i [[thread_position_in_grid]]) { dst[i] = src[i]; }\n";
+    id<MTLLibrary> lib = [ctx->compiler newLibraryWithDescriptor:libDesc error:&err];
+    require_ok(lib != nil, "managed copy MSL compile failed");
+    MTL4LibraryFunctionDescriptor *fnDesc = [MTL4LibraryFunctionDescriptor new];
+    fnDesc.library = lib; fnDesc.name = @"cert_managed_copy";
+    MTL4ComputePipelineDescriptor *cpDesc = [MTL4ComputePipelineDescriptor new];
+    cpDesc.computeFunctionDescriptor = fnDesc;
+    id<MTLComputePipelineState> pso =
+        [ctx->compiler newComputePipelineStateWithDescriptor:cpDesc compilerTaskOptions:nil error:&err];
+    require_ok(pso != nil, "managed copy PSO failed");
+
+    const NSUInteger words = (1u << 20) / sizeof(uint32_t);
+    id<MTLBuffer> src = [ctx->device newBufferWithLength:1u << 20 options:MTLResourceStorageModeManaged];
+    id<MTLBuffer> dst = [ctx->device newBufferWithLength:1u << 20 options:MTLResourceStorageModeShared];
+    MTL4ArgumentTableDescriptor *atDesc = [MTL4ArgumentTableDescriptor new];
+    atDesc.maxBufferBindCount = 2;
+    id<MTL4ArgumentTable> table = [ctx->device newArgumentTableWithDescriptor:atDesc error:&err];
+    id<MTL4CommandBuffer> cmd = [ctx->device newCommandBuffer];
+    id<MTLResidencySet> residency =
+        [ctx->device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
+    require_ok(src && dst && table && cmd && residency, "managed copy setup failed");
+    [residency addAllocation:src];
+    [residency addAllocation:dst];
+    [residency commit];
+    [ctx->queue addResidencySet:residency];
+    [table setAddress:src.gpuAddress atIndex:0];
+    [table setAddress:dst.gpuAddress atIndex:1];
+
+    for (uint32_t round = 1u; round <= 2u; ++round) {
+        uint32_t *in = src.contents;
+        for (NSUInteger i = 0; i < words; ++i) in[i] = (uint32_t)i * 2654435761u + round;
+        [src didModifyRange:NSMakeRange(0, src.length)];
+        memset(dst.contents, 0, dst.length);
+
+        [cmd beginCommandBufferWithAllocator:ctx->allocator];
+        id<MTL4ComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setArgumentTable:table];
+        [enc dispatchThreads:MTLSizeMake(words, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding];
+        [cmd endCommandBuffer];
+        cert_commit_and_wait(ctx, &cmd, 1);
+
+        const uint32_t *out = dst.contents;
+        for (NSUInteger i = 0; i < words; ++i)
+            require_ok(out[i] == (uint32_t)i * 2654435761u + round, "Managed CPU write did not reach the GPU");
+    }
+    [ctx->queue removeResidencySet:residency];
+    puts("METAL4_CERT_PASS managed_upload");
+}
+
 int main(int argc, const char **argv) {
     if (@available(macOS 26.0, *)) {
         @autoreleasepool {
@@ -1260,6 +1322,7 @@ int main(int argc, const char **argv) {
             test_compiler_linking_stitching_specialization(&ctx);
             test_motion_curve_and_indirect_motion_tlas(&ctx);
             test_int4_uint4_tensors(&ctx);
+            test_managed_upload(&ctx);
 
             puts("METAL4_CERT_ALL_PASS");
             return 0;

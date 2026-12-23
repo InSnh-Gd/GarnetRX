@@ -473,6 +473,34 @@ static void ptmem_wc_batches_pte_writes() {
     expect_u("PtMem destructor drains WC writes with one storeFence", amdgpu::gStoreFences, f0 + 1u);
 }
 
+// A mapping that runs out of quota half way: its table blocks must stay out of reach of other
+// sessions until the TLB flush, and for good if that flush fails.
+static void failed_map_holds_blocks_until_flush(bool flushed) {
+    amdgpu::test_reset(256ull << 20, 256ull << 20);
+    amdgpu::Session a, b;
+    amdgpu::PtMem ma{ &a }, mb{ &b };
+    a.rootPa = ma.alloc_page();
+    expect(a.rootPa != 0ull, "root allocated");
+    const uint32_t blocksBefore = a.nblk;
+    // Room for one more block: 3 tail pages + 4 pages, too few for 16 page tables.
+    gCtx->gmc.vram_alloc.freeBytes = amdgpu::kArenaBlockBytes;
+    const uint64_t leaf = leaf_flags(0xe, false, false);
+    expect_u("mapping hits the quota", pt_map_tx(a.rootPa, 0x40000000ull, 16ull * 512ull, 0x900000000ull, leaf, ma), kNoMemory);
+    expect_u("session keeps only its old block", a.nblk, blocksBefore);
+    const uint16_t blk = a.blk[a.nblk];
+    ma.hold_rollback();
+    expect(mb.alloc_page() == 0ull, "no other session gets the block before the flush");
+    ma.finish_rollback(flushed);
+    expect_u("block count unchanged", gPtN, 2u);
+    if (flushed) {
+        expect(mb.alloc_page() != 0ull && b.blk[0] == blk, "block is reusable after the flush");
+        expect_u("own tail pages are reusable after the flush", a.pagesInBlk, 1u);
+    } else {
+        expect(mb.alloc_page() == 0ull, "block stays quarantined after a failed flush");
+        expect_u("own tail pages stay unused after a failed flush", a.pagesInBlk, 4u);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         std::fprintf(stderr, "usage: %s <repo> <generated-include>\n", argv[0]);
@@ -483,6 +511,8 @@ int main(int argc, char **argv) {
     mmhub_session_leaves();
     gre_12g_in_16g_bar0_clamps_pt_arena();
     ptmem_wc_batches_pte_writes();
+    failed_map_holds_blocks_until_flush(true);
+    failed_map_holds_blocks_until_flush(false);
     std::printf("native_ptmem_production_test: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }

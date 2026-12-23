@@ -976,4 +976,15 @@ static inline bool rdna4mtl4_ioaccel_publish_on_retire(bool has_written_textures
     return has_written_textures && !already_published && recording_ok;
 }
 
+/* Whether a failure ends the queue for good. Anything else fails only the work it happened to: a
+ * later commit runs and later event signals are delivered. from_submit is set for an error
+ * returned by vkQueueSubmit itself, where only running out of memory is known to have left the
+ * queue untouched. */
+static inline bool rdna4mtl4_fault_stops_queue(VkResult result, bool from_submit) {
+    if (result == VK_SUCCESS) return false;
+    if (result == VK_ERROR_DEVICE_LOST) return true;
+    return from_submit && result != VK_ERROR_OUT_OF_HOST_MEMORY &&
+           result != VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
 #endif

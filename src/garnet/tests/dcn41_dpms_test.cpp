@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -474,6 +475,86 @@ int main() {
 		const HdmiWakeResult ufWake = hdmiTmdsWake(hw, out, saved);
 		expect(!ufWake.ok && !ufWake.underflowFree && ufWake.streamUnblanked,
 		       "hdmiTmdsWake detects OPTC underflow and reports failure");
+	}
+
+	// ---- HDMI wake: above 340 MHz TMDS the fast wake is not enough (SCDC must be rewritten) ----
+	{
+		auto saved = [](uint32_t pclkKhz, uint8_t deepColorRatio, bool y420) {
+			HdmiSavedState s {};
+			s.valid = true;
+			s.pixelClockKhz = pclkKhz;
+			s.deepColorRatio = deepColorRatio;
+			s.isYCbCr420 = y420;
+			return s;
+		};
+		expect(hdmi_saved_tmds_khz(saved(297000u, 2u, false)) == 445500u &&
+		       hdmi_saved_tmds_khz(saved(297000u, 1u, false)) == 371250u &&
+		       hdmi_saved_tmds_khz(saved(594000u, 0u, true)) == 297000u,
+		       "saved HDMI TMDS clock follows deep color and 4:2:0");
+		expect(hdmi_wake_requires_full_retrain(saved(594000u, 0u, false)),
+		       "594 MHz 8 bpc wake needs the full modeset");
+		expect(!hdmi_wake_requires_full_retrain(saved(297000u, 0u, false)) &&
+		       !hdmi_wake_requires_full_retrain(saved(340000u, 0u, false)),
+		       "TMDS up to 340 MHz keeps the fast wake");
+		expect(hdmi_wake_requires_full_retrain(saved(297000u, 2u, false)),
+		       "297 MHz 12 bpc (445.5 MHz TMDS) wake needs the full modeset");
+		expect(!hdmi_wake_requires_full_retrain(saved(594000u, 0u, true)),
+		       "594 MHz 4:2:0 8 bpc (297 MHz TMDS) keeps the fast wake");
+		expect(!hdmi_wake_requires_full_retrain(HdmiSavedState {}),
+		       "no saved state asks for nothing: the fast wake refuses it by itself");
+	}
+
+	// ---- Primary DPMS OFF: ask first, touch second, undo every touch on failure ----
+	{
+		auto run = [](PrimaryOffResult gate, bool blankOk, std::string &log) {
+			return run_primary_dpms_off(
+			    [&]() { log += "gate "; return gate; },
+			    [&]() { log += "quiesce "; },
+			    [&]() { log += "blank "; return blankOk; },
+			    [&]() { log += "restore "; });
+		};
+		std::string log;
+		expect(run(PrimaryOffResult::Unsupported, true, log) == PrimaryOffResult::Unsupported &&
+		       log == "gate ",
+		       "an output that cannot be blanked (FRL) is refused with no side effects");
+		log.clear();
+		expect(run(PrimaryOffResult::Busy, true, log) == PrimaryOffResult::Busy && log == "gate ",
+		       "a busy display lease at the gate leaves no side effects");
+		log.clear();
+		expect(run(PrimaryOffResult::Off, false, log) == PrimaryOffResult::Failed &&
+		       log == "gate quiesce blank restore ",
+		       "a failed blank is followed by a restore of what was quiesced");
+		log.clear();
+		expect(run(PrimaryOffResult::Off, true, log) == PrimaryOffResult::Off &&
+		       log == "gate quiesce blank ",
+		       "a successful blank restores nothing");
+		expect(primary_dpms_off_gate(OutputKind::Dp) == PrimaryOffResult::Off &&
+		       primary_dpms_off_gate(OutputKind::HdmiTmds) == PrimaryOffResult::Off &&
+		       primary_dpms_off_gate(OutputKind::HdmiFrl) == PrimaryOffResult::Unsupported &&
+		       primary_dpms_off_gate(OutputKind::Unknown) == PrimaryOffResult::Unsupported,
+		       "only DP and HDMI TMDS pass the DPMS OFF gate");
+	}
+
+	// ---- Primary DPMS wake: a busy display lease never counts as lit ----
+	{
+		expect(primary_wake_needs_retrain(/*leaseHeld=*/false, /*needRetrain=*/false) &&
+		       !primary_wake_needs_retrain(true, false) && primary_wake_needs_retrain(true, true),
+		       "without the lease nothing was reprogrammed, so the full modeset is needed");
+		expect(!primary_wake_is_lit(/*leaseHeld=*/false, /*needRetrain=*/false, /*retrainOk=*/false),
+		       "lease busy and modeset failed: not lit");
+		expect(primary_wake_is_lit(false, false, true) && primary_wake_is_lit(true, false, false) &&
+		       primary_wake_is_lit(true, true, true) && !primary_wake_is_lit(true, true, false),
+		       "lit only after the fast wake ran or the full modeset succeeded");
+
+		expect(primary_wake_retry_due(true, false, false, false, true, true),
+		       "a pending retry runs while the display is still wanted on");
+		expect(!primary_wake_retry_due(false, false, false, false, true, true) &&
+		       !primary_wake_retry_due(true, true, false, false, true, true) &&
+		       !primary_wake_retry_due(true, false, true, false, true, true) &&
+		       !primary_wake_retry_due(true, false, false, true, true, true) &&
+		       !primary_wake_retry_due(true, false, false, false, false, true) &&
+		       !primary_wake_retry_due(true, false, false, false, true, false),
+		       "stop, sleep, blocked transitions, unplug and power off each cancel the retry");
 	}
 
 	// ---- HDMI 2.1 FRL fail-closed refusal (zero HPO / register / DMUB writes) ----

@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.0</string>
+	<string>0.3.1</string>
 	<key>CFBundleVersion</key>
-	<string>0.3.0</string>
+	<string>0.3.1</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>GarnetPCIBarCompat</key>
@@ -48,7 +48,7 @@
 	<key>OSBundleRequired</key>
 	<string>Root</string>
 	<key>GarnetDisplayVersion</key>
-	<string>0.3.0</string>
+	<string>0.3.1</string>
 	<key>GarnetChannel</key>
 	<string>stable</string>
 </dict>
