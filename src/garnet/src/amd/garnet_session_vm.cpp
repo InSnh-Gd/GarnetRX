@@ -3114,7 +3114,8 @@ IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
         if (rc == kIOReturnSuccess && !lateFaulted &&
             (gMesUmq.hasQueue(tok, out->queue_id) || gMesUmq.sessionHasLeakedQueue(tok))) {
             sr->umqPins[pinIdx].queue_id = out->queue_id;
-        } else if (!lateFaulted) {
+        } else if (!lateFaulted && !gMesUmq.sessionHasLeakedQueue(tok)) {
+            // After an unanswered request MES may still use these BOs, so they stay pinned until close.
             umq_unpin_slot_locked(sr, pinIdx);
         }
         IOLockUnlock(sr->lock);

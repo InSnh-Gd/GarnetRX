@@ -1621,15 +1621,15 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               "s3Resume repopulates wiped Compute MQD VRAM and syncs pq_rptr/pq_wptr to quiescent pre-S3 host wptr");
     }
 
-    // S3 resume failure releases ALL slots, GART mappings, MQD+gang, and shared procCtx back to initialFreeVram!
+    // A refused re-add on resume releases ALL slots, GART mappings, MQD+gang, and shared procCtx back to initialFreeVram!
     mgr.s3Quiesce(dev, mes);
-    hw.nextAddRc = kIOReturnTimeout;
+    hw.nextAddRc = kIOReturnError;
     mgr.s3Resume(dev, gmc, mes);
     hw.nextAddRc = kIOReturnSuccess;
     check(mgr.activeCount() == 0u && hw.gfxOffDisallowDepth == 0 &&
           gart.mapped.empty() &&
           gmc.vram_alloc.bytes_free() == initialFreeVram,
-          "failed s3Resume releases stale UMQ slots, GART mappings, GFXOFF holds, and all VRAM (including shared procCtx)");
+          "refused s3Resume releases stale UMQ slots, GART mappings, GFXOFF holds, and all VRAM (including shared procCtx)");
 
     // Failed GFXOFF disallow refuses UMQ creation fail-closed without calling MES_ADD_QUEUE or leaking GART/VRAM.
     {
@@ -2532,7 +2532,113 @@ static void test_timeline_ro_counter_page() {
     std::free(quarantinedWb);
 }
 
+// An unanswered MES request may still execute, so nothing it names may be reused or freed.
+static void test_mes_umq_unconfirmed_add_retains_backing() {
+    std::vector<uint8_t> fakeBar0(16u << 20, 0u);
+    DeviceContext dev{};
+    dev.bar0 = fakeBar0.data();
+    dev.bar0Size = fakeBar0.size();
+    dev.vramLimit = fakeBar0.size();
+    dev.bar2Size = 2ull << 20;
+    GMCContext gmc{};
+    gmc.vram_start = 0x8000000000ull;
+    gmc.vram_alloc.init(gmc.vram_start + 0x100000ull, 8ull << 20);
+    MESContext mes{};
+    FakeUmqHw hw{};
+    MesUmqHwOps ops{};
+    ops.ctx         = &hw;
+    ops.addQueue    = &FakeUmqHw::addQueue;
+    ops.resetQueue  = &FakeUmqHw::resetQueue;
+    ops.removeQueue = &FakeUmqHw::removeQueue;
+    ops.gfxOffCtrl  = &FakeUmqHw::gfxOffCtrl;
+    FakeUmqGart gart{};
+    MesUmqGartHooks hooks{};
+    hooks.ctx       = &gart;
+    hooks.mapPage   = &FakeUmqGart::mapPage;
+    hooks.unmapPage = &FakeUmqGart::unmapPage;
+    hooks.baseMc    = FakeUmqGart::kBaseMc;
+    MesUmqManager mgr;
+    mgr.setHwOps(ops);
+    mgr.setGartHooks(hooks);
+    check(mgr.init(dev, mes) == kIOReturnSuccess, "manager for unconfirmed requests initializes");
+
+    volatile uint32_t rptr = 0u;
+    volatile uint64_t wptr = 0ull;
+    UmqControlBacking ctrl{};
+    ctrl.rptrPhysPage = ctrl.wptrPhysPage = 0x41000000ull;
+    ctrl.wptrPageOff = 64u;
+    ctrl.rptrCpu = &rptr;
+    ctrl.wptrCpu = &wptr;
+    rdna4n_umq_create_in in{};
+    in.abi             = GARNET_NATIVE_ABI_VERSION;
+    in.queue_type      = RDNA4N_UMQ_TYPE_GFX;
+    in.ring_size_bytes = 65536u;
+    in.ring_gpu_va     = 0x20000000ull;
+    in.rptr_gpu_va     = 0x20020000ull;
+    in.wptr_gpu_va     = 0x20020040ull;
+    in.eop_gpu_va      = 0x20040000ull;
+    rdna4n_umq_create_out out{};
+    const uint64_t kUnit = VRAMBumpAllocator::kMinAlign;
+    auto create = [&](uint32_t slot, uint64_t token) {
+        return mgr.createQueue(dev, gmc, mes, slot, token, 1001u + slot, 0x111100000ull, in, ctrl, &out);
+    };
+
+    // Creation: the firmware refuses, then it does not answer.
+    uint64_t freeVram = gmc.vram_alloc.bytes_free();
+    hw.nextAddRc = kIOReturnError;
+    check(create(0u, 0xA001ull) == kIOReturnError && gmc.vram_alloc.bytes_free() == freeVram &&
+          gart.mapped.empty() && !mgr.sessionHasLeakedQueue(0xA001ull),
+          "a refused ADD_QUEUE frees everything");
+    hw.nextAddRc = kIOReturnTimeout;
+    check(create(0u, 0xA001ull) == kIOReturnTimeout && mgr.activeCount() == 0u &&
+          freeVram - gmc.vram_alloc.bytes_free() == 2ull * kUnit && gart.mapped.size() == 2u &&
+          mgr.sessionHasLeakedQueue(0xA001ull) && hw.gfxOffDisallowDepth == 0,
+          "an unanswered ADD_QUEUE keeps MQD, contexts and GART pages and marks the session");
+    hw.nextAddRc = kIOReturnSuccess;
+    check(create(0u, 0xA002ull) == kUmqKrAborted, "the slot of an unanswered ADD_QUEUE is not reused");
+    check(!mgr.releaseSession(dev, gmc, mes, 0xA001ull), "closing that session keeps its memory");
+
+    // Wake: the queue was removed cleanly, but putting it back is not answered.
+    check(create(1u, 0xA003ull) == kIOReturnSuccess, "queue for the wake timeout");
+    freeVram = gmc.vram_alloc.bytes_free();
+    size_t gartPages = gart.mapped.size();
+    mgr.s3Quiesce(dev, mes);
+    hw.nextAddRc = kIOReturnTimeout;
+    mgr.s3Resume(dev, gmc, mes);
+    hw.nextAddRc = kIOReturnSuccess;
+    check(mgr.activeCount() == 0u && gmc.vram_alloc.bytes_free() == freeVram &&
+          gart.mapped.size() == gartPages && mgr.sessionHasLeakedQueue(0xA003ull) &&
+          hw.gfxOffDisallowDepth == 0,
+          "an unanswered re-add on resume keeps the queue memory and marks the session");
+    check(create(1u, 0xA004ull) == kUmqKrAborted, "the slot of an unanswered re-add is not reused");
+    check(!mgr.releaseSession(dev, gmc, mes, 0xA003ull), "closing the resumed session keeps its memory");
+
+    // Wake: the removal before sleep was never confirmed and the firmware refuses the re-add.
+    check(create(2u, 0xA005ull) == kIOReturnSuccess, "queue for the unconfirmed removal");
+    freeVram = gmc.vram_alloc.bytes_free();
+    gartPages = gart.mapped.size();
+    hw.nextRemoveRc = hw.nextResetRc = kIOReturnTimeout;
+    mgr.s3Quiesce(dev, mes);
+    hw.nextRemoveRc = hw.nextResetRc = kIOReturnSuccess;
+    hw.nextAddRc = kIOReturnError;
+    mgr.s3Resume(dev, gmc, mes);
+    hw.nextAddRc = kIOReturnSuccess;
+    check(gmc.vram_alloc.bytes_free() == freeVram && gart.mapped.size() == gartPages &&
+          mgr.sessionHasLeakedQueue(0xA005ull),
+          "a queue whose removal was never confirmed is not freed when the re-add fails");
+
+    // GFXOFF refused: the request never reached the firmware, so nothing is kept.
+    freeVram = gmc.vram_alloc.bytes_free();
+    hw.nextGfxOffRc = kIOReturnTimeout;
+    check(create(3u, 0xA006ull) == kIOReturnTimeout && gmc.vram_alloc.bytes_free() == freeVram &&
+          !mgr.sessionHasLeakedQueue(0xA006ull),
+          "a request that was never submitted keeps nothing");
+    hw.nextGfxOffRc = kIOReturnSuccess;
+    mgr.shutdown(dev, gmc, mes);
+}
+
 int main() {
+    test_mes_umq_unconfirmed_add_retains_backing();
     test_ro_seqno_page_and_bar2_refusal();
     test_timeline_monotonic_export_hol_dos_and_pm4();
     test_mach_coalescing_and_concurrent_client_close_drain();

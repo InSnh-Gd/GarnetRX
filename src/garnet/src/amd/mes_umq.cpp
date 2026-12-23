@@ -559,6 +559,12 @@ void MesUmqManager::releaseSessionProcCtxLocked(uint32_t sessionSlot, bool retai
     }
 }
 
+// A submitted ADD_QUEUE that was never answered can still execute later, so everything it names
+// (MQD, contexts, GART pages) must stay allocated. Any other error is the firmware's refusal.
+static bool add_queue_unconfirmed(kern_return_t kr) {
+    return kr == kIOReturnTimeout || kr == kIOReturnNotAttached;
+}
+
 kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
                                          GMCContext &gmc,
                                          MESContext &mes,
@@ -818,8 +824,7 @@ kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
         }
     }
     if (mkr != kIOReturnSuccess) {
-        // A timed-out ADD_QUEUE can still execute later, so its MQD, contexts and GART pages stay allocated.
-        const bool maybeMapped = !gfxGuardFailed && mkr == kIOReturnTimeout;
+        const bool maybeMapped = !gfxGuardFailed && add_queue_unconfirmed(mkr);
         unmapQueueGartPages(qb.wptrGartPageMc, qb.rptrGartPageMc, maybeMapped);
         freeVram(gmc, qb.mqdGang, maybeMapped);
         rollbackSlotAndProcCtx(maybeMapped);
@@ -1146,6 +1151,7 @@ void MesUmqManager::s3Quiesce(const DeviceContext &dev, MESContext &mes) {
         if (table_.slots[i].active && table_.slots[i].queue_id == qid) {
             queueBacking_[i].s3QuiescedWptr = quiescedWptr;
             queueBacking_[i].s3SavedMqd     = savedMqd;
+            queueBacking_[i].unmapUnconfirmed = (ukr != kIOReturnSuccess);
             savedMqd = nullptr;
         }
         IOLockUnlock(lock_);
@@ -1218,11 +1224,14 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
         uint64_t remapWptrMc = 0ull, remapRptrMc = 0ull;
         kern_return_t mkr = mapQueueGartPages(
             i, qbSnap.wptrPhysPage, qbSnap.rptrPhysPage, &remapWptrMc, &remapRptrMc);
+        bool maybeMapped = qbSnap.unmapUnconfirmed;
         if (mkr == kIOReturnSuccess) {
             ScopedUmqGfxOff gfxGuard(hwOps_, dev);
-            mkr = gfxGuard.ok()
-                ? callAddQueue(dev, mes, mesIn, gfxGuard.kernelOwnsGfxOff())
-                : gfxGuard.status;
+            mkr = gfxGuard.status;
+            if (gfxGuard.ok()) {
+                mkr = callAddQueue(dev, mes, mesIn, gfxGuard.kernelOwnsGfxOff());
+                maybeMapped = maybeMapped || mkr == kIOReturnSuccess || add_queue_unconfirmed(mkr);
+            }
         }
         if (mkr == kIOReturnSuccess && usedSavedMqd && !hwOps_.addQueue && qbSnap.wptrCpu) {
             sysmem_rmb();
@@ -1239,6 +1248,7 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
             queueBacking_[i].wptrGartPageMc = remapWptrMc;
             queueBacking_[i].rptrGartPageMc = remapRptrMc;
             queueBacking_[i].gartMapped     = true;
+            queueBacking_[i].unmapUnconfirmed = false;
             ++mapped;
             if (queueBacking_[i].wptrCpu) {
                 sysmem_rmb();
@@ -1247,8 +1257,9 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
             }
         } else {
             ++failed;
-            // Re-add failed (or quarantined mid-resume): release slot; tombstone & retain DMA if MES mapped it.
-            const bool keepDma = (mkr == kIOReturnSuccess);
+            // Re-add failed (or quarantined mid-resume): release slot; tombstone & retain DMA if MES mapped it
+            // or may still do so.
+            const bool keepDma = maybeMapped;
             UmqQueueBacking qb = queueBacking_[i];
             queueBacking_[i]   = UmqQueueBacking{};
             savedMesIn_[i]     = MESAddQueueInput{};

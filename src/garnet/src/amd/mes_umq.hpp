@@ -97,6 +97,7 @@ struct UmqQueueBacking {
     uint64_t                 lastObservedGfxOffWptr  { 0ull };
     uint64_t                 s3QuiescedWptr          { 0ull };
     uint32_t                *s3SavedMqd              { nullptr };
+    bool                     unmapUnconfirmed        { false }; // suspend could not prove the queue left MES
 };
 
 class MesUmqManager {
