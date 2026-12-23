@@ -31,7 +31,8 @@ bool gm_grnt_map_handle_allowed(uint32_t mem_handle) {
     /* BAR2 Page 0 (0x80000002) holds all kernel doorbells and must never be mapped. */
     if (mem_handle == RDNA4N_MEM_BAR2_DOORBELL_DENY) return false;
     return mem_handle == RDNA4N_MEM_SEQNO_RO_PAGE ||
-           mem_handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE;
+           mem_handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE ||
+           mem_handle == RDNA4N_MEM_TIMELINE_RO_PAGE;
 }
 
 /* ---- Per-session 4 KiB RO WB seqno page (0x80000001) ---- */
@@ -147,6 +148,65 @@ void gm_timeline_sync_init(gm_timeline_sync_t *ts,
     ts->capable = (ops != NULL && ops->call_method != NULL &&
                    (info_flags & RDNA4N_CAP_TIMELINE_SYNCOBJ) != 0u);
     ts->async_capable = ts->capable && (ops->call_async_method != NULL);
+
+    if (ts->capable && ops->map_memory != NULL &&
+        gm_grnt_map_handle_allowed(RDNA4N_MEM_TIMELINE_RO_PAGE)) {
+        void *addr = NULL;
+        size_t sz = 0u;
+        if (ops->map_memory(ops->ctx, RDNA4N_MEM_TIMELINE_RO_PAGE, true, &addr, &sz) == 0) {
+            bool valid = false;
+            uint32_t slots = 0u;
+            if (addr && sz == sizeof(struct rdna4n_timeline_ro_page)) {
+                const struct rdna4n_timeline_ro_page *pg =
+                    (const struct rdna4n_timeline_ro_page *)addr;
+                const uint32_t magic = __atomic_load_n(&pg->magic, __ATOMIC_ACQUIRE);
+                const uint32_t version = __atomic_load_n(&pg->version, __ATOMIC_ACQUIRE);
+                const uint32_t sc = __atomic_load_n(&pg->slot_count, __ATOMIC_ACQUIRE);
+                if (magic == RDNA4N_TIMELINE_RO_MAGIC &&
+                    version == RDNA4N_TIMELINE_RO_VERSION &&
+                    sc > 0u && sc <= RDNA4N_TIMELINE_RO_MAX_SLOTS) {
+                    valid = true;
+                    slots = sc;
+                }
+            }
+            if (valid) {
+                ts->tl_ro_page = (const struct rdna4n_timeline_ro_page *)addr;
+                ts->tl_ro_size = sz;
+                ts->tl_ro_slots = slots;
+            } else if (addr && ops->unmap_memory) {
+                (void)ops->unmap_memory(ops->ctx, RDNA4N_MEM_TIMELINE_RO_PAGE, addr);
+            }
+        }
+    }
+}
+
+void gm_timeline_sync_destroy(gm_timeline_sync_t *ts) {
+    if (!ts) return;
+    if (ts->tl_ro_page && ts->ops.unmap_memory) {
+        (void)ts->ops.unmap_memory(ts->ops.ctx, RDNA4N_MEM_TIMELINE_RO_PAGE,
+                                   (void *)ts->tl_ro_page);
+    }
+    memset(ts, 0, sizeof(*ts));
+}
+
+bool gm_timeline_sync_try_read_ro(const gm_timeline_sync_t *ts,
+                                  uint32_t handle,
+                                  uint64_t *out_value) {
+    if (!ts || !ts->tl_ro_page || handle == 0u || handle > ts->tl_ro_slots) {
+        return false;
+    }
+    const struct rdna4n_timeline_ro_slot *slot = &ts->tl_ro_page->slots[handle - 1u];
+    const uint64_t g1 = __atomic_load_n(&slot->handle_gen, __ATOMIC_ACQUIRE);
+    if (g1 == 0ull || (uint32_t)g1 != handle) {
+        return false;
+    }
+    const uint64_t v = __atomic_load_n(&slot->value, __ATOMIC_ACQUIRE);
+    const uint64_t g2 = __atomic_load_n(&slot->handle_gen, __ATOMIC_ACQUIRE);
+    if (g1 != g2) {
+        return false;
+    }
+    if (out_value) *out_value = v;
+    return true;
 }
 
 bool gm_timeline_create(gm_timeline_sync_t *ts, uint64_t initial_value,
@@ -184,6 +244,15 @@ bool gm_timeline_query(gm_timeline_sync_t *ts, uint32_t handle,
     if (out_value) *out_value = 0ull;
     if (out_state_flags) *out_state_flags = 0u;
     if (!ts || !ts->capable || handle == 0u) return false;
+
+    if (!out_state_flags) {
+        uint64_t ro_val = 0ull;
+        if (gm_timeline_sync_try_read_ro(ts, handle, &ro_val)) {
+            atomic_fetch_add_explicit(&ts->ro_query_hits, 1ull, memory_order_relaxed);
+            if (out_value) *out_value = ro_val;
+            return true;
+        }
+    }
 
     const uint64_t sin[1] = { handle };
     uint64_t sout[2] = { 0ull, 0ull };
@@ -257,6 +326,13 @@ gm_timeline_wait_rc_t gm_timeline_wait_sync(gm_timeline_sync_t *ts,
         return GM_TL_WAIT_FALLBACK;
     }
 
+    uint64_t ro_val = 0ull;
+    if (gm_timeline_sync_try_read_ro(ts, handle, &ro_val) && ro_val >= target_value) {
+        atomic_fetch_add_explicit(&ts->ro_query_hits, 1ull, memory_order_relaxed);
+        if (out_current_value) *out_current_value = ro_val;
+        return GM_TL_WAIT_SATISFIED;
+    }
+
     const bool infinite = (timeout_ns == UINT64_MAX);
     const uint64_t start_ns = gm_tier_now_ns(&ts->ops);
     const uint64_t deadline_ns =
@@ -328,6 +404,12 @@ gm_timeline_wait_rc_t gm_timeline_wait_async(gm_timeline_sync_t *ts,
     if (!ts || !ts->async_capable || handle == 0u || !cb) {
         if (ts) atomic_fetch_add_explicit(&ts->fallback_waits, 1ull, memory_order_relaxed);
         return GM_TL_WAIT_FALLBACK;
+    }
+
+    uint64_t ro_val = 0ull;
+    if (gm_timeline_sync_try_read_ro(ts, handle, &ro_val) && ro_val >= target_value) {
+        atomic_fetch_add_explicit(&ts->ro_query_hits, 1ull, memory_order_relaxed);
+        return GM_TL_WAIT_SATISFIED;
     }
 
     const uint64_t sin[3] = { handle, target_value, 0ull };

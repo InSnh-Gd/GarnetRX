@@ -67,7 +67,6 @@ typedef struct {
     uint64_t            alloc_count;
     uint64_t            wrap_count;
     uint64_t            overflow_fallbacks;
-    uint64_t            bytes_written;
     uint64_t            recorder_pin_stalls;
 } gm_db_ring_t;
 

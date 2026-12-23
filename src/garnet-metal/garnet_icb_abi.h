@@ -62,11 +62,20 @@
 #define RDNA4_ICB_CMD_MASK                           0x6Fu
 
 #define RDNA4_ICB_COMPUTE_BUCKET_ALLOW_FALLBACK      (1u << 0)
+#define RDNA4_ICB_COMPUTE_BUCKET_FOLD_GROUPS         (1u << 1) /* kernel recovers its position from a folded X index */
 
 #define RDNA4_ICB_TABLE_BINDING          676u
 #define RDNA4_ICB_VS_PARAMS_BINDING      677u
 #define RDNA4_ICB_V4_META_BINDING        677u
-#define RDNA4_ICB_V4_SLOT_STRIDE         512u        /* 256B push block + 256B meta ({atx,aty,atz,sflags}) */
+#define RDNA4_ICB_V4_SLOT_STRIDE         512u        /* 256B push block + 256B meta */
+/* Per-slot meta dwords. A Y or Z group count above 65535 wraps the 16-bit GFX12 workgroup ID, so
+ * the expander dispatches such a slot as (x * y * z, 1, 1) and leaves the counts and the local
+ * size here for the kernel; FOLD_GROUPS.x is 0 for a slot that runs with its own counts. */
+#define RDNA4_ICB_V4_META_ACTIVE         0u          /* active threads xyz, slot flags in w */
+#define RDNA4_ICB_V4_META_FOLD_GROUPS    4u          /* xyz */
+#define RDNA4_ICB_V4_META_FOLD_LOCAL     8u          /* xyz */
+#define RDNA4_ICB_V4_META_BYTES          48u
+#define RDNA4_ICB_MAX_YZ_GROUPS          65535u
 #define RDNA4_ICB_TABLE_V2_STRIDE        768u        /* sizeof(rdna4_buffer_table), 256B aligned */
 
 typedef struct {
@@ -1306,10 +1315,15 @@ done:
  *   its own dynamic-offset 256-byte push block without CPU readback.
  * - For barrier-free shaders, adds (set=0, binding=677 / RDNA4_ICB_V4_META_BINDING)
  *   carrying { active_x, active_y, active_z, slot_flags } and inserts an entry bounds
- *   guard (gid < active_threads) while rewriting entry-block OpPhi predecessors. */
+ *   guard (gid < active_threads) while rewriting entry-block OpPhi predecessors.
+ * - With `folds` non-NULL, makes WorkgroupId, NumWorkgroups and GlobalInvocationId come from
+ *   private copies that the entry block fills: the builtins themselves, or Metal's values when
+ *   the slot was folded. *folds stays 0, and the module is lowered as without it, for a kernel
+ *   that uses one of them other than by loading it whole. */
 static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t count,
-                                              uint32_t **output, size_t *output_count,
+                                              uint32_t **output, size_t *output_count, int *folds,
                                               char *why, size_t why_size) {
+    if (folds) *folds = 0;
     RDNA4sMod module = {0};
     rdna4_icbc_buf_t out = {0};
     int failed = 1;
@@ -1335,7 +1349,39 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
     }
 
     const int add_guard = !has_barrier;
-    if (!pc_var && !add_guard) {
+    /* Builtins a folded slot changes: 0 WorkgroupId, 1 NumWorkgroups, 2 GlobalInvocationId. */
+    enum { FB_WG, FB_NUM, FB_GID, FB_COUNT };
+    static const int fold_builtin[FB_COUNT] = { 26, 24, 28 };
+    uint32_t in_var[FB_COUNT] = { 0u, 0u, 0u }, priv_var[FB_COUNT] = { 0u, 0u, 0u };
+    int fold = folds != NULL, reads_grid = 0;
+    for (uint32_t id = 1u; fold && id < module.bound; ++id) {
+        const RDNA4sId *v = &module.id[id];
+        for (uint32_t f = 0u; f < FB_COUNT; ++f) {
+            if (v->builtin != fold_builtin[f]) continue;
+            const RDNA4sId *p = v->elem < module.bound ? &module.id[v->elem] : NULL;
+            const RDNA4sId *vec = p && p->elem < module.bound ? &module.id[p->elem] : NULL;
+            const RDNA4sId *el = vec && vec->elem < module.bound ? &module.id[vec->elem] : NULL;
+            if (v->op != 59u || v->sc != 1u || in_var[f] || !el || p->op != 32u || vec->op != 23u ||
+                vec->n != 3u || el->op != 21u || el->width != 32u || el->signedness != 0u) fold = 0;
+            in_var[f] = id;
+            reads_grid = 1;
+        }
+    }
+    for (size_t pos = 5u, sz; fold && pos < count; pos += sz) {
+        const uint32_t op = words[pos] & 0xffffu;
+        sz = words[pos] >> 16;
+        if (!sz || pos + sz > count) RDNA4ICV4_FAIL("truncated SPIR-V instruction");
+        /* Every other way to take an Input pointer: OpFunctionCall, OpCopyMemory, access chains, OpCopyObject. */
+        const size_t first = op == 57u ? 4u : op == 63u ? 2u : (op >= 65u && op <= 67u) || op == 83u ? 3u : sz;
+        const size_t last = op == 57u ? sz : first + 1u;
+        for (size_t j = first; j < last && j < sz; ++j)
+            for (uint32_t f = 0u; f < FB_COUNT; ++f)
+                if (in_var[f] && words[pos + j] == in_var[f]) fold = 0;
+    }
+    if (folds) *folds = fold;
+    if (!add_guard && !reads_grid) fold = 0; /* nothing in the kernel can tell */
+    const int add_meta = add_guard || fold;
+    if (!pc_var && !add_meta) {
         uint32_t *copy = (uint32_t *)malloc(count * sizeof(uint32_t));
         if (!copy) RDNA4ICV4_FAIL("ABI v4 compute ICB copy allocation failed");
         memcpy(copy, words, count * sizeof(uint32_t));
@@ -1346,7 +1392,7 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
     }
 
     uint32_t scalar = 0u, bool_ty = 0u, vector = 0u, pointer = 0u, gid_var = 0u;
-    if (add_guard) {
+    if (add_meta) {
         for (uint32_t id = 1u; id < module.bound; ++id) {
             RDNA4sId *t = &module.id[id];
             if (!scalar && t->op == 21u && t->width == 32u && t->signedness == 0u) scalar = id;
@@ -1375,11 +1421,12 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
         }
     }
 
-    int add_scalar = add_guard && !scalar;
-    int add_bool = add_guard && !bool_ty;
-    int add_vector = add_guard && !vector;
-    int add_pointer = add_guard && !pointer;
+    int add_scalar = add_meta && !scalar;
+    int add_bool = add_meta && !bool_ty;
+    int add_vector = add_meta && !vector;
+    int add_pointer = add_meta && !pointer;
     int add_gid = add_guard && !gid_var;
+    int add_wg = fold && !in_var[FB_WG];
 
     uint32_t next = words[3];
     if (add_scalar) scalar = next++;
@@ -1387,13 +1434,19 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
     if (add_vector) vector = next++;
     if (add_pointer) pointer = next++;
     if (add_gid) gid_var = next++;
+    if (add_wg) in_var[FB_WG] = next++;
+    if (fold && add_guard) in_var[FB_GID] = gid_var;
+    uint32_t p_priv = fold ? next++ : 0u, meta_idx[RDNA4_ICB_V4_META_FOLD_LOCAL + 3u] = { 0u };
+    for (uint32_t f = 0u; fold && f < FB_COUNT; ++f)
+        if (in_var[f]) priv_var[f] = next++;
+    const uint32_t meta_dw = fold ? RDNA4_ICB_V4_META_FOLD_LOCAL + 3u : 4u;
 
     uint32_t meta_st = 0u, p_sb_meta = 0u, p_sb_u32 = 0u, v_meta = 0u;
     uint32_t c0 = 0u, c1 = 0u, c2 = 0u;
-    uint32_t ret_lbl = 0u, cont_lbl = 0u, orig_entry_lbl = 0u;
+    uint32_t ret_lbl = 0u, cont_lbl = 0u, orig_entry_lbl = 0u, fold_lbl = 0u, unfold_lbl = 0u;
     size_t guard_insert_pos = 0u;
 
-    if (add_guard) {
+    if (add_meta) {
         meta_st = next++;
         p_sb_meta = next++;
         p_sb_u32 = next++;
@@ -1403,6 +1456,11 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
         c2 = next++;
         ret_lbl = next++;
         cont_lbl = next++;
+        if (fold) {
+            fold_lbl = next++;
+            unfold_lbl = next++;
+            for (uint32_t m = RDNA4_ICB_V4_META_FOLD_GROUPS; m < meta_dw; ++m) meta_idx[m] = next++;
+        }
 
         int in_ep = 0, in_eb = 0;
         for (size_t pos = 5u; pos < count;) {
@@ -1442,12 +1500,15 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
                 uint32_t bd[3] = { pc_var, 33u, RDNA4_ICB_TABLE_BINDING }; rdna4_icbc_emit_op(&out, 71, bd, 3u);
                 uint32_t nw[2] = { pc_var, 24u }; rdna4_icbc_emit_op(&out, 71, nw, 2u);
             }
-            if (add_guard) {
+            if (add_meta) {
                 if (add_gid) {
                     uint32_t g[3] = { gid_var, 11u, 28u }; rdna4_icbc_emit_op(&out, 71, g, 3u);
                 }
+                if (add_wg) {
+                    uint32_t g[3] = { in_var[FB_WG], 11u, 26u }; rdna4_icbc_emit_op(&out, 71, g, 3u);
+                }
                 uint32_t bl[2] = { meta_st, 2u }; rdna4_icbc_emit_op(&out, 71, bl, 2u);
-                for (uint32_t m = 0u; m < 4u; ++m) {
+                for (uint32_t m = 0u; m < meta_dw; ++m) {
                     uint32_t mo[4] = { meta_st, m, 35u, m * 4u }; rdna4_icbc_emit_op(&out, 72, mo, 4u);
                 }
                 uint32_t ds[3] = { v_meta, 34u, 0u }; rdna4_icbc_emit_op(&out, 71, ds, 3u);
@@ -1457,12 +1518,16 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
             decorated = 1;
         }
         if (!declared && op == 54u) {
-            if (add_guard) {
+            if (add_meta) {
                 if (add_scalar) { uint32_t a[3] = { scalar, 32u, 0u }; rdna4_icbc_emit_op(&out, 21, a, 3u); }
                 if (add_bool) { uint32_t a[1] = { bool_ty }; rdna4_icbc_emit_op(&out, 20, a, 1u); }
                 if (add_vector) { uint32_t a[3] = { vector, scalar, 3u }; rdna4_icbc_emit_op(&out, 23, a, 3u); }
                 if (add_pointer) { uint32_t a[3] = { pointer, 1u, vector }; rdna4_icbc_emit_op(&out, 32, a, 3u); }
-                { uint32_t a[5] = { meta_st, scalar, scalar, scalar, scalar }; rdna4_icbc_emit_op(&out, 30, a, 5u); }
+                {
+                    uint32_t a[1u + RDNA4_ICB_V4_META_FOLD_LOCAL + 3u] = { meta_st };
+                    for (uint32_t m = 0u; m < meta_dw; ++m) a[1u + m] = scalar;
+                    rdna4_icbc_emit_op(&out, 30, a, 1u + meta_dw);
+                }
                 { uint32_t a[3] = { p_sb_meta, 12u, meta_st }; rdna4_icbc_emit_op(&out, 32, a, 3u); }
                 { uint32_t a[3] = { p_sb_u32, 12u, scalar }; rdna4_icbc_emit_op(&out, 32, a, 3u); }
                 { uint32_t a[3] = { scalar, c0, 0u }; rdna4_icbc_emit_op(&out, 43, a, 3u); }
@@ -1470,6 +1535,17 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
                 { uint32_t a[3] = { scalar, c2, 2u }; rdna4_icbc_emit_op(&out, 43, a, 3u); }
                 if (add_gid) { uint32_t a[3] = { pointer, gid_var, 1u }; rdna4_icbc_emit_op(&out, 59, a, 3u); }
                 { uint32_t a[3] = { p_sb_meta, v_meta, 12u }; rdna4_icbc_emit_op(&out, 59, a, 3u); }
+                if (fold) {
+                    for (uint32_t m = RDNA4_ICB_V4_META_FOLD_GROUPS; m < meta_dw; ++m) {
+                        uint32_t a[3] = { scalar, meta_idx[m], m }; rdna4_icbc_emit_op(&out, 43, a, 3u);
+                    }
+                    if (add_wg) { uint32_t a[3] = { pointer, in_var[FB_WG], 1u }; rdna4_icbc_emit_op(&out, 59, a, 3u); }
+                    { uint32_t a[3] = { p_priv, 6u, vector }; rdna4_icbc_emit_op(&out, 32, a, 3u); }
+                    for (uint32_t f = 0u; f < FB_COUNT; ++f) {
+                        if (!priv_var[f]) continue;
+                        uint32_t a[3] = { p_priv, priv_var[f], 6u }; rdna4_icbc_emit_op(&out, 59, a, 3u);
+                    }
+                }
             }
             declared = 1;
         }
@@ -1490,12 +1566,16 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
                 }
             }
             int add_pc_iface = (pc_var != 0u && !has_pc_iface);
-            uint32_t extra = (uint32_t)(add_pc_iface + add_gid + (add_guard ? 1 : 0));
+            uint32_t extra = (uint32_t)(add_pc_iface + add_gid + add_wg + (add_meta ? 1 : 0));
+            for (uint32_t f = 0u; f < FB_COUNT; ++f) extra += priv_var[f] != 0u;
             rdna4_icbc_push(&out, inst[0] + (extra << 16));
             for (uint32_t i = 1u; i < sz; ++i) rdna4_icbc_push(&out, inst[i]);
             if (add_pc_iface) rdna4_icbc_push(&out, pc_var);
             if (add_gid) rdna4_icbc_push(&out, gid_var);
-            if (add_guard) rdna4_icbc_push(&out, v_meta);
+            if (add_wg) rdna4_icbc_push(&out, in_var[FB_WG]);
+            if (add_meta) rdna4_icbc_push(&out, v_meta);
+            for (uint32_t f = 0u; f < FB_COUNT; ++f)
+                if (priv_var[f]) rdna4_icbc_push(&out, priv_var[f]);
             pos += sz;
             continue;
         }
@@ -1503,7 +1583,62 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
         if (op == 54u && sz >= 3u && inst[2] == module.ep_id) in_ep = 1;
         else if (op == 56u) in_ep = 0;
 
-        if (add_guard && !guard_emitted && pos == guard_insert_pos) {
+        if (add_meta && !guard_emitted && pos == guard_insert_pos) {
+            guard_emitted = 1;
+            if (fold) {
+                uint32_t hw[FB_COUNT] = { 0u, 0u, 0u }, metal[FB_COUNT] = { 0u, 0u, 0u };
+                uint32_t meta_val[RDNA4_ICB_V4_META_FOLD_LOCAL + 3u] = { 0u };
+#define RDNA4ICV4_OP(id_, op_, ty_, ...) do { \
+        const uint32_t a_[] = { (ty_), ((id_) = next++), __VA_ARGS__ }; \
+        rdna4_icbc_emit_op(&out, (op_), a_, sizeof(a_) / sizeof(a_[0])); } while (0)
+#define RDNA4ICV4_META(m_) do { \
+        uint32_t ac_; \
+        RDNA4ICV4_OP(ac_, 65, p_sb_u32, v_meta, meta_idx[m_]); \
+        RDNA4ICV4_OP(meta_val[m_], 61, scalar, ac_); } while (0)
+                for (uint32_t f = 0u; f < FB_COUNT; ++f)
+                    if (in_var[f]) RDNA4ICV4_OP(hw[f], 61, vector, in_var[f]);
+                const uint32_t mg = RDNA4_ICB_V4_META_FOLD_GROUPS, ml = RDNA4_ICB_V4_META_FOLD_LOCAL;
+                uint32_t folded;
+                RDNA4ICV4_META(mg);
+                RDNA4ICV4_OP(folded, 171, bool_ty, meta_val[mg], c0);
+                { uint32_t a[2] = { unfold_lbl, 0u }; rdna4_icbc_emit_op(&out, 247, a, 2u); }
+                { uint32_t a[3] = { folded, fold_lbl, unfold_lbl }; rdna4_icbc_emit_op(&out, 250, a, 3u); }
+                { uint32_t a[1] = { fold_lbl }; rdna4_icbc_emit_op(&out, 248, a, 1u); }
+                RDNA4ICV4_META(mg + 1u);
+                uint32_t index, row, px, py, pz;
+                RDNA4ICV4_OP(index, 81, scalar, hw[FB_WG], 0u);
+                RDNA4ICV4_OP(px, 137, scalar, index, meta_val[mg]);
+                RDNA4ICV4_OP(row, 134, scalar, index, meta_val[mg]);
+                RDNA4ICV4_OP(py, 137, scalar, row, meta_val[mg + 1u]);
+                RDNA4ICV4_OP(pz, 134, scalar, row, meta_val[mg + 1u]);
+                RDNA4ICV4_OP(metal[FB_WG], 80, vector, px, py, pz);
+                if (hw[FB_NUM]) {
+                    RDNA4ICV4_META(mg + 2u);
+                    RDNA4ICV4_OP(metal[FB_NUM], 80, vector, meta_val[mg], meta_val[mg + 1u], meta_val[mg + 2u]);
+                }
+                if (hw[FB_GID]) {
+                    /* GlobalInvocationId moves with its workgroup, modulo 2^32. */
+                    uint32_t local, moved, delta;
+                    for (uint32_t d = 0u; d < 3u; ++d) RDNA4ICV4_META(ml + d);
+                    RDNA4ICV4_OP(local, 80, vector, meta_val[ml], meta_val[ml + 1u], meta_val[ml + 2u]);
+                    RDNA4ICV4_OP(moved, 130, vector, metal[FB_WG], hw[FB_WG]);
+                    RDNA4ICV4_OP(delta, 132, vector, moved, local);
+                    RDNA4ICV4_OP(metal[FB_GID], 128, vector, hw[FB_GID], delta);
+                }
+                { uint32_t a[1] = { unfold_lbl }; rdna4_icbc_emit_op(&out, 249, a, 1u); }
+                { uint32_t a[1] = { unfold_lbl }; rdna4_icbc_emit_op(&out, 248, a, 1u); }
+                uint32_t value[FB_COUNT] = { 0u, 0u, 0u };
+                for (uint32_t f = 0u; f < FB_COUNT; ++f)
+                    if (hw[f]) RDNA4ICV4_OP(value[f], 245, vector, hw[f], orig_entry_lbl, metal[f], fold_lbl);
+                for (uint32_t f = 0u; f < FB_COUNT; ++f) {
+                    if (!hw[f]) continue;
+                    uint32_t a[2] = { priv_var[f], value[f] }; rdna4_icbc_emit_op(&out, 62, a, 2u);
+                }
+#undef RDNA4ICV4_META
+#undef RDNA4ICV4_OP
+            }
+        }
+        if (add_guard && pos == guard_insert_pos) {
             uint32_t ac0 = next++, atx = next++;
             uint32_t ac1 = next++, aty = next++;
             uint32_t ac2 = next++, atz = next++;
@@ -1515,7 +1650,7 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
             { uint32_t a[3] = { scalar, atz, ac2 }; rdna4_icbc_emit_op(&out, 61, a, 3u); }
             uint32_t gv = next++, gx = next++, gy = next++, gz = next++;
             uint32_t okx = next++, oky = next++, okz = next++, okxy = next++, okall = next++, oob = next++;
-            { uint32_t a[3] = { vector, gv, gid_var }; rdna4_icbc_emit_op(&out, 61, a, 3u); }
+            { uint32_t a[3] = { vector, gv, fold ? priv_var[FB_GID] : gid_var }; rdna4_icbc_emit_op(&out, 61, a, 3u); }
             { uint32_t a[4] = { scalar, gx, gv, 0u }; rdna4_icbc_emit_op(&out, 81, a, 4u); }
             { uint32_t a[4] = { scalar, gy, gv, 1u }; rdna4_icbc_emit_op(&out, 81, a, 4u); }
             { uint32_t a[4] = { scalar, gz, gv, 2u }; rdna4_icbc_emit_op(&out, 81, a, 4u); }
@@ -1530,7 +1665,6 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
             { uint32_t a[1] = { ret_lbl }; rdna4_icbc_emit_op(&out, 248, a, 1u); }
             rdna4_icbc_emit_op(&out, 253, NULL, 0u);
             { uint32_t a[1] = { cont_lbl }; rdna4_icbc_emit_op(&out, 248, a, 1u); }
-            guard_emitted = 1;
         }
 
         if (pc_var && op == 32u && sz == 4u && inst[2] == 9u) {
@@ -1546,10 +1680,15 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
             rdna4_icbc_push(&out, inst[2]);
             rdna4_icbc_push(&out, 12u);
             for (uint32_t j = 4u; j < sz; ++j) rdna4_icbc_push(&out, inst[j]);
-        } else if (add_guard && in_ep && op == 245u && sz >= 5u) {
+        } else if (fold && op == 61u && sz >= 4u &&
+                   (inst[3] == in_var[FB_WG] || inst[3] == in_var[FB_NUM] || inst[3] == in_var[FB_GID])) {
+            const uint32_t f = inst[3] == in_var[FB_WG] ? FB_WG : inst[3] == in_var[FB_NUM] ? FB_NUM : FB_GID;
+            const uint32_t a[3] = { inst[1], inst[2], priv_var[f] };
+            rdna4_icbc_emit_op(&out, 61, a, 3u);
+        } else if (add_meta && in_ep && op == 245u && sz >= 5u) {
             for (uint32_t j = 0u; j < sz; ++j) {
                 uint32_t w = inst[j];
-                if (j >= 4u && ((j - 4u) & 1u) == 0u && w == orig_entry_lbl) w = cont_lbl;
+                if (j >= 4u && ((j - 4u) & 1u) == 0u && w == orig_entry_lbl) w = add_guard ? cont_lbl : unfold_lbl;
                 rdna4_icbc_push(&out, w);
             }
         } else {
@@ -1558,7 +1697,7 @@ static inline int rdna4s_icb_v4_compute_lower(const uint32_t *words, size_t coun
         pos += sz;
     }
 
-    if (!decorated || !declared || (add_guard && !guard_emitted) || out.oom)
+    if (!decorated || !declared || (add_meta && !guard_emitted) || out.oom)
         RDNA4ICV4_FAIL("ABI v4 compute ICB SPIR-V transform failed or OOM");
     out.w[3] = next;
     *output = out.w;
@@ -1583,7 +1722,7 @@ typedef struct {
     uint32_t local_x;              /* +8   (dw 2) */
     uint32_t local_y;              /* +12  (dw 3) */
     uint32_t local_z;              /* +16  (dw 4) */
-    uint32_t flags;                /* +20  (dw 5): bit0 = allow_threads_fallback */
+    uint32_t flags;                /* +20  (dw 5): RDNA4_ICB_COMPUTE_BUCKET_* */
     uint32_t dispatch_region_dw;   /* +24  (dw 6): dword offset (0..56) or 0xFFFFFFFFu */
     uint32_t stage_in_region_dw;   /* +28  (dw 7): dword offset (0..56) or 0xFFFFFFFFu */
     uint32_t buf_base_dw[32];      /* +32  (dw 8..39): dword offset (0..62) or 0xFFFFFFFFu */
@@ -1644,7 +1783,7 @@ static inline void rdna4_icb_compute_v4_bucket_init(rdna4_icb_compute_v4_bucket_
  *  1: rdna4_icb_compute_v4_cfg_t (RO)
  *  2: indirectRange { uint32_t location, length } (RO)
  *  3: outDispatches VkDispatchIndirectCommand[max_output_slots * num_buckets] (WO, 3 dwords/cmd)
- *  4: outSlotData[max_output_slots] (WO, 128 dwords/slot: dw 0..63 = 256B v4 push block, dw 64..67 = {atx,aty,atz,sflags})
+ *  4: outSlotData[max_output_slots] (WO, 128 dwords/slot: dw 0..63 = 256B v4 push block, dw 64.. = RDNA4_ICB_V4_META_*)
  *  5: buckets rdna4_icb_compute_v4_bucket_t[num_buckets] (RO, 144 dwords/bucket) */
 static inline int rdna4_icb_emit_compute_v4_expand_spv(uint32_t **out_words, size_t *out_nwords) {
     if (!out_words || !out_nwords) return 0;
@@ -1721,7 +1860,8 @@ static inline int rdna4_icb_emit_compute_v4_expand_spv(uint32_t **out_words, siz
     uint32_t b_bn_t = rdna4_icbc_id(&ctx), b_bn_m = rdna4_icbc_id(&ctx);
     uint32_t b_dr = rdna4_icbc_id(&ctx), b_dr_t = rdna4_icbc_id(&ctx), b_dr_m = rdna4_icbc_id(&ctx);
     uint32_t b_sr_t = rdna4_icbc_id(&ctx), b_sr_m = rdna4_icbc_id(&ctx);
-    uint32_t b_ret = rdna4_icbc_id(&ctx);
+    uint32_t b_ret = rdna4_icbc_id(&ctx), b_fo_t = rdna4_icbc_id(&ctx), b_fo_m = rdna4_icbc_id(&ctx);
+    uint32_t c_max_yz = rdna4_icbc_const(&ctx, RDNA4_ICB_MAX_YZ_GROUPS);
 
     rdna4_icbc_op(&ctx.code, 54, 5);
     rdna4_icbc_push(&ctx.code, ctx.t_void); rdna4_icbc_push(&ctx.code, fn_main); rdna4_icbc_push(&ctx.code, 0u); rdna4_icbc_push(&ctx.code, ctx.t_fn);
@@ -1890,6 +2030,11 @@ static inline int rdna4_icb_emit_compute_v4_expand_spv(uint32_t **out_words, siz
     uint32_t has_ex = rdna4_icbc_op2(&ctx, 171, ctx.t_bool, ex_i, c_none);
     uint32_t chosen = rdna4_icbc_sel(&ctx, ctx.t_u32, has_ex, ex_i, fb_i);
     uint32_t matched = rdna4_icbc_op2(&ctx, 171, ctx.t_bool, chosen, c_none);
+    uint32_t out_base = rdna4_icbc_op2(&ctx, 132, ctx.t_u32, k, c128);
+    uint32_t m_base = rdna4_icbc_op2(&ctx, 128, ctx.t_u32, out_base, c64);
+    uint32_t m_fold = rdna4_icbc_op2(&ctx, 128, ctx.t_u32, m_base, rdna4_icbc_const(&ctx, RDNA4_ICB_V4_META_FOLD_GROUPS));
+    uint32_t m_local = rdna4_icbc_op2(&ctx, 128, ctx.t_u32, m_base, rdna4_icbc_const(&ctx, RDNA4_ICB_V4_META_FOLD_LOCAL));
+    rdna4_icbc_st(&ctx, ctx.v_buf[4], m_fold, c0);
     uint32_t b2_var = rdna4_icbc_id(&ctx), b2_next = rdna4_icbc_id(&ctx);
     rdna4_icbc_br(&ctx, b_p2_h);
 
@@ -1920,11 +2065,37 @@ static inline int rdna4_icb_emit_compute_v4_expand_spv(uint32_t **out_words, siz
     uint32_t ox = rdna4_icbc_sel(&ctx, ctx.t_u32, is_hit, rdna4_icbc_sel(&ctx, ctx.t_u32, p_is_th, th_x, p_gx), c0);
     uint32_t oy = rdna4_icbc_sel(&ctx, ctx.t_u32, is_hit, rdna4_icbc_sel(&ctx, ctx.t_u32, p_is_th, th_y, p_gy), c0);
     uint32_t oz = rdna4_icbc_sel(&ctx, ctx.t_u32, is_hit, rdna4_icbc_sel(&ctx, ctx.t_u32, p_is_th, th_z, p_gz), c0);
+    /* Fold an over-range slot whose group total fits the 32-bit X count; past that it stays as encoded. */
+    uint32_t b2_flg = rdna4_icbc_ld(&ctx, ctx.v_buf[5], rdna4_icbc_op2(&ctx, 128, ctx.t_u32, b2_off, c5));
+    uint32_t can_fold = rdna4_icbc_op2(&ctx, 171, ctx.t_bool,
+        rdna4_icbc_op2(&ctx, 199, ctx.t_u32, b2_flg, rdna4_icbc_const(&ctx, RDNA4_ICB_COMPUTE_BUCKET_FOLD_GROUPS)), c0);
+    uint32_t wraps = rdna4_icbc_op2(&ctx, 166, ctx.t_bool,
+        rdna4_icbc_op2(&ctx, 172, ctx.t_bool, oy, c_max_yz), rdna4_icbc_op2(&ctx, 172, ctx.t_bool, oz, c_max_yz));
+    uint32_t ny = rdna4_icbc_sel(&ctx, ctx.t_u32, is_hit, oy, c1), nz = rdna4_icbc_sel(&ctx, ctx.t_u32, is_hit, oz, c1);
+    uint32_t n_xy = rdna4_icbc_op2(&ctx, 132, ctx.t_u32, ox, ny);
+    uint32_t fits = rdna4_icbc_op2(&ctx, 167, ctx.t_bool,
+        rdna4_icbc_op2(&ctx, 178, ctx.t_bool, ox, rdna4_icbc_op2(&ctx, 134, ctx.t_u32, c_none, ny)),
+        rdna4_icbc_op2(&ctx, 178, ctx.t_bool, n_xy, rdna4_icbc_op2(&ctx, 134, ctx.t_u32, c_none, nz)));
+    uint32_t fold = rdna4_icbc_op2(&ctx, 167, ctx.t_bool, rdna4_icbc_op2(&ctx, 167, ctx.t_bool, can_fold, wraps), fits);
+    uint32_t dx = rdna4_icbc_sel(&ctx, ctx.t_u32, fold, rdna4_icbc_op2(&ctx, 132, ctx.t_u32, n_xy, nz), ox);
+    uint32_t dy = rdna4_icbc_sel(&ctx, ctx.t_u32, fold, c1, oy);
+    uint32_t dz = rdna4_icbc_sel(&ctx, ctx.t_u32, fold, c1, oz);
+    rdna4_icbc_smerge(&ctx, b_fo_m);
+    rdna4_icbc_bcond(&ctx, fold, b_fo_t, b_fo_m);
+    rdna4_icbc_lbl(&ctx, b_fo_t);
+    rdna4_icbc_st(&ctx, ctx.v_buf[4], m_fold, ox);
+    rdna4_icbc_st(&ctx, ctx.v_buf[4], rdna4_icbc_op2(&ctx, 128, ctx.t_u32, m_fold, c1), oy);
+    rdna4_icbc_st(&ctx, ctx.v_buf[4], rdna4_icbc_op2(&ctx, 128, ctx.t_u32, m_fold, c2), oz);
+    rdna4_icbc_st(&ctx, ctx.v_buf[4], m_local, slx);
+    rdna4_icbc_st(&ctx, ctx.v_buf[4], rdna4_icbc_op2(&ctx, 128, ctx.t_u32, m_local, c1), sly);
+    rdna4_icbc_st(&ctx, ctx.v_buf[4], rdna4_icbc_op2(&ctx, 128, ctx.t_u32, m_local, c2), slz);
+    rdna4_icbc_br(&ctx, b_fo_m);
+    rdna4_icbc_lbl(&ctx, b_fo_m);
     uint32_t disp_idx = rdna4_icbc_op2(&ctx, 128, ctx.t_u32, rdna4_icbc_op2(&ctx, 132, ctx.t_u32, k, num_bkt), b2_var);
     uint32_t dbase = rdna4_icbc_op2(&ctx, 132, ctx.t_u32, disp_idx, c3);
-    rdna4_icbc_st(&ctx, ctx.v_buf[3], dbase, ox);
-    rdna4_icbc_st(&ctx, ctx.v_buf[3], rdna4_icbc_op2(&ctx, 128, ctx.t_u32, dbase, c1), oy);
-    rdna4_icbc_st(&ctx, ctx.v_buf[3], rdna4_icbc_op2(&ctx, 128, ctx.t_u32, dbase, c2), oz);
+    rdna4_icbc_st(&ctx, ctx.v_buf[3], dbase, dx);
+    rdna4_icbc_st(&ctx, ctx.v_buf[3], rdna4_icbc_op2(&ctx, 128, ctx.t_u32, dbase, c1), dy);
+    rdna4_icbc_st(&ctx, ctx.v_buf[3], rdna4_icbc_op2(&ctx, 128, ctx.t_u32, dbase, c2), dz);
     rdna4_icbc_br(&ctx, b_p2_c);
 
     rdna4_icbc_lbl(&ctx, b_p2_c);
@@ -1934,8 +2105,6 @@ static inline int rdna4_icb_emit_compute_v4_expand_spv(uint32_t **out_words, siz
 
     /* Emit per-slot meta {atx, aty, atz, sflags} at outSlotData[k*128 + 64..67], then fill push block if matched */
     rdna4_icbc_lbl(&ctx, b_p2_d);
-    uint32_t out_base = rdna4_icbc_op2(&ctx, 132, ctx.t_u32, k, c128);
-    uint32_t m_base = rdna4_icbc_op2(&ctx, 128, ctx.t_u32, out_base, c64);
     rdna4_icbc_st(&ctx, ctx.v_buf[4], m_base, rdna4_icbc_sel(&ctx, ctx.t_u32, matched, p_atx, c0));
     rdna4_icbc_st(&ctx, ctx.v_buf[4], rdna4_icbc_op2(&ctx, 128, ctx.t_u32, m_base, c1), rdna4_icbc_sel(&ctx, ctx.t_u32, matched, p_aty, c0));
     rdna4_icbc_st(&ctx, ctx.v_buf[4], rdna4_icbc_op2(&ctx, 128, ctx.t_u32, m_base, c2), rdna4_icbc_sel(&ctx, ctx.t_u32, matched, p_atz, c0));

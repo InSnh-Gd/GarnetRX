@@ -12,6 +12,7 @@ void gm_draw_dirty_init(gm_draw_dirty_t *dd) {
     dd->front_face = VK_FRONT_FACE_CLOCKWISE;
     dd->polygon_mode = VK_POLYGON_MODE_FILL;
     dd->depth_clamp = VK_FALSE;
+    dd->depth_clip = VK_TRUE;
     dd->viewport_count = 1u;
     dd->scissor_count = 1u;
     dd->topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -116,6 +117,14 @@ void gm_draw_dirty_set_depth_clamp(gm_draw_dirty_t *dd, VkBool32 clamp) {
     if (!(dd->dirty & GM_DD_POLY_CLAMP) && dd->depth_clamp == norm) return;
     dd->depth_clamp = norm;
     dd->dirty |= GM_DD_POLY_CLAMP;
+}
+
+void gm_draw_dirty_set_depth_clip(gm_draw_dirty_t *dd, VkBool32 clip) {
+    if (!dd) return;
+    VkBool32 norm = clip ? VK_TRUE : VK_FALSE;
+    if (!(dd->dirty & GM_DD_DEPTH_CLIP) && dd->depth_clip == norm) return;
+    dd->depth_clip = norm;
+    dd->dirty |= GM_DD_DEPTH_CLIP;
 }
 
 void gm_draw_dirty_set_depth_bias(gm_draw_dirty_t *dd, float constant, float clamp, float slope) {
@@ -284,6 +293,17 @@ uint32_t gm_draw_dirty_flush(gm_draw_dirty_t *dd,
         }
         if (ext && ext->cmd_set_depth_clamp_enable) {
             ext->cmd_set_depth_clamp_enable(cmd, dd->depth_clamp);
+            emitted++;
+        }
+    }
+    if (d & GM_DD_DEPTH_CLIP) {
+        if (ext) {
+            if (ext->cmd_set_depth_clip_enable) {
+                ext->cmd_set_depth_clip_enable(cmd, dd->depth_clip);
+                emitted++;
+            }
+        } else if (vk->cmd_set_depth_clip_enable) {
+            vk->cmd_set_depth_clip_enable(cmd, dd->depth_clip);
             emitted++;
         }
     }

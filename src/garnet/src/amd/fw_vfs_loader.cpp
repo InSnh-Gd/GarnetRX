@@ -151,7 +151,12 @@ bool kern_stat_dir_once(void *, const char *path, garnet_fw::VnodeAttrs *outAttr
 }
 
 void kern_sleep_ms(void *, uint32_t ms) {
-    if (ms > 0u) IOSleep(ms);
+    if (ms == 0u) return;
+    if (!garnet_vfs::root_mounted()) {
+        garnet_vfs::wait_iobsd_or_sleep_ms(ms);
+        return;
+    }
+    IOSleep(ms);
 }
 
 bool kern_stat_dir(void *rawCtx, const char *path, garnet_fw::VnodeAttrs *outAttrs, bool *outNotFound) {

@@ -107,11 +107,32 @@ static VkResult gm_db_ring_create(gm_vk_device_t *vkd,
     vkd->vk.get_buffer_memory_requirements(vkd->dev, r->buffer, &reqs);
     if (reqs.size < capacity) reqs.size = capacity;
 
-    int mem_idx = gm_vk_find_mem_type(
-        &vkd->mem_props, reqs.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        0u);
+    const VkMemoryPropertyFlags host_flags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const bool small_bar = !vkd->bar.full_bar;
+    int mem_idx;
+    if (small_bar) {
+        /* Small-BAR: descriptor rings are tiny and must not consume the shared
+         * visible-VRAM app cap, so prefer non-DEVICE_LOCAL host-visible GTT memory. */
+        mem_idx = gm_vk_find_mem_type(
+            &vkd->mem_props, reqs.memoryTypeBits,
+            host_flags,
+            0u,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mem_idx < 0) {
+            mem_idx = gm_vk_find_mem_type(
+                &vkd->mem_props, reqs.memoryTypeBits,
+                host_flags,
+                0u,
+                0u);
+        }
+    } else {
+        mem_idx = gm_vk_find_mem_type(
+            &vkd->mem_props, reqs.memoryTypeBits,
+            host_flags,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            0u);
+    }
     if (mem_idx < 0) {
         gm_db_ring_destroy(vkd, r);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -130,6 +151,27 @@ static VkResult gm_db_ring_create(gm_vk_device_t *vkd,
         .memoryTypeIndex = (uint32_t)mem_idx,
     };
     res = vkd->vk.allocate_memory(vkd->dev, &mai, NULL, &r->memory);
+    if ((res != VK_SUCCESS || r->memory == VK_NULL_HANDLE) && !small_bar) {
+        /* Full-BAR: if device-local host-visible VRAM allocation fails, retry once
+         * with a non-DEVICE_LOCAL host-visible (GTT) type before failing. */
+        r->memory = VK_NULL_HANDLE;
+        int fb_idx = gm_vk_find_mem_type(
+            &vkd->mem_props, reqs.memoryTypeBits,
+            host_flags,
+            0u,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (fb_idx < 0 || fb_idx == mem_idx) {
+            fb_idx = gm_vk_find_mem_type(
+                &vkd->mem_props, reqs.memoryTypeBits,
+                host_flags,
+                0u,
+                0u);
+        }
+        if (fb_idx >= 0 && fb_idx != mem_idx) {
+            mai.memoryTypeIndex = (uint32_t)fb_idx;
+            res = vkd->vk.allocate_memory(vkd->dev, &mai, NULL, &r->memory);
+        }
+    }
     if (res != VK_SUCCESS || r->memory == VK_NULL_HANDLE) {
         r->memory = VK_NULL_HANDLE;
         gm_db_ring_destroy(vkd, r);
@@ -736,10 +778,6 @@ bool gm_db_write_buffer_desc(gm_desc_buf_mgr_t *mgr,
     }
 
     mgr->vkd->vk.get_descriptor(mgr->vkd->dev, &info, dsz, slice->cpu_ptr + binding_offset);
-    gm_mutex_lock(&mgr->mu);
-    if (slice->is_sampler) mgr->smp_ring.bytes_written += dsz;
-    else mgr->res_ring.bytes_written += dsz;
-    gm_mutex_unlock(&mgr->mu);
     return true;
 }
 
@@ -788,10 +826,6 @@ bool gm_db_write_image_desc(gm_desc_buf_mgr_t *mgr,
     }
 
     mgr->vkd->vk.get_descriptor(mgr->vkd->dev, &info, dsz, slice->cpu_ptr + binding_offset);
-    gm_mutex_lock(&mgr->mu);
-    if (slice->is_sampler) mgr->smp_ring.bytes_written += dsz;
-    else mgr->res_ring.bytes_written += dsz;
-    gm_mutex_unlock(&mgr->mu);
     return true;
 }
 
@@ -815,9 +849,6 @@ bool gm_db_write_sampler_desc(gm_desc_buf_mgr_t *mgr,
     };
 
     mgr->vkd->vk.get_descriptor(mgr->vkd->dev, &info, dsz, slice->cpu_ptr + binding_offset);
-    gm_mutex_lock(&mgr->mu);
-    mgr->smp_ring.bytes_written += dsz;
-    gm_mutex_unlock(&mgr->mu);
     return true;
 }
 

@@ -61,6 +61,7 @@ void autoSecondaryOwnedResourceMasks(uint32_t *hpdMask,
 void autoSecondaryResetStop();
 void autoSecondaryShutdown();
 bool querySecondaryAgdcPortState(uint32_t displayIndex, rdna4_agdc_port_state *out);
+bool secondary_link_encoder_flags(uint32_t displayIndex, bool *outIsHpo, bool *outIsFrl);
 bool querySecondarySlotLinkInfo(uint32_t displayIndex, SecondarySlotLinkInfo *out);
 bool secondaryCanUseDualDsc(uint32_t displayIndex);
 bool autoSecondarySwitchMode(GarnetDriver *owner,

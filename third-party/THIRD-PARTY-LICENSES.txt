@@ -173,14 +173,14 @@ LGPL-3.0 Section 4 Compliance and Corresponding-Source Notice:
   (third-party/LICENSE-LGPL-3.0, distributed as LICENSE-LGPL-3.0 in release
   DMGs) and the GNU General Public License v3.0 (third-party/LICENSE-GPL-3.0,
   distributed as LICENSE-GPL-3.0 in release DMGs) accompany this distribution.
-- Corresponding Source for the distributed libgarnetxlate.dylib binary is
-  available at https://github.com/InSnh-Gd/metal2vulkan (branch garnet-v02;
-  exact source revision recorded in deps/deps.lock and the release
-  MANIFEST.txt), with build scripts in BUILDING.md and
-  tools/rdna4/build-xlate.sh.
+- Corresponding Source for the distributed libgarnet_m2vrt.dylib binary is
+  available at https://github.com/InSnh-Gd/metal2vulkan (branch
+  garnet-v030-runtime; exact source revision recorded in deps/deps.lock and
+  the release MANIFEST.txt), with build scripts in BUILDING.md and
+  tools/rdna4/build-m2vrt.sh.
 - Under LGPL-3.0 Section 4(d)(1), you may modify and rebuild
-  libgarnetxlate.dylib and replace
-  GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib with an
+  libgarnet_m2vrt.dylib and replace
+  GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib with an
   interface-compatible version.
 ==========================================================================
 

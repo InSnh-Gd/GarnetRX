@@ -835,6 +835,7 @@ static inline int rdna4x_v4_arg_bump_alloc(
 #define RDNA4X_V4_PF_TAIL_WORD          31u
 #define RDNA4X_V4_PF_RT_SIDECAR_ADDR    32u
 #define RDNA4X_V4_PF_LOG_BUFFER_ADDR    33u
+#define RDNA4X_V4_PF_REPLAY_REGION_ADDR 34u
 
 /* RADV Rev 1 VK_AMDX_multi_level_acceleration_structure pipeline create flags2 constants. */
 #define RDNA4X_VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO 1000470005u
@@ -1791,6 +1792,7 @@ typedef struct {
     uint64_t private_arena_addr;   /* 16-byte aligned PrivateArena scratch BDA */
     uint64_t arg_table_addr;       /* 16-byte aligned ArgumentTable spill BDA */
     uint64_t log_buffer_addr;      /* 32-byte aligned MTLLogState ring BDA (0 = off) */
+    uint64_t replay_region_addr;   /* 32-byte DispatchRegion record of a folded_groups kernel */
     uint8_t dispatch_region[32];
     uint8_t stage_in_region[32];
     uint32_t viewport_count;
@@ -1808,6 +1810,14 @@ typedef struct {
     float depth_clamp[2];
     float blend_color[4];
 } rdna4x_v4_stage_inputs_t;
+
+/* Whether the stage takes its region from push constants, so a DispatchRegion base reaches it. */
+static inline int rdna4x_v4_stage_has_push(const rdna4x_v4_stage_plan_t *sp, uint32_t kind) {
+    for (uint32_t i = 0u; sp && i < sp->npush; ++i) {
+        if (sp->push[i].kind == kind) return 1;
+    }
+    return 0;
+}
 
 static inline int rdna4x_v4_write_field_bytes(
     uint8_t *pushBuf, size_t pushCap,
@@ -2018,6 +2028,11 @@ static inline int rdna4x_v4_pack_stage_push(
             if (f->size != 8u) return -1;
             if (in->log_buffer_addr != 0ull && (in->log_buffer_addr & 31ull) != 0ull) return -1;
             memcpy(tmp, &in->log_buffer_addr, 8u);
+            break;
+        case RDNA4X_V4_PF_REPLAY_REGION_ADDR:
+            if (in->replay_region_addr == 0ull || (in->replay_region_addr & 15ull) != 0ull || f->size != 8u)
+                return -1;
+            memcpy(tmp, &in->replay_region_addr, 8u);
             break;
         default:
             return -1;

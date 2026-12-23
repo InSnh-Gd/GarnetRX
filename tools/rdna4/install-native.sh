@@ -92,6 +92,7 @@ esp=$(cd "$1" && pwd -P)
 oc="$esp/EFI/OC"
 config="$oc/config.plist"
 [ -f "$config" ] && [ ! -L "$config" ] && [ -f "$oc/OpenCore.efi" ] || fail 'Expected an OpenCore ESP'
+refuse_vaulted_opencore "$oc"
 plutil -lint "$config" >/dev/null
 
 # Runtime probe for SF_RESTRICTED on an existing /Library/GPUBundles/<bundle> and its Contents/.
@@ -672,6 +673,7 @@ verify_bundle_identity "$extracted/$METAL_BUNDLE" "$METAL_BUNDLE_ID" GarnetMetal
     "payload $METAL_BUNDLE"
 codesign --verify --deep --strict "$extracted/$METAL_BUNDLE" \
     || fail "$METAL_BUNDLE signature failed"
+require_release_metal_bundle "$extracted/$METAL_BUNDLE"
 "$work/native-bundle-check" "$extracted/$METAL_BUNDLE" >/dev/null \
     || fail "$METAL_BUNDLE load-only check failed"
 
@@ -1828,6 +1830,15 @@ arm_post_install_watchdog() {
         note "WARN: failed to arm one-shot boot watchdog NVRAM (${GARNET_WATCHDOG_KEY}=1); continuing"
     fi
 }
+# Failures of the replaced install must not keep the new one parked.
+clear_install_watchdog_strikes() {
+    local dir="$R/Library/Application Support/Garnet"
+    local file="$dir/.watchdog-unproven-strikes"
+    if [ ! -L "$dir" ] && [ ! -L "$file" ] && [ -f "$file" ]; then
+        rm -f "$file" || note "WARN: could not clear $file; run sudo garnetctl watchdog reset before rebooting"
+    fi
+}
+clear_install_watchdog_strikes
 arm_post_install_watchdog
 printf 'INSTALLED profile=%s mode=%s BACKUP=%s\nBOOT_ARGS=%s\n' "$profile" "$install_mode" "$backup" "$args"
 if [ "$install_mode" = bootkc ]; then

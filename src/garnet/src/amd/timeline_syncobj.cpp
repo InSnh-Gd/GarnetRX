@@ -93,10 +93,21 @@ kern_return_t TimelineSyncobjManager::init(DeviceContext &dev, GMCContext &gmc,
             tl_alloc_zero(sizeof(DeferredSubmitSlot) * GARNET_TIMELINE_SWQ_MAX_GLOBAL));
         if (!swQueue_) return kIOReturnNoMemory;
     }
+    if (!roSessions_) {
+        roSessions_ = static_cast<SessionRoState *>(
+            tl_alloc_zero(sizeof(SessionRoState) * kMaxRoSessions));
+        if (!roSessions_) {
+            tl_free(swQueue_, sizeof(DeferredSubmitSlot) * GARNET_TIMELINE_SWQ_MAX_GLOBAL);
+            swQueue_ = nullptr;
+            return kIOReturnNoMemory;
+        }
+    }
 #ifdef KERNEL
     if (!progressCall_) {
         progressCall_ = thread_call_allocate(&TimelineSyncobjManager::progressCallTrampoline, this);
         if (!progressCall_) {
+            tl_free(roSessions_, sizeof(SessionRoState) * kMaxRoSessions);
+            roSessions_ = nullptr;
             tl_free(swQueue_, sizeof(DeferredSubmitSlot) * GARNET_TIMELINE_SWQ_MAX_GLOBAL);
             swQueue_ = nullptr;
             return kIOReturnNoMemory;
@@ -128,6 +139,10 @@ kern_return_t TimelineSyncobjManager::init(DeviceContext &dev, GMCContext &gmc,
     garnet_timeline_slab_init(&slab_, nowNs() ^ 0x47524E54544C3230ull);
     garnet_timeline_waiters_init(&waiters_);
     memset(swQueue_, 0, sizeof(DeferredSubmitSlot) * GARNET_TIMELINE_SWQ_MAX_GLOBAL);
+    memset(roSessions_, 0, sizeof(SessionRoState) * kMaxRoSessions);
+    for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL * 2u; ++i) {
+        handleRoSlot_[i] = kRoSlotNone;
+    }
     swQueuedCount_        = 0u;
     nextJobId_            = 1u;
     quarantined_          = false;
@@ -240,6 +255,13 @@ void TimelineSyncobjManager::shutdown(DeviceContext &dev, GMCContext &gmc) {
         tl_free(swQueue_, sizeof(DeferredSubmitSlot) * GARNET_TIMELINE_SWQ_MAX_GLOBAL);
         swQueue_ = nullptr;
     }
+    if (roSessions_) {
+        tl_free(roSessions_, sizeof(SessionRoState) * kMaxRoSessions);
+        roSessions_ = nullptr;
+    }
+    for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL * 2u; ++i) {
+        handleRoSlot_[i] = kRoSlotNone;
+    }
     if (lock_) {
         IOLockFree(lock_);
         lock_ = nullptr;
@@ -283,6 +305,135 @@ void TimelineSyncobjManager::writeWbSlotLocked(uint32_t objIdx, uint64_t value) 
     sysmem_wmb();
 }
 
+TimelineSyncobjManager::SessionRoState *TimelineSyncobjManager::findSessionRoLocked(uint64_t sessionToken) {
+    if (!roSessions_ || sessionToken == 0ull) return nullptr;
+    for (uint32_t i = 0u; i < kMaxRoSessions; ++i) {
+        if (roSessions_[i].session_token == sessionToken && roSessions_[i].page != nullptr) {
+            return &roSessions_[i];
+        }
+    }
+    return nullptr;
+}
+
+void TimelineSyncobjManager::attachSessionRoPage(uint64_t sessionToken, rdna4n_timeline_ro_page_t *page) {
+    if (!inited_ || !lock_ || !roSessions_ || sessionToken == 0ull || !page) return;
+    IOLockLock(lock_);
+    if (!inited_ || !roSessions_) {
+        IOLockUnlock(lock_);
+        return;
+    }
+    SessionRoState *slot = nullptr;
+    for (uint32_t i = 0u; i < kMaxRoSessions; ++i) {
+        if (roSessions_[i].session_token == sessionToken) {
+            slot = &roSessions_[i];
+            break;
+        }
+        if (!slot && roSessions_[i].page == nullptr) {
+            slot = &roSessions_[i];
+        }
+    }
+    if (slot) {
+        slot->session_token = sessionToken;
+        slot->page          = page;
+        if (slot->next_gen == 0u) slot->next_gen = 1u;
+    }
+    IOLockUnlock(lock_);
+}
+
+void TimelineSyncobjManager::detachSessionRoPageLocked(uint64_t sessionToken) {
+    if (!roSessions_ || sessionToken == 0ull) return;
+    for (uint32_t i = 0u; i < kMaxRoSessions; ++i) {
+        if (roSessions_[i].session_token == sessionToken) {
+            if (roSessions_[i].page) {
+                for (uint32_t s = 0u; s < RDNA4N_TIMELINE_RO_MAX_SLOTS; ++s) {
+                    garnet_timeline_ro_slot_unbind(roSessions_[i].page, s);
+                }
+            }
+            roSessions_[i].session_token = 0ull;
+            roSessions_[i].page          = nullptr;
+            roSessions_[i].next_gen      = 0u;
+            break;
+        }
+    }
+}
+
+void TimelineSyncobjManager::detachSessionRoPage(uint64_t sessionToken) {
+    if (!inited_ || !lock_ || !roSessions_ || sessionToken == 0ull) return;
+    IOLockLock(lock_);
+    detachSessionRoPageLocked(sessionToken);
+    IOLockUnlock(lock_);
+}
+
+void TimelineSyncobjManager::bindHandleRoSlotLocked(uint32_t hi, uint64_t initialValue) {
+    if (hi >= GARNET_TIMELINE_MAX_GLOBAL * 2u || !slab_.handles[hi].occupied) return;
+    const uint32_t lh = slab_.handles[hi].local_handle;
+    if (lh == 0u) return;
+    SessionRoState *ro = findSessionRoLocked(slab_.handles[hi].session_token);
+    if (!ro || !ro->page) {
+        handleRoSlot_[hi] = kRoSlotNone;
+        return;
+    }
+    // Prefer exact slot (handle - 1) for handles 1..252 (and modulo wrap beyond 252),
+    // probing linearly if occupied so active handles always get a conflict-free slot.
+    const uint32_t pref = (lh - 1u) % RDNA4N_TIMELINE_RO_MAX_SLOTS;
+    uint32_t chosen = RDNA4N_TIMELINE_RO_MAX_SLOTS;
+    for (uint32_t step = 0u; step < RDNA4N_TIMELINE_RO_MAX_SLOTS; ++step) {
+        const uint32_t cand = (pref + step) % RDNA4N_TIMELINE_RO_MAX_SLOTS;
+        if (__atomic_load_n(&ro->page->slots[cand].handle_gen, __ATOMIC_RELAXED) == 0ull) {
+            chosen = cand;
+            break;
+        }
+    }
+    if (chosen >= RDNA4N_TIMELINE_RO_MAX_SLOTS) {
+        handleRoSlot_[hi] = kRoSlotNone;
+        return;
+    }
+    uint32_t gen = ro->next_gen++;
+    if (gen == 0u) gen = ro->next_gen++;
+    if (garnet_timeline_ro_slot_bind(ro->page, chosen, lh, gen, initialValue)) {
+        handleRoSlot_[hi] = static_cast<uint16_t>(chosen);
+    } else {
+        handleRoSlot_[hi] = kRoSlotNone;
+    }
+}
+
+void TimelineSyncobjManager::unbindHandleRoSlotLocked(uint32_t hi) {
+    if (hi >= GARNET_TIMELINE_MAX_GLOBAL * 2u) return;
+    const uint16_t slot = handleRoSlot_[hi];
+    handleRoSlot_[hi] = kRoSlotNone;
+    if (slot >= RDNA4N_TIMELINE_RO_MAX_SLOTS) return;
+    SessionRoState *ro = findSessionRoLocked(slab_.handles[hi].session_token);
+    if (ro && ro->page) {
+        garnet_timeline_ro_slot_unbind(ro->page, slot);
+    }
+}
+
+void TimelineSyncobjManager::publishObjValueToRoPagesLocked(uint32_t objIdx, uint64_t value) {
+    if (!roSessions_ || objIdx >= GARNET_TIMELINE_MAX_GLOBAL) return;
+    const uint32_t oid = slab_.objs[objIdx].obj_id;
+    for (uint32_t hi = 0u; hi < GARNET_TIMELINE_MAX_GLOBAL * 2u; ++hi) {
+        const auto &h = slab_.handles[hi];
+        if (!h.occupied || h.obj_idx != objIdx || h.obj_id != oid) continue;
+        const uint16_t slot = handleRoSlot_[hi];
+        if (slot >= RDNA4N_TIMELINE_RO_MAX_SLOTS) continue;
+        SessionRoState *ro = findSessionRoLocked(h.session_token);
+        if (ro && ro->page) {
+            garnet_timeline_ro_slot_update_monotonic(ro->page, slot, value);
+        }
+    }
+}
+
+void TimelineSyncobjManager::unbindObjFromRoPagesLocked(uint32_t objIdx) {
+    if (!roSessions_ || objIdx >= GARNET_TIMELINE_MAX_GLOBAL) return;
+    const uint32_t oid = slab_.objs[objIdx].obj_id;
+    for (uint32_t hi = 0u; hi < GARNET_TIMELINE_MAX_GLOBAL * 2u; ++hi) {
+        const auto &h = slab_.handles[hi];
+        if (h.occupied && h.obj_idx == objIdx && h.obj_id == oid) {
+            unbindHandleRoSlotLocked(hi);
+        }
+    }
+}
+
 bool TimelineSyncobjManager::recordDispatchedSignalLocked(uint32_t objIdx, uint32_t objId,
                                                           uint64_t sigVal, uint64_t seqno,
                                                           uint32_t ringKind, uint32_t nextDepth) {
@@ -303,6 +454,7 @@ bool TimelineSyncobjManager::recordDispatchedSignalLocked(uint32_t objIdx, uint3
         o.signaled_value = sigVal;
         if (o.signaled_value >= o.pending_gpu_value) o.dag_depth = 0u;
         writeWbSlotLocked(objIdx, o.signaled_value);
+        publishObjValueToRoPagesLocked(objIdx, o.signaled_value);
         return true;
     }
     return false;
@@ -320,18 +472,29 @@ void TimelineSyncobjManager::syncAllHwSlotsLocked() {
     if (!wbCpu_) return;
     sysmem_rmb();
     bool anyAdvanced = false;
+    bool advancedMask[GARNET_TIMELINE_MAX_GLOBAL] {};
     for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL; ++i) {
         if (!slab_.objs[i].occupied) continue;
         const uint64_t hwVal = __atomic_load_n(&wbCpu_[i], __ATOMIC_ACQUIRE);
         if (garnet_timeline_sync_hw_value(&slab_.objs[i], hwVal)) {
             anyAdvanced = true;
+            advancedMask[i] = true;
         }
         if (slab_.objs[i].retiring &&
             garnet_timeline_reap_retiring(&slab_, i, hwVal, quarantined_)) {
             writeWbSlotLocked(i, 0ull);
         }
     }
+    // Invalidate HDP 7.0 read cache strictly BEFORE exposing newly signaled GPU values
+    // in per-session read-only timeline pages.
     invalidateHdpIfNeededLocked(anyAdvanced);
+    if (anyAdvanced) {
+        for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL; ++i) {
+            if (advancedMask[i] && slab_.objs[i].occupied) {
+                publishObjValueToRoPagesLocked(i, slab_.objs[i].signaled_value);
+            }
+        }
+    }
 }
 
 bool TimelineSyncobjManager::sessionHasDeferredJobLocked(uint64_t sessionToken) const {
@@ -380,6 +543,10 @@ kern_return_t TimelineSyncobjManager::create(uint64_t sessionToken, uint32_t own
         &slab_, sessionToken, ownerUid, in.initial_value, in.flags, &handle, &objIdx);
     if (rc == GARNET_TIMELINE_OK && objIdx < GARNET_TIMELINE_MAX_GLOBAL) {
         writeWbSlotLocked(objIdx, in.initial_value);
+        const uint32_t hi = garnet_timeline_find_handle(&slab_, sessionToken, handle);
+        if (hi != GARNET_TIMELINE_SLOT_NONE) {
+            bindHandleRoSlotLocked(hi, in.initial_value);
+        }
         out->handle = handle;
         out->status = GARNET_TIMELINE_OK;
         out->value  = in.initial_value;
@@ -394,6 +561,12 @@ kern_return_t TimelineSyncobjManager::destroy(uint64_t sessionToken, uint32_t lo
     if (!inited_ || !lock_) return kIOReturnNotReady;
     IOLockLock(lock_);
     syncAllHwSlotsLocked();
+    // Release-store handle_gen = 0 strictly BEFORE freeing the handle slot so concurrent
+    // userspace RO readers cleanly detect teardown and ABA reuse.
+    const uint32_t preHi = garnet_timeline_find_handle(&slab_, sessionToken, localHandle);
+    if (preHi != GARNET_TIMELINE_SLOT_NONE && slab_.handles[preHi].handle_refcnt <= 1u) {
+        unbindHandleRoSlotLocked(preHi);
+    }
     bool freed = false;
     bool ownerClosed = false;
     uint32_t objIdx = GARNET_TIMELINE_SLOT_NONE;
@@ -436,6 +609,9 @@ kern_return_t TimelineSyncobjManager::query(uint64_t sessionToken, uint32_t loca
         const bool advanced = garnet_timeline_sync_hw_value(
             &slab_.objs[objIdx], __atomic_load_n(&wbCpu_[objIdx], __ATOMIC_ACQUIRE));
         invalidateHdpIfNeededLocked(advanced);
+        if (advanced) {
+            publishObjValueToRoPagesLocked(objIdx, slab_.objs[objIdx].signaled_value);
+        }
     }
     const auto &o = slab_.objs[objIdx];
     *outValue = o.signaled_value;
@@ -463,6 +639,7 @@ kern_return_t TimelineSyncobjManager::signalCpu(uint64_t sessionToken, uint32_t 
         &slab_, sessionToken, localHandle, value, &objIdx, &newVal);
     if (rc == GARNET_TIMELINE_OK && objIdx < GARNET_TIMELINE_MAX_GLOBAL) {
         writeWbSlotLocked(objIdx, newVal);
+        publishObjValueToRoPagesLocked(objIdx, newVal);
         __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
 #ifdef KERNEL
         IOLockWakeup(lock_, const_cast<uint32_t *>(&waitWakeToken_), /*oneThread=*/false);
@@ -506,6 +683,9 @@ kern_return_t TimelineSyncobjManager::waitSync(uint64_t sessionToken,
             const bool advanced = garnet_timeline_sync_hw_value(
                 &slab_.objs[objIdx], __atomic_load_n(&wbCpu_[objIdx], __ATOMIC_ACQUIRE));
             invalidateHdpIfNeededLocked(advanced);
+            if (advanced) {
+                publishObjValueToRoPagesLocked(objIdx, slab_.objs[objIdx].signaled_value);
+            }
         }
         const auto &o = slab_.objs[objIdx];
         out->current_value = o.signaled_value;
@@ -580,6 +760,9 @@ kern_return_t TimelineSyncobjManager::registerAsyncWait(uint64_t sessionToken,
         const bool advanced = garnet_timeline_sync_hw_value(
             &slab_.objs[objIdx], __atomic_load_n(&wbCpu_[objIdx], __ATOMIC_ACQUIRE));
         invalidateHdpIfNeededLocked(advanced);
+        if (advanced) {
+            publishObjValueToRoPagesLocked(objIdx, slab_.objs[objIdx].signaled_value);
+        }
     }
     const auto &o = slab_.objs[objIdx];
     if (o.poisoned) {
@@ -631,6 +814,16 @@ kern_return_t TimelineSyncobjManager::importHandle(uint64_t sessionToken, uint32
     syncAllHwSlotsLocked();
     const uint32_t rc = garnet_timeline_import(
         &slab_, sessionToken, callerUid, isAdmin, exportToken, outHandle, outValue);
+    if (rc == GARNET_TIMELINE_OK && *outHandle != 0u) {
+        const uint32_t hi = garnet_timeline_find_handle(&slab_, sessionToken, *outHandle);
+        if (hi != GARNET_TIMELINE_SLOT_NONE) {
+            if (handleRoSlot_[hi] == kRoSlotNone) {
+                bindHandleRoSlotLocked(hi, *outValue);
+            } else {
+                publishObjValueToRoPagesLocked(slab_.handles[hi].obj_idx, *outValue);
+            }
+        }
+    }
     IOLockUnlock(lock_);
     return pure_rc_to_kr(rc);
 }
@@ -688,6 +881,9 @@ uint32_t TimelineSyncobjManager::inspectProducerFence(uint64_t exportToken, uint
             const bool advanced = garnet_timeline_sync_hw_value(
                 &slab_.objs[found], __atomic_load_n(&wbCpu_[found], __ATOMIC_ACQUIRE));
             invalidateHdpIfNeededLocked(advanced);
+            if (advanced) {
+                publishObjValueToRoPagesLocked(found, slab_.objs[found].signaled_value);
+            }
         }
         const uint32_t st = garnet_timeline_classify_producer_fence(&slab_.objs[found], targetValue);
         if (st != GARNET_TL_PROD_UNSUBMITTED) {
@@ -1159,6 +1355,7 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
                         slab_.objs[oi].occupied &&
                         slab_.objs[oi].obj_id == d.signals[s].obj_id) {
                         slab_.objs[oi].poisoned = true;
+                        unbindObjFromRoPagesLocked(oi);
                         expiredPoisoned = true;
                     }
                 }
@@ -1337,6 +1534,7 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
                     slab_.objs[oi].occupied &&
                     slab_.objs[oi].obj_id == promotedSigs[s].obj_id) {
                     slab_.objs[oi].poisoned = true;
+                    unbindObjFromRoPagesLocked(oi);
                 }
             }
         }
@@ -1445,6 +1643,7 @@ void TimelineSyncobjManager::drainSession(uint64_t sessionToken) {
                         slab_.objs[oi].occupied &&
                         slab_.objs[oi].obj_id == d.signals[s].obj_id) {
                         slab_.objs[oi].poisoned = true;
+                        unbindObjFromRoPagesLocked(oi);
                         poisonedAny = true;
                     }
                 }
@@ -1510,13 +1709,15 @@ void TimelineSyncobjManager::drainSession(uint64_t sessionToken) {
     }
 
     // 3. Release all timeline syncobj handles held by this session (slots with in-flight
-    //    GPU RELEASE_MEM enter retiring state and are NOT recycled until GPU write completes).
+    //    GPU RELEASE_MEM enter retiring state and are NOT recycled until GPU write completes),
+    //    and unbind/detach this session's read-only timeline counter page.
     IOLockLock(lock_);
     syncAllHwSlotsLocked();
     bool ownerClosedAny = false;
     for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL * 2u; ++i) {
         if (slab_.handles[i].occupied && slab_.handles[i].session_token == sessionToken) {
             const uint32_t lh = slab_.handles[i].local_handle;
+            unbindHandleRoSlotLocked(i);
             bool freed = false;
             bool ownerClosed = false;
             uint32_t oi = GARNET_TIMELINE_SLOT_NONE;
@@ -1530,6 +1731,7 @@ void TimelineSyncobjManager::drainSession(uint64_t sessionToken) {
             }
         }
     }
+    detachSessionRoPageLocked(sessionToken);
     if (ownerClosedAny) {
         wokeConsumers = true;
         __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
@@ -1562,6 +1764,7 @@ void TimelineSyncobjManager::completeOnRingReset(uint32_t ringKind, uint64_t res
         o.signaled_value = o.pending_gpu_value;
         o.dag_depth = 0u;
         writeWbSlotLocked(i, o.signaled_value);
+        publishObjValueToRoPagesLocked(i, o.signaled_value);
         anyAdvanced = true;
         if (o.retiring && garnet_timeline_reap_retiring(&slab_, i, o.signaled_value, quarantined_)) {
             writeWbSlotLocked(i, 0ull);
@@ -1585,7 +1788,10 @@ void TimelineSyncobjManager::quarantineOnHang() {
     IOLockLock(lock_);
     quarantined_ = true;
     for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL; ++i) {
-        if (slab_.objs[i].occupied) slab_.objs[i].poisoned = true;
+        if (slab_.objs[i].occupied) {
+            slab_.objs[i].poisoned = true;
+            unbindObjFromRoPagesLocked(i);
+        }
     }
     if (swQueue_) {
         for (uint32_t i = 0u; i < GARNET_TIMELINE_SWQ_MAX_GLOBAL; ++i) {

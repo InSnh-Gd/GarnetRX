@@ -274,6 +274,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     BOOL _icb;
     uint64_t _icbToken;
     BOOL _icbAllowFallback;
+    BOOL _icbFoldsGroups;
     BOOL _icbGpuReady;
     BOOL _icbUsesV4Slots;
     id _icbFn;
@@ -354,6 +355,9 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     MTLPixelFormat _tileColorFmts[8];
     uint32_t _tileSampleCount;
     NSMutableDictionary<NSString *, id> *_v5Variants;
+    /* Fold variant of a kernel without runtime facts, looked up per indirect dispatch: 0 unasked, 1 held, 2 refused. */
+    RDNA4ComputePipelineState *_foldedPlain;
+    _Atomic(uint8_t)           _foldedPlainState;
     _Atomic uint64_t _uid;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLComputePipelineDescriptor *)d
@@ -382,6 +386,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (BOOL)rdna4ICBUsesV4Slots;
 - (const rdna4x_v4_bind_plan_t *)rdna4ICBV4Plan;
 - (BOOL)rdna4ICBAllowFallback GM_OBJC_DIRECT;
+- (BOOL)rdna4ICBFoldsGroups GM_OBJC_DIRECT;
 - (uint32_t)rdna4CopyCompiledLocals:(uint32_t (*)[3])outLocals maxCount:(uint32_t)maxCount GM_OBJC_DIRECT;
 - (const uint32_t *)nominalLocal;
 - (BOOL)noop;
@@ -427,6 +432,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (BOOL)rdna4IsTilePipeline;
 - (const rdna4x_v5_runtime_facts_t *)rdna4V5Facts;
 - (RDNA4ComputePipelineState *)rdna4V5VariantForJson:(NSData *)variantJson;
+- (RDNA4ComputePipelineState *)rdna4FoldedPlainVariant;
 @end
 
 @interface RDNA4ComputePipelineState (RDNA4ComputeICBInternal)
@@ -480,6 +486,9 @@ GARNET_INTERNAL_EXTERN PFN_vkCmdSetDepthCompareOp    rdna4_vkCmdSetDepthCompareO
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetStencilTestEnable rdna4_vkCmdSetStencilTestEnable;
 GARNET_INTERNAL_EXTERN gm_db_set_kind_t gm_v4_plan_desc_buf_kind(const rdna4x_v4_bind_plan_t *plan);
 GARNET_INTERNAL_EXTERN BOOL gm_v4_plan_uses_desc_buf(const rdna4x_v4_bind_plan_t *plan);
+GARNET_INTERNAL_EXTERN BOOL gm_v4_dsl_uses_desc_buf(VkDescriptorSetLayout dsl, const rdna4x_v4_bind_plan_t *plan);
+GARNET_INTERNAL_EXTERN BOOL gm_v4_bind_set0_slice(RDNA4CommandBuffer *cb, VkCommandBuffer cmd, VkPipelineBindPoint bp,
+                                                  VkPipelineLayout layout, uint32_t bufIdx, VkDeviceSize offset);
 GARNET_INTERNAL_EXTERN BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
                                                            VkDescriptorSetLayout dsl,
                                                            const rdna4x_v4_bind_plan_t *plan,

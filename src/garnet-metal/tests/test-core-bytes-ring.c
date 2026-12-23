@@ -381,13 +381,42 @@ static void test_bar0_oom_spill_not_retained_and_gtt_recycle_cap(void) {
     gm_bytes_slice_t sl;
     uint64_t hic_before = atomic_load(&dev.hic_host_write_gen);
 
-    /* 1. Idle return (retire_serial == 0): BAR0 spill chunk destroys immediately, not cached. */
+    /* 1. Idle return (retire_serial == 0): 100 writes to BAR0 spill chunk trigger 0 per-write
+     *    PCIe drains and exactly 1 unified drain at flush/submit; chunk destroys immediately. */
     gm_bytes_ring_t ring_idle;
     gm_bytes_ring_init(&ring_idle, &bpool);
-    assert(gm_bytes_ring_alloc(&ring_idle, payload, sizeof(payload), 0ull, &sl));
-    assert(sl.chunk != NULL && sl.chunk->mem.is_device_local);
-    assert(memcmp(sl.mapped, payload, sizeof(payload)) == 0);
-    assert(atomic_load(&dev.hic_host_write_gen) > hic_before);
+    void *last_bar0_ptr = NULL;
+    for (uint32_t i = 0u; i < 100u; ++i) {
+        payload[0] = (uint8_t)i;
+        assert(gm_bytes_ring_alloc(&ring_idle, payload, sizeof(payload), 0ull, &sl));
+        assert(sl.chunk != NULL && sl.chunk->mem.is_device_local);
+        assert(memcmp(sl.mapped, payload, sizeof(payload)) == 0);
+        last_bar0_ptr = sl.mapped;
+    }
+    assert(ring_idle.bar0_dirty);
+    assert(ring_idle.bar0_last_ptr == last_bar0_ptr);
+    assert(ring_idle.bar0_flush_count == 0ull);
+    assert(atomic_load(&bpool.bar0_flushes) == 0ull);
+    assert(atomic_load(&dev.hic_host_write_gen) == hic_before + 1ull);
+
+    /* Unified submit-boundary drain executes exactly once; repeat flush is a no-op. */
+    assert(gm_bytes_ring_flush_bar0_if_dirty(&ring_idle));
+    assert(!ring_idle.bar0_dirty && ring_idle.bar0_last_ptr == NULL);
+    assert(ring_idle.bar0_flush_count == 1ull);
+    assert(atomic_load(&bpool.bar0_flushes) == 1ull);
+    assert(atomic_load(&dev.hic_host_write_gen) == hic_before + 2ull);
+    assert(!gm_bytes_ring_flush_bar0_if_dirty(&ring_idle));
+    assert(ring_idle.bar0_flush_count == 1ull);
+    assert(atomic_load(&bpool.bar0_flushes) == 1ull);
+
+    /* Sub-4-byte BAR0 write (len == 1) still executes aligned 4-byte readback safely under ASan. */
+    uint8_t tiny = 0xA5u;
+    assert(gm_bytes_ring_alloc(&ring_idle, &tiny, 1ull, 0ull, &sl));
+    assert(ring_idle.bar0_dirty && ring_idle.bar0_last_ptr == sl.mapped);
+    assert(gm_bytes_ring_flush_bar0_if_dirty(&ring_idle));
+    assert(!ring_idle.bar0_dirty && ring_idle.bar0_flush_count == 2ull);
+    assert(atomic_load(&bpool.bar0_flushes) == 2ull);
+
     gm_bytes_ring_retire(&ring_idle, 0ull);
     assert(bpool.free_list == NULL && bpool.retired_list == NULL && bpool.cached_bytes == 0ull);
 
@@ -397,6 +426,8 @@ static void test_bar0_oom_spill_not_retained_and_gtt_recycle_cap(void) {
     gm_bytes_ring_init(&ring_gpu, &bpool);
     assert(gm_bytes_ring_alloc(&ring_gpu, payload, sizeof(payload), 0ull, &sl));
     assert(sl.chunk != NULL && sl.chunk->mem.is_device_local);
+    assert(gm_bytes_ring_flush_bar0_if_dirty(&ring_gpu));
+    assert(atomic_load(&bpool.bar0_flushes) == 3ull);
     gm_bytes_ring_retire(&ring_gpu, 5ull);
     assert(bpool.retired_list != NULL && bpool.free_list == NULL && bpool.cached_bytes > 0ull);
     assert(gm_bytes_pool_reap(&bpool, 4ull) == 0u);
@@ -404,13 +435,19 @@ static void test_bar0_oom_spill_not_retained_and_gtt_recycle_cap(void) {
     assert(gm_bytes_pool_reap(&bpool, 5ull) == 1u);
     assert(bpool.retired_list == NULL && bpool.free_list == NULL && bpool.cached_bytes == 0ull);
 
-    /* 3. Once GTT pressure clears, subsequent CBs immediately allocate HOST_CACHED GTT again. */
+    /* 3. Once GTT pressure clears, subsequent CBs immediately allocate HOST_CACHED GTT again
+     *    and never trigger BAR0 dirty state or PCIe drains. */
     dev.vk.allocate_memory = g_saved_alloc_mem;
     g_gtt_oom_mem_props = NULL;
+    uint64_t hic_gtt = atomic_load(&dev.hic_host_write_gen);
+    uint64_t flushes_gtt = atomic_load(&bpool.bar0_flushes);
     gm_bytes_ring_t ring_gtt;
     gm_bytes_ring_init(&ring_gtt, &bpool);
     assert(gm_bytes_ring_alloc(&ring_gtt, payload, sizeof(payload), 5ull, &sl));
     assert(sl.chunk != NULL && !sl.chunk->mem.is_device_local);
+    assert(!ring_gtt.bar0_dirty && !gm_bytes_ring_flush_bar0_if_dirty(&ring_gtt));
+    assert(atomic_load(&dev.hic_host_write_gen) == hic_gtt);
+    assert(atomic_load(&bpool.bar0_flushes) == flushes_gtt);
     gm_bytes_ring_retire(&ring_gtt, 0ull);
     assert(bpool.free_list != NULL && bpool.cached_bytes > 0ull);
 

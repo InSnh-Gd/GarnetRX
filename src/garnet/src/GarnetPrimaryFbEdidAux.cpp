@@ -269,7 +269,10 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
     const uint64_t consoleVramOff = (fConsolePhys >= fBar0Phys && fBar0Phys != 0ull)
                                         ? (fConsolePhys - fBar0Phys)
                                         : rdna4aux::kNoConsoleVramOff;
-    const rdna4aux::ActiveOutput live = rdna4aux::detectActiveOutput(io, consoleVramOff);
+    uint32_t secHpdMask = 0u, secDigMask = 0u, secLinkMask = 0u, secOtgMask = 0u;
+    rdna4dcn::autoSecondaryOwnedResourceMasks(&secHpdMask, &secDigMask, &secLinkMask, &secOtgMask);
+    const rdna4aux::ActiveOutput live = rdna4aux::detectActiveOutput(
+        io, consoleVramOff, secOtgMask, secDigMask, secLinkMask, secHpdMask);
     if (!live.found || live.otg >= 4u) return false;
 
     fActiveOutput = live;

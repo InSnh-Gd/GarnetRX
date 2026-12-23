@@ -669,7 +669,8 @@ bool disable_secondary_link_hw(GarnetDriver *owner,
                                uint32_t secDig,
                                uint32_t primaryOtg,
                                uint8_t dpRateCode,
-                               uint8_t dpLanes) {
+                               uint8_t dpLanes,
+                               bool hdmiFrl = false) {
 	if (!owner || secOtg >= DCN41_NUM_PIPES || secOtg == primaryOtg ||
 	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
 		return false;
@@ -686,9 +687,14 @@ bool disable_secondary_link_hw(GarnetDriver *owner,
 		0u,
 	};
 	const rdna4modeset::Hw hw = make_sec_dp_hw(&ck);
-	const bool ok = rdna4hdmiauto::disable_secondary_link_hw(
-	    hw, resolved, primaryOtg, dpRateCode ? dpRateCode : 0x06u, dpLanes ? dpLanes : 4u);
+	rdna4hdmifrl::SecondaryFrlOff frlOff = rdna4hdmifrl::SecondaryFrlOff::Off;
+	const bool ok = rdna4hdmifrl::disable_secondary_head_hw(
+	    hw, resolved, primaryOtg, hdmiFrl, dpRateCode ? dpRateCode : 0x06u, dpLanes ? dpLanes : 4u, &frlOff);
 	lease.release();
+	if (hdmiFrl) {
+		RDNA4LOG("multi-display: HDMI FRL off on OTG%u PHY%u: %s",
+		         secOtg, static_cast<unsigned>(resolved.link), rdna4hdmifrl::secondary_frl_off_name(frlOff));
+	}
 	return ok;
 }
 
@@ -793,7 +799,8 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 			}
 			if (!disable_secondary_link_hw(owner, sl.route, sl.otg, sl.route.dig, primaryOtg,
 			                               sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
-			                               sl.mode.dpLanes)) break;
+			                               sl.mode.dpLanes,
+			                               sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl)) break;
 		}
 		if (owner && rollbackPipe < rdna4det::kNumPipes) {
 			rollback_secondary_det_hw(owner, rollbackPipe);
@@ -1118,6 +1125,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 
 	SecondaryModesetHpdGuard hpdGuard(route.hpd);
 	uint8_t trainedRate = mode.dpLinkRate;
+	bool linkIsFrl = false;
 
 	// 1. Train/enable the secondary link BEFORE mutating multi-head CRB/DET so a cold-start
 	//    link failure never leaves secondary DET dirty or triggers collateral primary fallback.
@@ -1220,6 +1228,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 			           ? rdna4hdmiauto::Reason::DmubFailed
 			           : rdna4hdmiauto::Reason::PipeBringupFailed;
 		}
+		linkIsFrl = (sw.activeTransport == rdna4hdmi::HdmiTransport::HdmiFrl);
 		RDNA4LOG("multi-display: HDMI secondary link trained on OTG%u DIG%u DDC%u (%ux%u@%ukHz, %ubpc %s SDR)",
 		         secPipe->otg, secPipe->dig, route.ddcLine,
 		         mode.timing.width, mode.timing.height, mode.pixelClockKhz,
@@ -1238,7 +1247,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		         static_cast<unsigned>(crbSt));
 		rollback_blanked_secondary_det_hw(owner, secPipe->hubp);
 		if (!disable_secondary_link_hw(owner, route, secPipe->otg, secPipe->dig, primaryOtg,
-		                               trainedRate, mode.dpLanes)) return rdna4hdmiauto::Reason::MmioUnavailable;
+		                               trainedRate, mode.dpLanes, linkIsFrl)) return rdna4hdmiauto::Reason::MmioUnavailable;
 		rollback_secondary_det_hw(owner, secPipe->hubp);
 		return rdna4hdmiauto::Reason::CrbBudgetInsufficient;
 	}
@@ -1253,7 +1262,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		// Zero blanked HUBP DET while OTG is still ticking so DET_SIZE_CURRENT drains to 0 cleanly.
 		rollback_blanked_secondary_det_hw(owner, secPipe->hubp);
 		if (!disable_secondary_link_hw(owner, route, secPipe->otg, secPipe->dig, primaryOtg,
-		                               trainedRate, mode.dpLanes)) return rdna4hdmiauto::Reason::MmioUnavailable;
+		                               trainedRate, mode.dpLanes, linkIsFrl)) return rdna4hdmiauto::Reason::MmioUnavailable;
 		rollback_secondary_det_hw(owner, secPipe->hubp);
 		if (owner && !owner->s3SuspendedOrQuarantined() &&
 		    !garnet_primary_fb_transitions_blocked() && !displayTransitionBusy()) {
@@ -2995,6 +3004,30 @@ void sync_secondary_hdr10_gamma_locked(uint32_t displayIndex,
 	}
 }
 
+bool secondary_link_encoder_flags(uint32_t displayIndex, bool *outIsHpo, bool *outIsFrl) {
+	if (outIsHpo) *outIsHpo = false;
+	if (outIsFrl) *outIsFrl = false;
+	if (displayIndex < 1u || displayIndex > kMaxSecondarySlots || !gAutoLock) return false;
+	bool isHpo = false;
+	bool isFrl = false;
+	bool active = false;
+	IOLockLock(gAutoLock);
+	const ActiveSecondarySlot &sl = gActiveSlots[displayIndex - 1u];
+	if (sl.active) {
+		const uint8_t effRate = sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate;
+		isFrl  = !sl.route.isDp &&
+		         sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl;
+		isHpo  = sl.route.isDp && rdna4aux::isUhbrRateCode(effRate);
+		active = true;
+	}
+	IOLockUnlock(gAutoLock);
+	if (active) {
+		if (outIsHpo) *outIsHpo = isHpo;
+		if (outIsFrl) *outIsFrl = isFrl;
+	}
+	return active;
+}
+
 bool querySecondarySlotLinkInfo(uint32_t displayIndex, SecondarySlotLinkInfo *out) {
 	if (!out || displayIndex < 1u || displayIndex > kMaxSecondarySlots || !gAutoLock) return false;
 	*out = SecondarySlotLinkInfo {};
@@ -3719,6 +3752,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				    sl.mode.hdrEnabled, /*dscBppX16=*/0u, /*allowSdrBpcFallback=*/!sl.mode.hdrEnabled,
 				    sl.odmCombined, singlePipeMaxClkKhz);
 				bool rbLinkOk = false;
+				rdna4hdmi::HdmiTransport linkNow = sw.activeTransport;
 				if (rbPlan.status == rdna4hdmi::HdmiPlanStatus::Ok) {
 					rdna4modeset::ModeGeometry rbGeom {};
 					rbGeom.enableResize = false;
@@ -3748,6 +3782,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					    owner, hRoute, sl.mode.timing, rbPlan, curLink, rbAvi,
 					    sl.mode.hdrEnabled ? &hdrMeta : nullptr, /*coldStart=*/false);
 					rbLinkOk = (rbSw.status == rdna4hdmi::HdmiSwitchStatus::Ok);
+					linkNow = rbSw.activeTransport;
 					if (!rbLinkOk) {
 						RDNA4LOG("multi-display: HDMI index=%u rollback switchHdmiRefreshRate FAILED (status=%u substage=%s); skipping plane restore to avoid ODM mismatch underflow",
 						         displayIndex, static_cast<unsigned>(rbSw.status),
@@ -3756,6 +3791,16 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				}
 				if (rbLinkOk) {
 					restore_previous_secondary_plane(owner, displayIndex, primaryOtg, sl, rollbackPlan.ptr, &planeInfo);
+				} else if (linkNow == rdna4hdmi::HdmiTransport::HdmiFrl) {
+					// The link still runs FRL. Record that, or the next teardown would
+					// treat the head as TMDS and power the PHY off under its clocks.
+					IOLockLock(gAutoLock);
+					ActiveSecondarySlot &live = gActiveSlots[displayIndex - 1u];
+					if (live.active) {
+						live.hdmiPrior.transport = rdna4hdmi::HdmiTransport::HdmiFrl;
+						live.hdmiPrior.frlRate = sw.trainedFrlRate;
+					}
+					IOLockUnlock(gAutoLock);
 				}
 				return false;
 			}

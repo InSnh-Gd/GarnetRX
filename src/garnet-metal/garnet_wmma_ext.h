@@ -12,7 +12,9 @@
 #ifndef GARNET_WMMA_EXT_H
 #define GARNET_WMMA_EXT_H
 
+#ifndef __METAL_VERSION__
 #include <stdint.h>
+#endif
 
 /* Parameter block bound at buffer(3) for garnet_fp8_gemm_{e4m3,e5m2}[_{nn,nt,tn,tt}]. */
 typedef struct GarnetFp8GemmParams {

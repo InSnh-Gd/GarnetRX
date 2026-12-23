@@ -3,9 +3,12 @@
 //  version-independent _mac_file_check_mmap hook (Option B).
 //
 #include "webkit_mmap_hook_pure.h"
+#include "garnet_vfs_guard_pure.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 using namespace garnet_webkit;
@@ -475,12 +478,87 @@ static void test_deferred_root_mount_transitions() {
           auxFail == HookStatus::kKernelOpenFailed);
 }
 
+static void test_iobsd_deferred_vfs_state_machine() {
+    using namespace garnet_vfs;
+
+    // Mandatory fail-closed root_mounted predicate requires BOTH IOBSD and rootvnode.
+    check("root_mounted_check requires both IOBSD and rootvnode",
+          !root_mounted_check(false, false) &&
+          !root_mounted_check(true, false) &&
+          !root_mounted_check(false, true) &&
+          root_mounted_check(true, true));
+
+    // Nominal BootKC sequence: arm -> IOBSD published before rootvnode -> defer -> root mounted -> run once -> dedup -> teardown.
+    DeferredVfsState st {};
+    check("first mark_notifier_armed succeeds; duplicate rejected",
+          st.mark_notifier_armed() && !st.mark_notifier_armed());
+    check("on_iobsd_published schedules deferred work when not triggered",
+          st.on_iobsd_published() && st.is_iobsd_published());
+    check("enter_dispatch increments inFlight and leave_dispatch drains it",
+          st.enter_dispatch() && st.has_in_flight());
+    check("try_claim_once(false) defers without burning once-flag",
+          st.try_claim_once(false) == DeferredVfsAction::kDeferUntilRootMounted &&
+          !st.is_triggered());
+    check("try_claim_once(true) succeeds exactly once and deduplicates subsequent calls",
+          st.try_claim_once(true) == DeferredVfsAction::kRunOnce &&
+          st.is_triggered() &&
+          st.try_claim_once(true) == DeferredVfsAction::kAlreadyTriggered &&
+          !st.on_iobsd_published());
+    st.leave_dispatch();
+    check("inFlight returns to zero after leave_dispatch", !st.has_in_flight());
+    check("begin_teardown returns true exactly once for notifier removal",
+          st.begin_teardown() && !st.begin_teardown() && st.is_stopping());
+    check("post-teardown calls refuse arming, dispatch, and trigger",
+          !st.mark_notifier_armed() &&
+          !st.on_iobsd_published() &&
+          !st.enter_dispatch() &&
+          st.try_claim_once(true) == DeferredVfsAction::kStopping);
+
+    // Bounded root-mount retry cap prevents infinite rescheduling if root never mounts.
+    DeferredVfsState capped {};
+    check("bounded retry cap stops after kMaxRootMountRetries", capped.mark_notifier_armed());
+    for (uint32_t i = 0u; i < DeferredVfsState::kMaxRootMountRetries; ++i) {
+        if (capped.try_claim_once(false) != DeferredVfsAction::kDeferUntilRootMounted) {
+            check("retry before cap returns kDeferUntilRootMounted", false);
+            break;
+        }
+    }
+    check("retry at cap returns kNone without tripping once-flag",
+          capped.try_claim_once(false) == DeferredVfsAction::kNone && !capped.is_triggered());
+
+    // Multi-threaded double-invocation & teardown race under ASan+UBSan.
+    DeferredVfsState race {};
+    (void)race.mark_notifier_armed();
+    std::atomic<uint32_t> runCount { 0u };
+    std::atomic<uint32_t> removeCount { 0u };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 8; ++t) {
+        workers.emplace_back([&]() {
+            (void)race.on_iobsd_published();
+            if (race.enter_dispatch()) {
+                if (race.try_claim_once(true) == DeferredVfsAction::kRunOnce) {
+                    runCount.fetch_add(1u, std::memory_order_relaxed);
+                }
+                race.leave_dispatch();
+            }
+            if (race.begin_teardown()) {
+                removeCount.fetch_add(1u, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto &w : workers) w.join();
+    check("concurrent IOBSD notifications trigger at most once and remove notifier exactly once",
+          runCount.load() <= 1u && removeCount.load() == 1u &&
+          !race.has_in_flight() && race.is_stopping());
+}
+
 int main() {
     test_boot_arg();
     test_macho_and_dual_anchor_slide();
     test_prologue_decoder_and_encoding();
     test_runtime_policy();
     test_deferred_root_mount_transitions();
+    test_iobsd_deferred_vfs_state_machine();
     std::printf("webkit_mmap_hook_test: %d passed, %d failed\n", gPassed, gFailed);
     return gFailed ? 1 : 0;
 }

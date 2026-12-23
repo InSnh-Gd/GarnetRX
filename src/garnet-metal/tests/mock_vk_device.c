@@ -322,6 +322,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME,
         VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
         VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
+        VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME,
         VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME,
 #ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
         VK_KHR_PIPELINE_BINARY_EXTENSION_NAME,
@@ -376,6 +377,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
             continue;
         if (g_mock && g_mock->omit_rt_maint1 &&
             strcmp(k_exts[i], VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME) == 0)
+            continue;
+        if (g_mock && g_mock->omit_depth_clip_enable &&
+            strcmp(k_exts[i], VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME) == 0)
             continue;
         filtered[total++] = k_exts[i];
     }
@@ -506,6 +510,8 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
                 (VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *)n;
             f->extendedDynamicState3PolygonMode = v;
             f->extendedDynamicState3DepthClampEnable = v;
+            f->extendedDynamicState3DepthClipEnable =
+                g_mock->omit_eds3_depth_clip_enable ? VK_FALSE : v;
             f->extendedDynamicState3ColorBlendEnable = v;
             f->extendedDynamicState3ColorBlendEquation = v;
             f->extendedDynamicState3ColorWriteMask = v;
@@ -517,6 +523,10 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->extendedDynamicState3ProvokingVertexMode = v;
             f->extendedDynamicState3SampleLocationsEnable =
                 g_mock->omit_eds3_sample_locations ? VK_FALSE : v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT) {
+            VkPhysicalDeviceDepthClipEnableFeaturesEXT *f =
+                (VkPhysicalDeviceDepthClipEnableFeaturesEXT *)n;
+            f->depthClipEnable = g_mock->omit_depth_clip_enable ? VK_FALSE : v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {
             VkPhysicalDeviceDescriptorBufferFeaturesEXT *f =
                 (VkPhysicalDeviceDescriptorBufferFeaturesEXT *)n;
@@ -683,6 +693,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_create_dev(VkPhysicalDevice pd, const V
     g_mock->last_rep_comp_enabled = 0u;
     g_mock->last_rt_maint1_enabled = 0u;
     g_mock->last_rt_trace_indirect2_enabled = 0u;
+    g_mock->last_depth_clip_enabled = 0u;
+    g_mock->last_eds3_depth_clip_enabled = 0u;
     if (ci) {
         for (const VkBaseInStructure *n = (const VkBaseInStructure *)ci->pNext; n; n = n->pNext) {
             if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR) {
@@ -707,6 +719,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_create_dev(VkPhysicalDevice pd, const V
                 if (f->rayTracingMaintenance1 != VK_FALSE) g_mock->last_rt_maint1_enabled = 1u;
                 if (f->rayTracingPipelineTraceRaysIndirect2 != VK_FALSE)
                     g_mock->last_rt_trace_indirect2_enabled = 1u;
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT) {
+                const VkPhysicalDeviceDepthClipEnableFeaturesEXT *f =
+                    (const VkPhysicalDeviceDepthClipEnableFeaturesEXT *)n;
+                if (f->depthClipEnable != VK_FALSE) g_mock->last_depth_clip_enabled = 1u;
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT) {
+                const VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *f =
+                    (const VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *)n;
+                if (f->extendedDynamicState3DepthClipEnable != VK_FALSE)
+                    g_mock->last_eds3_depth_clip_enabled = 1u;
             }
         }
     }
@@ -1236,6 +1257,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_front_face(VkCommandBuffer c, VkFro
     (void)c; (void)f;
     g_mock->so_front_face_calls++;
 }
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_clip(VkCommandBuffer c, VkBool32 e);
 static PFN_vkVoidFunction VKAPI_CALL mv_get_dev_proc_addr(VkDevice d, const char *name) {
     if (d == VK_NULL_HANDLE || !name) return NULL;
     if (strcmp(name, "vkCmdSetDepthBoundsTestEnable") == 0)
@@ -1264,6 +1286,8 @@ static PFN_vkVoidFunction VKAPI_CALL mv_get_dev_proc_addr(VkDevice d, const char
         return (PFN_vkVoidFunction)mv_cmd_set_logic_op;
     if (strcmp(name, "vkCmdSetProvokingVertexModeEXT") == 0)
         return (PFN_vkVoidFunction)mv_cmd_set_provoking_vertex_mode;
+    if (strcmp(name, "vkCmdSetDepthClipEnableEXT") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_depth_clip;
     if (strcmp(name, "vkCmdPipelineBarrier2") == 0)
         return (PFN_vkVoidFunction)mv_cmd_barrier2;
     return NULL;
@@ -1276,6 +1300,11 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_polygon_mode(VkCommandBuffer c, VkP
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_clamp(VkCommandBuffer c, VkBool32 e) {
     (void)c; (void)e;
     g_mock->eds3_depth_clamp_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_clip(VkCommandBuffer c, VkBool32 e) {
+    (void)c;
+    g_mock->eds3_depth_clip_calls++;
+    g_mock->last_eds3_depth_clip_enable = e;
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_blend_en(
     VkCommandBuffer c, uint32_t first, uint32_t cnt, const VkBool32 *en) {
@@ -1542,6 +1571,7 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->cmd_set_stencil_reference      = mv_cmd_set_stencil_reference;
     vk->cmd_set_polygon_mode           = mv_cmd_set_polygon_mode;
     vk->cmd_set_depth_clamp_enable     = mv_cmd_set_depth_clamp;
+    vk->cmd_set_depth_clip_enable      = mv_cmd_set_depth_clip;
     vk->cmd_set_color_blend_enable     = mv_cmd_set_blend_en;
     vk->cmd_set_color_blend_equation   = mv_cmd_set_blend_eq;
     vk->cmd_set_color_write_mask       = mv_cmd_set_write_mask;

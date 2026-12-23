@@ -13,6 +13,30 @@
 #include "mock_vk_device.h"
 #include "core/gm_desc_buffer.h"
 
+typedef struct {
+    PFN_vkAllocateMemory orig;
+    uint32_t             types[16];
+    uint32_t             count;
+    uint32_t             fail_from_index; /* 1-based allocateMemory call index; 0 = no failure */
+} db_alloc_trace_t;
+
+static db_alloc_trace_t g_db_alloc_trace;
+
+static VKAPI_ATTR VkResult VKAPI_CALL db_traced_alloc_mem(VkDevice dev,
+                                                          const VkMemoryAllocateInfo *ai,
+                                                          const VkAllocationCallbacks *ac,
+                                                          VkDeviceMemory *out) {
+    if (g_db_alloc_trace.count < 16u) {
+        g_db_alloc_trace.types[g_db_alloc_trace.count] = ai->memoryTypeIndex;
+    }
+    g_db_alloc_trace.count++;
+    if (g_db_alloc_trace.fail_from_index != 0u &&
+        g_db_alloc_trace.count >= g_db_alloc_trace.fail_from_index) {
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    return g_db_alloc_trace.orig(dev, ai, ac, out);
+}
+
 static void test_desc_buffer_alloc_write_and_bind(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
@@ -229,11 +253,16 @@ static void test_automatic_legacy_fallbacks(void) {
 
         gm_vk_device_t dev;
         assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
-        mv.inject_oom_countdown = 2; /* 1st alloc (res_ring) succeeds, 2nd (smp_ring) OOMs */
+        g_db_alloc_trace.orig = vk.allocate_memory;
+        g_db_alloc_trace.count = 0u;
+        g_db_alloc_trace.fail_from_index = 2u; /* 1st alloc (res_ring) succeeds; 2nd (smp_ring) + GTT retry OOM */
+        dev.vk.allocate_memory = db_traced_alloc_mem;
         gm_desc_buf_mgr_t mgr;
         assert(gm_db_mgr_init(&mgr, &dev, 4096u, 1024u) == VK_SUCCESS);
         assert(mgr.mode == GM_DB_MODE_LEGACY_FALLBACK);
+        assert(g_db_alloc_trace.count == 3u); /* res_ring VRAM, smp_ring VRAM, smp_ring GTT retry */
         assert(mgr.res_ring.buffer == VK_NULL_HANDLE && mgr.smp_ring.buffer == VK_NULL_HANDLE);
+        g_db_alloc_trace.fail_from_index = 0u;
         gm_db_mgr_destroy(&mgr);
         gm_vk_device_close(&dev);
         assert(mock_vk_assert_no_leaks(&mv));
@@ -546,6 +575,123 @@ static void test_default_smp_ring_sizing_and_clamp(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_desc_buffer_small_bar_prefers_gtt(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mv.bar0_bytes = 256ull << 20; /* 256 MiB BAR0 vs 16 GiB VRAM -> Small-BAR */
+    mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    g_db_alloc_trace.orig = vk.allocate_memory;
+    g_db_alloc_trace.count = 0u;
+    g_db_alloc_trace.fail_from_index = 0u;
+    vk.allocate_memory = db_traced_alloc_mem;
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.bar.full_bar);
+    assert(gm_db_is_enabled(&dev));
+
+    g_db_alloc_trace.count = 0u;
+    gm_desc_buf_mgr_t mgr;
+    assert(gm_db_mgr_init(&mgr, &dev, 4096u, 1024u) == VK_SUCCESS);
+    assert(mgr.mode == GM_DB_MODE_DESCRIPTOR_BUFFER);
+    assert(g_db_alloc_trace.count == 2u);
+    /* Both rings must come from a HOST_VISIBLE|HOST_COHERENT non-DEVICE_LOCAL
+     * (GTT) memory type, never visible VRAM. */
+    for (uint32_t i = 0u; i < g_db_alloc_trace.count; ++i) {
+        const uint32_t idx = g_db_alloc_trace.types[i];
+        assert(idx < dev.mem_props.memoryTypeCount);
+        const VkMemoryPropertyFlags f = dev.mem_props.memoryTypes[idx].propertyFlags;
+        assert((f & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+               (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+        assert((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0u);
+    }
+    assert(g_db_alloc_trace.types[0] == 2u && g_db_alloc_trace.types[1] == 2u);
+
+    gm_db_mgr_destroy(&mgr);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_desc_buffer_full_bar_vram_oom_falls_back_to_gtt(void) {
+    /* 1. Full-BAR: first VRAM allocation OOMs once -> retry on GTT succeeds cleanly. */
+    {
+        mock_vk_state_t mv;
+        mock_vk_init(&mv); /* bar0 16 GiB == VRAM 16 GiB -> Full-BAR */
+        mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        mock_vk_fill_platform(&mv, &plat);
+        g_db_alloc_trace.orig = vk.allocate_memory;
+        g_db_alloc_trace.count = 0u;
+        g_db_alloc_trace.fail_from_index = 0u;
+        vk.allocate_memory = db_traced_alloc_mem;
+
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        assert(dev.bar.full_bar);
+        assert(gm_db_is_enabled(&dev));
+
+        g_db_alloc_trace.count = 0u;
+        mv.inject_oom_countdown = 1; /* Fail the 1st allocateMemory (res_ring VRAM) once. */
+        gm_desc_buf_mgr_t mgr;
+        assert(gm_db_mgr_init(&mgr, &dev, 4096u, 1024u) == VK_SUCCESS);
+        assert(mgr.mode == GM_DB_MODE_DESCRIPTOR_BUFFER);
+        /* [0] res_ring VRAM attempt (OOM), [1] res_ring GTT retry, [2] smp_ring VRAM. */
+        assert(g_db_alloc_trace.count == 3u);
+        assert(g_db_alloc_trace.types[0] == 1u); /* DEVICE_LOCAL|HOST_VISIBLE */
+        assert(g_db_alloc_trace.types[1] == 2u); /* GTT non-DEVICE_LOCAL fallback */
+        assert(g_db_alloc_trace.types[2] == 1u); /* smp_ring still prefers VRAM */
+        assert(mgr.res_ring.buffer != VK_NULL_HANDLE && mgr.res_ring.memory != VK_NULL_HANDLE);
+        assert(mgr.smp_ring.buffer != VK_NULL_HANDLE && mgr.smp_ring.memory != VK_NULL_HANDLE);
+
+        gm_db_mgr_destroy(&mgr);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mock_vk_destroy(&mv);
+    }
+
+    /* 2. Full-BAR: both VRAM and GTT retry fail -> fail closed to legacy with zero leaks. */
+    {
+        mock_vk_state_t mv;
+        mock_vk_init(&mv);
+        mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        mock_vk_fill_platform(&mv, &plat);
+        g_db_alloc_trace.orig = vk.allocate_memory;
+        g_db_alloc_trace.count = 0u;
+        g_db_alloc_trace.fail_from_index = 0u;
+        vk.allocate_memory = db_traced_alloc_mem;
+
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        assert(dev.bar.full_bar);
+        assert(gm_db_is_enabled(&dev));
+
+        g_db_alloc_trace.count = 0u;
+        g_db_alloc_trace.fail_from_index = 1u; /* Fail VRAM attempt and GTT retry. */
+        gm_desc_buf_mgr_t mgr;
+        assert(gm_db_mgr_init(&mgr, &dev, 4096u, 1024u) == VK_SUCCESS);
+        assert(mgr.mode == GM_DB_MODE_LEGACY_FALLBACK);
+        assert(g_db_alloc_trace.count == 2u); /* VRAM attempt + one GTT retry */
+        assert(mgr.res_ring.buffer == VK_NULL_HANDLE && mgr.res_ring.memory == VK_NULL_HANDLE);
+        assert(mgr.smp_ring.buffer == VK_NULL_HANDLE && mgr.smp_ring.memory == VK_NULL_HANDLE);
+        g_db_alloc_trace.fail_from_index = 0u;
+
+        gm_db_mgr_destroy(&mgr);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mock_vk_destroy(&mv);
+    }
+}
+
 int main(void) {
     test_desc_buffer_alloc_write_and_bind();
     test_ring_wraparound_protection_and_stress();
@@ -554,6 +700,8 @@ int main(void) {
     test_multicb_concurrent_recording_pin_safety();
     test_pipelined_multiframe_metal4_commit_reclaim();
     test_default_smp_ring_sizing_and_clamp();
+    test_desc_buffer_small_bar_prefers_gtt();
+    test_desc_buffer_full_bar_vram_oom_falls_back_to_gtt();
     puts("PASS test-core-desc-buffer");
     return 0;
 }

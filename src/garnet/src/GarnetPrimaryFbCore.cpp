@@ -445,6 +445,9 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     fDpmsAllowed = rdna4dpms::boot_arg_enabled(
         PE_parse_boot_argn("garnet-dpms", &arg, sizeof(arg)), arg);
     arg = 1u;
+    fWakeRetryAllowed = rdna4dpms::boot_arg_enabled(
+        PE_parse_boot_argn("garnet-wake-retry", &arg, sizeof(arg)), arg);
+    arg = 1u;
     fAllow30Bit = rdna4fbprimary::fb30_enabled(
         PE_parse_boot_argn("garnet-fb30", &arg, sizeof(arg)), arg);
     {
@@ -683,6 +686,7 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
         drv->release();
     }
 
+    teardownWakeRetry();
     teardownUclkWatchdog();
     teardownHdrExitTimer();
     teardownVblAndHpdTimers();
@@ -871,6 +875,8 @@ void AMDGarnetPrimaryFramebuffer::recordHwCommittedLocked() {
     fHwCommittedHdrMetaValid    = fHdrMetaValid;
     fHwCommittedHdrRefWhiteNits = __atomic_load_n(&fHdrRefWhiteNits, __ATOMIC_ACQUIRE);
     fHwCommittedHdrMeta         = fHdrMeta;
+    fWakeUnconfirmed            = false;
+    fWakeRetryPending           = false;
 }
 
 void AMDGarnetPrimaryFramebuffer::setWsaaDeferAtomic(bool deferred) {
@@ -1046,7 +1052,17 @@ void AMDGarnetPrimaryFramebuffer::publishHdcpStateProperty() {
 void AMDGarnetPrimaryFramebuffer::syncHdcpBindingUnlocked(bool connected,
                                                           const rdna4hdcp::DisplayBinding &binding,
                                                           bool isHpo, bool isFrl) {
-    garnet::dcn::sharedDisplayHdcpController().bindHead(0u, binding, connected, isHpo, isFrl);
+    uint32_t phyId = binding.link;
+    if (fFbLock) {
+        IOLockLock(fFbLock);
+        if (fActiveOutput.found) phyId = fActiveOutput.link;
+        IOLockUnlock(fFbLock);
+    }
+    garnet::dcn::hdcp_hw::HdcpHeadBinding hb(
+        binding, phyId, phyId,
+        garnet::dcn::hdcp_hw::TaDtmDioOutputType::Direct,
+        1u, isHpo, isFrl);
+    garnet::dcn::sharedDisplayHdcpController().bindHead(0u, hb, connected);
     publishHdcpStateProperty();
 }
 
@@ -2472,7 +2488,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
             if (!blank && wasBlank && rc == kIOReturnSuccess) {
                 syncGammaForDisplayTransition(false);
             }
-            scheduleVblTimerIfEnabled(/*beginBlankDrain=*/blank && !wasBlank);
+            // A wake that failed stays blanked: keep delivering VBL to DisplayPipe until the retry.
+            scheduleVblTimerIfEnabled(/*beginBlankDrain=*/(blank && !wasBlank) ||
+                                      (!blank && rc != kIOReturnSuccess));
+            syncWakeRetry();
             syncUclkWatchdog();
             syncHdrExitTimer();
             if (goingOn) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
@@ -2837,7 +2856,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
             if (!blank && wasBlank && rc == kIOReturnSuccess) {
                 syncGammaForDisplayTransition(false);
             }
-            scheduleVblTimerIfEnabled(/*beginBlankDrain=*/blank && !wasBlank);
+            // A wake that failed stays blanked: keep delivering VBL to DisplayPipe until the retry.
+            scheduleVblTimerIfEnabled(/*beginBlankDrain=*/(blank && !wasBlank) ||
+                                      (!blank && rc != kIOReturnSuccess));
+            syncWakeRetry();
             syncUclkWatchdog();
             syncHdrExitTimer();
         }

@@ -44,9 +44,11 @@
 #define RDNA4N_MEM_SEQNO_RO_PAGE      0x80000001u /* Per-session 4 KiB read-only WB seqno page */
 #define RDNA4N_MEM_BAR2_DOORBELL_DENY 0x80000002u /* BAR2 Page 0 doorbell space — always refused */
 #define RDNA4N_MEM_UMQ_DOORBELL_PAGE  0x80000003u /* Per-session exclusive 4 KiB BAR2 page >= 1 (MES UMQ) */
+#define RDNA4N_MEM_TIMELINE_RO_PAGE   0x80000004u /* Per-session 4 KiB read-only timeline counter page */
 #define GARNET_MEM_SEQNO_RO_PAGE      RDNA4N_MEM_SEQNO_RO_PAGE
 #define GARNET_MEM_BAR2_DOORBELL_DENY RDNA4N_MEM_BAR2_DOORBELL_DENY
 #define GARNET_MEM_UMQ_DOORBELL_PAGE  RDNA4N_MEM_UMQ_DOORBELL_PAGE
+#define GARNET_MEM_TIMELINE_RO_PAGE   RDNA4N_MEM_TIMELINE_RO_PAGE
 
 /* ---- IOConnectCallMethod selector numbering ---- */
 #ifdef RDNA4N_SEL_IOSURF_SHADOW_BIND
@@ -528,6 +530,27 @@ struct rdna4n_cs_timeline_out {
     uint64_t reserved[2];
 };
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_cs_timeline_out) == 32, "rdna4n_cs_timeline_out must be 32 B");
+
+/* ---- Per-session 4 KiB read-only shared timeline counter page ---- */
+#define RDNA4N_TIMELINE_RO_MAGIC     0x4752544Cu /* 'GRTL' */
+#define RDNA4N_TIMELINE_RO_VERSION   1u
+#define RDNA4N_TIMELINE_RO_MAX_SLOTS 252u
+
+typedef struct rdna4n_timeline_ro_slot {
+    uint64_t value;      /* release-stored latest signaled timeline value */
+    uint64_t handle_gen; /* (uint64_t)handle | ((uint64_t)gen << 32); 0 = unbound */
+} rdna4n_timeline_ro_slot_t;
+RDNA4N_STATIC_ASSERT(sizeof(rdna4n_timeline_ro_slot_t) == 16u, "rdna4n_timeline_ro_slot_t must be 16 B");
+
+typedef struct rdna4n_timeline_ro_page {
+    uint32_t magic;      /* RDNA4N_TIMELINE_RO_MAGIC */
+    uint32_t version;    /* RDNA4N_TIMELINE_RO_VERSION */
+    uint32_t slot_count; /* RDNA4N_TIMELINE_RO_MAX_SLOTS (252) */
+    uint32_t reserved0;
+    uint64_t reserved[6];
+    rdna4n_timeline_ro_slot_t slots[RDNA4N_TIMELINE_RO_MAX_SLOTS];
+} rdna4n_timeline_ro_page_t;
+RDNA4N_STATIC_ASSERT(sizeof(rdna4n_timeline_ro_page_t) == 4096u, "rdna4n_timeline_ro_page_t must be 4 KiB");
 
 /* ---- MES 12.1 UMQ per-session exclusive BAR2 doorbell page ABI (selectors 55..56, ABI 2.0) ---- */
 #define RDNA4N_UMQ_TYPE_GFX     0u

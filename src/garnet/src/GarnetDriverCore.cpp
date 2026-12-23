@@ -21,8 +21,10 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/i386/boot.h>
 #include <string.h>
 #include <sys/fcntl.h>
+#include <sys/mount.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
@@ -84,11 +86,16 @@ namespace {
 IOLock                             *gInstanceRegistryLock { nullptr };
 IOLock                             *gWatchdogLock         { nullptr };
 IOLock                             *gBootDeadlineLock     { nullptr };
+IOLock                             *gIobsdWaitLock        { nullptr };
+volatile uint32_t                   gIobsdSignaled        { 0u };
+int                                 gIobsdWakeEvent       { 0 };
 garnet_inst::GarnetInstanceRegistry gGpuRegistry {};
 GarnetDriver                       *gReadyDriver          { nullptr };
 uint32_t                            gWatchdogArmedThisBoot { 0u };
 uint32_t                            gWatchdogParkedThisBoot { 0u };
 uint32_t                            gWatchdogStandby      { 0u };
+uint32_t                            gWatchdogBootId       { 0u };
+uint32_t                            gWatchdogAccelGate    { static_cast<uint32_t>(WatchdogAccelGate::Pending) };
 uint32_t                            gWatchdogArmedCount   { 0u };
 uint32_t                            gWatchdogNvramOk      { 0u };
 uint32_t                            gWatchdogPersistenceProven { 0u };
@@ -199,6 +206,7 @@ void ensure_driver_locks() {
     ensure_lock_once(&gInstanceRegistryLock);
     ensure_lock_once(&gWatchdogLock);
     ensure_lock_once(&gBootDeadlineLock);
+    ensure_lock_once(&gIobsdWaitLock);
     ensure_lock_once(&gVramMmLock);
     ensure_lock_once(&gMmIndexWindowLock);
 }
@@ -351,40 +359,80 @@ bool write_watchdog_nvram_sig(const char *sig) {
     return stored;
 }
 
-// Non-blocking symlink-safe kernel VFS read of the emulated-NVRAM disk strike
-// file. Degrades cleanly to 0 if rootfs is not yet mounted or the file is absent.
-uint32_t read_watchdog_disk_strikes() {
-    if (!garnet_vfs::root_mounted()) return 0u;
+// APFS volume groups synthesize identical va_fsid (st_dev) for both the sealed root
+// snapshot and firmlinked Data directories, so compare the underlying mount_t's f_fsid.
+bool vnode_mount_id(vnode_t vp, uint64_t *out) {
+    mount_t mp = vnode_mount(vp);
+    if (!mp) return false;
+    if (struct vfsstatfs *sfs = vfs_statfs(mp)) {
+        const uint64_t f0 = static_cast<uint32_t>(sfs->f_fsid.val[0]);
+        const uint64_t f1 = static_cast<uint32_t>(sfs->f_fsid.val[1]);
+        if (f0 != 0ull || f1 != 0ull) {
+            *out = (f1 << 32) | f0;
+            return true;
+        }
+    }
+    *out = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mp));
+    return true;
+}
+
+bool watchdog_data_volume_ready(vfs_context_t ctx) {
+    vnode_t vp = nullptr;
+    if (vnode_open(GARNET_WATCHDOG_DATA_PROBE_DIR, FREAD | O_NOFOLLOW, 0,
+                   VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0 || !vp) {
+        return false;
+    }
+    uint64_t dirFsid = 0ull, rootFsid = 0ull;
+    bool known = vnode_mount_id(vp, &dirFsid);
+    vnode_close(vp, FREAD, ctx);
+    if (vnode_t root = vfs_rootvnode()) {
+        known = vnode_mount_id(root, &rootFsid) && known;
+        vnode_put(root);
+    } else {
+        known = false;
+    }
+    return garnet_watchdog_data_volume_ready(true, known, rootFsid, dirFsid);
+}
+
+// Non-blocking symlink-safe kernel VFS read of the emulated-NVRAM disk strike file.
+WatchdogDiskStatus read_watchdog_disk_record(WatchdogStrikeRecord *out) {
+    *out = WatchdogStrikeRecord {};
+    if (!garnet_vfs::root_mounted()) return WatchdogDiskStatus::NotMounted;
     vfs_context_t ctx = vfs_context_current();
-    if (!ctx) return 0u;
+    if (!ctx || !watchdog_data_volume_ready(ctx)) return WatchdogDiskStatus::NotMounted;
+
+    const auto openFailure = [](int err) {
+        if (err == ENOENT) return WatchdogDiskStatus::Absent;
+        return err == ELOOP ? WatchdogDiskStatus::Untrusted : WatchdogDiskStatus::Unreadable;
+    };
 
     vnode_t dirVp = nullptr;
-    if (vnode_open(GARNET_WATCHDOG_DISK_DIR, FREAD | O_NOFOLLOW, 0,
-                   VNODE_LOOKUP_NOFOLLOW, &dirVp, ctx) != 0 || !dirVp) {
-        return 0u;
-    }
+    int err = vnode_open(GARNET_WATCHDOG_DISK_DIR, FREAD | O_NOFOLLOW, 0,
+                         VNODE_LOOKUP_NOFOLLOW, &dirVp, ctx);
+    if (err != 0 || !dirVp) return openFailure(err);
     struct vnode_attr dirVa {};
     VATTR_INIT(&dirVa);
     VATTR_WANTED(&dirVa, va_uid);
     VATTR_WANTED(&dirVa, va_mode);
-    const bool dirOk = (vnode_getattr(dirVp, &dirVa, ctx) == 0) &&
-                       VATTR_IS_SUPPORTED(&dirVa, va_uid) &&
-                       VATTR_IS_SUPPORTED(&dirVa, va_mode) &&
+    const bool dirAttrs = (vnode_getattr(dirVp, &dirVa, ctx) == 0) &&
+                          VATTR_IS_SUPPORTED(&dirVa, va_uid) &&
+                          VATTR_IS_SUPPORTED(&dirVa, va_mode);
+    const bool dirOk = dirAttrs &&
                        garnet_watchdog_disk_dir_vnode_ok(
                            vnode_isdir(dirVp) != 0,
                            vnode_islnk(dirVp) != 0,
                            static_cast<uint32_t>(dirVa.va_uid),
                            static_cast<uint32_t>(dirVa.va_mode));
     vnode_close(dirVp, FREAD, ctx);
-    if (!dirOk) return 0u;
+    if (!dirAttrs) return WatchdogDiskStatus::Unreadable;
+    if (!dirOk) return WatchdogDiskStatus::Untrusted;
 
     vnode_t vp = nullptr;
-    if (vnode_open(GARNET_WATCHDOG_DISK_STRIKE_PATH, FREAD | O_NOFOLLOW, 0,
-                   VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0 || !vp) {
-        return 0u;
-    }
+    err = vnode_open(GARNET_WATCHDOG_DISK_STRIKE_PATH, FREAD | O_NOFOLLOW, 0,
+                     VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+    if (err != 0 || !vp) return openFailure(err);
 
-    uint32_t strikes = 0u;
+    WatchdogDiskStatus status = WatchdogDiskStatus::Unreadable;
     struct vnode_attr va {};
     VATTR_INIT(&va);
     VATTR_WANTED(&va, va_uid);
@@ -393,26 +441,58 @@ uint32_t read_watchdog_disk_strikes() {
     if (vnode_getattr(vp, &va, ctx) == 0 &&
         VATTR_IS_SUPPORTED(&va, va_uid) &&
         VATTR_IS_SUPPORTED(&va, va_mode) &&
-        VATTR_IS_SUPPORTED(&va, va_data_size) &&
-        garnet_watchdog_disk_strike_vnode_ok(
-            vnode_isreg(vp) != 0,
-            vnode_islnk(vp) != 0,
-            static_cast<uint32_t>(va.va_uid),
-            static_cast<uint32_t>(va.va_mode),
-            static_cast<uint64_t>(va.va_data_size))) {
-        const size_t want = static_cast<size_t>(va.va_data_size);
-        uint8_t buf[kWatchdogDiskStrikeMaxBytes] {};
-        int resid = 0;
-        if (vn_rdwr(UIO_READ, vp, reinterpret_cast<caddr_t>(buf),
-                    static_cast<int>(want), 0, UIO_SYSSPACE, 0,
-                    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0 &&
-            resid >= 0 && static_cast<size_t>(resid) <= want) {
-            const size_t got = want - static_cast<size_t>(resid);
-            strikes = garnet_watchdog_parse_count(buf, got);
+        VATTR_IS_SUPPORTED(&va, va_data_size)) {
+        if (!garnet_watchdog_disk_strike_vnode_ok(
+                vnode_isreg(vp) != 0,
+                vnode_islnk(vp) != 0,
+                static_cast<uint32_t>(va.va_uid),
+                static_cast<uint32_t>(va.va_mode),
+                static_cast<uint64_t>(va.va_data_size))) {
+            status = WatchdogDiskStatus::Untrusted;
+        } else {
+            const size_t want = static_cast<size_t>(va.va_data_size);
+            uint8_t buf[kWatchdogDiskStrikeMaxBytes] {};
+            int resid = 0;
+            if (vn_rdwr(UIO_READ, vp, reinterpret_cast<caddr_t>(buf),
+                        static_cast<int>(want), 0, UIO_SYSSPACE, 0,
+                        vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0 &&
+                resid >= 0 && static_cast<size_t>(resid) <= want) {
+                *out = garnet_watchdog_parse_strike_record(buf, want - static_cast<size_t>(resid));
+                status = WatchdogDiskStatus::Present;
+            }
         }
     }
     vnode_close(vp, FREAD, ctx);
-    return strikes;
+    return status;
+}
+
+// Failed boots before this one, or 0 when the file is absent or cannot be read yet.
+uint32_t read_watchdog_disk_strikes(const char *currentSig) {
+    WatchdogStrikeRecord rec {};
+    (void)read_watchdog_disk_record(&rec);
+    return garnet_watchdog_prior_strikes(
+        rec, __atomic_load_n(&gWatchdogBootId, __ATOMIC_ACQUIRE), currentSig);
+}
+
+// Lets the recovery daemon mark which boot a strike belongs to. Uptime in nanoseconds at
+// driver start differs between boots; 0 is reserved for "no id".
+void publish_watchdog_boot_id(IOService *owner) {
+    uint32_t id = __atomic_load_n(&gWatchdogBootId, __ATOMIC_ACQUIRE);
+    if (id == 0u) {
+        uint64_t t = 0ull, ns = 0ull;
+        clock_get_uptime(&t);
+        absolutetime_to_nanoseconds(t, &ns);
+        uint32_t fresh = static_cast<uint32_t>(ns) | 1u;
+        if (__atomic_compare_exchange_n(&gWatchdogBootId, &id, fresh, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            id = fresh;
+        }
+    }
+    if (owner) {
+        char hex[9] {};
+        snprintf(hex, sizeof(hex), "%08x", id);
+        owner->setProperty("Garnet,WatchdogBootId", hex);
+    }
 }
 
 bool pci_owns_boot_console(IOPCIDevice *pci) {
@@ -621,6 +701,7 @@ IOService *garnet_driver_service_retained(void) {
 
 bool garnet_arm_boot_watchdog_once(IOService *owner) {
     ensure_driver_locks();
+    publish_watchdog_boot_id(owner);
     if (__atomic_load_n(&gWatchdogParkedThisBoot, __ATOMIC_ACQUIRE) != 0u) {
         return false;
     }
@@ -646,6 +727,9 @@ bool garnet_arm_boot_watchdog_once(IOService *owner) {
         char currentSig[kWatchdogSigMaxLen + 1u] {};
         (void)garnet_watchdog_format_build_sig(osVer, version, GARNET_KEXT_BUILD,
                                                currentSig, sizeof(currentSig));
+        const auto *bootArgs = static_cast<const boot_args *>(PE_state.bootArgs);
+        (void)garnet_watchdog_append_args_hash(currentSig, sizeof(currentSig),
+                                               bootArgs ? bootArgs->CommandLine : nullptr);
         strlcpy(gWatchdogCurrentSig, currentSig, sizeof(gWatchdogCurrentSig));
 
         const bool persistenceProven =
@@ -653,7 +737,7 @@ bool garnet_arm_boot_watchdog_once(IOService *owner) {
         __atomic_store_n(&gWatchdogPersistenceProven, persistenceProven ? 1u : 0u, __ATOMIC_RELEASE);
         const bool sigChanged = garnet_watchdog_build_sig_changed(storedSig, currentSig);
         const char *persistStr = persistenceProven ? "proven" : "unproven";
-        const uint32_t diskStrikes = (!persistenceProven && !wdBypass) ? read_watchdog_disk_strikes() : 0u;
+        const uint32_t diskStrikes = (!persistenceProven && !wdBypass) ? read_watchdog_disk_strikes(currentSig) : 0u;
         const uint32_t effectiveStored =
             garnet_watchdog_effective_count(stored, persistenceProven, diskStrikes);
 
@@ -736,8 +820,12 @@ bool garnet_arm_boot_watchdog_once(IOService *owner) {
     if (owner) {
         owner->setProperty("Garnet,WatchdogPersistence", persistenceProven ? "proven" : "unproven");
         if (sigSnap[0] != '\0') owner->setProperty("Garnet,WatchdogBuildSig", sigSnap);
+        const uint32_t gate = __atomic_load_n(&gWatchdogAccelGate, __ATOMIC_ACQUIRE);
         if (wdBypass) {
             owner->setProperty("Garnet,Watchdog", "bypassed");
+        } else if (gate == static_cast<uint32_t>(WatchdogAccelGate::Parked) ||
+                   gate == static_cast<uint32_t>(WatchdogAccelGate::TimedOut)) {
+            owner->setProperty("Garnet,Watchdog", "parked");
         } else if (standby) {
             owner->setProperty("Garnet,Watchdog", "standby");
         } else {
@@ -762,6 +850,12 @@ bool garnet_recheck_boot_watchdog_after_mount(IOService *owner) {
     if (wdBypass) {
         return true;
     }
+    // Also called when the PSP is brought up again after sleep. The boot decision is final by then,
+    // and refusing here would take the display away from a boot that only lost acceleration.
+    if (__atomic_load_n(&gWatchdogAccelGate, __ATOMIC_ACQUIRE) !=
+        static_cast<uint32_t>(WatchdogAccelGate::Pending)) {
+        return true;
+    }
 
     if (gWatchdogLock) IOLockLock(gWatchdogLock);
     if (__atomic_load_n(&gWatchdogParkedThisBoot, __ATOMIC_ACQUIRE) != 0u) {
@@ -777,9 +871,10 @@ bool garnet_recheck_boot_watchdog_after_mount(IOService *owner) {
     strlcpy(sigSnap, gWatchdogCurrentSig, sizeof(sigSnap));
     if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
 
-    // Read disk strikes outside gWatchdogLock now that /Library/Application Support/Garnet
-    // is mounted; park before any PSP/GMC/SMU/MES/SDMA/VCN/DCN/Metal bring-up if >= threshold.
-    const uint32_t diskStrikes = read_watchdog_disk_strikes();
+    // Read disk strikes outside gWatchdogLock. With embedded firmware nothing is mounted yet and
+    // this reads 0; garnet_watchdog_accel_gate_poll() decides later. Otherwise park before any
+    // PSP/GMC/SMU/MES/SDMA/VCN/DCN/Metal bring-up if >= threshold.
+    const uint32_t diskStrikes = read_watchdog_disk_strikes(sigSnap);
     if (!garnet_watchdog_should_park_after_mount(false, false, diskStrikes)) {
         return true;
     }
@@ -797,6 +892,58 @@ bool garnet_recheck_boot_watchdog_after_mount(IOService *owner) {
     }
     RDNA4LOG("watchdog: parked after rootfs mount before PSP/GPU bring-up (diskStrikes=%u)", diskStrikes);
     return false;
+}
+
+bool garnet_watchdog_accel_gate_open(void) {
+    return __atomic_load_n(&gWatchdogAccelGate, __ATOMIC_ACQUIRE) ==
+           static_cast<uint32_t>(WatchdogAccelGate::Open);
+}
+
+WatchdogAccelGate garnet_watchdog_accel_gate_poll(IOService *owner, uint32_t waitedMs, uint32_t budgetMs) {
+    const auto settled = static_cast<WatchdogAccelGate>(
+        __atomic_load_n(&gWatchdogAccelGate, __ATOMIC_ACQUIRE));
+    if (settled != WatchdogAccelGate::Pending) return settled;
+
+    uint32_t wdArg = 1u;
+    const bool bypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
+    const bool proven = (__atomic_load_n(&gWatchdogPersistenceProven, __ATOMIC_ACQUIRE) != 0u);
+    WatchdogDiskStatus status = WatchdogDiskStatus::NotMounted;
+    uint32_t prior = 0u;
+    if (!proven && !bypass) {
+        char sigSnap[kWatchdogSigMaxLen + 1u] {};
+        if (gWatchdogLock) IOLockLock(gWatchdogLock);
+        strlcpy(sigSnap, gWatchdogCurrentSig, sizeof(sigSnap));
+        if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+        WatchdogStrikeRecord rec {};
+        status = read_watchdog_disk_record(&rec);
+        prior = garnet_watchdog_prior_strikes(
+            rec, __atomic_load_n(&gWatchdogBootId, __ATOMIC_ACQUIRE), sigSnap);
+    }
+    const WatchdogAccelGate gate =
+        garnet_watchdog_accel_gate_step(proven, bypass, status, prior, waitedMs, budgetMs);
+    const char *gateName = garnet_watchdog_accel_gate_name(gate);
+    if (gate == WatchdogAccelGate::Pending) {
+        if (owner && waitedMs == 0u) owner->setProperty("Garnet,WatchdogGate", gateName);
+        return gate;
+    }
+    __atomic_store_n(&gWatchdogAccelGate, static_cast<uint32_t>(gate), __ATOMIC_RELEASE);
+
+    const char *source = proven ? "nvram" : (bypass ? "bypass" : garnet_watchdog_disk_status_name(status));
+    if (owner) {
+        // gWatchdogParkedThisBoot stays clear: it would make the primary framebuffer refuse to start.
+        if (gate != WatchdogAccelGate::Open) owner->setProperty("Garnet,Watchdog", "parked");
+        if (gate == WatchdogAccelGate::Parked) {
+            owner->setProperty("Garnet,WatchdogCount", static_cast<uint64_t>(prior), 32);
+            owner->setProperty("Garnet,WatchdogFailCount", static_cast<uint64_t>(prior), 32);
+        }
+        owner->setProperty("Garnet,WatchdogGateSource", source);
+        owner->setProperty("Garnet,WatchdogGateWaitMs", static_cast<uint64_t>(waitedMs), 32);
+        owner->setProperty("Garnet,WatchdogGate", gateName);
+    }
+    RDNA4LOG("watchdog: acceleration gate %s after %u ms (source=%s priorStrikes=%u uptime=%llu ms)",
+             gateName, waitedMs, source, prior,
+             static_cast<unsigned long long>(core_now_ns() / 1000000ull));
+    return gate;
 }
 
 bool garnet_park_boot_watchdog_nvram(void) {
@@ -1394,10 +1541,16 @@ bool GarnetDriver::start(IOService *provider) {
     garnet_boot_deadline_mark(kBootPhaseWebkit);
     garnet_webkit::install(this);
 
+    // Arm deterministic BootKC IOBSD resource-matching notification so deferred
+    // VFS work (webkit_mmap_hook, external firmware VFS loader, watchdog strikes)
+    // triggers immediately when bsd_init() publishes IOBSD and mounts root.
+    setupIobsdNotifier();
+
     garnet_boot_deadline_mark(kBootPhaseStagePsp);
     pspSosAlive = stagePSP();
     if (garnet_boot_watchdog_is_parked()) {
         RDNA4LOG("start: parked by post-mount boot watchdog before PSP/GPU/DCN bring-up");
+        teardownIobsdNotifier();
         garnet_webkit::uninstall();
         unmapBars();
         garnet_boot_deadline_disarm();
@@ -1411,6 +1564,7 @@ bool GarnetDriver::start(IOService *provider) {
     if (!firmwareReady) {
         RDNA4LOG("start: firmware unavailable — aborting bringup fail-closed");
         setProperty("Garnet,StartAbort", "firmware-unavailable");
+        teardownIobsdNotifier();
         garnet_webkit::uninstall();
         unmapBars();
         garnet_boot_deadline_disarm();
@@ -1425,6 +1579,7 @@ bool GarnetDriver::start(IOService *provider) {
 
     if (!assembleDeviceContext()) {
         RDNA4LOG("start: assembleDeviceContext failed");
+        teardownIobsdNotifier();
         garnet_webkit::uninstall();
         unmapBars();
         garnet_boot_deadline_disarm();
@@ -1628,6 +1783,7 @@ void GarnetDriver::stop(IOService *provider) {
     const bool leasesDrained = waitForDisplayLeasesAndReleasePrimary();
     publishDisplayPeer(rdna4peer::kStateStopped);
 
+    teardownIobsdNotifier();
     garnet_latebind::on_driver_stop();
     garnet_webkit::uninstall();
 
@@ -1658,6 +1814,7 @@ void GarnetDriver::stop(IOService *provider) {
 }
 
 void GarnetDriver::free(void) {
+    teardownIobsdNotifier();
     garnet_primary_fb_set_late_display_callback(nullptr);
     amdgpu::ip_dispatch_unregister_gpu(engineHandle);
     bringup.v030IpDispatchActive = false;
@@ -1896,5 +2053,153 @@ void GarnetDriver::quiesceThermalTelemetry() {
     while (__atomic_load_n(&telemRefreshing, __ATOMIC_SEQ_CST) != 0u) {
         if (spins++ < 100u) IODelay(10);
         else IOSleep(1);
+    }
+}
+
+// ---- BootKC deterministic IOBSD deferred-VFS notification ------------------
+namespace garnet_vfs {
+
+void notify_iobsd_published() {
+    __atomic_store_n(&gIobsdSignaled, 1u, __ATOMIC_RELEASE);
+    if (gIobsdWaitLock) {
+        IOLockLock(gIobsdWaitLock);
+        IOLockWakeup(gIobsdWaitLock, &gIobsdWakeEvent, /*oneThread=*/false);
+        IOLockUnlock(gIobsdWaitLock);
+    }
+}
+
+void wait_iobsd_or_sleep_ms(uint32_t ms) {
+    if (ms == 0u) return;
+    if (__atomic_load_n(&gIobsdSignaled, __ATOMIC_ACQUIRE) != 0u || !gIobsdWaitLock) {
+        IOSleep(ms);
+        return;
+    }
+    AbsoluteTime deadline = 0;
+    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+    IOLockLock(gIobsdWaitLock);
+    if (__atomic_load_n(&gIobsdSignaled, __ATOMIC_ACQUIRE) == 0u) {
+        (void)IOLockSleepDeadline(gIobsdWaitLock, &gIobsdWakeEvent, deadline, THREAD_UNINT);
+    }
+    IOLockUnlock(gIobsdWaitLock);
+}
+
+} // namespace garnet_vfs
+
+bool GarnetDriver::iobsdMatchingTrampoline(void *target, void *, IOService *, IONotifier *) {
+    auto *self = static_cast<GarnetDriver *>(target);
+    garnet_vfs::notify_iobsd_published();
+    if (!self) return true;
+    if (self->iobsdVfsGate.on_iobsd_published()) {
+        self->scheduleIobsdDeferredCall(0u);
+    }
+    return true;
+}
+
+void GarnetDriver::iobsdDeferredCallTrampoline(thread_call_param_t p0, thread_call_param_t) {
+    auto *self = static_cast<GarnetDriver *>(p0);
+    if (self) self->handleIobsdDeferredVfs();
+}
+
+void GarnetDriver::scheduleIobsdDeferredCall(uint32_t delayMs) {
+    if (iobsdVfsGate.is_stopping()) return;
+    thread_call_t call = __atomic_load_n(&iobsdDeferredCall, __ATOMIC_ACQUIRE);
+    if (!call) return;
+    if (__atomic_exchange_n(&iobsdCallPending, 1u, __ATOMIC_SEQ_CST) != 0u) return;
+    if (iobsdVfsGate.is_stopping()) {
+        __atomic_store_n(&iobsdCallPending, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (delayMs > 0u) {
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(delayMs, kMillisecondScale, &deadline);
+        (void)thread_call_enter_delayed(call, deadline);
+    } else {
+        (void)thread_call_enter(call);
+    }
+}
+
+void GarnetDriver::handleIobsdDeferredVfs() {
+    if (!iobsdVfsGate.enter_dispatch()) {
+        __atomic_store_n(&iobsdCallPending, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    const auto act = iobsdVfsGate.try_claim_once(garnet_vfs::root_mounted());
+    if (act == garnet_vfs::DeferredVfsAction::kRunOnce) {
+        garnet_webkit::retry_deferred(this);
+        setProperty("Garnet,IobsdVfsReady", true);
+        RDNA4LOG("vfs: IOBSD published and root mounted — deferred BootKC VFS work triggered");
+        __atomic_store_n(&iobsdCallPending, 0u, __ATOMIC_RELEASE);
+    } else if (act == garnet_vfs::DeferredVfsAction::kDeferUntilRootMounted) {
+        thread_call_t call = __atomic_load_n(&iobsdDeferredCall, __ATOMIC_ACQUIRE);
+        if (call && !iobsdVfsGate.is_stopping()) {
+            AbsoluteTime deadline = 0;
+            clock_interval_to_deadline(50u, kMillisecondScale, &deadline);
+            (void)thread_call_enter_delayed(call, deadline);
+        } else {
+            __atomic_store_n(&iobsdCallPending, 0u, __ATOMIC_RELEASE);
+        }
+    } else {
+        __atomic_store_n(&iobsdCallPending, 0u, __ATOMIC_RELEASE);
+    }
+    iobsdVfsGate.leave_dispatch();
+}
+
+void GarnetDriver::setupIobsdNotifier() {
+    ensure_driver_locks();
+    if (isStopping) return;
+    iobsdVfsGate.reset();
+    if (!iobsdVfsGate.mark_notifier_armed()) return;
+
+    if (!__atomic_load_n(&iobsdDeferredCall, __ATOMIC_ACQUIRE)) {
+        thread_call_t call = thread_call_allocate(&GarnetDriver::iobsdDeferredCallTrampoline, this);
+        if (!call) {
+            (void)iobsdVfsGate.begin_teardown();
+            return;
+        }
+        __atomic_store_n(&iobsdDeferredCall, call, __ATOMIC_RELEASE);
+    }
+
+    OSDictionary *matching = IOService::resourceMatching("IOBSD");
+    if (!matching) {
+        teardownIobsdNotifier();
+        return;
+    }
+    IONotifier *notifier = IOService::addMatchingNotification(
+        gIOPublishNotification, matching,
+        &GarnetDriver::iobsdMatchingTrampoline, this, nullptr, 0);
+    matching->release();
+    if (!notifier) {
+        teardownIobsdNotifier();
+        return;
+    }
+    __atomic_store_n(&iobsdNotifier, notifier, __ATOMIC_RELEASE);
+    if (iobsdVfsGate.is_stopping()) {
+        if (IONotifier *stale = __atomic_exchange_n(&iobsdNotifier, nullptr, __ATOMIC_ACQ_REL)) {
+            stale->remove();
+        }
+    }
+}
+
+void GarnetDriver::teardownIobsdNotifier() {
+    (void)iobsdVfsGate.begin_teardown();
+    if (IONotifier *n = __atomic_exchange_n(&iobsdNotifier, nullptr, __ATOMIC_ACQ_REL)) {
+        // IONotifier::remove() synchronously unregisters and releases its +1 retain.
+        n->remove();
+    }
+    thread_call_t call = __atomic_load_n(&iobsdDeferredCall, __ATOMIC_ACQUIRE);
+    if (call) {
+        for (uint32_t spins = 0u; spins < 2000u; ++spins) {
+            if (thread_call_cancel(call)) {
+                __atomic_store_n(&iobsdCallPending, 0u, __ATOMIC_RELEASE);
+            }
+            if (__atomic_load_n(&iobsdCallPending, __ATOMIC_ACQUIRE) == 0u &&
+                !iobsdVfsGate.has_in_flight()) {
+                break;
+            }
+            IOSleep(1);
+        }
+        (void)thread_call_cancel(call);
+        __atomic_store_n(&iobsdDeferredCall, nullptr, __ATOMIC_RELEASE);
+        thread_call_free(call);
     }
 }

@@ -116,6 +116,7 @@ typedef struct {
     pthread_mutex_t _tlWaitMu;
     NSMutableArray<RDNA4TimelineWaitEntry *> *_tlWaiters;
     BOOL _tlWaiterActive;
+    dispatch_queue_t _directWaitQueue;
     NSMutableArray<RDNA4ResidencySet *> *_residencySets;
     pthread_mutex_t _resMu;
     NSUInteger _gpuPriority;
@@ -178,6 +179,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     BOOL _hasIOSUploads;
     BOOL _followsSharedWait;
     BOOL _gpuRetireUnresolved;
+    _Atomic int _timelineRetireResult;
     dispatch_group_t _iosHandoff;
     dispatch_group_t _priorIOSurfaceHandoff;
     pthread_t _retireThread;
@@ -260,6 +262,10 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     uint32_t _pendingBarrierMask;
     uint32_t _pendingIndirectBarrierMask;
     BOOL _hasWork;
+    NSMapTable<NSNumber *, RDNA4Texture *> *_iosPlaneWriters;
+    NSMapTable<NSNumber *, NSNumber *> *_iosPlaneWriterSeq;
+    NSMapTable<RDNA4Texture *, NSNumber *> *_iosPlaneReaderSeq;
+    uint64_t _iosPlaneWriteSeq;
 }
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q;
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q retainedReferences:(BOOL)retained;
@@ -323,9 +329,15 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer * __strong *)bufOut offset:(NSUInteger *)offOut;
 - (void)rdna4IOWritten:(RDNA4Texture *)t;
 - (void)rdna4IOWritten:(RDNA4Texture *)t skipIoAccelPageon:(BOOL)skipPageon;
+- (void)rdna4NoteIOSPlaneWriter:(RDNA4Texture *)tex GM_OBJC_DIRECT;
+- (RDNA4Texture *)rdna4IOSPlaneWriterFor:(RDNA4Texture *)tex GM_OBJC_DIRECT;
+- (BOOL)rdna4IOSPlaneAliasSeqPendingFor:(RDNA4Texture *)tex GM_OBJC_DIRECT;
+- (void)rdna4MarkIOSPlaneAliasCopiedFor:(RDNA4Texture *)tex GM_OBJC_DIRECT;
 - (void)rdna4TrackResourceWrite:(id)obj;
 - (void)rdna4FlushEventWrites:(VkCommandBuffer)cmd GM_OBJC_DIRECT;
 - (BOOL)rdna4Finish:(NSError **)err;
+- (BOOL)rdna4WaitTimelineVal:(uint64_t)sigVal onComputeQueue:(BOOL)isCompute GM_OBJC_DIRECT;
+- (void)rdna4SetTimelineRetireResult:(int)result GM_OBJC_DIRECT;
 - (void)rdna4RetireCompleted GM_OBJC_DIRECT;
 - (void)rdna4RetireCompletedOnQueue:(dispatch_queue_t)queue GM_OBJC_DIRECT;
 - (void)rdna4PoolDone GM_OBJC_DIRECT;
@@ -683,7 +695,8 @@ GARNET_INTERNAL_EXTERN NSData *rdna4x_v5_build_compute_variant_json(const rdna4x
                                                                     const RDNA4StageState *st,
                                                                     id dev,
                                                                     BOOL wantPartialTg,
-                                                                    BOOL wantEmulatedSimd);
+                                                                    BOOL wantEmulatedSimd,
+                                                                  BOOL wantFolded);
 GARNET_INTERNAL_EXTERN NSData *rdna4x_v5_build_render_variant_json(const rdna4x_v5_runtime_facts_t *facts,
                                                                    uint32_t psoColorMask,
                                                                    const MTLPixelFormat psoColorFmts[8],

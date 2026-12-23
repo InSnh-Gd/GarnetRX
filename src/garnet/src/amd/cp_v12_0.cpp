@@ -249,7 +249,25 @@ void cp_configure_rs64_pcs(const DeviceContext &dev, const CPContext &cp) {
     }
 }
 
-void cp_program_legacy_rb0(const DeviceContext &dev, CPContext &cp) {
+kern_return_t cp_program_legacy_rb0(const DeviceContext &dev, CPContext &cp) {
+    if (cp.mqd_bus == 0ull) {
+        CP_LOG("legacy_rb0: refusing to arm with MQD base 0");
+        return kIOReturnNotReady;
+    }
+    kern_return_t r = cp_gfx_mqd_init(dev, cp);
+    if (r != kIOReturnSuccess) return r;
+    amdgpu_hdp_flush(dev);
+
+    // Program the GFX MQD base and control (VMID 0, privileged) before
+    // asserting CP_RB_ACTIVE so the legacy RB0 path never fetches from a zero
+    // or stale MQD address.
+    WREG32(dev, cp_reg(dev, CPRegs::CP_GFX_MQD_BASE_ADDR),
+           static_cast<uint32_t>(cp.mqd_bus & 0xFFFFFFFFull));
+    WREG32(dev, cp_reg(dev, CPRegs::CP_GFX_MQD_BASE_ADDR_HI),
+           static_cast<uint32_t>(cp.mqd_bus >> 32));
+    WREG32(dev, cp_reg(dev, CPRegs::CP_GFX_MQD_CONTROL),
+           kRegCP_GFX_MQD_CONTROL_DEFAULT);
+
     const uint32_t bufsz = order_base_2_u32(cp.ring_size_dwords) - 1u;
     uint32_t rbCntl = 0;
     rbCntl = REG_SET_FIELD(rbCntl, CP_RB0_CNTL, RB_BUFSZ, bufsz);
@@ -270,6 +288,7 @@ void cp_program_legacy_rb0(const DeviceContext &dev, CPContext &cp) {
     WREG32(dev, cp_reg(dev, CPRegs::CP_RB_DOORBELL_CONTROL), dbCtrl);
     WREG32(dev, cp_reg(dev, CPRegs::CP_RB_WPTR_DELAY), 0u);
     WREG32(dev, cp_reg(dev, CPRegs::CP_RB_ACTIVE), 1u);
+    return kIOReturnSuccess;
 }
 
 } // namespace
@@ -710,7 +729,8 @@ kern_return_t cp_init_full(DeviceContext &dev, GMCContext &gmc, CPContext &cp, b
 
     cp.legacy_rb = legacyRb;
     if (legacyRb) {
-        cp_program_legacy_rb0(dev, cp);
+        r = cp_program_legacy_rb0(dev, cp);
+        if (r != kIOReturnSuccess) return r;
     } else {
         r = cp_gfx_mqd_init(dev, cp);
         if (r != kIOReturnSuccess) return r;

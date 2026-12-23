@@ -15,6 +15,7 @@
 #include "garnet_vt_h265_encode.h"
 #include "garnet_vt_images.h"
 #include "garnet_vt_jpeg.h"
+#include "garnet_vt_level_pure.h"
 #include "garnet_vt_nal.h"
 #include "garnet_vt_reorder.h"
 #include "garnet_vt_session.h"
@@ -3760,6 +3761,190 @@ static void test_h264_idr_resize_and_inband_sps_pps(void) {
            mock.liveViews == 0 && mock.liveMemories == 0);
 }
 
+/* Decoders ignore NAL types they do not know: Dolby Vision RPU (62), SVC/MVC extensions, enhancement layers. */
+static void test_unknown_nal_units_are_ignored(void) {
+    uint8_t slice[256], sample[1024], out[1024];
+    uint32_t offsets[8], slices = 0;
+    size_t written = 0;
+    const size_t hevcBytes = build_hevc_slice(slice, sizeof(slice), 19, 0, 2, 0, false, false, 0, 0, 0, 0, false, false, 0);
+    static const uint8_t hevcTypes[] = {10, 22, 31, 41, 47, 48, 62, 63};
+    for (size_t i = 0; i < sizeof(hevcTypes); ++i) {
+        const uint8_t extra[8] = {(uint8_t)(hevcTypes[i] << 1), 1, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a};
+        size_t pos = append_avcc_nal(sample, 0, sizeof(sample), slice, hevcBytes);
+        pos = append_avcc_nal(sample, pos, sizeof(sample), extra, sizeof(extra));
+        assert(garnet_vt_pack_nal_sample('hvc1', 4, test_mem_sample_reader, sample, pos, out, sizeof(out), offsets, 8,
+                                         &written, &slices) == VK_SUCCESS);
+        assert(slices == 1 && written == hevcBytes + 4);
+        pos = append_avcc_nal(sample, 0, sizeof(sample), extra, sizeof(extra));
+        assert(!garnet_vt_nal_sample_mutates_dpb('hvc1', 4, test_mem_sample_reader, sample, pos));
+        assert(garnet_vt_pack_nal_sample('hvc1', 4, test_mem_sample_reader, sample, pos, out, sizeof(out), offsets, 8,
+                                         &written, &slices) != VK_SUCCESS);
+    }
+    const uint8_t layerOne[8] = {1u << 1, (1u << 3) | 1u, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a};
+    size_t pos = append_avcc_nal(sample, 0, sizeof(sample), slice, hevcBytes);
+    pos = append_avcc_nal(sample, pos, sizeof(sample), layerOne, sizeof(layerOne));
+    assert(garnet_vt_pack_nal_sample('hvc1', 4, test_mem_sample_reader, sample, pos, out, sizeof(out), offsets, 8,
+                                     &written, &slices) == VK_SUCCESS);
+    assert(slices == 1 && written == hevcBytes + 4);
+
+    const size_t avcBytes = build_h264_slice_local(slice, sizeof(slice), 3, 5, 2, 0, 0, 0, 0);
+    static const uint8_t avcTypes[] = {0, 14, 15, 19, 20, 24};
+    for (size_t i = 0; i < sizeof(avcTypes); ++i) {
+        const uint8_t extra[4] = {(uint8_t)(0x60u | avcTypes[i]), 1, 2, 3};
+        pos = append_avcc_nal(sample, 0, sizeof(sample), extra, sizeof(extra));
+        pos = append_avcc_nal(sample, pos, sizeof(sample), slice, avcBytes);
+        assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sample, pos, out, sizeof(out), offsets, 8,
+                                         &written, &slices) == VK_SUCCESS);
+        assert(slices == 1 && written == avcBytes + 4);
+        struct garnet_vt_h264_parameters *current = calloc(1, sizeof(*current));
+        struct garnet_vt_h264_inband_update *inband = calloc(1, sizeof(*inband));
+        assert(current && inband);
+        const VkResult inspected =
+            garnet_vt_h264_inspect_inband_sample(current, 4, test_mem_sample_reader, sample, pos, inband);
+        assert(inspected == VK_SUCCESS && !inband->hasParamSets && inband->hasIdr);
+        free(inband);
+        free(current);
+    }
+    const uint8_t partition[4] = {0x62u, 1, 2, 3};
+    pos = append_avcc_nal(sample, 0, sizeof(sample), partition, sizeof(partition));
+    assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sample, pos, out, sizeof(out), offsets, 8,
+                                     &written, &slices) != VK_SUCCESS);
+}
+
+/* AV1 decoders ignore reserved OBU types (0 and 9..14), in av1C and in temporal units. */
+static void test_av1_reserved_obus_are_ignored(void) {
+    static const uint8_t types[] = {0, 9, 10, 11, 12, 13, 14};
+    uint8_t seqObu[64], seqPayload[64];
+    size_t seqLen = 0;
+    const size_t seqObuLen = build_av1_seq_obu(seqObu, sizeof(seqObu), 320, 180, seqPayload, &seqLen);
+    struct garnet_vt_av1_parameters params, updated;
+    assert(garnet_vt_av1_parse_sequence(&params, seqPayload, seqLen) == VK_SUCCESS);
+    for (size_t i = 0; i < sizeof(types); ++i) {
+        const uint8_t reserved[] = {(uint8_t)((types[i] << 3) | 0x02u), 2, 0x5a, 0x5a};
+
+        uint8_t config[128] = {0x81, 0x08, 0x0c, 0x00};
+        size_t n = 4;
+        memcpy(config + n, reserved, sizeof(reserved));
+        n += sizeof(reserved);
+        memcpy(config + n, seqObu, seqObuLen);
+        n += seqObuLen;
+        struct garnet_vt_av1_parameters fromConfig;
+        const VkResult configResult = garnet_vt_av1_config(&fromConfig, config, n);
+        assert(configResult == VK_SUCCESS);
+
+        uint8_t tu[256];
+        size_t len = 0;
+        memcpy(tu + len, reserved, sizeof(reserved));
+        len += sizeof(reserved);
+        len += build_av1_frame_obu(tu + len, sizeof(tu) - len, true, 0, false, 320, 180);
+        memcpy(tu + len, reserved, sizeof(reserved));
+        len += sizeof(reserved);
+
+        const struct garnet_vt_av1_dpb dpb = {0};
+        struct garnet_vt_av1_tu_result summary = {0};
+        assert(garnet_vt_inspect_av1_tu(&params, tu, len, (VkExtent2D){320, 180}, &dpb, &summary) == VK_SUCCESS);
+        assert(summary.frameCount == 1);
+        struct garnet_vt_av1_native_plan plan;
+        uint32_t planCount = 0;
+        assert(garnet_vt_av1_plan_tu(&params, tu, len, (VkExtent2D){320, 180}, &dpb, &plan, 1, &planCount,
+                                     &updated) == VK_SUCCESS);
+        assert(planCount == 1);
+    }
+}
+
+/* Whichever job fails, every accepted frame is delivered exactly once: encoded, or abandoned with an error. */
+static void test_reorder_failure_delivers_every_frame_once(void) {
+    static const uint32_t codecs[] = {'avc1', 'hvc1', 'av01'};
+    for (size_t c = 0; c < 3; ++c) {
+        for (uint32_t maxB = 1; maxB <= GARNET_VT_REORDER_MAX_B; ++maxB) {
+            for (unsigned failAt = 0; failAt < 24; ++failAt) {
+                struct garnet_vt_reorder_queue q;
+                assert(garnet_vt_reorder_init(&q, codecs[c], maxB));
+                unsigned delivered[13] = {0}, pushed = 0, jobIndex = 0;
+                bool failed = false;
+                for (unsigned step = 1; step <= 13 && !failed; ++step) {
+                    struct garnet_vt_reorder_job jobs[GARNET_VT_REORDER_MAX_EMIT];
+                    uint32_t jobCount = 0;
+                    if (step <= 12) {
+                        const struct garnet_vt_reorder_input input = {
+                            .frame = (void *)(uintptr_t)step,
+                            .pts = {step, 60}, .duration = {1, 60}, .forceKey = step == 8,
+                        };
+                        assert(garnet_vt_reorder_push(&q, &input, jobs, &jobCount));
+                        pushed = step;
+                    } else {
+                        garnet_vt_reorder_flush(&q, jobs, &jobCount);
+                    }
+                    for (uint32_t i = 0; i < jobCount && !failed; ++i, ++jobIndex) {
+                        if (jobIndex == failAt) {
+                            void *frames[GARNET_VT_REORDER_MAX_ABANDON];
+                            const uint32_t count = garnet_vt_reorder_abandon(&q, jobs, i, jobCount, frames);
+                            for (uint32_t k = 0; k < count; ++k) ++delivered[(uintptr_t)frames[k]];
+                            failed = true;
+                        } else if (!jobs[i].av1HiddenAltref) {
+                            ++delivered[(uintptr_t)jobs[i].input.frame];
+                        }
+                    }
+                }
+                for (unsigned frame = 1; frame <= pushed; ++frame) assert(delivered[frame] == 1);
+            }
+        }
+    }
+}
+
+static struct garnet_vt_level_need level_need(uint32_t width, uint32_t height, uint32_t fps, uint32_t mbps,
+                                              uint32_t dpbFrames) {
+    return (struct garnet_vt_level_need){.width = width, .height = height, .fpsNumerator = fps, .fpsDenominator = 1,
+                                         .bitrate = (uint64_t)mbps * 1000000u, .dpbFrames = dpbFrames};
+}
+
+static void test_encoder_auto_level_is_the_lowest_sufficient(void) {
+    static const struct {
+        uint32_t width, height, fps, mbps, dpb;
+        StdVideoH264LevelIdc h264;
+        StdVideoH265LevelIdc h265;
+        StdVideoAV1Level av1;
+    } cases[] = {
+        {1280, 720, 30, 4, 2, STD_VIDEO_H264_LEVEL_IDC_3_1, STD_VIDEO_H265_LEVEL_IDC_3_1, STD_VIDEO_AV1_LEVEL_3_1},
+        {1920, 1080, 30, 8, 2, STD_VIDEO_H264_LEVEL_IDC_4_0, STD_VIDEO_H265_LEVEL_IDC_4_0, STD_VIDEO_AV1_LEVEL_4_0},
+        {1920, 1080, 60, 8, 2, STD_VIDEO_H264_LEVEL_IDC_4_2, STD_VIDEO_H265_LEVEL_IDC_4_1, STD_VIDEO_AV1_LEVEL_4_1},
+        {3840, 2160, 30, 20, 2, STD_VIDEO_H264_LEVEL_IDC_5_1, STD_VIDEO_H265_LEVEL_IDC_5_0, STD_VIDEO_AV1_LEVEL_5_0},
+        {3840, 2160, 60, 40, 2, STD_VIDEO_H264_LEVEL_IDC_5_2, STD_VIDEO_H265_LEVEL_IDC_5_1, STD_VIDEO_AV1_LEVEL_5_1},
+        /* Bitrate raises the level. */
+        {1920, 1080, 30, 30, 2, STD_VIDEO_H264_LEVEL_IDC_4_1, STD_VIDEO_H265_LEVEL_IDC_5_1, STD_VIDEO_AV1_LEVEL_5_0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const struct garnet_vt_level_need need =
+            level_need(cases[i].width, cases[i].height, cases[i].fps, cases[i].mbps, cases[i].dpb);
+        assert(garnet_vt_h264_auto_level(&need, true, STD_VIDEO_H264_LEVEL_IDC_6_2) == cases[i].h264);
+        assert(garnet_vt_h265_auto_level(&need, STD_VIDEO_H265_LEVEL_IDC_6_2) == cases[i].h265);
+        assert(garnet_vt_av1_auto_level(&need, STD_VIDEO_AV1_LEVEL_7_3) == cases[i].av1);
+    }
+    /* The High profile allows a quarter more bitrate than Main and Baseline. */
+    struct garnet_vt_level_need need = level_need(1920, 1080, 30, 22, 2);
+    assert(garnet_vt_h264_auto_level(&need, true, STD_VIDEO_H264_LEVEL_IDC_6_2) == STD_VIDEO_H264_LEVEL_IDC_4_0);
+    assert(garnet_vt_h264_auto_level(&need, false, STD_VIDEO_H264_LEVEL_IDC_6_2) == STD_VIDEO_H264_LEVEL_IDC_4_1);
+    /* The decoded picture buffer raises the level. */
+    need = level_need(1280, 720, 30, 4, 9);
+    assert(garnet_vt_h264_auto_level(&need, true, STD_VIDEO_H264_LEVEL_IDC_6_2) == STD_VIDEO_H264_LEVEL_IDC_4_0);
+    need = level_need(1920, 1080, 30, 8, 7);
+    assert(garnet_vt_h265_auto_level(&need, STD_VIDEO_H265_LEVEL_IDC_6_2) == STD_VIDEO_H265_LEVEL_IDC_5_0);
+    /* AV1 header rate counts the extra show_existing header of each reordered group. */
+    need = level_need(640, 360, 120, 2, 2);
+    assert(garnet_vt_av1_auto_level(&need, STD_VIDEO_AV1_LEVEL_7_3) == STD_VIDEO_AV1_LEVEL_3_1);
+    need.bFrames = 2;
+    assert(garnet_vt_av1_auto_level(&need, STD_VIDEO_AV1_LEVEL_7_3) == STD_VIDEO_AV1_LEVEL_4_0);
+    /* Unknown frame rate, or more than the device can signal: the device maximum. */
+    need = level_need(1280, 720, 0, 4, 2);
+    assert(garnet_vt_h264_auto_level(&need, true, STD_VIDEO_H264_LEVEL_IDC_5_2) == STD_VIDEO_H264_LEVEL_IDC_5_2);
+    assert(garnet_vt_h265_auto_level(&need, STD_VIDEO_H265_LEVEL_IDC_6_0) == STD_VIDEO_H265_LEVEL_IDC_6_0);
+    assert(garnet_vt_av1_auto_level(&need, STD_VIDEO_AV1_LEVEL_6_0) == STD_VIDEO_AV1_LEVEL_6_0);
+    need = level_need(3840, 2160, 60, 40, 2);
+    assert(garnet_vt_h264_auto_level(&need, true, STD_VIDEO_H264_LEVEL_IDC_4_1) == STD_VIDEO_H264_LEVEL_IDC_4_1);
+    assert(garnet_vt_h265_auto_level(&need, STD_VIDEO_H265_LEVEL_IDC_4_1) == STD_VIDEO_H265_LEVEL_IDC_4_1);
+    assert(garnet_vt_av1_auto_level(&need, STD_VIDEO_AV1_LEVEL_4_1) == STD_VIDEO_AV1_LEVEL_4_1);
+}
+
 int main(void) {
     test_h264_vui_hrd_and_scaling();
     puts("PASS 1/12 H.264 VUI HRD and custom scaling matrices");
@@ -3790,6 +3975,14 @@ int main(void) {
     puts("PASS 13/14 Screen Sharing pixel-rate, 4:4:4 probe, AV1 film grain meta, HEVC BLA+LTR & mid-stream resize");
     test_h264_idr_resize_and_inband_sps_pps();
     puts("PASS 14/14 H.264 IDR 360p->720p->360p resize, same-ID in-band SPS/PPS updates, and OOM rollback");
-    puts("ALL 14/14 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
+    test_unknown_nal_units_are_ignored();
+    puts("PASS 15/15 Reserved, unspecified and enhancement-layer NAL units are ignored");
+    test_av1_reserved_obus_are_ignored();
+    puts("PASS 16/16 Reserved AV1 OBU types are ignored");
+    test_reorder_failure_delivers_every_frame_once();
+    puts("PASS 17/17 A failed reorder job delivers every accepted frame exactly once");
+    test_encoder_auto_level_is_the_lowest_sufficient();
+    puts("PASS 18/18 Automatic encoder level is the lowest that holds the stream");
+    puts("ALL 18/18 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
     return 0;
 }

@@ -1098,7 +1098,345 @@ static void test_issue18_ios_timeout_quarantine_policy_and_source_pins(void) {
     free(cbuf);
 }
 
+static void test_managed_upload_rollback_on_helper_end_failure(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 32ull << 20);
+    gm_managed_mgr_t mmgr;
+    gm_managed_mgr_init(&mmgr, &dev, &pool, 8ull << 30);
+    gm_cmd_sched_t sched;
+    assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
+
+    gm_managed_buf_t b1, b2;
+    assert(gm_managed_buf_create(&mmgr, 128ull << 10, false, NULL, &b1) == VK_SUCCESS);
+    assert(gm_managed_buf_create(&mmgr, 128ull << 10, false, NULL, &b2) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mmgr, &b1, mv.mock_clock_ns) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mmgr, &b2, mv.mock_clock_ns) == VK_SUCCESS);
+
+    /* 1. Prepare + rollback restores drained dirty ranges, any_dirty_count, and clears managed_init_cmd. */
+    assert(gm_managed_did_modify_range(&mmgr, &b1, 0ull, 4096ull));
+    assert(gm_managed_did_modify_range(&mmgr, &b2, 8192ull, 4096ull));
+    assert(atomic_load(&mmgr.any_dirty_count) == 2u);
+
+    gm_cb_state_t cb1;
+    gm_cb_state_init(&cb1, 101ull, (VkCommandBuffer)(uintptr_t)0xA101u);
+    gm_cb_mark_global_managed_drain(&cb1);
+
+    gm_managed_upload_rollback_t rb;
+    gm_managed_upload_rollback_init(&rb);
+    uint32_t nup = gm_cmd_sched_prepare_managed_uploads_rb(
+        &sched, &cb1, (VkCommandBuffer)(uintptr_t)0xA102u, &rb);
+    assert(nup == 2u);
+    assert(cb1.managed_init_cmd == (VkCommandBuffer)(uintptr_t)0xA102u);
+    assert(atomic_load(&mmgr.any_dirty_count) == 0u);
+    assert(b1.dirty.count == 0u && b2.dirty.count == 0u);
+
+    /* Simulate a concurrent host modification to b1 and destruction of b2 before rollback. */
+    assert(gm_managed_did_modify_range(&mmgr, &b1, 16384ull, 4096ull));
+    assert(atomic_load(&mmgr.any_dirty_count) == 1u);
+    gm_managed_buf_destroy(&mmgr, &b2, 0ull);
+
+    uint32_t restored = gm_cmd_sched_rollback_managed_uploads(&sched, &cb1, &rb);
+    assert(restored == 1u); /* b1 restored; destroyed b2 skipped without UAF */
+    assert(cb1.managed_init_cmd == VK_NULL_HANDLE);
+    assert(atomic_load(&mmgr.any_dirty_count) == 1u);
+    assert(b1.dirty.count == 2u); /* [0, 4096) restored + [16384, 20480) preserved */
+
+    /* Next CB must observe and upload BOTH ranges on b1. */
+    gm_cb_state_t cb2;
+    gm_cb_state_init(&cb2, 102ull, (VkCommandBuffer)(uintptr_t)0xA103u);
+    assert(gm_cb_touch_managed(&cb2, &b1));
+    gm_managed_upload_rollback_init(&rb);
+    nup = gm_cmd_sched_prepare_managed_uploads_rb(
+        &sched, &cb2, (VkCommandBuffer)(uintptr_t)0xA104u, &rb);
+    assert(nup == 2u && atomic_load(&mmgr.any_dirty_count) == 0u);
+
+    /* 2. OOM fallback on rollback marks every live dual-copy buffer full-range dirty. */
+    rb.oom = true;
+    restored = gm_cmd_sched_rollback_managed_uploads(&sched, &cb2, &rb);
+    assert(restored == 1u);
+    assert(atomic_load(&mmgr.any_dirty_count) == 1u);
+    assert(b1.dirty.count == 1u);
+    const garnet_managed_range_t *r0 = garnet_managed_dirty_data(&b1.dirty);
+    assert(r0 && r0[0].offset == 0ull && r0[0].length == b1.length);
+
+    /* 3. Heap-spilled rollback (> GM_MANAGED_RB_INLINE_CAP ranges) restores cleanly without leaks. */
+    gm_managed_upload_rollback_init(&rb);
+    /* Drain initial full range first. */
+    nup = gm_cmd_sched_prepare_managed_uploads_rb(&sched, &cb2, (VkCommandBuffer)(uintptr_t)0xA105u, &rb);
+    assert(nup == 1u);
+    gm_managed_upload_rollback_destroy(&rb);
+    for (uint32_t i = 0u; i < 40u; ++i) {
+        assert(gm_managed_did_modify_range(&mmgr, &b1, (uint64_t)i * 2048ull, 512ull));
+    }
+    gm_managed_upload_rollback_init(&rb);
+    nup = gm_cmd_sched_prepare_managed_uploads_rb(&sched, &cb2, (VkCommandBuffer)(uintptr_t)0xA106u, &rb);
+    assert(nup >= 1u && atomic_load(&mmgr.any_dirty_count) == 0u);
+    restored = gm_cmd_sched_rollback_managed_uploads(&sched, &cb2, &rb);
+    assert(restored == nup && atomic_load(&mmgr.any_dirty_count) == 1u);
+
+    gm_cb_state_destroy(&cb1);
+    gm_cb_state_destroy(&cb2);
+    gm_managed_buf_destroy(&mmgr, &b1, 0ull);
+    gm_cmd_sched_destroy(&sched);
+    gm_managed_mgr_destroy(&mmgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_standin_iosurface_plane_alias_key_and_dedupe(void) {
+    /* IOSurface plane alias keys: zero ios_id collapses to 0; high-bit ios_id keeps
+     * full 32-bit width without clobbering distinct planes. */
+    assert(gm_ios_plane_alias_key(0u, 0u) == 0ull);
+    assert(gm_ios_plane_alias_key(0u, 3u) == 0ull);
+    assert(gm_ios_plane_alias_key(1u, 0u) == 0x0000000100000000ull);
+    assert(gm_ios_plane_alias_key(1u, 2u) == 0x0000000100000002ull);
+    assert(gm_ios_plane_alias_key(0x80000000u, 0u) == 0x8000000000000000ull);
+    assert(gm_ios_plane_alias_key(0x80000000u, 0xFFFFFFFFu) == 0x80000000FFFFFFFFull);
+    assert(gm_ios_plane_alias_key(0xFFFFFFFFu, 0xFFFFFFFFu) == UINT64_MAX);
+    assert(gm_ios_plane_alias_key(1u, 0u) != gm_ios_plane_alias_key(1u, 1u));
+    assert(gm_ios_plane_alias_key(1u, 0u) != gm_ios_plane_alias_key(2u, 0u));
+
+    /* Standin alias compatibility: matching distinct wrappers over same (ios, plane). */
+    int ta = 1, tb = 2;
+    const uint32_t fmt = GM_PF_RGBA8Unorm;
+    assert(gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    /* Self-alias, null, distinct plane, mismatched geometry/format fail closed. */
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, NULL, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 1u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1280u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, GM_PF_BGRA8Unorm));
+    /* ioaccel_vram, Class 2 _vsOwned, _iosLinear, missing IOSurface/VkImage rejected. */
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, true, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, true, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, true, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        false, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, true, false, false, false, 1920u, 1080u, fmt));
+    assert(!gm_ios_standin_alias_copy_compatible(
+        true, 42u, 0u, &ta, true, false, false, false, 1920u, 1080u, fmt,
+        true, 42u, 0u, &tb, false, false, false, false, 1920u, 1080u, fmt));
+
+    /* Writeback dedupe: last writer per plane kept; distinct planes of same IOSurface kept. */
+    const uint64_t k_ios42_p0 = gm_ios_plane_alias_key(42u, 0u);
+    const uint64_t k_ios42_p1 = gm_ios_plane_alias_key(42u, 1u);
+    const uint64_t k_ios99_p0 = gm_ios_plane_alias_key(99u, 0u);
+    /* Sequence A(p0) -> B(p0) -> C(p1): A skipped, B and C kept. */
+    const uint64_t seq1[3] = { k_ios42_p0, k_ios42_p0, k_ios42_p1 };
+    assert(!gm_ios_writeback_dedupe_last_wins(seq1, 3u, 0u));
+    assert(gm_ios_writeback_dedupe_last_wins(seq1, 3u, 1u));
+    assert(gm_ios_writeback_dedupe_last_wins(seq1, 3u, 2u));
+    /* Sequence A(p0) -> B(p0) -> A(p0) -> C(other): only final A kept. */
+    const uint64_t seq2[4] = { k_ios42_p0, k_ios42_p0, k_ios42_p0, k_ios99_p0 };
+    assert(!gm_ios_writeback_dedupe_last_wins(seq2, 4u, 0u));
+    assert(!gm_ios_writeback_dedupe_last_wins(seq2, 4u, 1u));
+    assert(gm_ios_writeback_dedupe_last_wins(seq2, 4u, 2u));
+    assert(gm_ios_writeback_dedupe_last_wins(seq2, 4u, 3u));
+    /* Same IOSurface different planes both kept; zero key never wins/never skipped. */
+    const uint64_t seq3[4] = { k_ios42_p0, k_ios42_p1, 0ull, k_ios42_p1 };
+    assert(gm_ios_writeback_dedupe_last_wins(seq3, 4u, 0u));
+    assert(!gm_ios_writeback_dedupe_last_wins(seq3, 4u, 1u));
+    assert(!gm_ios_writeback_dedupe_last_wins(seq3, 4u, 2u));
+    assert(gm_ios_writeback_dedupe_last_wins(seq3, 4u, 3u));
+    assert(!gm_ios_writeback_dedupe_last_wins(NULL, 3u, 0u));
+    assert(!gm_ios_writeback_dedupe_last_wins(seq1, 3u, 3u));
+
+    /* Cross-unit source wiring: CB lazily allocates writer maps only when a standin IOSurface
+     * is written, notes writers in rdna4IOWritten:, and clears alias state on pool teardown. */
+    FILE *cbFp = fopen("../garnet_command_buffer.m", "rb");
+    if (!cbFp) cbFp = fopen("src/garnet-metal/garnet_command_buffer.m", "rb");
+    assert(cbFp != NULL);
+    assert(fseek(cbFp, 0, SEEK_END) == 0);
+    long cbLen = ftell(cbFp);
+    assert(cbLen > 0);
+    rewind(cbFp);
+    char *cbBuf = (char *)malloc((size_t)cbLen + 1u);
+    assert(cbBuf != NULL);
+    assert(fread(cbBuf, 1u, (size_t)cbLen, cbFp) == (size_t)cbLen);
+    cbBuf[cbLen] = '\0';
+    fclose(cbFp);
+    assert(strstr(cbBuf, "[self rdna4NoteIOSPlaneWriter:root]") != NULL);
+    assert(strstr(cbBuf, "gm_ios_writeback_dedupe_last_wins(") != NULL);
+    assert(strstr(cbBuf, "rdna4IOSPlaneWriterFor:") != NULL);
+    assert(strstr(cbBuf, "_iosPlaneWriters = nil;") != NULL);
+    free(cbBuf);
+
+    FILE *texFp = fopen("../garnet_textures.m", "rb");
+    if (!texFp) texFp = fopen("src/garnet-metal/garnet_textures.m", "rb");
+    assert(texFp != NULL);
+    assert(fseek(texFp, 0, SEEK_END) == 0);
+    long texLen = ftell(texFp);
+    assert(texLen > 0);
+    rewind(texFp);
+    char *texBuf = (char *)malloc((size_t)texLen + 1u);
+    assert(texBuf != NULL);
+    assert(fread(texBuf, 1u, (size_t)texLen, texFp) == (size_t)texLen);
+    texBuf[texLen] = '\0';
+    fclose(texFp);
+    assert(strstr(texBuf, "[cb rdna4IOSPlaneWriterFor:root]") != NULL);
+    assert(strstr(texBuf, "gm_ios_standin_alias_copy_compatible(") != NULL);
+    assert(strstr(texBuf, "gm_ios_emit_standin_alias_copy(") != NULL);
+    assert(strstr(texBuf, "vk.cmd_copy_image(") != NULL || strstr(texBuf, "cmd_copy_image(") != NULL);
+    free(texBuf);
+}
+
+static VkResult g_forced_submit_result;
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_forced_queue_submit(
+    VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {
+    if (g_forced_submit_result != VK_SUCCESS) return g_forced_submit_result;
+    return g_real_mock_queue_submit(q, count, submits, fence);
+}
+
+/* A failed vkQueueSubmit must not leave a timeline value that nothing will signal. */
+static void test_failed_submit_leaves_no_unsignaled_timeline_value(void) {
+    static const VkResult results[] = {
+        VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+        VK_ERROR_DEVICE_LOST, VK_ERROR_UNKNOWN,
+    };
+    for (unsigned i = 0u; i < sizeof(results) / sizeof(results[0]); ++i) {
+        const bool unchanged = i < 2u;
+        mock_vk_state_t mv;
+        mock_vk_init(&mv);
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        g_real_mock_queue_submit = vk.queue_submit;
+        vk.queue_submit = mock_forced_queue_submit;
+        mock_vk_fill_platform(&mv, &plat);
+
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 32ull << 20);
+        gm_managed_mgr_t mmgr;
+        gm_managed_mgr_init(&mmgr, &dev, &pool, 8ull << 30);
+        gm_cmd_sched_t sched;
+        assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
+
+        gm_cb_state_t failed, next;
+        gm_cb_state_init(&failed, 1u, (VkCommandBuffer)(uintptr_t)0x1000u);
+        gm_cb_state_init(&next, 2u, (VkCommandBuffer)(uintptr_t)0x2000u);
+
+        g_forced_submit_result = results[i];
+        assert(gm_cmd_sched_submit(&sched, &failed) == results[i]);
+        assert(failed.status == GM_CB_STATUS_ERROR);
+        assert(failed.signal_val == 0ull);
+        assert(failed.submit_indeterminate == !unchanged);
+        assert(gm_vk_is_quarantined(&dev) == !unchanged);
+
+        g_forced_submit_result = VK_SUCCESS;
+        if (unchanged) {
+            assert(atomic_load(&sched.gfx_signal_seq) == 0ull);
+            assert(gm_cmd_sched_submit(&sched, &next) == VK_SUCCESS);
+            assert(next.signal_val == 1ull);
+            assert(gm_cmd_sched_complete_up_to(&sched, &next) == 1u);
+        } else {
+            /* Rejected before reaching the queue, so its own state is known. */
+            assert(gm_cmd_sched_submit(&sched, &next) == results[i]);
+            assert(next.signal_val == 0ull);
+            assert(!next.submit_indeterminate);
+        }
+
+        gm_cb_state_destroy(&failed);
+        gm_cb_state_destroy(&next);
+        gm_cmd_sched_destroy(&sched);
+        gm_managed_mgr_destroy(&mmgr);
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mock_vk_destroy(&mv);
+    }
+}
+
+/* The upload path of a queue that submits for itself (Metal 4). */
+static void test_external_managed_upload(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 32ull << 20);
+    gm_managed_mgr_t mgr;
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    gm_managed_buf_t buf;
+    assert(gm_managed_buf_create(&mgr, 1ull << 20, false, NULL, &buf) == VK_SUCCESS);
+    assert(buf.managed_dual);
+    const VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0x1000u;
+    const uint32_t copies = mv.copy_buf_calls;
+    gm_managed_external_upload_t up;
+    VkSemaphore sem = VK_NULL_HANDLE;
+    uint64_t value = 0ull;
+
+    assert(gm_managed_did_modify_range(&mgr, &buf, 0ull, 4096ull));
+    assert(gm_managed_external_upload_begin(&up, &dev, &mgr, &pool, cmd, true) == 1u);
+    assert(mv.copy_buf_calls == copies + 1u);
+    assert(up.signal_val == 1ull && up.serial != 0ull);
+    assert(atomic_load(&buf.last_use_serial) == up.serial);
+    assert(pthread_mutex_trylock(&mgr.submit_mu) != 0);
+    /* A failed submission leaves the ranges dirty and publishes nothing. */
+    gm_managed_external_upload_end(&up, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(buf.dirty.count == 1u && atomic_load(&mgr.any_dirty_count) == 1u);
+    assert(atomic_load(&mgr.managed_upload) == 0ull && atomic_load(&mgr.prep_active) == 0u);
+    assert(!gm_managed_prior_upload_wait(&dev, &mgr, false, &sem, &value));
+
+    assert(gm_managed_external_upload_begin(&up, &dev, &mgr, &pool, cmd, true) == 1u);
+    gm_managed_external_upload_end(&up, VK_SUCCESS);
+    assert(buf.dirty.count == 0u && atomic_load(&mgr.any_dirty_count) == 0u);
+    /* Only the other queue has to wait, and only until the value is reached. */
+    assert(!gm_managed_prior_upload_wait(&dev, &mgr, true, &sem, &value));
+    assert(gm_managed_prior_upload_wait(&dev, &mgr, false, &sem, &value));
+    assert(sem == mgr.managed_timeline && value == 1ull);
+    gm_memory_pool_complete_serial(&pool, up.serial);
+
+    assert(gm_managed_external_upload_begin(&up, &dev, &mgr, &pool, cmd, false) == 0u);
+    assert(up.serial == 0ull && up.signal_val == 0ull);
+    gm_managed_external_upload_end(&up, VK_SUCCESS);
+
+    gm_managed_buf_destroy(&mgr, &buf, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
+    test_external_managed_upload();
+    test_failed_submit_leaves_no_unsignaled_timeline_value();
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
     test_v021_sched_peek_oldest_and_over256_managed_drain();
@@ -1111,6 +1449,28 @@ int main(void) {
     test_commit_and_hold_and_wait_sched_pins();
     test_present_drawable_iosurface_handoff_plan();
     test_issue18_ios_timeout_quarantine_policy_and_source_pins();
+    test_managed_upload_rollback_on_helper_end_failure();
+    test_standin_iosurface_plane_alias_key_and_dedupe();
+    {
+        /* WindowServer must bypass the coalesced shared timeline waiter; non-WS uses it when ready. */
+        assert(garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 0, 1ull, 0) == 1);
+        assert(garnet_qp_can_use_timeline_waiter(1, 1, 1, 1, 0, 1ull, 0) == 0);
+        assert(garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 0, 1ull, 1) == 0);
+        assert(garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 1, 1ull, 0) == 0);
+        assert(garnet_qp_can_use_timeline_waiter(1, 1, 1, 0, 0, 0ull, 0) == 0);
+        assert(garnet_qp_can_use_timeline_waiter(0, 1, 1, 0, 0, 1ull, 0) == 0);
+        assert(garnet_qp_can_use_timeline_waiter(1, 0, 1, 0, 0, 1ull, 0) == 0);
+        assert(garnet_qp_can_use_timeline_waiter(1, 1, 0, 0, 0, 1ull, 0) == 0);
+
+        /* Timeline entry disposition: completed entries always succeed; timeout fails >= head; hard errors drain all. */
+        assert(garnet_qp_tl_entry_action(0, 0, 5ull, 5ull, 5ull) == 1);
+        assert(garnet_qp_tl_entry_action(0, 0, 5ull, 4ull, 5ull) == 0);
+        assert(garnet_qp_tl_entry_action(-2, 1, 5ull, 3ull, 3ull) == 1);
+        assert(garnet_qp_tl_entry_action(-2, 1, 5ull, 3ull, 4ull) == 0);
+        assert(garnet_qp_tl_entry_action(-2, 1, 5ull, 3ull, 5ull) == 2);
+        assert(garnet_qp_tl_entry_action(-2, 1, 5ull, 3ull, 6ull) == 2);
+        assert(garnet_qp_tl_entry_action(-4, 0, 5ull, 3ull, 4ull) == 2);
+    }
     puts("PASS test-core-command-sched");
     return 0;
 }

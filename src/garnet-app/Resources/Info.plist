@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.0</string>
+	<string>0.4.0</string>
 	<key>CFBundleVersion</key>
-	<string>30000</string>
+	<string>40000</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -29,7 +29,7 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>GarnetDisplayVersion</key>
-	<string>0.3.0-alpha.0</string>
+	<string>0.4.0-alpha</string>
 	<key>GarnetChannel</key>
 	<string>cutting-edge</string>
 </dict>

@@ -15,7 +15,7 @@ On macOS 26.x (`25G332` verified baseline), `com.apple.iokit.IOPCIFamily` (`726.
 PCI device BAR ranges, upstream PCIe switch windows, and host-bridge PFM64 decode apertures are sized and committed once during `[ PCI configuration begin ]`. Resizing or relocating an active GPU BAR after `IOPCIFamily` enumeration risks MMIO decode conflicts, upstream bridge aperture invalidation, and stale `IOMemoryDescriptor` or DMA mappings. Garnet avoids hot relocation with a three-part handoff:
 
 1. Motherboard BIOS enables `Above 4G Decoding` and `Re-Size BAR Support` to provide a 64-bit host-bridge PFM64 window.
-2. OpenCore passes the firmware-sized BAR through with `ResizeAppleGpuBars = -1` and `ResizeGpuBars = -1`.
+2. OpenCore passes the firmware-sized BAR through with `Booter -> Quirks -> ResizeAppleGpuBars = -1` and (when this firmware-side quirk is needed) `UEFI -> Quirks -> ResizeGpuBars = -1`. These are separate keys in separate OpenCore sections; do not place `ResizeGpuBars` under `Booter`.
 3. `GarnetPCIBarCompat.kext` preserves the full 64-bit BAR0 `IOPCIRange` inside `probeBaseAddressRegister` on first enumeration and restores the 17-byte prologue in `_antimain` on unload.
 
 ## 2. Build staging and OpenCore integration
@@ -28,7 +28,7 @@ PCI device BAR ranges, upstream PCIe switch windows, and host-bridge PFM64 decod
 ### OpenCore `config.plist` requirements
 
 1. Under `Kernel -> Add`, an AuxKC (`/Library/Extensions`) installation only needs an enabled `GarnetPCIBarCompat.kext` entry so it prelinks into `BootKernelExtensions` and runs `kmod_start` before `[ PCI configuration begin ]`. In Full SIP BootKC mode (`EFI/OC/Kexts/`), keep `GarnetPCIBarCompat.kext` ordered before `Garnet.kext` and `GarnetAccel.kext`.
-2. Under `Booter -> Quirks`, set `ResizeAppleGpuBars = -1` (preserving the firmware-sized BAR0 instead of clamping to 256 MiB or 1 GiB), `ResizeGpuBars = -1`, and `IncreasePciBarSize = False`.
+2. Under `Booter -> Quirks`, set `ResizeAppleGpuBars = -1` (preserving the firmware-sized BAR0 instead of clamping to 256 MiB or 1 GiB). If the firmware requires OpenCore's UEFI-side ReBAR quirk, set the separate `UEFI -> Quirks -> ResizeGpuBars = -1`. Keep `IncreasePciBarSize = False` in its actual `Kernel -> Quirks` location.
 3. Under `NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82 -> boot-args`, remove `npci=0x2000`. `garnet-full-bar` defaults ON in `Garnet.kext`, so no boot-arg is required; pass `garnet-full-bar=0` as a kill-switch to force 256 MiB Small-BAR.
 
 ### Independent disable and recovery
@@ -43,6 +43,10 @@ PCI device BAR ranges, upstream PCIe switch windows, and host-bridge PFM64 decod
 - Manually set `Booter -> Quirks -> ResizeAppleGpuBars = 0` (leaving `UEFI -> Quirks -> ResizeGpuBars` untouched for dual-boot, or pass `garnet-full-bar=0`) to recover in standard 256 MiB Small-BAR mode. Any BAR at or below 1 GiB falls through to unmodified Apple `probeBaseAddressRegister`.
 
 ## 3. Fail-closed validation and invariants
+
+### Firmware setting scope
+
+`UEFI -> Quirks -> ResizeGpuBars = 13` is an experimental comparison setting for firmware testing only (OpenCore's encoding maps `13` to 8 GiB) and is not part of Garnet's supported Full-BAR recipe. No bare-metal result in this repository validates that setting. The macOS-facing key is `Booter -> Quirks -> ResizeAppleGpuBars`; Garnet uses `-1` (preserve the firmware-sized aperture) and `0` (256 MiB Small-BAR fallback). Do not put `13` in `ResizeAppleGpuBars`, and do not place `ResizeGpuBars` under `Booter`. Garnet keeps Small-BAR GTT/staging operation and fails closed when a Full-BAR descriptor cannot be safely established.
 
 Every precondition failure leaves `IOPCIFamily` unpatched (zero writes) or tail-calls unmodified Apple `probeBaseAddressRegister` (`passthrough`):
 

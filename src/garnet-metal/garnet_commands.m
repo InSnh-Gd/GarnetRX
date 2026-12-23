@@ -385,6 +385,17 @@ GARNET_INTERNAL void rdna4_event_propagate_gpu_signal_async(id ev, uint64_t targ
     RDNA4EventTimelineBox *box = rdna4_event_get_box(ev);
     if (!box || box->_handle == 0u || !RDNA4R.timelineSync.capable) return;
 
+    uint64_t roVal = 0ull;
+    if (gm_timeline_sync_try_read_ro(&RDNA4R.timelineSync, box->_handle, &roVal) && roVal >= target) {
+        atomic_fetch_add_explicit(&RDNA4R.timelineSync.ro_query_hits, 1ull, memory_order_relaxed);
+        rdna4_event_note_observed_val(box, roVal);
+        if ([(id<MTLSharedEvent>)ev signaledValue] < roVal) {
+            [(id<MTLSharedEvent>)ev setSignaledValue:roVal];
+        }
+        rdna4_schedule_kick();
+        return;
+    }
+
     if (RDNA4R.timelineSync.async_capable) {
         rdna4_tl_shared_prop_ctx_t *ctx = (rdna4_tl_shared_prop_ctx_t *)calloc(1u, sizeof(*ctx));
         if (ctx) {
@@ -1304,9 +1315,44 @@ static void gm_init_no_tl_batch(void) {
     const BOOL batchDisabled = g_noTlBatchCached;
     VkSemaphore sem = isCompute ? _sched.compute_timeline : _sched.gfx_timeline;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-    if (batchDisabled || !RDNA4R.ok || sigVal == 0ull || sem == VK_NULL_HANDLE ||
-        !vk->wait_semaphores || !vk->get_semaphore_counter_value) {
+    const int canUseWaiter = RDNA4R.ok && garnet_qp_can_use_timeline_waiter(
+        sem != VK_NULL_HANDLE,
+        vk->wait_semaphores != NULL,
+        vk->get_semaphore_counter_value != NULL,
+        rdna4_is_ws() ? 1 : 0,
+        0,
+        sigVal,
+        batchDisabled ? 1 : 0);
+    if (!canUseWaiter) {
         dispatch_queue_t retireQ = gm_cb_retire_dispatch_queue();
+        if (sigVal != 0ull) {
+            /* Keep blocking timeline waits off the process-wide serial retireQ so multiple
+             * WindowServer / direct-wait queues never head-of-line block or deadlock each
+             * other's completion handlers while still preserving per-queue FIFO order. */
+            dispatch_queue_t waitQ = nil;
+            pthread_mutex_lock(&_tlWaitMu);
+            if (!_directWaitQueue) {
+                dispatch_queue_attr_t attr = rdna4_is_ws()
+                    ? dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                                              QOS_CLASS_USER_INTERACTIVE, 0)
+                    : DISPATCH_QUEUE_SERIAL;
+                _directWaitQueue = dispatch_queue_create("org.garnet.metal.direct-wait", attr);
+            }
+            waitQ = _directWaitQueue;
+            pthread_mutex_unlock(&_tlWaitMu);
+            if (waitQ) {
+                dispatch_async(waitQ, ^{
+                    @autoreleasepool {
+                        BOOL ok = [cb rdna4WaitTimelineVal:sigVal onComputeQueue:isCompute];
+                        [cb rdna4SetTimelineRetireResult:ok ? 1 : -1];
+                        dispatch_async(retireQ, ^{
+                            [cb rdna4RetireCompletedOnQueue:retireQ];
+                        });
+                    }
+                });
+                return;
+            }
+        }
         dispatch_async(retireQ, ^{
             [cb rdna4RetireCompletedOnQueue:retireQ];
         });
@@ -1358,6 +1404,7 @@ static void gm_init_no_tl_batch(void) {
                         rdna4_quarantine(self, cr);
                         r = cr;
                     } else if (cr != VK_SUCCESS || curVal < headVal) {
+                        if (cr != VK_SUCCESS) curVal = 0ull;
                         VkSemaphoreWaitInfo wi = {
                             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
                             .semaphoreCount = 1u,
@@ -1370,13 +1417,20 @@ static void gm_init_no_tl_batch(void) {
                             rdna4_quarantine(self, r);
                         } else if (r == VK_SUCCESS || r == VK_TIMEOUT) {
                             uint64_t afterVal = 0ull;
-                            if (vk->get_semaphore_counter_value(RDNA4R.dev, headSem, &afterVal) == VK_SUCCESS &&
-                                afterVal > curVal) {
+                            VkResult afterRes = vk->get_semaphore_counter_value(RDNA4R.dev, headSem, &afterVal);
+                            if (afterRes == VK_ERROR_DEVICE_LOST) {
+                                rdna4_quarantine(self, afterRes);
+                                r = afterRes;
+                            } else if (afterRes == VK_SUCCESS && afterVal > curVal) {
                                 curVal = afterVal;
                             }
-                            if (r == VK_SUCCESS && headVal > curVal) curVal = headVal;
                         }
                     }
+                }
+
+                if (r == VK_SUCCESS && curVal < headVal) {
+                    /* Treat SUCCESS without counter progress as timeout instead of faking completion. */
+                    r = VK_TIMEOUT;
                 }
 
                 NSMutableArray<RDNA4TimelineWaitEntry *> *ready = [NSMutableArray array];
@@ -1388,6 +1442,7 @@ static void gm_init_no_tl_batch(void) {
                     if (e->_sem != headSem) {
                         if (waitInt != 0 && !isTimeout) {
                             /* Hard error / device lost: drain queued waiters so callers never hang. */
+                            [e->_cb rdna4SetTimelineRetireResult:-1];
                             [ready addObject:e];
                             [self->_tlWaiters removeObjectAtIndex:0u];
                             continue;
@@ -1396,6 +1451,7 @@ static void gm_init_no_tl_batch(void) {
                     }
                     int act = garnet_qp_tl_entry_action(waitInt, isTimeout, headVal, curVal, e->_val);
                     if (act == 1 || act == 2) {
+                        [e->_cb rdna4SetTimelineRetireResult:(act == 1) ? 1 : -1];
                         [ready addObject:e];
                         [self->_tlWaiters removeObjectAtIndex:0u];
                     } else {

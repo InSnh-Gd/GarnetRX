@@ -172,8 +172,8 @@ static uint32_t gm_bytes_pool_reap_locked(gm_bytes_pool_t *pool, uint64_t comple
             *pp = c->next;
             c->retire_serial = 0ull;
             if (c->mem.is_device_local) {
-                /* Never retain BAR0 OOM-spill chunks in free_list: each alloc on a
-                 * device-local chunk pays a PCIe WC readback flush, so destroy once
+                /* Never retain BAR0 OOM-spill chunks in free_list: BAR0 WC chunks incur
+                 * slower CPU writes and a submit-boundary PCIe WC drain, so destroy once
                  * GPU finishes and let subsequent CBs return to HOST_CACHED GTT. */
                 if (pool->cached_bytes >= c->size) pool->cached_bytes -= c->size;
                 else pool->cached_bytes = 0ull;
@@ -434,8 +434,12 @@ bool gm_bytes_ring_alloc(gm_bytes_ring_t *ring,
     uint64_t off = ring->cur_offset;
     uint8_t *dst = (uint8_t *)ring->cur_chunk->mapped + off;
     memcpy(dst, bytes, (size_t)len);
-    if (ring->cur_chunk->mem.is_device_local && ring->pool && ring->pool->vkd) {
-        gm_bar0_wc_flush_after_memset(ring->pool->vkd, dst, (size_t)len);
+    if (ring->cur_chunk->mem.is_device_local) {
+        if (!ring->bar0_dirty && ring->pool && ring->pool->vkd) {
+            (void)gm_vk_note_hic_host_write(ring->pool->vkd);
+        }
+        ring->bar0_dirty = true;
+        ring->bar0_last_ptr = dst;
     }
     ring->cur_offset = off + aligned;
     ring->bytes_allocated += aligned;
@@ -449,6 +453,22 @@ bool gm_bytes_ring_alloc(gm_bytes_ring_t *ring,
         out_slice->size = len;
         out_slice->aligned_size = aligned;
         out_slice->mapped = dst;
+    }
+    return true;
+}
+
+bool gm_bytes_ring_flush_bar0_if_dirty(gm_bytes_ring_t *ring) {
+    if (!ring || !ring->bar0_dirty) return false;
+    void *ptr = ring->bar0_last_ptr;
+    gm_vk_device_t *vkd = (ring->pool && ring->pool->vkd) ? ring->pool->vkd : NULL;
+    ring->bar0_dirty = false;
+    ring->bar0_last_ptr = NULL;
+    /* Every slice starts at a 256-byte-aligned offset inside a >= 4 KiB mapped slab,
+     * so a 4-byte PCIe BAR0 readback at ptr is always in-bounds even when len < 4. */
+    gm_bar0_wc_flush_after_memset(vkd, ptr, sizeof(uint32_t));
+    ring->bar0_flush_count++;
+    if (ring->pool) {
+        atomic_fetch_add_explicit(&ring->pool->bar0_flushes, 1ull, memory_order_relaxed);
     }
     return true;
 }

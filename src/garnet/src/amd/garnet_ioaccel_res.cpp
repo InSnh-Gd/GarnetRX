@@ -90,11 +90,41 @@ constexpr char     kKernelDiskPath[]    = "/System/Library/Kernels/kernel";
 constexpr char     kSysKcDiskPath[]     = "/System/Library/KernelCollections/SystemKernelExtensions.kc";
 
 volatile uint64_t  gImportMismatchLogCount { 0ull };
+volatile uint64_t  gVidmemAllocFailLogCount { 0ull };
+volatile uint64_t  gVramBoFailLogCount { 0ull };
+volatile uint64_t  gResPrepareFailLogCount { 0ull };
+
+inline uint64_t count_diagnostic_log(volatile uint64_t *counter) {
+    if (!counter) return 0ull;
+    return __atomic_add_fetch(counter, 1ull, __ATOMIC_RELAXED);
+}
+
+inline bool diagnostic_log_due(uint64_t seq) {
+    return (seq <= 8ull) || ((seq & (seq - 1ull)) == 0ull);
+}
 
 inline bool should_log_import_mismatch(uint64_t *outSeq) {
-    const uint64_t n = __atomic_add_fetch(&gImportMismatchLogCount, 1ull, __ATOMIC_RELAXED);
+    const uint64_t n = count_diagnostic_log(&gImportMismatchLogCount);
     if (outSeq) *outSeq = n;
-    return (n <= 8ull) || ((n & (n - 1ull)) == 0ull);
+    return diagnostic_log_due(n);
+}
+
+inline bool should_log_vram_bo_failure(uint64_t *outSeq) {
+    const uint64_t n = count_diagnostic_log(&gVramBoFailLogCount);
+    if (outSeq) *outSeq = n;
+    return diagnostic_log_due(n);
+}
+
+inline bool should_log_vidmem_alloc_failure(uint64_t *outSeq) {
+    const uint64_t n = count_diagnostic_log(&gVidmemAllocFailLogCount);
+    if (outSeq) *outSeq = n;
+    return diagnostic_log_due(n);
+}
+
+inline bool should_log_res_prepare_failure(uint64_t *outSeq) {
+    const uint64_t n = count_diagnostic_log(&gResPrepareFailLogCount);
+    if (outSeq) *outSeq = n;
+    return diagnostic_log_due(n);
 }
 constexpr char     kBootKcDiskPath[]    = "/System/Library/KernelCollections/BootKernelExtensions.kc";
 constexpr char     kIOAccelBundleId[]   = "com.apple.iokit.IOAcceleratorFamily2";
@@ -1535,6 +1565,21 @@ GarnetResEntry *find_res_locked(void *resSelf) {
     return nullptr;
 }
 
+void table_usage_locked(uint32_t &vmUsed, uint32_t &resUsed) {
+    vmUsed = 0u;
+    resUsed = 0u;
+    if (gVmTable) {
+        for (uint32_t i = 0u; i < kVmTableCap; ++i) {
+            if (gVmTable[i].inUse) ++vmUsed;
+        }
+    }
+    if (gResTable) {
+        for (uint32_t i = 0u; i < kResTableCap; ++i) {
+            if (gResTable[i].inUse) ++resUsed;
+        }
+    }
+}
+
 GarnetResEntry *alloc_or_find_res_locked(void *resSelf) {
     if (!ensure_tables_locked() || !resSelf) return nullptr;
     GarnetResEntry *freeSlot = nullptr;
@@ -2868,6 +2913,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
     if (!vmSelf || !gCtx || !gCtx->dev || !gCtx->gmc.inited || !gResRegLock) {
         return kIOReturnNotReady;
     }
+    const uint64_t requestedBytes = allocBytes;
     if (alignBytes < kVramPageSize || (alignBytes & (alignBytes - 1ull)) != 0ull) {
         alignBytes = kVramPageSize;
     }
@@ -2879,6 +2925,17 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
         allocBytes = align_up_page(allocBytes);
     }
     if (allocBytes == 0ull || allocBytes > kMaxIoAccelBoBytes) {
+        uint64_t seq = 0ull;
+        if (should_log_vram_bo_failure(&seq)) {
+            IORES_LOG("vram BO failure [#%llu]: stage=size vm=%#llx res=%#llx client=%#llx requested=%llu aligned=%llu max=%llu",
+                      static_cast<unsigned long long>(seq),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vmSelf)),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(storageRes)),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(clientRes)),
+                      static_cast<unsigned long long>(requestedBytes),
+                      static_cast<unsigned long long>(allocBytes),
+                      static_cast<unsigned long long>(kMaxIoAccelBoBytes));
+        }
         return kIOReturnBadArgument;
     }
 
@@ -3069,7 +3126,28 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
         }
     }
 
-    if (vramAlloc.size == 0ull) return kIOReturnNoMemory;
+    if (vramAlloc.size == 0ull) {
+        uint64_t seq = 0ull;
+        if (should_log_vram_bo_failure(&seq)) {
+            uint64_t visFree = 0ull, hiFree = 0ull;
+            if (gVramPoolLock) {
+                ScopedLock vp(gVramPoolLock);
+                visFree = gCtx->gmc.vram_alloc.is_inited() ? gCtx->gmc.vram_alloc.bytes_free() : 0ull;
+                hiFree  = gCtx->gmc.vram_alloc_hi.is_inited() ? gCtx->gmc.vram_alloc_hi.bytes_free() : 0ull;
+            }
+            IORES_LOG("vram BO failure [#%llu]: stage=vram-pool vm=%#llx res=%#llx bytes=%llu slab=%llu fullBar=%u visFree=%llu hiFree=%llu hung=%u",
+                      static_cast<unsigned long long>(seq),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vmSelf)),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(storageRes)),
+                      static_cast<unsigned long long>(allocBytes),
+                      static_cast<unsigned long long>(slabBytes),
+                      static_cast<unsigned>(fullBar),
+                      static_cast<unsigned long long>(visFree),
+                      static_cast<unsigned long long>(hiFree),
+                      static_cast<unsigned>(n1c_hung()));
+        }
+        return kIOReturnNoMemory;
+    }
 
     // Zero newly allocated VRAM (and recycled blocks whose size/swizzle/BPE/DCC changed)
     // outside gVramPoolLock to prevent stale-VRAM disclosure or tiled padding leaks.
@@ -3086,7 +3164,9 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                                      zeroPath == IoAccelBoZeroPath::kSdmaDcc) &&
                                     (gCtx->sdma.instance[0].unresolved_fence ||
                                      gCtx->sdma.instance[0].dma_unconfirmed);
-            if (should_quarantine_zero_failure(static_cast<int32_t>(zrc), sdmaUnconf)) {
+            const bool quarantine = should_quarantine_zero_failure(
+                static_cast<int32_t>(zrc), sdmaUnconf);
+            if (quarantine) {
                 ScopedLock vp(gVramPoolLock);
                 (void)gZeroQuarantine.push(
                     vramAlloc.gpu_va,
@@ -3102,6 +3182,18 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                 else              gCtx->gmc.vram_alloc_hi.free(vramAlloc);
                 telemetry_v2_sync_vram(gCtx);
             }
+            uint64_t seq = 0ull;
+            if (should_log_vram_bo_failure(&seq)) {
+                IORES_LOG("vram BO failure [#%llu]: stage=zero path=%s vm=%#llx res=%#llx bytes=%llu mc=%#llx rc=%#x quarantined=%u",
+                          static_cast<unsigned long long>(seq),
+                          (zeroPath == IoAccelBoZeroPath::kSdmaDcc) ? "sdma7-dcc" : "sdma",
+                          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vmSelf)),
+                          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(storageRes)),
+                          static_cast<unsigned long long>(vramAlloc.size),
+                          static_cast<unsigned long long>(vramAlloc.gpu_va),
+                          static_cast<unsigned>(zrc),
+                          static_cast<unsigned>(quarantine));
+            }
             return zrc;
         }
     }
@@ -3112,6 +3204,15 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
         if (allocatedVis) gCtx->gmc.vram_alloc.free(vramAlloc);
         else              gCtx->gmc.vram_alloc_hi.free(vramAlloc);
         telemetry_v2_sync_vram(gCtx);
+        uint64_t seq = 0ull;
+        if (should_log_vram_bo_failure(&seq)) {
+            IORES_LOG("vram BO failure [#%llu]: stage=bo-object vm=%#llx res=%#llx bytes=%llu allocSize=%llu",
+                      static_cast<unsigned long long>(seq),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vmSelf)),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(storageRes)),
+                      static_cast<unsigned long long>(vramAlloc.size),
+                      static_cast<unsigned long long>(sizeof(GarnetSharedVramBo)));
+        }
         return kIOReturnNoMemory;
     }
     bzero(bo, sizeof(*bo));
@@ -3133,9 +3234,12 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
 
     GarnetSharedVramBo *winner = nullptr;
     GarnetSharedVramBo *dropDup = nullptr;
+    bool tablesReady = false;
+    bool storageBindFailed = false;
     {
         ScopedLock lk(gResRegLock);
-        if (ensure_tables_locked()) {
+        tablesReady = ensure_tables_locked();
+        if (tablesReady) {
             if (GarnetVmEntry *ve = find_vm_locked(vmSelf)) {
                 if (ve->bo != nullptr) {
                     winner = ve->bo;
@@ -3179,6 +3283,8 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                                 winner->primary_plane = (di == 0u);
                             }
                         }
+                    } else {
+                        storageBindFailed = true;
                     }
                 }
                 if (clientRes && clientRes != storageRes) {
@@ -3209,6 +3315,44 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
 
     if (dropDup) {
         release_bo_internal(dropDup, false);
+    }
+    if (!winner) {
+        uint64_t seq = 0ull;
+        if (should_log_vram_bo_failure(&seq)) {
+            uint32_t vmUsed = 0u, resUsed = 0u;
+            {
+                ScopedLock lk(gResRegLock);
+                table_usage_locked(vmUsed, resUsed);
+            }
+            IORES_LOG("vram BO failure [#%llu]: stage=%s vm=%#llx res=%#llx bytes=%llu vmUsed=%u/%u resUsed=%u/%u",
+                      static_cast<unsigned long long>(seq),
+                      tablesReady ? "vm-table" : "table-alloc",
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vmSelf)),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(storageRes)),
+                      static_cast<unsigned long long>(allocBytes),
+                      static_cast<unsigned>(vmUsed),
+                      static_cast<unsigned>(kVmTableCap),
+                      static_cast<unsigned>(resUsed),
+                      static_cast<unsigned>(kResTableCap));
+        }
+    } else if (storageBindFailed) {
+        uint64_t seq = 0ull;
+        if (should_log_vram_bo_failure(&seq)) {
+            uint32_t vmUsed = 0u, resUsed = 0u;
+            {
+                ScopedLock lk(gResRegLock);
+                table_usage_locked(vmUsed, resUsed);
+            }
+            IORES_LOG("vram BO binding incomplete [#%llu]: vm=%#llx res=%#llx bytes=%llu vmUsed=%u/%u resUsed=%u/%u",
+                      static_cast<unsigned long long>(seq),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vmSelf)),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(storageRes)),
+                      static_cast<unsigned long long>(allocBytes),
+                      static_cast<unsigned>(vmUsed),
+                      static_cast<unsigned>(kVmTableCap),
+                      static_cast<unsigned>(resUsed),
+                      static_cast<unsigned>(kResTableCap));
+        }
     }
     return winner ? kIOReturnSuccess : kIOReturnNoResources;
 }
@@ -3516,14 +3660,72 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
     }
     const uint64_t allocBytes = align_up_page(reqLen);
     if (allocBytes == 0ull) {
+        uint64_t seq = 0ull;
+        if (should_log_vidmem_alloc_failure(&seq)) {
+            IORES_LOG("vidmem alloc failed [#%llu]: reason=zero-length vm=%#llx res=%#llx reqLen=%llu allocBytes=%llu planes=%u height=%u bpr=%u",
+                      static_cast<unsigned long long>(seq),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vmSelf)),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resSelf)),
+                      static_cast<unsigned long long>(reqLen),
+                      static_cast<unsigned long long>(allocBytes),
+                      static_cast<unsigned>(recPlanes),
+                      static_cast<unsigned>(recH),
+                      static_cast<unsigned>(recBpr));
+        }
         *ret = 0ull;
         return 1;
     }
     if (allocBytes > kMaxIoAccelBoBytes) {
+        uint64_t seq = 0ull;
+        if (should_log_vidmem_alloc_failure(&seq)) {
+            IORES_LOG("vidmem alloc failed [#%llu]: reason=oversized vm=%#llx res=%#llx reqLen=%llu allocBytes=%llu max=%llu planes=%u height=%u bpr=%u",
+                      static_cast<unsigned long long>(seq),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vmSelf)),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resSelf)),
+                      static_cast<unsigned long long>(reqLen),
+                      static_cast<unsigned long long>(allocBytes),
+                      static_cast<unsigned long long>(kMaxIoAccelBoBytes),
+                      static_cast<unsigned>(recPlanes),
+                      static_cast<unsigned>(recH),
+                      static_cast<unsigned>(recBpr));
+        }
         return 0; // Oversized allocation: clean fallthrough to legacy SysMem.
     }
 
     const IOReturn brc = ensure_vram_bo_unlocked(vmSelf, resSelf, nullptr, allocBytes, nullptr);
+    if (brc != kIOReturnSuccess) {
+        uint64_t seq = 0ull;
+        if (should_log_vidmem_alloc_failure(&seq)) {
+            uint32_t vmUsed = 0u, resUsed = 0u;
+            uint64_t visFree = 0ull, hiFree = 0ull;
+            {
+                ScopedLock lk(gResRegLock);
+                table_usage_locked(vmUsed, resUsed);
+            }
+            if (gVramPoolLock) {
+                ScopedLock vp(gVramPoolLock);
+                visFree = gCtx->gmc.vram_alloc.is_inited() ? gCtx->gmc.vram_alloc.bytes_free() : 0ull;
+                hiFree  = gCtx->gmc.vram_alloc_hi.is_inited() ? gCtx->gmc.vram_alloc_hi.bytes_free() : 0ull;
+            }
+            IORES_LOG("vidmem alloc failed [#%llu]: reason=ensure-brc vm=%#llx res=%#llx reqLen=%llu allocBytes=%llu planes=%u height=%u bpr=%u brc=%#x vmTable=%u/%u resTable=%u/%u visFree=%llu hiFree=%llu hung=%u",
+                      static_cast<unsigned long long>(seq),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vmSelf)),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resSelf)),
+                      static_cast<unsigned long long>(reqLen),
+                      static_cast<unsigned long long>(allocBytes),
+                      static_cast<unsigned>(recPlanes),
+                      static_cast<unsigned>(recH),
+                      static_cast<unsigned>(recBpr),
+                      static_cast<unsigned>(brc),
+                      static_cast<unsigned>(vmUsed),
+                      static_cast<unsigned>(kVmTableCap),
+                      static_cast<unsigned>(resUsed),
+                      static_cast<unsigned>(kResTableCap),
+                      static_cast<unsigned long long>(visFree),
+                      static_cast<unsigned long long>(hiFree),
+                      static_cast<unsigned>(n1c_hung()));
+        }
+    }
     if (brc == kIOReturnNoResources) {
         return 0; // Table capacity hit: clean fallthrough to legacy SysMem.
     }
@@ -3825,19 +4027,78 @@ int handle_res_free(void *resSelf, uint64_t *ret) {
     return 0;
 }
 
-int handle_res_prepare_complete(void *resSelf, bool isPrepare, uint64_t *ret) {
+int handle_res_prepare_complete(void *resSelf, bool isPrepare,
+                                const uint64_t *args, uint32_t nargs,
+                                uint64_t *ret) {
     if (ret) *ret = 0ull;
     if (!resSelf || !gResRegLock) return 0;
 
-    ScopedLock lk(gResRegLock);
-    GarnetResEntry *e = find_res_locked(resSelf);
-    if (!e) return 0;
-    if (isPrepare) {
-        ++e->prepare_depth;
-    } else if (e->prepare_depth > 0u) {
-        --e->prepare_depth;
+    uint64_t parentRet = 0ull;
+    uint64_t vmSelf = 0ull;
+    uint64_t boSize = 0ull;
+    uint32_t width = 0u, height = 0u, bpr = 0u, planes = 0u;
+    uint32_t depth = 0u;
+    uint8_t swizzle = kSwizzleLinear, bpe = 4u;
+    bool dcc = false, vis = false, failed = false, tracked = false;
+    {
+        ScopedLock lk(gResRegLock);
+        GarnetResEntry *e = find_res_locked(resSelf);
+        if (!e) {
+            if (isPrepare && args && nargs >= 1u) {
+                parentRet = args[0];
+                failed = ((parentRet & 0xFFull) == 0ull);
+            }
+        } else {
+            tracked = true;
+            if (isPrepare) {
+                if (args && nargs >= 1u) {
+                    parentRet = args[0];
+                    failed = ((parentRet & 0xFFull) == 0ull);
+                }
+                if (failed) {
+                    vmSelf = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->vm_self));
+                    width = e->width;
+                    height = e->height;
+                    bpr = e->surf_bpr;
+                    planes = e->plane_count;
+                    depth = e->prepare_depth;
+                    if (e->bo) {
+                        boSize = e->bo->size;
+                        swizzle = e->bo->swizzle_mode;
+                        bpe = e->bo->bpe;
+                        dcc = e->bo->dcc;
+                        vis = e->bo->vis;
+                    }
+                } else {
+                    ++e->prepare_depth;
+                }
+            } else if (e->prepare_depth > 0u) {
+                --e->prepare_depth;
+            }
+        }
     }
-    return 1;
+    if (failed) {
+        uint64_t seq = 0ull;
+        if (should_log_res_prepare_failure(&seq)) {
+            IORES_LOG("resource prepare failed [#%llu]: path=hook tracked=%u res=%#llx parentRet=%#llx vm=%#llx depth=%u boSize=%llu boSwizzle=%u bpe=%u dcc=%u vis=%u geom=%ux%u bpr=%u planes=%u",
+                      static_cast<unsigned long long>(seq),
+                      tracked ? 1u : 0u,
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resSelf)),
+                      static_cast<unsigned long long>(parentRet),
+                      static_cast<unsigned long long>(vmSelf),
+                      static_cast<unsigned>(depth),
+                      static_cast<unsigned long long>(boSize),
+                      static_cast<unsigned>(swizzle),
+                      static_cast<unsigned>(bpe),
+                      static_cast<unsigned>(dcc),
+                      static_cast<unsigned>(vis),
+                      static_cast<unsigned>(width),
+                      static_cast<unsigned>(height),
+                      static_cast<unsigned>(bpr),
+                      static_cast<unsigned>(planes));
+        }
+    }
+    return tracked ? 1 : 0;
 }
 
 int handle_res_pageon(void *resSelf, const uint64_t *args, uint32_t nargs, uint64_t *ret) {
@@ -4363,8 +4624,8 @@ int handle_vhook(uint32_t cls, uint32_t slot, void *self,
         switch (slot) {
         case 18u: return handle_res_free(self, ret);
         case 40u: return handle_res_initialize(self, args, nargs, ret);
-        case 46u: return handle_res_prepare_complete(self, true, ret);
-        case 47u: return handle_res_prepare_complete(self, false, ret);
+        case 46u: return handle_res_prepare_complete(self, true, args, nargs, ret);
+        case 47u: return handle_res_prepare_complete(self, false, args, nargs, ret);
         case 55u: return handle_res_pageon(self, args, nargs, ret);
         case 57u: return handle_res_pageoff(self, args, nargs, ret);
         case 62u: return handle_res_calc_vram(self, args, nargs, ret);
@@ -4641,6 +4902,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         // under IOGraphicsAccelerator2::acceleratorLock() (strict lock order:
         // acceleratorLock -> gResRegLock) so fVidMemoryList (+0xb48) and non-atomic
         // IOAccelResource2::{retain,release} are serialized with WindowServer & IOAccel.
+        bool prepFailed = false;
         if (prepResKey && prepAccelObj && gMeta.resLifecycleReady) {
             const auto accelLock   = reinterpret_cast<AccelLockFn>(static_cast<uintptr_t>(gMeta.accelLockFn));
             const auto accelUnlock = reinterpret_cast<AccelLockFn>(static_cast<uintptr_t>(gMeta.accelUnlockFn));
@@ -4661,12 +4923,31 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
                 const bool prepOk = resPrep(prepResObj);
                 if (prepOk) {
                     resComp(prepResObj);
+                } else {
+                    prepFailed = true;
                 }
                 prepResObj->release();
             }
             accelUnlock(prepAccelObj);
         }
         if (prepAccelObj) { prepAccelObj->release(); prepAccelObj = nullptr; }
+        if (prepFailed) {
+            uint64_t seq = 0ull;
+            if (should_log_res_prepare_failure(&seq)) {
+                IORES_LOG("resource prepare failed [#%llu]: path=import res=%#llx parentRet=%#llx vm=%#llx allocBytes=%llu boSwizzle=%u bpe=%u dcc=%u geom=%ux%u pitch=%u",
+                          static_cast<unsigned long long>(seq),
+                          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(prepResKey)),
+                          static_cast<unsigned long long>(0ull),
+                          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(lazyVmSelf)),
+                          static_cast<unsigned long long>(lazyAllocBytes),
+                          static_cast<unsigned>(lazySwizzle),
+                          static_cast<unsigned>(lazyBpe),
+                          static_cast<unsigned>(lazyDcc),
+                          static_cast<unsigned>(lazyWidth),
+                          static_cast<unsigned>(lazyHeight),
+                          static_cast<unsigned>(lazyVramPitch));
+            }
+        }
     }
 
     PagingSnap sn {};

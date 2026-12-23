@@ -63,12 +63,15 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     assert(dev.feats.descriptor_buffer);
     assert(dev.feats.shader_object);
     assert(dev.feats.extended_dynamic_state3);
+    assert(dev.feats.depth_clip_enable && dev.feats.eds3_depth_clip_enable);
+    assert(mv.last_depth_clip_enabled == 1u && mv.last_eds3_depth_clip_enabled == 1u);
     assert(dev.feats.eds3_sample_locations_enable);
     assert(dev.feats.depth_bounds);
     assert(dev.cmd_set_depth_bounds_test_enable != NULL);
     assert(dev.cmd_set_line_width != NULL);
     assert(dev.cmd_set_sample_locations_enable != NULL);
     assert(dev.cmd_resolve_image != NULL);
+    assert(dev.vk.cmd_set_depth_clip_enable != NULL);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));
 
@@ -103,6 +106,7 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     assert(!ws.feats.extended_dynamic_state3);
     assert(!ws.feats.eds3_sample_locations_enable);
     assert(ws.feats.eds3_polygon_mode && ws.feats.eds3_depth_clamp_enable);
+    assert(ws.feats.depth_clip_enable && ws.feats.eds3_depth_clip_enable);
     assert(ws.feats.logic_op && ws.feats.extended_dynamic_state2 && ws.feats.eds2_logic_op);
     assert(ws.feats.eds3_logic_op_enable && ws.feats.eds3_sample_mask &&
            ws.feats.eds3_provoking_vertex_mode);
@@ -175,6 +179,16 @@ static void test_pipecache_seatbelt_fsync_and_quarantine(void) {
     gm_vk_device_t dev;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
 
+    /* Verify defer_pipecache_load skips initial VkPipelineCache creation cleanly. */
+    {
+        gm_platform_ops_t dplat = plat;
+        dplat.defer_pipecache_load = true;
+        gm_vk_device_t ddev;
+        assert(gm_vk_device_open(&ddev, &vk, &dplat, false) == VK_SUCCESS);
+        assert(ddev.pc == VK_NULL_HANDLE);
+        gm_vk_device_close(&ddev);
+    }
+
     char tmpl[] = "/tmp/gm-pipecache-XXXXXX";
     char *dir = mkdtemp(tmpl);
     assert(dir != NULL);
@@ -243,6 +257,7 @@ static PFN_vkVoidFunction VKAPI_CALL strict_icd_gdpa(VkDevice dev, const char *n
     RET_IF("vkGetBufferDeviceAddress", get_buffer_device_address);
     RET_IF("vkCmdPushDescriptorSetKHR", cmd_push_descriptor_set);
     RET_IF("vkCmdPipelineBarrier2", cmd_pipeline_barrier2);
+    RET_IF("vkCmdSetDepthClipEnableEXT", cmd_set_depth_clip_enable);
     RET_IF("vkCmdDispatch", cmd_dispatch);
     RET_IF("vkCmdDraw", cmd_draw);
 #undef RET_IF
@@ -302,6 +317,7 @@ static void test_three_stage_icd_proc_resolution(void) {
     assert(dev.vk.cmd_dispatch == g_icd_backing.cmd_dispatch);
     assert(dev.vk.cmd_draw == g_icd_backing.cmd_draw);
     assert(dev.vk.cmd_push_descriptor_set == g_icd_backing.cmd_push_descriptor_set);
+    assert(dev.vk.cmd_set_depth_clip_enable == g_icd_backing.cmd_set_depth_clip_enable);
     assert(dev.vk.get_buffer_device_address == g_icd_backing.get_buffer_device_address);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));
@@ -399,6 +415,7 @@ static void test_restored_extensions_and_spec_dependencies(void) {
         VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME,
         VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
         VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
+        VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME,
     };
     for (size_t i = 0u; i < sizeof(k_required) / sizeof(k_required[0]); ++i) {
         assert(mock_enabled_ext(&mv, k_required[i]));
@@ -420,6 +437,7 @@ static void test_restored_extensions_and_spec_dependencies(void) {
     assert(dev.feats.gpu_argument_tables && dev.max_per_set_descriptors == 1000000u);
     assert(dev.feats.tessellation && dev.feats.dual_src_blend && dev.feats.multi_draw_indirect);
     assert(dev.feats.maintenance5 && dev.feats.a8_unorm_native);
+    assert(dev.feats.depth_clip_enable && dev.feats.eds3_depth_clip_enable);
     gm_vk_device_close(&dev);
 
     /* Without VK_FORMAT_A8_UNORM_KHR optimal storage support, a8_unorm_native must stay false. */
@@ -495,6 +513,23 @@ static void test_restored_extensions_and_spec_dependencies(void) {
     gm_vk_device_close(&dev);
     mv.disable_replicated_composites_feat = false;
     mv.disable_rt_maint1_feat = false;
+
+    /* Hosts without VK_EXT_depth_clip_enable keep full EDS3 enabled and skip the dynamic clip state. */
+    mv.omit_depth_clip_enable = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.depth_clip_enable && !dev.feats.eds3_depth_clip_enable);
+    assert(dev.feats.extended_dynamic_state3);
+    assert(!mock_enabled_ext(&mv, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    mv.omit_depth_clip_enable = false;
+
+    /* The static depth-clip feature can still exist when EDS3 dynamic depth clip is unavailable. */
+    mv.omit_eds3_depth_clip_enable = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.depth_clip_enable && !dev.feats.eds3_depth_clip_enable);
+    assert(dev.feats.extended_dynamic_state3);
+    gm_vk_device_close(&dev);
+    mv.omit_eds3_depth_clip_enable = false;
 
     /* WindowServer and GARNET_NO_ASYNC_COMPUTE=1 must disable async_compute_on and pin compute_qfi == gfx_qfi. */
     assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);

@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.0</string>
+	<string>0.4.0</string>
 	<key>CFBundleVersion</key>
-	<string>0.3.0d165</string>
+	<string>0.4.0d220</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>GarnetAccelerator</key>
@@ -127,7 +127,7 @@
 		<string>20.0.0</string>
 	</dict>
 	<key>GarnetDisplayVersion</key>
-	<string>0.3.0-alpha.0</string>
+	<string>0.4.0-alpha</string>
 	<key>GarnetChannel</key>
 	<string>cutting-edge</string>
 </dict>

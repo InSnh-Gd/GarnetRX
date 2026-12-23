@@ -100,6 +100,8 @@ struct garnet_audio_display_desc {
 	char name[GARNET_AUDIO_NAME_MAX];
 	bool supports_speaker_volume;
 	bool supports_mute_vcp;
+	/* The monitor did not answer VCP 0x62, so volume is applied to the PCM stream. */
+	bool software_volume;
 	uint32_t vcp_min;
 	uint32_t vcp_max;
 	uint32_t vcp_current;
@@ -144,6 +146,7 @@ struct garnet_audio_device_state {
 	char uid[GARNET_AUDIO_UID_MAX];
 
 	bool supports_mute_vcp;
+	bool software_volume;
 	uint32_t vcp_min;
 	uint32_t vcp_max;
 	uint32_t sample_rate_mask;
@@ -226,6 +229,8 @@ garnet_audio_find_device_by_uid(const struct garnet_audio_core *core, const char
 
 bool garnet_audio_set_volume_scalar(struct garnet_audio_core *core, uint32_t slot, float scalar,
                                     uint64_t now_ms, bool *out_mute_changed);
+/* Linear PCM gain for the slot; 1.0 when the monitor handles volume itself. */
+float garnet_audio_software_gain(const struct garnet_audio_core *core, uint32_t slot);
 bool garnet_audio_set_volume_db(struct garnet_audio_core *core, uint32_t slot, float db,
                                 uint64_t now_ms, bool *out_mute_changed);
 bool garnet_audio_set_mute(struct garnet_audio_core *core, uint32_t slot, bool mute,

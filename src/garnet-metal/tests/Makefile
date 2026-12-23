@@ -23,6 +23,7 @@ CORE_TESTS := \
   test-core-bytes-ring \
   test-core-command-sched \
   test-core-desc-buffer \
+  test-core-dispatch-split \
   test-core-draw-dirty \
   test-core-dynamic-render \
   test-core-frame-pacing \
@@ -66,11 +67,13 @@ NOARG_TESTS := \
   test-host-display \
   test-host-memory \
   test-host-runtime \
+  test-icb-fold \
   test-impcache \
   test-io-residency \
   test-ledger \
   test-logstate \
   test-m2vrt-cutover \
+  test-macho-uuid \
   test-mesh-runtime \
   test-mps-wmma \
   test-mtl4-ml \
@@ -117,6 +120,7 @@ CORE_LINK_TESTS := \
   test-host-display \
   test-host-memory \
   test-host-runtime \
+  test-icb-fold \
   test-impcache \
   test-intfmt \
   test-ioalias \
@@ -201,6 +205,7 @@ $(BUILD)/test-metal4-pool-vulkan: LDFLAGS += -lvulkan
 $(BUILD)/test-metal4-pool-vulkan: ../garnet_mtl4_pool.h ../garnet_mtl4_pure.h ../garnet_mtl4_counter.h
 $(BUILD)/test-mtl4-ml: ../garnet_mtl4_ml_pure.h ../garnet_mtl4_pure.h ../garnet_tensor_pure.h
 $(BUILD)/test-compute-icb: ../garnet_icb_abi.h ../garnet_icb_expand.h ../garnet_dgc_pure.h
+$(BUILD)/test-icb-fold: ../garnet_icb_abi.h
 $(BUILD)/test-mtl4-tensor: ../garnet_tensor_pure.h
 $(BUILD)/test-logstate: ../garnet_logstate_pure.h ../garnet_m2vrt_bind.h
 $(BUILD)/test-m2vrt-cutover: ../garnet_m2vrt.h ../garnet_m2vrt_loader.h ../garnet_m2vrt_bind.h

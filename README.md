@@ -17,7 +17,7 @@
 English | [简体中文](README.zh-CN.md)
 
 > [!NOTE]
-> **You are viewing the `cutting-edge` (`0.3.0-alpha`) development branch**, which builds the next-generation pure-native `AIR -> NIR -> ACO -> PM4` Metal compiler and runtime via [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (zero `metal2vulkan`, zero runtime SPIR-V inside `GarnetMetal.bundle`). For daily testing and release builds, use [`main` (`0.3.0b1`)](https://github.com/InSnh-Gd/GarnetRX/tree/main) or [`stable` (`0.2.x`)](https://github.com/InSnh-Gd/GarnetRX/tree/stable).
+> **You are viewing the `cutting-edge` (`0.4.0-alpha`) development branch**, which builds the next-generation pure-native `AIR -> NIR -> ACO -> PM4` Metal compiler and runtime via [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (zero `metal2vulkan`, zero runtime SPIR-V inside `GarnetMetal.bundle`). For daily testing and release builds, use [`main` (`0.3.0`)](https://github.com/InSnh-Gd/GarnetRX/tree/main) or [`stable` (`0.2.x`)](https://github.com/InSnh-Gd/GarnetRX/tree/stable).
 
 Garnet (hosted at `InSnh-Gd/GarnetRX`) is an open-source macOS 26 Tahoe Hackintosh graphics, display, compute, audio, and video driver stack for AMD Radeon RX 9000 series (RDNA 4) GPUs on bare-metal x86_64 OpenCore PCs. It supports Navi 48 (`RX 9070 XT`, `RX 9070`, `RX 9070 GRE`) and Navi 44 (`RX 9060 XT`) cards without `WhateverGreen.kext` or external display plug-ins.
 
@@ -27,9 +27,9 @@ Garnet loads through BootKC under Full SIP (`0x00000000`) or unlocked SIP withou
 
 | Branch | Track | Role |
 | --- | --- | --- |
-| `main` | `0.3.0b1` | Active beta branch with `libgarnet_m2vrt.dylib` ABI v2, FSR 3.1.6 MetalFX, GFX12 WMMA (FP16/BF16/INT8/UINT8/FP8), HDR10 reference white, BootKC migrator, `'GRNT'` ABI `2.2` read-only timeline page, dynamic `RAM/3` GTT cap, and Host-RAM GPUVM PT shadow. |
+| `main` | `0.3.0` | Stable release branch with `libgarnet_m2vrt.dylib` ABI v2, sparse Darwin RADV entrypoint tables (`LC_DYLD_CHAINED_FIXUPS`), `GarnetMetal` cold-start optimizations, FSR 3.1.6 MetalFX, GFX12 WMMA (FP16/BF16/INT8/UINT8/FP8), HDR10 reference white, BootKC migrator, `'GRNT'` ABI `2.2` read-only timeline page, dynamic `RAM/3` GTT cap, Host-RAM GPUVM PT shadow, Issue #22 VBIOS-reserved VRAM fix, and S5 hung warm-restart Mode-1 reset (`garnet-s5-hung-reset`, default ON). |
 | `stable` | `0.2.x` | Stability and bugfix maintenance branch for `v0.2.x` releases. |
-| `cutting-edge` | `alpha` (Next-gen native) | Next-generation pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime track (`0.3.0-alpha`) backed by [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (removes `metal2vulkan` and Vulkan from inside `GarnetMetal.bundle`, keeping RADV as a standalone Vulkan 1.4 and Zink OpenGL 4.6 ICD). |
+| `cutting-edge` | `alpha` (Next-gen native) | Next-generation pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime track (`0.4.0-alpha`) backed by [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (removes `metal2vulkan` and Vulkan from inside `GarnetMetal.bundle`, keeping RADV as a standalone Vulkan 1.4 and Zink OpenGL 4.6 ICD). |
 
 ## Features at a glance
 
@@ -53,7 +53,7 @@ Garnet programs the DCN 4.01 display engine directly for up to four displays acr
 
 ### Graphics, gaming, and upscaling
 
-* Metal 2, 3, and 4 on ABI v2: `GarnetMetal.bundle` runs WindowServer and Metal applications over Mesa RADV and `libgarnet_m2vrt.dylib` ABI v2 (the legacy `libgarnetxlate.dylib` path has been removed). Supported features include hardware ray tracing (multi-level acceleration structures, ray queries, motion blur), Raster Order Groups, argument buffers, indirect command buffers, Metal heaps, Safari/WebKit sandboxed WebGL (with fixed Full-BAR detection and multi-process GTT budgeting), Electron/Chromium `IOSurface` stability, and per-app performance profiles and denylists.
+* Metal 2, 3, and 4 on ABI v2: `GarnetMetal.bundle` runs WindowServer and Metal applications over Mesa RADV and `libgarnet_m2vrt.dylib` ABI v2 (the legacy `libgarnetxlate.dylib` path has been removed). Supported features include hardware ray tracing (multi-level acceleration structures, ray queries, motion blur), Raster Order Groups, `VK_EXT_depth_clip_enable` dynamic depth clip/clamp separation, argument buffers, indirect command buffers, Metal heaps, Small-BAR GTT descriptor rings, Safari/WebKit sandboxed WebGL (with fixed Full-BAR detection and multi-process GTT budgeting), Electron/Chromium `IOSurface` stability, a `WindowServer` shared-timeline-waiter bypass, and per-app performance profiles and denylists.
 * Direct GFX12 PM4 fast path (opt-in): `GARNET_NATIVE_PM4=1` routes compute, blit, and 3D render work directly to GFX12 PM4 packets, accelerating `garnet_perf_bench` blit throughput by `1.89x` (`325.79` vs `172.32 GB/s`) and cold pipeline compile by `2.4x` (`3.58` vs `8.57 ms`) while matching RADV compute and 10,000-draw throughput on RX 9060 XT (see [docs/decisions/v030-performance-baseline.md](docs/decisions/v030-performance-baseline.md)).
 * Inline DCC VRAM compression: RDNA 4 (GFX12) lossless delta color compression (`PTE.DCC`, with no separate metadata surface) is on by default for GPU render targets, VRAM textures, and DCN 4.01 zero-copy display scanout (`SW_64KB_2D`, 4-BPP SDR/10-bit and 8-BPP FP16 HDR10), lowering VRAM bandwidth load in desktop compositing and 3D workloads (`garnet-dcc=0` disables GPU DCC; `garnet-dcc-scanout=0` disables scanout DCC only).
 * OpenGL, Vulkan, and OpenCL: macOS OpenGL 4.1 runs on Metal (`AppleMetalOpenGLRenderer`) by default. Live-verified Zink OpenGL 4.6 / GLES 3.2 (`GarnetZinkGLDriver.bundle`, with Minecraft launcher helpers), direct Vulkan 1.4 through RADV (`VK_EXT_metal_surface`, plus Steam and CrossOver/Wine WSI integration), and a standalone OpenCL 3.0 ICD are included.
@@ -84,17 +84,17 @@ VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.a
 
 * Full SIP BootKC: `Garnet.kext`, `GarnetAccel.kext`, `GarnetHDAU.kext`, `GarnetPCIBarCompat.kext`, `AMFIAnchor.kext`, and `GarnetAnchorInjector.kext` load from `EFI/OC/Kexts/` under Full SIP (`0x00000000`), a sealed System Volume, and AMFI enabled. AuxKC (`SIP 0x0003`) stays available as a fallback, and `Garnet.app` / `garnetctl` include a built-in BootKC migrator and dual-channel (`stable` / `cutting-edge`) release manager.
 * Kernel resilience, DMA, and Full-BAR: `GarnetPCIBarCompat.kext` preserves 8/16/32 GB Full-BAR apertures on macOS 26. The kernel maintains a Host-RAM GPUVM page-table shadow for recovery, a PCIe link-loss guard, and trusted EFI `<4 GiB` `ramtop` detection on AMD and high-TOLUD hosts. GPU DMA routes through `IODMACommand::kMapped` and a 1 GiB `VMID 0` GART (`32 x 16 MiB` paging slots, lazy TLB invalidation, 256-entry persistent DMA cache, hang quarantine, and S3 teardown). Because macOS `AppleVTD` drives Intel VT-d (`DMAR`) and has no native AMD-Vi (`IVRS`) driver, AMD hosts run physical passthrough with no IOMMU overhead (`Garnet,IommuStatus = "off-no-iommu"`, verified on AMD AM5 with 0 bounce fallbacks and 0 VM faults). Intel hosts with `DisableIoMapper = false` share the same path for hardware IOVA compatibility alongside VT-d peripherals (untested on bare-metal Intel VT-d; see [docs/rdna4/applevtd-iommu.md](docs/rdna4/applevtd-iommu.md)).
-* Management and safety: `Garnet.app` and `garnetctl` handle OpenCore configuration, installation, verification, privacy-scrubbed diagnostics export (removing usernames, hostnames, hardware IDs, and private IPs), and per-app controls. A 2-failure boot watchdog pauses the driver after failed boots, and `GarnetRecover.efi` provides Safe Boot, uninstall, and option `[4]` Small-BAR fallback directly from the OpenCore Picker.
+* Management and safety: `Garnet.app` and `garnetctl` handle OpenCore configuration, installation, verification, privacy-scrubbed diagnostics export (removing usernames, hostnames, hardware IDs, and private IPs; including `IOAccelResource2` prepare failures, BO allocation pool state, and `Garnet,LastVmFault*` IORegistry telemetry), and per-app controls. A 2-failure boot watchdog pauses the driver after failed boots, and `GarnetRecover.efi` provides Safe Boot, uninstall, and option `[4]` Small-BAR fallback directly from the OpenCore Picker.
 
 ## Supported GPUs
 
 | Graphics card | PCI ID | Silicon | Status (`v0.3.0`) |
 | --- | --- | --- | --- |
-| Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified (`0.3.0b1` AuxKC / BootKC `SIP 0x0003`; Full SIP `0x0000` DMG sign-off pending; `0.2.7` Full SIP verified) |
-| Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Supported |
+| Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified (`0.3.0` BootKC `SIP 0x0003`, incl. sparse RADV entrypoints, cold-start opts, and hung S5 Mode-1 warm restart; Full SIP `0x0000` DMG sign-off pending; `0.2.7` Full SIP verified) |
+| Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Supported (`0.3.0` VBIOS-reserved VRAM slack fix) |
 | Radeon RX 9070 XT (16 GB, rev `0xC0`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (community-verified; `0.3.0` sign-off pending) |
 | Radeon RX 9070 (16 GB, rev `0xC3`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (community-verified; `0.3.0` sign-off pending) |
-| Radeon RX 9070 GRE (12 GB, rev `0xC2`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (hardware sign-off pending) |
+| Radeon RX 9070 GRE (12 GB, rev `0xC2`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (`0.3.0` fixes Issue #22; live sign-off pending) |
 | Radeon RX 9060 (8 GB, rev `0xC7`) | `1002:7590` | Navi 44 (`gfx1200`) | Experimental (untested) |
 | Radeon AI PRO R9700 / R9700S (32 GB, rev `0xC0`/`0xC1`) | `1002:7551` | Navi 48 (`gfx1201`) | Experimental (untested) |
 | Radeon AI PRO R9600D kicker (rev `0xC8`) | `1002:7551` | Navi 48 kicker | Blocked |
@@ -103,7 +103,7 @@ Release DMGs bundle both Navi 44 and Navi 48 firmware and select the matching se
 
 ## Bench measurements (RX 9060 XT 16 GB)
 
-Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR enabled and AMFI on (`v0.3.0b1` and `v0.2.7` validation series; full GPU and host CPU overhead baseline in [docs/decisions/v030-performance-baseline.md](docs/decisions/v030-performance-baseline.md) and [CHANGES.md](CHANGES.md)). Other RDNA 4 cards scale with compute unit count, memory bandwidth, and clock targets.
+Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR enabled and AMFI on (`v0.3.0` and `v0.2.7` validation series; full GPU and host CPU overhead baseline in [docs/decisions/v030-performance-baseline.md](docs/decisions/v030-performance-baseline.md) and [CHANGES.md](CHANGES.md)). Other RDNA 4 cards scale with compute unit count, memory bandwidth, and clock targets.
 
 | Workload | Result |
 | --- | --- |
@@ -111,7 +111,8 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 | Metal 4 WMMA GEMM (`test-metal4-gemm`, `2048^3`) | FP16 `57.03 TFLOP/s`, BF16 `57.52 TFLOP/s`, UINT8 `110.09 TOPS`; native FP8 WMMA (`E4M3`/`E5M2`) `max_abs_err = 0` at `128^3` |
 | MPS and Core ML (`20x 2048^3` / 3x3 CNN) | MPS FP16 matmul `9.75 TFLOP/s`, FP32 matmul `7.01 TFLOP/s`, FP32 CNN `11.05 TFLOP/s`; Core ML `cpuAndGPU`/`all` pass |
 | MetalFX FSR 3.1.6 (`test-metalfx-pathtracer`) | 4/4 pass: `fsr3-upscale 0.332 ms`, `fsr3-framegen 0.676 ms` (`2,957.7` effective fps) |
-| Metal steady-state dispatch and bandwidth (`v0.3.0b1`) | `compute_100x4MiB` `564.77 GB/s`, `blit_50x4MiB` `383.56 GB/s`, `10,000` draws `9.45 ms`; opt-in `GARNET_NATIVE_PM4=1` boosts `garnet_perf_bench` blit `1.89x` (`325.79` vs `172.32 GB/s`) and cold compile `2.4x` (`3.58` vs `8.57 ms`) |
+| Metal steady-state dispatch and bandwidth (`v0.3.0`) | `compute_100x4MiB` `564.77 GB/s`, `blit_50x4MiB` `383.56 GB/s`, `10,000` draws `9.45 ms`; opt-in `GARNET_NATIVE_PM4=1` boosts `garnet_perf_bench` blit `1.89x` (`325.79` vs `172.32 GB/s`) and cold compile `2.4x` (`3.58` vs `8.57 ms`) |
+| RADV & `GarnetMetal` cold-start (`v0.3.0`) | `dlopen(libvulkan_radeon.dylib)` `201.18 -> 2.84 ms` (`70.9x`), `MTLCopyAllDevices()` `226.73 -> 25.80 ms` (`8.79x`), cold `newCommandQueue` `109.91 -> 7.53 ms` (`14.60x`), total cold probe `336.98 -> 34.30 ms` (`9.82x`), System Settings ExtensionKit first-pass `-41.7%` to `-59.4%` |
 | 4K@160Hz HDR10 desktop (`3008x1692@160Hz`, 15 s) | `159.9 FPS` (`p50 = 6.25 ms`, `p99 = 6.77 ms`), dual-display DP 4K@160Hz HDR10 + HDMI 4K@120Hz under Full SIP |
 | VCN 5.0 4K10 HEVC hardware decode | 1 stream `383.7 fps`, 2 streams `212-214 fps` each, 8 concurrent streams `58-60 fps` each |
 | VCN 5.0 1080p hardware encode | H.264 `70.1 fps`, HEVC `312.4 fps` |
@@ -135,7 +136,7 @@ BootKC (recommended) loads from `EFI/OC/Kexts/` and runs under Full SIP (`0x0000
 
 ### 1. Prepare BIOS and `Garnet.app`
 
-Enable Above 4G Decoding and Re-Size BAR Support in BIOS, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled. Download `Garnet-0.3.0b1-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases), drag `Garnet.app` to `/Applications`, and clear quarantine:
+Enable Above 4G Decoding and Re-Size BAR Support in BIOS, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled. Download `Garnet-0.3.0-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases), drag `Garnet.app` to `/Applications`, and clear quarantine:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Garnet.app

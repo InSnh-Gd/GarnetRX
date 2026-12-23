@@ -188,6 +188,11 @@ public:
     // Runs outside ring locks and off irqWorkLoop (via thread_call or after signalCpu).
     void onProgress();
 
+    // Per-session 4 KiB read-only shared timeline counter page attachment.
+    // Call attachSessionRoPage() in n1c_open() and detach/drain before freeing the page.
+    void attachSessionRoPage(uint64_t sessionToken, rdna4n_timeline_ro_page_t *page);
+    void detachSessionRoPage(uint64_t sessionToken);
+
     // Must be called in clientClose() / closeSession() BEFORE tearing down client/session state.
     // Tombstones & drains all pending async waiters, waits for in-flight Mach callbacks to finish,
     // cancels all SW-queued submits for this session, and releases session handles.
@@ -205,6 +210,14 @@ public:
 
 private:
     static constexpr uint32_t kDeliverBatchCap = 16u;
+    static constexpr uint32_t kMaxRoSessions   = 256u;
+    static constexpr uint16_t kRoSlotNone      = 0xFFFFu;
+
+    struct SessionRoState {
+        uint64_t                   session_token;
+        rdna4n_timeline_ro_page_t *page;
+        uint32_t                   next_gen;
+    };
 
     struct DeliverItem {
         uint32_t      slotIdx;
@@ -218,6 +231,12 @@ private:
     void invalidateHdpIfNeededLocked(bool hwAdvanced);
     void syncAllHwSlotsLocked();
     void writeWbSlotLocked(uint32_t objIdx, uint64_t value);
+    SessionRoState *findSessionRoLocked(uint64_t sessionToken);
+    void detachSessionRoPageLocked(uint64_t sessionToken);
+    void bindHandleRoSlotLocked(uint32_t hi, uint64_t initialValue);
+    void unbindHandleRoSlotLocked(uint32_t hi);
+    void publishObjValueToRoPagesLocked(uint32_t objIdx, uint64_t value);
+    void unbindObjFromRoPagesLocked(uint32_t objIdx);
     bool recordDispatchedSignalLocked(uint32_t objIdx, uint32_t objId, uint64_t sigVal,
                                       uint64_t seqno, uint32_t ringKind, uint32_t nextDepth);
     void deliverReadyWaiters();
@@ -247,6 +266,8 @@ private:
     GarnetTimelineSlab        slab_ {};
     GarnetTimelineWaiterTable waiters_ {};
     DeferredSubmitSlot       *swQueue_ { nullptr };
+    SessionRoState           *roSessions_ { nullptr };
+    uint16_t                  handleRoSlot_[GARNET_TIMELINE_MAX_GLOBAL * 2u] {};
     uint32_t                  nextJobId_ { 1u };
     uint32_t                  swQueuedCount_ { 0u };
 

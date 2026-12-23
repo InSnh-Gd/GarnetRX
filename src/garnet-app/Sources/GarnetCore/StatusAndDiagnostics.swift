@@ -754,6 +754,8 @@ public enum DiagnosticsManager {
         OR eventMessage CONTAINS[c] "rdna4" \
         OR eventMessage CONTAINS "IOAccelerator" \
         OR eventMessage CONTAINS "IOAccelDisplayPipe" \
+        OR eventMessage CONTAINS "IOAccelResource2" \
+        OR eventMessage CONTAINS "IOAccelMemoryMap" \
         OR eventMessage CONTAINS "IOFramebuffer" \
         OR eventMessage CONTAINS "userspace_watchdog")
         """
@@ -767,6 +769,8 @@ public enum DiagnosticsManager {
         OR eventMessage CONTAINS[c] "lilu" \
         OR eventMessage CONTAINS[c] "displaypipe" \
         OR eventMessage CONTAINS "IOAccelDisplayPipe" \
+        OR eventMessage CONTAINS "IOAccelResource2" \
+        OR eventMessage CONTAINS "IOAccelMemoryMap" \
         OR eventMessage CONTAINS[c] "watchdog" \
         OR eventMessage CONTAINS[c] "panic" \
         OR eventMessage CONTAINS "shutdownstall")) \

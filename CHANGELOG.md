@@ -2,11 +2,133 @@
 
 All notable user-visible changes to Garnet are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.3.0-alpha` pure-native `NativeMetal-AMD` track).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.4.0-alpha` pure-native `NativeMetal-AMD` track).
 
-## [Unreleased — `cutting-edge` (`0.3.0-alpha`)]
+## [Unreleased — `cutting-edge` (`0.4.0-alpha`)]
 
 Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development backed by [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (zero `metal2vulkan`, zero runtime SPIR-V inside `GarnetMetal.bundle`; RADV remains standalone for native Vulkan 1.4 and Zink OpenGL 4.6). Isolated RX 9060 XT bring-up has verified pure-native GFX12 compute, blit/SDMA 7.0, core 3D rendering, and offline `GMNIRB1` AI/WMMA (FP8 E4M3 `102.15 TFLOP/s`, FP8 E5M2 `101.58 TFLOP/s`, UINT8 `99.02 TOPS`, FP16 `31.90 TFLOP/s` FP32-acc); full `GarnetMetal.bundle` cutover and `GARNET_AIR_ACO_WS=1` soak remain `UNTESTED / RELEASE-BLOCKING`.
+
+- Version is now `0.4.0-alpha`. Includes every `main` change up to and including `0.3.1`.
+
+## [0.3.1] - Unreleased
+
+Maintenance release for `main`. The source is complete, but **it has not been compiled on macOS or run on hardware as a whole**; see "Known limitations and unverified scope" below.
+
+### Upgrade notes
+- Install the user-space payload and the kexts together and update OpenCore `EFI/OC/Kexts/`, then reboot. The `'GRNT'` ABI remains `2.2` and `libgarnet_m2vrt.dylib` remains ABI v2.
+- A Small-BAR install made by `0.3.0` has no Garnet marker in config.plist. If that config holds no Garnet kext or tool entry, the next configure records it as the pre-Garnet baseline and archives the old one.
+
+### Added
+- On machines whose NVRAM does not survive a reboot, repeated failed boots now stop: the third boot keeps basic display output and leaves GPU acceleration off. Reinstalling, or `sudo garnetctl watchdog reset`, turns it back on.
+- `garnettest accel sessstat 2` shows how many jobs queue resets dropped; page 256 plus the slot number shows one session.
+
+### Changed
+- Large VRAM buffers prefer 2 MiB placement, which lowers address-translation cost (`garnet-align2m=0` disables it). Private Metal buffers of up to 1 MiB are placed in VRAM slabs.
+- Metal indirect compute dispatches no longer rewrite descriptors for each dispatch.
+- Freeing memory, closing a program or going to sleep with more than 2 seconds of GPU work queued no longer resets the GPU queue. Garnet waits up to 30 seconds while work completes. `garnet-busy-drain=0` restores a single 2-second wait.
+- Freeing a buffer or an SDMA ring that the GPU is still using can now return busy.
+- Release builds (`RDNA4_RELEASE=1`) refuse a working tree with uncommitted changes and derive `GARNET_BUILD_UUID` from `VERSION.json`, `deps.lock` and the commit.
+- `fetch-firmware.sh` fails on a firmware digest mismatch; `GARNET_ALLOW_FIRMWARE_DRIFT=1` stages the blob anyway.
+- Both release workflows require successful Linux and macOS CI for the release commit. Linux CI also runs the SMC, HDA audio, release-gate and dependency-ABI suites.
+
+### Fixed
+- **Kernel**
+  - Two programs submitting to the GPU scheduler or the security processor at the same time no longer overwrite each other's request.
+  - An unanswered scheduler request when creating a compute queue, or when bringing it back after sleep, no longer frees memory the GPU may still use.
+  - Two threads that notice the same stalled compute queue no longer reset it twice and drop newer work.
+  - A memory mapping that fails because page tables run out no longer frees those tables before the GPU has forgotten them.
+  - Copies that finish out of order on the SDMA queues no longer make a program look idle while an older copy still runs.
+  - The VRAM pool, VMID and SDMA locks can no longer wait for each other in a circle.
+  - One busy or failed reply from the power controller no longer turns fan control off until the next reboot.
+  - Boot failures are now also counted after a `garnet-*` boot argument changes.
+  - Waking after a suspend the driver could not complete no longer continues on a GPU that lost its memory. Running apps lose their GPU device. `garnet-s3-lossy=0` restores the old behaviour.
+- **Display and audio**
+  - HDMI links above 340 MHz get a full modeset when the display wakes.
+  - Unplugging or sleeping with a second display on HDMI 2.1 FRL now releases the link clocks before powering the output off, and a plain HDMI monitor can be used on that connector afterwards.
+  - A display started in an HDMI 2.1 FRL mode can change to a plain HDMI mode without staying black.
+  - A display that cannot be powered off is left untouched, and a wake that cannot reprogram the hardware is retried instead of being reported as successful.
+  - Brightness and volume changes made while the monitor bus was busy are written afterwards.
+  - DisplayPort link repeaters are returned to transparent mode before 8b/10b training, and the DP 2.x MST enable is written to the correct register.
+  - HDMI Forum sink data block parsing, CTA 8K and DCI 4Kp100 timings, DisplayID type II, V, VI and X timings and DisplayID 1.0/1.1 blocks.
+  - Monitors without DDC volume respond to the volume slider and mute; 4, 6 and 8 channel outputs declare the HDMI channel order; invalid samples play as silence.
+- **Metal**
+  - Dispatches with more than 65,535 threadgroups in one dimension now run completely, including indirect dispatches and compute indirect command buffers.
+  - Completion handlers run after a failed `commit`; a submit that fails with anything but out-of-memory quarantines the process's device.
+  - An IOSurface whose write-back fails stays dirty and is written again.
+  - Metal 4: CPU writes to Managed buffers (`didModifyRange:`) reach the GPU, and a command queue stops for good only when the device is lost.
+  - Cached shaders are translated again after a translator update.
+  - Shaders that ask whether a sparse texture tile is resident get the real answer again.
+- **Video**
+  - AV1: reserved OBU types are ignored instead of failing configuration or decode. H.264/HEVC: reserved, unspecified and enhancement-layer NAL units are skipped.
+  - Encoding: a picture that does not fit the output buffer fails instead of being truncated, and the next H.264/HEVC frame restarts from an IDR. Every accepted frame gets exactly one callback. Automatic levels pick the lowest level that fits the stream (Main tier).
+  - AFMF: interpolated frames move content by the full measured distance; a slow motion analysis no longer waits a present semaphore twice.
+- **Installer and recovery**
+  - The pre-Garnet OpenCore baseline is kept current, also during BootKC migration, and restore disables entries whose kext files are missing.
+  - Vaulted OpenCore installations are no longer modified.
+  - Recovery uninstall works under Full SIP and reports and retries a failure. `GarnetRecover.efi` keeps a bootable config.plist while replacing it.
+  - Uninstall finishes when a third-party AuxKC kext is missing from disk; the legacy AuxKC purge aborts when the AuxKC cannot be listed.
+  - Incomplete system-disk rollbacks are reported, and install checks free space first.
+  - `Garnet.app` runs a verified copy of `garnetctl` when asking for administrator rights.
+  - A development build of `GarnetMetal.bundle` is refused by the installers and by release verification unless `GARNET_ALLOW_DEV_BUNDLE=1`.
+
+### Known limitations and unverified scope
+- Host tests and object compilation on Linux passed. The macOS build, the Swift tests on macOS and all hardware checks of the merged tree are pending.
+- The DP 2.x MST enable needs a display with UHBR link rates, and display audio needs a monitor with speakers; neither was available.
+- Limitations listed for `0.3.0` still apply.
+
+## [0.3.0] - 2026-12-22
+
+Stable `0.3.0` release for RDNA 4 GPUs on macOS 26 (`main` branch). This release builds on `0.3.0b1` and `0.3.0b2` with sparse Darwin Vulkan entrypoint tables in Mesa RADV (eliminating 6,686 weak flat undefined imports and enabling `LC_DYLD_CHAINED_FIXUPS`), `GarnetMetal` cold-start optimizations, a `WindowServer` shared-timeline-waiter bypass, aligned LGPL-3.0 §4 notices, and `sync-version.py` parity for `src/garnet/src/garnet_version.h`.
+
+### Upgrade notes
+- **Upgrading from `0.2.x`**: `0.3.0` uses `'GRNT'` user-kernel ABI `2.2` and `libgarnet_m2vrt.dylib` ABI v2 (replacing the retired `libgarnetxlate.dylib`). BootKC users must update OpenCore `EFI/OC/Kexts/` alongside the app/bundle payload before rebooting (`Garnet.app` prompts with a one-click OpenCore EFI update).
+- **Upgrading from `0.3.0b1` / `0.3.0b2`**: `'GRNT'` ABI remains `2.2` and `libgarnet_m2vrt.dylib` remains ABI v2. Update `EFI/OC/Kexts/` and the installed payload together and reboot; users who added `garnet-ip-dispatch=0` on `0.3.0b1` can remove it.
+- **Full SIP users**: Temporarily unlock filesystem protection (`garnetctl sip unlock-fs` or `Garnet.app`), reboot, install `0.3.0` and update OpenCore EFI, reboot again, and re-lock Full SIP (`0x00000000`) afterward.
+- **macOS Software Updates**: Disable Garnet (`garnet=0`) or uninstall it before installing any macOS update. Full-BAR users should switch back to Small-BAR first (or use `GarnetRecover.efi` option `[4]` if an update breaks Full-BAR booting).
+
+### Changed and improved since `0.3.0b2`
+- **Sparse Darwin Vulkan entrypoint tables in Mesa RADV (`f97ac816`)**: Replaced weak flat undefined entrypoint externs across all 10 Mesa-generated dispatch tables with archive-driven sparse Darwin tables, linked `Foundation` for `NSNumber`, and removed `-Wl,-undefined,dynamic_lookup` so Apple `ld64` emits `LC_DYLD_CHAINED_FIXUPS` instead of `LC_DYLD_INFO_ONLY` (`6,687 -> 0` flat-namespace binds; `6,760` B chained fixups vs `310,520` B bind table, `-97.8%`; `1,508/1,508` table slots preserved). On RX 9060 XT, `dlopen(libvulkan_radeon.dylib)` drops from `201.18 ms` to `2.84 ms` (`70.9x`), `MTLCopyAllDevices()` drops from `226.73 ms` to `25.80 ms` (`8.79x`), and System Settings ExtensionKit cold loads drop `41.7%–59.4%` (LockScreen `796 -> 323 ms`, ControlCenter `859 -> 501 ms`, Sound `576 -> 312 ms`). (c1417fc8)
+- **`GarnetMetal` cold-start optimizations**: Restored bounded Mach-O `LC_UUID` reads via `pread()` (`O_NOFOLLOW`, 1 MiB load-command cap, thin 32/64 and fat/fat64 preferring `x86_64`, fail-closed) in `rdna4x_file_uuid()`, eliminating full-dylib mmap/SHA-256 hashing during enumeration; added `defer_pipecache_load` so `gm_open_radv_attempt()` loads and creates `VkPipelineCache` once without a redundant `vkMergePipelineCaches`; and deferred pretranslate worker `pthread` creation until the first enqueue while keeping pretranslation enabled by default (rolling back cleanly on first `pthread_create()` failure). On RX 9060 XT, cold `[dev newCommandQueue]` drops from `109.91 ms` to `7.53 ms` (`14.60x`) and combined cold probe (`MTLCopyAllDevices` + `newCommandQueue` + `newBuffer`) drops from `336.98 ms` to `34.30 ms` (`9.82x`). (260a2038, 335eda7e, 1977d693)
+- **Metal, Vulkan, and compositor hardening**:
+  - Bypassed the shared timeline waiter for `WindowServer` and failed closed to prevent compositor stalls. (5d54f4a7)
+  - Wired `VK_EXT_depth_clip_enable` (`vkCmdSetDepthClipEnableEXT`) dynamic state and static pipeline fallback, tracking Metal depth clip separately from depth clamp across render, mesh, and EDS3 paths. (a77cceed)
+  - Placed descriptor rings in GTT on Small-BAR configurations (`gm_desc_buffer.c`). (df0c17c9)
+  - Failed closed on helper `vkEndCommandBuffer()` errors and stage binding allocation failures. (7e376c5b, 0a1dcd67)
+- **Kernel diagnostics and version parity**:
+  - Published the last VM fault tuple in IORegistry (`Garnet,LastVmFault{Client,Vmid,Ring,Data0,Data1,Count}`). (f88254f4)
+  - Captured `IOAccelResource2` prepare failures in kernel state and `Garnet.app` / `garnetctl` diagnostics export, and logged BO allocation failure reasons and pool state in `garnet_vram_alloc.cpp`. (aeb079e1, a8b495b4)
+  - Switched `GarnetAccel`, `GarnetPCIBarCompat`, and `SMCGarnetGPU` `kmod_info.c` to share `GARNET_KEXT_VERSION_STR` from `src/garnet/src/garnet_version.h`, and probed ESP preflight artifacts on the target host in `tools/rdna4/bootkc-sip-experiment.sh`. (2578feeb, dd608475, 469b7593, b64a1cd7)
+- **Release engineering, compliance, and docs**:
+  - Aligned LGPL-3.0 §4 notices in `third-party/THIRD-PARTY-LICENSES.txt` and `tools/rdna4/build-release-dmg.sh` to reference `libgarnet_m2vrt.dylib`, `garnet-v030-runtime`, and `tools/rdna4/build-m2vrt.sh`. (917f4b5c)
+  - Updated `tools/build/sync-version.py` so `--sync-plists` keeps `src/garnet/src/garnet_version.h` (`GARNET_KEXT_VERSION_STR` and `GARNET_KEXT_BUILD`) aligned with `src/garnet/VERSION` and `Info.plist`. (81f7ddc9)
+  - Clarified OpenCore ReBAR keys in `docs/rdna4/full-bar-aperture.md` (`Booter -> Quirks -> ResizeAppleGpuBars` vs separate `UEFI -> Quirks -> ResizeGpuBars`; 8 GiB `ResizeGpuBars = 13` is experimental comparison only) and disabled scheduled Cutting Edge pre-release runs. (ab2911e0, fb0641d1, e2c3b434)
+- **Pre-release stability and fail-closed hardening**:
+  - Isolated blocking `WindowServer` direct timeline waits onto a per-queue lazy serial `_directWaitQueue` (`QOS_CLASS_USER_INTERACTIVE`) off the global `retireQ`.
+  - Recorded Managed linear-barrier commands before `submit_mu`, tracked drained dirty ranges by `buf->id` for rollback under `submit_mu` on helper/pre-submit failures, destroyed `upRb` on all terminal paths, and deferred Metal 4 `setLayout:GENERAL` until `linEnd == VK_SUCCESS`.
+  - Failed closed on all 11 Set-0 dummy descriptor OOM paths (`gm_v4_stage_desc_oom`), tightened the EDS3 fallback guard, retried `EINTR` in `gm_macho_pread_exact()`, and moved lazy pretranslate worker spawn ahead of slot allocation.
+  - Moved `n1c_bo_create()` failure `IOLog` calls outside `gVramPoolLock`/`s->lock`, incremented `prepare_depth` only on successful (`!failed`) `IOAccelResource2::prepare()` calls (logging untracked failures explicitly), added seqlock consistency for the IORegistry VM fault snapshot, and verified `GARNET_KEXT_BUILD` parity in `sync-version.py`.
+
+### Known limitations and unverified scope
+- **Navi 48 live sign-off**: `RX 9070 XT` (`rev 0xC0`), `RX 9070` (`rev 0xC3`), and `RX 9070 GRE` (`rev 0xC2`) `v0.3.0` live hardware sign-off remains pending (`RX 9070 XT` and `RX 9070` have community reports on earlier builds). `RX 9060` (`rev 0xC7`) and `Radeon AI PRO R9700 / R9700S` (`1002:7551`) remain experimental and untested on physical hardware; `R9600D` (`rev 0xC8`) is blocked.
+- **Physical HDCP / FairPlay encryption**: PSP 14.0.2 ASD loads on Navi 44, and DCN 4.01 HDCP 1.4/2.3 controller wiring is present, but live DTM/HDCP TA invocation and physical monitor HDCP / FairPlay encryption remain untested.
+- **Hardware IOMMU (`AppleVTD` / Intel VT-d `DMAR`)**: Physical passthrough over the 1 GiB `VMID 0` GART is verified on AMD AM5 (`Garnet,IommuStatus = "off-no-iommu"`); bare-metal Intel VT-d (`DisableIoMapper = false`) remains untested.
+- **S3 GPUVM PT shadow restore, dynamic GTT / `IOBSD` BootKC checks, and passive DP++ / HDMI YCbCr 4:2:0**: Verified offline; live hardware re-testing remains pending.
+- **Opt-in features**: `GARNET_NATIVE_PM4=1` and `garnet-runpm=1` remain opt-in (default off). Full SIP (`0x00000000`) cold-boot sign-off on the final release DMG is required before publishing.
+
+## [0.3.0b2] - 2026-12-19
+
+Maintenance beta of the `0.3.0` architecture series for RDNA 4 GPUs on macOS 26 (`main` branch). Compared against `0.3.0b1`, this release fixes the multi-SKU VBIOS-reserved VRAM attachment rejection reported in Issue #22, hardens S5 warm restarts after a latched `GPU declared HUNG` state, fixes two Navi 48 / single-SDMA boundary bugs, tightens `gm_sdma_blit` depth/stencil and pitched-copy guards, and stabilizes GitHub CI.
+
+### Upgrade notes
+- **Upgrading from `0.3.0b1`**: `'GRNT'` user-kernel ABI remains `2.2` and `libgarnet_m2vrt.dylib` remains ABI v2. BootKC users should update OpenCore `EFI/OC/Kexts/` alongside the app/bundle payload and reboot.
+- **Issue #22 workaround**: Users who added `garnet-ip-dispatch=0` on `0.3.0b1` can remove it after upgrading to `0.3.0b2`.
+
+### Fixed and improved since `0.3.0b1`
+- **Multi-SKU VBIOS-reserved VRAM attach fix (Issue #22)**: Allow bounded `512 MiB` VBIOS reservation slack strictly below `minVramGiB * 1 GiB` in `sku_vram_plausible()` while preserving the exact `maxVramGiB * 1 GiB` ceiling, fixing `ip-dispatch: invalid-vram-geometry` on RX 9070 GRE (`12224 MiB`), RX 9070 / XT, AI PRO R9700, RX 9060, and 8 GB RX 9060 XT. Aligned RX 9070 GRE (`0x7550 rev 0xC2`) `displayMallChans` from `16` to `8` to match `dcn_odm_mst_pure.h`. (a903ba62)
+- **GPU HUNG S5 warm-restart hardening**: On a latched `GPU declared HUNG` warm restart, `GarnetDriver::systemWillShutdown()` skips blocking ring waits, HDCP TA unload (retaining shmem), and HDR10 exit MMIO, performs immediate best-effort halts, and issues a bounded `smu_mode1_reset()` with PCI/ReBAR restore and `cold_post_wait_early_ready()` before PCIe quiesce (`garnet-s5-hung-reset=0` kill-switch, default ON). (865ffdca, b9f2fd77)
+- **Navi 48 and single-SDMA boundary fixes**: Gate `sdma_ext_queue_quiesce()` on `sdma_active_instance_count(dev)` so single-SDMA Navi 44 never touches absent `SDMA1` MMIO, derive `gmc_vram_alloc_init()` pool sizes from `gmc.real_vram_size` so `hiPool` is never silently disabled, and add multi-SKU offline tests covering RX 9070 XT, RX 9070, RX 9070 GRE, AI PRO R9700/S/R9600D, and RX 9060 XT 8 GB / 16 GB. (58ebf982)
+- **Metal `gm_sdma_blit` DCC depth/stencil and pitched-copy guards**: Enforce `gm_sdma_vk_fmt_is_depth_stencil()` and `img_has_dcc` (plus defense-in-depth refusal in `gm_sdma_blit_record_buf_tex()`) so depth/stencil and DCC depth/stencil surfaces never route through async SDMA/CP DMA, and reject non-3D `depth > 1`, non-divisible `bytes_per_row`/`bytes_per_image`, and 32-bit stride/origin overflows. (58ebf982)
+- **Build and CI fixes**: Pin Khronos `Vulkan-Headers` to `v1.4.335` across CI workflows (providing `VK_EXT_present_timing` for `garnet-afmf`), define `_XOPEN_SOURCE 700` for strict C99 `realpath()` in `garnet_gl_denylist.c`, fix `EarlyReadyResult::elapsedMs`, and include `radv_darwin_export_gfx3d_pm4_v1` / `radv_darwin_export_surface_pm4_v1` in `radv-guard-test.sh`. (b9f2fd77, e92470f4, 8146440c)
 
 ## [0.3.0b1] - 2026-12-18
 

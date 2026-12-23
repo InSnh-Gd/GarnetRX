@@ -8,16 +8,14 @@
 // "Taking non-sleepable RW lock with preemption enabled".
 #pragma once
 
+#include "garnet_vfs_guard_pure.h"
+
 #ifdef KERNEL
 #include <IOKit/IOService.h>
 #include <sys/vnode.h>
 #endif
 
 namespace garnet_vfs {
-
-inline bool root_mounted_check(bool hasIobsd, bool hasRootVnode) {
-    return hasIobsd && hasRootVnode;
-}
 
 #ifdef KERNEL
 inline bool root_mounted() {
@@ -32,6 +30,10 @@ inline bool root_mounted() {
     vnode_put(rvp);
     return true;
 }
+
+// Wake any BootKC VFS waiters (e.g. external firmware loader) the instant IOBSD publishes.
+void notify_iobsd_published();
+void wait_iobsd_or_sleep_ms(uint32_t ms);
 #endif
 
 } // namespace garnet_vfs

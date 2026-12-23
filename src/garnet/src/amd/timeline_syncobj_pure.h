@@ -903,6 +903,81 @@ static inline uint32_t garnet_timeline_parse_submit(const void *buf,
     return GARNET_TIMELINE_OK;
 }
 
+/* ---- Pure per-session 4 KiB read-only timeline counter page helpers ---- */
+
+static inline uint64_t garnet_timeline_ro_pack_handle_gen(uint32_t handle, uint32_t gen) {
+    return (uint64_t)handle | ((uint64_t)gen << 32);
+}
+
+static inline void garnet_timeline_ro_page_init(rdna4n_timeline_ro_page_t *page) {
+    if (!page) return;
+    uint8_t *raw = (uint8_t *)page;
+    for (size_t i = 0u; i < sizeof(*page); ++i) raw[i] = 0u;
+    page->magic      = RDNA4N_TIMELINE_RO_MAGIC;
+    page->version    = RDNA4N_TIMELINE_RO_VERSION;
+    page->slot_count = RDNA4N_TIMELINE_RO_MAX_SLOTS;
+    page->reserved0  = 0u;
+}
+
+static inline bool garnet_timeline_ro_slot_bind(rdna4n_timeline_ro_page_t *page,
+                                                uint32_t slot_idx,
+                                                uint32_t handle,
+                                                uint32_t gen,
+                                                uint64_t initial_val) {
+    if (!page || slot_idx >= RDNA4N_TIMELINE_RO_MAX_SLOTS || handle == 0u || gen == 0u) {
+        return false;
+    }
+    __atomic_store_n(&page->slots[slot_idx].value, initial_val, __ATOMIC_RELEASE);
+    __atomic_store_n(&page->slots[slot_idx].handle_gen,
+                     garnet_timeline_ro_pack_handle_gen(handle, gen),
+                     __ATOMIC_RELEASE);
+    return true;
+}
+
+static inline void garnet_timeline_ro_slot_update_monotonic(rdna4n_timeline_ro_page_t *page,
+                                                            uint32_t slot_idx,
+                                                            uint64_t new_val) {
+    if (!page || slot_idx >= RDNA4N_TIMELINE_RO_MAX_SLOTS) return;
+    uint64_t cur = __atomic_load_n(&page->slots[slot_idx].value, __ATOMIC_RELAXED);
+    while (new_val > cur) {
+        if (__atomic_compare_exchange_n(&page->slots[slot_idx].value, &cur, new_val,
+                                        true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+}
+
+static inline void garnet_timeline_ro_slot_unbind(rdna4n_timeline_ro_page_t *page,
+                                                  uint32_t slot_idx) {
+    if (!page || slot_idx >= RDNA4N_TIMELINE_RO_MAX_SLOTS) return;
+    __atomic_store_n(&page->slots[slot_idx].handle_gen, 0ull, __ATOMIC_RELEASE);
+}
+
+static inline bool garnet_timeline_ro_slot_read(const rdna4n_timeline_ro_page_t *page,
+                                                uint32_t slot_idx,
+                                                uint32_t expected_handle,
+                                                uint64_t *out_value,
+                                                uint32_t *out_gen) {
+    if (!page || !out_value || expected_handle == 0u) return false;
+    if (page->magic != RDNA4N_TIMELINE_RO_MAGIC ||
+        page->version != RDNA4N_TIMELINE_RO_VERSION ||
+        page->slot_count != RDNA4N_TIMELINE_RO_MAX_SLOTS ||
+        slot_idx >= RDNA4N_TIMELINE_RO_MAX_SLOTS) {
+        return false;
+    }
+    const uint64_t hg1 = __atomic_load_n(&page->slots[slot_idx].handle_gen, __ATOMIC_ACQUIRE);
+    const uint32_t gen = (uint32_t)(hg1 >> 32);
+    if (hg1 == 0ull || (uint32_t)(hg1 & 0xFFFFFFFFull) != expected_handle || gen == 0u) {
+        return false;
+    }
+    const uint64_t val = __atomic_load_n(&page->slots[slot_idx].value, __ATOMIC_ACQUIRE);
+    const uint64_t hg2 = __atomic_load_n(&page->slots[slot_idx].handle_gen, __ATOMIC_ACQUIRE);
+    if (hg1 != hg2) return false;
+    *out_value = val;
+    if (out_gen) *out_gen = gen;
+    return true;
+}
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

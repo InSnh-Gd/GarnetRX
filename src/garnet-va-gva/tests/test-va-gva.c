@@ -37,8 +37,17 @@ struct mock_backend_state {
     int destroyCtxCalls;
     int submitCalls;
     int queryCalls;
+    int notifyFailureCalls;
     enum garnet_avd_route lastRoute;
+    enum garnet_avd_route lastNotifyRoute;
+    const void *lastNotifyCodecParams;
+    const struct garnet_avd_command *lastNotifyChainedOutputCmd;
+    uint32_t lastNotifyWidth;
+    uint32_t lastNotifyHeight;
+    uint32_t lastNotifyDstFourCC;
     const void *lastBitstreamData;
+    uint8_t lastBitstreamBuf[16384];
+    uint32_t lastBitstreamBufBytes;
     uint32_t lastBitstreamOffset;
     uint32_t lastBitstreamBytes;
     uint32_t lastPoolType;
@@ -169,6 +178,10 @@ static int32_t mock_submit_command(void *userCtx,
     m->submitCalls++;
     m->lastRoute = desc->route;
     m->lastBitstreamData = desc->bitstreamData;
+    m->lastBitstreamBufBytes = desc->bitstreamBytes;
+    if (desc->bitstreamData && desc->bitstreamBytes <= sizeof(m->lastBitstreamBuf)) {
+        memcpy(m->lastBitstreamBuf, desc->bitstreamData, desc->bitstreamBytes);
+    }
     m->lastBitstreamOffset = desc->bitstreamOffset;
     m->lastBitstreamBytes = desc->bitstreamBytes;
     m->lastPoolType = desc->poolType;
@@ -212,6 +225,28 @@ static int32_t mock_submit_command(void *userCtx,
     return GARNET_AVD_OK;
 }
 
+static void mock_notify_decode_failure(void *userCtx,
+                                       void *devPtr,
+                                       enum garnet_avd_route route,
+                                       const void *codecParams,
+                                       const struct garnet_avd_command *chainedOutputCmd,
+                                       uint32_t width,
+                                       uint32_t height,
+                                       uint32_t dstFourCC) {
+    assert(devPtr != NULL);
+    struct mock_backend_state *m = (struct mock_backend_state *)userCtx;
+    assert(m != NULL);
+    pthread_mutex_lock(&m->lock);
+    m->notifyFailureCalls++;
+    m->lastNotifyRoute = route;
+    m->lastNotifyCodecParams = codecParams;
+    m->lastNotifyChainedOutputCmd = chainedOutputCmd;
+    m->lastNotifyWidth = width;
+    m->lastNotifyHeight = height;
+    m->lastNotifyDstFourCC = dstFourCC;
+    pthread_mutex_unlock(&m->lock);
+}
+
 static int32_t mock_query_fence(void *userCtx,
                                 void *dev,
                                 uint64_t fence,
@@ -239,6 +274,7 @@ static struct garnet_va_gva_backend make_mock_backend(struct mock_backend_state 
     b.destroy_context = mock_destroy_context;
     b.submit_command = mock_submit_command;
     b.query_fence = mock_query_fence;
+    b.notify_decode_failure = mock_notify_decode_failure;
     return b;
 }
 
@@ -2000,10 +2036,26 @@ static void test_macos26_abi_and_live_roundtrip(void) {
     q.token = tok[0];
     assert(accel->queryCommandCompletion(dp, &qList) == GARNET_AVD_OK);
 
-    /* Mixed poolIndex across HEVC slices fails closed with GARNET_AVD_ERR_BAD_PARAM. */
-    uint32_t mismatchIdx = 3u;
-    memcpy(hevcSlicesBuf + GARNET_AVD_HEVC_SLICE_STRIDE + GARNET_AVD_HEVC_SLICE_POOL_INDEX_OFF, &mismatchIdx, 4u);
-    assert(accel->scheduleCommands(dp, &cList, &tList) == GARNET_AVD_ERR_BAD_PARAM);
+    /* Mixed poolIndex across HEVC slices is normalized into a contiguous owned AU. */
+    {
+        uint32_t mismatchIdx = 1u;
+        uint8_t expected[1536];
+        memcpy(expected, (uint8_t *)poolPtrs[2] + 256u, 512u);
+        memcpy(expected + 512u, (uint8_t *)poolPtrs[1] + 768u, 1024u);
+        memcpy(hevcSlicesBuf + GARNET_AVD_HEVC_SLICE_STRIDE + GARNET_AVD_HEVC_SLICE_POOL_INDEX_OFF, &mismatchIdx, 4u);
+        assert(accel->scheduleCommands(dp, &cList, &tList) == GARNET_AVD_OK);
+        assert(m.lastPoolIndex == 2u && m.lastBitstreamOffset == 0u &&
+               m.lastBitstreamBytes == 1536u && m.lastSliceCount == 2u &&
+               m.lastSliceOffsets[0] == 0u && m.lastSliceOffsets[1] == 512u &&
+               m.lastBitstreamData != (const uint8_t *)poolPtrs[2] + 256u &&
+               m.lastBitstreamBufBytes == sizeof(expected) &&
+               memcmp(m.lastBitstreamBuf, expected, sizeof(expected)) == 0);
+        q.token = tok[0];
+        assert(accel->queryCommandCompletion(dp, &qList) == GARNET_AVD_OK);
+        /* Restore original pool index for subsequent tests. */
+        memcpy(hevcSlicesBuf + GARNET_AVD_HEVC_SLICE_STRIDE + GARNET_AVD_HEVC_SLICE_POOL_INDEX_OFF,
+               &hevcPoolIdx, 4u);
+    }
 
     /* 3. H.264 encode (+0x00/+0x04/+0x20/+0x330) and HEVC encode (+0x10/+0x398/+0x39c/+0x3b8) round-trips. */
     uint8_t h264EncParams[0x340];
@@ -2585,6 +2637,226 @@ static void test_hevc_parsed_parameters(void) {
     assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 10, &headers));
 }
 
+static void test_slice_normalization_black_fill_and_failure_callback(void) {
+    /* 10-bit neutral black fill layout: luma 64<<6=0x1000, chroma 512<<6=0x8000. */
+    uint8_t p010[32 * 16 + 32 * 8];
+    memset(p010, 0xCC, sizeof(p010));
+    struct garnet_avd_black_fill_geometry g10 = {
+        .width = 16u,
+        .height = 8u,
+        .planeOffset = { 0ull, 32ull * 8ull },
+        .planePitch = { 32u, 32u },
+        .backingBytes = sizeof(p010),
+        .is10Bit = true,
+        .fullRange = false,
+    };
+    assert(garnet_avd_fill_neutral_black(p010, &g10));
+    for (uint32_t i = 0u; i < 16u * 8u; ++i) {
+        assert(p010[i * 2u] == 0x00u && p010[i * 2u + 1u] == 0x10u);
+    }
+    for (uint32_t i = 0u; i < 16u * 4u; ++i) {
+        const size_t off = 32u * 8u + i * 2u;
+        assert(p010[off] == 0x00u && p010[off + 1u] == 0x80u);
+    }
+    for (uint32_t i = 16u * 2u; i < 32u; ++i) assert(p010[i] == 0xCCu);
+
+    uint8_t p010Full[32 * 8 + 32 * 4];
+    memset(p010Full, 0xCC, sizeof(p010Full));
+    g10.backingBytes = sizeof(p010Full);
+    g10.fullRange = true;
+    assert(garnet_avd_fill_neutral_black(p010Full, &g10));
+    for (uint32_t i = 0u; i < 16u * 8u; ++i) {
+        assert(p010Full[i * 2u] == 0x00u && p010Full[i * 2u + 1u] == 0x00u);
+    }
+    for (uint32_t i = 0u; i < 16u * 4u; ++i) {
+        const size_t off = 32u * 8u + i * 2u;
+        assert(p010Full[off] == 0x00u && p010Full[off + 1u] == 0x80u);
+    }
+
+    /* 8-bit limited/full NV12 and failing bounds/overlap checks. */
+    uint8_t nv12[16 * 8 + 16 * 4];
+    memset(nv12, 0xAA, sizeof(nv12));
+    struct garnet_avd_black_fill_geometry g8 = {
+        .width = 16u,
+        .height = 8u,
+        .planeOffset = { 0ull, 16ull * 8ull },
+        .planePitch = { 16u, 16u },
+        .backingBytes = sizeof(nv12),
+        .is10Bit = false,
+        .fullRange = false,
+    };
+    assert(garnet_avd_fill_neutral_black(nv12, &g8));
+    for (uint32_t i = 0u; i < 16u * 8u; ++i) assert(nv12[i] == 0x10u);
+    for (uint32_t i = 0u; i < 16u * 4u; ++i) assert(nv12[16u * 8u + i] == 0x80u);
+    g8.fullRange = true;
+    assert(garnet_avd_fill_neutral_black(nv12, &g8));
+    for (uint32_t i = 0u; i < 16u * 8u; ++i) assert(nv12[i] == 0x00u);
+    struct garnet_avd_black_fill_geometry bad = g8;
+    bad.backingBytes = 16u;
+    assert(!garnet_avd_fill_neutral_black(nv12, &bad));
+    bad = g8;
+    bad.planeOffset[1] = 8u;
+    assert(!garnet_avd_fill_neutral_black(nv12, &bad));
+
+    /* Bridge parse normalization + decode failure callback. */
+    struct mock_backend_state m;
+    init_mock_state(&m);
+    struct garnet_va_gva_backend b = make_mock_backend(&m);
+    garnet_va_gva_set_backend(&b);
+
+    uint32_t services[1] = { 0x3001u };
+    struct garnet_avd_create_input in = { .selectedIndex = 0, .services = services, .serviceMask = 1u };
+    struct garnet_avd_accelerator *accel = NULL;
+    struct garnet_avd_driver_capability cap;
+    assert(AVD_CreateAVDAccelerator(&accel, &in, &cap) == GARNET_AVD_OK);
+    struct garnet_avd_data_path *dp = NULL;
+    struct garnet_avd_data_path_create_input dpIn = { .accelerator = accel };
+    assert(accel->createDataPath(&dp, &dpIn) == GARNET_AVD_OK);
+
+    struct garnet_avd_context_config h264Cfg = {
+        .domain = GARNET_AVD_DOMAIN_DECODE,
+        .functionBit = GARNET_AVD_DEC_H264,
+        .width = 1920u,
+        .height = 1080u,
+        .srcFourCC = GARNET_AVD_FOURCC_RAWB,
+        .dstFourCC = GARNET_AVD_FOURCC_NV12,
+    };
+    struct garnet_avd_context_config hevcCfg = {
+        .domain = GARNET_AVD_DOMAIN_DECODE,
+        .functionBit = GARNET_AVD_DEC_HEVC,
+        .param0 = 3u,
+        .width = 3840u,
+        .height = 2160u,
+        .srcFourCC = GARNET_AVD_FOURCC_RAWB,
+        .dstFourCC = GARNET_AVD_FOURCC_X420,
+    };
+    const struct garnet_avd_context_config *cfgs[2] = { &h264Cfg, &hevcCfg };
+    void *handles[2] = { NULL, NULL };
+    struct garnet_avd_context_config_array arr = { .count = 2u, .items = cfgs, .outHandles = handles };
+    struct garnet_avd_create_contexts_io cio = { .configs = &arr };
+    assert(accel->createMediaContexts(dp, &cio) == GARNET_AVD_OK);
+
+    void *poolPtrs[4] = { NULL, NULL, NULL, NULL };
+    struct garnet_avd_buffer_pool_alloc pAlloc = {
+        .poolType = GARNET_AVD_BUFPOOL_PRIMARY,
+        .bufferSize = 8192u,
+        .bufferCount = 4u,
+        .outBufferPtrs = poolPtrs,
+    };
+    assert(accel->allocateBufferPool(dp, &pAlloc) == GARNET_AVD_OK);
+    for (uint32_t i = 0u; i < 4u; ++i) memset(poolPtrs[i], (int)(0x10u + i), 8192u);
+
+    /* H.264 non-monotonic slice offsets are reordered into a sequential owned AU. */
+    struct test_h264_dec_fixture fix;
+    memset(&fix, 0, sizeof(fix));
+    fix.slices[0].sliceBytes = 256u;
+    fix.slices[0].sliceOffset = 1024u;
+    fix.slices[1].sliceBytes = 512u;
+    fix.slices[1].sliceOffset = 256u;
+    fix.slicePtrs[0] = &fix.slices[0];
+    fix.slicePtrs[1] = &fix.slices[1];
+    uint32_t poolType = GARNET_AVD_BUFPOOL_PRIMARY, poolIdx = 1u, sliceCount = 2u;
+    const void *slicePtrs = fix.slicePtrs;
+    memcpy(fix.params + GARNET_AVD_H264_DEC_POOL_TYPE_OFF, &poolType, 4u);
+    memcpy(fix.params + GARNET_AVD_H264_DEC_POOL_INDEX_OFF, &poolIdx, 4u);
+    memcpy(fix.params + GARNET_AVD_H264_DEC_SLICE_COUNT_OFF, &sliceCount, 4u);
+    memcpy(fix.params + GARNET_AVD_H264_DEC_SLICE_PTRS_OFF, &slicePtrs, sizeof(slicePtrs));
+
+    struct garnet_avd_command h264Cmd = {
+        .domain = GARNET_AVD_DOMAIN_DECODE,
+        .functionBit = GARNET_AVD_DEC_H264,
+        .mediaContext = handles[0],
+        .codecParams = fix.params,
+    };
+    const struct garnet_avd_command *items[1] = { &h264Cmd };
+    void *tok[1] = { NULL };
+    struct garnet_avd_command_list cList = { .count = 1u, .items = items };
+    struct garnet_avd_command_token_list tList = { .count = 1u, .tokens = tok };
+    printf("non-monotonic path\n");
+    assert(accel->scheduleCommands(dp, &cList, &tList) == GARNET_AVD_OK);
+    assert(m.lastBitstreamOffset == 0u && m.lastBitstreamBytes == 768u &&
+           m.lastSliceCount == 2u && m.lastSliceOffsets[0] == 0u && m.lastSliceOffsets[1] == 256u &&
+           m.lastBitstreamData != (const uint8_t *)poolPtrs[1] + 1024u);
+    uint8_t expected[768];
+    memcpy(expected, (uint8_t *)poolPtrs[1] + 1024u, 256u);
+    memcpy(expected + 256u, (uint8_t *)poolPtrs[1] + 256u, 512u);
+    assert(memcmp(m.lastBitstreamBuf, expected, sizeof(expected)) == 0);
+    struct garnet_avd_command_query q = { .token = tok[0], .waitMode = 1u };
+    struct garnet_avd_command_query_list qList = { .count = 1u, .items = &q };
+    assert(accel->queryCommandCompletion(dp, &qList) == GARNET_AVD_OK);
+
+    /* HEVC ring-wrapped slices (offset drops) normalize into one owned AU. */
+    uint8_t hevcPic[0xe40];
+    memset(hevcPic, 0, sizeof(hevcPic));
+    uint32_t hw = 512u, hh = 512u, hbd = 2u;
+    memcpy(hevcPic + GARNET_AVD_HEVC_PIC_WIDTH_OFF, &hw, 4u);
+    memcpy(hevcPic + GARNET_AVD_HEVC_PIC_HEIGHT_OFF, &hh, 4u);
+    memcpy(hevcPic + GARNET_AVD_HEVC_PIC_BITDEPTH_LUMA_OFF, &hbd, 4u);
+    uint8_t slices[2u * GARNET_AVD_HEVC_SLICE_STRIDE];
+    memset(slices, 0, sizeof(slices));
+    uint32_t sp0 = 2u, sp1 = 0u, sb0 = 128u, sb1 = 64u;
+    uint64_t so0 = 128ull, so1 = 256ull;
+    memcpy(slices + GARNET_AVD_HEVC_SLICE_POOL_INDEX_OFF, &sp0, 4u);
+    memcpy(slices + GARNET_AVD_HEVC_SLICE_BS_OFFSET_OFF, &so0, 8u);
+    memcpy(slices + GARNET_AVD_HEVC_SLICE_BS_BYTES_OFF, &sb0, 4u);
+    memcpy(slices + GARNET_AVD_HEVC_SLICE_STRIDE + GARNET_AVD_HEVC_SLICE_POOL_INDEX_OFF, &sp1, 4u);
+    memcpy(slices + GARNET_AVD_HEVC_SLICE_STRIDE + GARNET_AVD_HEVC_SLICE_BS_OFFSET_OFF, &so1, 8u);
+    memcpy(slices + GARNET_AVD_HEVC_SLICE_STRIDE + GARNET_AVD_HEVC_SLICE_BS_BYTES_OFF, &sb1, 4u);
+    uint8_t hevcParams[0x70];
+    memset(hevcParams, 0, sizeof(hevcParams));
+    const void *picPtr = hevcPic, *slicesPtr = slices;
+    uint32_t count = 2u, tileX = 0u, tileY = 0u;
+    memcpy(hevcParams + GARNET_AVD_HEVC_DEC_PIC_PARAMS_OFF, &picPtr, sizeof(picPtr));
+    memcpy(hevcParams + GARNET_AVD_HEVC_DEC_SLICE_COUNT_OFF, &count, 4u);
+    memcpy(hevcParams + GARNET_AVD_HEVC_DEC_SLICES_PTR_OFF, &slicesPtr, sizeof(slicesPtr));
+    memcpy(hevcParams + GARNET_AVD_HEVC_DEC_TILE_X_OFF, &tileX, 4u);
+    memcpy(hevcParams + GARNET_AVD_HEVC_DEC_TILE_Y_OFF, &tileY, 4u);
+    struct garnet_avd_command hevcCmd = {
+        .domain = GARNET_AVD_DOMAIN_DECODE,
+        .functionBit = GARNET_AVD_DEC_HEVC,
+        .mediaContext = handles[1],
+        .codecParams = hevcParams,
+    };
+    items[0] = &hevcCmd;
+    printf("hevc ring wrap path\n");
+    assert(accel->scheduleCommands(dp, &cList, &tList) == GARNET_AVD_OK);
+    assert(m.lastPoolIndex == 2u && m.lastBitstreamOffset == 0u && m.lastBitstreamBytes == 192u &&
+           m.lastSliceCount == 2u && m.lastSliceOffsets[0] == 0u && m.lastSliceOffsets[1] == 128u);
+    uint8_t hevcExpected[192];
+    memcpy(hevcExpected, (uint8_t *)poolPtrs[2] + 128u, 128u);
+    memcpy(hevcExpected + 128u, (uint8_t *)poolPtrs[0] + 256u, 64u);
+    assert(memcmp(m.lastBitstreamBuf, hevcExpected, sizeof(hevcExpected)) == 0);
+    q.token = tok[0];
+    assert(accel->queryCommandCompletion(dp, &qList) == GARNET_AVD_OK);
+
+    /* Bad codecParams triggers notify_decode_failure without submitting. */
+    struct garnet_avd_command ppCmd = {
+        .domain = GARNET_AVD_DOMAIN_POSTPROC,
+        .functionBit = GARNET_AVD_PP_OUTPUT,
+        .mediaContext = handles[0],
+        .codecParams = hevcParams,
+    };
+    struct garnet_avd_command badCmd = {
+        .domain = GARNET_AVD_DOMAIN_DECODE,
+        .functionBit = GARNET_AVD_DEC_H264,
+        .mediaContext = handles[0],
+        .codecParams = (const void *)0x200u,
+        .chainedOutputCmd = &ppCmd,
+    };
+    items[0] = &badCmd;
+    const int before = m.submitCalls;
+    assert(accel->scheduleCommands(dp, &cList, &tList) == GARNET_AVD_ERR_BAD_PARAM);
+    assert(m.submitCalls == before && m.notifyFailureCalls == 1 &&
+           m.lastNotifyRoute == GARNET_AVD_ROUTE_H264_DECODE &&
+           m.lastNotifyWidth == 1920u && m.lastNotifyHeight == 1080u &&
+           m.lastNotifyDstFourCC == GARNET_AVD_FOURCC_NV12 &&
+           m.lastNotifyChainedOutputCmd == &ppCmd && m.lastNotifyCodecParams == (const void *)0x200u);
+
+    assert(accel->destroyDataPath(dp) == GARNET_AVD_OK);
+    assert(AVD_DestroyAVDAccelerator(accel) == GARNET_AVD_OK);
+    garnet_va_gva_set_backend(NULL);
+}
+
 int main(void) {
     test_avc_parsed_parameters();
     test_hevc_parsed_parameters();
@@ -2599,6 +2871,7 @@ int main(void) {
     test_batch_rollback_release_fence_and_encode_formats();
     test_macos26_abi_and_live_roundtrip();
     test_mock_session_lifecycle();
+    test_slice_normalization_black_fill_and_failure_callback();
     test_iosurface_handoff_and_caps();
     test_pool_exhaustion_handles_and_lifecycle();
     puts("PASS test-va-gva");

@@ -113,8 +113,9 @@ void appendHfVsdb(std::vector<uint8_t> &db, uint8_t maxTmdsDiv5Mhz, bool scdc,
 
 void appendHfScdb(std::vector<uint8_t> &db, uint8_t maxTmdsDiv5Mhz, bool scdc,
                   uint8_t frlCode, uint8_t b5Dc420Flags) {
-	db.push_back(static_cast<uint8_t>((7u << 5) | 5u));
+	db.push_back(static_cast<uint8_t>((7u << 5) | 7u));
 	db.push_back(0x79u);
+	db.push_back(0x00u); db.push_back(0x00u); // HF-SCDB reserved bytes before the version
 	db.push_back(0x01u);
 	db.push_back(maxTmdsDiv5Mhz);
 	db.push_back(scdc ? 0x80u : 0x00u);

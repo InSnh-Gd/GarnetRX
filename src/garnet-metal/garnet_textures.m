@@ -1283,9 +1283,89 @@ GARNET_INTERNAL void rdna4_cb_mark_texture_written(RDNA4CommandBuffer *cb, RDNA4
     [seg->iosWritten addObject:root];
 }
 
+static BOOL gm_ios_standin_alias_pair_ok(RDNA4Texture *root, RDNA4Texture *writer) {
+    if (!root || !writer || root == writer) return NO;
+    return gm_ios_standin_alias_copy_compatible(
+        root->_ios != NULL, root->_iosId, (uint32_t)root->_iosPlane,
+        (__bridge const void *)root, root->_img != VK_NULL_HANDLE,
+        root->_ioAccelSharedVram ? true : false,
+        root->_vsOwned ? true : false,
+        root->_iosLinear ? true : false,
+        (uint64_t)root->_w, (uint64_t)root->_h, (uint32_t)root->_pf,
+        writer->_ios != NULL, writer->_iosId, (uint32_t)writer->_iosPlane,
+        (__bridge const void *)writer, writer->_img != VK_NULL_HANDLE,
+        writer->_ioAccelSharedVram ? true : false,
+        writer->_vsOwned ? true : false,
+        writer->_iosLinear ? true : false,
+        (uint64_t)writer->_w, (uint64_t)writer->_h, (uint32_t)writer->_pf) ? YES : NO;
+}
+
+static BOOL gm_ios_emit_standin_alias_copy(RDNA4CommandBuffer *cb, VkCommandBuffer cmd,
+                                           RDNA4Texture *root, RDNA4Texture *writer, BOOL compute) {
+    if (!cb || !cmd || !root || !writer || root == writer) return NO;
+    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.cmd_copy_image || !RDNA4R.coreDev.vk.cmd_pipeline_barrier)
+        return NO;
+    if (root->_img == VK_NULL_HANDLE || writer->_img == VK_NULL_HANDLE || root->_img == writer->_img)
+        return NO;
+    if (!gm_ios_standin_alias_pair_ok(root, writer)) return NO;
+    if (compute) {
+        rdna4_tex_to_compute(cmd, writer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        rdna4_tex_to_compute(cmd, root, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    } else {
+        rdna4_tex_to(cmd, writer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        rdna4_tex_to(cmd, root, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    }
+    const VkImageLayout srcLay = rdna4_use_layout(writer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const VkImageLayout dstLay = rdna4_use_layout(root, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const RDNA4Fmt *f = root->_fmt ?: rdna4_fmt(root->_pf);
+    const VkImageAspectFlags aspect = f ? f->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageCopy reg = {
+        .srcSubresource = { aspect, 0u, 0u, 1u },
+        .srcOffset = { 0, 0, 0 },
+        .dstSubresource = { aspect, 0u, 0u, 1u },
+        .dstOffset = { 0, 0, 0 },
+        .extent = { (uint32_t)(root->_w ?: 1u), (uint32_t)(root->_h ?: 1u), 1u },
+    };
+    RDNA4R.coreDev.vk.cmd_copy_image(cmd, writer->_img, srcLay, root->_img, dstLay, 1u, &reg);
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    };
+    const VkPipelineStageFlags dstStage = compute
+        ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+        : (VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+           VK_PIPELINE_STAGE_TRANSFER_BIT);
+    RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage,
+                                           0u, 1u, &mb, 0u, NULL, 0u, NULL);
+    [cb rdna4RetainEncoded:writer];
+    root->_iosInitialDirty = NO;
+    root->_iosLastSeed = writer->_iosLastSeed;
+    root->_bufLastUploadCbId = cb->_core.cb_id;
+    root->_writtenDirty = YES;
+    [cb rdna4MarkIOSPlaneAliasCopiedFor:root];
+    return YES;
+}
+
 GARNET_INTERNAL BOOL rdna4_cb_needs_texture_upload(RDNA4CommandBuffer *cb, RDNA4Texture *tex, uint64_t cbId) {
     RDNA4Texture *root = gm_waited_staged_texture(cb, tex);
-    if (!root) return rdna4_tex_needs_host_upload_for_cb(tex, cbId);
+    if (!root) {
+        if (cb) {
+            RDNA4Texture *r = gm_tex_root(tex);
+            RDNA4Texture *writer = [cb rdna4IOSPlaneWriterFor:r];
+            if (writer != nil && gm_ios_standin_alias_pair_ok(r, writer)) {
+                return [cb rdna4IOSPlaneAliasSeqPendingFor:r];
+            }
+        }
+        return rdna4_tex_needs_host_upload_for_cb(tex, cbId);
+    }
+    if (cb) {
+        RDNA4Texture *writer = [cb rdna4IOSPlaneWriterFor:root];
+        if (writer != nil && gm_ios_standin_alias_pair_ok(root, writer)) {
+            return [cb rdna4IOSPlaneAliasSeqPendingFor:root];
+        }
+    }
     RDNA4CommandSegment *seg = cb->_curSegment;
     return ![seg->iosWritten containsObject:root] && ![seg->iosUploads objectForKey:root];
 }
@@ -1300,6 +1380,11 @@ GARNET_INTERNAL void rdna4_cb_sync_texture_upload(RDNA4CommandBuffer *cb, VkComm
         if (!cb || !root || !root->_iosStaging || root->_vsOwned || root->_iosLinear) {
             rdna4_tex_sync_host_upload_for_cb(cmd, tex, compute, cbId);
             return;
+        }
+        RDNA4Texture *writer = [cb rdna4IOSPlaneWriterFor:root];
+        if (writer != nil && gm_ios_standin_alias_pair_ok(root, writer)) {
+            if (![cb rdna4IOSPlaneAliasSeqPendingFor:root]) return;
+            if (gm_ios_emit_standin_alias_copy(cb, cmd, root, writer, compute)) return;
         }
         if (!rdna4_tex_needs_host_upload_for_cb(root, cb->_core.cb_id)) return;
         rdna4_ios_wait_pending_publish(root->_iosId);
@@ -1327,6 +1412,15 @@ GARNET_INTERNAL void rdna4_cb_sync_texture_upload(RDNA4CommandBuffer *cb, VkComm
         return;
     }
     RDNA4CommandSegment *seg = cb->_curSegment;
+    RDNA4Texture *writer = [cb rdna4IOSPlaneWriterFor:root];
+    if (writer != nil && gm_ios_standin_alias_pair_ok(root, writer)) {
+        if (![cb rdna4IOSPlaneAliasSeqPendingFor:root]) return;
+        if (gm_ios_emit_standin_alias_copy(cb, cmd, root, writer, compute)) {
+            if (!seg->iosWritten) seg->iosWritten = [NSMutableSet set];
+            [seg->iosWritten addObject:root];
+            return;
+        }
+    }
     if ([seg->iosWritten containsObject:root] || [seg->iosUploads objectForKey:root]) return;
     GarnetSurfaceUpload *upload;
     @synchronized (root) {

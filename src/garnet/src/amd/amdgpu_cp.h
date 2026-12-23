@@ -47,6 +47,9 @@ constexpr Register CP_RB_WPTR_POLL_ADDR_LO         = {0x1E8B, 0};
 constexpr Register CP_RB_WPTR_POLL_ADDR_HI         = {0x1E8C, 0};
 constexpr Register CP_RB_DOORBELL_CONTROL          = {0x1E8D, 0};
 constexpr Register CP_RB_ACTIVE                    = {0x1F40, 0};
+constexpr Register CP_GFX_MQD_BASE_ADDR            = {0x1E7E, 0};
+constexpr Register CP_GFX_MQD_BASE_ADDR_HI         = {0x1E7F, 0};
+constexpr Register CP_GFX_MQD_CONTROL              = {0x1E9A, 0};
 constexpr Register CP_INT_CNTL_RING0               = {0x1E0A, 0};
 constexpr Register CP_ME1_PIPE0_INT_CNTL           = {0x1E25, 0};
 

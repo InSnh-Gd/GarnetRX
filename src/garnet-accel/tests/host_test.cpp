@@ -4,6 +4,7 @@
 // Host ASan+UBSan verification suite for garnetaccel_pure.h, GarnetMetalOps.h,
 // GarnetDisplayOps.h, Info.plist/kmod_info.c consistency, and ops-header parity.
 #include "garnetaccel_pure.h"
+#include "../../garnet/tests/garnet_version_check.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -709,9 +710,8 @@ void test_metadata_and_header_parity() {
     std::string plist, kmod, installMd;
     check("read Info.plist", read_file_bytes(accelRoot + "/Info.plist", plist));
     check("Info.plist bundle id", plist.find("<string>org.garnet.accel</string>") != std::string::npos);
-    check("Info.plist version 0.3.0 / 0.3.0d165",
-          plist.find("<string>0.3.0</string>") != std::string::npos &&
-          plist.find("<string>0.3.0d165</string>") != std::string::npos);
+    check("Info.plist matches the driver version",
+          garnet_test_ver::plist_matches_version(bringRoot, plist));
     check("Info.plist has no OSBundleRequired (AuxKC only)", plist.find("OSBundleRequired") == std::string::npos);
     check("Info.plist has Garnet,AccelLink", plist.find("<key>Garnet,AccelLink</key>") != std::string::npos);
     check("Info.plist has MetalPluginName GarnetMetal", plist.find("<string>GarnetMetal</string>") != std::string::npos);
@@ -729,9 +729,8 @@ void test_metadata_and_header_parity() {
           plist.find("<string>20.0.0</string>") != std::string::npos);
 
     check("read kmod_info.c", read_file_bytes(accelRoot + "/src/kmod_info.c", kmod));
-    check("kmod_info.c declares org.garnet.accel 0.3.0d165",
-          kmod.find("org.garnet.accel") != std::string::npos &&
-          kmod.find("\"0.3.0d165\"") != std::string::npos);
+    check("GarnetAccel uses the shared kext version",
+          kmod.find("KMOD_EXPLICIT_DECL(org.garnet.accel, GARNET_KEXT_VERSION_STR,") != std::string::npos);
 
     check("read INSTALL.md", read_file_bytes(accelRoot + "/INSTALL.md", installMd));
     check("INSTALL.md preserves kmutil safety anchor",

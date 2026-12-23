@@ -424,7 +424,7 @@ uint64_t SdmaUserRingManager::readSlotFenceSeq(uint32_t slotIdx) const {
 
 void SdmaUserRingManager::refreshGlobalRetired() {
     for (uint32_t i = 0u; i < pool_.active_slots; ++i) {
-        if (!pool_.slots[i].leased || !rt_[i].wb_cpu) continue;
+        if ((!pool_.slots[i].leased && !pool_.slots[i].unresolved_fence) || !rt_[i].wb_cpu) continue;
         const uint64_t r = readSlotFenceSeq(i);
         const uint64_t rptrDw = readSlotRptrDwords(i);
         garnet_sdma_slot_retire_up_to(&pool_.slots[i], r);
@@ -914,6 +914,26 @@ bool SdmaUserRingManager::isSeqRetired(uint64_t rawSeq) {
     IOLockUnlock(lock_);
     leaveActiveOp();
     return done;
+}
+
+kern_return_t SdmaUserRingManager::waitSlotSeqs(const DeviceContext &dev,
+                                                uint64_t seqs[GARNET_SDMA_MAX_SLOTS],
+                                                uint64_t timeoutUs, bool *outBusy) {
+    if (!seqs || !outBusy) return kIOReturnBadArgument;
+    for (uint64_t elapsed = 0ull;;) {
+        bool pending = false;
+        for (uint32_t i = 0u; i < GARNET_SDMA_MAX_SLOTS; ++i) {
+            if (seqs[i] != 0ull && isSeqRetired(seqs[i])) seqs[i] = 0ull;
+            pending = pending || (seqs[i] != 0ull);
+        }
+        *outBusy = pending;
+        if (!pending) return kIOReturnSuccess;
+        if (pool_.quarantined || dev.graphicsPowerQuarantined()) return kSdmaKrAborted;
+        if (__atomic_load_n(&quiescing_, __ATOMIC_ACQUIRE) != 0u) return kIOReturnNotReady;
+        if (elapsed >= timeoutUs) return kIOReturnSuccess;
+        if (elapsed < 1000u) { IODelay(20); elapsed += 20u; }
+        else                 { IOSleep(1);  elapsed += 1000u; }
+    }
 }
 
 bool SdmaUserRingManager::releaseSession(DeviceContext &dev, GMCContext &gmc, uint64_t sessionToken) {

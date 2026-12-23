@@ -52,6 +52,7 @@ typedef struct {
     _Atomic uint64_t   chunks_created;
     _Atomic uint64_t   chunks_recycled;
     _Atomic uint64_t   chunks_destroyed;
+    _Atomic uint64_t   bar0_flushes;
     bool               initialized;
 } gm_bytes_pool_t;
 
@@ -79,6 +80,9 @@ typedef struct {
     uint64_t           bytes_allocated;
     uint64_t           alloc_count;
     uint64_t           overflow_fallbacks;
+    bool               bar0_dirty;
+    void              *bar0_last_ptr;
+    uint64_t           bar0_flush_count;
 } gm_bytes_ring_t;
 
 /* Device pool lifecycle. */
@@ -100,6 +104,10 @@ bool gm_bytes_ring_alloc(gm_bytes_ring_t *ring,
                          uint64_t len,
                          uint64_t completed_serial,
                          gm_bytes_slice_t *out_slice);
+
+/* Execute one unified sfence + 4-byte PCIe BAR0 readback drain if this ring wrote to
+ * a device-local BAR0 OOM-spill chunk since the last flush. Returns true if flushed. */
+bool gm_bytes_ring_flush_bar0_if_dirty(gm_bytes_ring_t *ring);
 
 /* Return all chunks leased by this CB to the device pool stamped with `retire_serial`. */
 void gm_bytes_ring_retire(gm_bytes_ring_t *ring, uint64_t retire_serial);

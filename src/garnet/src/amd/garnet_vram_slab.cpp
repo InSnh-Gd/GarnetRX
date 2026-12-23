@@ -7,6 +7,7 @@
 
 #include "garnet_vram_slab.hpp"
 #include "garnet_vram_slab_bridge_pure.h"
+#include "garnet_submit_pure.h"
 
 #include <string.h>
 #include <IOKit/IOLib.h>
@@ -104,6 +105,18 @@ bool init_one_pool(VRAMBumpAllocator &rangeAlloc, bool isSmallBarVis,
 }
 
 } // namespace
+
+bool vram_align2m_on() {
+    static uint32_t sLatch = 0u;
+    uint32_t v = __atomic_load_n(&sLatch, __ATOMIC_ACQUIRE);
+    if (v == 0u) {
+        uint32_t arg = 1u;
+        const bool off = PE_parse_boot_argn("garnet-align2m", &arg, sizeof(arg)) && arg == 0u;
+        v = off ? 1u : 2u;
+        __atomic_store_n(&sLatch, v, __ATOMIC_RELEASE);
+    }
+    return v == 2u;
+}
 
 bool vram_slab_boot_on() {
     uint32_t v = __atomic_load_n(&gSlabBootLatch, __ATOMIC_ACQUIRE);
@@ -215,7 +228,10 @@ bool vram_pool_alloc_locked(GMCContext &gmc, bool hi, uint64_t bytes, uint64_t a
     }
 
     VRAMBumpAllocator &rangeAlloc = hi ? gmc.vram_alloc_hi : gmc.vram_alloc;
-    return rangeAlloc.is_inited() && rangeAlloc.alloc(bytes, align, out);
+    if (!rangeAlloc.is_inited()) return false;
+    const uint64_t place = rdna4native::s1c::bo_place_align(bytes, align, rangeAlloc.bytes_free(), rangeAlloc.size(),
+                                                    vram_align2m_on());
+    return rangeAlloc.alloc_preferring(bytes, align, place, out);
 }
 
 void vram_pool_free_locked(GMCContext &gmc, bool hi, const VRAMAllocation &a) {

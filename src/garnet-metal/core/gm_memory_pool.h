@@ -17,6 +17,8 @@ extern "C" {
 #define GM_POOL_GTT_SLAB_BYTES       (1ull << 20)
 #define GM_POOL_MIN_SLAB_BYTES       (512ull << 10)
 #define GM_POOL_SUBALLOC_MAX_BYTES   (256ull << 10)
+/* Unmapped VRAM only: blocks of their own below 2 MiB are mapped with 4 KiB PTEs, a slab is not. */
+#define GM_POOL_PRIVATE_SUBALLOC_MAX_BYTES (1ull << 20)
 #define GM_POOL_RECYCLE_BLOCK_MAX    (256ull << 20)
 #define GM_POOL_RECYCLE_CAP_DEFAULT  (256ull << 20)
 #define GM_POOL_GTT_RECYCLE_CAP_DEFAULT (128ull << 20)

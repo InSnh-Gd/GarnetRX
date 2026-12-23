@@ -29,6 +29,7 @@ extern "C" {
 #define GARNET_ESP_STATUS_RESTORED "restored"
 #define GARNET_ESP_STATUS_SKIPPED_NO_BACKUP "skipped-no-backup"
 #define GARNET_ESP_STATUS_SKIPPED_INVALID_BACKUP "skipped-invalid-backup"
+#define GARNET_ESP_STATUS_SKIPPED_VAULTED "skipped-vaulted"
 #define GARNET_ESP_STATUS_ERROR "error"
 
 #define GARNET_PLIST_MIN_BYTES 64u
@@ -1445,6 +1446,61 @@ static inline garnet_plist_patch_status_t garnet_recover_sanitize_missing_kexts(
         *out_disabled_count = disabled_count;
     }
     return GARNET_PLIST_PATCH_OK;
+}
+
+/* Replacing config.plist. FAT has no atomic replace and UEFI refuses to rename onto an existing
+ * file, so: write and verify config.plist.new, delete the old file, rename. */
+typedef enum garnet_config_file {
+    GARNET_CONFIG_LIVE = 0,
+    GARNET_CONFIG_NEW = 1
+} garnet_config_file_t;
+
+typedef struct {
+    bool (*write_file)(void *ctx, garnet_config_file_t file, const uint8_t *data, size_t len);
+    bool (*matches)(void *ctx, garnet_config_file_t file, const uint8_t *data, size_t len);
+    bool (*remove)(void *ctx, garnet_config_file_t file);
+    bool (*rename_new_to_live)(void *ctx);
+} garnet_config_ops_t;
+
+typedef enum garnet_replace_result {
+    GARNET_REPLACE_OK = 0,
+    GARNET_REPLACE_UNCHANGED = 1,      /* config.plist was not touched */
+    GARNET_REPLACE_ROLLED_BACK = 2,    /* the previous contents were written back and verified */
+    GARNET_REPLACE_NO_VALID_CONFIG = 3 /* config.plist.new is kept; the ESP needs a manual fix */
+} garnet_replace_result_t;
+
+static inline garnet_replace_result_t garnet_recover_replace_config(
+    const garnet_config_ops_t *ops,
+    void *ctx,
+    const uint8_t *next,
+    size_t next_len,
+    const uint8_t *previous,
+    size_t previous_len
+) {
+    if (!ops->write_file(ctx, GARNET_CONFIG_NEW, next, next_len) ||
+        !ops->matches(ctx, GARNET_CONFIG_NEW, next, next_len)) {
+        (void)ops->remove(ctx, GARNET_CONFIG_NEW);
+        return GARNET_REPLACE_UNCHANGED;
+    }
+    if (!ops->remove(ctx, GARNET_CONFIG_LIVE)) {
+        if (ops->matches(ctx, GARNET_CONFIG_LIVE, previous, previous_len)) {
+            (void)ops->remove(ctx, GARNET_CONFIG_NEW);
+            return GARNET_REPLACE_UNCHANGED;
+        }
+    } else if (ops->rename_new_to_live(ctx) && ops->matches(ctx, GARNET_CONFIG_LIVE, next, next_len)) {
+        return GARNET_REPLACE_OK;
+    }
+    if (ops->write_file(ctx, GARNET_CONFIG_LIVE, next, next_len) &&
+        ops->matches(ctx, GARNET_CONFIG_LIVE, next, next_len)) {
+        (void)ops->remove(ctx, GARNET_CONFIG_NEW);
+        return GARNET_REPLACE_OK;
+    }
+    if (ops->write_file(ctx, GARNET_CONFIG_LIVE, previous, previous_len) &&
+        ops->matches(ctx, GARNET_CONFIG_LIVE, previous, previous_len)) {
+        (void)ops->remove(ctx, GARNET_CONFIG_NEW);
+        return GARNET_REPLACE_ROLLED_BACK;
+    }
+    return GARNET_REPLACE_NO_VALID_CONFIG;
 }
 
 #ifdef __cplusplus

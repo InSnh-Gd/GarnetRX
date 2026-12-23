@@ -12,6 +12,10 @@
 #   tools/fetch-firmware.sh <linux-firmware-dir>
 #   CHIPS="navi44" tools/fetch-firmware.sh <linux-firmware-dir>
 #
+# A blob whose SHA-256 differs from its pin is removed and the script fails.
+# GARNET_ALLOW_FIRMWARE_DRIFT=1 stages it anyway, for trying a newer
+# linux-firmware revision.
+#
 # Firmware images remain subject to AMD's LICENSE.amdgpu redistribution terms.
 
 set -euo pipefail
@@ -84,9 +88,14 @@ stage_image() {
         printf 'staged   %s.bin (%s bytes, sha256 %s; unpinned)\n' "$stem" "$size_bytes" "$actual_hash"
     elif [ "$actual_hash" = "$ref_hash" ]; then
         printf 'verified %s.bin (%s bytes)\n' "$stem" "$size_bytes"
-    else
-        printf 'WARN     %s.bin digest drift (got %s, reference %s) — staged anyway\n' \
+    elif [ "${GARNET_ALLOW_FIRMWARE_DRIFT:-0}" = 1 ]; then
+        printf 'WARN     %s.bin digest mismatch (got %s, reference %s), staged anyway\n' \
             "$stem" "$actual_hash" "$ref_hash"
+    else
+        rm -f "$out_file"
+        printf 'FAIL     %s.bin digest mismatch (got %s, reference %s); set GARNET_ALLOW_FIRMWARE_DRIFT=1 to stage it anyway\n' \
+            "$stem" "$actual_hash" "$ref_hash" >&2
+        exit 1
     fi
 }
 

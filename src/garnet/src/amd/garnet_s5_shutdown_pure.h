@@ -41,6 +41,24 @@ constexpr bool bringup_hw_suspend_skip_waits(bool gpuHung, bool bestEffort) {
     return gpuHung && bestEffort;
 }
 
+// Send smu_prepare_mp1_for_unload() only when GC MMIO teardown actually ran
+// (gcAwakeForTeardown) and SMU is online and healthy; never notify MP1 when GC
+// engine teardown was skipped.
+constexpr bool s5_should_send_prepare_mp1_for_unload(bool sendPrepareUnload,
+                                                     bool gcAwakeForTeardown,
+                                                     bool smuOnline,
+                                                     bool smuFaulted,
+                                                     bool gpuHung) {
+    return sendPrepareUnload && gcAwakeForTeardown && smuOnline &&
+           !smuFaulted && !gpuHung;
+}
+
+// Legacy RB0 and non-fatal MES fallback paths skip the MES/KGQ mapping that
+// GFXOFF arming relies on; keep GFXOFF suppressed whenever either is active.
+constexpr bool gfxoff_legacy_path_blocked(bool cpLegacyRb, bool mesFailed) {
+    return cpLegacyRb || mesFailed;
+}
+
 constexpr uint32_t kHealthySdmaPollMs       = 500u;
 constexpr uint32_t kHealthyMesWaitUs        = 1000000u;
 constexpr uint32_t kHealthyCpHaltPollMs     = 1000u;

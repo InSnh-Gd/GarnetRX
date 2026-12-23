@@ -89,6 +89,7 @@ VkResult garnet_vt_decode_engine_query_fence(struct garnet_vt_decode_engine *eng
                                              uint64_t fence, bool wait, uint64_t timeoutNs,
                                              enum garnet_vt_fence_status *outStatus);
 VkResult garnet_vt_decode_engine_flush(struct garnet_vt_decode_engine *engine, uint64_t timeoutNs);
+VkResult garnet_vt_decode_engine_reset_session(struct garnet_vt_decode_engine *engine);
 void garnet_vt_decode_engine_destroy(struct garnet_vt_decode_engine *engine);
 
 VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,

@@ -21,7 +21,9 @@ typedef struct {
     uint64_t step_ns;
     uint64_t timeline_val;
     uint32_t timeline_state;
+    uint32_t query_calls;
     uint32_t wait_calls;
+    uint32_t async_calls;
     uint32_t satisfy_on_wait_call;
     bool     async_already_signaled;
     int      force_rc;
@@ -31,7 +33,10 @@ typedef struct {
     uint32_t umq_destroy_calls;
     uint32_t umq_reply_page_idx;
     uint32_t umq_reply_map_handle;
+    bool     tl_ro_supported;
+    size_t   tl_ro_map_size_override;
     struct rdna4n_session_seqno_page seqno_page;
+    struct rdna4n_timeline_ro_page   tl_ro_page;
     uint8_t  umq_doorbell_buf[4096];
     void (*armed_cb)(void *, int, uint64_t);
     void *armed_refcon;
@@ -68,6 +73,7 @@ static int fake_call(void *ctx, uint32_t sel,
         assert(sin && sin[0] == 7u);
         return 0;
     case RDNA4N_SEL_TIMELINE_QUERY:
+        f->query_calls++;
         sout[0] = f->timeline_val;
         sout[1] = f->timeline_state;
         *nsout = 2u;
@@ -139,6 +145,7 @@ static int fake_async(void *ctx, uint32_t sel,
     fake_tier_ctx_t *f = (fake_tier_ctx_t *)ctx;
     assert(sel == RDNA4N_SEL_TIMELINE_WAIT_ASYNC && nsin == 3u && sin);
     if (f->force_rc != 0) return f->force_rc;
+    f->async_calls++;
     f->armed_cb = cb;
     f->armed_refcon = refcon;
     sout[0] = f->async_already_signaled ? 1ull : 0ull;
@@ -158,6 +165,11 @@ static int fake_map(void *ctx, uint32_t handle, bool ro, void **addr, size_t *sz
     if (handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE) {
         *addr = f->umq_doorbell_buf;
         *sz = sizeof(f->umq_doorbell_buf);
+        return 0;
+    }
+    if (handle == RDNA4N_MEM_TIMELINE_RO_PAGE && f->tl_ro_supported) {
+        *addr = &f->tl_ro_page;
+        *sz = f->tl_ro_map_size_override ? f->tl_ro_map_size_override : sizeof(f->tl_ro_page);
         return 0;
     }
     return -1;
@@ -237,11 +249,13 @@ static void test_timeline_syncobj_and_async_notify(void) {
 }
 
 static void test_seqno_ro_page_and_bar2_deny(void) {
-    /* Zero-trust map-handle policy: NEVER permit BAR2 Page 0 (0x80000002). */
+    /* Zero-trust map-handle policy: permit 0x80000001, 0x80000003, 0x80000004;
+     * NEVER permit BAR2 Page 0 (0x80000002). */
     assert(gm_grnt_map_handle_allowed(RDNA4N_MEM_SEQNO_RO_PAGE));
     assert(gm_grnt_map_handle_allowed(RDNA4N_MEM_UMQ_DOORBELL_PAGE));
+    assert(gm_grnt_map_handle_allowed(RDNA4N_MEM_TIMELINE_RO_PAGE));
     assert(!gm_grnt_map_handle_allowed(RDNA4N_MEM_BAR2_DOORBELL_DENY));
-    assert(!gm_grnt_map_handle_allowed(0x80000004u));
+    assert(!gm_grnt_map_handle_allowed(0x80000005u));
     assert(!gm_grnt_map_handle_allowed(0u));
 
     fake_tier_ctx_t f;
@@ -635,9 +649,167 @@ static void test_shared_event_timeline_chaining_and_coherence(void) {
     free(tbuf);
 }
 
+typedef struct {
+    struct rdna4n_timeline_ro_page *page;
+    uint32_t                        handle;
+    _Atomic bool                    started;
+    _Atomic bool                    stop;
+} ro_aba_writer_ctx_t;
+
+static void *ro_aba_writer_thread(void *arg) {
+    ro_aba_writer_ctx_t *w = (ro_aba_writer_ctx_t *)arg;
+    struct rdna4n_timeline_ro_slot *slot = &w->page->slots[w->handle - 1u];
+    atomic_store_explicit(&w->started, true, memory_order_release);
+    for (uint64_t iter = 1ull; !atomic_load_explicit(&w->stop, memory_order_relaxed); ++iter) {
+        const uint64_t gen = (iter & 1ull) ? 1ull : 2ull;
+        const uint64_t val = (gen << 48) | iter;
+        /* Kernel destroy/recycle protocol: clear handle_gen -> write value -> publish new gen. */
+        __atomic_store_n(&slot->handle_gen, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&slot->value, val, __ATOMIC_RELEASE);
+        __atomic_store_n(&slot->handle_gen, (gen << 32) | (uint64_t)w->handle, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
+static void test_timeline_ro_page_zero_syscall_and_fallback(void) {
+    fake_tier_ctx_t f;
+    memset(&f, 0, sizeof(f));
+    f.now_ns = 1000ull;
+    f.step_ns = RDNA4N_WAIT_CAP_NS;
+    f.timeline_val = 55ull;
+    f.timeline_state = RDNA4N_TIMELINE_STATE_SHARED;
+
+    gm_grnt_tier_ops_t ops = {
+        .ctx = &f,
+        .call_method = fake_call,
+        .call_async_method = fake_async,
+        .map_memory = fake_map,
+        .unmap_memory = fake_unmap,
+        .now_ns = fake_now,
+    };
+
+    /* 1. Older kext without 0x80000004 support leaves tl_ro_page == NULL and falls back cleanly. */
+    gm_timeline_sync_t ts;
+    gm_timeline_sync_init(&ts, &ops, RDNA4N_CAP_TIMELINE_SYNCOBJ);
+    assert(ts.capable && ts.tl_ro_page == NULL && f.unmap_calls == 0u);
+    uint64_t val = 0ull;
+    assert(gm_timeline_query(&ts, 7u, &val, NULL) && val == 55ull && f.query_calls == 1u);
+    gm_timeline_sync_destroy(&ts);
+
+    /* 2. Corrupted magic, bad version, invalid slot_count, and wrong size fail closed + unmap. */
+    f.tl_ro_supported = true;
+    f.tl_ro_page.magic = 0xDEADBEEFu;
+    f.tl_ro_page.version = RDNA4N_TIMELINE_RO_VERSION;
+    f.tl_ro_page.slot_count = 64u;
+    gm_timeline_sync_init(&ts, &ops, RDNA4N_CAP_TIMELINE_SYNCOBJ);
+    assert(ts.tl_ro_page == NULL && f.unmap_calls == 1u);
+    assert(gm_timeline_query(&ts, 7u, &val, NULL) && val == 55ull && f.query_calls == 2u);
+
+    f.tl_ro_page.magic = RDNA4N_TIMELINE_RO_MAGIC;
+    f.tl_ro_page.version = 99u;
+    gm_timeline_sync_init(&ts, &ops, RDNA4N_CAP_TIMELINE_SYNCOBJ);
+    assert(ts.tl_ro_page == NULL && f.unmap_calls == 2u);
+
+    f.tl_ro_page.version = RDNA4N_TIMELINE_RO_VERSION;
+    f.tl_ro_page.slot_count = 0u;
+    gm_timeline_sync_init(&ts, &ops, RDNA4N_CAP_TIMELINE_SYNCOBJ);
+    assert(ts.tl_ro_page == NULL && f.unmap_calls == 3u);
+
+    f.tl_ro_page.slot_count = RDNA4N_TIMELINE_RO_MAX_SLOTS + 1u;
+    gm_timeline_sync_init(&ts, &ops, RDNA4N_CAP_TIMELINE_SYNCOBJ);
+    assert(ts.tl_ro_page == NULL && f.unmap_calls == 4u);
+
+    f.tl_ro_page.slot_count = 64u;
+    f.tl_ro_map_size_override = 2048u;
+    gm_timeline_sync_init(&ts, &ops, RDNA4N_CAP_TIMELINE_SYNCOBJ);
+    assert(ts.tl_ro_page == NULL && f.unmap_calls == 5u);
+    f.tl_ro_map_size_override = 0u;
+
+    /* 3. Valid 4 KiB 'GRTL' v1 page: zero-syscall query and already-satisfied waits hit 0 ioctls. */
+    gm_timeline_sync_init(&ts, &ops, RDNA4N_CAP_TIMELINE_SYNCOBJ);
+    assert(ts.capable && ts.tl_ro_page == &f.tl_ro_page && ts.tl_ro_slots == 64u);
+    assert(f.last_map_handle == RDNA4N_MEM_TIMELINE_RO_PAGE && f.last_map_ro);
+
+    const uint32_t h = 7u;
+    f.tl_ro_page.slots[h - 1u].value = 42ull;
+    f.tl_ro_page.slots[h - 1u].handle_gen = (UINT64_C(1) << 32) | h;
+    f.query_calls = 0u;
+    f.wait_calls = 0u;
+    f.async_calls = 0u;
+
+    assert(gm_timeline_query(&ts, h, &val, NULL) && val == 42ull);
+    assert(f.query_calls == 0u && atomic_load(&ts.ro_query_hits) == 1ull);
+
+    /* Advancing counter in shared page is visible immediately with 0 syscalls. */
+    __atomic_store_n(&f.tl_ro_page.slots[h - 1u].value, 99ull, __ATOMIC_RELEASE);
+    assert(gm_timeline_query(&ts, h, &val, NULL) && val == 99ull && f.query_calls == 0u);
+
+    /* Already-satisfied sync & async waits return SATISFIED with 0 kernel wait ioctls. */
+    assert(gm_timeline_wait_sync(&ts, h, 99ull, 1000000ull, &val) == GM_TL_WAIT_SATISFIED);
+    assert(val == 99ull && f.wait_calls == 0u);
+    uint64_t cb_val = 0ull;
+    assert(gm_timeline_wait_async(&ts, h, 99ull, dummy_async_cb, &cb_val) == GM_TL_WAIT_SATISFIED);
+    assert(f.async_calls == 0u);
+
+    /* Unsatisfied future value still blocks via kernel TIMELINE_WAIT / TIMELINE_WAIT_ASYNC. */
+    f.satisfy_on_wait_call = 1u;
+    assert(gm_timeline_wait_sync(&ts, h, 120ull, 1000000ull, &val) == GM_TL_WAIT_SATISFIED);
+    assert(val == 120ull && f.wait_calls == 1u);
+    f.async_already_signaled = false;
+    assert(gm_timeline_wait_async(&ts, h, 150ull, dummy_async_cb, &cb_val) == GM_TL_WAIT_ARMED);
+    assert(f.async_calls == 1u);
+
+    /* Query requesting explicit kernel state_flags falls through to TIMELINE_QUERY. */
+    uint32_t st_flags = 0u;
+    f.timeline_val = 120ull;
+    assert(gm_timeline_query(&ts, h, &val, &st_flags) && val == 120ull);
+    assert(st_flags == RDNA4N_TIMELINE_STATE_SHARED && f.query_calls == 1u);
+
+    /* 4. Cleared handle_gen, mismatched handle, and out-of-range handles fall back cleanly. */
+    f.tl_ro_page.slots[h - 1u].handle_gen = 0ull;
+    assert(!gm_timeline_sync_try_read_ro(&ts, h, &val));
+    assert(gm_timeline_query(&ts, h, &val, NULL) && val == 120ull && f.query_calls == 2u);
+
+    f.tl_ro_page.slots[h - 1u].handle_gen = (UINT64_C(2) << 32) | (h + 1u);
+    assert(!gm_timeline_sync_try_read_ro(&ts, h, &val));
+    assert(gm_timeline_query(&ts, h, &val, NULL) && val == 120ull && f.query_calls == 3u);
+
+    assert(!gm_timeline_sync_try_read_ro(&ts, 0u, &val));
+    assert(!gm_timeline_sync_try_read_ro(&ts, 65u, &val));
+    assert(!gm_timeline_sync_try_read_ro(&ts, RDNA4N_TIMELINE_RO_MAX_SLOTS + 1u, &val));
+    assert(gm_timeline_query(&ts, 65u, &val, NULL) && val == 120ull && f.query_calls == 4u);
+
+    /* 5. Concurrent ABA generation flip: reader never accepts a torn value across generations. */
+    f.tl_ro_page.slots[h - 1u].value = (UINT64_C(1) << 48);
+    f.tl_ro_page.slots[h - 1u].handle_gen = (UINT64_C(1) << 32) | h;
+    ro_aba_writer_ctx_t wctx = { .page = &f.tl_ro_page, .handle = h };
+    atomic_init(&wctx.started, false);
+    atomic_init(&wctx.stop, false);
+    pthread_t wtid;
+    assert(pthread_create(&wtid, NULL, ro_aba_writer_thread, &wctx) == 0);
+    while (!atomic_load_explicit(&wctx.started, memory_order_acquire)) {}
+    uint32_t ok_reads = 0u;
+    for (uint32_t i = 0u; i < 50000u; ++i) {
+        uint64_t rv = 0ull;
+        if (gm_timeline_sync_try_read_ro(&ts, h, &rv)) {
+            const uint64_t tag = rv >> 48;
+            assert(tag == 1ull || tag == 2ull);
+            ok_reads++;
+        }
+    }
+    atomic_store_explicit(&wctx.stop, true, memory_order_release);
+    assert(pthread_join(wtid, NULL) == 0);
+    assert(ok_reads > 0u);
+
+    const uint32_t unmaps_before = f.unmap_calls;
+    gm_timeline_sync_destroy(&ts);
+    assert(ts.tl_ro_page == NULL && f.unmap_calls == unmaps_before + 1u);
+}
+
 int main(void) {
     test_timeline_syncobj_and_async_notify();
     test_seqno_ro_page_and_bar2_deny();
+    test_timeline_ro_page_zero_syscall_and_fallback();
     test_vram_pressure_and_mes_umq();
     test_ws_radv_session_routing_and_retryable_open();
     test_shared_event_timeline_chaining_and_coherence();

@@ -19,7 +19,7 @@ static void test_float_conversion(void) {
 	assert(garnet_hda_float_to_s16(2.0f) == INT16_MAX);
 	assert(garnet_hda_float_to_s16(-1.0f) == INT16_MIN);
 	assert(garnet_hda_float_to_s16(-2.0f) == INT16_MIN);
-	assert(garnet_hda_float_to_s16(NAN) == INT16_MIN);
+	assert(garnet_hda_float_to_s16(NAN) == 0);
 }
 
 static void test_ring_offset(void) {
@@ -87,6 +87,46 @@ static void test_zero_pcm_and_buffer_frames(void) {
 	assert(ring[6] == 0 && ring[7] == 0);
 }
 
+static void test_pcm_gain_ramp(void) {
+	float src[8u * 2u];
+	for (size_t i = 0u; i < 16u; ++i) {
+		src[i] = 1.0f;
+	}
+	int16_t dst[8u * 2u];
+	float gain = 1.0f;
+	assert(garnet_hda_write_pcm_gain(dst, 8u, 0u, src, 8u, 2u, 2u, &gain, 0.0f, 0.25f) == 8u);
+	assert(dst[0] == 24575 && dst[1] == 24575);
+	assert(dst[2] == 16383 && dst[4] == 8191 && dst[6] == 0);
+	assert(dst[14] == 0 && dst[15] == 0 && gain == 0.0f);
+
+	/* Muted stays exactly silent whatever the source holds. */
+	src[0] = NAN;
+	src[1] = -INFINITY;
+	assert(garnet_hda_write_pcm_gain(dst, 8u, 0u, src, 8u, 2u, 2u, &gain, 0.0f, 0.25f) == 8u);
+	for (size_t i = 0u; i < 16u; ++i) {
+		assert(dst[i] == 0);
+	}
+
+	src[0] = 1.0f;
+	src[1] = 1.0f;
+	assert(garnet_hda_write_pcm_gain(dst, 8u, 0u, src, 8u, 2u, 2u, &gain, 0.5f, 0.3f) == 8u);
+	assert(dst[0] == 9830 && dst[2] == 16383 && dst[14] == 16383 && gain == 0.5f);
+	assert(garnet_hda_volume_ramp_step(48000u) == 1.0f / 240.0f);
+}
+
+/* The layout must name the slots the kernel declares in the audio InfoFrame (CTA-861 CA). */
+static void test_channel_labels_follow_hdmi_order(void) {
+	/* CA 0x0b: FL FR LFE FC RL RR. */
+	static const uint32_t surround51[] = { 1u, 2u, 4u, 3u, 5u, 6u };
+	for (uint32_t i = 0u; i < 6u; ++i) {
+		assert(garnet_hda_channel_label(i) == surround51[i]);
+	}
+	/* CA 0x13 adds the rear pair in slots 7 and 8. */
+	assert(garnet_hda_channel_label(6u) == 33u);
+	assert(garnet_hda_channel_label(7u) == 34u);
+	assert(garnet_hda_channel_label(8u) == 0xffffffffu);
+}
+
 static void test_control_seqlock(void) {
 	struct garnet_hda_control control;
 	memset(&control, 0, sizeof(control));
@@ -133,6 +173,8 @@ int main(void) {
 	test_ring_offset();
 	test_pcm_write_wrap_and_channels();
 	test_zero_pcm_and_buffer_frames();
+	test_pcm_gain_ramp();
+	test_channel_labels_follow_hdmi_order();
 	test_control_seqlock();
 	return 0;
 }

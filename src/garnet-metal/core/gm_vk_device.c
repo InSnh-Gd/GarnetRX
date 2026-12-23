@@ -720,6 +720,8 @@ static void gm_vk_resolve_device_procs(gm_vk_dispatch_t *vk, VkInstance inst, Vk
     GM_RES_DEV(cmd_set_polygon_mode, PFN_vkCmdSetPolygonModeEXT, "vkCmdSetPolygonModeEXT");
     GM_RES_DEV(cmd_set_depth_clamp_enable, PFN_vkCmdSetDepthClampEnableEXT,
                "vkCmdSetDepthClampEnableEXT");
+    GM_RES_DEV(cmd_set_depth_clip_enable, PFN_vkCmdSetDepthClipEnableEXT,
+               "vkCmdSetDepthClipEnableEXT");
     GM_RES_DEV(cmd_set_color_blend_enable, PFN_vkCmdSetColorBlendEnableEXT,
                "vkCmdSetColorBlendEnableEXT");
     GM_RES_DEV(cmd_set_color_blend_equation, PFN_vkCmdSetColorBlendEquationEXT,
@@ -1439,6 +1441,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, ext_eds3,
                eds3_avail.extendedDynamicState3PolygonMode != VK_FALSE ||
                eds3_avail.extendedDynamicState3DepthClampEnable != VK_FALSE ||
+               (depth_clip_en_avail.depthClipEnable != VK_FALSE &&
+                eds3_avail.extendedDynamicState3DepthClipEnable != VK_FALSE) ||
                eds3_avail.extendedDynamicState3LogicOpEnable != VK_FALSE ||
                eds3_avail.extendedDynamicState3SampleMask != VK_FALSE ||
                eds3_avail.extendedDynamicState3ProvokingVertexMode != VK_FALSE ||
@@ -1591,6 +1595,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
         .extendedDynamicState3PolygonMode            = ext_eds3 ? eds3_avail.extendedDynamicState3PolygonMode : VK_FALSE,
         .extendedDynamicState3DepthClampEnable       = ext_eds3 ? eds3_avail.extendedDynamicState3DepthClampEnable : VK_FALSE,
+        .extendedDynamicState3DepthClipEnable        = (ext_eds3 && ext_depth_clip_en) ? eds3_avail.extendedDynamicState3DepthClipEnable : VK_FALSE,
         .extendedDynamicState3ColorBlendEnable       = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3ColorBlendEnable : VK_FALSE,
         .extendedDynamicState3ColorBlendEquation     = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3ColorBlendEquation : VK_FALSE,
         .extendedDynamicState3ColorWriteMask         = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3ColorWriteMask : VK_FALSE,
@@ -2100,6 +2105,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->feats.extended_dynamic_state3          = ext_eds3 && so_want && eds3_full_hw_ok;
     d->feats.eds3_polygon_mode                = ext_eds3 && eds3_en.extendedDynamicState3PolygonMode != VK_FALSE;
     d->feats.eds3_depth_clamp_enable          = ext_eds3 && eds3_en.extendedDynamicState3DepthClampEnable != VK_FALSE;
+    d->feats.eds3_depth_clip_enable           =
+        ext_eds3 && ext_depth_clip_en && eds3_en.extendedDynamicState3DepthClipEnable != VK_FALSE;
     d->feats.eds3_sample_locations_enable     = ext_eds3 && eds3_en.extendedDynamicState3SampleLocationsEnable != VK_FALSE;
     d->feats.eds3_logic_op_enable             = ext_eds3 && eds3_en.extendedDynamicState3LogicOpEnable != VK_FALSE;
     d->feats.eds3_sample_mask                 = ext_eds3 && eds3_en.extendedDynamicState3SampleMask != VK_FALSE;
@@ -2282,8 +2289,10 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         }
     }
 
-    /* Create VkPipelineCache seeded from per-process cache (or read-only WS cold seed). */
-    if (d->vk.create_pipeline_cache) {
+    /* Create VkPipelineCache seeded from per-process cache (or read-only WS cold seed).
+     * When the caller owns sentinel-guarded cache loading (defer_pipecache_load), skip
+     * the disk read and cache creation here so the blob is loaded exactly once. */
+    if (d->vk.create_pipeline_cache && !d->plat.defer_pipecache_load) {
         uint8_t *seed_blob = NULL;
         size_t seed_len = 0u;
         if (d->disk_cache_enabled) {

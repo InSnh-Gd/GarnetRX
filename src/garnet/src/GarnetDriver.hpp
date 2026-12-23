@@ -17,9 +17,11 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <kern/thread_call.h>
 
 #include "GarnetDriverInternal.hpp"
 #include "GarnetMetalOps.h"
+#include "garnet_vfs_guard_pure.h"
 #include "ipdiscovery.hpp"
 #include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_init.h"
@@ -178,6 +180,9 @@ public:
     static IOReturn s3SleepInterestTrampoline(void *target, void *refCon, UInt32 messageType,
                                               IOService *provider, void *messageArgument, vm_size_t argSize);
     static bool     coldPspReinitTrampoline(void *ctx);
+    static bool     iobsdMatchingTrampoline(void *target, void *refCon, IOService *newService,
+                                            IONotifier *notifier);
+    static void     iobsdDeferredCallTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 
     // Public/shared state read by GarnetDisplayGate.cpp and sibling TUs
     IOPCIDevice        *pciDevice   { nullptr };
@@ -262,6 +267,12 @@ private:
     void     smcOpsActivate();
     void     smcOpsQuiesceAndDrain();
 
+    // BootKC deterministic IOBSD deferred-VFS notification (GarnetDriverCore.cpp)
+    void     setupIobsdNotifier();
+    void     teardownIobsdNotifier();
+    void     scheduleIobsdDeferredCall(uint32_t delayMs);
+    void     handleIobsdDeferredVfs();
+
     // PCI mappings
     IOMemoryMap        *bar5Map       { nullptr };
     IOMemoryMap        *bar2Map       { nullptr };
@@ -314,6 +325,16 @@ private:
     uint64_t                irqOther       { 0ull };
     uint32_t                irqFaultLogs   { 0u };
     uint64_t                irqPublishLastNs { 0ull };
+    // Latest UTCL2/VM fault tuple (src 0), captured in ISR and published as
+    // IORegistry properties so faults remain attributable even if dmesg logs
+    // are absent. Protected by a single-writer seqlock (odd = write in flight).
+    uint64_t                irqLastFaultSeq    { 0ull };
+    uint32_t                irqLastFaultClient { 0u };
+    uint32_t                irqLastFaultVmid   { 0u };
+    uint32_t                irqLastFaultRing   { 0u };
+    uint64_t                irqLastFaultData0  { 0ull };
+    uint64_t                irqLastFaultData1  { 0ull };
+    uint64_t                irqLastFaultCount  { 0ull };
 
     // Lockless cached thermal telemetry (ABI 5, >= 2 s rate limit)
     uint32_t telemThmBaseDw   { 0u };
@@ -341,6 +362,12 @@ private:
     volatile uint32_t            earlyShutdownDone       { 0u };
     volatile uint32_t            s5Quiesced              { 0u };
     bool                         s5PreExistingPowerFault { false };
+
+    // BootKC deterministic IOBSD deferred-VFS notification state
+    IONotifier                      *iobsdNotifier     { nullptr };
+    thread_call_t                    iobsdDeferredCall { nullptr };
+    volatile uint32_t                iobsdCallPending  { 0u };
+    garnet_vfs::DeferredVfsState     iobsdVfsGate      {};
 };
 
 #endif /* GarnetDriver_hpp */

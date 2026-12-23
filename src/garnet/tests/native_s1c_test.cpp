@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "garnet_app_policy_pure.h"
+#include "amdgpu_vram.h"
 #include "garnet_submit_pure.h"
 
 namespace {
@@ -90,6 +91,29 @@ void test_placement_gtt_and_seq_tags(Suite &s) {
             "visible DCC needs GL2 invalidate on free");
     s.check(bo_alloc_align(4ull << 20, kPage, true) == kHuge2mBytes, "2 MiB-multiple BO promoted to 2 MiB align");
     s.check(bo_alloc_align(4ull << 20, kPage, false) == kPage, "hugepage off preserves 4 KiB align");
+    {
+        const uint64_t pool = 1ull << 30, odd = (65ull << 20) + 0x10000ull;
+        s.check(bo_place_align(odd, 0x10000ull, pool, pool, true) == kHuge2mBytes, "odd-sized BO prefers 2 MiB placement");
+        s.check(bo_place_align(odd, 0x10000ull, pool / 5ull - 1ull, pool, true) == 0x10000ull,
+                "odd-sized BO keeps its alignment in a nearly full pool");
+        s.check(bo_place_align(4ull << 20, kPage, 0ull, pool, true) == kHuge2mBytes,
+                "2 MiB-multiple BO prefers 2 MiB placement at any occupancy");
+        s.check(bo_place_align(odd, 0x10000ull, pool, pool, false) == 0x10000ull, "garnet-align2m=0 keeps the alignment");
+        s.check(bo_place_align(1ull << 20, kPage, pool, pool, true) == kPage, "sub-2 MiB BO is unaffected");
+
+        amdgpu::VRAMBumpAllocator pa;
+        pa.init(0x800000000ull, 16ull << 20);
+        amdgpu::VRAMAllocation x {}, y {}, z {};
+        s.check(pa.alloc(0x10000ull, 0x10000ull, &x) &&
+                    pa.alloc_preferring((5ull << 20) + 0x10000ull, 0x10000ull, kHuge2mBytes, &y) &&
+                    (y.gpu_va & (kHuge2mBytes - 1ull)) == 0ull && y.size == (5ull << 20) + 0x10000ull,
+                "preferred placement aligns the start without growing the size");
+        s.check(pa.alloc_preferring((8ull << 20) + 0x90000ull, 0x10000ull, kHuge2mBytes, &z) &&
+                    (z.gpu_va & (kHuge2mBytes - 1ull)) != 0ull,
+                "a span too small for the placement still serves the request");
+        pa.free(x); pa.free(y); pa.free(z);
+        s.check(pa.bytes_used() == 0ull && pa.largest_free_span() == (16ull << 20), "preferred placements free cleanly");
+    }
 
     // Seqno ring tagging (GFX / Compute / VCN)
     const uint64_t cseq = seq_with_ring(42u, true);
@@ -99,18 +123,29 @@ void test_placement_gtt_and_seq_tags(Suite &s) {
     s.check(seq_ring_index(7u) == 0u && seq_tags_valid(RDNA4N_SEQ_LAST), "gfx seq & SEQ_LAST valid");
     s.check(!seq_tags_valid(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | 1u), "dual ring bits rejected");
 
-    // GTT limits scaling (WindowServer scales with host RAM and is never starved below apps)
+    // GTT limits scaling: max(512 MiB, round_up_1GiB(physMem / 3)), clamped to min(physMem / 2, 64 GiB)
     const GttLimits zero_lim = gtt_limits(0ull, true);
     s.check(zero_lim.cap == kGttCapLegacy && zero_lim.maxBo == kGttMaxBoLegacy, "unknown physmem falls back to legacy GTT cap");
+    const GttLimits ram1_lim = gtt_limits(1ull << 30, false);
+    s.check(ram1_lim.cap == kGttCapLegacy && ram1_lim.maxBo == (256ull << 20), "1 GiB host clamps GTT cap to 512 MiB (physMem / 2)");
+    const GttLimits ram8_lim = gtt_limits(8ull << 30, false);
+    s.check(ram8_lim.cap == (3ull << 30) && ram8_lim.maxBo == kGttMaxBoMax, "8 GiB host scales GTT cap to 3 GiB / 1 GiB BO");
     const GttLimits ram16_lim = gtt_limits(16ull << 30, false);
-    s.check(ram16_lim.cap == (3584ull << 20), "16 GiB host scales GTT cap to 3.5 GiB");
+    s.check(ram16_lim.cap == (6ull << 30) && ram16_lim.maxBo == kGttMaxBoMax, "16 GiB host scales GTT cap to 6 GiB / 1 GiB BO");
     const GttLimits app_lim = gtt_limits(32ull << 30, false);
     const GttLimits ws_lim  = gtt_limits(32ull << 30, true);
-    s.check(app_lim.cap == (7680ull << 20) && app_lim.maxBo == kGttMaxBoMax, "32 GiB host scales GTT cap to 7.5 GiB / 1 GiB BO");
+    s.check(app_lim.cap == (11ull << 30) && app_lim.maxBo == kGttMaxBoMax, "32 GiB host scales GTT cap to 11 GiB / 1 GiB BO");
     s.check(ws_lim.cap == app_lim.cap && ws_lim.maxBo == app_lim.maxBo, "WindowServer scales with host RAM and matches app GTT cap");
     const GttLimits ram64_lim = gtt_limits(64ull << 30, false);
-    s.check(ram64_lim.cap == kGttCapMax && ram64_lim.maxBo == kGttMaxBoMax, "64 GiB host clamps GTT cap to 8 GiB / 1 GiB BO");
-    s.check(gtt_bo_global_cap(app_lim.cap) == app_lim.cap - kGttHostImportReserve,
+    s.check(ram64_lim.cap == (22ull << 30) && ram64_lim.maxBo == kGttMaxBoMax, "64 GiB host scales GTT cap to 22 GiB / 1 GiB BO");
+    const GttLimits ram128_lim = gtt_limits(128ull << 30, false);
+    s.check(ram128_lim.cap == (43ull << 30) && ram128_lim.maxBo == kGttMaxBoMax, "128 GiB host scales GTT cap to 43 GiB / 1 GiB BO");
+    const GttLimits ram256_lim = gtt_limits(256ull << 30, false);
+    s.check(ram256_lim.cap == kGttCapMax && ram256_lim.maxBo == kGttMaxBoMax, "256 GiB host clamps GTT cap to 64 GiB architectural safety ceiling");
+    const GttLimits ramMax_lim = gtt_limits(~0ull, false);
+    s.check(ramMax_lim.cap == kGttCapMax && ramMax_lim.maxBo == kGttMaxBoMax, "UINT64_MAX physmem does not overflow and clamps to 64 GiB");
+    s.check(gtt_bo_global_cap(app_lim.cap) == app_lim.cap - kGttHostImportReserve &&
+            gtt_bo_global_cap(ram128_lim.cap) == ram128_lim.cap - kGttHostImportReserve,
             "bulk GTT BOs reserve 256 MiB global headroom for n1c_bo_import_host");
     s.check(gtt_bo_global_cap(kGttCapLegacy) == kGttCapLegacy,
             "sub-1 GiB legacy GTT cap does not subtract host-import reserve");
@@ -296,6 +331,30 @@ void test_va_index_cs_pm4_and_hang(Suite &s) {
     s.check(!hang_detect(hang, 0u, 1u, 1000ull + kHangNs - 1ull), "before hang threshold not hung");
     s.check(hang_detect(hang, 0u, 1u, 1000ull + kHangNs) && hang.hung, "at hang threshold latches hung");
     s.check(hang_rc(false, true) == kTimeout && hang_rc(true, false) == kAborted, "hang return codes");
+
+    // A ring that completes one job every 100 ms is busy for longer than the cap, not hung.
+    hang = Hang{};
+    hang_kick(hang, 0u, 0u, 1000ull);
+    bool everStalled = false;
+    for (uint64_t job = 1u; job <= 40u; ++job) {
+        everStalled |= wait_cap_stalled(hang, job, 41u, 1000ull + job * 100000000ull);
+    }
+    s.check(!everStalled, "40 jobs at 100 ms each are not a hang");
+    const uint64_t lastNs = 1000ull + 40u * 100000000ull;
+    s.check(!wait_cap_stalled(hang, 40u, 41u, lastNs + kHangNs - 1ull), "no hang before 2 s without progress");
+    s.check(wait_cap_stalled(hang, 40u, 41u, lastNs + kHangNs), "2 s without progress is a hang");
+    s.check(!wait_cap_stalled(hang, 41u, 41u, lastNs + kHangNs), "an idle ring is not hung");
+    hang = Hang{};
+    s.check(!wait_cap_stalled(hang, 0u, 1u, coldUptimeNs) && wait_cap_stalled(hang, 0u, 1u, coldUptimeNs + kHangNs),
+            "a wait on an unseeded tracker needs its own 2 s");
+    hang.hung = true;
+    s.check(wait_cap_stalled(hang, 0u, 1u, coldUptimeNs), "a stall found by the poller counts");
+
+    s.check(busy_drain_deadline(true, 5ull) == 5ull + kBusyDrainCapNs &&
+            busy_drain_deadline(false, 5ull) == 0ull, "garnet-busy-drain=0 turns the longer wait off");
+    s.check(busy_drain_continues(1u, 2u, true, 5ull, 6ull) && !busy_drain_continues(2u, 2u, true, 5ull, 6ull) &&
+            !busy_drain_continues(1u, 2u, false, 5ull, 6ull) && !busy_drain_continues(1u, 2u, true, 6ull, 6ull),
+            "a drain ends on completion, on a pending suspend and at its deadline");
 
     uint64_t target = 0u;
     s.check(wait_resolve(RDNA4N_SEQ_LAST, 55u, &target) == kOk && target == 55u, "SEQ_LAST resolves to emitted");

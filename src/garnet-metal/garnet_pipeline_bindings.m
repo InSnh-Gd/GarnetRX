@@ -953,7 +953,7 @@ GARNET_INTERNAL void gm_v4_desc_buf_layout_forget(VkDescriptorSetLayout dsl) {
     pthread_mutex_unlock(&g_dbLayoutMu);
 }
 
-static BOOL gm_v4_dsl_uses_desc_buf(VkDescriptorSetLayout dsl, const rdna4x_v4_bind_plan_t *plan) {
+GARNET_INTERNAL BOOL gm_v4_dsl_uses_desc_buf(VkDescriptorSetLayout dsl, const rdna4x_v4_bind_plan_t *plan) {
     if (RDNA4R.descBufMgr.mode != GM_DB_MODE_DESCRIPTOR_BUFFER || dsl == VK_NULL_HANDLE) return NO;
     return (gm_v4_plan_uses_desc_buf(plan) && gm_db_dsl_is_registered(dsl)) ? YES : NO;
 }
@@ -1407,6 +1407,32 @@ GARNET_INTERNAL BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
                                              vIn, fIn, cIn, NULL, outSlice, outBufIdx);
 }
 
+/* Fail closed when a dummy fallback descriptor resource cannot be allocated:
+ * a silently skipped write would leave the shader reading an unbound descriptor. */
+static BOOL gm_v4_stage_desc_oom(RDNA4CommandBuffer *cb, NSString *resource) {
+    if (cb) {
+        [cb rdna4Fail:rdna4_err(MTLCommandBufferErrorInternal,
+                                [NSString stringWithFormat:@"Out of memory allocating stage descriptor dummy %@", resource])];
+    }
+    return NO;
+}
+
+GARNET_INTERNAL BOOL gm_v4_bind_set0_slice(RDNA4CommandBuffer *cb, VkCommandBuffer cmd, VkPipelineBindPoint bp,
+                                           VkPipelineLayout layout, uint32_t bufIdx, VkDeviceSize offset) {
+    if (!cb || !cb->_dbRingsBound) {
+        if (!gm_db_cmd_bind_rings(&RDNA4R.descBufMgr, cmd)) {
+            if (cb) [cb rdna4Fail:rdna4_err(88, @"vkCmdBindDescriptorBuffersEXT failed")];
+            return NO;
+        }
+        if (cb) cb->_dbRingsBound = YES;
+    }
+    if (!gm_db_cmd_set_offsets(&RDNA4R.descBufMgr, cmd, bp, layout, 0u, 1u, &bufIdx, &offset)) {
+        if (cb) [cb rdna4Fail:rdna4_err(88, @"vkCmdSetDescriptorBufferOffsetsEXT failed")];
+        return NO;
+    }
+    return YES;
+}
+
 /* Populate Set-0 descriptors for all descriptor types and update buf_desc_residual in stage inputs. */
 static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
                                    VkCommandBuffer cmd, VkPipelineBindPoint bp,
@@ -1444,19 +1470,7 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, 
             return NO;
         }
 
-        if (!cb || !cb->_dbRingsBound) {
-            if (!gm_db_cmd_bind_rings(&RDNA4R.descBufMgr, cmd)) {
-                if (cb) [cb rdna4Fail:rdna4_err(88, @"vkCmdBindDescriptorBuffersEXT failed")];
-                return NO;
-            }
-            if (cb) cb->_dbRingsBound = YES;
-        }
-        if (!gm_db_cmd_set_offsets(&RDNA4R.descBufMgr, cmd, bp, layout, 0u, 1u,
-                                   &bufIdx, &slice.offset)) {
-            if (cb) [cb rdna4Fail:rdna4_err(88, @"vkCmdSetDescriptorBufferOffsetsEXT failed")];
-            return NO;
-        }
-        return YES;
+        return gm_v4_bind_set0_slice(cb, cmd, bp, layout, bufIdx, slice.offset);
     }
 
     RDNA4Buffer *dummyBuf = rdna4_dummy_buffer(dev);
@@ -1515,7 +1529,9 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, 
             if (inForStage && b->slot_index < 31u) {
                 inForStage->buf_desc_residual[b->slot_index] = residual;
             }
-            if (vkb == VK_NULL_HANDLE) continue;
+            if (vkb == VK_NULL_HANDLE) {
+                return gm_v4_stage_desc_oom(cb, @"buffer");
+            }
             bufInfos[nw] = (VkDescriptorBufferInfo){ .buffer = vkb, .offset = off, .range = rng };
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -1531,7 +1547,9 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, 
                 RDNA4Texture *dt = rdna4_dummy_texture_read(dev);
                 iv = dt ? dt->_view : VK_NULL_HANDLE;
             }
-            if (iv == VK_NULL_HANDLE) continue;
+            if (iv == VK_NULL_HANDLE) {
+                return gm_v4_stage_desc_oom(cb, @"input attachment view");
+            }
             imgInfos[nw] = (VkDescriptorImageInfo){ .imageView = iv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -1548,7 +1566,9 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, 
                 tex = (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                     ? rdna4_dummy_texture_write(dev) : rdna4_dummy_texture_read(dev);
             }
-            if (!tex || tex->_view == VK_NULL_HANDLE) continue;
+            if (!tex || tex->_view == VK_NULL_HANDLE) {
+                return gm_v4_stage_desc_oom(cb, @"texture view");
+            }
             VkImageView useView = (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                 ? ([tex rdna4StorageViewForMip:0u] ?: tex->_view)
                 : tex->_view;
@@ -1569,7 +1589,9 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, 
         } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLER) {
             RDNA4SamplerState *smp = gm_slots_lookup_samp(slots, b->slot_index, dev);
             if (!smp || [smp vkSampler] == VK_NULL_HANDLE) smp = rdna4_dummy_sampler(dev);
-            if (!smp || [smp vkSampler] == VK_NULL_HANDLE) continue;
+            if (!smp || [smp vkSampler] == VK_NULL_HANDLE) {
+                return gm_v4_stage_desc_oom(cb, @"sampler");
+            }
             imgInfos[nw] = (VkDescriptorImageInfo){ .sampler = [smp vkSampler] };
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -1584,7 +1606,9 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, 
             if (!tex || tex->_view == VK_NULL_HANDLE) tex = rdna4_dummy_texture_read(dev);
             RDNA4SamplerState *smp = gm_slots_lookup_samp(slots, b->slot_index < GM_STAGE_MAX_SAMPS ? b->slot_index : 0u, dev);
             if (!smp || [smp vkSampler] == VK_NULL_HANDLE) smp = rdna4_dummy_sampler(dev);
-            if (!tex || tex->_view == VK_NULL_HANDLE || !smp || [smp vkSampler] == VK_NULL_HANDLE) continue;
+            if (!tex || tex->_view == VK_NULL_HANDLE || !smp || [smp vkSampler] == VK_NULL_HANDLE) {
+                return gm_v4_stage_desc_oom(cb, @"combined image sampler");
+            }
             VkImageLayout lay = (tex->_layout == VK_IMAGE_LAYOUT_GENERAL)
                 ? VK_IMAGE_LAYOUT_GENERAL : rdna4_use_layout(tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             imgInfos[nw] = (VkDescriptorImageInfo){
@@ -1605,7 +1629,9 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, 
             RDNA4Texture *tex = gm_slots_lookup_tex(slots, b->slot_index, dev);
             VkBufferView bv = tex ? [tex rdna4TexelView] : VK_NULL_HANDLE;
             if (bv == VK_NULL_HANDLE) bv = rdna4_dummy_null_texel(dev, NULL, NULL);
-            if (bv == VK_NULL_HANDLE) continue;
+            if (bv == VK_NULL_HANDLE) {
+                return gm_v4_stage_desc_oom(cb, @"texel buffer view");
+            }
             texelViews[nw] = bv;
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -1685,8 +1711,22 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_prepare_stage_arg_spill(RDNA4CommandBuffe
         RDNA4Buffer *zb = rdna4_dummy_buffer(dev);
         if (zb) inCopy->zero_addr = [zb rdna4InternalGpuAddress];
     }
+    if (inCopy->zero_addr == 0ull) {
+        if (cb) {
+            [cb rdna4Fail:rdna4_err(MTLCommandBufferErrorInternal,
+                                    @"Out of memory allocating stage zero-fill dummy buffer")];
+        }
+        return NO;
+    }
     if (plan->private_arena_slot_bytes > 0u && inCopy->private_arena_addr == 0ull) {
         inCopy->private_arena_addr = gm_v4_private_arena_addr(cb, dev, plan->private_arena_slot_bytes);
+    }
+    if (plan->private_arena_slot_bytes > 0u && inCopy->private_arena_addr == 0ull) {
+        if (cb) {
+            [cb rdna4Fail:rdna4_err(MTLCommandBufferErrorInternal,
+                                    @"Out of memory allocating stage private arena")];
+        }
+        return NO;
     }
     if (sp && sp->argument_table_size > 0u && inCopy->arg_table_addr == 0ull && dev) {
         NSUInteger sz = (NSUInteger)((sp->argument_table_size + 15u) & ~15u);
@@ -1716,6 +1756,13 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_prepare_stage_arg_spill(RDNA4CommandBuffe
             }
             return NO;
         }
+    }
+    if (sp && sp->argument_table_size > 0u && inCopy->arg_table_addr == 0ull) {
+        if (cb) {
+            [cb rdna4Fail:rdna4_err(MTLCommandBufferErrorInternal,
+                                    @"Stage argument table address unavailable")];
+        }
+        return NO;
     }
     return YES;
 }
@@ -1754,7 +1801,7 @@ GARNET_INTERNAL BOOL gm_v4_bind_stage_set0_dirty(RDNA4CommandBuffer *cb, id dev,
     if (sp && (sp->npush > 0u || sp->has_tail_word || sp->argument_table_size > 0u) &&
         plan->push_range_size > 0u && vk->cmd_push_constants) {
         uint8_t *argPtr = NULL;
-        gm_v4_prepare_stage_arg_spill(cb, dev, plan, sp, &inCopy, &argPtr);
+        if (!gm_v4_prepare_stage_arg_spill(cb, dev, plan, sp, &inCopy, &argPtr)) return NO;
         uint8_t pbuf[RDNA4X_V4_MAX_PUSH_BYTES];
         memset(pbuf, 0, sizeof(pbuf));
         if (rdna4x_v4_pack_stage_push(sp, &inCopy, pbuf, sizeof(pbuf),
@@ -1840,7 +1887,7 @@ GARNET_INTERNAL BOOL gm_v4_bind_render_set0_dirty_ex(RDNA4CommandBuffer *cb, id 
         const rdna4x_v4_stage_plan_t *spV = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_VERTEX);
         if (spV && vIn && (spV->npush > 0u || spV->has_tail_word || spV->argument_table_size > 0u)) {
             uint8_t *vArg = NULL;
-            gm_v4_prepare_stage_arg_spill(cb, dev, plan, spV, &vCopy, &vArg);
+            if (!gm_v4_prepare_stage_arg_spill(cb, dev, plan, spV, &vCopy, &vArg)) return NO;
             if (rdna4x_v4_pack_stage_push(spV, &vCopy, pbuf, sizeof(pbuf),
                                           vArg, spV->argument_table_size) == 0) {
                 packedAny = YES;
@@ -1849,7 +1896,7 @@ GARNET_INTERNAL BOOL gm_v4_bind_render_set0_dirty_ex(RDNA4CommandBuffer *cb, id 
         const rdna4x_v4_stage_plan_t *spF = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_FRAGMENT);
         if (spF && fIn && (spF->npush > 0u || spF->has_tail_word || spF->argument_table_size > 0u)) {
             uint8_t *fArg = NULL;
-            gm_v4_prepare_stage_arg_spill(cb, dev, plan, spF, &fCopy, &fArg);
+            if (!gm_v4_prepare_stage_arg_spill(cb, dev, plan, spF, &fCopy, &fArg)) return NO;
             if (rdna4x_v4_pack_stage_push(spF, &fCopy, pbuf, sizeof(pbuf),
                                           fArg, spF->argument_table_size) == 0) {
                 packedAny = YES;
@@ -1958,7 +2005,9 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(RDNA4CommandBuffer *cb, id dev, VkComman
                     }
                 }
             }
-            if (vkb == VK_NULL_HANDLE) continue;
+            if (vkb == VK_NULL_HANDLE) {
+                return gm_v4_stage_desc_oom(cb, @"buffer");
+            }
             bufInfos[nw] = (VkDescriptorBufferInfo){ .buffer = vkb, .offset = off, .range = rng };
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -1976,7 +2025,9 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(RDNA4CommandBuffer *cb, id dev, VkComman
                 tex = (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                     ? rdna4_dummy_texture_write(dev) : rdna4_dummy_texture_read(dev);
             }
-            if (!tex || tex->_view == VK_NULL_HANDLE) continue;
+            if (!tex || tex->_view == VK_NULL_HANDLE) {
+                return gm_v4_stage_desc_oom(cb, @"texture view");
+            }
             VkImageLayout lay = (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                 ? VK_IMAGE_LAYOUT_GENERAL : rdna4_use_layout(tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             imgInfos[nw] = (VkDescriptorImageInfo){ .imageView = tex->_view, .imageLayout = lay };
@@ -1991,7 +2042,9 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(RDNA4CommandBuffer *cb, id dev, VkComman
         } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLER) {
             RDNA4SamplerState *smp = (st && b->slot_index < 16u) ? st->smp[b->slot_index] : nil;
             if (!smp || [smp vkSampler] == VK_NULL_HANDLE) smp = rdna4_dummy_sampler(dev);
-            if (!smp || [smp vkSampler] == VK_NULL_HANDLE) continue;
+            if (!smp || [smp vkSampler] == VK_NULL_HANDLE) {
+                return gm_v4_stage_desc_oom(cb, @"sampler");
+            }
             imgInfos[nw] = (VkDescriptorImageInfo){ .sampler = [smp vkSampler] };
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -2006,7 +2059,9 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(RDNA4CommandBuffer *cb, id dev, VkComman
             if (!tex || tex->_view == VK_NULL_HANDLE) tex = rdna4_dummy_texture_read(dev);
             RDNA4SamplerState *smp = (st && b->slot_index < 16u) ? st->smp[b->slot_index] : nil;
             if (!smp || [smp vkSampler] == VK_NULL_HANDLE) smp = rdna4_dummy_sampler(dev);
-            if (!tex || tex->_view == VK_NULL_HANDLE || !smp || [smp vkSampler] == VK_NULL_HANDLE) continue;
+            if (!tex || tex->_view == VK_NULL_HANDLE || !smp || [smp vkSampler] == VK_NULL_HANDLE) {
+                return gm_v4_stage_desc_oom(cb, @"combined image sampler");
+            }
             imgInfos[nw] = (VkDescriptorImageInfo){
                 .sampler = [smp vkSampler],
                 .imageView = tex->_view,
@@ -2025,7 +2080,9 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(RDNA4CommandBuffer *cb, id dev, VkComman
             RDNA4Texture *tex = (st && b->slot_index < 128u) ? st->tex[b->slot_index] : nil;
             VkBufferView bv = tex ? [tex rdna4TexelView] : VK_NULL_HANDLE;
             if (bv == VK_NULL_HANDLE) bv = rdna4_dummy_null_texel(dev, NULL, NULL);
-            if (bv == VK_NULL_HANDLE) continue;
+            if (bv == VK_NULL_HANDLE) {
+                return gm_v4_stage_desc_oom(cb, @"texel buffer view");
+            }
             texelViews[nw] = bv;
             writes[nw] = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,

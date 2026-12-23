@@ -15,12 +15,16 @@
 #include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_ip_dispatch_pure.h"
 #include "amd/garnet_vram_slab_bridge_pure.h"
+#include "amd/garnet_submit_pure.h"
 #include "amd/rebar_bartest_pure.h"
 #include "amd/rebar_pure.h"
 #include "amd/sdma_user_ring_pure.h"
+#include "amd/session_seqno_page_pure.h"
+#include "amd/timeline_syncobj_pure.h"
 #include "amd/vram_pressure_pure.h"
 #include "dcn/dcn41_mall_pure.h"
 #include "dcn/dcn_odm_mst_pure.h"
+#include "garnet_vfs_guard_pure.h"
 #include "webkit_mmap_hook_pure.h"
 #include "../v030/garnet_webkit_prologue_pure.h"
 
@@ -448,6 +452,50 @@ static void test_webkit_prologue_bridge() {
           m4.state() == AdaptiveHookState::kPrologueRejected);
 }
 
+static void test_hardening_gtt_iobsd_and_timeline_ro() {
+    // 1. Dynamic RAM/3 global GTT ceiling (16/32/64/128/256 GiB) + 256 MiB host-import reserve.
+    using namespace rdna4native::s1c;
+    check("16 GiB GTT scales to 6 GiB", gtt_limits(16ull << 30, false).cap == (6ull << 30));
+    check("32 GiB GTT scales to 11 GiB", gtt_limits(32ull << 30, false).cap == (11ull << 30));
+    check("64 GiB GTT scales to 22 GiB", gtt_limits(64ull << 30, false).cap == (22ull << 30));
+    check("128 GiB GTT scales to 43 GiB", gtt_limits(128ull << 30, false).cap == (43ull << 30));
+    check("256 GiB GTT clamps to 64 GiB", gtt_limits(256ull << 30, false).cap == kGttCapMax);
+    check("bulk GTT preserves 256 MiB host-import reserve",
+          gtt_bo_global_cap(22ull << 30) == (22ull << 30) - kGttHostImportReserve);
+
+    // 2. BootKC IOBSD deferred-VFS state machine.
+    garnet_vfs::DeferredVfsState vfs {};
+    check("IOBSD deferred VFS arms, defers before root mount, triggers once, tears down cleanly",
+          vfs.mark_notifier_armed() &&
+          vfs.on_iobsd_published() &&
+          vfs.enter_dispatch() &&
+          vfs.try_claim_once(false) == garnet_vfs::DeferredVfsAction::kDeferUntilRootMounted &&
+          vfs.try_claim_once(true) == garnet_vfs::DeferredVfsAction::kRunOnce &&
+          vfs.try_claim_once(true) == garnet_vfs::DeferredVfsAction::kAlreadyTriggered &&
+          (vfs.leave_dispatch(), !vfs.has_in_flight()) &&
+          vfs.begin_teardown() && !vfs.begin_teardown());
+
+    // 3. Read-only shared timeline counter page ABI + routing + ABA generation.
+    static_assert(sizeof(rdna4n_timeline_ro_page_t) == 4096u, "timeline RO page must be 4096 B");
+    check("RDNA4N_MEM_TIMELINE_RO_PAGE routes to MAP_TIMELINE_RO while BAR2 stays REFUSE_BAR2",
+          garnet_mem_map_classify(RDNA4N_MEM_TIMELINE_RO_PAGE, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_MAP_TIMELINE_RO &&
+          garnet_mem_map_classify(RDNA4N_MEM_BAR2_DOORBELL_DENY, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_REFUSE_BAR2);
+    rdna4n_timeline_ro_page_t page {};
+    garnet_timeline_ro_page_init(&page);
+    uint64_t val = 0ull;
+    uint32_t g1 = 0u, g2 = 0u;
+    check("timeline RO page bind/update/unbind/rebind ABA works",
+          garnet_timeline_ro_slot_bind(&page, 0u, 1u, 1u, 7ull) &&
+          garnet_timeline_ro_slot_read(&page, 0u, 1u, &val, &g1) && val == 7ull && g1 == 1u &&
+          (garnet_timeline_ro_slot_update_monotonic(&page, 0u, 3ull), true) &&
+          garnet_timeline_ro_slot_read(&page, 0u, 1u, &val, nullptr) && val == 7ull &&
+          (garnet_timeline_ro_slot_update_monotonic(&page, 0u, 19ull), true) &&
+          garnet_timeline_ro_slot_read(&page, 0u, 1u, &val, nullptr) && val == 19ull &&
+          (garnet_timeline_ro_slot_unbind(&page, 0u), !garnet_timeline_ro_slot_read(&page, 0u, 1u, &val, nullptr)) &&
+          garnet_timeline_ro_slot_bind(&page, 0u, 1u, 2u, 0ull) &&
+          garnet_timeline_ro_slot_read(&page, 0u, 1u, &val, &g2) && val == 0ull && g2 == 2u);
+}
+
 static void test_navi48_multisku_boundaries() {
     using namespace amdgpu;
     using namespace amdgpu::ip_dispatch;
@@ -609,6 +657,7 @@ int main() {
     test_ip_dispatch_bridge();
     test_vram_slab_bridge();
     test_webkit_prologue_bridge();
+    test_hardening_gtt_iobsd_and_timeline_ro();
     test_navi48_multisku_boundaries();
     std::printf("v030_kern_wire_test: %d passed, %d failed\n", gPassed, gFailed);
     return gFailed ? 1 : 0;

@@ -362,11 +362,13 @@ inline bool parseEdidVrrCaps(const uint8_t *edid, size_t len, VrrCaps *out,
 						hfMaxHz = vrrMax;
 					}
 				}
-			} else if (tag == 7u && dbLen >= 8u && ext[pos + 1u] == 0x79u) {
+			} else if (tag == 7u && dbLen >= 10u && ext[pos + 1u] == 0x79u) {
 				// CTA-861-H HDMI Forum Sink Capability Data Block (HF-SCDB, ext 0x79) VRR range.
+				// Extended tag and 2 reserved bytes take the place of the VSDB's OUI, so the fields
+				// sit at the same offsets as above.
 				const uint8_t *d = ext + pos + 1u;
-				const uint32_t vrrMin = d[6] & 0x3fu;
-				const uint32_t vrrMax = ((static_cast<uint32_t>(d[6] & 0xc0u)) << 2) | d[7];
+				const uint32_t vrrMin = d[8] & 0x3fu;
+				const uint32_t vrrMax = ((static_cast<uint32_t>(d[8] & 0xc0u)) << 2) | d[9];
 				if (vrrMin > 0u && vrrRangeSane(vrrMin, vrrMax)) {
 					out->hasHdmiForumVrr = true;
 					hfMinHz = vrrMin;

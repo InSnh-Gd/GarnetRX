@@ -14,6 +14,7 @@
 #include "amdgpu_ucode_psp.h"
 
 #include <string.h>
+#include <IOKit/IOLocks.h>
 
 namespace amdgpu {
 
@@ -93,6 +94,37 @@ void set_sub_bin(PSPContext::PSPSubBin &dst,
     dst.size_bytes = size_bytes;
     dst.fw_version = fw_version;
 }
+
+IOLock *gPspLock = nullptr;
+
+IOLock *psp_lock() {
+    IOLock *lock = __atomic_load_n(&gPspLock, __ATOMIC_ACQUIRE);
+    if (lock != nullptr) return lock;
+    IOLock *fresh = IOLockAlloc();
+    if (fresh == nullptr) return nullptr;
+    if (__atomic_compare_exchange_n(&gPspLock, &lock, fresh, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return lock;
+}
+
+// All PSP commands share one ring, one command and response buffer, one fence and one staging
+// buffer. A command owns them from staging its payload until its response has been read, so the
+// functions below that need that take the guard as proof. Nothing else is locked underneath.
+struct PspGuard {
+    PspGuard() : lock(psp_lock()) { if (lock) IOLockLock(lock); }
+    ~PspGuard() { if (lock) IOLockUnlock(lock); }
+    PspGuard(const PspGuard &) = delete;
+    PspGuard &operator=(const PspGuard &) = delete;
+    IOLock *const lock;
+};
+
+kern_return_t load_toc_subbin_locked(const PspGuard &guard, DeviceContext &dev, PSPContext &psp,
+                                     const uint8_t *subBin, uint32_t subSize,
+                                     uint32_t *outTmrSize, uint32_t *outRespStatus);
+kern_return_t ta_unload_all_locked(const PspGuard &guard, DeviceContext &dev, PSPContext &psp);
 
 } // anonymous namespace
 
@@ -304,6 +336,8 @@ kern_return_t psp_bootloader_load_component(DeviceContext &dev, PSPContext &psp,
 }
 
 kern_return_t psp_ring_create(DeviceContext &dev, PSPContext &psp) {
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
     if (psp.ringCreated) return kIOReturnSuccess;
     if (!psp.sosAlive) return kIOReturnNotReady;
     if (!dev.ip.isResolved(IPBlock::MP0)) return kIOReturnNotReady;
@@ -367,6 +401,8 @@ kern_return_t psp_ring_create(DeviceContext &dev, PSPContext &psp) {
 }
 
 kern_return_t psp_ring_destroy(DeviceContext &dev, PSPContext &psp) {
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
     if (!psp.ringCreated) {
         psp.taSessions.invalidate_all_after_reset();
         return kIOReturnSuccess;
@@ -379,7 +415,7 @@ kern_return_t psp_ring_destroy(DeviceContext &dev, PSPContext &psp) {
 
     // Unload active TAs (HDCP before DTM) before destroying the PSP ring for S3/reset.
     if (psp.taSessions.has_active_sessions()) {
-        (void)psp_ta_unload_all(dev, psp);
+        (void)ta_unload_all_locked(guard, dev, psp);
     }
 
     const uint32_t reg64 = SOC15_REG_OFFSET(dev, IPBlock::MP0, MP0Regs::C2PMSG_64);
@@ -400,9 +436,9 @@ kern_return_t psp_ring_destroy(DeviceContext &dev, PSPContext &psp) {
     return kIOReturnSuccess;
 }
 
-kern_return_t psp_ring_cmd_submit(DeviceContext &dev, PSPContext &psp,
-                                  const void *cmd, uint32_t cmdSize,
-                                  uint32_t *outRespStatus) {
+static kern_return_t psp_ring_cmd_submit(const PspGuard &, DeviceContext &dev, PSPContext &psp,
+                                         const void *cmd, uint32_t cmdSize,
+                                         uint32_t *outRespStatus) {
     if (!psp.ringCreated) return kIOReturnNotReady;
     if (cmd == nullptr || cmdSize != kPSPGfxCmdRespSize) return kIOReturnBadArgument;
     if (!dev.ip.isResolved(IPBlock::MP0)) return kIOReturnNotReady;
@@ -467,6 +503,8 @@ kern_return_t psp_ring_cmd_submit(DeviceContext &dev, PSPContext &psp,
 }
 
 kern_return_t psp_setup_tmr(DeviceContext &dev, PSPContext &psp) {
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
     if (psp.tmrSetUp) return kIOReturnSuccess;
     if (!psp.ringCreated) return kIOReturnNotReady;
 
@@ -479,8 +517,8 @@ kern_return_t psp_setup_tmr(DeviceContext &dev, PSPContext &psp) {
         if (psp.toc.start_addr != nullptr && psp.toc.size_bytes > 0ull) {
             uint32_t tmr_size = 0;
             uint32_t toc_resp = 0;
-            const kern_return_t tr = psp_load_toc_subbin(
-                dev, psp, psp.toc.start_addr,
+            const kern_return_t tr = load_toc_subbin_locked(
+                guard, dev, psp, psp.toc.start_addr,
                 static_cast<uint32_t>(psp.toc.size_bytes),
                 &tmr_size, &toc_resp);
             if (tr != kIOReturnSuccess) {
@@ -514,15 +552,15 @@ kern_return_t psp_setup_tmr(DeviceContext &dev, PSPContext &psp) {
     tmr->system_phy_addr_hi = tmr->buf_phy_addr_hi;
 
     uint32_t resp = 0;
-    const kern_return_t ret = psp_ring_cmd_submit(dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
+    const kern_return_t ret = psp_ring_cmd_submit(guard, dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
     if (ret != kIOReturnSuccess) return ret;
     psp.tmrSetUp = true;
     return kIOReturnSuccess;
 }
 
-kern_return_t psp_load_ip_fw(DeviceContext &dev, PSPContext &psp,
-                             uint64_t fwBusAddr, uint32_t fwSize,
-                             uint32_t fwType) {
+static kern_return_t load_ip_fw_locked(const PspGuard &guard, DeviceContext &dev, PSPContext &psp,
+                                       uint64_t fwBusAddr, uint32_t fwSize,
+                                       uint32_t fwType) {
     if (!psp.tmrSetUp) return kIOReturnNotReady;
     if (fwBusAddr == 0ull || fwSize == 0u) return kIOReturnBadArgument;
     if ((fwBusAddr & 0x3ull) != 0ull) return kIOReturnNotAligned;
@@ -539,7 +577,7 @@ kern_return_t psp_load_ip_fw(DeviceContext &dev, PSPContext &psp,
     load->fw_type        = fwType;
 
     uint32_t resp = 0;
-    const kern_return_t ret = psp_ring_cmd_submit(dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
+    const kern_return_t ret = psp_ring_cmd_submit(guard, dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
     if (ret != kIOReturnSuccess) {
         PSP_LOG("LOAD_IP_FW(type=%u size=%u) failed kr=%#x resp=%#x",
                 fwType, fwSize, static_cast<unsigned>(ret), resp);
@@ -555,7 +593,17 @@ kern_return_t psp_load_ip_fw(DeviceContext &dev, PSPContext &psp,
     return kIOReturnSuccess;
 }
 
+kern_return_t psp_load_ip_fw(DeviceContext &dev, PSPContext &psp,
+                             uint64_t fwBusAddr, uint32_t fwSize,
+                             uint32_t fwType) {
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
+    return load_ip_fw_locked(guard, dev, psp, fwBusAddr, fwSize, fwType);
+}
+
 kern_return_t psp_query_fw_reservation(DeviceContext &dev, PSPContext &psp) {
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
     if (!psp.ringCreated) return kIOReturnNotReady;
 
     // Gate FB_FW_RESERV queries on per-ASIC SOS version threshold from amdgpu_asic.h.
@@ -573,7 +621,7 @@ kern_return_t psp_query_fw_reservation(DeviceContext &dev, PSPContext &psp) {
         hdr->cmd_id = cmd_id;
 
         uint32_t resp = 0;
-        const kern_return_t r = psp_ring_cmd_submit(dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
+        const kern_return_t r = psp_ring_cmd_submit(guard, dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
         if (r == kIOReturnSuccess) return kIOReturnSuccess;
         if (r == kIOReturnError && (resp & 0xFFFFu) == 0x100u) return kIOReturnSuccess;
         PSP_LOG("query_fw_reservation(%s) failed kr=%#x resp=%#x",
@@ -586,9 +634,11 @@ kern_return_t psp_query_fw_reservation(DeviceContext &dev, PSPContext &psp) {
     return submit_one(PSPGfxCmd::FB_FW_RESERV_EXT_ADDR, "FB_FW_RESERV_EXT_ADDR");
 }
 
-kern_return_t psp_load_toc_subbin(DeviceContext &dev, PSPContext &psp,
-                                  const uint8_t *subBin, uint32_t subSize,
-                                  uint32_t *outTmrSize, uint32_t *outRespStatus) {
+namespace {
+
+kern_return_t load_toc_subbin_locked(const PspGuard &guard, DeviceContext &dev, PSPContext &psp,
+                                     const uint8_t *subBin, uint32_t subSize,
+                                     uint32_t *outTmrSize, uint32_t *outRespStatus) {
     if (!psp.ringCreated) return kIOReturnNotReady;
     if (subBin == nullptr || subSize == 0u) return kIOReturnBadArgument;
     if (subSize > psp.fwPriSize) return kIOReturnNoSpace;
@@ -608,7 +658,7 @@ kern_return_t psp_load_toc_subbin(DeviceContext &dev, PSPContext &psp,
     toc[2] = subSize;
 
     uint32_t resp = 0;
-    const kern_return_t r = psp_ring_cmd_submit(dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
+    const kern_return_t r = psp_ring_cmd_submit(guard, dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
     if (outRespStatus) *outRespStatus = resp;
     if (r != kIOReturnSuccess) return r;
 
@@ -617,7 +667,19 @@ kern_return_t psp_load_toc_subbin(DeviceContext &dev, PSPContext &psp,
     return kIOReturnSuccess;
 }
 
+} // anonymous namespace
+
+kern_return_t psp_load_toc_subbin(DeviceContext &dev, PSPContext &psp,
+                                  const uint8_t *subBin, uint32_t subSize,
+                                  uint32_t *outTmrSize, uint32_t *outRespStatus) {
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
+    return load_toc_subbin_locked(guard, dev, psp, subBin, subSize, outTmrSize, outRespStatus);
+}
+
 kern_return_t psp_rlc_autoload_start(DeviceContext &dev, PSPContext &psp) {
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
     if (!psp.ringCreated) return kIOReturnNotReady;
     uint8_t cmd_buf[kPSPGfxCmdRespSize];
     memset(cmd_buf, 0, sizeof(cmd_buf));
@@ -625,7 +687,7 @@ kern_return_t psp_rlc_autoload_start(DeviceContext &dev, PSPContext &psp) {
     hdr->cmd_id = PSPGfxCmd::AUTOLOAD_RLC;
 
     uint32_t resp = 0;
-    const kern_return_t r = psp_ring_cmd_submit(dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
+    const kern_return_t r = psp_ring_cmd_submit(guard, dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
     if (r != kIOReturnSuccess) {
         PSP_LOG("rlc_autoload_start failed kr=%#x resp=%#x", static_cast<unsigned>(r), resp);
     }
@@ -633,6 +695,8 @@ kern_return_t psp_rlc_autoload_start(DeviceContext &dev, PSPContext &psp) {
 }
 
 kern_return_t psp_rl_load(DeviceContext &dev, PSPContext &psp) {
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
     if (!psp.ringCreated) return kIOReturnNotReady;
     if (psp.rl.start_addr == nullptr || psp.rl.size_bytes == 0ull) return kIOReturnSuccess;
     if (psp.fwPriSize == 0ull) return kIOReturnNotReady;
@@ -642,9 +706,9 @@ kern_return_t psp_rl_load(DeviceContext &dev, PSPContext &psp) {
     bar0_memcpy_to_vram(dev, psp.fwPriVramOff, psp.rl.start_addr, psp.rl.size_bytes);
     amdgpu_hdp_flush(dev);
 
-    return psp_load_ip_fw(dev, psp, psp.fwPriBusAddr,
-                          static_cast<uint32_t>(psp.rl.size_bytes),
-                          PSPGfxFwType::REG_LIST);
+    return load_ip_fw_locked(guard, dev, psp, psp.fwPriBusAddr,
+                             static_cast<uint32_t>(psp.rl.size_bytes),
+                             PSPGfxFwType::REG_LIST);
 }
 
 kern_return_t psp_fw_buf_stage(DeviceContext &dev, PSPContext &psp,
@@ -675,6 +739,8 @@ kern_return_t psp_fw_buf_stage(DeviceContext &dev, PSPContext &psp,
 }
 
 kern_return_t psp_asd_initialize(DeviceContext &dev, PSPContext &psp) {
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
     if (psp.asd.loaded) return kIOReturnSuccess;
     if (!psp.sosAlive || !psp.ringCreated || !psp.tmrSetUp || psp.fwPriSize == 0ull) {
         return kIOReturnNotReady;
@@ -717,7 +783,7 @@ kern_return_t psp_asd_initialize(DeviceContext &dev, PSPContext &psp) {
     words[2] = psp.asd.size_bytes;
 
     uint32_t resp = 0;
-    const kern_return_t r = psp_ring_cmd_submit(dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
+    const kern_return_t r = psp_ring_cmd_submit(guard, dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
     psp.asd.resp_status = resp;
     if (r != kIOReturnSuccess) {
         PSP_LOG("asd_init: ring submit failed kr=%#x resp=%#x",
@@ -1018,6 +1084,8 @@ kern_return_t psp_ta_load(DeviceContext &dev, PSPContext &psp,
                           uint32_t *outSessionId, uint32_t *outRespStatus) {
     if (outSessionId) *outSessionId = psp_ta::kInvalidTaSessionId;
     if (outRespStatus) *outRespStatus = 0u;
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
 
     if (!psp.sosAlive || !psp.ringCreated || !psp.tmrSetUp || psp.fwPriSize == 0ull) {
         return kIOReturnNotReady;
@@ -1082,7 +1150,7 @@ kern_return_t psp_ta_load(DeviceContext &dev, PSPContext &psp,
     amdgpu_hdp_flush(dev);
 
     uint32_t resp = 0u;
-    const kern_return_t r = psp_ring_cmd_submit(dev, psp, &cmd, sizeof(cmd), &resp);
+    const kern_return_t r = psp_ring_cmd_submit(guard, dev, psp, &cmd, sizeof(cmd), &resp);
     if (outRespStatus) *outRespStatus = resp;
     if (r != kIOReturnSuccess) {
         PSP_LOG("ta_load(type=%u): ring submit failed kr=%#x resp=%#x",
@@ -1116,6 +1184,8 @@ kern_return_t psp_ta_invoke(DeviceContext &dev, PSPContext &psp,
                             uint32_t numExtraDescs,
                             uint32_t *outRespStatus) {
     if (outRespStatus) *outRespStatus = 0u;
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
 
     if (!psp.sosAlive || !psp.ringCreated || !psp.tmrSetUp) {
         return kIOReturnNotReady;
@@ -1139,7 +1209,7 @@ kern_return_t psp_ta_invoke(DeviceContext &dev, PSPContext &psp,
     amdgpu_hdp_flush(dev);
 
     uint32_t resp = 0u;
-    const kern_return_t r = psp_ring_cmd_submit(dev, psp, &cmd, sizeof(cmd), &resp);
+    const kern_return_t r = psp_ring_cmd_submit(guard, dev, psp, &cmd, sizeof(cmd), &resp);
     if (outRespStatus) *outRespStatus = resp;
     const uint32_t recordedStatus = (r == kIOReturnSuccess) ? 0u : ((resp != 0u) ? resp : 0xFFFFFFFFu);
     psp.taSessions.record_invoke_result(fwType, recordedStatus);
@@ -1155,9 +1225,11 @@ kern_return_t psp_ta_invoke(DeviceContext &dev, PSPContext &psp,
     return kIOReturnSuccess;
 }
 
-kern_return_t psp_ta_unload(DeviceContext &dev, PSPContext &psp,
-                            psp_ta::TaFwType fwType,
-                            uint32_t *outRespStatus) {
+namespace {
+
+kern_return_t ta_unload_locked(const PspGuard &guard, DeviceContext &dev, PSPContext &psp,
+                               psp_ta::TaFwType fwType,
+                               uint32_t *outRespStatus) {
     if (outRespStatus) *outRespStatus = 0u;
 
     const psp_ta::TaSessionSlot *slot = psp.taSessions.get(fwType);
@@ -1178,7 +1250,7 @@ kern_return_t psp_ta_unload(DeviceContext &dev, PSPContext &psp,
     }
 
     uint32_t resp = 0u;
-    const kern_return_t r = psp_ring_cmd_submit(dev, psp, &cmd, sizeof(cmd), &resp);
+    const kern_return_t r = psp_ring_cmd_submit(guard, dev, psp, &cmd, sizeof(cmd), &resp);
     if (outRespStatus) *outRespStatus = resp;
 
     // Always clear session ownership so unloaded or failed session IDs cannot leak.
@@ -1193,17 +1265,33 @@ kern_return_t psp_ta_unload(DeviceContext &dev, PSPContext &psp,
     return kIOReturnSuccess;
 }
 
-kern_return_t psp_ta_unload_all(DeviceContext &dev, PSPContext &psp) {
+kern_return_t ta_unload_all_locked(const PspGuard &guard, DeviceContext &dev, PSPContext &psp) {
     psp_ta::TaFwType order[psp_ta::kMaxTaSlots] {};
     const uint32_t count = psp.taSessions.build_unload_order(order);
     kern_return_t firstErr = kIOReturnSuccess;
     for (uint32_t i = 0u; i < count; ++i) {
-        const kern_return_t r = psp_ta_unload(dev, psp, order[i], nullptr);
+        const kern_return_t r = ta_unload_locked(guard, dev, psp, order[i], nullptr);
         if (r != kIOReturnSuccess && firstErr == kIOReturnSuccess) {
             firstErr = r;
         }
     }
     return firstErr;
+}
+
+} // anonymous namespace
+
+kern_return_t psp_ta_unload(DeviceContext &dev, PSPContext &psp,
+                            psp_ta::TaFwType fwType,
+                            uint32_t *outRespStatus) {
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
+    return ta_unload_locked(guard, dev, psp, fwType, outRespStatus);
+}
+
+kern_return_t psp_ta_unload_all(DeviceContext &dev, PSPContext &psp) {
+    const PspGuard guard;
+    if (!guard.lock) return kIOReturnNoMemory;
+    return ta_unload_all_locked(guard, dev, psp);
 }
 
 } // namespace amdgpu

@@ -1,6 +1,6 @@
 # GitHub Governance and Release Operations Guide
 
-This guide documents the one-time GitHub repository settings and release handoff steps required to enforce GarnetRX (`InSnh-Gd/GarnetRX`) three-branch governance (`stable` `0.2.x`, `main` `0.3.0+`, and `cutting-edge` `0.3.0-alpha`).
+This guide documents the one-time GitHub repository settings and release handoff steps required to enforce GarnetRX (`InSnh-Gd/GarnetRX`) three-branch governance (`stable` `0.2.x`, `main` `0.3.0+`, and `cutting-edge` `0.4.0-alpha`).
 
 ## 1. Branch Protection Rulesets
 

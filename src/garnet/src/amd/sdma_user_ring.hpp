@@ -121,6 +121,12 @@ public:
                           uint64_t timeoutUs, bool *outBusy,
                           uint64_t *outRetired, uint64_t *outEmitted);
 
+    // Wait for the last job of each slot; one timeout covers all of them. Slots finish out of
+    // order, so the highest seqno alone proves nothing about the others. Finished entries are
+    // set to 0; *outBusy is true while any remain.
+    kern_return_t waitSlotSeqs(const DeviceContext &dev, uint64_t seqs[GARNET_SDMA_MAX_SLOTS],
+                               uint64_t timeoutUs, bool *outBusy);
+
     // Strict per-session cleanup on client close or process exit.
     // Returns true if all session slots quiesced cleanly; false if any slot timed out or hung.
     bool releaseSession(DeviceContext &dev, GMCContext &gmc, uint64_t sessionToken);

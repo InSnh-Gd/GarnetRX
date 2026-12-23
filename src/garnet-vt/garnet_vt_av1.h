@@ -17,6 +17,11 @@ struct garnet_vt_av1_parameters {
     uint16_t operatingPointIdc[32];
 };
 
+/* AV1 7.5: decoders ignore reserved OBU types (0 and 9..14). */
+static inline bool garnet_vt_av1_obu_reserved(unsigned type) {
+    return type == 0u || (type >= 9u && type <= 14u);
+}
+
 VkResult garnet_vt_av1_config(struct garnet_vt_av1_parameters *parameters, const uint8_t *configuration, size_t bytes);
 VkResult garnet_vt_av1_parse_sequence(struct garnet_vt_av1_parameters *parameters, const uint8_t *payload, size_t bytes);
 void garnet_vt_av1_rebind_parameters(struct garnet_vt_av1_parameters *parameters);

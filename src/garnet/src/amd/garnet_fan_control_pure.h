@@ -333,6 +333,7 @@ struct FanArbiter {
     bool              hasLease                = false;
     bool              leaseIncludesPpt        = false;
     uint64_t          leaseOwnerId            = 0ull;
+    uint64_t          pendingReleaseOwner     = 0ull;  // closed client whose settings are still on the card
     bool              overrideThermal         = false;
     bool              overrideStale           = false;
     uint64_t          lastMetricsOkNs         = 0ull;
@@ -428,7 +429,7 @@ struct FanArbiter {
     }
 
     bool watchdog_should_arm() const {
-        return (mode == FanMode::Manual || mode == FanMode::Override) &&
+        return (mode == FanMode::Manual || mode == FanMode::Override || pendingReleaseOwner != 0ull) &&
                allowed && baselineValid && !suspended && !hung;
     }
 
@@ -950,6 +951,7 @@ struct FanArbiter {
                          bool *outResetPpt = nullptr) {
         if (outAction) *outAction = FanAction::None;
         if (outResetPpt) *outResetPpt = false;
+        if (pendingReleaseOwner == ownerId) pendingReleaseOwner = 0ull;
         if (!hasLease || ownerId == 0ull || leaseOwnerId != ownerId) {
             return;
         }
@@ -1214,5 +1216,37 @@ struct FanArbiter {
         return s;
     }
 };
+
+// kIOReturn* values; garnet_fan_control.cpp checks that they match.
+constexpr int32_t kFanWriteOk          = 0;
+constexpr int32_t kFanWriteNoResources = static_cast<int32_t>(0xe00002beu);
+constexpr int32_t kFanWriteIoError     = static_cast<int32_t>(0xe00002cau);
+constexpr int32_t kFanWriteBusy        = static_cast<int32_t>(0xe00002d5u);
+constexpr int32_t kFanWriteNotReady    = static_cast<int32_t>(0xe00002d8u);
+
+// The SMU was not available and the write never started.
+constexpr bool fan_write_busy(int32_t kr) {
+    return kr == kFanWriteNotReady || kr == kFanWriteNoResources || kr == kFanWriteBusy;
+}
+
+// Sends the state `arb` has just moved to; `before` is the state it left. If the SMU is busy the
+// move is undone and the caller gets the error. A failed write or readback is tried once more, and
+// only a second failure turns fan control off. write(bool *readbackOk) returns an IOReturn.
+template <class Write>
+inline int32_t fan_commit_write(FanArbiter &arb, const FanArbiter &before, Write &&write) {
+    bool readbackOk = true;
+    int32_t kr = write(&readbackOk);
+    if (fan_write_busy(kr)) {
+        arb = before;
+        return kr;
+    }
+    if (kr != kFanWriteOk || !readbackOk) {
+        readbackOk = true;
+        kr = write(&readbackOk);
+        if (kr == kFanWriteOk && !readbackOk) kr = kFanWriteIoError;
+    }
+    arb.on_write_result(kr == kFanWriteOk, readbackOk);
+    return kr;
+}
 
 } // namespace garnet_fan

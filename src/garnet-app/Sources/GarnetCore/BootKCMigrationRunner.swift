@@ -459,6 +459,7 @@ public enum BootKCMigrationRunner {
         let ocDir = resolvedConfig.deletingLastPathComponent()
         let fm = FileManager.default
 
+        try OpenCoreValidator.rejectIfVaulted(ocDir: ocDir)
         try rejectSymlinkPath(ocDir.path)
         try rejectSymlinkPath(resolvedConfig.path)
 
@@ -477,9 +478,11 @@ public enum BootKCMigrationRunner {
         }
 
         let baselineURL = ocDir.appendingPathComponent("config.plist.garnet-pre-garnet")
+        var baselineNote: String?
         if !lstatExists(baselineURL.path) {
-            let cfgData = try Data(contentsOf: resolvedConfig)
-            try cfgData.write(to: baselineURL, options: .atomic)
+            let baseline = OpenCoreValidator.preGarnetBaselineData(from: try Data(contentsOf: resolvedConfig))
+            try baseline.data?.write(to: baselineURL, options: .atomic)
+            baselineNote = baseline.note
         } else {
             try rejectSymlinkPath(baselineURL.path)
         }
@@ -493,7 +496,9 @@ public enum BootKCMigrationRunner {
             _ = try SystemDiskInstaller.exportRecoverEFI(fromPayload: payloadURL, toDestination: toolsDir)
         }
 
-        return inspectESPRecovery(configURL: resolvedConfig)
+        var state = inspectESPRecovery(configURL: resolvedConfig)
+        state.baselineNote = baselineNote
+        return state
     }
 
     public static func collectPayloadBootKCDigests(
@@ -662,6 +667,7 @@ public enum BootKCMigrationRunner {
         }
 
         let resolvedConfig = try OpenCoreValidator.resolveConfigURL(from: configURL)
+        try OpenCoreValidator.rejectIfVaulted(ocDir: resolvedConfig.deletingLastPathComponent())
         let resolvedStatePath = resolvedStatePath(env: env, explicitStatePath: statePath)
         let persisted = try BootKCMigrator.loadPersistedState(from: resolvedStatePath, requireRootOwnership: requireRoot)
         let currentState = persisted?.state ?? .notStarted
@@ -775,6 +781,7 @@ public enum BootKCMigrationRunner {
         let msg = dryRun
             ? "Dry-run Step 1 passed: verified \(plan.verifiedArtifacts.count) BootKC artifacts and prepared OpenCore Kernel.Add patch (CSR preserved, reboot required after applying)."
             : "Step 1 complete: staged Pure BootKC kexts onto EFI/OC/Kexts/ and patched OpenCore (SIP preserved). Reboot now, then run Step 2 (purge-legacy)."
+            + (espRecovery.baselineNote.map { " \($0)" } ?? "")
 
         return BootKCMigrationExecutionResult(
             executed: !dryRun,
@@ -848,6 +855,31 @@ public enum BootKCMigrationRunner {
                         rollbackGuidance: BootKCMigrator.rollbackGuidance
                     )
                 }
+                // List the AuxKC and build its replacement first: a failure must leave everything in place.
+                let auxURL = env.url(forSystemPath: GarnetPaths.auxKCPath)
+                let foreignKexts = try foreignKextsToRelink(env: env)
+                let tmpAux = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("garnet-bootkc-purge-\(UUID().uuidString).kc")
+                defer { try? FileManager.default.removeItem(at: tmpAux) }
+                if let foreignKexts, !foreignKexts.isEmpty {
+                    try rejectSymlinkPath(auxURL.path)
+                    var kmArgs = [
+                        "create", "-n", "aux", "-x", "-z", "--force", "--allow-missing-kdk",
+                        "-B", env.url(forSystemPath: env.bootKCPath).path,
+                        "-S", env.url(forSystemPath: env.systemKCPath).path,
+                        "-A", tmpAux.path
+                    ]
+                    for bundlePath in foreignKexts {
+                        kmArgs.append("-p")
+                        kmArgs.append(bundlePath)
+                    }
+                    let res = env.runner.run("/usr/bin/kmutil", kmArgs)
+                    guard res.exitCode == 0 else {
+                        throw BootKCMigrationError.statePersistenceFailed(
+                            "kmutil foreign-only AuxKC rebuild failed (exit \(res.exitCode)): \(res.stderr)"
+                        )
+                    }
+                }
                 for relPath in legacyExtensionPaths {
                     let target = env.url(forSystemPath: relPath)
                     try rejectSymlinkPath(target.path)
@@ -855,32 +887,11 @@ public enum BootKCMigrationRunner {
                         try FileManager.default.removeItem(at: target)
                     }
                 }
-                let auxURL = env.url(forSystemPath: GarnetPaths.auxKCPath)
-                if FileManager.default.fileExists(atPath: auxURL.path), detectGarnetInAuxKC(env: env) {
+                if let foreignKexts {
                     try rejectSymlinkPath(auxURL.path)
-                    let foreignKexts = collectForeignAuxKCKexts(env: env)
                     if foreignKexts.isEmpty {
                         try FileManager.default.removeItem(at: auxURL)
                     } else {
-                        let tmpAux = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("garnet-bootkc-purge-\(UUID().uuidString).kc")
-                        defer { try? FileManager.default.removeItem(at: tmpAux) }
-                        var kmArgs = [
-                            "create", "-n", "aux", "-x", "-z", "--force", "--allow-missing-kdk",
-                            "-B", env.url(forSystemPath: env.bootKCPath).path,
-                            "-S", env.url(forSystemPath: env.systemKCPath).path,
-                            "-A", tmpAux.path
-                        ]
-                        for bundlePath in foreignKexts {
-                            kmArgs.append("-p")
-                            kmArgs.append(bundlePath)
-                        }
-                        let res = env.runner.run("/usr/bin/kmutil", kmArgs)
-                        guard res.exitCode == 0 else {
-                            throw BootKCMigrationError.statePersistenceFailed(
-                                "kmutil foreign-only AuxKC rebuild failed (exit \(res.exitCode)): \(res.stderr)"
-                            )
-                        }
                         try replaceFileAtomically(from: tmpAux, to: auxURL, mode: 0o600)
                     }
                 }
@@ -933,6 +944,7 @@ public enum BootKCMigrationRunner {
         }
 
         let resolvedConfig = try OpenCoreValidator.resolveConfigURL(from: configURL)
+        try OpenCoreValidator.rejectIfVaulted(ocDir: resolvedConfig.deletingLastPathComponent())
         let resolvedStatePath = resolvedStatePath(env: env, explicitStatePath: statePath)
         guard let persisted = try BootKCMigrator.loadPersistedState(from: resolvedStatePath, requireRootOwnership: requireRoot) else {
             throw BootKCMigrationError.invalidStateTransition(
@@ -1050,9 +1062,11 @@ public enum BootKCMigrationRunner {
         return false
     }
 
-    private static func collectForeignAuxKCKexts(env: HostEnvironment) -> [String] {
+    /// Bundle paths to relink when the AuxKC holds Garnet; nil when it needs no change. Throws when
+    /// it cannot be listed, because an empty list here means the whole AuxKC is deleted.
+    private static func foreignKextsToRelink(env: HostEnvironment) throws -> [String]? {
         let auxURL = env.url(forSystemPath: GarnetPaths.auxKCPath)
-        guard FileManager.default.fileExists(atPath: auxURL.path) else { return [] }
+        guard FileManager.default.fileExists(atPath: auxURL.path) else { return nil }
         let res = env.runner.run(
             "/usr/bin/kmutil",
             ["inspect", "-A", auxURL.path, "--show-prelink-info", "--no-header"],
@@ -1060,7 +1074,12 @@ public enum BootKCMigrationRunner {
         )
         guard res.exitCode == 0,
               let entries = try? SystemDiskInstaller.parsePrelinkInfoEntries(from: res.stdout) else {
-            return []
+            throw BootKCMigrationError.statePersistenceFailed(
+                "cannot list the kexts in \(auxURL.path) (kmutil exit \(res.exitCode)); nothing was removed"
+            )
+        }
+        guard entries.contains(where: { SystemDiskInstaller.ourAuxKCBundleIDs.contains($0.bundleID) }) else {
+            return nil
         }
         return entries
             .filter { !SystemDiskInstaller.ourAuxKCBundleIDs.contains($0.bundleID) }

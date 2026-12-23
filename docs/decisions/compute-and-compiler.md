@@ -191,7 +191,7 @@ Long-running graphics IBs on the single GFX12 graphics pipe can delay interactiv
 
 ## 10. Commit to Native Apple MLX + CoreML/MPS GFX12 WMMA (No Vulkan `llama.cpp` Detour) with `gm_hazard` / `gm_pretranslate` / `wmma_coalesce` Co-Design
 
-- **Status**: Accepted (`0.3.0`; MLX WMMA, `gm_hazard`, `gm_pretranslate`, Metal 4 GEMM, and built-in FSR 3.1.6 **Live-Verified on RX 9060 XT Navi 44**, `2026-12-18`; GFX12 FP8 WMMA and Navi 48 remain **`UNTESTED / RELEASE-BLOCKING`**)
+- **Status**: Accepted (`0.3.0`; MLX WMMA, `gm_hazard`, `gm_pretranslate`, Metal 4 GEMM, built-in FSR 3.1.6, GFX12 native FP8 WMMA, and Zink OpenGL 4.6 **Live-Verified on RX 9060 XT Navi 44**, `2026-12-18`; Navi 48 remains **`UNTESTED / RELEASE-BLOCKING`**)
 - **Date**: 2026-12-15 (updated 2026-12-18)
 - **Repos**: `Garnet` (`src/garnet-metal/core/{gm_hazard,gm_pretranslate,gm_mlx_wmma}.{h,c}`, `src/garnet-metal/garnet_mps_wmma.{h,m}`, `src/garnet-metal/garnet_compute_blit_encoder.m`), `metal2vulkan` (`crates/metal2vulkan/src/lower/simd/wmma_coalesce.rs`, `crates/metal2vulkan/src/spirv/`, `crates/garnet-m2vrt/`)
 
@@ -230,7 +230,11 @@ Local LLM inference and machine-learning workloads on macOS primarily target App
     - **MLX Metal 3 GFX12 WMMA** (`[mlx-wmma]` on all 4 aligned/unaligned `steel_gemm_fused` FP16/BF16 variants): `20× 4096³` **FP16 `53.66 TFLOP/s`** (`51.22 ms`), **BF16 `70.47 TFLOP/s`** (`39.01 ms`), `512³` `max_err = 0.00047 / 0.00354`, unaligned `643×517×389` `max_err = 0.00045 / 0.00639`; `GARNET_MLX_WMMA=0` kill-switch cleanly falls back (`2.79 TFLOP/s` at `2048³`).
     - **Pure `gm2vrt_*` Suite**: `test-metal4-gemm` 100% `exact=PASS` (`f16 57.49 / bf16 57.36 TFLOP/s`, `u8 110.98 TOPS`), `test-metalfx-native` `PASS`, `test-metalfx-pathtracer` **4/4 `PASS`** (`native 0.378 ms`, `apple 0.400 ms`, built-in FSR 3.1.6 `fsr3-upscale 0.332 ms`, `fsr3-framegen 0.676 ms / 2957.7 effective fps`), `mps_bench` `PASS` (`10.10 TFLOP/s` FP16 matmul / `11.05 TFLOP/s` FP32 CNN), `test-opengl-productivity` `11/11 PASS`, `test-renderbox` `PASS`, `test-nocopy-readonly --reference` `PASS`.
     - **Interleaved Steady-State `garnet_perf_bench` A/B** (3× warmup + 3 interleaved rounds): default `GARNET_HAZARD_TRACK=1` (`draw_wall 9.56–9.69 ms`, `compute 483.8–493.4 GB/s`, `blit 326.2–328.6 GB/s`) matches `GARNET_HAZARD_TRACK=0` (`9.66–9.81 ms`, `488.5–496.6 GB/s`, `325.7–332.5 GB/s`) with zero regression; opt-in `GARNET_NATIVE_PM4=1` achieves draw/blit parity (`9.62–9.76 ms`, `325.4–328.9 GB/s`) with compute at `310.8–334.0 GB/s` (remaining gap tracked for PM4 compute optimization).
-  - GFX12 FP8 WMMA (`ShaderFloat8CooperativeMatrix`) and Navi 48 hardware verification remain **`UNTESTED / RELEASE-BLOCKING`**.
+    - **Supplemental Live RX 9060 XT Verification (`2026-12-18`, `0.3.0` @ `499aa648`, BootKC `0.3.0d165`, AMFI ON, FS-SIP `0x0003`, `IRQFaults = 0`)**:
+      - **GFX12 Native FP8 WMMA (`ShaderFloat8CooperativeMatrix`)**: Live RADV ICD advertises `VK_EXT_shader_float8` (`shaderFloat8=1`, `shaderFloat8CooperativeMatrix=1`, 4× `16×16×16` FP8 CoopMat modes); `garnet_fp8_gemm_e4m3_nn` and `garnet_fp8_gemm_e5m2_nn` (`64×64` tile, 128 threads/WG) execute native `Float8CooperativeMatrixEXT` on RX 9060 XT with `max_abs_err = 0` at `128³` (`GARNET_NO_FOLD_MATMUL2D=1` cleanly falls back to scalar).
+      - **Zink OpenGL 4.6 (`GarnetZinkGLDriver.bundle`)**: Live offscreen EGL 1.5 + `OpenGL 4.6 (Core Profile) Mesa 27.0.0-devel` (`GLSL 4.60`, `zink Vulkan 1.4(AMD Radeon RX 9060 XT (RADV GFX1200))`), complete FBO (`0x8CD5`) clear & `glReadPixels` exact `(64, 128, 191, 255)`, `IRQFaults = 0`.
+      - **App / CLI & Issue #20**: `GarnetCoreTests` **870/870 PASS** (`0 failed`), `garnetctl status` & `garnetctl display-options status` verified (`HDR refwhite = 203 nits` hardware bypass, `HDR brightness slider = AUTO`).
+  - Navi 48 hardware verification (and live physical FairPlay/HDCP monitor encryption + Full SIP `0x0000` DMG sign-off) remain **`UNTESTED / RELEASE-BLOCKING`**.
 
 ---
 
@@ -306,6 +310,57 @@ With `0.3.0` proving native GFX12 PM4 compute/blit/draw parity against RADV (`De
 - **Evidence**: Offline NIR/ACO and CPU-expander tests in NativeMetal-AMD `amd/tests/test_compute_m1_features.cpp` and GarnetMetal `src/garnet-metal/tests/test_native_m4a_icb.cpp` passed. On physical RX 9060 XT / macOS 26.7.2, `test-metal3-compute-icb` passed CPU- and GPU-encoded pipelines, barriers, threadgroup memory, copy/inherit/ranges, and negative boundaries with `cpu_readback=0`; `test-metal3-bary-pull` passed render/readback (`lsb_verified=1`); `test-metal3-msl3-atomics` passed float atomics, u64 min/max, bfloat, texture atomics, and SIMD shuffle/fill. The bfloat run exposed RTZ vs MSL round-to-nearest-even drift; explicit AIR bfloat RNE now passes the exact midpoint. Darwin Release linking and `verify-native-zero-spv.py` passed. Extended i64 stdlib atomics were skipped because Apple's MSL compiler rejects those declarations. The system-installed m2v bundle was not replaced.
 - **Retirement criteria**: The tested RX 9060 XT path is no longer release-blocking. Keep the software tail guard and runtime ICB mirror contract until broader shader/resource classes have real coverage. Add render ICB, images/samplers/argument buffers, and MSAA>1 arbitrary-sample interpolation only with their required ABI paths and regression oracles; keep extended i64 atomic forms unsupported while the platform MSL compiler rejects their declarations. Do not enable hardware `PARTIAL_TG_EN` without behavioral evidence.
 
+---
+
+## 14. Fold Over-Range Compute ICB Slots in the Expander Instead of Recording Extra Dispatches
+
+- **Status**: Accepted (offline and RX 9060 XT verified)
+- **Date**: 2026-12-23
+- **Repos**: `Garnet` (`src/garnet-metal/{garnet_icb_abi.h,garnet_icb_execute.m,garnet_compute_pipelines.m}`)
+
+### Context
+GFX12 workgroup IDs Y and Z are 16-bit. Direct dispatches are split and indirect dispatches are folded, but a GPU-written compute ICB, or any compute ICB run with an indirect range, takes its counts from GPU data inside the v4 expander. Compute ICBs only take that route: a pipeline prepared for v4 slots is refused by the device-generated-commands path, and the older compute expander is not reached.
+
+### Decision
+- The expander folds a slot with Y or Z above 65535 into `(x * y * z, 1, 1)` and stores Metal's counts and the local size in the slot meta. Every other slot keeps its own counts and a zero fold word.
+- The kernel lowering adds one uniform branch at entry that recovers the three position builtins from the X index. The recorded packets are the same for every slot.
+- A product of 2^32 or more keeps the encoded counts and still wraps. So does a kernel that uses one of the three builtins other than by loading it whole; pipeline creation logs that.
+
+### Alternatives Considered
+- **The conditional over-range dispatch used for indirect dispatches**: it guards a single following dispatch, so it would add packets for every slot and pipeline pair, in range or not.
+- **A second, folded pipeline per bucket**: doubles the indirect dispatches of every ICB, most of them empty.
+- **The translator's `folded_groups` variant for every ICB kernel**: makes in-range slots pay for the divisions, and its `GlobalInvocationId` does not match the active-thread guard.
+
+### Consequences
+- In-range slots: identical dispatch arguments, dispatch count and binds. The expander does a few more ALU operations, one load for each slot and pipeline pair and one store per slot; each ICB kernel gains one load and branch, and its first run after the update recompiles.
+- `GARNET_INDIRECT_FOLD=0` lowers kernels exactly as before and never folds.
+
+## 15. Split Direct and Fold Indirect Dispatches Above the 16-Bit Workgroup ID
+
+- **Status**: Accepted (measured on RX 9060 XT)
+- **Date**: 2026-12-23
+- **Repos**: `Garnet` (`src/garnet-metal/core/gm_dispatch_split.h`, `src/garnet-metal/garnet_compute_blit_encoder.m`), `mesa` (`radv_darwin_cmd_{begin,end}_dispatch_overflow_v1`), `metal2vulkan` (`folded_groups` variant)
+
+### Context
+Metal has no per-axis threadgroup limit, while RADV reports 65535 for Y and Z. A larger count wrapped: the first threadgroups ran again and the rest never ran. The counts of an indirect dispatch are GPU data, so the encoder cannot split them.
+
+### Decision
+- Record a direct dispatch as in-limit pieces that carry their first threadgroup and the whole Metal grid. `GARNET_DISPATCH_SPLIT=0` disables it.
+- Record an indirect dispatch twice, as a folded span and as the plain dispatch, and let the command processor run exactly one of them. The folded kernel recovers Metal's position from the X index. `GARNET_INDIRECT_FOLD=0` disables it, and so does a RADV without the two entry points.
+- Fail a prebuilt kernel that takes no region instead of letting it wrap.
+
+### Alternatives Considered
+- **Reading the counts back on the CPU**: needs a GPU round trip inside the encoder.
+- **Always running the folded kernel**: every in-range dispatch would pay for the divisions.
+
+### Consequences
+- An in-range indirect dispatch costs at most 2 us more GPU time on average.
+- Encoding one takes about 1.9 us of CPU time, 1.25 us more than with `GARNET_INDIRECT_FOLD=0`. It was 3.5 us when every bind wrote the Set-0 descriptors again. The folded and the plain kernel declare the same bindings, so the encoder keeps the written slice until a binding changes and binds it for both.
+- The probe covers direct, indirect, ICB, fixed-size and randomized grids.
+
+### Rejected in the Same Work
+- **Finishing empty command buffers on the committing thread**: the saving did not reach the 30% threshold set for it, so the change was reverted.
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation from live RX 9060 XT measurements and Mesa/Garnet commits (`d38f592a5a5`, `c1591f39be7`, `1f78b9703f3`, `af0cdaa246a`, `baf78041`).
 - `2026-12-11`: Added Decisions 6–8 covering `partial_threadgroups` vs HW `PARTIAL_TG_EN`, RADV GFX12 hardware extension forwarding (`bits 42..61`), and the ABI v5 bridge -> `0.3.0` `metal2vulkan-runtime` migration roadmap.
@@ -317,3 +372,5 @@ With `0.3.0` proving native GFX12 PM4 compute/blit/draw parity against RADV (`De
 - `2026-12-18`: Added Decision 11 recording the GFX12 L2-preserving native PM4 compute barrier, Set-0 slice reuse, and `COMPUTE_DISPATCH_INTERLEAVE=64` fix with live RX 9060 XT interleaved A/B parity (`0.9889×` compute, `0.9997×` blit, `10.44 ms` vs `11.59 ms` draw).
 - `2026-12-18`: Added Decision 12 establishing the pure-native `AIR -> NIR -> ACO -> GFX12 PM4` compiler architecture (zero `metal2vulkan`, zero runtime SPIR-V/`libvtn`, zero Vulkan in `GarnetMetal`), 2-class built-in shader delivery, dual-track MLX/MPS WMMA, static linking with `-fvisibility=hidden`, and dual Release/Debug Mesa validation builds with ABI macro/layout lock.
 - `2026-12-22`: Recorded RX 9060 XT live validation of the tested Compute ICB, bfloat/atomic/SIMD MSL3, and barycentric/pull-model paths. The live bfloat tie exposed Mesa Vulkan `f2bf` truncation; AIR uses explicit RNE now. System m2v bundle remains untouched; render ICB and unsupported descriptor/MSAA/i64 cases remain gated or fail-closed.
+- `2026-12-23`: Added Decision 14 on folding over-range compute ICB slots in the v4 expander.
+- `2026-12-23`: Added Decision 15 on direct and indirect dispatches above the 16-bit workgroup ID, and recorded the RX 9060 XT run of Decision 14.

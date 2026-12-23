@@ -104,6 +104,8 @@ typedef struct gm_cb_state {
     uint64_t           wait_compute_val;
     uint64_t           wait_managed_val;
     uint64_t           signal_val;
+    /* vkQueueSubmit failed without guaranteeing that nothing reached the queue. */
+    bool               submit_indeterminate;
 
     /* External GPU timeline waits (e.g., cross-session shadow fences, async-zero timeline). */
     VkSemaphore          ext_wait_sems[GM_CB_MAX_EXT_WAITS];
@@ -273,6 +275,47 @@ static inline bool gm_timeline_signal_is_fresh(
     return true;
 }
 
+/* IOSurface plane alias key: ((uint64_t)ios_id << 32) | plane, or 0 when ios_id == 0. */
+static inline uint64_t gm_ios_plane_alias_key(uint32_t ios_id, uint32_t plane) {
+    if (ios_id == 0u) return 0ull;
+    return ((uint64_t)ios_id << 32) | (uint64_t)plane;
+}
+
+/* Pure alias-compatibility check for two standin texture wrappers over the same
+ * (ios_id, plane): distinct instances, matching geometry/format, both valid VkImages,
+ * and neither on ioaccel_vram, Class 2 _vsOwned, or linear host_import. */
+static inline bool gm_ios_standin_alias_copy_compatible(
+    bool a_has_ios, uint32_t a_ios_id, uint32_t a_plane,
+    const void *a_tex, bool a_has_img, bool a_ioaccel_vram, bool a_vs_owned, bool a_ios_linear,
+    uint64_t a_w, uint64_t a_h, uint32_t a_mtl_fmt,
+    bool b_has_ios, uint32_t b_ios_id, uint32_t b_plane,
+    const void *b_tex, bool b_has_img, bool b_ioaccel_vram, bool b_vs_owned, bool b_ios_linear,
+    uint64_t b_w, uint64_t b_h, uint32_t b_mtl_fmt) {
+    if (!a_tex || !b_tex || a_tex == b_tex) return false;
+    if (a_ioaccel_vram || b_ioaccel_vram) return false;
+    if (a_vs_owned || b_vs_owned) return false;
+    if (a_ios_linear || b_ios_linear) return false;
+    if (!a_has_ios || !b_has_ios) return false;
+    if (a_ios_id == 0u || b_ios_id == 0u) return false;
+    if (gm_ios_plane_alias_key(a_ios_id, a_plane) != gm_ios_plane_alias_key(b_ios_id, b_plane)) return false;
+    if (!a_has_img || !b_has_img) return false;
+    if (a_w != b_w || a_h != b_h) return false;
+    if (a_mtl_fmt != b_mtl_fmt) return false;
+    return true;
+}
+
+/* Returns true when idx is the last occurrence of a non-zero (ios_id, plane) key so
+ * earlier redundant writebacks for that plane in the same command buffer are skipped. */
+static inline bool gm_ios_writeback_dedupe_last_wins(const uint64_t *keys, size_t count, size_t idx) {
+    if (!keys || idx >= count) return false;
+    const uint64_t k = keys[idx];
+    if (k == 0ull) return false;
+    for (size_t j = idx + 1u; j < count; ++j) {
+        if (keys[j] == k) return false;
+    }
+    return true;
+}
+
 /* IOSurface write registration: sets schedule_after_publish = true for BOTH linear & copy-back. */
 void gm_cb_note_iosurface_write(gm_cb_state_t *cb, bool is_linear);
 
@@ -300,9 +343,80 @@ VkResult gm_cmd_sched_init(gm_cmd_sched_t *s, gm_vk_device_t *vkd,
                            bool force_serial_queue);
 void     gm_cmd_sched_destroy(gm_cmd_sched_t *s);
 
+/* Bounded rollback log for drained Managed dirty ranges when an auxiliary upload
+ * command buffer fails vkEndCommandBuffer or pre-submit validation. Uses buffer IDs
+ * rather than raw pointers so buffers destroyed concurrently are skipped safely. */
+#define GM_MANAGED_RB_INLINE_CAP 32u
+
+typedef struct {
+    uint64_t               buf_id;
+    garnet_managed_range_t range;
+} gm_managed_rollback_entry_t;
+
+typedef struct {
+    gm_managed_rollback_entry_t  inline_entries[GM_MANAGED_RB_INLINE_CAP];
+    gm_managed_rollback_entry_t *heap_entries;
+    uint32_t                     count;
+    uint32_t                     cap;
+    bool                         oom;
+} gm_managed_upload_rollback_t;
+
+static inline void gm_managed_upload_rollback_init(gm_managed_upload_rollback_t *rb) {
+    if (!rb) return;
+    rb->heap_entries = NULL;
+    rb->count = 0u;
+    rb->cap = GM_MANAGED_RB_INLINE_CAP;
+    rb->oom = false;
+}
+
+static inline void gm_managed_upload_rollback_destroy(gm_managed_upload_rollback_t *rb) {
+    if (!rb) return;
+    free(rb->heap_entries);
+    rb->heap_entries = NULL;
+    rb->count = 0u;
+    rb->cap = 0u;
+    rb->oom = false;
+}
+
 /* Prepare Managed dirty uploads and make them visible to later work on the same queue. */
 uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *cb,
                                               VkCommandBuffer upload_cmd);
+
+/* Prepare Managed dirty uploads while recording a rollback log (optional rb). */
+uint32_t gm_cmd_sched_prepare_managed_uploads_rb(gm_cmd_sched_t *s, gm_cb_state_t *cb,
+                                                 VkCommandBuffer upload_cmd,
+                                                 gm_managed_upload_rollback_t *rb);
+
+/* Restore previously drained dirty ranges if upload_cmd will not be submitted.
+ * Destroys rb after restoration and clears cb->managed_init_cmd when cb != NULL. */
+uint32_t gm_cmd_sched_rollback_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *cb,
+                                               gm_managed_upload_rollback_t *rb);
+
+/* Managed uploads for a queue that builds its own VkSubmitInfo and cannot tell which buffers its
+ * work reads (the Metal 4 queue takes addresses from argument tables): every dirty buffer is
+ * uploaded. */
+typedef struct {
+    gm_managed_mgr_t             *mgr;
+    gm_memory_pool_t             *pool;
+    gm_managed_upload_rollback_t  rb;
+    /* Holds demotion off the uploaded buffers: complete it once the GPU has finished. */
+    uint64_t                      serial;
+    VkSemaphore                   signal_sem;  /* The submission must signal this when set. */
+    uint64_t                      signal_val;
+    bool                          compute_queue;
+} gm_managed_external_upload_t;
+
+/* Records into upload_cmd and returns the range count. Holds mgr->submit_mu until _end, so no
+ * other submitter can see the buffers as clean before the upload is on a queue. */
+uint32_t gm_managed_external_upload_begin(gm_managed_external_upload_t *u, gm_vk_device_t *vkd,
+                                          gm_managed_mgr_t *mgr, gm_memory_pool_t *pool,
+                                          VkCommandBuffer upload_cmd, bool compute_queue);
+/* submit_result is that of the submission carrying upload_cmd, or the error that prevented it:
+ * success publishes the upload timeline, anything else marks the ranges dirty again. */
+void gm_managed_external_upload_end(gm_managed_external_upload_t *u, VkResult submit_result);
+/* The pending upload on the other queue that work on this queue has to wait for, if any. */
+bool gm_managed_prior_upload_wait(gm_vk_device_t *vkd, gm_managed_mgr_t *mgr, bool compute_queue,
+                                  VkSemaphore *sem, uint64_t *value);
 
 /* Submit CB into 4-deep bounded FIFO pipeline; fails closed if device quarantined or CB failed. */
 VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb);

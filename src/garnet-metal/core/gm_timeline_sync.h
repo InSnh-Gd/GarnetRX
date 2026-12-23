@@ -17,6 +17,31 @@
 extern "C" {
 #endif
 
+#ifndef RDNA4N_MEM_TIMELINE_RO_PAGE
+#define RDNA4N_MEM_TIMELINE_RO_PAGE  0x80000004u /* Per-session 4 KiB read-only timeline counter page */
+#define RDNA4N_TIMELINE_RO_MAGIC     0x4752544Cu /* 'GRTL' */
+#define RDNA4N_TIMELINE_RO_VERSION   1u
+#define RDNA4N_TIMELINE_RO_MAX_SLOTS 252u
+
+struct rdna4n_timeline_ro_slot {
+    uint64_t value;
+    uint64_t handle_gen;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_timeline_ro_slot) == 16u,
+                     "rdna4n_timeline_ro_slot must be 16 B");
+
+struct rdna4n_timeline_ro_page {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t slot_count;
+    uint32_t reserved0;
+    uint64_t reserved[6];
+    struct rdna4n_timeline_ro_slot slots[RDNA4N_TIMELINE_RO_MAX_SLOTS];
+};
+#endif
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_timeline_ro_page) == 4096u,
+                     "rdna4n_timeline_ro_page must be 4 KiB");
+
 /* Ring selector matching rdna4n_session_seqno_page fields. */
 typedef enum {
     GM_SEQNO_RING_GFX     = 0u,
@@ -53,7 +78,8 @@ typedef struct gm_grnt_tier_ops {
     uint64_t (*now_ns)(void *ctx);
 } gm_grnt_tier_ops_t;
 
-/* Zero-trust map-handle allowlist: permits ONLY 0x80000001 and 0x80000003; NEVER 0x80000002. */
+/* Zero-trust map-handle allowlist: permits ONLY 0x80000001, 0x80000003, and 0x80000004;
+ * NEVER 0x80000002 (BAR2 Page 0 kernel doorbells). */
 bool gm_grnt_map_handle_allowed(uint32_t mem_handle);
 
 /* ---- Per-session 4 KiB RO WB seqno page (0x80000001) ---- */
@@ -75,18 +101,30 @@ bool     gm_seqno_page_shadow_state(const gm_seqno_page_t *sp,
 
 /* ---- Kernel 64-bit timeline syncobj + IRQ async notify (selectors 46..54) ---- */
 typedef struct {
-    gm_grnt_tier_ops_t ops;
-    uint32_t           info_flags;
-    bool               capable;
-    bool               async_capable;
-    _Atomic uint64_t   sync_waits;
-    _Atomic uint64_t   async_arms;
-    _Atomic uint64_t   fallback_waits;
+    gm_grnt_tier_ops_t                    ops;
+    uint32_t                              info_flags;
+    bool                                  capable;
+    bool                                  async_capable;
+    const struct rdna4n_timeline_ro_page *tl_ro_page;
+    size_t                                tl_ro_size;
+    uint32_t                              tl_ro_slots;
+    _Atomic uint64_t                      ro_query_hits;
+    _Atomic uint64_t                      sync_waits;
+    _Atomic uint64_t                      async_arms;
+    _Atomic uint64_t                      fallback_waits;
 } gm_timeline_sync_t;
 
 void gm_timeline_sync_init(gm_timeline_sync_t *ts,
                            const gm_grnt_tier_ops_t *ops,
                            uint32_t info_flags);
+void gm_timeline_sync_destroy(gm_timeline_sync_t *ts);
+
+/* Lock-free zero-syscall read from mapped RO timeline counter page (0x80000004).
+ * Returns false on unmapped page, out-of-range handle, or generation mismatch so callers
+ * fall back seamlessly to RDNA4N_SEL_TIMELINE_QUERY. */
+bool gm_timeline_sync_try_read_ro(const gm_timeline_sync_t *ts,
+                                  uint32_t handle,
+                                  uint64_t *out_value);
 
 bool gm_timeline_create(gm_timeline_sync_t *ts, uint64_t initial_value,
                         bool shared, uint32_t *out_handle);

@@ -198,6 +198,9 @@ int  gm_xlate_memcache_get_or_parse_v4(gm_xlate_memcache_t *mc, const char *sha,
 /* ---- Seatbelt-Safe Atomic Disk Cache & Directory Selection ---- */
 bool gm_xlate_sha_valid(const char *sha);
 bool gm_xlate_key_valid(const char *key);
+/* Directory key of translated shaders: the translator binary, the OS build and the device profile. */
+void gm_xlate_dir_key(char out[65], const char *xl_uuid_hex, const char *os_ver,
+                      const uint8_t profile_fp[32]);
 int  gm_xlate_write_atomic_ex(const char *path, const void *data, size_t len,
                               int (*fsync_fn)(void *ctx, int fd), void *fsync_ctx);
 int  gm_xlate_write_atomic(const char *path, const void *data, size_t len);

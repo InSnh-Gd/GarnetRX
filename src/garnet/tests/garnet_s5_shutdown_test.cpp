@@ -12,6 +12,7 @@
 #include <string>
 
 #include "garnet_s5_shutdown_pure.h"
+#include "amdgpu_cp.h"
 
 static int gFails = 0;
 
@@ -193,6 +194,41 @@ static void test_no_mmio_and_linkloss() {
     check(deadLink.forceN1cQuarantine, "link-loss still quarantines n1c clients");
 }
 
+static void test_prepare_unload_gate_and_legacy_rb() {
+    using namespace garnet_s5;
+
+    check(s5_should_send_prepare_mp1_for_unload(true, true, true, false, false),
+          "PrepareMp1ForUnload sent when GC teardown ran and SMU healthy");
+    check(!s5_should_send_prepare_mp1_for_unload(true, false, true, false, false),
+          "PrepareMp1ForUnload skipped when GC teardown did not run");
+    check(!s5_should_send_prepare_mp1_for_unload(false, true, true, false, false),
+          "PrepareMp1ForUnload skipped when not requested");
+    check(!s5_should_send_prepare_mp1_for_unload(true, true, false, false, false),
+          "PrepareMp1ForUnload skipped when SMU offline");
+    check(!s5_should_send_prepare_mp1_for_unload(true, true, true, true, false),
+          "PrepareMp1ForUnload skipped when SMU faulted");
+    check(!s5_should_send_prepare_mp1_for_unload(true, true, true, false, true),
+          "PrepareMp1ForUnload skipped when GPU hung");
+
+    check_u32("CP_GFX_MQD_BASE_ADDR offset",
+              amdgpu::CPRegs::CP_GFX_MQD_BASE_ADDR.offset, 0x1E7Eu);
+    check_u32("CP_GFX_MQD_BASE_ADDR_HI offset",
+              amdgpu::CPRegs::CP_GFX_MQD_BASE_ADDR_HI.offset, 0x1E7Fu);
+    check_u32("CP_GFX_MQD_CONTROL offset",
+              amdgpu::CPRegs::CP_GFX_MQD_CONTROL.offset, 0x1E9Au);
+    check_u32("CP_GFX_MQD_CONTROL default",
+              amdgpu::kRegCP_GFX_MQD_CONTROL_DEFAULT, 0x100u);
+
+    check(!gfxoff_legacy_path_blocked(false, false),
+          "GFXOFF allowed when legacy RB0 and MES fallback are inactive");
+    check(gfxoff_legacy_path_blocked(true, false),
+          "GFXOFF blocked when legacy RB0 path is active");
+    check(gfxoff_legacy_path_blocked(false, true),
+          "GFXOFF blocked when MES fallback is active");
+    check(gfxoff_legacy_path_blocked(true, true),
+          "GFXOFF blocked when legacy RB0 and MES fallback are both active");
+}
+
 static void test_order_validator() {
     using namespace garnet_s5;
 
@@ -288,6 +324,21 @@ static void test_source_wiring_contracts() {
           init.find("/*waitIdle=*/false") != std::string::npos &&
           init.find("/*forceRecovering=*/skipWaits") != std::string::npos,
           "amdgpu_init.cpp fails closed on hung non-bestEffort and skips waits on hung S5");
+    check(init.find("s5_should_send_prepare_mp1_for_unload") != std::string::npos &&
+          init.find("skipping smu_prepare_mp1_for_unload because GC teardown did not run") !=
+              std::string::npos &&
+          init.find("gfxoff_legacy_path_blocked(ctx.cpLegacyRb, ctx.mesFailed)") !=
+              std::string::npos,
+          "amdgpu_init.cpp gates PrepareMp1ForUnload on GC teardown and blocks GFXOFF on legacy paths");
+
+    const size_t posMqdInit = cp.find("cp_gfx_mqd_init(dev, cp)");
+    const size_t posMqdBase = cp.find("CPRegs::CP_GFX_MQD_BASE_ADDR");
+    const size_t posRbActive = cp.find("CPRegs::CP_RB_ACTIVE");
+    check(cp.find("if (cp.mqd_bus == 0ull)") != std::string::npos &&
+          cp.find("refusing to arm with MQD base 0") != std::string::npos &&
+          posMqdInit != std::string::npos && posMqdBase > posMqdInit &&
+          posRbActive > posMqdBase,
+          "cp_v12_0.cpp refuses zero MQD base and programs MQD before CP_RB_ACTIVE");
 
     check(smu.find("if (pcie_link_lost(dev))") != std::string::npos,
           "smu_mode1_reset guards PCIe link loss");
@@ -308,6 +359,7 @@ int main() {
     test_healthy_plans();
     test_hung_plans();
     test_no_mmio_and_linkloss();
+    test_prepare_unload_gate_and_legacy_rb();
     test_order_validator();
     test_source_wiring_contracts();
     if (gFails != 0) {

@@ -514,7 +514,12 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
                                 trace_ring::kTraceFlagRetireTimeout);
             }
             if (capNs >= kHangNs) {
-                return hang_from_wait(0u, kMaxSessions, 0u, "gfx-wait-timeout");
+                bool stalled = false;
+                {
+                    ScopedLock hl(gHangLock);
+                    stalled = wait_cap_stalled(gHang, retired, __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE), nowNs);
+                }
+                if (stalled) return hang_from_wait(0u, kMaxSessions, 0u, "gfx-wait-timeout");
             }
             return kIOReturnTimeout;
         }
@@ -522,7 +527,46 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
     }
 }
 
-IOReturn own_wait(Session *s, uint64_t timeoutNs) {
+uint64_t n1c_busy_drain_deadline() {
+    static uint32_t latch = rdna4latch::kLatchUnset;
+    uint32_t v = __atomic_load_n(&latch, __ATOMIC_ACQUIRE);
+    if (v == rdna4latch::kLatchUnset) {
+        uint32_t arg = 1u;
+        const bool present = PE_parse_boot_argn("garnet-busy-drain", &arg, sizeof(arg));
+        v = rdna4native::irqwait::latch_value(present, arg);
+        __atomic_store_n(&latch, v, __ATOMIC_RELEASE);
+    }
+    return busy_drain_deadline(rdna4native::irqwait::latch_is_on(v), n1c_now_ns());
+}
+
+// Wait until a ring reaches target, for as long as it keeps completing work and the
+// deadline allows. As with a single wait, a successful queue reset reports a timeout.
+// Unless the caller is the suspend itself, a pending suspend ends the wait early.
+IOReturn ring_drain(bool compute, uint64_t target, uint64_t deadlineNs, bool suspending) {
+    for (;;) {
+        const IOReturn rc = compute ? kcq_wait(target, kWaitCapNs, nullptr)
+                                    : wait_gfx_seq(target, kWaitCapNs, nullptr);
+        if (rc != kIOReturnTimeout) return rc;
+        const bool mayWait = !n1c_hung() &&
+            (suspending || gPmBarrier.phase() == garnets3::BarrierPhase::Open);
+        if (!busy_drain_continues(compute ? kcq_seq_read() : gfx_seq_read(), target, mayWait,
+                                  n1c_now_ns(), deadlineNs)) {
+            return rc;
+        }
+    }
+}
+
+bool session_work_pending(Session *s) {
+    if (s->lastGfxSeq > gfx_seq_read() || s->lastKcqSeq > kcq_seq_read()) return true;
+    for (uint64_t &seq : s->sdmaSlotSeq) {
+        if (seq == 0ull) continue;
+        if (!gSdmaUserRings.isSeqRetired(seq)) return true;
+        seq = 0ull;
+    }
+    return false;
+}
+
+IOReturn own_wait(Session *s, uint64_t timeoutNs, uint64_t drainDeadlineNs) {
     if (!s) return kIOReturnBadArgument;
     // Drain all in-flight VCN 5.0 jobs across the session's multi-slot sealed IB ring
     // before allowing bo_free / gem_va / close (handles dual-VCN out-of-order retirement).
@@ -551,20 +595,22 @@ IOReturn own_wait(Session *s, uint64_t timeoutNs) {
     }
     if (s->lastGfxSeq > gfx_seq_read()) {
         uint64_t r = 0ull;
-        const IOReturn rc = wait_gfx_seq(s->lastGfxSeq, timeoutNs, &r);
+        const IOReturn rc = (drainDeadlineNs != 0ull)
+            ? ring_drain(false, s->lastGfxSeq, drainDeadlineNs)
+            : wait_gfx_seq(s->lastGfxSeq, timeoutNs, &r);
         if (rc != kIOReturnSuccess) return rc;
     }
     if (s->lastKcqSeq > kcq_seq_read()) {
         uint64_t r = 0ull;
-        const IOReturn rc = kcq_wait(s->lastKcqSeq, timeoutNs, &r);
+        const IOReturn rc = (drainDeadlineNs != 0ull)
+            ? ring_drain(true, s->lastKcqSeq, drainDeadlineNs)
+            : kcq_wait(s->lastKcqSeq, timeoutNs, &r);
         if (rc != kIOReturnSuccess) return rc;
     }
-    if (s->lastSdmaSeq != 0ull && gCtx && gCtx->dev &&
-        !gSdmaUserRings.isSeqRetired(s->lastSdmaSeq)) {
+    if (gCtx && gCtx->dev) {
         const uint64_t timeoutUs = (timeoutNs + 999ull) / 1000ull;
         bool busy = false;
-        const IOReturn rc = gSdmaUserRings.waitSeq(
-            *gCtx->dev, garnet_seq_make_sdma(s->lastSdmaSeq), timeoutUs, &busy, nullptr, nullptr);
+        const IOReturn rc = gSdmaUserRings.waitSlotSeqs(*gCtx->dev, s->sdmaSlotSeq, timeoutUs, &busy);
         if (rc != kIOReturnSuccess) return rc;
         if (busy) return kIOReturnTimeout;
     }
@@ -719,16 +765,15 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
         if (idleRc != kIOReturnSuccess) return idleRc;
 
         uint32_t mapped = kOk;
-        bool needRollbackQuarantine = false;
         auto clearSlotPas = [&]() {
             for (uint32_t sl = 0u; sl < kVideoIbSlots; ++sl) {
                 for (uint32_t i = 0u; i < kVideoIbPages; ++i) session.videoIbPa[sl][i] = 0ull;
                 session.videoProbPa[sl] = 0ull;
             }
         };
+        PtMem memory { &session };
         {
             ScopedLock vp(gVramPoolLock);
-            PtMem memory { &session };
             const PtSnap snap = memory.snapshot();
             for (uint32_t sl = 0u; sl < kVideoIbSlots && mapped == kOk; ++sl) {
                 for (uint32_t i = 0u; i < kVideoIbPages; ++i) {
@@ -751,8 +796,10 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
                 }
             }
             if (mapped != kOk) {
+                // Clear finished slots first: their leaves may sit in an older table that stays.
+                pt_unmap(session.rootPa, arenaBaseVa, totalPages, memory);
                 memory.rollback(snap, session.rootPa, arenaBaseVa, totalPages);
-                needRollbackQuarantine = true;
+                memory.hold_rollback();
                 clearSlotPas();
             }
             storeFence();
@@ -762,15 +809,12 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
             const IOReturn flRc = session_flush_if_bound(&session);
             if (flRc != kIOReturnSuccess) {
                 ScopedLock vp(gVramPoolLock);
-                PtMem memory { &session };
                 pt_unmap(session.rootPa, arenaBaseVa, totalPages, memory);
                 clearSlotPas();
                 return flRc;
             }
         } else {
-            if (needRollbackQuarantine) {
-                (void)session_flush_if_bound(&session);
-            }
+            session_settle_rollback(&session, memory);
             return static_cast<IOReturn>(mapped);
         }
     }

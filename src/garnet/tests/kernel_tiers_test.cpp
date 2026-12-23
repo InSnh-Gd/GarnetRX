@@ -117,11 +117,14 @@ static void test_ro_seqno_page_and_bar2_refusal() {
     // Memory map handle routing must explicitly refuse BAR2 doorbell space and any reserved 0x8xxxxxxx handle.
     check(garnet_mem_map_classify(RDNA4N_MEM_SEQNO_RO_PAGE, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_MAP_SEQNO,
           "RDNA4N_MEM_SEQNO_RO_PAGE routes to MAP_SEQNO");
+    check(garnet_mem_map_classify(RDNA4N_MEM_TIMELINE_RO_PAGE, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_MAP_TIMELINE_RO,
+          "RDNA4N_MEM_TIMELINE_RO_PAGE (0x80000004) routes to MAP_TIMELINE_RO");
     check(garnet_mem_map_classify(RDNA4N_MEM_BAR2_DOORBELL_DENY, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_REFUSE_BAR2,
           "RDNA4N_MEM_BAR2_DOORBELL_DENY explicitly routes to REFUSE_BAR2");
     check(garnet_mem_map_classify(0x80000000u, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_REFUSE_BAR2 &&
+          garnet_mem_map_classify(0x80000005u, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_REFUSE_BAR2 &&
           garnet_mem_map_classify(0x8FFFFFFFu, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_REFUSE_BAR2,
-          "all 0x8xxxxxxx handles other than SEQNO_RO_PAGE fail closed as REFUSE_BAR2");
+          "all 0x8xxxxxxx handles other than SEQNO/UMQ/TIMELINE_RO fail closed as REFUSE_BAR2");
     check(garnet_mem_map_classify(1u, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_MAP_BO &&
           garnet_mem_map_classify(RDNA4N_MAX_BOS - 1u, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_MAP_BO,
           "valid BO handles route to MAP_BO");
@@ -1618,15 +1621,15 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               "s3Resume repopulates wiped Compute MQD VRAM and syncs pq_rptr/pq_wptr to quiescent pre-S3 host wptr");
     }
 
-    // S3 resume failure releases ALL slots, GART mappings, MQD+gang, and shared procCtx back to initialFreeVram!
+    // A refused re-add on resume releases ALL slots, GART mappings, MQD+gang, and shared procCtx back to initialFreeVram!
     mgr.s3Quiesce(dev, mes);
-    hw.nextAddRc = kIOReturnTimeout;
+    hw.nextAddRc = kIOReturnError;
     mgr.s3Resume(dev, gmc, mes);
     hw.nextAddRc = kIOReturnSuccess;
     check(mgr.activeCount() == 0u && hw.gfxOffDisallowDepth == 0 &&
           gart.mapped.empty() &&
           gmc.vram_alloc.bytes_free() == initialFreeVram,
-          "failed s3Resume releases stale UMQ slots, GART mappings, GFXOFF holds, and all VRAM (including shared procCtx)");
+          "refused s3Resume releases stale UMQ slots, GART mappings, GFXOFF holds, and all VRAM (including shared procCtx)");
 
     // Failed GFXOFF disallow refuses UMQ creation fail-closed without calling MES_ADD_QUEUE or leaking GART/VRAM.
     {
@@ -2367,7 +2370,275 @@ void test_timeline_issue18_orphan_refcount_and_producer_admission() {
     h.teardown();
 }
 
+// ---- 10. Read-Only Shared Timeline Counter Page (0x80000004) ----------------
+static void test_timeline_ro_counter_page() {
+    static_assert(RDNA4N_MEM_TIMELINE_RO_PAGE == 0x80000004u, "TIMELINE_RO handle must be 0x80000004");
+    static_assert(GARNET_MEM_TIMELINE_RO_PAGE == 0x80000004u, "GARNET alias must match");
+    static_assert(RDNA4N_MEM_BAR2_DOORBELL_DENY == 0x80000002u, "BAR2 deny handle must stay 0x80000002");
+    static_assert(RDNA4N_TIMELINE_RO_MAGIC == 0x4752544Cu, "GRTL magic");
+    static_assert(RDNA4N_TIMELINE_RO_VERSION == 1u, "version 1");
+    static_assert(RDNA4N_TIMELINE_RO_MAX_SLOTS == 252u, "252 slots per 4 KiB page");
+    static_assert(sizeof(rdna4n_timeline_ro_slot_t) == 16u, "16 B per slot");
+    static_assert(sizeof(rdna4n_timeline_ro_page_t) == 4096u, "exact 4 KiB page");
+
+    // 1. Pure page helpers: init, bind, monotonic update, unbind, ABA generation detection.
+    {
+        rdna4n_timeline_ro_page_t page {};
+        garnet_timeline_ro_page_init(&page);
+        check(page.magic == RDNA4N_TIMELINE_RO_MAGIC &&
+              page.version == RDNA4N_TIMELINE_RO_VERSION &&
+              page.slot_count == RDNA4N_TIMELINE_RO_MAX_SLOTS,
+              "timeline RO page header initialized cleanly");
+
+        uint64_t val = 0ull;
+        uint32_t gen = 0u;
+        check(!garnet_timeline_ro_slot_read(&page, 0u, 1u, &val, &gen),
+              "unbound slot fails closed");
+        check(garnet_timeline_ro_slot_bind(&page, 0u, 1u, 1u, 10ull),
+              "bind slot 0 handle 1 gen 1 val 10");
+        check(garnet_timeline_ro_slot_read(&page, 0u, 1u, &val, &gen) && val == 10ull && gen == 1u,
+              "read bound slot returns initial value and generation");
+        check(!garnet_timeline_ro_slot_read(&page, 0u, 2u, &val, &gen),
+              "mismatched handle rejected");
+
+        // Monotonic update never decreases value.
+        garnet_timeline_ro_slot_update_monotonic(&page, 0u, 5ull);
+        check(garnet_timeline_ro_slot_read(&page, 0u, 1u, &val, &gen) && val == 10ull,
+              "monotonic update ignores stale smaller value");
+        garnet_timeline_ro_slot_update_monotonic(&page, 0u, 42ull);
+        check(garnet_timeline_ro_slot_read(&page, 0u, 1u, &val, &gen) && val == 42ull,
+              "monotonic update advances slot value");
+
+        // Destroy unbinds handle_gen -> 0; reuse bumps generation cleanly (ABA detection).
+        garnet_timeline_ro_slot_unbind(&page, 0u);
+        check(page.slots[0].handle_gen == 0ull &&
+              !garnet_timeline_ro_slot_read(&page, 0u, 1u, &val, &gen),
+              "unbind clears handle_gen to 0 and rejects reads");
+        check(garnet_timeline_ro_slot_bind(&page, 0u, 1u, 2u, 0ull),
+              "rebind slot 0 with bumped generation 2");
+        uint32_t gen2 = 0u;
+        check(garnet_timeline_ro_slot_read(&page, 0u, 1u, &val, &gen2) &&
+              val == 0ull && gen2 == 2u && gen2 != gen,
+              "reused slot resets initial value and exposes bumped generation for ABA detection");
+    }
+
+    // 2. Full TimelineSyncobjManager integration: create/signal/GPU-WB/export-import/destroy/ABA/poison/drain.
+    TimelineTestHarness h{};
+    h.setup();
+
+    constexpr uint64_t kSessA = 0x9101ull;
+    constexpr uint64_t kSessB = 0x9202ull;
+    auto pageA = std::make_unique<rdna4n_timeline_ro_page_t>();
+    auto pageB = std::make_unique<rdna4n_timeline_ro_page_t>();
+    garnet_timeline_ro_page_init(pageA.get());
+    garnet_timeline_ro_page_init(pageB.get());
+    h.mgr.attachSessionRoPage(kSessA, pageA.get());
+    h.mgr.attachSessionRoPage(kSessB, pageB.get());
+
+    // Create handle 1 in Session A (slot 0 == handle - 1).
+    rdna4n_timeline_create_out c1 {};
+    check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 10ull, RDNA4N_TIMELINE_CREATE_F_SHARED, 0u }, &c1) == kIOReturnSuccess &&
+          c1.handle == 1u,
+          "RO integration: create handle 1 with initial value 10");
+    uint64_t roVal = 0ull;
+    uint32_t roGen1 = 0u;
+    check(garnet_timeline_ro_slot_read(pageA.get(), c1.handle - 1u, c1.handle, &roVal, &roGen1) &&
+          roVal == 10ull && roGen1 == 1u,
+          "RO integration: handle 1 bound at slot 0 with initial value 10 and gen 1");
+
+    // Host CPU signal advances Session A RO page monotonically.
+    uint64_t newVal = 0ull;
+    check(h.mgr.signalCpu(kSessA, c1.handle, 25ull, &newVal) == kIOReturnSuccess && newVal == 25ull,
+          "RO integration: signalCpu advances to 25");
+    check(garnet_timeline_ro_slot_read(pageA.get(), c1.handle - 1u, c1.handle, &roVal, nullptr) &&
+          roVal == 25ull,
+          "RO integration: RO page reflects CPU signal 25");
+
+    // GPU RELEASE_MEM writeback + onProgress advances RO page.
+    *h.mgr.wbCpuPtrOfSlot(0u) = 40ull;
+    h.mgr.onProgress();
+    check(garnet_timeline_ro_slot_read(pageA.get(), c1.handle - 1u, c1.handle, &roVal, nullptr) &&
+          roVal == 40ull,
+          "RO integration: RO page reflects GPU WB completion 40");
+
+    // Export from Session A & import into Session B: both RO pages track updates, isolated per session.
+    uint64_t expTok = 0ull;
+    uint32_t bHandle = 0u;
+    uint64_t bInitVal = 0ull;
+    check(h.mgr.exportHandle(kSessA, c1.handle, &expTok) == kIOReturnSuccess &&
+          h.mgr.importHandle(kSessB, 501u, false, expTok, &bHandle, &bInitVal) == kIOReturnSuccess &&
+          bHandle == 2u && bInitVal == 40ull,
+          "RO integration: export/import into Session B gets handle 2 at value 40");
+    check(garnet_timeline_ro_slot_read(pageB.get(), bHandle - 1u, bHandle, &roVal, nullptr) &&
+          roVal == 40ull &&
+          !garnet_timeline_ro_slot_read(pageB.get(), c1.handle - 1u, c1.handle, &roVal, nullptr),
+          "RO integration: Session B binds its own handle 2 and cannot read Session A handle 1");
+
+    check(h.mgr.signalCpu(kSessA, c1.handle, 55ull, &newVal) == kIOReturnSuccess,
+          "RO integration: Session A signals shared timeline to 55");
+    uint64_t valA = 0ull, valB = 0ull;
+    check(garnet_timeline_ro_slot_read(pageA.get(), c1.handle - 1u, c1.handle, &valA, nullptr) &&
+          garnet_timeline_ro_slot_read(pageB.get(), bHandle - 1u, bHandle, &valB, nullptr) &&
+          valA == 55ull && valB == 55ull,
+          "RO integration: shared signal updates both Session A and Session B RO pages");
+
+    // Destroy Session A handle -> handle_gen == 0 immediately; Session B handle remains live.
+    check(h.mgr.destroy(kSessA, c1.handle) == kIOReturnSuccess, "RO integration: destroy Session A handle 1");
+    check(pageA->slots[c1.handle - 1u].handle_gen == 0ull &&
+          !garnet_timeline_ro_slot_read(pageA.get(), c1.handle - 1u, c1.handle, &valA, nullptr) &&
+          garnet_timeline_ro_slot_read(pageB.get(), bHandle - 1u, bHandle, &valB, nullptr) &&
+          valB == 55ull,
+          "RO integration: destroy zeroes Session A handle_gen while preserving Session B");
+
+    // Handles beyond 252: reuse slot 0 with bumped generation (ABA-safe) AND sel 48 query remains intact.
+    rdna4n_timeline_create_out lastOut {};
+    for (uint32_t i = 0u; i < 251u; ++i) {
+        rdna4n_timeline_create_out tmp {};
+        check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ i + 1ull, 0u, 0u }, &tmp) == kIOReturnSuccess,
+              "RO integration: churn create");
+        if (i == 250u) {
+            lastOut = tmp;
+        } else {
+            check(h.mgr.destroy(kSessA, tmp.handle) == kIOReturnSuccess, "RO integration: churn destroy");
+        }
+    }
+    check(lastOut.handle == 253u, "RO integration: handle reached 253 (> 252)");
+    uint64_t qVal = 0ull, qFlags = 0ull;
+    check(h.mgr.query(kSessA, lastOut.handle, &qVal, &qFlags) == kIOReturnSuccess && qVal == 251ull,
+          "RO integration: sel 48 query works intact for handle > 252");
+    uint32_t roGen253 = 0u;
+    check(garnet_timeline_ro_slot_read(pageA.get(), (lastOut.handle - 1u) % RDNA4N_TIMELINE_RO_MAX_SLOTS,
+                                       lastOut.handle, &roVal, &roGen253) &&
+          roVal == 251ull && roGen253 > roGen1,
+          "RO integration: handle 253 reuses slot 0 with strictly bumped ABA generation");
+
+    // Quarantine / poison unbinds RO slots fail-closed so readers fall back to sel 48.
+    void *quarantinedWb = const_cast<uint64_t *>(h.mgr.wbCpuPtrOfSlot(0u));
+    h.mgr.quarantineOnHang();
+    check(pageA->slots[0].handle_gen == 0ull &&
+          pageB->slots[bHandle - 1u].handle_gen == 0ull,
+          "RO integration: quarantineOnHang unbinds RO slots fail-closed");
+    check(h.mgr.query(kSessA, lastOut.handle, &qVal, &qFlags) == kIOReturnSuccess &&
+          (qFlags & RDNA4N_TIMELINE_STATE_POISONED) != 0ull,
+          "RO integration: sel 48 query reports POISONED after quarantine");
+
+    // Drain session detaches RO page before caller frees it (ASan UAF check).
+    h.mgr.drainSession(kSessA);
+    h.mgr.drainSession(kSessB);
+    pageA.reset();
+    pageB.reset();
+    h.teardown();
+    // shutdown() intentionally retains wbMem_ when quarantined_ to avoid GPU DMA UAF.
+    std::free(quarantinedWb);
+}
+
+// An unanswered MES request may still execute, so nothing it names may be reused or freed.
+static void test_mes_umq_unconfirmed_add_retains_backing() {
+    std::vector<uint8_t> fakeBar0(16u << 20, 0u);
+    DeviceContext dev{};
+    dev.bar0 = fakeBar0.data();
+    dev.bar0Size = fakeBar0.size();
+    dev.vramLimit = fakeBar0.size();
+    dev.bar2Size = 2ull << 20;
+    GMCContext gmc{};
+    gmc.vram_start = 0x8000000000ull;
+    gmc.vram_alloc.init(gmc.vram_start + 0x100000ull, 8ull << 20);
+    MESContext mes{};
+    FakeUmqHw hw{};
+    MesUmqHwOps ops{};
+    ops.ctx         = &hw;
+    ops.addQueue    = &FakeUmqHw::addQueue;
+    ops.resetQueue  = &FakeUmqHw::resetQueue;
+    ops.removeQueue = &FakeUmqHw::removeQueue;
+    ops.gfxOffCtrl  = &FakeUmqHw::gfxOffCtrl;
+    FakeUmqGart gart{};
+    MesUmqGartHooks hooks{};
+    hooks.ctx       = &gart;
+    hooks.mapPage   = &FakeUmqGart::mapPage;
+    hooks.unmapPage = &FakeUmqGart::unmapPage;
+    hooks.baseMc    = FakeUmqGart::kBaseMc;
+    MesUmqManager mgr;
+    mgr.setHwOps(ops);
+    mgr.setGartHooks(hooks);
+    check(mgr.init(dev, mes) == kIOReturnSuccess, "manager for unconfirmed requests initializes");
+
+    volatile uint32_t rptr = 0u;
+    volatile uint64_t wptr = 0ull;
+    UmqControlBacking ctrl{};
+    ctrl.rptrPhysPage = ctrl.wptrPhysPage = 0x41000000ull;
+    ctrl.wptrPageOff = 64u;
+    ctrl.rptrCpu = &rptr;
+    ctrl.wptrCpu = &wptr;
+    rdna4n_umq_create_in in{};
+    in.abi             = GARNET_NATIVE_ABI_VERSION;
+    in.queue_type      = RDNA4N_UMQ_TYPE_GFX;
+    in.ring_size_bytes = 65536u;
+    in.ring_gpu_va     = 0x20000000ull;
+    in.rptr_gpu_va     = 0x20020000ull;
+    in.wptr_gpu_va     = 0x20020040ull;
+    in.eop_gpu_va      = 0x20040000ull;
+    rdna4n_umq_create_out out{};
+    const uint64_t kUnit = VRAMBumpAllocator::kMinAlign;
+    auto create = [&](uint32_t slot, uint64_t token) {
+        return mgr.createQueue(dev, gmc, mes, slot, token, 1001u + slot, 0x111100000ull, in, ctrl, &out);
+    };
+
+    // Creation: the firmware refuses, then it does not answer.
+    uint64_t freeVram = gmc.vram_alloc.bytes_free();
+    hw.nextAddRc = kIOReturnError;
+    check(create(0u, 0xA001ull) == kIOReturnError && gmc.vram_alloc.bytes_free() == freeVram &&
+          gart.mapped.empty() && !mgr.sessionHasLeakedQueue(0xA001ull),
+          "a refused ADD_QUEUE frees everything");
+    hw.nextAddRc = kIOReturnTimeout;
+    check(create(0u, 0xA001ull) == kIOReturnTimeout && mgr.activeCount() == 0u &&
+          freeVram - gmc.vram_alloc.bytes_free() == 2ull * kUnit && gart.mapped.size() == 2u &&
+          mgr.sessionHasLeakedQueue(0xA001ull) && hw.gfxOffDisallowDepth == 0,
+          "an unanswered ADD_QUEUE keeps MQD, contexts and GART pages and marks the session");
+    hw.nextAddRc = kIOReturnSuccess;
+    check(create(0u, 0xA002ull) == kUmqKrAborted, "the slot of an unanswered ADD_QUEUE is not reused");
+    check(!mgr.releaseSession(dev, gmc, mes, 0xA001ull), "closing that session keeps its memory");
+
+    // Wake: the queue was removed cleanly, but putting it back is not answered.
+    check(create(1u, 0xA003ull) == kIOReturnSuccess, "queue for the wake timeout");
+    freeVram = gmc.vram_alloc.bytes_free();
+    size_t gartPages = gart.mapped.size();
+    mgr.s3Quiesce(dev, mes);
+    hw.nextAddRc = kIOReturnTimeout;
+    mgr.s3Resume(dev, gmc, mes);
+    hw.nextAddRc = kIOReturnSuccess;
+    check(mgr.activeCount() == 0u && gmc.vram_alloc.bytes_free() == freeVram &&
+          gart.mapped.size() == gartPages && mgr.sessionHasLeakedQueue(0xA003ull) &&
+          hw.gfxOffDisallowDepth == 0,
+          "an unanswered re-add on resume keeps the queue memory and marks the session");
+    check(create(1u, 0xA004ull) == kUmqKrAborted, "the slot of an unanswered re-add is not reused");
+    check(!mgr.releaseSession(dev, gmc, mes, 0xA003ull), "closing the resumed session keeps its memory");
+
+    // Wake: the removal before sleep was never confirmed and the firmware refuses the re-add.
+    check(create(2u, 0xA005ull) == kIOReturnSuccess, "queue for the unconfirmed removal");
+    freeVram = gmc.vram_alloc.bytes_free();
+    gartPages = gart.mapped.size();
+    hw.nextRemoveRc = hw.nextResetRc = kIOReturnTimeout;
+    mgr.s3Quiesce(dev, mes);
+    hw.nextRemoveRc = hw.nextResetRc = kIOReturnSuccess;
+    hw.nextAddRc = kIOReturnError;
+    mgr.s3Resume(dev, gmc, mes);
+    hw.nextAddRc = kIOReturnSuccess;
+    check(gmc.vram_alloc.bytes_free() == freeVram && gart.mapped.size() == gartPages &&
+          mgr.sessionHasLeakedQueue(0xA005ull),
+          "a queue whose removal was never confirmed is not freed when the re-add fails");
+
+    // GFXOFF refused: the request never reached the firmware, so nothing is kept.
+    freeVram = gmc.vram_alloc.bytes_free();
+    hw.nextGfxOffRc = kIOReturnTimeout;
+    check(create(3u, 0xA006ull) == kIOReturnTimeout && gmc.vram_alloc.bytes_free() == freeVram &&
+          !mgr.sessionHasLeakedQueue(0xA006ull),
+          "a request that was never submitted keeps nothing");
+    hw.nextGfxOffRc = kIOReturnSuccess;
+    mgr.shutdown(dev, gmc, mes);
+}
+
 int main() {
+    test_mes_umq_unconfirmed_add_retains_backing();
     test_ro_seqno_page_and_bar2_refusal();
     test_timeline_monotonic_export_hol_dos_and_pm4();
     test_mach_coalescing_and_concurrent_client_close_drain();
@@ -2377,6 +2648,7 @@ int main() {
     test_timeline_retiring_wb_slot_and_async_non_reentrancy();
     test_mes_umq_exclusive_doorbell_pages();
     test_vcn5_multi_concurrent_queue_and_quarantine();
+    test_timeline_ro_counter_page();
 
     std::printf("kernel_tiers_test: %d/%d checks passed\n", gChecks - gFailures, gChecks);
     return gFailures ? 1 : 0;

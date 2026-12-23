@@ -299,6 +299,9 @@ static const CHAR16 kEspStatusName[] = u"GarnetRecoverEspStatus";
 static const CHAR16 kPreGarnetPath[] = u"\\EFI\\OC\\config.plist.garnet-pre-garnet";
 static const CHAR16 kConfigPath[] = u"\\EFI\\OC\\config.plist";
 static const CHAR16 kSnapshotPath[] = u"\\EFI\\OC\\config.plist.garnet-before-recover";
+static const CHAR16 kNewConfigPath[] = u"\\EFI\\OC\\config.plist.new";
+static const CHAR16 kConfigName[] = u"config.plist";
+static const CHAR16 kVaultPath[] = u"\\EFI\\OC\\vault.plist";
 
 static void print_str(EFI_SYSTEM_TABLE *st, const CHAR16 *s) {
     if (st && st->ConOut && st->ConOut->OutputString) {
@@ -764,6 +767,111 @@ static bool esp_kext_exists_cb(
     return false;
 }
 
+typedef struct {
+    EFI_BOOT_SERVICES *bs;
+    EFI_FILE_PROTOCOL *root;
+} esp_config_ctx_t;
+
+static const CHAR16 *esp_config_path(garnet_config_file_t file) {
+    return (file == GARNET_CONFIG_NEW) ? kNewConfigPath : kConfigPath;
+}
+
+static bool esp_config_write(void *raw, garnet_config_file_t file, const uint8_t *data, size_t len) {
+    esp_config_ctx_t *ctx = (esp_config_ctx_t *)raw;
+    return create_and_write_file(ctx->bs, ctx->root, esp_config_path(file), data, len) == EFI_SUCCESS;
+}
+
+static bool esp_config_matches(void *raw, garnet_config_file_t file, const uint8_t *data, size_t len) {
+    esp_config_ctx_t *ctx = (esp_config_ctx_t *)raw;
+    uint8_t *actual = NULL;
+    size_t actual_len = 0u;
+    const bool same =
+        read_file(ctx->bs, ctx->root, esp_config_path(file), &actual, &actual_len, len) == EFI_SUCCESS &&
+        actual_len == len && bytes_equal(actual, data, len);
+    if (actual) {
+        ctx->bs->FreePool(actual);
+    }
+    return same;
+}
+
+static bool esp_config_remove(void *raw, garnet_config_file_t file) {
+    esp_config_ctx_t *ctx = (esp_config_ctx_t *)raw;
+    return delete_file_if_exists(ctx->root, esp_config_path(file)) == EFI_SUCCESS;
+}
+
+static bool esp_config_rename(void *raw) {
+    esp_config_ctx_t *ctx = (esp_config_ctx_t *)raw;
+    EFI_FILE_PROTOCOL *file = NULL;
+    if (ctx->root->Open(ctx->root, &file, kNewConfigPath,
+                        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0u) != EFI_SUCCESS || file == NULL) {
+        return false;
+    }
+    uint64_t storage[64]; /* EFI_FILE_INFO with a short name */
+    UINTN size = sizeof(storage);
+    bool renamed = false;
+    if (file->GetInfo && file->SetInfo &&
+        file->GetInfo(file, &kFileInfoGuid, &size, storage) == EFI_SUCCESS) {
+        EFI_FILE_INFO *info = (EFI_FILE_INFO *)storage;
+        const size_t name_chars = sizeof(kConfigName) / sizeof(kConfigName[0]);
+        for (size_t i = 0u; i < name_chars; ++i) {
+            info->FileName[i] = kConfigName[i];
+        }
+        info->Size = offsetof(EFI_FILE_INFO, FileName) + sizeof(kConfigName);
+        renamed = file->SetInfo(file, &kFileInfoGuid, (UINTN)info->Size, info) == EFI_SUCCESS;
+    }
+    (void)file->Close(file);
+    if (renamed && ctx->root->Flush) {
+        (void)ctx->root->Flush(ctx->root);
+    }
+    return renamed;
+}
+
+/* Puts `next` into config.plist and says on screen what state the ESP is in if it cannot. */
+static bool replace_esp_config(
+    EFI_SYSTEM_TABLE *st,
+    EFI_FILE_PROTOCOL *root,
+    const uint8_t *next,
+    size_t next_len,
+    const uint8_t *previous,
+    size_t previous_len
+) {
+    static const garnet_config_ops_t ops = {
+        esp_config_write, esp_config_matches, esp_config_remove, esp_config_rename
+    };
+    esp_config_ctx_t ctx = { st->BootServices, root };
+    switch (garnet_recover_replace_config(&ops, &ctx, next, next_len, previous, previous_len)) {
+    case GARNET_REPLACE_OK:
+        return true;
+    case GARNET_REPLACE_UNCHANGED:
+        print_str(st, u"ERROR: Could not write the new config.plist; it was not changed.\r\n");
+        return false;
+    case GARNET_REPLACE_ROLLED_BACK:
+        print_str(st, u"ERROR: Could not write the new config.plist; the previous one was put back.\r\n");
+        return false;
+    default:
+        print_str(st, u"ERROR: EFI/OC/config.plist is missing or incomplete. DO NOT REBOOT into OpenCore\r\n");
+        print_str(st, u"       before repairing it: from another system, copy config.plist.new or\r\n");
+        print_str(st, u"       config.plist.garnet-before-recover in EFI/OC to config.plist.\r\n");
+        return false;
+    }
+}
+
+/* OpenCore verifies EFI/OC against vault.plist whenever that file exists, so writing anything
+ * there would stop the next boot, this tool included. Only a definite "not found" allows writes. */
+static bool esp_is_vaulted(EFI_SYSTEM_TABLE *st, EFI_FILE_PROTOCOL *root) {
+    EFI_FILE_PROTOCOL *file = NULL;
+    const EFI_STATUS rc = root->Open(root, &file, kVaultPath, EFI_FILE_MODE_READ, 0u);
+    if (rc == EFI_NOT_FOUND) {
+        return false;
+    }
+    if (rc == EFI_SUCCESS && file != NULL && file->Close) {
+        (void)file->Close(file);
+    }
+    print_str(st, u"OpenCore is vaulted (EFI/OC/vault.plist exists or could not be ruled out).\r\n");
+    print_str(st, u"Changing any file would stop OpenCore from booting; ESP remains untouched.\r\n");
+    return true;
+}
+
 static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_handle) {
     print_str(st, u"Restoring validated OpenCore baseline on the booted ESP...\r\n");
 
@@ -783,9 +891,12 @@ static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_han
     size_t disabled_missing = 0u;
     uint8_t *current = NULL;
     size_t current_len = 0u;
-    uint8_t *verify = NULL;
-    size_t verify_len = 0u;
     const char *result = GARNET_ESP_STATUS_ERROR;
+
+    if (esp_is_vaulted(st, root)) {
+        result = GARNET_ESP_STATUS_SKIPPED_VAULTED;
+        goto done;
+    }
 
     rc = read_file(
         st->BootServices,
@@ -869,34 +980,7 @@ static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_han
     }
     print_str(st, u"Saved current config.plist as config.plist.garnet-before-recover.\r\n");
 
-    if (current) {
-        st->BootServices->FreePool(current);
-        current = NULL;
-        current_len = 0u;
-    }
-
-    rc = delete_file_if_exists(root, kConfigPath);
-    if (rc == EFI_SUCCESS) {
-        rc = create_and_write_file(st->BootServices, root, kConfigPath, write_buf, write_len);
-    }
-    if (rc != EFI_SUCCESS) {
-        print_str(st, u"ERROR: Failed to recreate config.plist from the validated baseline.\r\n");
-        print_str(st, u"       config.plist.garnet-before-recover preserves the previous file.\r\n");
-        goto done;
-    }
-
-    rc = read_file(
-        st->BootServices,
-        root,
-        kConfigPath,
-        &verify,
-        &verify_len,
-        write_len
-    );
-    if (rc != EFI_SUCCESS || verify_len != write_len ||
-        !bytes_equal(verify, write_buf, write_len)) {
-        print_str(st, u"ERROR: Restored config.plist did not match the baseline byte-for-byte.\r\n");
-        print_str(st, u"       Use config.plist.garnet-pre-garnet or config.plist.garnet-before-recover to recover manually.\r\n");
+    if (!replace_esp_config(st, root, write_buf, write_len, current, current_len)) {
         goto done;
     }
 
@@ -908,9 +992,6 @@ static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_han
     }
 
 done:
-    if (verify) {
-        st->BootServices->FreePool(verify);
-    }
     if (current) {
         st->BootServices->FreePool(current);
     }
@@ -942,8 +1023,12 @@ static EFI_STATUS patch_booted_esp_small_bar(EFI_SYSTEM_TABLE *st, EFI_HANDLE im
     size_t current_len = 0u;
     uint8_t *patched = NULL;
     size_t patched_len = 0u;
-    uint8_t *verify = NULL;
-    size_t verify_len = 0u;
+
+    if (esp_is_vaulted(st, root)) {
+        print_str(st, u"Set ResizeAppleGpuBars to 0 from another system, then generate and sign the vault again.\r\n");
+        rc = EFI_DEVICE_ERROR;
+        goto done;
+    }
 
     rc = read_file(
         st->BootServices,
@@ -1025,33 +1110,8 @@ static EFI_STATUS patch_booted_esp_small_bar(EFI_SYSTEM_TABLE *st, EFI_HANDLE im
     }
     print_str(st, u"Saved current config.plist as config.plist.garnet-before-recover.\r\n");
 
-    st->BootServices->FreePool(current);
-    current = NULL;
-    current_len = 0u;
-
-    rc = delete_file_if_exists(root, kConfigPath);
-    if (rc == EFI_SUCCESS) {
-        rc = create_and_write_file(st->BootServices, root, kConfigPath, patched, patched_len);
-    }
-    if (rc != EFI_SUCCESS) {
-        print_str(st, u"ERROR: Failed to write patched config.plist.\r\n");
-        print_str(st, u"       config.plist.garnet-before-recover preserves the previous file.\r\n");
-        goto done;
-    }
-
-    rc = read_file(
-        st->BootServices,
-        root,
-        kConfigPath,
-        &verify,
-        &verify_len,
-        patched_len
-    );
-    if (rc != EFI_SUCCESS || verify_len != patched_len ||
-        !bytes_equal(verify, patched, patched_len)) {
-        print_str(st, u"ERROR: Patched config.plist did not match the expected bytes on readback.\r\n");
-        print_str(st, u"       Use config.plist.garnet-before-recover to restore manually.\r\n");
-        rc = (rc != EFI_SUCCESS) ? rc : EFI_DEVICE_ERROR;
+    if (!replace_esp_config(st, root, patched, patched_len, current, current_len)) {
+        rc = EFI_DEVICE_ERROR;
         goto done;
     }
 
@@ -1063,9 +1123,6 @@ static EFI_STATUS patch_booted_esp_small_bar(EFI_SYSTEM_TABLE *st, EFI_HANDLE im
     rc = EFI_SUCCESS;
 
 done:
-    if (verify) {
-        st->BootServices->FreePool(verify);
-    }
     if (patched) {
         st->BootServices->FreePool(patched);
     }
@@ -1211,6 +1268,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             if (ascii_equal(esp_status, GARNET_ESP_STATUS_SKIPPED_NO_BACKUP)) {
                 print_str(SystemTable, u"      No pre-Garnet baseline was found; after booting run:\r\n");
                 print_str(SystemTable, u"      sudo garnetctl restore-oc --strip-only --config /Volumes/EFI/EFI/OC/config.plist\r\n");
+            } else if (ascii_equal(esp_status, GARNET_ESP_STATUS_SKIPPED_VAULTED)) {
+                print_str(SystemTable, u"      The vaulted ESP was not changed. To remove Garnet from OpenCore, turn the\r\n");
+                print_str(SystemTable, u"      vault off or edit config.plist and generate and sign the vault again.\r\n");
             } else if (ascii_equal(esp_status, GARNET_ESP_STATUS_SKIPPED_INVALID_BACKUP)) {
                 print_str(SystemTable, u"      The baseline was invalid; after booting run:\r\n");
                 print_str(SystemTable, u"      sudo garnetctl restore-oc --strip-only --config /Volumes/EFI/EFI/OC/config.plist\r\n");

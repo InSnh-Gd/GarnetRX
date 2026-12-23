@@ -660,6 +660,13 @@ void ddc_worker_trampoline(thread_call_param_t p0, thread_call_param_t) {
                     }
                 }
             }
+            const uint64_t writeDueMs = h.ddc.next_write_retry_ms();
+            if (writeDueMs > nowMs) {
+                const uint32_t writeWait = static_cast<uint32_t>(writeDueMs - nowMs);
+                if (rearmCommitMs == 0u || writeWait < rearmCommitMs) {
+                    rearmCommitMs = writeWait;
+                }
+            }
             // Clear workerActive atomically with the empty-queue check to prevent lost wakeups.
             h.workerActive = false;
             IOLockUnlock(lk);
@@ -716,6 +723,11 @@ void ddc_worker_trampoline(thread_call_param_t p0, thread_call_param_t) {
                 needSyncDisplay = rdna4ddc::post_write_needs_display_sync(
                     h.display != nullptr, h.policy.ddcParamHandlerEnabled,
                     snap.hasAny, h.paramsPublished, h.paramsSignature, snap.signature);
+                IOLockUnlock(lk);
+            } else {
+                // The worker is quiescing: keep the value for the next run instead of losing it.
+                IOLockLock(lk);
+                h.ddc.complete_write(pw, rdna4ddc::XferStatus::kNotReady, ddc_now_ms());
                 IOLockUnlock(lk);
             }
             IOLockUnlock(io);
@@ -1194,6 +1206,9 @@ bool garnet_ddc_attach_display(IOService *fb, const GarnetDdcHeadConfig &cfg) {
 
     rdna4dcn::ddc_transport_init();
     const rdna4ddc::BootPolicy policy = read_boot_policy();
+    const bool ddcDisabled = !(policy.i2cEnabled && policy.ddcParamHandlerEnabled);
+    (void)fb->setProperty("Garnet,DdcDisabled",
+                          static_cast<uint64_t>(ddcDisabled ? 1u : 0u), 32u);
     if (!policy.i2cEnabled) {
         DDCLOG("head %u disabled by boot-arg garnet-i2c=0", cfg.headIndex);
         return false;

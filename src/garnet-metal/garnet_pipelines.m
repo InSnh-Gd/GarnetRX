@@ -1531,9 +1531,20 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
             .provokingVertexMode = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
         };
+        const BOOL depthClipDynamic =
+            (RDNA4R.depthClipEnable && RDNA4R.cmdSetDepthClipEnable) ? YES : NO;
+        VkPipelineRasterizationDepthClipStateCreateInfoEXT dcci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT,
+            .depthClipEnable = VK_TRUE,
+        };
+        const void *rsNext = RDNA4R.provokingVertex ? (const void *)&pvci : NULL;
+        if (RDNA4R.depthClipEnable && !depthClipDynamic) {
+            dcci.pNext = rsNext;
+            rsNext = &dcci;
+        }
         VkPipelineRasterizationStateCreateInfo rs = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-            .pNext = RDNA4R.provokingVertex ? &pvci : NULL,
+            .pNext = rsNext,
             .rasterizerDiscardEnable = d.isRasterizationEnabled ? VK_FALSE : VK_TRUE,
             .polygonMode = VK_POLYGON_MODE_FILL,
             .cullMode = VK_CULL_MODE_NONE,
@@ -1606,6 +1617,7 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
         kDynStates[nDyn++] = VK_DYNAMIC_STATE_STENCIL_OP;
         if (RDNA4R.cmdSetPolygonMode)      kDynStates[nDyn++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
         if (RDNA4R.cmdSetDepthClampEnable) kDynStates[nDyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
+        if (depthClipDynamic)              kDynStates[nDyn++] = VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT;
         if (RDNA4R.cmdSetProvokingVertexMode && RDNA4R.eds3ProvokingVertexMode)
             kDynStates[nDyn++] = VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT;
         if (sampleLoc)                     kDynStates[nDyn++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;

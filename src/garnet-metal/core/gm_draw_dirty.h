@@ -32,8 +32,9 @@ enum {
     GM_DD_LOGIC_OP      = (1u << 10),
     GM_DD_PROVOKING_VTX = (1u << 11),
     GM_DD_SAMPLE_MASK   = (1u << 12),
-    GM_DD_ALL_DYN       = 0x1DFFu,
-    GM_DD_ALL           = 0x1FFFu,
+    GM_DD_DEPTH_CLIP    = (1u << 13),
+    GM_DD_ALL_DYN       = 0x3DFFu,
+    GM_DD_ALL           = 0x3FFFu,
 };
 
 /* Extended dynamic state function pointers (optional; null slots are safely skipped). */
@@ -44,6 +45,7 @@ typedef struct {
     PFN_vkCmdSetPrimitiveRestartEnable cmd_set_primitive_restart_enable;
     PFN_vkCmdSetPolygonModeEXT         cmd_set_polygon_mode;
     PFN_vkCmdSetDepthClampEnableEXT    cmd_set_depth_clamp_enable;
+    PFN_vkCmdSetDepthClipEnableEXT     cmd_set_depth_clip_enable;
     PFN_vkCmdSetDepthTestEnable        cmd_set_depth_test_enable;
     PFN_vkCmdSetDepthWriteEnable       cmd_set_depth_write_enable;
     PFN_vkCmdSetDepthCompareOp         cmd_set_depth_compare_op;
@@ -73,6 +75,7 @@ typedef struct {
     VkFrontFace              front_face;
     VkPolygonMode            polygon_mode;
     VkBool32                 depth_clamp;
+    VkBool32                 depth_clip;
     float                    depth_bias[3];      /* constant, clamp, slope */
     float                    blend_constants[4]; /* r, g, b, a */
     uint32_t                 stencil_ref[2];     /* front, back */
@@ -119,6 +122,7 @@ void gm_draw_dirty_set_cull_mode(gm_draw_dirty_t *dd, VkCullModeFlags cull);
 void gm_draw_dirty_set_front_face(gm_draw_dirty_t *dd, VkFrontFace front);
 void gm_draw_dirty_set_polygon_mode(gm_draw_dirty_t *dd, VkPolygonMode mode);
 void gm_draw_dirty_set_depth_clamp(gm_draw_dirty_t *dd, VkBool32 clamp);
+void gm_draw_dirty_set_depth_clip(gm_draw_dirty_t *dd, VkBool32 clip);
 void gm_draw_dirty_set_depth_bias(gm_draw_dirty_t *dd, float constant, float clamp, float slope);
 void gm_draw_dirty_set_blend_constants(gm_draw_dirty_t *dd, const float rgba[4]);
 void gm_draw_dirty_set_stencil_ref(gm_draw_dirty_t *dd, uint32_t front_ref, uint32_t back_ref);

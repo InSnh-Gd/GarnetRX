@@ -2,12 +2,12 @@
   "schema": "garnet-version-v1",
   "semver": {
     "major": 0,
-    "minor": 3,
+    "minor": 4,
     "patch": 0
   },
   "channel": "cutting-edge",
-  "prerelease": "alpha.0",
-  "bundle_build": 30000,
+  "prerelease": "alpha",
+  "bundle_build": 40000,
   "abi": {
     "native_grnt": "2.2",
     "metal_ops": 7,

@@ -82,9 +82,28 @@ volatile uint32_t              gInstalled      = 0u;
 volatile uint32_t              gUninstalling   = 0u;
 volatile uint32_t              gActiveCalls    = 0u;
 volatile uint32_t              gVtXpcMmapOn    = 0u;
+volatile uint32_t              gLifecycleBusy  = 0u;
 volatile uint64_t              gAllowCount     = 0ULL;
 volatile uint64_t              gVtXpcAllowCnt  = 0ULL;
 volatile uint64_t              gPassDenyCount  = 0ULL;
+
+struct HookLifecycleGuard {
+    bool acquired { false };
+    explicit HookLifecycleGuard() {
+        for (uint32_t i = 0u; i < 5000u; ++i) {
+            if (__atomic_exchange_n(&gLifecycleBusy, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                acquired = true;
+                break;
+            }
+            IOSleep(1);
+        }
+    }
+    ~HookLifecycleGuard() {
+        if (acquired) {
+            __atomic_store_n(&gLifecycleBusy, 0u, __ATOMIC_RELEASE);
+        }
+    }
+};
 
 inline uint64_t read_cr0() {
     uint64_t val = 0;
@@ -656,16 +675,23 @@ void install_impl(IOService *owner, bool isRetry) {
 namespace garnet_webkit {
 
 void install(IOService *owner) {
+    HookLifecycleGuard guard;
+    if (!guard.acquired) return;
     install_impl(owner, /*isRetry=*/false);
 }
 
 void retry_deferred(IOService *owner) {
+    if (__atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) != 0u) return;
+    HookLifecycleGuard guard;
+    if (!guard.acquired) return;
     if (__atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) != 0u) return;
     if (!should_retry_deferred(gStatus)) return;
     install_impl(owner, /*isRetry=*/true);
 }
 
 void uninstall() {
+    HookLifecycleGuard guard;
+    if (!guard.acquired) return;
     if (__atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) == 0u) {
         if (gProloguesOn) (void)gAdaptiveMachine.disarm();
         if (gStatus == HookStatus::kDeferredRootMount) {
@@ -703,6 +729,8 @@ void uninstall() {
 }
 
 void reevaluate_amfi_clearance(IOService *owner) {
+    HookLifecycleGuard guard;
+    if (!guard.acquired) return;
     if (!gProloguesOn) return;
     const auto probe = probe_amfi_native_clearance();
     const auto action = gAdaptiveMachine.applyAmfiProbe(probe);

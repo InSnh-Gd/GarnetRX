@@ -831,6 +831,7 @@ const GarnetMetalOps *ops() {
 IOReturn offer(GarnetDriver *d) {
     IOService *pci = garnet_driver_pci();
     if (!d || !pci) return kIOReturnNotReady;
+    if (!garnet_watchdog_accel_gate_open()) return kIOReturnNotPermitted;
     ensure_link_lock();
     if (!gLinkLock) return kIOReturnNoMemory;
     IOLockLock(gLinkLock);

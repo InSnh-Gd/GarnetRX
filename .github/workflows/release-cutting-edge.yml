@@ -1,9 +1,6 @@
 name: Release Cutting Edge
 
 on:
-  schedule:
-    # Weekly rolling snapshot on Sunday at 03:00 UTC.
-    - cron: "0 3 * * 0"
   workflow_dispatch:
     inputs:
       publish_release:
@@ -17,6 +14,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: release-cutting-edge
@@ -72,6 +70,17 @@ jobs:
           echo "kext_version=${KEXT_VER}" >> "$GITHUB_OUTPUT"
           echo "ce_stamp=${STAMP}" >> "$GITHUB_OUTPUT"
 
+      - name: Require successful CI results for the release commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Taken from the workflow's own commit: the checked-out release commit may predate the script.
+          git show "${GITHUB_SHA}:tools/ci/require-ci-success.py" > "$RUNNER_TEMP/require-ci-success.py"
+          python3 "$RUNNER_TEMP/require-ci-success.py" \
+            --sha "${{ steps.meta.outputs.target_sha }}" ci-linux.yml ci-macos.yml
+
       - name: Fetch pinned MacKernelSDK and Vulkan Headers
         run: |
           set -euo pipefail
@@ -111,10 +120,16 @@ jobs:
           cp -R "$RUNNER_TEMP/accel-lb/GarnetAccel.kext" "$STAGE/components/"
 
           # Build x86_64 GarnetMetal.bundle, GarnetDisplayAudio.driver, and libgarnetopencl.dylib.
+          RDNA4_RELEASE=1 \
           RDNA4_VK_INC="$RUNNER_TEMP/Vulkan-Headers/include" \
           GARNET_METAL_OUT="$RUNNER_TEMP/garnet-metal" \
           SIGN=1 \
             bash src/garnet-metal/build.sh
+          # Never publish a development build (its lock-order checks abort() the host process).
+          if grep -q -F 'GARNET LOCK ORDER VIOLATION' "$RUNNER_TEMP/garnet-metal/GarnetMetal.bundle/Contents/MacOS/GarnetMetal"; then
+            echo "FAIL: GarnetMetal.bundle is a development build" >&2
+            exit 1
+          fi
           cp -R "$RUNNER_TEMP/garnet-metal/GarnetMetal.bundle" "$STAGE/components/"
 
           make -C src/garnet-display-audio BUILD="$RUNNER_TEMP/audio" bundle
@@ -166,7 +181,7 @@ jobs:
           retention-days: 14
 
       - name: Publish or update GitHub Pre-release
-        if: ${{ github.event_name == 'schedule' || inputs.publish_release }}
+        if: ${{ inputs.publish_release }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

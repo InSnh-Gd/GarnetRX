@@ -26,12 +26,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/sysctl.h>
 
 enum {
 	GARNET_SAFETY_OFFSET_FRAMES = 64u,
 	GARNET_CONFIG_CHANGE_SAMPLE_RATE = 1u,
 	GARNET_CONFIG_CHANGE_FORMAT = 2u,
+};
+
+enum ddc_disabled_cache_state {
+	GARNET_DDC_DISABLED_UNCACHED = 0u,
+	GARNET_DDC_DISABLED_FALSE = 1u,
+	GARNET_DDC_DISABLED_TRUE = 2u,
 };
 
 struct garnet_rt_slot {
@@ -46,6 +51,8 @@ struct garnet_rt_slot {
 	_Atomic uint64_t next_write_sample;
 	_Atomic uint64_t anchor_host_time;
 	_Atomic uint64_t timestamp_seed;
+	_Atomic uint32_t gain_bits; /* float: software volume target */
+	float ramp_gain;            /* IO thread only, or while quiesced */
 };
 
 struct garnet_hda_connection {
@@ -65,6 +72,28 @@ static void quiesce_rt_slot(struct garnet_rt_slot *rt) {
 	while (atomic_load_explicit(&rt->rt_in_flight, memory_order_seq_cst) != 0u) {
 		sched_yield();
 	}
+}
+
+static float rt_target_gain(struct garnet_rt_slot *rt) {
+	const uint32_t bits = atomic_load_explicit(&rt->gain_bits, memory_order_relaxed);
+	float gain;
+	memcpy(&gain, &bits, sizeof(gain));
+	return gain;
+}
+
+_Static_assert(kAudioChannelLabel_Left == 1 && kAudioChannelLabel_Right == 2 &&
+                   kAudioChannelLabel_Center == 3 && kAudioChannelLabel_LFEScreen == 4 &&
+                   kAudioChannelLabel_LeftSurround == 5 &&
+                   kAudioChannelLabel_RightSurround == 6 &&
+                   kAudioChannelLabel_RearSurroundLeft == 33 &&
+                   kAudioChannelLabel_RearSurroundRight == 34,
+               "channel label values in garnet_display_audio_hda_pure.h");
+
+/* Stereo uses the tag alone; more channels describe every slot. */
+static UInt32 channel_layout_size(uint32_t channels) {
+	const uint32_t described = (channels == 2u) ? 0u : channels;
+	return (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) +
+	                described * sizeof(AudioChannelDescription));
 }
 
 static AudioServerPlugInHostRef g_host = NULL;
@@ -102,8 +131,11 @@ static io_iterator_t g_fb_matched_iter = IO_OBJECT_NULL;
 static io_iterator_t g_fb_terminated_iter = IO_OBJECT_NULL;
 static mach_timebase_info_data_t g_timebase = { 1u, 1u };
 
+static _Atomic uint32_t g_ddc_disabled_cache = GARNET_DDC_DISABLED_UNCACHED;
+
 static void schedule_refresh_on_ddc_queue(uint32_t delay_ms);
 static void ensure_fb_interest_watch(io_service_t fb);
+static bool query_garnet_ddc_disabled(void);
 
 static uint64_t monotonic_now_ms(void) {
 	const uint64_t ticks = mach_absolute_time();
@@ -324,14 +356,7 @@ static void arm_ddc_timer_locked(uint64_t now_ms) {
 
 static void load_policy_from_system(struct garnet_audio_policy *policy) {
 	garnet_audio_policy_default(policy);
-
-	char boot_args[512];
-	size_t boot_args_len = sizeof(boot_args) - 1u;
-	memset(boot_args, 0, sizeof(boot_args));
-	if (sysctlbyname("kern.bootargs", boot_args, &boot_args_len, NULL, 0u) == 0) {
-		boot_args[sizeof(boot_args) - 1u] = '\0';
-		policy->ddc_disabled = garnet_audio_parse_boot_args_disabled(boot_args);
-	}
+	policy->ddc_disabled = query_garnet_ddc_disabled();
 
 	const char *env_val = getenv("GARNET_DISPLAY_AUDIO");
 	if (garnet_audio_parse_env_opt_out(env_val)) {
@@ -599,6 +624,59 @@ static bool is_garnet_framebuffer_service(io_registry_entry_t fb) {
 	return matched;
 }
 
+static bool query_garnet_ddc_disabled(void) {
+	const uint32_t cached =
+	    atomic_load_explicit(&g_ddc_disabled_cache, memory_order_acquire);
+	if (cached == GARNET_DDC_DISABLED_FALSE) {
+		return false;
+	}
+	if (cached == GARNET_DDC_DISABLED_TRUE) {
+		return true;
+	}
+
+	bool observed = false;
+	bool disabled = false;
+	CFMutableDictionaryRef match = IOServiceMatching("IOFramebuffer");
+	if (match == NULL) {
+		return false;
+	}
+	io_iterator_t iter = IO_OBJECT_NULL;
+	if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) {
+		return false;
+	}
+	io_service_t fb = IO_OBJECT_NULL;
+	while ((fb = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+		if (is_garnet_framebuffer_service(fb)) {
+			CFTypeRef ref = IORegistryEntryCreateCFProperty(
+			    fb, CFSTR("Garnet,DdcDisabled"), kCFAllocatorDefault, kNilOptions);
+			if (ref != NULL) {
+				if (CFGetTypeID(ref) == CFNumberGetTypeID()) {
+					SInt32 value = 0;
+					if (CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt32Type, &value)) {
+						observed = true;
+						if (value != 0) {
+							disabled = true;
+						}
+					}
+				}
+				CFRelease(ref);
+			}
+		}
+		IOObjectRelease(fb);
+		if (disabled) {
+			break;
+		}
+	}
+	IOObjectRelease(iter);
+
+	if (observed) {
+		atomic_store_explicit(&g_ddc_disabled_cache,
+		                      disabled ? GARNET_DDC_DISABLED_TRUE : GARNET_DDC_DISABLED_FALSE,
+		                      memory_order_release);
+	}
+	return disabled;
+}
+
 static bool is_garnet_display_service(io_service_t display_service) {
 	io_registry_entry_t fb = find_ancestor_framebuffer(display_service);
 	if (fb == IO_OBJECT_NULL) {
@@ -700,12 +778,14 @@ static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_d
 			d->vcp_current = 50u;
 			d->supports_mute_vcp = false;
 			d->initial_muted = false;
+			d->software_volume = true;
 
 			if (allow_ddc_probe) {
 				uint16_t cur62 = 0u, max62 = 0u;
 				if (read_ddcci_vcp_via_i2c(svc, GARNET_AUDIO_VCP_SPEAKER_VOLUME, &cur62, &max62)) {
 					d->vcp_max = max62;
 					d->vcp_current = cur62;
+					d->software_volume = false;
 				}
 				uint16_t cur8d = 0u;
 				if (read_ddcci_vcp_via_i2c(svc, GARNET_AUDIO_VCP_MUTE, &cur8d, NULL)) {
@@ -862,6 +942,14 @@ static bool execute_hw_cmd_off_lock(const struct garnet_audio_hw_cmd *cmd) {
 	return ok;
 }
 
+/* Caller holds g_state_lock. */
+static void publish_gain_locked(uint32_t slot) {
+	const float gain = garnet_audio_software_gain(&g_core, slot);
+	uint32_t bits;
+	memcpy(&bits, &gain, sizeof(bits));
+	atomic_store_explicit(&g_rt_slots[slot].gain_bits, bits, memory_order_relaxed);
+}
+
 static void ddc_timer_fire(void *ctx) {
 	(void)ctx;
 	const uint64_t now_ms = monotonic_now_ms();
@@ -915,6 +1003,9 @@ static void refresh_displays_on_ddc_queue(bool notify) {
 
 	struct garnet_audio_device_state snaps[GARNET_AUDIO_MAX_DISPLAYS];
 	memcpy(snaps, g_core.devices, sizeof(snaps));
+	for (uint32_t slot = 0u; slot < GARNET_AUDIO_MAX_DISPLAYS; ++slot) {
+		publish_gain_locked(slot);
+	}
 
 	uint32_t changed_vol_ids[GARNET_AUDIO_MAX_DISPLAYS];
 	uint32_t changed_mute_ids[GARNET_AUDIO_MAX_DISPLAYS];
@@ -1703,6 +1794,7 @@ static OSStatus GarnetAudio_GetPropertyDataSize(AudioServerPlugInDriverRef inDri
 		return kAudioHardwareBadObjectError;
 	}
 	const uint32_t rate_count = garnet_audio_enumerate_rates(dev->sample_rate_mask, NULL, 0u);
+	const uint32_t channels = dev->max_channels;
 	os_unfair_lock_unlock(&g_state_lock);
 
 	switch (kind) {
@@ -1759,7 +1851,7 @@ static OSStatus GarnetAudio_GetPropertyDataSize(AudioServerPlugInDriverRef inDri
 			*outDataSize = (UInt32)(2u * sizeof(UInt32));
 			return kAudioHardwareNoError;
 		case kAudioDevicePropertyPreferredChannelLayout:
-			*outDataSize = (UInt32)offsetof(AudioChannelLayout, mChannelDescriptions);
+			*outDataSize = channel_layout_size(channels);
 			return kAudioHardwareNoError;
 		default:
 			return kAudioHardwareUnknownPropertyError;
@@ -2156,16 +2248,21 @@ static OSStatus GarnetAudio_GetPropertyData(AudioServerPlugInDriverRef inDriver,
 			*outDataSize = (UInt32)(2u * sizeof(UInt32));
 			return kAudioHardwareNoError;
 		case kAudioDevicePropertyPreferredChannelLayout: {
-			const UInt32 needed = (UInt32)offsetof(AudioChannelLayout, mChannelDescriptions);
+			const UInt32 needed = channel_layout_size(snap.max_channels);
 			if (inDataSize < needed) {
 				return kAudioHardwareBadPropertySizeError;
 			}
 			AudioChannelLayout *layout = (AudioChannelLayout *)outData;
 			memset(layout, 0, needed);
-			layout->mChannelLayoutTag =
-			    (snap.max_channels == 2u)
-			        ? kAudioChannelLayoutTag_Stereo
-			        : (kAudioChannelLayoutTag_DiscreteInOrder | snap.max_channels);
+			if (snap.max_channels == 2u) {
+				layout->mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+			} else {
+				layout->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
+				layout->mNumberChannelDescriptions = snap.max_channels;
+				for (UInt32 i = 0u; i < snap.max_channels; ++i) {
+					layout->mChannelDescriptions[i].mChannelLabel = garnet_hda_channel_label(i);
+				}
+			}
 			*outDataSize = needed;
 			return kAudioHardwareNoError;
 		}
@@ -2444,6 +2541,7 @@ static OSStatus GarnetAudio_SetPropertyData(AudioServerPlugInDriverRef inDriver,
 		        : garnet_audio_set_volume_db(&g_core, slot, val, now_ms, &mute_changed);
 		if (ok) {
 			mute_id = g_core.devices[slot].mute_object_id;
+			publish_gain_locked(slot);
 			arm_ddc_timer_locked(now_ms);
 		}
 		os_unfair_lock_unlock(&g_state_lock);
@@ -2475,6 +2573,7 @@ static OSStatus GarnetAudio_SetPropertyData(AudioServerPlugInDriverRef inDriver,
 		const bool ok = garnet_audio_set_mute(&g_core, slot, muted, now_ms, &vol_changed);
 		if (ok) {
 			vol_id = g_core.devices[slot].volume_object_id;
+			publish_gain_locked(slot);
 			arm_ddc_timer_locked(now_ms);
 		}
 		os_unfair_lock_unlock(&g_state_lock);
@@ -2514,6 +2613,7 @@ static OSStatus GarnetAudio_StartIO(AudioServerPlugInDriverRef inDriver,
 	const bool has_dev = (dev != NULL);
 	if (has_dev) {
 		snap = *dev;
+		publish_gain_locked(slot);
 	}
 	os_unfair_lock_unlock(&g_state_lock);
 	if (!has_dev) {
@@ -2533,6 +2633,7 @@ static OSStatus GarnetAudio_StartIO(AudioServerPlugInDriverRef inDriver,
 		                      garnet_hda_even_channels(snap.max_channels),
 		                      memory_order_release);
 		atomic_store_explicit(&g_rt_slots[slot].write_initialized, 0u, memory_order_release);
+		g_rt_slots[slot].ramp_gain = rt_target_gain(&g_rt_slots[slot]);
 		atomic_store_explicit(&g_rt_slots[slot].anchor_host_time, mach_absolute_time(),
 		                      memory_order_release);
 		atomic_fetch_add_explicit(&g_rt_slots[slot].timestamp_seed, 1u, memory_order_relaxed);
@@ -2677,7 +2778,7 @@ static OSStatus GarnetAudio_BeginIOOperation(AudioServerPlugInDriverRef inDriver
 	return kAudioHardwareNoError;
 }
 
-/* Strictly lock-free and allocation-free real-time PCM passthrough. */
+/* Strictly lock-free and allocation-free real-time PCM copy with software volume. */
 static OSStatus GarnetAudio_DoIOOperation(AudioServerPlugInDriverRef inDriver,
                                           AudioObjectID inDeviceObjectID,
                                           AudioObjectID inStreamObjectID, UInt32 inClientID,
@@ -2714,6 +2815,8 @@ static OSStatus GarnetAudio_DoIOOperation(AudioServerPlugInDriverRef inDriver,
 		    atomic_load_explicit(&rt->hda_channels, memory_order_acquire);
 		const uint32_t stream_channels =
 		    atomic_load_explicit(&rt->channels, memory_order_acquire);
+		const uint32_t rate_hz =
+		    atomic_load_explicit(&rt->sample_rate_hz, memory_order_acquire);
 		const Float64 sample_time = inIOCycleInfo->mOutputTime.mSampleTime;
 		if (buffer_frames != 0u && hda_channels != 0u && stream_channels != 0u &&
 		    isfinite(sample_time) && sample_time >= 0.0) {
@@ -2738,10 +2841,12 @@ static OSStatus GarnetAudio_DoIOOperation(AudioServerPlugInDriverRef inDriver,
 				}
 			}
 			const uint32_t offset = garnet_hda_ring_offset(sample, buffer_frames);
-			(void)garnet_hda_write_pcm(g_hda.pcm, buffer_frames, offset,
-			                           (const float *)ioMainBuffer +
-			                               (size_t)skip * stream_channels,
-			                           frames, stream_channels, hda_channels);
+			(void)garnet_hda_write_pcm_gain(g_hda.pcm, buffer_frames, offset,
+			                                (const float *)ioMainBuffer +
+			                                    (size_t)skip * stream_channels,
+			                                frames, stream_channels, hda_channels,
+			                                &rt->ramp_gain, rt_target_gain(rt),
+			                                garnet_hda_volume_ramp_step(rate_hz));
 			atomic_store_explicit(&rt->next_write_sample, sample + frames,
 			                      memory_order_relaxed);
 			atomic_store_explicit(&rt->write_initialized, 1u, memory_order_relaxed);

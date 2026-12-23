@@ -342,7 +342,8 @@ GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t memType, VkMemoryRequirements 
             if (allocSize == 0ull) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
             if (allocAlign < fillAlign) allocAlign = fillAlign;
         }
-        bool allowSuballoc = (!dedicated && allocSize <= GM_POOL_SUBALLOC_MAX_BYTES);
+        bool allowSuballoc = (!dedicated && allocSize <= (hostMap ? GM_POOL_SUBALLOC_MAX_BYTES
+                                                                  : GM_POOL_PRIVATE_SUBALLOC_MAX_BYTES));
         r = gm_memory_pool_alloc(&RDNA4P.core, memType, allocSize, allocAlign,
                                  hostMap ? true : false, false, allowSuballoc, &a);
     }

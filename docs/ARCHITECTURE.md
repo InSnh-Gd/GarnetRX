@@ -131,15 +131,15 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 
 | Subsystem | Default-ON (`=0` disables) | Opt-in (`=1` or explicit value required) |
 | --- | --- | --- |
-| Boot, PCI, and safety | `garnet`, `garnet-bootkc` (when built with `GARNET_BOOTKC_LATEBIND=1`), `garnet-watchdog`, `garnet-full-bar`, `garnet-rebar-compat`, `garnet-pat-wc`, `garnet-pcie-atomic`, `garnet-pt-shadow`, `garnet-iommu` (`=0` fails closed if `AppleVTD` is active), `garnet-ioreport`, `garnet-webkitgpu`, `garnet-gl` | `garnet-watchdog-eager=1`, `garnet-stage=<N>`, `garnet-boot-timeout=<sec>` |
-| Power and clocks | `garnet-gfx-cg`, `garnet-gfxoff`, `garnet-idle-dpm`, `garnet-det0`, `garnet-fams2`, `garnet-dmcub-fw`, `garnet-s3` | `garnet-idle-clamp=1`, `garnet-uclk-pin=1`, `garnet-subvp=1` + `garnet-subvp-stage=1..4` (`garnet-mall=0` kills), `garnet-runpm=1` |
+| Boot, PCI, and safety | `garnet`, `garnet-bootkc` (when built with `GARNET_BOOTKC_LATEBIND=1`), `garnet-watchdog`, `garnet-full-bar`, `garnet-rebar-compat`, `garnet-pat-wc`, `garnet-pcie-atomic`, `garnet-pt-shadow`, `garnet-align2m`, `garnet-iommu` (`=0` fails closed if `AppleVTD` is active), `garnet-ioreport`, `garnet-webkitgpu`, `garnet-gl` | `garnet-watchdog-eager=1`, `garnet-stage=<N>`, `garnet-boot-timeout=<sec>` |
+| Power and clocks | `garnet-gfx-cg`, `garnet-gfxoff`, `garnet-idle-dpm`, `garnet-det0`, `garnet-fams2`, `garnet-dmcub-fw`, `garnet-s3`, `garnet-s3-lossy` | `garnet-idle-clamp=1`, `garnet-uclk-pin=1`, `garnet-subvp=1` + `garnet-subvp-stage=1..4` (`garnet-mall=0` kills), `garnet-runpm=1` |
 | Display, media, compute | `garnet-vrr`, `garnet-hdr10`, `garnet-hdr-slider`, `garnet-dcc`, `garnet-dcc-scanout`, `garnet-hdmi-frl`, `garnet-multi-display` (legacy alias `garnet-dual-display`), `garnet-mst`, `garnet-scaler`, `garnet-hwcursor`, `garnet-audio`, `garnet-i2c`, `garnet-ddc`, `garnet-hdcp`, `garnet-mes-umq`, `garnet-vcn`, `garnet-vcn-dpg`, `garnet-vt`, `garnet-jpeg`, `garnet-gva` | `garnet-hdr-refwhite=<80..1000>`, `garnet-hdr-slider=2`, `garnet-odm=1`, `garnet-same-size=1` |
 
 ### Canonical `GARNET_*` runtime environment variables
 
 | Area | Default-ON or auto (kill-switch) | Opt-in override |
 | --- | --- | --- |
-| Metal device and memory | `GARNET_SHARED_VRAM=auto` (`=0` disables), `GARNET_DYNAMIC_RENDERING` (`=0`), `GARNET_GPL` (`=0`), `GARNET_HIC` (`=0` / `GARNET_NO_HIC=1`), `GARNET_DESC_BUFFER` (`=0`), `GARNET_SHADER_OBJECT` (`=0`), `GARNET_METAL4` (`=0`), `GARNET_MANAGED_DUALCOPY` (`=0`), `GARNET_ASYNC_PREWARM` (`=0`), `GARNET_HAZARD_TRACK` (`=0`), `GARNET_PRETRANSLATE` (`=0`), `GARNET_MLX_WMMA` (`=0`) | `GARNET_ALLOW=1`, `GARNET_NATIVE_PM4=1`, `GARNET_NATIVE_PM4_BLIT=0`, `GARNET_NATIVE_PM4_WS=1`, `GARNET_GAME_MODE=1`, `GARNET_UNIFIED_LAYOUT=1`, `GARNET_APP_ASYNC_PSO=1`, `GARNET_MANAGED_ADAPTIVE=1` |
+| Metal device and memory | `GARNET_SHARED_VRAM=auto` (`=0` disables), `GARNET_DYNAMIC_RENDERING` (`=0`), `GARNET_GPL` (`=0`), `GARNET_HIC` (`=0` / `GARNET_NO_HIC=1`), `GARNET_DESC_BUFFER` (`=0`), `GARNET_SHADER_OBJECT` (`=0`), `GARNET_METAL4` (`=0`), `GARNET_MANAGED_DUALCOPY` (`=0`), `GARNET_ASYNC_PREWARM` (`=0`), `GARNET_HAZARD_TRACK` (`=0`), `GARNET_PRETRANSLATE` (`=0`), `GARNET_MLX_WMMA` (`=0`), `GARNET_DISPATCH_SPLIT` (`=0`), `GARNET_INDIRECT_FOLD` (`=0`) | `GARNET_ALLOW=1`, `GARNET_NATIVE_PM4=1`, `GARNET_NATIVE_PM4_BLIT=0`, `GARNET_NATIVE_PM4_WS=1`, `GARNET_GAME_MODE=1`, `GARNET_UNIFIED_LAYOUT=1`, `GARNET_APP_ASYNC_PSO=1`, `GARNET_MANAGED_ADAPTIVE=1` |
 | Display, video, and caches | `GARNET_VT` (`GARNET_NO_VT=1` disables), `GARNET_WS_VRAM_SURF` (`=0`), `GARNET_DCC_SCANOUT` (`=0`) | `GARNET_WSI_PRESENT_MODE`, `GARNET_NO_DISK_CACHE=1`, `GARNET_PCACHE_DIR`, `GARNET_VERBOSE=1` |
 | FX, AFMF, OpenGL, OpenCL | `GARNET_METALFX_BACKEND=auto`, `GARNET_AFMF_STRICT=1` (`=0` relaxes guard) | `GARNET_AFMF=1` (`=0` hard disable), `GARNET_MLFG_ENABLE=1`, `GARNET_FSR4_PROVIDER_PATH`, `GARNET_MLFG_WEIGHTS_PATH`, `GARNET_GL_ZINK=1`, `GARNET_GL_FALLBACK`, `GARNET_OPENCL_CLSPV` |
 
@@ -174,7 +174,7 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 ### Video decode and encode (`GarnetVT`, `MediaExtension`, `AppleGVA`, VCN 5.0)
 
 - Call path: AVFoundation / Safari / VideoToolbox -> `GarnetMediaExtDecoder.m` (AV1/VP9 `appex`), `garnet_va_gva_bridge.c` (AppleGVA H.264/HEVC via `garnet_vt_engine.c`), or `libgarnetvt.dylib` (`garnet_vt_decoder.c`, `garnet_vt_encoder.c`, `garnet_vt_pipeline.c`) -> `garnet_video_device.m` RADV Vulkan Video queue.
-- Kernel execution: `'GRNT'` `RDNA4N_HW_IP_VCN_UNIFIED` -> `garnet_vcn_ring.cpp`, `garnet_vcn_device.cpp`, and `vcn_v5_0_0.cpp` (DPG power gating and `garnet_vcn_pstate_guard_pure.h`), plus `src/garnet/src/vcn/garnet_jpeg_v5.cpp` for hardware JPEG 5.0.
+- Kernel execution: `'GRNT'` `RDNA4N_HW_IP_VCN_UNIFIED` -> `garnet_vcn_ring.cpp`, `garnet_vcn_device.cpp`, and `vcn_v5_0_0.cpp` (DPG power gating and `garnet_vcn_pstate_guard_pure.h`); `src/garnet/src/vcn/garnet_jpeg_v5.cpp` holds JPEG 5.0 IB validation and staging helpers only (no live JPEG submit queue or SMU power management yet).
 - Checks: `RDNA4N_SEL_QUERY_VIDEO` (`RDNA4N_VIDEO_*`), `kGarnetUcGetVcnStats`, and `garnetctl status` hardware video selfcheck.
 
 ### Installer, BootKC late-bind, `AMFIAnchor`, OpenCore, and watchdog

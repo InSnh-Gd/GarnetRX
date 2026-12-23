@@ -215,9 +215,6 @@ kern_return_t psp_bootloader_load_component(DeviceContext &dev, PSPContext &psp,
                                             uint32_t bl_cmd);
 kern_return_t psp_ring_create(DeviceContext &dev, PSPContext &psp);
 kern_return_t psp_ring_destroy(DeviceContext &dev, PSPContext &psp);
-kern_return_t psp_ring_cmd_submit(DeviceContext &dev, PSPContext &psp,
-                                  const void *cmd, uint32_t cmdSize,
-                                  uint32_t *outRespStatus);
 kern_return_t psp_setup_tmr(DeviceContext &dev, PSPContext &psp);
 kern_return_t psp_load_ip_fw(DeviceContext &dev, PSPContext &psp,
                              uint64_t fwBusAddr, uint32_t fwSize,

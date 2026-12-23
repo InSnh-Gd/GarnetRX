@@ -222,34 +222,44 @@ int gm_pretranslate_init(gm_pretranslate_pool_t *p, const gm_pretranslate_config
         return -1;
     }
 
+    p->target_workers = nworkers;
+    p->stack_bytes = cfg->stack_bytes;
     p->max_entries = max_t;
     p->max_queued = max_q;
     p->work_fn = cfg->work_fn;
     p->user_ctx = cfg->user_ctx;
     p->enabled = true;
     p->initialized = true;
+    return 0;
+}
+
+static int gm_px_ensure_workers_locked(gm_pretranslate_pool_t *p) {
+    if (p->worker_count > 0u || p->stopping) return 0;
+    uint32_t nworkers = p->target_workers;
+    if (nworkers < 1u) nworkers = 1u;
+    if (nworkers > GM_PREXLATE_MAX_WORKERS) nworkers = GM_PREXLATE_MAX_WORKERS;
 
     pthread_attr_t attr;
     bool use_attr = false;
-    if (cfg->stack_bytes > 0u && pthread_attr_init(&attr) == 0) {
-        if (pthread_attr_setstacksize(&attr, cfg->stack_bytes) == 0) {
+    if (p->stack_bytes > 0u && pthread_attr_init(&attr) == 0) {
+        if (pthread_attr_setstacksize(&attr, p->stack_bytes) == 0) {
             use_attr = true;
         } else {
             pthread_attr_destroy(&attr);
         }
     }
 
+    int first_err = 0;
     for (uint32_t i = 0u; i < nworkers; ++i) {
         int rc = pthread_create(&p->workers[i], use_attr ? &attr : NULL, gm_px_worker_main, p);
         if (rc != 0) {
-            if (use_attr) pthread_attr_destroy(&attr);
-            gm_pretranslate_destroy(p);
-            return -rc;
+            first_err = rc;
+            break;
         }
         p->worker_count++;
     }
     if (use_attr) pthread_attr_destroy(&attr);
-    return 0;
+    return p->worker_count > 0u ? 0 : (first_err ? -first_err : -EAGAIN);
 }
 
 void gm_pretranslate_destroy(gm_pretranslate_pool_t *p) {
@@ -329,6 +339,12 @@ gm_pretranslate_enq_rc_t gm_pretranslate_enqueue(gm_pretranslate_pool_t *p,
         pthread_mutex_unlock(&p->mu);
         free(copy);
         return GM_PREXLATE_ENQ_FULL;
+    }
+
+    if (gm_px_ensure_workers_locked(p) != 0) {
+        pthread_mutex_unlock(&p->mu);
+        free(copy);
+        return GM_PREXLATE_ENQ_DISABLED;
     }
 
     const uint32_t slot = gm_px_alloc_slot_locked(p);

@@ -12,10 +12,13 @@
 	"/Library/Application Support/Garnet"
 #define GARNET_WATCHDOG_DISK_STRIKE_PATH \
 	GARNET_WATCHDOG_DISK_DIR "/.watchdog-unproven-strikes"
+// Created by macOS on every Data volume; tells "not mounted yet" from "Garnet never wrote here".
+#define GARNET_WATCHDOG_DATA_PROBE_DIR \
+	"/Library/Application Support"
 
 constexpr uint32_t kWatchdogParkThreshold = 2u;
 constexpr uint32_t kWatchdogMaxCount = 99u;
-constexpr size_t   kWatchdogSigMaxLen = 32u;
+constexpr size_t   kWatchdogSigMaxLen = 40u;
 constexpr size_t   kWatchdogOsTagMaxLen = 16u;
 constexpr uint64_t kWatchdogDiskStrikeMaxBytes = 64u;
 
@@ -254,7 +257,45 @@ inline size_t garnet_watchdog_format_build_sig(
 	return total;
 }
 
-// Parse and validate a persisted `<tag>/<build>` signature from NVRAM bytes.
+// Append `/<hash>` of the garnet boot-args (and their legacy rdna4 names) to a signature, so that
+// turning on an option starts a new failure count. Argument order does not matter: each argument is
+// hashed on its own, mixed, and added up.
+inline size_t garnet_watchdog_append_args_hash(char *sig, size_t cap, const char *cmdline) {
+	if (!sig) return 0u;
+	size_t len = 0u;
+	while (len < cap && sig[len] != '\0') ++len;
+	if (len == 0u || len + 10u > cap) return 0u;
+
+	uint32_t sum = 0u;
+	const char *p = cmdline ? cmdline : "";
+	while (*p != '\0') {
+		while (garnet_watchdog_is_space(static_cast<uint8_t>(*p))) ++p;
+		const char *tok = p;
+		uint32_t h = 2166136261u;
+		for (; *p != '\0' && !garnet_watchdog_is_space(static_cast<uint8_t>(*p)); ++p) {
+			h = (h ^ static_cast<uint8_t>(*p)) * 16777619u;
+		}
+		const auto startsWith = [tok](const char *prefix) {
+			size_t i = 0u;
+			while (prefix[i] != '\0' && tok[i] == prefix[i]) ++i;
+			return prefix[i] == '\0';
+		};
+		if (!startsWith("garnet") && !startsWith("rdna4")) continue;
+		h = (h ^ (h >> 16u)) * 0x85ebca6bu;
+		h = (h ^ (h >> 13u)) * 0xc2b2ae35u;
+		sum += h ^ (h >> 16u);
+	}
+
+	sig[len] = '/';
+	for (size_t i = 0u; i < 8u; ++i) {
+		sig[len + 1u + i] = "0123456789abcdef"[(sum >> ((7u - i) * 4u)) & 0xFu];
+	}
+	sig[len + 9u] = '\0';
+	return len + 9u;
+}
+
+// Parse and validate a persisted `<tag>/<build>[/<args hash>]` signature. Signatures without the
+// hash come from older drivers and are valid.
 inline size_t garnet_watchdog_parse_build_sig(
 	const uint8_t *bytes,
 	size_t len,
@@ -273,22 +314,33 @@ inline size_t garnet_watchdog_parse_build_sig(
 	const size_t trimmed = end - begin;
 	if (trimmed > kWatchdogSigMaxLen || trimmed + 1u > outCap) return 0u;
 
-	size_t slashPos = trimmed;
-	for (size_t i = 0u; i < trimmed; ++i) {
+	size_t core = trimmed; // length of `<tag>/<build>`
+	if (trimmed > 9u && bytes[end - 9u] == '/') {
+		bool hex = true, second = false;
+		for (size_t i = end - 8u; i < end; ++i) {
+			const uint8_t c = bytes[i];
+			hex = hex && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+		}
+		for (size_t i = begin; i < end - 9u; ++i) second = second || bytes[i] == '/';
+		if (hex && second) core = trimmed - 9u;
+	}
+
+	size_t slashPos = core;
+	for (size_t i = 0u; i < core; ++i) {
 		if (bytes[begin + i] == '/') {
-			if (slashPos != trimmed) return 0u; // multiple slashes
+			if (slashPos != core) return 0u; // multiple slashes
 			slashPos = i;
 		}
 	}
-	if (slashPos == 0u || slashPos > kWatchdogOsTagMaxLen || slashPos + 1u >= trimmed) return 0u;
+	if (slashPos == 0u || slashPos > kWatchdogOsTagMaxLen || slashPos + 1u >= core) return 0u;
 
-	const size_t buildDigits = trimmed - (slashPos + 1u);
+	const size_t buildDigits = core - (slashPos + 1u);
 	if (buildDigits == 0u || buildDigits > 10u) return 0u;
 
 	for (size_t i = 0u; i < slashPos; ++i) {
 		if (!garnet_watchdog_sig_char_ok(bytes[begin + i])) return 0u;
 	}
-	for (size_t i = slashPos + 1u; i < trimmed; ++i) {
+	for (size_t i = slashPos + 1u; i < core; ++i) {
 		const uint8_t c = bytes[begin + i];
 		if (c < '0' || c > '9') return 0u;
 	}
@@ -313,7 +365,7 @@ inline bool garnet_watchdog_build_sig_changed(const char *storedSig, const char 
 
 // Zero-wear NVRAM policy (default on macOS 26): avoid writing UEFI SPI flash
 // on steady-state healthy boots. Write during start() ONLY when a prior armed
-// counter (>= 1) is present, the (osversion, kextBuild) signature changed (P1-3),
+// counter (>= 1) is present, the (osversion, kextBuild, boot-args) signature changed (P1-3),
 // or garnet-watchdog-eager=1 is explicitly set.
 constexpr bool garnet_watchdog_should_write_on_start(
 	uint32_t storedCount,
@@ -373,4 +425,133 @@ constexpr bool garnet_watchdog_disk_strike_vnode_ok(
 ) {
 	return isReg && !isSymlink && uid == 0u && (mode & 0022u) == 0u &&
 	       size > 0u && size <= kWatchdogDiskStrikeMaxBytes;
+}
+
+// Contents of the disk strike file: "<count> [<boot id: 8 hex digits> [<build signature>]]".
+// The recovery daemon counts a boot as failed as soon as it starts and takes the strike back
+// once the desktop is healthy, so the record names the boot that wrote it: the kernel may read
+// the file before or after the daemon ran on this boot. A bare count is valid and always counts.
+struct WatchdogStrikeRecord {
+	uint32_t count { 0u };
+	uint32_t bootId { 0u };
+	char sig[kWatchdogSigMaxLen + 1u] {};
+};
+
+inline WatchdogStrikeRecord garnet_watchdog_parse_strike_record(const uint8_t *bytes, size_t len) {
+	WatchdogStrikeRecord rec {};
+	if (!bytes) return rec;
+	size_t pos = 0u;
+	const auto next = [&](size_t &tokLen) -> const uint8_t * {
+		while (pos < len && garnet_watchdog_is_space(bytes[pos])) ++pos;
+		const size_t start = pos;
+		while (pos < len && bytes[pos] != '\0' && !garnet_watchdog_is_space(bytes[pos])) ++pos;
+		tokLen = pos - start;
+		return bytes + start;
+	};
+	size_t n = 0u;
+	const uint8_t *tok = next(n);
+	rec.count = garnet_watchdog_parse_count(tok, n);
+	tok = next(n);
+	if (n != 8u) return rec;
+	uint32_t id = 0u;
+	for (size_t i = 0u; i < 8u; ++i) {
+		const uint8_t c = tok[i];
+		if (c >= '0' && c <= '9') id = (id << 4u) | static_cast<uint32_t>(c - '0');
+		else if (c >= 'a' && c <= 'f') id = (id << 4u) | static_cast<uint32_t>(c - 'a' + 10);
+		else return rec;
+	}
+	rec.bootId = id;
+	tok = next(n);
+	(void)garnet_watchdog_parse_build_sig(tok, n, rec.sig, sizeof(rec.sig));
+	return rec;
+}
+
+// Failed boots before this one, for the driver and OS that are running now.
+inline uint32_t garnet_watchdog_prior_strikes(
+	const WatchdogStrikeRecord &rec,
+	uint32_t thisBootId,
+	const char *currentSig
+) {
+	if (rec.sig[0] != '\0' && garnet_watchdog_build_sig_changed(rec.sig, currentSig)) return 0u;
+	const bool countedThisBoot = rec.bootId != 0u && rec.bootId == thisBootId;
+	return (countedThisBoot && rec.count > 0u) ? rec.count - 1u : rec.count;
+}
+
+enum class WatchdogDiskStatus : uint8_t {
+	NotMounted = 0u, // the volume holding /Library is not up yet
+	Unreadable,      // volume is up, but the directory or file returned an error
+	Absent,          // volume is up and there is no strike file
+	Untrusted,       // symlink, wrong owner, writable by others, or bad size
+	Present,
+};
+
+constexpr const char *garnet_watchdog_disk_status_name(WatchdogDiskStatus s) {
+	switch (s) {
+	case WatchdogDiskStatus::NotMounted: return "not-mounted";
+	case WatchdogDiskStatus::Unreadable: return "unreadable";
+	case WatchdogDiskStatus::Absent:     return "absent";
+	case WatchdogDiskStatus::Untrusted:  return "untrusted";
+	case WatchdogDiskStatus::Present:    return "present";
+	}
+	return "unknown";
+}
+
+// macOS mounts the sealed root first and the Data volume, where /Library really lives, later.
+// A directory found on the root volume is only the mount point.
+constexpr bool garnet_watchdog_data_volume_ready(
+	bool dirExists,
+	bool fsidsKnown,
+	uint64_t rootFsid,
+	uint64_t dirFsid
+) {
+	return dirExists && (!fsidsKnown || rootFsid != dirFsid);
+}
+
+// GPU acceleration is offered to WindowServer only when the gate is Open.
+enum class WatchdogAccelGate : uint8_t {
+	Pending = 0u,
+	Open,
+	Parked,   // too many failed boots: basic display only
+	TimedOut, // the count could not be read in time: basic display only, count untouched
+};
+
+constexpr const char *garnet_watchdog_accel_gate_name(WatchdogAccelGate g) {
+	switch (g) {
+	case WatchdogAccelGate::Pending:  return "pending";
+	case WatchdogAccelGate::Open:     return "open";
+	case WatchdogAccelGate::Parked:   return "parked";
+	case WatchdogAccelGate::TimedOut: return "timeout";
+	}
+	return "unknown";
+}
+
+// Same ceiling as the external firmware loader uses for a slow Data mount. The boot sequencer
+// also limits it to what is left of its own hold cap.
+constexpr uint32_t kWatchdogGateBudgetMs = 25000u;
+
+constexpr uint32_t garnet_watchdog_gate_poll_ms(uint32_t waitedMs) {
+	return waitedMs < 1000u ? 20u : 100u;
+}
+
+constexpr WatchdogAccelGate garnet_watchdog_accel_gate_step(
+	bool persistenceProven,
+	bool bypassArg,
+	WatchdogDiskStatus status,
+	uint32_t priorStrikes,
+	uint32_t waitedMs,
+	uint32_t budgetMs
+) {
+	if (persistenceProven || bypassArg) return WatchdogAccelGate::Open;
+	switch (status) {
+	case WatchdogDiskStatus::Present:
+		return garnet_watchdog_should_park_after_mount(false, false, priorStrikes)
+			? WatchdogAccelGate::Parked : WatchdogAccelGate::Open;
+	case WatchdogDiskStatus::Absent:
+	case WatchdogDiskStatus::Untrusted:
+		return WatchdogAccelGate::Open;
+	case WatchdogDiskStatus::NotMounted:
+	case WatchdogDiskStatus::Unreadable:
+		break;
+	}
+	return waitedMs >= budgetMs ? WatchdogAccelGate::TimedOut : WatchdogAccelGate::Pending;
 }

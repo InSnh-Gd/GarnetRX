@@ -63,6 +63,40 @@ namespace TaDtmHdcpMaxVer {
     constexpr uint32_t Hdcp23 = 23u;
 }
 
+// Per-head display routing plus the explicit DTM encoder/PHY identifiers that
+// cannot be inferred from the compact DisplayBinding alone (notably when an
+// HPO stream/link encoder index differs from the physical transmitter index).
+struct HdcpHeadBinding : public rdna4hdcp::DisplayBinding {
+    uint32_t phy_id = 0u;
+    uint32_t dio_output_id = 0u;
+    uint32_t dio_output_type = TaDtmDioOutputType::Direct;
+    uint32_t link_hdcp_cap = 1u;
+    bool     is_hpo = false;
+    bool     is_frl = false;
+
+    HdcpHeadBinding() = default;
+    HdcpHeadBinding(const rdna4hdcp::DisplayBinding &b)
+        : rdna4hdcp::DisplayBinding(b),
+          phy_id(b.link),
+          dio_output_id(b.link),
+          dio_output_type(TaDtmDioOutputType::Direct),
+          link_hdcp_cap(1u) {}
+    HdcpHeadBinding(const rdna4hdcp::DisplayBinding &b, uint32_t phyId,
+                    uint32_t dioOutputId,
+                    uint32_t dioOutputType = TaDtmDioOutputType::Direct,
+                    uint32_t linkCap = 1u,
+                    bool hpo = false, bool frl = false)
+        : rdna4hdcp::DisplayBinding(b),
+          phy_id(phyId),
+          dio_output_id(dioOutputId),
+          dio_output_type(dioOutputType),
+          link_hdcp_cap(linkCap),
+          is_hpo(hpo),
+          is_frl(frl) {}
+    uint32_t resolve_phy_id() const { return phy_id; }
+    uint32_t resolve_dio_output_id() const { return dio_output_id; }
+};
+
 struct TaDtmTopologyUpdateV2 {
     uint32_t display_handle;
     uint32_t is_active;
@@ -424,7 +458,7 @@ inline uint32_t select_dtm_encoder_type(rdna4hdcp::LinkTransport transport, bool
 }
 
 inline void fill_dtm_topology_v3(TaDtmSharedMemory &shm,
-                                 const rdna4hdcp::DisplayBinding &binding,
+                                 const HdcpHeadBinding &binding,
                                  bool enable, bool isHpo, bool isFrl,
                                  bool allowHdcp23) {
     secure_zero(&shm, sizeof(shm));
@@ -433,22 +467,30 @@ inline void fill_dtm_topology_v3(TaDtmSharedMemory &shm,
     in.display_handle             = binding.display_id;
     in.is_active                  = enable ? 1u : 0u;
     in.is_miracast                = 0u;
-    in.controller                 = binding.otg;
-    in.ddc_line                   = binding.aux_or_ddc;
+    in.controller                 = binding.otg + 1u;       // CONTROLLER_ID_D0 + otg_inst (D0 == 1)
+    in.ddc_line                   = binding.aux_or_ddc + 1u; // ddc_hw_inst + 1
     in.dig_be                     = binding.link;
     in.dig_fe                     = binding.dig;
     in.dp_mst_vcid                = 0u;
     in.is_assr                    = 0u;
     in.max_hdcp_supported_version = allowHdcp23 ? TaDtmHdcpMaxVer::Hdcp23 : TaDtmHdcpMaxVer::Hdcp1x;
     in.encoder_type               = select_dtm_encoder_type(binding.transport, isHpo, isFrl);
-    in.phy_id                     = binding.link;
-    in.link_hdcp_cap              = allowHdcp23 ? 3u : 1u;
-    in.dio_output_type            = TaDtmDioOutputType::Direct;
-    in.dio_output_id              = binding.link;
+    in.phy_id                     = binding.phy_id;
+    in.link_hdcp_cap              = binding.link_hdcp_cap ? 1u : 0u;
+    in.dio_output_type            = binding.dio_output_type;
+    in.dio_output_id              = binding.dio_output_id;
+}
+
+inline void fill_dtm_topology_v3(TaDtmSharedMemory &shm,
+                                 const rdna4hdcp::DisplayBinding &binding,
+                                 bool enable, bool isHpo, bool isFrl,
+                                 bool allowHdcp23) {
+    const HdcpHeadBinding headBinding(binding);
+    fill_dtm_topology_v3(shm, headBinding, enable, isHpo, isFrl, allowHdcp23);
 }
 
 inline void fill_dtm_topology_v2(TaDtmSharedMemory &shm,
-                                 const rdna4hdcp::DisplayBinding &binding,
+                                 const HdcpHeadBinding &binding,
                                  bool enable, bool allowHdcp23) {
     secure_zero(&shm, sizeof(shm));
     shm.cmd_id = amdgpu::psp_ta::TaDtmCmd::TopologyUpdateV2;
@@ -456,13 +498,20 @@ inline void fill_dtm_topology_v2(TaDtmSharedMemory &shm,
     in.display_handle             = binding.display_id;
     in.is_active                  = enable ? 1u : 0u;
     in.is_miracast                = 0u;
-    in.controller                 = binding.otg;
-    in.ddc_line                   = binding.aux_or_ddc;
+    in.controller                 = binding.otg + 1u;
+    in.ddc_line                   = binding.aux_or_ddc + 1u;
     in.dig_be                     = binding.link;
     in.dig_fe                     = binding.dig;
     in.dp_mst_vcid                = 0u;
     in.is_assr                    = 0u;
     in.max_hdcp_supported_version = allowHdcp23 ? TaDtmHdcpMaxVer::Hdcp23 : TaDtmHdcpMaxVer::Hdcp1x;
+}
+
+inline void fill_dtm_topology_v2(TaDtmSharedMemory &shm,
+                                 const rdna4hdcp::DisplayBinding &binding,
+                                 bool enable, bool allowHdcp23) {
+    const HdcpHeadBinding headBinding(binding);
+    fill_dtm_topology_v2(shm, headBinding, enable, allowHdcp23);
 }
 
 inline bool validate_dtm_response(const TaDtmSharedMemory &shm) {

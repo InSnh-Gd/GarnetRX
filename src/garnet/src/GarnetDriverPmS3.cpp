@@ -197,7 +197,7 @@ IOReturn GarnetDriver::setPowerState(unsigned long powerStateOrdinal, IOService 
                 (void)s3Machine.on_fb_power_off();
                 IOLockUnlock(pmLock);
                 const IOReturn rc = performS3Suspend();
-                if (rc != kIOReturnSuccess) {
+                if (rc != kIOReturnSuccess && !s3SuspendedOrQuarantined()) {
                     // Unwind display, secondary, DMUB, transition block, and RunPM inhibit so a
                     // refused suspend (e.g. low-RAM eviction OOM) never strands a black display.
                     IOLockLock(pmLock);
@@ -361,7 +361,7 @@ void GarnetDriver::systemWillShutdown(IOOptionBits specifier) {
     // 4. Fence n1c user clients with a short bounded drain (skipped when HUNG),
     //    then ALWAYS quarantine permanently so no concurrent submission races teardown.
     if (s5Plan.runN1cDrainWait && bringup.dev != nullptr) {
-        const IOReturn fenceRc = amdgpu::n1c_pm_begin_suspend(bringup, 500u);
+        const IOReturn fenceRc = amdgpu::n1c_pm_begin_suspend(bringup, 500u, /*waitWhileBusy=*/false);
         if (fenceRc != kIOReturnSuccess) {
             RDNA4LOG("s5: n1c drain returned 0x%x — quarantining clients", (unsigned)fenceRc);
         }
@@ -689,24 +689,59 @@ IOReturn GarnetDriver::performS3Suspend() {
     amdgpu::telemetry_v2_arm(false);
     amdgpu::fan_on_power_event(garnet_fan::PowerEvent::S3Suspend);
 
+    uint32_t lossyArg = 1u;
+    const bool lossyPresent = PE_parse_boot_argn("garnet-s3-lossy", &lossyArg, sizeof(lossyArg));
+    const bool lossyAllowed = garnet_s3::s3_lossy_enabled(lossyPresent, lossyArg);
+    bool forced = false; // running work was given up, so skip all waits for it
+
+    auto loseContent = [&](const char *step, IOReturn why) {
+        RDNA4LOG("s3: %s failed (0x%x) — suspending without saving user VRAM", step, static_cast<unsigned>(why));
+        (void)s3Machine.mark_content_lost();
+        amdgpu::n1c_poison_all_sessions();
+    };
+    // The page tables could not be saved or a submitter is stuck: nothing can be restored.
+    auto failClosed = [&](const char *step, IOReturn why) {
+        RDNA4LOG("s3: %s failed (0x%x) — quarantining before sleep", step, static_cast<unsigned>(why));
+        if (irqSource) irqSource->disable();
+        __atomic_store_n(&devCtx.gfxoffPowerQuarantined, true, __ATOMIC_RELEASE);
+        s3Machine.quarantine(garnet_s3::QuarantineReason::SuspendFailed);
+        amdgpu::n1c_poison_all_sessions();
+        amdgpu::n1c_pm_quarantine();
+        amdgpu::n1c_s3_discard_evicted();
+        setProperty("Garnet,S3State", garnet_s3::s3_state_name(s3Machine.state));
+        setProperty("Garnet,S3Status", "quarantined-suspend");
+        IOLockUnlock(pmLock);
+        return why;
+    };
+
     const IOReturn brc = amdgpu::n1c_pm_begin_suspend(bringup, 3000u);
     if (brc != kIOReturnSuccess) {
-        (void)s3Machine.refuse_suspend_oom();
-        restoreTelemetryOnAbort();
-        IOLockUnlock(pmLock);
-        return brc;
+        if (!lossyAllowed) {
+            (void)s3Machine.refuse_suspend_oom();
+            restoreTelemetryOnAbort();
+            IOLockUnlock(pmLock);
+            return brc;
+        }
+        loseContent("queue drain", brc);
+        forced = true;
+        const IOReturn frc = amdgpu::n1c_pm_force_suspend(bringup, 2000u);
+        if (frc != kIOReturnSuccess) return failClosed("forced queue drain", frc);
     }
 
     amdgpu::n1c_timeline_s3_quiesce();
     const IOReturn sqrc = amdgpu::n1c_sdma_user_s3_quiesce(bringup, 200000u);
     if (sqrc != kIOReturnSuccess) {
-        amdgpu::n1c_timeline_s3_resume();
-        (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
-        amdgpu::n1c_pm_abort_suspend(bringup);
-        (void)s3Machine.refuse_suspend_oom();
-        restoreTelemetryOnAbort();
-        IOLockUnlock(pmLock);
-        return sqrc;
+        if (!lossyAllowed) {
+            amdgpu::n1c_timeline_s3_resume();
+            (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
+            amdgpu::n1c_pm_abort_suspend(bringup);
+            (void)s3Machine.refuse_suspend_oom();
+            restoreTelemetryOnAbort();
+            IOLockUnlock(pmLock);
+            return sqrc;
+        }
+        loseContent("user SDMA quiesce", sqrc);
+        forced = true;
     }
 
     // Evict all cached persistent IOVA mappings and reset multi-slot VMID 0 GART
@@ -715,15 +750,27 @@ IOReturn GarnetDriver::performS3Suspend() {
 
     uint64_t evBytes = 0ull;
     uint32_t evChunks = 0u;
-    const IOReturn erc = amdgpu::n1c_s3_evict_vram(bringup, &evBytes, &evChunks);
-    if (erc != kIOReturnSuccess) {
-        amdgpu::n1c_timeline_s3_resume();
-        (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
-        amdgpu::n1c_pm_abort_suspend(bringup);
-        (void)s3Machine.refuse_suspend_oom();
-        restoreTelemetryOnAbort();
-        IOLockUnlock(pmLock);
-        return erc;
+    if (!s3Machine.contentLost) {
+        const IOReturn erc = amdgpu::n1c_s3_evict_vram(bringup, &evBytes, &evChunks);
+        if (erc != kIOReturnSuccess) {
+            if (!lossyAllowed) {
+                amdgpu::n1c_timeline_s3_resume();
+                (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
+                amdgpu::n1c_pm_abort_suspend(bringup);
+                (void)s3Machine.refuse_suspend_oom();
+                restoreTelemetryOnAbort();
+                IOLockUnlock(pmLock);
+                return erc;
+            }
+            loseContent("VRAM eviction", erc);
+        }
+    }
+    if (s3Machine.contentLost) {
+        // Page tables are a few MiB. Without them the wake would run on random mappings.
+        const IOReturn prc = amdgpu::n1c_hung()
+            ? kIOReturnAborted
+            : amdgpu::n1c_s3_evict_vram(bringup, &evBytes, &evChunks, /*pageTablesOnly=*/true);
+        if (prc != kIOReturnSuccess) return failClosed("page table eviction", prc);
     }
     (void)s3Machine.mark_evicted();
 
@@ -734,9 +781,13 @@ IOReturn GarnetDriver::performS3Suspend() {
     (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::WillSleep);
     const kern_return_t hkr = amdgpu::bringup_hw_suspend(
         bringup, /*sendPrepareUnload=*/true, /*saveGartPt=*/true,
-        /*bestEffort=*/false, /*smuFaulted=*/preSmuFault);
+        /*bestEffort=*/forced, /*smuFaulted=*/preSmuFault, /*gpuHung=*/forced);
     if (hkr != kIOReturnSuccess) {
         RDNA4LOG("s3: bringup_hw_suspend returned 0x%x", hkr);
+    }
+    // The wake would enable VMID 0 on whatever VRAM holds then.
+    if (lossyAllowed && bringup.gmc.gart_pt_bus != 0ull && bringup.s3SavedGartPt == nullptr) {
+        return failClosed("GART page table save", hkr != kIOReturnSuccess ? hkr : kIOReturnNoMemory);
     }
 
     amdgpu::n1c_pm_finish_suspend();
@@ -752,8 +803,33 @@ IOReturn GarnetDriver::performS3Resume() {
     if (!pmLock) return kIOReturnNotReady;
     IOLockLock(pmLock);
     if (s3Machine.state != garnet_s3::S3State::Suspended) {
+        IOReturn rc = kIOReturnSuccess;
+        uint32_t c2p81Off = 0u;
+        if (s3OptIn && s3Machine.state == garnet_s3::S3State::Running && bringup.psp.sosAlive &&
+            !__atomic_load_n(&runPm.suspended, __ATOMIC_ACQUIRE) &&
+            disc.regByteOffset(IpDiscovery::HwMp0, 0u, 0u, rdna4::regs::kMp0C2pMsg81, c2p81Off)) {
+            uint32_t sample = mmioRead32(c2p81Off >> 2);
+            for (uint32_t i = 1u; sample == 0xFFFFFFFFu && i < garnet_s3::kPspSampleTries; ++i) {
+                IOSleep(garnet_s3::kPspSampleGapMs);
+                sample = mmioRead32(c2p81Off >> 2);
+            }
+            if (garnet_s3::wake_power_lost(s3Machine.state, true, sample)) {
+                // Nothing was saved before power went away. The VMID 0 page table now holds random
+                // entries, so a cold re-init could send GPU DMA to any host page: fail closed.
+                RDNA4LOG("s3: GPU lost power without a completed suspend (psp=0x%08x) — quarantining", sample);
+                if (irqSource) irqSource->disable();
+                __atomic_store_n(&devCtx.gfxoffPowerQuarantined, true, __ATOMIC_RELEASE);
+                s3Machine.quarantine(garnet_s3::QuarantineReason::PowerLostWhileRunning);
+                amdgpu::n1c_poison_all_sessions();
+                amdgpu::n1c_pm_quarantine();
+                amdgpu::n1c_s3_discard_evicted();
+                setProperty("Garnet,S3State", garnet_s3::s3_state_name(s3Machine.state));
+                setProperty("Garnet,S3Status", "quarantined-power-lost");
+                rc = kIOReturnAborted;
+            }
+        }
         IOLockUnlock(pmLock);
-        return kIOReturnSuccess;
+        return rc;
     }
 
     // Restore and verify PCI MSE/BME/BAR0..5/ReBAR BEFORE touching any BAR5 MMIO register.
@@ -779,6 +855,7 @@ IOReturn GarnetDriver::performS3Resume() {
         }
     }
     const bool abortedS3 = garnets3::need_mode1_reset_on_resume(s1, s2);
+    const bool contentLost = s3Machine.contentLost;
     (void)s3Machine.begin_wake(abortedS3);
     (void)s3Machine.mark_rebar_checked();
 
@@ -865,6 +942,7 @@ IOReturn GarnetDriver::performS3Resume() {
         }
 
         amdgpu::vcn5::resume(bringup, /*hwReset=*/true);
+        if (contentLost) amdgpu::n1c_release_lost_queues(bringup);
         (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
     }
     (void)s3Machine.mark_restored();
@@ -883,7 +961,7 @@ IOReturn GarnetDriver::performS3Resume() {
     amdgpu::runpm_refresh_pci_snapshot(runPm, s3PciSnap);
     publishGfxOffProperties();
     setProperty("Garnet,S3State", garnet_s3::s3_state_name(s3Machine.state));
-    setProperty("Garnet,S3Status", "ok");
+    setProperty("Garnet,S3Status", contentLost ? "content-lost" : "ok");
     IOLockUnlock(pmLock);
 
     // Bring up cold DCN primary & secondary displays BEFORE resuming UMQs and opening
@@ -902,6 +980,7 @@ IOReturn GarnetDriver::performS3Resume() {
     {
         amdgpu::ScopedGfxOffGuard umqResumeGuard(devCtx);
         amdgpu::n1c_timeline_s3_resume();
+        if (contentLost) amdgpu::n1c_complete_lost_work();
     }
     amdgpu::n1c_pm_resume_open();
     RDNA4LOG("s3: resume complete (restored %llu MiB, aborted=%u)",

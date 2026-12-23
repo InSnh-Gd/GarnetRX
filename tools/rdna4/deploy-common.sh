@@ -48,6 +48,27 @@ DELIVERY_MANIFEST_FORMAT=garnet-delivery-v1
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*"; }
+# OpenCore verifies EFI/OC against vault.plist whenever that file exists, whatever
+# Misc -> Security -> Vault says, so changing any file there would stop the next boot.
+refuse_vaulted_opencore() {  # $1 EFI/OC directory
+    [ ! -e "$1/vault.plist" ] && [ ! -L "$1/vault.plist" ] \
+        || fail "OpenCore is vaulted ($1/vault.plist exists); nothing was changed. Turn the vault off and remove vault.plist and vault.sig, then sign it again afterwards"
+}
+# A GarnetMetal built without RDNA4_RELEASE=1 keeps lock-order checks that abort()
+# the host process, WindowServer included. Their message identifies such a build.
+require_release_metal_bundle() {  # $1 bundle
+    local bin="$1/Contents/MacOS/GarnetMetal" rc=0
+    [ -f "$bin" ] || fail "Missing GarnetMetal executable: $bin"
+    LC_ALL=C grep -q -F 'GARNET LOCK ORDER VIOLATION' "$bin" || rc=$?
+    case "$rc" in
+        1) return 0;;
+        0) ;;
+        *) fail "Cannot read GarnetMetal executable: $bin";;
+    esac
+    [ "${GARNET_ALLOW_DEV_BUNDLE:-0}" = 1 ] \
+        || fail 'GarnetMetal.bundle is a development build (no RDNA4_RELEASE=1); rebuild it, or set GARNET_ALLOW_DEV_BUNDLE=1 to install it anyway'
+    note 'WARNING: installing a development build of GarnetMetal.bundle (GARNET_ALLOW_DEV_BUNDLE=1)'
+}
 launch_job_loaded() { launchctl print "system/$1" >/dev/null 2>&1; }
 
 # FAT32 cluster rounding + backup headroom floor (4096 KiB = 4 MiB).

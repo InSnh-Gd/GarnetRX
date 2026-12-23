@@ -91,7 +91,7 @@ static void test_background_complete_and_done_hit(void) {
     cfg.work_fn = count_work_fn;
     cfg.user_ctx = &cctx;
     assert(gm_pretranslate_init(&p, &cfg) == 0);
-    assert(p.worker_count == 2u);
+    assert(p.worker_count == 0u); /* Lazy spawn: 0 threads before first enqueue */
 
     gm_pretranslate_key_t keys[8];
     const char pl[] = "BC\xc0\xde_test_air";
@@ -100,6 +100,7 @@ static void test_background_complete_and_done_hit(void) {
         snprintf(fn, sizeof(fn), "kernel_%u", i);
         keys[i] = make_key("metallib_A", fn, 0xABCDull, i & 1u);
         assert(gm_pretranslate_enqueue(&p, &keys[i], pl, sizeof(pl)) == GM_PREXLATE_ENQ_OK);
+        if (i == 0u) assert(p.worker_count == 2u);
         /* Exact duplicate is deduplicated immediately */
         assert(gm_pretranslate_enqueue(&p, &keys[i], pl, sizeof(pl)) == GM_PREXLATE_ENQ_DUP);
     }
@@ -204,11 +205,12 @@ static void test_steal_queued_join_running_and_backpressure(void) {
     cfg.work_fn = gated_work_fn;
     cfg.user_ctx = &g;
     assert(gm_pretranslate_init(&p, &cfg) == 0);
-    assert(p.worker_count == 1u);
+    assert(p.worker_count == 0u); /* Lazy spawn */
 
     const char pl[] = "AIR_DATA";
     gm_pretranslate_key_t k_block = make_key("lib_gate", "k_block", 0x42ull, 0u);
     assert(gm_pretranslate_enqueue(&p, &k_block, pl, sizeof(pl)) == GM_PREXLATE_ENQ_OK);
+    assert(p.worker_count == 1u);
 
     /* Wait until the sole worker is actively executing k_block (RUNNING) */
     pthread_mutex_lock(&g.mu);
@@ -349,8 +351,33 @@ static void test_clean_shutdown_drain(void) {
     pthread_mutex_destroy(&sc.mu);
 }
 
+static void test_lazy_init_zero_enqueue_destroy(void) {
+    count_ctx_t cctx = { .calls = 0u };
+    gm_pretranslate_pool_t p;
+    gm_pretranslate_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.enabled = true;
+    cfg.ncpu = 8;
+    cfg.max_queued = 16u;
+    cfg.max_entries = 32u;
+    cfg.work_fn = count_work_fn;
+    cfg.user_ctx = &cctx;
+    assert(gm_pretranslate_init(&p, &cfg) == 0);
+    assert(p.initialized == true);
+    assert(p.enabled == true);
+    assert(p.worker_count == 0u);
+    gm_pretranslate_wait_idle(&p);
+    gm_pretranslate_stats_t st = gm_pretranslate_get_stats(&p);
+    assert(st.enqueued == 0u && st.bg_completed == 0u);
+    gm_pretranslate_destroy(&p);
+    assert(p.initialized == false);
+    assert(p.worker_count == 0u);
+    assert(atomic_load_explicit(&cctx.calls, memory_order_acquire) == 0u);
+}
+
 int main(void) {
     test_policy_and_disabled_mode();
+    test_lazy_init_zero_enqueue_destroy();
     test_background_complete_and_done_hit();
     test_steal_queued_join_running_and_backpressure();
     test_clean_shutdown_drain();

@@ -356,7 +356,7 @@ ${QUICKSTART_HEADER}
      licensed under GNU LGPL-3.0-or-later. Verbatim copies of LICENSE-LGPL-3.0 and
      LICENSE-GPL-3.0 are included on this disk image.
    - Corresponding source for libgarnet_m2vrt.dylib is available at:
-       https://github.com/InSnh-Gd/metal2vulkan  (branch: garnet-v02; pinned commit in deps/deps.lock and MANIFEST.txt)
+       https://github.com/InSnh-Gd/metal2vulkan  (branch: garnet-v030-runtime; pinned commit in deps/deps.lock and MANIFEST.txt)
    - Per LGPL-3.0 Section 4(d)(1), you may rebuild libgarnet_m2vrt.dylib and replace
      GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib with a compatible build.
 
@@ -375,7 +375,7 @@ ${SUPPORTED_GPU_ZH}
 - 应急恢复与看门狗：连续两次启动未完成时，第三次启动会自动停用加速进入安全桌面，可在“Status & Denylist”点击重置或执行 sudo garnetctl watchdog reset 后重启；
   也可在 OpenCore 启动菜单选择“Garnet: Safe Boot & Recovery”：[1] 单次安全启动（仅写 NVRAM，保留 Full-BAR 兼容，不改 ESP），[2] 安全启动并卸载（在启动 ESP 校验后恢复基线并先备份，再卸载系统盘文件）。
 - 常用启动参数开关：garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-allowlist=1、garnet-apps=0、garnet-vcn=0、garnet-vcn-dpg=0、garnet-vt=0、garnet-gva=0、garnet-gfxoff=0、garnet-s3=0、garnet-multi-display=0、garnet-hdmi-frl=0、garnet-mes-umq=0；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
-- 许可证与 LGPL-3.0 第 4 条声明：Garnet 主体采用 MIT 许可（见 LICENSE），AMD 固件见 LICENSE.amdgpu，第三方声明见 THIRD-PARTY-LICENSES.txt。GarnetMetal.bundle 动态加载基于 LGPL-3.0-or-later 许可的 libgarnet_m2vrt.dylib，本镜像随附完整 LICENSE-LGPL-3.0 与 LICENSE-GPL-3.0 文本；对应源码位于 https://github.com/InSnh-Gd/metal2vulkan（garnet-v02 分支，具体提交记录于 deps/deps.lock 与 MANIFEST.txt），可按 LGPL-3.0 §4(d)(1) 自行编译并替换接口兼容版本。
+- 许可证与 LGPL-3.0 第 4 条声明：Garnet 主体采用 MIT 许可（见 LICENSE），AMD 固件见 LICENSE.amdgpu，第三方声明见 THIRD-PARTY-LICENSES.txt。GarnetMetal.bundle 动态加载基于 LGPL-3.0-or-later 许可的 libgarnet_m2vrt.dylib，本镜像随附完整 LICENSE-LGPL-3.0 与 LICENSE-GPL-3.0 文本；对应源码位于 https://github.com/InSnh-Gd/metal2vulkan（garnet-v030-runtime 分支，具体提交记录于 deps/deps.lock 与 MANIFEST.txt），可按 LGPL-3.0 §4(d)(1) 自行编译并替换接口兼容版本。
 EOF
 
 find "$DMG_ROOT" \( -name '.DS_Store' -o -name '._*' \) -delete

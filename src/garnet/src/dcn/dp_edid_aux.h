@@ -143,7 +143,7 @@ struct DpcdCaps {
 	uint8_t extMaxLaneCountRaw; // 0x2202 raw (for stuck-high 0xFF validation)
 	uint8_t uhbrAuxRdInt;       // 0x2216 (128B132B_TRAINING_AUX_RD_INTERVAL)
 	uint8_t sinkStatus;         // 0x0205 (bit 3 = INTRA_HOP_AUX_REPLY_INDICATION)
-	uint8_t mstmCtrl;           // 0x0021 (MSTM_CTRL)
+	uint8_t mstmCtrl;           // 0x0021 (MSTM_CAP, read-only)
 	bool lttprPresent;          // 0xF0000..0xF0007 valid with repeaterCount 1..8
 	uint8_t lttprRev;           // 0xF0000
 	uint8_t lttprMaxLinkRate;   // 0xF0001
@@ -707,14 +707,25 @@ inline bool otgMatchesConsoleSurface(const Io &io, uint32_t otg, uint64_t consol
 	return priMc == wantMc;
 }
 
-inline ActiveOutput detectActiveOutput(const Io &io, uint64_t consoleVramOff = kNoConsoleVramOff) {
+inline ActiveOutput detectActiveOutput(const Io &io,
+                                       uint64_t consoleVramOff = kNoConsoleVramOff,
+                                       uint32_t excludeOtgMask = 0u,
+                                       uint32_t excludeDigMask = 0u,
+                                       uint32_t excludeLinkMask = 0u,
+                                       uint32_t excludeHpdMask = 0u) {
 	if (!io.read) return ActiveOutput {};
 	ActiveOutput firstFound {};
 	for (uint32_t i = 0u; i < 4u; ++i) {
+		if ((excludeOtgMask & (1u << i)) != 0u) continue;
 		const uint32_t v = io.read(io.cookie, kOtgControl0 + i * kOtgStride);
 		if (v == 0xffffffffu || (v & 1u) == 0u) continue;
 		const ActiveOutput cand = detectOutputForOtg(io, i);
 		if (!cand.found) continue;
+		if ((cand.dig < 4u && (excludeDigMask & (1u << cand.dig)) != 0u) ||
+		    (cand.link < 4u && (excludeLinkMask & (1u << cand.link)) != 0u) ||
+		    (cand.hpd < 4u && (excludeHpdMask & (1u << cand.hpd)) != 0u)) {
+			continue;
+		}
 		if (consoleVramOff != kNoConsoleVramOff && otgMatchesConsoleSurface(io, i, consoleVramOff)) {
 			return cand;
 		}

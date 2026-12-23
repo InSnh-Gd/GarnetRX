@@ -93,6 +93,7 @@ Alongside the `core/` (`tests/test-core-*.c`) and `pm4/` (`tests/test_pm4_fastpa
 | Pure-logic header | Host test file (`tests/`) |
 | --- | --- |
 | `garnet_dgc_pure.h` | `test-compute-icb.c` |
+| `garnet_icb_abi.h` | `test-compute-icb.c`, `test-icb-fold.c` |
 | `garnet_gl_surface_pure.h` | `test-gl-surface.c` |
 | `garnet_logstate_pure.h` | `test-logstate.c` |
 | `garnet_mtl4_pure.h` | `test-mtl4-pure.c` |

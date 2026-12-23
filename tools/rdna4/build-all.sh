@@ -216,6 +216,29 @@ verify_release_dep_revs() {
             || fail "RDNA4_RELEASE=1 requires clean pinned m2v_rev (got m2v_rev=$m2v_rev, dirty=$m2v_dirty)"
     fi
 }
+verify_release_clean_tree() {
+    local release_mode=$1 tree=$2 changes
+    [ "$release_mode" = 1 ] || return 0
+    changes=$(git -C "$tree" status --porcelain --untracked-files=normal) \
+        || fail "RDNA4_RELEASE=1 cannot read repository status: $tree"
+    [ -z "$changes" ] \
+        || fail "RDNA4_RELEASE=1 refuses uncommitted changes (commit or remove them):
+$changes"
+}
+resolve_build_uuid() {
+    local release_mode=$1 requested=${2:-} tree=$3
+    if [ -n "$requested" ]; then
+        printf '%s\n' "$requested"
+    elif [ "$release_mode" = 1 ]; then
+        python3 "$tree/tools/build/sync-version.py" --repo-root "$tree" --print-json \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["build_uuid"].replace("-", ""))' \
+            || fail "RDNA4_RELEASE=1 cannot derive GARNET_BUILD_UUID from $tree"
+    elif command -v uuidgen >/dev/null 2>&1; then
+        uuidgen | tr -d '-' | tr 'A-F' 'a-f'
+    else
+        python3 -c 'import uuid; print(uuid.uuid4().hex)'
+    fi
+}
 resolve_xlate_expected_versions() {
     local xlate_hdr=$1 m2v_src=${2:-}
     python3 - "$xlate_hdr" "$m2v_src" <<'PY'
@@ -1002,6 +1025,7 @@ case "$RDNA4_RELEASE" in
     0|1) ;;
     *) fail "RDNA4_RELEASE must be 0 or 1: $RDNA4_RELEASE";;
 esac
+verify_release_clean_tree "$RDNA4_RELEASE" "$repo"
 if [ "$RDNA4_RELEASE" = 1 ]; then
     case "$CHIPS" in
         navi44) RELEASE_TARGET_SILICON=navi44; RELEASE_TARGET_PCI_IDS=1002:7590 ;;
@@ -1440,13 +1464,7 @@ record_input GARNET_XLATE_LIB "$GARNET_XLATE_LIB"
 if [ -n "${GARNET_VT_LIB:-}" ]; then
     record_input GARNET_VT_LIB "$GARNET_VT_LIB"
 fi
-if [ -z "${GARNET_BUILD_UUID:-}" ]; then
-    if command -v uuidgen >/dev/null 2>&1; then
-        GARNET_BUILD_UUID=$(uuidgen | tr -d '-' | tr 'A-F' 'a-f')
-    else
-        GARNET_BUILD_UUID=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
-    fi
-fi
+GARNET_BUILD_UUID=$(resolve_build_uuid "$RDNA4_RELEASE" "${GARNET_BUILD_UUID:-}" "$repo")
 case "$GARNET_BUILD_UUID" in
     *[!0-9a-f]*) fail "GARNET_BUILD_UUID must be 32 lowercase hex characters: $GARNET_BUILD_UUID";;
 esac

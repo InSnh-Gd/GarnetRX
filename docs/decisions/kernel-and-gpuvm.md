@@ -89,22 +89,41 @@ On PCIe AER reset or unexpected GPU disconnect, BAR5 MMIO reads return `0xFFFFFF
 
 ---
 
-## 4. Planned `0.3.0` Dynamic GTT Scaling, `IOBSD` Deferred-VFS Notification, and PSP 14.0.x HDCP TA Follow-Up
+## 4. Dynamic `hw.memsize / 3` Global GTT Scaling, Deterministic `IOBSD` Deferred-VFS Notification, and PSP 14.0.x HDCP TA Follow-Up
 
-- **Status**: Planned (`0.3.0`)
+- **Status**: Accepted and Implemented (`0.3.0`; offline ASan+UBSan and Linux dual-chip `LATEBIND={0,1}` cross-build KPI checks verified; live macOS BootKC/AuxKC verification of dynamic GTT scaling and `IOBSD` matching notification remains **`UNTESTED / RELEASE-BLOCKING`**)
 - **Date**: 2026-12-18
-- **Repos**: `Garnet` (`src/garnet/src/amd/{garnet_submit_pure.h,garnet_vram_alloc.cpp,psp_ta.cpp}`, `src/garnet/src/{garnet_vfs_ready.h,webkit_mmap_hook.cpp,syskc_latebind.cpp}`)
+- **Repos**: `Garnet` (`src/garnet/src/amd/{garnet_submit_pure.h,garnet_vram_alloc.cpp,fw_vfs_loader.cpp,psp_ta.cpp}`, `src/garnet/src/{garnet_vfs_guard_pure.h,garnet_vfs_ready.h,GarnetDriver.hpp,GarnetDriverCore.cpp,webkit_mmap_hook.cpp,syskc_latebind.cpp}`, `src/garnet/tests/{native_s1c_test.cpp,webkit_mmap_hook_test.cpp,v030_kern_wire_test.cpp}`)
 
 ### Context
 - Raising `kGttCapMax` from `4 GiB` to `8 GiB` with `kGttHostImportReserve = 256 MiB` and gating early BootKC VFS reads on `garnet_vfs::root_mounted()` resolved multi-process GTT exhaustion on 16–32 GiB systems and eliminated pre-`bsd_init()` `vnode_open()` panics.
 - On 64 GiB+ workstations running concurrent browsers, video, and MLX workloads, a fixed `8 GiB` GTT ceiling is still tighter than macOS `IOAcceleratorFamily2`'s `max(512 MiB, round_up_1GiB(hw.memsize / 3))` wired-sysmem budget.
-- Deferred BootKC VFS work currently triggers via `syskc_latebind` / retry hooks rather than an explicit `IOBSD` resource publication callback.
-- Live RX 9060 XT testing of the `0.3.0` PSP 14.0.2 HDCP/DTM TA loader also showed that `psp_ta_load(DTM)` returns a valid 0-based `session_id == 0` (currently rejected by `validate_load_response`) and `ta_invoke(HDCP, cmd=0)` returns `0xFFFF0000` when `TaFwType::Asd` is not loaded beforehand.
+- Deferred BootKC VFS work previously triggered via `syskc_latebind` / retry hooks rather than an explicit `IOBSD` resource publication callback.
+- Live RX 9060 XT testing of the `0.3.0` PSP 14.0.2 HDCP/DTM TA loader also showed that `psp_ta_load(DTM)` returns a valid 0-based `session_id == 0` (previously rejected by `validate_load_response`) and `ta_invoke(HDCP, cmd=0)` returns `0xFFFF0000` when `TaFwType::Asd` is not loaded beforehand.
 
-### Planned Direction
-1. **Dynamic `hw.memsize / 3` global GTT ceiling**: Scale the global GTT cap dynamically from host RAM (`max(512 MiB, round_up_1GiB(physMem / 3))` with safety clamping) while retaining `kGttHostImportReserve = 256 MiB` for `n1c_bo_import_host` and userland per-process GTT recycle caps.
-2. **Deterministic `IOBSD` matching notification**: Register `IOService::addMatchingNotification(gIOPublishNotification, IOService::resourceMatching("IOBSD"), ...)` for deferred BootKC VFS work (`webkit_mmap_hook`, firmware VFS loader, watchdog strikes) while keeping `garnet_vfs::root_mounted()` (`"IOBSD"` + `vfs_rootvnode() != nullptr`) as the fail-closed guard.
+### Decision & Implementation
+1. **Dynamic `hw.memsize / 3` global GTT ceiling**: Replaced the fixed `8 GiB` clamp in `gtt_limits()` (`garnet_submit_pure.h`) with `max(512 MiB, round_up_1GiB(physMem / 3))`, bounded by `min(physMem / 2, 64 GiB)` (`6 / 11 / 22 / 43 / 64 GiB` on `16 / 32 / 64 / 128 / 256 GiB` hosts), while preserving `kGttHostImportReserve = 256 MiB` exclusively for writable `n1c_bo_import_host` and `kGttMaxBoMax = 1 GiB` per-BO sanity caps.
+2. **Deterministic `IOBSD` matching notification**: Registered `IOService::addMatchingNotification(gIOPublishNotification, IOService::resourceMatching("IOBSD"), ...)` in `GarnetDriver::setupIobsdNotifier()` (zero new SysKC undefs under `GARNET_BOOTKC_LATEBIND=1`), backed by freestanding `garnet_vfs::DeferredVfsState` (`garnet_vfs_guard_pure.h`) with mandatory `garnet_vfs::root_mounted()` fail-closed gating, atomic once-trigger deduplication, serialized `webkit_mmap_hook` lifecycle locking, `garnet_vfs::wait_iobsd_or_sleep_ms()` wakeup for external `fw_vfs_loader`, watchdog post-mount strike re-check, and single-remove/drained teardown in `stop()`, `free()`, and early `start()` failure exits.
 3. **PSP 14.0.x HDCP TA bring-up completion**: Implemented `psp_asd_initialize()` (`TaFwType::Asd` extraction + `PSPGfxCmd::LOAD_ASD`) and 0-based `session_id == 0` support (`kInvalidTaSessionId = 0xFFFFFFFFu`); live RX 9060 XT boot (`2026-12-18`, Navi 44 PSP `14.0.2`) verified `Garnet,PspAsdLoaded = Yes` with `Garnet,PspAsdSessionId = 0`. Live DTM/HDCP TA invocation, DP AUX / HDMI I2C HDCP 1.4/2.3 link encryption, Navi 48 PSP `14.0.3`, and S3 TA teardown remain **`UNTESTED / RELEASE-BLOCKING`**.
+
+---
+
+## 6. Per-Session Read-Only Shared Timeline Counter Page (`RDNA4N_MEM_TIMELINE_RO_PAGE = 0x80000004`)
+
+- **Status**: Accepted and Implemented (`0.3.0`; offline ASan+UBSan and Linux dual-chip cross-build verified; live macOS end-to-end verification remains **`UNTESTED / RELEASE-BLOCKING`**)
+- **Date**: 2026-12-18
+- **Repos**: `Garnet` (`src/garnet/src/GarnetNativeABI.h`, `src/garnet/src/amd/{session_seqno_page_pure.h,timeline_syncobj_pure.h,timeline_syncobj.{hpp,cpp},garnet_submit_internal.hpp,garnet_session_vm.cpp,garnet_vram_alloc.cpp}`, `src/garnet/tests/{kernel_tiers_test.cpp,v030_kern_wire_test.cpp}`)
+
+### Context
+Polling 64-bit timeline syncobj progress via `IOConnectCallMethod(RDNA4N_SEL_TIMELINE_QUERY)` (selector 48) incurs a Mach trap per query on hot Metal/Vulkan status checks, while directly exposing the global GPU writeback page would break per-session isolation.
+
+### Decision
+- Allocate one zeroed 4 KiB `rdna4n_timeline_ro_page_t` (`magic = 'GRTL'`, `version = 1`, `slot_count = 252`, exact `4096 B`) per `GarnetNativeClient` session in `n1c_open()`, mapped strictly `kIOMapReadOnly` via `clientMemoryForType(RDNA4N_MEM_TIMELINE_RO_PAGE = 0x80000004u)` while keeping `RDNA4N_MEM_BAR2_DOORBELL_DENY` (`0x80000002u`) and all unknown `0x8xxxxxxx` handles fail-closed (`kIOReturnNotPermitted`).
+- Bind active session timeline handles (`(handle - 1) % 252` preferred, linear probe fallback) with a strictly monotonic per-session 32-bit generation counter (`handle_gen = handle | (gen << 32)`):
+  - **Create/import**: store `value = initial_val` before release-storing `handle_gen`.
+  - **Signal/GPU completion/ring reset**: invalidate NBIF HDP 7.0 read cache strictly BEFORE atomic CAS monotonic publication (`value` never decreases).
+  - **Destroy/poison/drain**: release-store `handle_gen = 0` strictly BEFORE freeing the handle (and detach the page pointer inside `TimelineSyncobjManager::drainSession()` strictly BEFORE `n1c_close()` completes/releases the backing `IOBufferMemoryDescriptor`).
+- Preserve `RDNA4N_SEL_TIMELINE_QUERY` (selector 48) and `RDNA4N_SEL_TIMELINE_WAIT` (selector 50) 100% intact for backward compatibility, poisoned state inspection, and handles outside direct slot caching.
 
 ---
 
@@ -127,10 +146,125 @@ Diagnosing end-to-end display/compositor/video jitter requires measuring each fr
 
 ---
 
+## 7. Prefer 2 MiB Placement for Every Large VRAM Buffer
+
+- **Status**: Accepted (measured on RX 9060 XT)
+- **Date**: 2026-12-23
+- **Repos**: `Garnet` (`src/garnet/src/amd/{amdgpu_vram.h,garnet_submit_pure.h,garnet_vram_slab.cpp,garnet_vram_alloc.cpp}`)
+
+### Context
+Only buffers whose size was an exact multiple of 2 MiB were placed on a 2 MiB boundary. Any other large buffer usually started off one and was mapped with 4 KiB PTEs. Random GPU reads over such buffers were slower than over aligned ones by 2.15x at 64 MiB, 1.75x at 128 MiB, 1.74x at 256 MiB and 1.63x at 512 MiB.
+
+### Decision
+- Ask for 2 MiB placement for every range-allocated buffer of at least 2 MiB, without growing its size. If no span allows it, use the alignment the buffer needs.
+- A size that is not a multiple of 2 MiB leaves a gap. Those sizes stop asking once less than a fifth of the pool is free, because a buffer that no longer fits moves to system memory, which costs more than the TLB misses.
+- `garnet-align2m=0` restores the old placement.
+
+### Alternatives Considered
+- **Buddy allocator**: rejected in an allocation simulation, before any hardware run.
+- **Two-ended placement (small and large buffers from opposite ends)**: no advantage over preferred alignment in the same simulation, and more code.
+- **PTE fragments for the remaining 4 KiB mappings**: not implemented. Random reads over 512 separate 1 MiB buffers were 8% to 9% slower than over one buffer of the same span. `GarnetMetal` now places Private buffers of up to 1 MiB in its 4 MiB slabs (`GM_POOL_PRIVATE_SUBALLOC_MAX_BYTES`), which removes that gap without touching the page-table code. Mapped memory keeps the 256 KiB limit.
+
+### Consequences
+- The same probe measures 0.999x to 1.003x at all four sizes. Copy bandwidth matches the previous kernel when both are measured in the same state after a reboot.
+- A nearly full or fragmented pool still produces 4 KiB mappings.
+
+---
+
+---
+
+## 8. Queue Waits, Resets, Page-Table Rollback and SDMA Completion (`0.3.1`)
+
+### A 2-second wait is not a hang
+
+- **Decision**: A capped wait resets a queue only if the queue completed nothing for 2 seconds. Free, unmap, close and system sleep keep waiting for up to 30 seconds while work completes. Runtime power management does not.
+- **Why**: The old rule reset queues that were only long, dropped their jobs, and blamed whichever session was first in the queue.
+- **Cost**: Free, unmap and close hold the session lock while they wait, so other threads of the same program can be blocked for about 30 seconds in total, plus a few seconds of final waits. Other programs and the reset path do not need that lock.
+- **At the limit**: Unmap returns a timeout and changes nothing. Free returns busy and keeps the buffer until it is freed again or the session closes, because unmapping under a running job makes it fault. Close keeps all memory of the session until reboot.
+- **Rejected**: Quarantine and unmap on free at the limit. That was safe only while a timeout meant the queue had been reset.
+
+### Dropped jobs are recorded, not reported
+
+- **Decision**: A reset counts the jobs it dropped, in total and per session. Waits still report them as complete.
+- **Why**: Returning an error also reaches the window server and could end the login session.
+- **Not used**: `fAffectedByReset` in the accelerator kext. It is the return value of `affectedByHardwareReset()`, which the system's accelerator code can call, so writing it changes behaviour.
+
+### Unanswered queue requests keep their memory
+
+- **Decision**: A queue whose ADD_QUEUE was submitted but not answered keeps its backing and its slot until reboot, also at wake.
+- **Why**: No recorded reason supported the earlier release at wake, and the firmware may still act on the request.
+- **Cost**: One queue slot and its buffers per event.
+
+### Blocks of a failed mapping wait for the TLB flush
+
+- **Decision**: Hold the blocks off the free list, flush without `gVramPoolLock`, then free or quarantine them.
+- **Why**: The flush needs the GFXOFF guard (Rank 0), so it cannot start under `gVramPoolLock` (Rank 2).
+- **Rejected**: Taking the GFXOFF guard before every mapping. It would add cost to each successful map for a rare failure.
+- **Cost**: One TLB flush per failed mapping. A failed flush loses the new blocks (16 KiB each) until reboot, and up to three pages of the session's last block until it closes.
+
+### One last SDMA sequence number per slot
+
+- **Decision**: Sessions and the VMID pool keep the last job of each of the four slots.
+- **Why**: Each slot is first in, first out, so its last job covers all earlier ones. Slots are independent of each other.
+- **Rejected**: The contiguous watermark. It stops at the oldest unfinished job of any session, so one long copy would make every other session wait, time out on unmap, and hold its VMID.
+- **Cost**: Submit does one extra 8-byte store under a lock it already holds. No added lock, register access or wait. A session grows by 32 bytes and each VMID entry by about 32.
+
+### SDMA work that never finishes
+
+- **Decision**: If a queue does not drain when its session closes, its jobs count as running until their fence arrives, in practice until reboot. The slot, the ring and the session's memory are kept.
+- **Cost**: The rings then also count as busy, so the GPU no longer enters GFXOFF until reboot.
+- **Free**: Freeing a mapped buffer returns busy while SDMA runs. SDMA has no hang recovery of its own, so behind a stuck copy it stays busy until the session closes.
+
+### The VRAM pool lock and the VMID lock are never held together
+
+- **Decision**: The failed-clear path releases `gVramPoolLock` before it takes `gVmidLock`.
+- **Why**: VMID reuse takes the SDMA lock under `gVmidLock`, and SDMA ring allocation takes `gVramPoolLock` under the SDMA lock. A third nesting closes the circle.
+- **Evidence**: Source review of every nesting of the three locks. There is no regression test.
+
+---
+
+---
+
+## 9. Repeated Failed Boots Without Persistent NVRAM (`0.3.1`)
+
+- **Decision**: Acceleration stays off until the strike file on disk was read. An unreadable file closes acceleration for one boot after the timeout and leaves the count alone, so the next boot tries again.
+- **Decision**: Changing the driver, macOS or a garnet boot argument voids old disk strikes, so a repaired install is never kept parked.
+- **Decision**: Argument hashes are added per argument instead of sorting, which gives the same order independence without a sort buffer on the kernel stack.
+
+## 10. Power Loss After an Uncompleted Suspend (`0.3.1`)
+
+- **Decision**: Power loss without any saved state quarantines instead of cold re-initialising, because the VMID 0 page table is random then.
+- **Decision**: A suspend that cannot save user VRAM gives up the sessions and keeps the display. `garnet-s3-lossy=0` restores the refusal.
+- **Open**: Not tested on hardware, including how WindowServer reacts to losing its session.
+
+---
+
+## 11. Keep MMHUB/GFXHUB Hardware GART Contexts and DMCUB Resident Across S5 Shutdown
+
+- **Status**: Accepted and Implemented (`src/garnet/src/amd/amdgpu_init.cpp`)
+- **Date**: 2026-12-23
+- **Repos**: `Garnet` (`src/garnet/src/amd/amdgpu_init.cpp`, `src/garnet/src/GarnetDriverPmS3.cpp`)
+
+### Context
+During S5 shutdown, macOS keeps the primary OTG/HUBP console scanout live until `pci_s5_quiesce_device()`. Blanking the console in the shutdown path conflicts with shutdown UX and the primary display invariants (`INVARIANTS.md` §2). Disabling MMHUB/GFXHUB hardware GART contexts while HUBP is actively scanning produces continuous GPUVM/TLB faults and can wedge the shutdown sequence.
+
+### Decision
+- Keep MMHUB/GFXHUB hardware GART contexts and DMCUB resident during S5 suspend; do not disable them before `pci_s5_quiesce_device()`.
+- Accept the VFIO bus-reset trade-off: S5 shutdown is not a full device reset and does not leave MMHUB/GFXHUB contexts or DMCUB disabled for handoff. VFIO/guest assignment must rely on an explicit bus/function reset and rebind rather than assuming S5 teardown quiesced these blocks.
+
+### Consequences
+- Preserves live console scanout through S5 entry without GPUVM fault storms.
+- Reset or reassignment workflows must perform their own full hardware reset rather than reusing S5 shutdown state.
+
+---
+
 ## Change Log
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.
 - `2026-12-18`: Verified `PtShadowPool` live boot/churn, `Garnet,PspAsdLoaded = Yes (sid=0)` on Navi 44 PSP `14.0.2`, and added Decision 5 documenting the standalone `garnet-framepath` internal CLI profiler.
+- `2026-12-18`: Implemented Decision 4 dynamic `hw.memsize / 3` GTT scaling and deterministic BootKC `IOBSD` matching notification, and added Decision 6 documenting the per-session read-only shared timeline counter page (`0x80000004`).
+- `2026-12-23`: Added Decision 7 on preferred 2 MiB placement for large VRAM buffers and Decisions 8–10 for `0.3.1` queue/reset/watchdog/S3 behavior.
+- `2026-12-23`: Added Decision 11 documenting why S5 shutdown keeps MMHUB/GFXHUB hardware GART contexts and DMCUB resident before `pci_s5_quiesce_device()`, including the VFIO bus-reset trade-off.
 
 ## Sparse mapping publication and rollback
 

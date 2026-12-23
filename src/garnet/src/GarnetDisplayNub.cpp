@@ -3590,13 +3590,14 @@ void GarnetDisplayNub::publishHdcpStateProperties(IOService *fb) {
 void GarnetDisplayNub::syncSecondaryHdcpBinding(bool connected) {
 	if (!gNubLock) return;
 	uint32_t headIdx = 0u;
-	rdna4hdcp::DisplayBinding binding {};
+	garnet::dcn::hdcp_hw::HdcpHeadBinding binding {};
 	bool online = false;
+	bool headOnline = false;
 	IOService *fb = nullptr;
 	IOLockLock(gNubLock);
 	if (nub_owned_locked(this, &headIdx) && headIdx > 0u &&
 	    headIdx < garnet::dcn::hdcp_hw::kMaxHeads) {
-		online = fSnapValid && (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u);
+		headOnline = fSnapValid && (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u);
 		binding.otg        = fSnap.otg;
 		binding.dig        = fDig;
 		binding.link       = fLink;
@@ -3605,6 +3606,7 @@ void GarnetDisplayNub::syncSecondaryHdcpBinding(bool connected) {
 		binding.display_id = headIdx + 1u;
 		binding.transport  = fIsDp ? rdna4hdcp::LinkTransport::DisplayPortAux
 		                           : rdna4hdcp::LinkTransport::HdmiI2c;
+		binding.link_hdcp_cap = 1u;
 		if (fFb) {
 			fb = fFb;
 			fb->retain();
@@ -3615,8 +3617,15 @@ void GarnetDisplayNub::syncSecondaryHdcpBinding(bool connected) {
 		if (fb) fb->release();
 		return;
 	}
-	garnet::dcn::sharedDisplayHdcpController().bindHead(
-	    headIdx, binding, online && connected, /*isHpo=*/false, /*isFrl=*/false);
+	bool isHpo = false, isFrl = false;
+	(void)rdna4dcn::secondary_link_encoder_flags(headIdx, &isHpo, &isFrl);
+	online = headOnline && connected;
+	binding.phy_id          = binding.link;
+	binding.dio_output_id   = binding.link;
+	binding.dio_output_type = garnet::dcn::hdcp_hw::TaDtmDioOutputType::Direct;
+	binding.is_hpo          = isHpo;
+	binding.is_frl          = isFrl;
+	garnet::dcn::sharedDisplayHdcpController().bindHead(headIdx, binding, online);
 	publishHdcpStateProperties(fb);
 	if (fb) fb->release();
 }

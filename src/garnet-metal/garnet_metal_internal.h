@@ -645,6 +645,7 @@ typedef struct {
     uint32_t timestampValidBits;
     unsigned fsrSearchWave;
     BOOL depthClamp;
+    BOOL depthClipEnable;
     BOOL dualSrcBlend;
     BOOL fillModeNonSolid;
     BOOL indirectFirstInstance;
@@ -674,6 +675,7 @@ typedef struct {
     PFN_vkCmdSetPrimitiveRestartEnable cmdSetPrimitiveRestartEnable;
     PFN_vkCmdSetPolygonModeEXT cmdSetPolygonMode;
     PFN_vkCmdSetDepthClampEnableEXT cmdSetDepthClampEnable;
+    PFN_vkCmdSetDepthClipEnableEXT cmdSetDepthClipEnable;
     PFN_vkCmdSetDepthTestEnable cmdSetDepthTestEnable;
     PFN_vkCmdSetStencilOp cmdSetStencilOp;
     PFN_vkCmdSetLogicOpEXT cmdSetLogicOp;

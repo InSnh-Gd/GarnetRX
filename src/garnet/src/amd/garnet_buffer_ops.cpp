@@ -33,20 +33,24 @@ IOReturn ensure_buffer_ib_locked(Session *s) {
     }
 
     uint32_t ptRc = kOk;
+    PtMem mem{ s };
     {
         ScopedLock vp(gVramPoolLock);
-        PtMem mem{ s };
         const PtSnap snap = mem.snapshot();
         const uint64_t lf = leaf_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE, true, false, false);
         ptRc = pt_map(s->rootPa, kBufferIbVa, 1ull, pa_of_mc(a.gpu_va), lf, mem, false);
         if (ptRc != kOk) {
             pt_unmap(s->rootPa, kBufferIbVa, 1ull, mem);
             mem.rollback(snap, s->rootPa, kBufferIbVa, 1ull);
+            mem.hold_rollback();
             gCtx->gmc.vram_alloc.free(a);
             telemetry_v2_sync_vram(gCtx);
-            return static_cast<IOReturn>(ptRc);
         }
         storeFence();
+    }
+    if (ptRc != kOk) {
+        session_settle_rollback(s, mem);
+        return static_cast<IOReturn>(ptRc);
     }
 
     s->bufIbVram = a;
@@ -334,9 +338,21 @@ IOReturn ensure_clear_pt_locked() {
     return kIOReturnSuccess;
 }
 
+// The clear job may still be queued, so its command buffer and page table must stay as they
+// are. Leak them and let the next clear build new ones.
+void abandon_clear_pt_locked() {
+    gClearInited          = false;
+    gClearIbVram          = VRAMAllocation {};
+    gClearSess.rootPa     = 0ull;
+    gClearSess.nblk       = 0u;
+    gClearSess.ptPages    = 0u;
+    AMDGPU_LOG("native", "clear job unconfirmed: page table and command buffer retained");
+}
+
 IOReturn grab_clear_vmid(uint32_t *outVmid) {
     if (!outVmid) return kIOReturnBadArgument;
     *outVmid = 0u;
+    const uint64_t drainDeadlineNs = n1c_busy_drain_deadline();
     for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
         rdna4vmid::Grant grant {};
         rdna4vmid::Result gr = rdna4vmid::Result::Busy;
@@ -368,8 +384,7 @@ IOReturn grab_clear_vmid(uint32_t *outVmid) {
         // All pooled VMIDs busy: wait for current GFX submissions to retire and retry.
         const uint64_t target = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
         if (target > gfx_seq_read()) {
-            uint64_t ret = 0ull;
-            const IOReturn wrc = wait_gfx_seq(target, kWaitCapNs, &ret);
+            const IOReturn wrc = ring_drain(false, target, drainDeadlineNs);
             if (wrc != kIOReturnSuccess) return wrc;
         } else {
             IOSleep(1);
@@ -415,19 +430,26 @@ IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc) {
 
         // 1. Map this <=64 MiB chunk into the clear PT.
         uint32_t mapRc = kOk;
+        PtMem mapMem{ &gClearSess };
         {
             ScopedLock vp(gVramPoolLock);
-            PtMem mem{ &gClearSess };
-            const PtSnap snap = mem.snapshot();
-            mapRc = pt_map(gClearSess.rootPa, dstVa, chunkPages, pa, clearLf, mem, hugeOk);
+            const PtSnap snap = mapMem.snapshot();
+            mapRc = pt_map(gClearSess.rootPa, dstVa, chunkPages, pa, clearLf, mapMem, hugeOk);
             if (mapRc != kOk) {
-                pt_unmap(gClearSess.rootPa, dstVa, chunkPages, mem);
-                mem.rollback(snap, gClearSess.rootPa, dstVa, chunkPages);
+                pt_unmap(gClearSess.rootPa, dstVa, chunkPages, mapMem);
+                mapMem.rollback(snap, gClearSess.rootPa, dstVa, chunkPages);
+                mapMem.hold_rollback();
             } else {
                 storeFence();
             }
         }
         if (mapRc != kOk) {
+            // Without a VMID nothing walks this root, and the next bind flushes.
+            const bool flushed = (vmid == 0u) || (flush_vmid(vmid) == kIOReturnSuccess);
+            {
+                ScopedLock vp(gVramPoolLock);
+                mapMem.finish_rollback(flushed);
+            }
             finalRc = static_cast<IOReturn>(mapRc);
             break;
         }
@@ -454,10 +476,12 @@ IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc) {
             finalRc = flush_vmid(vmid);
         }
         if (finalRc != kIOReturnSuccess) {
-            ScopedLock vp(gVramPoolLock);
-            PtMem mem{ &gClearSess };
-            pt_unmap(gClearSess.rootPa, dstVa, chunkPages, mem);
-            storeFence();
+            {
+                ScopedLock vp(gVramPoolLock);
+                PtMem mem{ &gClearSess };
+                pt_unmap(gClearSess.rootPa, dstVa, chunkPages, mem);
+                storeFence();
+            }
             if (vmid != 0u) {
                 ScopedLock vl(gVmidLock);
                 gVmidPool.endSubmit(vmid);
@@ -471,8 +495,7 @@ IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc) {
         const IOReturn subRc = ring_submit_kernel(vmid, kBufferIbVa, nDw * 4u, &seq);
         IOReturn waitRc = subRc;
         if (subRc == kIOReturnSuccess) {
-            uint64_t retired = 0ull;
-            waitRc = wait_gfx_seq(seq, kWaitCapNs, &retired);
+            waitRc = ring_drain(false, seq, n1c_busy_drain_deadline());
         }
         if (waitRc != kIOReturnSuccess) {
             // Quarantine VMID on submit/wait timeout so no future session reuses an in-flight VMID.
@@ -481,6 +504,8 @@ IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc) {
                 PtMem mem{ &gClearSess };
                 pt_unmap(gClearSess.rootPa, dstVa, chunkPages, mem);
                 storeFence();
+            } else {
+                abandon_clear_pt_locked();
             }
             {
                 ScopedLock vl(gVmidLock);

@@ -18,6 +18,23 @@ struct GarnetCoreTestsRunner {
         }
     }
 
+    static func runDevelopmentMetalBundleTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let bundle = tempRoot.appendingPathComponent("dev-bundle/GarnetMetal.bundle")
+        let macOS = bundle.appendingPathComponent("Contents/MacOS")
+        try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
+        let executable = macOS.appendingPathComponent("GarnetMetal")
+        func accepted(_ environment: [String: String]) -> Bool {
+            (try? SystemDiskInstaller.requireReleaseMetalBundle(at: bundle, environment: environment)) != nil
+        }
+        try Data("release build".utf8).write(to: executable)
+        check("Release GarnetMetal.bundle is accepted", accepted([:]))
+        try Data("\0GARNET LOCK ORDER VIOLATION: fixture\0".utf8).write(to: executable)
+        check("Development GarnetMetal.bundle is refused", !accepted([:]))
+        check("GARNET_ALLOW_DEV_BUNDLE=1 accepts a development bundle",
+              accepted(["GARNET_ALLOW_DEV_BUNDLE": "1"]))
+    }
+
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -751,6 +768,7 @@ struct GarnetCoreTestsRunner {
         var kmutilLoaded = "org.garnet.driver\norg.garnet.hdau\norg.garnet.accel\norg.garnet.pcibarcompat\norg.garnet.smc"
         var foreignAuxKexts: [(bundleID: String, bundlePath: String)] = []
         var failKmutilCreate = false
+        var onKmutilCreate: (() -> Void)?
         var omitBundleIDsInKmutilCreate: Set<String> = []
         var failChmodPathSuffix: String? = nil
         var failGarnetTest = false
@@ -993,6 +1011,7 @@ struct GarnetCoreTestsRunner {
                     return CommandResult(exitCode: 0, stdout: kmutilLoaded, stderr: "")
                 }
                 if arguments.first == "create" {
+                    onKmutilCreate?()
                     if failKmutilCreate {
                         return CommandResult(exitCode: 1, stdout: "", stderr: "injected kmutil create error")
                     }
@@ -2138,6 +2157,10 @@ struct GarnetCoreTestsRunner {
         try fm.createDirectory(at: amfiDir, withIntermediateDirectories: true)
         try Data("lilu".utf8).write(to: liluDir.appendingPathComponent("Lilu"))
         try Data("amfi".utf8).write(to: amfiDir.appendingPathComponent("AMFIAnchor"))
+        // The baseline enables these, so they have to exist for it to come back unchanged.
+        for name in ["Lilu.kext", "VirtualSMC.kext", "Garnet.kext"] {
+            try writeESPKext(name, in: ocDir)
+        }
 
         let restRes = try OpenCoreValidator.restore(targetURL: efi16, backupURL: nil, stripOnly: false)
         let restoredSHA = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
@@ -2403,12 +2426,16 @@ struct GarnetCoreTestsRunner {
         let mockSelfCLI = tempRoot.appendingPathComponent("garnetctl")
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: mockSelfCLI)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockSelfCLI.path)
+        let strikeURL = sysRoot.appendingPathComponent(DiagnosticsManager.bootWatchdogDiskStrikeRelPath)
+        try Data("2\n".utf8).write(to: strikeURL)
         let instRes = try SystemDiskInstaller.install(
             payloadURL: fix.payloadDir,
             options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, selfContainedCLIURL: mockSelfCLI),
             env: env
         )
         check("Installer executed", instRes.executed && !instRes.vulkanICDInstalled)
+        check("Installer clears the disk watchdog strikes of the previous install",
+              !fm.fileExists(atPath: strikeURL.path))
         check("Installer removes retired com.garnet.native.plist, activate-native.sh, and publish-metal on upgrade",
               !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/LaunchDaemons/com.garnet.native.plist").path)
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/activate-native.sh").path)
@@ -6702,6 +6729,8 @@ struct GarnetCoreTestsRunner {
               && u30.contains("subsystem == \"org.garnet.metal\"")
               && u30.contains("IOAccelerator")
               && u30.contains("IOAccelDisplayPipe")
+              && u30.contains("IOAccelResource2")
+              && u30.contains("IOAccelMemoryMap")
               && u30.contains("IOFramebuffer")
               && u30.contains("userspace_watchdog"))
 
@@ -6715,6 +6744,8 @@ struct GarnetCoreTestsRunner {
               && b24.contains("process == \"ReportCrash\"")
               && b24.contains("Saved crash report")
               && b24.contains("IOAccelDisplayPipe")
+              && b24.contains("IOAccelResource2")
+              && b24.contains("IOAccelMemoryMap")
               && b24.contains("watchdog")
               && b24.contains("panic")
               && b24.contains("shutdownstall")
@@ -8463,6 +8494,342 @@ struct GarnetCoreTestsRunner {
         check("SystemDiskInstaller refuses symlinked destination GarnetZinkGLDriver.bundle", threwDstSymlink)
     }
 
+    static func runBaselineRotationTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        func readRoot(_ url: URL) throws -> [String: Any] {
+            try PropertyListSerialization.propertyList(from: Data(contentsOf: url), options: [], format: nil) as? [String: Any] ?? [:]
+        }
+        func serial(_ url: URL) throws -> String? {
+            ((try readRoot(url))["PlatformInfo"] as? [String: String])?["SystemSerialNumber"]
+        }
+        func setSerial(_ value: String, _ url: URL) throws {
+            var root = try readRoot(url)
+            root["PlatformInfo"] = ["SystemSerialNumber": value]
+            try writePlist(root, to: url)
+        }
+        func archives(_ dir: URL) -> [String] {
+            ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
+                .filter { $0.hasPrefix(OpenCoreValidator.baselineBackupFilename + ".") }.sorted()
+        }
+        func makeEFI(_ name: String) throws -> (oc: URL, cfg: URL, base: URL) {
+            let oc = tempRoot.appendingPathComponent(name + "/EFI/OC")
+            try fm.createDirectory(at: oc, withIntermediateDirectories: true)
+            let cfg = oc.appendingPathComponent("config.plist")
+            try writePlist(makeOCPlist(exts: [("Lilu.kext", true)], resizeApple: 0, resizeUefi: -1), to: cfg)
+            try setSerial("ORIGINAL", cfg)
+            return (oc, cfg, oc.appendingPathComponent(OpenCoreValidator.baselineBackupFilename))
+        }
+
+        // configure -> restore -> user edit -> configure -> restore keeps the edit.
+        let a = try makeEFI("efi-baseline-refresh")
+        _ = try OpenCoreValidator.configure(targetURL: a.cfg, mode: .modeSmall, payloadURL: nil)
+        _ = try OpenCoreValidator.restore(targetURL: a.cfg)
+        check("OC restore archives the baseline it used",
+              !fm.fileExists(atPath: a.base.path) && archives(a.oc).count == 1)
+        try setSerial("EDITED", a.cfg)
+        let edited = try Data(contentsOf: a.cfg)
+        _ = try OpenCoreValidator.configure(targetURL: a.cfg, mode: .modeSmall, payloadURL: nil)
+        _ = try OpenCoreValidator.restore(targetURL: a.cfg)
+        check("OC second configure/restore cycle returns to the user-edited config",
+              (try? Data(contentsOf: a.cfg)) == edited)
+
+        // Restored by other means (baseline left behind), then edited: baseline is rotated.
+        let b = try makeEFI("efi-baseline-stale")
+        let original = try Data(contentsOf: b.cfg)
+        _ = try OpenCoreValidator.configure(targetURL: b.cfg, mode: .modeSmall, payloadURL: nil)
+        try original.write(to: b.cfg)
+        try setSerial("EDITED", b.cfg)
+        let editedB = try Data(contentsOf: b.cfg)
+        _ = try OpenCoreValidator.configure(targetURL: b.cfg, mode: .modeSmall, payloadURL: nil)
+        check("OC configure refreshes a stale baseline and archives the old one",
+              (try? Data(contentsOf: b.base)) == editedB && archives(b.oc).count == 1
+              && (try? Data(contentsOf: b.oc.appendingPathComponent(archives(b.oc)[0]))) == original)
+
+        // Reconfiguring a configured install keeps the baseline, even when no
+        // Garnet kext or recovery tool entry was written (Small-BAR, no payload).
+        try setSerial("CONFIGURED-EDIT", b.cfg)
+        _ = try OpenCoreValidator.configure(targetURL: b.cfg, mode: .modeSmall, payloadURL: nil)
+        check("OC reconfigure of a configured install leaves the baseline unchanged",
+              (try? Data(contentsOf: b.base)) == editedB && archives(b.oc).count == 1)
+
+        // At most 3 archives.
+        for i in 0..<5 {
+            try original.write(to: b.cfg)
+            try setSerial("CYCLE-\(i)", b.cfg)
+            _ = try OpenCoreValidator.configure(targetURL: b.cfg, mode: .modeSmall, payloadURL: nil)
+        }
+        check("OC keeps at most 3 archived baselines",
+              archives(b.oc).count == 3 && (try? serial(b.base)) == "CYCLE-4")
+        check("OC strip-only removes the configured marker",
+              (try? { _ = try OpenCoreValidator.restore(targetURL: b.cfg, stripOnly: true)
+                    return try readRoot(b.cfg)["#Garnet"] == nil }()) == true)
+
+        // The migrator must not record a Garnet config as the baseline.
+        let m = try makeEFI("efi-baseline-migrator")
+        try writePlist(makeOCPlist(exts: [("Lilu.kext", true), ("Garnet.kext", true), ("GarnetPCIBarCompat.kext", true)]), to: m.cfg)
+        _ = try BootKCMigrationRunner.prepareESPRecoverySlot(configURL: m.cfg, payloadURL: nil)
+        let recorded = (((try readRoot(m.base))["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+        check("migrator strips Garnet entries before recording a baseline",
+              recorded.map { ($0["BundlePath"] as? String) ?? "" } == ["Lilu.kext"])
+
+        // A config that cannot be stripped is not recorded at all.
+        let u = try makeEFI("efi-baseline-migrator-bad")
+        try Data("not a plist".utf8).write(to: u.cfg)
+        let unparsed = try BootKCMigrationRunner.prepareESPRecoverySlot(configURL: u.cfg, payloadURL: nil)
+        check("migrator records no baseline when the config cannot be checked and says so",
+              !fm.fileExists(atPath: u.base.path) && unparsed.baselineNote?.contains("No pre-Garnet baseline") == true)
+
+    }
+
+    static func runRestoreMissingKextTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        func enabled(_ url: URL) throws -> [String: Bool] {
+            let root = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), options: [], format: nil) as? [String: Any] ?? [:]
+            let add = ((root["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+            return Dictionary(add.map { (($0["BundlePath"] as? String) ?? "", ($0["Enabled"] as? Bool) ?? false) },
+                              uniquingKeysWith: { a, _ in a })
+        }
+        let oc = tempRoot.appendingPathComponent("efi-restore-missing/EFI/OC")
+        try fm.createDirectory(at: oc, withIntermediateDirectories: true)
+        let cfg = oc.appendingPathComponent("config.plist")
+        let base = oc.appendingPathComponent(OpenCoreValidator.baselineBackupFilename)
+        try writeESPKext("Lilu.kext", in: oc)
+        try writeESPKext("NoExec.kext", in: oc, executable: false)
+        try writeESPKext("Codeless.kext", in: oc, executable: false)
+        try writePlist(makeOCPlist(
+            exts: [("Lilu.kext", true), ("Foo.kext", true), ("NoExec.kext", true), ("Codeless.kext", true), ("GarnetPCIBarCompat.kext", true)],
+            codelessKexts: ["Codeless.kext"], resizeApple: 0
+        ), to: base)
+        // Restore deletes this one, so the restored config must not enable it either.
+        try writeESPKext("GarnetPCIBarCompat.kext", in: oc, bundleID: "org.garnet.pcibarcompat")
+        try writePlist(makeOCPlist(), to: cfg)
+
+        let res = try OpenCoreValidator.restore(targetURL: cfg)
+        let state = try enabled(cfg)
+        check("OC restore disables baseline kexts that are absent from the ESP and reports them",
+              state == ["Lilu.kext": true, "Foo.kext": false, "NoExec.kext": false, "Codeless.kext": true, "GarnetPCIBarCompat.kext": false]
+              && res.disabledKexts == ["Foo.kext", "NoExec.kext", "GarnetPCIBarCompat.kext"],
+              detail: "\(state) \(res.disabledKexts)")
+
+        let explicit = oc.appendingPathComponent("mine.plist")
+        try writePlist(makeOCPlist(exts: [("Foo.kext", true)], resizeApple: 0), to: explicit)
+        let explicitRes = try OpenCoreValidator.restore(targetURL: cfg, backupURL: explicit)
+        check("OC restore applies the same check to an explicit backup",
+              explicitRes.disabledKexts == ["Foo.kext"] && (try? enabled(cfg)) == ["Foo.kext": false])
+
+        // A failure while deleting Garnet files puts the files and the config back.
+        guard geteuid() != 0 else { return }
+        let tools = oc.appendingPathComponent("Tools")
+        try fm.createDirectory(at: tools, withIntermediateDirectories: true)
+        try makeSyntheticPE32PlusEFI().write(to: tools.appendingPathComponent(OpenCoreValidator.recoverToolFilename))
+        try writeESPKext("GarnetPCIBarCompat.kext", in: oc, bundleID: "org.garnet.pcibarcompat")
+        try writePlist(makeOCPlist(), to: cfg)
+        let before = try Data(contentsOf: cfg)
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: tools.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tools.path) }
+        var message = ""
+        do { _ = try OpenCoreValidator.restore(targetURL: cfg, backupURL: explicit) } catch { message = "\(error)" }
+        check("OC restore rolls back config and EFI files when a removal fails",
+              message.contains("restored original") && !message.contains("INCOMPLETE")
+              && (try? Data(contentsOf: cfg)) == before
+              && fm.fileExists(atPath: oc.appendingPathComponent("Kexts/GarnetPCIBarCompat.kext/Contents/MacOS/GarnetPCIBarCompat").path),
+              detail: message)
+    }
+
+    private static func writeESPKext(
+        _ name: String, in oc: URL, bundleID: String = "test.kext", executable: Bool = true
+    ) throws {
+        let fm = FileManager.default
+        let contents = oc.appendingPathComponent("Kexts/\(name)/Contents")
+        try fm.createDirectory(at: contents.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
+        try writePlist(["CFBundleIdentifier": bundleID], to: contents.appendingPathComponent("Info.plist"))
+        if executable {
+            let stem = (name as NSString).deletingPathExtension
+            try Data("x".utf8).write(to: contents.appendingPathComponent("MacOS/\(stem)"))
+        }
+    }
+
+    static func runVaultRefusalTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("efi-vault")
+        let oc = root.appendingPathComponent("EFI/OC")
+        try fm.createDirectory(at: oc, withIntermediateDirectories: true)
+        let cfg = oc.appendingPathComponent("config.plist")
+        try writePlist(makeOCPlist(), to: cfg)
+        try writePlist(makeOCPlist(), to: oc.appendingPathComponent(OpenCoreValidator.baselineBackupFilename))
+        try writeESPKext("GarnetPCIBarCompat.kext", in: oc, bundleID: "org.garnet.pcibarcompat")
+        try Data("vault".utf8).write(to: oc.appendingPathComponent("vault.plist"))
+        let payload = tempRoot.appendingPathComponent("vault-payload")
+        try fm.createDirectory(at: payload.appendingPathComponent("optional"), withIntermediateDirectories: true)
+        try makeSyntheticPE32PlusEFI().write(to: payload.appendingPathComponent("optional/GarnetRecover.efi"))
+
+        func snapshot() -> [String: Data] {
+            var files: [String: Data] = [:]
+            for case let rel as String in fm.enumerator(atPath: oc.path)! {
+                files[rel] = (try? Data(contentsOf: oc.appendingPathComponent(rel))) ?? Data()
+            }
+            return files
+        }
+        let before = snapshot()
+        let env = HostEnvironment(sysRoot: tempRoot.appendingPathComponent("vault-sysroot"))
+        let entries: [(String, () throws -> Void)] = [
+            ("power options", { _ = try OpenCoreValidator.setPowerOptions(targetURL: cfg, powerOptions: .init()) }),
+            ("display options", { _ = try OpenCoreValidator.setDisplayOptions(targetURL: cfg, displayOptions: .init()) }),
+            ("multi-display", { _ = try OpenCoreValidator.setMultiDisplay(targetURL: cfg, enabled: false) }),
+            ("BootKC SIP", { _ = try OpenCoreValidator.setBootKCSipFsMode(targetURL: cfg, unlockFs: true) }),
+            ("configure", { _ = try OpenCoreValidator.configure(targetURL: cfg, mode: .modeSmall, payloadURL: nil) }),
+            ("restore", { _ = try OpenCoreValidator.restore(targetURL: cfg) }),
+            ("strip-only restore", { _ = try OpenCoreValidator.restore(targetURL: cfg, stripOnly: true) }),
+            ("recovery slot", { _ = try BootKCMigrationRunner.prepareESPRecoverySlot(configURL: cfg, payloadURL: payload) }),
+            ("stage BootKC", { _ = try BootKCMigrationRunner.stageBootKC(configURL: cfg, payloadURL: payload, allowNonRootSandbox: true, env: env) }),
+            ("tighten SIP", { _ = try BootKCMigrationRunner.tightenFullSIP(configURL: cfg, allowNonRootSandbox: true, env: env) }),
+            ("export recovery tool", { _ = try SystemDiskInstaller.exportRecoverEFI(fromPayload: payload, toDestination: oc.appendingPathComponent("Tools")) })
+        ]
+        for (name, entry) in entries {
+            var message = ""
+            do { try entry() } catch { message = "\(error)" }
+            check("vaulted OpenCore: \(name) refuses and changes nothing",
+                  message.contains("vault.plist") && snapshot() == before, detail: message)
+        }
+        let report = try OpenCoreValidator.validate(configURL: cfg, mode: .full)
+        check("vaulted OpenCore: validate reports an error",
+              !report.valid && report.findings.contains { $0.keyPath == "EFI/OC/vault.plist" && $0.severity == .error })
+    }
+
+    static func runRecoveryUninstallSIPTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let sysRoot = tempRoot.appendingPathComponent("recovery-uninstall-sip")
+        let bundle = sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents")
+        let support = sysRoot.appendingPathComponent("Library/Application Support/Garnet/native")
+        try fm.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        try Data("m".utf8).write(to: bundle.appendingPathComponent("Info.plist"))
+        try Data("m".utf8).write(to: support.appendingPathComponent("MANIFEST.txt"))
+        let fullSIP = SIPStatusInfo(
+            csrActiveConfigHex: "00000000", csrValue: 0, kextSigningDisabled: false,
+            fsProtectionsDisabled: false, readyForAuxKC: false, bootArgs: nil, detail: "full SIP")
+        let env = HostEnvironment(sysRoot: sysRoot)
+        func options(dryRun: Bool) -> UninstallOptions {
+            UninstallOptions(dryRun: dryRun, allowNonRootSandbox: true, skipRecoveryDaemonBootout: true,
+                             skipRestrictedBundles: true, sipStatus: fullSIP)
+        }
+        let plan = try SystemDiskInstaller.uninstall(options: options(dryRun: true), env: env)
+        check("recovery uninstall under Full SIP plans around protected bundles",
+              plan.residualPaths == ["/Library/GPUBundles/GarnetMetal.bundle"]
+              && !plan.removedPaths.contains("/Library/GPUBundles/GarnetMetal.bundle"))
+        let res = try SystemDiskInstaller.uninstall(options: options(dryRun: false), env: env)
+        check("recovery uninstall under Full SIP removes the rest and lists what stays",
+              res.residualPaths == ["/Library/GPUBundles/GarnetMetal.bundle"]
+              && fm.fileExists(atPath: bundle.appendingPathComponent("Info.plist").path)
+              && !fm.fileExists(atPath: support.appendingPathComponent("MANIFEST.txt").path)
+              && res.message.contains("/Library/GPUBundles/GarnetMetal.bundle"))
+    }
+
+    static func runMissingForeignKextTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let sysRoot = tempRoot.appendingPathComponent("missing-foreign")
+        try fm.createDirectory(at: sysRoot, withIntermediateDirectories: true)
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let fix = try buildSyntheticKCsAndPayload(root: sysRoot, iopciData: iopci)
+        let mock = MockCommandRunner()
+        mock.foreignAuxKexts = [("com.example.gone", "/Library/Extensions/Gone.kext")]
+        let env = HostEnvironment(sysRoot: sysRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: mock, effectiveUID: 501)
+
+        var installError = ""
+        let kcDir = sysRoot.appendingPathComponent("Library/KernelCollections")
+        try fm.createDirectory(at: kcDir, withIntermediateDirectories: true)
+        try Data("aux".utf8).write(to: kcDir.appendingPathComponent("AuxiliaryKernelExtensions.kc"))
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: fix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true),
+                env: env)
+        } catch { installError = "\(error)" }
+        check("install names a missing third-party AuxKC kext and what to do",
+              installError.contains("com.example.gone") && installError.contains("/Library/Extensions/Gone.kext")
+              && installError.contains("Reinstall"))
+
+        let garnetKext = sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext/Contents")
+        try fm.createDirectory(at: garnetKext, withIntermediateDirectories: true)
+        try Data("k".utf8).write(to: garnetKext.appendingPathComponent("Info.plist"))
+        var message = ""
+        do {
+            message = try SystemDiskInstaller.uninstall(
+                options: UninstallOptions(dryRun: false, allowNonRootSandbox: true), env: env).message
+        } catch { message = "threw: \(error)" }
+        check("uninstall goes ahead past a missing third-party AuxKC kext and says so",
+              !message.hasPrefix("threw") && message.contains("com.example.gone")
+              && !fm.fileExists(atPath: garnetKext.path))
+    }
+
+    static func runIncompleteRollbackTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let sysRoot = tempRoot.appendingPathComponent("incomplete-rollback")
+        try fm.createDirectory(at: sysRoot, withIntermediateDirectories: true)
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let fix = try buildSyntheticKCsAndPayload(root: sysRoot, iopciData: iopci)
+        let mock = MockCommandRunner()
+        let env = HostEnvironment(sysRoot: sysRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: mock, effectiveUID: 501)
+        func options(free: Int64? = nil) -> InstallOptions {
+            InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false,
+                           allowNonRootSandbox: true, availableBytes: free)
+        }
+        let installedKext = sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext")
+
+        var spaceError = ""
+        do { _ = try SystemDiskInstaller.install(payloadURL: fix.payloadDir, options: options(free: 1024), env: env) }
+        catch { spaceError = "\(error)" }
+        check("install refuses when backups and new files do not fit",
+              spaceError.contains("free space") && !fm.fileExists(atPath: installedKext.path))
+
+        // Make one installed item impossible to restore, then fail the AuxKC build.
+        mock.failKmutilCreate = true
+        mock.onKmutilCreate = {
+            try? fm.removeItem(at: installedKext)
+            try? fm.createSymbolicLink(at: installedKext, withDestinationURL: tempRoot)
+        }
+        var failure = ""
+        do { _ = try SystemDiskInstaller.install(payloadURL: fix.payloadDir, options: options(), env: env) }
+        catch { failure = "\(error)" }
+        let backups = (try? fm.contentsOfDirectory(atPath: sysRoot.appendingPathComponent(String(GarnetPaths.backupsDir.dropFirst())).path)) ?? []
+        check("failed rollback is reported as incomplete, with the path and the backup directory",
+              failure.contains("INCOMPLETE ROLLBACK") && !failure.contains("rolled back")
+              && failure.contains("Garnet.kext") && failure.contains("injected kmutil create error")
+              && backups.contains { $0.hasPrefix("keep-install-") && failure.contains($0) })
+    }
+
+    static func runElevatedCLITests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let dir = tempRoot.appendingPathComponent("elevated cli")
+        let staging = dir.appendingPathComponent("staging")
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        let cli = dir.appendingPathComponent("garnetctl")
+        try Data("#!/bin/sh\necho \"ran $0 [$1] [$2]\"\nexit 7\n".utf8).write(to: cli)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        let digest = try PayloadVerifier.sha256Hex(fileURL: cli)
+        func run(_ expected: String) -> CommandResult {
+            ProcessCommandRunner().run("/bin/sh", arguments: ["-c", ElevatedCLI.shellCommand(
+                cliPath: cli.path, expectedSHA256: expected,
+                arguments: ["it's", "$(echo no)"], stagingParent: staging.path)])
+        }
+        func leftovers() -> Int { (try? fm.contentsOfDirectory(atPath: staging.path).count) ?? -1 }
+
+        let ok = run(digest)
+        check("elevated CLI runs a private copy with its arguments intact and removes it",
+              ok.exitCode == 7 && ok.stdout.contains("ran \(staging.path)/garnetctl.")
+              && ok.stdout.contains("[it's] [$(echo no)]") && leftovers() == 0)
+
+        try Data("#!/bin/sh\necho swapped\n".utf8).write(to: cli)
+        let swapped = run(digest)
+        check("elevated CLI refuses a garnetctl that no longer matches its digest",
+              swapped.exitCode != 0 && !swapped.stdout.contains("swapped")
+              && swapped.stderr.contains("changed since") && leftovers() == 0)
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -8476,6 +8843,13 @@ struct GarnetCoreTestsRunner {
             try runMachOAndPreflightTests(tempRoot: tempRoot)
             try runOpenCoreValidatorTests(tempRoot: tempRoot)
             try runOpenCoreConfigureTests(tempRoot: tempRoot)
+            try runBaselineRotationTests(tempRoot: tempRoot)
+            try runRestoreMissingKextTests(tempRoot: tempRoot)
+            try runVaultRefusalTests(tempRoot: tempRoot)
+            try runRecoveryUninstallSIPTests(tempRoot: tempRoot)
+            try runMissingForeignKextTests(tempRoot: tempRoot)
+            try runIncompleteRollbackTests(tempRoot: tempRoot)
+            try runElevatedCLITests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runSIP0003AndRebuildAuxTests(tempRoot: tempRoot)
             try runBootKCFullSIPTests(tempRoot: tempRoot)
@@ -8483,6 +8857,7 @@ struct GarnetCoreTestsRunner {
             try runPowerFeatureTests(tempRoot: tempRoot)
             try runMultiDisplayTests(tempRoot: tempRoot)
             try runDisplayOptionsTests(tempRoot: tempRoot)
+            try runDevelopmentMetalBundleTests(tempRoot: tempRoot)
             try runDiagnosticsProcessAndTraceTests(tempRoot: tempRoot)
             try runDiagnosticsProvenanceAndRecoveryTests(tempRoot: tempRoot)
             try runDiagnosticsTimeoutTests(tempRoot: tempRoot)

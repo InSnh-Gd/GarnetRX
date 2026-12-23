@@ -97,8 +97,8 @@ constexpr MemoryCapsSnap derive_memory_caps(uint64_t realVramBytes,
 constexpr uint64_t kGttCapLegacy      = 512ull << 20;
 constexpr uint64_t kGttMaxBoLegacy    = 64ull << 20;
 constexpr uint64_t kGttCap            = kGttCapLegacy;
-constexpr uint64_t kGttHostReserve    = 2ull << 30;
-constexpr uint64_t kGttCapMax         = 8ull << 30;
+constexpr uint64_t kGttCapRoundUnit   = 1ull << 30;
+constexpr uint64_t kGttCapMax         = 64ull << 30;
 constexpr uint64_t kGttMaxBoMax       = 1ull << 30;
 constexpr uint64_t kGttHostImportReserve = 256ull << 20;
 constexpr uint64_t kPtCap             = 32ull << 20;
@@ -206,6 +206,17 @@ constexpr uint64_t bo_alloc_align(uint64_t size, uint64_t reqAlign, bool hugepag
     return reqAlign;
 }
 
+// Placement preferred for a range-allocated BO, so that its 2 MiB pages can be mapped as huge pages
+// whatever its size is. Not a requirement: a fragmented pool still serves the BO at reqAlign.
+// A size that is not a multiple of 2 MiB leaves a gap, and a BO that no longer fits falls back to
+// system memory, so those sizes stop asking once less than a fifth of the pool is free.
+constexpr uint64_t bo_place_align(uint64_t size, uint64_t reqAlign, uint64_t poolFree, uint64_t poolSize,
+                                  bool align2mOn) {
+    if (!align2mOn || size < kHuge2mBytes || reqAlign >= kHuge2mBytes) return reqAlign;
+    const bool leavesGap = (size & (kHuge2mBytes - 1ull)) != 0ull;
+    return leavesGap && poolFree < poolSize / 5ull ? reqAlign : kHuge2mBytes;
+}
+
 // ---- Seqno ring tagging (bit 62 = Compute, bit 61 = VCN) -------------------
 constexpr bool seq_is_compute(uint64_t seq) {
     return seq != RDNA4N_SEQ_LAST &&
@@ -244,12 +255,20 @@ struct GttLimits {
     uint64_t maxBo;
 };
 
+// Scale global GTT cap dynamically from host physical RAM as
+// max(512 MiB, round_up_1GiB(physMem / 3)), bounded by min(physMem / 2, 64 GiB)
+// so 64/128 GiB workstations are never artificially clamped at 8 GiB while
+// small-RAM hosts never wire more than half of physical memory.
 constexpr GttLimits gtt_limits(uint64_t physMemBytes, bool ws) {
     (void)ws;
     if (physMemBytes == 0ull) return GttLimits{ kGttCapLegacy, kGttMaxBoLegacy };
-    const uint64_t eff = physMemBytes > kGttHostReserve ? (physMemBytes - kGttHostReserve) : 0ull;
-    uint64_t cap = (eff / 4ull) & ~(kHuge2mBytes - 1ull);
-    if (cap < kGttCapLegacy) cap = eff >= kGttCapLegacy ? kGttCapLegacy : (eff & ~(kHuge2mBytes - 1ull));
+    const uint64_t third = physMemBytes / 3ull;
+    uint64_t cap = (third > 0ull)
+                       ? ((((third - 1ull) / kGttCapRoundUnit) + 1ull) * kGttCapRoundUnit)
+                       : 0ull;
+    if (cap < kGttCapLegacy) cap = kGttCapLegacy;
+    const uint64_t halfCap = (physMemBytes / 2ull) & ~(kHuge2mBytes - 1ull);
+    if (cap > halfCap)       cap = halfCap;
     if (cap > kGttCapMax)    cap = kGttCapMax;
     uint64_t maxBo = (cap / 2ull) & ~(kHuge2mBytes - 1ull);
     if (maxBo < kGttMaxBoLegacy) maxBo = cap >= kGttMaxBoLegacy ? kGttMaxBoLegacy : cap;
@@ -1561,6 +1580,27 @@ inline bool hang_latch_wait(Hang &h) {
     if (h.hung) return false;
     h.hung = true;
     return true;
+}
+
+// A wait that reached its cap: true only when the ring completed nothing for kHangNs.
+// A ring that is still finishing jobs is busy, not hung, and must not be reset.
+inline bool wait_cap_stalled(Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowNs) {
+    if (h.tProgress == 0ull) h.tProgress = nowNs;
+    hang_note(h, retired, emitted, nowNs);
+    return retired < emitted && (h.hung || hang_expired(h, retired, emitted, nowNs));
+}
+
+// Longest time a free, unmap, close or suspend keeps waiting for a ring that makes progress.
+constexpr uint64_t kBusyDrainCapNs = 30000000000ull;
+
+// With the longer wait turned off (garnet-busy-drain=0) callers give up after one capped wait.
+constexpr uint64_t busy_drain_deadline(bool enabled, uint64_t nowNs) {
+    return enabled ? nowNs + kBusyDrainCapNs : 0ull;
+}
+
+constexpr bool busy_drain_continues(uint64_t retired, uint64_t target, bool mayWait,
+                                    uint64_t nowNs, uint64_t deadlineNs) {
+    return mayWait && retired < target && nowNs < deadlineNs;
 }
 
 constexpr uint32_t hang_rc(bool alreadyHung, bool detectedNow) {

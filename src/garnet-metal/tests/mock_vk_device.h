@@ -49,6 +49,8 @@ typedef struct {
     bool            omit_rt_maint1;
     bool            disable_rt_maint1_feat;
     bool            omit_eds3_sample_locations;
+    bool            omit_depth_clip_enable;
+    bool            omit_eds3_depth_clip_enable;
     bool            expose_lazy_mem_type;
     bool            expose_video_queues;
     const char     *proc_name;
@@ -93,6 +95,8 @@ typedef struct {
     uint32_t        last_rep_comp_enabled;
     uint32_t        last_rt_maint1_enabled;
     uint32_t        last_rt_trace_indirect2_enabled;
+    uint32_t        last_depth_clip_enabled;
+    uint32_t        last_eds3_depth_clip_enabled;
     uint32_t        last_enabled_ext_count;
     char            last_enabled_exts[96][64];
     uint32_t        unaligned_fill_errors;
@@ -119,6 +123,8 @@ typedef struct {
     uint32_t        last_bind_shader_count;
     uint32_t        eds3_polygon_mode_calls;
     uint32_t        eds3_depth_clamp_calls;
+    uint32_t        eds3_depth_clip_calls;
+    VkBool32        last_eds3_depth_clip_enable;
     uint32_t        eds3_blend_en_calls;
     uint32_t        eds3_blend_eq_calls;
     uint32_t        eds3_write_mask_calls;

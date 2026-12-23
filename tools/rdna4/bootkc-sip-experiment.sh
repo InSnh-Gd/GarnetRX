@@ -403,12 +403,15 @@ if [ "$CMD" = preflight ]; then
     if [ -n "$ESP_MOUNT" ]; then
         local_base="$ESP_MOUNT/EFI/OC/config.plist.garnet-pre-garnet"
         local_rec="$ESP_MOUNT/EFI/OC/Tools/GarnetRecover.efi"
-        if [ -f "$local_base" ] && [ ! -L "$local_base" ]; then
+        esp_probe=$(run_target "esp=$(printf '%q' "$ESP_MOUNT")
+if [ -f \"\$esp/EFI/OC/config.plist.garnet-pre-garnet\" ] && [ ! -L \"\$esp/EFI/OC/config.plist.garnet-pre-garnet\" ]; then echo BASE_PRESENT; else echo BASE_MISSING; fi
+if [ -f \"\$esp/EFI/OC/Tools/GarnetRecover.efi\" ] && [ ! -L \"\$esp/EFI/OC/Tools/GarnetRecover.efi\" ]; then echo REC_PRESENT; else echo REC_MISSING; fi" || true)
+        if printf '%s\n' "$esp_probe" | grep -qx 'BASE_PRESENT'; then
             record_verdict PASS "ESP Baseline Backup" "present at $local_base"
         else
             record_verdict WARN "ESP Baseline Backup" "config.plist.garnet-pre-garnet not found under $ESP_MOUNT/EFI/OC/"
         fi
-        if [ -f "$local_rec" ] && [ ! -L "$local_rec" ]; then
+        if printf '%s\n' "$esp_probe" | grep -qx 'REC_PRESENT'; then
             record_verdict PASS "GarnetRecover.efi" "present at $local_rec"
         else
             record_verdict FAIL "GarnetRecover.efi" "missing at $local_rec"

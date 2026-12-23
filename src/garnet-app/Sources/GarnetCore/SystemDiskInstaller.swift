@@ -13,6 +13,8 @@ public struct InstallOptions: Sendable {
     public let selfContainedCLIURL: URL?
     public let allowExperimentalNavi48: Bool
     public let installMode: OpenCoreInstallMode
+    /// Free bytes on the system volume to assume; nil asks the volume.
+    public let availableBytes: Int64?
 
     public init(
         installVulkanICD: Bool = true,
@@ -21,8 +23,10 @@ public struct InstallOptions: Sendable {
         allowNonRootSandbox: Bool = false,
         selfContainedCLIURL: URL? = nil,
         allowExperimentalNavi48: Bool = false,
-        installMode: OpenCoreInstallMode = .auxkc
+        installMode: OpenCoreInstallMode = .auxkc,
+        availableBytes: Int64? = nil
     ) {
+        self.availableBytes = availableBytes
         self.installVulkanICD = installVulkanICD
         self.dryRun = dryRun
         self.verifyCodeSignatures = verifyCodeSignatures
@@ -43,13 +47,22 @@ public struct UninstallOptions: Sendable {
     public let dryRun: Bool
     public let allowNonRootSandbox: Bool
     public let skipRecoveryDaemonBootout: Bool
+    /// With Filesystem Protections on, leave /Library/GPUBundles in place and remove the rest
+    /// instead of failing. For the recovery daemon, which has no one to show an error to.
+    public let skipRestrictedBundles: Bool
+    /// SIP state to assume; nil reads the host's (only meaningful on the live system).
+    public let sipStatus: SIPStatusInfo?
 
     public init(
         removeDenylist: Bool = false,
         dryRun: Bool = false,
         allowNonRootSandbox: Bool = false,
-        skipRecoveryDaemonBootout: Bool = false
+        skipRecoveryDaemonBootout: Bool = false,
+        skipRestrictedBundles: Bool = false,
+        sipStatus: SIPStatusInfo? = nil
     ) {
+        self.skipRestrictedBundles = skipRestrictedBundles
+        self.sipStatus = sipStatus
         self.removeDenylist = removeDenylist
         self.dryRun = dryRun
         self.allowNonRootSandbox = allowNonRootSandbox
@@ -127,6 +140,8 @@ public struct UninstallPlanResult: Codable, Equatable, Sendable {
     public let executed: Bool
     public let dryRun: Bool
     public let removedPaths: [String]
+    /// SIP-protected paths left in place because `skipRestrictedBundles` was set.
+    public let residualPaths: [String]
     public let preservedDenylist: Bool
     public let preservedForeignAuxKexts: [AuxKCForeignKext]
     public let auxKCRemoved: Bool
@@ -166,6 +181,7 @@ public enum SystemInstallError: Error, CustomStringConvertible {
     case symlinkRefused(String)
     case kmutilFailed(String)
     case transactionFailed(String)
+    case rollbackIncomplete(String)
 
     public var description: String {
         switch self {
@@ -175,6 +191,7 @@ public enum SystemInstallError: Error, CustomStringConvertible {
         case .symlinkRefused(let m): return "Refusing symbolic-link target path: \(m)"
         case .kmutilFailed(let m): return "AuxKC rebuild/verification failed: \(m)"
         case .transactionFailed(let m): return "System disk transaction failed (rolled back): \(m)"
+        case .rollbackIncomplete(let m): return "System disk transaction failed, INCOMPLETE ROLLBACK: \(m)"
         }
     }
 }
@@ -335,16 +352,17 @@ public enum SystemDiskInstaller {
 
     private static func inspectAuxKCState(
         env: HostEnvironment,
-        allowUnreadableInDryRun: Bool = false
-    ) throws -> (hasGarnetOrRetired: Bool, foreignKexts: [AuxKCForeignKext]) {
+        allowUnreadableInDryRun: Bool = false,
+        skipMissingForeign: Bool = false
+    ) throws -> (hasGarnetOrRetired: Bool, foreignKexts: [AuxKCForeignKext], missingForeign: [AuxKCForeignKext]) {
         let auxURL = env.url(forSystemPath: auxKCPath)
         let fm = FileManager.default
         guard fm.fileExists(atPath: auxURL.path) else {
-            return (false, [])
+            return (false, [], [])
         }
         try assertNotSymlink(url: auxURL)
         if allowUnreadableInDryRun && env.effectiveUID != 0 && env.sysRoot.path == "/" && !fm.isReadableFile(atPath: auxURL.path) {
-            return (false, [])
+            return (false, [], [])
         }
 
         let inspectRes = env.runner.run("/usr/bin/kmutil", [
@@ -352,7 +370,7 @@ public enum SystemDiskInstaller {
         ])
         if inspectRes.exitCode != 0 {
             if allowUnreadableInDryRun && env.effectiveUID != 0 {
-                return (false, [])
+                return (false, [], [])
             }
             throw SystemInstallError.kmutilFailed("kmutil inspect \(auxURL.path) exited \(inspectRes.exitCode): \(inspectRes.stderr)")
         }
@@ -361,6 +379,7 @@ public enum SystemDiskInstaller {
         var hasGarnetOrRetired = false
         var result: [AuxKCForeignKext] = []
         var seenIDs: Set<String> = []
+        var missing: [AuxKCForeignKext] = []
         for (bundleID, bundlePath) in entries {
             if ourAuxKCBundleIDs.contains(bundleID) {
                 hasGarnetOrRetired = true
@@ -370,12 +389,16 @@ public enum SystemDiskInstaller {
             let resolvedURL = resolveForeignKextURL(bundlePath, env: env)
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: resolvedURL.path, isDirectory: &isDir), isDir.boolValue else {
-                throw SystemInstallError.kmutilFailed("Foreign AuxKC kext missing or not a directory: \(bundleID) at \(bundlePath)")
+                if skipMissingForeign {
+                    missing.append(AuxKCForeignKext(bundleID: bundleID, bundlePath: bundlePath))
+                    continue
+                }
+                throw SystemInstallError.kmutilFailed("Foreign AuxKC kext missing or not a directory: \(bundleID) at \(bundlePath). Reinstall that kext at this path, then try again; uninstalling Garnet works without it.")
             }
             try assertNotSymlink(url: resolvedURL)
             result.append(AuxKCForeignKext(bundleID: bundleID, bundlePath: bundlePath))
         }
-        return (hasGarnetOrRetired, result)
+        return (hasGarnetOrRetired, result, missing)
     }
 
     public static func inspectAuxKCForeignKexts(env: HostEnvironment, allowUnreadableInDryRun: Bool = false) throws -> [AuxKCForeignKext] {
@@ -544,6 +567,22 @@ public enum SystemDiskInstaller {
         }
         let detected = detectInstalledMode(env: env)
         return (barMode, detected, detected == .bootkc)
+    }
+
+    /// Refuses a GarnetMetal.bundle built without RDNA4_RELEASE=1: it keeps lock-order checks
+    /// that abort() the host process, WindowServer included. Their message identifies the build.
+    public static func requireReleaseMetalBundle(
+        at bundle: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
+        let executable = bundle.appendingPathComponent("Contents/MacOS/GarnetMetal")
+        // A missing executable is left to the code-signature verification.
+        guard FileManager.default.fileExists(atPath: executable.path) else { return }
+        let data = try Data(contentsOf: executable, options: .mappedIfSafe)
+        guard data.range(of: Data("GARNET LOCK ORDER VIOLATION".utf8)) != nil,
+              environment["GARNET_ALLOW_DEV_BUNDLE"] != "1" else { return }
+        throw SystemInstallError.payloadInvalid(
+            "GarnetMetal.bundle is a development build (no RDNA4_RELEASE=1); rebuild it, or set GARNET_ALLOW_DEV_BUNDLE=1 to install it anyway")
     }
 
     /// Recursively strips `com.apple.quarantine` extended attributes without following symlinks
@@ -1258,12 +1297,20 @@ public enum SystemDiskInstaller {
             throw SystemInstallError.payloadInvalid("GarnetMetal.bundle missing after extracting tarball")
         }
         stripQuarantineXattr(at: stagedMetal)
+        try requireReleaseMetalBundle(at: stagedMetal)
         if useSigVerify {
             let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedMetal.path])
             if cs.exitCode != 0 {
                 throw SystemInstallError.payloadInvalid("GarnetMetal.bundle code signature failed: \(cs.stderr)")
             }
         }
+
+        try checkSystemVolumeSpace(
+            env: env,
+            payload: payloadRoot,
+            replaced: planned + retiredSystemPaths,
+            available: options.availableBytes
+        )
 
         // Create backup directory for atomic rollback (journal-on-mutation: only paths actually mutated are tracked)
         let backupsRoot = env.url(forSystemPath: GarnetPaths.backupsDir)
@@ -1291,12 +1338,12 @@ public enum SystemDiskInstaller {
             }
         }
 
-        func rollback() {
+        func rollback() -> [String] {
             for symURL in createdVulkanSymlinks.reversed() {
                 _ = try? VulkanRoutingManager.removeManagedSymlinkIfOwned(at: symURL)
             }
-            for item in journal.reversed() {
-                restoreJournaledItem(target: item.target, backup: item.backup, isSandbox: isSandbox, env: env)
+            let failures = journal.reversed().compactMap {
+                restoreJournaledItem(target: $0.target, backup: $0.backup, isSandbox: isSandbox, env: env)
             }
             if !isSandbox {
                 for plistPath in bootedOutDaemonPlists {
@@ -1305,9 +1352,10 @@ public enum SystemDiskInstaller {
                     }
                 }
             }
-            if backupIndex == 0 {
+            if backupIndex == 0 && failures.isEmpty {
                 try? fm.removeItem(at: backupDir)
             }
+            return failures
         }
 
         do {
@@ -1956,12 +2004,8 @@ public enum SystemDiskInstaller {
                     try fm.removeItem(at: auxDst)
                 }
             }
-        } catch let err as SystemInstallError {
-            rollback()
-            throw err
         } catch {
-            rollback()
-            throw SystemInstallError.transactionFailed("\(error)")
+            throw errorAfterRollback(error, failures: rollback(), backupDir: backupDir)
         }
 
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
@@ -1973,6 +2017,8 @@ public enum SystemDiskInstaller {
             attemptEnable: true,
             overrideExplicitDisable: false
         )
+        // Failures of the replaced install must not keep the new one parked.
+        DiagnosticsManager.clearUnprovenWatchdogStrikeFile(env: env)
         let watchdogArm = armPostInstallBootWatchdog(env: env)
         let watchdogNote: String
         if watchdogArm.armed {
@@ -2033,7 +2079,8 @@ public enum SystemDiskInstaller {
             }
         }
 
-        let auxState = try inspectAuxKCState(env: env, allowUnreadableInDryRun: options.dryRun)
+        // A third-party kext that is gone cannot be relinked, and must not keep Garnet installed.
+        let auxState = try inspectAuxKCState(env: env, allowUnreadableInDryRun: options.dryRun, skipMissingForeign: true)
         let foreignKexts = auxState.foreignKexts
         let fm = FileManager.default
         let openclPaths = resolvedOpenCLPaths(env: env)
@@ -2043,6 +2090,9 @@ public enum SystemDiskInstaller {
             + retiredSystemPaths.filter { $0.hasPrefix("\(extensionsDir)/") })
             .contains { fm.fileExists(atPath: env.url(forSystemPath: $0).path) }
         let needsAuxKCMutation = auxState.hasGarnetOrRetired || hasGarnetOrRetiredInLE
+        let missingForeignNote = !needsAuxKCMutation || auxState.missingForeign.isEmpty ? "" :
+            " WARNING: left out of the AuxKC because the kext is no longer on disk: "
+            + auxState.missingForeign.map { "\($0.bundleID) (\($0.bundlePath))" }.joined(separator: ", ") + "."
 
         var managedPaths = [
             "\(extensionsDir)/Garnet.kext",
@@ -2146,7 +2196,14 @@ public enum SystemDiskInstaller {
         try assertNotSymlink(url: vaUninstallURL)
         let zinkUninstallURL = env.url(forSystemPath: GarnetPaths.zinkGLBundlePath)
         try assertNotSymlink(url: zinkUninstallURL)
-        let existingTargets = managedPaths.filter { fm.fileExists(atPath: env.url(forSystemPath: $0).path) }
+        var existingTargets = managedPaths.filter { fm.fileExists(atPath: env.url(forSystemPath: $0).path) }
+        var residualPaths: [String] = []
+        if options.skipRestrictedBundles,
+           let sip = options.sipStatus ?? (isSandbox ? nil : env.readSIPStatus()),
+           !sip.filesystemProtectionsDisabled {
+            residualPaths = existingTargets.filter { $0.hasPrefix("\(gpuBundlesDir)/") }
+            existingTargets.removeAll { residualPaths.contains($0) }
+        }
         if existingTargets.contains(GarnetPaths.vaDriverBundlePath) {
             try verifyManagedVADriverIdentity(at: vaUninstallURL)
         }
@@ -2160,13 +2217,15 @@ public enum SystemDiskInstaller {
                 executed: false,
                 dryRun: true,
                 removedPaths: existingTargets,
+                residualPaths: residualPaths,
                 preservedDenylist: !options.removeDenylist,
                 preservedForeignAuxKexts: foreignKexts,
                 auxKCRemoved: auxRemoved,
                 backupDirectory: nil,
-                message: needsAuxKCMutation
+                message: (needsAuxKCMutation
                     ? "Dry-run: would remove \(existingTargets.count) path(s), preserve \(foreignKexts.count) foreign AuxKC kext(s); ESP untouched"
-                    : "Dry-run: would remove \(existingTargets.count) path(s); AuxKC untouched (no Garnet kexts in AuxKC or /Library/Extensions); ESP untouched"
+                    : "Dry-run: would remove \(existingTargets.count) path(s); AuxKC untouched (no Garnet kexts in AuxKC or /Library/Extensions); ESP untouched")
+                    + missingForeignNote
             )
         }
 
@@ -2241,9 +2300,9 @@ public enum SystemDiskInstaller {
             }
         }
 
-        func rollback() {
-            for item in journal.reversed() {
-                restoreJournaledItem(target: item.target, backup: item.backup, isSandbox: isSandbox, env: env)
+        func rollback() -> [String] {
+            let failures = journal.reversed().compactMap {
+                restoreJournaledItem(target: $0.target, backup: $0.backup, isSandbox: isSandbox, env: env)
             }
             if !isSandbox {
                 for plistPath in bootedOutDaemonPlists {
@@ -2252,9 +2311,10 @@ public enum SystemDiskInstaller {
                     }
                 }
             }
-            if backupIndex == 0 {
+            if backupIndex == 0 && failures.isEmpty {
                 try? fm.removeItem(at: backupDir)
             }
+            return failures
         }
 
         do {
@@ -2309,12 +2369,8 @@ public enum SystemDiskInstaller {
                     }
                 }
             }
-        } catch let err as SystemInstallError {
-            rollback()
-            throw err
         } catch {
-            rollback()
-            throw SystemInstallError.transactionFailed("\(error)")
+            throw errorAfterRollback(error, failures: rollback(), backupDir: backupDir)
         }
 
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
@@ -2339,11 +2395,14 @@ public enum SystemDiskInstaller {
             executed: true,
             dryRun: false,
             removedPaths: existingTargets,
+            residualPaths: residualPaths,
             preservedDenylist: !options.removeDenylist,
             preservedForeignAuxKexts: foreignKexts,
             auxKCRemoved: auxRemoved,
             backupDirectory: backupDir.path,
             message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote)\(nvramNote)\(vkNote)\(glNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
+                + (residualPaths.isEmpty ? "" : " SIP-protected paths were NOT removed: \(residualPaths.joined(separator: ", ")). Remove them with Filesystem Protections off (csr-active-config 0x0002) or from macOS Recovery.")
+                + missingForeignNote
         )
     }
 
@@ -2522,19 +2581,16 @@ public enum SystemDiskInstaller {
                 _ = env.runner.run("/usr/sbin/chown", ["root:wheel", auxURL.path])
             }
             diagnostics.append("Atomically installed verified AuxKC at \(auxKCPath)")
-        } catch let err as SystemInstallError {
-            if mutatedAuxKC {
-                restoreJournaledItem(target: auxURL, backup: hadExistingAux ? auxBackupURL : nil, isSandbox: isSandbox, env: env)
-            }
-            throw err
         } catch {
-            if mutatedAuxKC {
-                restoreJournaledItem(target: auxURL, backup: hadExistingAux ? auxBackupURL : nil, isSandbox: isSandbox, env: env)
-            }
-            throw SystemInstallError.transactionFailed("\(error)")
+            let failure = !mutatedAuxKC ? nil : restoreJournaledItem(
+                target: auxURL, backup: hadExistingAux ? auxBackupURL : nil, isSandbox: isSandbox, env: env)
+            throw errorAfterRollback(error, failures: [failure].compactMap { $0 }, backupDir: backupDir)
         }
 
         var watchdogRebuildNote = ""
+        if DiagnosticsManager.clearUnprovenWatchdogStrikeFile(env: env) {
+            diagnostics.append("Cleared the on-disk boot watchdog strike count")
+        }
         if !isSandbox {
             let wdKey = DiagnosticsManager.bootWatchdogNVRAMKey
             let wdRead = env.runner.run("/usr/sbin/nvram", [wdKey])
@@ -2567,6 +2623,9 @@ public enum SystemDiskInstaller {
     }
 
     public static func exportPCIBarCompat(fromPayload payloadURL: URL, toDestination destDir: URL) throws -> URL {
+        // destDir is usually EFI/OC/Kexts or EFI/OC/Tools.
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir.deletingLastPathComponent())
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir)
         let src = payloadURL.appendingPathComponent("optional/GarnetPCIBarCompat.kext")
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: src.path, isDirectory: &isDir), isDir.boolValue else {
@@ -2579,6 +2638,9 @@ public enum SystemDiskInstaller {
     }
 
     public static func exportRecoverEFI(fromPayload payloadURL: URL, toDestination destDir: URL) throws -> URL {
+        // destDir is usually EFI/OC/Kexts or EFI/OC/Tools.
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir.deletingLastPathComponent())
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir)
         let src = payloadURL.appendingPathComponent("optional/GarnetRecover.efi")
         try assertNotSymlink(url: src)
         var isDir: ObjCBool = false
@@ -2597,6 +2659,9 @@ public enum SystemDiskInstaller {
     }
 
     public static func exportAnchorInjector(fromPayload payloadURL: URL, toDestination destDir: URL) throws -> URL {
+        // destDir is usually EFI/OC/Kexts or EFI/OC/Tools.
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir.deletingLastPathComponent())
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir)
         let src = payloadURL.appendingPathComponent("optional/GarnetAnchorInjector.kext")
         try assertNotSymlink(url: src)
         var isDir: ObjCBool = false
@@ -2610,6 +2675,9 @@ public enum SystemDiskInstaller {
     }
 
     public static func exportAMFIAnchor(fromPayload payloadURL: URL, toDestination destDir: URL) throws -> URL? {
+        // destDir is usually EFI/OC/Kexts or EFI/OC/Tools.
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir.deletingLastPathComponent())
+        try OpenCoreValidator.rejectIfVaulted(ocDir: destDir)
         let src = payloadURL.appendingPathComponent("optional/AMFIAnchor.kext")
         try assertNotSymlink(url: src)
         var isDir: ObjCBool = false
@@ -3046,15 +3114,15 @@ public enum SystemDiskInstaller {
         backup: URL?,
         isSandbox: Bool,
         env: HostEnvironment
-    ) {
+    ) -> String? {
         let fm = FileManager.default
         if let bak = backup {
             var bakSt = stat()
-            guard lstat(bak.path, &bakSt) == 0 else { return }
+            guard lstat(bak.path, &bakSt) == 0 else { return "\(target.path) (its backup is gone)" }
             do {
                 try replaceItem(from: bak, to: target)
             } catch {
-                return
+                return "\(target.path) (\(error.localizedDescription))"
             }
             let isAuxKC = (target.lastPathComponent == "AuxiliaryKernelExtensions.kc")
             if isAuxKC {
@@ -3091,11 +3159,62 @@ public enum SystemDiskInstaller {
             }
         } else {
             var targetSt = stat()
-            guard lstat(target.path, &targetSt) == 0,
-                  (targetSt.st_mode & S_IFMT) != S_IFLNK else {
-                return
+            guard lstat(target.path, &targetSt) == 0 else { return nil }
+            guard (targetSt.st_mode & S_IFMT) != S_IFLNK else {
+                return "\(target.path) (now a symbolic link; not removed)"
             }
-            try? fm.removeItem(at: target)
+            do {
+                try fm.removeItem(at: target)
+            } catch {
+                return "\(target.path) (\(error.localizedDescription))"
+            }
+        }
+        return nil
+    }
+
+    /// The error to throw once a rollback has run. An incomplete one keeps the backups away from
+    /// later pruning and names what is still changed.
+    private static func errorAfterRollback(_ error: Error, failures: [String], backupDir: URL) -> Error {
+        if failures.isEmpty {
+            return (error as? SystemInstallError) ?? SystemInstallError.transactionFailed("\(error)")
+        }
+        var kept = backupDir
+        let renamed = backupDir.deletingLastPathComponent().appendingPathComponent("keep-\(backupDir.lastPathComponent)")
+        if (try? FileManager.default.moveItem(at: backupDir, to: renamed)) != nil {
+            kept = renamed
+        }
+        var cause = "\(error)"
+        if case SystemInstallError.transactionFailed(let message) = error {
+            cause = message
+        }
+        return SystemInstallError.rollbackIncomplete(
+            "\(cause). Not restored: \(failures.joined(separator: "; ")). The backups are in \(kept.path); copy them back before rebooting.")
+    }
+
+    private static func allocatedBytes(at url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path) else { return 0 }
+        if (attrs[.type] as? FileAttributeType) != .typeDirectory {
+            return (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        }
+        let names = (try? fm.contentsOfDirectory(atPath: url.path)) ?? []
+        return names.reduce(0) { $0 + allocatedBytes(at: url.appendingPathComponent($1)) }
+    }
+
+    /// Everything replaced is copied aside first, so a full volume would break the rollback too.
+    private static func checkSystemVolumeSpace(
+        env: HostEnvironment,
+        payload: URL,
+        replaced: [String],
+        available: Int64?
+    ) throws {
+        let fsAttrs = try? FileManager.default.attributesOfFileSystem(forPath: env.url(forSystemPath: "/").path)
+        guard let free = available ?? (fsAttrs?[.systemFreeSize] as? NSNumber)?.int64Value else { return }
+        let backups = Set(replaced).reduce(Int64(0)) { $0 + allocatedBytes(at: env.url(forSystemPath: $1)) }
+        let needed = (backups + allocatedBytes(at: payload)) * 11 / 10
+        if free < needed {
+            throw SystemInstallError.preflightFailed(
+                "not enough free space on the system volume: \(needed >> 20) MiB needed for backups and new files, \(free >> 20) MiB available")
         }
     }
 

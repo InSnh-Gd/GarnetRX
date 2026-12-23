@@ -190,11 +190,27 @@ typedef struct VkPhysicalDeviceDepthClampControlFeaturesEXT {
 #ifndef VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME
 #define VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME "VK_EXT_depth_clip_enable"
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT ((VkStructureType)1000102000)
+#define VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT ((VkStructureType)1000102001)
+typedef VkFlags VkPipelineRasterizationDepthClipStateCreateFlagsEXT;
 typedef struct VkPhysicalDeviceDepthClipEnableFeaturesEXT {
     VkStructureType sType;
     void *pNext;
     VkBool32 depthClipEnable;
 } VkPhysicalDeviceDepthClipEnableFeaturesEXT;
+typedef struct VkPipelineRasterizationDepthClipStateCreateInfoEXT {
+    VkStructureType sType;
+    const void *pNext;
+    VkPipelineRasterizationDepthClipStateCreateFlagsEXT flags;
+    VkBool32 depthClipEnable;
+} VkPipelineRasterizationDepthClipStateCreateInfoEXT;
+#endif
+
+#ifndef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+#ifndef VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT
+#define VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT ((VkDynamicState)1000455016)
+#endif
+typedef void (VKAPI_PTR *PFN_vkCmdSetDepthClipEnableEXT)(VkCommandBuffer commandBuffer,
+                                                         VkBool32 depthClipEnable);
 #endif
 
 #ifndef VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME
@@ -324,6 +340,7 @@ typedef struct {
     bool extended_dynamic_state3;
     bool eds3_polygon_mode;
     bool eds3_depth_clamp_enable;
+    bool eds3_depth_clip_enable;
     bool eds3_sample_locations_enable;
     bool eds3_logic_op_enable;
     bool eds3_sample_mask;
