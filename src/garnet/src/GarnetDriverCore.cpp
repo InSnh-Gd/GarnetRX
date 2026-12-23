@@ -21,6 +21,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/i386/boot.h>
 #include <string.h>
 #include <sys/fcntl.h>
 #include <sys/uio.h>
@@ -717,6 +718,9 @@ bool garnet_arm_boot_watchdog_once(IOService *owner) {
         char currentSig[kWatchdogSigMaxLen + 1u] {};
         (void)garnet_watchdog_format_build_sig(osVer, version, GARNET_KEXT_BUILD,
                                                currentSig, sizeof(currentSig));
+        const auto *bootArgs = static_cast<const boot_args *>(PE_state.bootArgs);
+        (void)garnet_watchdog_append_args_hash(currentSig, sizeof(currentSig),
+                                               bootArgs ? bootArgs->CommandLine : nullptr);
         strlcpy(gWatchdogCurrentSig, currentSig, sizeof(gWatchdogCurrentSig));
 
         const bool persistenceProven =

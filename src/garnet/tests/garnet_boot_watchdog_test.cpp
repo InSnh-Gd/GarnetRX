@@ -217,6 +217,72 @@ int main() {
 	check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>("25G 332/55"), 10u, parsed, sizeof(parsed)) == 0u,
 	      "parse rejects interior whitespace");
 
+	// Boot-args are part of the signature: a risky garnet-* option gets its own failure count.
+	{
+		const auto sigFor = [](const char *args, char (&out)[kWatchdogSigMaxLen + 1u]) {
+			(void)garnet_watchdog_format_build_sig("25G332", nullptr, 55u, out, sizeof(out));
+			return garnet_watchdog_append_args_hash(out, sizeof(out), args);
+		};
+		char base[kWatchdogSigMaxLen + 1u] {};
+		char other[kWatchdogSigMaxLen + 1u] {};
+		check(sigFor("-v garnet=1 garnet-hdmi21=0 keepsyms=1", base) == 18u, "signature carries an args hash");
+		(void)sigFor("garnet-hdmi21=0  keepsyms=1 garnet=1", other);
+		check(!garnet_watchdog_build_sig_changed(base, other), "argument order does not matter");
+		(void)sigFor("-v garnet=1 garnet-hdmi21=0 debug=0x100", other);
+		check(!garnet_watchdog_build_sig_changed(base, other), "unrelated boot-args do not matter");
+		(void)sigFor("-v garnet=1 garnet-hdmi21=1 keepsyms=1", other);
+		check(garnet_watchdog_build_sig_changed(base, other), "changed value is detected");
+		(void)sigFor("garnet=1 garnet-hdmi21=0 garnet-dsc=1", other);
+		check(garnet_watchdog_build_sig_changed(base, other), "added argument is detected");
+		char swapA[kWatchdogSigMaxLen + 1u] {};
+		(void)sigFor("garnet-a=1 garnet-b=0", swapA);
+		(void)sigFor("garnet-a=0 garnet-b=1", other);
+		check(garnet_watchdog_build_sig_changed(swapA, other), "values swapped between arguments are detected");
+		(void)sigFor("garnet=1 rdna4-hdmi21=1", other);
+		(void)sigFor("garnet=1", swapA);
+		check(garnet_watchdog_build_sig_changed(swapA, other), "legacy argument names are covered");
+		check(sigFor(nullptr, other) == 18u, "missing command line still gives a signature");
+
+		char longest[kWatchdogSigMaxLen + 1u] {};
+		(void)garnet_watchdog_format_build_sig("1234567890ABCDEF", nullptr, 0xFFFFFFFFu, longest, sizeof(longest));
+		check(garnet_watchdog_append_args_hash(longest, sizeof(longest), "garnet=1") == 36u, "longest signature fits");
+		char roundTrip[kWatchdogSigMaxLen + 1u] {};
+		check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>(longest), 36u,
+		                                      roundTrip, sizeof(roundTrip)) == 36u &&
+		      std::strcmp(longest, roundTrip) == 0, "longest signature round-trips");
+		check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>("25G332/55/0011zz33"), 18u,
+		                                      roundTrip, sizeof(roundTrip)) == 0u, "bad args hash is rejected");
+
+		// A signature written before this change is valid and simply differs.
+		char old[kWatchdogSigMaxLen + 1u] {};
+		check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>("25G332/55"), 9u,
+		                                      old, sizeof(old)) == 9u &&
+		      garnet_watchdog_persistence_proven(0u, true) &&
+		      garnet_watchdog_build_sig_changed(old, base), "older signature reads as changed");
+
+		// Same steps as the driver's start(): stable machine, then a risky argument that panics.
+		uint32_t nvCount = 0u, writes = 0u;
+		char nvSig[kWatchdogSigMaxLen + 1u] {};
+		std::strcpy(nvSig, base);
+		const auto boot = [&](const char *args) {
+			char cur[kWatchdogSigMaxLen + 1u] {};
+			(void)sigFor(args, cur);
+			const WatchdogDecisionResult wd = garnet_watchdog_decide(true, false, nvCount);
+			if (wd.decision == kWatchdogPark) return false;
+			if (garnet_watchdog_should_write_on_start(nvCount, false, false,
+			                                          garnet_watchdog_build_sig_changed(nvSig, cur))) {
+				nvCount = wd.nextCount;
+				std::strcpy(nvSig, cur);
+				++writes;
+			}
+			return true;
+		};
+		check(boot("garnet=1 garnet-hdmi21=0") && boot("garnet-hdmi21=0 garnet=1") && writes == 0u,
+		      "unchanged arguments never write NVRAM");
+		check(boot("garnet=1 garnet-hdmi21=1") && boot("garnet=1 garnet-hdmi21=1") &&
+		      !boot("garnet=1 garnet-hdmi21=1"), "two failures after an argument change park the third boot");
+	}
+
 	// Per-build auto-arm NVRAM write policy (P1-3): 0 SPI writes in steady state, single write on build change.
 	check(!garnet_watchdog_should_write_on_start(0u, false, false, false),
 	      "steady state unchanged build performs 0 SPI writes");

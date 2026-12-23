@@ -18,7 +18,7 @@
 
 constexpr uint32_t kWatchdogParkThreshold = 2u;
 constexpr uint32_t kWatchdogMaxCount = 99u;
-constexpr size_t   kWatchdogSigMaxLen = 32u;
+constexpr size_t   kWatchdogSigMaxLen = 40u;
 constexpr size_t   kWatchdogOsTagMaxLen = 16u;
 constexpr uint64_t kWatchdogDiskStrikeMaxBytes = 64u;
 
@@ -257,7 +257,45 @@ inline size_t garnet_watchdog_format_build_sig(
 	return total;
 }
 
-// Parse and validate a persisted `<tag>/<build>` signature from NVRAM bytes.
+// Append `/<hash>` of the garnet boot-args (and their legacy rdna4 names) to a signature, so that
+// turning on an option starts a new failure count. Argument order does not matter: each argument is
+// hashed on its own, mixed, and added up.
+inline size_t garnet_watchdog_append_args_hash(char *sig, size_t cap, const char *cmdline) {
+	if (!sig) return 0u;
+	size_t len = 0u;
+	while (len < cap && sig[len] != '\0') ++len;
+	if (len == 0u || len + 10u > cap) return 0u;
+
+	uint32_t sum = 0u;
+	const char *p = cmdline ? cmdline : "";
+	while (*p != '\0') {
+		while (garnet_watchdog_is_space(static_cast<uint8_t>(*p))) ++p;
+		const char *tok = p;
+		uint32_t h = 2166136261u;
+		for (; *p != '\0' && !garnet_watchdog_is_space(static_cast<uint8_t>(*p)); ++p) {
+			h = (h ^ static_cast<uint8_t>(*p)) * 16777619u;
+		}
+		const auto startsWith = [tok](const char *prefix) {
+			size_t i = 0u;
+			while (prefix[i] != '\0' && tok[i] == prefix[i]) ++i;
+			return prefix[i] == '\0';
+		};
+		if (!startsWith("garnet") && !startsWith("rdna4")) continue;
+		h = (h ^ (h >> 16u)) * 0x85ebca6bu;
+		h = (h ^ (h >> 13u)) * 0xc2b2ae35u;
+		sum += h ^ (h >> 16u);
+	}
+
+	sig[len] = '/';
+	for (size_t i = 0u; i < 8u; ++i) {
+		sig[len + 1u + i] = "0123456789abcdef"[(sum >> ((7u - i) * 4u)) & 0xFu];
+	}
+	sig[len + 9u] = '\0';
+	return len + 9u;
+}
+
+// Parse and validate a persisted `<tag>/<build>[/<args hash>]` signature. Signatures without the
+// hash come from older drivers and are valid.
 inline size_t garnet_watchdog_parse_build_sig(
 	const uint8_t *bytes,
 	size_t len,
@@ -276,22 +314,33 @@ inline size_t garnet_watchdog_parse_build_sig(
 	const size_t trimmed = end - begin;
 	if (trimmed > kWatchdogSigMaxLen || trimmed + 1u > outCap) return 0u;
 
-	size_t slashPos = trimmed;
-	for (size_t i = 0u; i < trimmed; ++i) {
+	size_t core = trimmed; // length of `<tag>/<build>`
+	if (trimmed > 9u && bytes[end - 9u] == '/') {
+		bool hex = true, second = false;
+		for (size_t i = end - 8u; i < end; ++i) {
+			const uint8_t c = bytes[i];
+			hex = hex && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+		}
+		for (size_t i = begin; i < end - 9u; ++i) second = second || bytes[i] == '/';
+		if (hex && second) core = trimmed - 9u;
+	}
+
+	size_t slashPos = core;
+	for (size_t i = 0u; i < core; ++i) {
 		if (bytes[begin + i] == '/') {
-			if (slashPos != trimmed) return 0u; // multiple slashes
+			if (slashPos != core) return 0u; // multiple slashes
 			slashPos = i;
 		}
 	}
-	if (slashPos == 0u || slashPos > kWatchdogOsTagMaxLen || slashPos + 1u >= trimmed) return 0u;
+	if (slashPos == 0u || slashPos > kWatchdogOsTagMaxLen || slashPos + 1u >= core) return 0u;
 
-	const size_t buildDigits = trimmed - (slashPos + 1u);
+	const size_t buildDigits = core - (slashPos + 1u);
 	if (buildDigits == 0u || buildDigits > 10u) return 0u;
 
 	for (size_t i = 0u; i < slashPos; ++i) {
 		if (!garnet_watchdog_sig_char_ok(bytes[begin + i])) return 0u;
 	}
-	for (size_t i = slashPos + 1u; i < trimmed; ++i) {
+	for (size_t i = slashPos + 1u; i < core; ++i) {
 		const uint8_t c = bytes[begin + i];
 		if (c < '0' || c > '9') return 0u;
 	}
@@ -316,7 +365,7 @@ inline bool garnet_watchdog_build_sig_changed(const char *storedSig, const char 
 
 // Zero-wear NVRAM policy (default on macOS 26): avoid writing UEFI SPI flash
 // on steady-state healthy boots. Write during start() ONLY when a prior armed
-// counter (>= 1) is present, the (osversion, kextBuild) signature changed (P1-3),
+// counter (>= 1) is present, the (osversion, kextBuild, boot-args) signature changed (P1-3),
 // or garnet-watchdog-eager=1 is explicitly set.
 constexpr bool garnet_watchdog_should_write_on_start(
 	uint32_t storedCount,
