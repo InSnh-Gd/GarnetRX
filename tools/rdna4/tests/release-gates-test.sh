@@ -128,4 +128,20 @@ for flag in GARNET_ALLOW_NO_OPENCL GARNET_ALLOW_NO_ZINK GARNET_ALLOW_NO_BOOTKC G
     grep -F "$flag=" "$repo/tools/rdna4/build-all.sh" >/dev/null
 done
 
+# 8. RDNA4_RELEASE=1 refuses a tree with uncommitted changes
+tree="$work/tree"
+git init -q "$tree"
+printf 'one\n' > "$tree/tracked"
+git -C "$tree" add tracked
+git -C "$tree" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm init
+verify_release_clean_tree 1 "$tree"
+printf 'two\n' > "$tree/tracked"
+expect_fail "uncommitted changes" verify_release_clean_tree 1 "$tree"
+verify_release_clean_tree 0 "$tree"
+git -C "$tree" checkout -q -- tracked
+: > "$tree/untracked"
+expect_fail "uncommitted changes" verify_release_clean_tree 1 "$tree"
+rm "$tree/untracked"
+expect_fail "cannot read repository status" verify_release_clean_tree 1 "$work/absent"
+
 printf 'release-gates-test: all checks passed\n'

@@ -216,6 +216,15 @@ verify_release_dep_revs() {
             || fail "RDNA4_RELEASE=1 requires clean pinned m2v_rev (got m2v_rev=$m2v_rev, dirty=$m2v_dirty)"
     fi
 }
+verify_release_clean_tree() {
+    local release_mode=$1 tree=$2 changes
+    [ "$release_mode" = 1 ] || return 0
+    changes=$(git -C "$tree" status --porcelain --untracked-files=normal) \
+        || fail "RDNA4_RELEASE=1 cannot read repository status: $tree"
+    [ -z "$changes" ] \
+        || fail "RDNA4_RELEASE=1 refuses uncommitted changes (commit or remove them):
+$changes"
+}
 resolve_xlate_expected_versions() {
     local xlate_hdr=$1 m2v_src=${2:-}
     python3 - "$xlate_hdr" "$m2v_src" <<'PY'
@@ -1002,6 +1011,7 @@ case "$RDNA4_RELEASE" in
     0|1) ;;
     *) fail "RDNA4_RELEASE must be 0 or 1: $RDNA4_RELEASE";;
 esac
+verify_release_clean_tree "$RDNA4_RELEASE" "$repo"
 if [ "$RDNA4_RELEASE" = 1 ]; then
     case "$CHIPS" in
         navi44) RELEASE_TARGET_SILICON=navi44; RELEASE_TARGET_PCI_IDS=1002:7590 ;;
