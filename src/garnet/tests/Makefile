@@ -290,8 +290,11 @@ $(BUILD)/garnet_gfxoff_guard_test: garnet_gfxoff_guard_test.cpp $(SRC)/amd/garne
 $(BUILD)/garnet_boot_watchdog_test: garnet_boot_watchdog_test.cpp $(SRC)/amd/garnet_boot_watchdog_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_boot_watchdog_test.cpp -o $@
 
-$(BUILD)/garnet_kcq_reset_test: garnet_kcq_reset_test.cpp $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/garnet_hang_recovery_pure.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
+$(BUILD)/kcq_recover_actual.inc: test-kcq-recover-production.py $(SRC)/amd/garnet_ring_compute.cpp | $(BUILD)
+	python3 $< "$@" "$(SRC)/amd/garnet_ring_compute.cpp"
+
+$(BUILD)/garnet_kcq_reset_test: garnet_kcq_reset_test.cpp $(BUILD)/kcq_recover_actual.inc $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_telemetry_pure.h $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/garnet_hang_recovery_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
 
 $(BUILD)/garnet_pcie_atomic_test: garnet_pcie_atomic_test.cpp $(SRC)/amd/garnet_pcie_atomic_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_pcie_atomic_test.cpp -o $@

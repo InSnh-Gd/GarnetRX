@@ -12,6 +12,8 @@
 #include "amdgpu_mes.h"
 #include "garnet_hang_recovery_pure.h"
 #include "garnet_multisession_pure.h"
+#include "garnet_submit_pure.h"
+#include "garnet_telemetry_pure.h"
 
 namespace {
 std::vector<std::string> gKcqLogs;
@@ -483,7 +485,137 @@ void test_kcq_vram_mqd_publish_and_reset() {
 
 } // namespace
 
+// The production kcq_recover, driven against a fake compute queue.
+namespace recover_host {
+using namespace amdgpu;
+using rdna4native::g2::kMaxSessions;
+constexpr uint32_t kNativeVmid = 8u;
+
+struct Session {
+    bool     open = true, ws = false, isApp = false, poisoned = false, guilty = false;
+    uint32_t id = 7u, boundVmid = 0u;
+    uint64_t appKey = 0ull;
+};
+struct Lock { bool held = false; };
+struct ScopedLock {
+    explicit ScopedLock(Lock &l) : lock(l) {
+        if (lock.held) { std::printf("FAIL: lock taken twice\n"); ++gFail; }
+        lock.held = true;
+    }
+    ~ScopedLock() { lock.held = false; }
+    Lock &lock;
+};
+struct Queue : ComputeQueue {};
+struct Ctx { DeviceContext *dev; Queue kcq; MESContext mes; bool kcqMapped; };
+struct ResetStat { uint64_t attempts, ok, failRemove, failMap, failProbe; };
+struct VmidPool { uintptr_t ownerOf(uint32_t) const { return 0u; } };
+struct TimelineMgr {
+    unsigned completions = 0u;
+    void completeOnRingReset(uint32_t, uint64_t) { ++completions; }
+};
+
+DeviceContext gDev {};
+Ctx gCtxStorage {};
+Ctx *gCtx = &gCtxStorage;
+Session gSession {};
+Session *gSlot[kMaxSessions] {};
+Lock gKcqRingLock, gHangLock, gVmidLock;
+uint64_t gKcqEmitted = 0ull, gKcqRetired = 0ull, gKcqRecoverFailCount = 0ull, gKcqRecoverCount = 0ull;
+uint64_t gParkRootPa = 0ull, gSeqSlot = 0ull;
+rdna4native::s1c::Hang gKcqHang {};
+ResetStat gG2Stat {}, gKcqResetStat {};
+rdna4native::g2::OwnerLog gKcqOwners {};
+VmidPool gVmidPool;
+TimelineMgr gTimelineMgr;
+garnet_telem::RingAcctState gKcqAcct {};
+uint32_t gKcqLastSessionId = 0u, gKcqLastVmid = 0u, gKcqLastNSigs = 0u;
+bool gHung = false;
+unsigned gResets = 0u;
+void (*gBeforeRingLock)() = nullptr;
+
+struct ScopedGfxOffGuard {
+    explicit ScopedGfxOffGuard(const DeviceContext &) {
+        if (gBeforeRingLock != nullptr) gBeforeRingLock();
+    }
+    bool ok() const { return true; }
+    kern_return_t status() const { return kIOReturnSuccess; }
+};
+
+volatile uint64_t *kcq_seq_slot() { return &gSeqSlot; }
+uint64_t kcq_seq_read() { return gSeqSlot; }
+uint64_t n1c_now_ns() { return 1ull; }
+bool n1c_hung() { return gHung; }
+void hang_announce(const char *) { gHung = true; }
+void n1c_video_strike(uint64_t) {}
+void n1c_irq_notify() {}
+kern_return_t program_root_locked(uint32_t, uint64_t) { return kIOReturnSuccess; }
+bool mes_timeout_seen() { return false; }
+template <class... Args> kern_return_t fake_ok(const Args &...) { return kIOReturnSuccess; }
+template <class... Args> kern_return_t fake_reset(const Args &...) { ++gResets; return kIOReturnSuccess; }
+
+#define AMDGPU_LOG(...) ((void)0)
+#define mes_timeout_seen() recover_host::mes_timeout_seen()
+#define mes_reset_legacy_compute_queue fake_reset
+#define cp_compute_mqd_init fake_ok
+#define cp_compute_mqd_publish fake_ok
+#define cp_compute_queue_map_mes fake_ok
+#define cp_compute_queue_test fake_ok
+#include "kcq_recover_actual.inc"
+#undef cp_compute_queue_test
+#undef cp_compute_queue_map_mes
+#undef cp_compute_mqd_publish
+#undef cp_compute_mqd_init
+#undef mes_reset_legacy_compute_queue
+#undef mes_timeout_seen
+#undef AMDGPU_LOG
+
+// Jobs 1..5 were submitted by session 7 in slot 3 and the queue stopped after job 2.
+void stall() {
+    gCtxStorage = Ctx {};
+    gCtx->dev = &gDev;
+    gCtx->kcq.inited = gCtx->kcq.mapped = true;
+    gSession = Session {};
+    gSlot[3] = &gSession;
+    gKcqOwners = {};
+    for (uint64_t seq = 1u; seq <= 5u; ++seq) rdna4native::g2::owner_note(gKcqOwners, seq, 3u, 7u, 0u);
+    gKcqEmitted = 5u;
+    gSeqSlot = 2u;
+    gG2Stat = gKcqResetStat = ResetStat {};
+    gTimelineMgr.completions = 0u;
+    gHung = false;
+    gResets = 0u;
+    gBeforeRingLock = nullptr;
+}
+
+void test_one_reset_per_stall() {
+    stall();
+    expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnSuccess, "stalled queue recovers");
+    expect(gResets == 1u && gSeqSlot == 5u && gTimelineMgr.completions == 1u,
+           "a stalled queue is reset once and its jobs are retired");
+
+    // A second waiter saw the same stall, but the first one finished its reset and new
+    // work is already queued by the time the second gets the ring lock.
+    stall();
+    gBeforeRingLock = [] {
+        gBeforeRingLock = nullptr;
+        expect(kcq_recover("poll", UINT32_MAX, 0u) == kIOReturnSuccess, "first waiter recovers");
+        gKcqEmitted = 9u;
+    };
+    expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnSuccess, "second waiter reports recovery");
+    expect(gResets == 1u, "the second waiter does not reset the queue again");
+    expect(gSeqSlot == 5u && gTimelineMgr.completions == 1u,
+           "work submitted after the first reset is not retired");
+
+    // The first waiter failed: the second one must not touch the queue.
+    stall();
+    gBeforeRingLock = [] { gHung = true; };
+    expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnAborted && gResets == 0u,
+           "a failed first recovery stops the second waiter");
+}
+} // namespace recover_host
+
 int main() {
+    recover_host::test_one_reset_per_stall();
     test_mes_compute_reset_wire_layout();
     test_kcq_stall_decision();
     test_kcq_recover_state_machine();
