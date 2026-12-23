@@ -8536,6 +8536,22 @@ struct GarnetCoreTestsRunner {
         check("OC strip-only removes the configured marker",
               (try? { _ = try OpenCoreValidator.restore(targetURL: b.cfg, stripOnly: true)
                     return try readRoot(b.cfg)["#Garnet"] == nil }()) == true)
+
+        // The migrator must not record a Garnet config as the baseline.
+        let m = try makeEFI("efi-baseline-migrator")
+        try writePlist(makeOCPlist(exts: [("Lilu.kext", true), ("Garnet.kext", true), ("GarnetPCIBarCompat.kext", true)]), to: m.cfg)
+        _ = try BootKCMigrationRunner.prepareESPRecoverySlot(configURL: m.cfg, payloadURL: nil)
+        let recorded = (((try readRoot(m.base))["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+        check("migrator strips Garnet entries before recording a baseline",
+              recorded.map { ($0["BundlePath"] as? String) ?? "" } == ["Lilu.kext"])
+
+        // A config that cannot be stripped is not recorded at all.
+        let u = try makeEFI("efi-baseline-migrator-bad")
+        try Data("not a plist".utf8).write(to: u.cfg)
+        let unparsed = try BootKCMigrationRunner.prepareESPRecoverySlot(configURL: u.cfg, payloadURL: nil)
+        check("migrator records no baseline when the config cannot be checked and says so",
+              !fm.fileExists(atPath: u.base.path) && unparsed.baselineNote?.contains("No pre-Garnet baseline") == true)
+
     }
 
     static func main() {

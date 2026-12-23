@@ -477,9 +477,11 @@ public enum BootKCMigrationRunner {
         }
 
         let baselineURL = ocDir.appendingPathComponent("config.plist.garnet-pre-garnet")
+        var baselineNote: String?
         if !lstatExists(baselineURL.path) {
-            let cfgData = try Data(contentsOf: resolvedConfig)
-            try cfgData.write(to: baselineURL, options: .atomic)
+            let baseline = OpenCoreValidator.preGarnetBaselineData(from: try Data(contentsOf: resolvedConfig))
+            try baseline.data?.write(to: baselineURL, options: .atomic)
+            baselineNote = baseline.note
         } else {
             try rejectSymlinkPath(baselineURL.path)
         }
@@ -493,7 +495,9 @@ public enum BootKCMigrationRunner {
             _ = try SystemDiskInstaller.exportRecoverEFI(fromPayload: payloadURL, toDestination: toolsDir)
         }
 
-        return inspectESPRecovery(configURL: resolvedConfig)
+        var state = inspectESPRecovery(configURL: resolvedConfig)
+        state.baselineNote = baselineNote
+        return state
     }
 
     public static func collectPayloadBootKCDigests(
@@ -775,6 +779,7 @@ public enum BootKCMigrationRunner {
         let msg = dryRun
             ? "Dry-run Step 1 passed: verified \(plan.verifiedArtifacts.count) BootKC artifacts and prepared OpenCore Kernel.Add patch (CSR preserved, reboot required after applying)."
             : "Step 1 complete: staged Pure BootKC kexts onto EFI/OC/Kexts/ and patched OpenCore (SIP preserved). Reboot now, then run Step 2 (purge-legacy)."
+            + (espRecovery.baselineNote.map { " \($0)" } ?? "")
 
         return BootKCMigrationExecutionResult(
             executed: !dryRun,

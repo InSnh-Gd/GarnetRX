@@ -1140,6 +1140,25 @@ public enum OpenCoreValidator {
             || bundleID.contains("RDNA4")
     }
 
+    /// The bytes to record as the pre-Garnet baseline for `rawData`: the config itself, or with
+    /// Garnet's entries stripped when it already has them. `data` is nil when the config
+    /// cannot be read well enough to tell; `note` says what was done instead of a plain copy.
+    static func preGarnetBaselineData(from rawData: Data) -> (data: Data?, note: String?) {
+        let unusable = "No pre-Garnet baseline was recorded: config.plist could not be parsed or stripped of Garnet entries."
+        guard var root = (try? PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)) as? [String: Any] else {
+            return (nil, unusable)
+        }
+        guard looksAlreadyGarnetConfigured(root) else {
+            return (sanitizeBaselinePlistData(rawData) ?? rawData, nil)
+        }
+        stripGarnetEntries(from: &root)
+        guard !looksAlreadyGarnetConfigured(root),
+              let stripped = try? PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0) else {
+            return (nil, unusable)
+        }
+        return (stripped, "config.plist already had Garnet entries; they were stripped from the recorded pre-Garnet baseline.")
+    }
+
     /// Removes retired legacy `*RDNA4*.kext` / `Navi48*.kext` entries from a baseline plist so
     /// `GarnetRecover.efi [2]` and `restore` never re-inject deleted pre-Garnet kexts.
     /// Returns `nil` when no legacy entries exist (preserving byte-for-byte baseline SHA).
