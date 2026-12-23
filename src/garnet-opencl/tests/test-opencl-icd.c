@@ -952,6 +952,74 @@ static void test_global_offset(cl_device_id dev) {
     printf("[PASS] test_global_offset\n");
 }
 
+/* The mock device takes at most 65535 groups per dimension. Each part of a larger range must see
+ * the whole range's values and its own position in it. */
+static void test_split_dispatch(cl_device_id dev) {
+    nd_fixture f = nd_open(dev, "ndrange");
+    cl_mem buf = clCreateBuffer(f.ctx, CL_MEM_READ_WRITE, 64u, NULL, NULL);
+    const uint32_t scalar = 77u;
+    assert(clSetKernelArg(f.kern, 0u, sizeof(buf), &buf) == CL_SUCCESS);
+    assert(clSetKernelArg(f.kern, 1u, sizeof(scalar), &scalar) == CL_SUCCESS);
+
+    const size_t off[2] = { 3u, 10u };
+    const size_t gws[2] = { 16u, 400000u };
+    const size_t lws[2] = { 8u, 2u };
+    assert(nd_run(&f, 2u, off, gws, lws) == CL_SUCCESS);
+    uint32_t n = 0u;
+    const garnet_mock_dispatch *d = g_get_dispatches(&n);
+    assert(n == 4u);
+    for (uint32_t i = 0u; i < n; ++i) {
+        expect_groups(&d[i], 2u, i < 3u ? 65535u : 200000u - 3u * 65535u, 1u);
+        expect_wg(&d[i], 8u, 2u, 1u);
+        uint32_t user = 0u;
+        memcpy(&user, d[i].push, sizeof(user));
+        assert(user == scalar);
+        expect_push3(&d[i], 16u, 3u, 10u, 0u);
+        expect_push3(&d[i], 48u, 16u, 400000u, 1u);
+        expect_push3(&d[i], 64u, 0u, i * 65535u * 2u, 0u);
+        expect_push3(&d[i], 80u, 2u, 200000u, 1u);
+        expect_push3(&d[i], 96u, 0u, i * 65535u, 0u);
+    }
+
+    const size_t g3[3] = { 70000u, 1u, 65536u };
+    const size_t ones[3] = { 1u, 1u, 1u };
+    assert(nd_run(&f, 3u, NULL, g3, ones) == CL_SUCCESS);
+    d = g_get_dispatches(&n);
+    assert(n == 4u);
+    for (uint32_t i = 0u; i < n; ++i) { /* x varies fastest */
+        const uint32_t x = (i % 2u) * 65535u, z = (i / 2u) * 65535u;
+        expect_groups(&d[i], x ? 70000u - 65535u : 65535u, 1u, z ? 1u : 65535u);
+        expect_push3(&d[i], 64u, x, 0u, z);
+        expect_push3(&d[i], 96u, x, 0u, z);
+        expect_push3(&d[i], 80u, 70000u, 1u, 65536u);
+    }
+
+    /* More parts than one submission records. */
+    const size_t vast[3] = { 65535u * 300u, 65535u * 300u, 1u };
+    assert(nd_run(&f, 3u, NULL, vast, ones) == CL_OUT_OF_RESOURCES);
+    assert(nd_dispatch_count() == 0u);
+    assert(clReleaseMemObject(buf) == CL_SUCCESS);
+    nd_close(&f);
+
+    /* Modules that could not tell the parts apart are refused. */
+    const size_t big = 200000u, one = 1u;
+    f = nd_open(dev, "wg_spec");
+    buf = clCreateBuffer(f.ctx, CL_MEM_READ_WRITE, 64u, NULL, NULL);
+    assert(clSetKernelArg(f.kern, 0u, sizeof(buf), &buf) == CL_SUCCESS);
+    assert(nd_run(&f, 1u, NULL, &big, &one) == CL_INVALID_GLOBAL_WORK_SIZE);
+    assert(nd_dispatch_count() == 0u);
+    assert(nd_run(&f, 1u, NULL, &big, NULL) == CL_SUCCESS); /* a chosen local size stays under the limit */
+    assert(nd_one()->groups[0] <= 65535u);
+    assert(clReleaseMemObject(buf) == CL_SUCCESS);
+    nd_close(&f);
+
+    f = nd_open(dev, "num_groups");
+    assert(nd_run(&f, 1u, NULL, &big, &one) == CL_INVALID_GLOBAL_WORK_SIZE);
+    assert(nd_dispatch_count() == 0u);
+    nd_close(&f);
+    printf("[PASS] test_split_dispatch\n");
+}
+
 /* 6. Optional clCreateProgramWithSource & external clspv compiler hook */
 static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, const char *mock_clspv_path) {
     cl_int err = 0;
@@ -1049,6 +1117,7 @@ int main(int argc, char **argv) {
     test_empty_ndrange(dev);
     test_null_buffer_arg(dev);
     test_global_offset(dev);
+    test_split_dispatch(dev);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");

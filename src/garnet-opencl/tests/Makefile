@@ -40,7 +40,7 @@ LIB_OPENCL := $(BUILD)/libgarnetopencl.$(SHLIB_EXT)
 MOCK_VK := $(BUILD)/libmock_radv_vk.$(SHLIB_EXT)
 SPV_BIN := $(BUILD)/vec_add_scale.spv
 SPV_FIXTURES := $(BUILD)/wg_spec.spv $(BUILD)/wg_fixed.spv $(BUILD)/local_args.spv \
-	$(BUILD)/ndrange.spv $(BUILD)/offset_spec.spv
+	$(BUILD)/ndrange.spv $(BUILD)/offset_spec.spv $(BUILD)/num_groups.spv
 MOCK_CLSPV := $(BUILD)/mock_clspv.sh
 TEST_BIN := $(BUILD)/test-opencl-icd
 PROBE_TEST_BIN := $(BUILD)/test-opencl-probe

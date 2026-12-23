@@ -1,0 +1,17 @@
+; get_num_groups() read from the Vulkan built-in: it would report the size of one
+; part of a split range, so such a range must be refused.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "num_groups" %nwg
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %nwg BuiltIn NumWorkgroups
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+      %v3u32 = OpTypeVector %u32 3
+    %p_in_v3 = OpTypePointer Input %v3u32
+        %nwg = OpVariable %p_in_v3 Input
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

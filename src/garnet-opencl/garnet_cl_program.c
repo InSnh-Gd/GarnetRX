@@ -1016,19 +1016,6 @@ static size_t pick_auto_local_dim(size_t global_dim, size_t max_dim, size_t rema
     return 1u;
 }
 
-/* Writes the three values a module asked for, at the width it declared. */
-static void put_ndrange_push(const garnet_spv_ndrange *nd, garnet_spv_ndrange_push which, const size_t value[3],
-                             uint8_t *push) {
-    const uint32_t size = nd->push[which].size;
-    for (uint32_t d = 0u; d < 3u && size != 0u; ++d) {
-        const uint64_t wide = value[d];
-        const uint32_t narrow = (uint32_t)value[d];
-        const size_t width = size / 3u;
-        memcpy(push + nd->push[which].offset + d * width,
-               width == sizeof(wide) ? (const void *)&wide : (const void *)&narrow, width);
-    }
-}
-
 cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, cl_uint work_dim,
                               const size_t *global_work_offset, const size_t *global_work_size,
                               const size_t *local_work_size, cl_uint num_events_in_wait_list,
@@ -1109,6 +1096,23 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
         const size_t g = (gws[d] + lws[d] - 1u) / lws[d];
         if ((g == 0u && !empty) || g > UINT32_MAX) return CL_INVALID_GLOBAL_WORK_SIZE;
         groups[d] = (uint32_t)g;
+    }
+
+    /* A range with more groups than one dispatch takes runs in parts. Each part restarts the
+     * GlobalInvocationId and WorkgroupId built-ins, so the module has to accept region offsets for the
+     * ones it reads, and NumWorkgroups would describe the part alone. */
+    uint64_t parts = 1u;
+    for (cl_uint d = 0u; d < 3u && !empty; ++d) {
+        const uint32_t limit = vk->max_work_group_count[d];
+        if (groups[d] <= limit) continue;
+        const uint32_t region_size = nd->push[GARNET_SPV_PUSH_REGION_OFFSET].size;
+        if (nd->uses_num_workgroups || (nd->uses_global_id && !region_size) ||
+            (nd->uses_workgroup_id && !nd->push[GARNET_SPV_PUSH_REGION_GROUP_OFFSET].size) ||
+            (region_size == 12u && gws[d] > UINT32_MAX)) {
+            return CL_INVALID_GLOBAL_WORK_SIZE;
+        }
+        parts *= ((uint64_t)groups[d] + limit - 1u) / limit;
+        if (parts > GARNET_CL_MAX_DISPATCH_PARTS) return CL_OUT_OF_RESOURCES;
     }
 
     const cl_ulong q_ns = garnet_cl_monotonic_ns();
@@ -1192,10 +1196,10 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
     }
 
     size_t group_count[3] = { groups[0], groups[1], groups[2] };
-    put_ndrange_push(nd, GARNET_SPV_PUSH_GLOBAL_OFFSET, offset, push_buf);
-    put_ndrange_push(nd, GARNET_SPV_PUSH_ENQUEUED_LOCAL_SIZE, lws, push_buf);
-    put_ndrange_push(nd, GARNET_SPV_PUSH_GLOBAL_SIZE, gws, push_buf);
-    put_ndrange_push(nd, GARNET_SPV_PUSH_NUM_WORKGROUPS, group_count, push_buf);
+    garnet_spv_put_ndrange(nd, GARNET_SPV_PUSH_GLOBAL_OFFSET, offset, push_buf);
+    garnet_spv_put_ndrange(nd, GARNET_SPV_PUSH_ENQUEUED_LOCAL_SIZE, lws, push_buf);
+    garnet_spv_put_ndrange(nd, GARNET_SPV_PUSH_GLOBAL_SIZE, gws, push_buf);
+    garnet_spv_put_ndrange(nd, GARNET_SPV_PUSH_NUM_WORKGROUPS, group_count, push_buf);
 
     if (empty) {
         pthread_mutex_unlock(&kernel->lock);
@@ -1244,9 +1248,10 @@ cl_int clEnqueueNDRangeKernel(cl_command_queue command_queue, cl_kernel kernel, 
     const cl_ulong sub_ns = garnet_cl_monotonic_ns();
     garnet_vk_dispatch_timestamps ts;
     const bool profile = (command_queue->properties & CL_QUEUE_PROFILING_ENABLE) != 0u;
+    const garnet_vk_ndrange range = { { groups[0], groups[1], groups[2] }, { lws[0], lws[1], lws[2] }, nd };
     const bool ok = garnet_vk_compute_dispatch(vk, kernel->pipeline, kernel->pipeline_layout, kernel->desc_layout,
                                                bindings, binding_count, push_size > 0u ? push_buf : NULL, push_size,
-                                               groups[0], groups[1], groups[2], profile, &ts);
+                                               &range, profile, &ts);
     pthread_mutex_unlock(&kernel->lock);
 
     if (!ok) return CL_OUT_OF_RESOURCES;

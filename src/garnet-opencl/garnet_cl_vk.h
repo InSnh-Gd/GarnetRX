@@ -126,6 +126,7 @@ typedef struct garnet_vk_device {
     uint32_t subgroup_size;
     uint32_t max_work_group_size;
     uint32_t max_work_item_sizes[3];
+    uint32_t max_work_group_count[3]; /* per vkCmdDispatch */
     uint32_t max_push_constant_size;
     uint64_t global_mem_size;
     uint64_t max_mem_alloc_size;
@@ -207,10 +208,16 @@ bool garnet_vk_image_copy(garnet_vk_device *dev, garnet_vk_image *src, const siz
                           garnet_vk_image *dst, const size_t dst_origin[3], const size_t region[3], bool profile,
                           garnet_vk_dispatch_timestamps *ts);
 
+typedef struct garnet_vk_ndrange {
+    uint32_t groups[3]; /* of the whole range; recorded in parts if above the device limit */
+    size_t local[3];
+    const garnet_spv_ndrange *layout; /* where the part offsets go in the push constants */
+} garnet_vk_ndrange;
+
 bool garnet_vk_compute_dispatch(garnet_vk_device *dev, VkPipeline pipeline, VkPipelineLayout pipeline_layout,
                                 VkDescriptorSetLayout desc_layout, const garnet_vk_desc_binding *bindings,
-                                uint32_t binding_count, const void *push_data, uint32_t push_size, uint32_t group_x,
-                                uint32_t group_y, uint32_t group_z, bool profile, garnet_vk_dispatch_timestamps *ts);
+                                uint32_t binding_count, const void *push_data, uint32_t push_size,
+                                const garnet_vk_ndrange *range, bool profile, garnet_vk_dispatch_timestamps *ts);
 
 uint64_t garnet_cl_monotonic_ns(void);
 

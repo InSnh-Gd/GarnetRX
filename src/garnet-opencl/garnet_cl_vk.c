@@ -421,6 +421,9 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     dev->max_work_group_size =
         base_props.limits.maxComputeWorkGroupInvocations > 0u ? base_props.limits.maxComputeWorkGroupInvocations : 256u;
     for (int i = 0; i < 3; ++i) {
+        dev->max_work_group_count[i] = base_props.limits.maxComputeWorkGroupCount[i] > 0u
+                                           ? base_props.limits.maxComputeWorkGroupCount[i]
+                                           : 65535u;
         dev->max_work_item_sizes[i] =
             base_props.limits.maxComputeWorkGroupSize[i] > 0u ? base_props.limits.maxComputeWorkGroupSize[i] : 256u;
     }
@@ -1256,9 +1259,7 @@ typedef struct compute_dispatch_ctx {
     VkDescriptorSet desc_set;
     const void *push_data;
     uint32_t push_size;
-    uint32_t group_x;
-    uint32_t group_y;
-    uint32_t group_z;
+    const garnet_vk_ndrange *range;
 } compute_dispatch_ctx;
 
 static bool record_compute_dispatch(garnet_vk_device *dev, VkCommandBuffer cmd, void *raw) {
@@ -1268,11 +1269,35 @@ static bool record_compute_dispatch(garnet_vk_device *dev, VkCommandBuffer cmd, 
         dev->fn.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline_layout, 0u, 1u,
                                          &c->desc_set, 0u, NULL);
     }
-    if (c->push_data && c->push_size > 0u) {
-        dev->fn.cmd_push_constants(cmd, c->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, c->push_size,
-                                   c->push_data);
+    uint8_t push[256];
+    const uint32_t push_size = c->push_data && c->push_size <= sizeof(push) ? c->push_size : 0u;
+    if (push_size > 0u) memcpy(push, c->push_data, push_size);
+
+    /* Work-groups do not synchronise with each other, so the parts need no barriers. */
+    const garnet_vk_ndrange *r = c->range;
+    const uint32_t *limit = dev->max_work_group_count;
+    for (uint64_t z = 0u; z < r->groups[2]; z += limit[2]) {
+        for (uint64_t y = 0u; y < r->groups[1]; y += limit[1]) {
+            for (uint64_t x = 0u; x < r->groups[0]; x += limit[0]) {
+                const uint64_t base[3] = { x, y, z };
+                uint32_t count[3];
+                size_t group_offset[3], item_offset[3];
+                for (uint32_t d = 0u; d < 3u; ++d) {
+                    const uint64_t left = r->groups[d] - base[d];
+                    count[d] = left < limit[d] ? (uint32_t)left : limit[d];
+                    group_offset[d] = (size_t)base[d];
+                    item_offset[d] = (size_t)base[d] * r->local[d];
+                }
+                if (push_size > 0u) {
+                    garnet_spv_put_ndrange(r->layout, GARNET_SPV_PUSH_REGION_OFFSET, item_offset, push);
+                    garnet_spv_put_ndrange(r->layout, GARNET_SPV_PUSH_REGION_GROUP_OFFSET, group_offset, push);
+                    dev->fn.cmd_push_constants(cmd, c->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, push_size,
+                                               push);
+                }
+                dev->fn.cmd_dispatch(cmd, count[0], count[1], count[2]);
+            }
+        }
     }
-    dev->fn.cmd_dispatch(cmd, c->group_x, c->group_y, c->group_z);
 
     VkMemoryBarrier mb;
     memset(&mb, 0, sizeof(mb));
@@ -1288,9 +1313,10 @@ static bool record_compute_dispatch(garnet_vk_device *dev, VkCommandBuffer cmd, 
 
 bool garnet_vk_compute_dispatch(garnet_vk_device *dev, VkPipeline pipeline, VkPipelineLayout pipeline_layout,
                                 VkDescriptorSetLayout desc_layout, const garnet_vk_desc_binding *bindings,
-                                uint32_t binding_count, const void *push_data, uint32_t push_size, uint32_t group_x,
-                                uint32_t group_y, uint32_t group_z, bool profile, garnet_vk_dispatch_timestamps *ts) {
-    if (!dev || !dev->device || !pipeline || !pipeline_layout || group_x == 0u || group_y == 0u || group_z == 0u) {
+                                uint32_t binding_count, const void *push_data, uint32_t push_size,
+                                const garnet_vk_ndrange *range, bool profile, garnet_vk_dispatch_timestamps *ts) {
+    if (!dev || !dev->device || !pipeline || !pipeline_layout || !range || !range->layout || range->groups[0] == 0u ||
+        range->groups[1] == 0u || range->groups[2] == 0u) {
         return false;
     }
 
@@ -1339,7 +1365,7 @@ bool garnet_vk_compute_dispatch(garnet_vk_device *dev, VkPipeline pipeline, VkPi
         dev->fn.update_descriptor_sets(dev->device, binding_count, writes, 0u, NULL);
     }
 
-    compute_dispatch_ctx ctx = { pipeline, pipeline_layout, desc_set, push_data, push_size, group_x, group_y, group_z };
+    compute_dispatch_ctx ctx = { pipeline, pipeline_layout, desc_set, push_data, push_size, range };
     const bool ok = submit_one_shot(dev, record_compute_dispatch, &ctx, profile, ts);
 
     if (desc_set) {

@@ -148,6 +148,19 @@ typedef struct garnet_spv_ndrange {
     } push[GARNET_SPV_PUSH_COUNT];
 } garnet_spv_ndrange;
 
+/* Writes the three values a module asked for, at the width it declared. */
+static inline void garnet_spv_put_ndrange(const garnet_spv_ndrange *nd, garnet_spv_ndrange_push which,
+                                          const size_t value[3], uint8_t *push) {
+    const uint32_t size = nd->push[which].size;
+    for (uint32_t d = 0u; d < 3u && size != 0u; ++d) {
+        const uint64_t wide = value[d];
+        const uint32_t narrow = (uint32_t)value[d];
+        const size_t width = size / 3u;
+        memcpy(push + nd->push[which].offset + d * width,
+               width == sizeof(wide) ? (const void *)&wide : (const void *)&narrow, width);
+    }
+}
+
 typedef struct garnet_spv_kernel {
     uint32_t entry_id;
     uint32_t exec_model;

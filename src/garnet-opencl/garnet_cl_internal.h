@@ -26,6 +26,7 @@
 #define GARNET_CL_MAX_DTOR_CBS 16u
 #define GARNET_CL_MAX_ACTIVE_MAPS 32u
 #define GARNET_CL_MAX_PUSH_BYTES 256u
+#define GARNET_CL_MAX_DISPATCH_PARTS 65536u /* vkCmdDispatch calls recorded for one NDRange */
 
 extern const cl_icd_dispatch garnet_cl_icd_dispatch_table;
 
