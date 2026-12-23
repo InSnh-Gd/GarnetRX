@@ -2357,6 +2357,7 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
 
     impl_->ib_ring.commit(ring_slot, submit_out.seqno);
     out_seq = submit_out.seqno;
+    for (const auto &s : spec.signals) if (s.event) s.event->note_scheduled(s.value);
 
     if (!has_task_draws && native_sync_submit_enabled()) {
         if (!wait_seqno(submit_out.seqno, spec.timeout_ns, res.error)) {

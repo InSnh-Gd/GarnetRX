@@ -292,6 +292,7 @@ struct NativeSubmitResult {
     bool     ok = false;
     bool     used_umq = false;
     bool     is_sdma = false;
+    bool     completed = false; /* already retired; there is no ticket to wait for */
     uint64_t seqno = 0;
     uint32_t ib_ring_slot = 0u;
     uint32_t ib_dwords = 0;

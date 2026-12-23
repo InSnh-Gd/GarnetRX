@@ -97,6 +97,8 @@ __attribute__((visibility("hidden")))
 __attribute__((visibility("hidden")))
 @interface GarnetNativeMTL4Compiler : NSObject
 
+@property (nonatomic, strong, nullable) id gmSerializer;
+
 @property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
 @property (nonatomic, copy, nullable) NSString *label;
 
@@ -159,15 +161,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage;
 - (void)updateFence:(id)fence afterEncoderStages:(NSUInteger)stages;
 - (void)waitForFence:(id)fence beforeEncoderStages:(NSUInteger)stages;
 - (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value;
-- (void)barrierAfterEncoderStages:(NSUInteger)afterStages
-                     beforeEncoderStages:(NSUInteger)beforeStages
-                       visibilityOptions:(NSUInteger)visibilityOptions;
-- (void)barrierAfterQueueStages:(NSUInteger)afterStages
-                    beforeStages:(NSUInteger)beforeStages
-               visibilityOptions:(NSUInteger)visibilityOptions;
-- (void)writeTimestampWithGranularity:(NSUInteger)granularity
-                             intoHeap:(id)counterHeap
-                              atIndex:(NSUInteger)index;
 - (void)endEncoding;
 
 @end
@@ -235,6 +228,8 @@ __attribute__((visibility("hidden")))
                                  error:(NSError * _Nullable * _Nullable)error;
 - (nullable id)newCounterHeapWithDescriptor:(id)descriptor
                                       error:(NSError * _Nullable * _Nullable)error;
+/* A WMMA pipeline for a recognized matmul kernel; nil without error for any other function. */
+- (nullable id)gmNewMtl4WmmaPipelineForFunction:(id)function error:(NSError * _Nullable * _Nullable)error;
 /* Direct pure-native Metal 4 tensor GEMM helper (used by test_native_m5_real_apps_live.mm). */
 - (nullable id)gmNewMtl4WmmaGemmPipelineWithDtypeTag:(uint8_t)dtypeTag
                                               transA:(BOOL)transA

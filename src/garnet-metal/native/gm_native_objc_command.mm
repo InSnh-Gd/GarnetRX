@@ -781,6 +781,8 @@ static const void *gm_resource_root(id obj) {
         return nil;
     }
     [enc gmSetEndSampleTimestamps:std::move(endSamples)];
+    if ([descriptor respondsToSelector:@selector(dispatchType)])
+        [enc gmSetDispatchType:[(MTLComputePassDescriptor *)descriptor dispatchType]];
     std::lock_guard<std::mutex> lock(_stateMutex);
     if (_committed || _activeEncoder != nil) {
         if (!_encodeError) {
@@ -1636,7 +1638,7 @@ static const void *gm_resource_root(id obj) {
         // A synchronous wait can fail after submission has returned a ticket.
         if (seq || compSeq) {
             outPending.tickets.push_back({engine, seq, compSeq});
-        } else if (result.ok) {
+        } else if (result.ok && !result.completed) {
             _retirementUnconfirmed = YES;
             result.ok = false;
             result.error = "missing GPU retirement ticket";
@@ -1813,7 +1815,9 @@ static const void *gm_resource_root(id obj) {
                 if (hasKernelTimelineDag && batch.waitTimeoutMS == 0ull &&
                     [batch.event gmBindKernelTimeline:tlOps roPage:tlRoPage error:nil]) {
                     gm::native::NativeTimelineEvent *ke = [batch.event gmKernelTimelineEvent];
-                    if (ke) {
+                    /* A value nobody has submitted yet is waited for here, without the submit
+                     * lock that the signaling command buffer may need. */
+                    if (ke && ke->is_scheduled(batch.syncValue)) {
                         pendingKernelWaits.push_back({ke, batch.syncValue, 0u});
                         continue;
                     }
@@ -1858,6 +1862,11 @@ static const void *gm_resource_root(id obj) {
         }
 
         if (batch.kind == gm::native::mtl::ExecBatchKind::Compute) {
+            if (NSError *ie = gm::native::mtl::resolve_indirect_thread_dispatches(work[batchIdx].dispatches)) {
+                poisonAllRemaining(batchIdx, ie);
+                return ie;
+            }
+            if (batch.dispatches.empty()) continue;
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);
                 return he;
@@ -1988,6 +1997,10 @@ static const void *gm_resource_root(id obj) {
                 spec.dispatch_threads[2] = item.grid[2];
                 spec.custom_stage_table_va = item.imageTableVA;
                 spec.address_check = item.addressCheck;
+                spec.is_indirect = item.indirectVA != 0ull;
+                spec.indirect_args_va = item.indirectVA;
+                spec.indirect_args_bo_id = item.indirectBoId;
+                spec.indirect_args_offset = item.indirectOffset;
                 if (kernels[i].bindings && kernels[i].bindings->uses_heap) {
                     spec.tier2_heap_va = _core->resourceHeap.user_value(_core->runner->zero_page_va());
                     heapImages = true;

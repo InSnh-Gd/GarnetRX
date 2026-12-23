@@ -31,6 +31,7 @@
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_vft.h"
+#import "gm_native_objc_mtl4_internal.h"
 
 #include "gm_native_compute_runner.h"
 #include "gm_native_ai_wmma.h"
@@ -472,6 +473,11 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
     MTLAccelerationStructureSizes zero = {0, 0, 0};
+    if (@available(macOS 26.0, *)) {
+        if ([descriptor isKindOfClass:MTL4AccelerationStructureDescriptor.class])
+            descriptor = gm_mtl4_as_descriptor(self, (MTL4AccelerationStructureDescriptor *)descriptor,
+                                               NO, nil);
+    }
     if (!descriptor) {
         return zero;
     }
@@ -1105,7 +1111,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
             return [self unsupportedSelector:_cmd error:error];
     }
     std::vector<gm::native::NativeExternalLinkedTarget> extTargets;
-    if (descriptor.preloadedLibraries.count || linked.binaryFunctions.count) {
+    if (descriptor.preloadedLibraries.count) {
         if (!gm::native::dynlib::native_dynlib_ready(
                 gm::native::mtl::is_current_process_window_server(),
                 std::getenv("GARNET_NATIVE_DYNLIB"))) {
@@ -1145,53 +1151,6 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
             }
         }
         std::unordered_set<std::string> addedSyms;
-        for (id bfObj in linked.binaryFunctions) {
-            if (![bfObj isKindOfClass:[GarnetNativeFunction class]] ||
-                [(GarnetNativeFunction *)bfObj device] != self) {
-                if (error) {
-                    *error = [GarnetNativeDynamicLibrary
-                        gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorCompilationFailure)
-                               detail:@"binaryFunctions must belong to this GarnetDevice"];
-                }
-                return nil;
-            }
-            auto *bf = static_cast<GarnetNativeFunction *>(bfObj);
-            NSString *en = [bf gmEntryName];
-            NSData *bc = [bf gmBitcodeData];
-            if (!en || en.length == 0 || !bc || bc.length == 0) {
-                if (error) {
-                    *error = [GarnetNativeDynamicLibrary
-                        gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorCompilationFailure)
-                               detail:@"binaryFunction missing AIR bitcode or entry name"];
-                }
-                return nil;
-            }
-            bool matchedPreloaded = (preloaded.count == 0);
-            for (GarnetNativeDynamicLibrary *dl in preloaded) {
-                if ([dl gmExportsSymbol:en]) {
-                    matchedPreloaded = true;
-                    break;
-                }
-            }
-            if (!matchedPreloaded) {
-                if (error) {
-                    *error = [GarnetNativeDynamicLibrary
-                        gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorUnresolvedInstallName)
-                               detail:[NSString stringWithFormat:@"binaryFunction %@ not found in preloadedLibraries", en]];
-                }
-                return nil;
-            }
-            const std::string symName(en.UTF8String);
-            if (!addedSyms.insert(symName).second) {
-                continue;
-            }
-            gm::native::NativeExternalLinkedTarget et;
-            const auto *bp = static_cast<const uint8_t *>(bc.bytes);
-            et.bitcode.assign(bp, bp + bc.length);
-            et.entry_name = symName;
-            et.func_constants = [bf gmFuncConstants];
-            extTargets.push_back(std::move(et));
-        }
         for (GarnetNativeDynamicLibrary *dl in preloaded) {
             const auto &c = [dl gmContainer];
             for (const auto &sym : c.symbols) {
@@ -1219,7 +1178,9 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
     }
     NSMutableArray<id> *linkedFuncs = nil;
     std::unordered_map<std::string, std::vector<std::string>> linkedGroups;
-    if (linked.functions.count || linked.privateFunctions.count || linked.groups.count) {
+    /* Binary functions are linked like any other visible function, so they get handles too. */
+    if (linked.functions.count || linked.privateFunctions.count || linked.binaryFunctions.count ||
+        linked.groups.count) {
         if (!gm::native::vft::native_vft_ready(
                 gm::native::mtl::is_current_process_window_server(),
                 std::getenv("GARNET_NATIVE_VFT")) &&
@@ -1229,6 +1190,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
         linkedFuncs = [NSMutableArray array];
         if (linked.functions.count) [linkedFuncs addObjectsFromArray:linked.functions];
         if (linked.privateFunctions.count) [linkedFuncs addObjectsFromArray:linked.privateFunctions];
+        if (linked.binaryFunctions.count) [linkedFuncs addObjectsFromArray:linked.binaryFunctions];
         if (linked.groups.count) {
             for (id gkey in linked.groups) {
                 if (![gkey isKindOfClass:[NSString class]] || [(NSString *)gkey length] == 0) {
@@ -1299,6 +1261,8 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
            supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : NO)
                           archivePayload:payload
                                    error:error];
+                        [pso gmLimitTotalThreads:descriptor.maxTotalThreadsPerThreadgroup];
+                        return pso;
                     }
                 }
             }

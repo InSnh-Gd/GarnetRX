@@ -52,6 +52,10 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, readonly, nullable) GarnetNativeTexture *parentTexture;
 @property (nonatomic, readonly) NSUInteger parentRelativeLevel;
 @property (nonatomic, readonly) NSUInteger parentRelativeSlice;
+/* First level and slice counted from the root texture, which owns the memory. */
+@property (nonatomic, readonly) NSUInteger gmRootLevel;
+@property (nonatomic, readonly) NSUInteger gmRootSlice;
+@property (nonatomic, readonly) GarnetNativeTexture *gmRootTexture;
 @property (nonatomic, readonly, nullable) IOSurfaceRef iosurface;
 @property (nonatomic, readonly) NSUInteger iosurfacePlane;
 @property (nonatomic, readonly, nullable) id buffer;
@@ -166,6 +170,9 @@ __attribute__((visibility("hidden")))
 @end
 
 /* Passes through anything that is not a native sampler so the setter reports it. */
+/* IOSurface pixel format the native texture import expects for an MTLPixelFormat, or 0. */
+uint32_t gm_iosurface_fourcc_for_format(uint32_t mtl_fmt);
+
 id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMax,
                                  const float * _Nullable bias);
 
@@ -174,6 +181,7 @@ __attribute__((visibility("hidden")))
 
 @property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
 @property (nonatomic, readonly, copy, nullable) NSString *label;
+@property (nonatomic, readonly) BOOL supportArgumentBuffers;
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
                                device:(GarnetDevice *)device

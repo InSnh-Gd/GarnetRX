@@ -257,6 +257,8 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, assign) gm::native::mtl::Mtl4MatmulGrid gmMatmulGrid;
 @property (nonatomic, assign) gm::native::mtl::ComputeResources gmComputeResources;
 @property (atomic, strong, nullable) NSData *reflectionData; /* AIRR; also a private getter clients call */
+/* The metallib the function was loaded from, for services Metal.framework provides per library. */
+@property (atomic, strong, nullable) NSData *gmLibraryData;
 
 @property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
 @property (nonatomic, readonly, copy) NSString *name;

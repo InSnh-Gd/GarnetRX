@@ -115,14 +115,22 @@ int main(int argc, const char *argv[]) {
         // Isolate a real cache miss; forced fallback intentionally disables the watcher.
         setenv("RDNA4M_TEST_INPROC", "0", 1);
         id<MTLRenderPipelineState> cold = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
-        if (!cold || [(id)cold rdna4Real]) fail(@"cold placeholder not exercised");
-        draw(queue, texture, cold, NO, NO);
-        NSUInteger bad = check(device, queue, texture, NO, "cold-load");
+        if (!cold) fail(error.description ?: @"pipeline creation failed");
+        /* A backend without placeholder pipelines returns the final pipeline at once; only the
+         * retained-content checks apply to it. */
+        const BOOL placeholders = [(id)cold respondsToSelector:@selector(rdna4Real)];
+        NSUInteger bad = 0;
+        if (placeholders) {
+            if ([(id)cold rdna4Real]) fail(@"cold placeholder not exercised");
+            draw(queue, texture, cold, NO, NO);
+            bad = check(device, queue, texture, NO, "cold-load");
+        }
         setenv("RDNA4M_TEST_INPROC", "1", 1);
         if (![device newRenderPipelineStateWithDescriptor:descriptor error:&error]) fail(error.description);
         double deadline = NSProcessInfo.processInfo.systemUptime + 5;
-        while (![(id)cold rdna4Real] && NSProcessInfo.processInfo.systemUptime < deadline) usleep(1000);
-        if (![(id)cold rdna4Real]) fail(@"placeholder did not hot-swap");
+        while (placeholders && ![(id)cold rdna4Real] && NSProcessInfo.processInfo.systemUptime < deadline)
+            usleep(1000);
+        if (placeholders && ![(id)cold rdna4Real]) fail(@"placeholder did not hot-swap");
         // A compositor only repaints new damage; it does not redraw the whole surface after hot-swap.
         draw(queue, texture, cold, NO, YES);
         bad += check(device, queue, texture, YES, "hot-swap-partial-repaint");
@@ -136,7 +144,8 @@ int main(int argc, const char *argv[]) {
         error = nil;
         id<MTLRenderPipelineState> halfCold = [device newRenderPipelineStateWithDescriptor:partialMiss error:&error];
         if (!halfCold || error) fail(error.description ?: @"single-stage hit + miss fallback returned nil");
-        puts("RENDER_FALLBACK_PASS cold_preserved=1024 hot_repaint=64 preserved=960 partial_miss=ok native_display_transport=untested");
+        printf("RENDER_FALLBACK_PASS placeholders=%d hot_repaint=64 preserved=960 partial_miss=ok "
+               "native_display_transport=untested\n", placeholders);
         _exit(0);
     }
 }

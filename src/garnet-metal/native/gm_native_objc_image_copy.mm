@@ -17,11 +17,11 @@ static bool raw_descriptor(GarnetDeviceCore &core, GarnetNativeTexture *tex,
         err = "raw blit requires an uncompressed color format";
         return false;
     }
-    if (level >= layout.desc.mipmap_levels) {
+    if (level + [tex gmRootLevel] >= layout.desc.mipmap_levels) {
         err = "raw blit mip level out of range";
         return false;
     }
-    const NSUInteger effSlice = slice + [tex parentRelativeSlice];
+    const NSUInteger effSlice = slice + [tex gmRootSlice];
     if (effSlice >= layout.desc.array_length) {
         err = "raw blit array slice out of range";
         return false;
@@ -34,12 +34,12 @@ static bool raw_descriptor(GarnetDeviceCore &core, GarnetNativeTexture *tex,
         err = "unsupported raw image element size";
         return false;
     }
-    view.first_level = static_cast<uint32_t>(level + [tex parentRelativeLevel]);
+    view.first_level = static_cast<uint32_t>(level + [tex gmRootLevel]);
     view.level_count = 1u;
     view.first_layer = static_cast<uint32_t>(effSlice);
     view.layer_count = 1u;
     view.allow_dcc = layout.gfx12_dcc_enabled;
-    return core.surfaceCtx.build_image_descriptor(layout, [tex gmBaseGpuVA], view, out, err);
+    return core.surfaceCtx.build_image_descriptor(layout, [[tex gmRootTexture] gmBaseGpuVA], view, out, err);
 }
 
 static bool compile_copy(NativeComputeRunner &runner, bool srcImage, bool dstImage,

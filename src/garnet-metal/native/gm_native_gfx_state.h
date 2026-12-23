@@ -198,6 +198,7 @@ typedef struct gm_native_gfx_depth_target {
     uint32_t               slice_start;
     uint32_t               slice_max;
     uint32_t               max_mip;
+    uint32_t               mip_level;          /* width/height stay those of level 0 */
     bool                   hiz_enabled;        /* True if HiZ metadata surface is active */
     bool                   hiz_is_meta_op;     /* Internal meta clear/blit keeps HiZ enabled */
     bool                   z_compress_disable;
@@ -219,7 +220,7 @@ typedef struct gm_native_gfx_color_target {
     bool                        enabled;
     uint64_t                    gpu_va;         /* 256B (linear) or 64 KiB (SW_64KB_2D) aligned */
     gm_native_gfx_format_t      format;
-    uint32_t                    width;
+    uint32_t                    width;          /* of level 0, whatever mip_level is */
     uint32_t                    height;
     uint32_t                    linear_pitch_pixels; /* For linear (swizzle_mode=0): row pitch in pixels; 0 => width */
     uint32_t                    depth;          /* 1 for 2D, total slices for 2DArray/Cube, depth for 3D */
@@ -1505,7 +1506,7 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
     }
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028008_DB_DEPTH_VIEW1, 0u)) {
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028008_DB_DEPTH_VIEW1, dt->mip_level & 0x1Fu)) {
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
     }

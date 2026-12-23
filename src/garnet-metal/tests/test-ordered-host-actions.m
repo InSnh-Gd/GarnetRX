@@ -8,8 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
-extern unsigned rdna4_audit_submission_count(void);
-extern unsigned rdna4_audit_wait_count(void);
+#include "garnet_audit_optional.h"
 
 typedef BOOL (^RDNA4OrderedHostAction)(NSError **);
 
@@ -321,6 +320,13 @@ int main(int argc, const char *argv[]) {
             fail([NSString stringWithFormat:@"bundle: %@", loadError]);
         id<MTLDevice> device = [[objc_getClass("GarnetDevice") alloc] init];
         if (!device) fail(@"device");
+        /* Ordered host actions are a private command-buffer entry point; say so, rather than
+         * crash, on a backend that does not have it. */
+        if (![[[device newCommandQueue] commandBuffer]
+                respondsToSelector:@selector(rdna4EncodeOrderedHostAction:error:)]) {
+            puts("HOST_ACTION_UNSUPPORTED backend has no ordered host action entry point");
+            return 77;
+        }
         if (!strcmp(mode, "ordering")) ordering(device);
         else if (!strcmp(mode, "success")) successBarrier(device);
         else if (!strcmp(mode, "failure")) failure(device);

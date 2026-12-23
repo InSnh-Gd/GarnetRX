@@ -64,6 +64,7 @@ struct SlotBinding {
     uint32_t _dynamicTgBytes;
     std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
     BOOL _ended;
+    MTLDispatchType _dispatchType; /* reported only: hazards are tracked either way */
 }
 
 - (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
@@ -556,10 +557,13 @@ struct SlotBinding {
 
     auto core = [_cmdBuf gmCore];
     mtl::ComputeImageTable table;
+    const void *tableCpu = nullptr;
     if (!core || !core->runner ||
         !table.init(item.bufferVAs.data(), _maxBoundSlotPlusOne, core->runner->zero_page_va(),
                     item.local, item.groups, item.grid))
         return make_native_objc_error(5, @"invalid image dispatch table");
+    if (item.indirectVA) /* threads_per_grid then follows the GPU-read group counts */
+        std::memset(table.bytes + GM_NATIVE_STAGE_TABLE_GRID_SIZE_BASE, 0, 3 * sizeof(uint32_t));
     for (size_t i = 0; i < _maxBoundSlotPlusOne; ++i)
         table.setLength(i, (resources.tensors.descriptorMask & (1u << i))
                                ? sizeof(NativeTensorGpuDescriptor) : _slots[i].length - _slots[i].offset);
@@ -615,14 +619,13 @@ struct SlotBinding {
     }
     if (!write_inline_samplers(core->surfaceCtx, *bindings, table.bytes, sizeof(table.bytes), samplerError))
         return make_native_objc_error(4, @(samplerError.c_str()));
-    const void *tableCPU = nullptr;
     if (![_cmdBuf gmAllocateTransientBytes:table.bytes length:sizeof(table.bytes)
-                                  outGpuVA:item.imageTableVA outCpuPtr:&tableCPU error:&error])
+                                  outGpuVA:item.imageTableVA outCpuPtr:&tableCpu error:&error])
         return error ?: make_native_objc_error(4, @"image table allocation failed");
     if (checked) {
         auto &check = item.addressCheck;
         check.label = _pipeline.label.UTF8String ?: "unnamed kernel";
-        check.table = static_cast<const uint8_t *>(tableCPU);
+        check.table = static_cast<const uint8_t *>(tableCpu);
         check.table_va = item.imageTableVA;
         check.table_bytes = sizeof(table.bytes);
         const uint32_t used = resources.bufferReadOnlyMask | resources.bufferWriteMask;
@@ -633,6 +636,10 @@ struct SlotBinding {
                                      bound ? _slots[i].length - _slots[i].offset : 0ull});
         }
     }
+    /* Dispatch sizes known only at submit are written into the table then. */
+    item.imageTableCpu = const_cast<uint8_t *>(static_cast<const uint8_t *>(tableCpu));
+    if (item.indirectThreads && !item.imageTableCpu)
+        return make_native_objc_error(1, @"indirect thread dispatch needs a patchable image table");
     return nil;
 }
 
@@ -785,9 +792,12 @@ struct SlotBinding {
         }
     }
 
+    const bool empty = !threadgroupsPerGrid.width || !threadgroupsPerGrid.height ||
+                       !threadgroupsPerGrid.depth;
     std::string err;
     const auto st = gm::native::mtl::validate_dispatch_threadgroups(
-        threadgroupsPerGrid.width, threadgroupsPerGrid.height, threadgroupsPerGrid.depth,
+        empty ? 1u : threadgroupsPerGrid.width, empty ? 1u : threadgroupsPerGrid.height,
+        empty ? 1u : threadgroupsPerGrid.depth,
         threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth,
         static_cast<uint32_t>(_pipeline.maxTotalThreadsPerThreadgroup), err);
     if (st != gm::native::mtl::MtlStatus::Ok) {
@@ -796,6 +806,8 @@ struct SlotBinding {
             [NSString stringWithUTF8String:err.c_str()])];
         return;
     }
+
+    if (empty) return;
 
     gm::native::mtl::ComputeDispatchItem item;
     item.local[0] = static_cast<uint32_t>(threadsPerThreadgroup.width);
@@ -820,10 +832,12 @@ struct SlotBinding {
         return;
     }
 
+    const bool empty = !threadsPerGrid.width || !threadsPerGrid.height || !threadsPerGrid.depth;
     bool nonUniform = false;
     std::string err;
     const auto st = gm::native::mtl::validate_dispatch_threads(
-        threadsPerGrid.width, threadsPerGrid.height, threadsPerGrid.depth,
+        empty ? 1u : threadsPerGrid.width, empty ? 1u : threadsPerGrid.height,
+        empty ? 1u : threadsPerGrid.depth,
         threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth,
         static_cast<uint32_t>(_pipeline.maxTotalThreadsPerThreadgroup), nonUniform, err);
     if (st != gm::native::mtl::MtlStatus::Ok) {
@@ -832,6 +846,8 @@ struct SlotBinding {
             [NSString stringWithUTF8String:err.c_str()])];
         return;
     }
+
+    if (empty) return;
 
     gm::native::mtl::ComputeDispatchItem item;
     item.local[0] = static_cast<uint32_t>(threadsPerThreadgroup.width);
@@ -847,6 +863,166 @@ struct SlotBinding {
     item.isNonUniform = nonUniform;
     [self gmSnapshotAndAppendItem:item];
 }
+
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)offset
+                         threadsPerThreadgroup:(MTLSize)local {
+    using gm::native::mtl::make_native_objc_error;
+    if (_ended) return;
+    if (!_pipeline) {
+        [_cmdBuf gmRecordEncodeError:make_native_objc_error(
+            4, @"indirect dispatch called without compute pipeline state")];
+        return;
+    }
+    std::string err;
+    const auto st = gm::native::mtl::validate_dispatch_threadgroups(
+        1u, 1u, 1u, local.width, local.height, local.depth,
+        static_cast<uint32_t>(_pipeline.maxTotalThreadsPerThreadgroup), err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:make_native_objc_error(
+            gm::native::objc_detail::status_to_err_code(st), @(err.c_str()))];
+        return;
+    }
+    GarnetNativeBuffer *args = [self gmIndirectArgs:indirectBuffer
+                                             offset:offset
+                                             length:sizeof(MTLDispatchThreadgroupsIndirectArguments)];
+    if (!args) return;
+    gm::native::mtl::ComputeDispatchItem item;
+    item.local[0] = static_cast<uint32_t>(local.width);
+    item.local[1] = static_cast<uint32_t>(local.height);
+    item.local[2] = static_cast<uint32_t>(local.depth);
+    item.indirectVA = [args gmBaseGpuVA] + offset;
+    if (args.heap && [args.heap isKindOfClass:GarnetNativeHeap.class]) {
+        item.indirectBoId = [(GarnetNativeHeap *)args.heap gmBackingBO].gpu_va;
+        item.indirectOffset = static_cast<uint64_t>(args.heapOffset) + offset;
+    } else {
+        item.indirectBoId = [args gmBaseGpuVA];
+        item.indirectOffset = offset;
+    }
+    item.retainedBuffers.push_back(args);
+    [self gmSnapshotAndAppendItem:item];
+}
+
+/* `arguments` holds MTLDispatchThreadsIndirectArguments by the time the dispatch is
+ * submitted; sizes are filled in there. */
+- (void)gmDispatchThreadsIndirect:(GarnetNativeBuffer *)arguments {
+    if (_ended || !_pipeline) return;
+    gm::native::mtl::ComputeDispatchItem item;
+    item.useDispatchThreads = true;
+    item.indirectThreads = arguments;
+    item.threadLimit = static_cast<uint32_t>(_pipeline.maxTotalThreadsPerThreadgroup);
+    item.retainedBuffers.push_back(arguments);
+    [self gmSnapshotAndAppendItem:item];
+}
+
+/* Arguments the GPU fetches: same device, dword aligned and fully inside the buffer. */
+- (nullable GarnetNativeBuffer *)gmIndirectArgs:(id)buffer offset:(NSUInteger)offset length:(NSUInteger)length {
+    GarnetNativeBuffer *args = [buffer isKindOfClass:GarnetNativeBuffer.class]
+                                   ? static_cast<GarnetNativeBuffer *>(buffer) : nil;
+    if (!args || args.device != _device || args.isAliasable || (offset & 3u) || offset > args.length ||
+        length > args.length - offset) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"invalid indirect argument buffer or offset")];
+        return nil;
+    }
+    return args;
+}
+
+/* No kernel with stage_in can be created, so the region has nothing to bound; still check it. */
+- (void)setStageInRegion:(MTLRegion)region { (void)region; }
+- (void)setStageInRegionWithIndirectBuffer:(id)buffer indirectBufferOffset:(NSUInteger)offset {
+    if (_ended) return;
+    (void)[self gmIndirectArgs:buffer offset:offset length:sizeof(MTLStageInRegionIndirectArguments)];
+}
+
+/* Strides only feed stage_in fetches; the binding itself is the ordinary one. */
+- (void)setBuffer:(id)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride
+          atIndex:(NSUInteger)index {
+    (void)stride;
+    [self setBuffer:buffer offset:offset atIndex:index];
+}
+
+- (void)setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    (void)stride;
+    [self setBufferOffset:offset atIndex:index];
+}
+
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride
+         atIndex:(NSUInteger)index {
+    (void)stride;
+    [self setBytes:bytes length:length atIndex:index];
+}
+
+- (void)setBuffers:(const id __unsafe_unretained *)buffers offsets:(const NSUInteger *)offsets
+         withRange:(NSRange)range {
+    if (_ended) return;
+    if (((!buffers || !offsets) && range.length) ||
+        !gm::native::mtl::binding_range(range.location, range.length, gm::native::mtl::kMaxBufferBindings)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute buffer range")];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
+}
+
+- (void)setBuffers:(const id __unsafe_unretained *)buffers offsets:(const NSUInteger *)offsets
+  attributeStrides:(const NSUInteger *)strides withRange:(NSRange)range {
+    (void)strides;
+    [self setBuffers:buffers offsets:offsets withRange:range];
+}
+
+- (void)setSamplerState:(id)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax
+                atIndex:(NSUInteger)index {
+    [self setSamplerState:gm_sampler_with_lod(sampler, lodMin, lodMax, nullptr) atIndex:index];
+}
+
+- (void)setSamplerStates:(const id __unsafe_unretained *)samplers lodMinClamps:(const float *)mins
+            lodMaxClamps:(const float *)maxs withRange:(NSRange)range {
+    if (_ended) return;
+    if (((!samplers || !mins || !maxs) && range.length) ||
+        !gm::native::mtl::binding_range(range.location, range.length, gm::native::kNativeComputeSampDescLimit)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute sampler range")];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setSamplerState:samplers[i] lodMinClamp:mins[i] lodMaxClamp:maxs[i] atIndex:range.location + i];
+}
+
+- (void)memoryBarrierWithResources:(const id __unsafe_unretained *)resources count:(NSUInteger)count {
+    if (_ended) return;
+    if (count && !resources) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"barrier resources are NULL")];
+        return;
+    }
+    if (count) [_cmdBuf gmAppendComputeBarrier];
+}
+
+- (void)useHeap:(id)heap {
+    if (_ended || !heap) return;
+    if (![heap isKindOfClass:GarnetNativeHeap.class] || [(GarnetNativeHeap *)heap device] != _device) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"useHeap requires a heap of this device")];
+        return;
+    }
+    [_cmdBuf gmRetainInFlight:heap];
+}
+
+- (void)useHeaps:(const id __unsafe_unretained *)heaps count:(NSUInteger)count {
+    if (_ended) return;
+    if (count && !heaps) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"useHeaps NULL array")];
+        return;
+    }
+    for (NSUInteger i = 0; i < count; ++i) [self useHeap:heaps[i]];
+}
+
+/* Tile memory of compute kernels is sized by the compiler; debug labels have no GPU effect. */
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { (void)width; (void)height; }
+- (void)pushDebugGroup:(NSString *)string { (void)string; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(NSString *)string { (void)string; }
+
+- (MTLDispatchType)dispatchType { return _dispatchType; }
+- (void)gmSetDispatchType:(MTLDispatchType)type { _dispatchType = type; }
 
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
     if (_ended) return;
@@ -1167,6 +1343,7 @@ struct SlotBinding {
     GarnetNativeCommandBuffer *_cmdBuf;
     std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
     BOOL _ended;
+    MTLDispatchType _dispatchType; /* reported only: hazards are tracked either way */
 }
 
 - (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf

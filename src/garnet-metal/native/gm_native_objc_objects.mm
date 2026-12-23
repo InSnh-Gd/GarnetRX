@@ -1452,6 +1452,7 @@ static NSInteger air_patch_cp_count(const gm::air::AirEntryPointMeta &ep) {
                                       maxTotalThreadsPerTG:ep.max_total_threads_per_threadgroup
                                        requiresSimdgroup32:ep.requires_simdgroup_32 ? YES : NO];
             fn.gmComputeResources = gm::native::mtl::compute_resources(mod, ep);
+            fn.gmLibraryData = backing;
             fn.gmMatmulGrid = mpp_grid(mod, ep);
             [fn gmSetPatchType:air_patch_type_to_mtl(ep.patch_type)
              controlPointCount:air_patch_cp_count(ep)];
@@ -1684,6 +1685,7 @@ static gm::native::NativePretranslatePool *ensure_native_pretranslate_pool(
                                           maxTotalThreadsPerTG:maxTG
                                            requiresSimdgroup32:reqSimd32];
                 fn.gmComputeResources = resources;
+                fn.gmLibraryData = _backingData;
                 if (idx.reflection_size)
                     fn.reflectionData = [_backingData subdataWithRange:NSMakeRange(idx.reflection_offset, idx.reflection_size)];
                 fn.gmMatmulGrid = grid;

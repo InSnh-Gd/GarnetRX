@@ -660,6 +660,41 @@ void copy_func_constants(GarnetNativeFunction *fn,
     return YES;
 }
 
+/* The options only steer how Apple's archiver compiles; the entry stored is the same. */
+- (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                          options:(NSUInteger)options
+                                            error:(NSError * _Nullable * _Nullable)error {
+    (void)options;
+    return [self addComputePipelineFunctionsWithDescriptor:descriptor error:error];
+}
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                         options:(NSUInteger)options
+                                           error:(NSError * _Nullable * _Nullable)error {
+    (void)options;
+    return [self addRenderPipelineFunctionsWithDescriptor:descriptor error:error];
+}
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor
+                                             options:(NSUInteger)options
+                                               error:(NSError * _Nullable * _Nullable)error {
+    (void)options;
+    return [self addTileRenderPipelineFunctionsWithDescriptor:descriptor error:error];
+}
+- (BOOL)addMeshRenderPipelineFunctionsWithDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
+                                             options:(NSUInteger)options
+                                               error:(NSError * _Nullable * _Nullable)error API_AVAILABLE(macos(13.0)) {
+    (void)options;
+    return [self addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:error];
+}
+- (BOOL)addLibraryWithDescriptor:(id)descriptor error:(NSError * _Nullable * _Nullable)error {
+    (void)descriptor;
+    if (error) {
+        *error = [GarnetNativeBinaryArchive
+            gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                          detail:@"binary archives cannot hold stitched libraries"];
+    }
+    return NO;
+}
+
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error {
     return [self serializeToURL:url options:0 error:error];
 }
@@ -708,6 +743,25 @@ void copy_func_constants(GarnetNativeFunction *fn,
         return NO;
     }
     return YES;
+}
+
+- (nullable NSData *)gmPipelinesScriptWithError:(NSError * _Nullable * _Nullable)error {
+    NSMutableArray *pipelines = [NSMutableArray array];
+    {
+        std::lock_guard<std::mutex> lock(_mu);
+        for (const auto &e : _container.entries) {
+            NSMutableString *key = [NSMutableString string];
+            for (uint8_t byte : e.key) [key appendFormat:@"%02x", byte];
+            NSString *kind = e.kind == gm::native::ba::ArchiveEntryKind::Compute ? @"compute"
+                             : e.kind == gm::native::ba::ArchiveEntryKind::Render ? @"render" : @"function";
+            [pipelines addObject:@{ @"kind" : kind, @"key_sha256" : key, @"bytes" : @(e.payload.size()) }];
+        }
+    }
+    return [NSJSONSerialization dataWithJSONObject:@{ @"format" : @"GRBA",
+                                                      @"version" : @(gm::native::ba::kGrbaVersionV4),
+                                                      @"pipelines" : pipelines }
+                                           options:0
+                                             error:error];
 }
 
 - (BOOL)gmLookupComputePayloadForKey:(const gm::native::Sha256Digest &)key

@@ -70,6 +70,9 @@ __attribute__((visibility("hidden")))
                options:(NSUInteger)options
                  error:(NSError * _Nullable * _Nullable)error;
 
+/* JSON listing of the stored entries, for the pipeline data set serializer. */
+- (nullable NSData *)gmPipelinesScriptWithError:(NSError * _Nullable * _Nullable)error;
+
 /* Internal pure-native lookup hooks (hidden). */
 - (BOOL)gmLookupComputePayloadForKey:(const gm::native::Sha256Digest &)key
                           outPayload:(gm::native::ba::ArchiveComputePayload &)outPayload;

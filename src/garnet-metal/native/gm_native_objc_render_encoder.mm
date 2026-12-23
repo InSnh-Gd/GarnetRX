@@ -101,6 +101,19 @@ static uint32_t texture_total_slices(GarnetNativeTexture *tex) {
     return static_cast<uint32_t>(std::min<uint64_t>(total, 0x3FFFu));
 }
 
+/* The color block finds a level from the memory and level 0 size of the texture that owns it, so a
+ * view is addressed through its root. */
+static void set_color_target_surface(gm_native_gfx_color_target_t &rt, GarnetNativeTexture *tex, NSUInteger level) {
+    GarnetNativeTexture *root = [tex gmRootTexture];
+    rt.gpu_va = [root gmBaseGpuVA];
+    rt.width = static_cast<uint32_t>(root.width);
+    rt.height = static_cast<uint32_t>(root.height);
+    rt.resource_type = root.textureType == MTLTextureType3D ? 2u : 1u;
+    rt.depth = static_cast<uint32_t>(rt.resource_type == 2u ? root.depth : std::max(1u, texture_total_slices(root)));
+    rt.mip_level = static_cast<uint32_t>([tex gmRootLevel] + level);
+    rt.max_mip = static_cast<uint32_t>(root.mipmapLevelCount - 1);
+}
+
 static inline bool is_pseudo_draw_kind(gm::native::NativeGfxDrawKind kind) {
     return kind == gm::native::NativeGfxDrawKind::TimestampSample ||
            kind == gm::native::NativeGfxDrawKind::OcclusionBegin ||
@@ -245,6 +258,7 @@ struct IoSurfaceWrites {
         GarnetNativeTexture *dt = static_cast<GarnetNativeTexture *>(rpd.depthAttachment.texture);
         _depthTex = dt;
         _depthSlice = static_cast<uint32_t>(rpd.depthAttachment.slice);
+        _depthLevel = static_cast<uint32_t>(rpd.depthAttachment.level);
         _depthLoad = rpd.depthAttachment.loadAction;
         _depthStore = rpd.depthAttachment.storeAction;
         _clearDepth = rpd.depthAttachment.clearDepth;
@@ -255,6 +269,7 @@ struct IoSurfaceWrites {
     }
     if (rpd.stencilAttachment.texture) {
         _stencilSlice = static_cast<uint32_t>(rpd.stencilAttachment.slice);
+        _stencilLevel = static_cast<uint32_t>(rpd.stencilAttachment.level);
         _clearStencil = rpd.stencilAttachment.clearStencil;
         _stencilLoad = rpd.stencilAttachment.loadAction;
         _stencilStore = rpd.stencilAttachment.storeAction;
@@ -1885,6 +1900,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     auto colors = _colors;
     auto depthTex = _depthTex;
     const uint32_t depthSlice = _depthSlice;
+    const uint32_t depthLevel = _depthLevel;
+    const uint32_t stencilLevel = _stencilLevel;
     auto depthLoad = _depthLoad;
     const double clearDepth = _clearDepth;
     auto stencilTex = _stencilTex;
@@ -2256,18 +2273,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             if (!ct.enabled || !ct.texture) return rt;
             const auto &sl = [ct.texture gmSurfaceLayout];
             rt.enabled = true;
-            rt.gpu_va = [ct.texture gmBaseGpuVA];
             rt.format = gm::native::mtl::mtl_format_to_gfx_format(
                 static_cast<uint32_t>(ct.texture.pixelFormat));
             const uint32_t totalSlices = texture_total_slices(ct.texture);
-            const BOOL is3D = (ct.texture.textureType == MTLTextureType3D);
-            rt.width = targetW;
-            rt.height = targetH;
-            rt.depth = is3D ? static_cast<uint32_t>(std::max<NSUInteger>(1, ct.texture.depth))
-                            : std::max<uint32_t>(1u, totalSlices);
-            rt.resource_type = is3D ? 2u : 1u;
-            rt.mip_level = static_cast<uint32_t>(ct.level);
-            rt.max_mip = static_cast<uint32_t>(ct.texture.mipmapLevelCount > 0 ? ct.texture.mipmapLevelCount - 1 : 0);
+            set_color_target_surface(rt, ct.texture, ct.level);
+            GarnetNativeTexture *root = [ct.texture gmRootTexture];
             rt.slice_start = static_cast<uint32_t>(ct.slice);
             const uint32_t maxValidSlice = (totalSlices > 0u) ? (totalSlices - 1u) : 0u;
             rt.slice_max = anyAmpLayerOffset
@@ -2275,14 +2285,16 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                           std::max(static_cast<uint32_t>(ct.slice) + maxAmpLayerOff,
                                                    maxValidSlice))
                                : static_cast<uint32_t>(ct.slice);
+            rt.slice_start += static_cast<uint32_t>([ct.texture gmRootSlice]);
+            rt.slice_max += static_cast<uint32_t>([ct.texture gmRootSlice]);
             rt.sample_count = targetSamples;
             rt.swizzle_mode = sl.valid ? sl.swizzle_mode : ([ct.texture gmIsLinear] ? 0u : 3u);
             if ([ct.texture gmIsLinear]) {
-                const auto &ll = [ct.texture gmLinearLayout];
-                const auto &td = [ct.texture gmValidatedDesc];
+                const auto &ll = [root gmLinearLayout];
+                const auto &td = [root gmValidatedDesc];
                 if (td.mipmap_levels == 1u && !ll.mips.empty() && td.bpe > 0u &&
-                    ll.mips[ct.level].pitch_bytes >= static_cast<uint64_t>(rt.width) * td.bpe) {
-                    rt.linear_pitch_pixels = ll.mips[ct.level].pitch_bytes / td.bpe;
+                    ll.mips[0].pitch_bytes >= static_cast<uint64_t>(rt.width) * td.bpe) {
+                    rt.linear_pitch_pixels = ll.mips[0].pitch_bytes / td.bpe;
                 }
             }
             rt.tile_swizzle = sl.valid ? sl.tile_swizzle : 0u;
@@ -2300,26 +2312,32 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 static_cast<uint32_t>(dt.pixelFormat));
             if (dfmt == GM_NATIVE_FMT_INVALID) return zt;
             const auto &sl = [dt gmSurfaceLayout];
+            GarnetNativeTexture *root = [dt gmRootTexture];
             zt.format = dfmt;
             if (dfmt == GM_NATIVE_FMT_STENCIL8) {
                 zt.z_gpu_va = 0ull;
-                zt.stencil_gpu_va = [dt gmBaseGpuVA];
+                zt.stencil_gpu_va = [root gmBaseGpuVA];
             } else {
-                zt.z_gpu_va = [dt gmBaseGpuVA];
+                zt.z_gpu_va = [root gmBaseGpuVA];
                 if (dfmt == GM_NATIVE_FMT_DEPTH32F_S8) {
-                    zt.stencil_gpu_va = [dt gmBaseGpuVA] + sl.stencil_offset;
+                    zt.stencil_gpu_va = [root gmBaseGpuVA] + sl.stencil_offset;
                 }
             }
-            zt.width = targetW;
-            zt.height = targetH;
+            const bool stencilOnly = (dt == stencilTex && !depthTex);
+            zt.width = static_cast<uint32_t>(root.width);
+            zt.height = static_cast<uint32_t>(root.height);
+            zt.mip_level = static_cast<uint32_t>([dt gmRootLevel]) + (stencilOnly ? stencilLevel : depthLevel);
+            zt.max_mip = static_cast<uint32_t>(root.mipmapLevelCount - 1);
             zt.sample_count = targetSamples;
             const uint32_t zTotalSlices = texture_total_slices(dt);
-            const uint32_t zBaseSlice = (dt == stencilTex && !depthTex) ? stencilSlice : depthSlice;
+            const uint32_t zRootSlice = static_cast<uint32_t>([dt gmRootSlice]);
+            const uint32_t zBaseSlice = zRootSlice + (stencilOnly ? stencilSlice : depthSlice);
             zt.slice_start = zBaseSlice;
-            zt.slice_max = (anyAmpLayerOffset && zTotalSlices > 0u) ? (zTotalSlices - 1u) : zBaseSlice;
+            zt.slice_max = (anyAmpLayerOffset && zTotalSlices > 0u) ? (zRootSlice + zTotalSlices - 1u) : zBaseSlice;
             zt.z_swizzle_mode = sl.valid ? sl.swizzle_mode : 3u;
             zt.s_swizzle_mode = (sl.valid && sl.has_stencil) ? sl.stencil_swizzle_mode : zt.z_swizzle_mode;
-            const bool useHiZ = hizInitAllowed && sl.valid && sl.has_hiz &&
+            /* The HiZ surface describes level 0 only. */
+            const bool useHiZ = hizInitAllowed && zt.mip_level == 0u && sl.valid && sl.has_hiz &&
                                 [dt gmHasHiZ] && ([dt gmHiZMetadataVA] != 0ull) &&
                                 (dfmt != GM_NATIVE_FMT_STENCIL8);
             zt.hiz_enabled = useHiZ;
@@ -2551,13 +2569,6 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 if (is_pseudo_draw_kind(draws[di].call.kind) ||
                     draws[di].call.kind == gm::native::NativeGfxDrawKind::TileDispatch) {
                     continue;
-                }
-                const BOOL hasFrag = draws[di].meshPipeline
-                                         ? [draws[di].meshPipeline gmHasFragmentStage]
-                                         : [draws[di].pipeline gmHasFragmentStage];
-                if (colorEnableMask != 0u && !hasFrag) {
-                    return gm::native::mtl::make_native_objc_error(
-                        5, @"depth-only pipeline (nil fragmentFunction) cannot draw to enabled color attachments");
                 }
                 if (draws[di].pipeline) {
                     batchSpec.required_scratch_bytes_per_wave = std::max(
@@ -3050,16 +3061,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 rsp.color_targets.resize(1);
                 auto &rt = rsp.color_targets[0];
                 rt.enabled = true;
-                rt.gpu_va = [ct.resolveTexture gmBaseGpuVA];
                 rt.format = gm::native::mtl::mtl_format_to_gfx_format(
                     static_cast<uint32_t>(ct.resolveTexture.pixelFormat));
-                rt.width = targetW;
-                rt.height = targetH;
-                rt.depth = 1u;
-                rt.mip_level = static_cast<uint32_t>(ct.resolveLevel);
-                rt.max_mip = static_cast<uint32_t>(ct.resolveTexture.mipmapLevelCount > 0 ? ct.resolveTexture.mipmapLevelCount - 1 : 0);
-                rt.slice_start = static_cast<uint32_t>(ct.resolveSlice) + src.layer;
-                rt.slice_max = static_cast<uint32_t>(ct.resolveSlice) + src.layer;
+                set_color_target_surface(rt, ct.resolveTexture, ct.resolveLevel);
+                rt.slice_start = rt.slice_max = static_cast<uint32_t>(
+                    [ct.resolveTexture gmRootSlice] + ct.resolveSlice) + src.layer;
                 rt.sample_count = 1u;
                 rt.swizzle_mode = rsl.valid ? rsl.swizzle_mode : ([ct.resolveTexture gmIsLinear] ? 0u : 3u);
                 rt.tile_swizzle = rsl.valid ? rsl.tile_swizzle : 0u;

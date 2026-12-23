@@ -6,11 +6,7 @@
 #import <objc/message.h>
 #include <unistd.h>
 
-extern BOOL rdna4_audit_has_device(void);
-extern unsigned rdna4_audit_submission_count(void);
-extern unsigned rdna4_audit_graphics_pipelines(void);
-extern unsigned rdna4_audit_draws(void);
-extern unsigned rdna4_audit_invalid_attachments(void);
+#include "garnet_audit_optional.h"
 
 #include "garnet_probe_harness.h"
 
@@ -22,21 +18,33 @@ static unsigned minimumPipelines;
 - (BOOL)rdna4Finish:(NSError **)error;
 @end
 
+static void (*originalCommit)(id, SEL);
+
+/* Without the audit entry point the commands are executed and their completion checked. */
+static BOOL finishCommands(id commands, NSError **error) {
+    if ([commands respondsToSelector:@selector(rdna4Finish:)]) return [commands rdna4Finish:error];
+    originalCommit(commands, @selector(commit));
+    [(id<MTLCommandBuffer>)commands waitUntilCompleted];
+    *error = ((id<MTLCommandBuffer>)commands).error;
+    return ((id<MTLCommandBuffer>)commands).status == MTLCommandBufferStatusCompleted;
+}
+
 static void preparationCommit(id commands, SEL selector) {
     (void)selector;
     NSError *error = nil;
     unsigned before = rdna4_audit_submission_count();
-    BOOL finished = [commands rdna4Finish:&error];
+    BOOL finished = finishCommands(commands, &error);
     unsigned pipelines = rdna4_audit_graphics_pipelines(), draws = rdna4_audit_draws();
-    if (!finished || error || !rdna4_audit_has_device() || pipelines < minimumPipelines || !draws || rdna4_audit_invalid_attachments() ||
-        rdna4_audit_submission_count() != before) {
+    if (!finished || error ||
+        !GARNET_AUDIT_OK(rdna4_audit_has_device() && pipelines >= minimumPipelines && draws &&
+                         !rdna4_audit_invalid_attachments() && rdna4_audit_submission_count() == before)) {
         fprintf(stderr, "RENDER_PREPARATION_FAIL command=%s finished=%d pipelines=%u draws=%u error=%s\n",
                 preparationCommand.UTF8String, finished, pipelines, draws, error.description.UTF8String);
         _exit(1);
     }
     printf("RENDER_PREPARATION_PASS command=%s pipelines=%u draws=%u simulated_uploads=%u; "
-           "real RADV/ACO, mock BOs, render not submitted, pixels untested\n",
-           preparationCommand.UTF8String, pipelines, draws, before);
+           "audit=%d, pixels untested\n",
+           preparationCommand.UTF8String, pipelines, draws, before, garnet_audit_present());
     _exit(0);
 }
 
@@ -69,12 +77,13 @@ int main(int argc, char **argv) {
             fprintf(stderr, "RENDER_PREPARATION_FAIL bundle: %s\n", error.description.UTF8String);
             return 1;
         }
-        Class bufferClass = objc_getClass("RDNA4CommandBuffer");
-        Method commit = class_getInstanceMethod(bufferClass, @selector(commit));
-        if (!commit) return 1;
-        method_setImplementation(commit, (IMP)preparationCommit);
         preparationDevice = [[objc_getClass("GarnetDevice") alloc] init];
         if (!preparationDevice) return 1;
+        Class bufferClass = [[[preparationDevice newCommandQueue] commandBuffer] class];
+        Method commit = class_getInstanceMethod(bufferClass, @selector(commit));
+        if (!commit) return 1;
+        originalCommit = (void (*)(id, SEL))method_getImplementation(commit);
+        method_setImplementation(commit, (IMP)preparationCommit);
         if ([(id)preparationDevice respondsToSelector:sel_registerName("initLimits")])
             ((void (*)(id, SEL))objc_msgSend)(preparationDevice, sel_registerName("initLimits"));
         argv[1] = argv[0];

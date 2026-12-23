@@ -8,8 +8,7 @@
 #import <objc/message.h>
 #include <unistd.h>
 
-extern BOOL rdna4_audit_has_device(void);
-extern unsigned rdna4_audit_submission_count(void);
+#include "garnet_audit_optional.h"
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
@@ -64,7 +63,7 @@ int main(int argc, const char *argv[]) {
         [encoder setBuffer:buffer offset:0 atIndex:0];
         [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         [encoder endEncoding];
-        if (commands.error || rdna4_audit_submission_count() || !rdna4_audit_has_device()) {
+        if (commands.error || !GARNET_AUDIT_OK(!rdna4_audit_submission_count() && rdna4_audit_has_device())) {
             fprintf(stderr, "FAIL encoding: %s submissions=%u\n", commands.error.description.UTF8String,
                     rdna4_audit_submission_count());
             return 1;
@@ -94,7 +93,7 @@ int main(int argc, const char *argv[]) {
         [renderEncoder setRenderPipelineState:renderPipeline];
         [renderEncoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [renderEncoder endEncoding];
-        if (renderCommands.error || rdna4_audit_submission_count()) {
+        if (renderCommands.error || !GARNET_AUDIT_OK(!rdna4_audit_submission_count())) {
             fprintf(stderr, "FAIL render encoding: %s\n", renderCommands.error.description.UTF8String);
             return 1;
         }

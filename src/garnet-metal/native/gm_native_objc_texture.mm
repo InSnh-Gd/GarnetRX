@@ -132,8 +132,8 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     uint32_t _iosBytesPerRow;
     BOOL _hasIoSurface;
     GarnetNativeTexture *_parentTexture;
-    NSUInteger _parentRelLevel;
-    NSUInteger _parentRelSlice;
+    NSUInteger _rootLevel;
+    NSUInteger _rootSlice;
     uint64_t _viewOffsetBytes;
     MTLTextureSwizzleChannels _swizzle;
     uint32_t _cachedSqImgRsrc[8];
@@ -878,8 +878,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _core = parent->_core;
     _device = parent.device;
     _parentTexture = parent;
-    _parentRelLevel = levelStart;
-    _parentRelSlice = sliceStart;
+    _rootLevel = levelStart;
+    _rootSlice = sliceStart;
     _parentHeap = parent->_parentHeap;
     _heapHandle = parent->_heapHandle;
     _heapOffset = parent->_heapOffset;
@@ -898,13 +898,16 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 
     /* A view keeps the parent's level placement; only the first slice moves its base. */
     const auto &pl = parent->_linearLayout;
-    if (levelStart + vdesc.mipmap_levels <= pl.mips.size()) {
-        _linearLayout.mips.assign(pl.mips.begin() + levelStart,
-                                  pl.mips.begin() + levelStart + vdesc.mipmap_levels);
+    const NSUInteger firstMip = levelStart - parent->_rootLevel; /* the parent's list starts at its own level */
+    if (firstMip + vdesc.mipmap_levels <= pl.mips.size()) {
+        _linearLayout.mips.assign(pl.mips.begin() + firstMip,
+                                  pl.mips.begin() + firstMip + vdesc.mipmap_levels);
         _linearLayout.slice_stride_bytes = pl.slice_stride_bytes;
         _linearLayout.effective_slices = vdesc.effective_slices;
         _linearLayout.total_bytes = pl.slice_stride_bytes * std::max(vdesc.effective_slices, vdesc.depth);
-        _viewOffsetBytes = static_cast<uint64_t>(sliceStart) * pl.slice_stride_bytes;
+        /* Tiled slices are selected by the descriptor, not by moving the base. */
+        if (!_surfaceLayout.valid || _surfaceLayout.is_linear)
+            _viewOffsetBytes = static_cast<uint64_t>(sliceStart) * pl.slice_stride_bytes;
     }
     return self;
 }
@@ -1185,7 +1188,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 - (BOOL)isAliasable { return _aliasable; }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
-    GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+    GarnetNativeTexture *root = [self gmRootTexture];
     std::lock_guard<std::mutex> lock(root->_purgeableMu);
     return static_cast<MTLPurgeableState>(
         root->_purgeableState.set_state(static_cast<uint32_t>(state)));
@@ -1235,8 +1238,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
            static_cast<MTLResourceOptions>(_desc.cpu_cache);
 }
 - (nullable GarnetNativeTexture *)parentTexture { return _parentTexture; }
-- (NSUInteger)parentRelativeLevel { return _parentRelLevel; }
-- (NSUInteger)parentRelativeSlice { return _parentRelSlice; }
+- (NSUInteger)parentRelativeLevel { return _parentTexture ? _rootLevel - _parentTexture->_rootLevel : 0u; }
+- (NSUInteger)parentRelativeSlice { return _parentTexture ? _rootSlice - _parentTexture->_rootSlice : 0u; }
+- (NSUInteger)gmRootLevel { return _rootLevel; }
+- (NSUInteger)gmRootSlice { return _rootSlice; }
 - (nullable IOSurfaceRef)iosurface { return _iosurface; }
 - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
 - (nullable id)buffer { return _parentBuffer; }
@@ -1335,9 +1340,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     gm::native::NativeTextureViewDesc vd;
     vd.view_type = to_surface_tex_type(_desc.texture_type);
     vd.view_format = to_surface_pixel_format(_desc.pixel_format);
-    vd.first_level = static_cast<uint32_t>(_parentRelLevel);
+    vd.first_level = static_cast<uint32_t>(_rootLevel);
     vd.level_count = _desc.mipmap_levels;
-    vd.first_layer = static_cast<uint32_t>(_parentRelSlice);
+    vd.first_layer = static_cast<uint32_t>(_rootSlice);
     vd.layer_count = _desc.effective_slices;
     vd.allow_dcc = _surfaceLayout.gfx12_dcc_enabled;
     vd.swizzle.r = static_cast<gm::native::SwizzleChannel>(_swizzle.red);
@@ -1360,7 +1365,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 
 /* ---- IOSurface host<->GPU staging sync & ioaccel_vram selector 60 ---- */
-- (GarnetNativeTexture *)gmIoAccelRootTexture {
+- (GarnetNativeTexture *)gmRootTexture {
     GarnetNativeTexture *cur = self;
     while (cur->_parentTexture != nil) {
         cur = cur->_parentTexture;
@@ -1369,15 +1374,15 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 
 - (BOOL)gmIsIoAccelVram {
-    return [self gmIoAccelRootTexture]->_isIoAccelVram;
+    return [self gmRootTexture]->_isIoAccelVram;
 }
 
 - (BOOL)gmIsIoSurfaceHostImport {
-    return [self gmIoAccelRootTexture]->_isIoSurfaceHostImport;
+    return [self gmRootTexture]->_isIoSurfaceHostImport;
 }
 
 - (BOOL)gmConsumeIoAccelNeedsGl2Inv {
-    GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+    GarnetNativeTexture *root = [self gmRootTexture];
     if (!root->_isIoAccelVram) return NO;
     std::lock_guard<std::mutex> lock(root->_ioAccelStateMu);
     return root->_ioAccelState.consume_gl2_inv() ? YES : NO;
@@ -1386,7 +1391,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 - (BOOL)gmSyncIoAccelSeedWithSkipPageon:(BOOL)skipPageon
                                forWrite:(BOOL)forWrite
                                   error:(NSError * _Nullable * _Nullable)error {
-    GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+    GarnetNativeTexture *root = [self gmRootTexture];
     if (root != self) {
         return [root gmSyncIoAccelSeedWithSkipPageon:skipPageon forWrite:forWrite error:error];
     }
@@ -1434,7 +1439,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 
 - (BOOL)gmPublishIoAccelWriteWithError:(NSError * _Nullable * _Nullable)error {
-    GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+    GarnetNativeTexture *root = [self gmRootTexture];
     if (root != self) {
         return [root gmPublishIoAccelWriteWithError:error];
     }
@@ -1478,7 +1483,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 
 - (void)gmBeginIoSurfaceUse:(BOOL)write overwrite:(BOOL)overwrite {
-    GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+    GarnetNativeTexture *root = [self gmRootTexture];
     if (!root->_hasIoSurface || root->_isIoSurfaceHostImport) return;
     if (root->_isIoAccelVram) {
         (void)[root gmSyncIoAccelSeedWithSkipPageon:overwrite forWrite:write error:nil];
@@ -1493,7 +1498,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 
 - (void)gmAbandonIoSurfaceWrite {
-    GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+    GarnetNativeTexture *root = [self gmRootTexture];
     std::lock_guard<std::mutex> lock(root->_iosMirrorMu);
     if (root->_iosMirrorWrites) --root->_iosMirrorWrites;
     root->_iosMirrorSynced = NO;
@@ -1535,7 +1540,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                         static_cast<size_t>(rowBytes));
         }
         cpu_barrier_release();
-        GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+        GarnetNativeTexture *root = [self gmRootTexture];
         root->_iosMirrorSeed = seed;
         root->_iosMirrorSynced = YES;
     }
@@ -1551,7 +1556,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return [self gmPublishIoAccelWriteWithError:error];
     }
     if ([self gmIsIoSurfaceHostImport]) {
-        GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+        GarnetNativeTexture *root = [self gmRootTexture];
         if (!root->_iosurface) return NO;
         /* Transient write lock/unlock bumps IOSurfaceGetSeed with zero CPU memcpy. */
         if (IOSurfaceLock(root->_iosurface, 0, nullptr) != kIOReturnSuccess) {
@@ -1601,7 +1606,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     }
     IOSurfaceUnlock(_iosurface, 0, nullptr);
     {
-        GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+        GarnetNativeTexture *root = [self gmRootTexture];
         std::lock_guard<std::mutex> lock(root->_iosMirrorMu);
         if (root->_iosMirrorWrites) --root->_iosMirrorWrites;
         root->_iosMirrorSeed = IOSurfaceGetSeed(_iosurface);
@@ -1760,7 +1765,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return;
     }
     if ([self gmIsIoAccelVram]) {
-        GarnetNativeTexture *root = [self gmIoAccelRootTexture];
+        GarnetNativeTexture *root = [self gmRootTexture];
         bool needSync = false;
         bool isCompressedOrTiled = false;
         {
@@ -1989,8 +1994,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     }
     return [[GarnetNativeTexture alloc] initViewFromParent:self
                                                   viewDesc:vdesc
-                                                levelStart:_parentRelLevel + levelRange.location
-                                                sliceStart:_parentRelSlice + sliceRange.location
+                                                levelStart:_rootLevel + levelRange.location
+                                                sliceStart:_rootSlice + sliceRange.location
                                                    swizzle:composed];
 }
 
@@ -1999,6 +2004,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 /* -------------------------------------------------------------------------
  * GarnetNativeSamplerState
  * ------------------------------------------------------------------------- */
+
+uint32_t gm_iosurface_fourcc_for_format(uint32_t mtl_fmt) { return iosurface_fourcc_from_mtl_fmt(mtl_fmt); }
 
 id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMax,
                                  const float * _Nullable bias) {
@@ -2081,6 +2088,7 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
     _core = core;
     _device = device;
     _label = [sd.label copy];
+    _supportArgumentBuffers = sd.supportArgumentBuffers;
     return self;
 }
 
@@ -2102,6 +2110,7 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
     out->_core = _core;
     out->_device = _device;
     out->_label = _label;
+    out->_supportArgumentBuffers = _supportArgumentBuffers;
     return out;
 }
 
@@ -2203,9 +2212,11 @@ static const char *tiled_2d_level_reject_reason(GarnetNativeTexture *tex,
     if (sl.desc.texture_type != TextureType::Tex2D &&
         sl.desc.texture_type != TextureType::Tex2DArray) return "non-Tex2D surface";
     if (sl.desc.sample_count != 1u) return "multisample surface";
-    if (sl.desc.width != td.width || sl.desc.height != td.height) return "surface dimension mismatch";
-    if (level + [tex parentRelativeLevel] >= sl.desc.mipmap_levels) return "mip level out of range";
-    if (slice + [tex parentRelativeSlice] >= sl.desc.array_length) return "array slice out of range";
+    const NSUInteger first = [tex gmRootLevel];
+    if (std::max<uint64_t>(1u, sl.desc.width >> first) != td.width ||
+        std::max<uint64_t>(1u, sl.desc.height >> first) != td.height) return "surface dimension mismatch";
+    if (level + [tex gmRootLevel] >= sl.desc.mipmap_levels) return "mip level out of range";
+    if (slice + [tex gmRootSlice] >= sl.desc.array_length) return "array slice out of range";
     return nullptr;
 }
 
@@ -2866,19 +2877,27 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
         return;
     }
     /* Compute-based tiled blits run on External so prior SDMA tickets drain before Compute reads/writes. */
+    const auto apart = [](NSUInteger a, NSUInteger b, NSUInteger n) { return a + n <= b || b + n <= a; };
+    const bool overlap =
+        [src gmRootTexture] == [dst gmRootTexture] &&
+        sourceLevel + [src gmRootLevel] == destinationLevel + [dst gmRootLevel] &&
+        sourceSlice + [src gmRootSlice] == destinationSlice + [dst gmRootSlice] &&
+        !apart(sourceOrigin.x, destinationOrigin.x, sourceSize.width) &&
+        !apart(sourceOrigin.y, destinationOrigin.y, sourceSize.height) &&
+        !apart(sourceOrigin.z, destinationOrigin.z, sourceSize.depth);
     if (plan.route == hybrid::BlitRouteKind::RawViewTiled2DCopy ||
         plan.route == hybrid::BlitRouteKind::ComputeTexCopy) {
         [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
             if (tiled_2d_level(src, sourceLevel, sourceSlice) &&
                 tiled_2d_level(dst, destinationLevel, destinationSlice) &&
-                req.src.gpu_va != req.dst.gpu_va && req.src.bpp == req.dst.bpp) {
+                !overlap && req.src.bpp == req.dst.bpp) {
                 return submit_image_copy(*core, src, sourceOrigin, sourceLevel,
                                          dst, destinationOrigin, destinationLevel,
                                          sourceSize, 0, 0, sourceSlice, destinationSlice);
             }
             const char *reject = tiled_2d_level_reject_reason(src, sourceLevel, sourceSlice);
             if (!reject) reject = tiled_2d_level_reject_reason(dst, destinationLevel, destinationSlice);
-            if (!reject && req.src.gpu_va == req.dst.gpu_va) reject = "overlapping source and destination";
+            if (!reject && overlap) reject = "overlapping source and destination";
             if (!reject && req.src.bpp != req.dst.bpp) reject = "mismatched element byte size";
             return make_native_objc_error(
                 1, [NSString stringWithFormat:

@@ -29,6 +29,10 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
                                 NSData * _Nullable * _Nonnull outData,
                                 NSError * _Nullable * _Nullable error);
 
+/* The private MTLDevice that fronts MTLCompilerService: Metal.framework services that need a
+ * _MTLDevice (source compilation, function stitching, function metadata) run through it. */
+id _Nullable msl_compiler_host(NSError * _Nullable * _Nullable error);
+
 } // namespace gm::native::mtl
 
 @interface GarnetDevice (GarnetM5CompilerInternal)

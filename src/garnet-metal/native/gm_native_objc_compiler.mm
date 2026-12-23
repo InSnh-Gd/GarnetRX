@@ -328,6 +328,10 @@ static bool extract_function_constants_from_obj(
 
 namespace gm::native::mtl {
 
+id msl_compiler_host(NSError * _Nullable * _Nullable error) {
+    return get_or_create_msl_compiler_host(error);
+}
+
 BOOL compile_msl_source_to_mtlb(NSString *source,
                                 id _Nullable options,
                                 NSData * _Nullable * _Nonnull outData,
@@ -598,6 +602,7 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
                                requiresSimdgroup32:[baseFn gmRequiresSimdgroup32]];
     specFn.gmComputeResources = baseFn.gmComputeResources;
     specFn.reflectionData = baseFn.reflectionData;
+    specFn.gmLibraryData = baseFn.gmLibraryData;
     if (bindings.empty()) specFn.gmMatmulGrid = baseFn.gmMatmulGrid;
     [specFn gmSetPatchType:baseFn.patchType controlPointCount:baseFn.patchControlPointCount];
     [specFn gmSetFuncConstants:bindings hash:fcHash];

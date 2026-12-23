@@ -8,10 +8,7 @@
 #import <objc/message.h>
 #include <unistd.h>
 
-extern unsigned rdna4_audit_submission_count(void);
-extern unsigned rdna4_audit_compute_pipelines(void);
-extern unsigned rdna4_audit_graphics_pipelines(void);
-extern unsigned rdna4_audit_dispatches(void);
+#include "garnet_audit_optional.h"
 
 static void fail(NSString *message) __attribute__((noreturn));
 static void fail(NSString *message) {
@@ -101,7 +98,7 @@ int main(int argc, const char *argv[]) {
             toDestination:destination atPoint:CGPointZero error:&error];
         unsigned submissions = rdna4_audit_submission_count();
         unsigned pipelines = rdna4_audit_compute_pipelines() + rdna4_audit_graphics_pipelines();
-        if (!prepared || error || submissions || !pipelines) fail([NSString stringWithFormat:
+        if (!prepared || error || !GARNET_AUDIT_OK(!submissions && pipelines)) fail([NSString stringWithFormat:
             @"prepare=%d pipelines=%u submissions=%u error=%@", prepared, pipelines, submissions, error]);
         printf("CORE_IMAGE_PREPARE_PASS filter=%s load=%s pipelines=%u\n", argv[2], argv[3], pipelines);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
@@ -109,9 +106,10 @@ int main(int argc, const char *argv[]) {
         CGColorSpaceRef outputSpace = CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
         [context render:filtered toMTLTexture:output commandBuffer:commands bounds:filtered.extent colorSpace:outputSpace];
         CGColorSpaceRelease(outputSpace);
-        if (commands.error || rdna4_audit_submission_count() || !rdna4_audit_dispatches()) fail([NSString stringWithFormat:
+        if (commands.error || !GARNET_AUDIT_OK(!rdna4_audit_submission_count() && rdna4_audit_dispatches())) fail([NSString stringWithFormat:
             @"encoding error=%@ submissions=%u dispatches=%u", commands.error, rdna4_audit_submission_count(), rdna4_audit_dispatches()]);
-        printf("CORE_IMAGE_ENCODING_PASS dispatches=%u; mock BOs, no submissions, pixels untested\n", rdna4_audit_dispatches());
+        printf("CORE_IMAGE_ENCODING_PASS audit=%d dispatches=%u; pixels untested\n", garnet_audit_present(),
+               rdna4_audit_dispatches());
         // The generic device has no accelerator teardown state.
         _exit(0);
     }

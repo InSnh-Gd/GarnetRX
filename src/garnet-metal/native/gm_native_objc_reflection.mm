@@ -192,7 +192,15 @@ std::shared_ptr<const ArgumentLayout> ArgumentLayout::from_descriptors(NSArray<M
 
 NSData *function_reflection_data(GarnetNativeFunction *function) {
     if (!function) return nil;
-    if (function.reflectionData.length) return function.reflectionData;
+    /* The framework's reflection initializers map their input as dispatch data and crash on
+     * any other NSData. */
+    auto store = [&](const void *bytes, size_t length) -> NSData * {
+        dispatch_data_t mapped = dispatch_data_create(bytes, length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        function.reflectionData = (NSData *)mapped;
+        return function.reflectionData;
+    };
+    if (NSData *data = function.reflectionData; data.length)
+        return [data conformsToProtocol:@protocol(OS_dispatch_data)] ? data : store(data.bytes, data.length);
     /* OpenCL kernels arrive as bare bitcode. */
     NSData *bc = [function gmBitcodeData];
     uint8_t *bytes = nullptr;
@@ -200,8 +208,9 @@ NSData *function_reflection_data(GarnetNativeFunction *function) {
     if (!bc.length || !gm_airr_synthesize_from_bitcode(static_cast<const uint8_t *>(bc.bytes), bc.length,
                                                        [function gmEntryName].UTF8String, &bytes, &length))
         return nil;
-    function.reflectionData = [NSData dataWithBytesNoCopy:bytes length:length freeWhenDone:YES];
-    return function.reflectionData;
+    NSData *data = store(bytes, length);
+    free(bytes);
+    return data;
 }
 
 MTLStructType *function_buffer_struct(GarnetNativeFunction *function, NSUInteger index) {
@@ -209,14 +218,11 @@ MTLStructType *function_buffer_struct(GarnetNativeFunction *function, NSUInteger
     Class cls = NSClassFromString(@"MTLFunctionReflectionInternal");
     const SEL init = sel_registerName("initWithDevice:reflectionData:functionType:options:");
     if (!data || ![cls instancesRespondToSelector:init]) return nil;
-    /* This initializer maps its input as dispatch data and crashes on a plain NSData. */
-    dispatch_data_t mapped = dispatch_data_create(data.bytes, data.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    if (!mapped) return nil;
     NSError *error = nil;
     const NSUInteger options = MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo;
     id reflection = make_reflection(&error, [&] {
-        return ((id (*)(id, SEL, id, dispatch_data_t, NSUInteger, NSUInteger))objc_msgSend)(
-            [cls alloc], init, function.device, mapped, function.functionType, options);
+        return ((id (*)(id, SEL, id, NSData *, NSUInteger, NSUInteger))objc_msgSend)(
+            [cls alloc], init, function.device, data, function.functionType, options);
     });
     for (id<MTLBinding> b in [reflection bindings]) {
         if (b.type == MTLBindingTypeBuffer && b.index == index) return [(id<MTLBufferBinding>)b bufferStructType];
