@@ -211,6 +211,9 @@ int dcn41_otg_irq_status(struct dcn41_dev *dev, uint32_t pipe,
     if (rc != DCN41_OK) {
         return rc;
     }
+    if (word == 0xFFFFFFFFu) {
+        return DCN41_E_HW;
+    }
 
     out->raw = word;
     out->vstartup_int_en =

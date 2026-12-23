@@ -613,11 +613,28 @@ uint32_t resolve_live_dpref_clk_hz(GarnetDriver *owner,
 	return rdna4hdmiauto::resolve_dpref_clk_hz(pllReq, dpRefDfs, priDtoMod);
 }
 
+bool wait_display_transition_idle(uint32_t maxWaitMs = 1500u) {
+	constexpr uint32_t kStepMs = 5u;
+	uint32_t waitedMs = 0u;
+	while (displayTransitionBusy()) {
+		if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u ||
+		    garnet_primary_fb_transitions_blocked() ||
+		    waitedMs >= maxWaitMs) {
+			return false;
+		}
+		IOSleep(kStepMs);
+		waitedMs += kStepMs;
+	}
+	return true;
+}
+
 void rollback_blanked_secondary_det_hw(GarnetDriver *owner, uint32_t secPipe) {
 	if (!owner || secPipe >= rdna4det::kNumPipes ||
 	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
 		return;
 	}
+	(void)wait_display_transition_idle();
+	if (garnet_primary_fb_transitions_blocked()) return;
 	SecDpLeaseHolder lease;
 	if (!lease.ensure()) {
 		RDNA4LOG("multi-display: DET%u blanked rollback skipped (lease busy)", secPipe);
@@ -675,6 +692,8 @@ bool disable_secondary_link_hw(GarnetDriver *owner,
 	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
 		return false;
 	}
+	(void)wait_display_transition_idle();
+	if (garnet_primary_fb_transitions_blocked()) return false;
 	rdna4hdmiauto::SecondaryRoute resolved = route;
 	resolved.otg = static_cast<uint8_t>(secOtg);
 	if (secDig < 4u) resolved.dig = static_cast<uint8_t>(secDig);
@@ -745,7 +764,12 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 		IOLockUnlock(gAutoLock);
 	}
 	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
+	if (tearCount > 0u && owner && !wait_display_transition_idle()) {
+		RDNA4LOG("multi-display: teardown_secondary_slots proceeding while primary transition busy/stopped");
+	}
 	bool anyNubQuiesced = false;
+	uint32_t deferredNotify[kMaxSecondarySlots] {};
+	uint32_t deferredNotifyCount = 0u;
 	for (uint32_t i = 0u; i < tearCount; ++i) {
 		const ActiveSecondarySlot &sl = toTear[i];
 		if (sl.otg < DCN41_NUM_PIPES) {
@@ -757,8 +781,13 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 		}
 		if (sl.displayIndex >= 1u && sl.displayIndex <= GARNET_DISP_INDEX_MAX) {
 			// Transition persistent slot offline in place (never call synchronous
-			// terminate() on unplug, S3, or S5).
-			GarnetDisplayNub::quiesce(sl.displayIndex, /*notifyOs=*/!forPowerEvent);
+			// terminate() on unplug, S3, or S5), deferring WindowServer connect-change
+			// until DCN/CRB/HPO/DMUB teardown finishes so primary modeset cannot interleave.
+			if (GarnetDisplayNub::quiesce(sl.displayIndex, /*notifyOs=*/!forPowerEvent,
+			                              /*deferConnectNotify=*/true) &&
+			    deferredNotifyCount < kMaxSecondarySlots) {
+				deferredNotify[deferredNotifyCount++] = sl.displayIndex;
+			}
 			anyNubQuiesced = true;
 			(void)teardownSecondaryPlane(owner, sl.displayIndex);
 		}
@@ -811,6 +840,9 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 	}
 	if (refreshPipes && anyNubQuiesced) {
 		(void)rdna4disp_refresh_pipes();
+	}
+	for (uint32_t i = 0u; i < deferredNotifyCount; ++i) {
+		GarnetDisplayNub::notifyConnectChange(deferredNotify[i]);
 	}
 	if (!forPowerEvent && tearCount > 0u && owner && !owner->s3SuspendedOrQuarantined() &&
 	    !garnet_primary_fb_transitions_blocked() && !displayTransitionBusy()) {
@@ -4648,6 +4680,12 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		}
 
 		// Rebalance DET segments (safe for linear, SW_64KB_2D, and Inline DCC) under display lease.
+		if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch ||
+		    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u ||
+		    garnet_primary_fb_transitions_blocked() ||
+		    displayTransitionBusy()) {
+			break;
+		}
 		SecDpLeaseHolder lease;
 		if (!lease.ensure()) {
 			// Transient display-lease contention: do not permanently memoize failure so the
@@ -4658,7 +4696,9 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			break;
 		}
 		if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch ||
-		    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u) {
+		    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u ||
+		    garnet_primary_fb_transitions_blocked() ||
+		    displayTransitionBusy()) {
 			lease.release();
 			break;
 		}
@@ -4705,7 +4745,9 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			const rdna4det::Status detSt = rdna4det::program_multi_pipe_det(detHw, crbPlan);
 			if (detSt != rdna4det::kOk) {
 				lease.release();
-				memoizeFail();
+				if (!displayTransitionBusy() && !garnet_primary_fb_transitions_blocked()) {
+					memoizeFail();
+				}
 				RDNA4LOG("disp: DML2.1 %u-BPP sw=%u dcc=%u DET rebalance failed disp=%u (status=%u)",
 				         static_cast<unsigned>(targetBpp), static_cast<unsigned>(targetSw),
 				         targetDcc ? 1u : 0u, dispIdx, static_cast<unsigned>(detSt));
@@ -4756,8 +4798,18 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			bool headProgOk = true;
 			if (!peerDeferLiveWrite) {
 				// program_multi_pipe_det may release `lease` across >=1 ms polls inside sec_dp_delay_us;
-				// re-acquire the exclusive display lease before direct dcn41_otg_lock / mcache writes.
-				if (!lease.ensure()) {
+				// re-check primary transition state and re-acquire the exclusive display lease before
+				// direct dcn41_otg_lock / mcache writes.
+				if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch ||
+				    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u ||
+				    garnet_primary_fb_transitions_blocked() ||
+				    displayTransitionBusy() ||
+				    !lease.ensure()) {
+					leaseBusy = true;
+					progOk = false;
+					break;
+				}
+				if (displayTransitionBusy() || garnet_primary_fb_transitions_blocked()) {
 					leaseBusy = true;
 					progOk = false;
 					break;
