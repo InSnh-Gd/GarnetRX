@@ -99,6 +99,10 @@ static void garnet_apple_fill_neutral_black(IOSurfaceRef surface,
     garnet_vt_unlock_iosurface(surface, false);
 }
 
+#ifdef GARNET_VA_GVA_WITH_VT
+static IOSurfaceRef resolve_iosurface_target(uint32_t surfaceId, void *surfaceRef, bool *outOwned);
+#endif
+
 static void garnet_apple_notify_decode_failure(void *userCtx,
                                                void *devPtr,
                                                enum garnet_avd_route route,
