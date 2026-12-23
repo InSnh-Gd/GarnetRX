@@ -9,6 +9,7 @@
  * Isolation invariant: ONLY this build-time tool links Mesa libvtn.a; runtime
  * GarnetMetal.bundle and gm_nir_baker never link libvtn or parse SPIR-V.
  */
+#include "gm_fsr3_slots.h"
 #include "gm_mesa_aco_bridge.h"
 #include "gm_native_fsr3_layout.h"
 #include "gm_native_nir_bundle.h"
@@ -228,6 +229,49 @@ void init_gfx12_spirv_caps(struct spirv_capabilities &caps) {
     spirv_capabilities_set(&caps, SpvCapabilityStorageImageArrayNonUniformIndexing, true);
 }
 
+/* The GPU does not bounds-check these reads, so a bad offset would be a page fault. Every
+ * constant read must use a declared buffer, a constant offset, and stay inside the buffer. */
+bool constant_reads_in_bounds(const nir_shader *source,
+                              const gm::native::NativeFsr3Layout &layout,
+                              std::string &error) {
+    nir_shader *nir = nir_shader_clone(nullptr, source);
+    const gm_fsr3_stage_table_map map{};
+    if (!gm_mesa_lower_fsr3_nir_for_gfx12(nir, map, &error)) {
+        ralloc_free(nir);
+        return false;
+    }
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+                if (load->intrinsic != nir_intrinsic_load_ubo) continue;
+                nir_intrinsic_instr *handle = nir_src_as_intrinsic(load->src[0]);
+                if (!handle || handle->intrinsic != nir_intrinsic_vulkan_resource_index ||
+                    !nir_src_is_const(handle->src[0]) || !nir_src_is_const(load->src[1])) {
+                    error = "constant buffer read with a run-time slot or offset";
+                    continue;
+                }
+                const uint64_t slot = nir_src_as_uint(handle->src[0]);
+                /* 64-bit, so that an offset near 4 GiB cannot wrap back into range. */
+                const uint64_t end = uint64_t(nir_src_as_uint(load->src[1])) +
+                                     uint64_t(load->def.num_components) * load->def.bit_size / 8u;
+                uint64_t size = 0u;
+                for (uint32_t i = 0u; i < layout.binding_count; ++i) {
+                    const auto &binding = layout.bindings[i];
+                    if (binding.kind == gm::native::NativeFsr3DescKind::UniformBuffer &&
+                        gm_fsr3_buffer_slot(binding.slot) == slot)
+                        size = binding.constant_bytes;
+                }
+                if (end > size)
+                    error = "constant buffer read ends at byte " + std::to_string(end) + " of " + std::to_string(size);
+            }
+        }
+    }
+    ralloc_free(nir);
+    return error.empty();
+}
+
 bool add_shader(gm::native::Gmnirb1Builder &builder,
                 nir_shader *nir,
                 const gm::native::NativeFsr3Layout &layout,
@@ -241,6 +285,10 @@ bool add_shader(gm::native::Gmnirb1Builder &builder,
     gm::native::Gmnirb1EntryInput nir_in{};
     gm::native::Gmnirb1EntryInput meta_in{};
     std::string err;
+    if (!constant_reads_in_bounds(nir, layout, err)) {
+        std::fprintf(stderr, "ERROR: %s: %s\n", sel.nir_entry_name.c_str(), err.c_str());
+        return false;
+    }
     if (!gm_mesa_serialize_nir(nir, /*strip=*/true, nir_in.nir_bytes, err)) {
         std::fprintf(stderr, "ERROR: serialize failed for %s: %s\n", sel.nir_entry_name.c_str(), err.c_str());
         return false;
@@ -293,6 +341,7 @@ nir_shader *build_store_kernel(const nir_shader_compiler_options *nir_opts, bool
     struct glsl_struct_field field = {};
     field.type = glsl_uvec4_type();
     field.name = "value";
+    field.offset = 0; /* the default is -1, which would read 4 GiB past the buffer */
     const struct glsl_type *ubo_type =
         glsl_interface_type(&field, 1, GLSL_INTERFACE_PACKING_STD140, false, "cbFx");
     nir_variable *ubo = nir_variable_create(b.shader, nir_var_mem_ubo, ubo_type, "cbFx");
