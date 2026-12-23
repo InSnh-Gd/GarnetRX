@@ -194,8 +194,10 @@ static int test_heap(id dev, id queue) {
     if ([pheap newBufferWithLength:4096 options:MTLResourceStorageModePrivate offset:128] != nil) {
         return fail("placement heap accepted unaligned offset");
     }
-    if ([pheap newBufferWithLength:4096 options:MTLResourceStorageModePrivate offset:0] != nil) {
-        return fail("placement heap accepted overlapping non-aliasable range");
+    /* MTLHeap.h: overlapping placements are implicitly aliased, not rejected. */
+    id palias = [pheap newBufferWithLength:4096 options:MTLResourceStorageModePrivate offset:0];
+    if (!palias || [palias gpuAddress] != [pbuf gpuAddress]) {
+        return fail("placement heap did not alias an overlapping placement");
     }
     NSUInteger texOff = tsa.align;
     id ptex = [pheap newTextureWithDescriptor:td offset:texOff];
