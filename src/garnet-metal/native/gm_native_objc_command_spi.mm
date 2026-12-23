@@ -8,7 +8,7 @@
 #import <Metal/Metal.h>
 
 #import "gm_native_objc_counters.h"
-#import "gm_native_objc_objects.h"
+#import "gm_native_objc_objects_internal.h"
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sync.h"
 
@@ -92,8 +92,9 @@ static char gm_finish_key;
 
 - (id)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
     /* Encoders track hazards themselves, so a concurrent request may run serially. */
-    (void)dispatchType;
-    return [self computeCommandEncoder];
+    GarnetNativeComputeCommandEncoder *encoder = [self computeCommandEncoder];
+    [encoder gmSetDispatchType:dispatchType];
+    return encoder;
 }
 
 - (id)accelerationStructureCommandEncoderWithDescriptor:(id)descriptor API_AVAILABLE(macos(13.0)) {

@@ -2430,8 +2430,10 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
                 dt_plan.decomp.regions[0].origin[a] = 0u;
                 dt_plan.decomp.regions[0].groups[a] = spec.groups[a];
                 dt_plan.decomp.regions[0].local[a] = spec.threads[a];
-                dt_plan.grid_dims[a] = spec.grid_size[a] ? spec.grid_size[a]
-                                                         : (spec.threads[a] * spec.groups[a]);
+                /* Zero makes threads_per_grid follow the GPU-read group counts. */
+                dt_plan.grid_dims[a] = spec.is_indirect    ? 0u
+                                       : spec.grid_size[a] ? spec.grid_size[a]
+                                                           : (spec.threads[a] * spec.groups[a]);
             }
         }
 
@@ -2460,7 +2462,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
             } else if (spec.custom_stage_table_va != 0ull) {
                 slot_va = spec.custom_stage_table_va;
                 num_wg_va = slot_va + kNumWorkgroupsOffsetInSlot;
-            } else if (impl_->stage_table_lru.lookup(
+            } else if (!spec.is_indirect && impl_->stage_table_lru.lookup(
                            spec.buffer_vas.empty() ? nullptr : spec.buffer_vas.data(),
                            static_cast<uint32_t>(spec.buffer_vas.size()),
                            dt_plan.grid_dims, reg.groups, slot_va, num_wg_va)) {
@@ -2487,10 +2489,12 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
                 num_wg_va = slot_va + kNumWorkgroupsOffsetInSlot;
                 ++next_stage_slot;
 
-                impl_->stage_table_lru.insert(
-                    spec.buffer_vas.empty() ? nullptr : spec.buffer_vas.data(),
-                    static_cast<uint32_t>(spec.buffer_vas.size()),
-                    dt_plan.grid_dims, reg.groups, slot_va, num_wg_va);
+                /* An indirect slot receives GPU-written counts and cannot be shared. */
+                if (!spec.is_indirect)
+                    impl_->stage_table_lru.insert(
+                        spec.buffer_vas.empty() ? nullptr : spec.buffer_vas.data(),
+                        static_cast<uint32_t>(spec.buffer_vas.size()),
+                        dt_plan.grid_dims, reg.groups, slot_va, num_wg_va);
             }
 
             const uint32_t tg_threads = reg.local[0] * reg.local[1] * reg.local[2];
@@ -2539,6 +2543,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
             d.groups[2] = reg.groups[2];
             d.partial_tg_requested = false;
             d.ordered = spec.ordered;
+            d.indirect_num_wg_va = spec.is_indirect ? num_wg_va : 0ull;
 
             if (spec.use_raw_user_data) {
                 if (spec.raw_num_user_sgprs == 0u || spec.raw_num_user_sgprs > 16u) {
