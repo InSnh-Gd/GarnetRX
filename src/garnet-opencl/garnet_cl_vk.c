@@ -1100,8 +1100,28 @@ bool garnet_vk_buffer_fill(garnet_vk_device *dev, garnet_vk_buffer *dst, uint64_
     return ok;
 }
 
+/* Images stay in the GENERAL layout for their whole life. */
+static bool record_img_init(garnet_vk_device *dev, VkCommandBuffer cmd, void *raw) {
+    const garnet_vk_image *img = (const garnet_vk_image *)raw;
+    VkImageMemoryBarrier b;
+    memset(&b, 0, sizeof(b));
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img->image;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.levelCount = 1u;
+    b.subresourceRange.layerCount = img->array_layers;
+    dev->fn.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u, 0u,
+                                 NULL, 0u, NULL, 1u, &b);
+    return true;
+}
+
 bool garnet_vk_image_create(garnet_vk_device *dev, VkImageType type, VkFormat format, uint32_t width, uint32_t height,
-                            uint32_t depth, uint32_t layers, uint32_t elem_size, garnet_vk_image *out) {
+                            uint32_t depth, uint32_t layers, bool is_array, uint32_t elem_size, garnet_vk_image *out) {
     if (!dev || !dev->device || !out || width == 0u || height == 0u || depth == 0u || layers == 0u) return false;
     memset(out, 0, sizeof(*out));
 
@@ -1164,9 +1184,9 @@ bool garnet_vk_image_create(garnet_vk_device *dev, VkImageType type, VkFormat fo
     ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     ivci.image = out->image;
     if (type == VK_IMAGE_TYPE_1D) {
-        ivci.viewType = (layers > 1u) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+        ivci.viewType = is_array ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
     } else if (type == VK_IMAGE_TYPE_2D) {
-        ivci.viewType = (layers > 1u) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        ivci.viewType = is_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     } else {
         ivci.viewType = VK_IMAGE_VIEW_TYPE_3D;
     }
@@ -1188,7 +1208,12 @@ bool garnet_vk_image_create(garnet_vk_device *dev, VkImageType type, VkFormat fo
     out->height = height;
     out->depth = depth;
     out->array_layers = layers;
+    out->is_array = is_array;
     out->element_size = elem_size;
+    if (!submit_one_shot(dev, record_img_init, out, false, NULL)) {
+        garnet_vk_image_destroy(dev, out);
+        return false;
+    }
     return true;
 }
 
@@ -1198,6 +1223,18 @@ void garnet_vk_image_destroy(garnet_vk_device *dev, garnet_vk_image *img) {
     if (img->image) dev->fn.destroy_image(dev->device, img->image, NULL);
     if (img->memory) dev->fn.free_memory(dev->device, img->memory, NULL);
     memset(img, 0, sizeof(*img));
+}
+
+/* Splits a copy position into layers and texel offset; returns the depth of the region on this image. */
+static uint32_t image_region(const garnet_vk_image *img, const size_t origin[3], const size_t region[3],
+                             VkImageSubresourceLayers *sub, VkOffset3D *offset) {
+    sub->aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    sub->baseArrayLayer = img->is_array ? (uint32_t)origin[2] : 0u;
+    sub->layerCount = img->is_array ? (uint32_t)region[2] : 1u;
+    offset->x = (int32_t)origin[0];
+    offset->y = (int32_t)origin[1];
+    offset->z = img->is_array ? 0 : (int32_t)origin[2];
+    return img->is_array ? 1u : (uint32_t)region[2];
 }
 
 typedef struct img_xfer_ctx {
@@ -1212,14 +1249,9 @@ static bool record_img_xfer(garnet_vk_device *dev, VkCommandBuffer cmd, void *ra
     const img_xfer_ctx *c = (const img_xfer_ctx *)raw;
     VkBufferImageCopy bic;
     memset(&bic, 0, sizeof(bic));
-    bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    bic.imageSubresource.layerCount = 1u;
-    bic.imageOffset.x = (int32_t)c->origin[0];
-    bic.imageOffset.y = (int32_t)c->origin[1];
-    bic.imageOffset.z = (int32_t)c->origin[2];
     bic.imageExtent.width = (uint32_t)c->region[0];
     bic.imageExtent.height = (uint32_t)c->region[1];
-    bic.imageExtent.depth = (uint32_t)c->region[2];
+    bic.imageExtent.depth = image_region(c->img, c->origin, c->region, &bic.imageSubresource, &bic.imageOffset);
     if (c->is_write) {
         dev->fn.cmd_copy_buffer_to_image(cmd, c->staging, c->img->image, VK_IMAGE_LAYOUT_GENERAL, 1u, &bic);
     } else {
@@ -1294,19 +1326,11 @@ static bool record_img_copy(garnet_vk_device *dev, VkCommandBuffer cmd, void *ra
     const img_copy_ctx *c = (const img_copy_ctx *)raw;
     VkImageCopy ic;
     memset(&ic, 0, sizeof(ic));
-    ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ic.srcSubresource.layerCount = 1u;
-    ic.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ic.dstSubresource.layerCount = 1u;
-    ic.srcOffset.x = (int32_t)c->src_origin[0];
-    ic.srcOffset.y = (int32_t)c->src_origin[1];
-    ic.srcOffset.z = (int32_t)c->src_origin[2];
-    ic.dstOffset.x = (int32_t)c->dst_origin[0];
-    ic.dstOffset.y = (int32_t)c->dst_origin[1];
-    ic.dstOffset.z = (int32_t)c->dst_origin[2];
+    const uint32_t src_depth = image_region(c->src, c->src_origin, c->region, &ic.srcSubresource, &ic.srcOffset);
+    const uint32_t dst_depth = image_region(c->dst, c->dst_origin, c->region, &ic.dstSubresource, &ic.dstOffset);
     ic.extent.width = (uint32_t)c->region[0];
     ic.extent.height = (uint32_t)c->region[1];
-    ic.extent.depth = (uint32_t)c->region[2];
+    ic.extent.depth = src_depth > dst_depth ? src_depth : dst_depth; /* layers pair with 3D slices */
     dev->fn.cmd_copy_image(cmd, c->src->image, VK_IMAGE_LAYOUT_GENERAL, c->dst->image, VK_IMAGE_LAYOUT_GENERAL, 1u,
                            &ic);
     return true;

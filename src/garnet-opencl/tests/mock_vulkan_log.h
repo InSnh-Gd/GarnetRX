@@ -14,6 +14,7 @@
 #define GARNET_MOCK_SAMPLER(linear, address, unnormalized) \
     ((uint32_t)(linear) | (uint32_t)(address) << 4u | (uint32_t)(unnormalized) << 8u)
 typedef int (*garnet_mock_live_samplers_fn)(void);
+typedef int (*garnet_mock_last_view_type_fn)(void); /* VkImageViewType */
 
 typedef struct garnet_mock_descriptor {
     uint32_t set;

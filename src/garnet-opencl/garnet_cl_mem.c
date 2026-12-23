@@ -378,7 +378,9 @@ cl_mem clCreateImageWithProperties(cl_context context, const cl_mem_properties *
         return NULL;
     }
 
-    if (!garnet_vk_image_create(vk, vk_type, fe->vk_format, w, h, d, layers, fe->elem_size, &img->vk_img)) {
+    const bool is_array =
+        image_desc->image_type == CL_MEM_OBJECT_IMAGE1D_ARRAY || image_desc->image_type == CL_MEM_OBJECT_IMAGE2D_ARRAY;
+    if (!garnet_vk_image_create(vk, vk_type, fe->vk_format, w, h, d, layers, is_array, fe->elem_size, &img->vk_img)) {
         free(img);
         if (errcode_ret) *errcode_ret = CL_MEM_OBJECT_ALLOCATION_FAILURE;
         return NULL;
@@ -389,7 +391,7 @@ cl_mem clCreateImageWithProperties(cl_context context, const cl_mem_properties *
 
     if ((flags & (CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR)) != 0u) {
         const size_t origin[3] = { 0u, 0u, 0u };
-        const size_t region[3] = { w, h, d };
+        const size_t region[3] = { w, h, is_array ? layers : d };
         if (!garnet_vk_image_transfer(vk, &img->vk_img, origin, region, row_pitch, slice_pitch, host_ptr, true, false,
                                       NULL)) {
             garnet_vk_image_destroy(vk, &img->vk_img);
@@ -1021,13 +1023,24 @@ cl_int clEnqueueUnmapMemObject(cl_command_queue command_queue, cl_mem memobj, vo
 
 /* Image transfer commands */
 
-static bool image_bounds_ok(const garnet_vk_image *img, const size_t origin[3], const size_t region[3]) {
-    if (!img || !origin || !region) return false;
+/* Checks a region and writes it with layers in the third coordinate; OpenCL counts the layers of a
+ * 1D array in the second. */
+static bool image_box(const garnet_vk_image *img, const size_t *cl_origin, const size_t *cl_region, size_t origin[3],
+                      size_t region[3]) {
+    if (!cl_origin || !cl_region) return false;
+    memcpy(origin, cl_origin, 3u * sizeof(size_t));
+    memcpy(region, cl_region, 3u * sizeof(size_t));
+    if (img->is_array && img->image_type == VK_IMAGE_TYPE_1D) {
+        if (origin[2] != 0u || region[2] != 1u) return false;
+        origin[2] = origin[1];
+        region[2] = region[1];
+        origin[1] = 0u;
+        region[1] = 1u;
+    }
     if (region[0] == 0u || region[1] == 0u || region[2] == 0u) return false;
     if (range_overflow(origin[0], region[0], img->width)) return false;
     if (range_overflow(origin[1], region[1], img->height)) return false;
-    const size_t z_limit = img->depth > img->array_layers ? img->depth : img->array_layers;
-    if (range_overflow(origin[2], region[2], z_limit)) return false;
+    if (range_overflow(origin[2], region[2], img->is_array ? img->array_layers : img->depth)) return false;
     return true;
 }
 
@@ -1038,7 +1051,8 @@ cl_int clEnqueueReadImage(cl_command_queue command_queue, cl_mem image, cl_bool 
     if (!garnet_cl_valid_queue(command_queue)) return CL_INVALID_COMMAND_QUEUE;
     if (!garnet_cl_valid_mem(image) || !image->is_image) return CL_INVALID_MEM_OBJECT;
     if (image->context != command_queue->context) return CL_INVALID_CONTEXT;
-    if (!ptr || !image_bounds_ok(&image->vk_img, origin, region)) return CL_INVALID_VALUE;
+    size_t at[3], extent[3];
+    if (!ptr || !image_box(&image->vk_img, origin, region, at, extent)) return CL_INVALID_VALUE;
 
     const cl_ulong q_ns = garnet_cl_monotonic_ns();
     const cl_int werr = garnet_cl_wait_event_list(command_queue->context, num_events_in_wait_list, event_wait_list);
@@ -1047,7 +1061,7 @@ cl_int clEnqueueReadImage(cl_command_queue command_queue, cl_mem image, cl_bool 
     const cl_ulong sub_ns = garnet_cl_monotonic_ns();
     garnet_vk_dispatch_timestamps ts;
     const bool profile = (command_queue->properties & CL_QUEUE_PROFILING_ENABLE) != 0u;
-    if (!garnet_vk_image_transfer(command_queue->device->vk, &image->vk_img, origin, region, row_pitch, slice_pitch,
+    if (!garnet_vk_image_transfer(command_queue->device->vk, &image->vk_img, at, extent, row_pitch, slice_pitch,
                                   ptr, false, profile, &ts)) {
         return CL_OUT_OF_RESOURCES;
     }
@@ -1066,7 +1080,8 @@ cl_int clEnqueueWriteImage(cl_command_queue command_queue, cl_mem image, cl_bool
     if (!garnet_cl_valid_queue(command_queue)) return CL_INVALID_COMMAND_QUEUE;
     if (!garnet_cl_valid_mem(image) || !image->is_image) return CL_INVALID_MEM_OBJECT;
     if (image->context != command_queue->context) return CL_INVALID_CONTEXT;
-    if (!ptr || !image_bounds_ok(&image->vk_img, origin, region)) return CL_INVALID_VALUE;
+    size_t at[3], extent[3];
+    if (!ptr || !image_box(&image->vk_img, origin, region, at, extent)) return CL_INVALID_VALUE;
 
     const cl_ulong q_ns = garnet_cl_monotonic_ns();
     const cl_int werr = garnet_cl_wait_event_list(command_queue->context, num_events_in_wait_list, event_wait_list);
@@ -1075,7 +1090,7 @@ cl_int clEnqueueWriteImage(cl_command_queue command_queue, cl_mem image, cl_bool
     const cl_ulong sub_ns = garnet_cl_monotonic_ns();
     garnet_vk_dispatch_timestamps ts;
     const bool profile = (command_queue->properties & CL_QUEUE_PROFILING_ENABLE) != 0u;
-    if (!garnet_vk_image_transfer(command_queue->device->vk, &image->vk_img, origin, region, input_row_pitch,
+    if (!garnet_vk_image_transfer(command_queue->device->vk, &image->vk_img, at, extent, input_row_pitch,
                                   input_slice_pitch, (void *)ptr, true, profile, &ts)) {
         return CL_OUT_OF_RESOURCES;
     }
@@ -1102,8 +1117,10 @@ cl_int clEnqueueCopyImage(cl_command_queue command_queue, cl_mem src_image, cl_m
         src_image->img_format.image_channel_data_type != dst_image->img_format.image_channel_data_type) {
         return CL_IMAGE_FORMAT_MISMATCH;
     }
-    if (!image_bounds_ok(&src_image->vk_img, src_origin, region) ||
-        !image_bounds_ok(&dst_image->vk_img, dst_origin, region)) {
+    size_t from[3], to[3], extent[3], dst_extent[3];
+    if (!image_box(&src_image->vk_img, src_origin, region, from, extent) ||
+        !image_box(&dst_image->vk_img, dst_origin, region, to, dst_extent) ||
+        memcmp(extent, dst_extent, sizeof(extent)) != 0) {
         return CL_INVALID_VALUE;
     }
 
@@ -1114,8 +1131,8 @@ cl_int clEnqueueCopyImage(cl_command_queue command_queue, cl_mem src_image, cl_m
     const cl_ulong sub_ns = garnet_cl_monotonic_ns();
     garnet_vk_dispatch_timestamps ts;
     const bool profile = (command_queue->properties & CL_QUEUE_PROFILING_ENABLE) != 0u;
-    if (!garnet_vk_image_copy(command_queue->device->vk, &src_image->vk_img, src_origin, &dst_image->vk_img, dst_origin,
-                              region, profile, &ts)) {
+    if (!garnet_vk_image_copy(command_queue->device->vk, &src_image->vk_img, from, &dst_image->vk_img, to,
+                              extent, profile, &ts)) {
         return CL_OUT_OF_RESOURCES;
     }
 

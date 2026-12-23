@@ -168,6 +168,7 @@ typedef struct garnet_vk_image {
     uint32_t height;
     uint32_t depth;
     uint32_t array_layers;
+    bool is_array; /* origin[2] and region[2] of a copy count layers */
     uint32_t element_size;
 } garnet_vk_image;
 
@@ -203,7 +204,7 @@ bool garnet_vk_buffer_fill(garnet_vk_device *dev, garnet_vk_buffer *dst, uint64_
                            const void *pattern, size_t pattern_size, bool profile, garnet_vk_dispatch_timestamps *ts);
 
 bool garnet_vk_image_create(garnet_vk_device *dev, VkImageType type, VkFormat format, uint32_t width, uint32_t height,
-                            uint32_t depth, uint32_t layers, uint32_t elem_size, garnet_vk_image *out);
+                            uint32_t depth, uint32_t layers, bool is_array, uint32_t elem_size, garnet_vk_image *out);
 void garnet_vk_image_destroy(garnet_vk_device *dev, garnet_vk_image *img);
 bool garnet_vk_image_transfer(garnet_vk_device *dev, garnet_vk_image *img, const size_t origin[3],
                               const size_t region[3], size_t row_pitch, size_t slice_pitch, void *host_ptr,

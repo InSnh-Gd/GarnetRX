@@ -1353,6 +1353,85 @@ static uint8_t *constant_word(uint8_t *spv, size_t len, uint32_t value) {
     return NULL;
 }
 
+static void test_image_arrays(cl_device_id dev) {
+    garnet_mock_last_view_type_fn view_type = (garnet_mock_last_view_type_fn)dlsym(
+        dlopen(getenv("GARNET_OPENCL_VK_ICD"), RTLD_NOW), "garnet_mock_last_view_type");
+    assert(view_type != NULL);
+    cl_int err = 0;
+    cl_context ctx = clCreateContext(NULL, 1u, &dev, NULL, NULL, &err);
+    cl_command_queue q = clCreateCommandQueue(ctx, dev, 0u, &err);
+    assert(ctx != NULL && q != NULL);
+    const cl_image_format r8 = { CL_RGBA, CL_UNORM_INT8 };
+    cl_uint in[4 * 2 * 3], out[4 * 2 * 3];
+    for (cl_uint i = 0u; i < 24u; ++i) in[i] = 0x01020304u * (i + 1u);
+    const size_t zero[3] = { 0u, 0u, 0u };
+
+    /* 4x2, three layers: created from host memory, read back whole and one texel of layer 2 */
+    cl_image_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.image_type = CL_MEM_OBJECT_IMAGE2D_ARRAY;
+    desc.image_width = 4u;
+    desc.image_height = 2u;
+    desc.image_array_size = 3u;
+    cl_mem layers = clCreateImage(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, &r8, &desc, in, &err);
+    assert(layers != NULL && view_type() == 5 /* 2D array */);
+    const size_t whole[3] = { 4u, 2u, 3u }, one[3] = { 1u, 1u, 1u }, corner[3] = { 3u, 1u, 2u };
+    memset(out, 0, sizeof(out));
+    assert(clEnqueueReadImage(q, layers, CL_TRUE, zero, whole, 0u, 0u, out, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(memcmp(in, out, sizeof(in)) == 0);
+    assert(clEnqueueReadImage(q, layers, CL_TRUE, corner, one, 0u, 0u, out, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(out[0] == in[23]);
+    const size_t past[3] = { 0u, 0u, 1u };
+    assert(clEnqueueReadImage(q, layers, CL_TRUE, past, whole, 0u, 0u, out, 0u, NULL, NULL) == CL_INVALID_VALUE);
+
+    /* layers copy to the slices of a 3D image and back */
+    cl_image_desc deep = desc;
+    deep.image_type = CL_MEM_OBJECT_IMAGE3D;
+    deep.image_array_size = 0u;
+    deep.image_depth = 3u;
+    cl_mem volume = clCreateImage(ctx, CL_MEM_READ_WRITE, &r8, &deep, NULL, &err);
+    cl_mem back = clCreateImage(ctx, CL_MEM_READ_WRITE, &r8, &desc, NULL, &err);
+    assert(volume != NULL && back != NULL);
+    assert(clEnqueueCopyImage(q, layers, volume, zero, zero, whole, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(clEnqueueCopyImage(q, volume, back, zero, zero, whole, 0u, NULL, NULL) == CL_SUCCESS);
+    memset(out, 0, sizeof(out));
+    assert(clEnqueueReadImage(q, back, CL_TRUE, zero, whole, 0u, 0u, out, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(memcmp(in, out, sizeof(in)) == 0);
+
+    /* a 1D array counts its layers in the second coordinate, and the slice pitch separates them */
+    memset(&desc, 0, sizeof(desc));
+    desc.image_type = CL_MEM_OBJECT_IMAGE1D_ARRAY;
+    desc.image_width = 4u;
+    desc.image_array_size = 3u;
+    desc.image_row_pitch = 16u;
+    desc.image_slice_pitch = 32u; /* every second row of the input */
+    cl_mem lines = clCreateImage(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, &r8, &desc, in, &err);
+    assert(lines != NULL && view_type() == 4 /* 1D array */);
+    const size_t all_lines[3] = { 4u, 3u, 1u }, second[3] = { 0u, 1u, 0u }, line[3] = { 4u, 1u, 1u };
+    memset(out, 0, sizeof(out));
+    assert(clEnqueueReadImage(q, lines, CL_TRUE, zero, all_lines, 0u, 0u, out, 0u, NULL, NULL) == CL_SUCCESS);
+    for (size_t y = 0u; y < 3u; ++y) assert(memcmp(out + 4u * y, in + 8u * y, 16u) == 0);
+    assert(clEnqueueWriteImage(q, lines, CL_TRUE, second, line, 0u, 0u, in, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(clEnqueueReadImage(q, lines, CL_TRUE, second, line, 0u, 0u, out, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(memcmp(out, in, 16u) == 0);
+    assert(clEnqueueReadImage(q, lines, CL_TRUE, zero, whole, 0u, 0u, out, 0u, NULL, NULL) == CL_INVALID_VALUE);
+
+    /* an array of one layer is still an array to the kernel */
+    memset(&desc, 0, sizeof(desc));
+    desc.image_type = CL_MEM_OBJECT_IMAGE2D_ARRAY;
+    desc.image_width = 4u;
+    desc.image_height = 2u;
+    desc.image_array_size = 1u;
+    cl_mem single = clCreateImage(ctx, CL_MEM_READ_WRITE, &r8, &desc, NULL, &err);
+    assert(single != NULL && view_type() == 5);
+
+    cl_mem all[] = { layers, volume, back, lines, single };
+    for (size_t i = 0u; i < sizeof(all) / sizeof(all[0]); ++i) assert(clReleaseMemObject(all[i]) == CL_SUCCESS);
+    assert(clReleaseCommandQueue(q) == CL_SUCCESS);
+    assert(clReleaseContext(ctx) == CL_SUCCESS);
+    printf("[PASS] test_image_arrays\n");
+}
+
 static void test_sampler_mask(cl_device_id dev) {
     garnet_mock_live_samplers_fn live =
         (garnet_mock_live_samplers_fn)dlsym(dlopen(getenv("GARNET_OPENCL_VK_ICD"), RTLD_NOW), "garnet_mock_live_samplers");
@@ -1570,6 +1649,7 @@ int main(int argc, char **argv) {
     test_device_features(dev);
     test_literal_samplers(dev);
     test_sampler_mask(dev);
+    test_image_arrays(dev);
     test_32bit_limits(dev);
 
     free(spv_bytes);
