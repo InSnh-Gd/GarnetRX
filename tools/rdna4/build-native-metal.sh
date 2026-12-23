@@ -19,13 +19,15 @@
 # Usage:
 #   build-native-metal.sh --out-dir <dir> [--mesa-src <dir>] [--mesa-build-dir <dir>]
 #                         [--native-metal-dir <dir>] [--nir-bundle <file>]...
-#                         [--mode release|debug] [--dry-run]
+#                         [--fsr3-sdk <dir>] [--mode release|debug] [--dry-run]
 #   build-native-metal.sh --self-check
 #
 # Env vars:
 #   GARNET_MESA_SRC           Mesa 27 source checkout (fallback for --mesa-src)
 #   GARNET_MESA_BUILD_DIR     Mesa 27 zero-libvtn build dir (fallback for --mesa-build-dir)
 #   GARNET_NATIVEMETAL_SRC    NativeMetal-AMD checkout (fallback for --native-metal-dir)
+#   GARNET_FFX_SDK            FidelityFX SDK 2.4.0 checkout (fallback for --fsr3-sdk)
+#   GARNET_ALLOW_NO_FSR3=1    Allow a release build without MetalFX support
 #   GARNET_OPT_BASELINE=0|1   Omit -march=x86-64-v3 and ThinLTO when 1
 #   GARNET_LTO_MODE=off|thin|full  Override LTO mode (default: thin unless baseline=1)
 #   GARNET_SIGN_CA_DIR=<dir>  Optional AMFIAnchor CA signing directory
@@ -54,6 +56,8 @@ Options:
   --mesa-build-dir <dir>    Mesa 27 zero-libvtn build dir (or GARNET_MESA_BUILD_DIR)
   --native-metal-dir <dir>  NativeMetal-AMD checkout (or GARNET_NATIVEMETAL_SRC)
   --nir-bundle <file>       Baked GMNIRB1 shader bundle to stage into Resources/ (repeatable)
+  --fsr3-sdk <dir>          FidelityFX SDK 2.4.0 checkout or its Kits/FidelityFX folder, needed for
+                            MetalFX (or GARNET_FFX_SDK); release builds fail without it
   --mode release|debug      Build profile (default: release)
   --dry-run                 Resolve inputs, export list, and flags without compiling
   --self-check              Run offline Linux/macOS self-check (CLI, exports, zero-SPV gate)
@@ -444,6 +448,7 @@ OUT_DIR=""
 MESA_SRC="${GARNET_MESA_SRC:-}"
 MESA_BUILD_DIR="${GARNET_MESA_BUILD_DIR:-}"
 NATIVEMETAL_SRC="${GARNET_NATIVEMETAL_SRC:-}"
+FSR3_SDK="${GARNET_FFX_SDK:-}"
 BUILD_MODE="release"
 DRY_RUN=0
 SELF_CHECK=0
@@ -474,6 +479,11 @@ while [ "$#" -gt 0 ]; do
         --nir-bundle)
             [ "$#" -ge 2 ] || fail "--nir-bundle requires a value"
             NIR_BUNDLES+=("$2")
+            shift 2
+            ;;
+        --fsr3-sdk)
+            [ "$#" -ge 2 ] || fail "--fsr3-sdk requires a value"
+            FSR3_SDK="$2"
             shift 2
             ;;
         --mode)
@@ -523,6 +533,15 @@ case "${OUT_DIR}/" in
     "${REPO_ROOT}/"*) fail "--out-dir must be outside the repository: ${OUT_DIR}" ;;
 esac
 
+if [ -n "${FSR3_SDK}" ]; then
+    [ ! -d "${FSR3_SDK}/Kits/FidelityFX" ] || FSR3_SDK="${FSR3_SDK}/Kits/FidelityFX"
+    [ -f "${FSR3_SDK}/upscalers/fsr3/include/ffx_fsr3upscaler.h" ] ||
+        fail "not a FidelityFX SDK 2.4.0 checkout: ${FSR3_SDK}"
+    FSR3_SDK="$(cd "${FSR3_SDK}" && pwd -P)"
+elif [ "${BUILD_MODE}" = "release" ] && [ "${GARNET_ALLOW_NO_FSR3:-0}" != "1" ] && [ "${DRY_RUN}" != "1" ]; then
+    fail "--fsr3-sdk or GARNET_FFX_SDK is required in release mode; without it MetalFX does not work (GARNET_ALLOW_NO_FSR3=1 to build anyway)"
+fi
+
 BASELINE="${GARNET_OPT_BASELINE:-0}"
 LTO_MODE="${GARNET_LTO_MODE:-thin}"
 if [ "${BASELINE}" = "1" ] || [ "${BUILD_MODE}" = "debug" ]; then
@@ -557,6 +576,7 @@ esac
 if [ "${DRY_RUN}" = "1" ]; then
     printf 'MODE=%s BASELINE=%s LTO_MODE=%s VISIBILITY=-fvisibility=hidden EXPORT_LIST=GarnetDevice_only\n' \
         "${BUILD_MODE}" "${BASELINE}" "${LTO_MODE}"
+    printf 'FSR3_SDK=%s\n' "${FSR3_SDK:-none}"
     printf 'OPT_FLAGS=%s\n' "${OPT_FLAGS[*]}"
     printf 'ZERO_SPV_GATE=%s\n' "${VERIFIER}"
     exit 0
@@ -651,6 +671,19 @@ COMMON_CXX_FLAGS=(
     "${OPT_FLAGS[@]}"
 )
 
+FSR3_FLAGS=()
+FSR3_ARCHIVES=()
+if [ -n "${FSR3_SDK}" ]; then
+    echo "=== Building the FidelityFX host library ==="
+    FSR3_HOST="${STAGE_ROOT}/fsr3-host"
+    CXX=clang++ bash "${REPO_ROOT}/third-party/fidelityfx-fsr3/build-host.sh" "${FSR3_SDK}" "${FSR3_HOST}" \
+        -arch x86_64 -mmacosx-version-min=12.0 -fvisibility=hidden -fvisibility-inlines-hidden
+    FSR3_ARCHIVES+=("${FSR3_HOST}/libgarnet-fsr3-host.a")
+    FSR3_FLAGS+=(-DGARNET_NATIVE_FSR3=1 -isystem "${FSR3_HOST}" -I"${REPO_ROOT}/third-party/fidelityfx-fsr3")
+else
+    echo "WARNING: building without the FidelityFX SDK; MetalFX will be unavailable" >&2
+fi
+
 compile_unit() {
     local src="$1"
     local obj="$2"
@@ -692,7 +725,8 @@ for src in "${GARNET_NATIVE_SRCS[@]}"; do
         -I"${REPO_ROOT}/src/garnet-metal" \
         -I"${REPO_ROOT}/src/garnet-metal/native" \
         -I"${REPO_ROOT}/src/garnet/src" \
-        "${NM_INC_FLAGS[@]}" &
+        "${NM_INC_FLAGS[@]}" \
+        "${FSR3_FLAGS[@]+"${FSR3_FLAGS[@]}"}" &
     pids+=($!)
     if [ "${#pids[@]}" -ge "${JOBS}" ]; then
         wait "${pids[0]}"
@@ -717,6 +751,7 @@ clang++ \
     "-Wl,-map,${LINK_MAP}" \
     "${LINK_OBJS[@]}" \
     "${MESA_ARCHIVES[@]}" \
+    "${FSR3_ARCHIVES[@]+"${FSR3_ARCHIVES[@]}"}" \
     -framework Foundation \
     -framework Metal \
     -framework IOSurface \
