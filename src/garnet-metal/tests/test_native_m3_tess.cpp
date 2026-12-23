@@ -7,6 +7,7 @@
  * factor scale NaN/Inf/negative rejection, factor buffer alignment/overflow,
  * drawPatches/drawIndexedPatches bounds, and GFX12 tess ring/reg encoding.
  */
+#include "native/gm_native_gfx_runner.h"
 #include "native/gm_native_mesh_tess.h"
 
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <vector>
 
 using namespace gm::native;
 
@@ -192,6 +194,216 @@ void test_ring_layout_and_encoded_regs() {
     check(regs.valid && regs.patches_per_tg > 0u, "encoded tess registers valid");
 }
 
+void test_gfx_ib_tess_patches_multi_sku_and_fail_closed() {
+    gm_native_gpu_profile_t prof1200{}, prof1201{};
+    check(gm_native_gpu_profile_from_geometry(&prof1200, 0x0C0000u, 2u, 32u),
+          "GFX1200 profile OK");
+    check(gm_native_gpu_profile_from_geometry(&prof1201, 0x0C0001u, 4u, 64u),
+          "GFX1201 profile OK");
+
+    MeshTessRingLayoutRequest rreq{};
+    MeshTessRingLayout rings1200{}, rings1201{};
+    std::string err;
+    check(derive_mesh_tess_ring_layout(&prof1200, rreq, rings1200, &err) == MeshTessStatus::Ok,
+          "GFX1200 tess ring layout OK");
+    check(derive_mesh_tess_ring_layout(&prof1201, rreq, rings1201, &err) == MeshTessStatus::Ok,
+          "GFX1201 tess ring layout OK");
+    check(rings1201.tess_factor_total_bytes >= rings1200.tess_factor_total_bytes,
+          "GFX1201 (4 SE) TF ring bytes >= GFX1200 (2 SE)");
+
+    TessPipelineConfig cfg{};
+    cfg.domain = TessDomain::Tri;
+    cfg.partition_mode = TessPartitionMode::Integer;
+    cfg.output_winding = TessOutputWinding::TriangleCcw;
+    cfg.input_control_points = 3u;
+    cfg.output_control_points = 3u;
+    cfg.min_tess_factor = 1.0f;
+    cfg.max_tess_factor = 16.0f;
+    TessEncodedRegs regs{};
+    check(encode_tess_pipeline_regs(&prof1200, cfg, regs, &err) == MeshTessStatus::Ok,
+          "encode_tess_pipeline_regs for GFX IB OK");
+
+    gm_native_gfx_pipeline_state_t pso{};
+    pso.gs_code_va = 0x50000100ull;
+    pso.ps_code_va = 0x50000200ull;
+    pso.gs_wave32 = true;
+    pso.ps_wave32 = true;
+    pso.spi_shader_pos_format = 4u;
+    pso.spi_shader_col_format = 0x9u;
+    pso.spi_ps_input_ena = 0x2u;
+    pso.spi_ps_input_addr = 0x2u;
+    pso.ge_cntl = 128u | (256u << 9u);
+    pso.ge_ngg_subgrp_cntl = 1u;
+    pso.ge_max_output_per_subgroup = 256u;
+
+    NativeGfxRenderPassSpec spec{};
+    spec.emit_preamble = false;
+    spec.emit_host_end_barrier = false;
+    spec.screen_scissor = {0u, 0u, 64u, 64u};
+    spec.initial_viewport = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f, true};
+    spec.initial_scissor = {0u, 0u, 64u, 64u};
+    spec.initial_raster = gm_native_gfx_default_metal_raster_state();
+    spec.initial_pipeline = pso;
+
+    NativeGfxDrawCall dt{};
+    dt.kind = NativeGfxDrawKind::TessPatches;
+    dt.prim_type = GM_NATIVE_PRIM_PATCH;
+    dt.instance_count = 1u;
+    dt.has_tess_config = true;
+    dt.tess_regs = regs;
+    dt.hs_code_va = 0x51000100ull;
+    dt.hs_rsrc1 = 0x00000040u;
+    dt.hs_rsrc2 = 0x00000010u;
+    dt.hs_rsrc3 = 0xFFFFFFFFu;
+    dt.hs_rsrc4 = (1u << 10) | 0x3FFu;
+    dt.hs_ring_offsets_va = 0x40000000ull;
+    dt.hs_user_data = {0x30000000u, 0u, 0u, 0x3F800000u};
+    dt.tess_cp_count = 3u;
+    dt.tess_patch_start = 0u;
+    dt.tess_patch_count = 4u;
+    dt.tess_factor_va = 0x30000000ull;
+    spec.draws.push_back(dt);
+
+    NativeGfxDrawCall dti = dt;
+    dti.kind = NativeGfxDrawKind::TessIndexedPatches;
+    dti.index_type = GM_NATIVE_INDEX_TYPE_U16;
+    dti.index_va = 0x31000000ull;
+    dti.index_count = 12u;
+    dti.max_index_count = 12u;
+    spec.draws.push_back(dti);
+
+    NativeGfxDrawCall dpost{};
+    dpost.kind = NativeGfxDrawKind::Auto;
+    dpost.prim_type = GM_NATIVE_PRIM_TRILIST;
+    dpost.vertex_count = 3u;
+    dpost.instance_count = 1u;
+    dpost.has_pipeline = true;
+    dpost.pipeline = pso;
+    spec.draws.push_back(dpost);
+
+    std::vector<uint32_t> buf(4096u, 0u);
+    gm_native_gfx_ib_chain_t chain{};
+    gm_native_gfx_ib_chain_init(&chain, 64u);
+    check(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x20000000ull, 4096u),
+          "IB chunk added for tess pass");
+    NativeGfxSubmitResult res{};
+    constexpr uint64_t kTessRingVA = 0x60000000ull;
+    check(encode_gfx_render_pass(spec, nullptr, chain, res, 0ull, nullptr, kTessRingVA, &rings1200),
+          "encode_gfx_render_pass succeeds with TessPatches + TessIndexedPatches + post draw");
+
+    const uint32_t len = chain.chunks[0].len_dw;
+    bool saw_ring_setup = false;
+    bool saw_hs_ring = false;
+    bool saw_hs_pgm_hi_ls = false;
+    bool saw_hs_pgm_lo = false;
+    bool saw_hs_user = false;
+    bool saw_ls_hs_cfg = false;
+    bool saw_tf_param = false;
+    bool saw_draw_auto = false;
+    bool saw_draw_idx = false;
+    int last_tess_draw = -1;
+    int post_gs_pgm = -1;
+    uint32_t i = 0u;
+    while (i < len) {
+        const uint32_t hdr = buf[i];
+        const uint32_t type = (hdr >> 30u) & 3u;
+        if (type != 3u) {
+            ++i;
+            continue;
+        }
+        const uint32_t op = (hdr >> 8u) & 0xFFu;
+        const uint32_t cnt = ((hdr >> 16u) & 0x3FFFu) + 1u;
+        if (i + 1u + cnt > len) break;
+        if (op == GM_NATIVE_PM4_OP_SET_UCONFIG_REG && cnt >= 5u) {
+            const uint32_t uaddr = 0x30000u + (buf[i + 1u] & 0xFFFFu) * 4u;
+            if (uaddr == 0x30934u) saw_ring_setup = true;
+        } else if (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG && cnt >= 2u) {
+            const uint32_t caddr = 0x28000u + (buf[i + 1u] & 0xFFFFu) * 4u;
+            if (caddr == 0x28B58u) saw_ls_hs_cfg = true;
+            if (caddr == 0x28B6Cu) saw_tf_param = true;
+        } else if (op == GM_NATIVE_PM4_OP_DRAW_INDEX_AUTO) {
+            saw_draw_auto = true;
+            if (!saw_draw_idx) last_tess_draw = static_cast<int>(i);
+        } else if (op == GM_NATIVE_PM4_OP_DRAW_INDEX_2) {
+            saw_draw_idx = true;
+            last_tess_draw = static_cast<int>(i);
+        } else if (op == GM_NATIVE_PM4_OP_SET_SH_REG && cnt >= 2u) {
+            const uint32_t base_off = buf[i + 1u] & 0xFFFFu;
+            for (uint32_t k = 1u; k < cnt; ++k) {
+                const uint32_t saddr = GM_NATIVE_GFX12_SH_REG_BASE + ((base_off + (k - 1u)) << 2);
+                if (saddr == GM_NATIVE_R_00B410_SPI_SHADER_PGM_LO_HS) saw_hs_ring = true;
+                if (saddr == GM_NATIVE_R_00B418_SPI_SHADER_PGM_HI_LS) saw_hs_pgm_hi_ls = true;
+                if (saddr == GM_NATIVE_R_00B424_SPI_SHADER_PGM_LO_LS) saw_hs_pgm_lo = true;
+                if (saddr == GM_NATIVE_R_00B430_SPI_SHADER_USER_DATA_HS_0) saw_hs_user = true;
+                if (saddr == GM_NATIVE_R_00B224_SPI_SHADER_PGM_LO_ES &&
+                    saw_draw_idx && last_tess_draw >= 0 && static_cast<int>(i) > last_tess_draw) {
+                    post_gs_pgm = static_cast<int>(i);
+                }
+            }
+        } else if (op == GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS && cnt >= 2u) {
+            for (uint32_t p = 0u; p + 1u < cnt; p += 2u) {
+                const uint32_t saddr = GM_NATIVE_GFX12_SH_REG_BASE + ((buf[i + 1u + p] & 0xFFFFu) << 2);
+                if (saddr == GM_NATIVE_R_00B224_SPI_SHADER_PGM_LO_ES &&
+                    saw_draw_idx && last_tess_draw >= 0 && static_cast<int>(i) > last_tess_draw) {
+                    post_gs_pgm = static_cast<int>(i);
+                }
+            }
+        }
+        i += 1u + cnt;
+    }
+    check(saw_ring_setup, "VGT_HS_OFFCHIP_PARAM/TF_RING_SIZE/TF_MEMORY_BASE emitted");
+    check(saw_hs_ring && saw_hs_pgm_hi_ls && saw_hs_pgm_lo && saw_hs_user,
+          "GFX12 merged LS+HS PGM_LO_HS, PGM_HI_LS, PGM_LO_LS (PC), and USER_DATA_HS_0 emitted");
+    check(saw_ls_hs_cfg && saw_tf_param, "VGT_LS_HS_CONFIG and VGT_TF_PARAM emitted");
+    check(saw_draw_auto && saw_draw_idx, "both TessPatches and TessIndexedPatches emitted");
+    check(post_gs_pgm > last_tess_draw,
+          "shadow reset forces post-tess draw to re-emit GS PGM address");
+
+    /* Fail-closed checks */
+    auto check_bad = [&](const NativeGfxDrawCall &bad_draw, uint64_t rva, const MeshTessRingLayout *rl,
+                         const char *label) {
+        NativeGfxRenderPassSpec bspec = spec;
+        bspec.draws = {bad_draw};
+        std::vector<uint32_t> bbuf(1024u, 0u);
+        gm_native_gfx_ib_chain_t bchain{};
+        gm_native_gfx_ib_chain_init(&bchain, 16u);
+        gm_native_gfx_ib_chain_add_chunk(&bchain, bbuf.data(), 0x20000000ull, 1024u);
+        NativeGfxSubmitResult bres{};
+        check(!encode_gfx_render_pass(bspec, nullptr, bchain, bres, 0ull, nullptr, rva, rl), label);
+    };
+    check_bad(dt, 0ull, &rings1200, "missing tess_ring_va fails closed");
+    check_bad(dt, 0x60000010ull, &rings1200, "misaligned tess_ring_va fails closed");
+    check_bad(dt, 0x00FF000060000000ull, &rings1200, "non-canonical tess_ring_va fails closed");
+    check_bad(dt, kTessRingVA, nullptr, "null tess_rings layout fails closed");
+
+    NativeGfxDrawCall bad = dt;
+    bad.hs_code_va = 0ull;
+    check_bad(bad, kTessRingVA, &rings1200, "null hs_code_va fails closed (never HS_EN=1 at VA 0)");
+    bad = dt;
+    bad.hs_code_va = 0x51000104ull;
+    check_bad(bad, kTessRingVA, &rings1200, "misaligned hs_code_va fails closed");
+    bad = dt;
+    bad.hs_code_va = 0x00FF000051000100ull;
+    check_bad(bad, kTessRingVA, &rings1200, "non-canonical hs_code_va fails closed");
+    bad = dt;
+    bad.tess_factor_va = 0ull;
+    check_bad(bad, kTessRingVA, &rings1200, "null tessFactorBuffer VA fails closed");
+    bad = dt;
+    bad.tess_factor_va = 0x30000002ull;
+    check_bad(bad, kTessRingVA, &rings1200, "misaligned tessFactorBuffer VA fails closed");
+    bad = dt;
+    bad.tess_factor_va = 0x00FF000030000000ull;
+    check_bad(bad, kTessRingVA, &rings1200, "non-canonical tessFactorBuffer VA fails closed");
+    bad = dt;
+    bad.tess_patch_start = 0x7FFFFFFFu;
+    bad.tess_cp_count = 3u;
+    check_bad(bad, kTessRingVA, &rings1200, "tess patch_start * cp_count overflow fails closed");
+    bad = dti;
+    bad.index_type = GM_NATIVE_INDEX_TYPE_U32;
+    bad.index_va = 0x31000002ull;
+    check_bad(bad, kTessRingVA, &rings1200, "misaligned U32 control point index VA fails closed");
+}
+
 } // namespace
 
 int main() {
@@ -199,6 +411,7 @@ int main() {
     test_descriptor_and_scale();
     test_factor_buffer_and_draw_patches();
     test_ring_layout_and_encoded_regs();
+    test_gfx_ib_tess_patches_multi_sku_and_fail_closed();
     std::printf("test_native_m3_tess: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

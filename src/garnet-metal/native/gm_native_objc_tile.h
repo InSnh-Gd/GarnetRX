@@ -36,8 +36,18 @@ __attribute__((visibility("hidden")))
 
 - (const gm::native::TileImageblockLayout &)gmImageblockLayout;
 - (GarnetNativeComputePipelineState *)gmComputePipeline;
+- (uint32_t)gmSampleCount;
+- (BOOL)gmWriteInlineSamplers:(void *)table
+                         core:(gm::native::mtl::GarnetDeviceCore &)core
+                        error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmBuildTilePlanForLayout:(const gm::native::TileImageblockLayout &)layout
+                         threads:(MTLSize)threads
+                         outPlan:(gm::native::TilePipelinePlan &)outPlan
+                           error:(NSError * _Nullable * _Nullable)error;
 
 @end
+
+@class GarnetNativeRenderCommandEncoder;
 
 __attribute__((visibility("hidden")))
 @interface GarnetNativeTileEncoderState : NSObject
@@ -52,6 +62,8 @@ __attribute__((visibility("hidden")))
 - (void)setTileTexture:(nullable id)texture atIndex:(NSUInteger)index;
 - (void)setTileSamplerState:(nullable id)sampler atIndex:(NSUInteger)index;
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile;
+- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile
+                       encoder:(nullable GarnetNativeRenderCommandEncoder *)encoder;
 
 @end
 

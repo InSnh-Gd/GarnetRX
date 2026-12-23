@@ -273,6 +273,10 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                                gm_native_gfx_ib_chain_t &chain,
                                const SubpassView &sp,
                                bool is_subsequent_subpass,
+                               uint64_t tess_ring_va,
+                               const MeshTessRingLayout *tess_rings,
+                               uint64_t tile_scratch_va,
+                               uint32_t tile_scratch_tmpring,
                                std::string &out_error) {
     if (is_subsequent_subpass || sp.emit_pre_barrier_cb_db_to_tc) {
         if (!gm_native_gfx_encoder_end_batch(&enc)) {
@@ -389,6 +393,84 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                 out_error = "in-IB GFX occlusion end failed (invalid VA or IB overflow)";
                 return false;
             }
+            continue;
+        }
+        if (d.kind == NativeGfxDrawKind::TileDispatch) {
+            if (!d.has_tile_dispatch || !d.tile_plan.valid ||
+                d.tile_plan.code_va == 0ull || (d.tile_plan.code_va & 0xFFull) != 0ull ||
+                !gm_native_va_is_canonical_48(d.tile_plan.code_va)) {
+                out_error = "tile dispatch missing valid TilePipelinePlan or aligned canonical code VA";
+                return false;
+            }
+            const bool need_tile_scratch = (d.tile_plan.scratch_bytes_per_wave > 0u);
+            if (need_tile_scratch &&
+                (tile_scratch_va == 0ull || (tile_scratch_va & 0xFFull) != 0ull ||
+                 !gm_native_va_is_canonical_48(tile_scratch_va) || tile_scratch_tmpring == 0u)) {
+                out_error = "tile dispatch requires scratch memory but scratch VA or COMPUTE_TMPRING_SIZE is missing";
+                return false;
+            }
+            if (!gm_native_gfx_encoder_end_batch(&enc)) {
+                out_error = "IB flush failed before tile dispatch";
+                return false;
+            }
+            /* Flush CB/DB outputs before compute-on-GFX tile shader reads imageblock/targets. */
+            if (!gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT, true, true, false)) {
+                out_error = "pre-tile CB/DB -> L0 barrier emission failed";
+                return false;
+            }
+            gm_native_hazard_on_barrier(&hazard, GM_NATIVE_HAZARD_L0_COHERENT);
+            /* Reserve full tile dispatch footprint up front so chunk splitting happens
+             * cleanly and the trailing GM_NATIVE_GFX_IB_CHAIN_DWORDS chain slot stays intact. */
+            constexpr uint32_t kMaxTileDispatchDwords = 128u;
+            if (!gm_native_gfx_ib_reserve(&chain, kMaxTileDispatchDwords)) {
+                out_error = "IB chain exhausted reserving space for tile dispatch";
+                return false;
+            }
+            if (chain.active_chunk >= chain.chunk_count) {
+                out_error = "IB chain exhausted before tile dispatch";
+                return false;
+            }
+            gm_native_gfx_ib_chunk_t *chk = &chain.chunks[chain.active_chunk];
+            const uint32_t usable_cap =
+                (chk->cap_dw > GM_NATIVE_GFX_IB_CHAIN_DWORDS)
+                    ? (chk->cap_dw - GM_NATIVE_GFX_IB_CHAIN_DWORDS)
+                    : 0u;
+            if (!chk->buf || chk->len_dw >= usable_cap) {
+                out_error = "IB chunk full before tile dispatch (chain tail protected)";
+                return false;
+            }
+            gm_native_compute_ib_t cib{};
+            gm_native_ib_init(&cib, chk->buf + chk->len_dw, usable_cap - chk->len_dw);
+            if (need_tile_scratch) {
+                if (!gm_native_ib_reserve(&cib, 7u)) {
+                    out_error = "tile compute scratch register emission overflowed IB";
+                    return false;
+                }
+                const uint32_t sbase[2] = {
+                    static_cast<uint32_t>(tile_scratch_va >> 8),
+                    static_cast<uint32_t>((tile_scratch_va >> 40) & 0xFFu),
+                };
+                gm_native_ib_emit_sh_seq(&cib, GM_NATIVE_R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO,
+                                         sbase, 2u);
+                gm_native_ib_emit_sh_seq(&cib, GM_NATIVE_R_00B860_COMPUTE_TMPRING_SIZE,
+                                         &tile_scratch_tmpring, 1u);
+            }
+            gm_native_compute_encoder_t cenc{};
+            gm_native_encoder_init(&cenc, &cib, &hazard);
+            TileDispatchResult tres{};
+            std::string terr;
+            if (emit_tile_dispatch_pm4(&cenc, d.tile_plan, d.tile_req, tres, &terr) != TileStatus::Ok) {
+                out_error = terr.empty() ? "emit_tile_dispatch_pm4 failed" : terr;
+                return false;
+            }
+            if (!gm_native_ib_emit_barrier(&cib, GM_NATIVE_BARRIER_L0_COHERENT)) {
+                out_error = "post-tile CS_PARTIAL_FLUSH + L0 barrier emission failed";
+                return false;
+            }
+            chk->len_dw += cib.len_dw;
+            chain.l0_barriers_emitted += cib.l0_barriers_emitted;
+            gm_native_hazard_on_barrier(&hazard, GM_NATIVE_HAZARD_L0_COHERENT);
+            gm_native_gfx_encoder_reset_shadow(&enc);
             continue;
         }
         if (d.has_viewport && !gm_native_gfx_encoder_set_viewport(&enc, 0u, &d.viewport)) {
@@ -512,6 +594,7 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
         case NativeGfxDrawKind::TimestampSample:
         case NativeGfxDrawKind::OcclusionBegin:
         case NativeGfxDrawKind::OcclusionEnd:
+        case NativeGfxDrawKind::TileDispatch:
             ok = true;
             break;
         case NativeGfxDrawKind::Auto:
@@ -623,6 +706,117 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
             gm_native_gfx_encoder_reset_shadow(&enc);
             break;
         }
+        case NativeGfxDrawKind::TessPatches:
+        case NativeGfxDrawKind::TessIndexedPatches: {
+            if (!d.has_tess_config || !d.tess_regs.valid) {
+                out_error = "tess patch draw missing valid TessEncodedRegs";
+                return false;
+            }
+            /* Strictly forbid HS_EN=1 with null/misaligned/non-canonical LS+HS shader PC. */
+            if (d.hs_code_va == 0ull || (d.hs_code_va & 0xFFull) != 0ull ||
+                !gm_native_va_is_canonical_48(d.hs_code_va)) {
+                out_error = "tess patch draw requires non-zero 256B-aligned canonical hs_code_va";
+                return false;
+            }
+            if (d.hs_ring_offsets_va != 0ull && !gm_native_va_is_canonical_48(d.hs_ring_offsets_va)) {
+                out_error = "tess patch draw hs_ring_offsets_va is non-canonical";
+                return false;
+            }
+            if (!tess_rings || !tess_rings->valid || tess_ring_va == 0ull ||
+                !gm_native_va_is_canonical_48(tess_ring_va) ||
+                (tess_ring_va & (kTessRingBaseAlignBytes - 1ull)) != 0ull) {
+                out_error = "tess patch draw missing valid 256B-aligned canonical tess factor ring VA";
+                return false;
+            }
+            if (d.tess_factor_va == 0ull ||
+                (d.tess_factor_va & 3ull) != 0ull || !gm_native_va_is_canonical_48(d.tess_factor_va)) {
+                out_error = "tessFactorBuffer VA must be non-zero, 4-byte aligned, and canonical 48-bit";
+                return false;
+            }
+            if (d.tess_cp_count == 0u || d.tess_cp_count > kTessMaxControlPoints ||
+                d.tess_patch_count == 0u || d.instance_count == 0u) {
+                out_error = "tess patch draw control points, patch count, or instance count invalid";
+                return false;
+            }
+            const uint64_t total_verts =
+                static_cast<uint64_t>(d.tess_patch_count) * static_cast<uint64_t>(d.tess_cp_count);
+            if (total_verts == 0ull || total_verts > UINT32_MAX) {
+                out_error = "tess patch draw vertex count overflow";
+                return false;
+            }
+            if (!gm_native_gfx_encoder_end_batch(&enc)) {
+                out_error = "IB flush failed before tess patch draw";
+                return false;
+            }
+            /* Emit GFX12 merged LS+HS program registers verified against Mesa gfx12.json:
+             * R_00B410/B414 = ring_offsets_va, R_00B41C..B420 = RSRC3/4,
+             * R_00B424 (PGM_LO_LS) = hs_code_va >> 8, R_00B428/B42C = RSRC1/2. */
+            if (d.hs_ring_offsets_va != 0ull) {
+                const uint32_t hs_ring[2] = {
+                    static_cast<uint32_t>(d.hs_ring_offsets_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(d.hs_ring_offsets_va >> 32),
+                };
+                if (!gm_native_gfx_emit_set_sh_reg_seq(enc.chain, GM_NATIVE_R_00B410_SPI_SHADER_PGM_LO_HS,
+                                                       hs_ring, 2u)) {
+                    out_error = "IB overflow emitting SPI_SHADER_PGM_LO_HS/HI_HS";
+                    return false;
+                }
+            }
+            const uint32_t hs_rsrc3 = d.hs_rsrc3 ? d.hs_rsrc3 : 0xFFFFFFFFu;
+            const uint32_t hs_rsrc4 = d.hs_rsrc4 ? d.hs_rsrc4 : ((1u << 10) | 0x3FFu);
+            const uint32_t hs_pgm_seq[6] = {
+                static_cast<uint32_t>((d.hs_code_va >> 40) & 0xFFu), /* 0xB418 PGM_HI_LS */
+                hs_rsrc3,                                            /* 0xB41C RSRC3_HS */
+                hs_rsrc4,                                            /* 0xB420 RSRC4_HS */
+                static_cast<uint32_t>((d.hs_code_va >> 8) & 0xFFFFFFFFu), /* 0xB424 PGM_LO_LS */
+                d.hs_rsrc1,                                          /* 0xB428 RSRC1_HS */
+                d.hs_rsrc2,                                          /* 0xB42C RSRC2_HS */
+            };
+            if (!gm_native_gfx_emit_set_sh_reg_seq(enc.chain, GM_NATIVE_R_00B418_SPI_SHADER_PGM_HI_LS,
+                                                   hs_pgm_seq, 6u)) {
+                out_error = "IB overflow emitting GFX12 merged LS+HS shader registers";
+                return false;
+            }
+            if (!d.hs_user_data.empty()) {
+                if (d.hs_user_data.size() > 32u ||
+                    !gm_native_gfx_emit_set_sh_reg_seq(enc.chain, GM_NATIVE_R_00B430_SPI_SHADER_USER_DATA_HS_0,
+                                                       d.hs_user_data.data(),
+                                                       static_cast<uint32_t>(d.hs_user_data.size()))) {
+                    out_error = "HS user SGPR emit failed or exceeds 32 SGPRs";
+                    return false;
+                }
+            }
+            std::string terr;
+            if (emit_tess_ring_setup_pm4(enc.chain, *tess_rings, tess_ring_va, &terr) != MeshTessStatus::Ok ||
+                emit_tess_pipeline_pm4(enc.chain, d.tess_regs, &terr) != MeshTessStatus::Ok) {
+                out_error = terr.empty() ? "tess ring/pipeline PM4 emission failed" : terr;
+                return false;
+            }
+            if (d.kind == NativeGfxDrawKind::TessPatches) {
+                const uint64_t start_vtx =
+                    static_cast<uint64_t>(d.tess_patch_start) * static_cast<uint64_t>(d.tess_cp_count);
+                if (start_vtx > UINT32_MAX) {
+                    out_error = "tess patch draw start vertex offset overflow";
+                    return false;
+                }
+                ok = gm_native_gfx_encoder_draw_auto(
+                    &enc, GM_NATIVE_PRIM_PATCH,
+                    static_cast<uint32_t>(total_verts), d.instance_count,
+                    static_cast<uint32_t>(start_vtx),
+                    d.base_instance, h_ptr);
+            } else {
+                const uint64_t idx_align = (d.index_type == GM_NATIVE_INDEX_TYPE_U32) ? 3ull : 1ull;
+                if (d.index_va == 0ull || (d.index_va & idx_align) != 0ull || d.index_count == 0u) {
+                    out_error = "indexed tess patch draw has invalid index buffer VA, alignment, or count";
+                    return false;
+                }
+                ok = gm_native_gfx_encoder_draw_indexed(
+                    &enc, GM_NATIVE_PRIM_PATCH, d.index_type, d.index_va, d.max_index_count,
+                    d.index_count, d.instance_count, d.base_vertex, d.base_instance, h_ptr);
+            }
+            gm_native_gfx_encoder_reset_shadow(&enc);
+            break;
+        }
         }
         if (!ok) {
             out_error = "draw packet emission failed (or IB chain exhausted)";
@@ -639,7 +833,11 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                             gm_native_gfx_ib_chain_t &chain,
                             NativeGfxSubmitResult &out_result,
                             uint64_t task_ctrlbuf_va,
-                            const gm_native_gfx12_wa_config_t *wa_override) {
+                            const gm_native_gfx12_wa_config_t *wa_override,
+                            uint64_t tess_ring_va,
+                            const MeshTessRingLayout *tess_rings,
+                            uint64_t tile_scratch_va,
+                            uint32_t tile_scratch_tmpring) {
     out_result = {};
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -727,7 +925,10 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
             view.depth_target.hiz_is_meta_op = sp.hiz_is_meta_op;
             view.emit_pre_barrier_cb_db_to_tc = sp.emit_pre_barrier_cb_db_to_tc;
             view.draws = &sp.draws;
-            if (!encode_gfx_subpass(enc, hazard, chain, view, sp_idx > 0u, out_result.error)) {
+            if (!encode_gfx_subpass(enc, hazard, chain, view, sp_idx > 0u,
+                                    tess_ring_va, tess_rings,
+                                    tile_scratch_va, tile_scratch_tmpring,
+                                    out_result.error)) {
                 return false;
             }
         }
@@ -745,7 +946,10 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         view.has_depth_target = spec.has_depth_target;
         view.depth_target = spec.depth_target;
         view.draws = &spec.draws;
-        if (!encode_gfx_subpass(enc, hazard, chain, view, false, out_result.error)) {
+        if (!encode_gfx_subpass(enc, hazard, chain, view, false,
+                                tess_ring_va, tess_rings,
+                                tile_scratch_va, tile_scratch_tmpring,
+                                out_result.error)) {
             return false;
         }
     }
@@ -1040,6 +1244,8 @@ void NativeGfxRunner::shutdown() {
         ib_chunks_.clear();
         if (task_ring_bo_.gpu_va != 0ull)
             impl_->pool->recycle(task_ring_bo_);
+        if (tess_ring_bo_.gpu_va != 0ull)
+            impl_->pool->recycle(tess_ring_bo_);
         if (task_scratch_bo_.gpu_va != 0ull)
             impl_->pool->recycle(task_scratch_bo_);
         if (scratch_bo_.gpu_va != 0ull)
@@ -1076,6 +1282,8 @@ void NativeGfxRunner::shutdown() {
     ib_chunks_.clear();
     task_ring_bo_ = {};
     task_ring_layout_ = {};
+    tess_ring_bo_ = {};
+    tess_ring_layout_ = {};
     scratch_bo_ = {};
     task_scratch_bo_ = {};
     ring_offsets_bo_ = {};
@@ -1210,6 +1418,56 @@ bool NativeGfxRunner::ensure_task_scratch(uint32_t required_bpw,
         return false;
     }
     out_tmpring = tmpring;
+    return true;
+#endif
+}
+
+bool NativeGfxRunner::ensure_tess_rings(std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    out_error = "ensure_tess_rings requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (tess_ring_bo_.gpu_va != 0ull && tess_ring_layout_.valid)
+        return true;
+    MeshTessRingLayoutRequest req{};
+    req.small_bar = (impl_ && impl_->bar_info.bar_class == BarClass::SmallBar);
+    if (derive_mesh_tess_ring_layout(&gpu_profile_, req, tess_ring_layout_, &out_error) !=
+            MeshTessStatus::Ok ||
+        tess_ring_layout_.tess_total_ring_bytes == 0ull) {
+        tess_ring_layout_ = {};
+        return false;
+    }
+    bool reused = false;
+    if (!impl_->pool->acquire(tess_ring_layout_.tess_total_ring_bytes, kTessRingBaseAlignBytes,
+                              MemDomain::Vram,
+                              kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeNc,
+                              false, 1ull, false, tess_ring_bo_, &reused, out_error)) {
+        tess_ring_bo_ = {};
+        tess_ring_layout_ = {};
+        return false;
+    }
+    if (ring_offsets_bo_.cpu != nullptr) {
+        /* Unified non-overlapping tessellation descriptor slots in ring_offsets_bo_
+         * matching NMA gm_mesa_gfx_bridge.h (zero collision with Task+Mesh +16/+32/+48):
+         *   +64u = kRingOffTessFactorDesc  (HS_0..1 + 0)
+         *   +80u = kRingOffTessOffchipDesc (HS_0..1 + 16, TES s[0:1] + 80u) */
+        auto *base = static_cast<uint8_t *>(ring_offsets_bo_.cpu);
+        uint32_t tf_desc[4] = {};
+        uint32_t offchip_desc[4] = {};
+        ac_build_raw_buffer_descriptor(GFX12,
+                                       impl_->rad_info.compiler_info.has_desc_resource_level,
+                                       tess_ring_bo_.gpu_va,
+                                       tess_ring_layout_.tess_factor_total_bytes,
+                                       tf_desc);
+        ac_build_raw_buffer_descriptor(GFX12,
+                                       impl_->rad_info.compiler_info.has_desc_resource_level,
+                                       tess_ring_bo_.gpu_va + tess_ring_layout_.tess_offchip_offset,
+                                       tess_ring_layout_.tess_offchip_total_bytes,
+                                       offchip_desc);
+        std::memcpy(base + kRingOffTessFactorDesc, tf_desc, sizeof(tf_desc));
+        std::memcpy(base + kRingOffTessOffchipDesc, offchip_desc, sizeof(offchip_desc));
+        cpu_full_fence();
+    }
     return true;
 #endif
 }
@@ -1628,8 +1886,10 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         return res;
     }
     bool has_task_draws = false;
+    bool has_tess_draws = false;
     uint32_t max_task_payload = 0u;
     uint32_t max_task_scratch_bpw = spec.required_task_scratch_bytes_per_wave;
+    uint32_t max_tile_scratch_bpw = 0u;
     auto inspectDrawList = [&](const std::vector<NativeGfxDrawCall> &draws) -> bool {
         for (const auto &d : draws) {
             if ((d.kind == NativeGfxDrawKind::MeshDirect ||
@@ -1639,6 +1899,14 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
                 if (!ensure_mesh_scratch_ring(res.error)) {
                     return false;
                 }
+            }
+            if (d.kind == NativeGfxDrawKind::TileDispatch && d.has_tile_dispatch) {
+                max_tile_scratch_bpw = std::max(max_tile_scratch_bpw,
+                                                d.tile_plan.scratch_bytes_per_wave);
+            }
+            if (d.kind == NativeGfxDrawKind::TessPatches ||
+                d.kind == NativeGfxDrawKind::TessIndexedPatches) {
+                has_tess_draws = true;
             }
             if (d.has_task_shader) {
                 has_task_draws = true;
@@ -1661,11 +1929,37 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
             return res;
         }
     }
-
-    if (spec.required_scratch_bytes_per_wave > 0u) {
-        if (!ensure_gfx_scratch(spec.required_scratch_bytes_per_wave, spec.timeout_ns, res.error)) {
+    if (has_tess_draws) {
+        if (!ensure_tess_rings(res.error)) {
             return res;
         }
+    }
+
+    const uint32_t max_gfx_or_tile_bpw =
+        std::max(spec.required_scratch_bytes_per_wave, max_tile_scratch_bpw);
+    if (max_gfx_or_tile_bpw > 0u) {
+        if (!ensure_gfx_scratch(max_gfx_or_tile_bpw, spec.timeout_ns, res.error)) {
+            return res;
+        }
+    }
+    uint32_t tile_scratch_tmpring = 0u;
+    uint64_t tile_scratch_va = 0ull;
+    if (max_tile_scratch_bpw > 0u) {
+        const uint32_t aligned_tile_bpw =
+            gm_native_align_scratch_bytes_per_wave(&gpu_profile_, max_tile_scratch_bpw);
+        uint64_t tile_scratch_total = 0ull;
+        if (aligned_tile_bpw == 0u ||
+            !gm_native_derive_scratch_tmpring_size(&gpu_profile_,
+                                                   gpu_profile_.max_scratch_waves,
+                                                   aligned_tile_bpw,
+                                                   &tile_scratch_tmpring,
+                                                   &tile_scratch_total) ||
+            tile_scratch_tmpring == 0u || scratch_bo_.gpu_va == 0ull ||
+            scratch_bo_.size < tile_scratch_total) {
+            res.error = "failed to derive GFX12 COMPUTE_TMPRING_SIZE for tile shader scratch";
+            return res;
+        }
+        tile_scratch_va = scratch_bo_.gpu_va;
     }
     uint32_t task_scratch_tmpring = 0u;
     if (max_task_scratch_bpw > 0u) {
@@ -1730,7 +2024,10 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     if (pre.wa.pfp_fw_version == 0u)
         pre.wa.pfp_fw_version = preamble_cfg_.wa.pfp_fw_version;
     if (!encode_gfx_render_pass(spec, spec.emit_preamble ? &pre : nullptr, chain, res,
-                                has_task_draws ? task_ring_bo_.gpu_va : 0ull, &eff_wa)) {
+                                has_task_draws ? task_ring_bo_.gpu_va : 0ull, &eff_wa,
+                                has_tess_draws ? tess_ring_bo_.gpu_va : 0ull,
+                                has_tess_draws ? &tess_ring_layout_ : nullptr,
+                                tile_scratch_va, tile_scratch_tmpring)) {
         impl_->ib_ring.abort(ring_slot);
         return res;
     }

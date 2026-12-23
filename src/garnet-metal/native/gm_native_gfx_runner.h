@@ -14,6 +14,7 @@
 #include "gm_native_mem.h"
 #include "gm_native_mesh_gang_pure.h"
 #include "gm_native_mesh_tess.h"
+#include "gm_native_tile.h"
 #include "gm_native_render_arena.h"
 #include "gm_native_surface.h"
 #include "gm_native_sync.h"
@@ -34,8 +35,11 @@ enum class NativeGfxDrawKind : uint8_t {
     MeshDirect      = 4u,
     MeshIndirect    = 5u,
     TimestampSample = 6u,
-    OcclusionBegin  = 7u,
-    OcclusionEnd    = 8u,
+    OcclusionBegin     = 7u,
+    OcclusionEnd       = 8u,
+    TileDispatch       = 9u,
+    TessPatches        = 10u,
+    TessIndexedPatches = 11u,
 };
 
 struct NativeGfxTimestampSample {
@@ -138,6 +142,31 @@ struct NativeGfxDrawCall {
     uint32_t                       task_grid_dims[3] = {0u, 0u, 0u};
     SmallInlineVec<uint32_t, 12>   task_user_data;
     mesh::TaskIndirectMultiAceDesc task_indirect_desc = {};
+
+    /* Optional tile shader compute-on-GFX dispatch (NativeGfxDrawKind::TileDispatch). */
+    bool                has_tile_dispatch = false;
+    TilePipelinePlan    tile_plan = {};
+    TileDispatchRequest tile_req = {};
+
+    /* Optional tessellation patch draw state (TessPatches / TessIndexedPatches). */
+    bool            has_tess_config = false;
+    TessEncodedRegs tess_regs = {};
+    uint64_t        hs_code_va = 0ull; /* 256B-aligned canonical 48-bit merged LS+HS ISA VA */
+    uint32_t        hs_rsrc1 = 0u;
+    uint32_t        hs_rsrc2 = 0u;
+    uint32_t        hs_rsrc3 = 0u;
+    uint32_t        hs_rsrc4 = 0u;
+    uint64_t        hs_ring_offsets_va = 0ull;  /* HS_0..1 (+64u): +0 TF V#, +16 offchip V# (+80u) */
+    SmallInlineVec<uint32_t, 16> hs_user_data;
+    uint32_t        tess_offchip_layout = 0u; /* Preserved at GS_4 / HS_8 (ac.tcs_offchip_layout) */
+    uint32_t        tess_cp_count = 0u;
+    uint32_t        tess_patch_start = 0u;
+    uint32_t        tess_patch_count = 0u;
+    uint64_t        tess_factor_va = 0ull;
+    uint64_t        tess_patch_index_va = 0ull;
+    uint32_t        tess_factor_stride = 0u;
+    uint32_t        tess_factor_patch_stride = 0u;
+    float           tess_factor_scale = 1.0f;
 };
 
 struct NativeGfxSubpassSpec {
@@ -230,7 +259,11 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                             gm_native_gfx_ib_chain_t &chain,
                             NativeGfxSubmitResult &out_result,
                             uint64_t task_ctrlbuf_va = 0ull,
-                            const gm_native_gfx12_wa_config_t *wa_override = nullptr);
+                            const gm_native_gfx12_wa_config_t *wa_override = nullptr,
+                            uint64_t tess_ring_va = 0ull,
+                            const MeshTessRingLayout *tess_rings = nullptr,
+                            uint64_t tile_scratch_va = 0ull,
+                            uint32_t tile_scratch_tmpring = 0u);
 
 bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
                           uint64_t task_ctrlbuf_va,
@@ -258,6 +291,7 @@ public:
     const gm_native_gfx12_preamble_config_t &preamble_config() const { return preamble_cfg_; }
     const std::string &marketing_name() const { return marketing_name_; }
     uint64_t attr_ring_va() const { return attr_ring_bo_.gpu_va; }
+    uint64_t ring_offsets_va() const { return ring_offsets_bo_.gpu_va; }
     uint64_t zero_page_va() const { return zero_page_bo_.gpu_va; }
     uint64_t task_ring_ctrlbuf_va() const { return task_ring_bo_.gpu_va; }
     uint64_t task_ring_offsets_va() const {
@@ -265,6 +299,14 @@ public:
     }
     const MeshTessRingLayout &task_ring_layout() const { return task_ring_layout_; }
     bool ensure_task_rings(uint32_t payload_bytes, std::string &out_error);
+    uint64_t tess_ring_va() const { return tess_ring_bo_.gpu_va; }
+    static constexpr uint32_t kRingOffTessFactorDesc  = 64u; /* HS_0..1 + 0  = TF ring V# */
+    static constexpr uint32_t kRingOffTessOffchipDesc = 80u; /* HS_0..1 + 16 = TES + 80u = offchip ring V# */
+    uint64_t tess_hs_ring_offsets_va() const {
+        return ring_offsets_bo_.gpu_va ? (ring_offsets_bo_.gpu_va + kRingOffTessFactorDesc) : 0ull;
+    }
+    const MeshTessRingLayout &tess_ring_layout() const { return tess_ring_layout_; }
+    bool ensure_tess_rings(std::string &out_error);
 
     /* Allocate CPU-accessible or private buffers via PureVramRecyclePool. */
     bool alloc_buffer(uint64_t size_bytes,
@@ -318,6 +360,8 @@ private:
     NativeBo mesh_scratch_ring_bo_ = {};
     NativeBo task_ring_bo_ = {};
     MeshTessRingLayout task_ring_layout_ = {};
+    NativeBo tess_ring_bo_ = {};
+    MeshTessRingLayout tess_ring_layout_ = {};
     NativeBo ring_offsets_bo_ = {};
     NativeBo border_color_bo_ = {};
     NativeBo zero_page_bo_ = {};

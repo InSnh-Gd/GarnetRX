@@ -7,6 +7,8 @@
  * Default-OFF via GARNET_NATIVE_TILE=1; WindowServer always disabled.
  */
 #import "gm_native_objc_tile.h"
+#import "gm_native_objc_render.h"
+#import "gm_native_objc_render_internal.h"
 #import "gm_native_objc_texture.h"
 
 #include <cstdlib>
@@ -106,6 +108,120 @@ struct TileBufSlot {
 
 - (GarnetNativeComputePipelineState *)gmComputePipeline {
     return _computePso;
+}
+
+- (uint32_t)gmSampleCount {
+    return _layout.sample_count ? _layout.sample_count : 1u;
+}
+
+- (BOOL)gmWriteInlineSamplers:(void *)table
+                         core:(gm::native::mtl::GarnetDeviceCore &)core
+                        error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    if (!table || !_computePso) return YES;
+    const auto &resources = [_computePso gmFunction].gmComputeResources;
+    if (!resources.hasInlineSamplers) return YES;
+    gm::native::NativeSamplerDesc desc;
+    uint32_t words[4] = {};
+    std::string samplerError;
+    if (!core.surfaceCtx.build_sampler_descriptor(desc, words, samplerError)) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                4, [NSString stringWithFormat:@"tile inline sampler build failed: %s",
+                                              samplerError.c_str()]);
+        }
+        return NO;
+    }
+    constexpr size_t kInlineSamplerOffset =
+        gm::native::render_detail::kStSampBase +
+        (gm::air::kGmInlineSamplerSlotBase - gm::air::kGmSamplerSlotBase) * 16u;
+    static_assert(kInlineSamplerOffset + 16u <= gm::native::render_detail::kStVtxStrideBase);
+    std::memcpy(static_cast<uint8_t *>(table) + kInlineSamplerOffset, words, sizeof(words));
+    return YES;
+}
+
+- (BOOL)gmBuildTilePlanForLayout:(const gm::native::TileImageblockLayout &)layout
+                         threads:(MTLSize)threads
+                         outPlan:(gm::native::TilePipelinePlan &)outPlan
+                           error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    outPlan = {};
+    if (!_core || !_computePso) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                2, @"tile pipeline state is missing device core or compiled compute shader");
+        }
+        return NO;
+    }
+    if (threads.width == 0u || threads.height == 0u || threads.depth == 0u ||
+        threads.width > UINT32_MAX || threads.height > UINT32_MAX || threads.depth > UINT32_MAX) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"dispatchThreadsPerTile dimensions invalid for tile pipeline plan");
+        }
+        return NO;
+    }
+    const uint32_t localSz[3] = {
+        static_cast<uint32_t>(threads.width),
+        static_cast<uint32_t>(threads.height),
+        static_cast<uint32_t>(threads.depth),
+    };
+    gm::native::NativeCompiledKernel kern{};
+    if (![_computePso gmGetKernelForLocalSize:localSz partial:NO outKernel:kern error:error]) {
+        return NO;
+    }
+
+    gm_native_gpu_profile_t prof{};
+    uint32_t elfMach = GM_NATIVE_EF_AMDGPU_MACH_GFX1201;
+    {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (!_core->runner || !_core->runner->is_initialized()) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    2, @"compute runner unavailable for tile pipeline planning");
+            }
+            return NO;
+        }
+        prof = _core->runner->gpu_profile();
+        if (const auto *ri = _core->runner->radeon_info()) {
+            elfMach = (ri->family == CHIP_GFX1201) ? GM_NATIVE_EF_AMDGPU_MACH_GFX1201
+                                                   : GM_NATIVE_EF_AMDGPU_MACH_GFX1200;
+        }
+    }
+
+    const uint32_t kLdsAligned =
+        (kern.lds_bytes + (gm::native::kTileThreadgroupMemAlignBytes - 1u)) &
+        ~(gm::native::kTileThreadgroupMemAlignBytes - 1u);
+    gm::native::TilePipelineDescriptor td{};
+    td.tile_width = layout.tile_width;
+    td.tile_height = layout.tile_height;
+    td.raster_sample_count = layout.sample_count;
+    td.imageblock_bytes_per_sample = layout.raw_bytes_per_sample;
+    td.threadgroup_memory_bytes = std::max(layout.threadgroup_memory_bytes, kLdsAligned);
+    td.max_total_threads_per_threadgroup = static_cast<uint32_t>(_maxThreads);
+    td.threadgroup_size_matches_tile_size = (_matchesTileSize == YES);
+    td.code_va = kern.code_va;
+    td.elf_e_flags = elfMach;
+    td.num_vgprs = std::max<uint32_t>(kern.num_vgprs, 1u);
+    td.num_shared_vgprs = 0u;
+    td.float_mode = (kern.rsrc1 >> 12u) & 0xFFu;
+    td.wave_size = (kern.wave_size == 64u) ? 64u : 32u;
+    td.num_user_sgprs = std::max<uint32_t>(kern.num_user_sgprs, 2u);
+    td.scratch_bytes_per_wave = kern.scratch_bytes_per_wave;
+    td.exec_size_bytes = kern.code_size ? kern.code_size : 256u;
+    td.wgp_mode = ((kern.rsrc1 >> 29u) & 1u) != 0u;
+
+    std::string err;
+    const gm::native::TileStatus st = gm::native::plan_tile_pipeline(&prof, td, outPlan, &err);
+    if (st != gm::native::TileStatus::Ok) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithFormat:@"plan_tile_pipeline failed (%s): %s",
+                                              gm::native::tile_status_name(st), err.c_str()]);
+        }
+        return NO;
+    }
+    return YES;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -357,6 +473,11 @@ struct TileBufSlot {
 }
 
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
+    [self dispatchThreadsPerTile:threadsPerTile encoder:nil];
+}
+
+- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile
+                       encoder:(nullable GarnetNativeRenderCommandEncoder *)encoder {
     const bool isWs = gm::native::mtl::is_current_process_window_server();
     if (!gm::native::native_tile_ready(isWs, std::getenv("GARNET_NATIVE_TILE"))) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
@@ -375,6 +496,14 @@ struct TileBufSlot {
             5, @"dispatchThreadsPerTile dimensions exceed uint32_t")];
         return;
     }
+    if ([_tilePipeline threadgroupSizeMatchesTileSize] &&
+        (threadsPerTile.width != _layout.tile_width ||
+         threadsPerTile.height != _layout.tile_height ||
+         threadsPerTile.depth != 1u)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"dispatchThreadsPerTile must equal tile size when threadgroupSizeMatchesTileSize is YES")];
+        return;
+    }
     std::string err;
     const gm::native::TileStatus st = gm::native::validate_tile_dispatch_threads(
         _layout,
@@ -388,19 +517,61 @@ struct TileBufSlot {
                                           gm::native::tile_status_name(st), err.c_str()])];
         return;
     }
-    uint8_t stageTable[GM_NATIVE_STAGE_TABLE_TOTAL_BYTES] = {};
-    const gm::native::TileStatus pst =
-        gm::native::pack_tile_stage_table_imageblock(stageTable, _layout, &err);
-    if (pst != gm::native::TileStatus::Ok) {
+    if (!encoder) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, [NSString stringWithFormat:@"tile stage-table pack failed (%s): %s",
-                                          gm::native::tile_status_name(pst), err.c_str()])];
+            4, @"dispatchThreadsPerTile requires an active render command encoder")];
         return;
     }
-    /* Fail closed honestly until live GFX12 render-pass tile/imageblock lowering
-     * and silicon verification are wired; never silently drop or fake success. */
-    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-        1, @"UNSUPPORTED: live GFX12 tile dispatch execution awaits imageblock lowering and hardware verification")];
+    gm::native::TilePipelinePlan plan{};
+    NSError *planErr = nil;
+    if (![_tilePipeline gmBuildTilePlanForLayout:_layout
+                                         threads:threadsPerTile
+                                         outPlan:plan
+                                           error:&planErr]) {
+        [_cmdBuf gmRecordEncodeError:planErr ?: gm::native::mtl::make_native_objc_error(
+            3, @"dispatchThreadsPerTile failed to build GFX12 tile pipeline plan")];
+        return;
+    }
+
+    uint64_t bufVAs[gm::native::mtl::kMaxBufferBindings] = {};
+    uint32_t bufLens[gm::native::mtl::kMaxBufferBindings] = {};
+    NSMutableArray<GarnetNativeBuffer *> *retainedBufs = [NSMutableArray array];
+    for (uint32_t i = 0u; i < gm::native::mtl::kMaxBufferBindings; ++i) {
+        bufVAs[i] = _tileBuffers[i].gpuVA;
+        bufLens[i] = static_cast<uint32_t>(std::min<uint64_t>(_tileBuffers[i].length, UINT32_MAX));
+        if (_tileBuffers[i].buffer) {
+            [retainedBufs addObject:_tileBuffers[i].buffer];
+        }
+    }
+    std::vector<std::pair<uint32_t, GarnetNativeTexture *>> texPairs;
+    for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxTexBindings; ++i) {
+        if (_tileTextures[i]) {
+            texPairs.emplace_back(i, _tileTextures[i]);
+        }
+    }
+    std::vector<std::pair<uint32_t, GarnetNativeSamplerState *>> sampPairs;
+    for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxSamplerBindings; ++i) {
+        if (_tileSamplers[i]) {
+            sampPairs.emplace_back(i, _tileSamplers[i]);
+        }
+    }
+
+    gm::native::TileDispatchRequest req{};
+    req.threads_per_tile[0] = static_cast<uint32_t>(threadsPerTile.width);
+    req.threads_per_tile[1] = static_cast<uint32_t>(threadsPerTile.height);
+    req.threads_per_tile[2] = static_cast<uint32_t>(threadsPerTile.depth);
+    req.num_user_sgprs = std::max<uint32_t>(plan.num_user_sgprs, 2u);
+    req.require_imageblock_barrier = true;
+    req.partial_tg_requested = false;
+
+    [encoder gmRecordTileDispatch:plan
+                              req:req
+                           bufVAs:bufVAs
+                          bufLens:bufLens
+                  retainedBuffers:retainedBufs
+                         textures:texPairs
+                         samplers:sampPairs
+                 retainedPipeline:_tilePipeline];
 }
 
 @end

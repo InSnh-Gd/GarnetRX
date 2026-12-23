@@ -65,6 +65,7 @@ struct RecordedColorTarget {
 struct RecordedDraw {
     GarnetNativeRenderPipelineState *pipeline = nil;
     GarnetNativeMeshRenderPipelineState *meshPipeline = nil;
+    GarnetNativeTileRenderPipelineState *tilePipeline = nil;
     GarnetNativeCounterSampleBuffer *sampleBuffer = nil;
     NSUInteger sampleIndex = 0u;
     uint32_t occlusionQueryIndex = 0u;
@@ -2126,8 +2127,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     allSamples.push_back({draws[di].sampleBuffer, draws[di].sampleIndex,
                                           draws[di].call.timestamp.dst_gpu_va});
                 }
-            } else if (!is_pseudo_draw_kind(draws[di].call.kind) && !hasRealDraw) {
-                firstDrawIdx = di;
+            } else if (draws[di].call.kind == gm::native::NativeGfxDrawKind::TileDispatch) {
+                hasRealDraw = true;
+            } else if (!is_pseudo_draw_kind(draws[di].call.kind)) {
+                if (firstDrawIdx == draws.size()) {
+                    firstDrawIdx = di;
+                }
                 hasRealDraw = true;
             }
         }
@@ -2537,19 +2542,28 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
         /* 3. Subpass: Main draws with dirty-bit state short-circuit and stage-table caching. */
         if (hasRealDraw) {
-            const RecordedDraw &firstDraw = draws[firstDrawIdx];
+            const bool hasGfxDraw = (firstDrawIdx < draws.size());
+            const RecordedDraw &firstDraw = hasGfxDraw ? draws[firstDrawIdx] : draws[0];
             gm::native::NativeGfxSubpassSpec msp;
             msp.screen_scissor = {0u, 0u, targetW, targetH};
-            msp.initial_viewport = firstDraw.viewport;
-            msp.initial_scissor = firstDraw.scissor;
-            msp.initial_raster = firstDraw.raster;
-            msp.initial_depth_stencil = firstDraw.depthStencil;
+            msp.initial_viewport = hasGfxDraw
+                ? firstDraw.viewport
+                : gm_native_gfx_viewport_t{0.0f, 0.0f, static_cast<float>(targetW), static_cast<float>(targetH), 0.0f, 1.0f, true};
+            msp.initial_scissor = hasGfxDraw
+                ? firstDraw.scissor
+                : gm_native_gfx_scissor_t{0u, 0u, targetW, targetH};
+            msp.initial_raster = hasGfxDraw
+                ? firstDraw.raster
+                : gm_native_gfx_default_metal_raster_state();
+            msp.initial_depth_stencil = hasGfxDraw
+                ? firstDraw.depthStencil
+                : default_depth_stencil_state();
             msp.hiz_is_meta_op = false;
 
-            if (firstDraw.meshPipeline) {
+            if (hasGfxDraw && firstDraw.meshPipeline) {
                 msp.initial_pipeline = [firstDraw.meshPipeline gmGfxPipelineState];
                 msp.initial_baked_pso_pm4 = nullptr;
-            } else {
+            } else if (hasGfxDraw && firstDraw.pipeline) {
                 GarnetNativeRenderPipelineState *firstPso = firstDraw.pipeline;
                 msp.initial_pipeline = [firstPso gmGfxPipelineState];
                 msp.initial_baked_pso_pm4 = &[firstPso gmBakedPipelinePm4];
@@ -2560,9 +2574,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             gm_native_gfx_blend_state_t initBlends[gm::native::mtl::kGfx12MaxColorTargets] = {};
             for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
                 if (colors[i].enabled && colors[i].texture) {
-                    const auto blend = firstDraw.meshPipeline
-                                           ? [firstDraw.meshPipeline gmBlendForAttachment:i]
-                                           : [firstDraw.pipeline gmBlendForAttachment:i];
+                    gm_native_gfx_blend_state_t blend = {false, 1, 0, 0, 1, 0, 0, 0xFu};
+                    if (hasGfxDraw && firstDraw.meshPipeline) {
+                        blend = [firstDraw.meshPipeline gmBlendForAttachment:i];
+                    } else if (hasGfxDraw && firstDraw.pipeline) {
+                        blend = [firstDraw.pipeline gmBlendForAttachment:i];
+                    }
                     msp.color_targets[i] = buildColorTarget(colors[i], blend);
                     initBlends[i] = blend;
                     colorEnableMask |= (1u << i);
@@ -2577,7 +2594,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             }
 
             for (size_t di = 0; di < draws.size(); ++di) {
-                if (is_pseudo_draw_kind(draws[di].call.kind)) {
+                if (is_pseudo_draw_kind(draws[di].call.kind) ||
+                    draws[di].call.kind == gm::native::NativeGfxDrawKind::TileDispatch) {
                     continue;
                 }
                 const BOOL hasFrag = draws[di].meshPipeline
@@ -2610,11 +2628,15 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             };
 
             gm::native::RenderDirtyStateTracker dirtyTracker;
-            dirtyTracker.seed_initial(
-                pipeKeyFor(firstDraw),
-                msp.initial_viewport, msp.initial_scissor,
-                msp.initial_raster, msp.initial_depth_stencil,
-                colorEnableMask, initBlends);
+            if (hasGfxDraw) {
+                dirtyTracker.seed_initial(
+                    pipeKeyFor(firstDraw),
+                    msp.initial_viewport, msp.initial_scissor,
+                    msp.initial_raster, msp.initial_depth_stencil,
+                    colorEnableMask, initBlends);
+            } else {
+                dirtyTracker.reset();
+            }
 
             gm::native::StageTableReuseCache objStCache;
             gm::native::StageTableReuseCache vsStCache;
@@ -2638,6 +2660,45 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                          static_cast<uint64_t>(rd.occlusionQueryIndex) *
                                              gm_native_occlusion_query_bytes(occState->rbCount);
                     pools->scratchMainDraws.push_back(std::move(qcall));
+                    continue;
+                }
+                if (rd.call.kind == gm::native::NativeGfxDrawKind::TileDispatch) {
+                    void *tStCpu = nullptr;
+                    uint64_t tStVA = 0ull;
+                    if (!lease->arena.alloc(kStageTableAllocBytes, 256ull, arenaOps, tStCpu, tStVA)) {
+                        return gm::native::mtl::make_native_objc_error(
+                            4, @"tile stage table arena alloc failed");
+                    }
+                    populate_stage_table(
+                        static_cast<uint8_t *>(tStCpu), zeroPageVA,
+                        rd.vsBufVAs, rd.vsBufLens,
+                        pools->texPool.slice_data(rd.vsTextures),
+                        pools->texPool.slice_count(rd.vsTextures),
+                        pools->sampPool.slice_data(rd.vsSamplers),
+                        pools->sampPool.slice_count(rd.vsSamplers));
+                    if (rd.tilePipeline) {
+                        NSError *sampErr = nil;
+                        if (![rd.tilePipeline gmWriteInlineSamplers:tStCpu core:*core error:&sampErr]) {
+                            return sampErr ?: gm::native::mtl::make_native_objc_error(
+                                4, @"tile inline sampler pack failed");
+                        }
+                    }
+                    gm::native::NativeGfxDrawCall tcall = rd.call;
+                    std::string terr;
+                    if (gm::native::pack_tile_stage_table_imageblock(
+                            static_cast<uint8_t *>(tStCpu), tcall.tile_plan.imageblock, &terr) !=
+                        gm::native::TileStatus::Ok) {
+                        return gm::native::mtl::make_native_objc_error(
+                            5, [NSString stringWithFormat:@"tile stage-table pack failed: %s",
+                                                          terr.c_str()]);
+                    }
+                    tcall.tile_req.fb_width = targetW;
+                    tcall.tile_req.fb_height = targetH;
+                    tcall.tile_req.fb_layers = 1u;
+                    tcall.tile_req.user_data[0] = static_cast<uint32_t>(tStVA & 0xFFFFFFFFull);
+                    tcall.tile_req.user_data[1] = static_cast<uint32_t>(tStVA >> 32);
+                    pools->scratchMainDraws.push_back(std::move(tcall));
+                    dirtyTracker.reset();
                     continue;
                 }
                 const uint64_t pipeKey = pipeKeyFor(rd);
@@ -2811,6 +2872,40 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                             static_cast<uint32_t>(di),
                             0u, 0u,
                         };
+                    } else if (call.kind == gm::native::NativeGfxDrawKind::TessPatches ||
+                               call.kind == gm::native::NativeGfxDrawKind::TessIndexedPatches) {
+                        if (!core->gfxRunner->ensure_tess_rings(err)) {
+                            return gm::native::mtl::make_native_objc_error(
+                                4, [NSString stringWithFormat:@"tess ring alloc failed: %s", err.c_str()]);
+                        }
+                        const uint64_t hsRingOffVA = core->gfxRunner->tess_hs_ring_offsets_va();
+                        uint32_t scaleBits = 0u;
+                        std::memcpy(&scaleBits, &call.tess_factor_scale, sizeof(scaleBits));
+                        call.hs_ring_offsets_va = hsRingOffVA;
+                        /* Exact HS_0..10 ABI matching GmTessCtrlUserSgprLayout (11 SGPRs). */
+                        call.hs_user_data = {
+                            static_cast<uint32_t>(hsRingOffVA & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(hsRingOffVA >> 32),
+                            static_cast<uint32_t>(call.tess_factor_va & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(call.tess_factor_va >> 32),
+                            static_cast<uint32_t>(call.tess_patch_index_va & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(call.tess_patch_index_va >> 32),
+                            call.tess_factor_stride,
+                            scaleBits,
+                            call.tess_offchip_layout,
+                            call.tess_patch_start,
+                            call.tess_factor_patch_stride,
+                        };
+                        /* Match NMA gm_mesa_compile_tess_eval_gfx12 GS_0..5 ABI:
+                         * GS_0..1 = stage_table_va, GS_2..3 = tier2_heap_va,
+                         * GS_4 = ac.tcs_offchip_layout, GS_5 = ngg_state. */
+                        call.gs_user_data = {
+                            static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(vsStVA >> 32),
+                            0u, 0u,
+                            call.tess_offchip_layout,
+                            0u,
+                        };
                     } else {
                         call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA & 0xFFFFFFFFull));
                         call.gs_user_data.push_back(static_cast<uint32_t>(vsStVA >> 32));
@@ -2883,12 +2978,14 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         }
                     }
 
-                    const bool resetDirtyAfterMesh =
+                    const bool resetDirtyAfterSpecial =
                         (call.kind == gm::native::NativeGfxDrawKind::MeshDirect ||
-                         call.kind == gm::native::NativeGfxDrawKind::MeshIndirect);
+                         call.kind == gm::native::NativeGfxDrawKind::MeshIndirect ||
+                         call.kind == gm::native::NativeGfxDrawKind::TessPatches ||
+                         call.kind == gm::native::NativeGfxDrawKind::TessIndexedPatches);
                     pools->scratchMainDraws.push_back(std::move(call));
-                    if (resetDirtyAfterMesh) {
-                        /* Mesh draws reset backend shadow state (and 2-pass splits
+                    if (resetDirtyAfterSpecial) {
+                        /* Mesh/tess draws reset backend shadow state (and 2-pass splits
                          * swap pass-1 shader regs), so invalidate upper dirty cache
                          * so the next draw re-emits even an identical pipeline. */
                         dirtyTracker.reset();
@@ -3021,6 +3118,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     for (const auto &rd : draws) {
                         if (rd.pipeline) submitOut.retained_objects.push_back(rd.pipeline);
                         if (rd.meshPipeline) submitOut.retained_objects.push_back(rd.meshPipeline);
+                        if (rd.tilePipeline) submitOut.retained_objects.push_back(rd.tilePipeline);
                         const uint32_t bc = pools->bufPool.slice_count(rd.retainedBuffers);
                         const auto *bp = pools->bufPool.slice_data(rd.retainedBuffers);
                         for (uint32_t i = 0u; i < bc; ++i) {
@@ -3229,7 +3327,65 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     if (!_ended) [[self gmEnsureTileState] setTileSamplerState:sampler atIndex:index];
 }
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
-    if (!_ended) [[self gmEnsureTileState] dispatchThreadsPerTile:threadsPerTile];
+    if (!_ended) [[self gmEnsureTileState] dispatchThreadsPerTile:threadsPerTile encoder:self];
+}
+- (nullable GarnetNativeRenderPipelineState *)gmActiveRenderPipeline {
+    return _pipeline;
+}
+- (void)gmRecordTessDraw:(const gm::native::NativeGfxDrawCall &)call
+         retainedBuffers:(NSArray<GarnetNativeBuffer *> *)retainedBuffers {
+    if (_ended || !_pipeline || !_pools) return;
+    if (![self gmValidateAmpForCurrentDraw]) return;
+    [self gmEnsureOcclusionBeginEmitted];
+    _pools->draws.emplace_back();
+    RecordedDraw &d = _pools->draws.back();
+    d.retainedBuffers = _pools->bufPool.begin_slice();
+    d.call = call;
+    [self gmSnapshotDraw:d extraRetain:nil];
+    for (GarnetNativeBuffer *nb in retainedBuffers) {
+        _pools->bufPool.push(nb, d.retainedBuffers);
+    }
+}
+- (void)gmRecordTileDispatch:(const gm::native::TilePipelinePlan &)plan
+                         req:(const gm::native::TileDispatchRequest &)req
+                      bufVAs:(const uint64_t *)bufVAs
+                     bufLens:(const uint32_t *)bufLens
+             retainedBuffers:(NSArray<GarnetNativeBuffer *> *)retainedBuffers
+                    textures:(const std::vector<std::pair<uint32_t, GarnetNativeTexture *>> &)textures
+                    samplers:(const std::vector<std::pair<uint32_t, GarnetNativeSamplerState *>> &)samplers
+            retainedPipeline:(GarnetNativeTileRenderPipelineState *)retainedPipeline {
+    if (_ended || !_pools) return;
+    const uint32_t psoSamples = [retainedPipeline gmSampleCount];
+    if (_targetSamples > 0u && psoSamples != _targetSamples) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithFormat:
+                    @"tile pipeline rasterSampleCount (%u) does not match render pass sample count (%u)",
+                    psoSamples, _targetSamples])];
+        return;
+    }
+    _pools->draws.emplace_back();
+    RecordedDraw &d = _pools->draws.back();
+    d.tilePipeline = retainedPipeline;
+    d.retainedBuffers = _pools->bufPool.begin_slice();
+    d.call.kind = gm::native::NativeGfxDrawKind::TileDispatch;
+    d.call.has_tile_dispatch = true;
+    d.call.tile_plan = plan;
+    d.call.tile_req = req;
+    if (bufVAs && bufLens) {
+        std::memcpy(d.vsBufVAs, bufVAs, sizeof(d.vsBufVAs));
+        std::memcpy(d.vsBufLens, bufLens, sizeof(d.vsBufLens));
+    }
+    for (GarnetNativeBuffer *nb in retainedBuffers) {
+        _pools->bufPool.push(nb, d.retainedBuffers);
+    }
+    d.vsTextures = _pools->texPool.begin_slice();
+    for (const auto &kv : textures) {
+        _pools->texPool.push(kv, d.vsTextures);
+    }
+    d.vsSamplers = _pools->sampPool.begin_slice();
+    for (const auto &kv : samplers) {
+        _pools->sampPool.push(kv, d.vsSamplers);
+    }
 }
 - (GarnetNativeCommandBuffer *)gmCommandBuffer { return _cmdBuf; }
 - (BOOL)gmIsEnded { return _ended; }

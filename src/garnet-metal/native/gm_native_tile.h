@@ -104,6 +104,7 @@ struct TilePipelinePlan {
     uint32_t                    max_threads_per_tg      = 0u;
     uint32_t                    wave_size               = 32u;
     uint32_t                    num_user_sgprs          = 0u;
+    uint32_t                    scratch_bytes_per_wave  = 0u;
     uint64_t                    code_va                 = 0ull;
     gm_native_shader_rsrc_regs_t rsrc                   = {};
     uint32_t                    compute_resource_limits = 0u;

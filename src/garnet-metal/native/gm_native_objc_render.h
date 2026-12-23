@@ -24,6 +24,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class GarnetNativeRenderPipelineState;
 @class GarnetNativeRenderCommandEncoder;
+@class GarnetNativeTileRenderPipelineState;
+
+namespace gm::native {
+struct TilePipelinePlan;
+struct TileDispatchRequest;
+}
 
 namespace gm::native::ba {
 struct ArchiveRenderPayload;
@@ -215,6 +221,17 @@ __attribute__((visibility("hidden")))
 - (void)endEncoding;
 - (GarnetNativeCommandBuffer *)gmCommandBuffer;
 - (BOOL)gmIsEnded;
+- (nullable GarnetNativeRenderPipelineState *)gmActiveRenderPipeline;
+- (void)gmRecordTessDraw:(const gm::native::NativeGfxDrawCall &)call
+         retainedBuffers:(NSArray<GarnetNativeBuffer *> *)retainedBuffers;
+- (void)gmRecordTileDispatch:(const gm::native::TilePipelinePlan &)plan
+                         req:(const gm::native::TileDispatchRequest &)req
+                      bufVAs:(const uint64_t *)bufVAs
+                     bufLens:(const uint32_t *)bufLens
+             retainedBuffers:(NSArray<GarnetNativeBuffer *> *)retainedBuffers
+                    textures:(const std::vector<std::pair<uint32_t, GarnetNativeTexture *>> &)textures
+                    samplers:(const std::vector<std::pair<uint32_t, GarnetNativeSamplerState *>> &)samplers
+            retainedPipeline:(GarnetNativeTileRenderPipelineState *)retainedPipeline;
 
 @end
 

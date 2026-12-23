@@ -276,6 +276,7 @@ TileStatus plan_tile_pipeline(const gm_native_gpu_profile_t *prof,
     out_plan.max_threads_per_tg = max_threads;
     out_plan.wave_size = desc.wave_size;
     out_plan.num_user_sgprs = desc.num_user_sgprs;
+    out_plan.scratch_bytes_per_wave = desc.scratch_bytes_per_wave;
     out_plan.code_va = desc.code_va;
     out_plan.rsrc = rsrc_regs;
     out_plan.compute_resource_limits = res_limits;

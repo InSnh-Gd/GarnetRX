@@ -147,8 +147,15 @@ static inline uint64_t gm_native_occlusion_query_bytes(uint32_t rb_count) {
 #define GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0   0x0000B230u
 #define GM_NATIVE_R_00B2C8_SPI_SHADER_USER_ACCUM_ESGS0 0x0000B2C8u
 
+#define GM_NATIVE_R_00B410_SPI_SHADER_PGM_LO_HS        0x0000B410u /* GFX12 LSHS s[0:1] ring_offsets LO */
+#define GM_NATIVE_R_00B414_SPI_SHADER_PGM_HI_HS        0x0000B414u /* GFX12 LSHS s[0:1] ring_offsets HI */
 #define GM_NATIVE_R_00B418_SPI_SHADER_PGM_HI_LS        0x0000B418u
 #define GM_NATIVE_R_00B41C_SPI_SHADER_PGM_RSRC3_HS     0x0000B41Cu
+#define GM_NATIVE_R_00B420_SPI_SHADER_PGM_RSRC4_HS     0x0000B420u
+#define GM_NATIVE_R_00B424_SPI_SHADER_PGM_LO_LS        0x0000B424u /* GFX12 LSHS shader PC (va >> 8) */
+#define GM_NATIVE_R_00B428_SPI_SHADER_PGM_RSRC1_HS     0x0000B428u
+#define GM_NATIVE_R_00B42C_SPI_SHADER_PGM_RSRC2_HS     0x0000B42Cu
+#define GM_NATIVE_R_00B430_SPI_SHADER_USER_DATA_HS_0   0x0000B430u
 #define GM_NATIVE_R_00B4C8_SPI_SHADER_USER_ACCUM_LSHS0 0x0000B4C8u
 
 /* ---- Exact GFX12 Graphics Context registers (0x028000..0x02FFFF) ---- */
@@ -1718,6 +1725,8 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
             (uint32_t)(cfg->ring_offsets_va >> 32)
         };
         if (!gm_native_gfx_emit_set_sh_reg_seq(chain, GM_NATIVE_R_00B210_SPI_SHADER_PGM_LO_GS, ring_va, 2u))
+            return false;
+        if (!gm_native_gfx_emit_set_sh_reg_seq(chain, GM_NATIVE_R_00B410_SPI_SHADER_PGM_LO_HS, ring_va, 2u))
             return false;
     }
 

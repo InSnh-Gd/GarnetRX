@@ -13,6 +13,7 @@
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_dynlib.h"
 #import "gm_native_objc_objects_internal.h"
+#import "gm_native_objc_tess.h"
 #import "gm_native_objc_vft.h"
 
 #include "gm_air_metadata.h"
@@ -727,6 +728,11 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         return false;
     };
     bool hasLinkedOrPreloaded = false;
+    bool isTessPipeline = false;
+    if (vsObj && [vsObj respondsToSelector:@selector(patchType)] &&
+        [vsObj patchType] != MTLPatchTypeNone) {
+        isTessPipeline = true;
+    }
     if ([rpd respondsToSelector:@selector(vertexLinkedFunctions)] &&
         hasLinkedFns([rpd performSelector:@selector(vertexLinkedFunctions)])) {
         hasLinkedOrPreloaded = true;
@@ -752,7 +758,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         if (vsEntry && vsEntry.UTF8String) vsEntryStr = vsEntry.UTF8String;
     }
     gm::native::Sha256Digest baseKey{};
-    if (!hasLinkedOrPreloaded && !vsEntryStr.empty() &&
+    if (!isTessPipeline && !hasLinkedOrPreloaded && !vsEntryStr.empty() &&
         [GarnetNativeBinaryArchive gmArchiveEnvForCore:core outEnv:cacheEnv error:nil] &&
         [GarnetNativeBinaryArchive gmBuildRenderKeyForDescriptor:rpd env:cacheEnv outKey:baseKey]) {
         gm::native::RenderVariantFlags rflags{};
@@ -1115,18 +1121,56 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         }
     }
 
-    GmGfxCompiledPipeline compiled = gm_mesa_compile_graphics_gfx12(vsNir, fsNir, radInfo, copts);
-    ralloc_free(vsNir);
-    if (fsNir) {
-        ralloc_free(fsNir);
-    }
-    if (!compiled.ok) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(
-                3, [NSString stringWithFormat:@"GFX12 graphics compile failed: %s",
-                                              compiled.error.c_str()]);
+    gm::native::mtl::TessPipelineMeta tessMeta{};
+    GmGfxCompiledPipeline compiled;
+    if (isTessPipeline) {
+        gm_native_gpu_profile_t gpuProf{};
+        {
+            std::lock_guard<std::mutex> runLock(core->runnerMutex);
+            if (!core->runner || !core->runner->is_initialized()) {
+                ralloc_free(vsNir);
+                if (fsNir) ralloc_free(fsNir);
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(2, @"device runner not initialized");
+                }
+                return nil;
+            }
+            gpuProf = core->runner->gpu_profile();
         }
-        return nil;
+        NSError *tessErr = nil;
+        compiled = gm::native::mtl::compile_tess_render_pipeline(
+            core, rpd, vsNir, fsNir, radInfo, gpuProf, in.sample_count,
+            copts.color_formats, copts.color_write_masks,
+            vsNirOut.meta.requires_simdgroup_32,
+            fsObj ? fsNirOut.meta.requires_simdgroup_32 : false,
+            tessMeta, &tessErr);
+        ralloc_free(vsNir);
+        if (fsNir) {
+            ralloc_free(fsNir);
+        }
+        if (!compiled.ok) {
+            if (error) {
+                *error = tessErr ?: gm::native::mtl::make_native_objc_error(
+                    3, [NSString stringWithFormat:@"GFX12 tessellation compile failed: %s",
+                                                  compiled.error.c_str()]);
+            }
+            return nil;
+        }
+        gm::native::mtl::set_tess_pipeline_meta(self, core, tessMeta);
+    } else {
+        compiled = gm_mesa_compile_graphics_gfx12(vsNir, fsNir, radInfo, copts);
+        ralloc_free(vsNir);
+        if (fsNir) {
+            ralloc_free(fsNir);
+        }
+        if (!compiled.ok) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    3, [NSString stringWithFormat:@"GFX12 graphics compile failed: %s",
+                                                  compiled.error.c_str()]);
+            }
+            return nil;
+        }
     }
 
     /* Lazily init NativeGfxRunner and upload VS/FS ISA to executable VRAM heap. */
@@ -1172,9 +1216,13 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     vsRin.is_pixel_shader = false;
     vsRin.has_attr_ring = (compiled.io_link.vs_out_count > 0u);
     vsRin.gs_vgpr_comp_cnt = 1u;
-    vsRin.es_vgpr_comp_cnt = 1u;
+    vsRin.es_vgpr_comp_cnt = isTessPipeline ? 3u : 1u;
     gm::native::mtl::Gfx12StageRsrcRegs vsRegs;
     gm::native::mtl::encode_gfx12_stage_rsrc(vsRin, vsRegs);
+    if (isTessPipeline) {
+        /* GFX12 SPI_SHADER_PGM_RSRC2_GS.OC_LDS_EN (bit 18) for TES offchip LDS access. */
+        vsRegs.rsrc2 |= (1u << 18u);
+    }
 
     gm::native::mtl::Gfx12StageRsrcRegs fsRegs = {};
     if (fsCodeVA != 0ull) {

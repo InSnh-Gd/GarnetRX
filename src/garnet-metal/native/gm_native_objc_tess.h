@@ -13,15 +13,69 @@
 #import <Metal/Metal.h>
 
 #import "gm_native_objc_render.h"
+#include "gm_mesa_gfx_bridge.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
 namespace gm::native::mtl {
 
+struct TessPipelineMeta {
+    bool is_tess_pipeline = false;
+    gm::native::TessPipelineConfig config{};
+    gm::native::TessEncodedRegs regs{};
+    uint32_t patch_type = 1u; /* 1=Tri, 2=Quad */
+    uint32_t cp_index_type = 0u; /* 0=None, 1=UInt16, 2=UInt32 */
+    uint32_t input_control_points = 0u;
+    uint32_t tcs_num_patches = 1u;
+    bool fixed_cp_count = false;
+    bool factor_per_instance = false;
+    uint32_t factor_patch_stride = 0u; /* 0=Constant/PerInstance, 8=Tri, 12=Quad */
+    uint32_t max_tess_factor = 16u;
+    uint32_t tcs_offchip_layout = 0u;
+
+    /* Compiled direct (!has_patch_index_buf) merged LS+HS program */
+    uint64_t hs_code_va = 0ull;
+    uint32_t hs_rsrc1 = 0u;
+    uint32_t hs_rsrc2 = 0u;
+    uint32_t hs_rsrc3 = 0u;
+    uint32_t hs_rsrc4 = 0u;
+
+    /* Lazily compiled indirect (patchIndexBuffer uint32) merged LS+HS program */
+    uint64_t hs_pidx_code_va = 0ull;
+    uint32_t hs_pidx_rsrc1 = 0u;
+    uint32_t hs_pidx_rsrc2 = 0u;
+    uint32_t hs_pidx_rsrc3 = 0u;
+    uint32_t hs_pidx_rsrc4 = 0u;
+};
+
 /* Returns YES when descriptor tessellation fields are valid (and enabled if active). */
 BOOL validate_tess_render_descriptor(MTLRenderPipelineDescriptor *rpd,
                                      bool isWindowServer,
                                      NSError * _Nullable * _Nullable error);
+
+/* Compile a post-tessellation vertex shader + optional FS via NativeMetal-AMD
+ * (gm_mesa_compile_tess_eval_gfx12) plus passthrough merged LS+HS via
+ * gm_mesa_compile_tess_ctrl_passthrough_gfx12, uploading HS ISA to NativeCodeHeap. */
+GmGfxCompiledPipeline compile_tess_render_pipeline(
+    std::shared_ptr<GarnetDeviceCore> core,
+    MTLRenderPipelineDescriptor *rpd,
+    nir_shader *tesNir,
+    nir_shader * _Nullable fsNir,
+    const struct radeon_info *radInfo,
+    const gm_native_gpu_profile_t &gpuProfile,
+    uint32_t sampleCount,
+    const std::array<GmColorAttachmentFormat, kGmGfx12MaxColorTargets> &colorFormats,
+    const uint8_t colorWriteMasks[kGmGfx12MaxColorTargets],
+    bool tesRequiresSimdgroup32,
+    bool fsRequiresSimdgroup32,
+    TessPipelineMeta &outMeta,
+    NSError * _Nullable * _Nullable error);
+
+void set_tess_pipeline_meta(GarnetNativeRenderPipelineState *pso,
+                            std::shared_ptr<GarnetDeviceCore> core,
+                            const TessPipelineMeta &meta);
+bool get_tess_pipeline_meta(GarnetNativeRenderPipelineState * _Nullable pso,
+                            TessPipelineMeta &outMeta);
 
 } // namespace gm::native::mtl
 

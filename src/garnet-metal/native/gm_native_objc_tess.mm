@@ -8,12 +8,15 @@
  * WindowServer always disabled.
  */
 #import "gm_native_objc_tess.h"
+#import "gm_native_objc_objects_internal.h"
 #import <objc/runtime.h>
 
 #include "gm_native_mesh_tess.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <string>
 
 __attribute__((visibility("hidden")))
@@ -32,9 +35,186 @@ __attribute__((visibility("hidden")))
 }
 @end
 
+__attribute__((visibility("hidden")))
+@interface GarnetNativeTessPipelineMetaObj : NSObject
+@property (nonatomic, assign) gm::native::mtl::TessPipelineMeta meta;
+@property (nonatomic, assign) std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
+@end
+
+@implementation GarnetNativeTessPipelineMetaObj
+@end
+
 namespace {
 
 static char kTessStateAssocKey = 0;
+static char kTessPipelineMetaAssocKey = 0;
+
+static bool compile_and_upload_hs_variant(
+    gm::native::mtl::GarnetDeviceCore &core,
+    const struct radeon_info *radInfo,
+    uint32_t patchType,
+    uint32_t cpCount,
+    uint32_t tcsNumPatches,
+    uint32_t maxTessFactor,
+    bool factorPerInstance,
+    bool hasPatchIndexBuf,
+    uint8_t patchIndexBytes,
+    uint64_t &outCodeVA,
+    uint32_t &outRsrc1,
+    uint32_t &outRsrc2,
+    uint32_t &outRsrc3,
+    uint32_t &outRsrc4,
+    NSError * _Nullable * _Nullable error) {
+    outCodeVA = 0ull;
+    outRsrc1 = 0u;
+    outRsrc2 = 0u;
+    outRsrc3 = 0u;
+    outRsrc4 = 0u;
+
+    GmTessCtrlPassthroughOptions hsOpts{};
+    hsOpts.patch_type = patchType;
+    hsOpts.control_point_count = cpCount;
+    hsOpts.tcs_num_patches = tcsNumPatches;
+    hsOpts.max_tess_factor = maxTessFactor;
+    hsOpts.factor_per_instance = factorPerInstance;
+    hsOpts.has_patch_index_buf = hasPatchIndexBuf;
+    hsOpts.patch_index_bytes = patchIndexBytes;
+    hsOpts.record_asm = false;
+    hsOpts.record_ir = false;
+
+    gm_aco_compiled_shader hsCompiled =
+        gm_mesa_compile_tess_ctrl_passthrough_gfx12(radInfo, hsOpts);
+    if (!hsCompiled.ok || hsCompiled.code.empty()) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                3, [NSString stringWithFormat:@"GFX12 passthrough LS+HS compile failed: %s",
+                                              hsCompiled.error.c_str()]);
+        }
+        return false;
+    }
+
+    std::string err;
+    uint64_t hsCodeVA = 0ull;
+    {
+        std::lock_guard<std::mutex> gfxLock(core.gfxMutex);
+        if (!gm::native::mtl::ensure_gfx_runner(core, err)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    2, [NSString stringWithFormat:@"NativeGfxRunner::init failed for HS: %s",
+                                                  err.c_str()]);
+            }
+            return false;
+        }
+        if (!core.gfxRunner->upload_shader_isa(
+                hsCompiled.code.data(), hsCompiled.code.size(), hsCodeVA, err) ||
+            hsCodeVA == 0ull || (hsCodeVA & 0xFFull) != 0ull) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"HS ISA upload failed: %s", err.c_str()]);
+            }
+            return false;
+        }
+    }
+
+    /* Exact GFX12 SPI_SHADER_PGM_RSRC1_HS / RSRC2_HS fields (Mesa gfx12.json):
+     *   RSRC1_HS: [5:0]=VGPRS (wave32 gran 8), [19:12]=FLOAT_MODE,
+     *             [25]=FWD_PROGRESS, [26]=WGP_MODE (must be 0),
+     *             [29:28]=LS_VGPR_COMP_CNT (1 when factor_per_instance reads instance_id).
+     *   RSRC2_HS: [0]=SCRATCH_EN, [5:1]=USER_SGPR (11), [26:18]=LDS_SIZE (512B gran). */
+    const uint32_t vgprGran = (hsCompiled.wave_size == 64u) ? 4u : 8u;
+    const uint32_t rawVgprs = std::max<uint32_t>(hsCompiled.config.num_vgprs, 1u);
+    const uint32_t vgprsField = ((rawVgprs + vgprGran - 1u) / vgprGran) - 1u;
+    const uint32_t ldsBlocks = (hsCompiled.config.lds_size + 511u) / 512u;
+    const uint32_t lsVgprCompCnt = factorPerInstance ? 1u : 0u;
+
+    outCodeVA = hsCodeVA;
+    outRsrc1 = (vgprsField & 0x3Fu) |
+               ((hsCompiled.config.float_mode & 0xFFu) << 12u) |
+               (1u << 25u) |              /* FWD_PROGRESS */
+               (0u << 26u) |              /* WGP_MODE = 0 */
+               ((lsVgprCompCnt & 0x3u) << 28u);
+    outRsrc2 = (hsCompiled.config.scratch_bytes_per_wave > 0u ? 1u : 0u) |
+               ((GmTessCtrlUserSgprLayout::kNumUserSgprs & 0x1Fu) << 1u) |
+               ((ldsBlocks & 0x1FFu) << 18u);
+    outRsrc3 = 0xFFFFFFFFu;
+    outRsrc4 = (1u << 10u) | 0x3FFu;
+    return true;
+}
+
+static bool ensure_hs_code_for_draw(GarnetNativeRenderPipelineState *pso,
+                                    bool hasPatchIdxBuf,
+                                    gm::native::mtl::TessPipelineMeta &meta,
+                                    uint64_t &outCodeVA,
+                                    uint32_t &outRsrc1,
+                                    uint32_t &outRsrc2,
+                                    uint32_t &outRsrc3,
+                                    uint32_t &outRsrc4,
+                                    NSError * _Nullable * _Nullable error) {
+    if (!hasPatchIdxBuf) {
+        outCodeVA = meta.hs_code_va;
+        outRsrc1 = meta.hs_rsrc1;
+        outRsrc2 = meta.hs_rsrc2;
+        outRsrc3 = meta.hs_rsrc3;
+        outRsrc4 = meta.hs_rsrc4;
+        return outCodeVA != 0ull;
+    }
+    if (meta.hs_pidx_code_va != 0ull) {
+        outCodeVA = meta.hs_pidx_code_va;
+        outRsrc1 = meta.hs_pidx_rsrc1;
+        outRsrc2 = meta.hs_pidx_rsrc2;
+        outRsrc3 = meta.hs_pidx_rsrc3;
+        outRsrc4 = meta.hs_pidx_rsrc4;
+        return true;
+    }
+    GarnetNativeTessPipelineMetaObj *obj =
+        objc_getAssociatedObject(pso, &kTessPipelineMetaAssocKey);
+    if (!obj || !obj.core) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                2, @"device core unavailable to compile patchIndexBuffer HS variant");
+        }
+        return false;
+    }
+    @synchronized (obj) {
+        gm::native::mtl::TessPipelineMeta locked = obj.meta;
+        if (locked.hs_pidx_code_va != 0ull) {
+            meta = locked;
+            outCodeVA = locked.hs_pidx_code_va;
+            outRsrc1 = locked.hs_pidx_rsrc1;
+            outRsrc2 = locked.hs_pidx_rsrc2;
+            outRsrc3 = locked.hs_pidx_rsrc3;
+            outRsrc4 = locked.hs_pidx_rsrc4;
+            return true;
+        }
+        const struct radeon_info *radInfo = nullptr;
+        {
+            std::lock_guard<std::mutex> runLock(obj.core->runnerMutex);
+            if (!obj.core->runner || !obj.core->runner->is_initialized()) {
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(
+                        2, @"runner unavailable for patchIndexBuffer HS compile");
+                }
+                return false;
+            }
+            radInfo = obj.core->runner->radeon_info();
+        }
+        if (!compile_and_upload_hs_variant(
+                *obj.core, radInfo, locked.patch_type, locked.input_control_points,
+                locked.tcs_num_patches, locked.max_tess_factor, locked.factor_per_instance,
+                /*hasPatchIndexBuf=*/true, /*patchIndexBytes=*/4u,
+                outCodeVA, outRsrc1, outRsrc2, outRsrc3, outRsrc4, error)) {
+            return false;
+        }
+        locked.hs_pidx_code_va = outCodeVA;
+        locked.hs_pidx_rsrc1 = outRsrc1;
+        locked.hs_pidx_rsrc2 = outRsrc2;
+        locked.hs_pidx_rsrc3 = outRsrc3;
+        locked.hs_pidx_rsrc4 = outRsrc4;
+        obj.meta = locked;
+        meta = locked;
+        return true;
+    }
+}
 
 static GarnetNativeTessEncoderState *get_tess_state(GarnetNativeRenderCommandEncoder *enc) {
     GarnetNativeTessEncoderState *st = objc_getAssociatedObject(enc, &kTessStateAssocKey);
@@ -176,6 +356,223 @@ BOOL validate_tess_render_descriptor(MTLRenderPipelineDescriptor *rpd,
     return YES;
 }
 
+GmGfxCompiledPipeline compile_tess_render_pipeline(
+    std::shared_ptr<GarnetDeviceCore> core,
+    MTLRenderPipelineDescriptor *rpd,
+    nir_shader *tesNir,
+    nir_shader * _Nullable fsNir,
+    const struct radeon_info *radInfo,
+    const gm_native_gpu_profile_t &gpuProfile,
+    uint32_t sampleCount,
+    const std::array<GmColorAttachmentFormat, kGmGfx12MaxColorTargets> &colorFormats,
+    const uint8_t colorWriteMasks[kGmGfx12MaxColorTargets],
+    bool tesRequiresSimdgroup32,
+    bool fsRequiresSimdgroup32,
+    TessPipelineMeta &outMeta,
+    NSError * _Nullable * _Nullable error) {
+    GmGfxCompiledPipeline empty{};
+    outMeta = {};
+    if (error) *error = nil;
+    const bool isWs = is_current_process_window_server();
+    if (!gm::native::native_tess_ready(isWs, std::getenv("GARNET_NATIVE_TESS"))) {
+        if (error) {
+            *error = make_native_objc_error(
+                1, @"UNSUPPORTED: pure-native tessellation requires GARNET_NATIVE_TESS=1 (disabled on WindowServer)");
+        }
+        empty.error = "tessellation disabled";
+        return empty;
+    }
+    id vf = rpd ? rpd.vertexFunction : nil;
+    if (!core || !rpd || !tesNir || !radInfo || !vf || ![vf respondsToSelector:@selector(patchType)]) {
+        if (error) {
+            *error = make_native_objc_error(5, @"invalid arguments for tessellation pipeline compile");
+        }
+        empty.error = "invalid tess compile args";
+        return empty;
+    }
+    const MTLPatchType patchType = [vf patchType];
+    gm::native::TessDomain domain = gm::native::TessDomain::Tri;
+    uint32_t hsPatchType = 1u;
+    uint32_t defaultCp = 3u;
+    uint32_t vertsPerPrim = 3u;
+    if (patchType == MTLPatchTypeTriangle) {
+        domain = gm::native::TessDomain::Tri;
+        hsPatchType = 1u;
+        defaultCp = 3u;
+        vertsPerPrim = 3u;
+    } else if (patchType == MTLPatchTypeQuad) {
+        domain = gm::native::TessDomain::Quad;
+        hsPatchType = 2u;
+        defaultCp = 4u;
+        vertsPerPrim = 3u; /* GFX12 tessellator emits triangles for both Tri and Quad domains. */
+    } else {
+        if (error) {
+            *error = make_native_objc_error(
+                5, @"unsupported MTLPatchType for pure-native tessellation");
+        }
+        empty.error = "unsupported patchType";
+        return empty;
+    }
+    NSInteger rawCp = -1;
+    if ([vf respondsToSelector:@selector(patchControlPointCount)]) {
+        rawCp = [vf patchControlPointCount];
+    }
+    const bool fixedCp = (rawCp > 0);
+    const uint32_t cpCount = fixedCp ? static_cast<uint32_t>(rawCp) : defaultCp;
+    if (cpCount == 0u || cpCount > gm::native::kTessMaxControlPoints) {
+        if (error) {
+            *error = make_native_objc_error(
+                5, @"tessellation patchControlPointCount must be in [1..32]");
+        }
+        empty.error = "invalid control point count";
+        return empty;
+    }
+
+    bool idxOk = true, stepOk = true, windOk = true, partOk = true;
+    const uint32_t cpIdxType = map_mtl_cp_index_type(rpd.tessellationControlPointIndexType, idxOk);
+    const uint32_t stepFn = map_mtl_step_fn(rpd.tessellationFactorStepFunction, stepOk);
+    const uint32_t windRaw = map_mtl_winding(rpd.tessellationOutputWindingOrder, windOk);
+    const uint32_t partRaw = map_mtl_partition(rpd.tessellationPartitionMode, partOk);
+    if (!idxOk || !stepOk || !windOk || !partOk) {
+        if (error) {
+            *error = make_native_objc_error(5, @"invalid tessellation descriptor enum value");
+        }
+        empty.error = "invalid tess enum";
+        return empty;
+    }
+    if (rpd.maxTessellationFactor < 1u || rpd.maxTessellationFactor > 64u) {
+        if (error) {
+            *error = make_native_objc_error(
+                5, @"MTLRenderPipelineDescriptor maxTessellationFactor must be in [1..64]");
+        }
+        empty.error = "invalid maxTessellationFactor";
+        return empty;
+    }
+    const uint32_t maxTessFactor = static_cast<uint32_t>(rpd.maxTessellationFactor);
+    const bool factorPerInstance = (stepFn == 2u || stepFn == 3u);
+    const uint32_t factorPatchStride =
+        (stepFn == 1u || stepFn == 3u) ? ((hsPatchType == 2u) ? 12u : 8u) : 0u;
+
+    gm::native::TessPipelineConfig cfg{};
+    cfg.domain = domain;
+    switch (partRaw) {
+    case 0u: cfg.partition_mode = gm::native::TessPartitionMode::Pow2; break;
+    case 1u: cfg.partition_mode = gm::native::TessPartitionMode::Integer; break;
+    case 2u: cfg.partition_mode = gm::native::TessPartitionMode::FractionalOdd; break;
+    case 3u: cfg.partition_mode = gm::native::TessPartitionMode::FractionalEven; break;
+    default: break;
+    }
+    cfg.output_winding = (windRaw == 0u) ? gm::native::TessOutputWinding::TriangleCw
+                                         : gm::native::TessOutputWinding::TriangleCcw;
+    cfg.input_control_points = cpCount;
+    cfg.output_control_points = cpCount;
+    cfg.min_tess_factor = 1.0f;
+    cfg.max_tess_factor = static_cast<float>(maxTessFactor);
+    cfg.hs_lds_bytes = 0u;
+    cfg.hs_wave32 = true;
+    cfg.gs_wave32 = tesRequiresSimdgroup32;
+
+    gm::native::TessEncodedRegs regs{};
+    std::string rerr;
+    if (gm::native::encode_tess_pipeline_regs(&gpuProfile, cfg, regs, &rerr) !=
+        gm::native::MeshTessStatus::Ok || regs.patches_per_tg == 0u) {
+        empty.ok = false;
+        empty.error = rerr.empty() ? "encode_tess_pipeline_regs failed" : rerr;
+        if (error) {
+            *error = make_native_objc_error(5, [NSString stringWithUTF8String:empty.error.c_str()]);
+        }
+        return empty;
+    }
+    const uint32_t tcsNumPatches = regs.patches_per_tg;
+
+    GmTessCompileOptions topts;
+    topts.family = radInfo->family;
+    topts.num_tess_patches = tcsNumPatches;
+    topts.patch_control_points = cpCount;
+    topts.num_vertices_per_primitive = vertsPerPrim;
+    topts.color_formats = colorFormats;
+    std::memcpy(topts.color_write_masks, colorWriteMasks, sizeof(topts.color_write_masks));
+    topts.raster_sample_count = sampleCount;
+    topts.enable_inline_buffer_sgprs = true;
+    topts.tes_requires_simdgroup_32 = tesRequiresSimdgroup32;
+    topts.fs_requires_simdgroup_32 = fsRequiresSimdgroup32;
+    topts.record_asm = false;
+    topts.record_ir = false;
+
+    GmGfxCompiledPipeline compiled = gm_mesa_compile_tess_eval_gfx12(tesNir, fsNir, radInfo, topts);
+    if (!compiled.ok) {
+        if (error) {
+            *error = make_native_objc_error(
+                3, [NSString stringWithFormat:@"GFX12 tessellation compile failed: %s",
+                                              compiled.error.c_str()]);
+        }
+        return compiled;
+    }
+
+    cfg.patches_per_tg = tcsNumPatches;
+    cfg.gs_wave32 = (compiled.vs.wave_size == 32u);
+    if (gm::native::encode_tess_pipeline_regs(&gpuProfile, cfg, regs, &rerr) !=
+        gm::native::MeshTessStatus::Ok) {
+        compiled.ok = false;
+        compiled.error = rerr.empty() ? "encode_tess_pipeline_regs failed" : rerr;
+        if (error) {
+            *error = make_native_objc_error(5, [NSString stringWithUTF8String:compiled.error.c_str()]);
+        }
+        return compiled;
+    }
+
+    uint64_t hsCodeVA = 0ull;
+    uint32_t hsR1 = 0u, hsR2 = 0u, hsR3 = 0u, hsR4 = 0u;
+    if (!compile_and_upload_hs_variant(
+            *core, radInfo, hsPatchType, cpCount, tcsNumPatches, maxTessFactor,
+            factorPerInstance, /*hasPatchIndexBuf=*/false, /*patchIndexBytes=*/4u,
+            hsCodeVA, hsR1, hsR2, hsR3, hsR4, error)) {
+        compiled.ok = false;
+        compiled.error = "passthrough LS+HS compile/upload failed";
+        return compiled;
+    }
+
+    outMeta.is_tess_pipeline = true;
+    outMeta.config = cfg;
+    outMeta.regs = regs;
+    outMeta.patch_type = hsPatchType;
+    outMeta.cp_index_type = cpIdxType;
+    outMeta.input_control_points = cpCount;
+    outMeta.tcs_num_patches = tcsNumPatches;
+    outMeta.fixed_cp_count = fixedCp;
+    outMeta.factor_per_instance = factorPerInstance;
+    outMeta.factor_patch_stride = factorPatchStride;
+    outMeta.max_tess_factor = maxTessFactor;
+    outMeta.tcs_offchip_layout = 0u;
+    outMeta.hs_code_va = hsCodeVA;
+    outMeta.hs_rsrc1 = hsR1;
+    outMeta.hs_rsrc2 = hsR2;
+    outMeta.hs_rsrc3 = hsR3;
+    outMeta.hs_rsrc4 = hsR4;
+    return compiled;
+}
+
+void set_tess_pipeline_meta(GarnetNativeRenderPipelineState *pso,
+                            std::shared_ptr<GarnetDeviceCore> core,
+                            const TessPipelineMeta &meta) {
+    if (!pso) return;
+    GarnetNativeTessPipelineMetaObj *obj = [[GarnetNativeTessPipelineMetaObj alloc] init];
+    obj.core = std::move(core);
+    obj.meta = meta;
+    objc_setAssociatedObject(pso, &kTessPipelineMetaAssocKey, obj, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+bool get_tess_pipeline_meta(GarnetNativeRenderPipelineState * _Nullable pso,
+                            TessPipelineMeta &outMeta) {
+    outMeta = {};
+    if (!pso) return false;
+    GarnetNativeTessPipelineMetaObj *obj =
+        objc_getAssociatedObject(pso, &kTessPipelineMetaAssocKey);
+    if (!obj || !obj.meta.is_tess_pipeline) return false;
+    outMeta = obj.meta;
+    return true;
+}
+
 } // namespace gm::native::mtl
 
 @implementation GarnetNativeRenderCommandEncoder (Tessellation)
@@ -284,10 +681,84 @@ patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
                                           gm::native::mesh_tess_status_name(st), err.c_str()])];
         return;
     }
-    /* Fail closed honestly until live GFX12 tessellation draw lowering and
-     * RX 9060 XT verification pass; never fake success. */
-    [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-        1, @"UNSUPPORTED: live GFX12 tessellation patch draw awaits lowering and hardware verification")];
+    GarnetNativeRenderPipelineState *pso = [self gmActiveRenderPipeline];
+    gm::native::mtl::TessPipelineMeta meta{};
+    if (!gm::native::mtl::get_tess_pipeline_meta(pso, meta) || !meta.regs.valid) {
+        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            4, @"drawPatches requires a bound tessellation GarnetNativeRenderPipelineState")];
+        return;
+    }
+    if (numberOfPatchControlPoints != meta.input_control_points) {
+        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawPatches numberOfPatchControlPoints does not match compiled tessellation pipeline")];
+        return;
+    }
+    GarnetNativeTessEncoderState *ts = get_tess_state(self);
+    if (!ts.factorBuffer) {
+        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawPatches requires a non-nil tessellationFactorBuffer")];
+        return;
+    }
+    {
+        const gm::native::MeshTessStatus fst = gm::native::validate_tess_factor_buffer_binding(
+            ts.factorBuffer.gpuAddress, static_cast<uint64_t>(ts.factorBuffer.length),
+            static_cast<uint64_t>(ts.factorOffset), static_cast<uint64_t>(ts.factorInstanceStride),
+            &err);
+        if (fst != gm::native::MeshTessStatus::Ok) {
+            [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithFormat:@"drawPatches tessFactorBuffer invalid (%s): %s",
+                                              gm::native::mesh_tess_status_name(fst), err.c_str()])];
+            return;
+        }
+    }
+    if (numberOfPatchControlPoints > UINT32_MAX || patchStart > UINT32_MAX ||
+        patchCount > UINT32_MAX || instanceCount > UINT32_MAX || baseInstance > UINT32_MAX) {
+        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawPatches parameter exceeds uint32_t")];
+        return;
+    }
+
+    uint64_t hsCodeVA = 0ull;
+    uint32_t hsR1 = 0u, hsR2 = 0u, hsR3 = 0u, hsR4 = 0u;
+    NSError *hsErr = nil;
+    if (!ensure_hs_code_for_draw(pso, (patchIndexBuffer != nil), meta,
+                                 hsCodeVA, hsR1, hsR2, hsR3, hsR4, &hsErr)) {
+        [cb gmRecordEncodeError:hsErr ?: gm::native::mtl::make_native_objc_error(
+            3, @"drawPatches failed to prepare GFX12 passthrough LS+HS shader")];
+        return;
+    }
+
+    gm::native::NativeGfxDrawCall call{};
+    call.kind = gm::native::NativeGfxDrawKind::TessPatches;
+    call.prim_type = GM_NATIVE_PRIM_PATCH;
+    call.instance_count = static_cast<uint32_t>(instanceCount);
+    call.base_instance = static_cast<uint32_t>(baseInstance);
+    /* Do not clobber GS_4 (tcs_offchip_layout) or GS_5 (ngg_state) on TES. */
+    call.base_vtx_sh_reg = 0u;
+    call.base_inst_sh_reg = 0u;
+    call.has_tess_config = true;
+    call.tess_regs = meta.regs;
+    call.hs_code_va = hsCodeVA;
+    call.hs_rsrc1 = hsR1;
+    call.hs_rsrc2 = hsR2;
+    call.hs_rsrc3 = hsR3;
+    call.hs_rsrc4 = hsR4;
+    call.tess_offchip_layout = meta.tcs_offchip_layout;
+    call.tess_cp_count = static_cast<uint32_t>(numberOfPatchControlPoints);
+    call.tess_patch_start = static_cast<uint32_t>(patchStart);
+    call.tess_patch_count = static_cast<uint32_t>(patchCount);
+    call.tess_factor_va = ts.factorBuffer.gpuAddress + ts.factorOffset;
+    call.tess_patch_index_va = patchIndexBuffer
+        ? (static_cast<GarnetNativeBuffer *>(patchIndexBuffer).gpuAddress + patchIndexBufferOffset)
+        : 0ull;
+    call.tess_factor_stride = meta.factor_per_instance ? static_cast<uint32_t>(ts.factorInstanceStride) : 0u;
+    call.tess_factor_patch_stride = meta.factor_patch_stride;
+    call.tess_factor_scale = ts.factorScale;
+
+    NSMutableArray<GarnetNativeBuffer *> *retained = [NSMutableArray array];
+    if (ts.factorBuffer) [retained addObject:ts.factorBuffer];
+    if (patchIndexBuffer) [retained addObject:static_cast<GarnetNativeBuffer *>(patchIndexBuffer)];
+    [self gmRecordTessDraw:call retainedBuffers:retained];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
@@ -341,8 +812,29 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
             5, @"drawIndexedPatches controlPointIndexBuffer invalid or offset out of bounds")];
         return;
     }
-    /* Leave indexed_control_points false here rather than guessing a hardcoded
-     * stride (UInt16 vs UInt32 depends on the bound pipeline's cp_index_type). */
+    GarnetNativeRenderPipelineState *pso = [self gmActiveRenderPipeline];
+    gm::native::mtl::TessPipelineMeta meta{};
+    if (!gm::native::mtl::get_tess_pipeline_meta(pso, meta) || !meta.regs.valid) {
+        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            4, @"drawIndexedPatches requires a bound tessellation GarnetNativeRenderPipelineState")];
+        return;
+    }
+    if (meta.cp_index_type != 1u && meta.cp_index_type != 2u) {
+        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawIndexedPatches requires explicit controlPointIndexType (UInt16/UInt32)")];
+        return;
+    }
+    if (numberOfPatchControlPoints != meta.input_control_points) {
+        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawIndexedPatches numberOfPatchControlPoints does not match compiled tessellation pipeline")];
+        return;
+    }
+    const uint32_t cpIdxStride = (meta.cp_index_type == 2u) ? 4u : 2u;
+    in.indexed_control_points = true;
+    in.cp_index_va = cpb.gpuAddress;
+    in.cp_index_len = static_cast<uint64_t>(cpb.length);
+    in.cp_index_offset = static_cast<uint64_t>(controlPointIndexBufferOffset);
+    in.cp_index_stride = cpIdxStride;
     std::string err;
     const gm::native::MeshTessStatus st = gm::native::validate_draw_patches_args(in, &err);
     if (st != gm::native::MeshTessStatus::Ok) {
@@ -351,8 +843,81 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
                                           gm::native::mesh_tess_status_name(st), err.c_str()])];
         return;
     }
-    [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-        1, @"UNSUPPORTED: drawIndexedPatches requires a bound tessellation pipeline with explicit controlPointIndexType (UInt16/UInt32) and live GFX12 lowering")];
+    GarnetNativeTessEncoderState *ts = get_tess_state(self);
+    if (!ts.factorBuffer) {
+        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawIndexedPatches requires a non-nil tessellationFactorBuffer")];
+        return;
+    }
+    {
+        const gm::native::MeshTessStatus fst = gm::native::validate_tess_factor_buffer_binding(
+            ts.factorBuffer.gpuAddress, static_cast<uint64_t>(ts.factorBuffer.length),
+            static_cast<uint64_t>(ts.factorOffset), static_cast<uint64_t>(ts.factorInstanceStride),
+            &err);
+        if (fst != gm::native::MeshTessStatus::Ok) {
+            [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithFormat:@"drawIndexedPatches tessFactorBuffer invalid (%s): %s",
+                                              gm::native::mesh_tess_status_name(fst), err.c_str()])];
+            return;
+        }
+    }
+    const uint64_t remIdxBytes = static_cast<uint64_t>(cpb.length) - static_cast<uint64_t>(controlPointIndexBufferOffset);
+    const uint64_t maxIdxCount = remIdxBytes / cpIdxStride;
+    const uint64_t idxCount = static_cast<uint64_t>(patchCount) * static_cast<uint64_t>(numberOfPatchControlPoints);
+    if (numberOfPatchControlPoints > UINT32_MAX || patchStart > UINT32_MAX ||
+        patchCount > UINT32_MAX || instanceCount > UINT32_MAX || baseInstance > UINT32_MAX ||
+        idxCount == 0ull || idxCount > UINT32_MAX || idxCount > maxIdxCount) {
+        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawIndexedPatches index count out of bounds or overflows uint32_t")];
+        return;
+    }
+
+    uint64_t hsCodeVA = 0ull;
+    uint32_t hsR1 = 0u, hsR2 = 0u, hsR3 = 0u, hsR4 = 0u;
+    NSError *hsErr = nil;
+    if (!ensure_hs_code_for_draw(pso, (patchIndexBuffer != nil), meta,
+                                 hsCodeVA, hsR1, hsR2, hsR3, hsR4, &hsErr)) {
+        [cb gmRecordEncodeError:hsErr ?: gm::native::mtl::make_native_objc_error(
+            3, @"drawIndexedPatches failed to prepare GFX12 passthrough LS+HS shader")];
+        return;
+    }
+
+    gm::native::NativeGfxDrawCall call{};
+    call.kind = gm::native::NativeGfxDrawKind::TessIndexedPatches;
+    call.prim_type = GM_NATIVE_PRIM_PATCH;
+    call.index_type = (meta.cp_index_type == 2u) ? GM_NATIVE_INDEX_TYPE_U32 : GM_NATIVE_INDEX_TYPE_U16;
+    call.index_va = cpb.gpuAddress + static_cast<uint64_t>(controlPointIndexBufferOffset);
+    call.index_count = static_cast<uint32_t>(idxCount);
+    call.max_index_count = static_cast<uint32_t>(std::min<uint64_t>(maxIdxCount, UINT32_MAX));
+    call.instance_count = static_cast<uint32_t>(instanceCount);
+    call.base_instance = static_cast<uint32_t>(baseInstance);
+    /* Do not clobber GS_4 (tcs_offchip_layout) or GS_5 (ngg_state) on TES. */
+    call.base_vtx_sh_reg = 0u;
+    call.base_inst_sh_reg = 0u;
+    call.has_tess_config = true;
+    call.tess_regs = meta.regs;
+    call.hs_code_va = hsCodeVA;
+    call.hs_rsrc1 = hsR1;
+    call.hs_rsrc2 = hsR2;
+    call.hs_rsrc3 = hsR3;
+    call.hs_rsrc4 = hsR4;
+    call.tess_offchip_layout = meta.tcs_offchip_layout;
+    call.tess_cp_count = static_cast<uint32_t>(numberOfPatchControlPoints);
+    call.tess_patch_start = static_cast<uint32_t>(patchStart);
+    call.tess_patch_count = static_cast<uint32_t>(patchCount);
+    call.tess_factor_va = ts.factorBuffer.gpuAddress + ts.factorOffset;
+    call.tess_patch_index_va = patchIndexBuffer
+        ? (static_cast<GarnetNativeBuffer *>(patchIndexBuffer).gpuAddress + patchIndexBufferOffset)
+        : 0ull;
+    call.tess_factor_stride = meta.factor_per_instance ? static_cast<uint32_t>(ts.factorInstanceStride) : 0u;
+    call.tess_factor_patch_stride = meta.factor_patch_stride;
+    call.tess_factor_scale = ts.factorScale;
+
+    NSMutableArray<GarnetNativeBuffer *> *retained = [NSMutableArray array];
+    [retained addObject:cpb];
+    if (ts.factorBuffer) [retained addObject:ts.factorBuffer];
+    if (patchIndexBuffer) [retained addObject:static_cast<GarnetNativeBuffer *>(patchIndexBuffer)];
+    [self gmRecordTessDraw:call retainedBuffers:retained];
 }
 
 @end
