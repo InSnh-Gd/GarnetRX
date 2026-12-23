@@ -527,6 +527,26 @@ struct NativeTimelineSubmitSignal {
  * into the kernel; unsatisfied waits and all signals are validated (<= kTimelineMaxDeps)
  * and forwarded verbatim.
  */
+struct ComputeWaitPlan {
+    bool     ok              = true;
+    uint32_t elided_ro_waits = 0u;
+    bool     needs_cpu_flush = false;
+    std::vector<NativeTimelineSubmitWait> cpu_fallback_waits;
+    std::vector<NativeTimelineSubmitWait> gpu_submit_waits;
+    std::string error;
+};
+
+/*
+ * Plan pending timeline waits before a Compute batch:
+ * - Validates and fails closed on null/invalid or poisoned events.
+ * - Filters already-satisfied waits via cached/'GRTL' RO completed_seq() (0 traps).
+ * - Preserves unsatisfied waits for direct GPU kernel timeline wait on UMQ/KCQ
+ *   when supported (spilling only excess waits > max_gpu_waits to CPU fallback).
+ */
+ComputeWaitPlan plan_compute_kernel_waits(const std::vector<NativeTimelineSubmitWait> &pending_waits,
+                                          bool engine_supports_timeline_waits,
+                                          uint32_t max_gpu_waits = kTimelineMaxDeps);
+
 bool submit_with_timelines(const NativeTimelineBackendOps &ops,
                            uint32_t ctx_id,
                            const NativeSubmitIb *ibs,

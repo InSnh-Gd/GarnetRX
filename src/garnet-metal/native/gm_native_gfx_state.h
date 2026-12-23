@@ -345,6 +345,7 @@ typedef struct gm_native_gfx_encoder {
     uint32_t pass_db_render_cntl_base;
     bool     pass_pipeline_exports_vrs;
     bool     pass_dual_source_blend;
+    uint32_t pass_color_enable_mask;
     bool     pass_msaa_enable;
 
     /* Telemetry counters */
@@ -1587,6 +1588,66 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
 }
 
 /* 4. Color Targets CB_COLOR0..7 + Dual-Source Blend + Write Masks + Inline DCC */
+/* Shared CB blend / SX blend-opt / target+shader mask emitter for pass setup and PSO swaps. */
+static inline bool gm_native_gfx_emit_blend_regs(
+    gm_native_gfx_encoder_t *enc,
+    const gm_native_gfx_blend_state_t *blends,
+    uint32_t target_enable_mask,
+    bool write_cb_color_cntl,
+    uint32_t cb_color_cntl) {
+    if (!enc || !blends)
+        return false;
+
+    uint32_t target_mask = 0u;
+    uint32_t shader_mask = 0u;
+    uint32_t blend_regs[GM_NATIVE_MAX_COLOR_TARGETS];
+    uint32_t sx_opt_regs[GM_NATIVE_MAX_COLOR_TARGETS];
+    bool dual_source = false;
+
+    for (uint32_t i = 0u; i < GM_NATIVE_MAX_COLOR_TARGETS; ++i) {
+        if ((target_enable_mask & (1u << i)) != 0u) {
+            const uint32_t wmask = (uint32_t)(blends[i].write_mask & 0xFu);
+            target_mask |= (wmask << (i * 4u));
+            shader_mask |= (0xFu << (i * 4u));
+            blend_regs[i] = gm_native_gfx_encode_blend_control(&blends[i]);
+            sx_opt_regs[i] = blends[i].blend_enable ? GM_NATIVE_SX_MRT_BLEND_OPT_NO_OPT
+                                                    : GM_NATIVE_SX_MRT_BLEND_OPT_DISABLED;
+            if (i == 0u && gm_native_gfx_blend_is_dual_source(&blends[i])) {
+                dual_source = true;
+                shader_mask |= (0xFu << 4u); /* HW requires OUTPUT1_ENABLE for SRC1 */
+            }
+        } else {
+            blend_regs[i] = 0u;
+            sx_opt_regs[i] = GM_NATIVE_SX_MRT_BLEND_OPT_DISABLED;
+        }
+    }
+
+    const uint32_t cb_global[3] = { target_mask, shader_mask, cb_color_cntl };
+    const uint32_t global_cnt = write_cb_color_cntl ? 3u : 2u;
+    const bool ok =
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028760_SX_MRT0_BLEND_OPT,
+                                      sx_opt_regs, GM_NATIVE_MAX_COLOR_TARGETS) &&
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028780_CB_BLEND0_CONTROL,
+                                      blend_regs, GM_NATIVE_MAX_COLOR_TARGETS) &&
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028850_CB_TARGET_MASK,
+                                      cb_global, global_cnt);
+    if (ok) {
+        enc->pass_dual_source_blend = dual_source;
+    }
+    return ok;
+}
+
+static inline bool gm_native_gfx_encoder_set_blend_states(
+    gm_native_gfx_encoder_t *enc,
+    const gm_native_gfx_blend_state_t *blends,
+    uint32_t target_enable_mask) {
+    if (!enc || !blends)
+        return false;
+    gm_native_gfx_encoder_begin_batch(enc);
+    const bool ok = gm_native_gfx_emit_blend_regs(enc, blends, target_enable_mask, false, 0u);
+    return gm_native_gfx_encoder_end_batch(enc) && ok;
+}
+
 static inline bool gm_native_gfx_encoder_set_color_targets(
     gm_native_gfx_encoder_t *enc,
     const gm_native_gfx_color_target_t *targets,
@@ -1596,20 +1657,16 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
 
     gm_native_gfx_encoder_begin_batch(enc);
 
-    uint32_t target_mask = 0u;
-    uint32_t shader_mask = 0u;
+    uint32_t target_enable_mask = 0u;
     uint32_t sx_downconvert = 0u;
     uint32_t sx_blend_opt_eps = 0u;
-    uint32_t blend_regs[GM_NATIVE_MAX_COLOR_TARGETS];
-    uint32_t sx_opt_regs[GM_NATIVE_MAX_COLOR_TARGETS];
+    gm_native_gfx_blend_state_t blends[GM_NATIVE_MAX_COLOR_TARGETS];
     uint32_t info_regs[GM_NATIVE_MAX_COLOR_TARGETS];
     uint32_t base_ext_regs[GM_NATIVE_MAX_COLOR_TARGETS];
     bool any_enabled = false;
-    bool dual_source = false;
 
     for (uint32_t i = 0u; i < GM_NATIVE_MAX_COLOR_TARGETS; ++i) {
-        blend_regs[i] = 0u;
-        sx_opt_regs[i] = GM_NATIVE_SX_MRT_BLEND_OPT_DISABLED;
+        memset(&blends[i], 0, sizeof(blends[i]));
         info_regs[i] = 0u;
         base_ext_regs[i] = 0u;
     }
@@ -1636,18 +1693,8 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
         }
 
         any_enabled = true;
-        /* GFX12 CB_TARGET_MASK matches the shader export channel (A=bit3), while
-         * GM_NATIVE_FMT_A8_UNORM with SWAP_ALT_REV (___X) stores alpha in byte 0. */
-        const uint32_t wmask = (uint32_t)(rt->blend.write_mask & 0xFu);
-        target_mask |= (wmask << (i * 4u));
-        shader_mask |= (0xFu << (i * 4u));
-        blend_regs[i] = gm_native_gfx_encode_blend_control(&rt->blend);
-        sx_opt_regs[i] = rt->blend.blend_enable ? GM_NATIVE_SX_MRT_BLEND_OPT_NO_OPT
-                                                : GM_NATIVE_SX_MRT_BLEND_OPT_DISABLED;
-        if (i == 0u && gm_native_gfx_blend_is_dual_source(&rt->blend)) {
-            dual_source = true;
-            shader_mask |= (0xFu << 4u); /* HW requires OUTPUT1_ENABLE for SRC1 */
-        }
+        target_enable_mask |= (1u << i);
+        blends[i] = rt->blend;
 
         const uint32_t blk_base = GM_NATIVE_R_028C60_CB_COLOR0_BASE + i * GM_NATIVE_CB_COLOR_BLOCK_STRIDE;
         const uint32_t base_lo = (uint32_t)((rt->gpu_va >> 8) & 0xFFFFFFFFu) |
@@ -1704,22 +1751,17 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
     const uint32_t sx_regs[3] = { sx_downconvert, sx_blend_opt_eps, 0u };
     const uint32_t cb_color_cntl = (any_enabled ? GM_NATIVE_CB_CC_MODE_NORMAL : GM_NATIVE_CB_CC_MODE_DISABLE) |
                                    GM_NATIVE_CB_CC_ROP3_COPY;
-    const uint32_t cb_global[3] = { target_mask, shader_mask, cb_color_cntl };
     const bool ok =
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028E40_CB_COLOR0_BASE_EXT,
                                       base_ext_regs, GM_NATIVE_MAX_COLOR_TARGETS) &&
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028EC0_CB_COLOR0_INFO,
                                       info_regs, GM_NATIVE_MAX_COLOR_TARGETS) &&
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028754_SX_PS_DOWNCONVERT, sx_regs, 3u) &&
-        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028760_SX_MRT0_BLEND_OPT,
-                                      sx_opt_regs, GM_NATIVE_MAX_COLOR_TARGETS) &&
-        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028780_CB_BLEND0_CONTROL,
-                                      blend_regs, GM_NATIVE_MAX_COLOR_TARGETS) &&
-        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028850_CB_TARGET_MASK, cb_global, 3u);
+        gm_native_gfx_emit_blend_regs(enc, blends, target_enable_mask, true, cb_color_cntl);
     if (!gm_native_gfx_encoder_end_batch(enc) || !ok)
         return false;
 
-    enc->pass_dual_source_blend = dual_source;
+    enc->pass_color_enable_mask = target_enable_mask;
     return true;
 }
 

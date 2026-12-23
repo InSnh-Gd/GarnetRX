@@ -1242,9 +1242,33 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
                 poisonAllRemaining(batchIdx, he);
                 return he;
             }
-            if (NSError *ke = flushKernelWaitsForNonTimelineEngine()) {
-                poisonAllRemaining(batchIdx, ke);
-                return ke;
+            std::vector<gm::native::NativeTimelineSubmitWait> computeKernelWaits;
+            if (!pendingKernelWaits.empty()) {
+                auto waitPlan = gm::native::plan_compute_kernel_waits(
+                    pendingKernelWaits, hasKernelTimelineDag, gm::native::kTimelineMaxDeps);
+                if (!waitPlan.ok) {
+                    NSError *perr = gm::native::mtl::make_native_objc_error(
+                        4, waitPlan.error.empty()
+                               ? @"invalid compute timeline wait"
+                               : [NSString stringWithUTF8String:waitPlan.error.c_str()]);
+                    poisonAllRemaining(batchIdx, perr);
+                    return perr;
+                }
+                if (waitPlan.needs_cpu_flush) {
+                    for (const auto &kw : waitPlan.cpu_fallback_waits) {
+                        if (!kw.event) continue;
+                        const auto ws = kw.event->wait(kw.value, outPending.timeoutNS, nullptr);
+                        if (ws != gm::native::TimelineWaitStatus::Satisfied) {
+                            NSError *kerr = gm::native::mtl::make_native_objc_error(
+                                4, [NSString stringWithFormat:@"compute timeline wait fallback failed (%u)",
+                                                              static_cast<unsigned>(ws)]);
+                            poisonAllRemaining(batchIdx, kerr);
+                            return kerr;
+                        }
+                    }
+                }
+                computeKernelWaits = std::move(waitPlan.gpu_submit_waits);
+                pendingKernelWaits.clear();
             }
             /* Preserve same-queue SDMA -> Compute ordering without blocking unrelated queues. */
             if (queue) {
@@ -1347,7 +1371,7 @@ inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
             // image views with the conservative per-dispatch cache barrier.
             if (std::any_of(specs.begin(), specs.end(), [](const auto &d) { return d.custom_stage_table_va != 0; }))
                 opts.hazard_track_override = 0;
-            opts.waits.swap(pendingKernelWaits);
+            opts.waits.swap(computeKernelWaits);
 
             /* Fuse immediately preceding and trailing SampleTimestamp batches into this
              * compute IB so start/end timestamps bracket dispatches with zero extra submit. */

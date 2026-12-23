@@ -685,6 +685,49 @@ void NativeStagingRing::cancel_uncommitted(uint64_t ticket_id) {
 
 /* ---- Timeline Submission Helper ---- */
 
+ComputeWaitPlan plan_compute_kernel_waits(const std::vector<NativeTimelineSubmitWait> &pending_waits,
+                                          bool engine_supports_timeline_waits,
+                                          uint32_t max_gpu_waits) {
+    ComputeWaitPlan plan;
+    std::vector<NativeTimelineSubmitWait> unsatisfied;
+    unsatisfied.reserve(pending_waits.size());
+    for (const auto &w : pending_waits) {
+        if (!w.event || !w.event->is_valid()) {
+            plan.ok = false;
+            plan.error = "compute timeline wait references invalid event";
+            return plan;
+        }
+        if (w.event->is_poisoned()) {
+            plan.ok = false;
+            plan.error = "compute timeline wait references poisoned event";
+            return plan;
+        }
+        if (w.event->completed_seq() >= w.value) {
+            ++plan.elided_ro_waits;
+            continue;
+        }
+        unsatisfied.push_back(w);
+    }
+
+    if (!engine_supports_timeline_waits || max_gpu_waits == 0u) {
+        plan.cpu_fallback_waits = std::move(unsatisfied);
+        plan.needs_cpu_flush = !plan.cpu_fallback_waits.empty();
+        return plan;
+    }
+
+    if (unsatisfied.size() <= max_gpu_waits) {
+        plan.gpu_submit_waits = std::move(unsatisfied);
+        plan.needs_cpu_flush = false;
+        return plan;
+    }
+
+    const size_t spill = unsatisfied.size() - static_cast<size_t>(max_gpu_waits);
+    plan.cpu_fallback_waits.assign(unsatisfied.begin(), unsatisfied.begin() + static_cast<std::ptrdiff_t>(spill));
+    plan.gpu_submit_waits.assign(unsatisfied.begin() + static_cast<std::ptrdiff_t>(spill), unsatisfied.end());
+    plan.needs_cpu_flush = !plan.cpu_fallback_waits.empty();
+    return plan;
+}
+
 bool submit_with_timelines(const NativeTimelineBackendOps &ops,
                            uint32_t ctx_id,
                            const NativeSubmitIb *ibs,

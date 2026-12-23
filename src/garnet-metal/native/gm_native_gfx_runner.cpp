@@ -56,8 +56,9 @@ namespace {
     }
 }
 
-#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+#ifdef HAVE_AMDGPU_DARWIN
 extern "C" struct acd_kext *ac_drm_darwin_kext(struct ac_drm_device *dev, uint32_t *abi_minor);
+extern "C" uint64_t ac_drm_darwin_peek_retired_seqno(struct ac_drm_device *dev, uint32_t hw_ip_type);
 #endif
 
 [[maybe_unused]] inline void cpu_full_fence() {
@@ -352,6 +353,11 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                 out_result.error = "per-draw set_pipeline failed";
                 return false;
             }
+        }
+        if (d.has_color_blends &&
+            !gm_native_gfx_encoder_set_blend_states(&enc, d.color_blends, enc.pass_color_enable_mask)) {
+            out_result.error = "per-draw set_blend_states failed";
+            return false;
         }
         if (d.has_blend_constants &&
             !gm_native_gfx_encoder_set_blend_constants(&enc,
@@ -1099,12 +1105,38 @@ bool NativeGfxRunner::alloc_surface(const NativeTextureDesc &desc,
         out_error = "invalid surface storage mode";
         return false;
     }
-    const uint64_t align = std::max<uint64_t>(out_surf.layout.alignment,
-                                              out_surf.layout.is_linear ? kPageBytes : kTiled64KAlignBytes);
-    bool reused = false;
-    if (!impl_->pool->acquire(out_surf.layout.total_size, align, p.domain, p.vm_flags,
-                              p.cpu_mapped, 1ull, p.cpu_mapped, out_surf.bo, &reused, out_error)) {
-        return false;
+    const uint64_t base_align = std::max<uint64_t>(out_surf.layout.alignment,
+                                                   out_surf.layout.is_linear ? kPageBytes : kTiled64KAlignBytes);
+    const bool dev_has_dcc = compute_radeon_has_gfx12_dcc(
+        impl_->rad_info.gfx_level == GFX12,
+        impl_->rad_info.drm_minor,
+        impl_->rad_info.gfx12_supports_dcc_write_compress_disable);
+    const PrivateTextureDccPlan dcc_plan = plan_private_texture_dcc_alloc(
+        storage_mode == StorageMode::Private,
+        out_surf.layout.is_linear,
+        out_surf.layout.gfx12_dcc_enabled,
+        dev_has_dcc,
+        false,
+        out_surf.layout.total_size,
+        base_align);
+    bool alloc_ok = false;
+    if (dcc_plan.allow_dcc && impl_->mem_ops.alloc_bo) {
+        std::string dcc_err;
+        alloc_ok = impl_->mem_ops.alloc_bo(
+            impl_->mem_ops.ctx, dcc_plan.alloc_size, dcc_plan.alignment,
+            MemDomain::Vram, p.vm_flags | kVmFlagGfx12Dcc, false, &out_surf.bo, &dcc_err);
+    }
+    if (!alloc_ok) {
+        bool reused = false;
+        if (!impl_->pool->acquire(out_surf.layout.total_size, base_align, p.domain, p.vm_flags,
+                                  p.cpu_mapped, 1ull, p.cpu_mapped, out_surf.bo, &reused, out_error)) {
+            return false;
+        }
+        out_surf.bo.has_gfx12_dcc = false;
+    }
+    if (!out_surf.bo.has_gfx12_dcc) {
+        out_surf.layout.gfx12_dcc_enabled = false;
+        out_surf.layout.dcc_max_compressed_block_size = 0u;
     }
     out_surf.pixel_format = desc.pixel_format;
     const PixelFormatInfo *fi = lookup_pixel_format(desc.pixel_format);
@@ -1174,24 +1206,18 @@ bool NativeGfxRunner::wait_seqno(uint64_t seqno, uint64_t timeout_ns, std::strin
 uint64_t NativeGfxRunner::completed_seq() const {
 #ifdef HAVE_AMDGPU_DARWIN
     if (!impl_) return 0ull;
-#if defined(__APPLE__)
     if (initialized_ && impl_->drm_dev) {
-        if (struct acd_kext *k = ac_drm_darwin_kext(impl_->drm_dev, nullptr)) {
-            if (acd_kext_has_seqno_ro_page(k)) {
-                const uint64_t peek = acd_kext_peek_retired(k, ACD_KEXT_RING_GFX);
-                if (peek != 0ull) {
-                    const uint64_t cur = impl_->last_retired_seq.load(std::memory_order_acquire);
-                    if ((cur & kGfxSeqRingTagMask) == 0ull ||
-                        (cur & kGfxSeqRingTagMask) == (peek & kGfxSeqRingTagMask)) {
-                        if ((peek & ~kGfxSeqRingTagMask) > (cur & ~kGfxSeqRingTagMask)) {
-                            return peek;
-                        }
-                    }
+        const uint64_t peek = ac_drm_darwin_peek_retired_seqno(impl_->drm_dev, AMDGPU_HW_IP_GFX);
+        if (peek != 0ull) {
+            const uint64_t cur = impl_->last_retired_seq.load(std::memory_order_acquire);
+            if ((cur & kGfxSeqRingTagMask) == 0ull ||
+                (cur & kGfxSeqRingTagMask) == (peek & kGfxSeqRingTagMask)) {
+                if ((peek & ~kGfxSeqRingTagMask) > (cur & ~kGfxSeqRingTagMask)) {
+                    return peek;
                 }
             }
         }
     }
-#endif
     return impl_->last_retired_seq.load(std::memory_order_acquire);
 #else
     return 0ull;

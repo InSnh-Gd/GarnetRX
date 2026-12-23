@@ -154,8 +154,12 @@ bool darwin_alloc_bo(void *ctx,
     req.alloc_size = aligned_size;
     req.phys_alignment = align;
     req.preferred_heap = (domain == MemDomain::Vram) ? AMDGPU_GEM_DOMAIN_VRAM : AMDGPU_GEM_DOMAIN_GTT;
-    if (cpu_map)
+    const bool use_dcc = !cpu_map && domain == MemDomain::Vram && ((vm_flags & kVmFlagGfx12Dcc) != 0ull);
+    if (cpu_map) {
         req.flags |= AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+    } else if (use_dcc) {
+        req.flags |= AMDGPU_GEM_CREATE_NO_CPU_ACCESS | AMDGPU_GEM_CREATE_GFX12_DCC;
+    }
 
     ac_drm_bo bo = {};
     int r = ac_drm_bo_alloc(dev, &req, &bo);
@@ -225,6 +229,7 @@ bool darwin_alloc_bo(void *ctx,
     out_bo->vm_flags = vm_flags;
     out_bo->cpu_mapped = cpu_map;
     out_bo->zeroed = false;
+    out_bo->has_gfx12_dcc = use_dcc;
     return true;
 }
 
@@ -523,7 +528,7 @@ void PureVramRecyclePool::recycle(NativeBo &bo) {
     const bool is_gtt = (bo.domain == MemDomain::Gtt);
     const uint64_t cap = is_vram ? vram_cap_bytes_ : (is_gtt ? gtt_cap_bytes_ : 0ull);
 
-    if (bidx >= kNumBuckets || (!is_vram && !is_gtt) || bo.size > cap) {
+    if (bidx >= kNumBuckets || (!is_vram && !is_gtt) || bo.size > cap || bo.has_gfx12_dcc) {
         destroy_bo(bo);
         std::lock_guard<std::mutex> lock(mu_);
         stats_.direct_frees++;

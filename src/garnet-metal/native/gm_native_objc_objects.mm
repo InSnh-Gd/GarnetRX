@@ -470,55 +470,44 @@ static ComputeResources compute_resources(const gm::air::AirModule &mod,
  * GarnetNativeBuffer
  * ------------------------------------------------------------------------- */
 
+#if defined(__APPLE__)
+static bool darwin_vm_recurse_step(void *,
+                                   uint64_t &in_out_addr,
+                                   uint32_t &in_out_depth,
+                                   gm::native::HostVmRecurseEntry &out_entry) {
+    mach_vm_address_t r_addr = static_cast<mach_vm_address_t>(in_out_addr);
+    mach_vm_size_t r_size = 0;
+    natural_t depth = static_cast<natural_t>(in_out_depth);
+    vm_region_submap_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    const kern_return_t kr = mach_vm_region_recurse(
+        mach_task_self(), &r_addr, &r_size, &depth,
+        reinterpret_cast<vm_region_recurse_info_t>(&info), &count);
+    if (kr != KERN_SUCCESS) {
+        return false;
+    }
+    in_out_addr = static_cast<uint64_t>(r_addr);
+    in_out_depth = static_cast<uint32_t>(depth);
+    out_entry.addr = static_cast<uint64_t>(r_addr);
+    out_entry.size = static_cast<uint64_t>(r_size);
+    out_entry.readable = (info.protection & VM_PROT_READ) != 0;
+    out_entry.writable = (info.protection & VM_PROT_WRITE) != 0;
+    out_entry.is_submap = (info.is_submap != 0);
+    return true;
+}
+#endif
+
 static bool probe_host_range_readonly(const void *ptr,
                                       uint64_t length,
                                       bool &out_read_only,
                                       std::string &out_error) {
     out_read_only = false;
 #if defined(__APPLE__)
-    const mach_vm_address_t start = static_cast<mach_vm_address_t>(reinterpret_cast<uintptr_t>(ptr));
-    if (start > std::numeric_limits<mach_vm_address_t>::max() - length) {
-        out_error = "host_import address range overflow";
-        return false;
-    }
-    const mach_vm_address_t end = start + length;
-    mach_vm_address_t cur = start;
-    bool any_missing_read = false;
-    bool any_missing_write = false;
-    while (cur < end) {
-        mach_vm_address_t r_addr = cur;
-        mach_vm_size_t r_size = 0;
-        vm_region_basic_info_data_64_t info{};
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t obj_name = MACH_PORT_NULL;
-        const kern_return_t kr = mach_vm_region(
-            mach_task_self(), &r_addr, &r_size, VM_REGION_BASIC_INFO_64,
-            reinterpret_cast<vm_region_info_t>(&info), &count, &obj_name);
-        if (obj_name != MACH_PORT_NULL) {
-            mach_port_deallocate(mach_task_self(), obj_name);
-        }
-        if (kr != KERN_SUCCESS || r_size == 0 || r_addr > cur) {
-            out_error = "host_import range contains unmapped memory";
-            return false;
-        }
-        if ((info.protection & VM_PROT_READ) == 0) {
-            any_missing_read = true;
-        }
-        if ((info.protection & VM_PROT_WRITE) == 0) {
-            any_missing_write = true;
-        }
-        if (r_addr > std::numeric_limits<mach_vm_address_t>::max() - r_size) {
-            break;
-        }
-        const mach_vm_address_t next = r_addr + r_size;
-        if (next <= cur) {
-            out_error = "host_import VM region walk did not advance";
-            return false;
-        }
-        cur = next;
-    }
-    return gm::native::classify_host_vm_prot(
-        any_missing_read, any_missing_write, out_read_only, out_error);
+    static constexpr uint32_t kMaxVmSubmapDepth = 32u;
+    const uint64_t start = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+    return gm::native::probe_host_vm_range_readonly(
+        start, length, kMaxVmSubmapDepth, darwin_vm_recurse_step, nullptr,
+        out_read_only, out_error);
 #else
     (void)ptr;
     (void)length;
@@ -678,9 +667,22 @@ static bool probe_host_range_readonly(const void *ptr,
         if (!self) {
             return nil;
         }
+        gm::native::HostImportSpanPlan span{};
         std::string impErr;
+        if (!gm::native::plan_host_import_subpage_span(
+                pointer, static_cast<uint64_t>(length),
+                gm::native::kPageBytes, gm::native::kMaxHostImportSpanBytes,
+                span, impErr)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, [NSString stringWithUTF8String:impErr.c_str()]);
+            }
+            return nil;
+        }
         bool readOnly = false;
-        if (!probe_host_range_readonly(pointer, static_cast<uint64_t>(length), readOnly, impErr)) {
+        const void *const pagePtr =
+            reinterpret_cast<const void *>(static_cast<uintptr_t>(span.page_base));
+        if (!probe_host_range_readonly(pagePtr, span.page_span, readOnly, impErr)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, impErr.empty() ? @"host_import VM protection check failed"
@@ -841,8 +843,8 @@ static bool probe_host_range_readonly(const void *ptr,
         static_cast<uint64_t>(range.length),
         err);
     if (st == gm::native::mtl::MtlStatus::Ok && _bo.cpu) {
-        /* Ensure CPU stores to MTYPE_NC buffer are ordered before subsequent GPU submit. */
-        __atomic_thread_fence(__ATOMIC_RELEASE);
+        /* Drain write-combining buffers (x86_64 sfence + acquire/release fence) before GPU submit. */
+        gm::native::flush_write_combined_store_fence();
     }
 }
 

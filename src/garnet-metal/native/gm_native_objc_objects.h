@@ -80,6 +80,7 @@ struct GarnetDeviceCore {
     std::mutex gfxMutex;
     std::unordered_map<uint64_t, CachedMetaGfxPipeline> metaClearCache;
     std::unordered_map<uint64_t, CachedMetaGfxPipeline> metaResolveCache;
+    CachedMetaGfxPipeline metaStencilClearVs = {};
     gm::native::NativeSurfaceContext surfaceCtx;
     bool surfaceCtxReady = false;
     gm::native::NativeIoAccelNegCache ioAccelNegCache;

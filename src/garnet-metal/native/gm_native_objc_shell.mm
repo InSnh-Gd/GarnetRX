@@ -1736,7 +1736,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
         sd.array_length = vdesc.array_length;
         sd.sample_count = vdesc.sample_count;
         sd.linear = vdesc.prefer_linear;
-        sd.allow_dcc = !vdesc.prefer_linear;
+        sd.allow_dcc = false; /* Mixed MTLHeap backing BO never sets PTE.DCC */
         gm::native::NativeSurfaceLayout sl;
         if (_core->surfaceCtx.compute_layout(sd, sl, err) && sl.valid) {
             sz = std::max<uint64_t>(sz, sl.total_size);

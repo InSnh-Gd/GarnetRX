@@ -29,6 +29,7 @@ namespace {
 
 using gm::native::render_detail::get_clear_meta_pipeline;
 using gm::native::render_detail::get_resolve_meta_pipeline;
+using gm::native::render_detail::get_stencil_clear_vs_pipeline;
 using gm::native::render_detail::kStageTableAllocBytes;
 using gm::native::render_detail::meta_to_gfx_pso;
 using gm::native::render_detail::populate_stage_table;
@@ -1680,25 +1681,13 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             }
         }
 
-        /* 2b. GPU stencil clear via fullscreen triangle with PS_INVOKE_DIS and STENCIL_REPLACE. */
+        /* 2b. GPU stencil clear via cached fullscreen triangle VS with PS_INVOKE_DIS and STENCIL_REPLACE. */
         if (needGpuStencilClear && effDepthTex) {
-            GmGfxCompiledPipeline fsTri = gm_meta_compile_fullscreen_tri_vs(gfxFamily, false, {false, false, false});
-            uint64_t vsClearVA = 0ull;
-            if (!fsTri.ok || fsTri.vs.code.empty() ||
-                !core->gfxRunner->upload_shader_isa(fsTri.vs.code.data(), fsTri.vs.code.size(), vsClearVA, err)) {
+            const auto *stencilVs = get_stencil_clear_vs_pipeline(*core, gfxFamily, err);
+            if (!stencilVs || !stencilVs->valid) {
                 return gm::native::mtl::make_native_objc_error(
                     3, [NSString stringWithFormat:@"stencil clear VS compile/upload failed: %s", err.c_str()]);
             }
-            gm::native::mtl::Gfx12StageRsrcInput vsRin;
-            vsRin.num_vgprs = std::max<uint32_t>(fsTri.vs.config.num_vgprs, 1u);
-            vsRin.num_sgprs = fsTri.vs.config.num_sgprs;
-            vsRin.num_user_sgprs = fsTri.vs.num_user_sgprs;
-            vsRin.float_mode = fsTri.vs.config.float_mode;
-            vsRin.wave_size = fsTri.vs.wave_size ? fsTri.vs.wave_size : 64u;
-            vsRin.is_pixel_shader = false;
-            vsRin.has_attr_ring = false;
-            gm::native::mtl::Gfx12StageRsrcRegs vsRegs;
-            gm::native::mtl::encode_gfx12_stage_rsrc(vsRin, vsRegs);
 
             gm::native::NativeGfxRenderPassSpec sspec;
             sspec.screen_scissor = {0u, 0u, targetW, targetH};
@@ -1713,19 +1702,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 GM_NATIVE_CMP_ALWAYS, GM_NATIVE_STENCIL_KEEP, GM_NATIVE_STENCIL_KEEP,
                 GM_NATIVE_STENCIL_REPLACE, 0xFFu, 0xFFu, static_cast<uint8_t>(clearStencil & 0xFFu)};
             sspec.initial_depth_stencil.back_stencil = sspec.initial_depth_stencil.front_stencil;
-            sspec.initial_pipeline.gs_code_va = vsClearVA;
-            sspec.initial_pipeline.gs_rsrc1 = vsRegs.rsrc1;
-            sspec.initial_pipeline.gs_rsrc2 = vsRegs.rsrc2;
-            sspec.initial_pipeline.gs_rsrc3 = vsRegs.rsrc3;
-            sspec.initial_pipeline.gs_rsrc4 = vsRegs.rsrc4;
-            sspec.initial_pipeline.gs_wave32 = (vsRin.wave_size == 32u);
-            sspec.initial_pipeline.ps_code_va = 0ull; /* depth/stencil-only */
-            sspec.initial_pipeline.spi_shader_idx_format = 1u;
-            sspec.initial_pipeline.spi_shader_pos_format = 4u;
-            sspec.initial_pipeline.vgt_gs_instance_cnt = (1u << 2u);
-            sspec.initial_pipeline.ge_cntl = (128u & 0x1FFu) | (256u << 9u);
-            sspec.initial_pipeline.ge_ngg_subgrp_cntl = 1u;
-            sspec.initial_pipeline.ge_max_output_per_subgroup = 256u;
+            sspec.initial_pipeline = meta_to_gfx_pso(*stencilVs);
             sspec.has_depth_target = true;
             sspec.depth_target = buildDepthTarget(effDepthTex);
             sspec.emit_preamble = true;
@@ -1836,6 +1813,16 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     } else {
                         call.pipeline = [rd.pipeline gmGfxPipelineState];
                         call.baked_pso_pm4 = &[rd.pipeline gmBakedPipelinePm4];
+                    }
+                    if (anyEnabledColor) {
+                        call.has_color_blends = true;
+                        for (uint32_t bi = 0u; bi < gm::native::mtl::kGfx12MaxColorTargets; ++bi) {
+                            if (colors[bi].enabled && colors[bi].texture) {
+                                call.color_blends[bi] = rd.meshPipeline
+                                                            ? [rd.meshPipeline gmBlendForAttachment:bi]
+                                                            : [rd.pipeline gmBlendForAttachment:bi];
+                            }
+                        }
                     }
                 }
 

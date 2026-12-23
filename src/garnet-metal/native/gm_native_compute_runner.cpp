@@ -74,8 +74,9 @@ inline void advance_atomic_tagged_seq(std::atomic<uint64_t> &slot, uint64_t seq)
     }
 }
 
-#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+#ifdef HAVE_AMDGPU_DARWIN
 extern "C" struct acd_kext *ac_drm_darwin_kext(struct ac_drm_device *dev, uint32_t *abi_minor);
+extern "C" uint64_t ac_drm_darwin_peek_retired_seqno(struct ac_drm_device *dev, uint32_t hw_ip_type);
 #endif
 
 inline uint64_t align_up(uint64_t v, uint64_t a) {
@@ -175,13 +176,28 @@ const struct radeon_info *NativeComputeRunner::radeon_info() const {
     return (initialized_ && impl_) ? &impl_->rad_info : nullptr;
 }
 
+bool NativeComputeRunner::device_has_gfx12_dcc() const {
+#ifdef HAVE_AMDGPU_DARWIN
+    if (!initialized_ || !impl_) {
+        return false;
+    }
+    return compute_radeon_has_gfx12_dcc(
+        impl_->rad_info.gfx_level == GFX12,
+        impl_->rad_info.drm_minor,
+        impl_->rad_info.gfx12_supports_dcc_write_compress_disable);
+#else
+    return false;
+#endif
+}
+
 bool NativeComputeRunner::alloc_internal_bo(uint64_t size_bytes,
                                             uint32_t heap_domain,
                                             uint64_t vm_flags,
                                             uint64_t alignment,
                                             bool cpu_map,
                                             NativeBuffer &out_buf,
-                                            std::string &out_error) {
+                                            std::string &out_error,
+                                            uint64_t bo_create_flags) {
 #ifndef HAVE_AMDGPU_DARWIN
     (void)size_bytes;
     (void)heap_domain;
@@ -189,6 +205,7 @@ bool NativeComputeRunner::alloc_internal_bo(uint64_t size_bytes,
     (void)alignment;
     (void)cpu_map;
     (void)out_buf;
+    (void)bo_create_flags;
     out_error = "ac_darwin_* runtime is only available on macOS builds";
     return false;
 #else
@@ -200,6 +217,7 @@ bool NativeComputeRunner::alloc_internal_bo(uint64_t size_bytes,
     req.alloc_size = aligned_size;
     req.phys_alignment = aligned_align;
     req.preferred_heap = heap_domain;
+    req.flags = bo_create_flags;
     if (cpu_map)
         req.flags |= AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
 
@@ -263,6 +281,10 @@ bool NativeComputeRunner::alloc_internal_bo(uint64_t size_bytes,
     out_buf.bo_opaque = bo.abo;
     out_buf.va_opaque = va_handle;
     out_buf.is_vram = (heap_domain == AMDGPU_GEM_DOMAIN_VRAM);
+    out_buf.has_gfx12_dcc =
+        out_buf.is_vram && !cpu_map &&
+        ((req.flags & AMDGPU_GEM_CREATE_GFX12_DCC) != 0ull) &&
+        ((req.flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0ull);
     return true;
 #endif
 }
@@ -278,9 +300,11 @@ void NativeComputeRunner::free_internal_bo(NativeBuffer &buf) {
     if (buf.cpu && bo.abo && !buf.is_host_import) {
         ac_drm_bo_cpu_unmap(impl_->drm_dev, bo);
     }
-    if (buf.kms_handle && buf.gpu_va && buf.size) {
-        ac_drm_bo_va_op_raw(impl_->drm_dev, buf.kms_handle, 0ull, buf.size,
-                            buf.gpu_va, 0ull, AMDGPU_VA_OP_UNMAP);
+    const uint64_t unmap_va = (buf.mapped_va != 0ull) ? buf.mapped_va : buf.gpu_va;
+    const uint64_t unmap_size = (buf.mapped_size != 0ull) ? buf.mapped_size : buf.size;
+    if (buf.kms_handle && unmap_va && unmap_size) {
+        ac_drm_bo_va_op_raw(impl_->drm_dev, buf.kms_handle, 0ull, unmap_size,
+                            unmap_va, 0ull, AMDGPU_VA_OP_UNMAP);
     }
     if (buf.va_opaque) {
         ac_drm_va_range_free(static_cast<amdgpu_va_handle>(buf.va_opaque));
@@ -583,7 +607,8 @@ bool NativeComputeRunner::alloc_private_buffer(uint64_t size_bytes,
 bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
                                                        uint64_t alignment,
                                                        NativeBuffer &out_buf,
-                                                       std::string &out_error) {
+                                                       std::string &out_error,
+                                                       bool allow_dcc) {
     if (!initialized_) {
         out_error = "runner is not initialized";
         return false;
@@ -595,10 +620,22 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
     }
     const uint64_t vm_flags =
         AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC;
+    const PrivateTextureDccPlan dcc_plan = plan_private_texture_dcc_alloc(
+        true, false, allow_dcc, device_has_gfx12_dcc(), false, size_bytes, eff_align);
+    if (dcc_plan.allow_dcc) {
+        const uint64_t dcc_flags = AMDGPU_GEM_CREATE_NO_CPU_ACCESS | AMDGPU_GEM_CREATE_GFX12_DCC;
+        if (alloc_internal_bo(dcc_plan.alloc_size, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
+                              dcc_plan.alignment, false, out_buf, out_error, dcc_flags)) {
+            allocated_bytes_ += out_buf.size;
+            return true;
+        }
+    }
+    /* Non-DCC or clean fallback: never set AMDGPU_GEM_CREATE_GFX12_DCC on non-DCC/GTT BOs. */
     if (!alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
-                           eff_align, false, out_buf, out_error)) {
+                           eff_align, false, out_buf, out_error,
+                           AMDGPU_GEM_CREATE_NO_CPU_ACCESS)) {
         if (!alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
-                               eff_align, false, out_buf, out_error)) {
+                               eff_align, false, out_buf, out_error, 0ull)) {
             return false;
         }
     }
@@ -616,7 +653,9 @@ bool NativeComputeRunner::import_host_buffer(void *user_ptr,
         out_error = "runner is not initialized";
         return false;
     }
-    if (!validate_host_import_params(user_ptr, size_bytes, kPageBytes, out_error)) {
+    HostImportSpanPlan span{};
+    if (!plan_host_import_subpage_span(
+            user_ptr, size_bytes, kPageBytes, kMaxHostImportSpanBytes, span, out_error)) {
         return false;
     }
 #ifndef HAVE_AMDGPU_DARWIN
@@ -629,7 +668,8 @@ bool NativeComputeRunner::import_host_buffer(void *user_ptr,
         return false;
     }
     ac_drm_bo bo = {};
-    const int rc = ac_drm_create_bo_from_user_mem(impl_->drm_dev, user_ptr, size_bytes, &bo);
+    void *const page_ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(span.page_base));
+    const int rc = ac_drm_create_bo_from_user_mem(impl_->drm_dev, page_ptr, span.page_span, &bo);
     if (rc != 0 || !bo.abo) {
         out_error = "ac_drm_create_bo_from_user_mem failed: " + std::to_string(rc);
         return false;
@@ -641,26 +681,28 @@ bool NativeComputeRunner::import_host_buffer(void *user_ptr,
         out_error = "ac_drm_bo_export(kms) failed for host_import BO";
         return false;
     }
-    uint64_t gpu_va = 0ull;
+    uint64_t base_gpu_va = 0ull;
     amdgpu_va_handle va_handle = nullptr;
     if (ac_drm_va_range_alloc(impl_->drm_dev, amdgpu_gpu_va_range_general,
-                              size_bytes, kPageBytes, 0ull, &gpu_va, &va_handle, 0u) != 0 ||
-        !va_handle || gpu_va == 0ull) {
+                              span.page_span, kPageBytes, 0ull, &base_gpu_va, &va_handle, 0u) != 0 ||
+        !va_handle || base_gpu_va == 0ull) {
         ac_drm_bo_free(impl_->drm_dev, bo);
         out_error = "ac_drm_va_range_alloc failed for host_import BO";
         return false;
     }
     const uint64_t vm_flags =
         compute_host_import_vm_flags(AMDGPU_VM_MTYPE_NC, read_only);
-    if (ac_drm_bo_va_op_raw(impl_->drm_dev, kms_handle, 0ull, size_bytes,
-                            gpu_va, vm_flags, AMDGPU_VA_OP_MAP) != 0) {
+    if (ac_drm_bo_va_op_raw(impl_->drm_dev, kms_handle, 0ull, span.page_span,
+                            base_gpu_va, vm_flags, AMDGPU_VA_OP_MAP) != 0) {
         ac_drm_va_range_free(va_handle);
         ac_drm_bo_free(impl_->drm_dev, bo);
         out_error = "ac_drm_bo_va_op_raw(MAP) failed for host_import BO";
         return false;
     }
-    out_buf.gpu_va = gpu_va;
-    out_buf.size = size_bytes;
+    out_buf.gpu_va = base_gpu_va + span.page_offset;
+    out_buf.mapped_va = base_gpu_va;
+    out_buf.mapped_size = span.page_span;
+    out_buf.size = span.page_span;
     out_buf.cpu = user_ptr;
     out_buf.kms_handle = kms_handle;
     out_buf.bo_opaque = bo.abo;
@@ -1725,18 +1767,14 @@ bool NativeComputeRunner::wait_sdma_seqno(uint64_t seqno, uint64_t timeout_ns, s
 
 uint64_t NativeComputeRunner::completed_seq() const {
     if (!impl_) return 0ull;
-#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+#ifdef HAVE_AMDGPU_DARWIN
     if (initialized_ && impl_->drm_dev) {
-        if (struct acd_kext *k = ac_drm_darwin_kext(impl_->drm_dev, nullptr)) {
-            if (acd_kext_has_seqno_ro_page(k)) {
-                const uint64_t peek = acd_kext_peek_retired(k, ACD_KEXT_RING_COMPUTE);
-                if (peek != 0ull) {
-                    const uint64_t cur = impl_->last_retired_compute_seq.load(std::memory_order_acquire);
-                    if ((cur & kSeqRingTagMask) == 0ull || (cur & kSeqRingTagMask) == (peek & kSeqRingTagMask)) {
-                        if ((peek & ~kSeqRingTagMask) > (cur & ~kSeqRingTagMask)) {
-                            return peek;
-                        }
-                    }
+        const uint64_t peek = ac_drm_darwin_peek_retired_seqno(impl_->drm_dev, AMDGPU_HW_IP_COMPUTE);
+        if (peek != 0ull) {
+            const uint64_t cur = impl_->last_retired_compute_seq.load(std::memory_order_acquire);
+            if ((cur & kSeqRingTagMask) == 0ull || (cur & kSeqRingTagMask) == (peek & kSeqRingTagMask)) {
+                if ((peek & ~kSeqRingTagMask) > (cur & ~kSeqRingTagMask)) {
+                    return peek;
                 }
             }
         }
@@ -1747,18 +1785,8 @@ uint64_t NativeComputeRunner::completed_seq() const {
 
 uint64_t NativeComputeRunner::completed_sdma_seq() const {
     if (!impl_) return 0ull;
-#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
-    if (initialized_ && impl_->drm_dev) {
-        if (struct acd_kext *k = ac_drm_darwin_kext(impl_->drm_dev, nullptr)) {
-            if (acd_kext_has_seqno_ro_page(k)) {
-                const uint64_t peek = acd_kext_peek_retired(k, ACD_KEXT_RING_SDMA);
-                if (peek != 0ull && peek > impl_->last_retired_sdma_seq.load(std::memory_order_acquire)) {
-                    return peek;
-                }
-            }
-        }
-    }
-#endif
+    /* Multi-slot SDMA seqnos may complete out of order across slots; only explicit
+     * wait_sdma_seqno advances last_retired_sdma_seq. */
     return impl_->last_retired_sdma_seq.load(std::memory_order_acquire);
 }
 

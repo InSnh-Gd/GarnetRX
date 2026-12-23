@@ -82,6 +82,9 @@ struct NativeGfxDrawCall {
     bool has_blend_constants = false;
     float blend_constants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+    bool has_color_blends = false;
+    gm_native_gfx_blend_state_t color_blends[GM_NATIVE_MAX_COLOR_TARGETS] = {};
+
     /* Optional per-draw shader user SGPRs */
     uint32_t gs_user_start = 0u;
     std::vector<uint32_t> gs_user_data;

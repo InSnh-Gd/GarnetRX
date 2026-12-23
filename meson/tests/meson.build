@@ -1095,6 +1095,21 @@ native_m3_builtin_shaders_test = executable(
 )
 test('native-m3-builtin-shaders', native_m3_builtin_shaders_test, suite: ['host', 'metal', 'native'])
 
+native_m3_runtime_fixes_test = executable(
+  'garnet-native-m3-runtime-fixes-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m3_runtime_fixes.cpp',
+    '../../src/garnet-metal/native/gm_native_gfx_runner.cpp',
+    '../../src/garnet-metal/native/gm_native_mesh_tess.cpp',
+    '../../src/garnet-metal/native/gm_native_sync.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_m, dep_threads],
+)
+test('native-m3-runtime-fixes', native_m3_runtime_fixes_test, suite: ['host', 'metal', 'native'])
+
 if has_vulkan_headers
   issue21_metal_core_test = executable(
     'test-core-issue21-metal',

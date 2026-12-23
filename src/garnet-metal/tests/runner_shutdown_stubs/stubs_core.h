@@ -63,6 +63,7 @@ struct radeon_info {
     uint64_t all_vram_visible_size_kb;
     uint32_t gb_addr_config;
     uint32_t clock_crystal_freq;
+    bool gfx12_supports_dcc_write_compress_disable;
 };
 
 struct nir_shader_compiler_options {
@@ -142,6 +143,8 @@ struct acd_cs_plan {
 #define AMDGPU_GEM_DOMAIN_GTT 0x2u
 #define AMDGPU_GEM_DOMAIN_VRAM 0x4u
 #define AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED (1u << 0)
+#define AMDGPU_GEM_CREATE_NO_CPU_ACCESS       (1u << 1)
+#define AMDGPU_GEM_CREATE_GFX12_DCC           (1u << 16)
 #define AMDGPU_VM_PAGE_READABLE (1ull << 1)
 #define AMDGPU_VM_PAGE_WRITEABLE (1ull << 2)
 #define AMDGPU_VM_PAGE_EXECUTABLE (1ull << 3)
@@ -253,6 +256,7 @@ int ac_drm_darwin_submit_pm4_gang_timeline(struct ac_drm_device *dev,
                                            uint64_t *out_comp_seqno);
 int ac_drm_darwin_wait_seqno(struct ac_drm_device *dev, uint64_t seqno,
                              uint64_t timeout_ns, bool *busy);
+uint64_t ac_drm_darwin_peek_retired_seqno(struct ac_drm_device *dev, uint32_t hw_ip_type);
 
 void nir_lower_vars_to_scratch(struct nir_shader *s, int a, int (*b)(void *), int (*c)(void *));
 void ac_nir_lower_indirect_derefs(struct nir_shader *s);

@@ -70,6 +70,14 @@ struct FaultState {
     std::vector<uint64_t> parsed_timestamp_vas;
     bool parsed_timestamp_all_valid = true;
     int uaf_violations = 0;
+    bool supports_gfx12_dcc = true;
+    uint64_t peek_compute_seq = 0ull;
+    uint64_t peek_gfx_seq = 0ull;
+    uint64_t peek_sdma_sentinel = 0ull;
+    uint64_t last_bo_alloc_flags = 0ull;
+    uint64_t last_bo_alloc_align = 0ull;
+    void *last_userptr_cpu = nullptr;
+    uint64_t last_userptr_size = 0ull;
 
     void reset_scenario() {
         supports_prt = false;
@@ -91,6 +99,14 @@ struct FaultState {
         parsed_timestamp_vas.clear();
         parsed_timestamp_all_valid = true;
         uaf_violations = 0;
+        supports_gfx12_dcc = true;
+        peek_compute_seq = 0ull;
+        peek_gfx_seq = 0ull;
+        peek_sdma_sentinel = 0ull;
+        last_bo_alloc_flags = 0ull;
+        last_bo_alloc_align = 0ull;
+        last_userptr_cpu = nullptr;
+        last_userptr_size = 0ull;
     }
 
     bool all_balanced() const {
@@ -141,7 +157,7 @@ void check_inflight_scratch_freed(const char *what, uint64_t base, uint64_t size
     }
 }
 
-bool fake_mem_alloc(void *, uint64_t size, uint64_t, gm::native::MemDomain, uint64_t,
+bool fake_mem_alloc(void *, uint64_t size, uint64_t align, gm::native::MemDomain, uint64_t vm_flags,
                     bool cpu_map, gm::native::NativeBo *out_bo, std::string *out_error) {
     const int idx = g_fault.bo_alloc_seq++;
     if (g_fault.fail_bo_alloc_at == idx) {
@@ -166,6 +182,13 @@ bool fake_mem_alloc(void *, uint64_t size, uint64_t, gm::native::MemDomain, uint
     out_bo->kms_handle = fb->kms;
     out_bo->bo_opaque = fb;
     out_bo->va_opaque = fb;
+    if (vm_flags & gm::native::kVmFlagGfx12Dcc) {
+        g_fault.last_bo_alloc_flags = AMDGPU_GEM_CREATE_NO_CPU_ACCESS | AMDGPU_GEM_CREATE_GFX12_DCC;
+        g_fault.last_bo_alloc_align = align;
+        out_bo->has_gfx12_dcc = true;
+    } else {
+        out_bo->has_gfx12_dcc = false;
+    }
     return true;
 }
 
@@ -267,6 +290,8 @@ bool ac_query_gpu_info(int, void *dev_p, struct radeon_info *info, bool, bool) {
     info->pfp_fw_version = 2680u;
     info->max_scratch_waves = 1024u;
     info->scratch_wavesize_granularity_shift = 8u;
+    info->gfx12_supports_dcc_write_compress_disable =
+        (g_fault.gfx_level == GFX12) && g_fault.supports_gfx12_dcc;
     std::snprintf(info->marketing_name, sizeof(info->marketing_name), "Mock RX 9060 XT");
     return true;
 }
@@ -326,6 +351,8 @@ int ac_drm_bo_alloc(struct ac_drm_device *, struct amdgpu_bo_alloc_request *req,
     fb->size = req->alloc_size;
     fb->kms = g_next_kms++;
     g_kms_to_bo[fb->kms] = fb;
+    g_fault.last_bo_alloc_flags = req->flags;
+    g_fault.last_bo_alloc_align = req->phys_alignment;
     buf_handle->abo = fb;
     ++g_fault.live_bos;
     return 0;
@@ -432,6 +459,9 @@ int ac_drm_create_bo_from_user_mem(struct ac_drm_device *, void *cpu,
     fb->cpu = cpu;
     fb->mapped = false;
     g_kms_to_bo[fb->kms] = fb;
+    ++g_fault.live_bos;
+    g_fault.last_userptr_cpu = cpu;
+    g_fault.last_userptr_size = size;
     bo->abo = fb;
     return 0;
 }
@@ -580,6 +610,17 @@ int ac_drm_darwin_wait_seqno(struct ac_drm_device *, uint64_t seqno, uint64_t, b
     }
     if (busy) *busy = true;
     return 0;
+}
+
+uint64_t ac_drm_darwin_peek_retired_seqno(struct ac_drm_device *dev, uint32_t hw_ip_type) {
+    if (!dev || dev->tag != 0x474D || dev->freed_sentinel != 0)
+        return 0ull;
+    if (hw_ip_type == AMDGPU_HW_IP_COMPUTE)
+        return g_fault.peek_compute_seq;
+    if (hw_ip_type == AMDGPU_HW_IP_GFX)
+        return g_fault.peek_gfx_seq;
+    /* SDMA multi-slot out-of-order invariant: always returns 0. */
+    return 0ull;
 }
 
 uint32_t ac_get_compute_resource_limits(const struct radeon_info *, uint32_t, uint32_t) {
@@ -1121,6 +1162,74 @@ int main() {
         const uint32_t ord_ind_init = words[ib.len_dw - 1u];
         check((ord_ind_init & GM_NATIVE_DISP_ORDER_MODE) == 0u,
               "Ordered: ordered indirect dispatch clears ORDER_MODE");
+    }
+
+    /* UMQ completed_seq, SDMA no-peek invariant, Private DCC flags, and sub-page host_import. */
+    {
+        using gm::native::NativeBuffer;
+        using gm::native::NativeGfxRunner;
+        g_fault.reset_scenario();
+        g_fault.supports_gfx12_dcc = true;
+        NativeComputeRunner r;
+        check(r.init(err) && r.device_has_gfx12_dcc(), "RunnerFixes: init + gfx12 dcc cap");
+
+        constexpr uint64_t kUmqCompTag = (1ull << 59) | (1ull << 60);
+        g_fault.peek_compute_seq = kUmqCompTag | 0x2Aull;
+        g_fault.peek_sdma_sentinel = 0x9999ull;
+        check(r.completed_seq() == (kUmqCompTag | 0x2Aull),
+              "RunnerFixes: Compute completed_seq returns UMQ-tagged peek seqno");
+        check(r.completed_sdma_seq() == 0ull,
+              "RunnerFixes: completed_sdma_seq never advances from scalar peek");
+
+        NativeBuffer dcc_bo{};
+        check(r.alloc_private_buffer_aligned(16384ull, 65536ull, dcc_bo, err, true),
+              "RunnerFixes: private DCC alloc succeeds");
+        check(dcc_bo.has_gfx12_dcc &&
+                  (g_fault.last_bo_alloc_flags & AMDGPU_GEM_CREATE_GFX12_DCC) != 0ull &&
+                  (g_fault.last_bo_alloc_flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0ull &&
+                  g_fault.last_bo_alloc_align >= 262144ull &&
+                  dcc_bo.size >= 262144ull,
+              "RunnerFixes: private DCC BO sets GFX12_DCC|NO_CPU_ACCESS and >=256KiB alignment");
+        r.free_buffer(dcc_bo);
+
+        NativeBuffer nodcc_bo{};
+        check(r.alloc_private_buffer_aligned(16384ull, 65536ull, nodcc_bo, err, false),
+              "RunnerFixes: private non-DCC alloc succeeds");
+        check(!nodcc_bo.has_gfx12_dcc &&
+                  (g_fault.last_bo_alloc_flags & AMDGPU_GEM_CREATE_GFX12_DCC) == 0ull,
+              "RunnerFixes: non-DCC alloc clears AMDGPU_GEM_CREATE_GFX12_DCC");
+        r.free_buffer(nodcc_bo);
+
+        NativeBuffer huge_bo{};
+        check(r.alloc_private_buffer_aligned((128ull << 20) + 4096ull, 65536ull, huge_bo, err, true),
+              "RunnerFixes: >128MiB private texture downgrades cleanly");
+        check(!huge_bo.has_gfx12_dcc &&
+                  (g_fault.last_bo_alloc_flags & AMDGPU_GEM_CREATE_GFX12_DCC) == 0ull,
+              "RunnerFixes: >128MiB texture clears GFX12_DCC to match PTE.DCC=0");
+        r.free_buffer(huge_bo);
+
+        alignas(4096) uint8_t backing_pages[8192] = {};
+        void *sub_ptr = backing_pages + 3072u;
+        NativeBuffer imp{};
+        check(r.import_host_buffer(sub_ptr, 2048u, true, imp, err),
+              "RunnerFixes: cross-page sub-page host_import succeeds");
+        check(g_fault.last_userptr_cpu == backing_pages &&
+                  g_fault.last_userptr_size == 8192ull &&
+                  imp.gpu_va == imp.mapped_va + 3072ull &&
+                  imp.mapped_size == 8192ull &&
+                  imp.is_read_only,
+              "RunnerFixes: sub-page host_import aligns BO to pages and adds page_offset to gpu_va");
+        r.free_buffer(imp);
+
+        r.shutdown();
+
+        NativeGfxRunner g;
+        check(g.init(err), "RunnerFixes: GFX runner init succeeds");
+        g_fault.peek_gfx_seq = (1ull << 59) | 0x44ull;
+        check(g.completed_seq() == ((1ull << 59) | 0x44ull),
+              "RunnerFixes: GFX completed_seq returns UMQ-tagged peek seqno");
+        g.shutdown();
+        check(g_fault.all_balanced(), "RunnerFixes: balanced BO/VA/map/dev after shutdown");
     }
 
     std::printf("\n=== Native Runner Shutdown Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);

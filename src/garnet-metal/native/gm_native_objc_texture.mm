@@ -39,7 +39,7 @@ static gm::native::NativeTextureDesc make_native_tex_desc(
     d.array_length = v.array_length;
     d.sample_count = v.sample_count;
     d.linear = v.prefer_linear;
-    d.allow_dcc = !v.prefer_linear;
+    d.allow_dcc = (v.storage_mode == gm::native::mtl::MtlStorageMode::Private) && !v.prefer_linear;
     d.storage_write = (v.usage & static_cast<uint64_t>(gm::native::mtl::MtlTextureUsage::ShaderWrite)) != 0ull;
     return d;
 }
@@ -310,6 +310,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 _linearLayout.total_bytes = _linearLayout.mips[0].total_bytes;
             }
         }
+        _surfaceLayout.gfx12_dcc_enabled = false;
+        _surfaceLayout.dcc_max_compressed_block_size = 0u;
     }
 
     uint64_t allocBytes = _linearLayout.total_bytes;
@@ -339,9 +341,19 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 : (_desc.prefer_linear ? 4096ull : 65536ull);
         bool ok = false;
         if (isPrivate) {
-            ok = core->runner->alloc_private_buffer_aligned(allocBytes, texAlign, _bo, err);
+            const bool devDcc = core->runner->device_has_gfx12_dcc();
+            const gm::native::PrivateTextureDccPlan dccPlan = gm::native::plan_private_texture_dcc_alloc(
+                true, _desc.prefer_linear,
+                _surfaceLayout.valid && _surfaceLayout.gfx12_dcc_enabled,
+                devDcc, false, allocBytes, texAlign);
+            ok = core->runner->alloc_private_buffer_aligned(
+                dccPlan.alloc_size, dccPlan.alignment, _bo, err, dccPlan.allow_dcc);
         } else {
             ok = core->runner->alloc_buffer_aligned(allocBytes, preferVram, texAlign, _bo, err);
+        }
+        if (ok && (!isPrivate || !_bo.has_gfx12_dcc) && _surfaceLayout.valid) {
+            _surfaceLayout.gfx12_dcc_enabled = false;
+            _surfaceLayout.dcc_max_compressed_block_size = 0u;
         }
         if (!ok) {
             if (_iosurface) {
@@ -368,6 +380,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 _ownsHiZMetaBO = YES;
             }
         }
+        _surfaceLayout.gfx12_dcc_enabled = false;
+        _surfaceLayout.dcc_max_compressed_block_size = 0u;
     }
     _core = std::move(core);
     _device = device;
@@ -518,7 +532,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return nil;
     }
     if (core->surfaceCtxReady) {
-        const gm::native::NativeTextureDesc surfDesc = make_native_tex_desc(_desc);
+        gm::native::NativeTextureDesc surfDesc = make_native_tex_desc(_desc);
+        /* Mixed MTLHeap sub-allocations share one backing BO without per-range PTE.DCC. */
+        surfDesc.allow_dcc = false;
         if (!core->surfaceCtx.compute_layout(surfDesc, _surfaceLayout, err)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
@@ -538,6 +554,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 _linearLayout.total_bytes = _linearLayout.mips[0].total_bytes;
             }
         }
+        _surfaceLayout.gfx12_dcc_enabled = false;
+        _surfaceLayout.dcc_max_compressed_block_size = 0u;
     }
 
     _core = std::move(core);

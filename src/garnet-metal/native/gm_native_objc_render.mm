@@ -247,6 +247,48 @@ const gm::native::mtl::CachedMetaGfxPipeline * _Nullable get_resolve_meta_pipeli
     return &core.metaResolveCache.emplace(key, cached).first->second;
 }
 
+const gm::native::mtl::CachedMetaGfxPipeline * _Nullable get_stencil_clear_vs_pipeline(
+    gm::native::mtl::GarnetDeviceCore &core,
+    enum radeon_family family,
+    std::string &out_error) {
+    if (core.metaStencilClearVs.valid) {
+        return &core.metaStencilClearVs;
+    }
+    GmGfxCompiledPipeline fsTri = gm_meta_compile_fullscreen_tri_vs(family, false, {false, false, false});
+    if (!fsTri.ok || fsTri.vs.code.empty()) {
+        out_error = fsTri.error.empty() ? "stencil clear VS compile failed" : fsTri.error;
+        return nullptr;
+    }
+    uint64_t vsClearVA = 0ull;
+    if (!core.gfxRunner->upload_shader_isa(
+            fsTri.vs.code.data(), fsTri.vs.code.size(), vsClearVA, out_error)) {
+        return nullptr;
+    }
+    gm::native::mtl::Gfx12StageRsrcInput vsRin;
+    vsRin.num_vgprs = std::max<uint32_t>(fsTri.vs.config.num_vgprs, 1u);
+    vsRin.num_sgprs = fsTri.vs.config.num_sgprs;
+    vsRin.num_user_sgprs = fsTri.vs.num_user_sgprs;
+    vsRin.float_mode = fsTri.vs.config.float_mode;
+    vsRin.wave_size = fsTri.vs.wave_size ? fsTri.vs.wave_size : 64u;
+    vsRin.is_pixel_shader = false;
+    vsRin.has_attr_ring = false;
+    gm::native::mtl::Gfx12StageRsrcRegs vsRegs;
+    gm::native::mtl::encode_gfx12_stage_rsrc(vsRin, vsRegs);
+
+    gm::native::mtl::CachedMetaGfxPipeline cached;
+    cached.vs_code_va = vsClearVA;
+    cached.vs_rsrc1 = vsRegs.rsrc1;
+    cached.vs_rsrc2 = vsRegs.rsrc2;
+    cached.vs_rsrc3 = vsRegs.rsrc3;
+    cached.vs_rsrc4 = vsRegs.rsrc4;
+    cached.vs_wave32 = (vsRin.wave_size == 32u);
+    cached.spi_shader_pos_format = 4u;
+    cached.ge_cntl = (128u & 0x1FFu) | (256u << 9u);
+    cached.valid = true;
+    core.metaStencilClearVs = cached;
+    return &core.metaStencilClearVs;
+}
+
 } // namespace gm::native::render_detail
 
 namespace {

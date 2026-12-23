@@ -40,6 +40,12 @@ inline constexpr uint64_t kVmFlagWriteable   = (1ull << 1);
 inline constexpr uint64_t kVmFlagExecutable  = (1ull << 2);
 inline constexpr uint64_t kVmFlagMtypeNc     = (0ull << 5);
 inline constexpr uint64_t kVmFlagMtypeUc     = (2ull << 5);
+inline constexpr uint64_t kVmFlagGfx12Dcc    = (1ull << 7);
+
+inline constexpr uint64_t kMaxHostImportSpanBytes = 256ull * 1024ull * 1024ull;
+inline constexpr uint64_t kDccMinAlignBytes       = 256ull * 1024ull;
+inline constexpr uint64_t kDccMaxBoBytes          = 128ull * 1024ull * 1024ull;
+inline constexpr uint64_t kMaxPrivateBoAlignBytes = 2ull * 1024ull * 1024ull;
 
 /* Default-OFF opt-in gate for zero-copy host_import (WindowServer always false). */
 inline bool native_host_import_enabled(const char *env_val) {
@@ -102,6 +108,233 @@ inline bool classify_host_vm_prot(bool any_missing_read,
     }
     out_read_only = any_missing_write;
     return true;
+}
+
+inline void flush_write_combined_store_fence() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_sfence();
+#endif
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+struct HostImportSpanPlan {
+    uint64_t page_base   = 0ull;
+    uint64_t page_offset = 0ull;
+    uint64_t page_span   = 0ull;
+};
+
+inline bool plan_host_import_subpage_span(const void *ptr,
+                                          uint64_t length,
+                                          uint64_t page_size,
+                                          uint64_t max_span_bytes,
+                                          HostImportSpanPlan &out_plan,
+                                          std::string &out_error) {
+    out_plan = {};
+    if (!ptr || length == 0ull) {
+        out_error = "host_import requires non-null pointer and non-zero length";
+        return false;
+    }
+    if (page_size == 0ull || (page_size & (page_size - 1ull)) != 0ull) {
+        out_error = "host_import requires power-of-two page size";
+        return false;
+    }
+    const uint64_t cap = (max_span_bytes > 0ull)
+                             ? std::min(max_span_bytes, kMaxHostImportSpanBytes)
+                             : kMaxHostImportSpanBytes;
+    const uint64_t addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+    if (addr > UINT64_MAX - length) {
+        out_error = "host_import pointer + length overflow";
+        return false;
+    }
+    const uint64_t page_mask = page_size - 1ull;
+    const uint64_t page_base = addr & ~page_mask;
+    const uint64_t page_offset = addr - page_base;
+    if (length > UINT64_MAX - page_offset) {
+        out_error = "host_import sub-page span overflow";
+        return false;
+    }
+    const uint64_t total_unaligned = page_offset + length;
+    if (total_unaligned > UINT64_MAX - page_mask) {
+        out_error = "host_import sub-page span alignment overflow";
+        return false;
+    }
+    const uint64_t page_span = (total_unaligned + page_mask) & ~page_mask;
+    if (page_span == 0ull || page_span > cap) {
+        out_error = "host_import sub-page span exceeds 256 MiB cap";
+        return false;
+    }
+    out_plan.page_base = page_base;
+    out_plan.page_offset = page_offset;
+    out_plan.page_span = page_span;
+    return true;
+}
+
+struct HostVmRecurseEntry {
+    uint64_t addr = 0ull;
+    uint64_t size = 0ull;
+    bool readable = false;
+    bool writable = false;
+    bool is_submap = false;
+};
+
+using HostVmRecurseStepFn = bool (*)(void *ctx,
+                                     uint64_t &in_out_addr,
+                                     uint32_t &in_out_depth,
+                                     HostVmRecurseEntry &out_entry);
+
+/*
+ * Resolve leaf VM region for query_addr across nested Mach VM submaps.
+ * Always resets cur = query_addr before every depth++ descent so submap_start
+ * never hijacks the next probe iteration.
+ */
+inline bool resolve_host_vm_leaf_region(uint64_t query_addr,
+                                        uint32_t max_depth,
+                                        HostVmRecurseStepFn step,
+                                        void *ctx,
+                                        HostVmRecurseEntry &out_leaf,
+                                        std::string &out_error) {
+    out_leaf = {};
+    if (!step) {
+        out_error = "host_import VM probe callback missing";
+        return false;
+    }
+    uint32_t depth = 0u;
+    for (uint32_t iter = 0u; iter <= max_depth; ++iter) {
+        uint64_t cur = query_addr;
+        HostVmRecurseEntry ent{};
+        if (!step(ctx, cur, depth, ent) || ent.size == 0ull || ent.addr > query_addr) {
+            out_error = "host_import range contains unmapped memory";
+            return false;
+        }
+        if (ent.addr <= UINT64_MAX - ent.size && (ent.addr + ent.size) <= query_addr) {
+            out_error = "host_import range contains unmapped memory";
+            return false;
+        }
+        if (!ent.is_submap) {
+            out_leaf = ent;
+            return true;
+        }
+        if (depth >= max_depth) {
+            out_error = "host_import VM submap recursion depth exceeded";
+            return false;
+        }
+        ++depth;
+    }
+    out_error = "host_import VM submap recursion did not terminate";
+    return false;
+}
+
+inline bool probe_host_vm_range_readonly(uint64_t start_addr,
+                                         uint64_t length,
+                                         uint32_t max_depth,
+                                         HostVmRecurseStepFn step,
+                                         void *ctx,
+                                         bool &out_read_only,
+                                         std::string &out_error) {
+    out_read_only = false;
+    if (length == 0ull) {
+        out_error = "host_import requires non-zero length";
+        return false;
+    }
+    if (start_addr > UINT64_MAX - length) {
+        out_error = "host_import address range overflow";
+        return false;
+    }
+    const uint64_t end = start_addr + length;
+    uint64_t cur = start_addr;
+    bool any_missing_read = false;
+    bool any_missing_write = false;
+    while (cur < end) {
+        HostVmRecurseEntry leaf{};
+        if (!resolve_host_vm_leaf_region(cur, max_depth, step, ctx, leaf, out_error)) {
+            return false;
+        }
+        if (!leaf.readable) {
+            any_missing_read = true;
+        }
+        if (!leaf.writable) {
+            any_missing_write = true;
+        }
+        if (leaf.addr > UINT64_MAX - leaf.size) {
+            break;
+        }
+        const uint64_t next = leaf.addr + leaf.size;
+        if (next <= cur) {
+            out_error = "host_import VM region walk did not advance";
+            return false;
+        }
+        cur = next;
+    }
+    return classify_host_vm_prot(any_missing_read, any_missing_write, out_read_only, out_error);
+}
+
+inline bool compute_radeon_has_gfx12_dcc(bool is_gfx12,
+                                         uint32_t drm_minor,
+                                         bool supports_dcc_write_compress_disable) {
+    return is_gfx12 && (supports_dcc_write_compress_disable || drm_minor >= 60u);
+}
+
+struct PrivateTextureDccPlan {
+    bool     allow_dcc  = false;
+    bool     downgraded = false;
+    uint64_t alloc_size = 0ull;
+    uint64_t alignment  = 0ull;
+};
+
+/*
+ * Plan Private texture backing allocation so CB, SQ_IMG_RSRC (T#), and GPUVM PTE.DCC
+ * agree strictly: enable AMDGPU_GEM_CREATE_GFX12_DCC (>= 256 KiB alignment/size,
+ * <= 128 MiB) only for standalone non-linear Private VRAM textures when supported;
+ * downgrade cleanly and clear gfx12_dcc_enabled for mixed MTLHeap or unsupported paths.
+ */
+inline PrivateTextureDccPlan plan_private_texture_dcc_alloc(bool is_private,
+                                                            bool is_linear,
+                                                            bool layout_requests_dcc,
+                                                            bool device_has_gfx12_dcc,
+                                                            bool heap_suballocated,
+                                                            uint64_t raw_size_bytes,
+                                                            uint64_t base_align) {
+    PrivateTextureDccPlan plan{};
+    const uint64_t safe_base_align =
+        (base_align >= kPageBytes && (base_align & (base_align - 1ull)) == 0ull)
+            ? base_align
+            : kPageBytes;
+    const uint64_t page_size_floor = (raw_size_bytes > kPageBytes) ? raw_size_bytes : kPageBytes;
+    const uint64_t default_size =
+        (page_size_floor <= UINT64_MAX - (kPageBytes - 1ull))
+            ? ((page_size_floor + (kPageBytes - 1ull)) & ~(kPageBytes - 1ull))
+            : 0ull;
+    plan.alloc_size = default_size;
+    plan.alignment = safe_base_align;
+
+    if (heap_suballocated || !is_private || is_linear || !layout_requests_dcc) {
+        plan.allow_dcc = false;
+        plan.downgraded = layout_requests_dcc;
+        return plan;
+    }
+    if (!device_has_gfx12_dcc || raw_size_bytes == 0ull) {
+        plan.allow_dcc = false;
+        plan.downgraded = true;
+        return plan;
+    }
+    const uint64_t eff_align = std::max(safe_base_align, kDccMinAlignBytes);
+    if (eff_align > kMaxPrivateBoAlignBytes ||
+        page_size_floor > UINT64_MAX - (kDccMinAlignBytes - 1ull)) {
+        plan.allow_dcc = false;
+        plan.downgraded = true;
+        return plan;
+    }
+    const uint64_t dcc_size = (page_size_floor + (kDccMinAlignBytes - 1ull)) & ~(kDccMinAlignBytes - 1ull);
+    if (dcc_size == 0ull || dcc_size > kDccMaxBoBytes) {
+        plan.allow_dcc = false;
+        plan.downgraded = true;
+        return plan;
+    }
+    plan.allow_dcc = true;
+    plan.downgraded = false;
+    plan.alloc_size = dcc_size;
+    plan.alignment = eff_align;
+    return plan;
 }
 
 enum class BarClass : uint8_t {
@@ -196,8 +429,9 @@ struct NativeBo {
     MemDomain domain      = MemDomain::None;
     uint64_t  vm_flags    = 0;
     uint64_t  owner_id    = 0;
-    bool      cpu_mapped  = false;
-    bool      zeroed      = false;
+    bool      cpu_mapped    = false;
+    bool      zeroed        = false;
+    bool      has_gfx12_dcc = false;
 };
 
 /*

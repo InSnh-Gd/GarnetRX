@@ -43,6 +43,9 @@ struct NativeBuffer {
     bool     is_vram = false;
     bool     is_host_import = false;
     bool     is_read_only = false;
+    bool     has_gfx12_dcc = false;
+    uint64_t mapped_va = 0ull;
+    uint64_t mapped_size = 0ull;
 };
 
 struct NativeFuncConstBinding {
@@ -319,6 +322,7 @@ public:
 
     const gm_native_gpu_profile_t &gpu_profile() const { return gpu_profile_; }
     const struct radeon_info *radeon_info() const;
+    bool device_has_gfx12_dcc() const;
     const std::string &marketing_name() const { return marketing_name_; }
     uint64_t zero_page_va() const { return zero_page_bo_.gpu_va; }
     bool is_initialized() const { return initialized_; }
@@ -336,7 +340,8 @@ public:
     /* Allocate a GPU-private VRAM buffer (no CPU mapping) matching MTLResourceStorageModePrivate. */
     bool alloc_private_buffer(uint64_t size_bytes, NativeBuffer &out_buf, std::string &out_error);
     bool alloc_private_buffer_aligned(uint64_t size_bytes, uint64_t alignment,
-                                      NativeBuffer &out_buf, std::string &out_error);
+                                      NativeBuffer &out_buf, std::string &out_error,
+                                      bool allow_dcc = false);
     /* Zero-copy import of page-aligned user memory via ac_drm_create_bo_from_user_mem. */
     bool import_host_buffer(void *user_ptr, uint64_t size_bytes, bool read_only,
                             NativeBuffer &out_buf, std::string &out_error);
@@ -577,7 +582,8 @@ private:
                            uint64_t alignment,
                            bool cpu_map,
                            NativeBuffer &out_buf,
-                           std::string &out_error);
+                           std::string &out_error,
+                           uint64_t bo_create_flags = 0ull);
     void free_internal_bo(NativeBuffer &buf);
 };
 

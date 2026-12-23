@@ -13,6 +13,7 @@
 
 #include "gm_mesa_gfx_bridge.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -48,7 +49,9 @@ __attribute__((visibility("hidden")))
 const gm::native::mtl::CachedMetaGfxPipeline * _Nullable get_clear_meta_pipeline(
     gm::native::mtl::GarnetDeviceCore &core,
     enum radeon_family family,
-    GmColorAttachmentFormat color_fmt,
+    uint8_t color_rt_mask,
+    const std::array<GmColorAttachmentFormat, kGmGfx12MaxColorTargets> &color_fmts,
+    bool clear_depth,
     std::string &out_error);
 
 __attribute__((visibility("hidden")))
@@ -57,6 +60,12 @@ const gm::native::mtl::CachedMetaGfxPipeline * _Nullable get_resolve_meta_pipeli
     enum radeon_family family,
     uint32_t sample_count,
     GmColorAttachmentFormat color_fmt,
+    std::string &out_error);
+
+__attribute__((visibility("hidden")))
+const gm::native::mtl::CachedMetaGfxPipeline * _Nullable get_stencil_clear_vs_pipeline(
+    gm::native::mtl::GarnetDeviceCore &core,
+    enum radeon_family family,
     std::string &out_error);
 
 } // namespace gm::native::render_detail
