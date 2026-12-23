@@ -1768,9 +1768,29 @@ inline BootConsolePlan planBootConsole(uint64_t bar0Phys, uint64_t bar0Size,
 }
 
 // DML2.1 stream normalization helpers (HDMI-primary, ultrawide 3440x1440, upscaled modes).
-constexpr uint32_t dmlAlignedPitchPixels(uint32_t pitchPx, uint32_t width) {
+struct ModesetSurfaceHint {
+	uint8_t srcBytesPerPixel = 4u;
+	uint8_t swizzleMode      = 0u; // 0 = SW_LINEAR, 3 = SW_64KB_2D
+	bool    dccEnable        = false;
+};
+
+constexpr ModesetSurfaceHint resolve_modeset_dml_surface(uint8_t queriedBpp,
+                                                         uint8_t queriedSwizzle,
+                                                         bool queriedDcc) {
+	ModesetSurfaceHint out {};
+	out.srcBytesPerPixel = (queriedBpp == 8u) ? 8u : 4u;
+	if (queriedSwizzle == 3u) {
+		out.swizzleMode = 3u;
+		out.dccEnable   = queriedDcc;
+	}
+	return out;
+}
+
+constexpr uint32_t dmlAlignedPitchPixels(uint32_t pitchPx, uint32_t width,
+                                         uint8_t swizzleMode = 0u) {
 	const uint32_t base = (pitchPx >= width) ? pitchPx : width;
-	return (base + 31u) & ~31u;
+	const uint32_t alignMask = (swizzleMode == 3u) ? 127u : 31u;
+	return (base + alignMask) & ~alignMask;
 }
 
 constexpr uint8_t dmlStreamLanes(bool isDp, uint8_t lanes) {

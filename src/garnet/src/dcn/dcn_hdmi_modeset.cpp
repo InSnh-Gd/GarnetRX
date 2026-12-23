@@ -4,6 +4,7 @@
 #include "dcn_hdmi_modeset.h"
 #include "dcn_internal.hpp"
 #include "dcn41_i2c_aux_xfer.hpp"
+#include "amd/amdgpu_smu.h"
 
 namespace rdna4dcn {
 namespace {
@@ -809,6 +810,7 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     const uint32_t resolvedDpRefClkHz =
         rdna4hdmiauto::resolve_dpref_clk_hz(pllReq, dpRefDfs, dtoMod);
 
+    amdgpu::ScopedDfCstateGuard dfCstateGuard(drv->deviceContext());
     ScopedHdmiDdcModesetGuard ddcModesetGuard(route.ddcLine);
     HdmiLeaseHolder lease;
     HdmiAuditTag audit {

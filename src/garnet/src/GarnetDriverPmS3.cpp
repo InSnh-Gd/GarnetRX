@@ -977,6 +977,7 @@ IOReturn GarnetDriver::performS3Resume() {
             bringup.smu.sleepPending   = false;
             bringup.smu.wakeUnverified = false;
             amdgpu::gfxoff_sync_dev_state_locked(devCtx, bringup.smu);
+            (void)amdgpu::smu_df_cstate_reapply_after_s3_resume(devCtx);
         }
     }
 

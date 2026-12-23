@@ -729,13 +729,13 @@ void sync_vcn_perf_hints(BringupContext &ctx, bool forceRestore) {
     kern_return_t dclkKr = kIOReturnSuccess;
     kern_return_t vclkKr = kIOReturnSuccess;
     if (!act.df_cstate_allow) {
-        if (act.send_df_cstate) dfKr = smu_set_external_client_df_cstate_allow(*ctx.dev, false);
+        if (act.send_df_cstate) dfKr = smu_df_cstate_set_client(ctx.dev, rdna4dfcstate::Client::Vcn, true);
         if (act.send_dclk0_min) dclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::DCLK_0, act.dclk0_min_mhz, 0u);
         if (act.send_vclk0_min) vclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::VCLK_0, act.vclk0_min_mhz, 0u);
     } else {
         if (act.send_vclk0_min) vclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::VCLK_0, 0u, 0u);
         if (act.send_dclk0_min) dclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::DCLK_0, 0u, 0u);
-        if (act.send_df_cstate) dfKr = smu_set_external_client_df_cstate_allow(*ctx.dev, true);
+        if (act.send_df_cstate) dfKr = smu_df_cstate_set_client(ctx.dev, rdna4dfcstate::Client::Vcn, false);
     }
     garnet_vcn_perf_hint_commit_v2(&video.perfHint, act,
                                    dfKr == kIOReturnSuccess ? 1 : 0,

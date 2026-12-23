@@ -585,12 +585,15 @@ bool run_hardware_probe(uint32_t headIndex, HeadSlot &h) {
         const bool fb62 = h.ddc.muteFallbackToVol62;
         IOLockUnlock(lk);
 
-        if (verified) {
+        if (verified && !sawTransient) {
             DDCLOG("head %u probe verified: brightness=%u contrast=%u volume=%u mute=%u(fb62=%u)",
                    headIndex, br ? 1u : 0u, ct ? 1u : 0u, sv ? 1u : 0u, mt ? 1u : 0u, fb62 ? 1u : 0u);
         } else if (retryScheduled) {
             DDCLOG("head %u probe deferred (preempt=%u, retry %u/%u in %u ms)",
                    headIndex, sawTransient ? 1u : 0u, retryAttempt, rdna4ddc::kProbeRetryMax, retryDelayMs);
+        } else if (sawTransient) {
+            DDCLOG("head %u probe interrupted (preempt=1, verified=%u)",
+                   headIndex, verified ? 1u : 0u);
         } else {
             DDCLOG("head %u probe: no verified DDC/CI VCPs (fail-closed, zero params published)", headIndex);
         }

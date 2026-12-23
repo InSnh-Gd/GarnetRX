@@ -2994,6 +2994,35 @@ int main() {
 		       "non-EDID ModeTable falls back to console dimensions while excluding rotation");
 	}
 
+	{
+		// Primary modeset DML2.1 surface hint preserves live SW_64KB_2D tiling + Inline DCC + 8-BPP,
+		// and fails closed to SW_LINEAR without DCC for linear or unknown swizzle modes.
+		const ModesetSurfaceHint tiledDcc = resolve_modeset_dml_surface(4u, 3u, true);
+		expect(tiledDcc.srcBytesPerPixel == 4u && tiledDcc.swizzleMode == 3u && tiledDcc.dccEnable,
+		       "resolve_modeset_dml_surface preserves 4-BPP SW_64KB_2D + Inline DCC");
+
+		const ModesetSurfaceHint tiledFp16 = resolve_modeset_dml_surface(8u, 3u, false);
+		expect(tiledFp16.srcBytesPerPixel == 8u && tiledFp16.swizzleMode == 3u && !tiledFp16.dccEnable,
+		       "resolve_modeset_dml_surface preserves 8-BPP FP16 SW_64KB_2D without DCC");
+
+		const ModesetSurfaceHint linearRejectDcc = resolve_modeset_dml_surface(4u, 0u, true);
+		expect(linearRejectDcc.srcBytesPerPixel == 4u && linearRejectDcc.swizzleMode == 0u &&
+		       !linearRejectDcc.dccEnable,
+		       "resolve_modeset_dml_surface clears dccEnable on SW_LINEAR");
+
+		const ModesetSurfaceHint invalidSw = resolve_modeset_dml_surface(0u, 7u, true);
+		expect(invalidSw.srcBytesPerPixel == 4u && invalidSw.swizzleMode == 0u && !invalidSw.dccEnable,
+		       "resolve_modeset_dml_surface falls back to 4-BPP SW_LINEAR on invalid swizzle");
+
+		expect(dmlAlignedPitchPixels(1920u, 1920u, 0u) == 1920u,
+		       "dmlAlignedPitchPixels aligns SW_LINEAR to 32 px");
+		expect(dmlAlignedPitchPixels(1920u, 1920u, 3u) == 1920u,
+		       "dmlAlignedPitchPixels keeps 128-aligned 1920 px for SW_64KB_2D");
+		expect(dmlAlignedPitchPixels(2560u, 2560u, 3u) == 2560u &&
+		       dmlAlignedPitchPixels(3440u, 3440u, 3u) == 3456u,
+		       "dmlAlignedPitchPixels aligns SW_64KB_2D to 128 px");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

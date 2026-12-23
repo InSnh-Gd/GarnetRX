@@ -706,10 +706,108 @@ kern_return_t smu_set_workload_mask(const DeviceContext &dev, uint32_t mask) {
     return compute_power_send_video_mask(dev, mask);
 }
 
+namespace {
+rdna4dfcstate::State gDfCstate {};
+} // namespace
+
 kern_return_t smu_set_external_client_df_cstate_allow(const DeviceContext &dev, bool allow) {
     if (!dev.smuOnline) return kIOReturnNotReady;
     return smu_send_msg_with_param(dev, PPSMC::SetExternalClientDfCstateAllow,
                                    allow ? 1u : 0u, nullptr);
+}
+
+kern_return_t smu_df_cstate_acquire(const DeviceContext &dev) {
+    if (!dev.smuOnline) return kIOReturnNotReady;
+    SmuSeq seq;
+    if (!seq.held) return kIOReturnNoResources;
+    const rdna4dfcstate::Action act = gDfCstate.acquire_scoped();
+    if (act == rdna4dfcstate::Action::Disallow) {
+        const kern_return_t kr = smu_set_external_client_df_cstate_allow(dev, false);
+        if (kr != kIOReturnSuccess) {
+            gDfCstate.rollback_acquire_scoped();
+            return kr;
+        }
+        gDfCstate.commit_disallow();
+    }
+    return kIOReturnSuccess;
+}
+
+kern_return_t smu_df_cstate_release(const DeviceContext &dev) {
+    SmuSeq seq;
+    if (!seq.held) return kIOReturnNoResources;
+    const rdna4dfcstate::Action act = gDfCstate.release_scoped();
+    if (act == rdna4dfcstate::Action::Allow) {
+        if (!dev.smuOnline) {
+            gDfCstate.on_hw_reset();
+            return kIOReturnNotReady;
+        }
+        const kern_return_t kr = smu_set_external_client_df_cstate_allow(dev, true);
+        if (kr == kIOReturnSuccess) {
+            gDfCstate.commit_allow();
+        }
+        return kr;
+    }
+    return kIOReturnSuccess;
+}
+
+kern_return_t smu_df_cstate_set_client(const DeviceContext *dev, rdna4dfcstate::Client client, bool hold) {
+    SmuSeq seq;
+    if (!seq.held) return kIOReturnNoResources;
+    const rdna4dfcstate::Action act = gDfCstate.set_client(client, hold);
+    if (act == rdna4dfcstate::Action::Disallow) {
+        if (!dev || !dev->smuOnline) return kIOReturnNotReady;
+        const kern_return_t kr = smu_set_external_client_df_cstate_allow(*dev, false);
+        if (kr == kIOReturnSuccess) {
+            gDfCstate.commit_disallow();
+        }
+        return kr;
+    }
+    if (act == rdna4dfcstate::Action::Allow) {
+        if (!dev || !dev->smuOnline) {
+            gDfCstate.on_hw_reset();
+            return kIOReturnNotReady;
+        }
+        const kern_return_t kr = smu_set_external_client_df_cstate_allow(*dev, true);
+        if (kr == kIOReturnSuccess) {
+            gDfCstate.commit_allow();
+        }
+        return kr;
+    }
+    return kIOReturnSuccess;
+}
+
+kern_return_t smu_df_cstate_reapply_after_s3_resume(const DeviceContext &dev) {
+    SmuSeq seq;
+    if (!seq.held) return kIOReturnNoResources;
+    const rdna4dfcstate::Action act = gDfCstate.reapply_after_s3_resume();
+    if (act == rdna4dfcstate::Action::Disallow) {
+        if (!dev.smuOnline) return kIOReturnNotReady;
+        const kern_return_t kr = smu_set_external_client_df_cstate_allow(dev, false);
+        if (kr == kIOReturnSuccess) {
+            gDfCstate.commit_disallow();
+        }
+        return kr;
+    }
+    return kIOReturnSuccess;
+}
+
+void smu_df_cstate_on_hw_reset() {
+    SmuSeq seq;
+    if (!seq.held) return;
+    gDfCstate.on_hw_reset();
+}
+
+ScopedDfCstateGuard::ScopedDfCstateGuard(const DeviceContext *dev, bool active)
+    : dev_(active ? dev : nullptr) {
+    if (!dev_) return;
+    status_ = smu_df_cstate_acquire(*dev_);
+    acquired_ = (status_ == kIOReturnSuccess);
+}
+
+ScopedDfCstateGuard::~ScopedDfCstateGuard() {
+    if (acquired_ && dev_) {
+        (void)smu_df_cstate_release(*dev_);
+    }
 }
 
 kern_return_t smu_read_metrics(const DeviceContext &dev, SmuMetricsResult *out) {

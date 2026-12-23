@@ -1332,6 +1332,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 rdna4dcn::dcn_dal_refresh_clock_snapshot(drv, &dml->clocks) &&
                 rdna4dml::prepareSoc(asic->id, dml->board, dml->clocks,
                                      rdna4dml::PowerSource::AC, dml->input.soc)) {
+                const rdna4fbprimary::ModesetSurfaceHint surfHint =
+                    rdna4fbprimary::resolve_modeset_dml_surface(
+                        rdna4dcn::dispQueryPipeBppDml(0u),
+                        rdna4dcn::dispQueryPipeSwizzleDml(0u),
+                        rdna4dcn::dispQueryPipeDccDml(0u));
                 dml->input.count = 1u;
                 dml->input.enableFams2 = false;
                 dml->input.enableSubVp = false;
@@ -1345,7 +1350,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 st.vFront  = timing.vSyncOffset;
                 st.vSync   = timing.vSyncWidth;
                 st.pixelKHz = static_cast<uint32_t>((timing.pixelClockHz + 500ull) / 1000ull);
-                st.pitchPixels = rdna4fbprimary::dmlAlignedPitchPixels(targetPitchPixels, timing.width);
+                st.srcBytesPerPixel = surfHint.srcBytesPerPixel;
+                st.swizzleMode      = surfHint.swizzleMode;
+                st.dccEnable        = surfHint.dccEnable;
+                st.pitchPixels = rdna4fbprimary::dmlAlignedPitchPixels(
+                    targetPitchPixels, timing.width, surfHint.swizzleMode);
                 if (fActiveOutput.isDp) {
                     st.link = dp_rate_to_dml_link(prePlan.targetLinkRate);
                     st.bpc = prePlan.bpc ? prePlan.bpc : 8u;
@@ -1366,6 +1375,16 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 st.cursorWidth = 64u;
                 dmlSolved = rdna4dml::solve(dml->input, dml->result) &&
                             dml->result.streams[0].mainHubpRegs[0].valid;
+                if (!dmlSolved && (surfHint.swizzleMode != 0u || surfHint.srcBytesPerPixel != 4u)) {
+                    // Fail closed to SW_LINEAR 4-BPP if the live tiled/DCC solve fails.
+                    st.srcBytesPerPixel = 4u;
+                    st.swizzleMode      = 0u;
+                    st.dccEnable        = false;
+                    st.pitchPixels      = rdna4fbprimary::dmlAlignedPitchPixels(targetPitchPixels, timing.width);
+                    dml->result         = {};
+                    dmlSolved = rdna4dml::solve(dml->input, dml->result) &&
+                                dml->result.streams[0].mainHubpRegs[0].valid;
+                }
             }
         }
         if (!fActiveOutput.isDp && !dmlSolved) {
@@ -1418,6 +1437,22 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         return kIOReturnError;
     }
 
+    // Hold DF C-state disallow and GFXOFF wake guards strictly outside modeLease
+    // so SMU/DF/GC power transitions cannot race OTG VUPDATE or nest SmuSeq inside a display lease.
+    auto *devCtx = drv->deviceContext();
+    if (!devCtx) {
+        if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
+        drv->release();
+        return kIOReturnNotReady;
+    }
+    // Keep drv retained until after dfCstateGuard and gfxOffGuard destruct.
+    struct DrvHold {
+        GarnetDriver *d;
+        ~DrvHold() { if (d) d->release(); }
+    } drvHold { drv };
+    amdgpu::ScopedDfCstateGuard dfCstateGuard(devCtx);
+    amdgpu::ScopedGfxOffGuard gfxOffGuard(*devCtx);
+
     // Hold display transition guard across the entire modeset while yielding the exclusive
     // display lease across >=1 ms link-training/poll sleeps (matching sec_dp_delay_us) so
     // IH VBL/HPD ACKs and secondary fast-txns are never stalled, yet DisplayPipe
@@ -1426,7 +1461,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     PrimaryLeaseHolder modeLease(getRegistryEntryID());
     if (!modeLease.ensure()) {
         if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
-        drv->release();
         return kIOReturnBusy;
     }
 
@@ -1728,7 +1762,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     }
 
     garnet_ddc_on_modeset_complete(0u);
-    drv->release();
     return rc;
 }
 

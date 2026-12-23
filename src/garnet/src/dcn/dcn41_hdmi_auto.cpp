@@ -24,6 +24,7 @@
 #include "primary_fb_pure.h"
 #include "GarnetDisplayNub.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
+#include "amd/amdgpu_smu.h"
 #include "amd/native_disp.h"
 #include "amd/smu_dal.h"
 #include "dp_edid_aux.h"
@@ -128,6 +129,19 @@ uint32_t count_active_slots_locked() {
 		if (gActiveSlots[i].active) ++n;
 	}
 	return n;
+}
+
+// Keep DF C-state disallowed while any secondary display pipe is active (>1 pipe total).
+// Always call strictly outside gAutoLock and display leases.
+void sync_secondary_df_cstate_hold(GarnetDriver *owner) {
+	bool wantHold = false;
+	if (gAutoLock) {
+		IOLockLock(gAutoLock);
+		wantHold = (count_active_slots_locked() > 0u);
+		IOLockUnlock(gAutoLock);
+	}
+	const amdgpu::DeviceContext *dev = owner ? owner->deviceContext() : nullptr;
+	(void)amdgpu::smu_df_cstate_set_client(dev, rdna4dfcstate::Client::SecondaryDisplay, wantHold);
 }
 
 bool find_active_slot_by_hpd_locked(uint32_t hpd, uint32_t *slotIdxOut = nullptr) {
@@ -767,6 +781,8 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 	if (tearCount > 0u && owner && !wait_display_transition_idle()) {
 		RDNA4LOG("multi-display: teardown_secondary_slots proceeding while primary transition busy/stopped");
 	}
+	amdgpu::ScopedDfCstateGuard tearDfCstateGuard(
+	    (tearCount > 0u && owner) ? owner->deviceContext() : nullptr);
 	bool anyNubQuiesced = false;
 	uint32_t deferredNotify[kMaxSecondarySlots] {};
 	uint32_t deferredNotifyCount = 0u;
@@ -844,6 +860,7 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 	for (uint32_t i = 0u; i < deferredNotifyCount; ++i) {
 		GarnetDisplayNub::notifyConnectChange(deferredNotify[i]);
 	}
+	sync_secondary_df_cstate_hold(owner);
 	if (!forPowerEvent && tearCount > 0u && owner && !owner->s3SuspendedOrQuarantined() &&
 	    !garnet_primary_fb_transitions_blocked() && !displayTransitionBusy()) {
 		if (const auto *dev = owner->deviceContext()) {
@@ -1155,6 +1172,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		return rdna4hdmiauto::Reason::Busy;
 	}
 
+	amdgpu::ScopedDfCstateGuard dfCstateGuard(owner ? owner->deviceContext() : nullptr);
 	SecondaryModesetHpdGuard hpdGuard(route.hpd);
 	uint8_t trainedRate = mode.dpLinkRate;
 	bool linkIsFrl = false;
@@ -2163,6 +2181,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 				gActiveSlots[dispIdx - 1u] = slot;
 				sync_owned_resource_masks_locked();
 				IOLockUnlock(gAutoLock);
+				sync_secondary_df_cstate_hold(owner);
 
 				if (activeSnapCount < kMaxSecondarySlots) {
 					activeSnap[activeSnapCount++] = slot;
@@ -3373,6 +3392,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		return false;
 	}
 
+	amdgpu::ScopedDfCstateGuard dfCstateGuard(owner->deviceContext());
 	SecondaryModesetHpdGuard hpdGuard(sl.route.hpd);
 
 	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
@@ -4686,6 +4706,7 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		    displayTransitionBusy()) {
 			break;
 		}
+		amdgpu::ScopedDfCstateGuard dmlDfCstateGuard(owner->deviceContext());
 		SecDpLeaseHolder lease;
 		if (!lease.ensure()) {
 			// Transient display-lease contention: do not permanently memoize failure so the
@@ -5241,6 +5262,7 @@ void autoSecondaryShutdown() {
 		sync_owned_resource_masks_locked();
 		IOLockUnlock(gAutoLock);
 	}
+	sync_secondary_df_cstate_hold(nullptr);
 	GarnetDisplayNub::shutdownAll();
 	teardownAllSecondaryPlanes(nullptr);
 }
