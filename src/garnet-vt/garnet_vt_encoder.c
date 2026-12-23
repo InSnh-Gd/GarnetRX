@@ -1175,6 +1175,34 @@ static bool describe_encode_pixel_locked(struct encoder *state, CVPixelBufferRef
     return described;
 }
 
+/*
+ * Called with the lock held after a failure. Gives every frame the reorder path still owes its one callback, after
+ * the frames already on the hardware, and drops the lock around each call. An invalidated session gets none.
+ */
+static void abandon_reorder_locked(struct encoder *state, const struct garnet_vt_reorder_job *jobs, uint32_t firstJob,
+                                   uint32_t jobCount, OSStatus error) {
+    void *frames[GARNET_VT_REORDER_MAX_ABANDON];
+    const uint32_t count = garnet_vt_reorder_abandon(&state->reorder, jobs, firstJob, jobCount, frames);
+    state->poisoned = true; /* The queue assumed these pictures exist; nothing later can predict from them. */
+    release_pending_reorder(state);
+    if (!count) return;
+
+    const bool onEmitThread = state->emitting && pthread_equal(state->emitThread, pthread_self());
+    while (!onEmitThread && state->pendingAsyncTasks > 0 && !state->invalidated)
+        pthread_cond_wait(&state->emitCond, &state->lock);
+
+    for (uint32_t i = 0; i < count && !state->invalidated && state->output; ++i) {
+        const encoder_session output = state->output;
+        state->emitting = true;
+        state->emitThread = pthread_self();
+        pthread_mutex_unlock(&state->lock);
+        (void)emit_encoded(output, (encoder_frame)frames[i], error, 0, NULL);
+        pthread_mutex_lock(&state->lock);
+        state->emitting = onEmitThread;
+        pthread_cond_broadcast(&state->emitCond);
+    }
+}
+
 /* Called with state->lock held, !state->poisoned; returns with state->lock unlocked. */
 static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                                  struct garnet_vt_reorder_job *jobs, uint32_t jobCount) {
@@ -1185,7 +1213,8 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
     CFRetain((CFTypeRef)object);
 
     OSStatus status = noErr;
-    for (uint32_t i = 0; i < jobCount; ++i) {
+    uint32_t i = 0; /* On a break, the first job whose frame has not been delivered. */
+    for (; i < jobCount; ++i) {
         struct garnet_vt_reorder_job *job = &jobs[i];
         const CMTime jobPts = CMTimeMake(job->input.pts.value, job->input.pts.timescale);
         const CMTime jobDur = job->input.duration.timescale > 0
@@ -1225,6 +1254,7 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
             if (emitStatus) {
                 state->poisoned = true;
                 status = emitStatus;
+                ++i;
                 break;
             }
             ++state->framesSinceKey;
@@ -1413,7 +1443,8 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
             jobs[j].input.image = NULL;
         }
     }
-    if (state->poisoned) release_pending_reorder(state);
+    if (status != noErr || state->poisoned)
+        abandon_reorder_locked(state, jobs, i, jobCount, status != noErr ? status : kVTVideoEncoderMalfunctionErr);
     if (status != noErr) VT_LOG("GARNET_VT enc reorder fail st=%d poisoned=%d\n", (int)status, (int)state->poisoned);
     pthread_mutex_unlock(&state->lock);
     CFRelease((CFTypeRef)object);
@@ -1439,6 +1470,8 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
         return kVTVideoEncoderMalfunctionErr;
     }
     if (state->poisoned || state->invalidated) {
+        /* A hardware failure can poison the session while frames still wait in the reorder queue. */
+        if (state->poisoned) abandon_reorder_locked(state, NULL, 0, 0, kVTVideoEncoderMalfunctionErr);
         pthread_mutex_unlock(&state->lock);
         return kVTVideoEncoderMalfunctionErr;
     }
@@ -1493,7 +1526,9 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
             pthread_mutex_unlock(&state->lock);
             return noErr;
         }
-        return run_reorder_jobs(object, state, jobs, jobCount);
+        /* The queue has taken the frame, so its outcome arrives through the callback only. */
+        (void)run_reorder_jobs(object, state, jobs, jobCount);
+        return noErr;
     }
 
     const bool needEmpty = garnet_vt_ring_has_inflight_staging(&state->ring);
@@ -1610,6 +1645,7 @@ static OSStatus complete_encoder(CMBaseObjectRef object, CMTime time) {
     if (!state) return kVTParameterErr;
     pthread_mutex_lock(&state->lock);
     if (state->poisoned) {
+        abandon_reorder_locked(state, NULL, 0, 0, kVTVideoEncoderMalfunctionErr);
         pthread_mutex_unlock(&state->lock);
         return kVTVideoEncoderMalfunctionErr;
     }

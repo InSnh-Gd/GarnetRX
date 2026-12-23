@@ -3851,6 +3851,46 @@ static void test_av1_reserved_obus_are_ignored(void) {
     }
 }
 
+/* Whichever job fails, every accepted frame is delivered exactly once: encoded, or abandoned with an error. */
+static void test_reorder_failure_delivers_every_frame_once(void) {
+    static const uint32_t codecs[] = {'avc1', 'hvc1', 'av01'};
+    for (size_t c = 0; c < 3; ++c) {
+        for (uint32_t maxB = 1; maxB <= GARNET_VT_REORDER_MAX_B; ++maxB) {
+            for (unsigned failAt = 0; failAt < 24; ++failAt) {
+                struct garnet_vt_reorder_queue q;
+                assert(garnet_vt_reorder_init(&q, codecs[c], maxB));
+                unsigned delivered[13] = {0}, pushed = 0, jobIndex = 0;
+                bool failed = false;
+                for (unsigned step = 1; step <= 13 && !failed; ++step) {
+                    struct garnet_vt_reorder_job jobs[GARNET_VT_REORDER_MAX_EMIT];
+                    uint32_t jobCount = 0;
+                    if (step <= 12) {
+                        const struct garnet_vt_reorder_input input = {
+                            .frame = (void *)(uintptr_t)step,
+                            .pts = {step, 60}, .duration = {1, 60}, .forceKey = step == 8,
+                        };
+                        assert(garnet_vt_reorder_push(&q, &input, jobs, &jobCount));
+                        pushed = step;
+                    } else {
+                        garnet_vt_reorder_flush(&q, jobs, &jobCount);
+                    }
+                    for (uint32_t i = 0; i < jobCount && !failed; ++i, ++jobIndex) {
+                        if (jobIndex == failAt) {
+                            void *frames[GARNET_VT_REORDER_MAX_ABANDON];
+                            const uint32_t count = garnet_vt_reorder_abandon(&q, jobs, i, jobCount, frames);
+                            for (uint32_t k = 0; k < count; ++k) ++delivered[(uintptr_t)frames[k]];
+                            failed = true;
+                        } else if (!jobs[i].av1HiddenAltref) {
+                            ++delivered[(uintptr_t)jobs[i].input.frame];
+                        }
+                    }
+                }
+                for (unsigned frame = 1; frame <= pushed; ++frame) assert(delivered[frame] == 1);
+            }
+        }
+    }
+}
+
 int main(void) {
     test_h264_vui_hrd_and_scaling();
     puts("PASS 1/12 H.264 VUI HRD and custom scaling matrices");
@@ -3885,6 +3925,8 @@ int main(void) {
     puts("PASS 15/15 Reserved, unspecified and enhancement-layer NAL units are ignored");
     test_av1_reserved_obus_are_ignored();
     puts("PASS 16/16 Reserved AV1 OBU types are ignored");
-    puts("ALL 16/16 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
+    test_reorder_failure_delivers_every_frame_once();
+    puts("PASS 17/17 A failed reorder job delivers every accepted frame exactly once");
+    puts("ALL 17/17 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
     return 0;
 }
