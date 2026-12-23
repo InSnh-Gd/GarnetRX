@@ -34,6 +34,7 @@
 #include <mach/mach_vm.h>
 #endif
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -278,6 +279,90 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
 } // namespace gm::native::objc_detail
 
 namespace gm::native::mtl {
+
+static gm::native::NativeIsaDiskCache *ensure_disk_cache_locked(GarnetDeviceCore &core, bool isWs) {
+    /* Caller holds core.diskCacheMutex. */
+    if (!gm::native::native_disk_cache_ready(isWs, std::getenv("GARNET_NATIVE_DISK_CACHE"))) {
+        return nullptr;
+    }
+    if (core.diskCacheInitDone) {
+        return (core.diskCache && core.diskCache->is_initialized()) ? core.diskCache.get() : nullptr;
+    }
+    core.diskCacheInitDone = true;
+
+    std::string rootDir;
+    const char *envDir = std::getenv("GARNET_NATIVE_DISK_CACHE_DIR");
+    if (envDir && envDir[0] != '\0') {
+        rootDir = envDir;
+    } else {
+        NSArray<NSString *> *paths =
+            NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        if (paths.count > 0 && paths[0].length > 0) {
+            NSString *p = [paths[0] stringByAppendingPathComponent:@"org.garnet.metal.native"];
+            if (p.UTF8String) rootDir = p.UTF8String;
+        }
+    }
+    if (rootDir.empty()) {
+        return nullptr;
+    }
+
+    NSBundle *mainBundle = [NSBundle mainBundle];
+    const char *bid = (mainBundle.bundleIdentifier.UTF8String && mainBundle.bundleIdentifier.length > 0)
+                          ? mainBundle.bundleIdentifier.UTF8String
+                          : "unknown.bundle";
+    const char *exePath = (mainBundle.executablePath.UTF8String && mainBundle.executablePath.length > 0)
+                              ? mainBundle.executablePath.UTF8String
+                              : "unknown.exe";
+    /* shortcut: derive identity from executable path + uid until Security.framework
+     * is linked for SecCodeCopySelf code-signature identity hashing. */
+    const std::string identity = std::string(exePath) + "|uid=" + std::to_string(static_cast<unsigned long>(::getuid()));
+
+    auto cache = std::make_unique<gm::native::NativeIsaDiskCache>();
+    std::string err;
+    if (!cache->init(rootDir, bid, identity, err)) {
+        return nullptr;
+    }
+    core.diskCache = std::move(cache);
+    return core.diskCache.get();
+}
+
+static bool build_compute_disk_cache_key(const std::shared_ptr<GarnetDeviceCore> &core,
+                                         GarnetNativeFunction *function,
+                                         NSData *bc,
+                                         NSString *entry,
+                                         const uint32_t ls[3],
+                                         bool partial,
+                                         bool rtSidecar,
+                                         gm::native::ba::ArchiveEnv &outEnv,
+                                         gm::native::Sha256Digest &outKey) {
+    if (!core || !function || !bc || bc.length == 0 || !entry || entry.length == 0) {
+        return false;
+    }
+    if (![GarnetNativeBinaryArchive gmArchiveEnvForCore:core outEnv:outEnv error:nil]) {
+        return false;
+    }
+    gm::native::IsaCacheKeyInput in;
+    in.air_bitcode = static_cast<const uint8_t *>(bc.bytes);
+    in.air_bitcode_size = static_cast<size_t>(bc.length);
+    in.function_name = entry.UTF8String ?: "";
+    in.gfx_level = outEnv.gfx_level;
+    in.compiler_info_digest = outEnv.compiler_info_digest;
+    in.mesa_commit = outEnv.mesa_commit;
+    in.garnet_abi_version = outEnv.garnet_abi_version;
+    const auto &fcs = [function gmFuncConstants];
+    in.function_constants.reserve(fcs.size());
+    for (const auto &b : fcs) {
+        gm::native::FunctionConstantEntry fe;
+        fe.index = b.index;
+        fe.type = b.type;
+        const size_t n = std::min<size_t>(b.size, sizeof(b.data));
+        fe.data.assign(b.data, b.data + n);
+        in.function_constants.push_back(std::move(fe));
+    }
+    const gm::native::Sha256Digest baseKey = gm::native::compute_isa_cache_key(in);
+    outKey = gm::native::derive_compute_variant_cache_key(baseKey, ls, partial, false, rtSidecar);
+    return true;
+}
 
 GarnetDeviceCore::~GarnetDeviceCore() {
     if (stagingRingBO.gpu_va != 0ull && runner) {
@@ -1455,40 +1540,144 @@ supportIndirectCommandBuffers:supportIcb
 
     gm::native::NativeCompiledKernel compiled;
     std::string err;
-    {
-        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-        if (!_core->runner || !_core->runner->is_initialized()) {
-            if (error) {
-                *error = gm::native::mtl::make_native_objc_error(2, @"compute runner not initialized");
+    const uint32_t ls[3] = {localSize[0], localSize[1], localSize[2]};
+    const bool isWs = gm::native::mtl::is_current_process_window_server();
+    const bool rtSidecar =
+        gm::native::rt::native_rt_curves_ready(isWs, std::getenv("GARNET_RT_CURVES"), true) ||
+        gm::native::rt::native_rt_motion_ready(isWs, std::getenv("GARNET_RT_MOTION"), true);
+    const bool canUseDiskCache =
+        gm::native::native_disk_cache_ready(isWs, std::getenv("GARNET_NATIVE_DISK_CACHE")) &&
+        _linkedFunctionNames.empty() && _externalLinkedTargets.empty();
+    gm::native::ba::ArchiveEnv cacheEnv{};
+    gm::native::Sha256Digest cacheKey{};
+    bool haveCacheKey = false;
+    bool cacheHit = false;
+
+    if (canUseDiskCache) {
+        haveCacheKey = gm::native::mtl::build_compute_disk_cache_key(
+            _core, _function, bc, entry, ls, partial ? true : false, rtSidecar, cacheEnv, cacheKey);
+    }
+    if (haveCacheKey) {
+        gm::native::IsaCacheEntry cachedEntry{};
+        gm::native::CacheStatus gst = gm::native::CacheStatus::Miss;
+        {
+            std::lock_guard<std::mutex> dcLock(_core->diskCacheMutex);
+            if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*_core, isWs)) {
+                gst = dc->get(cacheKey, cachedEntry, /*invalidate_legacy=*/true);
             }
-            return NO;
         }
-        const uint32_t ls[3] = {localSize[0], localSize[1], localSize[2]};
-        const auto &fcs = [_function gmFuncConstants];
-        const bool isWs = gm::native::mtl::is_current_process_window_server();
-        const bool rtSidecar =
-            gm::native::rt::native_rt_curves_ready(isWs, std::getenv("GARNET_RT_CURVES"), true) ||
-            gm::native::rt::native_rt_motion_ready(isWs, std::getenv("GARNET_RT_MOTION"), true);
-        if (!_core->runner->compile_air_bitcode_fc(
-                static_cast<const uint8_t *>(bc.bytes),
-                static_cast<size_t>(bc.length),
-                std::string(entry.UTF8String),
-                ls,
-                partial ? true : false,
-                fcs,
-                compiled,
-                err,
-                false,
-                nullptr,
-                nullptr,
-                _linkedFunctionNames.empty() ? nullptr : &_linkedFunctionNames,
-                _externalLinkedTargets.empty() ? nullptr : &_externalLinkedTargets,
-                rtSidecar)) {
-            if (error) {
-                *error = gm::native::mtl::make_native_objc_error(
-                    3, [NSString stringWithFormat:@"AIR->NIR->ACO compile failed: %s", err.c_str()]);
+        if (gst == gm::native::CacheStatus::Ok) {
+            gm::native::ba::ArchiveComputePayload payload{};
+            if (gm::native::ba::decode_compute_payload(
+                    cachedEntry.reflection_bytes.data(),
+                    cachedEntry.reflection_bytes.size(),
+                    payload) &&
+                !payload.code_dwords.empty()) {
+                gm::native::NativeShaderUploadDesc up{};
+                up.name = payload.entry_name.empty() ? std::string(entry.UTF8String) : payload.entry_name;
+                up.code = payload.code_dwords.data();
+                up.code_dwords = payload.code_dwords.size();
+                up.exec_size_bytes = payload.exec_size_bytes;
+                up.wave_size = payload.wave_size ? payload.wave_size : 64u;
+                up.num_vgprs = std::max<uint32_t>(payload.shader_config.num_vgprs, 1u);
+                up.num_sgprs = payload.shader_config.num_sgprs;
+                up.num_shared_vgprs = payload.shader_config.num_shared_vgprs;
+                up.spilled_vgprs = payload.shader_config.spilled_vgprs;
+                up.spilled_sgprs = payload.shader_config.spilled_sgprs;
+                up.float_mode = payload.shader_config.float_mode;
+                up.lds_bytes = payload.shader_config.lds_size;
+                up.scratch_bytes_per_wave = payload.shader_config.scratch_bytes_per_wave;
+                up.wgp_mode = (payload.shader_config.flags & 1u) != 0u;
+                up.num_user_sgprs = payload.num_user_sgprs ? payload.num_user_sgprs : 4u;
+                up.inline_buffer_mask = payload.inline_buffer_mask;
+                up.uses_tg_size_sgpr = (payload.flags & 1u) != 0u;
+                up.uses_simdgroup_32 = (payload.flags & 2u) != 0u;
+                up.uses_grid_tiles = (payload.flags & 4u) != 0u;
+                std::string uerr;
+                std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                if (_core->runner && _core->runner->is_initialized() &&
+                    _core->runner->upload_compiled_shader(up, compiled, uerr)) {
+                    compiled.is_partial_variant = partial ? true : false;
+                    cacheHit = true;
+                }
             }
-            return NO;
+        }
+    }
+
+    if (!cacheHit) {
+        gm::native::NativeShaderUploadDesc uploadDesc{};
+        std::vector<uint32_t> codeDwords;
+        {
+            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+            if (!_core->runner || !_core->runner->is_initialized()) {
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(2, @"compute runner not initialized");
+                }
+                return NO;
+            }
+            const auto &fcs = [_function gmFuncConstants];
+            if (!_core->runner->compile_air_bitcode_fc(
+                    static_cast<const uint8_t *>(bc.bytes),
+                    static_cast<size_t>(bc.length),
+                    std::string(entry.UTF8String),
+                    ls,
+                    partial ? true : false,
+                    fcs,
+                    compiled,
+                    err,
+                    false,
+                    haveCacheKey ? &uploadDesc : nullptr,
+                    haveCacheKey ? &codeDwords : nullptr,
+                    _linkedFunctionNames.empty() ? nullptr : &_linkedFunctionNames,
+                    _externalLinkedTargets.empty() ? nullptr : &_externalLinkedTargets,
+                    rtSidecar)) {
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(
+                        3, [NSString stringWithFormat:@"AIR->NIR->ACO compile failed: %s", err.c_str()]);
+                }
+                return NO;
+            }
+        }
+        if (haveCacheKey && !codeDwords.empty()) {
+            gm::native::ba::ArchiveComputePayload payload{};
+            payload.shader_config.num_sgprs = uploadDesc.num_sgprs;
+            payload.shader_config.num_vgprs = uploadDesc.num_vgprs;
+            payload.shader_config.num_shared_vgprs = uploadDesc.num_shared_vgprs;
+            payload.shader_config.spilled_sgprs = uploadDesc.spilled_sgprs;
+            payload.shader_config.spilled_vgprs = uploadDesc.spilled_vgprs;
+            payload.shader_config.lds_size = uploadDesc.lds_bytes;
+            payload.shader_config.float_mode = uploadDesc.float_mode;
+            payload.shader_config.scratch_bytes_per_wave = uploadDesc.scratch_bytes_per_wave;
+            payload.shader_config.rsrc1 = compiled.rsrc1;
+            payload.shader_config.rsrc2 = compiled.rsrc2;
+            payload.shader_config.rsrc3 = compiled.rsrc3;
+            payload.shader_config.flags = uploadDesc.wgp_mode ? 1u : 0u;
+            payload.shader_config.wave_size = uploadDesc.wave_size ? uploadDesc.wave_size : 64u;
+            payload.shader_config.exec_size_bytes = uploadDesc.exec_size_bytes;
+            payload.wave_size = uploadDesc.wave_size ? uploadDesc.wave_size : 64u;
+            payload.num_user_sgprs = uploadDesc.num_user_sgprs ? uploadDesc.num_user_sgprs : 4u;
+            payload.inline_buffer_mask = uploadDesc.inline_buffer_mask;
+            payload.exec_size_bytes = uploadDesc.exec_size_bytes;
+            payload.flags = (uploadDesc.uses_tg_size_sgpr ? 1u : 0u) |
+                            (uploadDesc.uses_simdgroup_32 ? 2u : 0u) |
+                            (uploadDesc.uses_grid_tiles ? 4u : 0u) |
+                            (partial ? 16u : 0u);
+            payload.local_size[0] = ls[0];
+            payload.local_size[1] = ls[1];
+            payload.local_size[2] = ls[2];
+            payload.code_dwords = std::move(codeDwords);
+            payload.entry_name = uploadDesc.name;
+
+            gm::native::IsaCacheEntry newEntry{};
+            newEntry.key = cacheKey;
+            newEntry.gfx_level = cacheEnv.gfx_level;
+            newEntry.garnet_abi_version = cacheEnv.garnet_abi_version;
+            newEntry.shader_config = payload.shader_config;
+            gm::native::ba::encode_compute_payload(payload, newEntry.reflection_bytes);
+            std::lock_guard<std::mutex> dcLock(_core->diskCacheMutex);
+            if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*_core, isWs)) {
+                (void)dc->put(newEntry, nullptr);
+            }
         }
     }
 

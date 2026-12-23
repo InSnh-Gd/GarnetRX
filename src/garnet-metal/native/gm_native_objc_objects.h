@@ -104,6 +104,11 @@ struct GarnetDeviceCore {
     uint64_t retiredStagingGen = 0ull;
     std::vector<uint64_t> pendingStagingGens;
 
+    /* Opt-in GRBA v3 persistent disk ISA cache (GARNET_NATIVE_DISK_CACHE=1; WS always OFF). */
+    std::mutex diskCacheMutex;
+    std::unique_ptr<gm::native::NativeIsaDiskCache> diskCache;
+    bool diskCacheInitDone = false;
+
     ~GarnetDeviceCore();
 };
 
@@ -126,6 +131,10 @@ NSError *make_native_objc_error(NSInteger code, NSString *detail);
 @class GarnetNativeHeap;
 @class GarnetNativeEvent;
 @class GarnetNativeFence;
+
+namespace gm::native {
+class NativeIsaDiskCache;
+}
 
 namespace gm::native::ba {
 struct ArchiveComputePayload;

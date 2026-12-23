@@ -139,6 +139,25 @@ enum class CacheStatus : uint8_t {
     InvalidArg        = 8,
 };
 
+/*
+ * Decision 4 opt-in gate for persistent runtime disk pipeline cache:
+ * - Default OFF until live RX 9060 XT verification passes.
+ * - Requires exact GARNET_NATIVE_DISK_CACHE="1".
+ * - WindowServer is always disabled.
+ */
+bool native_disk_cache_enabled(const char *env_override = nullptr);
+bool native_disk_cache_ready(bool is_windowserver, const char *env_override = nullptr);
+
+/*
+ * Derive a domain-separated SHA-256 key for a specialized compute variant so
+ * distinct local_size, partial, dynamic_wg, or rt_sidecar settings never alias.
+ */
+Sha256Digest derive_compute_variant_cache_key(const Sha256Digest &base_key,
+                                              const uint32_t local_size[3],
+                                              bool partial,
+                                              bool dynamic_wg,
+                                              bool rt_sidecar);
+
 /* True if errno from fsync() is a Seatbelt/sandbox restriction treated as non-fatal. */
 bool is_seatbelt_nonfatal_fsync_errno(int err);
 
@@ -181,6 +200,8 @@ public:
 
 private:
     bool initialized_ = false;
+    std::string root_dir_;
+    std::string part_hex_;
     std::string partition_dir_;
     std::atomic<uint64_t> tmp_nonce_{0};
     int (*fsync_fn_)(int fd) = nullptr;

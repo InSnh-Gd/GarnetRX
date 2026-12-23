@@ -935,6 +935,19 @@ if cpp.has_header('amd/common/ac_binary.h')
     dependencies: [dep_threads],
   )
   test('native-m3-binary-archive', native_m3_binary_archive_test, suite: ['host', 'metal', 'native'])
+
+  native_m3_cache_isolation_test = executable(
+    'garnet-native-m3-cache-isolation-test',
+    files(
+      '../../src/garnet-metal/tests/test_native_m3_cache_isolation.cpp',
+      '../../src/garnet-metal/native/gm_native_cache.cpp',
+    ),
+    include_directories: [inc_garnet_metal],
+    cpp_args: garnet_host_test_cpp_args,
+    link_args: garnet_host_test_link_args,
+    dependencies: [dep_threads],
+  )
+  test('native-m3-cache-isolation', native_m3_cache_isolation_test, suite: ['host', 'metal', 'native'])
 endif
 
 native_m3_rt_accel_test = executable(

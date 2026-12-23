@@ -76,6 +76,89 @@ inline void put_le64(uint8_t *p, uint64_t v) {
 constexpr size_t kGrbaDigestOffset = 96u;
 constexpr uint32_t kGrbaFlagHasElf = (1u << 0);
 
+bool ensure_dir_no_symlink(const std::string &path) {
+    if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST)
+        return false;
+    struct stat st = {};
+    if (::lstat(path.c_str(), &st) != 0)
+        return false;
+    return S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode);
+}
+
+int open_partition_dir_fd(const std::string &root_dir,
+                          const std::string &part_hex,
+                          CacheStatus &out_status) {
+    out_status = CacheStatus::IoError;
+    if (root_dir.empty() || part_hex.empty()) {
+        out_status = CacheStatus::InvalidArg;
+        return -1;
+    }
+    const std::string v3_path = (root_dir.back() == '/')
+                                    ? (root_dir + "grba-v3")
+                                    : (root_dir + "/grba-v3");
+    struct stat st = {};
+    if (::lstat(v3_path.c_str(), &st) != 0) {
+        out_status = (errno == ENOENT) ? CacheStatus::Miss : CacheStatus::IoError;
+        return -1;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        out_status = CacheStatus::SymlinkRefused;
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        out_status = CacheStatus::CorruptFormat;
+        return -1;
+    }
+
+    const int v3_fd = ::open(v3_path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (v3_fd < 0) {
+        if (errno == ELOOP)
+            out_status = CacheStatus::SymlinkRefused;
+        else if (errno == ENOTDIR)
+            out_status = CacheStatus::CorruptFormat;
+        else if (errno == ENOENT)
+            out_status = CacheStatus::Miss;
+        else
+            out_status = CacheStatus::IoError;
+        return -1;
+    }
+
+    struct stat pst = {};
+    if (::fstatat(v3_fd, part_hex.c_str(), &pst, AT_SYMLINK_NOFOLLOW) != 0) {
+        const int saved_errno = errno;
+        ::close(v3_fd);
+        out_status = (saved_errno == ENOENT) ? CacheStatus::Miss : CacheStatus::IoError;
+        return -1;
+    }
+    if (S_ISLNK(pst.st_mode)) {
+        ::close(v3_fd);
+        out_status = CacheStatus::SymlinkRefused;
+        return -1;
+    }
+    if (!S_ISDIR(pst.st_mode)) {
+        ::close(v3_fd);
+        out_status = CacheStatus::CorruptFormat;
+        return -1;
+    }
+
+    const int part_fd = ::openat(v3_fd, part_hex.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    const int saved_errno = errno;
+    ::close(v3_fd);
+    if (part_fd < 0) {
+        if (saved_errno == ELOOP)
+            out_status = CacheStatus::SymlinkRefused;
+        else if (saved_errno == ENOTDIR)
+            out_status = CacheStatus::CorruptFormat;
+        else if (saved_errno == ENOENT)
+            out_status = CacheStatus::Miss;
+        else
+            out_status = CacheStatus::IoError;
+        return -1;
+    }
+    out_status = CacheStatus::Ok;
+    return part_fd;
+}
+
 bool mkdir_p(const std::string &path) {
     if (path.empty())
         return false;
@@ -483,6 +566,41 @@ Sha256Digest compute_isa_cache_key(const IsaCacheKeyInput &in) {
     return h.finish();
 }
 
+/* ---- Decision 4 opt-in gate & variant key ---- */
+
+bool native_disk_cache_enabled(const char *env_override) {
+    const char *env = env_override ? env_override : std::getenv("GARNET_NATIVE_DISK_CACHE");
+    return env && env[0] == '1' && env[1] == '\0';
+}
+
+bool native_disk_cache_ready(bool is_windowserver, const char *env_override) {
+    if (is_windowserver)
+        return false;
+    return native_disk_cache_enabled(env_override);
+}
+
+Sha256Digest derive_compute_variant_cache_key(const Sha256Digest &base_key,
+                                              const uint32_t local_size[3],
+                                              bool partial,
+                                              bool dynamic_wg,
+                                              bool rt_sidecar) {
+    Sha256 h;
+    static constexpr char kDomain[] = "GARNET-GRBA-V3-CS-VAR";
+    h.update(kDomain, sizeof(kDomain) - 1u);
+    h.update(base_key.data(), base_key.size());
+    const uint32_t ls0 = local_size ? local_size[0] : 0u;
+    const uint32_t ls1 = local_size ? local_size[1] : 0u;
+    const uint32_t ls2 = local_size ? local_size[2] : 0u;
+    h.update_u32(ls0);
+    h.update_u32(ls1);
+    h.update_u32(ls2);
+    const uint32_t flags = (partial ? 1u : 0u) |
+                           (dynamic_wg ? 2u : 0u) |
+                           (rt_sidecar ? 4u : 0u);
+    h.update_u32(flags);
+    return h.finish();
+}
+
 /* ---- "GRBA" v3 Codec ---- */
 
 bool is_seatbelt_nonfatal_fsync_errno(int err) {
@@ -603,6 +721,8 @@ bool NativeIsaDiskCache::init(const std::string &root_dir,
                               const std::string &codesign_identity,
                               std::string &out_error) {
     initialized_ = false;
+    root_dir_.clear();
+    part_hex_.clear();
     partition_dir_.clear();
     if (root_dir.empty()) {
         out_error = "empty cache root_dir";
@@ -618,17 +738,28 @@ bool NativeIsaDiskCache::init(const std::string &root_dir,
     h.update_len_str(codesign_identity);
     const std::string part_hex = Sha256::to_hex(h.finish()).substr(0u, 32u);
 
-    std::string dir = root_dir;
-    if (!dir.empty() && dir.back() != '/')
-        dir.push_back('/');
-    dir += "grba-v3/";
-    dir += part_hex;
-
-    if (!mkdir_p(dir)) {
-        out_error = "failed to create partitioned ISA cache directory";
+    /* Create root_dir if missing, then strictly reject symlinks at BOTH grba-v3
+     * and the hashed partition directory so O_NOFOLLOW cannot be bypassed via
+     * parent-directory symlink swaps. */
+    if (!mkdir_p(root_dir)) {
+        out_error = "failed to create cache root directory";
+        return false;
+    }
+    const std::string v3_dir = (root_dir.back() == '/')
+                                   ? (root_dir + "grba-v3")
+                                   : (root_dir + "/grba-v3");
+    if (!ensure_dir_no_symlink(v3_dir)) {
+        out_error = "refused symlink or invalid grba-v3 cache parent directory";
+        return false;
+    }
+    const std::string dir = v3_dir + "/" + part_hex;
+    if (!ensure_dir_no_symlink(dir)) {
+        out_error = "refused symlink or invalid partitioned ISA cache directory";
         return false;
     }
 
+    root_dir_ = root_dir;
+    part_hex_ = part_hex;
     partition_dir_ = dir;
     initialized_ = true;
     return true;
@@ -653,27 +784,38 @@ CacheStatus NativeIsaDiskCache::put(const IsaCacheEntry &entry, std::string *out
         return ser;
     }
 
-    const std::string final_path = entry_path(entry.key);
+    CacheStatus dir_st = CacheStatus::IoError;
+    const int dirfd = open_partition_dir_fd(root_dir_, part_hex_, dir_st);
+    if (dirfd < 0) {
+        if (out_error)
+            *out_error = "refused symlink or unavailable ISA cache directory";
+        return dir_st;
+    }
+
+    const std::string final_name = Sha256::to_hex(entry.key) + ".grba";
     const pid_t pid = ::getpid();
 
     int fd = -1;
-    std::string tmp_path;
+    std::string tmp_name;
     for (int attempt = 0; attempt < 32; ++attempt) {
         const uint64_t nonce = tmp_nonce_.fetch_add(1u, std::memory_order_relaxed);
         char suffix[64];
         std::snprintf(suffix, sizeof(suffix), ".tmp.%ld.%llu",
                       static_cast<long>(pid), static_cast<unsigned long long>(nonce));
-        tmp_path = final_path + suffix;
-        fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        tmp_name = final_name + suffix;
+        fd = ::openat(dirfd, tmp_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (fd >= 0)
             break;
         if (errno != EEXIST) {
+            const int saved = errno;
+            ::close(dirfd);
             if (out_error)
                 *out_error = "atomic temp file create failed";
-            return (errno == ELOOP) ? CacheStatus::SymlinkRefused : CacheStatus::IoError;
+            return (saved == ELOOP) ? CacheStatus::SymlinkRefused : CacheStatus::IoError;
         }
     }
     if (fd < 0) {
+        ::close(dirfd);
         if (out_error)
             *out_error = "exhausted unique temp filenames";
         return CacheStatus::IoError;
@@ -682,7 +824,8 @@ CacheStatus NativeIsaDiskCache::put(const IsaCacheEntry &entry, std::string *out
     const bool wrote = write_all(fd, bytes.data(), bytes.size());
     if (!wrote) {
         ::close(fd);
-        ::unlink(tmp_path.c_str());
+        ::unlinkat(dirfd, tmp_name.c_str(), 0);
+        ::close(dirfd);
         if (out_error)
             *out_error = "write() failed while writing GRBA v3 cache entry";
         return CacheStatus::IoError;
@@ -691,25 +834,29 @@ CacheStatus NativeIsaDiskCache::put(const IsaCacheEntry &entry, std::string *out
     const int fsync_rc = fsync_fn_ ? fsync_fn_(fd) : ::fsync(fd);
     if (fsync_rc != 0 && !is_seatbelt_nonfatal_fsync_errno(errno)) {
         ::close(fd);
-        ::unlink(tmp_path.c_str());
+        ::unlinkat(dirfd, tmp_name.c_str(), 0);
+        ::close(dirfd);
         if (out_error)
             *out_error = "fsync() failed with fatal I/O error";
         return CacheStatus::IoError;
     }
 
     if (::close(fd) != 0) {
-        ::unlink(tmp_path.c_str());
+        ::unlinkat(dirfd, tmp_name.c_str(), 0);
+        ::close(dirfd);
         if (out_error)
             *out_error = "close() failed while committing GRBA v3 cache entry";
         return CacheStatus::IoError;
     }
 
-    if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
-        ::unlink(tmp_path.c_str());
+    if (::renameat(dirfd, tmp_name.c_str(), dirfd, final_name.c_str()) != 0) {
+        ::unlinkat(dirfd, tmp_name.c_str(), 0);
+        ::close(dirfd);
         if (out_error)
             *out_error = "atomic rename() failed for GRBA v3 cache entry";
         return CacheStatus::IoError;
     }
+    ::close(dirfd);
     return CacheStatus::Ok;
 }
 
@@ -720,12 +867,19 @@ CacheStatus NativeIsaDiskCache::get(const Sha256Digest &key,
     if (!initialized_)
         return CacheStatus::InvalidArg;
 
-    const std::string path = entry_path(key);
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+    CacheStatus dir_st = CacheStatus::IoError;
+    const int dirfd = open_partition_dir_fd(root_dir_, part_hex_, dir_st);
+    if (dirfd < 0)
+        return dir_st;
+
+    const std::string entry_name = Sha256::to_hex(key) + ".grba";
+    const int fd = ::openat(dirfd, entry_name.c_str(), O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
-        if (errno == ENOENT)
+        const int saved = errno;
+        ::close(dirfd);
+        if (saved == ENOENT)
             return CacheStatus::Miss;
-        if (errno == ELOOP)
+        if (saved == ELOOP)
             return CacheStatus::SymlinkRefused;
         return CacheStatus::IoError;
     }
@@ -733,10 +887,12 @@ CacheStatus NativeIsaDiskCache::get(const Sha256Digest &key,
     struct stat st = {};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         ::close(fd);
+        ::close(dirfd);
         return CacheStatus::CorruptFormat;
     }
     if (st.st_size < 12 || static_cast<uint64_t>(st.st_size) > kGrbaV3MaxArchiveBytes) {
         ::close(fd);
+        ::close(dirfd);
         return CacheStatus::CorruptFormat;
     }
 
@@ -744,14 +900,17 @@ CacheStatus NativeIsaDiskCache::get(const Sha256Digest &key,
     std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
     const bool ok = read_all(fd, buf.data(), buf.size());
     ::close(fd);
-    if (!ok)
+    if (!ok) {
+        ::close(dirfd);
         return CacheStatus::IoError;
+    }
 
     const CacheStatus status = deserialize_grba_v3(buf.data(), buf.size(), &key, out_entry);
     if (status == CacheStatus::LegacyVersionMiss && invalidate_legacy) {
         /* Best-effort removal of superseded legacy v1/v2 archive. */
-        ::unlink(path.c_str());
+        ::unlinkat(dirfd, entry_name.c_str(), 0);
     }
+    ::close(dirfd);
     return status;
 }
 
