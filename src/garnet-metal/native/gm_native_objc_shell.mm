@@ -11,6 +11,7 @@
  * selectors fail closed with UNSUPPORTED telemetry.
  */
 #import "gm_native_objc_shell.h"
+#include "../../garnet-fx/garnet_fx_config_pure.h"
 #import "gm_native_objc_fx.h"
 #import <objc/message.h>
 #import "gm_native_objc_binary_archive.h"
@@ -375,6 +376,7 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         _core && _ready && [GarnetNativeRtBundleRuntime hasValidBundleForCore:_core]);
     caps.fx_ready = caps.compute_ready && [self supportsMetalFXTemporalScaler] &&
                     [self supportsMetalFXFrameInterpolator];
+    caps.metal4_disabled = garnet_fx_cfg_is_false(std::getenv("GARNET_METAL4"));
     caps.wmma_ready = caps.compute_ready &&
                       gm::native::native_ai_wmma_enabled(isWs, std::getenv("GARNET_MLX_WMMA"));
     return caps;

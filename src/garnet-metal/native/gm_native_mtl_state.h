@@ -188,6 +188,7 @@ struct NativeCapabilityMatrix {
     bool rt_ready          = false; /* Hardware ray tracing BLAS/TLAS/IFT live wiring */
     bool fx_ready          = false; /* MetalFX / FSR 3.1.6 live verification */
     bool wmma_ready        = false; /* Metal 4 WMMA / tensor / counter heap conformance */
+    bool metal4_disabled   = false; /* The user turned Metal 4 off (GARNET_METAL4=0) */
     bool is_window_server  = false; /* WindowServer isolation (Metal 4 & cap override refused) */
 };
 
@@ -240,7 +241,7 @@ inline bool eval_supports_gpu_family(int64_t mtl_gpu_family,
     if (!known_mac_common && !is_metal3 && !is_metal4) {
         return false;
     }
-    if (is_metal4 && caps.is_window_server) {
+    if (is_metal4 && (caps.is_window_server || caps.metal4_disabled)) {
         return false;
     }
     if (native_cap_override_enabled(caps.is_window_server, cap_override_env)) {
