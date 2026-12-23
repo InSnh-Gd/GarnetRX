@@ -596,7 +596,7 @@ $(BUILD)/v030_kern_wire_test: v030_kern_wire_test.cpp $(SRC)/amd/amdgpu_asic.cpp
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) v030_kern_wire_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
 
 $(BUILD)/psp_ta_test: psp_ta_test.cpp $(SRC)/amd/psp_ta_pure.h $(SRC)/amd/amdgpu_psp.h $(SRC)/amd/psp_v14_0.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_ucode_psp.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 psp_ta_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 -pthread psp_ta_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
 
 $(BUILD)/dcn41_hdcp_test: dcn41_hdcp_test.cpp $(SRC)/dcn/dcn41_hdcp_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_hdcp_test.cpp -o $@
