@@ -2017,6 +2017,8 @@ public enum SystemDiskInstaller {
             attemptEnable: true,
             overrideExplicitDisable: false
         )
+        // Failures of the replaced install must not keep the new one parked.
+        DiagnosticsManager.clearUnprovenWatchdogStrikeFile(env: env)
         let watchdogArm = armPostInstallBootWatchdog(env: env)
         let watchdogNote: String
         if watchdogArm.armed {
@@ -2586,6 +2588,9 @@ public enum SystemDiskInstaller {
         }
 
         var watchdogRebuildNote = ""
+        if DiagnosticsManager.clearUnprovenWatchdogStrikeFile(env: env) {
+            diagnostics.append("Cleared the on-disk boot watchdog strike count")
+        }
         if !isSandbox {
             let wdKey = DiagnosticsManager.bootWatchdogNVRAMKey
             let wdRead = env.runner.run("/usr/sbin/nvram", [wdKey])

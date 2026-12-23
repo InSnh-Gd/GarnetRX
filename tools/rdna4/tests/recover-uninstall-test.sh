@@ -1731,4 +1731,81 @@ failed_uninstall_run "$D54" > /dev/null
 grep -Fqx 'esp_modified=no' "$D54/logs/recovery-complete.txt" || fail "Case 54 claimed an ESP change"
 grep -Fq 'OpenCore was NOT changed' "$D54/logs/recovery-complete.txt" || fail "Case 54 does not say OpenCore is unchanged"
 
-printf 'PASS recover-uninstall-test (54/54 cases)\n'
+# Case 55: Strike records name the boot and driver build; failures of another build are dropped;
+#          a boot the driver parked is neither counted nor rebooted.
+SYS55="$WORK/sys55"
+LOGS55="$WORK/logs55"
+STATE55="$WORK/state55"
+STRIKE55="$SYS55/Library/Application Support/Garnet/.watchdog-unproven-strikes"
+mkdir -p "$SYS55/Library/Application Support/Garnet"
+ioreg55() {  # $1 Garnet,Watchdog  $2 boot id  $3 build signature
+    cat > "$WORK/ioreg55.out" <<EOF55
++-o GarnetDriver  <class GarnetDriver, id 0x100000406>
+  {
+    "Garnet,Watchdog" = "$1"
+    "Garnet,WatchdogPersistence" = "unproven"
+    "Garnet,WatchdogBootId" = "$2"
+    "Garnet,WatchdogBuildSig" = "$3"
+    "Garnet,BootState" = "HOLDING"
+    "Garnet,AutoDisarmCause" = "none"
+  }
+EOF55
+}
+run55() {  # $1 GARNET_WATCHDOG_AUTO_REBOOT  $2 ioreg mock  $3 wait seconds
+    MOCK_NVRAM_STATE="$STATE55" MOCK_NVRAM_LOG="$WORK/nvram55.log" MOCK_REBOOT_LOG="$WORK/reboot55.log" \
+    MOCK_KMUTIL_OUT="$WORK/km48.out" MOCK_IOREG_OUT="$WORK/ioreg55.out" MOCK_CTL_LOG="$WORK/ctl48.log" \
+    MOCK_WINDOWSERVER=0 \
+    GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+    GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+    GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+    GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$2" \
+    GARNET_SYSROOT="$SYS55" GARNET_LOGS_DIR="$LOGS55" \
+    GARNET_WATCHDOG_WAIT_SEC="$3" GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    GARNET_WATCHDOG_AUTO_REBOOT="$1" \
+        bash "$SCRIPT"
+}
+: > "$WORK/nvram55.log"
+: > "$WORK/reboot55.log"
+seed "$STATE55" "$WATCHDOG_KEY" '1'
+ioreg55 unavailable 0000aaaa 25A1/207
+run55 0 "$WORK/mock-ioreg" 0
+[ "$(cat "$STRIKE55")" = '1 0000aaaa 25A1/207' ] || fail "Case 55a expected a tagged first strike"
+run55 0 "$WORK/mock-ioreg" 0
+[ "$(cat "$STRIKE55")" = '1 0000aaaa 25A1/207' ] || fail "Case 55b one boot must not count twice"
+ioreg55 unavailable 0000bbbb 25A1/207
+run55 0 "$WORK/mock-ioreg" 0
+[ "$(cat "$STRIKE55")" = '2 0000bbbb 25A1/207' ] || fail "Case 55c expected second strike"
+ioreg55 unavailable 0000cccc 25A1/208
+run55 0 "$WORK/mock-ioreg" 0
+[ "$(cat "$STRIKE55")" = '1 0000cccc 25A1/208' ] || fail "Case 55d expected the count to restart for a new build"
+
+# Already parked when the daemon starts, with reboot allowed.
+printf '2\n' > "$STRIKE55"
+ioreg55 parked 0000dddd 25A1/208
+run55 1 "$WORK/mock-ioreg" 0
+[ "$(cat "$STRIKE55")" = '2' ] || fail "Case 55e parked boot changed the strike count"
+[ ! -s "$WORK/reboot55.log" ] || fail "Case 55e parked boot was rebooted"
+
+# The driver decides only after the daemon has counted this boot.
+cat > "$WORK/late-park-ioreg" <<EOF55
+#!/bin/bash
+if [ -f "$STRIKE55" ] && grep -q 0000eeee "$STRIKE55"; then
+    sed 's/"Garnet,Watchdog" = "unavailable"/"Garnet,Watchdog" = "parked"/' "$WORK/ioreg55.out"
+else
+    cat "$WORK/ioreg55.out"
+fi
+EOF55
+chmod +x "$WORK/late-park-ioreg"
+ioreg55 unavailable 0000eeee 25A1/208
+run55 1 "$WORK/late-park-ioreg" 30
+[ "$(cat "$STRIKE55")" = '2' ] || fail "Case 55f late park did not take this boot's strike back"
+[ ! -s "$WORK/reboot55.log" ] || fail "Case 55f parked boot was rebooted"
+
+# NVRAM that keeps nothing at all still counts on disk.
+rm -rf "$STRIKE55" "$STATE55"
+mkdir -p "$STATE55"
+ioreg55 unavailable 0000ffff 25A1/208
+run55 0 "$WORK/mock-ioreg" 0
+[ "$(cat "$STRIKE55")" = '1 0000ffff 25A1/208' ] || fail "Case 55g boot without a usable NVRAM counter was not counted"
+
+printf 'PASS recover-uninstall-test (55/55 cases)\n'

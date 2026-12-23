@@ -157,6 +157,8 @@ enum class Reason : uint8_t {
     Arm,
     HoldTimeout,
     Stopped,
+    WatchdogParked,
+    WatchdogUnreadable,
 };
 
 struct Pre {
@@ -297,7 +299,8 @@ constexpr bool should_bringup_secondary(bool dispOn, bool primaryFbReady,
     if (!dispOn || !primaryFbReady || cancelReq || hung) return false;
     if (finalState == State::Armed) return true;
     if (finalReason == Reason::Stopped || finalReason == Reason::Hung ||
-        finalReason == Reason::NoFramebuffer) {
+        finalReason == Reason::NoFramebuffer ||
+        finalReason == Reason::WatchdogParked || finalReason == Reason::WatchdogUnreadable) {
         return false;
     }
     return true;
@@ -347,6 +350,8 @@ constexpr const char *reason_token(Reason r) {
     case Reason::Arm:           return "arm";
     case Reason::HoldTimeout:   return "hold-timeout";
     case Reason::Stopped:       return "stopped";
+    case Reason::WatchdogParked:     return "watchdog-parked";
+    case Reason::WatchdogUnreadable: return "watchdog-unreadable";
     }
     return "unknown";
 }

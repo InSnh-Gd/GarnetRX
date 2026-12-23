@@ -217,6 +217,72 @@ int main() {
 	check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>("25G 332/55"), 10u, parsed, sizeof(parsed)) == 0u,
 	      "parse rejects interior whitespace");
 
+	// Boot-args are part of the signature: a risky garnet-* option gets its own failure count.
+	{
+		const auto sigFor = [](const char *args, char (&out)[kWatchdogSigMaxLen + 1u]) {
+			(void)garnet_watchdog_format_build_sig("25G332", nullptr, 55u, out, sizeof(out));
+			return garnet_watchdog_append_args_hash(out, sizeof(out), args);
+		};
+		char base[kWatchdogSigMaxLen + 1u] {};
+		char other[kWatchdogSigMaxLen + 1u] {};
+		check(sigFor("-v garnet=1 garnet-hdmi21=0 keepsyms=1", base) == 18u, "signature carries an args hash");
+		(void)sigFor("garnet-hdmi21=0  keepsyms=1 garnet=1", other);
+		check(!garnet_watchdog_build_sig_changed(base, other), "argument order does not matter");
+		(void)sigFor("-v garnet=1 garnet-hdmi21=0 debug=0x100", other);
+		check(!garnet_watchdog_build_sig_changed(base, other), "unrelated boot-args do not matter");
+		(void)sigFor("-v garnet=1 garnet-hdmi21=1 keepsyms=1", other);
+		check(garnet_watchdog_build_sig_changed(base, other), "changed value is detected");
+		(void)sigFor("garnet=1 garnet-hdmi21=0 garnet-dsc=1", other);
+		check(garnet_watchdog_build_sig_changed(base, other), "added argument is detected");
+		char swapA[kWatchdogSigMaxLen + 1u] {};
+		(void)sigFor("garnet-a=1 garnet-b=0", swapA);
+		(void)sigFor("garnet-a=0 garnet-b=1", other);
+		check(garnet_watchdog_build_sig_changed(swapA, other), "values swapped between arguments are detected");
+		(void)sigFor("garnet=1 rdna4-hdmi21=1", other);
+		(void)sigFor("garnet=1", swapA);
+		check(garnet_watchdog_build_sig_changed(swapA, other), "legacy argument names are covered");
+		check(sigFor(nullptr, other) == 18u, "missing command line still gives a signature");
+
+		char longest[kWatchdogSigMaxLen + 1u] {};
+		(void)garnet_watchdog_format_build_sig("1234567890ABCDEF", nullptr, 0xFFFFFFFFu, longest, sizeof(longest));
+		check(garnet_watchdog_append_args_hash(longest, sizeof(longest), "garnet=1") == 36u, "longest signature fits");
+		char roundTrip[kWatchdogSigMaxLen + 1u] {};
+		check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>(longest), 36u,
+		                                      roundTrip, sizeof(roundTrip)) == 36u &&
+		      std::strcmp(longest, roundTrip) == 0, "longest signature round-trips");
+		check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>("25G332/55/0011zz33"), 18u,
+		                                      roundTrip, sizeof(roundTrip)) == 0u, "bad args hash is rejected");
+
+		// A signature written before this change is valid and simply differs.
+		char old[kWatchdogSigMaxLen + 1u] {};
+		check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>("25G332/55"), 9u,
+		                                      old, sizeof(old)) == 9u &&
+		      garnet_watchdog_persistence_proven(0u, true) &&
+		      garnet_watchdog_build_sig_changed(old, base), "older signature reads as changed");
+
+		// Same steps as the driver's start(): stable machine, then a risky argument that panics.
+		uint32_t nvCount = 0u, writes = 0u;
+		char nvSig[kWatchdogSigMaxLen + 1u] {};
+		std::strcpy(nvSig, base);
+		const auto boot = [&](const char *args) {
+			char cur[kWatchdogSigMaxLen + 1u] {};
+			(void)sigFor(args, cur);
+			const WatchdogDecisionResult wd = garnet_watchdog_decide(true, false, nvCount);
+			if (wd.decision == kWatchdogPark) return false;
+			if (garnet_watchdog_should_write_on_start(nvCount, false, false,
+			                                          garnet_watchdog_build_sig_changed(nvSig, cur))) {
+				nvCount = wd.nextCount;
+				std::strcpy(nvSig, cur);
+				++writes;
+			}
+			return true;
+		};
+		check(boot("garnet=1 garnet-hdmi21=0") && boot("garnet-hdmi21=0 garnet=1") && writes == 0u,
+		      "unchanged arguments never write NVRAM");
+		check(boot("garnet=1 garnet-hdmi21=1") && boot("garnet=1 garnet-hdmi21=1") &&
+		      !boot("garnet=1 garnet-hdmi21=1"), "two failures after an argument change park the third boot");
+	}
+
 	// Per-build auto-arm NVRAM write policy (P1-3): 0 SPI writes in steady state, single write on build change.
 	check(!garnet_watchdog_should_write_on_start(0u, false, false, false),
 	      "steady state unchanged build performs 0 SPI writes");
@@ -285,6 +351,69 @@ int main() {
 	      "empty strike file rejected");
 	check(!garnet_watchdog_disk_strike_vnode_ok(true, false, 0u, 0644u, 65u),
 	      "oversized strike file rejected");
+
+	// Disk strike record: "<count> <boot id> <build sig>"; a bare count is still accepted.
+	{
+		const auto rec = [](const char *t) {
+			return garnet_watchdog_parse_strike_record(
+				reinterpret_cast<const uint8_t *>(t), std::strlen(t));
+		};
+		const WatchdogStrikeRecord bare = rec("2\n");
+		check(bare.count == 2u && bare.bootId == 0u && bare.sig[0] == '\0', "bare count record");
+		const WatchdogStrikeRecord full = rec("3 00c0ffee 25A1/207\n");
+		check(full.count == 3u && full.bootId == 0x00c0ffeeu &&
+		      std::strcmp(full.sig, "25A1/207") == 0, "full record");
+		const WatchdogStrikeRecord badId = rec("2 xyz 25A1/207\n");
+		check(badId.count == 2u && badId.bootId == 0u && badId.sig[0] == '\0',
+		      "damaged tail keeps the count");
+		check(rec("x 00c0ffee 25A1/207").count == 0u, "non-numeric count reads as zero");
+		check(garnet_watchdog_parse_strike_record(nullptr, 4u).count == 0u, "NULL record");
+
+		check(garnet_watchdog_prior_strikes(full, 0x1234u, "25A1/207") == 3u,
+		      "record from an earlier boot counts in full");
+		check(garnet_watchdog_prior_strikes(full, 0x00c0ffeeu, "25A1/207") == 2u,
+		      "strike already added by this boot is not a prior failure");
+		check(garnet_watchdog_prior_strikes(full, 0x1234u, "25A1/208") == 0u,
+		      "failures of a different build do not count");
+		check(garnet_watchdog_prior_strikes(bare, 0x1234u, "25A1/207") == 2u,
+		      "bare count applies to any build");
+		check(garnet_watchdog_prior_strikes(WatchdogStrikeRecord {}, 0u, "") == 0u,
+		      "empty record has no strikes");
+	}
+
+	// Data volume readiness: /Library exists on the sealed root before Data mounts.
+	check(!garnet_watchdog_data_volume_ready(false, true, 1u, 2u), "missing directory is not ready");
+	check(!garnet_watchdog_data_volume_ready(true, true, 1u, 1u),
+	      "directory on the root volume is not ready");
+	check(garnet_watchdog_data_volume_ready(true, true, 1u, 2u), "directory on another volume is ready");
+	check(garnet_watchdog_data_volume_ready(true, false, 0u, 0u),
+	      "presence decides when volume ids are unavailable");
+
+	// Acceleration gate.
+	{
+		using S = WatchdogDiskStatus;
+		using G = WatchdogAccelGate;
+		constexpr uint32_t B = kWatchdogGateBudgetMs;
+		const auto gate = [](bool proven, bool bypass, S st, uint32_t n, uint32_t waited) {
+			return garnet_watchdog_accel_gate_step(proven, bypass, st, n, waited, kWatchdogGateBudgetMs);
+		};
+		check(gate(true, false, S::NotMounted, 0u, 0u) == G::Open, "proven NVRAM never waits");
+		check(gate(true, false, S::Present, 9u, 0u) == G::Open, "proven NVRAM ignores disk strikes");
+		check(gate(false, true, S::Present, 9u, 0u) == G::Open, "garnet-watchdog=0 bypasses the gate");
+		check(gate(false, false, S::NotMounted, 0u, 0u) == G::Pending, "unmounted volume waits");
+		check(gate(false, false, S::Unreadable, 0u, 0u) == G::Pending,
+		      "unreadable directory is not taken for zero strikes");
+		check(gate(false, false, S::Absent, 0u, 0u) == G::Open, "no strike file opens at once");
+		check(gate(false, false, S::Untrusted, 0u, 0u) == G::Open, "untrusted file opens");
+		check(gate(false, false, S::Present, 1u, 0u) == G::Open, "one prior failure opens");
+		check(gate(false, false, S::Present, 2u, 0u) == G::Parked, "two prior failures park");
+		check(gate(false, false, S::Present, 16u, B) == G::Parked, "known count wins at the deadline");
+		check(gate(false, false, S::NotMounted, 0u, B - 1u) == G::Pending, "waits up to the budget");
+		check(gate(false, false, S::NotMounted, 0u, B) == G::TimedOut, "unmounted at the deadline stays off");
+		check(gate(false, false, S::Unreadable, 0u, B) == G::TimedOut, "unreadable at the deadline stays off");
+		check(gate(false, false, S::Absent, 0u, B) == G::Open, "readable at the deadline opens");
+	}
+	check(garnet_watchdog_gate_poll_ms(0u) <= 25u, "first second polls quickly");
 
 	std::printf("garnet_boot_watchdog_test: %d/%d checks passed, %d failed\n",
 	            gRun - gFail, gRun, gFail);
