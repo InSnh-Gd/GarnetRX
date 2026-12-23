@@ -751,6 +751,7 @@ struct GarnetCoreTestsRunner {
         var kmutilLoaded = "org.garnet.driver\norg.garnet.hdau\norg.garnet.accel\norg.garnet.pcibarcompat\norg.garnet.smc"
         var foreignAuxKexts: [(bundleID: String, bundlePath: String)] = []
         var failKmutilCreate = false
+        var onKmutilCreate: (() -> Void)?
         var omitBundleIDsInKmutilCreate: Set<String> = []
         var failChmodPathSuffix: String? = nil
         var failGarnetTest = false
@@ -993,6 +994,7 @@ struct GarnetCoreTestsRunner {
                     return CommandResult(exitCode: 0, stdout: kmutilLoaded, stderr: "")
                 }
                 if arguments.first == "create" {
+                    onKmutilCreate?()
                     if failKmutilCreate {
                         return CommandResult(exitCode: 1, stdout: "", stderr: "injected kmutil create error")
                     }
@@ -8741,6 +8743,44 @@ struct GarnetCoreTestsRunner {
               && !fm.fileExists(atPath: garnetKext.path))
     }
 
+    static func runIncompleteRollbackTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let sysRoot = tempRoot.appendingPathComponent("incomplete-rollback")
+        try fm.createDirectory(at: sysRoot, withIntermediateDirectories: true)
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let fix = try buildSyntheticKCsAndPayload(root: sysRoot, iopciData: iopci)
+        let mock = MockCommandRunner()
+        let env = HostEnvironment(sysRoot: sysRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: mock, effectiveUID: 501)
+        func options(free: Int64? = nil) -> InstallOptions {
+            InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false,
+                           allowNonRootSandbox: true, availableBytes: free)
+        }
+        let installedKext = sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext")
+
+        var spaceError = ""
+        do { _ = try SystemDiskInstaller.install(payloadURL: fix.payloadDir, options: options(free: 1024), env: env) }
+        catch { spaceError = "\(error)" }
+        check("install refuses when backups and new files do not fit",
+              spaceError.contains("free space") && !fm.fileExists(atPath: installedKext.path))
+
+        // Make one installed item impossible to restore, then fail the AuxKC build.
+        mock.failKmutilCreate = true
+        mock.onKmutilCreate = {
+            try? fm.removeItem(at: installedKext)
+            try? fm.createSymbolicLink(at: installedKext, withDestinationURL: tempRoot)
+        }
+        var failure = ""
+        do { _ = try SystemDiskInstaller.install(payloadURL: fix.payloadDir, options: options(), env: env) }
+        catch { failure = "\(error)" }
+        let backups = (try? fm.contentsOfDirectory(atPath: sysRoot.appendingPathComponent(String(GarnetPaths.backupsDir.dropFirst())).path)) ?? []
+        check("failed rollback is reported as incomplete, with the path and the backup directory",
+              failure.contains("INCOMPLETE ROLLBACK") && !failure.contains("rolled back")
+              && failure.contains("Garnet.kext") && failure.contains("injected kmutil create error")
+              && backups.contains { $0.hasPrefix("keep-install-") && failure.contains($0) })
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -8759,6 +8799,7 @@ struct GarnetCoreTestsRunner {
             try runVaultRefusalTests(tempRoot: tempRoot)
             try runRecoveryUninstallSIPTests(tempRoot: tempRoot)
             try runMissingForeignKextTests(tempRoot: tempRoot)
+            try runIncompleteRollbackTests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runSIP0003AndRebuildAuxTests(tempRoot: tempRoot)
             try runBootKCFullSIPTests(tempRoot: tempRoot)
