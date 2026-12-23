@@ -44,6 +44,8 @@ SPV_FIXTURES := $(BUILD)/wg_spec.spv $(BUILD)/wg_fixed.spv $(BUILD)/local_args.s
 MOCK_CLSPV := $(BUILD)/mock_clspv.sh
 TEST_BIN := $(BUILD)/test-opencl-icd
 PROBE_TEST_BIN := $(BUILD)/test-opencl-probe
+# Built with the tests but not run by them: it needs a real GPU and compiler (see hw/ndrange-check.c).
+HW_CHECK_BIN := $(BUILD)/ndrange-check
 
 .PHONY: all test clean
 
@@ -71,7 +73,10 @@ $(TEST_BIN): test-opencl-icd.c $(LIB_OPENCL) ../garnet_cl_types.h ../garnet_cl_s
 $(PROBE_TEST_BIN): test-opencl-probe.c ../garnet_cl_probe_pure.h Makefile | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) test-opencl-probe.c -o "$@"
 
-test: $(TEST_BIN) $(PROBE_TEST_BIN) $(MOCK_VK) $(SPV_BIN) $(SPV_FIXTURES) $(MOCK_CLSPV)
+$(HW_CHECK_BIN): hw/ndrange-check.c hw/ndrange_expect.h $(LIB_OPENCL) ../garnet_cl_types.h Makefile | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) hw/ndrange-check.c $(TEST_LINK) -o "$@"
+
+test: $(TEST_BIN) $(PROBE_TEST_BIN) $(HW_CHECK_BIN) $(MOCK_VK) $(SPV_BIN) $(SPV_FIXTURES) $(MOCK_CLSPV)
 	"$(PROBE_TEST_BIN)"
 	GARNET_OPENCL_VK_ICD="$(MOCK_VK)" \
 	GARNET_MOCK_VK_NAME="Garnet Simulated Compute GPU" \
