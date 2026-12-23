@@ -106,6 +106,41 @@ void test_allowlist_denylist_and_strikes(Suite &s) {
     s.check(strike_add(st, 0xA5ull) == kStrikeLimit, "full strike table fails closed");
     s.check(verb_run(true, al.data(), rdna4a_arg(RDNA4A_OP_STRIKES, 0u), out, &st) == kAllowOk &&
             out[4] == 0xA1ull && out[5] == 3u && out[12] == kStrikeLimit, "verb_run reports strike table");
+
+    // Video-helper strike TTL: 3 strikes -> 60 s cooldown refusal -> recovery after cooldown.
+    StrikeTab vt{};
+    constexpr uint64_t t0 = 1000000000ull;
+    s.check(strike_add_at(vt, 0xB1ull, t0) == 1u &&
+            strike_add_at(vt, 0xB1ull, t0 + 1000ull) == 2u &&
+            strike_add_at(vt, 0xB1ull, t0 + 2000ull) == 3u, "helper accumulates 3 strikes");
+    s.check(strike_effective_refused(strike_count(vt, 0xB1ull), strike_last_ns(vt, 0xB1ull),
+                                     t0 + 2000ull + kVideoHelperCooldownNs - 1ull, true),
+            "helper refused during 60 s cooldown");
+    bool reset = false;
+    s.check(!strike_effective_refused(strike_count(vt, 0xB1ull), strike_last_ns(vt, 0xB1ull),
+                                      t0 + 2000ull + kVideoHelperCooldownNs, true, &reset) && reset,
+            "helper recovers after 60 s cooldown");
+    strike_decay_and_reset(vt, 0xB1ull, t0 + 2000ull + kVideoHelperCooldownNs, true, &reset);
+    s.check(reset && strike_count(vt, 0xB1ull) == 0u, "cooldown clears helper strikes");
+    // 5-minute idle decay clears sub-threshold strikes without requiring refusal.
+    StrikeTab idle{};
+    strike_add_at(idle, 0xB2ull, t0);
+    strike_add_at(idle, 0xB2ull, t0 + 1000ull);
+    s.check(strike_count(idle, 0xB2ull) == 2u &&
+            !strike_effective_refused(2u, t0 + 1000ull, t0 + 1000ull + kVideoHelperStrikeDecayNs - 1ull, true),
+            "sub-threshold helper allowed before decay");
+    strike_decay_and_reset(idle, 0xB2ull, t0 + 1000ull + kVideoHelperStrikeDecayNs, true, &reset);
+    s.check(reset && strike_count(idle, 0xB2ull) == 0u, "5-minute idle decay clears helper strikes");
+    // Ordinary apps remain permanently refused at 3 strikes regardless of elapsed time.
+    s.check(strike_effective_refused(3u, t0, t0 + kVideoHelperStrikeDecayNs * 10ull, false),
+            "ordinary app remains permanently refused at 3 strikes");
+    s.check(strike_admit_named(true, 3u, t0 + 1000ull, t0 + 1000ull + kVideoHelperCooldownNs,
+                               "VTDecoderXPCSer", false, false) &&
+            strike_admit_named(true, 3u, t0 + 1000ull, t0 + 1000ull + kVideoHelperCooldownNs - 1ull,
+                               "VTDecoderXPCSer", false, false) == false &&
+            strike_admit_named(true, 3u, t0, t0 + kVideoHelperStrikeDecayNs * 2ull,
+                               "com.example.app", false, false) == false,
+            "named admission applies helper cooldown only to video helpers");
 }
 
 void test_budget_close_log_and_appvis(Suite &s) {

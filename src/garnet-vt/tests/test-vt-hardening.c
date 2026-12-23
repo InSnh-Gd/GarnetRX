@@ -1868,6 +1868,14 @@ static void test_shared_va_gva_engine(void) {
     uint64_t fHint = 0;
     assert(garnet_vt_decode_engine_submit(hintDec, &hintReq, &fHint) == VK_SUCCESS && fHint > 0);
     assert(garnet_vt_decode_engine_flush(hintDec, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
+    /* Explicit session reset must fail closed on NULL, cleanly tear down and recreate session,
+     * and preserve monotonic fence progression across resubmitted parameter sets. */
+    assert(garnet_vt_decode_engine_reset_session(NULL) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(garnet_vt_decode_engine_reset_session(hintDec) == VK_SUCCESS);
+    uint64_t fAfterReset = 0;
+    assert(garnet_vt_decode_engine_submit(hintDec, &hintReq, &fAfterReset) == VK_SUCCESS &&
+           fAfterReset > fHint);
+    assert(garnet_vt_decode_engine_flush(hintDec, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
     garnet_vt_decode_engine_destroy(hintDec);
     assert(garnet_vt_shared_device_refcount(sharedHint) == 1);
     garnet_vt_release_shared_device(sharedHint);

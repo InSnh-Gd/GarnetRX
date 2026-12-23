@@ -42,6 +42,10 @@ struct garnet_vt_decode_engine {
     bool sessionReady;
     bool dpbInitialized;
     bool poisoned;
+    bool h264HeaderKnown;
+    uint64_t h264HeaderHash;
+    bool h265HeaderKnown;
+    uint64_t h265HeaderHash;
     uint64_t lastRetiredFence;
     uint64_t failedFence;
     uint32_t sliceOffsets[GARNET_VT_ENGINE_MAX_SLICES];
@@ -317,6 +321,8 @@ static VkResult scan_nals(uint32_t fourcc, const uint8_t *data, size_t bytes, ui
     return out->sliceCnt ? VK_SUCCESS : VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
 }
 
+static uint64_t hash_nals(const uint8_t *const *nals, const size_t *sizes, size_t count);
+
 VkResult garnet_vt_decode_engine_create(struct garnet_vt_device *device,
                                         const struct garnet_vt_decode_config *config,
                                         struct garnet_vt_decode_engine **outEngine) {
@@ -364,11 +370,18 @@ VkResult garnet_vt_decode_engine_create(struct garnet_vt_device *device,
         res = setup_h264_decode_session(eng, config->spsNals, config->spsSizes, config->spsCount,
                                         config->ppsNals, config->ppsSizes, config->ppsCount);
         if (res != VK_SUCCESS) goto fail;
+        eng->h264HeaderKnown = true;
+        eng->h264HeaderHash = hash_nals(config->spsNals, config->spsSizes, config->spsCount) ^
+                              (hash_nals(config->ppsNals, config->ppsSizes, config->ppsCount) << 1);
     } else if (config->fourcc == 'hvc1' && config->vpsCount && config->spsCount && config->ppsCount) {
         res = setup_h265_decode_session(eng, config->vpsNals, config->vpsSizes, config->vpsCount,
                                         config->spsNals, config->spsSizes, config->spsCount,
                                         config->ppsNals, config->ppsSizes, config->ppsCount);
         if (res != VK_SUCCESS) goto fail;
+        eng->h265HeaderKnown = true;
+        eng->h265HeaderHash = hash_nals(config->vpsNals, config->vpsSizes, config->vpsCount) ^
+                              (hash_nals(config->spsNals, config->spsSizes, config->spsCount) << 1) ^
+                              (hash_nals(config->ppsNals, config->ppsSizes, config->ppsCount) << 2);
     }
 
     *outEngine = eng;
@@ -388,6 +401,50 @@ static void engine_invalidate_dpb_on_presubmit_failure(struct garnet_vt_decode_e
         if (engine->fourcc == 'avc1') engine->h264Dpb = (struct garnet_vt_h264_dpb){0};
         else engine->h265Dpb = (struct garnet_vt_h265_dpb){0};
     }
+}
+
+static uint64_t hash_nals(const uint8_t *const *nals, const size_t *sizes, size_t count) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t *p = nals[i];
+        const size_t n = sizes[i];
+        if (!p) return 0ull;
+        for (size_t j = 0; j < n; ++j) {
+            h ^= p[j];
+            h *= 1099511628211ull;
+        }
+        h ^= 0xffu;
+        h *= 1099511628211ull;
+    }
+    return h ? h : 1ull;
+}
+
+static void garnet_vt_decode_engine_reset_session_locked(struct garnet_vt_decode_engine *engine) {
+    if (!engine || !engine->handles.device) return;
+    (void)garnet_vt_ring_drain(&engine->ring, &engine->imports,
+                               GARNET_VT_DEFAULT_TIMEOUT_NS, decode_slot_completed, engine);
+    const uint64_t nextFence = engine->ring.nextFence;
+    garnet_vt_ring_destroy(&engine->handles, &engine->ring);
+    garnet_vt_destroy_dpb(&engine->handles, &engine->dpb);
+    garnet_vt_destroy_session(&engine->handles, &engine->video);
+    memset(&engine->profile, 0, sizeof(engine->profile));
+    memset(&engine->h264, 0, sizeof(engine->h264));
+    memset(&engine->h264Dpb, 0, sizeof(engine->h264Dpb));
+    memset(&engine->h265, 0, sizeof(engine->h265));
+    memset(&engine->h265Dpb, 0, sizeof(engine->h265Dpb));
+    engine->sessionReady = false;
+    engine->dpbInitialized = false;
+    engine->h264HeaderKnown = false;
+    engine->h264HeaderHash = 0ull;
+    engine->h265HeaderKnown = false;
+    engine->h265HeaderHash = 0ull;
+    const VkResult res = garnet_vt_ring_init(&engine->handles, false, NULL, &engine->ring);
+    if (res != VK_SUCCESS) {
+        engine->poisoned = true;
+        return;
+    }
+    engine->ring.nextFence = nextFence ? nextFence : 1ull;
+    garnet_vt_telemetry_init(&engine->ring.telemetry, engine->defaultBudgetNs);
 }
 
 VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
@@ -433,6 +490,76 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
             if (res != VK_SUCCESS) {
                 pthread_mutex_unlock(&engine->lock);
                 return res;
+            }
+            if (engine->fourcc == 'avc1' && scan.spsCnt && scan.ppsCnt) {
+                engine->h264HeaderKnown = true;
+                engine->h264HeaderHash = hash_nals(scan.sps, scan.spsSz, scan.spsCnt) ^
+                                         (hash_nals(scan.pps, scan.ppsSz, scan.ppsCnt) << 1);
+            } else if (engine->fourcc == 'hvc1' && scan.vpsCnt && scan.spsCnt && scan.ppsCnt) {
+                engine->h265HeaderKnown = true;
+                engine->h265HeaderHash = hash_nals(scan.vps, scan.vpsSz, scan.vpsCnt) ^
+                                         (hash_nals(scan.sps, scan.spsSz, scan.spsCnt) << 1) ^
+                                         (hash_nals(scan.pps, scan.ppsSz, scan.ppsCnt) << 2);
+            }
+        } else if (engine->fourcc == 'avc1' && scan.spsCnt && scan.ppsCnt) {
+            const uint64_t hash = hash_nals(scan.sps, scan.spsSz, scan.spsCnt) ^
+                                  (hash_nals(scan.pps, scan.ppsSz, scan.ppsCnt) << 1);
+            if (!engine->h264HeaderKnown || hash != engine->h264HeaderHash) {
+                struct garnet_vt_h264_parameters *next = calloc(1, sizeof(*next));
+                if (!next) {
+                    pthread_mutex_unlock(&engine->lock);
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                res = garnet_vt_h264_parameters_init_many(next,
+                                                          scan.sps, scan.spsSz, scan.spsCnt,
+                                                          scan.pps, scan.ppsSz, scan.ppsCnt);
+                if (res == VK_SUCCESS) {
+                    garnet_vt_decode_engine_reset_session_locked(engine);
+                    if (!engine->poisoned) {
+                        memcpy(&engine->h264, next, sizeof(engine->h264));
+                        res = setup_h264_decode_session_from_params(engine);
+                        if (res == VK_SUCCESS) {
+                            engine->h264HeaderKnown = true;
+                            engine->h264HeaderHash = hash;
+                        }
+                    }
+                }
+                free(next);
+                if (res != VK_SUCCESS) {
+                    pthread_mutex_unlock(&engine->lock);
+                    return res;
+                }
+            }
+        } else if (engine->fourcc == 'hvc1' && scan.vpsCnt && scan.spsCnt && scan.ppsCnt) {
+            const uint64_t hash = hash_nals(scan.vps, scan.vpsSz, scan.vpsCnt) ^
+                                  (hash_nals(scan.sps, scan.spsSz, scan.spsCnt) << 1) ^
+                                  (hash_nals(scan.pps, scan.ppsSz, scan.ppsCnt) << 2);
+            if (!engine->h265HeaderKnown || hash != engine->h265HeaderHash) {
+                struct garnet_vt_h265_parameters *next = calloc(1, sizeof(*next));
+                if (!next) {
+                    pthread_mutex_unlock(&engine->lock);
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                res = garnet_vt_h265_parameters_init_many(next,
+                                                          scan.vps, scan.vpsSz, scan.vpsCnt,
+                                                          scan.sps, scan.spsSz, scan.spsCnt,
+                                                          scan.pps, scan.ppsSz, scan.ppsCnt);
+                if (res == VK_SUCCESS) {
+                    garnet_vt_decode_engine_reset_session_locked(engine);
+                    if (!engine->poisoned) {
+                        memcpy(&engine->h265, next, sizeof(engine->h265));
+                        res = setup_h265_decode_session_from_params(engine);
+                        if (res == VK_SUCCESS) {
+                            engine->h265HeaderKnown = true;
+                            engine->h265HeaderHash = hash;
+                        }
+                    }
+                }
+                free(next);
+                if (res != VK_SUCCESS) {
+                    pthread_mutex_unlock(&engine->lock);
+                    return res;
+                }
             }
         }
     }
@@ -590,6 +717,51 @@ VkResult garnet_vt_decode_engine_flush(struct garnet_vt_decode_engine *engine, u
                                               decode_slot_completed, engine);
     pthread_mutex_unlock(&engine->lock);
     return res;
+}
+
+VkResult garnet_vt_decode_engine_reset_session(struct garnet_vt_decode_engine *engine) {
+    if (!engine) return VK_ERROR_INITIALIZATION_FAILED;
+    pthread_mutex_lock(&engine->lock);
+    if (engine->poisoned || engine->ring.poisoned) {
+        pthread_mutex_unlock(&engine->lock);
+        return VK_ERROR_DEVICE_LOST;
+    }
+    VkResult res = garnet_vt_ring_drain(&engine->ring, &engine->imports,
+                                        GARNET_VT_DEFAULT_TIMEOUT_NS,
+                                        decode_slot_completed, engine);
+    if (res != VK_SUCCESS || engine->ring.inFlight > 0u || engine->poisoned || engine->ring.poisoned) {
+        pthread_mutex_unlock(&engine->lock);
+        return (res != VK_SUCCESS) ? res : VK_ERROR_DEVICE_LOST;
+    }
+    const uint64_t nextFence = engine->ring.nextFence;
+    if (engine->handles.device) {
+        garnet_vt_ring_destroy(&engine->handles, &engine->ring);
+        garnet_vt_destroy_dpb(&engine->handles, &engine->dpb);
+        garnet_vt_destroy_session(&engine->handles, &engine->video);
+    }
+    memset(&engine->profile, 0, sizeof(engine->profile));
+    memset(&engine->h264, 0, sizeof(engine->h264));
+    memset(&engine->h264Dpb, 0, sizeof(engine->h264Dpb));
+    memset(&engine->h265, 0, sizeof(engine->h265));
+    memset(&engine->h265Dpb, 0, sizeof(engine->h265Dpb));
+    engine->sessionReady = false;
+    engine->dpbInitialized = false;
+    engine->h264HeaderKnown = false;
+    engine->h264HeaderHash = 0ull;
+    engine->h265HeaderKnown = false;
+    engine->h265HeaderHash = 0ull;
+    if (engine->handles.device) {
+        res = garnet_vt_ring_init(&engine->handles, false, NULL, &engine->ring);
+        if (res != VK_SUCCESS) {
+            engine->poisoned = true;
+            pthread_mutex_unlock(&engine->lock);
+            return res;
+        }
+        engine->ring.nextFence = nextFence ? nextFence : 1ull;
+        garnet_vt_telemetry_init(&engine->ring.telemetry, engine->defaultBudgetNs);
+    }
+    pthread_mutex_unlock(&engine->lock);
+    return VK_SUCCESS;
 }
 
 void garnet_vt_decode_engine_destroy(struct garnet_vt_decode_engine *engine) {

@@ -33,6 +33,8 @@ constexpr uint32_t kDenyListPages   = kMaxDenyEntries / kListPerPage;
 constexpr uint32_t kOutN            = g2::kOutN;
 constexpr uint32_t kStrikeLimit     = 3u;
 constexpr uint32_t kStrikeSlots     = 4u;
+constexpr uint64_t kVideoHelperStrikeDecayNs = 300ull * 1000000000ull;
+constexpr uint64_t kVideoHelperCooldownNs    = 60ull * 1000000000ull;
 constexpr uint32_t kUnmapMaxPerBo   = 256u;
 constexpr uint32_t kLogPerSec       = 5u;
 constexpr uint64_t kAppVisDefault   = 64ull << 20;
@@ -221,6 +223,7 @@ inline void dl_clear(uint64_t *list) {
 struct StrikeTab {
     uint64_t key[kStrikeSlots];
     uint32_t cnt[kStrikeSlots];
+    uint64_t lastNs[kStrikeSlots];
 };
 
 inline uint32_t strike_count(const StrikeTab &t, uint64_t key) {
@@ -233,11 +236,12 @@ inline uint32_t strike_count(const StrikeTab &t, uint64_t key) {
     return 0u;
 }
 
-inline uint32_t strike_add(StrikeTab &t, uint64_t key) {
+inline uint32_t strike_add_at(StrikeTab &t, uint64_t key, uint64_t nowNs) {
     if (key == 0ull) return kStrikeLimit;
     for (uint32_t i = 0u; i < kStrikeSlots; ++i) {
         uint64_t cur = __atomic_load_n(&t.key[i], __ATOMIC_ACQUIRE);
         if (cur == key) {
+            __atomic_store_n(&t.lastNs[i], nowNs, __ATOMIC_RELEASE);
             return __atomic_add_fetch(&t.cnt[i], 1u, __ATOMIC_ACQ_REL);
         }
         if (cur == 0ull) {
@@ -245,6 +249,7 @@ inline uint32_t strike_add(StrikeTab &t, uint64_t key) {
             if (__atomic_compare_exchange_n(&t.key[i], &exp, key, false,
                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ||
                 exp == key) {
+                __atomic_store_n(&t.lastNs[i], nowNs, __ATOMIC_RELEASE);
                 return __atomic_add_fetch(&t.cnt[i], 1u, __ATOMIC_ACQ_REL);
             }
         }
@@ -252,14 +257,102 @@ inline uint32_t strike_add(StrikeTab &t, uint64_t key) {
     // Check once more if a racing thread inserted into a later slot.
     for (uint32_t i = 0u; i < kStrikeSlots; ++i) {
         if (__atomic_load_n(&t.key[i], __ATOMIC_ACQUIRE) == key) {
+            __atomic_store_n(&t.lastNs[i], nowNs, __ATOMIC_RELEASE);
             return __atomic_add_fetch(&t.cnt[i], 1u, __ATOMIC_ACQ_REL);
         }
     }
     return kStrikeLimit; // Table full: fail closed
 }
 
+inline uint32_t strike_add(StrikeTab &t, uint64_t key) {
+    return strike_add_at(t, key, 0ull);
+}
+
 constexpr bool strike_refused(uint32_t strikes) {
     return strikes >= kStrikeLimit;
+}
+
+constexpr uint64_t strike_elapsed_ns(uint64_t lastNs, uint64_t nowNs) {
+    return (nowNs >= lastNs) ? (nowNs - lastNs) : 0ull;
+}
+
+/* Decay idle video-helper strikes after 5 minutes and clear them after 60 s cooldown. */
+inline void strike_decay_and_reset(StrikeTab &t, uint64_t key, uint64_t nowNs,
+                                   bool isVideoHelper, bool *resetOut = nullptr) {
+    if (resetOut) *resetOut = false;
+    if (key == 0ull || !isVideoHelper) return;
+    for (uint32_t i = 0u; i < kStrikeSlots; ++i) {
+        if (__atomic_load_n(&t.key[i], __ATOMIC_ACQUIRE) != key) continue;
+        uint32_t cur = __atomic_load_n(&t.cnt[i], __ATOMIC_ACQUIRE);
+        if (cur == 0u) continue;
+        const uint64_t lastNs = __atomic_load_n(&t.lastNs[i], __ATOMIC_ACQUIRE);
+        const uint64_t elapsed = strike_elapsed_ns(lastNs, nowNs);
+        const bool decayed = lastNs != 0ull && elapsed >= kVideoHelperStrikeDecayNs;
+        const bool cooled = strike_refused(cur) && lastNs != 0ull &&
+                            elapsed >= kVideoHelperCooldownNs;
+        if (!decayed && !cooled) continue;
+        if (__atomic_compare_exchange_n(&t.cnt[i], &cur, 0u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&t.lastNs[i], 0ull, __ATOMIC_RELEASE);
+            if (resetOut) *resetOut = true;
+        }
+        return;
+    }
+}
+
+inline uint64_t strike_last_ns(const StrikeTab &t, uint64_t key) {
+    if (key == 0ull) return 0ull;
+    for (uint32_t i = 0u; i < kStrikeSlots; ++i) {
+        if (__atomic_load_n(&t.key[i], __ATOMIC_ACQUIRE) == key) {
+            return __atomic_load_n(&t.lastNs[i], __ATOMIC_ACQUIRE);
+        }
+    }
+    return 0ull;
+}
+
+inline void strike_clear(StrikeTab &t, uint64_t key) {
+    if (key == 0ull) return;
+    for (uint32_t i = 0u; i < kStrikeSlots; ++i) {
+        if (__atomic_load_n(&t.key[i], __ATOMIC_ACQUIRE) == key) {
+            __atomic_store_n(&t.cnt[i], 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&t.lastNs[i], 0ull, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+/*
+ * Effective refusal and recovery decision for a caller with `strikes`:
+ * ordinary apps remain refused permanently at 3 strikes; video helpers are
+ * refused during a 60 s cooldown after the 3rd strike and admitted again once
+ * it expires (or after 5 minutes idle decay). `resetOut` signals that the
+ * helper's stored strike entry should be cleared.
+ */
+constexpr bool strike_effective_refused(uint32_t strikes, uint64_t lastStrikeNs,
+                                        uint64_t nowNs, bool isVideoHelper,
+                                        bool *resetOut = nullptr) {
+    if (resetOut) *resetOut = false;
+    if (!strike_refused(strikes)) return false;
+    if (!isVideoHelper) return true;
+    const uint64_t elapsed = strike_elapsed_ns(lastStrikeNs, nowNs);
+    if (lastStrikeNs != 0ull && (elapsed >= kVideoHelperCooldownNs ||
+                                 elapsed >= kVideoHelperStrikeDecayNs)) {
+        if (resetOut) *resetOut = true;
+        return false;
+    }
+    return true;
+}
+
+/* Full admission wrapper for a named caller; helpers recover after cooldown/decay. */
+inline bool strike_admit_named(bool listed, uint32_t strikes, uint64_t lastStrikeNs,
+                               uint64_t nowNs, const char *comm, bool strict = false,
+                               bool denied = false, bool *resetOut = nullptr) {
+    const bool helper = rdna4native::policy::video_helper_name(comm);
+    bool reset = false;
+    const bool refused = strike_effective_refused(strikes, lastStrikeNs, nowNs, helper, &reset);
+    if (resetOut) *resetOut = reset || refused;
+    if (denied || (!listed && strict)) return false;
+    return !refused;
 }
 
 constexpr bool app_admit(bool listed, uint32_t strikes, bool strict = false, bool denied = false) {

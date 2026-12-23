@@ -78,6 +78,74 @@ static struct garnet_vt_surface_ops garnet_apple_iosurface_ops(void) {
     return ops;
 }
 
+static void garnet_apple_fill_neutral_black(IOSurfaceRef surface,
+                                            const struct garnet_vt_surface *vtSurf,
+                                            bool fullRange) {
+    if (!surface || !vtSurf) return;
+    const bool is10Bit =
+        (vtSurf->layout.format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16);
+    uint8_t *base = (uint8_t *)garnet_vt_lock_iosurface(surface, false);
+    if (!base) return;
+    const struct garnet_avd_black_fill_geometry geom = {
+        .width = vtSurf->layout.width,
+        .height = vtSurf->layout.height,
+        .planeOffset = { vtSurf->layout.offset[0], vtSurf->layout.offset[1] },
+        .planePitch = { vtSurf->layout.pitch[0], vtSurf->layout.pitch[1] },
+        .backingBytes = vtSurf->layout.bytes,
+        .is10Bit = is10Bit,
+        .fullRange = fullRange,
+    };
+    (void)garnet_avd_fill_neutral_black(base, &geom);
+    garnet_vt_unlock_iosurface(surface, false);
+}
+
+static void garnet_apple_notify_decode_failure(void *userCtx,
+                                               void *devPtr,
+                                               enum garnet_avd_route route,
+                                               const void *codecParams,
+                                               const struct garnet_avd_command *chainedOutputCmd,
+                                               uint32_t width,
+                                               uint32_t height,
+                                               uint32_t dstFourCC) {
+    (void)userCtx;
+    (void)codecParams;
+    (void)width;
+    (void)height;
+#ifdef GARNET_VA_GVA_WITH_VT
+    if (!devPtr) return;
+    if (route != GARNET_AVD_ROUTE_H264_DECODE && route != GARNET_AVD_ROUTE_HEVC_DECODE) return;
+    if (!chainedOutputCmd || !chainedOutputCmd->codecParams) return;
+    void *outSurfRef = NULL;
+    if (!garnet_avd_safe_read_at(chainedOutputCmd->codecParams,
+                                 GARNET_AVD_PP_OUT_SURFACE_OFF,
+                                 &outSurfRef,
+                                 sizeof(outSurfRef)) || !outSurfRef) {
+        return;
+    }
+    (void)codecParams;
+    (void)width;
+    (void)height;
+    uintptr_t probeWord = 0u;
+    if (!garnet_avd_safe_read(outSurfRef, &probeWord, sizeof(probeWord))) return;
+    IOSurfaceRef surface = resolve_iosurface_target(0u, outSurfRef, &(bool){ false });
+    if (!surface) return;
+    struct garnet_vt_surface vtSurf;
+    memset(&vtSurf, 0, sizeof(vtSurf));
+    const bool fullRange = (dstFourCC == GARNET_AVD_FOURCC_420F ||
+                            dstFourCC == GARNET_AVD_FOURCC_XF20);
+    if (garnet_vt_describe_iosurface(surface, &vtSurf)) {
+        /* A missing codecParams/bitstream decode leaves the destination frame black. */
+        garnet_apple_fill_neutral_black(surface, &vtSurf, fullRange);
+    }
+    CFRelease(surface);
+#else
+    (void)devPtr;
+    (void)route;
+    (void)chainedOutputCmd;
+    (void)dstFourCC;
+#endif
+}
+
 static int32_t vt_dev_retain_decode_locked(struct garnet_apple_vt_dev *dev,
                                            struct garnet_vt_device **outDevice) {
     bool newlyAcquired = false;
@@ -626,8 +694,27 @@ static int32_t garnet_apple_submit_command(void *userCtx,
     if (desc->route == GARNET_AVD_ROUTE_H264_DECODE ||
         desc->route == GARNET_AVD_ROUTE_HEVC_DECODE) {
         if (!ctx->decodeEngine || !desc->bitstreamData || desc->bitstreamBytes == 0u) {
+            const bool fullRange = (desc->outputSurfaceRef || desc->outputSurfaceId != 0u) &&
+                                   (ctx->desc.dstFourCC == GARNET_AVD_FOURCC_420F ||
+                                    ctx->desc.dstFourCC == GARNET_AVD_FOURCC_XF20);
+            if (desc->outputSurfaceRef || desc->outputSurfaceId != 0u) {
+                bool ownsFailSurface = false;
+                IOSurfaceRef failSurface = resolve_iosurface_target(desc->outputSurfaceId,
+                                                                    desc->outputSurfaceRef,
+                                                                    &ownsFailSurface);
+                if (failSurface) {
+                    struct garnet_vt_surface failVt;
+                    memset(&failVt, 0, sizeof(failVt));
+                    if (garnet_vt_describe_iosurface(failSurface, &failVt)) {
+                        garnet_apple_fill_neutral_black(failSurface, &failVt, fullRange);
+                    }
+                    CFRelease(failSurface);
+                }
+            }
             return GARNET_AVD_ERR_UNSUPPORTED;
         }
+        const bool fullRange = (ctx->desc.dstFourCC == GARNET_AVD_FOURCC_420F ||
+                                ctx->desc.dstFourCC == GARNET_AVD_FOURCC_XF20);
         bool ownsSurface = false;
         IOSurfaceRef surface = resolve_iosurface_target(desc->outputSurfaceId,
                                                         desc->outputSurfaceRef,
@@ -647,6 +734,7 @@ static int32_t garnet_apple_submit_command(void *userCtx,
             tileW < vtSurf.layout.width || tileH < vtSurf.layout.height) {
             if (desc->tileOffsetX >= vtSurf.layout.width ||
                 desc->tileOffsetY >= vtSurf.layout.height) {
+                garnet_apple_fill_neutral_black(surface, &vtSurf, fullRange);
                 if (ownsSurface) CFRelease(surface);
                 return GARNET_AVD_ERR_BAD_FORMAT;
             }
@@ -668,6 +756,7 @@ static int32_t garnet_apple_submit_command(void *userCtx,
                                                        copyW,
                                                        copyH,
                                                        subOffsets)) {
+                garnet_apple_fill_neutral_black(surface, &vtSurf, fullRange);
                 if (ownsSurface) CFRelease(surface);
                 return GARNET_AVD_ERR_BAD_FORMAT;
             }
@@ -689,6 +778,7 @@ static int32_t garnet_apple_submit_command(void *userCtx,
         struct garnet_apple_fence_entry *fe = vt_dev_alloc_fence_locked(dev, &avdFence);
         if (!fe) {
             pthread_mutex_unlock(&dev->lock);
+            garnet_apple_fill_neutral_black(surface, &vtSurf, fullRange);
             if (ownsSurface) CFRelease(surface);
             return GARNET_AVD_ERR_UNAVAILABLE;
         }
@@ -700,7 +790,9 @@ static int32_t garnet_apple_submit_command(void *userCtx,
         pthread_mutex_lock(&ctx->engineLock);
         VkResult vr = VK_SUCCESS;
         struct garnet_avd_headers headers;
+        memset(&headers, 0, sizeof(headers));
         uint8_t *accessUnit = NULL;
+        bool sessionReset = false;
         if (desc->codecParams) {
             const bool valid = desc->route == GARNET_AVD_ROUTE_HEVC_DECODE
                 ? garnet_avd_hevc_headers(desc->codecParams, tileW, tileH, ctx->desc.bitDepth, &headers)
@@ -708,8 +800,12 @@ static int32_t garnet_apple_submit_command(void *userCtx,
             if (!valid) {
                 vr = VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             } else {
-                size_t bytes = headers.length[0] + headers.length[1] + headers.length[2];
-                if (!ctx->headers.length[0]) {
+                const size_t bytes = headers.length[0] + headers.length[1] + headers.length[2];
+                const bool headersEmpty = (ctx->headers.length[0] == 0u);
+                const bool headersChanged = !headersEmpty &&
+                    (memcmp(headers.length, ctx->headers.length, sizeof(headers.length)) ||
+                     memcmp(headers.bytes, ctx->headers.bytes, bytes));
+                if (headersEmpty) {
                     accessUnit = malloc(bytes + desc->bitstreamBytes);
                     if (!accessUnit) vr = VK_ERROR_OUT_OF_HOST_MEMORY;
                     else {
@@ -718,19 +814,43 @@ static int32_t garnet_apple_submit_command(void *userCtx,
                         req.bitstream = accessUnit;
                         req.bitstreamBytes = bytes + desc->bitstreamBytes;
                     }
-                } else if (memcmp(headers.length, ctx->headers.length, sizeof(headers.length)) ||
-                           memcmp(headers.bytes, ctx->headers.bytes, bytes)) {
-                    vr = VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                } else if (headersChanged) {
+                    if (tileW != ctx->desc.width || tileH != ctx->desc.height) {
+                        vr = VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                    } else {
+                        vr = garnet_vt_decode_engine_reset_session(ctx->decodeEngine);
+                        if (vr == VK_SUCCESS) {
+                            sessionReset = true;
+                            memset(&ctx->headers, 0, sizeof(ctx->headers));
+                            accessUnit = malloc(bytes + desc->bitstreamBytes);
+                            if (!accessUnit) vr = VK_ERROR_OUT_OF_HOST_MEMORY;
+                            else {
+                                memcpy(accessUnit, headers.bytes, bytes);
+                                memcpy(accessUnit + bytes, desc->bitstreamData, desc->bitstreamBytes);
+                                req.bitstream = accessUnit;
+                                req.bitstreamBytes = bytes + desc->bitstreamBytes;
+                            }
+                        }
+                    }
                 }
             }
         }
         if (vr == VK_SUCCESS) vr = garnet_vt_decode_engine_submit(ctx->decodeEngine, &req, &engineFence);
         if (vr == VK_SUCCESS && accessUnit) {
-            memcpy(ctx->headers.length, headers.length, sizeof(headers.length));
-            memcpy(ctx->headers.bytes, headers.bytes, headers.length[0] + headers.length[1] + headers.length[2]);
+            memcpy(ctx->headers.length, headers.length, sizeof(ctx->headers.length));
+            memcpy(ctx->headers.bytes, headers.bytes, sizeof(ctx->headers.bytes));
+        }
+        if (vr != VK_SUCCESS) {
+            if (sessionReset) {
+                /* Session reset already released the DPB; retry next AU from fresh headers. */
+                memset(&ctx->headers, 0, sizeof(ctx->headers));
+            }
         }
         free(accessUnit);
         pthread_mutex_unlock(&ctx->engineLock);
+        if (vr != VK_SUCCESS) {
+            garnet_apple_fill_neutral_black(surface, &vtSurf, fullRange);
+        }
         if (ownsSurface) CFRelease(surface);
 
         pthread_mutex_lock(&dev->lock);
@@ -967,6 +1087,7 @@ struct garnet_va_gva_backend garnet_va_gva_apple_backend(void) {
     b.submit_command = garnet_apple_submit_command;
     b.query_fence = garnet_apple_query_fence;
     b.release_fence = garnet_apple_release_fence;
+    b.notify_decode_failure = garnet_apple_notify_decode_failure;
     return b;
 }
 

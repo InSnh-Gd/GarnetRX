@@ -103,8 +103,18 @@ bool n1c_app_allowed(const char *comm, bool *struckOut, bool *deniedOut, bool *s
     ScopedLock tbl(gSessionTableLock);
     ensure_allow_seeded_locked();
 
-    const uint32_t strikes = rdna4native::g4::strike_count(gStrikes, key);
-    const bool struck = rdna4native::g4::strike_refused(strikes);
+    const bool isVideoHelper = rdna4native::policy::video_helper_name(comm);
+    const uint64_t nowNs = n1c_now_ns();
+    bool resetStrikes = false;
+    rdna4native::g4::strike_decay_and_reset(gStrikes, key, nowNs, isVideoHelper, &resetStrikes);
+    uint32_t strikes = rdna4native::g4::strike_count(gStrikes, key);
+    bool effectiveReset = false;
+    const bool struck = rdna4native::g4::strike_effective_refused(
+        strikes, rdna4native::g4::strike_last_ns(gStrikes, key), nowNs, isVideoHelper, &effectiveReset);
+    if (effectiveReset && !resetStrikes) {
+        rdna4native::g4::strike_clear(gStrikes, key);
+        strikes = 0u;
+    }
     if (struckOut) *struckOut = struck;
     if (struck) return false;
 
@@ -129,7 +139,8 @@ void n1c_video_strike(uint64_t appKey) {
     if (appKey == 0ull) return;
     n1c_ensure_locks();
     ScopedLock tbl(gSessionTableLock);
-    (void)rdna4native::g4::strike_add(gStrikes, appKey);
+    const uint64_t nowNs = n1c_now_ns();
+    (void)rdna4native::g4::strike_add_at(gStrikes, appKey, nowNs ? nowNs : 1ull);
 }
 
 // ---- Shared non-WindowServer VRAM / visible-VRAM budget --------------------
