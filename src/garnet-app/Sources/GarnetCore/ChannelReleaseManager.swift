@@ -526,6 +526,7 @@ public enum ChannelReleaseManager {
 
     public static let defaultSignableTargets: [LocalCASigningTarget] = [
         LocalCASigningTarget(name: "libgarnetopencl.dylib", installPath: openCLICDDylibPath, kind: .dylib, required: true, signOrder: 10),
+        LocalCASigningTarget(name: "clspv", installPath: GarnetPaths.openclCompilerPath, kind: .executable, required: true, signOrder: 10),
         LocalCASigningTarget(name: "libgarnet_afmf_layer.dylib", installPath: afmfLayerDylibPath, kind: .dylib, required: true, signOrder: 10),
         LocalCASigningTarget(name: "garnetctl", installPath: GarnetPaths.selfContainedCLIPath, kind: .executable, required: true, signOrder: 20),
         LocalCASigningTarget(name: "GarnetDisplayAudio.driver", installPath: displayAudioHALPath, kind: .halDriverBundle, required: true, signOrder: 30),

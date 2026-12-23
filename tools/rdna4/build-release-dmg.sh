@@ -74,6 +74,7 @@ for req_file in \
     "$REPO_ROOT/LICENSE" \
     "$REPO_ROOT/third-party/THIRD-PARTY-LICENSES.txt" \
     "$REPO_ROOT/third-party/LICENSE-LGPL-3.0" \
+    "$REPO_ROOT/third-party/clspv/LICENSES.txt" \
     "$REPO_ROOT/third-party/LICENSE-GPL-3.0" \
     "$PAYLOAD_DIR/LICENSE.amdgpu"
 do
@@ -217,6 +218,7 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
         "$EMBEDDED_PAYLOAD/garnettest" \
         "$EMBEDDED_PAYLOAD/coreml-check" \
         "$EMBEDDED_PAYLOAD/optional/opencl/libgarnetopencl.dylib" \
+        "$EMBEDDED_PAYLOAD/optional/opencl/clspv" \
         "$EMBEDDED_PAYLOAD/optional/afmf/libgarnet_afmf_layer.dylib" \
         "$EMBEDDED_PAYLOAD/optional/vulkan/libvulkan.1.dylib" \
         "$EMBEDDED_PAYLOAD/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib" \
@@ -254,6 +256,7 @@ cp "$REPO_ROOT/LICENSE" "$DMG_ROOT/LICENSE"
 cp "$PAYLOAD_DIR/LICENSE.amdgpu" "$DMG_ROOT/LICENSE.amdgpu"
 cp "$REPO_ROOT/third-party/THIRD-PARTY-LICENSES.txt" "$DMG_ROOT/THIRD-PARTY-LICENSES.txt"
 cp "$REPO_ROOT/third-party/LICENSE-LGPL-3.0" "$DMG_ROOT/LICENSE-LGPL-3.0"
+cp "$REPO_ROOT/third-party/clspv/LICENSES.txt" "$DMG_ROOT/LICENSES-clspv.txt"
 cp "$REPO_ROOT/third-party/LICENSE-GPL-3.0" "$DMG_ROOT/LICENSE-GPL-3.0"
 
 SIGNING_HEADER_EN="Ad-Hoc Signed App"

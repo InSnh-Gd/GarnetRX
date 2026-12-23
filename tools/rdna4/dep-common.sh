@@ -12,7 +12,7 @@ dep_reject_retired() {
 }
 
 dep_load_lock() {
-    local LC_ALL=C lock=$1 line key value seen=' ' req_count=0 vk_count=0 glfw_count=0
+    local LC_ALL=C lock=$1 line key value seen=' ' req_count=0 vk_count=0 glfw_count=0 clspv_count=0
     [ -f "$lock" ] || dep_fail "missing lockfile: $lock"
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in *=*) ;; *) dep_fail "expected KEY=VALUE in $lock" ;; esac
@@ -51,6 +51,17 @@ dep_load_lock() {
             GLFW_COMMIT)
                 [[ "$value" =~ ^[0-9a-f]{40}$ ]] || dep_fail "invalid lockfile SHA: $key"
                 glfw_count=$((glfw_count + 1)) ;;
+            CLSPV_REPO|CLSPV_LLVM_REPO|CLSPV_SPIRV_HEADERS_REPO)
+                case "$key:$value" in
+                    CLSPV_REPO:https://github.com/google/clspv.git) ;;
+                    CLSPV_LLVM_REPO:https://github.com/llvm/llvm-project.git) ;;
+                    CLSPV_SPIRV_HEADERS_REPO:https://github.com/KhronosGroup/SPIRV-Headers.git) ;;
+                    *) dep_fail "invalid lockfile URL: $key" ;;
+                esac
+                clspv_count=$((clspv_count + 1)) ;;
+            CLSPV_COMMIT|CLSPV_LLVM_COMMIT|CLSPV_SPIRV_HEADERS_COMMIT)
+                [[ "$value" =~ ^[0-9a-f]{40}$ ]] || dep_fail "invalid lockfile SHA: $key"
+                clspv_count=$((clspv_count + 1)) ;;
             *) dep_fail "unknown lockfile key: $key" ;;
         esac
         case "$seen" in *" $key "*) dep_fail "duplicate lockfile key: $key" ;; esac
@@ -60,6 +71,15 @@ dep_load_lock() {
     [ "$req_count" -eq 9 ] || dep_fail "missing lockfile keys: $lock"
     [ "$vk_count" -eq 0 ] || [ "$vk_count" -eq 3 ] || dep_fail "incomplete Vulkan-Loader lockfile keys: $lock"
     [ "$glfw_count" -eq 0 ] || [ "$glfw_count" -eq 3 ] || dep_fail "incomplete GLFW lockfile keys: $lock"
+    [ "$clspv_count" -eq 0 ] || [ "$clspv_count" -eq 6 ] || dep_fail "incomplete clspv lockfile keys: $lock"
+}
+
+DEP_CLSPV_PATCH=third-party/clspv/undo-instcombine-byte-offset.patch
+# The dependency name in clspv.garnet-rev. It names the patch too: a clspv without it miscompiles silently.
+dep_clspv_id() {
+    local patch_id
+    patch_id=$(git hash-object --no-filters "$1/$DEP_CLSPV_PATCH") || dep_fail "cannot read $DEP_CLSPV_PATCH"
+    printf 'clspv+%s\n' "${patch_id:0:12}"
 }
 
 dep_checkout() {

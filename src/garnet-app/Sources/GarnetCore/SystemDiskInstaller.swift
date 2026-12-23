@@ -976,7 +976,9 @@ public enum SystemDiskInstaller {
         let openclICDSrcURL = payloadOpenCLDir.appendingPathComponent("garnet.icd")
         let openclPaths = resolvedOpenCLPaths(env: env)
         var openclEntrySt = stat()
+        let openclCompilerSrcURL = payloadOpenCLDir.appendingPathComponent("clspv")
         var hasOpenCL = false
+        var hasOpenCLCompiler = false
         if lstat(payloadOpenCLDir.path, &openclEntrySt) == 0 {
             try assertNotSymlink(url: payloadOpenCLDir)
             guard (openclEntrySt.st_mode & S_IFMT) == S_IFDIR else {
@@ -987,10 +989,15 @@ public enum SystemDiskInstaller {
                     try assertNotSymlink(url: payloadOpenCLDir.appendingPathComponent(rel))
                 }
             }
-            for (srcURL, label) in [
+            var openclSources = [
                 (openclDylibSrcURL, "\(openclPayloadRelDir)/libgarnetopencl.dylib"),
                 (openclICDSrcURL, "\(openclPayloadRelDir)/garnet.icd")
-            ] {
+            ]
+            if fmForPlan.fileExists(atPath: openclCompilerSrcURL.path) {
+                hasOpenCLCompiler = true
+                openclSources.append((openclCompilerSrcURL, "\(openclPayloadRelDir)/clspv"))
+            }
+            for (srcURL, label) in openclSources {
                 try assertNotSymlink(url: srcURL)
                 var st = stat()
                 guard lstat(srcURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
@@ -999,9 +1006,11 @@ public enum SystemDiskInstaller {
             }
             try verifyOpenCLICDFile(at: openclICDSrcURL)
             if useSigVerify {
-                let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--strict", openclDylibSrcURL.path])
-                if cs.exitCode != 0 {
-                    throw SystemInstallError.payloadInvalid("\(openclPayloadRelDir)/libgarnetopencl.dylib code signature failed: \(cs.stderr)")
+                for srcURL in [openclDylibSrcURL] + (hasOpenCLCompiler ? [openclCompilerSrcURL] : []) {
+                    let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--strict", srcURL.path])
+                    if cs.exitCode != 0 {
+                        throw SystemInstallError.payloadInvalid("\(openclPayloadRelDir)/\(srcURL.lastPathComponent) code signature failed: \(cs.stderr)")
+                    }
                 }
             }
             hasOpenCL = true
@@ -1072,6 +1081,9 @@ public enum SystemDiskInstaller {
         if hasOpenCL {
             planned.append(openclDylibPath)
             planned.append(openclPaths.icdPath)
+        }
+        if hasOpenCLCompiler {
+            planned.append(GarnetPaths.openclCompilerPath)
         }
         if hasAFMF {
             planned.append(afmfDylibPath)
@@ -1219,7 +1231,7 @@ public enum SystemDiskInstaller {
             try assertNotSymlink(url: env.url(forSystemPath: abs))
         }
         if hasOpenCL {
-            var openclParents = [openclPaths.rootDir, openclPaths.vendorsDir]
+            var openclParents = [openclPaths.rootDir, openclPaths.vendorsDir, GarnetPaths.openclCompilerDir]
             if openclPaths.usesPrivateEtc {
                 openclParents.insert("/private/etc", at: 0)
             } else {
@@ -1510,6 +1522,9 @@ public enum SystemDiskInstaller {
                 dirsToCreate.append(GarnetPaths.usrLocalLibDir)
                 dirsToCreate.append(openclPaths.vendorsDir)
             }
+            if hasOpenCLCompiler {
+                dirsToCreate.append(GarnetPaths.openclCompilerDir)
+            }
             if hasAFMF {
                 dirsToCreate.append(GarnetPaths.usrLocalLibDir)
                 dirsToCreate.append(GarnetPaths.vulkanRootDir)
@@ -1615,6 +1630,17 @@ public enum SystemDiskInstaller {
                     to: openclICDDst,
                     posixPermissions: 0o644
                 )
+            }
+            if hasOpenCLCompiler {
+                // libgarnetopencl.dylib refuses a compiler that anyone but root could replace.
+                for dirAbs in [GarnetPaths.supportRoot, GarnetPaths.openclCompilerDir] {
+                    let dirURL = env.url(forSystemPath: dirAbs)
+                    try assertNotSymlink(url: dirURL)
+                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dirURL.path)
+                }
+                let compilerDst = env.url(forSystemPath: GarnetPaths.openclCompilerPath)
+                try recordAndBackup(target: compilerDst)
+                try replaceFileAtomically(from: openclCompilerSrcURL, to: compilerDst, posixPermissions: 0o755)
             }
             if hasAFMF {
                 var afmfPermDirs = [
@@ -2105,6 +2131,7 @@ public enum SystemDiskInstaller {
             "/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudioPlugIn.driver",
             openclDylibPath,
             openclPaths.icdPath,
+            GarnetPaths.openclCompilerDir,
             afmfLayerManifestPath,
             "/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json",
             afmfDylibPath,

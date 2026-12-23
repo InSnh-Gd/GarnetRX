@@ -588,6 +588,7 @@ elif mode == "add-payload-audio-opencl":
     ocl.mkdir(parents=True)
     (ocl / "libgarnetopencl.dylib").write_text("fixture library\n")
     (ocl / "garnet.icd").write_text("/usr/local/lib/libgarnetopencl.dylib\n")
+    (ocl / "clspv").write_text("fixture compiler\n")
     write_checksums(payload)
 elif mode == "check-audio-opencl-modes":
     hal = root / "Library/Audio/Plug-Ins/HAL"
@@ -600,6 +601,9 @@ elif mode == "check-audio-opencl-modes":
     assert_mode(audio / "Contents/Info.plist", 0o644)
     assert_mode(root / "usr/local/lib/libgarnetopencl.dylib", 0o755)
     assert_mode(root / "etc/OpenCL/vendors/garnet.icd", 0o644)
+    compiler = root / "Library/Application Support/Garnet/bin/clspv"
+    for path in (compiler.parent.parent, compiler.parent, compiler):
+        assert_mode(path, 0o755)
     assert_mode(support / "MANIFEST.txt", 0o644)
 elif mode == "check-vadriver-installed":
     va = root / "Library/GPUBundles/GarnetVADriver.bundle"
@@ -1666,7 +1670,9 @@ case_bootkc_install_full_sip() {
     cmp "$base/payload/optional/GarnetDisplayAudio.driver/Contents/MacOS/GarnetDisplayAudio" \
         "$base/root/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver/Contents/MacOS/GarnetDisplayAudio"
     check check-audio-opencl-modes
+    cmp "$base/payload/optional/opencl/clspv" "$base/root/Library/Application Support/Garnet/bin/clspv"
     chmod 700 "$base/root/etc/OpenCL" "$base/root/etc/OpenCL/vendors"
+    chmod 777 "$base/root/Library/Application Support/Garnet/bin"
     deploy install --mode bootkc
     check check-audio-opencl-modes
 }

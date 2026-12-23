@@ -289,3 +289,13 @@ prospectively choose to deem waived or otherwise exclude such Section(s) of
 the License, but only in their entirety and only with respect to the Combined
 Software.
 ==========================================================================
+
+==========================================================================
+clspv, with LLVM, Clang, libclc and SPIRV-Headers (Apache-2.0 and others)
+https://github.com/google/clspv
+
+Release builds ship a clspv compiler built by tools/rdna4/build-clspv.sh from
+the revisions in deps/deps.lock, with the patch in third-party/clspv/. The
+full licence texts are in third-party/clspv/LICENSES.txt, shipped in the disk
+image as LICENSES-clspv.txt.
+==========================================================================

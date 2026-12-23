@@ -985,7 +985,7 @@ def verify_firmware_manifest(fw_dir):
         raise IdentityError("firmware/manifest.sha256 contains no firmware entries")
 
 
-def verify_opencl_payload(opencl_dir):
+def verify_opencl_payload(opencl_dir, needs_compiler=False):
     if not opencl_dir.is_dir():
         raise IdentityError("missing optional/opencl directory")
     dylib = opencl_dir / "libgarnetopencl.dylib"
@@ -999,6 +999,9 @@ def verify_opencl_payload(opencl_dir):
         raise IdentityError(
             "unexpected optional/opencl/garnet.icd content: {!r} (expected {!r})".format(target, OPENCL_DYLIB_TARGET)
         )
+    clspv = opencl_dir / "clspv"
+    if (needs_compiler or clspv.exists()) and (not clspv.is_file() or clspv.stat().st_size == 0):
+        raise IdentityError("missing or empty optional/opencl/clspv")
 
 
 def verify_afmf_payload(afmf_dir):
@@ -1294,7 +1297,7 @@ def command_verify_release_payload(args):
 
     opencl_dir = payload / "optional" / "opencl"
     if manifest_kv.get("BUILD_OPENCL") == "1" or opencl_dir.exists():
-        verify_opencl_payload(opencl_dir)
+        verify_opencl_payload(opencl_dir, manifest_kv.get("BUILD_CLSPV") == "1")
 
     afmf_dir = payload / "optional" / "afmf"
     if afmf_dir.exists():

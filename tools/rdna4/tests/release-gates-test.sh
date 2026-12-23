@@ -23,9 +23,10 @@ expect_fail() {
     }
 }
 
-# 1. Release-required components (OpenCL, Zink GL, Vulkan-Loader)
+# 1. Release-required components (OpenCL and its compiler, Zink GL, Vulkan-Loader)
 for pair in \
     "GARNET_BUILD_OPENCL GARNET_ALLOW_NO_OPENCL" \
+    "GARNET_BUILD_CLSPV GARNET_ALLOW_NO_CLSPV" \
     "GARNET_BUILD_ZINK_GL GARNET_ALLOW_NO_ZINK" \
     "GARNET_BUILD_VULKAN_LOADER GARNET_ALLOW_NO_VULKAN_LOADER"; do
     var=${pair%% *}
@@ -124,7 +125,7 @@ rm -f "$cache_dir/bad_json.meta.json"
 
 # 7. Check coreml-check and manifest allow flags in build-all.sh
 grep -F 'tools=(native-bundle-check mtlprobe-direct garnettest coreml-check)' "$repo/tools/rdna4/build-all.sh" >/dev/null
-for flag in GARNET_ALLOW_NO_OPENCL GARNET_ALLOW_NO_ZINK GARNET_ALLOW_NO_BOOTKC GARNET_ALLOW_NO_PGO GARNET_ALLOW_NO_FSR3 GARNET_ALLOW_NO_VULKAN_LOADER GARNET_ALLOW_NO_RECOVER_EFI; do
+for flag in GARNET_ALLOW_NO_OPENCL GARNET_ALLOW_NO_CLSPV GARNET_ALLOW_NO_ZINK GARNET_ALLOW_NO_BOOTKC GARNET_ALLOW_NO_PGO GARNET_ALLOW_NO_FSR3 GARNET_ALLOW_NO_VULKAN_LOADER GARNET_ALLOW_NO_RECOVER_EFI; do
     grep -F "$flag=" "$repo/tools/rdna4/build-all.sh" >/dev/null
 done
 

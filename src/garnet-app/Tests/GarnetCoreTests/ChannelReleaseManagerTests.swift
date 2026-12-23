@@ -264,6 +264,7 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
         "garnetctl",
         "GarnetDisplayAudio.driver",
         "libgarnetopencl.dylib",
+        "clspv",
         "libgarnet_afmf_layer.dylib"
     ]
     let allRequiredPresent = requiredNames.allSatisfy { targetNames.contains($0) }

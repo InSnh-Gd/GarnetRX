@@ -664,7 +664,7 @@ if [ "$1" = --label-self-check ]; then
         OUTPUT_RECOVER_EFI OUTPUT_ANCHOR_INJECTOR_INFO_PLIST OUTPUT_MEDIA_EXT_APPEX \
         OUTPUT_VA_GVA_BUNDLE OUTPUT_VA_GVA_EXECUTABLE OUTPUT_VA_GVA_INFO_PLIST \
         OUTPUT_OPENGL_ZINK_DIR OUTPUT_OPENGL_WIN64_DIR \
-        OUTPUT_GARNETCTL OUTPUT_DISPLAY_AUDIO_DRIVER OUTPUT_OPENCL_LIB OUTPUT_AFMF_LIB; do
+        OUTPUT_GARNETCTL OUTPUT_DISPLAY_AUDIO_DRIVER OUTPUT_OPENCL_LIB OUTPUT_CLSPV OUTPUT_AFMF_LIB; do
         record_input "$label" "$work/fixture"
     done
     if grep -Ev '^[A-Z][A-Z0-9_]*\.' "$input_identities" >/dev/null; then
@@ -1086,6 +1086,7 @@ case "$GARNET_BUILD_MEDIA_EXT" in
     *) fail "GARNET_BUILD_MEDIA_EXT must be empty, 0, or 1: $GARNET_BUILD_MEDIA_EXT";;
 esac
 GARNET_ALLOW_NO_OPENCL=${GARNET_ALLOW_NO_OPENCL:-0}
+GARNET_ALLOW_NO_CLSPV=${GARNET_ALLOW_NO_CLSPV:-0}
 GARNET_ALLOW_NO_ZINK=${GARNET_ALLOW_NO_ZINK:-0}
 GARNET_ALLOW_NO_BOOTKC=${GARNET_ALLOW_NO_BOOTKC:-0}
 GARNET_ALLOW_NO_PGO=${GARNET_ALLOW_NO_PGO:-0}
@@ -1123,6 +1124,21 @@ case "$GARNET_BUILD_DISPLAY_AUDIO" in
     *) fail "GARNET_BUILD_DISPLAY_AUDIO must be 0 or 1: $GARNET_BUILD_DISPLAY_AUDIO";;
 esac
 GARNET_BUILD_OPENCL=$(resolve_release_component_build GARNET_BUILD_OPENCL GARNET_ALLOW_NO_OPENCL "$RDNA4_RELEASE" "${GARNET_BUILD_OPENCL:-}" "$GARNET_ALLOW_NO_OPENCL" "${GARNET_OPENCL_LIB:-}")
+if [ "$GARNET_BUILD_OPENCL" = 1 ] || [ -n "${GARNET_OPENCL_LIB:-}" ]; then
+    GARNET_BUILD_CLSPV=$(resolve_release_component_build GARNET_BUILD_CLSPV GARNET_ALLOW_NO_CLSPV "$RDNA4_RELEASE" "${GARNET_BUILD_CLSPV:-}" "$GARNET_ALLOW_NO_CLSPV" "${GARNET_CLSPV_BIN:-}")
+elif [ "${GARNET_BUILD_CLSPV:-0}" != 0 ] || [ -n "${GARNET_CLSPV_BIN:-}" ]; then
+    fail 'GARNET_BUILD_CLSPV=1 and GARNET_CLSPV_BIN need the OpenCL library (GARNET_BUILD_OPENCL=1 or GARNET_OPENCL_LIB)'
+else
+    GARNET_BUILD_CLSPV=0
+fi
+if [ -n "${GARNET_CLSPV_BIN:-}" ]; then
+    require_file GARNET_CLSPV_BIN "$GARNET_CLSPV_BIN"
+    [ -n "${CLSPV_COMMIT:-}" ] || fail 'deps/deps.lock is missing CLSPV_COMMIT'
+    dep_verify_rev "$GARNET_CLSPV_BIN" "$(dep_clspv_id "$repo")" "$CLSPV_COMMIT" GARNET_ALLOW_STALE_CLSPV
+elif [ "$GARNET_BUILD_CLSPV" = 1 ]; then
+    require_dir 'GARNET_CLSPV_SRC (required for GARNET_BUILD_CLSPV=1)' "${GARNET_CLSPV_SRC:-}"
+    GARNET_CLSPV_SRC=$(cd "$GARNET_CLSPV_SRC" && pwd -P)
+fi
 GARNET_BUILD_VULKAN_LOADER=$(resolve_release_component_build GARNET_BUILD_VULKAN_LOADER GARNET_ALLOW_NO_VULKAN_LOADER "$RDNA4_RELEASE" "${GARNET_BUILD_VULKAN_LOADER:-}" "$GARNET_ALLOW_NO_VULKAN_LOADER" "${GARNET_VULKAN_LOADER_DIR:-}")
 GARNET_BUILD_AFMF=${GARNET_BUILD_AFMF:-1}
 case "$GARNET_BUILD_AFMF" in
@@ -1413,6 +1429,13 @@ elif [ "$GARNET_BUILD_OPENCL" = 1 ]; then
     opencl_lib="$work/opencl/libgarnetopencl.dylib"
     opencl_icd="$work/opencl/garnet.icd"
 fi
+clspv_bin=
+if [ -n "${GARNET_CLSPV_BIN:-}" ]; then
+    clspv_bin=$(absolute_file "$GARNET_CLSPV_BIN")
+elif [ "$GARNET_BUILD_CLSPV" = 1 ]; then
+    bash "$repo/tools/rdna4/build-clspv.sh" "$GARNET_CLSPV_SRC" "$work/clspv" >&2
+    clspv_bin="$work/clspv/clspv"
+fi
 afmf_lib=
 afmf_json=
 if [ -n "${GARNET_AFMF_LIB:-}" ]; then
@@ -1623,6 +1646,7 @@ if [ -n "$opencl_lib" ]; then
     install -m 755 "$opencl_lib" "$payload/optional/opencl/libgarnetopencl.dylib"
     install -m 644 "$opencl_icd" "$payload/optional/opencl/garnet.icd"
 fi
+[ -z "$clspv_bin" ] || install -m 755 "$clspv_bin" "$payload/optional/opencl/clspv"
 if [ -n "$afmf_lib" ]; then
     mkdir -p "$payload/optional/afmf"
     install -m 755 "$afmf_lib" "$payload/optional/afmf/libgarnet_afmf_layer.dylib"
@@ -1825,6 +1849,9 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
     if [ -n "$opencl_lib" ]; then
         bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/opencl/libgarnetopencl.dylib" >&2
     fi
+    if [ -n "$clspv_bin" ]; then
+        bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/opencl/clspv" >&2
+    fi
     if [ -n "$afmf_lib" ]; then
         bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/afmf/libgarnet_afmf_layer.dylib" >&2
     fi
@@ -1977,6 +2004,14 @@ if [ -n "$opencl_lib" ]; then
         verify_ca_signed "$payload/optional/opencl/libgarnetopencl.dylib"
     fi
     record_input OUTPUT_OPENCL_LIB "$payload/optional/opencl/libgarnetopencl.dylib"
+fi
+if [ -n "$clspv_bin" ]; then
+    ensure_signed "$payload/optional/opencl/clspv" || fail 'Cannot sign payload clspv'
+    codesign --verify --strict "$payload/optional/opencl/clspv"
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        verify_ca_signed "$payload/optional/opencl/clspv"
+    fi
+    record_input OUTPUT_CLSPV "$payload/optional/opencl/clspv"
 fi
 if [ -n "$afmf_lib" ]; then
     verify_afmf_payload_layout "$payload/optional/afmf"
@@ -2163,6 +2198,7 @@ fi
         printf 'BUILD_METAL_FSR3=none\n'
     fi
     printf 'GARNET_ALLOW_NO_OPENCL=%s\n' "$GARNET_ALLOW_NO_OPENCL"
+    printf 'GARNET_ALLOW_NO_CLSPV=%s\n' "$GARNET_ALLOW_NO_CLSPV"
     printf 'GARNET_ALLOW_NO_ZINK=%s\n' "$GARNET_ALLOW_NO_ZINK"
     printf 'GARNET_ALLOW_NO_BOOTKC=%s\n' "$GARNET_ALLOW_NO_BOOTKC"
     printf 'GARNET_ALLOW_NO_PGO=%s\n' "$GARNET_ALLOW_NO_PGO"
@@ -2170,6 +2206,7 @@ fi
     printf 'GARNET_ALLOW_NO_VULKAN_LOADER=%s\n' "$GARNET_ALLOW_NO_VULKAN_LOADER"
     printf 'GARNET_ALLOW_NO_RECOVER_EFI=%s\n' "$GARNET_ALLOW_NO_RECOVER_EFI"
     printf 'BUILD_OPENCL=%s\n' "$([ -n "$opencl_lib" ] && printf 1 || printf 0)"
+    printf 'BUILD_CLSPV=%s\n' "$([ -n "$clspv_bin" ] && printf 1 || printf 0)"
     printf 'BUILD_VULKAN_LOADER=%s\n' "$([ -n "$vulkan_loader_lib" ] && printf 1 || printf 0)"
     printf 'BUILD_METAL_SPVCACHE_SOURCE=%s spv=%s meta=%s\n' \
         "$metal_cache" "$metal_spv_count" "$metal_meta_count"

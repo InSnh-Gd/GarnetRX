@@ -697,6 +697,8 @@ printf 'audio-plugin\n' > "$SYS20/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudioP
 printf 'audio-driver\n' > "$SYS20/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver/Contents/MacOS/GarnetDisplayAudio"
 printf 'opencl-dylib\n' > "$SYS20/usr/local/lib/GarnetOpenCL.dylib"
 printf 'opencl-icd\n' > "$SYS20/etc/OpenCL/vendors/garnet.icd"
+mkdir -p "$SYS20/Library/Application Support/Garnet/bin"
+printf 'clspv\n' > "$SYS20/Library/Application Support/Garnet/bin/clspv"
 printf 'media-appex\n' > "$SYS20/Library/GPUBundles/GarnetMediaExtension.appex/Contents/MacOS/GarnetMediaExtension"
 printf 'media-appex2\n' > "$SYS20/Library/Application Support/Garnet/GarnetMediaExtension.appex/Contents/MacOS/GarnetMediaExtension"
 printf '{"layer":"afmf"}\n' > "$SYS20/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json"
@@ -712,6 +714,7 @@ for cleaned in \
     "$SYS20/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver" \
     "$SYS20/usr/local/lib/GarnetOpenCL.dylib" \
     "$SYS20/etc/OpenCL/vendors/garnet.icd" \
+    "$SYS20/Library/Application Support/Garnet/bin" \
     "$SYS20/Library/GPUBundles/GarnetMediaExtension.appex" \
     "$SYS20/Library/Application Support/Garnet/GarnetMediaExtension.appex" \
     "$SYS20/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json" \

@@ -1562,7 +1562,7 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertEqual((driver / "Contents/MacOS/GarnetDisplayAudio").read_bytes(), b"signed")
 
         # 2. Standalone dylibs (OpenCL / AFMF) and standalone tool (garnettest)
-        for fname in ("libgarnetopencl.dylib", "libgarnet_afmf_layer.dylib", "garnettest"):
+        for fname in ("libgarnetopencl.dylib", "clspv", "libgarnet_afmf_layer.dylib", "garnettest"):
             target = self.root / fname
             target.write_bytes(b"candidate")
             res = subprocess.run(
@@ -1618,6 +1618,7 @@ class BuildIdentityTests(unittest.TestCase):
             'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/garnetctl"',
             'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetDisplayAudio.driver"',
             'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/opencl/libgarnetopencl.dylib"',
+            'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/opencl/clspv"',
             'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/afmf/libgarnet_afmf_layer.dylib"',
             'sign-with-anchor.sh" \\\n            "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetVADriver.bundle"',
             'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetZinkGLDriver.bundle"',
@@ -1630,6 +1631,7 @@ class BuildIdentityTests(unittest.TestCase):
             'verify_ca_signed "$payload/garnetctl"',
             'verify_ca_signed "$payload/optional/GarnetDisplayAudio.driver"',
             'verify_ca_signed "$payload/optional/opencl/libgarnetopencl.dylib"',
+            'verify_ca_signed "$payload/optional/opencl/clspv"',
             'verify_ca_signed "$payload/optional/afmf/libgarnet_afmf_layer.dylib"',
         ):
             self.assertIn(snippet, build_all, f"build-all.sh missing CA coverage snippet: {snippet}")
@@ -1643,6 +1645,7 @@ class BuildIdentityTests(unittest.TestCase):
             '$EMBEDDED_PAYLOAD/optional/GarnetVADriver.bundle',
             '$EMBEDDED_PAYLOAD/optional/GarnetZinkGLDriver.bundle',
             '$EMBEDDED_PAYLOAD/optional/opencl/libgarnetopencl.dylib',
+            '$EMBEDDED_PAYLOAD/optional/opencl/clspv',
             '$EMBEDDED_PAYLOAD/optional/afmf/libgarnet_afmf_layer.dylib',
             '$EMBEDDED_PAYLOAD/garnettest',
             '$EMBEDDED_PAYLOAD/optional/gl',
@@ -1842,6 +1845,15 @@ class BuildIdentityTests(unittest.TestCase):
         self._write_sha256sums(payload)
         self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
         (ocl_dir / "garnet.icd").write_text("/usr/local/lib/libgarnetopencl.dylib\n", encoding="utf-8")
+
+        # An OpenCL compiler that is there must not be empty.
+        (ocl_dir / "clspv").write_bytes(b"")
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+        (ocl_dir / "clspv").write_bytes(b"clspv\n")
+        self._write_sha256sums(payload)
+        res = self.run_cli("verify-release-payload", str(payload))
+        self.assertEqual(res.returncode, 0, res.stderr)
 
         # Duplicate libvulkan_radeon.dylib inside GarnetZinkGLDriver.bundle must fail closed.
         dup_vk = zink_res / "libvulkan_radeon.dylib"

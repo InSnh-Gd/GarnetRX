@@ -7694,6 +7694,8 @@ struct GarnetCoreTestsRunner {
         let oclICDText = "/usr/local/lib/libgarnetopencl.dylib\n"
         try oclDylibBytes.write(to: oclPayloadDir.appendingPathComponent("libgarnetopencl.dylib"))
         try Data(oclICDText.utf8).write(to: oclPayloadDir.appendingPathComponent("garnet.icd"))
+        let oclCompilerBytes = Data("clspv\n".utf8)
+        try oclCompilerBytes.write(to: oclPayloadDir.appendingPathComponent("clspv"))
 
         let afmfPayloadDir = auxFix.payloadDir.appendingPathComponent("optional/afmf")
         try fm.createDirectory(at: afmfPayloadDir, withIntermediateDirectories: true)
@@ -7762,6 +7764,8 @@ struct GarnetCoreTestsRunner {
         let auxKCRaw = (try? String(contentsOf: installedAuxKC, encoding: .utf8)) ?? ""
         let installedOclLib = auxRoot.appendingPathComponent("usr/local/lib/libgarnetopencl.dylib")
         let installedOclICD = auxRoot.appendingPathComponent("private/etc/OpenCL/vendors/garnet.icd")
+        let installedOclCompiler = auxRoot.appendingPathComponent("Library/Application Support/Garnet/bin/clspv")
+        let oclCompilerMode = (try? fm.attributesOfItem(atPath: installedOclCompiler.path))?[.posixPermissions] as? Int
         let installedSelfCLI = auxRoot.appendingPathComponent("Library/Application Support/Garnet/native/garnetctl")
         let activeAFMFPrimary = auxRoot.appendingPathComponent("Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json")
         let allLegacyRemoved = legacyRemnants.allSatisfy {
@@ -7775,6 +7779,8 @@ struct GarnetCoreTestsRunner {
               && auxKCRaw.contains("org.garnet.accel")
               && (try? Data(contentsOf: installedOclLib)) == oclDylibBytes
               && (try? String(contentsOf: installedOclICD, encoding: .utf8)) == oclICDText
+              && (try? Data(contentsOf: installedOclCompiler)) == oclCompilerBytes
+              && oclCompilerMode == 0o755
               && (try? Data(contentsOf: installedSelfCLI)) == payloadCLIBytes
               && fm.fileExists(atPath: activeAFMFPrimary.path)
               && allLegacyRemoved)
@@ -7807,6 +7813,7 @@ struct GarnetCoreTestsRunner {
               && !fm.fileExists(atPath: auxRoot.appendingPathComponent("Library/Extensions/GarnetHDAU.kext").path)
               && !fm.fileExists(atPath: installedOclLib.path)
               && !fm.fileExists(atPath: installedOclICD.path)
+              && !fm.fileExists(atPath: installedOclCompiler.path)
               && !fm.fileExists(atPath: activeAFMFPrimary.path)
               && !fm.fileExists(atPath: auxRoot.appendingPathComponent("Library/Vulkan/implicit_layer.d").path)
               && !fm.fileExists(atPath: cxRootMirror.path)

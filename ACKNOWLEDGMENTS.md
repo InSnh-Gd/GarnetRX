@@ -24,6 +24,7 @@ Full verbatim license texts and redistribution notices are kept in [third-party/
 ### LLVM, Khronos Vulkan-Loader, and SPIRV-Tools
 - **[LLVM Project](https://github.com/llvm/llvm-project)** (Apache-2.0 WITH LLVM-exception): Minimal single- and double-precision IEEE-754 soft-float builtins from `compiler-rt/lib/builtins`, vendored in `src/garnet/src/dcn/softfloat/` so kernel-mode DML2.1 code runs without hardware FPU/SIMD instructions, along with LLVM/Clang cross-compilation and AMDGCN assembly tooling.
 - **[Khronos Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader)** (Apache-2.0): External thin x86_64 Vulkan ICD loader (`/Library/Vulkan/lib/libvulkan.1.dylib`) built via `tools/rdna4/build-vulkan-loader.sh` for native Vulkan applications.
+- **[clspv](https://github.com/google/clspv)** (Apache-2.0): OpenCL C to Vulkan SPIR-V compiler, shipped with one Garnet patch (`third-party/clspv/`) and run by `libgarnetopencl.dylib`. It contains LLVM, Clang, and libclc.
 - **[Khronos SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools)** (Apache-2.0): SPIR-V validation and disassembly tooling (`spirv-val`, `spirv-dis`) used across shader translation and offline verification suites.
 
 ### Apple WebKit VideoToolbox SPI Headers
