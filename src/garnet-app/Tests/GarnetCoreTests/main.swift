@@ -8781,6 +8781,34 @@ struct GarnetCoreTestsRunner {
               && backups.contains { $0.hasPrefix("keep-install-") && failure.contains($0) })
     }
 
+    static func runElevatedCLITests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let dir = tempRoot.appendingPathComponent("elevated cli")
+        let staging = dir.appendingPathComponent("staging")
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        let cli = dir.appendingPathComponent("garnetctl")
+        try Data("#!/bin/sh\necho \"ran $0 [$1] [$2]\"\nexit 7\n".utf8).write(to: cli)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        let digest = try PayloadVerifier.sha256Hex(fileURL: cli)
+        func run(_ expected: String) -> CommandResult {
+            ProcessCommandRunner().run("/bin/sh", arguments: ["-c", ElevatedCLI.shellCommand(
+                cliPath: cli.path, expectedSHA256: expected,
+                arguments: ["it's", "$(echo no)"], stagingParent: staging.path)])
+        }
+        func leftovers() -> Int { (try? fm.contentsOfDirectory(atPath: staging.path).count) ?? -1 }
+
+        let ok = run(digest)
+        check("elevated CLI runs a private copy with its arguments intact and removes it",
+              ok.exitCode == 7 && ok.stdout.contains("ran \(staging.path)/garnetctl.")
+              && ok.stdout.contains("[it's] [$(echo no)]") && leftovers() == 0)
+
+        try Data("#!/bin/sh\necho swapped\n".utf8).write(to: cli)
+        let swapped = run(digest)
+        check("elevated CLI refuses a garnetctl that no longer matches its digest",
+              swapped.exitCode != 0 && !swapped.stdout.contains("swapped")
+              && swapped.stderr.contains("changed since") && leftovers() == 0)
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -8800,6 +8828,7 @@ struct GarnetCoreTestsRunner {
             try runRecoveryUninstallSIPTests(tempRoot: tempRoot)
             try runMissingForeignKextTests(tempRoot: tempRoot)
             try runIncompleteRollbackTests(tempRoot: tempRoot)
+            try runElevatedCLITests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runSIP0003AndRebuildAuxTests(tempRoot: tempRoot)
             try runBootKCFullSIPTests(tempRoot: tempRoot)
