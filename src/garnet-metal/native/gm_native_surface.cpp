@@ -773,6 +773,34 @@ bool NativeSurfaceContext::build_sampler_descriptor(const NativeSamplerDesc &des
     return true;
 }
 
+bool NativeSurfaceContext::build_buffer_texture_descriptor(PixelFormat format,
+                                                           uint64_t gpu_va,
+                                                           uint64_t elements,
+                                                           uint32_t out_desc[8],
+                                                           std::string &out_error) const {
+    const PixelFormatInfo *fmt = lookup_pixel_format(format);
+    if (!is_initialized() || !fmt || !out_desc || fmt->blk_w != 1u || fmt->blk_h != 1u ||
+        fmt->is_depth || fmt->is_stencil) {
+        out_error = "unsupported texture buffer format";
+        return false;
+    }
+    if (gpu_va == 0ull || !is_canonical_gpu_va(gpu_va) || elements == 0ull || elements > UINT32_MAX) {
+        out_error = "invalid texture buffer range";
+        return false;
+    }
+    struct ac_buffer_state bs = {};
+    bs.va = gpu_va;
+    bs.size = elements; /* Structured bounds checking counts elements, not bytes. */
+    bs.format = static_cast<enum pipe_format>(fmt->view_pipe_format);
+    for (uint32_t i = 0u; i < 4u; ++i)
+        bs.swizzle[i] = static_cast<enum pipe_swizzle>(fmt->pipe_swizzle[i]);
+    bs.stride = fmt->bpe;
+    bs.gfx10_oob_select = V_008F0C_OOB_SELECT_STRUCTURED_WITH_OFFSET;
+    std::memset(out_desc, 0, 8u * sizeof(uint32_t));
+    ac_build_buffer_descriptor(impl_->info.gfx_level, &bs, out_desc);
+    return true;
+}
+
 bool NativeSurfaceContext::build_zero_page_image_sentinel(uint64_t zero_page_gpu_va,
                                                           uint32_t out_desc[8],
                                                           std::string &out_error) const {
@@ -860,6 +888,32 @@ bool NativeDescriptorHeap::init(uint32_t *cpu_backing,
     }
     allocated_ = 0u;
     initialized_ = true;
+    return true;
+}
+
+bool NativeDescriptorHeap::grow(uint32_t *cpu_backing, uint64_t gpu_va, uint32_t heap_count) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!initialized_ || !cpu_backing || gpu_va == 0ull || !is_canonical_gpu_va(gpu_va) ||
+        heap_count <= heap_count_)
+        return false;
+    /* The old sentinel slot already holds the sentinel, so it becomes an ordinary free slot. */
+    std::memcpy(cpu_backing, cpu_backing_,
+                static_cast<size_t>(heap_count_) * stride_dwords_ * sizeof(uint32_t));
+    for (uint32_t idx = heap_count_; idx < heap_count; ++idx) {
+        std::memcpy(cpu_backing + static_cast<size_t>(idx) * stride_dwords_, sentinel_.data(),
+                    stride_dwords_ * sizeof(uint32_t));
+    }
+    std::vector<uint32_t> free_slots;
+    free_slots.reserve(free_stack_.size() + heap_count - heap_count_);
+    for (uint32_t i = heap_count - 1u; i > sentinel_index_; --i)
+        free_slots.push_back(i - 1u);
+    free_slots.insert(free_slots.end(), free_stack_.begin(), free_stack_.end());
+    free_stack_.swap(free_slots);
+    occupied_.resize(heap_count - 1u, 0u);
+    cpu_backing_ = cpu_backing;
+    gpu_va_ = gpu_va;
+    heap_count_ = heap_count;
+    sentinel_index_ = heap_count - 1u;
     return true;
 }
 
