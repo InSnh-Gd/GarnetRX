@@ -228,6 +228,7 @@ struct MeshPipelineCacheKeyInput {
     uint32_t                           max_total_threads_per_object_tg = 0u;
     uint32_t                           max_total_threads_per_mesh_tg = 0u;
     uint32_t                           max_object_output_groups = 0u;
+    uint32_t                           draw_sizes[37] = {}; /* mesh::MeshDrawSizes; 0 = default */
     MeshCacheColorKey                  colors[8] = {};
     uint32_t                           gfx_level = 0u;
     Sha256Digest                       compiler_info_digest = {};

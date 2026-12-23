@@ -1873,7 +1873,8 @@ supportIndirectCommandBuffers:supportIcb
             return nil;
         }
         NSData *lbc = [lfn gmBitcodeData];
-        const bool sameLib = (entryBC && lbc && [lbc isEqualToData:entryBC]);
+        /* A specialized function keeps its own constants, so it links like one from another library. */
+        const bool sameLib = entryBC && lbc && [lbc isEqualToData:entryBC] && [lfn gmFuncConstants].empty();
         if (!sameLib && (!lbc || lbc.length == 0)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
@@ -1907,6 +1908,7 @@ supportIndirectCommandBuffers:supportIcb
             gm::native::NativeExternalLinkedTarget et;
             et.bitcode.assign(c.bitcode, c.bitcode + c.bitcode_len);
             et.entry_name = c.entry_name;
+            et.func_constants = [validatedLinked[idx] gmFuncConstants];
             _externalLinkedTargets.push_back(std::move(et));
         }
     }

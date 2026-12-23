@@ -13,6 +13,7 @@
 #include "gm_native_mesh_stage_a_pure.h"
 #include "gm_native_mesh_tess.h"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -183,6 +184,10 @@ inline bool validate_object_tg_mem_length(uint32_t current_total_bytes,
     }
     return true;
 }
+
+/* Draw-time sizes that select a pipeline variant: mesh threads, object threads, then the object
+ * stage's threadgroup memory length per slot. */
+using MeshDrawSizes = std::array<uint32_t, 6u + 31u>;
 
 /* ceil_div grid computation for drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:. */
 inline bool compute_mesh_threads_grid(uint32_t threads_x,

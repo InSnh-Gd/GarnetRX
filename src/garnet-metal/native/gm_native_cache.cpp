@@ -1163,6 +1163,7 @@ Sha256Digest compute_mesh_pipeline_cache_key(const MeshPipelineCacheKeyInput &in
     h.update_u32(in.max_total_threads_per_object_tg);
     h.update_u32(in.max_total_threads_per_mesh_tg);
     h.update_u32(in.max_object_output_groups);
+    for (const uint32_t t : in.draw_sizes) h.update_u32(t);
     for (uint32_t i = 0u; i < 8u; ++i) {
         hash_color_key(h, in.colors[i]);
     }

@@ -116,6 +116,7 @@ struct NativeCompiledKernel {
 struct NativeExternalLinkedTarget {
     std::vector<uint8_t> bitcode;
     std::string entry_name;
+    std::vector<NativeFuncConstBinding> func_constants;
 };
 
 struct NativeDispatchSpec {

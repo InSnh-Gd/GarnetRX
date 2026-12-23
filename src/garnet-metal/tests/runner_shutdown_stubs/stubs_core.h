@@ -361,6 +361,7 @@ struct GmAirFuncConstBinding {
 struct GmAirLinkedFunctionTarget {
     std::shared_ptr<AirModule> module;
     std::string entry_name;
+    std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
 };
 struct GmAirLoweringOptions {
     bool tier2_argbuf = false;

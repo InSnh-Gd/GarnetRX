@@ -1204,7 +1204,6 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
     if (_ended) return;
     if (![self gmValidStageBufferIndex:index]) return;
-    /* shortcut: validates 32 KiB Metal limit; object shaders currently use compile-time fixed LDS. */
     uint32_t otherSum = 0u;
     for (NSUInteger i = 0; i < gm::native::mtl::kMaxBufferBindings; ++i) {
         if (i != index) otherSum += _objTgMemBytes[i];
@@ -1340,6 +1339,54 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
      threadsPerMeshThreadgroup:threadsPerMeshThreadgroup];
 }
 
+/* The bound pipeline's variant for these draw sizes, with its dispatch plan; nil records the error. */
+- (nullable GarnetNativeMeshRenderPipelineState *)gmPlanMeshDraw:(MTLSize)grid
+                                                         objectThreads:(MTLSize)objectThreads
+                                                           meshThreads:(MTLSize)meshThreads
+                                                                  plan:(gm::native::MeshDispatchPlan &)plan {
+    auto core = [_cmdBuf gmCore];
+    if (!core || !core->gfxRunner) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            2, @"GFX runner unavailable for mesh draw")];
+        return nil;
+    }
+    NSError *err = nil;
+    GarnetNativeMeshRenderPipelineState *pso =
+        [_meshPipeline gmPipelineForMeshThreads:meshThreads objectThreads:objectThreads
+                         objectThreadgroupBytes:_objTgMemBytes error:&err];
+    if (!pso) {
+        [_cmdBuf gmRecordEncodeError:err];
+        return nil;
+    }
+    const auto fill = [](uint32_t out[3], MTLSize size) {
+        out[0] = static_cast<uint32_t>(std::max<NSUInteger>(size.width, 1));
+        out[1] = static_cast<uint32_t>(std::max<NSUInteger>(size.height, 1));
+        out[2] = static_cast<uint32_t>(std::max<NSUInteger>(size.depth, 1));
+    };
+    gm::native::MeshDispatchPlanRequest req{};
+    req.has_object_stage = [pso gmHasObjectStage] == YES;
+    if (req.has_object_stage) {
+        fill(req.object_threads, objectThreads);
+        req.payload_bytes = [pso gmPayloadMemoryLength];
+    }
+    fill(req.mesh_threads, meshThreads);
+    fill(req.grid_dims, grid);
+    req.max_output_vertices = [pso gmMaxOutputVertices];
+    req.max_output_primitives = [pso gmMaxOutputPrimitives];
+    req.mesh_lds_bytes = [pso gmMeshLdsBytes];
+    req.topology = [pso gmOutputTopology];
+    req.mesh_wave32 = true;
+    req.mesh_requires_scratch_ring = [pso gmNeedsScratchRing] == YES;
+    std::string perr;
+    if (gm::native::plan_mesh_dispatch(&core->gfxRunner->gpu_profile(), req, plan, &perr) !=
+        gm::native::MeshTessStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:perr.c_str()])];
+        return nil;
+    }
+    return pso;
+}
+
 - (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid
  threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
    threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
@@ -1353,60 +1400,31 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     if (threadgroupsPerGrid.width == 0 || threadgroupsPerGrid.height == 0 || threadgroupsPerGrid.depth == 0) {
         return;
     }
-    auto core = [_cmdBuf gmCore];
-    if (!core || !core->gfxRunner) {
-        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            2, @"GFX runner unavailable for mesh draw")];
-        return;
-    }
-    const BOOL hasObj = [_meshPipeline gmHasObjectStage];
-    gm::native::MeshDispatchPlanRequest req{};
-    req.has_object_stage = (hasObj == YES);
-    if (hasObj) {
-        req.object_threads[0] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerObjectThreadgroup.width, 1));
-        req.object_threads[1] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerObjectThreadgroup.height, 1));
-        req.object_threads[2] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerObjectThreadgroup.depth, 1));
-        req.payload_bytes = [_meshPipeline gmPayloadMemoryLength];
-    }
-    req.mesh_threads[0] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.width, 1));
-    req.mesh_threads[1] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.height, 1));
-    req.mesh_threads[2] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.depth, 1));
-    req.grid_dims[0] = static_cast<uint32_t>(threadgroupsPerGrid.width);
-    req.grid_dims[1] = static_cast<uint32_t>(threadgroupsPerGrid.height);
-    req.grid_dims[2] = static_cast<uint32_t>(threadgroupsPerGrid.depth);
-    req.max_output_vertices = [_meshPipeline gmMaxOutputVertices];
-    req.max_output_primitives = [_meshPipeline gmMaxOutputPrimitives];
-    req.mesh_lds_bytes = [_meshPipeline gmMeshLdsBytes];
-    req.topology = [_meshPipeline gmOutputTopology];
-    req.mesh_wave32 = true;
-    req.mesh_requires_scratch_ring = ([_meshPipeline gmNeedsScratchRing] == YES);
-
     gm::native::MeshDispatchPlan plan{};
-    std::string perr;
-    if (gm::native::plan_mesh_dispatch(&core->gfxRunner->gpu_profile(), req, plan, &perr) !=
-        gm::native::MeshTessStatus::Ok) {
-        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, [NSString stringWithUTF8String:perr.c_str()])];
-        return;
-    }
+    GarnetNativeMeshRenderPipelineState *pso = [self gmPlanMeshDraw:threadgroupsPerGrid
+                                                      objectThreads:threadsPerObjectThreadgroup
+                                                        meshThreads:threadsPerMeshThreadgroup
+                                                               plan:plan];
+    if (!pso) return;
     [self gmEnsureOcclusionBeginEmitted];
     _pools->draws.emplace_back();
     RecordedDraw &d = _pools->draws.back();
     d.retainedBuffers = _pools->bufPool.begin_slice();
     [self gmSnapshotDraw:d extraRetain:nil];
+    d.meshPipeline = pso;
     d.call.kind = gm::native::NativeGfxDrawKind::MeshDirect;
     d.call.has_mesh_plan = true;
     d.call.mesh_plan = plan;
-    if (hasObj) {
+    if ([pso gmHasObjectStage]) {
         d.call.has_task_shader = true;
-        d.call.task_shader = [_meshPipeline gmTaskShaderState];
-        d.call.task_grid_dims[0] = req.grid_dims[0];
-        d.call.task_grid_dims[1] = req.grid_dims[1];
-        d.call.task_grid_dims[2] = req.grid_dims[2];
+        d.call.task_shader = [pso gmTaskShaderState];
+        d.call.task_grid_dims[0] = static_cast<uint32_t>(threadgroupsPerGrid.width);
+        d.call.task_grid_dims[1] = static_cast<uint32_t>(threadgroupsPerGrid.height);
+        d.call.task_grid_dims[2] = static_cast<uint32_t>(threadgroupsPerGrid.depth);
     }
-    if ([_meshPipeline gmHasPass1Pipeline]) {
+    if ([pso gmHasPass1Pipeline]) {
         d.call.has_mesh_pass1_pipeline = true;
-        d.call.mesh_pass1_pipeline = [_meshPipeline gmPass1GfxPipelineState];
+        d.call.mesh_pass1_pipeline = [pso gmPass1GfxPipelineState];
     }
 }
 
@@ -1437,39 +1455,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             5, [NSString stringWithUTF8String:verr.c_str()])];
         return;
     }
-    auto core = [_cmdBuf gmCore];
-    if (!core || !core->gfxRunner) {
-        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            2, @"GFX runner unavailable for indirect mesh draw")];
-        return;
-    }
-    const BOOL hasObj = [_meshPipeline gmHasObjectStage];
-    gm::native::MeshDispatchPlanRequest req{};
-    req.has_object_stage = (hasObj == YES);
-    if (hasObj) {
-        req.object_threads[0] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerObjectThreadgroup.width, 1));
-        req.object_threads[1] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerObjectThreadgroup.height, 1));
-        req.object_threads[2] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerObjectThreadgroup.depth, 1));
-        req.payload_bytes = [_meshPipeline gmPayloadMemoryLength];
-    }
-    req.mesh_threads[0] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.width, 1));
-    req.mesh_threads[1] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.height, 1));
-    req.mesh_threads[2] = static_cast<uint32_t>(std::max<NSUInteger>(threadsPerMeshThreadgroup.depth, 1));
-    req.grid_dims[0] = 1u; req.grid_dims[1] = 1u; req.grid_dims[2] = 1u;
-    req.max_output_vertices = [_meshPipeline gmMaxOutputVertices];
-    req.max_output_primitives = [_meshPipeline gmMaxOutputPrimitives];
-    req.mesh_lds_bytes = [_meshPipeline gmMeshLdsBytes];
-    req.topology = [_meshPipeline gmOutputTopology];
-    req.mesh_wave32 = true;
-    req.mesh_requires_scratch_ring = ([_meshPipeline gmNeedsScratchRing] == YES);
-
     gm::native::MeshDispatchPlan plan{};
-    if (gm::native::plan_mesh_dispatch(&core->gfxRunner->gpu_profile(), req, plan, &verr) !=
-        gm::native::MeshTessStatus::Ok) {
-        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, [NSString stringWithUTF8String:verr.c_str()])];
-        return;
-    }
+    GarnetNativeMeshRenderPipelineState *pso = [self gmPlanMeshDraw:MTLSizeMake(1, 1, 1)
+                                                      objectThreads:threadsPerObjectThreadgroup
+                                                        meshThreads:threadsPerMeshThreadgroup
+                                                               plan:plan];
+    if (!pso) return;
     uint64_t indVA = 0ull;
     uint32_t indDataOff = 0u;
     if (!gm::native::mesh::resolve_mesh_indirect_address(
@@ -1483,6 +1474,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     RecordedDraw &d = _pools->draws.back();
     d.retainedBuffers = _pools->bufPool.begin_slice();
     [self gmSnapshotDraw:d extraRetain:gbuf];
+    d.meshPipeline = pso;
     d.call.kind = gm::native::NativeGfxDrawKind::MeshIndirect;
     d.call.has_mesh_plan = true;
     d.call.mesh_plan = plan;
@@ -1495,9 +1487,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
      * or ac.draw_id (ud[6]) in the GFX12 NGG mesh user-SGPR layout. */
     d.call.mesh_indirect_desc.xyz_dim_user_sgpr = 0u;
     d.call.mesh_indirect_desc.disable_xyz_dim = true;
-    if (hasObj) {
+    if ([pso gmHasObjectStage]) {
         d.call.has_task_shader = true;
-        d.call.task_shader = [_meshPipeline gmTaskShaderState];
+        d.call.task_shader = [pso gmTaskShaderState];
         d.call.task_indirect_desc = {};
         d.call.task_indirect_desc.indirect_data_va = indVA;
         d.call.task_indirect_desc.draw_count = 1u;
@@ -1507,9 +1499,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         d.call.task_indirect_desc.draw_id_enable = true;
         d.call.task_indirect_desc.xyz_dim_enable = false;
     }
-    if ([_meshPipeline gmHasPass1Pipeline]) {
+    if ([pso gmHasPass1Pipeline]) {
         d.call.has_mesh_pass1_pipeline = true;
-        d.call.mesh_pass1_pipeline = [_meshPipeline gmPass1GfxPipelineState];
+        d.call.mesh_pass1_pipeline = [pso gmPass1GfxPipelineState];
     }
 }
 

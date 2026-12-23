@@ -3,19 +3,20 @@
  * Copyright (c) 2026 Garnet Contributors.
  *
  * gm_native_objc_render_internal.h - Private (hidden-visibility) cross-TU
- * declarations shared solely between gm_native_objc_render.mm and
- * gm_native_objc_render_encoder.mm.
+ * declarations shared among the render, mesh and tile pipeline units.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_OBJC_RENDER_INTERNAL_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_RENDER_INTERNAL_H
 
 #import "gm_native_objc_render.h"
 
+#include "gm_air_to_nir.h"
 #include "gm_mesa_gfx_bridge.h"
 
 #include <array>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -80,6 +81,29 @@ const gm::native::NativeCompiledKernel * _Nullable get_occlusion_resolve_kernel(
     uint32_t rb_count,
     bool boolean_mode,
     std::string &out_error);
+
+/* Functions linked into one shader stage. */
+struct StageLinks {
+    std::vector<std::string> names;
+    std::unordered_map<std::string, std::vector<std::string>> groups;
+    std::vector<gm::native::NativeExternalLinkedTarget> external;
+};
+
+/* Gather a stage's MTLLinkedFunctions and preloaded libraries. */
+__attribute__((visibility("hidden")))
+bool collect_stage_links(GarnetDevice *device, GarnetNativeFunction *entryFn, id _Nullable linkedObj,
+                         NSArray * _Nullable preloadedLibs, StageLinks &out, std::string &outErr);
+
+/* The one AIR to NIR entry for every render stage: applies the function's constants and links on
+ * top of the caller's stage options. */
+__attribute__((visibility("hidden")))
+nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
+                                             const struct nir_shader_compiler_options *nir_opts,
+                                             const StageLinks &links,
+                                             gm::air::GmAirLoweringOptions lowOpts,
+                                             uint32_t default_wave_size,
+                                             gm::air::GmAirNirOutput &out,
+                                             std::string &out_error);
 
 } // namespace gm::native::render_detail
 

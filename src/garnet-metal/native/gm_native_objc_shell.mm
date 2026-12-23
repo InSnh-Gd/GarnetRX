@@ -1179,6 +1179,7 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
             const auto *bp = static_cast<const uint8_t *>(bc.bytes);
             et.bitcode.assign(bp, bp + bc.length);
             et.entry_name = symName;
+            et.func_constants = [bf gmFuncConstants];
             extTargets.push_back(std::move(et));
         }
         for (GarnetNativeDynamicLibrary *dl in preloaded) {

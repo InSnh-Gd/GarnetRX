@@ -483,6 +483,7 @@ void test_render_and_mesh_pso_disk_cache_roundtrip() {
     diff_mk("mesh payload length must change key", [](MeshPipelineCacheKeyInput &m) { m.payload_memory_length = 256u; });
     diff_mk("mesh ABI version must change key", [](MeshPipelineCacheKeyInput &m) { m.garnet_abi_version = 2u; });
     diff_mk("mesh chip gfx_level must change key", [](MeshPipelineCacheKeyInput &m) { m.gfx_level = 11u; });
+    diff_mk("mesh draw threadgroup size must change key", [](MeshPipelineCacheKeyInput &m) { m.draw_sizes[0] = 1u; });
     diff_mk("mesh object toggle must change key", [](MeshPipelineCacheKeyInput &m) { m.has_object = false; });
 
     MeshPipelineCachePayload mp{};

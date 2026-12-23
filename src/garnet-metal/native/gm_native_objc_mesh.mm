@@ -13,6 +13,7 @@
 #import "gm_native_objc_mesh.h"
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_objects_internal.h"
+#import "gm_native_objc_render_internal.h"
 #import <objc/message.h>
 
 #include "gm_air_metadata.h"
@@ -32,6 +33,8 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -196,7 +199,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     outPso.ps_wave32 = (compiled.fs.wave_size == 32u);
 
     outPso.spi_gs_out_config_ps = compiled.io_link.spi_vs_out_config;
-    outPso.spi_shader_idx_format = 1u;
+    outPso.spi_shader_idx_format = compiled.io_link.spi_shader_idx_format;
     outPso.spi_shader_pos_format =
         compiled.io_link.spi_shader_pos_format ? compiled.io_link.spi_shader_pos_format : 4u;
     outPso.spi_shader_z_format = compiled.io_link.spi_shader_z_format;
@@ -255,11 +258,72 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     uint32_t _maxScratchBytesPerWave;
     BOOL _needsScratchRing;
     gm::native::MeshOutputTopology _topology;
+    id _descriptor; /* Source of the variants; nil in a variant. */
+    std::mutex _variantMutex;
+    std::map<gm::native::mesh::MeshDrawSizes, GarnetNativeMeshRenderPipelineState *> _variants;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
                                device:(GarnetDevice *)device
                            descriptor:(id)descriptor
+                                error:(NSError * _Nullable * _Nullable)error {
+    self = [self initWithCore:std::move(core)
+                       device:device
+                   descriptor:descriptor
+                        sizes:gm::native::mesh::MeshDrawSizes{}
+                        error:error];
+    if (self) _descriptor = [descriptor copy];
+    return self;
+}
+
+- (nullable GarnetNativeMeshRenderPipelineState *)gmPipelineForMeshThreads:(MTLSize)meshThreads
+                                                            objectThreads:(MTLSize)objectThreads
+                                                   objectThreadgroupBytes:(const uint32_t *)objectThreadgroupBytes
+                                                                    error:(NSError * _Nullable * _Nullable)error {
+    const NSUInteger want[6] = {meshThreads.width, meshThreads.height, meshThreads.depth,
+                                objectThreads.width, objectThreads.height, objectThreads.depth};
+    gm::native::mesh::MeshDrawSizes sizes{};
+    for (uint32_t i = 0u; i < (_hasObjectStage ? 6u : 3u); ++i) {
+        sizes[i] = static_cast<uint32_t>(std::clamp<NSUInteger>(want[i], 1u, UINT16_MAX));
+    }
+    bool threadgroupMemory = false;
+    if (_hasObjectStage) {
+        for (uint32_t i = 0u; i < gm::native::mtl::kMaxBufferBindings; ++i) {
+            sizes[6u + i] = objectThreadgroupBytes[i];
+            threadgroupMemory |= objectThreadgroupBytes[i] != 0u;
+        }
+    }
+    const uint64_t meshTotal = uint64_t(sizes[0]) * sizes[1] * sizes[2];
+    const uint64_t objectTotal = uint64_t(sizes[3]) * sizes[4] * sizes[5];
+    if (meshTotal > _maxThreadsPerMeshTG || (_hasObjectStage && objectTotal > _maxThreadsPerObjectTG)) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"mesh draw threadgroup size exceeds the pipeline's maximum");
+        }
+        return nil;
+    }
+    if (!threadgroupMemory && std::equal(_meshThreads, _meshThreads + 3, sizes.begin()) &&
+        (!_hasObjectStage || std::equal(_objectThreads, _objectThreads + 3, sizes.begin() + 3))) {
+        return self;
+    }
+    std::lock_guard<std::mutex> lock(_variantMutex);
+    auto it = _variants.find(sizes);
+    if (it != _variants.end()) return it->second;
+    GarnetNativeMeshRenderPipelineState *variant =
+        [[GarnetNativeMeshRenderPipelineState alloc] initWithCore:_core
+                                                           device:_device
+                                                       descriptor:_descriptor
+                                                            sizes:sizes
+                                                            error:error];
+    if (variant) _variants.emplace(sizes, variant);
+    return variant;
+}
+
+/* Zeros keep the functions' own defaults. */
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                                sizes:(const gm::native::mesh::MeshDrawSizes &)sizes
                                 error:(NSError * _Nullable * _Nullable)error {
     if (error) *error = nil;
     self = [super init];
@@ -591,8 +655,21 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     gm::native::ba::ArchiveEnv cacheEnv{};
     gm::native::Sha256Digest meshCacheKey{};
     bool haveMeshCacheKey = false;
+    gm::native::render_detail::StageLinks objLinks, meshLinks, fragLinks;
+    auto collectLinks = [&](GarnetNativeFunction *fn, SEL sel, gm::native::render_detail::StageLinks &out) {
+        id linked = [descriptor respondsToSelector:sel] ? ((id (*)(id, SEL))objc_msgSend)(descriptor, sel) : nil;
+        return !fn || !linked ||
+               gm::native::render_detail::collect_stage_links(device, fn, linked, nil, out, err);
+    };
+    if (!collectLinks(gObj, @selector(objectLinkedFunctions), objLinks) ||
+        !collectLinks(gMesh, @selector(meshLinkedFunctions), meshLinks) ||
+        !collectLinks(gFrag, @selector(fragmentLinkedFunctions), fragLinks)) {
+        if (error) *error = gm::native::mtl::make_native_objc_error(5, @(err.c_str()));
+        return nil;
+    }
     std::string meshEntryStr;
-    if (gMesh) {
+    /* The cache key does not describe linked functions. */
+    if (gMesh && objLinks.names.empty() && meshLinks.names.empty() && fragLinks.names.empty()) {
         NSString *mEntry = [gMesh gmEntryName];
         if (mEntry && mEntry.UTF8String) meshEntryStr = mEntry.UTF8String;
     }
@@ -647,6 +724,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         mkey.max_total_threads_per_object_tg = objIn.max_threads_per_object_tg;
         mkey.max_total_threads_per_mesh_tg = objIn.max_threads_per_mesh_tg;
         mkey.max_object_output_groups = static_cast<uint32_t>(objIn.max_total_threadgroups_per_mesh_grid);
+        std::copy(sizes.begin(), sizes.end(), mkey.draw_sizes);
         for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
             mkey.colors[i].pixel_format = rpdIn.colors[i].pixel_format;
             mkey.colors[i].blend_enable = _blends[i].blend_enable ? 1u : 0u;
@@ -799,53 +877,18 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
 
     auto lowerStage = [&](GarnetNativeFunction *fn, uint32_t passIndex, bool allowSplit,
                           gm::air::GmAirNirOutput &outNir, std::string &outErr) -> bool {
-        NSData *bc = [fn gmBitcodeData];
-        NSString *entryName = [fn gmEntryName];
-        if (!bc || bc.length == 0 || !entryName || entryName.length == 0) {
-            outErr = "function missing AIR bitcode or entry name";
-            return false;
-        }
-        const uint8_t *rawBc = nullptr;
-        size_t rawSize = 0u;
-        if (!gm::air::unwrap_bitcode(static_cast<const uint8_t *>(bc.bytes),
-                                     static_cast<size_t>(bc.length),
-                                     rawBc, rawSize, outErr)) {
-            return false;
-        }
-        gm::air::AirModule mod;
-        if (!gm::air::parse_air_bitcode(rawBc, rawSize, mod, outErr) ||
-            !gm::air::parse_air_metadata(mod, outErr)) {
-            return false;
-        }
-        const std::string want(entryName.UTF8String);
-        const std::string wantBase = gm::air::extract_itanium_base_name(want);
-        const gm::air::AirEntryPointMeta *entry = nullptr;
-        for (const auto &ep : mod.entries) {
-            if (ep.func_name == want ||
-                (!wantBase.empty() && gm::air::extract_itanium_base_name(ep.func_name) == wantBase)) {
-                entry = &ep;
-                break;
-            }
-        }
-        if (!entry) {
-            outErr = "AIR entry point not found: " + want;
-            return false;
-        }
-        gm::air::GmAirCompilerOptions copts;
-        copts.nir_options = &nirOpts;
-        copts.max_shared_memory_bytes = GM_NATIVE_GFX12_MAX_LDS_BYTES;
-        copts.default_wave_size = 32u;
-        copts.simdgroup_wave_size = 32u;
         gm::air::GmAirLoweringOptions lopts;
         lopts.allow_mesh_prim_split = allowSplit;
         lopts.mesh_prim_pass_index = passIndex;
-        lopts.tier2_argbuf = true;
-        outNir = gm::air::lower_air_to_nir(copts, mod, *entry, lopts);
-        if (outNir.status != gm::air::GM_AIR_OK || !outNir.nir) {
-            outErr = "lower_air_to_nir failed: " + outNir.error_detail;
-            return false;
+        if (fn == gMesh) {
+            std::copy_n(sizes.begin(), 3, lopts.local_size_override);
+        } else if (fn == gObj) {
+            std::copy_n(sizes.begin() + 3, 3, lopts.local_size_override);
+            std::copy(sizes.begin() + 6, sizes.end(), lopts.threadgroup_bytes);
         }
-        return true;
+        const auto &links = fn == gMesh ? meshLinks : fn == gObj ? objLinks : fragLinks;
+        return gm::native::render_detail::lower_air_func_to_nir(fn, &nirOpts, links, lopts, 32u,
+                                                                outNir, outErr) != nullptr;
     };
 
     gm::air::GmAirNirOutput objNir{};
@@ -902,6 +945,18 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
             if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));
             return nil;
         }
+    }
+
+    if (!gm::air::link_fragment_inputs_by_name(meshNir0.meta, fragNir0)) {
+        if (objNir.nir) ralloc_free(objNir.nir);
+        ralloc_free(meshNir0.nir);
+        if (meshNir1.nir) ralloc_free(meshNir1.nir);
+        ralloc_free(fragNir0.nir);
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                3, @"mesh and fragment functions use more than 32 varyings");
+        }
+        return nil;
     }
 
     /* Enforce Footnote 10 on parsed AIR metadata (catches VFT/RT even without descriptor flags). */
@@ -1090,6 +1145,8 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
                 return nil;
             }
         }
+        /* Same names as pass 0, which already linked. */
+        (void)gm::air::link_fragment_inputs_by_name(meshNir1.meta, fragNir1);
         GmMeshCompiledPipeline comp1 =
             gm_mesa_compile_mesh_gfx12(meshNir1.nir, fragNir1.nir, radInfo, mopts);
         ralloc_free(meshNir1.nir);

@@ -40,6 +40,13 @@ __attribute__((visibility("hidden")))
                            descriptor:(id)descriptor
                                 error:(NSError * _Nullable * _Nullable)error;
 
+/* Metal names threadgroup sizes and object threadgroup memory at draw time but the ISA bakes them
+ * in, so each new combination gets its own pipeline, compiled once and kept by the base. */
+- (nullable GarnetNativeMeshRenderPipelineState *)gmPipelineForMeshThreads:(MTLSize)meshThreads
+                                                            objectThreads:(MTLSize)objectThreads
+                                                   objectThreadgroupBytes:(const uint32_t *)objectThreadgroupBytes
+                                                                    error:(NSError * _Nullable * _Nullable)error;
+
 - (const gm_native_gfx_pipeline_state_t &)gmGfxPipelineState;
 - (const gm_native_gfx_pipeline_state_t &)gmPass1GfxPipelineState;
 - (BOOL)gmHasPass1Pipeline;
