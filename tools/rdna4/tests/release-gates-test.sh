@@ -160,4 +160,15 @@ fetch_drifted 1 > "$work/out"
 grep -F "WARN" "$work/out" >/dev/null
 [ -s "$fw_repo/src/garnet/firmware/vcn_5_0_0.bin" ]
 
+# 10. Release builds use the UUID derived from the version and commit
+derived=$(python3 "$repo/tools/build/sync-version.py" --repo-root "$repo" --print-json \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["build_uuid"].replace("-", ""))')
+[ "$(resolve_build_uuid 1 "" "$repo")" = "$derived" ]
+[ "$(resolve_build_uuid 1 "$sha" "$repo")" = "$sha" ]
+dev_uuid=$(resolve_build_uuid 0 "" "$repo")
+[ "${#dev_uuid}" -eq 32 ]
+[ "$dev_uuid" != "$derived" ]
+[ "$dev_uuid" != "$(resolve_build_uuid 0 "" "$repo")" ]
+expect_fail "derive GARNET_BUILD_UUID" resolve_build_uuid 1 "" "$work/absent"
+
 printf 'release-gates-test: all checks passed\n'
