@@ -1363,6 +1363,7 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
                         if (ended != VK_SUCCESS) {
                             gm_managed_external_upload_end(&upload, ended);
                             result = ended;
+                            self->_order = orderBefore;
                             break;
                         }
                         if (ranges) {
