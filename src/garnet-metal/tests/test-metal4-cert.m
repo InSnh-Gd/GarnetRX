@@ -581,7 +581,8 @@ static void test_archive_and_serializer(CertCtx *ctx) {
         const uint8_t *hdr = rawArchive.bytes;
         uint32_t fmtVer = 0;
         memcpy(&fmtVer, hdr + 4, sizeof(fmtVer));
-        require_ok(memcmp(hdr, "GRBA", 4) == 0 && fmtVer == 2u, "archive magic/version is not GRBA v2");
+        /* v2 is the older backend's container, v4 the native one. */
+        require_ok(memcmp(hdr, "GRBA", 4) == 0 && (fmtVer == 2u || fmtVer == 4u), "archive magic/version is not GRBA");
     }
 
     // Reopen archive and build pipeline both via archive lookup and direct archive creation.

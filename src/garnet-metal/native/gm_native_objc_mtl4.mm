@@ -717,128 +717,6 @@ __attribute__((visibility("hidden")))
  * GarnetNativeMTL4Compiler
  * ------------------------------------------------------------------------- */
 
-@implementation GarnetNativeMTL4Compiler {
-    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
-}
-
-- (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
-                      device:(GarnetDevice *)device {
-    self = [super init];
-    if (self) {
-        _core = std::move(core);
-        _device = device;
-    }
-    return self;
-}
-
-- (nullable id)newLibraryWithDescriptor:(id)descriptor
-                                  error:(NSError * _Nullable * _Nullable)error {
-    GarnetDevice *dev = self.device;
-    if (!dev || !descriptor) {
-        if (error) *error = gm::native::mtl::make_native_objc_error(5, @"invalid MTL4LibraryDescriptor");
-        return nil;
-    }
-    id source = get_obj_prop(descriptor, "source");
-    id opts = get_obj_prop(descriptor, "options");
-    if ([source isKindOfClass:[NSString class]]) {
-        return [dev newLibraryWithSource:static_cast<NSString *>(source)
-                                 options:opts
-                                   error:error];
-    }
-    id url = get_obj_prop(descriptor, "URL");
-    if ([url isKindOfClass:[NSURL class]]) {
-        return [dev newLibraryWithURL:static_cast<NSURL *>(url) error:error];
-    }
-    if (error) {
-        *error = gm::native::mtl::make_native_objc_error(
-            5, @"MTL4LibraryDescriptor missing source or URL");
-    }
-    return nil;
-}
-
-- (nullable id)newComputePipelineStateWithDescriptor:(id)descriptor
-                                 compilerTaskOptions:(nullable id)compilerTaskOptions
-                                               error:(NSError * _Nullable * _Nullable)error {
-    return [self newComputePipelineStateWithDescriptor:descriptor
-                              dynamicLinkingDescriptor:nil
-                                   compilerTaskOptions:compilerTaskOptions
-                                                 error:error];
-}
-
-- (nullable id)newComputePipelineStateWithDescriptor:(id)descriptor
-                         dynamicLinkingDescriptor:(nullable id)dynamicLinkingDescriptor
-                              compilerTaskOptions:(nullable id)compilerTaskOptions
-                                            error:(NSError * _Nullable * _Nullable)error {
-    (void)compilerTaskOptions;
-    GarnetDevice *dev = self.device;
-    if (!dev || !descriptor) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(
-                5, @"invalid MTL4ComputePipelineDescriptor");
-        }
-        return nil;
-    }
-    id fnDesc = get_obj_prop(descriptor, "computeFunctionDescriptor");
-    if (!fnDesc) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(
-                5, @"computeFunctionDescriptor is nil");
-        }
-        return nil;
-    }
-    id lib = get_obj_prop(fnDesc, "library");
-    id fnName = get_obj_prop(fnDesc, "name");
-    if (!lib || ![fnName isKindOfClass:[NSString class]]) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(
-                5, @"computeFunctionDescriptor missing library or name");
-        }
-        return nil;
-    }
-    id fcVals = get_obj_prop(fnDesc, "constantValues");
-    id fn = nil;
-    if (fcVals && [lib respondsToSelector:@selector(newFunctionWithName:constantValues:error:)]) {
-        fn = [lib newFunctionWithName:static_cast<NSString *>(fnName)
-                       constantValues:fcVals
-                                error:error];
-    } else if ([lib respondsToSelector:@selector(newFunctionWithName:)]) {
-        fn = [lib newFunctionWithName:static_cast<NSString *>(fnName)];
-    }
-    if (!fn) {
-        if (error && !*error) {
-            *error = gm::native::mtl::make_native_objc_error(
-                5, [NSString stringWithFormat:@"function '%@' not found", fnName]);
-        }
-        return nil;
-    }
-    if (!dynamicLinkingDescriptor && [fn isKindOfClass:[GarnetNativeFunction class]]) {
-        GarnetNativeFunction *nativeFn = static_cast<GarnetNativeFunction *>(fn);
-        const auto grid = nativeFn.gmMatmulGrid;
-        if (grid.simdgroups && nativeFn.device == dev && gm::native::native_ai_wmma_enabled(
-                gm::native::mtl::is_current_process_window_server(), std::getenv("GARNET_MLX_WMMA"))) {
-            GarnetNativeMTL4ComputePipelineState *pipeline =
-                [dev gmNewMtl4WmmaGemmPipelineWithDtypeTag:grid.dtype_tag transA:NO transB:NO
-                                          aligned64x64x32:NO tile128x128:NO
-                                               outputFp32:grid.output_fp32 error:error];
-            if (!pipeline) return nil;
-            pipeline.gmMatmulGrid = grid;
-            // Tensor sizes and alignment become known only when the table is bound.
-            pipeline.gmAlignedVariant =
-                [dev gmNewMtl4WmmaGemmPipelineWithDtypeTag:grid.dtype_tag transA:NO transB:NO
-                                          aligned64x64x32:YES tile128x128:YES
-                                               outputFp32:grid.output_fp32 error:nullptr];
-            return pipeline;
-        }
-    }
-    GarnetNativeComputePipelineState *pso =
-        [dev newComputePipelineStateWithFunction:fn error:error];
-    if (!pso) {
-        return nil;
-    }
-    return [[GarnetNativeMTL4ComputePipelineState alloc] initWithWrappedPipeline:pso];
-}
-
-@end
 
 /* -------------------------------------------------------------------------
  * GarnetNativeMTL4ComputeCommandEncoder & GarnetNativeMTL4CommandBuffer
@@ -1777,18 +1655,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     return nil;
 }
 
-- (nullable id)newCompilerWithDescriptor:(nullable id)descriptor
-                                   error:(NSError * _Nullable * _Nullable)error {
-    if (error) *error = nil;
-    (void)descriptor;
-    auto core = [self gmDeviceCore];
-    if (!core || !self.isReady) {
-        if (error) *error = gm::native::mtl::make_native_objc_error(2, @"GarnetDevice not ready");
-        return nil;
-    }
-    return [[GarnetNativeMTL4Compiler alloc] initWithCore:core device:self];
-}
-
 - (nullable id)newTensorWithDescriptor:(id)descriptor
                                  error:(NSError * _Nullable * _Nullable)error {
     if (error) *error = nil;
@@ -1830,6 +1696,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                                       device:self
                                                   descriptor:descriptor
                                                        error:error];
+}
+
+- (nullable id)gmNewMtl4WmmaPipelineForFunction:(id)function error:(NSError * _Nullable * _Nullable)error {
+    if (![function isKindOfClass:[GarnetNativeFunction class]]) return nil;
+    GarnetNativeFunction *nativeFn = static_cast<GarnetNativeFunction *>(function);
+    const auto grid = nativeFn.gmMatmulGrid;
+    if (!grid.simdgroups || nativeFn.device != self || !gm::native::native_ai_wmma_enabled(
+            gm::native::mtl::is_current_process_window_server(), std::getenv("GARNET_MLX_WMMA")))
+        return nil;
+    GarnetNativeMTL4ComputePipelineState *pipeline =
+        [self gmNewMtl4WmmaGemmPipelineWithDtypeTag:grid.dtype_tag transA:NO transB:NO
+                                   aligned64x64x32:NO tile128x128:NO
+                                        outputFp32:grid.output_fp32 error:error];
+    if (!pipeline) return nil;
+    pipeline.gmMatmulGrid = grid;
+    // Tensor sizes and alignment become known only when the table is bound.
+    pipeline.gmAlignedVariant =
+        [self gmNewMtl4WmmaGemmPipelineWithDtypeTag:grid.dtype_tag transA:NO transB:NO
+                                   aligned64x64x32:YES tile128x128:YES
+                                        outputFp32:grid.output_fp32 error:nullptr];
+    return pipeline;
 }
 
 - (nullable id)gmNewMtl4WmmaGemmPipelineWithDtypeTag:(uint8_t)dtypeTag

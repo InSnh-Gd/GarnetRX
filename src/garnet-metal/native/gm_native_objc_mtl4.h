@@ -97,6 +97,8 @@ __attribute__((visibility("hidden")))
 __attribute__((visibility("hidden")))
 @interface GarnetNativeMTL4Compiler : NSObject
 
+@property (nonatomic, strong, nullable) id gmSerializer;
+
 @property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
 @property (nonatomic, copy, nullable) NSString *label;
 
@@ -235,6 +237,8 @@ __attribute__((visibility("hidden")))
                                  error:(NSError * _Nullable * _Nullable)error;
 - (nullable id)newCounterHeapWithDescriptor:(id)descriptor
                                       error:(NSError * _Nullable * _Nullable)error;
+/* A WMMA pipeline for a recognized matmul kernel; nil without error for any other function. */
+- (nullable id)gmNewMtl4WmmaPipelineForFunction:(id)function error:(NSError * _Nullable * _Nullable)error;
 /* Direct pure-native Metal 4 tensor GEMM helper (used by test_native_m5_real_apps_live.mm). */
 - (nullable id)gmNewMtl4WmmaGemmPipelineWithDtypeTag:(uint8_t)dtypeTag
                                               transA:(BOOL)transA

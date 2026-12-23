@@ -224,9 +224,12 @@ static int rdna4_stitch_parse_airr(const uint8_t *buf, size_t len,
     if (!rdna4s_vector(&s, rdna4s_field(&s, root, 1), &vec, &nvec) ||
         !nvec || nvec > 4096) return -1;
 
+    /* Declared before the first goto so the header also compiles as C++. */
     rdna4_stitch_arg *out = NULL;
-    uint8_t *tags = calloc(nvec, 1);
-    size_t *pay = calloc(nvec, sizeof *pay);
+    size_t vv = 0, sig = 0, av = 0;
+    uint32_t nv = 0, vf = nvec, rn = 0, argc = 0;
+    uint8_t *tags = (uint8_t *)calloc(nvec, 1);
+    size_t *pay = (size_t *)calloc(nvec, sizeof *pay);
     if (!tags || !pay) { free(tags); free(pay); return -1; }
     for (uint32_t i = 0; i < nvec; ++i) {
         size_t node = rdna4s_indirect(&s, vec + 4 + 4 * i);
@@ -237,7 +240,6 @@ static int rdna4_stitch_parse_airr(const uint8_t *buf, size_t len,
         if (!pay[i]) RDNA4S_FAIL(__LINE__);
     }
 
-    size_t vv; uint32_t nv, vf = nvec;
     if (!rdna4s_vector(&s, rdna4s_field(&s, root, 6), &vv, &nv) || !nv) RDNA4S_FAIL(__LINE__);
     for (uint32_t i = 0; i < nv; ++i) {
         uint32_t candidate = rdna4s_u32(buf + vv + 4 + 4 * i);
@@ -257,11 +259,10 @@ static int rdna4_stitch_parse_airr(const uint8_t *buf, size_t len,
 
     /* VisibleFunction.f1 is a signature table, not a vector: f0 is the
      * return NodeId and f1 points to the ordered vector of named arguments. */
-    size_t sig = rdna4s_indirect(&s, rdna4s_field(&s, pay[vf], 1)), av;
-    uint32_t rn, argc;
+    sig = rdna4s_indirect(&s, rdna4s_field(&s, pay[vf], 1));
     if (!sig || !rdna4s_value(&s, sig, 0, &rn) ||
         !rdna4s_vector(&s, rdna4s_field(&s, sig, 1), &av, &argc) || argc >= 64) RDNA4S_FAIL(__LINE__);
-    out = calloc((size_t)argc + 1, sizeof *out);
+    out = (rdna4_stitch_arg *)calloc((size_t)argc + 1, sizeof *out);
     if (!out) RDNA4S_FAIL(__LINE__);
     for (uint32_t i = 0; i < argc; ++i) {
         uint32_t an = rdna4s_u32(buf + av + 4 + 4 * i), tn;
@@ -303,7 +304,7 @@ static uint8_t *rdna4_stitch_write_psbin(const rdna4_stitch_arg *args, int count
     /* Header + argument records + per-arg zero u32s + 36-byte trailer. */
     size_t body = 25 + names + structs + (size_t)count * (44 + 4) + 36;
     body = (body + 7) & ~(size_t)7;
-    uint8_t *b = calloc(1, body);
+    uint8_t *b = (uint8_t *)calloc(1, body);
     if (!b) return NULL;
     size_t pos = 0;
     memcpy(b, "MTLPSBIN", 8); pos += 8;
@@ -374,7 +375,7 @@ static int rdna4_stitch_container(const rdna4_stitch_arg *args, int count,
         UINT64_C(0x00000008ef13c710), UINT64_C(20230418),
         80, payload_size, end, 0, end, 0, end, 0
     };
-    uint8_t *reply = malloc((size_t)end);
+    uint8_t *reply = (uint8_t *)malloc((size_t)end);
     if (!reply) { free(ps); return 0; }
     memcpy(reply, header, sizeof header);
     memcpy(reply + sizeof header, ps, padded_size);

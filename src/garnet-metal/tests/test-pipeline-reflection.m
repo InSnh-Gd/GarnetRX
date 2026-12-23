@@ -6,7 +6,7 @@
 #import <objc/message.h>
 #include <unistd.h>
 
-extern unsigned rdna4_audit_submission_count(void);
+#include "garnet_audit_optional.h"
 
 @interface RDNA4UnreflectedFunction : NSObject
 @property(nonatomic, copy) NSData *bitcodeData;
@@ -320,7 +320,7 @@ int main(int argc, const char *argv[]) {
             [enc endEncoding];
             puts("REFLECTION_GL_SPI_PASS");
         }
-        if (rdna4_audit_submission_count()) fail(@"unexpected GPU submission");
+        if (!GARNET_AUDIT_OK(!rdna4_audit_submission_count())) fail(@"unexpected GPU submission");
         puts("REFLECTION_PASS no submissions");
         _exit(0);
     }
