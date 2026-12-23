@@ -1962,6 +1962,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
  * GarnetNativeSamplerState
  * ------------------------------------------------------------------------- */
 
+uint32_t gm_iosurface_fourcc_for_format(uint32_t mtl_fmt) { return iosurface_fourcc_from_mtl_fmt(mtl_fmt); }
+
 id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMax,
                                  const float * _Nullable bias) {
     if (![sampler isKindOfClass:GarnetNativeSamplerState.class]) return sampler;
@@ -2043,6 +2045,7 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
     _core = core;
     _device = device;
     _label = [sd.label copy];
+    _supportArgumentBuffers = sd.supportArgumentBuffers;
     return self;
 }
 
@@ -2064,6 +2067,7 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
     out->_core = _core;
     out->_device = _device;
     out->_label = _label;
+    out->_supportArgumentBuffers = _supportArgumentBuffers;
     return out;
 }
 

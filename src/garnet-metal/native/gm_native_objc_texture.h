@@ -162,6 +162,9 @@ __attribute__((visibility("hidden")))
 @end
 
 /* Passes through anything that is not a native sampler so the setter reports it. */
+/* IOSurface pixel format the native texture import expects for an MTLPixelFormat, or 0. */
+uint32_t gm_iosurface_fourcc_for_format(uint32_t mtl_fmt);
+
 id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMax,
                                  const float * _Nullable bias);
 
@@ -170,6 +173,7 @@ __attribute__((visibility("hidden")))
 
 @property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
 @property (nonatomic, readonly, copy, nullable) NSString *label;
+@property (nonatomic, readonly) BOOL supportArgumentBuffers;
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
                                device:(GarnetDevice *)device
