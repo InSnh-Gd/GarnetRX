@@ -13,6 +13,8 @@
 #include "gm_native_fsr3_layout.h"
 #include "gm_native_nir_bundle.h"
 
+#include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_format_convert.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "util/format/u_format.h"
 
@@ -21,6 +23,8 @@ extern "C" {
 #include "garnet_fsr3_reflect.h"
 #include "garnet_fsr3_shaders.h"
 }
+#include "garnet_spatial_denoise_spv.h"
+#include "garnet_temporal_denoise_spv.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -224,6 +228,168 @@ void init_gfx12_spirv_caps(struct spirv_capabilities &caps) {
     spirv_capabilities_set(&caps, SpvCapabilityStorageImageArrayNonUniformIndexing, true);
 }
 
+bool add_shader(gm::native::Gmnirb1Builder &builder,
+                nir_shader *nir,
+                const gm::native::NativeFsr3Layout &layout,
+                const gm::native::NativeFsr3Selection &sel,
+                bool wave64) {
+    /* Canonical NIR cleanup before serialization */
+    NIR_PASS(_, nir, nir_lower_system_values);
+    NIR_PASS(_, nir, nir_opt_constant_folding);
+    NIR_PASS(_, nir, nir_opt_dce);
+
+    gm::native::Gmnirb1EntryInput nir_in{};
+    gm::native::Gmnirb1EntryInput meta_in{};
+    std::string err;
+    if (!gm_mesa_serialize_nir(nir, /*strip=*/true, nir_in.nir_bytes, err)) {
+        std::fprintf(stderr, "ERROR: serialize failed for %s: %s\n", sel.nir_entry_name.c_str(), err.c_str());
+        return false;
+    }
+    if (!gm::native::native_fsr3_encode_layout(layout, meta_in.nir_bytes)) {
+        std::fprintf(stderr, "ERROR: encode GMFL1 failed for %s\n", sel.nir_entry_name.c_str());
+        return false;
+    }
+    nir_in.name = sel.nir_entry_name;
+    nir_in.kind = gm::native::Gmnirb1ShaderKind::ClassB_Fx;
+    nir_in.num_ssbos = nir->info.num_ssbos;
+    meta_in.name = sel.meta_entry_name;
+    meta_in.kind = gm::native::Gmnirb1ShaderKind::ClassB_FxMeta;
+    for (gm::native::Gmnirb1EntryInput *entry : {&nir_in, &meta_in}) {
+        entry->variant_key = sel.variant_key;
+        entry->flags = wave64 ? gm::native::GMNIRB1_FLAG_REQUIRE_WAVE64 : gm::native::GMNIRB1_FLAG_NONE;
+        for (unsigned axis = 0; axis < 3u; ++axis)
+            entry->workgroup_size[axis] = nir->info.workgroup_size[axis];
+        const auto st = builder.add_entry(*entry);
+        if (st != gm::native::Gmnirb1Status::Ok) {
+            std::fprintf(stderr, "ERROR: add_entry(%s): %s\n", entry->name.c_str(),
+                         gm::native::gmnirb1_status_name(st));
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Moves descriptor bindings (indexed by old binding) into the FidelityFX banks. */
+void remap_bindings(std::vector<uint32_t> &words, const std::vector<uint32_t> &bindings) {
+    for (size_t pc = 5u; pc < words.size();) {
+        const uint32_t count = words[pc] >> 16u;
+        if (count == 0u || pc + count > words.size())
+            return;
+        if ((words[pc] & 0xFFFFu) == SpvOpDecorate && count >= 4u && words[pc + 2u] == SpvDecorationBinding &&
+            words[pc + 3u] < bindings.size())
+            words[pc + 3u] = bindings[words[pc + 3u]];
+        pc += count;
+    }
+}
+
+/* Clear writes one raw texel everywhere, so it serves float and integer images alike.
+ * Convert copies t0, optionally encoding to sRGB because image stores never do. */
+nir_shader *build_store_kernel(const nir_shader_compiler_options *nir_opts, bool convert) {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_opts, convert ? "fx_convert" : "fx_clear");
+    b.shader->info.workgroup_size[0] = 8;
+    b.shader->info.workgroup_size[1] = 8;
+    b.shader->info.workgroup_size[2] = 1;
+
+    struct glsl_struct_field field = {};
+    field.type = glsl_uvec4_type();
+    field.name = "value";
+    const struct glsl_type *ubo_type =
+        glsl_interface_type(&field, 1, GLSL_INTERFACE_PACKING_STD140, false, "cbFx");
+    nir_variable *ubo = nir_variable_create(b.shader, nir_var_mem_ubo, ubo_type, "cbFx");
+    ubo->data.binding = 128;
+    nir_variable *image = nir_variable_create(
+        b.shader, nir_var_image, glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), "rw_output");
+    image->data.binding = 64;
+    image->data.image.format = PIPE_FORMAT_NONE;
+
+    nir_def *resource = nir_vulkan_resource_index(
+        &b, 1, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 128,
+        .desc_type = static_cast<nir_descriptor_type>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
+    nir_deref_instr *block = nir_build_deref_cast(
+        &b, nir_load_vulkan_descriptor(&b, 2, 32, resource), nir_var_mem_ubo, ubo_type, 0);
+    nir_def *value = nir_load_deref(&b, nir_build_deref_struct(&b, block, 0));
+    nir_def *pixel = nir_trim_vector(&b, nir_load_global_invocation_id(&b, 32), 2);
+
+    if (convert) {
+        nir_variable *input = nir_variable_create(
+            b.shader, nir_var_uniform, glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), "r_input");
+        input->data.binding = 0;
+        nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+        tex->op = nir_texop_txf;
+        tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+        tex->dest_type = nir_type_float32;
+        tex->coord_components = 2;
+        tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, pixel);
+        tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+        tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &nir_build_deref_var(&b, input)->def);
+        nir_def_init(&tex->instr, &tex->def, 4, 32);
+        nir_builder_instr_insert(&b, &tex->instr);
+        nir_def *rgb = nir_trim_vector(&b, &tex->def, 3);
+        rgb = nir_bcsel(&b, nir_ine_imm(&b, nir_channel(&b, value, 0), 0),
+                        nir_format_linear_to_srgb(&b, rgb), rgb);
+        value = nir_vec4(&b, nir_channel(&b, rgb, 0), nir_channel(&b, rgb, 1), nir_channel(&b, rgb, 2),
+                         nir_channel(&b, &tex->def, 3));
+    }
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_image_deref_store(&b, &nir_build_deref_var(&b, image)->def,
+                          nir_vec4(&b, nir_channel(&b, pixel, 0), nir_channel(&b, pixel, 1), zero, zero),
+                          zero, value, zero, .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_NONE,
+                          .access = ACCESS_NON_READABLE, .src_type = nir_type_float32);
+    return b.shader;
+}
+
+bool add_fx_kernels(gm::native::Gmnirb1Builder &builder,
+                    const std::string &spv_dir,
+                    const struct spirv_to_nir_options &spv_opts,
+                    const nir_shader_compiler_options &nir_opts) {
+    using gm::native::NativeFxKernel;
+    std::vector<uint8_t> ui;
+    if (!read_file_bytes(std::filesystem::path(spv_dir) / "garnet/frame-ui.spv", ui)) {
+        std::fprintf(stderr, "ERROR: missing garnet/frame-ui.spv in %s\n", spv_dir.c_str());
+        return false;
+    }
+    const auto *ui_words = reinterpret_cast<const uint32_t *>(ui.data());
+    struct Source {
+        NativeFxKernel kernel;
+        const char *entry;
+        std::vector<uint32_t> words;
+        std::vector<uint32_t> bindings;
+    };
+    const Source sources[] = {
+        {NativeFxKernel::FrameUi, "CS", {ui_words, ui_words + ui.size() / 4u}, {}},
+        {NativeFxKernel::SpatialDenoise, "main",
+         {garnet_spatial_denoise_spv, garnet_spatial_denoise_spv + garnet_spatial_denoise_spv_bytes / 4u},
+         {128u, 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 64u}},
+        {NativeFxKernel::TemporalDenoise, "main",
+         {garnet_temporal_denoise_spv, garnet_temporal_denoise_spv + garnet_temporal_denoise_spv_bytes / 4u},
+         {128u, 193u, 0u, 1u, 2u, 3u, 4u, 5u, 6u, 64u, 65u}},
+        {NativeFxKernel::Clear, nullptr, {}, {}},
+        {NativeFxKernel::Convert, nullptr, {}, {}},
+    };
+    static_assert(std::size(sources) == gm::native::kNativeFxKernelCount, "bake every MetalFX kernel");
+    for (const Source &source : sources) {
+        gm::native::NativeFsr3Selection sel{};
+        gm::native::NativeFsr3Layout layout{};
+        nir_shader *nir;
+        if (source.entry) {
+            std::vector<uint32_t> words = source.words;
+            remap_bindings(words, source.bindings);
+            nir = spirv_to_nir(words.data(), words.size(), nullptr, MESA_SHADER_COMPUTE, source.entry,
+                               &spv_opts, &nir_opts);
+        } else {
+            nir = build_store_kernel(&nir_opts, source.kernel == NativeFxKernel::Convert);
+        }
+        const bool ok = nir && gm::native::native_fx_kernel_select(source.kernel, sel) &&
+                        reflect_from_nir(nir, 0u, layout) && add_shader(builder, nir, layout, sel, false);
+        ralloc_free(nir);
+        if (!ok) {
+            std::fprintf(stderr, "ERROR: cannot bake MetalFX kernel %u\n", static_cast<unsigned>(source.kernel));
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -406,73 +572,18 @@ int main(int argc, char **argv) {
                     }
                 }
 
-                /* Canonical NIR cleanup before serialization */
-                NIR_PASS(_, nir, nir_lower_system_values);
-                NIR_PASS(_, nir, nir_opt_constant_folding);
-                NIR_PASS(_, nir, nir_opt_dce);
-
-                std::vector<uint8_t> nir_bytes;
-                std::string err;
-                const bool ser_ok = gm_mesa_serialize_nir(nir, /*strip=*/true, nir_bytes, err);
-                const uint32_t wg[3] = {
-                    nir->info.workgroup_size[0],
-                    nir->info.workgroup_size[1],
-                    nir->info.workgroup_size[2],
-                };
-                const uint32_t num_ssbos = nir->info.num_ssbos;
+                const bool added = add_shader(builder, nir, nir_lay, nsel, csel.required_subgroup_size == 64u);
                 ralloc_free(nir);
-
-                if (!ser_ok) {
-                    std::fprintf(stderr, "ERROR: serialize failed for %s: %s\n", csel.path, err.c_str());
+                if (!added)
                     return 1;
-                }
-
-                std::vector<uint8_t> meta_bytes;
-                if (!gm::native::native_fsr3_encode_layout(nir_lay, meta_bytes)) {
-                    std::fprintf(stderr, "ERROR: encode GMFL1 failed for %s\n", csel.path);
-                    return 1;
-                }
-
-                gm::native::Gmnirb1EntryInput nir_in{};
-                nir_in.name = nsel.nir_entry_name;
-                nir_in.kind = gm::native::Gmnirb1ShaderKind::ClassB_Fx;
-                nir_in.variant_key = nsel.variant_key;
-                nir_in.workgroup_size[0] = wg[0];
-                nir_in.workgroup_size[1] = wg[1];
-                nir_in.workgroup_size[2] = wg[2];
-                nir_in.flags = csel.required_subgroup_size == 64u
-                                   ? gm::native::GMNIRB1_FLAG_REQUIRE_WAVE64
-                                   : gm::native::GMNIRB1_FLAG_NONE;
-                nir_in.num_ssbos = num_ssbos;
-                nir_in.nir_bytes = std::move(nir_bytes);
-
-                auto st = builder.add_entry(nir_in);
-                if (st != gm::native::Gmnirb1Status::Ok) {
-                    std::fprintf(stderr, "ERROR: add_entry(%s): %s\n",
-                                 nir_in.name.c_str(), gm::native::gmnirb1_status_name(st));
-                    return 1;
-                }
-
-                gm::native::Gmnirb1EntryInput meta_in{};
-                meta_in.name = nsel.meta_entry_name;
-                meta_in.kind = gm::native::Gmnirb1ShaderKind::ClassB_FxMeta;
-                meta_in.variant_key = nsel.variant_key;
-                meta_in.workgroup_size[0] = wg[0];
-                meta_in.workgroup_size[1] = wg[1];
-                meta_in.workgroup_size[2] = wg[2];
-                meta_in.flags = nir_in.flags;
-                meta_in.nir_bytes = std::move(meta_bytes);
-
-                st = builder.add_entry(meta_in);
-                if (st != gm::native::Gmnirb1Status::Ok) {
-                    std::fprintf(stderr, "ERROR: add_entry(%s): %s\n",
-                                 meta_in.name.c_str(), gm::native::gmnirb1_status_name(st));
-                    return 1;
-                }
                 ++baked_shaders;
             }
         }
     }
+
+    spv_opts.group_non_uniform_subgroup_size = 0u;
+    if (!add_fx_kernels(builder, spv_dir, spv_opts, nir_opts))
+        return 1;
 
     if (baked_shaders == 0u) {
         std::fprintf(stderr, "ERROR: 0 FSR 3.1.6 shaders found in %s\n", spv_dir.c_str());
