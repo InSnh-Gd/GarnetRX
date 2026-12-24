@@ -1323,30 +1323,14 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         return;
     }
     [_cmdBuf gmRetainInFlight:icb];
-    auto core = [_cmdBuf gmCore];
-    auto coreCopy = core;
-    __weak GarnetNativeCommandBuffer *weakCb = _cmdBuf;
-    [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-        for (const auto &surface : params->surfaces) {
-            GarnetNativeTexture *tex = surface.first;
-            if ([tex gmIsIoAccelVram])
-                (void)[tex gmSyncIoAccelSeedWithSkipPageon:NO forWrite:(surface.second ? YES : NO) error:nil];
-            else if (![tex gmIsIoSurfaceHostImport])
-                [tex gmBeginIoSurfaceUse:(surface.second ? YES : NO) overwrite:NO];
-        }
-        bool unconfirmed = false;
-        NSError *err = gm::native::objc_detail::gmRunComputeIcbBlock(*coreCopy, *params, &unconfirmed);
-        for (const auto &surface : params->surfaces) {
-            if (!surface.second) continue;
-            if (err) [surface.first gmAbandonIoSurfaceWrite];
-            else (void)[surface.first gmSyncToIoSurfaceWithError:nil];
-        }
-        if (unconfirmed) {
-            GarnetNativeCommandBuffer *cb = weakCb;
-            if (cb) [cb gmMarkRetirementUnconfirmed];
-        }
+    auto coreCopy = [_cmdBuf gmCore];
+    [_cmdBuf gmAppendComputeWorkBatch:^NSError * _Nullable(gm::native::mtl::RenderPassSubmitOut &out) {
+        uint64_t seq = 0ull;
+        NSError *err = gm::native::objc_detail::gmRunComputeIcbBlock(*coreCopy, *params, seq);
+        out.ticket.engine = gm::native::PendingGpuEngine::Compute;
+        out.ticket.seqno = seq;
         return err;
-    }];
+    } surfaces:params->surfaces];
 }
 
 - (void)executeCommandsInBuffer:(id)indirectCommandBuffer withRange:(NSRange)range {

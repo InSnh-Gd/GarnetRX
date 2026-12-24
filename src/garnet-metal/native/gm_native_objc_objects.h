@@ -534,6 +534,10 @@ __attribute__((visibility("hidden")))
                                                            gm::native::mtl::RenderPassSubmitOut &))block
                    hasTaskDraws:(BOOL)hasTaskDraws;
 - (void)gmAppendAsyncWorkBatch:(NSError * _Nullable (^)(gm::native::mtl::RenderPassSubmitOut &))block;
+/* Work the block submits to the compute ring without waiting; `surfaces` are the
+ * textures it reads or writes (true), prepared and retired as for a dispatch. */
+- (void)gmAppendComputeWorkBatch:(NSError * _Nullable (^)(gm::native::mtl::RenderPassSubmitOut &))block
+                        surfaces:(const std::vector<std::pair<GarnetNativeTexture *, bool>> &)surfaces;
 - (void)gmAppendSignalFence:(id)fence generation:(uint64_t)gen;
 - (void)gmAppendWaitFence:(id)fence generation:(uint64_t)gen;
 - (void)gmAppendSampleTimestamp:(id)sampleBuffer

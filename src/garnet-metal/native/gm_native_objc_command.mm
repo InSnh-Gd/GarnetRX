@@ -215,6 +215,8 @@ struct ExecBatch {
     uint64_t syncValue = 0ull;
     uint64_t waitTimeoutMS = 0ull; /* 0: default bound */
     bool barrierAtEnd = false;    /* later work must see everything this batch wrote */
+    bool onComputeRing = false;   /* AsyncWork that submits to the compute ring */
+    std::vector<std::pair<GarnetNativeTexture *, bool>> surfaces; /* texture, written */
 };
 
 inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
@@ -1266,6 +1268,20 @@ static const void *gm_resource_root(id obj) {
     _batches.push_back(std::move(batch));
 }
 
+- (void)gmAppendComputeWorkBatch:(NSError * _Nullable (^)(gm::native::mtl::RenderPassSubmitOut &))block
+                        surfaces:(const std::vector<std::pair<GarnetNativeTexture *, bool>> &)surfaces {
+    if (!block) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    gm::native::mtl::ExecBatch batch;
+    batch.kind = gm::native::mtl::ExecBatchKind::AsyncWork;
+    batch.asyncWorkBlock = [block copy];
+    batch.onComputeRing = true;
+    batch.surfaces = surfaces;
+    _batches.push_back(std::move(batch));
+}
+
 - (void)gmAppendAsyncWorkBatch:(NSError * _Nullable (^)(gm::native::mtl::RenderPassSubmitOut &))block {
     if (!block) {
         return;
@@ -1969,6 +1985,24 @@ static const void *gm_resource_root(id obj) {
         return failure;
     }
 
+    auto prepareIoSurface = [&](GarnetNativeTexture *tex, bool isWrite,
+                                gm::native::NativeSubmitOptions &opts) {
+        retainObj(tex);
+        auto &written = outPending.iosurfaceWriteSyncTextures;
+        const bool firstWrite = isWrite && std::find(written.begin(), written.end(), tex) == written.end();
+        if ([tex gmIsIoAccelVram]) {
+            (void)[tex gmSyncIoAccelSeedWithSkipPageon:NO forWrite:(isWrite ? YES : NO) error:nil];
+            if ([tex gmConsumeIoAccelNeedsGl2Inv]) {
+                opts.skip_start_barrier = false;
+            }
+        } else if ([tex gmIsIoSurfaceHostImport]) {
+            if (isWrite) opts.force_sync_wait = true;
+        } else {
+            [tex gmBeginIoSurfaceUse:firstWrite overwrite:NO];
+        }
+        if (firstWrite) written.push_back(tex);
+    };
+
     for (size_t batchIdx = 0; batchIdx < work.size(); ++batchIdx) {
         const auto &batch = work[batchIdx];
         if (batch.kind == gm::native::mtl::ExecBatchKind::Compute ||
@@ -2221,38 +2255,10 @@ static const void *gm_resource_root(id obj) {
             for (const auto &item : batch.dispatches) {
                 for (GarnetNativeTexture *tex : item.textures) {
                     if (!tex || ![tex gmHasIoSurface]) continue;
-                    retainObj(tex);
                     const bool isWrite =
                         std::find(item.writtenTextures.begin(), item.writtenTextures.end(), tex) !=
                         item.writtenTextures.end();
-                    if ([tex gmIsIoAccelVram]) {
-                        (void)[tex gmSyncIoAccelSeedWithSkipPageon:NO forWrite:(isWrite ? YES : NO) error:nil];
-                        if ([tex gmConsumeIoAccelNeedsGl2Inv]) {
-                            opts.skip_start_barrier = false;
-                        }
-                        if (isWrite &&
-                            std::find(outPending.iosurfaceWriteSyncTextures.begin(),
-                                      outPending.iosurfaceWriteSyncTextures.end(), tex) ==
-                                outPending.iosurfaceWriteSyncTextures.end()) {
-                            outPending.iosurfaceWriteSyncTextures.push_back(tex);
-                        }
-                    } else if ([tex gmIsIoSurfaceHostImport]) {
-                        if (isWrite) {
-                            opts.force_sync_wait = true;
-                            if (std::find(outPending.iosurfaceWriteSyncTextures.begin(),
-                                          outPending.iosurfaceWriteSyncTextures.end(), tex) ==
-                                outPending.iosurfaceWriteSyncTextures.end()) {
-                                outPending.iosurfaceWriteSyncTextures.push_back(tex);
-                            }
-                        }
-                    } else {
-                        const bool firstWrite =
-                            isWrite && std::find(outPending.iosurfaceWriteSyncTextures.begin(),
-                                                 outPending.iosurfaceWriteSyncTextures.end(), tex) ==
-                                           outPending.iosurfaceWriteSyncTextures.end();
-                        [tex gmBeginIoSurfaceUse:firstWrite overwrite:NO];
-                        if (firstWrite) outPending.iosurfaceWriteSyncTextures.push_back(tex);
-                    }
+                    prepareIoSurface(tex, isWrite, opts);
                 }
             }
 
@@ -2733,7 +2739,8 @@ static const void *gm_resource_root(id obj) {
                 caps.sdma_supports_timeline_dag = false;
                 caps.target_supports_timeline = false;
                 const auto workOrder = gm::native::plan_cross_engine_order(
-                    gm::native::PendingGpuEngine::Sdma,
+                    batch.onComputeRing ? gm::native::PendingGpuEngine::Compute
+                                        : gm::native::PendingGpuEngine::Sdma,
                     [queue gmEngineStateSnapshot], caps);
                 if (NSError *oe = waitCrossEngineCpu(workOrder, "AsyncWork")) {
                     poisonAllRemaining(batchIdx, oe);
@@ -2741,6 +2748,11 @@ static const void *gm_resource_root(id obj) {
                 }
             }
             if (batch.asyncWorkBlock) {
+                gm::native::NativeSubmitOptions surfaceOpts;
+                for (const auto &surface : batch.surfaces) {
+                    if ([surface.first gmHasIoSurface])
+                        prepareIoSurface(surface.first, surface.second, surfaceOpts);
+                }
                 gm::native::mtl::RenderPassSubmitOut wout{};
                 NSError *werr = batch.asyncWorkBlock(wout);
                 if (!wout.retained_objects.empty()) {
@@ -2762,6 +2774,8 @@ static const void *gm_resource_root(id obj) {
                         [queue gmSetLastGfxSeq:wout.ticket.seqno compSeq:wout.ticket.comp_seqno tlVal:0ull];
                     }
                 }
+                /* A written host import must not be unlocked before the GPU is done. */
+                if (!werr && surfaceOpts.force_sync_wait) werr = flushPendingTicketsNow();
                 if (werr) {
                     poisonAllRemaining(batchIdx, werr);
                     return werr;
