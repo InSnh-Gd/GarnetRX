@@ -45,6 +45,16 @@ void populate_stage_table(
     const std::pair<uint32_t, GarnetNativeSamplerState *> * _Nullable samplers,
     size_t sampCount);
 
+/* Reads the positions a pass programs. False when their count or range does not fit the targets. */
+__attribute__((visibility("hidden")))
+bool read_sample_positions(MTLRenderPassDescriptor *pass, uint32_t sampleCount,
+                           gm_native_gfx_sample_positions_t &out);
+
+/* Tells the fragment stage where the samples are, for interpolateAtSample and friends. */
+__attribute__((visibility("hidden")))
+void write_stage_sample_positions(uint8_t *stageTable, const gm_native_gfx_sample_positions_t &positions,
+                                  uint32_t sampleCount);
+
 __attribute__((visibility("hidden")))
 gm_native_gfx_pipeline_state_t meta_to_gfx_pso(const gm::native::mtl::CachedMetaGfxPipeline &m,
                                                uint32_t raster_samples = 1u);

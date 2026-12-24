@@ -14,6 +14,7 @@
 #endif
 #include "amd/common/ac_descriptors.h"
 #include "amd/common/ac_gpu_info.h"
+#include "gm_native_gpu_profile.h"
 #include "amd/common/ac_linux_drm.h"
 #include "amd/common/darwin/ac_darwin_drm.h"
 #include "amd/common/darwin/ac_darwin_kext.h"
@@ -31,7 +32,6 @@ namespace {
 [[maybe_unused]] constexpr uint32_t kGfxIbRingSlots = 4u;
 [[maybe_unused]] constexpr uint32_t kGfxIbChunkCount = 8u;
 [[maybe_unused]] constexpr uint64_t kGfxIbChunkBytes = 64ull * 1024ull; /* 64 KiB per chained IB chunk per ring slot */
-[[maybe_unused]] constexpr uint64_t kBorderColorBytes = 64ull * 1024ull;
 [[maybe_unused]] constexpr uint64_t kAcdSeqRingUmq = 1ull << 59; /* Matches ac_darwin_umq.h */
 [[maybe_unused]] constexpr uint64_t kGfxSeqRingTagMask = (0x1Full << 59);
 [[maybe_unused]] constexpr uint64_t kGfxShutdownDrainTimeoutNs = 2000000000ull;
@@ -69,37 +69,13 @@ extern "C" uint64_t ac_drm_darwin_peek_retired_seqno(struct ac_drm_device *dev, 
 #endif
 }
 
-#ifdef HAVE_AMDGPU_DARWIN
-gm_native_gpu_profile_t gpu_profile_from_radeon_info(const struct radeon_info &info) {
-    gm_native_gpu_profile_t p = {};
-    p.is_gfx12 = (info.gfx_level == GFX12);
-    p.gc_version = (info.family == CHIP_GFX1200) ? GM_NATIVE_GC_12_0_0_NAVI44
-                                                 : GM_NATIVE_GC_12_0_1_NAVI48;
-    p.num_se = info.num_se ? info.num_se : 2u;
-    p.max_se = info.max_se ? info.max_se : p.num_se;
-    p.max_sa_per_se = info.max_sa_per_se ? info.max_sa_per_se : 2u;
-    p.max_good_cu_per_sa = info.max_good_cu_per_sa ? info.max_good_cu_per_sa : 8u;
-    p.max_good_cu_per_se = info.max_good_cu_per_se
-                               ? info.max_good_cu_per_se
-                               : (p.max_good_cu_per_sa * p.max_sa_per_se);
-    p.num_cu = info.num_cu ? info.num_cu : (p.num_se * p.max_good_cu_per_se);
-    p.scratch_wavesize_granularity_shift = info.scratch_wavesize_granularity_shift
-                                               ? info.scratch_wavesize_granularity_shift
-                                               : 8u;
-    p.max_scratch_waves = info.max_scratch_waves
-                              ? info.max_scratch_waves
-                              : std::max(32u * p.max_good_cu_per_sa * p.max_sa_per_se * p.num_se, 32u);
-    p.instr_prefetch_distance = info.instr_prefetch_distance ? info.instr_prefetch_distance : 3u;
-    return p;
-}
-#endif
-
 } // namespace
 
 static bool encode_ace_task_draw_list(const std::vector<NativeGfxDrawCall> &draws,
                                       uint64_t task_ctrlbuf_va,
                                       uint64_t task_scratch_va,
                                       uint32_t task_scratch_tmpring_size,
+                                      uint64_t border_color_va,
                                       uint32_t *ace_buf,
                                       uint32_t ace_cap_dw,
                                       uint32_t &out_ace_len_dw,
@@ -155,6 +131,15 @@ static bool encode_ace_task_draw_list(const std::vector<NativeGfxDrawCall> &draw
                                            kRegComputeRestartX,
                                            kZero4, 4u, out_error)) {
                 return false;
+            }
+            if (border_color_va != 0ull) {
+                gm_native_compute_ib_t bc_ib;
+                if (!gm_native_ib_init(&bc_ib, ace_buf + out_ace_len_dw, ace_cap_dw - out_ace_len_dw) ||
+                    !gm_native_ib_emit_border_colors(&bc_ib, border_color_va)) {
+                    out_error = "encode_ace_task_pass: border color table address or IB space";
+                    return false;
+                }
+                out_ace_len_dw += bc_ib.len_dw;
             }
             emitted_init = true;
         }
@@ -250,7 +235,8 @@ bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
                           uint32_t &out_ace_len_dw,
                           std::string &out_error,
                           uint64_t task_scratch_va,
-                          uint32_t task_scratch_tmpring_size) {
+                          uint32_t task_scratch_tmpring_size,
+                          uint64_t border_color_va) {
     out_ace_len_dw = 0u;
     if (!ace_buf || ace_cap_dw == 0u) {
         out_error = "encode_ace_task_pass: invalid ACE IB buffer";
@@ -261,14 +247,14 @@ bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
     if (!spec.subpasses.empty()) {
         for (const auto &sp : spec.subpasses) {
             if (!encode_ace_task_draw_list(sp.draws, task_ctrlbuf_va,
-                                           task_scratch_va, task_scratch_tmpring_size,
+                                           task_scratch_va, task_scratch_tmpring_size, border_color_va,
                                            ace_buf, ace_cap_dw, out_ace_len_dw,
                                            emitted_init, emitted_task_scratch, out_error)) {
                 return false;
             }
         }
     } else if (!encode_ace_task_draw_list(spec.draws, task_ctrlbuf_va,
-                                          task_scratch_va, task_scratch_tmpring_size,
+                                          task_scratch_va, task_scratch_tmpring_size, border_color_va,
                                           ace_buf, ace_cap_dw, out_ace_len_dw,
                                           emitted_init, emitted_task_scratch, out_error)) {
         return false;
@@ -300,6 +286,8 @@ struct SubpassView {
     const std::vector<gm_native_gfx_color_target_t> *color_targets = nullptr;
     bool has_depth_target = false;
     gm_native_gfx_depth_target_t depth_target = {};
+    gm_native_gfx_sample_positions_t sample_positions = {};
+    uint32_t bare_sample_count = 0u;
     bool emit_pre_barrier_cb_db_to_tc = false;
     const std::vector<NativeGfxDrawCall> *draws = nullptr;
 };
@@ -358,7 +346,7 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
         }
     }
 
-    uint32_t max_samples = 1u;
+    uint32_t max_samples = std::max(sp.bare_sample_count, 1u);
     for (const auto &ct : *sp.color_targets) {
         if (ct.enabled && ct.sample_count > max_samples) {
             max_samples = ct.sample_count;
@@ -367,7 +355,7 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
     if (sp.has_depth_target && sp.depth_target.sample_count > max_samples) {
         max_samples = sp.depth_target.sample_count;
     }
-    if (!gm_native_gfx_encoder_set_msaa_state(&enc, max_samples)) {
+    if (!gm_native_gfx_encoder_set_msaa_state_ex(&enc, max_samples, &sp.sample_positions)) {
         out_error = "set_msaa_state failed";
         return false;
     }
@@ -647,6 +635,19 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
             h_op.count = static_cast<uint32_t>(d.accesses.size());
             h_op.is_indirect_dispatch = d.is_indirect_hazard;
             h_ptr = &h_op;
+        }
+
+        /* Points take their size from the shader; radv uses the largest one the registers can hold. */
+        const bool indexed_or_auto = d.kind == NativeGfxDrawKind::Auto || d.kind == NativeGfxDrawKind::Indexed ||
+                                     d.kind == NativeGfxDrawKind::Indirect ||
+                                     d.kind == NativeGfxDrawKind::IndexedIndirect;
+        const bool points = indexed_or_auto && d.prim_type == GM_NATIVE_PRIM_POINTLIST;
+        const bool lines = indexed_or_auto && (d.prim_type == GM_NATIVE_PRIM_LINELIST ||
+                                               d.prim_type == GM_NATIVE_PRIM_LINESTRIP);
+        if (!gm_native_gfx_encoder_set_prim_extent(
+                &enc, points ? 8191.875f : lines ? (d.has_raster ? d.raster.line_width_px : 8191.875f) : 0.0f)) {
+            out_error = "guard band emission failed";
+            return false;
         }
 
         bool ok = false;
@@ -1026,6 +1027,8 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
             view.has_depth_target = sp.has_depth_target;
             view.depth_target = sp.depth_target;
             view.depth_target.hiz_is_meta_op = sp.hiz_is_meta_op;
+            view.sample_positions = sp.sample_positions;
+            view.bare_sample_count = sp.bare_sample_count;
             view.emit_pre_barrier_cb_db_to_tc = sp.emit_pre_barrier_cb_db_to_tc;
             view.draws = &sp.draws;
             if (!encode_gfx_subpass(enc, hazard, chain, view, sp_idx > 0u,
@@ -1048,6 +1051,7 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         view.color_targets = &spec.color_targets;
         view.has_depth_target = spec.has_depth_target;
         view.depth_target = spec.depth_target;
+        view.sample_positions = spec.sample_positions;
         view.draws = &spec.draws;
         if (!encode_gfx_subpass(enc, hazard, chain, view, false,
                                 tess_ring_va, tess_rings,
@@ -1134,7 +1138,7 @@ NativeGfxRunner::~NativeGfxRunner() {
     shutdown();
 }
 
-bool NativeGfxRunner::init(std::string &out_error) {
+bool NativeGfxRunner::init([[maybe_unused]] uint64_t border_color_va, std::string &out_error) {
 #ifndef HAVE_AMDGPU_DARWIN
     out_error = "NativeGfxRunner::init requires macOS build with HAVE_AMDGPU_DARWIN";
     return false;
@@ -1211,7 +1215,7 @@ bool NativeGfxRunner::init(std::string &out_error) {
     }
 #endif
 
-    /* Allocate zero-page sentinel BO, border color table BO, and GE attribute/pos/prim ring BO. */
+    /* Allocate zero-page sentinel BO and GE attribute/pos/prim ring BO. */
     const PlacementDecision shared_wc =
         choose_memory_placement(impl_->bar_info.bar_class, StorageMode::Shared,
                                 CpuCacheMode::WriteCombined, false);
@@ -1224,13 +1228,6 @@ bool NativeGfxRunner::init(std::string &out_error) {
         shutdown();
         return false;
     }
-    if (!impl_->pool->acquire(kBorderColorBytes, kPageBytes, cpu_dom,
-                              kVmFlagReadable | kVmFlagMtypeUc,
-                              true, 1ull, true, border_color_bo_, &reused, out_error)) {
-        shutdown();
-        return false;
-    }
-
     /* GE Attribute/Pos/Prim ring must be 64 KiB aligned with high32 == address32_hi. */
     if (!impl_->pool->acquire(ge_rings_.total_ring_bytes, GM_NATIVE_GFX12_ATTR_RING_ALIGN_BYTES,
                               MemDomain::Vram,
@@ -1283,7 +1280,7 @@ bool NativeGfxRunner::init(std::string &out_error) {
     preamble_cfg_.attr_ring_va = attr_ring_bo_.gpu_va;
     preamble_cfg_.address32_hi = static_cast<uint32_t>(attr_ring_bo_.gpu_va >> 32);
     preamble_cfg_.ring_offsets_va = ring_offsets_bo_.gpu_va;
-    preamble_cfg_.border_color_va = border_color_bo_.gpu_va;
+    preamble_cfg_.border_color_va = border_color_va;
     preamble_cfg_.max_render_backends = impl_->rad_info.max_render_backends
                                             ? impl_->rad_info.max_render_backends
                                             : (gpu_profile_.num_se * 4u);
@@ -1359,8 +1356,6 @@ void NativeGfxRunner::shutdown() {
             impl_->pool->recycle(mesh_scratch_ring_bo_);
         if (attr_ring_bo_.gpu_va != 0ull)
             impl_->pool->recycle(attr_ring_bo_);
-        if (border_color_bo_.gpu_va != 0ull)
-            impl_->pool->recycle(border_color_bo_);
         if (zero_page_bo_.gpu_va != 0ull)
             impl_->pool->recycle(zero_page_bo_);
         impl_->pool->flush_all();
@@ -1392,7 +1387,6 @@ void NativeGfxRunner::shutdown() {
     ring_offsets_bo_ = {};
     mesh_scratch_ring_bo_ = {};
     attr_ring_bo_ = {};
-    border_color_bo_ = {};
     zero_page_bo_ = {};
     gpu_profile_ = {};
     ge_rings_ = {};
@@ -2158,7 +2152,8 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         if (!encode_ace_task_pass(spec, task_ring_bo_.gpu_va, ace_cpu,
                                   static_cast<uint32_t>(kGfxIbChunkBytes / sizeof(uint32_t)),
                                   ace_len_dw, res.error,
-                                  task_scratch_va, task_scratch_tmpring)) {
+                                  task_scratch_va, task_scratch_tmpring,
+                                  preamble_cfg_.border_color_va)) {
             impl_->ib_ring.abort(ring_slot);
             res.ok = false;
             return res;

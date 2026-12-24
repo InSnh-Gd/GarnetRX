@@ -628,6 +628,16 @@ static int test_surface_descriptors_and_tier2_heap() {
     CHECK(G_008F38_XY_MIN_FILTER(samp[2]) == V_008F38_SQ_TEX_XY_FILTER_ANISO_BILINEAR);
     CHECK(G_008F38_MIP_FILTER(samp[2]) == V_008F38_SQ_TEX_MIP_FILTER_LINEAR);
     CHECK(G_008F3C_BORDER_COLOR_TYPE(samp[3]) == V_008F3C_SQ_TEX_BORDER_COLOR_OPAQUE_WHITE);
+    CHECK(!G_008F30_DISABLE_CUBE_WRAP(samp[0]));
+    sd.border_color = SamplerBorderColor::Custom;
+    sd.border_color_index = 4095u;
+    sd.cube_seams = true;
+    CHECK(ctx.build_sampler_descriptor(sd, samp, err));
+    CHECK(G_008F3C_BORDER_COLOR_TYPE(samp[3]) == V_008F3C_SQ_TEX_BORDER_COLOR_REGISTER);
+    CHECK(G_008F3C_BORDER_COLOR_PTR_GFX11(samp[3]) == 4095u);
+    CHECK(G_008F30_DISABLE_CUBE_WRAP(samp[0]));
+    sd.border_color_index = 4096u;
+    CHECK(!ctx.build_sampler_descriptor(sd, samp, err));
 
     /* 2e. Tier-2 Global Descriptor Heap with mandatory valid zero-page sentinel at heap_count - 1. */
     const uint64_t zero_page_va = 0x0000000100004000ull;

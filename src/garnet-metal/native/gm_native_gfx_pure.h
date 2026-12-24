@@ -49,7 +49,6 @@ extern "C" {
 #define GM_NATIVE_PM4_OP_INDIRECT_BUFFER            0x3Fu
 #define GM_NATIVE_PM4_OP_PFP_SYNC_ME                0x42u
 #define GM_NATIVE_PM4_OP_SET_CONTEXT_REG            0x69u
-#define GM_NATIVE_PM4_OP_SET_UCONFIG_REG            0x79u
 #define GM_NATIVE_PM4_OP_SET_UCONFIG_REG_INDEX      0x7Au
 #define GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS      0xB8u
 #define GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS           0xBAu
@@ -509,6 +508,9 @@ static inline uint64_t gm_native_occlusion_query_bytes(uint32_t rb_count) {
 #define GM_NATIVE_DB_SC_EXEC_ON_NOOP                   (1u << 10)
 #define GM_NATIVE_DB_SC_ALPHA_TO_MASK_DIS              (1u << 11)
 #define GM_NATIVE_DB_SC_DEPTH_BEFORE_SHADER            (1u << 12)
+#define GM_NATIVE_DB_SC_PRIMITIVE_ORDERED              (1u << 16)
+#define GM_NATIVE_DB_SC_OVERRIDE_RATE_EN               (1u << 25)
+#define GM_NATIVE_DB_SC_OVERRIDE_RATE(log2)            (((log2) & 0x7u) << 26)
 
 /* DB_ALPHA_TO_MASK (0x02807C) */
 #define GM_NATIVE_DB_A2M_ENABLE                        (1u << 0)
@@ -1750,7 +1752,9 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
         (uint32_t)((cfg->border_color_va >> 8) & 0xFFFFFFFFu),
         (uint32_t)((cfg->border_color_va >> 40) & 0xFFu)
     };
-    if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_028080_TA_BC_BASE_ADDR, bc_regs, 2u))
+    if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_028080_TA_BC_BASE_ADDR, bc_regs, 2u) ||
+        /* Dispatches on this queue. */
+        !gm_native_gfx_emit_set_ucfg_reg_seq(chain, GM_NATIVE_R_030E00_TA_CS_BC_BASE_ADDR, bc_regs, 2u))
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_02808C_DB_STENCIL_OPVAL, 0x00000101u))
         return false;

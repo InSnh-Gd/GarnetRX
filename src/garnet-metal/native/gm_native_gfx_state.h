@@ -139,6 +139,10 @@ typedef struct gm_native_gfx_raster_state {
     bool                              viewport_transform_disabled; /* positions are window coords */
 } gm_native_gfx_raster_state_t;
 
+/* The size registers hold half sizes in 12.4 fixed point, so 8191 pixels fit; 2048 is the limit the
+ * Metal device reports. */
+#define GM_NATIVE_MAX_POINT_SIZE_PX 2048.0f
+
 static inline gm_native_gfx_raster_state_t gm_native_gfx_default_metal_raster_state(void) {
     gm_native_gfx_raster_state_t r = {};
     r.front_face = GM_NATIVE_WINDING_CW;
@@ -150,7 +154,7 @@ static inline gm_native_gfx_raster_state_t gm_native_gfx_default_metal_raster_st
     r.y_flip = false;
     r.point_size_px = 1.0f;
     r.point_size_min_px = 1.0f;
-    r.point_size_max_px = 511.0f;
+    r.point_size_max_px = GM_NATIVE_MAX_POINT_SIZE_PX;
     r.line_width_px = 1.0f;
     r.line_diamond_exit = true;
     return r;
@@ -177,6 +181,12 @@ typedef struct gm_native_gfx_depth_stencil_state {
     bool                         ps_exports_depth;   /* Shader writes [[depth(...)]] */
     bool                         ps_exports_stencil; /* Shader writes [[stencil]] */
     bool                         ps_uses_discard;    /* Shader calls discard_fragment() */
+    bool                         ps_exports_sample_mask;  /* Shader writes [[sample_mask]] */
+    bool                         ps_writes_memory;        /* Side effects: run after the depth test */
+    bool                         ps_early_fragment_tests; /* [[early_fragment_tests]] */
+    bool                         ps_ordered;              /* Raster order groups */
+    bool                         ps_ordered_per_sample;
+    uint8_t                      ps_log2_samples;
     bool                         alpha_to_coverage;  /* MTLRenderPipelineDescriptor.alphaToCoverageEnabled */
     bool                         alpha_to_one;
 } gm_native_gfx_depth_stencil_state_t;
@@ -279,7 +289,54 @@ typedef struct gm_native_gfx_pipeline_state {
     bool     fs_uses_point_coord;
     bool     vs_writes_point_size;
     bool     uses_dual_source_blend;
+    bool     ps_uses_discard;
+    bool     ps_exports_depth;
+    bool     ps_exports_stencil;
+    bool     ps_exports_sample_mask;
+    bool     ps_writes_memory;
+    bool     ps_early_fragment_tests;
+    bool     ps_ordered;            /* Raster order groups */
+    bool     ps_ordered_per_sample;
 } gm_native_gfx_pipeline_state_t;
+
+/* Sample positions chosen by a render pass, on the hardware's 1/16 pixel grid around the center. */
+typedef struct gm_native_gfx_sample_positions {
+    uint8_t count; /* 0 keeps the standard pattern */
+    int8_t  xy[8][2];
+} gm_native_gfx_sample_positions_t;
+
+/* What a pipeline cache stores about the pixel shader besides its registers. */
+static inline uint8_t gm_native_gfx_pack_ps_flags(const gm_native_gfx_pipeline_state_t *pso) {
+    return (uint8_t)((pso->ps_uses_discard ? 1u : 0u) | (pso->ps_exports_depth ? 2u : 0u) |
+                     (pso->ps_exports_stencil ? 4u : 0u) | (pso->ps_exports_sample_mask ? 8u : 0u) |
+                     (pso->ps_writes_memory ? 16u : 0u) | (pso->ps_early_fragment_tests ? 32u : 0u) |
+                     (pso->ps_ordered ? 64u : 0u) | (pso->ps_ordered_per_sample ? 128u : 0u));
+}
+
+static inline void gm_native_gfx_unpack_ps_flags(gm_native_gfx_pipeline_state_t *pso, uint8_t flags) {
+    pso->ps_uses_discard = (flags & 1u) != 0u;
+    pso->ps_exports_depth = (flags & 2u) != 0u;
+    pso->ps_exports_stencil = (flags & 4u) != 0u;
+    pso->ps_exports_sample_mask = (flags & 8u) != 0u;
+    pso->ps_writes_memory = (flags & 16u) != 0u;
+    pso->ps_early_fragment_tests = (flags & 32u) != 0u;
+    pso->ps_ordered = (flags & 64u) != 0u;
+    pso->ps_ordered_per_sample = (flags & 128u) != 0u;
+}
+
+/* Copies what the depth block must know about the pixel shader of a draw. */
+static inline void gm_native_gfx_ds_from_pipeline(gm_native_gfx_depth_stencil_state_t *ds,
+                                                  const gm_native_gfx_pipeline_state_t *pso) {
+    ds->ps_uses_discard = pso->ps_uses_discard;
+    ds->ps_exports_depth = pso->ps_exports_depth;
+    ds->ps_exports_stencil = pso->ps_exports_stencil;
+    ds->ps_exports_sample_mask = pso->ps_exports_sample_mask;
+    ds->ps_writes_memory = pso->ps_writes_memory;
+    ds->ps_early_fragment_tests = pso->ps_early_fragment_tests;
+    ds->ps_ordered = pso->ps_ordered;
+    ds->ps_ordered_per_sample = pso->ps_ordered_per_sample;
+    ds->ps_log2_samples = pso->raster_samples >= 8u ? 3u : (uint8_t)(pso->raster_samples / 2u);
+}
 
 /* ---- Shadow Register Cache for Dirty-State Elision ---- */
 /*
@@ -342,6 +399,7 @@ typedef struct gm_native_gfx_encoder {
     gm_native_gfx_scissor_t  scissors[GM_NATIVE_MAX_VIEWPORTS];
     uint32_t                 viewport_set_mask;
     uint32_t                 scissor_set_mask;
+    float                    prim_extent_px;
 
     /* Active pass tracking for GFX12 HiZ, MSAA, and VRS export workarounds */
     bool     pass_has_hiz;
@@ -1112,6 +1170,44 @@ static inline bool gm_native_gfx_emit_effective_scissor(gm_native_gfx_encoder_t 
         enc, GM_NATIVE_R_028250_PA_SC_VPORT_SCISSOR_0_TL + index * GM_NATIVE_PA_SC_VPORT_SCISSOR_STRIDE, regs, 2u);
 }
 
+static inline bool gm_native_gfx_emit_guard_band(gm_native_gfx_encoder_t *enc) {
+    /* The guard band must keep coordinates inside the 16.8 fixed point range of every viewport. */
+    float gb_x = 255.99f, gb_y = 255.99f, discard_x = 1.0f, discard_y = 1.0f;
+    for (uint32_t i = 0u; i < GM_NATIVE_MAX_VIEWPORTS; ++i) {
+        if (!(enc->viewport_set_mask & (1u << i)))
+            continue;
+        const gm_native_gfx_viewport_t *v = &enc->viewports[i];
+        const float hw = v->width * 0.5f, hh = v->height * 0.5f;
+        const float cx = v->origin_x + hw, cy = v->origin_y + hh;
+        const float gx = (32767.0f - (cx < 0.0f ? -cx : cx)) / (hw > 0.5f ? hw : 0.5f);
+        const float gy = (32767.0f - (cy < 0.0f ? -cy : cy)) / (hh > 0.5f ? hh : 0.5f);
+        gb_x = gx < gb_x ? gx : gb_x;
+        gb_y = gy < gb_y ? gy : gb_y;
+        /* Points and lines reach outside their vertices, so they are dropped later than triangles. */
+        const float dx = 1.0f + enc->prim_extent_px / (2.0f * (hw > 0.5f ? hw : 0.5f));
+        const float dy = 1.0f + enc->prim_extent_px / (2.0f * (hh > 0.5f ? hh : 0.5f));
+        discard_x = dx > discard_x ? dx : discard_x;
+        discard_y = dy > discard_y ? dy : discard_y;
+    }
+    gb_x = gb_x > 1.0f ? gb_x : 1.0f;
+    gb_y = gb_y > 1.0f ? gb_y : 1.0f;
+    const uint32_t gb[4] = {gm_native_f32_to_u32(gb_y),
+                            gm_native_f32_to_u32(discard_y < gb_y ? discard_y : gb_y),
+                            gm_native_f32_to_u32(gb_x),
+                            gm_native_f32_to_u32(discard_x < gb_x ? discard_x : gb_x)};
+    return gm_native_gfx_set_ctx_reg_block(enc, GM_NATIVE_R_02842C_PA_CL_GB_VERT_CLIP_ADJ, gb, 4u);
+}
+
+/* How far a primitive of the next draw can reach beyond its vertices, in pixels. */
+static inline bool gm_native_gfx_encoder_set_prim_extent(gm_native_gfx_encoder_t *enc, float extent_px) {
+    if (!enc)
+        return false;
+    if (enc->prim_extent_px == extent_px)
+        return true;
+    enc->prim_extent_px = extent_px;
+    return enc->viewport_set_mask == 0u || gm_native_gfx_emit_guard_band(enc);
+}
+
 /* 1. Viewport & Scissor (Metal [0,1] Z, Y-flip, GFX12 inclusive BR scissor bounds) */
 static inline bool gm_native_gfx_encoder_set_viewport(gm_native_gfx_encoder_t *enc,
                                                       uint32_t index,
@@ -1142,25 +1238,8 @@ static inline bool gm_native_gfx_encoder_set_viewport(gm_native_gfx_encoder_t *e
     enc->viewports[index] = *vp;
     enc->viewport_set_mask |= 1u << index;
 
-    /* The guard band must keep coordinates inside the 16.8 fixed point range of every viewport. */
-    float gb_x = 255.99f, gb_y = 255.99f;
-    for (uint32_t i = 0u; i < GM_NATIVE_MAX_VIEWPORTS; ++i) {
-        if (!(enc->viewport_set_mask & (1u << i)))
-            continue;
-        const gm_native_gfx_viewport_t *v = &enc->viewports[i];
-        const float hw = v->width * 0.5f, hh = v->height * 0.5f;
-        const float cx = v->origin_x + hw, cy = v->origin_y + hh;
-        const float gx = (32767.0f - (cx < 0.0f ? -cx : cx)) / (hw > 0.5f ? hw : 0.5f);
-        const float gy = (32767.0f - (cy < 0.0f ? -cy : cy)) / (hh > 0.5f ? hh : 0.5f);
-        gb_x = gx < gb_x ? gx : gb_x;
-        gb_y = gy < gb_y ? gy : gb_y;
-    }
-    gb_x = gb_x > 1.0f ? gb_x : 1.0f;
-    gb_y = gb_y > 1.0f ? gb_y : 1.0f;
-    const uint32_t gb[4] = {gm_native_f32_to_u32(gb_y), gm_native_f32_to_u32(1.0f),
-                            gm_native_f32_to_u32(gb_x), gm_native_f32_to_u32(1.0f)};
     return gm_native_gfx_set_ctx_reg_block(enc, base, regs, 8u) &&
-           gm_native_gfx_set_ctx_reg_block(enc, GM_NATIVE_R_02842C_PA_CL_GB_VERT_CLIP_ADJ, gb, 4u) &&
+           gm_native_gfx_emit_guard_band(enc) &&
            (!(enc->scissor_set_mask & (1u << index)) || gm_native_gfx_emit_effective_scissor(enc, index));
 }
 
@@ -1308,7 +1387,7 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
     /* Point size / min-max & line width / diamond exit rule */
     const uint32_t pt_sz = gm_native_gfx_px_to_12_4_half(rs->point_size_px > 0.0f ? rs->point_size_px : 1.0f);
     const uint32_t pt_min = gm_native_gfx_px_to_12_4_half(rs->point_size_min_px > 0.0f ? rs->point_size_min_px : 1.0f);
-    const uint32_t pt_max = gm_native_gfx_px_to_12_4_half(rs->point_size_max_px > 0.0f ? rs->point_size_max_px : 511.0f);
+    const uint32_t pt_max = gm_native_gfx_px_to_12_4_half(rs->point_size_max_px > 0.0f ? rs->point_size_max_px : GM_NATIVE_MAX_POINT_SIZE_PX);
     const uint32_t line_w = gm_native_gfx_px_to_12_4_half(rs->line_width_px > 0.0f ? rs->line_width_px : 1.0f);
 
     const uint32_t pt_line_seq[3] = {
@@ -1694,15 +1773,28 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
     if (ds->ps_uses_discard)
         db_shader_cntl |= GM_NATIVE_DB_SC_KILL_EN;
 
-    const bool late_z = ds->ps_exports_depth || ds->ps_exports_stencil;
-    if (ds->early_z_enable && !late_z && !ds->ps_uses_discard) {
-        db_shader_cntl |= GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_EARLY_Z_THEN_LATE_Z) |
-                          GM_NATIVE_DB_SC_DEPTH_BEFORE_SHADER;
-    } else if (late_z) {
+    if (ds->ps_exports_sample_mask)
+        db_shader_cntl |= GM_NATIVE_DB_SC_MASK_EXPORT_EN;
+
+    /* A shader with side effects may only have them for fragments that pass the depth test's place in
+     * the pipeline: after the shader, unless it asks for early tests. Two hardware shortcuts that skip
+     * the shader when no attachment can change must be off for it. */
+    const bool late_z = ds->ps_exports_depth || ds->ps_exports_stencil ||
+                        (ds->ps_writes_memory && !ds->ps_early_fragment_tests);
+    const bool shader_after_tests = ds->ps_early_fragment_tests ||
+                                    (ds->early_z_enable && !ds->ps_uses_discard);
+    if (late_z) {
         db_shader_cntl |= GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_LATE_Z);
     } else {
         db_shader_cntl |= GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_EARLY_Z_THEN_LATE_Z);
+        if (shader_after_tests)
+            db_shader_cntl |= GM_NATIVE_DB_SC_DEPTH_BEFORE_SHADER;
     }
+    if (ds->ps_writes_memory)
+        db_shader_cntl |= GM_NATIVE_DB_SC_EXEC_ON_HIER_FAIL | GM_NATIVE_DB_SC_EXEC_ON_NOOP;
+    if (ds->ps_ordered)
+        db_shader_cntl |= GM_NATIVE_DB_SC_PRIMITIVE_ORDERED | GM_NATIVE_DB_SC_OVERRIDE_RATE_EN |
+                          GM_NATIVE_DB_SC_OVERRIDE_RATE(ds->ps_ordered_per_sample ? ds->ps_log2_samples : 0u);
 
     if (!ds->alpha_to_coverage)
         db_shader_cntl |= GM_NATIVE_DB_SC_ALPHA_TO_MASK_DIS;
@@ -1759,6 +1851,18 @@ static inline uint32_t gm_native_gfx_pack_col_format(uint32_t col_format) {
         if (f != 0u)
             packed |= f << (4u * n++);
     }
+    return packed;
+}
+
+/* The hardware ignores discard, and an ordered shader hangs, without export memory. A pixel shader that
+ * exports nothing else therefore announces the empty export the compiler ends it with. CB_SHADER_MASK
+ * stays zero, so no attachment is written. */
+static inline uint32_t gm_native_gfx_ps_col_format(const gm_native_gfx_pipeline_state_t *pso) {
+    if (pso->ps_code_va == 0ull)
+        return 0u;
+    const uint32_t packed = gm_native_gfx_pack_col_format(pso->spi_shader_col_format);
+    if (packed == 0u && pso->spi_shader_z_format == 0u && (pso->ps_uses_discard || pso->ps_ordered))
+        return 1u; /* SPI_SHADER_32_R */
     return packed;
 }
 
@@ -1976,9 +2080,62 @@ static inline uint32_t gm_native_gfx_pack_sample_loc_word(
            ((uint32_t)(s3x & 0xF) << 24) | ((uint32_t)(s3y & 0xF) << 28);
 }
 
-static inline bool gm_native_gfx_encoder_set_msaa_state(gm_native_gfx_encoder_t *enc,
-                                                        uint32_t sample_count) {
+/* The standard pattern the registers get without programmed positions, counted like Metal does. */
+static inline const float (*gm_native_gfx_default_sample_positions(uint32_t count))[2] {
+    static const float k1[1][2] = {{0.5f, 0.5f}};
+    static const float k2[2][2] = {{0.75f, 0.75f}, {0.25f, 0.25f}};
+    static const float k4[4][2] = {{0.375f, 0.125f}, {0.875f, 0.375f}, {0.125f, 0.625f}, {0.625f, 0.875f}};
+    static const float k8[8][2] = {{0.5625f, 0.3125f}, {0.4375f, 0.6875f}, {0.8125f, 0.5625f},
+                                   {0.3125f, 0.1875f}, {0.1875f, 0.8125f}, {0.0625f, 0.4375f},
+                                   {0.6875f, 0.9375f}, {0.9375f, 0.0625f}};
+    return count == 1u ? k1 : count == 2u ? k2 : count == 4u ? k4 : count == 8u ? k8 : NULL;
+}
+
+/* Metal positions count from the top left corner of the pixel in [0, 1). */
+static inline bool gm_native_gfx_sample_positions_init(gm_native_gfx_sample_positions_t *out,
+                                                       const float *xy, uint32_t count,
+                                                       uint32_t sample_count) {
+    if (!out)
+        return false;
+    memset(out, 0, sizeof(*out));
+    if (count == 0u)
+        return true;
+    if (!xy || count != sample_count || count > 8u || (count & (count - 1u)) != 0u)
+        return false;
+    for (uint32_t i = 0u; i < count * 2u; ++i) {
+        if (!(xy[i] >= 0.0f && xy[i] < 1.0f)) /* also rejects NaN */
+            return false;
+        out->xy[i / 2u][i & 1u] = (int8_t)((int)(xy[i] * 16.0f) - 8);
+    }
+    out->count = (uint8_t)count;
+    return true;
+}
+
+/* Samples nearest to the center first; the hardware takes the first covered one as the centroid. */
+static inline uint32_t gm_native_gfx_centroid_priority(const gm_native_gfx_sample_positions_t *p) {
+    uint32_t order[8] = {0u}, dist[8] = {0u};
+    for (uint32_t i = 0u; i < p->count; ++i) {
+        const uint32_t d = (uint32_t)(p->xy[i][0] * p->xy[i][0] + p->xy[i][1] * p->xy[i][1]);
+        uint32_t at = i;
+        for (; at > 0u && dist[at - 1u] > d; --at) {
+            dist[at] = dist[at - 1u];
+            order[at] = order[at - 1u];
+        }
+        dist[at] = d;
+        order[at] = i;
+    }
+    uint32_t prio = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i)
+        prio |= order[i & (p->count - 1u)] << (i * 4u);
+    return prio;
+}
+
+static inline bool gm_native_gfx_encoder_set_msaa_state_ex(
+    gm_native_gfx_encoder_t *enc, uint32_t sample_count, const gm_native_gfx_sample_positions_t *positions) {
     if (!enc)
+        return false;
+    const bool custom = positions && positions->count != 0u;
+    if (custom && positions->count != sample_count)
         return false;
     if (sample_count != 1u && sample_count != 2u && sample_count != 4u && sample_count != 8u)
         return false;
@@ -2005,12 +2162,25 @@ static inline bool gm_native_gfx_encoder_set_msaa_state(gm_native_gfx_encoder_t 
         locs[1] = gm_native_gfx_pack_sample_loc_word(-5, 5, -7, -1, 3, 7, 7, -7);
         centroid_priority = 0x7654321076543210ull;
     }
+    uint32_t sample_dist = max_sample_dist[log_samples];
+    if (custom) {
+        locs[0] = locs[1] = sample_dist = 0u;
+        for (uint32_t i = 0u; i < sample_count; ++i) {
+            for (uint32_t c = 0u; c < 2u; ++c) {
+                const int v = positions->xy[i][c];
+                locs[i / 4u] |= ((uint32_t)v & 0xFu) << ((i % 4u) * 8u + c * 4u);
+                const uint32_t abs_v = (uint32_t)(v < 0 ? -v : v);
+                sample_dist = abs_v > sample_dist ? abs_v : sample_dist;
+            }
+        }
+        centroid_priority = gm_native_gfx_centroid_priority(positions) * 0x100000001ull;
+    }
     const uint32_t centroid_regs[2] = {
         (uint32_t)(centroid_priority & 0xFFFFFFFFull),
         (uint32_t)(centroid_priority >> 32),
     };
 
-    enc->pass_msaa_enable = (sample_count > 1u);
+    enc->pass_msaa_enable = sample_count > 1u || custom;
     const uint32_t sc_mode0 = GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN |
                               GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE |
                               (enc->pass_msaa_enable ? GM_NATIVE_PA_SC_MODE0_MSAA_EN : 0u);
@@ -2019,7 +2189,7 @@ static inline bool gm_native_gfx_encoder_set_msaa_state(gm_native_gfx_encoder_t 
     const bool ok =
         gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0, sc_mode0) &&
         gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG, pa_sc_aa_config) &&
-        gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028C5C_PA_SC_SAMPLE_PROPERTIES, max_sample_dist[log_samples]) &&
+        gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028C5C_PA_SC_SAMPLE_PROPERTIES, sample_dist) &&
         gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028078_DB_EQAA, db_eqaa) &&
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028BF0_PA_SC_CENTROID_PRIORITY_0, centroid_regs, 2u) &&
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0, locs, sample_count == 8u ? 2u : 1u) &&
@@ -2027,6 +2197,11 @@ static inline bool gm_native_gfx_encoder_set_msaa_state(gm_native_gfx_encoder_t 
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028C18_PA_SC_AA_SAMPLE_LOCS_X0Y1_0, locs, sample_count == 8u ? 2u : 1u) &&
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028C28_PA_SC_AA_SAMPLE_LOCS_X1Y1_0, locs, sample_count == 8u ? 2u : 1u);
     return gm_native_gfx_encoder_end_batch(enc) && ok;
+}
+
+static inline bool gm_native_gfx_encoder_set_msaa_state(gm_native_gfx_encoder_t *enc,
+                                                        uint32_t sample_count) {
+    return gm_native_gfx_encoder_set_msaa_state_ex(enc, sample_count, NULL);
 }
 
 /* 5. Graphics Pipeline, Pre-Baked Static PSO PM4 Chunk & User Data SH Registers */
@@ -2135,7 +2310,7 @@ static inline bool gm_native_gfx_collect_pipeline_regs(const gm_native_gfx_pipel
     GM_PUSH_CTX(GM_NATIVE_R_02864C_SPI_SHADER_POS_FORMAT, pso->spi_shader_pos_format ? pso->spi_shader_pos_format : 4u);
     GM_PUSH_CTX(GM_NATIVE_R_028650_SPI_SHADER_Z_FORMAT, pso->spi_shader_z_format);
     GM_PUSH_CTX(GM_NATIVE_R_028654_SPI_SHADER_COL_FORMAT,
-                has_ps ? gm_native_gfx_pack_col_format(pso->spi_shader_col_format) : 0u);
+                gm_native_gfx_ps_col_format(pso));
     out->cb_shader_mask = (extra && extra->has_cb_shader_mask) ? extra->cb_shader_mask
                           : has_ps ? gm_native_gfx_cb_shader_mask(pso->spi_shader_col_format) : 0u;
     GM_PUSH_CTX(GM_NATIVE_R_028854_CB_SHADER_MASK, out->cb_shader_mask);
@@ -2442,7 +2617,7 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
         pso->spi_shader_idx_format ? pso->spi_shader_idx_format : 1u, /* IDX0 = 1COMP */
         pso->spi_shader_pos_format ? pso->spi_shader_pos_format : 4u, /* POS0 = 4COMP */
         pso->spi_shader_z_format,
-        has_ps ? gm_native_gfx_pack_col_format(pso->spi_shader_col_format) : 0u,
+        gm_native_gfx_ps_col_format(pso),
         pso->sample_shading ? (2u << 16) : 0u, /* SPI_BARYC_CNTL */
         has_ps ? pso->spi_ps_input_ena : 0u,
         has_ps ? pso->spi_ps_input_addr : 0u

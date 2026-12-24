@@ -178,6 +178,10 @@ struct IoSurfaceWrites {
     _rtArrayLen = static_cast<uint32_t>(rpd.renderTargetArrayLength);
     gm::native::mtl::RenderPassTargetCheck check;
     check.color_count = gm::native::mtl::kGfx12MaxColorTargets;
+    check.area_w = static_cast<uint32_t>(std::min<NSUInteger>(rpd.renderTargetWidth, UINT32_MAX));
+    check.area_h = static_cast<uint32_t>(std::min<NSUInteger>(rpd.renderTargetHeight, UINT32_MAX));
+    check.default_samples = static_cast<uint32_t>(std::min<NSUInteger>(rpd.defaultRasterSampleCount, UINT32_MAX));
+    _areaLimited = check.area_w != 0u || check.area_h != 0u;
 
     for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
         MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
@@ -263,8 +267,8 @@ struct IoSurfaceWrites {
         _depthStore = rpd.depthAttachment.storeAction;
         _clearDepth = rpd.depthAttachment.clearDepth;
         check.has_depth = true;
-        check.depth_w = static_cast<uint32_t>(dt.width);
-        check.depth_h = static_cast<uint32_t>(dt.height);
+        check.depth_w = static_cast<uint32_t>(std::max<NSUInteger>(1, dt.width >> _depthLevel));
+        check.depth_h = static_cast<uint32_t>(std::max<NSUInteger>(1, dt.height >> _depthLevel));
         check.depth_samples = static_cast<uint32_t>(dt.sampleCount);
     }
     if (rpd.stencilAttachment.texture) {
@@ -289,8 +293,8 @@ struct IoSurfaceWrites {
         _stencilTex = stTex;
         if (!check.has_depth) {
             check.has_depth = true;
-            check.depth_w = static_cast<uint32_t>(stTex.width);
-            check.depth_h = static_cast<uint32_t>(stTex.height);
+            check.depth_w = static_cast<uint32_t>(std::max<NSUInteger>(1, stTex.width >> _stencilLevel));
+            check.depth_h = static_cast<uint32_t>(std::max<NSUInteger>(1, stTex.height >> _stencilLevel));
             check.depth_samples = static_cast<uint32_t>(stTex.sampleCount);
         }
     }
@@ -320,6 +324,15 @@ struct IoSurfaceWrites {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
                 status_code(st), [NSString stringWithUTF8String:err.c_str()]);
+        }
+        return nil;
+    }
+
+    if (!gm::native::render_detail::read_sample_positions(rpd, _targetSamples, _samplePositions)) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithFormat:@"the render pass needs %u sample positions, each in [0, 1)",
+                                              _targetSamples]);
         }
         return nil;
     }
@@ -1426,15 +1439,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
     d.depthStencil = _depthStencil;
     if (_meshPipeline) {
-        d.depthStencil.ps_uses_discard = [_meshPipeline gmFsUsesDiscard] ? true : false;
-        d.depthStencil.ps_exports_depth = [_meshPipeline gmFsWritesDepth] ? true : false;
-        d.depthStencil.ps_exports_stencil = [_meshPipeline gmFsWritesStencil] ? true : false;
+        gm_native_gfx_ds_from_pipeline(&d.depthStencil, &[_meshPipeline gmGfxPipelineState]);
         d.depthStencil.alpha_to_coverage = [_meshPipeline gmAlphaToCoverage] ? true : false;
         d.depthStencil.alpha_to_one = [_meshPipeline gmAlphaToOne] ? true : false;
     } else {
-        d.depthStencil.ps_uses_discard = [_pipeline gmFsUsesDiscard] ? true : false;
-        d.depthStencil.ps_exports_depth = [_pipeline gmFsWritesDepth] ? true : false;
-        d.depthStencil.ps_exports_stencil = [_pipeline gmFsWritesStencil] ? true : false;
+        gm_native_gfx_ds_from_pipeline(&d.depthStencil, &[_pipeline gmGfxPipelineState]);
         d.depthStencil.alpha_to_coverage = [_pipeline gmAlphaToCoverage] ? true : false;
         d.depthStencil.alpha_to_one = [_pipeline gmAlphaToOne] ? true : false;
     }
@@ -1911,8 +1920,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     auto stencilLoad = _stencilLoad;
     const uint32_t clearStencil = _clearStencil;
     const uint32_t targetW = _targetW;
+    const bool areaLimited = _areaLimited == YES;
     const uint32_t targetH = _targetH;
     const uint32_t targetSamples = _targetSamples;
+    const gm_native_gfx_sample_positions_t samplePositions = _samplePositions;
     const uint32_t rtArrayLen = _rtArrayLen;
     auto pools = std::move(_pools);
     auto updateFences = std::move(_pendingUpdateFences);
@@ -2014,11 +2025,17 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         }
         const auto &draws = pools->draws;
 
+        /* A clear of part of a target must keep the rest. */
+        auto clearsWhole = [&](const RecordedColorTarget &ct) {
+            return ct.loadAction == MTLLoadActionClear &&
+                   std::max<NSUInteger>(1, ct.texture.width >> ct.level) <= targetW &&
+                   std::max<NSUInteger>(1, ct.texture.height >> ct.level) <= targetH;
+        };
         IoSurfaceWrites surfaceWrites;
         for (const auto &ct : colors) {
             if (!ct.enabled) continue;
-            surfaceWrites.begin(ct.texture, ct.loadAction == MTLLoadActionClear);
-            if (ct.needsResolve) surfaceWrites.begin(ct.resolveTexture, true);
+            surfaceWrites.begin(ct.texture, clearsWhole(ct));
+            if (ct.needsResolve) surfaceWrites.begin(ct.resolveTexture, !areaLimited);
         }
 
         /* 1. Determine GPU clears needed (tiled/MSAA color targets, depth, stencil)
@@ -2033,7 +2050,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     static_cast<uint32_t>(ct.texture.pixelFormat)));
             if (ct.loadAction == MTLLoadActionClear) {
                 void *cpu = [ct.texture gmCpuPointer];
-                if (gm::native::native_render_allow_cpu_linear_clear(
+                if (clearsWhole(ct) && gm::native::native_render_allow_cpu_linear_clear(
                         submitCtx.allow_async_render,
                         submitCtx.timeline_waits.size(),
                         cpu != nullptr,
@@ -2533,6 +2550,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 ? firstDraw.depthStencil
                 : default_depth_stencil_state();
             msp.hiz_is_meta_op = false;
+            msp.sample_positions = samplePositions;
+            msp.bare_sample_count = targetSamples;
 
             if (hasGfxDraw && firstDraw.meshPipeline) {
                 msp.initial_pipeline = [firstDraw.meshPipeline gmGfxPipelineState];
@@ -2982,6 +3001,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                     pools->texPool.slice_count(rd.fsTextures),
                                     pools->sampPool.slice_data(rd.fsSamplers),
                                     pools->sampPool.slice_count(rd.fsSamplers));
+                                gm::native::render_detail::write_stage_sample_positions(
+                                    static_cast<uint8_t *>(stCpu), samplePositions, targetSamples);
                                 if (rd.meshPipeline) {
                                     [rd.meshPipeline gmWriteInlineSamplers:stCpu fragment:YES];
                                 } else if (rd.pipeline) {

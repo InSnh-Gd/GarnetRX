@@ -61,6 +61,8 @@ extern "C" {
 #define GM_NATIVE_PM4_OP_RELEASE_MEM            0x49u
 #define GM_NATIVE_PM4_OP_ACQUIRE_MEM            0x58u
 #define GM_NATIVE_PM4_OP_SET_SH_REG             0x76u
+#define GM_NATIVE_PM4_OP_SET_UCONFIG_REG        0x79u
+#define GM_NATIVE_R_030E00_TA_CS_BC_BASE_ADDR   0x00030E00u
 
 #define GM_NATIVE_PM4_PKT3_NOP1                 0xFFFF1000u
 #define GM_NATIVE_GFX12_SH_REG_BASE             0x0000B000u
@@ -1035,6 +1037,19 @@ static inline bool gm_native_ib_emit_preamble(gm_native_compute_ib_t *ib,
         gm_native_ib_emit_sh_seq(ib, GM_NATIVE_R_00B860_COMPUTE_TMPRING_SIZE,
                                  &scratch_tmpring_size, 1u);
     }
+    return true;
+}
+
+/* Points the texture units of a compute queue at the border color table, which has to be 256-byte
+ * aligned. The graphics state has its own copy of this address. */
+static inline bool gm_native_ib_emit_border_colors(gm_native_compute_ib_t *ib, uint64_t table_va) {
+    if (table_va == 0ull || (table_va & 0xFFull) != 0ull || !gm_native_va_is_canonical_48(table_va) ||
+        !gm_native_ib_reserve(ib, 4u))
+        return false;
+    gm_native_ib_put(ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_SET_UCONFIG_REG, 2u));
+    gm_native_ib_put(ib, (GM_NATIVE_R_030E00_TA_CS_BC_BASE_ADDR - 0x00030000u) >> 2);
+    gm_native_ib_put(ib, (uint32_t)(table_va >> 8));
+    gm_native_ib_put(ib, (uint32_t)((table_va >> 40) & 0xFFu));
     return true;
 }
 

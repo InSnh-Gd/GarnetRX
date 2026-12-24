@@ -192,6 +192,8 @@ struct NativeGfxSubpassSpec {
     bool                         has_depth_target = false;
     gm_native_gfx_depth_target_t depth_target = {};
     bool                         hiz_is_meta_op = false;
+    gm_native_gfx_sample_positions_t sample_positions = {};
+    uint32_t                     bare_sample_count = 0u; /* for a pass without attachments */
     bool                         emit_pre_barrier_cb_db_to_tc = false;
 
     std::vector<NativeGfxDrawCall> draws;
@@ -209,6 +211,8 @@ struct NativeGfxRenderPassSpec {
     std::vector<gm_native_gfx_color_target_t> color_targets;
     bool                         has_depth_target = false;
     gm_native_gfx_depth_target_t depth_target = {};
+
+    gm_native_gfx_sample_positions_t sample_positions = {};
 
     std::vector<NativeGfxDrawCall>    draws;
     /* Optional multi-subpass batch encoded into a single GFX IB. When non-empty,
@@ -283,7 +287,8 @@ bool encode_ace_task_pass(const NativeGfxRenderPassSpec &spec,
                           uint32_t &out_ace_len_dw,
                           std::string &out_error,
                           uint64_t task_scratch_va = 0ull,
-                          uint32_t task_scratch_tmpring_size = 0u);
+                          uint32_t task_scratch_tmpring_size = 0u,
+                          uint64_t border_color_va = 0ull);
 
 class NativeGfxRunner {
 public:
@@ -293,7 +298,7 @@ public:
     NativeGfxRunner(const NativeGfxRunner &) = delete;
     NativeGfxRunner &operator=(const NativeGfxRunner &) = delete;
 
-    bool init(std::string &out_error);
+    bool init(uint64_t border_color_va, std::string &out_error);
     void shutdown();
 
     bool is_initialized() const { return initialized_; }
@@ -374,7 +379,6 @@ private:
     NativeBo tess_ring_bo_ = {};
     MeshTessRingLayout tess_ring_layout_ = {};
     NativeBo ring_offsets_bo_ = {};
-    NativeBo border_color_bo_ = {};
     NativeBo zero_page_bo_ = {};
     NativeBo scratch_bo_ = {};
     NativeBo task_scratch_bo_ = {};

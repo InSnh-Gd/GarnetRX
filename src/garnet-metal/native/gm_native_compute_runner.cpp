@@ -25,6 +25,7 @@
 
 #include "amd/common/ac_linux_drm.h"
 #include "amd/common/ac_shader_util.h"
+#include "gm_native_gpu_profile.h"
 #ifdef HAVE_AMDGPU_DARWIN
 #include "amd/common/darwin/ac_darwin_drm.h"
 #include "amd/common/darwin/ac_darwin_kext.h"
@@ -101,29 +102,6 @@ inline void cpu_store_fence() {
 #endif
 }
 
-[[maybe_unused]] gm_native_gpu_profile_t gpu_profile_from_radeon_info(const struct radeon_info &info) {
-    gm_native_gpu_profile_t p = {};
-    p.is_gfx12 = (info.gfx_level == GFX12);
-    p.gc_version = (info.family == CHIP_GFX1200) ? GM_NATIVE_GC_12_0_0_NAVI44
-                                                 : GM_NATIVE_GC_12_0_1_NAVI48;
-    p.num_se = info.num_se ? info.num_se : 2u;
-    p.max_se = info.max_se ? info.max_se : p.num_se;
-    p.max_sa_per_se = info.max_sa_per_se ? info.max_sa_per_se : 2u;
-    p.max_good_cu_per_sa = info.max_good_cu_per_sa ? info.max_good_cu_per_sa : 8u;
-    p.max_good_cu_per_se = info.max_good_cu_per_se
-                               ? info.max_good_cu_per_se
-                               : (p.max_good_cu_per_sa * p.max_sa_per_se);
-    p.num_cu = info.num_cu ? info.num_cu : (p.num_se * p.max_good_cu_per_se);
-    p.scratch_wavesize_granularity_shift = info.scratch_wavesize_granularity_shift
-                                               ? info.scratch_wavesize_granularity_shift
-                                               : 8u;
-    p.max_scratch_waves = info.max_scratch_waves
-                              ? info.max_scratch_waves
-                              : std::max(32u * p.max_good_cu_per_sa * p.max_sa_per_se * p.num_se, 32u);
-    p.instr_prefetch_distance = info.instr_prefetch_distance ? info.instr_prefetch_distance : 3u;
-    return p;
-}
-
 } // namespace
 
 struct NativeComputeRunner::Impl {
@@ -198,6 +176,17 @@ bool NativeComputeRunner::alloc_internal_bo(uint64_t size_bytes,
     out_buf = {};
     const uint64_t aligned_align = std::max(alignment, kPageBytes);
     const uint64_t aligned_size = align_up(std::max(size_bytes, kPageBytes), kPageBytes);
+    if (aligned_size > kMaxSingleAllocBytes && !cpu_map && heap_domain == AMDGPU_GEM_DOMAIN_VRAM) {
+        LargeBuffer large;
+        if (!alloc_large_buffer(impl_->drm_dev, aligned_size, aligned_align, vm_flags, large, out_error))
+            return false;
+        out_buf.gpu_va = large.gpu_va;
+        out_buf.size = aligned_size;
+        out_buf.is_vram = true;
+        large_buffers_[large.gpu_va] = std::move(large);
+        live_ranges_.add(out_buf.gpu_va, aligned_size);
+        return true;
+    }
 
     struct amdgpu_bo_alloc_request req = {};
     req.alloc_size = aligned_size;
@@ -279,6 +268,13 @@ bool NativeComputeRunner::alloc_internal_bo(uint64_t size_bytes,
 void NativeComputeRunner::free_internal_bo(NativeBuffer &buf) {
 #ifdef HAVE_AMDGPU_DARWIN
     if (!impl_ || !impl_->drm_dev) {
+        buf = {};
+        return;
+    }
+    if (auto it = large_buffers_.find(buf.gpu_va); it != large_buffers_.end() && !buf.kms_handle) {
+        live_ranges_.remove(buf.gpu_va);
+        free_large_buffer(impl_->drm_dev, it->second);
+        large_buffers_.erase(it);
         buf = {};
         return;
     }
@@ -386,6 +382,16 @@ bool NativeComputeRunner::init(std::string &out_error) {
         return false;
     }
     std::memset(zero_page_bo_.cpu, 0, static_cast<size_t>(zero_page_bo_.size));
+
+    /* Border colors of samplers, uncached because the CPU adds entries between submissions. */
+    if (!alloc_internal_bo(kBorderColorTableBytes, AMDGPU_GEM_DOMAIN_GTT,
+                           AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_MTYPE_UC, kPageBytes, true,
+                           border_color_bo_, out_error)) {
+        shutdown();
+        return false;
+    }
+    std::memset(border_color_bo_.cpu, 0, static_cast<size_t>(border_color_bo_.size));
+    border_colors_ = std::make_shared<BorderColorTable>(border_color_bo_.cpu);
 
     /* 3. Compute IB BO (must have EXECUTABLE PTEs for GFX12 UTCL2 MEC fetch). */
     const uint64_t ib_vm_flags =
@@ -527,6 +533,9 @@ void NativeComputeRunner::shutdown() {
 
     free_internal_bo(stage_table_bo_);
     free_internal_bo(ib_bo_);
+    if (border_colors_) border_colors_->detach();
+    border_colors_.reset();
+    free_internal_bo(border_color_bo_);
     free_internal_bo(zero_page_bo_);
     free_internal_bo(code_heap_bo_);
     code_heap_cursor_ = 0;
@@ -2361,7 +2370,8 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
 
     const uint64_t active_scratch_va = (max_scratch > 0u) ? scratch_bo_.gpu_va : 0ull;
     const uint32_t active_tmpring = (max_scratch > 0u) ? scratch_tmpring_size_ : 0u;
-    if (!gm_native_ib_emit_preamble(&ib, active_scratch_va, active_tmpring)) {
+    if (!gm_native_ib_emit_preamble(&ib, active_scratch_va, active_tmpring) ||
+        !gm_native_ib_emit_border_colors(&ib, border_color_bo_.gpu_va)) {
         impl_->ib_ring.abort(ring_slot);
         res.error = "gm_native_ib_emit_preamble failed";
         return res;
@@ -3234,7 +3244,8 @@ NativeSubmitResult NativeComputeRunner::submit_meta_copies(
         res.error = "IB start barrier failed";
         return res;
     }
-    if (!gm_native_ib_emit_preamble(&ib, 0ull, 0u)) {
+    if (!gm_native_ib_emit_preamble(&ib, 0ull, 0u) ||
+        !gm_native_ib_emit_border_colors(&ib, border_color_bo_.gpu_va)) {
         res.error = "IB preamble failed";
         return res;
     }
@@ -3420,7 +3431,8 @@ NativeSubmitResult NativeComputeRunner::run_external_compute_ib(
         !gm_native_ib_emit_barrier(&pre_ib, GM_NATIVE_BARRIER_HOST_VISIBLE) ||
         !gm_native_ib_emit_preamble(&pre_ib,
                                     (max_scratch_bytes_per_wave > 0u) ? scratch_bo_.gpu_va : 0ull,
-                                    (max_scratch_bytes_per_wave > 0u) ? scratch_tmpring_size_ : 0u)) {
+                                    (max_scratch_bytes_per_wave > 0u) ? scratch_tmpring_size_ : 0u) ||
+        !gm_native_ib_emit_border_colors(&pre_ib, border_color_bo_.gpu_va)) {
         res.error = "external IB preamble emit failed";
         return res;
     }

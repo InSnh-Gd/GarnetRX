@@ -1235,7 +1235,7 @@ int main() {
         g_fault.dev_init_leave_dangling = true;
         {
             NativeGfxRunner g;
-            check(!g.init(err), "Gfx: init fails on dangling ac_drm_device_initialize");
+            check(!g.init(0ull, err), "Gfx: init fails on dangling ac_drm_device_initialize");
             g.shutdown();
             g.shutdown();
         }
@@ -1246,7 +1246,7 @@ int main() {
         g_fault.fail_query_gpu_info = true;
         {
             NativeGfxRunner g;
-            check(!g.init(err), "Gfx: init fails when ac_query_gpu_info fails (hung GPU)");
+            check(!g.init(0ull, err), "Gfx: init fails when ac_query_gpu_info fails (hung GPU)");
             g.shutdown();
             g.shutdown();
         }
@@ -1259,7 +1259,7 @@ int main() {
             NativeGfxRunner g;
             char label[96];
             std::snprintf(label, sizeof(label), "Gfx: partial-init BO[%d] alloc failure teardown", i);
-            check(!g.init(err), label);
+            check(!g.init(0ull, err), label);
             g.shutdown();
             g.shutdown();
         }
@@ -1271,7 +1271,7 @@ int main() {
         g_fault.reset_scenario();
         {
             NativeGfxRunner g;
-            check(g.init(err) && g.is_initialized(), "Gfx: full init succeeds");
+            check(g.init(0ull, err) && g.is_initialized(), "Gfx: full init succeeds");
             g.shutdown();
             check(!g.is_initialized() && g.marketing_name().empty(), "Gfx: state cleared on shutdown");
             g.shutdown();
@@ -1430,6 +1430,20 @@ int main() {
               "RunnerFixes: >128MiB texture clears GFX12_DCC to match PTE.DCC=0");
         r.free_buffer(huge_bo);
 
+        /* Above the size of one kernel allocation: several, behind one address range. */
+        const int bos0 = g_fault.live_bos, vas0 = g_fault.live_vas, maps0 = g_fault.live_maps;
+        NativeBuffer wide{};
+        g_fault.fail_bo_alloc_at = g_fault.bo_alloc_seq + 3; /* one piece has to shrink */
+        check(r.alloc_private_buffer(5ull << 30, wide, err) && wide.size == 5ull << 30 && wide.is_vram && !wide.cpu,
+              "RunnerFixes: 5 GiB private buffer allocates");
+        check(g_fault.live_bos - bos0 == 3 + 34 && g_fault.live_vas - vas0 == 1 &&
+                  g_fault.live_maps - maps0 == g_fault.live_bos - bos0,
+              "RunnerFixes: large buffer pieces share one address range");
+        r.free_buffer(wide);
+        g_fault.fail_bo_alloc_at = -1;
+        check(g_fault.live_bos == bos0 && g_fault.live_vas == vas0 && g_fault.live_maps == maps0,
+              "RunnerFixes: large buffer frees every piece");
+
         alignas(4096) uint8_t backing_pages[8192] = {};
         void *sub_ptr = backing_pages + 3072u;
         NativeBuffer imp{};
@@ -1446,7 +1460,7 @@ int main() {
         r.shutdown();
 
         NativeGfxRunner g;
-        check(g.init(err), "RunnerFixes: GFX runner init succeeds");
+        check(g.init(0ull, err), "RunnerFixes: GFX runner init succeeds");
         g_fault.peek_gfx_seq = (1ull << 59) | 0x44ull;
         check(g.completed_seq() == ((1ull << 59) | 0x44ull),
               "RunnerFixes: GFX completed_seq returns UMQ-tagged peek seqno");
@@ -1534,7 +1548,7 @@ int main() {
         g_fault.reset_scenario();
         g_fault.submit_ok = true;
         NativeGfxRunner g;
-        check(g.init(err) && g.is_initialized(), "GangTL: GFX runner init succeeds");
+        check(g.init(0ull, err) && g.is_initialized(), "GangTL: GFX runner init succeeds");
 
         alignas(4096) rdna4n_timeline_ro_page ro_raw{};
         ro_raw.magic = RDNA4N_TIMELINE_RO_MAGIC;
@@ -1706,7 +1720,7 @@ int main() {
         g_fault.submit_ok = true;
         g_fault.fake_tl_submit_enabled = true;
         NativeGfxRunner g;
-        check(g.init(err) && g.is_initialized(), "DeferredTL: GFX runner init succeeds");
+        check(g.init(0ull, err) && g.is_initialized(), "DeferredTL: GFX runner init succeeds");
 
         static bool s_wait_ok = false;
         uint32_t next_h = 1u;

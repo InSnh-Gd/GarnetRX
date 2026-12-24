@@ -10,6 +10,7 @@
 #import "gm_native_objc_dynlib.h"
 #import "gm_native_objc_binary_archive.h"
 
+#include "../garnet_msl_check.h"
 #include "gm_native_mtl_apps_state.h"
 
 #include "gm_air_metadata.h"
@@ -488,6 +489,15 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
                 return nil;
             }
         }
+    }
+
+    if (gm_msl_has_invalid_rog_index(source.UTF8String)) {
+        if (error) {
+            *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure
+                                     userInfo:@{NSLocalizedDescriptionKey :
+                                                    @"raster_order_group index must be less than 8"}];
+        }
+        return nil;
     }
 
     NSData *airData = nil;

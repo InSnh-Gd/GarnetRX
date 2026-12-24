@@ -3,6 +3,7 @@
  * GarnetGLDrawable SkyLight surface bridge, live hardware-keyed MSL cache,
  * and complete MTLDevice / MTLDeviceSPI factory & capability surface.
  */
+#include "garnet_msl_check.h"
 #include "garnet_metal_internal.h"
 #include "garnet_resources_internal.h"
 #include "core/gm_nocopy_bounds.h"
@@ -1869,68 +1870,11 @@ static BOOL gm_nocopy_tile_pool_enabled(void) {
     return (id<MTLResidencySet>)[[RDNA4ResidencySet alloc] initWithDevice:self descriptor:desc error:err];
 }
 
-/* Metal Mac2 L13 limit: raster_order_group(N) supports 8 groups (0..7).
- * Apple's AIR frontend accepts >= 8 at source compile time, so reject out-of-range
- * group indices up front while skipping comments and string literals. */
-static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
-    const char *s = [source UTF8String];
-    if (!s) return NO;
-    static const char kTok[] = "raster_order_group";
-    const size_t kTokLen = sizeof(kTok) - 1u;
-    for (const char *p = s; *p; ) {
-        if (p[0] == '/' && p[1] == '/') {
-            p += 2;
-            while (*p && *p != '\n') ++p;
-            continue;
-        }
-        if (p[0] == '/' && p[1] == '*') {
-            p += 2;
-            while (*p && !(p[0] == '*' && p[1] == '/')) ++p;
-            if (*p) p += 2;
-            continue;
-        }
-        if (*p == '"' || *p == '\'') {
-            char q = *p++;
-            while (*p && *p != q) {
-                if (*p == '\\' && p[1]) p += 2;
-                else ++p;
-            }
-            if (*p) ++p;
-            continue;
-        }
-        if (*p == 'r' && strncmp(p, kTok, kTokLen) == 0) {
-            const BOOL leftOk = (p == s) || !(isalnum((unsigned char)p[-1]) || p[-1] == '_');
-            const char *q = p + kTokLen;
-            const BOOL rightOk = !(isalnum((unsigned char)*q) || *q == '_');
-            if (leftOk && rightOk) {
-                while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') ++q;
-                if (*q == '(') {
-                    ++q;
-                    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') ++q;
-                    if (isdigit((unsigned char)*q)) {
-                        unsigned long val = 0ul;
-                        while (isdigit((unsigned char)*q)) {
-                            if (val < 1000ul) val = val * 10ul + (unsigned long)(*q - '0');
-                            ++q;
-                        }
-                        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') ++q;
-                        if (*q == ')' && val >= 8ul) return YES;
-                    }
-                }
-            }
-            p += kTokLen;
-            continue;
-        }
-        ++p;
-    }
-    return NO;
-}
-
 /* ---- Libraries (delegating to Apple Metal compiler with live hardware-keyed MSL cache) ---- */
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
     if (error) *error = nil;
     if (!source) return [super newLibraryWithSource:source options:options error:error];
-    if (gm_msl_has_invalid_rog_index(source)) {
+    if (gm_msl_has_invalid_rog_index(source.UTF8String)) {
         if (error) {
             *error = [NSError errorWithDomain:MTLLibraryErrorDomain
                                          code:MTLLibraryErrorCompileFailure

@@ -89,6 +89,31 @@ static uint64_t gm_accelerator_property(CFStringRef key) {
     return value;
 }
 
+namespace gm::native::mtl {
+
+MemoryLimits device_memory_limits(uint64_t vramBytes) {
+    PublishedMemoryCaps caps;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
+                                                       IOServiceMatching("GarnetAccelerator"));
+    if (service) {
+        id prop = CFBridgingRelease(IORegistryEntrySearchCFProperty(
+            service, kIOServicePlane, CFSTR("Garnet,MemoryCaps"), kCFAllocatorDefault,
+            kIORegistryIterateRecursively | kIORegistryIterateParents));
+        IOObjectRelease(service);
+        if ([prop isKindOfClass:NSDictionary.class]) {
+            auto read = [prop](NSString *key) -> uint64_t {
+                id n = [prop objectForKey:key];
+                return [n isKindOfClass:NSNumber.class] ? [n unsignedLongLongValue] : 0ull;
+            };
+            caps = {read(@"version"), read(@"physical"), read(@"pool"), read(@"visible"),
+                    read(@"application_budget"), read(@"max_buffer"), read(@"composite_max_buffer")};
+        }
+    }
+    return memory_limits(caps, vramBytes, is_current_process_window_server());
+}
+
+} // namespace gm::native::mtl
+
 @implementation GarnetDevice (GarnetNativeSpi)
 
 /* ---- Identity ---- */
@@ -147,15 +172,15 @@ static uint64_t gm_accelerator_property(CFStringRef key) {
 /* ---- Limits ---- */
 - (NSUInteger)maxBufferLength {
     auto core = [self gmDeviceCore];
-    return core ? static_cast<NSUInteger>(core->maxWorkingSetBytes) : 0u;
+    return core ? static_cast<NSUInteger>(core->memoryLimits.max_buffer) : 0u;
 }
 - (uint64_t)dedicatedMemorySize {
     auto core = [self gmDeviceCore];
-    return core ? core->barInfo.vram_size_kb * 1024ull : 0ull;
+    return core ? core->memoryLimits.dedicated : 0ull;
 }
 - (NSUInteger)maxThreadgroupMemoryLength { return GM_NATIVE_GFX12_MAX_LDS_BYTES; }
 - (NSUInteger)minConstantBufferAlignmentBytes { return 4u; }
-- (float)maxPointSize { return 511.0f; }
+- (float)maxPointSize { return GM_NATIVE_MAX_POINT_SIZE_PX; }
 - (uint64_t)singleFPConfig { return 0x3Full; }
 - (uint64_t)doubleFPConfig { return 0x3Full; }
 
@@ -173,14 +198,14 @@ static uint64_t gm_accelerator_property(CFStringRef key) {
 - (BOOL)supportsBlackOrWhiteSamplerBorderColors { return YES; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
+- (BOOL)areRasterOrderGroupsSupported { return YES; }
+- (BOOL)supportsCustomBorderColor { return YES; }
+- (BOOL)isCustomBorderColorSupported { return YES; }
+- (BOOL)supportsForceSeamsOnCubemaps { return YES; }
+- (BOOL)areProgrammableSamplePositionsSupported { return YES; }
+- (BOOL)supportsPrimitiveRestartOverride { return YES; }
 /* Not implemented by the native compiler or encoders. */
-- (BOOL)areRasterOrderGroupsSupported { return NO; }
-- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
-- (BOOL)supportsCustomBorderColor { return NO; }
-- (BOOL)isCustomBorderColorSupported { return NO; }
-- (BOOL)supportsForceSeamsOnCubemaps { return NO; }
 - (BOOL)supportsOpenCLTextureWriteSwizzles { return NO; }
-- (BOOL)supportsPrimitiveRestartOverride { return NO; }
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count {
     return count == 1u || count == 2u || count == 4u || count == 8u;
@@ -195,15 +220,9 @@ static uint64_t gm_accelerator_property(CFStringRef key) {
 - (BOOL)deviceSupportsFeatureSet:(MTLFeatureSet)featureSet { return [self supportsFeatureSet:featureSet]; }
 
 - (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count {
-    static const MTLSamplePosition k1[] = {{0.5f, 0.5f}};
-    static const MTLSamplePosition k2[] = {{0.75f, 0.75f}, {0.25f, 0.25f}};
-    static const MTLSamplePosition k4[] = {{0.375f, 0.125f}, {0.875f, 0.375f}, {0.125f, 0.625f}, {0.625f, 0.875f}};
-    static const MTLSamplePosition k8[] = {{0.5625f, 0.3125f}, {0.4375f, 0.6875f}, {0.8125f, 0.5625f},
-                                           {0.3125f, 0.1875f}, {0.1875f, 0.8125f}, {0.0625f, 0.4375f},
-                                           {0.6875f, 0.9375f}, {0.9375f, 0.0625f}};
-    const MTLSamplePosition *src = count == 1u ? k1 : count == 2u ? k2 : count == 4u ? k4 : count == 8u ? k8 : nullptr;
+    const float (*src)[2] = gm_native_gfx_default_sample_positions(static_cast<uint32_t>(count));
     if (!positions || !src) return;
-    std::copy(src, src + count, positions);
+    for (NSUInteger i = 0u; i < count; ++i) positions[i] = MTLSamplePositionMake(src[i][0], src[i][1]);
 }
 
 /* ---- Timestamps and counters ---- */

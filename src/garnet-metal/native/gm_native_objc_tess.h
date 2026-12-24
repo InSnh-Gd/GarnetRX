@@ -63,11 +63,7 @@ GmGfxCompiledPipeline compile_tess_render_pipeline(
     nir_shader * _Nullable fsNir,
     const struct radeon_info *radInfo,
     const gm_native_gpu_profile_t &gpuProfile,
-    uint32_t sampleCount,
-    const std::array<GmColorAttachmentFormat, kGmGfx12MaxColorTargets> &colorFormats,
-    const uint8_t colorWriteMasks[kGmGfx12MaxColorTargets],
-    bool tesRequiresSimdgroup32,
-    bool fsRequiresSimdgroup32,
+    const GmGfxCompileOptions &gfxOpts,
     TessPipelineMeta &outMeta,
     NSError * _Nullable * _Nullable error);
 

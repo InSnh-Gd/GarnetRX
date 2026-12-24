@@ -480,6 +480,19 @@ struct Gfx12StageRsrcRegs {
 
 void encode_gfx12_stage_rsrc(const Gfx12StageRsrcInput &in, Gfx12StageRsrcRegs &out);
 
+/* Takes what the compiler found out about the pixel shader over into the pipeline. */
+template <class IoLink>
+inline void set_pixel_shader_flags(gm_native_gfx_pipeline_state_t &pso, const IoLink &link) {
+    pso.ps_uses_discard = link.fs_uses_discard;
+    pso.ps_exports_depth = link.fs_writes_depth;
+    pso.ps_exports_stencil = link.fs_writes_stencil;
+    pso.ps_exports_sample_mask = link.fs_writes_sample_mask;
+    pso.ps_writes_memory = link.fs_writes_memory;
+    pso.ps_early_fragment_tests = link.fs_early_z;
+    pso.ps_ordered = link.fs_ordered;
+    pso.ps_ordered_per_sample = link.fs_ordered_per_sample;
+}
+
 /* ---- Render pass target validation ---- */
 struct RenderPassTargetCheck {
     uint32_t color_count = 0u;
@@ -493,7 +506,11 @@ struct RenderPassTargetCheck {
     uint32_t depth_samples = 0u;
     uint64_t color_load_action[kGfx12MaxColorTargets] = {};
     uint64_t color_store_action[kGfx12MaxColorTargets] = {};
+    uint32_t area_w = 0u; /* renderTargetWidth/Height, 0 when not given */
+    uint32_t area_h = 0u;
+    uint32_t default_samples = 0u; /* only read without attachments */
 };
+inline constexpr uint32_t kGfx12MaxRenderArea = 16384u;
 
 MtlStatus validate_render_pass_targets(const RenderPassTargetCheck &in,
                                        uint32_t &out_width,

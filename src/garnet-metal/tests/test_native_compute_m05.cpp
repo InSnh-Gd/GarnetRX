@@ -10,6 +10,7 @@
  * - Decision 6 / Decision 11 invariants (PARTIAL_TG_EN=0, INTERLEAVE=64, L0 0x180 vs IB-end 0x1C3F1)
  * - Stage Binding Table zero-page safety (no 0x0 BDA in unbound slots)
  */
+#include "native/gm_native_border_colors_pure.h"
 #include "native/gm_native_compute_pure.h"
 #include "native/gm_native_compute_runner.h"
 #include "rdna4_emu_types.h"
@@ -294,6 +295,42 @@ static int test_shader_rsrc_and_stage_table_zero_page() {
     /* Non-canonical VA must fail closed. */
     const uint64_t bad_va[1] = {0x0001000000001000ull};
     CHECK(!gm_native_build_stage_table(table, bad_va, 1u, zero_va, grid));
+    return 0;
+}
+
+static int test_border_color_table() {
+    ++g_tests_run;
+    std::vector<uint32_t> mem(gm::native::kBorderColorTableBytes / 4u, 0u);
+    auto table = std::make_shared<gm::native::BorderColorTable>(mem.data());
+    const gm::native::BorderColorTable::Color red = {0x3F800000u, 0u, 0u, 0x3F800000u}, ints = {7u, 8u, 9u, 10u};
+    auto a = table->acquire(red), b = table->acquire(ints), c = table->acquire(red);
+    CHECK(a && b && c && a->index() == c->index() && a->index() != b->index());
+    CHECK(std::memcmp(&mem[b->index() * 4u], ints.data(), 16u) == 0);
+    std::vector<std::shared_ptr<gm::native::BorderColorTable::Ref>> all;
+    for (uint32_t i = 2u; i < gm::native::kBorderColorCount; ++i) {
+        all.push_back(table->acquire({i, i, i, 1u}));
+        CHECK(all.back() && all.back()->index() < gm::native::kBorderColorCount);
+    }
+    CHECK(!table->acquire({0u, 0u, 0u, 5u})); /* full */
+    CHECK(table->acquire(red));               /* a color in use still works */
+    const uint32_t first = all[0]->index();
+    a.reset();
+    all[0].reset();
+    all[1].reset();
+    CHECK(table->acquire(red)->index() == c->index()); /* c keeps the entry */
+    auto again = table->acquire({0u, 0u, 0u, 5u});
+    CHECK(again && again->index() == first); /* longest unused goes first */
+    table->detach();
+    CHECK(!table->acquire(red));
+
+    uint32_t words[64] = {};
+    gm_native_compute_ib_t ib;
+    CHECK(gm_native_ib_init(&ib, words, 64u));
+    CHECK(!gm_native_ib_emit_border_colors(&ib, 0ull));
+    CHECK(!gm_native_ib_emit_border_colors(&ib, 0x0000120000300010ull));
+    CHECK(gm_native_ib_emit_border_colors(&ib, 0x0000120000300000ull));
+    CHECK(ib.len_dw == 4u && ((words[0] >> 8) & 0xFFu) == 0x79u && ((words[0] >> 16) & 0x3FFFu) == 2u);
+    CHECK(words[1] == 0x380u && words[2] == 0x00003000u && words[3] == 0x12u);
     return 0;
 }
 
@@ -685,8 +722,11 @@ int main() {
     if (test_all_six_rdna4_sku_profiles() != 0) return 1;
     if (test_shader_rsrc_and_stage_table_zero_page() != 0) return 1;
     if (test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() != 0) return 1;
+    if (test_border_color_table() != 0) return 1;
+    if (test_pm4_decomposed_region_origins_and_no_partial_tg() != 0) return 1;
+    if (test_border_color_table() != 0) return 1;
     if (test_pm4_decomposed_region_origins_and_no_partial_tg() != 0) return 1;
     if (test_sgpr_spill_zero_page_and_l0_glk_inv() != 0) return 1;
-    std::printf("test_native_compute_m05: %d/7 suites PASS (all 6 RDNA 4 SKUs verified)\n", g_tests_run);
+    std::printf("test_native_compute_m05: %d/8 suites PASS (all 6 RDNA 4 SKUs verified)\n", g_tests_run);
     return 0;
 }

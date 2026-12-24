@@ -157,7 +157,7 @@ GM_SAMPLER_LOD(Mesh)
 }
 - (void)setPointSize:(float)size {
     if (_ended) return;
-    _raster.point_size_px = size > 0.0f ? std::min(size, 511.0f) : 1.0f;
+    _raster.point_size_px = size > 0.0f ? std::min(size, GM_NATIVE_MAX_POINT_SIZE_PX) : 1.0f;
 }
 - (void)setProvokingVertexMode:(NSUInteger)mode {
     if (_ended) return;

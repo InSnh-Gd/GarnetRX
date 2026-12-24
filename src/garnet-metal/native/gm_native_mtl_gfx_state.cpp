@@ -1297,7 +1297,6 @@ MtlStatus validate_render_pipeline_desc(const RenderPipelineDescInput &in,
         return MtlStatus::InvalidArgument;
     }
 
-    bool any_target = (in.depth_format != 0u || in.stencil_format != 0u);
     if (in.depth_format != 0u && mtl_format_to_gfx_format(in.depth_format) == GM_NATIVE_FMT_INVALID) {
         out_error = "unsupported depthAttachmentPixelFormat";
         return MtlStatus::Unsupported;
@@ -1315,7 +1314,6 @@ MtlStatus validate_render_pipeline_desc(const RenderPipelineDescInput &in,
             out_error = "unsupported color attachment pixel format for GFX12 render pipeline";
             return MtlStatus::Unsupported;
         }
-        any_target = true;
         auto &b = out_blends[i];
         b.blend_enable = c.blend_enable;
         /* Metal MTLColorWriteMask is R=bit3, G=bit2, B=bit1, A=bit0;
@@ -1333,10 +1331,6 @@ MtlStatus validate_render_pipeline_desc(const RenderPipelineDescInput &in,
             out_error = "invalid blend factor or blend operation";
             return MtlStatus::InvalidArgument;
         }
-    }
-    if (!any_target) {
-        out_error = "render pipeline requires at least one color, depth, or stencil attachment format";
-        return MtlStatus::InvalidArgument;
     }
     return MtlStatus::Ok;
 }
@@ -1698,10 +1692,13 @@ MtlStatus validate_render_pass_targets(const RenderPassTargetCheck &in,
             out_height = h;
             out_samples = s;
             have_dims = true;
-        } else if (w != out_width || h != out_height || s != out_samples) {
-            out_error = "render pass attachments have mismatched dimensions or sample counts";
+        } else if (s != out_samples) {
+            out_error = "render pass attachments have mismatched sample counts";
             return false;
         }
+        /* The pass covers the part all attachments have. */
+        out_width = std::min(out_width, w);
+        out_height = std::min(out_height, h);
         return true;
     };
 
@@ -1725,9 +1722,24 @@ MtlStatus validate_render_pass_targets(const RenderPassTargetCheck &in,
         }
     }
     if (!have_dims) {
-        out_error = "render pass has no attached color or depth/stencil texture";
+        /* Without attachments the descriptor gives the area, for shaders that only write memory. */
+        out_samples = std::max(in.default_samples, 1u);
+        if (in.area_w == 0u || in.area_h == 0u || in.area_w > kGfx12MaxRenderArea ||
+            in.area_h > kGfx12MaxRenderArea || !is_valid_sample_count(out_samples)) {
+            out_error = "render pass without attachments needs a valid renderTargetWidth, renderTargetHeight "
+                        "and defaultRasterSampleCount";
+            return MtlStatus::InvalidArgument;
+        }
+        out_width = in.area_w;
+        out_height = in.area_h;
+        return MtlStatus::Ok;
+    }
+    if (in.area_w > out_width || in.area_h > out_height) {
+        out_error = "renderTargetWidth or renderTargetHeight exceeds an attachment";
         return MtlStatus::InvalidArgument;
     }
+    out_width = in.area_w ? in.area_w : out_width;
+    out_height = in.area_h ? in.area_h : out_height;
     return MtlStatus::Ok;
 }
 

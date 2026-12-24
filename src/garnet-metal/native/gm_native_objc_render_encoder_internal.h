@@ -160,6 +160,8 @@ using gm::native::render_detail::StageBindSlot;
     uint32_t _targetW;
     uint32_t _targetH;
     uint32_t _targetSamples;
+    BOOL _areaLimited; /* The descriptor chose a render area smaller than, or without, attachments. */
+    gm_native_gfx_sample_positions_t _samplePositions;
     uint32_t _rtArrayLen;
     std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> _colors;
     GarnetNativeTexture *_depthTex;

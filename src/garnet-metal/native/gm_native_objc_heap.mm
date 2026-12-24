@@ -123,7 +123,7 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
         in.sparse_page_size = static_cast<uint64_t>(
             ((NSInteger (*)(id, SEL))objc_msgSend)(hd, spSel));
     }
-    in.max_device_bytes = core->maxWorkingSetBytes;
+    in.max_device_bytes = core->memoryLimits.dedicated;
 
     gm::native::mtl::ValidatedHeapDesc vhd;
     std::string err;
@@ -552,7 +552,7 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
 
     gm::native::mtl::ValidatedTexDesc vdesc;
     std::string err;
-    if (gm::native::mtl::validate_texture_desc(in, _core->maxWorkingSetBytes, vdesc, err) !=
+    if (gm::native::mtl::validate_texture_desc(in, _core->memoryLimits.dedicated, vdesc, err) !=
         gm::native::mtl::MtlStatus::Ok) {
         return nil;
     }

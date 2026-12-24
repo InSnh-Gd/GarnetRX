@@ -501,6 +501,14 @@ inline TaskAcePm4ValidationResult validate_taskmesh_ace_pm4(const uint32_t *dwor
             ++res.set_sh_reg_pkts;
             break;
 
+        case GM_NATIVE_PM4_OP_SET_UCONFIG_REG:
+            /* Only the border color table. */
+            if (payload_dw != 3u || p[0] != ((GM_NATIVE_R_030E00_TA_CS_BC_BASE_ADDR - 0x00030000u) >> 2)) {
+                res.error = "ACE SET_UCONFIG_REG names an unexpected register";
+                return res;
+            }
+            break;
+
         case 0x10u: /* NOP */
             break;
 

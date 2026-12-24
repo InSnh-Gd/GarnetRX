@@ -118,6 +118,11 @@ bool resolves(MTLStoreAction action) {
            action == MTLStoreActionStoreAndMultisampleResolve;
 }
 
+/* A pass that covers part of its attachments resolves that part. */
+bool gmFits(NSUInteger size, uint32_t area, BOOL limited) {
+    return limited ? size >= area : size == area;
+}
+
 } // namespace
 
 @implementation GarnetNativeRenderCommandEncoder (Resolve)
@@ -128,8 +133,8 @@ bool resolves(MTLStoreAction action) {
         target.sampleCount == 1 && source.sampleCount > 1 && level < target.mipmapLevelCount &&
         slice < std::max<NSUInteger>(1, target.arrayLength) * (target.textureType == MTLTextureTypeCube ||
                                                              target.textureType == MTLTextureTypeCubeArray ? 6 : 1) &&
-        std::max<NSUInteger>(1, target.width >> level) == _targetW &&
-        std::max<NSUInteger>(1, target.height >> level) == _targetH &&
+        gmFits(std::max<NSUInteger>(1, target.width >> level), _targetW, _areaLimited) &&
+        gmFits(std::max<NSUInteger>(1, target.height >> level), _targetH, _areaLimited) &&
         target.pixelFormat == source.pixelFormat && ![target gmIsReadOnly])
         return YES;
     [_cmdBuf gmRecordEncodeError:make_native_objc_error(5, @"invalid resolve texture for this pass")];

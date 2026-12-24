@@ -955,7 +955,7 @@ static int test_draw_packets_barriers_and_runner_linux_contract() {
     gm::native::NativeGfxRunner runner;
     std::string err;
     CHECK(!runner.is_initialized());
-    CHECK(!runner.init(err));
+    CHECK(!runner.init(0ull, err));
     CHECK(!err.empty());
     auto live_res = runner.run_render_pass(spec);
     CHECK(!live_res.ok);
@@ -1466,6 +1466,142 @@ int test_vertex_amp_and_msaa_sample_locations() {
     return 0;
 }
 
+struct RegCapture {
+    std::vector<uint32_t> buf = std::vector<uint32_t>(512u, 0u);
+    gm_native_gfx_ib_chain_t chain{};
+    gm_native_gfx_encoder_t enc{};
+    gm_native_gfx_ib_oracle_t oracle{};
+    RegCapture() {
+        gm_native_gfx_ib_chain_init(&chain, 512u);
+        gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000152000000ull,
+                                         static_cast<uint32_t>(buf.size()));
+        gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+    }
+    bool parse() {
+        return gm_native_gfx_ib_chain_finalize(&chain, false) && gm_native_oracle_parse_chain(&oracle, &chain);
+    }
+    uint32_t reg(uint32_t addr) const {
+        uint32_t v = 0xDEADBEEFu;
+        return gm_native_oracle_get_reg(&oracle, addr, &v) ? v : 0xDEADBEEFu;
+    }
+};
+
+static int test_programmed_sample_positions(void) {
+    ++g_tests_run;
+    gm_native_gfx_sample_positions_t p;
+    const float ok4[8] = {0.0f, 0.0f, 0.9375f, 0.0f, 0.5f, 0.5625f, 0.0f, 0.9375f};
+    CHECK(gm_native_gfx_sample_positions_init(&p, nullptr, 0u, 4u) && p.count == 0u);
+    CHECK(!gm_native_gfx_sample_positions_init(&p, ok4, 4u, 2u));
+    CHECK(!gm_native_gfx_sample_positions_init(&p, ok4, 3u, 3u));
+    const float edge[2] = {1.0f, 0.5f}, below[2] = {0.5f, -0.01f}, nan[2] = {NAN, 0.5f};
+    CHECK(!gm_native_gfx_sample_positions_init(&p, edge, 1u, 1u));
+    CHECK(!gm_native_gfx_sample_positions_init(&p, below, 1u, 1u));
+    CHECK(!gm_native_gfx_sample_positions_init(&p, nan, 1u, 1u));
+
+    CHECK(gm_native_gfx_sample_positions_init(&p, ok4, 4u, 4u));
+    RegCapture four;
+    CHECK(gm_native_gfx_encoder_set_msaa_state_ex(&four.enc, 4u, &p));
+    CHECK(four.parse());
+    /* (-8,-8) (7,-8) (0,1) (-8,7), one byte per sample with x in the low half. */
+    const uint32_t locs = 0x78108788u;
+    for (uint32_t px = 0u; px < 4u; ++px)
+        CHECK(four.reg(GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0 + px * 0x10u) == locs);
+    /* Sample 2 is closest to the center; 1 and 3 tie and keep their order. */
+    CHECK(four.reg(GM_NATIVE_R_028BF0_PA_SC_CENTROID_PRIORITY_0) == 0x03120312u);
+    CHECK(four.reg(GM_NATIVE_R_028C5C_PA_SC_SAMPLE_PROPERTIES) == 8u);
+
+    /* One sample moves away from the center only while the multisample rasterizer runs. */
+    const float ok1[2] = {0.25f, 0.75f};
+    CHECK(gm_native_gfx_sample_positions_init(&p, ok1, 1u, 1u));
+    RegCapture one;
+    CHECK(gm_native_gfx_encoder_set_msaa_state_ex(&one.enc, 1u, &p));
+    CHECK(one.enc.pass_msaa_enable);
+    CHECK(one.parse());
+    CHECK((one.reg(GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0) & 0xFFu) == 0x4Cu);
+    CHECK((one.reg(GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0) & 1u) == 1u);
+    /* The standard positions the shader sees are the ones the registers hold. */
+    for (uint32_t n = 1u; n <= 8u; n *= 2u) {
+        CHECK(gm_native_gfx_sample_positions_init(&p, gm_native_gfx_default_sample_positions(n)[0], n, n));
+        RegCapture a, b;
+        CHECK(gm_native_gfx_encoder_set_msaa_state_ex(&a.enc, n, &p) && a.parse());
+        CHECK(gm_native_gfx_encoder_set_msaa_state(&b.enc, n) && b.parse());
+        for (uint32_t r = 0u; r < (n == 8u ? 2u : 1u); ++r)
+            CHECK(a.reg(GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0 + r * 4u) ==
+                  b.reg(GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0 + r * 4u));
+        CHECK(a.reg(GM_NATIVE_R_028C5C_PA_SC_SAMPLE_PROPERTIES) == b.reg(GM_NATIVE_R_028C5C_PA_SC_SAMPLE_PROPERTIES));
+    }
+    return 0;
+}
+
+static int test_pixel_shader_side_effects(void) {
+    ++g_tests_run;
+    auto control = [](const gm_native_gfx_pipeline_state_t &pso) {
+        gm_native_gfx_depth_stencil_state_t ds = {};
+        ds.depth_test_enable = true;
+        ds.early_z_enable = true;
+        gm_native_gfx_ds_from_pipeline(&ds, &pso);
+        RegCapture c;
+        if (!gm_native_gfx_encoder_set_depth_stencil_state(&c.enc, &ds) || !c.parse()) return 0u;
+        return c.reg(GM_NATIVE_R_02806C_DB_SHADER_CONTROL);
+    };
+    const uint32_t order = GM_NATIVE_DB_SC_Z_ORDER(3u);
+    const uint32_t exec = GM_NATIVE_DB_SC_EXEC_ON_HIER_FAIL | GM_NATIVE_DB_SC_EXEC_ON_NOOP;
+    auto pso = make_basic_pipeline(false);
+    pso.raster_samples = 4u;
+    uint32_t v = control(pso);
+    CHECK((v & exec) == 0u && (v & GM_NATIVE_DB_SC_DEPTH_BEFORE_SHADER) != 0u);
+
+    pso.ps_writes_memory = true;
+    v = control(pso);
+    CHECK((v & exec) == exec && (v & (order | GM_NATIVE_DB_SC_DEPTH_BEFORE_SHADER)) == 0u);
+    pso.ps_early_fragment_tests = true;
+    v = control(pso);
+    CHECK((v & order) != 0u && (v & GM_NATIVE_DB_SC_DEPTH_BEFORE_SHADER) != 0u);
+
+    pso.ps_ordered = true;
+    v = control(pso);
+    CHECK((v & 0x1E010000u) == 0x02010000u);
+    pso.ps_ordered_per_sample = true;
+    CHECK((control(pso) & 0x1E010000u) == 0x0A010000u);
+
+    /* The cache stores the same facts. */
+    gm_native_gfx_pipeline_state_t restored = {};
+    gm_native_gfx_unpack_ps_flags(&restored, gm_native_gfx_pack_ps_flags(&pso));
+    CHECK(gm_native_gfx_pack_ps_flags(&restored) == gm_native_gfx_pack_ps_flags(&pso));
+    CHECK(restored.ps_writes_memory && restored.ps_ordered && !restored.ps_uses_discard);
+
+    /* Without attachments the ordered shader still announces its empty export. */
+    std::memset(&pso.spi_shader_col_format, 0, sizeof(pso.spi_shader_col_format));
+    pso.spi_shader_z_format = 0u;
+    RegCapture c;
+    CHECK(gm_native_gfx_encoder_set_pipeline(&c.enc, &pso) && c.parse());
+    CHECK(c.reg(GM_NATIVE_R_028654_SPI_SHADER_COL_FORMAT) == 1u);
+    CHECK(c.reg(GM_NATIVE_R_028854_CB_SHADER_MASK) == 0u);
+    pso.ps_ordered = false;
+    RegCapture plain;
+    CHECK(gm_native_gfx_encoder_set_pipeline(&plain.enc, &pso) && plain.parse());
+    CHECK(plain.reg(GM_NATIVE_R_028654_SPI_SHADER_COL_FORMAT) == 0u);
+    return 0;
+}
+
+static int test_guard_band_of_wide_primitives(void) {
+    ++g_tests_run;
+    gm_native_gfx_viewport_t vp = {0.0f, 0.0f, 512.0f, 256.0f, 0.0f, 1.0f, true};
+    auto as_float = [](uint32_t u) { float f; std::memcpy(&f, &u, 4u); return f; };
+    RegCapture c;
+    CHECK(gm_native_gfx_encoder_set_viewport(&c.enc, 0u, &vp));
+    CHECK(gm_native_gfx_encoder_set_prim_extent(&c.enc, 1024.0f));
+    CHECK(c.parse());
+    const uint32_t gb = GM_NATIVE_R_02842C_PA_CL_GB_VERT_CLIP_ADJ;
+    CHECK(as_float(c.reg(gb + 4u)) == 1.0f + 1024.0f / 256.0f);
+    CHECK(as_float(c.reg(gb + 12u)) == 1.0f + 1024.0f / 512.0f);
+    CHECK(gm_native_gfx_encoder_set_prim_extent(&c.enc, 0.0f));
+    RegCapture tri;
+    CHECK(gm_native_gfx_encoder_set_viewport(&tri.enc, 0u, &vp) && tri.parse());
+    CHECK(as_float(tri.reg(gb + 4u)) == 1.0f && as_float(tri.reg(gb + 12u)) == 1.0f);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -1487,8 +1623,14 @@ int main() {
         return 1;
     if (test_vertex_amp_and_msaa_sample_locations() != 0)
         return 1;
+    if (test_programmed_sample_positions() != 0)
+        return 1;
+    if (test_pixel_shader_side_effects() != 0)
+        return 1;
+    if (test_guard_band_of_wide_primitives() != 0)
+        return 1;
 
-    std::printf("PASS: test_native_m2_gfx (%d/9 suites passed across all 6 RDNA 4 SKUs)\n",
+    std::printf("PASS: test_native_m2_gfx (%d/12 suites passed across all 6 RDNA 4 SKUs)\n",
                 g_tests_run);
     return 0;
 }
