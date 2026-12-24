@@ -50,11 +50,12 @@ struct ComputeResources {
     bool hasArgumentBuffer = false;
 
     /* ICB compute stage-table slots publish only 448 bytes per 512-byte stride
-     * (buffer VAs + grid/workgroup/local-size). Descriptor classes beyond that
-     * budget are rejected fail-closed at ICB mirror registration. */
+     * (buffer VAs + grid/workgroup/local-size). Argument buffers work: their
+     * members come from memory and the resource heap. Directly bound descriptor
+     * classes beyond that budget are rejected at ICB mirror registration. */
     bool icbStageTableSupported() const {
         return !unsupported && !hasImages && !hasInlineSamplers &&
-               tensors.mask == 0u && !hasArgumentBuffer;
+               tensors.mask == 0u;
     }
 };
 

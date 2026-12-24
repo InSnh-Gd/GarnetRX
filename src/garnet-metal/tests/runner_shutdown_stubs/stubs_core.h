@@ -343,6 +343,8 @@ gm_aco_compiled_shader gm_meta_compile_buffer_copy(enum radeon_family family,
                                                    const gm_meta_compile_options &opts);
 gm_aco_compiled_shader gm_meta_compile_icb_expand_compute(enum radeon_family family,
                                                           const gm_meta_compile_options &opts);
+gm_aco_compiled_shader gm_meta_compile_icb_expand_draw(enum radeon_family family,
+                                                       const gm_meta_compile_options &opts);
 nir_shader *gm_nir_build_meta_buffer_copy(const nir_shader_compiler_options *nir_opts);
 
 namespace gm::air {

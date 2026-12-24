@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -31,7 +32,7 @@ inline constexpr uint32_t kNativeIcbMaxTgMemBindings       = 32u;
 inline constexpr uint32_t kNativeIcbMaxIbChunks            = 64u;
 inline constexpr uint32_t kNativeIcbMaxIbDwords            = GM_NATIVE_IB_CNTL_SIZE_MASK; /* 0xFFFFF */
 inline constexpr uint32_t kNativeIcbDefaultMaxCmdsPerIb    = 256u;
-inline constexpr uint64_t kNativeIcbMaxTotalIbBytes        = 64ull * 1024ull * 1024ull;
+inline constexpr uint64_t kNativeIcbMaxTotalIbBytes        = 128ull * 1024ull * 1024ull;
 inline constexpr uint32_t kNativeIcbIbChunkAlignBytes      = 256u;
 inline constexpr uint32_t kNativeIcbStageTableStrideBytes  = 512u; /* >= 448B Stage Binding Table (incl. runtime local size), 64B aligned */
 inline constexpr uint32_t kNativeIcbChainTailDwords        = 8u;   /* 4x NOP1 + 4-dw PKT3_INDIRECT_BUFFER */
@@ -39,11 +40,15 @@ inline constexpr uint32_t kNativeIcbChainTailDwords        = 8u;   /* 4x NOP1 + 
 /* Fixed 8-dword-aligned per-slot PM4 windows for lock-free parallel GPU expansion:
  * - Compute worst case: barrier(10) + PGM(4) + RSRC12(4) + RSRC3(3) + LIMITS(3) +
  *   NUM_THREAD(5) + USER_DATA(2+16) + DISPATCH_DIRECT(5) = 52 dw -> 56 dw.
- * - Draw worst case: GS_HI(3) + GS_R3(3) + GS_BLK(6) + PS_R3(3) + PS_BLK(7) +
- *   GS_OUT_CFG(3) + GS_USER(18) + PS_USER(18) + PRIM(3) + OUTPRIM(3) + INST(2) +
- *   BASE_VTX(3) + BASE_INST(3) + IDX_TYPE(3) + DRAW_INDEX_2(6) + VRS_WA_BOP(8) = 92 dw -> 96 dw. */
+ * - Draw: a state block baked by the CPU per pipeline (context, shader and blend
+ *   registers, <= kNativeIcbMaxStateDwords) followed by at most 72 per-slot dwords. */
 inline constexpr uint32_t kNativeIcbComputeSlotPm4Dwords   = 56u;
-inline constexpr uint32_t kNativeIcbDrawSlotPm4Dwords      = 96u;
+inline constexpr uint32_t kNativeIcbDrawSlotPm4Dwords      = 384u;
+inline constexpr uint32_t kNativeIcbMaxStateDwords         = 304u;
+/* Stage binding table patch points of a render slot (VA table, then u32 lengths). */
+inline constexpr uint32_t kNativeIcbDrawStageLenOffset     = 512u;
+inline constexpr uint32_t kNativeIcbBoundBufferLength      = 0x7FFFFFFFu;
+inline constexpr uint32_t kNativeIcbMaxExecuteRange        = 16384u;
 
 inline constexpr const char *kNativeIcbBundleEntryCompute  = "icb_expand_compute";
 inline constexpr const char *kNativeIcbBundleEntryDraw     = "icb_expand_draw";
@@ -99,9 +104,12 @@ enum class NativeIcbIndexType : uint32_t {
 enum NativeIcbCommandBit : uint32_t {
     NATIVE_ICB_CMD_BIT_DRAW                        = 1u << 0,
     NATIVE_ICB_CMD_BIT_DRAW_INDEXED                = 1u << 1,
+    NATIVE_ICB_CMD_BIT_DRAW_PATCHES                = 1u << 2,
+    NATIVE_ICB_CMD_BIT_DRAW_INDEXED_PATCHES        = 1u << 3,
     NATIVE_ICB_CMD_BIT_CONCURRENT_DISPATCH         = 1u << 5,
     NATIVE_ICB_CMD_BIT_CONCURRENT_DISPATCH_THREADS = 1u << 6,
-    NATIVE_ICB_CMD_MASK_RENDER                     = 0x03u,
+    NATIVE_ICB_CMD_MASK_RENDER                     = 0x03u, /* expanded on the GPU */
+    NATIVE_ICB_CMD_MASK_PATCHES                    = 0x0Cu, /* CPU-recorded, replayed on the CPU */
     NATIVE_ICB_CMD_MASK_COMPUTE                    = 0x60u,
 };
 
@@ -130,6 +138,17 @@ enum NativeIcbPsoMirrorFlags : uint32_t {
     NATIVE_ICB_PSO_FLAG_GS_WAVE32      = 1u << 1,
     NATIVE_ICB_PSO_FLAG_PS_WAVE32      = 1u << 2,
     NATIVE_ICB_PSO_FLAG_HAS_VRS_EXPORT = 1u << 3,
+};
+
+/* Render execution entry flags. */
+enum NativeIcbRenderPsoFlags : uint32_t {
+    NATIVE_ICB_RPSO_VALID             = 1u << 0,
+    NATIVE_ICB_RPSO_HAS_PS            = 1u << 1,
+    NATIVE_ICB_RPSO_VS_STAGE_TABLE    = 1u << 2,
+    NATIVE_ICB_RPSO_PS_STAGE_TABLE    = 1u << 3,
+    NATIVE_ICB_RPSO_POST_DRAW_BOP     = 1u << 4, /* HiZ partial / VRS export workaround */
+    NATIVE_ICB_RPSO_RESTART_FORCE_OFF = 1u << 5,
+    NATIVE_ICB_RPSO_RESTART_FORCE_ON  = 1u << 6,
 };
 
 /* ---- GPU-Visible Command Slot & Mirror ABI Structs ---- */
@@ -208,29 +227,28 @@ struct NativeIcbComputePsoMirror {
 };
 static_assert(sizeof(NativeIcbComputePsoMirror) == 64u, "NativeIcbComputePsoMirror ABI size");
 
-/* 96-byte read-only host-validated render PSO mirror entry (GFX12 NGG-VS + PS). */
+/* 192-byte render execution entry, built by the CPU for one pipeline in one
+ * render pass. state_va holds barrier_dw dwords of barrier PM4 (copied only for
+ * slots with a barrier) followed by state_dw dwords of register state. */
 struct NativeIcbRenderPsoMirror {
-    uint64_t gs_code_va           = 0ull; /* 256B aligned, canonical 48-bit */
-    uint64_t ps_code_va           = 0ull; /* 256B aligned, canonical 48-bit */
-    uint32_t gs_rsrc1             = 0u;
-    uint32_t gs_rsrc2             = 0u;
-    uint32_t gs_rsrc3             = 0xFFFFFDFDu;
-    uint32_t gs_rsrc4             = (127u << 16) | (1u << 11) | 0x3FFu;
-    uint32_t ps_rsrc1             = 0u;
-    uint32_t ps_rsrc2             = 0u;
-    uint32_t ps_rsrc3             = 0x0000FFFFu;
-    uint32_t ps_rsrc4             = (1u << 10) | 0x3FFu;
-    uint32_t spi_gs_out_config_ps = 0u;
-    uint32_t gs_num_user_sgprs    = 4u; /* 2..16 */
-    uint32_t ps_num_user_sgprs    = 4u; /* 2..16 */
-    uint32_t gs_inline_buffer_mask= 0u; /* Up to 6 inline vertex slots */
-    uint32_t ps_inline_buffer_mask= 0u; /* Up to 6 inline fragment slots */
-    uint32_t flags                = 0u; /* NativeIcbPsoMirrorFlags */
-    uint32_t elf_e_flags          = GM_NATIVE_EF_AMDGPU_MACH_GFX1201;
-    uint32_t address32_hi         = 0u; /* Optional upper-32 VA pin when non-zero */
-    uint32_t reserved[4]          = {};
+    uint64_t state_va            = 0ull;
+    uint64_t vs_template_va      = 0ull;
+    uint64_t ps_template_va      = 0ull;
+    uint32_t state_dw            = 0u;
+    uint32_t flags               = 0u; /* NativeIcbRenderPsoFlags */
+    uint32_t vs_ud_count         = 0u; /* 8 + 2 * inline vertex buffers */
+    uint32_t ps_ud_count         = 0u; /* 4 + 2 * inline fragment buffers, 0 without PS */
+    uint32_t vs_template_bytes   = 0u;
+    uint32_t ps_template_bytes   = 0u;
+    uint8_t  vs_inline_slot[4]   = {};
+    uint8_t  ps_inline_slot[8]   = {};
+    uint32_t vs_ud[16]           = {}; /* GS user data as a normal draw would set it */
+    uint32_t ps_ud[14]           = {};
+    uint32_t barrier_dw          = 0u;
+    uint32_t restart_index       = 0xFFFFFFFFu;
+    uint32_t reserved            = 0u;
 };
-static_assert(sizeof(NativeIcbRenderPsoMirror) == 96u, "NativeIcbRenderPsoMirror ABI size");
+static_assert(sizeof(NativeIcbRenderPsoMirror) == 192u, "NativeIcbRenderPsoMirror ABI size");
 
 /* 8-byte GPU indirect execution range matching MTLIndirectCommandBufferExecutionRange. */
 struct NativeIcbIndirectRange {
@@ -239,7 +257,7 @@ struct NativeIcbIndirectRange {
 };
 static_assert(sizeof(NativeIcbIndirectRange) == 8u, "NativeIcbIndirectRange ABI size");
 
-/* 128-byte GPU params block consumed by Class A GMNIRB1 icb_expand_compute / icb_expand_draw. */
+/* 144-byte GPU params block consumed by Class A GMNIRB1 icb_expand_compute / icb_expand_draw. */
 struct NativeIcbRangeParams {
     uint32_t magic                   = kNativeIcbMagic;
     uint32_t flags                   = NATIVE_ICB_FLAG_NONE;
@@ -264,9 +282,12 @@ struct NativeIcbRangeParams {
     uint32_t gc_version              = GM_NATIVE_GC_12_0_0_NAVI44;
     uint32_t num_se                  = 2u;
     uint32_t num_cu                  = 32u;
-    uint32_t reserved[2]             = {};
+    uint32_t draw_stage_stride_bytes = 0u; /* render: stride of one stage table (2 per slot) */
+    uint32_t reserved                = 0u;
+    uint64_t compute_heap_value      = 0ull; /* compute: s2_s3 for slots that preset none */
+    uint64_t reserved1               = 0ull;
 };
-static_assert(sizeof(NativeIcbRangeParams) == 128u, "NativeIcbRangeParams ABI size");
+static_assert(sizeof(NativeIcbRangeParams) == 144u, "NativeIcbRangeParams ABI size");
 static_assert(offsetof(NativeIcbRangeParams, icb_slots_va) == 48u, "icb_slots_va offset");
 static_assert(offsetof(NativeIcbRangeParams, out_ib_budget_bytes) == 80u, "out_ib_budget_bytes offset");
 
@@ -337,6 +358,8 @@ struct NativeIcbExpandPlanRequest {
     uint64_t out_stage_table_bytes   = 0ull;
     uint64_t zero_page_va            = 0ull;
     uint64_t zero_page_bytes         = 4096ull;
+    uint32_t draw_stage_stride_bytes = kNativeIcbStageTableStrideBytes;
+    uint64_t compute_heap_value      = 0ull;
 };
 
 struct NativeIcbExpandDispatchPlan {
@@ -381,8 +404,6 @@ bool native_icb_validate_gpu_profile(const gm_native_gpu_profile_t &profile);
 NativeIcbStatus native_icb_validate_compute_pso_mirror(const gm_native_gpu_profile_t &profile,
                                                        const NativeIcbComputePsoMirror &pso);
 
-NativeIcbStatus native_icb_validate_render_pso_mirror(const gm_native_gpu_profile_t &profile,
-                                                      const NativeIcbRenderPsoMirror &pso);
 
 /* Plan a Class A GMNIRB1 "icb_expand_compute" GPU expansion dispatch (fail-closed). */
 NativeIcbStatus native_icb_plan_compute_expand(const gm_native_gpu_profile_t &profile,
@@ -410,7 +431,12 @@ NativeIcbStatus native_icb_expand_compute_ref(const gm_native_gpu_profile_t &pro
                                               size_t parent_buffer_count,
                                               NativeIcbExpandResult &out_result);
 
-/* Deterministic CPU reference evaluator for GFX12 render ICB -> PM4 IB chain expansion. */
+/* Host view of GPU memory for the render reference: dwords at va, or nullptr. */
+using NativeIcbReadFn = std::function<const uint32_t *(uint64_t va, uint32_t dwords)>;
+
+/* CPU reference of the render expander (bit-identical with the NIR shader).
+ * stage_tables receives the per-slot stage tables: it mirrors the memory at
+ * params.out_stage_table_base_va. */
 NativeIcbStatus native_icb_expand_draw_ref(const gm_native_gpu_profile_t &profile,
                                            const NativeIcbRangeParams &params,
                                            const NativeIcbDrawSlot *slots,
@@ -418,21 +444,16 @@ NativeIcbStatus native_icb_expand_draw_ref(const gm_native_gpu_profile_t &profil
                                            const NativeIcbRenderPsoMirror *pso_table,
                                            size_t pso_count,
                                            const NativeIcbIndirectRange *indirect_range,
-                                           const uint64_t *parent_vertex_vas,
-                                           size_t parent_vertex_count,
-                                           const uint64_t *parent_fragment_vas,
-                                           size_t parent_fragment_count,
+                                           const NativeIcbReadFn &read,
+                                           std::vector<uint32_t> &stage_tables,
                                            NativeIcbExpandResult &out_result);
 
-/* Strictly validate every PM4 packet header, register space, shader VA whitelist,
+/* Compute chains: strictly validate every PM4 packet header, register space, shader VA whitelist,
  * IB chain link, alignment, byte budget, and absence of SPIR-V magic across a chunk chain. */
 NativeIcbStatus native_icb_validate_pm4_chain(const std::vector<NativeIcbIbChunk> &chunks,
-                                              bool is_draw,
                                               uint64_t max_budget_bytes,
                                               const NativeIcbComputePsoMirror *compute_psos,
                                               size_t compute_pso_count,
-                                              const NativeIcbRenderPsoMirror *render_psos,
-                                              size_t render_pso_count,
                                               NativeIcbPm4ValidationStats *out_stats);
 
 } // namespace gm::native

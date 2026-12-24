@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -41,6 +42,7 @@ enum class NativeGfxDrawKind : uint8_t {
     TessPatches        = 10u,
     TessIndexedPatches = 11u,
     Barrier            = 12u, /* textureBarrier / memoryBarrier between draws */
+    ExecuteIcb         = 13u, /* expanded indirect command buffer, run as an IB2 */
 };
 
 struct NativeGfxTimestampSample {
@@ -57,6 +59,10 @@ struct NativeGfxSurface {
 };
 
 struct NativeGfxDrawCall {
+    /* ExecuteIcb: expands the commands against the live pass state and returns
+     * the first chunk of the PM4 chain to run; ib_dw 0 means nothing to run. */
+    std::function<bool(const gm_native_gfx_encoder_t &enc, uint64_t &ib_va, uint32_t &ib_dw,
+                       std::string &error)> icb_prepare;
     NativeGfxDrawKind kind = NativeGfxDrawKind::Auto;
     uint32_t          prim_type = GM_NATIVE_PRIM_TRILIST;
 

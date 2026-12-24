@@ -835,6 +835,12 @@ gm_aco_compiled_shader gm_meta_compile_icb_expand_compute(enum radeon_family,
     s.error = "stub";
     return s;
 }
+gm_aco_compiled_shader gm_meta_compile_icb_expand_draw(enum radeon_family,
+                                                       const gm_meta_compile_options &) {
+    gm_aco_compiled_shader s;
+    s.error = "stub";
+    return s;
+}
 
 namespace gm::air {
 bool unwrap_bitcode(const uint8_t *, size_t, const uint8_t *&, size_t &, std::string &e) {

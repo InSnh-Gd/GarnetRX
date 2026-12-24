@@ -666,6 +666,31 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                 hazard.barriers_elided = elided;
             }
             break;
+        case NativeGfxDrawKind::ExecuteIcb: {
+            uint64_t ib_va = 0ull;
+            uint32_t ib_dw = 0u;
+            if (!d.icb_prepare || !gm_native_gfx_encoder_flush_pending(&enc) ||
+                !d.icb_prepare(enc, ib_va, ib_dw, out_error)) {
+                if (out_error.empty()) out_error = "indirect command buffer expansion failed";
+                return false;
+            }
+            ok = true;
+            if (ib_dw != 0u) {
+                ok = gm_native_gfx_ib_reserve(&chain, 4u);
+                if (ok) {
+                    gm_native_gfx_ib_emit_dw(&chain, gm_native_pm4_pkt3_gfx(
+                                                         GM_NATIVE_PM4_OP_INDIRECT_BUFFER, 2u));
+                    gm_native_gfx_ib_emit_dw(&chain, static_cast<uint32_t>(ib_va));
+                    gm_native_gfx_ib_emit_dw(&chain, static_cast<uint32_t>(ib_va >> 32));
+                    gm_native_gfx_ib_emit_dw(&chain, ib_dw | GM_NATIVE_IB_CNTL_VALID);
+                    gm_native_gfx_ib_active(&chain)->draws_emitted++;
+                    chain.total_draws_emitted++;
+                }
+                /* The expanded commands bound their own state. */
+                gm_native_gfx_encoder_reset_shadow(&enc);
+            }
+            break;
+        }
         case NativeGfxDrawKind::Auto:
             ok = gm_native_gfx_encoder_draw_auto(
                 &enc, d.prim_type, d.vertex_count, d.instance_count,

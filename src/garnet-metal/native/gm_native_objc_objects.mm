@@ -73,7 +73,7 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
     const auto &prof = runner.gpu_profile();
     if (!core.icbExpandKernelReady) {
         std::string err;
-        if (!runner.compile_meta_icb_expand_compute(core.icbExpandKernel, err)) {
+        if (!runner.compile_meta_icb_expand(false, core.icbExpandKernel, err)) {
             return gm::native::mtl::make_native_objc_error(
                 3, [NSString stringWithFormat:@"ICB expander compile failed: %s", err.c_str()]);
         }
@@ -184,6 +184,7 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
     req.parent_pso_id = p.parent_pso_id;
     req.allowed_cmd_mask = p.allowed_mask;
     req.parent_buffer_count = inherit_bufs ? kNativeIcbMaxBufferBindings : 0u;
+    req.compute_heap_value = core.resourceHeap.user_value(runner.zero_page_va());
     req.icb_slots_va = p.icb_va;
     req.icb_slots_bytes =
         static_cast<uint64_t>(p.max_commands) * sizeof(NativeIcbComputeSlot);

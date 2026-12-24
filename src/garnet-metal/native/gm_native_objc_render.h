@@ -59,6 +59,7 @@ __attribute__((visibility("hidden")))
                        archivePayload:(const gm::native::ba::ArchiveRenderPayload &)payload
                                 error:(NSError * _Nullable * _Nullable)error;
 
+- (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore;
 - (const gm_native_gfx_pipeline_state_t &)gmGfxPipelineState;
 - (const gm_native_gfx_pso_pm4_chunk_t &)gmBakedPipelinePm4;
 - (const gm_native_gfx_blend_state_t &)gmBlendForAttachment:(NSUInteger)index;
