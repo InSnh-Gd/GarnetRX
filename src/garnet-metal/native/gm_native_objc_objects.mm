@@ -575,6 +575,9 @@ static std::shared_ptr<const NativeKernelBindings> unpack_bindings(const ba::Arc
     return NativeKernelBindings::from_words(payload.bindings, *out) ? out : nullptr;
 }
 
+static_assert(ComputeTensorBindings::kInt4 == gm::air::kGmAirTensorInt4 &&
+              ComputeTensorBindings::kUint4 == gm::air::kGmAirTensorUint4);
+
 static ComputeResources compute_resources(const gm::air::AirModule &mod,
                                           const gm::air::AirEntryPointMeta &entry) {
     using gm::air::AirArgKind;
@@ -594,9 +597,6 @@ static ComputeResources compute_resources(const gm::air::AirModule &mod,
     for (const auto &arg : entry.inputs) {
         if (arg.unused) continue;
         if (arg.kind == AirArgKind::ArgumentBuffer) r.hasArgumentBuffer = true;
-        for (const auto &field : arg.argbuf_fields) {
-            if (field.kind == AirArgKind::Tensor) r.unsupported = true;
-        }
         if (arg.kind == AirArgKind::Buffer) {
             if (arg.has_location_index &&
                 arg.location_index < gm::native::kNativeMtl4MaxBindings &&

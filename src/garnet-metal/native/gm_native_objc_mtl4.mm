@@ -49,16 +49,9 @@ namespace {
 static constexpr uint64_t kDefaultAllocatorBytes = 4ull * 1024ull * 1024ull; /* 4 MiB ring */
 static constexpr uint64_t kMaxArgTableBindings   = gm::native::kNativeMtl4MaxBindings;
 
-static std::atomic<uint64_t> g_nextTensorResourceID{0x100000000ull};
+/* Keyed by the tensor's resource ID, the GPU address of its descriptor. */
 static std::mutex g_tensorRegistryMutex;
 static std::unordered_map<uint64_t, __weak GarnetNativeTensor *> g_tensorRegistry;
-
-static uint64_t register_tensor(GarnetNativeTensor *tensor) {
-    const uint64_t rid = g_nextTensorResourceID.fetch_add(1ull, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lock(g_tensorRegistryMutex);
-    g_tensorRegistry[rid] = tensor;
-    return rid;
-}
 
 static GarnetNativeTensor * _Nullable lookup_tensor(uint64_t rid) {
     std::lock_guard<std::mutex> lock(g_tensorRegistryMutex);
@@ -294,7 +287,7 @@ __attribute__((visibility("hidden")))
     NSUInteger _usage;
     BOOL _standalone; /* owns its backing, which Metal does not expose */
     gm::native::NativeTensorGpuDescriptor _desc;
-    uint64_t _resourceID;
+    GarnetNativeBuffer *_descriptorBuffer; /* GPU copy of _desc, made by the first -gpuResourceID */
 }
 
 - (nullable instancetype)initWithBuffer:(GarnetNativeBuffer *)buffer
@@ -327,13 +320,13 @@ __attribute__((visibility("hidden")))
 
     _buffer = buffer;
     _offset = effectiveOffset;
-    _resourceID = register_tensor(self);
     return self;
 }
 
 - (void)dealloc {
+    if (!_descriptorBuffer) return;
     std::lock_guard<std::mutex> lock(g_tensorRegistryMutex);
-    g_tensorRegistry.erase(_resourceID);
+    g_tensorRegistry.erase(_descriptorBuffer.gpuAddress);
 }
 
 - (nullable GarnetNativeBuffer *)buffer { return _standalone ? nil : _buffer; }
@@ -345,10 +338,19 @@ __attribute__((visibility("hidden")))
 - (NSUInteger)rank { return _desc.rank; }
 - (uint64_t)gpuAddress { return _desc.address; }
 
+/* Shaders load this value from an argument buffer and read the descriptor behind it. */
 - (MTLResourceID)gpuResourceID {
-    MTLResourceID rid{};
-    rid._impl = _resourceID;
-    return rid;
+    @synchronized (self) {
+        if (_descriptorBuffer) return MTLResourceID{._impl = _descriptorBuffer.gpuAddress};
+        GarnetNativeBuffer *copy = [(GarnetDevice *)_buffer.device newBufferWithLength:sizeof(_desc)
+                                                                             options:MTLResourceStorageModeShared];
+        if (!copy.contents || !copy.gpuAddress) return MTLResourceID{};
+        std::memcpy(copy.contents, &_desc, sizeof(_desc));
+        _descriptorBuffer = copy;
+        std::lock_guard<std::mutex> lock(g_tensorRegistryMutex);
+        g_tensorRegistry[copy.gpuAddress] = self;
+        return MTLResourceID{._impl = copy.gpuAddress};
+    }
 }
 
 - (const gm::native::NativeTensorGpuDescriptor &)gmTensorDescriptor {

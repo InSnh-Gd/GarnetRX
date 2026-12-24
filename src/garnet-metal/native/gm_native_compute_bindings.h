@@ -14,6 +14,7 @@ inline bool binding_range(size_t first, size_t count, size_t limit) {
 // AIR argument order can differ from the Metal buffer index. A local MPP
 // wrapper consumes a data address, while direct tensor access reads a descriptor.
 struct ComputeTensorBindings {
+    static constexpr uint32_t kInt4 = 0x40, kUint4 = 0x41; // the compiler's packed element types
     uint32_t mask = 0;
     uint32_t descriptorMask = 0;
     struct Layout {
@@ -24,9 +25,11 @@ struct ComputeTensorBindings {
 
     bool add(uint32_t index, uint32_t rank, uint32_t type, uint32_t bytes, bool descriptor) {
         if (index >= kNativeMtl4MaxBindings || (mask & (1u << index)) ||
-            !rank || rank > kNativeMtl4TensorMaxRank || !type || type > UINT8_MAX ||
-            (bytes != 1 && bytes != 2 && bytes != 4))
+            !rank || rank > kNativeMtl4TensorMaxRank || !type || type > UINT8_MAX)
             return false;
+        // Two packed 4-bit elements share a byte; only the descriptor tells where a row starts.
+        const bool packed = type == kInt4 || type == kUint4;
+        if (packed ? (bytes || !descriptor) : (bytes != 1 && bytes != 2 && bytes != 4)) return false;
         layouts[index] = {uint8_t(rank), uint8_t(type), uint8_t(bytes)};
         mask |= 1u << index;
         if (descriptor) descriptorMask |= 1u << index;
