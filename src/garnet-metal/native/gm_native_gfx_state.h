@@ -306,6 +306,7 @@ typedef struct gm_native_gfx_pipeline_state {
     uint8_t  raster_op;             /* 0 = none, else 1 + the logic operation of the descriptor */
     uint32_t samples_off;           /* Samples that no draw covers */
     uint8_t  ps_color_fetch_mask;   /* Color targets read through [[color(n)]] */
+    bool     ngg_culling;           /* The vertex shader culls: not a passthrough subgroup */
 } gm_native_gfx_pipeline_state_t;
 
 /* Sample positions chosen by a render pass, on the hardware's 1/16 pixel grid around the center. */
@@ -2371,7 +2372,7 @@ static inline bool gm_native_gfx_collect_pipeline_regs(const gm_native_gfx_pipel
     }
     GM_PUSH_CTX(GM_NATIVE_R_028BBC_PA_SC_HISZ_CONTROL, GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND);
 
-    uint32_t stages_en = (1u << 26); /* PRIMGEN_PASSTHRU_NO_MSG */
+    uint32_t stages_en = pso->ngg_culling ? 0u : (1u << 26); /* PRIMGEN_PASSTHRU_NO_MSG */
     if (pso->gs_wave32)
         stages_en |= (1u << 22); /* GS_W32_EN */
     GM_PUSH_CTX(GM_NATIVE_R_028A98_VGT_SHADER_STAGES_EN, stages_en);
@@ -2726,7 +2727,7 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
 
     /* VGT_SHADER_STAGES_EN: on GFX12 NGG-VS (no GS), GS_EN must be 0 (GS_STAGE_OFF);
      * setting GS_EN=1 on a pure VS hangs GE waiting for GS amplification. */
-    uint32_t stages_en = (1u << 26) /* PRIMGEN_PASSTHRU_NO_MSG */;
+    uint32_t stages_en = pso->ngg_culling ? 0u : (1u << 26); /* PRIMGEN_PASSTHRU_NO_MSG */
     if (pso->gs_wave32)
         stages_en |= (1u << 22); /* GS_W32_EN */
     if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A98_VGT_SHADER_STAGES_EN, stages_en)) {

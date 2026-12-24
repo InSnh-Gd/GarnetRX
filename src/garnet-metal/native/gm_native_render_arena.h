@@ -210,19 +210,26 @@ private:
 /* -------------------------------------------------------------------------
  * StageTableReuseCache: per-stage VA memoization keyed by (pipeline, version, amp_id).
  * ------------------------------------------------------------------------- */
+/* Draw state written into a stage table besides its bindings. */
+using StageTableState = std::array<uint32_t, 5>;
+
 struct StageTableReuseCache {
     uint64_t pipeline_key = 0ull;
     uint64_t binding_ver = 0ull;
     uint64_t stage_table_va = 0ull;
     uint32_t amp_id = 0u;
     bool valid = false;
+    StageTableState state{};
 
-    bool can_reuse(uint64_t cur_pipeline, uint64_t cur_ver, uint32_t cur_amp_id = 0u) const {
+    bool can_reuse(uint64_t cur_pipeline, uint64_t cur_ver, uint32_t cur_amp_id = 0u,
+                   const StageTableState &cur_state = {}) const {
         return valid && pipeline_key == cur_pipeline && binding_ver == cur_ver &&
-               amp_id == cur_amp_id;
+               amp_id == cur_amp_id && state == cur_state;
     }
 
-    void record(uint64_t cur_pipeline, uint64_t cur_ver, uint64_t va, uint32_t cur_amp_id = 0u) {
+    void record(uint64_t cur_pipeline, uint64_t cur_ver, uint64_t va, uint32_t cur_amp_id = 0u,
+                const StageTableState &cur_state = {}) {
+        state = cur_state;
         valid = (va != 0ull);
         pipeline_key = cur_pipeline;
         binding_ver = cur_ver;
@@ -236,6 +243,7 @@ struct StageTableReuseCache {
         binding_ver = 0ull;
         stage_table_va = 0ull;
         amp_id = 0u;
+        state = {};
     }
 };
 

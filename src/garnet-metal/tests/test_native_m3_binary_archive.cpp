@@ -204,6 +204,9 @@ static void test_round_trip_compute_render_function(void) {
     rp.ps_input_map[1] = 0x01u;
     rp.io_flags = 0x5u;
     rp.sample_count = 1u;
+    rp.ngg_max_esverts = 128u;
+    rp.ngg_max_gsprims = 256u;
+    rp.ngg_max_out_verts = 128u;
     rp.blends[0].blend_enable = 1u;
     rp.blends[0].write_mask = 0xFu;
 
@@ -286,7 +289,8 @@ static void test_round_trip_compute_render_function(void) {
     CHECK(rp2.has_fragment == 1u && rp2.vs.uses_stage_table == 1u &&
               rp2.vs.inline_samplers.size() == 1u &&
               rp2.spi_ps_input_ena == 0x123u && rp2.num_ps_inputs == 2u &&
-              rp2.blends[0].blend_enable == 1u,
+              rp2.blends[0].blend_enable == 1u && rp2.ngg_max_esverts == 128u &&
+              rp2.ngg_max_gsprims == 256u && rp2.ngg_max_out_verts == 128u && rp2.sample_count == 1u,
           "render payload mismatch");
 
     const ArchiveEntry *hitF = find_archive_entry(loaded, ArchiveEntryKind::Function, fe.key);

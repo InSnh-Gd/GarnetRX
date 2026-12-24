@@ -22,6 +22,7 @@
 
 #include "gm_mesa_gfx_bridge.h"
 #include "gm_native_mem.h"
+#include "gm_native_ngg_cull.h"
 #include "gm_native_mtl_heap_sync_state.h"
 #include "gm_native_render_arena.h"
 #include "gm_native_rt_accel_pure.h"
@@ -2885,8 +2886,15 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     const BOOL usesGsSt = rd.meshPipeline
                                               ? [rd.meshPipeline gmMeshUsesStageTable]
                                               : [rd.pipeline gmVsUsesStageTable];
+                    /* A culling vertex shader reads the draw's raster and viewport state. */
+                    gm::air::GmNggCullState cullState{};
+                    if (!rd.meshPipeline && rd.pipeline && [rd.pipeline gmGfxPipelineState].ngg_culling) {
+                        cullState = gm::native::ngg_cull_state_for_draw(
+                            rd.raster, effVp, vpSlice, vpCount, targetSamples, samplePositions.count != 0u);
+                    }
                     if (usesGsSt || ampLoop > 1u) {
-                        if (vsStCache.can_reuse(pipeKey, rd.vsBindVer, ampId)) {
+                        if (vsStCache.can_reuse(pipeKey, rd.vsBindVer, ampId,
+                                                gm::native::ngg_cull_reuse_key(cullState))) {
                             vsStVA = vsStCache.stage_table_va;
                         } else {
                             void *stCpu = nullptr;
@@ -2909,12 +2917,14 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                         gm::native::mtl::kStageTableAmplificationIdOffset,
                                     &ampId, sizeof(ampId));
                             }
+                            gm::native::write_stage_cull_state(static_cast<uint8_t *>(stCpu), cullState);
                             if (rd.meshPipeline) {
                                 [rd.meshPipeline gmWriteInlineSamplers:stCpu fragment:NO];
                             } else if (rd.pipeline) {
                                 [rd.pipeline gmWriteInlineSamplers:stCpu fragment:NO];
                             }
-                            vsStCache.record(pipeKey, rd.vsBindVer, vsStVA, ampId);
+                            vsStCache.record(pipeKey, rd.vsBindVer, vsStVA, ampId,
+                                             gm::native::ngg_cull_reuse_key(cullState));
                         }
                     }
                     call.gs_user_start = 0u;
