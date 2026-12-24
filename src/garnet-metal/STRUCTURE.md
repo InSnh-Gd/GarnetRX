@@ -106,7 +106,7 @@ Alongside the `core/` (`tests/test-core-*.c`) and `pm4/` (`tests/test_pm4_fastpa
 | `garnet_gl_surface_pure.h` | `test-gl-surface.c` |
 | `garnet_logstate_pure.h` | `test-logstate.c` |
 | `garnet_mtl4_pure.h` | `test-mtl4-pure.c` |
-| `garnet_mtl4_ml_pure.h` | `test-mtl4-ml.c` |
+| `garnet_mtl4_ml_pure.h`, `garnet_mtl4_ml_graph.h` (shared by both backends; natively used by `native/gm_native_mtl4_ml.m`) | `test-mtl4-ml.c`, `test-metal4-ml.m` |
 | `garnet_radv_v021_pure.h` | `test-radv-v021.c` |
 | `garnet_tensor_pure.h` | `test-mtl4-tensor.c` |
 | `garnet_tensor_matrix_pure.h` | `test-tensor-matrix-pure.c` |
