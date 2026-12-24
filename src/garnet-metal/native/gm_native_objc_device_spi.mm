@@ -205,7 +205,7 @@ MemoryLimits device_memory_limits(uint64_t vramBytes) {
 - (BOOL)areProgrammableSamplePositionsSupported { return YES; }
 - (BOOL)supportsPrimitiveRestartOverride { return YES; }
 /* Not implemented by the native compiler or encoders. */
-- (BOOL)supportsOpenCLTextureWriteSwizzles { return NO; }
+- (BOOL)supportsOpenCLTextureWriteSwizzles { return YES; }
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count {
     return count == 1u || count == 2u || count == 4u || count == 8u;

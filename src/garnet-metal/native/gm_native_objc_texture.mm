@@ -330,12 +330,19 @@ static inline MTLTextureSwizzleChannels gm_compose_swizzle(MTLTextureSwizzleChan
                                          gm_compose_swizzle_ch(parent, view.alpha));
 }
 
-static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usage, bool is_view,
+/* OpenCL channel orders: the shader also writes through the swizzle, as the inverse of reading. */
+static inline bool gm_writes_swizzled(MTLTextureDescriptor *td) {
+    const SEL sel = NSSelectorFromString(@"writeSwizzleEnabled");
+    return [td respondsToSelector:sel] && ((BOOL (*)(id, SEL))objc_msgSend)(td, sel);
+}
+
+static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usage, bool write_swizzled,
                                       uint64_t texture_type) {
     if (!gm_swizzle_valid(s)) return false;
     if (gm_swizzle_is_identity(s)) return true;
     if (texture_type == MTLTextureTypeTextureBuffer) return false;
-    if (!is_view && usage == MTLTextureUsageUnknown) return false;
+    if (write_swizzled) return (usage & MTLTextureUsageShaderRead) != 0;
+    if (usage == MTLTextureUsageUnknown) return false;
     if (usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) return false;
     return true;
 }
@@ -385,7 +392,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _swizzle = gm_identity_swizzle();
     if (@available(macOS 10.15, *)) {
         const MTLTextureSwizzleChannels reqSwz = td.swizzle;
-        if (!gm_swizzle_allowed(reqSwz, in.usage, false, in.texture_type)) {
+        if (!gm_swizzle_allowed(reqSwz, in.usage, gm_writes_swizzled(td), in.texture_type)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, @"invalid or incompatible MTLTextureDescriptor.swizzle");
@@ -961,7 +968,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _swizzle = gm_identity_swizzle();
     if (@available(macOS 10.15, *)) {
         const MTLTextureSwizzleChannels reqSwz = td.swizzle;
-        if (!gm_swizzle_allowed(reqSwz, in.usage, false, in.texture_type)) {
+        if (!gm_swizzle_allowed(reqSwz, in.usage, gm_writes_swizzled(td), in.texture_type)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, @"invalid or incompatible MTLTextureDescriptor.swizzle");
@@ -1019,7 +1026,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _swizzle = gm_identity_swizzle();
     if (@available(macOS 10.15, *)) {
         const MTLTextureSwizzleChannels reqSwz = td.swizzle;
-        if (!gm_swizzle_allowed(reqSwz, in.usage, false, in.texture_type)) {
+        if (!gm_swizzle_allowed(reqSwz, in.usage, gm_writes_swizzled(td), in.texture_type)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, @"invalid or incompatible heap MTLTextureDescriptor.swizzle");
@@ -1068,7 +1075,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _swizzle = gm_identity_swizzle();
     if (@available(macOS 10.15, *)) {
         const MTLTextureSwizzleChannels reqSwz = td.swizzle;
-        if (!gm_swizzle_allowed(reqSwz, in.usage, false, in.texture_type)) {
+        if (!gm_swizzle_allowed(reqSwz, in.usage, gm_writes_swizzled(td), in.texture_type)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, @"invalid or incompatible buffer MTLTextureDescriptor.swizzle");
