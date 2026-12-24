@@ -637,6 +637,22 @@ bool get_tess_pipeline_meta(GarnetNativeRenderPipelineState * _Nullable pso,
 
 } // namespace gm::native::mtl
 
+/* Whether the factor buffer holds every entry a direct patch draw reads. Which
+ * patches a patch index buffer names is only known to the GPU, so only one entry
+ * per instance is required then. */
+static bool tess_factor_range_fits(const gm::native::mtl::TessPipelineMeta &meta, uint64_t length,
+                                   uint64_t offset, uint64_t instanceStride, uint64_t patchStart,
+                                   uint64_t patchCount, uint64_t instanceCount, bool patchIndexed) {
+    if (!patchCount || !instanceCount) return true;
+    const uint64_t entry = meta.patch_type == 2u ? 12u : 8u;
+    __uint128_t needed = entry;
+    if (meta.factor_patch_stride && !patchIndexed)
+        needed += static_cast<__uint128_t>(patchStart + patchCount - 1u) * meta.factor_patch_stride;
+    if (meta.factor_per_instance)
+        needed += static_cast<__uint128_t>(instanceCount - 1u) * instanceStride;
+    return offset <= length && needed <= length - offset;
+}
+
 @implementation GarnetNativeRenderCommandEncoder (Tessellation)
 
 - (void)setTessellationFactorBuffer:(nullable id)buffer
@@ -784,6 +800,13 @@ patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
                                               gm::native::mesh_tess_status_name(fst), err.c_str()])];
             return;
         }
+    }
+    if (!tess_factor_range_fits(meta, ts.factorBuffer.length, ts.factorOffset,
+                                ts.factorInstanceStride, patchStart, patchCount, instanceCount,
+                                patchIndexBuffer != nil)) {
+        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawPatches tessellationFactorBuffer is smaller than the draw reads")];
+        return;
     }
     if (numberOfPatchControlPoints > UINT32_MAX || patchStart > UINT32_MAX ||
         patchCount > UINT32_MAX || instanceCount > UINT32_MAX || baseInstance > UINT32_MAX) {
@@ -934,6 +957,13 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
                                               gm::native::mesh_tess_status_name(fst), err.c_str()])];
             return;
         }
+    }
+    if (!tess_factor_range_fits(meta, ts.factorBuffer.length, ts.factorOffset,
+                                ts.factorInstanceStride, patchStart, patchCount, instanceCount,
+                                patchIndexBuffer != nil)) {
+        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"drawIndexedPatches tessellationFactorBuffer is smaller than the draw reads")];
+        return;
     }
     const uint64_t remIdxBytes = static_cast<uint64_t>(cpb.length) - static_cast<uint64_t>(controlPointIndexBufferOffset);
     const uint64_t maxIdxCount = remIdxBytes / cpIdxStride;
