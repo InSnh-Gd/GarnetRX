@@ -582,9 +582,11 @@ static void mipmaps(MTLTextureType type, MTLPixelFormat format) {
             const Level v = level_of(s, l);
             const uint8_t *got = d[sl * s.levels + l].buf.contents;
             NSUInteger bad = 0;
-            for (NSUInteger i = 0; i < v.w * v.h * v.d; ++i, got += 4)
-                bad += abs(got[0] - grey) > 2 || abs(got[1] - grey) > 2 ||
-                       abs(got[2] - (int)(sl * 20)) > 2 || got[3] != 255;
+            for (NSUInteger i = 0; i < v.w * v.h * v.d; ++i) {
+                const uint8_t *t = got + i / (v.w * v.h) * d[sl * s.levels + l].p.image + i % (v.w * v.h) * 4;
+                bad += abs(t[0] - grey) > 2 || abs(t[1] - grey) > 2 ||
+                       abs(t[2] - (int)(sl * 20)) > 2 || t[3] != 255;
+            }
             CHECK(!bad, @"mipmap type %lu fmt %lu slice %lu level %lu: %lu texels", (unsigned long)type,
                   (unsigned long)format, (unsigned long)sl, (unsigned long)l, (unsigned long)bad);
         }
