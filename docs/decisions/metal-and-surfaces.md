@@ -165,7 +165,9 @@ Keep watchdog health criteria and dwell unchanged. Match buffered registry outpu
 
 ## 6. Single-level tiled 2D color copies
 
-**Accepted.** SDMA7 can copy uncompressed color between buffers and tiled surfaces. Direct tiled-to-tiled copies require matching layouts and formats, distinct addresses, and origins and extents aligned to the 256-byte microtile. Both addresses include the surface tile XOR.
+**Superseded for the native backend.** All buffer and texture copies inside a command buffer are compute dispatches, linear surfaces included, and small or interleaved buffer copies are too. Work on the DMA engine cannot be ordered against the other queues on the GPU, so each switch blocked the CPU until the previous engine was idle. On an RX 9060 XT, a command buffer alternating 60 dispatches and copies went from 7.7 ms to 1.4 ms for buffers and from 3.5 ms to 0.6 ms for textures. The DMA engine is kept for large copies in command buffers without other GPU work, and for uploads outside command buffers. The text below describes the earlier choice.
+
+**Previously accepted.** SDMA7 can copy uncompressed color between buffers and tiled surfaces. Direct tiled-to-tiled copies require matching layouts and formats, distinct addresses, and origins and extents aligned to the 256-byte microtile. Both addresses include the surface tile XOR.
 
 For DCC color and unaligned regions, use compute with unsigned views of the same element size. This preserves the source bits across normalized and floating-point formats. Keep the descriptor storage alive until the submission retires. A linear byte copy would ignore the tile layout and compression state.
 
