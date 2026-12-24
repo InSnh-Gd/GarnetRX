@@ -10,11 +10,14 @@
  * bytecode converter, and zero fake-success stubs: unimplemented Metal
  * selectors fail closed with UNSUPPORTED telemetry.
  */
+#import "gm_native_objc_gl.h"
+#import "gm_native_system.h"
 #import "gm_native_objc_reflection.h"
 #import "gm_native_objc_shell.h"
 #include "../../garnet-fx/garnet_fx_config_pure.h"
 #import "gm_native_objc_fx.h"
 #import <objc/message.h>
+#import <IOKit/IOKitLib.h>
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_compiler.h"
 #import "gm_native_objc_counters.h"
@@ -242,12 +245,24 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 }
 
 - (nullable instancetype)initLiveWithError:(NSError * _Nullable * _Nullable)error {
-    self = [super init];
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("GarnetAccelerator"));
+    self = [self initWithAcceleratorPort:service error:error];
+    if (service) IOObjectRelease(service);
+    return self;
+}
+
+- (nullable instancetype)initWithAcceleratorPort:(uint32_t)port error:(NSError * _Nullable * _Nullable)error {
+    self = port ? [super initWithAcceleratorPort:port] : nil;
     if (!self) {
         if (error) {
             *error = make_native_error(GMNativeMetalErrorInitFailed,
                                        @"failed to allocate GarnetDevice");
         }
+        return nil;
+    }
+
+    if (!gm_native_kernel_compatible(port)) {
+        if (error) *error = make_native_error(GMNativeMetalErrorInitFailed, @"the kernel driver is too old");
         return nil;
     }
 
@@ -280,13 +295,17 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
     if (!_deviceName) {
         _deviceName = @"Garnet Native GFX12";
     }
-    const gm_native_gpu_profile_t &prof = core->runner->gpu_profile();
-    _registryID = (static_cast<uint64_t>(prof.gc_version) << 16) |
-                  (static_cast<uint64_t>(prof.num_se) << 8) |
-                  static_cast<uint64_t>(prof.num_cu);
+    /* Display, video and shared texture code finds the GPU through this registry entry. */
+    (void)IORegistryEntryGetRegistryEntryID(port, &_registryID);
     _core = std::move(core);
     _ready = YES;
+    /* The inherited limit and feature tables are filled from the queries this class answers. */
+    for (const char *name : {"initGPUFamilySupport", "initLimits", "initFeatureQueries"}) {
+        SEL sel = sel_registerName(name);
+        if ([self respondsToSelector:sel]) reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(self, sel);
+    }
     gm_native_fx_install_hooks();
+    gm_native_system_attach(port);
     return self;
 }
 
@@ -468,7 +487,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 - (NSUInteger)currentAllocatedSize {
     if (!_core || !_ready) return 0u;
     std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-    return _core->runner ? static_cast<NSUInteger>(_core->runner->current_allocated_bytes()) : 0u;
+    return _core->runner ? static_cast<NSUInteger>(_core->runner->client_resource_bytes()) : 0u;
 }
 
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
@@ -1374,6 +1393,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
 
 - (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
                                              error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
     if (!_core || !_ready) {
         if (error) {
             *error = make_native_error(GMNativeMetalErrorInitFailed,
@@ -1422,6 +1442,13 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
 - (nullable id)newTextureWithDescriptor:(id)descriptor {
     if (!_core || !_ready) {
         return nil;
+    }
+    /* Placement sparse textures (Metal 4) are unbacked until a queue maps heap tiles. */
+    if ([descriptor respondsToSelector:@selector(placementSparsePageSize)]) {
+        const NSInteger page = [[descriptor valueForKey:@"placementSparsePageSize"] integerValue];
+        if (page)
+            return [[GarnetNativeTexture alloc] initSparseWithCore:_core device:self descriptor:descriptor
+                                                              heap:nil pageSize:page error:nil];
     }
     return [[GarnetNativeTexture alloc] initWithCore:_core
                                               device:self
@@ -1472,6 +1499,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
         }
         return nil;
     }
+    descriptor = gm::native::mtl::own_render_descriptor(self, descriptor);
     if ([descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]]) {
         auto *rpd = static_cast<MTLRenderPipelineDescriptor *>(descriptor);
         if (!gm::native::mtl::validate_tess_render_descriptor(
@@ -1522,6 +1550,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
     if (error) {
         *error = nil;
     }
+    descriptor = gm::native::mtl::own_render_descriptor(self, descriptor);
     if (options & kReflectionOptions) {
         id pso = [self newRenderPipelineStateWithDescriptor:descriptor options:(options & ~kReflectionOptions) reflection:nil error:error];
         if (!pso) return nil;
@@ -1980,6 +2009,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
 - (nullable id)newLibraryWithSource:(NSString *)source
                             options:(nullable id)options
                               error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
     return [self gmCompileLibraryWithSource:source options:options error:error];
 }
 

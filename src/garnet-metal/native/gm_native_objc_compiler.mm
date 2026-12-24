@@ -75,34 +75,15 @@ static id host_plugin_data(id, SEL) {
 static BOOL host_supports_family(id, SEL, NSInteger fam) {
     /* Used solely by Apple's MTLCompilerService frontend feature gating.
      * 5001 == MTLGPUFamilyMetal3 (macOS 13+). */
-    return (fam == 5001 || fam == MTLGPUFamilyMac2 || fam == 1001 || fam == 1002);
+    return (fam == 5001 || fam == MTLGPUFamilyMac1 || fam == MTLGPUFamilyMac2 || fam == 1001 || fam == 1002 ||
+            (fam >= MTLGPUFamilyCommon1 && fam <= MTLGPUFamilyCommon3));
 }
 
-static id get_or_create_compiler_instance(id hostSelf) {
-    static id sComp = nil;
-    static std::once_flag sOnce;
-    std::call_once(sOnce, [&]() {
-        Class compCls = NSClassFromString(@"MTLCompiler");
-        SEL initSel = sel_registerName(
-            "initWithTargetData:cacheUUID:pluginPath:device:compilerFlags:");
-        if (!compCls || ![compCls instancesRespondToSelector:initSel]) {
-            return;
-        }
-        uint8_t uuid[32] = {};
-        /* Deterministic cache UUID tagged for Garnet pure-native AIR frontend. */
-        static constexpr const char kTag[] = "GarnetPureNativeAIR-GFX12-v1";
-        std::memcpy(uuid, kTag, std::min<size_t>(sizeof(kTag) - 1u, sizeof(uuid)));
-        typedef id (*InitFn)(id, SEL, id, const void *, id, id, uint64_t);
-        sComp = ((InitFn)objc_msgSend)(
-            [compCls alloc], initSel,
-            @"air64_v28-apple-macosx26.0.0", uuid, @"", hostSelf, 0ull);
-    });
-    return sComp;
-}
+/* Metal fills its limits table from the legacy macOS feature sets, so without them every limit is 0. */
+static BOOL host_supports_feature_set(id, SEL, NSUInteger set) { return set >= 10000u && set <= 10005u; }
 
-static id host_compiler(id self, SEL) {
-    return get_or_create_compiler_instance(self);
-}
+/* Reflection only: a backend request would send this machine's compiler service work it cannot do. */
+static id host_compiler(id, SEL) { return gm::native::mtl::reflection_compiler(); }
 
 static id get_or_create_msl_compiler_host(NSError * _Nullable * _Nullable error) {
     static id sHost = nil;
@@ -144,6 +125,8 @@ static id get_or_create_msl_compiler_host(NSError * _Nullable * _Nullable error)
                         (IMP)host_plugin_data, "@@:");
         class_addMethod(hostCls, sel_registerName("supportsFamily:"),
                         (IMP)host_supports_family, "c@:q");
+        for (const char *name : {"supportsFeatureSet:", "deviceSupportsFeatureSet:"})
+            class_addMethod(hostCls, sel_registerName(name), (IMP)host_supports_feature_set, "c@:Q");
         objc_registerClassPair(hostCls);
     }
 
@@ -169,21 +152,12 @@ static id get_or_create_msl_compiler_host(NSError * _Nullable * _Nullable error)
         }
         return nil;
     }
+    /* Metal fills these tables lazily on a normal device; the forwarded queries need them now. */
+    for (const char *name : {"initGPUFamilySupport", "initLimits", "initFeatureQueries"}) {
+        SEL sel = sel_registerName(name);
+        if ([sHost respondsToSelector:sel]) ((void (*)(id, SEL))objc_msgSend)(sHost, sel);
+    }
     return sHost;
-}
-
-/*
- * System frameworks ask a device for limits and capabilities through accessors that only Metal's own
- * base class has. This class does not derive from it, so such plain value queries go to the internal
- * host device, which Metal fills with the same data. Anything that returns objects stays unknown.
- */
-static bool is_host_value_query(SEL sel) {
-    Class host = NSClassFromString(@"MTLIOAccelDevice");
-    Method m = host ? class_getInstanceMethod(host, sel) : nullptr;
-    if (!m || class_getInstanceMethod(NSObject.class, sel)) return false;
-    char ret[8] = {};
-    method_getReturnType(m, ret, sizeof(ret));
-    return std::strchr("cCsSiIlLqQfdB{", ret[0]) != nullptr || std::strncmp(ret, "r^", 2) == 0;
 }
 
 static NSData * _Nullable extract_air_data_from_apple_library(id appleLib) {
@@ -435,20 +409,16 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
  * ------------------------------------------------------------------------- */
 
 @implementation GarnetDevice (GarnetM5Compiler)
-- (BOOL)respondsToSelector:(SEL)sel {
-    return [super respondsToSelector:sel] || is_host_value_query(sel);
-}
-- (id)forwardingTargetForSelector:(SEL)sel {
-    return is_host_value_query(sel) ? get_or_create_msl_compiler_host(nil) : nil;
-}
+/* What Metal's own compiler client asks the device for. */
+- (uint64_t)featureProfile { return host_feature_profile(self, _cmd); }
+- (const void *)targetDeviceInfo { return host_target_device_info(self, _cmd); }
 
 - (nullable instancetype)init {
     return [self initLiveWithError:nil];
 }
 
 - (nullable instancetype)initWithAcceleratorPort:(uint32_t)port {
-    (void)port;
-    return [self initLiveWithError:nil];
+    return [self initWithAcceleratorPort:port error:nil];
 }
 
 - (nullable id)gmCompileLibraryWithSource:(NSString *)source

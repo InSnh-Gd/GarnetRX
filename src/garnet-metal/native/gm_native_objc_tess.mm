@@ -622,6 +622,18 @@ bool get_tess_pipeline_meta(GarnetNativeRenderPipelineState * _Nullable pso,
     st.factorInstanceStride = instanceStride;
 }
 
+- (NSArray *)gmSaveTessFactorBinding {
+    GarnetNativeTessEncoderState *st = get_tess_state(self);
+    return @[ st.factorBuffer ?: (id)[NSNull null], @(st.factorOffset), @(st.factorInstanceStride) ];
+}
+
+- (void)gmRestoreTessFactorBinding:(NSArray *)saved {
+    GarnetNativeTessEncoderState *st = get_tess_state(self);
+    st.factorBuffer = saved[0] == [NSNull null] ? nil : saved[0];
+    st.factorOffset = [saved[1] unsignedIntegerValue];
+    st.factorInstanceStride = [saved[2] unsignedIntegerValue];
+}
+
 - (void)setTessellationFactorScale:(float)scale {
     if ([self gmIsEnded]) return;
     GarnetNativeCommandBuffer *cb = [self gmCommandBuffer];

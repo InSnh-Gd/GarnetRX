@@ -5,11 +5,13 @@
  * gm_native_objc_command.mm - Pure-native Objective-C++ Metal command queue and
  * command buffer implementations over NativeComputeRunner and NativeGfxRunner.
  */
+#import "gm_native_objc_gl.h"
 #import "gm_native_objc_objects_internal.h"
 #import "gm_native_objc_resource.h"
 #import "gm_native_objc_counters.h"
 #import "gm_native_objc_drawable.h"
 #import "gm_native_objc_heap.h"
+#import "gm_native_objc_mtl4.h"
 #import "gm_native_objc_render.h"
 #import "gm_native_objc_residency.h"
 #import "gm_native_objc_rt.h"
@@ -227,6 +229,7 @@ static std::unordered_set<const void *> g_liveCommandBuffers;
 
 /* Views share their storage with the texture or buffer they were made from. */
 static const void *gm_resource_root(id obj) {
+    if ([obj isKindOfClass:GarnetNativeTensor.class]) obj = static_cast<GarnetNativeTensor *>(obj).gmBacking;
     while ([obj isKindOfClass:GarnetNativeTexture.class]) {
         GarnetNativeTexture *tex = static_cast<GarnetNativeTexture *>(obj);
         id next = tex.parentTexture ?: tex.buffer;
@@ -296,6 +299,7 @@ static const void *gm_resource_root(id obj) {
     dispatch_queue_attr_t retireAttr =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, retireQos, 0);
     _retireQueue = dispatch_queue_create("org.garnet.metal.native.retire", retireAttr);
+    gm::native::mtl::track_queue(self);
     return self;
 }
 
@@ -615,7 +619,6 @@ static const void *gm_resource_root(id obj) {
             for (id r : d.retainedBuffers) add(r);
             for (id r : d.textures) add(r);
             for (id r : d.writtenTextures) add(r);
-            for (id r : d.sparseTextures) add(r);
         }
         for (const auto &cp : b.copies) {
             add(cp.srcBuf);
@@ -1391,11 +1394,9 @@ static const void *gm_resource_root(id obj) {
         std::lock_guard<std::mutex> lock(_stateMutex);
         _error = err;
         _status = err ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
-        _scheduled = YES;
         const double now = CACurrentMediaTime();
         if (_gpuStartTime.load() == 0.0) _gpuStartTime.store(now);
         _gpuEndTime.store(std::max(now, _gpuStartTime.load()));
-        schedHandlers.swap(_scheduledHandlers);
         leftover.swap(_batches);
         drawables.swap(_pendingDrawables);
     }
@@ -1403,6 +1404,15 @@ static const void *gm_resource_root(id obj) {
     /* Post-retire hooks (IOSurface write-back, async arena lease recycle/quarantine) run after
      * gmWaitTickets: and before any scheduled handler still pending, presentation or release. */
     [self gmRunPostRetireCallbacks:(!_retirementUnconfirmed)];
+
+    /* Written IOSurfaces hold the frame now: waitUntilScheduled returns here, without waiting for
+     * the client's completion queue. */
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _scheduled = YES;
+        schedHandlers.swap(_scheduledHandlers);
+    }
+    _stateCV.notify_all();
 
     for (auto &sfn : schedHandlers) {
         if (sfn) {
@@ -1582,6 +1592,7 @@ static const void *gm_resource_root(id obj) {
 }
 
 - (NSError * _Nullable)gmSubmitBatches:(gm::native::mtl::PendingAsyncCompletion &)outPending {
+    const SurfaceWriteOwner surfaceOwner((__bridge const void *)self);
     outPending = {};
     std::vector<gm::native::mtl::ExecBatch> work;
     // The submit queue is the sole writer until completion polling starts.
@@ -1934,7 +1945,6 @@ static const void *gm_resource_root(id obj) {
             kernels.resize(batch.dispatches.size());
             partialKernels.resize(batch.dispatches.size());
             bool anyPartial = false;
-            std::vector<GarnetNativeSparseTexture *> sparseTextures;
 
             for (size_t i = 0; i < batch.dispatches.size(); ++i) {
                 const auto &item = batch.dispatches[i];
@@ -1943,10 +1953,6 @@ static const void *gm_resource_root(id obj) {
                     retainObj(rb);
                 }
                 for (GarnetNativeTexture *tex : item.textures) {
-                    retainObj(tex);
-                }
-                for (auto tex : item.sparseTextures) {
-                    sparseTextures.push_back(tex);
                     retainObj(tex);
                 }
                 if (item.hasPrebuiltKernel) {
@@ -2150,8 +2156,7 @@ static const void *gm_resource_root(id obj) {
                 std::lock_guard<std::mutex> runLock(_core->runnerMutex);
                 return _core->runner->run_dispatches_async(specs, opts, seq);
             };
-            res = sparseTextures.empty() ? submit() :
-                gm::native::mtl::submit_sparse_images(sparseTextures, submit, seq);
+            res = submit();
             recordTicket(gm::native::PendingGpuEngine::Compute, seq, 0ull, res);
             if (!res.ok) {
                 NSError *ret = gm::native::mtl::make_native_objc_error(
@@ -2176,10 +2181,14 @@ static const void *gm_resource_root(id obj) {
                     std::getenv("GARNET_NATIVE_COMPUTE_BLIT_MIN_BYTES"));
 
             const gm::native::NativeCompiledKernel *metaCopyKernel = nullptr;
-            if (cbCfg.enabled) {
+            /* Sparse buffers always use the shader path: it goes through the PRT mappings. */
+            const auto computeCopy = [&](const gm::native::mtl::BlitCopyItem &c) {
+                return c.sparse || gm_native_blit_use_compute_copy(&cbCfg, c.srcVA, c.dstVA, c.size);
+            };
+            {
                 bool anyEligible = false;
                 for (const auto &c : batch.copies) {
-                    if (gm_native_blit_use_compute_copy(&cbCfg, c.srcVA, c.dstVA, c.size)) {
+                    if (computeCopy(c)) {
                         anyEligible = true;
                         break;
                     }
@@ -2295,17 +2304,10 @@ static const void *gm_resource_root(id obj) {
             const size_t totalCopies = batch.copies.size();
             size_t ci = 0u;
             while (ci < totalCopies) {
-                const bool useCompute =
-                    (metaCopyKernel != nullptr) &&
-                    gm_native_blit_use_compute_copy(
-                        &cbCfg, batch.copies[ci].srcVA, batch.copies[ci].dstVA, batch.copies[ci].size);
+                const bool useCompute = (metaCopyKernel != nullptr) && computeCopy(batch.copies[ci]);
                 size_t runEnd = ci + 1u;
                 while (runEnd < totalCopies) {
-                    const bool nextCompute =
-                        (metaCopyKernel != nullptr) &&
-                        gm_native_blit_use_compute_copy(
-                            &cbCfg, batch.copies[runEnd].srcVA, batch.copies[runEnd].dstVA,
-                            batch.copies[runEnd].size);
+                    const bool nextCompute = (metaCopyKernel != nullptr) && computeCopy(batch.copies[runEnd]);
                     if (nextCompute != useCompute) break;
                     ++runEnd;
                 }
@@ -2415,10 +2417,13 @@ static const void *gm_resource_root(id obj) {
                     std::getenv("GARNET_NATIVE_COMPUTE_BLIT_MIN_BYTES"));
 
             const gm::native::NativeCompiledKernel *metaFillKernel = nullptr;
-            if (cbCfg.enabled) {
+            const auto computeFill = [&](const gm::native::mtl::BlitFillItem &f) {
+                return f.sparse || gm_native_blit_use_compute_fill(&cbCfg, f.dstVA, f.size);
+            };
+            {
                 bool anyEligible = false;
                 for (const auto &f : batch.fills) {
-                    if (gm_native_blit_use_compute_fill(&cbCfg, f.dstVA, f.size)) {
+                    if (computeFill(f)) {
                         anyEligible = true;
                         break;
                     }
@@ -2536,12 +2541,12 @@ static const void *gm_resource_root(id obj) {
             while (fi < totalFills) {
                 const bool useCompute =
                     (metaFillKernel != nullptr) &&
-                    gm_native_blit_use_compute_fill(&cbCfg, batch.fills[fi].dstVA, batch.fills[fi].size);
+                    computeFill(batch.fills[fi]);
                 size_t runEnd = fi + 1u;
                 while (runEnd < totalFills) {
                     const bool nextCompute =
                         (metaFillKernel != nullptr) &&
-                        gm_native_blit_use_compute_fill(&cbCfg, batch.fills[runEnd].dstVA, batch.fills[runEnd].size);
+                        computeFill(batch.fills[runEnd]);
                     if (nextCompute != useCompute) break;
                     ++runEnd;
                 }

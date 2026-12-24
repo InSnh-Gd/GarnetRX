@@ -989,7 +989,10 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     objIn.max_output_vertices = _maxOutputVerts;
     objIn.max_output_primitives = _maxOutputPrims;
     objIn.mesh_lds_bytes = _meshLdsBytes;
-    if (!gm::native::mesh::validate_mesh_object_pipeline_desc(objIn, verr)) {
+    if (!gm::native::mesh::validate_mesh_object_pipeline_desc(objIn, verr) ||
+        (gFrag && !gm::native::render_detail::color_inputs_bindable(
+                      fragNir0.meta.fb_fetch_mask, [descriptor performSelector:@selector(colorAttachments)],
+                      false, verr))) {
         if (objNir.nir) ralloc_free(objNir.nir);
         ralloc_free(meshNir0.nir);
         if (meshNir1.nir) ralloc_free(meshNir1.nir);

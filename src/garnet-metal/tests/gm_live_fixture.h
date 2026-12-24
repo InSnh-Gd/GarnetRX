@@ -10,6 +10,14 @@
 #include <string.h>
 
 static inline id<MTLDevice> gm_live_device(void) {
+    /* Test the bundle that was built, not the installed one. */
+    const char *path = getenv("GARNET_TEST_BUNDLE");
+    if (path) {
+        NSBundle *bundle = [NSBundle bundleWithPath:@(path)];
+        id<MTLDevice> device = [bundle load] ? [[bundle classNamed:@"GarnetDevice"] new] : nil;
+        if (!device) fprintf(stderr, "FAIL cannot open the device of %s\n", path);
+        return device;
+    }
     NSArray<id<MTLDevice>> *list = MTLCopyAllDevices();
     for (id<MTLDevice> cand in list) {
         NSString *nm = cand.name;

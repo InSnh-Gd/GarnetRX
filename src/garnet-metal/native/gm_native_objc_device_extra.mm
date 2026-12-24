@@ -85,12 +85,11 @@ __attribute__((visibility("hidden")))
     return nil;
 }
 
-/* Sparse buffers have no page mapping support; only textures can be placement sparse. */
 - (id)newBufferWithLength:(NSUInteger)length
                   options:(MTLResourceOptions)options
   placementSparsePageSize:(NSInteger)pageSize {
-    NSLog(@"GarnetNative: placement sparse buffers are not supported");
-    return nil;
+    return [[GarnetNativeBuffer alloc] initSparseWithCore:[self gmDeviceCore] device:self length:length
+                                                  options:options pageSize:pageSize];
 }
 
 @end

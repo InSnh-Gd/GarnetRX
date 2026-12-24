@@ -1605,6 +1605,33 @@ bool encode_clear_color_pixel(uint32_t mtl_pixel_format,
     }
 }
 
+bool clear_color_shader_words(uint32_t mtl_pixel_format, double r, double g, double b, double a, uint32_t out[4]) {
+    const MtlFormatTraits *t = lookup_mtl_format_traits(mtl_pixel_format);
+    if (!t || !t->is_integer) {
+        const float v[4] = {static_cast<float>(r), static_cast<float>(g), static_cast<float>(b), static_cast<float>(a)};
+        std::memcpy(out, v, sizeof(v));
+        return true;
+    }
+    uint8_t px[16] = {};
+    uint32_t bpe = 0u;
+    if (!encode_clear_color_pixel(mtl_pixel_format, r, g, b, a, px, bpe) || !t->channels) return false;
+    std::memset(out, 0, 4u * sizeof(uint32_t));
+    if (mtl_pixel_format == 91u) { /* RGB10A2Uint */
+        uint32_t v = 0u;
+        std::memcpy(&v, px, 4u);
+        for (uint32_t c = 0u; c < 4u; ++c) out[c] = (v >> (c * 10u)) & (c == 3u ? 3u : 1023u);
+        return true;
+    }
+    const uint32_t bytes = bpe / t->channels;
+    const bool is_signed = mtl_pixel_format % 10u == 4u; /* 14, 24, ... 124; the Uint twins end in 3 */
+    for (uint32_t c = 0u; c < t->channels && c < 4u; ++c) {
+        std::memcpy(&out[c], px + c * bytes, bytes);
+        const uint32_t shift = 32u - bytes * 8u;
+        if (is_signed && shift) out[c] = static_cast<uint32_t>(static_cast<int32_t>(out[c] << shift) >> shift);
+    }
+    return true;
+}
+
 bool clear_linear_surface_cpu(void *tex_base,
                               const LinearMipLevelLayout &mip,
                               uint32_t slice_index,
@@ -2054,6 +2081,10 @@ MtlStatus validate_tex_tex_copy(const ValidatedTexDesc &src,
     }
     if (src.bpe != dst.bpe || src.blk_w != dst.blk_w || src.blk_h != dst.blk_h) {
         out_error = "texture-to-texture copy requires matching texel/block byte size";
+        return MtlStatus::InvalidArgument;
+    }
+    if (src.sample_count != dst.sample_count) {
+        out_error = "texture-to-texture copy requires equal sample counts";
         return MtlStatus::InvalidArgument;
     }
     if (src_level >= src.mipmap_levels || dst_level >= dst.mipmap_levels ||

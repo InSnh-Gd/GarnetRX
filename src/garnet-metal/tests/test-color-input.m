@@ -147,6 +147,16 @@ int main(int argc, const char **argv) {
             if (((const float *)out.contents)[i] != 4 * (i % 4 + 1))
                 FAIL("pixel %d sample %d is %g", i / 4, i % 4, ((const float *)out.contents)[i]);
 
+        /* An input without its color attachment has nothing to read: no pipeline. */
+        MTLRenderPipelineDescriptor *nd = [MTLRenderPipelineDescriptor new];
+        nd.vertexFunction = [lib newFunctionWithName:@"full"];
+        nd.fragmentFunction = [lib newFunctionWithName:@"step"];
+        nd.colorAttachments[0].pixelFormat = a.pixelFormat;
+        nd.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+        error = nil;
+        if ([dev newRenderPipelineStateWithDescriptor:nd error:&error] || !error)
+            FAIL("a pipeline reads color 1 without having it");
+
         /* Layered passes are refused: the input would come from the first layer only. */
         rp.colorAttachments[0].texture = b;
         rp.colorAttachments[0].level = 0;

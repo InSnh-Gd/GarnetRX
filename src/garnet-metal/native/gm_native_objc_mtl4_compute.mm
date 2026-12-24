@@ -431,23 +431,4 @@ API_AVAILABLE(macos(26.0))
 }
 - (void)signalDrawable:(id)drawable { [self gmCheckDrawable:drawable]; }
 - (void)waitForDrawable:(id)drawable { [self gmCheckDrawable:drawable]; }
-
-/* The device creates no sparse buffers and its sparse heap cannot alias pages between
- * textures, so these cannot be carried out. */
-- (void)updateBufferMappings:(id)buffer heap:(nullable id)heap
-                  operations:(const void *)operations count:(NSUInteger)count {
-    (void)buffer; (void)heap; (void)operations;
-    if (count) [NSException raise:NSInvalidArgumentException format:@"sparse buffers are not supported"];
-}
-- (void)copyBufferMappingsFromBuffer:(id)source toBuffer:(id)destination
-                          operations:(const void *)operations count:(NSUInteger)count {
-    (void)source; (void)destination; (void)operations;
-    if (count) [NSException raise:NSInvalidArgumentException format:@"sparse buffers are not supported"];
-}
-- (void)copyTextureMappingsFromTexture:(id)source toTexture:(id)destination
-                            operations:(const void *)operations count:(NSUInteger)count {
-    (void)source; (void)destination; (void)operations;
-    if (count) [NSException raise:NSInvalidArgumentException
-                           format:@"copying sparse texture mappings is not supported"];
-}
 @end

@@ -175,7 +175,6 @@ __attribute__((constructor)) static void gm_native_declare_classes(void) {
             {"GarnetDevice", "MTLDevice MTLDeviceSPI", false},
             {"GarnetNativeBuffer", "MTLBuffer MTLBufferSPI MTLResource MTLResourceSPI MTLAllocation", true},
             {"GarnetNativeTexture", "MTLTexture MTLTextureSPI MTLResource MTLResourceSPI MTLAllocation", true},
-            {"GarnetNativeSparseTexture", "MTLTexture MTLTextureSPI MTLResource MTLResourceSPI MTLAllocation", true},
             {"GarnetNativeTensor", "MTLTensor MTLResource MTLAllocation", true},
             {"GarnetNativeAccelerationStructure", "MTLAccelerationStructure MTLResource MTLAllocation", true},
             {"GarnetNativeVisibleFunctionTable", "MTLVisibleFunctionTable MTLResource MTLAllocation", true},

@@ -1,0 +1,70 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_gfx_icb.h - Register state block of one pipeline for indirect
+ * command buffer execution: the same encoder calls a normal draw makes,
+ * recorded into memory so the expander can copy it into each command.
+ */
+#ifndef GARNET_METAL_NATIVE_GM_NATIVE_GFX_ICB_H
+#define GARNET_METAL_NATIVE_GM_NATIVE_GFX_ICB_H
+
+#include "gm_native_gfx_state.h"
+
+#include <memory>
+#include <vector>
+
+namespace gm::native {
+
+struct GfxIcbStateBlock {
+    std::vector<uint32_t> dwords; /* barrier_dw of barrier PM4, then state_dw of registers */
+    uint32_t barrier_dw = 0u;
+    uint32_t state_dw = 0u;
+    bool post_draw_bop = false;
+};
+
+/* live is the pass encoder at the point of execution; it is not modified. */
+inline bool build_gfx_icb_state_block(const gm_native_gfx_encoder_t &live,
+                                      const gm_native_gfx_pipeline_state_t &pipeline,
+                                      const gm_native_gfx_pso_pm4_chunk_t *baked,
+                                      const gm_native_gfx_raster_state_t &raster,
+                                      const gm_native_gfx_depth_stencil_state_t &depth_stencil,
+                                      const gm_native_gfx_blend_state_t *blends,
+                                      GfxIcbStateBlock &out) {
+    constexpr uint32_t kCapDw = 2048u;
+    std::vector<uint32_t> buf(kCapDw);
+    auto chain = std::make_unique<gm_native_gfx_ib_chain_t>();
+    gm_native_gfx_ib_chain_init(chain.get(), 0u);
+    if (!gm_native_gfx_ib_chain_add_chunk(chain.get(), buf.data(), 0x1000ull, kCapDw))
+        return false;
+    if (!gm_native_gfx_emit_barrier(chain.get(), GM_NATIVE_BARRIER_L0_COHERENT, false, false, false))
+        return false;
+    out.barrier_dw = chain->chunks[0].len_dw;
+
+    auto enc = std::make_unique<gm_native_gfx_encoder_t>(live);
+    enc->chain = chain.get();
+    enc->hazard = nullptr;
+    enc->enable_shadow = false;
+    enc->batch_depth = 0u;
+    gm_native_gfx_encoder_reset_shadow(enc.get());
+    const bool ok =
+        gm_native_gfx_encoder_set_raster_state(enc.get(), &raster) &&
+        gm_native_gfx_encoder_set_depth_stencil_state(enc.get(), &depth_stencil) &&
+        ((baked && baked->valid)
+             ? gm_native_gfx_encoder_bind_baked_pipeline(enc.get(), &pipeline, baked)
+             : gm_native_gfx_encoder_set_pipeline(enc.get(), &pipeline)) &&
+        gm_native_gfx_encoder_set_blend_states(enc.get(), blends, enc->pass_color_enable_mask) &&
+        gm_native_gfx_encoder_flush_pending(enc.get());
+    if (!ok || chain->overflowed || chain->active_chunk != 0u)
+        return false;
+    out.state_dw = chain->chunks[0].len_dw - out.barrier_dw;
+    out.dwords.assign(buf.begin(), buf.begin() + chain->chunks[0].len_dw);
+    out.post_draw_bop =
+        (enc->wa.hiz_wa == GM_NATIVE_GFX12_HIZ_WA_PARTIAL && enc->pass_has_hiz) ||
+        (enc->wa.has_vrs_export_bug && enc->pass_pipeline_exports_vrs);
+    return true;
+}
+
+} // namespace gm::native
+
+#endif

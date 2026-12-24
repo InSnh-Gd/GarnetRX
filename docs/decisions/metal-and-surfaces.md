@@ -198,6 +198,10 @@ Emit the sample radius alongside the sample locations in the render pass state. 
 - **Evidence**: Linux ASan+UBSan offline suites (`test_native_m3_counters` 7/7, `test_native_runner_shutdown` 91/91, `test-counters-amp` PASS) and isolated RX 9060 XT Release run (`METAL3_COUNTERS_AMP_PASS counters=1 amp_views=1`, zero faults/VM errors, zero `libvulkan_radeon`/`libgarnet_m2vrt` deps, zero SPIR-V violations).
 - **Superseded / follow-up cleanup**: `src/garnet-metal/native/gm_native_objc_mtl4.mm` still writes CPU `CACurrentMediaTime()` into `GarnetNativeMTL4CounterHeap` (around line 1264); it MUST NOT be reused by `MTLCounterSampleBuffer` and is slated to be replaced with the same GPU `RELEASE_MEM(TIMESTAMP)` seam or fail-closed. Mid-pass render `startOfFragment`/`endOfVertex` currently map to pass-boundary timestamps until render passes split mid-pass submissions.
 
+## OpenGL and system integration in the native backend
+
+The system OpenGL renderer hands over shaders in a private form that only macOS's own GPU compiler turns into AIR. The native backend loads that system library on first use, as the older backend does, and compiles the resulting AIR itself. The bundle gate accepts this one exact path as a string; linking or bundling LLVM still fails. The GL surface bridge and the shader conversion live in headers shared by both backends. Video codecs open their own Vulkan video device, because the native backend has none to share.
+
 ## Change Log
 - `2026-12-22`: Implemented archive-driven sparse RADV Darwin entrypoint tables (`LC_DYLD_CHAINED_FIXUPS`, `-Wl,-undefined,dynamic_lookup` removed) and GarnetMetal cold-start fixes (`LC_UUID`, single pipecache load, lazy pretranslate worker spawn).
 - `2026-12-10`: Initial functional-domain consolidation (`b10f3daf`, `4fe4768d`, `baf78041`, `47d6c187`, `180cc044`, `0ba0ba4e`, `3ced94ac`, Mesa `547855b0870`).

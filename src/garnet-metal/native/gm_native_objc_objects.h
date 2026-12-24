@@ -39,6 +39,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace gm::native::mtl {
+struct SparseResource;
+}
+
 NS_ASSUME_NONNULL_BEGIN
 
 #define GM_NATIVE_METAL_ERROR_DOMAIN_INTERNAL @"org.garnet.metal.native"
@@ -50,6 +54,8 @@ class NativeIsaDiskCache;
 class Nmairpk1Reader;
 class NativePretranslatePool;
 }
+
+@class GarnetNativeRenderPipelineState;
 
 namespace gm::native::mtl {
 
@@ -74,6 +80,16 @@ struct CachedMetaGfxPipeline {
     uint8_t fs_inline_count = 0u;
     uint8_t fs_inline_slots[5] = {};
     bool valid = false;
+};
+
+/* Pipelines that render ICB commands can name. An id is the index here; GPU
+ * encoders see it through a 64-byte record whose dword 15 holds it. */
+struct RenderIcbRegistry {
+    std::mutex mutex; /* taken before runnerMutex */
+    std::vector<__weak GarnetNativeRenderPipelineState *> pipelines;
+    gm::native::NativeBuffer handles = {};
+    gm::native::NativeCompiledKernel expander = {};
+    bool expanderReady = false;
 };
 
 struct GarnetDeviceCore {
@@ -131,6 +147,7 @@ struct GarnetDeviceCore {
     uint32_t icbMaxScratchBytesPerWave = 0u;
     gm::native::NativeCompiledKernel icbExpandKernel = {};
     bool icbExpandKernelReady = false;
+    RenderIcbRegistry renderIcb;
 
     /* Base type for render-encoder flat pool recycling held under gfxMutex. */
     struct RecycledRenderPoolsHolder {
@@ -228,6 +245,13 @@ __attribute__((visibility("hidden")))
                                 bytes:(nullable const void *)bytes
                               options:(MTLResourceOptions)options
                                 error:(NSError * _Nullable * _Nullable)error;
+
+- (nullable instancetype)initSparseWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                                     device:(GarnetDevice *)device
+                                     length:(NSUInteger)length
+                                    options:(MTLResourceOptions)options
+                                   pageSize:(NSInteger)pageSize;
+- (std::shared_ptr<gm::native::mtl::SparseResource>)gmSparse;
 
 - (nullable instancetype)initWithHeap:(GarnetNativeHeap *)heap
                                  core:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core

@@ -34,11 +34,22 @@ __attribute__((visibility("hidden")))
 - (uint32_t)gmCommandTypes;
 - (uint32_t)gmMaxCommandCount;
 - (uint32_t)gmMaxKernelBufferBindCount;
+- (uint32_t)gmMaxVertexBufferBindCount;
+- (uint32_t)gmMaxFragmentBufferBindCount;
+/* Above 65536 commands the slots live in host memory and are copied per execution. */
+- (BOOL)gmIsSparse;
+- (void)gmCopySparseSlots:(NSRange)range to:(void *)destination;
 - (uint32_t)gmSlotStrideBytes;
 - (BOOL)gmInheritPipelineState;
 - (BOOL)gmInheritBuffers;
 - (uint64_t)rdna4ICBCPUReadbackCount;
 - (nullable void *)gmCpuSlotAtIndex:(NSUInteger)index;
+/* CPU-recorded draws whose buffers a slot's addresses cannot carry: patch draws,
+ * and indexed draws of buffers that also take patch commands. */
+- (void)gmSetRecordedDraw:(nullable id)draw atIndex:(NSUInteger)index;
+- (nullable id)gmRecordedDrawAtIndex:(NSUInteger)index;
+- (BOOL)gmHasRecordedPatches;
+- (void)resetWithRange:(NSRange)range;
 - (void)gmRecordDeferredError:(NSError *)error;
 - (nullable NSError *)gmDeferredError;
 

@@ -48,7 +48,7 @@ static NSString *const kBarySrc =
     @"};\n"
     @"struct FSIn {\n"
     @"    float4 pos [[position]];\n"
-    @"    interpolant<float3, interpolation::perspective> attr;\n"
+    @"    interpolant<float3, interpolation::perspective> attr [[user(locn0)]];\n"
     @"};\n"
     @"vertex VSOut vs_bary(uint vid [[vertex_id]]) {\n"
     @"    float2 p[3] = { float2(-1,-1), float2(1,-1), float2(-1,1) };\n"

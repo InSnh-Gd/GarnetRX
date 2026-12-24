@@ -23,12 +23,23 @@
 #include <cstdint>
 #include <memory>
 
+namespace gm::native::mtl {
+struct SparseResource;
+}
+
 NS_ASSUME_NONNULL_BEGIN
 
 @class GarnetNativeTexture;
 @class GarnetNativeSamplerState;
 @class GarnetNativeDepthStencilState;
 @class GarnetNativeHeap;
+
+/* Names the command buffer whose GPU writes to shared surfaces this thread is submitting. */
+struct SurfaceWriteOwner {
+    explicit SurfaceWriteOwner(const void *owner);
+    ~SurfaceWriteOwner();
+    const void *previous;
+};
 
 __attribute__((visibility("hidden")))
 @interface GarnetNativeTexture : NSObject
@@ -160,6 +171,16 @@ __attribute__((visibility("hidden")))
 - (const gm::native::mtl::LinearTexLayout &)gmLinearLayout;
 - (const gm::native::NativeSurfaceLayout &)gmSurfaceLayout;
 - (const gm::native::IoSurfaceImportPlan &)gmIoSurfacePlan;
+/* Sparse storage; null for ordinary textures. */
+- (nullable instancetype)initSparseWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                                     device:(GarnetDevice *)device
+                                 descriptor:(MTLTextureDescriptor *)descriptor
+                                       heap:(nullable GarnetNativeHeap *)heap
+                                   pageSize:(NSUInteger)pageSize
+                                      error:(NSError * _Nullable * _Nullable)error;
+- (std::shared_ptr<gm::native::mtl::SparseResource>)gmSparse;
+@property (nonatomic, readonly) BOOL isSparse;
+
 - (BOOL)gmBuildSqImgRsrc:(uint32_t *)outDesc8
                    error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmBuildAttachmentRsrc:(uint32_t *)outDesc8 level:(uint32_t)level slice:(uint32_t)slice;

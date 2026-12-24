@@ -762,6 +762,7 @@ native_m4a_icb_test = executable(
   files(
     '../../src/garnet-metal/tests/test_native_m4a_icb.cpp',
     '../../src/garnet-metal/native/gm_native_icb.cpp',
+    '../../src/garnet-metal/native/gm_native_icb_draw.cpp',
     '../../src/garnet-metal/native/gm_native_nir_bundle.cpp',
   ),
   include_directories: [inc_garnet_metal, inc_emu_rdna4],
@@ -1185,3 +1186,17 @@ if has_vulkan_headers
   )
   test('test-core-issue21-metal', issue21_metal_core_test, suite: ['host', 'metal', 'v030'])
 endif
+
+native_sparse_pages_test = executable(
+  'garnet-native-sparse-pages-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_sparse_pages.cpp',
+    '../../src/garnet-metal/native/gm_native_sparse_pages.cpp',
+    '../../src/garnet-metal/native/gm_native_sparse_prt.cpp',
+  ),
+  include_directories: [inc_garnet_metal, inc_emu_rdna4],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  link_with: [emu_rdna4_lib],
+)
+test('native-sparse-pages', native_sparse_pages_test, suite: ['host', 'metal', 'native'])

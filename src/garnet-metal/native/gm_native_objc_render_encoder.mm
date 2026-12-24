@@ -17,6 +17,7 @@
 #import "gm_native_objc_tile.h"
 #import "gm_native_objc_vft.h"
 #import "gm_native_objc_render_encoder_internal.h"
+#import "gm_native_objc_icb_render.h"
 
 #include "gm_mesa_gfx_bridge.h"
 #include "gm_native_mem.h"
@@ -40,6 +41,7 @@ using gm::native::render_detail::kStageTableAllocBytes;
 using gm::native::render_detail::meta_to_gfx_pso;
 using gm::native::render_detail::populate_stage_table;
 using gm::native::render_detail::status_code;
+using gm::native::render_detail::write_color_inputs;
 using gm::native::render_detail::RecordedDraw;
 
 struct RenderArenaAllocCtx {
@@ -1001,8 +1003,6 @@ struct IoSurfaceWrites {
         ok = [(GarnetNativeBuffer *)resource device] == _device;
     } else if ([resource isKindOfClass:[GarnetNativeTexture class]]) {
         ok = [(GarnetNativeTexture *)resource device] == _device;
-    } else if ([resource isKindOfClass:[GarnetNativeSparseTexture class]]) {
-        ok = [(GarnetNativeSparseTexture *)resource device] == _device;
     } else if ([resource isKindOfClass:[GarnetNativeAccelerationStructure class]]) {
         ok = [(GarnetNativeAccelerationStructure *)resource device] == _device;
     }
@@ -1889,21 +1889,30 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 }
 
 - (void)executeCommandsInBuffer:(id)indirectCommandBuffer withRange:(NSRange)range {
-    (void)range;
-    if (_ended) return;
-    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-        5, @"render encoder cannot execute a compute indirect command buffer (or render ICB unsupported)")];
+    [self gmExecuteRenderIcb:indirectCommandBuffer
+                    location:range.location
+                      length:range.length
+                     rangeVA:0ull
+                 rangeBuffer:nil];
 }
 
 - (void)executeCommandsInBuffer:(id)indirectCommandBuffer
                  indirectBuffer:(id)indirectBuffer
              indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    (void)indirectCommandBuffer;
-    (void)indirectBuffer;
-    (void)indirectBufferOffset;
     if (_ended) return;
-    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-        5, @"render encoder cannot execute a compute indirect command buffer (or render ICB unsupported)")];
+    GarnetNativeBuffer *range = [indirectBuffer isKindOfClass:[GarnetNativeBuffer class]]
+                                    ? static_cast<GarnetNativeBuffer *>(indirectBuffer) : nil;
+    if (!range || (indirectBufferOffset & 3u) != 0u || range.length < 8u ||
+        indirectBufferOffset > range.length - 8u) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"executeCommandsInBuffer: invalid indirect range buffer or offset")];
+        return;
+    }
+    [self gmExecuteRenderIcb:indirectCommandBuffer
+                    location:0u
+                      length:0u
+                     rangeVA:[range gmBaseGpuVA] + indirectBufferOffset
+                 rangeBuffer:range];
 }
 
 - (void)endEncoding {
@@ -2000,6 +2009,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
 
     [self gmEncodePatchPrepasses];
+    /* Commands written earlier in this command buffer must have landed before the
+     * pass expands them: an external batch drains the pending work. */
+    if (pools && std::any_of(pools->draws.begin(), pools->draws.end(),
+                             [](const auto &rd) { return rd.icb != nullptr; })) {
+        [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable { return nil; }];
+    }
     [_cmdBuf gmAppendRenderPassBatch:^NSError * _Nullable (
                  const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
                  gm::native::mtl::RenderPassSubmitOut &submitOut) {
@@ -2109,7 +2124,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             } else if (draws[di].call.kind == gm::native::NativeGfxDrawKind::TileDispatch) {
                 hasRealDraw = true;
             } else if (!is_pseudo_draw_kind(draws[di].call.kind)) {
-                if (firstDrawIdx == draws.size()) {
+                if (firstDrawIdx == draws.size() && !draws[di].icb) {
                     firstDrawIdx = di;
                 }
                 hasRealDraw = true;
@@ -2418,10 +2433,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             float clearParams[36] = {}; /* 8 * float4 + float clear_depth + pad */
             for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
                 if ((gpuClearColorMask & (1u << i)) == 0u) continue;
-                clearParams[i * 4u + 0u] = static_cast<float>(colors[i].clearColor.red);
-                clearParams[i * 4u + 1u] = static_cast<float>(colors[i].clearColor.green);
-                clearParams[i * 4u + 2u] = static_cast<float>(colors[i].clearColor.blue);
-                clearParams[i * 4u + 3u] = static_cast<float>(colors[i].clearColor.alpha);
+                uint32_t words[4] = {};
+                const MTLClearColor &cc = colors[i].clearColor;
+                if (!gm::native::mtl::clear_color_shader_words(static_cast<uint32_t>(colors[i].texture.pixelFormat),
+                                                               cc.red, cc.green, cc.blue, cc.alpha, words))
+                    return gm::native::mtl::make_native_objc_error(1, @"clear color cannot be encoded for this format");
+                std::memcpy(&clearParams[i * 4u], words, sizeof(words));
             }
             clearParams[32u] = static_cast<float>(clearDepth);
 
@@ -2612,6 +2629,15 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 }
             }
 
+            /* Buffers the expanded commands read, alive until the pass completes. */
+            NSMutableArray *icbBuffers = [NSMutableArray array];
+            submitOut.retained_objects.push_back(icbBuffers);
+            if (std::any_of(draws.begin(), draws.end(), [](const auto &rd) { return rd.icb != nullptr; })) {
+                batchSpec.required_scratch_bytes_per_wave =
+                    std::max(batchSpec.required_scratch_bytes_per_wave,
+                             gm::native::mtl::render_icb_max_scratch(*core));
+            }
+
             auto pipeKeyFor = [](const RecordedDraw &rd) -> uint64_t {
                 return rd.meshPipeline
                            ? reinterpret_cast<uint64_t>((__bridge const void *)rd.meshPipeline)
@@ -2729,10 +2755,28 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         return gm::native::mtl::make_native_objc_error(
                             5, @"UNSUPPORTED: a fragment function reads [[color(n)]] in a layered pass");
                     }
+                    if (rd.icb) {
+                        return gm::native::mtl::make_native_objc_error(
+                            5, @"UNSUPPORTED: a fragment function reads [[color(n)]] in an indirect command buffer");
+                    }
                     /* The colors of earlier draws leave the color cache before this draw reads them. */
                     gm::native::NativeGfxDrawCall flush;
                     flush.kind = gm::native::NativeGfxDrawKind::Barrier;
                     pools->scratchMainDraws.push_back(std::move(flush));
+                }
+                if (rd.icb) {
+                    gm::native::NativeGfxDrawCall icall = rd.call;
+                    icall.viewport = rd.viewport;
+                    icall.has_viewport = true;
+                    icall.scissor = rd.scissor;
+                    icall.has_scissor = true;
+                    icall.has_blend_constants = rd.hasBlendConstants;
+                    std::memcpy(icall.blend_constants, rd.blendConstants, sizeof(rd.blendConstants));
+                    gm::native::mtl::bind_render_icb_prepare(core, rd, colorEnableMask, heapVal,
+                                                             zeroPageVA, icbBuffers, icall);
+                    pools->scratchMainDraws.push_back(std::move(icall));
+                    dirtyTracker.reset();
+                    continue;
                 }
                 const uint64_t pipeKey = pipeKeyFor(rd);
                 const uint32_t ampLoop = (rd.ampCount > 1u) ? rd.ampCount : 1u;
@@ -3020,17 +3064,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                     pools->sampPool.slice_count(rd.fsSamplers));
                                 gm::native::render_detail::write_stage_sample_positions(
                                     static_cast<uint8_t *>(stCpu), samplePositions, targetSamples);
-                                for (uint32_t i = 0u; i < colors.size(); ++i) {
-                                    if (!((colorFetch >> i) & 1u) || !colors[i].enabled) continue;
-                                    if (![colors[i].texture
-                                            gmBuildAttachmentRsrc:reinterpret_cast<uint32_t *>(
-                                                static_cast<uint8_t *>(stCpu) +
-                                                gm::air::kGmStageTableColorFetchBase + i * 32u)
-                                                            level:static_cast<uint32_t>(colors[i].level)
-                                                            slice:static_cast<uint32_t>(colors[i].slice)]) {
-                                        return gm::native::mtl::make_native_objc_error(
-                                            5, @"a color target cannot be read by the fragment function");
-                                    }
+                                if (!write_color_inputs(static_cast<uint8_t *>(stCpu), colorFetch, colors)) {
+                                    return gm::native::mtl::make_native_objc_error(
+                                        5, @"a color target cannot be read by the fragment function");
                                 }
                                 if (rd.meshPipeline) {
                                     [rd.meshPipeline gmWriteInlineSamplers:stCpu fragment:YES];

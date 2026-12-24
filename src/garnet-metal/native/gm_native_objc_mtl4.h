@@ -31,6 +31,8 @@ __attribute__((visibility("hidden")))
 @interface GarnetNativeTensor : NSObject
 
 @property (nonatomic, readonly, nullable) GarnetNativeBuffer *buffer;
+@property (nonatomic, readonly) GarnetNativeBuffer *gmBacking;
+- (void)gmSetStandalone;
 @property (nonatomic, readonly) NSUInteger offset;
 @property (nonatomic, readonly) NSInteger dataType;
 @property (nonatomic, readonly) NSUInteger usage;
@@ -174,6 +176,8 @@ __attribute__((visibility("hidden")))
 
 - (nullable GarnetNativeCommandBuffer *)gmInnerCommandBuffer;
 - (nullable GarnetNativeCommandBuffer *)gmRecordingBuffer;
+- (void)gmNotePassOptions:(NSUInteger)options;
+- (const std::vector<NSUInteger> &)gmPassOptions;
 - (void)beginCommandBufferWithAllocator:(id)allocator;
 - (void)beginCommandBufferWithAllocator:(id)allocator options:(nullable id)options;
 - (nullable id)computeCommandEncoder;
@@ -204,10 +208,6 @@ __attribute__((visibility("hidden")))
        options:(nullable id)options;
 - (void)signalEvent:(id)event value:(uint64_t)value;
 - (void)waitForEvent:(id)event value:(uint64_t)value;
-- (void)updateTextureMappings:(id)texture
-                          heap:(nullable id)heap
-                    operations:(const MTL4UpdateSparseTextureMappingOperation *)operations
-                          count:(NSUInteger)count;
 - (NSString *)rdna4LastSubmittedQueue;
 
 @end

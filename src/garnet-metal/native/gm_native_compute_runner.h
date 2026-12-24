@@ -57,6 +57,7 @@ struct NativeBuffer {
     bool     is_pool_eligible = false;
     bool     is_read_only = false;
     bool     has_gfx12_dcc = false;
+    bool     is_client_resource = false; /* counted in currentAllocatedSize */
     uint64_t owner_id = 0ull;
     uint64_t vm_flags = 0ull;
     uint64_t mapped_va = 0ull;
@@ -673,7 +674,7 @@ public:
      * (6 user SGPRs: s[0:1]=src_va, s[2:3]=dst_va, s[4:5]=byte_count, ACCESS_NON_TEMPORAL). */
     bool compile_meta_buffer_copy(NativeCompiledKernel &out_kernel, std::string &out_error);
     /* Compile NativeMetal-AMD Class A zero-SPIR-V compute ICB expander (icb_expand_compute). */
-    bool compile_meta_icb_expand_compute(NativeCompiledKernel &out_kernel, std::string &out_error);
+    bool compile_meta_icb_expand(bool draw, NativeCompiledKernel &out_kernel, std::string &out_error);
     NativeSubmitResult run_meta_buffer_copies(const NativeCompiledKernel &meta_copy_kernel,
                                               const std::vector<NativeSdmaCopySpec> &copies,
                                               const NativeSubmitOptions &opts);
@@ -741,10 +742,15 @@ private:
     bool ensure_scratch_bo(uint32_t required_bytes_per_wave,
                            uint64_t timeout_ns,
                            std::string &out_error);
-    uint64_t allocated_bytes_ = 0ull;
+    uint64_t client_resource_bytes_ = 0ull;
 
 public:
-    uint64_t current_allocated_bytes() const { return allocated_bytes_; }
+    /* What the application created. Rings, uploads and scratch are the driver's own business. */
+    uint64_t client_resource_bytes() const { return client_resource_bytes_; }
+    void count_client_resource(NativeBuffer &buf) {
+        if (!buf.is_client_resource) client_resource_bytes_ += buf.size;
+        buf.is_client_resource = true;
+    }
 
 private:
     bool alloc_internal_bo(uint64_t size_bytes,

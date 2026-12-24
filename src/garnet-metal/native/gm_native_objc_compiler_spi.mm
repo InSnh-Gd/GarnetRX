@@ -197,14 +197,16 @@ id framework_library_reflection(NSData *data, NSString *name) {
 - (NSArray *)arguments { return gm_framework_getter(self, "arguments"); }
 @end
 
-@implementation GarnetDevice (CompilerSpi)
-
-- (id)compiler {
+id gm::native::mtl::reflection_compiler() {
     static GarnetNativeReflectionCompiler *compiler;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ compiler = [GarnetNativeReflectionCompiler new]; });
     return compiler;
 }
+
+@implementation GarnetDevice (CompilerSpi)
+
+- (id)compiler { return gm::native::mtl::reflection_compiler(); }
 - (void)allowLibrariesFromOtherPlatforms {}
 - (void)unloadShaderCaches {}
 - (GarnetNativeCacheStats)libraryCacheStats { return (GarnetNativeCacheStats){0u, 0u}; }

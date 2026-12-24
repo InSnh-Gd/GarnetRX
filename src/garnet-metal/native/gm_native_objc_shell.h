@@ -32,8 +32,18 @@ typedef NS_ENUM(NSInteger, GMNativeMetalErrorCode) {
     GMNativeMetalErrorInvalidArgument = 5,
 };
 
+/* Private Metal bases. MTLCopyAllDevices only instantiates subclasses of _MTLDevice, and the
+ * inherited methods cover everything this backend has no own version of. */
+@interface _MTLDevice : NSObject
+@end
+@interface MTLIOAccelDevice : _MTLDevice
+- (nullable instancetype)initWithAcceleratorPort:(uint32_t)port;
+@end
+
 __attribute__((visibility("default")))
-@interface GarnetDevice : NSObject
+@interface GarnetDevice : MTLIOAccelDevice
+
+- (nullable instancetype)initWithAcceleratorPort:(uint32_t)port error:(NSError * _Nullable * _Nullable)error;
 
 /* MTLCopyAllDevices-compatible probe entrypoint for pure-native GarnetMetal. */
 + (NSArray<GarnetDevice *> *)copyAllDevices;

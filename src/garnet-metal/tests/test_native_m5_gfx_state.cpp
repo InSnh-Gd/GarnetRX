@@ -312,6 +312,13 @@ int test_render_pipeline_pass_viewport_draw_and_rsrc() {
     uint8_t px[16] = {};
     uint32_t bpe = 0u;
     CHECK(encode_clear_color_pixel(80u, 1.0, 0.0, 0.5, 1.0, px, bpe) && bpe == 4u);
+    uint32_t words[4];
+    CHECK(clear_color_shader_words(13u, -42.0, 0, 0, 0, words) && words[0] == 0u);
+    CHECK(clear_color_shader_words(14u, -200.0, 0, 0, 0, words) && static_cast<int32_t>(words[0]) == -128);
+    CHECK(clear_color_shader_words(53u, 4294967295.0, 0, 0, 0, words) && words[0] == UINT32_MAX);
+    CHECK(clear_color_shader_words(54u, 16777217.0, 0, 0, 0, words) && words[0] == 16777217u);
+    CHECK(clear_color_shader_words(91u, 5000, 7, 8, 9, words) && words[0] == 1023u && words[1] == 7u && words[3] == 3u);
+    CHECK(clear_color_shader_words(80u, 0.5, 0, 0, 1.0, words) && words[0] == 0x3f000000u && words[3] == 0x3f800000u);
     CHECK(px[0] == 128u && px[1] == 0u && px[2] == 255u && px[3] == 255u); /* BGRA */
     CHECK(encode_clear_color_pixel(70u, 1.0, 0.0, 0.5, 1.0, px, bpe) && bpe == 4u);
     CHECK(px[0] == 255u && px[1] == 0u && px[2] == 128u && px[3] == 255u); /* RGBA */
@@ -414,6 +421,9 @@ int test_texture_blit_validation() {
     ValidatedTexDesc texC;
     CHECK(validate_texture_desc(in, 0, texC, err) == MtlStatus::Ok);
     CHECK(validate_tex_tex_copy(texA, 0, 0, 0, 0, 0, texC, 0, 0, 0, 0, 0, 16, 16, 1, isNoop, err) == MtlStatus::InvalidArgument);
+    ValidatedTexDesc msaa = texA;
+    msaa.sample_count = 4u;
+    CHECK(validate_tex_tex_copy(texA, 0, 0, 0, 0, 0, msaa, 0, 0, 0, 0, 0, 16, 16, 1, isNoop, err) == MtlStatus::InvalidArgument);
     return 0;
 }
 

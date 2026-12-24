@@ -421,6 +421,18 @@ class TestPiece2BinaryAndBundleScan(unittest.TestCase):
                     path.write_text(f"# Object files:\n[ 1] {name}\n", encoding="utf-8")
                     self.assertIn(f"forbidden-object:{library}", all_rules(run_gate("--link-map", str(path))[1]))
 
+    def test_only_the_system_compiler_path_may_name_llvm(self) -> None:
+        system = "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/%u/Libraries/libLLVM.dylib"
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "input"
+            for text, allowed in ((system, True), (system + "x", False), ("@rpath/libLLVM.dylib", False)):
+                with self.subTest(text=text):
+                    path.write_bytes(build_macho64() + b"\0" + text.encode() + b"\0")
+                    rules = all_rules(run_gate("--scan-path", str(path))[1])
+                    self.assertEqual("forbidden-string:libLLVM" not in rules, allowed)
+            path.write_bytes(build_macho64(dylibs=[system]))
+            self.assertIn("forbidden-dylib:libLLVM", all_rules(run_gate("--scan-path", str(path))[1]))
+
     def test_clean_bundle_macho_elf_ar_and_gmnirb1_pass(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

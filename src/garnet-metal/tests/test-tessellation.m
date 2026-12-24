@@ -3,6 +3,8 @@
  * triangle and quad drawPatches: with integer/fractional partitioning, and rendered pixel coverage.
  */
 #import "gm_live_fixture.h"
+#import <objc/message.h>
+#import <objc/runtime.h>
 #include <stdio.h>
 
 static NSString *const kTessSrc =
@@ -82,9 +84,17 @@ static int run_partition_mode(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLi
     return 0;
 }
 
-int main(void) {
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        id<MTLDevice> dev = gm_live_device();
+        id<MTLDevice> dev = nil;
+        if (argc == 2) { /* a Metal bundle to test instead of the installed device */
+            if (![[NSBundle bundleWithPath:@(argv[1])] load]) return 1;
+            dev = [[NSClassFromString(@"GarnetDevice") alloc] init];
+            if ([(id)dev respondsToSelector:sel_registerName("initLimits")])
+                ((void (*)(id, SEL))objc_msgSend)(dev, sel_registerName("initLimits"));
+        } else {
+            dev = gm_live_device();
+        }
         if (!dev) return 1;
         id<MTLCommandQueue> q = [dev newCommandQueue];
         NSError *err = nil;

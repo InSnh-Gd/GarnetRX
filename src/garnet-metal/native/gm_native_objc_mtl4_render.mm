@@ -383,7 +383,8 @@ API_AVAILABLE(macos(26.0))
 @implementation GarnetNativeMTL4CommandBuffer (Render)
 - (id)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d
                                  options:(NSUInteger)options API_AVAILABLE(macos(26.0)) {
-    if (![d isKindOfClass:MTL4RenderPassDescriptor.class] || options ||
+    constexpr NSUInteger kSplitOptions = MTL4RenderEncoderOptionSuspending | MTL4RenderEncoderOptionResuming;
+    if (![d isKindOfClass:MTL4RenderPassDescriptor.class] || (options & ~kSplitOptions) ||
         d.imageblockSampleLength || d.threadgroupMemoryLength ||
         d.rasterizationRateMap || d.supportColorAttachmentMapping)
         return nil;
@@ -416,8 +417,21 @@ API_AVAILABLE(macos(26.0))
         [pass setSamplePositions:positions count:samples];
     }
     GarnetNativeCommandBuffer *cb = [self gmRecordingBuffer];
+    /* A suspended pass and its resumptions are separate GPU passes here: each one keeps the
+     * samples it rendered, and a resumption starts from them. */
+    const auto splitPass = [&](MTLRenderPassAttachmentDescriptor *a) {
+        if (!a.texture) return;
+        if (options & MTL4RenderEncoderOptionResuming) a.loadAction = MTLLoadActionLoad;
+        if (options & MTL4RenderEncoderOptionSuspending) a.storeAction = MTLStoreActionStore;
+    };
+    for (NSUInteger i = 0; options && i < 8; ++i) splitPass(pass.colorAttachments[i]);
+    if (options) {
+        splitPass(pass.depthAttachment);
+        splitPass(pass.stencilAttachment);
+    }
     GarnetNativeRenderCommandEncoder *encoder = [cb renderCommandEncoderWithDescriptor:pass];
     if (!encoder) return nil;
+    [self gmNotePassOptions:options];
     return [[GarnetNativeMTL4RenderEncoder alloc] initWithOwner:self command:cb encoder:encoder
                                                        tileSize:MTLSizeMake(d.tileWidth, d.tileHeight, 0)];
 }

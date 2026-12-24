@@ -118,6 +118,12 @@ RUNTIME_LIBRARIES = (
     ("libvulkan", re.compile(r"(?:lib|-l)vulkan(?:[.\-]|$)", re.I)),
 )
 
+# The OpenGL front end hands shaders over in a private form only macOS's own GPU compiler can
+# turn into AIR. Exactly this path may appear as a string; nothing may link or bundle LLVM.
+SYSTEM_COMPILER_STRINGS = frozenset({
+    "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/%u/Libraries/libLLVM.dylib",
+})
+
 # Piece 1: forbidden link-map object/archive/dylib path patterns
 LINK_MAP_FORBIDDEN_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     *RUNTIME_LIBRARIES,
@@ -437,6 +443,8 @@ def audit_link_map(map_path: Path) -> PieceReport:
         # literal names from actual radv_* symbols.
         if fmt == "darwin-ld64" and norm.startswith("literal string: "):
             lit_body = norm[len("literal string: ") :]
+            if lit_body in SYSTEM_COMPILER_STRINGS:
+                continue
             for rule in _match_patterns(lit_body, FORBIDDEN_STRING_PATTERNS):
                 key = (rule, sym)
                 if key in seen_sym_hits:
@@ -1026,6 +1034,8 @@ def _inspect_single_file(
     seen_str: set[tuple[str, str]] = set()
     for m in PRINTABLE_ASCII_RE.finditer(data):
         s = m.group(0).decode("ascii", errors="ignore")
+        if s in SYSTEM_COMPILER_STRINGS:
+            continue
         for rule in _match_patterns(s, FORBIDDEN_STRING_PATTERNS):
             key = (rule, s[:80])
             if key not in seen_str:

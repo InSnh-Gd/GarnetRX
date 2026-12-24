@@ -3,6 +3,8 @@
  * MTLIndirectCommandBuffer execution across sub-ranges and inherit-pipeline modes.
  */
 #import "gm_live_fixture.h"
+#import <objc/message.h>
+#import <objc/runtime.h>
 #include <stdio.h>
 
 static NSString *const kIcbGpuSrc =
@@ -19,12 +21,14 @@ static NSString *const kIcbGpuSrc =
     @"kernel void encode_render_icb(device RenderArgs &args [[buffer(0)]],\n"
     @"                              device const float4 *verts [[buffer(1)]],\n"
     @"                              device const uint *colors [[buffer(2)]],\n"
+    @"                              device const ushort *indices [[buffer(3)]],\n"
     @"                              uint gid [[thread_position_in_grid]]) {\n"
     @"    render_command cmd(args.icb, gid);\n"
     @"    cmd.set_render_pipeline_state(args.pso);\n"
     @"    cmd.set_vertex_buffer(verts, 0);\n"
     @"    cmd.set_fragment_buffer(colors + gid, 0);\n"
-    @"    cmd.draw_primitives(primitive_type::triangle, 0, 3, 1, 0);\n"
+    @"    if (gid == 2) cmd.draw_indexed_primitives(primitive_type::triangle, 3u, indices, 1u, 0, 0u);\n"
+    @"    else cmd.draw_primitives(primitive_type::triangle, 0, 3, 1, 0);\n"
     @"}\n"
     @"kernel void cs_icb_worker(device uint *out [[buffer(0)]], constant uint &tag [[buffer(1)]],\n"
     @"                          uint tid [[thread_position_in_grid]]) {\n"
@@ -41,9 +45,17 @@ static NSString *const kIcbGpuSrc =
     @"    cmd.concurrent_dispatch_threadgroups(uint3(1,1,1), uint3(4,1,1));\n"
     @"}\n";
 
-int main(void) {
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        id<MTLDevice> dev = gm_live_device();
+        id<MTLDevice> dev = nil;
+        if (argc == 2) { /* a Metal bundle to test instead of the installed device */
+            if (![[NSBundle bundleWithPath:@(argv[1])] load]) return 1;
+            dev = [[NSClassFromString(@"GarnetDevice") alloc] init];
+            if ([(id)dev respondsToSelector:sel_registerName("initLimits")])
+                ((void (*)(id, SEL))objc_msgSend)(dev, sel_registerName("initLimits"));
+        } else {
+            dev = gm_live_device();
+        }
         if (!dev) return 1;
         id<MTLCommandQueue> q = [dev newCommandQueue];
         NSError *err = nil;
@@ -65,7 +77,7 @@ int main(void) {
         if (!rpso || !encRpso) return 1;
 
         MTLIndirectCommandBufferDescriptor *ricbd = [MTLIndirectCommandBufferDescriptor new];
-        ricbd.commandTypes = MTLIndirectCommandTypeDraw;
+        ricbd.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
         ricbd.inheritBuffers = NO;
         ricbd.inheritPipelineState = NO;
         ricbd.maxVertexBufferBindCount = 2;
@@ -91,6 +103,9 @@ int main(void) {
         [ce setBuffer:rargBuf offset:0 atIndex:0];
         [ce setBuffer:vbuf offset:0 atIndex:1];
         [ce setBuffer:cbuf offset:0 atIndex:2];
+        const uint16_t indices[3] = { 0, 1, 2 };
+        id<MTLBuffer> ibuf = [dev newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
+        [ce setBuffer:ibuf offset:0 atIndex:3];
         [ce useResource:ricb usage:MTLResourceUsageWrite];
         [ce dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
         [ce endEncoding];
@@ -99,6 +114,7 @@ int main(void) {
         id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
         [re useResource:vbuf usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
         [re useResource:cbuf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [re useResource:ibuf usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
         [re executeCommandsInBuffer:ricb withRange:NSMakeRange(1, 1)];
         [re endEncoding];
 
@@ -110,6 +126,25 @@ int main(void) {
         const uint8_t *px = (const uint8_t *)rb.contents + 4 * 256 + 4 * 4;
         if (px[0] != 0xC0u || px[1] != 0x80u || px[2] != 0x40u) {
             fprintf(stderr, "ICB_GPU_FAIL render px=(%u,%u,%u)\n", px[0], px[1], px[2]);
+            return 1;
+        }
+
+        /* Command 2 is an indexed draw; its range comes from GPU memory. */
+        const uint32_t range[2] = { 2u, 1u };
+        id<MTLBuffer> rangeBuf = [dev newBufferWithBytes:range length:sizeof(range) options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cbi = [q commandBuffer];
+        id<MTLRenderCommandEncoder> rei = [cbi renderCommandEncoderWithDescriptor:gm_live_color_pass(rt, MTLClearColorMake(0, 0, 0, 0), nil)];
+        [rei useResource:vbuf usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [rei useResource:cbuf usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [rei useResource:ibuf usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [rei executeCommandsInBuffer:ricb indirectBuffer:rangeBuf indirectBufferOffset:0];
+        [rei endEncoding];
+        gm_live_encode_readback(cbi, rt, 0, 16, 16, rb, 256);
+        [cbi commit];
+        [cbi waitUntilCompleted];
+        if (cbi.status != MTLCommandBufferStatusCompleted || cbi.error) return 1;
+        if (px[0] != 0x33u || px[1] != 0x22u || px[2] != 0x11u) {
+            fprintf(stderr, "ICB_GPU_FAIL indexed px=(%u,%u,%u)\n", px[0], px[1], px[2]);
             return 1;
         }
 

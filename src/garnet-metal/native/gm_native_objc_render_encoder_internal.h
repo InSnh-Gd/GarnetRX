@@ -21,6 +21,12 @@
 #include <array>
 #include <vector>
 
+@class GarnetNativeIndirectCommandBuffer;
+
+namespace gm::native::mtl {
+struct RenderIcbExec;
+}
+
 namespace gm::native::render_detail {
 
 struct StageBindSlot {
@@ -45,6 +51,11 @@ struct RecordedColorTarget {
     bool enabled = false;
 };
 
+/* Binds the targets in mask for [[color(n)]] inputs of the fragment stage. */
+__attribute__((visibility("hidden")))
+bool write_color_inputs(uint8_t *stageTable, uint32_t mask,
+                        const std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> &colors);
+
 /* A depth or stencil resolve, or a y-inverted colour resolve, run as its own pass after this one. */
 struct RecordedResolve {
     GarnetNativeTexture *texture = nil;
@@ -66,6 +77,7 @@ struct PatchPrepass {
 };
 
 struct RecordedDraw {
+    std::shared_ptr<gm::native::mtl::RenderIcbExec> icb; /* ExecuteIcb draws */
     GarnetNativeRenderPipelineState *pipeline = nil;
     GarnetNativeMeshRenderPipelineState *meshPipeline = nil;
     GarnetNativeTileRenderPipelineState *tilePipeline = nil;
@@ -261,6 +273,16 @@ using gm::native::render_detail::StageBindSlot;
                                                             error:(NSError * _Nullable * _Nullable)error;
 /* Appends everything the ended child recorded, after what self holds. */
 - (void)gmAdoptDrawsOf:(GarnetNativeRenderCommandEncoder *)child;
+@end
+
+@interface GarnetNativeRenderCommandEncoder (IndirectCommands)
+/* rangeVA non-zero takes the execution range from GPU memory. */
+- (void)gmExecuteRenderIcb:(nullable id)icb
+                  location:(NSUInteger)location
+                    length:(NSUInteger)length
+                   rangeVA:(uint64_t)rangeVA
+               rangeBuffer:(nullable GarnetNativeBuffer *)rangeBuffer;
+- (void)gmReplayIcb:(GarnetNativeIndirectCommandBuffer *)icb range:(NSRange)range;
 @end
 
 @interface GarnetNativeRenderCommandEncoder (PatchPrepass)

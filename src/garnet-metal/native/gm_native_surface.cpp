@@ -508,13 +508,17 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &desc,
 
     uint64_t surf_flags = 0ull;
     if (desc.sparse) {
-        if (desc.linear || desc.scanout || desc.texture_type != TextureType::Tex2D ||
-            desc.pixel_format != PixelFormat::RGBA8Unorm || desc.sample_count != 1 ||
-            desc.array_length != 1 || desc.depth != 1) {
-            out_error = "unsupported sparse surface";
+        const bool type_ok = desc.texture_type == TextureType::Tex2D || desc.texture_type == TextureType::Tex2DArray ||
+                             desc.texture_type == TextureType::TexCube ||
+                             desc.texture_type == TextureType::TexCubeArray || desc.texture_type == TextureType::Tex3D;
+        if (desc.linear || desc.scanout || !type_ok || desc.sample_count != 1 || fmt->is_stencil) {
+            out_error = "unsupported sparse surface: needs a single-sample 2D, array, cube or 3D texture "
+                        "without stencil";
             return false;
         }
-        surf_flags |= RADEON_SURF_PRT | RADEON_SURF_DISABLE_DCC;
+        surf_flags |= RADEON_SURF_PRT | RADEON_SURF_DISABLE_DCC | RADEON_SURF_FORCE_SWIZZLE_MODE;
+        config.gfx9.swizzle_mode = config.is_3d ? ADDR3_64KB_3D : ADDR3_64KB_2D;
+        if (fmt->is_depth) surf_flags |= RADEON_SURF_NO_HTILE;
     }
     if (fmt->is_depth)
         surf_flags |= RADEON_SURF_ZBUFFER;
@@ -550,6 +554,10 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &desc,
         out_error = msg;
         return false;
     }
+
+    /* A pipe/bank XOR would sit in the base address; sparse page mappings are computed
+     * from unrotated offsets. */
+    if (desc.sparse) surf->tile_swizzle = 0;
 
     out_layout.desc = desc;
     out_layout.total_size = surf->total_size;
@@ -591,18 +599,26 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &desc,
 }
 
 bool NativeSurfaceContext::sparse_texel_offset(const NativeSurfaceLayout &layout, uint32_t level,
-                                                uint32_t x, uint32_t y, uint64_t &offset) const {
+                                                uint32_t x, uint32_t y, uint64_t &offset, uint32_t z) const {
     const auto &d = layout.desc;
-    if (!is_initialized() || !layout.valid || !d.sparse || level >= d.mipmap_levels ||
-        x >= std::max(1u, d.width >> level) || y >= std::max(1u, d.height >> level)) return false;
+    const PixelFormatInfo *fmt = lookup_pixel_format(d.pixel_format);
+    if (!is_initialized() || !layout.valid || !d.sparse || !fmt || level >= d.mipmap_levels) return false;
+    const bool volume = d.texture_type == TextureType::Tex3D;
+    const bool cube = d.texture_type == TextureType::TexCube || d.texture_type == TextureType::TexCubeArray;
+    const uint32_t layers = volume ? std::max(1u, d.depth >> level)
+                                   : d.array_length * (cube ? 6u : 1u);
+    if (x >= (std::max(1u, d.width >> level) + fmt->blk_w - 1) / fmt->blk_w ||
+        y >= (std::max(1u, d.height >> level) + fmt->blk_h - 1) / fmt->blk_h || z >= layers) return false;
     ac_surf_info info{};
     info.width = d.width;
     info.height = d.height;
+    info.depth = volume ? d.depth : 1;
+    info.array_size = volume ? 1 : layers;
     info.levels = static_cast<uint8_t>(d.mipmap_levels);
-    info.depth = info.array_size = info.samples = info.storage_samples = 1;
-    info.num_channels = 4;
+    info.samples = info.storage_samples = 1;
+    info.num_channels = fmt->channels;
     offset = ac_surface_addr_from_coord(impl_->addrlib, &impl_->info, layout.radeon_surface(),
-                                        &info, level, x, y, 0, false);
+                                        &info, level, x, y, z, volume);
     return offset < layout.surf_size;
 }
 

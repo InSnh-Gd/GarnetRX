@@ -37,6 +37,11 @@ struct garnet_vt_shared_device;
 
 __attribute__((visibility("default")))
 void garnet_vt_attach_metal_v2(garnet_metal_video_device_fn share);
+#ifdef __APPLE__
+/* Registers the codecs for a Metal backend without a Vulkan device; each session opens its own. */
+__attribute__((visibility("default")))
+void garnet_vt_attach_standalone_v1(void);
+#endif
 bool garnet_vt_radv_path(const char *bridge, char *path, size_t capacity);
 VkResult garnet_vt_acquire_device(struct garnet_vt_device *device, garnet_metal_video_device_fn share,
                                   PFN_vkGetInstanceProcAddr proc, VkQueueFlagBits direction, bool needTransfer);

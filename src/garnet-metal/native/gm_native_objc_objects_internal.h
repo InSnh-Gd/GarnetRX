@@ -20,7 +20,6 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @class GarnetNativeTexture;
-@class GarnetNativeSparseTexture;
 
 namespace gm::native::objc_detail {
 
@@ -66,7 +65,6 @@ struct ComputeDispatchItem {
     gm::native::NativeAddressCheckInput addressCheck;
     std::vector<GarnetNativeTexture *> textures;
     std::vector<GarnetNativeTexture *> writtenTextures;
-    std::vector<GarnetNativeSparseTexture *> sparseTextures;
     uint32_t dynamicLdsBytes = 0u;
     /* Non-zero indirectVA: the GPU reads the group counts, groups[] is unused. */
     uint64_t indirectVA = 0ull;
@@ -87,6 +85,7 @@ struct BlitCopyItem {
     uint64_t srcVA = 0ull;
     uint64_t dstVA = 0ull;
     uint64_t size = 0ull;
+    bool sparse = false;
 };
 
 struct BlitFillItem {
@@ -94,6 +93,7 @@ struct BlitFillItem {
     uint64_t dstVA = 0ull;
     uint64_t size = 0ull;
     uint8_t value = 0u;
+    bool sparse = false;
 };
 
 /* Caller holds core.diskCacheMutex. Shared lazy GRBA v3 writable cache init

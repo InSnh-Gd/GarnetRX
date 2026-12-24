@@ -9,6 +9,7 @@
  */
 #import "gm_native_objc_icb.h"
 #import "gm_native_objc_rt.h"
+#import "gm_native_objc_icb_render.h"
 
 #include "gm_air_metadata.h"
 #include "gm_bitcode_reader.h"
@@ -21,6 +22,8 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <array>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -85,12 +88,18 @@ uint8_t *mapped_contents(id buffer) {
     uint32_t _slotStrideBytes;
     uint32_t _commandTypes;
     uint32_t _maxKernelBufferBindCount;
+    uint32_t _maxVertexBufferBindCount;
+    uint32_t _maxFragmentBufferBindCount;
+    BOOL _sparse;
+    std::mutex _sparseMutex;
+    std::map<uint32_t, std::array<uint8_t, sizeof(gm::native::NativeIcbDrawSlot)>> _sparseSlots;
     uint32_t _storageMode;
     BOOL _inheritPipelineState;
     BOOL _inheritBuffers;
     NSString *_label;
     std::mutex _errMutex;
     NSError *_deferredError;
+    NSMutableDictionary<NSNumber *, id> *_recordedDraws; /* guarded by _errMutex */
     std::atomic<uint64_t> _cpuReadbackCount;
 }
 
@@ -128,8 +137,15 @@ uint8_t *mapped_contents(id buffer) {
     gm::native::NativeIcbDescriptorInfo info{};
     const uint32_t max_bind = static_cast<uint32_t>(desc.maxKernelBufferBindCount);
     const uint32_t cmd_types = static_cast<uint32_t>(desc.commandTypes);
+    const bool renderTypes = (cmd_types & (gm::native::NATIVE_ICB_CMD_MASK_RENDER |
+                                            gm::native::NATIVE_ICB_CMD_MASK_PATCHES)) != 0u;
+    /* A render ICB may declare far more commands than it ever writes. */
+    const bool sparse = renderTypes && maxCount > gm::native::kNativeIcbMaxCommands &&
+                        maxCount <= UINT32_MAX;
     const auto st = gm::native::native_icb_validate_descriptor(
-        cmd_types, max_bind, static_cast<uint64_t>(maxCount), storage, &info);
+        cmd_types, max_bind,
+        sparse ? gm::native::kNativeIcbMaxCommands : static_cast<uint64_t>(maxCount), storage,
+        &info);
     if (st != gm::native::NativeIcbStatus::Ok) {
         if (error) {
             *error = icb_error(5, [NSString stringWithFormat:@"invalid indirect command buffer descriptor (%s)",
@@ -142,7 +158,15 @@ uint8_t *mapped_contents(id buffer) {
         return nil;
     }
 
-    const uint64_t need_bytes = static_cast<uint64_t>(maxCount) * info.command_slot_bytes;
+    const uint32_t vertexBinds = renderTypes ? static_cast<uint32_t>(desc.maxVertexBufferBindCount) : 0u;
+    const uint32_t fragmentBinds = renderTypes ? static_cast<uint32_t>(desc.maxFragmentBufferBindCount) : 0u;
+    if (vertexBinds > gm::native::kNativeIcbMaxBufferBindings ||
+        fragmentBinds > gm::native::kNativeIcbMaxBufferBindings) {
+        if (error) *error = icb_error(5, @"ICB buffer bind counts exceed 31");
+        return nil;
+    }
+
+    const uint64_t need_bytes = static_cast<uint64_t>(sparse ? 0 : maxCount) * info.command_slot_bytes;
     gm::native::NativeBuffer bo{};
     std::string err;
     {
@@ -152,7 +176,10 @@ uint8_t *mapped_contents(id buffer) {
             return nil;
         }
         bool ok = false;
-        if (storage == 2u) {
+        if (sparse) {
+            ok = true;
+        } else if (storage == 2u && !renderTypes) {
+            /* Render ICBs stay mapped: the CPU may record into private ones. */
             ok = core->runner->alloc_private_buffer_aligned(need_bytes, 64ull, bo, err);
         } else {
             ok = core->runner->alloc_buffer_aligned(need_bytes, false, 64ull, bo, err);
@@ -168,6 +195,7 @@ uint8_t *mapped_contents(id buffer) {
             }
             return nil;
         }
+        core->runner->count_client_resource(bo);
     }
 
     _core = std::move(core);
@@ -177,6 +205,9 @@ uint8_t *mapped_contents(id buffer) {
     _slotStrideBytes = info.command_slot_bytes;
     _commandTypes = cmd_types;
     _maxKernelBufferBindCount = max_bind;
+    _maxVertexBufferBindCount = vertexBinds;
+    _maxFragmentBufferBindCount = fragmentBinds;
+    _sparse = sparse;
     _storageMode = storage;
     _inheritPipelineState = desc.inheritPipelineState ? YES : NO;
     _inheritBuffers = desc.inheritBuffers ? YES : NO;
@@ -222,9 +253,49 @@ uint8_t *mapped_contents(id buffer) {
 - (BOOL)gmInheritBuffers { return _inheritBuffers; }
 - (uint64_t)rdna4ICBCPUReadbackCount { return _cpuReadbackCount.load(std::memory_order_relaxed); }
 
+- (uint32_t)gmMaxVertexBufferBindCount { return _maxVertexBufferBindCount; }
+- (uint32_t)gmMaxFragmentBufferBindCount { return _maxFragmentBufferBindCount; }
+- (BOOL)gmIsSparse { return _sparse; }
+
+- (void)gmCopySparseSlots:(NSRange)range to:(void *)destination {
+    std::lock_guard<std::mutex> lock(_sparseMutex);
+    auto *out = static_cast<uint8_t *>(destination);
+    for (auto it = _sparseSlots.lower_bound(static_cast<uint32_t>(range.location));
+         it != _sparseSlots.end() && it->first - range.location < range.length; ++it) {
+        std::memcpy(out + (it->first - range.location) * _slotStrideBytes, it->second.data(),
+                    _slotStrideBytes);
+    }
+}
+
 - (nullable void *)gmCpuSlotAtIndex:(NSUInteger)index {
-    if (index >= _maxCommandCount || !_bo.cpu || _storageMode == 2u) return nullptr;
+    if (index >= _maxCommandCount) return nullptr;
+    if (_sparse) {
+        std::lock_guard<std::mutex> lock(_sparseMutex);
+        return _sparseSlots[static_cast<uint32_t>(index)].data();
+    }
+    const bool render = (_commandTypes & (gm::native::NATIVE_ICB_CMD_MASK_RENDER |
+                                              gm::native::NATIVE_ICB_CMD_MASK_PATCHES)) != 0u;
+    if (!_bo.cpu || (_storageMode == 2u && !render)) return nullptr;
     return static_cast<uint8_t *>(_bo.cpu) + index * _slotStrideBytes;
+}
+
+- (void)gmSetRecordedDraw:(nullable id)draw atIndex:(NSUInteger)index {
+    std::lock_guard<std::mutex> lock(_errMutex);
+    if (!draw) {
+        [_recordedDraws removeObjectForKey:@(index)];
+        return;
+    }
+    if (!_recordedDraws) _recordedDraws = [NSMutableDictionary dictionary];
+    _recordedDraws[@(index)] = draw;
+}
+
+- (nullable id)gmRecordedDrawAtIndex:(NSUInteger)index {
+    std::lock_guard<std::mutex> lock(_errMutex);
+    return _recordedDraws[@(index)];
+}
+
+- (BOOL)gmHasRecordedPatches {
+    return (_commandTypes & gm::native::NATIVE_ICB_CMD_MASK_PATCHES) != 0u;
 }
 
 - (void)gmRecordDeferredError:(NSError *)error {
@@ -245,8 +316,10 @@ uint8_t *mapped_contents(id buffer) {
 }
 
 - (nullable id)indirectRenderCommandAtIndex:(NSUInteger)index {
-    (void)index;
-    return nil;
+    constexpr uint32_t renderTypes =
+        gm::native::NATIVE_ICB_CMD_MASK_RENDER | gm::native::NATIVE_ICB_CMD_MASK_PATCHES;
+    if ((_commandTypes & renderTypes) == 0u || index >= _maxCommandCount) return nil;
+    return [[GarnetNativeIndirectRenderCommand alloc] initWithCommandBuffer:self index:index];
 }
 
 - (void)resetWithRange:(NSRange)range {
@@ -255,7 +328,16 @@ uint8_t *mapped_contents(id buffer) {
         return;
     }
     if (range.length == 0) return;
-    if (!_bo.cpu || _storageMode == 2u) {
+    if (_sparse) {
+        std::lock_guard<std::mutex> lock(_sparseMutex);
+        auto it = _sparseSlots.lower_bound(static_cast<uint32_t>(range.location));
+        while (it != _sparseSlots.end() && it->first - range.location < range.length)
+            it = _sparseSlots.erase(it);
+        return;
+    }
+    const bool render = (_commandTypes & (gm::native::NATIVE_ICB_CMD_MASK_RENDER |
+                                              gm::native::NATIVE_ICB_CMD_MASK_PATCHES)) != 0u;
+    if (!_bo.cpu || (_storageMode == 2u && !render)) {
         [self gmRecordDeferredError:icb_error(5, @"resetWithRange requires shared ICB storage")];
         return;
     }

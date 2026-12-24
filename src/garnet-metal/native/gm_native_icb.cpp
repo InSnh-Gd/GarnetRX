@@ -3,6 +3,7 @@
  * Copyright (c) 2026 Garnet Contributors.
  */
 #include "gm_native_icb.h"
+#include "gm_native_icb_internal.h"
 
 #include <algorithm>
 #include <cstring>
@@ -86,42 +87,6 @@ bool spans_overlap(const GpuSpan &a, const GpuSpan &b) {
     return a.base < b_end && b.base < a_end;
 }
 
-uint32_t map_metal_prim_to_gfx12(uint32_t prim_type, bool &ok) {
-    ok = true;
-    switch (static_cast<NativeIcbPrimitiveType>(prim_type)) {
-    case NativeIcbPrimitiveType::Point:         return GM_NATIVE_PRIM_POINTLIST;
-    case NativeIcbPrimitiveType::Line:          return GM_NATIVE_PRIM_LINELIST;
-    case NativeIcbPrimitiveType::LineStrip:     return GM_NATIVE_PRIM_LINESTRIP;
-    case NativeIcbPrimitiveType::Triangle:      return GM_NATIVE_PRIM_TRILIST;
-    case NativeIcbPrimitiveType::TriangleStrip: return GM_NATIVE_PRIM_TRISTRIP;
-    }
-    ok = false;
-    return 0u;
-}
-
-uint32_t map_gfx12_outprim(uint32_t gfx12_prim) {
-    if (gfx12_prim == GM_NATIVE_PRIM_POINTLIST)
-        return GM_NATIVE_OUTPRIM_POINTLIST;
-    if (gfx12_prim == GM_NATIVE_PRIM_LINELIST || gfx12_prim == GM_NATIVE_PRIM_LINESTRIP)
-        return GM_NATIVE_OUTPRIM_LINESTRIP;
-    return GM_NATIVE_OUTPRIM_TRISTRIP;
-}
-
-void emit_nop_dwords(std::vector<uint32_t> &dst, uint32_t count_dw, bool compute_ring) {
-    if (count_dw == 0u)
-        return;
-    if (count_dw == 1u) {
-        dst.push_back(GM_NATIVE_PM4_PKT3_NOP1);
-        return;
-    }
-    const uint32_t hdr = compute_ring
-                             ? gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_NOP, count_dw - 2u)
-                             : gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_NOP, count_dw - 2u);
-    dst.push_back(hdr);
-    for (uint32_t i = 1u; i < count_dw; ++i)
-        dst.push_back(0u);
-}
-
 void emit_compute_sh_seq(std::vector<uint32_t> &dst,
                          uint32_t byte_reg,
                          const uint32_t *vals,
@@ -130,28 +95,6 @@ void emit_compute_sh_seq(std::vector<uint32_t> &dst,
     dst.push_back(gm_native_gfx12_sh_reg_off(byte_reg));
     for (uint32_t i = 0u; i < count; ++i)
         dst.push_back(vals[i]);
-}
-
-void emit_gfx_sh_seq(std::vector<uint32_t> &dst,
-                     uint32_t byte_reg,
-                     const uint32_t *vals,
-                     uint32_t count) {
-    dst.push_back(gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_SET_SH_REG, count));
-    dst.push_back(gm_native_gfx12_sh_reg_off(byte_reg));
-    for (uint32_t i = 0u; i < count; ++i)
-        dst.push_back(vals[i]);
-}
-
-void emit_gfx_ucfg_one(std::vector<uint32_t> &dst, uint32_t byte_reg, uint32_t val) {
-    dst.push_back(gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_SET_UCONFIG_REG, 1u));
-    dst.push_back(gm_native_gfx12_ucfg_reg_off(byte_reg));
-    dst.push_back(val);
-}
-
-void emit_gfx_ucfg_idx(std::vector<uint32_t> &dst, uint32_t byte_reg, uint32_t idx, uint32_t val) {
-    dst.push_back(gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_SET_UCONFIG_REG_INDEX, 1u));
-    dst.push_back(gm_native_gfx12_ucfg_reg_off(byte_reg) | (idx << 28u));
-    dst.push_back(val);
 }
 
 void emit_compute_l0_barrier(std::vector<uint32_t> &dst) {
@@ -166,29 +109,6 @@ void emit_compute_l0_barrier(std::vector<uint32_t> &dst) {
     dst.push_back(0x00000000u);
     dst.push_back(GM_NATIVE_ACQUIRE_POLL_INTERVAL);
     dst.push_back(GM_NATIVE_GCR_CNTL_L0_COHERENT);
-}
-
-void emit_gfx_vrs_wa_bop(std::vector<uint32_t> &dst) {
-    dst.push_back(gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_RELEASE_MEM, 6u));
-    dst.push_back(GM_NATIVE_EVENT_WORD(GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS, 5u));
-    dst.push_back(0u);
-    dst.push_back(0u);
-    dst.push_back(0u);
-    dst.push_back(0u);
-    dst.push_back(0u);
-    dst.push_back(0u);
-}
-
-void emit_ib_chain_tail(std::vector<uint32_t> &dst, uint64_t next_va, uint32_t next_len_dw) {
-    /* Pad 4 dwords so total chain tail is kNativeIcbChainTailDwords (8 dw) and ends with INDIRECT_BUFFER. */
-    for (uint32_t i = 0u; i < 4u; ++i)
-        dst.push_back(GM_NATIVE_PM4_PKT3_NOP1);
-    dst.push_back(gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_INDIRECT_BUFFER, 2u));
-    dst.push_back(static_cast<uint32_t>(next_va & 0xFFFFFFFFull));
-    dst.push_back(static_cast<uint32_t>(next_va >> 32u));
-    dst.push_back((next_len_dw & GM_NATIVE_IB_CNTL_SIZE_MASK) |
-                  GM_NATIVE_IB_CNTL_CHAIN |
-                  GM_NATIVE_IB_CNTL_VALID);
 }
 
 bool pack_inline_user_sgprs(uint64_t stage_va,
@@ -398,7 +318,8 @@ NativeIcbStatus plan_expand_common(const gm_native_gpu_profile_t &profile,
     const uint64_t stage_tables_per_slot = is_draw ? 2ull : 1ull;
     if (req.out_stage_table_base_va != 0ull) {
         uint64_t need_stage_bytes = 0ull;
-        if (!mul_u64(output_slots, stage_tables_per_slot * kNativeIcbStageTableStrideBytes, need_stage_bytes) ||
+        if (!mul_u64(output_slots, stage_tables_per_slot * (is_draw ? req.draw_stage_stride_bytes
+                                                   : kNativeIcbStageTableStrideBytes), need_stage_bytes) ||
             req.out_stage_table_bytes < need_stage_bytes) {
             return NativeIcbStatus::BudgetExceeded;
         }
@@ -457,7 +378,38 @@ NativeIcbStatus plan_expand_common(const gm_native_gpu_profile_t &profile,
     p.gc_version = profile.gc_version;
     p.num_se = profile.num_se;
     p.num_cu = profile.num_cu;
+    p.draw_stage_stride_bytes = req.draw_stage_stride_bytes;
+    p.compute_heap_value = req.compute_heap_value;
     return NativeIcbStatus::Ok;
+}
+
+} // namespace
+
+void emit_nop_dwords(std::vector<uint32_t> &dst, uint32_t count_dw, bool compute_ring) {
+    if (count_dw == 0u)
+        return;
+    if (count_dw == 1u) {
+        dst.push_back(GM_NATIVE_PM4_PKT3_NOP1);
+        return;
+    }
+    const uint32_t hdr = compute_ring
+                             ? gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_NOP, count_dw - 2u)
+                             : gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_NOP, count_dw - 2u);
+    dst.push_back(hdr);
+    for (uint32_t i = 1u; i < count_dw; ++i)
+        dst.push_back(0u);
+}
+
+void emit_ib_chain_tail(std::vector<uint32_t> &dst, uint64_t next_va, uint32_t next_len_dw) {
+    /* Pad 4 dwords so total chain tail is kNativeIcbChainTailDwords (8 dw) and ends with INDIRECT_BUFFER. */
+    for (uint32_t i = 0u; i < 4u; ++i)
+        dst.push_back(GM_NATIVE_PM4_PKT3_NOP1);
+    dst.push_back(gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_INDIRECT_BUFFER, 2u));
+    dst.push_back(static_cast<uint32_t>(next_va & 0xFFFFFFFFull));
+    dst.push_back(static_cast<uint32_t>(next_va >> 32u));
+    dst.push_back((next_len_dw & GM_NATIVE_IB_CNTL_SIZE_MASK) |
+                  GM_NATIVE_IB_CNTL_CHAIN |
+                  GM_NATIVE_IB_CNTL_VALID);
 }
 
 NativeIcbStatus setup_ref_chunks(const NativeIcbRangeParams &params,
@@ -554,7 +506,7 @@ NativeIcbStatus setup_ref_chunks(const NativeIcbRangeParams &params,
         return st;
     if (params.out_stage_table_base_va != 0ull) {
         const uint64_t per_slot_stage = (slot_stride_dw == kNativeIcbDrawSlotPm4Dwords)
-                                            ? (2ull * kNativeIcbStageTableStrideBytes)
+                                            ? (2ull * params.draw_stage_stride_bytes)
                                             : static_cast<uint64_t>(kNativeIcbStageTableStrideBytes);
         uint64_t stage_span = 0ull;
         if (!mul_u64(out_output_slots, per_slot_stage, stage_span))
@@ -587,8 +539,6 @@ NativeIcbStatus setup_ref_chunks(const NativeIcbRangeParams &params,
     return NativeIcbStatus::Ok;
 }
 
-} // namespace
-
 const char *native_icb_status_name(NativeIcbStatus status) {
     switch (status) {
     case NativeIcbStatus::Ok:                  return "Ok";
@@ -615,10 +565,10 @@ NativeIcbStatus native_icb_validate_descriptor(uint32_t command_types,
                                                uint32_t storage_mode,
                                                NativeIcbDescriptorInfo *out_info) {
     if (out_info) *out_info = {};
-    if (command_types == 0u || (command_types & ~(NATIVE_ICB_CMD_MASK_RENDER |
-                                                  NATIVE_ICB_CMD_MASK_COMPUTE)) != 0u)
+    constexpr uint32_t render_types = NATIVE_ICB_CMD_MASK_RENDER | NATIVE_ICB_CMD_MASK_PATCHES;
+    if (command_types == 0u || (command_types & ~(render_types | NATIVE_ICB_CMD_MASK_COMPUTE)) != 0u)
         return NativeIcbStatus::InvalidArg;
-    const bool is_render = (command_types & NATIVE_ICB_CMD_MASK_RENDER) != 0u;
+    const bool is_render = (command_types & render_types) != 0u;
     const bool is_compute = (command_types & NATIVE_ICB_CMD_MASK_COMPUTE) != 0u;
     if (is_render == is_compute)
         return NativeIcbStatus::InvalidArg;
@@ -749,49 +699,6 @@ NativeIcbStatus native_icb_validate_compute_pso_mirror(const gm_native_gpu_profi
                             static_cast<uint64_t>(pso.default_threads[1]) *
                             static_cast<uint64_t>(pso.default_threads[2]);
     if (def_tg > 1024ull)
-        return NativeIcbStatus::InvalidPsoMirror;
-    return NativeIcbStatus::Ok;
-}
-
-NativeIcbStatus native_icb_validate_render_pso_mirror(const gm_native_gpu_profile_t &profile,
-                                                      const NativeIcbRenderPsoMirror &pso) {
-    if (!native_icb_validate_gpu_profile(profile))
-        return NativeIcbStatus::UnsupportedGpu;
-    if ((pso.flags & NATIVE_ICB_PSO_FLAG_VALID) == 0u)
-        return NativeIcbStatus::InvalidPsoMirror;
-    if (pso.gs_code_va == 0ull || !gm_native_va_is_canonical_48(pso.gs_code_va) ||
-        pso.ps_code_va == 0ull || !gm_native_va_is_canonical_48(pso.ps_code_va)) {
-        return NativeIcbStatus::NonCanonicalAddress;
-    }
-    if ((pso.gs_code_va & (GM_NATIVE_GFX12_CODE_ALIGN_BYTES - 1ull)) != 0ull ||
-        (pso.ps_code_va & (GM_NATIVE_GFX12_CODE_ALIGN_BYTES - 1ull)) != 0ull) {
-        return NativeIcbStatus::MisalignedAddress;
-    }
-    if (pso.address32_hi != 0u) {
-        if (static_cast<uint32_t>(pso.gs_code_va >> 32u) != pso.address32_hi ||
-            static_cast<uint32_t>(pso.ps_code_va >> 32u) != pso.address32_hi) {
-            return NativeIcbStatus::InvalidPsoMirror;
-        }
-    }
-    if (pso.gs_num_user_sgprs < 2u || pso.gs_num_user_sgprs > GM_NATIVE_COMPUTE_MAX_USER_SGPRS ||
-        pso.ps_num_user_sgprs < 2u || pso.ps_num_user_sgprs > GM_NATIVE_COMPUTE_MAX_USER_SGPRS) {
-        return NativeIcbStatus::InvalidPsoMirror;
-    }
-    if ((pso.gs_inline_buffer_mask & (1u << 31u)) != 0u ||
-        (pso.ps_inline_buffer_mask & (1u << 31u)) != 0u) {
-        return NativeIcbStatus::InvalidPsoMirror;
-    }
-    const uint32_t gs_inline = popcount_u32(pso.gs_inline_buffer_mask);
-    const uint32_t ps_inline = popcount_u32(pso.ps_inline_buffer_mask);
-    if (gs_inline > GM_NATIVE_COMPUTE_MAX_INLINE_BUFFERS ||
-        ps_inline > GM_NATIVE_COMPUTE_MAX_INLINE_BUFFERS) {
-        return NativeIcbStatus::InvalidPsoMirror;
-    }
-    if ((gs_inline > 0u && 4u + gs_inline * 2u > pso.gs_num_user_sgprs) ||
-        (ps_inline > 0u && 4u + ps_inline * 2u > pso.ps_num_user_sgprs)) {
-        return NativeIcbStatus::InvalidPsoMirror;
-    }
-    if (!gm_native_gfx12_elf_mach_valid(profile.is_gfx12, pso.elf_e_flags))
         return NativeIcbStatus::InvalidPsoMirror;
     return NativeIcbStatus::Ok;
 }
@@ -1071,7 +978,9 @@ NativeIcbStatus native_icb_expand_compute_ref(const gm_native_gpu_profile_t &pro
             }
 
             uint32_t user_sgprs[GM_NATIVE_COMPUTE_MAX_USER_SGPRS] = {};
-            if (!pack_inline_user_sgprs(stage_va, s.s2_s3_value, pso.inline_buffer_mask,
+            if (!pack_inline_user_sgprs(stage_va,
+                                        s.s2_s3_value ? s.s2_s3_value : params.compute_heap_value,
+                                        pso.inline_buffer_mask,
                                         pso.num_user_sgprs, s.kernel_buffer_vas,
                                         inherit_bufs, parent_buffer_vas, parent_buffer_count,
                                         params.zero_page_va, user_sgprs)) {
@@ -1148,364 +1057,10 @@ NativeIcbStatus native_icb_expand_compute_ref(const gm_native_gpu_profile_t &pro
     return out_result.status;
 }
 
-NativeIcbStatus native_icb_expand_draw_ref(const gm_native_gpu_profile_t &profile,
-                                           const NativeIcbRangeParams &params,
-                                           const NativeIcbDrawSlot *slots,
-                                           size_t slot_count,
-                                           const NativeIcbRenderPsoMirror *pso_table,
-                                           size_t pso_count,
-                                           const NativeIcbIndirectRange *indirect_range,
-                                           const uint64_t *parent_vertex_vas,
-                                           size_t parent_vertex_count,
-                                           const uint64_t *parent_fragment_vas,
-                                           size_t parent_fragment_count,
-                                           NativeIcbExpandResult &out_result) {
-    out_result = {};
-    if (!native_icb_validate_gpu_profile(profile)) {
-        out_result.status = NativeIcbStatus::UnsupportedGpu;
-        return out_result.status;
-    }
-    if (params.allowed_cmd_mask == 0u ||
-        (params.allowed_cmd_mask & ~NATIVE_ICB_CMD_MASK_RENDER) != 0u) {
-        out_result.status = NativeIcbStatus::InvalidArg;
-        return out_result.status;
-    }
-    if (!pso_table || pso_count == 0u || pso_count > kNativeIcbMaxPsoCount ||
-        params.pso_table_count == 0u || params.pso_table_count > pso_count) {
-        out_result.status = NativeIcbStatus::InvalidPsoMirror;
-        return out_result.status;
-    }
-    if (parent_vertex_count > kNativeIcbMaxBufferBindings ||
-        parent_fragment_count > kNativeIcbMaxBufferBindings) {
-        out_result.status = NativeIcbStatus::InvalidArg;
-        return out_result.status;
-    }
-
-    const bool inherit_pipe = (params.flags & NATIVE_ICB_FLAG_INHERIT_PIPELINE) != 0u;
-    const bool inherit_bufs = (params.flags & NATIVE_ICB_FLAG_INHERIT_BUFFERS) != 0u;
-    const bool use_indirect = (params.flags & NATIVE_ICB_FLAG_USE_INDIRECT_RANGE) != 0u;
-    const bool strict_fc    = (params.flags & NATIVE_ICB_FLAG_STRICT_FAIL_CLOSED) != 0u;
-
-    if (use_indirect && !indirect_range) {
-        out_result.status = NativeIcbStatus::InvalidArg;
-        return out_result.status;
-    }
-    if (inherit_pipe && params.parent_pso_id >= params.pso_table_count) {
-        out_result.status = NativeIcbStatus::PsoIdOutOfBounds;
-        return out_result.status;
-    }
-
-    uint32_t output_slots = 0u;
-    uint32_t cmds_per_ib = 0u;
-    NativeIcbStatus st = setup_ref_chunks(params, kNativeIcbDrawSlotPm4Dwords,
-                                          output_slots, cmds_per_ib,
-                                          out_result.chunks, out_result.total_ib_bytes);
-    if (st != NativeIcbStatus::Ok) {
-        out_result.status = st;
-        return st;
-    }
-    if (output_slots == 0u) {
-        out_result.status = NativeIcbStatus::Ok;
-        return NativeIcbStatus::Ok;
-    }
-    if (!slots && slot_count > 0u) {
-        out_result.status = NativeIcbStatus::InvalidArg;
-        return out_result.status;
-    }
-
-    const uint32_t range_loc = use_indirect ? indirect_range->location : params.direct_location;
-    const uint32_t range_len = use_indirect ? indirect_range->length   : params.direct_length;
-    NativeIcbStatus first_strict_err = NativeIcbStatus::Ok;
-
-    out_result.total_slots = output_slots;
-
-    for (uint32_t c = 0u; c < out_result.chunks.size(); ++c) {
-        auto &chunk = out_result.chunks[c];
-        const uint32_t chunk_first_k = c * cmds_per_ib;
-
-        for (uint32_t local_i = 0u; local_i < chunk.slots_in_chunk; ++local_i) {
-            const uint32_t k = chunk_first_k + local_i;
-            const size_t slot_start_dw = chunk.dwords.size();
-
-            auto emit_slot_nop = [&](bool count_as_nop_only) {
-                emit_nop_dwords(chunk.dwords, kNativeIcbDrawSlotPm4Dwords, false);
-                chunk.nop_slots++;
-                out_result.nop_slots++;
-                if (!count_as_nop_only)
-                    out_result.rejected_slots++;
-            };
-
-            if (k >= range_len || range_loc > params.max_commands ||
-                k >= params.max_commands - range_loc) {
-                emit_slot_nop(true);
-                continue;
-            }
-            const uint32_t src_idx = range_loc + k;
-            if (!slots || src_idx >= slot_count) {
-                emit_slot_nop(true);
-                continue;
-            }
-
-            const NativeIcbDrawSlot &s = slots[src_idx];
-            if (s.kind == static_cast<uint32_t>(NativeIcbDrawKind::Empty) ||
-                (s.flags & NATIVE_ICB_SLOT_FLAG_DISABLED) != 0u) {
-                emit_slot_nop(true);
-                continue;
-            }
-
-            if ((s.flags & NATIVE_ICB_SLOT_FLAG_INVALID) != 0u) {
-                out_result.invalid_field_slots++;
-                if (first_strict_err == NativeIcbStatus::Ok)
-                    first_strict_err = NativeIcbStatus::InvalidSlot;
-                emit_slot_nop(false);
-                continue;
-            }
-
-            const bool is_direct = (s.kind == static_cast<uint32_t>(NativeIcbDrawKind::Draw));
-            const bool is_indexed = (s.kind == static_cast<uint32_t>(NativeIcbDrawKind::DrawIndexed));
-            if (!is_direct && !is_indexed) {
-                out_result.invalid_field_slots++;
-                if (first_strict_err == NativeIcbStatus::Ok)
-                    first_strict_err = NativeIcbStatus::InvalidSlot;
-                emit_slot_nop(false);
-                continue;
-            }
-            const uint32_t cmd_bit = is_indexed ? NATIVE_ICB_CMD_BIT_DRAW_INDEXED : NATIVE_ICB_CMD_BIT_DRAW;
-            if ((params.allowed_cmd_mask & cmd_bit) == 0u) {
-                out_result.invalid_field_slots++;
-                if (first_strict_err == NativeIcbStatus::Ok)
-                    first_strict_err = NativeIcbStatus::InvalidSlot;
-                emit_slot_nop(false);
-                continue;
-            }
-
-            /* Zero vertex/index count or zero instance count is a legal Metal no-op draw. */
-            if (s.vertex_or_index_count == 0u || s.instance_count == 0u) {
-                emit_slot_nop(true);
-                continue;
-            }
-
-            bool prim_ok = false;
-            const uint32_t gfx12_prim = map_metal_prim_to_gfx12(s.primitive_type, prim_ok);
-            if (!prim_ok) {
-                out_result.invalid_field_slots++;
-                if (first_strict_err == NativeIcbStatus::Ok)
-                    first_strict_err = NativeIcbStatus::InvalidSlot;
-                emit_slot_nop(false);
-                continue;
-            }
-
-            /* Fail-closed PSO lookup against host-validated render mirror table. */
-            if (!inherit_pipe && (s.flags & NATIVE_ICB_SLOT_FLAG_PIPELINE_SET) == 0u) {
-                out_result.oob_pso_slots++;
-                if (first_strict_err == NativeIcbStatus::Ok)
-                    first_strict_err = NativeIcbStatus::PsoIdOutOfBounds;
-                emit_slot_nop(false);
-                continue;
-            }
-            const uint32_t effective_pso_id = inherit_pipe ? params.parent_pso_id : s.pso_id;
-            if (effective_pso_id >= params.pso_table_count) {
-                out_result.oob_pso_slots++;
-                if (first_strict_err == NativeIcbStatus::Ok)
-                    first_strict_err = NativeIcbStatus::PsoIdOutOfBounds;
-                emit_slot_nop(false);
-                continue;
-            }
-
-            const NativeIcbRenderPsoMirror &pso = pso_table[effective_pso_id];
-            const NativeIcbStatus pso_st = native_icb_validate_render_pso_mirror(profile, pso);
-            if (pso_st != NativeIcbStatus::Ok) {
-                out_result.oob_pso_slots++;
-                if (first_strict_err == NativeIcbStatus::Ok)
-                    first_strict_err = pso_st;
-                emit_slot_nop(false);
-                continue;
-            }
-
-            /* Validate index buffer VA & alignment for indexed draws. */
-            uint32_t gfx12_idx_type = GM_NATIVE_INDEX_TYPE_U16;
-            uint64_t effective_index_va = 0ull;
-            if (is_indexed) {
-                uint64_t elem_bytes = 0ull;
-                if (s.index_type == static_cast<uint32_t>(NativeIcbIndexType::UInt16)) {
-                    gfx12_idx_type = GM_NATIVE_INDEX_TYPE_U16;
-                    elem_bytes = 2ull;
-                } else if (s.index_type == static_cast<uint32_t>(NativeIcbIndexType::UInt32)) {
-                    gfx12_idx_type = GM_NATIVE_INDEX_TYPE_U32;
-                    elem_bytes = 4ull;
-                } else {
-                    out_result.invalid_field_slots++;
-                    if (first_strict_err == NativeIcbStatus::Ok)
-                        first_strict_err = NativeIcbStatus::InvalidSlot;
-                    emit_slot_nop(false);
-                    continue;
-                }
-                if (s.index_buffer_va == 0ull || !gm_native_va_is_canonical_48(s.index_buffer_va) ||
-                    (s.index_buffer_va & (elem_bytes - 1ull)) != 0ull) {
-                    out_result.invalid_va_slots++;
-                    if (first_strict_err == NativeIcbStatus::Ok)
-                        first_strict_err = NativeIcbStatus::MisalignedAddress;
-                    emit_slot_nop(false);
-                    continue;
-                }
-                uint64_t idx_off = 0ull;
-                uint64_t draw_bytes = 0ull;
-                if (!mul_u64(s.first_vertex_or_index, elem_bytes, idx_off) ||
-                    !add_u64(s.index_buffer_va, idx_off, effective_index_va) ||
-                    !mul_u64(s.vertex_or_index_count, elem_bytes, draw_bytes) ||
-                    validate_gpu_span(effective_index_va, draw_bytes, elem_bytes) != NativeIcbStatus::Ok) {
-                    out_result.invalid_va_slots++;
-                    if (first_strict_err == NativeIcbStatus::Ok)
-                        first_strict_err = NativeIcbStatus::NonCanonicalAddress;
-                    emit_slot_nop(false);
-                    continue;
-                }
-            }
-
-            /* Resolve GS (VS) & PS Stage Binding Table VAs and pack inline User SGPRs. */
-            uint64_t vs_stage_va = s.vs_stage_table_va;
-            uint64_t ps_stage_va = s.ps_stage_table_va;
-            if (vs_stage_va == 0ull) {
-                if (params.out_stage_table_base_va != 0ull) {
-                    uint64_t off = 0ull;
-                    if (!mul_u64(k, 2ull * kNativeIcbStageTableStrideBytes, off) ||
-                        !add_u64(params.out_stage_table_base_va, off, vs_stage_va)) {
-                        out_result.invalid_va_slots++;
-                        if (first_strict_err == NativeIcbStatus::Ok)
-                            first_strict_err = NativeIcbStatus::NonCanonicalAddress;
-                        emit_slot_nop(false);
-                        continue;
-                    }
-                } else {
-                    vs_stage_va = params.zero_page_va;
-                }
-            }
-            if (ps_stage_va == 0ull) {
-                if (params.out_stage_table_base_va != 0ull) {
-                    uint64_t off = 0ull;
-                    if (!mul_u64(k, 2ull * kNativeIcbStageTableStrideBytes, off) ||
-                        !add_u64(off, kNativeIcbStageTableStrideBytes, off) ||
-                        !add_u64(params.out_stage_table_base_va, off, ps_stage_va)) {
-                        out_result.invalid_va_slots++;
-                        if (first_strict_err == NativeIcbStatus::Ok)
-                            first_strict_err = NativeIcbStatus::NonCanonicalAddress;
-                        emit_slot_nop(false);
-                        continue;
-                    }
-                } else {
-                    ps_stage_va = params.zero_page_va;
-                }
-            }
-
-            uint32_t gs_user[GM_NATIVE_COMPUTE_MAX_USER_SGPRS] = {};
-            uint32_t ps_user[GM_NATIVE_COMPUTE_MAX_USER_SGPRS] = {};
-            if (!pack_inline_user_sgprs(vs_stage_va, 0ull, pso.gs_inline_buffer_mask,
-                                        pso.gs_num_user_sgprs, s.vertex_buffer_vas,
-                                        inherit_bufs, parent_vertex_vas, parent_vertex_count,
-                                        params.zero_page_va, gs_user) ||
-                !pack_inline_user_sgprs(ps_stage_va, 0ull, pso.ps_inline_buffer_mask,
-                                        pso.ps_num_user_sgprs, s.fragment_buffer_vas,
-                                        inherit_bufs, parent_fragment_vas, parent_fragment_count,
-                                        params.zero_page_va, ps_user)) {
-                out_result.invalid_va_slots++;
-                if (first_strict_err == NativeIcbStatus::Ok)
-                    first_strict_err = NativeIcbStatus::MisalignedAddress;
-                emit_slot_nop(false);
-                continue;
-            }
-
-            /* Emit GFX12 graphics SH + UCONFIG + DRAW PM4 packets into this slot's 96-dw window. */
-            const uint32_t gs_pgm_lo = static_cast<uint32_t>((pso.gs_code_va >> 8u) & 0xFFFFFFFFull);
-            const uint32_t gs_pgm_hi = static_cast<uint32_t>((pso.gs_code_va >> 40u) & 0xFFull);
-            const uint32_t gs_rsrc3 = pso.gs_rsrc3 ? pso.gs_rsrc3 : 0xFFFFFDFDu;
-            const uint32_t gs_rsrc4 = pso.gs_rsrc4 ? pso.gs_rsrc4 : ((127u << 16u) | (1u << 11u) | 0x3FFu);
-            const uint32_t gs_blk[4] = {gs_rsrc4, gs_pgm_lo, pso.gs_rsrc1, pso.gs_rsrc2};
-
-            emit_gfx_sh_seq(chunk.dwords, GM_NATIVE_R_00B218_SPI_SHADER_PGM_HI_ES, &gs_pgm_hi, 1u);
-            emit_gfx_sh_seq(chunk.dwords, GM_NATIVE_R_00B21C_SPI_SHADER_PGM_RSRC3_GS, &gs_rsrc3, 1u);
-            emit_gfx_sh_seq(chunk.dwords, GM_NATIVE_R_00B220_SPI_SHADER_PGM_RSRC4_GS, gs_blk, 4u);
-
-            const uint32_t ps_pgm_lo = static_cast<uint32_t>((pso.ps_code_va >> 8u) & 0xFFFFFFFFull);
-            const uint32_t ps_pgm_hi = static_cast<uint32_t>((pso.ps_code_va >> 40u) & 0xFFull);
-            const uint32_t ps_rsrc3 = pso.ps_rsrc3 ? pso.ps_rsrc3 : 0x0000FFFFu;
-            const uint32_t ps_rsrc4 = pso.ps_rsrc4 ? pso.ps_rsrc4 : ((1u << 10u) | 0x3FFu);
-            const uint32_t ps_blk[5] = {ps_rsrc4, ps_pgm_lo, ps_pgm_hi, pso.ps_rsrc1, pso.ps_rsrc2};
-
-            emit_gfx_sh_seq(chunk.dwords, GM_NATIVE_R_00B018_SPI_SHADER_PGM_RSRC3_PS, &ps_rsrc3, 1u);
-            emit_gfx_sh_seq(chunk.dwords, GM_NATIVE_R_00B01C_SPI_SHADER_PGM_RSRC4_PS, ps_blk, 5u);
-            emit_gfx_sh_seq(chunk.dwords, GM_NATIVE_R_00B0C4_SPI_SHADER_GS_OUT_CONFIG_PS,
-                            &pso.spi_gs_out_config_ps, 1u);
-
-            emit_gfx_sh_seq(chunk.dwords, GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0,
-                            gs_user, pso.gs_num_user_sgprs);
-            emit_gfx_sh_seq(chunk.dwords, GM_NATIVE_R_00B030_SPI_SHADER_USER_DATA_PS_0,
-                            ps_user, pso.ps_num_user_sgprs);
-
-            emit_gfx_ucfg_idx(chunk.dwords, GM_NATIVE_R_030908_VGT_PRIMITIVE_TYPE,
-                              GM_NATIVE_UCFG_IDX_PRIM_TYPE, gfx12_prim);
-            emit_gfx_ucfg_one(chunk.dwords, GM_NATIVE_R_030998_VGT_GS_OUT_PRIM_TYPE,
-                              map_gfx12_outprim(gfx12_prim));
-
-            chunk.dwords.push_back(gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_NUM_INSTANCES, 0u));
-            chunk.dwords.push_back(s.instance_count);
-
-            const uint32_t vtx_offset = is_indexed
-                                            ? static_cast<uint32_t>(s.base_vertex)
-                                            : s.first_vertex_or_index;
-            emit_gfx_ucfg_one(chunk.dwords, GM_NATIVE_R_030928_GE_INDX_OFFSET, vtx_offset);
-            emit_gfx_ucfg_one(chunk.dwords, GM_NATIVE_R_030968_VGT_INSTANCE_BASE_ID, s.base_instance);
-
-            if (is_indexed) {
-                emit_gfx_ucfg_idx(chunk.dwords, GM_NATIVE_R_03090C_VGT_INDEX_TYPE,
-                                  GM_NATIVE_UCFG_IDX_INDEX_TYPE, gfx12_idx_type);
-                const uint32_t max_idx = s.max_index_count ? s.max_index_count : s.vertex_or_index_count;
-                chunk.dwords.push_back(gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_DRAW_INDEX_2, 4u));
-                chunk.dwords.push_back(max_idx);
-                chunk.dwords.push_back(static_cast<uint32_t>(effective_index_va & 0xFFFFFFFFull));
-                chunk.dwords.push_back(static_cast<uint32_t>(effective_index_va >> 32u));
-                chunk.dwords.push_back(s.vertex_or_index_count);
-                chunk.dwords.push_back(GM_NATIVE_DI_SRC_SEL_DMA);
-            } else {
-                chunk.dwords.push_back(gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_DRAW_INDEX_AUTO, 1u));
-                chunk.dwords.push_back(s.vertex_or_index_count);
-                chunk.dwords.push_back(GM_NATIVE_DI_SRC_SEL_AUTO_INDEX);
-            }
-
-            if ((pso.flags & NATIVE_ICB_PSO_FLAG_HAS_VRS_EXPORT) != 0u)
-                emit_gfx_vrs_wa_bop(chunk.dwords);
-
-            const size_t emitted = chunk.dwords.size() - slot_start_dw;
-            if (emitted > kNativeIcbDrawSlotPm4Dwords) {
-                out_result.status = NativeIcbStatus::BudgetExceeded;
-                return out_result.status;
-            }
-            emit_nop_dwords(chunk.dwords,
-                            kNativeIcbDrawSlotPm4Dwords - static_cast<uint32_t>(emitted), false);
-
-            chunk.active_cmds++;
-            out_result.active_cmds++;
-        }
-
-        if (chunk.chained_to_next) {
-            const auto &next_chunk = out_result.chunks[c + 1u];
-            emit_ib_chain_tail(chunk.dwords, next_chunk.gpu_va, next_chunk.len_dw);
-            out_result.chain_hops++;
-        }
-    }
-
-    out_result.status = (strict_fc && first_strict_err != NativeIcbStatus::Ok)
-                            ? first_strict_err
-                            : NativeIcbStatus::Ok;
-    return out_result.status;
-}
-
 NativeIcbStatus native_icb_validate_pm4_chain(const std::vector<NativeIcbIbChunk> &chunks,
-                                              bool is_draw,
                                               uint64_t max_budget_bytes,
                                               const NativeIcbComputePsoMirror *compute_psos,
                                               size_t compute_pso_count,
-                                              const NativeIcbRenderPsoMirror *render_psos,
-                                              size_t render_pso_count,
                                               NativeIcbPm4ValidationStats *out_stats) {
     NativeIcbPm4ValidationStats stats = {};
     if (chunks.empty() || chunks.size() > kNativeIcbMaxIbChunks)
@@ -1514,10 +1069,6 @@ NativeIcbStatus native_icb_validate_pm4_chain(const std::vector<NativeIcbIbChunk
     uint64_t total_bytes = 0ull;
     uint32_t last_cs_pgm_lo = 0u, last_cs_pgm_hi = 0u;
     bool have_cs_pgm = false;
-    uint32_t last_gs_pgm_lo = 0u, last_gs_pgm_hi = 0u;
-    uint32_t last_ps_pgm_lo = 0u, last_ps_pgm_hi = 0u;
-    bool have_gs_pgm_lo = false, have_gs_pgm_hi = false;
-    bool have_ps_pgm = false;
 
     for (size_t c = 0u; c < chunks.size(); ++c) {
         const auto &ch = chunks[c];
@@ -1567,8 +1118,6 @@ NativeIcbStatus native_icb_validate_pm4_chain(const std::vector<NativeIcbIbChunk
             stats.packets_validated++;
 
             if (op == GM_NATIVE_PM4_OP_NOP) {
-                if (is_draw && is_compute_pkt)
-                    return NativeIcbStatus::MalformedPm4;
                 stats.nop_pkts++;
             } else if (op == GM_NATIVE_PM4_OP_INDIRECT_BUFFER) {
                 if (!expect_chain || saw_chain || is_compute_pkt || payload_dw != 3u)
@@ -1587,7 +1136,7 @@ NativeIcbStatus native_icb_validate_pm4_chain(const std::vector<NativeIcbIbChunk
                     return NativeIcbStatus::MalformedPm4;
                 saw_chain = true;
                 stats.chain_pkts++;
-            } else if (!is_draw) {
+            } else {
                 if (!is_compute_pkt)
                     return NativeIcbStatus::MalformedPm4;
                 switch (op) {
@@ -1644,99 +1193,6 @@ NativeIcbStatus native_icb_validate_pm4_chain(const std::vector<NativeIcbIbChunk
                     break;
                 case GM_NATIVE_PM4_OP_ACQUIRE_MEM:
                     if (payload_dw != 7u || p[6] != GM_NATIVE_GCR_CNTL_L0_COHERENT)
-                        return NativeIcbStatus::MalformedPm4;
-                    stats.barrier_pkts++;
-                    break;
-                default:
-                    return NativeIcbStatus::MalformedPm4;
-                }
-            } else {
-                if (is_compute_pkt)
-                    return NativeIcbStatus::MalformedPm4;
-                switch (op) {
-                case GM_NATIVE_PM4_OP_SET_SH_REG: {
-                    if (payload_dw < 2u)
-                        return NativeIcbStatus::MalformedPm4;
-                    const uint32_t base_off = p[0] & 0xFFFFu;
-                    for (size_t k = 1u; k < payload_dw; ++k) {
-                        const uint32_t addr =
-                            GM_NATIVE_GFX12_SH_REG_BASE + ((base_off + static_cast<uint32_t>(k - 1u)) << 2u);
-                        if (!gm_native_gfx12_is_sh_reg(addr))
-                            return NativeIcbStatus::MalformedPm4;
-                        if (addr == GM_NATIVE_R_00B224_SPI_SHADER_PGM_LO_ES) {
-                            last_gs_pgm_lo = p[k];
-                            have_gs_pgm_lo = true;
-                        } else if (addr == GM_NATIVE_R_00B218_SPI_SHADER_PGM_HI_ES) {
-                            last_gs_pgm_hi = p[k];
-                            have_gs_pgm_hi = true;
-                        } else if (addr == GM_NATIVE_R_00B020_SPI_SHADER_PGM_LO_PS) {
-                            last_ps_pgm_lo = p[k];
-                        } else if (addr == GM_NATIVE_R_00B024_SPI_SHADER_PGM_HI_PS) {
-                            last_ps_pgm_hi = p[k];
-                            have_ps_pgm = true;
-                        }
-                    }
-                    stats.set_sh_pkts++;
-                    break;
-                }
-                case GM_NATIVE_PM4_OP_SET_UCONFIG_REG:
-                case GM_NATIVE_PM4_OP_SET_UCONFIG_REG_INDEX: {
-                    if (payload_dw < 2u)
-                        return NativeIcbStatus::MalformedPm4;
-                    const uint32_t base_off = p[0] & 0xFFFFu;
-                    for (size_t k = 1u; k < payload_dw; ++k) {
-                        const uint32_t addr =
-                            GM_NATIVE_GFX12_UCONFIG_REG_BASE + ((base_off + static_cast<uint32_t>(k - 1u)) << 2u);
-                        if (!gm_native_gfx12_is_ucfg_reg(addr))
-                            return NativeIcbStatus::MalformedPm4;
-                    }
-                    stats.set_ucfg_pkts++;
-                    break;
-                }
-                case GM_NATIVE_PM4_OP_NUM_INSTANCES:
-                    if (payload_dw != 1u || p[0] == 0u)
-                        return NativeIcbStatus::MalformedPm4;
-                    break;
-                case GM_NATIVE_PM4_OP_DRAW_INDEX_AUTO:
-                case GM_NATIVE_PM4_OP_DRAW_INDEX_2: {
-                    if (!have_gs_pgm_lo || !have_gs_pgm_hi || !have_ps_pgm)
-                        return NativeIcbStatus::MalformedPm4;
-                    const uint64_t gs_va = reconstruct_code_va_48(last_gs_pgm_lo, last_gs_pgm_hi);
-                    const uint64_t ps_va = reconstruct_code_va_48(last_ps_pgm_lo, last_ps_pgm_hi);
-                    if (gs_va == 0ull || !gm_native_va_is_canonical_48(gs_va) ||
-                        ps_va == 0ull || !gm_native_va_is_canonical_48(ps_va)) {
-                        return NativeIcbStatus::NonCanonicalAddress;
-                    }
-                    if (render_psos != nullptr) {
-                        bool matched = false;
-                        for (size_t j = 0u; j < render_pso_count; ++j) {
-                            if ((render_psos[j].flags & NATIVE_ICB_PSO_FLAG_VALID) != 0u &&
-                                render_psos[j].gs_code_va == gs_va &&
-                                render_psos[j].ps_code_va == ps_va) {
-                                matched = true;
-                                break;
-                            }
-                        }
-                        if (!matched)
-                            return NativeIcbStatus::PsoIdOutOfBounds;
-                    }
-                    if (op == GM_NATIVE_PM4_OP_DRAW_INDEX_AUTO) {
-                        if (payload_dw != 2u || p[0] == 0u || p[1] != GM_NATIVE_DI_SRC_SEL_AUTO_INDEX)
-                            return NativeIcbStatus::MalformedPm4;
-                        stats.draw_auto_pkts++;
-                    } else {
-                        if (payload_dw != 5u || p[0] == 0u || p[3] == 0u || p[4] != GM_NATIVE_DI_SRC_SEL_DMA)
-                            return NativeIcbStatus::MalformedPm4;
-                        const uint64_t idx_va =
-                            static_cast<uint64_t>(p[1]) | (static_cast<uint64_t>(p[2]) << 32u);
-                        if (idx_va == 0ull || !gm_native_va_is_canonical_48(idx_va))
-                            return NativeIcbStatus::NonCanonicalAddress;
-                        stats.draw_indexed_pkts++;
-                    }
-                    break;
-                }
-                case GM_NATIVE_PM4_OP_RELEASE_MEM:
-                    if (payload_dw != 7u || (p[0] & 0x3Fu) != GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS)
                         return NativeIcbStatus::MalformedPm4;
                     stats.barrier_pkts++;
                     break;

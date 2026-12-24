@@ -439,6 +439,9 @@ MtlStatus validate_scissor_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h,
                                 gm_native_gfx_scissor_t &out_sc,
                                 std::string &out_error);
 
+/* The four words a clear shader exports: float bits, or integers already clamped to the format. */
+bool clear_color_shader_words(uint32_t mtl_pixel_format, double r, double g, double b, double a, uint32_t out[4]);
+
 /* Convert float4/double4 clear color into exact pixel bytes for linear color targets. */
 bool encode_clear_color_pixel(uint32_t mtl_pixel_format,
                               double r, double g, double b, double a,

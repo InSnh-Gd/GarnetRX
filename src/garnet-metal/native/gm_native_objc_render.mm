@@ -730,6 +730,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     uint32_t _fsScratchBytesPerWave;
     uint32_t _sampleCount;
     uint32_t _maxVertexAmplificationCount;
+    BOOL _supportsIcb;
     BOOL _alphaToCoverage;
     BOOL _alphaToOne;
     BOOL _fsUsesDiscard;
@@ -768,6 +769,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     }
 
     MTLRenderPipelineDescriptor *rpd = static_cast<MTLRenderPipelineDescriptor *>(descriptor);
+    _supportsIcb = rpd.supportIndirectCommandBuffers;
     id vsObj = rpd.vertexFunction;
     id fsObj = rpd.fragmentFunction;
     if (vsObj && ![vsObj isKindOfClass:[GarnetNativeFunction class]]) {
@@ -1042,6 +1044,14 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 
     if (!compile_inline_samplers(core->surfaceCtx, vsNirOut.meta, _vsInlineSamplers, err) ||
         !compile_inline_samplers(core->surfaceCtx, fsNirOut.meta, _fsInlineSamplers, err)) {
+        ralloc_free(vsNir);
+        if (fsNir) ralloc_free(fsNir);
+        if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));
+        return nil;
+    }
+
+    if (fsObj && !gm::native::render_detail::color_inputs_bindable(
+                     fsNirOut.meta.fb_fetch_mask, rpd.colorAttachments, rpd.supportIndirectCommandBuffers, err)) {
         ralloc_free(vsNir);
         if (fsNir) ralloc_free(fsNir);
         if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));
@@ -1419,6 +1429,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     if (!self) {
         return nil;
     }
+    _supportsIcb = [descriptor respondsToSelector:@selector(supportIndirectCommandBuffers)] &&
+                   [(MTLRenderPipelineDescriptor *)descriptor supportIndirectCommandBuffers];
     if (![self gmApplyArchivePayload:payload
                                 core:std::move(core)
                               device:device
@@ -1591,7 +1603,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 128; }
 - (NSUInteger)threadExecutionWidth { return _gfxPso.ps_wave32 ? 32 : 64; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore { return _core; }
+- (BOOL)supportIndirectCommandBuffers { return _supportsIcb; }
 - (const gm_native_gfx_pipeline_state_t &)gmGfxPipelineState { return _gfxPso; }
 - (const gm_native_gfx_pso_pm4_chunk_t &)gmBakedPipelinePm4 { return _bakedPsoPm4; }
 - (const gm_native_gfx_blend_state_t &)gmBlendForAttachment:(NSUInteger)index {

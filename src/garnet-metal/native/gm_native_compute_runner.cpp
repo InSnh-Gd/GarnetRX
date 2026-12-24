@@ -654,7 +654,6 @@ bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
         live_ranges_.add(bo.gpu_va, bo.size);
         out_buf.owner_id = owner_id;
         out_buf.vm_flags = vm_flags;
-        allocated_bytes_ += out_buf.size;
         return true;
     }
     const uint32_t heap = prefer_vram ? AMDGPU_GEM_DOMAIN_VRAM : AMDGPU_GEM_DOMAIN_GTT;
@@ -664,12 +663,10 @@ bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
                                    eff_align, true, out_buf, out_error)) {
                 return false;
             }
-            allocated_bytes_ += out_buf.size;
             return true;
         }
         return false;
     }
-    allocated_bytes_ += out_buf.size;
     return true;
 }
 
@@ -732,7 +729,6 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
         const uint64_t dcc_flags = AMDGPU_GEM_CREATE_NO_CPU_ACCESS | AMDGPU_GEM_CREATE_GFX12_DCC;
         if (alloc_internal_bo(dcc_plan.alloc_size, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
                               dcc_plan.alignment, false, out_buf, out_error, dcc_flags)) {
-            allocated_bytes_ += out_buf.size;
             return true;
         }
     }
@@ -758,7 +754,6 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
         live_ranges_.add(bo.gpu_va, bo.size);
         out_buf.owner_id = owner_id;
         out_buf.vm_flags = vm_flags;
-        allocated_bytes_ += out_buf.size;
         return true;
     }
     /* Non-DCC or clean fallback: never set AMDGPU_GEM_CREATE_GFX12_DCC on non-DCC/GTT BOs. */
@@ -770,7 +765,6 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
             return false;
         }
     }
-    allocated_bytes_ += out_buf.size;
     return true;
 }
 
@@ -858,7 +852,6 @@ bool NativeComputeRunner::import_host_buffer(void *user_ptr,
     out_buf.is_host_import = true;
     out_buf.is_read_only = read_only;
     live_ranges_.add(base_gpu_va, span.page_span);
-    allocated_bytes_ += out_buf.size;
     return true;
 #endif
 }
@@ -935,7 +928,6 @@ bool NativeComputeRunner::import_ioaccel_vram_buffer(uint32_t kms_handle,
     out_buf.is_ioaccel_vram = true;
     out_buf.has_gfx12_dcc = has_dcc;
     live_ranges_.add(gpu_va, eff_size);
-    allocated_bytes_ += out_buf.size;
     return true;
 #endif
 }
@@ -989,7 +981,10 @@ bool NativeComputeRunner::call_kext_struct(uint32_t selector,
 }
 
 void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
-    const uint64_t sz = buf.size;
+    if (buf.is_client_resource) {
+        client_resource_bytes_ -= std::min(client_resource_bytes_, buf.size);
+        buf.is_client_resource = false;
+    }
     if (impl_ && impl_->recycle_pool && native_buffer_is_recycle_eligible(buf)) {
         NativeBo bo{};
         bo.gpu_va = buf.gpu_va;
@@ -1006,15 +1001,9 @@ void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
         live_ranges_.remove(bo.gpu_va);
         impl_->recycle_pool->recycle(bo);
         buf = {};
-        if (sz > 0ull) {
-            allocated_bytes_ = (allocated_bytes_ >= sz) ? (allocated_bytes_ - sz) : 0ull;
-        }
         return;
     }
     free_internal_bo(buf);
-    if (sz > 0ull && buf.size == 0ull) {
-        allocated_bytes_ = (allocated_bytes_ >= sz) ? (allocated_bytes_ - sz) : 0ull;
-    }
 }
 
 void NativeComputeRunner::defer_free_buffer(NativeBuffer &buf, uint64_t retire_seq) {
@@ -3099,8 +3088,8 @@ bool NativeComputeRunner::compile_meta_buffer_copy(NativeCompiledKernel &out_ker
     return true;
 }
 
-bool NativeComputeRunner::compile_meta_icb_expand_compute(NativeCompiledKernel &out_kernel,
-                                                           std::string &out_error) {
+bool NativeComputeRunner::compile_meta_icb_expand(bool draw, NativeCompiledKernel &out_kernel,
+                                                  std::string &out_error) {
     out_kernel = {};
     if (!initialized_) {
         out_error = "runner is not initialized";
@@ -3110,9 +3099,10 @@ bool NativeComputeRunner::compile_meta_icb_expand_compute(NativeCompiledKernel &
     mopts.record_asm = true;
     mopts.record_ir = false;
     gm_aco_compiled_shader compiled =
-        gm_meta_compile_icb_expand_compute(impl_->rad_info.family, mopts);
+        draw ? gm_meta_compile_icb_expand_draw(impl_->rad_info.family, mopts)
+             : gm_meta_compile_icb_expand_compute(impl_->rad_info.family, mopts);
     if (!compiled.ok || compiled.code.empty()) {
-        out_error = "gm_meta_compile_icb_expand_compute failed: " + compiled.error;
+        out_error = "ICB expander compile failed: " + compiled.error;
         return false;
     }
 
@@ -3152,11 +3142,11 @@ bool NativeComputeRunner::compile_meta_icb_expand_compute(NativeCompiledKernel &
 
     gm_native_shader_rsrc_regs_t regs = {};
     if (!gm_native_derive_shader_rsrc(&gpu_profile_, &rsrc_in, &regs)) {
-        out_error = "gm_native_derive_shader_rsrc failed for icb_expand_compute";
+        out_error = "gm_native_derive_shader_rsrc failed for the ICB expander";
         return false;
     }
 
-    out_kernel.name = "gm_meta_icb_expand_compute";
+    out_kernel.name = draw ? "gm_meta_icb_expand_draw" : "gm_meta_icb_expand_compute";
     out_kernel.code_va = code_heap_bo_.gpu_va + aligned_off;
     out_kernel.code_size = static_cast<uint32_t>(code_bytes);
     out_kernel.wave_size = rsrc_in.wave_size;
