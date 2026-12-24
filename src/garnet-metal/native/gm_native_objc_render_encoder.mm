@@ -22,6 +22,7 @@
 
 #include "gm_mesa_gfx_bridge.h"
 #include "gm_native_mem.h"
+#include "gm_native_ngg_cull.h"
 #include "gm_native_mtl_heap_sync_state.h"
 #include "gm_native_render_arena.h"
 #include "gm_native_rt_accel_pure.h"
@@ -502,8 +503,7 @@ struct IoSurfaceWrites {
 }
 
 - (BOOL)gmValidateAmpForCurrentDraw {
-    const bool isWs = gm::native::mtl::is_current_process_window_server();
-    const uint32_t devMax = gm::native::mtl::native_vertex_amp_max_count(isWs);
+    const uint32_t devMax = gm::native::mtl::native_vertex_amp_max_count();
     const uint32_t psoMax = _pipeline ? [_pipeline gmMaxVertexAmplificationCount] : 1u;
     const uint32_t effMax = std::min(devMax, psoMax);
     std::string why;
@@ -523,8 +523,7 @@ struct IoSurfaceWrites {
     static_assert(sizeof(MTLVertexAmplificationViewMapping) ==
                       sizeof(gm::native::mtl::VertexAmpViewMapping),
                   "MTLVertexAmplificationViewMapping layout must match VertexAmpViewMapping");
-    const bool isWs = gm::native::mtl::is_current_process_window_server();
-    const uint32_t devMax = gm::native::mtl::native_vertex_amp_max_count(isWs);
+    const uint32_t devMax = gm::native::mtl::native_vertex_amp_max_count();
     gm::native::mtl::VertexAmpViewMapping tmp[gm::native::mtl::kMaxVertexAmpCount] = {};
     const gm::native::mtl::VertexAmpViewMapping *mp = nullptr;
     if (viewMappings && count > 0u && count <= gm::native::mtl::kMaxVertexAmpCount) {
@@ -1999,10 +1998,15 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
 
     [self gmEncodePatchPrepasses];
-    /* Commands written earlier in this command buffer must have landed before the
-     * pass expands them: an external batch drains the pending work. */
-    if (pools && std::any_of(pools->draws.begin(), pools->draws.end(),
-                             [](const auto &rd) { return rd.icb != nullptr; })) {
+    /* The pass expands indirect commands while it is encoded. An external batch first
+     * drains the pending work when that work can produce what the expander reads: the
+     * commands or the range. Commands only the CPU has written need no drain. */
+    const bool cbWaits = [_cmdBuf gmHasEncodedWaits];
+    if (pools && std::any_of(pools->draws.begin(), pools->draws.end(), [cbWaits](const auto &rd) {
+            return rd.icb != nullptr &&
+                   (cbWaits || rd.icb->indirectRangeVA != 0ull || [rd.icb->icb gmIsSparse] ||
+                    [rd.icb->icb gmMayBeGpuWritten]);
+        })) {
         [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable { return nil; }];
     }
     [_cmdBuf gmAppendRenderPassBatch:^NSError * _Nullable (
@@ -2716,6 +2720,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     gm_native_gfx_viewport_t effVp = rd.viewport;
                     gm_native_gfx_scissor_t effSc = rd.scissor;
                     uint32_t layerOff = 0u;
+                    uint32_t ampVpOff = 0u;
                     if (ampLoop > 1u) {
                         const uint32_t vpOff = rd.ampMappings[ampId].viewport_array_index_offset;
                         layerOff = rd.ampMappings[ampId].render_target_array_index_offset;
@@ -2724,6 +2729,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                 5, @"vertex amplification viewportArrayIndexOffset out of bounds");
                         }
                         effVp = vpSlice[vpOff];
+                        ampVpOff = vpOff;
                         if (scCount > 1u) {
                             if (vpOff >= scCount) {
                                 return gm::native::mtl::make_native_objc_error(
@@ -2744,11 +2750,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     call.has_viewport = (dirty & gm::native::kRenderDirtyViewport) != 0u;
                     call.scissor = effSc;
                     call.has_scissor = (dirty & gm::native::kRenderDirtyScissor) != 0u;
-                    if (ampLoop == 1u) {
-                        for (uint32_t vi = 1u; vi < std::max(vpCount, scCount); ++vi) {
-                            call.more_viewports.push_back(vi < vpCount ? vpSlice[vi] : effVp);
-                            call.more_scissors.push_back(vi < scCount ? scSlice[vi] : effSc);
-                        }
+                    /* A viewport index the shader writes counts from the view's offset. */
+                    for (uint32_t vi = 1u; ampVpOff + vi < std::max(vpCount, scCount); ++vi) {
+                        const uint32_t at = ampVpOff + vi;
+                        call.more_viewports.push_back(at < vpCount ? vpSlice[at] : effVp);
+                        call.more_scissors.push_back(at < scCount ? scSlice[at] : effSc);
                     }
                     call.raster = rd.raster;
                     call.has_raster = (dirty & gm::native::kRenderDirtyRaster) != 0u;
@@ -2833,8 +2839,15 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     const BOOL usesGsSt = rd.meshPipeline
                                               ? [rd.meshPipeline gmMeshUsesStageTable]
                                               : [rd.pipeline gmVsUsesStageTable];
+                    /* A culling vertex shader reads the draw's raster and viewport state. */
+                    gm::air::GmNggCullState cullState{};
+                    if (!rd.meshPipeline && rd.pipeline && [rd.pipeline gmGfxPipelineState].ngg_culling) {
+                        cullState = gm::native::ngg_cull_state_for_draw(
+                            rd.raster, effVp, vpSlice, vpCount, targetSamples, samplePositions.count != 0u);
+                    }
                     if (usesGsSt || ampLoop > 1u) {
-                        if (vsStCache.can_reuse(pipeKey, rd.vsBindVer, ampId)) {
+                        if (vsStCache.can_reuse(pipeKey, rd.vsBindVer, ampId,
+                                                gm::native::ngg_cull_reuse_key(cullState))) {
                             vsStVA = vsStCache.stage_table_va;
                         } else {
                             void *stCpu = nullptr;
@@ -2857,12 +2870,14 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                         gm::native::mtl::kStageTableAmplificationIdOffset,
                                     &ampId, sizeof(ampId));
                             }
+                            gm::native::write_stage_cull_state(static_cast<uint8_t *>(stCpu), cullState);
                             if (rd.meshPipeline) {
                                 [rd.meshPipeline gmWriteInlineSamplers:stCpu fragment:NO];
                             } else if (rd.pipeline) {
                                 [rd.pipeline gmWriteInlineSamplers:stCpu fragment:NO];
                             }
-                            vsStCache.record(pipeKey, rd.vsBindVer, vsStVA, ampId);
+                            vsStCache.record(pipeKey, rd.vsBindVer, vsStVA, ampId,
+                                             gm::native::ngg_cull_reuse_key(cullState));
                         }
                     }
                     call.gs_user_start = 0u;
@@ -2979,7 +2994,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                                   ? [rd.meshPipeline gmFsUsesStageTable]
                                                   : [rd.pipeline gmFsUsesStageTable];
                         if (fsUsesSt) {
-                            if (fsStCache.can_reuse(pipeKey, rd.fsBindVer)) {
+                            const uint32_t fsAmpId = ampLoop > 1u ? ampId : 0u; /* [[amplification_id]] */
+                            if (fsStCache.can_reuse(pipeKey, rd.fsBindVer, fsAmpId)) {
                                 fsStVA = fsStCache.stage_table_va;
                             } else {
                                 void *stCpu = nullptr;
@@ -2995,6 +3011,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                     pools->sampPool.slice_count(rd.fsSamplers));
                                 gm::native::render_detail::write_stage_sample_positions(
                                     static_cast<uint8_t *>(stCpu), samplePositions, targetSamples);
+                                std::memcpy(static_cast<uint8_t *>(stCpu) +
+                                                gm::native::mtl::kStageTableAmplificationIdOffset,
+                                            &fsAmpId, sizeof(fsAmpId));
                                 if (!write_color_inputs(static_cast<uint8_t *>(stCpu), colorFetch, colors)) {
                                     return gm::native::mtl::make_native_objc_error(
                                         5, @"a color target cannot be read by the fragment function");
@@ -3004,7 +3023,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                 } else if (rd.pipeline) {
                                     [rd.pipeline gmWriteInlineSamplers:stCpu fragment:YES];
                                 }
-                                fsStCache.record(pipeKey, rd.fsBindVer, fsStVA);
+                                fsStCache.record(pipeKey, rd.fsBindVer, fsStVA, fsAmpId);
                             }
                         }
                         call.ps_user_start = 0u;

@@ -769,8 +769,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 }
 
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count {
-    const bool isWs = gm::native::mtl::is_current_process_window_server();
-    const uint32_t maxAmp = gm::native::mtl::native_vertex_amp_max_count(isWs);
+    const uint32_t maxAmp = gm::native::mtl::native_vertex_amp_max_count();
     return (count >= 1u && count <= maxAmp) ? YES : NO;
 }
 

@@ -110,6 +110,10 @@ struct ArchiveRenderPayload {
     uint32_t               pa_cl_vs_out_cntl = 0u;
     uint32_t               ngg_max_workgroup_size = 128u;
     uint32_t               vs_out_count = 0u;
+    /* Subgroup limits of a culling vertex shader, zero without culling. */
+    uint32_t               ngg_max_esverts = 0u;
+    uint32_t               ngg_max_gsprims = 0u;
+    uint32_t               ngg_max_out_verts = 0u;
     uint32_t               num_ps_inputs = 0u;
     uint32_t               ps_input_map[kMaxPsInputMaps] = {};
     uint32_t               io_flags = 0u;
@@ -645,6 +649,9 @@ inline void encode_render_payload(const ArchiveRenderPayload &p, std::vector<uin
     detail::append_u32(out, p.pa_cl_vs_out_cntl);
     detail::append_u32(out, p.ngg_max_workgroup_size);
     detail::append_u32(out, p.vs_out_count);
+    detail::append_u32(out, p.ngg_max_esverts);
+    detail::append_u32(out, p.ngg_max_gsprims);
+    detail::append_u32(out, p.ngg_max_out_verts);
     const uint32_t nps = std::min<uint32_t>(p.num_ps_inputs, kMaxPsInputMaps);
     detail::append_u32(out, nps);
     for (uint32_t i = 0u; i < nps; ++i) {
@@ -687,6 +694,9 @@ inline bool decode_render_payload(const uint8_t *data, size_t len, ArchiveRender
         !r.read_u32(out.pa_cl_vs_out_cntl) ||
         !r.read_u32(out.ngg_max_workgroup_size) ||
         !r.read_u32(out.vs_out_count) ||
+        !r.read_u32(out.ngg_max_esverts) ||
+        !r.read_u32(out.ngg_max_gsprims) ||
+        !r.read_u32(out.ngg_max_out_verts) ||
         !r.read_u32(out.num_ps_inputs) ||
         out.num_ps_inputs > kMaxPsInputMaps) {
         return false;

@@ -26,6 +26,7 @@
 #include "gm_native_air_link.h"
 #include "gm_native_dynlib_pure.h"
 #include "gm_native_inline_sampler.h"
+#include "gm_native_ngg_cull.h"
 #include "gm_nir_meta_gfx.h"
 
 #include <algorithm>
@@ -815,7 +816,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 
     std::string err;
     const bool isWs = gm::native::mtl::is_current_process_window_server();
-    const uint32_t maxDeviceAmp = gm::native::mtl::native_vertex_amp_max_count(isWs);
+    const uint32_t maxDeviceAmp = gm::native::mtl::native_vertex_amp_max_count();
     const uint64_t reqAmpCount = static_cast<uint64_t>(rpd.maxVertexAmplificationCount);
     if (reqAmpCount == 0ull || reqAmpCount > maxDeviceAmp) {
         if (error) {
@@ -1070,6 +1071,10 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     copts.alpha_to_coverage = in.alpha_to_coverage;
     copts.alpha_to_one = in.alpha_to_one;
     copts.flip_y_in_vs = false; /* Viewport handles Metal Y-flip */
+    /* A culling shader assumes three vertices per primitive, so only a pipeline that declares
+     * triangles may have one. */
+    copts.enable_ngg_culling = rpd.inputPrimitiveTopology == MTLPrimitiveTopologyClassTriangle &&
+                               rpd.isRasterizationEnabled && !isTessPipeline;
     copts.enable_inline_buffer_sgprs = true;
     copts.record_asm = false;
     copts.record_ir = false;
@@ -1308,6 +1313,11 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.ge_cntl = (nggWg & 0x1FFu) | (256u << 9u) | (256u << 21u) | (1u << 31u);
     _gfxPso.ge_ngg_subgrp_cntl = 1u;
     _gfxPso.ge_max_output_per_subgroup = 256u;
+    const bool culls = !isTessPipeline && compiled.io_link.ngg_culling_enabled;
+    if (culls) {
+        gm::native::apply_ngg_culling(_gfxPso, compiled.io_link.ngg_max_esverts,
+                                      compiled.io_link.ngg_max_gsprims, compiled.io_link.ngg_max_out_verts);
+    }
 
     /* Pre-bake static GFX12 pipeline registers into a compact PM4 dword chunk (0xB8/0xBA/0xBE pairs). */
     gm_native_gfx_bake_pipeline_pm4(&_gfxPso, nullptr, gm_native_pm4_pairs_enabled(), &_bakedPsoPm4);
@@ -1374,6 +1384,11 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         p.spi_ps_in_control = _gfxPso.spi_ps_in_control;
         p.pa_cl_vs_out_cntl = _gfxPso.pa_cl_vs_out_cntl;
         p.ngg_max_workgroup_size = nggWg;
+        if (culls) {
+            p.ngg_max_esverts = compiled.io_link.ngg_max_esverts;
+            p.ngg_max_gsprims = compiled.io_link.ngg_max_gsprims;
+            p.ngg_max_out_verts = compiled.io_link.ngg_max_out_verts;
+        }
         p.vs_out_count = compiled.io_link.vs_out_count;
         p.num_ps_inputs = _gfxPso.num_ps_inputs;
         for (uint32_t i = 0u; i < p.num_ps_inputs; ++i) {
@@ -1563,6 +1578,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.ge_cntl = (nggWg & 0x1FFu) | (256u << 9u);
     _gfxPso.ge_ngg_subgrp_cntl = 1u;
     _gfxPso.ge_max_output_per_subgroup = 256u;
+    gm::native::apply_ngg_culling(_gfxPso, payload.ngg_max_esverts, payload.ngg_max_gsprims,
+                                  payload.ngg_max_out_verts);
     gm_native_gfx_bake_pipeline_pm4(&_gfxPso, nullptr, gm_native_pm4_pairs_enabled(), &_bakedPsoPm4);
 
     for (uint32_t i = 0u; i < gm::native::ba::kMaxColorTargets; ++i) {
