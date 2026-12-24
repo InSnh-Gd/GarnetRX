@@ -383,11 +383,6 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
     GarnetNativeIndirectCommandBuffer *dst =
         [self gmIcb:destination range:NSMakeRange(destinationIndex, range.length) command:cmd];
     if (!dst || !range.length) return;
-    if ([src gmIsSparse] || [dst gmIsSparse] || [src gmHasRecordedPatches]) {
-        [cmd gmRecordEncodeError:make_native_objc_error(
-            5, @"copyIndirectCommandBuffer: unsupported for patch commands or above 65536 commands")];
-        return;
-    }
     if ([src gmSlotStrideBytes] != [dst gmSlotStrideBytes] ||
         [src gmCommandTypes] != [dst gmCommandTypes] ||
         [src gmMaxVertexBufferBindCount] != [dst gmMaxVertexBufferBindCount] ||
@@ -399,6 +394,20 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
     }
     if (NSError *deferred = [src gmDeferredError]) {
         [cmd gmRecordEncodeError:deferred];
+        return;
+    }
+    /* Executing a patch command reads its CPU record while it is encoded, so those
+     * copies cannot wait for the GPU. */
+    if ([src gmHasRecordedPatches]) {
+        [dst gmHostCopyFrom:src range:range at:destinationIndex];
+        return;
+    }
+    if ([src gmIsSparse] || [dst gmIsSparse]) {
+        /* One side lives in host memory; copy when the buffer executes. */
+        [cmd gmAppendExternalBatch:^NSError * _Nullable {
+            [dst gmHostCopyFrom:src range:range at:destinationIndex];
+            return nil;
+        }];
         return;
     }
     [cmd gmRetainInFlight:src];

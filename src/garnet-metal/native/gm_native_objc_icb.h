@@ -39,6 +39,7 @@ __attribute__((visibility("hidden")))
 /* Above 65536 commands the slots live in host memory and are copied per execution. */
 - (BOOL)gmIsSparse;
 - (void)gmCopySparseSlots:(NSRange)range to:(void *)destination;
+- (BOOL)gmSparseSlot:(NSUInteger)index into:(void *)destination;
 - (uint32_t)gmSlotStrideBytes;
 - (BOOL)gmInheritPipelineState;
 - (BOOL)gmInheritBuffers;
@@ -49,6 +50,10 @@ __attribute__((visibility("hidden")))
 - (void)gmSetRecordedDraw:(nullable id)draw atIndex:(NSUInteger)index;
 - (nullable id)gmRecordedDrawAtIndex:(NSUInteger)index;
 - (BOOL)gmHasRecordedPatches;
+/* Copy commands on the CPU, recorded patch draws included. The layouts must match. */
+- (void)gmHostCopyFrom:(GarnetNativeIndirectCommandBuffer *)source
+                 range:(NSRange)range
+                    at:(NSUInteger)destinationIndex;
 - (void)resetWithRange:(NSRange)range;
 - (void)gmRecordDeferredError:(NSError *)error;
 - (nullable NSError *)gmDeferredError;

@@ -28,10 +28,18 @@ struct TessPipelineMeta {
     uint32_t input_control_points = 0u;
     uint32_t tcs_num_patches = 1u;
     bool fixed_cp_count = false;
+    bool zero_control_points = false; /* [[patch(..., 0)]]: draws pass 0, the hardware runs 1 */
     bool factor_per_instance = false;
     uint32_t factor_patch_stride = 0u; /* 0=Constant/PerInstance, 8=Tri, 12=Quad */
     uint32_t max_tess_factor = 16u;
     uint32_t tcs_offchip_layout = 0u;
+
+    /* [[stage_in]] attributes the post-tessellation vertex function reads, which the
+     * hull shader fetches through the vertex descriptor. */
+    std::shared_ptr<const GmVertexDescriptor> vertex_descriptor;
+    uint32_t per_vertex_mask = 0u;
+    uint32_t per_patch_mask = 0u;
+    int instance_id_patch_slot = -1; /* the hull shader writes [[instance_id]] there */
 
     /* Compiled direct (!has_patch_index_buf) merged LS+HS program */
     uint64_t hs_code_va = 0ull;
@@ -72,6 +80,12 @@ void set_tess_pipeline_meta(GarnetNativeRenderPipelineState *pso,
                             const TessPipelineMeta &meta);
 bool get_tess_pipeline_meta(GarnetNativeRenderPipelineState * _Nullable pso,
                             TessPipelineMeta &outMeta);
+
+/* The hull shader's per-draw fetch table (kGmTessFetchTableBytes). bufferVAs, bufferLengths
+ * and dynamicStrides are indexed by vertex buffer binding; unbound bindings are zero. */
+void write_tess_fetch_table(const TessPipelineMeta &meta, void *table, uint64_t controlPointIndexVA,
+                            const uint64_t *bufferVAs, const uint32_t *bufferLengths,
+                            const uint32_t *dynamicStrides);
 
 } // namespace gm::native::mtl
 

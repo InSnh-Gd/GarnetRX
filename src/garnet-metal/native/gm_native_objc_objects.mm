@@ -1343,7 +1343,8 @@ static MTLPatchType air_patch_type_to_mtl(gm::air::AirPatchType pt) {
 }
 
 static NSInteger air_patch_cp_count(const gm::air::AirEntryPointMeta &ep) {
-    return (ep.patch_type != gm::air::AirPatchType::None && ep.patch_control_points > 0u)
+    /* 0 is a declared count (a patch function without control points), -1 none. */
+    return ep.patch_type != gm::air::AirPatchType::None
                ? static_cast<NSInteger>(ep.patch_control_points)
                : -1;
 }

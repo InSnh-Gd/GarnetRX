@@ -13,6 +13,7 @@
 #import "gm_native_objc_objects_internal.h"
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sparse.h"
+#import "gm_native_objc_tess.h"
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_tile.h"
 #import "gm_native_objc_vft.h"
@@ -2981,7 +2982,19 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         uint32_t scaleBits = 0u;
                         std::memcpy(&scaleBits, &call.tess_factor_scale, sizeof(scaleBits));
                         call.hs_ring_offsets_va = hsRingOffVA;
-                        /* Exact HS_0..10 ABI matching GmTessCtrlUserSgprLayout (11 SGPRs). */
+                        gm::native::mtl::TessPipelineMeta tessMeta{};
+                        void *fetchCpu = nullptr;
+                        uint64_t fetchVA = 0ull;
+                        if (!gm::native::mtl::get_tess_pipeline_meta(rd.pipeline, tessMeta) ||
+                            !lease->arena.alloc(kGmTessFetchTableBytes, 256ull, arenaOps, fetchCpu, fetchVA)) {
+                            return gm::native::mtl::make_native_objc_error(4, @"tess fetch table arena alloc failed");
+                        }
+                        gm::native::mtl::write_tess_fetch_table(
+                            tessMeta, fetchCpu,
+                            call.kind == gm::native::NativeGfxDrawKind::TessIndexedPatches ? call.index_va : 0ull,
+                            rd.vsBufVAs, rd.vsBufLens, rd.vsStrides);
+                        /* HS_0..14 ABI matching GmTessCtrlUserSgprLayout; indirect draws let
+                         * the CP overwrite HS_11/12 with its base vertex and instance. */
                         call.hs_user_data = {
                             static_cast<uint32_t>(hsRingOffVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(hsRingOffVA >> 32),
@@ -2994,6 +3007,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                             call.tess_offchip_layout,
                             call.tess_patch_start,
                             call.tess_factor_patch_stride,
+                            0u,
+                            call.base_instance,
+                            static_cast<uint32_t>(fetchVA & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(fetchVA >> 32),
                         };
                         /* Match NMA gm_mesa_compile_tess_eval_gfx12 GS_0..5 ABI:
                          * GS_0..1 = stage_table_va, GS_2..3 = tier2_heap_va,
