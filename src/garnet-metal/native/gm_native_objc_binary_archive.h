@@ -78,6 +78,8 @@ __attribute__((visibility("hidden")))
                           outPayload:(gm::native::ba::ArchiveComputePayload &)outPayload;
 - (BOOL)gmLookupRenderPayloadForKey:(const gm::native::Sha256Digest &)key
                          outPayload:(gm::native::ba::ArchiveRenderPayload &)outPayload;
+- (BOOL)gmLookupMeshPayloadForKey:(const gm::native::Sha256Digest &)key
+                       outPayload:(std::vector<uint8_t> &)outPayload;
 - (BOOL)gmLookupFunctionPayloadForKey:(const gm::native::Sha256Digest &)key
                            outPayload:(gm::native::ba::ArchiveFunctionPayload &)outPayload;
 

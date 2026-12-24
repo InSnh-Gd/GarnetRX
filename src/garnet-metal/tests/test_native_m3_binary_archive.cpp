@@ -458,12 +458,38 @@ static void test_atomic_io_and_symlink_refusal(void) {
     g_pass++;
 }
 
+/* A mesh entry holds the mesh cache payload and is rejected when that does not decode. */
+static void test_mesh_entry_round_trip(void) {
+    gm::native::MeshPipelineCachePayload mesh{};
+    mesh.pass0.mesh_code_dwords = {0xbf810000u, 0xbf9f0000u};
+    ArchiveEntry entry;
+    entry.kind = ArchiveEntryKind::Mesh;
+    entry.key = Sha256::hash_bytes("mesh", 4);
+    gm::native::encode_mesh_cache_payload(mesh, entry.payload);
+
+    ArchiveContainer out, in;
+    out.env = make_test_env();
+    CHECK(upsert_archive_entry(out, entry) == CacheStatus::Ok, "upsert mesh");
+    std::vector<uint8_t> wire;
+    std::string err;
+    CHECK(serialize_grba_v4(out, wire, &err) == CacheStatus::Ok, "serialize mesh archive");
+    CHECK(deserialize_grba_v4(wire.data(), wire.size(), &out.env, in, &err) == CacheStatus::Ok,
+          "deserialize mesh archive");
+    const ArchiveEntry *hit = find_archive_entry(in, ArchiveEntryKind::Mesh, entry.key);
+    CHECK(hit && hit->payload == entry.payload, "mesh payload survives");
+
+    out.entries[0].payload.resize(3);
+    CHECK(serialize_grba_v4(out, wire, &err) != CacheStatus::Ok, "truncated mesh payload rejected");
+    g_pass++;
+}
+
 int main(void) {
     test_policy_kill_switch_and_window_server();
     test_key_canonicalization();
     test_round_trip_compute_render_function();
     test_reject_corrupt_cross_version_spirv_and_env();
     test_atomic_io_and_symlink_refusal();
+    test_mesh_entry_round_trip();
     std::printf("test_native_m3_binary_archive: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

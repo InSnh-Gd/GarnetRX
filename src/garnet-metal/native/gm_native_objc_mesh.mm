@@ -268,10 +268,19 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
                                device:(GarnetDevice *)device
                            descriptor:(id)descriptor
                                 error:(NSError * _Nullable * _Nullable)error {
+    return [self initWithCore:std::move(core) device:device descriptor:descriptor archive:nullptr error:error];
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                              archive:(nullable gm::native::mtl::MeshArchiveRequest *)archive
+                                error:(NSError * _Nullable * _Nullable)error {
     self = [self initWithCore:std::move(core)
                        device:device
                    descriptor:descriptor
                         sizes:gm::native::mesh::MeshDrawSizes{}
+                      archive:archive
                         error:error];
     if (self) _descriptor = [descriptor copy];
     return self;
@@ -315,6 +324,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
                                                            device:_device
                                                        descriptor:_descriptor
                                                             sizes:sizes
+                                                          archive:nullptr
                                                             error:error];
     if (variant) _variants.emplace(sizes, variant);
     return variant;
@@ -325,6 +335,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
                                device:(GarnetDevice *)device
                            descriptor:(id)descriptor
                                 sizes:(const gm::native::mesh::MeshDrawSizes &)sizes
+                              archive:(nullable gm::native::mtl::MeshArchiveRequest *)archive
                                 error:(NSError * _Nullable * _Nullable)error {
     if (error) *error = nil;
     self = [super init];
@@ -853,11 +864,35 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
             return true;
         };
 
+        /* A hit is used as it is; `capture` keeps the bytes for the archive being filled. */
+        auto restore = [&](const uint8_t *bytes, size_t len) -> bool {
+            if (!tryRestoreMeshCache(bytes, len)) return false;
+            if (archive && archive->capture) archive->payload.assign(bytes, bytes + len);
+            return true;
+        };
+        if (archive) archive->key = meshCacheKey;
+        if ([descriptor respondsToSelector:@selector(binaryArchives)]) {
+            NSArray *arches = ((id (*)(id, SEL))objc_msgSend)(descriptor, @selector(binaryArchives));
+            for (id object in arches) {
+                if (![object isKindOfClass:GarnetNativeBinaryArchive.class]) continue;
+                std::vector<uint8_t> bytes;
+                if ([(GarnetNativeBinaryArchive *)object gmLookupMeshPayloadForKey:meshCacheKey
+                                                                        outPayload:bytes] &&
+                    restore(bytes.data(), bytes.size()))
+                    return self;
+            }
+        }
+        if (archive && archive->failOnMiss) {
+            if (error) *error = gm::native::mtl::make_native_objc_error(
+                5, @"MTLPipelineOptionFailOnBinaryArchiveMiss: mesh pipeline not found in binaryArchives");
+            return nil;
+        }
+
         gm::native::Nmairpk1FunctionRecord packRec{};
         if (gm::native::mtl::lookup_shader_pack_entry(
                 _core, meshEntryStr, meshCacheKey, gm::native::Nmairpk1Stage::Mesh, packRec) &&
             !packRec.meta_bytes.empty() &&
-            tryRestoreMeshCache(packRec.meta_bytes.data(), packRec.meta_bytes.size())) {
+            restore(packRec.meta_bytes.data(), packRec.meta_bytes.size())) {
             return self;
         }
         if (canSaveDiskCache) {
@@ -870,12 +905,17 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
                 }
             }
             if (gst == gm::native::CacheStatus::Ok &&
-                tryRestoreMeshCache(cachedEntry.reflection_bytes.data(),
-                                    cachedEntry.reflection_bytes.size())) {
+                restore(cachedEntry.reflection_bytes.data(), cachedEntry.reflection_bytes.size())) {
                 return self;
             }
         }
     }
+    if (archive && !haveMeshCacheKey && (archive->failOnMiss || archive->capture)) {
+        if (error) *error = gm::native::mtl::make_native_objc_error(
+            5, @"mesh pipelines with linked functions cannot be held in a binary archive");
+        return nil;
+    }
+    const bool buildPayload = haveMeshCacheKey && (canSaveDiskCache || (archive && archive->capture));
     std::vector<uint32_t> cacheTaskCode, cacheMesh1Code, cacheFs1Code;
 
     auto lowerStage = [&](GarnetNativeFunction *fn, uint32_t passIndex, bool allowSplit,
@@ -1079,7 +1119,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         _objectExecWidth = trin.wave_size;
         _maxThreadsPerObjectTG = objIn.max_threads_per_object_tg;
         _hasObjectStage = YES;
-        if (haveMeshCacheKey && canSaveDiskCache) {
+        if (buildPayload) {
             cacheTaskCode = std::move(tcomp.code);
         }
     }
@@ -1187,7 +1227,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
                      comp1.fs.config.scratch_bytes_per_wave));
         _needsScratchRing = _needsScratchRing || comp1.needs_scratch_ring;
         _hasPass1 = YES;
-        if (haveMeshCacheKey && canSaveDiskCache) {
+        if (buildPayload) {
             cacheMesh1Code = std::move(comp1.mesh.code);
             cacheFs1Code = std::move(comp1.fs.code);
         }
@@ -1214,7 +1254,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         if (error) *error = gm::native::mtl::make_native_objc_error(5, @(perr.c_str()));
         return nil;
     }
-    if (haveMeshCacheKey && canSaveDiskCache && !comp0.mesh.code.empty()) {
+    if (buildPayload && !comp0.mesh.code.empty()) {
         gm::native::MeshPipelineCachePayload cp{};
         cp.has_object = _hasObjectStage ? 1u : 0u;
         cp.has_fragment = _hasFragment ? 1u : 0u;
@@ -1286,9 +1326,12 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         newEntry.shader_config.num_sgprs = comp0.mesh.config.num_sgprs;
         newEntry.shader_config.wave_size = 32u;
         gm::native::encode_mesh_cache_payload(cp, newEntry.reflection_bytes);
-        std::lock_guard<std::mutex> dcLock(_core->diskCacheMutex);
-        if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*_core, isWs)) {
-            (void)dc->put(newEntry, nullptr);
+        if (archive && archive->capture) archive->payload = newEntry.reflection_bytes;
+        if (canSaveDiskCache) {
+            std::lock_guard<std::mutex> dcLock(_core->diskCacheMutex);
+            if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*_core, isWs)) {
+                (void)dc->put(newEntry, nullptr);
+            }
         }
     }
     return self;

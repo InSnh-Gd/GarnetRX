@@ -1662,9 +1662,12 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
         }
         return nil;
     }
+    gm::native::mtl::MeshArchiveRequest request;
+    request.failOnMiss = (options & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0;
     GarnetNativeMeshRenderPipelineState *pso = [[GarnetNativeMeshRenderPipelineState alloc] initWithCore:_core
                                                               device:self
                                                           descriptor:descriptor
+                                                             archive:&request
                                                                error:error];
     [pso gmSetPipelineDescriptor:descriptor];
     return pso;
@@ -1707,6 +1710,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
     GarnetNativeTileRenderPipelineState *pso = [[GarnetNativeTileRenderPipelineState alloc] initWithCore:_core
                                                               device:self
                                                           descriptor:descriptor
+                                                             options:options
                                                                error:error];
     [pso gmSetPipelineDescriptor:descriptor];
     return pso;

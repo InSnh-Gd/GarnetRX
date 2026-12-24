@@ -88,6 +88,19 @@ struct TileBufSlot {
 
 } // namespace
 
+namespace gm::native::mtl {
+MTLComputePipelineDescriptor *tile_kernel_descriptor(MTLTileRenderPipelineDescriptor *td) {
+    MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+    cd.computeFunction = td.tileFunction;
+    cd.linkedFunctions = td.linkedFunctions;
+    cd.preloadedLibraries = td.preloadedLibraries;
+    cd.supportAddingBinaryFunctions = td.supportAddingBinaryFunctions;
+    cd.maxCallStackDepth = td.maxCallStackDepth;
+    cd.binaryArchives = td.binaryArchives;
+    return cd;
+}
+} // namespace gm::native::mtl
+
 @implementation GarnetNativeTileRenderPipelineState {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     GarnetNativeComputePipelineState *_computePso;
@@ -233,6 +246,15 @@ struct TileBufSlot {
                                device:(GarnetDevice *)device
                            descriptor:(id)descriptor
                                 error:(NSError * _Nullable * _Nullable)error {
+    return [self initWithCore:std::move(core) device:device descriptor:descriptor
+                      options:MTLPipelineOptionNone error:error];
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                              options:(MTLPipelineOption)options
+                                error:(NSError * _Nullable * _Nullable)error {
     if (error) *error = nil;
     self = [super init];
     if (!self) return nil;
@@ -302,15 +324,12 @@ struct TileBufSlot {
         return nil;
     }
 
-    /* Built as a kernel, so that linked functions and preloaded libraries resolve the same way. */
-    MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
-    cd.computeFunction = td.tileFunction;
-    cd.linkedFunctions = td.linkedFunctions;
-    cd.preloadedLibraries = td.preloadedLibraries;
-    cd.supportAddingBinaryFunctions = td.supportAddingBinaryFunctions;
-    cd.maxCallStackDepth = td.maxCallStackDepth;
+    /* Built as a kernel, so that linked functions, preloaded libraries and archives resolve the
+     * same way. */
+    MTLComputePipelineDescriptor *cd = gm::native::mtl::tile_kernel_descriptor(td);
     GarnetNativeComputePipelineState *cPso = static_cast<GarnetNativeComputePipelineState *>(
-        [(id<MTLDevice>)device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone
+        [(id<MTLDevice>)device newComputePipelineStateWithDescriptor:cd
+                                                           options:options & MTLPipelineOptionFailOnBinaryArchiveMiss
                                                           reflection:nil error:error]);
     if (![cPso isKindOfClass:GarnetNativeComputePipelineState.class]) {
         if (error && !*error) *error = gm::native::mtl::make_native_objc_error(3, @"tile function did not compile");

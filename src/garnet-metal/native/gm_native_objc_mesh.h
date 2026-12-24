@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "gm_native_cache.h"
 #include "gm_native_gfx_runner.h"
 #include "gm_native_mesh_gang_pure.h"
 #include "gm_native_mesh_stage_a_pure.h"
@@ -21,8 +22,19 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 NS_ASSUME_NONNULL_BEGIN
+
+namespace gm::native::mtl {
+/* What a pipeline build exchanges with binary archives. The key and payload come out. */
+struct MeshArchiveRequest {
+    bool failOnMiss = false; /* MTLPipelineOptionFailOnBinaryArchiveMiss */
+    bool capture = false;    /* The caller is adding the pipeline to an archive. */
+    gm::native::Sha256Digest key{};
+    std::vector<uint8_t> payload;
+};
+} // namespace gm::native::mtl
 
 __attribute__((visibility("hidden")))
 @interface GarnetNativeMeshRenderPipelineState : NSObject
@@ -38,6 +50,12 @@ __attribute__((visibility("hidden")))
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
                                device:(GarnetDevice *)device
                            descriptor:(id)descriptor
+                                error:(NSError * _Nullable * _Nullable)error;
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                              archive:(nullable gm::native::mtl::MeshArchiveRequest *)archive
                                 error:(NSError * _Nullable * _Nullable)error;
 
 /* Metal names threadgroup sizes and object threadgroup memory at draw time but the ISA bakes them

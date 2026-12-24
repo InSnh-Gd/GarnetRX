@@ -48,6 +48,7 @@ enum class ArchiveEntryKind : uint32_t {
     Compute  = 1u,
     Render   = 2u,
     Function = 3u,
+    Mesh     = 4u, /* MeshPipelineCachePayload */
 };
 
 struct ArchiveEnv {
@@ -761,7 +762,8 @@ inline const ArchiveEntry *find_archive_entry(const ArchiveContainer &c,
 inline CacheStatus upsert_archive_entry(ArchiveContainer &c, ArchiveEntry entry) {
     if (entry.kind != ArchiveEntryKind::Compute &&
         entry.kind != ArchiveEntryKind::Render &&
-        entry.kind != ArchiveEntryKind::Function) {
+        entry.kind != ArchiveEntryKind::Function &&
+        entry.kind != ArchiveEntryKind::Mesh) {
         return CacheStatus::InvalidArg;
     }
     if (entry.payload.empty()) {
@@ -812,6 +814,14 @@ inline bool validate_archive_entry_payload(ArchiveEntryKind kind,
         ArchiveFunctionPayload tmp;
         if (!decode_function_payload(data, len, tmp)) {
             if (out_error) *out_error = "invalid function archive payload";
+            return false;
+        }
+        return true;
+    }
+    case ArchiveEntryKind::Mesh: {
+        MeshPipelineCachePayload tmp;
+        if (!decode_mesh_cache_payload(data, len, tmp)) {
+            if (out_error) *out_error = "invalid mesh archive payload";
             return false;
         }
         return true;
@@ -985,7 +995,8 @@ inline CacheStatus deserialize_grba_v4(const uint8_t *data,
         const uint32_t eflags = detail::get_le32(ep + 4);
         if ((kind != ArchiveEntryKind::Compute &&
              kind != ArchiveEntryKind::Render &&
-             kind != ArchiveEntryKind::Function) ||
+             kind != ArchiveEntryKind::Function &&
+             kind != ArchiveEntryKind::Mesh) ||
             eflags != 0u) {
             if (out_error) *out_error = "invalid GRBA v4 entry kind or flags";
             return CacheStatus::CorruptFormat;

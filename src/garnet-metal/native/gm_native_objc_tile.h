@@ -19,6 +19,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+namespace gm::native::mtl {
+/* The kernel a tile pipeline is built from. */
+MTLComputePipelineDescriptor *tile_kernel_descriptor(MTLTileRenderPipelineDescriptor *descriptor);
+}
+
 __attribute__((visibility("hidden")))
 @interface GarnetNativeTileRenderPipelineState : NSObject
 
@@ -32,6 +37,12 @@ __attribute__((visibility("hidden")))
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
                                device:(GarnetDevice *)device
                            descriptor:(id)descriptor
+                                error:(NSError * _Nullable * _Nullable)error;
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                              options:(MTLPipelineOption)options
                                 error:(NSError * _Nullable * _Nullable)error;
 
 - (const gm::native::TileImageblockLayout &)gmImageblockLayout;

@@ -8,8 +8,10 @@
  */
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_compiler.h"
+#import "gm_native_objc_mesh.h"
 #import "gm_native_objc_render.h"
 #import "gm_native_objc_shell.h"
+#import "gm_native_objc_tile.h"
 
 #if __has_include("garnet_mesa_abi_flags.h")
 #include "garnet_mesa_abi_flags.h"
@@ -550,26 +552,64 @@ void copy_func_constants(GarnetNativeFunction *fn,
     return YES;
 }
 
+/* A tile pipeline is its kernel, so it is stored as the compute entry its creation looks up. */
 - (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor
                                                error:(NSError * _Nullable * _Nullable)error {
-    (void)descriptor;
-    if (error) {
-        *error = [GarnetNativeBinaryArchive
-            gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
-                          detail:@"tile render pipelines are unsupported on discrete RDNA 4"];
+    if (error) *error = nil;
+    if (![descriptor isKindOfClass:[MTLTileRenderPipelineDescriptor class]]) {
+        if (error) {
+            *error = [GarnetNativeBinaryArchive
+                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                              detail:@"invalid tile render pipeline descriptor"];
+        }
+        return NO;
     }
-    return NO;
+    MTLComputePipelineDescriptor *kernel = gm::native::mtl::tile_kernel_descriptor(descriptor);
+    kernel.binaryArchives = nil;
+    return [self addComputePipelineFunctionsWithDescriptor:kernel error:error];
 }
 
 - (BOOL)addMeshRenderPipelineFunctionsWithDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
                                                error:(NSError * _Nullable * _Nullable)error API_AVAILABLE(macos(13.0)) {
-    (void)descriptor;
-    if (error) {
-        *error = [GarnetNativeBinaryArchive
-            gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
-                          detail:@"mesh render pipeline binary archives are not yet supported"];
+    if (error) *error = nil;
+    GarnetDevice *dev = _device;
+    gm::native::mtl::MeshArchiveRequest request;
+    request.capture = true;
+    NSError *cause = nil;
+    GarnetNativeMeshRenderPipelineState *pso = nil;
+    if (dev && [descriptor isKindOfClass:[MTLMeshRenderPipelineDescriptor class]]) {
+        MTLMeshRenderPipelineDescriptor *copy = [descriptor copy];
+        if ([copy respondsToSelector:@selector(setBinaryArchives:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(copy, @selector(setBinaryArchives:), nil);
+        pso = [[GarnetNativeMeshRenderPipelineState alloc] initWithCore:_core
+                                                                 device:dev
+                                                             descriptor:copy
+                                                                archive:&request
+                                                                  error:&cause];
     }
-    return NO;
+    if (!pso || request.payload.empty()) {
+        if (error) {
+            *error = [GarnetNativeBinaryArchive
+                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                              detail:cause.localizedDescription ?: @"mesh archive compile failed"];
+        }
+        return NO;
+    }
+    gm::native::ba::ArchiveEntry ae;
+    ae.kind = gm::native::ba::ArchiveEntryKind::Mesh;
+    ae.key = request.key;
+    ae.payload = std::move(request.payload);
+
+    std::lock_guard<std::mutex> lock(_mu);
+    if (gm::native::ba::upsert_archive_entry(_container, std::move(ae)) != gm::native::CacheStatus::Ok) {
+        if (error) {
+            *error = [GarnetNativeBinaryArchive
+                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                              detail:@"failed inserting mesh entry into binary archive"];
+        }
+        return NO;
+    }
+    return YES;
 }
 
 - (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
@@ -753,7 +793,8 @@ void copy_func_constants(GarnetNativeFunction *fn,
             NSMutableString *key = [NSMutableString string];
             for (uint8_t byte : e.key) [key appendFormat:@"%02x", byte];
             NSString *kind = e.kind == gm::native::ba::ArchiveEntryKind::Compute ? @"compute"
-                             : e.kind == gm::native::ba::ArchiveEntryKind::Render ? @"render" : @"function";
+                             : e.kind == gm::native::ba::ArchiveEntryKind::Render ? @"render"
+                             : e.kind == gm::native::ba::ArchiveEntryKind::Mesh ? @"mesh" : @"function";
             [pipelines addObject:@{ @"kind" : kind, @"key_sha256" : key, @"bytes" : @(e.payload.size()) }];
         }
     }
@@ -790,6 +831,16 @@ void copy_func_constants(GarnetNativeFunction *fn,
                e->payload.data(), e->payload.size(), outPayload)
                ? YES
                : NO;
+}
+
+- (BOOL)gmLookupMeshPayloadForKey:(const gm::native::Sha256Digest &)key
+                       outPayload:(std::vector<uint8_t> &)outPayload {
+    std::lock_guard<std::mutex> lock(_mu);
+    const auto *e = gm::native::ba::find_archive_entry(
+        _container, gm::native::ba::ArchiveEntryKind::Mesh, key);
+    if (!e) return NO;
+    outPayload = e->payload;
+    return YES;
 }
 
 - (BOOL)gmLookupFunctionPayloadForKey:(const gm::native::Sha256Digest &)key

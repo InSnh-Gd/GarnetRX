@@ -32,7 +32,17 @@ static NSString *const kSource =
      "                 uint i [[thread_position_in_grid]]) { out[i] = table[i & 1](i); }\n"
      "struct View { texture2d<uint> tex; };\n"
      "kernel void views(constant View *v [[buffer(0)]], device uint *out [[buffer(1)]],\n"
-     "                  uint i [[thread_position_in_grid]]) { out[i] = v[i].tex.read(uint2(0)).x; }\n";
+     "                  uint i [[thread_position_in_grid]]) { out[i] = v[i].tex.read(uint2(0)).x; }\n"
+     "kernel void tile_mark(device uint *out [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+     "  out[p.y * 32 + p.x] = 7 + p.x + 32 * p.y; }\n"
+     "struct MeshVertex { float4 position [[position]]; };\n"
+     "using Triangle = mesh<MeshVertex, void, 3, 1, topology::triangle>;\n"
+     "[[mesh]] void cover(Triangle out) {\n"
+     "  out.set_primitive_count(1);\n"
+     "  for (uint v = 0; v < 3; ++v) {\n"
+     "    MeshVertex m; m.position = float4(float2((v << 1) & 2, v & 2) * 2.0 - 1.0, 0.0, 1.0);\n"
+     "    out.set_vertex(v, m); out.set_index(v, v); } }\n"
+     "fragment uint4 solid() { return uint4(42); }\n";
 
 static BOOL finish(id<MTLCommandBuffer> commands) {
     [commands commit];
@@ -239,6 +249,79 @@ static BOOL textureViewPool(id<MTLDevice> device, id<MTLLibrary> library) API_AV
     return YES;
 }
 
+/* A pipeline that must come from an archive fails on an empty one and works after the archive
+ * was filled, written to disk and loaded again. */
+static id<MTLBinaryArchive> archiveFrom(id<MTLDevice> device, NSURL *url) {
+    MTLBinaryArchiveDescriptor *descriptor = [MTLBinaryArchiveDescriptor new];
+    descriptor.url = url;
+    NSError *error = nil;
+    id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:descriptor error:&error];
+    if (!archive) fprintf(stderr, "archive: %s\n", error.description.UTF8String);
+    return archive;
+}
+
+static BOOL tileAndMeshArchives(id<MTLDevice> device, id<MTLLibrary> library) API_AVAILABLE(macos(15.0)) {
+    NSError *error = nil;
+    MTLTileRenderPipelineDescriptor *tile = [MTLTileRenderPipelineDescriptor new];
+    tile.tileFunction = [library newFunctionWithName:@"tile_mark"];
+    tile.colorAttachments[0].pixelFormat = MTLPixelFormatR32Uint;
+    MTLMeshRenderPipelineDescriptor *mesh = [MTLMeshRenderPipelineDescriptor new];
+    mesh.meshFunction = [library newFunctionWithName:@"cover"];
+    mesh.fragmentFunction = [library newFunctionWithName:@"solid"];
+    mesh.colorAttachments[0].pixelFormat = MTLPixelFormatR32Uint;
+    id<MTLBinaryArchive> empty = archiveFrom(device, nil);
+    CHECK(empty);
+    tile.binaryArchives = @[empty];
+    mesh.binaryArchives = @[empty];
+    const MTLPipelineOption only = MTLPipelineOptionFailOnBinaryArchiveMiss;
+    CHECK(![device newRenderPipelineStateWithTileDescriptor:tile options:only reflection:nil error:&error]);
+    CHECK(![device newRenderPipelineStateWithMeshDescriptor:mesh options:only reflection:nil error:&error]);
+    CHECK([empty addTileRenderPipelineFunctionsWithDescriptor:tile error:&error]);
+    CHECK([empty addMeshRenderPipelineFunctionsWithDescriptor:mesh error:&error]);
+    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory()
+        stringByAppendingPathComponent:NSProcessInfo.processInfo.globallyUniqueString]];
+    CHECK([empty serializeToURL:url error:&error]);
+    id<MTLBinaryArchive> loaded = archiveFrom(device, url);
+    [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+    CHECK(loaded);
+    tile.binaryArchives = @[loaded];
+    mesh.binaryArchives = @[loaded];
+    id<MTLRenderPipelineState> tileState =
+        [device newRenderPipelineStateWithTileDescriptor:tile options:only reflection:nil error:&error];
+    id<MTLRenderPipelineState> meshState =
+        [device newRenderPipelineStateWithMeshDescriptor:mesh options:only reflection:nil error:&error];
+    CHECK(tileState && meshState);
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+        width:32 height:32 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> target = [device newTextureWithDescriptor:td];
+    id<MTLBuffer> output = [device newBufferWithLength:32 * 32 * 4 options:MTLResourceStorageModeShared];
+    CHECK(target && output);
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
+    id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:pass];
+    [render setRenderPipelineState:meshState];
+    [render drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+        threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+    [render setRenderPipelineState:tileState];
+    [render setTileBuffer:output offset:0 atIndex:0];
+    [render dispatchThreadsPerTile:MTLSizeMake(render.tileWidth, render.tileHeight, 1)];
+    [render endEncoding];
+    CHECK(finish(commands));
+    uint32_t pixels[32 * 32];
+    [target getBytes:pixels bytesPerRow:128 fromRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0];
+    for (uint32_t i = 0; i < 32 * 32; ++i) {
+        CHECK(pixels[i] == 42);
+        CHECK(((uint32_t *)output.contents)[i] == 7 + i);
+    }
+    return YES;
+}
+
 int main(int argc, const char **argv) {
     if (argc != 2) return 2;
     alarm(60);
@@ -262,6 +345,8 @@ int main(int argc, const char **argv) {
             printf("%s device function handles\n", ok ? "PASS" : "FAIL"); all &= ok;
             ok = textureViewPool(device, library);
             printf("%s texture view pool\n", ok ? "PASS" : "FAIL"); all &= ok;
+            ok = tileAndMeshArchives(device, library);
+            printf("%s tile and mesh pipelines from archives\n", ok ? "PASS" : "FAIL"); all &= ok;
             return all ? 0 : 1;
         }
         return 77;
