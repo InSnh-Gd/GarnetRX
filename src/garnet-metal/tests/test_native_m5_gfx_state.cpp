@@ -785,12 +785,10 @@ static int test_occlusion_query_validation_and_resolve_planner() {
 
 int test_vertex_amplification_gate_and_validation() {
     ++g_tests_run;
-    /* Default-OFF gate matrix (WindowServer always returns 1). */
-    CHECK(native_vertex_amp_max_count(false, nullptr) == 1u);
-    CHECK(native_vertex_amp_max_count(false, "0") == 1u);
-    CHECK(native_vertex_amp_max_count(false, "1") == kMaxVertexAmpCount);
-    CHECK(native_vertex_amp_max_count(true, "1") == 1u);
-    CHECK(native_vertex_amp_max_count(true, nullptr) == 1u);
+    /* On unless GARNET_NATIVE_VERTEX_AMP=0. */
+    CHECK(native_vertex_amp_max_count(nullptr) == kMaxVertexAmpCount);
+    CHECK(native_vertex_amp_max_count("0") == 1u);
+    CHECK(native_vertex_amp_max_count("1") == kMaxVertexAmpCount);
     CHECK(kStageTableAmplificationIdOffset == 464u);
 
     std::string err;

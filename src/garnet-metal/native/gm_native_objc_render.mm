@@ -816,7 +816,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 
     std::string err;
     const bool isWs = gm::native::mtl::is_current_process_window_server();
-    const uint32_t maxDeviceAmp = gm::native::mtl::native_vertex_amp_max_count(isWs);
+    const uint32_t maxDeviceAmp = gm::native::mtl::native_vertex_amp_max_count();
     const uint64_t reqAmpCount = static_cast<uint64_t>(rpd.maxVertexAmplificationCount);
     if (reqAmpCount == 0ull || reqAmpCount > maxDeviceAmp) {
         if (error) {
