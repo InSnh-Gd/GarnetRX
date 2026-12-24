@@ -543,6 +543,84 @@ static void depth_stencil(void) {
     NSLog(@"depth/stencil done, %d failures", failures);
 }
 
+/* A one-texel checkerboard averages to mid grey in linear light at every level. */
+static void mipmaps(MTLTextureType type, MTLPixelFormat format) {
+    const BOOL srgb = format == MTLPixelFormatRGBA8Unorm_sRGB || format == MTLPixelFormatBGRA8Unorm_sRGB;
+    Shape s = {type, format, 4, 1, 32, 32, type == MTLTextureType3D ? 8 : 1,
+               type == MTLTextureType2DArray ? 3 : type == MTLTextureTypeCubeArray ? 2 : 1, 6};
+    id<MTLTexture> tex = make(s, MTLStorageModePrivate);
+    CHECK(tex, @"mip texture %lu", (unsigned long)type);
+    if (!tex) return;
+    const NSUInteger slices = slices_of(s);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    for (NSUInteger sl = 0; sl < slices; ++sl) {
+        NSMutableData *base = expected(s, 0, 0);
+        uint8_t *p = base.mutableBytes;
+        for (NSUInteger z = 0; z < s.depth; ++z)
+            for (NSUInteger y = 0; y < 32; ++y)
+                for (NSUInteger x = 0; x < 32; ++x, p += 4) {
+                    p[0] = p[1] = (x + y + z) & 1 ? 255 : 0;
+                    p[2] = (uint8_t)(sl * 20); /* tells the slices apart */
+                    p[3] = 255;
+                }
+        upload(blit, s, tex, 0, sl, base, 0, 0);
+    }
+    [blit generateMipmapsForTexture:tex];
+    NSMutableArray *keep = [NSMutableArray array];
+    Download *d = calloc(slices * s.levels, sizeof(Download));
+    for (NSUInteger sl = 0; sl < slices; ++sl)
+        for (NSUInteger l = 1; l < s.levels; ++l) {
+            d[sl * s.levels + l] = download(blit, s, tex, l, sl, 0, 0);
+            [keep addObject:d[sl * s.levels + l].buf];
+        }
+    [blit endEncoding];
+    CHECK(run(cb), @"mipmap commands %lu", (unsigned long)type);
+    const int grey = srgb ? 188 : 128;
+    for (NSUInteger sl = 0; sl < slices; ++sl)
+        for (NSUInteger l = 1; l < s.levels; ++l) {
+            const Level v = level_of(s, l);
+            const uint8_t *got = d[sl * s.levels + l].buf.contents;
+            NSUInteger bad = 0;
+            for (NSUInteger i = 0; i < v.w * v.h * v.d; ++i, got += 4)
+                bad += abs(got[0] - grey) > 2 || abs(got[1] - grey) > 2 ||
+                       abs(got[2] - (int)(sl * 20)) > 2 || got[3] != 255;
+            CHECK(!bad, @"mipmap type %lu fmt %lu slice %lu level %lu: %lu texels", (unsigned long)type,
+                  (unsigned long)format, (unsigned long)sl, (unsigned long)l, (unsigned long)bad);
+        }
+    free(d);
+}
+
+static void fills(void) {
+    const NSUInteger length = (1u << 22) + 64;
+    for (int storage = 0; storage < 2; ++storage) {
+        id<MTLBuffer> buf = [device newBufferWithLength:length
+            options:storage ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared];
+        id<MTLBuffer> out = shared_buffer(length);
+        uint8_t *want = malloc(length);
+        memset(want, 0x11, length);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit fillBuffer:buf range:NSMakeRange(0, length) value:0x11];
+        NSUInteger at = 16;
+        for (NSUInteger head = 0; head < 5; ++head)
+            for (NSUInteger count = 0; count < 10; ++count, at += 32) {
+                [blit fillBuffer:buf range:NSMakeRange(at + head, count) value:(uint8_t)(count + 0x40)];
+                memset(want + at + head, (int)(count + 0x40), count);
+            }
+        [blit fillBuffer:buf range:NSMakeRange(4099, length - 4099 - 7) value:0xa7];
+        memset(want + 4099, 0xa7, length - 4099 - 7);
+        [blit fillBuffer:buf range:NSMakeRange(length, 0) value:1];
+        [blit fillBuffer:buf range:NSMakeRange(length - 1, 1) value:2];
+        want[length - 1] = 2;
+        [blit copyFromBuffer:buf sourceOffset:0 toBuffer:out destinationOffset:0 size:length];
+        [blit endEncoding];
+        CHECK(run(cb), @"fill commands");
+        CHECK(!memcmp(want, out.contents, length), @"fillBuffer storage %d", storage);
+        free(want);
+    }
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc != 2) return 2;
@@ -560,6 +638,13 @@ int main(int argc, const char **argv) {
         multisample(YES);
         compressed();
         color_matrix();
+        const MTLTextureType types[] = {MTLTextureType2D, MTLTextureType2DArray, MTLTextureTypeCube,
+                                        MTLTextureTypeCubeArray, MTLTextureType3D};
+        for (unsigned t = 0; t < 5; ++t) {
+            mipmaps(types[t], MTLPixelFormatRGBA8Unorm);
+            mipmaps(types[t], MTLPixelFormatRGBA8Unorm_sRGB);
+        }
+        fills();
         printf("%s copy matrix: %d failures\n", failures ? "FAIL" : "PASS", failures);
         return failures != 0;
     }

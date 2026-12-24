@@ -2044,6 +2044,10 @@ MtlStatus validate_tex_tex_copy(const ValidatedTexDesc &src,
         out_error = "texture-to-texture copy requires matching texel/block byte size";
         return MtlStatus::InvalidArgument;
     }
+    if (src.sample_count != dst.sample_count) {
+        out_error = "texture-to-texture copy requires equal sample counts";
+        return MtlStatus::InvalidArgument;
+    }
     if (src_level >= src.mipmap_levels || dst_level >= dst.mipmap_levels ||
         src_slice >= src.effective_slices || dst_slice >= dst.effective_slices) {
         out_error = "texture-to-texture copy mip or slice out of bounds";
