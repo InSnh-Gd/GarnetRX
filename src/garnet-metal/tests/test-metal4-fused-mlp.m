@@ -315,7 +315,7 @@ static id<MTLComputePipelineState> _Nullable mlp_compile_pipeline(
         "    const uint elems = MLP_TM * MLP_W;\n"
         "    const uint tgThreads = %u * 32u;\n"
         "    for (uint l = 0; l < MLP_L; ++l) {\n"
-        "        if (l == 0) op.run(xIn.slice(0, rowBase), w0, accT);\n"
+        "        if (l == 0) { auto xs = xIn.slice(0, rowBase); op.run(xs, w0, accT); }\n"
         "        else if (l == 1) op.run(pingT, w1, accT);\n"
         "        else if (l == 2) op.run(pingT, w2, accT);\n"
         "        else if (l == 3) op.run(pingT, w3, accT);\n"

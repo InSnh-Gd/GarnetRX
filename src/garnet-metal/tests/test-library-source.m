@@ -17,8 +17,12 @@ int main(int argc, const char *argv[]) {
             return 2;
         }
         setvbuf(stdout, NULL, _IONBF, 0);
-        setenv("RADV_DARWIN_MOCK", "1", 1);
-        setenv("RADV_DARWIN_MOCK_GC", "gfx1200", 1);
+        /* The bundle under test runs on the real GPU, the plain VM run on the mock device. */
+        const BOOL mock = getenv("GARNET_TEST_BUNDLE") == NULL;
+        if (mock) {
+            setenv("RADV_DARWIN_MOCK", "1", 1);
+            setenv("RADV_DARWIN_MOCK_GC", "gfx1200", 1);
+        }
         setenv("RADV_DEBUG", "nocache", 1);
         setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
         setenv("RDNA4M_ALLOW", "1", 1);
@@ -99,6 +103,7 @@ int main(int argc, const char *argv[]) {
         }
         printf("SOURCE_RENDER_ENCODING_PASS RGBA16Float target; no submissions\n");
         NSMutableArray<NSData *> *constantAIR = [NSMutableArray array];
+        NSMutableArray<id<MTLComputePipelineState>> *constantPipelines = [NSMutableArray array];
         for (uint32_t increment = 3; increment <= 7; increment += 4) {
             MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
             [values setConstantValue:&increment type:MTLDataTypeUInt atIndex:7];
@@ -115,11 +120,8 @@ int main(int argc, const char *argv[]) {
                 fprintf(stderr, "FAIL specialized pipeline %u: %s\n", increment, error.description.UTF8String);
                 return 1;
             }
+            [constantPipelines addObject:specializedPipeline];
             printf("SPECIALIZED_PIPELINE_PASS increment=%u AIR_BYTES=%lu\n", increment, (unsigned long)specializedAIR.length);
-        }
-        if ([constantAIR[0] isEqualToData:constantAIR[1]]) {
-            fprintf(stderr, "FAIL function constants share AIR; pipeline specialization must be audited\n");
-            return 1;
         }
         error = nil;
         id<MTLLibrary> invalid = [device newLibraryWithSource:@"kernel void broken( {" options:nil error:&error];
@@ -128,7 +130,28 @@ int main(int argc, const char *argv[]) {
             return 1;
         }
         printf("INVALID_SOURCE_REJECTED %s\n", error.domain.UTF8String);
-        printf("SOURCE_PIPELINE_ENCODING_PASS no submissions; GPU results untested\n");
+        printf("SOURCE_PIPELINE_ENCODING_PASS no submissions\n");
+        /* A backend that applies constants while compiling the pipeline shares the AIR; the results must differ. */
+        if (!mock && [constantAIR[0] isEqualToData:constantAIR[1]]) {
+            id<MTLBuffer> sums = [device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+            memset(sums.contents, 0, 8);
+            id<MTLCommandBuffer> run = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> add = [run computeCommandEncoder];
+            for (NSUInteger i = 0; i < 2; ++i) {
+                [add setComputePipelineState:constantPipelines[i]];
+                [add setBuffer:sums offset:i * 4 atIndex:0];
+                [add dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            }
+            [add endEncoding];
+            [run commit];
+            [run waitUntilCompleted];
+            const uint32_t *sum = sums.contents;
+            if (run.error || sum[0] != 3 || sum[1] != 7) {
+                fprintf(stderr, "FAIL function constants produced %u,%u status %lu: %s\n", sum[0], sum[1], (unsigned long)run.status, run.error.description.UTF8String);
+                return 1;
+            }
+            printf("SPECIALIZED_RESULTS_PASS\n");
+        }
         // The generic object has no accelerator teardown state. Exit explicitly.
         _exit(0);
     }

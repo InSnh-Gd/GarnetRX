@@ -150,6 +150,7 @@ SurfaceWriteOwner::~SurfaceWriteOwner() { tSurfaceOwner = previous; }
     gm::native::IoAccelVramSurfaceState _ioAccelState;
     std::mutex _ioAccelStateMu;
     BOOL _isIoSurfaceHostImport;
+    BOOL _reportsPrivate; /* private to the application, CPU-visible inside */
     /* CPU mirror of an IOSurface (root texture only). */
     std::mutex _iosMirrorMu;
     std::condition_variable _iosMirrorCV;
@@ -380,7 +381,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     in.mipmap_levels = static_cast<uint64_t>(td.mipmapLevelCount);
     in.array_length = static_cast<uint64_t>(td.arrayLength);
     in.sample_count = static_cast<uint64_t>(td.sampleCount);
-    in.storage_mode = static_cast<uint64_t>(td.storageMode);
+    /* The contents travel through the surface's CPU mapping, so the mirror cannot live in private memory. */
+    _reportsPrivate = surface && td.storageMode == MTLStorageModePrivate;
+    in.storage_mode = static_cast<uint64_t>(_reportsPrivate ? MTLStorageModeShared : td.storageMode);
     in.cpu_cache = static_cast<uint64_t>(td.cpuCacheMode);
     in.usage = static_cast<uint64_t>(td.usage);
     in.iosurface_backed = (surface != nullptr);
@@ -1335,7 +1338,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 - (NSUInteger)arrayLength { return _desc.array_length; }
 - (NSUInteger)sampleCount { return _desc.sample_count; }
 - (MTLTextureUsage)usage { return static_cast<MTLTextureUsage>(_desc.usage); }
-- (MTLStorageMode)storageMode { return static_cast<MTLStorageMode>(_desc.storage_mode); }
+- (MTLStorageMode)storageMode {
+    return [self gmRootTexture]->_reportsPrivate ? MTLStorageModePrivate : static_cast<MTLStorageMode>(_desc.storage_mode);
+}
 - (MTLCPUCacheMode)cpuCacheMode { return static_cast<MTLCPUCacheMode>(_desc.cpu_cache); }
 - (MTLResourceOptions)resourceOptions {
     return (static_cast<MTLResourceOptions>(_desc.storage_mode) << 4) |
