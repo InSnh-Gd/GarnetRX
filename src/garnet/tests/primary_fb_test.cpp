@@ -3023,6 +3023,55 @@ int main() {
 		       "dmlAlignedPitchPixels aligns SW_64KB_2D to 128 px");
 	}
 
+	{
+		// Secondary/primary display head accel-unavailable gating: healthy desktop Metal keeps
+		// 30-bit FB, HDR10, scaled HiDPI, and accelerator-backed mode flag ON; GPU HUNG,
+		// DisplayPipe permanent disarm, safe mode, or boot-accel-unavailable gates all four OFF.
+		DesktopMetalGateIn healthy {};
+		const DisplayAccelModeGates gOk = effective_display_accel_gates(
+		    healthy, /*fb30ArgOn=*/true, /*scalerArgOn=*/true, /*hdrAdvOn=*/true, /*hdr10GateOn=*/true);
+		expect(gOk.metalBacked && gOk.allow30Bit && gOk.allowScaledModes && gOk.allowHdr10,
+		       "effective_display_accel_gates keeps 30-bit/HDR10/scaled/metalBacked ON when healthy");
+
+		AccelLatchState latch {};
+		expect(sync_accel_latch(&latch, /*bootUnavailable=*/false, /*runtimeHung=*/true, /*runtimeDispDisarm=*/false) &&
+		       latch.unavailable && latch.runtimeDegraded,
+		       "sync_accel_latch latches runtimeDegraded on GPU HUNG");
+		DesktopMetalGateIn hungGate = healthy;
+		hungGate.accelUnavailable = latch.unavailable;
+		const DisplayAccelModeGates gHung = effective_display_accel_gates(
+		    hungGate, /*fb30ArgOn=*/true, /*scalerArgOn=*/true, /*hdrAdvOn=*/true, /*hdr10GateOn=*/true);
+		expect(!gHung.metalBacked && !gHung.allow30Bit && !gHung.allowScaledModes && !gHung.allowHdr10,
+		       "effective_display_accel_gates gates 30-bit/HDR10/scaled/metalBacked OFF on GPU HUNG");
+
+		expect_u("gatedColorLinkBpcCap clamps to 8 bpc when allow30Bit gated off",
+		         gatedColorLinkBpcCap(gHung.allow30Bit, 10u), 8u);
+
+		ModeTable secTbl {};
+		uint8_t secEdid[256] {};
+		make_sample_edid(secEdid);
+		buildModeTable(secEdid, sizeof(secEdid), 1920u, 1080u, 1920u * 4u, &secTbl,
+		               600000000ULL, /*sameSizeOnly=*/false, /*synthesizeRefreshSteps=*/false,
+		               /*capToFramebuffer=*/true, kMaxFullBarConsoleApertureBytes,
+		               /*allowHdr10=*/gHung.allowHdr10, /*allowScaledModes=*/gHung.allowScaledModes);
+		ModeInfoSummary secInfo {};
+		expect(!secTbl.allowScaledModes &&
+		       modeInfoForId(secTbl, static_cast<int32_t>(secTbl.activeModeId), &secInfo, gHung.allow30Bit) &&
+		       secInfo.maxDepthIndex == 0u,
+		       "secondary ModeTable drops scaled modes and depth=1 when GPU HUNG");
+		PixelSpec secPx {};
+		expect(!pixelSpecForMode(secTbl, static_cast<int32_t>(secTbl.activeModeId), 1, true, &secPx, gHung.allow30Bit) &&
+		       pixelSpecForMode(secTbl, static_cast<int32_t>(secTbl.activeModeId), 0, true, &secPx, gHung.allow30Bit),
+		       "secondary pixelSpecForMode rejects depth=1 and keeps depth=0 when GPU HUNG");
+
+		DesktopMetalGateIn safeGate = healthy;
+		safeGate.safeMode = true;
+		const DisplayAccelModeGates gSafe = effective_display_accel_gates(
+		    safeGate, /*fb30ArgOn=*/true, /*scalerArgOn=*/true, /*hdrAdvOn=*/true, /*hdr10GateOn=*/true);
+		expect(!gSafe.metalBacked && !gSafe.allow30Bit && !gSafe.allowScaledModes && !gSafe.allowHdr10,
+		       "effective_display_accel_gates gates 30-bit/HDR10/scaled/metalBacked OFF in safe mode");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

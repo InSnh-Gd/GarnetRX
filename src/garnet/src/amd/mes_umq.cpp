@@ -1185,10 +1185,12 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
 
     for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
         if (!table_.slots[i].active || table_.slots[i].hw_mapped) continue;
-        const uint32_t qid      = table_.slots[i].queue_id;
-        const uint32_t sessSlot = table_.slots[i].session_slot;
-        const uint64_t sessTok  = table_.slots[i].session_token;
-        const uint64_t dbByte   = table_.slots[i].doorbell_byte_offset;
+        const uint32_t qid       = table_.slots[i].queue_id;
+        const uint32_t abiType   = table_.slots[i].queue_type;
+        const uint32_t ringBytes = table_.slots[i].ring_size_bytes;
+        const uint32_t sessSlot  = table_.slots[i].session_slot;
+        const uint64_t sessTok   = table_.slots[i].session_token;
+        const uint64_t dbByte    = table_.slots[i].doorbell_byte_offset;
         const MESAddQueueInput mesIn = savedMesIn_[i];
         const UmqQueueBacking qbSnap = queueBacking_[i];
         uint32_t *savedMqd = queueBacking_[i].s3SavedMqd;
@@ -1204,6 +1206,7 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
                                      : 0ull;
             if (savedMqd && garnet_umq_saved_mqd_valid(savedMqd, qbSnap.mqdGang.gpu_va) &&
                 dev.bar0 && bar0_range_ok(dev, off, GARNET_UMQ_PAGE_BYTES)) {
+                garnet_umq_sanitize_saved_mqd(savedMqd, abiType);
                 bar0_memcpy_to_vram(dev, off, savedMqd, GARNET_UMQ_PAGE_BYTES);
                 storeFence();
                 (void)gmc_hdp_flush(dev);
@@ -1236,7 +1239,8 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
         if (mkr == kIOReturnSuccess && usedSavedMqd && !hwOps_.addQueue && qbSnap.wptrCpu) {
             sysmem_rmb();
             const uint64_t curWptr = *qbSnap.wptrCpu;
-            if (curWptr != qbSnap.s3QuiescedWptr) {
+            const uint32_t curRptr = qbSnap.rptrCpu ? *qbSnap.rptrCpu : static_cast<uint32_t>(curWptr);
+            if (garnet_umq_s3_needs_doorbell(curWptr, qbSnap.s3QuiescedWptr, curRptr, ringBytes)) {
                 WDOORBELL64(dev, dbByte, curWptr);
             }
         }

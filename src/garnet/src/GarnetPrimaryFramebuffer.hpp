@@ -20,6 +20,7 @@ class GarnetDriver;
 // when GARNET_BOOTKC_LATEBIND=1).
 void     garnet_primary_fb_notify_driver_ready(GarnetDriver *driver);
 void     garnet_primary_fb_notify_accel_unavailable(GarnetDriver *driver);
+void     garnet_display_nub_notify_accel_unavailable(GarnetDriver *driver);
 void     garnet_primary_fb_notify_accel_available(GarnetDriver *driver);
 void     garnet_primary_fb_notify_sleep(GarnetDriver *driver, bool enteringSleep);
 void     garnet_primary_fb_notify_wake(GarnetDriver *driver);

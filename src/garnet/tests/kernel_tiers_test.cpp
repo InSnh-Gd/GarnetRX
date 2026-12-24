@@ -1611,6 +1611,34 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               !garnet_umq_saved_mqd_valid(mqdPage, hw.adds[addsBeforeS3].mqd_addr + 0x1000ull),
               "garnet_umq_saved_mqd_valid verifies MQD base address match");
 
+        // Hardware-saved GFX MQD across D3cold may carry active=0 and stale pre-S3 VMID in dw[131]:
+        // garnet_umq_sanitize_saved_mqd must reset vmid=0 and active=1 (GFX) / active=0 (Compute)
+        // while preserving saved ring/rptr/wptr/offset/csmd_rptr/doorbell fields.
+        uint32_t gfxSaved[1024]{};
+        std::memcpy(gfxSaved, mqdPage, sizeof(gfxSaved));
+        gfxSaved[130] = 0u;  // stale inactive written back by MES_REMOVE_QUEUE
+        gfxSaved[131] = 7u;  // stale pre-S3 VMID
+        garnet_umq_sanitize_saved_mqd(gfxSaved, RDNA4N_UMQ_TYPE_GFX);
+        check(gfxSaved[130] == 1u && gfxSaved[131] == 0u &&
+              gfxSaved[128] == mqdPage[128] && gfxSaved[129] == mqdPage[129] &&
+              gfxSaved[143] == mqdPage[143] && gfxSaved[144] == rptr0a &&
+              gfxSaved[148] == rptr0a && gfxSaved[149] == mqdWptrLo && gfxSaved[150] == mqdWptrHi,
+              "garnet_umq_sanitize_saved_mqd restores GFX active=1, clears stale vmid=0, and preserves ptrs/doorbell");
+
+        uint32_t compSaved[1024]{};
+        std::memcpy(compSaved, fakeBar0.data() + (hw.adds[addsBeforeS3 + 2u].mqd_addr - gmc.vram_start), sizeof(compSaved));
+        compSaved[130] = 1u;  // stale active
+        compSaved[131] = 5u;  // stale pre-S3 VMID
+        garnet_umq_sanitize_saved_mqd(compSaved, RDNA4N_UMQ_TYPE_COMPUTE);
+        check(compSaved[130] == 0u && compSaved[131] == 0u &&
+              compSaved[138] == rptr1a,
+              "garnet_umq_sanitize_saved_mqd clears Compute active=0 and stale vmid=0 while preserving pq_rptr");
+
+        check(!garnet_umq_s3_needs_doorbell(wptr0a, wptr0a, rptr0a, in0a.ring_size_bytes) &&
+              garnet_umq_s3_needs_doorbell(wptr0a + 8ull, wptr0a, rptr0a, in0a.ring_size_bytes) &&
+              garnet_umq_s3_needs_doorbell(wptr0a, wptr0a, (rptr0a - 8u) & ((in0a.ring_size_bytes >> 2) - 1u), in0a.ring_size_bytes),
+              "garnet_umq_s3_needs_doorbell rings when wptr advanced or unconsumed ring dwords remain");
+
         const uint64_t cmqdOff = hw.adds[addsBeforeS3 + 2u].mqd_addr - gmc.vram_start;
         uint32_t cRptr = 0u, cWptrLo = 0u, cWptrHi = 0u;
         std::memcpy(&cRptr,   fakeBar0.data() + cmqdOff + 138u * 4u, sizeof(cRptr));

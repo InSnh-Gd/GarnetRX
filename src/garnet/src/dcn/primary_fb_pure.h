@@ -451,6 +451,33 @@ constexpr bool desktop_metal_accel_allowed(const DesktopMetalGateIn &in) {
 	return true;
 }
 
+// Effective mode/color capability gates for a display head (primary or secondary)
+// given boot-arg enables and desktop Metal availability. When desktop Metal is
+// unavailable (GPU HUNG, DisplayPipe disarm, safe mode, or non-armed boot),
+// 30-bit FB, HDR10, scaled HiDPI modes, and kDisplayModeAcceleratorBackedFlag
+// are gated off together.
+struct DisplayAccelModeGates {
+	bool metalBacked;
+	bool allow30Bit;
+	bool allowScaledModes;
+	bool allowHdr10;
+};
+
+constexpr DisplayAccelModeGates effective_display_accel_gates(const DesktopMetalGateIn &gate,
+                                                              bool fb30ArgOn,
+                                                              bool scalerArgOn,
+                                                              bool hdrAdvOn,
+                                                              bool hdr10GateOn) {
+	const bool metal = desktop_metal_accel_allowed(gate);
+	const bool allow30 = metal && fb30ArgOn;
+	return DisplayAccelModeGates {
+		metal,
+		allow30,
+		metal && scalerArgOn,
+		allow30 && hdrAdvOn && hdr10GateOn,
+	};
+}
+
 // Boot-arg `garnet-hdradv` (default ON unless explicitly set to 0; strictly gated on CTA-861 HDR10 caps).
 constexpr bool hdradv_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;

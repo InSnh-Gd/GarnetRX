@@ -172,5 +172,6 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
 IOReturn n1c_s3_restore_vram(BringupContext &ctx, uint64_t *outBytes);
 void     n1c_s3_discard_evicted();
 IOReturn n1c_s3_restore_contexts(BringupContext &ctx);
+void     n1c_s3_verify_kgq_after_umq();
 
 } // namespace amdgpu

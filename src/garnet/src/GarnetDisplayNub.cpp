@@ -5,6 +5,7 @@
 // IOFBDependentID/Index publication, PM passthrough, DCN gamma forwarding,
 // and async connect-change ('dci ') dispatch for cold boot and hotplug.
 #include "GarnetDisplayNub.hpp"
+#include "GarnetBootSequencer.hpp"
 #include "GarnetDriver.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "garnet_sw_vbl_deadline_pure.h"
@@ -137,6 +138,13 @@ bool nub_owned_locked(const void *raw, uint32_t *indexOut) {
 		}
 	}
 	return false;
+}
+
+bool nub_disp_permanently_disarmed(bool runtimeHung) {
+	if (runtimeHung || !rdna4disp_pipe_adopted()) return false;
+	if (rdna4disp_is_armed()) return false;
+	if (rdna4disp_ws_rearm_pending()) return false;
+	return !rdna4disp_is_armed();
 }
 
 thread_call_t gConnectNotifyCall = nullptr;
@@ -1403,6 +1411,57 @@ const uint8_t *GarnetDisplayNub::edidBytesLocked(size_t *lenOut) const {
 	return nullptr;
 }
 
+void GarnetDisplayNub::syncDesktopMetalGateLocked() {
+	static constexpr char kSafeModeBootArg[] = "-x";
+	uint32_t safeArg = 0u, metalArg = 1u, auxArg = 1u, dispArg = 1u, wsArg = 1u;
+	uint32_t stageArg = rdna4fbprimary::kDesktopMetalMinStage, nativeArg = 1u;
+	fDesktopMetalGate = {};
+	fDesktopMetalGate.safeMode               = PE_parse_boot_argn(kSafeModeBootArg, &safeArg, sizeof(safeArg));
+	fDesktopMetalGate.garnetMetalPresent     = PE_parse_boot_argn("garnet-metal", &metalArg, sizeof(metalArg));
+	fDesktopMetalGate.garnetMetalVal         = metalArg;
+	fDesktopMetalGate.garnetAuxPresent       = PE_parse_boot_argn("garnet-aux", &auxArg, sizeof(auxArg));
+	fDesktopMetalGate.garnetAuxVal           = auxArg;
+	fDesktopMetalGate.garnetMetalDispPresent = PE_parse_boot_argn("garnet-metal-disp", &dispArg, sizeof(dispArg));
+	fDesktopMetalGate.garnetMetalDispVal     = dispArg;
+	fDesktopMetalGate.garnetMetalWsPresent   = PE_parse_boot_argn("garnet-metal-ws", &wsArg, sizeof(wsArg));
+	fDesktopMetalGate.garnetMetalWsVal       = wsArg;
+	fDesktopMetalGate.garnetStagePresent     = PE_parse_boot_argn("garnet-stage", &stageArg, sizeof(stageArg));
+	fDesktopMetalGate.garnetStageVal         = stageArg;
+	fDesktopMetalGate.garnetNativePresent    = PE_parse_boot_argn("garnet-native", &nativeArg, sizeof(nativeArg));
+	fDesktopMetalGate.garnetNativeVal        = nativeArg;
+	fDesktopMetalGate.accelUnavailable       = false;
+
+	const bool runtimeHung = amdgpu::n1c_hung();
+	const bool runtimeDispDisarm = nub_disp_permanently_disarmed(runtimeHung);
+	rdna4fbprimary::AccelLatchState st { fAccelUnavailable, fAccelRuntimeDegraded };
+	(void)rdna4fbprimary::sync_accel_latch(
+	    &st, garnet_boot_accel_unavailable(), runtimeHung, runtimeDispDisarm);
+	fAccelUnavailable = st.unavailable;
+	fAccelRuntimeDegraded = st.runtimeDegraded;
+}
+
+rdna4fbprimary::DisplayAccelModeGates GarnetDisplayNub::effectiveAccelGatesLocked() const {
+	rdna4fbprimary::DesktopMetalGateIn gate = fDesktopMetalGate;
+	const bool runtimeHung = amdgpu::n1c_hung();
+	const bool runtimeDispDisarm = nub_disp_permanently_disarmed(runtimeHung);
+	gate.accelUnavailable = fAccelUnavailable || garnet_boot_accel_unavailable() ||
+	                        runtimeHung || runtimeDispDisarm;
+	return rdna4fbprimary::effective_display_accel_gates(
+	    gate, fAllow30Bit, fScalerOn, fHdrAdvOn, fHdr10Gate);
+}
+
+bool GarnetDisplayNub::desktopMetalBackedLocked() const {
+	return effectiveAccelGatesLocked().metalBacked;
+}
+
+bool GarnetDisplayNub::allow30BitLocked() const {
+	return effectiveAccelGatesLocked().allow30Bit;
+}
+
+bool GarnetDisplayNub::allowScaledModesLocked() const {
+	return effectiveAccelGatesLocked().allowScaledModes;
+}
+
 void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo,
                                           bool allowDualDsc) {
 	if (!fModes) {
@@ -1410,6 +1469,7 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 		if (!fModes) return;
 		bzero(fModes, sizeof(rdna4fbprimary::ModeTable));
 	}
+	syncDesktopMetalGateLocked();
 
 	if (linkInfo && linkInfo->fullEdid && linkInfo->fullEdidLen >= rdna4edidmodes::BlockSize) {
 		size_t copyLen = (linkInfo->fullEdidLen > sizeof(fFullEdid)) ? sizeof(fFullEdid) : linkInfo->fullEdidLen;
@@ -1485,13 +1545,14 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 	fVrrModeEnabled = false;
 	fTransform = 0u;
 
+	const auto accelGates = effectiveAccelGatesLocked();
 	const uint8_t sinkBpc = (edidPtr && edidLen >= rdna4edidmodes::BlockSize)
 	                            ? rdna4edidmodes::edidMaxBpc(edidPtr, edidLen)
 	                            : 8u;
-	const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+	const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(accelGates.allow30Bit, fLinkBpcCap);
 	const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(true, fLinkBpc, colorCap);
 	const bool allowBuiltinHdr10 = rdna4fbprimary::allowBuiltinHdr10ForCaps(
-	    fHdrAdvOn, fHdr10Gate, fAllow30Bit, fCtaCaps, sinkBpc, effLinkBpc);
+	    fHdrAdvOn, fHdr10Gate, accelGates.allow30Bit, fCtaCaps, sinkBpc, effLinkBpc);
 	const uint64_t maxPixClkHz = computeMaxPixelClockHzLocked(allowDualDsc);
 	const uint64_t maxAperBytes = rdna4secplane::kMaxFrameBytes;
 
@@ -1506,7 +1567,7 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 	    /*capToFramebuffer=*/true,
 	    /*maxApertureBytes=*/maxAperBytes,
 	    allowBuiltinHdr10,
-	    fScalerOn);
+	    accelGates.allowScaledModes);
 
 	fCurrentMode = static_cast<int32_t>(fModes->activeModeId ? fModes->activeModeId : 1u);
 	fCurrentDepth = 0;
@@ -1530,12 +1591,13 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		}
 		const size_t cnt = rdna4fbprimary::displayModeCount(*fModes);
 		req->outCount = static_cast<uint32_t>(cnt ? cnt : 1u);
+		const auto accelGates = effectiveAccelGatesLocked();
 		uint32_t caps = 0u;
-		if (fAllow30Bit) caps |= GARNET_DISP_CAP_ALLOW_30BIT;
-		if (fScalerOn) caps |= GARNET_DISP_CAP_SCALER;
+		if (accelGates.allow30Bit) caps |= GARNET_DISP_CAP_ALLOW_30BIT;
+		if (accelGates.allowScaledModes) caps |= GARNET_DISP_CAP_SCALER;
 		size_t edidLenCount = 0u;
 		if (edidBytesLocked(&edidLenCount) != nullptr) caps |= GARNET_DISP_CAP_TIMING_RANGE;
-		if (fHdrAdvOn && fHdr10Gate && fAllow30Bit && rdna4fbprimary::ctaHdr10Supported(fCtaCaps)) {
+		if (accelGates.allowHdr10 && rdna4fbprimary::ctaHdr10Supported(fCtaCaps)) {
 			caps |= GARNET_DISP_CAP_HDR10;
 		}
 		req->flags = caps;
@@ -1572,7 +1634,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		rdna4fbprimary::ModeInfoSummary s {};
 		const bool haveModes = (fModes != nullptr);
 		const bool online = fSnapValid && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u;
-		const bool ok = haveModes && rdna4fbprimary::modeInfoForId(*fModes, req->modeId, &s, fAllow30Bit);
+		const auto accelGates = effectiveAccelGatesLocked();
+		const bool ok = haveModes && rdna4fbprimary::modeInfoForId(*fModes, req->modeId, &s, accelGates.allow30Bit);
 		IOLockUnlock(gNubLock);
 		if (!ok) {
 			if (!online && req->modeId == 1) {
@@ -1592,7 +1655,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		out->imageWidth    = s.imageWidthMm;
 		out->imageHeight   = s.imageHeightMm;
 		out->flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag |
-		                     kDisplayModeValidForHiResFlag | kDisplayModeAcceleratorBackedFlag;
+		                     kDisplayModeValidForHiResFlag |
+		                     (accelGates.metalBacked ? kDisplayModeAcceleratorBackedFlag : 0u);
 		if ((s.flags & 0x4u) != 0u) out->flags |= kDisplayModeDefaultFlag;
 		if ((s.flags & kDisplayModeNativeFlag) != 0u) out->flags |= kDisplayModeNativeFlag;
 		return kIOReturnSuccess;
@@ -1613,7 +1677,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		const bool haveModes = (fModes != nullptr);
 		const bool online = fSnapValid && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u;
 		const bool ok = haveModes && rdna4fbprimary::pixelSpecForMode(
-		    *fModes, req->modeId, req->depth, req->aperture == kIOFBSystemAperture, &spec, fAllow30Bit);
+		    *fModes, req->modeId, req->depth, req->aperture == kIOFBSystemAperture, &spec, allow30BitLocked());
 		IOLockUnlock(gNubLock);
 		if (!ok) {
 			if (!online && req->modeId == 1 && req->depth == 0 && req->aperture == kIOFBSystemAperture) {
@@ -1698,7 +1762,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			IOFree(edidCopy, kEdidBufBytes);
 			return kIOReturnNotReady;
 		}
-		if (req->depth != 0 && !(req->depth == 1 && fAllow30Bit)) {
+		const bool allow30 = allow30BitLocked();
+		if (req->depth != 0 && !(req->depth == 1 && allow30)) {
 			IOLockUnlock(gNubLock);
 			IOFree(edidCopy, kEdidBufBytes);
 			return kIOReturnUnsupported;
@@ -1726,13 +1791,13 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		const uint8_t sinkBpc = (curEdid && curEdidLen >= rdna4edidmodes::BlockSize)
 		                            ? rdna4edidmodes::edidMaxBpc(curEdid, curEdidLen)
 		                            : 8u;
-		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
 		const bool canUpgrade = rdna4fbprimary::canUpgradeLinkBpc(
 		    true, fIsDp, fHdmiCaps.valid, fHdmiCaps.isHdmi);
 		const uint8_t effLinkBpc =
 		    rdna4fbprimary::effective30BitLinkBpc(canUpgrade, fLinkBpc, colorCap);
 		const uint8_t hdrLinkBpc = (sinkBpc < effLinkBpc) ? sinkBpc : effLinkBpc;
-		wantHdr = fAllow30Bit &&
+		wantHdr = allow30 &&
 		          rdna4fbprimary::hdr10_preconditions_met(
 		              fHdrAdvOn && fHdr10Gate, fCtaCaps, hdrLinkBpc, req->depth, wantHdrReq);
 		if (sameTiming && req->depth == fCurrentDepth && wantHdr == fHdrActive) {
@@ -1942,7 +2007,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 				size_t eLen = 0u;
 				const uint8_t *ePtr = edidBytesLocked(&eLen);
 				const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
-				const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+				const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30BitLocked(), fLinkBpcCap);
 				ok = rdna4fbprimary::builtinTimingWireInfoForMode(
 				    *fModes, req->modeId, sinkBpc, fLinkBpc, colorCap, true, fIsDp, &wire);
 			}
@@ -2039,6 +2104,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		bool ok = false;
 		bool nativeSdr = false;
 		bool allow30 = false;
+		bool metalBacked = false;
 		uint16_t imgW = 0u, imgH = 0u;
 
 		const bool allowDualDsc = rdna4dcn::secondaryCanUseDualDsc(fSlotIndex);
@@ -2047,9 +2113,11 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			size_t eLen = 0u;
 			const uint8_t *ePtr = edidBytesLocked(&eLen);
 			const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
-			allow30 = fAllow30Bit;
+			const auto accelGates = effectiveAccelGatesLocked();
+			metalBacked = accelGates.metalBacked;
+			allow30 = accelGates.allow30Bit;
 			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
-			const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && allow30;
+			const bool allowHdr10 = accelGates.allowHdr10;
 			bool secDscCap = false;
 			const uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, nullptr, &secDscCap);
 			const rdna4fbprimary::TimingRangeCaps trCaps =
@@ -2096,7 +2164,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			modeDesc->info.imageHeight   = imgH;
 			modeDesc->info.flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag |
 			                               kDisplayModeValidForHiResFlag |
-			                               kDisplayModeAcceleratorBackedFlag;
+			                               (metalBacked ? kDisplayModeAcceleratorBackedFlag : 0u);
 			if (nativeSdr) {
 				modeDesc->info.flags |= kDisplayModeNativeFlag;
 			}
@@ -2157,8 +2225,9 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		size_t eLen = 0u;
 		const uint8_t *ePtr = edidBytesLocked(&eLen);
 		const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
-		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
-		const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && fAllow30Bit;
+		const auto accelGates = effectiveAccelGatesLocked();
+		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(accelGates.allow30Bit, fLinkBpcCap);
+		const bool allowHdr10 = accelGates.allowHdr10;
 		bool secDscCap = false;
 		const uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, nullptr, &secDscCap);
 		const rdna4fbprimary::TimingRangeCaps trCaps =
@@ -2174,7 +2243,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		vcaps.supportedBpc           = trCaps.supportedBitsPerColorComponent;
 		vcaps.supportedColorimetry   = trCaps.supportedColorimetryModes;
 		vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
-		vcaps.allow30Bit             = fAllow30Bit;
+		vcaps.allow30Bit             = accelGates.allow30Bit;
 		vcaps.dscSupported           = secDscCap;
 		vcaps.allowScaledModes       = fModes->allowScaledModes;
 		vcaps.allowRotate            = fModes->allowScaledModes && fRotateAllowed;
@@ -2275,7 +2344,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		size_t eLen = 0u;
 		const uint8_t *ePtr = edidBytesLocked(&eLen);
 		const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
-		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30BitLocked(), fLinkBpcCap);
 		const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(true, fLinkBpc, colorCap);
 		IOReturn rc = kIOReturnSuccess;
 		switch (req->attr) {
@@ -2308,7 +2377,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			break;
 		}
 		case rdna4fbprimary::kFbAttrTransform: {
-			if (fRotateAllowed && fScalerOn) {
+			if (fRotateAllowed && allowScaledModesLocked()) {
 				req->value = fTransform;
 			} else {
 				rc = kIOReturnUnsupported;
@@ -2386,7 +2455,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			IOLockLock(gNubLock);
 			if (nub_owned_locked(this, nullptr) && fSnapValid &&
 			    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
-			    fRotateAllowed && fScalerOn) {
+			    fRotateAllowed && allowScaledModesLocked()) {
 				if (!rdna4fbprimary::rotate_flags_valid(nextRot)) {
 					rc = kIOReturnBadArgument;
 				} else {
@@ -2448,7 +2517,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 				}
 				if (act == rdna4fbprimary::HdrMetaPayloadAction::Apply &&
 				    req->buf && req->bufLen == 64u) {
-					if (!fAllow30Bit) {
+					if (!allow30BitLocked()) {
 						IOLockUnlock(gNubLock);
 						return kIOReturnUnsupported;
 					}
@@ -2465,11 +2534,12 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 				}
 				rc = kIOReturnSuccess;
 			}
+			const bool allow30 = allow30BitLocked();
 			const bool modeWantsHdr = (fModes != nullptr) &&
 			                          rdna4fbprimary::modeIsHdr10(*fModes, fCurrentMode);
-			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
 			const uint8_t effBpc = (fLinkBpc < colorCap) ? fLinkBpc : colorCap;
-			wantHdr = fAllow30Bit &&
+			wantHdr = allow30 &&
 			          rdna4fbprimary::hdr10_preconditions_met(
 			              fHdrAdvOn && fHdr10Gate, fCtaCaps, effBpc, fCurrentDepth,
 			              modeWantsHdr || fHdrRequested);
@@ -2512,7 +2582,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		size_t eLen = 0u;
 		const uint8_t *ePtr = edidBytesLocked(&eLen);
 		const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
-		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30BitLocked(), fLinkBpcCap);
 		const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(true, fLinkBpc, colorCap);
 		IOReturn rc = kIOReturnUnsupported;
 		if (req->attr == kConnectionColorMode) {
@@ -2541,7 +2611,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			IOLockUnlock(gNubLock);
 			return kIOReturnSuccess;
 		}
-		out->allow30Bit = fAllow30Bit ? 1u : 0u;
+		const auto accelGates = effectiveAccelGatesLocked();
+		out->allow30Bit = accelGates.allow30Bit ? 1u : 0u;
 		out->edidLen = (fSnap.edidLen <= sizeof(out->edid)) ? fSnap.edidLen : 0u;
 		if (out->edidLen > 0u) {
 			memcpy(out->edid, fSnap.edid, out->edidLen);
@@ -2550,8 +2621,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			size_t eLen = 0u;
 			const uint8_t *ePtr = edidBytesLocked(&eLen);
 			const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
-			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
-			const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && fAllow30Bit;
+			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(accelGates.allow30Bit, fLinkBpcCap);
+			const bool allowHdr10 = accelGates.allowHdr10;
 			uint64_t bwBps = 0ULL;
 			bool secDscCap = false;
 			uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, &bwBps, &secDscCap);
@@ -4718,4 +4789,145 @@ void GarnetDisplayNub::publishHdrRefWhite(uint32_t index, uint32_t effNits) {
 		nub->setProperty("Garnet,HdrRefWhiteNits", static_cast<uint64_t>(clamped), 32u);
 		nub->release();
 	}
+}
+
+void GarnetDisplayNub::onAccelUnavailable(GarnetDriver *driver) {
+	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !gNubLock) return;
+	const bool runtimeHung = amdgpu::n1c_hung();
+	const bool runtimeDispDisarm = nub_disp_permanently_disarmed(runtimeHung);
+	const bool runtimeDegrade = runtimeHung || runtimeDispDisarm;
+
+	uint32_t dispIdx = 0u;
+	bool isDp = false;
+	IOLockLock(gNubLock);
+	if (!nub_owned_locked(this, &dispIdx) || (driver && fOwner && fOwner != driver)) {
+		IOLockUnlock(gNubLock);
+		return;
+	}
+	isDp = fIsDp;
+	IOLockUnlock(gNubLock);
+
+	rdna4dcn::SecondarySlotLinkInfo queriedLinkInfo {};
+	const bool haveLinkInfo = (dispIdx >= 1u) &&
+	    rdna4dcn::querySecondarySlotLinkInfo(dispIdx, &queriedLinkInfo);
+	const bool allowDualDsc = !isDp && (dispIdx >= 1u) &&
+	    rdna4dcn::secondaryCanUseDualDsc(dispIdx);
+
+	constexpr size_t kEdidBufBytes = rdna4edidmodes::MaxBlocks * rdna4edidmodes::BlockSize;
+	uint8_t *edidCopy = runtimeDegrade ? static_cast<uint8_t *>(IOMalloc(kEdidBufBytes)) : nullptr;
+	if (edidCopy) bzero(edidCopy, kEdidBufBytes);
+	size_t edidLen = 0u;
+	GarnetDriver *owner = nullptr;
+	rdna4edidmodes::DetailedTiming curTiming {};
+	bool needDepthDowngrade = false;
+	bool shouldNotify = false;
+	bool clearDdcHdr = false;
+
+	IOLockLock(gNubLock);
+	if (!nub_owned_locked(this, &dispIdx) ||
+	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+	    (driver && fOwner && fOwner != driver)) {
+		IOLockUnlock(gNubLock);
+		if (edidCopy) IOFree(edidCopy, kEdidBufBytes);
+		return;
+	}
+	syncDesktopMetalGateLocked();
+	if (runtimeDegrade) {
+		fAccelRuntimeDegraded = true;
+	}
+	const bool alreadyNotified = fAccelUnavailNotified;
+	if (!alreadyNotified || (runtimeDegrade && (fCurrentDepth != 0 || fHdrActive))) {
+		fAccelUnavailNotified = true;
+		fAccelUnavailable = true;
+		if (runtimeDegrade) {
+			fHdrRequested = false;
+			fHdrMetaValid = false;
+			clearDdcHdr = true;
+		} else if (!fHdrMetaValid) {
+			fHdrRequested = false;
+		}
+		if (fSnapValid && fModes) {
+			const int32_t prevMode = fCurrentMode;
+			const bool wasDepth1OrHdr = (fCurrentDepth != 0 || fHdrActive);
+			const bool haveCurTiming = rdna4fbprimary::modeForId(*fModes, prevMode, &curTiming);
+			if (runtimeDegrade && wasDepth1OrHdr && haveCurTiming && fOwner && edidCopy &&
+			    !garnet_primary_fb_transitions_blocked()) {
+				size_t curEdidLen = 0u;
+				const uint8_t *curEdid = edidBytesLocked(&curEdidLen);
+				edidLen = (curEdidLen > kEdidBufBytes) ? kEdidBufBytes : curEdidLen;
+				if (curEdid && edidLen > 0u) memcpy(edidCopy, curEdid, edidLen);
+				owner = fOwner;
+				owner->retain();
+				needDepthDowngrade = true;
+			}
+			rebuildModesLocked(haveLinkInfo ? &queriedLinkInfo : nullptr, allowDualDsc);
+			rdna4edidmodes::DetailedTiming tmp {};
+			if (rdna4fbprimary::modeForId(*fModes, prevMode, &tmp)) {
+				fCurrentMode = prevMode;
+				publishCursorModeDimsLocked();
+			}
+			shouldNotify = true;
+		}
+	}
+	IOLockUnlock(gNubLock);
+
+	if (needDepthDowngrade && owner) {
+		uint8_t newLinkBpc = 8u;
+		bool newHdrActive = false;
+		GarnetDispSnap newSnap {};
+		uint32_t newHTotal = 0u, newVTotal = 0u;
+		const bool ok = rdna4dcn::autoSecondarySwitchMode(
+		    owner, dispIdx, curTiming, /*depth=*/0, /*wantHdr10=*/false, /*linkBpcCap=*/8u,
+		    edidCopy, edidLen, &newLinkBpc, &newHdrActive, &newSnap, &newHTotal, &newVTotal,
+		    nullptr);
+		if (ok) {
+			IOLockLock(gNubLock);
+			if (nub_owned_locked(this, nullptr) && fSnapValid) {
+				fCurrentDepth = 0;
+				fLinkBpc = newLinkBpc;
+				fHdrActive = newHdrActive;
+				if (garnetdisp_snap_valid_dynamic(&newSnap) == GARNET_DSV_OK) {
+					fSnap = newSnap;
+				}
+				if (newHTotal) fHTotal = newHTotal;
+				if (newVTotal) fVTotal = newVTotal;
+			}
+			IOLockUnlock(gNubLock);
+		}
+		owner->release();
+	}
+	if (edidCopy) {
+		IOFree(edidCopy, kEdidBufBytes);
+	}
+	if (clearDdcHdr && dispIdx > 0u && dispIdx < rdna4ddc::kMaxHeads) {
+		garnet_ddc_set_hdr_active(dispIdx, false);
+	}
+	if (shouldNotify) {
+		NUBLOG("index=%u: %s; gating 30-bit FB, HDR10, scaled HiDPI, and accelerator-backed mode flag off",
+		       dispIdx,
+		       runtimeHung ? "runtime GPU HUNG latched"
+		                   : (runtimeDispDisarm ? "DisplayPipe auto-disarmed"
+		                                        : "boot sequence finished without armed accelerator"));
+		reprogramCursorAfterModeset();
+		dispatchConnectChange();
+	}
+}
+
+void GarnetDisplayNub::notifyAccelUnavailable(GarnetDriver *driver) {
+	if (!gNubLock) return;
+	for (uint32_t i = 0u; i < GARNET_DISP_INDEX_MAX; ++i) {
+		GarnetDisplayNub *nub = nullptr;
+		IOLockLock(gNubLock);
+		nub = gNubs[i];
+		if (nub) nub->retain();
+		IOLockUnlock(gNubLock);
+		if (nub) {
+			nub->onAccelUnavailable(driver);
+			nub->release();
+		}
+	}
+}
+
+void garnet_display_nub_notify_accel_unavailable(GarnetDriver *driver) {
+	GarnetDisplayNub::notifyAccelUnavailable(driver);
 }
