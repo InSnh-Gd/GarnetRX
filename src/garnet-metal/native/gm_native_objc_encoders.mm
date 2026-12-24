@@ -976,6 +976,47 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     [self gmSnapshotAndAppendItem:item];
 }
 
+- (void)useResidencySet:(id)residencySet {
+    __unsafe_unretained id value = residencySet;
+    [self useResidencySets:&value count:1];
+}
+
+- (void)useResidencySets:(const id __unsafe_unretained *)residencySets count:(NSUInteger)count {
+    if (!_ended) [_cmdBuf useResidencySets:residencySets count:count];
+}
+
+/* The hardware only takes group counts indirectly and here the group size is an
+ * argument too. Copy the arguments once earlier GPU work has produced them and let
+ * the command buffer read them when it submits the dispatch. */
+- (void)dispatchThreadsWithIndirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)offset {
+    using gm::native::mtl::make_native_objc_error;
+    if (_ended) return;
+    if (!_pipeline) {
+        [_cmdBuf gmRecordEncodeError:make_native_objc_error(
+            4, @"indirect dispatch called without compute pipeline state")];
+        return;
+    }
+    constexpr NSUInteger length = sizeof(MTLDispatchThreadsIndirectArguments);
+    GarnetNativeBuffer *args = [self gmIndirectArgs:indirectBuffer offset:offset length:length];
+    if (!args) return;
+    GarnetNativeBuffer *staging = (GarnetNativeBuffer *)[(id<MTLDevice>)_device
+        newBufferWithLength:length options:MTLResourceStorageModeShared];
+    if (!staging) {
+        [_cmdBuf gmRecordEncodeError:make_native_objc_error(2, @"indirect argument staging failed")];
+        return;
+    }
+    gm::native::mtl::BlitCopyItem copy;
+    copy.srcBuf = args;
+    copy.dstBuf = staging;
+    copy.srcVA = [args gmBaseGpuVA] + offset;
+    copy.dstVA = [staging gmBaseGpuVA];
+    copy.size = length;
+    copy.sparse = [args gmSparse];
+    [_cmdBuf gmAppendBlitCopy:std::move(copy)];
+    [_cmdBuf gmAppendExternalBatch:^NSError * { return nil; }];
+    [self gmDispatchThreadsIndirect:staging];
+}
+
 /* `arguments` holds MTLDispatchThreadsIndirectArguments by the time the dispatch is
  * submitted; sizes are filled in there. */
 - (void)gmDispatchThreadsIndirect:(GarnetNativeBuffer *)arguments {

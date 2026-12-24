@@ -94,7 +94,7 @@ static void bad_argument(NSString *reason) {
     const auto &field = [self gmFieldAtIndex:index];
     switch (field.type) {
     case MTLDataTypePointer: case MTLDataTypeTexture: case MTLDataTypeSampler: case MTLDataTypeRenderPipeline:
-    case MTLDataTypeComputePipeline:
+    case MTLDataTypeComputePipeline: case gm::native::mtl::kDataTypeDepthStencilState:
     case MTLDataTypeIndirectCommandBuffer: case MTLDataTypeVisibleFunctionTable:
     case MTLDataTypeIntersectionFunctionTable: case MTLDataTypePrimitiveAccelerationStructure:
     case MTLDataTypeInstanceAccelerationStructure:
@@ -133,6 +133,13 @@ static void bad_argument(NSString *reason) {
         if (!rid) bad_argument(@"sampler cannot be placed in an argument buffer");
     }
     [self gmStore:rid atIndex:index types:{MTLDataTypeSampler}];
+}
+
+- (void)setDepthStencilState:(nullable id)state atIndex:(NSUInteger)index {
+    uint64_t rid = 0;
+    if ([self gmCheck:state isKind:{GarnetNativeDepthStencilState.class}])
+        rid = [static_cast<GarnetNativeDepthStencilState *>(state) gpuResourceID]._impl;
+    [self gmStore:rid atIndex:index types:{gm::native::mtl::kDataTypeDepthStencilState}];
 }
 
 - (void)setIndirectCommandBuffer:(nullable id)icb atIndex:(NSUInteger)index {
@@ -190,6 +197,7 @@ GM_RANGE_SETTER(setSamplerStates, setSamplerState)
 GM_RANGE_SETTER(setIndirectCommandBuffers, setIndirectCommandBuffer)
 GM_RANGE_SETTER(setComputePipelineStates, setComputePipelineState)
 GM_RANGE_SETTER(setRenderPipelineStates, setRenderPipelineState)
+GM_RANGE_SETTER(setDepthStencilStates, setDepthStencilState)
 GM_RANGE_SETTER(setVisibleFunctionTables, setVisibleFunctionTable)
 GM_RANGE_SETTER(setIntersectionFunctionTables, setIntersectionFunctionTable)
 #undef GM_RANGE_SETTER

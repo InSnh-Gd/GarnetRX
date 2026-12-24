@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT
+// Live checks for public Metal selectors on classic encoders and argument encoders.
+// Run: test-native-selectors GarnetMetal.bundle
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+@interface NSObject (NativeSelectorsTest)
++ (id)createDefaultDeviceWithError:(NSError **)error;
+@end
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return NO; } } while (0)
+
+static NSString *const kSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct Args { device const uint *src; };\n"
+     "kernel void make_counts(device uint *a [[buffer(0)]]) {\n"
+     "  a[2] = 13; a[3] = 3; a[4] = 2; a[5] = 4; a[6] = 2; a[7] = 1; }\n"
+     "kernel void mark(device uint *out [[buffer(0)]], uint3 t [[thread_position_in_grid]]) {\n"
+     "  out[(t.z * 3 + t.y) * 13 + t.x] += 0x100 + t.x + 16 * t.y + 256 * t.z; }\n"
+     "kernel void read_args(constant Args &args [[buffer(0)]], device uint *out [[buffer(1)]],\n"
+     "                      uint i [[thread_position_in_grid]]) { out[i] = args.src[i] ^ 0x55aa; }\n"
+     "vertex float4 vs(uint v [[vertex_id]]) {\n"
+     "  return float4(float2((v << 1) & 2, v & 2) * 2.0 - 1.0, 0.0, 1.0); }\n"
+     "fragment uint4 fs(constant Args &args [[buffer(0)]]) { return uint4(args.src[7]); }\n";
+
+static BOOL finish(id<MTLCommandBuffer> commands) {
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted)
+        fprintf(stderr, "command buffer: %s\n", commands.error.description.UTF8String ?: "incomplete");
+    return commands.status == MTLCommandBufferStatusCompleted;
+}
+
+static id<MTLComputePipelineState> compute(id<MTLDevice> device, id<MTLLibrary> library, NSString *name) {
+    NSError *error = nil;
+    id<MTLComputePipelineState> state =
+        [device newComputePipelineStateWithFunction:[library newFunctionWithName:name] error:&error];
+    if (!state) fprintf(stderr, "%s: %s\n", name.UTF8String, error.description.UTF8String);
+    return state;
+}
+
+/* The sizes are written by an earlier dispatch of the same encoder into private memory. */
+static BOOL indirectThreads(id<MTLDevice> device, id<MTLLibrary> library) {
+    id<MTLComputePipelineState> generate = compute(device, library, @"make_counts");
+    id<MTLComputePipelineState> mark = compute(device, library, @"mark");
+    id<MTLBuffer> arguments = [device newBufferWithLength:32 options:MTLResourceStorageModePrivate];
+    enum { threads = 13 * 3 * 2, words = threads + 16 };
+    id<MTLBuffer> output = [device newBufferWithLength:words * 4 options:MTLResourceStorageModeShared];
+    CHECK(generate && mark && arguments && output);
+    memset(output.contents, 0, output.length);
+    id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:generate];
+    [encoder setBuffer:arguments offset:0 atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [encoder setComputePipelineState:mark];
+    [encoder setBuffer:output offset:0 atIndex:0];
+    [(id)encoder dispatchThreadsWithIndirectBuffer:arguments indirectBufferOffset:8];
+    [encoder endEncoding];
+    CHECK(finish(commands));
+    const uint32_t *out = output.contents;
+    for (uint32_t z = 0; z < 2; ++z)
+        for (uint32_t y = 0; y < 3; ++y)
+            for (uint32_t x = 0; x < 13; ++x) CHECK(out[(z * 3 + y) * 13 + x] == 0x100 + x + 16 * y + 256 * z);
+    for (uint32_t i = threads; i < words; ++i) CHECK(out[i] == 0);
+    return YES;
+}
+
+/* The source buffer is reachable only through an address in an argument buffer and the
+ * residency set declared on the encoder. */
+static BOOL encoderResidency(id<MTLDevice> device, id<MTLLibrary> library) API_AVAILABLE(macos(15.0)) {
+    NSError *error = nil;
+    id<MTLComputePipelineState> read = compute(device, library, @"read_args");
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [library newFunctionWithName:@"vs"];
+    pd.fragmentFunction = [library newFunctionWithName:@"fs"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatR32Uint;
+    id<MTLRenderPipelineState> draw = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+        width:4 height:4 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> target = [device newTextureWithDescriptor:td];
+    id<MTLResidencySet> set = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+    id<MTLBuffer> table = [device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> output = [device newBufferWithLength:64 * 4 options:MTLResourceStorageModeShared];
+    CHECK(read && draw && target && set && table && output);
+    id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
+    @autoreleasepool {
+        id<MTLBuffer> source = [device newBufferWithLength:64 * 4 options:MTLResourceStorageModeShared];
+        CHECK(source);
+        for (uint32_t i = 0; i < 64; ++i) ((uint32_t *)source.contents)[i] = 1000 + i;
+        *(uint64_t *)table.contents = source.gpuAddress;
+        [set addAllocation:source];
+        [set commit];
+        id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+        [encoder useResidencySet:set];
+        [encoder setComputePipelineState:read];
+        [encoder setBuffer:table offset:0 atIndex:0];
+        [encoder setBuffer:output offset:0 atIndex:1];
+        [encoder dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+        [encoder endEncoding];
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:pass];
+        id<MTLResidencySet> sets[] = {set};
+        [render useResidencySets:sets count:1];
+        [render setRenderPipelineState:draw];
+        [render setFragmentBuffer:table offset:0 atIndex:0];
+        [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [render endEncoding];
+    }
+    CHECK(finish(commands));
+    for (uint32_t i = 0; i < 64; ++i) CHECK(((uint32_t *)output.contents)[i] == ((1000 + i) ^ 0x55aa));
+    uint32_t pixels[16];
+    [target getBytes:pixels bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
+    for (uint32_t i = 0; i < 16; ++i) CHECK(pixels[i] == 1007);
+    return YES;
+}
+
+static BOOL depthStencilArguments(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
+    MTLArgumentDescriptor *argument = [MTLArgumentDescriptor new];
+    argument.dataType = (MTLDataType)132; /* MTLDataTypeDepthStencilState */
+    argument.index = 0;
+    argument.arrayLength = 3;
+    id<MTLArgumentEncoder> encoder = [device newArgumentEncoderWithArguments:@[argument]];
+    CHECK(encoder && encoder.encodedLength >= 24);
+    id<MTLDepthStencilState> one = [device newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]];
+    MTLDepthStencilDescriptor *descriptor = [MTLDepthStencilDescriptor new];
+    descriptor.depthCompareFunction = MTLCompareFunctionLess;
+    id<MTLDepthStencilState> two = [device newDepthStencilStateWithDescriptor:descriptor];
+    CHECK(one && two && one.gpuResourceID._impl && one.gpuResourceID._impl != two.gpuResourceID._impl);
+    id<MTLBuffer> buffer = [device newBufferWithLength:encoder.encodedLength options:MTLResourceStorageModeShared];
+    CHECK(buffer);
+    memset(buffer.contents, 0xff, buffer.length);
+    [encoder setArgumentBuffer:buffer offset:0];
+    [(id)encoder setDepthStencilState:one atIndex:0];
+    id<MTLDepthStencilState> rest[] = {two, nil};
+    [(id)encoder setDepthStencilStates:rest withRange:NSMakeRange(1, 2)];
+    const uint64_t *words = buffer.contents;
+    CHECK(words[0] == one.gpuResourceID._impl && words[1] == two.gpuResourceID._impl && words[2] == 0);
+    return YES;
+}
+
+int main(int argc, const char **argv) {
+    if (argc != 2) return 2;
+    alarm(60);
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
+            NSError *error = nil;
+            if (![bundle loadAndReturnError:&error]) return 1;
+            id<MTLDevice> device = [[bundle classNamed:@"GarnetDevice"] createDefaultDeviceWithError:&error];
+            if (!device) return 1;
+            id<MTLLibrary> library = [device newLibraryWithSource:kSource options:nil error:&error];
+            if (!library) { fprintf(stderr, "library: %s\n", error.description.UTF8String); return 1; }
+            BOOL all = YES;
+            BOOL ok = indirectThreads(device, library);
+            printf("%s classic indirect thread dispatch\n", ok ? "PASS" : "FAIL"); all &= ok;
+            ok = encoderResidency(device, library);
+            printf("%s encoder residency sets\n", ok ? "PASS" : "FAIL"); all &= ok;
+            ok = depthStencilArguments(device);
+            printf("%s depth-stencil argument setters\n", ok ? "PASS" : "FAIL"); all &= ok;
+            return all ? 0 : 1;
+        }
+        return 77;
+    }
+}

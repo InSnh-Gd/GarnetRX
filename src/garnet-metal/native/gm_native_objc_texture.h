@@ -234,6 +234,8 @@ __attribute__((visibility("hidden")))
                                   error:(NSError * _Nullable * _Nullable)error;
 
 - (const gm_native_gfx_depth_stencil_state_t &)gmState;
+/* Only argument buffers carry this: unique and nonzero while the state is alive. */
+- (MTLResourceID)gpuResourceID;
 
 @end
 

@@ -297,6 +297,15 @@ GM_SAMPLER_LOD(Tile)
 
 /* ---- Residency ---- */
 
+- (void)useResidencySet:(id)residencySet {
+    __unsafe_unretained id value = residencySet;
+    [self useResidencySets:&value count:1];
+}
+
+- (void)useResidencySets:(const id __unsafe_unretained *)residencySets count:(NSUInteger)count {
+    if (!_ended) [_cmdBuf useResidencySets:residencySets count:count];
+}
+
 - (void)useHeap:(id)heap {
     if (_ended || !heap) return;
     if ((![heap isKindOfClass:GarnetNativeHeap.class] &&

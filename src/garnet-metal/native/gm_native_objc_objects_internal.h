@@ -152,6 +152,10 @@ bool lookup_shader_pack_entry(const std::shared_ptr<GarnetDeviceCore> &core,
                  isIndirect:(BOOL)isIndirect;
 @end
 
+@interface GarnetNativeCommandBuffer (ResidencyForwarding)
+- (void)useResidencySets:(const id _Nonnull __unsafe_unretained * _Nullable)sets count:(NSUInteger)count;
+@end
+
 @interface GarnetNativeBlitCommandEncoder (InternalInit)
 - (nullable GarnetNativeCommandBuffer *)gmLiveCommandBuffer;
 - (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf

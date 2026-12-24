@@ -54,6 +54,7 @@ bool scalar_layout(MTLDataType type, NSUInteger &size, NSUInteger &alignment) {
     case MTLDataTypeRenderPipeline: case MTLDataTypeComputePipeline: case MTLDataTypeIndirectCommandBuffer:
     case MTLDataTypeVisibleFunctionTable: case MTLDataTypeIntersectionFunctionTable:
     case MTLDataTypePrimitiveAccelerationStructure: case MTLDataTypeInstanceAccelerationStructure:
+    case kDataTypeDepthStencilState:
         size = alignment = 8;
         return true;
     default:

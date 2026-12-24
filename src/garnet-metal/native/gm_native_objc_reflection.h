@@ -18,6 +18,9 @@ NS_ASSUME_NONNULL_BEGIN
 namespace gm::native::mtl {
 
 /* Memory layout of one argument buffer struct, by [[id(n)]]. */
+/* MTLDataTypeDepthStencilState; the constant needs the macOS 26 SDK. */
+constexpr MTLDataType kDataTypeDepthStencilState = static_cast<MTLDataType>(132);
+
 struct ArgumentLayout {
     struct Field {
         NSUInteger offset = 0;

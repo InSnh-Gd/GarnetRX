@@ -2349,6 +2349,12 @@ static uint64_t sampler_setting(MTLSamplerDescriptor *d, SEL sel) {
     gm_native_gfx_depth_stencil_state_t _state;
 }
 
+- (MTLResourceID)gpuResourceID {
+    MTLResourceID rid;
+    rid._impl = reinterpret_cast<uint64_t>((__bridge void *)self);
+    return rid;
+}
+
 - (nullable instancetype)initWithDevice:(GarnetDevice *)device
                              descriptor:(id)descriptor
                                   error:(NSError * _Nullable * _Nullable)error {
