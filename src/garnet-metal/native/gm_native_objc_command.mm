@@ -1391,11 +1391,9 @@ static const void *gm_resource_root(id obj) {
         std::lock_guard<std::mutex> lock(_stateMutex);
         _error = err;
         _status = err ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
-        _scheduled = YES;
         const double now = CACurrentMediaTime();
         if (_gpuStartTime.load() == 0.0) _gpuStartTime.store(now);
         _gpuEndTime.store(std::max(now, _gpuStartTime.load()));
-        schedHandlers.swap(_scheduledHandlers);
         leftover.swap(_batches);
         drawables.swap(_pendingDrawables);
     }
@@ -1403,6 +1401,15 @@ static const void *gm_resource_root(id obj) {
     /* Post-retire hooks (IOSurface write-back, async arena lease recycle/quarantine) run after
      * gmWaitTickets: and before any scheduled handler still pending, presentation or release. */
     [self gmRunPostRetireCallbacks:(!_retirementUnconfirmed)];
+
+    /* Written IOSurfaces hold the frame now: waitUntilScheduled returns here, without waiting for
+     * the client's completion queue. */
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _scheduled = YES;
+        schedHandlers.swap(_scheduledHandlers);
+    }
+    _stateCV.notify_all();
 
     for (auto &sfn : schedHandlers) {
         if (sfn) {
@@ -1582,6 +1589,7 @@ static const void *gm_resource_root(id obj) {
 }
 
 - (NSError * _Nullable)gmSubmitBatches:(gm::native::mtl::PendingAsyncCompletion &)outPending {
+    const SurfaceWriteOwner surfaceOwner((__bridge const void *)self);
     outPending = {};
     std::vector<gm::native::mtl::ExecBatch> work;
     // The submit queue is the sole writer until completion polling starts.

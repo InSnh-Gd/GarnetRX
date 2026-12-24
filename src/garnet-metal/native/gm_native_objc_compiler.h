@@ -31,6 +31,8 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
 
 /* The private MTLDevice that fronts MTLCompilerService: Metal.framework services that need a
  * _MTLDevice (source compilation, function stitching, function metadata) run through it. */
+/* Stands in for MTLCompiler: reflection comes from AIR, never from the backend compiler service. */
+id reflection_compiler();
 id _Nullable msl_compiler_host(NSError * _Nullable * _Nullable error);
 
 } // namespace gm::native::mtl

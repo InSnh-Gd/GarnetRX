@@ -348,7 +348,8 @@ nir_shader *gm_nir_build_meta_buffer_copy(const nir_shader_compiler_options *nir
 namespace gm::air {
 enum GmAirStatus { GM_AIR_OK = 0 };
 struct AirEntryPointMeta { std::string func_name; };
-struct AirModule { std::vector<AirEntryPointMeta> entries; };
+struct AirFunction { std::string name; bool is_declaration = true; };
+struct AirModule { std::vector<AirEntryPointMeta> entries; std::vector<AirFunction> functions; };
 struct GmAirCompilerOptions {
     const nir_shader_compiler_options *nir_options = nullptr;
     uint32_t max_shared_memory_bytes = 65536u;

@@ -80,6 +80,14 @@ bool link_air_functions(const std::shared_ptr<gm::air::AirModule> &mod,
                     break;
                 }
             }
+            /* Plain functions exported by a dynamic library carry no entry metadata. */
+            for (const auto &fn : emod->functions) {
+                if (!matchedEntry.empty()) break;
+                if (!fn.is_declaration &&
+                    (fn.name == ext.entry_name ||
+                     (!wantBase.empty() && gm::air::extract_itanium_base_name(fn.name) == wantBase)))
+                    matchedEntry = fn.name;
+            }
             if (matchedEntry.empty()) {
                 out_error = "external linked function not found in module: " + ext.entry_name;
                 return false;

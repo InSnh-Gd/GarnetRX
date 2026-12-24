@@ -10,8 +10,8 @@ static NSString *const kSource =
     @"#include <metal_stdlib>\n"
      "#include <metal_raytracing>\n"
      "using namespace metal;\nusing namespace metal::raytracing;\n"
-     "kernel void fill(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]],\n"
-     "                 uint3 grid [[threads_per_grid]]) { out[i] = grid.x * 100 + i; }\n"
+     "kernel void fill(device uint *out [[buffer(0)]], uint3 p [[thread_position_in_grid]],\n"
+     "                 uint3 grid [[threads_per_grid]]) { out[p.x] = grid.x * 100 + p.x; }\n"
      "kernel void paint(texture2d<uint, access::write> out [[texture(0)]],\n"
      "                  uint2 p [[thread_position_in_grid]], uint2 grid [[threads_per_grid]]) {\n"
      "  out.write(uint4(grid.x * 100 + grid.y), p); }\n"
@@ -29,6 +29,7 @@ static NSString *const kSource =
 static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     NSError *error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:kSource options:nil error:&error];
+    if (!library) NSLog(@"%@", error);
     CHECK(library);
     id<MTLComputePipelineState> (^compute)(NSString *) = ^(NSString *name) {
         NSError *e = nil;
@@ -109,6 +110,7 @@ static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
                       waitFence:nil updateFence:nil];
     [command endCommandBuffer];
     [queue commit:batch count:1];
+    if ([(id)command error]) NSLog(@"%@", [(id)command error]);
     CHECK(![(id)command error]);
     for (uint32_t i = 0; i < 16; ++i) {
         CHECK(((uint32_t *)byGroups.contents)[i] == (i < 12 ? 1200 + i : 0));
@@ -171,7 +173,8 @@ static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
         [render endEncoding];
         [command endCommandBuffer];
         [queue commit:batch count:1];
-        CHECK(![(id)command error]);
+        if ([(id)command error]) NSLog(@"%@", [(id)command error]);
+    CHECK(![(id)command error]);
         uint8_t pixel[4] = {0};
         [target getBytes:pixel bytesPerRow:32 fromRegion:MTLRegionMake2D(3, 3, 1, 1) mipmapLevel:0];
         CHECK(pixel[1] == 255 && !pixel[0]);
@@ -209,6 +212,7 @@ static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     [encoder endEncoding];
     [command endCommandBuffer];
     [queue commit:batch count:1];
+    if ([(id)command error]) NSLog(@"%@", [(id)command error]);
     CHECK(![(id)command error]);
     const uint64_t compactBytes = *(uint64_t *)compactSize.contents;
     CHECK(compactBytes && compactBytes <= sizes.accelerationStructureSize);
@@ -245,6 +249,7 @@ static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     [encoder endEncoding];
     [command endCommandBuffer];
     [queue commit:batch count:1];
+    if ([(id)command error]) NSLog(@"%@", [(id)command error]);
     CHECK(![(id)command error]);
     CHECK(*(uint32_t *)hit.contents == 12);
     puts("PASS acceleration structure build, compaction and trace");
@@ -259,7 +264,7 @@ int main(int argc, const char **argv) {
             NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
             NSError *error = nil;
             CHECK([bundle loadAndReturnError:&error]);
-            id<MTLDevice> device = [[bundle classNamed:@"GarnetDevice"] createDefaultDeviceWithError:&error];
+            id<MTLDevice> device = [[bundle classNamed:@"GarnetDevice"] new];
             CHECK(device);
             return run(device);
         }

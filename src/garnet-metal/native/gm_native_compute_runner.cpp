@@ -645,7 +645,6 @@ bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
         live_ranges_.add(bo.gpu_va, bo.size);
         out_buf.owner_id = owner_id;
         out_buf.vm_flags = vm_flags;
-        allocated_bytes_ += out_buf.size;
         return true;
     }
     const uint32_t heap = prefer_vram ? AMDGPU_GEM_DOMAIN_VRAM : AMDGPU_GEM_DOMAIN_GTT;
@@ -655,12 +654,10 @@ bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
                                    eff_align, true, out_buf, out_error)) {
                 return false;
             }
-            allocated_bytes_ += out_buf.size;
             return true;
         }
         return false;
     }
-    allocated_bytes_ += out_buf.size;
     return true;
 }
 
@@ -723,7 +720,6 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
         const uint64_t dcc_flags = AMDGPU_GEM_CREATE_NO_CPU_ACCESS | AMDGPU_GEM_CREATE_GFX12_DCC;
         if (alloc_internal_bo(dcc_plan.alloc_size, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
                               dcc_plan.alignment, false, out_buf, out_error, dcc_flags)) {
-            allocated_bytes_ += out_buf.size;
             return true;
         }
     }
@@ -749,7 +745,6 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
         live_ranges_.add(bo.gpu_va, bo.size);
         out_buf.owner_id = owner_id;
         out_buf.vm_flags = vm_flags;
-        allocated_bytes_ += out_buf.size;
         return true;
     }
     /* Non-DCC or clean fallback: never set AMDGPU_GEM_CREATE_GFX12_DCC on non-DCC/GTT BOs. */
@@ -761,7 +756,6 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
             return false;
         }
     }
-    allocated_bytes_ += out_buf.size;
     return true;
 }
 
@@ -849,7 +843,6 @@ bool NativeComputeRunner::import_host_buffer(void *user_ptr,
     out_buf.is_host_import = true;
     out_buf.is_read_only = read_only;
     live_ranges_.add(base_gpu_va, span.page_span);
-    allocated_bytes_ += out_buf.size;
     return true;
 #endif
 }
@@ -926,7 +919,6 @@ bool NativeComputeRunner::import_ioaccel_vram_buffer(uint32_t kms_handle,
     out_buf.is_ioaccel_vram = true;
     out_buf.has_gfx12_dcc = has_dcc;
     live_ranges_.add(gpu_va, eff_size);
-    allocated_bytes_ += out_buf.size;
     return true;
 #endif
 }
@@ -980,7 +972,10 @@ bool NativeComputeRunner::call_kext_struct(uint32_t selector,
 }
 
 void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
-    const uint64_t sz = buf.size;
+    if (buf.is_client_resource) {
+        client_resource_bytes_ -= std::min(client_resource_bytes_, buf.size);
+        buf.is_client_resource = false;
+    }
     if (impl_ && impl_->recycle_pool && native_buffer_is_recycle_eligible(buf)) {
         NativeBo bo{};
         bo.gpu_va = buf.gpu_va;
@@ -997,15 +992,9 @@ void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
         live_ranges_.remove(bo.gpu_va);
         impl_->recycle_pool->recycle(bo);
         buf = {};
-        if (sz > 0ull) {
-            allocated_bytes_ = (allocated_bytes_ >= sz) ? (allocated_bytes_ - sz) : 0ull;
-        }
         return;
     }
     free_internal_bo(buf);
-    if (sz > 0ull && buf.size == 0ull) {
-        allocated_bytes_ = (allocated_bytes_ >= sz) ? (allocated_bytes_ - sz) : 0ull;
-    }
 }
 
 void NativeComputeRunner::defer_free_buffer(NativeBuffer &buf, uint64_t retire_seq) {

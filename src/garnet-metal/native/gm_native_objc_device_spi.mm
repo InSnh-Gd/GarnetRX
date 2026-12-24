@@ -141,7 +141,6 @@ static uint64_t gm_accelerator_property(CFStringRef key) {
 }
 
 /* The device is initialized when created, so there is nothing left to do lazily. */
-- (void)lazyInitialize {}
 - (BOOL)supportLazyInitialization { return NO; }
 
 /* ---- Limits ---- */

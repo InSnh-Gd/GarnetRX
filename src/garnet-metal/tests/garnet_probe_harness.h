@@ -124,7 +124,7 @@ static int garnet_probe_dispatch(id<MTLDevice> dev, int argc, char **argv) {
         id<MTLRenderPipelineState> pso = garnet_probe_make_pso(
             dev, lib, @"gp_full_vs", @"gp_solid_fs",
             MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid, 1, NO, &err);
-        if (!pso) { fprintf(stderr, "GARNET_PROBE_FAIL sysdraw pso\n"); return 1; }
+        if (!pso) { fprintf(stderr, "GARNET_PROBE_FAIL sysdraw pso: %s\n", err.description.UTF8String); return 1; }
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = target;
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;

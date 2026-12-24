@@ -1143,6 +1143,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             }
             return nil;
         }
+        core->runner->count_client_resource(_bo);
     }
     _core = std::move(core);
     _device = device;

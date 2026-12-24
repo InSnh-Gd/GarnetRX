@@ -20,6 +20,8 @@
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 
@@ -109,6 +111,10 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
  * GarnetNativeTexture
  * ------------------------------------------------------------------------- */
 
+static thread_local const void *tSurfaceOwner;
+SurfaceWriteOwner::SurfaceWriteOwner(const void *owner) : previous(tSurfaceOwner) { tSurfaceOwner = owner; }
+SurfaceWriteOwner::~SurfaceWriteOwner() { tSurfaceOwner = previous; }
+
 @implementation GarnetNativeTexture {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     GarnetNativeHeap *_parentHeap;
@@ -145,6 +151,8 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     BOOL _isIoSurfaceHostImport;
     /* CPU mirror of an IOSurface (root texture only). */
     std::mutex _iosMirrorMu;
+    std::condition_variable _iosMirrorCV;
+    const void *_iosMirrorOwner;   /* submission the pending writes belong to */
     uint32_t _iosMirrorWrites; /* GPU writes not copied to the surface yet */
     uint32_t _iosMirrorSeed;   /* surface seed the mirror matches */
     BOOL _iosMirrorSynced;
@@ -804,6 +812,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             }
             return nil;
         }
+        core->runner->count_client_resource(_bo);
     }
     _ownsBO = YES;
     _hizNeedsInit = YES;
@@ -1493,18 +1502,25 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         (void)[root gmSyncIoAccelSeedWithSkipPageon:overwrite forWrite:write error:nil];
         return;
     }
-    std::lock_guard<std::mutex> lock(root->_iosMirrorMu);
+    std::unique_lock<std::mutex> lock(root->_iosMirrorMu);
+    /* Another command buffer's frame has to leave the mirror before this one is drawn into it. The limit
+     * only matters when that frame waits for something this thread signals later. */
+    if (write && root->_iosMirrorOwner != tSurfaceOwner)
+        root->_iosMirrorCV.wait_for(lock, std::chrono::milliseconds(200), [&] { return !root->_iosMirrorWrites; });
     /* A pending GPU write makes the mirror newer than the surface. */
     if (!overwrite && !root->_iosMirrorWrites &&
         (!root->_iosMirrorSynced || root->_iosMirrorSeed != IOSurfaceGetSeed(root->_iosurface)))
         (void)[root gmSyncFromIoSurfaceWithError:nil];
-    if (write) ++root->_iosMirrorWrites;
+    if (write) {
+        root->_iosMirrorOwner = tSurfaceOwner;
+        ++root->_iosMirrorWrites;
+    }
 }
 
 - (void)gmAbandonIoSurfaceWrite {
     GarnetNativeTexture *root = [self gmRootTexture];
     std::lock_guard<std::mutex> lock(root->_iosMirrorMu);
-    if (root->_iosMirrorWrites) --root->_iosMirrorWrites;
+    if (root->_iosMirrorWrites && !--root->_iosMirrorWrites) root->_iosMirrorCV.notify_all();
     root->_iosMirrorSynced = NO;
 }
 
@@ -1612,7 +1628,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     {
         GarnetNativeTexture *root = [self gmRootTexture];
         std::lock_guard<std::mutex> lock(root->_iosMirrorMu);
-        if (root->_iosMirrorWrites) --root->_iosMirrorWrites;
+        if (root->_iosMirrorWrites && !--root->_iosMirrorWrites) root->_iosMirrorCV.notify_all();
         root->_iosMirrorSeed = IOSurfaceGetSeed(_iosurface);
         root->_iosMirrorSynced = boundsOk ? YES : NO;
     }

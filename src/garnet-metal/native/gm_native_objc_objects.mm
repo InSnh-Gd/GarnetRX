@@ -724,6 +724,7 @@ static bool probe_host_range_readonly(const void *ptr,
             }
             return nil;
         }
+        core->runner->count_client_resource(_bo);
         if (dualCopyOn) {
             _managedState.init(static_cast<uint64_t>(length), _bo.gpu_va, isFullBar, true);
             if (_managedState.wants_eager_vram_promotion(true)) {
@@ -853,6 +854,7 @@ static bool probe_host_range_readonly(const void *ptr,
                 }
                 return nil;
             }
+            core->runner->count_client_resource(impBo);
         }
         _core = std::move(core);
         _device = device;

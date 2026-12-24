@@ -103,7 +103,6 @@ uint32_t gm_swizzle_key(MTLTextureSwizzleChannels s) {
 - (uint64_t)gpuAddress { return [self gmBaseGpuVA]; }
 - (id)remoteStorageTexture { return nil; }
 - (id)newRemoteTextureViewForDevice:(id)device { (void)device; return nil; }
-- (id)newSharedTextureHandle { return nil; }
 
 - (id<MTLResource>)rootResource {
     if (self.parentTexture) return [(id<MTLTexture>)self.parentTexture rootResource];

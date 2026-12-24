@@ -15,6 +15,7 @@
 #include "../../garnet-fx/garnet_fx_config_pure.h"
 #import "gm_native_objc_fx.h"
 #import <objc/message.h>
+#import <IOKit/IOKitLib.h>
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_compiler.h"
 #import "gm_native_objc_counters.h"
@@ -241,7 +242,14 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 }
 
 - (nullable instancetype)initLiveWithError:(NSError * _Nullable * _Nullable)error {
-    self = [super init];
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("GarnetAccelerator"));
+    self = [self initWithAcceleratorPort:service error:error];
+    if (service) IOObjectRelease(service);
+    return self;
+}
+
+- (nullable instancetype)initWithAcceleratorPort:(uint32_t)port error:(NSError * _Nullable * _Nullable)error {
+    self = port ? [super initWithAcceleratorPort:port] : nil;
     if (!self) {
         if (error) {
             *error = make_native_error(GMNativeMetalErrorInitFailed,
@@ -280,12 +288,15 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
     if (!_deviceName) {
         _deviceName = @"Garnet Native GFX12";
     }
-    const gm_native_gpu_profile_t &prof = core->runner->gpu_profile();
-    _registryID = (static_cast<uint64_t>(prof.gc_version) << 16) |
-                  (static_cast<uint64_t>(prof.num_se) << 8) |
-                  static_cast<uint64_t>(prof.num_cu);
+    /* Display, video and shared texture code finds the GPU through this registry entry. */
+    (void)IORegistryEntryGetRegistryEntryID(port, &_registryID);
     _core = std::move(core);
     _ready = YES;
+    /* The inherited limit and feature tables are filled from the queries this class answers. */
+    for (const char *name : {"initGPUFamilySupport", "initLimits", "initFeatureQueries"}) {
+        SEL sel = sel_registerName(name);
+        if ([self respondsToSelector:sel]) reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(self, sel);
+    }
     gm_native_fx_install_hooks();
     return self;
 }
@@ -468,7 +479,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 - (NSUInteger)currentAllocatedSize {
     if (!_core || !_ready) return 0u;
     std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-    return _core->runner ? static_cast<NSUInteger>(_core->runner->current_allocated_bytes()) : 0u;
+    return _core->runner ? static_cast<NSUInteger>(_core->runner->client_resource_bytes()) : 0u;
 }
 
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {

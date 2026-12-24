@@ -168,6 +168,7 @@ uint8_t *mapped_contents(id buffer) {
             }
             return nil;
         }
+        core->runner->count_client_resource(bo);
     }
 
     _core = std::move(core);

@@ -30,6 +30,13 @@ NS_ASSUME_NONNULL_BEGIN
 @class GarnetNativeDepthStencilState;
 @class GarnetNativeHeap;
 
+/* Names the command buffer whose GPU writes to shared surfaces this thread is submitting. */
+struct SurfaceWriteOwner {
+    explicit SurfaceWriteOwner(const void *owner);
+    ~SurfaceWriteOwner();
+    const void *previous;
+};
+
 __attribute__((visibility("hidden")))
 @interface GarnetNativeTexture : NSObject
 

@@ -54,6 +54,7 @@ struct NativeBuffer {
     bool     is_pool_eligible = false;
     bool     is_read_only = false;
     bool     has_gfx12_dcc = false;
+    bool     is_client_resource = false; /* counted in currentAllocatedSize */
     uint64_t owner_id = 0ull;
     uint64_t vm_flags = 0ull;
     uint64_t mapped_va = 0ull;
@@ -732,10 +733,15 @@ private:
     bool ensure_scratch_bo(uint32_t required_bytes_per_wave,
                            uint64_t timeout_ns,
                            std::string &out_error);
-    uint64_t allocated_bytes_ = 0ull;
+    uint64_t client_resource_bytes_ = 0ull;
 
 public:
-    uint64_t current_allocated_bytes() const { return allocated_bytes_; }
+    /* What the application created. Rings, uploads and scratch are the driver's own business. */
+    uint64_t client_resource_bytes() const { return client_resource_bytes_; }
+    void count_client_resource(NativeBuffer &buf) {
+        if (!buf.is_client_resource) client_resource_bytes_ += buf.size;
+        buf.is_client_resource = true;
+    }
 
 private:
     bool alloc_internal_bo(uint64_t size_bytes,

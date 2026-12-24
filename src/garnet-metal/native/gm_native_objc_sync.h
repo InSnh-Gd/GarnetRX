@@ -33,6 +33,7 @@ __attribute__((visibility("hidden")))
 /* Internal pure-native timeline hooks (hidden). */
 - (uint64_t)gmEventID;
 - (uint64_t)gmSignaledValue;
+- (void)gmAdvanceCachedSignaled:(uint64_t)value;
 - (BOOL)gmSignalValue:(uint64_t)value error:(NSError * _Nullable * _Nullable)error;
 - (gm::native::mtl::EventWaitResult)gmWaitForValue:(uint64_t)value
                                          timeoutMS:(uint64_t)timeoutMS
@@ -59,7 +60,9 @@ __attribute__((visibility("hidden")))
                atValue:(uint64_t)value
                  block:(MTLSharedEventNotificationBlock)block;
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds;
-- (nullable id)newSharedEventHandle;
+/* The system event other processes see; signals travel both ways once it is bound. */
+- (nullable id<MTLSharedEvent>)gmSystemEvent;
+- (void)gmBindSystemEvent:(id<MTLSharedEvent>)system;
 
 @end
 

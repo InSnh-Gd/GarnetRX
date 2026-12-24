@@ -92,6 +92,7 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
     uint32_t _sparseTotalPages;
     uint32_t _sparseAllocatedPages;
     NSHashTable *_liveChildren;
+    std::mutex _childrenMutex;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -161,6 +162,7 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
             }
             return nil;
         }
+        core->runner->count_client_resource(_bo);
     }
 
     const auto ist = _alloc.init(_bo.size, _bo.gpu_va, vhd.storage_mode, vhd.cpu_cache_mode, vhd.type, err);
@@ -383,16 +385,26 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
     _alloc.free(handle);
 }
 
+/* Weak tables hand out autoreleased references, which would keep dropped children alive. */
 - (void)gmTrackChild:(id)child {
     if (!child) return;
-    if (!_liveChildren) {
-        _liveChildren = [NSHashTable weakObjectsHashTable];
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(_childrenMutex);
+        if (!_liveChildren) {
+            _liveChildren = [NSHashTable hashTableWithOptions:NSPointerFunctionsWeakMemory |
+                                                              NSPointerFunctionsObjectPointerPersonality];
+        }
+        [_liveChildren addObject:child];
     }
-    [_liveChildren addObject:child];
 }
 
 - (NSArray *)gmLiveChildren {
-    return _liveChildren ? _liveChildren.allObjects : @[];
+    NSArray *children = nil;
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(_childrenMutex);
+        children = _liveChildren.allObjects;
+    }
+    return children ?: @[];
 }
 
 - (void)gmMarkAllocAliasable:(uint64_t)handle {

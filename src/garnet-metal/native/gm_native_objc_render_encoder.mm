@@ -2396,10 +2396,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             float clearParams[36] = {}; /* 8 * float4 + float clear_depth + pad */
             for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
                 if ((gpuClearColorMask & (1u << i)) == 0u) continue;
-                clearParams[i * 4u + 0u] = static_cast<float>(colors[i].clearColor.red);
-                clearParams[i * 4u + 1u] = static_cast<float>(colors[i].clearColor.green);
-                clearParams[i * 4u + 2u] = static_cast<float>(colors[i].clearColor.blue);
-                clearParams[i * 4u + 3u] = static_cast<float>(colors[i].clearColor.alpha);
+                uint32_t words[4] = {};
+                const MTLClearColor &cc = colors[i].clearColor;
+                if (!gm::native::mtl::clear_color_shader_words(static_cast<uint32_t>(colors[i].texture.pixelFormat),
+                                                               cc.red, cc.green, cc.blue, cc.alpha, words))
+                    return gm::native::mtl::make_native_objc_error(1, @"clear color cannot be encoded for this format");
+                std::memcpy(&clearParams[i * 4u], words, sizeof(words));
             }
             clearParams[32u] = static_cast<float>(clearDepth);
 

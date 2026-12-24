@@ -6,6 +6,7 @@
  * MTLSharedEvent, and MTLFence implementations.
  */
 #import "gm_native_objc_sync.h"
+#import <objc/runtime.h>
 #import "gm_native_objc_objects.h"
 
 #include <atomic>
@@ -351,9 +352,32 @@ struct ListenerEntry {
     return (res == gm::native::mtl::EventWaitResult::Satisfied) ? YES : NO;
 }
 
-- (nullable id)newSharedEventHandle {
-    /* Cross-process Mach-port handle export is not yet wired; fail closed honestly. */
-    return nil;
+- (id<MTLSharedEvent>)gmSystemEvent { return objc_getAssociatedObject(self, @selector(gmSystemEvent)); }
+
+- (void)gmBindSystemEvent:(id<MTLSharedEvent>)system {
+    objc_setAssociatedObject(self, @selector(gmSystemEvent), system, OBJC_ASSOCIATION_RETAIN);
+    MTLSharedEventListener *listener = [[MTLSharedEventListener alloc]
+        initWithDispatchQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
+    objc_setAssociatedObject(system, @selector(gmBindSystemEvent:), listener, OBJC_ASSOCIATION_RETAIN);
+    [self gmFollowSystemEvent:system listener:listener after:[self gmSignaledValue]];
+}
+
+- (void)gmFollowSystemEvent:(id<MTLSharedEvent>)system listener:(MTLSharedEventListener *)listener after:(uint64_t)value {
+    if (value == UINT64_MAX) return;
+    __weak GarnetNativeSharedEvent *weakSelf = self;
+    [system notifyListener:listener atValue:value + 1u block:^(id<MTLSharedEvent> event, uint64_t reached) {
+        GarnetNativeSharedEvent *event_ = weakSelf;
+        if (!event_) return;
+        if (reached > [event_ gmSignaledValue]) (void)[event_ gmSignalValue:reached error:nil];
+        MTLSharedEventListener *next = objc_getAssociatedObject(event, @selector(gmBindSystemEvent:));
+        if (next) [event_ gmFollowSystemEvent:event listener:next after:std::max(reached, value + 1u)];
+    }];
+}
+
+- (void)gmAdvanceCachedSignaled:(uint64_t)value {
+    [super gmAdvanceCachedSignaled:value];
+    id<MTLSharedEvent> system = [self gmSystemEvent];
+    if (system && system.signaledValue < value) system.signaledValue = value;
 }
 
 @end
