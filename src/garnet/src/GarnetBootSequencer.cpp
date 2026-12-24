@@ -268,6 +268,7 @@ void finish_hold(GarnetDriver *d, garnetboot::State finalState, garnetboot::Reas
         if (snap.state != garnetboot::State::Armed) {
             __atomic_store_n(&gSeq.accelUnavailable, 1u, __ATOMIC_RELEASE);
             garnet_primary_fb_notify_accel_unavailable(d);
+            garnet_display_nub_notify_accel_unavailable(d);
         }
         if (d) {
             d->adjustBusy(-1);
@@ -938,6 +939,7 @@ void garnet_boot_cancel(GarnetDriver *d, bool forSystemShutdown) {
         __atomic_store_n(&gSeq.accelUnavailable, 1u, __ATOMIC_RELEASE);
         if (!forSystemShutdown) {
             garnet_primary_fb_notify_accel_unavailable(d);
+            garnet_display_nub_notify_accel_unavailable(d);
             rdna4dcn::autoSecondaryShutdown();
         }
         return;
@@ -974,6 +976,7 @@ void garnet_boot_cancel(GarnetDriver *d, bool forSystemShutdown) {
                __atomic_load_n(&gSeq.accelUnavailable, __ATOMIC_ACQUIRE) == 0u) {
         __atomic_store_n(&gSeq.accelUnavailable, 1u, __ATOMIC_RELEASE);
         garnet_primary_fb_notify_accel_unavailable(d);
+        garnet_display_nub_notify_accel_unavailable(d);
     }
     disarm_cap();
     if (!forSystemShutdown) {

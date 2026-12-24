@@ -357,6 +357,37 @@ static inline bool garnet_umq_saved_mqd_valid(const uint32_t mqd[1024],
            mqd[129] == (uint32_t)(expected_mqd_mc >> 32);
 }
 
+/*
+ * Sanitizes hardware-written HQD fields in a saved 4 KiB MQD snapshot before
+ * MES_ADD_QUEUE on S3 resume: clears stale pre-S3 VMID (dw[131]) so MES assigns
+ * a fresh VMID after D3cold, and sets cp_gfx_hqd_active / cp_hqd_active (dw[130])
+ * to match a fresh MES_ADD_QUEUE (1 for GFX, 0 for Compute) while preserving all
+ * saved ring/rptr/wptr/doorbell/offset/csmd_rptr state.
+ */
+static inline void garnet_umq_sanitize_saved_mqd(uint32_t mqd[1024],
+                                                 uint32_t queue_type) {
+    if (!mqd) return;
+    mqd[130] = (queue_type == RDNA4N_UMQ_TYPE_COMPUTE) ? 0u : 1u; /* cp_hqd_active / cp_gfx_hqd_active */
+    mqd[131] = 0u;                                                /* cp_hqd_vmid / cp_gfx_hqd_vmid */
+}
+
+/*
+ * True if a resumed UMQ needs a post-MES_ADD_QUEUE doorbell re-ring because
+ * host wptr advanced past s3QuiescedWptr or unconsumed ring dwords remain
+ * (cur_wptr != cur_rptr mod ring_dwords).
+ */
+static inline bool garnet_umq_s3_needs_doorbell(uint64_t cur_wptr,
+                                                uint64_t quiesced_wptr,
+                                                uint32_t cur_rptr,
+                                                uint32_t ring_size_bytes) {
+    if (cur_wptr != quiesced_wptr) return true;
+    if (ring_size_bytes >= GARNET_UMQ_MIN_RING_BYTES && garnet_umq_is_pow2_u32(ring_size_bytes)) {
+        const uint32_t mask = (ring_size_bytes >> 2) - 1u;
+        if (((((uint32_t)cur_wptr) - cur_rptr) & mask) != 0u) return true;
+    }
+    return false;
+}
+
 /* Per-queue UMQ BO/VA pin set protecting active UMQ mappings against BO_FREE / VA_UNMAP. */
 struct GarnetUmqVaPinSet {
     bool     active;

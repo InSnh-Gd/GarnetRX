@@ -233,6 +233,7 @@ void auto_fallback_cb(thread_call_param_t, thread_call_param_t) {
             }
             if ((mask & kFbMaskAccelUnavail) != 0u) {
                 garnet_primary_fb_notify_accel_unavailable(nullptr);
+                garnet_display_nub_notify_accel_unavailable(nullptr);
             }
             if ((mask & kFbMaskRefreshPipes) != 0u) {
                 (void)rdna4disp_refresh_pipes();
@@ -261,6 +262,7 @@ void schedule_auto_fallback(uint32_t bits, bool syncFallbackAllowed) {
             }
             if ((bits & kFbMaskAccelUnavail) != 0u) {
                 garnet_primary_fb_notify_accel_unavailable(nullptr);
+                garnet_display_nub_notify_accel_unavailable(nullptr);
             }
         }
         return;

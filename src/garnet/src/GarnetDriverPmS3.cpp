@@ -1009,45 +1009,43 @@ IOReturn GarnetDriver::performS3Resume() {
         amdgpu::vcn5::resume(bringup, /*hwReset=*/true);
         if (contentLost) amdgpu::n1c_release_lost_queues(bringup);
         (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
-    }
-    (void)s3Machine.mark_restored();
-    (void)s3Machine.finish_wake();
-    (void)s3Machine.on_fb_power_on();
-    if (telemThmBaseDw != 0u && mmioBase != nullptr && !devCtx.graphicsPowerQuarantined()) {
-        __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
-    }
-    amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
-    if (smuWakeOk) {
-        amdgpu::fan_on_power_event(garnet_fan::PowerEvent::ResumeReady);
-        if (devCtx.smuOnline && !devCtx.graphicsPowerQuarantined()) {
-            amdgpu::fan_init(this, devCtx, bringup.smu);
+        (void)s3Machine.mark_restored();
+        (void)s3Machine.finish_wake();
+        (void)s3Machine.on_fb_power_on();
+        if (telemThmBaseDw != 0u && mmioBase != nullptr && !devCtx.graphicsPowerQuarantined()) {
+            __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
         }
-    }
-    amdgpu::runpm_refresh_pci_snapshot(runPm, s3PciSnap);
-    publishGfxOffProperties();
-    setProperty("Garnet,S3State", garnet_s3::s3_state_name(s3Machine.state));
-    setProperty("Garnet,S3Status", contentLost ? "content-lost" : "ok");
-    IOLockUnlock(pmLock);
+        amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
+        if (smuWakeOk) {
+            amdgpu::fan_on_power_event(garnet_fan::PowerEvent::ResumeReady);
+            if (devCtx.smuOnline && !devCtx.graphicsPowerQuarantined()) {
+                amdgpu::fan_init(this, devCtx, bringup.smu);
+            }
+        }
+        amdgpu::runpm_refresh_pci_snapshot(runPm, s3PciSnap);
+        publishGfxOffProperties();
+        setProperty("Garnet,S3State", garnet_s3::s3_state_name(s3Machine.state));
+        setProperty("Garnet,S3Status", contentLost ? "content-lost" : "ok");
+        IOLockUnlock(pmLock);
 
-    // Bring up cold DCN primary & secondary displays BEFORE resuming UMQs and opening
-    // the userspace submission barrier so 4K@160Hz cold-bringup runs free of GPU/UMQ
-    // memory-fabric contention (userspace waiters sleep cleanly in ScopedPmAccess until
-    // n1c_pm_resume_open() wakes them immediately below).
-    amdgpu::smu_dal_reset_pipe_display_clocks();
-    rdna4dcn::s3ResetHwIrqCache(this);
-    garnet::dcn::sharedDisplayHdcpController().onS3Resume();
-    garnet_primary_fb_resume_system_transitions();
-    rdna4dcn::dmubHandoffPrepareS3Resume();
-    rdna4dcn::handoffDalDmub(this);
-    garnet_primary_fb_notify_wake(this);
-    rdna4dcn::autoSecondaryResumeFromS3(this);
+        // Bring up cold DCN primary & secondary displays BEFORE resuming UMQs and opening
+        // the userspace submission barrier so 4K@160Hz cold-bringup runs free of GPU/UMQ
+        // memory-fabric contention while keeping GFXOFF disallowed contiguously across
+        // VRAM restore, DCN cold-bringup, UMQ resume, KGQ EOP verification, and barrier open.
+        amdgpu::smu_dal_reset_pipe_display_clocks();
+        rdna4dcn::s3ResetHwIrqCache(this);
+        garnet::dcn::sharedDisplayHdcpController().onS3Resume();
+        garnet_primary_fb_resume_system_transitions();
+        rdna4dcn::dmubHandoffPrepareS3Resume();
+        rdna4dcn::handoffDalDmub(this);
+        garnet_primary_fb_notify_wake(this);
+        rdna4dcn::autoSecondaryResumeFromS3(this);
 
-    {
-        amdgpu::ScopedGfxOffGuard umqResumeGuard(devCtx);
         amdgpu::n1c_timeline_s3_resume();
+        amdgpu::n1c_s3_verify_kgq_after_umq();
         if (contentLost) amdgpu::n1c_complete_lost_work();
+        amdgpu::n1c_pm_resume_open();
     }
-    amdgpu::n1c_pm_resume_open();
     RDNA4LOG("s3: resume complete (restored %llu MiB, aborted=%u)",
              (unsigned long long)(restoredBytes >> 20), abortedS3 ? 1u : 0u);
     return kIOReturnSuccess;

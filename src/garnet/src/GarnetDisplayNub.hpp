@@ -24,15 +24,15 @@
 #include "dcn/dcn_audio.h"
 #include "dcn/dcn_vrr.h"
 #include "dcn/edid_modes_pure.h"
+#include "dcn/primary_fb_pure.h"
 
-namespace rdna4fbprimary {
-struct ModeTable;
-}
 namespace rdna4dcn {
 struct SecondarySlotLinkInfo;
 }
 
 class GarnetDriver;
+
+void garnet_display_nub_notify_accel_unavailable(GarnetDriver *driver);
 
 class GarnetDisplayNub : public IOService {
 	OSDeclareDefaultStructors(GarnetDisplayNub)
@@ -96,6 +96,7 @@ public:
 	static void notifyHardwareVbl(uint32_t otg);
 	static bool vblArmedForIndex(uint32_t index);
 	static void publishHdrRefWhite(uint32_t index, uint32_t effNits);
+	static void notifyAccelUnavailable(GarnetDriver *driver);
 
 private:
 	static const GarnetDispOps kDispOps;
@@ -116,6 +117,12 @@ private:
 	void onHardwareVbl(uint32_t otg);
 	void onVblTimer();
 	void rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo, bool allowDualDsc = false);
+	void syncDesktopMetalGateLocked();
+	rdna4fbprimary::DisplayAccelModeGates effectiveAccelGatesLocked() const;
+	bool desktopMetalBackedLocked() const;
+	bool allow30BitLocked() const;
+	bool allowScaledModesLocked() const;
+	void onAccelUnavailable(GarnetDriver *driver);
 	const uint8_t *edidBytesLocked(size_t *lenOut) const;
 	uint64_t computeMaxPixelClockHzLocked(bool allowDualDsc = false,
 	                                      uint64_t *outBwBps = nullptr,
@@ -199,6 +206,10 @@ private:
 	bool                    fHdrMetaValid { false };
 	bool                    fHdrRequested { false };
 	uint32_t                fHdrRefWhiteNits { 203u };
+	rdna4fbprimary::DesktopMetalGateIn fDesktopMetalGate {};
+	bool                    fAccelUnavailable { false };
+	bool                    fAccelRuntimeDegraded { false };
+	bool                    fAccelUnavailNotified { false };
 
 	GarnetDispIrqProc       fIrqProc { nullptr };
 	OSObject               *fIrqTarget { nullptr };

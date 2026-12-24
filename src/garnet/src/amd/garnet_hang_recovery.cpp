@@ -72,6 +72,7 @@ void utcl2_async_recover_cb(thread_call_param_t, thread_call_param_t) {
             }
             if ((mask & kUtcl2RecBitHungFb) != 0u) {
                 garnet_primary_fb_notify_accel_unavailable(nullptr);
+                garnet_display_nub_notify_accel_unavailable(nullptr);
             }
             if ((mask & kUtcl2RecBitFault) != 0u && !n1c_hung()) {
                 for (;;) {
@@ -192,9 +193,26 @@ void hang_log(const char *tag, uint64_t emitted, uint64_t retired) {
     uint32_t fLo = 0u, fHi = 0u;
     uint64_t fAddr = 0ull;
     fault_snap(&fLo, &fHi, &fAddr);
-    AMDGPU_LOG("hang", "%s: emitted=%llu retired=%llu faultLo=0x%08x faultHi=0x%08x faultAddr=0x%llx",
+    uint64_t cpWptr = 0ull;
+    uint32_t cpRptr = 0u;
+    uint32_t gfxoffHwAllowed = 0u;
+    if (gCtx) {
+        if (gCtx->cp.inited) {
+            cpWptr = gCtx->cp.wptr;
+            if (gCtx->cp.rptr_cpu) {
+                sysmem_rmb();
+                cpRptr = *gCtx->cp.rptr_cpu;
+            }
+        }
+        if (gCtx->dev) {
+            gfxoffHwAllowed = __atomic_load_n(&gCtx->dev->gfxoffHwAllowed, __ATOMIC_ACQUIRE) ? 1u : 0u;
+        }
+    }
+    const uint32_t umqActive = gMesUmq.activeCount();
+    AMDGPU_LOG("hang", "%s: emitted=%llu retired=%llu cpWptr=0x%llx cpRptr=0x%x gfxoffHwAllowed=%u umqActive=%u faultLo=0x%08x faultHi=0x%08x faultAddr=0x%llx",
                tag ? tag : "hang",
                (unsigned long long)emitted, (unsigned long long)retired,
+               (unsigned long long)cpWptr, cpRptr, gfxoffHwAllowed, umqActive,
                fLo, fHi, (unsigned long long)fAddr);
 }
 

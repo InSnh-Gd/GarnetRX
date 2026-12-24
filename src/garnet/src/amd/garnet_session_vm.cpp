@@ -2636,6 +2636,33 @@ void n1c_timeline_s3_resume() {
     gTimelineMgr.s3Resume();
 }
 
+void n1c_s3_verify_kgq_after_umq() {
+    if (!gCtx || !gCtx->dev || !gCtx->cp.inited || n1c_hung()) return;
+    uint32_t eopFence = 0u;
+    kern_return_t eopKr = kIOReturnSuccess;
+    uint64_t cpWptr = 0ull;
+    uint32_t cpRptr = 0u;
+    {
+        ScopedLock rl(gRingLock);
+        eopKr = cp_submit_eop_test(*gCtx->dev, gCtx->cp, 500000u, &eopFence);
+        __atomic_store_n(&gWc, gCtx->cp.wptr, __ATOMIC_RELEASE);
+        cpWptr = gCtx->cp.wptr;
+        if (gCtx->cp.rptr_cpu) {
+            sysmem_rmb();
+            cpRptr = *gCtx->cp.rptr_cpu;
+        }
+    }
+    const uint32_t gfxoffHwAllowed =
+        __atomic_load_n(&gCtx->dev->gfxoffHwAllowed, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    if (eopKr != kIOReturnSuccess) {
+        AMDGPU_LOG("s3", "post-umq KGQ EOP sanity probe FAILED (%#x) cpWptr=0x%llx cpRptr=0x%x gfxoffHwAllowed=%u umqActive=%u",
+                   eopKr, (unsigned long long)cpWptr, cpRptr, gfxoffHwAllowed, gMesUmq.activeCount());
+    } else {
+        AMDGPU_LOG("s3", "post-umq KGQ EOP sanity probe ok fence=%u cpWptr=0x%llx cpRptr=0x%x umqActive=%u",
+                   eopFence, (unsigned long long)cpWptr, cpRptr, gMesUmq.activeCount());
+    }
+}
+
 void n1c_timeline_drain_for_close(const N1cRef &ref) {
     if (ref.id == 0u) return;
     gTimelineMgr.drainSession(make_session_token(ref));
