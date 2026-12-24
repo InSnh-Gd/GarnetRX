@@ -23,6 +23,10 @@
 #include <cstdint>
 #include <memory>
 
+namespace gm::native::mtl {
+struct SparseResource;
+}
+
 NS_ASSUME_NONNULL_BEGIN
 
 @class GarnetNativeTexture;
@@ -167,6 +171,16 @@ __attribute__((visibility("hidden")))
 - (const gm::native::mtl::LinearTexLayout &)gmLinearLayout;
 - (const gm::native::NativeSurfaceLayout &)gmSurfaceLayout;
 - (const gm::native::IoSurfaceImportPlan &)gmIoSurfacePlan;
+/* Sparse storage; null for ordinary textures. */
+- (nullable instancetype)initSparseWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                                     device:(GarnetDevice *)device
+                                 descriptor:(MTLTextureDescriptor *)descriptor
+                                       heap:(nullable GarnetNativeHeap *)heap
+                                   pageSize:(NSUInteger)pageSize
+                                      error:(NSError * _Nullable * _Nullable)error;
+- (std::shared_ptr<gm::native::mtl::SparseResource>)gmSparse;
+@property (nonatomic, readonly) BOOL isSparse;
+
 - (BOOL)gmBuildSqImgRsrc:(uint32_t *)outDesc8
                    error:(NSError * _Nullable * _Nullable)error;
 - (void)gmInvalidateSqImgRsrcCache;

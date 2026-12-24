@@ -22,6 +22,10 @@
 #include <cstdint>
 #include <memory>
 
+namespace gm::native::mtl {
+struct SparseHeapPool;
+}
+
 NS_ASSUME_NONNULL_BEGIN
 
 MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelFormat,
@@ -66,15 +70,11 @@ __attribute__((visibility("hidden")))
                              sampleCount:(NSUInteger)sampleCount
                           sparsePageSize:(NSInteger)sparsePageSize;
 
-/* Internal sparse PRT layout & atomic batch-plan hooks (hidden). */
+/* Sparse hooks (hidden). Only a sparse heap has a page pool and creates textures itself. */
 - (NSUInteger)gmSparsePageSizeBytes;
+- (std::shared_ptr<gm::native::mtl::SparseHeapPool>)gmSparsePool;
 - (nullable id)gmNewSparseTextureWithDescriptor:(id)descriptor
                                           error:(NSError * _Nullable * _Nullable)error;
-- (BOOL)gmUpdateSparseTextureMappings:(gm::native::NativeSparsePageTableManager &)pageTable
-                             requests:(const gm::native::SparseTileUpdateRequest *)requests
-                                count:(size_t)count
-                              outPlan:(nullable gm::native::SparseBatchPlanResult *)outPlan
-                                error:(NSError * _Nullable * _Nullable)error;
 
 /* Internal child lifecycle hooks (hidden). */
 - (void)gmReleaseAllocHandle:(uint64_t)handle;

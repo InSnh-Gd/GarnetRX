@@ -103,9 +103,7 @@ struct SlotBinding {
 - (void)setTexture:(nullable id)texture atIndex:(NSUInteger)index {
     if (_ended) return;
     if (index >= gm::native::kNativeComputeTexDescLimit ||
-        (texture && ((![texture isKindOfClass:GarnetNativeTexture.class] &&
-                      ![texture isKindOfClass:GarnetNativeSparseTexture.class]) ||
-                     [(id)texture device] != _device))) {
+        (texture && (![texture isKindOfClass:GarnetNativeTexture.class] || [(id)texture device] != _device))) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute texture or index")];
         return;
     }
@@ -585,22 +583,15 @@ struct SlotBinding {
             const NSUInteger usage = [(id<MTLTexture>)object usage];
             if (usage && (usage & required) != required)
                 return make_native_objc_error(5, [NSString stringWithFormat:@"texture %u lacks the shader usage", image.slot]);
-            if ([object isKindOfClass:GarnetNativeSparseTexture.class]) {
-                GarnetNativeSparseTexture *sparse = static_cast<GarnetNativeSparseTexture *>(object);
-                if (![sparse gmBuildSqImgRsrc:desc error:&error])
-                    return error ?: make_native_objc_error(5, @"invalid sparse compute texture");
-                item.sparseTextures.push_back(sparse);
-            } else {
-                GarnetNativeTexture *tex = static_cast<GarnetNativeTexture *>(object);
-                if (tex.framebufferOnly || ((image.access & 2u) && [tex gmIsReadOnly]))
-                    return make_native_objc_error(5, [NSString stringWithFormat:@"texture %u is not usable here", image.slot]);
-                if (![tex gmBuildSqImgRsrc:desc error:&error])
-                    return error ?: make_native_objc_error(4, @"invalid compute texture descriptor");
-                item.textures.push_back(tex);
-                if (checked)
-                    item.addressCheck.images.push_back({image.slot, [tex gmBaseGpuVA], [tex gmAllocationSize]});
-                if (image.access & 2u) item.writtenTextures.push_back(tex);
-            }
+            GarnetNativeTexture *tex = static_cast<GarnetNativeTexture *>(object);
+            if (tex.framebufferOnly || ((image.access & 2u) && [tex gmIsReadOnly]))
+                return make_native_objc_error(5, [NSString stringWithFormat:@"texture %u is not usable here", image.slot]);
+            if (![tex gmBuildSqImgRsrc:desc error:&error])
+                return error ?: make_native_objc_error(4, @"invalid compute texture descriptor");
+            item.textures.push_back(tex);
+            if (checked)
+                item.addressCheck.images.push_back({image.slot, [tex gmBaseGpuVA], [tex gmAllocationSize]});
+            if (image.access & 2u) item.writtenTextures.push_back(tex);
         }
         if (!write_texture_descriptor(table.bytes, sizeof(table.bytes), image.slot, desc))
             return make_native_objc_error(4, @"invalid compute texture slot");
@@ -1050,8 +1041,6 @@ struct SlotBinding {
         ok = [(GarnetNativeBuffer *)resource device] == _device;
     } else if ([resource isKindOfClass:[GarnetNativeTexture class]]) {
         ok = [(GarnetNativeTexture *)resource device] == _device;
-    } else if ([resource isKindOfClass:[GarnetNativeSparseTexture class]]) {
-        ok = [(GarnetNativeSparseTexture *)resource device] == _device;
     } else if ([resource isKindOfClass:[GarnetNativeIndirectCommandBuffer class]]) {
         ok = [(GarnetNativeIndirectCommandBuffer *)resource device] == _device;
     } else if ([resource isKindOfClass:[GarnetNativeAccelerationStructure class]]) {
@@ -1401,6 +1390,7 @@ struct SlotBinding {
     item.srcVA = v.src_va;
     item.dstVA = v.dst_va;
     item.size = v.size;
+    item.sparse = [src gmSparse] || [dst gmSparse];
     [_cmdBuf gmAppendBlitCopy:std::move(item)];
 }
 
@@ -1533,6 +1523,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     item.dstVA = v.dst_va;
     item.size = v.size;
     item.value = value;
+    item.sparse = [dst gmSparse] != nullptr;
     [_cmdBuf gmAppendBlitFill:std::move(item)];
 }
 

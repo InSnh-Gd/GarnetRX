@@ -117,7 +117,7 @@ static void bad_argument(NSString *reason) {
 
 - (void)setTexture:(nullable id)texture atIndex:(NSUInteger)index {
     uint64_t rid = 0;
-    if ([self gmCheck:texture isKind:{GarnetNativeTexture.class, GarnetNativeSparseTexture.class}]) {
+    if ([self gmCheck:texture isKind:{GarnetNativeTexture.class}]) {
         rid = gm::native::mtl::resource_heap_id([_device gmDeviceCore], texture);
         if (!rid) bad_argument(@"texture cannot be placed in an argument buffer");
     }

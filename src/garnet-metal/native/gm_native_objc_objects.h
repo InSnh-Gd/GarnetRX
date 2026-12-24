@@ -38,6 +38,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace gm::native::mtl {
+struct SparseResource;
+}
+
 NS_ASSUME_NONNULL_BEGIN
 
 #define GM_NATIVE_METAL_ERROR_DOMAIN_INTERNAL @"org.garnet.metal.native"
@@ -224,6 +228,13 @@ __attribute__((visibility("hidden")))
                                 bytes:(nullable const void *)bytes
                               options:(MTLResourceOptions)options
                                 error:(NSError * _Nullable * _Nullable)error;
+
+- (nullable instancetype)initSparseWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                                     device:(GarnetDevice *)device
+                                     length:(NSUInteger)length
+                                    options:(MTLResourceOptions)options
+                                   pageSize:(NSInteger)pageSize;
+- (std::shared_ptr<gm::native::mtl::SparseResource>)gmSparse;
 
 - (nullable instancetype)initWithHeap:(GarnetNativeHeap *)heap
                                  core:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core

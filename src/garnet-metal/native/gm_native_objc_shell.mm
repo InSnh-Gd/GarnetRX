@@ -1385,6 +1385,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
 
 - (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
                                              error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
     if (!_core || !_ready) {
         if (error) {
             *error = make_native_error(GMNativeMetalErrorInitFailed,
@@ -1433,6 +1434,13 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
 - (nullable id)newTextureWithDescriptor:(id)descriptor {
     if (!_core || !_ready) {
         return nil;
+    }
+    /* Placement sparse textures (Metal 4) are unbacked until a queue maps heap tiles. */
+    if ([descriptor respondsToSelector:@selector(placementSparsePageSize)]) {
+        const NSInteger page = [[descriptor valueForKey:@"placementSparsePageSize"] integerValue];
+        if (page)
+            return [[GarnetNativeTexture alloc] initSparseWithCore:_core device:self descriptor:descriptor
+                                                              heap:nil pageSize:page error:nil];
     }
     return [[GarnetNativeTexture alloc] initWithCore:_core
                                               device:self
@@ -1985,6 +1993,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
 - (nullable id)newLibraryWithSource:(NSString *)source
                             options:(nullable id)options
                               error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
     return [self gmCompileLibraryWithSource:source options:options error:error];
 }
 

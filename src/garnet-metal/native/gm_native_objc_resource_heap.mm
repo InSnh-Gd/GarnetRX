@@ -125,8 +125,6 @@ uint64_t resource_heap_id(const std::shared_ptr<GarnetDeviceCore> &core, id obje
         NSError *error = nil;
         if ([object isKindOfClass:GarnetNativeSamplerState.class]) {
             [static_cast<GarnetNativeSamplerState *>(object) gmCopySqImgSamp:desc];
-        } else if ([object isKindOfClass:GarnetNativeSparseTexture.class]) {
-            if (![static_cast<GarnetNativeSparseTexture *>(object) gmBuildSqImgRsrc:desc error:&error]) return 0ull;
         } else if (![static_cast<GarnetNativeTexture *>(object) gmBuildSqImgRsrc:desc error:&error]) {
             NSLog(@"GarnetMetal: no resource ID for texture: %@", error.localizedDescription);
             return 0ull;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "gm_native_sparse_pages.h"
 #include "gm_native_sparse_prt.h"
 #include <functional>
 #include <memory>
@@ -38,4 +39,11 @@ private:
     bool issue(const NativeVmVaOp &op, std::string &error);
     NativeVmVaOp whole(uint32_t operation) const;
 };
+
+struct NativeSparseVa;
+
+/* The VA-operation backend of a SparsePages table over `range`; it keeps the range alive.
+ * Empty on failure. */
+SparsePages::Submit make_sparse_vm_submit(NativeComputeRunner &, std::shared_ptr<const NativeSparseVa> range,
+                                          std::string &error);
 } // namespace gm::native

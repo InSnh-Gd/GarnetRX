@@ -331,7 +331,7 @@ public:
                         std::string &out_error) const;
 
     bool sparse_texel_offset(const NativeSurfaceLayout &layout, uint32_t level,
-                             uint32_t x, uint32_t y, uint64_t &offset) const;
+                             uint32_t x, uint32_t y, uint64_t &offset, uint32_t z = 0) const;
 
     /* Materialize GFX12 8-DW SQ_IMG_RSRC descriptor via Mesa ac_descriptors. */
     bool build_image_descriptor(const NativeSurfaceLayout &layout,

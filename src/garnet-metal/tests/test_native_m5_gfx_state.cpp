@@ -386,6 +386,9 @@ int test_texture_blit_validation() {
     ValidatedTexDesc texC;
     CHECK(validate_texture_desc(in, 0, texC, err) == MtlStatus::Ok);
     CHECK(validate_tex_tex_copy(texA, 0, 0, 0, 0, 0, texC, 0, 0, 0, 0, 0, 16, 16, 1, isNoop, err) == MtlStatus::InvalidArgument);
+    ValidatedTexDesc msaa = texA;
+    msaa.sample_count = 4u;
+    CHECK(validate_tex_tex_copy(texA, 0, 0, 0, 0, 0, msaa, 0, 0, 0, 0, 0, 16, 16, 1, isNoop, err) == MtlStatus::InvalidArgument);
     return 0;
 }
 
