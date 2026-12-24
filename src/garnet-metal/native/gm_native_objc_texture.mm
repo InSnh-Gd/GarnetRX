@@ -148,6 +148,7 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     uint32_t _iosMirrorWrites; /* GPU writes not copied to the surface yet */
     uint32_t _iosMirrorSeed;   /* surface seed the mirror matches */
     BOOL _iosMirrorSynced;
+    uint32_t _iosInitialSeed;  /* unchanged seed: nobody has locked the surface for writing */
     gm::native::NativePurgeableTracker _purgeableState;
     std::mutex _purgeableMu;
 }
@@ -829,6 +830,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 
     if (_hasIoSurface && _bo.cpu) {
         /* Initial snapshot from caller-populated IOSurface contents. */
+        _iosInitialSeed = IOSurfaceGetSeed(_iosurface);
         [self gmSyncFromIoSurfaceWithError:nil];
     }
     return self;
@@ -1494,9 +1496,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return;
     }
     std::lock_guard<std::mutex> lock(root->_iosMirrorMu);
-    /* A pending GPU write makes the mirror newer than the surface. */
+    /* A pending GPU write makes the mirror newer than the surface. The seed only
+     * reports locked writes, so a never-locked surface is re-read on every use. */
+    const uint32_t seed = IOSurfaceGetSeed(root->_iosurface);
     if (!overwrite && !root->_iosMirrorWrites &&
-        (!root->_iosMirrorSynced || root->_iosMirrorSeed != IOSurfaceGetSeed(root->_iosurface)))
+        (!root->_iosMirrorSynced || root->_iosMirrorSeed != seed || seed == root->_iosInitialSeed))
         (void)[root gmSyncFromIoSurfaceWithError:nil];
     if (write) ++root->_iosMirrorWrites;
 }
