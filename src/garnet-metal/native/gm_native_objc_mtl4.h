@@ -32,6 +32,8 @@ __attribute__((visibility("hidden")))
 
 @property (nonatomic, readonly, nullable) GarnetNativeBuffer *buffer;
 @property (nonatomic, readonly) GarnetNativeBuffer *gmBacking;
+/* The 272-byte descriptor behind gpuResourceID, for shaders that read the tensor through a buffer slot. */
+@property (nonatomic, readonly, nullable) GarnetNativeBuffer *gmDescriptorBuffer;
 - (void)gmSetStandalone;
 @property (nonatomic, readonly) NSUInteger offset;
 @property (nonatomic, readonly) NSInteger dataType;
