@@ -1023,6 +1023,29 @@ bool NativeDescriptorHeap::alloc_slot(uint32_t &out_index) {
     return true;
 }
 
+bool NativeDescriptorHeap::alloc_range(uint32_t count, uint32_t &out_first) {
+    std::lock_guard<std::mutex> lock(mu_);
+    out_first = sentinel_index_;
+    if (!initialized_ || count == 0u || count > free_stack_.size())
+        return false;
+    uint32_t run = 0u;
+    for (uint32_t idx = 0u; idx < sentinel_index_; ++idx) {
+        run = occupied_[idx] ? 0u : run + 1u;
+        if (run < count)
+            continue;
+        const uint32_t first = idx + 1u - count;
+        for (uint32_t i = first; i <= idx; ++i)
+            occupied_[i] = 1u;
+        free_stack_.erase(std::remove_if(free_stack_.begin(), free_stack_.end(),
+                                         [&](uint32_t slot) { return slot >= first && slot <= idx; }),
+                          free_stack_.end());
+        allocated_ += count;
+        out_first = first;
+        return true;
+    }
+    return false;
+}
+
 bool NativeDescriptorHeap::write_descriptor(uint32_t index, const uint32_t *desc_dwords) {
     if (!desc_dwords)
         return false;

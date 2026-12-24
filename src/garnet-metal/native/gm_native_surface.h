@@ -395,6 +395,8 @@ public:
     bool grow(uint32_t *cpu_backing, uint64_t gpu_va, uint32_t heap_count);
 
     bool alloc_slot(uint32_t &out_index);
+    /* `count` consecutive slots, each released with free_slot. */
+    bool alloc_range(uint32_t count, uint32_t &out_first);
     bool write_descriptor(uint32_t index, const uint32_t *desc_dwords);
     bool free_slot(uint32_t index);
 

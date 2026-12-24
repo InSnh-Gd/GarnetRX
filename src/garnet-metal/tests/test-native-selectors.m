@@ -29,7 +29,10 @@ static NSString *const kSource =
      "[[visible]] uint times_three(uint v) { return v * 3; }\n"
      "[[visible]] uint plus_nine(uint v) { return v + 9; }\n"
      "kernel void call(visible_function_table<uint(uint)> table [[buffer(0)]], device uint *out [[buffer(1)]],\n"
-     "                 uint i [[thread_position_in_grid]]) { out[i] = table[i & 1](i); }\n";
+     "                 uint i [[thread_position_in_grid]]) { out[i] = table[i & 1](i); }\n"
+     "struct View { texture2d<uint> tex; };\n"
+     "kernel void views(constant View *v [[buffer(0)]], device uint *out [[buffer(1)]],\n"
+     "                  uint i [[thread_position_in_grid]]) { out[i] = v[i].tex.read(uint2(0)).x; }\n";
 
 static BOOL finish(id<MTLCommandBuffer> commands) {
     [commands commit];
@@ -186,6 +189,56 @@ static BOOL deviceFunctionHandles(id<MTLDevice> device, id<MTLLibrary> library) 
     return YES;
 }
 
+/* Pool views have consecutive IDs that a kernel can use straight from a buffer. */
+static BOOL textureViewPool(id<MTLDevice> device, id<MTLLibrary> library) API_AVAILABLE(macos(26.0)) {
+    NSError *error = nil;
+    MTLResourceViewPoolDescriptor *descriptor = [MTLResourceViewPoolDescriptor new];
+    descriptor.resourceViewCount = 4;
+    id<MTLTextureViewPool> pool = [device newTextureViewPoolWithDescriptor:descriptor error:&error];
+    id<MTLTextureViewPool> copy = [device newTextureViewPoolWithDescriptor:descriptor error:&error];
+    CHECK(pool && copy && pool.resourceViewCount == 4);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+        width:1 height:1 mipmapped:NO];
+    id<MTLBuffer> ids = [device newBufferWithLength:8 * 8 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> output = [device newBufferWithLength:8 * 4 options:MTLResourceStorageModeShared];
+    CHECK(ids && output);
+    uint64_t *slot = ids.contents;
+    NSMutableArray<id<MTLTexture>> *textures = [NSMutableArray new];
+    for (uint32_t i = 0; i < 3; ++i) {
+        id<MTLTexture> texture = [device newTextureWithDescriptor:td];
+        CHECK(texture);
+        const uint32_t value = 500 + i;
+        [texture replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&value bytesPerRow:4];
+        [textures addObject:texture];
+        slot[i] = [pool setTextureView:texture atIndex:i]._impl;
+    }
+    id<MTLBuffer> backing = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    CHECK(backing);
+    *(uint32_t *)backing.contents = 503;
+    MTLTextureDescriptor *linear = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+        width:1 resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead];
+    linear.textureType = MTLTextureType2D;
+    slot[3] = [pool setTextureViewFromBuffer:backing descriptor:linear offset:0 bytesPerRow:256 atIndex:3]._impl;
+    for (uint32_t i = 0; i < 4; ++i) CHECK(slot[i] == pool.baseResourceID._impl + i);
+    CHECK([copy copyResourceViewsFromPool:pool sourceRange:NSMakeRange(0, 4) destinationIndex:0]._impl ==
+          copy.baseResourceID._impl);
+    for (uint32_t i = 0; i < 4; ++i) slot[4 + i] = copy.baseResourceID._impl + i;
+    id<MTLComputePipelineState> state = compute(device, library, @"views");
+    CHECK(state);
+    id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:state];
+    [encoder setBuffer:ids offset:0 atIndex:0];
+    [encoder setBuffer:output offset:0 atIndex:1];
+    for (id<MTLTexture> texture in textures) [encoder useResource:texture usage:MTLResourceUsageRead];
+    [encoder useResource:backing usage:MTLResourceUsageRead];
+    [encoder dispatchThreads:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+    [encoder endEncoding];
+    CHECK(finish(commands));
+    for (uint32_t i = 0; i < 8; ++i) CHECK(((uint32_t *)output.contents)[i] == 500 + (i & 3));
+    return YES;
+}
+
 int main(int argc, const char **argv) {
     if (argc != 2) return 2;
     alarm(60);
@@ -207,6 +260,8 @@ int main(int argc, const char **argv) {
             printf("%s depth-stencil argument setters\n", ok ? "PASS" : "FAIL"); all &= ok;
             ok = deviceFunctionHandles(device, library);
             printf("%s device function handles\n", ok ? "PASS" : "FAIL"); all &= ok;
+            ok = textureViewPool(device, library);
+            printf("%s texture view pool\n", ok ? "PASS" : "FAIL"); all &= ok;
             return all ? 0 : 1;
         }
         return 77;

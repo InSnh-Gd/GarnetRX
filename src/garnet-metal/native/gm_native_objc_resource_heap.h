@@ -37,6 +37,10 @@ public:
     /* Slot 0 is never handed out, so a zeroed argument buffer reads the null descriptor.
      * Must not be called with runnerMutex held: the backing may have to grow. */
     bool alloc(GarnetDeviceCore &core, const uint32_t desc[8], uint64_t &out_id, std::string &out_error);
+    /* `count` slots whose IDs are out_base + i, holding null descriptors. Same locking rule. */
+    bool alloc_range(GarnetDeviceCore &core, uint32_t count, uint64_t &out_base, std::string &out_error);
+    /* Replace the descriptor of a live ID. */
+    bool write(uint64_t id, const uint32_t desc[8]);
     void free(uint64_t id);
     void destroy(NativeComputeRunner &runner);
 

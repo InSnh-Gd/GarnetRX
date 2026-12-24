@@ -714,6 +714,20 @@ static int test_surface_descriptors_and_tier2_heap() {
     }
     CHECK(!desc_heap.alloc_slot(overflow_id));
 
+    /* Ranges are consecutive, skip occupied slots and leave the sentinel alone. */
+    uint32_t first = 0u;
+    CHECK(!desc_heap.alloc_range(1u, first));
+    for (uint32_t i = 3u; i < 9u; ++i)
+        CHECK(desc_heap.free_slot(i));
+    CHECK(desc_heap.free_slot(11u));
+    CHECK(!desc_heap.alloc_range(0u, first));
+    CHECK(!desc_heap.alloc_range(7u, first));
+    CHECK(desc_heap.alloc_range(4u, first) && first == 3u);
+    CHECK(desc_heap.alloc_slot(overflow_id) && (overflow_id == 11u || overflow_id == 7u || overflow_id == 8u));
+    CHECK(desc_heap.allocated_count() == 2u * kHeapCount - 1u - 2u);
+    for (uint32_t i = 3u; i < 7u; ++i)
+        CHECK(desc_heap.write_descriptor(i, custom_desc) && desc_heap.free_slot(i));
+
     ++g_suites_passed;
     return 0;
 }

@@ -28,19 +28,40 @@ void ResourceHeap::mirror(uint32_t slot, const uint32_t desc[8]) {
 
 bool ResourceHeap::alloc(GarnetDeviceCore &core, const uint32_t desc[8], uint64_t &out_id,
                          std::string &out_error) {
+    if (!alloc_range(core, 1u, out_id, out_error)) return false;
+    if (write(out_id, desc)) return true;
+    out_error = "resource heap write failed";
+    free(out_id);
+    return false;
+}
+
+bool ResourceHeap::write(uint64_t id, const uint32_t desc[8]) {
+    const uint32_t slot = static_cast<uint32_t>(id);
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!slot || !heap_.write_descriptor(slot, desc)) return false;
+    mirror(slot, desc);
+    std::atomic_thread_fence(std::memory_order_release);
+    return true;
+}
+
+bool ResourceHeap::alloc_range(GarnetDeviceCore &core, uint32_t count, uint64_t &out_base,
+                               std::string &out_error) {
+    if (!count || count >= kMaxCount) {
+        out_error = "resource heap range size";
+        return false;
+    }
     for (;;) {
         uint32_t have = 0u;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            uint32_t slot = 0u;
-            if (heap_.is_initialized() && heap_.alloc_slot(slot)) {
-                if (!heap_.write_descriptor(slot, desc)) {
-                    out_error = "resource heap write failed";
-                    return false;
-                }
-                mirror(slot, desc);
-                std::atomic_thread_fence(std::memory_order_release);
-                out_id = (static_cast<uint64_t>(generation_[slot]) << 32) | slot;
+            uint32_t first = 0u;
+            if (heap_.is_initialized() && heap_.alloc_range(count, first)) {
+                /* One generation for the whole range keeps the IDs consecutive. */
+                const auto begin = generation_.begin() + first;
+                const uint32_t generation = *std::max_element(begin, begin + count);
+                std::fill(begin, begin + count, generation);
+                for (uint32_t i = first; i < first + count; ++i) mirror(i, kNullDescriptor);
+                out_base = (static_cast<uint64_t>(generation) << 32) | first;
                 return true;
             }
             have = heap_.is_initialized() ? heap_.heap_count() : 0u;
@@ -50,7 +71,9 @@ bool ResourceHeap::alloc(GarnetDeviceCore &core, const uint32_t desc[8], uint64_
             return false;
         }
         /* Allocate outside mu_: a resource may be released by a thread that holds runnerMutex. */
-        const uint32_t want = have ? std::min(have * 2u, kMaxCount) : kFirstCount;
+        const uint64_t need = (uint64_t{have} + count + 2u * kCountUnit) / kCountUnit * kCountUnit;
+        const uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(
+            std::max<uint64_t>(have ? uint64_t{have} * 2u : kFirstCount, need), kMaxCount));
         NativeBuffer bo{};
         std::lock_guard<std::mutex> run(core.runnerMutex);
         if (!core.runner || !core.runner->is_initialized() ||
