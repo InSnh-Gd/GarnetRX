@@ -3424,19 +3424,15 @@ NativeSubmitResult NativeComputeRunner::run_external_compute_ib(
     const uint64_t ib_slot_va = ib_bo_.gpu_va + ib_slot_off;
     constexpr uint32_t kPreSlotDw = 64u; /* 256 bytes */
 
-    /* IB 0: HOST_VISIBLE start barrier + GFX12 compute preamble, padded to 8 DW. */
+    /* IB 0: the dependency on earlier compute work, then the preamble. */
     gm_native_compute_ib_t pre_ib;
     if (!gm_native_ib_init(&pre_ib, base_cpu, kPreSlotDw) ||
-        !gm_native_ib_emit_barrier(&pre_ib, GM_NATIVE_BARRIER_HOST_VISIBLE) ||
-        !gm_native_ib_emit_preamble(&pre_ib,
-                                    (max_scratch_bytes_per_wave > 0u) ? scratch_bo_.gpu_va : 0ull,
-                                    (max_scratch_bytes_per_wave > 0u) ? scratch_tmpring_size_ : 0u) ||
-        !gm_native_ib_emit_border_colors(&pre_ib, border_color_bo_.gpu_va)) {
+        !gm_native_ib_emit_external_prologue(
+            &pre_ib, (max_scratch_bytes_per_wave > 0u) ? scratch_bo_.gpu_va : 0ull,
+            (max_scratch_bytes_per_wave > 0u) ? scratch_tmpring_size_ : 0u, border_color_bo_.gpu_va)) {
         res.error = "external IB preamble emit failed";
         return res;
     }
-    while ((pre_ib.len_dw & 7u) != 0u)
-        pre_ib.buf[pre_ib.len_dw++] = GM_NATIVE_PM4_PKT3_NOP1;
 
     /* IB 2: HOST_VISIBLE end barrier + pad to 8 DW. */
     gm_native_compute_ib_t post_ib;
