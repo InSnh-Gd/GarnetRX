@@ -1234,6 +1234,13 @@ static const void *gm_resource_root(id obj) {
     return _core;
 }
 
+- (BOOL)gmHasEncodedWaits {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return std::any_of(_batches.begin(), _batches.end(), [](const auto &b) {
+        return b.kind == gm::native::mtl::ExecBatchKind::WaitEvent;
+    });
+}
+
 - (void)gmAppendExternalBatch:(NSError * _Nullable (^)(void))block {
     if (!block) {
         return;

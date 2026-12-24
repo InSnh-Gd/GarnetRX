@@ -38,6 +38,10 @@ __attribute__((visibility("hidden")))
 - (uint32_t)gmMaxFragmentBufferBindCount;
 /* Above 65536 commands the slots live in host memory and are copied per execution. */
 - (BOOL)gmIsSparse;
+/* Set once something lets GPU work write commands: the address stored in an argument
+ * buffer, or a blit that resets or fills it. It never goes back. */
+- (void)gmMarkGpuWritable;
+- (BOOL)gmMayBeGpuWritten;
 - (void)gmCopySparseSlots:(NSRange)range to:(void *)destination;
 - (BOOL)gmSparseSlot:(NSUInteger)index into:(void *)destination;
 - (uint32_t)gmSlotStrideBytes;

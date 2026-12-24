@@ -2006,10 +2006,15 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
 
     [self gmEncodePatchPrepasses];
-    /* Commands written earlier in this command buffer must have landed before the
-     * pass expands them: an external batch drains the pending work. */
-    if (pools && std::any_of(pools->draws.begin(), pools->draws.end(),
-                             [](const auto &rd) { return rd.icb != nullptr; })) {
+    /* The pass expands indirect commands while it is encoded. An external batch first
+     * drains the pending work when that work can produce what the expander reads: the
+     * commands or the range. Commands only the CPU has written need no drain. */
+    const bool cbWaits = [_cmdBuf gmHasEncodedWaits];
+    if (pools && std::any_of(pools->draws.begin(), pools->draws.end(), [cbWaits](const auto &rd) {
+            return rd.icb != nullptr &&
+                   (cbWaits || rd.icb->indirectRangeVA != 0ull || [rd.icb->icb gmIsSparse] ||
+                    [rd.icb->icb gmMayBeGpuWritten]);
+        })) {
         [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable { return nil; }];
     }
     [_cmdBuf gmAppendRenderPassBatch:^NSError * _Nullable (

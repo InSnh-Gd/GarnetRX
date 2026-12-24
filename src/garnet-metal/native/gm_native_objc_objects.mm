@@ -2133,8 +2133,10 @@ supportIndirectCommandBuffers:supportIcb
     if (!_supportIcb || !_core) return 0ull;
     if (!_function) return 0ull;
     const auto &resources = _function.gmComputeResources;
-    if (!resources.icbStageTableSupported()) {
-        /* Tensor bindings and resource layouts the compiler does not support. */
+    if (!resources.icbStageTableSupported() ||
+        (_defaultKernel.bindings && _defaultKernel.bindings->imageblock_stride != 0u)) {
+        /* Tensor bindings, resource layouts the compiler does not support, and imageblocks,
+         * whose size and base the expander does not pass to the kernel. */
         return 0ull;
     }
     std::lock_guard<std::mutex> cacheLock(_cacheMutex);

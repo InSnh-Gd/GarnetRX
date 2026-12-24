@@ -367,6 +367,7 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
     }
     [cmd gmRetainInFlight:buffer];
     gm::native::mtl::BlitFillItem item;
+    [buffer gmMarkGpuWritable];
     item.dstVA = [buffer gmGpuAddress] + static_cast<uint64_t>(range.location) * [buffer gmSlotStrideBytes];
     item.size = static_cast<uint64_t>(range.length) * [buffer gmSlotStrideBytes];
     [cmd gmAppendBlitFill:std::move(item)];
@@ -413,6 +414,7 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
     [cmd gmRetainInFlight:src];
     [cmd gmRetainInFlight:dst];
     gm::native::mtl::BlitCopyItem item;
+    [dst gmMarkGpuWritable];
     item.srcVA = [src gmGpuAddress] + static_cast<uint64_t>(range.location) * [src gmSlotStrideBytes];
     item.dstVA = [dst gmGpuAddress] + static_cast<uint64_t>(destinationIndex) * [dst gmSlotStrideBytes];
     item.size = static_cast<uint64_t>(range.length) * [src gmSlotStrideBytes];

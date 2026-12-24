@@ -528,6 +528,8 @@ __attribute__((visibility("hidden")))
 - (void)gmMoveToQueue:(GarnetNativeCommandQueue *)queue;
 - (BOOL)gmRetainResidencySnapshot:(NSArray *)snapshot;
 - (void)gmAppendExternalBatch:(NSError * _Nullable (^)(void))block;
+/* An encodeWaitForEvent: is already part of this command buffer. */
+- (BOOL)gmHasEncodedWaits;
 - (void)gmAppendRenderPassBatch:(NSError * _Nullable (^)(const gm::native::mtl::RenderPassSubmitCtx &,
                                                            gm::native::mtl::RenderPassSubmitOut &))block
                    hasTaskDraws:(BOOL)hasTaskDraws;
