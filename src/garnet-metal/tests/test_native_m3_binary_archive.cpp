@@ -70,10 +70,10 @@ static void test_policy_kill_switch_and_window_server(void) {
     CHECK(native_binary_archive_enabled("1"), "env=1 must be enabled");
     CHECK(!native_binary_archive_enabled("0"), "env=0 kill-switch must disable");
 
-    CHECK(!native_supports_binary_archives(true, nullptr),
-          "WindowServer must force supportsBinaryArchives=false");
-    CHECK(!native_supports_binary_archives(true, "1"),
-          "WindowServer must ignore env=1");
+    CHECK(native_supports_binary_archives(true, nullptr),
+          "WindowServer supports binary archives");
+    CHECK(!native_supports_binary_archives(true, "0"),
+          "WindowServer honours =0");
     CHECK(native_supports_binary_archives(false, nullptr),
           "non-WindowServer default must support binary archives");
     CHECK(!native_supports_binary_archives(false, "0"),

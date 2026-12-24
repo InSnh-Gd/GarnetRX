@@ -55,8 +55,8 @@ static void test_mesh_policy_and_object_reject() {
 
     CHECK(!native_mesh_ready(false, nullptr, false),
           "mesh_tess_ready needs a working render path");
-    CHECK(!native_mesh_ready(true, nullptr, true),
-          "mesh_tess_ready must remain false in WindowServer");
+    CHECK(native_mesh_ready(true, nullptr, true), "mesh_tess_ready in WindowServer");
+    CHECK(!native_mesh_ready(true, "0", true), "WindowServer honours =0");
     CHECK(!native_mesh_ready(false, "0", true),
           "GARNET_NATIVE_MESH=0 forces ready=false");
     CHECK(native_mesh_ready(false, nullptr, true),

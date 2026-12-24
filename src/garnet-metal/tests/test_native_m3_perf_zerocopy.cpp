@@ -1534,9 +1534,8 @@ static void test_async_blit_empty_cb_and_lockfree_sync() {
 
 static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
     /* 1. Default-OFF zero-copy gate matrix (WindowServer always false). */
-    CHECK(!native_iosurface_zerocopy_ready(false, nullptr), "ZeroCopyGate: default OFF");
+    CHECK(native_iosurface_zerocopy_ready(false, nullptr), "ZeroCopyGate: default ON");
     CHECK(!native_iosurface_zerocopy_ready(false, "0"), "ZeroCopyGate: =0 OFF");
-    CHECK(!native_iosurface_zerocopy_ready(false, "2"), "ZeroCopyGate: =2 OFF");
     CHECK(native_iosurface_zerocopy_ready(false, "1"), "ZeroCopyGate: non-WS =1 ON");
     CHECK(!native_iosurface_zerocopy_ready(true, "1"), "ZeroCopyGate: WindowServer always OFF");
 

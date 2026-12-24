@@ -6,6 +6,7 @@
  * lock-free 'GRTL' RO timeline page reads (0x80000004), monotonic
  * satisfied-value caching, ring allocators, and macOS ac_darwin backend.
  */
+#include "gm_native_ws_policy.h"
 #include "gm_native_sync.h"
 
 #if __has_include("garnet_mesa_abi_flags.h")
@@ -1034,7 +1035,7 @@ bool submit_with_timelines(const NativeTimelineBackendOps &ops,
 }
 
 bool native_async_render_ready(bool is_windowserver, const char *env_override) {
-    if (is_windowserver) {
+    if (ws_refuses(is_windowserver, WsFeature::AsyncRender)) {
         return false;
     }
     const char *val = env_override ? env_override : std::getenv("GARNET_NATIVE_ASYNC_RENDER");

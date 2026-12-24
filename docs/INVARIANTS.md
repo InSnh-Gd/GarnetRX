@@ -241,6 +241,7 @@ Imported argument buffers can have writable aliases even when the local mapping 
 | Clear a surface's dirty bit only after its write-back reports success (permanent impossibility counts as done). | The IOSurface keeps stale pixels with nothing left to retry. | `src/garnet-metal/` | `src/garnet-metal/tests` |
 | Every queue that submits GPU work uploads dirty Managed ranges first, holding `submit_mu` from drain through `vkQueueSubmit`; a failed submit re-dirties them. | The GPU reads stale VRAM. | `src/garnet-metal/core/`, `src/garnet-metal/garnet_mtl4_cmd.m` | `src/garnet-metal/tests` |
 | A Metal 4 submit that does not happen restores the queue-order state it advanced. | The next cross-queue submit waits on a value nobody signals. | `src/garnet-metal/garnet_mtl4_cmd.m` | `src/garnet-metal/tests` |
+| Key the native disk ISA cache by the UUID of the running driver image and by the environment variables that change generated code, keep all partitions under one size limit, and treat a damaged entry as a miss. | Machine code cached by an older build or another setting would be served again and hide the fix; every build and setting adds a partition. | `test_native_m3_cache_isolation` |
 
 ### Scanout and paging recovery
 
