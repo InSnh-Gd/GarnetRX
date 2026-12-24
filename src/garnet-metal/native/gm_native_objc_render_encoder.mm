@@ -2722,6 +2722,18 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     dirtyTracker.reset();
                     continue;
                 }
+                const uint32_t colorFetch = (rd.meshPipeline ? [rd.meshPipeline gmGfxPipelineState]
+                                                             : [rd.pipeline gmGfxPipelineState]).ps_color_fetch_mask;
+                if (colorFetch != 0u) {
+                    if (rtArrayLen > 1u || rd.ampCount > 1u) {
+                        return gm::native::mtl::make_native_objc_error(
+                            5, @"UNSUPPORTED: a fragment function reads [[color(n)]] in a layered pass");
+                    }
+                    /* The colors of earlier draws leave the color cache before this draw reads them. */
+                    gm::native::NativeGfxDrawCall flush;
+                    flush.kind = gm::native::NativeGfxDrawKind::Barrier;
+                    pools->scratchMainDraws.push_back(std::move(flush));
+                }
                 const uint64_t pipeKey = pipeKeyFor(rd);
                 const uint32_t ampLoop = (rd.ampCount > 1u) ? rd.ampCount : 1u;
                 const auto *vpSlice = pools->vpPool.slice_data(rd.extraViewports);
@@ -3008,6 +3020,18 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                     pools->sampPool.slice_count(rd.fsSamplers));
                                 gm::native::render_detail::write_stage_sample_positions(
                                     static_cast<uint8_t *>(stCpu), samplePositions, targetSamples);
+                                for (uint32_t i = 0u; i < colors.size(); ++i) {
+                                    if (!((colorFetch >> i) & 1u) || !colors[i].enabled) continue;
+                                    if (![colors[i].texture
+                                            gmBuildAttachmentRsrc:reinterpret_cast<uint32_t *>(
+                                                static_cast<uint8_t *>(stCpu) +
+                                                gm::air::kGmStageTableColorFetchBase + i * 32u)
+                                                            level:static_cast<uint32_t>(colors[i].level)
+                                                            slice:static_cast<uint32_t>(colors[i].slice)]) {
+                                        return gm::native::mtl::make_native_objc_error(
+                                            5, @"a color target cannot be read by the fragment function");
+                                    }
+                                }
                                 if (rd.meshPipeline) {
                                     [rd.meshPipeline gmWriteInlineSamplers:stCpu fragment:YES];
                                 } else if (rd.pipeline) {

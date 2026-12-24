@@ -888,6 +888,8 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         } else if (fn == gObj) {
             std::copy_n(sizes.begin() + 3, 3, lopts.local_size_override);
             std::copy(sizes.begin() + 6, sizes.end(), lopts.threadgroup_bytes);
+        } else if (fn == gFrag) {
+            lopts.raster_sample_count = sampleCount;
         }
         const auto &links = fn == gMesh ? meshLinks : fn == gObj ? objLinks : fragLinks;
         return gm::native::render_detail::lower_air_func_to_nir(fn, &nirOpts, links, lopts, 32u,
@@ -1125,6 +1127,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     }
     fill_gfx_pso_from_mesh(comp0, ms0VA, fsVA, sampleCount, _gfxPso);
     _gfxPso.sample_shading = mopts.sample_shading;
+    _gfxPso.ps_color_fetch_mask = static_cast<uint8_t>(gFrag ? fragNir0.meta.fb_fetch_mask : 0u);
     _hasFragment = (fsVA != 0ull);
     _meshUsesStageTable = comp0.mesh.uses_stage_table;
     _fsUsesStageTable = comp0.fs.uses_stage_table;
