@@ -23,6 +23,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <ctime>
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
@@ -183,6 +186,96 @@ void test_variant_keys_and_partition_isolation() {
     check(cA.get(k0, got) == CacheStatus::Ok, "hit in partition A");
     check(cB.get(k0, got) == CacheStatus::Miss, "partition B must miss partition A entry");
     remove_tree(root);
+}
+
+void test_size_limit_and_eviction() {
+    const std::string root = make_temp_dir("cache-evict");
+    NativeIsaDiskCache old_build, cache;
+    std::string err;
+    check(old_build.init(root, "com.example.app", "build=a", err), "init old build");
+    check(cache.init(root, "com.example.app", "build=b", err), "init new build");
+
+    std::vector<uint8_t> one;
+    const Sha256Digest first = Sha256::hash_bytes("old-0", 5u);
+    check(serialize_grba_v3(make_sample_entry(first, 1u), one) == CacheStatus::Ok, "size probe");
+    auto age = [](const std::string &path, long seconds) {
+        struct timeval tv[2] = {};
+        tv[0].tv_sec = tv[1].tv_sec = ::time(nullptr) - seconds;
+        ::utimes(path.c_str(), tv);
+    };
+
+    check(old_build.put(make_sample_entry(first, 1u), &err) == CacheStatus::Ok, "put old entry");
+    age(old_build.entry_path(first), 90000);
+    const Sha256Digest used = Sha256::hash_bytes("used", 4u);
+    check(cache.put(make_sample_entry(used, 2u), &err) == CacheStatus::Ok, "put used entry");
+    age(cache.entry_path(used), 80000);
+    IsaCacheEntry got;
+    check(cache.get(used, got) == CacheStatus::Ok, "a hit refreshes the entry");
+
+    const std::string stale = cache.entry_path(used) + ".tmp.1.1";
+    check(write_raw_file(stale, one.data(), 8u), "write stale temp");
+    age(stale, 7200);
+
+    cache.set_size_limit(one.size() * 10u);
+    for (uint32_t i = 0; i < 40u; ++i) {
+        const std::string name = "fill-" + std::to_string(i);
+        const Sha256Digest k = Sha256::hash_bytes(name.data(), name.size());
+        check(cache.put(make_sample_entry(k, i), &err) == CacheStatus::Ok, "put fill entry");
+        age(cache.entry_path(k), 4000 - i);
+    }
+    cache.trim();
+
+    size_t entries = 0;
+    if (DIR *d = ::opendir(cache.partition_dir().c_str())) {
+        while (struct dirent *de = ::readdir(d)) {
+            if (std::strstr(de->d_name, ".grba")) ++entries;
+        }
+        ::closedir(d);
+    }
+    check(entries > 0u && entries <= 10u, "the size limit bounds the entry count");
+    check(old_build.get(first, got) == CacheStatus::Miss, "the oldest entry of another build goes first");
+    check(cache.get(used, got) == CacheStatus::Ok, "a recently used entry survives");
+    check(::access(stale.c_str(), F_OK) != 0, "a stale temp file is removed");
+    remove_tree(root);
+}
+
+void test_two_writing_processes() {
+    const std::string root = make_temp_dir("cache-mp");
+    std::string err;
+    const Sha256Digest k = Sha256::hash_bytes("shared", 6u);
+    auto writer = [&](uint32_t seed) {
+        NativeIsaDiskCache cache;
+        std::string e;
+        if (!cache.init(root, "com.example.app", "ID", e)) ::_exit(2);
+        for (int i = 0; i < 300; ++i) {
+            if (cache.put(make_sample_entry(k, seed), &e) != CacheStatus::Ok) ::_exit(3);
+            IsaCacheEntry got;
+            /* rename() is atomic: a reader sees one writer's whole entry. */
+            if (cache.get(k, got) != CacheStatus::Ok) ::_exit(4);
+        }
+        ::_exit(0);
+    };
+    pid_t pids[2];
+    for (uint32_t i = 0; i < 2u; ++i) {
+        pids[i] = ::fork();
+        if (pids[i] == 0) writer(i + 1u);
+    }
+    for (const pid_t pid : pids) {
+        int status = 0;
+        check(pid > 0 && ::waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+                  WEXITSTATUS(status) == 0,
+              "concurrent writer saw only whole entries");
+    }
+    remove_tree(root);
+}
+
+void test_build_identity() {
+    const std::string before = native_disk_cache_build_identity();
+    check(!before.empty(), "identity exists");
+    ::setenv("GM_AIR_DISABLE_UBO_PROMOTE", "1", 1);
+    check(native_disk_cache_build_identity() != before, "a codegen variable changes the identity");
+    ::unsetenv("GM_AIR_DISABLE_UBO_PROMOTE");
+    check(native_disk_cache_build_identity() == before, "identity is stable");
 }
 
 void test_integrity_legacy_and_fsync() {
@@ -597,6 +690,9 @@ int main() {
     test_decision4_gate();
     test_variant_keys_and_partition_isolation();
     test_integrity_legacy_and_fsync();
+    test_size_limit_and_eviction();
+    test_two_writing_processes();
+    test_build_identity();
     test_symlink_refusal_entry_and_parents();
     test_concurrent_put_get_and_fifo_steal();
     test_cache_dir_priority_and_pack_path();

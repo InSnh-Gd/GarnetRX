@@ -109,7 +109,7 @@ struct BlitFillItem {
 };
 
 /* Caller holds core.diskCacheMutex. Shared lazy GRBA v3 writable cache init
- * (sandbox-safe _CS_DARWIN_USER_CACHE_DIR, GARNET_NATIVE_DISK_CACHE=1, WS always OFF). */
+ * (sandbox-safe _CS_DARWIN_USER_CACHE_DIR, GARNET_NATIVE_DISK_CACHE=0 disables; WS always OFF). */
 __attribute__((visibility("hidden")))
 gm::native::NativeIsaDiskCache * _Nullable ensure_disk_cache_locked(GarnetDeviceCore &core,
                                                                     bool isWs);

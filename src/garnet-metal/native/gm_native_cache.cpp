@@ -19,9 +19,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#include <dlfcn.h>
+#include <mach-o/loader.h>
+#endif
 
 namespace gm::native {
 
@@ -765,6 +773,54 @@ bool NativeIsaDiskCache::init(const std::string &root_dir,
     return true;
 }
 
+std::string native_disk_cache_build_identity() {
+    std::string uuid;
+#ifdef __APPLE__
+    Dl_info info{};
+    if (!::dladdr(reinterpret_cast<const void *>(&native_disk_cache_build_identity), &info) ||
+        !info.dli_fbase)
+        return {};
+    const auto *mh = static_cast<const struct mach_header_64 *>(info.dli_fbase);
+    if (mh->magic != MH_MAGIC_64)
+        return {};
+    const auto *cmd = reinterpret_cast<const struct load_command *>(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds && cmd->cmdsize >= sizeof(*cmd); ++i) {
+        if (cmd->cmd == LC_UUID && cmd->cmdsize >= sizeof(struct uuid_command)) {
+            const auto *uc = reinterpret_cast<const struct uuid_command *>(cmd);
+            static constexpr char kHex[] = "0123456789abcdef";
+            for (const uint8_t b : uc->uuid) {
+                uuid += kHex[b >> 4];
+                uuid += kHex[b & 0xf];
+            }
+            break;
+        }
+        cmd = reinterpret_cast<const struct load_command *>(
+            reinterpret_cast<const uint8_t *>(cmd) + cmd->cmdsize);
+    }
+    char **env = *_NSGetEnviron();
+#else
+    uuid = "host";
+    char **env = ::environ;
+#endif
+    if (uuid.empty())
+        return {};
+
+    std::vector<std::string> vars;
+    for (; env && *env; ++env) {
+        for (const char *prefix : {"GARNET_", "GM_AIR_", "ACO_", "NIR_", "AMD_"}) {
+            if (std::strncmp(*env, prefix, std::strlen(prefix)) == 0) {
+                vars.emplace_back(*env);
+                break;
+            }
+        }
+    }
+    std::sort(vars.begin(), vars.end());
+    std::string identity = "build=" + uuid;
+    for (const std::string &var : vars)
+        identity += "|" + var;
+    return identity;
+}
+
 std::string NativeIsaDiskCache::entry_path(const Sha256Digest &key) const {
     return partition_dir_ + "/" + Sha256::to_hex(key) + ".grba";
 }
@@ -857,7 +913,83 @@ CacheStatus NativeIsaDiskCache::put(const IsaCacheEntry &entry, std::string *out
         return CacheStatus::IoError;
     }
     ::close(dirfd);
+
+    /* Only processes that compile pay for the scan: once, then after every eighth of the limit. */
+    written_since_trim_ += bytes.size();
+    if (!trimmed_ || written_since_trim_ > max_bytes_ / 8u)
+        trim();
     return CacheStatus::Ok;
+}
+
+void NativeIsaDiskCache::trim() {
+    if (!initialized_)
+        return;
+    trimmed_ = true;
+    written_since_trim_ = 0;
+
+    struct File {
+        std::string path;
+        time_t mtime;
+        uint64_t size;
+    };
+    std::vector<File> files;
+    uint64_t total = 0;
+    const time_t now = ::time(nullptr);
+    const std::string v3 = partition_dir_.substr(0, partition_dir_.rfind('/'));
+
+    DIR *top = ::opendir(v3.c_str());
+    if (!top)
+        return;
+    while (const dirent *part = ::readdir(top)) {
+        if (part->d_name[0] == '.')
+            continue;
+        const std::string dir = v3 + "/" + part->d_name;
+        struct stat dst = {};
+        if (::lstat(dir.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode))
+            continue;
+        DIR *d = ::opendir(dir.c_str());
+        if (!d)
+            continue;
+        size_t live = 0;
+        while (const dirent *de = ::readdir(d)) {
+            const std::string name = de->d_name;
+            const std::string path = dir + "/" + name;
+            struct stat st = {};
+            if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+                continue;
+            if (name.find(".grba.tmp.") != std::string::npos) {
+                /* A writer that died before its rename() leaves one of these behind. */
+                if (now - st.st_mtime > 3600)
+                    ::unlink(path.c_str());
+                else
+                    ++live;
+                continue;
+            }
+            if (name.size() < 5u || name.compare(name.size() - 5u, 5u, ".grba") != 0)
+                continue;
+            ++live;
+            files.push_back({path, st.st_mtime, static_cast<uint64_t>(st.st_size)});
+            total += static_cast<uint64_t>(st.st_size);
+        }
+        ::closedir(d);
+        /* Partitions of old builds, once emptied. rmdir() refuses a directory that is not empty. */
+        if (live == 0 && dir != partition_dir_ && now - dst.st_mtime > 86400)
+            ::rmdir(dir.c_str());
+    }
+    ::closedir(top);
+
+    if (total <= max_bytes_)
+        return;
+    std::sort(files.begin(), files.end(),
+              [](const File &a, const File &b) { return a.mtime < b.mtime; });
+    const uint64_t target = max_bytes_ / 5u * 4u;
+    for (const File &f : files) {
+        if (total <= target)
+            break;
+        /* Another process may have removed it already; either way it is gone. */
+        ::unlink(f.path.c_str());
+        total -= f.size;
+    }
 }
 
 CacheStatus NativeIsaDiskCache::get(const Sha256Digest &key,
@@ -899,6 +1031,9 @@ CacheStatus NativeIsaDiskCache::get(const Sha256Digest &key,
     /* Regular read() into heap buffer; never mmap writable cache files. */
     std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
     const bool ok = read_all(fd, buf.data(), buf.size());
+    /* The modification time is the last use, which is what trim() orders by. */
+    if (ok && ::time(nullptr) - st.st_mtime > 3600)
+        (void)::futimes(fd, nullptr);
     ::close(fd);
     if (!ok) {
         ::close(dirfd);

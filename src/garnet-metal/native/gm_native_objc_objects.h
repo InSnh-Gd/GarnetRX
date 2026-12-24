@@ -167,7 +167,7 @@ struct GarnetDeviceCore {
     gm::native::AsyncRenderArenaLeasePool<gm::native::NativeBo> renderArenaPool;
     std::shared_ptr<RecycledRenderPoolsHolder> recycledRenderPools;
 
-    /* Opt-in GRBA v3 persistent disk ISA cache (GARNET_NATIVE_DISK_CACHE=1; WS always OFF). */
+    /* GRBA v3 persistent disk ISA cache (GARNET_NATIVE_DISK_CACHE=0 disables; WS always OFF). */
     std::mutex diskCacheMutex;
     std::unique_ptr<gm::native::NativeIsaDiskCache> diskCache;
     bool diskCacheInitDone = false;

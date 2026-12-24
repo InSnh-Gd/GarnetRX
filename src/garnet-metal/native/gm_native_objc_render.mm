@@ -838,7 +838,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 
     /* Lookup order: (1) explicit MTLBinaryArchive [caller], (2) read-only NMAIRPK1 pack
      * (zero writes, active for WindowServer/sandboxed processes), (3) writable GRBA v3
-     * disk cache (GARNET_NATIVE_DISK_CACHE=1, WS always OFF), (4) live AIR->NIR->ACO. */
+     * disk cache (GARNET_NATIVE_DISK_CACHE=0 disables, WS always OFF), (4) live AIR->NIR->ACO. */
     const bool canSaveDiskCache =
         gm::native::native_disk_cache_ready(isWs, std::getenv("GARNET_NATIVE_DISK_CACHE"));
     auto hasLinkedFns = [](id linkedObj) -> bool {
