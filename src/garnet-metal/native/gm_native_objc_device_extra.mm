@@ -118,8 +118,10 @@ __attribute__((visibility("hidden")))
 - (void)setLabel:(NSString *)label { [self setValue:[label copy] forKey:@"label"]; }
 /* The value -setComputePipelineState: stores for shaders that encode indirect commands. */
 - (MTLResourceID)gpuResourceID { return (MTLResourceID){._impl = [self gmEnsureIcbMirrorGpuVA]}; }
-/* Kernels here use no explicit imageblocks. */
-- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions { return 0u; }
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions {
+    const auto &bindings = [self gmBindings];
+    return bindings ? bindings->imageblock_stride * dimensions.width * dimensions.height : 0u;
+}
 @end
 
 @implementation GarnetNativeRenderPipelineState (Extra)

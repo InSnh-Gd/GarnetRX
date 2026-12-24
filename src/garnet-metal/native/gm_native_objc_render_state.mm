@@ -305,6 +305,8 @@ GM_SAMPLER_LOD(Tile)
         return;
     }
     [_cmdBuf gmRetainInFlight:heap];
+    if ([heap isKindOfClass:GarnetNativeHeap.class])
+        [_cmdBuf gmRetainInFlight:[static_cast<GarnetNativeHeap *>(heap) gmBeginUse]];
 }
 - (void)useHeap:(id)heap stages:(MTLRenderStages)stages { (void)stages; [self useHeap:heap]; }
 - (void)useHeaps:(const id __unsafe_unretained *)heaps count:(NSUInteger)count {

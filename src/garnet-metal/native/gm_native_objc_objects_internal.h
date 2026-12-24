@@ -79,7 +79,14 @@ struct ComputeDispatchItem {
     GarnetNativeBuffer *indirectThreads = nil;
     uint32_t threadLimit = 0u;
     uint8_t *imageTableCpu = nullptr;
+    /* Compute imageblock, placed behind the other local memory. */
+    uint32_t imageblockStride = 0u;
+    uint32_t imageblockSize[2] = {0u, 0u}; /* 0 = the threadgroup size */
+    uint32_t imageblockBase = 0u;
 };
+
+/* Sizes the imageblock once the threadgroup size is known and describes it in the table. */
+bool place_imageblock(ComputeDispatchItem &item, uint8_t *table);
 
 /* Fills in the sizes of every indirect thread dispatch and drops the empty ones. */
 NSError * _Nullable resolve_indirect_thread_dispatches(std::vector<ComputeDispatchItem> &dispatches);

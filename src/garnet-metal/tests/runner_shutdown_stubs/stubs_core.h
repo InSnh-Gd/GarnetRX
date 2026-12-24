@@ -389,6 +389,8 @@ enum : uint32_t { GM_AIR_BIND_TEXTURE = 3, GM_AIR_BIND_SAMPLER = 4 };
 struct GmAirBinding { uint32_t kind = 0, desc_set = 0, desc_slot = 0, access = 0, tex_dim = 0; };
 struct GmAirInlineSamplerInfo { uint32_t desc_slot = 0; uint64_t raw_state[2] = {}; };
 struct GmAirReflectionMeta {
+    bool dynamic_threadgroup_table = false;
+    uint32_t imageblock_stride = 0u;
     bool requires_simdgroup_32 = false;
     std::vector<GmAirBinding> bindings;
     std::vector<GmAirInlineSamplerInfo> inline_samplers;

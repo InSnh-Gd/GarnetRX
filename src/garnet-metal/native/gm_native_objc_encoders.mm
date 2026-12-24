@@ -72,7 +72,8 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     GarnetNativeSamplerState *_samplers[gm::native::kNativeComputeSampDescLimit];
     uint32_t _maxBoundSlotPlusOne;
     int32_t _rtSidecarOwnerSlot;
-    uint32_t _tgMemLengths[12];
+    uint32_t _tgMemLengths[GM_NATIVE_STAGE_TABLE_MAX_BUFFERS];
+    uint32_t _imageblockSize[2];
     uint32_t _dynamicTgBytes;
     std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
     BOOL _ended;
@@ -90,6 +91,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     _maxBoundSlotPlusOne = 0u;
     _rtSidecarOwnerSlot = -1;
     std::memset(_tgMemLengths, 0, sizeof(_tgMemLengths));
+    _imageblockSize[0] = _imageblockSize[1] = 0u;
     _dynamicTgBytes = 0u;
     _ended = NO;
     return self;
@@ -678,6 +680,18 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
                                         checked:checked tolerant:NO])
         return failed;
     NSError *error = nil;
+    if (bindings->threadgroup_offsets) {
+        uint32_t offsets[GM_NATIVE_STAGE_TABLE_MAX_BUFFERS], next = 0u;
+        for (uint32_t n = 0u; n < GM_NATIVE_STAGE_TABLE_MAX_BUFFERS; next += _tgMemLengths[n++])
+            offsets[n] = next;
+        std::memcpy(table.bytes + GM_NATIVE_STAGE_TABLE_DYN_TG_OFF_BASE, offsets, sizeof(offsets));
+    }
+    item.imageblockStride = bindings->imageblock_stride;
+    item.imageblockSize[0] = _imageblockSize[0];
+    item.imageblockSize[1] = _imageblockSize[1];
+    item.imageblockBase = static_cast<uint32_t>(_pipeline.staticThreadgroupMemoryLength);
+    if (!item.indirectThreads && !mtl::place_imageblock(item, table.bytes))
+        return make_native_objc_error(5, @"the imageblock does not fit into threadgroup memory");
     if (![_cmdBuf gmAllocateTransientBytes:table.bytes length:sizeof(table.bytes)
                                   outGpuVA:item.imageTableVA outCpuPtr:&tableCpu error:&error])
         return error ?: make_native_objc_error(4, @"image table allocation failed");
@@ -1063,6 +1077,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         return;
     }
     [_cmdBuf gmRetainInFlight:heap];
+    [_cmdBuf gmRetainInFlight:[static_cast<GarnetNativeHeap *>(heap) gmBeginUse]];
 }
 
 - (void)useHeaps:(const id __unsafe_unretained *)heaps count:(NSUInteger)count {
@@ -1074,8 +1089,16 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     for (NSUInteger i = 0; i < count; ++i) [self useHeap:heaps[i]];
 }
 
-/* Tile memory of compute kernels is sized by the compiler; debug labels have no GPU effect. */
-- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { (void)width; (void)height; }
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
+    if (_ended) return;
+    if (!width != !height || width > 1024u || height > 1024u) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid imageblock size")];
+        return;
+    }
+    _imageblockSize[0] = static_cast<uint32_t>(width);
+    _imageblockSize[1] = static_cast<uint32_t>(height);
+}
+/* Debug labels have no GPU effect. */
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
@@ -1086,7 +1109,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
     if (_ended) return;
     uint32_t total = 0u;
-    if (!gm_native_validate_tgmem_set_static(_tgMemLengths, index, length,
+    if (!gm_native_validate_tgmem_set_counted(_tgMemLengths, GM_NATIVE_STAGE_TABLE_MAX_BUFFERS, index, length,
                                              static_cast<uint64_t>(_pipeline.staticThreadgroupMemoryLength), &total)) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, @"invalid threadgroup memory length/index or aggregate exceeds GFX12 LDS limit")];

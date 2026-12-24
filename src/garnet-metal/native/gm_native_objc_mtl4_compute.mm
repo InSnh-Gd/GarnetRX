@@ -10,6 +10,19 @@
 using gm::native::mtl::make_native_objc_error;
 
 namespace gm::native::mtl {
+bool place_imageblock(ComputeDispatchItem &item, uint8_t *table) {
+    if (!item.imageblockStride) return true;
+    const uint32_t width = item.imageblockSize[0] ? item.imageblockSize[0] : item.local[0];
+    const uint32_t height = item.imageblockSize[1] ? item.imageblockSize[1] : item.local[1] * item.local[2];
+    const uint32_t base = (item.imageblockBase + item.dynamicLdsBytes + 15u) & ~15u;
+    const uint64_t end = base + uint64_t{width} * height * item.imageblockStride;
+    if (end > GM_NATIVE_GFX12_MAX_LDS_BYTES || !table) return false;
+    const uint32_t params[3] = {width, height, base};
+    std::memcpy(table + GM_NATIVE_STAGE_TABLE_IMAGEBLOCK_BASE, params, sizeof(params));
+    item.dynamicLdsBytes = static_cast<uint32_t>(end) - item.imageblockBase;
+    return true;
+}
+
 NSError *resolve_indirect_thread_dispatches(std::vector<ComputeDispatchItem> &dispatches) {
     for (auto it = dispatches.begin(); it != dispatches.end();) {
         ComputeDispatchItem &item = *it;
@@ -45,6 +58,8 @@ NSError *resolve_indirect_thread_dispatches(std::vector<ComputeDispatchItem> &di
             std::memcpy(item.imageTableCpu + GM_NATIVE_STAGE_TABLE_GRID_SIZE_BASE, item.grid,
                         sizeof(item.grid));
         }
+        if (!place_imageblock(item, item.imageTableCpu))
+            return make_native_objc_error(5, @"the imageblock does not fit into threadgroup memory");
         item.indirectThreads = nil;
         ++it;
     }

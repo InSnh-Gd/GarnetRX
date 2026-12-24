@@ -261,9 +261,23 @@ int main(int argc, const char *argv[]) {
             missing.functionType = fragment.functionType;
             missing.bitcodeData = ((id (*)(id, SEL))objc_msgSend)(fragment, sel_registerName("bitcodeData"));
             render.fragmentFunction = (id)missing;
-            renderInfo = renderPipeline.reflection;
+            MTLRenderPipelineReflection *stale = renderPipeline.reflection;
+            renderInfo = stale;
             renderPipeline = [device newRenderPipelineStateWithDescriptor:render options:options reflection:&renderInfo error:&error];
-            if (renderPipeline || renderInfo || !error) fail(@"render missing reflection did not fail and clear output");
+            // A driver may rebuild the reflection from the bitcode, which has every binding
+            // but not the members of the structures.
+            if (renderPipeline) {
+                if (renderInfo == stale) fail(@"render missing reflection returned the previous object");
+                if (error || renderInfo.vertexBindings.count != 1 || renderInfo.fragmentBindings.count != 2)
+                    fail(@"rebuilt render reflection lacks bindings");
+                id<MTLBufferBinding> params = (id)binding(renderInfo.vertexBindings, MTLBindingTypeBuffer, 1, @"params");
+                if (params.bufferDataSize != 32 || params.bufferAlignment != 16 || params.access != MTLBindingAccessReadOnly)
+                    fail(@"rebuilt render reflection has a wrong buffer layout");
+                binding(renderInfo.fragmentBindings, MTLBindingTypeTexture, 4, @"image");
+                binding(renderInfo.fragmentBindings, MTLBindingTypeSampler, 2, @"sampling");
+            } else if (renderInfo || !error) {
+                fail(@"render missing reflection did not fail and clear output");
+            }
             puts("REFLECTION_MISSING_DATA_PASS");
         }
         checkLayouts(device, argc == 3 ? @(argv[2]) : nil);
