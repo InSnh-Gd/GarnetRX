@@ -1048,7 +1048,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     if (!gm::native::mesh::validate_mesh_object_pipeline_desc(objIn, verr) ||
         (gFrag && !gm::native::render_detail::color_inputs_bindable(
                       fragNir0.meta.fb_fetch_mask, [descriptor performSelector:@selector(colorAttachments)],
-                      false, verr))) {
+                      verr))) {
         if (objNir.nir) ralloc_free(objNir.nir);
         ralloc_free(meshNir0.nir);
         if (meshNir1.nir) ralloc_free(meshNir1.nir);

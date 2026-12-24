@@ -2711,13 +2711,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     fsStCache.reset();
                 }
                 /* An indirect command buffer may bring its own pipeline. */
-                const uint32_t colorFetch = rd.meshPipeline ? [rd.meshPipeline gmGfxPipelineState].ps_color_fetch_mask
-                                            : rd.pipeline   ? [rd.pipeline gmGfxPipelineState].ps_color_fetch_mask : 0u;
+                uint32_t colorFetch = rd.meshPipeline ? [rd.meshPipeline gmGfxPipelineState].ps_color_fetch_mask
+                                      : rd.pipeline   ? [rd.pipeline gmGfxPipelineState].ps_color_fetch_mask : 0u;
+                if (rd.icb && ![rd.icb->icb gmInheritPipelineState])
+                    colorFetch = gm::native::mtl::render_icb_color_fetch_mask(*core);
                 if (colorFetch != 0u) {
-                    if (rd.icb) {
-                        return gm::native::mtl::make_native_objc_error(
-                            5, @"UNSUPPORTED: a fragment function reads [[color(n)]] in an indirect command buffer");
-                    }
                     /* The colors of earlier draws leave the color cache before this draw reads them. */
                     gm::native::NativeGfxDrawCall flush;
                     flush.kind = gm::native::NativeGfxDrawKind::Barrier;
@@ -2776,7 +2774,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         icall.has_blend_constants = rd.hasBlendConstants;
                         std::memcpy(icall.blend_constants, rd.blendConstants, sizeof(rd.blendConstants));
                         gm::native::mtl::bind_render_icb_prepare(core, rd, drawMask, heapVal,
-                                                                 zeroPageVA, ampId, icbBuffers, icall);
+                                                                 zeroPageVA, ampId, colors, binding,
+                                                                 layerOff, icbBuffers, icall);
                         pools->scratchMainDraws.push_back(std::move(icall));
                     }
                     dirtyTracker.reset();

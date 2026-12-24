@@ -1409,6 +1409,20 @@ void test_expanded_slot_matches_normal_draw() {
         EXPECT(build_gfx_icb_state_block(live, pso, &baked, raster, ds, blends, block),
                "state block");
 
+        /* Commands of one execution may overlap: a pipeline that reads its color targets flushes
+         * the color cache in every command, so its barrier is part of the copied state. */
+        gm_native_gfx_pipeline_state_t fetching = pso;
+        fetching.ps_color_fetch_mask = 1u;
+        GfxIcbStateBlock fetch;
+        EXPECT(build_gfx_icb_state_block(live, fetching, nullptr, raster, ds, blends, fetch),
+               "fetching state block");
+        bool flushes = false;
+        for (size_t at = 0; at + 1u < fetch.dwords.size(); ++at)
+            flushes = flushes || (((fetch.dwords[at] >> 8) & 0xFFu) == GM_NATIVE_PM4_OP_EVENT_WRITE &&
+                                  (fetch.dwords[at + 1u] & 0x3Fu) == GM_NATIVE_EVENT_CACHE_FLUSH_AND_INV);
+        EXPECT(flushes && fetch.barrier_dw == 0u && fetch.state_dw == fetch.dwords.size(),
+               "color flush in every command");
+
         NativeIcbRenderPsoMirror entry = make_valid_render_pso(false, 2u, 2u);
         entry.flags = NATIVE_ICB_RPSO_VALID | NATIVE_ICB_RPSO_HAS_PS |
                       (block.post_draw_bop ? NATIVE_ICB_RPSO_POST_DRAW_BOP : 0u);
