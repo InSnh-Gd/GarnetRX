@@ -28,10 +28,7 @@ struct OpenCoreAssistantView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(
-                title: L10n.text(.ocTitle, lang),
-                subtitle: L10n.text(.ocSubtitle, lang)
-            ) {
+            PageHeader(title: L10n.text(.ocTitle, lang)) {
                 Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
                     .disabled(model.isBusy)
             }
@@ -154,8 +151,8 @@ struct OpenCoreAssistantView: View {
                     model.markOCModeEditedByUser()
                 }
             )) {
-                Text(OpenCoreMode.full.displayName).tag(OpenCoreMode.full)
-                Text(OpenCoreMode.modeSmall.displayName).tag(OpenCoreMode.modeSmall)
+                Text(L10n.ocMode(.full, lang)).tag(OpenCoreMode.full)
+                Text(L10n.ocMode(.modeSmall, lang)).tag(OpenCoreMode.modeSmall)
             }
             .pickerStyle(.segmented)
 
@@ -166,8 +163,8 @@ struct OpenCoreAssistantView: View {
                     model.markAMFIModeEditedByUser()
                 }
             )) {
-                Text(OpenCoreAMFIMode.anchor.displayName).tag(OpenCoreAMFIMode.anchor)
-                Text(OpenCoreAMFIMode.legacy.displayName).tag(OpenCoreAMFIMode.legacy)
+                Text(L10n.amfiMode(.anchor, lang)).tag(OpenCoreAMFIMode.anchor)
+                Text(L10n.amfiMode(.legacy, lang)).tag(OpenCoreAMFIMode.legacy)
             }
             .pickerStyle(.segmented)
 
@@ -291,7 +288,7 @@ struct OpenCoreAssistantView: View {
             if let res = model.ocConfigureResult {
                 VStack(alignment: .leading, spacing: 6) {
                     Label(
-                        L10n.format(.ocUpdatedConfig, lang, URL(fileURLWithPath: res.configPath).lastPathComponent, res.mode.displayName, res.installMode == .bootkc ? L10n.text(.commonFullSIPBootKC, lang) : L10n.text(.commonAuxKC, lang)),
+                        L10n.format(.ocUpdatedConfig, lang, URL(fileURLWithPath: res.configPath).lastPathComponent, L10n.ocMode(res.mode, lang), res.installMode == .bootkc ? L10n.text(.commonFullSIPBootKC, lang) : L10n.text(.commonAuxKC, lang)),
                         systemImage: "checkmark.circle.fill"
                     )
                     .font(.caption)
@@ -402,21 +399,13 @@ struct OpenCoreAssistantView: View {
 
     private var bootDisplayFlagsSection: some View {
         Section {
-            Text(L10n.text(.ocBootDisplayFlagsNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle(L10n.text(.ocMultiDisplay, lang), isOn: Binding(
-                    get: { model.multiDisplayEnabled },
-                    set: { newValue in
-                        toggleMultiDisplayOneClick(enabled: newValue)
-                    }
-                ))
-                Text(L10n.text(.ocMultiDisplayNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
+            Toggle(L10n.text(.ocMultiDisplay, lang), isOn: Binding(
+                get: { model.multiDisplayEnabled },
+                set: { newValue in
+                    toggleMultiDisplayOneClick(enabled: newValue)
+                }
+            ))
+            .help(L10n.text(.ocMultiDisplayNote, lang))
 
             if let st = model.runtimeStatus {
                 LabeledContent(L10n.text(.dispConnectedDisplays, lang)) {
@@ -456,21 +445,17 @@ struct OpenCoreAssistantView: View {
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 2) {
-                Toggle(L10n.text(.ocHdrEnabled, lang), isOn: Binding(
-                    get: { model.displayOptions.hdrEnabled },
-                    set: { newValue in
-                        model.displayOptions.hdrEnabled = newValue
-                        if newValue && model.displayOptions.linkBpcCap < 10 {
-                            model.displayOptions.linkBpcCap = 10
-                        }
-                        model.markDisplayOptionsEdited()
+            Toggle(L10n.text(.ocHdrEnabled, lang), isOn: Binding(
+                get: { model.displayOptions.hdrEnabled },
+                set: { newValue in
+                    model.displayOptions.hdrEnabled = newValue
+                    if newValue && model.displayOptions.linkBpcCap < 10 {
+                        model.displayOptions.linkBpcCap = 10
                     }
-                ))
-                Text(L10n.text(.ocHdrEnabledNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
+                    model.markDisplayOptionsEdited()
+                }
+            ))
+            .help(L10n.text(.ocHdrEnabledNote, lang))
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -495,10 +480,6 @@ struct OpenCoreAssistantView: View {
                     }
                     Spacer()
                 }
-
-                Text(L10n.text(.dispBootFlagsNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
             }
 
             Picker(L10n.text(.ocVrr, lang), selection: Binding(
@@ -532,75 +513,55 @@ struct OpenCoreAssistantView: View {
                     }
                     .pickerStyle(.segmented)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Toggle(L10n.text(.ocHighRefreshSynth, lang), isOn: Binding(
-                            get: { model.displayOptions.highRefreshSynth },
-                            set: { newValue in
-                                model.displayOptions.highRefreshSynth = newValue
-                                model.markDisplayOptionsEdited()
-                            }
-                        ))
-                        Text(L10n.text(.ocHighRefreshSynthNote, lang))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Toggle(L10n.text(.ocHidpi, lang), isOn: Binding(
-                            get: { model.displayOptions.hidpiScaler },
-                            set: { newValue in
-                                model.displayOptions.hidpiScaler = newValue
-                                model.markDisplayOptionsEdited()
-                            }
-                        ))
-                        Text(L10n.text(.ocHidpiNote, lang))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Toggle(L10n.text(.ocUhbr, lang), isOn: Binding(
-                            get: { model.displayOptions.dpUhbr },
-                            set: { newValue in
-                                model.displayOptions.dpUhbr = newValue
-                                model.markDisplayOptionsEdited()
-                            }
-                        ))
-                        Text(L10n.text(.ocUhbrNote, lang))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Toggle(L10n.text(.ocHdmiFrl, lang), isOn: Binding(
-                            get: { model.displayOptions.hdmiFrlOptIn },
-                            set: { newValue in
-                                model.displayOptions.hdmiFrlOptIn = newValue
-                                model.markDisplayOptionsEdited()
-                            }
-                        ))
-                        Text(L10n.text(.ocHdmiFrlNote, lang))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Picker(L10n.text(.ocHdrSliderBridge, lang), selection: Binding(
-                            get: { model.displayOptions.hdrSliderMode },
-                            set: { newValue in
-                                model.displayOptions.hdrSliderMode = newValue
-                                model.markDisplayOptionsEdited()
-                            }
-                        )) {
-                            Text(L10n.text(.ocHdrSliderOff, lang)).tag(0)
-                            Text(L10n.text(.ocHdrSliderAuto, lang)).tag(1)
-                            Text(L10n.text(.ocHdrSliderForce, lang)).tag(2)
+                    Toggle(L10n.text(.ocHighRefreshSynth, lang), isOn: Binding(
+                        get: { model.displayOptions.highRefreshSynth },
+                        set: { newValue in
+                            model.displayOptions.highRefreshSynth = newValue
+                            model.markDisplayOptionsEdited()
                         }
-                        .pickerStyle(.segmented)
-                        Text(L10n.text(.ocHdrSliderNote, lang))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                    ))
+                    .help(L10n.text(.ocHighRefreshSynthNote, lang))
+
+                    Toggle(L10n.text(.ocHidpi, lang), isOn: Binding(
+                        get: { model.displayOptions.hidpiScaler },
+                        set: { newValue in
+                            model.displayOptions.hidpiScaler = newValue
+                            model.markDisplayOptionsEdited()
+                        }
+                    ))
+                    .help(L10n.text(.ocHidpiNote, lang))
+
+                    Toggle(L10n.text(.ocUhbr, lang), isOn: Binding(
+                        get: { model.displayOptions.dpUhbr },
+                        set: { newValue in
+                            model.displayOptions.dpUhbr = newValue
+                            model.markDisplayOptionsEdited()
+                        }
+                    ))
+                    .help(L10n.text(.ocUhbrNote, lang))
+
+                    Toggle(L10n.text(.ocHdmiFrl, lang), isOn: Binding(
+                        get: { model.displayOptions.hdmiFrlOptIn },
+                        set: { newValue in
+                            model.displayOptions.hdmiFrlOptIn = newValue
+                            model.markDisplayOptionsEdited()
+                        }
+                    ))
+                    .help(L10n.text(.ocHdmiFrlNote, lang))
+
+                    Picker(L10n.text(.ocHdrSliderBridge, lang), selection: Binding(
+                        get: { model.displayOptions.hdrSliderMode },
+                        set: { newValue in
+                            model.displayOptions.hdrSliderMode = newValue
+                            model.markDisplayOptionsEdited()
+                        }
+                    )) {
+                        Text(L10n.text(.ocHdrSliderOff, lang)).tag(0)
+                        Text(L10n.text(.ocHdrSliderAuto, lang)).tag(1)
+                        Text(L10n.text(.ocHdrSliderForce, lang)).tag(2)
                     }
+                    .pickerStyle(.segmented)
+                    .help(L10n.text(.ocHdrSliderNote, lang))
                 }
                 .padding(.top, 6)
             }
@@ -633,10 +594,6 @@ struct OpenCoreAssistantView: View {
                     .font(.caption)
                     .foregroundColor(.red)
             }
-
-            Text(L10n.text(.ocDisplayFooter, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
         } header: {
             Text(L10n.text(.ocBootDisplayFlags, lang))
         }
@@ -646,49 +603,33 @@ struct OpenCoreAssistantView: View {
 
     private var bootPowerFlagsSection: some View {
         Section {
-            Text(L10n.text(.ocBootPowerFlagsNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
+            Toggle(L10n.text(.ocGfxOff, lang), isOn: Binding(
+                get: { model.powerOptions.idleGpuSleep },
+                set: { newValue in
+                    model.powerOptions.idleGpuSleep = newValue
+                    model.markPowerOptionsEdited()
+                }
+            ))
+            .help(L10n.text(.ocGfxOffNote, lang))
 
-            VStack(alignment: .leading, spacing: 2) {
-                Toggle(L10n.text(.ocGfxOff, lang), isOn: Binding(
-                    get: { model.powerOptions.idleGpuSleep },
-                    set: { newValue in
-                        model.powerOptions.idleGpuSleep = newValue
-                        model.markPowerOptionsEdited()
-                    }
-                ))
-                Text(L10n.text(.ocGfxOffNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
+            Toggle(L10n.text(.ocDmub, lang), isOn: Binding(
+                get: { model.powerOptions.displayPowerFirmware },
+                set: { newValue in
+                    model.powerOptions.displayPowerFirmware = newValue
+                    if !newValue { model.powerOptions.highRefreshMemorySaving = false }
+                    model.markPowerOptionsEdited()
+                }
+            ))
+            .help(L10n.text(.ocDmubNote, lang))
 
-            VStack(alignment: .leading, spacing: 2) {
-                Toggle(L10n.text(.ocDmub, lang), isOn: Binding(
-                    get: { model.powerOptions.displayPowerFirmware },
-                    set: { newValue in
-                        model.powerOptions.displayPowerFirmware = newValue
-                        if !newValue { model.powerOptions.highRefreshMemorySaving = false }
-                        model.markPowerOptionsEdited()
-                    }
-                ))
-                Text(L10n.text(.ocDmubNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Toggle(L10n.text(.ocS3, lang), isOn: Binding(
-                    get: { model.powerOptions.acpiS3Sleep },
-                    set: { newValue in
-                        model.powerOptions.acpiS3Sleep = newValue
-                        model.markPowerOptionsEdited()
-                    }
-                ))
-                Text(L10n.text(.ocS3Note, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
+            Toggle(L10n.text(.ocS3, lang), isOn: Binding(
+                get: { model.powerOptions.acpiS3Sleep },
+                set: { newValue in
+                    model.powerOptions.acpiS3Sleep = newValue
+                    model.markPowerOptionsEdited()
+                }
+            ))
+            .help(L10n.text(.ocS3Note, lang))
 
             DisclosureGroup(L10n.text(.ocExperimentalPower, lang), isExpanded: $showExperimentalPower) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -711,18 +652,14 @@ struct OpenCoreAssistantView: View {
                             .foregroundColor(.secondary)
                     }
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Toggle(L10n.text(.ocRunPM, lang), isOn: Binding(
-                            get: { model.powerOptions.runtimePM },
-                            set: { newValue in
-                                model.powerOptions.runtimePM = newValue
-                                model.markPowerOptionsEdited()
-                            }
-                        ))
-                        Text(L10n.text(.ocRunPMNote, lang))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
+                    Toggle(L10n.text(.ocRunPM, lang), isOn: Binding(
+                        get: { model.powerOptions.runtimePM },
+                        set: { newValue in
+                            model.powerOptions.runtimePM = newValue
+                            model.markPowerOptionsEdited()
+                        }
+                    ))
+                    .help(L10n.text(.ocRunPMNote, lang))
                 }
                 .padding(.top, 6)
             }
@@ -755,10 +692,6 @@ struct OpenCoreAssistantView: View {
                     .font(.caption)
                     .foregroundColor(.red)
             }
-
-            Text(L10n.text(.ocPowerFooter, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
         } header: {
             Text(L10n.text(.ocBootPowerFlags, lang))
         }
@@ -806,7 +739,7 @@ struct OpenCoreAssistantView: View {
                                 ),
                                 forType: .string
                             )
-                            copiedBanner = L10n.format(.ocCopiedSnippet, lang, model.selectedOCMode.displayName, model.selectedInstallMode == .bootkc ? L10n.text(.commonFullSIPBootKC, lang) : L10n.text(.commonAuxKC, lang))
+                            copiedBanner = L10n.format(.ocCopiedSnippet, lang, L10n.ocMode(model.selectedOCMode, lang), model.selectedInstallMode == .bootkc ? L10n.text(.commonFullSIPBootKC, lang) : L10n.text(.commonAuxKC, lang))
                         }
                         if let copiedBanner {
                             Text(copiedBanner).font(.caption).foregroundColor(.green)
@@ -853,7 +786,7 @@ struct OpenCoreAssistantView: View {
             HStack {
                 Label(
                     rep.valid
-                        ? L10n.format(.ocValidationMatches, lang, rep.mode.displayName, rep.installMode == .bootkc ? L10n.text(.commonFullSIPBootKC, lang) : L10n.text(.commonAuxKC, lang))
+                        ? L10n.format(.ocValidationMatches, lang, L10n.ocMode(rep.mode, lang), rep.installMode == .bootkc ? L10n.text(.commonFullSIPBootKC, lang) : L10n.text(.commonAuxKC, lang))
                         : L10n.format(.ocValidationIssues, lang, rep.errorCount, rep.warnCount),
                     systemImage: rep.valid ? "checkmark.seal.fill" : "xmark.octagon.fill"
                 )

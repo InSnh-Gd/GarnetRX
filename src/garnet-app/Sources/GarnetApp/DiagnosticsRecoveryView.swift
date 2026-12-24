@@ -17,10 +17,7 @@ struct DiagnosticsRecoveryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(
-                title: L10n.text(.diagTitle, lang),
-                subtitle: L10n.text(.diagSubtitle, lang)
-            ) {
+            PageHeader(title: L10n.text(.diagTitle, lang)) {
                 Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
                     .disabled(model.isBusy)
             }

@@ -26,10 +26,7 @@ struct CoolingPowerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(
-                title: L10n.text(.coolTitle, lang),
-                subtitle: L10n.text(.coolSubtitle, lang)
-            ) {
+            PageHeader(title: L10n.text(.coolTitle, lang)) {
                 Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
                     .disabled(model.isBusy)
             }
@@ -81,7 +78,7 @@ struct CoolingPowerView: View {
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                 GridRow {
                     Text(L10n.text(.coolMode, lang)).bold()
-                    Text(fan.modeDisplayLabel)
+                    Text(L10n.fanMode(fan, lang))
                         .foregroundColor(fan.overrideActive ? .orange : (fan.allowed ? .primary : .secondary))
                     Text(L10n.text(.coolCurrentSpeed, lang)).bold()
                     Text("\(fan.fanRPM.map { "\($0) RPM" } ?? L10n.text(.commonNotApplicable, lang)) (\(fan.fanPWMPct.map { "\($0)%" } ?? L10n.text(.commonNotApplicable, lang)))")
@@ -138,13 +135,9 @@ struct CoolingPowerView: View {
             }
 
             if fan.allowed || (fan.od?.available == true) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Toggle(L10n.text(.coolPersistToggle, lang), isOn: $model.persistFanSettingsAcrossReboots)
-                        .disabled(model.isBusy)
-                    Text(L10n.text(.coolPersistNote, lang))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
+                Toggle(L10n.text(.coolPersistToggle, lang), isOn: $model.persistFanSettingsAcrossReboots)
+                    .disabled(model.isBusy)
+                    .help(L10n.text(.coolPersistNote, lang))
             }
 
             if let od = fan.od, od.available {
@@ -435,9 +428,11 @@ struct CoolingPowerView: View {
 
                 if od.allowed || od.pptAllowed {
                     HStack {
-                        Text(L10n.format(.coolS3Reapply, lang, od.s3ReapplyCount))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                        if od.s3ReapplyCount > 0 {
+                            Text(L10n.format(.coolS3Reapply, lang, od.s3ReapplyCount))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                         Spacer()
                         Button(L10n.text(.coolResetStock, lang)) {
                             fanSliderInitialized = false

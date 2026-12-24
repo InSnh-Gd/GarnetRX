@@ -15,10 +15,7 @@ struct DisplayView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(
-                title: L10n.text(.dispTitle, lang),
-                subtitle: L10n.text(.dispSubtitle, lang)
-            ) {
+            PageHeader(title: L10n.text(.dispTitle, lang)) {
                 Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
                     .disabled(model.isBusy)
             }
@@ -95,10 +92,6 @@ struct DisplayView: View {
                         .foregroundColor(model.displayRotationFailed ? .red : .green)
                         .textSelection(.enabled)
                 }
-
-                Text(L10n.text(.dispRotationNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
             }
         } header: {
             Text(L10n.text(.dispRotationTitle, lang))

@@ -913,6 +913,118 @@ enum L10n {
     static func format(_ key: L10nKey, _ language: ResolvedAppLanguage, _ args: CVarArg...) -> String {
         String(format: text(key, language), arguments: args)
     }
+
+    static func ocMode(_ mode: OpenCoreMode, _ language: ResolvedAppLanguage) -> String {
+        guard language == .simplifiedChinese else { return mode.displayName }
+        switch mode {
+        case .full: return "Full-BAR（8/16/32 GiB）"
+        case .modeSmall: return "256 MiB Small-BAR"
+        }
+    }
+
+    static func amfiMode(_ mode: OpenCoreAMFIMode, _ language: ResolvedAppLanguage) -> String {
+        guard language == .simplifiedChinese else { return mode.displayName }
+        switch mode {
+        case .anchor: return "AMFIAnchor（开启 AMFI）"
+        case .legacy: return "旧版（amfi=0x80）"
+        }
+    }
+
+    static func amfiState(_ state: AMFISecurityState, _ language: ResolvedAppLanguage) -> String {
+        guard language == .simplifiedChinese else { return state.displayName }
+        switch state {
+        case .enabledViaAMFIAnchor: return "已开启（AMFIAnchor）"
+        case .disabledViaBootArg: return "已关闭（amfi=0x80）"
+        case .enabledWithoutAnchor: return "已开启（无信任锚）"
+        }
+    }
+
+    static func authenticatedRoot(_ state: AuthenticatedRootState, _ language: ResolvedAppLanguage) -> String {
+        guard language == .simplifiedChinese else { return state.displayName }
+        switch state {
+        case .sealed: return "系统卷已密封（SSV）"
+        case .unauthenticated: return "未验证（0x0800）"
+        case .unknown: return "未知"
+        }
+    }
+
+    static func sipState(_ state: SIPKextFsState, csrHex: String?, _ language: ResolvedAppLanguage) -> String {
+        guard language == .simplifiedChinese else { return state.displayName(csrHex: csrHex) }
+        switch state {
+        case .fullSIP: return "0x0000 完整 SIP"
+        case .minimalAuxKC: return "0x0003 最小 AuxKC"
+        case .legacyAuxKC: return "0x0803 旧版 AuxKC"
+        case .custom: return "\(csrHex ?? "自定义") 自定义 SIP"
+        case .unknown: return "未知"
+        }
+    }
+
+    static func powerBadge(_ badge: String, _ language: ResolvedAppLanguage) -> String {
+        guard language == .simplifiedChinese else { return badge }
+        switch badge {
+        case "Active": return "已启用"
+        case "Sleeping": return "休眠中"
+        case "Waking": return "唤醒中"
+        case "Suspended": return "已挂起"
+        case "Off": return "关闭"
+        case "Not needed": return "无需启用"
+        case "Blocked": return "已阻止"
+        case "Refused": return "已拒绝"
+        case "Faulted": return "异常"
+        case "Fallback": return "已回退"
+        case "Quarantined": return "已隔离"
+        default: return badge
+        }
+    }
+
+    static func wsiMode(_ mode: VulkanWSIPresentMode, _ language: ResolvedAppLanguage) -> String {
+        guard language == .simplifiedChinese else { return mode.displayName }
+        switch mode {
+        case .auto: return "自动（推荐）"
+        case .iosurface: return "Direct IOSurface（零拷贝）"
+        case .metal: return "Metal Blit（兼容）"
+        case .vramShadow: return "VRAM Shadow（旧别名）"
+        }
+    }
+
+    static func fxUpscaler(_ backend: FXUpscalerBackend, _ language: ResolvedAppLanguage) -> String {
+        guard language == .simplifiedChinese else { return backend.displayName }
+        switch backend {
+        case .auto: return "自动"
+        case .fsr3: return "FSR 3.1"
+        case .apple: return "Apple"
+        case .off: return "关闭"
+        }
+    }
+
+    static func fxFrameGen(_ backend: FXFrameGenBackend, _ language: ResolvedAppLanguage) -> String {
+        guard language == .simplifiedChinese else { return backend.displayName }
+        switch backend {
+        case .auto: return "自动"
+        case .fsr3: return "内置 FSR 3.1"
+        case .mlfg: return "内置 WMMA 帧生成"
+        case .plugin: return "外部插件"
+        case .off: return "关闭"
+        }
+    }
+
+    static func fanMode(_ fan: GarnetFanSnapshot, _ language: ResolvedAppLanguage) -> String {
+        guard language == .simplifiedChinese else { return fan.modeDisplayLabel }
+        if !fan.allowed {
+            if let r = fan.reason, !r.isEmpty, r != "ok", r != "none" {
+                return "只读（\(r)）"
+            }
+            return "只读"
+        }
+        if fan.overrideActive || fan.mode == "override" {
+            return "手动下限"
+        }
+        switch GarnetFanMode.from(name: fan.mode) {
+        case .auto: return "自动"
+        case .override: return "手动下限"
+        default: return fan.modeDisplayLabel
+        }
+    }
 }
 
 extension L10nKey {
@@ -1044,10 +1156,10 @@ extension L10nKey {
         case .coolTargetSpeed: return "Target Speed:"
         case .coolApplyFanSpeed: return "Apply Fan Speed"
         case .coolRestoreAuto: return "Restore Auto"
-        case .coolManualFloorNote: return "Manual speed sets a minimum floor. The GPU still ramps to 100% under high temperatures."
-        case .coolManualUnavailable: return "Manual fan control is unavailable (%1$@). Monitoring stays active."
-        case .coolPersistToggle: return "Save fan and power changes across reboots"
-        case .coolPersistNote: return "Stores custom curves, Zero-RPM, the fan floor, and the power limit in /Library/Application Support/Garnet/tuning-profile.json and installs the com.garnet.fan-profile boot daemon. The driver restores these settings after sleep."
+        case .coolManualFloorNote: return "Sets a minimum fan floor; the GPU still ramps up under load."
+        case .coolManualUnavailable: return "Manual fan control unavailable (%1$@)."
+        case .coolPersistToggle: return "Restore fan and power settings on boot"
+        case .coolPersistNote: return "Saves fan curve, Zero-RPM, fan floor, and power limit for boot and sleep/wake."
         case .coolCurvePower: return "Fan Curve & Power Limit"
         case .coolCurveLabel: return "5-Point Fan Curve (%1$d to %2$d °C, %3$d%% to %4$d%%)"
         case .coolCurvePlaceholder: return "40:25,55:35,70:55,80:75,90:100"
@@ -1095,12 +1207,12 @@ extension L10nKey {
         case .dispDisplayLabel: return "Display %1$d%2$@ · %3$d × %4$d · %5$d°"
         case .dispMainTag: return " (main)"
         case .dispHdrTitle: return "HDR10 Reference White"
-        case .dispHdrNote: return "Sets SDR desktop white luminance in HDR10 mode with a soft highlight roll-off to panel peak. Auto (203 nits) uses the hardware bypass."
+        case .dispHdrNote: return "SDR desktop brightness in HDR10. Auto (203 nits) is hardware default."
         case .dispApplyLive: return "Apply Live"
         case .dispAutoNits: return "Auto (203 nits)"
         case .dispNits: return "%1$d nits"
         case .dispBootFlagsTitle: return "Boot-Time Display Flags"
-        case .dispBootFlagsNote: return "HDR10, adaptive sync, color depth, and multi-display flags are OpenCore boot arguments. Edit them with the rest of your boot configuration."
+        case .dispBootFlagsNote: return "HDR10, VRR, color depth, and multi-display toggles live on the OpenCore page."
         case .dispOpenBootFlags: return "Open Boot-Time Display Flags"
         case .dispConnectedDisplays: return "Connected Displays"
         case .dispRotationApplied: return "Display %1$d set to %2$d° (observed %3$d°)."
@@ -1268,8 +1380,8 @@ extension L10nKey {
         case .instReleaseChannel: return "Release Channel"
         case .instStable: return "Stable"
         case .instCuttingEdge: return "Cutting Edge"
-        case .instStableNote: return "Stable tracks signed production releases and is recommended for daily use."
-        case .instCuttingEdgeNote: return "Cutting Edge tracks prerelease builds with newer features; changes later graduate to Stable."
+        case .instStableNote: return "Signed release builds for daily use."
+        case .instCuttingEdgeNote: return "Pre-release builds with experimental changes."
         case .instInstalledLabel: return "Installed:"
         case .instBundledLabel: return "Bundled:"
         case .instLatestKnown: return "Latest Known:"
@@ -1279,10 +1391,10 @@ extension L10nKey {
         case .instBundledTransition: return "Bundled payload vs installed: %1$@"
         case .instInstallUpgrade: return "Install & Upgrade"
         case .instBeforeMacOSUpdate: return "Before macOS Updates"
-        case .instBeforeUpdateBootKC: return "Switch OpenCore from Full-BAR to 256 MiB Small-BAR before installing a macOS update, and keep GarnetRecover.efi ready in case Apple changes kernel internals."
-        case .instBeforeUpdateAux: return "Before installing a macOS update, disable Garnet (garnet=0) and switch Full-BAR to 256 MiB Small-BAR in OpenCore, or restore your backup config first."
+        case .instBeforeUpdateBootKC: return "Switch to 256 MiB Small-BAR in OpenCore and keep GarnetRecover.efi ready before updating macOS."
+        case .instBeforeUpdateAux: return "Disable Garnet (garnet=0) and switch to 256 MiB Small-BAR, or restore your OpenCore backup, before updating macOS."
         case .instVulkanToggle: return "Install Vulkan driver (RADV)"
-        case .instVulkanNote: return "Includes native Vulkan support and the radv-app helper. Metal and OpenGL work either way."
+        case .instVulkanNote: return "Installs native RADV Vulkan and the radv-app helper."
         case .instNavi48Toggle: return "Enable experimental Navi 48 support"
         case .instAmfiWarning: return "Configure OpenCore before rebooting so macOS can trust Garnet's graphics bundle."
         case .instInstallMismatchBootKC: return "Loaded kext version mismatch (%1$@). Apply your Full SIP (BootKC) configuration on the OpenCore page and reboot."
@@ -1290,8 +1402,8 @@ extension L10nKey {
         case .instPreviewChanges: return "Preview Changes"
         case .instInstallOrUpgrade: return "Install or Upgrade…"
         case .instUninstallSection: return "Uninstall"
-        case .instUninstallNoteBootKC: return "Removes Garnet system files and firmware from this Mac. Use Restore OpenCore on the OpenCore page before rebooting to remove EFI kexts."
-        case .instUninstallNoteAux: return "Removes Garnet system files from this Mac and rebuilds the extension cache. Use Restore OpenCore on the OpenCore page before rebooting."
+        case .instUninstallNoteBootKC: return "Removes Garnet files and firmware from macOS. Run Restore OpenCore before rebooting."
+        case .instUninstallNoteAux: return "Removes Garnet files and rebuilds AuxKC. Run Restore OpenCore before rebooting."
         case .instRemoveDenylist: return "Also remove the saved app denylist"
         case .instPreviewUninstall: return "Preview Uninstall"
         case .instUninstallAction: return "Uninstall Garnet…"
@@ -1323,7 +1435,7 @@ extension L10nKey {
         case .mediaRegistering: return "Registering Garnet Video Decoder with macOS..."
 
         case .migSection: return "Pure BootKC Guided Migration"
-        case .migIntro: return "Migrates from legacy AuxKC to Full SIP Pure BootKC in three reboot-verified steps. Each step verifies SHA-256 digests, ESP rollback protection, and live driver state before changing OpenCore or SIP."
+        case .migIntro: return "Three reboot-verified steps from legacy AuxKC to Full SIP BootKC."
         case .migStateNotStarted: return "Not Started"
         case .migStateStaged: return "Step 1 Done (Reboot Pending)"
         case .migStatePurged: return "Step 2 Done (Reboot Pending)"
@@ -1380,16 +1492,16 @@ extension L10nKey {
         case .diagWatchdogParked: return "Parked (GPU acceleration paused)"
         case .diagWatchdogBypassed: return "Bypassed"
         case .diagResetWatchdog: return "Reset Boot Watchdog"
-        case .diagResetWatchdogNote: return "Resetting clears the failed-boot count and re-enables GPU acceleration. Reboot once so Garnet can load again."
+        case .diagResetWatchdogNote: return "Clears the failed-boot count and re-enables GPU acceleration on the next reboot."
         case .diagParkedTitle: return "Garnet is paused to prevent a boot loop"
-        case .diagParkedBody: return "Garnet paused GPU acceleration after %1$d incomplete boots. macOS is using a basic safe display so you can recover."
+        case .diagParkedBody: return "GPU acceleration paused after %1$d incomplete boots. macOS is running on safe display output."
         case .diagParkedReset: return "Reset Watchdog & Re-enable"
         case .diagExportSection: return "Export Diagnostics"
-        case .diagExportNote: return "Save a sanitized diagnostics archive with driver logs, display information, and system status. Personal paths and hardware IDs are scrubbed."
+        case .diagExportNote: return "Saves logs, display info, and status with personal paths and hardware IDs scrubbed."
         case .diagExportDesktop: return "Export to Desktop"
         case .diagSaveAs: return "Save As…"
         case .diagAuxKCSection: return "AuxKC Recovery"
-        case .diagAuxKCNote: return "After a macOS update clears AuxKC extensions, rebuild the extension cache here without reinstalling bundles or changing your EFI."
+        case .diagAuxKCNote: return "Rebuilds the AuxKC extension cache after a macOS update without touching EFI."
         case .diagCheckLayout: return "Check Layout"
         case .diagRebuildAux: return "Rebuild AuxKC…"
         case .diagActivityLog: return "Activity Log"
@@ -1402,9 +1514,9 @@ extension L10nKey {
         case .appsBundleField: return "Bundle ID or executable name (for example com.example.Game)"
         case .appsAddAppButton: return "Add App"
         case .appsProfiles: return "App Profiles"
-        case .appsNoProfiles: return "No app profiles yet. All apps use default rendering settings."
+        case .appsNoProfiles: return "No app profiles yet."
         case .appsLaunch: return "Launch"
-        case .appsDeleteProfile: return "Delete App Profile"
+        case .appsDeleteProfile: return "Delete"
         case .appsAsyncPso: return "Async PSO (Graphics Only)"
         case .appsAsyncPsoNote: return "Reduces shader stutter in games. Compute, CoreML, and MPS workloads stay synchronous."
         case .appsAfmf: return "AFMF Frame Generation"
@@ -1422,7 +1534,7 @@ extension L10nKey {
         case .appsDeleteTitle: return "Delete the app profile for %1$@?"
         case .appsDeleteMessage: return "This deletes the saved profile for %1$@ (%2$@) and removes its Async PSO, AFMF, frame rate cap, and Game Mode settings."
         case .appsDenylist: return "Metal App Denylist"
-        case .appsDenylistNote: return "Exclude apps from Garnet Metal acceleration if they crash or render incorrectly. WindowServer is always exempt."
+        case .appsDenylistNote: return "Exclude apps with crashes or glitches from Garnet Metal (WindowServer is exempt)."
         case .appsDenylistDrop: return "Drop an app here or choose one to exclude from Garnet Metal"
         case .appsExcludeApp: return "Exclude App"
         case .appsProcessField: return "Process name (for example AdobeIllustrator)"
@@ -1476,7 +1588,7 @@ extension L10nKey {
         case .vkOptOutDrop: return "Drop an app here or choose one to use MoltenVK"
         case .vkOptOutField: return "Bundle ID, app path, or executable name"
         case .vkAddOptOut: return "Add Opt-Out"
-        case .vkNoOptOut: return "No apps opted out. Compatible Vulkan apps use native RADV when routing is enabled."
+        case .vkNoOptOut: return "None."
         case .vkRemoveOptOut: return "Remove Opt-Out"
         case .vkInstalledAppsSection: return "Installed Vulkan Apps"
         case .vkScanApps: return "Scan Installed Apps"
@@ -1489,10 +1601,10 @@ extension L10nKey {
         case .glRoutingMode: return "Routing Mode"
         case .glWhitelistMode: return "Allowlist (Recommended)"
         case .glDenylistMode: return "Denylist (All Except Fallback)"
-        case .glWhitelistNote: return "Only built-in defaults (Minecraft, Blender) and apps on the allowlist below use Zink OpenGL 4.6."
-        case .glDenylistNote: return "All OpenGL apps use Zink OpenGL 4.6 unless they are listed under OpenGL 4.1 Fallback below."
+        case .glWhitelistNote: return "Only Minecraft, Blender, and listed apps use Zink OpenGL 4.6."
+        case .glDenylistNote: return "All OpenGL apps use Zink unless listed under OpenGL 4.1 Fallback."
         case .glLwjgl: return "Auto-configure Minecraft (LWJGL 3)"
-        case .glLwjglNote: return "Unlocks OpenGL 4.6 for Minecraft shaders and mods such as Sodium, Iris, and Distant Horizons while keeping your existing JVM flags intact."
+        case .glLwjglNote: return "Enables OpenGL 4.6 for shaders and mods (Sodium, Iris, Distant Horizons)."
         case .glCopyJvmArgs: return "Copy Minecraft JVM Args"
         case .glRunCheck: return "Run OpenGL Check"
         case .glVersion: return "Version: %1$@"
@@ -1533,13 +1645,13 @@ extension L10nKey {
         case .fxSaveOverride: return "Save Override"
         case .fxOverridePlugin: return "Override Plugin"
         case .fxUseGlobalFirst: return "Use Global / First Installed"
-        case .fxNoOverrides: return "No per-app overrides yet. All apps use the global defaults above."
+        case .fxNoOverrides: return "No per-app overrides."
         case .fxUpscalerSummary: return "Upscaler: %1$@ · FrameGen: %2$@%3$@"
         case .fxRemoveOverride: return "Remove Override"
         case .fxPluginsSection: return "External Plugins"
         case .fxPluginDrop: return "Drop a .garnetfx plugin or .dylib here to verify and install"
         case .fxImportPlugin: return "Import Plugin…"
-        case .fxNoPlugins: return "No external plugins installed. Built-in FSR 3.1 and Garnet frame generation are available without plugins."
+        case .fxNoPlugins: return "No external plugins installed (FSR 3.1 and frame generation are built in)."
         case .fxQuarantined: return "Quarantined"
         case .fxPluginVerified: return "Plugin verified."
         case .fxPluginCheckFailed: return "Check failed: %1$@"
@@ -1716,8 +1828,8 @@ extension L10nKey {
         case .techCheckFail: return "FAIL"
         case .techCheckSkip: return "SKIP"
         case .coolWaitingForGPU: return "Waiting for GPU fan status..."
-        case .instBootKCInstallNote: return "Loads Garnet from your OpenCore EFI so macOS can keep full SIP enabled for daily use. Filesystem protection only needs a temporary unlock during installation or removal."
-        case .instAuxInstallNote: return "Installs Garnet into macOS system extensions with a sealed system volume and partial SIP."
+        case .instBootKCInstallNote: return "Loads Garnet from EFI so macOS keeps Full SIP on."
+        case .instAuxInstallNote: return "Installs Garnet as a system extension with partial SIP."
         case .ocRestorePickMessage: return "Select your mounted EFI folder, OC folder, or config.plist to restore from backup or strip Garnet entries"
         case .ocMultiDisplayEnablePrompt: return "Enable Multi-Display"
         case .ocMultiDisplayDisablePrompt: return "Disable Multi-Display"

@@ -18,10 +18,7 @@ struct OverviewView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(
-                title: L10n.text(.ovTitle, lang),
-                subtitle: L10n.text(.ovSubtitle, lang)
-            ) {
+            PageHeader(title: L10n.text(.ovTitle, lang)) {
                 Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
                     .disabled(model.isBusy)
             }
@@ -190,12 +187,12 @@ struct OverviewView: View {
     private func powerManagementSection(_ st: RuntimeStatusReport) -> some View {
         Section {
             HStack(spacing: 12) {
-                Label(L10n.format(.ovIdleSleepBadge, lang, st.powerFeatures.gfxOffBadge), systemImage: "moon.zzz")
+                Label(L10n.format(.ovIdleSleepBadge, lang, powerBadgeLabel(st.powerFeatures.gfxOffBadge)), systemImage: "moon.zzz")
                     .font(.caption)
                     .foregroundColor(powerBadgeColor(st.powerFeatures.gfxOffBadge))
                 Text("·")
                     .foregroundColor(.secondary)
-                Label(L10n.format(.ovDisplayFirmwareBadge, lang, st.powerFeatures.dalDmubBadge), systemImage: "display")
+                Label(L10n.format(.ovDisplayFirmwareBadge, lang, powerBadgeLabel(st.powerFeatures.dalDmubBadge)), systemImage: "display")
                     .font(.caption)
                     .foregroundColor(powerBadgeColor(st.powerFeatures.dalDmubBadge))
                 Spacer()
@@ -206,21 +203,21 @@ struct OverviewView: View {
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                         GridRow {
                             Text(L10n.text(.ovGfxOff, lang)).bold()
-                            Text(st.powerFeatures.gfxOffBadge)
+                            Text(powerBadgeLabel(st.powerFeatures.gfxOffBadge))
                                 .foregroundColor(powerBadgeColor(st.powerFeatures.gfxOffBadge))
                             Text(gfxOffHint(st.powerFeatures.gfxOffBadge))
                                 .foregroundColor(.secondary)
                         }
                         GridRow {
                             Text(L10n.text(.ovDmub, lang)).bold()
-                            Text(st.powerFeatures.dalDmubBadge)
+                            Text(powerBadgeLabel(st.powerFeatures.dalDmubBadge))
                                 .foregroundColor(powerBadgeColor(st.powerFeatures.dalDmubBadge))
                             Text(dmubHint(st.powerFeatures.dalDmubBadge))
                                 .foregroundColor(.secondary)
                         }
                         GridRow {
                             Text(L10n.text(.ovSubVP, lang)).bold()
-                            Text(st.powerFeatures.subVPBadge)
+                            Text(powerBadgeLabel(st.powerFeatures.subVPBadge))
                                 .foregroundColor(powerBadgeColor(st.powerFeatures.subVPBadge))
                             Text(subVPHint(st.powerFeatures.subVPBadge))
                                 .foregroundColor(.secondary)
@@ -228,7 +225,7 @@ struct OverviewView: View {
                         if st.s3Telemetry.isAvailable {
                             GridRow {
                                 Text(L10n.text(.ovS3, lang)).bold()
-                                Text(st.s3Telemetry.badge)
+                                Text(powerBadgeLabel(st.s3Telemetry.badge))
                                     .foregroundColor(powerBadgeColor(st.s3Telemetry.badge))
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(st.s3Telemetry.summary)
@@ -241,7 +238,7 @@ struct OverviewView: View {
                         if st.runPmTelemetry.isAvailable {
                             GridRow {
                                 Text(L10n.text(.ovRunPM, lang)).bold()
-                                Text(st.runPmTelemetry.badge)
+                                Text(powerBadgeLabel(st.runPmTelemetry.badge))
                                     .foregroundColor(powerBadgeColor(st.runPmTelemetry.badge))
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(st.runPmTelemetry.summary)
@@ -256,8 +253,7 @@ struct OverviewView: View {
                                 Text(L10n.text(.ovPat, lang)).bold()
                                 Text(pat)
                                     .font(.system(.caption, design: .monospaced))
-                                Text(L10n.text(.ovPatNote, lang))
-                                    .foregroundColor(.secondary)
+                                    .gridCellColumns(2)
                             }
                         }
                     }
@@ -408,7 +404,7 @@ struct OverviewView: View {
             }
             GridRow {
                 Text(L10n.text(.techLblAmfiTrust, lang)).bold()
-                Text(st.securityPosture.amfiState.displayName)
+                Text(L10n.amfiState(st.securityPosture.amfiState, lang))
                     .foregroundColor(st.securityPosture.amfiState == .enabledViaAMFIAnchor ? .green : (st.amfiDisabledByBootArg ? .secondary : .orange))
                 Text(L10n.text(.techLblAmfiAnchorStatus, lang)).bold()
                 Text(st.amfiAnchorInstallStatus.map { "InstallStatus=\($0)" } ?? (st.amfiAnchorLoaded ? L10n.text(.techPresent, lang) : L10n.text(.commonNotLoaded, lang)))
@@ -416,10 +412,10 @@ struct OverviewView: View {
             }
             GridRow {
                 Text(L10n.text(.techLblAuthenticatedRoot, lang)).bold()
-                Text(st.securityPosture.authenticatedRootState.displayName)
+                Text(L10n.authenticatedRoot(st.securityPosture.authenticatedRootState, lang))
                     .foregroundColor(authenticatedRootColor(st.securityPosture.authenticatedRootState))
                 Text(L10n.text(.techLblSipPolicy, lang)).bold()
-                Text(st.securityPosture.sipKextFsState.displayName(csrHex: st.securityPosture.csrActiveConfigHex))
+                Text(L10n.sipState(st.securityPosture.sipKextFsState, csrHex: st.securityPosture.csrActiveConfigHex, lang))
                     .font(.system(.caption, design: .monospaced))
             }
             GridRow {
@@ -482,13 +478,13 @@ struct OverviewView: View {
         if let fan = st.fanStatus {
             let rpm = fan.fanRPM.map { "\($0) RPM" } ?? L10n.text(.commonNotApplicable, lang)
             let pwm = fan.fanPWMPct.map { "\($0)%" } ?? L10n.text(.commonNotApplicable, lang)
-            return "\(rpm) (\(pwm), \(fan.modeDisplayLabel))"
+            return "\(rpm) (\(pwm), \(L10n.fanMode(fan, lang)))"
         }
         return L10n.text(.commonUnavailable, lang)
     }
 
     private func securityLabel(_ st: RuntimeStatusReport) -> String {
-        let base = "\(st.securityPosture.authenticatedRootState.displayName) · \(st.securityPosture.amfiState.displayName)"
+        let base = "\(L10n.authenticatedRoot(st.securityPosture.authenticatedRootState, lang)) · \(L10n.amfiState(st.securityPosture.amfiState, lang))"
         if st.bootWatchdog.state == .parked {
             return base + L10n.text(.ovWatchdogParkedSuffix, lang)
         }
@@ -604,6 +600,10 @@ struct OverviewView: View {
         }
     }
 
+    private func powerBadgeLabel(_ badge: String) -> String {
+        L10n.powerBadge(badge, lang)
+    }
+
     private func powerBadgeColor(_ badge: String) -> Color {
         switch badge {
         case "Active": return .green
@@ -656,26 +656,28 @@ struct OverviewView: View {
     }
 }
 
-/// Shared page header: title, one-line subtitle, trailing actions.
+/// Shared page header: title, optional subtitle, trailing actions.
 struct PageHeader<Actions: View>: View {
     let title: String
-    let subtitle: String
+    var subtitle: String? = nil
     @ViewBuilder var actions: Actions
 
     var body: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(.title2).bold()
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
             }
             Spacer()
             actions
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 14)
+        .padding(.vertical, 12)
     }
 }
 

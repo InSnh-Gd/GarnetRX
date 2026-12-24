@@ -20,10 +20,7 @@ struct AppsMetalView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(
-                title: L10n.text(.appsTitle, lang),
-                subtitle: L10n.text(.appsSubtitle, lang)
-            ) {
+            PageHeader(title: L10n.text(.appsTitle, lang)) {
                 Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
                     .disabled(model.isBusy)
             }
@@ -77,10 +74,6 @@ struct AppsMetalView: View {
 
     private var addAppSection: some View {
         Section {
-            Text(L10n.text(.appsAddAppNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
-
             FileDropRow(
                 systemImage: "speedometer",
                 message: L10n.text(.appsDropMessage, lang),
@@ -260,85 +253,73 @@ private struct AppTuningProfileRow: View {
                 .disabled(disabled)
             }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Toggle(L10n.text(.appsAsyncPso, lang), isOn: Binding(
-                    get: { profile.asyncPSO },
+            Toggle(L10n.text(.appsAsyncPso, lang), isOn: Binding(
+                get: { profile.asyncPSO },
+                set: { next in
+                    var updated = profile
+                    updated.asyncPSO = next
+                    onUpdate(updated)
+                }
+            ))
+            .disabled(disabled)
+            .help(L10n.text(.appsAsyncPsoNote, lang))
+
+            HStack(spacing: 16) {
+                Toggle(isOn: Binding(
+                    get: { profile.experimentalAFMF },
                     set: { next in
                         var updated = profile
-                        updated.asyncPSO = next
+                        updated.experimentalAFMF = next
+                        onUpdate(updated)
+                    }
+                )) {
+                    HStack(spacing: 6) {
+                        Text(L10n.text(.appsAfmf, lang))
+                        Badge(text: L10n.text(.commonExperimental, lang), color: .orange)
+                    }
+                }
+                .disabled(disabled)
+
+                Toggle(L10n.text(.appsAdaptiveGuard, lang), isOn: Binding(
+                    get: { profile.afmfStrict },
+                    set: { next in
+                        var updated = profile
+                        updated.afmfStrict = next
+                        onUpdate(updated)
+                    }
+                ))
+                .disabled(disabled || !profile.experimentalAFMF)
+            }
+            .help(L10n.text(.appsAfmfNote, lang))
+
+            HStack(spacing: 16) {
+                Toggle(L10n.text(.appsGameMode, lang), isOn: Binding(
+                    get: { profile.gameMode == true },
+                    set: { next in
+                        var updated = profile
+                        updated.gameMode = next ? true : nil
                         onUpdate(updated)
                     }
                 ))
                 .disabled(disabled)
-                Text(L10n.text(.appsAsyncPsoNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 16) {
-                    Toggle(isOn: Binding(
-                        get: { profile.experimentalAFMF },
-                        set: { next in
-                            var updated = profile
-                            updated.experimentalAFMF = next
-                            onUpdate(updated)
-                        }
-                    )) {
-                        HStack(spacing: 6) {
-                            Text(L10n.text(.appsAfmf, lang))
-                            Badge(text: L10n.text(.commonExperimental, lang), color: .orange)
-                        }
+                Picker(L10n.text(.appsFrameRateCap, lang), selection: Binding<Int>(
+                    get: { AppColdCacheConfig.normalizeFpsCap(profile.fpsCap) ?? 0 },
+                    set: { next in
+                        var updated = profile
+                        updated.fpsCap = next > 0 ? next : nil
+                        onUpdate(updated)
                     }
-                    .disabled(disabled)
-
-                    Toggle(L10n.text(.appsAdaptiveGuard, lang), isOn: Binding(
-                        get: { profile.afmfStrict },
-                        set: { next in
-                            var updated = profile
-                            updated.afmfStrict = next
-                            onUpdate(updated)
-                        }
-                    ))
-                    .disabled(disabled || !profile.experimentalAFMF)
-                }
-                Text(L10n.text(.appsAfmfNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 16) {
-                    Toggle(L10n.text(.appsGameMode, lang), isOn: Binding(
-                        get: { profile.gameMode == true },
-                        set: { next in
-                            var updated = profile
-                            updated.gameMode = next ? true : nil
-                            onUpdate(updated)
-                        }
-                    ))
-                    .disabled(disabled)
-
-                    Picker(L10n.text(.appsFrameRateCap, lang), selection: Binding<Int>(
-                        get: { AppColdCacheConfig.normalizeFpsCap(profile.fpsCap) ?? 0 },
-                        set: { next in
-                            var updated = profile
-                            updated.fpsCap = next > 0 ? next : nil
-                            onUpdate(updated)
-                        }
-                    )) {
-                        Text(L10n.text(.appsUnlimited, lang)).tag(0)
-                        ForEach(fpsCapOptions(current: profile.fpsCap), id: \.self) { cap in
-                            Text(L10n.format(.appsFpsOption, lang, cap)).tag(cap)
-                        }
+                )) {
+                    Text(L10n.text(.appsUnlimited, lang)).tag(0)
+                    ForEach(fpsCapOptions(current: profile.fpsCap), id: \.self) { cap in
+                        Text(L10n.format(.appsFpsOption, lang, cap)).tag(cap)
                     }
-                    .frame(maxWidth: 230)
-                    .disabled(disabled)
                 }
-                Text(L10n.text(.appsGameModeNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                .frame(maxWidth: 230)
+                .disabled(disabled)
             }
+            .help(L10n.text(.appsGameModeNote, lang))
 
             DisclosureGroup(L10n.text(.appsTroubleshooting, lang)) {
                 VStack(alignment: .leading, spacing: 6) {
