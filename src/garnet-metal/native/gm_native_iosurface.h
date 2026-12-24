@@ -48,15 +48,15 @@ inline constexpr uint32_t kIosFourccNV12_420f = 0x34323066u; /* '420f' (NV12 ful
 inline constexpr uint32_t kIosFourccP010_x420 = 0x78343230u; /* 'x420' (P010 video range) */
 inline constexpr uint32_t kIosFourccP010_xf20 = 0x78663230u; /* 'xf20' (P010 full range) */
 
-/* Default-OFF opt-in gate for pure-native ioaccel_vram zero-copy.
- * WindowServer always returns false; non-WS requires GARNET_NATIVE_IOSURFACE_ZEROCOPY == "1". */
+/* Zero-copy IOSurface backing is on; GARNET_NATIVE_IOSURFACE_ZEROCOPY=0 selects the mirrored copy.
+ * WindowServer always returns false. */
 inline constexpr const char *kIosurfaceZeroCopyEnvVar = "GARNET_NATIVE_IOSURFACE_ZEROCOPY";
 
 inline bool native_iosurface_zerocopy_ready(bool is_windowserver, const char *env_override) {
     if (is_windowserver) {
         return false;
     }
-    return env_override && env_override[0] == '1' && env_override[1] == '\0';
+    return !(env_override && env_override[0] == '0' && env_override[1] == '\0');
 }
 
 /* Displayable FourCC whitelist for ioaccel_vram zero-copy scanout. */

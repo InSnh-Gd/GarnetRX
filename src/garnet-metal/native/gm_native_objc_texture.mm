@@ -478,7 +478,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         CFRetain(_iosurface);
         _hasIoSurface = YES;
 
-        /* Opt-in pure-native ioaccel_vram zero-copy path (default OFF; WS always OFF). */
+        /* Pure-native ioaccel_vram zero-copy path (WS always OFF). */
         if (zeroCopyOn && core->surfaceCtxReady &&
             _iosPlan.path == gm::native::IoSurfaceBackingPath::IoAccelVram &&
             iosDesc.iosurface_id != 0u) {
@@ -628,7 +628,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             }
         }
 
-        /* Opt-in host_import NoCopy fallback for multi-plane or unaligned/rejected-from-ioaccel
+        /* host_import NoCopy fallback for multi-plane or unaligned/rejected-from-ioaccel
          * IOSurfaces when not Rejected (e.g. ProtectedSurface), page-aligned, 256B/bpe aligned,
          * and <= 256 MiB. Uses transient kIOSurfaceLockReadOnly only while pinning pages. */
         if (zeroCopyOn && _hasIoSurface && _iosurface &&
