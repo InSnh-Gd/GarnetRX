@@ -266,6 +266,41 @@ uint8_t *mapped_contents(id buffer) {
     }
 }
 
+- (void)gmHostCopyFrom:(GarnetNativeIndirectCommandBuffer *)source
+                 range:(NSRange)range
+                    at:(NSUInteger)destinationIndex {
+    std::vector<uint8_t> bytes(_slotStrideBytes);
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        const NSUInteger from = range.location + i, to = destinationIndex + i;
+        std::fill(bytes.begin(), bytes.end(), 0);
+        bool present = false;
+        if ([source gmIsSparse]) {
+            present = [source gmSparseSlot:from into:bytes.data()];
+        } else if (const void *slot = [source gmCpuSlotAtIndex:from]) {
+            std::memcpy(bytes.data(), slot, _slotStrideBytes);
+            present = true;
+        }
+        if (_sparse) {
+            std::lock_guard<std::mutex> lock(_sparseMutex);
+            if (present) std::memcpy(_sparseSlots[static_cast<uint32_t>(to)].data(), bytes.data(),
+                                     _slotStrideBytes);
+            else _sparseSlots.erase(static_cast<uint32_t>(to));
+        } else if (void *slot = [self gmCpuSlotAtIndex:to]) {
+            std::memcpy(slot, bytes.data(), _slotStrideBytes);
+        }
+        [self gmSetRecordedDraw:[source gmRecordedDrawAtIndex:from] atIndex:to];
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
+- (BOOL)gmSparseSlot:(NSUInteger)index into:(void *)destination {
+    std::lock_guard<std::mutex> lock(_sparseMutex);
+    auto it = _sparseSlots.find(static_cast<uint32_t>(index));
+    if (it == _sparseSlots.end()) return NO;
+    std::memcpy(destination, it->second.data(), _slotStrideBytes);
+    return YES;
+}
+
 - (nullable void *)gmCpuSlotAtIndex:(NSUInteger)index {
     if (index >= _maxCommandCount) return nullptr;
     if (_sparse) {

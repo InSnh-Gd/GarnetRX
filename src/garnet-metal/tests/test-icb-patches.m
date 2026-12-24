@@ -99,8 +99,27 @@ int main(int argc, const char *argv[]) {
         [c1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1
               baseInstance:0];
 
-        static uint8_t pixels[2][32 * 32 * 4];
-        for (int indirect = 0; indirect < 2; ++indirect) {
+        /* The same two commands through a copy: far into a buffer of more than 65536
+         * commands, then back into a small one. */
+        id<MTLIndirectCommandBuffer> large =
+            [dev newIndirectCommandBufferWithDescriptor:desc maxCommandCount:100000 options:shared];
+        id<MTLIndirectCommandBuffer> back =
+            [dev newIndirectCommandBufferWithDescriptor:desc maxCommandCount:2 options:shared];
+        CHECK(large && back, "copy destinations");
+        id<MTLCommandBuffer> copies = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [copies blitCommandEncoder];
+        [blit copyIndirectCommandBuffer:icb sourceRange:NSMakeRange(0, 2) destination:large
+                       destinationIndex:70000];
+        [blit copyIndirectCommandBuffer:large sourceRange:NSMakeRange(70000, 2) destination:back
+                       destinationIndex:0];
+        [blit endEncoding];
+        [copies commit];
+        [copies waitUntilCompleted];
+        CHECK(copies.status == MTLCommandBufferStatusCompleted && !copies.error,
+              copies.error.localizedDescription.UTF8String ?: "copy");
+
+        static uint8_t pixels[4][32 * 32 * 4];
+        for (int indirect = 0; indirect < 4; ++indirect) {
             MTLTextureDescriptor *td = [MTLTextureDescriptor
                 texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32
                                          mipmapped:NO];
@@ -120,7 +139,8 @@ int main(int argc, const char *argv[]) {
             [enc setFragmentBuffer:rb0 offset:0 atIndex:0];
             if (indirect) {
                 [enc useResource:fb usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
-                [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 2)];
+                [enc executeCommandsInBuffer:indirect == 1 ? icb : indirect == 2 ? large : back
+                                   withRange:NSMakeRange(indirect == 2 ? 70000 : 0, 2)];
             } else {
                 [enc setRenderPipelineState:patch];
                 [enc setTessellationFactorBuffer:fb offset:0 instanceStride:0];
@@ -149,6 +169,8 @@ int main(int argc, const char *argv[]) {
         CHECK(pixels[0][(16 * 32 + 16) * 4] == 255, "the direct patch draw covers the centre");
         CHECK(pixels[0][(30 * 32 + 1) * 4 + 1] == 255, "the direct plain draw covers the corner");
         CHECK(memcmp(pixels[0], pixels[1], sizeof(pixels[0])) == 0, "indirect pixels differ");
+        CHECK(memcmp(pixels[0], pixels[2], sizeof(pixels[0])) == 0, "large buffer pixels differ");
+        CHECK(memcmp(pixels[0], pixels[3], sizeof(pixels[0])) == 0, "copied pixels differ");
     }
     printf("ICB_PATCH_PASS\n");
     return 0;
