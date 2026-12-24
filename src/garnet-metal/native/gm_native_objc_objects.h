@@ -222,6 +222,7 @@ MemoryLimits device_memory_limits(uint64_t vramBytes);
 @class GarnetNativeHeap;
 @class GarnetNativeEvent;
 @class GarnetNativeFence;
+@class GarnetNativeTexture;
 
 namespace gm::native::ba {
 struct ArchiveComputePayload;

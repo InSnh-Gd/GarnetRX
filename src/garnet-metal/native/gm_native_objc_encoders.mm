@@ -1014,7 +1014,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     copy.srcVA = [args gmBaseGpuVA] + offset;
     copy.dstVA = [staging gmBaseGpuVA];
     copy.size = length;
-    copy.sparse = [args gmSparse];
+    copy.sparse = [args gmSparse] != nullptr;
     [_cmdBuf gmAppendBlitCopy:std::move(copy)];
     [_cmdBuf gmAppendExternalBatch:^NSError * { return nil; }];
     [self gmDispatchThreadsIndirect:staging];
