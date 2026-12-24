@@ -849,7 +849,7 @@ extension L10nKey {
         case .techLblWatchdog: return "启动看门狗："
         case .techLblFailedBootCount: return "启动失败次数："
         case .dispAutoShort: return "自动（203）"
-        case .techRunningBuild: return "%1$@（构建 %2$@）"
+        case .techRunningBuild: return "%1$@（构建 %2$d）"
         case .vkPillIcdManifest: return "ICD 清单"
         case .vkPillMvkBridge: return "MoltenVK 桥接"
         case .vkPillSessionEnv: return "会话环境变量"
