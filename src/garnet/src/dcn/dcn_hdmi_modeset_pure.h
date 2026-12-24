@@ -1319,17 +1319,23 @@ struct HdmiPriorLink {
 	HdmiPixelEncoding pixelEncoding { HdmiPixelEncoding::Rgb444 };
 };
 
+inline bool geom_uses_odm_combine(const rdna4modeset::ModeGeometry *g, bool resizeActive) {
+	return resizeActive && g != nullptr && g->allowOdmCombine &&
+	       g->detSegsPartner > 0u && g->hubpRegsPartner != nullptr && g->ttuPartner != nullptr;
+}
+
 // Compute required DISPCLK/DPPCLK floors (kHz) for an HDMI mode switch.
-// Both 2:1 ODM Dual-DSC target and 2:1 ODM prior halve pixelClockKhz because two
-// combined pipes scan half the active width in parallel.
+// Halve pixelClockKhz ONLY when 2:1 ODM combine is actually active (Dual-DSC or
+// DML-solved partner pipe), never on allowOdmCombine permission alone.
 inline void hdmi_switch_clock_floors_khz(const HdmiModePlan &plan,
                                          const HdmiPriorLink &prior,
                                          bool coldStart,
                                          uint32_t *outNeedDispKhz,
                                          uint32_t *outNeedDppKhz,
                                          bool targetOdmCombine = false) {
-	const bool targetOdm = plan.dscDualEngine || targetOdmCombine ||
-	                       (plan.geom != nullptr && plan.geom->allowOdmCombine);
+	const bool geomOdm = (plan.geom != nullptr &&
+	                      geom_uses_odm_combine(plan.geom, plan.geom->enableResize));
+	const bool targetOdm = plan.dscDualEngine || targetOdmCombine || geomOdm;
 	const uint32_t targetClkFloorKhz =
 	    targetOdm ? ((plan.pixelClockKhz + 1u) / 2u) : plan.pixelClockKhz;
 	const uint32_t priorClkFloorKhz =
@@ -1671,13 +1677,17 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	                                   ? rdna4dpms::kDigModeHdmiTmds
 	                                   : rdna4dpms::kDigModeDviTmds;
 
+	const bool activeUseOdm =
+	    (plan.transport == HdmiTransport::HdmiFrl && plan.useDsc && plan.dscDualEngine) ||
+	    geom_uses_odm_combine(effGeom, resizeActive);
+
 	// 0. Raise DISPCLK/DPPCLK outside display lease before any MMIO write (cold-start and live switches),
 	//    holding the higher of prior and target per-pipe clock floors until the new stream is verified.
 	if (hw.raiseClocks) {
 		uint32_t needDispKhz = 0u;
 		uint32_t needDppKhz = 0u;
 		hdmi_switch_clock_floors_khz(plan, prior, coldStart, &needDispKhz, &needDppKhz,
-		                             effGeom != nullptr && effGeom->allowOdmCombine);
+		                             activeUseOdm);
 		if (!hw.raiseClocks(hw.cookie, needDispKhz, needDppKhz)) {
 			res.status = HdmiSwitchStatus::ClockDmubFailed;
 			res.failSubstage = HdmiFailSubstage::RaiseClocks;
@@ -1824,10 +1834,6 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			priorPartner = seg1;
 		}
 	}
-	const bool activeUseOdm =
-	    (plan.transport == HdmiTransport::HdmiFrl && plan.useDsc && plan.dscDualEngine) ||
-	    (resizeActive && effGeom->allowOdmCombine && effGeom->detSegsPartner > 0u &&
-	     effGeom->hubpRegsPartner != nullptr && effGeom->ttuPartner != nullptr);
 	uint32_t targetPartner = rdna4modeset::kNoPartnerPipe;
 	if (resizeActive) {
 		if (!programCrb || !effGeom->hubpRegsPrimary || !effGeom->ttuPrimary) {

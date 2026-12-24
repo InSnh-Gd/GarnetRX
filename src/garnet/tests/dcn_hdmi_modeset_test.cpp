@@ -3608,6 +3608,33 @@ void test_hdmi_odm_clock_floor_halving_and_rollback() {
 		hdmi_switch_clock_floors_khz(plan60, prior120Single, true, &dispKhz, &dppKhz, false);
 		expect(dispKhz == 623700u && dppKhz == 611820u,
 		       "cold-start computes floor strictly from target pixel clock");
+
+		// Single-pipe 4K@120Hz (1188 MHz) with allowOdmCombine=true permission but NO partner
+		// pipe (detSegsPartner==0) must NOT halve DISPCLK/DPPCLK (regression: OPTC underflow 0x400).
+		rdna4modeset::ModeGeometry singlePipeGeom {};
+		singlePipeGeom.enableResize = true;
+		singlePipeGeom.allowOdmCombine = true;
+		singlePipeGeom.detSegsPrimary = 20u;
+		singlePipeGeom.detSegsPartner = 0u;
+		HdmiModePlan plan120Single {};
+		plan120Single.pixelClockKhz = 1188000u;
+		plan120Single.dscDualEngine = false;
+		plan120Single.geom = &singlePipeGeom;
+		hdmi_switch_clock_floors_khz(plan120Single, prior60, false, &dispKhz, &dppKhz, false);
+		expect(dispKhz == 1247400u && dppKhz == 1223640u,
+		       "single-pipe 4K120 with allowOdmCombine permission keeps full 1247/1224 MHz clock floor");
+
+		// Actual DML-solved 2:1 ODM partner pipe halves the 4K120 clock floor.
+		rdna4dml::PipeHubpRegs dummyPartnerHubp {};
+		rdna4det::HubpTtuTiming dummyPartnerTtu {};
+		rdna4modeset::ModeGeometry odmGeom = singlePipeGeom;
+		odmGeom.detSegsPartner = 10u;
+		odmGeom.hubpRegsPartner = &dummyPartnerHubp;
+		odmGeom.ttuPartner = &dummyPartnerTtu;
+		plan120Single.geom = &odmGeom;
+		hdmi_switch_clock_floors_khz(plan120Single, prior60, false, &dispKhz, &dppKhz, false);
+		expect(dispKhz == 623700u && dppKhz == 611820u,
+		       "actual 2:1 ODM partner pipe halves 4K120 clock floor to 624/612 MHz");
 	}
 
 	// 2. End-to-end switch_hdmi_mode with 1200 MHz DPM ceiling:
