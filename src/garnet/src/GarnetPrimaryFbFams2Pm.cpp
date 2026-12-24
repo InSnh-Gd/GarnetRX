@@ -1164,6 +1164,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
             true)) {
         fDpmsBlanked = blank;
         __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
+        if (!blank) clearCursorDpmsSuspended(/*invalidateVram=*/false);
         return kIOReturnSuccess;
     }
 
@@ -1171,12 +1172,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
     if (!drv) {
         fDpmsBlanked = blank;
         __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
+        if (!blank) clearCursorDpmsSuspended(/*invalidateVram=*/false);
         return kIOReturnSuccess;
     }
     if (!drv->mmioAccessibleForShutdown()) {
         drv->release();
         fDpmsBlanked = blank;
         __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
+        if (!blank) clearCursorDpmsSuspended(/*invalidateVram=*/false);
         return kIOReturnSuccess;
     }
 
@@ -1822,6 +1825,7 @@ bool AMDGarnetPrimaryFramebuffer::coldWakePrimaryLocked(GarnetDriver *driver,
 
     fDpmsBlanked = false;
     __atomic_store_n(&fDpmsBlankedAtomic, 0u, __ATOMIC_RELEASE);
+    clearCursorDpmsSuspended(/*invalidateVram=*/true);
     if (fActiveOutput.isDp) {
         rdna4dcn::ddc_aux_set_dpms_blanked(static_cast<uint8_t>(fAuxInst), false);
     }
@@ -2024,6 +2028,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
                 armWakeRetryLocked();
             }
             optimizeDet0AndUclkLocked(driver);
+            clearCursorDpmsSuspended(/*invalidateVram=*/false);
             markCursorNeedsProgram();
         }
         resetWsaaDeferStateLocked();

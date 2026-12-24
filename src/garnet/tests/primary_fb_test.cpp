@@ -2619,6 +2619,44 @@ int main() {
 		       !cursor_hw_restore_allowed(true, true, kRotate0, false),
 		       "not-ready or stopping cursor requests and restores fail closed");
 
+		// Cursor DPMS suspension restore visibility:
+		// - When suspended (pre-S3 DPMS blank), restore saved pre-blank / deferred visibility.
+		// - When not suspended (e.g. coldWakePrimaryLocked already cleared suspension before
+		//   applyDpmsLocked calls restoreCursorAfterDpms), preserve live fCursorVisible.
+		expect(cursor_restore_visible_after_dpms(/*wasDpmsSuspended=*/true, /*curVisible=*/false, /*dpmsSavedVisible=*/true),
+		       "DPMS-suspended cursor restores saved visible=true on D3cold S3 / DPMS wake");
+		expect(!cursor_restore_visible_after_dpms(/*wasDpmsSuspended=*/true, /*curVisible=*/true, /*dpmsSavedVisible=*/false),
+		       "DPMS-suspended cursor honors deferred hidden state on wake");
+		expect(cursor_restore_visible_after_dpms(/*wasDpmsSuspended=*/false, /*curVisible=*/true, /*dpmsSavedVisible=*/false),
+		       "non-suspended cursor preserves live visible=true instead of stale saved=false");
+		expect(!cursor_restore_visible_after_dpms(/*wasDpmsSuspended=*/false, /*curVisible=*/false, /*dpmsSavedVisible=*/true),
+		       "non-suspended cursor preserves live visible=false instead of stale saved=true");
+
+		// Full DPMS-blank -> D3cold S3 wake -> reprogram / setCursorState transition:
+		// once clearCursorDpmsSuspended clears suspension, restore and subsequent moves proceed.
+		{
+			bool cursorDpmsSuspended = false;
+			bool cursorVisible = true;
+			bool dpmsSavedVisible = false;
+
+			// Pre-S3 DPMS blank suspends cursor and saves visibility.
+			dpmsSavedVisible = cursorVisible;
+			cursorDpmsSuspended = true;
+			cursorVisible = false;
+			expect(eval_cursor_request_action(true, false, kRotate0, cursorDpmsSuspended) == CursorRequestAction::DeferDpmsBlanked &&
+			       !cursor_hw_restore_allowed(true, false, kRotate0, cursorDpmsSuspended),
+			       "pre-S3 DPMS blank defers cursor updates and blocks HW restore");
+
+			// Post-D3cold coldWakePrimaryLocked clears fDpmsBlanked + fCursorDpmsSuspended.
+			const bool wasSuspended = cursorDpmsSuspended;
+			cursorDpmsSuspended = false;
+			cursorVisible = cursor_restore_visible_after_dpms(wasSuspended, cursorVisible, dpmsSavedVisible);
+			expect(cursorVisible &&
+			       cursor_hw_restore_allowed(true, false, kRotate0, cursorDpmsSuspended) &&
+			       eval_cursor_request_action(true, false, kRotate0, cursorDpmsSuspended) == CursorRequestAction::ProgramHardware,
+			       "post-D3cold wake clears cursor DPMS suspension so reprogram and moves resume");
+		}
+
 		// IOFBTransform normalization across low-nibble (0x3/0x5/0x6) and high-nibble (0x30/0x50/0x60).
 		struct TransformCase { uint32_t raw; bool valid; uint32_t want; };
 		const TransformCase tfCases[] = {

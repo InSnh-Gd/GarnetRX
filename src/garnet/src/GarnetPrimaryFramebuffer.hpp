@@ -374,6 +374,7 @@ private:
     void     teardownCursorSlot();
     void     disableCursorLocked(GarnetDriver *driver, bool forceHw = false);
     void     suspendCursorForDpms(GarnetDriver *driver);
+    void     clearCursorDpmsSuspended(bool invalidateVram);
     void     restoreCursorAfterDpms(GarnetDriver *driver);
     void     suspendCursorForRotation(GarnetDriver *driver);
     void     restoreCursorAfterRotation(GarnetDriver *driver);
