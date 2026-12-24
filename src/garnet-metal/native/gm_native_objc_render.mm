@@ -1071,6 +1071,10 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     copts.alpha_to_coverage = in.alpha_to_coverage;
     copts.alpha_to_one = in.alpha_to_one;
     copts.flip_y_in_vs = false; /* Viewport handles Metal Y-flip */
+    /* A culling shader assumes three vertices per primitive, so only a pipeline that declares
+     * triangles may have one. */
+    copts.enable_ngg_culling = rpd.inputPrimitiveTopology == MTLPrimitiveTopologyClassTriangle &&
+                               rpd.isRasterizationEnabled && !isTessPipeline;
     copts.enable_inline_buffer_sgprs = true;
     copts.record_asm = false;
     copts.record_ir = false;
