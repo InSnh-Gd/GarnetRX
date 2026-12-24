@@ -63,6 +63,7 @@ __attribute__((visibility("hidden")))
 - (nullable GarnetNativeBuffer *)gmBufferAtIndex:(NSUInteger)index;
 - (nullable id)gmTextureAtIndex:(NSUInteger)index;
 - (nullable id)gmSamplerAtIndex:(NSUInteger)index;
+- (nullable GarnetNativeTensor *)gmTensorAtIndex:(NSUInteger)index;
 - (uint64_t)gmTextureIDAtIndex:(NSUInteger)bindingIndex;
 - (uint64_t)gmSamplerIDAtIndex:(NSUInteger)bindingIndex;
 
