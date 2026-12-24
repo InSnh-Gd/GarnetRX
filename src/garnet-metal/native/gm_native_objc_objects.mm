@@ -15,6 +15,7 @@
 #import "gm_native_objc_heap.h"
 #import "gm_native_objc_ift.h"
 #import "gm_native_objc_texture.h"
+#import "gm_native_objc_sparse.h"
 #import "gm_native_objc_vft.h"
 
 #include "gm_air_metadata.h"
@@ -652,6 +653,7 @@ static bool probe_host_range_readonly(const void *ptr,
     gm::native::NativeBuffer _vramBo;
     gm::native::NativeManagedBufferState _managedState;
     std::mutex _managedMu;
+    std::shared_ptr<gm::native::mtl::SparseResource> _sparse;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -884,6 +886,38 @@ static bool probe_host_range_readonly(const void *ptr,
     return self;
 }
 
+/* Placement sparse: a VA range that MTL4 mapping commands back with heap tiles. */
+- (nullable instancetype)initSparseWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                                     device:(GarnetDevice *)device
+                                     length:(NSUInteger)length
+                                    options:(MTLResourceOptions)options
+                                   pageSize:(NSInteger)pageSize {
+    self = [super init];
+    if (!self) return nil;
+    std::string err = "sparse buffers use Private storage";
+    if (core && (options & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate)
+        _sparse = gm::native::mtl::make_sparse_buffer(core, length, gm::native::mtl::sparse_page_bytes(pageSize),
+                                                      err);
+    if (!_sparse) {
+        NSLog(@"GarnetNative: sparse buffer rejected: %s", err.c_str());
+        return nil;
+    }
+    _core = std::move(core);
+    _device = device;
+    _bo.gpu_va = _sparse->pages.va_base();
+    _bo.size = _sparse->pages.geometry().va_bytes;
+    _logicalLength = length;
+    _storageMode = MTLStorageModePrivate;
+    _cpuCacheMode = static_cast<MTLCPUCacheMode>(options & 0x0Full);
+    _options = options;
+    _managedState.pin_bda(gm::native::BdaPinSite::HeapOrAliased);
+    std::lock_guard<std::mutex> guard(_core->bufferMutex);
+    _core->buffers[_bo.gpu_va].buffer = self;
+    return self;
+}
+
+- (std::shared_ptr<gm::native::mtl::SparseResource>)gmSparse { return _sparse; }
+
 - (void)gmRemoveAddress {
     if (_core && !_aliasable) {
         std::lock_guard<std::mutex> guard(_core->bufferMutex);
@@ -904,7 +938,7 @@ static bool probe_host_range_readonly(const void *ptr,
         [_parentHeap gmReleaseAllocHandle:_heapHandle];
         _heapHandle = 0ull;
         _parentHeap = nil;
-    } else if (_core && _bo.gpu_va != 0ull) {
+    } else if (_core && _bo.gpu_va != 0ull && !_sparse) {
         std::lock_guard<std::mutex> lock(_core->runnerMutex);
         if (_core->runner) {
             _core->runner->free_buffer(_bo);
@@ -925,7 +959,7 @@ static bool probe_host_range_readonly(const void *ptr,
 }
 
 - (NSUInteger)allocatedSize {
-    return static_cast<NSUInteger>(_bo.size);
+    return static_cast<NSUInteger>(_sparse ? _sparse->mapped_bytes() : _bo.size);
 }
 
 - (void)makeAliasable {

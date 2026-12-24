@@ -6,7 +6,7 @@
 
 namespace {
 id backing(id object) {
-    return [object isKindOfClass:GarnetNativeTensor.class] ? [(GarnetNativeTensor *)object buffer] : object;
+    return [object isKindOfClass:GarnetNativeTensor.class] ? [(GarnetNativeTensor *)object gmBacking] : object;
 }
 
 bool valid_allocation(id object, GarnetDevice *device) {

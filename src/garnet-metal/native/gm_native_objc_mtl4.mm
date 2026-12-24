@@ -292,6 +292,7 @@ __attribute__((visibility("hidden")))
     NSUInteger _offset;
     NSInteger _dataType;
     NSUInteger _usage;
+    BOOL _standalone; /* owns its backing, which Metal does not expose */
     gm::native::NativeTensorGpuDescriptor _desc;
     uint64_t _resourceID;
 }
@@ -335,7 +336,9 @@ __attribute__((visibility("hidden")))
     g_tensorRegistry.erase(_resourceID);
 }
 
-- (nullable GarnetNativeBuffer *)buffer { return _buffer; }
+- (nullable GarnetNativeBuffer *)buffer { return _standalone ? nil : _buffer; }
+- (GarnetNativeBuffer *)gmBacking { return _buffer; }
+- (void)gmSetStandalone { _standalone = YES; }
 - (NSUInteger)offset { return _offset; }
 - (NSInteger)dataType { return _dataType; }
 - (NSUInteger)usage { return _usage; }
@@ -756,7 +759,7 @@ __attribute__((visibility("hidden")))
             continue;
         }
         GarnetNativeTensor *t = [_argTable gmTensorAtIndex:i];
-        GarnetNativeBuffer *buffer = t ? (GarnetNativeBuffer *)t.buffer : [_argTable gmBufferAtIndex:i];
+        GarnetNativeBuffer *buffer = t ? (GarnetNativeBuffer *)t.gmBacking : [_argTable gmBufferAtIndex:i];
         if (!buffer || buffer.device != _device || buffer.isAliasable) {
             [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
                 5, @"unresolved Metal 4 buffer binding")];
@@ -800,8 +803,8 @@ __attribute__((visibility("hidden")))
         GarnetNativeTensor *tA = [_argTable gmTensorAtIndex:0];
         GarnetNativeTensor *tB = [_argTable gmTensorAtIndex:1];
         GarnetNativeTensor *tC = [_argTable gmTensorAtIndex:2];
-        if (!tA || !tB || !tC || tA.buffer.device != _device ||
-            tB.buffer.device != _device || tC.buffer.device != _device) {
+        if (!tA || !tB || !tC || tA.gmBacking.device != _device ||
+            tB.gmBacking.device != _device || tC.gmBacking.device != _device) {
             [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
                 5, @"MTL4 WMMA GEMM requires 3 MTLTensor bindings at argumentTable slots 0, 1, 2")];
             return;
@@ -848,15 +851,15 @@ __attribute__((visibility("hidden")))
         const uint32_t groups[3] = {push.tiles_n, push.tiles_m, 1};
         std::vector<uint64_t> vas = {dA.address, dB.address, dC.address, pushVA};
         std::vector<gm::native::mtl::BindingRef> refs = {
-            {[tA.buffer gmBaseGpuVA], tA.offset, tA.buffer.length},
-            {[tB.buffer gmBaseGpuVA], tB.offset, tB.buffer.length},
-            {[tC.buffer gmBaseGpuVA], tC.offset, tC.buffer.length},
+            {[tA.gmBacking gmBaseGpuVA], tA.offset, tA.gmBacking.length},
+            {[tB.gmBacking gmBaseGpuVA], tB.offset, tB.gmBacking.length},
+            {[tC.gmBacking gmBaseGpuVA], tC.offset, tC.gmBacking.length},
             {pushVA, 0ull, sizeof(push)},
         };
         std::vector<GarnetNativeBuffer *> ret;
-        if (tA.buffer) ret.push_back(tA.buffer);
-        if (tB.buffer) ret.push_back(tB.buffer);
-        if (tC.buffer) ret.push_back(tC.buffer);
+        if (tA.gmBacking) ret.push_back(tA.gmBacking);
+        if (tB.gmBacking) ret.push_back(tB.gmBacking);
+        if (tC.gmBacking) ret.push_back(tC.gmBacking);
         [_innerCB gmAppendPrebuiltKernelDispatch:[variant gmWmmaKernel]
                                            local:local
                                           groups:groups
@@ -968,7 +971,7 @@ __attribute__((visibility("hidden")))
         if (![obj isKindOfClass:[GarnetNativeTensor class]]) return false;
         auto *tensor = static_cast<GarnetNativeTensor *>(obj);
         const auto &desc = [tensor gmTensorDescriptor];
-        if (!tensor.buffer || tensor.buffer.device != _device ||
+        if (!tensor.gmBacking || tensor.gmBacking.device != _device ||
             ![origin respondsToSelector:@selector(extentAtDimensionIndex:)] ||
             ![dimensions respondsToSelector:@selector(extentAtDimensionIndex:)] ||
             get_uint_prop(origin, "rank") != desc.rank || get_uint_prop(dimensions, "rank") != desc.rank)
@@ -1000,7 +1003,7 @@ __attribute__((visibility("hidden")))
         GarnetNativeBlitCommandEncoder *encoder;
         GarnetNativeBuffer *src;
         GarnetNativeBuffer *dst;
-    } copy{[_innerCB blitCommandEncoder], a.buffer, b.buffer};
+    } copy{[_innerCB blitCommandEncoder], a.gmBacking, b.gmBacking};
     auto emit = [](uint64_t from, uint64_t to, uint64_t bytes, void *ctx) {
         auto &c = *static_cast<Copy *>(ctx);
         [c.encoder copyFromBuffer:c.src sourceOffset:from - c.src.gpuAddress
@@ -1155,6 +1158,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NSMutableSet<GarnetNativeResidencySet *> *_residency;
     BOOL _recording;
     BOOL _submitted;
+    std::vector<NSUInteger> _passOptions; /* render passes in encoding order */
     NSUInteger _segmentCount;
     NSError *_lastError;
     uint32_t _lastWmmaCount;
@@ -1189,6 +1193,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _residency = [NSMutableSet set];
     _recording = YES;
     _submitted = NO;
+    _passOptions.clear();
     _segmentCount = 0;
     _lastError = nil;
 }
@@ -1234,6 +1239,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (_innerCB) {
         _lastWmmaCount = [_innerCB gmWmmaDispatchCount];
     }
+}
+
+- (void)gmNotePassOptions:(NSUInteger)options {
+    _passOptions.push_back(options);
+}
+
+- (const std::vector<NSUInteger> &)gmPassOptions {
+    return _passOptions;
 }
 
 - (nullable GarnetNativeCommandBuffer *)gmRecordingBuffer {
@@ -1318,6 +1331,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NSError *firstErr = nil;
     NSSet *queueSets;
     @synchronized (_residency) { queueSets = [_residency copy]; }
+    /* A suspended render pass must be resumed by the next pass of the same commit. */
+    bool suspended = false;
+    for (NSUInteger i = 0; i < count; ++i) {
+        GarnetNativeMTL4CommandBuffer *m4cb = commandBuffers[i];
+        if (![m4cb isKindOfClass:GarnetNativeMTL4CommandBuffer.class]) continue;
+        for (const NSUInteger pass : [m4cb gmPassOptions]) {
+            if (((pass & MTL4RenderEncoderOptionResuming) != 0) != suspended)
+                [NSException raise:NSInvalidArgumentException format:@"unbalanced suspending/resuming render passes"];
+            suspended = (pass & MTL4RenderEncoderOptionSuspending) != 0;
+        }
+    }
+    if (suspended)
+        [NSException raise:NSInvalidArgumentException format:@"commit ends inside a suspended render pass"];
     for (NSUInteger i = 0; i < count; ++i) {
         GarnetNativeMTL4CommandBuffer *m4cb = commandBuffers[i];
         if (![m4cb isKindOfClass:GarnetNativeMTL4CommandBuffer.class] ||
@@ -1380,98 +1406,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NSError *error = nil;
     if ([native gmWaitForValue:value timeoutMS:30000 error:&error] != gm::native::mtl::EventWaitResult::Satisfied)
         [NSException raise:NSInternalInconsistencyException format:@"Metal 4 event wait failed: %@", error];
-}
-
-- (void)updateTextureMappings:(id)texture
-                         heap:(nullable id)heap
-                   operations:(const MTL4UpdateSparseTextureMappingOperation *)operations
-                        count:(NSUInteger)count {
-    if (count == 0)
-        return;
-    if (!operations)
-        [NSException raise:NSInvalidArgumentException
-                    format:@"Metal 4 updateTextureMappings requires a non-null operations pointer"];
-    if (![texture isKindOfClass:GarnetNativeSparseTexture.class] ||
-        ((GarnetNativeSparseTexture *)texture).device != _device)
-        [NSException raise:NSInvalidArgumentException
-                    format:@"Metal 4 updateTextureMappings requires a sparse texture on this device"];
-    GarnetNativeSparseTexture *sparseTexture = (GarnetNativeSparseTexture *)texture;
-    GarnetNativeSparseHeap *sparseHeap = sparseTexture.heap;
-    if (![sparseHeap isKindOfClass:GarnetNativeSparseHeap.class] ||
-        sparseHeap.device != _device ||
-        sparseHeap.type != static_cast<MTLHeapType>(gm::native::mtl::MtlHeapType::Sparse))
-        [NSException raise:NSInvalidArgumentException
-                    format:@"Metal 4 updateTextureMappings requires an MTLHeapTypeSparse texture heap on this device"];
-
-    NSUInteger mapCount = 0;
-    for (NSUInteger i = 0; i < count; ++i) {
-        const MTL4UpdateSparseTextureMappingOperation op = operations[i];
-        if (op.mode != MTLSparseTextureMappingModeMap &&
-            op.mode != MTLSparseTextureMappingModeUnmap)
-            [NSException raise:NSInvalidArgumentException
-                        format:@"invalid MTLSparseTextureMappingMode in updateTextureMappings"];
-        if (op.mode == MTLSparseTextureMappingModeMap)
-            ++mapCount;
-    }
-    if (heap && (![heap isKindOfClass:GarnetNativeSparseHeap.class] || heap != (id)sparseHeap))
-        [NSException raise:NSInvalidArgumentException
-                    format:@"Metal 4 updateTextureMappings heap must match the texture sparse heap"];
-    if (mapCount > 0) {
-        /* The native sparse heap owns a first-fit page pool; it has no API for explicit
-         * placement offsets. Only a single heapOffset 0 map into an empty heap maps to the
-         * requested exact offset without silently relocating the tile. */
-        if (!heap || mapCount != 1 || count != 1 ||
-            static_cast<uint64_t>(operations[0].heapOffset) != 0ull ||
-            sparseHeap.usedSize != 0)
-            [NSException raise:NSInvalidArgumentException
-                        format:@"Metal 4 updateTextureMappings cannot honor explicit heapOffset placement with the native sparse heap"];
-    }
-    if (!_backingQueue)
-        [NSException raise:NSInternalInconsistencyException
-                    format:@"Metal 4 command queue has no backing queue"];
-
-    GarnetNativeCommandBuffer *cb = [_backingQueue commandBuffer];
-    if (!cb)
-        [NSException raise:NSInternalInconsistencyException
-                    format:@"Metal 4 updateTextureMappings failed to create command buffer"];
-    GarnetNativeResourceStateEncoder *encoder = [cb resourceStateCommandEncoder];
-    if (!encoder)
-        [NSException raise:NSInternalInconsistencyException
-                    format:@"Metal 4 updateTextureMappings failed to create resource state encoder"];
-
-    std::vector<MTLRegion> regions;
-    std::vector<NSUInteger> levels;
-    std::vector<NSUInteger> slices;
-    regions.reserve(count);
-    levels.reserve(count);
-    slices.reserve(count);
-    NSUInteger i = 0;
-    while (i < count) {
-        const MTLSparseTextureMappingMode mode = operations[i].mode;
-        regions.clear();
-        levels.clear();
-        slices.clear();
-        while (i < count && operations[i].mode == mode) {
-            const MTL4UpdateSparseTextureMappingOperation op = operations[i];
-            regions.push_back(op.textureRegion);
-            levels.push_back(op.textureLevel);
-            slices.push_back(op.textureSlice);
-            ++i;
-        }
-        [encoder updateTextureMappings:texture
-                                  mode:mode
-                               regions:regions.data()
-                             mipLevels:levels.data()
-                                slices:slices.data()
-                            numRegions:regions.size()];
-    }
-    [encoder endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    NSError *error = cb.error;
-    if (error)
-        [NSException raise:NSInternalInconsistencyException
-                    format:@"Metal 4 texture mapping update failed: %@", error];
 }
 
 - (NSString *)rdna4LastSubmittedQueue {
@@ -1570,7 +1504,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (error) *error = gm::native::mtl::make_native_objc_error(2, @"tensor backing alloc failed");
         return nil;
     }
-    return [[GarnetNativeTensor alloc] initWithBuffer:buf offset:0 descriptor:descriptor error:error];
+    GarnetNativeTensor *tensor = [[GarnetNativeTensor alloc] initWithBuffer:buf offset:0 descriptor:descriptor
+                                                                     error:error];
+    [tensor gmSetStandalone];
+    return tensor;
 }
 
 - (nullable id)newCounterHeapWithDescriptor:(id)descriptor

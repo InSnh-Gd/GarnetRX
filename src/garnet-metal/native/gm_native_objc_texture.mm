@@ -7,6 +7,7 @@
  * texture<->buffer / texture<->texture blit implementations.
  */
 #import "gm_native_objc_texture.h"
+#import "gm_native_objc_sparse.h"
 #import "gm_native_objc_heap.h"
 #import "gm_native_objc_render.h"
 #import "gm_native_objc_shell.h"
@@ -152,6 +153,7 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     uint32_t _iosInitialSeed;  /* unchanged seed: nobody has locked the surface for writing */
     gm::native::NativePurgeableTracker _purgeableState;
     std::mutex _purgeableMu;
+    std::shared_ptr<gm::native::mtl::SparseResource> _sparse; /* shared with views */
 }
 
 struct IoAccelResImportInWire {
@@ -869,6 +871,90 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                               error:error];
 }
 
+/* Storage is a sparse VA range: nothing is backed until a mapping command names it. */
+- (nullable instancetype)initSparseWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                                     device:(GarnetDevice *)device
+                                 descriptor:(MTLTextureDescriptor *)td
+                                       heap:(nullable GarnetNativeHeap *)heap
+                                   pageSize:(NSUInteger)pageSize
+                                      error:(NSError * _Nullable * _Nullable)error {
+    self = [super init];
+    if (!self) return nil;
+    const auto fail = [&](NSInteger code, const std::string &why) {
+        NSLog(@"GarnetNative: sparse texture rejected: %s", why.c_str());
+        if (error) *error = gm::native::mtl::make_native_objc_error(code, @(why.c_str()));
+        return nil;
+    };
+    if (!core || td.storageMode != MTLStorageModePrivate) return fail(5, "sparse textures use Private storage");
+    gm::native::mtl::TexDescInput in;
+    in.texture_type = static_cast<uint64_t>(td.textureType);
+    in.pixel_format = static_cast<uint32_t>(td.pixelFormat);
+    in.width = td.width;
+    in.height = td.height;
+    in.depth = td.depth;
+    in.mipmap_levels = td.mipmapLevelCount;
+    in.array_length = td.arrayLength;
+    in.sample_count = td.sampleCount;
+    in.storage_mode = static_cast<uint64_t>(td.storageMode);
+    in.cpu_cache = static_cast<uint64_t>(td.cpuCacheMode);
+    in.usage = static_cast<uint64_t>(td.usage);
+    std::string err;
+    const auto vst = gm::native::mtl::validate_texture_desc(in, UINT64_MAX, _desc, err);
+    if (vst != gm::native::mtl::MtlStatus::Ok) return fail(status_code(vst), err);
+    _swizzle = gm_identity_swizzle();
+    if (@available(macOS 10.15, *)) {
+        if (!gm_swizzle_allowed(td.swizzle, in.usage, false, in.texture_type))
+            return fail(5, "invalid or incompatible swizzle");
+        _swizzle = td.swizzle;
+    }
+    const uint32_t rowAlign = _desc.prefer_linear ? gm::native::mtl::kGfx12LinearRowAlign : 1u;
+    if (gm::native::mtl::compute_linear_texture_layout(_desc, rowAlign, _linearLayout, err) !=
+        gm::native::mtl::MtlStatus::Ok)
+        return fail(5, err);
+    _sparse = gm::native::mtl::make_sparse_texture(core, make_native_tex_desc(_desc), _desc.effective_slices,
+                                                   gm::native::mtl::sparse_page_bytes(pageSize),
+                                                   _surfaceLayout, err);
+    if (!_sparse) return fail(5, err);
+    _core = std::move(core);
+    _device = device;
+    _parentHeap = heap;
+    _bo = {};
+    _bo.gpu_va = _sparse->pages.va_base();
+    _bo.size = _sparse->pages.geometry().va_bytes;
+    _ownsBO = NO;
+    return self;
+}
+
+- (std::shared_ptr<gm::native::mtl::SparseResource>)gmSparse { return _sparse; }
+- (BOOL)isSparse { return _sparse ? YES : NO; }
+- (NSUInteger)firstMipmapInTail { return _sparse ? _sparse->first_tail() : 0u; }
+- (NSUInteger)tailSizeInBytes { return _sparse ? static_cast<NSUInteger>(_sparse->tail_bytes()) : 0u; }
+
+/* Copies the raw bytes of one mapped tile (the whole mip tail for a tail level). */
+- (BOOL)gmTransferPageAtLevel:(NSUInteger)level x:(NSUInteger)x y:(NSUInteger)y
+                       buffer:(GarnetNativeBuffer *)buffer upload:(BOOL)upload {
+    if (!_sparse || ![buffer isKindOfClass:GarnetNativeBuffer.class] || buffer.device != _device ||
+        buffer.isAliasable)
+        return NO;
+    std::lock_guard<std::mutex> lock(_sparse->mutex);
+    const auto &g = _sparse->pages.geometry();
+    uint32_t tile = 0;
+    if (!g.tile(static_cast<uint32_t>(level), 0, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0, tile) ||
+        !_sparse->pages.binding(tile) || buffer.length < uint64_t{g.heap_tiles(tile)} * g.page_bytes)
+        return NO;
+    std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> copies;
+    for (uint32_t i = g.first[tile]; i < g.first[tile + 1]; ++i) {
+        const uint64_t va = _bo.gpu_va + uint64_t{g.pages[i]} * 4096u;
+        const uint64_t other = [buffer gmBaseGpuVA] + uint64_t{i - g.first[tile]} * 4096u;
+        copies.push_back({upload ? other : va, upload ? va : other, 4096u});
+    }
+    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+    uint64_t seq = 0;
+    std::string err;
+    auto result = _core->runner->run_sdma_copies_async(copies, 10000000000ull, seq);
+    return result.ok && _core->runner->wait_sdma_seqno(seq, 10000000000ull, err);
+}
+
 - (nullable instancetype)initViewFromParent:(GarnetNativeTexture *)parent
                                   viewDesc:(const gm::native::mtl::ValidatedTexDesc &)vdesc
                                 levelStart:(NSUInteger)levelStart
@@ -894,6 +980,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _bufferOffset = parent->_bufferOffset;
     _bufferBytesPerRow = parent->_bufferBytesPerRow;
     _surfaceLayout = parent->_surfaceLayout;
+    _sparse = parent->_sparse;
     _iosurface = parent->_iosurface;
     if (_iosurface) {
         CFRetain(_iosurface);
@@ -1184,7 +1271,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 
 - (nullable id)heap { return _parentHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
-- (NSUInteger)allocatedSize { return static_cast<NSUInteger>(_bo.size); }
+- (NSUInteger)allocatedSize {
+    return static_cast<NSUInteger>(_sparse ? _sparse->mapped_bytes() : _bo.size);
+}
 - (void)makeAliasable {
     _aliasable = YES;
     if (_parentHeap && _heapHandle != 0ull) {

@@ -90,13 +90,11 @@ uint32_t gm_swizzle_key(MTLTextureSwizzleChannels s) {
 - (BOOL)allowGPUOptimizedContents { return YES; }
 - (BOOL)canGenerateMipmapLevels {
     const auto *t = gm::native::mtl::lookup_mtl_format_traits((uint32_t)self.pixelFormat);
-    return self.mipmapLevelCount > 1u && self.sampleCount == 1u && t && !t->is_integer && !t->is_depth &&
+    return !self.isSparse && self.mipmapLevelCount > 1u && self.sampleCount == 1u && t && !t->is_integer && !t->is_depth &&
            !t->is_stencil && !t->is_compressed;
 }
 - (NSUInteger)numFaces { return gm_face_count(self.textureType); }
 - (uint32_t)swizzleKey { return gm_swizzle_key(self.swizzle); }
-- (NSUInteger)firstMipmapInTail { return 0u; }
-- (NSUInteger)tailSizeInBytes { return 0u; }
 - (void *)resourceRef { return NULL; }
 - (unsigned int)resourceID { return 0u; }
 - (NSUInteger)resourceIndex { return 0u; }
@@ -139,75 +137,17 @@ uint32_t gm_swizzle_key(MTLTextureSwizzleChannels s) {
 @end
 
 /* -------------------------------------------------------------------------
- * Sparse texture: Private storage, so the CPU never sees its texels.
- * ------------------------------------------------------------------------- */
-
-@implementation GarnetNativeSparseTexture (ResourceProperties)
-
-- (id)buffer { return nil; }
-- (NSUInteger)bufferOffset { return 0u; }
-- (NSUInteger)bufferBytesPerRow { return 0u; }
-- (IOSurfaceRef)iosurface { return NULL; }
-- (NSUInteger)iosurfacePlane { return 0u; }
-- (NSUInteger)bytesPerPixel { return gm_texel_bytes(self.pixelFormat); }
-- (BOOL)isCompressed { return gm_is_bc_format(self.pixelFormat); }
-- (BOOL)isDrawable { return NO; }
-- (BOOL)isShareable { return NO; }
-- (BOOL)isFramebufferOnly { return NO; }
-- (BOOL)allowGPUOptimizedContents { return YES; }
-- (BOOL)canGenerateMipmapLevels { return NO; }
-- (NSUInteger)numFaces { return gm_face_count(self.textureType); }
-- (MTLTextureSwizzleChannels)swizzle { return MTLTextureSwizzleChannelsDefault; }
-- (uint32_t)swizzleKey { return gm_swizzle_key(MTLTextureSwizzleChannelsDefault); }
-- (void *)resourceRef { return NULL; }
-- (unsigned int)resourceID { return 0u; }
-- (NSUInteger)resourceIndex { return 0u; }
-- (void *)virtualAddress { return NULL; }
-- (uint64_t)gpuAddress { return 0ull; }
-- (id<MTLResource>)rootResource {
-    return (id<MTLResource>)(self.parentTexture ?: self);
-}
-- (id)remoteStorageTexture { return nil; }
-- (id)newRemoteTextureViewForDevice:(id)device { (void)device; return nil; }
-- (id)newSharedTextureHandle { return nil; }
-- (void)didModifyData {}
-
-- (void)gmRefuseCpuAccess {
-    [NSException raise:NSInvalidArgumentException
-                format:@"sparse textures use Private storage and have no CPU access"];
-}
-- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bytesPerRow
-      fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level {
-    [self gmRefuseCpuAccess];
-}
-- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage
-      fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
-    [self gmRefuseCpuAccess];
-}
-- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
-            withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bytesPerRow {
-    [self gmRefuseCpuAccess];
-}
-- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
-            withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bytesPerRow
-        bytesPerImage:(NSUInteger)bytesPerImage {
-    [self gmRefuseCpuAccess];
-}
-
-@end
-
-/* -------------------------------------------------------------------------
  * Tensor: a shaped view of a buffer range.
  * ------------------------------------------------------------------------- */
 
 @implementation GarnetNativeTensor (ResourceProperties)
 
-- (GarnetDevice *)device { return self.buffer.device; }
-- (MTLStorageMode)storageMode { return [(id<MTLBuffer>)self.buffer storageMode]; }
-- (MTLCPUCacheMode)cpuCacheMode { return [(id<MTLBuffer>)self.buffer cpuCacheMode]; }
-- (MTLHazardTrackingMode)hazardTrackingMode { return [(id<MTLBuffer>)self.buffer hazardTrackingMode]; }
-- (id)heap { return [(id<MTLBuffer>)self.buffer heap]; }
-- (NSUInteger)heapOffset { return [(id<MTLBuffer>)self.buffer heapOffset] + self.offset; }
+- (GarnetDevice *)device { return self.gmBacking.device; }
+- (MTLStorageMode)storageMode { return [(id<MTLBuffer>)self.gmBacking storageMode]; }
+- (MTLCPUCacheMode)cpuCacheMode { return [(id<MTLBuffer>)self.gmBacking cpuCacheMode]; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return [(id<MTLBuffer>)self.gmBacking hazardTrackingMode]; }
+- (id)heap { return [(id<MTLBuffer>)self.gmBacking heap]; }
+- (NSUInteger)heapOffset { return [(id<MTLBuffer>)self.gmBacking heapOffset] + self.offset; }
 - (NSUInteger)bufferOffset { return self.offset; }
 
 - (NSUInteger)allocatedSize {
@@ -238,8 +178,9 @@ uint32_t gm_swizzle_key(MTLTextureSwizzleChannels s) {
              upload:(BOOL)upload API_AVAILABLE(macos(26.0)) {
     const NSUInteger rank = self.rank;
     const NSUInteger element = [self gmTensorDescriptor].element_bytes;
-    uint8_t *base = static_cast<uint8_t *>([(id<MTLBuffer>)self.buffer contents]);
-    bool ok = host && base && origin && extent && strides && element != 0u &&
+    uint8_t *base = static_cast<uint8_t *>([(id<MTLBuffer>)self.gmBacking contents]);
+    const bool nibbles = element == 0u; /* 4-bit elements, two to a byte */
+    bool ok = host && base && origin && extent && strides &&
               origin.rank == rank && extent.rank == rank && strides.rank == rank;
     NSUInteger shape[MTL_TENSOR_MAX_RANK] = {}, total = 1u;
     for (NSUInteger i = 0; ok && i < rank; ++i) {
@@ -250,9 +191,12 @@ uint32_t gm_swizzle_key(MTLTextureSwizzleChannels s) {
         shape[i] = static_cast<NSUInteger>(count);
         total *= shape[i];
     }
+    /* A 4-bit slice starts and ends on a byte of every row. */
+    ok = ok && (!nibbles || (rank && !([origin extentAtDimensionIndex:0] & 1) &&
+                             !([extent extentAtDimensionIndex:0] & 1)));
     if (!ok) {
         [NSException raise:NSInvalidArgumentException
-                    format:@"tensor slice needs CPU storage, byte-sized elements and in-range extents"];
+                    format:@"tensor slice needs CPU storage, byte-aligned rows and in-range extents"];
     }
     base += self.offset;
     NSUInteger index[MTL_TENSOR_MAX_RANK] = {};
@@ -263,8 +207,17 @@ uint32_t gm_swizzle_key(MTLTextureSwizzleChannels s) {
                              [self gmStrideElementsAtDimension:i];
             hostElement += index[i] * static_cast<NSUInteger>([strides extentAtDimensionIndex:i]);
         }
-        uint8_t *t = base + tensorElement * element, *h = host + hostElement * element;
-        std::memcpy(upload ? t : h, upload ? h : t, element);
+        if (nibbles) {
+            uint8_t *t = base + tensorElement / 2u, *h = host + hostElement / 2u;
+            const unsigned ts = (tensorElement & 1u) * 4u, hs = (hostElement & 1u) * 4u;
+            uint8_t *to = upload ? t : h;
+            const unsigned value = ((upload ? *h : *t) >> (upload ? hs : ts)) & 0xFu;
+            const unsigned shift = upload ? ts : hs;
+            *to = static_cast<uint8_t>((*to & ~(0xFu << shift)) | (value << shift));
+        } else {
+            uint8_t *t = base + tensorElement * element, *h = host + hostElement * element;
+            std::memcpy(upload ? t : h, upload ? h : t, element);
+        }
         for (NSUInteger i = 0; i < rank && ++index[i] == shape[i]; ++i) index[i] = 0u;
     }
 }

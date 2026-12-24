@@ -1015,7 +1015,8 @@ static void spiContractVerification(id<MTLDevice> device, id<MTLCommandQueue> qu
                 "texture unfilteredResourceOptions != resourceOptions");
         if ([t respondsToSelector:sel_registerName("canGenerateMipmapLevels")]) {
             BOOL canMip = ((BOOL (*)(id, SEL))objc_msgSend)(t, sel_registerName("canGenerateMipmapLevels"));
-            require(!canMip, "texture canGenerateMipmapLevels must be NO");
+            /* A backend may report mip generation for a mipmapped color texture, never without mips. */
+            require(!canMip || t.mipmapLevelCount > 1u, "single-level texture reports canGenerateMipmapLevels");
         }
     }
 

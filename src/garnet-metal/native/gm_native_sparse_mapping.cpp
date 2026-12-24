@@ -21,6 +21,45 @@ static_assert(kAmdgpuVaOpMap == AMDGPU_VA_OP_MAP && kAmdgpuVaOpClear == AMDGPU_V
 #endif
 }
 
+namespace {
+#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+std::shared_ptr<ac_drm_device> open_sparse_device(NativeComputeRunner &runner, std::string &error) {
+    // Mesa's Darwin device handles share a VM. Check that this handle actually
+    // refers to the runner's session before issuing any GEM VA operations.
+    ac_drm_device *raw = nullptr;
+    uint32_t major = 0, minor = 0;
+    if (ac_drm_device_initialize(-1, false, &major, &minor, &raw) || !raw) {
+        error = "cannot open sparse VM backend";
+        return {};
+    }
+    std::shared_ptr<ac_drm_device> dev(raw, ac_drm_device_deinitialize);
+    if (!runner.timeline_backend().ctx || ac_drm_darwin_kext(raw, nullptr) != runner.timeline_backend().ctx ||
+        !ac_drm_darwin_has_vm_prt(raw)) {
+        error = "sparse VM session mismatch or missing PRT support";
+        return {};
+    }
+    return dev;
+}
+#endif
+} // namespace
+
+SparsePages::Submit make_sparse_vm_submit(NativeComputeRunner &runner, std::shared_ptr<const NativeSparseVa> range,
+                                          std::string &error) {
+#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+    auto dev = open_sparse_device(runner, error);
+    if (!dev) return {};
+    return [dev, range](const NativeVmVaOp &op) {
+        const uint64_t flags = op.vm_flags == kVmFlagPrt ? drm_prt : op.vm_flags ? drm_rw_nc : 0;
+        return ac_drm_bo_va_op_raw(dev.get(), op.bo_handle, op.offset_in_bo, op.map_size, op.va_address, flags,
+                                   op.operation);
+    };
+#else
+    (void)runner; (void)range;
+    error = "sparse mapping requires Darwin";
+    return {};
+#endif
+}
+
 bool NativeSparseMapping::init(NativeComputeRunner &runner, const SparseTextureDesc &desc,
                                std::shared_ptr<const NativeBuffer> heap, std::string &error) {
 #if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
@@ -32,20 +71,8 @@ bool NativeSparseMapping::init(NativeComputeRunner &runner, const SparseTextureD
     if (compute_sparse_texture_layout(desc, layout, &error) != SparsePrtStatus::Ok) return false;
     auto range = runner.reserve_sparse_va(layout.total_virtual_bytes, error);
     if (!range) return false;
-    // Mesa's Darwin device handles share a VM. Check that this handle actually
-    // refers to the runner's session before issuing any GEM VA operations.
-    ac_drm_device *raw = nullptr;
-    uint32_t major = 0, minor = 0;
-    if (ac_drm_device_initialize(-1, false, &major, &minor, &raw) || !raw) {
-        error = "cannot open sparse VM backend";
-        return false;
-    }
-    std::shared_ptr<ac_drm_device> dev(raw, ac_drm_device_deinitialize);
-    if (!runner.timeline_backend().ctx || ac_drm_darwin_kext(raw, nullptr) != runner.timeline_backend().ctx ||
-        !ac_drm_darwin_has_vm_prt(raw)) {
-        error = "sparse VM session mismatch or missing PRT support";
-        return false;
-    }
+    auto dev = open_sparse_device(runner, error);
+    if (!dev) return false;
     return init_with_backend(desc, range->gpu_va, heap->kms_handle, heap->size,
         [dev, range, heap](const NativeVmVaOp &op) {
             return ac_drm_bo_va_op_raw(dev.get(), op.bo_handle, op.offset_in_bo, op.map_size,

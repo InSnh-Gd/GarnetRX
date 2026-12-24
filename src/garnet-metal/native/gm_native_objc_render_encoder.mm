@@ -987,8 +987,6 @@ struct IoSurfaceWrites {
         ok = [(GarnetNativeBuffer *)resource device] == _device;
     } else if ([resource isKindOfClass:[GarnetNativeTexture class]]) {
         ok = [(GarnetNativeTexture *)resource device] == _device;
-    } else if ([resource isKindOfClass:[GarnetNativeSparseTexture class]]) {
-        ok = [(GarnetNativeSparseTexture *)resource device] == _device;
     } else if ([resource isKindOfClass:[GarnetNativeAccelerationStructure class]]) {
         ok = [(GarnetNativeAccelerationStructure *)resource device] == _device;
     }

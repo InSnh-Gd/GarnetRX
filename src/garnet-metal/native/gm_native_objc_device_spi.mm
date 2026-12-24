@@ -238,6 +238,10 @@ static uint64_t gm_accelerator_property(CFStringRef key) {
         case MTLTensorDataTypeInt4: case MTLTensorDataTypeUInt4: bits = 4u; break;
         default: return (MTLSizeAndAlign){0u, 0u};
     }
+    /* 4-bit elements are packed in pairs: an odd row or row stride has no layout. */
+    if (bits == 4u && shape.rank &&
+        (([shape extentAtDimensionIndex:0] & 1) || (strides.rank > 1 && ([strides extentAtDimensionIndex:1] & 1))))
+        return (MTLSizeAndAlign){0u, 0u};
     NSUInteger elements = 1u;
     for (NSUInteger i = 0; i < shape.rank; ++i) {
         const NSUInteger extent = static_cast<NSUInteger>([shape extentAtDimensionIndex:i]);

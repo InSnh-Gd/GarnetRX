@@ -320,7 +320,9 @@ static void record_buffer_texture(GarnetNativeCommandBuffer *cmdBuf, bool upload
     const uint32_t z = static_cast<uint32_t>(origin.z);
     const copy::MemRegion memory{[buf gmBaseGpuVA] + v.buf_start_offset, v.buf_row_stride, v.buf_img_stride};
 
-    if (is_linear_texture(tex)) {
+    /* Unmapped pages of sparse resources are only touched by shaders, through their PRT mappings. */
+    const bool sparse = tex.isSparse || [buf gmSparse];
+    if (is_linear_texture(tex) && !sparse) {
         copy::MemRegion texels;
         if (!linear_memory(tex, level, slice, x, y, z, texels)) {
             reject(5, @"subresource out of range");
@@ -333,7 +335,7 @@ static void record_buffer_texture(GarnetNativeCommandBuffer *cmdBuf, bool upload
         }];
         return;
     }
-    if (size.depth == 1u) {
+    if (size.depth == 1u && !sparse) {
         const auto req = make_buf_tex_req(upload ? GM_NATIVE_BLIT_BUF_TO_TEX : GM_NATIVE_BLIT_TEX_TO_BUF, buf,
                                           offset, bytesPerRow, bytesPerImage, tex, static_cast<uint32_t>(slice),
                                           static_cast<uint32_t>(level), origin, size);
@@ -462,7 +464,8 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
         }];
         return;
     }
-    if (!srcLinear && !dstLinear && sourceSize.depth == 1u && sd.sample_count == 1u) {
+    if (!srcLinear && !dstLinear && sourceSize.depth == 1u && sd.sample_count == 1u && !src.isSparse &&
+        !dst.isSparse) {
         hybrid::TexCopyRouteRequest req{};
         req.src = make_tex_surface_desc(src, static_cast<uint32_t>(sourceLevel), static_cast<uint32_t>(sourceSlice));
         req.dst = make_tex_surface_desc(dst, static_cast<uint32_t>(destinationLevel), static_cast<uint32_t>(destinationSlice));
