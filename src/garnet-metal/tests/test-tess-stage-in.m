@@ -4,12 +4,14 @@
  * descriptor, with patch and control point index buffers, instancing, indirect
  * and indirect-command-buffer draws. Each draw must produce the same pixels as
  * a vertex function that reads the expected control points from plain buffers.
+ * Usage: test-tess-stage-in [bundle [case [control-points]]]
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(cond, ...)                                                                           \
@@ -45,17 +47,17 @@ static NSString *const kSrc =
     @"                in.cp[2].c, in.cp[3].c, in.tint, uv, iid); }\n"
     @"struct Raw { packed_float2 p; packed_float4 c; };\n"
     @"[[patch(triangle, 0)]] vertex Out tri_ref(float3 t [[position_in_patch]], uint pid [[patch_id]],\n"
-    @"    uint iid [[instance_id]], device const Raw *v [[buffer(10)]],\n"
+    @"    device const Raw *v [[buffer(10)]],\n"
     @"    device const float4 *tint [[buffer(11)]], constant uint2 &k [[buffer(12)]]) {\n"
     @"    device const Raw *q = v + pid * 3;\n"
-    @"    return tri(q[0].p, q[1].p, q[2].p, q[0].c, q[1].c, q[2].c, tint[k.x ? iid : pid], t,\n"
-    @"               iid - k.y); }\n"
+    @"    return tri(q[0].p, q[1].p, q[2].p, q[0].c, q[1].c, q[2].c, tint[k.y ? k.x : pid], t,\n"
+    @"               k.x); }\n"
     @"[[patch(quad, 0)]] vertex Out quad_ref(float2 uv [[position_in_patch]], uint pid [[patch_id]],\n"
-    @"    uint iid [[instance_id]], device const Raw *v [[buffer(10)]],\n"
+    @"    device const Raw *v [[buffer(10)]],\n"
     @"    device const float4 *tint [[buffer(11)]], constant uint2 &k [[buffer(12)]]) {\n"
     @"    device const Raw *q = v + pid * 4;\n"
     @"    return bil(q[0].p, q[1].p, q[2].p, q[3].p, q[0].c, q[1].c, q[2].c, q[3].c,\n"
-    @"                tint[k.x ? iid : pid], uv, iid - k.y); }\n"
+    @"                tint[k.y ? k.x : pid], uv, k.x); }\n"
     @"fragment float4 fs(Out in [[stage_in]]) { return in.col; }\n";
 
 typedef struct { float p[2]; float c[4]; } Raw;
@@ -125,7 +127,9 @@ static int render(id<MTLDevice> dev, id<MTLCommandQueue> q, Draw draw, uint8_t *
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         id<MTLDevice> dev = nil;
-        if (argc == 2) {
+        const char *only = argc > 2 ? argv[2] : NULL;
+        const NSUInteger onlyCps = argc > 3 ? strtoul(argv[3], NULL, 10) : 0;
+        if (argc > 1) {
             CHECK([[NSBundle bundleWithPath:@(argv[1])] load], "bundle");
             dev = [[NSClassFromString(@"GarnetDevice") alloc] init];
             if ([(id)dev respondsToSelector:sel_registerName("initLimits")])
@@ -144,10 +148,16 @@ int main(int argc, const char *argv[]) {
         for (int i = 0; i < 6 * PATCHES; ++i) factors[i] = four;
         id<MTLBuffer> fb = [dev newBufferWithBytes:factors length:sizeof(factors) options:shared];
         const float tints[4][4] = {{1, 1, 1, 1}, {0.5f, 1, 1, 1}, {1, 0.5f, 1, 1}, {1, 1, 0.5f, 1}};
-        id<MTLBuffer> tb = [dev newBufferWithBytes:tints length:sizeof(tints) options:shared];
+        /* Padded, so that a wrong instance index reads a visibly wrong tint. */
+        id<MTLBuffer> tb = [dev newBufferWithLength:65536 options:shared];
+        for (size_t i = 0; i < tb.length / 16; ++i) {
+            const float wrong[4] = {0.25f, 0.25f, 0.25f, 1};
+            memcpy((uint8_t *)tb.contents + i * 16, i < 4 ? tints[i] : wrong, 16);
+        }
 
-        int failures = 0;
+        int failures = 0, ran = 0;
         for (NSUInteger cps = 3; cps <= 4; ++cps) {
+            if (onlyCps && cps != onlyCps) continue;
             /* PATCHES patches side by side, each with its own colours. */
             Raw source[PATCHES * 4];
             for (NSUInteger p = 0; p < PATCHES; ++p) {
@@ -208,14 +218,19 @@ int main(int argc, const char *argv[]) {
                     id<MTLBuffer> d = [dev newBufferWithBytes:data length:sizeof(Raw) * n * cps options:shared];
                     id<MTLBuffer> t = [dev newBufferWithBytes:tint length:16 * n options:shared];
                     return [^(id<MTLRenderCommandEncoder> e) {
-                        const uint32_t k[2] = {instances > 1, (uint32_t)baseInstance};
                         [e setRenderPipelineState:ref];
                         [e setVertexBuffer:d offset:0 atIndex:10];
                         [e setVertexBuffer:instances > 1 ? tb : t offset:0 atIndex:11];
-                        [e setVertexBytes:k length:sizeof(k) atIndex:12];
                         [e setTessellationFactorBuffer:fb offset:0 instanceStride:0];
-                        [e drawPatches:0 patchStart:0 patchCount:n patchIndexBuffer:nil
-                            patchIndexBufferOffset:0 instanceCount:instances baseInstance:baseInstance];
+                        /* One draw per instance, its number given as a constant: the
+                         * reference does not depend on [[instance_id]]. */
+                        for (NSUInteger i = 0; i < instances; ++i) {
+                            const uint32_t k[2] = {instances > 1 ? (uint32_t)(baseInstance + i) : 0,
+                                                   instances > 1};
+                            [e setVertexBytes:k length:sizeof(k) atIndex:12];
+                            [e drawPatches:0 patchStart:0 patchCount:n patchIndexBuffer:nil
+                                patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+                        }
                     } copy];
                 };
             void (^bind)(id<MTLRenderCommandEncoder>, id<MTLRenderPipelineState>, id<MTLBuffer>) =
@@ -291,6 +306,8 @@ int main(int argc, const char *argv[]) {
                 }},
             };
             for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+                if (only && strcmp(only, cases[i].name) != 0) continue;
+                ++ran;
                 static uint8_t want[W * W * 4], got[W * W * 4];
                 if (render(dev, q, cases[i].want, want) || render(dev, q, cases[i].got, got)) return 1;
                 int lit = 0, differ = 0;
@@ -304,7 +321,7 @@ int main(int argc, const char *argv[]) {
                 failures += !ok;
             }
         }
-        CHECK(failures == 0, "%d case(s)", failures);
+        CHECK(failures == 0 && ran > 0, "%d case(s) failed, %d ran", failures, ran);
     }
     printf("TESS_STAGE_IN_PASS\n");
     return 0;

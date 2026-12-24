@@ -1025,8 +1025,9 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     }
     GarnetNativeRenderPipelineState *pso = [self gmActiveRenderPipeline];
     gm::native::mtl::TessPipelineMeta meta{};
+    const bool haveMeta = gm::native::mtl::get_tess_pipeline_meta(pso, meta);
     if (cpCount == 0 && meta.zero_control_points) cpCount = 1;
-    if (!gm::native::mtl::get_tess_pipeline_meta(pso, meta) || !meta.regs.valid ||
+    if (!haveMeta || !meta.regs.valid ||
         cpCount != meta.input_control_points || cpCount == 0) {
         fail(@"indirect patch draw requires a matching tessellation pipeline");
         return;
