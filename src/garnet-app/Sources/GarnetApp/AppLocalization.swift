@@ -1757,7 +1757,7 @@ extension L10nKey {
         case .techLblWatchdog: return "Boot Watchdog:"
         case .techLblFailedBootCount: return "Failed Boot Count:"
         case .dispAutoShort: return "Auto (203)"
-        case .techRunningBuild: return "%1$@ (build %2$@)"
+        case .techRunningBuild: return "%1$@ (build %2$d)"
         case .vkPillIcdManifest: return "ICD Manifest"
         case .vkPillMvkBridge: return "MoltenVK Bridge"
         case .vkPillSessionEnv: return "Session Env"
