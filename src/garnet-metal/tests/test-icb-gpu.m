@@ -3,6 +3,8 @@
  * MTLIndirectCommandBuffer execution across sub-ranges and inherit-pipeline modes.
  */
 #import "gm_live_fixture.h"
+#import <objc/message.h>
+#import <objc/runtime.h>
 #include <stdio.h>
 
 static NSString *const kIcbGpuSrc =
@@ -43,9 +45,17 @@ static NSString *const kIcbGpuSrc =
     @"    cmd.concurrent_dispatch_threadgroups(uint3(1,1,1), uint3(4,1,1));\n"
     @"}\n";
 
-int main(void) {
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        id<MTLDevice> dev = gm_live_device();
+        id<MTLDevice> dev = nil;
+        if (argc == 2) { /* a Metal bundle to test instead of the installed device */
+            if (![[NSBundle bundleWithPath:@(argv[1])] load]) return 1;
+            dev = [[NSClassFromString(@"GarnetDevice") alloc] init];
+            if ([(id)dev respondsToSelector:sel_registerName("initLimits")])
+                ((void (*)(id, SEL))objc_msgSend)(dev, sel_registerName("initLimits"));
+        } else {
+            dev = gm_live_device();
+        }
         if (!dev) return 1;
         id<MTLCommandQueue> q = [dev newCommandQueue];
         NSError *err = nil;
@@ -67,7 +77,7 @@ int main(void) {
         if (!rpso || !encRpso) return 1;
 
         MTLIndirectCommandBufferDescriptor *ricbd = [MTLIndirectCommandBufferDescriptor new];
-        ricbd.commandTypes = MTLIndirectCommandTypeDraw;
+        ricbd.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
         ricbd.inheritBuffers = NO;
         ricbd.inheritPipelineState = NO;
         ricbd.maxVertexBufferBindCount = 2;

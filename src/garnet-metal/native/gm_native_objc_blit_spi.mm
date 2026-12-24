@@ -389,7 +389,9 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
         return;
     }
     if ([src gmSlotStrideBytes] != [dst gmSlotStrideBytes] ||
-        ([src gmCommandTypes] & ~[dst gmCommandTypes]) != 0u ||
+        [src gmCommandTypes] != [dst gmCommandTypes] ||
+        [src gmMaxVertexBufferBindCount] != [dst gmMaxVertexBufferBindCount] ||
+        [src gmMaxFragmentBufferBindCount] != [dst gmMaxFragmentBufferBindCount] ||
         (src == dst && destinationIndex < NSMaxRange(range) && range.location < destinationIndex + range.length)) {
         [cmd gmRecordEncodeError:make_native_objc_error(
             5, @"copyIndirectCommandBuffer: incompatible layouts or overlapping ranges")];
