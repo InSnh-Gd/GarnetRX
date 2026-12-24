@@ -360,11 +360,9 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
         return false;
     }
 
-    if (sp.initial_viewport->width > 0.0f && sp.initial_viewport->height > 0.0f) {
-        if (!gm_native_gfx_encoder_set_viewport(&enc, 0u, sp.initial_viewport)) {
-            out_error = "set_viewport failed";
-            return false;
-        }
+    if (!gm_native_gfx_encoder_set_viewport(&enc, 0u, sp.initial_viewport)) {
+        out_error = "set_viewport failed";
+        return false;
     }
     if (!gm_native_gfx_encoder_set_scissor(&enc, 0u, sp.initial_scissor)) {
         out_error = "set_scissor failed";

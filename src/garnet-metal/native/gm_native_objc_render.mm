@@ -1595,6 +1595,13 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 - (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore { return _core; }
 - (BOOL)supportIndirectCommandBuffers { return _supportsIcb; }
 - (const gm_native_gfx_pipeline_state_t &)gmGfxPipelineState { return _gfxPso; }
+- (void)gmSetRasterOp:(uint8_t)op samplesOff:(uint32_t)samplesOff depthStencilWrites:(BOOL)writes {
+    _gfxPso.raster_op = op;
+    _gfxPso.samples_off = samplesOff;
+    _gfxPso.ds_write_disabled = !writes;
+    if (op == 0u) return;
+    for (auto &b : _blends) b.blend_enable = false;
+}
 - (const gm_native_gfx_pso_pm4_chunk_t &)gmBakedPipelinePm4 { return _bakedPsoPm4; }
 - (const gm_native_gfx_blend_state_t &)gmBlendForAttachment:(NSUInteger)index {
     static const gm_native_gfx_blend_state_t kDefault = {false, 1, 0, 0, 1, 0, 0, 0xFu};

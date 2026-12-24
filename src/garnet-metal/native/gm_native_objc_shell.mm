@@ -1521,12 +1521,14 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
                     }
                     gm::native::ba::ArchiveRenderPayload payload;
                     if ([arch gmLookupRenderPayloadForKey:key outPayload:payload]) {
-                        return [[GarnetNativeRenderPipelineState alloc]
+                        GarnetNativeRenderPipelineState *pso = [[GarnetNativeRenderPipelineState alloc]
                             initWithCore:_core
                                   device:self
                               descriptor:rpd
                           archivePayload:payload
                                    error:error];
+                        [pso gmSetPipelineDescriptor:descriptor];
+                        return pso;
                     }
                 }
             }
@@ -1607,12 +1609,14 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
             }
             gm::native::ba::ArchiveRenderPayload payload;
             if ([arch gmLookupRenderPayloadForKey:key outPayload:payload]) {
-                return [[GarnetNativeRenderPipelineState alloc]
+                GarnetNativeRenderPipelineState *pso = [[GarnetNativeRenderPipelineState alloc]
                     initWithCore:_core
                           device:self
                       descriptor:rpd
                   archivePayload:payload
                            error:error];
+                [pso gmSetPipelineDescriptor:descriptor];
+                return pso;
             }
         }
         if (error) {

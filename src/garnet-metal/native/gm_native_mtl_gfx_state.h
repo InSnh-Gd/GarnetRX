@@ -420,6 +420,9 @@ MtlStatus validate_render_pipeline_desc(const RenderPipelineDescInput &in,
                                         gm_native_gfx_blend_state_t out_blends[kGfx12MaxColorTargets],
                                         std::string &out_error);
 
+/* The samples left by a mask and by a coverage value, which stands for a share of all samples. */
+uint32_t covered_samples(uint32_t sample_count, uint64_t mask, float coverage, bool invert_coverage);
+
 struct ViewportInput {
     double origin_x = 0.0;
     double origin_y = 0.0;

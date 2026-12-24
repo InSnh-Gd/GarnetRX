@@ -75,6 +75,33 @@ id extended_pipeline(id pipeline, GarnetDevice *device, NSArray *vertex, NSArray
     return [(id<MTLDevice>)device newRenderPipelineStateWithDescriptor:d error:error];
 }
 
+/* State that OpenGL and other system frameworks set through private descriptor properties. */
+void apply_private_state(GarnetNativeRenderPipelineState *pipeline, MTLRenderPipelineDescriptor *d) {
+    auto number = [&](const char *name, NSUInteger fallback) -> NSUInteger {
+        const SEL sel = sel_registerName(name);
+        return [d respondsToSelector:sel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(d, sel) : fallback;
+    };
+    auto flag = [&](const char *name) -> bool {
+        const SEL sel = sel_registerName(name);
+        return [d respondsToSelector:sel] && ((BOOL (*)(id, SEL))objc_msgSend)(d, sel);
+    };
+    uint8_t rasterOp = flag("isLogicOperationEnabled") ? 1u + (number("logicOperation", 2u) & 0xFu) : 0u;
+    for (NSUInteger i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
+        const auto *t = gm::native::mtl::lookup_mtl_format_traits((uint32_t)d.colorAttachments[i].pixelFormat);
+        /* Logic operations are defined on integers and plain normalized formats only. */
+        if (t && (t->is_float || t->is_srgb)) rasterOp = 0u;
+    }
+    const SEL coverageSel = sel_registerName("sampleCoverage");
+    const float coverage =
+        [d respondsToSelector:coverageSel] ? ((float (*)(id, SEL))objc_msgSend)(d, coverageSel) : 1.0f;
+    const uint32_t samples = (uint32_t)std::max<NSUInteger>(d.rasterSampleCount, 1u);
+    const uint32_t covered = gm::native::mtl::covered_samples(samples, number("sampleMask", NSUIntegerMax), coverage,
+                                                              flag("sampleCoverageInvert"));
+    [pipeline gmSetRasterOp:rasterOp
+                 samplesOff:~covered & ((1u << samples) - 1u)
+         depthStencilWrites:!flag("isDepthStencilWriteDisabled")];
+}
+
 } // namespace
 
 @implementation NSObject (GmRenderPipelineDescription)
@@ -84,6 +111,8 @@ id extended_pipeline(id pipeline, GarnetDevice *device, NSArray *vertex, NSArray
     if ([descriptor isKindOfClass:MTLRenderPipelineDescriptor.class]) {
         auto *d = static_cast<MTLRenderPipelineDescriptor *>(descriptor);
         extensible = d.supportAddingVertexBinaryFunctions || d.supportAddingFragmentBinaryFunctions;
+        if ([self isKindOfClass:GarnetNativeRenderPipelineState.class])
+            apply_private_state((GarnetNativeRenderPipelineState *)self, d);
     } else if ([descriptor isKindOfClass:MTLTileRenderPipelineDescriptor.class]) {
         auto *d = static_cast<MTLTileRenderPipelineDescriptor *>(descriptor);
         extensible = d.supportAddingBinaryFunctions;

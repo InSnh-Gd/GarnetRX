@@ -807,7 +807,7 @@ MtlStatus validate_msaa_resolve_attachment(const MsaaResolveValidationInput &in,
     if (!wants_resolve) {
         return MtlStatus::Ok;
     }
-    if (in.src_samples <= 1u) {
+    if (in.src_samples <= 1u && !in.drawn) {
         out_error = "MSAA resolve storeAction requires color attachment sampleCount > 1";
         return MtlStatus::InvalidArgument;
     }
@@ -823,7 +823,7 @@ MtlStatus validate_msaa_resolve_attachment(const MsaaResolveValidationInput &in,
         out_error = "resolveTexture dimensions must match MSAA color attachment dimensions";
         return MtlStatus::InvalidArgument;
     }
-    if (in.dst_format != in.src_format) {
+    if (in.dst_format != in.src_format && !in.drawn) {
         out_error = "resolveTexture pixelFormat must match MSAA color attachment pixelFormat";
         return MtlStatus::InvalidArgument;
     }

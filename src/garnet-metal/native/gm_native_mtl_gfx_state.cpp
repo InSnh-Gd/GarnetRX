@@ -1335,6 +1335,17 @@ MtlStatus validate_render_pipeline_desc(const RenderPipelineDescInput &in,
     return MtlStatus::Ok;
 }
 
+uint32_t covered_samples(uint32_t sample_count, uint64_t mask, float coverage, bool invert_coverage) {
+    const uint32_t all = (1u << std::min(sample_count, 16u)) - 1u;
+    const float share = coverage > 0.0f ? std::min(coverage, 1.0f) : 0.0f; /* NaN counts as 0 */
+    if (share < 1.0f) {
+        const uint32_t n = static_cast<uint32_t>(share * static_cast<float>(sample_count) + 0.5f);
+        const uint32_t kept = (1u << n) - 1u;
+        mask &= invert_coverage ? ~kept : kept;
+    }
+    return static_cast<uint32_t>(mask) & all;
+}
+
 MtlStatus validate_viewport(const ViewportInput &in,
                             bool y_flip,
                             gm_native_gfx_viewport_t &out_vp,

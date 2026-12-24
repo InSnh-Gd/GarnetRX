@@ -312,6 +312,7 @@ struct MsaaResolveValidationInput {
     uint32_t src_samples   = 1u;
     uint32_t src_format    = 0u;
     bool     has_resolve   = false;
+    bool     drawn         = false; /* A pass of its own, which also copies one sample and converts */
     uint32_t dst_w         = 0u;
     uint32_t dst_h         = 0u;
     uint32_t dst_samples   = 1u;

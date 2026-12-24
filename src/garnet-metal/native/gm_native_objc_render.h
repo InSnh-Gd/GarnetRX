@@ -61,6 +61,8 @@ __attribute__((visibility("hidden")))
 
 - (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore;
 - (const gm_native_gfx_pipeline_state_t &)gmGfxPipelineState;
+/* A logic operation (0 = none, else 1 + its number), samples nothing may cover, and the depth write switch. */
+- (void)gmSetRasterOp:(uint8_t)op samplesOff:(uint32_t)samplesOff depthStencilWrites:(BOOL)writes;
 - (const gm_native_gfx_pso_pm4_chunk_t &)gmBakedPipelinePm4;
 - (const gm_native_gfx_blend_state_t &)gmBlendForAttachment:(NSUInteger)index;
 - (BOOL)gmHasFragmentStage;

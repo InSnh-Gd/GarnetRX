@@ -260,6 +260,8 @@ using gm::native::render_detail::StageBindSlot;
                        slice:(NSUInteger)slice source:(GarnetNativeTexture *)source;
 /* Encodes the depth, stencil and y-inverted colour resolves once the main pass is recorded. */
 - (void)gmEncodeSeparateResolves:(uint32_t)layers;
+/* The fixed-function resolve cannot mirror, convert or copy a single sample. */
+- (BOOL)gmDrawsColorResolve:(uint32_t)index;
 @end
 
 @interface GarnetNativeRenderCommandEncoder (IndirectCommands)

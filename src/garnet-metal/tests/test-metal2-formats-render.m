@@ -116,8 +116,8 @@ static int test_depth_stencil_and_msaa(id<MTLDevice> dev, id<MTLCommandQueue> q,
 
     id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
     [re setRenderPipelineState:pso];
+    [re setStencilReferenceValue:1]; /* Encoder state, so it outlives the state object set next. */
     [re setDepthStencilState:dss];
-    [re setStencilReferenceValue:1];
     float zFront = 0.25f, zBack = 0.75f;
     float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
     float red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };

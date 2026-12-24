@@ -192,6 +192,8 @@ typedef struct gm_native_gfx_depth_stencil_state {
     bool                         depth_bounds_enable; /* Test the stored depth against [min, max] */
     float                        depth_bounds_min;
     float                        depth_bounds_max;
+    uint8_t                      raster_op;           /* As in the pipeline */
+    uint32_t                     samples_off;
 } gm_native_gfx_depth_stencil_state_t;
 
 typedef struct gm_native_gfx_depth_target {
@@ -300,6 +302,9 @@ typedef struct gm_native_gfx_pipeline_state {
     bool     ps_early_fragment_tests;
     bool     ps_ordered;            /* Raster order groups */
     bool     ps_ordered_per_sample;
+    bool     ds_write_disabled;     /* Leaves depth and stencil alone whatever the depth state says */
+    uint8_t  raster_op;             /* 0 = none, else 1 + the logic operation of the descriptor */
+    uint32_t samples_off;           /* Samples that no draw covers */
 } gm_native_gfx_pipeline_state_t;
 
 /* Sample positions chosen by a render pass, on the hardware's 1/16 pixel grid around the center. */
@@ -339,6 +344,13 @@ static inline void gm_native_gfx_ds_from_pipeline(gm_native_gfx_depth_stencil_st
     ds->ps_ordered = pso->ps_ordered;
     ds->ps_ordered_per_sample = pso->ps_ordered_per_sample;
     ds->ps_log2_samples = pso->raster_samples >= 8u ? 3u : (uint8_t)(pso->raster_samples / 2u);
+    ds->raster_op = pso->raster_op;
+    ds->samples_off = pso->samples_off;
+    if (pso->ds_write_disabled) {
+        ds->depth_write_enable = false;
+        ds->front_stencil.write_mask = 0u;
+        ds->back_stencil.write_mask = 0u;
+    }
 }
 
 /* ---- Shadow Register Cache for Dirty-State Elision ---- */
@@ -1739,6 +1751,18 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
     return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
+/* The ROP3 byte of a logic operation: bit n of it is the result for source 0xCC and target 0xAA. */
+static inline uint32_t gm_native_gfx_rop3(uint8_t raster_op) {
+    static const uint8_t kRop3[17] = {
+        0xCC,                   /* none: copy */
+        0x00, 0xFF, 0xCC, 0x33, /* clear, set, copy, copy inverted */
+        0xAA, 0x55, 0x88, 0x77, /* no-op, invert, and, nand */
+        0xEE, 0x11, 0x66, 0x99, /* or, nor, xor, equivalence */
+        0x44, 0x22, 0xDD, 0xBB, /* and reverse, and inverted, or reverse, or inverted */
+    };
+    return (uint32_t)kRop3[raster_op <= 16u ? raster_op : 0u] << 16;
+}
+
 static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
     gm_native_gfx_encoder_t *enc,
     const gm_native_gfx_depth_stencil_state_t *ds) {
@@ -1839,6 +1863,12 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
     ok = ok && gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028088_DB_STENCIL_REF, s_ref);
     const uint32_t mask_pair[2] = { s_read, s_write };
     ok = ok && gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028090_DB_STENCIL_READ_MASK, mask_pair, 2u);
+    const uint32_t covered = ~ds->samples_off & 0xFFFFu;
+    const uint32_t aa_mask[2] = { covered | (covered << 16), covered | (covered << 16) };
+    ok = ok && gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, aa_mask, 2u);
+    if (enc->pass_color_enable_mask != 0u)
+        ok = ok && gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028858_CB_COLOR_CONTROL,
+                                             GM_NATIVE_CB_CC_MODE_NORMAL | gm_native_gfx_rop3(ds->raster_op));
     if (!ok) {
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;

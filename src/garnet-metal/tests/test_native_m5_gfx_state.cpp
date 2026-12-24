@@ -298,6 +298,12 @@ int test_render_pipeline_pass_viewport_draw_and_rsrc() {
     rpd.vertex_function_type = static_cast<uint64_t>(MtlFunctionType::Kernel);
     CHECK(validate_render_pipeline_desc(rpd, blends, err) == MtlStatus::InvalidArgument);
 
+    CHECK(covered_samples(4u, ~0ull, 1.0f, true) == 0xFu);
+    CHECK(covered_samples(4u, 0xAu, 1.0f, false) == 0xAu);
+    CHECK(covered_samples(4u, ~0ull, 0.5f, false) == 0x3u);
+    CHECK(covered_samples(4u, 0x5u, 0.5f, true) == 0x4u);
+    CHECK(covered_samples(1u, ~0ull, NAN, false) == 0u);
+
     /* Viewport & scissor */
     gm_native_gfx_viewport_t vp;
     CHECK(validate_viewport({0, 0, 640, 480, 0.0, 1.0}, true, vp, err) == MtlStatus::Ok);

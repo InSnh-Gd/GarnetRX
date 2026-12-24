@@ -222,6 +222,9 @@ struct IoSurfaceWrites {
             _colors[i].resolveTexture = rt;
             _colors[i].resolveLevel = ca.resolveLevel;
             _colors[i].resolveSlice = ca.resolveSlice;
+            const SEL yInvert = NSSelectorFromString(@"yInvert"); /* Set by OpenGL */
+            _colorResolveYInvert[i] = [ca respondsToSelector:yInvert] && ((BOOL (*)(id, SEL))objc_msgSend)(ca, yInvert);
+            rvi.drawn = _colorResolveYInvert[i];
             rvi.has_resolve = true;
             rvi.dst_w = static_cast<uint32_t>(std::max<NSUInteger>(1, rt.width >> ca.resolveLevel));
             rvi.dst_h = static_cast<uint32_t>(std::max<NSUInteger>(1, rt.height >> ca.resolveLevel));
@@ -616,16 +619,17 @@ struct IoSurfaceWrites {
 
 - (void)setDepthStencilState:(nullable id)depthStencilState {
     if (_ended) return;
-    if (!depthStencilState) {
-        _depthStencil = default_depth_stencil_state();
-        return;
-    }
-    if (![depthStencilState isKindOfClass:[GarnetNativeDepthStencilState class]]) {
+    if (depthStencilState && ![depthStencilState isKindOfClass:[GarnetNativeDepthStencilState class]]) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, @"setDepthStencilState requires GarnetNativeDepthStencilState")];
         return;
     }
-    _depthStencil = [static_cast<GarnetNativeDepthStencilState *>(depthStencilState) gmState];
+    /* The reference values belong to the encoder, not to the state object. */
+    const uint8_t front = _depthStencil.front_stencil.ref_value, back = _depthStencil.back_stencil.ref_value;
+    _depthStencil = depthStencilState ? [static_cast<GarnetNativeDepthStencilState *>(depthStencilState) gmState]
+                                      : default_depth_stencil_state();
+    _depthStencil.front_stencil.ref_value = front;
+    _depthStencil.back_stencil.ref_value = back;
 }
 
 - (void)setStencilReferenceValue:(uint32_t)referenceValue {
@@ -1958,7 +1962,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
         const auto &ct = colors[i];
         if (!ct.enabled || !ct.needsResolve || !ct.texture || !ct.resolveTexture ||
-            _colorResolveYInvert[i])
+            [self gmDrawsColorResolve:i])
             continue;
         const uint32_t dstSlices = texture_total_slices(ct.resolveTexture);
         for (uint32_t layer = 0u; layer < layers; ++layer) {

@@ -139,6 +139,21 @@ int main(int argc, const char **argv) {
             fprintf(stderr, "VIEWPORT_FAIL viewport array covered=%lu\n", (unsigned long)n);
             ++failures;
         }
+        /* A negative size mirrors the image: the triangle's wide side moves to the other half. */
+        for (int flip = 0; flip < 4; ++flip) {
+            const BOOL fx = flip & 1, fy = flip & 2;
+            const float one = 1.0f;
+            const NSUInteger big = covered(queue, target, pass, ^(id<MTLRenderCommandEncoder> enc) {
+                [enc setRenderPipelineState:pso[0]];
+                [enc setVertexBytes:&one length:4 atIndex:0];
+                [enc setViewport:(MTLViewport){fx ? 32 : 0, fy ? 32 : 0, fx ? -32 : 32, fy ? -32 : 32, 0, 1}];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }, MTLRegionMake2D(fx ? 16 : 0, fy ? 0 : 16, 16, 16), &outside);
+            if (big != 256 || outside < 200 || outside > 300) {
+                fprintf(stderr, "VIEWPORT_FAIL mirror %d corner=%lu rest=%lu\n", flip, (unsigned long)big, (unsigned long)outside);
+                ++failures;
+            }
+        }
         if (!failures) puts("VIEWPORT_PASS");
         return failures ? 1 : 0;
     }
