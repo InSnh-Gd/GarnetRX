@@ -249,6 +249,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     uint8_t _fsInlineSlots[8];
     BOOL _alphaToCoverage;
     BOOL _alphaToOne;
+    uint32_t _maxVertexAmplificationCount;
     BOOL _fsUsesDiscard;
     BOOL _fsWritesDepth;
     BOOL _fsWritesStencil;
@@ -473,6 +474,21 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     if ([descriptor respondsToSelector:@selector(alphaToOneEnabled)]) {
         _alphaToOne = ((BOOL (*)(id, SEL))objc_msgSend)(
             descriptor, @selector(alphaToOneEnabled));
+    }
+    _maxVertexAmplificationCount = 1u;
+    if ([descriptor respondsToSelector:@selector(maxVertexAmplificationCount)]) {
+        const NSUInteger requested = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+            descriptor, @selector(maxVertexAmplificationCount));
+        const uint32_t device_max = gm::native::mtl::native_vertex_amp_max_count();
+        if (requested > device_max) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, [NSString stringWithFormat:@"unsupported maxVertexAmplificationCount %llu (device max %u)",
+                                                  static_cast<unsigned long long>(requested), device_max]);
+            }
+            return nil;
+        }
+        if (requested) _maxVertexAmplificationCount = static_cast<uint32_t>(requested);
     }
 
     uint32_t sampleCount = 1u;
@@ -1032,7 +1048,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     if (!gm::native::mesh::validate_mesh_object_pipeline_desc(objIn, verr) ||
         (gFrag && !gm::native::render_detail::color_inputs_bindable(
                       fragNir0.meta.fb_fetch_mask, [descriptor performSelector:@selector(colorAttachments)],
-                      false, verr))) {
+                      verr))) {
         if (objNir.nir) ralloc_free(objNir.nir);
         ralloc_free(meshNir0.nir);
         if (meshNir1.nir) ralloc_free(meshNir1.nir);
@@ -1365,6 +1381,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
 - (BOOL)gmFsUsesStageTable { return _fsUsesStageTable; }
 - (uint8_t)gmFsInlineCount { return _fsInlineCount; }
 - (uint8_t)gmFsInlineSlot:(uint8_t)i { return i < _fsInlineCount ? _fsInlineSlots[i] : 0u; }
+- (uint32_t)gmMaxVertexAmplificationCount { return _maxVertexAmplificationCount ? _maxVertexAmplificationCount : 1u; }
 - (BOOL)gmAlphaToCoverage { return _alphaToCoverage; }
 - (BOOL)gmAlphaToOne { return _alphaToOne; }
 - (BOOL)gmFsUsesDiscard { return _fsUsesDiscard; }

@@ -17,7 +17,9 @@
 namespace gm::native {
 
 struct GfxIcbStateBlock {
-    std::vector<uint32_t> dwords; /* barrier_dw of barrier PM4, then state_dw of registers */
+    /* barrier_dw of barrier PM4, copied for commands with a barrier, then state_dw copied for
+     * every command. A pipeline that reads its color targets has its barrier in state_dw. */
+    std::vector<uint32_t> dwords;
     uint32_t barrier_dw = 0u;
     uint32_t state_dw = 0u;
     bool post_draw_bop = false;
@@ -37,9 +39,12 @@ inline bool build_gfx_icb_state_block(const gm_native_gfx_encoder_t &live,
     gm_native_gfx_ib_chain_init(chain.get(), 0u);
     if (!gm_native_gfx_ib_chain_add_chunk(chain.get(), buf.data(), 0x1000ull, kCapDw))
         return false;
-    if (!gm_native_gfx_emit_barrier(chain.get(), GM_NATIVE_BARRIER_L0_COHERENT, false, false, false))
+    /* Commands of one execution may overlap, so each draw that reads its color targets flushes
+     * the color cache first. */
+    const bool fetches = pipeline.ps_color_fetch_mask != 0u;
+    if (!gm_native_gfx_emit_barrier(chain.get(), GM_NATIVE_BARRIER_L0_COHERENT, fetches, false, fetches))
         return false;
-    out.barrier_dw = chain->chunks[0].len_dw;
+    out.barrier_dw = fetches ? 0u : chain->chunks[0].len_dw;
 
     auto enc = std::make_unique<gm_native_gfx_encoder_t>(live);
     enc->chain = chain.get();

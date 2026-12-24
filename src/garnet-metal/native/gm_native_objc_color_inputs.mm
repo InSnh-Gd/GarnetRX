@@ -11,12 +11,8 @@
 namespace gm::native::render_detail {
 
 bool color_inputs_bindable(uint32_t mask, MTLRenderPipelineColorAttachmentDescriptorArray *targets,
-                           bool indirect, std::string &err) {
+                           std::string &err) {
     static_assert(gm::air::kGmStageTableColorFetchBase + 8u * 32u <= kStageTableAllocBytes);
-    if (mask != 0u && indirect) {
-        err = "UNSUPPORTED: [[color(n)]] inputs in pipelines for indirect command buffers";
-        return false;
-    }
     for (uint32_t i = 0u; i < 32u; ++i) {
         if (!((mask >> i) & 1u)) continue;
         if (i < 8u && targets[i].pixelFormat != MTLPixelFormatInvalid) continue;

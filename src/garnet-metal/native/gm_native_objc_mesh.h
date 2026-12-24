@@ -76,6 +76,7 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmFsUsesStageTable;
 - (uint8_t)gmFsInlineCount;
 - (uint8_t)gmFsInlineSlot:(uint8_t)i;
+- (uint32_t)gmMaxVertexAmplificationCount;
 - (BOOL)gmAlphaToCoverage;
 - (BOOL)gmAlphaToOne;
 - (BOOL)gmFsUsesDiscard;

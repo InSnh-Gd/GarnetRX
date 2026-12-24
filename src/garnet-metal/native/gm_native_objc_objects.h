@@ -410,6 +410,9 @@ __attribute__((visibility("hidden")))
 /* Lazily register this PSO in the device ICB mirror table; returns its GPU VA
  * (0 if the PSO was not created with supportIndirectCommandBuffers=YES). */
 - (uint64_t)gmEnsureIcbMirrorGpuVA;
+/* The same mirror for the runtime's own indirect dispatches, whatever the pipeline
+ * descriptor said; 0 if the expander cannot drive the kernel. */
+- (uint64_t)gmEnsureDispatchMirrorGpuVA;
 - (uint32_t)gmIcbPsoId;
 
 - (BOOL)gmGetKernelForLocalSize:(const uint32_t *)localSize

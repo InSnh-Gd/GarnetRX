@@ -1161,6 +1161,25 @@ static inline bool gm_native_ib_emit_barrier(gm_native_compute_ib_t *ib,
     return true;
 }
 
+/* First IB in front of a GPU-written compute IB, padded to 8 dwords. Its barrier is the
+ * dependency on whatever the compute queue ran before (docs/INVARIANTS.md): queue order
+ * alone does not wait for earlier dispatches. */
+static inline bool gm_native_ib_emit_external_prologue(gm_native_compute_ib_t *ib,
+                                                       uint64_t scratch_gpu_va,
+                                                       uint32_t scratch_tmpring_size,
+                                                       uint64_t border_color_va) {
+    if (!gm_native_ib_emit_barrier(ib, GM_NATIVE_BARRIER_HOST_VISIBLE) ||
+        !gm_native_ib_emit_preamble(ib, scratch_gpu_va, scratch_tmpring_size) ||
+        !gm_native_ib_emit_border_colors(ib, border_color_va))
+        return false;
+    while ((ib->len_dw & 7u) != 0u) {
+        if (ib->len_dw >= ib->cap_dw)
+            return false;
+        ib->buf[ib->len_dw++] = GM_NATIVE_PM4_PKT3_NOP1;
+    }
+    return true;
+}
+
 /* ---- GFX12 RELEASE_MEM(TIMESTAMP) encodings (compute ring / MEC) ---- */
 #define GM_NATIVE_PM4_EVENT_BOTTOM_OF_PIPE_TS              0x28u
 #define GM_NATIVE_PM4_EVENT_INDEX_TS_FENCE                 5u

@@ -1657,7 +1657,42 @@ static int test_guard_band_of_wide_primitives(void) {
 
 } // namespace
 
+/* An indirect command buffer's expander runs inside the render IB: it drains itself and
+ * makes the PFP wait before the packet that executes its output can be fetched. */
+static int test_icb_expander_is_ordered_in_the_render_ib() {
+    std::vector<uint32_t> words(1024u, 0u);
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, 256u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, words.data(), 0x0000000120000000ull, 1024u));
+    gm_native_compute_dispatch_t dispatch = {};
+    dispatch.code_va = 0x0000000180000000ull;
+    dispatch.wave_size = 64u;
+    dispatch.num_user_sgprs = 4u;
+    for (uint32_t i = 0u; i < 3u; ++i) dispatch.threads[i] = dispatch.groups[i] = 1u;
+    CHECK(gm_native_gfx_emit_icb_expander(&chain, &dispatch));
+
+    const uint32_t len = gm_native_gfx_ib_active(&chain)->len_dw;
+    uint32_t drains_before = 0u, drains_after = 0u, dispatches = 0u, pfp_gcr = 0u;
+    for (uint32_t at = 0u; at < len;) {
+        CHECK((words[at] >> 30) == 3u);
+        const uint32_t op = (words[at] >> 8) & 0xFFu;
+        if (op == GM_NATIVE_PM4_OP_DISPATCH_DIRECT) ++dispatches;
+        if (op == GM_NATIVE_PM4_OP_EVENT_WRITE && (words[at + 1u] & 0x3Fu) == GM_NATIVE_EVENT_CS_PARTIAL_FLUSH)
+            ++(dispatches ? drains_after : drains_before);
+        if (op == GM_NATIVE_PM4_OP_ACQUIRE_MEM && dispatches &&
+            words[at + 1u] == GM_NATIVE_ACQUIRE_ENGINE_PFP)
+            pfp_gcr = words[at + 7u];
+        at += ((words[at] >> 16) & 0x3FFFu) + 2u;
+    }
+    CHECK(dispatches == 1u);
+    CHECK(drains_before == 1u && drains_after == 1u);
+    CHECK((pfp_gcr & GM_NATIVE_GCR_GL2_WB) != 0u);
+    return 0;
+}
+
 int main() {
+    if (test_icb_expander_is_ordered_in_the_render_ib() != 0)
+        return 1;
     if (test_all_six_rdna4_skus_ge_rings_and_preamble() != 0)
         return 1;
     if (test_dirty_state_elision_and_chained_ib_splitting() != 0)

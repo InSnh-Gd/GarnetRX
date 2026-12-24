@@ -191,6 +191,9 @@ NativeIcbStatus plan_expand_common(const gm_native_gpu_profile_t &profile,
     const bool use_indirect = (req.flags & NATIVE_ICB_FLAG_USE_INDIRECT_RANGE) != 0u;
     if (inherit_pipe && req.parent_pso_id >= req.pso_table_count)
         return NativeIcbStatus::PsoIdOutOfBounds;
+    const bool indirect_sizes = (req.flags & NATIVE_ICB_FLAG_INDIRECT_SIZES) != 0u;
+    if (indirect_sizes && (is_draw || use_indirect || req.direct_length != 1u))
+        return NativeIcbStatus::InvalidArg;
 
     if (!use_indirect) {
         if (req.direct_location > req.max_commands ||
@@ -220,8 +223,9 @@ NativeIcbStatus plan_expand_common(const gm_native_gpu_profile_t &profile,
     if (st != NativeIcbStatus::Ok)
         return st;
 
-    if (use_indirect) {
-        if (req.indirect_range_bytes < sizeof(NativeIcbIndirectRange))
+    if (use_indirect || indirect_sizes) {
+        if (req.indirect_range_bytes <
+            (indirect_sizes ? kNativeIcbIndirectSizesBytes : sizeof(NativeIcbIndirectRange)))
             return NativeIcbStatus::BudgetExceeded;
         st = validate_gpu_span(req.indirect_range_va, req.indirect_range_bytes, 4ull);
         if (st != NativeIcbStatus::Ok)
@@ -336,7 +340,7 @@ NativeIcbStatus plan_expand_common(const gm_native_gpu_profile_t &profile,
     const GpuSpan read_spans[4] = {
         {req.icb_slots_va, req.icb_slots_bytes},
         {req.pso_table_va, req.pso_table_bytes},
-        {req.indirect_range_va, use_indirect ? req.indirect_range_bytes : 0ull},
+        {req.indirect_range_va, use_indirect || indirect_sizes ? req.indirect_range_bytes : 0ull},
         {req.zero_page_va, req.zero_page_bytes},
     };
     if (spans_overlap(out_ib_span, out_stage_span))
@@ -370,7 +374,7 @@ NativeIcbStatus plan_expand_common(const gm_native_gpu_profile_t &profile,
     p.allowed_cmd_mask = req.allowed_cmd_mask;
     p.icb_slots_va = req.icb_slots_va;
     p.pso_table_va = req.pso_table_va;
-    p.indirect_range_va = use_indirect ? req.indirect_range_va : 0ull;
+    p.indirect_range_va = use_indirect || indirect_sizes ? req.indirect_range_va : 0ull;
     p.out_ib_base_va = req.out_ib_base_va;
     p.out_ib_budget_bytes = req.out_ib_budget_bytes;
     p.out_stage_table_base_va = req.out_stage_table_base_va;
@@ -594,7 +598,8 @@ NativeIcbStatus native_icb_validate_descriptor(uint32_t command_types,
 NativeIcbStatus native_icb_validate_cpu_compute_slot(const NativeIcbComputeSlot &slot,
                                                      uint32_t max_kernel_bind_count,
                                                      uint32_t max_lds_bytes,
-                                                     uint32_t *out_reason_code) {
+                                                     uint32_t *out_reason_code,
+                                                     uint32_t max_total_threads) {
     if (out_reason_code) *out_reason_code = 0u;
     if ((slot.flags & NATIVE_ICB_SLOT_FLAG_INVALID) != 0u) {
         if (out_reason_code) *out_reason_code = 1u;
@@ -623,7 +628,7 @@ NativeIcbStatus native_icb_validate_cpu_compute_slot(const NativeIcbComputeSlot 
     const uint64_t tg_prod = static_cast<uint64_t>(slot.threadgroup_size[0]) *
                              static_cast<uint64_t>(slot.threadgroup_size[1]) *
                              static_cast<uint64_t>(slot.threadgroup_size[2]);
-    if (tg_prod > 1024ull) {
+    if (tg_prod > std::min<uint64_t>(1024ull, max_total_threads)) {
         if (out_reason_code) *out_reason_code = 4u;
         return NativeIcbStatus::InvalidSlot;
     }
@@ -773,7 +778,8 @@ NativeIcbStatus native_icb_expand_compute_ref(const gm_native_gpu_profile_t &pro
     const bool use_indirect = (params.flags & NATIVE_ICB_FLAG_USE_INDIRECT_RANGE) != 0u;
     const bool strict_fc    = (params.flags & NATIVE_ICB_FLAG_STRICT_FAIL_CLOSED) != 0u;
 
-    if (use_indirect && !indirect_range) {
+    const bool indirect_sizes = (params.flags & NATIVE_ICB_FLAG_INDIRECT_SIZES) != 0u;
+    if ((use_indirect || indirect_sizes) && !indirect_range) {
         out_result.status = NativeIcbStatus::InvalidArg;
         return out_result.status;
     }
@@ -834,7 +840,9 @@ NativeIcbStatus native_icb_expand_compute_ref(const gm_native_gpu_profile_t &pro
                 continue;
             }
 
-            const NativeIcbComputeSlot &s = slots[src_idx];
+            NativeIcbComputeSlot s = slots[src_idx];
+            if (indirect_sizes) /* grid_size and threadgroup_size are adjacent */
+                std::memcpy(s.grid_size, indirect_range, kNativeIcbIndirectSizesBytes);
             if (s.kind == static_cast<uint32_t>(NativeIcbComputeKind::Empty) ||
                 (s.flags & NATIVE_ICB_SLOT_FLAG_DISABLED) != 0u) {
                 emit_slot_nop(true);
@@ -921,6 +929,9 @@ NativeIcbStatus native_icb_expand_compute_ref(const gm_native_gpu_profile_t &pro
             }
             if (tx == 0u || ty == 0u || tz == 0u ||
                 tx > 1024u || ty > 1024u || tz > 1024u ||
+                static_cast<uint64_t>(tx) * static_cast<uint64_t>(ty) * static_cast<uint64_t>(tz) >
+                    ((pso.flags >> kNativeIcbPsoMaxThreadsShift) ? (pso.flags >> kNativeIcbPsoMaxThreadsShift)
+                                                                 : 1024u) ||
                 static_cast<uint64_t>(tx) * static_cast<uint64_t>(ty) * static_cast<uint64_t>(tz) > 1024ull ||
                 grid_overflow || static_lds_blocks > GM_NATIVE_GFX12_MAX_LDS_BLOCKS ||
                 dyn_lds_blocks > GM_NATIVE_GFX12_MAX_LDS_BLOCKS ||

@@ -75,7 +75,7 @@ bool read_sample_positions(MTLRenderPassDescriptor *pass, uint32_t sampleCount,
 /* False when a [[color(n)]] input could not get a descriptor at draw time. */
 __attribute__((visibility("hidden")))
 bool color_inputs_bindable(uint32_t mask, MTLRenderPipelineColorAttachmentDescriptorArray *targets,
-                           bool indirect, std::string &err);
+                           std::string &err);
 
 /* Tells the fragment stage where the samples are, for interpolateAtSample and friends. */
 __attribute__((visibility("hidden")))

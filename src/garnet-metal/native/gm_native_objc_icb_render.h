@@ -36,12 +36,20 @@ uint32_t register_render_icb_pipeline(GarnetDeviceCore &core,
                                       GarnetNativeRenderPipelineState *pipeline,
                                       uint64_t * _Nullable outHandleVA);
 
+using ColorTargetList =
+    std::array<gm::native::render_detail::RecordedColorTarget, kGfx12MaxColorTargets>;
+
+/* [[color(n)]] mask of every registered pipeline together. */
+uint32_t render_icb_color_fetch_mask(GarnetDeviceCore &core);
+
 /* Fills call.icb_prepare for an ExecuteIcb draw. keep receives the buffers the
  * GPU reads and must live until the pass completes. */
 void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core,
                              const gm::native::render_detail::RecordedDraw &draw,
                              uint32_t colorEnableMask, uint64_t heapVA, uint64_t zeroPageVA,
-                             NSMutableArray *keep, gm::native::NativeGfxDrawCall &call);
+                             uint32_t ampId, const ColorTargetList &colors, uint32_t colorBinding,
+                             uint32_t layerOff, NSMutableArray *keep,
+                             gm::native::NativeGfxDrawCall &call);
 
 /* Largest scratch demand of any pipeline an ICB may name. */
 uint32_t render_icb_max_scratch(GarnetDeviceCore &core);

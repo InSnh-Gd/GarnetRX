@@ -464,22 +464,10 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
             }
             gm_native_compute_ib_t cib{};
             gm_native_ib_init(&cib, chk->buf + chk->len_dw, usable_cap - chk->len_dw);
-            /* GFX-ring compute preamble: enable all SE/CUs, 1D 64 interleave, START=0. */
-            if (!gm_native_ib_reserve(&cib, 16u)) {
+            if (!gm_native_gfx_emit_compute_preamble(&cib)) {
                 out_error = "tile compute preamble overflowed IB";
                 return false;
             }
-            static constexpr uint32_t kTileAllSeMask[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-            static constexpr uint32_t kTileInterleave = GM_NATIVE_COMPUTE_DISPATCH_INTERLEAVE_1D_64;
-            static constexpr uint32_t kTileStartZero[3] = {0u, 0u, 0u};
-            gm_native_ib_emit_sh_seq(&cib, GM_NATIVE_R_00B858_COMPUTE_STATIC_THREAD_MGMT_SE0,
-                                     kTileAllSeMask, 2u);
-            gm_native_ib_emit_sh_seq(&cib, GM_NATIVE_R_00B864_COMPUTE_STATIC_THREAD_MGMT_SE2,
-                                     kTileAllSeMask, 2u);
-            gm_native_ib_emit_sh_seq(&cib, GM_NATIVE_R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE,
-                                     &kTileInterleave, 1u);
-            gm_native_ib_emit_sh_seq(&cib, GM_NATIVE_R_00B810_COMPUTE_START_X,
-                                     kTileStartZero, 3u);
             if (need_tile_scratch) {
                 if (!gm_native_ib_reserve(&cib, 7u)) {
                     out_error = "tile compute scratch register emission overflowed IB";
@@ -681,16 +669,18 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
             }
             break;
         case NativeGfxDrawKind::ExecuteIcb: {
-            uint64_t ib_va = 0ull;
-            uint32_t ib_dw = 0u;
+            NativeGfxIcbExpansion icb{};
             if (!d.icb_prepare || !gm_native_gfx_encoder_flush_pending(&enc) ||
-                !d.icb_prepare(enc, ib_va, ib_dw, out_error)) {
+                !d.icb_prepare(enc, icb, out_error)) {
                 if (out_error.empty()) out_error = "indirect command buffer expansion failed";
                 return false;
             }
+            const uint64_t ib_va = icb.ib_va;
+            const uint32_t ib_dw = icb.ib_dw;
             ok = true;
             if (ib_dw != 0u) {
-                ok = gm_native_gfx_ib_reserve(&chain, 4u);
+                ok = gm_native_gfx_emit_icb_expander(&chain, &icb.expander) &&
+                     gm_native_gfx_ib_reserve(&chain, 4u);
                 if (ok) {
                     gm_native_gfx_ib_emit_dw(&chain, gm_native_pm4_pkt3_gfx(
                                                          GM_NATIVE_PM4_OP_INDIRECT_BUFFER, 2u));
