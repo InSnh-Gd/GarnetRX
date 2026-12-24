@@ -497,6 +497,7 @@ static inline uint64_t gm_native_occlusion_query_bytes(uint32_t rb_count) {
 /* DB_SHADER_CONTROL (0x02806C) */
 #define GM_NATIVE_DB_SC_Z_EXPORT_EN                    (1u << 0)
 #define GM_NATIVE_DB_SC_STENCIL_TEST_VAL_EXPORT_EN     (1u << 1)
+#define GM_NATIVE_DB_SC_MASK_EXPORT_EN                 (1u << 8)
 #define GM_NATIVE_DB_SC_Z_ORDER(z)                     (((z) & 0x3u) << 4)
 #define GM_NATIVE_DB_SC_Z_ORDER_LATE_Z                 0u
 #define GM_NATIVE_DB_SC_Z_ORDER_EARLY_Z_THEN_LATE_Z    1u

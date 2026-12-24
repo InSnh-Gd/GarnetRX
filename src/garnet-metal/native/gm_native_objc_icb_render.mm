@@ -187,6 +187,7 @@ bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRender
     ds.ps_uses_discard = [pso gmFsUsesDiscard] ? true : false;
     ds.ps_exports_depth = [pso gmFsWritesDepth] ? true : false;
     ds.ps_exports_stencil = [pso gmFsWritesStencil] ? true : false;
+    ds.ps_exports_sample_mask = [pso gmFsWritesSampleMask] ? true : false;
     ds.alpha_to_coverage = [pso gmAlphaToCoverage] ? true : false;
     ds.alpha_to_one = [pso gmAlphaToOne] ? true : false;
     gm_native_gfx_blend_state_t blends[mtl::kGfx12MaxColorTargets] = {};

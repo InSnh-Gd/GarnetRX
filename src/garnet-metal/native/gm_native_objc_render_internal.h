@@ -110,6 +110,7 @@ nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
 @interface GarnetNativeRenderPipelineState (RenderInternal)
 - (void)gmWriteInlineSamplers:(void *)table fragment:(BOOL)fragment;
 - (BOOL)gmFsWritesStencil;
+- (BOOL)gmFsWritesSampleMask;
 @end
 
 NS_ASSUME_NONNULL_END

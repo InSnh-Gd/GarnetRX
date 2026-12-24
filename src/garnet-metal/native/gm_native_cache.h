@@ -299,6 +299,7 @@ struct MeshPipelineCachePayload {
     uint8_t  fs_uses_discard = 0u;
     uint8_t  fs_writes_depth = 0u;
     uint8_t  fs_writes_stencil = 0u;
+    uint8_t  fs_writes_sample_mask = 0u;
     uint8_t  needs_scratch_ring = 0u;
     uint32_t sample_count = 1u;
     uint32_t topology = 0u;

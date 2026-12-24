@@ -371,6 +371,7 @@ inline bool depth_stencil_equal(const gm_native_gfx_depth_stencil_state_t &a,
            stencil_face_equal(a.back_stencil, b.back_stencil) &&
            a.ps_exports_depth == b.ps_exports_depth &&
            a.ps_exports_stencil == b.ps_exports_stencil &&
+           a.ps_exports_sample_mask == b.ps_exports_sample_mask &&
            a.ps_uses_discard == b.ps_uses_discard &&
            a.alpha_to_coverage == b.alpha_to_coverage &&
            a.alpha_to_one == b.alpha_to_one &&

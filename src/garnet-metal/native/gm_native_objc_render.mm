@@ -743,6 +743,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     BOOL _fsUsesDiscard;
     BOOL _fsWritesDepth;
     BOOL _fsWritesStencil;
+    BOOL _fsWritesSampleMask;
     std::vector<std::string> _vsLinkedNames;
     std::vector<std::string> _fsLinkedNames;
 }
@@ -1327,6 +1328,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _fsUsesDiscard = compiled.io_link.fs_uses_discard ? YES : NO;
     _fsWritesDepth = compiled.io_link.fs_writes_depth ? YES : NO;
     _fsWritesStencil = compiled.io_link.fs_writes_stencil ? YES : NO;
+    _fsWritesSampleMask = compiled.io_link.fs_writes_sample_mask ? YES : NO;
 
     if (outPayload || (haveRenderCacheKey && canSaveDiskCache)) {
         gm::native::ba::ArchiveRenderPayload p{};
@@ -1382,7 +1384,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             (compiled.io_link.fs_writes_stencil ? (1u << 6) : 0u) |
             (copts.sample_shading ? (1u << 7) : 0u) |
             (in.alpha_to_coverage ? (1u << 8) : 0u) |
-            (in.alpha_to_one ? (1u << 9) : 0u);
+            (in.alpha_to_one ? (1u << 9) : 0u) |
+            (compiled.io_link.fs_writes_sample_mask ? (1u << 10) : 0u);
         p.sample_count = in.sample_count;
         for (uint32_t i = 0u; i < gm::native::ba::kMaxColorTargets; ++i) {
             p.blends[i].blend_enable = _blends[i].blend_enable ? 1u : 0u;
@@ -1591,6 +1594,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _fsUsesDiscard = (payload.io_flags & (1u << 4)) != 0u ? YES : NO;
     _fsWritesDepth = (payload.io_flags & (1u << 5)) != 0u ? YES : NO;
     _fsWritesStencil = (payload.io_flags & (1u << 6)) != 0u ? YES : NO;
+    _fsWritesSampleMask = (payload.io_flags & (1u << 10)) != 0u ? YES : NO;
 
     _core = std::move(core);
     _device = device;
@@ -1682,5 +1686,6 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
                error:nil];
 }
 - (BOOL)gmFsWritesStencil { return _fsWritesStencil; }
+- (BOOL)gmFsWritesSampleMask { return _fsWritesSampleMask; }
 
 @end

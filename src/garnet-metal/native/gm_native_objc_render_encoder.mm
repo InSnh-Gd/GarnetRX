@@ -1428,12 +1428,14 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         d.depthStencil.ps_uses_discard = [_meshPipeline gmFsUsesDiscard] ? true : false;
         d.depthStencil.ps_exports_depth = [_meshPipeline gmFsWritesDepth] ? true : false;
         d.depthStencil.ps_exports_stencil = [_meshPipeline gmFsWritesStencil] ? true : false;
+        d.depthStencil.ps_exports_sample_mask = [_meshPipeline gmFsWritesSampleMask] ? true : false;
         d.depthStencil.alpha_to_coverage = [_meshPipeline gmAlphaToCoverage] ? true : false;
         d.depthStencil.alpha_to_one = [_meshPipeline gmAlphaToOne] ? true : false;
     } else {
         d.depthStencil.ps_uses_discard = [_pipeline gmFsUsesDiscard] ? true : false;
         d.depthStencil.ps_exports_depth = [_pipeline gmFsWritesDepth] ? true : false;
         d.depthStencil.ps_exports_stencil = [_pipeline gmFsWritesStencil] ? true : false;
+        d.depthStencil.ps_exports_sample_mask = [_pipeline gmFsWritesSampleMask] ? true : false;
         d.depthStencil.alpha_to_coverage = [_pipeline gmAlphaToCoverage] ? true : false;
         d.depthStencil.alpha_to_one = [_pipeline gmAlphaToOne] ? true : false;
     }

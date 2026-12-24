@@ -1187,6 +1187,7 @@ void encode_mesh_cache_payload(const MeshPipelineCachePayload &p, std::vector<ui
     push_u8(out, p.fs_uses_discard);
     push_u8(out, p.fs_writes_depth);
     push_u8(out, p.fs_writes_stencil);
+    push_u8(out, p.fs_writes_sample_mask);
     push_u8(out, p.needs_scratch_ring);
     push_u32(out, p.sample_count);
     push_u32(out, p.topology);
@@ -1242,7 +1243,7 @@ bool decode_mesh_cache_payload(const uint8_t *data, size_t len, MeshPipelineCach
     c.off += 8u;
     if (!c.u8(out.alpha_to_coverage) || !c.u8(out.alpha_to_one) ||
         !c.u8(out.fs_uses_discard) || !c.u8(out.fs_writes_depth) ||
-        !c.u8(out.fs_writes_stencil) || !c.u8(out.needs_scratch_ring) ||
+        !c.u8(out.fs_writes_stencil) || !c.u8(out.fs_writes_sample_mask) || !c.u8(out.needs_scratch_ring) ||
         !c.u32(out.sample_count) || !c.u32(out.topology)) {
         return false;
     }

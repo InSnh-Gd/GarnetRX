@@ -251,6 +251,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     BOOL _fsUsesDiscard;
     BOOL _fsWritesDepth;
     BOOL _fsWritesStencil;
+    BOOL _fsWritesSampleMask;
     uint32_t _meshThreads[3];
     uint32_t _maxOutputVerts;
     uint32_t _maxOutputPrims;
@@ -833,6 +834,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
             _fsUsesDiscard = cp.fs_uses_discard ? YES : NO;
             _fsWritesDepth = cp.fs_writes_depth ? YES : NO;
             _fsWritesStencil = cp.fs_writes_stencil ? YES : NO;
+            _fsWritesSampleMask = cp.fs_writes_sample_mask ? YES : NO;
             _needsScratchRing = cp.needs_scratch_ring ? YES : NO;
             _meshThreads[0] = cp.mesh_threads[0];
             _meshThreads[1] = cp.mesh_threads[1];
@@ -1130,6 +1132,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     _fsUsesDiscard = comp0.io_link.fs_uses_discard;
     _fsWritesDepth = comp0.io_link.fs_writes_depth;
     _fsWritesStencil = comp0.io_link.fs_writes_stencil;
+    _fsWritesSampleMask = comp0.io_link.fs_writes_sample_mask;
     _maxScratchBytesPerWave = std::max(_maxScratchBytesPerWave,
                                        std::max(comp0.mesh.config.scratch_bytes_per_wave,
                                                 comp0.fs.config.scratch_bytes_per_wave));
@@ -1217,6 +1220,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         cp.fs_uses_discard = _fsUsesDiscard ? 1u : 0u;
         cp.fs_writes_depth = _fsWritesDepth ? 1u : 0u;
         cp.fs_writes_stencil = _fsWritesStencil ? 1u : 0u;
+        cp.fs_writes_sample_mask = _fsWritesSampleMask ? 1u : 0u;
         cp.needs_scratch_ring = _needsScratchRing ? 1u : 0u;
         cp.sample_count = sampleCount;
         cp.topology = static_cast<uint32_t>(_topology);
@@ -1316,6 +1320,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
 - (BOOL)gmFsUsesDiscard { return _fsUsesDiscard; }
 - (BOOL)gmFsWritesDepth { return _fsWritesDepth; }
 - (BOOL)gmFsWritesStencil { return _fsWritesStencil; }
+- (BOOL)gmFsWritesSampleMask { return _fsWritesSampleMask; }
 - (uint32_t)gmMeshThreadsX { return _meshThreads[0]; }
 - (uint32_t)gmMeshThreadsY { return _meshThreads[1]; }
 - (uint32_t)gmMeshThreadsZ { return _meshThreads[2]; }

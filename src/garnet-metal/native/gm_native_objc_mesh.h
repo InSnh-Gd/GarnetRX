@@ -63,6 +63,7 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmFsUsesDiscard;
 - (BOOL)gmFsWritesDepth;
 - (BOOL)gmFsWritesStencil;
+- (BOOL)gmFsWritesSampleMask;
 - (uint32_t)gmMeshThreadsX;
 - (uint32_t)gmMeshThreadsY;
 - (uint32_t)gmMeshThreadsZ;

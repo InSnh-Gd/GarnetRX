@@ -176,6 +176,7 @@ typedef struct gm_native_gfx_depth_stencil_state {
     bool                         early_z_enable;     /* DEPTH_BEFORE_SHADER / EARLY_Z_THEN_LATE_Z */
     bool                         ps_exports_depth;   /* Shader writes [[depth(...)]] */
     bool                         ps_exports_stencil; /* Shader writes [[stencil]] */
+    bool                         ps_exports_sample_mask; /* Shader writes [[sample_mask]] */
     bool                         ps_uses_discard;    /* Shader calls discard_fragment() */
     bool                         alpha_to_coverage;  /* MTLRenderPipelineDescriptor.alphaToCoverageEnabled */
     bool                         alpha_to_one;
@@ -1691,6 +1692,8 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
         db_shader_cntl |= GM_NATIVE_DB_SC_Z_EXPORT_EN;
     if (ds->ps_exports_stencil)
         db_shader_cntl |= GM_NATIVE_DB_SC_STENCIL_TEST_VAL_EXPORT_EN;
+    if (ds->ps_exports_sample_mask)
+        db_shader_cntl |= GM_NATIVE_DB_SC_MASK_EXPORT_EN;
     if (ds->ps_uses_discard)
         db_shader_cntl |= GM_NATIVE_DB_SC_KILL_EN;
 
