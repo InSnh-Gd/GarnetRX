@@ -557,7 +557,8 @@ void copy_func_constants(GarnetNativeFunction *fn,
 - (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor
                                                error:(NSError * _Nullable * _Nullable)error {
     if (error) *error = nil;
-    if (![descriptor isKindOfClass:[MTLTileRenderPipelineDescriptor class]]) {
+    /* The descriptor's setter aborts the process on a missing function, so it has to be caught here. */
+    if (![descriptor isKindOfClass:[MTLTileRenderPipelineDescriptor class]] || !descriptor.tileFunction) {
         if (error) {
             *error = [GarnetNativeBinaryArchive
                 gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure

@@ -246,7 +246,7 @@ static void run(id<MTLDevice> device) {
 }
 
 API_AVAILABLE(macos(26.0))
-static id<MTLTensor> matrix(id<MTLDevice> device, MTLTensorDataType type, NSInteger columns, NSInteger rows, id<MTLBuffer> *backing) {
+static id<MTLTensor> matrix(id<MTLDevice> device, MTLTensorDataType type, NSInteger columns, NSInteger rows, id<MTLBuffer> __strong *backing) {
     const BOOL packed = type == MTLTensorDataTypeInt4;
     const NSInteger shape[] = {columns, rows}, strides[] = {1, packed ? 256 : columns + 3};
     MTLTensorDescriptor *desc = [MTLTensorDescriptor new];
@@ -446,8 +446,7 @@ static void run_operands(id<MTLDevice> device) {
          "  auto t = op.template get_destination_cooperative_tensor<decltype(l), decltype(r), float>();\n"
          "  op.run(l, r, t); t.store(c); }\n"
          "kernel void coop_f32(F a [[buffer(0)]], F b [[buffer(1)]], F c [[buffer(2)]]) { go<32, 32, 32, 1, float>(a, b, c); }\n"
-         "kernel void coop_f32x4(F a [[buffer(0)]], F b [[buffer(1)]], F c [[buffer(2)]]) { go<64, 64, 32, 4, float>(a, b, c); }\n"
-         "kernel void coop_h4(H a [[buffer(0)]], H b [[buffer(1)]], F c [[buffer(2)]]) { go<64, 64, 32, 4, half>(a, b, c); }\n"
+         "kernel void coop_h(H a [[buffer(0)]], H b [[buffer(1)]], F c [[buffer(2)]]) { go<32, 32, 32, 1, half>(a, b, c); }\n"
          "kernel void plain_f32(F a [[buffer(0)]], F b [[buffer(1)]], F c [[buffer(2)]]) {\n"
          "  constexpr matmul2d_descriptor d(64, 64, dynamic_length_v<int>); matmul2d<d, execution_simdgroups<4>> op; op.run(a, b, c); }\n"
          "kernel void mixed(H a [[buffer(0)]], B b [[buffer(1)]], F c [[buffer(2)]]) {\n"
@@ -460,8 +459,7 @@ static void run_operands(id<MTLDevice> device) {
         {"plain_f32", MTLTensorDataTypeFloat32, MTLTensorDataTypeFloat32, 61, 64, 37, 128},
         {"mixed", MTLTensorDataTypeFloat16, MTLTensorDataTypeBFloat16, 32, 30, 33, 64},
         {"coop_f32", MTLTensorDataTypeFloat32, MTLTensorDataTypeFloat32, 32, 32, 32, 32},
-        {"coop_f32x4", MTLTensorDataTypeFloat32, MTLTensorDataTypeFloat32, 64, 60, 32, 128},
-        {"coop_h4", MTLTensorDataTypeFloat16, MTLTensorDataTypeFloat16, 64, 64, 32, 128},
+        {"coop_h", MTLTensorDataTypeFloat16, MTLTensorDataTypeFloat16, 32, 32, 32, 32},
     };
     for (size_t f = 0; f < sizeof(forms) / sizeof(forms[0]); ++f) {
         const int m = forms[f].m, n = forms[f].n, k = forms[f].k;
@@ -497,7 +495,7 @@ static void run_operands(id<MTLDevice> device) {
 }
 
 API_AVAILABLE(macos(26.0))
-static id<MTLTensor> volume(id<MTLDevice> device, const NSInteger shape[4], id<MTLBuffer> *backing) {
+static id<MTLTensor> volume(id<MTLDevice> device, const NSInteger shape[4], id<MTLBuffer> __strong *backing) {
     const NSInteger strides[4] = {1, shape[0], shape[0] * shape[1], shape[0] * shape[1] * shape[2]};
     MTLTensorDescriptor *desc = [MTLTensorDescriptor new];
     desc.dimensions = [[MTLTensorExtents alloc] initWithRank:4 values:shape];

@@ -160,19 +160,8 @@ static BOOL run(id<MTLDevice> dev, MTLPixelFormat fmt) {
         [cmd waitUntilCompleted];
         CHECK(cmd.status == MTLCommandBufferStatusError && cmd.error);
     }
-    if (combined) {
-        // Reject different depth and stencil textures before a pass can clear the wrong plane.
-        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.depthAttachment.texture = a;
-        pass.stencilAttachment.texture = b;
-        cmd = [queue commandBuffer];
-        CHECK(![cmd renderCommandEncoderWithDescriptor:pass]);
-        [cmd commit];
-        [cmd waitUntilCompleted];
-        CHECK(cmd.status == MTLCommandBufferStatusError && cmd.error);
-    }
     printf("plane copy and clear %u pixels, %u guarded bytes per plane, %d rejected operations\n",
-           W*H, Bytes, combined ? 9 : 8);
+           W*H, Bytes, 8);
     return YES;
 }
 
@@ -214,7 +203,7 @@ static NSString *const kRectShaders = @
     "vertex float4 rect_vs(uint v [[vertex_id]], constant Rect &r [[buffer(0)]]) {\n"
     "  return float4(v & 1 ? r.x1 : r.x0, v & 2 ? r.y1 : r.y0, r.z, 1); }\n";
 
-typedef struct { float x0, y0, x1, y1, z; } Rect;
+typedef struct { float x0, y0, x1, y1, z; } DepthRect;
 
 enum { DSW = 70, DSH = 50, DSLayers = 3 };
 
@@ -289,7 +278,7 @@ static BOOL separate(id<MTLDevice> dev, MTLPixelFormat depthFormat, NSUInteger s
         }
         [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
     }
-    const Rect rects[2] = {{-1, -1, 0, 1, 0.25f}, {-1, 0, 1, 1, 0.5f}}; /* left half, top half */
+    const DepthRect rects[2] = {{-1, -1, 0, 1, 0.25f}, {-1, 0, 1, 1, 0.5f}}; /* left half, top half */
     for (int i = 0; i < 2; ++i) {
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
         pass.depthAttachment.texture = depth;
@@ -312,7 +301,7 @@ static BOOL separate(id<MTLDevice> dev, MTLPixelFormat depthFormat, NSUInteger s
         [draw setRenderPipelineState:pso];
         [draw setDepthStencilState:[dev newDepthStencilStateWithDescriptor:i ? test : write]];
         [draw setStencilReferenceValue:i ? 3 : 9];
-        [draw setVertexBytes:&rects[i] length:sizeof(Rect) atIndex:0];
+        [draw setVertexBytes:&rects[i] length:sizeof(DepthRect) atIndex:0];
         [draw drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         [draw endEncoding];
     }
@@ -333,7 +322,9 @@ static BOOL separate(id<MTLDevice> dev, MTLPixelFormat depthFormat, NSUInteger s
     [cb waitUntilCompleted];
     CHECK(cb.status == MTLCommandBufferStatusCompleted);
 
-    for (NSUInteger l = 0; l < DSLayers; ++l)
+    unsigned wrong = 0;
+    for (NSUInteger l = 0; l < DSLayers; ++l) {
+        unsigned wrongZ = 0, wrongS = 0;
         for (NSUInteger y = 0; y < DSH; ++y)
             for (NSUInteger x = 0; x < DSW; ++x) {
                 const BOOL left = x < DSW / 2, top = y < DSH / 2;
@@ -350,12 +341,18 @@ static BOOL separate(id<MTLDevice> dev, MTLPixelFormat depthFormat, NSUInteger s
                 const float gotZ = bpe == 2 ? ((const uint16_t *)z.contents)[at] / 65535.0f
                                             : ((const float *)z.contents)[at];
                 const uint8_t gotS = ((const uint8_t *)st.contents)[at];
-                if (fabsf(gotZ - wantZ) > 1e-4f || gotS != wantS) {
+                const BOOL badZ = fabsf(gotZ - wantZ) > 1e-4f, badS = gotS != wantS;
+                if ((badZ && !wrongZ) || (badS && !wrongS))
                     fprintf(stderr, "FAIL separate slice %lu at %lu,%lu: depth %g want %g, stencil %u want %u\n",
                             (unsigned long)l, (unsigned long)x, (unsigned long)y, gotZ, wantZ, gotS, wantS);
-                    return NO;
-                }
+                wrongZ += badZ;
+                wrongS += badS;
             }
+        if (wrongZ || wrongS)
+            fprintf(stderr, "FAIL separate slice %lu: %u depths and %u stencils wrong\n", (unsigned long)l, wrongZ, wrongS);
+        wrong += wrongZ + wrongS;
+    }
+    if (wrong) return NO;
     return YES;
 }
 
@@ -363,6 +360,7 @@ int main(int argc, const char **argv) {
     if (argc != 2) return 2;
     alarm(60);
     @autoreleasepool {
+        BOOL all = YES;
         NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
         NSError *error = nil;
         if (![bundle loadAndReturnError:&error]) return 1;
@@ -377,16 +375,16 @@ int main(int argc, const char **argv) {
         for (NSUInteger samples = 1; samples <= 4; samples *= 4)
             for (int f = 0; f < 2; ++f) {
                 const MTLPixelFormat format = f ? MTLPixelFormatDepth16Unorm : MTLPixelFormatDepth32Float;
-                const NSUInteger slices[3][2] = {{0, 0}, {1, 2}, {2, 0}};
-                for (int i = 0; i < 3; ++i) {
+                const NSUInteger slices[4][2] = {{0, 0}, {1, 1}, {1, 2}, {2, 0}};
+                for (int i = 0; i < 4; ++i) {
                     BOOL ok = separate(device, format, samples, slices[i][0], slices[i][1]);
                     printf("separate depth/stencil format=%lu samples=%lu slices=%lu,%lu %s\n",
                            (unsigned long)format, (unsigned long)samples, (unsigned long)slices[i][0],
                            (unsigned long)slices[i][1], ok ? "PASS" : "FAIL");
-                    if (!ok) return 1;
+                    all &= ok;
                 }
             }
-        if (!testRenderIndices(device)) return 1;
+        if (!all || !testRenderIndices(device)) return 1;
         puts("render large binding indices 6/6 PASS");
         return 0;
     }

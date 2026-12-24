@@ -16,6 +16,12 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return NO; } } while (0)
 
+/* Present on the system's encoders, though the public headers only have them on command buffers. */
+@protocol EncoderResidency
+- (void)useResidencySet:(id<MTLResidencySet>)set;
+- (void)useResidencySets:(const id<MTLResidencySet> _Nonnull [_Nonnull])sets count:(NSUInteger)count;
+@end
+
 static NSString *const kSource =
     @"#include <metal_stdlib>\n"
      "using namespace metal;\n"
@@ -118,7 +124,7 @@ static BOOL encoderResidency(id<MTLDevice> device, id<MTLLibrary> library) API_A
         [set addAllocation:source];
         [set commit];
         id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
-        [encoder useResidencySet:set];
+        [(id<EncoderResidency>)encoder useResidencySet:set];
         [encoder setComputePipelineState:read];
         [encoder setBuffer:table offset:0 atIndex:0];
         [encoder setBuffer:output offset:0 atIndex:1];
@@ -130,7 +136,7 @@ static BOOL encoderResidency(id<MTLDevice> device, id<MTLLibrary> library) API_A
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:pass];
         id<MTLResidencySet> sets[] = {set};
-        [render useResidencySets:sets count:1];
+        [(id<EncoderResidency>)render useResidencySets:sets count:1];
         [render setRenderPipelineState:draw];
         [render setFragmentBuffer:table offset:0 atIndex:0];
         [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

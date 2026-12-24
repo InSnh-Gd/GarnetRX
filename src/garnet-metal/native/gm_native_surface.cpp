@@ -724,6 +724,9 @@ bool NativeSurfaceContext::build_image_descriptor(const NativeSurfaceLayout &lay
          layout.desc.texture_type == TextureType::TexCube ||
          layout.desc.texture_type == TextureType::TexCubeArray)) {
         effective_view_type = TextureType::Tex2DArray;
+    } else if (total_layers > 1u && view.view_type == TextureType::Tex2DMultisample) {
+        /* Same as above: only the array types apply the first layer. */
+        effective_view_type = TextureType::Tex2DMultisampleArray;
     }
     ts.type = texture_type_to_sq_rsrc_type(effective_view_type);
 

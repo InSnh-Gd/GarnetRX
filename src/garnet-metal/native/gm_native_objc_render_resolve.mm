@@ -172,13 +172,13 @@ bool gmFits(NSUInteger size, uint32_t area, BOOL limited) {
 
 - (BOOL)gmEncodeResolve:(ResolveKind)kind source:(GarnetNativeTexture *)source
             sourceLevel:(NSUInteger)sourceLevel sourceSlice:(NSUInteger)sourceSlice depthSource:(nullable GarnetNativeTexture *)depth
-                   into:(const RecordedResolve &)to slice:(NSUInteger)slice params:(simd_uint3)params {
+             depthSlice:(NSUInteger)depthSlice into:(const RecordedResolve &)to slice:(NSUInteger)slice params:(simd_uint3)params {
     const bool stencil = kind == ResolveKind::Stencil || kind == ResolveKind::StencilByDepth;
     const MTLPixelFormat readFormat =
         stencil && source.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
             ? MTLPixelFormatX32_Stencil8 : source.pixelFormat;
     GarnetNativeTexture *src = slice_view(source, readFormat, sourceLevel, sourceSlice, source.sampleCount > 1);
-    GarnetNativeTexture *zsrc = depth ? slice_view(depth, depth.pixelFormat, 0, sourceSlice, true) : nil;
+    GarnetNativeTexture *zsrc = depth ? slice_view(depth, depth.pixelFormat, 0, depthSlice, true) : nil;
     NSError *error = nil;
     id pipeline = resolve_pipeline(self.device, kind, to.texture.pixelFormat, &error);
     if (!src || (depth && !zsrc) || !pipeline) {
@@ -232,14 +232,14 @@ bool gmFits(NSUInteger size, uint32_t area, BOOL limited) {
         for (uint32_t layer = 0u; layer < layers; ++layer)
             if (![self gmEncodeResolve:color_resolve_kind(c.texture) source:c.texture
                            sourceLevel:c.level sourceSlice:c.slice + layer
-                           depthSource:nil into:to slice:c.resolveSlice + layer
+                           depthSource:nil depthSlice:0 into:to slice:c.resolveSlice + layer
                                 params:simd_make_uint3(_colorResolveYInvert[i] ? _targetH : 0, 0, 0)])
                 return;
     }
     if (_depthResolve.texture && resolves(_depthStore)) {
         for (uint32_t layer = 0u; layer < layers; ++layer)
             if (![self gmEncodeResolve:ResolveKind::Depth source:_depthTex sourceLevel:0 sourceSlice:_depthSlice + layer
-                           depthSource:nil into:_depthResolve slice:_depthResolve.slice + layer
+                           depthSource:nil depthSlice:0 into:_depthResolve slice:_depthResolve.slice + layer
                                 params:simd_make_uint3(_depthResolve.yInvert ? _targetH : 0,
                                                        static_cast<uint32_t>(_depthResolve.filter), 0)])
                 return;
@@ -251,7 +251,7 @@ bool gmFits(NSUInteger size, uint32_t area, BOOL limited) {
             if (![self gmEncodeResolve:byDepth ? ResolveKind::StencilByDepth : ResolveKind::Stencil
                                 source:_stencilTex sourceLevel:0 sourceSlice:_stencilSlice + layer
                            depthSource:byDepth ? _depthTex : nil
-                                  into:_stencilResolve slice:_stencilResolve.slice + layer
+                            depthSlice:_depthSlice + layer into:_stencilResolve slice:_stencilResolve.slice + layer
                                 params:simd_make_uint3(_stencilResolve.yInvert ? _targetH : 0, 0,
                                                        static_cast<uint32_t>(_depthResolve.filter))])
                 return;
