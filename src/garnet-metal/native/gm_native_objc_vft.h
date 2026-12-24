@@ -18,6 +18,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -65,6 +67,8 @@ __attribute__((visibility("hidden")))
 - (uint64_t)gmByteSize;
 - (uint32_t)gmFunctionCount;
 - (const void *)gmOwnerToken;
+/* The pipeline's linked functions, to resolve handles that came from the device. */
+- (void)gmSetTargetNames:(const std::vector<std::string> &)names;
 
 @end
 

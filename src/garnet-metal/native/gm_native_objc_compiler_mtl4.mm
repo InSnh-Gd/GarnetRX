@@ -51,6 +51,13 @@ __attribute__((visibility("hidden")))
 @end
 
 /* Binary functions are linked by their underlying function, so handles resolve through it. */
+@implementation GarnetDevice (BinaryFunctionHandles)
+- (nullable id)functionHandleWithBinaryFunction:(id)function {
+    if (![function isKindOfClass:GarnetNativeBinaryFunction.class]) return nil;
+    return [(id)self functionHandleWithFunction:[(GarnetNativeBinaryFunction *)function gmFunction]];
+}
+@end
+
 @implementation GarnetNativeComputePipelineState (BinaryFunctionHandles)
 - (nullable id)functionHandleWithBinaryFunction:(id)function {
     if (![function isKindOfClass:GarnetNativeBinaryFunction.class]) return nil;

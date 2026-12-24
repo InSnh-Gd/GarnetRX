@@ -1716,13 +1716,15 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     const void *ownerToken = static_cast<const void *>(isFrag ? &_fsLinkedNames : &_vsLinkedNames);
     const NSUInteger cnt = ((NSUInteger (*)(id, SEL))objc_msgSend)(
         descriptor, @selector(functionCount));
-    return [[GarnetNativeVisibleFunctionTable alloc]
+    GarnetNativeVisibleFunctionTable *table = [[GarnetNativeVisibleFunctionTable alloc]
         initWithCore:_core
               device:_device
        functionCount:cnt
          targetCount:static_cast<uint32_t>(names.size())
           ownerToken:ownerToken
                error:nil];
+    [table gmSetTargetNames:names];
+    return table;
 }
 - (BOOL)gmFsWritesStencil { return _fsWritesStencil; }
 

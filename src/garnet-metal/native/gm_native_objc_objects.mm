@@ -2534,13 +2534,15 @@ supportIndirectCommandBuffers:supportIcb
     }
     const NSUInteger cnt = ((NSUInteger (*)(id, SEL))objc_msgSend)(
         descriptor, @selector(functionCount));
-    return [[GarnetNativeVisibleFunctionTable alloc]
+    GarnetNativeVisibleFunctionTable *table = [[GarnetNativeVisibleFunctionTable alloc]
         initWithCore:_core
               device:_device
        functionCount:cnt
          targetCount:static_cast<uint32_t>(_linkedFunctionNames.size())
           ownerToken:(__bridge const void *)self
                error:nil];
+    [table gmSetTargetNames:_linkedFunctionNames];
+    return table;
 }
 
 - (nullable id)newIntersectionFunctionTableWithDescriptor:(id)descriptor {

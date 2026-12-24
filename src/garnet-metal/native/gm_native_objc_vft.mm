@@ -7,6 +7,7 @@
  * Zero Vulkan / zero SPIR-V.
  */
 #import "gm_native_objc_vft.h"
+#import "gm_native_objc_shell.h"
 
 #include "gm_native_compute_runner.h"
 
@@ -46,12 +47,28 @@
 
 @end
 
+@implementation GarnetDevice (FunctionHandles)
+/* Not tied to a pipeline: a table resolves the handle among the functions its pipeline links. */
+- (nullable id)functionHandleWithFunction:(id)function {
+    if (![function isKindOfClass:GarnetNativeFunction.class]) return nil;
+    auto *fn = static_cast<GarnetNativeFunction *>(function);
+    NSString *entry = [fn gmEntryName];
+    if (fn.device != self || fn.functionType != MTLFunctionTypeVisible || !entry.length) return nil;
+    return [[GarnetNativeFunctionHandle alloc] initWithDevice:self
+                                                         name:entry
+                                                 functionType:MTLFunctionTypeVisible
+                                                  targetIndex:0u
+                                                   ownerToken:(__bridge const void *)self];
+}
+@end
+
 @implementation GarnetNativeVisibleFunctionTable {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     __weak GarnetDevice *_device;
     NSString *_label;
     uint32_t _functionCount;
     uint32_t _targetCount;
+    std::vector<std::string> _targetNames;
     const void *_ownerToken;
     gm::native::NativeBuffer _bo;
     std::mutex _bufMu;
@@ -139,6 +156,8 @@
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label { _label = [label copy]; }
 
+- (void)gmSetTargetNames:(const std::vector<std::string> &)names { _targetNames = names; }
+
 - (MTLResourceID)gpuResourceID API_AVAILABLE(macos(13.0)) {
     MTLResourceID rid;
     rid._impl = _bo.gpu_va;
@@ -155,10 +174,15 @@
             return;
         }
         auto *h = static_cast<GarnetNativeFunctionHandle *>(function);
-        if (!gm::native::vft::validate_vft_handle_ownership([h gmOwnerToken], _ownerToken)) {
-            return;
+        if (h.device && [h gmOwnerToken] == (__bridge const void *)h.device) {
+            /* A device handle works in any table whose pipeline links the function. */
+            const auto it = std::find(_targetNames.begin(), _targetNames.end(), std::string(h.name.UTF8String));
+            if (h.device != _device || it == _targetNames.end()) return;
+            targetId = static_cast<uint32_t>(it - _targetNames.begin());
+        } else {
+            if (!gm::native::vft::validate_vft_handle_ownership([h gmOwnerToken], _ownerToken)) return;
+            targetId = [h gmTargetIndex];
         }
-        targetId = [h gmTargetIndex];
     }
     std::string verr;
     if (gm::native::vft::write_vft_remap_slot(

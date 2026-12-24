@@ -25,7 +25,11 @@ static NSString *const kSource =
      "                      uint i [[thread_position_in_grid]]) { out[i] = args.src[i] ^ 0x55aa; }\n"
      "vertex float4 vs(uint v [[vertex_id]]) {\n"
      "  return float4(float2((v << 1) & 2, v & 2) * 2.0 - 1.0, 0.0, 1.0); }\n"
-     "fragment uint4 fs(constant Args &args [[buffer(0)]]) { return uint4(args.src[7]); }\n";
+     "fragment uint4 fs(constant Args &args [[buffer(0)]]) { return uint4(args.src[7]); }\n"
+     "[[visible]] uint times_three(uint v) { return v * 3; }\n"
+     "[[visible]] uint plus_nine(uint v) { return v + 9; }\n"
+     "kernel void call(visible_function_table<uint(uint)> table [[buffer(0)]], device uint *out [[buffer(1)]],\n"
+     "                 uint i [[thread_position_in_grid]]) { out[i] = table[i & 1](i); }\n";
 
 static BOOL finish(id<MTLCommandBuffer> commands) {
     [commands commit];
@@ -148,6 +152,40 @@ static BOOL depthStencilArguments(id<MTLDevice> device) API_AVAILABLE(macos(26.0
     return YES;
 }
 
+/* Handles taken from the device go into a table of any pipeline that links the functions. */
+static BOOL deviceFunctionHandles(id<MTLDevice> device, id<MTLLibrary> library) API_AVAILABLE(macos(26.0)) {
+    NSError *error = nil;
+    id<MTLFunction> triple = [library newFunctionWithName:@"times_three"];
+    id<MTLFunction> add = [library newFunctionWithName:@"plus_nine"];
+    MTLComputePipelineDescriptor *descriptor = [MTLComputePipelineDescriptor new];
+    descriptor.computeFunction = [library newFunctionWithName:@"call"];
+    MTLLinkedFunctions *linked = [MTLLinkedFunctions new];
+    linked.functions = @[add, triple];
+    descriptor.linkedFunctions = linked;
+    id<MTLComputePipelineState> state = [device newComputePipelineStateWithDescriptor:descriptor
+        options:MTLPipelineOptionNone reflection:nil error:&error];
+    CHECK(state);
+    MTLVisibleFunctionTableDescriptor *td = [MTLVisibleFunctionTableDescriptor new];
+    td.functionCount = 2;
+    id<MTLVisibleFunctionTable> table = [state newVisibleFunctionTableWithDescriptor:td];
+    id<MTLFunctionHandle> first = [device functionHandleWithFunction:triple];
+    id<MTLFunctionHandle> second = [device functionHandleWithFunction:add];
+    CHECK(table && first && second && ![device functionHandleWithFunction:descriptor.computeFunction]);
+    [table setFunction:first atIndex:0];
+    [table setFunction:second atIndex:1];
+    id<MTLBuffer> output = [device newBufferWithLength:64 * 4 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:state];
+    [encoder setVisibleFunctionTable:table atBufferIndex:0];
+    [encoder setBuffer:output offset:0 atIndex:1];
+    [encoder dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+    [encoder endEncoding];
+    CHECK(finish(commands));
+    for (uint32_t i = 0; i < 64; ++i) CHECK(((uint32_t *)output.contents)[i] == ((i & 1) ? i + 9 : i * 3));
+    return YES;
+}
+
 int main(int argc, const char **argv) {
     if (argc != 2) return 2;
     alarm(60);
@@ -167,6 +205,8 @@ int main(int argc, const char **argv) {
             printf("%s encoder residency sets\n", ok ? "PASS" : "FAIL"); all &= ok;
             ok = depthStencilArguments(device);
             printf("%s depth-stencil argument setters\n", ok ? "PASS" : "FAIL"); all &= ok;
+            ok = deviceFunctionHandles(device, library);
+            printf("%s device function handles\n", ok ? "PASS" : "FAIL"); all &= ok;
             return all ? 0 : 1;
         }
         return 77;
