@@ -159,6 +159,27 @@ bool lookup_shader_pack_entry(const std::shared_ptr<GarnetDeviceCore> &core,
 - (void)gmSetEndSampleTimestamps:(std::vector<gm::native::mtl::PassSampleRequest>)endSamples;
 @end
 
+/* MTLTensorSlice without requiring the macOS 26 SDK. */
+typedef struct {
+    __unsafe_unretained id _Nullable origin;
+    __unsafe_unretained id _Nullable dimensions;
+} GmTensorSlice;
+
+@interface GarnetNativeBlitCommandEncoder (GarnetNativeFill)
+- (void)fillBuffer:(id)buffer range:(NSRange)range pattern4:(uint32_t)pattern;
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              bytes:(const void *)bytes length:(NSUInteger)length;
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              color:(MTLClearColor)color;
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              color:(MTLClearColor)color pixelFormat:(MTLPixelFormat)format;
+- (void)copyFromTensor:(id)sourceTensor sourceOrigin:(id)sourceOrigin sourceDimensions:(id)sourceDimensions
+              toTensor:(id)destinationTensor destinationOrigin:(id)destinationOrigin
+ destinationDimensions:(id)destinationDimensions;
+- (void)copyFromTensor:(id)sourceTensor sourceSlice:(GmTensorSlice)sourceSlice
+              toTensor:(id)destinationTensor destinationSlice:(GmTensorSlice)destinationSlice;
+@end
+
 NS_ASSUME_NONNULL_END
 
 #endif /* GARNET_METAL_NATIVE_GM_NATIVE_OBJC_OBJECTS_INTERNAL_H */
