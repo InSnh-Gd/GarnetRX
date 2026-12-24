@@ -774,6 +774,17 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
     return (count >= 1u && count <= maxAmp) ? YES : NO;
 }
 
+/* Rasterization rate maps are a feature of Apple GPUs; Macs with AMD GPUs report none. */
+- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount {
+    (void)layerCount;
+    return NO;
+}
+
+- (nullable id<MTLRasterizationRateMap>)newRasterizationRateMapWithDescriptor:(MTLRasterizationRateMapDescriptor *)descriptor {
+    (void)descriptor;
+    return nil;
+}
+
 - (uint64_t)unsupportedSelectorCalls {
     return _core ? _core->unsupportedCalls.load(std::memory_order_relaxed) : 0ull;
 }

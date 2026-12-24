@@ -287,9 +287,11 @@ API_AVAILABLE(macos(26.0))
         [_encoder executeCommandsInBuffer:commands indirectBuffer:(id)range indirectBufferOffset:offset];
 }
 
-/* The render pipeline cannot be built with a color attachment map. */
 - (void)setColorAttachmentMap:(id)map {
-    if (map) [self gmFail:@"color attachment remapping is not supported"];
+    uint32_t packed = 0u;
+    if (!gm::native::render_detail::read_color_map(map, packed))
+        return [self gmFail:@"setColorAttachmentMap: needs a color attachment map with indices below 8"];
+    [(id<MTLRenderCommandEncoder>)_encoder setColorAttachmentMap:map];
 }
 
 - (void)writeTimestampWithGranularity:(NSInteger)granularity afterStage:(MTLRenderStages)stage
@@ -386,7 +388,7 @@ API_AVAILABLE(macos(26.0))
     constexpr NSUInteger kSplitOptions = MTL4RenderEncoderOptionSuspending | MTL4RenderEncoderOptionResuming;
     if (![d isKindOfClass:MTL4RenderPassDescriptor.class] || (options & ~kSplitOptions) ||
         d.imageblockSampleLength || d.threadgroupMemoryLength ||
-        d.rasterizationRateMap || d.supportColorAttachmentMapping)
+        d.rasterizationRateMap)
         return nil;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     for (NSUInteger i = 0; i < 8; ++i) {

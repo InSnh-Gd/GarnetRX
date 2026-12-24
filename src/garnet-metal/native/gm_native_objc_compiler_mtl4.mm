@@ -10,6 +10,7 @@
 #import "gm_native_objc_render_pipeline_spi.h"
 #import "gm_native_objc_mtl4.h"
 #import "gm_native_objc_binary_archive.h"
+#import "gm_native_objc_color_map.h"
 #import "gm_native_objc_compiler.h"
 #import "gm_native_objc_render.h"
 #import "gm_native_objc_shell.h"
@@ -405,7 +406,6 @@ void copy_color(MTL4RenderPipelineColorAttachmentDescriptor *src, MTLRenderPipel
 
     if ([descriptor isKindOfClass:MTL4RenderPipelineDescriptor.class]) {
         auto *d = (MTL4RenderPipelineDescriptor *)descriptor;
-        if (d.colorAttachmentMappingState) return fail4(error, @"color attachment remapping is not supported");
         StageLinking vs, fs;
         if (!resolve_linking(dev, d.vertexStaticLinkingDescriptor, link.vertexLinkingDescriptor, vs, error) ||
             !resolve_linking(dev, d.fragmentStaticLinkingDescriptor, link.fragmentLinkingDescriptor, fs, error))
@@ -442,6 +442,8 @@ void copy_color(MTL4RenderPipelineColorAttachmentDescriptor *src, MTLRenderPipel
         if (pso) {
             objc_setAssociatedObject(pso, &kBaseDescriptorKey, [p copy], OBJC_ASSOCIATION_RETAIN);
             [pso gmSetSpecializationDescriptor:d];
+            if (d.colorAttachmentMappingState)
+                gm::native::render_detail::set_pipeline_inherits_color_map(pso, p.colorAttachments);
             if (self.gmSerializer)
                 [((GarnetNativeMTL4PipelineDataSetSerializer *)self.gmSerializer).archive
                     addRenderPipelineFunctionsWithDescriptor:p error:nil];
@@ -450,7 +452,6 @@ void copy_color(MTL4RenderPipelineColorAttachmentDescriptor *src, MTLRenderPipel
     }
     if ([descriptor isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) {
         auto *d = (MTL4MeshRenderPipelineDescriptor *)descriptor;
-        if (d.colorAttachmentMappingState) return fail4(error, @"color attachment remapping is not supported");
         StageLinking object, mesh, fs;
         if (!resolve_linking(dev, d.objectStaticLinkingDescriptor, link.objectLinkingDescriptor, object, error) ||
             !resolve_linking(dev, d.meshStaticLinkingDescriptor, link.meshLinkingDescriptor, mesh, error) ||
@@ -489,6 +490,8 @@ void copy_color(MTL4RenderPipelineColorAttachmentDescriptor *src, MTLRenderPipel
         id pso = [(id<MTLDevice>)dev newRenderPipelineStateWithMeshDescriptor:p options:legacyOptions
                                                                    reflection:nil error:error];
         [pso gmSetSpecializationDescriptor:d];
+        if (d.colorAttachmentMappingState)
+            gm::native::render_detail::set_pipeline_inherits_color_map(pso, p.colorAttachments);
         return pso;
     }
     if ([descriptor isKindOfClass:MTL4TileRenderPipelineDescriptor.class]) {
@@ -528,7 +531,6 @@ void copy_color(MTL4RenderPipelineColorAttachmentDescriptor *src, MTLRenderPipel
     auto *d = (MTL4RenderPipelineDescriptor *)descriptor;
     MTLPipelineOption legacyOptions;
     if (!pipeline_options(d.options, legacyOptions, error)) return nil;
-    if (d.colorAttachmentMappingState) return fail4(error, @"color attachment remapping is not supported");
     MTLRenderPipelineDescriptor *p = [base copy];
     if (d.label) p.label = d.label;
     if (d.vertexFunctionDescriptor) {
@@ -552,8 +554,11 @@ void copy_color(MTL4RenderPipelineColorAttachmentDescriptor *src, MTLRenderPipel
         MTLRenderPipelineColorAttachmentDescriptor *dst = p.colorAttachments[i];
         if (src.pixelFormat != MTLPixelFormatInvalid) copy_color(src, dst);
     }
-    return [(id<MTLDevice>)dev newRenderPipelineStateWithDescriptor:p options:legacyOptions
-                                                         reflection:nil error:error];
+    id pso = [(id<MTLDevice>)dev newRenderPipelineStateWithDescriptor:p options:legacyOptions
+                                                           reflection:nil error:error];
+    if (pso && d.colorAttachmentMappingState)
+        gm::native::render_detail::set_pipeline_inherits_color_map(pso, p.colorAttachments);
+    return pso;
 }
 
 - (nullable id)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor

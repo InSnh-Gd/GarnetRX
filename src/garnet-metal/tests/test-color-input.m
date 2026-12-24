@@ -157,29 +157,63 @@ int main(int argc, const char **argv) {
         if ([dev newRenderPipelineStateWithDescriptor:nd error:&error] || !error)
             FAIL("a pipeline reads color 1 without having it");
 
-        /* Layered passes are refused: the input would come from the first layer only. */
+        /* In a layered pass each layer reads its own color, and so does each amplified view. */
+        id<MTLLibrary> layered = [dev newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "float4 corner(uint i) { return float4(float2(float((i << 1u) & 2u), float(i & 2u)) * 2.0f - 1.0f, 0.0f, 1.0f); }\n"
+             "struct V { float4 p [[position]]; uint l [[render_target_array_index]]; };\n"
+             "vertex V lv(uint i [[vertex_id]], uint n [[instance_id]]) { return {corner(i), n}; }\n"
+             "vertex float4 av(uint i [[vertex_id]]) { return corner(i); }\n"
+             "fragment uint mark(V v [[stage_in]]) { return v.l * 10u + 1u; }\n"
+             "fragment uint lf(uint a [[color(0)]], float4 p [[position]]) { return a * 3u + uint(p.x); }\n"
+            options:nil error:&error];
+        if (!layered) FAIL("%s", error.description.UTF8String);
+        const BOOL amplified = [dev supportsVertexAmplificationCount:2];
         rp.colorAttachments[0].texture = b;
         rp.colorAttachments[0].level = 0;
-        rp.colorAttachments[0].slice = 0;
+        rp.colorAttachments[0].slice = 1;
         rp.colorAttachments[1].texture = nil;
         rp.renderTargetArrayLength = 2;
-        MTLRenderPipelineDescriptor *ld = [MTLRenderPipelineDescriptor new];
-        id<MTLLibrary> single = [dev newLibraryWithSource:
-            @"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; uint l [[render_target_array_index]]; };\n"
-             "vertex V lv(uint i [[vertex_id]]) { return {float4(0.0f, 0.0f, 0.0f, 1.0f), i & 1u}; }\n"
-             "fragment uint lf(uint a [[color(0)]]) { return a + 1u; }\n" options:nil error:&error];
-        ld.vertexFunction = [single newFunctionWithName:@"lv"];
-        ld.fragmentFunction = [single newFunctionWithName:@"lf"];
-        ld.colorAttachments[0].pixelFormat = b.pixelFormat;
-        ld.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
-        id<MTLRenderPipelineState> lp = [dev newRenderPipelineStateWithDescriptor:ld error:&error];
-        if (!lp) FAIL("layered: %s", error.description.UTF8String);
+        id<MTLRenderPipelineState> states[3] = {};
+        for (int i = 0; i < 3; ++i) {
+            if (i == 2 && !amplified) break;
+            MTLRenderPipelineDescriptor *ld = [MTLRenderPipelineDescriptor new];
+            ld.vertexFunction = [layered newFunctionWithName:i == 2 ? @"av" : @"lv"];
+            ld.fragmentFunction = [layered newFunctionWithName:i ? @"lf" : @"mark"];
+            ld.colorAttachments[0].pixelFormat = b.pixelFormat;
+            ld.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+            if (i == 2) ld.maxVertexAmplificationCount = 2;
+            states[i] = [dev newRenderPipelineStateWithDescriptor:ld error:&error];
+            if (!states[i]) FAIL("layered %d: %s", i, error.description.UTF8String);
+        }
         cb = [q commandBuffer];
         e = [cb renderCommandEncoderWithDescriptor:rp];
-        [e setRenderPipelineState:lp];
-        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e setRenderPipelineState:states[0]]; /* layers 1 and 2 of the texture: 1 and 11 */
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:2];
+        [e setRenderPipelineState:states[1]];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:2];
+        if (amplified) {
+            const MTLVertexAmplificationViewMapping views[2] = {{0, 0}, {0, 1}};
+            [e setRenderPipelineState:states[2]];
+            [e setVertexAmplificationCount:2 viewMappings:views];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
         [e endEncoding];
-        finish(cb, NO);
+        blit = [cb blitCommandEncoder];
+        for (int layer = 0; layer < 2; ++layer)
+            [blit copyFromTexture:b sourceSlice:layer + 1 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(kSize, kSize, 1) toBuffer:layer ? out : ints destinationOffset:0
+           destinationBytesPerRow:kSize * 4 destinationBytesPerImage:kSize * kSize * 4];
+        [blit endEncoding];
+        finish(cb, YES);
+        for (int layer = 0; layer < 2; ++layer)
+            for (int i = 0; i < kSize * kSize; ++i) {
+                const uint32_t x = i % kSize;
+                uint32_t wanted = (layer * 10 + 1) * 3 + x;
+                if (amplified) wanted = wanted * 3 + x;
+                const uint32_t got = ((const uint32_t *)(layer ? out : ints).contents)[i];
+                if (got != wanted) FAIL("layer %d pixel %d is %u, wanted %u", layer + 1, i, got, wanted);
+            }
         printf("COLOR_INPUT PASS\n");
         return 0;
     }
