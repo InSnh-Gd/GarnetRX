@@ -33,6 +33,10 @@ struct ComputeIcbExecParams {
     uint32_t direct_length = 0u;
     uint64_t indirect_range_va = 0ull;
     std::vector<uint64_t> parent_vas;
+    /* Stage table of each pipeline that reads textures or samplers, by ICB pipeline id. */
+    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> stage_templates;
+    /* IOSurface textures in those tables, and whether a kernel may write them. */
+    std::vector<std::pair<GarnetNativeTexture *, bool>> surfaces;
 };
 
 __attribute__((visibility("hidden")))

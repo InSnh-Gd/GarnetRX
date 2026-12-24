@@ -112,8 +112,10 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
         return gm::native::mtl::make_native_objc_error(4, @"compute ICB expansion budget exceeded");
     }
 
-    NativeBuffer out_ib_bo{}, stage_bo{}, params_bo{}, parent_bo{};
+    NativeBuffer out_ib_bo{}, stage_bo{}, params_bo{}, parent_bo{}, template_bo{};
     auto freeAll = [&]() {
+        if (template_bo.gpu_va != 0ull) runner.free_buffer(template_bo);
+        template_bo = {};
         if (parent_bo.gpu_va != 0ull) runner.free_buffer(parent_bo);
         if (params_bo.gpu_va != 0ull) runner.free_buffer(params_bo);
         if (stage_bo.gpu_va != 0ull) runner.free_buffer(stage_bo);
@@ -124,6 +126,8 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
         out_ib_bo = {};
     };
     auto deferAllUntil = [&](uint64_t seq) {
+        if (template_bo.gpu_va != 0ull) runner.defer_free_buffer(template_bo, seq);
+        template_bo = {};
         if (parent_bo.gpu_va != 0ull) runner.defer_free_buffer(parent_bo, seq);
         if (params_bo.gpu_va != 0ull) runner.defer_free_buffer(params_bo, seq);
         if (stage_bo.gpu_va != 0ull) runner.defer_free_buffer(stage_bo, seq);
@@ -141,8 +145,15 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
         return gm::native::mtl::make_native_objc_error(
             4, [NSString stringWithFormat:@"ICB out IB alloc failed: %s", err.c_str()]);
     }
-    const uint64_t stage_bytes =
-        static_cast<uint64_t>(output_slots) * kNativeIcbStageTableStrideBytes;
+    /* A kernel that reads textures or samplers needs the whole table for every command. */
+    const uint64_t stride = p.stage_templates.empty()
+        ? kNativeIcbStageTableStrideBytes
+        : (sizeof(gm::native::mtl::ComputeImageTable) + 63u) & ~uint64_t(63u);
+    const uint64_t stage_bytes = static_cast<uint64_t>(output_slots) * stride;
+    if (stage_bytes > kNativeIcbMaxStageTableBytes) {
+        freeAll();
+        return gm::native::mtl::make_native_objc_error(4, @"compute ICB stage table budget exceeded");
+    }
     if (!runner.alloc_buffer(stage_bytes, false, stage_bo, err)) {
         freeAll();
         return gm::native::mtl::make_native_objc_error(
@@ -150,6 +161,30 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
     }
     if (stage_bo.cpu) {
         std::memset(stage_bo.cpu, 0, static_cast<size_t>(stage_bytes));
+    }
+    const uint32_t pso_count = std::max(1u, core.icbPsoCount);
+    uint64_t template_table_va = 0ull;
+    if (!p.stage_templates.empty()) {
+        const uint64_t head = (uint64_t(pso_count) * 16u + 63u) & ~uint64_t(63u);
+        if (!runner.alloc_buffer(head + p.stage_templates.size() * stride, false, template_bo, err) ||
+            !template_bo.cpu) {
+            freeAll();
+            return gm::native::mtl::make_native_objc_error(
+                4, [NSString stringWithFormat:@"ICB stage template alloc failed: %s", err.c_str()]);
+        }
+        auto *bytes = static_cast<uint8_t *>(template_bo.cpu);
+        std::memset(bytes, 0, static_cast<size_t>(head));
+        uint64_t at = head;
+        for (const auto &entry : p.stage_templates) {
+            if (entry.first >= pso_count || entry.second.size() > stride) continue;
+            const uint64_t va = template_bo.gpu_va + at;
+            const uint32_t size = static_cast<uint32_t>(entry.second.size());
+            std::memcpy(bytes + at, entry.second.data(), size);
+            std::memcpy(bytes + entry.first * 16u, &va, sizeof(va));
+            std::memcpy(bytes + entry.first * 16u + 8u, &size, sizeof(size));
+            at += stride;
+        }
+        template_table_va = template_bo.gpu_va;
     }
     if (!runner.alloc_buffer(sizeof(NativeIcbRangeParams), false, params_bo, err)) {
         freeAll();
@@ -173,7 +208,6 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
         parent_va = parent_bo.gpu_va;
     }
 
-    const uint32_t pso_count = std::max(1u, core.icbPsoCount);
     NativeIcbExpandPlanRequest req{};
     req.flags = p.flags;
     req.direct_location = p.direct_location;
@@ -197,6 +231,8 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
     req.out_ib_budget_bytes = need_ib_bytes;
     req.out_stage_table_base_va = stage_bo.gpu_va;
     req.out_stage_table_bytes = stage_bytes;
+    req.draw_stage_stride_bytes = static_cast<uint32_t>(stride);
+    req.stage_template_table_va = template_table_va;
     req.zero_page_va = runner.zero_page_va();
     req.zero_page_bytes = 4096ull;
 
@@ -2093,9 +2129,7 @@ supportIndirectCommandBuffers:supportIcb
     if (!_function) return 0ull;
     const auto &resources = _function.gmComputeResources;
     if (!resources.icbStageTableSupported()) {
-        /* ICB stage table publishes only 448 bytes per 512-byte slot: buffer VAs,
-         * grid/workgroup counts, and runtime local size. Images, samplers, tensors,
-         * argument buffers, and buffer-length queries (+512) are rejected fail-closed. */
+        /* Tensor bindings and resource layouts the compiler does not support. */
         return 0ull;
     }
     std::lock_guard<std::mutex> cacheLock(_cacheMutex);
@@ -2127,6 +2161,8 @@ supportIndirectCommandBuffers:supportIcb
     }
     if (_core->icbPsoCount >= gm::native::kNativeIcbMaxPsoCount) return 0ull;
     const uint32_t id = _core->icbPsoCount++;
+    _core->icbPsoBindings.resize(_core->icbPsoCount);
+    _core->icbPsoBindings[id] = _defaultKernel.bindings;
     gm::native::NativeIcbComputePsoMirror mirror{};
     mirror.code_va = icbKernel.code_va;
     mirror.rsrc1 = icbKernel.rsrc1;

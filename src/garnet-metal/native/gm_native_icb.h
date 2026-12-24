@@ -47,6 +47,7 @@ inline constexpr uint32_t kNativeIcbDrawSlotPm4Dwords      = 384u;
 inline constexpr uint32_t kNativeIcbMaxStateDwords         = 304u;
 /* Stage binding table patch points of a render slot (VA table, then u32 lengths). */
 inline constexpr uint32_t kNativeIcbDrawStageLenOffset     = 512u;
+inline constexpr uint64_t kNativeIcbMaxStageTableBytes     = 256ull * 1024ull * 1024ull;
 inline constexpr uint32_t kNativeIcbBoundBufferLength      = 0x7FFFFFFFu;
 inline constexpr uint32_t kNativeIcbMaxExecuteRange        = 16384u;
 
@@ -282,10 +283,10 @@ struct NativeIcbRangeParams {
     uint32_t gc_version              = GM_NATIVE_GC_12_0_0_NAVI44;
     uint32_t num_se                  = 2u;
     uint32_t num_cu                  = 32u;
-    uint32_t draw_stage_stride_bytes = 0u; /* render: stride of one stage table (2 per slot) */
+    uint32_t draw_stage_stride_bytes = 0u; /* stride of one stage table (render has 2 per slot) */
     uint32_t reserved                = 0u;
     uint64_t compute_heap_value      = 0ull; /* compute: s2_s3 for slots that preset none */
-    uint64_t reserved1               = 0ull;
+    uint64_t stage_template_table_va = 0ull; /* compute: {u64 va, u32 bytes, u32 0} per pipeline */
 };
 static_assert(sizeof(NativeIcbRangeParams) == 144u, "NativeIcbRangeParams ABI size");
 static_assert(offsetof(NativeIcbRangeParams, icb_slots_va) == 48u, "icb_slots_va offset");
@@ -360,6 +361,7 @@ struct NativeIcbExpandPlanRequest {
     uint64_t zero_page_bytes         = 4096ull;
     uint32_t draw_stage_stride_bytes = kNativeIcbStageTableStrideBytes;
     uint64_t compute_heap_value      = 0ull;
+    uint64_t stage_template_table_va = 0ull;
 };
 
 struct NativeIcbExpandDispatchPlan {

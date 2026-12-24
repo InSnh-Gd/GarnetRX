@@ -62,6 +62,8 @@ static NSString *const kSrc =
 
 typedef struct { float p[2]; float c[4]; } Raw;
 
+static MTLTessellationFactorStepFunction gStep = MTLTessellationFactorStepFunctionPerPatch;
+
 static id<MTLRenderPipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *vs,
                                            BOOL stageIn, BOOL perInstanceTint,
                                            MTLTessellationControlPointIndexType indexType) {
@@ -70,7 +72,7 @@ static id<MTLRenderPipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib
     d.fragmentFunction = [lib newFunctionWithName:@"fs"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     d.supportIndirectCommandBuffers = YES;
-    d.tessellationFactorStepFunction = MTLTessellationFactorStepFunctionPerPatch;
+    d.tessellationFactorStepFunction = gStep;
     d.tessellationPartitionMode = MTLTessellationPartitionModeInteger;
     d.tessellationOutputWindingOrder = MTLWindingCounterClockwise;
     d.tessellationControlPointIndexType = indexType;
@@ -202,7 +204,18 @@ int main(int argc, const char *argv[]) {
             id<MTLRenderPipelineState> idx32 = make_pso(dev, lib, vsIn, YES, NO,
                                                         MTLTessellationControlPointIndexTypeUInt32);
             id<MTLRenderPipelineState> ref = make_pso(dev, lib, vsRef, NO, NO, none);
-            CHECK(direct && instanced && idx16 && idx32 && ref, "pipelines cps=%lu", (unsigned long)cps);
+            gStep = MTLTessellationFactorStepFunctionPerPatchAndPerInstance;
+            id<MTLRenderPipelineState> perInstance = make_pso(dev, lib, vsIn, YES, YES, none);
+            gStep = MTLTessellationFactorStepFunctionPerPatch;
+            CHECK(direct && instanced && idx16 && idx32 && ref && perInstance, "pipelines cps=%lu",
+                  (unsigned long)cps);
+            /* Factors for two instances, followed within the allocation by factors the
+             * draw must not reach: an unclamped draw would show more instances. */
+            const NSUInteger factorRow = (cps == 3 ? 8 : 12) * PATCHES;
+            id<MTLBuffer> short2 = [dev newBufferWithLength:2 * factorRow options:shared];
+            for (NSUInteger i = 0; i < 4 * factorRow / 2; ++i) ((uint16_t *)short2.contents)[i] = four;
+            const uint32_t manyArgs[4] = {PATCHES, 4 /* instances */, 0, 1 /* base instance */};
+            id<MTLBuffer> many = [dev newBufferWithBytes:manyArgs length:sizeof(manyArgs) options:shared];
 
             /* The reference draws `n` patches whose data is given in draw order. */
             const Raw *from = source;
@@ -296,6 +309,12 @@ int main(int argc, const char *argv[]) {
                 {"indirect-instanced", reference(all, 1, 2, 1), ^(id<MTLRenderCommandEncoder> e) {
                     bind(e, instanced, vb);
                     [e drawPatches:cps patchIndexBuffer:nil patchIndexBufferOffset:0 indirectBuffer:iargs
+                        indirectBufferOffset:0];
+                }},
+                {"indirect-factor-clamp", reference(all, 3, 2, 1), ^(id<MTLRenderCommandEncoder> e) {
+                    bind(e, perInstance, vb);
+                    [e setTessellationFactorBuffer:short2 offset:0 instanceStride:factorRow];
+                    [e drawPatches:cps patchIndexBuffer:nil patchIndexBufferOffset:0 indirectBuffer:many
                         indirectBufferOffset:0];
                 }},
                 {"indirect-command-buffer", reference(tail, 2, 1, 0), ^(id<MTLRenderCommandEncoder> e) {

@@ -1098,6 +1098,9 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         maxPatches = std::min<uint64_t>(maxPatches, maxIndices / cpCount);
     }
     const uint64_t instanceStride = meta.factor_per_instance ? ts.factorInstanceStride : 0u;
+    const uint64_t factorBytes = std::min<uint64_t>(ts.factorBuffer.length - ts.factorOffset,
+                                                    UINT32_MAX);
+    if (factorBytes < (meta.patch_type == 2u ? 12u : 8u)) maxPatches = 0u;
     GarnetNativeBuffer *out = (GarnetNativeBuffer *)[(id<MTLDevice>)self.device
         newBufferWithLength:32 options:MTLResourceStorageModeShared];
     if (!out) {
@@ -1110,10 +1113,11 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     pre.out = out;
     pre.controlPoints = static_cast<uint32_t>(cpCount);
     pre.maxPatches = static_cast<uint32_t>(maxPatches);
-    pre.maxInstances = instanceStride
-        ? static_cast<uint32_t>(std::min<uint64_t>(
-              (ts.factorBuffer.length - ts.factorOffset) / instanceStride, UINT32_MAX))
-        : UINT32_MAX;
+    pre.factorBytes = static_cast<uint32_t>(factorBytes);
+    /* A patch index buffer's patch numbers are only known to the GPU. */
+    pre.patchStride = patchIndexBuffer ? 0u : meta.factor_patch_stride;
+    pre.entryBytes = meta.patch_type == 2u ? 12u : 8u;
+    pre.instanceStride = static_cast<uint32_t>(std::min<uint64_t>(instanceStride, UINT32_MAX));
     pre.indexed = indexed;
     _patchPrepasses.push_back(pre);
 
@@ -1185,11 +1189,17 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     static NSString *const source = @R"(
 #include <metal_stdlib>
 using namespace metal;
-/* p = control points, max patches, max instances, indexed */
+/* p = control points, max patches, factor entry bytes, indexed;
+ * f = factor buffer bytes, per-patch stride, per-instance stride */
 kernel void gm_patch_args(device const uint *a [[buffer(0)]], device uint *o [[buffer(1)]],
-                          constant uint4 &p [[buffer(2)]]) {
-    uint count = a[0], instances = min(a[1], p.z), start = a[2];
+                          constant uint4 &p [[buffer(2)]], constant uint4 &f [[buffer(3)]]) {
+    uint count = a[0], instances = a[1], start = a[2];
     if (start > p.y || count > p.y - start) { count = 0; start = 0; }
+    if (f.z && count) {
+        /* The last instance's last patch must still lie in the factor buffer. */
+        uint reach = f.y ? (start + count - 1) * f.y + p.z : p.z;
+        instances = reach > f.x ? 0 : min(instances, (f.x - reach) / f.z + 1);
+    }
     o[0] = count * p.x;
     o[1] = instances;
     o[2] = start * p.x;
@@ -1220,11 +1230,13 @@ kernel void gm_patch_args(device const uint *a [[buffer(0)]], device uint *o [[b
     }
     [encoder setComputePipelineState:pipeline];
     for (const auto &pre : _patchPrepasses) {
-        const simd_uint4 p = simd_make_uint4(pre.controlPoints, pre.maxPatches, pre.maxInstances,
+        const simd_uint4 p = simd_make_uint4(pre.controlPoints, pre.maxPatches, pre.entryBytes,
                                              pre.indexed ? 1u : 0u);
+        const simd_uint4 f = simd_make_uint4(pre.factorBytes, pre.patchStride, pre.instanceStride, 0u);
         [encoder setBuffer:(id<MTLBuffer>)pre.args offset:pre.argsOffset atIndex:0];
         [encoder setBuffer:(id<MTLBuffer>)pre.out offset:0 atIndex:1];
         [encoder setBytes:&p length:sizeof(p) atIndex:2];
+        [encoder setBytes:&f length:sizeof(f) atIndex:3];
         [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     }
     [encoder endEncoding];
