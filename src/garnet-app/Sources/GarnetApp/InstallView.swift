@@ -117,23 +117,18 @@ struct InstallView: View {
 
     private var headerBanner: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text(L10n.text(.instTitle, lang))
-                        .font(.title2).bold()
-                    if let p = model.verifiedPayload {
-                        Text(L10n.format(.instReleaseBadge, lang, p.garnetVersion, siliconLabel(p.targetSilicon)))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.secondary.opacity(0.12))
-                            .cornerRadius(5)
-                    }
+            HStack(spacing: 8) {
+                Text(L10n.text(.instTitle, lang))
+                    .font(.title2).bold()
+                if let p = model.verifiedPayload {
+                    Text(L10n.format(.instReleaseBadge, lang, p.garnetVersion, siliconLabel(p.targetSilicon)))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.secondary.opacity(0.12))
+                        .cornerRadius(5)
                 }
-                Text(L10n.text(.instSubtitle, lang))
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
             }
             Spacer()
             if let pf = model.preflight {
@@ -175,7 +170,7 @@ struct InstallView: View {
 
                 if pf.barRecommendation != .fullBar {
                     Label(
-                        L10n.format(.instRecommendedModeWarning, lang, OpenCoreMode.modeSmall.displayName),
+                        L10n.format(.instRecommendedModeWarning, lang, L10n.ocMode(.modeSmall, lang)),
                         systemImage: "exclamationmark.triangle"
                     )
                     .font(.caption)
@@ -205,7 +200,7 @@ struct InstallView: View {
                         Divider()
 
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(L10n.format(.instRecommendedMode, lang, pf.barRecommendation == .fullBar ? OpenCoreMode.full.displayName : OpenCoreMode.modeSmall.displayName))
+                            Text(L10n.format(.instRecommendedMode, lang, pf.barRecommendation == .fullBar ? L10n.ocMode(.full, lang) : L10n.ocMode(.modeSmall, lang)))
                             .font(.caption)
                             .fontWeight(.semibold)
                             Text(pf.barReason)
@@ -385,12 +380,8 @@ struct InstallView: View {
             .background(Color.orange.opacity(0.1))
             .cornerRadius(6)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Toggle(L10n.text(.instVulkanToggle, lang), isOn: $model.installVulkanICD)
-                Text(L10n.text(.instVulkanNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
+            Toggle(L10n.text(.instVulkanToggle, lang), isOn: $model.installVulkanICD)
+                .help(L10n.text(.instVulkanNote, lang))
 
             let needsNavi48Ack = model.requiresExperimentalNavi48Ack && !model.allowExperimentalNavi48
             if model.requiresExperimentalNavi48Ack {
@@ -725,7 +716,7 @@ struct InstallView: View {
     }
 
     private func summarySubtitle(_ pf: PreflightReport, passCount: Int) -> String {
-        let modeText = pf.barRecommendation == .fullBar ? OpenCoreMode.full.displayName : OpenCoreMode.modeSmall.displayName
+        let modeText = pf.barRecommendation == .fullBar ? L10n.ocMode(.full, lang) : L10n.ocMode(.modeSmall, lang)
         return L10n.format(.instSummary, lang, passCount, pf.checks.count, modeText)
     }
 

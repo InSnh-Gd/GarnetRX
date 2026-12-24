@@ -15,10 +15,6 @@ struct CacheManagementSectionView: View {
 
     var body: some View {
         Section {
-            Text(L10n.text(.cacheNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
-
             if let st = model.cacheStatus {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                     GridRow {
@@ -56,21 +52,17 @@ struct CacheManagementSectionView: View {
                 }
                 .font(.caption)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Toggle(
-                        L10n.text(.cacheAutoToggle, lang),
-                        isOn: Binding(
-                            get: { st.janitor.installed },
-                            set: { enabled in
-                                model.setCacheJanitorEnabled(enabled)
-                            }
-                        )
+                Toggle(
+                    L10n.text(.cacheAutoToggle, lang),
+                    isOn: Binding(
+                        get: { st.janitor.installed },
+                        set: { enabled in
+                            model.setCacheJanitorEnabled(enabled)
+                        }
                     )
-                    .disabled(model.isRunningCacheAction)
-                    Text(L10n.text(.cacheAutoNote, lang))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
+                )
+                .disabled(model.isRunningCacheAction)
+                .help(L10n.text(.cacheAutoNote, lang))
 
                 HStack(spacing: 12) {
                     Button {

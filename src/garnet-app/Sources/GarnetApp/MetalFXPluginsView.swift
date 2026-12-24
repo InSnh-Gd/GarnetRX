@@ -207,10 +207,7 @@ struct MetalFXPluginsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(
-                title: L10n.text(.fxTitle, lang),
-                subtitle: L10n.text(.fxSubtitle, lang)
-            ) {
+            PageHeader(title: L10n.text(.fxTitle, lang)) {
                 Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
                     .disabled(model.isBusy)
             }
@@ -247,10 +244,11 @@ struct MetalFXPluginsView: View {
                 )
             ) {
                 ForEach(upscalerChoices, id: \.self) { backend in
-                    Text(backend.displayName).tag(backend)
+                    Text(L10n.fxUpscaler(backend, lang)).tag(backend)
                 }
             }
             .disabled(model.isBusy)
+            .help(L10n.text(.fxAppliesNote, lang))
 
             Picker(
                 L10n.text(.fxFrameGeneration, lang),
@@ -265,7 +263,7 @@ struct MetalFXPluginsView: View {
                 )
             ) {
                 ForEach(FXFrameGenBackend.allCases, id: \.self) { backend in
-                    Text(backend.displayName).tag(backend)
+                    Text(L10n.fxFrameGen(backend, lang)).tag(backend)
                 }
             }
             .disabled(model.isBusy)
@@ -293,10 +291,6 @@ struct MetalFXPluginsView: View {
                 .disabled(model.isBusy)
             }
 
-            Text(L10n.text(.fxAppliesNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
-
             if !model.fxActionMessage.isEmpty {
                 Text(model.fxActionMessage)
                     .font(.caption)
@@ -317,7 +311,7 @@ struct MetalFXPluginsView: View {
                     .textFieldStyle(.roundedBorder)
                 Picker(L10n.text(.fxUpscaler, lang), selection: $newAppUpscaler) {
                     ForEach(upscalerChoices, id: \.self) { u in
-                        Text(u.displayName).tag(u)
+                        Text(L10n.fxUpscaler(u, lang)).tag(u)
                     }
                 }
                 .labelsHidden()
@@ -325,7 +319,7 @@ struct MetalFXPluginsView: View {
 
                 Picker(L10n.text(.fxFrameGeneration, lang), selection: $newAppFrameGen) {
                     ForEach(FXFrameGenBackend.allCases, id: \.self) { f in
-                        Text(f.displayName).tag(f)
+                        Text(L10n.fxFrameGen(f, lang)).tag(f)
                     }
                 }
                 .labelsHidden()
@@ -367,8 +361,8 @@ struct MetalFXPluginsView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(key)
                                     .font(.subheadline).bold()
-                                let uLabel = (ov.upscaler ?? model.fxConfig.upscaler).displayName
-                                let fLabel = (ov.framegen ?? model.fxConfig.framegen).displayName
+                                let uLabel = L10n.fxUpscaler(ov.upscaler ?? model.fxConfig.upscaler, lang)
+                                let fLabel = L10n.fxFrameGen(ov.framegen ?? model.fxConfig.framegen, lang)
                                 let pSuffix = ov.pluginId.map { L10n.format(.fxPluginSummarySuffix, lang, $0) } ?? ""
                                 Text(L10n.format(.fxUpscalerSummary, lang, uLabel, fLabel, pSuffix))
                                     .font(.caption)

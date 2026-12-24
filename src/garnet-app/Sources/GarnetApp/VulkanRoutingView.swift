@@ -38,10 +38,7 @@ struct VulkanRoutingView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(
-                title: L10n.text(.vkTitle, lang),
-                subtitle: L10n.text(.vkSubtitle, lang)
-            ) {
+            PageHeader(title: L10n.text(.vkTitle, lang)) {
                 Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
                     .disabled(model.isBusy)
             }
@@ -98,20 +95,15 @@ struct VulkanRoutingView: View {
     private var vulkanRoutingSection: some View {
         Section {
             let isEnabled = model.vulkanStatus?.globalRoutingEnabled ?? false
-            VStack(alignment: .leading, spacing: 2) {
-                Toggle(
-                    L10n.text(.vkRouteToggle, lang),
-                    isOn: Binding(
-                        get: { isEnabled },
-                        set: { model.setVulkanGlobalRoutingEnabled($0) }
-                    )
+            Toggle(
+                L10n.text(.vkRouteToggle, lang),
+                isOn: Binding(
+                    get: { isEnabled },
+                    set: { model.setVulkanGlobalRoutingEnabled($0) }
                 )
-                .disabled(model.isBusy)
-
-                Text(L10n.text(.vkRouteNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
+            )
+            .disabled(model.isBusy)
+            .help(L10n.text(.vkRouteNote, lang))
 
             if let st = model.vulkanStatus {
                 let ready = st.icdManifestInstalled && st.icdManifestValid && st.loaderInstalled && st.mvkBridgeInstalled
@@ -158,7 +150,7 @@ struct VulkanRoutingView: View {
         Section {
             Picker(L10n.text(.vkPresentMode, lang), selection: $model.selectedVulkanWSIMode) {
                 ForEach(VulkanWSIPresentMode.allCases, id: \.self) { mode in
-                    Text(mode.displayName).tag(mode)
+                    Text(L10n.wsiMode(mode, lang)).tag(mode)
                 }
             }
             .disabled(model.isBusy)
@@ -192,10 +184,6 @@ struct VulkanRoutingView: View {
 
     private var optOutSection: some View {
         Section {
-            Text(L10n.text(.vkOptOutNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
-
             FileDropRow(
                 systemImage: "hand.raised.circle",
                 message: L10n.text(.vkOptOutDrop, lang),
@@ -292,10 +280,6 @@ struct VulkanRoutingView: View {
                         .padding(.vertical, 2)
                     }
                 }
-            } else {
-                Text(L10n.text(.vkScanNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
             }
         } header: {
             Text(L10n.text(.vkInstalledAppsSection, lang))
@@ -436,10 +420,6 @@ struct VulkanRoutingView: View {
 
     private var allowlistSection: some View {
         Section {
-            Text(L10n.text(.glAllowlistNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
-
             FileDropRow(
                 systemImage: "checkmark.seal",
                 message: L10n.text(.glAllowlistDrop, lang),
@@ -500,10 +480,6 @@ struct VulkanRoutingView: View {
 
     private var fallbackSection: some View {
         Section {
-            Text(L10n.text(.glFallbackNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
-
             FileDropRow(
                 systemImage: "hand.raised.circle",
                 message: L10n.text(.glDenylistDrop, lang),
