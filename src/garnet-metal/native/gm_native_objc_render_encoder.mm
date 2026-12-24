@@ -407,7 +407,7 @@ struct IoSurfaceWrites {
     _occCurrentQueryIdx = 0u;
     _occCurrentEmittedBegin = false;
     _ended = NO;
-    if (rpd.tileWidth && rpd.tileHeight) [self setImageblockWidth:rpd.tileWidth height:rpd.tileHeight];
+    if (rpd.tileWidth && rpd.tileHeight) [[self gmEnsureTileState] setImageblockWidth:rpd.tileWidth height:rpd.tileHeight];
     return self;
 }
 
@@ -426,10 +426,7 @@ struct IoSurfaceWrites {
     if ([pipelineState isKindOfClass:[GarnetNativeTileRenderPipelineState class]]) {
         _pipeline = nil;
         _meshPipeline = nil;
-        if (!_tileState) {
-            _tileState = [[GarnetNativeTileEncoderState alloc] initWithCommandBuffer:_cmdBuf device:_device];
-        }
-        [_tileState setTilePipelineState:static_cast<GarnetNativeTileRenderPipelineState *>(pipelineState)];
+        [[self gmEnsureTileState] setTilePipelineState:static_cast<GarnetNativeTileRenderPipelineState *>(pipelineState)];
         return;
     }
     if ([pipelineState isKindOfClass:[GarnetNativeMeshRenderPipelineState class]]) {
@@ -3413,30 +3410,6 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     [self gmEncodeSeparateResolves:layers];
 }
 
-- (GarnetNativeTileEncoderState *)gmEnsureTileState {
-    if (!_tileState) {
-        _tileState = [[GarnetNativeTileEncoderState alloc] initWithCommandBuffer:_cmdBuf device:_device];
-    }
-    return _tileState;
-}
-- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
-    if (!_ended) [[self gmEnsureTileState] setImageblockWidth:width height:height];
-}
-- (void)setTileBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (!_ended) [[self gmEnsureTileState] setTileBuffer:buffer offset:offset atIndex:index];
-}
-- (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
-    if (!_ended) [[self gmEnsureTileState] setTileBytes:bytes length:length atIndex:index];
-}
-- (void)setTileTexture:(nullable id)texture atIndex:(NSUInteger)index {
-    if (!_ended) [[self gmEnsureTileState] setTileTexture:texture atIndex:index];
-}
-- (void)setTileSamplerState:(nullable id)sampler atIndex:(NSUInteger)index {
-    if (!_ended) [[self gmEnsureTileState] setTileSamplerState:sampler atIndex:index];
-}
-- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
-    if (!_ended) [[self gmEnsureTileState] dispatchThreadsPerTile:threadsPerTile encoder:self];
-}
 - (nullable GarnetNativeRenderPipelineState *)gmActiveRenderPipeline {
     return _pipeline;
 }

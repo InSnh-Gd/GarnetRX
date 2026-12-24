@@ -150,6 +150,30 @@ GM_SAMPLER_LOD(Tile)
 
 /* ---- Tile stage bindings, kept by the tile state ---- */
 
+- (GarnetNativeTileEncoderState *)gmEnsureTileState {
+    if (!_tileState) {
+        _tileState = [[GarnetNativeTileEncoderState alloc] initWithCommandBuffer:_cmdBuf device:self.device];
+    }
+    return _tileState;
+}
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
+    if (!_ended) [[self gmEnsureTileState] setImageblockWidth:width height:height];
+}
+- (void)setTileBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setTileBuffer:buffer offset:offset atIndex:index];
+}
+- (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setTileBytes:bytes length:length atIndex:index];
+}
+- (void)setTileTexture:(nullable id)texture atIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setTileTexture:texture atIndex:index];
+}
+- (void)setTileSamplerState:(nullable id)sampler atIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setTileSamplerState:sampler atIndex:index];
+}
+- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
+    if (!_ended) [[self gmEnsureTileState] dispatchThreadsPerTile:threadsPerTile encoder:self];
+}
 - (NSUInteger)tileWidth { return [[self gmEnsureTileState] tileWidth]; }
 - (NSUInteger)tileHeight { return [[self gmEnsureTileState] tileHeight]; }
 

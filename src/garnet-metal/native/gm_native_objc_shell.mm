@@ -10,6 +10,7 @@
  * bytecode converter, and zero fake-success stubs: unimplemented Metal
  * selectors fail closed with UNSUPPORTED telemetry.
  */
+#import "gm_native_mtl4_ml.h"
 #import "gm_native_objc_gl.h"
 #import "gm_native_system.h"
 #import "gm_native_objc_reflection.h"
@@ -1083,6 +1084,13 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
         [url.relativeString hasPrefix:@"/"] && ![url.relativeString hasPrefix:@"//"] &&
         url.path.isAbsolutePath) {
         url = [NSURL fileURLWithPath:url.path isDirectory:NO];
+    }
+    if (@available(macOS 26.0, *)) {
+        BOOL handled = NO;
+        id package = gm_native_ml_library((id<MTLDevice>)self, url, ^id(NSError **systemError) {
+            return [super newLibraryWithURL:url error:systemError];
+        }, &handled, error);
+        if (handled) return package;
     }
     NSError *ioErr = nil;
     NSData *nsData = [NSData dataWithContentsOfURL:url options:0 error:&ioErr];

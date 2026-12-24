@@ -1272,6 +1272,11 @@ static bool probe_host_range_readonly(const void *ptr,
     return _patchControlPointCount;
 }
 
+- (void)gmSetSpecializedName:(NSString *)name {
+    _name = [name copy];
+    _gmSpecialization.specializedName = name;
+}
+
 - (void)gmSetPatchType:(MTLPatchType)patchType controlPointCount:(NSInteger)cpCount {
     _patchType = patchType;
     _patchControlPointCount = cpCount;

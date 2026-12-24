@@ -606,6 +606,10 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
     if (bindings.empty()) specFn.gmMatmulGrid = baseFn.gmMatmulGrid;
     [specFn gmSetPatchType:baseFn.patchType controlPointCount:baseFn.patchControlPointCount];
     [specFn gmSetFuncConstants:bindings hash:fcHash];
+    MTLFunctionDescriptor *specialization = [MTLFunctionDescriptor functionDescriptor];
+    specialization.name = name;
+    specialization.constantValues = constantValues;
+    specFn.gmSpecialization = specialization;
     return specFn;
 }
 
@@ -621,10 +625,12 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
     }
     id fnObj = nil;
     NSError *specErr = nil;
-    if (descriptor.constantValues) {
+    if (descriptor.constantValues || descriptor.specializedName.length) {
         fnObj = [self newFunctionWithName:descriptor.name
-                           constantValues:descriptor.constantValues
+                           constantValues:descriptor.constantValues ?: [MTLFunctionConstantValues new]
                                     error:&specErr];
+        if (descriptor.specializedName.length)
+            [static_cast<GarnetNativeFunction *>(fnObj) gmSetSpecializedName:descriptor.specializedName];
     } else {
         fnObj = [self newFunctionWithName:descriptor.name];
         if (!fnObj) {

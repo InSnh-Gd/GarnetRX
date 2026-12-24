@@ -313,6 +313,10 @@ __attribute__((visibility("hidden")))
         maxTotalThreadsPerTG:(uint32_t)maxTG
           requiresSimdgroup32:(BOOL)reqSimd32;
 
+/* How a specialized function was made, for the system compiler; nil for a plain one. */
+@property (nonatomic, strong, nullable) MTLFunctionDescriptor *gmSpecialization;
+/* Changes the name an application sees; the entry point keeps its own. */
+- (void)gmSetSpecializedName:(NSString *)name;
 - (NSData *)gmBitcodeData;
 - (NSString *)gmEntryName;
 - (void)gmCopyReqdWGSize:(uint32_t *)outWG;
