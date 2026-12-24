@@ -649,6 +649,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         if (!write_texture_descriptor(table.bytes, sizeof(table.bytes), image.slot, desc))
             return make_native_objc_error(4, @"invalid compute texture slot");
     }
+    std::memcpy(table.bytes + table.logOffset, &_cmdBuf->_logVA, sizeof(uint64_t));
     if (bindings.stage_input) {
         std::memcpy(table.bytes + table.stageInRegionOffset, _stageInRegion, sizeof(_stageInRegion));
         std::memcpy(table.bytes + table.stageInStrideOffset, _attributeStrides, sizeof(_attributeStrides));

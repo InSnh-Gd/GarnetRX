@@ -8,6 +8,7 @@
 #import <Metal/Metal.h>
 
 #import "gm_native_objc_counters.h"
+#import "gm_native_objc_log.h"
 #import "gm_native_objc_objects_internal.h"
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sync.h"
@@ -21,6 +22,9 @@ static char gm_finish_key;
     if (buffer && descriptor) {
         buffer->_unretainedReferences = !descriptor.retainedReferences;
         buffer->_errorOptions = descriptor.errorOptions;
+        if (@available(macOS 15.0, *)) {
+            if (descriptor.logState) [buffer gmSetLogState:descriptor.logState];
+        }
     }
     return buffer;
 }

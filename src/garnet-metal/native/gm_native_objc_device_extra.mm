@@ -11,6 +11,7 @@
 #include <algorithm>
 
 #include "gm_native_mtl_gfx_state.h"
+#import "gm_native_objc_log.h"
 #import "gm_native_objc_compiler.h"
 #import "gm_native_objc_dynlib.h"
 #import "gm_native_objc_heap.h"
@@ -73,15 +74,13 @@ __attribute__((visibility("hidden")))
     return properties;
 }
 
-/* The compiler does not lower os_log in shaders, so a log state could never receive anything. */
-- (id)newLogStateWithDescriptor:(id)descriptor error:(NSError **)error API_AVAILABLE(macos(15.0)) {
-    if (error) {
-        const NSInteger code = [descriptor isKindOfClass:MTLLogStateDescriptor.class] ? MTLLogStateErrorInvalid
-                                                                                      : MTLLogStateErrorInvalidSize;
-        *error = [NSError errorWithDomain:MTLLogStateErrorDomain
-                                     code:code
-                                 userInfo:@{NSLocalizedDescriptionKey : @"shader logging is not supported"}];
-    }
+- (id)newLogStateWithDescriptor:(MTLLogStateDescriptor *)descriptor error:(NSError **)error API_AVAILABLE(macos(15.0)) {
+    if ([descriptor isKindOfClass:MTLLogStateDescriptor.class])
+        return [[GarnetNativeLogState alloc] initWithDevice:self bufferSize:descriptor.bufferSize
+                                                      level:descriptor.level error:error];
+    if (error)
+        *error = [NSError errorWithDomain:MTLLogStateErrorDomain code:MTLLogStateErrorInvalid
+                                 userInfo:@{NSLocalizedDescriptionKey : @"a log state needs a descriptor"}];
     return nil;
 }
 

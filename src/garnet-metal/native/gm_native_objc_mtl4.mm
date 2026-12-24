@@ -5,6 +5,7 @@
  * gm_native_objc_mtl4.mm - Pure-native Metal 4 core implementation over
  * gm_native_mtl4.*, gm_native_ai_wmma.*, and NativeComputeRunner (MES 12.1 UMQ).
  */
+#import "gm_native_objc_log.h"
 #import "gm_native_objc_mtl4_internal.h"
 #import "gm_native_objc_compiler.h"
 #import "gm_native_objc_counters.h"
@@ -746,7 +747,9 @@ __attribute__((visibility("hidden")))
     [_innerCompute setComputePipelineState:wrapped];
     for (const auto &[index, length] : _tgLengths)
         [_innerCompute setThreadgroupMemoryLength:length atIndex:index];
-    const auto &tbl = [_argTable gmTable];
+    /* A kernel without bindings needs no table. */
+    static const gm::native::NativeMtl4ArgumentTable none;
+    const auto &tbl = _argTable ? [_argTable gmTable] : none;
     const uint32_t mask = tbl.bound_mask();
     const auto resources = [wrapped gmFunction].gmComputeResources;
     if (resources.unsupported || (mask & resources.tensors.mask) != resources.tensors.mask) {
@@ -811,7 +814,7 @@ __attribute__((visibility("hidden")))
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
        threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
-    if (_ended || !_pipeline || !_argTable) {
+    if (_ended || !_pipeline || (_pipeline.isWmmaGemm && !_argTable)) {
         if (!_ended) {
             [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
                 4, @"MTL4 dispatchThreadgroups missing pipeline or argumentTable")];
@@ -905,7 +908,7 @@ __attribute__((visibility("hidden")))
         return;
     }
     if (_ended) return;
-    if (!_pipeline || !_argTable) {
+    if (!_pipeline || (_pipeline.isWmmaGemm && !_argTable)) {
         [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             4, @"MTL4 dispatchThreads missing pipeline or argumentTable")];
         return;
@@ -925,9 +928,9 @@ __attribute__((visibility("hidden")))
                           indirectBufferOffset:(NSUInteger)indirectBufferOffset
                          threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     if (_ended) return;
-    if (!_pipeline || !_argTable) {
+    if (!_pipeline) {
         [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            4, @"MTL4 dispatchThreadgroupsWithIndirectBuffer missing pipeline or argumentTable")];
+            4, @"MTL4 dispatchThreadgroupsWithIndirectBuffer missing pipeline")];
         return;
     }
     if (!indirectBuffer || ![indirectBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
@@ -1184,7 +1187,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)beginCommandBufferWithAllocator:(id)allocator options:(nullable id)options {
-    (void)options;
     if (_recording || ![allocator isKindOfClass:GarnetNativeMTL4CommandAllocator.class] ||
         [(GarnetNativeMTL4CommandAllocator *)allocator device] != _device)
         [NSException raise:NSInvalidArgumentException format:@"invalid Metal 4 allocator or recording state"];
@@ -1193,6 +1195,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (dev && _backingQueue) {
         _innerCB = [_backingQueue commandBuffer];
         [_innerCB gmRetainInFlight:allocator];
+        if ([options respondsToSelector:@selector(logState)] && [options logState])
+            [_innerCB gmSetLogState:[options logState]];
     }
     _residency = [NSMutableSet set];
     _recording = YES;

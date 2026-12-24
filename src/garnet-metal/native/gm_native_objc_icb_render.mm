@@ -173,13 +173,13 @@ struct PipelineBlock {
 /* The stage binding table a command starts from: zero page or inherited buffers,
  * no textures, the pipeline's inline samplers. Only the used prefix is kept. */
 std::vector<uint8_t> stage_template(GarnetNativeRenderPipelineState *pso, const RecordedDraw &draw,
-                                    bool fragment, bool inherit, uint64_t zeroPageVA,
+                                    bool fragment, bool inherit, uint64_t zeroPageVA, uint64_t logVA,
                                     uint32_t ampId, const ColorFetch &fetch, std::string &error) {
     using namespace gm::native::render_detail;
     static const uint64_t noVAs[gm::native::mtl::kMaxBufferBindings] = {};
     static const uint32_t noLens[gm::native::mtl::kMaxBufferBindings] = {};
     std::vector<uint8_t> table(kStageTableAllocBytes, 0u);
-    populate_stage_table(table.data(), zeroPageVA,
+    populate_stage_table(table.data(), zeroPageVA, logVA,
                          inherit ? (fragment ? draw.fsBufVAs : draw.vsBufVAs) : noVAs,
                          inherit ? (fragment ? draw.fsBufLens : draw.vsBufLens) : noLens,
                          nullptr, 0u, nullptr, 0u);
@@ -249,12 +249,12 @@ bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRender
     e.restart_index = exec.restartOverride ? exec.restartIndex : 0xFFFFFFFFu;
     if ([pso gmVsUsesStageTable]) {
         e.flags |= NATIVE_ICB_RPSO_VS_STAGE_TABLE;
-        out.vsTemplate = stage_template(pso, draw, false, inherit, zeroPageVA, ampId, fetch, error);
+        out.vsTemplate = stage_template(pso, draw, false, inherit, zeroPageVA, exec.logVA, ampId, fetch, error);
         if (out.vsTemplate.empty()) return false;
     }
     if (hasPs && [pso gmFsUsesStageTable]) {
         e.flags |= NATIVE_ICB_RPSO_PS_STAGE_TABLE;
-        out.psTemplate = stage_template(pso, draw, true, inherit, zeroPageVA, ampId, fetch, error);
+        out.psTemplate = stage_template(pso, draw, true, inherit, zeroPageVA, exec.logVA, ampId, fetch, error);
         if (out.psTemplate.empty()) return false;
     }
 
@@ -578,6 +578,7 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
     }
 
     auto exec = std::make_shared<gm::native::mtl::RenderIcbExec>();
+    exec->logVA = _cmdBuf->_logVA;
     exec->icb = icb;
     exec->location = static_cast<uint32_t>(location);
     exec->length = static_cast<uint32_t>(length);

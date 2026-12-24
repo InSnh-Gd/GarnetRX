@@ -130,6 +130,7 @@ static bool fill_cached_meta_pipeline(gm::native::mtl::GarnetDeviceCore &core,
 
 void populate_stage_table(uint8_t *cpu,
                                  uint64_t zeroPageVA,
+                                 uint64_t logVA,
                                  const uint64_t bufVAs[gm::native::mtl::kMaxBufferBindings],
                                  const uint32_t bufLens[gm::native::mtl::kMaxBufferBindings],
                                  const std::pair<uint32_t, GarnetNativeTexture *> * _Nullable textures,
@@ -137,6 +138,7 @@ void populate_stage_table(uint8_t *cpu,
                                  const std::pair<uint32_t, GarnetNativeSamplerState *> * _Nullable samplers,
                                  size_t sampCount) {
     std::memset(cpu, 0, static_cast<size_t>(kStageTableAllocBytes));
+    std::memcpy(cpu + gm::air::kGmStageTableLogBase, &logVA, sizeof(logVA));
     auto *vaTbl = reinterpret_cast<uint64_t *>(cpu + kStBufVaBase);
     auto *lenTbl = reinterpret_cast<uint32_t *>(cpu + kStBufLenBase);
     for (uint32_t i = 0u; i < 32u; ++i) {

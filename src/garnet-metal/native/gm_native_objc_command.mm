@@ -5,6 +5,7 @@
  * gm_native_objc_command.mm - Pure-native Objective-C++ Metal command queue and
  * command buffer implementations over NativeComputeRunner and NativeGfxRunner.
  */
+#import "gm_native_objc_log.h"
 #import "gm_native_objc_gl.h"
 #import "gm_native_objc_objects_internal.h"
 #import "gm_native_objc_resource.h"
@@ -558,7 +559,9 @@ static const void *gm_resource_root(id obj) {
     if (!dev) {
         return nil;
     }
-    return [[GarnetNativeCommandBuffer alloc] initWithCore:_core device:dev queue:self];
+    GarnetNativeCommandBuffer *buffer = [[GarnetNativeCommandBuffer alloc] initWithCore:_core device:dev queue:self];
+    [buffer gmSetLogState:_logState];
+    return buffer;
 }
 
 - (nullable id)commandBufferWithUnretainedReferences {

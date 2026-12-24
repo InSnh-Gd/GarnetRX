@@ -66,6 +66,7 @@ struct ComputeResources {
 // Image kernels use a separate immutable table, including the inline sampler area.
 struct ComputeImageTable {
     static constexpr size_t numGroupsOffset = 416;
+    static constexpr size_t logOffset = 472;
     static constexpr size_t lengthOffset = 512;
     static constexpr size_t stageInRegionOffset = 640; /* origin[3], size[3] */
     static constexpr size_t stageInStrideOffset = 664; /* one uint per buffer */

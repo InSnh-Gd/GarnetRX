@@ -274,6 +274,7 @@ MemoryLimits device_memory_limits(uint64_t vramBytes) {
 - (id)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor API_AVAILABLE(macos(15.0)) {
     const NSUInteger count = descriptor.maxCommandBufferCount ?: 64u;
     GarnetNativeCommandQueue *queue = [self newCommandQueueWithMaxCommandBufferCount:count];
+    if (queue) queue->_logState = descriptor.logState;
     SEL gl = sel_registerName("isOpenGLQueue");
     if (queue && [descriptor respondsToSelector:gl]) {
         queue->_openGLQueue = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, gl);

@@ -2014,6 +2014,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         })) {
         [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable { return nil; }];
     }
+    const uint64_t logVA = _cmdBuf->_logVA;
     [_cmdBuf gmAppendRenderPassBatch:^NSError * _Nullable (
                  const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
                  gm::native::mtl::RenderPassSubmitOut &submitOut) {
@@ -2382,7 +2383,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 uint32_t blens[gm::native::mtl::kMaxBufferBindings] = {};
                 bvas[0] = paramVA;
                 blens[0] = sizeof(clearParams);
-                populate_stage_table(static_cast<uint8_t *>(clearStCpu), zeroPageVA,
+                populate_stage_table(static_cast<uint8_t *>(clearStCpu), zeroPageVA, 0ull,
                                      bvas, blens, nullptr, 0u, nullptr, 0u);
             }
 
@@ -2613,7 +2614,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                             4, @"tile stage table arena alloc failed");
                     }
                     populate_stage_table(
-                        static_cast<uint8_t *>(tStCpu), zeroPageVA,
+                        static_cast<uint8_t *>(tStCpu), zeroPageVA, logVA,
                         rd.vsBufVAs, rd.vsBufLens,
                         pools->texPool.slice_data(rd.vsTextures),
                         pools->texPool.slice_count(rd.vsTextures),
@@ -2855,7 +2856,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                     return gm::native::mtl::make_native_objc_error(4, @"Object stage table arena alloc failed");
                                 }
                                 populate_stage_table(
-                                    static_cast<uint8_t *>(oStCpu), zeroPageVA,
+                                    static_cast<uint8_t *>(oStCpu), zeroPageVA, logVA,
                                     rd.objBufVAs, rd.objBufLens,
                                     pools->texPool.slice_data(rd.objTextures),
                                     pools->texPool.slice_count(rd.objTextures),
@@ -2914,7 +2915,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                 return gm::native::mtl::make_native_objc_error(4, @"VS/Mesh stage table arena alloc failed");
                             }
                             populate_stage_table(
-                                static_cast<uint8_t *>(stCpu), zeroPageVA,
+                                static_cast<uint8_t *>(stCpu), zeroPageVA, logVA,
                                 rd.vsBufVAs, rd.vsBufLens,
                                 pools->texPool.slice_data(rd.vsTextures),
                                 pools->texPool.slice_count(rd.vsTextures),
@@ -3065,7 +3066,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                     return gm::native::mtl::make_native_objc_error(4, @"FS stage table arena alloc failed");
                                 }
                                 populate_stage_table(
-                                    static_cast<uint8_t *>(stCpu), zeroPageVA,
+                                    static_cast<uint8_t *>(stCpu), zeroPageVA, logVA,
                                     rd.fsBufVAs, rd.fsBufLens,
                                     pools->texPool.slice_data(rd.fsTextures),
                                     pools->texPool.slice_count(rd.fsTextures),
@@ -3153,7 +3154,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 uint64_t bvas[gm::native::mtl::kMaxBufferBindings] = {};
                 uint32_t blens[gm::native::mtl::kMaxBufferBindings] = {};
                 const std::pair<uint32_t, GarnetNativeTexture *> rTexPair{0u, src.view};
-                populate_stage_table(static_cast<uint8_t *>(rStCpu), zeroPageVA,
+                populate_stage_table(static_cast<uint8_t *>(rStCpu), zeroPageVA, 0ull,
                                      bvas, blens, &rTexPair, 1u, nullptr, 0u);
 
                 const auto &rsl = [ct.resolveTexture gmSurfaceLayout];

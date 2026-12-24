@@ -442,6 +442,7 @@ __attribute__((visibility("hidden")))
     BOOL _skipRender;
     BOOL _profilingEnabled;
     BOOL _openGLQueue;
+    id _Nullable _logState;
 }
 
 @property (nonatomic, readonly, nullable, strong) GarnetDevice *device;
@@ -486,6 +487,7 @@ __attribute__((visibility("hidden")))
     std::atomic<double> _gpuStartTime;
     std::atomic<double> _gpuEndTime;
     BOOL _unretainedReferences;
+    uint64_t _logVA; /* where os_log of this command buffer goes; 0 = nowhere */
     NSUInteger _errorOptions;
     NSUInteger _protectionOptions;
 }

@@ -39,6 +39,7 @@ __attribute__((visibility("hidden")))
 void populate_stage_table(
     uint8_t *cpu,
     uint64_t zeroPageVA,
+    uint64_t logVA, /* of the command buffer; 0 = os_log goes nowhere */
     const uint64_t bufVAs[gm::native::mtl::kMaxBufferBindings],
     const uint32_t bufLens[gm::native::mtl::kMaxBufferBindings],
     const std::pair<uint32_t, GarnetNativeTexture *> * _Nullable textures,

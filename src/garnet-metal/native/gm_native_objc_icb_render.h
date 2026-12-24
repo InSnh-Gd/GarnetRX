@@ -26,6 +26,7 @@ struct RenderIcbExec {
     uint32_t length = 0u;
     uint64_t indirectRangeVA = 0ull; /* non-zero: the range is read on the GPU */
     uint32_t parentId = 0u;
+    uint64_t logVA = 0ull; /* where os_log of the command buffer goes */
     bool restartOverride = false;
     bool restartEnabled = false;
     uint32_t restartIndex = 0xFFFFFFFFu;

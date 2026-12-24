@@ -5,6 +5,7 @@
  * gm_native_objc_dynlib.mm - Pure-native MTLDynamicLibrary implementation.
  * Zero Vulkan / zero SPIR-V / zero mmap.
  */
+#import "gm_native_objc_log.h"
 #import "gm_native_objc_dynlib.h"
 
 #include "gm_air_to_nir.h"
@@ -135,6 +136,8 @@ NSInteger dynlib_error_code(gm::native::dynlib::DynlibStatus st) {
         }
         return nil;
     }
+    for (const auto &module : _container.modules)
+        gm_register_log_strings(module.data.data(), module.data.size());
     _core = std::move(core);
     _device = device;
     return self;
@@ -183,6 +186,8 @@ NSInteger dynlib_error_code(gm::native::dynlib::DynlibStatus st) {
         }
         return nil;
     }
+    for (const auto &module : _container.modules)
+        gm_register_log_strings(module.data.data(), module.data.size());
     _core = std::move(core);
     _device = device;
     return self;

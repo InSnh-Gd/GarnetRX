@@ -9,6 +9,7 @@
  * Command queue/buffer live in gm_native_objc_command.mm; compute/blit encoders
  * live in gm_native_objc_encoders.mm.
  */
+#import "gm_native_objc_log.h"
 #import "gm_native_objc_objects_internal.h"
 #import <objc/message.h>
 #import "gm_native_objc_binary_archive.h"
@@ -546,6 +547,7 @@ static MTLFunctionType air_stage_to_mtl_type(gm::air::AirStage stage) {
     }
 }
 
+static_assert(ComputeImageTable::logOffset == gm::air::kGmStageTableLogBase);
 static_assert(ComputeImageTable::numGroupsOffset == gm::air::kGmStageTableNumWorkgroupsBase);
 static_assert(gm::air::kGmStageTableLocalSizeBase + 12u <=
               gm::native::kNativeIcbStageTableStrideBytes);
@@ -1264,6 +1266,7 @@ static bool probe_host_range_readonly(const void *ptr,
     _entryName = [entryName copy];
     _functionType = functionType;
     _bitcodeData = [bitcodeData copy];
+    gm_register_log_strings(_bitcodeData.bytes, _bitcodeData.length);
     _reqdWG[0] = wg0;
     _reqdWG[1] = wg1;
     _reqdWG[2] = wg2;

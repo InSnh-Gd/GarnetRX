@@ -403,6 +403,7 @@ struct GmAirInlineSamplerInfo { uint32_t desc_slot = 0; uint64_t raw_state[2] = 
 struct GmAirReflectionMeta {
     bool dynamic_threadgroup_table = false;
     bool uses_stage_input = false;
+    bool uses_log = false;
     uint32_t imageblock_stride = 0u;
     bool requires_simdgroup_32 = false;
     std::vector<GmAirBinding> bindings;
