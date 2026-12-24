@@ -110,7 +110,7 @@ Beyond `Garnet.kext`, `GarnetAccel.kext`, and `GarnetMetal.bundle` (`src/garnet-
 
 ## Runtime shader cache and ABI notes
 
-On `main` (`0.3.0`), the Metal stack (`GarnetMetal.bundle` in `src/garnet-metal/` over Mesa RADV) translates Metal AIR to SPIR-V in-process through `libgarnet_m2vrt.dylib` ABI v2 (`GM2VRT_ABI_VERSION == 2`) without Apple shader-substitution caches (the retired `libgarnetxlate.dylib` path was removed in `0.3.0`). On `cutting-edge` (`0.3.0-alpha`), the next-generation pure-native track compiles AIR directly through `InSnh-Gd/NativeMetal-AMD` (`AIR -> NIR -> ACO -> PM4`) with zero runtime SPIR-V. Compiled compute test shaders remain in `src/garnet/shaders/`.
+On `main` (`0.3.x`), the Metal stack (`GarnetMetal.bundle` in `src/garnet-metal/` over Mesa RADV) translates Metal AIR to SPIR-V in-process through `libgarnet_m2vrt.dylib` ABI v2 (`GM2VRT_ABI_VERSION == 2`) without Apple shader-substitution caches (the retired `libgarnetxlate.dylib` path was removed in `0.3.0`). On `cutting-edge` (`0.3.0-alpha`), the next-generation pure-native track compiles AIR directly through `InSnh-Gd/NativeMetal-AMD` (`AIR -> NIR -> ACO -> PM4`) with zero runtime SPIR-V. Compiled compute test shaders remain in `src/garnet/shaders/`.
 
 ## Rebuilding matching components together
 

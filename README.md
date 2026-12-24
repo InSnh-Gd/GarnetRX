@@ -24,26 +24,26 @@ Garnet loads through BootKC under Full SIP (`0x00000000`) or unlocked SIP withou
 
 | Branch | Track | Role |
 | --- | --- | --- |
-| `main` | `0.3.0` | Stable release branch with `libgarnet_m2vrt.dylib` ABI v2, sparse Darwin RADV entrypoint tables (`LC_DYLD_CHAINED_FIXUPS`), `GarnetMetal` cold-start optimizations, FSR 3.1.6 MetalFX, GFX12 WMMA (FP16/BF16/INT8/UINT8/FP8), HDR10 reference white, BootKC migrator, `'GRNT'` ABI `2.2` read-only timeline page, dynamic `RAM/3` GTT cap, Host-RAM GPUVM PT shadow, Issue #22 VBIOS-reserved VRAM fix, and S5 hung warm-restart Mode-1 reset (`garnet-s5-hung-reset`, default ON). |
+| `main` | `0.3.1` | Stable release branch with `libgarnet_m2vrt.dylib` ABI v2, sparse Darwin RADV entrypoint tables (`LC_DYLD_CHAINED_FIXUPS`) and the `mpv` / Vulkan sync fix, `GarnetMetal` cold-start optimizations, FSR 3.1.6 MetalFX, GFX12 WMMA (FP16/BF16/INT8/UINT8/FP8), single-HDMI 4K@120Hz FRL and primary HDMI fallback, HDR10 reference white, ACPI S3 D3cold Inline DCC/cursor wake, BootKC migrator, `'GRNT'` ABI `2.2` read-only timeline page, dynamic `RAM/3` GTT cap, Host-RAM GPUVM PT shadow, kernel locking/busy-drain hardening, and Simplified Chinese (`简体中文`) + English `Garnet.app`. |
 | `stable` | `0.2.x` | Stability and bugfix maintenance branch for `v0.2.x` releases. |
 | `cutting-edge` | `alpha` (Next-gen native) | Next-generation pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime track (`0.3.0-alpha`) backed by [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (removes `metal2vulkan` and Vulkan from inside `GarnetMetal.bundle`, keeping RADV as a standalone Vulkan 1.4 and Zink OpenGL 4.6 ICD). |
 
 ## Features at a glance
 
-| Area | Capabilities (`v0.3.0`) |
+| Area | Capabilities (`v0.3.1`) |
 | --- | --- |
 | Display and audio | Up to 4 displays over DisplayPort (including DP 2.0/2.1 UHBR) and HDMI (default-on HDMI 2.1 FRL with DSC), up to 4K@160Hz, 10-bit SDR and native HDR10 with configurable SDR reference white (`80` to `1000` nits) and locked-HDR brightness slider bridging, multi-stream DML 2.1 FAMS2 v2.1, 5-tile HiDPI, primary and secondary hardware cursors, rotation, FreeSync VRR, DDC/CI brightness, and standalone `GarnetHDAU.kext` audio. |
 | Graphics and gaming | Native Metal 2, 3, and 4 on `libgarnet_m2vrt.dylib` ABI v2 with hardware ray tracing, GFX12 Inline DCC VRAM compression, zero-copy tiled VRAM scanout, and opt-in direct GFX12 PM4 compute/blit/draw (`GARNET_NATIVE_PM4=1`); hardware OpenGL 4.1 on Metal plus live-verified Zink OpenGL 4.6 (`GarnetZinkGLDriver.bundle`); native Vulkan 1.4 via RADV; OpenCL 3.0 ICD; built-in FSR 3.1.6 MetalFX upscaling and frame generation. |
 | AI and compute | Apple MLX Metal 3 GFX12 WMMA (`53.7 TFLOP/s` FP16 and `70.5 TFLOP/s` BF16 on RX 9060 XT), Metal 4 `matmul2d` WMMA (`FP16`/`BF16`/`INT8`/`UINT8`), live-verified GFX12 native FP8 WMMA (`ShaderFloat8CooperativeMatrix`), MPS, Core ML, per-session MES 12.1 user-mode queues, and Full-BAR VRAM residency. |
 | Hardware video | Unified Vulkan Video backend on VCN 5.0 and JPEG 5.0 for decode (H.264, 10-bit HEVC/HEIC, AV1, VP9, JPEG) and encode (H.264, HEVC with B-frames, AV1) across VideoToolbox, MediaExtension, and AppleGVA. |
 | Power, sensors, and fans | Multi-stream DML 2.1 FAMS2 v2.1 dynamic clocks, default-on runtime GFXOFF and ACPI S3 sleep/wake, Activity Monitor GPU stats, optional `SMCGarnetGPU.kext` VirtualSMC telemetry (Stats, iStat Menus), 5-point custom fan curve, Zero-RPM control, and GPU power limit offset. |
-| Security, install, and recovery | Full SIP (`0x00000000`) BootKC with `AMFIAnchor`, BootKC migrator and dual-channel release manager in `Garnet.app` and `garnetctl`, Host-RAM GPUVM page-table shadow, PCIe link-loss guard, 1 GiB `VMID 0` GART `IODMACommand::kMapped` DMA (physical passthrough verified on AMD AM5; Intel `AppleVTD` untested), privacy-scrubbed diagnostics, 2-failure boot watchdog, and `GarnetRecover.efi` OpenCore Picker recovery. |
+| Security, install, and recovery | Full SIP (`0x00000000`) BootKC with `AMFIAnchor`, English and Simplified Chinese `Garnet.app` with BootKC migrator and dual-channel release manager (`garnetctl` CLI parity), Host-RAM GPUVM page-table shadow, PCIe link-loss guard, 1 GiB `VMID 0` GART `IODMACommand::kMapped` DMA (physical passthrough verified on AMD AM5; Intel `AppleVTD` untested), privacy-scrubbed diagnostics, 2-failure boot watchdog (with disk-backed fallback on NVRAM-less hosts), and `GarnetRecover.efi` OpenCore Picker recovery. |
 
 ### Display and audio
 
 Garnet programs the DCN 4.01 display engine directly for up to four displays across DisplayPort and HDMI:
 
-* Link protocols and high refresh: DisplayPort 1.4/2.0/2.1 (HBR3 and UHBR) and default-on HDMI 2.1 FRL with DSC up to 4K@160Hz. If a cable or monitor cannot hold full speed, Garnet drops to a lower link rate or TMDS automatically.
+* Link protocols and high refresh: DisplayPort 1.4/2.0/2.1 (HBR3 and UHBR) and default-on HDMI 2.1 FRL with DSC up to 4K@160Hz (verified on single-HDMI 4K@120Hz FRL and dual-display DP+HDMI). If primary or secondary HDMI FRL training or high-bpc SDR TMDS cannot hold full speed, Garnet falls back to FRL+DSC or 8-bpc TMDS automatically while keeping HDR10 strictly fail-closed at `>= 10 bpc`.
 * Color, HDR10, and reference white: 10-bit SDR with dithering, native DisplayPort HDR10 (PQ and BT.2020) across native and scaled HiDPI resolutions, and native color profile preservation on HDMI monitors. `garnet-hdr-refwhite` and `garnetctl display-options` tune HDR10 SDR desktop white luminance (`80` to `1000` nits via the DCN 4.01 `MPCC_OGAM` PQ LUT, exact bypass at `203` nits), and `garnet-hdr-slider` bridges the macOS brightness slider when HDR10 locks monitor DDC.
 * Multi-display and desktop responsiveness: multi-stream DML 2.1 FAMS2 v2.1, zero-copy GFX12 `SW_64KB_2D` tiled VRAM scanout with Inline DCC compression through `GarnetDisplayPipe` (using dedicated MMHUB VMID 15 `PTE.DCC` mappings and DML 2.1 MCACHE allocation across primary, secondary, and 2:1 ODM pipes), hardware cursors on primary and secondary displays, 90/180/270-degree display rotation, and FreeSync VRR (kept in standby until enabled in macOS System Settings).
 * Brightness, audio, and HDCP: native DDC/CI brightness control from System Settings and Control Center on primary and secondary monitors, plus DisplayPort and HDMI audio through standalone `GarnetHDAU.kext` and `GarnetDisplayAudio.driver`. PSP 14.0.x ASD and DCN 4.01 HDCP 1.4/2.3 hardware controller wiring is present in the kernel, though live physical monitor HDCP encryption remains experimental and unverified.
@@ -85,13 +85,13 @@ VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.a
 
 ## Supported GPUs
 
-| Graphics card | PCI ID | Silicon | Status (`v0.3.0`) |
+| Graphics card | PCI ID | Silicon | Status (`v0.3.1`) |
 | --- | --- | --- | --- |
-| Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified (`0.3.0` BootKC `SIP 0x0003`, incl. sparse RADV entrypoints, cold-start opts, and hung S5 Mode-1 warm restart; Full SIP `0x0000` DMG sign-off pending; `0.2.7` Full SIP verified) |
-| Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Supported (`0.3.0` VBIOS-reserved VRAM slack fix) |
-| Radeon RX 9070 XT (16 GB, rev `0xC0`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (community-verified; `0.3.0` sign-off pending) |
-| Radeon RX 9070 (16 GB, rev `0xC3`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (community-verified; `0.3.0` sign-off pending) |
-| Radeon RX 9070 GRE (12 GB, rev `0xC2`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (`0.3.0` fixes Issue #22; live sign-off pending) |
+| Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified (`0.3.1` Pure BootKC under Full SIP `0x00000000` + AMFI Enabled + SSV Sealed, incl. `0.3.0 -> 0.3.1` DMG in-place upgrade, single-HDMI 4K@120Hz FRL + audio, dual-display DP 5K@160Hz + HDMI 4K@120Hz, ACPI S3 D3cold wake, and `mpv` Vulkan SDR/HDR10/DV) |
+| Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Supported (`0.3.0+` VBIOS-reserved VRAM slack fix) |
+| Radeon RX 9070 XT (16 GB, rev `0xC0`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (community-verified on earlier builds; `0.3.1` sign-off pending) |
+| Radeon RX 9070 (16 GB, rev `0xC3`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (community-verified on earlier builds; `0.3.1` sign-off pending) |
+| Radeon RX 9070 GRE (12 GB, rev `0xC2`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (`0.3.0+` fixes Issue #22; `0.3.1` live sign-off pending) |
 | Radeon RX 9060 (8 GB, rev `0xC7`) | `1002:7590` | Navi 44 (`gfx1200`) | Experimental (untested) |
 | Radeon AI PRO R9700 / R9700S (32 GB, rev `0xC0`/`0xC1`) | `1002:7551` | Navi 48 (`gfx1201`) | Experimental (untested) |
 | Radeon AI PRO R9600D kicker (rev `0xC8`) | `1002:7551` | Navi 48 kicker | Blocked |
@@ -100,7 +100,7 @@ Release DMGs bundle both Navi 44 and Navi 48 firmware and select the matching se
 
 ## Bench measurements (RX 9060 XT 16 GB)
 
-Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR enabled and AMFI on (`v0.3.0` and `v0.2.7` validation series; full GPU and host CPU overhead baseline in [docs/decisions/v030-performance-baseline.md](docs/decisions/v030-performance-baseline.md) and [CHANGES.md](CHANGES.md)). Other RDNA 4 cards scale with compute unit count, memory bandwidth, and clock targets.
+Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR enabled and AMFI on (`v0.3.1`, `v0.3.0`, and `v0.2.7` validation series; full GPU and host CPU overhead baseline in [docs/decisions/v030-performance-baseline.md](docs/decisions/v030-performance-baseline.md) and [CHANGES.md](CHANGES.md)). Other RDNA 4 cards scale with compute unit count, memory bandwidth, and clock targets.
 
 | Workload | Result |
 | --- | --- |
@@ -115,9 +115,9 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 | VCN 5.0 1080p hardware encode | H.264 `70.1 fps`, HEVC `312.4 fps` |
 | Idle power (FAMS2 v2.1 + MES UMQ) | `26-29 W`, `0 RPM` (`31 MHz`, `2%` busy) |
 
-## Known limits (`v0.3.0`)
+## Known limits (`v0.3.1`)
 
-* Navi 48 (`RX 9070 XT`, `RX 9070`, `RX 9070 GRE`) `v0.3.0` live hardware sign-off is still pending (`RX 9070 XT` and `RX 9070` have community reports on earlier builds). `RX 9060` (`rev 0xC7`) and `Radeon AI PRO R9700 / R9700S` (`1002:7551`) are untested on physical hardware; `R9600D` (`rev 0xC8`) is blocked.
+* Navi 48 (`RX 9070 XT`, `RX 9070`, `RX 9070 GRE`) `v0.3.1` live hardware sign-off is still pending (`RX 9070 XT` and `RX 9070` have community reports on earlier builds). `RX 9060` (`rev 0xC7`) and `Radeon AI PRO R9700 / R9700S` (`1002:7551`) are untested on physical hardware; `R9600D` (`rev 0xC8`) is blocked.
 * Hardware IOMMU (`AppleVTD`): macOS drives Intel VT-d (`DMAR`) and lacks a native AMD-Vi (`IVRS`) driver. On AMD hosts (including AM5), GPU DMA runs in physical passthrough mode (`Garnet,IommuStatus = "off-no-iommu"`) over the 1 GiB `VMID 0` GART (verified on AMD AM5). Garnet's hardware IOVA path for Intel VT-d (`DisableIoMapper = false`) is untested on bare-metal Intel hardware.
 * Passive DP++ adapters, HDMI TMDS YCbCr 4:2:0 output, and live physical monitor HDCP 1.4/2.3 encryption remain unverified.
 * Runtime PM (`garnet-runpm=1`) stays opt-in (default off); runtime GFXOFF (`garnet-gfxoff=0` disables) and ACPI S3 sleep/wake (`garnet-s3=0` disables) are on by default.
@@ -129,11 +129,11 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 > [!WARNING]
 > Disable Garnet with `garnet=0` or uninstall it before installing any macOS Software Update. System updates rebuild the kernel collection and can prevent booting until a matching Garnet release is ready. If you use Full-BAR, switch back to Small-BAR first or use `GarnetRecover.efi` option `[4]` if an update breaks Full-BAR booting.
 
-BootKC (recommended) loads from `EFI/OC/Kexts/` and runs under Full SIP (`0x00000000`) or unlocked SIP without modifying `/Library/Extensions`; AuxKC (`SIP 0x0003`) installs into `/Library/Extensions` as a compatibility fallback. BootKC users upgrading from `0.2.x` must update OpenCore EFI before rebooting so EFI kexts match the installed `0.3.0` userspace stack.
+BootKC (recommended) loads from `EFI/OC/Kexts/` and runs under Full SIP (`0x00000000`) or unlocked SIP without modifying `/Library/Extensions`; AuxKC (`SIP 0x0003`) installs into `/Library/Extensions` as a compatibility fallback. BootKC users upgrading from `0.3.0` or `0.2.x` must update OpenCore EFI before rebooting so EFI kexts match the installed `0.3.1` userspace stack.
 
 ### 1. Prepare BIOS and `Garnet.app`
 
-Enable Above 4G Decoding and Re-Size BAR Support in BIOS, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled. Download `Garnet-0.3.0-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases), drag `Garnet.app` to `/Applications`, and clear quarantine:
+Enable Above 4G Decoding and Re-Size BAR Support in BIOS, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled. Download `Garnet-0.3.1-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases), drag `Garnet.app` to `/Applications`, and clear quarantine (`Garnet.app` automatically follows the system language between English and Simplified Chinese, with a live switcher in the sidebar footer and `View > Language`):
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Garnet.app
@@ -141,7 +141,7 @@ xattr -dr com.apple.quarantine /Applications/Garnet.app
 
 ### 2. Configure OpenCore
 
-Mount your EFI partition, open `Garnet.app` -> OpenCore Assistant, pick BootKC (recommended) or AuxKC, and click Configure OpenCore.... CLI equivalent:
+Mount your EFI partition, open `Garnet.app` -> `OpenCore & EFI`, pick BootKC (recommended) or AuxKC, and click `Configure OpenCore…`. CLI equivalent:
 
 ```sh
 /Applications/Garnet.app/Contents/Resources/garnetctl configure-oc \
@@ -151,7 +151,7 @@ Mount your EFI partition, open `Garnet.app` -> OpenCore Assistant, pick BootKC (
 
 ### 3. Install, reboot, and verify
 
-On a Full SIP (`0x00000000`) host, unlock filesystem protection (`0x0002`) from `Garnet.app` (or `garnetctl sip unlock-fs`) and reboot first so `/Library/GPUBundles` can be written. Then install from `Garnet.app` -> Install / Uninstall (or via CLI), update OpenCore EFI if prompted, reboot, and verify:
+On a Full SIP (`0x00000000`) host, unlock filesystem protection (`0x0002`) from `Garnet.app` (or `garnetctl sip unlock-fs`) and reboot first so `/Library/GPUBundles` can be written. Then install from `Garnet.app` -> `Install & Updates` (or via CLI), update OpenCore EFI if prompted, reboot, and verify:
 
 ```sh
 sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode bootkc

@@ -21,7 +21,7 @@
 ## 1. 准备 BIOS 与 Garnet.app
 
 1. 在主板 BIOS 中开启 Above 4G Decoding 与 Re-Size BAR Support，关闭 CSM；开启核显时将 Primary Display 设为 PCIe / PEG。
-2. 从 [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases) 下载 `Garnet-<version>-RDNA4-macOS26.dmg`，将 `Garnet.app` 拖入 `/Applications`。
+2. 从 [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases) 下载 `Garnet-<version>-RDNA4-macOS26.dmg`，将 `Garnet.app` 拖入 `/Applications`。`Garnet.app` 会自动跟随 macOS 系统语言切换简体中文或英文，也可在侧边栏底部或 `显示 > 语言` 中随时切换。
 3. 清除系统隔离属性（或右键选择“打开”）再启动 `Garnet.app`：
 
 ```sh
@@ -31,8 +31,8 @@ xattr -dr com.apple.quarantine /Applications/Garnet.app
 ## 2. 配置 OpenCore
 
 1. 挂载 EFI 分区。
-2. 在 `Garnet.app` -> OpenCore Assistant 中，按主界面建议选择 BAR 模式（`Full-BAR (8/16/32 GiB)` 或 `256 MiB Small-BAR`），在 Install Mode 中选择 BootKC（或兼容模式 AuxKC），并核对 AMFI Mode。BootKC 使用 `AMFIAnchor` 搭配 `EFI/OC/Kexts/Lilu.kext`；AuxKC 检测到 `Lilu.kext` 和 CA 签名包时自动使用 `AMFIAnchor`，否则回退到 `amfi=0x80`。
-3. 点击 Configure OpenCore...，选择挂载的 `EFI` 目录或 `EFI/OC/config.plist`。程序会保存时间戳备份与原始基线 `config.plist.garnet-pre-garnet`，复制所需驱动和 `GarnetRecover.efi`，并校验配置。
+2. 在 `Garnet.app` -> `OpenCore 与 EFI` 中，按主界面建议选择 BAR 模式（`Full-BAR (8/16/32 GiB)` 或 `256 MiB Small-BAR`），在安装模式中选择 BootKC（或兼容模式 AuxKC），并核对 AMFI 模式。BootKC 使用 `AMFIAnchor` 搭配 `EFI/OC/Kexts/Lilu.kext`；AuxKC 检测到 `Lilu.kext` 和 CA 签名包时自动使用 `AMFIAnchor`，否则回退到 `amfi=0x80`。
+3. 点击 `配置 OpenCore…`，选择挂载的 `EFI` 目录或 `EFI/OC/config.plist`。程序会保存时间戳备份与原始基线 `config.plist.garnet-pre-garnet`，复制所需驱动和 `GarnetRecover.efi`，并校验配置。
 
 对应命令行操作：
 
@@ -56,7 +56,7 @@ Full SIP（`0x00000000`）启用时，macOS 会通过 `SF_RESTRICTED` 阻止即�
 
 从 `v0.2.0` 的 AuxKC 迁移到 BootKC 时，请先在 `SIP 0x0003` 下卸载旧的 `/Library/Extensions/Garnet*.kext`（`sudo /Applications/Garnet.app/Contents/Resources/garnetctl uninstall`），再安装 BootKC，最后按需锁回 `0x00000000`。
 
-1. 打开 `Garnet.app` -> Install / Uninstall，选择 BootKC（或 AuxKC），等待状态变为 `READY` 后点击 Install / Upgrade Driver...。RADV Vulkan ICD 默认勾选；未实机验证的 Navi 48 型号需先勾选 Enable experimental Navi 48 support。
+1. 打开 `Garnet.app` -> `安装与更新`，选择 BootKC（或 AuxKC），等待状态变为 `READY` 后点击安装或升级。RADV Vulkan ICD 默认勾选；未实机验证的 Navi 48 型号需先勾选启用实验性 Navi 48 支持。
 
 对应命令行操作：
 
@@ -80,12 +80,12 @@ sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode auxkc
 
 | 场景 | 操作方式 |
 | --- | --- |
-| 将单个应用排除出 Metal 加速 | 将 `.app` 拖入 `Garnet.app` -> Status & Denylist，或执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl denylist add-app /Applications/ProblemApp.app`。 |
-| 导出脱敏诊断包 | 在 Status & Denylist 点击导出，或执行 `garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz`。 |
+| 将单个应用排除出 Metal 加速 | 将 `.app` 拖入 `Garnet.app` -> `应用与 Metal`，或执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl denylist add-app /Applications/ProblemApp.app`。 |
+| 导出脱敏诊断包 | 在 `诊断与恢复` 点击导出，或执行 `garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz`。 |
 | 重建 AuxKC | 执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl rebuild-aux`（加 `--dry-run` 预览），失败时会自动回滚。 |
-| 重置启动看门狗 | 连续两次未能进入桌面时，第三次开机会自动停泊 Garnet 以便安全进入桌面（正常进入桌面 15 秒后计数清零）。如果 NVRAM 不能跨重启保存，计数会改存在磁盘上，此时第三次开机保留基本显示，只停用 GPU 加速。重新安装 Garnet 会清除磁盘计数。为减少 NVRAM 擦写，只有在 macOS、Garnet 版本或 `garnet-*` 启动参数变化之后才开始计数；配置没有变化且之前正常的系统，启动失败不会计入 NVRAM。在 Status & Denylist 重置，或执行 `sudo garnetctl watchdog reset` 后重启。 |
+| 重置启动看门狗 | 连续两次未能进入桌面时，第三次开机会自动停泊 Garnet 以便安全进入桌面（正常进入桌面 15 秒后计数清零）。如果 NVRAM 不能跨重启保存，计数会改存在磁盘上，此时第三次开机保留基本显示，只停用 GPU 加速。重新安装 Garnet 会清除磁盘计数。为减少 NVRAM 擦写，只有在 macOS、Garnet 版本或 `garnet-*` 启动参数变化之后才开始计数；配置没有变化且之前正常的系统，启动失败不会计入 NVRAM。在 `诊断与恢复` 重置，或执行 `sudo garnetctl watchdog reset` 后重启。 |
 | 从 OpenCore 启动菜单恢复 | 选择 Garnet: Safe Boot & Recovery（`GarnetRecover.efi`）。`[1] Safe Boot Once` 仅通过 NVRAM 临时禁用本次启动，不修改 EFI 文件；`[2] Safe Boot & Uninstall Garnet` 会将当前配置备份为 `config.plist.garnet-before-recover`，还原 `config.plist.garnet-pre-garnet`，并在下次进入桌面时自动卸载（日志位于 `/Library/Logs/Garnet/recovery-complete.txt`）。macOS 安全模式（`-x`）也会自动绕过 Garnet。 |
-| 手动卸载 | 确认文件系统 SIP 已解锁（`0x0002` 或 `0x0003`）以便删除 `/Library/GPUBundles`。点击 Install / Uninstall -> Uninstall Garnet...（或执行 `sudo garnetctl uninstall`），挂载 EFI 分区后点击 OpenCore Assistant -> Restore OpenCore...（或执行 `garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist`，缺少基线备份时加 `--strip-only`）。`restore-oc` 不会删除 `Lilu.kext` 或 `AMFIAnchor.kext`。 |
+| 手动卸载 | 确认文件系统 SIP 已解锁（`0x0002` 或 `0x0003`）以便删除 `/Library/GPUBundles`。在 `安装与更新` 中点击卸载（或执行 `sudo garnetctl uninstall`），挂载 EFI 分区后在 `OpenCore 与 EFI` 中点击 `还原 OpenCore…`（或执行 `garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist`，缺少基线备份时加 `--strip-only`）。`restore-oc` 不会删除 `Lilu.kext` 或 `AMFIAnchor.kext`。 |
 
 ## `garnetctl` 子命令一览
 

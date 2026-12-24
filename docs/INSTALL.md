@@ -21,7 +21,7 @@
 ## 1. Prepare BIOS and Garnet.app
 
 1. In BIOS, enable Above 4G Decoding and Re-Size BAR Support, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled.
-2. Download `Garnet-<version>-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases) and drag `Garnet.app` into `/Applications`.
+2. Download `Garnet-<version>-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases) and drag `Garnet.app` into `/Applications`. `Garnet.app` automatically follows the macOS system language between English and Simplified Chinese, with a live switcher in the sidebar footer and `View > Language`.
 3. Clear the quarantine attribute (or right-click and choose Open) before launching `Garnet.app`:
 
 ```sh
@@ -31,8 +31,8 @@ xattr -dr com.apple.quarantine /Applications/Garnet.app
 ## 2. Configure OpenCore
 
 1. Mount your EFI partition.
-2. In `Garnet.app` -> OpenCore Assistant, pick the BAR mode shown on the main screen (`Full-BAR (8/16/32 GiB)` or `256 MiB Small-BAR`), set Install Mode to BootKC (or AuxKC for compatibility mode), and review AMFI Mode. BootKC uses `AMFIAnchor` with `EFI/OC/Kexts/Lilu.kext`. AuxKC selects `AMFIAnchor` when `Lilu.kext` and a CA-signed payload are present, and falls back to `amfi=0x80` otherwise.
-3. Click Configure OpenCore... and select your mounted `EFI` directory or `EFI/OC/config.plist`. Garnet writes a timestamped backup and a one-time baseline (`config.plist.garnet-pre-garnet`), copies the required kexts and `GarnetRecover.efi`, and validates the plist.
+2. In `Garnet.app` -> `OpenCore & EFI`, pick the BAR mode shown on the main screen (`Full-BAR (8/16/32 GiB)` or `256 MiB Small-BAR`), set Install Mode to BootKC (or AuxKC for compatibility mode), and review AMFI Mode. BootKC uses `AMFIAnchor` with `EFI/OC/Kexts/Lilu.kext`. AuxKC selects `AMFIAnchor` when `Lilu.kext` and a CA-signed payload are present, and falls back to `amfi=0x80` otherwise.
+3. Click `Configure OpenCore…` and select your mounted `EFI` directory or `EFI/OC/config.plist`. Garnet writes a timestamped backup and a one-time baseline (`config.plist.garnet-pre-garnet`), copies the required kexts and `GarnetRecover.efi`, and validates the plist.
 
 CLI equivalents:
 
@@ -56,7 +56,7 @@ macOS restricts `/Library/GPUBundles` (`SF_RESTRICTED`) even for `root` while Fu
 
 When migrating from a `v0.2.0` AuxKC install to BootKC, uninstall the old `/Library/Extensions/Garnet*.kext` first while `SIP 0x0003` is active (`sudo /Applications/Garnet.app/Contents/Resources/garnetctl uninstall`), install BootKC, then re-lock SIP to `0x00000000` if desired.
 
-1. Open `Garnet.app` -> Install / Uninstall, choose BootKC (or AuxKC), wait for `READY`, and click Install / Upgrade Driver.... The RADV Vulkan ICD is checked by default. On unverified Navi 48 SKUs, check Enable experimental Navi 48 support first.
+1. Open `Garnet.app` -> `Install & Updates`, choose BootKC (or AuxKC), wait for `READY`, and click Install / Upgrade. The RADV Vulkan ICD is checked by default. On unverified Navi 48 SKUs, check Enable experimental Navi 48 support first.
 
 CLI equivalents:
 
@@ -80,12 +80,12 @@ sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode auxkc
 
 | Task | Action |
 | --- | --- |
-| Exclude one app from Metal | Drag the `.app` into `Garnet.app` -> Status & Denylist, or run `sudo /Applications/Garnet.app/Contents/Resources/garnetctl denylist add-app /Applications/ProblemApp.app`. |
-| Export diagnostics | Export from Status & Denylist, or run `garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz`. |
+| Exclude one app from Metal | Drag the `.app` into `Garnet.app` -> `Apps & Metal`, or run `sudo /Applications/Garnet.app/Contents/Resources/garnetctl denylist add-app /Applications/ProblemApp.app`. |
+| Export diagnostics | Export from `Diagnostics & Recovery`, or run `garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz`. |
 | Rebuild AuxKC | Run `sudo /Applications/Garnet.app/Contents/Resources/garnetctl rebuild-aux` (pass `--dry-run` to preview). Rebuilds roll back automatically on failure. |
-| Reset the boot watchdog | After two incomplete boots in a row, Garnet parks on the third boot so macOS reaches a safe desktop (staying on a healthy desktop for 15 seconds clears the counter). Where NVRAM does not survive a reboot, the count is kept on disk instead; the third boot then keeps basic display output and only leaves GPU acceleration off. Reinstalling Garnet clears the disk count. To avoid wearing out NVRAM, counting starts only after macOS, the Garnet version, or a `garnet-*` boot argument changes; failures on an unchanged, previously healthy setup are not counted in NVRAM. Reset it in Status & Denylist or run `sudo garnetctl watchdog reset` and reboot. |
+| Reset the boot watchdog | After two incomplete boots in a row, Garnet parks on the third boot so macOS reaches a safe desktop (staying on a healthy desktop for 15 seconds clears the counter). Where NVRAM does not survive a reboot, the count is kept on disk instead; the third boot then keeps basic display output and only leaves GPU acceleration off. Reinstalling Garnet clears the disk count. To avoid wearing out NVRAM, counting starts only after macOS, the Garnet version, or a `garnet-*` boot argument changes; failures on an unchanged, previously healthy setup are not counted in NVRAM. Reset it in `Diagnostics & Recovery` or run `sudo garnetctl watchdog reset` and reboot. |
 | Recover from OpenCore Picker | Choose Garnet: Safe Boot & Recovery (`GarnetRecover.efi`). Option `[1] Safe Boot Once` disables Garnet via NVRAM for one boot without changing EFI files. Option `[2] Safe Boot & Uninstall Garnet` backs up the active config to `config.plist.garnet-before-recover`, restores `config.plist.garnet-pre-garnet`, and uninstalls Garnet on the next boot (logged to `/Library/Logs/Garnet/recovery-complete.txt`). macOS Safe Mode (`-x`) also bypasses Garnet. |
-| Uninstall manually | Ensure filesystem SIP is unlocked (`0x0002` or `0x0003`) so `/Library/GPUBundles` can be deleted. Click Install / Uninstall -> Uninstall Garnet... (or run `sudo garnetctl uninstall`), mount your EFI partition, and click OpenCore Assistant -> Restore OpenCore... (or run `garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist`, adding `--strip-only` if no baseline backup exists). `restore-oc` leaves `Lilu.kext` and `AMFIAnchor.kext` intact. |
+| Uninstall manually | Ensure filesystem SIP is unlocked (`0x0002` or `0x0003`) so `/Library/GPUBundles` can be deleted. Click `Install & Updates` -> Uninstall (or run `sudo garnetctl uninstall`), mount your EFI partition, and click `OpenCore & EFI` -> `Restore OpenCore…` (or run `garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist`, adding `--strip-only` if no baseline backup exists). `restore-oc` leaves `Lilu.kext` and `AMFIAnchor.kext` intact. |
 
 ## `garnetctl` subcommands
 

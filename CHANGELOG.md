@@ -18,7 +18,7 @@ Maintenance release for `main`. Core kernel, display, S3 sleep/wake, Metal, Vide
 - `garnettest accel sessstat 2` shows how many jobs queue resets dropped; page 256 plus the slot number shows one session.
 
 ### Changed
-- Reorganized `Garnet.app` into clearer sidebar sections (`Overview`, `Install & Updates`, `Cooling & Power`, `Display`, `Apps & Metal`, `Diagnostics & Recovery`) and tightened copy across both English and Simplified Chinese views without dropping existing controls.
+- Reorganized `Garnet.app` into three sidebar groups (`Overview`, `Cooling & Power`, `Display`; `Apps & Metal`, `Vulkan & OpenGL`, `MetalFX`; `Install & Updates`, `OpenCore & EFI`, `Diagnostics & Recovery`) and tightened copy across both English and Simplified Chinese views without dropping existing controls.
 - Large VRAM buffers prefer 2 MiB placement, which lowers address-translation cost (`garnet-align2m=0` disables it). Private Metal buffers of up to 1 MiB are placed in VRAM slabs.
 - Metal indirect compute dispatches no longer rewrite descriptors for each dispatch.
 - Freeing memory, closing a program or going to sleep with more than 2 seconds of GPU work queued no longer resets the GPU queue. Garnet waits up to 30 seconds while work completes. `garnet-busy-drain=0` restores a single 2-second wait.
@@ -39,6 +39,7 @@ Maintenance release for `main`. Core kernel, display, S3 sleep/wake, Metal, Vide
   - Boot failures are now also counted after a `garnet-*` boot argument changes, and APFS Data-volume readiness checks the mounted filesystem ID (`f_fsid`) instead of firmlink-synthesized `va_fsid`.
   - S3 sleep/wake now preserves GFXOFF state and restores GFX12 Inline DCC VRAM buffers, hardware cursor state, and user-mode compute queues after D3cold wake; waking after a suspend the driver could not complete no longer continues on a GPU that lost its memory (`garnet-s3-lossy=0` restores the old behaviour).
 - **Display and audio**
+  - Fixed single-pipe HDMI modesets halving `DISPCLK`/`DPPCLK` when `allowOdmCombine` was set without an active 2:1 ODM partner (which caused `OPTC_UNDERFLOW` `status=11 diag=0x400` black-screen retry loops at `3840x2160@120Hz`).
   - HDMI links above 340 MHz get a full modeset when the display wakes, primary HDMI now falls back to FRL+DSC or 8-bpc TMDS (keeping HDR10 fail-closed at >= 10 bpc / YCbCr 4:2:0) when FRL training or high-bpc SDR TMDS fails, and dual-display hotplug/modeset holds DF C-state disallow and excludes secondary-owned pipes/resources so unplugging or re-plugging a secondary display no longer disrupts the primary screen.
   - Unplugging or sleeping with a second display on HDMI 2.1 FRL now releases the link clocks before powering the output off, ungates ODM partner domains and binds OPTC before CRB commit, and allows a plain HDMI monitor to be used on that connector afterwards.
   - A display started in an HDMI 2.1 FRL mode can change to a plain HDMI mode without staying black.

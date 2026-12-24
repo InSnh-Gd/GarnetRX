@@ -24,26 +24,26 @@ Garnet（仓库地址 `InSnh-Gd/GarnetRX`）是面向裸机 x86_64 OpenCore macO
 
 | 分支 | 版本线 | 定位 |
 | --- | --- | --- |
-| `main` | `0.3.0` | 正式发布主线，包含 `libgarnet_m2vrt.dylib` ABI v2、RADV Darwin 稀疏入口点表（`LC_DYLD_CHAINED_FIXUPS`）、`GarnetMetal` 冷启动优化、内置 FSR 3.1.6 MetalFX、GFX12 WMMA（FP16/BF16/INT8/UINT8/FP8）、HDR10 SDR 参考白调节、BootKC 迁移器、`'GRNT'` ABI `2.2` 只读 Timeline 页、动态 `RAM/3` GTT 上限、Host-RAM GPUVM 页表影子副本、Issue #22 VBIOS 保留显存修复与 S5 挂死暖重启 Mode-1 复位（`garnet-s5-hung-reset`，默认开启）。 |
+| `main` | `0.3.1` | 正式发布主线，包含 `libgarnet_m2vrt.dylib` ABI v2、RADV Darwin 稀疏入口点表（`LC_DYLD_CHAINED_FIXUPS`）及 `mpv` / Vulkan 同步修复、`GarnetMetal` 冷启动优化、内置 FSR 3.1.6 MetalFX、GFX12 WMMA（FP16/BF16/INT8/UINT8/FP8）、单 HDMI 4K@120Hz FRL 与主屏 HDMI 回退、HDR10 SDR 参考白调节、ACPI S3 D3cold Inline DCC 与光标恢复、BootKC 迁移器、`'GRNT'` ABI `2.2` 只读 Timeline 页、动态 `RAM/3` GTT 上限、Host-RAM GPUVM 页表影子副本、内核锁序与忙等待加固，以及支持简体中文与英文的 `Garnet.app`。 |
 | `stable` | `0.2.x` | `v0.2.x` 稳定性与缺陷修复维护分支。 |
 | `cutting-edge` | `alpha`（下一代纯原生） | 基于独立仓库 [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) 的纯原生 `AIR -> NIR -> ACO -> PM4` 编译器与运行时研发分支（`0.3.0-alpha`，在 `GarnetMetal.bundle` 内彻底去除 `metal2vulkan` 与 Vulkan 依赖，RADV 仅保留为独立的 Vulkan 1.4 与 Zink OpenGL 4.6 ICD）。 |
 
 ## 功能概览
 
-| 模块 | 核心能力（`v0.3.0`） |
+| 模块 | 核心能力（`v0.3.1`） |
 | --- | --- |
 | 显示与音频 | 最高 4 屏 DisplayPort（含 DP 2.0/2.1 UHBR）与默认开启的 HDMI 2.1 FRL + DSC 输出，最高支持 4K@160Hz、10 位 SDR 与原生 HDR10、可调 HDR10 SDR 参考白（`80–1000` nit）与锁定 HDR 亮度滑块桥接、多流 DML 2.1 FAMS2 v2.1、5 档 HiDPI、主副屏硬件光标、旋转、FreeSync VRR、DDC/CI 亮度调节，以及独立 `GarnetHDAU.kext` 音频。 |
 | 图形与游戏 | 基于 `libgarnet_m2vrt.dylib` ABI v2 的原生 Metal 2、3、4（含硬件光追、GFX12 Inline DCC 显存压缩、零拷贝平铺显存扫描输出，以及可选的原生 GFX12 PM4 直发路径 `GARNET_NATIVE_PM4=1`）；基于 Metal 的 OpenGL 4.1 与已实机验证的 Zink OpenGL 4.6（`GarnetZinkGLDriver.bundle`）；RADV 原生 Vulkan 1.4；OpenCL 3.0 ICD；内置 FSR 3.1.6 MetalFX 超分与帧生成。 |
 | AI 与计算 | Apple MLX Metal 3 GFX12 WMMA（RX 9060 XT 实测 FP16 `53.7 TFLOP/s`、BF16 `70.5 TFLOP/s`）、Metal 4 `matmul2d` WMMA（`FP16`/`BF16`/`INT8`/`UINT8`）、已实机验证的 GFX12 原生 FP8 WMMA（`ShaderFloat8CooperativeMatrix`）、MPS、Core ML、每会话 MES 12.1 用户态队列，以及 Full-BAR 显存直接驻留。 |
 | 硬件视频 | 基于 VCN 5.0 与 JPEG 5.0 的统一 Vulkan Video 后端，覆盖 VideoToolbox、MediaExtension 与 AppleGVA 的硬解（H.264、10 位 HEVC/HEIC、AV1、VP9、JPEG）及硬编（H.264、含 B 帧 HEVC、AV1）。 |
 | 电源、传感器与风扇 | 多流 DML 2.1 FAMS2 v2.1 动态调频与节能、默认开启的运行时 GFXOFF 与 ACPI S3 休眠/唤醒、活动监视器 GPU 统计、可选 `SMCGarnetGPU.kext` VirtualSMC 传感器（Stats、iStat Menus）、5 点持久化风扇曲线、Zero-RPM 控制与 GPU 功耗墙（PPT）调节。 |
-| 安全、安装与恢复 | Full SIP（`0x00000000`）BootKC 与 `AMFIAnchor`、`Garnet.app` 与 `garnetctl` 内置 BootKC 迁移器与双渠道发布管理、Host-RAM GPUVM 页表影子副本、PCIe 链路断开保护、1 GiB `VMID 0` GART `IODMACommand::kMapped` DMA（物理地址直通已在 AMD AM5 验证，Intel `AppleVTD` 尚未实机验证）、自动脱敏诊断导出、两次失败看门狗，以及 `GarnetRecover.efi` OpenCore 菜单恢复。 |
+| 安全、安装与恢复 | Full SIP（`0x00000000`）BootKC 与 `AMFIAnchor`、支持中英双语的 `Garnet.app` 与 `garnetctl`（内置 BootKC 迁移器与双渠道发布管理）、Host-RAM GPUVM 页表影子副本、PCIe 链路断开保护、1 GiB `VMID 0` GART `IODMACommand::kMapped` DMA（物理地址直通已在 AMD AM5 验证，Intel `AppleVTD` 尚未实机验证）、自动脱敏诊断导出、两次失败看门狗（含无持久化 NVRAM 主机的磁盘回退），以及 `GarnetRecover.efi` OpenCore 菜单恢复。 |
 
 ### 显示与音频
 
 Garnet 直接驱动 DCN 4.01 显示引擎，支持最多 4 路 DisplayPort 与 HDMI 输出：
 
-* 链路与高刷新率：支持 DisplayPort 1.4/2.0/2.1（HBR3、UHBR）以及默认开启的 HDMI 2.1 FRL + DSC，最高支持 4K@160Hz。线材或显示器无法稳定握持满速时自动降级到更低链路速率或 TMDS。
+* 链路与高刷新率：支持 DisplayPort 1.4/2.0/2.1（HBR3、UHBR）以及默认开启的 HDMI 2.1 FRL + DSC，最高支持 4K@160Hz（已在单 HDMI 4K@120Hz FRL 与 DP+HDMI 双屏实机验证）。主副屏 HDMI FRL 训练或高位深 SDR TMDS 无法稳定握持时，会自动回退到 FRL+DSC 或 8 位 TMDS，同时保持 HDR10 严格 `>= 10 bpc` 失败保护。
 * 色彩、HDR10 与参考白：支持带抖动的 10 位 SDR、DisplayPort 原生及 HiDPI 缩放分辨率下的 HDR10（PQ 与 BT.2020），并在 HDMI 显示器上保留原生颜色描述文件。通过 `garnet-hdr-refwhite` 与 `garnetctl display-options` 可调节 HDR10 下桌面 SDR 参考白亮度（经 DCN 4.01 `MPCC_OGAM` PQ LUT 支持 `80–1000` nit，`203` nit 硬件直通），`garnet-hdr-slider` 可在 HDR10 锁定显示器 DDC 时桥接 macOS 亮度滑块。
 * 多屏与桌面响应：支持多流 DML 2.1 FAMS2 v2.1 与 `GarnetDisplayPipe` 的 GFX12 `SW_64KB_2D` 零拷贝平铺显存扫描输出，默认启用 Inline DCC 显存压缩（经独立 MMHUB VMID 15 `PTE.DCC` 页表映射与 DML 2.1 MCACHE 分配，覆盖主屏、副屏与 2:1 ODM 双管线）；主屏与副屏均支持硬件光标、90°/180°/270° 旋转，以及 FreeSync 可变刷新率（默认待命，在 macOS 系统设置中开启后生效）。
 * 亮度、音频与 HDCP：主副屏均支持在系统设置与控制中心直接进行 DDC/CI 亮度调节；DisplayPort/HDMI 音频由独立的 `GarnetHDAU.kext` 与 `GarnetDisplayAudio.driver` 提供。内核已接入 PSP 14.0.x ASD 与 DCN 4.01 HDCP 1.4/2.3 硬件控制器，但物理显示器实机 HDCP 加密仍为实验性状态且尚未验证。
@@ -85,13 +85,13 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 
 ## 支持的显卡
 
-| 显卡型号 | PCI 设备 ID | 核心 | 状态（`v0.3.0`） |
+| 显卡型号 | PCI 设备 ID | 核心 | 状态（`v0.3.1`） |
 | --- | --- | --- | --- |
-| Radeon RX 9060 XT（16 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已实机验证（`0.3.0` BootKC `SIP 0x0003`，含稀疏 RADV 入口点、冷启动优化与挂死 S5 Mode-1 暖重启；Full SIP `0x0000` DMG 冷启签收待完成；`0.2.7` Full SIP 已验证） |
-| Radeon RX 9060 XT（8 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已支持（`0.3.0` 修复 VBIOS 保留显存余量） |
-| Radeon RX 9070 XT（16 GB，rev `0xC0`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（社区已验证；`0.3.0` 实机验收待完成） |
-| Radeon RX 9070（16 GB，rev `0xC3`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（社区已验证；`0.3.0` 实机验收待完成） |
-| Radeon RX 9070 GRE（12 GB，rev `0xC2`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（`0.3.0` 修复 Issue #22；实机验收待完成） |
+| Radeon RX 9060 XT（16 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已实机验证（`0.3.1` Full SIP `0x00000000` + AMFI 开启 + SSV 封存纯 BootKC，含 `0.3.0 -> 0.3.1` DMG 原位升级、单 HDMI 4K@120Hz FRL 与音频、双屏 DP 5K@160Hz + HDMI 4K@120Hz、ACPI S3 D3cold 唤醒及 `mpv` Vulkan SDR/HDR10/杜比视界） |
+| Radeon RX 9060 XT（8 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已支持（`0.3.0+` 修复 VBIOS 保留显存余量） |
+| Radeon RX 9070 XT（16 GB，rev `0xC0`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（早期版本社区已验证；`0.3.1` 实机验收待完成） |
+| Radeon RX 9070（16 GB，rev `0xC3`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（早期版本社区已验证；`0.3.1` 实机验收待完成） |
+| Radeon RX 9070 GRE（12 GB，rev `0xC2`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（`0.3.0+` 修复 Issue #22；`0.3.1` 实机验收待完成） |
 | Radeon RX 9060（8 GB，rev `0xC7`） | `1002:7590` | Navi 44（`gfx1200`） | 实验性（未实机测试） |
 | Radeon AI PRO R9700 / R9700S（32 GB，rev `0xC0`/`0xC1`） | `1002:7551` | Navi 48（`gfx1201`） | 实验性（未实机测试） |
 | Radeon AI PRO R9600D kicker（rev `0xC8`） | `1002:7551` | Navi 48 kicker | 不支持 |
@@ -100,7 +100,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 
 ## 实机测量数据（RX 9060 XT 16 GB）
 
-以下数据在单张 Radeon RX 9060 XT 16 GB、macOS 26.x、Full-BAR 与 AMFI 开启环境下测得（`v0.3.0` 与 `v0.2.7` 验证序列；完整 GPU 与主机 CPU 开销基线见 [docs/decisions/v030-performance-baseline.md](docs/decisions/v030-performance-baseline.md) 与 [CHANGES.md](CHANGES.md)）。其他 RDNA 4 型号会随计算单元规模、显存带宽与频率目标变化。
+以下数据在单张 Radeon RX 9060 XT 16 GB、macOS 26.x、Full-BAR 与 AMFI 开启环境下测得（`v0.3.1`、`v0.3.0` 与 `v0.2.7` 验证序列；完整 GPU 与主机 CPU 开销基线见 [docs/decisions/v030-performance-baseline.md](docs/decisions/v030-performance-baseline.md) 与 [CHANGES.md](CHANGES.md)）。其他 RDNA 4 型号会随计算单元规模、显存带宽与频率目标变化。
 
 | 测试项 | 实测结果 |
 | --- | --- |
@@ -115,9 +115,9 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 | VCN 5.0 1080p 硬编 | H.264 `70.1 fps`，HEVC `312.4 fps` |
 | 待机功耗（FAMS2 v2.1 + MES 用户态队列） | `26–29 W`、`0 RPM`（`31 MHz`、`2%` 占用） |
 
-## 已知限制（`v0.3.0`）
+## 已知限制（`v0.3.1`）
 
-* Navi 48（`RX 9070 XT`、`RX 9070`、`RX 9070 GRE`）的 `v0.3.0` 实机验收尚未完成（`RX 9070 XT` 与 `RX 9070` 在早期版本有社区验证报告）；`RX 9060`（`rev 0xC7`）与 `Radeon AI PRO R9700 / R9700S`（`1002:7551`）尚未实机测试；`R9600D`（`rev 0xC8`）已被拦截。
+* Navi 48（`RX 9070 XT`、`RX 9070`、`RX 9070 GRE`）的 `v0.3.1` 实机验收尚未完成（`RX 9070 XT` 与 `RX 9070` 在早期版本有社区验证报告）；`RX 9060`（`rev 0xC7`）与 `Radeon AI PRO R9700 / R9700S`（`1002:7551`）尚未实机测试；`R9600D`（`rev 0xC8`）已被拦截。
 * 硬件 IOMMU（`AppleVTD`）：macOS 仅驱动 Intel VT-d（`DMAR`），没有原生 AMD-Vi（`IVRS`）驱动。AMD 平台（含 AM5）下 GPU DMA 运行在 1 GiB `VMID 0` GART 的物理地址直通模式（`Garnet,IommuStatus = "off-no-iommu"`，已在 AMD AM5 实机验证）；Intel VT-d（`DisableIoMapper = false`）硬件 IOVA 兼容路径尚未在 Intel 实机验证。
 * 被动 DP++ 转接、HDMI TMDS YCbCr 4:2:0 输出与物理显示器实机 HDCP 1.4/2.3 加密尚未验证。
 * 运行时电源管理（`garnet-runpm=1`）目前默认关闭；运行时 GFXOFF（`garnet-gfxoff=0` 可关闭）与 ACPI S3 深度休眠（`garnet-s3=0` 可关闭）默认开启。
@@ -129,11 +129,11 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 > [!WARNING]
 > 安装任何 macOS 系统更新前，请先使用 `garnet=0` 禁用 Garnet 或卸载驱动。系统更新会重建内核集合，在对应适配版本发布前可能导致无法启动。Full-BAR 用户在系统更新前建议先切回 Small-BAR；若更新后 Full-BAR 无法启动，可在 OpenCore 菜单使用 `GarnetRecover.efi` 选项 `[4]` 切回 Small-BAR。
 
-BootKC（推荐）直接从 `EFI/OC/Kexts/` 加载，Full SIP（`0x00000000`）或解锁 SIP 均可运行，不修改 `/Library/Extensions`；AuxKC（`SIP 0x0003`）安装到 `/Library/Extensions`，作为兼容模式保留。从 `0.2.x` 升级的 BootKC 用户，必须在重启前同步更新 OpenCore EFI 中的 kext，确保与 `0.3.0` 用户态版本匹配。
+BootKC（推荐）直接从 `EFI/OC/Kexts/` 加载，Full SIP（`0x00000000`）或解锁 SIP 均可运行，不修改 `/Library/Extensions`；AuxKC（`SIP 0x0003`）安装到 `/Library/Extensions`，作为兼容模式保留。从 `0.3.0` 或 `0.2.x` 升级的 BootKC 用户，必须在重启前同步更新 OpenCore EFI 中的 kext，确保与 `0.3.1` 用户态版本匹配。
 
 ### 1. 准备 BIOS 与 `Garnet.app`
 
-在主板 BIOS 中开启 Above 4G Decoding 与 Re-Size BAR Support，关闭 CSM；同时开启核显时将 Primary Display 设为 PCIe / PEG。从 [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases) 下载 `Garnet-0.3.0-RDNA4-macOS26.dmg`，把 `Garnet.app` 拖入 `/Applications` 并清除隔离属性：
+在主板 BIOS 中开启 Above 4G Decoding 与 Re-Size BAR Support，关闭 CSM；同时开启核显时将 Primary Display 设为 PCIe / PEG。从 [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases) 下载 `Garnet-0.3.1-RDNA4-macOS26.dmg`，把 `Garnet.app` 拖入 `/Applications` 并清除隔离属性（`Garnet.app` 会自动跟随系统语言切换简体中文或英文，也可在侧边栏底部或 `显示 > 语言` 中随时切换）：
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Garnet.app
@@ -141,7 +141,7 @@ xattr -dr com.apple.quarantine /Applications/Garnet.app
 
 ### 2. 配置 OpenCore
 
-挂载 EFI 分区，打开 `Garnet.app` -> OpenCore Assistant，选择 BootKC（推荐）或 AuxKC，点击 Configure OpenCore...。对应命令行：
+挂载 EFI 分区，打开 `Garnet.app` -> `OpenCore 与 EFI`，选择 BootKC（推荐）或 AuxKC，点击 `配置 OpenCore…`。对应命令行：
 
 ```sh
 /Applications/Garnet.app/Contents/Resources/garnetctl configure-oc \
@@ -151,7 +151,7 @@ xattr -dr com.apple.quarantine /Applications/Garnet.app
 
 ### 3. 安装、重启并验证
 
-在 Full SIP（`0x00000000`）机器上，先在 `Garnet.app` 中临时解锁文件系统保护（`0x0002`，或执行 `garnetctl sip unlock-fs`）并重启，使安装器能够写入 `/Library/GPUBundles`。随后在 `Garnet.app` -> Install / Uninstall 中安装（或执行命令行），按提示更新 OpenCore EFI 并重启验证：
+在 Full SIP（`0x00000000`）机器上，先在 `Garnet.app` 中临时解锁文件系统保护（`0x0002`，或执行 `garnetctl sip unlock-fs`）并重启，使安装器能够写入 `/Library/GPUBundles`。随后在 `Garnet.app` -> `安装与更新` 中安装（或执行命令行），按提示更新 OpenCore EFI 并重启验证：
 
 ```sh
 sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode bootkc
