@@ -106,8 +106,9 @@ std::shared_ptr<SparseResource> make_sparse_texture(std::shared_ptr<GarnetDevice
         td.allow_dcc = false;
         td.linear = false;
         if (!core->surfaceCtx.compute_layout(td, surface, error)) return {};
-        const auto address = [&](uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint64_t &offset) {
-            return core->surfaceCtx.sparse_texel_offset(surface, level, x, y, offset, z);
+        const auto address = [&](uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t sample,
+                                 uint64_t &offset) {
+            return core->surfaceCtx.sparse_texel_offset(surface, level, x, y, offset, z, sample);
         };
         if (!build_sparse_image_geometry(res->layout, surface.total_size, address, geometry, error)) return {};
     }

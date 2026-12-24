@@ -248,10 +248,17 @@ struct CopyEnd {
     copy::MemRegion mem;
 };
 
-/* Compute copy of `extent` elements of `bpe` bytes; at least one side is a tiled texture.
+/* Compute copy of `extent` elements of `bpe` bytes; a linear texture is given as memory.
  * Multisampled textures copy all samples, only between themselves. */
 NSError * _Nullable submit_image_copy(GarnetDeviceCore &core, const CopyEnd &src, const CopyEnd &dst,
                                        const copy::Extent &extent, uint32_t bpe);
+
+/* The same copy as a dispatch of the command buffer, in order with its other work.
+ * `used` is kept alive; `written` is the destination texture, if any. */
+NSError * _Nullable append_image_copy_dispatch(GarnetNativeCommandBuffer *cmd, const CopyEnd &src,
+                                                const CopyEnd &dst, const copy::Extent &extent, uint32_t bpe,
+                                                GarnetNativeTexture * _Nullable written,
+                                                const std::vector<id> &used);
 
 /* Texture<->buffer and texture<->texture blit recorders (invoked by BlitCommandEncoder). */
 void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,

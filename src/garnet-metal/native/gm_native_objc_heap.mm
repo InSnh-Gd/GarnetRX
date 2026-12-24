@@ -93,7 +93,11 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
     uint32_t _sparseAllocatedPages;
     NSHashTable *_liveChildren;
     std::mutex _childrenMutex;
+    std::shared_ptr<gm::native::mtl::RetiredHeapIds> _retiredIds;
 }
+
+- (const std::shared_ptr<gm::native::mtl::RetiredHeapIds> &)gmRetiredIds { return _retiredIds; }
+- (id)gmBeginUse { return gm::native::mtl::begin_heap_use(_core, _retiredIds); }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
                                device:(GarnetDevice *)device
@@ -126,6 +130,7 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
     }
     in.max_device_bytes = core->memoryLimits.dedicated;
 
+    _retiredIds = std::make_shared<gm::native::mtl::RetiredHeapIds>();
     gm::native::mtl::ValidatedHeapDesc vhd;
     std::string err;
     const auto vst = gm::native::mtl::validate_heap_desc(in, vhd, err);

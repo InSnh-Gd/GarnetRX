@@ -13,6 +13,7 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_BINARY_ARCHIVE_PURE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_BINARY_ARCHIVE_PURE_H
 
+#include "gm_native_ws_policy.h"
 #include "gm_native_cache.h"
 
 #include <algorithm>
@@ -380,7 +381,7 @@ inline bool native_binary_archive_enabled(const char *env_val) {
 
 /* WindowServer MUST always return false regardless of env. */
 inline bool native_supports_binary_archives(bool is_window_server, const char *env_val) {
-    if (is_window_server) {
+    if (ws_refuses(is_window_server, WsFeature::BinaryArchives)) {
         return false;
     }
     return native_binary_archive_enabled(env_val);

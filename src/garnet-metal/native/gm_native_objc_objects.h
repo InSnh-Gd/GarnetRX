@@ -167,7 +167,7 @@ struct GarnetDeviceCore {
     gm::native::AsyncRenderArenaLeasePool<gm::native::NativeBo> renderArenaPool;
     std::shared_ptr<RecycledRenderPoolsHolder> recycledRenderPools;
 
-    /* Opt-in GRBA v3 persistent disk ISA cache (GARNET_NATIVE_DISK_CACHE=1; WS always OFF). */
+    /* GRBA v3 persistent disk ISA cache (GARNET_NATIVE_DISK_CACHE=0 disables; WS always OFF). */
     std::mutex diskCacheMutex;
     std::unique_ptr<gm::native::NativeIsaDiskCache> diskCache;
     bool diskCacheInitDone = false;
@@ -524,6 +524,8 @@ __attribute__((visibility("hidden")))
 - (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore;
 - (void)gmRecordEncodeError:(NSError *)error;
 - (void)gmRetainInFlight:(id)obj;
+/* Before commit: order, events and completion then follow `queue`. */
+- (void)gmMoveToQueue:(GarnetNativeCommandQueue *)queue;
 - (BOOL)gmRetainResidencySnapshot:(NSArray *)snapshot;
 - (void)gmAppendExternalBatch:(NSError * _Nullable (^)(void))block;
 - (void)gmAppendRenderPassBatch:(NSError * _Nullable (^)(const gm::native::mtl::RenderPassSubmitCtx &,

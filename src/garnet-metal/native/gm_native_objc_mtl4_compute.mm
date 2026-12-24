@@ -10,6 +10,19 @@
 using gm::native::mtl::make_native_objc_error;
 
 namespace gm::native::mtl {
+bool place_imageblock(ComputeDispatchItem &item, uint8_t *table) {
+    if (!item.imageblockStride) return true;
+    const uint32_t width = item.imageblockSize[0] ? item.imageblockSize[0] : item.local[0];
+    const uint32_t height = item.imageblockSize[1] ? item.imageblockSize[1] : item.local[1] * item.local[2];
+    const uint32_t base = (item.imageblockBase + item.dynamicLdsBytes + 15u) & ~15u;
+    const uint64_t end = base + uint64_t{width} * height * item.imageblockStride;
+    if (end > GM_NATIVE_GFX12_MAX_LDS_BYTES || !table) return false;
+    const uint32_t params[3] = {width, height, base};
+    std::memcpy(table + GM_NATIVE_STAGE_TABLE_IMAGEBLOCK_BASE, params, sizeof(params));
+    item.dynamicLdsBytes = static_cast<uint32_t>(end) - item.imageblockBase;
+    return true;
+}
+
 NSError *resolve_indirect_thread_dispatches(std::vector<ComputeDispatchItem> &dispatches) {
     for (auto it = dispatches.begin(); it != dispatches.end();) {
         ComputeDispatchItem &item = *it;
@@ -45,6 +58,8 @@ NSError *resolve_indirect_thread_dispatches(std::vector<ComputeDispatchItem> &di
             std::memcpy(item.imageTableCpu + GM_NATIVE_STAGE_TABLE_GRID_SIZE_BASE, item.grid,
                         sizeof(item.grid));
         }
+        if (!place_imageblock(item, item.imageTableCpu))
+            return make_native_objc_error(5, @"the imageblock does not fit into threadgroup memory");
         item.indirectThreads = nil;
         ++it;
     }
@@ -92,21 +107,6 @@ bool is_blit_selector(SEL selector) {
 }
 
 /* Timestamps are kept as raw GPU ticks, the unit of queryTimestampFrequency. */
-NSError *write_timestamp(GarnetNativeMTL4CounterHeap *heap, uint64_t va) {
-    auto core = [heap gmCore];
-    if (!core) return make_native_objc_error(1, @"timestamp device core unavailable");
-    uint64_t seq = 0;
-    std::string err;
-    std::lock_guard<std::mutex> lock(core->runnerMutex);
-    if (!core->runner || !core->runner->is_initialized())
-        return make_native_objc_error(1, @"GPU timestamp counter unavailable");
-    const auto res = core->runner->submit_timestamp_write_async(va, /*inv_l2=*/true, 5000000000ull, seq);
-    if (!res.ok || !seq || !core->runner->wait_seqno(seq, 5000000000ull, err))
-        return make_native_objc_error(4, [NSString stringWithFormat:@"GPU timestamp failed: %s",
-                                          res.ok ? err.c_str() : res.error.c_str()]);
-    return nil;
-}
-
 bool append_timestamp(GarnetNativeCommandBuffer *cb, GarnetDevice *device, id heapObject,
                       NSUInteger index) {
     auto *heap = static_cast<GarnetNativeMTL4CounterHeap *>(heapObject);
@@ -115,8 +115,8 @@ bool append_timestamp(GarnetNativeCommandBuffer *cb, GarnetDevice *device, id he
         [cb gmRecordEncodeError:make_native_objc_error(5, @"invalid counter heap or index")];
         return false;
     }
-    const uint64_t va = [heap gmSlotGpuVA:index];
-    [cb gmAppendExternalBatch:^NSError * { return write_timestamp(heap, va); }];
+    [cb gmRetainInFlight:heap];
+    [cb gmAppendSampleTimestamp:nil sampleIndex:0 dstGpuVA:[heap gmSlotGpuVA:index] invL2:YES];
     return true;
 }
 } // namespace
@@ -403,6 +403,8 @@ API_AVAILABLE(macos(26.0))
         return;
     }
     if (!range.length) return;
+    /* Later work does not wait for the end-of-pipe write of a timestamp. */
+    [cb gmAppendExternalBatch:^NSError * { return nil; }];
     GarnetNativeBlitCommandEncoder *blit = [cb blitCommandEncoder];
     if (waitFence) [blit waitForFence:waitFence];
     [blit copyFromBuffer:[heap gmBuffer] sourceOffset:range.location * sizeof(uint64_t)
@@ -414,13 +416,15 @@ API_AVAILABLE(macos(26.0))
 
 @implementation GarnetNativeMTL4CommandQueue (Presentation)
 
-/* commit:count: returns only after the GPU finished, so a drawable is already safe to
- * present after signalDrawable: and there is nothing to wait for before rendering. */
 - (void)gmCheckDrawable:(id)drawable {
     if (![drawable isKindOfClass:GarnetNativeDrawable.class] ||
         ((GarnetNativeDrawable *)drawable).texture.device != self.device)
         [NSException raise:NSInvalidArgumentException format:@"drawable belongs to another device"];
 }
-- (void)signalDrawable:(id)drawable { [self gmCheckDrawable:drawable]; }
+- (void)signalDrawable:(id)drawable {
+    [self gmCheckDrawable:drawable];
+    [(GarnetNativeDrawable *)drawable gmPresentAfter:[self gmCommitQueueOperation:nil]];
+}
+/* A drawable is handed out only once the display has let go of it. */
 - (void)waitForDrawable:(id)drawable { [self gmCheckDrawable:drawable]; }
 @end

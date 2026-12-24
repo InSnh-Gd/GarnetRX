@@ -16,8 +16,11 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <deque>
+#include <map>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace gm::native::mtl {
@@ -54,6 +57,25 @@ private:
     std::vector<uint32_t> generation_;
     std::atomic<uint64_t> user_value_{0ull};
 };
+
+/* IDs of released textures of one MTLHeap. A command that declared the heap with useHeap: may
+ * still read them through an argument buffer, so they wait for the commands that began before
+ * the release. */
+class RetiredHeapIds {
+public:
+    uint64_t begin_use();
+    void end_use(ResourceHeap &heap, uint64_t use);
+    void retire(ResourceHeap &heap, uint64_t id);
+
+private:
+    std::mutex mu_;
+    uint64_t epoch_ = 0ull;
+    std::map<uint64_t, uint32_t> users_;               /* start epoch -> running uses */
+    std::deque<std::pair<uint64_t, uint64_t>> retired_; /* release epoch, ID */
+};
+
+/* The use lasts as long as the returned object. */
+id begin_heap_use(const std::shared_ptr<GarnetDeviceCore> &core, const std::shared_ptr<RetiredHeapIds> &retired);
 
 /* Low half: heap slot. High half: reuse generation, so a stale ID never names a new resource. */
 uint64_t resource_heap_id(const std::shared_ptr<GarnetDeviceCore> &core, id object);

@@ -166,28 +166,19 @@ bool compute_tile_shape(TextureType tex_type,
                 out_h >>= 1u;
             }
         } else {
-            switch (f.bpe) {
-            case 1u:  out_w = 256u; out_h = 256u; out_d = 1u; break;
-            case 2u:  out_w = 256u; out_h = 128u; out_d = 1u; break;
-            case 4u:  out_w = 128u; out_h = 128u; out_d = 1u; break;
-            case 8u:  out_w = 128u; out_h = 64u;  out_d = 1u; break;
-            case 16u: out_w = 64u;  out_h = 64u;  out_d = 1u; break;
-            default: return false;
-            }
+            /* The block of an N sample texel is that of a texel N times as large: each
+             * doubling halves the height and the width in turn. */
+            uint32_t log2_bytes = 0;
+            while ((1u << log2_bytes) < f.bpe * sample_count) ++log2_bytes;
+            if ((f.bpe & (f.bpe - 1u)) != 0u || f.bpe > 16u || (sample_count & (sample_count - 1u)) != 0u ||
+                sample_count > 8u)
+                return false;
+            out_w = 256u >> (log2_bytes / 2u);
+            out_h = 256u >> ((log2_bytes + 1u) / 2u);
+            out_d = 1u;
             if (is_16k) {
                 out_w >>= 1u;
                 out_h >>= 1u;
-            }
-            if (sample_count == 2u) {
-                out_h >>= 1u;
-            } else if (sample_count == 4u) {
-                out_w >>= 1u;
-                out_h >>= 1u;
-            } else if (sample_count == 8u) {
-                out_w >>= 1u;
-                out_h >>= 2u;
-            } else if (sample_count != 1u) {
-                return false;
             }
         }
     }

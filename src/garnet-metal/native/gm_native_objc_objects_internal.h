@@ -54,6 +54,8 @@ namespace gm::native::mtl {
 struct ComputeDispatchItem {
     GarnetNativeComputePipelineState *pipeline = nil;
     bool hasPrebuiltKernel = false;
+    uint32_t rawUserSgprs = 0u; /* the prebuilt kernel takes rawUserData instead of a stage table */
+    uint32_t rawUserData[6] = {};
     gm::native::NativeCompiledKernel prebuiltKernel;
     uint32_t local[3] = {1u, 1u, 1u};
     uint32_t groups[3] = {1u, 1u, 1u};
@@ -79,7 +81,14 @@ struct ComputeDispatchItem {
     GarnetNativeBuffer *indirectThreads = nil;
     uint32_t threadLimit = 0u;
     uint8_t *imageTableCpu = nullptr;
+    /* Compute imageblock, placed behind the other local memory. */
+    uint32_t imageblockStride = 0u;
+    uint32_t imageblockSize[2] = {0u, 0u}; /* 0 = the threadgroup size */
+    uint32_t imageblockBase = 0u;
 };
+
+/* Sizes the imageblock once the threadgroup size is known and describes it in the table. */
+bool place_imageblock(ComputeDispatchItem &item, uint8_t *table);
 
 /* Fills in the sizes of every indirect thread dispatch and drops the empty ones. */
 NSError * _Nullable resolve_indirect_thread_dispatches(std::vector<ComputeDispatchItem> &dispatches);
@@ -102,7 +111,7 @@ struct BlitFillItem {
 };
 
 /* Caller holds core.diskCacheMutex. Shared lazy GRBA v3 writable cache init
- * (sandbox-safe _CS_DARWIN_USER_CACHE_DIR, GARNET_NATIVE_DISK_CACHE=1, WS always OFF). */
+ * (sandbox-safe _CS_DARWIN_USER_CACHE_DIR, GARNET_NATIVE_DISK_CACHE=0 disables; WS always OFF). */
 __attribute__((visibility("hidden")))
 gm::native::NativeIsaDiskCache * _Nullable ensure_disk_cache_locked(GarnetDeviceCore &core,
                                                                     bool isWs);
@@ -150,6 +159,27 @@ bool lookup_shader_pack_entry(const std::shared_ptr<GarnetDeviceCore> &core,
 - (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
                                device:(GarnetDevice *)device;
 - (void)gmSetEndSampleTimestamps:(std::vector<gm::native::mtl::PassSampleRequest>)endSamples;
+@end
+
+/* MTLTensorSlice without requiring the macOS 26 SDK. */
+typedef struct {
+    __unsafe_unretained id _Nullable origin;
+    __unsafe_unretained id _Nullable dimensions;
+} GmTensorSlice;
+
+@interface GarnetNativeBlitCommandEncoder (GarnetNativeFill)
+- (void)fillBuffer:(id)buffer range:(NSRange)range pattern4:(uint32_t)pattern;
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              bytes:(const void *)bytes length:(NSUInteger)length;
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              color:(MTLClearColor)color;
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              color:(MTLClearColor)color pixelFormat:(MTLPixelFormat)format;
+- (void)copyFromTensor:(id)sourceTensor sourceOrigin:(id)sourceOrigin sourceDimensions:(id)sourceDimensions
+              toTensor:(id)destinationTensor destinationOrigin:(id)destinationOrigin
+ destinationDimensions:(id)destinationDimensions;
+- (void)copyFromTensor:(id)sourceTensor sourceSlice:(GmTensorSlice)sourceSlice
+              toTensor:(id)destinationTensor destinationSlice:(GmTensorSlice)destinationSlice;
 @end
 
 NS_ASSUME_NONNULL_END

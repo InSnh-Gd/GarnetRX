@@ -694,16 +694,17 @@ static inline bool gm_native_lds_budget_fits(uint64_t static_bytes, uint64_t dyn
  * (16-byte aligned, aggregate checked without clamping). Returns the resulting
  * dynamic aggregate byte count in out_total.
  */
-static inline bool gm_native_validate_tgmem_set_static(const uint32_t lens[12],
+static inline bool gm_native_validate_tgmem_set_counted(const uint32_t *lens,
+                                                       uint32_t count,
                                                        uint64_t index,
                                                        uint64_t length,
                                                        uint64_t static_lds_bytes,
                                                        uint32_t *out_total) {
-    if (!lens || !out_total || index >= 12ull ||
+    if (!lens || !out_total || index >= count ||
         length > GM_NATIVE_GFX12_MAX_LDS_BYTES || (length & 15ull) != 0ull)
         return false;
     uint64_t sum = 0ull;
-    for (uint32_t i = 0u; i < 12u; ++i) {
+    for (uint32_t i = 0u; i < count; ++i) {
         sum += (static_cast<uint64_t>(i) == index)
                    ? length
                    : static_cast<uint64_t>(lens[i]);
@@ -713,6 +714,14 @@ static inline bool gm_native_validate_tgmem_set_static(const uint32_t lens[12],
         return false;
     *out_total = static_cast<uint32_t>(sum);
     return true;
+}
+
+static inline bool gm_native_validate_tgmem_set_static(const uint32_t lens[12],
+                                                       uint64_t index,
+                                                       uint64_t length,
+                                                       uint64_t static_lds_bytes,
+                                                       uint32_t *out_total) {
+    return gm_native_validate_tgmem_set_counted(lens, 12u, index, length, static_lds_bytes, out_total);
 }
 
 static inline bool gm_native_validate_tgmem_set(const uint32_t lens[12],

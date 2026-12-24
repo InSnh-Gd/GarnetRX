@@ -91,6 +91,38 @@ void ResourceHeap::free(uint64_t id) {
     mirror(slot, kNullDescriptor);
 }
 
+uint64_t RetiredHeapIds::begin_use() {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++users_[epoch_];
+    return epoch_;
+}
+
+void RetiredHeapIds::end_use(ResourceHeap &heap, uint64_t use) {
+    std::vector<uint64_t> done;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = users_.find(use);
+        if (it == users_.end()) return;
+        if (--it->second == 0u) users_.erase(it);
+        while (!retired_.empty() && (users_.empty() || retired_.front().first < users_.begin()->first)) {
+            done.push_back(retired_.front().second);
+            retired_.pop_front();
+        }
+    }
+    for (uint64_t id : done) heap.free(id);
+}
+
+void RetiredHeapIds::retire(ResourceHeap &heap, uint64_t id) {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!users_.empty()) {
+            retired_.emplace_back(epoch_++, id);
+            return;
+        }
+    }
+    heap.free(id);
+}
+
 void ResourceHeap::destroy(NativeComputeRunner &runner) {
     std::lock_guard<std::mutex> lock(mu_);
     user_value_.store(0ull, std::memory_order_release);
@@ -104,16 +136,41 @@ void ResourceHeap::destroy(NativeComputeRunner &runner) {
 @interface GarnetNativeHeapSlot : NSObject {
 @public
     std::weak_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    std::shared_ptr<gm::native::mtl::RetiredHeapIds> _retired; /* textures of an MTLHeap */
     uint64_t _rid;
 }
 @end
 @implementation GarnetNativeHeapSlot
 - (void)dealloc {
-    if (auto core = _core.lock()) core->resourceHeap.free(_rid);
+    auto core = _core.lock();
+    if (!core) return;
+    if (_retired) _retired->retire(core->resourceHeap, _rid);
+    else core->resourceHeap.free(_rid);
+}
+@end
+
+@interface GarnetNativeHeapUse : NSObject {
+@public
+    std::weak_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    std::shared_ptr<gm::native::mtl::RetiredHeapIds> _retired;
+    uint64_t _use;
+}
+@end
+@implementation GarnetNativeHeapUse
+- (void)dealloc {
+    if (auto core = _core.lock()) _retired->end_use(core->resourceHeap, _use);
 }
 @end
 
 namespace gm::native::mtl {
+
+id begin_heap_use(const std::shared_ptr<GarnetDeviceCore> &core, const std::shared_ptr<RetiredHeapIds> &retired) {
+    GarnetNativeHeapUse *use = [GarnetNativeHeapUse new];
+    use->_core = core;
+    use->_retired = retired;
+    use->_use = retired->begin_use();
+    return use;
+}
 
 uint64_t resource_heap_id(const std::shared_ptr<GarnetDeviceCore> &core, id object) {
     static char key;
@@ -160,6 +217,8 @@ uint64_t resource_heap_id(const std::shared_ptr<GarnetDeviceCore> &core, id obje
         slot = [GarnetNativeHeapSlot new];
         slot->_core = core;
         slot->_rid = rid;
+        id owner = [static_cast<GarnetNativeTexture *>(object) heap];
+        if ([owner isKindOfClass:GarnetNativeHeap.class]) slot->_retired = [static_cast<GarnetNativeHeap *>(owner) gmRetiredIds];
         {
             std::lock_guard<std::mutex> lock(core->imageMutex);
             if (!core->images) core->images = [NSMapTable strongToWeakObjectsMapTable];

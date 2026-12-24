@@ -444,7 +444,7 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
             if (error) {
                 *error = [GarnetNativeDynamicLibrary
                     gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorUnsupported)
-                           detail:@"MTLCompileOptions.libraries disabled (set GARNET_NATIVE_DYNLIB=1)"];
+                           detail:@"MTLCompileOptions.libraries unavailable here (GARNET_NATIVE_DYNLIB=0 disables them)"];
             }
             return nil;
         }

@@ -26,6 +26,19 @@ static NSString *const kSource =
      "  auto hit = it.intersect(r, scene, 0xff);\n"
      "  out[0] = hit.type == intersection_type::triangle ? 7 + hit.user_instance_id : 1; }\n";
 
+/* A Metal 4 commit returns before the GPU has run the work. */
+API_AVAILABLE(macos(26.0))
+static void run_and_wait(id<MTL4CommandQueue> queue, const id<MTL4CommandBuffer> *batch) {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        (void)feedback;
+        dispatch_semaphore_signal(done);
+    }];
+    [queue commit:batch count:1 options:options];
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+}
+
 static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     NSError *error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:kSource options:nil error:&error];
@@ -109,7 +122,7 @@ static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     [command resolveCounterHeap:counters withRange:NSMakeRange(0, 3) intoBuffer:whole(resolved)
                       waitFence:nil updateFence:nil];
     [command endCommandBuffer];
-    [queue commit:batch count:1];
+    run_and_wait(queue, batch);
     if ([(id)command error]) NSLog(@"%@", [(id)command error]);
     CHECK(![(id)command error]);
     for (uint32_t i = 0; i < 16; ++i) {
@@ -172,7 +185,7 @@ static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
                                    afterStage:MTLRenderStageFragment intoHeap:counters atIndex:2];
         [render endEncoding];
         [command endCommandBuffer];
-        [queue commit:batch count:1];
+        run_and_wait(queue, batch);
         if ([(id)command error]) NSLog(@"%@", [(id)command error]);
     CHECK(![(id)command error]);
         uint8_t pixel[4] = {0};
@@ -211,7 +224,7 @@ static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     [encoder writeCompactedAccelerationStructureSize:bottom toBuffer:whole(compactSize)];
     [encoder endEncoding];
     [command endCommandBuffer];
-    [queue commit:batch count:1];
+    run_and_wait(queue, batch);
     if ([(id)command error]) NSLog(@"%@", [(id)command error]);
     CHECK(![(id)command error]);
     const uint64_t compactBytes = *(uint64_t *)compactSize.contents;
@@ -248,7 +261,7 @@ static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     [encoder endEncoding];
     [command endCommandBuffer];
-    [queue commit:batch count:1];
+    run_and_wait(queue, batch);
     if ([(id)command error]) NSLog(@"%@", [(id)command error]);
     CHECK(![(id)command error]);
     CHECK(*(uint32_t *)hit.contents == 12);

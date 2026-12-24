@@ -88,6 +88,8 @@ bool build_sparse_image_geometry(const SparseTextureLayout &layout, uint64_t sur
     std::vector<uint32_t> owner(out.va_bytes / SparseGeometry::kVmPage, kUnused);
     const uint32_t tileW = layout.tile_width_px / layout.block_w, tileH = layout.tile_height_px / layout.block_h;
     const uint32_t tileD = volume ? layout.tile_depth_px : 1u;
+    /* Wherever the sample bits sit in a block, a 256 B piece per sample reaches every page. */
+    const bool msaa = d.sample_count > 1;
     std::vector<std::vector<uint32_t>> tiles;
     std::vector<uint32_t> blocks; /* the 64 KiB block of each regular tile */
 
@@ -95,9 +97,10 @@ bool build_sparse_image_geometry(const SparseTextureLayout &layout, uint64_t sur
                             std::vector<uint32_t> &list) {
         for (uint32_t z = 0; z < count.d; z += step.d)
             for (uint32_t y = 0; y < count.h; y += step.h)
-                for (uint32_t x = 0; x < count.w; x += step.w) {
+                for (uint32_t x = 0; x < count.w; x += step.w)
+                for (uint32_t s = 0; s < d.sample_count; ++s) {
                     uint64_t offset = 0;
-                    if (!address(level, from.w + x, from.h + y, volume ? from.d + z : slice, offset) ||
+                    if (!address(level, from.w + x, from.h + y, volume ? from.d + z : slice, s, offset) ||
                         offset >= surface_bytes) {
                         error = "sparse surface address out of range";
                         return false;
@@ -128,7 +131,7 @@ bool build_sparse_image_geometry(const SparseTextureLayout &layout, uint64_t sur
                                         std::min(tileD, depth - from.d)};
                         std::vector<uint32_t> list;
                         const uint32_t id = static_cast<uint32_t>(tiles.size());
-                        if (!sample(level, slice, from, count, sample_step(layout.bpe, volume, false), id, list))
+                        if (!sample(level, slice, from, count, sample_step(layout.bpe, volume, msaa), id, list))
                             return false;
                         std::sort(list.begin(), list.end());
                         if (list.empty() || list.size() > per || list.front() / perBlock != list.back() / perBlock) {

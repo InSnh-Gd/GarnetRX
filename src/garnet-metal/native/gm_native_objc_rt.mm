@@ -1299,14 +1299,17 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
 }
 
 - (void)useHeap:(id)heap {
-    if (heap) [_cmdBuf gmRetainInFlight:heap];
+    if (!heap) return;
+    [_cmdBuf gmRetainInFlight:heap];
+    if ([heap isKindOfClass:GarnetNativeHeap.class])
+        [_cmdBuf gmRetainInFlight:[static_cast<GarnetNativeHeap *>(heap) gmBeginUse]];
 }
 
 - (void)useHeaps:(const id _Nonnull __unsafe_unretained * _Nonnull)heaps
            count:(NSUInteger)count {
     if (!heaps) return;
     for (NSUInteger i = 0; i < count; ++i) {
-        if (heaps[i]) [_cmdBuf gmRetainInFlight:heaps[i]];
+        [self useHeap:heaps[i]];
     }
 }
 

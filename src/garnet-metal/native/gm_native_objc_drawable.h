@@ -33,6 +33,8 @@ __attribute__((visibility("hidden")))
                               drawableID:(NSUInteger)drawableID;
 
 - (void)present;
+/* Presenting then waits, without blocking the caller, until `commandBuffer` has finished. */
+- (void)gmPresentAfter:(GarnetNativeCommandBuffer *)commandBuffer;
 - (void)presentAtTime:(CFTimeInterval)presentationTime;
 - (void)presentAfterMinimumDuration:(CFTimeInterval)duration;
 - (void)addPresentedHandler:(void (^)(id drawable))block;

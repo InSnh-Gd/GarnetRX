@@ -202,6 +202,9 @@ __attribute__((visibility("hidden")))
 - (void)removeResidencySet:(id)set;
 - (void)addResidencySets:(const id _Nonnull __unsafe_unretained * _Nonnull)sets count:(NSUInteger)count;
 - (void)removeResidencySets:(const id _Nonnull __unsafe_unretained * _Nonnull)sets count:(NSUInteger)count;
+/* Commits an empty command buffer, or one holding only what `encode` puts there. */
+- (GarnetNativeCommandBuffer *)gmCommitQueueOperation:(nullable void (^)(GarnetNativeCommandBuffer *))encode;
+- (void)gmWaitUntilIdle;
 - (void)commit:(id _Nonnull const * _Nonnull)commandBuffers count:(NSUInteger)count;
 - (void)commit:(id _Nonnull const * _Nonnull)commandBuffers
          count:(NSUInteger)count

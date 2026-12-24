@@ -33,13 +33,17 @@ struct NativeKernelBindings {
     bool uses_heap = false;
     bool reads_pointers = false;  /* through addresses loaded from memory */
     bool writes_pointers = false;
+    bool threadgroup_offsets = false; /* two or more [[threadgroup(N)]] arguments sized at run time */
+    uint32_t imageblock_stride = 0u;  /* bytes per pixel of the compute imageblock, 0 = none */
 
-    bool needs_table() const { return !images.empty() || !inline_samplers.empty() || sampler_mask != 0u; }
+    bool needs_table() const { return !images.empty() || !inline_samplers.empty() || sampler_mask != 0u ||
+                                      threadgroup_offsets || imageblock_stride != 0u; }
 
     std::vector<uint32_t> to_words() const {
         std::vector<uint32_t> w = {
             sampler_mask,
-            (uses_heap ? 1u : 0u) | (reads_pointers ? 2u : 0u) | (writes_pointers ? 4u : 0u),
+            (uses_heap ? 1u : 0u) | (reads_pointers ? 2u : 0u) | (writes_pointers ? 4u : 0u) |
+                (threadgroup_offsets ? 8u : 0u) | (imageblock_stride << 16),
             static_cast<uint32_t>(images.size()), static_cast<uint32_t>(inline_samplers.size())};
         for (const Image &i : images)
             w.push_back(i.slot | (uint32_t{i.dim} << 8) | (uint32_t{i.access} << 16));
@@ -55,13 +59,15 @@ struct NativeKernelBindings {
 
     static bool from_words(const std::vector<uint32_t> &w, NativeKernelBindings &out) {
         out = {};
-        if (w.size() < 4u || w[2] > 128u || w[3] > 16u || w[1] > 7u || w[0] > 0xFFFFu ||
+        if (w.size() < 4u || w[2] > 128u || w[3] > 16u || (w[1] & 0xFFF0u) != 0u || (w[1] >> 16) > 32768u || w[0] > 0xFFFFu ||
             w.size() != 4u + w[2] + 5u * size_t{w[3]})
             return false;
         out.sampler_mask = w[0];
         out.uses_heap = (w[1] & 1u) != 0u;
         out.reads_pointers = (w[1] & 2u) != 0u;
         out.writes_pointers = (w[1] & 4u) != 0u;
+        out.threadgroup_offsets = (w[1] & 8u) != 0u;
+        out.imageblock_stride = w[1] >> 16;
         size_t p = 4u;
         for (uint32_t i = 0u; i < w[2]; ++i, ++p) {
             if ((w[p] & 0xFFu) >= 128u) return false;

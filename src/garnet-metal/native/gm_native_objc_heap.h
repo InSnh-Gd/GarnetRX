@@ -83,6 +83,10 @@ __attribute__((visibility("hidden")))
 - (NSArray *)gmLiveChildren;
 - (const gm::native::NativeBuffer &)gmBackingBO;
 
+/* Kept by a command buffer that declared the heap: IDs of textures released meanwhile stay valid. */
+- (id)gmBeginUse;
+- (const std::shared_ptr<gm::native::mtl::RetiredHeapIds> &)gmRetiredIds;
+
 @end
 
 __attribute__((visibility("hidden")))

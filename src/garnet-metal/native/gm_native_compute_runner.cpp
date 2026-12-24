@@ -1281,6 +1281,8 @@ static std::shared_ptr<const NativeKernelBindings> kernel_bindings(const gm::air
     for (const auto &s : meta.inline_samplers)
         out->inline_samplers.push_back({s.desc_slot - gm::air::kGmInlineSamplerSlotBase,
                                         {s.raw_state[0], s.raw_state[1]}});
+    out->threadgroup_offsets = meta.dynamic_threadgroup_table;
+    out->imageblock_stride = meta.imageblock_stride;
     out->uses_heap = compiled.uses_tier2_heap;
     out->reads_pointers = compiled.reads_memory_pointers;
     out->writes_pointers = compiled.writes_memory_pointers;
@@ -2256,7 +2258,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         res.error = "runner is not initialized";
         return res;
     }
-    if (dispatches.empty()) {
+    if (dispatches.empty() && opts.timestamp_writes.empty()) {
         res.error = "empty dispatch list";
         return res;
     }

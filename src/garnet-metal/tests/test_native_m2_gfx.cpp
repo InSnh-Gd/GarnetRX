@@ -628,6 +628,26 @@ static int test_depth_stencil_and_gfx12_workarounds() {
         CHECK((v & (GM_NATIVE_DB_SC_DEPTH_BEFORE_SHADER | GM_NATIVE_DB_SC_Z_ORDER(3u))) == 0u);
     }
 
+    // A shader-written sample mask is ignored unless DB takes the export.
+    for (bool writes_mask : {false, true}) {
+        auto exports = ds;
+        exports.ps_exports_sample_mask = writes_mask;
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 512u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000152000000ull,
+                                               static_cast<uint32_t>(buf.size())));
+        auto wa = gm_native_gfx12_default_wa_config(2680u);
+        gm_native_gfx_encoder_t enc;
+        gm_native_gfx_encoder_init(&enc, &chain, nullptr, &wa);
+        CHECK(gm_native_gfx_encoder_set_depth_stencil_state(&enc, &exports));
+        CHECK(gm_native_gfx_ib_chain_finalize(&chain, false));
+        gm_native_gfx_ib_oracle_t oracle;
+        CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+        uint32_t v = 0;
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_02806C_DB_SHADER_CONTROL, &v));
+        CHECK(((v & GM_NATIVE_DB_SC_MASK_EXPORT_EN) != 0u) == writes_mask);
+    }
+
     /* Case B: GFX12 HiZ PARTIAL WA -> UPDATE_DB_SUMMARIZER_TIMEOUT(0xFFF) + BOP after draws. */
     {
         gm_native_gfx_ib_chain_t chain;

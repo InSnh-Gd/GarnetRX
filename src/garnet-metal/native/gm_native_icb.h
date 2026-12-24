@@ -169,8 +169,8 @@ struct NativeIcbComputeSlot {
     uint64_t stage_table_va     = 0ull;
     uint64_t s2_s3_value        = 0ull;
     uint64_t kernel_buffer_vas[kNativeIcbMaxBufferBindings] = {};
-    /* reserved[0..11] store per-index dynamic threadgroup lengths for host inspection
-     * (getThreadgroupMemoryLengthAtIndex:); expanders ignore this region. */
+    /* reserved[0..11] store per-index dynamic threadgroup lengths; the GPU expander
+     * turns them into the offsets of the slot's stage table. */
     uint32_t reserved[12]       = {};
 };
 static_assert(sizeof(NativeIcbComputeSlot) == 384u, "NativeIcbComputeSlot ABI size");

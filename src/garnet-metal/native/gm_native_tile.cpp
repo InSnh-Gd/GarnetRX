@@ -6,6 +6,7 @@
  * & Imageblock planner/emitter with strict 64 KiB LDS budget validation,
  * PARTIAL_TG_EN=0 enforcement, gm_native_hazard.h integration, and PM4 validator.
  */
+#include "gm_native_ws_policy.h"
 #include "gm_native_tile.h"
 
 #include <cstdlib>
@@ -91,7 +92,7 @@ bool native_tile_enabled(const char *env_override) {
 }
 
 bool native_tile_ready(bool is_windowserver, const char *env_override) {
-    if (is_windowserver)
+    if (ws_refuses(is_windowserver, WsFeature::Tile))
         return false;
     return native_tile_enabled(env_override);
 }

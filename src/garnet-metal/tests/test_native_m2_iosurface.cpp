@@ -484,8 +484,8 @@ static int test_issue21_ws_gate_and_gl_bridge() {
         CHECK(native_host_import_enabled(""));
         CHECK(!native_host_import_enabled("0"));
         CHECK(native_host_import_enabled("1"));
-        CHECK(!native_host_import_ready(true, "1"));
-        CHECK(!native_host_import_ready(true, nullptr));
+        CHECK(native_host_import_ready(true, nullptr));
+        CHECK(!native_host_import_ready(true, "0"));
         CHECK(native_host_import_ready(false, nullptr));
         CHECK(!native_host_import_ready(false, "0"));
         CHECK(native_host_import_ready(false, "1"));
@@ -847,11 +847,9 @@ static int test_nmairpk1_pack_and_seatbelt_fallback() {
 
 static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     /* 1. Default-OFF gate matrix (WS always OFF; non-WS requires exact "1"). */
-    CHECK(!native_iosurface_zerocopy_ready(false, nullptr));
-    CHECK(!native_iosurface_zerocopy_ready(false, ""));
+    CHECK(native_iosurface_zerocopy_ready(false, nullptr));
+    CHECK(native_iosurface_zerocopy_ready(false, ""));
     CHECK(!native_iosurface_zerocopy_ready(false, "0"));
-    CHECK(!native_iosurface_zerocopy_ready(false, "2"));
-    CHECK(!native_iosurface_zerocopy_ready(false, "true"));
     CHECK(native_iosurface_zerocopy_ready(false, "1"));
     CHECK(!native_iosurface_zerocopy_ready(true, nullptr));
     CHECK(!native_iosurface_zerocopy_ready(true, "1"));

@@ -781,11 +781,25 @@ __attribute__((visibility("hidden")))
     }
     _boundBufferMask = mask;
     if (const auto &bindings = [wrapped gmBindings]) {
-        for (const auto &image : bindings->images)
-            [_innerCompute setTexture:[_argTable gmTextureAtIndex:image.slot] atIndex:image.slot];
+        /* An empty ID leaves the slot unbound; an ID that names no live resource is an error. */
+        for (const auto &image : bindings->images) {
+            id texture = [_argTable gmTextureAtIndex:image.slot];
+            if (!texture && [_argTable gmTextureIDAtIndex:image.slot]) {
+                [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"unresolved Metal 4 texture binding")];
+                return NO;
+            }
+            [_innerCompute setTexture:texture atIndex:image.slot];
+        }
         for (size_t i = 0; i < gm::native::kNativeComputeSampDescLimit; ++i) {
-            if (bindings->sampler_mask & (1u << i))
-                [_innerCompute setSamplerState:[_argTable gmSamplerAtIndex:i] atIndex:i];
+            if (!(bindings->sampler_mask & (1u << i))) continue;
+            id sampler = [_argTable gmSamplerAtIndex:i];
+            if (!sampler && [_argTable gmSamplerIDAtIndex:i]) {
+                [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"unresolved Metal 4 sampler binding")];
+                return NO;
+            }
+            [_innerCompute setSamplerState:sampler atIndex:i];
         }
     }
     return YES;
@@ -962,65 +976,48 @@ __attribute__((visibility("hidden")))
               toTensor:(id)destinationTensor
      destinationOrigin:(id)destinationOrigin
  destinationDimensions:(id)destinationDimensions {
-    if (_ended) return;
-    struct Slice {
-        rdna4_tensor_layout layout{};
-        int64_t shape[RDNA4_TENSOR_MAX_RANK]{};
-        int64_t origin[RDNA4_TENSOR_MAX_RANK]{};
-        int64_t extent[RDNA4_TENSOR_MAX_RANK]{};
-    };
-    auto unpack = [&](id obj, id origin, id dimensions, Slice &slice) {
-        if (![obj isKindOfClass:[GarnetNativeTensor class]]) return false;
-        auto *tensor = static_cast<GarnetNativeTensor *>(obj);
-        const auto &desc = [tensor gmTensorDescriptor];
-        if (!tensor.gmBacking || tensor.gmBacking.device != _device ||
-            ![origin respondsToSelector:@selector(extentAtDimensionIndex:)] ||
-            ![dimensions respondsToSelector:@selector(extentAtDimensionIndex:)] ||
-            get_uint_prop(origin, "rank") != desc.rank || get_uint_prop(dimensions, "rank") != desc.rank)
-            return false;
-        slice.layout.element_bits = desc.element_bytes ? desc.element_bytes * 8u : 4u;
-        slice.layout.alignment = rdna4_tensor_min_alignment(slice.layout.element_bits);
-        for (uint32_t i = 0; i < desc.rank; ++i) {
-            // Metal slices list the fastest axis first, opposite the native descriptor.
-            slice.layout.byte_strides[i] = desc.byte_strides[desc.rank - 1 - i];
-            slice.shape[i] = desc.extents[desc.rank - 1 - i];
-            slice.origin[i] = get_extent_value(origin, i);
-            slice.extent[i] = get_extent_value(dimensions, i);
-        }
-        return true;
-    };
-    Slice src, dst;
-    auto *a = static_cast<GarnetNativeTensor *>(sourceTensor);
-    auto *b = static_cast<GarnetNativeTensor *>(destinationTensor);
-    if (!unpack(a, sourceOrigin, sourceDimensions, src) ||
-        !unpack(b, destinationOrigin, destinationDimensions, dst) || a.rank != b.rank ||
-        a.dataType != b.dataType) {
-        [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid tensor copy operands")];
-        return;
-    }
+    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    [blit copyFromTensor:sourceTensor sourceOrigin:sourceOrigin sourceDimensions:sourceDimensions
+                toTensor:destinationTensor destinationOrigin:destinationOrigin
+   destinationDimensions:destinationDimensions];
+    [blit endEncoding];
+}
 
-    [_innerCompute endEncoding];
-    _innerCompute = nil;
-    struct Copy {
-        GarnetNativeBlitCommandEncoder *encoder;
-        GarnetNativeBuffer *src;
-        GarnetNativeBuffer *dst;
-    } copy{[_innerCB blitCommandEncoder], a.gmBacking, b.gmBacking};
-    auto emit = [](uint64_t from, uint64_t to, uint64_t bytes, void *ctx) {
-        auto &c = *static_cast<Copy *>(ctx);
-        [c.encoder copyFromBuffer:c.src sourceOffset:from - c.src.gpuAddress
-                         toBuffer:c.dst destinationOffset:to - c.dst.gpuAddress size:bytes];
-        return true;
-    };
-    // Absolute VAs catch aliases between distinct views of a placement heap.
-    if (!copy.encoder || !rdna4_tensor_copy_plan_bits(
-            a.rank, src.layout.element_bits, dst.layout.element_bits,
-            src.shape, &src.layout, a.gpuAddress, src.origin, src.extent,
-            dst.shape, &dst.layout, b.gpuAddress, dst.origin, dst.extent, true, emit, &copy)) {
-        [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, @"invalid, out-of-bounds or overlapping tensor copy")];
-    }
-    [copy.encoder endEncoding];
+- (void)copyFromTensor:(id)sourceTensor
+           sourceSlice:(GmTensorSlice)sourceSlice
+              toTensor:(id)destinationTensor
+      destinationSlice:(GmTensorSlice)destinationSlice {
+    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    [blit copyFromTensor:sourceTensor sourceSlice:sourceSlice toTensor:destinationTensor
+        destinationSlice:destinationSlice];
+    [blit endEncoding];
+}
+
+- (void)fillBuffer:(id)buffer range:(NSRange)range pattern4:(uint32_t)pattern {
+    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    [blit fillBuffer:buffer range:range pattern4:pattern];
+    [blit endEncoding];
+}
+
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              bytes:(const void *)bytes length:(NSUInteger)length {
+    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    [blit fillTexture:texture level:level slice:slice region:region bytes:bytes length:length];
+    [blit endEncoding];
+}
+
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              color:(MTLClearColor)color {
+    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    [blit fillTexture:texture level:level slice:slice region:region color:color];
+    [blit endEncoding];
+}
+
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              color:(MTLClearColor)color pixelFormat:(MTLPixelFormat)format {
+    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    [blit fillTexture:texture level:level slice:slice region:region color:color pixelFormat:format];
+    [blit endEncoding];
 }
 
 - (GarnetNativeBlitCommandEncoder *)gmBeginBlit {
@@ -1191,6 +1188,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     GarnetDevice *dev = self.device;
     if (dev && _backingQueue) {
         _innerCB = [_backingQueue commandBuffer];
+        [_innerCB gmRetainInFlight:allocator];
     }
     _residency = [NSMutableSet set];
     _recording = YES;
@@ -1287,6 +1285,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NSMutableSet<GarnetNativeResidencySet *> *_residency;
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     GarnetNativeCommandQueue *_backingQueue;
+    GarnetNativeCommandBuffer *_last; /* the last one committed */
 }
 
 - (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -1329,8 +1328,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)commit:(id _Nonnull const * _Nonnull)commandBuffers
          count:(NSUInteger)count
        options:(nullable id)options {
-    const CFTimeInterval tStart = CACurrentMediaTime();
     NSError *firstErr = nil;
+    NSMutableArray<GarnetNativeCommandBuffer *> *committed = [NSMutableArray array];
     NSSet *queueSets;
     @synchronized (_residency) { queueSets = [_residency copy]; }
     /* A suspended render pass must be resumed by the next pass of the same commit. */
@@ -1355,59 +1354,62 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             continue;
         }
         GarnetNativeCommandBuffer *inner = [m4cb gmInnerCommandBuffer];
+        [inner gmMoveToQueue:_backingQueue]; /* recorded without knowing which queue would run it */
         [inner commit];
-        [inner waitUntilCompleted];
-        if (inner.error && !firstErr) {
-            firstErr = inner.error;
-        }
-        [m4cb gmSetLastError:inner.error];
+        [committed addObject:inner];
+        _last = inner;
     }
-    const CFTimeInterval tEnd = CACurrentMediaTime();
+    if (!options) return;
 
-    if (options) {
-        GarnetNativeMTL4CommitFeedback *fb =
-            [[GarnetNativeMTL4CommitFeedback alloc] initWithError:firstErr
-                                                        startTime:tStart
-                                                          endTime:tEnd];
-        /* Apple macOS 26 MTL4CommitOptions uses commitFeedbackDispatch -> executeBlocksWithCommitFeedback:. */
-        SEL dispSel = sel_registerName("commitFeedbackDispatch");
-        SEL execSel = sel_registerName("executeBlocksWithCommitFeedback:");
-        if ([options respondsToSelector:dispSel]) {
-            id disp = ((id (*)(id, SEL))objc_msgSend)(options, dispSel);
-            if (disp && [disp respondsToSelector:execSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(disp, execSel, fb);
-            }
-        } else {
-            SEL fbSel = sel_registerName("feedbackHandlers");
-            if ([options respondsToSelector:fbSel]) {
-                id arr = ((id (*)(id, SEL))objc_msgSend)(options, fbSel);
-                if ([arr isKindOfClass:[NSArray class]]) {
-                    for (id block in static_cast<NSArray *>(arr)) {
-                        void (^handler)(id) = block;
-                        if (handler) handler(fb);
-                    }
-                }
-            }
-        }
-    }
+    /* The options object may be reused at once: take its handlers now. */
+    id dispatcher = nil;
+    NSArray *handlers = nil;
+    /* MTL4CommitOptions keeps them behind commitFeedbackDispatch. */
+    SEL dispSel = sel_registerName("commitFeedbackDispatch");
+    SEL execSel = sel_registerName("executeBlocksWithCommitFeedback:");
+    SEL listSel = sel_registerName("feedbackHandlers");
+    if ([options respondsToSelector:dispSel])
+        dispatcher = ((id (*)(id, SEL))objc_msgSend)(options, dispSel);
+    else if ([options respondsToSelector:listSel])
+        handlers = [((id (*)(id, SEL))objc_msgSend)(options, listSel) copy];
+    if (![dispatcher respondsToSelector:execSel]) dispatcher = nil;
+    if (!dispatcher && ![handlers isKindOfClass:NSArray.class]) return;
+    void (^report)(id) = ^(id) {
+        NSError *error = firstErr;
+        for (GarnetNativeCommandBuffer *cb in committed) error = error ?: cb.error;
+        id fb = [[GarnetNativeMTL4CommitFeedback alloc] initWithError:error
+                                                            startTime:[(id<MTLCommandBuffer>)committed.firstObject GPUStartTime]
+                                                              endTime:[(id<MTLCommandBuffer>)committed.lastObject GPUEndTime]];
+        if (dispatcher) ((void (*)(id, SEL, id))objc_msgSend)(dispatcher, execSel, fb);
+        for (void (^handler)(id) in handlers) handler(fb);
+    };
+    /* Command buffers of a queue finish in order. */
+    if (committed.count) [committed.lastObject addCompletedHandler:report];
+    else report(nil);
 }
+
+- (GarnetNativeCommandBuffer *)gmCommitQueueOperation:(void (^)(GarnetNativeCommandBuffer *))encode {
+    GarnetNativeCommandBuffer *cb = [_backingQueue commandBuffer];
+    if (encode) encode(cb);
+    [cb commit];
+    _last = cb;
+    return cb;
+}
+
+- (void)gmWaitUntilIdle { [_last waitUntilCompleted]; }
 
 - (void)signalEvent:(id)event value:(uint64_t)value {
     auto *native = static_cast<GarnetNativeEvent *>(event);
     if (![native isKindOfClass:[GarnetNativeEvent class]] || native.device != _device)
         [NSException raise:NSInvalidArgumentException format:@"invalid Metal 4 signal event"];
-    NSError *error = nil;
-    if (![native gmSignalValue:value error:&error])
-        [NSException raise:NSInternalInconsistencyException format:@"Metal 4 event signal failed: %@", error];
+    [self gmCommitQueueOperation:^(GarnetNativeCommandBuffer *cb) { [cb encodeSignalEvent:event value:value]; }];
 }
 
 - (void)waitForEvent:(id)event value:(uint64_t)value {
     auto *native = static_cast<GarnetNativeEvent *>(event);
     if (![native isKindOfClass:[GarnetNativeEvent class]] || native.device != _device)
         [NSException raise:NSInvalidArgumentException format:@"invalid Metal 4 wait event"];
-    NSError *error = nil;
-    if ([native gmWaitForValue:value timeoutMS:30000 error:&error] != gm::native::mtl::EventWaitResult::Satisfied)
-        [NSException raise:NSInternalInconsistencyException format:@"Metal 4 event wait failed: %@", error];
+    [self gmCommitQueueOperation:^(GarnetNativeCommandBuffer *cb) { [cb encodeWaitForEvent:event value:value]; }];
 }
 
 - (NSString *)rdna4LastSubmittedQueue {

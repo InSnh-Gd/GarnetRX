@@ -6,6 +6,7 @@
  * ring geometry sizing, Metal 512-primitive -> GFX12 NGG 256-primitive
  * split/emulation planner, GFX12 PM4 emitters, and strict PM4 stream validator.
  */
+#include "gm_native_ws_policy.h"
 #include "gm_native_mesh_tess.h"
 
 #include <cmath>
@@ -1148,7 +1149,7 @@ bool native_tess_enabled(const char *env_override) {
 }
 
 bool native_tess_ready(bool is_windowserver, const char *env_override) {
-    if (is_windowserver)
+    if (ws_refuses(is_windowserver, WsFeature::Tessellation))
         return false;
     return native_tess_enabled(env_override);
 }
