@@ -296,24 +296,20 @@ static BOOL drawCase(MTLPixelFormat depthFormat, NSUInteger samples) {
     NSError *error = nil;
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:kShaders options:nil error:&error];
     CHECK(lib);
-    /* Depth and stencil live in two textures, so each is drawn by its own pass. */
-    id<MTLRenderPipelineState> render[2];
-    for (int i = 0; i < 2; ++i) {
-        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
-        rd.vertexFunction = [lib newFunctionWithName:@"vs"];
-        rd.fragmentFunction = [lib newFunctionWithName:@"fs"];
-        rd.rasterSampleCount = samples;
-        rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        if (i) rd.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
-        else rd.depthAttachmentPixelFormat = depthFormat;
-        render[i] = [g_dev newRenderPipelineStateWithDescriptor:rd error:&error];
-    }
+    MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+    rd.vertexFunction = [lib newFunctionWithName:@"vs"];
+    rd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+    rd.rasterSampleCount = samples;
+    rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    rd.depthAttachmentPixelFormat = depthFormat;
+    rd.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+    id<MTLRenderPipelineState> render = [g_dev newRenderPipelineStateWithDescriptor:rd error:&error];
     id<MTLComputePipelineState> read = [g_dev newComputePipelineStateWithFunction:
         [lib newFunctionWithName:samples > 1 ? @"rdms" : @"rd"] error:&error];
-    CHECK(render[0] && render[1] && read);
+    CHECK(render && read);
     MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
     dd.depthCompareFunction = MTLCompareFunctionAlways;
-    dd.depthWriteEnabled = YES; /* ignored by the stencil pass, which has no depth */
+    dd.depthWriteEnabled = YES;
     dd.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
     dd.backFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
 
@@ -321,22 +317,20 @@ static BOOL drawCase(MTLPixelFormat depthFormat, NSUInteger samples) {
     typedef struct { float color[4]; float depth; uint32_t stencil; uint32_t pad[2]; } Out;
     id<MTLBuffer> out = [g_dev newBufferWithLength:count * sizeof(Out) options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
-    for (int i = 0; i < 2; ++i) {
-        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
-        MTLRenderPassAttachmentDescriptor *ds = i ? (id)pass.stencilAttachment : (id)pass.depthAttachment;
-        ds.texture = i ? stencil : depth;
-        ds.loadAction = MTLLoadActionClear;
-        ds.storeAction = MTLStoreActionStore;
-        pass.colorAttachments[0].texture = color;
-        pass.colorAttachments[0].loadAction = i ? MTLLoadActionLoad : MTLLoadActionClear;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> draw = [cb renderCommandEncoderWithDescriptor:pass];
-        [draw setRenderPipelineState:render[i]];
-        [draw setDepthStencilState:[g_dev newDepthStencilStateWithDescriptor:dd]];
-        [draw setStencilReferenceValue:7];
-        [draw drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [draw endEncoding];
-    }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+    pass.colorAttachments[0].texture = color;
+    pass.depthAttachment.texture = depth;
+    pass.stencilAttachment.texture = stencil;
+    pass.colorAttachments[0].loadAction = pass.depthAttachment.loadAction =
+        pass.stencilAttachment.loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = pass.depthAttachment.storeAction =
+        pass.stencilAttachment.storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> draw = [cb renderCommandEncoderWithDescriptor:pass];
+    [draw setRenderPipelineState:render];
+    [draw setDepthStencilState:[g_dev newDepthStencilStateWithDescriptor:dd]];
+    [draw setStencilReferenceValue:7];
+    [draw drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [draw endEncoding];
     id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
     [compute setComputePipelineState:read];
     [compute setTexture:color atIndex:0];

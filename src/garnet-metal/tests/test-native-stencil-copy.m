@@ -206,6 +206,159 @@ static BOOL testRenderIndices(id<MTLDevice> dev) {
     return YES;
 }
 
+/* Depth and stencil in two textures of one pass: load, store, clear, resolve, multisample and a
+ * different array slice for each plane. */
+static NSString *const kRectShaders = @
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    "struct Rect { float x0, y0, x1, y1, z; };\n"
+    "vertex float4 rect_vs(uint v [[vertex_id]], constant Rect &r [[buffer(0)]]) {\n"
+    "  return float4(v & 1 ? r.x1 : r.x0, v & 2 ? r.y1 : r.y0, r.z, 1); }\n";
+
+typedef struct { float x0, y0, x1, y1, z; } Rect;
+
+enum { DSW = 70, DSH = 50, DSLayers = 3 };
+
+static BOOL separate(id<MTLDevice> dev, MTLPixelFormat depthFormat, NSUInteger samples,
+                     NSUInteger depthSlice, NSUInteger stencilSlice) {
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+    td.textureType = samples > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DArray;
+    td.width = DSW;
+    td.height = DSH;
+    td.arrayLength = DSLayers;
+    td.sampleCount = samples;
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.pixelFormat = depthFormat;
+    id<MTLTexture> depth = [dev newTextureWithDescriptor:td];
+    td.pixelFormat = MTLPixelFormatStencil8;
+    id<MTLTexture> stencil = [dev newTextureWithDescriptor:td];
+    /* The single-sample results: resolve targets, or the attachments themselves. */
+    td.textureType = MTLTextureType2DArray;
+    td.sampleCount = 1;
+    td.pixelFormat = depthFormat;
+    id<MTLTexture> depthOut = samples > 1 ? [dev newTextureWithDescriptor:td] : depth;
+    td.pixelFormat = MTLPixelFormatStencil8;
+    id<MTLTexture> stencilOut = samples > 1 ? [dev newTextureWithDescriptor:td] : stencil;
+    CHECK(depth && stencil && depthOut && stencilOut);
+
+    NSError *error = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kRectShaders options:nil error:&error];
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"rect_vs"];
+    pd.rasterSampleCount = samples;
+    pd.depthAttachmentPixelFormat = depthFormat;
+    pd.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+    pd.rasterizationEnabled = YES;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&error];
+    CHECK(pso);
+    MTLDepthStencilDescriptor *write = [MTLDepthStencilDescriptor new];
+    write.depthCompareFunction = MTLCompareFunctionLess;
+    write.depthWriteEnabled = YES;
+    write.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+    write.backFaceStencil = write.frontFaceStencil;
+    /* Second pass: only where the loaded stencil still holds its clear value. */
+    MTLDepthStencilDescriptor *test = [MTLDepthStencilDescriptor new];
+    test.depthCompareFunction = MTLCompareFunctionLess;
+    test.depthWriteEnabled = YES;
+    test.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionEqual;
+    test.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationIncrementClamp;
+    test.backFaceStencil = test.frontFaceStencil;
+
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    /* Every slice starts with its own values, so a pass that reaches the wrong one shows. */
+    for (NSUInteger l = 0; l < DSLayers; ++l) {
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+        pass.depthAttachment.texture = depth;
+        pass.depthAttachment.slice = l;
+        pass.depthAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        pass.depthAttachment.clearDepth = 0.75;
+        pass.stencilAttachment.texture = stencil;
+        pass.stencilAttachment.slice = l;
+        pass.stencilAttachment.loadAction = MTLLoadActionClear;
+        pass.stencilAttachment.storeAction = MTLStoreActionStore;
+        pass.stencilAttachment.clearStencil = 3;
+        if (samples > 1) {
+            pass.depthAttachment.resolveTexture = depthOut;
+            pass.depthAttachment.resolveSlice = l;
+            pass.depthAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+            pass.stencilAttachment.resolveTexture = stencilOut;
+            pass.stencilAttachment.resolveSlice = l;
+            pass.stencilAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+        }
+        [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+    }
+    const Rect rects[2] = {{-1, -1, 0, 1, 0.25f}, {-1, 0, 1, 1, 0.5f}}; /* left half, top half */
+    for (int i = 0; i < 2; ++i) {
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+        pass.depthAttachment.texture = depth;
+        pass.depthAttachment.slice = depthSlice;
+        pass.depthAttachment.loadAction = MTLLoadActionLoad;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        pass.stencilAttachment.texture = stencil;
+        pass.stencilAttachment.slice = stencilSlice;
+        pass.stencilAttachment.loadAction = MTLLoadActionLoad;
+        pass.stencilAttachment.storeAction = MTLStoreActionStore;
+        if (samples > 1) {
+            pass.depthAttachment.resolveTexture = depthOut;
+            pass.depthAttachment.resolveSlice = depthSlice;
+            pass.depthAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+            pass.stencilAttachment.resolveTexture = stencilOut;
+            pass.stencilAttachment.resolveSlice = stencilSlice;
+            pass.stencilAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+        }
+        id<MTLRenderCommandEncoder> draw = [cb renderCommandEncoderWithDescriptor:pass];
+        [draw setRenderPipelineState:pso];
+        [draw setDepthStencilState:[dev newDepthStencilStateWithDescriptor:i ? test : write]];
+        [draw setStencilReferenceValue:i ? 3 : 9];
+        [draw setVertexBytes:&rects[i] length:sizeof(Rect) atIndex:0];
+        [draw drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [draw endEncoding];
+    }
+    const NSUInteger bpe = depthFormat == MTLPixelFormatDepth16Unorm ? 2 : 4;
+    id<MTLBuffer> z = [dev newBufferWithLength:DSW * DSH * bpe * DSLayers options:MTLResourceStorageModeShared];
+    id<MTLBuffer> st = [dev newBufferWithLength:DSW * DSH * DSLayers options:MTLResourceStorageModeShared];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    for (NSUInteger l = 0; l < DSLayers; ++l) {
+        [blit copyFromTexture:depthOut sourceSlice:l sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(DSW, DSH, 1) toBuffer:z destinationOffset:l * DSW * DSH * bpe
+       destinationBytesPerRow:DSW * bpe destinationBytesPerImage:DSW * DSH * bpe];
+        [blit copyFromTexture:stencilOut sourceSlice:l sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(DSW, DSH, 1) toBuffer:st destinationOffset:l * DSW * DSH
+       destinationBytesPerRow:DSW destinationBytesPerImage:DSW * DSH];
+    }
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted);
+
+    for (NSUInteger l = 0; l < DSLayers; ++l)
+        for (NSUInteger y = 0; y < DSH; ++y)
+            for (NSUInteger x = 0; x < DSW; ++x) {
+                const BOOL left = x < DSW / 2, top = y < DSH / 2;
+                /* Depth and stencil of one pass may come from different slices. */
+                float wantZ = 0.75f;
+                if (l == depthSlice && left) wantZ = 0.25f;
+                uint8_t wantS = 3;
+                if (l == stencilSlice && left) wantS = 9;
+                if (top && !left) { /* stencil still 3 there, and 0.5 is nearer than the clear */
+                    if (l == depthSlice) wantZ = 0.5f;
+                    if (l == stencilSlice) wantS = 4;
+                }
+                const NSUInteger at = (l * DSH + y) * DSW + x;
+                const float gotZ = bpe == 2 ? ((const uint16_t *)z.contents)[at] / 65535.0f
+                                            : ((const float *)z.contents)[at];
+                const uint8_t gotS = ((const uint8_t *)st.contents)[at];
+                if (fabsf(gotZ - wantZ) > 1e-4f || gotS != wantS) {
+                    fprintf(stderr, "FAIL separate slice %lu at %lu,%lu: depth %g want %g, stencil %u want %u\n",
+                            (unsigned long)l, (unsigned long)x, (unsigned long)y, gotZ, wantZ, gotS, wantS);
+                    return NO;
+                }
+            }
+    return YES;
+}
+
 int main(int argc, const char **argv) {
     if (argc != 2) return 2;
     alarm(60);
@@ -221,6 +374,18 @@ int main(int argc, const char **argv) {
             printf("stencil format=%lu %s\n", f.unsignedLongValue, ok ? "PASS" : "FAIL");
             if (!ok) return 1;
         }
+        for (NSUInteger samples = 1; samples <= 4; samples *= 4)
+            for (int f = 0; f < 2; ++f) {
+                const MTLPixelFormat format = f ? MTLPixelFormatDepth16Unorm : MTLPixelFormatDepth32Float;
+                const NSUInteger slices[3][2] = {{0, 0}, {1, 2}, {2, 0}};
+                for (int i = 0; i < 3; ++i) {
+                    BOOL ok = separate(device, format, samples, slices[i][0], slices[i][1]);
+                    printf("separate depth/stencil format=%lu samples=%lu slices=%lu,%lu %s\n",
+                           (unsigned long)format, (unsigned long)samples, (unsigned long)slices[i][0],
+                           (unsigned long)slices[i][1], ok ? "PASS" : "FAIL");
+                    if (!ok) return 1;
+                }
+            }
         if (!testRenderIndices(device)) return 1;
         puts("render large binding indices 6/6 PASS");
         return 0;

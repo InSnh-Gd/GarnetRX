@@ -42,6 +42,7 @@ using gm::native::render_detail::kStageTableAllocBytes;
 using gm::native::render_detail::meta_to_gfx_pso;
 using gm::native::render_detail::populate_stage_table;
 using gm::native::render_detail::status_code;
+using gm::native::render_detail::texture_total_slices;
 using gm::native::render_detail::write_color_inputs;
 using gm::native::render_detail::RecordedDraw;
 
@@ -94,15 +95,6 @@ struct OcclusionScratchState {
         }
     }
 };
-
-static uint32_t texture_total_slices(GarnetNativeTexture *tex) {
-    if (!tex) return 0u;
-    const uint64_t arr = tex.arrayLength ? static_cast<uint64_t>(tex.arrayLength) : 1ull;
-    const MTLTextureType tt = tex.textureType;
-    const bool isCube = (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray);
-    const uint64_t total = isCube ? (arr * 6ull) : arr;
-    return static_cast<uint32_t>(std::min<uint64_t>(total, 0x3FFFu));
-}
 
 /* The color block finds a level from the memory and level 0 size of the texture that owns it, so a
  * view is addressed through its root. */
@@ -291,9 +283,9 @@ struct IoSurfaceWrites {
             return nil;
         }
         GarnetNativeTexture *stTex = static_cast<GarnetNativeTexture *>(rpd.stencilAttachment.texture);
-        if (_depthTex && _depthTex != stTex) {
+        if (!gm::native::render_detail::depth_stencil_share_layout(_depthTex, _depthLevel, stTex, _stencilLevel)) {
             if (error) *error = gm::native::mtl::make_native_objc_error(
-                5, @"separate depth and stencil targets are unsupported");
+                5, @"separate depth and stencil targets need the same size, level count, level and sample count");
             return nil;
         }
         _stencilTex = stTex;
@@ -2063,9 +2055,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         const bool needGpuDepthClear = (depthTex != nil && depthLoad == MTLLoadActionClear);
         const bool needGpuStencilClear =
             (stencilTex != nil && stencilLoad == MTLLoadActionClear &&
-             (effDepthTex.pixelFormat == MTLPixelFormatStencil8 ||
-              effDepthTex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
-              effDepthTex.pixelFormat == MTLPixelFormatDepth24Unorm_Stencil8));
+             (stencilTex.pixelFormat == MTLPixelFormatStencil8 ||
+              stencilTex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
+              stencilTex.pixelFormat == MTLPixelFormatDepth24Unorm_Stencil8));
         const bool anyResolve = !resolveSources.empty();
 
         std::vector<gm::native::mtl::PassSampleRequest> allSamples;
@@ -2302,54 +2294,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             return rt;
         };
 
-        auto buildDepthTarget = [&](GarnetNativeTexture *dt) {
-            gm_native_gfx_depth_target_t zt = {};
-            if (!dt) return zt;
-            const auto dfmt = gm::native::mtl::mtl_format_to_gfx_format(
-                static_cast<uint32_t>(dt.pixelFormat));
-            if (dfmt == GM_NATIVE_FMT_INVALID) return zt;
-            const auto &sl = [dt gmSurfaceLayout];
-            GarnetNativeTexture *root = [dt gmRootTexture];
-            zt.format = dfmt;
-            if (dfmt == GM_NATIVE_FMT_STENCIL8) {
-                zt.z_gpu_va = 0ull;
-                zt.stencil_gpu_va = [root gmBaseGpuVA];
-            } else {
-                zt.z_gpu_va = [root gmBaseGpuVA];
-                if (dfmt == GM_NATIVE_FMT_DEPTH32F_S8) {
-                    zt.stencil_gpu_va = [root gmBaseGpuVA] + sl.stencil_offset;
-                }
-            }
-            const bool stencilOnly = (dt == stencilTex && !depthTex);
-            zt.width = static_cast<uint32_t>(root.width);
-            zt.height = static_cast<uint32_t>(root.height);
-            zt.mip_level = static_cast<uint32_t>([dt gmRootLevel]) + (stencilOnly ? stencilLevel : depthLevel);
-            zt.max_mip = static_cast<uint32_t>(root.mipmapLevelCount - 1);
-            zt.sample_count = targetSamples;
-            const uint32_t zTotalSlices = texture_total_slices(dt);
-            const uint32_t zRootSlice = static_cast<uint32_t>([dt gmRootSlice]);
-            const uint32_t zBaseSlice = zRootSlice + (stencilOnly ? stencilSlice : depthSlice);
-            zt.slice_start = zBaseSlice;
-            zt.slice_max = (anyAmpLayerOffset && zTotalSlices > 0u) ? (zRootSlice + zTotalSlices - 1u) : zBaseSlice;
-            zt.z_swizzle_mode = sl.valid ? sl.swizzle_mode : 3u;
-            zt.s_swizzle_mode = (sl.valid && sl.has_stencil) ? sl.stencil_swizzle_mode : zt.z_swizzle_mode;
-            /* The HiZ surface describes level 0 only. */
-            const bool useHiZ = hizInitAllowed && zt.mip_level == 0u && sl.valid && sl.has_hiz &&
-                                [dt gmHasHiZ] && ([dt gmHiZMetadataVA] != 0ull) &&
-                                (dfmt != GM_NATIVE_FMT_STENCIL8);
-            zt.hiz_enabled = useHiZ;
-            if (useHiZ) {
-                zt.hiz_gpu_va = [dt gmHiZGpuVA];
-                zt.hiz_metadata_va = [dt gmHiZMetadataVA];
-                zt.hiz_width_in_tiles = sl.hiz_width_in_tiles;
-                zt.hiz_height_in_tiles = sl.hiz_height_in_tiles;
-                zt.hiz_swizzle_mode = sl.hiz_swizzle_mode;
-            }
-            /* GFX12 HiZ is a separate surface from Z; keep inline Z/S compress disabled
-             * so depth-sampling textures read clean uncompressed Z values directly. */
-            zt.z_compress_disable = true;
-            zt.s_compress_disable = true;
-            return zt;
+        auto buildDepthTarget = [&]() {
+            return gm::native::render_detail::build_depth_target(
+                {depthTex, depthLevel, depthSlice, stencilTex, stencilLevel, stencilSlice, targetSamples,
+                 anyAmpLayerOffset, hizInitAllowed});
         };
 
         const uint64_t zeroPageVA = core->gfxRunner->zero_page_va();
@@ -2443,7 +2391,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             }
             if (needGpuDepthClear && effDepthTex) {
                 csp.has_depth_target = true;
-                csp.depth_target = buildDepthTarget(effDepthTex);
+                csp.depth_target = buildDepthTarget();
                 csp.hiz_is_meta_op = csp.depth_target.hiz_enabled;
             }
 
@@ -2492,7 +2440,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             ssp.initial_depth_stencil.back_stencil = ssp.initial_depth_stencil.front_stencil;
             ssp.initial_pipeline = meta_to_gfx_pso(*stencilVs, targetSamples);
             ssp.has_depth_target = true;
-            ssp.depth_target = buildDepthTarget(effDepthTex);
+            ssp.depth_target = buildDepthTarget();
             ssp.hiz_is_meta_op = false;
 
             for (uint32_t clearOff = 0u; clearOff <= maxAmpLayerOff; ++clearOff) {
@@ -2559,7 +2507,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 }
             }
             if (effDepthTex) {
-                const auto zt = buildDepthTarget(effDepthTex);
+                const auto zt = buildDepthTarget();
                 if (zt.format != GM_NATIVE_FMT_INVALID) {
                     msp.has_depth_target = true;
                     msp.depth_target = zt;

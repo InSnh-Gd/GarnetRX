@@ -46,6 +46,27 @@ void populate_stage_table(
     const std::pair<uint32_t, GarnetNativeSamplerState *> * _Nullable samplers,
     size_t sampCount);
 
+__attribute__((visibility("hidden")))
+uint32_t texture_total_slices(GarnetNativeTexture * _Nullable tex);
+
+/* False when two attachments cannot share the depth block: see gm_native_objc_render_ds.mm. */
+__attribute__((visibility("hidden")))
+bool depth_stencil_share_layout(GarnetNativeTexture * _Nullable depth, uint32_t depthLevel,
+                                GarnetNativeTexture * _Nullable stencil, uint32_t stencilLevel);
+
+struct DepthStencilBinding {
+    GarnetNativeTexture * _Nullable depth;
+    uint32_t depthLevel, depthSlice;
+    GarnetNativeTexture * _Nullable stencil;
+    uint32_t stencilLevel, stencilSlice;
+    uint32_t sampleCount;
+    bool layered; /* shaders select layers of the attachments */
+    bool hizAllowed;
+};
+
+__attribute__((visibility("hidden")))
+gm_native_gfx_depth_target_t build_depth_target(const DepthStencilBinding &binding);
+
 /* Reads the positions a pass programs. False when their count or range does not fit the targets. */
 __attribute__((visibility("hidden")))
 bool read_sample_positions(MTLRenderPassDescriptor *pass, uint32_t sampleCount,

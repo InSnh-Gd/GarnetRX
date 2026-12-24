@@ -1609,8 +1609,10 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
     }
     if (dt->z_swizzle_mode != 0u && dt->z_gpu_va != 0ull && (dt->z_gpu_va & 0xFFFFull) != 0ull)
         return false; /* SW_64KB_2D depth plane requires 64 KiB alignment */
-    if (dt->s_swizzle_mode != 0u && dt->stencil_gpu_va != 0ull && (dt->stencil_gpu_va & 0xFFFFull) != 0ull)
-        return false; /* SW_64KB_2D stencil plane requires 64 KiB alignment */
+    /* A stencil plane starts on a swizzle block: 256 B, 4 KiB or 64 KiB by its mode. */
+    const uint64_t s_align = dt->s_swizzle_mode >= 3u ? 0xFFFFull : dt->s_swizzle_mode == 2u ? 0xFFFull : 0xFFull;
+    if (dt->s_swizzle_mode != 0u && dt->stencil_gpu_va != 0ull && (dt->stencil_gpu_va & s_align) != 0ull)
+        return false;
 
     uint32_t z_fmt = GM_NATIVE_DB_Z_FMT_INVALID;
     uint32_t s_fmt = GM_NATIVE_DB_STENCIL_FMT_INVALID;
@@ -1631,6 +1633,8 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
     default:
         return false;
     }
+    /* A stencil plane of its own texture comes with a depth format without stencil. */
+    if (dt->stencil_gpu_va != 0ull) s_fmt = GM_NATIVE_DB_STENCIL_FMT_8;
 
     /* Validate HiZ surface & apply hardware guards (GARNET_NATIVE_HIZ=0, chip_rev==0). */
     const bool want_hiz = dt->hiz_enabled && enc->enable_hiz && !enc->wa.is_chip_rev_0 &&
