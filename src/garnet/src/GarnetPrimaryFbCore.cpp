@@ -2471,6 +2471,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         } else {
             fDpmsBlanked = blank;
             __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
+            if (!blank) clearCursorDpmsSuspended(/*invalidateVram=*/false);
         }
         IOLockUnlock(fFbLock);
         if (hwAllowed) {
@@ -2843,6 +2844,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
         } else {
             fDpmsBlanked = blank;
             __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
+            if (!blank) clearCursorDpmsSuspended(/*invalidateVram=*/false);
         }
         IOLockUnlock(fFbLock);
         if (hwAllowed) {

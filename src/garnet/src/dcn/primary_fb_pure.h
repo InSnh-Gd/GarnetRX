@@ -136,6 +136,14 @@ constexpr bool cursor_hw_restore_allowed(bool cursorReady,
 	return cursorReady && !stopping && activeTransform == kRotate0 && !dpmsSuspended;
 }
 
+// Resolve post-DPMS/S3 cursor visibility when clearing cursor DPMS suspension:
+// use saved pre-blank / deferred visibility when suspended, or preserve live visibility otherwise.
+constexpr bool cursor_restore_visible_after_dpms(bool wasDpmsSuspended,
+                                                 bool curVisible,
+                                                 bool dpmsSavedVisible) {
+	return wasDpmsSuspended ? dpmsSavedVisible : curVisible;
+}
+
 // Scanout rotation admission policy for 4-way display rotation (0/90/180/270 deg).
 // DCN 4.01 HUBP forbids 90/270 deg vertical HW rotation on SW_LINEAR surfaces, while macOS
 // WindowServer renders rotated desktops into physical-orientation (pipeW x pipeH) IOSurfaces.

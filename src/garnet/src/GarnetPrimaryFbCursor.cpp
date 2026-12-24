@@ -326,10 +326,35 @@ void AMDGarnetPrimaryFramebuffer::suspendCursorForDpms(GarnetDriver *driver) {
     IOLockUnlock(fCursorLock);
 }
 
+void AMDGarnetPrimaryFramebuffer::clearCursorDpmsSuspended(bool invalidateVram) {
+    if (!fCursorLock) return;
+    IOLockLock(fCursorLock);
+    const bool wasSuspended = fCursorDpmsSuspended;
+    fCursorDpmsSuspended = false;
+    const uint32_t transform = __atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE);
+    const bool wantVisible = rdna4fbprimary::cursor_restore_visible_after_dpms(
+        wasSuspended, fCursorVisible, fDpmsSavedCursorVisible);
+    fCursorVisible = wantVisible && (transform == rdna4fbprimary::kRotate0);
+    if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) {
+        if (wasSuspended || invalidateVram) {
+            fCursorNeedsProgram = true;
+        }
+        if (invalidateVram) {
+            fCursorPackedTimingW = 0u;
+            fCursorPackedTimingH = 0u;
+            fCursorOdmVisMask = 0u;
+        }
+    }
+    IOLockUnlock(fCursorLock);
+}
+
 void AMDGarnetPrimaryFramebuffer::restoreCursorAfterDpms(GarnetDriver *driver) {
     if (!fCursorLock) return;
     IOLockLock(fCursorLock);
+    const bool wasSuspended = fCursorDpmsSuspended;
     fCursorDpmsSuspended = false;
+    const bool wantVisible = rdna4fbprimary::cursor_restore_visible_after_dpms(
+        wasSuspended, fCursorVisible, fDpmsSavedCursorVisible);
     const bool ready = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u);
     const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
     const uint32_t transform = __atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE);
@@ -345,10 +370,14 @@ void AMDGarnetPrimaryFramebuffer::restoreCursorAfterDpms(GarnetDriver *driver) {
              scaledW != fCursorPackedScaledW || scaledH != fCursorPackedScaledH)) {
             uploaded = packAndUploadCursorLocked(driver, timingW, timingH, scaledW, scaledH);
         }
-        if (uploaded && fDpmsSavedCursorVisible && fCursorW > 0u && fCursorH > 0u) {
+        if (uploaded && wantVisible && fCursorW > 0u && fCursorH > 0u) {
             fCursorVisible = true;
             (void)programCursorHardwareLocked(/*moveOnly=*/false, /*visibilityChanged=*/true);
+        } else {
+            fCursorVisible = wantVisible;
         }
+    } else {
+        fCursorVisible = wantVisible && (transform == rdna4fbprimary::kRotate0);
     }
     IOLockUnlock(fCursorLock);
 }
@@ -603,7 +632,6 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
 void AMDGarnetPrimaryFramebuffer::reprogramCursorAfterModeset() {
     if (!fCursorLock) return;
     GarnetDriver *drv = retainOwnerDriver();
-    bool dimsChanged = false;
     bool curVis = false;
     uint32_t curW = 0u, curH = 0u;
     IOLockLock(fCursorLock);
@@ -613,8 +641,6 @@ void AMDGarnetPrimaryFramebuffer::reprogramCursorAfterModeset() {
     const bool dpmsBlanked = fCursorDpmsSuspended ||
                              (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u);
     if (rdna4fbprimary::cursor_hw_restore_allowed(ready, stopping, transform, dpmsBlanked)) {
-        const uint32_t prevW = fCursorW;
-        const uint32_t prevH = fCursorH;
         uint32_t timingW = 0u, timingH = 0u, scaledW = 0u, scaledH = 0u;
         loadActiveModeDims(&timingW, &timingH, &scaledW, &scaledH);
         bool uploaded = true;
@@ -629,7 +655,6 @@ void AMDGarnetPrimaryFramebuffer::reprogramCursorAfterModeset() {
             curVis = true;
             curW = fCursorW;
             curH = fCursorH;
-            dimsChanged = (curW != prevW || curH != prevH);
         } else if (!fCursorVisible && fCursorNeedsProgram) {
             disableCursorLocked(drv, /*forceHw=*/true);
             fCursorNeedsProgram = false;
@@ -641,7 +666,7 @@ void AMDGarnetPrimaryFramebuffer::reprogramCursorAfterModeset() {
         fCursorNeedsProgram = false;
     }
     IOLockUnlock(fCursorLock);
-    if (dimsChanged && curVis) {
+    if (curVis) {
         checkSubvpCursorEligibility(drv, curVis, curW, curH);
     }
     if (drv) drv->release();

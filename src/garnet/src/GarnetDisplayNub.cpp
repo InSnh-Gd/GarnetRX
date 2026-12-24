@@ -3134,15 +3134,28 @@ void GarnetDisplayNub::suspendCursorForDpms() {
 void GarnetDisplayNub::restoreCursorAfterDpms() {
 	if (!fCursorLock) return;
 	IOLockLock(fCursorLock);
+	const bool wasBlanked = fCursorDpmsBlanked;
 	fCursorDpmsBlanked = false;
-	if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u &&
-	    __atomic_load_n(&fCursorOnline, __ATOMIC_ACQUIRE) != 0u &&
-	    __atomic_load_n(&fCursorTransform, __ATOMIC_ACQUIRE) == 0u) {
+	const bool wantVisible = rdna4fbprimary::cursor_restore_visible_after_dpms(
+	    wasBlanked, fCursorVisible, fCursorDpmsSavedVisible);
+	if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) {
 		fCursorNeedsProgram = true;
-		if (fCursorDpmsSavedVisible && (fCursorW > 0u || fCursorRawW > 0u)) {
-			fCursorVisible = true;
-			(void)programCursorHardwareLocked(/*moveOnly=*/false, /*visibilityChanged=*/true);
+		fCursorPackedTimingW = 0u;
+		fCursorPackedTimingH = 0u;
+		fCursorOdmVisMask = 0u;
+		if (__atomic_load_n(&fCursorOnline, __ATOMIC_ACQUIRE) != 0u &&
+		    __atomic_load_n(&fCursorTransform, __ATOMIC_ACQUIRE) == 0u) {
+			if (wantVisible && (fCursorW > 0u || fCursorRawW > 0u)) {
+				fCursorVisible = true;
+				(void)programCursorHardwareLocked(/*moveOnly=*/false, /*visibilityChanged=*/true);
+			} else {
+				fCursorVisible = wantVisible;
+			}
+		} else {
+			fCursorVisible = wantVisible && (__atomic_load_n(&fCursorTransform, __ATOMIC_ACQUIRE) == 0u);
 		}
+	} else {
+		fCursorVisible = wantVisible && (__atomic_load_n(&fCursorTransform, __ATOMIC_ACQUIRE) == 0u);
 	}
 	IOLockUnlock(fCursorLock);
 }
@@ -3210,6 +3223,7 @@ void GarnetDisplayNub::suspendCursorForQuiesce(bool touchHw) {
 	if (fCursorVisible) {
 		fCursorDpmsSavedVisible = true;
 	}
+	fCursorDpmsBlanked = false;
 	if (touchHw && drv && __atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u && fCursorVisible) {
 		disableCursorHwLocked(drv,
 		                      __atomic_load_n(&fCursorOtg, __ATOMIC_ACQUIRE),
@@ -3217,6 +3231,9 @@ void GarnetDisplayNub::suspendCursorForQuiesce(bool touchHw) {
 		                      __atomic_load_n(&fCursorPartnerHubp, __ATOMIC_ACQUIRE));
 	}
 	fCursorNeedsProgram = true;
+	fCursorPackedTimingW = 0u;
+	fCursorPackedTimingH = 0u;
+	fCursorOdmVisMask = 0u;
 	IOLockUnlock(fCursorLock);
 	if (drv) drv->release();
 }
