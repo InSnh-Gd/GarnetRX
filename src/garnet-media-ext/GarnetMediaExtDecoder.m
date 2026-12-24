@@ -8,9 +8,11 @@
 #import <VideoToolbox/VideoToolbox.h>
 
 #include <dlfcn.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <limits.h>
 #include <mach/mach.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -38,6 +40,15 @@ __attribute__((visibility("hidden"))) int32_t garnet_vt_register_encoders_v1(voi
 extern int NSExtensionMain(int argc, const char * _Nullable argv[]);
 
 typedef void (^GarnetMECompletionBlock)(CVImageBufferRef _Nullable, MEDecodeFrameStatus, NSError * _Nullable);
+
+static os_log_t garnet_me_log(void) {
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        log = os_log_create("org.garnet.videodecoder", "decode");
+    });
+    return log;
+}
 
 /* Keep pure Vulkan status table and ring depth locked to shared core headers at compile time. */
 _Static_assert(GARNET_ME_VK_ERR_LAYOUT_KHR == (int32_t)VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR,
@@ -114,6 +125,19 @@ struct me_retire_ctx {
 static NSError *make_me_error(int32_t code, NSString *reason) {
     NSDictionary *info = reason ? @{ NSLocalizedDescriptionKey: reason } : nil;
     return [NSError errorWithDomain:MediaExtensionErrorDomain code:(NSInteger)code userInfo:info];
+}
+
+/* A pre-submission (parse/resize) rejection never reaches the GPU, so kernel logs stay silent and
+ * VideoToolbox only surfaces the opaque -12909. Log error frames only, so normal playback is quiet. */
+static void log_decode_failure(const char *codec, VkResult result, bool inspected,
+                               VkExtent2D coded, VkExtent2D sample, size_t sampleBytes,
+                               bool requiresResize, int32_t meError) {
+    os_log_error(garnet_me_log(), "%{public}s decode failed: VkResult=%{public}d "
+                 "inspected=%{public}d coded=%{public}ux%{public}u sample=%{public}ux%{public}u "
+                 "bytes=%{public}zu resize=%{public}d meError=%{public}d",
+                 codec, (int)result, (int)inspected, coded.width, coded.height,
+                 sample.width, sample.height, sampleBytes,
+                 (int)requiresResize, (int)meError);
 }
 
 static bool probe_kernel_gate(void) {
@@ -1026,8 +1050,12 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
                                        doNotOutput ? true : false, state->poisoned);
     if (outcome.meError == GARNET_ME_OK) state->av1 = pendingAv1;
 
+    const VkExtent2D codedSnapshot = state->coded;
     pthread_mutex_unlock(&state->frameLock);
     NSError *err = outcome.meError == GARNET_ME_OK ? nil : make_me_error(outcome.meError, @"AV1 decode failed");
+    if (outcome.meError != GARNET_ME_OK)
+        log_decode_failure("av01", result, inspected, codedSnapshot, summary.sequenceExtent, sampleBytes,
+                           summary.requiresSessionResize, outcome.meError);
     const MEDecodeFrameStatus status = outcome.dropped ? MEDecodeFrameFrameDropped : MEDecodeFrameNoStatus;
     completionHandler(outcome.emitBuffer ? buffer : NULL, status, err);
     if (buffer) CVPixelBufferRelease(buffer);
@@ -1207,8 +1235,12 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
                                        doNotOutput ? true : false, state->poisoned);
     if (outcome.meError == GARNET_ME_OK) garnet_vt_vp9_dpb_copy(&state->vp9, &pendingVp9);
 
+    const VkExtent2D codedSnapshot = state->coded;
     pthread_mutex_unlock(&state->frameLock);
     NSError *err = outcome.meError == GARNET_ME_OK ? nil : make_me_error(outcome.meError, @"VP9 decode failed");
+    if (outcome.meError != GARNET_ME_OK)
+        log_decode_failure("vp09", result, inspected, codedSnapshot, summary.maxFrameExtent, sampleBytes,
+                           summary.requiresSessionResize, outcome.meError);
     const MEDecodeFrameStatus status = outcome.dropped ? MEDecodeFrameFrameDropped : MEDecodeFrameNoStatus;
     completionHandler(outcome.emitBuffer ? buffer : NULL, status, err);
     if (buffer) CVPixelBufferRelease(buffer);

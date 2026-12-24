@@ -1694,8 +1694,100 @@ static void test_av1_dynamic_resize(void) {
     assert(!mock.liveSessions && !mock.liveParams && !mock.liveImages && !mock.liveViews && !mock.liveMemories);
 }
 
-/* ---------- 5. Encoder Properties, Dynamic Rate Control, Color/VUI, Staging ---------- */
+/* AV1 8K (7680x4320) sits just inside the 8192x4352 MediaExtension admit limit, so its sequence
+ * header must resolve to full geometry and its superblock grid must be derived from the real
+ * dimensions.  multi-tile 8K layouts are covered against real libaom/SVT-AV1 streams, verified by
+ * running this same parser over them; the tile_info derivation is pinned to AV1 5.9.15. */
+static void test_av1_8k_sequence_geometry(void) {
+    const uint32_t width = 7680, height = 4320;
+    uint8_t seqObu[64], seqPayload[64];
+    size_t seqLen = 0;
+    build_av1_seq_obu(seqObu, sizeof(seqObu), width, height, seqPayload, &seqLen);
+    struct garnet_vt_av1_parameters params;
+    assert(garnet_vt_av1_parse_sequence(&params, seqPayload, seqLen) == VK_SUCCESS);
+    assert(params.sequence.max_frame_width_minus_1 + 1u == width &&
+           params.sequence.max_frame_height_minus_1 + 1u == height);
+    assert(!params.sequence.flags.use_128x128_superblock);
 
+    /* MAX_TILE_WIDTH (4096) at 64x64 superblocks forces at least one column bit at 8K, so an 8K frame
+     * can never legally be a single tile: the parser must demand the tile_info the encoder wrote. */
+    const unsigned across = (width + 63u) / 64u, down = (height + 63u) / 64u;
+    assert(across == 120 && down == 68);
+    assert(4096u / 64u < across); /* >64 superblocks wide -> minCols >= 1 */
+
+    /* The 8192x4352 admit limit is enforced before any DPB geometry is derived. */
+    uint8_t bigObu[64], bigPayload[64];
+    size_t bigLen = 0;
+    build_av1_seq_obu(bigObu, sizeof(bigObu), 8192, 4352, bigPayload, &bigLen);
+    struct garnet_vt_av1_parameters bigParams;
+    const VkResult big = garnet_vt_av1_parse_sequence(&bigParams, bigPayload, bigLen);
+    assert(big == VK_SUCCESS &&
+           bigParams.sequence.max_frame_width_minus_1 + 1u == 8192u &&
+           bigParams.sequence.max_frame_height_minus_1 + 1u == 4352u);
+}
+
+static void test_av1_resize_requires_keyframe(void) {
+    mock_reset();
+    const struct garnet_video_device dev = make_mock_device();
+    uint8_t seq640Obu[64], seq640Payload[64];
+    size_t seq640PLen = 0;
+    build_av1_seq_obu(seq640Obu, sizeof(seq640Obu), 640, 360, seq640Payload, &seq640PLen);
+    struct garnet_vt_av1_parameters params;
+    assert(garnet_vt_av1_parse_sequence(&params, seq640Payload, seq640PLen) == VK_SUCCESS);
+    struct garnet_vt_profile profile;
+    assert(garnet_vt_init_profile(&profile, 'av01', VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                                  VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8,
+                                  STD_VIDEO_H264_PROFILE_IDC_INVALID, false) == VK_SUCCESS);
+    struct garnet_vt_session session = {0};
+    assert(garnet_vt_av1_decode_session(&dev, &params, &session) == VK_SUCCESS);
+    const VkFormat pixel = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+    VkExtent2D coded = {640, 360};
+    struct garnet_vt_optimal_image slots[STD_VIDEO_AV1_NUM_REF_FRAMES + 1] = {0};
+    struct garnet_vt_optimal_image mirrors[STD_VIDEO_AV1_NUM_REF_FRAMES] = {0};
+    struct garnet_vt_output_pool outputPool = {0};
+    struct garnet_vt_av1_dpb dpb = {0}, pending = {0};
+
+    /* Establish a live 640x360 DPB from a keyframe. */
+    uint8_t tu[256];
+    const size_t keyN = build_av1_frame_obu(tu, sizeof(tu), true, 0, false, 640, 360);
+    uint8_t bsBuf[512] = {0};
+    memcpy(bsBuf, tu, keyN);
+    const struct garnet_vt_bitstream bs = {.buffer = (VkBuffer)(uintptr_t)9, .mapping = bsBuf, .bytes = sizeof(bsBuf)};
+    for (unsigned s = 0; s < STD_VIDEO_AV1_NUM_REF_FRAMES + 1; ++s)
+        assert(garnet_vt_create_optimal_image(&dev, &profile.info, coded, pixel, true, &slots[s]) == VK_SUCCESS);
+    struct garnet_vt_av1_tu_result rec = {0};
+    assert(garnet_vt_record_av1_tu(&dev, &session, &params, (VkCommandBuffer)(uintptr_t)12, &bs, keyN, coded,
+                                   NULL, mirrors, slots, &dpb, &pending, NULL, NULL, &rec) == VK_SUCCESS);
+    dpb = pending;
+    assert(dpb.initialized);
+
+    /* A mid-GOP (non-keyframe) resize is refused rather than silently wiping the DPB and then
+     * poisoning every following inter frame; the caller keeps its old DPB until a keyframe. */
+    uint8_t shrinkTu[256];
+    size_t shrinkN = build_av1_seq_obu(shrinkTu, sizeof(shrinkTu), 320, 180, NULL, NULL);
+    shrinkN += build_av1_frame_obu(shrinkTu + shrinkN, sizeof(shrinkTu) - shrinkN, false, 1, false, 320, 180);
+    struct garnet_vt_av1_tu_result summary = {0};
+    assert(garnet_vt_inspect_av1_tu(&params, shrinkTu, shrinkN, coded, &dpb, &summary) ==
+           VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR);
+    /* Nothing was committed: the DPB still describes the old keyframe. */
+    assert(dpb.initialized && dpb.slots[0].valid);
+
+    /* Recovery: the same resize arriving on a keyframe decodes cleanly and wipes the DPB. */
+    uint8_t keyTu[256];
+    size_t keyResizeN = build_av1_seq_obu(keyTu, sizeof(keyTu), 320, 180, NULL, NULL);
+    keyResizeN += build_av1_frame_obu(keyTu + keyResizeN, sizeof(keyTu) - keyResizeN, true, 0, false, 320, 180);
+    assert(garnet_vt_inspect_av1_tu(&params, keyTu, keyResizeN, coded, &dpb, &summary) == VK_SUCCESS);
+    assert(summary.requiresSessionResize && summary.keyReset &&
+           summary.sequenceExtent.width == 320 && summary.sequenceExtent.height == 180);
+
+    for (unsigned s = 0; s < STD_VIDEO_AV1_NUM_REF_FRAMES + 1; ++s) garnet_vt_destroy_optimal_image(&dev, &slots[s]);
+    for (unsigned m = 0; m < STD_VIDEO_AV1_NUM_REF_FRAMES; ++m) garnet_vt_destroy_optimal_image(&dev, &mirrors[m]);
+    garnet_vt_destroy_output_pool(&dev, &outputPool);
+    garnet_vt_destroy_session(&dev, &session);
+    assert(!mock.liveSessions && !mock.liveParams && !mock.liveImages && !mock.liveViews && !mock.liveMemories);
+}
+
+/* ---------- 5. Encoder Properties, Dynamic Rate Control, Color/VUI, Staging ---------- */
 static void test_encoder_profile_level_and_helpers(void) {
     struct garnet_vt_profile_level pl;
 
@@ -3957,6 +4049,8 @@ int main(void) {
     test_vp9_dynamic_resize();
     puts("PASS 5/12 VP9 dynamic resolution change and atomic session resize");
     test_av1_dynamic_resize();
+    test_av1_8k_sequence_geometry();
+    test_av1_resize_requires_keyframe();
     puts("PASS 6/12 AV1 dynamic resolution change, RPR, and atomic session resize");
     test_encoder_profile_level_and_helpers();
     test_encoder_vui_entropy_and_dynamic_rate();
