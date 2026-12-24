@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 import GarnetCore
 #endif
 
-/// System check, release channel, install/upgrade, guided migration, and uninstall.
+/// System check, release channel, install/upgrade, migration status, and uninstall.
 struct InstallView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var showUninstallConfirm = false
@@ -20,11 +20,6 @@ struct InstallView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            headerBanner
-                .padding(.horizontal, 20)
-                .padding(.vertical, 14)
-            Divider()
-
             if let st = model.runtimeStatus, st.bootWatchdog.state == .parked {
                 BootWatchdogParkedBanner(model: model, status: st.bootWatchdog)
             }
@@ -42,7 +37,7 @@ struct InstallView: View {
                 systemCheckSection
                 channelSection
                 installSection
-                BootKCMigrationSectionView(model: model)
+                migrationSection
                 uninstallSection
                 activityLogSection
             }
@@ -51,19 +46,14 @@ struct InstallView: View {
                 if let pf = model.preflight, pf.overallStatus != .ready {
                     showCheckDetails = true
                 }
-                if !model.actionLog.isEmpty {
-                    showActivityLog = true
-                }
             }
             .onChange(of: model.preflight?.overallStatus) {
                 if let status = model.preflight?.overallStatus, status != .ready {
                     showCheckDetails = true
                 }
             }
-            .onChange(of: model.actionLog) {
-                if !model.actionLog.isEmpty {
-                    showActivityLog = true
-                }
+            .sheet(isPresented: $showActivityLog) {
+                activityLogSheet
             }
             .confirmationDialog(
                 model.selectedInstallMode == .bootkc
@@ -113,37 +103,13 @@ struct InstallView: View {
         }
     }
 
-    // MARK: - Header
-
-    private var headerBanner: some View {
-        HStack {
-            HStack(spacing: 8) {
-                Text(L10n.text(.instTitle, lang))
-                    .font(.title2).bold()
-                if let p = model.verifiedPayload {
-                    Text(L10n.format(.instReleaseBadge, lang, p.garnetVersion, siliconLabel(p.targetSilicon)))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.secondary.opacity(0.12))
-                        .cornerRadius(5)
-                }
-            }
-            Spacer()
-            if let pf = model.preflight {
-                statusBadge(pf.overallStatus)
-            }
-        }
-    }
-
     // MARK: - System check
 
     private var systemCheckSection: some View {
         Section {
             if let err = model.payloadError {
                 Label(err, systemImage: "xmark.octagon.fill")
-                    .foregroundColor(.red)
+                    .foregroundStyle(.red)
             }
 
             if let pf = model.preflight {
@@ -153,15 +119,20 @@ struct InstallView: View {
                 HStack(alignment: .center, spacing: 10) {
                     Image(systemName: summaryIcon(pf.overallStatus))
                         .font(.title3)
-                        .foregroundColor(summaryColor(pf.overallStatus))
+                        .foregroundStyle(summaryColor(pf.overallStatus))
                     VStack(alignment: .leading, spacing: 2) {
                         Text(summaryTitle(pf.overallStatus))
                             .fontWeight(.semibold)
                         Text(summarySubtitle(pf, passCount: passCount))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    if let p = model.verifiedPayload {
+                        Badge(
+                            text: L10n.format(.instReleaseBadge, lang, p.garnetVersion, siliconLabel(p.targetSilicon)),
+                            color: .secondary
+                        )
+                    }
                 }
 
                 ForEach(attentionItems, id: \.name) { item in
@@ -169,12 +140,9 @@ struct InstallView: View {
                 }
 
                 if pf.barRecommendation != .fullBar {
-                    Label(
-                        L10n.format(.instRecommendedModeWarning, lang, L10n.ocMode(.modeSmall, lang)),
-                        systemImage: "exclamationmark.triangle"
-                    )
-                    .font(.caption)
-                    .foregroundColor(.orange)
+                    Label(L10n.text(.instRecommendedModeWarning, lang), systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
                 }
 
                 if pf.overallStatus == .sipSetupRequired {
@@ -189,8 +157,8 @@ struct InstallView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         if let p = model.verifiedPayload {
                             Text(L10n.format(.instComponents, lang, p.garnetVersion, p.accelVersion, p.pcibarCompatVersion, siliconLabel(p.targetSilicon), p.targetPCIIDs))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
                         }
 
                         ForEach(pf.checks, id: \.name) { item in
@@ -199,50 +167,34 @@ struct InstallView: View {
 
                         Divider()
 
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(L10n.format(.instRecommendedMode, lang, pf.barRecommendation == .fullBar ? L10n.ocMode(.full, lang) : L10n.ocMode(.modeSmall, lang)))
-                            .font(.caption)
-                            .fontWeight(.semibold)
-                            Text(pf.barReason)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            Text(pf.biosReminder)
-                                .font(.caption)
-                                .foregroundColor(.orange)
-                        }
+                        Text(pf.barReason)
+                            .foregroundStyle(.secondary)
+                        Text(pf.biosReminder)
+                            .foregroundStyle(.orange)
                     }
+                    .font(.callout)
                     .padding(.top, 4)
                 }
             } else {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(L10n.text(.instChecking, lang))
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
             }
 
             HStack(spacing: 10) {
-                Button(L10n.text(.instRecheck, lang)) { model.refreshAll() }
-                    .disabled(model.isBusy)
-
+                StatusMessage(text: model.diagExportMessage, failed: model.diagExportFailed, inProgress: model.isExportingDiag)
+                Spacer()
                 Button {
                     model.exportDiagnosticsOneClick()
                 } label: {
-                    Label(L10n.text(.diagExportSection, lang), systemImage: "square.and.arrow.up")
+                    Label(L10n.text(.diagExportButton, lang), systemImage: "square.and.arrow.up")
                 }
                 .disabled(model.isExportingDiag)
 
-                if model.isExportingDiag {
-                    ProgressView().controlSize(.small)
-                }
-                Spacer()
-            }
-
-            if !model.diagExportMessage.isEmpty {
-                Text(model.diagExportMessage)
-                    .font(.caption)
-                    .foregroundColor(model.diagExportFailed ? .red : .green)
-                    .textSelection(.enabled)
+                Button(L10n.text(.instRecheck, lang)) { model.refreshAll() }
+                    .disabled(model.isBusy)
             }
         } header: {
             Text(L10n.text(.instSystemCheck, lang))
@@ -263,61 +215,47 @@ struct InstallView: View {
             .pickerStyle(.segmented)
             .disabled(model.isCheckingForUpdates || model.isBusy)
 
-            Text(
-                model.selectedReleaseChannel == .stable
-                    ? L10n.text(.instStableNote, lang)
-                    : L10n.text(.instCuttingEdgeNote, lang)
-            )
-            .font(.caption)
-            .foregroundColor(.secondary)
-
             if let ch = model.channelStatus {
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                    GridRow {
-                        Text(L10n.text(.instInstalledLabel, lang)).bold()
-                        Text(ch.installed.map { "\($0.version.canonicalString) (\(model.channelLabel($0.channel)))" } ?? L10n.text(.commonNotInstalled, lang))
-                            .font(.system(.caption, design: .monospaced))
-                        Text(L10n.text(.instBundledLabel, lang)).bold()
-                        Text(ch.bundled.map { "\($0.version.canonicalString) (\(model.channelLabel($0.channel)))" } ?? L10n.text(.commonUnavailable, lang))
-                            .font(.system(.caption, design: .monospaced))
+                LabeledContent(L10n.text(.instInstalledLabel, lang)) {
+                    Text(ch.installed.map { "\($0.version.canonicalString) (\(model.channelLabel($0.channel)))" } ?? L10n.text(.commonNotInstalled, lang))
+                        .font(.system(.body, design: .monospaced))
+                }
+                LabeledContent(L10n.text(.instBundledLabel, lang)) {
+                    Text(ch.bundled.map { "\($0.version.canonicalString) (\(model.channelLabel($0.channel)))" } ?? L10n.text(.commonUnavailable, lang))
+                        .font(.system(.body, design: .monospaced))
+                }
+                if let lastVer = ch.lastKnownLatestVersion {
+                    LabeledContent(L10n.text(.instLatestKnown, lang)) {
+                        Text(lastVer)
+                            .font(.system(.body, design: .monospaced))
                     }
-                    if let lastVer = ch.lastKnownLatestVersion {
-                        GridRow {
-                            Text(L10n.text(.instLatestKnown, lang)).bold()
-                            Text(lastVer)
-                                .font(.system(.caption, design: .monospaced))
-                            Text(L10n.text(.instLastChecked, lang)).bold()
-                            Text(ch.lastCheckedISO8601 ?? L10n.text(.commonSaved, lang))
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundColor(.secondary)
-                        }
+                    LabeledContent(L10n.text(.instLastChecked, lang)) {
+                        Text(ch.lastCheckedISO8601 ?? L10n.text(.commonSaved, lang))
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .font(.caption)
 
                 if let cfgErr = ch.configLoadError {
                     Label(cfgErr, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundColor(.red)
+                        .font(.callout)
+                        .foregroundStyle(.red)
                 }
 
                 if let transition = ch.bundledTransition {
-                    Text(L10n.format(.instBundledTransition, lang, transition.reason))
-                        .font(.caption)
-                        .foregroundColor(
-                            !transition.allowed ? .orange : (transition.kind == .upToDate ? .secondary : .green)
-                        )
+                    LabeledContent(L10n.text(.instBundledTransition, lang)) {
+                        Text(transitionLabel(transition.kind))
+                            .foregroundStyle(
+                                !transition.allowed ? Color.orange : (transition.kind == .upToDate ? Color.secondary : Color.green)
+                            )
+                    }
+                    .help(transition.reason)
                 }
             }
 
             HStack(spacing: 10) {
-                Button {
-                    model.checkForChannelUpdates()
-                } label: {
-                    Label(L10n.text(.instCheckForUpdates, lang), systemImage: "arrow.triangle.2.circlepath")
-                }
-                .disabled(model.isCheckingForUpdates || model.isBusy)
-
+                StatusMessage(text: model.channelActionMessage, failed: model.channelActionFailed, inProgress: model.isCheckingForUpdates)
+                Spacer()
                 if let releaseURL = model.channelUpdateResult?.releaseURL ?? model.channelStatus?.lastKnownReleaseURL {
                     Button {
                         model.openVerifiedReleaseURL(releaseURL)
@@ -325,21 +263,21 @@ struct InstallView: View {
                         Label(L10n.text(.instOpenReleasePage, lang), systemImage: "safari")
                     }
                 }
-
-                if model.isCheckingForUpdates {
-                    ProgressView().controlSize(.small)
+                Button {
+                    model.checkForChannelUpdates()
+                } label: {
+                    Label(L10n.text(.instCheckForUpdates, lang), systemImage: "arrow.triangle.2.circlepath")
                 }
-                Spacer()
-            }
-
-            if !model.channelActionMessage.isEmpty {
-                Text(model.channelActionMessage)
-                    .font(.caption)
-                    .foregroundColor(model.channelActionFailed ? .red : .green)
-                    .textSelection(.enabled)
+                .disabled(model.isCheckingForUpdates || model.isBusy)
             }
         } header: {
             Text(L10n.text(.instChannelSection, lang))
+        } footer: {
+            Text(
+                model.selectedReleaseChannel == .stable
+                    ? L10n.text(.instStableNote, lang)
+                    : L10n.text(.instCuttingEdgeNote, lang)
+            )
         }
     }
 
@@ -358,27 +296,10 @@ struct InstallView: View {
 
             Text(
                 model.selectedInstallMode == .bootkc
-                    ? L10n.text(.instBootKCInstallNote, lang)
-                    : L10n.text(.instAuxInstallNote, lang)
+                    ? L10n.text(.ocBootKCModeNote, lang)
+                    : L10n.text(.ocAuxModeNote, lang)
             )
-            .font(.caption)
-            .foregroundColor(.secondary)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Label(L10n.text(.instBeforeMacOSUpdate, lang), systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).bold()
-                    .foregroundColor(.orange)
-                Text(
-                    model.selectedInstallMode == .bootkc
-                        ? L10n.text(.instBeforeUpdateBootKC, lang)
-                        : L10n.text(.instBeforeUpdateAux, lang)
-                )
-                .font(.caption)
-                .foregroundColor(.secondary)
-            }
-            .padding(8)
-            .background(Color.orange.opacity(0.1))
-            .cornerRadius(6)
+            .foregroundStyle(.secondary)
 
             Toggle(L10n.text(.instVulkanToggle, lang), isOn: $model.installVulkanICD)
                 .help(L10n.text(.instVulkanNote, lang))
@@ -391,26 +312,19 @@ struct InstallView: View {
             let installReady = (model.preflight?.canInstall == true)
 
             if model.preflight?.amfiReady == false {
-                Label(
-                    L10n.text(.instAmfiWarning, lang),
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                .font(.caption)
-                .foregroundColor(.orange)
+                GarnetCallout(kind: .warning, title: L10n.text(.instAmfiWarning, lang))
             }
 
             if let bs = model.installedBundleState, bs.driverKextMatchesPayload == false {
                 let mismatchSummary = bs.mismatchedLoadedKexts.isEmpty
                     ? "Garnet.kext"
                     : bs.mismatchedLoadedKexts.joined(separator: ", ")
-                Label(
-                    model.selectedInstallMode == .bootkc
+                GarnetCallout(
+                    kind: .warning,
+                    title: model.selectedInstallMode == .bootkc
                         ? L10n.format(.instInstallMismatchBootKC, lang, mismatchSummary)
-                        : L10n.format(.instInstallMismatchAux, lang, mismatchSummary),
-                    systemImage: "exclamationmark.triangle.fill"
+                        : L10n.format(.instInstallMismatchAux, lang, mismatchSummary)
                 )
-                .font(.caption)
-                .foregroundColor(.orange)
             }
 
             if model.selectedInstallMode == .bootkc,
@@ -421,7 +335,8 @@ struct InstallView: View {
                 relockFullSIPCard
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
+                Spacer()
                 Button {
                     model.runInstall(dryRun: true)
                 } label: {
@@ -440,11 +355,40 @@ struct InstallView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(model.isBusy || !installReady || needsNavi48Ack)
-
-                Spacer()
             }
         } header: {
             Text(L10n.text(.instInstallUpgrade, lang))
+        } footer: {
+            VStack(alignment: .leading, spacing: 2) {
+                Label(L10n.text(.instBeforeMacOSUpdate, lang), systemImage: "info.circle")
+                    .fontWeight(.semibold)
+                Text(
+                    model.selectedInstallMode == .bootkc
+                        ? L10n.text(.instBeforeUpdateBootKC, lang)
+                        : L10n.text(.instBeforeUpdateAux, lang)
+                )
+            }
+        }
+    }
+
+    // MARK: - Migration (lives on OpenCore & EFI; this row links there)
+
+    private var migrationSection: some View {
+        Section {
+            LabeledContent(L10n.text(.migSection, lang)) {
+                HStack(spacing: 8) {
+                    if let st = model.bootKCMigrationStatus {
+                        Badge(
+                            text: BootKCMigrationSectionView.stateLabel(st.state, lang),
+                            color: BootKCMigrationSectionView.stateColor(st.state)
+                        )
+                    }
+                    Button(L10n.text(.migContinueOnOpenCore, lang)) {
+                        model.selectedSection = .opencore
+                    }
+                    .controlSize(.small)
+                }
+            }
         }
     }
 
@@ -460,8 +404,7 @@ struct InstallView: View {
                     ? L10n.text(.instUninstallNoteBootKC, lang)
                     : L10n.text(.instUninstallNoteAux, lang)
             )
-            .font(.caption)
-            .foregroundColor(.secondary)
+            .foregroundStyle(.secondary)
 
             Toggle(L10n.text(.instRemoveDenylist, lang), isOn: $model.removeDenylistOnUninstall)
 
@@ -469,7 +412,8 @@ struct InstallView: View {
                 bootKCSIPMaintenanceCard
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
+                Spacer()
                 Button(L10n.text(.instPreviewUninstall, lang)) {
                     model.runUninstall(dryRun: true)
                 }
@@ -481,62 +425,91 @@ struct InstallView: View {
                     Label(L10n.text(.instUninstallAction, lang), systemImage: "trash")
                 }
                 .disabled(model.isBusy || uninstallBlockedByFullSIP)
-
-                Spacer()
             }
         } header: {
             Text(L10n.text(.instUninstallSection, lang))
         }
     }
 
+    // MARK: - Activity log (full log in a sheet; the Diagnostics page shows it inline)
+
+    private var lastLogLine: String {
+        model.actionLog.split(separator: "\n").last.map(String.init) ?? L10n.text(.instNoActions, lang)
+    }
+
     private var activityLogSection: some View {
         Section {
-            DisclosureGroup(L10n.text(.instActivityLog, lang), isExpanded: $showActivityLog) {
-                ScrollView {
-                    Text(model.actionLog.isEmpty ? L10n.text(.instNoActions, lang) : model.actionLog)
-                        .font(.system(.caption, design: .monospaced))
+            LabeledContent(L10n.text(.instLastAction, lang)) {
+                HStack(spacing: 8) {
+                    if model.isBusy {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(lastLogLine)
+                        .font(.system(.callout, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
                         .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button(L10n.text(.instShowActivityLog, lang)) {
+                        showActivityLog = true
+                    }
+                    .controlSize(.small)
                 }
-                .frame(height: 150)
-                .padding(.top, 4)
             }
         }
+    }
+
+    private var activityLogSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.text(.instActivityLog, lang))
+                .font(.title3.weight(.semibold))
+            ActivityLogView(log: model.actionLog, emptyText: L10n.text(.instNoActions, lang), height: 360)
+            HStack {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(model.actionLog, forType: .string)
+                } label: {
+                    Label(L10n.text(.instCopyLog, lang), systemImage: "doc.on.doc")
+                }
+                .disabled(model.actionLog.isEmpty)
+                Spacer()
+                Button(L10n.text(.commonDone, lang)) {
+                    showActivityLog = false
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 640)
     }
 
     // MARK: - Shared cards
 
     private var sipSetupGuide: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label(L10n.text(.instSipGuideTitle, lang), systemImage: "lock.shield")
-                .fontWeight(.semibold)
-                .foregroundColor(.orange)
-            Text(L10n.text(.instSipGuideBody, lang))
-                .font(.caption)
-            HStack(spacing: 8) {
-                Button {
-                    model.selectedSection = .opencore
-                } label: {
-                    Label(L10n.text(.instOpenOpenCorePage, lang), systemImage: "checklist")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                Spacer()
+        GarnetCallout(
+            kind: .warning,
+            title: L10n.text(.instSipGuideTitle, lang),
+            message: L10n.text(.instSipGuideBody, lang),
+            systemImage: "lock.shield"
+        ) {
+            Button {
+                model.selectedSection = .opencore
+            } label: {
+                Label(L10n.text(.ovOpenOpenCore, lang), systemImage: "checklist")
             }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
         }
-        .padding(8)
-        .background(Color.orange.opacity(0.1))
-        .cornerRadius(6)
     }
 
     private var bootKCSIPMaintenanceCard: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label(L10n.text(.instSipCardTitle, lang), systemImage: "lock.shield")
-                .fontWeight(.semibold)
-                .foregroundColor(.orange)
-            Text(L10n.text(.instSipCardBody, lang))
-                .font(.caption)
-            HStack(spacing: 8) {
+            GarnetCallout(
+                kind: .warning,
+                title: L10n.text(.instSipCardTitle, lang),
+                message: L10n.text(.instSipCardBody, lang),
+                systemImage: "lock.shield"
+            ) {
                 if model.activeOpenCoreConfigURL == nil,
                    let part = model.selectedEFIPartition,
                    !part.isMounted {
@@ -561,29 +534,21 @@ struct InstallView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(model.isBusy || model.isMountingEFI)
-                Spacer()
             }
-            if !model.sipActionMessage.isEmpty {
-                Text(model.sipActionMessage)
-                    .font(.caption)
-                    .foregroundColor(model.sipActionFailed ? .red : .green)
-            }
+            StatusMessage(text: model.sipActionMessage, failed: model.sipActionFailed)
         }
-        .padding(8)
-        .background(Color.orange.opacity(0.1))
-        .cornerRadius(6)
     }
 
     private var relockFullSIPCard: some View {
         let efiUpToDate = (model.bootKCEFIKextsUpToDate == true)
         return VStack(alignment: .leading, spacing: 6) {
             if efiUpToDate {
-                Label(L10n.text(.instRelockTitle, lang), systemImage: "checkmark.shield.fill")
-                    .fontWeight(.semibold)
-                    .foregroundColor(.green)
-                Text(L10n.text(.instRelockBody, lang))
-                    .font(.caption)
-                HStack(spacing: 8) {
+                GarnetCallout(
+                    kind: .success,
+                    title: L10n.text(.instRelockTitle, lang),
+                    message: L10n.text(.instRelockBody, lang),
+                    systemImage: "checkmark.shield.fill"
+                ) {
                     Button {
                         applyBootKCSipAction(unlockFs: false)
                     } label: {
@@ -592,19 +557,15 @@ struct InstallView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(model.isBusy || model.isMountingEFI)
-                    Spacer()
                 }
             } else {
-                Label(L10n.text(.instNextStepEFI, lang), systemImage: "exclamationmark.triangle.fill")
-                    .fontWeight(.semibold)
-                    .foregroundColor(.orange)
-                Text(
-                    model.bootKCEFIKextsUpToDate == false
+                GarnetCallout(
+                    kind: .warning,
+                    title: L10n.text(.instNextStepEFI, lang),
+                    message: model.bootKCEFIKextsUpToDate == false
                         ? L10n.text(.instNextStepEFIStale, lang)
                         : L10n.text(.instNextStepEFIMount, lang)
-                )
-                .font(.caption)
-                HStack(spacing: 8) {
+                ) {
                     if let activeURL = model.activeOpenCoreConfigURL {
                         Button {
                             model.configureOpenCore(at: activeURL)
@@ -627,27 +588,17 @@ struct InstallView: View {
                     Button {
                         model.selectedSection = .opencore
                     } label: {
-                        Label(L10n.text(.instOpenOpenCorePage, lang), systemImage: "checklist")
+                        Label(L10n.text(.ovOpenOpenCore, lang), systemImage: "checklist")
                     }
                     .controlSize(.small)
                     .disabled(model.isBusy)
-                    Spacer()
                 }
                 if let ocErr = model.ocError {
-                    Text(ocErr)
-                        .font(.caption)
-                        .foregroundColor(.red)
+                    StatusMessage(text: ocErr, failed: true)
                 }
             }
-            if !model.sipActionMessage.isEmpty {
-                Text(model.sipActionMessage)
-                    .font(.caption)
-                    .foregroundColor(model.sipActionFailed ? .red : .green)
-            }
+            StatusMessage(text: model.sipActionMessage, failed: model.sipActionFailed)
         }
-        .padding(8)
-        .background((efiUpToDate ? Color.green : Color.orange).opacity(0.1))
-        .cornerRadius(6)
     }
 
     private func applyBootKCSipAction(unlockFs: Bool) {
@@ -667,23 +618,34 @@ struct InstallView: View {
         }
     }
 
-    // MARK: - Rows and badges
+    // MARK: - Rows and labels
 
     @ViewBuilder
     private func preflightRow(_ item: PreflightCheckItem) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: iconName(level: item.level))
-                .foregroundColor(color(level: item.level))
+                .foregroundStyle(color(level: item.level))
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.name)
-                    .font(.caption)
                     .fontWeight(.medium)
                 Text(item.detail)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
             }
             Spacer()
+        }
+        .font(.callout)
+    }
+
+    private func transitionLabel(_ kind: ChannelTransitionKind) -> String {
+        switch kind {
+        case .upToDate: return L10n.text(.instTransitionUpToDate, lang)
+        case .upgrade: return L10n.text(.instTransitionUpgrade, lang)
+        case .channelSwitch: return L10n.text(.instTransitionChannelSwitch, lang)
+        case .forcedDowngrade: return L10n.text(.instTransitionForcedDowngrade, lang)
+        case .blockedDowngrade: return L10n.text(.instTransitionBlockedDowngrade, lang)
+        case .blockedChannelMismatch: return L10n.text(.instTransitionBlockedChannel, lang)
         }
     }
 
@@ -720,23 +682,6 @@ struct InstallView: View {
         return L10n.format(.instSummary, lang, passCount, pf.checks.count, modeText)
     }
 
-    private func statusBadge(_ s: PreflightStatus) -> some View {
-        let (label, col): (String, Color) = {
-            switch s {
-            case .ready: return (L10n.text(.instStatusReady, lang), .green)
-            case .sipSetupRequired: return (L10n.text(.instStatusSipSetup, lang), .orange)
-            case .blocked: return (L10n.text(.instStatusBlocked, lang), .red)
-            }
-        }()
-        return Text(label)
-            .font(.caption).bold()
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(col.opacity(0.18))
-            .foregroundColor(col)
-            .cornerRadius(6)
-    }
-
     private func iconName(level: String) -> String {
         switch level {
         case "PASS": return "checkmark.circle.fill"
@@ -764,25 +709,15 @@ struct MediaExtensionGuidanceCard: View {
 
     var body: some View {
         let isEnabled = status.enabled
-        let accent: Color = isEnabled ? .green : .orange
 
         VStack(alignment: .leading, spacing: 6) {
-            Label(titleText, systemImage: isEnabled ? "checkmark.circle.fill" : "film.stack")
-                .font(.caption).bold()
-                .foregroundColor(accent)
-
-            Text(detailText)
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            if let path = status.bundlePath, !path.hasPrefix("/Applications/") {
-                Text(L10n.text(.mediaMoveApp, lang))
-                    .font(.caption)
-                    .foregroundColor(.orange)
-            }
-
-            if !isEnabled {
-                HStack(spacing: 10) {
+            GarnetCallout(
+                kind: isEnabled ? .success : .warning,
+                title: titleText,
+                message: detailText,
+                systemImage: isEnabled ? "checkmark.circle.fill" : "film.stack"
+            ) {
+                if !isEnabled {
                     Button {
                         model.openMediaExtensionSettings()
                     } label: {
@@ -804,23 +739,21 @@ struct MediaExtensionGuidanceCard: View {
                     }
                     .controlSize(.small)
                     .disabled(model.isBusy || model.isRegisteringMediaExtension)
-
-                    if model.isRegisteringMediaExtension {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
                 }
             }
 
-            if !model.mediaExtensionActionMessage.isEmpty {
-                Text(model.mediaExtensionActionMessage)
-                    .font(.caption)
-                    .foregroundColor(model.mediaExtensionActionFailed ? .orange : .green)
+            if let path = status.bundlePath, !path.hasPrefix("/Applications/") {
+                Label(L10n.text(.mediaMoveApp, lang), systemImage: "folder.badge.questionmark")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
             }
+
+            StatusMessage(
+                text: model.mediaExtensionActionMessage,
+                failed: model.mediaExtensionActionFailed,
+                inProgress: model.isRegisteringMediaExtension
+            )
         }
-        .padding(8)
-        .background(accent.opacity(0.1))
-        .cornerRadius(6)
     }
 
     private var titleText: String {

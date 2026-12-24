@@ -12,13 +12,12 @@ import GarnetCore
 struct VulkanRoutingView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var tab: VulkanTab = .vulkan
-    @State private var manualDenyTarget: String = ""
-    @State private var manualOpenGLAllowTarget: String = ""
-    @State private var manualOpenGLDenyTarget: String = ""
     @State private var showVulkanDetails = false
     @State private var showOpenGLDetails = false
 
     private var lang: ResolvedAppLanguage { model.resolvedLanguage }
+
+    private static let runtimeGridColumns = [GridItem(.adaptive(minimum: 170), alignment: .leading)]
 
     enum VulkanTab: String, CaseIterable, Identifiable {
         case vulkan
@@ -38,37 +37,22 @@ struct VulkanRoutingView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(title: L10n.text(.vkTitle, lang)) {
-                Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
-                    .disabled(model.isBusy)
+            Picker(L10n.text(.sectionVulkan, lang), selection: $tab) {
+                ForEach(VulkanTab.allCases) { t in
+                    Text(L10n.text(t.titleKey, lang)).tag(t)
+                }
             }
-            Divider()
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 420)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 4)
 
             Form {
-                Section {
-                    Picker("", selection: $tab) {
-                        ForEach(VulkanTab.allCases) { t in
-                            Text(L10n.text(t.titleKey, lang)).tag(t)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                }
-
                 if let advisory = model.vulkanStatus?.steamRestartAdvisory {
                     Section {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundColor(.orange)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(L10n.text(.vkSteamRestart, lang))
-                                    .font(.caption).bold()
-                                    .foregroundColor(.orange)
-                                Text(advisory)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
+                        GarnetCallout(kind: .warning, title: L10n.text(.vkSteamRestart, lang), message: advisory)
                     }
                 }
 
@@ -107,40 +91,27 @@ struct VulkanRoutingView: View {
 
             if let st = model.vulkanStatus {
                 let ready = st.icdManifestInstalled && st.icdManifestValid && st.loaderInstalled && st.mvkBridgeInstalled
-                HStack(spacing: 8) {
-                    Image(systemName: ready ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundColor(ready ? .green : .orange)
-                    Text(vulkanStatusSummary(st, ready: ready))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                }
+                Label(
+                    vulkanStatusSummary(st, ready: ready),
+                    systemImage: ready ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                )
+                .foregroundStyle(ready ? Color.green : Color.orange)
 
                 DisclosureGroup(L10n.text(.vkRuntimeDetails, lang), isExpanded: $showVulkanDetails) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            statusPill(L10n.text(.vkPillIcdManifest, lang), ok: st.icdManifestInstalled && st.icdManifestValid)
-                            statusPill("libvulkan.1.dylib", ok: st.loaderInstalled)
-                            statusPill(L10n.text(.vkPillMvkBridge, lang), ok: st.mvkBridgeInstalled)
-                            statusPill(L10n.text(.vkPillSessionEnv, lang), ok: st.sessionEnv.isRoutingActive)
-                        }
-                        if let api = st.icdManifestAPIVersion {
-                            Text(L10n.format(.vkApiLaunchAgent, lang, api, st.launchAgentInstalled ? L10n.text(.commonInstalled, lang) : L10n.text(.commonNotInstalled, lang)))
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
+                    LazyVGrid(columns: Self.runtimeGridColumns, alignment: .leading, spacing: 6) {
+                        componentBadge(L10n.text(.vkPillIcdManifest, lang), ok: st.icdManifestInstalled && st.icdManifestValid)
+                        componentBadge("libvulkan.1.dylib", ok: st.loaderInstalled)
+                        componentBadge(L10n.text(.vkPillMvkBridge, lang), ok: st.mvkBridgeInstalled)
+                        componentBadge(L10n.text(.vkPillSessionEnv, lang), ok: st.sessionEnv.isRoutingActive)
                     }
-                    .padding(.top, 4)
+                    if let api = st.icdManifestAPIVersion {
+                        Text(L10n.format(.vkApiLaunchAgent, lang, api, st.launchAgentInstalled ? L10n.text(.commonInstalled, lang) : L10n.text(.commonNotInstalled, lang)))
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .font(.caption)
             }
 
-            if !model.vulkanActionMessage.isEmpty {
-                Text(model.vulkanActionMessage)
-                    .font(.caption)
-                    .foregroundColor(model.vulkanActionFailed ? .red : .green)
-                    .textSelection(.enabled)
-            }
+            StatusMessage(text: model.vulkanActionMessage, failed: model.vulkanActionFailed)
         } header: {
             Text(L10n.text(.vkRoutingSection, lang))
         }
@@ -160,22 +131,21 @@ struct VulkanRoutingView: View {
                     Badge(text: L10n.text(.commonExperimental, lang), color: .orange)
                 }
                 Text(wsiModeDescription(model.selectedVulkanWSIMode))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
 
             if model.selectedVulkanWSIMode.isExperimental {
-                Text(L10n.text(.vkExperimentalNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.orange)
+                Label(L10n.text(.vkExperimentalNote, lang), systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
             }
 
             HStack {
+                Spacer()
                 Button(L10n.text(.vkApplyPresentMode, lang)) {
                     model.applyVulkanWSIMode(model.selectedVulkanWSIMode)
                 }
                 .disabled(model.isBusy || model.selectedVulkanWSIMode == model.vulkanStatus?.wsiPresentMode)
-                Spacer()
             }
         } header: {
             Text(L10n.text(.vkPresentationSection, lang))
@@ -189,26 +159,21 @@ struct VulkanRoutingView: View {
                 message: L10n.text(.vkOptOutDrop, lang),
                 buttonTitle: L10n.text(.commonChooseApp, lang),
                 disabled: model.isBusy,
+                manualEntry: FileDropManualEntry(
+                    buttonTitle: L10n.text(.commonEnterManually, lang),
+                    placeholder: L10n.text(.vkOptOutField, lang),
+                    addTitle: L10n.text(.vkAddOptOut, lang),
+                    onAdd: { model.addVulkanDenylistTarget($0) }
+                ),
                 onPick: pickAppForDenylist,
                 onDropURL: { model.addVulkanDenylistTarget($0.path) }
             )
-
-            HStack {
-                TextField(L10n.text(.vkOptOutField, lang), text: $manualDenyTarget)
-                    .textFieldStyle(.roundedBorder)
-                Button(L10n.text(.vkAddOptOut, lang)) {
-                    let value = manualDenyTarget
-                    manualDenyTarget = ""
-                    model.addVulkanDenylistTarget(value)
-                }
-                .disabled(model.isBusy || manualDenyTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
+            .help(L10n.text(.vkOptOutNote, lang))
 
             let entries = model.vulkanStatus?.denylistEntries ?? []
             if entries.isEmpty {
                 Text(L10n.text(.vkNoOptOut, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             } else {
                 ForEach(entries) { entry in
                     entryRow(
@@ -227,38 +192,37 @@ struct VulkanRoutingView: View {
     private var installedAppsSection: some View {
         Section {
             HStack {
+                if model.isScanningVulkanApps {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Spacer()
                 Button {
                     model.scanVulkanApps()
                 } label: {
                     Label(L10n.text(.vkScanApps, lang), systemImage: "magnifyingglass")
                 }
                 .disabled(model.isBusy || model.isScanningVulkanApps)
-
-                if model.isScanningVulkanApps {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Spacer()
+                .help(L10n.text(.vkScanNote, lang))
             }
 
             if let scan = model.vulkanScanReport {
                 if scan.apps.isEmpty {
                     Text(L10n.text(.vkNoAppsFound, lang))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 } else {
                     ForEach(scan.apps) { app in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 Text(app.name)
                                     .fontWeight(.medium)
-                                Badge(text: app.category.displayName, color: categoryColor(app.category))
+                                Badge(text: categoryLabel(app.category), color: categoryColor(app.category))
+                                    .help(app.category.displayName)
                                 Spacer()
                                 if app.category == .cat1LibVulkan || app.category == .cat15LibVulkanPath {
                                     if app.isDenylisted {
                                         Text(L10n.text(.vkUsingMoltenVK, lang))
-                                            .font(.caption)
-                                            .foregroundColor(.orange)
+                                            .foregroundStyle(.orange)
                                     } else {
                                         Button(L10n.text(.vkUseMoltenVK, lang)) {
                                             model.addVulkanDenylistTarget(app.appPath)
@@ -269,11 +233,11 @@ struct VulkanRoutingView: View {
                                 }
                             }
                             Text(app.routingSummary)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
                             Text(app.appPath)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
@@ -303,37 +267,32 @@ struct VulkanRoutingView: View {
             )
             .disabled(model.isBusy)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Picker(L10n.text(.glRoutingMode, lang), selection: Binding<OpenGLRoutingMode>(
-                    get: { glMode },
-                    set: { model.setOpenGLRoutingMode($0) }
-                )) {
-                    Text(L10n.text(.glWhitelistMode, lang)).tag(OpenGLRoutingMode.whitelist)
-                    Text(L10n.text(.glDenylistMode, lang)).tag(OpenGLRoutingMode.denylist)
-                }
-                .disabled(model.isBusy)
-
-                Text(glMode == .whitelist ? L10n.text(.glWhitelistNote, lang) : L10n.text(.glDenylistNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+            Picker(L10n.text(.glRoutingMode, lang), selection: Binding<OpenGLRoutingMode>(
+                get: { glMode },
+                set: { model.setOpenGLRoutingMode($0) }
+            )) {
+                Text(L10n.text(.glWhitelistMode, lang)).tag(OpenGLRoutingMode.whitelist)
+                Text(L10n.text(.glDenylistMode, lang)).tag(OpenGLRoutingMode.denylist)
             }
+            .disabled(model.isBusy)
+            .help(glMode == .whitelist ? L10n.text(.glWhitelistNote, lang) : L10n.text(.glDenylistNote, lang))
 
-            VStack(alignment: .leading, spacing: 2) {
-                Toggle(
-                    L10n.text(.glLwjgl, lang),
-                    isOn: Binding(
-                        get: { lwjglEnabled },
-                        set: { model.setOpenGLGlobalLWJGLEnabled($0) }
-                    )
+            Toggle(
+                L10n.text(.glLwjgl, lang),
+                isOn: Binding(
+                    get: { lwjglEnabled },
+                    set: { model.setOpenGLGlobalLWJGLEnabled($0) }
                 )
-                .disabled(model.isBusy)
-
-                Text(L10n.text(.glLwjglNote, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
+            )
+            .disabled(model.isBusy)
+            .help(L10n.text(.glLwjglNote, lang))
 
             HStack(spacing: 10) {
+                if model.isRunningOpenGLSelfTest {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Spacer()
                 Button {
                     model.copyMinecraftJVMArgs()
                 } label: {
@@ -347,74 +306,61 @@ struct VulkanRoutingView: View {
                     Label(L10n.text(.glRunCheck, lang), systemImage: "checkmark.shield")
                 }
                 .disabled(model.isBusy || model.isRunningOpenGLSelfTest)
-
-                if model.isRunningOpenGLSelfTest {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Spacer()
             }
 
             if let testRes = model.openglSelfTestResult {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(testRes.summary)
-                        .font(.caption)
-                        .foregroundColor(testRes.passed ? .green : .red)
-                        .textSelection(.enabled)
-                    if let ver = testRes.glVersion {
-                        Text(L10n.format(.glVersion, lang, ver))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                    StatusMessage(text: testRes.summary, failed: !testRes.passed)
+                    Group {
+                        if let ver = testRes.glVersion {
+                            Text(L10n.format(.glVersion, lang, ver))
+                        }
+                        if let rend = testRes.glRenderer {
+                            Text(L10n.format(.glRenderer, lang, rend))
+                        }
+                        Text(L10n.format(.glComputeResult, lang, testRes.computePassed ? L10n.text(.commonPass, lang) : L10n.text(.commonFail, lang), testRes.ssboPassed ? L10n.text(.commonPass, lang) : L10n.text(.commonFail, lang)))
                     }
-                    if let rend = testRes.glRenderer {
-                        Text(L10n.format(.glRenderer, lang, rend))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    Text(L10n.format(.glComputeResult, lang, testRes.computePassed ? L10n.text(.commonPass, lang) : L10n.text(.commonFail, lang), testRes.ssboPassed ? L10n.text(.commonPass, lang) : L10n.text(.commonFail, lang)))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
                 }
             }
 
             DisclosureGroup(L10n.text(.glRuntimeDetails, lang), isExpanded: $showOpenGLDetails) {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let gl = model.openglStatus {
-                        HStack(spacing: 8) {
-                            statusPill("GarnetZinkGLDriver", ok: gl.zinkBundleInstalled)
-                            statusPill("libEGL.1", ok: gl.eglInstalled)
-                            statusPill("Gallium Zink", ok: gl.galliumInstalled)
-                            statusPill("libGLESv2.2", ok: gl.glesv2Installed)
-                            statusPill("libGLzink", ok: gl.glZinkShimInstalled)
-                            statusPill("GLFW 3.4", ok: gl.glfwInstalled)
-                            statusPill("Win64 WGL", ok: gl.win64WGLInstalled && gl.win64ManifestValid)
-                        }
-                        Text(L10n.format(.glModeCaption, lang, gl.routingMode.rawValue, gl.launchAgentInstalled ? L10n.text(.commonInstalled, lang) : L10n.text(.commonNotInstalled, lang), gl.sessionEnv.garnetGLZink ?? L10n.text(.commonNone, lang), gl.sessionEnv.hasGarnetLWJGLTokens ? L10n.text(.commonActive, lang) : L10n.text(.commonOff, lang)))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                if let gl = model.openglStatus {
+                    LazyVGrid(columns: Self.runtimeGridColumns, alignment: .leading, spacing: 6) {
+                        componentBadge("GarnetZinkGLDriver", ok: gl.zinkBundleInstalled)
+                        componentBadge("libEGL.1", ok: gl.eglInstalled)
+                        componentBadge("Gallium Zink", ok: gl.galliumInstalled)
+                        componentBadge("libGLESv2.2", ok: gl.glesv2Installed)
+                        componentBadge("libGLzink", ok: gl.glZinkShimInstalled)
+                        componentBadge("GLFW 3.4", ok: gl.glfwInstalled)
+                        componentBadge("Win64 WGL", ok: gl.win64WGLInstalled && gl.win64ManifestValid)
                     }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.text(.glJvmArguments, lang))
-                            .font(.caption).bold()
-                        Text(OpenGLRoutingManager.minecraftArgs())
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundColor(.secondary)
-                            .textSelection(.enabled)
-                    }
+                    Text(L10n.format(
+                        .glModeCaption,
+                        lang,
+                        routingModeLabel(gl.routingMode),
+                        gl.launchAgentInstalled ? L10n.text(.commonInstalled, lang) : L10n.text(.commonNotInstalled, lang),
+                        gl.sessionEnv.garnetGLZink ?? L10n.text(.commonNone, lang),
+                        gl.sessionEnv.hasGarnetLWJGLTokens ? L10n.text(.commonActive, lang) : L10n.text(.commonOff, lang)
+                    ))
+                    .foregroundStyle(.secondary)
                 }
-                .padding(.top, 4)
-            }
-            .font(.caption)
 
-            if !model.openglActionMessage.isEmpty {
-                Text(model.openglActionMessage)
-                    .font(.caption)
-                    .foregroundColor(model.openglActionFailed ? .red : .green)
-                    .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.text(.glJvmArguments, lang))
+                        .fontWeight(.semibold)
+                    Text(OpenGLRoutingManager.minecraftArgs())
+                        .font(.system(.callout, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
             }
+
+            StatusMessage(text: model.openglActionMessage, failed: model.openglActionFailed)
         } header: {
-            Text(L10n.text(.glEnable, lang))
+            Text(L10n.text(.glSection, lang))
         }
     }
 
@@ -425,26 +371,21 @@ struct VulkanRoutingView: View {
                 message: L10n.text(.glAllowlistDrop, lang),
                 buttonTitle: L10n.text(.commonChooseApp, lang),
                 disabled: model.isBusy,
+                manualEntry: FileDropManualEntry(
+                    buttonTitle: L10n.text(.commonEnterManually, lang),
+                    placeholder: L10n.text(.glAllowlistField, lang),
+                    addTitle: L10n.text(.glAddAllowlist, lang),
+                    onAdd: { model.addOpenGLWhitelistTarget($0) }
+                ),
                 onPick: pickAppForOpenGLWhitelist,
                 onDropURL: { model.addOpenGLWhitelistTarget($0.path) }
             )
-
-            HStack {
-                TextField(L10n.text(.glAllowlistField, lang), text: $manualOpenGLAllowTarget)
-                    .textFieldStyle(.roundedBorder)
-                Button(L10n.text(.glAddAllowlist, lang)) {
-                    let value = manualOpenGLAllowTarget
-                    manualOpenGLAllowTarget = ""
-                    model.addOpenGLWhitelistTarget(value)
-                }
-                .disabled(model.isBusy || manualOpenGLAllowTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
+            .help(L10n.text(.glAllowlistNote, lang))
 
             let allowEntries = model.openglStatus?.whitelistEntries ?? []
             if allowEntries.isEmpty {
                 Text(L10n.text(.glNoAllowlist, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             } else {
                 ForEach(allowEntries) { entry in
                     HStack(alignment: .center, spacing: 8) {
@@ -453,8 +394,8 @@ struct VulkanRoutingView: View {
                                 .fontWeight(.medium)
                             if !entry.executablePath.isEmpty {
                                 Text(entry.executablePath)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                             }
@@ -467,7 +408,6 @@ struct VulkanRoutingView: View {
                                 model.removeOpenGLWhitelistEntry(entry)
                             }
                             .buttonStyle(.borderless)
-                            .controlSize(.small)
                             .disabled(model.isBusy)
                         }
                     }
@@ -485,26 +425,21 @@ struct VulkanRoutingView: View {
                 message: L10n.text(.glDenylistDrop, lang),
                 buttonTitle: L10n.text(.commonChooseApp, lang),
                 disabled: model.isBusy,
+                manualEntry: FileDropManualEntry(
+                    buttonTitle: L10n.text(.commonEnterManually, lang),
+                    placeholder: L10n.text(.glAllowlistField, lang),
+                    addTitle: L10n.text(.glAddFallback, lang),
+                    onAdd: { model.addOpenGLDenylistTarget($0) }
+                ),
                 onPick: pickAppForOpenGLDenylist,
                 onDropURL: { model.addOpenGLDenylistTarget($0.path) }
             )
-
-            HStack {
-                TextField(L10n.text(.glAllowlistField, lang), text: $manualOpenGLDenyTarget)
-                    .textFieldStyle(.roundedBorder)
-                Button(L10n.text(.glAddFallback, lang)) {
-                    let value = manualOpenGLDenyTarget
-                    manualOpenGLDenyTarget = ""
-                    model.addOpenGLDenylistTarget(value)
-                }
-                .disabled(model.isBusy || manualOpenGLDenyTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
+            .help(L10n.text(.glFallbackNote, lang))
 
             let glEntries = model.openglStatus?.denylistEntries ?? []
             if glEntries.isEmpty {
                 Text(L10n.text(.glNoFallback, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             } else {
                 ForEach(glEntries) { entry in
                     entryRow(
@@ -528,8 +463,7 @@ struct VulkanRoutingView: View {
             let win64Ready = (model.openglStatus?.win64WGLInstalled == true) && (model.openglStatus?.win64ManifestValid == true)
             if bottles.isEmpty {
                 Text(L10n.text(.wineNoBottles, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             } else {
                 ForEach(bottles) { bottle in
                     VStack(alignment: .leading, spacing: 4) {
@@ -538,9 +472,9 @@ struct VulkanRoutingView: View {
                                 Text(bottle.name)
                                     .fontWeight(.medium)
                                 let strategyLabel = (bottle.activeStrategy ?? bottle.recommendedStrategy).displayName
-                                Text("\(bottle.engine.rawValue) · \(strategyLabel)")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                                Text("\(engineLabel(bottle.engine)) · \(strategyLabel)")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
                             }
                             Spacer()
                             if bottle.opengl46Enabled {
@@ -569,11 +503,10 @@ struct VulkanRoutingView: View {
                                 set: { model.setVulkanBottleOpenGL46(bottle, enabled: $0) }
                             )
                         )
-                        .font(.caption)
                         .disabled(model.isBusy || (!bottle.opengl46Enabled && !win64Ready))
                         Text(bottle.detail)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 2)
                 }
@@ -592,8 +525,8 @@ struct VulkanRoutingView: View {
                     .fontWeight(.medium)
                 if !path.isEmpty {
                     Text(path)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -601,9 +534,16 @@ struct VulkanRoutingView: View {
             Spacer()
             Button(removeTitle, role: .destructive, action: onRemove)
                 .buttonStyle(.borderless)
-                .controlSize(.small)
                 .disabled(model.isBusy)
         }
+    }
+
+    private func componentBadge(_ title: String, ok: Bool) -> some View {
+        Badge(
+            text: title,
+            color: ok ? .green : .secondary,
+            systemImage: ok ? "checkmark.circle.fill" : "minus.circle"
+        )
     }
 
     private func vulkanStatusSummary(_ st: VulkanRoutingStatus, ready: Bool) -> String {
@@ -626,6 +566,33 @@ struct VulkanRoutingView: View {
         case .iosurface: return L10n.text(.vkWSIIosurfaceNote, lang)
         case .metal: return L10n.text(.vkWSIMetalNote, lang)
         case .vramShadow: return L10n.text(.vkWSIVramShadowNote, lang)
+        }
+    }
+
+    private func routingModeLabel(_ mode: OpenGLRoutingMode) -> String {
+        switch mode {
+        case .whitelist: return L10n.text(.glWhitelistMode, lang)
+        case .denylist: return L10n.text(.glDenylistMode, lang)
+        }
+    }
+
+    /// Plain-language category; the scanner's internal category id stays in the tooltip.
+    private func categoryLabel(_ cat: VulkanAppCategory) -> String {
+        switch cat {
+        case .cat1LibVulkan: return L10n.text(.vkCatNative, lang)
+        case .cat15LibVulkanPath: return L10n.text(.vkCatPath, lang)
+        case .cat2DirectMoltenVK: return L10n.text(.vkCatMoltenVK, lang)
+        case .cat3WineCrossOver: return L10n.text(.vkCatWine, lang)
+        }
+    }
+
+    private func engineLabel(_ engine: WineEngineKind) -> String {
+        switch engine {
+        case .crossover: return "CrossOver"
+        case .sikarugir: return "Sikarugir"
+        case .kegworks: return "Kegworks"
+        case .whisky: return "Whisky"
+        case .homebrewWine: return "Homebrew Wine"
         }
     }
 
@@ -663,19 +630,6 @@ struct VulkanRoutingView: View {
         if panel.runModal() == .OK, let url = panel.url {
             model.addVulkanDenylistTarget(url.path)
         }
-    }
-
-    private func statusPill(_ title: String, ok: Bool) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "minus.circle")
-                .foregroundColor(ok ? .green : .secondary)
-            Text(title)
-                .font(.caption2)
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
-        .background((ok ? Color.green : Color.secondary).opacity(0.12))
-        .cornerRadius(4)
     }
 
     private func categoryColor(_ cat: VulkanAppCategory) -> Color {

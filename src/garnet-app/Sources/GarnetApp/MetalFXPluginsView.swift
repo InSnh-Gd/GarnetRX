@@ -196,30 +196,26 @@ extension GarnetAppModel {
 /// Global MetalFX defaults, per-app overrides, and external `.garnetfx` plugins.
 struct MetalFXPluginsView: View {
     @ObservedObject var model: GarnetAppModel
+    @State private var showNewOverrideSheet = false
     @State private var newAppKey: String = ""
     @State private var newAppUpscaler: FXUpscalerBackend = .auto
     @State private var newAppFrameGen: FXFrameGenBackend = .auto
     @State private var newAppPluginId: String = ""
 
-    private let upscalerChoices: [FXUpscalerBackend] = [.auto, .fsr3, .apple]
+    /// Per-app overrides pick an active backend; "Off" is a global choice only.
+    private let overrideUpscalerChoices: [FXUpscalerBackend] = [.auto, .fsr3, .apple]
+    /// Global choices include Off so a config that already disables upscaling is shown as it is.
+    private let globalUpscalerChoices: [FXUpscalerBackend] = [.auto, .fsr3, .apple, .off]
 
     private var lang: ResolvedAppLanguage { model.resolvedLanguage }
 
     var body: some View {
-        VStack(spacing: 0) {
-            PageHeader(title: L10n.text(.fxTitle, lang)) {
-                Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
-                    .disabled(model.isBusy)
-            }
-            Divider()
-
-            Form {
-                globalSection
-                overridesSection
-                pluginsSection
-            }
-            .formStyle(.grouped)
+        Form {
+            globalSection
+            overridesSection
+            pluginsSection
         }
+        .formStyle(.grouped)
         .sheet(
             isPresented: Binding(
                 get: { model.pendingQuarantineInspection != nil },
@@ -230,6 +226,9 @@ struct MetalFXPluginsView: View {
                 quarantineSheet(inspection)
             }
         }
+        .sheet(isPresented: $showNewOverrideSheet) {
+            newOverrideSheet
+        }
     }
 
     // MARK: - Global defaults
@@ -239,16 +238,15 @@ struct MetalFXPluginsView: View {
             Picker(
                 L10n.text(.fxUpscaler, lang),
                 selection: Binding(
-                    get: { model.fxConfig.upscaler == .off ? .auto : model.fxConfig.upscaler },
+                    get: { model.fxConfig.upscaler },
                     set: { model.updateGlobalFXSelection(upscaler: $0, framegen: model.fxConfig.framegen, pluginId: model.fxConfig.pluginId) }
                 )
             ) {
-                ForEach(upscalerChoices, id: \.self) { backend in
+                ForEach(globalUpscalerChoices, id: \.self) { backend in
                     Text(L10n.fxUpscaler(backend, lang)).tag(backend)
                 }
             }
             .disabled(model.isBusy)
-            .help(L10n.text(.fxAppliesNote, lang))
 
             Picker(
                 L10n.text(.fxFrameGeneration, lang),
@@ -291,14 +289,11 @@ struct MetalFXPluginsView: View {
                 .disabled(model.isBusy)
             }
 
-            if !model.fxActionMessage.isEmpty {
-                Text(model.fxActionMessage)
-                    .font(.caption)
-                    .foregroundColor(model.fxActionFailed ? .red : .green)
-                    .textSelection(.enabled)
-            }
+            StatusMessage(text: model.fxActionMessage, failed: model.fxActionFailed)
         } header: {
             Text(L10n.text(.fxGlobalSection, lang))
+        } footer: {
+            Text(L10n.text(.fxAppliesNote, lang))
         }
     }
 
@@ -306,25 +301,91 @@ struct MetalFXPluginsView: View {
 
     private var overridesSection: some View {
         Section {
-            HStack(spacing: 8) {
-                TextField(L10n.text(.fxKeyField, lang), text: $newAppKey)
-                    .textFieldStyle(.roundedBorder)
+            let sortedKeys = model.fxConfig.appOverrides.keys.sorted()
+            if sortedKeys.isEmpty {
+                Text(L10n.text(.fxNoOverrides, lang))
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(sortedKeys, id: \.self) { key in
+                    if let ov = model.fxConfig.appOverrides[key] {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(key)
+                                    .fontWeight(.medium)
+                                let uLabel = L10n.fxUpscaler(ov.upscaler ?? model.fxConfig.upscaler, lang)
+                                let fLabel = L10n.fxFrameGen(ov.framegen ?? model.fxConfig.framegen, lang)
+                                let pSuffix = ov.pluginId.map { L10n.format(.fxPluginSummarySuffix, lang, $0) } ?? ""
+                                Text(L10n.format(.fxUpscalerSummary, lang, uLabel, fLabel, pSuffix))
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(L10n.text(.fxRemoveOverride, lang), role: .destructive) {
+                                model.removeFXAppOverride(appKey: key)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(model.isBusy)
+                        }
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button {
+                    newAppKey = ""
+                    newAppUpscaler = .auto
+                    newAppFrameGen = .auto
+                    newAppPluginId = ""
+                    showNewOverrideSheet = true
+                } label: {
+                    Label(L10n.text(.fxAddOverride, lang), systemImage: "plus")
+                }
+                .disabled(model.isBusy)
+            }
+        } header: {
+            Text(L10n.text(.fxOverridesSection, lang))
+        }
+    }
+
+    private var newOverrideSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.text(.fxAddOverrideTitle, lang))
+                .font(.title3.weight(.semibold))
+
+            Form {
+                TextField(L10n.text(.fxOverrideApp, lang), text: $newAppKey, prompt: Text(L10n.text(.fxKeyField, lang)))
+
                 Picker(L10n.text(.fxUpscaler, lang), selection: $newAppUpscaler) {
-                    ForEach(upscalerChoices, id: \.self) { u in
+                    ForEach(overrideUpscalerChoices, id: \.self) { u in
                         Text(L10n.fxUpscaler(u, lang)).tag(u)
                     }
                 }
-                .labelsHidden()
-                .frame(width: 110)
 
                 Picker(L10n.text(.fxFrameGeneration, lang), selection: $newAppFrameGen) {
                     ForEach(FXFrameGenBackend.allCases, id: \.self) { f in
                         Text(L10n.fxFrameGen(f, lang)).tag(f)
                     }
                 }
-                .labelsHidden()
-                .frame(width: 155)
 
+                if newAppFrameGen == .plugin && !model.installedFXPlugins.isEmpty {
+                    Picker(L10n.text(.fxOverridePlugin, lang), selection: $newAppPluginId) {
+                        Text(L10n.text(.fxUseGlobalFirst, lang)).tag("")
+                        ForEach(model.installedFXPlugins) { plugin in
+                            Text(plugin.manifest.displayName).tag(plugin.manifest.pluginId)
+                        }
+                    }
+                    .help(L10n.text(.fxUseGlobalFirstNote, lang))
+                }
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button(L10n.text(.commonCancel, lang)) {
+                    showNewOverrideSheet = false
+                }
+                .keyboardShortcut(.cancelAction)
                 Button(L10n.text(.fxSaveOverride, lang)) {
                     let pid = newAppFrameGen == .plugin
                         ? (newAppPluginId.isEmpty ? model.installedFXPlugins.first?.manifest.pluginId : newAppPluginId)
@@ -336,50 +397,15 @@ struct MetalFXPluginsView: View {
                         pluginId: pid
                     )
                     newAppKey = ""
+                    showNewOverrideSheet = false
                 }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
                 .disabled(model.isBusy || newAppKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-
-            if newAppFrameGen == .plugin && !model.installedFXPlugins.isEmpty {
-                Picker(L10n.text(.fxOverridePlugin, lang), selection: $newAppPluginId) {
-                    Text(L10n.text(.fxUseGlobalFirst, lang)).tag("")
-                    ForEach(model.installedFXPlugins) { plugin in
-                        Text(plugin.manifest.displayName).tag(plugin.manifest.pluginId)
-                    }
-                }
-            }
-
-            let sortedKeys = model.fxConfig.appOverrides.keys.sorted()
-            if sortedKeys.isEmpty {
-                Text(L10n.text(.fxNoOverrides, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            } else {
-                ForEach(sortedKeys, id: \.self) { key in
-                    if let ov = model.fxConfig.appOverrides[key] {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(key)
-                                    .font(.subheadline).bold()
-                                let uLabel = L10n.fxUpscaler(ov.upscaler ?? model.fxConfig.upscaler, lang)
-                                let fLabel = L10n.fxFrameGen(ov.framegen ?? model.fxConfig.framegen, lang)
-                                let pSuffix = ov.pluginId.map { L10n.format(.fxPluginSummarySuffix, lang, $0) } ?? ""
-                                Text(L10n.format(.fxUpscalerSummary, lang, uLabel, fLabel, pSuffix))
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            Button(L10n.text(.fxRemoveOverride, lang), role: .destructive) {
-                                model.removeFXAppOverride(appKey: key)
-                            }
-                            .disabled(model.isBusy)
-                        }
-                    }
-                }
-            }
-        } header: {
-            Text(L10n.text(.fxOverridesSection, lang))
         }
+        .padding(20)
+        .frame(width: 480)
     }
 
     // MARK: - External plugins
@@ -397,8 +423,7 @@ struct MetalFXPluginsView: View {
 
             if model.installedFXPlugins.isEmpty {
                 Text(L10n.text(.fxNoPlugins, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             } else {
                 ForEach(model.installedFXPlugins) { plugin in
                     pluginCard(plugin)
@@ -419,8 +444,7 @@ struct MetalFXPluginsView: View {
                     Text("\(plugin.manifest.displayName) v\(plugin.manifest.version)")
                         .font(.headline)
                     Text(plugin.manifest.vendor)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 compatibilityBadgeView(plugin.signature.compatibilityBadge)
@@ -431,16 +455,17 @@ struct MetalFXPluginsView: View {
                     Badge(text: capLabel(cap), color: .accentColor)
                 }
                 if plugin.hasQuarantine {
-                    Badge(text: L10n.text(.fxQuarantined, lang), color: .red)
+                    Badge(text: L10n.text(.fxQuarantined, lang), color: .red, systemImage: "exclamationmark.shield.fill")
                 }
             }
 
             if let p = probe {
-                Text(p.ok
-                     ? L10n.text(.fxPluginVerified, lang)
-                     : L10n.format(.fxPluginCheckFailed, lang, p.error ?? L10n.text(.commonUnknown, lang)))
-                    .font(.caption)
-                    .foregroundColor(p.ok ? .green : .red)
+                StatusMessage(
+                    text: p.ok
+                        ? L10n.text(.fxPluginVerified, lang)
+                        : L10n.format(.fxPluginCheckFailed, lang, p.error ?? L10n.text(.commonUnknown, lang)),
+                    failed: !p.ok
+                )
             }
 
             DisclosureGroup(L10n.text(.fxSigningDetails, lang)) {
@@ -452,24 +477,23 @@ struct MetalFXPluginsView: View {
                         Text(L10n.format(.fxPluginFeatures, lang, String(p.requiredHostFeatures, radix: 16)))
                     }
                 }
-                .font(.system(.caption, design: .monospaced))
-                .foregroundColor(.secondary)
+                .font(.system(.callout, design: .monospaced))
+                .foregroundStyle(.secondary)
                 .textSelection(.enabled)
                 .padding(.top, 2)
             }
-            .font(.caption)
 
             HStack {
-                Button(L10n.text(.fxCheckPlugin, lang)) {
-                    model.reprobeFXPlugin(plugin)
-                }
-                .disabled(model.isBusy)
-
+                Spacer()
                 Button(L10n.text(.fxRemovePlugin, lang), role: .destructive) {
                     model.removeFXPlugin(plugin)
                 }
                 .disabled(model.isBusy)
-                Spacer()
+
+                Button(L10n.text(.fxCheckPlugin, lang)) {
+                    model.reprobeFXPlugin(plugin)
+                }
+                .disabled(model.isBusy)
             }
         }
         .padding(.vertical, 4)
@@ -477,20 +501,21 @@ struct MetalFXPluginsView: View {
 
     private func compatibilityBadgeView(_ badge: FXPluginCompatibilityBadge) -> some View {
         let isAllApps = (badge == .allAppsAMFIAnchor)
-        return Text(badge.rawValue)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background((isAllApps ? Color.green : Color.orange).opacity(0.16))
-            .foregroundColor(isAllApps ? .green : .orange)
-            .cornerRadius(5)
+        return Badge(text: compatibilityLabel(badge), color: isAllApps ? .green : .orange)
+    }
+
+    private func compatibilityLabel(_ badge: FXPluginCompatibilityBadge) -> String {
+        switch badge {
+        case .allAppsAMFIAnchor: return L10n.text(.fxCompatAllApps, lang)
+        case .nonLVAppsOnly: return L10n.text(.fxCompatNonLV, lang)
+        }
     }
 
     private func capLabel(_ cap: String) -> String {
         switch cap {
-        case "engine_assisted": return "Engine-Assisted"
-        case "color_only": return "Color-Only (AFMF)"
-        case "multi_frame": return "Multi-Frame"
+        case "engine_assisted": return L10n.text(.fxCapEngineAssisted, lang)
+        case "color_only": return L10n.text(.fxCapColorOnly, lang)
+        case "multi_frame": return L10n.text(.fxCapMultiFrame, lang)
         case "fp16_hdr": return "FP16 HDR"
         case "bgra8_sdr": return "BGRA8 SDR"
         case "bgr10a2_hdr10": return "BGR10A2 HDR10"
@@ -503,40 +528,50 @@ struct MetalFXPluginsView: View {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.shield.fill")
                     .font(.title2)
-                    .foregroundColor(.orange)
+                    .foregroundStyle(.orange)
                 Text(L10n.text(.fxTrustTitle, lang))
-                    .font(.title3).bold()
+                    .font(.title3.weight(.semibold))
             }
 
             Text(L10n.text(.fxTrustBody, lang))
-                .font(.callout)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(L10n.format(.fxTrustSource, lang, inspection.sourcePath))
-                    .font(.caption).textSelection(.enabled)
-                Text(L10n.format(.fxPluginSha, lang, inspection.sha256))
-                    .font(.caption.monospaced()).textSelection(.enabled)
-                Text(L10n.format(.fxTrustIdentity, lang, inspection.signature.authority))
-                    .font(.caption)
-                Text(L10n.format(.fxTrustCompatibility, lang, inspection.signature.compatibilityBadge.rawValue))
-                    .font(.caption)
-                Text(L10n.format(.fxTrustBinary, lang, inspection.machO.detail))
-                    .font(.caption)
+            Form {
+                LabeledContent(L10n.text(.fxTrustSource, lang)) {
+                    Text(inspection.sourcePath)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                LabeledContent("SHA-256") {
+                    Text(inspection.sha256)
+                        .font(.system(.callout, design: .monospaced))
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                }
+                LabeledContent(L10n.text(.fxTrustIdentity, lang)) {
+                    Text(inspection.signature.authority)
+                }
+                LabeledContent(L10n.text(.fxTrustCompatibility, lang)) {
+                    Text(compatibilityLabel(inspection.signature.compatibilityBadge))
+                }
+                LabeledContent(L10n.text(.fxTrustBinary, lang)) {
+                    Text(inspection.machO.detail)
+                }
             }
-            .padding(10)
-            .background(Color.secondary.opacity(0.08))
-            .cornerRadius(8)
+            .formStyle(.grouped)
+            .frame(minHeight: 220)
 
             Text(L10n.text(.fxTrustNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
+                .font(.callout)
+                .foregroundStyle(.secondary)
 
             HStack {
                 Spacer()
                 Button(L10n.text(.commonCancel, lang)) {
                     model.cancelQuarantineConfirmation()
                 }
+                .keyboardShortcut(.cancelAction)
                 Button(L10n.text(.fxTrustInstall, lang)) {
                     model.confirmTrustAndInstallQuarantinedPlugin()
                 }
@@ -544,7 +579,7 @@ struct MetalFXPluginsView: View {
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(width: 560)
     }
 
     private func pickPluginPanel() {

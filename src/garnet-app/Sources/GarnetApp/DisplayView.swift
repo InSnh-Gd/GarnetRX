@@ -10,25 +10,27 @@ import GarnetCore
 /// plist rewrite never hides inside this page.
 struct DisplayView: View {
     @ObservedObject var model: GarnetAppModel
+    /// Live reference white chosen on this page. Kept apart from `displayOptions` so adjusting the
+    /// live value never marks the OpenCore boot flags as unsaved.
+    @State private var liveRefWhiteNits: Int?
+
+    private static let refWhitePresets = [0, 250, 300, 350, 400, 500]
+    private static let customPresetTag = -1
 
     private var lang: ResolvedAppLanguage { model.resolvedLanguage }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            PageHeader(title: L10n.text(.dispTitle, lang)) {
-                Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
-                    .disabled(model.isBusy)
-            }
-            Divider()
+    private var effectiveLiveNits: Int {
+        liveRefWhiteNits ?? model.displayOptions.hdrRefWhiteNits
+    }
 
-            Form {
-                rotationSection
-                hdrSection
-                bootFlagsSection
-            }
-            .formStyle(.grouped)
-            .onAppear { model.refreshOnlineDisplays() }
+    var body: some View {
+        Form {
+            rotationSection
+            hdrSection
+            bootFlagsSection
         }
+        .formStyle(.grouped)
+        .onAppear { model.refreshOnlineDisplays() }
     }
 
     // MARK: - Rotation
@@ -38,8 +40,7 @@ struct DisplayView: View {
             if model.onlineDisplays.isEmpty {
                 HStack {
                     Text(L10n.text(.dispNoDisplays, lang))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                     Spacer()
                     Button(L10n.text(.dispRefreshDisplays, lang)) { model.refreshOnlineDisplays() }
                         .controlSize(.small)
@@ -67,6 +68,14 @@ struct DisplayView: View {
                 .pickerStyle(.segmented)
 
                 HStack(spacing: 10) {
+                    StatusMessage(
+                        text: model.displayRotationMessage,
+                        failed: model.displayRotationFailed,
+                        inProgress: model.isRotatingDisplay
+                    )
+                    Spacer()
+                    Button(L10n.text(.dispRefreshDisplays, lang)) { model.refreshOnlineDisplays() }
+                        .disabled(model.isRotatingDisplay)
                     Button {
                         guard let selected = selectedDisplay else { return }
                         model.rotateDisplay(selected, to: model.displayRotationAngle)
@@ -75,22 +84,7 @@ struct DisplayView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.isBusy || model.isRotatingDisplay || selectedDisplay == nil || !(selectedDisplay?.canRotate ?? false))
-
-                    if model.isRotatingDisplay {
-                        ProgressView().controlSize(.small)
-                    }
-
-                    Button(L10n.text(.dispRefreshDisplays, lang)) { model.refreshOnlineDisplays() }
-                        .disabled(model.isRotatingDisplay)
-
-                    Spacer()
-                }
-
-                if !model.displayRotationMessage.isEmpty {
-                    Text(model.displayRotationMessage)
-                        .font(.caption)
-                        .foregroundColor(model.displayRotationFailed ? .red : .green)
-                        .textSelection(.enabled)
+                    .help(L10n.text(.dispRotationNote, lang))
                 }
             }
         } header: {
@@ -120,70 +114,67 @@ struct DisplayView: View {
 
     private var hdrSection: some View {
         Section {
-            HStack {
-                Text(L10n.text(.dispHdrTitle, lang))
-                Spacer()
-                Text(model.displayOptions.hdrRefWhiteNits == 0
-                     ? L10n.text(.dispAutoNits, lang)
-                     : L10n.format(.dispNits, lang, model.displayOptions.hdrRefWhiteNits))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+            Picker(L10n.text(.dispHdrPreset, lang), selection: Binding<Int>(
+                get: {
+                    Self.refWhitePresets.contains(effectiveLiveNits) ? effectiveLiveNits : Self.customPresetTag
+                },
+                set: { preset in
+                    guard preset != Self.customPresetTag else { return }
+                    liveRefWhiteNits = preset
+                }
+            )) {
+                ForEach(Self.refWhitePresets, id: \.self) { preset in
+                    Text(preset == 0 ? L10n.text(.dispAutoShort, lang) : "\(preset)").tag(preset)
+                }
+                if !Self.refWhitePresets.contains(effectiveLiveNits) {
+                    Text(L10n.text(.dispCustomNits, lang)).tag(Self.customPresetTag)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            LabeledContent(L10n.text(.dispHdrCurrent, lang)) {
+                HStack(spacing: 10) {
+                    Slider(
+                        value: Binding<Double>(
+                            get: {
+                                let cur = effectiveLiveNits
+                                return Double(cur == 0 ? GarnetHdrRefWhiteControl.defaultNits : cur)
+                            },
+                            set: { raw in
+                                let snapped = Int((raw / 5.0).rounded()) * 5
+                                liveRefWhiteNits = (abs(snapped - GarnetHdrRefWhiteControl.defaultNits) <= 3)
+                                    ? 0
+                                    : GarnetHdrRefWhiteControl.normalizeBootArgNits(snapped)
+                            }
+                        ),
+                        in: Double(GarnetHdrRefWhiteControl.minNits)...Double(GarnetHdrRefWhiteControl.maxNits),
+                        step: 5
+                    )
+                    Text(effectiveLiveNits == 0
+                         ? L10n.text(.dispAutoNits, lang)
+                         : L10n.format(.dispNits, lang, effectiveLiveNits))
+                        .font(.system(.body, design: .monospaced))
+                        .frame(minWidth: 110, alignment: .trailing)
+                }
             }
 
-            HStack(spacing: 6) {
-                ForEach([0, 250, 300, 350, 400, 500], id: \.self) { preset in
-                    Button(preset == 0 ? L10n.text(.dispAutoShort, lang) : "\(preset)") {
-                        model.displayOptions.hdrRefWhiteNits = preset
-                        model.markDisplayOptionsEdited()
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(model.displayOptions.hdrRefWhiteNits == preset ? .accentColor : .secondary)
-                    .controlSize(.small)
+            HStack(spacing: 10) {
+                if let liveErr = model.hdrRefWhiteLiveError {
+                    StatusMessage(text: liveErr, failed: true)
+                } else if let liveMsg = model.hdrRefWhiteLiveMessage {
+                    StatusMessage(text: liveMsg)
                 }
                 Spacer()
                 Button(L10n.text(.dispApplyLive, lang)) {
-                    model.applyHdrRefWhiteLive(nits: model.displayOptions.hdrRefWhiteNits)
+                    model.applyHdrRefWhiteLive(nits: effectiveLiveNits)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
                 .disabled(model.isBusy)
-            }
-
-            Slider(
-                value: Binding<Double>(
-                    get: {
-                        let cur = model.displayOptions.hdrRefWhiteNits
-                        return Double(cur == 0 ? GarnetHdrRefWhiteControl.defaultNits : cur)
-                    },
-                    set: { raw in
-                        let snapped = Int((raw / 5.0).rounded()) * 5
-                        let normalized = (abs(snapped - GarnetHdrRefWhiteControl.defaultNits) <= 3)
-                            ? 0
-                            : GarnetHdrRefWhiteControl.normalizeBootArgNits(snapped)
-                        model.displayOptions.hdrRefWhiteNits = normalized
-                        model.markDisplayOptionsEdited()
-                    }
-                ),
-                in: Double(GarnetHdrRefWhiteControl.minNits)...Double(GarnetHdrRefWhiteControl.maxNits),
-                step: 5
-            )
-
-            Text(L10n.text(.dispHdrNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            if let liveMsg = model.hdrRefWhiteLiveMessage {
-                Text(liveMsg)
-                    .font(.caption)
-                    .foregroundColor(.green)
-            }
-            if let liveErr = model.hdrRefWhiteLiveError {
-                Text(liveErr)
-                    .font(.caption)
-                    .foregroundColor(.red)
             }
         } header: {
             Text(L10n.text(.dispHdrTitle, lang))
+        } footer: {
+            Text(L10n.text(.dispHdrNote, lang))
         }
     }
 
@@ -194,19 +185,19 @@ struct DisplayView: View {
             if let st = model.runtimeStatus {
                 LabeledContent(L10n.text(.dispConnectedDisplays, lang)) {
                     Text(st.multiDisplay.summary)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
             }
 
-            Text(L10n.text(.dispBootFlagsNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            Button {
-                model.selectedSection = .opencore
-            } label: {
-                Label(L10n.text(.dispOpenBootFlags, lang), systemImage: "checklist")
+            HStack {
+                Text(L10n.text(.dispBootFlagsNote, lang))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    model.selectedSection = .opencore
+                } label: {
+                    Label(L10n.text(.dispOpenBootFlags, lang), systemImage: "checklist")
+                }
             }
         } header: {
             Text(L10n.text(.dispBootFlagsTitle, lang))

@@ -7,10 +7,13 @@ import GarnetCore
 
 @main
 @MainActor
-final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate {
+final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NSToolbarItemValidation, NSMenuItemValidation {
     private var window: NSWindow?
     private var splitViewController: NSSplitViewController?
+    private var refreshToolbarItem: NSToolbarItem?
     private let model = GarnetAppModel()
+
+    private static let refreshItemIdentifier = NSToolbarItem.Identifier("GarnetRefresh")
 
     static func main() {
         let app = NSApplication.shared
@@ -23,9 +26,14 @@ final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegat
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.onLanguageChange = { [weak self] in
             self?.buildMainMenu()
+            self?.updateWindowChrome()
+        }
+        model.onChromeStateChange = { [weak self] in
+            self?.updateWindowChrome()
         }
         buildMainMenu()
         showMainWindow()
+        updateWindowChrome()
         NSApp.activate()
         model.refreshAll()
     }
@@ -80,11 +88,62 @@ final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegat
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator]
+        [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, Self.refreshItemIdentifier]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator]
+        [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, Self.refreshItemIdentifier]
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        guard itemIdentifier == Self.refreshItemIdentifier else { return nil }
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
+        item.isBordered = true
+        item.target = self
+        item.action = #selector(refreshFromChrome(_:))
+        refreshToolbarItem = item
+        applyRefreshItemTitles()
+        return item
+    }
+
+    func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+        guard item.itemIdentifier == Self.refreshItemIdentifier else { return true }
+        return !model.isBusy
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(refreshFromChrome(_:)) {
+            return !model.isBusy
+        }
+        return true
+    }
+
+    /// One refresh entry point for every page: toolbar button and View > Refresh (Command-R).
+    @objc private func refreshFromChrome(_ sender: Any?) {
+        model.refreshAll()
+    }
+
+    private func applyRefreshItemTitles() {
+        let title = L10n.text(.commonRefresh, model.resolvedLanguage)
+        refreshToolbarItem?.label = title
+        refreshToolbarItem?.paletteLabel = title
+        refreshToolbarItem?.toolTip = title
+    }
+
+    /// The window title names the selected page and the subtitle carries the driver state, so
+    /// pages do not repeat a title row inside their content.
+    private func updateWindowChrome() {
+        guard let window else { return }
+        let section = model.selectedSection ?? .install
+        window.title = L10n.text(section.titleKey, model.resolvedLanguage)
+        window.subtitle = model.windowSubtitle
+        applyRefreshItemTitles()
+        window.toolbar?.validateVisibleItems()
     }
 
     private func buildMainMenu() {
@@ -115,6 +174,9 @@ final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegat
 
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: L10n.text(.menuView, lang))
+        let refreshItem = viewMenu.addItem(withTitle: L10n.text(.commonRefresh, lang), action: #selector(refreshFromChrome(_:)), keyEquivalent: "r")
+        refreshItem.target = self
+        viewMenu.addItem(.separator())
         let toggleItem = viewMenu.addItem(withTitle: L10n.text(.menuToggleSidebar, lang), action: #selector(NSSplitViewController.toggleSidebar(_:)), keyEquivalent: "s")
         toggleItem.keyEquivalentModifierMask = [.command, .control]
         viewMenu.addItem(.separator())
@@ -298,7 +360,9 @@ extension AppLanguagePreference {
 
 @MainActor
 final class GarnetAppModel: ObservableObject {
-    @Published var selectedSection: GarnetSection? = .install
+    @Published var selectedSection: GarnetSection? = .install {
+        didSet { onChromeStateChange?() }
+    }
     @Published private(set) var languagePreference: AppLanguagePreference = AppLanguagePreference.load() {
         didSet {
             guard languagePreference != oldValue else { return }
@@ -308,6 +372,21 @@ final class GarnetAppModel: ObservableObject {
     }
     /// Called after the language preference changes so the AppKit main menu can rebuild its titles.
     var onLanguageChange: (() -> Void)?
+    /// Called when the window title or subtitle inputs (selected page, driver status) change.
+    var onChromeStateChange: (() -> Void)?
+
+    /// Window subtitle: driver state and version, or empty until the first status read finishes.
+    var windowSubtitle: String {
+        guard let st = runtimeStatus else { return "" }
+        let state = st.driverAttached
+            ? t(.ovDriverRunning)
+            : (st.driverLoaded ? t(.ovDriverParked) : t(.commonNotLoaded))
+        let base = t(.winDriverStatus, state)
+        if let ver = st.loadedDriverVersion ?? st.installedVersion, !ver.isEmpty {
+            return "\(base) · \(ver)"
+        }
+        return base
+    }
 
     var resolvedLanguage: ResolvedAppLanguage { languagePreference.resolve() }
 
@@ -319,7 +398,9 @@ final class GarnetAppModel: ObservableObject {
     @Published var verifiedPayload: VerifiedPayloadInfo?
     @Published var payloadError: String?
     @Published var preflight: PreflightReport?
-    @Published var runtimeStatus: RuntimeStatusReport?
+    @Published var runtimeStatus: RuntimeStatusReport? {
+        didSet { onChromeStateChange?() }
+    }
     @Published var videoSelfcheckReport: HardwareVideoSelfcheckReport?
     @Published var isRunningVideoSelfcheck: Bool = false
     @Published var mediaExtensionActionMessage: String = ""
@@ -372,7 +453,9 @@ final class GarnetAppModel: ObservableObject {
     @Published var sipActionFailed: Bool = false
     @Published var allowExperimentalNavi48: Bool = false
     @Published var removeDenylistOnUninstall: Bool = false
-    @Published var isBusy: Bool = false
+    @Published var isBusy: Bool = false {
+        didSet { onChromeStateChange?() }
+    }
     @Published var actionLog: String = ""
     @Published var isExportingDiag: Bool = false
     @Published var diagExportMessage: String = ""

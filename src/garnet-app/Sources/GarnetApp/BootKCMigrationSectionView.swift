@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 import GarnetCore
 #endif
 
-/// Three reboot-verified steps from legacy AuxKC to Full SIP Pure BootKC.
+/// Three reboot-verified steps from legacy AuxKC to Full SIP (BootKC).
 struct BootKCMigrationSectionView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var showResetConfirm: Bool = false
@@ -18,83 +18,107 @@ struct BootKCMigrationSectionView: View {
 
     var body: some View {
         Section {
-            Text(L10n.text(.migIntro, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
-
             if let st = model.bootKCMigrationStatus {
                 statusHeader(st)
 
                 if let err = st.stateLoadError {
                     Label(L10n.format(.migStateFileError, lang, err), systemImage: "xmark.octagon.fill")
-                        .font(.caption)
-                        .foregroundColor(.red)
+                        .font(.callout)
+                        .foregroundStyle(.red)
                 }
 
                 if let d24Warn = st.darwin24Warning {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label(L10n.text(.migDarwinNotice, lang), systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption).bold()
-                            .foregroundColor(.orange)
-                        Text(d24Warn)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(8)
-                    .background(Color.orange.opacity(0.10))
-                    .cornerRadius(6)
+                    GarnetCallout(kind: .warning, title: L10n.text(.migDarwinNotice, lang), message: d24Warn)
                 }
 
-                liveStateGrid(st)
+                LabeledContent(L10n.text(.migNextAction, lang)) {
+                    Text(st.nextActionSummary)
+                        .foregroundStyle(nextActionColor(st.nextAction))
+                        .multilineTextAlignment(.trailing)
+                }
+                LabeledContent(L10n.text(.migLiveSIP, lang)) {
+                    Text(sipSummary(st))
+                        .font(.system(.body, design: .monospaced))
+                }
+
                 stepRows(st)
+
+                DisclosureGroup(L10n.text(.migRollbackDetails, lang), isExpanded: $showRollbackDetails) {
+                    LabeledContent(L10n.text(.migBootKCLateBind, lang)) {
+                        Text(st.liveVerification.bootKCLateBindStatus)
+                            .font(.system(.callout, design: .monospaced))
+                            .foregroundStyle(st.liveVerification.isBootKCArmed ? Color.green : Color.secondary)
+                    }
+                    .help(L10n.text(.migBootKCLateBindHelp, lang))
+                    LabeledContent(L10n.text(.migAccel, lang)) {
+                        Text(st.liveVerification.accelVerdict)
+                            .font(.system(.callout, design: .monospaced))
+                            .foregroundStyle(st.liveVerification.isAccelArmed ? Color.green : Color.secondary)
+                    }
+                    LabeledContent(L10n.text(.migTier, lang)) {
+                        Text(st.liveVerification.garnetTier)
+                            .font(.system(.callout, design: .monospaced))
+                            .foregroundStyle(st.liveVerification.isTierFull ? Color.green : Color.secondary)
+                    }
+                    LabeledContent(L10n.text(.migLegacyAuxKC, lang)) {
+                        Text(
+                            st.liveVerification.legacyAuxKCPresent
+                                ? (st.legacyAuxKCPathsPresent.count == 1
+                                    ? L10n.text(.migPresentPathsOne, lang)
+                                    : L10n.format(.migPresentPathsMany, lang, st.legacyAuxKCPathsPresent.count))
+                                : L10n.text(.migClean, lang)
+                        )
+                        .foregroundStyle(st.liveVerification.legacyAuxKCPresent ? Color.orange : Color.green)
+                    }
+                    LabeledContent(L10n.text(.migESPRecovery, lang)) {
+                        Text(espRecoveryLabel(st.espRecovery))
+                            .foregroundStyle(espRecoveryColor(st.espRecovery))
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(st.rollbackGuidance)
+                        Text(L10n.format(.migStateFile, lang, st.stateFilePath))
+                            .font(.system(.callout, design: .monospaced))
+                        Text(L10n.format(.migTargetConfig, lang, st.configPath ?? L10n.text(.migTargetNotMounted, lang)))
+                            .font(.system(.callout, design: .monospaced))
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .padding(.top, 4)
+                }
 
                 if st.state != .notStarted {
                     HStack {
+                        Spacer()
                         Button(L10n.text(.migReset, lang), role: .destructive) {
                             showResetConfirm = true
                         }
                         .controlSize(.small)
                         .disabled(model.isBusy)
-                        Spacer()
                     }
                 }
-
-                DisclosureGroup(L10n.text(.migRollbackDetails, lang), isExpanded: $showRollbackDetails) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(st.rollbackGuidance)
-                        Text(L10n.format(.migStateFile, lang, st.stateFilePath))
-                            .font(.system(.caption, design: .monospaced))
-                        Text(L10n.format(.migTargetConfig, lang, st.configPath ?? L10n.text(.migTargetNotMounted, lang)))
-                            .font(.system(.caption, design: .monospaced))
-                    }
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .textSelection(.enabled)
-                    .padding(.top, 4)
-                }
-                .font(.caption)
             } else {
                 HStack(spacing: 8) {
                     Text(L10n.text(.migUnavailable, lang))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
+                    Spacer()
                     Button(L10n.text(.commonRefresh, lang)) {
                         model.refreshBootKCMigrationStatus()
                     }
                     .controlSize(.small)
                     .disabled(model.isBusy)
-                    Spacer()
                 }
             }
 
-            if !model.bootKCMigrationMessage.isEmpty {
-                Text(model.bootKCMigrationMessage)
-                    .font(.caption)
-                    .foregroundColor(model.bootKCMigrationFailed ? .red : .green)
-                    .textSelection(.enabled)
-            }
+            StatusMessage(
+                text: model.bootKCMigrationMessage,
+                failed: model.bootKCMigrationFailed,
+                inProgress: model.isBusy && !model.bootKCMigrationFailed
+            )
         } header: {
             Text(L10n.text(.migSection, lang))
+        } footer: {
+            Text(L10n.text(.migIntro, lang))
         }
         .confirmationDialog(
             L10n.text(.migResetTitle, lang),
@@ -114,11 +138,10 @@ struct BootKCMigrationSectionView: View {
 
     private func statusHeader(_ st: BootKCMigrationHostStatus) -> some View {
         HStack(spacing: 8) {
-            Badge(text: migrationStateLabel(st.state), color: migrationStateColor(st.state))
+            Badge(text: Self.stateLabel(st.state, lang), color: Self.stateColor(st.state))
 
             Text(st.macOSLabel ?? "Darwin \(st.darwinRelease)")
-                .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
 
             Spacer()
 
@@ -132,49 +155,20 @@ struct BootKCMigrationSectionView: View {
         }
     }
 
-    private func liveStateGrid(_ st: BootKCMigrationHostStatus) -> some View {
-        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-            GridRow {
-                Text(L10n.text(.migNextAction, lang)).bold()
-                Text(st.nextActionSummary)
-                    .foregroundColor(nextActionColor(st.nextAction))
-                    .gridCellColumns(3)
-            }
-            GridRow {
-                Text(L10n.text(.migBootKCLateBind, lang)).bold()
-                Text(st.liveVerification.bootKCLateBindStatus)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(st.liveVerification.isBootKCArmed ? .green : .secondary)
-                Text(L10n.text(.migAccel, lang)).bold()
-                Text(st.liveVerification.accelVerdict)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(st.liveVerification.isAccelArmed ? .green : .secondary)
-            }
-            GridRow {
-                Text(L10n.text(.migTier, lang)).bold()
-                Text(st.liveVerification.garnetTier)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(st.liveVerification.isTierFull ? .green : .secondary)
-                Text(L10n.text(.migLegacyAuxKC, lang)).bold()
-                Text(
-                    st.liveVerification.legacyAuxKCPresent
-                        ? (st.legacyAuxKCPathsPresent.count == 1
-                            ? L10n.text(.migPresentPathsOne, lang)
-                            : L10n.format(.migPresentPathsMany, lang, st.legacyAuxKCPathsPresent.count))
-                        : L10n.text(.migClean, lang)
-                )
-                .foregroundColor(st.liveVerification.legacyAuxKCPresent ? .orange : .green)
-            }
-            GridRow {
-                Text(L10n.text(.migLiveSIP, lang)).bold()
-                Text(sipSummary(st))
-                    .font(.system(.caption, design: .monospaced))
-                Text(L10n.text(.migESPRecovery, lang)).bold()
-                Text(espRecoveryLabel(st.espRecovery))
-                    .foregroundColor(espRecoveryColor(st.espRecovery))
-            }
+    private enum StepProgress {
+        case done, current, upcoming
+    }
+
+    private func stepProgress(_ step: Int, _ state: BootKCMigrationStepState) -> StepProgress {
+        let completedSteps: Int
+        switch state {
+        case .notStarted: completedSteps = 0
+        case .bootKCStagedPendingReboot: completedSteps = 1
+        case .legacyPurgedPendingReboot: completedSteps = 2
+        case .completed: completedSteps = 3
         }
-        .font(.caption)
+        if step <= completedSteps { return .done }
+        return step == completedSteps + 1 ? .current : .upcoming
     }
 
     private func stepRows(_ st: BootKCMigrationHostStatus) -> some View {
@@ -194,6 +188,7 @@ struct BootKCMigrationSectionView: View {
         return VStack(alignment: .leading, spacing: 8) {
             stepRow(
                 title: L10n.text(.migStepOneTitle, lang),
+                progress: stepProgress(1, st.state),
                 isNext: st.nextAction == .stageBootKC,
                 previewEnabled: canPreviewStage,
                 runEnabled: canPreviewStage,
@@ -212,6 +207,7 @@ struct BootKCMigrationSectionView: View {
 
             stepRow(
                 title: L10n.text(.migStepTwoTitle, lang),
+                progress: stepProgress(2, st.state),
                 isNext: st.nextAction == .verifyAndPurgeLegacy,
                 previewEnabled: canPreviewPurge,
                 runEnabled: canExecutePurge,
@@ -222,6 +218,7 @@ struct BootKCMigrationSectionView: View {
 
             stepRow(
                 title: L10n.text(.migStepThreeTitle, lang),
+                progress: stepProgress(3, st.state),
                 isNext: st.nextAction == .tightenFullSIP,
                 previewEnabled: canPreviewTighten,
                 runEnabled: canExecuteTighten,
@@ -238,11 +235,12 @@ struct BootKCMigrationSectionView: View {
                 }
             )
         }
-        .padding(.top, 2)
+        .padding(.vertical, 2)
     }
 
     private func stepRow(
         title: String,
+        progress: StepProgress,
         isNext: Bool,
         previewEnabled: Bool,
         runEnabled: Bool,
@@ -251,8 +249,12 @@ struct BootKCMigrationSectionView: View {
         onRun: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 8) {
+            Image(systemName: progressSymbol(progress))
+                .foregroundStyle(progressColor(progress))
+                .frame(width: 16)
             Text(title)
-                .font(.caption).bold()
+                .fontWeight(progress == .current ? .semibold : .regular)
+                .foregroundStyle(progress == .upcoming ? Color.secondary : Color.primary)
             Spacer()
             Button(L10n.text(.migPreview, lang), action: onPreview)
                 .controlSize(.small)
@@ -266,6 +268,22 @@ struct BootKCMigrationSectionView: View {
             } else {
                 runButton
             }
+        }
+    }
+
+    private func progressSymbol(_ progress: StepProgress) -> String {
+        switch progress {
+        case .done: return "checkmark.circle.fill"
+        case .current: return "circle.inset.filled"
+        case .upcoming: return "circle"
+        }
+    }
+
+    private func progressColor(_ progress: StepProgress) -> Color {
+        switch progress {
+        case .done: return .green
+        case .current: return .accentColor
+        case .upcoming: return .secondary
         }
     }
 
@@ -286,9 +304,9 @@ struct BootKCMigrationSectionView: View {
         }
     }
 
-    // MARK: - Labels
+    // MARK: - Labels (shared with the Install page status row)
 
-    private func migrationStateLabel(_ state: BootKCMigrationStepState) -> String {
+    static func stateLabel(_ state: BootKCMigrationStepState, _ lang: ResolvedAppLanguage) -> String {
         switch state {
         case .notStarted: return L10n.text(.migStateNotStarted, lang)
         case .bootKCStagedPendingReboot: return L10n.text(.migStateStaged, lang)
@@ -297,7 +315,7 @@ struct BootKCMigrationSectionView: View {
         }
     }
 
-    private func migrationStateColor(_ state: BootKCMigrationStepState) -> Color {
+    static func stateColor(_ state: BootKCMigrationStepState) -> Color {
         switch state {
         case .notStarted: return .secondary
         case .bootKCStagedPendingReboot: return .orange

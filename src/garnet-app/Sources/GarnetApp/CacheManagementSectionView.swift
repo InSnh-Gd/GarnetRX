@@ -16,41 +16,31 @@ struct CacheManagementSectionView: View {
     var body: some View {
         Section {
             if let st = model.cacheStatus {
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                    GridRow {
-                        Text(L10n.text(.cacheSize, lang)).bold()
-                        Text(CacheJanitor.formatByteCount(st.totalBytes))
-                            .font(.system(.caption, design: .monospaced))
-                        Text(L10n.text(.cacheBudget, lang)).bold()
-                        Text(L10n.format(.cacheBudgetValue, lang, CacheJanitor.formatByteCount(st.effectiveBudgetBytes), st.ttlDays))
-                            .font(.system(.caption, design: .monospaced))
-                    }
-                    GridRow {
-                        Text(L10n.text(.cacheReclaimable, lang)).bold()
-                        Text(CacheJanitor.formatByteCount(st.reclaimableBytes))
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundColor(st.reclaimableBytes > 0 ? .orange : .secondary)
-                        Text(L10n.text(.cacheFreeDisk, lang)).bold()
-                        if let free = st.freeDiskBytes {
-                            Text(st.lowDiskPressure
-                                 ? L10n.format(.cacheLowDisk, lang, CacheJanitor.formatByteCount(free))
-                                 : CacheJanitor.formatByteCount(free))
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundColor(st.lowDiskPressure ? .orange : .secondary)
-                        } else {
-                            Text(L10n.text(.commonUnavailable, lang))
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    GridRow {
-                        Text(L10n.text(.cacheAutoCleanup, lang)).bold()
-                        Text(janitorStatusLabel(st.janitor))
-                            .foregroundColor(janitorStatusColor(st.janitor))
-                            .gridCellColumns(3)
+                LabeledContent(L10n.text(.cacheSize, lang)) {
+                    Text(CacheJanitor.formatByteCount(st.totalBytes))
+                        .font(.system(.body, design: .monospaced))
+                }
+                LabeledContent(L10n.text(.cacheBudget, lang)) {
+                    Text(L10n.format(.cacheBudgetValue, lang, CacheJanitor.formatByteCount(st.effectiveBudgetBytes), st.ttlDays))
+                        .font(.system(.body, design: .monospaced))
+                }
+                LabeledContent(L10n.text(.cacheReclaimable, lang)) {
+                    Text(CacheJanitor.formatByteCount(st.reclaimableBytes))
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundStyle(st.reclaimableBytes > 0 ? Color.orange : Color.secondary)
+                }
+                LabeledContent(L10n.text(.cacheFreeDisk, lang)) {
+                    if let free = st.freeDiskBytes {
+                        Text(st.lowDiskPressure
+                             ? L10n.format(.cacheLowDisk, lang, CacheJanitor.formatByteCount(free))
+                             : CacheJanitor.formatByteCount(free))
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundStyle(st.lowDiskPressure ? Color.orange : Color.secondary)
+                    } else {
+                        Text(L10n.text(.commonUnavailable, lang))
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .font(.caption)
 
                 Toggle(
                     L10n.text(.cacheAutoToggle, lang),
@@ -64,11 +54,16 @@ struct CacheManagementSectionView: View {
                 .disabled(model.isRunningCacheAction)
                 .help(L10n.text(.cacheAutoNote, lang))
 
-                HStack(spacing: 12) {
-                    Button {
-                        model.pruneOldCaches()
-                    } label: {
-                        Label(L10n.text(.cacheRemoveOld, lang), systemImage: "scissors")
+                LabeledContent(L10n.text(.cacheAutoCleanup, lang)) {
+                    Text(janitorStatusLabel(st.janitor))
+                        .foregroundStyle(janitorStatusColor(st.janitor))
+                }
+
+                HStack(spacing: 10) {
+                    StatusMessage(text: model.cacheActionMessage, failed: model.cacheActionFailed, inProgress: model.isRunningCacheAction)
+                    Spacer()
+                    Button(L10n.text(.commonRefresh, lang)) {
+                        model.refreshCacheStatus()
                     }
                     .disabled(model.isRunningCacheAction)
 
@@ -78,42 +73,32 @@ struct CacheManagementSectionView: View {
                         Label(L10n.text(.cacheClearActive, lang), systemImage: "trash")
                     }
                     .disabled(model.isRunningCacheAction)
+                    .help(L10n.text(.cacheNote, lang))
 
-                    Button(L10n.text(.commonRefresh, lang)) {
-                        model.refreshCacheStatus()
+                    Button {
+                        model.pruneOldCaches()
+                    } label: {
+                        Label(L10n.text(.cacheRemoveOld, lang), systemImage: "scissors")
                     }
                     .disabled(model.isRunningCacheAction)
-
-                    if model.isRunningCacheAction {
-                        ProgressView().controlSize(.small)
-                    }
-                    Spacer()
                 }
             } else if model.isLoadingCacheStatus {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(L10n.text(.cacheChecking, lang))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
             } else {
                 HStack(spacing: 12) {
                     Text(L10n.text(.cacheUnavailable, lang))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
+                    Spacer()
                     Button(L10n.text(.commonRetry, lang)) {
                         model.refreshCacheStatus()
                     }
                     .disabled(model.isRunningCacheAction)
-                    Spacer()
                 }
-            }
-
-            if !model.cacheActionMessage.isEmpty {
-                Text(model.cacheActionMessage)
-                    .font(.caption)
-                    .foregroundColor(model.cacheActionFailed ? .red : .green)
-                    .textSelection(.enabled)
+                StatusMessage(text: model.cacheActionMessage, failed: model.cacheActionFailed, inProgress: model.isRunningCacheAction)
             }
         } header: {
             Text(L10n.text(.cacheSection, lang))
