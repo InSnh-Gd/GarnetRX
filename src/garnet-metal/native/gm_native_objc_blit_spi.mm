@@ -358,8 +358,11 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
     GarnetNativeIndirectCommandBuffer *buffer = [self gmIcb:icb range:range command:cmd];
     if (!buffer || !range.length) return;
     if ([buffer gmIsSparse]) {
-        [cmd gmRecordEncodeError:make_native_objc_error(
-            5, @"resetCommandsInBuffer: unsupported above 65536 commands")];
+        /* The commands live in host memory; reset them when the buffer executes. */
+        [cmd gmAppendExternalBatch:^NSError * _Nullable {
+            [buffer resetWithRange:range];
+            return nil;
+        }];
         return;
     }
     [cmd gmRetainInFlight:buffer];
@@ -380,9 +383,9 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
     GarnetNativeIndirectCommandBuffer *dst =
         [self gmIcb:destination range:NSMakeRange(destinationIndex, range.length) command:cmd];
     if (!dst || !range.length) return;
-    if ([src gmIsSparse] || [dst gmIsSparse]) {
+    if ([src gmIsSparse] || [dst gmIsSparse] || [src gmHasRecordedPatches]) {
         [cmd gmRecordEncodeError:make_native_objc_error(
-            5, @"copyIndirectCommandBuffer: unsupported above 65536 commands")];
+            5, @"copyIndirectCommandBuffer: unsupported for patch commands or above 65536 commands")];
         return;
     }
     if ([src gmSlotStrideBytes] != [dst gmSlotStrideBytes] ||

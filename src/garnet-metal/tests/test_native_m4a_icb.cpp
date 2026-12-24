@@ -8,11 +8,14 @@
  */
 #include "native/gm_native_icb.h"
 #include "native/gm_native_compute_bindings.h"
+#include "native/gm_native_gfx_icb.h"
+#include "icb_parity_scenario.h"
 #include "rdna4_emu_types.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <vector>
 
 namespace {
@@ -1329,7 +1332,7 @@ void test_descriptor_and_cpu_slot_validation() {
         EXPECT(!cr.icbStageTableSupported(), "ICB rejects tensor descriptors");
         cr.tensors.mask = 0u;
         cr.hasArgumentBuffer = true;
-        EXPECT(!cr.icbStageTableSupported(), "ICB rejects argument buffers");
+        EXPECT(cr.icbStageTableSupported(), "argument buffers are read from memory");
         cr.hasArgumentBuffer = false;
         cr.unsupported = true;
         EXPECT(!cr.icbStageTableSupported(), "ICB rejects unsupported resources");
@@ -1340,7 +1343,226 @@ void test_descriptor_and_cpu_slot_validation() {
 
 } // namespace
 
+/* Register writes and draw packets of a PM4 stream, last write wins. */
+std::map<uint32_t, std::vector<uint32_t>> pm4_effects(const uint32_t *dw, size_t count) {
+    std::map<uint32_t, std::vector<uint32_t>> out;
+    for (size_t i = 0; i + 1u < count;) {
+        const uint32_t header = dw[i];
+        const uint32_t op = (header >> 8) & 0xFFu, body = ((header >> 16) & 0x3FFFu) + 1u;
+        if ((header >> 30) != 3u || i + 1u + body > count) {
+            ++i;
+            continue;
+        }
+        const uint32_t *b = dw + i + 1u;
+        const uint32_t base = op == 0x69u || op == 0xB8u ? 0x28000u
+                              : op == 0x76u || op == 0xBAu ? 0xB000u
+                                                           : 0x30000u;
+        if (op == 0x69u || op == 0x76u || op == 0x79u || op == 0x7Au) {
+            for (uint32_t k = 1u; k < body; ++k)
+                out[base + ((b[0] & 0xFFFFu) + k - 1u) * 4u] = {b[k]};
+        } else if (op == 0xB8u || op == 0xBAu || op == 0xBEu) {
+            for (uint32_t k = 0u; k + 1u < body; k += 2u)
+                out[base + (b[k] & 0xFFFFu) * 4u] = {b[k + 1u]};
+        } else if (op == GM_NATIVE_PM4_OP_NUM_INSTANCES || op == GM_NATIVE_PM4_OP_INDEX_TYPE ||
+                   op == GM_NATIVE_PM4_OP_DRAW_INDEX_AUTO || op == GM_NATIVE_PM4_OP_DRAW_INDEX_2) {
+            out[op] = std::vector<uint32_t>(b, b + body);
+        }
+        i += 1u + body;
+    }
+    return out;
+}
+
+/* One command expanded from a slot must program what the same draw on the encoder does. */
+void test_expanded_slot_matches_normal_draw() {
+    using namespace gm::native;
+    gm_native_gpu_profile_t prof{};
+    gm_native_gpu_profile_from_geometry(&prof, GM_NATIVE_GC_12_0_0_NAVI44, 2u, 32u);
+
+    gm_native_gfx_pipeline_state_t pso = {};
+    pso.gs_code_va = 0x0000000140000000ull;
+    pso.ps_code_va = 0x0000000150000000ull;
+    pso.gs_rsrc1 = 0x11u;
+    pso.gs_rsrc2 = 0x22u;
+    pso.ps_rsrc1 = 0x33u;
+    pso.ps_rsrc2 = 0x44u;
+    pso.spi_shader_col_format = 0x4u;
+    pso.ge_cntl = 0x20080u;
+    gm_native_gfx_pso_pm4_chunk_t baked = {};
+    gm_native_gfx_bake_pipeline_pm4(&pso, nullptr, gm_native_pm4_pairs_enabled(), &baked);
+    gm_native_gfx_raster_state_t raster = {};
+    gm_native_gfx_depth_stencil_state_t ds = {};
+    gm_native_gfx_blend_state_t blends[8] = {};
+    blends[0].write_mask = 0xFu;
+
+    for (const bool indexed : {false, true}) {
+        std::vector<uint32_t> buf(4096);
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 0u);
+        EXPECT(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000160000000ull, 4096u),
+               "chain");
+        gm_native_gfx_encoder_t live;
+        gm_native_gfx_encoder_init(&live, &chain, nullptr, nullptr);
+        live.pass_color_enable_mask = 1u;
+        live.enable_shadow = false;
+
+        GfxIcbStateBlock block;
+        EXPECT(build_gfx_icb_state_block(live, pso, &baked, raster, ds, blends, block),
+               "state block");
+
+        NativeIcbRenderPsoMirror entry = make_valid_render_pso(false, 2u, 2u);
+        entry.flags = NATIVE_ICB_RPSO_VALID | NATIVE_ICB_RPSO_HAS_PS |
+                      (block.post_draw_bop ? NATIVE_ICB_RPSO_POST_DRAW_BOP : 0u);
+        entry.state_va = 0x0000000170000000ull;
+        entry.state_dw = block.state_dw;
+        entry.barrier_dw = block.barrier_dw;
+
+        NativeIcbDrawSlot slot{};
+        slot.kind = indexed ? 2u : 1u;
+        slot.primitive_type = 3u;
+        slot.flags = NATIVE_ICB_SLOT_FLAG_PIPELINE_SET;
+        slot.vertex_or_index_count = 6u;
+        slot.instance_count = 2u;
+        slot.first_vertex_or_index = indexed ? 0u : 4u;
+        slot.base_vertex = indexed ? -3 : 0;
+        slot.base_instance = 5u;
+        slot.max_index_count = indexed ? 6u : 0u;
+        slot.index_buffer_va = indexed ? 0x0000000200000000ull : 0ull;
+        slot.vertex_bind_mask = 0x7FFFFFFFu;
+        slot.fragment_bind_mask = 0x7FFFFFFFu;
+        for (uint32_t i = 0u; i < 31u; ++i) {
+            slot.vertex_buffer_vas[i] = 0x300000000ull + i * 256u;
+            slot.fragment_buffer_vas[i] = 0x400000000ull + i * 256u;
+        }
+
+        NativeIcbExpandPlanRequest req{};
+        req.direct_length = 1u;
+        req.max_commands = 1u;
+        req.pso_table_count = 1u;
+        req.allowed_cmd_mask = NATIVE_ICB_CMD_MASK_RENDER;
+        req.icb_slots_va = 0x100000000ull;
+        req.icb_slots_bytes = sizeof(slot);
+        req.pso_table_va = 0x110000000ull;
+        req.pso_table_bytes = sizeof(entry);
+        req.out_ib_base_va = 0x120000000ull;
+        req.out_ib_budget_bytes = 1u << 20;
+        req.zero_page_va = 0x140000000ull;
+        NativeIcbExpandDispatchPlan plan;
+        EXPECT(native_icb_plan_draw_expand(prof, req, plan) == NativeIcbStatus::Ok, "plan");
+        const NativeIcbReadFn read = [&](uint64_t va, uint32_t dwords) -> const uint32_t * {
+            const size_t at = static_cast<size_t>((va - entry.state_va) / 4u);
+            return at + dwords <= block.dwords.size() ? block.dwords.data() + at : nullptr;
+        };
+        std::vector<uint32_t> stages;
+        NativeIcbExpandResult res;
+        EXPECT(native_icb_expand_draw_ref(prof, plan.params, &slot, 1u, &entry, 1u, nullptr, read,
+                                          stages, res) == NativeIcbStatus::Ok &&
+                   res.active_cmds == 1u,
+               "expand");
+
+        /* The same draw on the encoder, with the user data of a normal draw. */
+        const size_t start = chain.chunks[0].len_dw;
+        EXPECT(gm_native_gfx_encoder_set_raster_state(&live, &raster) &&
+                   gm_native_gfx_encoder_set_depth_stencil_state(&live, &ds) &&
+                   gm_native_gfx_encoder_bind_baked_pipeline(&live, &pso, &baked) &&
+                   gm_native_gfx_encoder_set_blend_states(&live, blends, 1u),
+               "normal state");
+        uint32_t gs[16], ps[14];
+        std::memcpy(gs, entry.vs_ud, sizeof(gs));
+        std::memcpy(ps, entry.ps_ud, sizeof(ps));
+        gs[4] = indexed ? static_cast<uint32_t>(slot.base_vertex) : slot.first_vertex_or_index;
+        gs[5] = slot.base_instance;
+        for (uint32_t k = 0u; 8u + 2u * k < entry.vs_ud_count; ++k) {
+            const uint64_t va = slot.vertex_buffer_vas[entry.vs_inline_slot[k]];
+            gs[8u + 2u * k] = static_cast<uint32_t>(va);
+            gs[9u + 2u * k] = static_cast<uint32_t>(va >> 32);
+        }
+        for (uint32_t k = 0u; 4u + 2u * k < entry.ps_ud_count; ++k) {
+            const uint64_t va = slot.fragment_buffer_vas[entry.ps_inline_slot[k]];
+            ps[4u + 2u * k] = static_cast<uint32_t>(va);
+            ps[5u + 2u * k] = static_cast<uint32_t>(va >> 32);
+        }
+        EXPECT(gm_native_gfx_encoder_set_user_data_gs(&live, 0u, gs, entry.vs_ud_count) &&
+                   gm_native_gfx_encoder_set_user_data_ps(&live, 0u, ps, entry.ps_ud_count),
+               "normal user data");
+        EXPECT(indexed ? gm_native_gfx_encoder_set_prim_restart(&live, false, 0xFFFFFFFFu) &&
+                             gm_native_gfx_encoder_draw_indexed(
+                                 &live, 4u, 0u, slot.index_buffer_va, 6u, 6u, 2u, -3, 5u, nullptr)
+                       : gm_native_gfx_encoder_draw_auto(&live, 4u, 6u, 2u, 4u, 5u, nullptr),
+               "normal draw");
+        EXPECT(gm_native_gfx_encoder_flush_pending(&live), "flush");
+
+        const auto normal = pm4_effects(buf.data() + start, chain.chunks[0].len_dw - start);
+        const auto expanded = pm4_effects(res.chunks[0].dwords.data(), res.chunks[0].len_dw);
+        for (const auto &[key, value] : normal) {
+            const auto it = expanded.find(key);
+            if (it == expanded.end() || it->second != value)
+                std::fprintf(stderr, "indexed=%d differs at 0x%x: normal %x expanded %x\n", indexed,
+                             key, value[0], it == expanded.end() ? 0xDEADu : it->second[0]);
+        }
+        for (const auto &[key, value] : expanded) {
+            if (!normal.count(key))
+                std::fprintf(stderr, "indexed=%d only expanded 0x%x = %x\n", indexed, key, value[0]);
+        }
+        EXPECT(normal.size() > 20u, "the normal draw programs its registers");
+        EXPECT(normal == expanded, "expanded command programs the registers of a normal draw");
+    }
+    ++g_pass;
+}
+
+/* The GPU expander is held to the same digest by the compiler's test. */
+void test_render_expander_parity_digest() {
+    using namespace gm::native;
+    gm_native_gpu_profile_t prof{};
+    gm_native_gpu_profile_from_geometry(&prof, GM_NATIVE_GC_12_0_0_NAVI44, 2u, 32u);
+    uint64_t h = icb_parity::kDigestSeed;
+    for (uint32_t it = 0u; it < icb_parity::kIterations; ++it) {
+        const icb_parity::Case c = icb_parity::make_case(it);
+        static_assert(sizeof(NativeIcbRangeParams) == icb_parity::kParamsBytes);
+        static_assert(sizeof(NativeIcbDrawSlot) == icb_parity::kSlotBytes);
+        static_assert(sizeof(NativeIcbRenderPsoMirror) == icb_parity::kEntryBytes);
+        NativeIcbRangeParams params;
+        std::memcpy(&params, c.params.data(), sizeof(params));
+        std::vector<NativeIcbDrawSlot> slots(c.slots.size() / icb_parity::kSlotBytes);
+        std::memcpy(slots.data(), c.slots.data(), c.slots.size());
+        std::vector<NativeIcbRenderPsoMirror> psos(c.table.size() / icb_parity::kEntryBytes);
+        std::memcpy(psos.data(), c.table.data(), c.table.size());
+        NativeIcbIndirectRange range;
+        std::memcpy(&range, c.range.data(), sizeof(range));
+        const NativeIcbReadFn read = [&](uint64_t va, uint32_t dwords) -> const uint32_t * {
+            const std::vector<uint8_t> &block = va >= icb_parity::kTemplateVA ? c.templates : c.state;
+            const uint64_t base = va >= icb_parity::kTemplateVA ? icb_parity::kTemplateVA
+                                                                : icb_parity::kStateVA;
+            if (va < base || va - base + uint64_t(dwords) * 4u > block.size())
+                return nullptr;
+            return reinterpret_cast<const uint32_t *>(block.data() + (va - base));
+        };
+        std::vector<uint32_t> stages;
+        NativeIcbExpandResult result;
+        EXPECT(native_icb_expand_draw_ref(prof, params, slots.data(), slots.size(), psos.data(),
+                                          psos.size(), &range, read, stages, result) ==
+                   NativeIcbStatus::Ok,
+               "parity case expands");
+        std::vector<uint8_t> ib(c.ib_bytes, 0u), tables(c.stage_bytes, 0u);
+        for (size_t i = 0; i < result.chunks.size(); ++i) {
+            const size_t at = static_cast<size_t>(result.chunks[i].gpu_va - icb_parity::kIbVA);
+            const size_t bytes = result.chunks[i].len_dw * 4ull;
+            EXPECT(at + bytes <= ib.size(), "chunk inside the output buffer");
+            std::memcpy(ib.data() + at, result.chunks[i].dwords.data(), bytes);
+        }
+        EXPECT(stages.size() * 4u == tables.size(), "stage table size");
+        std::memcpy(tables.data(), stages.data(), tables.size());
+        h = icb_parity::digest(h, ib.data(), ib.size());
+        h = icb_parity::digest(h, tables.data(), tables.size());
+    }
+    if (h != icb_parity::kIcbParityDigest)
+        std::fprintf(stderr, "expander digest 0x%016llx\n", static_cast<unsigned long long>(h));
+    EXPECT(h == icb_parity::kIcbParityDigest, "CPU expander matches the parity digest");
+    ++g_pass;
+}
+
 int main() {
+    test_expanded_slot_matches_normal_draw();
+    test_render_expander_parity_digest();
     test_valid_compute_icb_slots();
     test_valid_render_icb_slots();
     test_empty_and_disabled_slots_clean_nops();

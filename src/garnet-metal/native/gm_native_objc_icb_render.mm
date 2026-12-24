@@ -28,6 +28,8 @@ using gm::native::NativeIcbDrawSlot;
 using gm::native::NativeIcbRenderPsoMirror;
 
 constexpr uint32_t kHandleRecordBytes = 64u;
+/* Slot kind of a CPU-recorded patch draw; the expander treats it as empty. */
+constexpr uint32_t kSlotKindPatches = 3u;
 constexpr uint32_t kTemplateMinBytes = 640u;
 constexpr uint64_t kMaxStageTableBytes = 256ull * 1024ull * 1024ull;
 
@@ -43,6 +45,26 @@ bool is_tess_pipeline(GarnetNativeRenderPipelineState *pso) {
 }
 
 } // namespace
+
+/* What a CPU-recorded command needs beyond its slot to be replayed. */
+__attribute__((visibility("hidden")))
+@interface GarnetNativeIcbRecordedDraw : NSObject {
+@public
+    id factorBuffer, patchIndexBuffer, indexBuffer;
+    NSUInteger factorOffset, factorStride, patchIndexOffset, indexOffset;
+    NSUInteger controlPoints, patchStart, patchCount, instances, baseInstance;
+}
+@end
+
+@implementation GarnetNativeIcbRecordedDraw
+@end
+
+@interface GarnetNativeRenderCommandEncoder (IndirectReplayDependencies)
+- (NSArray *)gmSaveTessFactorBinding;
+- (void)gmRestoreTessFactorBinding:(NSArray *)saved;
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after
+                  beforeStages:(MTLRenderStages)before;
+@end
 
 /* The IB chain and stage tables of one execution, freed when the pass is done. */
 __attribute__((visibility("hidden")))
@@ -358,6 +380,11 @@ bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
     req.pso_table_count = static_cast<uint32_t>(blocks.size());
     req.parent_pso_id = exec.parentId;
     req.allowed_cmd_mask = [icb gmCommandTypes] & NATIVE_ICB_CMD_MASK_RENDER;
+    if (req.allowed_cmd_mask == 0u) { /* a patch-only buffer without patch commands */
+        runner.free_buffer(upload);
+        runLock.unlock();
+        return true;
+    }
     req.icb_slots_va = sparse ? upload.gpu_va + slotsAt : [icb gmGpuAddress];
     req.icb_slots_bytes = uint64_t(maxCommands) * sizeof(NativeIcbDrawSlot);
     req.pso_table_va = upload.gpu_va + tableAt;
@@ -456,7 +483,9 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
     if (![object isKindOfClass:[GarnetNativeIndirectCommandBuffer class]])
         return reject(@"executeCommandsInBuffer: not an indirect command buffer");
     GarnetNativeIndirectCommandBuffer *icb = object;
-    if (icb.device != self.device || ([icb gmCommandTypes] & gm::native::NATIVE_ICB_CMD_MASK_RENDER) == 0u)
+    constexpr uint32_t renderTypes =
+        gm::native::NATIVE_ICB_CMD_MASK_RENDER | gm::native::NATIVE_ICB_CMD_MASK_PATCHES;
+    if (icb.device != self.device || ([icb gmCommandTypes] & renderTypes) == 0u)
         return reject(@"executeCommandsInBuffer: not a render indirect command buffer of this device");
     if (!rangeVA) {
         if (location > [icb gmMaxCommandCount] || length > [icb gmMaxCommandCount] - location)
@@ -473,6 +502,19 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
     }
     if (_ampCount > 1u)
         return reject(@"executeCommandsInBuffer: vertex amplification is unsupported");
+
+    /* Patch draws need compute prepasses the expander cannot emit, so a range
+     * holding one is replayed through the encoder. */
+    if ([icb gmHasRecordedPatches]) {
+        if (rangeVA)
+            return reject(@"executeCommandsInBuffer: indirect ranges are unsupported for patch commands");
+        for (NSUInteger i = 0; i < length; ++i) {
+            const auto *slot = static_cast<const NativeIcbDrawSlot *>(
+                [icb gmCpuSlotAtIndex:location + i]);
+            if (slot && slot->kind == kSlotKindPatches)
+                return [self gmReplayIcb:icb range:NSMakeRange(location, length)];
+        }
+    }
 
     auto exec = std::make_shared<gm::native::mtl::RenderIcbExec>();
     exec->icb = icb;
@@ -500,6 +542,107 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
     d.meshPipeline = nil;
     d.icb = exec;
     [_cmdBuf gmRetainInFlight:icb];
+}
+
+- (void)gmReplayIcb:(GarnetNativeIndirectCommandBuffer *)icb range:(NSRange)range {
+    using gm::native::render_detail::StageBindSlot;
+    constexpr uint32_t kBindings = gm::native::mtl::kMaxBufferBindings;
+    GarnetNativeRenderPipelineState *parent = _pipeline;
+    std::vector<StageBindSlot> vs(_vsBuffers, _vsBuffers + kBindings);
+    std::vector<StageBindSlot> fs(_fsBuffers, _fsBuffers + kBindings);
+    NSArray *factors = [self gmSaveTessFactorBinding];
+    [_cmdBuf gmRetainInFlight:icb];
+
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        const auto *cpu =
+            static_cast<const NativeIcbDrawSlot *>([icb gmCpuSlotAtIndex:range.location + i]);
+        if (!cpu) continue;
+        const NativeIcbDrawSlot slot = *cpu;
+        if (slot.kind == 0u || (slot.flags & (gm::native::NATIVE_ICB_SLOT_FLAG_DISABLED |
+                                              gm::native::NATIVE_ICB_SLOT_FLAG_INVALID)) != 0u)
+            continue;
+        GarnetNativeRenderPipelineState *pso = parent;
+        if (![icb gmInheritPipelineState]) {
+            pso = nil;
+            std::lock_guard<std::mutex> lock(_core->renderIcb.mutex);
+            if ((slot.flags & gm::native::NATIVE_ICB_SLOT_FLAG_PIPELINE_SET) != 0u &&
+                slot.pso_id < _core->renderIcb.pipelines.size())
+                pso = _core->renderIcb.pipelines[slot.pso_id];
+        }
+        if (!pso) continue;
+        [self setRenderPipelineState:pso];
+        if (![icb gmInheritBuffers]) {
+            auto bind = [](StageBindSlot *table, const uint64_t *vas, uint32_t mask) {
+                for (uint32_t b = 0; b < kBindings; ++b) {
+                    table[b] = StageBindSlot{};
+                    if ((mask & (1u << b)) == 0u || !vas[b]) continue;
+                    table[b].baseVA = table[b].effectiveVA = vas[b];
+                    table[b].length = gm::native::kNativeIcbBoundBufferLength;
+                }
+            };
+            bind(_vsBuffers, slot.vertex_buffer_vas, slot.vertex_bind_mask);
+            bind(_fsBuffers, slot.fragment_buffer_vas, slot.fragment_bind_mask);
+            ++_vsBindVer;
+            ++_fsBindVer;
+        }
+        if ((slot.flags & gm::native::NATIVE_ICB_SLOT_FLAG_BARRIER) != 0u)
+            [self memoryBarrierWithScope:MTLBarrierScopeBuffers
+                             afterStages:MTLRenderStageVertex
+                            beforeStages:MTLRenderStageVertex];
+        GarnetNativeIcbRecordedDraw *rec = [icb gmRecordedDrawAtIndex:range.location + i];
+        const auto prim = static_cast<MTLPrimitiveType>(slot.primitive_type);
+        if (slot.kind == static_cast<uint32_t>(NativeIcbDrawKind::Draw)) {
+            [self drawPrimitives:prim
+                     vertexStart:slot.first_vertex_or_index
+                     vertexCount:slot.vertex_or_index_count
+                   instanceCount:slot.instance_count
+                    baseInstance:slot.base_instance];
+        } else if (slot.kind == static_cast<uint32_t>(NativeIcbDrawKind::DrawIndexed)) {
+            if (!rec || !rec->indexBuffer) {
+                [_cmdBuf gmRecordEncodeError:icb_error(
+                    5, @"executeCommandsInBuffer: GPU-encoded indexed draw next to patch commands")];
+                break;
+            }
+            [self drawIndexedPrimitives:prim
+                             indexCount:slot.vertex_or_index_count
+                              indexType:static_cast<MTLIndexType>(slot.index_type)
+                            indexBuffer:rec->indexBuffer
+                      indexBufferOffset:rec->indexOffset
+                          instanceCount:slot.instance_count
+                             baseVertex:slot.base_vertex
+                           baseInstance:slot.base_instance];
+        } else if (slot.kind == kSlotKindPatches && rec) {
+            [self setTessellationFactorBuffer:rec->factorBuffer
+                                       offset:rec->factorOffset
+                               instanceStride:rec->factorStride];
+            if (rec->indexBuffer) {
+                [self drawIndexedPatches:rec->controlPoints
+                              patchStart:rec->patchStart
+                              patchCount:rec->patchCount
+                        patchIndexBuffer:rec->patchIndexBuffer
+                  patchIndexBufferOffset:rec->patchIndexOffset
+                 controlPointIndexBuffer:rec->indexBuffer
+           controlPointIndexBufferOffset:rec->indexOffset
+                           instanceCount:rec->instances
+                            baseInstance:rec->baseInstance];
+            } else {
+                [self drawPatches:rec->controlPoints
+                       patchStart:rec->patchStart
+                       patchCount:rec->patchCount
+                 patchIndexBuffer:rec->patchIndexBuffer
+           patchIndexBufferOffset:rec->patchIndexOffset
+                    instanceCount:rec->instances
+                     baseInstance:rec->baseInstance];
+            }
+        }
+    }
+
+    _pipeline = parent;
+    std::copy(vs.begin(), vs.end(), _vsBuffers);
+    std::copy(fs.begin(), fs.end(), _fsBuffers);
+    ++_vsBindVer;
+    ++_fsBindVer;
+    [self gmRestoreTessFactorBinding:factors];
 }
 
 @end
@@ -536,6 +679,13 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
 
 - (void)reset {
     if (NativeIcbDrawSlot *slot = [self gmSlot]) std::memset(slot, 0, sizeof(*slot));
+    [_icb gmSetRecordedDraw:nil atIndex:_index];
+}
+
+- (BOOL)gmAllows:(uint32_t)commandType {
+    if (([_icb gmCommandTypes] & commandType) != 0u) return YES;
+    [self gmReject:@"draw type is not in the command buffer's commandTypes"];
+    return NO;
 }
 
 - (void)setRenderPipelineState:(nullable id)pipelineState {
@@ -604,7 +754,7 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
          instanceCount:(NSUInteger)instances
           baseInstance:(NSUInteger)baseInstance {
     NativeIcbDrawSlot *slot = [self gmSlot];
-    if (!slot) return;
+    if (!slot || ![self gmAllows:gm::native::NATIVE_ICB_CMD_BIT_DRAW]) return;
     if (type > MTLPrimitiveTypeTriangleStrip || start > UINT32_MAX || count > UINT32_MAX ||
         instances > UINT32_MAX || baseInstance > UINT32_MAX)
         return [self gmReject:@"invalid ICB draw arguments"];
@@ -626,7 +776,7 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
     NativeIcbDrawSlot *slot = [self gmSlot];
-    if (!slot) return;
+    if (!slot || ![self gmAllows:gm::native::NATIVE_ICB_CMD_BIT_DRAW_INDEXED]) return;
     const NSUInteger elem = indexType == MTLIndexTypeUInt32 ? 4u : 2u;
     GarnetNativeBuffer *indices =
         [indexBuffer isKindOfClass:[GarnetNativeBuffer class]] ? indexBuffer : nil;
@@ -649,6 +799,12 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
     slot->base_vertex = static_cast<int32_t>(baseVertex);
     slot->base_instance = static_cast<uint32_t>(baseInstance);
     slot->kind = static_cast<uint32_t>(NativeIcbDrawKind::DrawIndexed);
+    if ([_icb gmHasRecordedPatches]) {
+        GarnetNativeIcbRecordedDraw *rec = [[GarnetNativeIcbRecordedDraw alloc] init];
+        rec->indexBuffer = indices;
+        rec->indexOffset = offset;
+        [_icb gmSetRecordedDraw:rec atIndex:_index];
+    }
 }
 
 - (void)setBarrier {
@@ -665,20 +821,55 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
 #define GM_UNSUPPORTED(what) \
     { [self gmReject:@"unsupported in native indirect render commands: " what]; }
 
+- (void)gmRecordPatches:(GarnetNativeIcbRecordedDraw *)rec type:(uint32_t)commandType {
+    NativeIcbDrawSlot *slot = [self gmSlot];
+    if (!slot || ![self gmAllows:commandType]) return;
+    [_icb gmSetRecordedDraw:rec atIndex:_index];
+    slot->kind = kSlotKindPatches;
+}
+
 - (void)drawPatches:(NSUInteger)points patchStart:(NSUInteger)start patchCount:(NSUInteger)count
     patchIndexBuffer:(nullable id)indices patchIndexBufferOffset:(NSUInteger)offset
        instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
     tessellationFactorBuffer:(id)factors tessellationFactorBufferOffset:(NSUInteger)factorOffset
-    tessellationFactorBufferInstanceStride:(NSUInteger)stride
-    GM_UNSUPPORTED("patch draws")
+    tessellationFactorBufferInstanceStride:(NSUInteger)stride {
+    GarnetNativeIcbRecordedDraw *rec = [[GarnetNativeIcbRecordedDraw alloc] init];
+    rec->controlPoints = points;
+    rec->patchStart = start;
+    rec->patchCount = count;
+    rec->patchIndexBuffer = indices;
+    rec->patchIndexOffset = offset;
+    rec->instances = instances;
+    rec->baseInstance = baseInstance;
+    rec->factorBuffer = factors;
+    rec->factorOffset = factorOffset;
+    rec->factorStride = stride;
+    [self gmRecordPatches:rec type:gm::native::NATIVE_ICB_CMD_BIT_DRAW_PATCHES];
+}
+
 - (void)drawIndexedPatches:(NSUInteger)points patchStart:(NSUInteger)start
                 patchCount:(NSUInteger)count patchIndexBuffer:(nullable id)indices
     patchIndexBufferOffset:(NSUInteger)offset controlPointIndexBuffer:(id)controlPoints
     controlPointIndexBufferOffset:(NSUInteger)controlOffset instanceCount:(NSUInteger)instances
               baseInstance:(NSUInteger)baseInstance tessellationFactorBuffer:(id)factors
     tessellationFactorBufferOffset:(NSUInteger)factorOffset
-    tessellationFactorBufferInstanceStride:(NSUInteger)stride
-    GM_UNSUPPORTED("patch draws")
+    tessellationFactorBufferInstanceStride:(NSUInteger)stride {
+    if (!controlPoints) return [self gmReject:@"drawIndexedPatches needs a control point index buffer"];
+    GarnetNativeIcbRecordedDraw *rec = [[GarnetNativeIcbRecordedDraw alloc] init];
+    rec->controlPoints = points;
+    rec->patchStart = start;
+    rec->patchCount = count;
+    rec->patchIndexBuffer = indices;
+    rec->patchIndexOffset = offset;
+    rec->indexBuffer = controlPoints;
+    rec->indexOffset = controlOffset;
+    rec->instances = instances;
+    rec->baseInstance = baseInstance;
+    rec->factorBuffer = factors;
+    rec->factorOffset = factorOffset;
+    rec->factorStride = stride;
+    [self gmRecordPatches:rec type:gm::native::NATIVE_ICB_CMD_BIT_DRAW_INDEXED_PATCHES];
+}
 - (void)drawMeshThreadgroups:(MTLSize)grid
     threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh
     GM_UNSUPPORTED("mesh draws")

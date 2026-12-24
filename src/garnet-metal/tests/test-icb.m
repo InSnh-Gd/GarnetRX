@@ -555,6 +555,14 @@ static void testWholeRangeValidation(id<MTLDevice> device, id<MTLCommandQueue> q
     id<MTLTexture> target = newTarget(device);
     id<MTLCommandBuffer> commands = nil;
     id<MTLRenderCommandEncoder> encoder = beginRender(queue, target, &commands, @"range-atomic");
+    if (![(id)icb respondsToSelector:sel_registerName("rdna4ExecuteOnEncoder:range:reason:")]) {
+        /* Without the private replay entry point, the rejected command fails the command buffer. */
+        [encoder executeCommandsInBuffer:icb withRange:NSMakeRange(0, 2)];
+        [encoder endEncoding];
+        expectCommandError(commands, @"range-atomic");
+        passCase(@"whole-range-validation-precedes-replay");
+        return;
+    }
     NSString *reason = nil;
     NSUInteger replayed = executeICBDirectly(icb, encoder, NSMakeRange(0, 2), &reason);
     if (replayed || !reason)
@@ -890,14 +898,14 @@ static void testCPUPatchAndComputeRefusals(id<MTLDevice> device, id<MTLCommandQu
         MTLIndirectCommandBufferDescriptor *cd = [MTLIndirectCommandBufferDescriptor new];
         cd.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
         id<MTLIndirectCommandBuffer> cicb = [device newIndirectCommandBufferWithDescriptor:cd maxCommandCount:2 options:MTLResourceStorageModePrivate];
-        if (cicb) fail(@"compute indirect command buffer descriptor was accepted unexpectedly");
-
         MTLComputePipelineDescriptor *cpd = [MTLComputePipelineDescriptor new];
         cpd.computeFunction = [lib newFunctionWithName:@"icb_compute_noop"];
         cpd.supportIndirectCommandBuffers = YES;
         NSError *cerr = nil;
         id<MTLComputePipelineState> cpso = [device newComputePipelineStateWithDescriptor:cpd options:0 reflection:nil error:&cerr];
-        if (cpso || !cerr) fail(@"compute pipeline with supportIndirectCommandBuffers=YES was accepted unexpectedly");
+        /* A backend either supports compute ICBs end to end or refuses both halves. */
+        if (cicb ? (!cpso || !cpso.supportIndirectCommandBuffers) : (cpso || !cerr))
+            fail(@"compute indirect command buffer and pipeline support disagree");
 
         id<MTLComputePipelineState> normalCpso = [device newComputePipelineStateWithFunction:cpd.computeFunction error:&cerr];
         if (!normalCpso || normalCpso.supportIndirectCommandBuffers)

@@ -21,6 +21,8 @@
 #include <array>
 #include <vector>
 
+@class GarnetNativeIndirectCommandBuffer;
+
 namespace gm::native::mtl {
 struct RenderIcbExec;
 }
@@ -258,6 +260,7 @@ using gm::native::render_detail::StageBindSlot;
                     length:(NSUInteger)length
                    rangeVA:(uint64_t)rangeVA
                rangeBuffer:(nullable GarnetNativeBuffer *)rangeBuffer;
+- (void)gmReplayIcb:(GarnetNativeIndirectCommandBuffer *)icb range:(NSRange)range;
 @end
 
 @interface GarnetNativeRenderCommandEncoder (PatchPrepass)

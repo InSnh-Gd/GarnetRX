@@ -379,6 +379,7 @@ NativeIcbStatus plan_expand_common(const gm_native_gpu_profile_t &profile,
     p.num_se = profile.num_se;
     p.num_cu = profile.num_cu;
     p.draw_stage_stride_bytes = req.draw_stage_stride_bytes;
+    p.compute_heap_value = req.compute_heap_value;
     return NativeIcbStatus::Ok;
 }
 
@@ -564,10 +565,10 @@ NativeIcbStatus native_icb_validate_descriptor(uint32_t command_types,
                                                uint32_t storage_mode,
                                                NativeIcbDescriptorInfo *out_info) {
     if (out_info) *out_info = {};
-    if (command_types == 0u || (command_types & ~(NATIVE_ICB_CMD_MASK_RENDER |
-                                                  NATIVE_ICB_CMD_MASK_COMPUTE)) != 0u)
+    constexpr uint32_t render_types = NATIVE_ICB_CMD_MASK_RENDER | NATIVE_ICB_CMD_MASK_PATCHES;
+    if (command_types == 0u || (command_types & ~(render_types | NATIVE_ICB_CMD_MASK_COMPUTE)) != 0u)
         return NativeIcbStatus::InvalidArg;
-    const bool is_render = (command_types & NATIVE_ICB_CMD_MASK_RENDER) != 0u;
+    const bool is_render = (command_types & render_types) != 0u;
     const bool is_compute = (command_types & NATIVE_ICB_CMD_MASK_COMPUTE) != 0u;
     if (is_render == is_compute)
         return NativeIcbStatus::InvalidArg;
@@ -977,7 +978,9 @@ NativeIcbStatus native_icb_expand_compute_ref(const gm_native_gpu_profile_t &pro
             }
 
             uint32_t user_sgprs[GM_NATIVE_COMPUTE_MAX_USER_SGPRS] = {};
-            if (!pack_inline_user_sgprs(stage_va, s.s2_s3_value, pso.inline_buffer_mask,
+            if (!pack_inline_user_sgprs(stage_va,
+                                        s.s2_s3_value ? s.s2_s3_value : params.compute_heap_value,
+                                        pso.inline_buffer_mask,
                                         pso.num_user_sgprs, s.kernel_buffer_vas,
                                         inherit_bufs, parent_buffer_vas, parent_buffer_count,
                                         params.zero_page_va, user_sgprs)) {

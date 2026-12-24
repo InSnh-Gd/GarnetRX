@@ -44,6 +44,12 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmInheritBuffers;
 - (uint64_t)rdna4ICBCPUReadbackCount;
 - (nullable void *)gmCpuSlotAtIndex:(NSUInteger)index;
+/* CPU-recorded draws whose buffers a slot's addresses cannot carry: patch draws,
+ * and indexed draws of buffers that also take patch commands. */
+- (void)gmSetRecordedDraw:(nullable id)draw atIndex:(NSUInteger)index;
+- (nullable id)gmRecordedDrawAtIndex:(NSUInteger)index;
+- (BOOL)gmHasRecordedPatches;
+- (void)resetWithRange:(NSRange)range;
 - (void)gmRecordDeferredError:(NSError *)error;
 - (nullable NSError *)gmDeferredError;
 

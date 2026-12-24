@@ -178,6 +178,7 @@ collect_nativemetal_sources() {
         "${cdir}/air_to_nir/gm_air_to_nir_mem_cast.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_tex_img.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_intrinsics.cpp"
+        "${cdir}/air_to_nir/gm_air_to_nir_icb_render.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_wmma_tensor.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_mesh_tess_tile.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_rt.cpp"

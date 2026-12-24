@@ -104,9 +104,12 @@ enum class NativeIcbIndexType : uint32_t {
 enum NativeIcbCommandBit : uint32_t {
     NATIVE_ICB_CMD_BIT_DRAW                        = 1u << 0,
     NATIVE_ICB_CMD_BIT_DRAW_INDEXED                = 1u << 1,
+    NATIVE_ICB_CMD_BIT_DRAW_PATCHES                = 1u << 2,
+    NATIVE_ICB_CMD_BIT_DRAW_INDEXED_PATCHES        = 1u << 3,
     NATIVE_ICB_CMD_BIT_CONCURRENT_DISPATCH         = 1u << 5,
     NATIVE_ICB_CMD_BIT_CONCURRENT_DISPATCH_THREADS = 1u << 6,
-    NATIVE_ICB_CMD_MASK_RENDER                     = 0x03u,
+    NATIVE_ICB_CMD_MASK_RENDER                     = 0x03u, /* expanded on the GPU */
+    NATIVE_ICB_CMD_MASK_PATCHES                    = 0x0Cu, /* CPU-recorded, replayed on the CPU */
     NATIVE_ICB_CMD_MASK_COMPUTE                    = 0x60u,
 };
 
@@ -254,7 +257,7 @@ struct NativeIcbIndirectRange {
 };
 static_assert(sizeof(NativeIcbIndirectRange) == 8u, "NativeIcbIndirectRange ABI size");
 
-/* 128-byte GPU params block consumed by Class A GMNIRB1 icb_expand_compute / icb_expand_draw. */
+/* 144-byte GPU params block consumed by Class A GMNIRB1 icb_expand_compute / icb_expand_draw. */
 struct NativeIcbRangeParams {
     uint32_t magic                   = kNativeIcbMagic;
     uint32_t flags                   = NATIVE_ICB_FLAG_NONE;
@@ -281,8 +284,10 @@ struct NativeIcbRangeParams {
     uint32_t num_cu                  = 32u;
     uint32_t draw_stage_stride_bytes = 0u; /* render: stride of one stage table (2 per slot) */
     uint32_t reserved                = 0u;
+    uint64_t compute_heap_value      = 0ull; /* compute: s2_s3 for slots that preset none */
+    uint64_t reserved1               = 0ull;
 };
-static_assert(sizeof(NativeIcbRangeParams) == 128u, "NativeIcbRangeParams ABI size");
+static_assert(sizeof(NativeIcbRangeParams) == 144u, "NativeIcbRangeParams ABI size");
 static_assert(offsetof(NativeIcbRangeParams, icb_slots_va) == 48u, "icb_slots_va offset");
 static_assert(offsetof(NativeIcbRangeParams, out_ib_budget_bytes) == 80u, "out_ib_budget_bytes offset");
 
@@ -354,6 +359,7 @@ struct NativeIcbExpandPlanRequest {
     uint64_t zero_page_va            = 0ull;
     uint64_t zero_page_bytes         = 4096ull;
     uint32_t draw_stage_stride_bytes = kNativeIcbStageTableStrideBytes;
+    uint64_t compute_heap_value      = 0ull;
 };
 
 struct NativeIcbExpandDispatchPlan {

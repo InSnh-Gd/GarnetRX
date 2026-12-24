@@ -1601,11 +1601,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 128; }
 - (NSUInteger)threadExecutionWidth { return _gfxPso.ps_wave32 ? 32 : 64; }
 - (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore { return _core; }
-- (BOOL)supportIndirectCommandBuffers {
-    /* Tessellation draws cannot be recorded into commands. */
-    gm::native::mtl::TessPipelineMeta tess;
-    return _supportsIcb && !gm::native::mtl::get_tess_pipeline_meta(self, tess);
-}
+- (BOOL)supportIndirectCommandBuffers { return _supportsIcb; }
 - (const gm_native_gfx_pipeline_state_t &)gmGfxPipelineState { return _gfxPso; }
 - (const gm_native_gfx_pso_pm4_chunk_t &)gmBakedPipelinePm4 { return _bakedPsoPm4; }
 - (const gm_native_gfx_blend_state_t &)gmBlendForAttachment:(NSUInteger)index {
