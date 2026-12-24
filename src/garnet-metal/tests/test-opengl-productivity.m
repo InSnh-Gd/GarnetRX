@@ -1011,7 +1011,9 @@ static BOOL test_metal_resource_spi_completion(void) {
         if (tex && [tex respondsToSelector:sel_registerName("canGenerateMipmapLevels")]) {
             BOOL canMip = ((BOOL (*)(id, SEL))objc_msgSend)(
                 tex, sel_registerName("canGenerateMipmapLevels"));
-            TEST_ASSERT(!canMip, "canGenerateMipmapLevels unexpectedly returned YES");
+            /* A color texture with levels below the base can have them generated. */
+            const NSUInteger levels = ((NSUInteger (*)(id, SEL))objc_msgSend)(tex, sel_registerName("mipmapLevelCount"));
+            TEST_ASSERT(!canMip || levels > 1, "canGenerateMipmapLevels YES for a single-level texture");
         }
     }
     return YES;

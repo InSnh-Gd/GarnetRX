@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Sparse textures and buffers of every supported shape: contents survive a full mapping,
 // unmapped tiles read zero and drop writes, and mapping copies alias the same memory.
+// Sparse color, depth and stencil attachments, single and multisample, take draws and
+// are read by shaders.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 
 @interface NSObject (GarnetDeviceFactory)
 + (id)createDefaultDeviceWithError:(NSError **)error;
@@ -142,6 +145,8 @@ static id<MTLHeap> placementHeap(MTLSparsePageSize pageSize, NSUInteger bytes) {
 static BOOL textureCase(const Format *f, const Shape *s, MTLSparsePageSize pageSize, NSUInteger page) {
     snprintf(g_case, sizeof(g_case), "%s %s %luK", f->name, s->name, (unsigned long)(page / 1024));
     const BOOL depth = f->format == MTLPixelFormatDepth32Float;
+    const BOOL depth16 = f->format == MTLPixelFormatDepth16Unorm;
+    const BOOL stencil = f->format == MTLPixelFormatStencil8;
     MTLTextureDescriptor *td = [MTLTextureDescriptor new];
     td.textureType = s->type;
     td.pixelFormat = f->format;
@@ -217,11 +222,13 @@ static BOOL textureCase(const Format *f, const Shape *s, MTLSparsePageSize pageS
         /* A render pass over the hole: the clear reaches every mapped texel of level 0 only. */
         if (td.usage & MTLTextureUsageRenderTarget) {
             MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
-            MTLRenderPassAttachmentDescriptor *a = depth ? (id)pass.depthAttachment : (id)pass.colorAttachments[0];
+            MTLRenderPassAttachmentDescriptor *a = depth || depth16 ? (id)pass.depthAttachment
+                : stencil ? (id)pass.stencilAttachment : (id)pass.colorAttachments[0];
             a.texture = tex;
             a.loadAction = MTLLoadActionClear;
             a.storeAction = MTLStoreActionStore;
-            if (depth) pass.depthAttachment.clearDepth = 0.0;
+            if (depth || depth16) pass.depthAttachment.clearDepth = 0.0;
+            else if (stencil) pass.stencilAttachment.clearStencil = 0;
             else pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
             id<MTLCommandBuffer> cb = [g_queue commandBuffer];
             [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
@@ -233,6 +240,133 @@ static BOOL textureCase(const Format *f, const Shape *s, MTLSparsePageSize pageS
     }
     printf("PASS texture %s tail=%lu tiles=%lu\n", g_case, (unsigned long)tex.firstMipmapInTail,
            (unsigned long)next);
+    return YES;
+}
+
+static NSString *const kShaders = @
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    "vertex float4 vs(uint v [[vertex_id]]) { return float4(float2((v << 1) & 2, v & 2) * 2 - 1, 0.25, 1); }\n"
+    "fragment float4 fs(float4 p [[position]], uint s [[sample_id]]) {\n"
+    "  return float4(uint(p.x) & 255, uint(p.y) & 255, s + 1, 255) / 255.0; }\n"
+    "struct Out { float4 color; float depth; uint stencil; };\n"
+    "kernel void rd(texture2d<float> c [[texture(0)]], depth2d<float> d [[texture(1)]],\n"
+    "               texture2d<uint> t [[texture(2)]], device Out *o [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "  o[p.y * c.get_width() + p.x] = Out{c.read(p), d.read(p), t.read(p).x}; }\n"
+    "kernel void rdms(texture2d_ms<float> c [[texture(0)]], depth2d_ms<float> d [[texture(1)]],\n"
+    "                 texture2d_ms<uint> t [[texture(2)]], device Out *o [[buffer(0)]],\n"
+    "                 uint3 p [[thread_position_in_grid]]) {\n"
+    "  o[(p.y * c.get_width() + p.x) * c.get_num_samples() + p.z] =\n"
+    "      Out{c.read(p.xy, p.z), d.read(p.xy, p.z), t.read(p.xy, p.z).x}; }\n";
+
+/* A sparse attachment of 512x384 with every tile mapped but the first. */
+static id<MTLTexture> attachment(MTLPixelFormat format, NSUInteger samples, MTLSize *tile) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+    td.textureType = samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+    td.pixelFormat = format;
+    td.width = 512;
+    td.height = 384;
+    td.sampleCount = samples;
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    td.placementSparsePageSize = MTLSparsePageSize64;
+    id<MTLTexture> tex = [g_dev newTextureWithDescriptor:td];
+    *tile = [g_dev sparseTileSizeWithTextureType:td.textureType pixelFormat:format sampleCount:samples
+                                  sparsePageSize:MTLSparsePageSize64];
+    if (!tex || !tile->width || !tile->height) return nil;
+    const Shape shape = {td.textureType, 512, 384, 1, 1, 1, "attachment"};
+    id<MTLHeap> heap = placementHeap(MTLSparsePageSize64, 64u << 20);
+    NSUInteger next = 0;
+    mapAll(tex, heap, &shape, *tile, 65536, &next);
+    MTL4UpdateSparseTextureMappingOperation op = {0};
+    op.mode = MTLSparseTextureMappingModeUnmap;
+    op.textureRegion = MTLRegionMake3D(0, 0, 0, 1, 1, 1);
+    [g_queue4 updateTextureMappings:tex heap:nil operations:&op count:1];
+    objc_setAssociatedObject(tex, "heap", heap, OBJC_ASSOCIATION_RETAIN);
+    return tex;
+}
+
+static BOOL drawCase(MTLPixelFormat depthFormat, NSUInteger samples) {
+    snprintf(g_case, sizeof(g_case), "draw depth format %lu, %lu samples", (unsigned long)depthFormat,
+             (unsigned long)samples);
+    MTLSize colorTile, depthTile, stencilTile;
+    id<MTLTexture> color = attachment(MTLPixelFormatRGBA8Unorm, samples, &colorTile);
+    id<MTLTexture> depth = attachment(depthFormat, samples, &depthTile);
+    id<MTLTexture> stencil = attachment(MTLPixelFormatStencil8, samples, &stencilTile);
+    CHECK(color && depth && stencil);
+    NSError *error = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:kShaders options:nil error:&error];
+    CHECK(lib);
+    /* Depth and stencil live in two textures, so each is drawn by its own pass. */
+    id<MTLRenderPipelineState> render[2];
+    for (int i = 0; i < 2; ++i) {
+        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+        rd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        rd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        rd.rasterSampleCount = samples;
+        rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        if (i) rd.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+        else rd.depthAttachmentPixelFormat = depthFormat;
+        render[i] = [g_dev newRenderPipelineStateWithDescriptor:rd error:&error];
+    }
+    id<MTLComputePipelineState> read = [g_dev newComputePipelineStateWithFunction:
+        [lib newFunctionWithName:samples > 1 ? @"rdms" : @"rd"] error:&error];
+    CHECK(render[0] && render[1] && read);
+    MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+    dd.depthCompareFunction = MTLCompareFunctionAlways;
+    dd.depthWriteEnabled = YES; /* ignored by the stencil pass, which has no depth */
+    dd.frontFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+    dd.backFaceStencil.depthStencilPassOperation = MTLStencilOperationReplace;
+
+    const NSUInteger count = 512 * 384 * samples;
+    typedef struct { float color[4]; float depth; uint32_t stencil; uint32_t pad[2]; } Out;
+    id<MTLBuffer> out = [g_dev newBufferWithLength:count * sizeof(Out) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+    for (int i = 0; i < 2; ++i) {
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+        MTLRenderPassAttachmentDescriptor *ds = i ? (id)pass.stencilAttachment : (id)pass.depthAttachment;
+        ds.texture = i ? stencil : depth;
+        ds.loadAction = MTLLoadActionClear;
+        ds.storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].texture = color;
+        pass.colorAttachments[0].loadAction = i ? MTLLoadActionLoad : MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> draw = [cb renderCommandEncoderWithDescriptor:pass];
+        [draw setRenderPipelineState:render[i]];
+        [draw setDepthStencilState:[g_dev newDepthStencilStateWithDescriptor:dd]];
+        [draw setStencilReferenceValue:7];
+        [draw drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [draw endEncoding];
+    }
+    id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
+    [compute setComputePipelineState:read];
+    [compute setTexture:color atIndex:0];
+    [compute setTexture:depth atIndex:1];
+    [compute setTexture:stencil atIndex:2];
+    [compute setBuffer:out offset:0 atIndex:0];
+    [compute dispatchThreads:MTLSizeMake(512, 384, samples) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [compute endEncoding];
+    CHECK(run(cb));
+
+    const Out *o = out.contents;
+    for (NSUInteger y = 0; y < 384; ++y)
+        for (NSUInteger x = 0; x < 512; ++x)
+            for (NSUInteger s = 0; s < samples; ++s) {
+                const Out *p = o + (y * 512 + x) * samples + s;
+                const BOOL c = x >= colorTile.width || y >= colorTile.height;
+                const BOOL d = x >= depthTile.width || y >= depthTile.height;
+                const BOOL t = x >= stencilTile.width || y >= stencilTile.height;
+                const float want[4] = {c ? (x & 255) / 255.0f : 0, c ? (y & 255) / 255.0f : 0,
+                                       c ? (s + 1) / 255.0f : 0, c ? 1 : 0};
+                BOOL ok = fabsf(p->depth - (d ? 0.25f : 0)) < 1e-4f && p->stencil == (t ? 7u : 0u);
+                for (int i = 0; i < 4; ++i) ok &= fabsf(p->color[i] - want[i]) < 1e-3f;
+                if (!ok) {
+                    fprintf(stderr, "FAIL %s at %lu,%lu sample %lu: color %g %g %g %g depth %g stencil %u\n", g_case,
+                            (unsigned long)x, (unsigned long)y, (unsigned long)s, p->color[0], p->color[1],
+                            p->color[2], p->color[3], p->depth, p->stencil);
+                    return NO;
+                }
+            }
+    printf("PASS %s: draw, holes, shader reads\n", g_case);
     return YES;
 }
 
@@ -321,6 +455,7 @@ int main(int argc, const char **argv) {
             {MTLPixelFormatRGBA8Unorm, 4, 1, "rgba8"},     {MTLPixelFormatRG32Float, 8, 1, "rg32f"},
             {MTLPixelFormatRGBA32Uint, 16, 1, "rgba32u"},  {MTLPixelFormatBC1_RGBA, 8, 4, "bc1"},
             {MTLPixelFormatBC7_RGBAUnorm, 16, 4, "bc7"},   {MTLPixelFormatDepth32Float, 4, 1, "depth32f"},
+            {MTLPixelFormatDepth16Unorm, 2, 1, "depth16"}, {MTLPixelFormatStencil8, 1, 1, "stencil8"},
         };
         const Shape shapes[] = {
             {MTLTextureType2D, 768, 520, 1, 1, 1, "2d"},
@@ -338,7 +473,9 @@ int main(int argc, const char **argv) {
             for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); ++f)
                 for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); ++s) {
                     const BOOL volume = shapes[s].type == MTLTextureType3D;
-                    if (volume && (formats[f].block > 1 || formats[f].format == MTLPixelFormatDepth32Float))
+                    if (volume && (formats[f].block > 1 || formats[f].format == MTLPixelFormatDepth32Float ||
+                                   formats[f].format == MTLPixelFormatDepth16Unorm ||
+                                   formats[f].format == MTLPixelFormatStencil8))
                         continue;
                     @autoreleasepool {
                         @try { ok &= textureCase(&formats[f], &shapes[s], pageSize, page); }
@@ -349,6 +486,18 @@ int main(int argc, const char **argv) {
                     }
                 }
             @autoreleasepool { ok &= bufferCase(pageSize, page); }
+        }
+        for (NSUInteger samples = 1; samples <= 8; samples *= 2) {
+            if (![g_dev supportsTextureSampleCount:samples]) continue;
+            for (int d = 0; d < 2; ++d) {
+                @autoreleasepool {
+                    @try { ok &= drawCase(d ? MTLPixelFormatDepth16Unorm : MTLPixelFormatDepth32Float, samples); }
+                    @catch (NSException *e) {
+                        fprintf(stderr, "FAIL %s: %s\n", g_case, e.description.UTF8String);
+                        ok = NO;
+                    }
+                }
+            }
         }
         return ok ? 0 : 1;
     }
