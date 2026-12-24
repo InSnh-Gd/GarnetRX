@@ -1282,6 +1282,7 @@ static std::shared_ptr<const NativeKernelBindings> kernel_bindings(const gm::air
         out->inline_samplers.push_back({s.desc_slot - gm::air::kGmInlineSamplerSlotBase,
                                         {s.raw_state[0], s.raw_state[1]}});
     out->threadgroup_offsets = meta.dynamic_threadgroup_table;
+    out->stage_input = meta.uses_stage_input;
     out->imageblock_stride = meta.imageblock_stride;
     out->uses_heap = compiled.uses_tier2_heap;
     out->reads_pointers = compiled.reads_memory_pointers;
@@ -1365,6 +1366,7 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
         low_opts.local_size_override[2] = local_size[2];
     }
     low_opts.func_constants = lowering_constants(func_constants);
+    low_opts.stage_input = stage_input_from_constants(func_constants);
     /* Pure-native always uses the GVFT remap BO ABI for IFT (including 0-slot empty tables). */
     low_opts.rt_ift_use_remap_table = true;
     if (enable_rt_sidecar) {

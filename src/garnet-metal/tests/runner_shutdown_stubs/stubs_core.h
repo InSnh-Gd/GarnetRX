@@ -347,6 +347,8 @@ gm_aco_compiled_shader gm_meta_compile_icb_expand_draw(enum radeon_family family
                                                        const gm_meta_compile_options &opts);
 nir_shader *gm_nir_build_meta_buffer_copy(const nir_shader_compiler_options *nir_opts);
 
+enum GmVertexFormat : uint8_t { GM_VTX_FMT_INVALID = 0 };
+
 namespace gm::air {
 enum GmAirStatus { GM_AIR_OK = 0 };
 struct AirEntryPointMeta { std::string func_name; };
@@ -369,6 +371,15 @@ struct GmAirLinkedFunctionTarget {
     std::string entry_name;
     std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
 };
+enum GmAirStageInputStep : uint8_t { GM_AIR_STAGE_INPUT_GRID_X = 5 };
+struct GmAirStageInput {
+    struct Attribute { uint32_t index, buffer_index, offset; GmVertexFormat format; };
+    struct Layout { uint32_t buffer_index, stride, step_rate; GmAirStageInputStep step; bool dynamic_stride; };
+    std::vector<Attribute> attributes;
+    std::vector<Layout> layouts;
+    uint32_t index_buffer_index = 0;
+    bool index_u32 = false;
+};
 struct GmAirLoweringOptions {
     bool tier2_argbuf = false;
     bool partial_threadgroups = false;
@@ -383,6 +394,7 @@ struct GmAirLoweringOptions {
     std::unordered_map<std::string, std::vector<std::string>> linked_function_groups;
     std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> visible_function_tables;
     std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> intersection_function_tables;
+    GmAirStageInput stage_input;
 };
 inline constexpr uint32_t kGmTexSlotBase = 32u, kGmSamplerSlotBase = 160u, kGmInlineSamplerSlotBase = 176u;
 enum : uint32_t { GM_AIR_BIND_TEXTURE = 3, GM_AIR_BIND_SAMPLER = 4 };
@@ -390,6 +402,7 @@ struct GmAirBinding { uint32_t kind = 0, desc_set = 0, desc_slot = 0, access = 0
 struct GmAirInlineSamplerInfo { uint32_t desc_slot = 0; uint64_t raw_state[2] = {}; };
 struct GmAirReflectionMeta {
     bool dynamic_threadgroup_table = false;
+    bool uses_stage_input = false;
     uint32_t imageblock_stride = 0u;
     bool requires_simdgroup_32 = false;
     std::vector<GmAirBinding> bindings;

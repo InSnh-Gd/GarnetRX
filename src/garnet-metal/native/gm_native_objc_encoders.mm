@@ -75,6 +75,10 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     int32_t _rtSidecarOwnerSlot;
     uint32_t _tgMemLengths[GM_NATIVE_STAGE_TABLE_MAX_BUFFERS];
     uint32_t _imageblockSize[2];
+    uint32_t _attributeStrides[31]; /* MTLAttributeStrideStatic as UINT32_MAX */
+    uint32_t _stageInRegion[6];     /* origin, size */
+    GarnetNativeBuffer *_stageInRegionArgs;
+    NSUInteger _stageInRegionOffset;
     uint32_t _dynamicTgBytes;
     std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
     BOOL _ended;
@@ -93,6 +97,8 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     _rtSidecarOwnerSlot = -1;
     std::memset(_tgMemLengths, 0, sizeof(_tgMemLengths));
     _imageblockSize[0] = _imageblockSize[1] = 0u;
+    std::fill(std::begin(_attributeStrides), std::end(_attributeStrides), UINT32_MAX);
+    std::memset(_stageInRegion, 0, sizeof(_stageInRegion));
     _dynamicTgBytes = 0u;
     _ended = NO;
     return self;
@@ -577,6 +583,12 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         if (NSError *error = [self gmFillImageTable:*table bindings:*known[id] item:used
                                             checked:NO tolerant:YES])
             return error;
+        if (known[id]->stage_input) {
+            /* A command brings its buffers as plain addresses: only the encoder's have a length. */
+            const bool own = (params.flags & NATIVE_ICB_FLAG_INDIRECT_SIZES) != 0u;
+            for (uint32_t i = 0u; i < 31u; ++i)
+                table->setLength(i, own ? _slots[i].length - _slots[i].offset : UINT32_MAX);
+        }
         params.stage_templates.emplace_back(
             id, std::vector<uint8_t>(table->bytes, table->bytes + sizeof(table->bytes)));
     }
@@ -636,6 +648,10 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         }
         if (!write_texture_descriptor(table.bytes, sizeof(table.bytes), image.slot, desc))
             return make_native_objc_error(4, @"invalid compute texture slot");
+    }
+    if (bindings.stage_input) {
+        std::memcpy(table.bytes + table.stageInRegionOffset, _stageInRegion, sizeof(_stageInRegion));
+        std::memcpy(table.bytes + table.stageInStrideOffset, _attributeStrides, sizeof(_attributeStrides));
     }
     std::string samplerError;
     for (size_t i = 0; i < kNativeComputeSampDescLimit; ++i) {
@@ -720,13 +736,26 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     }
     /* Dispatch sizes known only at submit are written into the table then. */
     item.imageTableCpu = const_cast<uint8_t *>(static_cast<const uint8_t *>(tableCpu));
-    if (item.indirectThreads && !item.imageTableCpu)
+    if ((item.indirectThreads || item.indirectRegion) && !item.imageTableCpu)
         return make_native_objc_error(1, @"indirect thread dispatch needs a patchable image table");
     return nil;
 }
 
 - (void)gmSnapshotAndAppendItem:(gm::native::mtl::ComputeDispatchItem &)item {
     const auto &resources = [_pipeline gmFunction].gmComputeResources;
+    if (const auto &bindings = [_pipeline gmBindings]; bindings && bindings->stage_input) {
+        for (uint32_t i = 0u; i < 31u; ++i) {
+            if (!(resources.dynamicStrideMask & (1u << i)) || _attributeStrides[i] != UINT32_MAX) continue;
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithFormat:@"stage input buffer %u was bound without its attribute stride", i])];
+            return;
+        }
+        if (_stageInRegionArgs) {
+            item.indirectRegion = [self gmStageArguments:_stageInRegionArgs offset:_stageInRegionOffset
+                                                  length:sizeof(MTLStageInRegionIndirectArguments)];
+            if (!item.indirectRegion) return;
+        }
+    }
     item.pipeline = _pipeline;
     item.dynamicLdsBytes = _dynamicTgBytes;
     item.bufferVAs.resize(_maxBoundSlotPlusOne, 0ull);
@@ -1011,7 +1040,12 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     }
     if ([_pipeline gmEnsureDispatchMirrorGpuVA] == 0ull) return NO;
 
+    const auto &bindings = [_pipeline gmBindings];
+    if (bindings && bindings->stage_input && (_stageInRegionArgs || resources.dynamicStrideMask)) return NO;
+
     NativeIcbComputeSlot slot{};
+    std::memcpy(slot.stage_in_origin, _stageInRegion, sizeof(slot.stage_in_origin));
+    std::memcpy(slot.stage_in_size, _stageInRegion + 3, sizeof(slot.stage_in_size));
     slot.kind = static_cast<uint32_t>(NativeIcbComputeKind::ConcurrentDispatchThreads);
     slot.total_tg_mem_bytes = _dynamicTgBytes;
     std::memcpy(slot.reserved, _tgMemLengths, sizeof(slot.reserved));
@@ -1057,12 +1091,19 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
 - (void)gmDispatchThreadsFromArguments:(GarnetNativeBuffer *)args offset:(NSUInteger)offset {
     using gm::native::mtl::make_native_objc_error;
     if (_ended || !_pipeline || [self gmExpandIndirectThreads:args offset:offset]) return;
-    constexpr NSUInteger length = sizeof(MTLDispatchThreadsIndirectArguments);
+    if (GarnetNativeBuffer *staging = [self gmStageArguments:args offset:offset
+                                                      length:sizeof(MTLDispatchThreadsIndirectArguments)])
+        [self gmDispatchThreadsIndirect:staging];
+}
+
+/* Arguments the CPU reads when it submits the next dispatch, copied after the earlier GPU work. */
+- (nullable GarnetNativeBuffer *)gmStageArguments:(GarnetNativeBuffer *)args offset:(NSUInteger)offset
+                                           length:(NSUInteger)length {
     GarnetNativeBuffer *staging = (GarnetNativeBuffer *)[(id<MTLDevice>)_device
         newBufferWithLength:length options:MTLResourceStorageModeShared];
     if (!staging) {
-        [_cmdBuf gmRecordEncodeError:make_native_objc_error(2, @"indirect argument staging failed")];
-        return;
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(2, @"indirect argument staging failed")];
+        return nil;
     }
     gm::native::mtl::BlitCopyItem copy;
     copy.srcBuf = args;
@@ -1073,7 +1114,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     copy.sparse = [args gmSparse] != nullptr;
     [_cmdBuf gmAppendBlitCopy:std::move(copy)];
     [_cmdBuf gmAppendExternalBatch:^NSError * { return nil; }];
-    [self gmDispatchThreadsIndirect:staging];
+    return staging;
 }
 
 /* `arguments` holds MTLDispatchThreadsIndirectArguments by the time the dispatch is
@@ -1101,28 +1142,43 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     return args;
 }
 
-/* No kernel with stage_in can be created, so the region has nothing to bound; still check it. */
-- (void)setStageInRegion:(MTLRegion)region { (void)region; }
+- (void)setStageInRegion:(MTLRegion)region {
+    if (_ended) return;
+    const NSUInteger words[6] = {region.origin.x, region.origin.y, region.origin.z,
+                                 region.size.width, region.size.height, region.size.depth};
+    for (int i = 0; i < 6; ++i) _stageInRegion[i] = static_cast<uint32_t>(words[i]);
+    _stageInRegionArgs = nil;
+}
+
 - (void)setStageInRegionWithIndirectBuffer:(id)buffer indirectBufferOffset:(NSUInteger)offset {
     if (_ended) return;
-    (void)[self gmIndirectArgs:buffer offset:offset length:sizeof(MTLStageInRegionIndirectArguments)];
+    GarnetNativeBuffer *args = [self gmIndirectArgs:buffer offset:offset
+                                             length:sizeof(MTLStageInRegionIndirectArguments)];
+    if (!args) return;
+    _stageInRegionArgs = args;
+    _stageInRegionOffset = offset;
+}
+
+- (void)gmSetAttributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    if (!_ended && index < 31u)
+        _attributeStrides[index] = stride >= UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(stride);
 }
 
 /* Strides only feed stage_in fetches; the binding itself is the ordinary one. */
 - (void)setBuffer:(id)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride
           atIndex:(NSUInteger)index {
-    (void)stride;
+    [self gmSetAttributeStride:stride atIndex:index];
     [self setBuffer:buffer offset:offset atIndex:index];
 }
 
 - (void)setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
-    (void)stride;
+    [self gmSetAttributeStride:stride atIndex:index];
     [self setBufferOffset:offset atIndex:index];
 }
 
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride
          atIndex:(NSUInteger)index {
-    (void)stride;
+    [self gmSetAttributeStride:stride atIndex:index];
     [self setBytes:bytes length:length atIndex:index];
 }
 
@@ -1140,7 +1196,8 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
 
 - (void)setBuffers:(const id __unsafe_unretained *)buffers offsets:(const NSUInteger *)offsets
   attributeStrides:(const NSUInteger *)strides withRange:(NSRange)range {
-    (void)strides;
+    for (NSUInteger i = 0; strides && i < range.length && range.location < 31u && i < 31u; ++i)
+        [self gmSetAttributeStride:strides[i] atIndex:range.location + i];
     [self setBuffers:buffers offsets:offsets withRange:range];
 }
 

@@ -79,6 +79,8 @@ struct ComputeDispatchItem {
     uint64_t indirectOffset = 0ull;
     /* dispatchThreadsWithIndirectBuffer: sizes are read from here at submit. */
     GarnetNativeBuffer *indirectThreads = nil;
+    /* setStageInRegionWithIndirectBuffer: the region is read from here at submit. */
+    GarnetNativeBuffer *indirectRegion = nil;
     uint32_t threadLimit = 0u;
     uint8_t *imageTableCpu = nullptr;
     /* Compute imageblock, placed behind the other local memory. */
@@ -89,6 +91,11 @@ struct ComputeDispatchItem {
 
 /* Sizes the imageblock once the threadgroup size is known and describes it in the table. */
 bool place_imageblock(ComputeDispatchItem &item, uint8_t *table);
+
+/* The function a pipeline with this stage input compiles; `function` itself without attributes. */
+GarnetNativeFunction *_Nullable function_with_stage_input(GarnetNativeFunction *function,
+                                                          MTLStageInputOutputDescriptor *_Nullable descriptor,
+                                                          NSError *_Nullable *_Nullable error);
 
 /* Fills in the sizes of every indirect thread dispatch and drops the empty ones. */
 NSError * _Nullable resolve_indirect_thread_dispatches(std::vector<ComputeDispatchItem> &dispatches);

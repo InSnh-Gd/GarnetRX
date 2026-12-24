@@ -9,6 +9,7 @@
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_compiler.h"
 #import "gm_native_objc_mesh.h"
+#import "gm_native_objc_objects_internal.h"
 #import "gm_native_objc_render.h"
 #import "gm_native_objc_shell.h"
 #import "gm_native_objc_tile.h"
@@ -352,17 +353,8 @@ void copy_func_constants(GarnetNativeFunction *fn,
         }
         return NO;
     }
-    MTLStageInputOutputDescriptor *stage = descriptor.stageInputDescriptor;
-    for (NSUInteger i = 0; stage && i < 31; ++i) {
-        if (stage.attributes[i].format != MTLAttributeFormatInvalid) {
-            if (error) {
-                *error = [GarnetNativeBinaryArchive
-                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
-                                  detail:@"compute pipeline stageInputDescriptor attributes are unsupported in binary archives"];
-            }
-            return NO;
-        }
-    }
+    fn = gm::native::mtl::function_with_stage_input(fn, descriptor.stageInputDescriptor, error);
+    if (!fn) return NO;
     MTLLinkedFunctions *linked = descriptor.linkedFunctions;
     if (descriptor.preloadedLibraries.count ||
         linked.functions.count || linked.binaryFunctions.count || linked.groups.count ||

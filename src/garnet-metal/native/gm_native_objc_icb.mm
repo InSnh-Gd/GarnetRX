@@ -471,7 +471,11 @@ uint8_t *mapped_contents(id buffer) {
                  offset:(NSUInteger)offset
       attributeStride:(NSUInteger)attributeStride
                 atIndex:(NSUInteger)index {
-    (void)attributeStride;
+    if (attributeStride != MTLAttributeStrideStatic) {
+        [_icb gmRecordDeferredError:icb_error(
+            5, @"ICB kernel commands take the stage input strides bound on the encoder that executes them")];
+        return;
+    }
     [self setKernelBuffer:buffer offset:offset atIndex:index];
 }
 

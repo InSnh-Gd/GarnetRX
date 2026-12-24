@@ -26,6 +26,13 @@ bool place_imageblock(ComputeDispatchItem &item, uint8_t *table) {
 NSError *resolve_indirect_thread_dispatches(std::vector<ComputeDispatchItem> &dispatches) {
     for (auto it = dispatches.begin(); it != dispatches.end();) {
         ComputeDispatchItem &item = *it;
+        if (item.indirectRegion) {
+            if (!item.indirectRegion.contents || !item.imageTableCpu)
+                return make_native_objc_error(4, @"the indirect stage-in region is not readable");
+            std::memcpy(item.imageTableCpu + ComputeImageTable::stageInRegionOffset,
+                        item.indirectRegion.contents, sizeof(MTLStageInRegionIndirectArguments));
+            item.indirectRegion = nil;
+        }
         if (!item.indirectThreads) {
             ++it;
             continue;

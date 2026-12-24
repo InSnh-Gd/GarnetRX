@@ -16,10 +16,56 @@
 
 namespace gm::native {
 
+namespace {
+constexpr uint32_t kFirstStageInputConstant = 0x10000u; /* MSL function constants end at 65535 */
+constexpr uint32_t kStageInputLayoutConstant = 0x10100u;
+constexpr uint32_t kStageInputIndexConstant = 0x10200u;
+} // namespace
+
+std::vector<NativeFuncConstBinding> stage_input_constants(const gm::air::GmAirStageInput &input) {
+    std::vector<NativeFuncConstBinding> out;
+    auto add = [&](uint32_t index, std::initializer_list<uint32_t> words) {
+        NativeFuncConstBinding b{};
+        b.index = index;
+        b.size = static_cast<uint32_t>(words.size() * sizeof(uint32_t));
+        std::memcpy(b.data, words.begin(), b.size);
+        out.push_back(b);
+    };
+    for (const auto &a : input.attributes)
+        add(kFirstStageInputConstant + a.index, {a.buffer_index, a.offset, a.format});
+    for (const auto &l : input.layouts)
+        add(kStageInputLayoutConstant + l.buffer_index,
+            {l.stride, l.step_rate, l.step, l.dynamic_stride ? 1u : 0u});
+    if (!input.attributes.empty())
+        add(kStageInputIndexConstant, {input.index_buffer_index, input.index_u32 ? 1u : 0u});
+    return out;
+}
+
+gm::air::GmAirStageInput stage_input_from_constants(const std::vector<NativeFuncConstBinding> &constants) {
+    gm::air::GmAirStageInput out;
+    for (const auto &c : constants) {
+        if (c.index < kFirstStageInputConstant) continue;
+        uint32_t w[4] = {};
+        std::memcpy(w, c.data, std::min<size_t>(c.size, sizeof(w)));
+        if (c.index >= kStageInputIndexConstant) {
+            out.index_buffer_index = w[0];
+            out.index_u32 = w[1] != 0u;
+        } else if (c.index >= kStageInputLayoutConstant) {
+            out.layouts.push_back({c.index - kStageInputLayoutConstant, w[0], w[1],
+                                   static_cast<gm::air::GmAirStageInputStep>(w[2]), w[3] != 0u});
+        } else {
+            out.attributes.push_back({c.index - kFirstStageInputConstant, w[0], w[1],
+                                      static_cast<GmVertexFormat>(w[2])});
+        }
+    }
+    return out;
+}
+
 std::unordered_map<uint32_t, gm::air::GmAirFuncConstBinding> lowering_constants(
     const std::vector<NativeFuncConstBinding> &constants) {
     std::unordered_map<uint32_t, gm::air::GmAirFuncConstBinding> out;
     for (const auto &fc : constants) {
+        if (fc.index >= kFirstStageInputConstant) continue;
         gm::air::GmAirFuncConstBinding b{};
         b.index = fc.index;
         b.type = fc.type;

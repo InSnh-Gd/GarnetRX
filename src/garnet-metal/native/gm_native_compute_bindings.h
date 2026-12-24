@@ -47,6 +47,7 @@ struct ComputeResources {
     ComputeTensorBindings tensors;
     uint32_t bufferReadOnlyMask = 0;
     uint32_t bufferWriteMask = 0; /* slots declared writable, even when bufferReadOnlyMask is unknown */
+    uint32_t dynamicStrideMask = 0; /* stage input buffers whose stride is bound with them */
     bool hasImages = false;
     bool unsupported = false;
     bool hasInlineSamplers = false;
@@ -66,6 +67,8 @@ struct ComputeResources {
 struct ComputeImageTable {
     static constexpr size_t numGroupsOffset = 416;
     static constexpr size_t lengthOffset = 512;
+    static constexpr size_t stageInRegionOffset = 640; /* origin[3], size[3] */
+    static constexpr size_t stageInStrideOffset = 664; /* one uint per buffer */
     uint8_t bytes[kNativeComputeSampDescBase + 2 * kNativeComputeSampDescLimit * kNativeComputeSampDescStride] = {};
 
     bool init(const uint64_t *buffers, uint32_t count, uint64_t zeroPage,

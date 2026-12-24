@@ -16,6 +16,11 @@ namespace gm::native {
 std::unordered_map<uint32_t, gm::air::GmAirFuncConstBinding> lowering_constants(
     const std::vector<NativeFuncConstBinding> &constants);
 
+/* The stage input layout of a kernel pipeline travels with its function constants, above every
+ * index MSL allows, so each pipeline cache key covers it. */
+std::vector<NativeFuncConstBinding> stage_input_constants(const gm::air::GmAirStageInput &input);
+gm::air::GmAirStageInput stage_input_from_constants(const std::vector<NativeFuncConstBinding> &constants);
+
 /* Fill the linked, visible and intersection function targets of a stage in `mod`. */
 bool link_air_functions(const std::shared_ptr<gm::air::AirModule> &mod,
                         const std::vector<std::string> *linked_function_names,

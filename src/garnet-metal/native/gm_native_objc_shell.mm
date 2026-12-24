@@ -1142,11 +1142,9 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
     // The function-only compiler cannot honor linked or indirect pipelines.
     MTLLinkedFunctions *linked = descriptor.linkedFunctions;
     // Metal lazily creates an empty stage input descriptor even for compute-only kernels.
-    MTLStageInputOutputDescriptor *stage = descriptor.stageInputDescriptor;
-    for (NSUInteger i = 0; stage && i < 31; ++i) {
-        if (stage.attributes[i].format != MTLAttributeFormatInvalid)
-            return [self unsupportedSelector:_cmd error:error];
-    }
+    fn = (id<MTLFunction>)gm::native::mtl::function_with_stage_input(
+        static_cast<GarnetNativeFunction *>(fn), descriptor.stageInputDescriptor, error);
+    if (!fn) return nil;
     std::vector<gm::native::NativeExternalLinkedTarget> extTargets;
     if (descriptor.preloadedLibraries.count) {
         if (!gm::native::dynlib::native_dynlib_ready(
@@ -1366,6 +1364,9 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
             }
             return nil;
         }
+        fn = (id<MTLFunction>)gm::native::mtl::function_with_stage_input(
+            static_cast<GarnetNativeFunction *>(fn), descriptor.stageInputDescriptor, error);
+        if (!fn) return nil;
         gm::native::ba::ArchiveEnv env;
         gm::native::Sha256Digest key;
         if (![GarnetNativeBinaryArchive gmArchiveEnvForCore:_core outEnv:env error:error] ||
