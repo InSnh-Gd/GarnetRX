@@ -52,6 +52,7 @@ void check(NSError *error) {
                    operations:(const MTL4UpdateSparseTextureMappingOperation *)operations
                         count:(NSUInteger)count {
     if (!count) return;
+    [self gmWaitUntilIdle]; /* earlier work still uses the old mappings */
     if (!operations) invalid(@"operations is null");
     const auto res = sparse_of(texture, GarnetNativeTexture.class, self.device);
     std::vector<SparseTileRequest> requests;
@@ -70,6 +71,7 @@ void check(NSError *error) {
                   operations:(const MTL4UpdateSparseBufferMappingOperation *)operations
                        count:(NSUInteger)count {
     if (!count) return;
+    [self gmWaitUntilIdle]; /* earlier work still uses the old mappings */
     if (!operations) invalid(@"operations is null");
     const auto res = sparse_of(buffer, GarnetNativeBuffer.class, self.device);
     std::vector<SparseTileRequest> requests;
@@ -87,6 +89,7 @@ void check(NSError *error) {
                             operations:(const MTL4CopySparseTextureMappingOperation *)operations
                                  count:(NSUInteger)count {
     if (!count) return;
+    [self gmWaitUntilIdle]; /* earlier work still uses the old mappings */
     if (!operations) invalid(@"operations is null");
     const auto from = sparse_of(source, GarnetNativeTexture.class, self.device);
     const auto to = sparse_of(destination, GarnetNativeTexture.class, self.device);
@@ -108,6 +111,7 @@ void check(NSError *error) {
                           operations:(const MTL4CopySparseBufferMappingOperation *)operations
                                count:(NSUInteger)count {
     if (!count) return;
+    [self gmWaitUntilIdle]; /* earlier work still uses the old mappings */
     if (!operations) invalid(@"operations is null");
     const auto from = sparse_of(source, GarnetNativeBuffer.class, self.device);
     const auto to = sparse_of(destination, GarnetNativeBuffer.class, self.device);

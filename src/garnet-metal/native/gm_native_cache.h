@@ -335,7 +335,15 @@ CacheStatus deserialize_grba_v3(const uint8_t *data,
  * - Reads strictly via O_RDONLY|O_NOFOLLOW + read() (NEVER mmap writable files) with
  *   full SHA-256 integrity verification.
  * - Gracefully misses and optionally unlinks legacy "GRBA" v2 archives.
+ * - Bounds the size of all partitions together; the least recently used entries go first.
  */
+inline constexpr uint64_t kDiskCacheMaxBytes = 512ull * 1024ull * 1024ull;
+
+/* Partition identity of the running driver build: the Mach-O UUID of the image that holds this code
+ * and every environment variable that changes generated machine code. Empty when the image has no
+ * UUID; the disk cache must not be used then, because entries of another build could be served. */
+std::string native_disk_cache_build_identity();
+
 class NativeIsaDiskCache {
 public:
     NativeIsaDiskCache() = default;
@@ -358,6 +366,10 @@ public:
     /* Optional fsync hook for testing Seatbelt EPERM/ENOTSUP non-fatal handling. */
     void set_fsync_hook(int (*fn)(int fd)) { fsync_fn_ = fn; }
 
+    void set_size_limit(uint64_t bytes) { max_bytes_ = bytes; }
+    /* Removes the oldest entries until all partitions fit in four fifths of the limit. */
+    void trim();
+
 private:
     bool initialized_ = false;
     std::string root_dir_;
@@ -365,6 +377,9 @@ private:
     std::string partition_dir_;
     std::atomic<uint64_t> tmp_nonce_{0};
     int (*fsync_fn_)(int fd) = nullptr;
+    uint64_t max_bytes_ = kDiskCacheMaxBytes;
+    uint64_t written_since_trim_ = 0;
+    bool trimmed_ = false;
 };
 
 /* ---- Background gm_pretranslate worker pool with atomic foreground preemption ---- */

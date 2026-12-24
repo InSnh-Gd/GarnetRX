@@ -55,8 +55,8 @@ static void test_gate_and_descriptor_validation() {
     CHECK(!native_mesh_object_enabled("0"), "env=0 disables object+mesh");
     CHECK(native_mesh_object_enabled("1"), "GARNET_NATIVE_MESH_OBJECT=1 enables object+mesh");
 
-    CHECK(!native_mesh_object_ready(true, "1", "1"),
-          "WindowServer must always force object+mesh ready=false");
+    CHECK(native_mesh_object_ready(true, nullptr, nullptr), "object+mesh ready in WindowServer");
+    CHECK(!native_mesh_object_ready(true, "1", "0"), "WindowServer honours =0");
     CHECK(!native_mesh_object_ready(false, "0", "1"),
           "GARNET_NATIVE_MESH=0 kill-switch must override object+mesh");
     CHECK(native_mesh_object_ready(false, nullptr, nullptr),

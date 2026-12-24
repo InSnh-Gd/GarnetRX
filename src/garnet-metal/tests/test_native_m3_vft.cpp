@@ -37,8 +37,8 @@ static void test_vft_policy() {
 
     CHECK(native_vft_ready(false, nullptr), "non-WS default env reports VFT ready");
     CHECK(native_vft_ready(false, "1"), "non-WS GARNET_NATIVE_VFT=1 reports VFT ready");
-    CHECK(!native_vft_ready(true, "1"), "WindowServer must force VFT ready=false even with env=1");
-    CHECK(!native_vft_ready(true, nullptr), "WindowServer must force VFT ready=false on default env");
+    CHECK(native_vft_ready(true, nullptr), "WindowServer VFT is ready on default env");
+    CHECK(!native_vft_ready(true, "0"), "WindowServer honours =0");
     CHECK(!native_vft_ready(false, "0"), "GARNET_NATIVE_VFT=0 must force ready=false");
     ++g_pass;
 }

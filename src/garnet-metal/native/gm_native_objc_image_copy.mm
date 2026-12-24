@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Garnet Contributors.
 
 #import "gm_native_objc_texture.h"
+#import "gm_native_objc_objects_internal.h"
 #include "gm_native_copy_pure.h"
 #include "gm_nir_meta_compute.h"
 
@@ -82,13 +83,13 @@ const NativeCompiledKernel *copy_kernel(GarnetDeviceCore &core, const gm_meta_im
 
 } // namespace
 
-NSError *submit_image_copy(GarnetDeviceCore &core, const CopyEnd &src, const CopyEnd &dst,
-                           const copy::Extent &extent, uint32_t bpe) {
-    if ((!src.texture && !dst.texture) || !extent.width || !extent.height || !extent.depth ||
+static NSError *prepare_image_copy(GarnetDeviceCore &core, const CopyEnd &src, const CopyEnd &dst,
+                                   const copy::Extent &extent, uint32_t bpe,
+                                   NativeComputeRunner::ImageCopy &image, NativeCompiledKernel &kernel) {
+    if (!extent.width || !extent.height || !extent.depth ||
         extent.width > UINT16_MAX || extent.height > UINT16_MAX || extent.depth > UINT16_MAX)
         return make_native_objc_error(5, @"invalid image copy region");
 
-    NativeComputeRunner::ImageCopy image;
     gm_meta_image_copy_key key;
     gm_meta_image_copy_params params = {};
     key.bpe = static_cast<uint8_t>(bpe);
@@ -137,11 +138,45 @@ NSError *submit_image_copy(GarnetDeviceCore &core, const CopyEnd &src, const Cop
     image.groups[2] = msaa ? [(src.texture) gmValidatedDesc].sample_count : extent.depth;
 
     std::lock_guard<std::mutex> lock(core.runnerMutex);
-    const NativeCompiledKernel *kernel = copy_kernel(core, key, err);
-    if (!kernel) return fail();
-    const auto result = core.runner->run_meta_image_copy(*kernel, image);
+    const NativeCompiledKernel *found = copy_kernel(core, key, err);
+    if (!found) return fail();
+    kernel = *found;
+    return nil;
+}
+
+NSError *submit_image_copy(GarnetDeviceCore &core, const CopyEnd &src, const CopyEnd &dst,
+                           const copy::Extent &extent, uint32_t bpe) {
+    NativeComputeRunner::ImageCopy image;
+    NativeCompiledKernel kernel;
+    if (NSError *failure = prepare_image_copy(core, src, dst, extent, bpe, image, kernel)) return failure;
+    std::lock_guard<std::mutex> lock(core.runnerMutex);
+    const auto result = core.runner->run_meta_image_copy(kernel, image);
     if (!result.ok)
         return make_native_objc_error(4, [NSString stringWithUTF8String:result.error.c_str()]);
+    return nil;
+}
+
+NSError *append_image_copy_dispatch(GarnetNativeCommandBuffer *cmd, const CopyEnd &src, const CopyEnd &dst,
+                                    const copy::Extent &extent, uint32_t bpe, GarnetNativeTexture *written,
+                                    const std::vector<id> &used) {
+    auto core = [cmd gmCore];
+    NativeComputeRunner::ImageCopy image;
+    ComputeDispatchItem item;
+    if (NSError *failure = prepare_image_copy(*core, src, dst, extent, bpe, image, item.prebuiltKernel))
+        return failure;
+    NSError *error = nil;
+    if (![cmd gmAllocateTransientBytes:image.table length:sizeof(image.table) outGpuVA:item.imageTableVA
+                                 error:&error])
+        return error ?: make_native_objc_error(4, @"image copy table allocation failed");
+    item.hasPrebuiltKernel = true;
+    item.local[0] = item.local[1] = 8u;
+    std::copy(std::begin(image.groups), std::end(image.groups), item.groups);
+    for (id object : used) {
+        if ([object isKindOfClass:GarnetNativeTexture.class]) item.textures.push_back(object);
+        else if ([object isKindOfClass:GarnetNativeBuffer.class]) item.retainedBuffers.push_back(object);
+    }
+    if (written) item.writtenTextures.push_back(written);
+    [cmd gmAppendComputeDispatch:std::move(item)];
     return nil;
 }
 

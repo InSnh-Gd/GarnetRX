@@ -16,6 +16,7 @@
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_vft.h"
 
+#include "gm_native_objc_mtl4.h"
 #include "gm_native_inline_sampler.h"
 #include "gm_air_metadata.h"
 #include "gm_air_to_nir.h"
@@ -231,9 +232,11 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     using namespace gm::native::mtl;
     const auto tensors = [_pipeline gmFunction].gmComputeResources.tensors;
     uint32_t airType = 0, bytes = 0;
+    if (type == 143 /* MTLTensorDataTypeInt4 */) airType = ComputeTensorBindings::kInt4;
+    else if (type == 144 /* MTLTensorDataTypeUInt4 */) airType = ComputeTensorBindings::kUint4;
     if (_ended || index >= _maxBoundSlotPlusOne || !_slots[index].buffer ||
         _slots[index].effectiveVA != desc.address ||
-        !mtl_data_type_to_air_fc(type, airType, bytes) || bytes != desc.element_bytes ||
+        (!airType && !mtl_data_type_to_air_fc(type, airType, bytes)) || bytes != desc.element_bytes ||
         !tensors.matches(index, airType & 0xffu, desc)) {
         [_cmdBuf gmRecordEncodeError:make_native_objc_error(5, @"invalid tensor backing, rank or type")];
         return NO;
@@ -1181,6 +1184,8 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         ok = [(GarnetNativeVisibleFunctionTable *)resource device] == _device;
     } else if ([resource isKindOfClass:[GarnetNativeIntersectionFunctionTable class]]) {
         ok = [(GarnetNativeIntersectionFunctionTable *)resource device] == _device;
+    } else if ([resource isKindOfClass:[GarnetNativeTensor class]]) {
+        ok = [(GarnetNativeTensor *)resource gmBacking].device == _device;
     }
     if (!ok) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
@@ -1755,16 +1760,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
             5, [NSString stringWithUTF8String:err.c_str()])];
         return;
     }
-    if (needsHostSync) {
-        GarnetNativeBuffer *syncBuf = isBuf ? static_cast<GarnetNativeBuffer *>(resource) : nil;
+    /* A buffer without a second copy is visible to the CPU once the command buffer completes. */
+    GarnetNativeBuffer *syncBuf = isBuf ? static_cast<GarnetNativeBuffer *>(resource) : nil;
+    if (needsHostSync && [syncBuf gmIsManagedDualCopy]) {
         /* Explicit host-visibility sync for Managed resources (SDMA VRAM->GTT readback if dual-copy). */
         [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-            if (syncBuf && [syncBuf gmIsManagedDualCopy]) {
-                NSError *rbErr = nil;
-                if (![syncBuf gmSyncManagedReadbackIfNeeded:&rbErr]) {
-                    return rbErr;
-                }
-            }
+            NSError *rbErr = nil;
+            if (![syncBuf gmSyncManagedReadbackIfNeeded:&rbErr]) return rbErr;
 #if defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_mfence();
 #else
@@ -1803,16 +1805,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, [NSString stringWithUTF8String:err.c_str()])];
         return;
-    }
-    if (needsHostSync) {
-        [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-#if defined(__x86_64__) || defined(__i386__)
-            __builtin_ia32_mfence();
-#else
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
-            return nil;
-        }];
     }
 }
 

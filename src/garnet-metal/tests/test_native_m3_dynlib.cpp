@@ -43,8 +43,8 @@ static void test_gate_and_install_name() {
     CHECK(native_dynlib_ready(false, nullptr), "non-WS default reports ready=true");
     CHECK(!native_dynlib_ready(false, "0"), "non-WS env=0 reports ready=false");
     CHECK(native_dynlib_ready(false, "1"), "non-WS env=1 reports ready=true");
-    CHECK(!native_dynlib_ready(true, "1"), "WindowServer forces ready=false even with env=1");
-    CHECK(!native_dynlib_ready(true, nullptr), "WindowServer forces ready=false on default env");
+    CHECK(native_dynlib_ready(true, nullptr), "WindowServer is ready on default env");
+    CHECK(!native_dynlib_ready(true, "0"), "WindowServer honours =0");
 
     std::string err;
     CHECK(validate_install_name("@executable_path/libfx.grdl", err), "valid installName");

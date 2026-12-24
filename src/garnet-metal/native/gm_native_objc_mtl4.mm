@@ -49,16 +49,9 @@ namespace {
 static constexpr uint64_t kDefaultAllocatorBytes = 4ull * 1024ull * 1024ull; /* 4 MiB ring */
 static constexpr uint64_t kMaxArgTableBindings   = gm::native::kNativeMtl4MaxBindings;
 
-static std::atomic<uint64_t> g_nextTensorResourceID{0x100000000ull};
+/* Keyed by the tensor's resource ID, the GPU address of its descriptor. */
 static std::mutex g_tensorRegistryMutex;
 static std::unordered_map<uint64_t, __weak GarnetNativeTensor *> g_tensorRegistry;
-
-static uint64_t register_tensor(GarnetNativeTensor *tensor) {
-    const uint64_t rid = g_nextTensorResourceID.fetch_add(1ull, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lock(g_tensorRegistryMutex);
-    g_tensorRegistry[rid] = tensor;
-    return rid;
-}
 
 static GarnetNativeTensor * _Nullable lookup_tensor(uint64_t rid) {
     std::lock_guard<std::mutex> lock(g_tensorRegistryMutex);
@@ -294,7 +287,7 @@ __attribute__((visibility("hidden")))
     NSUInteger _usage;
     BOOL _standalone; /* owns its backing, which Metal does not expose */
     gm::native::NativeTensorGpuDescriptor _desc;
-    uint64_t _resourceID;
+    GarnetNativeBuffer *_descriptorBuffer; /* GPU copy of _desc, made by the first -gpuResourceID */
 }
 
 - (nullable instancetype)initWithBuffer:(GarnetNativeBuffer *)buffer
@@ -327,13 +320,13 @@ __attribute__((visibility("hidden")))
 
     _buffer = buffer;
     _offset = effectiveOffset;
-    _resourceID = register_tensor(self);
     return self;
 }
 
 - (void)dealloc {
+    if (!_descriptorBuffer) return;
     std::lock_guard<std::mutex> lock(g_tensorRegistryMutex);
-    g_tensorRegistry.erase(_resourceID);
+    g_tensorRegistry.erase(_descriptorBuffer.gpuAddress);
 }
 
 - (nullable GarnetNativeBuffer *)buffer { return _standalone ? nil : _buffer; }
@@ -345,10 +338,19 @@ __attribute__((visibility("hidden")))
 - (NSUInteger)rank { return _desc.rank; }
 - (uint64_t)gpuAddress { return _desc.address; }
 
+/* Shaders load this value from an argument buffer and read the descriptor behind it. */
 - (MTLResourceID)gpuResourceID {
-    MTLResourceID rid{};
-    rid._impl = _resourceID;
-    return rid;
+    @synchronized (self) {
+        if (_descriptorBuffer) return MTLResourceID{._impl = _descriptorBuffer.gpuAddress};
+        GarnetNativeBuffer *copy = [(GarnetDevice *)_buffer.device newBufferWithLength:sizeof(_desc)
+                                                                             options:MTLResourceStorageModeShared];
+        if (!copy.contents || !copy.gpuAddress) return MTLResourceID{};
+        std::memcpy(copy.contents, &_desc, sizeof(_desc));
+        _descriptorBuffer = copy;
+        std::lock_guard<std::mutex> lock(g_tensorRegistryMutex);
+        g_tensorRegistry[copy.gpuAddress] = self;
+        return MTLResourceID{._impl = copy.gpuAddress};
+    }
 }
 
 - (const gm::native::NativeTensorGpuDescriptor &)gmTensorDescriptor {
@@ -1186,6 +1188,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     GarnetDevice *dev = self.device;
     if (dev && _backingQueue) {
         _innerCB = [_backingQueue commandBuffer];
+        [_innerCB gmRetainInFlight:allocator];
     }
     _residency = [NSMutableSet set];
     _recording = YES;
@@ -1282,6 +1285,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NSMutableSet<GarnetNativeResidencySet *> *_residency;
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     GarnetNativeCommandQueue *_backingQueue;
+    GarnetNativeCommandBuffer *_last; /* the last one committed */
 }
 
 - (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -1324,8 +1328,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)commit:(id _Nonnull const * _Nonnull)commandBuffers
          count:(NSUInteger)count
        options:(nullable id)options {
-    const CFTimeInterval tStart = CACurrentMediaTime();
     NSError *firstErr = nil;
+    NSMutableArray<GarnetNativeCommandBuffer *> *committed = [NSMutableArray array];
     NSSet *queueSets;
     @synchronized (_residency) { queueSets = [_residency copy]; }
     /* A suspended render pass must be resumed by the next pass of the same commit. */
@@ -1350,59 +1354,62 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             continue;
         }
         GarnetNativeCommandBuffer *inner = [m4cb gmInnerCommandBuffer];
+        [inner gmMoveToQueue:_backingQueue]; /* recorded without knowing which queue would run it */
         [inner commit];
-        [inner waitUntilCompleted];
-        if (inner.error && !firstErr) {
-            firstErr = inner.error;
-        }
-        [m4cb gmSetLastError:inner.error];
+        [committed addObject:inner];
+        _last = inner;
     }
-    const CFTimeInterval tEnd = CACurrentMediaTime();
+    if (!options) return;
 
-    if (options) {
-        GarnetNativeMTL4CommitFeedback *fb =
-            [[GarnetNativeMTL4CommitFeedback alloc] initWithError:firstErr
-                                                        startTime:tStart
-                                                          endTime:tEnd];
-        /* Apple macOS 26 MTL4CommitOptions uses commitFeedbackDispatch -> executeBlocksWithCommitFeedback:. */
-        SEL dispSel = sel_registerName("commitFeedbackDispatch");
-        SEL execSel = sel_registerName("executeBlocksWithCommitFeedback:");
-        if ([options respondsToSelector:dispSel]) {
-            id disp = ((id (*)(id, SEL))objc_msgSend)(options, dispSel);
-            if (disp && [disp respondsToSelector:execSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(disp, execSel, fb);
-            }
-        } else {
-            SEL fbSel = sel_registerName("feedbackHandlers");
-            if ([options respondsToSelector:fbSel]) {
-                id arr = ((id (*)(id, SEL))objc_msgSend)(options, fbSel);
-                if ([arr isKindOfClass:[NSArray class]]) {
-                    for (id block in static_cast<NSArray *>(arr)) {
-                        void (^handler)(id) = block;
-                        if (handler) handler(fb);
-                    }
-                }
-            }
-        }
-    }
+    /* The options object may be reused at once: take its handlers now. */
+    id dispatcher = nil;
+    NSArray *handlers = nil;
+    /* MTL4CommitOptions keeps them behind commitFeedbackDispatch. */
+    SEL dispSel = sel_registerName("commitFeedbackDispatch");
+    SEL execSel = sel_registerName("executeBlocksWithCommitFeedback:");
+    SEL listSel = sel_registerName("feedbackHandlers");
+    if ([options respondsToSelector:dispSel])
+        dispatcher = ((id (*)(id, SEL))objc_msgSend)(options, dispSel);
+    else if ([options respondsToSelector:listSel])
+        handlers = [((id (*)(id, SEL))objc_msgSend)(options, listSel) copy];
+    if (![dispatcher respondsToSelector:execSel]) dispatcher = nil;
+    if (!dispatcher && ![handlers isKindOfClass:NSArray.class]) return;
+    void (^report)(id) = ^(id) {
+        NSError *error = firstErr;
+        for (GarnetNativeCommandBuffer *cb in committed) error = error ?: cb.error;
+        id fb = [[GarnetNativeMTL4CommitFeedback alloc] initWithError:error
+                                                            startTime:[(id<MTLCommandBuffer>)committed.firstObject GPUStartTime]
+                                                              endTime:[(id<MTLCommandBuffer>)committed.lastObject GPUEndTime]];
+        if (dispatcher) ((void (*)(id, SEL, id))objc_msgSend)(dispatcher, execSel, fb);
+        for (void (^handler)(id) in handlers) handler(fb);
+    };
+    /* Command buffers of a queue finish in order. */
+    if (committed.count) [committed.lastObject addCompletedHandler:report];
+    else report(nil);
 }
+
+- (GarnetNativeCommandBuffer *)gmCommitQueueOperation:(void (^)(GarnetNativeCommandBuffer *))encode {
+    GarnetNativeCommandBuffer *cb = [_backingQueue commandBuffer];
+    if (encode) encode(cb);
+    [cb commit];
+    _last = cb;
+    return cb;
+}
+
+- (void)gmWaitUntilIdle { [_last waitUntilCompleted]; }
 
 - (void)signalEvent:(id)event value:(uint64_t)value {
     auto *native = static_cast<GarnetNativeEvent *>(event);
     if (![native isKindOfClass:[GarnetNativeEvent class]] || native.device != _device)
         [NSException raise:NSInvalidArgumentException format:@"invalid Metal 4 signal event"];
-    NSError *error = nil;
-    if (![native gmSignalValue:value error:&error])
-        [NSException raise:NSInternalInconsistencyException format:@"Metal 4 event signal failed: %@", error];
+    [self gmCommitQueueOperation:^(GarnetNativeCommandBuffer *cb) { [cb encodeSignalEvent:event value:value]; }];
 }
 
 - (void)waitForEvent:(id)event value:(uint64_t)value {
     auto *native = static_cast<GarnetNativeEvent *>(event);
     if (![native isKindOfClass:[GarnetNativeEvent class]] || native.device != _device)
         [NSException raise:NSInvalidArgumentException format:@"invalid Metal 4 wait event"];
-    NSError *error = nil;
-    if ([native gmWaitForValue:value timeoutMS:30000 error:&error] != gm::native::mtl::EventWaitResult::Satisfied)
-        [NSException raise:NSInternalInconsistencyException format:@"Metal 4 event wait failed: %@", error];
+    [self gmCommitQueueOperation:^(GarnetNativeCommandBuffer *cb) { [cb encodeWaitForEvent:event value:value]; }];
 }
 
 - (NSString *)rdna4LastSubmittedQueue {

@@ -165,7 +165,9 @@ Keep watchdog health criteria and dwell unchanged. Match buffered registry outpu
 
 ## 6. Single-level tiled 2D color copies
 
-**Accepted.** SDMA7 can copy uncompressed color between buffers and tiled surfaces. Direct tiled-to-tiled copies require matching layouts and formats, distinct addresses, and origins and extents aligned to the 256-byte microtile. Both addresses include the surface tile XOR.
+**Superseded for the native backend.** All buffer and texture copies inside a command buffer are compute dispatches, linear surfaces included, and small or interleaved buffer copies are too. Work on the DMA engine cannot be ordered against the other queues on the GPU, so each switch blocked the CPU until the previous engine was idle. On an RX 9060 XT, a command buffer alternating 60 dispatches and copies went from 7.7 ms to 1.4 ms for buffers and from 3.5 ms to 0.6 ms for textures. The DMA engine is kept for large copies in command buffers without other GPU work, and for uploads outside command buffers. The text below describes the earlier choice.
+
+**Previously accepted.** SDMA7 can copy uncompressed color between buffers and tiled surfaces. Direct tiled-to-tiled copies require matching layouts and formats, distinct addresses, and origins and extents aligned to the 256-byte microtile. Both addresses include the surface tile XOR.
 
 For DCC color and unaligned regions, use compute with unsigned views of the same element size. This preserves the source bits across normalized and floating-point formats. Keep the descriptor storage alive until the submission retires. A linear byte copy would ignore the tile layout and compression state.
 
@@ -203,6 +205,7 @@ Emit the sample radius alongside the sample locations in the render pass state. 
 The system OpenGL renderer hands over shaders in a private form that only macOS's own GPU compiler turns into AIR. The native backend loads that system library on first use, as the older backend does, and compiles the resulting AIR itself. The bundle gate accepts this one exact path as a string; linking or bundling LLVM still fails. The GL surface bridge and the shader conversion live in headers shared by both backends. Video codecs open their own Vulkan video device, because the native backend has none to share.
 
 ## Change Log
+- `2026-12-24`: The native backend decides what WindowServer gets in one place (`gm_native_ws_policy.h`). Tessellation, mesh and object shaders, tile shaders, visible function tables, dynamic libraries, binary archives, no-copy buffers and the disk ISA cache are on there; asynchronous render, commit hold and zero-copy IOSurfaces stay off until the display ordering is verified. Live verification in WindowServer is outstanding.
 - `2026-12-22`: Implemented archive-driven sparse RADV Darwin entrypoint tables (`LC_DYLD_CHAINED_FIXUPS`, `-Wl,-undefined,dynamic_lookup` removed) and GarnetMetal cold-start fixes (`LC_UUID`, single pipecache load, lazy pretranslate worker spawn).
 - `2026-12-10`: Initial functional-domain consolidation (`b10f3daf`, `4fe4768d`, `baf78041`, `47d6c187`, `180cc044`, `0ba0ba4e`, `3ced94ac`, Mesa `547855b0870`).
 - `2026-12-18`: Implemented userspace zero-syscall read-only timeline counter page consumer (`0x80000004`) and submit-boundary BAR0 `gm_bytes_ring` WC drain.

@@ -54,6 +54,8 @@ namespace gm::native::mtl {
 struct ComputeDispatchItem {
     GarnetNativeComputePipelineState *pipeline = nil;
     bool hasPrebuiltKernel = false;
+    uint32_t rawUserSgprs = 0u; /* the prebuilt kernel takes rawUserData instead of a stage table */
+    uint32_t rawUserData[6] = {};
     gm::native::NativeCompiledKernel prebuiltKernel;
     uint32_t local[3] = {1u, 1u, 1u};
     uint32_t groups[3] = {1u, 1u, 1u};
@@ -109,7 +111,7 @@ struct BlitFillItem {
 };
 
 /* Caller holds core.diskCacheMutex. Shared lazy GRBA v3 writable cache init
- * (sandbox-safe _CS_DARWIN_USER_CACHE_DIR, GARNET_NATIVE_DISK_CACHE=1, WS always OFF). */
+ * (sandbox-safe _CS_DARWIN_USER_CACHE_DIR, GARNET_NATIVE_DISK_CACHE=0 disables; WS always OFF). */
 __attribute__((visibility("hidden")))
 gm::native::NativeIsaDiskCache * _Nullable ensure_disk_cache_locked(GarnetDeviceCore &core,
                                                                     bool isWs);

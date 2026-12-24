@@ -9,6 +9,7 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_MESH_STAGE_A_PURE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_MESH_STAGE_A_PURE_H
 
+#include "gm_native_ws_policy.h"
 #include "gm_native_mesh_tess.h"
 
 #include <cstdint>
@@ -52,7 +53,7 @@ inline bool native_mesh_enabled(const char *env_val) {
 inline bool native_mesh_ready(bool is_window_server,
                               const char *env_val,
                               bool render_ready) {
-    if (is_window_server || !render_ready) {
+    if (ws_refuses(is_window_server, WsFeature::Mesh) || !render_ready) {
         return false;
     }
     return native_mesh_enabled(env_val);

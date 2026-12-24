@@ -43,8 +43,8 @@ void test_decision4_gate() {
           "non-WS default ready");
     check(native_tess_ready(false, "1"), "non-WS with env=1 ready");
     check(!native_tess_ready(false, "0"), "non-WS with env=0 disabled");
-    check(!native_tess_ready(true, "1"), "WindowServer with env=1 always disabled");
-    check(!native_tess_ready(true, nullptr), "WindowServer default always disabled");
+    check(native_tess_ready(true, nullptr), "WindowServer is ready by default");
+    check(!native_tess_ready(true, "0"), "WindowServer honours =0");
 }
 
 void test_descriptor_and_scale() {

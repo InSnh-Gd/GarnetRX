@@ -14,8 +14,10 @@
 #import <Metal/MTL4LibraryFunctionDescriptor.h>
 #import <Metal/MTLTensor.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 @interface NSObject (GarnetTensorTest)
 + (id<MTLDevice>)createDefaultDeviceWithError:(NSError **)error;
@@ -233,6 +235,121 @@ static void run(id<MTLDevice> device) {
     }
 }
 
+API_AVAILABLE(macos(26.0))
+static id<MTLTensor> matrix(id<MTLDevice> device, MTLTensorDataType type, NSInteger columns, NSInteger rows, id<MTLBuffer> *backing) {
+    const BOOL packed = type == MTLTensorDataTypeInt4;
+    const NSInteger shape[] = {columns, rows}, strides[] = {1, packed ? 256 : columns + 3};
+    MTLTensorDescriptor *desc = [MTLTensorDescriptor new];
+    desc.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:shape];
+    desc.strides = [[MTLTensorExtents alloc] initWithRank:2 values:strides];
+    desc.usage = MTLTensorUsageCompute;
+    desc.dataType = type;
+    *backing = [device newBufferWithLength:(NSUInteger)(strides[1] * rows * 4) options:MTLResourceStorageModeShared];
+    NSError *error = nil;
+    id<MTLTensor> tensor = [*backing newTensorWithDescriptor:desc offset:0 error:&error];
+    check(tensor != nil, error.localizedDescription ?: @"matrix");
+    return tensor;
+}
+
+// Tensors in an argument buffer, slices, inline tensors, cooperative results and packed operands,
+// next to each other in one kernel, against plain loops. Values are small integers: results are exact.
+API_AVAILABLE(macos(26.0))
+static void run_products(id<MTLDevice> device) {
+    enum { M = 40, N = 45, K = 37, Threads = 64 };
+    NSError *error = nil;
+    id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTL4CommandBuffer> cmd = [device newCommandBuffer];
+    MTL4ArgumentTableDescriptor *desc = [MTL4ArgumentTableDescriptor new];
+    desc.maxBufferBindCount = 5;
+    id<MTL4ArgumentTable> table = [device newArgumentTableWithDescriptor:desc error:&error];
+    id<MTLComputePipelineState> pso = make_pipeline(compiler, @"products",
+        @"#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+         "using namespace mpp::tensor_ops;\n"
+         "typedef tensor<device half, dextents<int, 2>> H; typedef tensor<device float, dextents<int, 2>> F;\n"
+         "struct Args { H a; device float *scale; F c; };\n"
+         "kernel void products(constant Args &s [[buffer(0)]], H b [[buffer(1)]],"
+         " tensor<device int4b_format, dextents<int, 2>> q [[buffer(2)]], F d [[buffer(3)]], device float *sum [[buffer(4)]],"
+         " uint2 g [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {\n"
+         "  constexpr matmul2d_descriptor k(32, 32, dynamic_length_v<int>, false, false, false, matmul2d_descriptor::mode::multiply);\n"
+         "  matmul2d<k, execution_simdgroups<2>> op;\n"
+         "  H left = s.a; F out = s.c; auto l = left.slice(0, int(g.y * 32));\n"
+         "  threadgroup float scratch[32 * 32];\n"
+         "  auto t = tensor<threadgroup float, extents<int, 32, 32>, tensor_inline>(scratch, extents<int, 32, 32>());\n"
+         "  auto right = b.slice(int(g.x * 32), 0); op.run(l, right, t);\n"
+         "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "  for (uint e = i; e < 1024; e += 64) {\n"
+         "    const int x = e % 32, y = e / 32;\n"
+         "    out[int(g.x * 32) + x, int(g.y * 32) + y] = t[x, y] * s.scale[0] + left.get_extent(1);\n"
+         "  }\n"
+         "  auto r = q.slice(int(g.x * 32), 0);\n"
+         "  auto ct = op.get_destination_cooperative_tensor<decltype(l), decltype(r), float>();\n"
+         "  op.run(l, r, ct);\n"
+         "  for (ushort e = 0; e < ct.get_capacity(); ++e) if (ct.is_valid_element(e)) {\n"
+         "    auto at = ct.get_multidimensional_index(e); ct[e] = max(ct[e], 0.0f) + at[0] + 2 * at[1]; }\n"
+         "  auto to = d.slice(int(g.x * 32), int(g.y * 32)); ct.store(to);\n"
+         "  if (i == 0 && g.x == 0 && g.y == 0) { sum[0] = q.get_extent(0); sum[1] = q.get_stride(1); sum[2] = l.get_extent(1); }\n"
+         "}\n");
+    check(compiler && queue && allocator && cmd && table && pso, error.localizedDescription ?: @"product objects");
+
+    id<MTLBuffer> ab, bb, qb, cb, db;
+    id<MTLTensor> a = matrix(device, MTLTensorDataTypeFloat16, K, M, &ab), b = matrix(device, MTLTensorDataTypeFloat16, N, K, &bb);
+    id<MTLTensor> q = matrix(device, MTLTensorDataTypeInt4, N + 1, K, &qb);
+    id<MTLTensor> c = matrix(device, MTLTensorDataTypeFloat32, N, M, &cb), d = matrix(device, MTLTensorDataTypeFloat32, N, M, &db);
+    __fp16 *av = ab.contents, *bv = bb.contents;
+    uint8_t *qv = qb.contents;
+    float *cv = cb.contents, *dv = db.contents;
+    memset(qv, 0, qb.length);
+    for (int y = 0; y < M; ++y) for (int x = 0; x < K; ++x) av[y * (K + 3) + x] = (x * 7 + y * 13 + x * y) % 9 - 4;
+    for (int y = 0; y < K; ++y) for (int x = 0; x < N; ++x) {
+        bv[y * (N + 3) + x] = (x * 5 + y * 3 + x * y) % 7 - 3;
+        qv[y * 128 + x / 2] |= (uint8_t)((((x * 3 + y * 11) % 15 - 7) & 15) << (x % 2 * 4));
+    }
+    for (int i = 0; i < M * (N + 3); ++i) cv[i] = dv[i] = guardValue;
+    id<MTLBuffer> scale = storage(device), args = storage(device), sum = storage(device);
+    ((float *)scale.contents)[0] = 2;
+    uint64_t *fields = args.contents;
+    fields[0] = a.gpuResourceID._impl;
+    fields[1] = scale.gpuAddress;
+    fields[2] = c.gpuResourceID._impl;
+    [table setAddress:args.gpuAddress atIndex:0];
+    [table setResource:b.gpuResourceID atBufferIndex:1];
+    [table setResource:q.gpuResourceID atBufferIndex:2];
+    [table setResource:d.gpuResourceID atBufferIndex:3];
+    [table setAddress:sum.gpuAddress atIndex:4];
+    MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+    id<MTLResidencySet> resident = [device newResidencySetWithDescriptor:rd error:&error];
+    const id<MTLAllocation> all[] = {a, c, scale};
+    [resident addAllocations:all count:3];
+    [resident commit];
+    [queue addResidencySet:resident];
+    [cmd beginCommandBufferWithAllocator:allocator];
+    id<MTL4ComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setArgumentTable:table];
+    [enc dispatchThreadgroups:MTLSizeMake(2, 2, 1) threadsPerThreadgroup:MTLSizeMake(Threads, 1, 1)];
+    [enc endEncoding];
+    finish(queue, allocator, cmd, NO);
+    for (int y = 0; y < M; ++y) for (int x = 0; x < N + 3; ++x) {
+        float first_product = 0, packed = 0;
+        for (int k = 0; k < K && x < N; ++k) {
+            const float l = av[y * (K + 3) + k];
+            first_product += l * bv[k * (N + 3) + x];
+            packed += l * ((x * 3 + k * 11) % 15 - 7);
+        }
+        const BOOL inside = x < N;
+        const float wantC = inside ? 2 * first_product + M : guardValue;
+        const float wantD = inside ? fmaxf(packed, 0) + x % 32 + 2 * (y % 32) : guardValue;
+        const float gotC = cv[y * (N + 3) + x], gotD = dv[y * (N + 3) + x];
+        check(gotC == wantC, [NSString stringWithFormat:@"argument buffer product [%d,%d] %g, expected %g", x, y, gotC, wantC]);
+        check(gotD == wantD, [NSString stringWithFormat:@"packed cooperative product [%d,%d] %g, expected %g", x, y, gotD, wantD]);
+    }
+    const float *sizes = sum.contents;
+    check(sizes[0] == N + 1 && sizes[1] == 256 && sizes[2] == M, @"tensor queries");
+    puts("PASS argument buffer tensors, slices, inline and cooperative tensors, packed operand, guards");
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc != 2) return 2;
@@ -252,6 +369,7 @@ int main(int argc, const char **argv) {
             id<MTLDevice> dev = [NSClassFromString(@"GarnetDevice") createDefaultDeviceWithError:&error];
             check(dev != nil, error.localizedDescription ?: @"native device");
             run(dev);
+            run_products(dev);
             return 0;
         }
         return 77;

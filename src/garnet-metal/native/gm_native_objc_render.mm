@@ -447,7 +447,7 @@ bool collect_stage_links(GarnetDevice *device, GarnetNativeFunction *entryFn, id
         if (!gm::native::dynlib::native_dynlib_ready(
                 gm::native::mtl::is_current_process_window_server(),
                 std::getenv("GARNET_NATIVE_DYNLIB"))) {
-            outErr = "UNSUPPORTED: preloadedLibraries/binaryFunctions disabled (set GARNET_NATIVE_DYNLIB=1)";
+            outErr = "UNSUPPORTED: preloadedLibraries/binaryFunctions unavailable here (GARNET_NATIVE_DYNLIB=0 disables them)";
             return false;
         }
         NSMutableArray<GarnetNativeDynamicLibrary *> *dynLibs = [NSMutableArray array];
@@ -592,7 +592,7 @@ bool collect_stage_links(GarnetDevice *device, GarnetNativeFunction *entryFn, id
     if (!gm::native::vft::native_vft_ready(
             gm::native::mtl::is_current_process_window_server(),
             std::getenv("GARNET_NATIVE_VFT"))) {
-        outErr = "UNSUPPORTED: linkedFunctions disabled (set GARNET_NATIVE_VFT=1)";
+        outErr = "UNSUPPORTED: linkedFunctions unavailable here (GARNET_NATIVE_VFT=0 disables them)";
         return false;
     }
     gm::native::dynlib::CrossLibLinkedPlan crossPlan;
@@ -838,7 +838,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 
     /* Lookup order: (1) explicit MTLBinaryArchive [caller], (2) read-only NMAIRPK1 pack
      * (zero writes, active for WindowServer/sandboxed processes), (3) writable GRBA v3
-     * disk cache (GARNET_NATIVE_DISK_CACHE=1, WS always OFF), (4) live AIR->NIR->ACO. */
+     * disk cache (GARNET_NATIVE_DISK_CACHE=0 disables, WS always OFF), (4) live AIR->NIR->ACO. */
     const bool canSaveDiskCache =
         gm::native::native_disk_cache_ready(isWs, std::getenv("GARNET_NATIVE_DISK_CACHE"));
     auto hasLinkedFns = [](id linkedObj) -> bool {

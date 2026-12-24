@@ -11,6 +11,19 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
+/* A Metal 4 commit returns before the GPU has run the work. */
+API_AVAILABLE(macos(26.0))
+static void run_and_wait(id<MTL4CommandQueue> queue, const id<MTL4CommandBuffer> *batch) {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        (void)feedback;
+        dispatch_semaphore_signal(done);
+    }];
+    [queue commit:batch count:1 options:options];
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+}
+
 static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     CHECK([device respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]);
     NSError *err = nil;
@@ -87,7 +100,7 @@ static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     [post endEncoding];
     [cb endCommandBuffer];
     id<MTL4CommandBuffer> batch[] = {cb};
-    [q commit:batch count:1];
+    run_and_wait(q, batch);
     CHECK(![(id)cb error]);
     for (NSUInteger i=0; i<b.length; ++i) {
         BOOL copied = i >= offset && i < offset+h*pitch && (i-offset)%pitch < 4*w;
@@ -110,12 +123,12 @@ static int run(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     [cb beginCommandBufferWithAllocator:allocator];
     [cb useResidencySet:set];
     [cb endCommandBuffer];
-    [q commit:batch count:1];
+    run_and_wait(q, batch);
     CHECK([(id)cb error] != nil);
     [allocator reset];
     [cb beginCommandBufferWithAllocator:allocator];
     [cb endCommandBuffer];
-    [q commit:batch count:1];
+    run_and_wait(q, batch);
     CHECK(![(id)cb error]);
     puts("PASS invalid allocation and alias rejection, queue detach and command reuse");
     return 0;

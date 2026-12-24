@@ -12,6 +12,19 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
+/* A Metal 4 commit returns before the GPU has run the work. */
+API_AVAILABLE(macos(26.0))
+static void run_and_wait(id<MTL4CommandQueue> queue, const id<MTL4CommandBuffer> *batch) {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        (void)feedback;
+        dispatch_semaphore_signal(done);
+    }];
+    [queue commit:batch count:1 options:options];
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+}
+
 static int run(id<MTLDevice> dev) API_AVAILABLE(macos(26.0)) {
     NSError *err = nil;
     id<MTL4CommandQueue> queue = [dev newMTL4CommandQueue];
@@ -91,7 +104,7 @@ static int run(id<MTLDevice> dev) API_AVAILABLE(macos(26.0)) {
         [enc endEncoding];
     }
     [cmd endCommandBuffer];
-    [queue commit:batch count:1];
+    run_and_wait(queue, batch);
     if ([(id)cmd error]) NSLog(@"command %@", [(id)cmd error]);
     CHECK(![(id)cmd error] && out[0] == 0 && out[65] == 0);
     for (unsigned i = 1; i <= 64; ++i) CHECK(fabsf(out[i] - (4*i + 64)/255.f) < 1.e-5f);
@@ -106,7 +119,7 @@ static int run(id<MTLDevice> dev) API_AVAILABLE(macos(26.0)) {
         [enc dispatchThreads:size threadsPerThreadgroup:size];
         [enc endEncoding];
         [cmd endCommandBuffer];
-        [queue commit:batch count:1];
+        run_and_wait(queue, batch);
         /* An empty ID is an unbound slot, which reads zero like a nil texture. */
         if (i < 2) CHECK([(id)cmd error]);
         else {

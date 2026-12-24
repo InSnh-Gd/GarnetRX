@@ -2258,7 +2258,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         res.error = "runner is not initialized";
         return res;
     }
-    if (dispatches.empty()) {
+    if (dispatches.empty() && opts.timestamp_writes.empty()) {
         res.error = "empty dispatch list";
         return res;
     }

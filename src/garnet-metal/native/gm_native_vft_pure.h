@@ -18,6 +18,7 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_VFT_PURE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_VFT_PURE_H
 
+#include "gm_native_ws_policy.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -99,7 +100,7 @@ inline bool native_vft_enabled(const char *env_val) {
 
 /* Forced false in WindowServer; default-ON with GARNET_NATIVE_VFT=0 kill-switch. */
 inline bool native_vft_ready(bool is_window_server, const char *env_val) {
-    if (is_window_server) {
+    if (ws_refuses(is_window_server, WsFeature::VisibleFunctionTables)) {
         return false;
     }
     return native_vft_enabled(env_val);

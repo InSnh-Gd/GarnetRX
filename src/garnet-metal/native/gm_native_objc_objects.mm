@@ -370,7 +370,12 @@ gm::native::NativeIsaDiskCache *ensure_disk_cache_locked(GarnetDeviceCore &core,
                               : "unknown.exe";
     /* shortcut: derive identity from executable path + uid until Security.framework
      * is linked for SecCodeCopySelf code-signature identity hashing. */
-    const std::string identity = std::string(exePath) + "|uid=" + std::to_string(static_cast<unsigned long>(::getuid()));
+    const std::string build = gm::native::native_disk_cache_build_identity();
+    if (build.empty()) {
+        return nullptr;
+    }
+    const std::string identity = std::string(exePath) + "|uid=" +
+        std::to_string(static_cast<unsigned long>(::getuid())) + "|" + build;
 
     auto cache = std::make_unique<gm::native::NativeIsaDiskCache>();
     std::string err;
@@ -575,6 +580,9 @@ static std::shared_ptr<const NativeKernelBindings> unpack_bindings(const ba::Arc
     return NativeKernelBindings::from_words(payload.bindings, *out) ? out : nullptr;
 }
 
+static_assert(ComputeTensorBindings::kInt4 == gm::air::kGmAirTensorInt4 &&
+              ComputeTensorBindings::kUint4 == gm::air::kGmAirTensorUint4);
+
 static ComputeResources compute_resources(const gm::air::AirModule &mod,
                                           const gm::air::AirEntryPointMeta &entry) {
     using gm::air::AirArgKind;
@@ -594,9 +602,6 @@ static ComputeResources compute_resources(const gm::air::AirModule &mod,
     for (const auto &arg : entry.inputs) {
         if (arg.unused) continue;
         if (arg.kind == AirArgKind::ArgumentBuffer) r.hasArgumentBuffer = true;
-        for (const auto &field : arg.argbuf_fields) {
-            if (field.kind == AirArgKind::Tensor) r.unsupported = true;
-        }
         if (arg.kind == AirArgKind::Buffer) {
             if (arg.has_location_index &&
                 arg.location_index < gm::native::kNativeMtl4MaxBindings &&
