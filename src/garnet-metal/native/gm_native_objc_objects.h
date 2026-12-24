@@ -90,7 +90,8 @@ struct GarnetDeviceCore {
     std::map<uint64_t, BufferEntry> buffers;
     std::unique_ptr<gm::native::NativeComputeRunner> runner;
     std::mutex runnerMutex;
-    NativeCompiledKernel imageUpload, imageReadback, imageCopy;
+    /* Image copy kernels by variant, built on first use; guarded by runnerMutex. */
+    std::map<uint32_t, NativeCompiledKernel> imageCopyKernels;
     std::unique_ptr<gm::native::NativeGfxRunner> gfxRunner;
     std::mutex gfxMutex;
     std::unordered_map<uint64_t, CachedMetaGfxPipeline> metaClearCache;
