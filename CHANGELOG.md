@@ -4,7 +4,7 @@ All notable user-visible changes to Garnet are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.3.0-alpha` pure-native `NativeMetal-AMD` track).
 
-## [0.3.1] - Unreleased
+## [0.3.1] - 2026-12-25
 
 Maintenance release for `main`. Core kernel, display, S3 sleep/wake, Metal, VideoToolbox, `Garnet.app` (including `GarnetCoreTests`), and recovery-uninstall paths were compiled on macOS and verified on an RX 9060 XT under Full SIP (`0x00000000`) with AMFI enabled; see "Known limitations and unverified scope" for remaining hardware gaps.
 
@@ -47,13 +47,14 @@ Maintenance release for `main`. Core kernel, display, S3 sleep/wake, Metal, Vide
   - DisplayPort link repeaters are returned to transparent mode before 8b/10b training, and the DP 2.x MST enable is written to the correct register.
   - HDMI Forum sink data block parsing, CTA 8K and DCI 4Kp100 timings, DisplayID type II, V, VI and X timings and DisplayID 1.0/1.1 blocks.
   - Monitors without DDC volume respond to the volume slider and mute; 4, 6 and 8 channel outputs declare the HDMI channel order; invalid samples play as silence.
-- **Metal**
+- **Metal and Vulkan**
   - Dispatches with more than 65,535 threadgroups in one dimension now run completely, including indirect dispatches and compute indirect command buffers.
   - Completion handlers run after a failed `commit`; a submit that fails with anything but out-of-memory quarantines the process's device.
   - An IOSurface whose write-back fails stays dirty and is written again.
   - Metal 4: CPU writes to Managed buffers (`didModifyRange:`) reach the GPU, and a command queue stops for good only when the device is lost.
   - Cached shaders are translated again after a translator update.
   - Shaders that ask whether a sparse texture tile is resident get the real answer again.
+  - Vulkan / Mesa RADV (`3f2329e`): fixed `VK_ERROR_DEVICE_LOST` in `mpv` (`--vo=gpu` and `--vo=gpu-next`) and other Vulkan apps mixing Metal WSI dummy acquire semaphores with timeline syncobjs by removing the invalid single-sync-type shortcut in `vk_sync` (`can_wait_many` / `can_signal_many` / `can_reset_many`), implementing `DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE`, and waiting for pending GPU seqnos before signaling kernel timelines in `sync_transfer`.
 - **Video**
   - AV1: reserved OBU types are ignored instead of failing configuration or decode, and `GarnetVideoDecoder.appex` logs decode failures with frame geometry for diagnostics. H.264/HEVC: reserved, unspecified and enhancement-layer NAL units are skipped.
   - Encoding: a picture that does not fit the output buffer fails instead of being truncated, and the next H.264/HEVC frame restarts from an IDR. Every accepted frame gets exactly one callback. Automatic levels pick the lowest level that fits the stream (Main tier).
