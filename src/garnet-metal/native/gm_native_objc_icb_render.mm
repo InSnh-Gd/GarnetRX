@@ -471,6 +471,33 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
 
 @implementation GarnetNativeRenderCommandEncoder (IndirectCommands)
 
+- (void)executeCommandsInBuffer:(id)indirectCommandBuffer withRange:(NSRange)range {
+    [self gmExecuteRenderIcb:indirectCommandBuffer
+                    location:range.location
+                      length:range.length
+                     rangeVA:0ull
+                 rangeBuffer:nil];
+}
+
+- (void)executeCommandsInBuffer:(id)indirectCommandBuffer
+                 indirectBuffer:(id)indirectBuffer
+             indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (_ended) return;
+    GarnetNativeBuffer *range = [indirectBuffer isKindOfClass:[GarnetNativeBuffer class]]
+                                    ? static_cast<GarnetNativeBuffer *>(indirectBuffer) : nil;
+    if (!range || (indirectBufferOffset & 3u) != 0u || range.length < 8u ||
+        indirectBufferOffset > range.length - 8u) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"executeCommandsInBuffer: invalid indirect range buffer or offset")];
+        return;
+    }
+    [self gmExecuteRenderIcb:indirectCommandBuffer
+                    location:0u
+                      length:0u
+                     rangeVA:[range gmBaseGpuVA] + indirectBufferOffset
+                 rangeBuffer:range];
+}
+
 - (void)gmExecuteRenderIcb:(id)object
                   location:(NSUInteger)location
                     length:(NSUInteger)length

@@ -144,6 +144,9 @@ struct GarnetDeviceCore {
      * compiled Class A GPU ICB expander kernel. Guarded by runnerMutex. */
     gm::native::NativeBuffer icbPsoTableBO = {};
     uint32_t icbPsoCount = 0u;
+    /* Bindings by ICB pipeline id, for the stage tables that hold texture and sampler
+     * descriptors. Guarded by runnerMutex. */
+    std::vector<std::shared_ptr<const gm::native::NativeKernelBindings>> icbPsoBindings;
     uint32_t icbMaxScratchBytesPerWave = 0u;
     gm::native::NativeCompiledKernel icbExpandKernel = {};
     bool icbExpandKernelReady = false;

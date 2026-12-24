@@ -1318,15 +1318,15 @@ void test_descriptor_and_cpu_slot_validation() {
                    NativeIcbStatus::Ok,
            "threads dispatch max grid with 1024 tg accepted");
 
-    /* ICB stage-table descriptor budget gate: only buffer VAs + metadata (448B). */
+    /* Images and samplers travel in a per-pipeline stage table; tensors do not. */
     {
         gm::native::mtl::ComputeResources cr;
         EXPECT(cr.icbStageTableSupported(), "plain buffer resources supported by ICB");
         cr.hasImages = true;
-        EXPECT(!cr.icbStageTableSupported(), "ICB rejects image resources");
+        EXPECT(cr.icbStageTableSupported(), "image resources supported by ICB");
         cr.hasImages = false;
         cr.hasInlineSamplers = true;
-        EXPECT(!cr.icbStageTableSupported(), "ICB rejects inline samplers");
+        EXPECT(cr.icbStageTableSupported(), "inline samplers supported by ICB");
         cr.hasInlineSamplers = false;
         cr.tensors.mask = 1u;
         EXPECT(!cr.icbStageTableSupported(), "ICB rejects tensor descriptors");
