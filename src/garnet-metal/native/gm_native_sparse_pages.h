@@ -35,7 +35,8 @@ struct SparseGeometry {
 };
 
 /* Byte offset of an element; `z` is the depth plane of a 3D level or the array layer. */
-using SparseAddress = std::function<bool(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint64_t &offset)>;
+using SparseAddress = std::function<bool(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t sample,
+                                         uint64_t &offset)>;
 
 bool build_sparse_image_geometry(const SparseTextureLayout &layout, uint64_t surface_bytes,
                                  const SparseAddress &address, SparseGeometry &out, std::string &error);

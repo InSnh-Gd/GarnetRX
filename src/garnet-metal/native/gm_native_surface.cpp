@@ -13,6 +13,7 @@
 #include "garnet_mesa_abi_flags.h"
 #endif
 
+#include "amd/addrlib/inc/addrinterface.h"
 #include "amd/addrlib/inc/addrtypes.h"
 #include "amd/common/ac_descriptors.h"
 #include "amd/common/ac_gpu_info.h"
@@ -508,12 +509,17 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &desc,
 
     uint64_t surf_flags = 0ull;
     if (desc.sparse) {
-        const bool type_ok = desc.texture_type == TextureType::Tex2D || desc.texture_type == TextureType::Tex2DArray ||
-                             desc.texture_type == TextureType::TexCube ||
-                             desc.texture_type == TextureType::TexCubeArray || desc.texture_type == TextureType::Tex3D;
-        if (desc.linear || desc.scanout || !type_ok || desc.sample_count != 1 || fmt->is_stencil) {
-            out_error = "unsupported sparse surface: needs a single-sample 2D, array, cube or 3D texture "
-                        "without stencil";
+        const bool msaa = desc.texture_type == TextureType::Tex2DMultisample ||
+                          desc.texture_type == TextureType::Tex2DMultisampleArray;
+        const bool single = desc.texture_type == TextureType::Tex2D || desc.texture_type == TextureType::Tex2DArray ||
+                            desc.texture_type == TextureType::TexCube ||
+                            desc.texture_type == TextureType::TexCubeArray || desc.texture_type == TextureType::Tex3D;
+        /* Depth with stencil is two planes, which one tile mapping cannot describe. */
+        if (desc.linear || desc.scanout || !(msaa || single) || (msaa ? desc.mipmap_levels != 1
+                                                                       : desc.sample_count != 1) ||
+            (fmt->is_depth && fmt->is_stencil)) {
+            out_error = "unsupported sparse surface: needs a 2D, array, cube or 3D texture, or a multisample "
+                        "2D texture, without a combined depth and stencil format";
             return false;
         }
         surf_flags |= RADEON_SURF_PRT | RADEON_SURF_DISABLE_DCC | RADEON_SURF_FORCE_SWIZZLE_MODE;
@@ -599,7 +605,8 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &desc,
 }
 
 bool NativeSurfaceContext::sparse_texel_offset(const NativeSurfaceLayout &layout, uint32_t level,
-                                                uint32_t x, uint32_t y, uint64_t &offset, uint32_t z) const {
+                                                uint32_t x, uint32_t y, uint64_t &offset, uint32_t z,
+                                                uint32_t sample) const {
     const auto &d = layout.desc;
     const PixelFormatInfo *fmt = lookup_pixel_format(d.pixel_format);
     if (!is_initialized() || !layout.valid || !d.sparse || !fmt || level >= d.mipmap_levels) return false;
@@ -608,18 +615,33 @@ bool NativeSurfaceContext::sparse_texel_offset(const NativeSurfaceLayout &layout
     const uint32_t layers = volume ? std::max(1u, d.depth >> level)
                                    : d.array_length * (cube ? 6u : 1u);
     if (x >= (std::max(1u, d.width >> level) + fmt->blk_w - 1) / fmt->blk_w ||
-        y >= (std::max(1u, d.height >> level) + fmt->blk_h - 1) / fmt->blk_h || z >= layers) return false;
-    ac_surf_info info{};
-    info.width = d.width;
-    info.height = d.height;
-    info.depth = volume ? d.depth : 1;
-    info.array_size = volume ? 1 : layers;
-    info.levels = static_cast<uint8_t>(d.mipmap_levels);
-    info.samples = info.storage_samples = 1;
-    info.num_channels = fmt->channels;
-    offset = ac_surface_addr_from_coord(impl_->addrlib, &impl_->info, layout.radeon_surface(),
-                                        &info, level, x, y, z, volume);
-    return offset < layout.surf_size;
+        y >= (std::max(1u, d.height >> level) + fmt->blk_h - 1) / fmt->blk_h || z >= layers ||
+        sample >= std::max(1u, d.sample_count)) return false;
+    const struct radeon_surf *surf = layout.radeon_surface();
+    const bool stencil = fmt->is_stencil && !fmt->is_depth;
+    /* ac_surface_addr_from_coord() has neither a sample index nor the stencil plane. */
+    ADDR3_COMPUTE_SURFACE_ADDRFROMCOORD_INPUT in{};
+    in.size = sizeof(in);
+    in.x = x;
+    in.y = y;
+    in.slice = z;
+    in.sample = sample;
+    in.mipId = level;
+    in.unAlignedDims.width = DIV_ROUND_UP(d.width, fmt->blk_w);
+    in.unAlignedDims.height = DIV_ROUND_UP(d.height, fmt->blk_h);
+    in.unAlignedDims.depth = volume ? d.depth : layers;
+    in.numMipLevels = d.mipmap_levels;
+    in.numSamples = std::max(1u, d.sample_count);
+    in.swizzleMode = static_cast<Addr3SwizzleMode>(stencil ? surf->u.gfx9.zs.stencil_swizzle_mode
+                                                           : surf->u.gfx9.swizzle_mode);
+    in.resourceType = static_cast<AddrResourceType>(surf->u.gfx9.resource_type);
+    in.bpp = surf->bpe * 8;
+    ADDR3_COMPUTE_SURFACE_ADDRFROMCOORD_OUTPUT out{};
+    out.size = sizeof(out);
+    if (Addr3ComputeSurfaceAddrFromCoord(ac_addrlib_get_handle(impl_->addrlib), &in, &out) != ADDR_OK)
+        return false;
+    offset = (stencil ? surf->u.gfx9.zs.stencil_offset : 0ull) + out.addr;
+    return offset < (stencil ? layout.total_size : layout.surf_size);
 }
 
 bool NativeSurfaceContext::build_image_descriptor(const NativeSurfaceLayout &layout,

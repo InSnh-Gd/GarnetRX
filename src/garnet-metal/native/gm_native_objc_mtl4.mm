@@ -976,65 +976,48 @@ __attribute__((visibility("hidden")))
               toTensor:(id)destinationTensor
      destinationOrigin:(id)destinationOrigin
  destinationDimensions:(id)destinationDimensions {
-    if (_ended) return;
-    struct Slice {
-        rdna4_tensor_layout layout{};
-        int64_t shape[RDNA4_TENSOR_MAX_RANK]{};
-        int64_t origin[RDNA4_TENSOR_MAX_RANK]{};
-        int64_t extent[RDNA4_TENSOR_MAX_RANK]{};
-    };
-    auto unpack = [&](id obj, id origin, id dimensions, Slice &slice) {
-        if (![obj isKindOfClass:[GarnetNativeTensor class]]) return false;
-        auto *tensor = static_cast<GarnetNativeTensor *>(obj);
-        const auto &desc = [tensor gmTensorDescriptor];
-        if (!tensor.gmBacking || tensor.gmBacking.device != _device ||
-            ![origin respondsToSelector:@selector(extentAtDimensionIndex:)] ||
-            ![dimensions respondsToSelector:@selector(extentAtDimensionIndex:)] ||
-            get_uint_prop(origin, "rank") != desc.rank || get_uint_prop(dimensions, "rank") != desc.rank)
-            return false;
-        slice.layout.element_bits = desc.element_bytes ? desc.element_bytes * 8u : 4u;
-        slice.layout.alignment = rdna4_tensor_min_alignment(slice.layout.element_bits);
-        for (uint32_t i = 0; i < desc.rank; ++i) {
-            // Metal slices list the fastest axis first, opposite the native descriptor.
-            slice.layout.byte_strides[i] = desc.byte_strides[desc.rank - 1 - i];
-            slice.shape[i] = desc.extents[desc.rank - 1 - i];
-            slice.origin[i] = get_extent_value(origin, i);
-            slice.extent[i] = get_extent_value(dimensions, i);
-        }
-        return true;
-    };
-    Slice src, dst;
-    auto *a = static_cast<GarnetNativeTensor *>(sourceTensor);
-    auto *b = static_cast<GarnetNativeTensor *>(destinationTensor);
-    if (!unpack(a, sourceOrigin, sourceDimensions, src) ||
-        !unpack(b, destinationOrigin, destinationDimensions, dst) || a.rank != b.rank ||
-        a.dataType != b.dataType) {
-        [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid tensor copy operands")];
-        return;
-    }
+    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    [blit copyFromTensor:sourceTensor sourceOrigin:sourceOrigin sourceDimensions:sourceDimensions
+                toTensor:destinationTensor destinationOrigin:destinationOrigin
+   destinationDimensions:destinationDimensions];
+    [blit endEncoding];
+}
 
-    [_innerCompute endEncoding];
-    _innerCompute = nil;
-    struct Copy {
-        GarnetNativeBlitCommandEncoder *encoder;
-        GarnetNativeBuffer *src;
-        GarnetNativeBuffer *dst;
-    } copy{[_innerCB blitCommandEncoder], a.gmBacking, b.gmBacking};
-    auto emit = [](uint64_t from, uint64_t to, uint64_t bytes, void *ctx) {
-        auto &c = *static_cast<Copy *>(ctx);
-        [c.encoder copyFromBuffer:c.src sourceOffset:from - c.src.gpuAddress
-                         toBuffer:c.dst destinationOffset:to - c.dst.gpuAddress size:bytes];
-        return true;
-    };
-    // Absolute VAs catch aliases between distinct views of a placement heap.
-    if (!copy.encoder || !rdna4_tensor_copy_plan_bits(
-            a.rank, src.layout.element_bits, dst.layout.element_bits,
-            src.shape, &src.layout, a.gpuAddress, src.origin, src.extent,
-            dst.shape, &dst.layout, b.gpuAddress, dst.origin, dst.extent, true, emit, &copy)) {
-        [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, @"invalid, out-of-bounds or overlapping tensor copy")];
-    }
-    [copy.encoder endEncoding];
+- (void)copyFromTensor:(id)sourceTensor
+           sourceSlice:(GmTensorSlice)sourceSlice
+              toTensor:(id)destinationTensor
+      destinationSlice:(GmTensorSlice)destinationSlice {
+    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    [blit copyFromTensor:sourceTensor sourceSlice:sourceSlice toTensor:destinationTensor
+        destinationSlice:destinationSlice];
+    [blit endEncoding];
+}
+
+- (void)fillBuffer:(id)buffer range:(NSRange)range pattern4:(uint32_t)pattern {
+    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    [blit fillBuffer:buffer range:range pattern4:pattern];
+    [blit endEncoding];
+}
+
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              bytes:(const void *)bytes length:(NSUInteger)length {
+    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    [blit fillTexture:texture level:level slice:slice region:region bytes:bytes length:length];
+    [blit endEncoding];
+}
+
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              color:(MTLClearColor)color {
+    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    [blit fillTexture:texture level:level slice:slice region:region color:color];
+    [blit endEncoding];
+}
+
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              color:(MTLClearColor)color pixelFormat:(MTLPixelFormat)format {
+    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    [blit fillTexture:texture level:level slice:slice region:region color:color pixelFormat:format];
+    [blit endEncoding];
 }
 
 - (GarnetNativeBlitCommandEncoder *)gmBeginBlit {

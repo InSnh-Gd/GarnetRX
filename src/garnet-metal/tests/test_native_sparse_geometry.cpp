@@ -14,7 +14,7 @@ using namespace gm::native;
 struct Format { PixelFormat format; uint32_t bpe, block; };
 
 static bool check(const NativeSurfaceContext &ctx, TextureType type, Format f, uint32_t width, uint32_t height,
-                  uint32_t depth, uint32_t layers, uint32_t levels, SparsePageSize size) {
+                  uint32_t depth, uint32_t layers, uint32_t levels, SparsePageSize size, uint32_t samples = 1) {
     std::string err;
     const bool volume = type == TextureType::Tex3D;
     const bool cube = type == TextureType::TexCube || type == TextureType::TexCubeArray;
@@ -27,6 +27,7 @@ static bool check(const NativeSurfaceContext &ctx, TextureType type, Format f, u
     sd.depth = depth;
     sd.mipmap_levels = levels;
     sd.array_length = layers * (cube ? 6u : 1u);
+    sd.sample_count = samples;
     SparseTextureLayout layout;
     CHECK(compute_sparse_texture_layout(sd, layout, &err) == SparsePrtStatus::Ok);
     NativeTextureDesc td;
@@ -37,13 +38,14 @@ static bool check(const NativeSurfaceContext &ctx, TextureType type, Format f, u
     td.depth = depth;
     td.array_length = layers;
     td.mipmap_levels = levels;
+    td.sample_count = samples;
     td.sparse = true;
     td.allow_dcc = false;
     NativeSurfaceLayout surface;
     CHECK(ctx.compute_layout(td, surface, err));
     CHECK(!surface.gfx12_dcc_enabled && !surface.tile_swizzle && !surface.has_hiz && surface.alignment <= 65536);
-    const SparseAddress address = [&](uint32_t l, uint32_t x, uint32_t y, uint32_t z, uint64_t &off) {
-        return ctx.sparse_texel_offset(surface, l, x, y, off, z);
+    const SparseAddress address = [&](uint32_t l, uint32_t x, uint32_t y, uint32_t z, uint32_t s, uint64_t &off) {
+        return ctx.sparse_texel_offset(surface, l, x, y, off, z, s);
     };
     SparseGeometry g;
     CHECK(build_sparse_image_geometry(layout, surface.total_size, address, g, err));
@@ -62,9 +64,10 @@ static bool check(const NativeSurfaceContext &ctx, TextureType type, Format f, u
         const uint32_t planes = volume ? std::max(1u, depth >> l) : sd.array_length;
         for (uint32_t z = 0; z < planes; ++z)
             for (uint32_t y = 0; y < h; ++y)
-                for (uint32_t x = 0; x < w; ++x) {
+                for (uint32_t x = 0; x < w; ++x)
+                for (uint32_t s = 0; s < samples; ++s) {
                     uint64_t off = 0;
-                    CHECK(address(l, x, y, z, off) && off + f.bpe <= g.va_bytes);
+                    CHECK(address(l, x, y, z, s, off) && off + f.bpe <= g.va_bytes);
                     uint32_t tile = 0;
                     const bool tail = l >= g.first_tail;
                     CHECK(g.tile(tail ? g.first_tail : l, volume ? 0 : z,
@@ -100,7 +103,8 @@ int main() {
     const Format formats[] = {
         {PixelFormat::R8Unorm, 1, 1},     {PixelFormat::RG8Unorm, 2, 1},      {PixelFormat::RGBA8Unorm, 4, 1},
         {PixelFormat::RG32Float, 8, 1},   {PixelFormat::RGBA32Float, 16, 1},  {PixelFormat::BC1_RGBA, 8, 4},
-        {PixelFormat::BC7_RGBAUnorm, 16, 4}, {PixelFormat::Depth32Float, 4, 1}, {PixelFormat::Depth16Unorm, 2, 1}};
+        {PixelFormat::BC7_RGBAUnorm, 16, 4}, {PixelFormat::Depth32Float, 4, 1}, {PixelFormat::Depth16Unorm, 2, 1},
+        {PixelFormat::Stencil8, 1, 1}};
     unsigned passed = 0, failed = 0;
     for (bool large : {false, true}) {
         std::string err;
@@ -120,9 +124,26 @@ int main() {
                     {TextureType::TexCubeArray, 128, 128, 1, 2, 8, "cube-array"},
                     {TextureType::Tex3D, 128, 96, 40, 1, 8, "3d"},
                 };
+                /* Multisample textures have one level. */
+                for (uint32_t samples : {2u, 4u, 8u}) {
+                    if (f.block > 1) break;
+                    for (auto type : {TextureType::Tex2DMultisample, TextureType::Tex2DMultisampleArray}) {
+                        const uint32_t layers = type == TextureType::Tex2DMultisample ? 1 : 3;
+                        for (uint32_t w : {700u, 8u}) {
+                            if (check(ctx, type, f, w, w / 2 + 4, 1, layers, 1, size, samples)) {
+                                ++passed;
+                            } else {
+                                ++failed;
+                                std::fprintf(stderr, "  in msaa %u samples %u format %u page %u gfx%u\n", w, samples,
+                                             unsigned(f.format), unsigned(size), large ? 1201 : 1200);
+                            }
+                        }
+                    }
+                }
                 for (const auto &s : shapes) {
                     /* Block-compressed and depth formats have no 3D sparse layout. */
-                    if (s.type == TextureType::Tex3D && (f.block > 1 || depthFormat)) continue;
+                    if (s.type == TextureType::Tex3D && (f.block > 1 || depthFormat || f.format == PixelFormat::Stencil8))
+                        continue;
                     if (check(ctx, s.type, f, s.w, s.h, s.d, s.layers, s.levels, size)) {
                         ++passed;
                     } else {

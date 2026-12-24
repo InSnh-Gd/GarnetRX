@@ -8,6 +8,23 @@
 + (id)createDefaultDeviceWithError:(NSError **)error;
 @end
 
+/* Blit SPI that the public headers do not declare. */
+typedef struct {
+    __unsafe_unretained id origin;
+    __unsafe_unretained id dimensions;
+} TensorSlice;
+@interface NSObject (GmBlitSpi)
+- (void)fillBuffer:(id)buffer range:(NSRange)range pattern4:(uint32_t)pattern;
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              bytes:(const void *)bytes length:(NSUInteger)length;
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              color:(MTLClearColor)color;
+- (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              color:(MTLClearColor)color pixelFormat:(MTLPixelFormat)format;
+- (void)copyFromTensor:(id)source sourceSlice:(TensorSlice)sourceSlice
+              toTensor:(id)destination destinationSlice:(TensorSlice)destinationSlice;
+@end
+
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { if (++failures < 40) \
     NSLog(@"FAIL line %d: %@", __LINE__, [NSString stringWithFormat:__VA_ARGS__]); } } while (0)
@@ -623,6 +640,216 @@ static void fills(void) {
     }
 }
 
+typedef struct {
+    MTLPixelFormat format, colorFormat; /* colorFormat: the pixelFormat: variant when not the texture's */
+    NSUInteger bpe, block;
+    BOOL color;
+    MTLClearColor value;
+    uint8_t texel[16];
+} Fill;
+
+/* A level is filled with 0x33 texel by texel, then a box inside it with the value under test. */
+static void texture_fill(Fill f, MTLTextureType type, NSUInteger number) {
+    const BOOL volume = type == MTLTextureType3D, array = type == MTLTextureType2DArray;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+    td.textureType = type;
+    td.pixelFormat = f.format;
+    td.width = 64;
+    td.height = 48;
+    td.depth = volume ? 8 : 1;
+    td.arrayLength = array ? 3 : 1;
+    td.mipmapLevelCount = 3;
+    td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+    CHECK(tex, @"fill texture %lu", (unsigned long)number);
+    const NSUInteger level = 1, slice = array ? 2 : 0, w = 32, h = 24, d = volume ? 4 : 1;
+    const NSUInteger row = w / f.block * f.bpe, image = row * (h / f.block);
+    const MTLRegion all = MTLRegionMake3D(0, 0, 0, w, h, d);
+    const MTLRegion box = MTLRegionMake3D(4, 8, volume ? 1 : 0, 20, 12, volume ? 2 : 1);
+    uint8_t base[16];
+    memset(base, 0x33, sizeof(base));
+    id<MTLBuffer> out = shared_buffer(image * d);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id blit = [cb blitCommandEncoder];
+    [blit fillTexture:tex level:level slice:slice region:all bytes:base length:f.bpe];
+    if (!f.color) [blit fillTexture:tex level:level slice:slice region:box bytes:f.texel length:f.bpe];
+    else if (f.colorFormat) [blit fillTexture:tex level:level slice:slice region:box color:f.value
+                                  pixelFormat:f.colorFormat];
+    else [blit fillTexture:tex level:level slice:slice region:box color:f.value];
+    [blit copyFromTexture:tex sourceSlice:slice sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:all.size toBuffer:out destinationOffset:0 destinationBytesPerRow:row
+   destinationBytesPerImage:image];
+    [blit endEncoding];
+    CHECK(run(cb), @"texture fill %lu", (unsigned long)number);
+    NSUInteger bad = 0;
+    for (NSUInteger z = 0; z < d; ++z)
+        for (NSUInteger y = 0; y < h / f.block; ++y)
+            for (NSUInteger x = 0; x < w / f.block; ++x) {
+                const NSUInteger px = x * f.block, py = y * f.block;
+                const BOOL in = px >= box.origin.x && px < box.origin.x + box.size.width && py >= box.origin.y &&
+                                py < box.origin.y + box.size.height && z >= box.origin.z &&
+                                z < box.origin.z + box.size.depth;
+                bad += memcmp((uint8_t *)out.contents + z * image + y * row + x * f.bpe, in ? f.texel : base,
+                              f.bpe) != 0;
+            }
+    CHECK(!bad, @"texture fill %lu type %lu: %lu texels", (unsigned long)number, (unsigned long)type,
+          (unsigned long)bad);
+}
+
+static void texture_fills(void) {
+    const double mid = 0.2158605; /* sRGB 128 */
+    const Fill cases[] = {
+        {MTLPixelFormatRGBA8Unorm, 0, 4, 1, YES, {1, 128 / 255.0, 0, 1}, {255, 128, 0, 255}},
+        {MTLPixelFormatBGRA8Unorm, 0, 4, 1, YES, {1, 128 / 255.0, 0, 1}, {0, 128, 255, 255}},
+        {MTLPixelFormatRGBA8Unorm_sRGB, 0, 4, 1, YES, {mid, 0, 1, 1}, {128, 0, 255, 255}},
+        {MTLPixelFormatR16Float, 0, 2, 1, YES, {1.5, 0, 0, 0}, {0x00, 0x3e}},
+        {MTLPixelFormatRGBA32Uint, 0, 16, 1, YES, {1, 2, 3, 4000000000.0},
+         {1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0x00, 0x28, 0x6b, 0xee}},
+        {MTLPixelFormatRG16Sint, 0, 4, 1, YES, {-2, 300, 0, 0}, {0xfe, 0xff, 0x2c, 0x01}},
+        {MTLPixelFormatRG11B10Float, 0, 4, 1, YES, {1, 0.5, 2, 0}, {0xc0, 0x03, 0x1c, 0x80}},
+        {MTLPixelFormatBGR10A2Unorm, 0, 4, 1, YES, {1, 0, 0, 1}, {0x00, 0x00, 0xf0, 0xff}},
+        {MTLPixelFormatRGBA8Unorm, MTLPixelFormatR32Uint, 4, 1, YES, {0x04030201, 0, 0, 0}, {1, 2, 3, 4}},
+        {MTLPixelFormatR8Unorm, 0, 1, 1, NO, {0}, {0x5c}},
+        {MTLPixelFormatRGBA32Float, 0, 16, 1, NO, {0}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}},
+        {MTLPixelFormatBC1_RGBA, 0, 8, 4, NO, {0}, {9, 8, 7, 6, 5, 4, 3, 2}},
+        {MTLPixelFormatDepth32Float, 0, 4, 1, NO, {0}, {0, 0, 0x40, 0x3f}},
+    };
+    const MTLTextureType types[] = {MTLTextureType2D, MTLTextureType2DArray, MTLTextureType3D};
+    for (NSUInteger i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+        for (unsigned t = 0; t < 3; ++t) {
+            /* No 3D texture of a depth or BC format. */
+            if (t == 2 && (cases[i].block > 1 || cases[i].format == MTLPixelFormatDepth32Float)) continue;
+            texture_fill(cases[i], types[t], i);
+        }
+
+    /* Invalid fills end in a command buffer error, not in GPU work. */
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:16 height:16 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+    const uint32_t texel = 0;
+    for (int bad = 0; bad < 5; ++bad) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id blit = [cb blitCommandEncoder];
+        if (bad == 0) [blit fillTexture:tex level:0 slice:0 region:MTLRegionMake2D(8, 0, 9, 1) bytes:&texel length:4];
+        if (bad == 1) [blit fillTexture:tex level:1 slice:0 region:MTLRegionMake2D(0, 0, 1, 1) bytes:&texel length:4];
+        if (bad == 2) [blit fillTexture:tex level:0 slice:1 region:MTLRegionMake2D(0, 0, 1, 1) bytes:&texel length:4];
+        if (bad == 3) [blit fillTexture:tex level:0 slice:0 region:MTLRegionMake2D(0, 0, 1, 1) bytes:&texel length:3];
+        if (bad == 4) [blit fillBuffer:shared_buffer(64) range:NSMakeRange(2, 8) pattern4:1];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.status == MTLCommandBufferStatusError, @"invalid fill %d accepted", bad);
+    }
+}
+
+static void pattern_fills(void) {
+    const NSUInteger length = (3u << 20) + 128;
+    for (int storage = 0; storage < 2; ++storage) {
+        id<MTLBuffer> buf = [device newBufferWithLength:length
+            options:storage ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared];
+        id<MTLBuffer> out = shared_buffer(length);
+        uint32_t *want = malloc(length);
+        for (NSUInteger i = 0; i < length / 4; ++i) want[i] = 0x11111111u;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id blit = [cb blitCommandEncoder];
+        [blit fillBuffer:buf range:NSMakeRange(0, length) pattern4:0x11111111u];
+        [blit fillBuffer:buf range:NSMakeRange(8, (2u << 20) + 12) pattern4:0xdeadbeefu];
+        for (NSUInteger i = 0; i < ((2u << 20) + 12) / 4; ++i) want[2 + i] = 0xdeadbeefu;
+        [blit fillBuffer:buf range:NSMakeRange(length - 4, 4) pattern4:0x01020304u];
+        want[length / 4 - 1] = 0x01020304u;
+        [blit copyFromBuffer:buf sourceOffset:0 toBuffer:out destinationOffset:0 size:length];
+        [blit endEncoding];
+        CHECK(run(cb), @"pattern fills");
+        CHECK(!memcmp(want, out.contents, length), @"fillBuffer pattern4 storage %d", storage);
+        free(want);
+    }
+}
+
+static void tensor_copies(void) {
+    if (@available(macOS 26.0, *)) {
+        const NSInteger shape[2] = {8, 6}, strides[2] = {1, 8};
+        MTLTensorDescriptor *desc = [MTLTensorDescriptor new];
+        desc.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:shape];
+        desc.strides = [[MTLTensorExtents alloc] initWithRank:2 values:strides];
+        desc.usage = MTLTensorUsageCompute;
+        desc.dataType = MTLTensorDataTypeInt32;
+        const NSInteger from[2] = {1, 2}, to[2] = {3, 1}, count[2] = {4, 3};
+        MTLTensorExtents *a = [[MTLTensorExtents alloc] initWithRank:2 values:from];
+        MTLTensorExtents *b = [[MTLTensorExtents alloc] initWithRank:2 values:to];
+        MTLTensorExtents *n = [[MTLTensorExtents alloc] initWithRank:2 values:count];
+        for (int variant = 0; variant < 2; ++variant) {
+            id<MTLBuffer> src = shared_buffer(48 * 4), dst = shared_buffer(48 * 4);
+            int32_t want[48];
+            for (int i = 0; i < 48; ++i) {
+                ((int32_t *)src.contents)[i] = 100 + i;
+                ((int32_t *)dst.contents)[i] = want[i] = -i;
+            }
+            for (int y = 0; y < 3; ++y)
+                for (int x = 0; x < 4; ++x) want[(1 + y) * 8 + 3 + x] = 100 + (2 + y) * 8 + 1 + x;
+            id<MTLTensor> ta = [src newTensorWithDescriptor:desc offset:0 error:nil];
+            id<MTLTensor> tb = [dst newTensorWithDescriptor:desc offset:0 error:nil];
+            CHECK(ta && tb, @"tensors");
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            if (variant) {
+                [(id)blit copyFromTensor:ta sourceSlice:(TensorSlice){a, n} toTensor:tb
+                        destinationSlice:(TensorSlice){b, n}];
+            } else {
+                [blit copyFromTensor:ta sourceOrigin:a sourceDimensions:n toTensor:tb destinationOrigin:b
+               destinationDimensions:n];
+            }
+            [blit endEncoding];
+            CHECK(run(cb), @"tensor copy");
+            CHECK(!memcmp(want, dst.contents, sizeof(want)), @"tensor copy variant %d", variant);
+        }
+    }
+}
+
+/* The Metal 4 compute encoder forwards the same selectors to a blit encoder. */
+static void mtl4_forwarding(void) {
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q = [device newMTL4CommandQueue];
+        id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+        id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+        id<MTLSharedEvent> done = [device newSharedEvent];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:8 height:8 mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+        id<MTLBuffer> buf = shared_buffer(64), src = shared_buffer(64), dst = shared_buffer(64);
+        const NSInteger shape[1] = {16}, strides[1] = {1}, zero[1] = {0};
+        MTLTensorDescriptor *desc = [MTLTensorDescriptor new];
+        desc.dimensions = [[MTLTensorExtents alloc] initWithRank:1 values:shape];
+        desc.strides = [[MTLTensorExtents alloc] initWithRank:1 values:strides];
+        desc.usage = MTLTensorUsageCompute;
+        desc.dataType = MTLTensorDataTypeInt32;
+        for (int i = 0; i < 16; ++i) ((int32_t *)src.contents)[i] = i * 3 + 1;
+        id<MTLTensor> ta = [src newTensorWithDescriptor:desc offset:0 error:nil];
+        id<MTLTensor> tb = [dst newTensorWithDescriptor:desc offset:0 error:nil];
+        MTLTensorExtents *origin = [[MTLTensorExtents alloc] initWithRank:1 values:zero];
+        MTLTensorExtents *all = [[MTLTensorExtents alloc] initWithRank:1 values:shape];
+        [cb beginCommandBufferWithAllocator:allocator];
+        id<MTL4ComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+        [(id)encoder fillBuffer:buf range:NSMakeRange(0, 64) pattern4:0xcafef00du];
+        [(id)encoder fillTexture:tex level:0 slice:0 region:MTLRegionMake2D(0, 0, 8, 8)
+                           color:MTLClearColorMake(0, 1, 0, 1)];
+        [encoder copyFromTensor:ta sourceOrigin:origin sourceDimensions:all toTensor:tb destinationOrigin:origin
+          destinationDimensions:all];
+        [encoder endEncoding];
+        [cb endCommandBuffer];
+        [q commit:&cb count:1];
+        [q signalEvent:done value:1];
+        CHECK([done waitUntilSignaledValue:1 timeoutMS:5000], @"Metal 4 fills did not finish");
+        uint32_t texels[64];
+        [tex getBytes:texels bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        NSUInteger bad = 0;
+        for (int i = 0; i < 16; ++i) bad += ((uint32_t *)buf.contents)[i] != 0xcafef00du;
+        for (int i = 0; i < 64; ++i) bad += texels[i] != 0xff00ff00u;
+        CHECK(!bad && !memcmp(src.contents, dst.contents, 64), @"Metal 4 fills: %lu wrong", (unsigned long)bad);
+    }
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc != 2) return 2;
@@ -647,6 +874,10 @@ int main(int argc, const char **argv) {
             mipmaps(types[t], MTLPixelFormatRGBA8Unorm_sRGB);
         }
         fills();
+        pattern_fills();
+        texture_fills();
+        tensor_copies();
+        mtl4_forwarding();
         printf("%s copy matrix: %d failures\n", failures ? "FAIL" : "PASS", failures);
         return failures != 0;
     }
