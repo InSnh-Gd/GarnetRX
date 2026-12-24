@@ -648,9 +648,8 @@ struct VertexAmpViewMapping {
 };
 static_assert(sizeof(VertexAmpViewMapping) == 8u, "VertexAmpViewMapping must be 8 bytes");
 
-/* Default-OFF gate: returns 1u unless non-WindowServer and GARNET_NATIVE_VERTEX_AMP=="1".
- * WindowServer always returns 1u regardless of environment override. */
-uint32_t native_vertex_amp_max_count(bool is_windowserver, const char *env_override = nullptr);
+/* kMaxVertexAmpCount unless GARNET_NATIVE_VERTEX_AMP is "0". */
+uint32_t native_vertex_amp_max_count(const char *env_override = nullptr);
 
 /* Validate draw/encoder amplification count and per-view viewport/layer offsets. */
 bool validate_vertex_amplification(uint64_t count,

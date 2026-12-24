@@ -62,10 +62,10 @@ NSInteger status_to_err_code(gm::native::mtl::MtlStatus st) {
 
 NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core,
                                          const ComputeIcbExecParams &p,
-                                         bool * _Nullable out_unconfirmed) {
+                                         uint64_t &out_seq) {
     using namespace gm::native;
-    if (out_unconfirmed) *out_unconfirmed = false;
-    std::unique_lock<std::mutex> runLock(core.runnerMutex);
+    out_seq = 0ull;
+    std::lock_guard<std::mutex> runLock(core.runnerMutex);
     if (!core.runner || !core.runner->is_initialized()) {
         return gm::native::mtl::make_native_objc_error(2, @"compute runner not initialized");
     }
@@ -136,7 +136,6 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
         params_bo = {};
         stage_bo = {};
         out_ib_bo = {};
-        if (out_unconfirmed) *out_unconfirmed = true;
     };
 
     std::string err;
@@ -265,26 +264,14 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
     exp_opts.force_async_submit = true;
     uint64_t exp_seq = 0ull;
     NativeSubmitResult eres = runner.run_dispatches_async({exp_d}, exp_opts, exp_seq);
-    const bool exp_submitted = eres.ok;
-    runLock.unlock();
-    if (eres.ok && exp_seq != 0ull) {
-        std::string werr;
-        if (!runner.wait_seqno(exp_seq, exp_opts.timeout_ns, werr)) {
-            eres.ok = false;
-            eres.error = werr;
-        }
-    } else if (eres.ok) {
-        eres.ok = false;
-        eres.error = "ICB expander missing completion ticket";
-    }
-    runLock.lock();
     if (!eres.ok) {
-        const std::string e = eres.error;
-        if (exp_submitted) deferAllUntil(exp_seq); else freeAll();
+        freeAll();
         return gm::native::mtl::make_native_objc_error(
-            4, [NSString stringWithFormat:@"ICB expander dispatch failed: %s", e.c_str()]);
+            4, [NSString stringWithFormat:@"ICB expander dispatch failed: %s", eres.error.c_str()]);
     }
 
+    /* The expanded IB goes to the same ring behind the expander: its start barrier
+     * holds the CP until the packets are written and visible, so nothing waits here. */
     const uint32_t chunk0_slots =
         std::min<uint32_t>(plan.commands_per_ib, plan.output_slot_count);
     const uint32_t chunk0_dw =
@@ -294,26 +281,14 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
     NativeSubmitResult xres = runner.run_external_compute_ib(
         out_ib_bo.gpu_va, chunk0_dw, max_scratch, 5000000000ull,
         /*wait_for_completion=*/false);
-    const bool ext_submitted = xres.ok;
-    runLock.unlock();
-    if (xres.ok && xres.seqno != 0ull) {
-        std::string werr;
-        if (!runner.wait_seqno(xres.seqno, 5000000000ull, werr)) {
-            xres.ok = false;
-            xres.error = werr;
-        }
-    } else if (xres.ok) {
-        xres.ok = false;
-        xres.error = "ICB external IB missing completion ticket";
-    }
-    runLock.lock();
-    if (!xres.ok) {
-        const std::string e = xres.error;
-        if (ext_submitted) deferAllUntil(xres.seqno); else freeAll();
+    if (!xres.ok || xres.seqno == 0ull) {
+        const std::string e = xres.ok ? "missing completion ticket" : xres.error;
+        if (exp_seq != 0ull) deferAllUntil(exp_seq); else freeAll();
         return gm::native::mtl::make_native_objc_error(
             4, [NSString stringWithFormat:@"ICB external IB execution failed: %s", e.c_str()]);
     }
-    freeAll();
+    out_seq = xres.seqno;
+    deferAllUntil(xres.seqno);
     return nil;
 }
 
@@ -2133,8 +2108,10 @@ supportIndirectCommandBuffers:supportIcb
     if (!_supportIcb || !_core) return 0ull;
     if (!_function) return 0ull;
     const auto &resources = _function.gmComputeResources;
-    if (!resources.icbStageTableSupported()) {
-        /* Tensor bindings and resource layouts the compiler does not support. */
+    if (!resources.icbStageTableSupported() ||
+        (_defaultKernel.bindings && _defaultKernel.bindings->imageblock_stride != 0u)) {
+        /* Tensor bindings, resource layouts the compiler does not support, and imageblocks,
+         * whose size and base the expander does not pass to the kernel. */
         return 0ull;
     }
     std::lock_guard<std::mutex> cacheLock(_cacheMutex);

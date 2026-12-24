@@ -2109,15 +2109,12 @@ MtlStatus validate_tex_tex_copy(const ValidatedTexDesc &src,
     return MtlStatus::Ok;
 }
 
-uint32_t native_vertex_amp_max_count(bool is_windowserver, const char *env_override) {
-    if (is_windowserver) {
+uint32_t native_vertex_amp_max_count(const char *env_override) {
+    const char *val = env_override ? env_override : std::getenv("GARNET_NATIVE_VERTEX_AMP");
+    if (val && val[0] == '0' && val[1] == '\0') {
         return 1u;
     }
-    const char *val = env_override ? env_override : std::getenv("GARNET_NATIVE_VERTEX_AMP");
-    if (val && val[0] == '1' && val[1] == '\0') {
-        return kMaxVertexAmpCount;
-    }
-    return 1u;
+    return kMaxVertexAmpCount;
 }
 
 bool validate_vertex_amplification(uint64_t count,

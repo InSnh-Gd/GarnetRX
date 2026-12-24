@@ -45,7 +45,7 @@ NSInteger status_to_err_code(gm::native::mtl::MtlStatus st);
 __attribute__((visibility("hidden")))
 NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core,
                                          const ComputeIcbExecParams &p,
-                                         bool * _Nullable out_unconfirmed = nullptr);
+                                         uint64_t &out_seq);
 
 } // namespace gm::native::objc_detail
 

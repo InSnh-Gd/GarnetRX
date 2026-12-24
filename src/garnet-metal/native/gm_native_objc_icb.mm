@@ -91,6 +91,7 @@ uint8_t *mapped_contents(id buffer) {
     uint32_t _maxVertexBufferBindCount;
     uint32_t _maxFragmentBufferBindCount;
     BOOL _sparse;
+    std::atomic<bool> _gpuWritable;
     std::mutex _sparseMutex;
     std::map<uint32_t, std::array<uint8_t, sizeof(gm::native::NativeIcbDrawSlot)>> _sparseSlots;
     uint32_t _storageMode;
@@ -256,6 +257,8 @@ uint8_t *mapped_contents(id buffer) {
 - (uint32_t)gmMaxVertexBufferBindCount { return _maxVertexBufferBindCount; }
 - (uint32_t)gmMaxFragmentBufferBindCount { return _maxFragmentBufferBindCount; }
 - (BOOL)gmIsSparse { return _sparse; }
+- (void)gmMarkGpuWritable { _gpuWritable.store(true, std::memory_order_relaxed); }
+- (BOOL)gmMayBeGpuWritten { return _gpuWritable.load(std::memory_order_relaxed); }
 
 - (void)gmCopySparseSlots:(NSRange)range to:(void *)destination {
     std::lock_guard<std::mutex> lock(_sparseMutex);

@@ -143,6 +143,8 @@ static void bad_argument(NSString *reason) {
 }
 
 - (void)setIndirectCommandBuffer:(nullable id)icb atIndex:(NSUInteger)index {
+    if ([icb isKindOfClass:GarnetNativeIndirectCommandBuffer.class])
+        [(GarnetNativeIndirectCommandBuffer *)icb gmMarkGpuWritable];
     const uint64_t va = [self gmCheck:icb isKind:{GarnetNativeIndirectCommandBuffer.class}]
                             ? [(GarnetNativeIndirectCommandBuffer *)icb gmGpuAddress] : 0;
     [self gmStore:va atIndex:index types:{MTLDataTypeIndirectCommandBuffer}];

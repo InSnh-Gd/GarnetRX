@@ -353,6 +353,10 @@ __attribute__((visibility("hidden")))
     }
 }
 
+- (GarnetNativeBuffer *)gmDescriptorBuffer {
+    return [self gpuResourceID]._impl ? _descriptorBuffer : nil;
+}
+
 - (const gm::native::NativeTensorGpuDescriptor &)gmTensorDescriptor {
     return _desc;
 }
