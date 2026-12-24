@@ -9,6 +9,9 @@
 
 @interface NSObject (NativeSelectorsTest)
 + (id)createDefaultDeviceWithError:(NSError **)error;
+- (void)dispatchThreadsWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset;
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)state atIndex:(NSUInteger)index;
+- (void)setDepthStencilStates:(const id<MTLDepthStencilState> __unsafe_unretained *)states withRange:(NSRange)range;
 @end
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return NO; } } while (0)
@@ -158,7 +161,7 @@ static BOOL depthStencilArguments(id<MTLDevice> device) API_AVAILABLE(macos(26.0
     memset(buffer.contents, 0xff, buffer.length);
     [encoder setArgumentBuffer:buffer offset:0];
     [(id)encoder setDepthStencilState:one atIndex:0];
-    id<MTLDepthStencilState> rest[] = {two, nil};
+    __unsafe_unretained id<MTLDepthStencilState> rest[] = {two, nil};
     [(id)encoder setDepthStencilStates:rest withRange:NSMakeRange(1, 2)];
     const uint64_t *words = buffer.contents;
     CHECK(words[0] == one.gpuResourceID._impl && words[1] == two.gpuResourceID._impl && words[2] == 0);

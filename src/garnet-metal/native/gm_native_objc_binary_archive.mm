@@ -19,6 +19,7 @@
 
 #include "amd/common/ac_gpu_info.h"
 
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 #include <algorithm>
