@@ -133,7 +133,9 @@ int main(int argc, const char **argv) {
                                                            attributes:nil error:&err], @"output dir unavailable");
         if (!reference) require(device.argumentBuffersSupport == MTLArgumentBuffersTier2, @"pre-open argumentBuffersSupport should be Tier2");
         if (@available(macOS 11.0, *)) {
-            if (!reference) require(!device.supportsQueryTextureLOD, @"supportsQueryTextureLOD opened backend eagerly");
+            /* Only the Vulkan backend opens lazily; the native device answers at once. */
+            if (!reference && ![(id)device respondsToSelector:NSSelectorFromString(@"gmDeviceCore")])
+                require(!device.supportsQueryTextureLOD, @"supportsQueryTextureLOD opened backend eagerly");
             id<MTLCommandQueue> probeQueue = [device newCommandQueue];
             require(probeQueue != nil, @"queue unavailable");
             require(device.supportsQueryTextureLOD, @"supportsQueryTextureLOD should be YES after open");

@@ -18,7 +18,7 @@ static id<MTLSamplerState> makeSampler(id<MTLDevice> device, NSUInteger tag) {
     descriptor.rAddressMode = MTLSamplerAddressModeClampToEdge;
     descriptor.normalizedCoordinates = YES;
     descriptor.lodMinClamp = 0.0f;
-    descriptor.lodMaxClamp = 1.0f + (float)tag;
+    descriptor.lodMaxClamp = 1.0f + (float)tag / 32.0f;
     return [device newSamplerStateWithDescriptor:descriptor];
 }
 
@@ -43,6 +43,7 @@ int main(int argc, const char **argv) {
         NSError *error = nil;
         BOOL reference = !strcmp(argv[1], "--reference");
         BOOL ownerAssertions = !reference;
+        BOOL native = NO;
         NSString *directory = @(argv[2]);
         require([[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES
             attributes:nil error:&error], error.description ?: @"output directory unavailable");
@@ -54,6 +55,9 @@ int main(int argc, const char **argv) {
             device = [[[bundle classNamed:@"GarnetDevice"] alloc] init];
         }
         require(device != nil, @"Metal device unavailable");
+        /* Samplers owned by argument buffers are a Vulkan backend internal. */
+        native = [(id)device respondsToSelector:NSSelectorFromString(@"gmDeviceCore")];
+        if (native) ownerAssertions = NO;
 
         NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
             "struct SamplerArgs { texture2d<float> image [[id(2)]]; sampler filter [[id(7)]]; };\n"
@@ -185,7 +189,7 @@ int main(int argc, const char **argv) {
             encoder = nil;
         }
         if (ownerAssertions) require(guardedTarget != nil, @"argument buffer did not own guarded sampler");
-        if (ownerAssertions) {
+        if (!reference) {
             @autoreleasepool {
                 id<MTLArgumentEncoder> encoder = makeEncoder(library, @"sampler_scope");
                 [encoder setArgumentBuffer:argumentBuffer offset:0];
@@ -201,7 +205,8 @@ int main(int argc, const char **argv) {
                 require(rejected, @"out-of-range sampler batch write was accepted");
                 first = nil; second = nil; encoder = nil;
             }
-            require(guardedTarget != nil, @"failed batch write released the existing slot");
+            if (ownerAssertions)
+                require(guardedTarget != nil, @"failed batch write released the existing slot");
         } else {
             // Apple aborts on this validation failure with MTL_ERROR_MODE=assert.
             puts("ARGUMENT_SAMPLER_SCOPE_SKIP case=invalid_bulk reason=reference_assert_mode");

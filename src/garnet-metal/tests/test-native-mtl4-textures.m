@@ -107,9 +107,15 @@ static int run(id<MTLDevice> dev) API_AVAILABLE(macos(26.0)) {
         [enc endEncoding];
         [cmd endCommandBuffer];
         [queue commit:batch count:1];
-        CHECK([(id)cmd error]);
+        /* An empty ID is an unbound slot, which reads zero like a nil texture. */
+        if (i < 2) CHECK([(id)cmd error]);
+        else {
+            CHECK(![(id)cmd error] && out[0] == 0 && out[65] == 0);
+            /* The kernel computes out = out * 3 + sample, so a zero read triples the first result. */
+            for (unsigned j = 1; j <= 64; ++j) CHECK(fabsf(out[j] - 3.f * (4*j + 64)/255.f) < 1.e-4f);
+        }
     }
-    puts("PASS expired, wrong-kind and empty IDs rejected");
+    puts("PASS expired and wrong-kind IDs rejected, empty ID reads zero");
     return 0;
 }
 

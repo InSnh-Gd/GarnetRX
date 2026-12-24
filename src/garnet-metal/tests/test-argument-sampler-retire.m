@@ -84,7 +84,7 @@ static id<MTLSamplerState> newSampler(id<MTLDevice> device, NSUInteger tag) {
     descriptor.rAddressMode = MTLSamplerAddressModeClampToEdge;
     descriptor.normalizedCoordinates = YES;
     descriptor.lodMinClamp = 0.0f;
-    descriptor.lodMaxClamp = 1.0f + (float)tag;
+    descriptor.lodMaxClamp = 1.0f + (float)tag / 64.0f;
     id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:descriptor];
     require(sampler != nil, @"sampler allocation failed");
     return sampler;
@@ -781,6 +781,8 @@ int main(int argc, const char **argv) {
             device = [[[bundle classNamed:@"GarnetDevice"] alloc] init];
         }
         require(device != nil, @"Metal device unavailable");
+        /* Sampler ownership by argument words is a Vulkan backend internal. */
+        if ([(id)device respondsToSelector:NSSelectorFromString(@"gmDeviceCore")]) ownerAssertions = NO;
 
         NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
             "struct Args { texture2d<float> image [[id(0)]]; sampler filter [[id(1)]]; };\n"

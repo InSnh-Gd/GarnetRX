@@ -2258,7 +2258,8 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
     std::memcpy(out->_sqSamp, _sqSamp, sizeof(_sqSamp));
     out->_desc = _desc;
     out->_supportArgumentBuffers = _supportArgumentBuffers;
-    return out; /* No core or device: the core keeps this object. */
+    out->_device = _device; /* weak; Metal 4 tables bind this object, so encoders must accept it */
+    return out;             /* No core: the core keeps this object. */
 }
 
 - (void)gmCopySqImgSamp:(uint32_t *)outDesc4 {
