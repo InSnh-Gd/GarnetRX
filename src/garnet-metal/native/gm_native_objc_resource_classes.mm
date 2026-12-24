@@ -88,11 +88,8 @@ uint32_t gm_swizzle_key(MTLTextureSwizzleChannels s) {
 - (BOOL)isDrawable { return NO; }
 - (BOOL)isShareable { return self.iosurface != NULL; }
 - (BOOL)allowGPUOptimizedContents { return YES; }
-- (BOOL)canGenerateMipmapLevels {
-    const auto *t = gm::native::mtl::lookup_mtl_format_traits((uint32_t)self.pixelFormat);
-    return !self.isSparse && self.mipmapLevelCount > 1u && self.sampleCount == 1u && t && !t->is_integer && !t->is_depth &&
-           !t->is_stencil && !t->is_compressed;
-}
+/* Would announce -generateMipmapLevel:slice:, which no backend has; callers use a blit encoder instead. */
+- (BOOL)canGenerateMipmapLevels { return NO; }
 - (NSUInteger)numFaces { return gm_face_count(self.textureType); }
 - (uint32_t)swizzleKey { return gm_swizzle_key(self.swizzle); }
 - (void *)resourceRef { return NULL; }
