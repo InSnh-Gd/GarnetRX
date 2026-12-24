@@ -209,6 +209,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     outPso.spi_ps_in_control = compiled.io_link.spi_ps_in_control;
     outPso.pa_cl_vs_out_cntl = compiled.io_link.pa_cl_vs_out_cntl;
     outPso.raster_samples = sampleCount ? sampleCount : 1u;
+    gm::native::mtl::set_pixel_shader_flags(outPso, compiled.io_link);
     outPso.num_ps_inputs = std::min<uint32_t>(compiled.io_link.num_ps_inputs, 32u);
     for (uint32_t i = 0u; i < outPso.num_ps_inputs; ++i) {
         outPso.spi_ps_input_cntl[i] = compiled.io_link.ps_input_map[i];
@@ -613,6 +614,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         dst.fs_uses_point_coord = src.fs_uses_point_coord ? 1u : 0u;
         dst.vs_writes_point_size = src.vs_writes_point_size ? 1u : 0u;
         dst.prim_out_topology = 0u;
+        dst.ps_flags = gm_native_gfx_pack_ps_flags(&src);
     };
     auto copyCacheToPso = [](const gm::native::MeshCachePsoRegs &src,
                              uint64_t msVA,
@@ -647,6 +649,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         dst.sample_shading = src.sample_shading != 0u;
         dst.fs_uses_point_coord = src.fs_uses_point_coord != 0u;
         dst.vs_writes_point_size = src.vs_writes_point_size != 0u;
+        gm_native_gfx_unpack_ps_flags(&dst, src.ps_flags);
     };
 
     const bool isWs = gm::native::mtl::is_current_process_window_server();
@@ -1080,6 +1083,8 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     mopts.family = radInfo->family;
     mopts.has_task_shader = (_hasObjectStage == YES);
     mopts.raster_sample_count = sampleCount;
+    mopts.alpha_to_coverage = (_alphaToCoverage == YES);
+    mopts.alpha_to_one = (_alphaToOne == YES);
     if (fragNir0.nir && sampleCount > 1u) {
         nir_shader_gather_info(fragNir0.nir, nir_shader_get_entrypoint(fragNir0.nir));
         mopts.sample_shading = fragNir0.nir->info.fs.uses_sample_shading ||

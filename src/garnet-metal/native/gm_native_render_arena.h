@@ -285,6 +285,13 @@ public:
         return static_cast<uint32_t>(std::min<size_t>(range.count, avail));
     }
 
+    /* Returns what to add to the offset of a slice of `other` so that it names the copy. */
+    uint32_t append(const FlatSlicePool &other) {
+        const uint32_t base = static_cast<uint32_t>(items_.size());
+        items_.insert(items_.end(), other.items_.begin(), other.items_.end());
+        return base;
+    }
+
 private:
     std::vector<T> items_;
 };
@@ -372,8 +379,17 @@ inline bool depth_stencil_equal(const gm_native_gfx_depth_stencil_state_t &a,
            a.ps_exports_depth == b.ps_exports_depth &&
            a.ps_exports_stencil == b.ps_exports_stencil &&
            a.ps_uses_discard == b.ps_uses_discard &&
+           a.ps_exports_sample_mask == b.ps_exports_sample_mask &&
+           a.ps_writes_memory == b.ps_writes_memory &&
+           a.ps_early_fragment_tests == b.ps_early_fragment_tests &&
+           a.ps_ordered == b.ps_ordered &&
+           a.ps_ordered_per_sample == b.ps_ordered_per_sample &&
+           a.ps_log2_samples == b.ps_log2_samples &&
            a.alpha_to_coverage == b.alpha_to_coverage &&
            a.alpha_to_one == b.alpha_to_one &&
+           a.depth_bounds_enable == b.depth_bounds_enable &&
+           a.depth_bounds_min == b.depth_bounds_min &&
+           a.depth_bounds_max == b.depth_bounds_max &&
            a.early_z_enable == b.early_z_enable;
 }
 

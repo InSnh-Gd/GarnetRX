@@ -343,12 +343,19 @@ static inline MTLTextureSwizzleChannels gm_compose_swizzle(MTLTextureSwizzleChan
                                          gm_compose_swizzle_ch(parent, view.alpha));
 }
 
-static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usage, bool is_view,
+/* OpenCL channel orders: the shader also writes through the swizzle, as the inverse of reading. */
+static inline bool gm_writes_swizzled(MTLTextureDescriptor *td) {
+    const SEL sel = NSSelectorFromString(@"writeSwizzleEnabled");
+    return [td respondsToSelector:sel] && ((BOOL (*)(id, SEL))objc_msgSend)(td, sel);
+}
+
+static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usage, bool write_swizzled,
                                       uint64_t texture_type) {
     if (!gm_swizzle_valid(s)) return false;
     if (gm_swizzle_is_identity(s)) return true;
     if (texture_type == MTLTextureTypeTextureBuffer) return false;
-    if (!is_view && usage == MTLTextureUsageUnknown) return false;
+    if (write_swizzled) return (usage & MTLTextureUsageShaderRead) != 0;
+    if (usage == MTLTextureUsageUnknown) return false;
     if (usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) return false;
     return true;
 }
@@ -389,7 +396,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     in.iosurface_backed = (surface != nullptr);
 
     std::string err;
-    const auto vst = gm::native::mtl::validate_texture_desc(in, core->maxWorkingSetBytes, _desc, err);
+    const auto vst = gm::native::mtl::validate_texture_desc(in, core->memoryLimits.dedicated, _desc, err);
     if (vst != gm::native::mtl::MtlStatus::Ok) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
@@ -400,7 +407,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _swizzle = gm_identity_swizzle();
     if (@available(macOS 10.15, *)) {
         const MTLTextureSwizzleChannels reqSwz = td.swizzle;
-        if (!gm_swizzle_allowed(reqSwz, in.usage, false, in.texture_type)) {
+        if (!gm_swizzle_allowed(reqSwz, in.usage, gm_writes_swizzled(td), in.texture_type)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, @"invalid or incompatible MTLTextureDescriptor.swizzle");
@@ -1052,7 +1059,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     in.iosurface_backed = false;
 
     std::string err;
-    const auto vst = gm::native::mtl::validate_texture_desc(in, core->maxWorkingSetBytes, _desc, err);
+    const auto vst = gm::native::mtl::validate_texture_desc(in, core->memoryLimits.dedicated, _desc, err);
     if (vst != gm::native::mtl::MtlStatus::Ok) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
@@ -1063,7 +1070,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _swizzle = gm_identity_swizzle();
     if (@available(macOS 10.15, *)) {
         const MTLTextureSwizzleChannels reqSwz = td.swizzle;
-        if (!gm_swizzle_allowed(reqSwz, in.usage, false, in.texture_type)) {
+        if (!gm_swizzle_allowed(reqSwz, in.usage, gm_writes_swizzled(td), in.texture_type)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, @"invalid or incompatible MTLTextureDescriptor.swizzle");
@@ -1121,7 +1128,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _swizzle = gm_identity_swizzle();
     if (@available(macOS 10.15, *)) {
         const MTLTextureSwizzleChannels reqSwz = td.swizzle;
-        if (!gm_swizzle_allowed(reqSwz, in.usage, false, in.texture_type)) {
+        if (!gm_swizzle_allowed(reqSwz, in.usage, gm_writes_swizzled(td), in.texture_type)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, @"invalid or incompatible heap MTLTextureDescriptor.swizzle");
@@ -1170,7 +1177,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _swizzle = gm_identity_swizzle();
     if (@available(macOS 10.15, *)) {
         const MTLTextureSwizzleChannels reqSwz = td.swizzle;
-        if (!gm_swizzle_allowed(reqSwz, in.usage, false, in.texture_type)) {
+        if (!gm_swizzle_allowed(reqSwz, in.usage, gm_writes_swizzled(td), in.texture_type)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, @"invalid or incompatible buffer MTLTextureDescriptor.swizzle");
@@ -1181,7 +1188,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     }
     const bool texelBuffer = in.texture_type == static_cast<uint64_t>(MTLTextureTypeTextureBuffer);
     std::string err;
-    const auto vst = gm::native::mtl::validate_texture_desc(in, core->maxWorkingSetBytes, _desc, err);
+    const auto vst = gm::native::mtl::validate_texture_desc(in, core->memoryLimits.dedicated, _desc, err);
     if (vst != gm::native::mtl::MtlStatus::Ok ||
         (_desc.texture_type != gm::native::mtl::MtlTextureType::Tex2D && !texelBuffer) ||
         _desc.mipmap_levels != 1u || _desc.array_length != 1u || _desc.bpe == 0u) {
@@ -2152,9 +2159,29 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
     return [(GarnetNativeSamplerState *)sampler gmVariantWithLodMin:lodMin max:lodMax bias:bias] ?: sampler;
 }
 
+/* Sampler descriptor settings without a public declaration. */
+@protocol GarnetNativeSamplerSettings
+- (NSUInteger)borderColorSPI;
+- (uint32_t)customBorderColorValue_0;
+- (uint32_t)customBorderColorValue_1;
+- (uint32_t)customBorderColorValue_2;
+- (uint32_t)customBorderColorValue_3;
+- (BOOL)forceSeamsOnCubemapFiltering;
+@end
+
+/* Reads one of them, 0 when the system does not have it. */
+static uint64_t sampler_setting(MTLSamplerDescriptor *d, SEL sel) {
+    NSMethodSignature *sig = [d respondsToSelector:sel] ? [d methodSignatureForSelector:sel] : nil;
+    if (!sig || sig.numberOfArguments != 2u) return 0u;
+    if (sig.methodReturnLength == 8u) return ((uint64_t (*)(id, SEL))objc_msgSend)(d, sel);
+    if (sig.methodReturnLength == 4u) return ((uint32_t (*)(id, SEL))objc_msgSend)(d, sel);
+    return ((uint8_t (*)(id, SEL))objc_msgSend)(d, sel);
+}
+
 @implementation GarnetNativeSamplerState {
     uint32_t _sqSamp[4];
     gm::native::NativeSamplerDesc _desc;
+    std::shared_ptr<gm::native::BorderColorTable::Ref> _borderColor;
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
 }
 
@@ -2186,6 +2213,11 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
     in.lod_max_clamp = sd.lodMaxClamp;
     in.compare_function = static_cast<uint32_t>(sd.compareFunction);
     in.border_color = static_cast<uint32_t>(sd.borderColor);
+    /* The wider setting knows a fourth kind, a color of the caller's choice. */
+    const uint64_t borderKind = sampler_setting(sd, @selector(borderColorSPI));
+    const uint64_t kCustomBorder = static_cast<uint64_t>(gm::native::SamplerBorderColor::Custom);
+    const bool customBorder = borderKind == kCustomBorder || in.border_color == kCustomBorder;
+    if (customBorder) in.border_color = 0u;
     in.normalized_coords = sd.normalizedCoordinates ? true : false;
     if (@available(macOS 26.0, *)) {
         in.lod_bias = sd.lodBias;
@@ -2218,6 +2250,21 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
     ns.normalized_coords = in.normalized_coords;
     ns.lod_bias = in.lod_bias;
     ns.reduction_mode = static_cast<gm::native::SamplerReductionMode>(in.reduction_mode);
+    ns.cube_seams = sampler_setting(sd, @selector(forceSeamsOnCubemapFiltering)) != 0u;
+    if (customBorder && core->runner && core->runner->border_colors()) {
+        const gm::native::BorderColorTable::Color color = {
+            static_cast<uint32_t>(sampler_setting(sd, @selector(customBorderColorValue_0))),
+            static_cast<uint32_t>(sampler_setting(sd, @selector(customBorderColorValue_1))),
+            static_cast<uint32_t>(sampler_setting(sd, @selector(customBorderColorValue_2))),
+            static_cast<uint32_t>(sampler_setting(sd, @selector(customBorderColorValue_3)))};
+        _borderColor = core->runner->border_colors()->acquire(color);
+        if (!_borderColor) {
+            if (error) *error = gm::native::mtl::make_native_objc_error(4, @"too many different sampler border colors");
+            return nil;
+        }
+        ns.border_color = gm::native::SamplerBorderColor::Custom;
+        ns.border_color_index = _borderColor->index();
+    }
 
     std::memset(_sqSamp, 0, sizeof(_sqSamp));
     if (core->surfaceCtxReady) {
@@ -2252,6 +2299,7 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
         !_core->surfaceCtx.build_sampler_descriptor(desc, out->_sqSamp, err))
         return nil;
     out->_desc = desc;
+    out->_borderColor = _borderColor;
     out->_core = _core;
     out->_device = _device;
     out->_label = _label;
@@ -2263,6 +2311,7 @@ id _Nullable gm_sampler_with_lod(id _Nullable sampler, float lodMin, float lodMa
     GarnetNativeSamplerState *out = [[GarnetNativeSamplerState alloc] init];
     std::memcpy(out->_sqSamp, _sqSamp, sizeof(_sqSamp));
     out->_desc = _desc;
+    out->_borderColor = _borderColor;
     out->_supportArgumentBuffers = _supportArgumentBuffers;
     return out; /* No core or device: the core keeps this object. */
 }

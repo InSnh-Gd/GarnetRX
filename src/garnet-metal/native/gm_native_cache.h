@@ -240,7 +240,7 @@ Sha256Digest compute_mesh_pipeline_cache_key(const MeshPipelineCacheKeyInput &in
 
 /* Full-fidelity wire payload for Mesh / Object+Mesh+Fragment GRBA v3 cache entries. */
 inline constexpr char     kMeshCacheMagic[8]   = {'G', 'M', 'M', 'E', 'S', 'H', '0', '1'};
-inline constexpr uint32_t kMeshCacheVersionV1  = 1u;
+inline constexpr uint32_t kMeshCacheVersion    = 2u;
 
 struct MeshCachePsoRegs {
     uint32_t gs_rsrc1 = 0u, gs_rsrc2 = 0u, gs_rsrc3 = 0u, gs_rsrc4 = 0u;
@@ -268,6 +268,7 @@ struct MeshCachePsoRegs {
     uint8_t  fs_uses_point_coord = 0u;
     uint8_t  vs_writes_point_size = 0u;
     uint8_t  prim_out_topology = 0u;
+    uint8_t  ps_flags = 0u; /* gm_native_gfx_pack_ps_flags */
     std::vector<uint32_t> mesh_code_dwords;
     std::vector<uint32_t> fs_code_dwords;
 };

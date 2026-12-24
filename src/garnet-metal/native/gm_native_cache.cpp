@@ -1011,6 +1011,7 @@ void push_mesh_pso(std::vector<uint8_t> &out, const MeshCachePsoRegs &p) {
     push_u32(out, p.ge_max_output_per_subgroup); push_u32(out, p.raster_samples);
     push_u8(out, p.sample_shading); push_u8(out, p.fs_uses_point_coord);
     push_u8(out, p.vs_writes_point_size); push_u8(out, p.prim_out_topology);
+    push_u8(out, p.ps_flags);
     push_u32_vec(out, p.mesh_code_dwords);
     push_u32_vec(out, p.fs_code_dwords);
 }
@@ -1070,7 +1071,7 @@ struct Cursor {
             !u32(r.ge_cntl) || !u32(r.ge_ngg_subgrp_cntl) ||
             !u32(r.ge_max_output_per_subgroup) || !u32(r.raster_samples) ||
             !u8(r.sample_shading) || !u8(r.fs_uses_point_coord) ||
-            !u8(r.vs_writes_point_size) || !u8(r.prim_out_topology)) {
+            !u8(r.vs_writes_point_size) || !u8(r.prim_out_topology) || !u8(r.ps_flags)) {
             return false;
         }
         return u32_vec(r.mesh_code_dwords) && u32_vec(r.fs_code_dwords);
@@ -1173,7 +1174,7 @@ Sha256Digest compute_mesh_pipeline_cache_key(const MeshPipelineCacheKeyInput &in
 void encode_mesh_cache_payload(const MeshPipelineCachePayload &p, std::vector<uint8_t> &out) {
     out.clear();
     out.insert(out.end(), kMeshCacheMagic, kMeshCacheMagic + sizeof(kMeshCacheMagic));
-    push_u32(out, kMeshCacheVersionV1);
+    push_u32(out, kMeshCacheVersion);
     push_u8(out, p.has_object);
     push_u8(out, p.has_fragment);
     push_u8(out, p.has_pass1);
@@ -1231,7 +1232,7 @@ bool decode_mesh_cache_payload(const uint8_t *data, size_t len, MeshPipelineCach
     if (std::memcmp(data, kMeshCacheMagic, sizeof(kMeshCacheMagic)) != 0) return false;
     Cursor c{data, len, sizeof(kMeshCacheMagic)};
     uint32_t ver = 0u;
-    if (!c.u32(ver) || ver != kMeshCacheVersionV1) return false;
+    if (!c.u32(ver) || ver != kMeshCacheVersion) return false;
     if (!c.u8(out.has_object) || !c.u8(out.has_fragment) || !c.u8(out.has_pass1) ||
         !c.u8(out.mesh_uses_stage_table) || !c.u8(out.fs_uses_stage_table) ||
         !c.u8(out.fs_inline_count) || out.fs_inline_count > 8u) {

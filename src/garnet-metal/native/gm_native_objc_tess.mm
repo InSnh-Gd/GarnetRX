@@ -365,11 +365,7 @@ GmGfxCompiledPipeline compile_tess_render_pipeline(
     nir_shader * _Nullable fsNir,
     const struct radeon_info *radInfo,
     const gm_native_gpu_profile_t &gpuProfile,
-    uint32_t sampleCount,
-    const std::array<GmColorAttachmentFormat, kGmGfx12MaxColorTargets> &colorFormats,
-    const uint8_t colorWriteMasks[kGmGfx12MaxColorTargets],
-    bool tesRequiresSimdgroup32,
-    bool fsRequiresSimdgroup32,
+    const GmGfxCompileOptions &gfxOpts,
     TessPipelineMeta &outMeta,
     NSError * _Nullable * _Nullable error) {
     GmGfxCompiledPipeline empty{};
@@ -472,7 +468,7 @@ GmGfxCompiledPipeline compile_tess_render_pipeline(
     cfg.max_tess_factor = static_cast<float>(maxTessFactor);
     cfg.hs_lds_bytes = 0u;
     cfg.hs_wave32 = true;
-    cfg.gs_wave32 = tesRequiresSimdgroup32;
+    cfg.gs_wave32 = gfxOpts.vs_requires_simdgroup_32;
 
     gm::native::TessEncodedRegs regs{};
     std::string rerr;
@@ -492,12 +488,15 @@ GmGfxCompiledPipeline compile_tess_render_pipeline(
     topts.num_tess_patches = tcsNumPatches;
     topts.patch_control_points = cpCount;
     topts.num_vertices_per_primitive = vertsPerPrim;
-    topts.color_formats = colorFormats;
-    std::memcpy(topts.color_write_masks, colorWriteMasks, sizeof(topts.color_write_masks));
-    topts.raster_sample_count = sampleCount;
+    topts.color_formats = gfxOpts.color_formats;
+    std::memcpy(topts.color_write_masks, gfxOpts.color_write_masks, sizeof(topts.color_write_masks));
+    topts.raster_sample_count = gfxOpts.raster_sample_count;
+    topts.sample_shading = gfxOpts.sample_shading;
+    topts.alpha_to_coverage = gfxOpts.alpha_to_coverage;
+    topts.alpha_to_one = gfxOpts.alpha_to_one;
     topts.enable_inline_buffer_sgprs = true;
-    topts.tes_requires_simdgroup_32 = tesRequiresSimdgroup32;
-    topts.fs_requires_simdgroup_32 = fsRequiresSimdgroup32;
+    topts.tes_requires_simdgroup_32 = gfxOpts.vs_requires_simdgroup_32;
+    topts.fs_requires_simdgroup_32 = gfxOpts.fs_requires_simdgroup_32;
     topts.record_asm = false;
     topts.record_ir = false;
 

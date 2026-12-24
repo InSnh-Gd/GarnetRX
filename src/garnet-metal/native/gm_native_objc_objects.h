@@ -23,6 +23,7 @@
 #include "gm_native_iosurface.h"
 #include "gm_native_managed_lifecycle.h"
 #include "gm_native_mem.h"
+#include "gm_native_memory_caps_pure.h"
 #include "gm_native_mtl_apps_state.h"
 #include "gm_native_mtl_state.h"
 #include "gm_native_render_arena.h"
@@ -137,7 +138,7 @@ struct GarnetDeviceCore {
     std::atomic<uint64_t> unsupportedCalls{0ull};
     std::atomic<uint64_t> nextDrawableID{1ull};
     gm::native::BarClassification barInfo = {};
-    uint64_t maxWorkingSetBytes = 0ull;
+    MemoryLimits memoryLimits;
 
     /* Lazily allocated ICB PSO mirror table (64B per ICB-capable compute PSO) and
      * compiled Class A GPU ICB expander kernel. Guarded by runnerMutex. */
@@ -200,6 +201,9 @@ struct RenderPassSubmitOut {
 bool ensure_gfx_runner(GarnetDeviceCore &core, std::string &out_error);
 
 NSError *make_native_objc_error(NSInteger code, NSString *detail);
+
+/* What the kernel driver publishes, or the installed size when it does not. */
+MemoryLimits device_memory_limits(uint64_t vramBytes);
 
 } // namespace gm::native::mtl
 
@@ -393,6 +397,7 @@ __attribute__((visibility("hidden")))
 /* Apply the descriptor's maxTotalThreadsPerThreadgroup; 0 keeps the compiled limit. */
 - (void)gmLimitTotalThreads:(NSUInteger)limit;
 - (nullable id)functionHandleWithFunction:(id)function;
+- (nullable id)functionHandleWithName:(NSString *)name;
 - (nullable id)newVisibleFunctionTableWithDescriptor:(id)descriptor;
 - (nullable id)newIntersectionFunctionTableWithDescriptor:(id)descriptor;
 /* Lazily register this PSO in the device ICB mirror table; returns its GPU VA

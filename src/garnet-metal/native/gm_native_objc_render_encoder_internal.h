@@ -167,6 +167,8 @@ using gm::native::render_detail::StageBindSlot;
     uint32_t _targetW;
     uint32_t _targetH;
     uint32_t _targetSamples;
+    BOOL _areaLimited; /* The descriptor chose a render area smaller than, or without, attachments. */
+    gm_native_gfx_sample_positions_t _samplePositions;
     uint32_t _rtArrayLen;
     std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> _colors;
     GarnetNativeTexture *_depthTex;
@@ -230,6 +232,9 @@ using gm::native::render_detail::StageBindSlot;
     gm::native::render_detail::RecordedResolve _stencilResolve;
     std::vector<gm::native::render_detail::PatchPrepass> _patchPrepasses;
     bool _colorResolveYInvert[gm::native::mtl::kGfx12MaxColorTargets];
+    bool _depthBoundsOn;
+    float _depthBounds[2];
+    bool _parallelChild; /* The parallel encoder takes the recorded draws; ending submits nothing. */
 }
 - (void)setObjectSamplerState:(nullable id)sampler atIndex:(NSUInteger)index;
 - (void)setObjectVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)index;
@@ -237,6 +242,10 @@ using gm::native::render_detail::StageBindSlot;
 - (void)setMeshSamplerState:(nullable id)sampler atIndex:(NSUInteger)index;
 - (void)setMeshVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)index;
 - (void)setMeshIntersectionFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)index;
+- (GarnetNativeTileEncoderState *)gmEnsureTileState;
+- (void)setTileBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setTileTexture:(nullable id)texture atIndex:(NSUInteger)index;
+- (void)setTileSamplerState:(nullable id)sampler atIndex:(NSUInteger)index;
 - (BOOL)gmValidStageBufferIndex:(NSUInteger)index;
 - (uint32_t)gmMaxAmplificationRtSlices;
 - (BOOL)gmValidateAmpForCurrentDraw;
@@ -261,6 +270,14 @@ using gm::native::render_detail::StageBindSlot;
                    rangeVA:(uint64_t)rangeVA
                rangeBuffer:(nullable GarnetNativeBuffer *)rangeBuffer;
 - (void)gmReplayIcb:(GarnetNativeIndirectCommandBuffer *)icb range:(NSRange)range;
+@end
+
+@interface GarnetNativeRenderCommandEncoder (Parallel)
+/* An encoder over the same targets as self whose draws are later taken over by self. */
+- (nullable GarnetNativeRenderCommandEncoder *)gmNewParallelChild:(MTLRenderPassDescriptor *)descriptor
+                                                            error:(NSError * _Nullable * _Nullable)error;
+/* Appends everything the ended child recorded, after what self holds. */
+- (void)gmAdoptDrawsOf:(GarnetNativeRenderCommandEncoder *)child;
 @end
 
 @interface GarnetNativeRenderCommandEncoder (PatchPrepass)

@@ -30,6 +30,7 @@
 #import "gm_native_objc_tess.h"
 #import "gm_native_objc_objects.h"
 #import "gm_native_objc_render.h"
+#import "gm_native_objc_render_pipeline_spi.h"
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
@@ -281,8 +282,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
     }
 
     core->barInfo = gm::native::classify_bar_from_radeon_info(core->runner->radeon_info());
-    core->maxWorkingSetBytes =
-        (core->barInfo.vram_size_kb > 0ull) ? (core->barInfo.vram_size_kb * 1024ull) : 0ull;
+    core->memoryLimits = gm::native::mtl::device_memory_limits(core->barInfo.vram_size_kb * 1024ull);
 
     std::string surfErr;
     core->surfaceCtxReady =
@@ -373,7 +373,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 }
 
 - (uint64_t)recommendedMaxWorkingSetSize {
-    return _core ? _core->maxWorkingSetBytes : 0ull;
+    return _core ? _core->memoryLimits.working_set : 0ull;
 }
 
 - (MTLSize)maxThreadsPerThreadgroup {
@@ -1532,10 +1532,12 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
             }
         }
     }
-    return [[GarnetNativeRenderPipelineState alloc] initWithCore:_core
+    GarnetNativeRenderPipelineState *pso = [[GarnetNativeRenderPipelineState alloc] initWithCore:_core
                                                           device:self
                                                       descriptor:descriptor
                                                            error:error];
+    [pso gmSetPipelineDescriptor:descriptor];
+    return pso;
 }
 
 - (nullable id)newRenderPipelineStateWithDescriptor:(id)descriptor
@@ -1648,10 +1650,12 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
         }
         return nil;
     }
-    return [[GarnetNativeMeshRenderPipelineState alloc] initWithCore:_core
+    GarnetNativeMeshRenderPipelineState *pso = [[GarnetNativeMeshRenderPipelineState alloc] initWithCore:_core
                                                               device:self
                                                           descriptor:descriptor
                                                                error:error];
+    [pso gmSetPipelineDescriptor:descriptor];
+    return pso;
 }
 
 - (void)newRenderPipelineStateWithMeshDescriptor:(id)descriptor
@@ -1688,10 +1692,12 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
         }
         return nil;
     }
-    return [[GarnetNativeTileRenderPipelineState alloc] initWithCore:_core
+    GarnetNativeTileRenderPipelineState *pso = [[GarnetNativeTileRenderPipelineState alloc] initWithCore:_core
                                                               device:self
                                                           descriptor:descriptor
                                                                error:error];
+    [pso gmSetPipelineDescriptor:descriptor];
+    return pso;
 }
 
 - (void)newRenderPipelineStateWithTileDescriptor:(id)descriptor
@@ -1795,7 +1801,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
 
     gm::native::mtl::ValidatedTexDesc vdesc;
     std::string err;
-    if (gm::native::mtl::validate_texture_desc(in, _core->maxWorkingSetBytes, vdesc, err) !=
+    if (gm::native::mtl::validate_texture_desc(in, _core->memoryLimits.dedicated, vdesc, err) !=
         gm::native::mtl::MtlStatus::Ok) {
         return zero;
     }

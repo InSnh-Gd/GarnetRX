@@ -6,6 +6,7 @@
  * M5 texture / sampler / depth-stencil / render-pipeline / render-pass /
  * draw / blit / GFX12 RSRC encoding state helpers (gm_native_mtl_gfx_state).
  */
+#include "native/gm_native_memory_caps_pure.h"
 #include "native/gm_native_mtl_gfx_state.h"
 
 #include <cmath>
@@ -253,6 +254,25 @@ int test_sampler_and_depth_stencil_encoding() {
     return 0;
 }
 
+int test_memory_limits() {
+    ++g_tests_run;
+    using gm::native::memory_limits;
+    const uint64_t vram = 16ull << 30, single = 4ull << 30;
+    gm::native::PublishedMemoryCaps c{1ull, vram, 15ull << 30, 15ull << 30, 11ull << 30, single, 11ull << 30};
+    auto app = memory_limits(c, vram, false), ws = memory_limits(c, vram, true);
+    CHECK(app.dedicated == vram && app.working_set == 11ull << 30 && app.max_buffer == 11ull << 30);
+    CHECK(ws.working_set == 15ull << 30);
+    c.composite_max_buffer = 0ull; /* an older kernel driver */
+    CHECK(memory_limits(c, vram, false).max_buffer == single);
+    c.composite_max_buffer = 16ull << 30; /* more than the pool */
+    CHECK(memory_limits(c, vram, false).max_buffer == single);
+    c.version = 2ull;
+    CHECK(memory_limits(c, vram, false).working_set == vram);
+    c.version = 1ull; c.application_budget = 16ull << 30;
+    CHECK(memory_limits(c, vram, false).working_set == vram);
+    return 0;
+}
+
 int test_render_pipeline_pass_viewport_draw_and_rsrc() {
     ++g_tests_run;
     RenderPipelineDescInput rpd;
@@ -317,8 +337,23 @@ int test_render_pipeline_pass_viewport_draw_and_rsrc() {
     uint32_t tw = 0, th = 0, ts = 0;
     CHECK(validate_render_pass_targets(rpc, tw, th, ts, err) == MtlStatus::Ok);
     CHECK(tw == 64u && th == 64u && ts == 1u);
-    rpc.color_w[1] = 32;
+    rpc.color_w[1] = 32; /* the area all attachments have */
+    CHECK(validate_render_pass_targets(rpc, tw, th, ts, err) == MtlStatus::Ok && tw == 32u && th == 64u);
+    rpc.area_w = 16; rpc.area_h = 8;
+    CHECK(validate_render_pass_targets(rpc, tw, th, ts, err) == MtlStatus::Ok && tw == 16u && th == 8u);
+    rpc.area_w = 33;
     CHECK(validate_render_pass_targets(rpc, tw, th, ts, err) == MtlStatus::InvalidArgument);
+    rpc.area_w = 0; rpc.color_samples[1] = 4;
+    CHECK(validate_render_pass_targets(rpc, tw, th, ts, err) == MtlStatus::InvalidArgument);
+    RenderPassTargetCheck bare;
+    CHECK(validate_render_pass_targets(bare, tw, th, ts, err) == MtlStatus::InvalidArgument);
+    bare.area_w = 100; bare.area_h = 50; bare.default_samples = 4;
+    CHECK(validate_render_pass_targets(bare, tw, th, ts, err) == MtlStatus::Ok);
+    CHECK(tw == 100u && th == 50u && ts == 4u);
+    bare.default_samples = 3;
+    CHECK(validate_render_pass_targets(bare, tw, th, ts, err) == MtlStatus::InvalidArgument);
+    bare.default_samples = 1; bare.area_h = 20000;
+    CHECK(validate_render_pass_targets(bare, tw, th, ts, err) == MtlStatus::InvalidArgument);
 
     /* Draw validation */
     uint32_t prim = 0, idxType = 0, maxIdx = 0;
@@ -801,6 +836,7 @@ int main() {
     rc |= test_linear_layout_region_cpu_roundtrip();
     rc |= test_texture_view_validation();
     rc |= test_sampler_and_depth_stencil_encoding();
+    rc |= test_memory_limits();
     rc |= test_render_pipeline_pass_viewport_draw_and_rsrc();
     rc |= test_texture_blit_validation();
     rc |= test_vertex_format_table();

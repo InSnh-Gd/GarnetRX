@@ -193,6 +193,7 @@ collect_nativemetal_sources() {
         "${cdir}/aco_bridge/gm_mesa_aco_fsr3.cpp"
         "${cdir}/aco_bridge/gm_mesa_aco_rt.cpp"
         "${cdir}/gfx_bridge/gm_mesa_gfx_abi_io.cpp"
+        "${cdir}/gfx_bridge/gm_mesa_gfx_ordered.cpp"
         "${cdir}/gfx_bridge/gm_mesa_gfx_lower.cpp"
         "${cdir}/gfx_bridge/gm_mesa_gfx_mesh_tess.cpp"
         "${cdir}/gfx_bridge/gm_mesa_gfx_parts.cpp"

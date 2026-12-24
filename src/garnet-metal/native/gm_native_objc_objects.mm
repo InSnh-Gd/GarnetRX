@@ -496,7 +496,7 @@ bool ensure_gfx_runner(GarnetDeviceCore &core, std::string &out_error) {
     if (!core.gfxRunner) {
         core.gfxRunner = std::make_unique<gm::native::NativeGfxRunner>();
     }
-    if (!core.gfxRunner->init(out_error)) {
+    if (!core.gfxRunner->init(core.runner ? core.runner->border_color_va() : 0ull, out_error)) {
         core.gfxRunner.reset();
         return false;
     }
@@ -680,7 +680,7 @@ static bool probe_host_range_readonly(const void *ptr,
     const auto st = gm::native::mtl::validate_buffer_alloc(
         static_cast<uint64_t>(length),
         static_cast<uint64_t>(options),
-        core->maxWorkingSetBytes,
+        core->memoryLimits.max_buffer,
         isFullBar,
         dec,
         err);
@@ -808,7 +808,7 @@ static bool probe_host_range_readonly(const void *ptr,
     std::string valErr;
     if (!gm::native::mtl::validate_nocopy_buffer_params(
             pointer, static_cast<uint64_t>(length),
-            core ? core->maxWorkingSetBytes : 0ull, valErr)) {
+            core ? core->memoryLimits.max_buffer : 0ull, valErr)) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
                 5, [NSString stringWithUTF8String:valErr.c_str()]);
@@ -2471,6 +2471,19 @@ supportIndirectCommandBuffers:supportIcb
         }
     }
     return nil;
+}
+
+- (nullable id)functionHandleWithName:(NSString *)name {
+    const std::string want(name.UTF8String ?: "");
+    const auto it = std::find_if(_linkedFunctionNames.begin(), _linkedFunctionNames.end(), [&](const std::string &n) {
+        return n == want || gm::air::extract_itanium_base_name(n) == want; /* visible functions are mangled */
+    });
+    if (!name.length || it == _linkedFunctionNames.end()) return nil;
+    return [[GarnetNativeFunctionHandle alloc] initWithDevice:_device
+                                                         name:name
+                                                 functionType:MTLFunctionTypeVisible
+                                                  targetIndex:static_cast<uint32_t>(it - _linkedFunctionNames.begin())
+                                                   ownerToken:(__bridge const void *)self];
 }
 
 - (nullable id)newVisibleFunctionTableWithDescriptor:(id)descriptor {

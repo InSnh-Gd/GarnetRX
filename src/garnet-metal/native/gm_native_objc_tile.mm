@@ -10,10 +10,12 @@
 #import "gm_native_objc_render.h"
 #import "gm_native_objc_render_internal.h"
 #import "gm_native_objc_texture.h"
+#import "gm_native_objc_vft.h"
 
 #include "gm_native_inline_sampler.h"
 #include "gm_air_to_nir.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -300,12 +302,18 @@ struct TileBufSlot {
         return nil;
     }
 
-    GarnetNativeComputePipelineState *cPso =
-        [[GarnetNativeComputePipelineState alloc] initWithCore:core
-                                                       device:device
-                                                     function:static_cast<GarnetNativeFunction *>(td.tileFunction)
-                                                        error:error];
-    if (!cPso) {
+    /* Built as a kernel, so that linked functions and preloaded libraries resolve the same way. */
+    MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+    cd.computeFunction = td.tileFunction;
+    cd.linkedFunctions = td.linkedFunctions;
+    cd.preloadedLibraries = td.preloadedLibraries;
+    cd.supportAddingBinaryFunctions = td.supportAddingBinaryFunctions;
+    cd.maxCallStackDepth = td.maxCallStackDepth;
+    GarnetNativeComputePipelineState *cPso = static_cast<GarnetNativeComputePipelineState *>(
+        [(id<MTLDevice>)device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone
+                                                          reflection:nil error:error]);
+    if (![cPso isKindOfClass:GarnetNativeComputePipelineState.class]) {
+        if (error && !*error) *error = gm::native::mtl::make_native_objc_error(3, @"tile function did not compile");
         return nil;
     }
 
@@ -340,6 +348,8 @@ struct TileBufSlot {
     TileBufSlot _tileBuffers[gm::native::mtl::kMaxBufferBindings];
     GarnetNativeTexture *_tileTextures[gm::native::mtl::kGfx12MaxTexBindings];
     GarnetNativeSamplerState *_tileSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
+    uint32_t _tileW, _tileH;
+    uint32_t _memoryEnds[12]; /* Threadgroup memory: end of the range given to each index */
 }
 
 - (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
@@ -348,16 +358,34 @@ struct TileBufSlot {
     if (!self) return nil;
     _cmdBuf = cmdBuf;
     _device = device;
-    std::string err;
-    (void)gm::native::plan_tile_imageblock_layout(16u, 16u, 1u, 0u, 0u, _layout, &err);
+    _tileW = _tileH = 16u;
+    (void)[self gmPlanLayout];
     return self;
 }
 
+/* The tile size and memory come from the encoder, samples and pixel size from the pipeline. */
+- (BOOL)gmPlanLayout {
+    const uint32_t samples = _tilePipeline ? [_tilePipeline gmSampleCount] : 1u;
+    const uint32_t bps = _tilePipeline ? [_tilePipeline gmImageblockLayout].raw_bytes_per_sample : 0u;
+    gm::native::TileImageblockLayout next{};
+    std::string err;
+    const auto st = gm::native::plan_tile_imageblock_layout(
+        _tileW, _tileH, samples, bps, *std::max_element(_memoryEnds, _memoryEnds + 12), next, &err);
+    if (st == gm::native::TileStatus::Ok) {
+        _layout = next;
+        return YES;
+    }
+    [self gmFail:[NSString stringWithFormat:@"invalid tile layout (%s): %s", gm::native::tile_status_name(st),
+                                            err.c_str()]];
+    return NO;
+}
+
+- (NSUInteger)tileWidth { return _tileW; }
+- (NSUInteger)tileHeight { return _tileH; }
+
 - (void)setTilePipelineState:(nullable GarnetNativeTileRenderPipelineState *)pipelineState {
     _tilePipeline = pipelineState;
-    if (pipelineState) {
-        _layout = [pipelineState gmImageblockLayout];
-    }
+    if (pipelineState) (void)[self gmPlanLayout];
 }
 
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
@@ -367,26 +395,12 @@ struct TileBufSlot {
             1, @"UNSUPPORTED: setImageblockWidth:height: requires GARNET_NATIVE_TILE=1")];
         return;
     }
-    if (width > UINT32_MAX || height > UINT32_MAX) {
-        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, @"setImageblockWidth:height: dimensions exceed uint32_t")];
-        return;
-    }
-    const uint32_t samples = _layout.valid && _layout.sample_count ? _layout.sample_count : 1u;
-    const uint32_t bps = _layout.valid ? _layout.raw_bytes_per_sample : 0u;
-    const uint32_t tgMem = _layout.valid ? _layout.threadgroup_memory_bytes : 0u;
-    std::string err;
-    gm::native::TileImageblockLayout next{};
-    const gm::native::TileStatus st = gm::native::plan_tile_imageblock_layout(
-        static_cast<uint32_t>(width), static_cast<uint32_t>(height),
-        samples, bps, tgMem, next, &err);
-    if (st != gm::native::TileStatus::Ok) {
-        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, [NSString stringWithFormat:@"invalid setImageblockWidth:height: (%s): %s",
-                                          gm::native::tile_status_name(st), err.c_str()])];
-        return;
-    }
-    _layout = next;
+    const uint32_t w = _tileW, h = _tileH;
+    _tileW = static_cast<uint32_t>(std::min<NSUInteger>(width, UINT32_MAX));
+    _tileH = static_cast<uint32_t>(std::min<NSUInteger>(height, UINT32_MAX));
+    if ([self gmPlanLayout]) return;
+    _tileW = w;
+    _tileH = h;
 }
 
 - (void)setTileBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
@@ -413,6 +427,43 @@ struct TileBufSlot {
     _tileBuffers[index].buffer = nb;
     _tileBuffers[index].gpuVA = nb.gpuAddress + offset;
     _tileBuffers[index].length = nb.length - offset;
+}
+
+- (void)gmFail:(NSString *)why {
+    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, why)];
+}
+
+- (void)setTileBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    GarnetNativeBuffer *bound = index < gm::native::mtl::kMaxBufferBindings ? _tileBuffers[index].buffer : nil;
+    if (!bound) {
+        [self gmFail:@"setTileBufferOffset needs a bound buffer"];
+        return;
+    }
+    [self setTileBuffer:bound offset:offset atIndex:index];
+}
+
+- (void)setTileTable:(nullable id)table ofClass:(Class)cls atIndex:(NSUInteger)index {
+    if (index >= gm::native::mtl::kMaxBufferBindings ||
+        (table && (![table isKindOfClass:cls] || [(GarnetNativeVisibleFunctionTable *)table device] != _device))) {
+        [self gmFail:@"invalid function table or acceleration structure, or index, for the tile stage"];
+        return;
+    }
+    _tileBuffers[index] = {};
+    if (!table) return;
+    _tileBuffers[index].gpuVA = [(GarnetNativeVisibleFunctionTable *)table gmBaseGpuVA];
+    _tileBuffers[index].length = [(id<MTLResource>)table allocatedSize];
+    [_cmdBuf gmRetainInFlight:table];
+}
+
+- (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    constexpr NSUInteger kMax = gm::native::kTileMaxLdsBytes;
+    if (index >= 12u || (length & 15u) || (offset & 15u) || length > kMax || offset > kMax - length) {
+        [self gmFail:@"invalid tile threadgroup memory length, offset or index"];
+        return;
+    }
+    const uint32_t previous = _memoryEnds[index];
+    _memoryEnds[index] = length ? static_cast<uint32_t>(offset + length) : 0u;
+    if (![self gmPlanLayout]) _memoryEnds[index] = previous;
 }
 
 - (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {

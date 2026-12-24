@@ -14,6 +14,7 @@
 #import "gm_native_objc_dynlib.h"
 #import "gm_native_objc_objects_internal.h"
 #import "gm_native_objc_tess.h"
+#import "gm_native_objc_ift.h"
 #import "gm_native_objc_vft.h"
 
 #include "gm_air_metadata.h"
@@ -441,7 +442,7 @@ bool collect_stage_links(GarnetDevice *device, GarnetNativeFunction *entryFn, id
     NSArray *binFns = (linkedObj && [linkedObj respondsToSelector:@selector(binaryFunctions)])
                           ? [linkedObj performSelector:@selector(binaryFunctions)]
                           : nil;
-    std::unordered_set<std::string> addedExtSyms;
+    std::unordered_set<std::string> addedExtSyms, binarySyms;
     if (preloadedLibs.count > 0 || binFns.count > 0) {
         if (!gm::native::dynlib::native_dynlib_ready(
                 gm::native::mtl::is_current_process_window_server(),
@@ -494,21 +495,12 @@ bool collect_stage_links(GarnetDevice *device, GarnetNativeFunction *entryFn, id
                          en.UTF8String;
                 return false;
             }
-            const std::string symName(en.UTF8String);
-            if (!addedExtSyms.insert(symName).second) {
-                continue;
-            }
-            gm::native::NativeExternalLinkedTarget et;
-            const auto *bp = static_cast<const uint8_t *>(bc.bytes);
-            et.bitcode.assign(bp, bp + bc.length);
-            et.entry_name = symName;
-            et.func_constants = [bf gmFuncConstants];
-            out.external.push_back(std::move(et));
+            binarySyms.insert(en.UTF8String); /* linked below, with the functions that have handles */
         }
         for (GarnetNativeDynamicLibrary *dl in dynLibs) {
             const auto &c = [dl gmContainer];
             for (const auto &sym : c.symbols) {
-                if (!addedExtSyms.insert(sym).second) {
+                if (binarySyms.count(sym) || !addedExtSyms.insert(sym).second) {
                     continue;
                 }
                 std::vector<uint8_t> bcVec;
@@ -566,6 +558,7 @@ bool collect_stage_links(GarnetDevice *device, GarnetNativeFunction *entryFn, id
     };
     if ([linkedObj respondsToSelector:@selector(functions)] &&
         !pushArr([linkedObj performSelector:@selector(functions)], pubN)) return false;
+    if (!pushArr(binFns, pubN)) return false;
     if ([linkedObj respondsToSelector:@selector(privateFunctions)] &&
         !pushArr([linkedObj performSelector:@selector(privateFunctions)], privN)) return false;
     if ([linkedObj respondsToSelector:@selector(groups)]) {
@@ -1162,11 +1155,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         }
         NSError *tessErr = nil;
         compiled = gm::native::mtl::compile_tess_render_pipeline(
-            core, rpd, vsNir, fsNir, radInfo, gpuProf, in.sample_count,
-            copts.color_formats, copts.color_write_masks,
-            vsNirOut.meta.requires_simdgroup_32,
-            fsObj ? fsNirOut.meta.requires_simdgroup_32 : false,
-            tessMeta, &tessErr);
+            core, rpd, vsNir, fsNir, radInfo, gpuProf, copts, tessMeta, &tessErr);
         ralloc_free(vsNir);
         if (fsNir) {
             ralloc_free(fsNir);
@@ -1291,6 +1280,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.raster_samples = in.sample_count;
     _gfxPso.fs_uses_point_coord = compiled.io_link.fs_uses_point_coord;
     _gfxPso.vs_writes_point_size = compiled.io_link.vs_writes_point_size;
+    gm::native::mtl::set_pixel_shader_flags(_gfxPso, compiled.io_link);
     _gfxPso.num_ps_inputs = std::min<uint32_t>(compiled.io_link.num_ps_inputs, 32u);
     for (uint32_t i = 0u; i < _gfxPso.num_ps_inputs; ++i) {
         _gfxPso.spi_ps_input_cntl[i] = compiled.io_link.ps_input_map[i];
@@ -1382,7 +1372,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             (compiled.io_link.fs_writes_stencil ? (1u << 6) : 0u) |
             (copts.sample_shading ? (1u << 7) : 0u) |
             (in.alpha_to_coverage ? (1u << 8) : 0u) |
-            (in.alpha_to_one ? (1u << 9) : 0u);
+            (in.alpha_to_one ? (1u << 9) : 0u) |
+            (static_cast<uint32_t>(gm_native_gfx_pack_ps_flags(&_gfxPso)) << 16);
         p.sample_count = in.sample_count;
         for (uint32_t i = 0u; i < gm::native::ba::kMaxColorTargets; ++i) {
             p.blends[i].blend_enable = _blends[i].blend_enable ? 1u : 0u;
@@ -1544,6 +1535,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.raster_samples = payload.sample_count;
     _gfxPso.fs_uses_point_coord = (payload.io_flags & (1u << 2)) != 0u;
     _gfxPso.vs_writes_point_size = (payload.io_flags & (1u << 0)) != 0u;
+    gm_native_gfx_unpack_ps_flags(&_gfxPso, static_cast<uint8_t>(payload.io_flags >> 16));
     _gfxPso.num_ps_inputs = std::min<uint32_t>(payload.num_ps_inputs, 32u);
     for (uint32_t i = 0u; i < _gfxPso.num_ps_inputs; ++i) {
         _gfxPso.spi_ps_input_cntl[i] = payload.ps_input_map[i];
@@ -1660,6 +1652,33 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         }
     }
     return nil;
+}
+- (nullable id)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage {
+    if (!name.length || (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment)) return nil;
+    const auto &names = stage == MTLRenderStageFragment ? _fsLinkedNames : _vsLinkedNames;
+    const std::string want(name.UTF8String);
+    const auto it = std::find_if(names.begin(), names.end(), [&](const std::string &n) {
+        return n == want || gm::air::extract_itanium_base_name(n) == want; /* visible functions are mangled */
+    });
+    if (it == names.end()) return nil;
+    return [[GarnetNativeFunctionHandle alloc] initWithDevice:_device
+                                                         name:name
+                                                 functionType:MTLFunctionTypeVisible
+                                                  targetIndex:static_cast<uint32_t>(it - names.begin())
+                                                   ownerToken:static_cast<const void *>(&names)];
+}
+- (nullable id)newIntersectionFunctionTableWithDescriptor:(id)descriptor stage:(MTLRenderStages)stage {
+    if (![descriptor respondsToSelector:@selector(functionCount)] ||
+        (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment))
+        return nil;
+    const auto &names = stage == MTLRenderStageFragment ? _fsLinkedNames : _vsLinkedNames;
+    return [[GarnetNativeIntersectionFunctionTable alloc]
+        initWithCore:_core
+              device:_device
+       functionCount:((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, @selector(functionCount))
+         targetCount:static_cast<uint32_t>(names.size())
+          ownerToken:static_cast<const void *>(&names)
+               error:nil];
 }
 - (nullable id)newVisibleFunctionTableWithDescriptor:(id)descriptor stage:(MTLRenderStages)stage {
     if (!descriptor || ![descriptor respondsToSelector:@selector(functionCount)]) {

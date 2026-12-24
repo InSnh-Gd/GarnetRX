@@ -259,6 +259,7 @@ enum class SamplerBorderColor : uint32_t {
     TransparentBlack = 0u,
     OpaqueBlack      = 1u,
     OpaqueWhite      = 2u,
+    Custom           = 3u, /* border_color_index names the entry of the color table */
 };
 
 enum class CompareFunction : uint32_t {
@@ -290,6 +291,8 @@ struct NativeSamplerDesc {
     CompareFunction     compare_function   = CompareFunction::Never;
     SamplerBorderColor  border_color       = SamplerBorderColor::TransparentBlack;
     SamplerReductionMode reduction_mode    = SamplerReductionMode::WeightedAverage;
+    uint32_t            border_color_index = 0u;
+    bool                cube_seams         = false; /* filter inside one cube face only */
 };
 
 /*

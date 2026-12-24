@@ -215,6 +215,7 @@ unsigned map_border_color(SamplerBorderColor c) {
     case SamplerBorderColor::TransparentBlack: return V_008F3C_SQ_TEX_BORDER_COLOR_TRANS_BLACK;
     case SamplerBorderColor::OpaqueBlack:      return V_008F3C_SQ_TEX_BORDER_COLOR_OPAQUE_BLACK;
     case SamplerBorderColor::OpaqueWhite:      return V_008F3C_SQ_TEX_BORDER_COLOR_OPAQUE_WHITE;
+    case SamplerBorderColor::Custom:           return V_008F3C_SQ_TEX_BORDER_COLOR_REGISTER;
     }
     return V_008F3C_SQ_TEX_BORDER_COLOR_TRANS_BLACK;
 }
@@ -800,6 +801,10 @@ bool NativeSurfaceContext::build_sampler_descriptor(const NativeSamplerDesc &des
         out_error = "invalid NativeSurfaceContext or sampler descriptor output";
         return false;
     }
+    if (desc.border_color == SamplerBorderColor::Custom && desc.border_color_index >= 4096u) {
+        out_error = "border color index out of range";
+        return false;
+    }
 
     const unsigned aniso_ratio = map_aniso_ratio(desc.max_anisotropy);
     const bool use_aniso = (aniso_ratio > 0u);
@@ -813,7 +818,7 @@ bool NativeSurfaceContext::build_sampler_descriptor(const NativeSamplerDesc &des
                                 ? map_compare_func(desc.compare_function)
                                 : V_008F30_SQ_TEX_DEPTH_COMPARE_NEVER;
     ss.unnormalized_coords = desc.normalized_coords ? 0u : 1u;
-    ss.cube_wrap = 1u;
+    ss.cube_wrap = desc.cube_seams ? 0u : 1u;
     ss.trunc_coord = 0u;
     ss.filter_mode = static_cast<uint32_t>(desc.reduction_mode); /* blend, min, max */
     ss.mag_filter = map_xy_filter(desc.mag_filter, use_aniso);
@@ -828,7 +833,7 @@ bool NativeSurfaceContext::build_sampler_descriptor(const NativeSamplerDesc &des
     ss.border_color_type = any_clamp_zero
                                ? V_008F3C_SQ_TEX_BORDER_COLOR_TRANS_BLACK
                                : map_border_color(desc.border_color);
-    ss.border_color_ptr = 0u;
+    ss.border_color_ptr = ss.border_color_type == V_008F3C_SQ_TEX_BORDER_COLOR_REGISTER ? desc.border_color_index : 0u;
     ss.min_lod = std::clamp(desc.lod_min_clamp, 0.0f, 17.0f);
     ss.max_lod = std::clamp(desc.lod_max_clamp, ss.min_lod, 17.0f);
     ss.lod_bias = std::clamp(desc.lod_bias, -32.0f, 31.0f);

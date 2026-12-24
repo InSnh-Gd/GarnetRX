@@ -6,6 +6,7 @@
  * archives and the pipeline data set serializer. Metal 4 descriptors are translated to
  * the MTL descriptors the native pipeline paths already validate.
  */
+#import "gm_native_objc_render_pipeline_spi.h"
 #import "gm_native_objc_mtl4.h"
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_compiler.h"
@@ -432,6 +433,7 @@ void copy_color(MTL4RenderPipelineColorAttachmentDescriptor *src, MTLRenderPipel
                                                                reflection:nil error:error];
         if (pso) {
             objc_setAssociatedObject(pso, &kBaseDescriptorKey, [p copy], OBJC_ASSOCIATION_RETAIN);
+            [pso gmSetSpecializationDescriptor:d];
             if (self.gmSerializer)
                 [((GarnetNativeMTL4PipelineDataSetSerializer *)self.gmSerializer).archive
                     addRenderPipelineFunctionsWithDescriptor:p error:nil];
@@ -464,6 +466,8 @@ void copy_color(MTL4RenderPipelineColorAttachmentDescriptor *src, MTLRenderPipel
         p.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = d.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth;
         p.payloadMemoryLength = d.payloadMemoryLength;
         p.maxTotalThreadgroupsPerMeshGrid = d.maxTotalThreadgroupsPerMeshGrid;
+        p.requiredThreadsPerObjectThreadgroup = d.requiredThreadsPerObjectThreadgroup;
+        p.requiredThreadsPerMeshThreadgroup = d.requiredThreadsPerMeshThreadgroup;
         p.rasterSampleCount = d.rasterSampleCount ?: 1;
         p.alphaToCoverageEnabled = d.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled;
         p.alphaToOneEnabled = d.alphaToOneState == MTL4AlphaToOneStateEnabled;
@@ -474,8 +478,10 @@ void copy_color(MTL4RenderPipelineColorAttachmentDescriptor *src, MTLRenderPipel
         if (fs.linked) p.fragmentLinkedFunctions = fs.linked;
         if (archives) p.binaryArchives = archives;
         for (NSUInteger i = 0; i < 8; ++i) copy_color(d.colorAttachments[i], p.colorAttachments[i]);
-        return [(id<MTLDevice>)dev newRenderPipelineStateWithMeshDescriptor:p options:legacyOptions
-                                                                 reflection:nil error:error];
+        id pso = [(id<MTLDevice>)dev newRenderPipelineStateWithMeshDescriptor:p options:legacyOptions
+                                                                   reflection:nil error:error];
+        [pso gmSetSpecializationDescriptor:d];
+        return pso;
     }
     if ([descriptor isKindOfClass:MTL4TileRenderPipelineDescriptor.class]) {
         auto *d = (MTL4TileRenderPipelineDescriptor *)descriptor;
@@ -488,11 +494,15 @@ void copy_color(MTL4RenderPipelineColorAttachmentDescriptor *src, MTLRenderPipel
         p.rasterSampleCount = d.rasterSampleCount ?: 1;
         p.threadgroupSizeMatchesTileSize = d.threadgroupSizeMatchesTileSize;
         p.maxTotalThreadsPerThreadgroup = d.maxTotalThreadsPerThreadgroup;
+        p.requiredThreadsPerThreadgroup = d.requiredThreadsPerThreadgroup;
+        p.supportAddingBinaryFunctions = d.supportBinaryLinking || tile.binary;
         if (tile.linked) p.linkedFunctions = tile.linked;
         if (archives) p.binaryArchives = archives;
         for (NSUInteger i = 0; i < 8; ++i) p.colorAttachments[i].pixelFormat = d.colorAttachments[i].pixelFormat;
-        return [(id<MTLDevice>)dev newRenderPipelineStateWithTileDescriptor:p options:legacyOptions
-                                                                 reflection:nil error:error];
+        id pso = [(id<MTLDevice>)dev newRenderPipelineStateWithTileDescriptor:p options:legacyOptions
+                                                                   reflection:nil error:error];
+        [pso gmSetSpecializationDescriptor:d];
+        return pso;
     }
     return fail4(error, @"unsupported Metal 4 pipeline descriptor");
 }

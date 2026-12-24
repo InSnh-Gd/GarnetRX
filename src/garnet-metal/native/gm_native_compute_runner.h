@@ -11,7 +11,9 @@
 
 #include "gm_native_address_check.h"
 #include "gm_native_kernel_bindings.h"
+#include "gm_native_large_buffer.h"
 #include "gm_native_blit_pure.h"
+#include "gm_native_border_colors_pure.h"
 #include "gm_native_compute_pure.h"
 #include "gm_native_hazard.h"
 #include "gm_native_mem.h"
@@ -21,6 +23,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -457,6 +460,9 @@ public:
     bool device_has_gfx12_dcc() const;
     const std::string &marketing_name() const { return marketing_name_; }
     uint64_t zero_page_va() const { return zero_page_bo_.gpu_va; }
+    uint64_t border_color_va() const { return border_color_bo_.gpu_va; }
+    /* Null before init. Samplers keep their entries, so the table may outlive the runner. */
+    const std::shared_ptr<BorderColorTable> &border_colors() const { return border_colors_; }
     bool is_initialized() const { return initialized_; }
 
     /* Reserve the aligned layout without backing or PTEs. Keep the reservation
@@ -709,6 +715,9 @@ private:
     uint64_t     code_heap_cursor_ = 0;
 
     NativeBuffer zero_page_bo_ = {};
+    NativeBuffer border_color_bo_ = {};
+    std::map<uint64_t, LargeBuffer> large_buffers_; /* by address; their NativeBuffer has no handle */
+    std::shared_ptr<BorderColorTable> border_colors_;
     NativeBuffer ib_bo_ = {};
     NativeBuffer stage_table_bo_ = {};
     NativeLiveRanges live_ranges_;
