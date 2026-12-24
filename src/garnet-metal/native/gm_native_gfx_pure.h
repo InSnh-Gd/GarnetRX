@@ -182,6 +182,7 @@ static inline uint64_t gm_native_occlusion_query_bytes(uint32_t rb_count) {
 #define GM_NATIVE_R_028064_DB_VIEWPORT_CONTROL         0x00028064u
 #define GM_NATIVE_R_028068_DB_SPI_VRS_CENTER_LOCATION  0x00028068u
 #define GM_NATIVE_R_02806C_DB_SHADER_CONTROL           0x0002806Cu
+#define GM_NATIVE_R_028050_DB_DEPTH_BOUNDS_MIN         0x00028050u /* followed by _MAX */
 #define GM_NATIVE_R_028070_DB_DEPTH_CONTROL            0x00028070u
 #define GM_NATIVE_R_028074_DB_STENCIL_CONTROL          0x00028074u
 #define GM_NATIVE_R_028078_DB_EQAA                     0x00028078u
@@ -453,6 +454,7 @@ static inline uint64_t gm_native_occlusion_query_bytes(uint32_t rb_count) {
 
 /* DB_DEPTH_CONTROL (0x028070) */
 #define GM_NATIVE_DB_DEPTH_STENCIL_EN                  (1u << 0)
+#define GM_NATIVE_DB_DEPTH_BOUNDS_EN                   (1u << 3)
 #define GM_NATIVE_DB_DEPTH_Z_EN                        (1u << 1)
 #define GM_NATIVE_DB_DEPTH_Z_WRITE_EN                  (1u << 2)
 #define GM_NATIVE_DB_DEPTH_BOUNDS_EN                   (1u << 3)

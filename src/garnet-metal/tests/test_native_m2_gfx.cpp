@@ -1533,6 +1533,32 @@ static int test_programmed_sample_positions(void) {
     return 0;
 }
 
+static int test_depth_bounds_and_pool_append(void) {
+    ++g_tests_run;
+    gm_native_gfx_depth_stencil_state_t ds = {};
+    ds.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
+    RegCapture off, on;
+    CHECK(gm_native_gfx_encoder_set_depth_stencil_state(&off.enc, &ds) && off.parse());
+    ds.depth_bounds_enable = true;
+    ds.depth_bounds_min = 0.25f;
+    ds.depth_bounds_max = 0.5f;
+    CHECK(gm_native_gfx_encoder_set_depth_stencil_state(&on.enc, &ds) && on.parse());
+    CHECK((on.reg(0x28070u) ^ off.reg(0x28070u)) == 1u << 3);
+    CHECK(on.reg(0x28050u) == 0x3E800000u && on.reg(0x28054u) == 0x3F000000u);
+    gm_native_gfx_depth_stencil_state_t other = ds;
+    other.depth_bounds_max = 0.75f;
+    CHECK(gm::native::depth_stencil_equal(ds, ds) && !gm::native::depth_stencil_equal(ds, other));
+
+    gm::native::FlatSlicePool<int> a, b;
+    auto ra = a.begin_slice(), rb = b.begin_slice();
+    a.push(1, ra);
+    a.push(2, ra);
+    b.push(3, rb);
+    rb.offset += a.append(b);
+    CHECK(a.size() == 3u && a.slice_data(ra)[1] == 2 && a.slice_count(rb) == 1u && a.slice_data(rb)[0] == 3);
+    return 0;
+}
+
 static int test_pixel_shader_side_effects(void) {
     ++g_tests_run;
     auto control = [](const gm_native_gfx_pipeline_state_t &pso) {
@@ -1624,6 +1650,8 @@ int main() {
     if (test_vertex_amp_and_msaa_sample_locations() != 0)
         return 1;
     if (test_programmed_sample_positions() != 0)
+        return 1;
+    if (test_depth_bounds_and_pool_append() != 0)
         return 1;
     if (test_pixel_shader_side_effects() != 0)
         return 1;

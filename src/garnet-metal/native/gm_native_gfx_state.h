@@ -189,6 +189,9 @@ typedef struct gm_native_gfx_depth_stencil_state {
     uint8_t                      ps_log2_samples;
     bool                         alpha_to_coverage;  /* MTLRenderPipelineDescriptor.alphaToCoverageEnabled */
     bool                         alpha_to_one;
+    bool                         depth_bounds_enable; /* Test the stored depth against [min, max] */
+    float                        depth_bounds_min;
+    float                        depth_bounds_max;
 } gm_native_gfx_depth_stencil_state_t;
 
 typedef struct gm_native_gfx_depth_target {
@@ -1747,6 +1750,8 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
     }
     if (ds->depth_write_enable)
         depth_cntl |= GM_NATIVE_DB_DEPTH_Z_WRITE_EN;
+    if (ds->depth_bounds_enable)
+        depth_cntl |= GM_NATIVE_DB_DEPTH_BOUNDS_EN;
     if (ds->stencil_enable) {
         depth_cntl |= GM_NATIVE_DB_DEPTH_STENCIL_EN |
                       GM_NATIVE_DB_DEPTH_BACKFACE_EN |
@@ -1814,6 +1819,12 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
     bool ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02806C_DB_SHADER_CONTROL, db_shader_cntl);
     const uint32_t ds_pair[2] = { depth_cntl, stencil_cntl };
     ok = ok && gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028070_DB_DEPTH_CONTROL, ds_pair, 2u);
+    if (ds->depth_bounds_enable) {
+        uint32_t bounds[2];
+        memcpy(&bounds[0], &ds->depth_bounds_min, sizeof(bounds[0]));
+        memcpy(&bounds[1], &ds->depth_bounds_max, sizeof(bounds[1]));
+        ok = ok && gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028050_DB_DEPTH_BOUNDS_MIN, bounds, 2u);
+    }
     ok = ok && gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02807C_DB_ALPHA_TO_MASK, alpha_to_mask);
 
     const uint32_t s_ref = (uint32_t)ds->front_stencil.ref_value |
@@ -1832,7 +1843,7 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
 
     enc->pass_ds_state_set = true;
     enc->pass_db_shader_control = db_shader_cntl;
-    enc->pass_depth_enabled = ds->depth_test_enable || ds->depth_write_enable;
+    enc->pass_depth_enabled = ds->depth_test_enable || ds->depth_write_enable || ds->depth_bounds_enable;
     enc->pass_depth_write_enable = ds->depth_write_enable;
     enc->pass_stencil_enabled = ds->stencil_enable;
     enc->pass_late_z = late_z;

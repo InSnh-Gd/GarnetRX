@@ -401,6 +401,7 @@ struct IoSurfaceWrites {
     _occCurrentQueryIdx = 0u;
     _occCurrentEmittedBegin = false;
     _ended = NO;
+    if (rpd.tileWidth && rpd.tileHeight) [self setImageblockWidth:rpd.tileWidth height:rpd.tileHeight];
     return self;
 }
 
@@ -1447,6 +1448,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         d.depthStencil.alpha_to_coverage = [_pipeline gmAlphaToCoverage] ? true : false;
         d.depthStencil.alpha_to_one = [_pipeline gmAlphaToOne] ? true : false;
     }
+    d.depthStencil.depth_bounds_enable = _depthBoundsOn;
+    d.depthStencil.depth_bounds_min = _depthBounds[0];
+    d.depthStencil.depth_bounds_max = _depthBounds[1];
     if (_hasBlendConst) {
         std::memcpy(d.blendConstants, _blendConst, sizeof(_blendConst));
         d.hasBlendConstants = true;
@@ -1906,6 +1910,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     if (_ended) return;
     [self gmCloseActiveOcclusionQuery];
     _ended = YES;
+    if (_parallelChild) return;
 
     auto core = _core;
     auto colors = _colors;

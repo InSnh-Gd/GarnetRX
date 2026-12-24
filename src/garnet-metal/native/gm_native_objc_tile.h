@@ -57,10 +57,16 @@ __attribute__((visibility("hidden")))
 
 - (void)setTilePipelineState:(nullable GarnetNativeTileRenderPipelineState *)pipelineState;
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height;
+- (NSUInteger)tileWidth;
+- (NSUInteger)tileHeight;
 - (void)setTileBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
 - (void)setTileTexture:(nullable id)texture atIndex:(NSUInteger)index;
 - (void)setTileSamplerState:(nullable id)sampler atIndex:(NSUInteger)index;
+- (void)setTileBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index;
+/* A function table or acceleration structure, which the shader sees as an address in a buffer slot. */
+- (void)setTileTable:(nullable id)table ofClass:(Class)cls atIndex:(NSUInteger)index;
+- (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile;
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile
                        encoder:(nullable GarnetNativeRenderCommandEncoder *)encoder;

@@ -27,6 +27,7 @@
 #import "gm_native_objc_tess.h"
 #import "gm_native_objc_objects.h"
 #import "gm_native_objc_render.h"
+#import "gm_native_objc_render_pipeline_spi.h"
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
@@ -1503,10 +1504,12 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
             }
         }
     }
-    return [[GarnetNativeRenderPipelineState alloc] initWithCore:_core
+    GarnetNativeRenderPipelineState *pso = [[GarnetNativeRenderPipelineState alloc] initWithCore:_core
                                                           device:self
                                                       descriptor:descriptor
                                                            error:error];
+    [pso gmSetPipelineDescriptor:descriptor];
+    return pso;
 }
 
 - (nullable id)newRenderPipelineStateWithDescriptor:(id)descriptor
@@ -1618,10 +1621,12 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
         }
         return nil;
     }
-    return [[GarnetNativeMeshRenderPipelineState alloc] initWithCore:_core
+    GarnetNativeMeshRenderPipelineState *pso = [[GarnetNativeMeshRenderPipelineState alloc] initWithCore:_core
                                                               device:self
                                                           descriptor:descriptor
                                                                error:error];
+    [pso gmSetPipelineDescriptor:descriptor];
+    return pso;
 }
 
 - (void)newRenderPipelineStateWithMeshDescriptor:(id)descriptor
@@ -1658,10 +1663,12 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
         }
         return nil;
     }
-    return [[GarnetNativeTileRenderPipelineState alloc] initWithCore:_core
+    GarnetNativeTileRenderPipelineState *pso = [[GarnetNativeTileRenderPipelineState alloc] initWithCore:_core
                                                               device:self
                                                           descriptor:descriptor
                                                                error:error];
+    [pso gmSetPipelineDescriptor:descriptor];
+    return pso;
 }
 
 - (void)newRenderPipelineStateWithTileDescriptor:(id)descriptor

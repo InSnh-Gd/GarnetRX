@@ -80,6 +80,7 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmFsUsesDiscard;
 - (BOOL)gmFsWritesDepth;
 - (nullable id)functionHandleWithFunction:(id)function stage:(MTLRenderStages)stage;
+- (nullable id)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage;
 - (nullable id)newVisibleFunctionTableWithDescriptor:(id)descriptor stage:(MTLRenderStages)stage;
 
 @end

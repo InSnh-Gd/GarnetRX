@@ -373,6 +373,7 @@ __attribute__((visibility("hidden")))
 /* Apply the descriptor's maxTotalThreadsPerThreadgroup; 0 keeps the compiled limit. */
 - (void)gmLimitTotalThreads:(NSUInteger)limit;
 - (nullable id)functionHandleWithFunction:(id)function;
+- (nullable id)functionHandleWithName:(NSString *)name;
 - (nullable id)newVisibleFunctionTableWithDescriptor:(id)descriptor;
 - (nullable id)newIntersectionFunctionTableWithDescriptor:(id)descriptor;
 /* Lazily register this PSO in the device ICB mirror table; returns its GPU VA

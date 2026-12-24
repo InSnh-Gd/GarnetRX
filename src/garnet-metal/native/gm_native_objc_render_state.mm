@@ -7,8 +7,11 @@
  */
 #import "gm_native_objc_render_encoder_internal.h"
 #import "gm_native_objc_heap.h"
+#import "gm_native_objc_ift.h"
+#import "gm_native_objc_rt.h"
 #import "gm_native_objc_sparse.h"
 #import "gm_native_objc_texture.h"
+#import "gm_native_objc_vft.h"
 
 using gm::native::mtl::make_native_objc_error;
 using gm::native::mtl::kMaxBufferBindings;
@@ -26,6 +29,16 @@ using gm::native::render_detail::RecordedDraw;
     return NO;
 }
 
+- (void)setTileVisibleFunctionTable:(id)table atBufferIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setTileTable:table ofClass:GarnetNativeVisibleFunctionTable.class atIndex:index];
+}
+- (void)setTileIntersectionFunctionTable:(id)table atBufferIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setTileTable:table ofClass:GarnetNativeIntersectionFunctionTable.class atIndex:index];
+}
+- (void)setTileAccelerationStructure:(id)structure atBufferIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setTileTable:structure ofClass:GarnetNativeAccelerationStructure.class atIndex:index];
+}
+
 /* ---- Range setters ---- */
 
 #define GM_BUFFER_RANGE(SEL_NAME, SINGLE)                                                     \
@@ -38,6 +51,7 @@ using gm::native::render_detail::RecordedDraw;
     }
 GM_BUFFER_RANGE(setVertexBuffers, setVertexBuffer)
 GM_BUFFER_RANGE(setFragmentBuffers, setFragmentBuffer)
+GM_BUFFER_RANGE(setTileBuffers, setTileBuffer)
 #undef GM_BUFFER_RANGE
 
 #define GM_OBJECT_RANGE(SEL_NAME, SINGLE, LIMIT)                                              \
@@ -50,6 +64,8 @@ GM_OBJECT_RANGE(setVertexTextures, setVertexTexture, gm::native::mtl::kGfx12MaxT
 GM_OBJECT_RANGE(setFragmentTextures, setFragmentTexture, gm::native::mtl::kGfx12MaxTexBindings)
 GM_OBJECT_RANGE(setVertexSamplerStates, setVertexSamplerState, gm::native::mtl::kGfx12MaxSamplerBindings)
 GM_OBJECT_RANGE(setFragmentSamplerStates, setFragmentSamplerState, gm::native::mtl::kGfx12MaxSamplerBindings)
+GM_OBJECT_RANGE(setTileTextures, setTileTexture, gm::native::mtl::kGfx12MaxTexBindings)
+GM_OBJECT_RANGE(setTileSamplerStates, setTileSamplerState, gm::native::mtl::kGfx12MaxSamplerBindings)
 #undef GM_OBJECT_RANGE
 
 #define GM_TABLE_RANGE(SEL_NAME, SINGLE)                                                      \
@@ -62,6 +78,8 @@ GM_TABLE_RANGE(setObjectVisibleFunctionTables, setObjectVisibleFunctionTable)
 GM_TABLE_RANGE(setObjectIntersectionFunctionTables, setObjectIntersectionFunctionTable)
 GM_TABLE_RANGE(setMeshVisibleFunctionTables, setMeshVisibleFunctionTable)
 GM_TABLE_RANGE(setMeshIntersectionFunctionTables, setMeshIntersectionFunctionTable)
+GM_TABLE_RANGE(setTileVisibleFunctionTables, setTileVisibleFunctionTable)
+GM_TABLE_RANGE(setTileIntersectionFunctionTables, setTileIntersectionFunctionTable)
 #undef GM_TABLE_RANGE
 
 /* ---- Sampler LOD clamp and bias ---- */
@@ -87,6 +105,7 @@ GM_SAMPLER_LOD(Vertex)
 GM_SAMPLER_LOD(Fragment)
 GM_SAMPLER_LOD(Object)
 GM_SAMPLER_LOD(Mesh)
+GM_SAMPLER_LOD(Tile)
 #undef GM_SAMPLER_LOD
 
 - (void)setVertexSamplerState:(id)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax
@@ -98,6 +117,48 @@ GM_SAMPLER_LOD(Mesh)
     [self setFragmentSamplerState:gm_sampler_with_lod(sampler, lodMin, lodMax, &bias) atIndex:index];
 }
 
+/* ---- Depth bounds and attachment mapping ---- */
+
+- (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
+    if (_ended) return;
+    if (!(minBound >= 0.0f && minBound <= maxBound && maxBound <= 1.0f)) {
+        [self gmFail:@"depth test bounds must satisfy 0 <= min <= max <= 1"];
+        return;
+    }
+    _depthBoundsOn = minBound != 0.0f || maxBound != 1.0f;
+    _depthBounds[0] = minBound;
+    _depthBounds[1] = maxBound;
+}
+
+/* Passes that support a map cannot be created, so only removing it is valid. */
+- (void)setColorAttachmentMap:(id)map {
+    if (map && !_ended) [self gmFail:@"color attachment remapping is not supported"];
+}
+
+/* Earlier passes of the queue finish before the drained batch lets this one start; within the pass the
+ * draws on either side are ordered like for a memory barrier. */
+- (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before {
+    if (_ended) return;
+    if (!after || !before) {
+        [self gmFail:@"a barrier needs stages on both sides"];
+        return;
+    }
+    [(id<MTLRenderCommandEncoder>)self memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+                                                  afterStages:MTLRenderStageFragment beforeStages:MTLRenderStageVertex];
+    [_cmdBuf gmAppendExternalBatch:^NSError * { return nil; }];
+}
+
+/* ---- Tile stage bindings, kept by the tile state ---- */
+
+- (NSUInteger)tileWidth { return [[self gmEnsureTileState] tileWidth]; }
+- (NSUInteger)tileHeight { return [[self gmEnsureTileState] tileHeight]; }
+
+- (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setThreadgroupMemoryLength:length offset:offset atIndex:index];
+}
+- (void)setTileBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (!_ended) [[self gmEnsureTileState] setTileBufferOffset:offset atIndex:index];
+}
 /* ---- Dynamic vertex strides ---- */
 
 - (BOOL)gmSetVertexStride:(NSUInteger)stride atIndex:(NSUInteger)index {

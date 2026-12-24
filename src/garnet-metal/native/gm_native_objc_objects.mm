@@ -2435,6 +2435,19 @@ supportIndirectCommandBuffers:supportIcb
     return nil;
 }
 
+- (nullable id)functionHandleWithName:(NSString *)name {
+    const std::string want(name.UTF8String ?: "");
+    const auto it = std::find_if(_linkedFunctionNames.begin(), _linkedFunctionNames.end(), [&](const std::string &n) {
+        return n == want || gm::air::extract_itanium_base_name(n) == want; /* visible functions are mangled */
+    });
+    if (!name.length || it == _linkedFunctionNames.end()) return nil;
+    return [[GarnetNativeFunctionHandle alloc] initWithDevice:_device
+                                                         name:name
+                                                 functionType:MTLFunctionTypeVisible
+                                                  targetIndex:static_cast<uint32_t>(it - _linkedFunctionNames.begin())
+                                                   ownerToken:(__bridge const void *)self];
+}
+
 - (nullable id)newVisibleFunctionTableWithDescriptor:(id)descriptor {
     if (!descriptor || ![descriptor respondsToSelector:@selector(functionCount)]) {
         return nil;
