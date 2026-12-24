@@ -1625,8 +1625,233 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         // Yield modeLease before switchHdmiRefreshRate so HdmiLeaseHolder can yield across >=1 ms waits.
         modeLease.release();
         const rdna4modeset::HdrMeta *hdrPtr = hdmiWantHdr ? &fHdrMeta : nullptr;
-        const rdna4hdmi::HdmiSwitchResult hr = rdna4dcn::switchHdmiRefreshRate(
+        rdna4hdmi::HdmiSwitchResult hr = rdna4dcn::switchHdmiRefreshRate(
             drv, route, timing, hdmiPlan, fHdmiPrior, avi, hdrPtr);
+
+        // Graceful primary HDMI fallback when FRL training or >8-bpc SDR TMDS fails:
+        //   - FRL failure: Pass 0 tries compressed FRL+DSC (unless pre-PHY SCDC I2C failed);
+        //     Pass 1 tries 8-bpc TMDS (SDR) or 10-bpc YCbCr 4:2:0 TMDS (HDR10).
+        //   - >8-bpc SDR TMDS failure: tries 8-bpc TMDS (accepted for depth=1 via FMT spatial dithering).
+        if (hr.status != rdna4hdmi::HdmiSwitchStatus::Ok) {
+            const bool failedFrl = (hdmiPlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+            const bool failedHighBpcSdrTmds =
+                (hdmiPlan.transport == rdna4hdmi::HdmiTransport::HdmiTmds &&
+                 hdmiPlan.bpc > 8u && !hdmiWantHdr);
+            if (failedFrl || failedHighBpcSdrTmds) {
+                const bool sameTiming =
+                    (curPixClkHz != 0ull) && rdna4fbprimary::same_physical_timing(curTiming, timing);
+                const bool allowFrlNow = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+                const bool allowHdmiDualDsc = allowOdm && !rdna4dcn::autoSecondaryIsActive();
+                uint32_t singlePipeMaxClkKhz = 0u;
+                if (fMaxDispClkKhz > 0u) {
+                    singlePipeMaxClkKhz = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(fMaxDispClkKhz) * 100ULL) / 105ULL);
+                }
+                if (fMaxDppClkKhz > 0u) {
+                    const uint32_t dppCap = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(fMaxDppClkKhz) * 100ULL) / 103ULL);
+                    if (singlePipeMaxClkKhz == 0u || dppCap < singlePipeMaxClkKhz) {
+                        singlePipeMaxClkKhz = dppCap;
+                    }
+                }
+                const uint32_t maxPasses = failedFrl ? 2u : 1u;
+                const bool tryDscPass = failedFrl && !hdmiPlan.useDsc &&
+                                        (hr.frlTrainStatus != rdna4hdmi::FrlTrainStatus::ScdcIoError);
+                for (uint32_t fbPass = 0u;
+                     fbPass < maxPasses && hr.status != rdna4hdmi::HdmiSwitchStatus::Ok;
+                     ++fbPass) {
+                    if (failedFrl && fbPass == 0u && !tryDscPass) continue;
+                    const bool wantDsc = (failedFrl && fbPass == 0u);
+                    rdna4hdmi::HdmiModePlan fbPlan = failedFrl
+                        ? rdna4hdmi::plan_hdmi_frl_fallback_mode(
+                              timing, fHdmiCaps, fScdcProbe, hdmiPlan, hdmiWantHdr, allowFrlNow,
+                              wantDsc, allowHdmiDualDsc, singlePipeMaxClkKhz,
+                              rdna4dcn::hdmiAllmEnabled(), rdna4dcn::hdmiY420LatchedOn())
+                        : rdna4hdmi::plan_hdmi_tmds_sdr_fallback_mode(
+                              timing, fHdmiCaps, fScdcProbe, hdmiPlan, hdmiWantHdr,
+                              rdna4dcn::hdmiAllmEnabled(), rdna4dcn::hdmiY420LatchedOn());
+                    if (fbPlan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
+                        !rdna4fbprimary::depth_supported_on_link(static_cast<int32_t>(depth), fbPlan.bpc)) {
+                        continue;
+                    }
+                    if (wantDsc && !fbPlan.useDsc) continue;
+
+                    const bool fbFrl = (fbPlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+                    const bool fbY420 = !fbFrl &&
+                                        (fbPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420);
+                    const bool fbHdr = hdmiWantHdr && fbPlan.bpc >= 10u;
+
+                    if (rdna4hdmi::should_skip_redundant_tmds_fallback(
+                            hr.rolledBack, sameTiming, fHdrActive, fHdmiPrior, fbPlan)) {
+                        RDNA4LOG("primary-fb: HDMI %s failed (status=%u frlTrain=%u); reusing rolled-back %ubpc TMDS link",
+                                 failedFrl ? rdna4hdmi::frl_rate_name(hdmiPlan.frlRate) : "TMDS",
+                                 static_cast<unsigned>(hr.status),
+                                 static_cast<unsigned>(hr.frlTrainStatus),
+                                 static_cast<unsigned>(fbPlan.bpc));
+                        hr.status = rdna4hdmi::HdmiSwitchStatus::Ok;
+                        hr.activeTransport = fbPlan.transport;
+                        hr.trainedFrlRate = rdna4hdmi::FrlRate::None;
+                        hr.resized = false;
+                        hr.odmCombined = fOdmCombined;
+                        hr.partnerPipe = fOdmCombined
+                                             ? __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE)
+                                             : rdna4modeset::kNoPartnerPipe;
+                        hdmiPlan = fbPlan;
+                        hdmiPlan.geom = nullptr;
+                        hdmiWantHdr = fbHdr;
+                        break;
+                    }
+
+                    const bool fbNeedResize = rdna4fbprimary::need_modeset_dml_resize(
+                        geomChanged, /*isDp=*/false, fbPlan.dscDualEngine, fOdmCombined,
+                        timing.pixelClockHz, curPixClkHz, forceDmlResize);
+                    rdna4modeset::ModeGeometry fbGeom {};
+                    bool fbDmlSolved = false;
+                    if (fbNeedResize) {
+                        if (!dml) {
+                            dml = static_cast<ModesetDmlScratch *>(IOMalloc(sizeof(ModesetDmlScratch)));
+                            if (dml) bzero(dml, sizeof(*dml));
+                        }
+                        if (dml) {
+                            const amdgpu::AsicInfo *asic = amdgpu::asic_current();
+                            const bool socReady =
+                                (dml->input.soc.references.dchubRefKHz > 0u) ||
+                                (asic && asic->id != amdgpu::AsicId::Unknown &&
+                                 drv->validatedAtomBoard(&dml->board) &&
+                                 rdna4dcn::dcn_dal_refresh_clock_snapshot(drv, &dml->clocks) &&
+                                 rdna4dml::prepareSoc(asic->id, dml->board, dml->clocks,
+                                                      rdna4dml::PowerSource::AC, dml->input.soc));
+                            if (socReady) {
+                                const rdna4fbprimary::ModesetSurfaceHint surfHint =
+                                    rdna4fbprimary::resolve_modeset_dml_surface(
+                                        rdna4dcn::dispQueryPipeBppDml(0u),
+                                        rdna4dcn::dispQueryPipeSwizzleDml(0u),
+                                        rdna4dcn::dispQueryPipeDccDml(0u));
+                                dml->input.count = 1u;
+                                dml->input.enableFams2 = false;
+                                dml->input.enableSubVp = false;
+                                auto &st = dml->input.streams[0];
+                                st.hActive = timing.width;
+                                st.hTotal  = timing.hTotal();
+                                st.hFront  = timing.hSyncOffset;
+                                st.hSync   = timing.hSyncWidth;
+                                st.vActive = timing.height;
+                                st.vTotal  = timing.vTotal();
+                                st.vFront  = timing.vSyncOffset;
+                                st.vSync   = timing.vSyncWidth;
+                                st.pixelKHz = static_cast<uint32_t>((timing.pixelClockHz + 500ull) / 1000ull);
+                                st.srcBytesPerPixel = surfHint.srcBytesPerPixel;
+                                st.swizzleMode      = surfHint.swizzleMode;
+                                st.dccEnable        = surfHint.dccEnable;
+                                st.pitchPixels = rdna4fbprimary::dmlAlignedPitchPixels(
+                                    targetPitchPixels, timing.width, surfHint.swizzleMode);
+                                st.link = fbFrl ? rdna4dml::Link::HdmiFrl : rdna4dml::Link::HdmiTmds;
+                                st.bpc = fbPlan.bpc ? fbPlan.bpc : 8u;
+                                st.lanes = rdna4fbprimary::dmlStreamLanes(false, 0u);
+                                st.dscSlices = fbPlan.useDsc ? fbPlan.dscSlicesH : 0u;
+                                st.dscBppX16 = fbPlan.useDsc ? fbPlan.dscBppX16 : 0u;
+                                st.outputYCbCr420 = fbY420;
+                                st.cursorWidth = 64u;
+                                dml->result = {};
+                                fbDmlSolved = rdna4dml::solve(dml->input, dml->result) &&
+                                              dml->result.streams[0].mainHubpRegs[0].valid;
+                                if (!fbDmlSolved && (surfHint.swizzleMode != 0u || surfHint.srcBytesPerPixel != 4u)) {
+                                    st.srcBytesPerPixel = 4u;
+                                    st.swizzleMode      = 0u;
+                                    st.dccEnable        = false;
+                                    st.pitchPixels      = rdna4fbprimary::dmlAlignedPitchPixels(
+                                        targetPitchPixels, timing.width);
+                                    dml->result         = {};
+                                    fbDmlSolved = rdna4dml::solve(dml->input, dml->result) &&
+                                                  dml->result.streams[0].mainHubpRegs[0].valid;
+                                }
+                            }
+                        }
+                        if (!fbDmlSolved) {
+                            continue;
+                        }
+                        const bool fbAllowResizeOdm =
+                            allowOdm && (fbPlan.dscDualEngine || !rdna4dcn::autoSecondaryIsActive());
+                        fbGeom.pitchPixels = targetPitchPixels;
+                        fbGeom.enableResize = true;
+                        fbGeom.allowOdmCombine = fbAllowResizeOdm;
+                        fbGeom.dchubRefClkKhz = (dml->input.soc.references.dchubRefKHz > 0u)
+                                                    ? dml->input.soc.references.dchubRefKHz
+                                                    : 50000u;
+                        fbGeom.applyOdmHook = fbAllowResizeOdm ? odm_apply_modeset_hook : nullptr;
+                        fbGeom.applyOdmCookie = fbAllowResizeOdm ? drv : nullptr;
+                        auto &sr = dml->result.streams[0];
+                        if (!dml->result.uclkPstateSupported) {
+                            sr.globalSync.pstateKeepoutStartLines = 0u;
+                        }
+                        fbGeom.compbufSegs = dml->result.compbufSegments;
+                        fbGeom.detSegsPrimary = sr.detSegments[0];
+                        fbGeom.detSegsPartner = (fbAllowResizeOdm && sr.odmCount >= 2u) ? sr.detSegments[1] : 0u;
+                        fbGeom.hubpRegsPrimary = &sr.mainHubpRegs[0];
+                        fbGeom.hubpRegsPartner = (fbAllowResizeOdm && sr.odmCount >= 2u && sr.mainHubpRegs[1].valid)
+                                                     ? &sr.mainHubpRegs[1]
+                                                     : nullptr;
+                        fbGeom.ttuPrimary = &sr.lumaTtu[0];
+                        fbGeom.ttuPartner = (fbAllowResizeOdm && sr.odmCount >= 2u) ? &sr.lumaTtu[1] : nullptr;
+                        fbGeom.globalSync = &sr.globalSync;
+                        fbPlan.geom = &fbGeom;
+                    } else {
+                        fbPlan.geom = nullptr;
+                    }
+
+                    RDNA4LOG("primary-fb: HDMI %s failed (status=%u frlTrain=%u); trying fallback %ubpc %s%s",
+                             failedFrl ? rdna4hdmi::frl_rate_name(hdmiPlan.frlRate) : "TMDS",
+                             static_cast<unsigned>(hr.status),
+                             static_cast<unsigned>(hr.frlTrainStatus),
+                             static_cast<unsigned>(fbPlan.bpc),
+                             fbFrl ? rdna4hdmi::frl_rate_name(fbPlan.frlRate)
+                                   : (fbY420 ? "TMDS-Y420" : "TMDS"),
+                             fbPlan.useDsc ? "+DSC" : "");
+                    if (failedFrl) {
+                        IOSleep(rdna4hdmi::kFrlFallbackSettleMs);
+                        bool scdcReady = !fHdmiCaps.scdcPresent;
+                        if (fHdmiCaps.scdcPresent) {
+                            uint8_t sinkVer = 0u;
+                            for (uint32_t waited = rdna4hdmi::kFrlFallbackSettleMs;
+                                 waited < rdna4hdmi::kFrlFallbackReadyBudgetMs;
+                                 waited += rdna4hdmi::kFrlFallbackReadyStepMs) {
+                                if (rdna4dcn::scdcProbeLine(drv, route.ddcLine, &sinkVer) &&
+                                    sinkVer >= 1u) {
+                                    scdcReady = true;
+                                    break;
+                                }
+                                IOSleep(rdna4hdmi::kFrlFallbackReadyStepMs);
+                            }
+                        }
+                        if (fbFrl && !scdcReady) {
+                            RDNA4LOG("primary-fb: skipping FRL fallback (SCDC still unresponsive after %ums)",
+                                     rdna4hdmi::kFrlFallbackReadyBudgetMs);
+                            continue;
+                        }
+                    }
+
+                    rdna4hdmi::AviInfoParams fbAvi = avi;
+                    fbAvi.encoding = fbPlan.pixelEncoding;
+                    fbAvi.colorimetry = fbHdr ? rdna4hdmi::HdmiColorimetry::Bt2020Rgb
+                                              : (fbY420 ? rdna4hdmi::HdmiColorimetry::Bt709
+                                                        : rdna4hdmi::HdmiColorimetry::DefaultSrgb);
+                    fbAvi.quantRange = fbY420 ? rdna4hdmi::HdmiQuantRange::Limited
+                                              : rdna4hdmi::HdmiQuantRange::Full;
+                    const rdna4modeset::HdrMeta *fbHdrPtr = fbHdr ? &fHdrMeta : nullptr;
+                    const rdna4hdmi::HdmiSwitchResult fbHr = rdna4dcn::switchHdmiRefreshRate(
+                        drv, route, timing, fbPlan, fHdmiPrior, fbAvi, fbHdrPtr);
+                    if (fbHr.status == rdna4hdmi::HdmiSwitchStatus::Ok) {
+                        hr = fbHr;
+                        hdmiPlan = fbPlan;
+                        hdmiPlan.geom = nullptr;
+                        geom = fbGeom;
+                        dmlSolved = fbDmlSolved;
+                        hdmiWantHdr = fbHdr;
+                        break;
+                    }
+                }
+            }
+        }
         if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
 
         if (hr.status == rdna4hdmi::HdmiSwitchStatus::Ok) {
@@ -1657,9 +1882,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 // programPlaneFormat(pHw, otg, depth) already resolves and atomically updates all
                 // 2:1 ODM HUBP/CNVC pipes feeding otg under OTG{otg}_MASTER_UPDATE_LOCK.
                 const bool hdmiIsDvi = (hdmiPlan.transport == rdna4hdmi::HdmiTransport::DviTmds);
+                const bool hdmiIsY420 = (hdmiPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420);
                 planeOk = rdna4modeset::programPlaneFormat(
                     pHw, otg, static_cast<int32_t>(depth), rdna4modeset::normalizeLinkBpc(fLinkBpc),
-                    hdmiIsDvi, !isY420Plan);
+                    hdmiIsDvi, !hdmiIsY420);
                 if (priorPartner < DCN41_NUM_PIPES && priorPartner != nextPartner) {
                     (void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(priorPartner);
                 }
