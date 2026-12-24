@@ -538,6 +538,13 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
             out_error = "per-draw set_scissor failed";
             return false;
         }
+        for (size_t vi = 0u; vi < d.more_viewports.size(); ++vi) {
+            if (!gm_native_gfx_encoder_set_viewport(&enc, static_cast<uint32_t>(vi + 1u), &d.more_viewports[vi]) ||
+                !gm_native_gfx_encoder_set_scissor(&enc, static_cast<uint32_t>(vi + 1u), &d.more_scissors[vi])) {
+                out_error = "per-draw viewport array failed";
+                return false;
+            }
+        }
         const uint32_t target_slice_off = d.has_rt_slice_offset ? d.rt_slice_offset : 0u;
         if (target_slice_off != cur_rt_slice_offset) {
             if (sp.color_targets) {

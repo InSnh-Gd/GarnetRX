@@ -80,6 +80,40 @@ bool read_spv_file(const std::filesystem::path &path, std::vector<uint32_t> &out
     return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out_words.data()), sz));
 }
 
+/* Reject shaders built for the older BVH4 node formats: their box nodes never occur in a GFX12
+ * BVH8, so a pass that names one reads garbage. Instance nodes are allowed only where the
+ * shader picks the format from the BVH8 build flag. A module without struct names cannot be
+ * checked and is rejected too. */
+bool check_bvh8_node_formats(const char *file, const std::vector<uint32_t> &words,
+                             uint32_t build_flags) {
+    constexpr uint32_t kOpName = 5u;
+    bool saw_struct_name = false;
+    for (size_t i = 5u; i < words.size();) {
+        const uint32_t len = words[i] >> 16u;
+        if (len == 0u || len > words.size() - i) {
+            std::fprintf(stderr, "ERROR: %s: malformed SPIR-V\n", file);
+            return false;
+        }
+        if ((words[i] & 0xFFFFu) == kOpName && len > 2u) {
+            const char *str = reinterpret_cast<const char *>(&words[i + 2u]);
+            const std::string name(str, strnlen(str, (len - 2u) * 4u));
+            saw_struct_name |= name.rfind("vk_ir_", 0) == 0 || name.rfind("radv_accel_", 0) == 0;
+            const bool box = name == "radv_bvh_box32_node" || name == "radv_bvh_box16_node";
+            const bool inst = name == "radv_bvh_instance_node" &&
+                              (build_flags & kRadvBuildFlagBvh8) == 0u;
+            if (box || inst) {
+                std::fprintf(stderr, "ERROR: %s reads %s, which is not a BVH8 node\n", file,
+                             name.c_str());
+                return false;
+            }
+        }
+        i += len;
+    }
+    if (!saw_struct_name)
+        std::fprintf(stderr, "ERROR: %s has no struct names; build it with debug names\n", file);
+    return saw_struct_name;
+}
+
 void init_bvh8_spirv_caps(struct spirv_capabilities &caps) {
     std::memset(&caps, 0, sizeof(caps));
     spirv_capabilities_set(&caps, SpvCapabilityShader, true);
@@ -414,7 +448,9 @@ int main(int argc, char **argv) {
     /* Match RADV GFX12 BVH8 build flags. Encode entries are separate because
      * BUILD_FLAGS_ID controls compile-time geometry layout and compression paths. */
     static constexpr Bvh8ShaderSpec kMesaBvh8Specs[] = {
-        {gm::native::NativeRtBvh8Pass::Leaf, "radv_leaf.spv",
+        /* The generic leaf shader: radv_leaf reads the bottom-level root as a BVH4 box node to
+         * tighten instance bounds, which is garbage for a BVH8 root. */
+        {gm::native::NativeRtBvh8Pass::Leaf, "leaf.spv",
          kVkBuildFlagPropagateCullFlags, 0x101ull},
         {gm::native::NativeRtBvh8Pass::MortonSort32, "morton_sort_32.spv",
          0u, 0x102ull},
@@ -607,6 +643,8 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "ERROR: failed reading %s\n", spv_path.c_str());
             return 1;
         }
+        if (!check_bvh8_node_formats(spec.spv_filename, words, spec.build_flags))
+            return 1;
         if (!bake_spv_words(spec.pass, words.data(), words.size(),
                             spec.build_flags, spec.variant_key, /*use_mesa_specs=*/true)) {
             return 1;

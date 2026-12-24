@@ -117,6 +117,11 @@ void test_honest_capabilities_and_types() {
         assert(!eval_supports_gpu_family(f, empty, "1")); /* Unknown ALWAYS NO even under override */
     }
 
+    NativeCapabilityMatrix noMetal4;
+    noMetal4.metal4_disabled = true;
+    assert(!eval_supports_gpu_family(5002, noMetal4, "1"));
+    assert(eval_supports_gpu_family(5001, noMetal4, "1"));
+
     NativeCapabilityMatrix wsEmpty;
     wsEmpty.is_window_server = true;
     assert(!eval_supports_gpu_family(2002, wsEmpty, "1"));

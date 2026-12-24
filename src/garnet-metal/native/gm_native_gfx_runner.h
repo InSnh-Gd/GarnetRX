@@ -99,6 +99,10 @@ struct NativeGfxDrawCall {
     bool has_scissor = false;
     gm_native_gfx_scissor_t scissor = {};
 
+    /* Viewports and scissors 1..n for shaders that write [[viewport_array_index]]. */
+    std::vector<gm_native_gfx_viewport_t> more_viewports;
+    std::vector<gm_native_gfx_scissor_t> more_scissors;
+
     /* Optional per-draw render-target / depth array slice offset (vertex amplification). */
     bool     has_rt_slice_offset = false;
     uint32_t rt_slice_offset = 0u;

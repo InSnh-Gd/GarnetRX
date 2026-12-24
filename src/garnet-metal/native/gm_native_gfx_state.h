@@ -336,6 +336,13 @@ typedef struct gm_native_gfx_encoder {
     gm_native_reg_pair_t ucfg_pending[GM_NATIVE_GFX_MAX_PENDING_UCFG];
     uint32_t             ucfg_pending_count;
 
+    /* Last viewport and scissor per index: the hardware scissor is their intersection,
+     * and the guard band depends on all viewports. */
+    gm_native_gfx_viewport_t viewports[GM_NATIVE_MAX_VIEWPORTS];
+    gm_native_gfx_scissor_t  scissors[GM_NATIVE_MAX_VIEWPORTS];
+    uint32_t                 viewport_set_mask;
+    uint32_t                 scissor_set_mask;
+
     /* Active pass tracking for GFX12 HiZ, MSAA, and VRS export workarounds */
     bool     pass_has_hiz;
     bool     pass_hiz_info_active;
@@ -1032,6 +1039,79 @@ static inline uint32_t gm_native_gfx_encode_fdcc_control(bool dcc_enable,
 
 /* ---- State Machine Encoders ---- */
 
+/* Registers the hardware takes as one unit. Rewriting only the changed ones (for example the scales of
+ * a viewport whose center did not move) makes following draws disappear at random. */
+static inline bool gm_native_gfx_set_ctx_reg_block(gm_native_gfx_encoder_t *enc,
+                                                   uint32_t base_addr,
+                                                   const uint32_t *values,
+                                                   uint32_t count) {
+    bool same = enc->enable_shadow;
+    for (uint32_t i = 0u; i < count && same; ++i) {
+        const uint32_t idx = gm_native_gfx12_ctx_reg_off(base_addr + i * 4u);
+        same = idx < GM_NATIVE_SHADOW_CTX_DWORDS && gm_native_shadow_test(enc->shadow.ctx_valid, idx) &&
+               enc->shadow.ctx_val[idx] == values[i];
+    }
+    if (same) {
+        enc->ctx_reg_elisions += count;
+        return true;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t idx = gm_native_gfx12_ctx_reg_off(base_addr + i * 4u);
+        if (idx < GM_NATIVE_SHADOW_CTX_DWORDS)
+            gm_native_shadow_clear(enc->shadow.ctx_valid, idx);
+    }
+    return gm_native_gfx_set_ctx_reg_seq(enc, base_addr, values, count);
+}
+
+static inline void gm_native_gfx_encode_scissor_pair(const gm_native_gfx_scissor_t *sc,
+                                                     uint32_t *out_tl,
+                                                     uint32_t *out_br) {
+    /*
+     * GFX12 scissor BR bounds are inclusive: active pixels are [TL_X..BR_X] x [TL_Y..BR_Y].
+     * An empty scissor (width == 0 or height == 0) is encoded as TL=(1,1), BR=(0,0).
+     */
+    if (!sc || sc->width == 0u || sc->height == 0u) {
+        *out_tl = (1u & 0xFFFFu) | ((1u & 0xFFFFu) << 16);
+        *out_br = 0u;
+        return;
+    }
+    const uint32_t minx = (sc->x > 65535u) ? 65535u : sc->x;
+    const uint32_t miny = (sc->y > 65535u) ? 65535u : sc->y;
+    const uint64_t endx = (uint64_t)sc->x + (uint64_t)sc->width - 1ull;
+    const uint64_t endy = (uint64_t)sc->y + (uint64_t)sc->height - 1ull;
+    const uint32_t brx = (endx > 65535ull) ? 65535u : (uint32_t)endx;
+    const uint32_t bry = (endy > 65535ull) ? 65535u : (uint32_t)endy;
+
+    *out_tl = (minx & 0xFFFFu) | ((miny & 0xFFFFu) << 16);
+    *out_br = (brx & 0xFFFFu) | ((bry & 0xFFFFu) << 16);
+}
+
+/* Metal clips to the viewport as well; the guard band alone would let primitives spill out of it. */
+static inline bool gm_native_gfx_emit_effective_scissor(gm_native_gfx_encoder_t *enc, uint32_t index) {
+    gm_native_gfx_scissor_t sc = enc->scissors[index];
+    if (enc->viewport_set_mask & (1u << index)) {
+        const gm_native_gfx_viewport_t *vp = &enc->viewports[index];
+        const double x0 = vp->origin_x > 0.0f ? (double)(uint32_t)vp->origin_x : 0.0;
+        const double y0 = vp->origin_y > 0.0f ? (double)(uint32_t)vp->origin_y : 0.0;
+        double x1 = (double)vp->origin_x + vp->width, y1 = (double)vp->origin_y + vp->height;
+        x1 = x1 < 0.0 ? 0.0 : (x1 > 65536.0 ? 65536.0 : x1);
+        y1 = y1 < 0.0 ? 0.0 : (y1 > 65536.0 ? 65536.0 : y1);
+        const uint32_t ex = (uint32_t)x1 + ((double)(uint32_t)x1 < x1 ? 1u : 0u);
+        const uint32_t ey = (uint32_t)y1 + ((double)(uint32_t)y1 < y1 ? 1u : 0u);
+        const uint32_t bx = (x0 > sc.x) ? (uint32_t)x0 : sc.x, by = (y0 > sc.y) ? (uint32_t)y0 : sc.y;
+        const uint64_t sx = (uint64_t)sc.x + sc.width, sy = (uint64_t)sc.y + sc.height;
+        const uint32_t rx = sx < ex ? (uint32_t)sx : ex, ry = sy < ey ? (uint32_t)sy : ey;
+        sc.x = bx;
+        sc.y = by;
+        sc.width = rx > bx ? rx - bx : 0u;
+        sc.height = ry > by ? ry - by : 0u;
+    }
+    uint32_t regs[2];
+    gm_native_gfx_encode_scissor_pair(&sc, &regs[0], &regs[1]);
+    return gm_native_gfx_set_ctx_reg_block(
+        enc, GM_NATIVE_R_028250_PA_SC_VPORT_SCISSOR_0_TL + index * GM_NATIVE_PA_SC_VPORT_SCISSOR_STRIDE, regs, 2u);
+}
+
 /* 1. Viewport & Scissor (Metal [0,1] Z, Y-flip, GFX12 inclusive BR scissor bounds) */
 static inline bool gm_native_gfx_encoder_set_viewport(gm_native_gfx_encoder_t *enc,
                                                       uint32_t index,
@@ -1059,30 +1139,29 @@ static inline bool gm_native_gfx_encoder_set_viewport(gm_native_gfx_encoder_t *e
         gm_native_f32_to_u32(zmax),
     };
     const uint32_t base = GM_NATIVE_R_02843C_PA_CL_VPORT_XSCALE + index * GM_NATIVE_PA_CL_VPORT_STRIDE;
-    return gm_native_gfx_set_ctx_reg_seq(enc, base, regs, 8u);
-}
+    enc->viewports[index] = *vp;
+    enc->viewport_set_mask |= 1u << index;
 
-static inline void gm_native_gfx_encode_scissor_pair(const gm_native_gfx_scissor_t *sc,
-                                                     uint32_t *out_tl,
-                                                     uint32_t *out_br) {
-    /*
-     * GFX12 scissor BR bounds are inclusive: active pixels are [TL_X..BR_X] x [TL_Y..BR_Y].
-     * An empty scissor (width == 0 or height == 0) is encoded as TL=(1,1), BR=(0,0).
-     */
-    if (!sc || sc->width == 0u || sc->height == 0u) {
-        *out_tl = (1u & 0xFFFFu) | ((1u & 0xFFFFu) << 16);
-        *out_br = 0u;
-        return;
+    /* The guard band must keep coordinates inside the 16.8 fixed point range of every viewport. */
+    float gb_x = 255.99f, gb_y = 255.99f;
+    for (uint32_t i = 0u; i < GM_NATIVE_MAX_VIEWPORTS; ++i) {
+        if (!(enc->viewport_set_mask & (1u << i)))
+            continue;
+        const gm_native_gfx_viewport_t *v = &enc->viewports[i];
+        const float hw = v->width * 0.5f, hh = v->height * 0.5f;
+        const float cx = v->origin_x + hw, cy = v->origin_y + hh;
+        const float gx = (32767.0f - (cx < 0.0f ? -cx : cx)) / (hw > 0.5f ? hw : 0.5f);
+        const float gy = (32767.0f - (cy < 0.0f ? -cy : cy)) / (hh > 0.5f ? hh : 0.5f);
+        gb_x = gx < gb_x ? gx : gb_x;
+        gb_y = gy < gb_y ? gy : gb_y;
     }
-    const uint32_t minx = (sc->x > 65535u) ? 65535u : sc->x;
-    const uint32_t miny = (sc->y > 65535u) ? 65535u : sc->y;
-    const uint64_t endx = (uint64_t)sc->x + (uint64_t)sc->width - 1ull;
-    const uint64_t endy = (uint64_t)sc->y + (uint64_t)sc->height - 1ull;
-    const uint32_t brx = (endx > 65535ull) ? 65535u : (uint32_t)endx;
-    const uint32_t bry = (endy > 65535ull) ? 65535u : (uint32_t)endy;
-
-    *out_tl = (minx & 0xFFFFu) | ((miny & 0xFFFFu) << 16);
-    *out_br = (brx & 0xFFFFu) | ((bry & 0xFFFFu) << 16);
+    gb_x = gb_x > 1.0f ? gb_x : 1.0f;
+    gb_y = gb_y > 1.0f ? gb_y : 1.0f;
+    const uint32_t gb[4] = {gm_native_f32_to_u32(gb_y), gm_native_f32_to_u32(1.0f),
+                            gm_native_f32_to_u32(gb_x), gm_native_f32_to_u32(1.0f)};
+    return gm_native_gfx_set_ctx_reg_block(enc, base, regs, 8u) &&
+           gm_native_gfx_set_ctx_reg_block(enc, GM_NATIVE_R_02842C_PA_CL_GB_VERT_CLIP_ADJ, gb, 4u) &&
+           (!(enc->scissor_set_mask & (1u << index)) || gm_native_gfx_emit_effective_scissor(enc, index));
 }
 
 static inline bool gm_native_gfx_encoder_set_scissor(gm_native_gfx_encoder_t *enc,
@@ -1090,11 +1169,9 @@ static inline bool gm_native_gfx_encoder_set_scissor(gm_native_gfx_encoder_t *en
                                                      const gm_native_gfx_scissor_t *sc) {
     if (!enc || !sc || index >= GM_NATIVE_MAX_VIEWPORTS)
         return false;
-    uint32_t pair[2];
-    gm_native_gfx_encode_scissor_pair(sc, &pair[0], &pair[1]);
-    const uint32_t base = GM_NATIVE_R_028250_PA_SC_VPORT_SCISSOR_0_TL +
-                          index * GM_NATIVE_PA_SC_VPORT_SCISSOR_STRIDE;
-    return gm_native_gfx_set_ctx_reg_seq(enc, base, pair, 2u);
+    enc->scissors[index] = *sc;
+    enc->scissor_set_mask |= 1u << index;
+    return gm_native_gfx_emit_effective_scissor(enc, index);
 }
 
 static inline bool gm_native_gfx_encoder_set_screen_scissor(gm_native_gfx_encoder_t *enc,
@@ -1506,7 +1583,7 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
     }
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028008_DB_DEPTH_VIEW1, dt->mip_level & 0x1Fu)) {
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028008_DB_DEPTH_VIEW1, (dt->mip_level & 0x1Fu) << 26)) {
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
     }

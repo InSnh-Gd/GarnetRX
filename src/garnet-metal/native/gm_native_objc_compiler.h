@@ -57,6 +57,13 @@ id _Nullable msl_compiler_host(NSError * _Nullable * _Nullable error);
 - (BOOL)supportsMetal3;
 @end
 
+namespace gm::native::mtl {
+/* Values Metal.framework reads from the same function; nil when it cannot tell. */
+id _Nullable framework_function_value(id function, const char *name);
+id _Nullable framework_function_reflection(id function, NSUInteger options);
+id _Nullable framework_library_reflection(NSData *_Nullable data, NSString *_Nullable name);
+} // namespace gm::native::mtl
+
 @interface GarnetNativeLibrary (GarnetM5Compiler)
 - (nullable id)newFunctionWithName:(NSString *)name
                     constantValues:(id)constantValues

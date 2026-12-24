@@ -183,6 +183,8 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
                     [cmd gmRecordEncodeError:make_native_objc_error(4, @"mipmap target view failed")];
                     return;
                 }
+                [(GarnetNativeTexture *)source gmAllowShaderAccess];
+                [(GarnetNativeTexture *)target gmAllowShaderAccess];
                 GarnetNativeComputeCommandEncoder *enc =
                     [[GarnetNativeComputeCommandEncoder alloc] initWithCommandBuffer:cmd device:device];
                 [enc setComputePipelineState:state];
@@ -281,8 +283,12 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
       destinationOrigin:(MTLOrigin)destinationOrigin
                 options:(MTLBlitOption)options {
     if (options != MTLBlitOptionNone) {
-        [[self gmLiveCommandBuffer] gmRecordEncodeError:make_native_objc_error(
-            1, @"UNSUPPORTED: texture-to-texture copy options; copy through a buffer instead")];
+        GarnetNativeCommandBuffer *cmd = [self gmLiveCommandBuffer];
+        if (cmd) {
+            gm::native::mtl::record_depth_stencil_texture_copy(cmd, sourceTexture, sourceSlice, sourceLevel,
+                sourceOrigin, destinationTexture, destinationSlice, destinationLevel, destinationOrigin,
+                sourceSize, options);
+        }
         return;
     }
     [(id<MTLBlitCommandEncoder>)self copyFromTexture:sourceTexture

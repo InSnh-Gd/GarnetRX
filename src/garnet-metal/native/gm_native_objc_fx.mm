@@ -1,546 +1,591 @@
 /*
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
- *
- * gm_native_objc_fx.mm - Pure-native MetalFX FSR 3.1.6 bridge over
- * gm_native_fsr3_layout.*, gm_native_fx_runner.*, and verified SHA-256
- * GMNIRB1 fsr3_gfx12.gmnirb1 (zero Vulkan, zero runtime SPIR-V).
  */
 #import "gm_native_objc_fx.h"
-#import "gm_native_objc_compiler.h"
-#import "gm_native_objc_texture.h"
+#import "gm_native_objc_fx_backend.h"
+#import "gm_native_objc_mtl4.h"
+#import "gm_native_objc_sync.h"
 
-#include "gm_native_mtl_apps_state.h"
-#include "gm_native_nir_bundle.h"
+#import <MetalFX/MetalFX.h>
+#import <MetalFX/MTL4FXFrameInterpolator.h>
+#import <MetalFX/MTL4FXTemporalDenoisedScaler.h>
+#import <MetalFX/MTL4FXTemporalScaler.h>
+#import <simd/simd.h>
 
-#import <objc/message.h>
-#import <objc/runtime.h>
+#include <atomic>
+#include <ctime>
 
-#include <cstdlib>
-#include <cstring>
-#include <dlfcn.h>
-#include <mutex>
-#include <string>
-#include <unordered_map>
+namespace fx = gm::native::fx;
 
-namespace {
+/* Conformance to the MetalFX protocols needs MTLTexture-typed properties; the objects behind
+ * them are checked to be native textures before use. */
+API_AVAILABLE(macos(26.0))
+__attribute__((visibility("hidden")))
+@interface GarnetNativeFXEffect : NSObject <GarnetNativeFXDiagnostics>
+@property (nonatomic, readonly, strong) GarnetDevice *device;
+@property (nonatomic, strong, nullable) id<MTLTexture> colorTexture, depthTexture, motionTexture, outputTexture;
+@property (nonatomic, strong, nullable) id<MTLFence> fence;
+@property (nonatomic, readonly) MTLPixelFormat colorTextureFormat, depthTextureFormat, motionTextureFormat,
+    outputTextureFormat;
+@property (nonatomic, readonly) MTLTextureUsage colorTextureUsage, depthTextureUsage, motionTextureUsage,
+    outputTextureUsage;
+@property (nonatomic, readonly) NSUInteger inputWidth, inputHeight, outputWidth, outputHeight;
+@property (nonatomic) float motionVectorScaleX, motionVectorScaleY, jitterOffsetX, jitterOffsetY;
+@property (nonatomic, getter=isDepthReversed) BOOL depthReversed;
+@end
 
-static std::string resolve_fsr3_bundle_path() {
-    if (const char *env = std::getenv("GARNET_FSR3_BUNDLE_PATH"); env && env[0]) {
-        return std::string(env);
-    }
-    Dl_info info{};
-    if (dladdr(reinterpret_cast<const void *>(&resolve_fsr3_bundle_path), &info) && info.dli_fname) {
-        std::string binPath(info.dli_fname);
-        auto pos = binPath.rfind("/Contents/MacOS/");
-        if (pos != std::string::npos) {
-            return binPath.substr(0, pos) + "/Contents/Resources/fsr3_gfx12.gmnirb1";
-        }
-    }
-    return {};
+/* Input content size, exposure and reactive mask, which both scalers have. */
+API_AVAILABLE(macos(26.0))
+__attribute__((visibility("hidden")))
+@interface GarnetNativeFXScaler : GarnetNativeFXEffect
+@property (nonatomic) NSUInteger inputContentWidth, inputContentHeight;
+@property (nonatomic, strong, nullable) id<MTLTexture> reactiveMaskTexture, exposureTexture;
+@property (nonatomic) float preExposure;
+@property (nonatomic, readonly) float inputContentMinScale, inputContentMaxScale;
+@property (nonatomic, readonly) MTLPixelFormat reactiveMaskTextureFormat;
+@property (nonatomic, readonly) MTLTextureUsage reactiveTextureUsage;
+@end
+
+@implementation GarnetNativeFXEffect {
+@protected
+    fx::EffectDesc _desc;
+@private
+    std::unique_ptr<fx::Effect> _effect;
+    BOOL _effectReversed;
+    /* Set when the GPU rejected a frame: the history images no longer match the SDK state. */
+    std::shared_ptr<std::atomic<bool>> _failed;
+    GarnetNativeFence *_history;
+    __weak GarnetNativeCommandQueue *_lastQueue;
+    BOOL _encoded;
+    fx::EncodeStats _stats;
 }
 
-static std::shared_ptr<gm::native::Gmnirb1Bundle> get_fsr3_bundle(std::string &outError) {
-    static std::mutex sMutex;
-    static std::shared_ptr<gm::native::Gmnirb1Bundle> sBundle;
-    static std::string sLoadedPath;
-
-    std::lock_guard<std::mutex> lock(sMutex);
-    const std::string path = resolve_fsr3_bundle_path();
-    if (path.empty()) {
-        outError = "fsr3_gfx12.gmnirb1 path not found (set GARNET_FSR3_BUNDLE_PATH or stage in Resources/)";
-        return nullptr;
+- (nullable instancetype)initWithDevice:(GarnetDevice *)device desc:(const fx::EffectDesc &)desc {
+    std::string error;
+    const char *invalid = fx::validate_effect(desc, 16384u);
+    if (invalid) error = invalid;
+    if (invalid || !(self = [super init])) {
+        NSLog(@"Garnet MetalFX: %s", error.c_str());
+        return nil;
     }
-    if (sBundle && sBundle->is_loaded() && sLoadedPath == path) {
-        return sBundle;
+    _device = device;
+    _desc = desc;
+    _failed = std::make_shared<std::atomic<bool>>(false);
+    _history = [[GarnetNativeFence alloc] initWithDevice:device];
+    _effect = fx::create_effect(device, desc, false, error);
+    if (!_effect || !_history) {
+        NSLog(@"Garnet MetalFX: cannot create the effect: %s", error.c_str());
+        return nil;
     }
-
-    auto b = std::make_shared<gm::native::Gmnirb1Bundle>();
-    const auto st = b->load_from_file(path, 0ull);
-    if (st != gm::native::Gmnirb1Status::Ok) {
-        outError = std::string("Gmnirb1Bundle::load_from_file(") + path + ") failed: " +
-                   gm::native::gmnirb1_status_name(st);
-        return nullptr;
-    }
-    sBundle = b;
-    sLoadedPath = path;
-    return sBundle;
+    _motionVectorScaleX = _motionVectorScaleY = 1.0f;
+    return self;
 }
 
-static NSUInteger get_uint_prop(id obj, const char *selName, NSUInteger fallback = 0) {
-    if (!obj) return fallback;
-    SEL s = sel_registerName(selName);
-    if (![obj respondsToSelector:s]) return fallback;
-    return ((NSUInteger (*)(id, SEL))objc_msgSend)(obj, s);
+- (NSUInteger)inputWidth { return _desc.input_width; }
+- (NSUInteger)inputHeight { return _desc.input_height; }
+- (NSUInteger)outputWidth { return _desc.output_width; }
+- (NSUInteger)outputHeight { return _desc.output_height; }
+- (MTLPixelFormat)colorTextureFormat { return static_cast<MTLPixelFormat>(_desc.color); }
+- (MTLPixelFormat)depthTextureFormat { return static_cast<MTLPixelFormat>(_desc.depth); }
+- (MTLPixelFormat)motionTextureFormat { return static_cast<MTLPixelFormat>(_desc.motion); }
+- (MTLPixelFormat)outputTextureFormat { return static_cast<MTLPixelFormat>(_desc.output); }
+- (MTLTextureUsage)colorTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)depthTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)motionTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)outputTextureUsage { return MTLTextureUsageShaderWrite; }
+
+- (NSUInteger)gmLoadedBundleEntries { return fx::bundle_entry_count(_device); }
+- (NSString *)gmPlannedEntryName { return @(_stats.last_entry.c_str()); }
+- (uint32_t)gmDispatchedPassCount { return _stats.passes; }
+
+/* Checks one texture against the descriptor. Optional textures may be nil. */
+- (BOOL)gmTake:(id)texture
+        format:(uint64_t)format
+         width:(uint64_t)width
+        height:(uint64_t)height
+      required:(BOOL)required
+        output:(BOOL)output
+          name:(const char *)name
+          into:(GarnetNativeTexture *__strong &)out
+         error:(std::string &)error {
+    out = nil;
+    if (!texture && !required) return YES;
+    const char *problem = nullptr;
+    if (![texture isKindOfClass:GarnetNativeTexture.class]) {
+        problem = texture ? " is not a native texture" : " is missing";
+    } else {
+        GarnetNativeTexture *native = texture;
+        const MTLTextureUsage usage = output ? MTLTextureUsageShaderWrite : MTLTextureUsageShaderRead;
+        if (native.device != _device) problem = " belongs to another device";
+        else if (format == fx::kInvalid) problem = " was not enabled in the descriptor";
+        else if (native.pixelFormat != format || native.width != width || native.height != height)
+            problem = " does not match the descriptor's format or size";
+        else if (native.textureType != MTLTextureType2D || native.sampleCount != 1 || native.framebufferOnly ||
+                 native.isAliasable)
+            problem = " must be a plain 2D texture";
+        else if (native.usage != MTLTextureUsageUnknown && !(native.usage & usage))
+            problem = output ? " needs ShaderWrite usage" : " needs ShaderRead usage";
+        out = native;
+    }
+    if (!problem) return YES;
+    error = std::string(name) + problem;
+    return NO;
 }
 
-static BOOL read_fx_config_from_desc(id descriptor,
-                                     bool isInterpolator,
-                                     gm::native::mtl::FxScalerConfig &outCfg,
-                                     std::string &outError) {
-    if (!descriptor) {
-        outError = "MetalFX descriptor is nil";
-        return NO;
-    }
-    outCfg = {};
-    outCfg.input_width = static_cast<uint32_t>(get_uint_prop(descriptor, "inputWidth", 0));
-    outCfg.input_height = static_cast<uint32_t>(get_uint_prop(descriptor, "inputHeight", 0));
-    outCfg.output_width = static_cast<uint32_t>(get_uint_prop(descriptor, "outputWidth", 0));
-    outCfg.output_height = static_cast<uint32_t>(get_uint_prop(descriptor, "outputHeight", 0));
-    outCfg.color_fmt = static_cast<uint64_t>(get_uint_prop(descriptor, "colorTextureFormat", 0));
-    outCfg.depth_fmt = static_cast<uint64_t>(get_uint_prop(descriptor, "depthTextureFormat", 0));
-    outCfg.motion_fmt = static_cast<uint64_t>(get_uint_prop(descriptor, "motionTextureFormat", 0));
-    outCfg.output_fmt = static_cast<uint64_t>(get_uint_prop(descriptor, "outputTextureFormat", 0));
-    outCfg.is_interpolator = isInterpolator;
-    return gm::native::mtl::validate_fx_scaler_config(outCfg, outError) ? YES : NO;
+/* Depth, motion and output, which every effect needs. */
+- (BOOL)gmTakeCommon:(fx::FrameTextures &)textures error:(std::string &)error {
+    return [self gmTake:_depthTexture format:_desc.depth width:_desc.input_width height:_desc.input_height
+               required:YES output:NO name:"depthTexture" into:textures.depth error:error] &&
+           [self gmTake:_motionTexture format:_desc.motion width:_desc.input_width height:_desc.input_height
+               required:YES output:NO name:"motionTexture" into:textures.motion error:error] &&
+           [self gmTake:_outputTexture format:_desc.output width:_desc.output_width height:_desc.output_height
+               required:YES output:YES name:"outputTexture" into:textures.output error:error];
 }
 
-static BOOL build_fsr3_stage_table_and_dispatch(
-    GarnetNativeCommandBuffer *cmdBuf,
-    const gm::native::NativeFsr3DispatchPlan &plan,
-    const gm::native::NativeCompiledKernel &kernel,
-    id colorTex,
-    id depthTex,
-    id motionTex,
-    id reactiveTex,
-    id outputTex,
-    const float paramsData[16],
-    uint32_t outW,
-    uint32_t outH,
-    NSError * _Nullable * _Nullable error) {
-    auto core = [cmdBuf gmCore];
-    if (!core) {
-        if (error) *error = gm::native::mtl::make_native_objc_error(2, @"device core null");
-        return NO;
-    }
+/* Subclasses fill the frame from their properties. */
+- (BOOL)gmPrepare:(fx::FrameTextures &)textures params:(fx::FrameParams &)params error:(std::string &)error {
+    (void)textures;
+    (void)params;
+    error = "abstract effect";
+    return NO;
+}
 
-    /* Populate Stage Table dynamically from decoded GMFL1 binding metadata:
-     *   - UniformBuffer (cbFSR3Upscaler / cbFSR3FI): zero-initialized UBO >= cbytes
-     *   - SampledImage (SRV slots 0..2): map motion / depth / color textures
-     *   - StorageImage (UAV slots 64+): bind output or real scratch RGBA16F/R32 image BO
-     * Note: real SQ_IMG_RSRC descriptors are written directly using GarnetNativeTexture. */
-    uint8_t stageBytes[8192];
-    std::memset(stageBytes, 0, sizeof(stageBytes));
-    std::vector<gm::native::NativeBuffer> tempBOs;
-    auto freeTemps = [&]() {
-        if (!tempBOs.empty()) {
-            std::lock_guard<std::mutex> lock(core->runnerMutex);
-            for (auto &bo : tempBOs) core->runner->free_buffer(bo);
-            tempBOs.clear();
-        }
-    };
+- (const char *)gmInputError { return "Invalid FSR inputs"; }
 
-    uint64_t cbVA = 0ull;
-    uint32_t maxCbBytes = 256u;
-    for (uint32_t i = 0u; i < plan.layout.binding_count; ++i) {
-        if (plan.layout.bindings[i].kind == gm::native::NativeFsr3DescKind::UniformBuffer &&
-            plan.layout.bindings[i].constant_bytes > maxCbBytes) {
-            maxCbBytes = (plan.layout.bindings[i].constant_bytes + 255u) & ~255u;
-        }
-    }
-    std::vector<uint8_t> cbData(maxCbBytes, 0u);
-    std::memcpy(cbData.data(), paramsData, std::min<size_t>(maxCbBytes, 16u * sizeof(float)));
-    if (![cmdBuf gmAllocateTransientBytes:cbData.data()
-                                  length:cbData.size()
-                                outGpuVA:cbVA
-                                   error:error]) {
-        return NO;
-    }
+- (GarnetNativeCommandBuffer *)gmCommand:(id)commandBuffer {
+    const BOOL metal4 = [commandBuffer isKindOfClass:GarnetNativeMTL4CommandBuffer.class];
+    if ((!metal4 && ![commandBuffer isKindOfClass:GarnetNativeCommandBuffer.class]) ||
+        [commandBuffer device] != (id)_device)
+        [NSException raise:NSInvalidArgumentException
+                    format:@"FSR requires a Garnet command buffer from the same device"];
+    if (!metal4) return commandBuffer;
+    GarnetNativeCommandBuffer *recording = [static_cast<GarnetNativeMTL4CommandBuffer *>(commandBuffer) gmRecordingBuffer];
+    if (!recording)
+        [NSException raise:NSInternalInconsistencyException format:@"Cannot initialize Metal 4 recording for FSR"];
+    return recording;
+}
 
-    std::vector<uint64_t> bufVAs;
-    std::vector<uint32_t> accessFlags;
-    bufVAs.push_back(cbVA);
-    accessFlags.push_back(GM_NATIVE_HAZARD_ACCESS_READ);
-
-    auto pickTexForSlot = [&](const gm::native::NativeFsr3Binding &b) -> id {
-        if (std::strstr(b.name, "motion")) return motionTex;
-        if (std::strstr(b.name, "depth")) return depthTex;
-        if (std::strstr(b.name, "reactive") || std::strstr(b.name, "prev")) return reactiveTex ?: colorTex;
-        if (std::strstr(b.name, "color")) return colorTex;
-        if (std::strstr(b.name, "output")) return outputTex;
-        return outputTex;
-    };
-
-    /* Write SQ_IMG_RSRC / SQ_IMG_SAMP descriptors into Stage Table at exact
-     * gm_mesa_aco_descriptors.cpp offsets:
-     *   [0..7]        : cbFSR3Upscaler / cbFSR3FI VA (buffer slot 0)
-     *   [512..515]    : buffer slot 0 byte length
-     *   [1024..5119]  : 128 x 32B T# descriptors (tex slot = 32 + binding => offset = 1024 + binding*32)
-     *   [5120..5631]  : 32 x 16B S# descriptors (samp slot = 160 + (binding - 192)) */
-    constexpr size_t kBufLenBase = 512u;
-    constexpr size_t kTexDescBase = 1024u;
-    constexpr size_t kSampDescBase = 5120u;
-    std::memcpy(stageBytes + 0u, &cbVA, sizeof(cbVA));
-    const uint32_t cbLen = static_cast<uint32_t>(cbData.size());
-    std::memcpy(stageBytes + kBufLenBase, &cbLen, sizeof(cbLen));
-
-    for (uint32_t i = 0u; i < plan.layout.binding_count; ++i) {
-        const auto &b = plan.layout.bindings[i];
-        if (b.kind == gm::native::NativeFsr3DescKind::SampledImage ||
-            b.kind == gm::native::NativeFsr3DescKind::StorageImage) {
-            if (b.slot >= 128u) continue;
-            id texObj = pickTexForSlot(b);
-            uint32_t rsrc[8] = {};
-            if (texObj && [texObj isKindOfClass:[GarnetNativeTexture class]]) {
-                NSError *rErr = nil;
-                (void)[static_cast<GarnetNativeTexture *>(texObj) gmBuildSqImgRsrc:rsrc error:&rErr];
-            }
-            if (rsrc[0] == 0u) {
-                /* Allocate a real zeroed scratch backing buffer for intermediate/unbound image slots. */
-                gm::native::NativeBuffer sbo{};
-                std::string aErr;
-                const uint64_t sz = std::max<uint64_t>(4096ull,
-                    static_cast<uint64_t>(outW) * static_cast<uint64_t>(outH) * 8ull);
-                std::lock_guard<std::mutex> lock(core->runnerMutex);
-                if (core->runner->alloc_buffer(sz, false, sbo, aErr)) {
-                    if (sbo.cpu) std::memset(sbo.cpu, 0, static_cast<size_t>(sz));
-                    rsrc[0] = static_cast<uint32_t>(sbo.gpu_va & 0xFFFFFFFFull);
-                    rsrc[1] = static_cast<uint32_t>((sbo.gpu_va >> 32u) & 0xFFFFull);
-                    tempBOs.push_back(sbo);
+- (void)gmEncode:(id)commandBuffer {
+    GarnetNativeCommandBuffer *command = [self gmCommand:commandBuffer];
+    @synchronized (self) {
+        std::string error;
+        fx::FrameTextures textures;
+        fx::FrameParams params;
+        params.jitter[0] = _jitterOffsetX;
+        params.jitter[1] = _jitterOffsetY;
+        params.motion_scale[0] = _motionVectorScaleX;
+        params.motion_scale[1] = _motionVectorScaleY;
+        BOOL ready = [self gmPrepare:textures params:params error:error];
+        if (ready) {
+            GarnetNativeTexture *output = textures.output.parentTexture ?: textures.output;
+            for (GarnetNativeTexture *input : {textures.color, textures.depth, textures.motion, textures.previous,
+                     textures.ui, textures.reactive, textures.exposure, textures.diffuse, textures.specular,
+                     textures.normal, textures.roughness, textures.hit_distance, textures.denoise_mask,
+                     textures.overlay})
+                if (input && (input.parentTexture ?: input) == output) {
+                    error = "outputTexture is also an input";
+                    ready = NO;
                 }
-            }
-            const size_t tableOff = kTexDescBase + static_cast<size_t>(b.slot) * 32u;
-            if (tableOff + 32u <= sizeof(stageBytes)) {
-                std::memcpy(stageBytes + tableOff, rsrc, sizeof(rsrc));
-            }
-        } else if (b.kind == gm::native::NativeFsr3DescKind::Sampler) {
-            const uint32_t sIdx = (b.slot >= 192u) ? (b.slot - 192u) : b.slot;
-            if (sIdx < 32u) {
-                const uint32_t samp[4] = {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u};
-                const size_t tableOff = kSampDescBase + static_cast<size_t>(sIdx) * 16u;
-                if (tableOff + 16u <= sizeof(stageBytes)) {
-                    std::memcpy(stageBytes + tableOff, samp, sizeof(samp));
-                }
+        }
+        if (ready) {
+            if (const char *invalid = fx::validate_frame(_desc, params)) {
+                error = invalid;
+                ready = NO;
             }
         }
-    }
-
-    uint64_t stageVA = 0ull;
-    if (![cmdBuf gmAllocateTransientBytes:stageBytes
-                                  length:sizeof(stageBytes)
-                                outGpuVA:stageVA
-                                   error:error]) {
-        freeTemps();
-        return NO;
-    }
-
-    const uint32_t local[3] = {
-        plan.layout.local_size[0] ? plan.layout.local_size[0] : 8u,
-        plan.layout.local_size[1] ? plan.layout.local_size[1] : 8u,
-        plan.layout.local_size[2] ? plan.layout.local_size[2] : 1u,
-    };
-
-    gm::native::NativeDispatchSpec disp;
-    disp.kernel = &kernel;
-    disp.threads[0] = local[0];
-    disp.threads[1] = local[1];
-    disp.threads[2] = local[2];
-    disp.groups[0] = plan.groups[0];
-    disp.groups[1] = plan.groups[1];
-    disp.groups[2] = plan.groups[2];
-    disp.custom_stage_table_va = stageVA;
-    disp.buffer_vas = bufVAs;
-    disp.buffer_access_flags = accessFlags;
-
-    gm::native::NativeSubmitResult res;
-    {
-        std::lock_guard<std::mutex> lock(core->runnerMutex);
-        res = core->runner->run_dispatches({disp});
-    }
-    freeTemps();
-    if (!res.ok) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(
-                4, [NSString stringWithFormat:@"FSR 3.1.6 dispatch '%s' failed: %s",
-                                              plan.nir_entry_name.c_str(), res.error.c_str()]);
+        if (ready && _fence && (![(id)_fence isKindOfClass:GarnetNativeFence.class] || (id)_fence.device != (id)_device)) {
+            error = "fence belongs to another device";
+            ready = NO;
         }
+        if (!ready) {
+            [self gmFail:command message:std::string([self gmInputError]) + ": " + error];
+            return;
+        }
+
+        /* Depth direction is baked into the kernels, so changing it restarts the history. */
+        if (!_effect || _effectReversed != _depthReversed || _failed->load(std::memory_order_acquire)) {
+            _effect.reset();
+            _effect = fx::create_effect(_device, _desc, _depthReversed, error);
+            _effectReversed = _depthReversed;
+            _failed = std::make_shared<std::atomic<bool>>(false);
+            if (!_effect) {
+                [self gmFail:command message:"cannot create the FSR effect: " + error];
+                return;
+            }
+        }
+        /* One queue runs its command buffers in order; only a queue change needs the fence. */
+        GarnetNativeCommandQueue *queue = command.commandQueue;
+        const bool wait_history = _encoded && _lastQueue != queue;
+        if (!_effect->encode(command, textures, params, _fence, _history, wait_history, _stats, error)) {
+            _effect.reset();
+            [self gmFail:command message:"FSR encoding failed: " + error];
+            return;
+        }
+        _lastQueue = queue;
+        _encoded = YES;
+        auto failed = _failed;
+        [command addCompletedHandler:^(id finished) {
+            if ([(id<MTLCommandBuffer>)finished error]) failed->store(true, std::memory_order_release);
+        }];
+    }
+}
+
+- (void)gmFail:(GarnetNativeCommandBuffer *)command message:(const std::string &)message {
+    [command gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @(message.c_str()))];
+}
+
+@end
+
+@implementation GarnetNativeFXScaler {
+    uint64_t _lastEncode;
+}
+
+- (nullable instancetype)initWithDevice:(GarnetDevice *)device desc:(const fx::EffectDesc &)desc {
+    if (!(self = [super initWithDevice:device desc:desc])) return nil;
+    _inputContentWidth = desc.input_width;
+    _inputContentHeight = desc.input_height;
+    _preExposure = 1.0f;
+    return self;
+}
+
+- (float)inputContentMinScale { return _desc.min_scale; }
+- (float)inputContentMaxScale { return _desc.max_scale; }
+- (MTLPixelFormat)reactiveMaskTextureFormat { return static_cast<MTLPixelFormat>(_desc.reactive); }
+- (MTLTextureUsage)reactiveTextureUsage { return MTLTextureUsageShaderRead; }
+
+- (BOOL)gmPrepareScaler:(fx::FrameTextures &)textures
+                 params:(fx::FrameParams &)params
+                  reset:(BOOL)reset
+                  error:(std::string &)error {
+    /* Auto exposure replaces the app's exposure texture. */
+    id<MTLTexture> exposure = _desc.auto_exposure ? nil : _exposureTexture;
+    if (![self gmTakeCommon:textures error:error] ||
+        ![self gmTake:self.colorTexture format:_desc.color width:_desc.input_width height:_desc.input_height
+             required:YES output:NO name:"colorTexture" into:textures.color error:error] ||
+        ![self gmTake:_reactiveMaskTexture format:_desc.reactive width:_desc.input_width height:_desc.input_height
+             required:NO output:NO name:"reactiveMaskTexture" into:textures.reactive error:error] ||
+        ![self gmTake:exposure format:fx::kR16Float width:1 height:1
+             required:NO output:NO name:"exposureTexture" into:textures.exposure error:error])
+        return NO;
+    if (_inputContentWidth > _desc.input_width || _inputContentHeight > _desc.input_height) {
+        error = "input content size is larger than the input textures";
         return NO;
     }
+    params.render = {uint32_t(_inputContentWidth), uint32_t(_inputContentHeight)};
+    params.pre_exposure = _preExposure;
+    params.reset = reset;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    params.delta_ms = fx::measured_delta_ms(_lastEncode, now, reset);
+    _lastEncode = now;
     return YES;
 }
 
-} // namespace
+@end
 
-/* -------------------------------------------------------------------------
- * GarnetNativeFXTemporalScaler
- * ------------------------------------------------------------------------- */
+/* ---- Temporal scaler ---- */
 
-@implementation GarnetNativeFXTemporalScaler {
-    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
-    std::shared_ptr<gm::native::Gmnirb1Bundle> _bundle;
-    gm::native::NativeFsr3DispatchPlan _plan;
-    gm::native::NativeCompiledKernel _kernel;
-    BOOL _compiled;
-    uint32_t _dispatchedPasses;
+API_AVAILABLE(macos(26.0))
+@interface GarnetNativeFXTemporalScalerCore : GarnetNativeFXScaler
+@property (nonatomic) BOOL reset;
+@end
+
+@implementation GarnetNativeFXTemporalScalerCore
+
+- (nullable instancetype)initWithDevice:(GarnetDevice *)device descriptor:(MTLFXTemporalScalerDescriptor *)source {
+    fx::EffectDesc desc;
+    desc.kind = fx::EffectKind::TemporalScaler;
+    desc.input_width = source.inputWidth;
+    desc.input_height = source.inputHeight;
+    desc.output_width = source.outputWidth;
+    desc.output_height = source.outputHeight;
+    desc.color = source.colorTextureFormat;
+    desc.output = source.outputTextureFormat;
+    desc.depth = source.depthTextureFormat;
+    desc.motion = source.motionTextureFormat;
+    if (source.isReactiveMaskTextureEnabled) desc.reactive = source.reactiveMaskTextureFormat;
+    desc.auto_exposure = source.isAutoExposureEnabled;
+    desc.dynamic_input = source.isInputContentPropertiesEnabled;
+    if (desc.dynamic_input) {
+        desc.min_scale = source.inputContentMinScale;
+        desc.max_scale = source.inputContentMaxScale;
+    }
+    return [super initWithDevice:device desc:desc];
 }
 
-- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
-                               device:(GarnetDevice *)device
-                               bundle:(std::shared_ptr<gm::native::Gmnirb1Bundle>)bundle
-                               config:(const gm::native::mtl::FxScalerConfig &)cfg
-                                error:(NSError * _Nullable * _Nullable)error {
-    self = [super init];
-    if (!self) return nil;
+- (const char *)gmInputError { return "Invalid FSR temporal scaler inputs"; }
 
-    uint32_t groups[3] = {1u, 1u, 1u};
-    if (!gm::native::mtl::compute_fx_groups_2d(cfg.output_width, cfg.output_height, 8u, 8u, groups)) {
-        if (error) *error = gm::native::mtl::make_native_objc_error(5, @"invalid FSR3 output dims");
-        return nil;
-    }
-
-    /* Plan FSR 3.1.6 Upscaler pass 0 (prepare/luma) with verified zero-SPIR-V GMNIRB1. */
-    if (!gm::native::native_fsr3_plan_dispatch(
-            *bundle, gm::native::NativeFsr3Effect::Upscaler, 0u, 0u, groups, 0u, _plan)) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(
-                3, @"fsr3_gfx12.gmnirb1 missing valid Upscaler pass 0 entry/layout");
-        }
-        return nil;
-    }
-
-    _core = std::move(core);
-    _device = device;
-    _bundle = std::move(bundle);
-    _inputWidth = cfg.input_width;
-    _inputHeight = cfg.input_height;
-    _outputWidth = cfg.output_width;
-    _outputHeight = cfg.output_height;
-    _colorTextureFormat = static_cast<MTLPixelFormat>(cfg.color_fmt);
-    _depthTextureFormat = static_cast<MTLPixelFormat>(cfg.depth_fmt);
-    _motionTextureFormat = static_cast<MTLPixelFormat>(cfg.motion_fmt);
-    _outputTextureFormat = static_cast<MTLPixelFormat>(cfg.output_fmt);
-    _motionVectorScaleX = 1.0f;
-    _motionVectorScaleY = 1.0f;
-    return self;
-}
-
-- (NSUInteger)gmLoadedBundleEntries {
-    return _bundle ? _bundle->entries().size() : 0;
-}
-
-- (NSString *)gmPlannedEntryName {
-    return [NSString stringWithUTF8String:_plan.nir_entry_name.c_str()] ?: @"";
-}
-
-- (uint32_t)gmDispatchedPassCount {
-    return _dispatchedPasses;
-}
-
-- (void)encodeToCommandBuffer:(id)commandBuffer {
-    if (!commandBuffer || ![commandBuffer isKindOfClass:[GarnetNativeCommandBuffer class]]) {
-        return;
-    }
-    auto *cb = static_cast<GarnetNativeCommandBuffer *>(commandBuffer);
-    if (!_colorTexture || !_depthTexture || !_motionTexture || !_outputTexture) {
-        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, @"MTLFXTemporalScaler missing required color/depth/motion/output texture")];
-        return;
-    }
-    if ([_outputTexture gmHasIoSurface]) {
-        [cb gmMarkIoSurfaceWrite];
-    }
-
-    [cb gmAppendExternalBatch:^NSError * _Nullable {
-        std::string err;
-        if (!_compiled) {
-            std::lock_guard<std::mutex> lock(_core->runnerMutex);
-            if (!_core->runner || !_core->runner->compile_fsr3_nir(
-                    _plan.nir_entry->nir_data,
-                    _plan.nir_entry->nir_size,
-                    _plan.nir_entry_name,
-                    _plan.required_subgroup_size,
-                    _kernel,
-                    err)) {
-                return gm::native::mtl::make_native_objc_error(
-                    3, [NSString stringWithFormat:@"FSR 3.1.6 NIR->ACO compile failed: %s",
-                                                  err.c_str()]);
-            }
-            _compiled = YES;
-        }
-        float params[16] = {
-            static_cast<float>(_inputWidth), static_cast<float>(_inputHeight),
-            static_cast<float>(_outputWidth), static_cast<float>(_outputHeight),
-            _jitterOffsetX, _jitterOffsetY,
-            _motionVectorScaleX, _motionVectorScaleY,
-            _depthReversed ? 1.0f : 0.0f, _reset ? 1.0f : 0.0f,
-            0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-        };
-        NSError *dErr = nil;
-        if (!build_fsr3_stage_table_and_dispatch(
-                cb, _plan, _kernel,
-                _colorTexture, _depthTexture, _motionTexture, _reactiveMaskTexture, _outputTexture,
-                params, static_cast<uint32_t>(_outputWidth), static_cast<uint32_t>(_outputHeight), &dErr)) {
-            return dErr;
-        }
-        _dispatchedPasses += 1u;
-        return nil;
-    }];
+- (BOOL)gmPrepare:(fx::FrameTextures &)textures params:(fx::FrameParams &)params error:(std::string &)error {
+    return [self gmPrepareScaler:textures params:params reset:_reset error:error];
 }
 
 @end
 
-/* -------------------------------------------------------------------------
- * GarnetNativeFXFrameInterpolator
- * ------------------------------------------------------------------------- */
+API_AVAILABLE(macos(26.0))
+__attribute__((visibility("hidden")))
+@interface GarnetNativeFXTemporalScaler : GarnetNativeFXTemporalScalerCore <MTLFXTemporalScaler>
+@end
+@implementation GarnetNativeFXTemporalScaler
+- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer { [self gmEncode:commandBuffer]; }
+@end
 
-@implementation GarnetNativeFXFrameInterpolator {
-    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
-    std::shared_ptr<gm::native::Gmnirb1Bundle> _bundle;
-    gm::native::NativeFsr3DispatchPlan _plan;
-    gm::native::NativeCompiledKernel _kernel;
-    BOOL _compiled;
-    uint32_t _dispatchedPasses;
+API_AVAILABLE(macos(26.0))
+__attribute__((visibility("hidden")))
+@interface GarnetNativeMTL4FXTemporalScaler : GarnetNativeFXTemporalScalerCore <MTL4FXTemporalScaler>
+@end
+@implementation GarnetNativeMTL4FXTemporalScaler
+- (void)encodeToCommandBuffer:(id<MTL4CommandBuffer>)commandBuffer { [self gmEncode:commandBuffer]; }
+@end
+
+/* ---- Frame interpolator ---- */
+
+API_AVAILABLE(macos(26.0))
+@interface GarnetNativeFXFrameInterpolatorCore : GarnetNativeFXEffect
+@property (nonatomic, strong, nullable) id<MTLTexture> prevColorTexture;
+@property (nonatomic, strong, nullable, setter=setUITexture:) id<MTLTexture> uiTexture;
+@property (nonatomic, getter=isUITextureComposited, setter=setIsUITextureComposited:) BOOL uiTextureComposited;
+@property (nonatomic) float deltaTime, nearPlane, farPlane, fieldOfView, aspectRatio;
+@property (nonatomic) simd_float4x4 viewToClipMatrix, worldToViewMatrix;
+@property (nonatomic) BOOL shouldResetHistory;
+@property (nonatomic, readonly) MTLPixelFormat uiTextureFormat;
+@property (nonatomic, readonly) MTLTextureUsage uiTextureUsage;
+@end
+
+@implementation GarnetNativeFXFrameInterpolatorCore {
+    GarnetNativeFXScaler *_pairedScaler;
 }
 
-- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
-                               device:(GarnetDevice *)device
-                               bundle:(std::shared_ptr<gm::native::Gmnirb1Bundle>)bundle
-                               config:(const gm::native::mtl::FxScalerConfig &)cfg
-                                error:(NSError * _Nullable * _Nullable)error {
-    self = [super init];
-    if (!self) return nil;
-
-    uint32_t groups[3] = {1u, 1u, 1u};
-    if (!gm::native::mtl::compute_fx_groups_2d(cfg.output_width, cfg.output_height, 8u, 8u, groups)) {
-        if (error) *error = gm::native::mtl::make_native_objc_error(5, @"invalid FSR3 FI output dims");
-        return nil;
-    }
-
-    if (!gm::native::native_fsr3_plan_dispatch(
-            *bundle, gm::native::NativeFsr3Effect::Interpolation, 0u, 0u, groups, 0u, _plan)) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(
-                3, @"fsr3_gfx12.gmnirb1 missing valid Interpolation pass 0 entry/layout");
+- (nullable instancetype)initWithDevice:(GarnetDevice *)device
+                             descriptor:(MTLFXFrameInterpolatorDescriptor *)source {
+    fx::EffectDesc desc;
+    desc.kind = fx::EffectKind::FrameInterpolator;
+    desc.input_width = source.inputWidth;
+    desc.input_height = source.inputHeight;
+    desc.output_width = source.outputWidth;
+    desc.output_height = source.outputHeight;
+    desc.color = source.colorTextureFormat;
+    desc.output = source.outputTextureFormat;
+    desc.depth = source.depthTextureFormat;
+    desc.motion = source.motionTextureFormat;
+    desc.ui = source.uiTextureFormat;
+    GarnetNativeFXScaler *paired = nil;
+    if (id scaler = source.scaler) {
+        paired = [scaler isKindOfClass:GarnetNativeFXScaler.class] ? scaler : nil;
+        if (!paired || paired.device != device || paired.outputWidth != desc.output_width ||
+            paired.outputHeight != desc.output_height || paired.outputTextureFormat != source.colorTextureFormat) {
+            NSLog(@"Garnet MetalFX: the frame interpolator's scaler does not match its descriptor");
+            return nil;
         }
-        return nil;
     }
-
-    _core = std::move(core);
-    _device = device;
-    _bundle = std::move(bundle);
-    _inputWidth = cfg.input_width;
-    _inputHeight = cfg.input_height;
-    _outputWidth = cfg.output_width;
-    _outputHeight = cfg.output_height;
-    _colorTextureFormat = static_cast<MTLPixelFormat>(cfg.color_fmt);
-    _depthTextureFormat = static_cast<MTLPixelFormat>(cfg.depth_fmt);
-    _motionTextureFormat = static_cast<MTLPixelFormat>(cfg.motion_fmt);
-    _outputTextureFormat = static_cast<MTLPixelFormat>(cfg.output_fmt);
-    _motionVectorScaleX = 1.0f;
-    _motionVectorScaleY = 1.0f;
+    if (!(self = [super initWithDevice:device desc:desc])) return nil;
+    _pairedScaler = paired;
     _deltaTime = 1.0f / 60.0f;
+    _nearPlane = 0.1f;
+    _farPlane = 1000.0f;
+    _fieldOfView = 60.0f;
+    _aspectRatio = float(desc.input_width) / float(desc.input_height);
+    _viewToClipMatrix = _worldToViewMatrix = matrix_identity_float4x4;
     return self;
 }
 
-- (NSUInteger)gmLoadedBundleEntries {
-    return _bundle ? _bundle->entries().size() : 0;
-}
+- (MTLPixelFormat)uiTextureFormat { return static_cast<MTLPixelFormat>(_desc.ui); }
+- (MTLTextureUsage)uiTextureUsage { return MTLTextureUsageShaderRead; }
+- (const char *)gmInputError { return "Invalid FSR frame interpolator inputs"; }
 
-- (NSString *)gmPlannedEntryName {
-    return [NSString stringWithUTF8String:_plan.nir_entry_name.c_str()] ?: @"";
-}
-
-- (uint32_t)gmDispatchedPassCount {
-    return _dispatchedPasses;
-}
-
-- (void)encodeToCommandBuffer:(id)commandBuffer {
-    if (!commandBuffer || ![commandBuffer isKindOfClass:[GarnetNativeCommandBuffer class]]) {
-        return;
-    }
-    auto *cb = static_cast<GarnetNativeCommandBuffer *>(commandBuffer);
-    if (!_prevColorTexture || !_colorTexture || !_depthTexture || !_motionTexture || !_outputTexture) {
-        [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, @"MTLFXFrameInterpolator missing required input/output texture")];
-        return;
-    }
-    if ([_outputTexture gmHasIoSurface]) {
-        [cb gmMarkIoSurfaceWrite];
-    }
-
-    [cb gmAppendExternalBatch:^NSError * _Nullable {
-        std::string err;
-        if (!_compiled) {
-            std::lock_guard<std::mutex> lock(_core->runnerMutex);
-            if (!_core->runner || !_core->runner->compile_fsr3_nir(
-                    _plan.nir_entry->nir_data,
-                    _plan.nir_entry->nir_size,
-                    _plan.nir_entry_name,
-                    _plan.required_subgroup_size,
-                    _kernel,
-                    err)) {
-                return gm::native::mtl::make_native_objc_error(
-                    3, [NSString stringWithFormat:@"FSR 3.1.6 FI NIR->ACO compile failed: %s",
-                                                  err.c_str()]);
-            }
-            _compiled = YES;
-        }
-        float params[16] = {
-            static_cast<float>(_inputWidth), static_cast<float>(_inputHeight),
-            static_cast<float>(_outputWidth), static_cast<float>(_outputHeight),
-            _jitterOffsetX, _jitterOffsetY,
-            _motionVectorScaleX, _motionVectorScaleY,
-            _depthReversed ? 1.0f : 0.0f, _shouldResetHistory ? 1.0f : 0.0f,
-            _deltaTime, _nearPlane, _farPlane, _fieldOfView, _aspectRatio, 0.0f,
-        };
-        NSError *dErr = nil;
-        if (!build_fsr3_stage_table_and_dispatch(
-                cb, _plan, _kernel,
-                _colorTexture, _depthTexture, _motionTexture, _prevColorTexture, _outputTexture,
-                params, static_cast<uint32_t>(_outputWidth), static_cast<uint32_t>(_outputHeight), &dErr)) {
-            return dErr;
-        }
-        _dispatchedPasses += 1u;
-        return nil;
-    }];
+- (BOOL)gmPrepare:(fx::FrameTextures &)textures params:(fx::FrameParams &)params error:(std::string &)error {
+    id<MTLTexture> color = self.colorTexture ?: _pairedScaler.outputTexture;
+    id<MTLTexture> previous = _prevColorTexture ?: (_shouldResetHistory ? color : nil);
+    if (![self gmTakeCommon:textures error:error] ||
+        ![self gmTake:color format:_desc.color width:_desc.output_width height:_desc.output_height
+             required:YES output:NO name:"colorTexture" into:textures.color error:error] ||
+        ![self gmTake:previous format:_desc.color width:_desc.output_width height:_desc.output_height
+             required:YES output:NO name:"prevColorTexture" into:textures.previous error:error] ||
+        ![self gmTake:_uiTexture format:_desc.ui width:_desc.output_width height:_desc.output_height
+             required:_uiTextureComposited output:NO name:"uiTexture" into:textures.ui error:error])
+        return NO;
+    params.render = _desc.input();
+    params.delta_ms = _deltaTime * 1000.0f;
+    params.near_plane = _nearPlane;
+    params.far_plane = _farPlane;
+    params.vertical_fov = _fieldOfView * (3.14159265358979323846f / 180.0f);
+    params.reset = _shouldResetHistory;
+    params.ui_composited = _uiTextureComposited;
+    return YES;
 }
 
 @end
 
-/* -------------------------------------------------------------------------
- * GarnetDevice (GarnetM5Fx)
- * ------------------------------------------------------------------------- */
+API_AVAILABLE(macos(26.0))
+__attribute__((visibility("hidden")))
+@interface GarnetNativeFXFrameInterpolator : GarnetNativeFXFrameInterpolatorCore <MTLFXFrameInterpolator>
+@end
+@implementation GarnetNativeFXFrameInterpolator
+- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer { [self gmEncode:commandBuffer]; }
+@end
 
-@implementation GarnetDevice (GarnetM5Fx)
+API_AVAILABLE(macos(26.0))
+__attribute__((visibility("hidden")))
+@interface GarnetNativeMTL4FXFrameInterpolator : GarnetNativeFXFrameInterpolatorCore <MTL4FXFrameInterpolator>
+@end
+@implementation GarnetNativeMTL4FXFrameInterpolator
+- (void)encodeToCommandBuffer:(id<MTL4CommandBuffer>)commandBuffer { [self gmEncode:commandBuffer]; }
+@end
 
-- (BOOL)supportsMetalFXTemporalScaler {
-    std::string err;
-    return get_fsr3_bundle(err) != nullptr ? YES : NO;
+/* ---- Temporal denoised scaler ---- */
+
+API_AVAILABLE(macos(26.0))
+@interface GarnetNativeFXDenoisedScalerCore : GarnetNativeFXScaler
+@property (nonatomic, strong, nullable) id<MTLTexture> diffuseAlbedoTexture, specularAlbedoTexture, normalTexture,
+    roughnessTexture, specularHitDistanceTexture, denoiseStrengthMaskTexture, transparencyOverlayTexture;
+@property (nonatomic) BOOL shouldResetHistory;
+@property (nonatomic) simd_float4x4 viewToClipMatrix, worldToViewMatrix;
+@property (nonatomic, readonly) MTLPixelFormat diffuseAlbedoTextureFormat, specularAlbedoTextureFormat,
+    normalTextureFormat, roughnessTextureFormat, specularHitDistanceTextureFormat, denoiseStrengthMaskTextureFormat,
+    transparencyOverlayTextureFormat;
+@property (nonatomic, readonly) MTLTextureUsage diffuseAlbedoTextureUsage, specularAlbedoTextureUsage,
+    normalTextureUsage, roughnessTextureUsage, specularHitDistanceTextureUsage, denoiseStrengthMaskTextureUsage,
+    transparencyOverlayTextureUsage, reactiveMaskTextureUsage;
+@end
+
+@implementation GarnetNativeFXDenoisedScalerCore
+
+- (nullable instancetype)initWithDevice:(GarnetDevice *)device
+                             descriptor:(MTLFXTemporalDenoisedScalerDescriptor *)source {
+    fx::EffectDesc desc;
+    desc.kind = fx::EffectKind::DenoisedScaler;
+    desc.input_width = source.inputWidth;
+    desc.input_height = source.inputHeight;
+    desc.output_width = source.outputWidth;
+    desc.output_height = source.outputHeight;
+    desc.color = source.colorTextureFormat;
+    desc.output = source.outputTextureFormat;
+    desc.depth = source.depthTextureFormat;
+    desc.motion = source.motionTextureFormat;
+    desc.diffuse = source.diffuseAlbedoTextureFormat;
+    desc.specular = source.specularAlbedoTextureFormat;
+    desc.normal = source.normalTextureFormat;
+    desc.roughness = source.roughnessTextureFormat;
+    if (source.isReactiveMaskTextureEnabled) desc.reactive = source.reactiveMaskTextureFormat;
+    if (source.isSpecularHitDistanceTextureEnabled) desc.hit_distance = source.specularHitDistanceTextureFormat;
+    if (source.isDenoiseStrengthMaskTextureEnabled) desc.denoise_mask = source.denoiseStrengthMaskTextureFormat;
+    if (source.isTransparencyOverlayTextureEnabled) desc.overlay = source.transparencyOverlayTextureFormat;
+    desc.auto_exposure = source.isAutoExposureEnabled;
+    /* Not every SDK declares the content properties on this descriptor. */
+    if ([source respondsToSelector:@selector(isInputContentPropertiesEnabled)])
+        desc.dynamic_input = [[source valueForKey:@"inputContentPropertiesEnabled"] boolValue];
+    if (desc.dynamic_input) {
+        if ([source respondsToSelector:@selector(inputContentMinScale)])
+            desc.min_scale = [[source valueForKey:@"inputContentMinScale"] floatValue];
+        if ([source respondsToSelector:@selector(inputContentMaxScale)])
+            desc.max_scale = [[source valueForKey:@"inputContentMaxScale"] floatValue];
+    }
+    if (!(self = [super initWithDevice:device desc:desc])) return nil;
+    _viewToClipMatrix = _worldToViewMatrix = matrix_identity_float4x4;
+    return self;
 }
 
-- (BOOL)supportsMetalFXFrameInterpolator {
-    std::string err;
-    return get_fsr3_bundle(err) != nullptr ? YES : NO;
+- (MTLPixelFormat)diffuseAlbedoTextureFormat { return static_cast<MTLPixelFormat>(_desc.diffuse); }
+- (MTLPixelFormat)specularAlbedoTextureFormat { return static_cast<MTLPixelFormat>(_desc.specular); }
+- (MTLPixelFormat)normalTextureFormat { return static_cast<MTLPixelFormat>(_desc.normal); }
+- (MTLPixelFormat)roughnessTextureFormat { return static_cast<MTLPixelFormat>(_desc.roughness); }
+- (MTLPixelFormat)specularHitDistanceTextureFormat { return static_cast<MTLPixelFormat>(_desc.hit_distance); }
+- (MTLPixelFormat)denoiseStrengthMaskTextureFormat { return static_cast<MTLPixelFormat>(_desc.denoise_mask); }
+- (MTLPixelFormat)transparencyOverlayTextureFormat { return static_cast<MTLPixelFormat>(_desc.overlay); }
+- (MTLTextureUsage)diffuseAlbedoTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)specularAlbedoTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)normalTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)roughnessTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)specularHitDistanceTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)denoiseStrengthMaskTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)transparencyOverlayTextureUsage { return MTLTextureUsageShaderRead; }
+- (MTLTextureUsage)reactiveMaskTextureUsage { return MTLTextureUsageShaderRead; }
+
+- (const char *)gmInputError { return "Invalid FSR temporal denoised scaler inputs"; }
+
+- (BOOL)gmPrepare:(fx::FrameTextures &)t params:(fx::FrameParams &)params error:(std::string &)error {
+    const auto take = [&](id texture, uint64_t format, const char *name, GarnetNativeTexture *__strong &out) {
+        return [self gmTake:texture format:format width:_desc.input_width height:_desc.input_height
+                   required:NO output:NO name:name into:out error:error];
+    };
+    if (![self gmPrepareScaler:t params:params reset:_shouldResetHistory error:error] ||
+        !take(_diffuseAlbedoTexture, _desc.diffuse, "diffuseAlbedoTexture", t.diffuse) ||
+        !take(_specularAlbedoTexture, _desc.specular, "specularAlbedoTexture", t.specular) ||
+        !take(_normalTexture, _desc.normal, "normalTexture", t.normal) ||
+        !take(_roughnessTexture, _desc.roughness, "roughnessTexture", t.roughness) ||
+        !take(_specularHitDistanceTexture, _desc.hit_distance, "specularHitDistanceTexture", t.hit_distance) ||
+        !take(_denoiseStrengthMaskTexture, _desc.denoise_mask, "denoiseStrengthMaskTexture", t.denoise_mask) ||
+        !take(_transparencyOverlayTexture, _desc.overlay, "transparencyOverlayTexture", t.overlay))
+        return NO;
+    static_assert(sizeof(params.view_to_clip) == sizeof(_viewToClipMatrix), "4x4 float matrix");
+    std::memcpy(params.view_to_clip, &_viewToClipMatrix, sizeof(params.view_to_clip));
+    std::memcpy(params.world_to_view, &_worldToViewMatrix, sizeof(params.world_to_view));
+    return YES;
 }
+
+@end
+
+API_AVAILABLE(macos(26.0))
+__attribute__((visibility("hidden")))
+@interface GarnetNativeFXDenoisedScaler : GarnetNativeFXDenoisedScalerCore <MTLFXTemporalDenoisedScaler>
+@end
+@implementation GarnetNativeFXDenoisedScaler
+- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer { [self gmEncode:commandBuffer]; }
+@end
+
+API_AVAILABLE(macos(26.0))
+__attribute__((visibility("hidden")))
+@interface GarnetNativeMTL4FXDenoisedScaler : GarnetNativeFXDenoisedScalerCore <MTL4FXTemporalDenoisedScaler>
+@end
+@implementation GarnetNativeMTL4FXDenoisedScaler
+- (void)encodeToCommandBuffer:(id<MTL4CommandBuffer>)commandBuffer { [self gmEncode:commandBuffer]; }
+@end
+
+/* ---- Device entry points ---- */
+
+@implementation GarnetDevice (GarnetNativeFX)
+
+- (BOOL)gmFXAvailable {
+    if (!self.isReady) return NO;
+    std::string error;
+    if (fx::effects_available(self, error)) return YES;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ NSLog(@"Garnet MetalFX is unavailable: %s", error.c_str()); });
+    return NO;
+}
+
+- (BOOL)supportsMetalFXTemporalScaler { return [self gmFXAvailable]; }
+- (BOOL)supportsMetalFXFrameInterpolator { return [self gmFXAvailable]; }
+- (BOOL)supportsMetalFXTemporalDenoisedScaler { return [self gmFXAvailable]; }
 
 - (nullable id)newTemporalScalerWithDescriptor:(id)descriptor {
-    auto core = [self gmDeviceCore];
-    if (!core || !self.isReady) return nil;
-    gm::native::mtl::FxScalerConfig cfg{};
-    std::string err;
-    if (!read_fx_config_from_desc(descriptor, false, cfg, err)) return nil;
-    auto bundle = get_fsr3_bundle(err);
-    if (!bundle) return nil;
-    return [[GarnetNativeFXTemporalScaler alloc] initWithCore:core
-                                                       device:self
-                                                       bundle:bundle
-                                                       config:cfg
-                                                        error:nil];
+    if (@available(macOS 26.0, *))
+        return [self gmFXAvailable] ? [[GarnetNativeFXTemporalScaler alloc] initWithDevice:self descriptor:descriptor] : nil;
+    return nil;
 }
-
 - (nullable id)newFrameInterpolatorWithDescriptor:(id)descriptor {
-    auto core = [self gmDeviceCore];
-    if (!core || !self.isReady) return nil;
-    gm::native::mtl::FxScalerConfig cfg{};
-    std::string err;
-    if (!read_fx_config_from_desc(descriptor, true, cfg, err)) return nil;
-    auto bundle = get_fsr3_bundle(err);
-    if (!bundle) return nil;
-    return [[GarnetNativeFXFrameInterpolator alloc] initWithCore:core
-                                                          device:self
-                                                          bundle:bundle
-                                                          config:cfg
-                                                           error:nil];
+    if (@available(macOS 26.0, *))
+        return [self gmFXAvailable] ? [[GarnetNativeFXFrameInterpolator alloc] initWithDevice:self descriptor:descriptor] : nil;
+    return nil;
+}
+- (nullable id)newTemporalDenoisedScalerWithDescriptor:(id)descriptor {
+    if (@available(macOS 26.0, *))
+        return [self gmFXAvailable] ? [[GarnetNativeFXDenoisedScaler alloc] initWithDevice:self descriptor:descriptor] : nil;
+    return nil;
+}
+- (nullable id)gmNewMetal4TemporalScalerWithDescriptor:(id)descriptor {
+    if (@available(macOS 26.0, *))
+        return [self gmFXAvailable] ? [[GarnetNativeMTL4FXTemporalScaler alloc] initWithDevice:self descriptor:descriptor] : nil;
+    return nil;
+}
+- (nullable id)gmNewMetal4FrameInterpolatorWithDescriptor:(id)descriptor {
+    if (@available(macOS 26.0, *))
+        return [self gmFXAvailable] ? [[GarnetNativeMTL4FXFrameInterpolator alloc] initWithDevice:self descriptor:descriptor] : nil;
+    return nil;
+}
+- (nullable id)gmNewMetal4TemporalDenoisedScalerWithDescriptor:(id)descriptor {
+    if (@available(macOS 26.0, *))
+        return [self gmFXAvailable] ? [[GarnetNativeMTL4FXDenoisedScaler alloc] initWithDevice:self descriptor:descriptor] : nil;
+    return nil;
 }
 
 @end

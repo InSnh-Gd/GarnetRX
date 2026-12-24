@@ -183,7 +183,7 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
     _hazardTrackingMode = static_cast<MTLHazardTrackingMode>(vhd.hazard_tracking_mode);
     _resourceOptions = hd.resourceOptions;
     _type = static_cast<MTLHeapType>(vhd.type);
-    _logicalSize = static_cast<NSUInteger>(_bo.size);
+    _logicalSize = hd.size;
     _sparsePageSizeBytes = vhd.sparse_page_size_bytes;
     _sparseTotalPages = (_sparsePageSizeBytes > 0u)
                             ? static_cast<uint32_t>(_bo.size / _sparsePageSizeBytes)
@@ -214,7 +214,7 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
     }
     return static_cast<NSUInteger>(_alloc.used_size());
 }
-- (NSUInteger)currentAllocatedSize { return static_cast<NSUInteger>(_alloc.current_allocated_size()); }
+- (NSUInteger)currentAllocatedSize { return self.size; }
 
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
     if (_type == static_cast<MTLHeapType>(gm::native::mtl::MtlHeapType::Sparse)) {

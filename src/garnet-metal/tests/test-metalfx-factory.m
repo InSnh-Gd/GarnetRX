@@ -1,3 +1,4 @@
+#include <math.h>
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -45,6 +46,40 @@ static void fx_finish(id<MTLCommandBuffer> command) {
     [command commit];
     assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
     assert(command.status == MTLCommandBufferStatusCompleted);
+}
+
+static float fx_half(uint16_t h) {
+    const int exponent = (h >> 10) & 31;
+    const float value = exponent ? ldexpf((float)((h & 1023) + 1024), exponent - 25) : ldexpf((float)(h & 1023), -24);
+    return exponent == 31 ? NAN : ((h & 0x8000) ? -value : value);
+}
+
+/* The inputs are one flat, static color, so every effect has to return that color away from the edges. */
+static void fx_expect_flat(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLTexture> texture, const char *name,
+                           float red, float green, float blue) {
+    const NSUInteger width = texture.width, height = texture.height, row = width * 8;
+    id<MTLBuffer> pixels = [device newBufferWithLength:row * height options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(width, height, 1) toBuffer:pixels destinationOffset:0
+   destinationBytesPerRow:row destinationBytesPerImage:row * height];
+    [blit endEncoding];
+    fx_finish(command);
+    const float want[3] = {red, green, blue};
+    const uint16_t *data = pixels.contents;
+    float worst = 0;
+    for (NSUInteger y = 16; y + 16 < height; ++y)
+        for (NSUInteger x = 16; x + 16 < width; ++x)
+            for (int c = 0; c < 3; ++c) {
+                const float error = fabsf(fx_half(data[(y * width + x) * 4 + c]) - want[c]);
+                if (!(error <= worst)) worst = isnan(error) ? INFINITY : error;
+            }
+    const uint16_t *mid = data + (height / 2 * width + width / 2) * 4;
+    printf("MTL4FX_OUTPUT %s center=%.3f,%.3f,%.3f worst_error=%.4f\n", name, fx_half(mid[0]), fx_half(mid[1]),
+           fx_half(mid[2]), worst);
+    fflush(stdout);
+    assert(worst < 0.03f);
 }
 
 static void verify_presentation(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
@@ -261,7 +296,11 @@ static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     id<MTL4CommandBuffer> batch[1] = {m4Cmd};
     [m4Queue commit:batch count:1 options:opts];
     assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0);
+    if (fbErr) fprintf(stderr, "%s\n", fbErr.localizedDescription.UTF8String);
     assert(!fbErr);
+    fx_expect_flat(device, initQueue, denoisedOut, "denoised_scaler", 0.3f, 0.5f, 0.7f);
+    fx_expect_flat(device, initQueue, upscaled, "temporal_scaler", 0.3f, 0.5f, 0.7f);
+    fx_expect_flat(device, initQueue, interpOut, "frame_interpolator", 0.3f, 0.5f, 0.7f);
 }
 
 static void verify_factories(id<MTLDevice> device, BOOL metal4) API_AVAILABLE(macos(26.0)) {

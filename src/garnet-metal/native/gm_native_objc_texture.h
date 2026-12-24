@@ -14,6 +14,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 
+#include "gm_native_copy_pure.h"
 #include "gm_native_iosurface.h"
 #include "gm_native_mtl_gfx_state.h"
 #include "gm_native_objc_objects.h"
@@ -56,6 +57,8 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, readonly) NSUInteger gmRootLevel;
 @property (nonatomic, readonly) NSUInteger gmRootSlice;
 @property (nonatomic, readonly) GarnetNativeTexture *gmRootTexture;
+/* For views the driver binds itself: Metal's mipmap generation does not depend on usage flags. */
+- (void)gmAllowShaderAccess;
 @property (nonatomic, readonly, nullable) IOSurfaceRef iosurface;
 @property (nonatomic, readonly) NSUInteger iosurfacePlane;
 @property (nonatomic, readonly, nullable) id buffer;
@@ -189,6 +192,8 @@ __attribute__((visibility("hidden")))
                                 error:(NSError * _Nullable * _Nullable)error;
 
 - (void)gmCopySqImgSamp:(uint32_t *)outDesc4;
+/* Same sampler with no device, kept by the core for the lifetime of its resource ID. */
+- (GarnetNativeSamplerState *)gmStandIn;
 
 /* This sampler with other LOD limits (MTL setSamplerState:lodMinClamp:...); bias nil keeps its own. */
 - (nullable GarnetNativeSamplerState *)gmVariantWithLodMin:(float)lodMin max:(float)lodMax
@@ -212,13 +217,19 @@ __attribute__((visibility("hidden")))
 
 namespace gm::native::mtl {
 
-NSError * _Nullable submit_image_copy(GarnetDeviceCore &core,
-                                       GarnetNativeTexture * _Nullable src, MTLOrigin srcOrigin,
-                                       NSUInteger srcLevel,
-                                       GarnetNativeTexture * _Nullable dst, MTLOrigin dstOrigin,
-                                       NSUInteger dstLevel,
-                                       MTLSize size, uint64_t bufferVA, uint64_t pitch,
-                                       NSUInteger srcSlice = 0u, NSUInteger dstSlice = 0u);
+/* One side of an image copy: a level and slice of a texture, or memory. x and y are
+ * elements (blocks); z is the depth slice of a 3D texture. */
+struct CopyEnd {
+    GarnetNativeTexture * _Nullable texture = nil;
+    NSUInteger level = 0, slice = 0;
+    uint32_t x = 0, y = 0, z = 0;
+    copy::MemRegion mem;
+};
+
+/* Compute copy of `extent` elements of `bpe` bytes; at least one side is a tiled texture.
+ * Multisampled textures copy all samples, only between themselves. */
+NSError * _Nullable submit_image_copy(GarnetDeviceCore &core, const CopyEnd &src, const CopyEnd &dst,
+                                       const copy::Extent &extent, uint32_t bpe);
 
 /* Texture<->buffer and texture<->texture blit recorders (invoked by BlitCommandEncoder). */
 void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,

@@ -12,6 +12,7 @@
  */
 #import "gm_native_objc_reflection.h"
 #import "gm_native_objc_shell.h"
+#include "../../garnet-fx/garnet_fx_config_pure.h"
 #import "gm_native_objc_fx.h"
 #import <objc/message.h>
 #import "gm_native_objc_binary_archive.h"
@@ -285,6 +286,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
                   static_cast<uint64_t>(prof.num_cu);
     _core = std::move(core);
     _ready = YES;
+    gm_native_fx_install_hooks();
     return self;
 }
 
@@ -380,6 +382,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
         _core && _ready && [GarnetNativeRtBundleRuntime hasValidBundleForCore:_core]);
     caps.fx_ready = caps.compute_ready && [self supportsMetalFXTemporalScaler] &&
                     [self supportsMetalFXFrameInterpolator];
+    caps.metal4_disabled = garnet_fx_cfg_is_false(std::getenv("GARNET_METAL4"));
     caps.wmma_ready = caps.compute_ready &&
                       gm::native::native_ai_wmma_enabled(isWs, std::getenv("GARNET_MLX_WMMA"));
     return caps;

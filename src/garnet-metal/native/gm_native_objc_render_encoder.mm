@@ -1446,6 +1446,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     d.ampCount = _ampCount ? _ampCount : 1u;
     if (d.ampCount > 1u) {
         std::memcpy(d.ampMappings, _ampMappings, d.ampCount * sizeof(_ampMappings[0]));
+    }
+    if (d.ampCount > 1u || _viewportCount > 1u || _scissorCount > 1u) {
         d.extraViewports = _pools->vpPool.begin_slice();
         for (uint32_t vi = 0u; vi < _viewportCount; ++vi) {
             _pools->vpPool.push(_viewports[vi], d.extraViewports);
@@ -2786,6 +2788,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     call.has_viewport = (dirty & gm::native::kRenderDirtyViewport) != 0u;
                     call.scissor = effSc;
                     call.has_scissor = (dirty & gm::native::kRenderDirtyScissor) != 0u;
+                    if (ampLoop == 1u) {
+                        for (uint32_t vi = 1u; vi < std::max(vpCount, scCount); ++vi) {
+                            call.more_viewports.push_back(vi < vpCount ? vpSlice[vi] : effVp);
+                            call.more_scissors.push_back(vi < scCount ? scSlice[vi] : effSc);
+                        }
+                    }
                     call.raster = rd.raster;
                     call.has_raster = (dirty & gm::native::kRenderDirtyRaster) != 0u;
                     call.depth_stencil = rd.depthStencil;

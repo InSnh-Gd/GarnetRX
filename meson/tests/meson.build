@@ -733,6 +733,19 @@ native_m3_ai_fx_test = executable(
 )
 test('native-m3-ai-fx', native_m3_ai_fx_test, suite: ['host', 'metal', 'native'])
 
+native_fx_pure_test = executable(
+  'garnet-native-fx-pure-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_fx_pure.cpp',
+    '../../src/garnet-metal/native/gm_native_nir_bundle.cpp',
+    '../../src/garnet-metal/native/gm_native_fsr3_layout.cpp',
+  ),
+  include_directories: [inc_garnet_metal, inc_emu_rdna4],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('native-fx-pure', native_fx_pure_test, suite: ['host', 'metal', 'native'])
+
 native_m3_counters_test = executable(
   'garnet-native-m3-counters-test',
   files(
@@ -903,6 +916,15 @@ native_w1_blit_clear_test = executable(
   link_args: garnet_host_test_link_args,
 )
 test('native-w1-blit-clear', native_w1_blit_clear_test, suite: ['host', 'metal', 'native'])
+
+native_copy_plan_test = executable(
+  'garnet-native-copy-plan-test',
+  files('../../src/garnet-metal/tests/test_native_copy_plan.cpp'),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('native-copy-plan', native_copy_plan_test, suite: ['host', 'metal', 'native'])
 
 native_w2_hiz_test = executable(
   'garnet-native-w2-hiz-test',

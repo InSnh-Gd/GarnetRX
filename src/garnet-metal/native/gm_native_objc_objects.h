@@ -28,6 +28,7 @@
 #include "gm_native_render_arena.h"
 #include "gm_native_surface.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -92,12 +93,17 @@ struct GarnetDeviceCore {
     // Per-device weak image IDs never extend the lifetime of a bound resource.
     std::mutex imageMutex;
     NSMapTable<NSNumber *, id> * _Nullable images = nil;
+    /* Samplers have no useResource, so argument memory may name one whose object is gone. Equal
+     * samplers share a slot, and a slot keeps its descriptor (and a stand-in object) for good. */
+    std::map<std::array<uint32_t, 4>, uint64_t> samplerIds;
+    NSMutableDictionary<NSNumber *, id> * _Nullable samplerObjects = nil;
     ResourceHeap resourceHeap;
     std::mutex bufferMutex;
     std::map<uint64_t, BufferEntry> buffers;
     std::unique_ptr<gm::native::NativeComputeRunner> runner;
     std::mutex runnerMutex;
-    NativeCompiledKernel imageUpload, imageReadback, imageCopy;
+    /* Image copy kernels by variant, built on first use; guarded by runnerMutex. */
+    std::map<uint32_t, NativeCompiledKernel> imageCopyKernels;
     std::unique_ptr<gm::native::NativeGfxRunner> gfxRunner;
     std::mutex gfxMutex;
     std::unordered_map<uint64_t, CachedMetaGfxPipeline> metaClearCache;
@@ -393,6 +399,8 @@ __attribute__((visibility("hidden")))
 - (GarnetNativeFunction *)gmFunction;
 - (const std::shared_ptr<const gm::native::NativeKernelBindings> &)gmBindings;
 - (BOOL)gmMatchesMlxWmma:(gm::native::NativeWmmaKernelMatch &)outMatch;
+/* Dispatches of these pipelines have all their addresses checked before submission. */
+- (BOOL)gmChecksAddresses;
 
 @end
 

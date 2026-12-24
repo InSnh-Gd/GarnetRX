@@ -553,6 +553,7 @@ struct SlotBinding {
         }
     }
     if (!bindings->needs_table()) return nil;
+    const bool checked = [_pipeline gmChecksAddresses];
 
     auto core = [_cmdBuf gmCore];
     mtl::ComputeImageTable table;
@@ -571,6 +572,11 @@ struct SlotBinding {
     for (const auto &image : bindings->images) {
         id object = _textures[image.slot];
         const bool bufferView = object && [(id<MTLTexture>)object textureType] == MTLTextureTypeTextureBuffer;
+        /* Driver kernels always bind a live 2D image; the null descriptor is only for Metal kernels. */
+        if (checked && (![object isKindOfClass:GarnetNativeTexture.class] ||
+                        [(id<MTLTexture>)object textureType] != MTLTextureType2D ||
+                        [(id<MTLTexture>)object sampleCount] != 1 || [(id<MTLTexture>)object isAliasable]))
+            return make_native_objc_error(5, [NSString stringWithFormat:@"missing or incompatible texture %u", image.slot]);
         uint32_t desc[8] = {0u, 0u, 0u, 0x80000000u}; /* reads zero, drops writes */
         /* V# and T# are different descriptors; a mismatched object must not reach the shader. */
         if (object && bufferView == (image.dim == NativeKernelBindings::kDimBuffer)) {
@@ -591,6 +597,8 @@ struct SlotBinding {
                 if (![tex gmBuildSqImgRsrc:desc error:&error])
                     return error ?: make_native_objc_error(4, @"invalid compute texture descriptor");
                 item.textures.push_back(tex);
+                if (checked)
+                    item.addressCheck.images.push_back({image.slot, [tex gmBaseGpuVA], [tex gmAllocationSize]});
                 if (image.access & 2u) item.writtenTextures.push_back(tex);
             }
         }
@@ -614,6 +622,20 @@ struct SlotBinding {
     if (![_cmdBuf gmAllocateTransientBytes:table.bytes length:sizeof(table.bytes)
                                   outGpuVA:item.imageTableVA outCpuPtr:&tableCpu error:&error])
         return error ?: make_native_objc_error(4, @"image table allocation failed");
+    if (checked) {
+        auto &check = item.addressCheck;
+        check.label = _pipeline.label.UTF8String ?: "unnamed kernel";
+        check.table = static_cast<const uint8_t *>(tableCpu);
+        check.table_va = item.imageTableVA;
+        check.table_bytes = sizeof(table.bytes);
+        const uint32_t used = resources.bufferReadOnlyMask | resources.bufferWriteMask;
+        for (uint32_t i = 0u; i < 31u; ++i) {
+            if (!(used & (1u << i))) continue;
+            const bool bound = i < _maxBoundSlotPlusOne;
+            check.buffers.push_back({i, bound ? _slots[i].effectiveVA : 0ull,
+                                     bound ? _slots[i].length - _slots[i].offset : 0ull});
+        }
+    }
     /* Dispatch sizes known only at submit are written into the table then. */
     item.imageTableCpu = const_cast<uint8_t *>(static_cast<const uint8_t *>(tableCpu));
     if (item.indirectThreads && !item.imageTableCpu)
@@ -1408,8 +1430,8 @@ struct SlotBinding {
      destinationOrigin:(MTLOrigin)destinationOrigin
                 options:(MTLBlitOption)options {
     if (_ended) return;
-    if (options || gm::native::mtl::has_stencil_aspect(destinationTexture)) {
-        gm::native::mtl::record_stencil_buffer_copy(
+    if (options || gm::native::mtl::has_depth_stencil_aspect(destinationTexture)) {
+        gm::native::mtl::record_depth_stencil_buffer_copy(
             _cmdBuf, true, sourceBuffer, sourceOffset, sourceBytesPerRow, sourceBytesPerImage,
             destinationTexture, destinationSlice, destinationLevel, destinationOrigin, sourceSize, options);
         return;
@@ -1445,8 +1467,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                 options:(MTLBlitOption)options {
     if (_ended) return;
-    if (options || gm::native::mtl::has_stencil_aspect(sourceTexture)) {
-        gm::native::mtl::record_stencil_buffer_copy(
+    if (options || gm::native::mtl::has_depth_stencil_aspect(sourceTexture)) {
+        gm::native::mtl::record_depth_stencil_buffer_copy(
             _cmdBuf, false, destinationBuffer, destinationOffset, destinationBytesPerRow, destinationBytesPerImage,
             sourceTexture, sourceSlice, sourceLevel, sourceOrigin, sourceSize, options);
         return;
@@ -1467,10 +1489,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin {
     if (_ended) return;
-    if (gm::native::mtl::has_stencil_aspect(sourceTexture) ||
-        gm::native::mtl::has_stencil_aspect(destinationTexture)) {
-        gm::native::mtl::record_stencil_texture_copy(_cmdBuf, sourceTexture, sourceSlice, sourceLevel, sourceOrigin,
-            destinationTexture, destinationSlice, destinationLevel, destinationOrigin, sourceSize);
+    if (gm::native::mtl::has_depth_stencil_aspect(sourceTexture) ||
+        gm::native::mtl::has_depth_stencil_aspect(destinationTexture)) {
+        gm::native::mtl::record_depth_stencil_texture_copy(_cmdBuf, sourceTexture, sourceSlice, sourceLevel,
+            sourceOrigin, destinationTexture, destinationSlice, destinationLevel, destinationOrigin, sourceSize,
+            MTLBlitOptionNone);
         return;
     }
     gm::native::mtl::record_blit_tex_to_tex(

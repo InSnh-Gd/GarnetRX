@@ -1109,6 +1109,10 @@ MtlStatus validate_sampler_desc(const SamplerDescInput &in, std::string &out_err
         out_error = "invalid sampler compareFunction";
         return MtlStatus::InvalidArgument;
     }
+    if (std::isnan(in.lod_bias) || in.reduction_mode > 2u) {
+        out_error = "invalid sampler lodBias or reductionMode";
+        return MtlStatus::InvalidArgument;
+    }
     if (in.border_color > 2u) {
         out_error = "invalid sampler borderColor";
         return MtlStatus::InvalidArgument;
@@ -1118,10 +1122,10 @@ MtlStatus validate_sampler_desc(const SamplerDescInput &in, std::string &out_err
             out_error = "unnormalized sampler coordinates forbid mip filtering";
             return MtlStatus::InvalidArgument;
         }
-        auto valid_unnorm_addr = [](uint32_t m) { return m == 0u || m == 4u; }; /* ClampToEdge / ClampToZero */
+        auto valid_unnorm_addr = [](uint32_t m) { return m == 0u || m == 4u || m == 5u; }; /* the clamp modes */
         if (!valid_unnorm_addr(in.s_address_mode) || !valid_unnorm_addr(in.t_address_mode) ||
             !valid_unnorm_addr(in.r_address_mode)) {
-            out_error = "unnormalized sampler coordinates require ClampToEdge or ClampToZero";
+            out_error = "unnormalized sampler coordinates require a clamp address mode";
             return MtlStatus::InvalidArgument;
         }
     }

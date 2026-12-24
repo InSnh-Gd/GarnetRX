@@ -720,12 +720,56 @@ bool NativeSurfaceContext::build_image_descriptor(const NativeSurfaceLayout &lay
     const bool enable_dcc = layout.gfx12_dcc_enabled && view.allow_dcc && !is_stencil_view;
     ts.dcc_enabled = enable_dcc ? 1u : 0u;
 
+    /* A raw view of a block-compressed surface addresses blocks. The hardware minifies the
+     * level 0 block count, which can come out one short of the real level; addrlib then gives
+     * a view rebased on that level (the RADV approach). */
+    struct ac_surf_nbc_view nbc = {};
+    if (base_fmt->is_compressed && !view_fmt->is_compressed) {
+        if (view_fmt->bpe != base_fmt->bpe || level_count != 1u) {
+            out_error = "a raw view of a compressed surface needs one level and the block size";
+            return false;
+        }
+        const auto blocks = [](uint32_t v, uint32_t b) { return (v + b - 1u) / b; };
+        const uint32_t lw = blocks(std::max(1u, layout.desc.width >> view.first_level), base_fmt->blk_w);
+        const uint32_t lh = blocks(std::max(1u, layout.desc.height >> view.first_level), base_fmt->blk_h);
+        ts.width = std::clamp<uint32_t>(lw << view.first_level, blocks(layout.desc.width, base_fmt->blk_w),
+                                        surf->u.gfx9.base_mip_width);
+        ts.height = std::clamp<uint32_t>(lh << view.first_level, blocks(layout.desc.height, base_fmt->blk_h),
+                                         surf->u.gfx9.base_mip_height);
+        if ((std::max(1u, static_cast<uint32_t>(ts.width) >> view.first_level) < lw ||
+             std::max(1u, static_cast<uint32_t>(ts.height) >> view.first_level) < lh) &&
+            layer_count == 1u) {
+            ac_surf_info info{};
+            info.width = layout.desc.width;
+            info.height = layout.desc.height;
+            info.depth = effective_view_type == TextureType::Tex3D ? layout.desc.depth : 1u;
+            info.levels = static_cast<uint8_t>(total_levels);
+            info.array_size = static_cast<uint16_t>(effective_view_type == TextureType::Tex3D ? 1u : total_layers);
+            info.samples = info.storage_samples = 1;
+            ac_surface_compute_nbc_view(impl_->addrlib, &impl_->info, surf, &info, view.first_level,
+                                        view.first_layer, &nbc);
+            if (!nbc.valid) {
+                out_error = "no block view for this compressed mip level";
+                return false;
+            }
+            ts.width = nbc.width;
+            ts.height = nbc.height;
+            ts.first_level = ts.last_level = nbc.level;
+            if (effective_view_type != TextureType::Tex3D) {
+                ts.first_layer = ts.last_layer = 0;
+                ts.depth = 0;
+            }
+            ts.gfx10.nbc_view = &nbc;
+        }
+    }
+
     std::memset(out_desc, 0, 8u * sizeof(uint32_t));
     ac_build_texture_descriptor(&impl_->info, &ts, out_desc);
 
     struct ac_mutable_tex_state ms = {};
     ms.surf = surf;
     ms.va = gpu_va;
+    ms.gfx10.nbc_view = nbc.valid ? &nbc : nullptr;
     ms.is_stencil = is_stencil_view ? 1u : 0u;
     ms.dcc_enabled = enable_dcc ? 1u : 0u;
     ms.gfx10.write_compress_enable = (enable_dcc && view.write_compress_enable) ? 1u : 0u;
@@ -755,7 +799,7 @@ bool NativeSurfaceContext::build_sampler_descriptor(const NativeSamplerDesc &des
     ss.unnormalized_coords = desc.normalized_coords ? 0u : 1u;
     ss.cube_wrap = 1u;
     ss.trunc_coord = 0u;
-    ss.filter_mode = 0u; /* Standard weighted average */
+    ss.filter_mode = static_cast<uint32_t>(desc.reduction_mode); /* blend, min, max */
     ss.mag_filter = map_xy_filter(desc.mag_filter, use_aniso);
     ss.min_filter = map_xy_filter(desc.min_filter, use_aniso);
     ss.mip_filter = map_mip_filter(desc.mip_filter);

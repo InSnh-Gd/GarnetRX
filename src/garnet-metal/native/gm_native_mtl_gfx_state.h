@@ -356,6 +356,8 @@ struct SamplerDescInput {
     uint32_t compare_function  = 0u;
     uint32_t border_color      = 0u;
     bool     normalized_coords = true;
+    float    lod_bias          = 0.0f;
+    uint32_t reduction_mode    = 0u;
 };
 
 MtlStatus validate_sampler_desc(const SamplerDescInput &in, std::string &out_error);
