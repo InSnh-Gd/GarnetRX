@@ -524,6 +524,8 @@ __attribute__((visibility("hidden")))
 - (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore;
 - (void)gmRecordEncodeError:(NSError *)error;
 - (void)gmRetainInFlight:(id)obj;
+/* Before commit: order, events and completion then follow `queue`. */
+- (void)gmMoveToQueue:(GarnetNativeCommandQueue *)queue;
 - (BOOL)gmRetainResidencySnapshot:(NSArray *)snapshot;
 - (void)gmAppendExternalBatch:(NSError * _Nullable (^)(void))block;
 - (void)gmAppendRenderPassBatch:(NSError * _Nullable (^)(const gm::native::mtl::RenderPassSubmitCtx &,

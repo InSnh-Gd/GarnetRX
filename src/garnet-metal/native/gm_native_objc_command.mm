@@ -219,6 +219,140 @@ struct ExecBatch {
 
 inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
 
+/* One IB holds this many regions; a dispatch with partial threadgroups can take eight. */
+inline constexpr size_t kMaxRegionsPerComputeIb = 256u;
+
+/* Joins `items` to the compute batch before them, or starts one. */
+static void append_compute_items(std::vector<ExecBatch> &out, std::vector<ComputeDispatchItem> &&items) {
+    size_t last = out.size();
+    while (last && out[last - 1u].kind == ExecBatchKind::SignalFence) --last;
+    if (!last || out[last - 1u].kind != ExecBatchKind::Compute) {
+        out.emplace_back().kind = ExecBatchKind::Compute;
+        last = out.size();
+    }
+    if (!items.empty()) items.front().barrierBefore = true;
+    auto &to = out[last - 1u].dispatches;
+    std::move(items.begin(), items.end(), std::back_inserter(to));
+}
+
+static ComputeDispatchItem blit_item(const NativeCompiledKernel &kernel, uint64_t size) {
+    ComputeDispatchItem item;
+    item.hasPrebuiltKernel = true;
+    item.prebuiltKernel = kernel;
+    item.local[0] = 64u;
+    item.groups[0] = gm_native_compute_blit_groups_x(size);
+    return item;
+}
+
+/* The SDMA engine cannot wait for the others on the GPU, so changing between them stalls the CPU.
+ * Buffer copies and fills only stay on it when the queue does nothing else, or when they are
+ * small; the rest become dispatches of the neighbouring compute work. Then splits what does not
+ * fit into one IB. */
+static NSError *plan_compute_batches(GarnetDeviceCore &core, const QueueEngineState &state,
+                                     std::vector<ExecBatch> &work) {
+    auto cfg = gm_native_compute_blit_config_from_env(std::getenv("GARNET_NATIVE_COMPUTE_BLIT"),
+                                                      std::getenv("GARNET_NATIVE_COMPUTE_BLIT_MIN_BYTES"));
+    bool mixed = state.last_compute_seq || state.last_gfx_seq || state.last_gfx_tl_val;
+    for (const auto &b : work)
+        mixed |= b.kind == ExecBatchKind::Compute || b.kind == ExecBatchKind::RenderPass;
+    if (mixed) cfg.min_bytes = 0ull;
+
+    const auto kernel = [&](bool fill, std::string &err) {
+        std::lock_guard<std::mutex> lock(core.runnerMutex);
+        return ensure_meta_buffer_blit_kernel_locked(core, fill, err);
+    };
+    const auto range = [](GarnetNativeBuffer *buf, uint64_t va, uint64_t size, uint32_t access) {
+        const uint64_t base = buf && [buf gmBaseGpuVA] <= va ? [buf gmBaseGpuVA] : va;
+        return gm_native_bo_access_t{base, va - base, size, access};
+    };
+    std::vector<ExecBatch> out;
+    out.reserve(work.size());
+    for (auto &batch : work) {
+        if (batch.kind == ExecBatchKind::Compute) {
+            append_compute_items(out, std::move(batch.dispatches));
+            continue;
+        }
+        const bool copy = batch.kind == ExecBatchKind::BlitCopy;
+        if (!copy && batch.kind != ExecBatchKind::BlitFill) {
+            out.push_back(std::move(batch));
+            continue;
+        }
+        const size_t count = copy ? batch.copies.size() : batch.fills.size();
+        const auto compute = [&](size_t i) {
+            return copy ? batch.copies[i].sparse ||
+                              gm_native_blit_use_compute_copy(&cfg, batch.copies[i].srcVA, batch.copies[i].dstVA,
+                                                              batch.copies[i].size)
+                        : batch.fills[i].sparse ||
+                              gm_native_blit_use_compute_fill(&cfg, batch.fills[i].dstVA, batch.fills[i].size);
+        };
+        for (size_t first = 0u, end; first < count; first = end) {
+            const bool dispatch = compute(first);
+            for (end = first + 1u; end < count && compute(end) == dispatch;) ++end;
+            if (!dispatch) {
+                auto &rest = out.emplace_back();
+                rest.kind = batch.kind;
+                if (copy) rest.copies.assign(batch.copies.begin() + first, batch.copies.begin() + end);
+                else rest.fills.assign(batch.fills.begin() + first, batch.fills.begin() + end);
+                continue;
+            }
+            std::string err;
+            const NativeCompiledKernel *k = kernel(!copy, err);
+            if (!k) return make_native_objc_error(4, [NSString stringWithUTF8String:err.c_str()]);
+            std::vector<ComputeDispatchItem> items;
+            items.reserve(end - first);
+            for (size_t i = first; i < end; ++i) {
+                if (copy) {
+                    const auto &c = batch.copies[i];
+                    auto &item = items.emplace_back(blit_item(*k, c.size));
+                    item.rawUserSgprs = 6u;
+                    gm_native_compute_blit_pack_copy_sgprs(c.srcVA, c.dstVA, c.size, item.rawUserData);
+                    item.bufferRanges = {range(c.srcBuf, c.srcVA, c.size, GM_NATIVE_HAZARD_ACCESS_READ),
+                                         range(c.dstBuf, c.dstVA, c.size, GM_NATIVE_HAZARD_ACCESS_WRITE)};
+                    if (c.srcBuf) item.retainedBuffers.push_back(c.srcBuf);
+                    if (c.dstBuf) item.retainedBuffers.push_back(c.dstBuf);
+                } else {
+                    const auto &f = batch.fills[i];
+                    auto &item = items.emplace_back(blit_item(*k, f.size));
+                    item.rawUserSgprs = 5u;
+                    gm_native_compute_blit_pack_fill_sgprs(f.dstVA, f.size, f.value, item.rawUserData);
+                    item.bufferRanges = {range(f.dstBuf, f.dstVA, f.size, GM_NATIVE_HAZARD_ACCESS_WRITE)};
+                    if (f.dstBuf) item.retainedBuffers.push_back(f.dstBuf);
+                }
+            }
+            append_compute_items(out, std::move(items));
+        }
+    }
+
+    work.clear();
+    bool sampled = false;
+    for (auto &batch : out) {
+        /* Timestamps are written by a compute IB, an empty one if there is none next to them. */
+        const bool sample = batch.kind == ExecBatchKind::SampleTimestamp;
+        if (sample && !batch.tsDstGpuVA) continue;
+        if (sampled && !sample && batch.kind != ExecBatchKind::Compute)
+            work.emplace_back().kind = ExecBatchKind::Compute;
+        sampled = sample && (sampled || work.empty() || work.back().kind != ExecBatchKind::Compute);
+        size_t regions = 0u, first = 0u;
+        auto &items = batch.dispatches;
+        const auto split = [&](size_t end) {
+            auto &part = work.emplace_back();
+            part.kind = ExecBatchKind::Compute;
+            std::move(items.begin() + first, items.begin() + end, std::back_inserter(part.dispatches));
+            first = end;
+            regions = 0u;
+        };
+        for (size_t i = 0u; i < items.size(); ++i) {
+            const size_t cost = items[i].useDispatchThreads || items[i].indirectThreads ? 8u : 1u;
+            if (regions + cost > kMaxRegionsPerComputeIb) split(i);
+            regions += cost;
+        }
+        if (first) split(items.size());
+        else work.push_back(std::move(batch));
+    }
+    if (sampled) work.emplace_back().kind = ExecBatchKind::Compute;
+    return nil;
+}
+
 } // namespace gm::native::mtl
 
 /* Live command buffers, for the MTLResourceSPI completion queries. Lock order:
@@ -1071,12 +1205,11 @@ static const void *gm_resource_root(id obj) {
                              dstGpuVA:(uint64_t)dstGpuVA
                                 invL2:(BOOL)invL2 {
     /* Caller holds _stateMutex. */
-    if (_committed || !sampleBuffer ||
-        ![sampleBuffer isKindOfClass:[GarnetNativeCounterSampleBuffer class]] ||
-        dstGpuVA == 0ull) {
+    if (_committed || dstGpuVA == 0ull ||
+        (sampleBuffer && ![sampleBuffer isKindOfClass:[GarnetNativeCounterSampleBuffer class]])) {
         return;
     }
-    _inFlightRetainedObjects.push_back(sampleBuffer);
+    if (sampleBuffer) _inFlightRetainedObjects.push_back(sampleBuffer);
     gm::native::mtl::ExecBatch batch;
     batch.kind = gm::native::mtl::ExecBatchKind::SampleTimestamp;
     batch.counterBuffer = static_cast<GarnetNativeCounterSampleBuffer *>(sampleBuffer);
@@ -1400,6 +1533,11 @@ static const void *gm_resource_root(id obj) {
 - (uint32_t)gmWmmaDispatchCount {
     std::lock_guard<std::mutex> lock(_stateMutex);
     return _wmmaDispatchCount;
+}
+
+- (void)gmMoveToQueue:(GarnetNativeCommandQueue *)queue {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (!_committed) _commandQueue = queue;
 }
 
 - (void)gmMarkRetirementUnconfirmed {
@@ -1818,6 +1956,12 @@ static const void *gm_resource_root(id obj) {
         return nil;
     };
 
+    if (NSError *failure = gm::native::mtl::plan_compute_batches(
+            *_core, queue ? [queue gmEngineStateSnapshot] : gm::native::QueueEngineState{}, work)) {
+        poisonAllRemaining(0u, failure);
+        return failure;
+    }
+
     for (size_t batchIdx = 0; batchIdx < work.size(); ++batchIdx) {
         const auto &batch = work[batchIdx];
         if (batch.kind == gm::native::mtl::ExecBatchKind::Compute ||
@@ -1861,6 +2005,15 @@ static const void *gm_resource_root(id obj) {
         if (batch.kind == gm::native::mtl::ExecBatchKind::SignalEvent) {
             if (batch.event) {
                 retainObj(batch.event);
+                if (outPending.tickets.empty() && queue) {
+                    /* It also follows what earlier command buffers of the queue left running. */
+                    const auto busy = [queue gmEngineStateSnapshot];
+                    using Engine = gm::native::PendingGpuEngine;
+                    if (busy.last_compute_seq) outPending.tickets.push_back({Engine::Compute, busy.last_compute_seq, 0ull});
+                    if (busy.last_sdma_seq) outPending.tickets.push_back({Engine::Sdma, busy.last_sdma_seq, 0ull});
+                    if (busy.last_gfx_seq || busy.last_gfx_comp_seq)
+                        outPending.tickets.push_back({Engine::Gfx, busy.last_gfx_seq, busy.last_gfx_comp_seq});
+                }
                 if (outPending.tickets.empty()) {
                     if (NSError *he = flushPendingHostWaits()) {
                         poisonAllRemaining(batchIdx, he);
@@ -1897,7 +2050,9 @@ static const void *gm_resource_root(id obj) {
                 poisonAllRemaining(batchIdx, ie);
                 return ie;
             }
-            if (batch.dispatches.empty()) continue;
+            const bool samplesFollow = batchIdx + 1u < work.size() &&
+                work[batchIdx + 1u].kind == gm::native::mtl::ExecBatchKind::SampleTimestamp;
+            if (batch.dispatches.empty() && pendingBeforeCompute.empty() && !samplesFollow) continue;
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);
                 return he;
@@ -1977,6 +2132,7 @@ static const void *gm_resource_root(id obj) {
                 }
                 if (item.hasPrebuiltKernel) {
                     kernels[i] = item.prebuiltKernel;
+                    for (GarnetNativeTexture *tex : item.writtenTextures) [tex gmInvalidateHiZ];
                     continue;
                 }
                 NSError *compErr = nil;
@@ -2022,6 +2178,9 @@ static const void *gm_resource_root(id obj) {
                 spec.dispatch_threads[1] = item.grid[1];
                 spec.dispatch_threads[2] = item.grid[2];
                 spec.custom_stage_table_va = item.imageTableVA;
+                spec.use_raw_user_data = item.rawUserSgprs != 0u;
+                spec.raw_num_user_sgprs = item.rawUserSgprs;
+                std::copy(std::begin(item.rawUserData), std::end(item.rawUserData), spec.raw_user_data);
                 spec.address_check = item.addressCheck;
                 spec.barrier_before = item.barrierBefore;
                 spec.is_indirect = item.indirectVA != 0ull;
@@ -2109,7 +2268,7 @@ static const void *gm_resource_root(id obj) {
             while (batchIdx + 1u < work.size() &&
                    work[batchIdx + 1u].kind == gm::native::mtl::ExecBatchKind::SampleTimestamp) {
                 const auto &tsB = work[batchIdx + 1u];
-                if (tsB.counterBuffer && tsB.tsDstGpuVA != 0ull) {
+                if (tsB.tsDstGpuVA != 0ull) {
                     fusedSamples.push_back({tsB.counterBuffer, tsB.sampleIndex,
                                             static_cast<uint32_t>(specs.size()),
                                             tsB.tsDstGpuVA, tsB.tsInvL2});
@@ -2120,7 +2279,7 @@ static const void *gm_resource_root(id obj) {
                 retainObj(fs.csb);
                 /* Reset sentinel outside runnerMutex to avoid deadlock when waiting on prior slot. */
                 NSError *prepErr = nil;
-                if (![fs.csb gmPrepareSlotForSample:fs.sampleIndex
+                if (fs.csb && ![fs.csb gmPrepareSlotForSample:fs.sampleIndex
                                           timeoutNS:outPending.timeoutNS
                                               error:&prepErr]) {
                     NSError *ret = prepErr ?: gm::native::mtl::make_native_objc_error(
@@ -2196,32 +2355,6 @@ static const void *gm_resource_root(id obj) {
                 poisonAllRemaining(batchIdx, he);
                 return he;
             }
-            const gm_native_compute_blit_config_t cbCfg =
-                gm_native_compute_blit_config_from_env(
-                    std::getenv("GARNET_NATIVE_COMPUTE_BLIT"),
-                    std::getenv("GARNET_NATIVE_COMPUTE_BLIT_MIN_BYTES"));
-
-            const gm::native::NativeCompiledKernel *metaCopyKernel = nullptr;
-            /* Sparse buffers always use the shader path: it goes through the PRT mappings. */
-            const auto computeCopy = [&](const gm::native::mtl::BlitCopyItem &c) {
-                return c.sparse || gm_native_blit_use_compute_copy(&cbCfg, c.srcVA, c.dstVA, c.size);
-            };
-            {
-                bool anyEligible = false;
-                for (const auto &c : batch.copies) {
-                    if (computeCopy(c)) {
-                        anyEligible = true;
-                        break;
-                    }
-                }
-                if (anyEligible) {
-                    std::string kerr;
-                    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                    metaCopyKernel = gm::native::mtl::ensure_meta_buffer_blit_kernel_locked(
-                        *_core, /*isFill=*/false, kerr);
-                }
-            }
-
             auto prepareSdmaCopyOrder = [&]() -> NSError * {
                 if (NSError *ke = flushKernelWaitsForNonTimelineEngine()) {
                     return ke;
@@ -2241,174 +2374,24 @@ static const void *gm_resource_root(id obj) {
                 return nil;
             };
 
-            auto submitComputeMetaCopies = [&](const std::vector<gm::native::NativeDispatchSpec> &specs) -> NSError * {
-                std::vector<gm::native::NativeTimelineSubmitWait> computeKernelWaits;
-                if (!pendingKernelWaits.empty()) {
-                    auto waitPlan = gm::native::plan_compute_kernel_waits(
-                        pendingKernelWaits, hasKernelTimelineDag, gm::native::kTimelineMaxDeps);
-                    if (!waitPlan.ok) {
-                        return gm::native::mtl::make_native_objc_error(
-                            4, waitPlan.error.empty()
-                                   ? @"invalid compute blit timeline wait"
-                                   : [NSString stringWithUTF8String:waitPlan.error.c_str()]);
-                    }
-                    if (waitPlan.needs_cpu_flush) {
-                        for (const auto &kw : waitPlan.cpu_fallback_waits) {
-                            if (!kw.event) continue;
-                            if (kw.event->wait(kw.value, outPending.timeoutNS, nullptr) !=
-                                gm::native::TimelineWaitStatus::Satisfied) {
-                                return gm::native::mtl::make_native_objc_error(
-                                    4, @"compute blit timeline wait fallback failed");
-                            }
-                        }
-                    }
-                    computeKernelWaits = std::move(waitPlan.gpu_submit_waits);
-                    pendingKernelWaits.clear();
-                }
-                gm::native::CrossEngineOrderPlan computeOrder{};
-                if (queue) {
-                    gm::native::CrossEngineCaps caps{};
-                    caps.has_kernel_timeline_dag = (hasKernelTimelineDag && queueTl != nullptr);
-                    caps.sdma_supports_timeline_dag = false;
-                    caps.target_supports_timeline = true;
-                    computeOrder = gm::native::plan_cross_engine_order(
-                        gm::native::PendingGpuEngine::Compute,
-                        [queue gmEngineStateSnapshot], caps);
-                    if (NSError *oe = waitCrossEngineCpu(computeOrder, "BlitCopyCompute")) {
-                        return oe;
-                    }
-                    if (computeOrder.gpu_timeline_wait_val != 0ull && queueTl) {
-                        if (computeKernelWaits.size() < gm::native::kTimelineMaxDeps) {
-                            computeKernelWaits.push_back({queueTl, computeOrder.gpu_timeline_wait_val, 0u});
-                        } else if (queueTl->wait(computeOrder.gpu_timeline_wait_val, outPending.timeoutNS, nullptr) !=
-                                   gm::native::TimelineWaitStatus::Satisfied) {
-                            return gm::native::mtl::make_native_objc_error(
-                                4, @"cross-engine compute blit timeline wait fallback failed");
-                        }
-                    }
-                }
-                gm::native::NativeSubmitOptions opts;
-                opts.timeout_ns = outPending.timeoutNS;
-                opts.waits = std::move(computeKernelWaits);
-                uint64_t computeTlSig = 0ull;
-                if (queue && queueTl && computeOrder.emit_gpu_timeline_signal &&
-                    opts.signals.size() < gm::native::kTimelineMaxDeps) {
-                    const auto qSnap = [queue gmEngineStateSnapshot];
-                    bool needQueueTlSig =
-                        (qSnap.last_gfx_seq != 0ull || qSnap.last_gfx_tl_val != 0ull);
-                    for (size_t k = batchIdx + 1u; !needQueueTlSig && k < work.size(); ++k) {
-                        if (work[k].kind == gm::native::mtl::ExecBatchKind::RenderPass) {
-                            needQueueTlSig = true;
-                        }
-                    }
-                    if (needQueueTlSig) {
-                        computeTlSig = [queue gmAllocQueueTimelineVal];
-                        opts.signals.push_back({queueTl, computeTlSig, 0u});
-                    }
-                }
-                uint64_t seq = 0ull;
-                gm::native::NativeSubmitResult res;
-                {
-                    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                    res = _core->runner->run_dispatches_async(specs, opts, seq);
-                }
-                recordTicket(gm::native::PendingGpuEngine::Compute, seq, 0ull, res);
-                if (!res.ok) {
-                    return gm::native::mtl::make_native_objc_error(
-                        4, [NSString stringWithFormat:@"Compute meta buffer copy failed: %s",
-                                                      res.error.c_str()]);
-                }
-                if (queue) [queue gmSetLastComputeSeq:seq tlVal:computeTlSig];
-                return nil;
-            };
-
-            const size_t totalCopies = batch.copies.size();
-            size_t ci = 0u;
-            while (ci < totalCopies) {
-                const bool useCompute = (metaCopyKernel != nullptr) && computeCopy(batch.copies[ci]);
-                size_t runEnd = ci + 1u;
-                while (runEnd < totalCopies) {
-                    const bool nextCompute = (metaCopyKernel != nullptr) && computeCopy(batch.copies[runEnd]);
-                    if (nextCompute != useCompute) break;
-                    ++runEnd;
-                }
-
-                if (useCompute) {
-                    static constexpr size_t kMaxComputeMetaBlitsPerIb = 256u;
-                    std::vector<gm::native::NativeDispatchSpec> specs;
-                    specs.reserve(std::min<size_t>(runEnd - ci, kMaxComputeMetaBlitsPerIb));
-                    for (size_t k = ci; k < runEnd; ++k) {
-                        const auto &c = batch.copies[k];
-                        retainObj(c.srcBuf);
-                        retainObj(c.dstBuf);
-                        gm::native::NativeDispatchSpec sp{};
-                        sp.kernel = metaCopyKernel;
-                        sp.threads[0] = 64u; sp.threads[1] = 1u; sp.threads[2] = 1u;
-                        sp.groups[0] = gm_native_compute_blit_groups_x(c.size);
-                        sp.groups[1] = 1u; sp.groups[2] = 1u;
-                        sp.use_raw_user_data = true;
-                        sp.raw_num_user_sgprs = 6u;
-                        gm_native_compute_blit_pack_copy_sgprs(c.srcVA, c.dstVA, c.size, sp.raw_user_data);
-                        const uint64_t srcBase = c.srcBuf ? [c.srcBuf gmBaseGpuVA] : c.srcVA;
-                        const uint64_t dstBase = c.dstBuf ? [c.dstBuf gmBaseGpuVA] : c.dstVA;
-                        const uint64_t srcOff = (c.srcVA >= srcBase) ? (c.srcVA - srcBase) : 0ull;
-                        const uint64_t dstOff = (c.dstVA >= dstBase) ? (c.dstVA - dstBase) : 0ull;
-                        sp.buffer_ranges.push_back({srcBase, srcOff, c.size, GM_NATIVE_HAZARD_ACCESS_READ});
-                        sp.buffer_ranges.push_back({dstBase, dstOff, c.size, GM_NATIVE_HAZARD_ACCESS_WRITE});
-                        specs.push_back(std::move(sp));
-                        if (specs.size() >= kMaxComputeMetaBlitsPerIb) {
-                            if (NSError *ce = submitComputeMetaCopies(specs)) {
-                                poisonAllRemaining(batchIdx, ce);
-                                return ce;
-                            }
-                            specs.clear();
-                        }
-                    }
-                    if (!specs.empty()) {
-                        if (NSError *ce = submitComputeMetaCopies(specs)) {
-                            poisonAllRemaining(batchIdx, ce);
-                            return ce;
-                        }
-                    }
-                } else {
-                    if (NSError *se = prepareSdmaCopyOrder()) {
-                        poisonAllRemaining(batchIdx, se);
-                        return se;
-                    }
-                    std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> sdmaOps;
-                    for (size_t k = ci; k < runEnd; ++k) {
-                        const auto &c = batch.copies[k];
-                        retainObj(c.srcBuf);
-                        retainObj(c.dstBuf);
-                        uint64_t rem = c.size;
-                        uint64_t sVA = c.srcVA;
-                        uint64_t dVA = c.dstVA;
-                        while (rem > 0ull) {
-                            const uint64_t chunk = std::min<uint64_t>(rem, GM_NATIVE_SDMA7_COPY_LINEAR_MAX_BYTES);
-                            sdmaOps.push_back({sVA, dVA, chunk});
-                            sVA += chunk;
-                            dVA += chunk;
-                            rem -= chunk;
-                            if (sdmaOps.size() >= gm::native::mtl::kMaxSdmaCopiesPerBatch) {
-                                uint64_t seq = 0ull;
-                                gm::native::NativeSubmitResult res;
-                                {
-                                    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                                    res = _core->runner->run_sdma_copies_async(sdmaOps, outPending.timeoutNS, seq);
-                                }
-                                recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
-                                if (!res.ok) {
-                                    NSError *ret = gm::native::mtl::make_native_objc_error(
-                                        4, [NSString stringWithFormat:@"SDMA copy failed: %s", res.error.c_str()]);
-                                    poisonAllRemaining(batchIdx, ret);
-                                    return ret;
-                                }
-                                if (queue) [queue gmSetLastSdmaSeq:seq];
-                                sdmaOps.clear();
-                            }
-                        }
-                    }
-                    if (!sdmaOps.empty()) {
+            if (NSError *se = prepareSdmaCopyOrder()) {
+                poisonAllRemaining(batchIdx, se);
+                return se;
+            }
+            std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> sdmaOps;
+            for (const auto &c : batch.copies) {
+                retainObj(c.srcBuf);
+                retainObj(c.dstBuf);
+                uint64_t rem = c.size;
+                uint64_t sVA = c.srcVA;
+                uint64_t dVA = c.dstVA;
+                while (rem > 0ull) {
+                    const uint64_t chunk = std::min<uint64_t>(rem, GM_NATIVE_SDMA7_COPY_LINEAR_MAX_BYTES);
+                    sdmaOps.push_back({sVA, dVA, chunk});
+                    sVA += chunk;
+                    dVA += chunk;
+                    rem -= chunk;
+                    if (sdmaOps.size() >= gm::native::mtl::kMaxSdmaCopiesPerBatch) {
                         uint64_t seq = 0ull;
                         gm::native::NativeSubmitResult res;
                         {
@@ -2423,40 +2406,31 @@ static const void *gm_resource_root(id obj) {
                             return ret;
                         }
                         if (queue) [queue gmSetLastSdmaSeq:seq];
+                        sdmaOps.clear();
                     }
                 }
-                ci = runEnd;
+            }
+            if (!sdmaOps.empty()) {
+                uint64_t seq = 0ull;
+                gm::native::NativeSubmitResult res;
+                {
+                    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                    res = _core->runner->run_sdma_copies_async(sdmaOps, outPending.timeoutNS, seq);
+                }
+                recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
+                if (!res.ok) {
+                    NSError *ret = gm::native::mtl::make_native_objc_error(
+                        4, [NSString stringWithFormat:@"SDMA copy failed: %s", res.error.c_str()]);
+                    poisonAllRemaining(batchIdx, ret);
+                    return ret;
+                }
+                if (queue) [queue gmSetLastSdmaSeq:seq];
             }
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::BlitFill) {
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);
                 return he;
             }
-            const gm_native_compute_blit_config_t cbCfg =
-                gm_native_compute_blit_config_from_env(
-                    std::getenv("GARNET_NATIVE_COMPUTE_BLIT"),
-                    std::getenv("GARNET_NATIVE_COMPUTE_BLIT_MIN_BYTES"));
-
-            const gm::native::NativeCompiledKernel *metaFillKernel = nullptr;
-            const auto computeFill = [&](const gm::native::mtl::BlitFillItem &f) {
-                return f.sparse || gm_native_blit_use_compute_fill(&cbCfg, f.dstVA, f.size);
-            };
-            {
-                bool anyEligible = false;
-                for (const auto &f : batch.fills) {
-                    if (computeFill(f)) {
-                        anyEligible = true;
-                        break;
-                    }
-                }
-                if (anyEligible) {
-                    std::string kerr;
-                    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                    metaFillKernel = gm::native::mtl::ensure_meta_buffer_blit_kernel_locked(
-                        *_core, /*isFill=*/true, kerr);
-                }
-            }
-
             auto prepareSdmaFillOrder = [&]() -> NSError * {
                 if (NSError *ke = flushKernelWaitsForNonTimelineEngine()) {
                     return ke;
@@ -2476,257 +2450,123 @@ static const void *gm_resource_root(id obj) {
                 return nil;
             };
 
-            auto submitComputeMetaFills = [&](const std::vector<gm::native::NativeDispatchSpec> &specs) -> NSError * {
-                std::vector<gm::native::NativeTimelineSubmitWait> computeKernelWaits;
-                if (!pendingKernelWaits.empty()) {
-                    auto waitPlan = gm::native::plan_compute_kernel_waits(
-                        pendingKernelWaits, hasKernelTimelineDag, gm::native::kTimelineMaxDeps);
-                    if (!waitPlan.ok) {
-                        return gm::native::mtl::make_native_objc_error(
-                            4, waitPlan.error.empty()
-                                   ? @"invalid compute fill timeline wait"
-                                   : [NSString stringWithUTF8String:waitPlan.error.c_str()]);
-                    }
-                    if (waitPlan.needs_cpu_flush) {
-                        for (const auto &kw : waitPlan.cpu_fallback_waits) {
-                            if (!kw.event) continue;
-                            if (kw.event->wait(kw.value, outPending.timeoutNS, nullptr) !=
-                                gm::native::TimelineWaitStatus::Satisfied) {
-                                return gm::native::mtl::make_native_objc_error(
-                                    4, @"compute fill timeline wait fallback failed");
-                            }
-                        }
-                    }
-                    computeKernelWaits = std::move(waitPlan.gpu_submit_waits);
-                    pendingKernelWaits.clear();
-                }
-                gm::native::CrossEngineOrderPlan computeOrder{};
-                if (queue) {
-                    gm::native::CrossEngineCaps caps{};
-                    caps.has_kernel_timeline_dag = (hasKernelTimelineDag && queueTl != nullptr);
-                    caps.sdma_supports_timeline_dag = false;
-                    caps.target_supports_timeline = true;
-                    computeOrder = gm::native::plan_cross_engine_order(
-                        gm::native::PendingGpuEngine::Compute,
-                        [queue gmEngineStateSnapshot], caps);
-                    if (NSError *oe = waitCrossEngineCpu(computeOrder, "BlitFillCompute")) {
-                        return oe;
-                    }
-                    if (computeOrder.gpu_timeline_wait_val != 0ull && queueTl) {
-                        if (computeKernelWaits.size() < gm::native::kTimelineMaxDeps) {
-                            computeKernelWaits.push_back({queueTl, computeOrder.gpu_timeline_wait_val, 0u});
-                        } else if (queueTl->wait(computeOrder.gpu_timeline_wait_val, outPending.timeoutNS, nullptr) !=
-                                   gm::native::TimelineWaitStatus::Satisfied) {
-                            return gm::native::mtl::make_native_objc_error(
-                                4, @"cross-engine compute fill timeline wait fallback failed");
-                        }
-                    }
-                }
-                gm::native::NativeSubmitOptions opts;
-                opts.timeout_ns = outPending.timeoutNS;
-                opts.waits = std::move(computeKernelWaits);
-                uint64_t computeTlSig = 0ull;
-                if (queue && queueTl && computeOrder.emit_gpu_timeline_signal &&
-                    opts.signals.size() < gm::native::kTimelineMaxDeps) {
-                    const auto qSnap = [queue gmEngineStateSnapshot];
-                    bool needQueueTlSig =
-                        (qSnap.last_gfx_seq != 0ull || qSnap.last_gfx_tl_val != 0ull);
-                    for (size_t k = batchIdx + 1u; !needQueueTlSig && k < work.size(); ++k) {
-                        if (work[k].kind == gm::native::mtl::ExecBatchKind::RenderPass) {
-                            needQueueTlSig = true;
-                        }
-                    }
-                    if (needQueueTlSig) {
-                        computeTlSig = [queue gmAllocQueueTimelineVal];
-                        opts.signals.push_back({queueTl, computeTlSig, 0u});
-                    }
-                }
+            if (NSError *se = prepareSdmaFillOrder()) {
+                poisonAllRemaining(batchIdx, se);
+                return se;
+            }
+            /* Hoist fillOps across the SDMA sub-run so multiple aligned fills submit
+             * in a single batched SDMA IB while flushing before unaligned edge copies. */
+            std::vector<gm::native::NativeComputeRunner::NativeSdmaFillSpec> fillOps;
+            auto flushFillOps = [&]() -> NSError * {
+                if (fillOps.empty()) return nil;
                 uint64_t seq = 0ull;
                 gm::native::NativeSubmitResult res;
                 {
                     std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                    res = _core->runner->run_dispatches_async(specs, opts, seq);
+                    res = _core->runner->run_sdma_const_fills_async(
+                        fillOps, outPending.timeoutNS, seq);
                 }
-                recordTicket(gm::native::PendingGpuEngine::Compute, seq, 0ull, res);
+                fillOps.clear();
+                recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
                 if (!res.ok) {
                     return gm::native::mtl::make_native_objc_error(
-                        4, [NSString stringWithFormat:@"Compute meta buffer fill failed: %s",
+                        4, [NSString stringWithFormat:@"SDMA const fill failed: %s",
                                                       res.error.c_str()]);
                 }
-                if (queue) [queue gmSetLastComputeSeq:seq tlVal:computeTlSig];
+                if (queue) [queue gmSetLastSdmaSeq:seq];
                 return nil;
             };
 
-            const size_t totalFills = batch.fills.size();
-            size_t fi = 0u;
-            while (fi < totalFills) {
-                const bool useCompute =
-                    (metaFillKernel != nullptr) &&
-                    computeFill(batch.fills[fi]);
-                size_t runEnd = fi + 1u;
-                while (runEnd < totalFills) {
-                    const bool nextCompute =
-                        (metaFillKernel != nullptr) &&
-                        computeFill(batch.fills[runEnd]);
-                    if (nextCompute != useCompute) break;
-                    ++runEnd;
+            for (const auto &f : batch.fills) {
+                retainObj(f.dstBuf);
+                gm_native_sdma7_const_fill_plan_t fp = {};
+                if (!gm_native_sdma7_plan_buffer_fill(f.dstVA, f.size, f.value, &fp)) {
+                    NSError *ret = gm::native::mtl::make_native_objc_error(
+                        5, @"fillBuffer invalid destination range");
+                    poisonAllRemaining(batchIdx, ret);
+                    return ret;
                 }
-
-                if (useCompute) {
-                    static constexpr size_t kMaxComputeMetaBlitsPerIb = 256u;
-                    std::vector<gm::native::NativeDispatchSpec> specs;
-                    specs.reserve(std::min<size_t>(runEnd - fi, kMaxComputeMetaBlitsPerIb));
-                    for (size_t k = fi; k < runEnd; ++k) {
-                        const auto &f = batch.fills[k];
-                        retainObj(f.dstBuf);
-                        gm::native::NativeDispatchSpec sp{};
-                        sp.kernel = metaFillKernel;
-                        sp.threads[0] = 64u; sp.threads[1] = 1u; sp.threads[2] = 1u;
-                        sp.groups[0] = gm_native_compute_blit_groups_x(f.size);
-                        sp.groups[1] = 1u; sp.groups[2] = 1u;
-                        sp.use_raw_user_data = true;
-                        sp.raw_num_user_sgprs = 5u;
-                        gm_native_compute_blit_pack_fill_sgprs(f.dstVA, f.size, f.value, sp.raw_user_data);
-                        const uint64_t dstBase = f.dstBuf ? [f.dstBuf gmBaseGpuVA] : f.dstVA;
-                        const uint64_t dstOff = (f.dstVA >= dstBase) ? (f.dstVA - dstBase) : 0ull;
-                        sp.buffer_ranges.push_back({dstBase, dstOff, f.size, GM_NATIVE_HAZARD_ACCESS_WRITE});
-                        specs.push_back(std::move(sp));
-                        if (specs.size() >= kMaxComputeMetaBlitsPerIb) {
-                            if (NSError *ce = submitComputeMetaFills(specs)) {
-                                poisonAllRemaining(batchIdx, ce);
-                                return ce;
-                            }
-                            specs.clear();
-                        }
-                    }
-                    if (!specs.empty()) {
-                        if (NSError *ce = submitComputeMetaFills(specs)) {
-                            poisonAllRemaining(batchIdx, ce);
-                            return ce;
-                        }
-                    }
-                } else {
-                    if (NSError *se = prepareSdmaFillOrder()) {
-                        poisonAllRemaining(batchIdx, se);
-                        return se;
-                    }
-                    /* Hoist fillOps across the SDMA sub-run so multiple aligned fills submit
-                     * in a single batched SDMA IB while flushing before unaligned edge copies. */
-                    std::vector<gm::native::NativeComputeRunner::NativeSdmaFillSpec> fillOps;
-                    auto flushFillOps = [&]() -> NSError * {
-                        if (fillOps.empty()) return nil;
-                        uint64_t seq = 0ull;
-                        gm::native::NativeSubmitResult res;
-                        {
-                            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                            res = _core->runner->run_sdma_const_fills_async(
-                                fillOps, outPending.timeoutNS, seq);
-                        }
-                        fillOps.clear();
-                        recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
-                        if (!res.ok) {
-                            return gm::native::mtl::make_native_objc_error(
-                                4, [NSString stringWithFormat:@"SDMA const fill failed: %s",
-                                                              res.error.c_str()]);
-                        }
-                        if (queue) [queue gmSetLastSdmaSeq:seq];
-                        return nil;
-                    };
-
-                    for (size_t k = fi; k < runEnd; ++k) {
-                        const auto &f = batch.fills[k];
-                        retainObj(f.dstBuf);
-                        gm_native_sdma7_const_fill_plan_t fp = {};
-                        if (!gm_native_sdma7_plan_buffer_fill(f.dstVA, f.size, f.value, &fp)) {
-                            NSError *ret = gm::native::mtl::make_native_objc_error(
-                                5, @"fillBuffer invalid destination range");
-                            poisonAllRemaining(batchIdx, ret);
-                            return ret;
-                        }
-                        if (fp.has_head) {
-                            if (NSError *fe = flushFillOps()) {
-                                poisonAllRemaining(batchIdx, fe);
-                                return fe;
-                            }
-                        }
-                        if (fp.has_aligned_fill) {
-                            uint64_t curVA = fp.aligned_va;
-                            uint64_t rem = fp.aligned_bytes;
-                            while (rem > 0ull) {
-                                const uint64_t chunk = gm_native_sdma7_next_const_fill_chunk(rem);
-                                if (chunk == 0ull) break;
-                                fillOps.push_back({curVA, chunk, fp.u32_pattern});
-                                curVA += chunk;
-                                rem -= chunk;
-                                if (fillOps.size() >= gm::native::mtl::kMaxSdmaCopiesPerBatch) {
-                                    if (NSError *fe = flushFillOps()) {
-                                        poisonAllRemaining(batchIdx, fe);
-                                        return fe;
-                                    }
-                                }
-                            }
-                        }
-                        if (fp.has_head || fp.has_tail) {
-                            if (NSError *fe = flushFillOps()) {
-                                poisonAllRemaining(batchIdx, fe);
-                                return fe;
-                            }
-                            gm::native::NativeBuffer patBO = {};
-                            std::string err;
-                            {
-                                std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                                if (!_core->runner->alloc_buffer(256ull, false, patBO, err)) {
-                                    NSError *ret = gm::native::mtl::make_native_objc_error(
-                                        4, [NSString stringWithFormat:@"fillBuffer edge pattern alloc failed: %s",
-                                                                      err.c_str()]);
-                                    poisonAllRemaining(batchIdx, ret);
-                                    return ret;
-                                }
-                            }
-                            if (!patBO.cpu) {
-                                std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                                _core->runner->free_buffer(patBO);
-                                NSError *ret = gm::native::mtl::make_native_objc_error(
-                                    4, @"fillBuffer edge pattern buffer not CPU-mapped");
-                                poisonAllRemaining(batchIdx, ret);
-                                return ret;
-                            }
-                            std::memset(patBO.cpu, f.value, 256u);
-                            __atomic_thread_fence(__ATOMIC_RELEASE);
-                            {
-                                std::lock_guard<std::mutex> lock(_stateMutex);
-                                _transientBuffers.push_back(patBO);
-                            }
-                            std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> edgeOps;
-                            if (fp.has_head) {
-                                edgeOps.push_back({patBO.gpu_va, fp.head_va, fp.head_bytes});
-                            }
-                            if (fp.has_tail) {
-                                edgeOps.push_back({patBO.gpu_va, fp.tail_va, fp.tail_bytes});
-                            }
-                            uint64_t seq = 0ull;
-                            gm::native::NativeSubmitResult res;
-                            {
-                                std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                                res = _core->runner->run_sdma_copies_async(edgeOps, outPending.timeoutNS, seq);
-                            }
-                            recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
-                            if (!res.ok) {
-                                NSError *ret = gm::native::mtl::make_native_objc_error(
-                                    4, [NSString stringWithFormat:@"SDMA fill edge copy failed: %s",
-                                                                  res.error.c_str()]);
-                                poisonAllRemaining(batchIdx, ret);
-                                return ret;
-                            }
-                            if (queue) [queue gmSetLastSdmaSeq:seq];
-                        }
-                    }
+                if (fp.has_head) {
                     if (NSError *fe = flushFillOps()) {
                         poisonAllRemaining(batchIdx, fe);
                         return fe;
                     }
                 }
-                fi = runEnd;
+                if (fp.has_aligned_fill) {
+                    uint64_t curVA = fp.aligned_va;
+                    uint64_t rem = fp.aligned_bytes;
+                    while (rem > 0ull) {
+                        const uint64_t chunk = gm_native_sdma7_next_const_fill_chunk(rem);
+                        if (chunk == 0ull) break;
+                        fillOps.push_back({curVA, chunk, fp.u32_pattern});
+                        curVA += chunk;
+                        rem -= chunk;
+                        if (fillOps.size() >= gm::native::mtl::kMaxSdmaCopiesPerBatch) {
+                            if (NSError *fe = flushFillOps()) {
+                                poisonAllRemaining(batchIdx, fe);
+                                return fe;
+                            }
+                        }
+                    }
+                }
+                if (fp.has_head || fp.has_tail) {
+                    if (NSError *fe = flushFillOps()) {
+                        poisonAllRemaining(batchIdx, fe);
+                        return fe;
+                    }
+                    gm::native::NativeBuffer patBO = {};
+                    std::string err;
+                    {
+                        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                        if (!_core->runner->alloc_buffer(256ull, false, patBO, err)) {
+                            NSError *ret = gm::native::mtl::make_native_objc_error(
+                                4, [NSString stringWithFormat:@"fillBuffer edge pattern alloc failed: %s",
+                                                              err.c_str()]);
+                            poisonAllRemaining(batchIdx, ret);
+                            return ret;
+                        }
+                    }
+                    if (!patBO.cpu) {
+                        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                        _core->runner->free_buffer(patBO);
+                        NSError *ret = gm::native::mtl::make_native_objc_error(
+                            4, @"fillBuffer edge pattern buffer not CPU-mapped");
+                        poisonAllRemaining(batchIdx, ret);
+                        return ret;
+                    }
+                    std::memset(patBO.cpu, f.value, 256u);
+                    __atomic_thread_fence(__ATOMIC_RELEASE);
+                    {
+                        std::lock_guard<std::mutex> lock(_stateMutex);
+                        _transientBuffers.push_back(patBO);
+                    }
+                    std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> edgeOps;
+                    if (fp.has_head) {
+                        edgeOps.push_back({patBO.gpu_va, fp.head_va, fp.head_bytes});
+                    }
+                    if (fp.has_tail) {
+                        edgeOps.push_back({patBO.gpu_va, fp.tail_va, fp.tail_bytes});
+                    }
+                    uint64_t seq = 0ull;
+                    gm::native::NativeSubmitResult res;
+                    {
+                        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                        res = _core->runner->run_sdma_copies_async(edgeOps, outPending.timeoutNS, seq);
+                    }
+                    recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
+                    if (!res.ok) {
+                        NSError *ret = gm::native::mtl::make_native_objc_error(
+                            4, [NSString stringWithFormat:@"SDMA fill edge copy failed: %s",
+                                                          res.error.c_str()]);
+                        poisonAllRemaining(batchIdx, ret);
+                        return ret;
+                    }
+                    if (queue) [queue gmSetLastSdmaSeq:seq];
+                }
+            }
+            if (NSError *fe = flushFillOps()) {
+                poisonAllRemaining(batchIdx, fe);
+                return fe;
             }
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::RenderPass) {
             if (NSError *he = flushPendingHostWaits()) {
@@ -2972,70 +2812,9 @@ static const void *gm_resource_root(id obj) {
                 }
             }
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::SampleTimestamp) {
-            if (!batch.counterBuffer || batch.tsDstGpuVA == 0ull) {
-                continue;
-            }
-            retainObj(batch.counterBuffer);
-            /* Fuse contiguous SampleTimestamp batches into an immediately following Compute batch. */
-            size_t look = batchIdx;
-            while (look < work.size() &&
-                   work[look].kind == gm::native::mtl::ExecBatchKind::SampleTimestamp) {
-                ++look;
-            }
-            if (look < work.size() &&
-                work[look].kind == gm::native::mtl::ExecBatchKind::Compute) {
-                pendingBeforeCompute.push_back({batch.counterBuffer, batch.sampleIndex,
-                                                batch.tsDstGpuVA, batch.tsInvL2});
-                continue;
-            }
-            if (NSError *he = flushPendingHostWaits()) {
-                poisonAllRemaining(batchIdx, he);
-                return he;
-            }
-            if (NSError *ke = flushKernelWaitsForNonTimelineEngine()) {
-                poisonAllRemaining(batchIdx, ke);
-                return ke;
-            }
-            if (queue) {
-                gm::native::CrossEngineCaps caps{};
-                caps.has_kernel_timeline_dag = false; /* Standalone timestamp does not take timeline waits yet. */
-                caps.sdma_supports_timeline_dag = false;
-                caps.target_supports_timeline = false;
-                const auto tsOrder = gm::native::plan_cross_engine_order(
-                    gm::native::PendingGpuEngine::Compute,
-                    [queue gmEngineStateSnapshot], caps);
-                if (NSError *oe = waitCrossEngineCpu(tsOrder, "Timestamp")) {
-                    poisonAllRemaining(batchIdx, oe);
-                    return oe;
-                }
-            }
-            NSError *prepErr = nil;
-            if (![batch.counterBuffer gmPrepareSlotForSample:batch.sampleIndex
-                                                   timeoutNS:outPending.timeoutNS
-                                                       error:&prepErr]) {
-                NSError *ret = prepErr ?: gm::native::mtl::make_native_objc_error(
-                    4, @"failed to prepare timestamp slot");
-                poisonAllRemaining(batchIdx, ret);
-                return ret;
-            }
-            uint64_t seq = 0ull;
-            gm::native::NativeSubmitResult res;
-            {
-                std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                res = _core->runner->submit_timestamp_write_async(
-                    batch.tsDstGpuVA, batch.tsInvL2, outPending.timeoutNS, seq);
-            }
-            recordTicket(gm::native::PendingGpuEngine::Compute, seq, 0ull, res);
-            if (!res.ok) {
-                NSError *ret = gm::native::mtl::make_native_objc_error(
-                    4, [NSString stringWithFormat:@"timestamp RELEASE_MEM failed: %s", res.error.c_str()]);
-                poisonAllRemaining(batchIdx, ret);
-                return ret;
-            }
-            [batch.counterBuffer gmMarkSlotSampled:batch.sampleIndex retireSeq:seq];
-            if (queue) {
-                [queue gmSetLastComputeSeq:seq];
-            }
+            /* Planning put a compute batch behind it. */
+            pendingBeforeCompute.push_back({batch.counterBuffer, batch.sampleIndex, batch.tsDstGpuVA,
+                                            batch.tsInvL2});
         }
     }
 

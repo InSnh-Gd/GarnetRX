@@ -1203,6 +1203,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     GarnetDevice *dev = self.device;
     if (dev && _backingQueue) {
         _innerCB = [_backingQueue commandBuffer];
+        [_innerCB gmRetainInFlight:allocator];
     }
     _residency = [NSMutableSet set];
     _recording = YES;
@@ -1299,6 +1300,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NSMutableSet<GarnetNativeResidencySet *> *_residency;
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     GarnetNativeCommandQueue *_backingQueue;
+    GarnetNativeCommandBuffer *_last; /* the last one committed */
 }
 
 - (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -1341,8 +1343,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)commit:(id _Nonnull const * _Nonnull)commandBuffers
          count:(NSUInteger)count
        options:(nullable id)options {
-    const CFTimeInterval tStart = CACurrentMediaTime();
     NSError *firstErr = nil;
+    NSMutableArray<GarnetNativeCommandBuffer *> *committed = [NSMutableArray array];
     NSSet *queueSets;
     @synchronized (_residency) { queueSets = [_residency copy]; }
     /* A suspended render pass must be resumed by the next pass of the same commit. */
@@ -1367,59 +1369,62 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             continue;
         }
         GarnetNativeCommandBuffer *inner = [m4cb gmInnerCommandBuffer];
+        [inner gmMoveToQueue:_backingQueue]; /* recorded without knowing which queue would run it */
         [inner commit];
-        [inner waitUntilCompleted];
-        if (inner.error && !firstErr) {
-            firstErr = inner.error;
-        }
-        [m4cb gmSetLastError:inner.error];
+        [committed addObject:inner];
+        _last = inner;
     }
-    const CFTimeInterval tEnd = CACurrentMediaTime();
+    if (!options) return;
 
-    if (options) {
-        GarnetNativeMTL4CommitFeedback *fb =
-            [[GarnetNativeMTL4CommitFeedback alloc] initWithError:firstErr
-                                                        startTime:tStart
-                                                          endTime:tEnd];
-        /* Apple macOS 26 MTL4CommitOptions uses commitFeedbackDispatch -> executeBlocksWithCommitFeedback:. */
-        SEL dispSel = sel_registerName("commitFeedbackDispatch");
-        SEL execSel = sel_registerName("executeBlocksWithCommitFeedback:");
-        if ([options respondsToSelector:dispSel]) {
-            id disp = ((id (*)(id, SEL))objc_msgSend)(options, dispSel);
-            if (disp && [disp respondsToSelector:execSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(disp, execSel, fb);
-            }
-        } else {
-            SEL fbSel = sel_registerName("feedbackHandlers");
-            if ([options respondsToSelector:fbSel]) {
-                id arr = ((id (*)(id, SEL))objc_msgSend)(options, fbSel);
-                if ([arr isKindOfClass:[NSArray class]]) {
-                    for (id block in static_cast<NSArray *>(arr)) {
-                        void (^handler)(id) = block;
-                        if (handler) handler(fb);
-                    }
-                }
-            }
-        }
-    }
+    /* The options object may be reused at once: take its handlers now. */
+    id dispatcher = nil;
+    NSArray *handlers = nil;
+    /* MTL4CommitOptions keeps them behind commitFeedbackDispatch. */
+    SEL dispSel = sel_registerName("commitFeedbackDispatch");
+    SEL execSel = sel_registerName("executeBlocksWithCommitFeedback:");
+    SEL listSel = sel_registerName("feedbackHandlers");
+    if ([options respondsToSelector:dispSel])
+        dispatcher = ((id (*)(id, SEL))objc_msgSend)(options, dispSel);
+    else if ([options respondsToSelector:listSel])
+        handlers = [((id (*)(id, SEL))objc_msgSend)(options, listSel) copy];
+    if (![dispatcher respondsToSelector:execSel]) dispatcher = nil;
+    if (!dispatcher && ![handlers isKindOfClass:NSArray.class]) return;
+    void (^report)(id) = ^(id) {
+        NSError *error = firstErr;
+        for (GarnetNativeCommandBuffer *cb in committed) error = error ?: cb.error;
+        id fb = [[GarnetNativeMTL4CommitFeedback alloc] initWithError:error
+                                                            startTime:[(id<MTLCommandBuffer>)committed.firstObject GPUStartTime]
+                                                              endTime:[(id<MTLCommandBuffer>)committed.lastObject GPUEndTime]];
+        if (dispatcher) ((void (*)(id, SEL, id))objc_msgSend)(dispatcher, execSel, fb);
+        for (void (^handler)(id) in handlers) handler(fb);
+    };
+    /* Command buffers of a queue finish in order. */
+    if (committed.count) [committed.lastObject addCompletedHandler:report];
+    else report(nil);
 }
+
+- (GarnetNativeCommandBuffer *)gmCommitQueueOperation:(void (^)(GarnetNativeCommandBuffer *))encode {
+    GarnetNativeCommandBuffer *cb = [_backingQueue commandBuffer];
+    if (encode) encode(cb);
+    [cb commit];
+    _last = cb;
+    return cb;
+}
+
+- (void)gmWaitUntilIdle { [_last waitUntilCompleted]; }
 
 - (void)signalEvent:(id)event value:(uint64_t)value {
     auto *native = static_cast<GarnetNativeEvent *>(event);
     if (![native isKindOfClass:[GarnetNativeEvent class]] || native.device != _device)
         [NSException raise:NSInvalidArgumentException format:@"invalid Metal 4 signal event"];
-    NSError *error = nil;
-    if (![native gmSignalValue:value error:&error])
-        [NSException raise:NSInternalInconsistencyException format:@"Metal 4 event signal failed: %@", error];
+    [self gmCommitQueueOperation:^(GarnetNativeCommandBuffer *cb) { [cb encodeSignalEvent:event value:value]; }];
 }
 
 - (void)waitForEvent:(id)event value:(uint64_t)value {
     auto *native = static_cast<GarnetNativeEvent *>(event);
     if (![native isKindOfClass:[GarnetNativeEvent class]] || native.device != _device)
         [NSException raise:NSInvalidArgumentException format:@"invalid Metal 4 wait event"];
-    NSError *error = nil;
-    if ([native gmWaitForValue:value timeoutMS:30000 error:&error] != gm::native::mtl::EventWaitResult::Satisfied)
-        [NSException raise:NSInternalInconsistencyException format:@"Metal 4 event wait failed: %@", error];
+    [self gmCommitQueueOperation:^(GarnetNativeCommandBuffer *cb) { [cb encodeWaitForEvent:event value:value]; }];
 }
 
 - (NSString *)rdna4LastSubmittedQueue {

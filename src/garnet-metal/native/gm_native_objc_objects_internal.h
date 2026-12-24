@@ -54,6 +54,8 @@ namespace gm::native::mtl {
 struct ComputeDispatchItem {
     GarnetNativeComputePipelineState *pipeline = nil;
     bool hasPrebuiltKernel = false;
+    uint32_t rawUserSgprs = 0u; /* the prebuilt kernel takes rawUserData instead of a stage table */
+    uint32_t rawUserData[6] = {};
     gm::native::NativeCompiledKernel prebuiltKernel;
     uint32_t local[3] = {1u, 1u, 1u};
     uint32_t groups[3] = {1u, 1u, 1u};

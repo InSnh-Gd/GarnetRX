@@ -6,6 +6,7 @@
  * backed by IOSurface + GarnetNativeTexture (gm_native_iosurface / surface).
  */
 #import "gm_native_objc_drawable.h"
+#import "gm_native_objc_objects.h"
 
 #include <mutex>
 #include <vector>
@@ -15,6 +16,7 @@
     std::vector<void (^)(id)> _presentedHandlers;
     BOOL _presented;
     CFTimeInterval _presentedTime;
+    GarnetNativeCommandBuffer *_renderDone;
 }
 
 - (nullable instancetype)initWithTexture:(GarnetNativeTexture *)texture
@@ -45,17 +47,27 @@
     return _presentedTime;
 }
 
-- (void)present {
-    [self gmCompletePresentAtTime:CACurrentMediaTime()];
+- (void)gmPresentAfter:(GarnetNativeCommandBuffer *)commandBuffer {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _renderDone = commandBuffer;
 }
 
-- (void)presentAtTime:(CFTimeInterval)presentationTime {
-    [self gmCompletePresentAtTime:presentationTime];
+- (void)gmPresentAtTime:(CFTimeInterval)time afterDuration:(CFTimeInterval)duration {
+    GarnetNativeCommandBuffer *wait = nil;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        std::swap(wait, _renderDone);
+    }
+    void (^show)(id) = ^(id) {
+        [self gmCompletePresentAtTime:time > 0.0 ? time : CACurrentMediaTime() + duration];
+    };
+    if (wait) [wait addCompletedHandler:show];
+    else show(nil);
 }
 
-- (void)presentAfterMinimumDuration:(CFTimeInterval)duration {
-    [self gmCompletePresentAtTime:CACurrentMediaTime() + duration];
-}
+- (void)present { [self gmPresentAtTime:0.0 afterDuration:0.0]; }
+- (void)presentAtTime:(CFTimeInterval)presentationTime { [self gmPresentAtTime:presentationTime afterDuration:0.0]; }
+- (void)presentAfterMinimumDuration:(CFTimeInterval)duration { [self gmPresentAtTime:0.0 afterDuration:duration]; }
 
 - (void)addPresentedHandler:(void (^)(id drawable))block {
     if (!block) {
