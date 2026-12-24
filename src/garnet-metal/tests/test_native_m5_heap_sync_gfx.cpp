@@ -528,6 +528,9 @@ static int test_depth24_msaa_resolve_and_gfx_packets() {
     CHECK(gm_native_gfx_encoder_set_depth_target(&enc, &dt));
     CHECK(ctx_val(GM_NATIVE_R_02800C_DB_RENDER_OVERRIDE) ==
           GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ);
+    dt.mip_level = 3u;
+    CHECK(gm_native_gfx_encoder_set_depth_target(&enc, &dt));
+    CHECK(ctx_val(GM_NATIVE_R_028008_DB_DEPTH_VIEW1) == 3u << 26); /* bits 24 and 25 are the read-only flags */
     return 0;
 }
 

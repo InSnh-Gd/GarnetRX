@@ -1583,7 +1583,7 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
     }
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028008_DB_DEPTH_VIEW1, dt->mip_level & 0x1Fu)) {
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028008_DB_DEPTH_VIEW1, (dt->mip_level & 0x1Fu) << 26)) {
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
     }
