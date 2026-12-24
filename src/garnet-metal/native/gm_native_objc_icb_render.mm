@@ -184,9 +184,7 @@ bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRender
     raster.point_sprite_enable = state.fs_uses_point_coord;
     raster.vs_writes_point_size = state.vs_writes_point_size;
     gm_native_gfx_depth_stencil_state_t ds = draw.depthStencil;
-    ds.ps_uses_discard = [pso gmFsUsesDiscard] ? true : false;
-    ds.ps_exports_depth = [pso gmFsWritesDepth] ? true : false;
-    ds.ps_exports_stencil = [pso gmFsWritesStencil] ? true : false;
+    gm_native_gfx_ds_from_pipeline(&ds, &state);
     ds.alpha_to_coverage = [pso gmAlphaToCoverage] ? true : false;
     ds.alpha_to_one = [pso gmAlphaToOne] ? true : false;
     gm_native_gfx_blend_state_t blends[mtl::kGfx12MaxColorTargets] = {};

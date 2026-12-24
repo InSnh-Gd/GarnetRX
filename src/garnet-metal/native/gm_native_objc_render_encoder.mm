@@ -1443,7 +1443,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         gm_native_gfx_ds_from_pipeline(&d.depthStencil, &[_meshPipeline gmGfxPipelineState]);
         d.depthStencil.alpha_to_coverage = [_meshPipeline gmAlphaToCoverage] ? true : false;
         d.depthStencil.alpha_to_one = [_meshPipeline gmAlphaToOne] ? true : false;
-    } else {
+    } else if (_pipeline) { /* an indirect command buffer may bring its own */
         gm_native_gfx_ds_from_pipeline(&d.depthStencil, &[_pipeline gmGfxPipelineState]);
         d.depthStencil.alpha_to_coverage = [_pipeline gmAlphaToCoverage] ? true : false;
         d.depthStencil.alpha_to_one = [_pipeline gmAlphaToOne] ? true : false;
@@ -2748,8 +2748,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     dirtyTracker.reset();
                     continue;
                 }
-                const uint32_t colorFetch = (rd.meshPipeline ? [rd.meshPipeline gmGfxPipelineState]
-                                                             : [rd.pipeline gmGfxPipelineState]).ps_color_fetch_mask;
+                /* An indirect command buffer may bring its own pipeline. */
+                const uint32_t colorFetch = rd.meshPipeline ? [rd.meshPipeline gmGfxPipelineState].ps_color_fetch_mask
+                                            : rd.pipeline   ? [rd.pipeline gmGfxPipelineState].ps_color_fetch_mask : 0u;
                 if (colorFetch != 0u) {
                     if (rtArrayLen > 1u || rd.ampCount > 1u) {
                         return gm::native::mtl::make_native_objc_error(

@@ -74,6 +74,9 @@ int main(int argc, const char *argv[]) {
         id<MTLRenderPipelineState> rpso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
         id<MTLFunction> encRfn = [lib newFunctionWithName:@"encode_render_icb"];
         id<MTLComputePipelineState> encRpso = [dev newComputePipelineStateWithFunction:encRfn error:&err];
+        if (rpso && !rpso.gpuResourceID._impl) {
+            fprintf(stderr, "ICB_GPU_FAIL no pipeline gpuResourceID\n"); return 1;
+        }
         if (!rpso || !encRpso) return 1;
 
         MTLIndirectCommandBufferDescriptor *ricbd = [MTLIndirectCommandBufferDescriptor new];
