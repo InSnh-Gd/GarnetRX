@@ -6,46 +6,49 @@ import SwiftUI
 import GarnetCore
 #endif
 
+/// Garnet user shader cache inspection and cleanup.
 struct CacheManagementSectionView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var showClearCacheConfirm: Bool = false
 
+    private var lang: ResolvedAppLanguage { model.resolvedLanguage }
+
     var body: some View {
-        Section("Shader Cache") {
-            Text("Manages Garnet's user shader caches only. Sandboxed app containers are never touched.")
+        Section {
+            Text(L10n.text(.cacheNote, lang))
                 .font(.caption)
                 .foregroundColor(.secondary)
 
             if let st = model.cacheStatus {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                     GridRow {
-                        Text("Cache Size:").bold()
+                        Text(L10n.text(.cacheSize, lang)).bold()
                         Text(CacheJanitor.formatByteCount(st.totalBytes))
                             .font(.system(.caption, design: .monospaced))
-                        Text("Budget:").bold()
-                        Text("\(CacheJanitor.formatByteCount(st.effectiveBudgetBytes)) (\(st.ttlDays)-day limit)")
+                        Text(L10n.text(.cacheBudget, lang)).bold()
+                        Text(L10n.format(.cacheBudgetValue, lang, CacheJanitor.formatByteCount(st.effectiveBudgetBytes), st.ttlDays))
                             .font(.system(.caption, design: .monospaced))
                     }
                     GridRow {
-                        Text("Reclaimable:").bold()
+                        Text(L10n.text(.cacheReclaimable, lang)).bold()
                         Text(CacheJanitor.formatByteCount(st.reclaimableBytes))
                             .font(.system(.caption, design: .monospaced))
                             .foregroundColor(st.reclaimableBytes > 0 ? .orange : .secondary)
-                        Text("Free Disk:").bold()
+                        Text(L10n.text(.cacheFreeDisk, lang)).bold()
                         if let free = st.freeDiskBytes {
                             Text(st.lowDiskPressure
-                                 ? "\(CacheJanitor.formatByteCount(free)) (Low Disk)"
+                                 ? L10n.format(.cacheLowDisk, lang, CacheJanitor.formatByteCount(free))
                                  : CacheJanitor.formatByteCount(free))
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundColor(st.lowDiskPressure ? .orange : .secondary)
                         } else {
-                            Text("Unavailable")
+                            Text(L10n.text(.commonUnavailable, lang))
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
                     }
                     GridRow {
-                        Text("Auto Cleanup:").bold()
+                        Text(L10n.text(.cacheAutoCleanup, lang)).bold()
                         Text(janitorStatusLabel(st.janitor))
                             .foregroundColor(janitorStatusColor(st.janitor))
                             .gridCellColumns(3)
@@ -55,7 +58,7 @@ struct CacheManagementSectionView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Toggle(
-                        "Clean old caches automatically",
+                        L10n.text(.cacheAutoToggle, lang),
                         isOn: Binding(
                             get: { st.janitor.installed },
                             set: { enabled in
@@ -64,7 +67,7 @@ struct CacheManagementSectionView: View {
                         )
                     )
                     .disabled(model.isRunningCacheAction)
-                    Text("Runs once a day in the background with low disk priority.")
+                    Text(L10n.text(.cacheAutoNote, lang))
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -73,18 +76,18 @@ struct CacheManagementSectionView: View {
                     Button {
                         model.pruneOldCaches()
                     } label: {
-                        Label("Remove Old Caches", systemImage: "scissors")
+                        Label(L10n.text(.cacheRemoveOld, lang), systemImage: "scissors")
                     }
                     .disabled(model.isRunningCacheAction)
 
                     Button(role: .destructive) {
                         showClearCacheConfirm = true
                     } label: {
-                        Label("Clear Active Cache…", systemImage: "trash")
+                        Label(L10n.text(.cacheClearActive, lang), systemImage: "trash")
                     }
                     .disabled(model.isRunningCacheAction)
 
-                    Button("Refresh") {
+                    Button(L10n.text(.commonRefresh, lang)) {
                         model.refreshCacheStatus()
                     }
                     .disabled(model.isRunningCacheAction)
@@ -97,16 +100,16 @@ struct CacheManagementSectionView: View {
             } else if model.isLoadingCacheStatus {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Checking shader caches...")
+                    Text(L10n.text(.cacheChecking, lang))
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
             } else {
                 HStack(spacing: 12) {
-                    Text("Cache status unavailable.")
+                    Text(L10n.text(.cacheUnavailable, lang))
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    Button("Retry") {
+                    Button(L10n.text(.commonRetry, lang)) {
                         model.refreshCacheStatus()
                     }
                     .disabled(model.isRunningCacheAction)
@@ -120,32 +123,28 @@ struct CacheManagementSectionView: View {
                     .foregroundColor(model.cacheActionFailed ? .red : .green)
                     .textSelection(.enabled)
             }
+        } header: {
+            Text(L10n.text(.cacheSection, lang))
         }
         .confirmationDialog(
-            "Clear active Garnet shader caches?",
+            L10n.text(.cacheClearTitle, lang),
             isPresented: $showClearCacheConfirm,
             titleVisibility: .visible
         ) {
-            Button("Clear Active Cache", role: .destructive) {
+            Button(L10n.text(.cacheClearConfirm, lang), role: .destructive) {
                 model.clearActiveCaches()
             }
-            Button("Cancel", role: .cancel) {}
+            Button(L10n.text(.commonCancel, lang), role: .cancel) {}
         } message: {
-            Text("Running apps stay safe and rebuild shaders the next time they open. Sandboxed app containers are not affected.")
+            Text(L10n.text(.cacheClearMessage, lang))
         }
     }
 
     private func janitorStatusLabel(_ st: CacheJanitorAgentStatus) -> String {
-        if st.isSymlink {
-            return "Blocked (agent file is a symlink)"
-        }
-        if st.installed && st.loaded {
-            return "Active (runs every 24 hours)"
-        }
-        if st.installed {
-            return "Installed (not running)"
-        }
-        return "Off"
+        if st.isSymlink { return L10n.text(.cacheJanitorBlocked, lang) }
+        if st.installed && st.loaded { return L10n.text(.cacheJanitorActive, lang) }
+        if st.installed { return L10n.text(.cacheJanitorInstalled, lang) }
+        return L10n.text(.cacheJanitorOff, lang)
     }
 
     private func janitorStatusColor(_ st: CacheJanitorAgentStatus) -> Color {

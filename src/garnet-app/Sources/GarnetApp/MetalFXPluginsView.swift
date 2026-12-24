@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet contributors
+
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
@@ -14,7 +17,7 @@ extension GarnetAppModel {
             self.fxActionMessage = statusNote
         } catch {
             self.fxActionFailed = true
-            self.fxActionMessage = "Failed to save MetalFX settings: \(error)"
+            self.fxActionMessage = t(.fxMsgSaveFailed, "\(error)")
         }
     }
 
@@ -27,7 +30,7 @@ extension GarnetAppModel {
         next.upscaler = upscaler
         next.framegen = framegen
         next.pluginId = (pluginId?.isEmpty == false) ? pluginId : nil
-        saveFXConfig(next, statusNote: "Saved global MetalFX and frame generation defaults.")
+        saveFXConfig(next, statusNote: t(.fxMsgSavedDefaults))
     }
 
     func setFXAppOverride(
@@ -39,7 +42,7 @@ extension GarnetAppModel {
         let trimmed = appKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             fxActionFailed = true
-            fxActionMessage = "Enter a bundle ID or executable name."
+            fxActionMessage = t(.fxMsgEnterKey)
             return
         }
         var next = fxConfig
@@ -48,13 +51,13 @@ extension GarnetAppModel {
             framegen: framegen,
             pluginId: (pluginId?.isEmpty == false) ? pluginId : nil
         )
-        saveFXConfig(next, statusNote: "Saved MetalFX override for \(trimmed).")
+        saveFXConfig(next, statusNote: t(.fxMsgOverrideSaved, trimmed))
     }
 
     func removeFXAppOverride(appKey: String) {
         var next = fxConfig
         next.appOverrides.removeValue(forKey: appKey)
-        saveFXConfig(next, statusNote: "Removed MetalFX override for \(appKey).")
+        saveFXConfig(next, statusNote: t(.fxMsgOverrideRemoved, appKey))
     }
 
     func importFXPlugin(from sourceURL: URL) {
@@ -84,7 +87,7 @@ extension GarnetAppModel {
                 }
                 self.installedFXPlugins = FXPluginManager.listInstalledPlugins()
                 self.fxActionFailed = false
-                self.fxActionMessage = "Installed plugin \(installed.manifest.displayName)."
+                self.fxActionMessage = self.t(.fxMsgInstalled, installed.manifest.displayName)
             case .failure(let err):
                 if let fxErr = err as? FXPluginError,
                    case .quarantineConfirmationRequired(let inspection) = fxErr {
@@ -92,7 +95,7 @@ extension GarnetAppModel {
                     self.pendingQuarantineInspection = inspection
                 } else {
                     self.fxActionFailed = true
-                    self.fxActionMessage = "Plugin import failed: \(err)"
+                    self.fxActionMessage = self.t(.fxMsgImportFailed, "\(err)")
                 }
             }
         }
@@ -128,10 +131,10 @@ extension GarnetAppModel {
                 }
                 self.installedFXPlugins = FXPluginManager.listInstalledPlugins()
                 self.fxActionFailed = false
-                self.fxActionMessage = "Trusted and installed plugin \(installed.manifest.displayName)."
+                self.fxActionMessage = self.t(.fxMsgTrustedInstalled, installed.manifest.displayName)
             case .failure(let err):
                 self.fxActionFailed = true
-                self.fxActionMessage = "Trusted install failed: \(err)"
+                self.fxActionMessage = self.t(.fxMsgTrustedFailed, "\(err)")
             }
         }
     }
@@ -144,7 +147,7 @@ extension GarnetAppModel {
     func reprobeFXPlugin(_ plugin: FXInstalledPlugin) {
         guard let cliURL = Self.locateBundledCLI() else {
             fxActionFailed = true
-            fxActionMessage = "Bundled garnetctl not found for plugin check."
+            fxActionMessage = t(.fxMsgCLIMissing)
             return
         }
         isBusy = true
@@ -159,9 +162,9 @@ extension GarnetAppModel {
             self.fxProbeResults[pid] = probe
             self.fxActionFailed = !probe.ok
             if probe.ok {
-                self.fxActionMessage = "Verified \(probe.displayName) v\(probe.version)."
+                self.fxActionMessage = self.t(.fxMsgVerified, probe.displayName, probe.version)
             } else {
-                self.fxActionMessage = "Check failed for \(pid): \(probe.error ?? "unknown error")"
+                self.fxActionMessage = self.t(.fxMsgCheckFailed, pid, probe.error ?? L10n.text(.commonUnknown, self.resolvedLanguage))
             }
         }
     }
@@ -182,14 +185,15 @@ extension GarnetAppModel {
             }
             self.installedFXPlugins = FXPluginManager.listInstalledPlugins()
             self.fxActionFailed = false
-            self.fxActionMessage = "Removed plugin \(plugin.manifest.displayName)."
+            self.fxActionMessage = t(.fxMsgRemoved, plugin.manifest.displayName)
         } catch {
             self.fxActionFailed = true
-            self.fxActionMessage = "Failed to remove plugin \(pid): \(error)"
+            self.fxActionMessage = t(.fxMsgRemoveFailed, pid, "\(error)")
         }
     }
 }
 
+/// Global MetalFX defaults, per-app overrides, and external `.garnetfx` plugins.
 struct MetalFXPluginsView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var newAppKey: String = ""
@@ -199,186 +203,23 @@ struct MetalFXPluginsView: View {
 
     private let upscalerChoices: [FXUpscalerBackend] = [.auto, .fsr3, .apple]
 
+    private var lang: ResolvedAppLanguage { model.resolvedLanguage }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("MetalFX")
-                        .font(.title2).bold()
-                    Text("Choose upscaling and frame generation backends, or manage external plugins.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                }
-                Spacer()
-                Button("Refresh") { model.refreshAll() }
+            PageHeader(
+                title: L10n.text(.fxTitle, lang),
+                subtitle: L10n.text(.fxSubtitle, lang)
+            ) {
+                Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
                     .disabled(model.isBusy)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
             Divider()
 
             Form {
-                Section("Global Defaults") {
-                    Picker(
-                        "MetalFX Upscaler",
-                        selection: Binding(
-                            get: { model.fxConfig.upscaler == .off ? .auto : model.fxConfig.upscaler },
-                            set: { model.updateGlobalFXSelection(upscaler: $0, framegen: model.fxConfig.framegen, pluginId: model.fxConfig.pluginId) }
-                        )
-                    ) {
-                        ForEach(upscalerChoices, id: \.self) { backend in
-                            Text(backend.displayName).tag(backend)
-                        }
-                    }
-                    .disabled(model.isBusy)
-
-                    Picker(
-                        "Frame Generation",
-                        selection: Binding(
-                            get: { model.fxConfig.framegen },
-                            set: { newFG in
-                                let pid = (newFG == .plugin && model.fxConfig.pluginId == nil)
-                                    ? model.installedFXPlugins.first?.manifest.pluginId
-                                    : model.fxConfig.pluginId
-                                model.updateGlobalFXSelection(upscaler: model.fxConfig.upscaler, framegen: newFG, pluginId: pid)
-                            }
-                        )
-                    ) {
-                        ForEach(FXFrameGenBackend.allCases, id: \.self) { backend in
-                            Text(backend.displayName).tag(backend)
-                        }
-                    }
-                    .disabled(model.isBusy)
-
-                    if model.fxConfig.framegen == .plugin || !model.installedFXPlugins.isEmpty {
-                        Picker(
-                            "External Plugin",
-                            selection: Binding(
-                                get: { model.fxConfig.pluginId ?? "" },
-                                set: { pid in
-                                    model.updateGlobalFXSelection(
-                                        upscaler: model.fxConfig.upscaler,
-                                        framegen: model.fxConfig.framegen,
-                                        pluginId: pid.isEmpty ? nil : pid
-                                    )
-                                }
-                            )
-                        ) {
-                            Text("None").tag("")
-                            ForEach(model.installedFXPlugins) { plugin in
-                                Text("\(plugin.manifest.displayName) (\(plugin.manifest.pluginId))")
-                                    .tag(plugin.manifest.pluginId)
-                            }
-                        }
-                        .disabled(model.isBusy)
-                    }
-
-                    Text("Applies automatically to standalone apps, Steam, and CrossOver without admin access. Sandboxed Mac App Store apps stay on Auto.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
-                    if !model.fxActionMessage.isEmpty {
-                        Text(model.fxActionMessage)
-                            .font(.caption)
-                            .foregroundColor(model.fxActionFailed ? .red : .green)
-                            .textSelection(.enabled)
-                    }
-                }
-
-                Section("Per-App Overrides") {
-                    HStack(spacing: 8) {
-                        TextField("Bundle ID or executable name (for example com.example.game)", text: $newAppKey)
-                            .textFieldStyle(.roundedBorder)
-                        Picker("Upscaler", selection: $newAppUpscaler) {
-                            ForEach(upscalerChoices, id: \.self) { u in
-                                Text(u.displayName).tag(u)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 110)
-
-                        Picker("Frame Generation", selection: $newAppFrameGen) {
-                            ForEach(FXFrameGenBackend.allCases, id: \.self) { f in
-                                Text(f.displayName).tag(f)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 155)
-
-                        Button("Save Override") {
-                            let pid = newAppFrameGen == .plugin
-                                ? (newAppPluginId.isEmpty ? model.installedFXPlugins.first?.manifest.pluginId : newAppPluginId)
-                                : nil
-                            model.setFXAppOverride(
-                                appKey: newAppKey,
-                                upscaler: newAppUpscaler,
-                                framegen: newAppFrameGen,
-                                pluginId: pid
-                            )
-                            newAppKey = ""
-                        }
-                        .disabled(model.isBusy || newAppKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-
-                    if newAppFrameGen == .plugin && !model.installedFXPlugins.isEmpty {
-                        Picker("Override Plugin", selection: $newAppPluginId) {
-                            Text("Use Global / First Installed").tag("")
-                            ForEach(model.installedFXPlugins) { plugin in
-                                Text(plugin.manifest.displayName).tag(plugin.manifest.pluginId)
-                            }
-                        }
-                    }
-
-                    let sortedKeys = model.fxConfig.appOverrides.keys.sorted()
-                    if sortedKeys.isEmpty {
-                        Text("No per-app overrides yet. All apps use the global defaults above.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    } else {
-                        ForEach(sortedKeys, id: \.self) { key in
-                            if let ov = model.fxConfig.appOverrides[key] {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(key)
-                                            .font(.subheadline).bold()
-                                        let uLabel = (ov.upscaler ?? model.fxConfig.upscaler).displayName
-                                        let fLabel = (ov.framegen ?? model.fxConfig.framegen).displayName
-                                        let pSuffix = ov.pluginId.map { " · Plugin: \($0)" } ?? ""
-                                        Text("Upscaler: \(uLabel) · FrameGen: \(fLabel)\(pSuffix)")
-                                            .font(.caption)
-                                            .foregroundColor(.secondary)
-                                    }
-                                    Spacer()
-                                    Button("Remove Override", role: .destructive) {
-                                        model.removeFXAppOverride(appKey: key)
-                                    }
-                                    .disabled(model.isBusy)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section("External Plugins") {
-                    FileDropRow(
-                        systemImage: "puzzlepiece.extension",
-                        message: "Drop a .garnetfx plugin or .dylib here to verify and install",
-                        buttonTitle: "Import Plugin…",
-                        disabled: model.isBusy,
-                        onPick: { pickPluginPanel() },
-                        onDropURL: { url in model.importFXPlugin(from: url) }
-                    )
-
-                    if model.installedFXPlugins.isEmpty {
-                        Text("No external plugins installed. Built-in FSR 3.1 and Garnet frame generation work out of the box.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    } else {
-                        ForEach(model.installedFXPlugins) { plugin in
-                            pluginCard(plugin)
-                        }
-                    }
-                }
+                globalSection
+                overridesSection
+                pluginsSection
             }
             .formStyle(.grouped)
         }
@@ -391,6 +232,186 @@ struct MetalFXPluginsView: View {
             if let inspection = model.pendingQuarantineInspection {
                 quarantineSheet(inspection)
             }
+        }
+    }
+
+    // MARK: - Global defaults
+
+    private var globalSection: some View {
+        Section {
+            Picker(
+                L10n.text(.fxUpscaler, lang),
+                selection: Binding(
+                    get: { model.fxConfig.upscaler == .off ? .auto : model.fxConfig.upscaler },
+                    set: { model.updateGlobalFXSelection(upscaler: $0, framegen: model.fxConfig.framegen, pluginId: model.fxConfig.pluginId) }
+                )
+            ) {
+                ForEach(upscalerChoices, id: \.self) { backend in
+                    Text(backend.displayName).tag(backend)
+                }
+            }
+            .disabled(model.isBusy)
+
+            Picker(
+                L10n.text(.fxFrameGeneration, lang),
+                selection: Binding(
+                    get: { model.fxConfig.framegen },
+                    set: { newFG in
+                        let pid = (newFG == .plugin && model.fxConfig.pluginId == nil)
+                            ? model.installedFXPlugins.first?.manifest.pluginId
+                            : model.fxConfig.pluginId
+                        model.updateGlobalFXSelection(upscaler: model.fxConfig.upscaler, framegen: newFG, pluginId: pid)
+                    }
+                )
+            ) {
+                ForEach(FXFrameGenBackend.allCases, id: \.self) { backend in
+                    Text(backend.displayName).tag(backend)
+                }
+            }
+            .disabled(model.isBusy)
+
+            if model.fxConfig.framegen == .plugin || !model.installedFXPlugins.isEmpty {
+                Picker(
+                    L10n.text(.fxExternalPlugin, lang),
+                    selection: Binding(
+                        get: { model.fxConfig.pluginId ?? "" },
+                        set: { pid in
+                            model.updateGlobalFXSelection(
+                                upscaler: model.fxConfig.upscaler,
+                                framegen: model.fxConfig.framegen,
+                                pluginId: pid.isEmpty ? nil : pid
+                            )
+                        }
+                    )
+                ) {
+                    Text(L10n.text(.commonNone, lang)).tag("")
+                    ForEach(model.installedFXPlugins) { plugin in
+                        Text("\(plugin.manifest.displayName) (\(plugin.manifest.pluginId))")
+                            .tag(plugin.manifest.pluginId)
+                    }
+                }
+                .disabled(model.isBusy)
+            }
+
+            Text(L10n.text(.fxAppliesNote, lang))
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            if !model.fxActionMessage.isEmpty {
+                Text(model.fxActionMessage)
+                    .font(.caption)
+                    .foregroundColor(model.fxActionFailed ? .red : .green)
+                    .textSelection(.enabled)
+            }
+        } header: {
+            Text(L10n.text(.fxGlobalSection, lang))
+        }
+    }
+
+    // MARK: - Per-app overrides
+
+    private var overridesSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                TextField(L10n.text(.fxKeyField, lang), text: $newAppKey)
+                    .textFieldStyle(.roundedBorder)
+                Picker(L10n.text(.fxUpscaler, lang), selection: $newAppUpscaler) {
+                    ForEach(upscalerChoices, id: \.self) { u in
+                        Text(u.displayName).tag(u)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 110)
+
+                Picker(L10n.text(.fxFrameGeneration, lang), selection: $newAppFrameGen) {
+                    ForEach(FXFrameGenBackend.allCases, id: \.self) { f in
+                        Text(f.displayName).tag(f)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 155)
+
+                Button(L10n.text(.fxSaveOverride, lang)) {
+                    let pid = newAppFrameGen == .plugin
+                        ? (newAppPluginId.isEmpty ? model.installedFXPlugins.first?.manifest.pluginId : newAppPluginId)
+                        : nil
+                    model.setFXAppOverride(
+                        appKey: newAppKey,
+                        upscaler: newAppUpscaler,
+                        framegen: newAppFrameGen,
+                        pluginId: pid
+                    )
+                    newAppKey = ""
+                }
+                .disabled(model.isBusy || newAppKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            if newAppFrameGen == .plugin && !model.installedFXPlugins.isEmpty {
+                Picker(L10n.text(.fxOverridePlugin, lang), selection: $newAppPluginId) {
+                    Text(L10n.text(.fxUseGlobalFirst, lang)).tag("")
+                    ForEach(model.installedFXPlugins) { plugin in
+                        Text(plugin.manifest.displayName).tag(plugin.manifest.pluginId)
+                    }
+                }
+            }
+
+            let sortedKeys = model.fxConfig.appOverrides.keys.sorted()
+            if sortedKeys.isEmpty {
+                Text(L10n.text(.fxNoOverrides, lang))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(sortedKeys, id: \.self) { key in
+                    if let ov = model.fxConfig.appOverrides[key] {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(key)
+                                    .font(.subheadline).bold()
+                                let uLabel = (ov.upscaler ?? model.fxConfig.upscaler).displayName
+                                let fLabel = (ov.framegen ?? model.fxConfig.framegen).displayName
+                                let pSuffix = ov.pluginId.map { L10n.format(.fxPluginSummarySuffix, lang, $0) } ?? ""
+                                Text(L10n.format(.fxUpscalerSummary, lang, uLabel, fLabel, pSuffix))
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button(L10n.text(.fxRemoveOverride, lang), role: .destructive) {
+                                model.removeFXAppOverride(appKey: key)
+                            }
+                            .disabled(model.isBusy)
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text(L10n.text(.fxOverridesSection, lang))
+        }
+    }
+
+    // MARK: - External plugins
+
+    private var pluginsSection: some View {
+        Section {
+            FileDropRow(
+                systemImage: "puzzlepiece.extension",
+                message: L10n.text(.fxPluginDrop, lang),
+                buttonTitle: L10n.text(.fxImportPlugin, lang),
+                disabled: model.isBusy,
+                onPick: { pickPluginPanel() },
+                onDropURL: { url in model.importFXPlugin(from: url) }
+            )
+
+            if model.installedFXPlugins.isEmpty {
+                Text(L10n.text(.fxNoPlugins, lang))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(model.installedFXPlugins) { plugin in
+                    pluginCard(plugin)
+                }
+            }
+        } header: {
+            Text(L10n.text(.fxPluginsSection, lang))
         }
     }
 
@@ -413,38 +434,28 @@ struct MetalFXPluginsView: View {
 
             HStack(spacing: 6) {
                 ForEach(caps, id: \.self) { cap in
-                    Text(capLabel(cap))
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.14))
-                        .foregroundColor(.accentColor)
-                        .cornerRadius(4)
+                    Badge(text: capLabel(cap), color: .accentColor)
                 }
                 if plugin.hasQuarantine {
-                    Text("Quarantined")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.red.opacity(0.16))
-                        .foregroundColor(.red)
-                        .cornerRadius(4)
+                    Badge(text: L10n.text(.fxQuarantined, lang), color: .red)
                 }
             }
 
             if let p = probe {
-                Text(p.ok ? "Plugin verified." : "Check failed: \(p.error ?? "unknown error")")
+                Text(p.ok
+                     ? L10n.text(.fxPluginVerified, lang)
+                     : L10n.format(.fxPluginCheckFailed, lang, p.error ?? L10n.text(.commonUnknown, lang)))
                     .font(.caption)
                     .foregroundColor(p.ok ? .green : .red)
             }
 
-            DisclosureGroup("Signing & Hash Details") {
+            DisclosureGroup(L10n.text(.fxSigningDetails, lang)) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Plugin ID: \(plugin.manifest.pluginId)")
-                    Text("SHA-256: \(plugin.manifest.sha256)")
-                    Text("Signing: \(plugin.signature.authority)")
+                    Text(L10n.format(.fxPluginId, lang, plugin.manifest.pluginId))
+                    Text(L10n.format(.fxPluginSha, lang, plugin.manifest.sha256))
+                    Text(L10n.format(.fxPluginSigning, lang, plugin.signature.authority))
                     if let p = probe, p.ok {
-                        Text("Required host features: 0x\(String(p.requiredHostFeatures, radix: 16))")
+                        Text(L10n.format(.fxPluginFeatures, lang, String(p.requiredHostFeatures, radix: 16)))
                     }
                 }
                 .font(.system(.caption, design: .monospaced))
@@ -455,12 +466,12 @@ struct MetalFXPluginsView: View {
             .font(.caption)
 
             HStack {
-                Button("Check Plugin") {
+                Button(L10n.text(.fxCheckPlugin, lang)) {
                     model.reprobeFXPlugin(plugin)
                 }
                 .disabled(model.isBusy)
 
-                Button("Remove Plugin", role: .destructive) {
+                Button(L10n.text(.fxRemovePlugin, lang), role: .destructive) {
                     model.removeFXPlugin(plugin)
                 }
                 .disabled(model.isBusy)
@@ -499,40 +510,40 @@ struct MetalFXPluginsView: View {
                 Image(systemName: "exclamationmark.shield.fill")
                     .font(.title2)
                     .foregroundColor(.orange)
-                Text("Trust Downloaded Plugin?")
+                Text(L10n.text(.fxTrustTitle, lang))
                     .font(.title3).bold()
             }
 
-            Text("macOS blocks newly downloaded plugins until you approve them. Garnet never removes quarantine automatically.")
+            Text(L10n.text(.fxTrustBody, lang))
                 .font(.callout)
                 .foregroundColor(.secondary)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Source: \(inspection.sourcePath)")
+                Text(L10n.format(.fxTrustSource, lang, inspection.sourcePath))
                     .font(.caption).textSelection(.enabled)
-                Text("SHA-256: \(inspection.sha256)")
+                Text(L10n.format(.fxPluginSha, lang, inspection.sha256))
                     .font(.caption.monospaced()).textSelection(.enabled)
-                Text("Signing Identity: \(inspection.signature.authority)")
+                Text(L10n.format(.fxTrustIdentity, lang, inspection.signature.authority))
                     .font(.caption)
-                Text("Compatibility: \(inspection.signature.compatibilityBadge.rawValue)")
+                Text(L10n.format(.fxTrustCompatibility, lang, inspection.signature.compatibilityBadge.rawValue))
                     .font(.caption)
-                Text("Binary: \(inspection.machO.detail)")
+                Text(L10n.format(.fxTrustBinary, lang, inspection.machO.detail))
                     .font(.caption)
             }
             .padding(10)
             .background(Color.secondary.opacity(0.08))
             .cornerRadius(8)
 
-            Text("Trusting this plugin copies it into your Garnet Plugins folder and clears quarantine on the installed copy only.")
+            Text(L10n.text(.fxTrustNote, lang))
                 .font(.caption)
                 .foregroundColor(.secondary)
 
             HStack {
                 Spacer()
-                Button("Cancel") {
+                Button(L10n.text(.commonCancel, lang)) {
                     model.cancelQuarantineConfirmation()
                 }
-                Button("Trust and Install") {
+                Button(L10n.text(.fxTrustInstall, lang)) {
                     model.confirmTrustAndInstallQuarantinedPlugin()
                 }
                 .buttonStyle(.borderedProminent)
@@ -547,8 +558,8 @@ struct MetalFXPluginsView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        panel.message = "Select a .garnetfx plugin bundle or bare .dylib library"
-        panel.prompt = "Import"
+        panel.message = L10n.text(.fxPickMessage, lang)
+        panel.prompt = L10n.text(.fxPickPrompt, lang)
         if panel.runModal() == .OK, let url = panel.url {
             model.importFXPlugin(from: url)
         }

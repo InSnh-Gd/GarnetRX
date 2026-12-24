@@ -21,6 +21,9 @@ final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegat
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        model.onLanguageChange = { [weak self] in
+            self?.buildMainMenu()
+        }
         buildMainMenu()
         showMainWindow()
         NSApp.activate()
@@ -85,47 +88,79 @@ final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegat
     }
 
     private func buildMainMenu() {
+        let lang = model.resolvedLanguage
         let mainMenu = NSMenu()
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About Garnet", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: L10n.text(.menuAbout, lang), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide Garnet", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: L10n.text(.menuHide, lang), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: L10n.text(.menuHideOthers, lang), action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
-        appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: L10n.text(.menuShowAll, lang), action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit Garnet", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: L10n.text(.menuQuit, lang), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
         let editMenuItem = NSMenuItem()
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editMenu = NSMenu(title: L10n.text(.menuEdit, lang))
+        editMenu.addItem(withTitle: L10n.text(.menuCut, lang), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: L10n.text(.menuCopy, lang), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: L10n.text(.menuPaste, lang), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: L10n.text(.menuSelectAll, lang), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
         let viewMenuItem = NSMenuItem()
-        let viewMenu = NSMenu(title: "View")
-        let toggleItem = viewMenu.addItem(withTitle: "Toggle Sidebar", action: #selector(NSSplitViewController.toggleSidebar(_:)), keyEquivalent: "s")
+        let viewMenu = NSMenu(title: L10n.text(.menuView, lang))
+        let toggleItem = viewMenu.addItem(withTitle: L10n.text(.menuToggleSidebar, lang), action: #selector(NSSplitViewController.toggleSidebar(_:)), keyEquivalent: "s")
         toggleItem.keyEquivalentModifierMask = [.command, .control]
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(languageMenuItem(lang))
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
         let windowMenuItem = NSMenuItem()
-        let windowMenu = NSMenu(title: "Window")
-        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
-        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let windowMenu = NSMenu(title: L10n.text(.menuWindow, lang))
+        windowMenu.addItem(withTitle: L10n.text(.menuMinimize, lang), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: L10n.text(.menuZoom, lang), action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(withTitle: L10n.text(.menuClose, lang), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)
 
         NSApp.mainMenu = mainMenu
         NSApp.windowsMenu = windowMenu
+    }
+
+    /// Language submenu mirrored from the sidebar footer, so switching takes one click from the menu bar.
+    private func languageMenuItem(_ lang: ResolvedAppLanguage) -> NSMenuItem {
+        let item = NSMenuItem(title: L10n.text(.languageLabel, lang), action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: L10n.text(.languageLabel, lang))
+        let choices: [(AppLanguagePreference, L10nKey)] = [
+            (.system, .languageSystem),
+            (.english, .languageEnglish),
+            (.simplifiedChinese, .languageSimplifiedChinese),
+        ]
+        for (preference, key) in choices {
+            let entry = submenu.addItem(
+                withTitle: L10n.text(key, lang),
+                action: #selector(selectLanguageFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            entry.target = self
+            entry.representedObject = preference.rawValue
+            entry.state = (model.languagePreference == preference) ? .on : .off
+        }
+        item.submenu = submenu
+        return item
+    }
+
+    @objc private func selectLanguageFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let preference = AppLanguagePreference(rawValue: raw) else { return }
+        model.setLanguagePreference(preference)
     }
 }
 
@@ -133,11 +168,44 @@ struct SidebarView: View {
     @ObservedObject var model: GarnetAppModel
 
     var body: some View {
-        List(GarnetSection.allCases, selection: $model.selectedSection) { sec in
-            Label(sec.title, systemImage: sec.systemImage)
-                .tag(sec)
+        List(selection: $model.selectedSection) {
+            Section(L10n.text(.sidebarMonitorGroup, model.resolvedLanguage)) {
+                ForEach(GarnetSection.monitorHardware) { row($0) }
+            }
+            Section(L10n.text(.sidebarGraphicsGroup, model.resolvedLanguage)) {
+                ForEach(GarnetSection.graphicsApps) { row($0) }
+            }
+            Section(L10n.text(.sidebarSetupGroup, model.resolvedLanguage)) {
+                ForEach(GarnetSection.setupMaintenance) { row($0) }
+            }
         }
         .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            languagePicker
+        }
+    }
+
+    private func row(_ section: GarnetSection) -> some View {
+        Label(L10n.text(section.titleKey, model.resolvedLanguage), systemImage: section.systemImage)
+            .tag(section)
+    }
+
+    private var languagePicker: some View {
+        Picker(L10n.text(.languageLabel, model.resolvedLanguage), selection: Binding(
+            get: { model.languagePreference },
+            set: { model.setLanguagePreference($0) }
+        )) {
+            ForEach(AppLanguagePreference.allCases) { preference in
+                Text(L10n.text(preference.titleKey, model.resolvedLanguage)).tag(preference)
+            }
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .help(L10n.text(.languageLabel, model.resolvedLanguage))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
     }
 }
 
@@ -147,53 +215,83 @@ struct DetailView: View {
     var body: some View {
         Group {
             switch model.selectedSection ?? .install {
-            case .install:
-                InstallView(model: model)
-            case .opencore:
-                OpenCoreAssistantView(model: model)
-            case .status:
-                StatusTroubleshootView(model: model)
+            case .overview:
+                OverviewView(model: model)
+            case .cooling:
+                CoolingPowerView(model: model)
+            case .display:
+                DisplayView(model: model)
             case .apps:
-                AppsTuningView(model: model)
+                AppsMetalView(model: model)
             case .vulkan:
                 VulkanRoutingView(model: model)
             case .metalfx:
                 MetalFXPluginsView(model: model)
+            case .install:
+                InstallView(model: model)
+            case .opencore:
+                OpenCoreAssistantView(model: model)
+            case .diagnostics:
+                DiagnosticsRecoveryView(model: model)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
+/// Sidebar destinations. The order inside each group is the rendered order.
 enum GarnetSection: String, CaseIterable, Identifiable {
-    case install
-    case opencore
-    case status
+    case overview
+    case cooling
+    case display
     case apps
     case vulkan
     case metalfx
+    case install
+    case opencore
+    case diagnostics
 
     var id: String { rawValue }
 
-    var title: String {
+    static let monitorHardware: [GarnetSection] = [.overview, .cooling, .display]
+    static let graphicsApps: [GarnetSection] = [.apps, .vulkan, .metalfx]
+    static let setupMaintenance: [GarnetSection] = [.install, .opencore, .diagnostics]
+
+    var titleKey: L10nKey {
         switch self {
-        case .install: return "Install"
-        case .opencore: return "OpenCore"
-        case .status: return "Status"
-        case .apps: return "App Tuning"
-        case .vulkan: return "Vulkan & OpenGL"
-        case .metalfx: return "MetalFX"
+        case .overview: return .sectionOverview
+        case .cooling: return .sectionCooling
+        case .display: return .sectionDisplay
+        case .apps: return .sectionApps
+        case .vulkan: return .sectionVulkan
+        case .metalfx: return .sectionMetalFX
+        case .install: return .sectionInstall
+        case .opencore: return .sectionOpenCore
+        case .diagnostics: return .sectionDiagnostics
         }
     }
 
     var systemImage: String {
         switch self {
-        case .install: return "arrow.down.circle"
-        case .opencore: return "checklist"
-        case .status: return "stethoscope"
+        case .overview: return "gauge.with.dots.needle.50percent"
+        case .cooling: return "fanblades"
+        case .display: return "display"
         case .apps: return "speedometer"
         case .vulkan: return "cube.transparent"
         case .metalfx: return "sparkles.rectangle.stack"
+        case .install: return "arrow.down.circle"
+        case .opencore: return "checklist"
+        case .diagnostics: return "stethoscope"
+        }
+    }
+}
+
+extension AppLanguagePreference {
+    var titleKey: L10nKey {
+        switch self {
+        case .system: return .languageSystem
+        case .english: return .languageEnglish
+        case .simplifiedChinese: return .languageSimplifiedChinese
         }
     }
 }
@@ -201,6 +299,22 @@ enum GarnetSection: String, CaseIterable, Identifiable {
 @MainActor
 final class GarnetAppModel: ObservableObject {
     @Published var selectedSection: GarnetSection? = .install
+    @Published private(set) var languagePreference: AppLanguagePreference = AppLanguagePreference.load() {
+        didSet {
+            guard languagePreference != oldValue else { return }
+            languagePreference.save()
+            onLanguageChange?()
+        }
+    }
+    /// Called after the language preference changes so the AppKit main menu can rebuild its titles.
+    var onLanguageChange: (() -> Void)?
+
+    var resolvedLanguage: ResolvedAppLanguage { languagePreference.resolve() }
+
+    func setLanguagePreference(_ preference: AppLanguagePreference) {
+        languagePreference = preference
+    }
+
     @Published var payloadURL: URL?
     @Published var verifiedPayload: VerifiedPayloadInfo?
     @Published var payloadError: String?
@@ -315,7 +429,30 @@ final class GarnetAppModel: ObservableObject {
     @Published var persistFanSettingsAcrossReboots: Bool = true
     @Published var savedTuningStatus: GarnetTuningSavedStatus?
 
+    @Published var onlineDisplays: [OnlineDisplaySnapshot] = []
+    @Published var selectedDisplayID: UInt32?
+    @Published var displayRotationAngle: DisplayRotationAngle = .deg0
+    @Published var isRotatingDisplay: Bool = false
+    @Published var displayRotationMessage: String = ""
+    @Published var displayRotationFailed: Bool = false
+
     private let env = HostEnvironment()
+
+    /// Placeholder produced off the main actor for a missing embedded payload; replaced with
+    /// localized copy when the snapshot is applied.
+    nonisolated static let embeddedPayloadMissingMarker = "\u{1}embedded-payload-missing"
+
+    /// Translate a key in the currently selected language. Model status text is captured at the
+    /// moment an action runs, matching how the activity log keeps a stable history.
+    func t(_ key: L10nKey, _ args: CVarArg...) -> String {
+        guard !args.isEmpty else { return L10n.text(key, resolvedLanguage) }
+        return String(format: L10n.text(key, resolvedLanguage), arguments: args)
+    }
+
+    /// Channel names come from `GarnetCore`, which has no copy table of its own.
+    func channelLabel(_ channel: ReleaseChannel) -> String {
+        channel == .stable ? t(.instStable) : t(.instCuttingEdge)
+    }
 
     /// Taken at launch so that a later swap of the bundled binary is not run as root.
     static let launchCLIDigest: String? = locateBundledCLI().flatMap { try? PayloadVerifier.sha256Hex(fileURL: $0) }
@@ -404,7 +541,7 @@ final class GarnetAppModel: ObservableObject {
                         pErr = "\(error)"
                     }
                 } else {
-                    pErr = "Embedded driver payload not found in application bundle."
+                    pErr = Self.embeddedPayloadMissingMarker
                 }
                 let bState = DiagnosticsManager.inspectInstalledGPUBundleState(env: currentEnv, payloadURL: pURL, installMode: effectiveInstallMode)
                 let meReg = DiagnosticsManager.registerMediaExtension(
@@ -434,7 +571,11 @@ final class GarnetAppModel: ObservableObject {
                 }
             }
             self.verifiedPayload = snap.vInfo
-            self.payloadError = snap.pErr
+            if snap.pErr == Self.embeddedPayloadMissingMarker {
+                self.payloadError = self.t(.msgPayloadMissing)
+            } else {
+                self.payloadError = snap.pErr
+            }
             if self.selectedInstallMode == snap.effectiveInstallMode {
                 self.preflight = snap.pf
             } else {
@@ -570,12 +711,12 @@ final class GarnetAppModel: ObservableObject {
         guard !isMountingEFI else { return }
         guard EFIPartitionInfo.isValidBSDPartition(deviceID) else {
             efiStatusFailed = true
-            efiStatusMessage = "Invalid EFI partition identifier: \(deviceID)"
+            efiStatusMessage = t(.msgEfiInvalid, deviceID)
             return
         }
         isMountingEFI = true
         efiStatusFailed = false
-        efiStatusMessage = (verb == "mount") ? "Mounting \(deviceID)..." : "Unmounting \(deviceID)..."
+        efiStatusMessage = (verb == "mount") ? t(.msgEfiMounting, deviceID) : t(.msgEfiUnmounting, deviceID)
         let currentEnv = env
 
         Task { [weak self] in
@@ -595,7 +736,7 @@ final class GarnetAppModel: ObservableObject {
             if outcome.res.exitCode != 0 {
                 self.efiStatusFailed = true
                 let detail = outcome.res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.efiStatusMessage = detail.isEmpty ? "diskutil \(verb) \(deviceID) failed (exit \(outcome.res.exitCode))" : detail
+                self.efiStatusMessage = detail.isEmpty ? t(.msgEfiActionFailed, verb, deviceID, outcome.res.exitCode) : detail
                 self.appendLog("EFI \(verb) \(deviceID) failed: \(self.efiStatusMessage)")
                 return
             }
@@ -620,9 +761,9 @@ final class GarnetAppModel: ObservableObject {
                         }
                     }
                     self.multiDisplayEnabled = (try? OpenCoreValidator.readMultiDisplay(configURL: cfgURL)) ?? true
-                    self.efiStatusMessage = "Mounted \(deviceID). Found \(ocPath)."
+                    self.efiStatusMessage = t(.msgEfiMountedWithConfig, deviceID, ocPath)
                 } else {
-                    self.efiStatusMessage = "Mounted \(deviceID), no OpenCore config.plist found."
+                    self.efiStatusMessage = t(.msgEfiMountedNoConfig, deviceID)
                 }
             } else {
                 if let active = self.activeOpenCoreConfigURL,
@@ -631,7 +772,7 @@ final class GarnetAppModel: ObservableObject {
                     self.bootKCEFIKextsUpToDate = nil
                     self.refreshBootKCMigrationStatus()
                 }
-                self.efiStatusMessage = "Unmounted \(deviceID)"
+                self.efiStatusMessage = t(.msgEfiUnmounted, deviceID)
             }
             self.appendLog(self.efiStatusMessage)
         }
@@ -643,12 +784,12 @@ final class GarnetAppModel: ObservableObject {
 
     func runInstall(dryRun: Bool) {
         guard let pURL = payloadURL else {
-            appendLog("ERROR: Embedded payload missing.")
+            appendLog("ERROR: " + t(.msgPayloadMissing))
             return
         }
         let needsNavi48Ack = requiresExperimentalNavi48Ack
         if needsNavi48Ack && !allowExperimentalNavi48 {
-            appendLog("ERROR: Experimental Navi 48 (non-0xC0/0xC2/0xC3 1002:7550 / non-kicker 1002:7551) confirmation required before running install.")
+            appendLog("ERROR: " + t(.msgNavi48AckRequired))
             return
         }
         var args = ["install", "--payload", pURL.path, "--mode", selectedInstallMode.rawValue]
@@ -656,10 +797,10 @@ final class GarnetAppModel: ObservableObject {
         if needsNavi48Ack { args.append("--experimental-navi48") }
         if dryRun { args.append("--dry-run") }
         if dryRun {
-            runCLI(args: args, requiresAdmin: false, title: "Install Dry-Run")
+            runCLI(args: args, requiresAdmin: false, title: t(.actInstallDryRun))
         } else {
             let wasBootKC = (selectedInstallMode == .bootkc)
-            runCLI(args: args, requiresAdmin: true, title: "Install / Upgrade Driver") { [weak self] in
+            runCLI(args: args, requiresAdmin: true, title: t(.actInstallUpgrade)) { [weak self] in
                 if wasBootKC {
                     self?.justCompletedBootKCInstall = true
                     self?.refreshBootKCEFIKextState()
@@ -682,7 +823,7 @@ final class GarnetAppModel: ObservableObject {
         guard !isRegisteringMediaExtension else { return }
         isRegisteringMediaExtension = true
         mediaExtensionActionFailed = false
-        mediaExtensionActionMessage = "Registering Garnet Video Decoder with macOS..."
+        mediaExtensionActionMessage = t(.mediaRegistering)
         let currentEnv = env
         Task { [weak self] in
             let reg = await Task.detached {
@@ -730,13 +871,13 @@ final class GarnetAppModel: ObservableObject {
         var args = ["uninstall"]
         if removeDenylistOnUninstall { args.append("--remove-denylist") }
         if dryRun { args.append("--dry-run") }
-        runCLI(args: args, requiresAdmin: !dryRun, title: dryRun ? "Uninstall Dry-Run" : "Uninstall Driver")
+        runCLI(args: args, requiresAdmin: !dryRun, title: dryRun ? t(.actUninstallDryRun) : t(.actUninstall))
     }
 
     func runRebuildAux(dryRun: Bool) {
         var args = ["rebuild-aux"]
         if dryRun { args.append("--dry-run") }
-        runCLI(args: args, requiresAdmin: !dryRun, title: dryRun ? "Rebuild AuxKC Dry-Run" : "Rebuild AuxKC")
+        runCLI(args: args, requiresAdmin: !dryRun, title: dryRun ? t(.actRebuildAuxDryRun) : t(.actRebuildAux))
     }
 
     func markAMFIModeEditedByUser() {
@@ -756,22 +897,22 @@ final class GarnetAppModel: ObservableObject {
     }
 
     func addDenylistApp(at appURL: URL) {
-        runCLI(args: ["denylist", "add-app", appURL.path], requiresAdmin: true, title: "Denylist Add App")
+        runCLI(args: ["denylist", "add-app", appURL.path], requiresAdmin: true, title: t(.actDenylistAddApp))
     }
 
     func addDenylistProc(_ name: String) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        runCLI(args: ["denylist", "add-proc", clean], requiresAdmin: true, title: "Denylist Add Process")
+        runCLI(args: ["denylist", "add-proc", clean], requiresAdmin: true, title: t(.actDenylistAddProcess))
     }
 
     func removeDenylistEntry(_ entry: DenylistEntry) {
         let cmd = (entry.kind == .bundle) ? "remove-bundle" : "remove-proc"
-        runCLI(args: ["denylist", cmd, entry.value], requiresAdmin: true, title: "Denylist Remove")
+        runCLI(args: ["denylist", cmd, entry.value], requiresAdmin: true, title: t(.actDenylistRemove))
     }
 
     func clearDenylist() {
-        runCLI(args: ["denylist", "clear"], requiresAdmin: true, title: "Clear Denylist")
+        runCLI(args: ["denylist", "clear"], requiresAdmin: true, title: t(.actDenylistClear))
     }
 
     func setVulkanGlobalRoutingEnabled(_ enabled: Bool) {
@@ -782,14 +923,14 @@ final class GarnetAppModel: ObservableObject {
         }
         guard let cliURL = Self.locateBundledCLI() else {
             vulkanActionFailed = true
-            vulkanActionMessage = "Bundled garnetctl executable not found."
+            vulkanActionMessage = t(.msgBundledCLIMissing)
             appendLog("ERROR [Vulkan]: \(vulkanActionMessage)")
             return
         }
         isBusy = true
         vulkanActionFailed = false
         let currentEnv = env
-        let title = enabled ? "Enable Global Native Vulkan Routing" : "Disable Global Native Vulkan Routing"
+        let title = enabled ? t(.actVulkanEnable) : t(.actVulkanDisable)
         appendLog("Starting \(title): garnetctl \(args.joined(separator: " "))")
 
         let digest = Self.launchCLIDigest ?? ""
@@ -809,11 +950,11 @@ final class GarnetAppModel: ObservableObject {
             if outcome.cmd.exitCode != 0 {
                 self.vulkanActionFailed = true
                 let detail = outcome.cmd.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.vulkanActionMessage = detail.isEmpty ? "\(title) failed (exit \(outcome.cmd.exitCode))" : detail
+                self.vulkanActionMessage = detail.isEmpty ? self.t(.msgActionFailedExit, title, outcome.cmd.exitCode) : detail
                 self.appendLog("ERROR [Vulkan]: \(self.vulkanActionMessage)")
             } else {
                 self.vulkanActionFailed = false
-                let baseMsg = outcome.session?.message ?? "\(title) succeeded."
+                let baseMsg = outcome.session?.message ?? self.t(.msgActionSucceeded, title)
                 if let adv = outcome.session?.steamRestartAdvisory {
                     self.vulkanActionMessage = "\(baseMsg) \(adv)"
                 } else {
@@ -835,7 +976,7 @@ final class GarnetAppModel: ObservableObject {
             refreshAll()
         } catch {
             vulkanActionFailed = true
-            vulkanActionMessage = "Failed to update WSI mode: \(error)"
+            vulkanActionMessage = t(.msgVulkanWSIFailed, "\(error)")
             appendLog("ERROR [Vulkan WSI]: \(error)")
         }
     }
@@ -846,7 +987,7 @@ final class GarnetAppModel: ObservableObject {
         do {
             let res = try VulkanRoutingManager.addDenylistTarget(clean, env: env)
             vulkanActionFailed = false
-            vulkanActionMessage = "Added \(res.entry.displayLabel) to Vulkan MoltenVK opt-out list."
+            vulkanActionMessage = t(.msgVulkanOptOutAdded, res.entry.displayLabel)
             appendLog(vulkanActionMessage)
             refreshAll()
             if vulkanScanReport != nil {
@@ -854,7 +995,7 @@ final class GarnetAppModel: ObservableObject {
             }
         } catch {
             vulkanActionFailed = true
-            vulkanActionMessage = "Failed to add Vulkan denylist target: \(error)"
+            vulkanActionMessage = t(.msgVulkanOptOutAddFailed, "\(error)")
             appendLog("ERROR [Vulkan Denylist]: \(error)")
         }
     }
@@ -871,7 +1012,7 @@ final class GarnetAppModel: ObservableObject {
                 totalRemoved += sysRes.removed
             }
             vulkanActionFailed = false
-            vulkanActionMessage = "Removed \(entry.displayLabel) from Vulkan opt-out list (\(totalRemoved) entry removed)."
+            vulkanActionMessage = t(.msgVulkanOptOutRemoved, entry.displayLabel, totalRemoved)
             appendLog(vulkanActionMessage)
             refreshAll()
             if vulkanScanReport != nil {
@@ -879,7 +1020,7 @@ final class GarnetAppModel: ObservableObject {
             }
         } catch {
             vulkanActionFailed = true
-            vulkanActionMessage = "Failed to remove Vulkan denylist entry (system entries may require sudo garnetctl vulkan deny remove): \(error)"
+            vulkanActionMessage = t(.msgVulkanOptOutRemoveFailed, "\(error)")
             appendLog("ERROR [Vulkan Denylist]: \(error)")
         }
     }
@@ -896,7 +1037,7 @@ final class GarnetAppModel: ObservableObject {
             self.isScanningVulkanApps = false
             self.vulkanScanReport = report
             self.vulkanStatus = VulkanRoutingManager.collectStatus(env: currentEnv)
-            self.appendLog("Vulkan read-only scan found \(report.apps.count) app(s) and \(report.bottles.count) bottle(s).")
+            self.appendLog(self.t(.msgVulkanScanResult, report.apps.count, report.bottles.count))
         }
     }
 
@@ -924,7 +1065,7 @@ final class GarnetAppModel: ObservableObject {
                 self.appendLog(res.message)
             case .failure(let err):
                 self.vulkanActionFailed = true
-                self.vulkanActionMessage = "Failed to enable direct RADV for \(bottle.name): \(err)"
+                self.vulkanActionMessage = self.t(.msgBottleEnableFailed, bottle.name, "\(err)")
                 self.appendLog("ERROR [Vulkan Bottle]: \(err)")
             }
             self.refreshAll()
@@ -955,7 +1096,7 @@ final class GarnetAppModel: ObservableObject {
                 self.appendLog(res.message)
             case .failure(let err):
                 self.vulkanActionFailed = true
-                self.vulkanActionMessage = "Failed to update OpenGL 4.6 for \(bottle.name): \(err)"
+                self.vulkanActionMessage = self.t(.msgBottleOpenGLFailed, bottle.name, "\(err)")
                 self.appendLog("ERROR [Bottle OpenGL 4.6]: \(err)")
             }
             self.refreshAll()
@@ -982,7 +1123,7 @@ final class GarnetAppModel: ObservableObject {
                 self.appendLog(res.message)
             case .failure(let err):
                 self.vulkanActionFailed = true
-                self.vulkanActionMessage = "Failed to undo bottle \(bottle.name): \(err)"
+                self.vulkanActionMessage = self.t(.msgBottleUndoFailed, bottle.name, "\(err)")
                 self.appendLog("ERROR [Vulkan Bottle]: \(err)")
             }
             self.refreshAll()
@@ -994,14 +1135,14 @@ final class GarnetAppModel: ObservableObject {
         let args = ["opengl", sub]
         guard let cliURL = Self.locateBundledCLI() else {
             openglActionFailed = true
-            openglActionMessage = "Bundled garnetctl executable not found."
+            openglActionMessage = t(.msgBundledCLIMissing)
             appendLog("ERROR [OpenGL]: \(openglActionMessage)")
             return
         }
         isBusy = true
         openglActionFailed = false
         let currentEnv = env
-        let title = enabled ? "Enable OpenGL 4.6 Zink Runtime" : "Disable OpenGL 4.6 Zink Runtime"
+        let title = enabled ? t(.actOpenGLEnable) : t(.actOpenGLDisable)
         appendLog("Starting \(title): garnetctl \(args.joined(separator: " "))")
 
         let digest = Self.launchCLIDigest ?? ""
@@ -1020,11 +1161,11 @@ final class GarnetAppModel: ObservableObject {
             if outcome.cmd.exitCode != 0 {
                 self.openglActionFailed = true
                 let detail = outcome.cmd.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.openglActionMessage = detail.isEmpty ? "\(title) failed (exit \(outcome.cmd.exitCode))" : detail
+                self.openglActionMessage = detail.isEmpty ? self.t(.msgActionFailedExit, title, outcome.cmd.exitCode) : detail
                 self.appendLog("ERROR [OpenGL]: \(self.openglActionMessage)")
             } else {
                 self.openglActionFailed = false
-                self.openglActionMessage = outcome.session?.message ?? "\(title) succeeded."
+                self.openglActionMessage = outcome.session?.message ?? self.t(.msgActionSucceeded, title)
                 self.appendLog(self.openglActionMessage)
             }
             self.refreshAll()
@@ -1040,7 +1181,7 @@ final class GarnetAppModel: ObservableObject {
             refreshAll()
         } catch {
             openglActionFailed = true
-            openglActionMessage = "Failed to update global LWJGL 3 setting: \(error)"
+            openglActionMessage = t(.msgOpenGLGlobalLWJGLFailed, "\(error)")
             appendLog("ERROR [OpenGL LWJGL]: \(error)")
         }
     }
@@ -1050,13 +1191,13 @@ final class GarnetAppModel: ObservableObject {
             _ = try OpenGLRoutingManager.setRoutingMode(mode, env: env)
             openglActionFailed = false
             openglActionMessage = mode == .whitelist
-                ? "OpenGL 4.6 Zink set to Whitelist mode (only listed apps use Zink)."
-                : "OpenGL 4.6 Zink set to Denylist mode (all OpenGL apps use Zink unless opted out)."
+                ? t(.msgOpenGLModeWhitelist)
+                : t(.msgOpenGLModeDenylist)
             appendLog(openglActionMessage)
             refreshAll()
         } catch {
             openglActionFailed = true
-            openglActionMessage = "Failed to update OpenGL routing mode: \(error)"
+            openglActionMessage = t(.msgOpenGLModeFailed, "\(error)")
             appendLog("ERROR [OpenGL Mode]: \(error)")
         }
     }
@@ -1067,12 +1208,12 @@ final class GarnetAppModel: ObservableObject {
         do {
             let res = try OpenGLRoutingManager.addWhitelistTarget(clean, env: env)
             openglActionFailed = false
-            openglActionMessage = "Added \(res.entry.displayLabel) to OpenGL 4.6 Zink allowlist."
+            openglActionMessage = t(.msgOpenGLAllowAdded, res.entry.displayLabel)
             appendLog(openglActionMessage)
             refreshAll()
         } catch {
             openglActionFailed = true
-            openglActionMessage = "Failed to add OpenGL allowlist target: \(error)"
+            openglActionMessage = t(.msgOpenGLAllowAddFailed, "\(error)")
             appendLog("ERROR [OpenGL Allowlist]: \(error)")
         }
     }
@@ -1089,12 +1230,12 @@ final class GarnetAppModel: ObservableObject {
                 totalRemoved += sysRes.removed
             }
             openglActionFailed = false
-            openglActionMessage = "Removed \(entry.displayLabel) from OpenGL 4.6 Zink allowlist (\(totalRemoved) entry removed)."
+            openglActionMessage = t(.msgOpenGLAllowRemoved, entry.displayLabel, totalRemoved)
             appendLog(openglActionMessage)
             refreshAll()
         } catch {
             openglActionFailed = true
-            openglActionMessage = "Failed to remove OpenGL allowlist entry (system entries may require sudo garnetctl opengl allow remove): \(error)"
+            openglActionMessage = t(.msgOpenGLAllowRemoveFailed, "\(error)")
             appendLog("ERROR [OpenGL Allowlist]: \(error)")
         }
     }
@@ -1105,12 +1246,12 @@ final class GarnetAppModel: ObservableObject {
         do {
             let res = try OpenGLRoutingManager.addDenylistTarget(clean, env: env)
             openglActionFailed = false
-            openglActionMessage = "Added \(res.entry.displayLabel) to OpenGL 4.1 fallback denylist."
+            openglActionMessage = t(.msgOpenGLFallbackAdded, res.entry.displayLabel)
             appendLog(openglActionMessage)
             refreshAll()
         } catch {
             openglActionFailed = true
-            openglActionMessage = "Failed to add OpenGL denylist target: \(error)"
+            openglActionMessage = t(.msgOpenGLFallbackAddFailed, "\(error)")
             appendLog("ERROR [OpenGL Denylist]: \(error)")
         }
     }
@@ -1127,12 +1268,12 @@ final class GarnetAppModel: ObservableObject {
                 totalRemoved += sysRes.removed
             }
             openglActionFailed = false
-            openglActionMessage = "Removed \(entry.displayLabel) from OpenGL 4.1 fallback denylist (\(totalRemoved) entry removed)."
+            openglActionMessage = t(.msgOpenGLFallbackRemoved, entry.displayLabel, totalRemoved)
             appendLog(openglActionMessage)
             refreshAll()
         } catch {
             openglActionFailed = true
-            openglActionMessage = "Failed to remove OpenGL denylist entry (system entries may require sudo garnetctl opengl deny remove): \(error)"
+            openglActionMessage = t(.msgOpenGLFallbackRemoveFailed, "\(error)")
             appendLog("ERROR [OpenGL Denylist]: \(error)")
         }
     }
@@ -1142,7 +1283,7 @@ final class GarnetAppModel: ObservableObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(args, forType: .string)
         openglActionFailed = false
-        openglActionMessage = "Copied Minecraft / LWJGL 3 JVM arguments to clipboard."
+        openglActionMessage = t(.msgOpenGLCopiedJvmArgs)
         appendLog(openglActionMessage)
     }
 
@@ -1176,11 +1317,11 @@ final class GarnetAppModel: ObservableObject {
             let res = try AppColdCacheConfig.upsertTarget(clean)
             appProfiles = res.profiles
             appProfileFailed = false
-            appProfileMessage = "Saved profile for \(res.profile.displayName) (\(res.profile.id))."
+            appProfileMessage = t(.msgAppProfileSaved, res.profile.displayName, res.profile.id)
             appendLog(appProfileMessage)
         } catch {
             appProfileFailed = true
-            appProfileMessage = "Failed to save app profile: \(error)"
+            appProfileMessage = t(.msgAppProfileSaveFailed, "\(error)")
             appendLog("ERROR [App Profile]: \(error)")
         }
     }
@@ -1191,13 +1332,13 @@ final class GarnetAppModel: ObservableObject {
             appProfileFailed = false
             let overrides = AppColdCacheConfig.profileEnvironmentOverrides(for: profile, baseEnv: [:])
             let summary = overrides.isEmpty
-                ? "default settings"
+                ? t(.msgDefaultSettings)
                 : overrides.keys.sorted().map { "\($0)=\(overrides[$0] ?? "")" }.joined(separator: ", ")
-            appProfileMessage = "Updated \(profile.displayName): \(summary)"
+            appProfileMessage = t(.msgAppProfileUpdated, profile.displayName, summary)
             appendLog(appProfileMessage)
         } catch {
             appProfileFailed = true
-            appProfileMessage = "Failed to update app profile: \(error)"
+            appProfileMessage = t(.msgAppProfileUpdateFailed, "\(error)")
             appendLog("ERROR [App Profile]: \(error)")
         }
     }
@@ -1207,11 +1348,11 @@ final class GarnetAppModel: ObservableObject {
             let res = try AppColdCacheConfig.remove(target: profile.id)
             appProfiles = res.profiles
             appProfileFailed = false
-            appProfileMessage = "Deleted profile for \(profile.displayName)."
+            appProfileMessage = t(.msgAppProfileDeleted, profile.displayName)
             appendLog(appProfileMessage)
         } catch {
             appProfileFailed = true
-            appProfileMessage = "Failed to delete app profile: \(error)"
+            appProfileMessage = t(.msgAppProfileDeleteFailed, "\(error)")
             appendLog("ERROR [App Profile]: \(error)")
         }
     }
@@ -1221,7 +1362,7 @@ final class GarnetAppModel: ObservableObject {
         let launchEnv = AppColdCacheConfig.launchEnvironment(for: profile, baseEnv: baseEnv)
         let overrides = AppColdCacheConfig.profileEnvironmentOverrides(for: profile, baseEnv: baseEnv)
         let overrideText = overrides.isEmpty
-            ? "default settings"
+            ? t(.msgDefaultSettings)
             : overrides.keys.sorted().map { "\($0)=\(overrides[$0] ?? "")" }.joined(separator: " ")
 
         var bundleURL: URL?
@@ -1248,11 +1389,11 @@ final class GarnetAppModel: ObservableObject {
                     guard let self else { return }
                     if let errText {
                         self.appProfileFailed = true
-                        self.appProfileMessage = "Failed to launch \(displayName): \(errText)"
+                        self.appProfileMessage = self.t(.msgAppProfileLaunchFailed, displayName, errText)
                         self.appendLog("ERROR [Launch]: \(self.appProfileMessage)")
                     } else {
                         self.appProfileFailed = false
-                        self.appProfileMessage = "Launched \(displayName) (\(overrideText))."
+                        self.appProfileMessage = self.t(.msgAppProfileLaunched, displayName, overrideText)
                         self.appendLog(self.appProfileMessage)
                     }
                 }
@@ -1277,11 +1418,11 @@ final class GarnetAppModel: ObservableObject {
                 guard let self else { return }
                 if let errText {
                     self.appProfileFailed = true
-                    self.appProfileMessage = "Failed to launch \(displayName): \(errText)"
+                    self.appProfileMessage = self.t(.msgAppProfileLaunchFailed, displayName, errText)
                     self.appendLog("ERROR [Launch]: \(self.appProfileMessage)")
                 } else {
                     self.appProfileFailed = false
-                    self.appProfileMessage = "Launched \(displayName) (\(overrideText))."
+                    self.appProfileMessage = self.t(.msgAppProfileLaunched, displayName, overrideText)
                     self.appendLog(self.appProfileMessage)
                 }
             }
@@ -1289,19 +1430,19 @@ final class GarnetAppModel: ObservableObject {
         }
 
         appProfileFailed = true
-        appProfileMessage = "Cannot locate \(profile.displayName) (.app bundle or executable). Re-add the .app bundle to launch."
+        appProfileMessage = t(.msgAppProfileLaunchMissing, profile.displayName)
         appendLog("ERROR [Launch]: \(appProfileMessage)")
     }
 
     func resetBootWatchdog() {
-        runCLI(args: ["watchdog", "reset"], requiresAdmin: true, title: "Reset Boot Watchdog")
+        runCLI(args: ["watchdog", "reset"], requiresAdmin: true, title: t(.actResetWatchdog))
     }
 
     func runHardwareVideoSelfcheck() {
         guard !isRunningVideoSelfcheck else { return }
         isRunningVideoSelfcheck = true
         let currentEnv = env
-        appendLog("Starting Hardware Video Selfcheck...")
+        appendLog(t(.actVideoSelfcheckStart))
         Task { [weak self] in
             let report = await Task.detached {
                 HardwareVideoSelfcheck.run(env: currentEnv, runLiveSmoke: true, requireFullStack: true)
@@ -1343,7 +1484,7 @@ final class GarnetAppModel: ObservableObject {
             ocReport = try OpenCoreValidator.validate(configURL: configURL, mode: selectedOCMode, amfiMode: selectedAMFIMode, installMode: selectedInstallMode)
         } catch {
             ocReport = nil
-            ocError = "Failed to inspect plist read-only: \(error)"
+            ocError = t(.msgOCInspectFailed, "\(error)")
         }
     }
 
@@ -1364,7 +1505,7 @@ final class GarnetAppModel: ObservableObject {
             appendLog(res.message)
         } catch {
             sipActionFailed = true
-            sipActionMessage = "Failed to update OpenCore SIP setting: \(error)"
+            sipActionMessage = t(.msgSIPUpdateFailed, "\(error)")
             appendLog("ERROR [SIP]: \(error)")
         }
     }
@@ -1404,7 +1545,7 @@ final class GarnetAppModel: ObservableObject {
             ocReport = result.report
             refreshBootKCEFIKextState()
         } catch {
-            ocError = "Failed to configure OpenCore: \(error)"
+            ocError = t(.msgOCConfigureFailed, "\(error)")
         }
     }
 
@@ -1418,9 +1559,9 @@ final class GarnetAppModel: ObservableObject {
             powerOptionsInitializedFromConfig = true
             powerOptionsEditedByUser = false
             powerOptionsUpdateResult = res
-            appendLog("Updated power-saving boot-args in \(res.configPath) (backup: \(res.backupPath); reboot required)")
+            appendLog(t(.msgPowerBootArgsUpdated, res.configPath, res.backupPath))
         } catch {
-            powerOptionsUpdateError = "Failed to save power settings: \(error)"
+            powerOptionsUpdateError = t(.msgPowerSaveFailed, "\(error)")
             appendLog("ERROR [Power Settings]: \(error)")
         }
     }
@@ -1435,9 +1576,9 @@ final class GarnetAppModel: ObservableObject {
             displayOptionsInitializedFromConfig = true
             displayOptionsEditedByUser = false
             displayOptionsUpdateResult = res
-            appendLog("Updated display/HDR boot-args in \(res.configPath) (backup: \(res.backupPath); reboot required)")
+            appendLog(t(.msgDisplayBootArgsUpdated, res.configPath, res.backupPath))
         } catch {
-            displayOptionsUpdateError = "Failed to save display settings: \(error)"
+            displayOptionsUpdateError = t(.msgDisplaySaveFailed, "\(error)")
             appendLog("ERROR [Display Settings]: \(error)")
         }
     }
@@ -1447,17 +1588,17 @@ final class GarnetAppModel: ObservableObject {
         hdrRefWhiteLiveError = nil
         let normalized = GarnetHdrRefWhiteControl.normalizeBootArgNits(nits)
         let arg = (normalized == 0) ? "auto" : "\(normalized)"
-        let label = (normalized == 0) ? "Auto (203 nits bypass)" : "\(normalized) nits"
+        let label = (normalized == 0) ? t(.dispAutoNits) : t(.dispNits, normalized)
         guard Self.locateBundledCLI() != nil else {
-            hdrRefWhiteLiveError = "Bundled garnetctl executable not found."
+            hdrRefWhiteLiveError = t(.msgBundledCLIMissing)
             return
         }
         runCLI(
             args: ["display-options", "set", "--hdr-refwhite", arg, "--live"],
             requiresAdmin: true,
-            title: "Apply HDR SDR Reference White Live",
+            title: t(.actHdrLive),
             onSuccess: { [weak self] in
-                self?.hdrRefWhiteLiveMessage = "Applied \(label) live to active HDR10 displays."
+                self?.hdrRefWhiteLiveMessage = self?.t(.msgHdrLiveApplied, label)
                 self?.hdrRefWhiteLiveError = nil
             }
         )
@@ -1487,7 +1628,7 @@ final class GarnetAppModel: ObservableObject {
             multiDisplayToggleResult = nil
             multiDisplayToggleError = nil
         } catch {
-            ocError = "Failed to restore OpenCore: \(error)"
+            ocError = t(.msgOCRestoreFailed, "\(error)")
         }
     }
 
@@ -1499,9 +1640,9 @@ final class GarnetAppModel: ObservableObject {
             multiDisplayEnabled = res.enabled
             multiDisplayToggleResult = res
             ocReport = res.report
-            appendLog("Multi-Display (DP / HDMI) \(res.enabled ? "enabled" : "disabled") in \(res.configPath) (reboot required)")
+            appendLog(t(.msgMultiDisplayUpdated, res.enabled ? t(.commonOn) : t(.commonOff), res.configPath))
         } catch {
-            multiDisplayToggleError = "Failed to update multi-display setting: \(error)"
+            multiDisplayToggleError = t(.msgMultiDisplayFailed, "\(error)")
             appendLog("ERROR [Multi-Display]: \(error)")
         }
     }
@@ -1539,7 +1680,7 @@ final class GarnetAppModel: ObservableObject {
                 }
             case .failure(let error):
                 self.cacheActionFailed = true
-                self.cacheActionMessage = "Cache status scan failed: \(error)"
+                self.cacheActionMessage = self.t(.msgCacheScanFailed, "\(error)")
                 self.appendLog("ERROR [Cache Status]: \(error)")
             }
         }
@@ -1550,8 +1691,8 @@ final class GarnetAppModel: ObservableObject {
         isRunningCacheAction = true
         cacheActionFailed = false
         cacheActionMessage = enabled
-            ? "Enabling automatic cache cleanup..."
-            : "Disabling automatic cache cleanup..."
+            ? t(.msgCacheJanitorEnabling)
+            : t(.msgCacheJanitorDisabling)
         let currentEnv = env
         let fallbackCLI = Self.locateBundledCLI()?.path
 
@@ -1587,7 +1728,7 @@ final class GarnetAppModel: ObservableObject {
                 self.appendLog(res.message)
             case .failure(let error):
                 self.cacheActionFailed = true
-                self.cacheActionMessage = "Cache janitor update failed: \(error)"
+                self.cacheActionMessage = self.t(.msgCacheJanitorFailed, "\(error)")
                 self.appendLog("ERROR [Cache Janitor]: \(error)")
             }
         }
@@ -1597,7 +1738,7 @@ final class GarnetAppModel: ObservableObject {
         guard !isRunningCacheAction else { return }
         isRunningCacheAction = true
         cacheActionFailed = false
-        cacheActionMessage = "Removing old shader caches..."
+        cacheActionMessage = t(.msgCachePruning)
         let currentEnv = env
 
         Task { [weak self] in
@@ -1621,7 +1762,7 @@ final class GarnetAppModel: ObservableObject {
                 self.appendLog(res.message)
             case .failure(let error):
                 self.cacheActionFailed = true
-                self.cacheActionMessage = "Cache prune failed: \(error)"
+                self.cacheActionMessage = self.t(.msgCachePruneFailed, "\(error)")
                 self.appendLog("ERROR [Cache Prune]: \(error)")
             }
         }
@@ -1631,7 +1772,7 @@ final class GarnetAppModel: ObservableObject {
         guard !isRunningCacheAction else { return }
         isRunningCacheAction = true
         cacheActionFailed = false
-        cacheActionMessage = "Clearing active shader caches..."
+        cacheActionMessage = t(.msgCacheClearing)
         let currentEnv = env
 
         Task { [weak self] in
@@ -1655,7 +1796,7 @@ final class GarnetAppModel: ObservableObject {
                 self.appendLog(res.message)
             case .failure(let error):
                 self.cacheActionFailed = true
-                self.cacheActionMessage = "Cache clear failed: \(error)"
+                self.cacheActionMessage = self.t(.msgCacheClearFailed, "\(error)")
                 self.appendLog("ERROR [Cache Clear]: \(error)")
             }
         }
@@ -1669,7 +1810,7 @@ final class GarnetAppModel: ObservableObject {
         guard !isExportingDiag else { return }
         isExportingDiag = true
         diagExportFailed = false
-        diagExportMessage = "Collecting diagnostics..."
+        diagExportMessage = t(.msgCollectingDiagnostics)
         let currentEnv = env
         let pURL = payloadURL
         let logSnapshot = actionLog
@@ -1695,15 +1836,15 @@ final class GarnetAppModel: ObservableObject {
             case .success(let saved):
                 self.lastExportedDiagURL = saved
                 self.diagExportFailed = false
-                self.diagExportMessage = "Saved to \(saved.path)"
-                self.appendLog("Exported diagnostics bundle to \(saved.path)")
+                self.diagExportMessage = self.t(.msgDiagnosticsSaved, saved.path)
+                self.appendLog(t(.msgDiagnosticsExported, saved.path))
                 if revealInFinder {
                     NSWorkspace.shared.activateFileViewerSelecting([saved])
                 }
             case .failure(let error):
                 self.diagExportFailed = true
-                self.diagExportMessage = "Export failed: \(error)"
-                self.appendLog("Diagnostics export failed: \(error)")
+                self.diagExportMessage = self.t(.msgDiagnosticsFailed, "\(error)")
+                self.appendLog(t(.msgDiagnosticsExportFailed, "\(error)"))
             }
         }
     }
@@ -1725,11 +1866,11 @@ final class GarnetAppModel: ObservableObject {
             channelStatus = ChannelReleaseManager.collectChannelStatus(env: env, payloadURL: payloadURL)
             channelUpdateResult = nil
             channelActionFailed = false
-            channelActionMessage = "Release channel set to \(channel.displayName) (\(path))."
+            channelActionMessage = t(.msgChannelSet, channelLabel(channel), path)
             appendLog(channelActionMessage)
         } catch {
             channelActionFailed = true
-            channelActionMessage = "Failed to save release channel: \(error)"
+            channelActionMessage = t(.msgChannelSaveFailed, "\(error)")
             appendLog("ERROR [Channel]: \(error)")
         }
     }
@@ -1738,7 +1879,7 @@ final class GarnetAppModel: ObservableObject {
         guard !isCheckingForUpdates else { return }
         isCheckingForUpdates = true
         channelActionFailed = false
-        channelActionMessage = "Checking \(selectedReleaseChannel.displayName) channel for updates..."
+        channelActionMessage = t(.msgCheckingChannel, channelLabel(selectedReleaseChannel))
         let currentEnv = env
         let targetChannel = selectedReleaseChannel
         let pURL = payloadURL
@@ -1766,10 +1907,10 @@ final class GarnetAppModel: ObservableObject {
                 self.channelStatus = st
                 self.channelActionFailed = (res.decision?.allowed == false)
                 self.channelActionMessage = res.summary
-                self.appendLog("Update Check (\(targetChannel.rawValue)): \(res.summary)")
+                self.appendLog(t(.msgUpdateCheckResult, targetChannel.rawValue, res.summary))
             case .failure(let error):
                 self.channelActionFailed = true
-                self.channelActionMessage = "Update check failed: \(error)"
+                self.channelActionMessage = self.t(.msgUpdateCheckFailed, "\(error)")
                 self.appendLog("ERROR [Update Check]: \(error)")
             }
         }
@@ -1798,7 +1939,7 @@ final class GarnetAppModel: ObservableObject {
     func runBootKCMigrationStage(configURL: URL, dryRun: Bool) {
         guard let pURL = payloadURL else {
             bootKCMigrationFailed = true
-            bootKCMigrationMessage = "Embedded driver payload missing; cannot verify BootKC artifacts."
+            bootKCMigrationMessage = t(.msgMigrationPayloadMissing)
             appendLog("ERROR [BootKC Migration]: \(bootKCMigrationMessage)")
             return
         }
@@ -1814,22 +1955,24 @@ final class GarnetAppModel: ObservableObject {
             args.append("--dry-run")
         }
         bootKCMigrationFailed = false
-        bootKCMigrationMessage = dryRun ? "Previewing Step 1 (Stage BootKC)..." : "Running Step 1 (Stage BootKC)..."
+        bootKCMigrationMessage = dryRun ? t(.msgMigPreviewStage) : t(.msgMigRunStage)
         runCLI(
             args: args,
             requiresAdmin: !dryRun,
-            title: dryRun ? "BootKC Migration Step 1 Dry-Run" : "BootKC Migration Step 1 (Stage)",
+            title: dryRun ? t(.migStepOneDryRun) : t(.migStepOneRun),
             onSuccess: { [weak self] in
-                self?.bootKCMigrationFailed = false
-                self?.bootKCMigrationMessage = dryRun
-                    ? "Step 1 preview passed. Review Activity Log, then run Step 1 to stage BootKC kexts."
-                    : "Step 1 complete. Reboot now, then run Step 2 to verify BootKC armed and purge legacy AuxKC."
-                self?.refreshAll()
+                guard let self else { return }
+                self.bootKCMigrationFailed = false
+                self.bootKCMigrationMessage = dryRun
+                    ? self.t(.msgMigStagePreviewPassed)
+                    : self.t(.msgMigStageDone)
+                self.refreshAll()
             },
             onFailure: { [weak self] res in
+                guard let self else { return }
                 let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                self?.bootKCMigrationFailed = true
-                self?.bootKCMigrationMessage = detail.isEmpty ? "Step 1 failed (exit \(res.exitCode))." : detail
+                self.bootKCMigrationFailed = true
+                self.bootKCMigrationMessage = detail.isEmpty ? self.t(.msgMigStageFailed, res.exitCode) : detail
             }
         )
     }
@@ -1843,22 +1986,24 @@ final class GarnetAppModel: ObservableObject {
             args.append("--dry-run")
         }
         bootKCMigrationFailed = false
-        bootKCMigrationMessage = dryRun ? "Previewing Step 2 (Purge Legacy AuxKC)..." : "Running Step 2 (Purge Legacy AuxKC)..."
+        bootKCMigrationMessage = dryRun ? t(.msgMigPreviewPurge) : t(.msgMigRunPurge)
         runCLI(
             args: args,
             requiresAdmin: !dryRun,
-            title: dryRun ? "BootKC Migration Step 2 Dry-Run" : "BootKC Migration Step 2 (Purge Legacy)",
+            title: dryRun ? t(.migStepTwoDryRun) : t(.migStepTwoRun),
             onSuccess: { [weak self] in
-                self?.bootKCMigrationFailed = false
-                self?.bootKCMigrationMessage = dryRun
-                    ? "Step 2 preview passed. BootKC is armed and ready to purge legacy AuxKC."
-                    : "Step 2 complete. Reboot now to confirm Garnet,Tier=full before Step 3."
-                self?.refreshAll()
+                guard let self else { return }
+                self.bootKCMigrationFailed = false
+                self.bootKCMigrationMessage = dryRun
+                    ? self.t(.msgMigPurgePreviewPassed)
+                    : self.t(.msgMigPurgeDone)
+                self.refreshAll()
             },
             onFailure: { [weak self] res in
+                guard let self else { return }
                 let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                self?.bootKCMigrationFailed = true
-                self?.bootKCMigrationMessage = detail.isEmpty ? "Step 2 failed (exit \(res.exitCode))." : detail
+                self.bootKCMigrationFailed = true
+                self.bootKCMigrationMessage = detail.isEmpty ? self.t(.msgMigPurgeFailed, res.exitCode) : detail
             }
         )
     }
@@ -1872,42 +2017,46 @@ final class GarnetAppModel: ObservableObject {
             args.append("--dry-run")
         }
         bootKCMigrationFailed = false
-        bootKCMigrationMessage = dryRun ? "Previewing Step 3 (Tighten Full SIP)..." : "Running Step 3 (Tighten Full SIP)..."
+        bootKCMigrationMessage = dryRun ? t(.msgMigPreviewTighten) : t(.msgMigRunTighten)
         runCLI(
             args: args,
             requiresAdmin: !dryRun,
-            title: dryRun ? "BootKC Migration Step 3 Dry-Run" : "BootKC Migration Step 3 (Tighten Full SIP)",
+            title: dryRun ? t(.migStepThreeDryRun) : t(.migStepThreeRun),
             onSuccess: { [weak self] in
-                self?.bootKCMigrationFailed = false
-                self?.bootKCMigrationMessage = dryRun
-                    ? "Step 3 preview passed. Ready to tighten csr-active-config to 0x00000000."
-                    : "Step 3 complete. Full SIP (0x00000000) configured — reboot to finish Pure BootKC migration."
-                self?.refreshAll()
+                guard let self else { return }
+                self.bootKCMigrationFailed = false
+                self.bootKCMigrationMessage = dryRun
+                    ? self.t(.msgMigTightenPreviewPassed)
+                    : self.t(.msgMigTightenDone)
+                self.refreshAll()
             },
             onFailure: { [weak self] res in
+                guard let self else { return }
                 let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                self?.bootKCMigrationFailed = true
-                self?.bootKCMigrationMessage = detail.isEmpty ? "Step 3 failed (exit \(res.exitCode))." : detail
+                self.bootKCMigrationFailed = true
+                self.bootKCMigrationMessage = detail.isEmpty ? self.t(.msgMigTightenFailed, res.exitCode) : detail
             }
         )
     }
 
     func resetBootKCMigrationState() {
         bootKCMigrationFailed = false
-        bootKCMigrationMessage = "Resetting BootKC migration state..."
+        bootKCMigrationMessage = t(.msgMigrationResetting)
         runCLI(
             args: ["migrate-bootkc", "reset-state"],
             requiresAdmin: true,
-            title: "Reset BootKC Migration State",
+            title: t(.actMigrationReset),
             onSuccess: { [weak self] in
-                self?.bootKCMigrationFailed = false
-                self?.bootKCMigrationMessage = "Migration state reset to not-started."
-                self?.refreshAll()
+                guard let self else { return }
+                self.bootKCMigrationFailed = false
+                self.bootKCMigrationMessage = self.t(.msgMigrationResetDone)
+                self.refreshAll()
             },
             onFailure: { [weak self] res in
+                guard let self else { return }
                 let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                self?.bootKCMigrationFailed = true
-                self?.bootKCMigrationMessage = detail.isEmpty ? "Reset failed (exit \(res.exitCode))." : detail
+                self.bootKCMigrationFailed = true
+                self.bootKCMigrationMessage = detail.isEmpty ? self.t(.msgMigResetFailed, res.exitCode) : detail
             }
         )
     }
@@ -1915,7 +2064,7 @@ final class GarnetAppModel: ObservableObject {
     func setFanSpeed(pct: Int, save: Bool? = nil) {
         let shouldSave = save ?? persistFanSettingsAcrossReboots
         let args = GarnetFanControl.buildCLIArgsForSet(pct: pct, save: shouldSave)
-        runCLI(args: args, requiresAdmin: true, title: "Fan Speed (\(pct)%)") { [weak self] in
+        runCLI(args: args, requiresAdmin: true, title: t(.actFanSpeed, pct)) { [weak self] in
             self?.refreshAll()
         }
     }
@@ -1923,7 +2072,7 @@ final class GarnetAppModel: ObservableObject {
     func resetFanAuto(save: Bool? = nil) {
         let shouldSave = save ?? persistFanSettingsAcrossReboots
         let args = GarnetFanControl.buildCLIArgsForAuto(save: shouldSave)
-        runCLI(args: args, requiresAdmin: true, title: "Restore Auto Fan") { [weak self] in
+        runCLI(args: args, requiresAdmin: true, title: t(.actFanRestoreAuto)) { [weak self] in
             self?.refreshAll()
         }
     }
@@ -1931,7 +2080,7 @@ final class GarnetAppModel: ObservableObject {
     func setFanCurve(_ curve: GarnetFanCurve, save: Bool? = nil) {
         let shouldSave = save ?? persistFanSettingsAcrossReboots
         let args = GarnetFanControl.buildCLIArgsForCurve(curve, save: shouldSave)
-        runCLI(args: args, requiresAdmin: true, title: "Apply 5-Point Fan Curve") { [weak self] in
+        runCLI(args: args, requiresAdmin: true, title: t(.actFanCurve)) { [weak self] in
             self?.refreshAll()
         }
     }
@@ -1944,7 +2093,7 @@ final class GarnetAppModel: ObservableObject {
             hysteresisC: hysteresisC,
             save: shouldSave
         )
-        runCLI(args: args, requiresAdmin: true, title: "Zero-RPM (\(enable ? "On" : "Off"))") { [weak self] in
+        runCLI(args: args, requiresAdmin: true, title: t(.actZeroRpm, enable ? t(.commonOn) : t(.commonOff))) { [weak self] in
             self?.refreshAll()
         }
     }
@@ -1953,7 +2102,7 @@ final class GarnetAppModel: ObservableObject {
         let shouldSave = save ?? persistFanSettingsAcrossReboots
         let args = GarnetFanControl.buildCLIArgsForPpt(offsetPct: offsetPct, save: shouldSave)
         let prefix = offsetPct > 0 ? "+" : ""
-        runCLI(args: args, requiresAdmin: true, title: "PPT Power Limit (\(prefix)\(offsetPct)%)") { [weak self] in
+        runCLI(args: args, requiresAdmin: true, title: t(.actPptLimit, prefix, offsetPct)) { [weak self] in
             self?.refreshAll()
         }
     }
@@ -1961,30 +2110,118 @@ final class GarnetAppModel: ObservableObject {
     func resetPptLimit(save: Bool? = nil) {
         let shouldSave = save ?? persistFanSettingsAcrossReboots
         let args = GarnetFanControl.buildCLIArgsForPptReset(save: shouldSave)
-        runCLI(args: args, requiresAdmin: true, title: "Reset PPT Power Limit") { [weak self] in
+        runCLI(args: args, requiresAdmin: true, title: t(.actPptReset)) { [weak self] in
             self?.refreshAll()
         }
     }
 
     func resetOdStock() {
         let args = GarnetFanControl.buildCLIArgsForResetStock()
-        runCLI(args: args, requiresAdmin: true, title: "Reset Fan & PPT to Stock") { [weak self] in
+        runCLI(args: args, requiresAdmin: true, title: t(.actResetStock)) { [weak self] in
             self?.refreshAll()
         }
     }
 
     func applySavedTuningProfile() {
         let args = GarnetFanControl.buildCLIArgsForApplySaved()
-        runCLI(args: args, requiresAdmin: true, title: "Apply Saved Fan & Power Profile") { [weak self] in
+        runCLI(args: args, requiresAdmin: true, title: t(.actApplySavedTuning)) { [weak self] in
             self?.refreshAll()
         }
     }
 
     func clearSavedTuningProfile() {
         let args = GarnetFanControl.buildCLIArgsForClearSaved()
-        runCLI(args: args, requiresAdmin: true, title: "Clear Saved Fan & Power Profile") { [weak self] in
+        runCLI(args: args, requiresAdmin: true, title: t(.actClearSavedTuning)) { [weak self] in
             self?.refreshAll()
         }
+    }
+
+    // MARK: - Live display rotation
+
+    func refreshOnlineDisplays() {
+        guard let cliURL = Self.locateBundledCLI() else {
+            onlineDisplays = []
+            return
+        }
+        Task { [weak self] in
+            let displays = await Task.detached {
+                Self.fetchOnlineDisplays(cliPath: cliURL.path)
+            }.value
+            guard let self else { return }
+            self.onlineDisplays = displays
+            if let current = self.selectedDisplayID,
+               displays.contains(where: { $0.displayID == current }) {
+                return
+            }
+            self.selectedDisplayID = displays.first(where: { $0.isMain })?.displayID
+                ?? displays.first?.displayID
+        }
+    }
+
+    func rotateDisplay(_ display: OnlineDisplaySnapshot, to angle: DisplayRotationAngle) {
+        guard !isRotatingDisplay else { return }
+        guard let cliURL = Self.locateBundledCLI() else {
+            displayRotationFailed = true
+            displayRotationMessage = t(.msgBundledCLIMissing)
+            return
+        }
+        isRotatingDisplay = true
+        displayRotationFailed = false
+        let title = t(.actRotateDisplay)
+        displayRotationMessage = t(.msgRotatingDisplay, display.index, angle.rawValue)
+        let selector = OnlineDisplaySnapshot.formatDisplayIDHex(display.displayID)
+        let displayIndex = display.index
+        let digest = Self.launchCLIDigest ?? ""
+        appendLog("Starting \(title): garnetctl display-rotate set \(angle.rawValue) --display \(selector)")
+
+        Task { [weak self] in
+            let outcome: (cmd: CommandResult, displays: [OnlineDisplaySnapshot]) = await Task.detached {
+                let runner = ProcessCommandRunner()
+                let cmdLine = ElevatedCLI.shellCommand(
+                    cliPath: cliURL.path,
+                    expectedSHA256: digest,
+                    arguments: ["display-rotate", "set", "\(angle.rawValue)", "--display", selector]
+                )
+                let appleScript = "do shell script \(GarnetAppModel.appleScriptQuote(cmdLine)) with administrator privileges"
+                let res = runner.run("/usr/bin/osascript", ["-e", appleScript])
+                return (res, Self.fetchOnlineDisplays(cliPath: cliURL.path))
+            }.value
+
+            guard let self else { return }
+            self.isRotatingDisplay = false
+            self.onlineDisplays = outcome.displays
+            let observed = outcome.displays.first(where: { $0.displayID == display.displayID })?.rotationDegrees
+                ?? display.rotationDegrees
+            if outcome.cmd.exitCode != 0 {
+                self.displayRotationFailed = true
+                let detail = outcome.cmd.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.displayRotationMessage = detail.isEmpty
+                    ? self.t(.dispRotationFailed, "\(outcome.cmd.exitCode)")
+                    : detail
+            } else if observed == angle.rawValue {
+                self.displayRotationFailed = false
+                self.displayRotationMessage = self.t(.dispRotationApplied, displayIndex, angle.rawValue, observed)
+            } else {
+                self.displayRotationFailed = true
+                self.displayRotationMessage = self.t(.dispRotationUnconverged, displayIndex, observed, angle.rawValue)
+            }
+            self.appendLog(self.displayRotationMessage)
+        }
+    }
+
+    /// Read the online display list through `garnetctl display-rotate status --json`. The CLI owns
+    /// the CoreGraphics/IOKit probing, so the app only decodes `OnlineDisplaySnapshot` values.
+    nonisolated static func fetchOnlineDisplays(cliPath: String) -> [OnlineDisplaySnapshot] {
+        struct StatusPayload: Decodable {
+            let displays: [OnlineDisplaySnapshot]
+        }
+        let res = ProcessCommandRunner().run(cliPath, ["display-rotate", "status", "--json"])
+        guard res.exitCode == 0,
+              let data = res.stdout.data(using: .utf8),
+              let payload = try? JSONDecoder().decode(StatusPayload.self, from: data) else {
+            return []
+        }
+        return payload.displays
     }
 
     private func runCLI(
@@ -1995,8 +2232,8 @@ final class GarnetAppModel: ObservableObject {
         onFailure: (@MainActor (CommandResult) -> Void)? = nil
     ) {
         guard let cliURL = Self.locateBundledCLI() else {
-            appendLog("ERROR [\(title)]: Bundled garnetctl executable not found.")
-            onFailure?(CommandResult(exitCode: 127, stdout: "", stderr: "Bundled garnetctl executable not found."))
+            appendLog("ERROR [\(title)]: " + t(.msgBundledCLIMissing))
+            onFailure?(CommandResult(exitCode: 127, stdout: "", stderr: t(.msgBundledCLIMissing)))
             return
         }
         isBusy = true
