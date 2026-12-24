@@ -48,6 +48,7 @@ static EventCompletion *observe(id<MTLCommandBuffer> command) {
 static void await(EventCompletion *completion) {
     require(!dispatch_semaphore_wait(completion->done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)),
             "bounded command completion");
+    if (completion->error) fprintf(stderr, "command error: %s\n", completion->error.description.UTF8String);
     require(atomic_load(&completion->count) == 1 && !completion->error &&
             completion->status == MTLCommandBufferStatusCompleted, "successful completion exactly once");
 }
@@ -111,7 +112,8 @@ static void queuedSurfacePublication(id<MTLDevice> device) {
         [encoder endEncoding];
         [command addScheduledHandler:^(id<MTLCommandBuffer> cb) {
             [cb waitUntilScheduled];
-            if (surfacePattern(surface, pixel)) visible |= 1u << i;
+            /* The two frames share one surface: the later one may already be there, an older one never. */
+            if (surfacePattern(surface, pixel) || (i == 0 && surfacePattern(surface, 0x9d))) visible |= 1u << i;
         }];
     }
     dispatch_semaphore_t finishSecond = dispatch_semaphore_create(0);
@@ -139,6 +141,12 @@ static void queuedSurfacePublication(id<MTLDevice> device) {
     });
     require(!dispatch_semaphore_wait(handedOff, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)),
             "IOSurface handoff blocked on client completion queue");
+    if (!(visible & 2u) || !surfacePattern(surface, 0x9d)) {
+        IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+        fprintf(stderr, "handlers saw their frame: %x, surface holds %02x\n", visible,
+                *(const uint8_t *)IOSurfaceGetBaseAddress(surface));
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+    }
     require((visible & 2u) != 0u && surfacePattern(surface, 0x9d), "second handoff did not see its own frame");
     dispatch_resume(retirement);
     dispatch_semaphore_signal(finishSecond);
@@ -146,7 +154,7 @@ static void queuedSurfacePublication(id<MTLDevice> device) {
             "GPU executed the queued frames before CPU retirement");
     await(firstDone);
     await(secondDone);
-    require((visible & 1u) != 0u, "first scheduled handler did not see its own frame");
+    require((visible & 1u) != 0u, "first scheduled handler saw neither its own frame nor the later one");
     CFRelease(surface);
     puts("EVENT_EXECUTION_CASE_PASS iosurface_queued_publication");
 }

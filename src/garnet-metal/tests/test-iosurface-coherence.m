@@ -185,6 +185,7 @@ int main(int argc, const char *argv[]) {
         [cb waitUntilCompleted];
         uint32_t got = 0;
         [t getBytes:&got bytesPerRow:4000 fromRegion:MTLRegionMake2D(999, 599, 1, 1) mipmapLevel:0];
+        if (got != 0x281e140a) printf("getBytes returned %08x\n", got);
         CHECK(got == 0x281e140a, "getBytes after a render pass");
         IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
         got = *(uint32_t *)((uint8_t *)IOSurfaceGetBaseAddress(s) + 599 * IOSurfaceGetBytesPerRow(s) + 999 * 4);

@@ -21,6 +21,7 @@
 
 #include "gm_nir_meta_compute.h"
 
+#include <thread>
 #include <unordered_set>
 #include <algorithm>
 #include <condition_variable>
@@ -717,6 +718,7 @@ static const void *gm_resource_root(id obj) {
     uint64_t _holdCbId;
     BOOL _retirementUnconfirmed;
     BOOL _scheduled;
+    std::thread::id _schedulingThread; /* runs the scheduled handlers right now */
     BOOL _completed;
     __weak id _activeEncoder;
     std::vector<gm::native::mtl::ExecBatch> _batches;
@@ -1302,11 +1304,16 @@ static const void *gm_resource_root(id obj) {
             _status = MTLCommandBufferStatusScheduled;
         }
         handlers.swap(_scheduledHandlers);
+        if (!handlers.empty()) _schedulingThread = std::this_thread::get_id();
     }
     for (auto &fn : handlers) {
         if (fn) {
             fn(self);
         }
+    }
+    if (!handlers.empty()) {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _schedulingThread = {};
     }
     _stateCV.notify_all();
 }
@@ -1568,7 +1575,6 @@ static const void *gm_resource_root(id obj) {
 }
 
 - (void)gmFinishWithError:(nullable NSError *)err {
-    std::vector<void (^)(id)> schedHandlers;
     std::vector<gm::native::mtl::PendingDrawable> drawables;
     std::vector<gm::native::mtl::ExecBatch> leftover;
     {
@@ -1588,18 +1594,7 @@ static const void *gm_resource_root(id obj) {
 
     /* Written IOSurfaces hold the frame now: waitUntilScheduled returns here, without waiting for
      * the client's completion queue. */
-    {
-        std::lock_guard<std::mutex> lock(_stateMutex);
-        _scheduled = YES;
-        schedHandlers.swap(_scheduledHandlers);
-    }
-    _stateCV.notify_all();
-
-    for (auto &sfn : schedHandlers) {
-        if (sfn) {
-            sfn(self);
-        }
-    }
+    [self gmFireScheduledHandlers];
 
     if (err) {
         NSString *reason = err.localizedDescription ?: @"command buffer failed";
@@ -2036,6 +2031,14 @@ static const void *gm_resource_root(id obj) {
                     if (ke && ke->is_scheduled(batch.syncValue)) {
                         pendingKernelWaits.push_back({ke, batch.syncValue, 0u});
                         continue;
+                    }
+                }
+                /* Listeners of events the GPU signalled run when the tickets retire, and one of them may
+                 * be what signals the awaited value. */
+                if (!outPending.kernelSignaledEvents.empty()) {
+                    if (NSError *te = flushPendingTicketsNow()) {
+                        poisonAllRemaining(batchIdx, te);
+                        return te;
                     }
                 }
                 pendingHostWaits.push_back({batch.event, batch.syncValue, batch.waitTimeoutMS});
@@ -3083,7 +3086,11 @@ static bool cached_commit_hold_env_ready() {
     if (!_committed) {
         return;
     }
-    _stateCV.wait(lock, [&]() { return _scheduled || _completed; });
+    /* The scheduled handlers have run by then, except when one of them is what is asking. */
+    const auto me = std::this_thread::get_id();
+    _stateCV.wait(lock, [&]() {
+        return _completed || (_scheduled && (_schedulingThread == std::thread::id{} || _schedulingThread == me));
+    });
 }
 
 - (void)waitUntilCompleted {
