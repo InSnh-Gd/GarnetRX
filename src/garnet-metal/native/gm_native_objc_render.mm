@@ -898,6 +898,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         [GarnetNativeBinaryArchive gmBuildRenderKeyForDescriptor:rpd env:cacheEnv outKey:baseKey]) {
         gm::native::RenderVariantFlags rflags{};
         rflags.input_primitive_topology = static_cast<uint32_t>(rpd.inputPrimitiveTopology);
+        const char *culling = std::getenv("GARNET_NGGC"); /* 0 turns off culling in the vertex stage */
+        rflags.nggc_enabled = !(culling && std::strcmp(culling, "0") == 0);
         rflags.rasterization_enabled = rpd.isRasterizationEnabled ? true : false;
         rflags.max_vertex_amp_count = _maxVertexAmplificationCount;
         for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
@@ -1071,6 +1073,10 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     copts.alpha_to_coverage = in.alpha_to_coverage;
     copts.alpha_to_one = in.alpha_to_one;
     copts.flip_y_in_vs = false; /* Viewport handles Metal Y-flip */
+    /* A culling shader assumes three vertices per primitive, so only a pipeline that declares
+     * triangles may have one. */
+    copts.enable_ngg_culling = rpd.inputPrimitiveTopology == MTLPrimitiveTopologyClassTriangle &&
+                               rpd.isRasterizationEnabled && !isTessPipeline;
     copts.enable_inline_buffer_sgprs = true;
     copts.record_asm = false;
     copts.record_ir = false;
