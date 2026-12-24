@@ -1560,7 +1560,58 @@ void test_render_expander_parity_digest() {
     ++g_pass;
 }
 
+/* dispatchThreadsWithIndirectBuffer is one inherited command whose sizes live at an
+ * address; the pipeline's own threadgroup limit applies to every command. */
+void test_indirect_thread_sizes() {
+    using namespace gm::native;
+    const gm_native_gpu_profile_t prof = profile_from_emu_sku(RDNA4_SKU_NAVI44_FULL_BAR);
+    std::vector<NativeIcbComputePsoMirror> psos = {
+        make_valid_compute_pso(0x0000000180000000ull, 64u, 0u, 4u)};
+    auto req = make_base_compute_req(1u, 1u, 1u);
+    req.flags = NATIVE_ICB_FLAG_INHERIT_PIPELINE | NATIVE_ICB_FLAG_INDIRECT_SIZES;
+    req.indirect_range_va = 0x0000000150000000ull;
+    req.indirect_range_bytes = kNativeIcbIndirectSizesBytes;
+    NativeIcbExpandDispatchPlan plan{};
+    EXPECT(native_icb_plan_compute_expand(prof, req, plan) == NativeIcbStatus::Ok &&
+               plan.params.indirect_range_va == req.indirect_range_va,
+           "plan keeps the size address");
+
+    NativeIcbComputeSlot slot{};
+    slot.kind = static_cast<uint32_t>(NativeIcbComputeKind::ConcurrentDispatchThreads);
+    const uint32_t sizes[6] = {100u, 9u, 1u, 16u, 4u, 1u};
+    auto expand = [&](uint32_t limit, const uint32_t *values) {
+        psos[0].flags = NATIVE_ICB_PSO_FLAG_VALID | (limit << kNativeIcbPsoMaxThreadsShift);
+        NativeIcbExpandResult res{};
+        (void)native_icb_expand_compute_ref(prof, plan.params, &slot, 1u, psos.data(), psos.size(),
+            reinterpret_cast<const NativeIcbIndirectRange *>(values), nullptr, 0u, res);
+        return res;
+    };
+    EXPECT(expand(0u, sizes).active_cmds == 1u, "sizes come from the address, not the slot");
+    EXPECT(expand(64u, sizes).active_cmds == 1u, "a threadgroup at the pipeline limit runs");
+    EXPECT(expand(63u, sizes).active_cmds == 0u, "a threadgroup above the pipeline limit does not");
+    const uint32_t empty[6] = {100u, 0u, 1u, 16u, 4u, 1u};
+    EXPECT(expand(0u, empty).active_cmds == 0u, "an empty grid dispatches nothing");
+
+    req.direct_length = 0u;
+    EXPECT(native_icb_plan_compute_expand(prof, req, plan) != NativeIcbStatus::Ok,
+           "indirect sizes need exactly one command");
+
+    slot.flags = NATIVE_ICB_SLOT_FLAG_PIPELINE_SET;
+    std::memcpy(slot.grid_size, sizes, sizeof(sizes));
+    uint32_t reason = 0u;
+    EXPECT(native_icb_validate_cpu_compute_slot(slot, 31u, 65536u, &reason, 64u) == NativeIcbStatus::Ok &&
+               native_icb_validate_cpu_compute_slot(slot, 31u, 65536u, &reason, 63u) != NativeIcbStatus::Ok,
+           "CPU-encoded commands obey the pipeline limit");
+
+    uint32_t lengths[31] = {};
+    lengths[11] = 16u;
+    EXPECT(native_icb_tg_lengths_fit(lengths, 31u), "twelve threadgroup lengths fit a command");
+    lengths[12] = 16u;
+    EXPECT(!native_icb_tg_lengths_fit(lengths, 31u), "a thirteenth does not");
+}
+
 int main() {
+    test_indirect_thread_sizes();
     test_expanded_slot_matches_normal_draw();
     test_render_expander_parity_digest();
     test_valid_compute_icb_slots();

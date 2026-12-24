@@ -131,9 +131,16 @@ enum NativeIcbRangeFlags : uint32_t {
     NATIVE_ICB_FLAG_INHERIT_BUFFERS    = 1u << 1,
     NATIVE_ICB_FLAG_USE_INDIRECT_RANGE = 1u << 2,
     NATIVE_ICB_FLAG_STRICT_FAIL_CLOSED = 1u << 3,
+    /* The range address holds MTLDispatchThreadsIndirectArguments, which replace the
+     * sizes of the one command being expanded. */
+    NATIVE_ICB_FLAG_INDIRECT_SIZES     = 1u << 4,
 };
 
 /* PSO mirror flags. */
+/* Compute mirrors: flags bits 16..31 hold maxTotalThreadsPerThreadgroup, 0 = device limit. */
+inline constexpr uint32_t kNativeIcbPsoMaxThreadsShift = 16u;
+inline constexpr uint32_t kNativeIcbIndirectSizesBytes = 24u;
+
 enum NativeIcbPsoMirrorFlags : uint32_t {
     NATIVE_ICB_PSO_FLAG_VALID          = 1u << 0,
     NATIVE_ICB_PSO_FLAG_GS_WAVE32      = 1u << 1,
@@ -399,7 +406,17 @@ NativeIcbStatus native_icb_validate_descriptor(uint32_t command_types,
 NativeIcbStatus native_icb_validate_cpu_compute_slot(const NativeIcbComputeSlot &slot,
                                                      uint32_t max_kernel_bind_count,
                                                      uint32_t max_lds_bytes,
-                                                     uint32_t *out_reason_code = nullptr);
+                                                     uint32_t *out_reason_code = nullptr,
+                                                     uint32_t max_total_threads = 1024u);
+
+/* Threadgroup memory an ICB command cannot describe: it carries lengths for the first
+ * twelve indices only. */
+inline bool native_icb_tg_lengths_fit(const uint32_t *lengths, uint32_t count) {
+    for (uint32_t i = 12u; i < count; ++i) {
+        if (lengths[i] != 0u) return false;
+    }
+    return true;
+}
 
 bool native_icb_validate_gpu_profile(const gm_native_gpu_profile_t &profile);
 

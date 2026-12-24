@@ -580,6 +580,12 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         params.stage_templates.emplace_back(
             id, std::vector<uint8_t>(table->bytes, table->bytes + sizeof(table->bytes)));
     }
+    if (inherited && [_pipeline gmBindings] && [_pipeline gmBindings]->uses_heap) {
+        for (const auto &surface : _usedSurfaces) {
+            used.textures.push_back(surface.first);
+            if (surface.second) used.writtenTextures.push_back(surface.first);
+        }
+    }
     for (GarnetNativeTexture *tex : used.textures) {
         [_cmdBuf gmRetainInFlight:tex];
         if (![tex gmHasIoSurface]) continue;
@@ -989,8 +995,50 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
 }
 
 /* The hardware only takes group counts indirectly and here the group size is an
- * argument too. Copy the arguments once earlier GPU work has produced them and let
- * the command buffer read them when it submits the dispatch. */
+ * argument too, so a one-command indirect command buffer has the expander read the
+ * arguments on the GPU. Returns NO for a kernel the expander cannot drive. */
+- (BOOL)gmExpandIndirectThreads:(GarnetNativeBuffer *)arguments offset:(NSUInteger)offset {
+    using namespace gm::native;
+    using mtl::make_native_objc_error;
+    if ([_pipeline gmChecksAddresses] ||
+        !native_icb_tg_lengths_fit(_tgMemLengths, GM_NATIVE_STAGE_TABLE_MAX_BUFFERS))
+        return NO;
+    const auto &resources = [_pipeline gmFunction].gmComputeResources;
+    for (uint32_t i = 0u; i < _maxBoundSlotPlusOne && i < 32u; ++i) {
+        /* The other path reports this binding. */
+        if (_slots[i].buffer && (resources.bufferWriteMask & (1u << i)) && [_slots[i].buffer gmIsReadOnly])
+            return NO;
+    }
+    if ([_pipeline gmEnsureDispatchMirrorGpuVA] == 0ull) return NO;
+
+    NativeIcbComputeSlot slot{};
+    slot.kind = static_cast<uint32_t>(NativeIcbComputeKind::ConcurrentDispatchThreads);
+    slot.total_tg_mem_bytes = _dynamicTgBytes;
+    std::memcpy(slot.reserved, _tgMemLengths, sizeof(slot.reserved));
+    auto params = std::make_shared<gm::native::objc_detail::ComputeIcbExecParams>();
+    NSError *error = nil;
+    if (![_cmdBuf gmAllocateTransientBytes:&slot length:sizeof(slot) outGpuVA:params->icb_va error:&error]) {
+        [_cmdBuf gmRecordEncodeError:error ?: make_native_objc_error(4, @"indirect command allocation failed")];
+        return YES;
+    }
+    params->max_commands = params->direct_length = 1u;
+    params->allowed_mask = NATIVE_ICB_CMD_BIT_CONCURRENT_DISPATCH_THREADS;
+    params->flags = NATIVE_ICB_FLAG_INHERIT_PIPELINE | NATIVE_ICB_FLAG_INDIRECT_SIZES;
+    params->parent_pso_id = [_pipeline gmIcbPsoId];
+    params->indirect_range_va = [arguments gmBaseGpuVA] + offset;
+    params->parent_vas.assign(kNativeIcbMaxBufferBindings, 0ull);
+    [self gmInheritIcbBuffers:*params];
+    if (NSError *failed = [self gmSnapshotIcbTables:*params inheritedPipeline:YES]) {
+        [_cmdBuf gmRecordEncodeError:failed];
+        return YES;
+    }
+    [_cmdBuf gmRetainInFlight:arguments];
+    [self gmAppendIcbWork:params];
+    return YES;
+}
+
+/* The other kernels read the arguments on the CPU: copy them once earlier GPU work has
+ * produced them and let the command buffer read them when it submits the dispatch. */
 - (void)dispatchThreadsWithIndirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)offset {
     using gm::native::mtl::make_native_objc_error;
     if (_ended) return;
@@ -1002,6 +1050,14 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     constexpr NSUInteger length = sizeof(MTLDispatchThreadsIndirectArguments);
     GarnetNativeBuffer *args = [self gmIndirectArgs:indirectBuffer offset:offset length:length];
     if (!args) return;
+    [self gmDispatchThreadsFromArguments:args offset:offset];
+}
+
+/* `args` holds MTLDispatchThreadsIndirectArguments at `offset`; both are validated. */
+- (void)gmDispatchThreadsFromArguments:(GarnetNativeBuffer *)args offset:(NSUInteger)offset {
+    using gm::native::mtl::make_native_objc_error;
+    if (_ended || !_pipeline || [self gmExpandIndirectThreads:args offset:offset]) return;
+    constexpr NSUInteger length = sizeof(MTLDispatchThreadsIndirectArguments);
     GarnetNativeBuffer *staging = (GarnetNativeBuffer *)[(id<MTLDevice>)_device
         newBufferWithLength:length options:MTLResourceStorageModeShared];
     if (!staging) {
@@ -1287,6 +1343,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
                 if (!sp) break;
                 const auto &slot = *static_cast<const NativeIcbComputeSlot *>(sp);
                 uint32_t slotMaxLds = GM_NATIVE_GFX12_MAX_LDS_BYTES;
+                uint32_t slotMaxThreads = 1024u;
                 if ((slot.flags & NATIVE_ICB_SLOT_FLAG_PIPELINE_SET) != 0u &&
                     slot.pso_id < kNativeIcbMaxPsoCount && cpuSlotCore) {
                     std::lock_guard<std::mutex> runLock(cpuSlotCore->runnerMutex);
@@ -1301,13 +1358,15 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
                             static_blocks >= GM_NATIVE_GFX12_MAX_LDS_BLOCKS
                                 ? 0u
                                 : (GM_NATIVE_GFX12_MAX_LDS_BLOCKS - static_blocks) * 512u;
+                        if (const uint32_t own = pso->flags >> kNativeIcbPsoMaxThreadsShift)
+                            slotMaxThreads = own;
                         slotMaxLds = std::min<uint32_t>(slotMaxLds, pso->max_lds_bytes);
                         slotMaxLds = std::min<uint32_t>(slotMaxLds, remaining);
                     }
                 }
                 uint32_t reason = 0u;
                 const auto vst = native_icb_validate_cpu_compute_slot(
-                    slot, [icb gmMaxKernelBufferBindCount], slotMaxLds, &reason);
+                    slot, [icb gmMaxKernelBufferBindCount], slotMaxLds, &reason, slotMaxThreads);
                 if (vst != NativeIcbStatus::Ok) {
                     NSString *detail = @"invalid compute ICB command slot";
                     if (reason == 1u) detail = @"compute ICB slot references invalid pipeline or command";
@@ -1350,20 +1409,25 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     params->direct_length = directLen;
     params->indirect_range_va = indRangeVa;
     params->parent_vas.assign(kNativeIcbMaxBufferBindings, 0ull);
-    if ([icb gmInheritBuffers]) {
-        params->flags |= NATIVE_ICB_FLAG_INHERIT_BUFFERS;
-        for (uint32_t i = 0u; i < kNativeIcbMaxBufferBindings && i < _maxBoundSlotPlusOne; ++i) {
-            params->parent_vas[i] =
-                _slots[i].tensorVA ? _slots[i].tensorVA : _slots[i].effectiveVA;
-            if (_slots[i].buffer) [_cmdBuf gmRetainInFlight:_slots[i].buffer];
-        }
-    }
+    if ([icb gmInheritBuffers]) [self gmInheritIcbBuffers:*params];
     if (NSError *error = [self gmSnapshotIcbTables:*params
                                   inheritedPipeline:[icb gmInheritPipelineState]]) {
         [_cmdBuf gmRecordEncodeError:error];
         return;
     }
     [_cmdBuf gmRetainInFlight:icb];
+    [self gmAppendIcbWork:params];
+}
+
+- (void)gmInheritIcbBuffers:(gm::native::objc_detail::ComputeIcbExecParams &)params {
+    params.flags |= gm::native::NATIVE_ICB_FLAG_INHERIT_BUFFERS;
+    for (uint32_t i = 0u; i < gm::native::kNativeIcbMaxBufferBindings && i < _maxBoundSlotPlusOne; ++i) {
+        params.parent_vas[i] = _slots[i].tensorVA ? _slots[i].tensorVA : _slots[i].effectiveVA;
+        if (_slots[i].buffer) [_cmdBuf gmRetainInFlight:_slots[i].buffer];
+    }
+}
+
+- (void)gmAppendIcbWork:(std::shared_ptr<gm::native::objc_detail::ComputeIcbExecParams>)params {
     auto coreCopy = [_cmdBuf gmCore];
     [_cmdBuf gmAppendComputeWorkBatch:^NSError * _Nullable(gm::native::mtl::RenderPassSubmitOut &out) {
         uint64_t seq = 0ull;
