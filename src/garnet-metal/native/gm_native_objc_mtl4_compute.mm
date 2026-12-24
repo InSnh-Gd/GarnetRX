@@ -157,9 +157,6 @@ API_AVAILABLE(macos(26.0))
     [self dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:offset threadsPerThreadgroup:local];
 }
 
-/* The threadgroup size is part of the arguments, and the hardware only takes group
- * counts indirectly. Copy the arguments once earlier GPU work has produced them and
- * let the command buffer read them when it submits the dispatch. */
 - (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)address {
     if (_ended) return;
     if (!_pipeline || !_argTable || _pipeline.isWmmaGemm) {
@@ -174,18 +171,7 @@ API_AVAILABLE(macos(26.0))
         [_innerCB gmRecordEncodeError:make_native_objc_error(5, @"invalid Metal 4 indirect argument address")];
         return;
     }
-    GarnetNativeBuffer *staging = (GarnetNativeBuffer *)[(id<MTLDevice>)self.device
-        newBufferWithLength:sizeof(MTLDispatchThreadsIndirectArguments) options:MTLResourceStorageModeShared];
-    GarnetNativeBlitCommandEncoder *blit = staging ? [self gmBeginBlit] : nil;
-    if (!blit) {
-        [_innerCB gmRecordEncodeError:make_native_objc_error(2, @"indirect argument staging failed")];
-        return;
-    }
-    [blit copyFromBuffer:args sourceOffset:offset toBuffer:staging destinationOffset:0
-                    size:sizeof(MTLDispatchThreadsIndirectArguments)];
-    [blit endEncoding];
-    [_innerCB gmAppendExternalBatch:^NSError * { return nil; }];
-    if ([self gmBindComputePipeline]) [_innerCompute gmDispatchThreadsIndirect:staging];
+    if ([self gmBindComputePipeline]) [_innerCompute gmDispatchThreadsFromArguments:args offset:offset];
 }
 
 /* ---- Indirect command buffers ---- */

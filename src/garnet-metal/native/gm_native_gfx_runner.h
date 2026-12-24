@@ -59,10 +59,17 @@ struct NativeGfxSurface {
     bool                is_depth_stencil = false;
 };
 
+/* The expander dispatch to run in front of an indirect command buffer, and the first chunk
+ * of the PM4 chain it writes; ib_dw 0 means there is nothing to run. */
+struct NativeGfxIcbExpansion {
+    gm_native_compute_dispatch_t expander{};
+    uint64_t ib_va = 0ull;
+    uint32_t ib_dw = 0u;
+};
+
 struct NativeGfxDrawCall {
-    /* ExecuteIcb: expands the commands against the live pass state and returns
-     * the first chunk of the PM4 chain to run; ib_dw 0 means nothing to run. */
-    std::function<bool(const gm_native_gfx_encoder_t &enc, uint64_t &ib_va, uint32_t &ib_dw,
+    /* ExecuteIcb: builds the expander's inputs against the live pass state. */
+    std::function<bool(const gm_native_gfx_encoder_t &enc, NativeGfxIcbExpansion &out,
                        std::string &error)> icb_prepare;
     std::shared_ptr<const std::vector<gm_native_gfx_color_target_t>> color_targets; /* ColorTargets */
     NativeGfxDrawKind kind = NativeGfxDrawKind::Auto;

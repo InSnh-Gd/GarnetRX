@@ -1052,7 +1052,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     }
 
     if (fsObj && !gm::native::render_detail::color_inputs_bindable(
-                     fsNirOut.meta.fb_fetch_mask, rpd.colorAttachments, rpd.supportIndirectCommandBuffers, err)) {
+                     fsNirOut.meta.fb_fetch_mask, rpd.colorAttachments, err)) {
         ralloc_free(vsNir);
         if (fsNir) ralloc_free(fsNir);
         if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));

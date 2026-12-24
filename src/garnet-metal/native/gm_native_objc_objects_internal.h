@@ -145,7 +145,7 @@ bool lookup_shader_pack_entry(const std::shared_ptr<GarnetDeviceCore> &core,
                                device:(GarnetDevice *)device;
 - (void)gmSetEndSampleTimestamps:(std::vector<gm::native::mtl::PassSampleRequest>)endSamples;
 - (void)gmSetDispatchType:(MTLDispatchType)type;
-- (void)gmDispatchThreadsIndirect:(GarnetNativeBuffer *)arguments;
+- (void)gmDispatchThreadsFromArguments:(GarnetNativeBuffer *)arguments offset:(NSUInteger)offset;
 - (nullable GarnetNativeBuffer *)gmIndirectArgs:(nullable id)buffer offset:(NSUInteger)offset length:(NSUInteger)length;
 - (void)gmExecuteComputeIcb:(id)icb
              indirectBuffer:(nullable id)indirectBuffer

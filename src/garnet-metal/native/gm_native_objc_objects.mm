@@ -224,8 +224,10 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
     req.pso_table_va = core.icbPsoTableBO.gpu_va;
     req.pso_table_bytes =
         static_cast<uint64_t>(pso_count) * sizeof(NativeIcbComputePsoMirror);
-    req.indirect_range_va = use_indirect ? p.indirect_range_va : 0ull;
-    req.indirect_range_bytes = use_indirect ? sizeof(NativeIcbIndirectRange) : 0ull;
+    const bool indirect_sizes = (p.flags & NATIVE_ICB_FLAG_INDIRECT_SIZES) != 0u;
+    req.indirect_range_va = use_indirect || indirect_sizes ? p.indirect_range_va : 0ull;
+    req.indirect_range_bytes = use_indirect ? sizeof(NativeIcbIndirectRange)
+                               : indirect_sizes ? kNativeIcbIndirectSizesBytes : 0u;
     req.out_ib_base_va = out_ib_bo.gpu_va;
     req.out_ib_budget_bytes = need_ib_bytes;
     req.out_stage_table_base_va = stage_bo.gpu_va;
@@ -1816,6 +1818,7 @@ static gm::native::NativePretranslatePool *ensure_native_pretranslate_pool(
     uint32_t _defaultLocal[3];
     uint32_t _icbPsoId;
     uint64_t _icbMirrorVA;
+    BOOL _icbMirrorFailed;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -2105,8 +2108,18 @@ supportIndirectCommandBuffers:supportIcb
 }
 
 - (uint64_t)gmEnsureIcbMirrorGpuVA {
-    if (!_supportIcb || !_core) return 0ull;
-    if (!_function) return 0ull;
+    return _supportIcb ? [self gmCompileIcbMirror] : 0ull;
+}
+
+- (uint64_t)gmEnsureDispatchMirrorGpuVA {
+    /* The mirror is compiled without linked functions. */
+    if (_linkedFunctions.count != 0u || !_linkedFunctionNames.empty() || !_linkedFunctionGroups.empty())
+        return 0ull;
+    return [self gmCompileIcbMirror];
+}
+
+- (uint64_t)gmCompileIcbMirror {
+    if (!_core || !_function) return 0ull;
     const auto &resources = _function.gmComputeResources;
     if (!resources.icbStageTableSupported() ||
         (_defaultKernel.bindings && _defaultKernel.bindings->imageblock_stride != 0u)) {
@@ -2115,7 +2128,7 @@ supportIndirectCommandBuffers:supportIcb
         return 0ull;
     }
     std::lock_guard<std::mutex> cacheLock(_cacheMutex);
-    if (_icbMirrorVA != 0ull) return _icbMirrorVA;
+    if (_icbMirrorVA != 0ull || _icbMirrorFailed) return _icbMirrorVA;
     if (!_core->runner || !_core->runner->is_initialized()) return 0ull;
     std::lock_guard<std::mutex> runLock(_core->runnerMutex);
     if (_core->icbPsoTableBO.gpu_va == 0ull) {
@@ -2139,6 +2152,7 @@ supportIndirectCommandBuffers:supportIcb
             std::string(entry.UTF8String),
             nullptr, false, fcs, icbKernel, icbErr,
             /*dynamic_workgroup_size=*/true)) {
+        _icbMirrorFailed = YES;
         return 0ull;
     }
     if (_core->icbPsoCount >= gm::native::kNativeIcbMaxPsoCount) return 0ull;
@@ -2161,7 +2175,8 @@ supportIndirectCommandBuffers:supportIcb
     mirror.default_threads[0] = _defaultLocal[0] ? _defaultLocal[0] : 64u;
     mirror.default_threads[1] = _defaultLocal[1] ? _defaultLocal[1] : 1u;
     mirror.default_threads[2] = _defaultLocal[2] ? _defaultLocal[2] : 1u;
-    mirror.flags = gm::native::NATIVE_ICB_PSO_FLAG_VALID;
+    mirror.flags = gm::native::NATIVE_ICB_PSO_FLAG_VALID |
+                   (static_cast<uint32_t>(_maxTotalThreads) << gm::native::kNativeIcbPsoMaxThreadsShift);
     mirror.elf_e_flags = GM_NATIVE_EF_AMDGPU_MACH_GFX1201;
     mirror.reserved0 = id;
     auto *dst = static_cast<uint8_t *>(_core->icbPsoTableBO.cpu) +

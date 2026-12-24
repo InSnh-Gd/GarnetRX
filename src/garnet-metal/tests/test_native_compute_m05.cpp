@@ -716,7 +716,24 @@ static int test_sgpr_spill_zero_page_and_l0_glk_inv() {
 
 } // namespace
 
+/* A GPU-written compute IB follows its producer on the same queue without waiting for
+ * it, so the IB in front of it has to drain dispatches and flush GL2 first. */
+static int test_external_prologue_drains_earlier_dispatches() {
+    uint32_t words[64] = {};
+    gm_native_compute_ib_t ib;
+    CHECK(gm_native_ib_init(&ib, words, 64u));
+    CHECK(gm_native_ib_emit_external_prologue(&ib, 0ull, 0u, 0x100000ull));
+    CHECK((ib.len_dw & 7u) == 0u);
+    CHECK(words[0] == gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_EVENT_WRITE, 0u));
+    CHECK(words[1] == GM_NATIVE_EVENT_WORD_CS_PARTIAL_FLUSH);
+    CHECK(words[2] == gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_ACQUIRE_MEM, 6u));
+    CHECK((words[9] & (GM_NATIVE_GCR_GL2_WB | GM_NATIVE_GCR_GL2_INV)) ==
+          (GM_NATIVE_GCR_GL2_WB | GM_NATIVE_GCR_GL2_INV));
+    return 0;
+}
+
 int main() {
+    if (test_external_prologue_drains_earlier_dispatches() != 0) return 1;
     if (test_elf_mach_validation() != 0) return 1;
     if (test_elf_header_and_note_validation() != 0) return 1;
     if (test_all_six_rdna4_sku_profiles() != 0) return 1;

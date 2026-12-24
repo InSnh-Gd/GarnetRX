@@ -73,6 +73,7 @@ __attribute__((visibility("hidden")))
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
     gm::native::NativeBuffer ib;
     gm::native::NativeBuffer stages;
+    gm::native::NativeBuffer upload; /* the expander reads it when the pass runs */
 }
 @end
 
@@ -83,6 +84,7 @@ __attribute__((visibility("hidden")))
     if (!core->runner) return;
     if (ib.gpu_va != 0ull) core->runner->free_buffer(ib);
     if (stages.gpu_va != 0ull) core->runner->free_buffer(stages);
+    if (upload.gpu_va != 0ull) core->runner->free_buffer(upload);
 }
 @end
 
@@ -137,6 +139,15 @@ uint32_t render_icb_max_scratch(GarnetDeviceCore &core) {
     return most;
 }
 
+uint32_t render_icb_color_fetch_mask(GarnetDeviceCore &core) {
+    std::lock_guard<std::mutex> lock(core.renderIcb.mutex);
+    uint32_t mask = 0u;
+    for (GarnetNativeRenderPipelineState *pso : core.renderIcb.pipelines) {
+        if (pso) mask |= [pso gmGfxPipelineState].ps_color_fetch_mask;
+    }
+    return mask;
+}
+
 } // namespace gm::native::mtl
 
 namespace {
@@ -144,6 +155,13 @@ namespace {
 using gm::native::mtl::GarnetDeviceCore;
 using gm::native::mtl::RenderIcbExec;
 using gm::native::render_detail::RecordedDraw;
+
+/* The targets behind [[color(n)]] for one view of one execution. */
+struct ColorFetch {
+    const gm::native::mtl::ColorTargetList &colors;
+    uint32_t binding;
+    uint32_t layerOff;
+};
 
 /* What one pipeline contributes to the upload buffer. */
 struct PipelineBlock {
@@ -155,7 +173,8 @@ struct PipelineBlock {
 /* The stage binding table a command starts from: zero page or inherited buffers,
  * no textures, the pipeline's inline samplers. Only the used prefix is kept. */
 std::vector<uint8_t> stage_template(GarnetNativeRenderPipelineState *pso, const RecordedDraw &draw,
-                                    bool fragment, bool inherit, uint64_t zeroPageVA) {
+                                    bool fragment, bool inherit, uint64_t zeroPageVA,
+                                    uint32_t ampId, const ColorFetch &fetch, std::string &error) {
     using namespace gm::native::render_detail;
     static const uint64_t noVAs[gm::native::mtl::kMaxBufferBindings] = {};
     static const uint32_t noLens[gm::native::mtl::kMaxBufferBindings] = {};
@@ -167,15 +186,29 @@ std::vector<uint8_t> stage_template(GarnetNativeRenderPipelineState *pso, const 
     if (!fragment)
         std::memcpy(table.data() + kStVtxStrideBase, draw.vsStrides, sizeof(draw.vsStrides));
     [pso gmWriteInlineSamplers:table.data() fragment:fragment ? YES : NO];
+    std::memcpy(table.data() + gm::native::mtl::kStageTableAmplificationIdOffset, &ampId, sizeof(ampId));
+    static_assert(gm::native::mtl::kStageTableAmplificationIdOffset + sizeof(uint32_t) <= kTemplateMinBytes);
+    size_t keep = kTemplateMinBytes;
+    const uint32_t mask = fragment ? [pso gmGfxPipelineState].ps_color_fetch_mask : 0u;
+    if (mask != 0u) {
+        if (!write_color_inputs(table.data(), mask, fetch.colors, fetch.binding, fetch.layerOff)) {
+            error = "a color target cannot be read by the fragment function";
+            return {};
+        }
+        /* Unbound descriptors read as 0, so their zeros are part of the used prefix. */
+        keep = std::max<size_t>(keep, gm::air::kGmStageTableColorFetchBase +
+                                          32u * static_cast<uint32_t>(32 - __builtin_clz(mask)));
+    }
     size_t used = table.size();
-    while (used > kTemplateMinBytes && table[used - 1u] == 0u) --used;
+    while (used > keep && table[used - 1u] == 0u) --used;
     table.resize(align_bytes(used, 16u));
     return table;
 }
 
 bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRenderPipelineState *pso,
                           const RecordedDraw &draw, const RenderIcbExec &exec, uint32_t colorMask,
-                          uint64_t heapVA, uint64_t zeroPageVA, PipelineBlock &out,
+                          uint64_t heapVA, uint64_t zeroPageVA, uint32_t ampId,
+                          const ColorFetch &fetch, PipelineBlock &out,
                           std::string &error) {
     using namespace gm::native;
     const auto &state = [pso gmGfxPipelineState];
@@ -216,11 +249,13 @@ bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRender
     e.restart_index = exec.restartOverride ? exec.restartIndex : 0xFFFFFFFFu;
     if ([pso gmVsUsesStageTable]) {
         e.flags |= NATIVE_ICB_RPSO_VS_STAGE_TABLE;
-        out.vsTemplate = stage_template(pso, draw, false, inherit, zeroPageVA);
+        out.vsTemplate = stage_template(pso, draw, false, inherit, zeroPageVA, ampId, fetch, error);
+        if (out.vsTemplate.empty()) return false;
     }
     if (hasPs && [pso gmFsUsesStageTable]) {
         e.flags |= NATIVE_ICB_RPSO_PS_STAGE_TABLE;
-        out.psTemplate = stage_template(pso, draw, true, inherit, zeroPageVA);
+        out.psTemplate = stage_template(pso, draw, true, inherit, zeroPageVA, ampId, fetch, error);
+        if (out.psTemplate.empty()) return false;
     }
 
     /* The user SGPRs of a normal draw; the expander patches the per-command ones. */
@@ -253,15 +288,16 @@ bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRender
     return true;
 }
 
-/* Builds the execution tables, runs the expander and waits for it. */
+/* Builds the execution tables and the expander dispatch that the pass runs in front of
+ * the output. Nothing here waits for the GPU. */
 bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
                        const gm_native_gfx_encoder_t &enc, const RecordedDraw &draw,
                        const RenderIcbExec &exec, uint32_t colorMask, uint64_t heapVA,
-                       uint64_t zeroPageVA, NSMutableArray *keep, uint64_t &ibVA, uint32_t &ibDw,
-                       std::string &error) {
+                       uint64_t zeroPageVA, uint32_t ampId, const ColorFetch &fetch,
+                       NSMutableArray *keep,
+                       gm::native::NativeGfxIcbExpansion &out, std::string &error) {
     using namespace gm::native;
-    ibVA = 0ull;
-    ibDw = 0u;
+    out = {};
     GarnetNativeIndirectCommandBuffer *icb = exec.icb;
     std::vector<GarnetNativeRenderPipelineState *> pipelines;
     {
@@ -276,8 +312,8 @@ bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
     for (size_t i = 0; i < pipelines.size(); ++i) {
         GarnetNativeRenderPipelineState *pso = pipelines[i];
         if (!pso || is_tess_pipeline(pso)) continue;
-        if (!build_pipeline_block(enc, pso, draw, exec, colorMask, heapVA, zeroPageVA, blocks[i],
-                                  error))
+        if (!build_pipeline_block(enc, pso, draw, exec, colorMask, heapVA, zeroPageVA, ampId,
+                                  fetch, blocks[i], error))
             return false;
         templateMax = std::max({templateMax, static_cast<uint32_t>(blocks[i].vsTemplate.size()),
                                 static_cast<uint32_t>(blocks[i].psTemplate.size())});
@@ -303,8 +339,9 @@ bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
         at += blocks[i].psTemplate.size();
     }
     const uint64_t slotsAt = align_bytes(at, 256u);
-    const uint64_t uploadBytes = slotsAt + (sparse ? uint64_t(exec.length) * sizeof(NativeIcbDrawSlot)
-                                                   : 0ull);
+    const uint64_t tableOfExpanderAt = align_bytes(
+        slotsAt + (sparse ? uint64_t(exec.length) * sizeof(NativeIcbDrawSlot) : 0ull), 256u);
+    const uint64_t uploadBytes = tableOfExpanderAt + GM_NATIVE_STAGE_TABLE_TOTAL_BYTES;
 
     const uint32_t perIb = std::max(kNativeIcbDefaultMaxCmdsPerIb,
                                     (slotCount + kNativeIcbMaxIbChunks - 1u) / kNativeIcbMaxIbChunks);
@@ -324,7 +361,7 @@ bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
 
     GarnetNativeIcbExecBuffers *buffers = [[GarnetNativeIcbExecBuffers alloc] init];
     buffers->core = core;
-    NativeBuffer upload{};
+    NativeBuffer &upload = buffers->upload;
     std::unique_lock<std::mutex> runLock(core->runnerMutex);
     if (!core->runner || !core->runner->is_initialized()) {
         error = "compute runner not initialized";
@@ -339,7 +376,6 @@ bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
     if (!runner.alloc_exec_buffer(ibBytes, false, buffers->ib, err) ||
         !runner.alloc_buffer(stageBytes, false, buffers->stages, err) ||
         !runner.alloc_buffer(uploadBytes, false, upload, err) || !upload.cpu) {
-        if (upload.gpu_va != 0ull) runner.free_buffer(upload);
         error = "indirect command buffer allocation failed: " + err;
         runLock.unlock(); /* buffers frees under runnerMutex */
         return false;
@@ -379,7 +415,6 @@ bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
     req.parent_pso_id = exec.parentId;
     req.allowed_cmd_mask = [icb gmCommandTypes] & NATIVE_ICB_CMD_MASK_RENDER;
     if (req.allowed_cmd_mask == 0u) { /* a patch-only buffer without patch commands */
-        runner.free_buffer(upload);
         runLock.unlock();
         return true;
     }
@@ -399,50 +434,49 @@ bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
     NativeIcbExpandDispatchPlan plan{};
     const auto status = native_icb_plan_draw_expand(runner.gpu_profile(), req, plan);
     if (status != NativeIcbStatus::Ok) {
-        runner.free_buffer(upload);
         error = std::string("indirect command buffer expansion plan failed: ") +
                 native_icb_status_name(status);
         runLock.unlock();
         return false;
     }
     std::memcpy(bytes, &plan.params, sizeof(plan.params));
-    std::atomic_thread_fence(std::memory_order_release);
 
-    NativeDispatchSpec dispatch{};
-    dispatch.kernel = &core->renderIcb.expander;
+    const NativeCompiledKernel &kernel = core->renderIcb.expander;
+    const uint64_t tableVA = upload.gpu_va + tableOfExpanderAt;
+    const uint64_t buffer = upload.gpu_va;
+    uint32_t grid[3];
+    for (uint32_t i = 0u; i < 3u; ++i) grid[i] = plan.threads[i] * plan.groups[i];
+    gm_native_compute_dispatch_t &dispatch = out.expander;
+    uint32_t sgprs = 0u;
+    if (kernel.scratch_bytes_per_wave != 0u ||
+        !gm_native_build_stage_table(bytes + tableOfExpanderAt, &buffer, 1u, zeroPageVA, grid) ||
+        !gm_native_pack_inline_user_sgprs(tableVA, tableVA + GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE,
+                                          kernel.inline_buffer_mask, &buffer, 1u, zeroPageVA,
+                                          dispatch.user_data, &sgprs)) {
+        error = "indirect command buffer expander setup failed";
+        runLock.unlock(); /* buffers frees under runnerMutex */
+        return false;
+    }
+    std::memcpy(bytes + tableOfExpanderAt + GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE, plan.groups,
+                sizeof(plan.groups));
+    dispatch.code_va = kernel.code_va;
+    dispatch.rsrc1 = kernel.rsrc1;
+    dispatch.rsrc2 = kernel.rsrc2;
+    dispatch.rsrc3 = kernel.rsrc3;
+    dispatch.wave_size = kernel.wave_size;
+    dispatch.num_user_sgprs = std::max(kernel.num_user_sgprs, sgprs);
     for (uint32_t i = 0u; i < 3u; ++i) {
         dispatch.threads[i] = plan.threads[i];
         dispatch.groups[i] = plan.groups[i];
     }
-    dispatch.buffer_vas = {upload.gpu_va};
-    NativeSubmitOptions options;
-    options.force_async_submit = true;
-    uint64_t seq = 0ull;
-    const NativeSubmitResult submitted = runner.run_dispatches_async({dispatch}, options, seq);
-    if (!submitted.ok || seq == 0ull) {
-        runner.free_buffer(upload);
-        error = "indirect command buffer expander dispatch failed: " + submitted.error;
-        runLock.unlock();
-        return false;
-    }
+    dispatch.compute_resource_limits = gm_native_derive_compute_resource_limits(
+        &runner.gpu_profile(), (plan.threads[0] + kernel.wave_size - 1u) / kernel.wave_size, 0u);
+    std::atomic_thread_fence(std::memory_order_release);
     runLock.unlock();
-    std::string waitError;
-    const bool done = runner.wait_seqno(seq, options.timeout_ns, waitError);
-    runLock.lock();
-    if (!done) {
-        /* The GPU may still write these; hand them to the runner instead of freeing. */
-        runner.defer_free_buffer(upload, seq);
-        runner.defer_free_buffer(buffers->ib, seq);
-        runner.defer_free_buffer(buffers->stages, seq);
-        buffers->core.reset();
-        error = "indirect command buffer expander timed out: " + waitError;
-        return false;
-    }
-    runner.free_buffer(upload);
     [keep addObject:buffers];
-    ibVA = buffers->ib.gpu_va;
-    ibDw = std::min(plan.commands_per_ib, plan.output_slot_count) * kNativeIcbDrawSlotPm4Dwords +
-           (plan.ib_chunk_count > 1u ? kNativeIcbChainTailDwords : 0u);
+    out.ib_va = buffers->ib.gpu_va;
+    out.ib_dw = std::min(plan.commands_per_ib, plan.output_slot_count) * kNativeIcbDrawSlotPm4Dwords +
+                (plan.ib_chunk_count > 1u ? kNativeIcbChainTailDwords : 0u);
     return true;
 }
 
@@ -452,14 +486,18 @@ namespace gm::native::mtl {
 
 void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const RecordedDraw &draw,
                              uint32_t colorEnableMask, uint64_t heapVA, uint64_t zeroPageVA,
-                             NSMutableArray *keep, gm::native::NativeGfxDrawCall &call) {
+                             uint32_t ampId, const ColorTargetList &colors, uint32_t colorBinding,
+                             uint32_t layerOff, NSMutableArray *keep,
+                             gm::native::NativeGfxDrawCall &call) {
     /* draw outlives the pass encode that calls this. */
     const RecordedDraw *recorded = &draw;
-    call.icb_prepare = [core, recorded, colorEnableMask, heapVA, zeroPageVA, keep](
-                           const gm_native_gfx_encoder_t &enc, uint64_t &ibVA, uint32_t &ibDw,
-                           std::string &error) {
+    call.icb_prepare = [core, recorded, colorEnableMask, heapVA, zeroPageVA, ampId, colors,
+                        colorBinding, layerOff, keep](
+                           const gm_native_gfx_encoder_t &enc,
+                           gm::native::NativeGfxIcbExpansion &out, std::string &error) {
         return expand_render_icb(core, enc, *recorded, *recorded->icb, colorEnableMask, heapVA,
-                                 zeroPageVA, keep, ibVA, ibDw, error);
+                                 zeroPageVA, ampId, {colors, colorBinding, layerOff}, keep, out,
+                                 error);
     };
 }
 
@@ -525,8 +563,6 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
         [_cmdBuf gmRecordEncodeError:deferred];
         return;
     }
-    if (_ampCount > 1u)
-        return reject(@"executeCommandsInBuffer: vertex amplification is unsupported");
 
     /* Patch draws need compute prepasses the expander cannot emit, so a range
      * holding one is replayed through the encoder. */
@@ -558,6 +594,10 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
             return reject(@"executeCommandsInBuffer: pipeline registration failed");
     }
 
+    if (![self gmValidateAmpWithPipelineMax:[icb gmInheritPipelineState]
+                                                ? [_pipeline gmMaxVertexAmplificationCount]
+                                                : gm::native::mtl::native_vertex_amp_max_count()])
+        return;
     [self gmEnsureOcclusionBeginEmitted];
     _pools->draws.emplace_back();
     gm::native::render_detail::RecordedDraw &d = _pools->draws.back();
