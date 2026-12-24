@@ -1479,6 +1479,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         d.hasBlendConstants = true;
     }
     d.ampCount = _ampCount ? _ampCount : 1u;
+    d.colorMap = gm::native::kColorMapIdentity ^ _colorMapDelta;
     if (d.ampCount > 1u) {
         std::memcpy(d.ampMappings, _ampMappings, d.ampCount * sizeof(_ampMappings[0]));
     }
@@ -2581,6 +2582,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             gm::native::StageTableReuseCache vsStCache;
             gm::native::StageTableReuseCache fsStCache;
 
+            uint32_t curBinding = gm::native::kColorMapIdentity; /* the attachment in each color slot */
+
             pools->scratchMainDraws.clear();
             for (size_t di = 0; di < draws.size(); ++di) {
                 const auto &rd = draws[di];
@@ -2670,14 +2673,47 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     dirtyTracker.reset();
                     continue;
                 }
+                /* A pipeline that inherits the color attachment map writes its logical colors to
+                 * the attachments the map names, so the color slots are bound per draw. */
+                uint32_t declaredColors = 0u;
+                if (rd.colorMap != gm::native::kColorMapIdentity) {
+                    if (rd.icb && ![rd.icb->icb gmInheritPipelineState]) {
+                        return gm::native::mtl::make_native_objc_error(
+                            5, @"UNSUPPORTED: a color attachment map with an indirect command buffer that sets pipelines");
+                    }
+                    declaredColors = gm::native::render_detail::pipeline_color_map_declared(
+                        rd.meshPipeline ? (id)rd.meshPipeline : (id)rd.pipeline);
+                }
+                uint32_t binding = gm::native::kColorMapIdentity;
+                uint32_t conflict = 0u;
+                if (!gm::native::color_map_binding(rd.colorMap, declaredColors, colorEnableMask, binding, conflict)) {
+                    return gm::native::mtl::make_native_objc_error(
+                        5, [NSString stringWithFormat:@"the color attachment map gives logical attachment %u "
+                                                      "an attachment another output already writes", conflict]);
+                }
+                const uint32_t drawMask = gm::native::color_binding_mask(binding, colorEnableMask);
+                if (binding != curBinding) {
+                    auto targets = std::make_shared<std::vector<gm_native_gfx_color_target_t>>(
+                        gm::native::mtl::kGfx12MaxColorTargets);
+                    for (uint32_t slot = 0u; slot < gm::native::mtl::kGfx12MaxColorTargets; ++slot) {
+                        if (((drawMask >> slot) & 1u) == 0u) continue;
+                        const gm_native_gfx_blend_state_t blend =
+                            rd.meshPipeline ? [rd.meshPipeline gmBlendForAttachment:slot]
+                                            : [rd.pipeline gmBlendForAttachment:slot];
+                        (*targets)[slot] = buildColorTarget(colors[gm::native::color_map_get(binding, slot)], blend);
+                    }
+                    gm::native::NativeGfxDrawCall retarget;
+                    retarget.kind = gm::native::NativeGfxDrawKind::ColorTargets;
+                    retarget.color_targets = std::move(targets);
+                    pools->scratchMainDraws.push_back(std::move(retarget));
+                    curBinding = binding;
+                    dirtyTracker.reset();
+                    fsStCache.reset();
+                }
                 /* An indirect command buffer may bring its own pipeline. */
                 const uint32_t colorFetch = rd.meshPipeline ? [rd.meshPipeline gmGfxPipelineState].ps_color_fetch_mask
                                             : rd.pipeline   ? [rd.pipeline gmGfxPipelineState].ps_color_fetch_mask : 0u;
                 if (colorFetch != 0u) {
-                    if (rtArrayLen > 1u || rd.ampCount > 1u) {
-                        return gm::native::mtl::make_native_objc_error(
-                            5, @"UNSUPPORTED: a fragment function reads [[color(n)]] in a layered pass");
-                    }
                     if (rd.icb) {
                         return gm::native::mtl::make_native_objc_error(
                             5, @"UNSUPPORTED: a fragment function reads [[color(n)]] in an indirect command buffer");
@@ -2739,7 +2775,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         }
                         icall.has_blend_constants = rd.hasBlendConstants;
                         std::memcpy(icall.blend_constants, rd.blendConstants, sizeof(rd.blendConstants));
-                        gm::native::mtl::bind_render_icb_prepare(core, rd, colorEnableMask, heapVal,
+                        gm::native::mtl::bind_render_icb_prepare(core, rd, drawMask, heapVal,
                                                                  zeroPageVA, ampId, icbBuffers, icall);
                         pools->scratchMainDraws.push_back(std::move(icall));
                     }
@@ -2749,9 +2785,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
                 const uint64_t pipeKey = pipeKeyFor(rd);
                 gm_native_gfx_blend_state_t curBlends[gm::native::mtl::kGfx12MaxColorTargets] = {};
-                if (colorEnableMask != 0u) {
+                if (drawMask != 0u) {
                     for (uint32_t bi = 0u; bi < gm::native::mtl::kGfx12MaxColorTargets; ++bi) {
-                        if ((colorEnableMask & (1u << bi)) != 0u) {
+                        if ((drawMask & (1u << bi)) != 0u) {
                             curBlends[bi] = rd.meshPipeline
                                                 ? [rd.meshPipeline gmBlendForAttachment:bi]
                                                 : [rd.pipeline gmBlendForAttachment:bi];
@@ -2768,7 +2804,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     const uint32_t dirty = dirtyTracker.diff_draw(
                         pipeKey, effVp, effSc, rd.raster, rd.depthStencil,
                         rd.hasBlendConstants, rd.blendConstants,
-                        colorEnableMask, curBlends);
+                        drawMask, curBlends);
 
                     call.viewport = effVp;
                     call.has_viewport = (dirty & gm::native::kRenderDirtyViewport) != 0u;
@@ -3019,7 +3055,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                                   : [rd.pipeline gmFsUsesStageTable];
                         if (fsUsesSt) {
                             const uint32_t fsAmpId = ampLoop > 1u ? ampId : 0u; /* [[amplification_id]] */
-                            if (fsStCache.can_reuse(pipeKey, rd.fsBindVer, fsAmpId)) {
+                            /* Fetch descriptors also follow the map and the amplification layer. */
+                            const bool fetchPerDraw =
+                                colorFetch != 0u && (ampLoop > 1u || binding != gm::native::kColorMapIdentity);
+                            if (!fetchPerDraw && fsStCache.can_reuse(pipeKey, rd.fsBindVer, fsAmpId)) {
                                 fsStVA = fsStCache.stage_table_va;
                             } else {
                                 void *stCpu = nullptr;
@@ -3038,7 +3077,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                 std::memcpy(static_cast<uint8_t *>(stCpu) +
                                                 gm::native::mtl::kStageTableAmplificationIdOffset,
                                             &fsAmpId, sizeof(fsAmpId));
-                                if (!write_color_inputs(static_cast<uint8_t *>(stCpu), colorFetch, colors)) {
+                                if (!write_color_inputs(static_cast<uint8_t *>(stCpu), colorFetch, colors, binding,
+                                                        layerOff)) {
                                     return gm::native::mtl::make_native_objc_error(
                                         5, @"a color target cannot be read by the fragment function");
                                 }
@@ -3047,7 +3087,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                 } else if (rd.pipeline) {
                                     [rd.pipeline gmWriteInlineSamplers:stCpu fragment:YES];
                                 }
-                                fsStCache.record(pipeKey, rd.fsBindVer, fsStVA, fsAmpId);
+                                if (fetchPerDraw)
+                                    fsStCache.reset();
+                                else
+                                    fsStCache.record(pipeKey, rd.fsBindVer, fsStVA, fsAmpId);
                             }
                         }
                         call.ps_user_start = 0u;

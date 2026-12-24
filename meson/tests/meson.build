@@ -746,6 +746,15 @@ native_fx_pure_test = executable(
 )
 test('native-fx-pure', native_fx_pure_test, suite: ['host', 'metal', 'native'])
 
+native_color_map_pure_test = executable(
+  'garnet-native-color-map-pure-test',
+  files('../../src/garnet-metal/tests/test_native_color_map_pure.cpp'),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('native-color-map-pure', native_color_map_pure_test, suite: ['host', 'metal', 'native'])
+
 native_m3_counters_test = executable(
   'garnet-native-m3-counters-test',
   files(

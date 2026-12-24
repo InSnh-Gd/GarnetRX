@@ -9,6 +9,7 @@
 #define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_RENDER_ENCODER_INTERNAL_H
 
 #import "gm_native_objc_render_internal.h"
+#import "gm_native_objc_color_map.h"
 #import "gm_native_objc_counters.h"
 #import "gm_native_objc_mesh.h"
 #import "gm_native_objc_objects_internal.h"
@@ -51,10 +52,12 @@ struct RecordedColorTarget {
     bool enabled = false;
 };
 
-/* Binds the targets in mask for [[color(n)]] inputs of the fragment stage. */
+/* Binds the targets in mask for [[color(n)]] inputs of the fragment stage: color n is the
+ * attachment binding names, from layerOff layers past its slice. */
 __attribute__((visibility("hidden")))
 bool write_color_inputs(uint8_t *stageTable, uint32_t mask,
-                        const std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> &colors);
+                        const std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> &colors,
+                        uint32_t binding, uint32_t layerOff);
 
 /* A depth or stencil resolve, or a y-inverted colour resolve, run as its own pass after this one. */
 struct RecordedResolve {
@@ -113,6 +116,7 @@ struct RecordedDraw {
     gm::native::RenderSliceRange objSamplers;
     gm::native::RenderSliceRange retainedBuffers;
     uint32_t ampCount = 1u;
+    uint32_t colorMap = gm::native::kColorMapIdentity; /* setColorAttachmentMap: */
     gm::native::mtl::VertexAmpViewMapping ampMappings[gm::native::mtl::kMaxVertexAmpCount] = {};
     gm::native::RenderSliceRange extraViewports;
     gm::native::RenderSliceRange extraScissors;
@@ -203,6 +207,7 @@ using gm::native::render_detail::StageBindSlot;
     gm_native_gfx_scissor_t _scissors[gm::native::mtl::kMaxRenderViewports];
     uint32_t _scissorCount;
     uint32_t _ampCount;
+    uint32_t _colorMapDelta; /* the map XOR the identity map */
     gm::native::mtl::VertexAmpViewMapping _ampMappings[gm::native::mtl::kMaxVertexAmpCount];
     gm_native_gfx_raster_state_t _raster;
     gm_native_gfx_depth_stencil_state_t _depthStencil;

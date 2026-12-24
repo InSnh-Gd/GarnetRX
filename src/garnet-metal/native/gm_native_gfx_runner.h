@@ -43,6 +43,7 @@ enum class NativeGfxDrawKind : uint8_t {
     TessIndexedPatches = 11u,
     Barrier            = 12u, /* textureBarrier / memoryBarrier between draws */
     ExecuteIcb         = 13u, /* expanded indirect command buffer, run as an IB2 */
+    ColorTargets       = 14u, /* rebind the color slots, for a color attachment map */
 };
 
 struct NativeGfxTimestampSample {
@@ -70,6 +71,7 @@ struct NativeGfxDrawCall {
     /* ExecuteIcb: builds the expander's inputs against the live pass state. */
     std::function<bool(const gm_native_gfx_encoder_t &enc, NativeGfxIcbExpansion &out,
                        std::string &error)> icb_prepare;
+    std::shared_ptr<const std::vector<gm_native_gfx_color_target_t>> color_targets; /* ColorTargets */
     NativeGfxDrawKind kind = NativeGfxDrawKind::Auto;
     uint32_t          prim_type = GM_NATIVE_PRIM_TRILIST;
 

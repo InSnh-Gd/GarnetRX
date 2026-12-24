@@ -71,6 +71,8 @@ Zero-Vulkan, zero-`metal2vulkan`, zero-runtime-SPIR-V, zero-`libLLVM` pure-nativ
 | `native/gm_native_objc_render_ds.mm` | The depth block view of the depth and stencil attachments, which may be one texture or two. |
 | `native/gm_native_objc_view_pool.mm` | Texture view pools: views with consecutive resource IDs in the resource heap. |
 | `native/gm_native_objc_color_inputs.mm` | Checks and binds the color targets that fragment functions read through `[[color(n)]]`. |
+| `native/gm_native_color_map_pure.h` | Which attachment each color slot uses under a color attachment map, and the layers a framebuffer fetch can reach. |
+| `native/gm_native_objc_color_map.mm` | Reads color attachment maps and records which pipelines inherit them. |
 | `native/gm_native_objc_sample_positions.mm` | Reads the sample positions of render passes and writes them into the stage table for shaders. |
 | `native/gm_native_objc_parallel_render.mm` | Parallel render encoders: children record on their own, one pass takes their draws in creation order. |
 | `native/gm_native_objc_render_pipeline_spi.{h,mm}` | Queries shared by vertex, mesh and tile pipelines, and pipelines extended with binary functions. |
