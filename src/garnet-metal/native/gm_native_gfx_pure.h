@@ -1564,6 +1564,47 @@ static inline bool gm_native_gfx_emit_barrier(gm_native_gfx_ib_chain_t *chain,
     return !chain->overflowed;
 }
 
+/* Compute state a dispatch on the graphics queue needs: every shader engine and CU, 64 x 1D
+ * interleave, no dispatch origin. */
+static inline bool gm_native_gfx_emit_compute_preamble(gm_native_compute_ib_t *cib) {
+    static const uint32_t kAllSeMask[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    static const uint32_t kInterleave = GM_NATIVE_COMPUTE_DISPATCH_INTERLEAVE_1D_64;
+    static const uint32_t kStartZero[3] = {0u, 0u, 0u};
+    if (!gm_native_ib_reserve(cib, 16u))
+        return false;
+    gm_native_ib_emit_sh_seq(cib, GM_NATIVE_R_00B858_COMPUTE_STATIC_THREAD_MGMT_SE0, kAllSeMask, 2u);
+    gm_native_ib_emit_sh_seq(cib, GM_NATIVE_R_00B864_COMPUTE_STATIC_THREAD_MGMT_SE2, kAllSeMask, 2u);
+    gm_native_ib_emit_sh_seq(cib, GM_NATIVE_R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE, &kInterleave, 1u);
+    gm_native_ib_emit_sh_seq(cib, GM_NATIVE_R_00B810_COMPUTE_START_X, kStartZero, 3u);
+    return !cib->overflowed;
+}
+
+/* Runs the indirect command expander inside the render IB, in front of the packet that
+ * executes its output, so queue order and these barriers are the whole dependency:
+ * earlier shaders finish and GL2 is written back and invalidated before it reads, then
+ * it drains, its PM4 and stage tables are written back, and the PFP waits so it does
+ * not fetch the expanded IB early. */
+static inline bool gm_native_gfx_emit_icb_expander(gm_native_gfx_ib_chain_t *chain,
+                                                   const gm_native_compute_dispatch_t *dispatch) {
+    constexpr uint32_t kMaxDispatchDw = 96u;
+    if (!gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_CS_PARTIAL_FLUSH, 4u) ||
+        !gm_native_gfx_emit_barrier(chain, GM_NATIVE_BARRIER_HOST_VISIBLE, false, false, false) ||
+        !gm_native_gfx_ib_reserve(chain, kMaxDispatchDw))
+        return false;
+    gm_native_gfx_ib_chunk_t *chunk = gm_native_gfx_ib_active(chain);
+    gm_native_compute_ib_t cib{};
+    gm_native_compute_encoder_t encoder{};
+    if (!chunk || !gm_native_ib_init(&cib, chunk->buf + chunk->len_dw, kMaxDispatchDw) ||
+        !gm_native_gfx_emit_compute_preamble(&cib))
+        return false;
+    gm_native_encoder_init(&encoder, &cib, nullptr);
+    if (!gm_native_encoder_emit_dispatch(&encoder, dispatch, nullptr))
+        return false;
+    chunk->len_dw += cib.len_dw;
+    return gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_CS_PARTIAL_FLUSH, 4u) &&
+           gm_native_gfx_emit_barrier(chain, GM_NATIVE_BARRIER_INDIRECT, false, false, true);
+}
+
 /* ---- GFX12 Graphics Preamble (GE Rings + GFX Scratch + Default Context/Uconfig State) ---- */
 
 typedef struct gm_native_gfx12_preamble_config {

@@ -503,8 +503,13 @@ struct IoSurfaceWrites {
 }
 
 - (BOOL)gmValidateAmpForCurrentDraw {
+    return [self gmValidateAmpWithPipelineMax:_meshPipeline ? [_meshPipeline gmMaxVertexAmplificationCount]
+                                              : _pipeline   ? [_pipeline gmMaxVertexAmplificationCount]
+                                                            : 1u];
+}
+
+- (BOOL)gmValidateAmpWithPipelineMax:(uint32_t)psoMax {
     const uint32_t devMax = gm::native::mtl::native_vertex_amp_max_count();
-    const uint32_t psoMax = _pipeline ? [_pipeline gmMaxVertexAmplificationCount] : 1u;
     const uint32_t effMax = std::min(devMax, psoMax);
     std::string why;
     if (!gm::native::mtl::validate_vertex_amplification(
@@ -1998,14 +2003,13 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
 
     [self gmEncodePatchPrepasses];
-    /* The pass expands indirect commands while it is encoded. An external batch first
-     * drains the pending work when that work can produce what the expander reads: the
-     * commands or the range. Commands only the CPU has written need no drain. */
+    /* The pass expands indirect commands on the GPU, in front of the draws, so queue order
+     * covers them. Sparse buffers are the exception: their commands are copied on the CPU
+     * while the pass is encoded, which needs the GPU work that writes them finished. */
     const bool cbWaits = [_cmdBuf gmHasEncodedWaits];
     if (pools && std::any_of(pools->draws.begin(), pools->draws.end(), [cbWaits](const auto &rd) {
-            return rd.icb != nullptr &&
-                   (cbWaits || rd.icb->indirectRangeVA != 0ull || [rd.icb->icb gmIsSparse] ||
-                    [rd.icb->icb gmMayBeGpuWritten]);
+            return rd.icb != nullptr && [rd.icb->icb gmIsSparse] &&
+                   (cbWaits || [rd.icb->icb gmMayBeGpuWritten]);
         })) {
         [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable { return nil; }];
     }
@@ -2683,44 +2687,18 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     flush.kind = gm::native::NativeGfxDrawKind::Barrier;
                     pools->scratchMainDraws.push_back(std::move(flush));
                 }
-                if (rd.icb) {
-                    gm::native::NativeGfxDrawCall icall = rd.call;
-                    icall.viewport = rd.viewport;
-                    icall.has_viewport = true;
-                    icall.scissor = rd.scissor;
-                    icall.has_scissor = true;
-                    icall.has_blend_constants = rd.hasBlendConstants;
-                    std::memcpy(icall.blend_constants, rd.blendConstants, sizeof(rd.blendConstants));
-                    gm::native::mtl::bind_render_icb_prepare(core, rd, colorEnableMask, heapVal,
-                                                             zeroPageVA, icbBuffers, icall);
-                    pools->scratchMainDraws.push_back(std::move(icall));
-                    dirtyTracker.reset();
-                    continue;
-                }
-                const uint64_t pipeKey = pipeKeyFor(rd);
                 const uint32_t ampLoop = (rd.ampCount > 1u) ? rd.ampCount : 1u;
                 const auto *vpSlice = pools->vpPool.slice_data(rd.extraViewports);
                 const uint32_t vpCount = pools->vpPool.slice_count(rd.extraViewports);
                 const auto *scSlice = pools->scPool.slice_data(rd.extraScissors);
                 const uint32_t scCount = pools->scPool.slice_count(rd.extraScissors);
-
-                gm_native_gfx_blend_state_t curBlends[gm::native::mtl::kGfx12MaxColorTargets] = {};
-                if (colorEnableMask != 0u) {
-                    for (uint32_t bi = 0u; bi < gm::native::mtl::kGfx12MaxColorTargets; ++bi) {
-                        if ((colorEnableMask & (1u << bi)) != 0u) {
-                            curBlends[bi] = rd.meshPipeline
-                                                ? [rd.meshPipeline gmBlendForAttachment:bi]
-                                                : [rd.pipeline gmBlendForAttachment:bi];
-                        }
-                    }
-                }
-
-                for (uint32_t ampId = 0u; ampId < ampLoop; ++ampId) {
-                    gm::native::NativeGfxDrawCall call = rd.call;
-                    gm_native_gfx_viewport_t effVp = rd.viewport;
-                    gm_native_gfx_scissor_t effSc = rd.scissor;
-                    uint32_t layerOff = 0u;
-                    uint32_t ampVpOff = 0u;
+                /* The viewport, scissor and layer of one amplification view. */
+                uint32_t layerOff = 0u, ampVpOff = 0u;
+                auto selectView = [&](uint32_t ampId, gm::native::NativeGfxDrawCall &call,
+                                      gm_native_gfx_viewport_t &effVp,
+                                      gm_native_gfx_scissor_t &effSc) -> NSError * {
+                    layerOff = 0u;
+                    ampVpOff = 0u;
                     if (ampLoop > 1u) {
                         const uint32_t vpOff = rd.ampMappings[ampId].viewport_array_index_offset;
                         layerOff = rd.ampMappings[ampId].render_target_array_index_offset;
@@ -2740,6 +2718,52 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         call.has_rt_slice_offset = (layerOff != 0u);
                         call.rt_slice_offset = layerOff;
                     }
+                    return nil;
+                };
+
+                if (rd.icb) {
+                    /* The expanded commands run once per view with that view's state. */
+                    for (uint32_t ampId = 0u; ampId < ampLoop; ++ampId) {
+                        gm::native::NativeGfxDrawCall icall = rd.call;
+                        gm_native_gfx_viewport_t effVp = rd.viewport;
+                        gm_native_gfx_scissor_t effSc = rd.scissor;
+                        if (NSError *viewError = selectView(ampId, icall, effVp, effSc)) return viewError;
+                        icall.viewport = effVp;
+                        icall.has_viewport = true;
+                        icall.scissor = effSc;
+                        icall.has_scissor = true;
+                        for (uint32_t vi = 1u; ampLoop > 1u && ampVpOff + vi < std::max(vpCount, scCount); ++vi) {
+                            const uint32_t at = ampVpOff + vi;
+                            icall.more_viewports.push_back(at < vpCount ? vpSlice[at] : effVp);
+                            icall.more_scissors.push_back(at < scCount ? scSlice[at] : effSc);
+                        }
+                        icall.has_blend_constants = rd.hasBlendConstants;
+                        std::memcpy(icall.blend_constants, rd.blendConstants, sizeof(rd.blendConstants));
+                        gm::native::mtl::bind_render_icb_prepare(core, rd, colorEnableMask, heapVal,
+                                                                 zeroPageVA, ampId, icbBuffers, icall);
+                        pools->scratchMainDraws.push_back(std::move(icall));
+                    }
+                    dirtyTracker.reset();
+                    continue;
+                }
+
+                const uint64_t pipeKey = pipeKeyFor(rd);
+                gm_native_gfx_blend_state_t curBlends[gm::native::mtl::kGfx12MaxColorTargets] = {};
+                if (colorEnableMask != 0u) {
+                    for (uint32_t bi = 0u; bi < gm::native::mtl::kGfx12MaxColorTargets; ++bi) {
+                        if ((colorEnableMask & (1u << bi)) != 0u) {
+                            curBlends[bi] = rd.meshPipeline
+                                                ? [rd.meshPipeline gmBlendForAttachment:bi]
+                                                : [rd.pipeline gmBlendForAttachment:bi];
+                        }
+                    }
+                }
+
+                for (uint32_t ampId = 0u; ampId < ampLoop; ++ampId) {
+                    gm::native::NativeGfxDrawCall call = rd.call;
+                    gm_native_gfx_viewport_t effVp = rd.viewport;
+                    gm_native_gfx_scissor_t effSc = rd.scissor;
+                    if (NSError *viewError = selectView(ampId, call, effVp, effSc)) return viewError;
 
                     const uint32_t dirty = dirtyTracker.diff_draw(
                         pipeKey, effVp, effSc, rd.raster, rd.depthStencil,

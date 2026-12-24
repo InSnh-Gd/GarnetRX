@@ -257,6 +257,7 @@ using gm::native::render_detail::StageBindSlot;
 - (BOOL)gmValidStageBufferIndex:(NSUInteger)index;
 - (uint32_t)gmMaxAmplificationRtSlices;
 - (BOOL)gmValidateAmpForCurrentDraw;
+- (BOOL)gmValidateAmpWithPipelineMax:(uint32_t)psoMax;
 - (void)gmEnsureOcclusionBeginEmitted;
 - (void)gmSnapshotDraw:(gm::native::render_detail::RecordedDraw &)d
            extraRetain:(nullable GarnetNativeBuffer *)extraBuf;
