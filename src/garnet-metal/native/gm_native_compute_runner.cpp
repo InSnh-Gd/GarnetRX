@@ -2389,6 +2389,13 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
             }
         }
 
+        if (spec.barrier_before &&
+            !gm_native_ib_emit_barrier(&ib, spec.is_indirect ? GM_NATIVE_BARRIER_INDIRECT
+                                                             : GM_NATIVE_BARRIER_L0_COHERENT)) {
+            res.error = "explicit compute barrier failed";
+            return res;
+        }
+
         /* Build range-accurate hazard access list for this dispatch. */
         gm_native_bo_access_t h_accesses[GM_NATIVE_STAGE_TABLE_MAX_BUFFERS];
         uint32_t h_count = 0u;

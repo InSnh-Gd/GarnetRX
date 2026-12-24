@@ -136,6 +136,7 @@ struct NativeDispatchSpec {
     uint32_t dispatch_threads[3] = {0u, 0u, 0u}; /* Caller thread dimensions when enabled */
     bool     uses_grid_tiles = false;
     bool     ordered = false;                    /* Clear ORDER_MODE for cross-WG spin passes */
+    bool     barrier_before = false;             /* Earlier dispatches of the IB finish first, tracked or not */
     bool     is_indirect = false;
     uint64_t indirect_args_va = 0;
     uint64_t indirect_args_bo_id = 0;

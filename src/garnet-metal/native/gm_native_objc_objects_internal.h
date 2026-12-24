@@ -66,6 +66,7 @@ struct ComputeDispatchItem {
     std::vector<GarnetNativeTexture *> textures;
     std::vector<GarnetNativeTexture *> writtenTextures;
     uint32_t dynamicLdsBytes = 0u;
+    bool barrierBefore = false;
     /* Non-zero indirectVA: the GPU reads the group counts, groups[] is unused. */
     uint64_t indirectVA = 0ull;
     uint64_t indirectBoId = 0ull;
@@ -118,7 +119,7 @@ bool lookup_shader_pack_entry(const std::shared_ptr<GarnetDeviceCore> &core,
  * ------------------------------------------------------------------------- */
 
 @interface GarnetNativeCommandBuffer (InternalRecording)
-- (void)gmAppendComputeBarrier;
+- (void)gmAppendBarrier;
 - (void)gmAppendComputeDispatch:(gm::native::mtl::ComputeDispatchItem)item;
 - (void)gmAppendBlitCopy:(gm::native::mtl::BlitCopyItem)item;
 - (void)gmAppendBlitFill:(gm::native::mtl::BlitFillItem)item;

@@ -31,7 +31,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface GarnetNativeCommandBuffer : NSObject
 - (void)gmRecordEncodeError:(NSError *)error;
 - (void)gmRetainInFlight:(id)object;
-- (void)gmAppendExternalBatch:(NSError * _Nullable (^)(void))block;
+- (void)gmAppendBarrier;
 @end
 
 @interface GarnetNativeMTL4CommandBuffer : NSObject
@@ -94,17 +94,12 @@ __attribute__((visibility("hidden")))
     [self gmCheckEncoding];
 }
 
-/* External batches drain every kind of earlier GPU work before the next batch starts. */
-- (void)gmOrder {
-    [_recording gmAppendExternalBatch:^NSError * _Nullable { return nil; }];
-}
-
 - (void)barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before
                 visibilityOptions:(MTL4VisibilityOptions)visibility {
     [self gmCheckEncoding];
     if (!gm_mtl4_valid_barrier(after, before, visibility))
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal 4 barrier stages"];
-    [self gmOrder];
+    [_recording gmAppendBarrier];
 }
 - (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before
               visibilityOptions:(MTL4VisibilityOptions)visibility {
@@ -204,14 +199,14 @@ static BOOL gm_ml_bound_tensor(GarnetNativeTensor *tensor, garnet_mtl4_ml_bound_
         [NSException raise:NSInvalidArgumentException
                     format:@"Metal 4 ML dispatch validation failed: %s", garnet_mtl4_ml_status_str(status)];
 
-    [self gmOrder];
+    [_recording gmAppendBarrier];
     NSString *message = nil;
     NSArray *live = garnet_ml_encode_network(_pipeline, (id<MTLCommandBuffer>)_recording, bound, backings, &message);
     if (!live) {
         [_recording gmRecordEncodeError:garnet_ml_nserror(message ?: @"network encoding failed")];
         return;
     }
-    [self gmOrder];
+    [_recording gmAppendBarrier];
     [_recording gmRetainInFlight:live];
     if (heap) [_recording gmRetainInFlight:heap];
 }

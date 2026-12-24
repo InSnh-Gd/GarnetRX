@@ -135,7 +135,7 @@ GM_SAMPLER_LOD(Tile)
     if (map && !_ended) [self gmFail:@"color attachment remapping is not supported"];
 }
 
-/* Earlier passes of the queue finish before the drained batch lets this one start; within the pass the
+/* Earlier passes of the queue finish before this one starts; within the pass the
  * draws on either side are ordered like for a memory barrier. */
 - (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before {
     if (_ended) return;
@@ -145,7 +145,7 @@ GM_SAMPLER_LOD(Tile)
     }
     [(id<MTLRenderCommandEncoder>)self memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
                                                   afterStages:MTLRenderStageFragment beforeStages:MTLRenderStageVertex];
-    [_cmdBuf gmAppendExternalBatch:^NSError * { return nil; }];
+    [_cmdBuf gmAppendBarrier];
 }
 
 /* ---- Tile stage bindings, kept by the tile state ---- */

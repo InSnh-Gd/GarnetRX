@@ -149,7 +149,7 @@ struct SlotBinding {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute barrier scope")];
         return;
     }
-    [_cmdBuf gmAppendComputeBarrier];
+    [_cmdBuf gmAppendBarrier];
 }
 
 - (void)setBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
@@ -985,7 +985,7 @@ struct SlotBinding {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"barrier resources are NULL")];
         return;
     }
-    if (count) [_cmdBuf gmAppendComputeBarrier];
+    if (count) [_cmdBuf gmAppendBarrier];
 }
 
 - (void)useHeap:(id)heap {

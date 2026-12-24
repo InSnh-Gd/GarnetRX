@@ -385,6 +385,22 @@ struct ListenerEntry {
 @implementation GarnetNativeFence {
     std::atomic<uint64_t> _pendingGen;
     gm::native::mtl::FenceState _state;
+    std::mutex _submitMutex;
+    uint64_t _submittedGen;
+    __weak id _submitQueue;
+}
+
+- (void)gmNoteSubmittedGeneration:(uint64_t)gen onQueue:(id)queue {
+    std::lock_guard<std::mutex> lock(_submitMutex);
+    if (gen < _submittedGen) return;
+    _submittedGen = gen;
+    _submitQueue = queue;
+}
+
+/* Only the newest generation is known; an older one is waited for as before. */
+- (BOOL)gmSubmittedGeneration:(uint64_t)gen onQueue:(id)queue {
+    std::lock_guard<std::mutex> lock(_submitMutex);
+    return _submittedGen == gen && _submitQueue == queue;
 }
 
 - (instancetype)initWithDevice:(GarnetDevice *)device {
