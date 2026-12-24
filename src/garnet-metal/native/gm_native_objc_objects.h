@@ -144,6 +144,9 @@ struct GarnetDeviceCore {
      * compiled Class A GPU ICB expander kernel. Guarded by runnerMutex. */
     gm::native::NativeBuffer icbPsoTableBO = {};
     uint32_t icbPsoCount = 0u;
+    /* Bindings by ICB pipeline id, for the stage tables that hold texture and sampler
+     * descriptors. Guarded by runnerMutex. */
+    std::vector<std::shared_ptr<const gm::native::NativeKernelBindings>> icbPsoBindings;
     uint32_t icbMaxScratchBytesPerWave = 0u;
     gm::native::NativeCompiledKernel icbExpandKernel = {};
     bool icbExpandKernelReady = false;
@@ -313,6 +316,10 @@ __attribute__((visibility("hidden")))
         maxTotalThreadsPerTG:(uint32_t)maxTG
           requiresSimdgroup32:(BOOL)reqSimd32;
 
+/* How a specialized function was made, for the system compiler; nil for a plain one. */
+@property (nonatomic, strong, nullable) MTLFunctionDescriptor *gmSpecialization;
+/* Changes the name an application sees; the entry point keeps its own. */
+- (void)gmSetSpecializedName:(NSString *)name;
 - (NSData *)gmBitcodeData;
 - (NSString *)gmEntryName;
 - (void)gmCopyReqdWGSize:(uint32_t *)outWG;

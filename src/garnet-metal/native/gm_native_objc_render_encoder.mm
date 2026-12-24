@@ -13,6 +13,7 @@
 #import "gm_native_objc_objects_internal.h"
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sparse.h"
+#import "gm_native_objc_tess.h"
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_tile.h"
 #import "gm_native_objc_vft.h"
@@ -406,7 +407,7 @@ struct IoSurfaceWrites {
     _occCurrentQueryIdx = 0u;
     _occCurrentEmittedBegin = false;
     _ended = NO;
-    if (rpd.tileWidth && rpd.tileHeight) [self setImageblockWidth:rpd.tileWidth height:rpd.tileHeight];
+    if (rpd.tileWidth && rpd.tileHeight) [[self gmEnsureTileState] setImageblockWidth:rpd.tileWidth height:rpd.tileHeight];
     return self;
 }
 
@@ -425,10 +426,7 @@ struct IoSurfaceWrites {
     if ([pipelineState isKindOfClass:[GarnetNativeTileRenderPipelineState class]]) {
         _pipeline = nil;
         _meshPipeline = nil;
-        if (!_tileState) {
-            _tileState = [[GarnetNativeTileEncoderState alloc] initWithCommandBuffer:_cmdBuf device:_device];
-        }
-        [_tileState setTilePipelineState:static_cast<GarnetNativeTileRenderPipelineState *>(pipelineState)];
+        [[self gmEnsureTileState] setTilePipelineState:static_cast<GarnetNativeTileRenderPipelineState *>(pipelineState)];
         return;
     }
     if ([pipelineState isKindOfClass:[GarnetNativeMeshRenderPipelineState class]]) {
@@ -1875,33 +1873,6 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     }
 }
 
-- (void)executeCommandsInBuffer:(id)indirectCommandBuffer withRange:(NSRange)range {
-    [self gmExecuteRenderIcb:indirectCommandBuffer
-                    location:range.location
-                      length:range.length
-                     rangeVA:0ull
-                 rangeBuffer:nil];
-}
-
-- (void)executeCommandsInBuffer:(id)indirectCommandBuffer
-                 indirectBuffer:(id)indirectBuffer
-             indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    if (_ended) return;
-    GarnetNativeBuffer *range = [indirectBuffer isKindOfClass:[GarnetNativeBuffer class]]
-                                    ? static_cast<GarnetNativeBuffer *>(indirectBuffer) : nil;
-    if (!range || (indirectBufferOffset & 3u) != 0u || range.length < 8u ||
-        indirectBufferOffset > range.length - 8u) {
-        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, @"executeCommandsInBuffer: invalid indirect range buffer or offset")];
-        return;
-    }
-    [self gmExecuteRenderIcb:indirectCommandBuffer
-                    location:0u
-                      length:0u
-                     rangeVA:[range gmBaseGpuVA] + indirectBufferOffset
-                 rangeBuffer:range];
-}
-
 - (void)endEncoding {
     if (_ended) return;
     [self gmCloseActiveOcclusionQuery];
@@ -2981,7 +2952,19 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         uint32_t scaleBits = 0u;
                         std::memcpy(&scaleBits, &call.tess_factor_scale, sizeof(scaleBits));
                         call.hs_ring_offsets_va = hsRingOffVA;
-                        /* Exact HS_0..10 ABI matching GmTessCtrlUserSgprLayout (11 SGPRs). */
+                        gm::native::mtl::TessPipelineMeta tessMeta{};
+                        void *fetchCpu = nullptr;
+                        uint64_t fetchVA = 0ull;
+                        if (!gm::native::mtl::get_tess_pipeline_meta(rd.pipeline, tessMeta) ||
+                            !lease->arena.alloc(kGmTessFetchTableBytes, 256ull, arenaOps, fetchCpu, fetchVA)) {
+                            return gm::native::mtl::make_native_objc_error(4, @"tess fetch table arena alloc failed");
+                        }
+                        gm::native::mtl::write_tess_fetch_table(
+                            tessMeta, fetchCpu,
+                            call.kind == gm::native::NativeGfxDrawKind::TessIndexedPatches ? call.index_va : 0ull,
+                            rd.vsBufVAs, rd.vsBufLens, rd.vsStrides);
+                        /* HS_0..14 ABI matching GmTessCtrlUserSgprLayout; indirect draws let
+                         * the CP overwrite HS_11/12 with its base vertex and instance. */
                         call.hs_user_data = {
                             static_cast<uint32_t>(hsRingOffVA & 0xFFFFFFFFull),
                             static_cast<uint32_t>(hsRingOffVA >> 32),
@@ -2994,6 +2977,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                             call.tess_offchip_layout,
                             call.tess_patch_start,
                             call.tess_factor_patch_stride,
+                            0u,
+                            call.base_instance,
+                            static_cast<uint32_t>(fetchVA & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(fetchVA >> 32),
                         };
                         /* Match NMA gm_mesa_compile_tess_eval_gfx12 GS_0..5 ABI:
                          * GS_0..1 = stage_table_va, GS_2..3 = tier2_heap_va,
@@ -3396,30 +3383,6 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     [self gmEncodeSeparateResolves:layers];
 }
 
-- (GarnetNativeTileEncoderState *)gmEnsureTileState {
-    if (!_tileState) {
-        _tileState = [[GarnetNativeTileEncoderState alloc] initWithCommandBuffer:_cmdBuf device:_device];
-    }
-    return _tileState;
-}
-- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
-    if (!_ended) [[self gmEnsureTileState] setImageblockWidth:width height:height];
-}
-- (void)setTileBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (!_ended) [[self gmEnsureTileState] setTileBuffer:buffer offset:offset atIndex:index];
-}
-- (void)setTileBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
-    if (!_ended) [[self gmEnsureTileState] setTileBytes:bytes length:length atIndex:index];
-}
-- (void)setTileTexture:(nullable id)texture atIndex:(NSUInteger)index {
-    if (!_ended) [[self gmEnsureTileState] setTileTexture:texture atIndex:index];
-}
-- (void)setTileSamplerState:(nullable id)sampler atIndex:(NSUInteger)index {
-    if (!_ended) [[self gmEnsureTileState] setTileSamplerState:sampler atIndex:index];
-}
-- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
-    if (!_ended) [[self gmEnsureTileState] dispatchThreadsPerTile:threadsPerTile encoder:self];
-}
 - (nullable GarnetNativeRenderPipelineState *)gmActiveRenderPipeline {
     return _pipeline;
 }

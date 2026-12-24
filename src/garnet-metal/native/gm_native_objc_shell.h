@@ -38,6 +38,7 @@ typedef NS_ENUM(NSInteger, GMNativeMetalErrorCode) {
 @end
 @interface MTLIOAccelDevice : _MTLDevice
 - (nullable instancetype)initWithAcceleratorPort:(uint32_t)port;
+- (nullable id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error;
 @end
 
 __attribute__((visibility("default")))

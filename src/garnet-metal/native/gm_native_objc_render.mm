@@ -1100,6 +1100,12 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             case MTLVertexStepFunctionPerInstance:
                 copts.vertex_descriptor.layouts[i].step_function = GM_VERTEX_STEP_PER_INSTANCE;
                 break;
+            case MTLVertexStepFunctionPerPatch:
+                copts.vertex_descriptor.layouts[i].step_function = GM_VERTEX_STEP_PER_PATCH;
+                break;
+            case MTLVertexStepFunctionPerPatchControlPoint:
+                copts.vertex_descriptor.layouts[i].step_function = GM_VERTEX_STEP_PER_PATCH_CONTROL_POINT;
+                break;
             default:
                 copts.vertex_descriptor.layouts[i].step_function = GM_VERTEX_STEP_PER_VERTEX;
                 break;

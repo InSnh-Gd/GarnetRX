@@ -80,7 +80,7 @@ GarnetNativeBuffer * _Nullable gm_mtl4_buffer_for_address(
     uint64_t * _Nullable remaining);
 
 /* Non-empty known stages on both sides and known visibility options. */
-BOOL gm_mtl4_valid_barrier(NSUInteger after, NSUInteger before, NSUInteger visibility);
+extern "C" BOOL gm_mtl4_valid_barrier(NSUInteger after, NSUInteger before, NSUInteger visibility);
 
 /* The structure of `device` with this resource ID, or nil. */
 id _Nullable gm_mtl4_structure_for_id(GarnetDevice *device, uint64_t resourceID);

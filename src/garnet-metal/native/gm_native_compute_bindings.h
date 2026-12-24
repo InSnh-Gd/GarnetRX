@@ -57,8 +57,7 @@ struct ComputeResources {
      * members come from memory and the resource heap. Directly bound descriptor
      * classes beyond that budget are rejected at ICB mirror registration. */
     bool icbStageTableSupported() const {
-        return !unsupported && !hasImages && !hasInlineSamplers &&
-               tensors.mask == 0u;
+        return !unsupported && tensors.mask == 0u;
     }
 };
 

@@ -121,7 +121,7 @@ static dispatch_data_t gm_empty_reflection() {
 namespace {
 
 /* The same function loaded through Metal.framework, which can stitch it and describe its
- * signature. Specialized functions are refused: their constants are not replayed there. */
+ * signature. */
 id<MTLFunction> gm_framework_function(GarnetNativeFunction *function, NSError **error) {
     auto fail = [&](NSString *detail) -> id<MTLFunction> {
         if (error) *error = gm::native::mtl::make_native_objc_error(5, detail);
@@ -129,7 +129,8 @@ id<MTLFunction> gm_framework_function(GarnetNativeFunction *function, NSError **
     };
     NSData *data = function.gmLibraryData;
     if (!data.length) return fail(@"function was not loaded from a metallib");
-    if (![function gmFuncConstants].empty()) return fail(@"specialized functions cannot be stitched or described");
+    static char twinKey;
+    if (id<MTLFunction> known = objc_getAssociatedObject(function, &twinKey)) return known;
     id<MTLDevice> host = gm::native::mtl::msl_compiler_host(error);
     if (!host) return nil;
     static char key;
@@ -140,8 +141,12 @@ id<MTLFunction> gm_framework_function(GarnetNativeFunction *function, NSError **
         if (!library) return nil;
         objc_setAssociatedObject(data, &key, library, OBJC_ASSOCIATION_RETAIN);
     }
-    id<MTLFunction> result = [library newFunctionWithName:[function gmEntryName]];
-    return result ?: fail(@"function is missing from its own metallib");
+    MTLFunctionDescriptor *specialization = function.gmSpecialization;
+    id<MTLFunction> result = specialization ? [library newFunctionWithDescriptor:specialization error:error]
+                                            : [library newFunctionWithName:[function gmEntryName]];
+    if (!result) return error && *error ? nil : fail(@"function is missing from its own metallib");
+    objc_setAssociatedObject(function, &twinKey, result, OBJC_ASSOCIATION_RETAIN);
+    return result;
 }
 
 id gm_framework_getter(GarnetNativeFunction *function, const char *name) {
@@ -204,6 +209,10 @@ id gm::native::mtl::reflection_compiler() {
     return compiler;
 }
 
+@protocol GarnetDescriptorLibraries
+- (nullable id)newLibraryWithDescriptor:(id)descriptor error:(NSError **)error;
+@end
+
 @implementation GarnetDevice (CompilerSpi)
 
 - (id)compiler { return gm::native::mtl::reflection_compiler(); }
@@ -214,37 +223,29 @@ id gm::native::mtl::reflection_compiler() {
 - (NSArray *)getShaderCacheKeys { return nil; }
 
 /* Stitching is a source-to-AIR transform in Metal.framework; the native compiler then sees an
- * ordinary library. */
-- (id)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
-                                 error:(NSError **)error API_AVAILABLE(macos(12.0)) {
+ * ordinary library. `build` gets a system device and the system's own versions of the functions. */
+- (id)gmLibraryFromFunctions:(NSArray *)functions error:(NSError **)error
+                       build:(id<MTLLibrary> (^)(id<MTLDevice> host, NSArray *functions, NSError **error))build {
     if (error) *error = nil;
     auto fail = [&](NSString *detail) -> id {
         if (error && !*error) *error = gm::native::mtl::make_native_objc_error(5, detail);
         return nil;
     };
-    if (![descriptor isKindOfClass:MTLStitchedLibraryDescriptor.class]) return fail(@"invalid stitched library descriptor");
     auto core = [self gmDeviceCore];
     if (!core || !self.isReady) return fail(@"GarnetDevice is not initialized");
-    if (@available(macOS 15.0, *)) {
-        if (descriptor.options & MTLStitchedLibraryOptionFailOnBinaryArchiveMiss)
-            return fail(@"binary archives cannot hold stitched libraries");
-    }
-    NSMutableArray<id<MTLFunction>> *functions = [NSMutableArray array];
-    for (id function in descriptor.functions) {
+    NSMutableArray<id<MTLFunction>> *twins = [NSMutableArray array];
+    for (id function in functions) {
         if (![function isKindOfClass:GarnetNativeFunction.class] || [(GarnetNativeFunction *)function device] != self)
             return fail(@"stitched functions must come from this device");
         id<MTLFunction> twin = gm_framework_function(function, error);
         if (!twin) return nil;
-        [functions addObject:twin];
+        [twins addObject:twin];
     }
     id<MTLDevice> host = gm::native::mtl::msl_compiler_host(error);
     if (!host) return nil;
     NSData *data = nil;
     @try {
-        MTLStitchedLibraryDescriptor *translated = [MTLStitchedLibraryDescriptor new];
-        translated.functions = functions;
-        translated.functionGraphs = descriptor.functionGraphs;
-        id library = [host newLibraryWithStitchedDescriptor:translated error:error];
+        id library = build(host, twins, error);
         if (!library) return fail(@"function stitching failed");
         for (NSString *name in @[ @"libraryDataContents", @"bitcodeData" ]) {
             SEL sel = NSSelectorFromString(name);
@@ -256,6 +257,69 @@ id gm::native::mtl::reflection_compiler() {
     }
     if (![data isKindOfClass:NSData.class] || !data.length) return fail(@"stitched library has no AIR data");
     return [[GarnetNativeLibrary alloc] initWithCore:core device:self data:data error:error];
+}
+
+- (id)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                                 error:(NSError **)error API_AVAILABLE(macos(12.0)) {
+    BOOL archiveOnly = NO;
+    if (@available(macOS 15.0, *))
+        archiveOnly = (descriptor.options & MTLStitchedLibraryOptionFailOnBinaryArchiveMiss) != 0;
+    if (![descriptor isKindOfClass:MTLStitchedLibraryDescriptor.class] || archiveOnly) {
+        if (error)
+            *error = gm::native::mtl::make_native_objc_error(5, archiveOnly
+                ? @"binary archives cannot hold stitched libraries" : @"invalid stitched library descriptor");
+        return nil;
+    }
+    return [self gmLibraryFromFunctions:descriptor.functions error:error
+        build:^id<MTLLibrary>(id<MTLDevice> host, NSArray *functions, NSError **hostError) {
+        MTLStitchedLibraryDescriptor *translated = [descriptor copy];
+        if (@available(macOS 15.0, *)) translated.binaryArchives = nil;
+        translated.functions = functions;
+        /* The private descriptor class marks graphs that only the private entry point accepts. */
+        Class privateClass = NSClassFromString(@"MTLStitchedLibraryDescriptorSPI");
+        SEL privateEntry = sel_registerName("newLibraryWithStitchedDescriptorSPI:error:");
+        typedef id (*PrivateEntry)(id, SEL, id, NSError **) __attribute__((ns_returns_retained));
+        if (privateClass && [descriptor isKindOfClass:privateClass] && [host respondsToSelector:privateEntry])
+            return ((PrivateEntry)objc_msgSend)(host, privateEntry, translated, hostError);
+        return [host newLibraryWithStitchedDescriptor:translated error:hostError];
+    }];
+}
+
+/* The older form of stitching, still used by Metal Performance Shaders. The graph is text. */
+- (id)newLibraryWithDAG:(NSString *)graph functions:(NSArray *)functions error:(NSError **)error {
+    return [self gmLibraryFromFunctions:functions error:error
+        build:^id<MTLLibrary>(id<MTLDevice> host, NSArray *twins, NSError **hostError) {
+        SEL entry = @selector(newLibraryWithDAG:functions:error:);
+        typedef id (*Entry)(id, SEL, id, id, NSError **) __attribute__((ns_returns_retained));
+        return ((Entry)objc_msgSend)(host, entry, graph, twins, hostError);
+    }];
+}
+- (id)newLibraryWithDescriptorSPI:(id)descriptor error:(NSError **)error {
+    return [(id<GarnetDescriptorLibraries>)self newLibraryWithDescriptor:descriptor error:error];
+}
+- (id)newLibraryWithDescriptor:(id)descriptor destinationBinaryArchive:(id)archive error:(NSError **)error {
+    return [(id<GarnetDescriptorLibraries>)self newLibraryWithDescriptor:descriptor error:error];
+}
+- (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options compilerTask:(id)task
+                     error:(NSError **)error {
+    return [(id<MTLDevice>)self newLibraryWithSource:source options:options error:error];
+}
+- (void)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options compilerTask:(id)task
+           completionHandler:(MTLNewLibraryCompletionHandler)handler {
+    [(id<MTLDevice>)self newLibraryWithSource:source options:options completionHandler:handler];
+}
+
+/* Every entry point of the system device class must translate the functions: it would hand ours to
+ * the stitcher as they are. */
+- (id)newLibraryWithStitchedDescriptorSPI:(MTLStitchedLibraryDescriptor *)descriptor
+                                    error:(NSError **)error API_AVAILABLE(macos(12.0)) {
+    return [self newLibraryWithStitchedDescriptor:descriptor error:error];
+}
+/* The archive only caches the result, and a stitched library is quick to build again. */
+- (id)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+              destinationBinaryArchive:(id)archive
+                                 error:(NSError **)error API_AVAILABLE(macos(12.0)) {
+    return [self newLibraryWithStitchedDescriptor:descriptor error:error];
 }
 
 - (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor

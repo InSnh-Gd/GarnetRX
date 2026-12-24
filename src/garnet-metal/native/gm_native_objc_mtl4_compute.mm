@@ -229,34 +229,26 @@ API_AVAILABLE(macos(26.0))
 /* ---- Barriers ---- */
 
 - (void)gmBarrierAfter:(NSUInteger)after before:(NSUInteger)before
-            visibility:(NSUInteger)visibility queue:(BOOL)queue {
+            visibility:(NSUInteger)visibility {
     if (_ended) return;
     if (!gm_mtl4_valid_barrier(after, before, visibility)) {
         [_innerCB gmRecordEncodeError:make_native_objc_error(5, @"invalid Metal 4 barrier stages")];
         return;
     }
-    if (!queue && !((after | before) & ~NSUInteger(MTLStageDispatch))) {
-        [_innerCB gmAppendComputeBarrier];
-        return;
-    }
-    /* External batches drain compute, copy and graphics work before the next batch. */
-    [_innerCB gmAppendExternalBatch:^NSError * {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        return nil;
-    }];
+    [_innerCB gmAppendBarrier];
 }
 
 - (void)barrierAfterEncoderStages:(NSUInteger)after beforeEncoderStages:(NSUInteger)before
                 visibilityOptions:(NSUInteger)visibility {
-    [self gmBarrierAfter:after before:before visibility:visibility queue:NO];
+    [self gmBarrierAfter:after before:before visibility:visibility];
 }
 - (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before
               visibilityOptions:(NSUInteger)visibility {
-    [self gmBarrierAfter:after before:before visibility:visibility queue:YES];
+    [self gmBarrierAfter:after before:before visibility:visibility];
 }
 - (void)barrierAfterStages:(NSUInteger)after beforeQueueStages:(NSUInteger)before
          visibilityOptions:(NSUInteger)visibility {
-    [self gmBarrierAfter:after before:before visibility:visibility queue:YES];
+    [self gmBarrierAfter:after before:before visibility:visibility];
 }
 
 /* ---- Blit commands without a method of their own ---- */

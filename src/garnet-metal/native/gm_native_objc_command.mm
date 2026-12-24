@@ -186,7 +186,6 @@ enum class ExecBatchKind : uint8_t {
     WaitEvent = 5,
     SignalFence = 6,
     WaitFence = 7,
-    ComputeBarrier = 8,
     SampleTimestamp = 9,
     RenderPass = 10,
     AsyncWork = 11,
@@ -215,6 +214,7 @@ struct ExecBatch {
     bool tsInvL2 = false;
     uint64_t syncValue = 0ull;
     uint64_t waitTimeoutMS = 0ull; /* 0: default bound */
+    bool barrierAtEnd = false;    /* later work must see everything this batch wrote */
 };
 
 inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
@@ -590,6 +590,7 @@ static const void *gm_resource_root(id obj) {
     uint64_t _stagingSubmitGen;
     std::vector<id> _inFlightRetainedObjects;
     BOOL _hasIoSurfaceWrite;
+    std::unordered_map<const void *, uint64_t> _fenceUpdates; /* recorded here; batches retain the fences */
     std::vector<void (^)(BOOL)> _postRetireCallbacks;
     std::vector<void (^)(id)> _scheduledHandlers;
     std::vector<void (^)(id)> _completedHandlers;
@@ -1040,6 +1041,7 @@ static const void *gm_resource_root(id obj) {
     }
     std::lock_guard<std::mutex> lock(_stateMutex);
     gm::native::mtl::ExecBatch batch;
+    _fenceUpdates[(__bridge const void *)fence] = gen;
     batch.kind = gm::native::mtl::ExecBatchKind::SignalFence;
     batch.fence = static_cast<GarnetNativeFence *>(fence);
     batch.syncValue = gen;
@@ -1051,6 +1053,12 @@ static const void *gm_resource_root(id obj) {
         return;
     }
     std::lock_guard<std::mutex> lock(_stateMutex);
+    /* The update is in this command buffer, so an ordinary barrier orders the two. */
+    const auto updated = _fenceUpdates.find((__bridge const void *)fence);
+    if (updated != _fenceUpdates.end() && updated->second >= gen) {
+        _batches.back().barrierAtEnd = true;
+        return;
+    }
     gm::native::mtl::ExecBatch batch;
     batch.kind = gm::native::mtl::ExecBatchKind::WaitFence;
     batch.fence = static_cast<GarnetNativeFence *>(fence);
@@ -1291,25 +1299,36 @@ static const void *gm_resource_root(id obj) {
     _hasIoSurfaceWrite = YES;
 }
 
-- (void)gmAppendComputeBarrier {
+/* Orders later work after earlier work on the GPU, without a CPU wait. Batches are ordered at submit:
+ * each IB begins with a full flush, and engines wait for each other. Only work that would join
+ * the last batch needs a mark. */
+- (void)gmAppendBarrier {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    if (_batches.empty() || _batches.back().kind != gm::native::mtl::ExecBatchKind::Compute) return;
-    _batches.emplace_back().kind = gm::native::mtl::ExecBatchKind::ComputeBarrier;
+    if (!_batches.empty()) _batches.back().barrierAtEnd = true;
 }
 
 - (void)gmAppendComputeDispatch:(gm::native::mtl::ComputeDispatchItem)item {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    if (_batches.empty() || _batches.back().kind != gm::native::mtl::ExecBatchKind::Compute) {
-        gm::native::mtl::ExecBatch batch;
-        batch.kind = gm::native::mtl::ExecBatchKind::Compute;
-        _batches.push_back(std::move(batch));
+    /* Fence updates between two encoders do not split the IB; they just happen at its end. */
+    size_t last = _batches.size();
+    bool barrier = false;
+    while (last && _batches[last - 1u].kind == gm::native::mtl::ExecBatchKind::SignalFence)
+        barrier |= _batches[--last].barrierAtEnd;
+    if (!last || _batches[last - 1u].kind != gm::native::mtl::ExecBatchKind::Compute) {
+        _batches.emplace_back().kind = gm::native::mtl::ExecBatchKind::Compute;
+        last = _batches.size();
+        barrier = false;
     }
-    _batches.back().dispatches.push_back(std::move(item));
+    auto &batch = _batches[last - 1u];
+    item.barrierBefore = barrier || batch.barrierAtEnd;
+    for (size_t b = last - 1u; b < _batches.size(); ++b) _batches[b].barrierAtEnd = false;
+    batch.dispatches.push_back(std::move(item));
 }
 
 - (void)gmAppendBlitCopy:(gm::native::mtl::BlitCopyItem)item {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    if (_batches.empty() || _batches.back().kind != gm::native::mtl::ExecBatchKind::BlitCopy) {
+    if (_batches.empty() || _batches.back().barrierAtEnd ||
+        _batches.back().kind != gm::native::mtl::ExecBatchKind::BlitCopy) {
         gm::native::mtl::ExecBatch batch;
         batch.kind = gm::native::mtl::ExecBatchKind::BlitCopy;
         _batches.push_back(std::move(batch));
@@ -1319,7 +1338,8 @@ static const void *gm_resource_root(id obj) {
 
 - (void)gmAppendBlitFill:(gm::native::mtl::BlitFillItem)item {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    if (_batches.empty() || _batches.back().kind != gm::native::mtl::ExecBatchKind::BlitFill) {
+    if (_batches.empty() || _batches.back().barrierAtEnd ||
+        _batches.back().kind != gm::native::mtl::ExecBatchKind::BlitFill) {
         gm::native::mtl::ExecBatch batch;
         batch.kind = gm::native::mtl::ExecBatchKind::BlitFill;
         _batches.push_back(std::move(batch));
@@ -2003,6 +2023,7 @@ static const void *gm_resource_root(id obj) {
                 spec.dispatch_threads[2] = item.grid[2];
                 spec.custom_stage_table_va = item.imageTableVA;
                 spec.address_check = item.addressCheck;
+                spec.barrier_before = item.barrierBefore;
                 spec.is_indirect = item.indirectVA != 0ull;
                 spec.indirect_args_va = item.indirectVA;
                 spec.indirect_args_bo_id = item.indirectBoId;
@@ -2899,9 +2920,8 @@ static const void *gm_resource_root(id obj) {
                     return werr;
                 }
             }
-        } else if (batch.kind == gm::native::mtl::ExecBatchKind::External ||
-                   batch.kind == gm::native::mtl::ExecBatchKind::ComputeBarrier) {
-            // End the IB, drain its tickets and start the next IB with full cache invalidation.
+        } else if (batch.kind == gm::native::mtl::ExecBatchKind::External) {
+            // The block runs on the CPU: everything submitted before it has to finish.
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);
                 return he;
@@ -2924,6 +2944,7 @@ static const void *gm_resource_root(id obj) {
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::SignalFence) {
             if (batch.fence) {
                 retainObj(batch.fence);
+                [batch.fence gmNoteSubmittedGeneration:batch.syncValue onQueue:queue];
                 if (outPending.tickets.empty()) {
                     [batch.fence gmMarkCompletedGeneration:batch.syncValue];
                 } else {
@@ -2931,7 +2952,10 @@ static const void *gm_resource_root(id obj) {
                 }
             }
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::WaitFence) {
-            if (batch.fence) {
+            /* Work submitted to the same queue is ordered on the GPU already. */
+            if (batch.fence && queue && [batch.fence gmSubmittedGeneration:batch.syncValue onQueue:queue]) {
+                retainObj(batch.fence);
+            } else if (batch.fence) {
                 retainObj(batch.fence);
                 if (NSError *te = flushPendingTicketsNow()) {
                     poisonAllRemaining(batchIdx, te);

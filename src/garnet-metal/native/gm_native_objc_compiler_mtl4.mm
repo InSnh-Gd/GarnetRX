@@ -6,6 +6,7 @@
  * archives and the pipeline data set serializer. Metal 4 descriptors are translated to
  * the MTL descriptors the native pipeline paths already validate.
  */
+#import "gm_native_mtl4_ml.h"
 #import "gm_native_objc_render_pipeline_spi.h"
 #import "gm_native_objc_mtl4.h"
 #import "gm_native_objc_binary_archive.h"
@@ -570,11 +571,10 @@ void copy_color(MTL4RenderPipelineColorAttachmentDescriptor *src, MTLRenderPipel
     return [[GarnetNativeBinaryFunction alloc] initWithName:descriptor.name function:function];
 }
 
-/* The GFX12 path has no network executor for Metal 4 ML pipelines yet. */
-- (nullable id)newMachineLearningPipelineStateWithDescriptor:(id)descriptor error:(NSError **)error {
-    (void)descriptor;
+- (nullable id)newMachineLearningPipelineStateWithDescriptor:(id)descriptor
+                                                       error:(NSError **)error API_AVAILABLE(macos(26.0)) {
     if (error) *error = nil;
-    return fail4(error, @"Metal 4 machine learning pipelines are not supported");
+    return gm_native_ml_pipeline((id<MTLDevice>)self.device, descriptor, error);
 }
 
 #define GM_MTL4_TASK(expression)                                                                      \

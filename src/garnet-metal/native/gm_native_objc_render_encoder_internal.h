@@ -72,7 +72,10 @@ struct PatchPrepass {
     GarnetNativeBuffer *out = nil;
     uint32_t controlPoints = 0;
     uint32_t maxPatches = 0;
-    uint32_t maxInstances = 0;
+    uint32_t entryBytes = 0;
+    uint32_t factorBytes = 0;
+    uint32_t patchStride = 0;
+    uint32_t instanceStride = 0;
     bool indexed = false;
 };
 

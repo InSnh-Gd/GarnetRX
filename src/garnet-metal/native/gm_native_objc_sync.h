@@ -83,6 +83,9 @@ __attribute__((visibility("hidden")))
                                               timeoutMS:(uint64_t)timeoutMS
                                                   error:(NSError * _Nullable * _Nullable)error;
 - (void)gmPoisonWithReason:(NSString *)reason;
+/* The queue that submitted the work which updates the fence to a generation. */
+- (void)gmNoteSubmittedGeneration:(uint64_t)gen onQueue:(nullable id)queue;
+- (BOOL)gmSubmittedGeneration:(uint64_t)gen onQueue:(id)queue;
 
 @end
 

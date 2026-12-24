@@ -318,8 +318,9 @@ NativeIcbStatus plan_expand_common(const gm_native_gpu_profile_t &profile,
     const uint64_t stage_tables_per_slot = is_draw ? 2ull : 1ull;
     if (req.out_stage_table_base_va != 0ull) {
         uint64_t need_stage_bytes = 0ull;
-        if (!mul_u64(output_slots, stage_tables_per_slot * (is_draw ? req.draw_stage_stride_bytes
-                                                   : kNativeIcbStageTableStrideBytes), need_stage_bytes) ||
+        if (req.draw_stage_stride_bytes < (is_draw ? 1u : kNativeIcbStageTableStrideBytes) ||
+            !mul_u64(output_slots, stage_tables_per_slot * req.draw_stage_stride_bytes,
+                     need_stage_bytes) ||
             req.out_stage_table_bytes < need_stage_bytes) {
             return NativeIcbStatus::BudgetExceeded;
         }
@@ -380,6 +381,7 @@ NativeIcbStatus plan_expand_common(const gm_native_gpu_profile_t &profile,
     p.num_cu = profile.num_cu;
     p.draw_stage_stride_bytes = req.draw_stage_stride_bytes;
     p.compute_heap_value = req.compute_heap_value;
+    p.stage_template_table_va = req.stage_template_table_va;
     return NativeIcbStatus::Ok;
 }
 
@@ -507,7 +509,7 @@ NativeIcbStatus setup_ref_chunks(const NativeIcbRangeParams &params,
     if (params.out_stage_table_base_va != 0ull) {
         const uint64_t per_slot_stage = (slot_stride_dw == kNativeIcbDrawSlotPm4Dwords)
                                             ? (2ull * params.draw_stage_stride_bytes)
-                                            : static_cast<uint64_t>(kNativeIcbStageTableStrideBytes);
+                                            : static_cast<uint64_t>(params.draw_stage_stride_bytes);
         uint64_t stage_span = 0ull;
         if (!mul_u64(out_output_slots, per_slot_stage, stage_span))
             return NativeIcbStatus::BudgetExceeded;
@@ -964,7 +966,7 @@ NativeIcbStatus native_icb_expand_compute_ref(const gm_native_gpu_profile_t &pro
             if (stage_va == 0ull) {
                 if (params.out_stage_table_base_va != 0ull) {
                     uint64_t off = 0ull;
-                    if (!mul_u64(k, kNativeIcbStageTableStrideBytes, off) ||
+                    if (!mul_u64(k, params.draw_stage_stride_bytes, off) ||
                         !add_u64(params.out_stage_table_base_va, off, stage_va)) {
                         out_result.invalid_va_slots++;
                         if (first_strict_err == NativeIcbStatus::Ok)
