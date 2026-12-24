@@ -1139,6 +1139,44 @@ void test_frl_training_state_machine() {
 		       kFrlPostXmitDisableSettleUs == 50000u && kFrlPostClearSettleUs == 10000u &&
 		       kFrlFallbackReadyBudgetMs == 1000u,
 		       "FRL SCDC poll and settle timing budgets match HDMI 2.1a LTS:2/LTS:3 cadence");
+
+		// Primary HDMI SDR >8-bpc TMDS failure fallback (e.g. 1080p60 10bpc TMDS underflow -> 8bpc TMDS).
+		const auto t1080p60 = make_timing(1920u, 1080u, 280u, 45u, 148500000ULL);
+		const auto capsHdmi20 = make_hdmi21_caps(/*maxFrlCode=*/0u, /*maxTmdsKhz=*/600000u);
+		const auto base1080Tmds10 = plan_hdmi_mode(t1080p60, capsHdmi20, scdcOk, 10u, false, false);
+		expect(base1080Tmds10.status == HdmiPlanStatus::Ok &&
+		       base1080Tmds10.transport == HdmiTransport::HdmiTmds &&
+		       base1080Tmds10.bpc == 10u,
+		       "1080p60 10bpc SDR on HDMI 2.0 selects 10bpc TMDS");
+
+		const auto fb1080Tmds8 = plan_hdmi_tmds_sdr_fallback_mode(
+		    t1080p60, capsHdmi20, scdcOk, base1080Tmds10, /*hdr10=*/false);
+		expect(fb1080Tmds8.status == HdmiPlanStatus::Ok &&
+		       fb1080Tmds8.transport == HdmiTransport::HdmiTmds &&
+		       fb1080Tmds8.bpc == 8u &&
+		       fb1080Tmds8.pixelEncoding == HdmiPixelEncoding::Rgb444,
+		       "1080p60 10bpc SDR TMDS failure falls back to 8bpc RGB TMDS");
+
+		const auto fb1080Hdr = plan_hdmi_tmds_sdr_fallback_mode(
+		    t1080p60, capsHdmi20, scdcOk, base1080Tmds10, /*hdr10=*/true);
+		expect(fb1080Hdr.status != HdmiPlanStatus::Ok,
+		       "1080p60 10bpc HDR10 TMDS failure stays fail-closed (no 8bpc downgrade)");
+
+		const auto fbAlready8 = plan_hdmi_tmds_sdr_fallback_mode(
+		    t1080p60, capsHdmi20, scdcOk, fb1080Tmds8, /*hdr10=*/false);
+		expect(fbAlready8.status != HdmiPlanStatus::Ok,
+		       "8bpc TMDS failure has no further TMDS bpc fallback");
+
+		const auto fbFrlIgnored = plan_hdmi_tmds_sdr_fallback_mode(
+		    t4k60, capsDsc, scdcOk, base10Sdr, /*hdr10=*/false);
+		expect(fbFrlIgnored.status != HdmiPlanStatus::Ok,
+		       "TMDS SDR fallback ignores FRL plans (handled by plan_hdmi_frl_fallback_mode)");
+
+		const HdmiPriorLink prior1080Tmds8 {
+			HdmiTransport::HdmiTmds, 148500u, 8u, 0u, FrlRate::None, true
+		};
+		expect(should_skip_redundant_tmds_fallback(true, true, false, prior1080Tmds8, fb1080Tmds8),
+		       "rolled-back 1080p60 8bpc TMDS fallback reuses restored link without redundant teardown");
 	}
 
 	// 10. Multi-ten-ms transient SCDC NACK burst during LTS:3 FltUpdatePoll recovers within 200 ms T_FLT;

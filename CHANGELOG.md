@@ -2,27 +2,23 @@
 
 All notable user-visible changes to Garnet are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.4.0-alpha` pure-native `NativeMetal-AMD` track).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.3.0-alpha` pure-native `NativeMetal-AMD` track).
 
-## [Unreleased — `cutting-edge` (`0.4.0-alpha`)]
+## [0.3.1] - 2026-12-25
 
-Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development backed by [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (zero `metal2vulkan`, zero runtime SPIR-V inside `GarnetMetal.bundle`; RADV remains standalone for native Vulkan 1.4 and Zink OpenGL 4.6). Isolated RX 9060 XT bring-up has verified pure-native GFX12 compute, blit/SDMA 7.0, core 3D rendering, and offline `GMNIRB1` AI/WMMA (FP8 E4M3 `102.15 TFLOP/s`, FP8 E5M2 `101.58 TFLOP/s`, UINT8 `99.02 TOPS`, FP16 `31.90 TFLOP/s` FP32-acc); full `GarnetMetal.bundle` cutover and `GARNET_AIR_ACO_WS=1` soak remain `UNTESTED / RELEASE-BLOCKING`.
-
-- Version is now `0.4.0-alpha`. Includes every `main` change up to and including `0.3.1`.
-
-## [0.3.1] - Unreleased
-
-Maintenance release for `main`. The source is complete, but **it has not been compiled on macOS or run on hardware as a whole**; see "Known limitations and unverified scope" below.
+Maintenance release for `main`. Core kernel, display, S3 sleep/wake, Metal, VideoToolbox, `Garnet.app` (including `GarnetCoreTests`), and recovery-uninstall paths were compiled on macOS and verified on an RX 9060 XT under Full SIP (`0x00000000`) with AMFI enabled; see "Known limitations and unverified scope" for remaining hardware gaps.
 
 ### Upgrade notes
 - Install the user-space payload and the kexts together and update OpenCore `EFI/OC/Kexts/`, then reboot. The `'GRNT'` ABI remains `2.2` and `libgarnet_m2vrt.dylib` remains ABI v2.
 - A Small-BAR install made by `0.3.0` has no Garnet marker in config.plist. If that config holds no Garnet kext or tool entry, the next configure records it as the pre-Garnet baseline and archives the old one.
 
 ### Added
+- `Garnet.app` adds Simplified Chinese (`简体中文`) alongside English, following the system preferred language automatically with a live switcher in the sidebar footer and `View > Language`.
 - On machines whose NVRAM does not survive a reboot, repeated failed boots now stop: the third boot keeps basic display output and leaves GPU acceleration off. Reinstalling, or `sudo garnetctl watchdog reset`, turns it back on.
 - `garnettest accel sessstat 2` shows how many jobs queue resets dropped; page 256 plus the slot number shows one session.
 
 ### Changed
+- Reorganized `Garnet.app` into clearer sidebar sections (`Overview`, `Install & Updates`, `Cooling & Power`, `Display`, `Apps & Metal`, `Diagnostics & Recovery`) and tightened copy across both English and Simplified Chinese views without dropping existing controls.
 - Large VRAM buffers prefer 2 MiB placement, which lowers address-translation cost (`garnet-align2m=0` disables it). Private Metal buffers of up to 1 MiB are placed in VRAM slabs.
 - Metal indirect compute dispatches no longer rewrite descriptors for each dispatch.
 - Freeing memory, closing a program or going to sleep with more than 2 seconds of GPU work queued no longer resets the GPU queue. Garnet waits up to 30 seconds while work completes. `garnet-busy-drain=0` restores a single 2-second wait.
@@ -40,26 +36,27 @@ Maintenance release for `main`. The source is complete, but **it has not been co
   - Copies that finish out of order on the SDMA queues no longer make a program look idle while an older copy still runs.
   - The VRAM pool, VMID and SDMA locks can no longer wait for each other in a circle.
   - One busy or failed reply from the power controller no longer turns fan control off until the next reboot.
-  - Boot failures are now also counted after a `garnet-*` boot argument changes.
-  - Waking after a suspend the driver could not complete no longer continues on a GPU that lost its memory. Running apps lose their GPU device. `garnet-s3-lossy=0` restores the old behaviour.
+  - Boot failures are now also counted after a `garnet-*` boot argument changes, and APFS Data-volume readiness checks the mounted filesystem ID (`f_fsid`) instead of firmlink-synthesized `va_fsid`.
+  - S3 sleep/wake now preserves GFXOFF state and restores GFX12 Inline DCC VRAM buffers, hardware cursor state, and user-mode compute queues after D3cold wake; waking after a suspend the driver could not complete no longer continues on a GPU that lost its memory (`garnet-s3-lossy=0` restores the old behaviour).
 - **Display and audio**
-  - HDMI links above 340 MHz get a full modeset when the display wakes.
-  - Unplugging or sleeping with a second display on HDMI 2.1 FRL now releases the link clocks before powering the output off, and a plain HDMI monitor can be used on that connector afterwards.
+  - HDMI links above 340 MHz get a full modeset when the display wakes, primary HDMI now falls back to FRL+DSC or 8-bpc TMDS (keeping HDR10 fail-closed at >= 10 bpc / YCbCr 4:2:0) when FRL training or high-bpc SDR TMDS fails, and dual-display hotplug/modeset holds DF C-state disallow and excludes secondary-owned pipes/resources so unplugging or re-plugging a secondary display no longer disrupts the primary screen.
+  - Unplugging or sleeping with a second display on HDMI 2.1 FRL now releases the link clocks before powering the output off, ungates ODM partner domains and binds OPTC before CRB commit, and allows a plain HDMI monitor to be used on that connector afterwards.
   - A display started in an HDMI 2.1 FRL mode can change to a plain HDMI mode without staying black.
   - A display that cannot be powered off is left untouched, and a wake that cannot reprogram the hardware is retried instead of being reported as successful.
   - Brightness and volume changes made while the monitor bus was busy are written afterwards.
   - DisplayPort link repeaters are returned to transparent mode before 8b/10b training, and the DP 2.x MST enable is written to the correct register.
   - HDMI Forum sink data block parsing, CTA 8K and DCI 4Kp100 timings, DisplayID type II, V, VI and X timings and DisplayID 1.0/1.1 blocks.
   - Monitors without DDC volume respond to the volume slider and mute; 4, 6 and 8 channel outputs declare the HDMI channel order; invalid samples play as silence.
-- **Metal**
+- **Metal and Vulkan**
   - Dispatches with more than 65,535 threadgroups in one dimension now run completely, including indirect dispatches and compute indirect command buffers.
   - Completion handlers run after a failed `commit`; a submit that fails with anything but out-of-memory quarantines the process's device.
   - An IOSurface whose write-back fails stays dirty and is written again.
   - Metal 4: CPU writes to Managed buffers (`didModifyRange:`) reach the GPU, and a command queue stops for good only when the device is lost.
   - Cached shaders are translated again after a translator update.
   - Shaders that ask whether a sparse texture tile is resident get the real answer again.
+  - Vulkan / Mesa RADV (`3f2329e`): fixed `VK_ERROR_DEVICE_LOST` in `mpv` (`--vo=gpu` and `--vo=gpu-next`) and other Vulkan apps mixing Metal WSI dummy acquire semaphores with timeline syncobjs by removing the invalid single-sync-type shortcut in `vk_sync` (`can_wait_many` / `can_signal_many` / `can_reset_many`), implementing `DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE`, and waiting for pending GPU seqnos before signaling kernel timelines in `sync_transfer`.
 - **Video**
-  - AV1: reserved OBU types are ignored instead of failing configuration or decode. H.264/HEVC: reserved, unspecified and enhancement-layer NAL units are skipped.
+  - AV1: reserved OBU types are ignored instead of failing configuration or decode, and `GarnetVideoDecoder.appex` logs decode failures with frame geometry for diagnostics. H.264/HEVC: reserved, unspecified and enhancement-layer NAL units are skipped.
   - Encoding: a picture that does not fit the output buffer fails instead of being truncated, and the next H.264/HEVC frame restarts from an IDR. Every accepted frame gets exactly one callback. Automatic levels pick the lowest level that fits the stream (Main tier).
   - AFMF: interpolated frames move content by the full measured distance; a slow motion analysis no longer waits a present semaphore twice.
 - **Installer and recovery**
@@ -72,8 +69,8 @@ Maintenance release for `main`. The source is complete, but **it has not been co
   - A development build of `GarnetMetal.bundle` is refused by the installers and by release verification unless `GARNET_ALLOW_DEV_BUNDLE=1`.
 
 ### Known limitations and unverified scope
-- Host tests and object compilation on Linux passed. The macOS build, the Swift tests on macOS and all hardware checks of the merged tree are pending.
-- The DP 2.x MST enable needs a display with UHBR link rates, and display audio needs a monitor with speakers; neither was available.
+- Live `0.3.1` verification ran on an RX 9060 XT (Navi 44) under macOS 26 with Full SIP and AMFI enabled. Navi 48 live sign-off (`RX 9070 XT`, `RX 9070`, `RX 9070 GRE`) and bare-metal Intel VT-d (`AppleVTD`) remain pending.
+- The DP 2.x MST enable needs a display with UHBR link rates, and live monitor HDCP encryption remains pending on silicon.
 - Limitations listed for `0.3.0` still apply.
 
 ## [0.3.0] - 2026-12-22

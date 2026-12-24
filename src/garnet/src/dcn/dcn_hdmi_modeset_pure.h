@@ -639,6 +639,38 @@ inline HdmiModePlan plan_hdmi_frl_fallback_mode(const rdna4edidmodes::DetailedTi
 	return none;
 }
 
+// Compute a graceful 8-bpc TMDS fallback when a >8-bpc SDR HDMI TMDS modeset fails
+// (for example, 10-bpc TMDS OPTC underflow or link instability on an HDMI 2.0 sink).
+// HDR10 requests stay strictly fail-closed at >=10 bpc and never downgrade to 8-bpc TMDS.
+inline HdmiModePlan plan_hdmi_tmds_sdr_fallback_mode(const rdna4edidmodes::DetailedTiming &timing,
+                                                     const rdna4hdmiauto::HdmiSinkCaps &caps,
+                                                     const rdna4hdmiauto::ScdcProbe &scdc,
+                                                     const HdmiModePlan &failedPlan,
+                                                     bool hdr10,
+                                                     bool allowAllm = true,
+                                                     bool allowY420 = true) {
+	HdmiModePlan none {};
+	if (hdr10 || failedPlan.status != HdmiPlanStatus::Ok ||
+	    failedPlan.transport != HdmiTransport::HdmiTmds || failedPlan.bpc <= 8u) {
+		return none;
+	}
+	const HdmiModePlan tmds8 = plan_hdmi_mode(
+	    timing, caps, scdc, 8u, /*hdr10=*/false, /*allowFrl=*/false, /*dscBppX16=*/0u,
+	    false, 0u, allowAllm, /*allowY420=*/false);
+	if (tmds8.status == HdmiPlanStatus::Ok && tmds8.transport != HdmiTransport::HdmiFrl) {
+		return tmds8;
+	}
+	if (allowY420) {
+		const HdmiModePlan tmds8Y420 = plan_hdmi_mode(
+		    timing, caps, scdc, 8u, /*hdr10=*/false, /*allowFrl=*/false, /*dscBppX16=*/0u,
+		    false, 0u, allowAllm, /*allowY420=*/true);
+		if (tmds8Y420.status == HdmiPlanStatus::Ok && tmds8Y420.transport != HdmiTransport::HdmiFrl) {
+			return tmds8Y420;
+		}
+	}
+	return none;
+}
+
 // ---- CTA-861 AVI InfoFrame & HDR10 Static Metadata InfoFrame packers ----
 
 enum class HdmiColorimetry : uint8_t {
