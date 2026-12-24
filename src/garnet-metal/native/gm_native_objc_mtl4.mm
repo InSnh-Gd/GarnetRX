@@ -779,11 +779,25 @@ __attribute__((visibility("hidden")))
     }
     _boundBufferMask = mask;
     if (const auto &bindings = [wrapped gmBindings]) {
-        for (const auto &image : bindings->images)
-            [_innerCompute setTexture:[_argTable gmTextureAtIndex:image.slot] atIndex:image.slot];
+        /* An empty ID leaves the slot unbound; an ID that names no live resource is an error. */
+        for (const auto &image : bindings->images) {
+            id texture = [_argTable gmTextureAtIndex:image.slot];
+            if (!texture && [_argTable gmTextureIDAtIndex:image.slot]) {
+                [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"unresolved Metal 4 texture binding")];
+                return NO;
+            }
+            [_innerCompute setTexture:texture atIndex:image.slot];
+        }
         for (size_t i = 0; i < gm::native::kNativeComputeSampDescLimit; ++i) {
-            if (bindings->sampler_mask & (1u << i))
-                [_innerCompute setSamplerState:[_argTable gmSamplerAtIndex:i] atIndex:i];
+            if (!(bindings->sampler_mask & (1u << i))) continue;
+            id sampler = [_argTable gmSamplerAtIndex:i];
+            if (!sampler && [_argTable gmSamplerIDAtIndex:i]) {
+                [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"unresolved Metal 4 sampler binding")];
+                return NO;
+            }
+            [_innerCompute setSamplerState:sampler atIndex:i];
         }
     }
     return YES;

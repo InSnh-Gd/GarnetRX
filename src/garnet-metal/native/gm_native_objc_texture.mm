@@ -2329,7 +2329,8 @@ static uint64_t sampler_setting(MTLSamplerDescriptor *d, SEL sel) {
     out->_desc = _desc;
     out->_borderColor = _borderColor;
     out->_supportArgumentBuffers = _supportArgumentBuffers;
-    return out; /* No core or device: the core keeps this object. */
+    out->_device = _device; /* weak; Metal 4 tables bind this object, so encoders must accept it */
+    return out;             /* No core: the core keeps this object. */
 }
 
 - (void)gmCopySqImgSamp:(uint32_t *)outDesc4 {

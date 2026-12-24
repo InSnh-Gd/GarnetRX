@@ -76,7 +76,7 @@ static id<MTLSamplerState> new_sampler(id<MTLDevice> device, NSUInteger tag,
     descriptor.rAddressMode = MTLSamplerAddressModeClampToEdge;
     descriptor.normalizedCoordinates = YES;
     descriptor.lodMinClamp = 0.0f;
-    descriptor.lodMaxClamp = 1.0f + (float)tag;
+    descriptor.lodMaxClamp = 1.0f + (float)tag / 32.0f; /* distinct in the hardware sampler too */
     descriptor.borderColor = MTLSamplerBorderColorTransparentBlack;
     id<MTLSamplerState> sampler =
         [device newSamplerStateWithDescriptor:descriptor];
@@ -354,7 +354,10 @@ int main(int argc, const char **argv) {
             return 0;
         }
 
-        BOOL ownerAssertions = candidate;
+        /* Sampler ownership by argument words is a Vulkan backend internal; the native
+         * backend keeps descriptors for the life of the device instead. */
+        BOOL ownerAssertions = candidate &&
+            ![(id)device respondsToSelector:NSSelectorFromString(@"gmDeviceCore")];
         NSUInteger argumentLength = encoder.encodedLength;
         require(argumentLength <= NSUIntegerMax - kTypedOffset,
                 @"typed argument range overflow");

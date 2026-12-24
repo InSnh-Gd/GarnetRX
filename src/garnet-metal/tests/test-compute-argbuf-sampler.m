@@ -213,7 +213,12 @@ int main(int argc, const char *argv[]) {
         retainedTexture = texture;
         retainedSampler = sampler;
         }
-        if (!reference && (!retainedTexture || !retainedSampler)) fail(@"argument resources released before command completion");
+        /* useResource retains the texture. Metal does not retain samplers named only by an
+         * argument buffer: the Vulkan backend holds the object, the native backend keeps the
+         * descriptor, so there the output check below is what proves the release is safe. */
+        BOOL native = [(id)device respondsToSelector:NSSelectorFromString(@"gmDeviceCore")];
+        if (!reference && (!retainedTexture || (!native && !retainedSampler)))
+            fail(@"argument resources released before command completion");
         [command commit]; [command waitUntilCompleted];
         if (command.status != MTLCommandBufferStatusCompleted || command.error)
             fail([NSString stringWithFormat:@"probe dispatch failed: %@", command.error.localizedDescription ?: @"no NSError"]);

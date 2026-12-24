@@ -224,7 +224,11 @@ int main(int argc, const char **argv) {
                     [draw drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                     [draw endEncoding];
                     if (strcmp(argv[1], "--reference")) {
-                        images[0] = nil; images[1] = nil;
+                        /* useResource retains; useHeap retains only the heap, and Metal leaves
+                         * heap textures to the caller (the Vulkan backend retains them too). */
+                        if (!heap || ![(id)device respondsToSelector:NSSelectorFromString(@"gmDeviceCore")]) {
+                            images[0] = nil; images[1] = nil;
+                        }
                         filters[0] = nil; filters[1] = nil;
                         upload[0] = nil; upload[1] = nil; heap = nil;
                         [extraSamplers removeAllObjects];
