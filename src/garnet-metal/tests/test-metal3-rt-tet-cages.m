@@ -272,9 +272,48 @@ static garnet_tet_vertex_t deformTwistBend(garnet_tet_vertex_t p, float phase) {
     };
 }
 
+/* The deformed mesh in world space, traced on the CPU to judge rays on which the two structures differ. */
+static const garnet_tet_vertex_t *gCpuVerts;
+static const uint32_t *gCpuIndices;
+static uint32_t gCpuTris;
+
+/* Nearest crossing whose barycentrics are all at least `margin` (negative: also just outside). */
+static double cpuNearest(uint32_t x, uint32_t y, uint32_t w, uint32_t h, double margin) {
+    const double o[3] = { 0.0, 0.25, 3.2 };
+    double d[3] = { ((x + 0.5) / w * 2.0 - 1.0) * 0.72, (1.0 - (y + 0.5) / h * 2.0) * 0.72 - 0.06, -1.0 };
+    const double len = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    for (int a = 0; a < 3; ++a) d[a] /= len;
+    double best = INFINITY;
+    for (uint32_t t = 0u; t < gCpuTris; ++t) {
+        const garnet_tet_vertex_t *v[3];
+        for (int k = 0; k < 3; ++k) v[k] = &gCpuVerts[gCpuIndices[t * 3u + k]];
+        const double e1[3] = { v[1]->x - v[0]->x, v[1]->y - v[0]->y, v[1]->z - v[0]->z };
+        const double e2[3] = { v[2]->x - v[0]->x, v[2]->y - v[0]->y, v[2]->z - v[0]->z };
+        const double s[3] = { o[0] - v[0]->x, o[1] - v[0]->y, o[2] - v[0]->z };
+        const double p[3] = { d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0] };
+        const double q[3] = { s[1] * e1[2] - s[2] * e1[1], s[2] * e1[0] - s[0] * e1[2], s[0] * e1[1] - s[1] * e1[0] };
+        const double det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+        if (fabs(det) < 1e-14) continue;
+        const double u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) / det;
+        const double b = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) / det;
+        const double c = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) / det;
+        if (fmin(fmin(u, b), 1.0 - u - b) >= margin && c > 1e-3 && c < best) best = c;
+    }
+    return best;
+}
+
+/* A ray through the exact edge of a silhouette may take the near or the far surface. That is only
+ * accepted when the CPU finds both answers: the near one appears once the triangles are widened by
+ * a hair, the far one once they are narrowed by a hair. */
+static BOOL onSilhouetteEdge(uint32_t i, uint32_t w, uint32_t h, float a, float b) {
+    const double near = cpuNearest(i % w, i / w, w, h, -1e-3), far = cpuNearest(i % w, i / w, w, h, 1e-3);
+    return fabs(fmin(a, b) - near) < 2e-3 && fabs(fmax(a, b) - far) < 2e-3;
+}
+
 static void verifyPixelParity(const TracePixel *refPx, const TracePixel *gotPx,
-                              uint32_t pixelCount, const char *label) {
-    uint32_t refHits = 0u, gotHits = 0u, bothHits = 0u, mismatch = 0u;
+                              uint32_t width, uint32_t height, const char *label) {
+    const uint32_t pixelCount = width * height;
+    uint32_t refHits = 0u, gotHits = 0u, bothHits = 0u, mismatch = 0u, edge = 0u, wrong = 0u;
     float maxDistErr = 0.0f;
     for (uint32_t i = 0u; i < pixelCount; ++i) {
         BOOL rh = refPx[i].hit > 0.5f;
@@ -284,17 +323,28 @@ static void verifyPixelParity(const TracePixel *refPx, const TracePixel *gotPx,
         if (rh && gh) {
             bothHits++;
             float err = fabsf(refPx[i].distance - gotPx[i].distance);
+            if (err >= 2e-3f) {
+                BOOL ok = onSilhouetteEdge(i, width, height, refPx[i].distance, gotPx[i].distance);
+                printf("%s ray %u,%u: reference t=%.5f got t=%.5f cpu t=%.5f (widened %.5f narrowed %.5f)%s\n",
+                       label, i % width, i / width, (double)refPx[i].distance, (double)gotPx[i].distance,
+                       cpuNearest(i % width, i / width, width, height, 0.0),
+                       cpuNearest(i % width, i / width, width, height, -1e-3),
+                       cpuNearest(i % width, i / width, width, height, 1e-3), ok ? " on an edge" : "");
+                if (ok) edge++; else wrong++;
+                continue;
+            }
             if (err > maxDistErr) maxDistErr = err;
         } else if (rh != gh) {
             mismatch++;
         }
     }
     double mismatchPct = (double)mismatch * 100.0 / (double)pixelCount;
-    printf("%s hits=%u/%u both=%u mismatch=%u (%.3f%%) max_dist_err=%.2e\n",
-           label, gotHits, refHits, bothHits, mismatch, mismatchPct, (double)maxDistErr);
+    printf("%s hits=%u/%u both=%u mismatch=%u (%.3f%%) max_dist_err=%.2e edge_rays=%u wrong=%u\n",
+           label, gotHits, refHits, bothHits, mismatch, mismatchPct, (double)maxDistErr, edge, wrong);
     require(refHits > 1000u && bothHits > 1000u, "insufficient ray hit coverage");
     require(mismatchPct < 0.5, "excessive hit/miss silhouette divergence vs ground truth");
-    require(maxDistErr < 2e-3f, "hit-distance error exceeded 2e-3 vs ground truth BLAS");
+    require(wrong == 0u, "hit-distance error exceeded 2e-3 vs ground truth BLAS");
+    require(edge * 1000u <= bothHits, "too many rays differ on silhouette edges");
 }
 
 int main(int argc, char **argv) {
@@ -477,6 +527,7 @@ int main(int argc, char **argv) {
             }
         }
 
+        gCpuVerts = gtDefVerts; gCpuIndices = gtIndices; gCpuTris = cage.embedded_tri_count;
         id<MTLBuffer> gtVertBuf = [dev newBufferWithBytes:gtDefVerts
                                                    length:cage.embedded_vert_count * sizeof(garnet_tet_vertex_t)
                                                   options:MTLResourceStorageModeShared];
@@ -659,7 +710,7 @@ int main(int argc, char **argv) {
         require(gpuDegenCount == 0u, "GPU instance update reported degenerate/inverted cells");
         verifyPixelParity((const TracePixel *)gtOutBuf.contents,
                           (const TracePixel *)cageOutBuf.contents,
-                          pixelCount, "FLAT_TLAS_PARITY");
+                          imgW, imgH, "FLAT_TLAS_PARITY");
 
         /* 6. Timed benchmark loop: per-frame cage deformation + GPU compute update + Flat TLAS + trace. */
         double cageWallSum = 0.0, cageGpuSum = 0.0;
@@ -787,7 +838,7 @@ int main(int argc, char **argv) {
                 finishOK(tcb, "trace_depth2_mlas");
                 verifyPixelParity((const TracePixel *)gtOutBuf.contents,
                                   (const TracePixel *)mlasOutBuf.contents,
-                                  pixelCount, "DEPTH2_MDLAS_PARITY");
+                                  imgW, imgH, "DEPTH2_MDLAS_PARITY");
             } else {
                 printf("DEPTH2_MDLAS_SKIP runtime declined nested instance AS (%s)\n",
                        cb.error ? cb.error.localizedDescription.UTF8String : "unsupported");
