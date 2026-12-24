@@ -1200,3 +1200,42 @@ native_sparse_pages_test = executable(
   link_with: [emu_rdna4_lib],
 )
 test('native-sparse-pages', native_sparse_pages_test, suite: ['host', 'metal', 'native'])
+
+# Surface layout against Mesa's real address library; needs a built Mesa tree.
+garnet_mesa_src = get_option('garnet_mesa_src_dir')
+garnet_mesa_build = get_option('garnet_mesa_build_dir')
+if garnet_mesa_src != '' and garnet_mesa_build != ''
+  mesa_args = [
+    '-DHAVE_ENDIAN_H', '-DHAVE_PTHREAD', '-DHAVE_STRUCT_TIMESPEC', '-D_GNU_SOURCE',
+    '-DUTIL_ARCH_LITTLE_ENDIAN=1', '-DUTIL_ARCH_BIG_ENDIAN=0',
+  ]
+  foreach dir : ['src', 'include', 'src/amd', 'src/amd/common', 'src/amd/common/nir', 'src/amd/addrlib/inc']
+    mesa_args += ['-isystem', garnet_mesa_src / dir]
+  endforeach
+  foreach dir : ['src', 'src/amd/common']
+    mesa_args += ['-isystem', garnet_mesa_build / dir]
+  endforeach
+  mesa_libs = []
+  foreach lib : [['src/amd/common', 'amd_common'], ['src/amd/addrlib', 'addrlib'], ['src/util', 'mesa_util'],
+                 ['src/util', 'mesa_util_simd'], ['src/util', 'mesa_util_clflush'],
+                 ['src/util', 'mesa_util_clflushopt']]
+    mesa_libs += meson.get_compiler('cpp').find_library(lib[1], dirs: [garnet_mesa_build / lib[0]], static: true)
+  endforeach
+  native_sparse_geometry_test = executable(
+    'garnet-native-sparse-geometry-test',
+    files(
+      '../../src/garnet-metal/tests/test_native_sparse_geometry.cpp',
+      '../../src/garnet-metal/native/gm_native_surface.cpp',
+      '../../src/garnet-metal/native/gm_native_sparse_mapping.cpp',
+      '../../src/garnet-metal/native/gm_native_sparse_pages.cpp',
+      '../../src/garnet-metal/native/gm_native_sparse_prt.cpp',
+    ),
+    include_directories: [inc_garnet_metal, inc_emu_rdna4],
+    cpp_args: garnet_host_test_cpp_args + mesa_args,
+    link_args: garnet_host_test_link_args,
+    link_with: [emu_rdna4_lib],
+    dependencies: mesa_libs + [meson.get_compiler('cpp').find_library('z'),
+                               dependency('libdrm'), dep_m, dep_threads],
+  )
+  test('native-sparse-geometry', native_sparse_geometry_test, suite: ['host', 'metal', 'native'], timeout: 900)
+endif

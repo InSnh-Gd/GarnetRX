@@ -71,3 +71,17 @@ option(
   value: '',
   description: 'Optional extra include directory for pinned Khronos Vulkan Headers (enables Vulkan Video host tests on older distros)',
 )
+
+option(
+  'garnet_mesa_src_dir',
+  type: 'string',
+  value: '',
+  description: 'Mesa source tree matching garnet_mesa_build_dir (enables host tests that lay out surfaces with the real address library)',
+)
+
+option(
+  'garnet_mesa_build_dir',
+  type: 'string',
+  value: '',
+  description: 'Configured and built Mesa directory providing the static amd common, addrlib and util libraries',
+)
