@@ -61,6 +61,7 @@ static bool compile_and_upload_hs_variant(
     bool factorPerInstance,
     bool hasPatchIndexBuf,
     uint8_t patchIndexBytes,
+    const gm::native::mtl::TessPipelineMeta &fetch,
     uint64_t &outCodeVA,
     uint32_t &outRsrc1,
     uint32_t &outRsrc2,
@@ -81,6 +82,11 @@ static bool compile_and_upload_hs_variant(
     hsOpts.factor_per_instance = factorPerInstance;
     hsOpts.has_patch_index_buf = hasPatchIndexBuf;
     hsOpts.patch_index_bytes = patchIndexBytes;
+    hsOpts.vertex_descriptor = fetch.vertex_descriptor.get();
+    hsOpts.per_vertex_mask = fetch.per_vertex_mask;
+    hsOpts.per_patch_mask = fetch.per_patch_mask;
+    hsOpts.control_point_index_bytes = static_cast<uint8_t>(fetch.cp_index_type * 2u);
+    hsOpts.instance_id_patch_slot = fetch.instance_id_patch_slot;
     hsOpts.record_asm = false;
     hsOpts.record_ir = false;
 
@@ -127,7 +133,18 @@ static bool compile_and_upload_hs_variant(
     const uint32_t rawVgprs = std::max<uint32_t>(hsCompiled.config.num_vgprs, 1u);
     const uint32_t vgprsField = ((rawVgprs + vgprGran - 1u) / vgprGran) - 1u;
     const uint32_t ldsBlocks = (hsCompiled.config.lds_size + 511u) / 512u;
-    const uint32_t lsVgprCompCnt = factorPerInstance ? 1u : 0u;
+    /* The LS passes instance_id on for per-instance factors and per-instance patch data. */
+    bool needsInstance = factorPerInstance || fetch.instance_id_patch_slot >= 0;
+    if (fetch.vertex_descriptor) {
+        for (const auto &a : fetch.vertex_descriptor->attributes) {
+            if (a.attribute_index < 32u && (fetch.per_patch_mask & (1u << a.attribute_index)) &&
+                a.buffer_index < kGmGfx12MaxVertexBuffers &&
+                fetch.vertex_descriptor->layouts[a.buffer_index].step_function == GM_VERTEX_STEP_PER_INSTANCE) {
+                needsInstance = true;
+            }
+        }
+    }
+    const uint32_t lsVgprCompCnt = needsInstance ? 1u : 0u;
 
     outCodeVA = hsCodeVA;
     outRsrc1 = (vgprsField & 0x3Fu) |
@@ -203,7 +220,7 @@ static bool ensure_hs_code_for_draw(GarnetNativeRenderPipelineState *pso,
         if (!compile_and_upload_hs_variant(
                 *obj.core, radInfo, locked.patch_type, locked.input_control_points,
                 locked.tcs_num_patches, locked.max_tess_factor, locked.factor_per_instance,
-                /*hasPatchIndexBuf=*/true, /*patchIndexBytes=*/4u,
+                /*hasPatchIndexBuf=*/true, /*patchIndexBytes=*/4u, locked,
                 outCodeVA, outRsrc1, outRsrc2, outRsrc3, outRsrc4, error)) {
             return false;
         }
@@ -370,6 +387,7 @@ GmGfxCompiledPipeline compile_tess_render_pipeline(
     const uint8_t colorWriteMasks[kGmGfx12MaxColorTargets],
     bool tesRequiresSimdgroup32,
     bool fsRequiresSimdgroup32,
+    const GmVertexDescriptor &vertexDescriptor,
     TessPipelineMeta &outMeta,
     NSError * _Nullable * _Nullable error) {
     GmGfxCompiledPipeline empty{};
@@ -420,7 +438,7 @@ GmGfxCompiledPipeline compile_tess_render_pipeline(
         rawCp = [vf patchControlPointCount];
     }
     const bool fixedCp = (rawCp > 0);
-    const uint32_t cpCount = fixedCp ? static_cast<uint32_t>(rawCp) : defaultCp;
+    const uint32_t cpCount = fixedCp ? static_cast<uint32_t>(rawCp) : (rawCp == 0 ? 1u : defaultCp);
     if (cpCount == 0u || cpCount > gm::native::kTessMaxControlPoints) {
         if (error) {
             *error = make_native_objc_error(
@@ -485,7 +503,28 @@ GmGfxCompiledPipeline compile_tess_render_pipeline(
         }
         return empty;
     }
-    const uint32_t tcsNumPatches = regs.patches_per_tg;
+    /* Control points and per-patch data travel off chip; both must fit one block. */
+    const int instanceSlot = gm_mesa_lower_tes_instance_id(tesNir);
+    if (instanceSlot == -2) {
+        empty.error = "no patch slot left for [[instance_id]]";
+        if (error) {
+            *error = make_native_objc_error(5, [NSString stringWithUTF8String:empty.error.c_str()]);
+        }
+        return empty;
+    }
+    nir_shader_gather_info(tesNir, nir_shader_get_entrypoint(tesNir));
+    const uint32_t perVertexMask = static_cast<uint32_t>(tesNir->info.inputs_read >> VARYING_SLOT_VAR0);
+    const uint32_t perPatchMask = tesNir->info.patch_inputs_read;
+    const uint32_t tcsNumPatches = gm_tess_patches_per_offchip_block(
+        regs.patches_per_tg, cpCount, 32u - (perVertexMask ? __builtin_clz(perVertexMask) : 32u),
+        32u - (perPatchMask ? __builtin_clz(perPatchMask) : 32u), gm::native::kTessOffchipBlockBytes);
+    if (tcsNumPatches == 0u) {
+        empty.error = "patch [[stage_in]] data exceeds one off-chip tessellation block";
+        if (error) {
+            *error = make_native_objc_error(5, [NSString stringWithUTF8String:empty.error.c_str()]);
+        }
+        return empty;
+    }
 
     GmTessCompileOptions topts;
     topts.family = radInfo->family;
@@ -525,9 +564,14 @@ GmGfxCompiledPipeline compile_tess_render_pipeline(
 
     uint64_t hsCodeVA = 0ull;
     uint32_t hsR1 = 0u, hsR2 = 0u, hsR3 = 0u, hsR4 = 0u;
+    outMeta.vertex_descriptor = std::make_shared<const GmVertexDescriptor>(vertexDescriptor);
+    outMeta.per_vertex_mask = perVertexMask;
+    outMeta.per_patch_mask = perPatchMask & ~(instanceSlot >= 0 ? 1u << instanceSlot : 0u);
+    outMeta.instance_id_patch_slot = instanceSlot;
+    outMeta.cp_index_type = cpIdxType;
     if (!compile_and_upload_hs_variant(
             *core, radInfo, hsPatchType, cpCount, tcsNumPatches, maxTessFactor,
-            factorPerInstance, /*hasPatchIndexBuf=*/false, /*patchIndexBytes=*/4u,
+            factorPerInstance, /*hasPatchIndexBuf=*/false, /*patchIndexBytes=*/4u, outMeta,
             hsCodeVA, hsR1, hsR2, hsR3, hsR4, error)) {
         compiled.ok = false;
         compiled.error = "passthrough LS+HS compile/upload failed";
@@ -542,6 +586,7 @@ GmGfxCompiledPipeline compile_tess_render_pipeline(
     outMeta.input_control_points = cpCount;
     outMeta.tcs_num_patches = tcsNumPatches;
     outMeta.fixed_cp_count = fixedCp;
+    outMeta.zero_control_points = rawCp == 0;
     outMeta.factor_per_instance = factorPerInstance;
     outMeta.factor_patch_stride = factorPatchStride;
     outMeta.max_tess_factor = maxTessFactor;
@@ -552,6 +597,21 @@ GmGfxCompiledPipeline compile_tess_render_pipeline(
     outMeta.hs_rsrc3 = hsR3;
     outMeta.hs_rsrc4 = hsR4;
     return compiled;
+}
+
+void write_tess_fetch_table(const TessPipelineMeta &meta, void *table, uint64_t controlPointIndexVA,
+                            const uint64_t *bufferVAs, const uint32_t *bufferLengths,
+                            const uint32_t *dynamicStrides) {
+    uint8_t *bytes = static_cast<uint8_t *>(table);
+    std::memset(bytes, 0, kGmTessFetchTableBytes);
+    std::memcpy(bytes, &controlPointIndexVA, sizeof(controlPointIndexVA));
+    for (uint32_t b = 0u; meta.vertex_descriptor && b < kGmGfx12MaxVertexBuffers; ++b) {
+        const GmVertexBufferLayout &layout = meta.vertex_descriptor->layouts[b];
+        const uint32_t tail[2] = {bufferVAs[b] ? bufferLengths[b] : 0u,
+                                  layout.dynamic_stride ? dynamicStrides[b] : layout.stride};
+        std::memcpy(bytes + 16u + b * 16u, &bufferVAs[b], sizeof(uint64_t));
+        std::memcpy(bytes + 24u + b * 16u, tail, sizeof(tail));
+    }
 }
 
 void set_tess_pipeline_meta(GarnetNativeRenderPipelineState *pso,
@@ -669,7 +729,7 @@ patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
         return;
     }
     gm::native::TessDrawPatchesValidationInput in{};
-    in.control_points_per_patch = static_cast<uint64_t>(numberOfPatchControlPoints);
+    in.control_points_per_patch = static_cast<uint64_t>(numberOfPatchControlPoints ?: 1u);
     in.patch_start = static_cast<uint64_t>(patchStart);
     in.patch_count = static_cast<uint64_t>(patchCount);
     in.instance_count = static_cast<uint64_t>(instanceCount);
@@ -702,7 +762,7 @@ patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
             4, @"drawPatches requires a bound tessellation GarnetNativeRenderPipelineState")];
         return;
     }
-    if (numberOfPatchControlPoints != meta.input_control_points) {
+    if (numberOfPatchControlPoints != (meta.zero_control_points ? 0u : meta.input_control_points)) {
         [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, @"drawPatches numberOfPatchControlPoints does not match compiled tessellation pipeline")];
         return;
@@ -758,7 +818,7 @@ patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
     call.hs_rsrc3 = hsR3;
     call.hs_rsrc4 = hsR4;
     call.tess_offchip_layout = meta.tcs_offchip_layout;
-    call.tess_cp_count = static_cast<uint32_t>(numberOfPatchControlPoints);
+    call.tess_cp_count = meta.input_control_points;
     call.tess_patch_start = static_cast<uint32_t>(patchStart);
     call.tess_patch_count = static_cast<uint32_t>(patchCount);
     call.tess_factor_va = ts.factorBuffer.gpuAddress + ts.factorOffset;
@@ -800,7 +860,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         return;
     }
     gm::native::TessDrawPatchesValidationInput in{};
-    in.control_points_per_patch = static_cast<uint64_t>(numberOfPatchControlPoints);
+    in.control_points_per_patch = static_cast<uint64_t>(numberOfPatchControlPoints ?: 1u);
     in.patch_start = static_cast<uint64_t>(patchStart);
     in.patch_count = static_cast<uint64_t>(patchCount);
     in.instance_count = static_cast<uint64_t>(instanceCount);
@@ -838,7 +898,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
             5, @"drawIndexedPatches requires explicit controlPointIndexType (UInt16/UInt32)")];
         return;
     }
-    if (numberOfPatchControlPoints != meta.input_control_points) {
+    if (numberOfPatchControlPoints != (meta.zero_control_points ? 0u : meta.input_control_points)) {
         [cb gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, @"drawIndexedPatches numberOfPatchControlPoints does not match compiled tessellation pipeline")];
         return;
@@ -916,7 +976,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     call.hs_rsrc3 = hsR3;
     call.hs_rsrc4 = hsR4;
     call.tess_offchip_layout = meta.tcs_offchip_layout;
-    call.tess_cp_count = static_cast<uint32_t>(numberOfPatchControlPoints);
+    call.tess_cp_count = meta.input_control_points;
     call.tess_patch_start = static_cast<uint32_t>(patchStart);
     call.tess_patch_count = static_cast<uint32_t>(patchCount);
     call.tess_factor_va = ts.factorBuffer.gpuAddress + ts.factorOffset;
@@ -965,6 +1025,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     }
     GarnetNativeRenderPipelineState *pso = [self gmActiveRenderPipeline];
     gm::native::mtl::TessPipelineMeta meta{};
+    if (cpCount == 0 && meta.zero_control_points) cpCount = 1;
     if (!gm::native::mtl::get_tess_pipeline_meta(pso, meta) || !meta.regs.valid ||
         cpCount != meta.input_control_points || cpCount == 0) {
         fail(@"indirect patch draw requires a matching tessellation pipeline");

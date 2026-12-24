@@ -1097,6 +1097,12 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             case MTLVertexStepFunctionPerInstance:
                 copts.vertex_descriptor.layouts[i].step_function = GM_VERTEX_STEP_PER_INSTANCE;
                 break;
+            case MTLVertexStepFunctionPerPatch:
+                copts.vertex_descriptor.layouts[i].step_function = GM_VERTEX_STEP_PER_PATCH;
+                break;
+            case MTLVertexStepFunctionPerPatchControlPoint:
+                copts.vertex_descriptor.layouts[i].step_function = GM_VERTEX_STEP_PER_PATCH_CONTROL_POINT;
+                break;
             default:
                 copts.vertex_descriptor.layouts[i].step_function = GM_VERTEX_STEP_PER_VERTEX;
                 break;
@@ -1166,7 +1172,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             copts.color_formats, copts.color_write_masks,
             vsNirOut.meta.requires_simdgroup_32,
             fsObj ? fsNirOut.meta.requires_simdgroup_32 : false,
-            tessMeta, &tessErr);
+            copts.vertex_descriptor, tessMeta, &tessErr);
         ralloc_free(vsNir);
         if (fsNir) {
             ralloc_free(fsNir);
