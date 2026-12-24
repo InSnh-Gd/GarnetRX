@@ -390,6 +390,7 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
     }
 
     uint32_t cur_rt_slice_offset = 0u;
+    const std::vector<gm_native_gfx_color_target_t> *cur_color_targets = sp.color_targets;
     for (const auto &d : *sp.draws) {
         if (d.kind == NativeGfxDrawKind::TimestampSample) {
             if (!gm_native_gfx_emit_timestamp_sample(
@@ -533,9 +534,9 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
         }
         const uint32_t target_slice_off = d.has_rt_slice_offset ? d.rt_slice_offset : 0u;
         if (target_slice_off != cur_rt_slice_offset) {
-            if (sp.color_targets) {
-                for (uint32_t ci = 0u; ci < static_cast<uint32_t>(sp.color_targets->size()); ++ci) {
-                    const auto &rt = (*sp.color_targets)[ci];
+            if (cur_color_targets) {
+                for (uint32_t ci = 0u; ci < static_cast<uint32_t>(cur_color_targets->size()); ++ci) {
+                    const auto &rt = (*cur_color_targets)[ci];
                     if (!rt.enabled) continue;
                     if (target_slice_off > UINT32_MAX - rt.slice_start ||
                         rt.slice_start + target_slice_off > rt.slice_max) {
@@ -663,6 +664,20 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                 const uint64_t elided = hazard.barriers_elided;
                 gm_native_hazard_reset(&hazard);
                 hazard.barriers_elided = elided;
+            }
+            break;
+        case NativeGfxDrawKind::ColorTargets:
+            /* The color cache holds the old bindings until it is flushed. */
+            ok = d.color_targets && gm_native_gfx_encoder_end_batch(&enc) &&
+                 gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT, true, true, true) &&
+                 gm_native_gfx_encoder_set_color_targets(&enc, d.color_targets->data(),
+                                                         static_cast<uint32_t>(d.color_targets->size()));
+            if (ok) {
+                const uint64_t elided = hazard.barriers_elided;
+                gm_native_hazard_reset(&hazard);
+                hazard.barriers_elided = elided;
+                cur_color_targets = d.color_targets.get();
+                cur_rt_slice_offset = 0u; /* set_color_targets wrote the base views */
             }
             break;
         case NativeGfxDrawKind::ExecuteIcb: {

@@ -203,6 +203,15 @@ static BOOL deviceFunctionHandles(id<MTLDevice> device, id<MTLLibrary> library) 
 }
 
 /* Pool views have consecutive IDs that a kernel can use straight from a buffer. */
+/* AMD Macs have no rasterization rate maps: the query says so and creation returns nil. */
+static BOOL rateMaps(id<MTLDevice> device) {
+    CHECK(![device supportsRasterizationRateMapWithLayerCount:1]);
+    MTLRasterizationRateMapDescriptor *descriptor = [MTLRasterizationRateMapDescriptor
+        rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(64, 64, 0)];
+    CHECK(![device newRasterizationRateMapWithDescriptor:descriptor]);
+    return YES;
+}
+
 static BOOL textureViewPool(id<MTLDevice> device, id<MTLLibrary> library) API_AVAILABLE(macos(26.0)) {
     NSError *error = nil;
     MTLResourceViewPoolDescriptor *descriptor = [MTLResourceViewPoolDescriptor new];
@@ -348,6 +357,8 @@ int main(int argc, const char **argv) {
             printf("%s device function handles\n", ok ? "PASS" : "FAIL"); all &= ok;
             ok = textureViewPool(device, library);
             printf("%s texture view pool\n", ok ? "PASS" : "FAIL"); all &= ok;
+            ok = rateMaps(device);
+            printf("%s no rasterization rate maps\n", ok ? "PASS" : "FAIL"); all &= ok;
             ok = tileAndMeshArchives(device, library);
             printf("%s tile and mesh pipelines from archives\n", ok ? "PASS" : "FAIL"); all &= ok;
             return all ? 0 : 1;

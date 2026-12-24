@@ -28,12 +28,18 @@ bool color_inputs_bindable(uint32_t mask, MTLRenderPipelineColorAttachmentDescri
 }
 
 bool write_color_inputs(uint8_t *stageTable, uint32_t mask,
-                        const std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> &colors) {
+                        const std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> &colors,
+                        uint32_t binding, uint32_t layerOff) {
     for (uint32_t i = 0u; i < colors.size(); ++i) {
-        if (!((mask >> i) & 1u) || !colors[i].enabled) continue; /* the zeroed descriptor reads as 0 */
+        const uint32_t attachment = color_map_get(binding, i);
+        if (!((mask >> i) & 1u) || attachment >= colors.size() || !colors[attachment].enabled)
+            continue; /* the zeroed descriptor reads as 0 */
+        const RecordedColorTarget &ct = colors[attachment];
+        const uint32_t slice = static_cast<uint32_t>(ct.slice);
+        const uint32_t layers = color_fetch_layers(texture_total_slices(ct.texture), slice, layerOff);
         uint32_t *desc = reinterpret_cast<uint32_t *>(stageTable + gm::air::kGmStageTableColorFetchBase + i * 32u);
-        if (![colors[i].texture gmBuildAttachmentRsrc:desc level:static_cast<uint32_t>(colors[i].level)
-                                                slice:static_cast<uint32_t>(colors[i].slice)]) return false;
+        if (layers == 0u || ![ct.texture gmBuildAttachmentRsrc:desc level:static_cast<uint32_t>(ct.level)
+                                                         slice:slice + layerOff layers:layers]) return false;
     }
     return true;
 }

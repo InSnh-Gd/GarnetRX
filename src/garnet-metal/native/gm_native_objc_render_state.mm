@@ -130,9 +130,12 @@ GM_SAMPLER_LOD(Tile)
     _depthBounds[1] = maxBound;
 }
 
-/* Passes that support a map cannot be created, so only removing it is valid. */
 - (void)setColorAttachmentMap:(id)map {
-    if (map && !_ended) [self gmFail:@"color attachment remapping is not supported"];
+    if (_ended) return;
+    uint32_t packed = gm::native::kColorMapIdentity;
+    if (!gm::native::render_detail::read_color_map(map, packed))
+        return [self gmFail:@"setColorAttachmentMap: needs a color attachment map with indices below 8"];
+    _colorMapDelta = packed ^ gm::native::kColorMapIdentity;
 }
 
 /* Earlier passes of the queue finish before this one starts; within the pass the
