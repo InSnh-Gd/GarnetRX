@@ -10,6 +10,7 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_MEM_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_MEM_H
 
+#include "gm_native_ws_policy.h"
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -53,7 +54,7 @@ inline bool native_host_import_enabled(const char *env_val) {
 }
 
 inline bool native_host_import_ready(bool is_window_server, const char *env_val) {
-    if (is_window_server) {
+    if (ws_refuses(is_window_server, WsFeature::HostImport)) {
         return false;
     }
     return native_host_import_enabled(env_val);

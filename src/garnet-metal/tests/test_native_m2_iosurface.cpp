@@ -484,8 +484,8 @@ static int test_issue21_ws_gate_and_gl_bridge() {
         CHECK(native_host_import_enabled(""));
         CHECK(!native_host_import_enabled("0"));
         CHECK(native_host_import_enabled("1"));
-        CHECK(!native_host_import_ready(true, "1"));
-        CHECK(!native_host_import_ready(true, nullptr));
+        CHECK(native_host_import_ready(true, nullptr));
+        CHECK(!native_host_import_ready(true, "0"));
         CHECK(native_host_import_ready(false, nullptr));
         CHECK(!native_host_import_ready(false, "0"));
         CHECK(native_host_import_ready(false, "1"));

@@ -9,6 +9,7 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_MESH_GANG_PURE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_MESH_GANG_PURE_H
 
+#include "gm_native_ws_policy.h"
 #include "gm_native_compute_pure.h"
 #include "gm_native_mesh_stage_a_pure.h"
 #include "gm_native_mesh_tess.h"
@@ -70,7 +71,7 @@ inline bool native_mesh_object_enabled(const char *env_val) {
 inline bool native_mesh_object_ready(bool is_window_server,
                                      const char *mesh_env,
                                      const char *object_env) {
-    if (is_window_server) {
+    if (ws_refuses(is_window_server, WsFeature::MeshObject)) {
         return false;
     }
     if (!native_mesh_enabled(mesh_env)) {

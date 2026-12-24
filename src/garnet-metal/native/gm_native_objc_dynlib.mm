@@ -51,7 +51,7 @@ NSInteger dynlib_error_code(gm::native::dynlib::DynlibStatus st) {
         if (error) {
             *error = [GarnetNativeDynamicLibrary
                 gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorUnsupported)
-                       detail:@"MTLDynamicLibrary disabled (set GARNET_NATIVE_DYNLIB=1 to enable)"];
+                       detail:@"MTLDynamicLibrary unavailable here (GARNET_NATIVE_DYNLIB=0 disables it)"];
         }
         return nil;
     }
@@ -153,7 +153,7 @@ NSInteger dynlib_error_code(gm::native::dynlib::DynlibStatus st) {
         if (error) {
             *error = [GarnetNativeDynamicLibrary
                 gmDynlibError:static_cast<NSInteger>(MTLDynamicLibraryErrorUnsupported)
-                       detail:@"MTLDynamicLibrary disabled (set GARNET_NATIVE_DYNLIB=1 to enable)"];
+                       detail:@"MTLDynamicLibrary unavailable here (GARNET_NATIVE_DYNLIB=0 disables it)"];
         }
         return nil;
     }

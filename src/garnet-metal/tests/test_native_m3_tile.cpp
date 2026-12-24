@@ -41,8 +41,8 @@ void test_decision4_gate() {
           "non-WS default ready");
     check(native_tile_ready(false, "1"), "non-WS with env=1 ready");
     check(!native_tile_ready(false, "0"), "non-WS with env=0 disabled");
-    check(!native_tile_ready(true, "1"), "WindowServer with env=1 always disabled");
-    check(!native_tile_ready(true, nullptr), "WindowServer default always disabled");
+    check(native_tile_ready(true, nullptr), "WindowServer is ready by default");
+    check(!native_tile_ready(true, "0"), "WindowServer honours =0");
 }
 
 void test_imageblock_and_dispatch_validation() {

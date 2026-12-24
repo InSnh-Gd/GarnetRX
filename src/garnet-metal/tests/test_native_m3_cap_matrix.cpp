@@ -118,17 +118,28 @@ void test_opt_in_gates() {
         if (!fn("1")) { std::fprintf(stderr, "[FAIL] %s 1\n", name); ++g_fail; } else ++g_pass;
     };
 
-    /* Default-ON gates with =0 kill-switch and always OFF in WindowServer. */
+    /* Default-ON gates with =0 kill-switch. */
+    static_assert(ws_feature_allowed(WsFeature::Tessellation) && ws_feature_allowed(WsFeature::Mesh) &&
+                  ws_feature_allowed(WsFeature::MeshObject) && ws_feature_allowed(WsFeature::Tile) &&
+                  ws_feature_allowed(WsFeature::VisibleFunctionTables) &&
+                  ws_feature_allowed(WsFeature::DynamicLibraries) &&
+                  ws_feature_allowed(WsFeature::BinaryArchives) &&
+                  ws_feature_allowed(WsFeature::HostImport) && ws_feature_allowed(WsFeature::DiskCache),
+                  "features a client asks for stay available in WindowServer");
+    static_assert(!ws_feature_allowed(WsFeature::AsyncRender) && !ws_feature_allowed(WsFeature::CommitHold) &&
+                  !ws_feature_allowed(WsFeature::IoSurfaceZeroCopy),
+                  "display ordering hazards stay off until verified");
+    static_assert(!ws_refuses(false, WsFeature::AsyncRender), "apps are never affected");
     verify_default_on_gate([](const char *e) { return dynlib::native_dynlib_ready(false, e); }, "GARNET_NATIVE_DYNLIB", "dynlib");
-    check(!dynlib::native_dynlib_ready(true, "1"), "dynlib WS always false");
-    check(!dynlib::native_dynlib_ready(true, nullptr), "dynlib WS default false");
+    check(dynlib::native_dynlib_ready(true, nullptr), "dynlib WS on");
+    check(!dynlib::native_dynlib_ready(true, "0"), "dynlib WS =0");
 
     verify_default_on_gate([](const char *e) { return vft::native_vft_ready(false, e); }, "GARNET_NATIVE_VFT", "vft");
-    check(!vft::native_vft_ready(true, "1"), "vft WS always false");
-    check(!vft::native_vft_ready(true, nullptr), "vft WS default false");
+    check(vft::native_vft_ready(true, nullptr), "vft WS on");
+    check(!vft::native_vft_ready(true, "0"), "vft WS =0");
 
     verify_default_on_gate([](const char *e) { return mesh::native_mesh_object_ready(false, nullptr, e); }, "GARNET_NATIVE_MESH_OBJECT", "mesh_object");
-    check(!mesh::native_mesh_object_ready(true, nullptr, "1"), "mesh_object WS always false");
+    check(mesh::native_mesh_object_ready(true, nullptr, "1"), "mesh_object WS on");
     check(!mesh::native_mesh_object_ready(false, "0", "1"), "mesh_object requires mesh base");
 
     check(!rt::native_rt_curves_ready(false, nullptr, true) && !rt::native_rt_curves_ready(false, "", true) &&
@@ -142,13 +153,13 @@ void test_opt_in_gates() {
     check(!rt::native_rt_motion_ready(false, "1", false), "rt_motion requires rt base");
 
     verify_default_on_gate([](const char *e) { return native_tile_ready(false, e); }, "GARNET_NATIVE_TILE", "tile");
-    check(!native_tile_ready(true, "1"), "tile WS always false");
+    check(native_tile_ready(true, nullptr) && !native_tile_ready(true, "0"), "tile WS on, =0 off");
 
     verify_default_on_gate([](const char *e) { return native_tess_ready(false, e); }, "GARNET_NATIVE_TESS", "tess");
-    check(!native_tess_ready(true, "1"), "tess WS always false");
+    check(native_tess_ready(true, nullptr) && !native_tess_ready(true, "0"), "tess WS on, =0 off");
 
     verify_default_on_gate([](const char *e) { return native_host_import_ready(false, e); }, "GARNET_NATIVE_HOST_IMPORT", "host_import");
-    check(!native_host_import_ready(true, "1"), "host_import WS always false");
+    check(native_host_import_ready(true, nullptr) && !native_host_import_ready(true, "0"), "host_import WS on, =0 off");
 
     /* Default-ON kill-switch gates (off only on "0" or WS where applicable). */
     check(native_ai_wmma_enabled(false, nullptr), "ai_wmma default ON non-WS");

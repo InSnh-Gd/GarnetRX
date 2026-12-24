@@ -5,6 +5,7 @@
  * gm_native_cache.cpp - Pure-native "GRBA" v3 atomic disk ISA cache and
  * background gm_pretranslate worker pool with atomic foreground preemption.
  */
+#include "gm_native_ws_policy.h"
 #include "gm_native_cache.h"
 
 #if __has_include("garnet_mesa_abi_flags.h")
@@ -582,7 +583,7 @@ bool native_disk_cache_enabled(const char *env_override) {
 }
 
 bool native_disk_cache_ready(bool is_windowserver, const char *env_override) {
-    if (is_windowserver)
+    if (ws_refuses(is_windowserver, WsFeature::DiskCache))
         return false;
     return native_disk_cache_enabled(env_override);
 }

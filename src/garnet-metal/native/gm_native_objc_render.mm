@@ -447,7 +447,7 @@ bool collect_stage_links(GarnetDevice *device, GarnetNativeFunction *entryFn, id
         if (!gm::native::dynlib::native_dynlib_ready(
                 gm::native::mtl::is_current_process_window_server(),
                 std::getenv("GARNET_NATIVE_DYNLIB"))) {
-            outErr = "UNSUPPORTED: preloadedLibraries/binaryFunctions disabled (set GARNET_NATIVE_DYNLIB=1)";
+            outErr = "UNSUPPORTED: preloadedLibraries/binaryFunctions unavailable here (GARNET_NATIVE_DYNLIB=0 disables them)";
             return false;
         }
         NSMutableArray<GarnetNativeDynamicLibrary *> *dynLibs = [NSMutableArray array];
@@ -592,7 +592,7 @@ bool collect_stage_links(GarnetDevice *device, GarnetNativeFunction *entryFn, id
     if (!gm::native::vft::native_vft_ready(
             gm::native::mtl::is_current_process_window_server(),
             std::getenv("GARNET_NATIVE_VFT"))) {
-        outErr = "UNSUPPORTED: linkedFunctions disabled (set GARNET_NATIVE_VFT=1)";
+        outErr = "UNSUPPORTED: linkedFunctions unavailable here (GARNET_NATIVE_VFT=0 disables them)";
         return false;
     }
     gm::native::dynlib::CrossLibLinkedPlan crossPlan;

@@ -12,6 +12,7 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_DYNLIB_PURE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_DYNLIB_PURE_H
 
+#include "gm_native_ws_policy.h"
 #include "garnet_crc.h"
 
 #include <atomic>
@@ -93,7 +94,7 @@ inline bool native_dynlib_enabled(const char *env_val) {
 
 /* Forced false in WindowServer; default-ON with GARNET_NATIVE_DYNLIB=0 kill-switch. */
 inline bool native_dynlib_ready(bool is_window_server, const char *env_val) {
-    if (is_window_server) {
+    if (ws_refuses(is_window_server, WsFeature::DynamicLibraries)) {
         return false;
     }
     return native_dynlib_enabled(env_val);

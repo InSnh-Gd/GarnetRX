@@ -20,6 +20,7 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_IOSURFACE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_IOSURFACE_H
 
+#include "gm_native_ws_policy.h"
 #include "gm_native_mem.h"
 #include "gm_native_surface.h"
 
@@ -53,7 +54,7 @@ inline constexpr uint32_t kIosFourccP010_xf20 = 0x78663230u; /* 'xf20' (P010 ful
 inline constexpr const char *kIosurfaceZeroCopyEnvVar = "GARNET_NATIVE_IOSURFACE_ZEROCOPY";
 
 inline bool native_iosurface_zerocopy_ready(bool is_windowserver, const char *env_override) {
-    if (is_windowserver) {
+    if (ws_refuses(is_windowserver, WsFeature::IoSurfaceZeroCopy)) {
         return false;
     }
     return !(env_override && env_override[0] == '0' && env_override[1] == '\0');
@@ -802,7 +803,7 @@ inline constexpr uint64_t kHeldCbFlushTimeoutNs = 1000000ull; /* 1 ms */
 inline constexpr const char *kNativeCommitHoldEnvVar = "GARNET_NATIVE_COMMIT_HOLD";
 
 inline bool native_commit_hold_ready(bool is_windowserver, const char *env_override) {
-    if (is_windowserver) {
+    if (ws_refuses(is_windowserver, WsFeature::CommitHold)) {
         return false;
     }
     return !(env_override != nullptr && env_override[0] == '0' && env_override[1] == '\0');
