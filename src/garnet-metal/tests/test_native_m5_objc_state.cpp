@@ -374,9 +374,17 @@ static void test_compute_tensor_bindings() {
     assert(!bindings.add(1, 0, 3, 4, true));
     assert(!bindings.add(1, 17, 3, 4, true));
     assert(!bindings.add(1, 2, 0, 4, true));
-    assert(!bindings.add(1, 2, 143, 0, true));
+    assert(!bindings.add(1, 2, 3, 0, true));
+    assert(!bindings.add(1, 2, ComputeTensorBindings::kInt4, 0, false));
+    assert(bindings.add(1, 2, ComputeTensorBindings::kInt4, 0, true));
     assert(bindings.matches(3, 3, desc));
     assert(!bindings.matches(3, 29, desc));
+    desc.rank = 2;
+    desc.element_bytes = 0;
+    assert(bindings.matches(1, ComputeTensorBindings::kInt4, desc));
+    assert(!bindings.matches(1, ComputeTensorBindings::kUint4, desc));
+    desc.rank = 3;
+    desc.element_bytes = 4;
     assert(!bindings.matches(31, 3, desc));
     assert(!bindings.matches(30, 16, desc));
     desc.rank = 2;

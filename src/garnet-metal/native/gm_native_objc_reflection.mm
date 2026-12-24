@@ -51,6 +51,7 @@ bool scalar_layout(MTLDataType type, NSUInteger &size, NSUInteger &alignment) {
     }
     switch (type) {
     case MTLDataTypePointer: case MTLDataTypeTexture: case MTLDataTypeSampler:
+    case static_cast<MTLDataType>(140): /* MTLDataTypeTensor, macOS 26 */
     case MTLDataTypeRenderPipeline: case MTLDataTypeComputePipeline: case MTLDataTypeIndirectCommandBuffer:
     case MTLDataTypeVisibleFunctionTable: case MTLDataTypeIntersectionFunctionTable:
     case MTLDataTypePrimitiveAccelerationStructure: case MTLDataTypeInstanceAccelerationStructure:
