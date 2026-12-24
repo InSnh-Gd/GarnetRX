@@ -5,6 +5,7 @@
  * gm_native_objc_command.mm - Pure-native Objective-C++ Metal command queue and
  * command buffer implementations over NativeComputeRunner and NativeGfxRunner.
  */
+#import "gm_native_objc_gl.h"
 #import "gm_native_objc_objects_internal.h"
 #import "gm_native_objc_resource.h"
 #import "gm_native_objc_counters.h"
@@ -298,6 +299,7 @@ static const void *gm_resource_root(id obj) {
     dispatch_queue_attr_t retireAttr =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, retireQos, 0);
     _retireQueue = dispatch_queue_create("org.garnet.metal.native.retire", retireAttr);
+    gm::native::mtl::track_queue(self);
     return self;
 }
 

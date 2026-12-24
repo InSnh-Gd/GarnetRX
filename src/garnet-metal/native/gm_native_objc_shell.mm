@@ -10,6 +10,8 @@
  * bytecode converter, and zero fake-success stubs: unimplemented Metal
  * selectors fail closed with UNSUPPORTED telemetry.
  */
+#import "gm_native_objc_gl.h"
+#import "gm_native_system.h"
 #import "gm_native_objc_reflection.h"
 #import "gm_native_objc_shell.h"
 #include "../../garnet-fx/garnet_fx_config_pure.h"
@@ -258,6 +260,11 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
         return nil;
     }
 
+    if (!gm_native_kernel_compatible(port)) {
+        if (error) *error = make_native_error(GMNativeMetalErrorInitFailed, @"the kernel driver is too old");
+        return nil;
+    }
+
     auto core = std::make_shared<gm::native::mtl::GarnetDeviceCore>();
     core->unsupportedCalls.store(0ull, std::memory_order_relaxed);
     core->runner = std::make_unique<gm::native::NativeComputeRunner>();
@@ -298,6 +305,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
         if ([self respondsToSelector:sel]) reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(self, sel);
     }
     gm_native_fx_install_hooks();
+    gm_native_system_attach(port);
     return self;
 }
 
@@ -1491,6 +1499,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
         }
         return nil;
     }
+    descriptor = gm::native::mtl::own_render_descriptor(self, descriptor);
     if ([descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]]) {
         auto *rpd = static_cast<MTLRenderPipelineDescriptor *>(descriptor);
         if (!gm::native::mtl::validate_tess_render_descriptor(
@@ -1539,6 +1548,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
     if (error) {
         *error = nil;
     }
+    descriptor = gm::native::mtl::own_render_descriptor(self, descriptor);
     if (options & kReflectionOptions) {
         id pso = [self newRenderPipelineStateWithDescriptor:descriptor options:(options & ~kReflectionOptions) reflection:nil error:error];
         if (!pso) return nil;

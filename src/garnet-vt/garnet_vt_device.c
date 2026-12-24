@@ -140,6 +140,13 @@ void garnet_vt_attach_metal_v2(garnet_metal_video_device_fn share) {
 #endif
 }
 
+#ifdef __APPLE__
+void garnet_vt_attach_standalone_v1(void) {
+    garnet_vt_register_decoders_v1();
+    garnet_vt_register_encoders_v1();
+}
+#endif
+
 void garnet_vt_close_device(struct garnet_vt_device *device) {
     if (!device) return;
     if (device->registrySlot && device->registrySlot <= GARNET_VT_MAX_ACTIVE_DEVICES) {

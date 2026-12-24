@@ -213,7 +213,7 @@ collect_garnet_native_sources() {
     [ -d "${native_dir}" ] || fail "Garnet native runtime directory not found: ${native_dir}"
     GARNET_NATIVE_SRCS=()
     local f
-    for f in "${native_dir}"/gm_native_*.cpp "${native_dir}"/gm_native_*.mm; do
+    for f in "${native_dir}"/gm_native_*.cpp "${native_dir}"/gm_native_*.mm "${native_dir}"/gm_native_*.m; do
         [ -f "${f}" ] || continue
         GARNET_NATIVE_SRCS+=("${f}")
     done
@@ -654,12 +654,10 @@ AIR_COMPILER_DIGEST="$(cd "${NATIVEMETAL_SRC}/amd/compiler" &&
     xargs -0 shasum -a 256 | shasum -a 256 | cut -c1-16)"
 [ "${#AIR_COMPILER_DIGEST}" -eq 16 ] || fail "cannot digest the AIR compiler sources"
 
-COMMON_CXX_FLAGS=(
+COMMON_CFLAGS=(
     -arch x86_64
     -mmacosx-version-min=12.0
-    -std=c++20
     -fvisibility=hidden
-    -fvisibility-inlines-hidden
     -Wall -Wextra
     -Wno-unused-parameter
     -Wno-missing-field-initializers
@@ -692,8 +690,12 @@ compile_unit() {
     local extra=()
     case "${src}" in
         *.mm) extra+=(-fobjc-arc) ;;
+        *.m)
+            clang -std=gnu11 -fobjc-arc "${COMMON_CFLAGS[@]}" "$@" -c "${src}" -o "${obj}"
+            return
+            ;;
     esac
-    clang++ "${COMMON_CXX_FLAGS[@]}" "${extra[@]+"${extra[@]}"}" "$@" -c "${src}" -o "${obj}"
+    clang++ -std=c++20 -fvisibility-inlines-hidden "${COMMON_CFLAGS[@]}" "${extra[@]+"${extra[@]}"}" "$@" -c "${src}" -o "${obj}"
 }
 
 echo "=== Compiling NativeMetal-AMD C++20 compiler (${#NM_SRCS[@]} units, jobs=${JOBS}) ==="
