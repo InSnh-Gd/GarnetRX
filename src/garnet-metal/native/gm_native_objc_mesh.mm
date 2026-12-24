@@ -888,6 +888,8 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         } else if (fn == gObj) {
             std::copy_n(sizes.begin() + 3, 3, lopts.local_size_override);
             std::copy(sizes.begin() + 6, sizes.end(), lopts.threadgroup_bytes);
+        } else if (fn == gFrag) {
+            lopts.raster_sample_count = sampleCount;
         }
         const auto &links = fn == gMesh ? meshLinks : fn == gObj ? objLinks : fragLinks;
         return gm::native::render_detail::lower_air_func_to_nir(fn, &nirOpts, links, lopts, 32u,
@@ -987,7 +989,10 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     objIn.max_output_vertices = _maxOutputVerts;
     objIn.max_output_primitives = _maxOutputPrims;
     objIn.mesh_lds_bytes = _meshLdsBytes;
-    if (!gm::native::mesh::validate_mesh_object_pipeline_desc(objIn, verr)) {
+    if (!gm::native::mesh::validate_mesh_object_pipeline_desc(objIn, verr) ||
+        (gFrag && !gm::native::render_detail::color_inputs_bindable(
+                      fragNir0.meta.fb_fetch_mask, [descriptor performSelector:@selector(colorAttachments)],
+                      false, verr))) {
         if (objNir.nir) ralloc_free(objNir.nir);
         ralloc_free(meshNir0.nir);
         if (meshNir1.nir) ralloc_free(meshNir1.nir);
@@ -1125,6 +1130,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     }
     fill_gfx_pso_from_mesh(comp0, ms0VA, fsVA, sampleCount, _gfxPso);
     _gfxPso.sample_shading = mopts.sample_shading;
+    _gfxPso.ps_color_fetch_mask = static_cast<uint8_t>(gFrag ? fragNir0.meta.fb_fetch_mask : 0u);
     _hasFragment = (fsVA != 0ull);
     _meshUsesStageTable = comp0.mesh.uses_stage_table;
     _fsUsesStageTable = comp0.fs.uses_stage_table;

@@ -27,7 +27,7 @@
 
 namespace {
 
-static constexpr uint32_t kNativeBinaryArchiveAbiVer = 4u;
+static constexpr uint32_t kNativeBinaryArchiveAbiVer = 5u;
 
 void add_ba_protocol(Class cls) {
     Protocol *p = objc_getProtocol("MTLBinaryArchive");

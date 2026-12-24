@@ -25,6 +25,7 @@ NS_ASSUME_NONNULL_BEGIN
 namespace gm::native::render_detail {
 
 inline constexpr uint64_t kStageTableAllocBytes = 8192ull;
+static_assert(kStageTableAllocBytes == gm::air::kGmStageTableAllocBytes);
 inline constexpr uint32_t kStBufVaBase = 0u;
 inline constexpr uint32_t kStBufLenBase = 512u;
 inline constexpr uint32_t kStTexBase = 1024u;
@@ -49,6 +50,11 @@ void populate_stage_table(
 __attribute__((visibility("hidden")))
 bool read_sample_positions(MTLRenderPassDescriptor *pass, uint32_t sampleCount,
                            gm_native_gfx_sample_positions_t &out);
+
+/* False when a [[color(n)]] input could not get a descriptor at draw time. */
+__attribute__((visibility("hidden")))
+bool color_inputs_bindable(uint32_t mask, MTLRenderPipelineColorAttachmentDescriptorArray *targets,
+                           bool indirect, std::string &err);
 
 /* Tells the fragment stage where the samples are, for interpolateAtSample and friends. */
 __attribute__((visibility("hidden")))

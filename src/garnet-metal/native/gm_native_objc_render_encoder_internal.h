@@ -51,6 +51,11 @@ struct RecordedColorTarget {
     bool enabled = false;
 };
 
+/* Binds the targets in mask for [[color(n)]] inputs of the fragment stage. */
+__attribute__((visibility("hidden")))
+bool write_color_inputs(uint8_t *stageTable, uint32_t mask,
+                        const std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> &colors);
+
 /* A depth or stencil resolve, or a y-inverted colour resolve, run as its own pass after this one. */
 struct RecordedResolve {
     GarnetNativeTexture *texture = nil;
@@ -264,6 +269,14 @@ using gm::native::render_detail::StageBindSlot;
 - (BOOL)gmDrawsColorResolve:(uint32_t)index;
 @end
 
+@interface GarnetNativeRenderCommandEncoder (Parallel)
+/* An encoder over the same targets as self whose draws are later taken over by self. */
+- (nullable GarnetNativeRenderCommandEncoder *)gmNewParallelChild:(MTLRenderPassDescriptor *)descriptor
+                                                            error:(NSError * _Nullable * _Nullable)error;
+/* Appends everything the ended child recorded, after what self holds. */
+- (void)gmAdoptDrawsOf:(GarnetNativeRenderCommandEncoder *)child;
+@end
+
 @interface GarnetNativeRenderCommandEncoder (IndirectCommands)
 /* rangeVA non-zero takes the execution range from GPU memory. */
 - (void)gmExecuteRenderIcb:(nullable id)icb
@@ -272,14 +285,6 @@ using gm::native::render_detail::StageBindSlot;
                    rangeVA:(uint64_t)rangeVA
                rangeBuffer:(nullable GarnetNativeBuffer *)rangeBuffer;
 - (void)gmReplayIcb:(GarnetNativeIndirectCommandBuffer *)icb range:(NSRange)range;
-@end
-
-@interface GarnetNativeRenderCommandEncoder (Parallel)
-/* An encoder over the same targets as self whose draws are later taken over by self. */
-- (nullable GarnetNativeRenderCommandEncoder *)gmNewParallelChild:(MTLRenderPassDescriptor *)descriptor
-                                                            error:(NSError * _Nullable * _Nullable)error;
-/* Appends everything the ended child recorded, after what self holds. */
-- (void)gmAdoptDrawsOf:(GarnetNativeRenderCommandEncoder *)child;
 @end
 
 @interface GarnetNativeRenderCommandEncoder (PatchPrepass)

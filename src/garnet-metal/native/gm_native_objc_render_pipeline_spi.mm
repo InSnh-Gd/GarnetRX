@@ -6,6 +6,7 @@
  * and new pipelines made by adding binary functions to one.
  */
 #import "gm_native_objc_render_pipeline_spi.h"
+#import "gm_native_objc_icb_render.h"
 #import "gm_native_objc_ift.h"
 #import "gm_native_objc_mtl4.h"
 #import "gm_native_objc_vft.h"
@@ -138,13 +139,22 @@ void apply_private_state(GarnetNativeRenderPipelineState *pipeline, MTLRenderPip
 }
 @end
 
+/* Only pipelines for indirect command buffers have a record that shaders can use. */
+static uint64_t pipeline_record(id pipeline) {
+    if (![pipeline isKindOfClass:GarnetNativeRenderPipelineState.class]) return 0ull;
+    auto *pso = static_cast<GarnetNativeRenderPipelineState *>(pipeline);
+    if (!pso.supportIndirectCommandBuffers) return 0ull;
+    uint64_t va = 0ull;
+    gm::native::mtl::register_render_icb_pipeline(*[pso gmCore], pso, &va);
+    return va;
+}
+
 /* Stage sizes and imageblocks are zero for a pipeline without that stage. */
 #define GM_RENDER_PIPELINE_QUERIES(CLASS)                                                         \
     @implementation CLASS (ProtocolQueries)                                                       \
     /* The code sits in the device's shader heap, which is always resident. */                    \
     - (NSUInteger)allocatedSize { return 0; }                                                     \
-    /* Only pipelines for indirect command buffers have a record that shaders can use. */         \
-    - (MTLResourceID)gpuResourceID { return MTLResourceID{}; }                                    \
+    - (MTLResourceID)gpuResourceID { return MTLResourceID{pipeline_record(self)}; }               \
     - (NSUInteger)maxTotalThreadgroupsPerMeshGrid { return limits_of(self).meshGrid; }            \
     - (MTLSize)requiredThreadsPerTileThreadgroup { return limits_of(self).tile; }                 \
     - (MTLSize)requiredThreadsPerObjectThreadgroup { return limits_of(self).object; }             \

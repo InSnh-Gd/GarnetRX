@@ -41,6 +41,7 @@ using gm::native::render_detail::kStageTableAllocBytes;
 using gm::native::render_detail::meta_to_gfx_pso;
 using gm::native::render_detail::populate_stage_table;
 using gm::native::render_detail::status_code;
+using gm::native::render_detail::write_color_inputs;
 using gm::native::render_detail::RecordedDraw;
 
 struct RenderArenaAllocCtx {
@@ -1429,7 +1430,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         gm_native_gfx_ds_from_pipeline(&d.depthStencil, &[_meshPipeline gmGfxPipelineState]);
         d.depthStencil.alpha_to_coverage = [_meshPipeline gmAlphaToCoverage] ? true : false;
         d.depthStencil.alpha_to_one = [_meshPipeline gmAlphaToOne] ? true : false;
-    } else {
+    } else if (_pipeline) { /* an indirect command buffer may bring its own */
         gm_native_gfx_ds_from_pipeline(&d.depthStencil, &[_pipeline gmGfxPipelineState]);
         d.depthStencil.alpha_to_coverage = [_pipeline gmAlphaToCoverage] ? true : false;
         d.depthStencil.alpha_to_one = [_pipeline gmAlphaToOne] ? true : false;
@@ -2734,6 +2735,23 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     dirtyTracker.reset();
                     continue;
                 }
+                /* An indirect command buffer may bring its own pipeline. */
+                const uint32_t colorFetch = rd.meshPipeline ? [rd.meshPipeline gmGfxPipelineState].ps_color_fetch_mask
+                                            : rd.pipeline   ? [rd.pipeline gmGfxPipelineState].ps_color_fetch_mask : 0u;
+                if (colorFetch != 0u) {
+                    if (rtArrayLen > 1u || rd.ampCount > 1u) {
+                        return gm::native::mtl::make_native_objc_error(
+                            5, @"UNSUPPORTED: a fragment function reads [[color(n)]] in a layered pass");
+                    }
+                    if (rd.icb) {
+                        return gm::native::mtl::make_native_objc_error(
+                            5, @"UNSUPPORTED: a fragment function reads [[color(n)]] in an indirect command buffer");
+                    }
+                    /* The colors of earlier draws leave the color cache before this draw reads them. */
+                    gm::native::NativeGfxDrawCall flush;
+                    flush.kind = gm::native::NativeGfxDrawKind::Barrier;
+                    pools->scratchMainDraws.push_back(std::move(flush));
+                }
                 if (rd.icb) {
                     gm::native::NativeGfxDrawCall icall = rd.call;
                     icall.viewport = rd.viewport;
@@ -3034,6 +3052,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                     pools->sampPool.slice_count(rd.fsSamplers));
                                 gm::native::render_detail::write_stage_sample_positions(
                                     static_cast<uint8_t *>(stCpu), samplePositions, targetSamples);
+                                if (!write_color_inputs(static_cast<uint8_t *>(stCpu), colorFetch, colors)) {
+                                    return gm::native::mtl::make_native_objc_error(
+                                        5, @"a color target cannot be read by the fragment function");
+                                }
                                 if (rd.meshPipeline) {
                                     [rd.meshPipeline gmWriteInlineSamplers:stCpu fragment:YES];
                                 } else if (rd.pipeline) {

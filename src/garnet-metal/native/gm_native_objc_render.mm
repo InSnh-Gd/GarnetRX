@@ -1028,8 +1028,10 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 
     nir_shader *fsNir = nullptr;
     if (fsObj) {
+        gm::air::GmAirLoweringOptions fsLowering;
+        fsLowering.raster_sample_count = in.sample_count; /* [[color(n)]] reads the sample of its own */
         fsNir = gm::native::render_detail::lower_air_func_to_nir(
-        static_cast<GarnetNativeFunction *>(fsObj), &nirOpts, fsLinks, {}, 64u, fsNirOut, err);
+        static_cast<GarnetNativeFunction *>(fsObj), &nirOpts, fsLinks, fsLowering, 64u, fsNirOut, err);
         if (!fsNir) {
             ralloc_free(vsNir);
             if (error) {
@@ -1042,6 +1044,14 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 
     if (!compile_inline_samplers(core->surfaceCtx, vsNirOut.meta, _vsInlineSamplers, err) ||
         !compile_inline_samplers(core->surfaceCtx, fsNirOut.meta, _fsInlineSamplers, err)) {
+        ralloc_free(vsNir);
+        if (fsNir) ralloc_free(fsNir);
+        if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));
+        return nil;
+    }
+
+    if (fsObj && !gm::native::render_detail::color_inputs_bindable(
+                     fsNirOut.meta.fb_fetch_mask, rpd.colorAttachments, rpd.supportIndirectCommandBuffers, err)) {
         ralloc_free(vsNir);
         if (fsNir) ralloc_free(fsNir);
         if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));
@@ -1281,6 +1291,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.fs_uses_point_coord = compiled.io_link.fs_uses_point_coord;
     _gfxPso.vs_writes_point_size = compiled.io_link.vs_writes_point_size;
     gm::native::mtl::set_pixel_shader_flags(_gfxPso, compiled.io_link);
+    _gfxPso.ps_color_fetch_mask = static_cast<uint8_t>(fsObj ? fsNirOut.meta.fb_fetch_mask : 0u);
     _gfxPso.num_ps_inputs = std::min<uint32_t>(compiled.io_link.num_ps_inputs, 32u);
     for (uint32_t i = 0u; i < _gfxPso.num_ps_inputs; ++i) {
         _gfxPso.spi_ps_input_cntl[i] = compiled.io_link.ps_input_map[i];
@@ -1535,7 +1546,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.raster_samples = payload.sample_count;
     _gfxPso.fs_uses_point_coord = (payload.io_flags & (1u << 2)) != 0u;
     _gfxPso.vs_writes_point_size = (payload.io_flags & (1u << 0)) != 0u;
-    gm_native_gfx_unpack_ps_flags(&_gfxPso, static_cast<uint8_t>(payload.io_flags >> 16));
+    gm_native_gfx_unpack_ps_flags(&_gfxPso, static_cast<uint16_t>(payload.io_flags >> 16));
     _gfxPso.num_ps_inputs = std::min<uint32_t>(payload.num_ps_inputs, 32u);
     for (uint32_t i = 0u; i < _gfxPso.num_ps_inputs; ++i) {
         _gfxPso.spi_ps_input_cntl[i] = payload.ps_input_map[i];

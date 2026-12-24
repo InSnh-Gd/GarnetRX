@@ -1427,6 +1427,22 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _hasCachedSqImgRsrc = NO;
 }
 
+/* One level and slice, as a color target that the fragment stage reads back. */
+- (BOOL)gmBuildAttachmentRsrc:(uint32_t *)outDesc8 level:(uint32_t)level slice:(uint32_t)slice {
+    if (!_core || !_core->surfaceCtxReady || !_surfaceLayout.valid || level >= _desc.mipmap_levels) return NO;
+    gm::native::NativeTextureViewDesc vd;
+    vd.view_type = _desc.sample_count > 1u ? gm::native::TextureType::Tex2DMultisample
+                                           : gm::native::TextureType::Tex2D;
+    vd.view_format = to_surface_pixel_format(_desc.pixel_format);
+    vd.first_level = static_cast<uint32_t>(_rootLevel) + level;
+    vd.level_count = 1u;
+    vd.first_layer = static_cast<uint32_t>(_rootSlice) + slice;
+    vd.layer_count = 1u;
+    vd.allow_dcc = _surfaceLayout.gfx12_dcc_enabled;
+    std::string err;
+    return _core->surfaceCtx.build_image_descriptor(_surfaceLayout, _bo.gpu_va, vd, outDesc8, err) ? YES : NO;
+}
+
 - (BOOL)gmBuildSqImgRsrc:(uint32_t *)outDesc8
                    error:(NSError * _Nullable * _Nullable)error {
     if (!outDesc8) {

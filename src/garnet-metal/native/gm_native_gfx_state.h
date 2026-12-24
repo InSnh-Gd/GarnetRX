@@ -305,6 +305,7 @@ typedef struct gm_native_gfx_pipeline_state {
     bool     ds_write_disabled;     /* Leaves depth and stencil alone whatever the depth state says */
     uint8_t  raster_op;             /* 0 = none, else 1 + the logic operation of the descriptor */
     uint32_t samples_off;           /* Samples that no draw covers */
+    uint8_t  ps_color_fetch_mask;   /* Color targets read through [[color(n)]] */
 } gm_native_gfx_pipeline_state_t;
 
 /* Sample positions chosen by a render pass, on the hardware's 1/16 pixel grid around the center. */
@@ -314,14 +315,15 @@ typedef struct gm_native_gfx_sample_positions {
 } gm_native_gfx_sample_positions_t;
 
 /* What a pipeline cache stores about the pixel shader besides its registers. */
-static inline uint8_t gm_native_gfx_pack_ps_flags(const gm_native_gfx_pipeline_state_t *pso) {
-    return (uint8_t)((pso->ps_uses_discard ? 1u : 0u) | (pso->ps_exports_depth ? 2u : 0u) |
+static inline uint16_t gm_native_gfx_pack_ps_flags(const gm_native_gfx_pipeline_state_t *pso) {
+    return (uint16_t)((pso->ps_uses_discard ? 1u : 0u) | (pso->ps_exports_depth ? 2u : 0u) |
                      (pso->ps_exports_stencil ? 4u : 0u) | (pso->ps_exports_sample_mask ? 8u : 0u) |
                      (pso->ps_writes_memory ? 16u : 0u) | (pso->ps_early_fragment_tests ? 32u : 0u) |
-                     (pso->ps_ordered ? 64u : 0u) | (pso->ps_ordered_per_sample ? 128u : 0u));
+                     (pso->ps_ordered ? 64u : 0u) | (pso->ps_ordered_per_sample ? 128u : 0u) |
+                     ((uint32_t)pso->ps_color_fetch_mask << 8));
 }
 
-static inline void gm_native_gfx_unpack_ps_flags(gm_native_gfx_pipeline_state_t *pso, uint8_t flags) {
+static inline void gm_native_gfx_unpack_ps_flags(gm_native_gfx_pipeline_state_t *pso, uint16_t flags) {
     pso->ps_uses_discard = (flags & 1u) != 0u;
     pso->ps_exports_depth = (flags & 2u) != 0u;
     pso->ps_exports_stencil = (flags & 4u) != 0u;
@@ -330,6 +332,7 @@ static inline void gm_native_gfx_unpack_ps_flags(gm_native_gfx_pipeline_state_t 
     pso->ps_early_fragment_tests = (flags & 32u) != 0u;
     pso->ps_ordered = (flags & 64u) != 0u;
     pso->ps_ordered_per_sample = (flags & 128u) != 0u;
+    pso->ps_color_fetch_mask = (uint8_t)(flags >> 8);
 }
 
 /* Copies what the depth block must know about the pixel shader of a draw. */
