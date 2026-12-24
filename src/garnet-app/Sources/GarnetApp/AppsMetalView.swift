@@ -8,65 +8,55 @@ import UniformTypeIdentifiers
 import GarnetCore
 #endif
 
-/// Per-app performance profiles, the Metal denylist, and shader cache management.
+/// Per-app performance profiles, the Metal exclusion list, and shader cache management.
 struct AppsMetalView: View {
     @ObservedObject var model: GarnetAppModel
-    @State private var manualTarget: String = ""
-    @State private var manualProcName: String = ""
     @State private var pendingDeleteProfile: AppPerformanceProfile?
     @State private var showClearDenylistConfirm = false
 
     private var lang: ResolvedAppLanguage { model.resolvedLanguage }
 
     var body: some View {
-        VStack(spacing: 0) {
-            PageHeader(title: L10n.text(.appsTitle, lang)) {
-                Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
-                    .disabled(model.isBusy)
-            }
-            Divider()
-
-            Form {
-                addAppSection
-                profilesSection
-                denylistSection
-                CacheManagementSectionView(model: model)
-            }
-            .formStyle(.grouped)
-            .confirmationDialog(
-                L10n.format(.appsDeleteTitle, lang, pendingDeleteProfile?.displayName ?? ""),
-                isPresented: Binding(
-                    get: { pendingDeleteProfile != nil },
-                    set: { if !$0 { pendingDeleteProfile = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let target = pendingDeleteProfile {
-                    Button(L10n.text(.appsDeleteProfile, lang), role: .destructive) {
-                        pendingDeleteProfile = nil
-                        model.removeAppPerformanceProfile(target)
-                    }
-                }
-                Button(L10n.text(.commonCancel, lang), role: .cancel) {
+        Form {
+            addAppSection
+            profilesSection
+            denylistSection
+            CacheManagementSectionView(model: model)
+        }
+        .formStyle(.grouped)
+        .confirmationDialog(
+            L10n.format(.appsDeleteTitle, lang, pendingDeleteProfile?.displayName ?? ""),
+            isPresented: Binding(
+                get: { pendingDeleteProfile != nil },
+                set: { if !$0 { pendingDeleteProfile = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = pendingDeleteProfile {
+                Button(L10n.text(.appsDeleteProfileConfirm, lang), role: .destructive) {
                     pendingDeleteProfile = nil
-                }
-            } message: {
-                if let target = pendingDeleteProfile {
-                    Text(L10n.format(.appsDeleteMessage, lang, target.displayName, target.id))
+                    model.removeAppPerformanceProfile(target)
                 }
             }
-            .confirmationDialog(
-                model.denylistEntries.count == 1
-                    ? L10n.text(.appsClearDenylistTitleOne, lang)
-                    : L10n.format(.appsClearDenylistTitleMany, lang, model.denylistEntries.count),
-                isPresented: $showClearDenylistConfirm,
-                titleVisibility: .visible
-            ) {
-                Button(L10n.text(.appsClearDenylistConfirm, lang), role: .destructive) {
-                    model.clearDenylist()
-                }
-                Button(L10n.text(.commonCancel, lang), role: .cancel) {}
+            Button(L10n.text(.commonCancel, lang), role: .cancel) {
+                pendingDeleteProfile = nil
             }
+        } message: {
+            if let target = pendingDeleteProfile {
+                Text(L10n.format(.appsDeleteMessage, lang, target.displayName, target.id))
+            }
+        }
+        .confirmationDialog(
+            model.denylistEntries.count == 1
+                ? L10n.text(.appsClearDenylistTitleOne, lang)
+                : L10n.format(.appsClearDenylistTitleMany, lang, model.denylistEntries.count),
+            isPresented: $showClearDenylistConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(L10n.text(.appsClearDenylistConfirm, lang), role: .destructive) {
+                model.clearDenylist()
+            }
+            Button(L10n.text(.commonCancel, lang), role: .cancel) {}
         }
     }
 
@@ -75,31 +65,22 @@ struct AppsMetalView: View {
     private var addAppSection: some View {
         Section {
             FileDropRow(
-                systemImage: "speedometer",
+                systemImage: "app.badge.checkmark",
                 message: L10n.text(.appsDropMessage, lang),
                 buttonTitle: L10n.text(.commonChooseApp, lang),
                 disabled: model.isBusy,
+                manualEntry: FileDropManualEntry(
+                    buttonTitle: L10n.text(.commonEnterManually, lang),
+                    placeholder: L10n.text(.appsBundleField, lang),
+                    addTitle: L10n.text(.appsAddAppButton, lang),
+                    onAdd: { model.addAppPerformanceProfile(target: $0) }
+                ),
                 onPick: pickAppOrExecutable,
                 onDropURL: { model.addAppPerformanceProfile(at: $0) }
             )
+            .help(L10n.text(.appsAddAppNote, lang))
 
-            HStack {
-                TextField(L10n.text(.appsBundleField, lang), text: $manualTarget)
-                    .textFieldStyle(.roundedBorder)
-                Button(L10n.text(.appsAddAppButton, lang)) {
-                    let value = manualTarget
-                    manualTarget = ""
-                    model.addAppPerformanceProfile(target: value)
-                }
-                .disabled(model.isBusy || manualTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-
-            if !model.appProfileMessage.isEmpty {
-                Text(model.appProfileMessage)
-                    .font(.caption)
-                    .foregroundColor(model.appProfileFailed ? .red : .green)
-                    .textSelection(.enabled)
-            }
+            StatusMessage(text: model.appProfileMessage, failed: model.appProfileFailed)
         } header: {
             Text(L10n.text(.appsAddApp, lang))
         }
@@ -111,8 +92,7 @@ struct AppsMetalView: View {
         Section {
             if model.appProfiles.isEmpty {
                 Text(L10n.text(.appsNoProfiles, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             } else {
                 ForEach(model.appProfiles) { profile in
                     AppTuningProfileRow(
@@ -130,56 +110,51 @@ struct AppsMetalView: View {
         }
     }
 
-    // MARK: - Metal denylist
+    // MARK: - Metal exclusions
 
     private var denylistSection: some View {
         Section {
-            Text(L10n.text(.appsDenylistNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
-
             FileDropRow(
                 systemImage: "app.dashed",
                 message: L10n.text(.appsDenylistDrop, lang),
                 buttonTitle: L10n.text(.commonChooseApp, lang),
                 disabled: model.isBusy,
+                manualEntry: FileDropManualEntry(
+                    buttonTitle: L10n.text(.commonEnterManually, lang),
+                    placeholder: L10n.text(.appsProcessField, lang),
+                    addTitle: L10n.text(.appsAddProcess, lang),
+                    onAdd: { model.addDenylistProc($0) }
+                ),
                 onPick: pickAppToDenylist,
                 onDropURL: { model.addDenylistApp(at: $0) }
             )
-
-            HStack {
-                TextField(L10n.text(.appsProcessField, lang), text: $manualProcName)
-                    .textFieldStyle(.roundedBorder)
-                Button(L10n.text(.appsAddProcess, lang)) {
-                    let value = manualProcName
-                    manualProcName = ""
-                    model.addDenylistProc(value)
-                }
-                .disabled(model.isBusy || manualProcName.trimmingCharacters(in: .whitespaces).isEmpty)
-
-                Button(L10n.text(.appsClearAll, lang), role: .destructive) {
-                    showClearDenylistConfirm = true
-                }
-                .disabled(model.isBusy || model.denylistEntries.isEmpty)
-            }
+            .help(L10n.text(.appsDenylistNote, lang))
 
             if model.denylistEntries.isEmpty {
                 Text(L10n.text(.appsNoExcluded, lang))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             } else {
                 ForEach(model.denylistEntries) { entry in
                     HStack {
                         Text(entry.rawLine)
-                            .font(.system(.caption, design: .monospaced))
+                            .font(.system(.body, design: .monospaced))
+                            .textSelection(.enabled)
                         Spacer()
-                        Button(L10n.text(.appsRemoveEntry, lang)) {
+                        Button(L10n.text(.appsRemoveEntry, lang), role: .destructive) {
                             model.removeDenylistEntry(entry)
                         }
                         .buttonStyle(.borderless)
                         .disabled(model.isBusy)
                     }
                 }
+            }
+
+            HStack {
+                Spacer()
+                Button(L10n.text(.appsClearAll, lang), role: .destructive) {
+                    showClearDenylistConfirm = true
+                }
+                .disabled(model.isBusy || model.denylistEntries.isEmpty)
             }
         } header: {
             Text(L10n.text(.appsDenylist, lang))
@@ -225,31 +200,29 @@ private struct AppTuningProfileRow: View {
                     Text(profile.displayName)
                         .fontWeight(.medium)
                     Text(profile.id)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundColor(.secondary)
+                        .font(.system(.callout, design: .monospaced))
+                        .foregroundStyle(.secondary)
                     if let path = profile.appPath, !path.isEmpty {
                         Text(path)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                 }
                 Spacer()
+                Button(L10n.text(.appsDeleteProfile, lang), role: .destructive) {
+                    onRequestDelete()
+                }
+                .buttonStyle(.borderless)
+                .disabled(disabled)
+
                 Button {
                     onLaunch()
                 } label: {
                     Label(L10n.text(.appsLaunch, lang), systemImage: "play.fill")
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(disabled)
-
-                Button(L10n.text(.appsDeleteProfile, lang), role: .destructive) {
-                    onRequestDelete()
-                }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
                 .disabled(disabled)
             }
 
@@ -279,6 +252,7 @@ private struct AppTuningProfileRow: View {
                     }
                 }
                 .disabled(disabled)
+                .help(L10n.text(.appsAfmfNote, lang))
 
                 Toggle(L10n.text(.appsAdaptiveGuard, lang), isOn: Binding(
                     get: { profile.afmfStrict },
@@ -289,8 +263,8 @@ private struct AppTuningProfileRow: View {
                     }
                 ))
                 .disabled(disabled || !profile.experimentalAFMF)
+                .help(L10n.text(.appsAdaptiveGuardNote, lang))
             }
-            .help(L10n.text(.appsAfmfNote, lang))
 
             HStack(spacing: 16) {
                 Toggle(L10n.text(.appsGameMode, lang), isOn: Binding(
@@ -302,6 +276,7 @@ private struct AppTuningProfileRow: View {
                     }
                 ))
                 .disabled(disabled)
+                .help(L10n.text(.appsGameModeNote, lang))
 
                 Picker(L10n.text(.appsFrameRateCap, lang), selection: Binding<Int>(
                     get: { AppColdCacheConfig.normalizeFpsCap(profile.fpsCap) ?? 0 },
@@ -318,8 +293,8 @@ private struct AppTuningProfileRow: View {
                 }
                 .frame(maxWidth: 230)
                 .disabled(disabled)
+                .help(L10n.text(.appsFrameRateCapNote, lang))
             }
-            .help(L10n.text(.appsGameModeNote, lang))
 
             DisclosureGroup(L10n.text(.appsTroubleshooting, lang)) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -348,11 +323,9 @@ private struct AppTuningProfileRow: View {
                         }
                     ))
                 }
-                .font(.caption)
                 .padding(.top, 4)
                 .disabled(disabled)
             }
-            .font(.caption)
         }
         .padding(.vertical, 4)
     }

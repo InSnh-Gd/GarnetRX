@@ -12,31 +12,29 @@ import GarnetCore
 struct DiagnosticsRecoveryView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var showActivityLog = false
+    @State private var showAuxKCRecovery = false
 
     private var lang: ResolvedAppLanguage { model.resolvedLanguage }
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(title: L10n.text(.diagTitle, lang)) {
-                Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
-                    .disabled(model.isBusy)
-            }
-            Divider()
-
             if let st = model.runtimeStatus, st.bootWatchdog.state == .parked {
                 BootWatchdogParkedBanner(model: model, status: st.bootWatchdog)
             }
 
             Form {
                 watchdogSection
-                auxKCSection
                 exportSection
+                auxKCSection
                 activityLogSection
             }
             .formStyle(.grouped)
             .onAppear {
                 if !model.actionLog.isEmpty {
                     showActivityLog = true
+                }
+                if model.selectedInstallMode == .auxkc {
+                    showAuxKCRecovery = true
                 }
             }
             .onChange(of: model.actionLog) {
@@ -49,12 +47,18 @@ struct DiagnosticsRecoveryView: View {
 
     // MARK: - Watchdog
 
+    /// The reset button is the primary action only when the watchdog has something to clear.
+    private var watchdogNeedsReset: Bool {
+        guard let st = model.runtimeStatus else { return false }
+        return st.bootWatchdog.state == .parked || st.bootWatchdog.failCount > 0
+    }
+
     private var watchdogSection: some View {
         Section {
             if let st = model.runtimeStatus {
                 LabeledContent(L10n.text(.diagWatchdogState, lang)) {
                     Text(watchdogLabel(st.bootWatchdog.state))
-                        .foregroundColor(watchdogColor(st.bootWatchdog.state))
+                        .foregroundStyle(watchdogColor(st.bootWatchdog.state))
                 }
                 LabeledContent(L10n.text(.diagWatchdogFailCount, lang)) {
                     Text("\(st.bootWatchdog.failCount)")
@@ -62,26 +66,31 @@ struct DiagnosticsRecoveryView: View {
             }
 
             HStack(spacing: 10) {
-                Button {
-                    model.resetBootWatchdog()
-                } label: {
-                    Label(L10n.text(.diagResetWatchdog, lang), systemImage: "arrow.clockwise.circle.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(model.isBusy)
-
                 if model.isBusy {
                     ProgressView().controlSize(.small)
                 }
                 Spacer()
+                if watchdogNeedsReset {
+                    resetWatchdogButton
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    resetWatchdogButton
+                }
             }
-
-            Text(L10n.text(.diagResetWatchdogNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
         } header: {
             Text(L10n.text(.diagWatchdogSection, lang))
+        } footer: {
+            Text(L10n.text(.diagResetWatchdogNote, lang))
         }
+    }
+
+    private var resetWatchdogButton: some View {
+        Button {
+            model.resetBootWatchdog()
+        } label: {
+            Label(L10n.text(.diagResetWatchdog, lang), systemImage: "arrow.clockwise.circle.fill")
+        }
+        .disabled(model.isBusy)
     }
 
     private func watchdogLabel(_ state: BootWatchdogState) -> String {
@@ -107,33 +116,31 @@ struct DiagnosticsRecoveryView: View {
 
     private var auxKCSection: some View {
         Section {
-            Text(L10n.text(.diagAuxKCNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
+            DisclosureGroup(L10n.text(.diagAuxKCSection, lang), isExpanded: $showAuxKCRecovery) {
+                Text(L10n.text(.diagAuxKCNote, lang))
+                    .foregroundStyle(.secondary)
 
-            HStack(spacing: 12) {
-                Button {
-                    model.runRebuildAux(dryRun: true)
-                } label: {
-                    Label(L10n.text(.diagCheckLayout, lang), systemImage: "checkmark.shield")
-                }
-                .disabled(model.isBusy)
+                HStack(spacing: 10) {
+                    if model.isBusy {
+                        ProgressView().controlSize(.small)
+                    }
+                    Spacer()
+                    Button {
+                        model.runRebuildAux(dryRun: true)
+                    } label: {
+                        Label(L10n.text(.diagCheckLayout, lang), systemImage: "checkmark.shield")
+                    }
+                    .disabled(model.isBusy)
 
-                Button {
-                    model.runRebuildAux(dryRun: false)
-                } label: {
-                    Label(L10n.text(.diagRebuildAux, lang), systemImage: "arrow.triangle.2.circlepath")
+                    Button {
+                        model.runRebuildAux(dryRun: false)
+                    } label: {
+                        Label(L10n.text(.diagRebuildAux, lang), systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.isBusy)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(model.isBusy)
-
-                if model.isBusy {
-                    ProgressView().controlSize(.small)
-                }
-                Spacer()
             }
-        } header: {
-            Text(L10n.text(.diagAuxKCSection, lang))
         }
     }
 
@@ -141,11 +148,20 @@ struct DiagnosticsRecoveryView: View {
 
     private var exportSection: some View {
         Section {
-            Text(L10n.text(.diagExportNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
+            HStack(spacing: 10) {
+                StatusMessage(text: model.diagExportMessage, failed: model.diagExportFailed, inProgress: model.isExportingDiag)
+                Spacer()
+                if let exportedURL = model.lastExportedDiagURL {
+                    Button(L10n.text(.commonRevealInFinder, lang)) {
+                        NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
+                    }
+                }
 
-            HStack(spacing: 12) {
+                Button(L10n.text(.diagSaveAs, lang)) {
+                    exportDiagnostics()
+                }
+                .disabled(model.isExportingDiag)
+
                 Button {
                     model.exportDiagnosticsOneClick()
                 } label: {
@@ -153,46 +169,19 @@ struct DiagnosticsRecoveryView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(model.isExportingDiag)
-
-                Button(L10n.text(.diagSaveAs, lang)) {
-                    exportDiagnostics()
-                }
-                .disabled(model.isExportingDiag)
-
-                if let exportedURL = model.lastExportedDiagURL {
-                    Button(L10n.text(.commonRevealInFinder, lang)) {
-                        NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
-                    }
-                }
-
-                if model.isExportingDiag {
-                    ProgressView().controlSize(.small)
-                }
-                Spacer()
-            }
-
-            if !model.diagExportMessage.isEmpty {
-                Text(model.diagExportMessage)
-                    .font(.caption)
-                    .foregroundColor(model.diagExportFailed ? .red : .green)
-                    .textSelection(.enabled)
             }
         } header: {
             Text(L10n.text(.diagExportSection, lang))
+        } footer: {
+            Text(L10n.text(.diagExportNote, lang))
         }
     }
 
     private var activityLogSection: some View {
         Section {
             DisclosureGroup(L10n.text(.diagActivityLog, lang), isExpanded: $showActivityLog) {
-                ScrollView {
-                    Text(model.actionLog.isEmpty ? L10n.text(.instNoActions, lang) : model.actionLog)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(height: 200)
-                .padding(.top, 4)
+                ActivityLogView(log: model.actionLog, emptyText: L10n.text(.instNoActions, lang), height: 220)
+                    .padding(.top, 4)
             }
         }
     }

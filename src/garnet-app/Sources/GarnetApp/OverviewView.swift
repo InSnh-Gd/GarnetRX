@@ -18,12 +18,6 @@ struct OverviewView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PageHeader(title: L10n.text(.ovTitle, lang)) {
-                Button(L10n.text(.commonRefresh, lang)) { model.refreshAll() }
-                    .disabled(model.isBusy)
-            }
-            Divider()
-
             if let st = model.runtimeStatus, st.bootWatchdog.state == .parked {
                 BootWatchdogParkedBanner(model: model, status: st.bootWatchdog)
             }
@@ -62,56 +56,43 @@ struct OverviewView: View {
                     HStack(spacing: 6) {
                         Text(driverLabel(st))
                             .fontWeight(.medium)
-                            .foregroundColor(driverColor(st))
+                            .foregroundStyle(driverColor(st))
                         if st.runningKextVersionMismatch {
-                            Badge(text: L10n.text(.ovUpdateNeeded, lang), color: .orange)
+                            Badge(text: L10n.text(.ovUpdateNeeded, lang), color: .orange, systemImage: "exclamationmark.triangle.fill")
                         }
                     }
                 }
                 LabeledContent(L10n.text(.ovDisplays, lang)) {
                     Text(displayLabel(st))
-                        .foregroundColor(multiDisplayColor(st.multiDisplay.badge))
+                        .foregroundStyle(multiDisplayColor(st.multiDisplay.badge))
                 }
                 LabeledContent(L10n.text(.ovThermalFan, lang)) {
                     Text(thermalLabel(st))
-                        .foregroundColor(st.thermalStatus != nil || st.fanStatus != nil ? .primary : .secondary)
+                        .foregroundStyle(st.thermalStatus != nil || st.fanStatus != nil ? Color.primary : Color.secondary)
                 }
                 LabeledContent(L10n.text(.ovSecurity, lang)) {
                     Text(securityLabel(st))
-                        .foregroundColor(securityColor(st))
+                        .foregroundStyle(securityColor(st))
                 }
                 LabeledContent(L10n.text(.ovHardwareVideo, lang)) {
-                    HStack(spacing: 8) {
-                        Text(activeVideoReport.summary)
-                            .foregroundColor(videoSummaryColor(activeVideoReport))
-                        if st.mediaExtension.needsUserAction {
-                            Button(L10n.text(.ovOpenExtensions, lang)) {
-                                model.openMediaExtensionSettings()
-                            }
-                            .buttonStyle(.link)
-                            .font(.caption)
-                        }
-                    }
+                    Text(activeVideoReport.summary)
+                        .foregroundStyle(videoSummaryColor(activeVideoReport))
                 }
 
                 if let recNotice = st.recoveryCompleteNotice {
-                    Label {
-                        Text(L10n.format(.ovSafeBootRecovered, lang, recNotice.replacingOccurrences(of: "\\n", with: " · ")))
-                            .font(.caption)
-                    } icon: {
-                        Image(systemName: "arrow.uturn.backward.circle.fill")
-                    }
-                    .foregroundColor(.blue)
+                    Label(
+                        L10n.format(.ovSafeBootRecovered, lang, recNotice.replacingOccurrences(of: "\\n", with: " · ")),
+                        systemImage: "arrow.uturn.backward.circle.fill"
+                    )
+                    .font(.callout)
+                    .foregroundStyle(.blue)
                 }
 
                 if st.smuTelemetryState == .unverified {
-                    Label {
-                        Text(smuWarning(st))
-                            .font(.caption)
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                    }
-                    .foregroundColor(st.smuMetricsPlausible == false ? .red : .orange)
+                    Label(smuWarning(st), systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(st.smuMetricsPlausible == false ? Color.red : Color.orange)
+                        .help(L10n.text(.ovSmuWarningHelp, lang))
                 }
 
                 if st.mediaExtension.needsUserAction {
@@ -119,15 +100,13 @@ struct OverviewView: View {
                 }
 
                 DisclosureGroup(L10n.text(.ovTechnicalDetails, lang), isExpanded: $showTechnicalDetails) {
-                    technicalDetailsGrid(st)
-                        .padding(.top, 6)
+                    technicalDetails(st)
                 }
             } else {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(L10n.text(.ovCollecting, lang))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -136,26 +115,24 @@ struct OverviewView: View {
     @ViewBuilder
     private func hardwareVideoSection(_ report: HardwareVideoSelfcheckReport) -> some View {
         Section {
-            HStack(spacing: 10) {
-                Text(report.summary)
-                    .font(.caption).bold()
-                    .foregroundColor(videoSummaryColor(report))
-                Spacer()
-                if model.isRunningVideoSelfcheck {
-                    ProgressView().controlSize(.small)
+            LabeledContent(L10n.text(.ovVideoSelfcheck, lang)) {
+                HStack(spacing: 8) {
+                    if model.isRunningVideoSelfcheck {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button {
+                        model.runHardwareVideoSelfcheck()
+                    } label: {
+                        Label(L10n.text(.ovRunVideoCheck, lang), systemImage: "play.rectangle")
+                    }
+                    .disabled(model.isBusy || model.isRunningVideoSelfcheck)
                 }
-                Button {
-                    model.runHardwareVideoSelfcheck()
-                } label: {
-                    Label(L10n.text(.ovRunVideoCheck, lang), systemImage: "play.rectangle")
-                }
-                .disabled(model.isBusy || model.isRunningVideoSelfcheck)
             }
 
             ForEach(report.remedies, id: \.self) { remedy in
-                Text(remedy)
-                    .font(.caption)
-                    .foregroundColor(.orange)
+                Label(remedy, systemImage: "wrench.and.screwdriver")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
             }
 
             DisclosureGroup(
@@ -165,18 +142,16 @@ struct OverviewView: View {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
                     ForEach(report.checks) { item in
                         GridRow {
-                            Text(videoStatusBadge(item.status))
-                                .font(.system(.caption2, design: .monospaced)).bold()
-                                .foregroundColor(videoStatusColor(item.status))
-                            Text(item.name).bold()
+                            Badge(text: videoStatusBadge(item.status), color: videoStatusColor(item.status))
+                            Text(item.name).fontWeight(.medium)
                             Text(item.detail)
-                                .foregroundColor(.secondary)
+                                .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                         }
                     }
                 }
-                .font(.caption)
-                .padding(.top, 6)
+                .font(.callout)
+                .padding(.top, 4)
             }
         } header: {
             Text(L10n.text(.ovHardwareVideo, lang))
@@ -186,89 +161,74 @@ struct OverviewView: View {
     @ViewBuilder
     private func powerManagementSection(_ st: RuntimeStatusReport) -> some View {
         Section {
-            HStack(spacing: 12) {
-                Label(L10n.format(.ovIdleSleepBadge, lang, powerBadgeLabel(st.powerFeatures.gfxOffBadge)), systemImage: "moon.zzz")
-                    .font(.caption)
-                    .foregroundColor(powerBadgeColor(st.powerFeatures.gfxOffBadge))
-                Text("·")
-                    .foregroundColor(.secondary)
-                Label(L10n.format(.ovDisplayFirmwareBadge, lang, powerBadgeLabel(st.powerFeatures.dalDmubBadge)), systemImage: "display")
-                    .font(.caption)
-                    .foregroundColor(powerBadgeColor(st.powerFeatures.dalDmubBadge))
-                Spacer()
+            powerRow(L10n.text(.ovGfxOff, lang), badge: st.powerFeatures.gfxOffBadge, hint: gfxOffHint(st.powerFeatures.gfxOffBadge))
+            powerRow(L10n.text(.ovDmub, lang), badge: st.powerFeatures.dalDmubBadge, hint: dmubHint(st.powerFeatures.dalDmubBadge))
+            powerRow(L10n.text(.ovSubVP, lang), badge: st.powerFeatures.subVPBadge, hint: subVPHint(st.powerFeatures.subVPBadge))
+            if st.s3Telemetry.isAvailable {
+                powerRow(
+                    L10n.text(.ovS3, lang),
+                    badge: st.s3Telemetry.badge,
+                    hint: s3Hint(st.s3Telemetry),
+                    forceAlert: st.s3Telemetry.isQuarantined || st.s3Telemetry.isRefused
+                )
+            }
+            if st.runPmTelemetry.isAvailable {
+                powerRow(
+                    L10n.text(.ovRunPM, lang),
+                    badge: st.runPmTelemetry.badge,
+                    hint: runPmHint(st.runPmTelemetry),
+                    forceAlert: st.runPmTelemetry.isQuarantined
+                )
             }
 
             DisclosureGroup(L10n.text(.ovPowerDetails, lang), isExpanded: $showPowerDetails) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                        GridRow {
-                            Text(L10n.text(.ovGfxOff, lang)).bold()
-                            Text(powerBadgeLabel(st.powerFeatures.gfxOffBadge))
-                                .foregroundColor(powerBadgeColor(st.powerFeatures.gfxOffBadge))
-                            Text(gfxOffHint(st.powerFeatures.gfxOffBadge))
-                                .foregroundColor(.secondary)
-                        }
-                        GridRow {
-                            Text(L10n.text(.ovDmub, lang)).bold()
-                            Text(powerBadgeLabel(st.powerFeatures.dalDmubBadge))
-                                .foregroundColor(powerBadgeColor(st.powerFeatures.dalDmubBadge))
-                            Text(dmubHint(st.powerFeatures.dalDmubBadge))
-                                .foregroundColor(.secondary)
-                        }
-                        GridRow {
-                            Text(L10n.text(.ovSubVP, lang)).bold()
-                            Text(powerBadgeLabel(st.powerFeatures.subVPBadge))
-                                .foregroundColor(powerBadgeColor(st.powerFeatures.subVPBadge))
-                            Text(subVPHint(st.powerFeatures.subVPBadge))
-                                .foregroundColor(.secondary)
-                        }
-                        if st.s3Telemetry.isAvailable {
-                            GridRow {
-                                Text(L10n.text(.ovS3, lang)).bold()
-                                Text(powerBadgeLabel(st.s3Telemetry.badge))
-                                    .foregroundColor(powerBadgeColor(st.s3Telemetry.badge))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(st.s3Telemetry.summary)
-                                        .font(.system(.caption, design: .monospaced))
-                                    Text(s3Hint(st.s3Telemetry))
-                                        .foregroundColor(.secondary)
-                                }
-                            }
-                        }
-                        if st.runPmTelemetry.isAvailable {
-                            GridRow {
-                                Text(L10n.text(.ovRunPM, lang)).bold()
-                                Text(powerBadgeLabel(st.runPmTelemetry.badge))
-                                    .foregroundColor(powerBadgeColor(st.runPmTelemetry.badge))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(st.runPmTelemetry.summary)
-                                        .font(.system(.caption, design: .monospaced))
-                                    Text(runPmHint(st.runPmTelemetry))
-                                        .foregroundColor(.secondary)
-                                }
-                            }
-                        }
-                        if let pat = st.patStatus {
-                            GridRow {
-                                Text(L10n.text(.ovPat, lang)).bold()
-                                Text(pat)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .gridCellColumns(2)
-                            }
-                        }
-                    }
-                    .font(.caption)
-
-                    if let fams2 = st.powerFeatures.dalDmubFams2Ver {
-                        Text(L10n.format(.ovFams2Version, lang, fams2))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                if st.s3Telemetry.isAvailable {
+                    LabeledContent(L10n.text(.ovS3, lang)) {
+                        Text(st.s3Telemetry.summary)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
                     }
                 }
-                .padding(.top, 6)
+                if st.runPmTelemetry.isAvailable {
+                    LabeledContent(L10n.text(.ovRunPM, lang)) {
+                        Text(st.runPmTelemetry.summary)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+                if let pat = st.patStatus {
+                    LabeledContent(L10n.text(.ovPat, lang)) {
+                        Text(pat)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                    .help(L10n.text(.ovPatNote, lang))
+                }
+                if let fams2 = st.powerFeatures.dalDmubFams2Ver {
+                    LabeledContent(L10n.text(.ovFams2Version, lang)) {
+                        Text(fams2)
+                            .font(.system(.callout, design: .monospaced))
+                    }
+                }
             }
         } header: {
             Text(L10n.text(.ovPowerManagement, lang))
+        }
+    }
+
+    /// Status in the row, explanation in the tooltip; alert states also print the hint inline
+    /// because it carries the recovery step.
+    @ViewBuilder
+    private func powerRow(_ title: String, badge: String, hint: String, forceAlert: Bool = false) -> some View {
+        LabeledContent(title) {
+            Text(powerBadgeLabel(badge))
+                .foregroundStyle(powerBadgeColor(badge))
+        }
+        .help(hint)
+        if forceAlert || isPowerAlert(badge) {
+            Label(hint, systemImage: "exclamationmark.triangle.fill")
+                .font(.callout)
+                .foregroundStyle(.orange)
         }
     }
 
@@ -276,157 +236,186 @@ struct OverviewView: View {
         let summary = bs.mismatchedLoadedKexts.isEmpty
             ? "Garnet.kext"
             : bs.mismatchedLoadedKexts.joined(separator: ", ")
-        return HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundColor(.orange)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L10n.text(.ovMismatchTitle, lang))
-                    .font(.subheadline).bold()
-                Text(
-                    model.selectedInstallMode == .bootkc
-                        ? L10n.format(.ovMismatchBootKC, lang, summary)
-                        : L10n.format(.ovMismatchAux, lang, summary)
-                )
-                .font(.caption)
-            }
-            Spacer()
+        return GarnetCallout(
+            kind: .warning,
+            title: L10n.text(.ovMismatchTitle, lang),
+            message: model.selectedInstallMode == .bootkc
+                ? L10n.format(.ovMismatchBootKC, lang, summary)
+                : L10n.format(.ovMismatchAux, lang, summary)
+        ) {
             Button(model.selectedInstallMode == .bootkc ? L10n.text(.ovOpenOpenCore, lang) : L10n.text(.ovOpenInstall, lang)) {
                 model.selectedSection = (model.selectedInstallMode == .bootkc) ? .opencore : .install
             }
             .controlSize(.small)
         }
-        .padding(12)
-        .background(Color.orange.opacity(0.12))
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
     }
 
-    // MARK: - Technical grid
+    // MARK: - Technical details
+
+    private struct TechRow: Identifiable {
+        var id: String { label }
+        let label: String
+        let value: String
+        var color: Color = .primary
+        var monospaced: Bool = false
+    }
+
+    private struct TechGroup: Identifiable {
+        var id: String { title }
+        let title: String
+        let rows: [TechRow]
+    }
 
     @ViewBuilder
-    private func technicalDetailsGrid(_ st: RuntimeStatusReport) -> some View {
-        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-            GridRow {
-                Text(L10n.text(.techLblGarnet, lang)).bold()
-                Text(st.driverAttached ? L10n.text(.commonLoaded, lang) : (st.driverLoaded ? L10n.text(.techLoadedParked, lang) : L10n.text(.commonNotLoaded, lang)))
-                    .foregroundColor(st.driverAttached ? .green : (st.driverLoaded ? .orange : .secondary))
-                Text(L10n.text(.techLblAccel, lang)).bold()
-                Text(st.accelLoaded ? L10n.text(.commonLoaded, lang) : L10n.text(.commonNotLoaded, lang))
-                    .foregroundColor(st.accelLoaded ? .green : .secondary)
-            }
-            GridRow {
-                Text(L10n.text(.techLblHdau, lang)).bold()
-                Text(st.hdauLoaded ? (st.hdauState.map { "\(L10n.text(.commonLoaded, lang)) (\($0))" } ?? L10n.text(.commonLoaded, lang)) : L10n.text(.commonNotLoaded, lang))
-                    .foregroundColor(st.hdauLoaded ? .green : .secondary)
-                Text(L10n.text(.techLblSmc, lang)).bold()
-                Text(st.smcLoaded ? L10n.text(.commonLoaded, lang) : L10n.text(.commonNotLoaded, lang))
-                    .foregroundColor(st.smcLoaded ? .green : .secondary)
-            }
-            GridRow {
-                Text(L10n.text(.techLblPciBar, lang)).bold()
-                Text(st.pciBarCompatLoaded ? "\(L10n.text(.commonLoaded, lang)) (\(st.iopciCompatMatchMode ?? "?"))" : L10n.text(.commonNotLoaded, lang))
-                Text(L10n.text(.techLblIopciUuid, lang)).bold()
-                Text(st.iopciCompatUUID ?? L10n.text(.commonNotApplicable, lang))
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-            }
-            GridRow {
-                Text(L10n.text(.techLblBar0, lang)).bold()
-                Text(st.bar0CurrentMB.map { "\($0) MB" } ?? L10n.text(.commonUnknown, lang))
-                Text(L10n.text(.techLblDisplay, lang)).bold()
-                Text(st.displayPrimaryStatus ?? L10n.text(.commonUnknown, lang))
-            }
-            GridRow {
-                Text(L10n.text(.techLblIommu, lang)).bold()
-                Text(st.iommuSummary)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(st.iommuStatus == "refused-killswitch" ? .orange : (st.iommuActive == true ? .green : .secondary))
-                    .gridCellColumns(3)
-            }
-            GridRow {
-                Text(L10n.text(.techLblMultiDisplay, lang)).bold()
-                Text(st.multiDisplay.summary)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(multiDisplayColor(st.multiDisplay.badge))
-                    .gridCellColumns(3)
-            }
-            GridRow {
-                Text(L10n.text(.techLblInstalledPayload, lang)).bold()
-                Text(st.installedVersion ?? L10n.text(.commonNone, lang))
-                Text(L10n.text(.techLblVulkanIcd, lang)).bold()
-                Text(st.vulkanInstalled ? L10n.text(.commonInstalled, lang) : L10n.text(.commonNotInstalled, lang))
-            }
-            if let runningVer = st.loadedDriverVersion {
-                GridRow {
-                    Text(L10n.text(.techLblRunningKext, lang)).bold()
-                    Text(st.loadedDriverBuild.map { L10n.format(.techRunningBuild, lang, runningVer, $0) } ?? runningVer)
-                        .foregroundColor(st.runningKextVersionMismatch ? .orange : .green)
-                        .gridCellColumns(3)
+    private func technicalDetails(_ st: RuntimeStatusReport) -> some View {
+        let groups = technicalGroups(st)
+        ForEach(groups) { group in
+            Text(group.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.top, 4)
+            ForEach(group.rows) { row in
+                LabeledContent(row.label) {
+                    Text(row.value)
+                        .font(row.monospaced ? .system(.callout, design: .monospaced) : .callout)
+                        .foregroundStyle(row.color)
+                        .textSelection(.enabled)
                 }
-                if st.runningKextVersionMismatch {
-                    GridRow {
-                        Text(L10n.text(.techLblVersionMismatch, lang)).bold()
-                        Text(L10n.format(.techMismatchDetail, lang, runningVer, st.installedVersion ?? L10n.text(.commonNone, lang)))
-                            .foregroundColor(.orange)
-                            .gridCellColumns(3)
-                    }
-                }
-            }
-            GridRow {
-                Text(L10n.text(.techLblVideoToolbox, lang)).bold()
-                Text(st.videoToolboxBridgeInstalled ? L10n.text(.commonInstalled, lang) : L10n.text(.commonNotInstalled, lang))
-                    .foregroundColor(st.videoToolboxBridgeInstalled ? .green : .secondary)
-                Text(L10n.text(.techLblVtLauncher, lang)).bold()
-                Text(st.videoToolboxBridgeInstalled ? "garnetctl vt-run -- <cmd>" : L10n.text(.commonNotApplicable, lang))
-                    .font(.system(.caption, design: .monospaced))
-            }
-            GridRow {
-                Text(L10n.text(.techLblVaDriver, lang)).bold()
-                Text(st.vaDriverInstalled ? L10n.text(.commonInstalled, lang) : L10n.text(.commonNotInstalled, lang))
-                    .foregroundColor(st.vaDriverInstalled ? .green : .secondary)
-                Text("MediaExtension:").bold()
-                Text(mediaExtensionLabel(st.mediaExtension))
-                    .foregroundColor(mediaExtensionColor(st.mediaExtension))
-            }
-            if let thermal = st.thermalStatus {
-                GridRow {
-                    Text(L10n.text(.techLblThermal, lang)).bold()
-                    Text(thermal)
-                        .font(.system(.caption, design: .monospaced))
-                        .gridCellColumns(3)
-                }
-            }
-            GridRow {
-                Text(L10n.text(.techLblSmuTelemetry, lang)).bold()
-                Text(smuTelemetryLabel(st))
-                    .foregroundColor(smuTelemetryColor(st))
-                Text(L10n.text(.techLblSmuDriverIf, lang)).bold()
-                Text(st.smuDriverIfVersion ?? L10n.text(.commonNotApplicable, lang))
-                    .font(.system(.caption, design: .monospaced))
-            }
-            GridRow {
-                Text(L10n.text(.techLblAmfiTrust, lang)).bold()
-                Text(L10n.amfiState(st.securityPosture.amfiState, lang))
-                    .foregroundColor(st.securityPosture.amfiState == .enabledViaAMFIAnchor ? .green : (st.amfiDisabledByBootArg ? .secondary : .orange))
-                Text(L10n.text(.techLblAmfiAnchorStatus, lang)).bold()
-                Text(st.amfiAnchorInstallStatus.map { "InstallStatus=\($0)" } ?? (st.amfiAnchorLoaded ? L10n.text(.techPresent, lang) : L10n.text(.commonNotLoaded, lang)))
-                    .font(.system(.caption, design: .monospaced))
-            }
-            GridRow {
-                Text(L10n.text(.techLblAuthenticatedRoot, lang)).bold()
-                Text(L10n.authenticatedRoot(st.securityPosture.authenticatedRootState, lang))
-                    .foregroundColor(authenticatedRootColor(st.securityPosture.authenticatedRootState))
-                Text(L10n.text(.techLblSipPolicy, lang)).bold()
-                Text(L10n.sipState(st.securityPosture.sipKextFsState, csrHex: st.securityPosture.csrActiveConfigHex, lang))
-                    .font(.system(.caption, design: .monospaced))
-            }
-            GridRow {
-                Text(L10n.text(.techLblWatchdog, lang)).bold()
-                Text(watchdogLabel(st.bootWatchdog))
-                    .foregroundColor(watchdogColor(st.bootWatchdog))
-                Text(L10n.text(.techLblFailedBootCount, lang)).bold()
-                Text("\(st.bootWatchdog.failCount)")
             }
         }
-        .font(.caption)
+        HStack {
+            Spacer()
+            Button {
+                let text = groups.map { group in
+                    ([group.title] + group.rows.map { "\($0.label): \($0.value)" }).joined(separator: "\n")
+                }.joined(separator: "\n\n")
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            } label: {
+                Label(L10n.text(.ovCopyTechDetails, lang), systemImage: "doc.on.doc")
+            }
+            .controlSize(.small)
+        }
+    }
+
+    private func technicalGroups(_ st: RuntimeStatusReport) -> [TechGroup] {
+        let loaded = L10n.text(.commonLoaded, lang)
+        let notLoaded = L10n.text(.commonNotLoaded, lang)
+        let installed = L10n.text(.commonInstalled, lang)
+        let notInstalled = L10n.text(.commonNotInstalled, lang)
+        let na = L10n.text(.commonNotApplicable, lang)
+
+        var components: [TechRow] = [
+            TechRow(
+                label: L10n.text(.techLblGarnet, lang),
+                value: st.driverAttached ? loaded : (st.driverLoaded ? L10n.text(.techLoadedParked, lang) : notLoaded),
+                color: st.driverAttached ? .green : (st.driverLoaded ? .orange : .secondary)
+            ),
+            TechRow(label: L10n.text(.techLblAccel, lang), value: st.accelLoaded ? loaded : notLoaded, color: st.accelLoaded ? .green : .secondary),
+            TechRow(
+                label: L10n.text(.techLblHdau, lang),
+                value: st.hdauLoaded ? (st.hdauState.map { "\(loaded) (\($0))" } ?? loaded) : notLoaded,
+                color: st.hdauLoaded ? .green : .secondary
+            ),
+            TechRow(label: L10n.text(.techLblSmc, lang), value: st.smcLoaded ? loaded : notLoaded, color: st.smcLoaded ? .green : .secondary),
+            TechRow(label: L10n.text(.techLblPciBar, lang), value: st.pciBarCompatLoaded ? "\(loaded) (\(st.iopciCompatMatchMode ?? "?"))" : notLoaded),
+            TechRow(label: L10n.text(.techLblIopciUuid, lang), value: st.iopciCompatUUID ?? na, monospaced: true),
+            TechRow(label: L10n.text(.techLblInstalledPayload, lang), value: st.installedVersion ?? L10n.text(.commonNone, lang)),
+        ]
+        if let runningVer = st.loadedDriverVersion {
+            components.append(TechRow(
+                label: L10n.text(.techLblRunningKext, lang),
+                value: st.loadedDriverBuild.map { L10n.format(.techRunningBuild, lang, runningVer, $0) } ?? runningVer,
+                color: st.runningKextVersionMismatch ? .orange : .green
+            ))
+            if st.runningKextVersionMismatch {
+                components.append(TechRow(
+                    label: L10n.text(.techLblVersionMismatch, lang),
+                    value: L10n.format(.techMismatchDetail, lang, runningVer, st.installedVersion ?? L10n.text(.commonNone, lang)),
+                    color: .orange
+                ))
+            }
+        }
+
+        var display: [TechRow] = [
+            TechRow(label: L10n.text(.techLblBar0, lang), value: st.bar0CurrentMB.map { "\($0) MB" } ?? L10n.text(.commonUnknown, lang)),
+            TechRow(label: L10n.text(.techLblDisplay, lang), value: st.displayPrimaryStatus ?? L10n.text(.commonUnknown, lang)),
+            TechRow(
+                label: L10n.text(.techLblMultiDisplay, lang),
+                value: st.multiDisplay.summary,
+                color: multiDisplayColor(st.multiDisplay.badge),
+                monospaced: true
+            ),
+            TechRow(
+                label: L10n.text(.techLblIommu, lang),
+                value: st.iommuSummary,
+                color: st.iommuStatus == "refused-killswitch" ? .orange : (st.iommuActive == true ? .green : .secondary),
+                monospaced: true
+            ),
+        ]
+        if let thermal = st.thermalStatus {
+            display.append(TechRow(label: L10n.text(.techLblThermal, lang), value: thermal, monospaced: true))
+        }
+        display.append(TechRow(label: L10n.text(.techLblSmuTelemetry, lang), value: smuTelemetryLabel(st), color: smuTelemetryColor(st)))
+        display.append(TechRow(label: L10n.text(.techLblSmuDriverIf, lang), value: st.smuDriverIfVersion ?? na, monospaced: true))
+
+        let video: [TechRow] = [
+            TechRow(label: L10n.text(.techLblVulkanIcd, lang), value: st.vulkanInstalled ? installed : notInstalled),
+            TechRow(
+                label: L10n.text(.techLblVideoToolbox, lang),
+                value: st.videoToolboxBridgeInstalled ? installed : notInstalled,
+                color: st.videoToolboxBridgeInstalled ? .green : .secondary
+            ),
+            TechRow(
+                label: L10n.text(.techLblVtLauncher, lang),
+                value: st.videoToolboxBridgeInstalled ? "garnetctl vt-run -- <cmd>" : na,
+                monospaced: true
+            ),
+            TechRow(
+                label: L10n.text(.techLblVaDriver, lang),
+                value: st.vaDriverInstalled ? installed : notInstalled,
+                color: st.vaDriverInstalled ? .green : .secondary
+            ),
+            TechRow(
+                label: L10n.text(.techLblMediaExtension, lang),
+                value: mediaExtensionLabel(st.mediaExtension),
+                color: mediaExtensionColor(st.mediaExtension)
+            ),
+        ]
+
+        let security: [TechRow] = [
+            TechRow(
+                label: L10n.text(.techLblAmfiTrust, lang),
+                value: L10n.amfiState(st.securityPosture.amfiState, lang),
+                color: st.securityPosture.amfiState == .enabledViaAMFIAnchor ? .green : (st.amfiDisabledByBootArg ? .secondary : .orange)
+            ),
+            TechRow(
+                label: L10n.text(.techLblAmfiAnchorStatus, lang),
+                value: st.amfiAnchorInstallStatus.map { "InstallStatus=\($0)" } ?? (st.amfiAnchorLoaded ? L10n.text(.techPresent, lang) : notLoaded),
+                monospaced: true
+            ),
+            TechRow(
+                label: L10n.text(.techLblAuthenticatedRoot, lang),
+                value: L10n.authenticatedRoot(st.securityPosture.authenticatedRootState, lang),
+                color: authenticatedRootColor(st.securityPosture.authenticatedRootState)
+            ),
+            TechRow(
+                label: L10n.text(.techLblSipPolicy, lang),
+                value: L10n.sipState(st.securityPosture.sipKextFsState, csrHex: st.securityPosture.csrActiveConfigHex, lang),
+                monospaced: true
+            ),
+            TechRow(label: L10n.text(.techLblWatchdog, lang), value: watchdogLabel(st.bootWatchdog), color: watchdogColor(st.bootWatchdog)),
+            TechRow(label: L10n.text(.techLblFailedBootCount, lang), value: "\(st.bootWatchdog.failCount)"),
+        ]
+
+        return [
+            TechGroup(title: L10n.text(.techGroupComponents, lang), rows: components),
+            TechGroup(title: L10n.text(.techGroupDisplay, lang), rows: display),
+            TechGroup(title: L10n.text(.techGroupVideo, lang), rows: video),
+            TechGroup(title: L10n.text(.techGroupSecurity, lang), rows: security),
+        ]
     }
 
     // MARK: - Derived labels
@@ -444,6 +433,10 @@ struct OverviewView: View {
         if powerAlert {
             showPowerDetails = true
         }
+    }
+
+    private func isPowerAlert(_ badge: String) -> Bool {
+        badge == "Faulted" || badge == "Refused" || badge == "Quarantined"
     }
 
     private func driverLabel(_ st: RuntimeStatusReport) -> String {
@@ -656,48 +649,143 @@ struct OverviewView: View {
     }
 }
 
-/// Shared page header: title, optional subtitle, trailing actions.
-struct PageHeader<Actions: View>: View {
+// MARK: - Shared components
+
+/// Meaning of a `GarnetCallout`. Each kind has one tint and one symbol across every page.
+enum GarnetCalloutKind {
+    /// Blocks the next action until the user fixes something.
+    case blocking
+    /// Needs attention but does not block.
+    case warning
+    /// Neutral information, such as "written, restart to apply".
+    case info
+    /// A completed step that unlocks the next one.
+    case success
+
+    var tint: Color {
+        switch self {
+        case .blocking: return .red
+        case .warning: return .orange
+        case .info: return .blue
+        case .success: return .green
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .blocking: return "xmark.octagon.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .info: return "info.circle.fill"
+        case .success: return "checkmark.circle.fill"
+        }
+    }
+}
+
+/// The one tinted card used for blocking states, warnings, and next steps on every page.
+struct GarnetCallout<Actions: View>: View {
+    let kind: GarnetCalloutKind
     let title: String
-    var subtitle: String? = nil
+    var message: String? = nil
+    var systemImage: String? = nil
     @ViewBuilder var actions: Actions
 
     var body: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.title2).bold()
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            Label(title, systemImage: systemImage ?? kind.symbol)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(kind.tint)
+            if let message, !message.isEmpty {
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if Actions.self != EmptyView.self {
+                HStack(spacing: 8) {
+                    actions
                 }
             }
-            Spacer()
-            actions
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(kind.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
 
-/// Small tinted capsule used for inline state labels.
+extension GarnetCallout where Actions == EmptyView {
+    init(kind: GarnetCalloutKind, title: String, message: String? = nil, systemImage: String? = nil) {
+        self.init(kind: kind, title: title, message: message, systemImage: systemImage) { EmptyView() }
+    }
+}
+
+/// Small tinted label used for inline state, categories, and capabilities.
 struct Badge: View {
     let text: String
     let color: Color
+    var systemImage: String? = nil
 
     var body: some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1)
-            .background(color.opacity(0.18))
-            .foregroundColor(color)
-            .cornerRadius(4)
+        HStack(spacing: 3) {
+            if let systemImage {
+                Image(systemName: systemImage)
+            }
+            Text(text)
+        }
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .foregroundStyle(color)
     }
 }
 
-/// Orange banner shown on any page while the boot watchdog has paused GPU acceleration.
+/// Result line for an action: spinner while running, then a success or failure symbol so the
+/// outcome does not depend on color alone.
+struct StatusMessage: View {
+    let text: String
+    var failed: Bool = false
+    var inProgress: Bool = false
+
+    var body: some View {
+        if !text.isEmpty {
+            if inProgress {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(text)
+                        .foregroundStyle(.secondary)
+                }
+                .font(.callout)
+            } else {
+                Label(text, systemImage: failed ? "xmark.octagon.fill" : "checkmark.circle.fill")
+                    .font(.callout)
+                    .foregroundStyle(failed ? Color.red : Color.green)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+}
+
+/// Scrollable, selectable activity log shared by the Diagnostics page and the Install sheet.
+struct ActivityLogView: View {
+    let log: String
+    let emptyText: String
+    var height: CGFloat = 200
+
+    var body: some View {
+        ScrollView {
+            Text(log.isEmpty ? emptyText : log)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+        }
+        .frame(height: height)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+}
+
+/// Banner shown on any page while the boot watchdog has paused GPU acceleration.
 struct BootWatchdogParkedBanner: View {
     @ObservedObject var model: GarnetAppModel
     let status: BootWatchdogStatus
@@ -705,47 +793,32 @@ struct BootWatchdogParkedBanner: View {
     private var lang: ResolvedAppLanguage { model.resolvedLanguage }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(
-                L10n.text(.diagParkedTitle, lang),
-                systemImage: "exclamationmark.triangle.fill"
-            )
-            .font(.headline)
-            .foregroundColor(.orange)
-
-            Text(L10n.format(.diagParkedBody, lang, status.failCount))
-                .font(.callout)
-
-            HStack(spacing: 10) {
-                Button {
-                    model.resetBootWatchdog()
-                } label: {
-                    Label(L10n.text(.diagParkedReset, lang), systemImage: "arrow.clockwise.circle.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(model.isBusy)
-
-                Button(L10n.text(.diagExportSection, lang)) {
-                    model.exportDiagnosticsOneClick()
-                }
-                .disabled(model.isExportingDiag)
-
-                if model.isBusy {
-                    ProgressView().controlSize(.small)
-                }
+        GarnetCallout(
+            kind: .warning,
+            title: L10n.text(.diagParkedTitle, lang),
+            message: L10n.format(.diagParkedBody, lang, status.failCount)
+        ) {
+            Button {
+                model.resetBootWatchdog()
+            } label: {
+                Label(L10n.text(.diagParkedReset, lang), systemImage: "arrow.clockwise.circle.fill")
             }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.isBusy)
+            .help(L10n.text(.diagResetWatchdogNote, lang))
 
-            Text(L10n.text(.diagResetWatchdogNote, lang))
-                .font(.caption)
-                .foregroundColor(.secondary)
+            Button {
+                model.exportDiagnosticsOneClick()
+            } label: {
+                Label(L10n.text(.diagExportButton, lang), systemImage: "square.and.arrow.up")
+            }
+            .disabled(model.isExportingDiag)
+
+            if model.isBusy || model.isExportingDiag {
+                ProgressView().controlSize(.small)
+            }
         }
-        .padding(14)
-        .background(Color.orange.opacity(0.12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.orange.opacity(0.45), lineWidth: 1)
-        )
         .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
     }
 }
