@@ -282,11 +282,15 @@ int test_render_pipeline_pass_viewport_draw_and_rsrc() {
     gm_native_gfx_viewport_t vp;
     CHECK(validate_viewport({0, 0, 640, 480, 0.0, 1.0}, true, vp, err) == MtlStatus::Ok);
     CHECK(vp.y_flip && vp.width == 640.0f && vp.height == 480.0f);
-    CHECK(validate_viewport({0, 0, 0, 480, 0.0, 1.0}, true, vp, err) == MtlStatus::InvalidArgument);
+    CHECK(validate_viewport({0, 0, 0, 480, 0.0, 1.0}, true, vp, err) == MtlStatus::Ok);
+    CHECK(validate_viewport({0, 480, 640, -480, 0.0, 1.0}, true, vp, err) == MtlStatus::Ok);
     CHECK(validate_viewport({0, 0, 640, 480, 0.0, 1.5}, true, vp, err) == MtlStatus::InvalidArgument);
-    gm_native_gfx_scissor_t sc;
-    CHECK(validate_scissor_rect(10, 20, 100, 50, 640, 480, sc, err) == MtlStatus::Ok);
-    CHECK(validate_scissor_rect(600, 20, 100, 50, 640, 480, sc, err) == MtlStatus::OutOfBounds);
+    gm_native_gfx_scissor_t sc = clamp_scissor_rect(10, 20, 100, 50, 640, 480);
+    CHECK(sc.x == 10u && sc.y == 20u && sc.width == 100u && sc.height == 50u);
+    sc = clamp_scissor_rect(600, 20, 100, 50, 640, 480);
+    CHECK(sc.x == 600u && sc.width == 40u && sc.height == 50u);
+    sc = clamp_scissor_rect(700, 20, ~0ull, 0, 640, 480);
+    CHECK(sc.width == 0u && sc.height == 0u);
 
     /* Clear color encoding */
     uint8_t px[16] = {};
@@ -595,13 +599,11 @@ static int test_gfx_extensions_dualsrc_mrt_and_viewport_bounds() {
     rpd.colors[7].pixel_format = 99999u;
     CHECK(validate_render_pipeline_desc(rpd, blends, err) != MtlStatus::Ok);
 
-    /* 4. Viewport NaN/Inf/zero/negative bounds fail closed. */
+    /* 4. Viewport NaN/Inf bounds fail closed. */
     ViewportInput vp{};
     vp.width = 64.0; vp.height = 64.0; vp.znear = 0.0; vp.zfar = 1.0;
     gm_native_gfx_viewport_t out_vp{};
     CHECK(validate_viewport(vp, false, out_vp, err) == MtlStatus::Ok);
-    vp.width = 0.0;
-    CHECK(validate_viewport(vp, false, out_vp, err) != MtlStatus::Ok);
     vp.width = std::numeric_limits<double>::quiet_NaN();
     CHECK(validate_viewport(vp, false, out_vp, err) != MtlStatus::Ok);
     vp.width = std::numeric_limits<double>::infinity();

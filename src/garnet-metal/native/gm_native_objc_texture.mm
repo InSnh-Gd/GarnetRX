@@ -1302,6 +1302,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 
 - (BOOL)doesAliasResource:(id)resource {
+    if (resource == self) return YES;
     if (!resource || !_parentHeap || _heapHandle == 0ull) return NO;
     if (![resource respondsToSelector:@selector(heap)] || [resource heap] != _parentHeap) return NO;
     if (![resource respondsToSelector:@selector(gmBaseGpuVA)] || ![resource respondsToSelector:@selector(allocatedSize)]) return NO;

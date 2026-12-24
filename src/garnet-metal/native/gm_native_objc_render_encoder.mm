@@ -555,17 +555,8 @@ struct IoSurfaceWrites {
 
 - (void)setScissorRect:(MTLScissorRect)rect {
     if (_ended) return;
-    gm_native_gfx_scissor_t sc;
-    std::string err;
-    const auto st = gm::native::mtl::validate_scissor_rect(
-        rect.x, rect.y, rect.width, rect.height, _targetW, _targetH, sc, err);
-    if (st != gm::native::mtl::MtlStatus::Ok) {
-        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            status_code(st), [NSString stringWithUTF8String:err.c_str()])];
-        return;
-    }
-    _scissor = sc;
-    _scissors[0] = sc;
+    _scissor = gm::native::mtl::clamp_scissor_rect(rect.x, rect.y, rect.width, rect.height, _targetW, _targetH);
+    _scissors[0] = _scissor;
     _scissorCount = 1u;
 }
 
@@ -582,16 +573,8 @@ struct IoSurfaceWrites {
         return;
     }
     for (NSUInteger i = 0u; i < count; ++i) {
-        gm_native_gfx_scissor_t sc;
-        std::string err;
-        const auto st = gm::native::mtl::validate_scissor_rect(
-            rects[i].x, rects[i].y, rects[i].width, rects[i].height, _targetW, _targetH, sc, err);
-        if (st != gm::native::mtl::MtlStatus::Ok) {
-            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-                status_code(st), [NSString stringWithUTF8String:err.c_str()])];
-            return;
-        }
-        _scissors[i] = sc;
+        _scissors[i] = gm::native::mtl::clamp_scissor_rect(
+            rects[i].x, rects[i].y, rects[i].width, rects[i].height, _targetW, _targetH);
     }
     _scissor = _scissors[0];
     _scissorCount = static_cast<uint32_t>(count);

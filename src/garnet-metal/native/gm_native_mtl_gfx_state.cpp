@@ -1352,10 +1352,7 @@ MtlStatus validate_viewport(const ViewportInput &in,
         out_error = "viewport contains NaN or Inf";
         return MtlStatus::InvalidArgument;
     }
-    if (in.width <= 0.0 || in.height <= 0.0) {
-        out_error = "viewport width and height must be > 0";
-        return MtlStatus::InvalidArgument;
-    }
+    /* An empty viewport draws nothing, and OpenGL mirrors the image with a negative size. */
     if (in.znear < 0.0 || in.znear > 1.0 || in.zfar < 0.0 || in.zfar > 1.0) {
         out_error = "viewport znear and zfar must be in [0, 1]";
         return MtlStatus::InvalidArgument;
@@ -1370,24 +1367,16 @@ MtlStatus validate_viewport(const ViewportInput &in,
     return MtlStatus::Ok;
 }
 
-MtlStatus validate_scissor_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h,
-                                uint32_t target_w, uint32_t target_h,
-                                gm_native_gfx_scissor_t &out_sc,
-                                std::string &out_error) {
-    out_sc = {};
-    if (w == 0ull || h == 0ull) {
-        out_error = "scissor rect width and height must be > 0";
-        return MtlStatus::InvalidArgument;
-    }
-    if (x >= target_w || y >= target_h || w > target_w - x || h > target_h - y) {
-        out_error = "scissor rect exceeds render pass target dimensions";
-        return MtlStatus::OutOfBounds;
-    }
-    out_sc.x = static_cast<uint32_t>(x);
-    out_sc.y = static_cast<uint32_t>(y);
-    out_sc.width = static_cast<uint32_t>(w);
-    out_sc.height = static_cast<uint32_t>(h);
-    return MtlStatus::Ok;
+gm_native_gfx_scissor_t clamp_scissor_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h,
+                                           uint32_t target_w, uint32_t target_h) {
+    x = std::min<uint64_t>(x, target_w);
+    y = std::min<uint64_t>(y, target_h);
+    gm_native_gfx_scissor_t sc = {};
+    sc.x = static_cast<uint32_t>(x);
+    sc.y = static_cast<uint32_t>(y);
+    sc.width = static_cast<uint32_t>(std::min<uint64_t>(w, target_w - x));
+    sc.height = static_cast<uint32_t>(std::min<uint64_t>(h, target_h - y));
+    return sc;
 }
 
 bool encode_clear_color_pixel(uint32_t mtl_pixel_format,

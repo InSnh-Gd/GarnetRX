@@ -435,6 +435,13 @@ static int test_metal_graphics_semantics_registers() {
         CHECK(gm_native_gfx_encoder_set_viewport(&enc, 0u, &big));
         const uint32_t gb = enc.shadow.ctx_val[gm_native_gfx12_ctx_reg_off(GM_NATIVE_R_02842C_PA_CL_GB_VERT_CLIP_ADJ)];
         CHECK(gb == gm_native_f32_to_u32((32767.0f - 8192.0f) / 8192.0f));
+        /* A negative height mirrors the image over the same area and the same guard band. */
+        const gm_native_gfx_viewport_t flipped = {0.0f, 16384.0f, 16384.0f, -16384.0f, 0.0f, 1.0f, true};
+        CHECK(gm_native_gfx_encoder_set_viewport(&enc, 0u, &flipped));
+        const uint32_t *ctx = enc.shadow.ctx_val;
+        CHECK(ctx[gm_native_gfx12_ctx_reg_off(GM_NATIVE_R_02842C_PA_CL_GB_VERT_CLIP_ADJ)] == gb);
+        CHECK(ctx[gm_native_gfx12_ctx_reg_off(GM_NATIVE_R_028444_PA_CL_VPORT_YSCALE)] == gm_native_f32_to_u32(8192.0f));
+        CHECK(ctx[gm_native_gfx12_ctx_reg_off(GM_NATIVE_R_028250_PA_SC_VPORT_SCISSOR_0_TL)] == (16u | (32u << 16)));
     }
 
     /* PA_SU_SC_MODE_CNTL: CCW + Y-flip => FACE_CW=1, CULL_BACK=1, PROVOKING_VTX_LAST=1, VTX_WINDOW_OFFSET_EN=0 */

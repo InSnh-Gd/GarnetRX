@@ -1091,9 +1091,12 @@ static inline bool gm_native_gfx_emit_effective_scissor(gm_native_gfx_encoder_t 
     gm_native_gfx_scissor_t sc = enc->scissors[index];
     if (enc->viewport_set_mask & (1u << index)) {
         const gm_native_gfx_viewport_t *vp = &enc->viewports[index];
-        const double x0 = vp->origin_x > 0.0f ? (double)(uint32_t)vp->origin_x : 0.0;
-        const double y0 = vp->origin_y > 0.0f ? (double)(uint32_t)vp->origin_y : 0.0;
-        double x1 = (double)vp->origin_x + vp->width, y1 = (double)vp->origin_y + vp->height;
+        /* A negative size mirrors the image over the same area. */
+        const double left = (double)vp->origin_x + (vp->width < 0.0f ? vp->width : 0.0f);
+        const double top = (double)vp->origin_y + (vp->height < 0.0f ? vp->height : 0.0f);
+        const double x0 = left > 0.0 ? (double)(uint32_t)(left < 65536.0 ? left : 65536.0) : 0.0;
+        const double y0 = top > 0.0 ? (double)(uint32_t)(top < 65536.0 ? top : 65536.0) : 0.0;
+        double x1 = left + fabs((double)vp->width), y1 = top + fabs((double)vp->height);
         x1 = x1 < 0.0 ? 0.0 : (x1 > 65536.0 ? 65536.0 : x1);
         y1 = y1 < 0.0 ? 0.0 : (y1 > 65536.0 ? 65536.0 : y1);
         const uint32_t ex = (uint32_t)x1 + ((double)(uint32_t)x1 < x1 ? 1u : 0u);
@@ -1150,8 +1153,8 @@ static inline bool gm_native_gfx_encoder_set_viewport(gm_native_gfx_encoder_t *e
         const gm_native_gfx_viewport_t *v = &enc->viewports[i];
         const float hw = v->width * 0.5f, hh = v->height * 0.5f;
         const float cx = v->origin_x + hw, cy = v->origin_y + hh;
-        const float gx = (32767.0f - (cx < 0.0f ? -cx : cx)) / (hw > 0.5f ? hw : 0.5f);
-        const float gy = (32767.0f - (cy < 0.0f ? -cy : cy)) / (hh > 0.5f ? hh : 0.5f);
+        const float gx = (32767.0f - fabsf(cx)) / fmaxf(fabsf(hw), 0.5f);
+        const float gy = (32767.0f - fabsf(cy)) / fmaxf(fabsf(hh), 0.5f);
         gb_x = gx < gb_x ? gx : gb_x;
         gb_y = gy < gb_y ? gy : gb_y;
     }

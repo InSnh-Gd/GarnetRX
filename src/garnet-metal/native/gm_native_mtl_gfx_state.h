@@ -434,10 +434,9 @@ MtlStatus validate_viewport(const ViewportInput &in,
                             gm_native_gfx_viewport_t &out_vp,
                             std::string &out_error);
 
-MtlStatus validate_scissor_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h,
-                                uint32_t target_w, uint32_t target_h,
-                                gm_native_gfx_scissor_t &out_sc,
-                                std::string &out_error);
+/* Pixels outside the target do not exist, so a larger or empty rectangle is clamped, not rejected. */
+gm_native_gfx_scissor_t clamp_scissor_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h,
+                                           uint32_t target_w, uint32_t target_h);
 
 /* The four words a clear shader exports: float bits, or integers already clamped to the format. */
 bool clear_color_shader_words(uint32_t mtl_pixel_format, double r, double g, double b, double a, uint32_t out[4]);

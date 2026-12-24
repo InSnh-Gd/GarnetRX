@@ -11,6 +11,12 @@
 #import <objc/runtime.h>
 
 #include "garnet_airr_synth.h"
+#define RDNA4_DNR(cls)
+#include "garnet_air_reflection.h"
+#undef RDNA4_DNR
+#include "gm_air_metadata.h"
+#include "gm_bitcode_reader.h"
+#include "gm_mtlb_parser.h"
 
 #include <algorithm>
 
@@ -136,6 +142,71 @@ void fix_bindings(NSArray<id<MTLBinding>> *bindings) {
     }
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+MTLTextureType texture_type(const gm::air::AirArgMeta &arg) {
+    switch (arg.tex_dim) {
+    case 1: return arg.tex_array ? MTLTextureType1DArray : MTLTextureType1D;
+    case 3: return MTLTextureType3D;
+    case 4: return arg.tex_array ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
+    case 5: return MTLTextureTypeTextureBuffer;
+    case 6: return arg.tex_array ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
+    default: return arg.tex_array ? MTLTextureType2DArray : MTLTextureType2D;
+    }
+}
+
+/* The arguments of a function that carries no framework reflection data, read from its AIR. */
+NSArray<MTLArgument *> *air_arguments(GarnetNativeFunction *function) {
+    NSData *bc = [function gmBitcodeData];
+    const uint8_t *raw = nullptr;
+    size_t size = 0;
+    std::string err;
+    gm::air::AirModule mod;
+    if (!bc.length || !gm::air::unwrap_bitcode(static_cast<const uint8_t *>(bc.bytes), bc.length, raw, size, err) ||
+        !gm::air::parse_air_bitcode(raw, size, mod, err) || !gm::air::parse_air_metadata(mod, err))
+        return nil;
+    const std::string name = [function gmEntryName].UTF8String ?: "";
+    for (const auto &entry : mod.entries) {
+        if (entry.func_name != name) continue;
+        NSMutableArray<MTLArgument *> *out = [NSMutableArray array];
+        for (const auto &arg : entry.inputs) {
+            MTLArgumentType type;
+            switch (arg.kind) {
+            case gm::air::AirArgKind::Buffer:
+                type = arg.address_space == 3u ? MTLArgumentTypeThreadgroupMemory : MTLArgumentTypeBuffer;
+                break;
+            case gm::air::AirArgKind::Texture: type = MTLArgumentTypeTexture; break;
+            case gm::air::AirArgKind::Sampler: type = MTLArgumentTypeSampler; break;
+            default: continue;
+            }
+            /* "texture2d<float, sample>" names the sampled type first. */
+            std::string element = arg.type_name;
+            if (const size_t open = element.find('<'); open != std::string::npos)
+                element = element.substr(open + 1u, element.find_first_of(",>", open) - open - 1u);
+            MTLDataType data = gm_glir_to_mtl_dtype(garnet_glir_parse_data_type(element.c_str()));
+            if (data == MTLDataTypeNone && type == MTLArgumentTypeBuffer) data = MTLDataTypeStruct;
+            const MTLArgumentAccess access = arg.access == 3u   ? MTLArgumentAccessReadWrite
+                                             : arg.access == 2u ? MTLArgumentAccessWriteOnly
+                                                                : MTLArgumentAccessReadOnly;
+            [out addObject:[[RDNA4AirArgument alloc] initWithName:@(arg.arg_name.c_str())
+                                                            type:type
+                                                          access:access
+                                                           index:arg.location_index
+                                                          active:!arg.unused
+                                                     arrayLength:arg.array_length
+                                                     bufDataType:data
+                                                        bufAlign:arg.type_align
+                                                         bufSize:arg.buffer_size ?: arg.type_size
+                                                         texType:texture_type(arg)
+                                                     texDataType:data
+                                                         isDepth:arg.tex_depth]];
+        }
+        return out;
+    }
+    return nil;
+}
+#pragma clang diagnostic pop
+
 id serialized(id descriptor) {
     const SEL s = sel_registerName("newSerializedDescriptor");
     return [descriptor respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(descriptor, s) : nil;
@@ -251,6 +322,15 @@ MTLRenderPipelineReflection *render_reflection(GarnetDevice *device, id descript
     auto data = [](id fn) {
         return [fn isKindOfClass:GarnetNativeFunction.class] ? function_reflection_data(fn) : nil;
     };
+    if ([descriptor isKindOfClass:MTLRenderPipelineDescriptor.class]) {
+        MTLRenderPipelineDescriptor *d = descriptor;
+        if (d.vertexFunction && (!data(d.vertexFunction) || (d.fragmentFunction && !data(d.fragmentFunction)))) {
+            NSArray *vs = air_arguments((GarnetNativeFunction *)d.vertexFunction);
+            NSArray *fs = d.fragmentFunction ? air_arguments((GarnetNativeFunction *)d.fragmentFunction) : @[];
+            if (vs && fs)
+                return [[RDNA4AirRenderPipelineReflection alloc] initWithVertexArguments:vs fragmentArguments:fs];
+        }
+    }
     MTLRenderPipelineReflection *r = make_reflection(error, [&]() -> id {
         if ([descriptor isKindOfClass:MTLRenderPipelineDescriptor.class]) {
             MTLRenderPipelineDescriptor *d = descriptor;
