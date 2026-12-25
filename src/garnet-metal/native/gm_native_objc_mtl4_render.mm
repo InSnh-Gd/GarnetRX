@@ -332,7 +332,6 @@ API_AVAILABLE(macos(26.0))
 - (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before
               visibilityOptions:(NSUInteger)visibility {
     [self gmBarrierAfter:after before:before visibility:visibility];
-    [_command gmAppendBarrier];
 }
 - (void)barrierAfterStages:(NSUInteger)after beforeQueueStages:(NSUInteger)before
          visibilityOptions:(NSUInteger)visibility {

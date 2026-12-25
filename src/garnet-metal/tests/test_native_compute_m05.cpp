@@ -7,7 +7,7 @@
  * - ELF64 header bounds and AMDGPU metadata .note validation
  * - Dynamic SKU derivation across all 6 virtual RDNA 4 SKU profiles
  * - GFX12 scratch ring preamble (COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI + COMPUTE_TMPRING_SIZE)
- * - Decision 6 / Decision 11 invariants (PARTIAL_TG_EN=0, INTERLEAVE=64, L0 0x180 vs IB-end 0x1C3F1)
+ * - Decision 6 / Decision 11 invariants (PARTIAL_TG_EN=0, INTERLEAVE=64, L0 0x180 vs IB-end 0x1C1C1)
  * - Stage Binding Table zero-page safety (no 0x0 BDA in unbound slots)
  */
 #include "native/gm_native_border_colors_pure.h"
@@ -396,7 +396,7 @@ static int test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() {
     d1.groups[0] = 32u;
     CHECK(gm_native_ib_emit_dispatch(&ib, &d1));
 
-    /* IB-end host-visible rinse (0x1C3F1) + 8-dw alignment pad */
+    /* IB-end host-visible rinse (0x1C1C1) + 8-dw alignment pad */
     CHECK(gm_native_ib_finalize(&ib));
     CHECK(!ib.overflowed);
     CHECK((ib.len_dw & 7u) == 0u);

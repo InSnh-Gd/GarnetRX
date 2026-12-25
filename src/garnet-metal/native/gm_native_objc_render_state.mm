@@ -138,8 +138,10 @@ GM_SAMPLER_LOD(Tile)
     _colorMapDelta = packed ^ gm::native::kColorMapIdentity;
 }
 
-/* Earlier passes of the queue finish before this one starts; within the pass the
- * draws on either side are ordered like for a memory barrier. */
+/* Earlier passes of the queue are already ordered before this pass starts via
+ * cross-engine waits and GFX ring FIFO; within the pass, record an in-pass
+ * memory barrier at the exact draw position instead of mutating the previous
+ * command-buffer batch out of order. */
 - (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before {
     if (_ended) return;
     if (!after || !before) {
@@ -148,7 +150,6 @@ GM_SAMPLER_LOD(Tile)
     }
     [(id<MTLRenderCommandEncoder>)self memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
                                                   afterStages:MTLRenderStageFragment beforeStages:MTLRenderStageVertex];
-    [_cmdBuf gmAppendBarrier];
 }
 
 /* ---- Tile stage bindings, kept by the tile state ---- */

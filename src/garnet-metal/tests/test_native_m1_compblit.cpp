@@ -219,7 +219,7 @@ static int test_hazard_tracker() {
     CHECK(gm_native_hazard_evaluate_and_record(&t, &op_ind) == GM_NATIVE_HAZARD_NONE);
     CHECK(t.indirect_barriers == 1u);
 
-    /* Device barrier request -> GM_NATIVE_HAZARD_DEVICE (0x1C3F1). */
+    /* Device barrier request -> GM_NATIVE_HAZARD_DEVICE (0x1C1C1). */
     const gm_native_hazard_op_t op_dev = {nullptr, 0u, false, false, false, true};
     CHECK(gm_native_hazard_evaluate_and_record(&t, &op_dev) == GM_NATIVE_HAZARD_DEVICE);
     CHECK(t.device_barriers == 1u);

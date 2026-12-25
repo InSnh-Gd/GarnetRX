@@ -10,7 +10,7 @@
  * RAW/WAW/WAR conflicts emit GFX12 L0-only barriers (GLV_INV | GLK_INV =
  * 0x180, keeping unified coherent GL2 resident), CP indirect dispatch
  * hazards emit GL2 writeback + L0 invalidate (0x18180, no GL2_INV), and
- * IB-end or cross-queue boundaries emit a full device rinse (0x1C3F1).
+ * IB-end or cross-queue boundaries emit a full device rinse (0x1C1C1).
  *
  * Default-ON with GARNET_HAZARD_TRACK=0 triage kill-switch restoring
  * conservative per-dispatch L0 barriers.
@@ -41,7 +41,7 @@ typedef enum gm_native_hazard_action {
     GM_NATIVE_HAZARD_NONE        = 0, /* No conflict; elide barrier completely */
     GM_NATIVE_HAZARD_L0_COHERENT = 1, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM 0x00180 (GLV_INV|GLK_INV) */
     GM_NATIVE_HAZARD_INDIRECT    = 2, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM 0x18180 (GL2_WB|GLV|GLK) */
-    GM_NATIVE_HAZARD_DEVICE      = 3, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM 0x1C3F1 (full device rinse) */
+    GM_NATIVE_HAZARD_DEVICE      = 3, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM 0x1C1C1 (full device rinse) */
 } gm_native_hazard_action_t;
 
 typedef struct gm_native_bo_access {

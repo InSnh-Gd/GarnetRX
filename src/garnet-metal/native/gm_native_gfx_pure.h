@@ -1509,7 +1509,7 @@ static inline bool gm_native_gfx_emit_cache_flush_ts(gm_native_gfx_ib_chain_t *c
 /*
  * Emit GFX12 graphics barrier: optional CB/DB cache flush events + PS/VS partial
  * flush + ACQUIRE_MEM with L2-preserving (0x180), indirect (0x18180), or
- * host-visible (0x1C3F1) GCR_CNTL.
+ * host-visible (0x1C1C1) GCR_CNTL.
  */
 static inline bool gm_native_gfx_emit_barrier(gm_native_gfx_ib_chain_t *chain,
                                               gm_native_barrier_kind_t kind,

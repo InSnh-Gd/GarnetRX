@@ -1114,7 +1114,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         trin.scratch_bytes_per_wave = tcomp.config.scratch_bytes_per_wave;
         trin.exec_size_bytes = tcomp.exec_size;
         trin.tidig_comp_cnt = 2u;
-        trin.wgp_mode = true;
+        trin.wgp_mode = tcomp.config.wgp_mode;
         trin.tgid_x_en = true;
         trin.tgid_y_en = true;
         trin.tgid_z_en = true;

@@ -152,11 +152,11 @@ static inline uint32_t gm_native_gfx12_sh_reg_off(uint32_t byte_addr) {
     (GM_NATIVE_GCR_SEQ_FORWARD | GM_NATIVE_GCR_GL2_WB | \
      GM_NATIVE_GCR_GLV_INV | GM_NATIVE_GCR_GLK_INV)
 
-/* IB-end host/external visibility barrier: full GL2 writeback + invalidate + L0/L1/GLI rinse. */
+/* IB-end host/external visibility barrier: GFX12 GL2 writeback + invalidate + L0/GLI rinse
+ * (pre-GFX12 GL1_INV/GLM_* bits do not exist on GFX12; matches Mesa ac_shadowed_regs.c). */
 #define GM_NATIVE_GCR_CNTL_HOST_VISIBLE \
     (GM_NATIVE_GCR_SEQ_FORWARD | GM_NATIVE_GCR_GL2_WB | GM_NATIVE_GCR_GL2_INV | \
-     GM_NATIVE_GCR_GL1_INV | GM_NATIVE_GCR_GLV_INV | GM_NATIVE_GCR_GLK_INV | \
-     GM_NATIVE_GCR_GLK_WB | GM_NATIVE_GCR_GLM_INV | GM_NATIVE_GCR_GLM_WB | \
+     GM_NATIVE_GCR_GLV_INV | GM_NATIVE_GCR_GLK_INV | GM_NATIVE_GCR_GLK_WB | \
      GM_NATIVE_GCR_GLI_INV_ALL)
 
 /* ---- Stage Binding Table layout (matches NativeMetal-AMD gm_air_to_nir.h) ---- */
@@ -185,7 +185,7 @@ GM_NATIVE_STATIC_ASSERT(GM_NATIVE_GCR_CNTL_L0_COHERENT == 0x00000180u, "GFX12 L0
 GM_NATIVE_STATIC_ASSERT(GM_NATIVE_GCR_CNTL_INDIRECT == 0x00018180u, "GFX12 indirect GL2_WB|L0 inv");
 GM_NATIVE_STATIC_ASSERT((GM_NATIVE_GCR_CNTL_INDIRECT & GM_NATIVE_GCR_GL2_INV) == 0u,
                         "GFX12 indirect barrier must not invalidate clean GL2 lines");
-GM_NATIVE_STATIC_ASSERT(GM_NATIVE_GCR_CNTL_HOST_VISIBLE == 0x0001C3F1u, "GFX12 host-visible rinse");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_GCR_CNTL_HOST_VISIBLE == 0x0001C1C1u, "GFX12 host-visible rinse");
 GM_NATIVE_STATIC_ASSERT(((GM_NATIVE_R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO - GM_NATIVE_GFX12_SH_REG_BASE) >> 2) == 0x210u,
                         "COMPUTE_DISPATCH_SCRATCH_BASE_LO offset");
 GM_NATIVE_STATIC_ASSERT(((GM_NATIVE_R_00B844_COMPUTE_DISPATCH_SCRATCH_BASE_HI - GM_NATIVE_GFX12_SH_REG_BASE) >> 2) == 0x211u,
@@ -258,7 +258,7 @@ static inline uint32_t gm_native_compute_initiator(uint32_t wave_size, bool orde
 
 typedef enum gm_native_barrier_kind {
     GM_NATIVE_BARRIER_L0_COHERENT  = 0, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM (0x00180 GLV_INV|GLK_INV) */
-    GM_NATIVE_BARRIER_HOST_VISIBLE = 1, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM (0x1C3F1 GL2_WB|GL2_INV|L0) */
+    GM_NATIVE_BARRIER_HOST_VISIBLE = 1, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM (0x1C1C1 GL2_WB|GL2_INV|L0) */
     GM_NATIVE_BARRIER_INDIRECT     = 2, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM (0x18180 GL2_WB|GLV|GLK) */
 } gm_native_barrier_kind_t;
 
@@ -1228,7 +1228,7 @@ static inline bool gm_native_ib_emit_release_mem_timestamp(gm_native_compute_ib_
     return true;
 }
 
-/* Emit IB-end host-visibility flush (0x1C3F1) and pad to 8-dword MEC alignment. */
+/* Emit IB-end host-visibility flush (0x1C1C1) and pad to 8-dword MEC alignment. */
 static inline bool gm_native_ib_finalize(gm_native_compute_ib_t *ib) {
     if (!gm_native_ib_emit_barrier(ib, GM_NATIVE_BARRIER_HOST_VISIBLE))
         return false;
