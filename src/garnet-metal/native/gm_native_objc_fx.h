@@ -25,6 +25,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface GarnetDevice (GarnetNativeFX)
+- (BOOL)gmFXAvailable;
 - (BOOL)supportsMetalFXTemporalScaler;
 - (BOOL)supportsMetalFXFrameInterpolator;
 - (BOOL)supportsMetalFXTemporalDenoisedScaler;
