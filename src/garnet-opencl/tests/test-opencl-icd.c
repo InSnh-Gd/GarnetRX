@@ -18,7 +18,6 @@
 
 static int g_cb_count = 0;
 static cl_int g_cb_last_status = 999;
-static int g_dtor_count = 0;
 
 static void on_event_cb(cl_event ev, cl_int status, void *user_data) {
     (void)ev;
@@ -32,7 +31,6 @@ static void on_mem_dtor(cl_mem m, void *user_data) {
     (void)m;
     int *tag = (int *)user_data;
     if (tag) (*tag)++;
-    g_dtor_count++;
 }
 
 static void on_ctx_dtor(cl_context c, void *user_data) {
