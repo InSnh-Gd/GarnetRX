@@ -316,6 +316,30 @@ void NativeSurfaceLayout::linear_level(uint32_t level, uint64_t &offset, uint32_
     pitch = radeon_surface()->u.gfx9.pitch[level];
 }
 
+bool NativeSurfaceLayout::set_linear_pitch(uint32_t pitch_px, uint64_t slice_bytes) {
+    struct radeon_surf *surf = radeon_surface_mut();
+    if (!valid || !is_linear || !surf || !surf->is_linear)
+        return false;
+    if (pitch_px == 0u || slice_bytes == 0ull ||
+        desc.mipmap_levels != 1u || desc.array_length != 1u || desc.depth != 1u)
+        return false;
+    const uint64_t bpe = surf->bpe ? static_cast<uint64_t>(surf->bpe) : 0ull;
+    if (bpe == 0ull || (static_cast<uint64_t>(pitch_px) * bpe) % 128ull != 0ull)
+        return false;
+    surf_pitch = pitch_px;
+    surf_slice_size = slice_bytes;
+    surf_size = slice_bytes;
+    total_size = slice_bytes;
+    surf->u.gfx9.uses_custom_pitch = true;
+    surf->u.gfx9.surf_pitch = pitch_px;
+    surf->u.gfx9.epitch = pitch_px - 1u;
+    surf->u.gfx9.pitch[0] = pitch_px;
+    surf->u.gfx9.surf_slice_size = slice_bytes;
+    surf->surf_size = slice_bytes;
+    surf->total_size = slice_bytes;
+    return true;
+}
+
 const struct radeon_surf *NativeSurfaceLayout::radeon_surface() const {
     return storage_ ? &storage_->surf : nullptr;
 }

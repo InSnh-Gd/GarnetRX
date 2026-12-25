@@ -187,6 +187,7 @@ struct GarnetDeviceCore {
     std::atomic<uint64_t> lastSubmittedComputeSeq{0ull};
     std::atomic<uint64_t> lastSubmittedSdmaSeq{0ull};
     std::atomic<uint64_t> lastSubmittedGfxSeq{0ull};
+    std::atomic<uint32_t> submitInFlight{0u};
     gm::native::MultiRingDeferredBoQueue<gm::native::NativeBuffer> deferredBoQueue;
 
     GarnetDeviceCore();

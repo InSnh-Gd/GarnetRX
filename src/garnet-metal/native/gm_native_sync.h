@@ -779,9 +779,10 @@ public:
                          const MultiRingFence &completed,
                          FreeFn &&free_fn,
                          std::vector<std::function<void()>> &out_callbacks,
-                         std::function<void()> on_retire = {}) {
+                         std::function<void()> on_retire = {},
+                         bool force_defer = false) {
         reclaim(completed, free_fn, out_callbacks);
-        if (submitted.satisfied_by(completed)) {
+        if (!force_defer && submitted.satisfied_by(completed)) {
             free_fn(bo);
             bo = {};
             if (on_retire) out_callbacks.push_back(std::move(on_retire));

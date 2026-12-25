@@ -546,10 +546,12 @@ void retire_or_defer_buffer(GarnetDeviceCore &core,
         } else {
             const auto submitted = snapshot_submitted_rings(core);
             const auto completed = snapshot_completed_rings(core);
+            const bool forceDefer =
+                core.submitInFlight.load(std::memory_order_acquire) > 0u;
             core.deferredBoQueue.enqueue_or_free(
                 bo, submitted, completed,
                 [&core](gm::native::NativeBuffer &b) { core.runner->free_buffer(b); },
-                cbs, std::move(onRetire));
+                cbs, std::move(onRetire), forceDefer);
         }
     }
     for (auto &cb : cbs) cb();

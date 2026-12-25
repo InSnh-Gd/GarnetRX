@@ -226,6 +226,12 @@ struct NativeSurfaceLayout {
     /* Per-level placement inside a slice of a linear surface; pitch is in blocks. */
     void linear_level(uint32_t level, uint64_t &offset, uint32_t &pitch) const;
 
+    /* Override a single-mip, single-layer linear surface's row pitch (in pixels/blocks)
+     * and slice byte size, updating both wrapper fields and the underlying radeon_surf
+     * so build_image_descriptor() encodes the exact GFX12 SQ_IMG_RSRC pitch. Fails closed
+     * unless linear, single-mip/layer/depth, and 128-byte aligned (ac_descriptors.c:785). */
+    bool set_linear_pitch(uint32_t pitch_px, uint64_t slice_bytes);
+
     const struct radeon_surf *radeon_surface() const;
     struct radeon_surf *radeon_surface_mut();
 

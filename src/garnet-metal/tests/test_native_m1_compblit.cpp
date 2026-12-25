@@ -1009,6 +1009,21 @@ static int test_texture_hazard_tracking_and_sizing() {
         cbs.clear();
         CHECK(cb_hits == 2);
 
+        /* force_defer=true defers even when submitted==completed (in-flight submit window). */
+        uint64_t bo_inflight = 0x2800ull;
+        q.enqueue_or_free(bo_inflight, {kUmqTag | 10ull, 3ull, kUmqTag | 7ull},
+                          {kUmqTag | 10ull, 3ull, kUmqTag | 7ull},
+                          free_fn, cbs, [&]() { ++cb_hits; }, /*force_defer=*/true);
+        CHECK(bo_inflight == 0ull);
+        CHECK(q.pending_count() == 1u);
+        CHECK(freed.size() == 2u);
+        q.reclaim({kUmqTag | 10ull, 3ull, kUmqTag | 7ull}, free_fn, cbs);
+        CHECK(q.pending_count() == 0u);
+        CHECK(freed.size() == 3u && freed[2] == 0x2800ull);
+        for (auto &fn : cbs) fn();
+        cbs.clear();
+        CHECK(cb_hits == 3);
+
         /* drain_all frees remaining entries on device teardown. */
         uint64_t bo3 = 0x3000ull;
         q.enqueue_or_free(bo3, {kUmqTag | 20ull, 0ull, 0ull},
@@ -1017,9 +1032,9 @@ static int test_texture_hazard_tracking_and_sizing() {
         CHECK(q.pending_count() == 1u);
         q.drain_all(free_fn, cbs);
         CHECK(q.pending_count() == 0u);
-        CHECK(freed.size() == 3u && freed[2] == 0x3000ull);
+        CHECK(freed.size() == 4u && freed[3] == 0x3000ull);
         for (auto &fn : cbs) fn();
-        CHECK(cb_hits == 3);
+        CHECK(cb_hits == 4);
     }
 
     return 0;

@@ -2027,6 +2027,14 @@ static const void *gm_resource_root(id obj) {
         if (firstWrite) written.push_back(tex);
     };
 
+    struct SubmitInFlightGuard {
+        std::atomic<uint32_t> &cnt;
+        explicit SubmitInFlightGuard(std::atomic<uint32_t> &c) : cnt(c) {
+            cnt.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        ~SubmitInFlightGuard() { cnt.fetch_sub(1u, std::memory_order_acq_rel); }
+    } submitGuard(_core->submitInFlight);
+
     for (size_t batchIdx = 0; batchIdx < work.size(); ++batchIdx) {
         const auto &batch = work[batchIdx];
         if (batch.kind == gm::native::mtl::ExecBatchKind::Compute ||

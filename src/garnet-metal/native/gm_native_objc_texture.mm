@@ -557,13 +557,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                                 gm::native::validate_ioaccel_vram_layout_bounds(
                                     impLayout.is_linear, _desc.width, _desc.height, _desc.bpe,
                                     impLayout.total_size, outRec.vram_pitch, outRec.bo_size,
-                                    &linPitchPx, &linSliceBytes)) {
-                                if (impLayout.is_linear) {
-                                    impLayout.surf_pitch = linPitchPx;
-                                    impLayout.surf_size = linSliceBytes;
-                                    impLayout.surf_slice_size = linSliceBytes;
-                                    impLayout.total_size = linSliceBytes;
-                                }
+                                    &linPitchPx, &linSliceBytes) &&
+                                (!impLayout.is_linear ||
+                                 impLayout.set_linear_pitch(linPitchPx, linSliceBytes))) {
                                 impLayout.gfx12_dcc_enabled = st.dcc_enabled;
                                 impLayout.dcc_max_compressed_block_size =
                                     st.dcc_enabled ? static_cast<uint32_t>(st.dcc_max_block) : 0u;
@@ -673,12 +669,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                         impDesc.force_sw_64kb_2d = false;
                         impDesc.allow_dcc = false;
                         impDesc.scanout = true;
-                        layoutOk = core->surfaceCtx.compute_layout(impDesc, impLayout, herr);
+                        layoutOk = core->surfaceCtx.compute_layout(impDesc, impLayout, herr) &&
+                                   impLayout.set_linear_pitch(linPitchPx, linSliceBytes);
                         if (layoutOk) {
-                            impLayout.surf_pitch = linPitchPx;
-                            impLayout.surf_size = linSliceBytes;
-                            impLayout.surf_slice_size = linSliceBytes;
-                            impLayout.total_size = linSliceBytes;
                             impLayout.gfx12_dcc_enabled = false;
                             impLayout.dcc_max_compressed_block_size = 0u;
                         }
@@ -1200,7 +1193,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     }
     const uint64_t minRow = static_cast<uint64_t>(_desc.width) * _desc.bpe;
     if (texelBuffer && !bytesPerRow) bytesPerRow = minRow;
-    if (bytesPerRow < minRow || (bytesPerRow % _desc.bpe) != 0u || _desc.height == 0u) {
+    if (bytesPerRow < minRow || (bytesPerRow % _desc.bpe) != 0u || _desc.height == 0u ||
+        (!texelBuffer && (bytesPerRow % 128u) != 0u)) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(5, @"invalid buffer texture bytesPerRow");
         }
@@ -1242,8 +1236,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             return nil;
         }
         /* The caller, not the surface library, chose the row pitch. */
-        _surfaceLayout.surf_pitch = static_cast<uint32_t>(bytesPerRow / _desc.bpe);
-        _surfaceLayout.surf_size = _surfaceLayout.surf_slice_size = _surfaceLayout.total_size = mip.slice_bytes;
+        if (!_surfaceLayout.set_linear_pitch(static_cast<uint32_t>(bytesPerRow / _desc.bpe),
+                                             mip.slice_bytes)) {
+            if (error) *error = gm::native::mtl::make_native_objc_error(5, @"invalid buffer texture linear pitch");
+            return nil;
+        }
         _surfaceLayout.gfx12_dcc_enabled = false;
         _surfaceLayout.dcc_max_compressed_block_size = 0u;
     }
