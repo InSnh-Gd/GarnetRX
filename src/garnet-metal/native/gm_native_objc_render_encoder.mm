@@ -1520,7 +1520,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         d.call.prim_restart = _restartOverride ? _restartEnabled : strip;
         d.call.prim_restart_index = _restartOverride
             ? _restartIndex
-            : ((d.call.index_type == GM_NATIVE_IDX_UINT16) ? 0xFFFFu : 0xFFFFFFFFu);
+            : ((d.call.index_type == GM_NATIVE_INDEX_TYPE_U16) ? 0xFFFFu : 0xFFFFFFFFu);
     }
     d.depthStencil = _depthStencil;
     if (_meshPipeline) {
