@@ -414,6 +414,7 @@ bool expand_sidecar_items_on_gpu(
             }
             std::memset(sidecarCpu + slot.sub_offset, 0, gm::native::rt::kRtSidecarHeaderBytes);
             std::memcpy(sidecarCpu + slot.sub_offset, &item.hdr, sizeof(item.hdr));
+            std::atomic_thread_fence(std::memory_order_release);
             gm::native::rt::NativeRtCurveExpandPc cpc{};
             std::string cerr;
             if (!gm::native::rt::pack_curve_expand_pc(
@@ -451,6 +452,7 @@ bool expand_sidecar_items_on_gpu(
             std::memcpy(kfCpu + item.kfTableOffset, item.kfVAs.data(), kfBytes);
             std::memset(sidecarCpu + slot.sub_offset, 0, gm::native::rt::kRtSidecarHeaderBytes);
             std::memcpy(sidecarCpu + slot.sub_offset, &item.hdr, sizeof(item.hdr));
+            std::atomic_thread_fence(std::memory_order_release);
             gm::native::rt::NativeRtMotionBlasExpandPc mpc{};
             std::string merr;
             if (!gm::native::rt::pack_motion_blas_expand_pc(
@@ -1071,6 +1073,8 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     uint64_t _compactedSize;
     uint32_t _copyGroupsX;
     uint32_t _updateThreads;
+    uint32_t _nestingDepth;
+    NSArray<GarnetNativeAccelerationStructure *> *_retainedSidecarChildren;
     id _parentHeap;
     uint64_t _heapHandle;
     NSUInteger _heapOffset;
@@ -1222,6 +1226,12 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
 - (uint64_t)gmCompactedSize { return _compactedSize; }
 - (uint32_t)gmCopyDispatchSizeX { return _copyGroupsX; }
 - (uint32_t)gmUpdateDispatchSizeX { return _updateThreads; }
+- (uint32_t)gmNestingDepth { return _nestingDepth; }
+- (void)gmSetNestingDepth:(uint32_t)depth { _nestingDepth = depth; }
+- (nullable NSArray<GarnetNativeAccelerationStructure *> *)gmRetainedSidecarChildren { return _retainedSidecarChildren; }
+- (void)gmSetRetainedSidecarChildren:(nullable NSArray<GarnetNativeAccelerationStructure *> *)children {
+    _retainedSidecarChildren = children;
+}
 
 - (void)gmSetBuilt:(BOOL)built
         refittable:(BOOL)refittable
@@ -1950,6 +1960,17 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             compactedSize:std::min<uint64_t>(compSz, plan.result_bytes)
               copyGroupsX:asHdr.copy_dispatch_size[0]
             updateThreads:asHdr.update_dispatch_size[0]];
+        uint32_t nestingDepth = 0u;
+        NSMutableArray<GarnetNativeAccelerationStructure *> *retainedScChildren = nil;
+        if (isTlas) {
+            uint32_t maxChildDepth = 0u;
+            for (GarnetNativeAccelerationStructure *cas : tlasChildBlas) {
+                const uint32_t cd = [cas gmNestingDepth];
+                if (cd > maxChildDepth) maxChildDepth = cd;
+            }
+            nestingDepth = 1u + maxChildDepth;
+        }
+        [dstAS gmSetNestingDepth:nestingDepth];
         /* For TLAS builds referencing any curve/motion BLAS, populate the 'RTTS' per-instance
          * sidecar indirection table so slot 30 resolves each instance's BLAS sidecar safely. */
         if (isTlas && !tlasChildBlas.empty() && tlasInstCount > 0u) {
@@ -1958,7 +1979,11 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             bool anyChildSidecar = false;
             for (GarnetNativeAccelerationStructure *cas : tlasChildBlas) {
                 const uint64_t scva = [cas gmSidecarGpuVA];
-                if (scva != 0ull) anyChildSidecar = true;
+                if (scva != 0ull) {
+                    anyChildSidecar = true;
+                    if (!retainedScChildren) retainedScChildren = [NSMutableArray array];
+                    [retainedScChildren addObject:cas];
+                }
                 blasSidecarVAs.push_back(scva);
             }
             if (anyChildSidecar) {
@@ -2007,9 +2032,11 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                     }
                     std::memset(bSidecar.cpu, 0, static_cast<size_t>(bSidecar.size));
                     std::memcpy(bSidecar.cpu, rttsTable.data(), rttsTable.size());
+                    std::atomic_thread_fence(std::memory_order_release);
                 }
             }
         }
+        [dstAS gmSetRetainedSidecarChildren:(bSidecar.bo_opaque ? retainedScChildren : nil)];
         /* Always swap bSidecar (including empty {}) so rebuilding without curve/motion
          * clears any stale sidecar BO from a prior build on dstAS. */
         {
@@ -2420,6 +2447,8 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                 compactedSize:[srcAS gmCompactedSize]
                   copyGroupsX:[srcAS gmCopyDispatchSizeX]
                 updateThreads:[srcAS gmUpdateDispatchSizeX]];
+            [dstAS gmSetNestingDepth:[srcAS gmNestingDepth]];
+            [dstAS gmSetRetainedSidecarChildren:[srcAS gmRetainedSidecarChildren]];
             set_rt_blas_meta(dstAS, execSrcMeta);
         }
         cleanup();
@@ -2553,6 +2582,8 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
               compactedSize:[src gmCompactedSize]
                 copyGroupsX:[src gmCopyDispatchSizeX]
               updateThreads:[src gmUpdateDispatchSizeX]];
+            [dst gmSetNestingDepth:[src gmNestingDepth]];
+            [dst gmSetRetainedSidecarChildren:[src gmRetainedSidecarChildren]];
             return nil;
         }
         std::lock_guard<std::mutex> runLock(core->runnerMutex);
@@ -2572,6 +2603,8 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
           compactedSize:[src gmCompactedSize]
             copyGroupsX:[src gmCopyDispatchSizeX]
           updateThreads:[src gmUpdateDispatchSizeX]];
+        [dst gmSetNestingDepth:[src gmNestingDepth]];
+        [dst gmSetRetainedSidecarChildren:[src gmRetainedSidecarChildren]];
         return nil;
     }];
 }

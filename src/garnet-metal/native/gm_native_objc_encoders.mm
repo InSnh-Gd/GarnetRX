@@ -68,6 +68,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     GarnetNativeCommandBuffer *_cmdBuf;
     GarnetNativeComputePipelineState *_pipeline;
     gm::native::mtl::SlotBinding _slots[gm::native::mtl::kMaxBufferBindings];
+    GarnetNativeAccelerationStructure *_boundAS[gm::native::mtl::kMaxBufferBindings];
     id _textures[gm::native::kNativeComputeTexDescLimit];
     std::vector<std::pair<GarnetNativeTexture *, bool>> _usedSurfaces; /* IOSurface, written */
     GarnetNativeSamplerState *_samplers[gm::native::kNativeComputeSampDescLimit];
@@ -208,6 +209,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     }
 
     auto &slot = _slots[index];
+    _boundAS[index] = nil;
     slot.buffer = gbuf;
     slot.baseVA = gbuf ? [gbuf gmBaseGpuVA] : 0ull;
     slot.effectiveVA = effVA;
@@ -334,6 +336,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     if (as) {
         [_cmdBuf gmRetainInFlight:as];
     }
+    _boundAS[bufferIndex] = as;
     if (_rtSidecarOwnerSlot == static_cast<int32_t>(bufferIndex) && sidecarVA == 0ull) {
         auto &sc = _slots[kScSlot];
         sc.buffer = nil;
@@ -542,6 +545,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     }
 
     auto &slot = _slots[index];
+    _boundAS[index] = nil;
     slot.buffer = nil;
     slot.baseVA = gpuVA;
     slot.effectiveVA = gpuVA;
@@ -744,7 +748,17 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
 
 - (void)gmSnapshotAndAppendItem:(gm::native::mtl::ComputeDispatchItem &)item {
     const auto &resources = [_pipeline gmFunction].gmComputeResources;
-    if (const auto &bindings = [_pipeline gmBindings]; bindings && bindings->stage_input) {
+    const auto &bindings = [_pipeline gmBindings];
+    if (!bindings || !bindings->rt_uses_multi_level) {
+        for (uint32_t i = 0u; i < _maxBoundSlotPlusOne; ++i) {
+            if (_boundAS[i] && [_boundAS[i] gmNestingDepth] >= 2u) {
+                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"single-level RT pipeline cannot traverse multi-level acceleration structure")];
+                return;
+            }
+        }
+    }
+    if (bindings && bindings->stage_input) {
         for (uint32_t i = 0u; i < 31u; ++i) {
             if (!(resources.dynamicStrideMask & (1u << i)) || _attributeStrides[i] != UINT32_MAX) continue;
             [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(

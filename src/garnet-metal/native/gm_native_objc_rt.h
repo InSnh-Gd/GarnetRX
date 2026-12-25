@@ -79,6 +79,10 @@ __attribute__((visibility("hidden")))
 - (uint64_t)gmCompactedSize;
 - (uint32_t)gmCopyDispatchSizeX;
 - (uint32_t)gmUpdateDispatchSizeX;
+- (uint32_t)gmNestingDepth;
+- (void)gmSetNestingDepth:(uint32_t)depth;
+- (nullable NSArray<GarnetNativeAccelerationStructure *> *)gmRetainedSidecarChildren;
+- (void)gmSetRetainedSidecarChildren:(nullable NSArray<GarnetNativeAccelerationStructure *> *)children;
 - (void)gmSetBuilt:(BOOL)built
         refittable:(BOOL)refittable
          compacted:(BOOL)compacted

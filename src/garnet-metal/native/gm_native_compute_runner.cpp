@@ -1283,7 +1283,7 @@ static std::shared_ptr<const NativeKernelBindings> kernel_bindings(const gm::air
                                         {s.raw_state[0], s.raw_state[1]}});
     out->threadgroup_offsets = meta.dynamic_threadgroup_table;
     out->stage_input = meta.uses_stage_input;
-    out->logs = meta.uses_log;
+    out->logs = meta.uses_log; out->rt_uses_multi_level = meta.rt_uses_multi_level;
     out->imageblock_stride = meta.imageblock_stride;
     out->uses_heap = compiled.uses_tier2_heap;
     out->reads_pointers = compiled.reads_memory_pointers;
