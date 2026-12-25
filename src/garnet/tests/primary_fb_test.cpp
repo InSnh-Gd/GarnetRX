@@ -3110,6 +3110,54 @@ int main() {
 		       "effective_display_accel_gates gates 30-bit/HDR10/scaled/metalBacked OFF in safe mode");
 	}
 
+	{
+		// IOFramebuffer::handleEvent() power-state transition plan (IOGraphicsFamily S3 contract).
+		const auto noop2 = plan_fb_power_events(2u, 2u);
+		const auto noop1 = plan_fb_power_events(1u, 1u);
+		const auto noop0 = plan_fb_power_events(0u, 0u);
+		expect(!noop2.preWillPowerOff && !noop2.preWillSleep && !noop2.preWillPowerOn &&
+		       !noop2.postDidPowerOff && !noop2.postDidWake && !noop2.postDidPowerOn &&
+		       !noop1.postDidWake && !noop0.postDidWake,
+		       "plan_fb_power_events is a no-op when state does not change");
+
+		const auto dpmsOff = plan_fb_power_events(2u, 1u);
+		expect(dpmsOff.preWillPowerOff && !dpmsOff.preWillSleep && !dpmsOff.preWillPowerOn &&
+		       !dpmsOff.postDidPowerOff && !dpmsOff.postDidWake && !dpmsOff.postDidPowerOn,
+		       "plan_fb_power_events(2->1) emits WillPowerOff only (no WillSleep/DidPowerOff)");
+
+		const auto dpmsOn = plan_fb_power_events(1u, 2u);
+		expect(!dpmsOn.preWillPowerOff && !dpmsOn.preWillSleep && !dpmsOn.preWillPowerOn &&
+		       !dpmsOn.postDidPowerOff && !dpmsOn.postDidWake && dpmsOn.postDidPowerOn,
+		       "plan_fb_power_events(1->2) emits DidPowerOn only (no duplicate DidWake)");
+
+		const auto sleepFromDoze = plan_fb_power_events(1u, 0u);
+		expect(sleepFromDoze.preWillPowerOff && sleepFromDoze.preWillSleep && !sleepFromDoze.preWillPowerOn &&
+		       sleepFromDoze.postDidPowerOff && !sleepFromDoze.postDidWake && !sleepFromDoze.postDidPowerOn,
+		       "plan_fb_power_events(1->0) emits WillPowerOff + WillSleep(1) + DidPowerOff");
+
+		const auto sleepFromOn = plan_fb_power_events(2u, 0u);
+		expect(sleepFromOn.preWillPowerOff && sleepFromOn.preWillSleep && sleepFromOn.postDidPowerOff &&
+		       !sleepFromOn.postDidWake && !sleepFromOn.postDidPowerOn,
+		       "plan_fb_power_events(2->0) emits WillPowerOff + WillSleep(1) + DidPowerOff");
+
+		const auto wakeToDoze = plan_fb_power_events(0u, 1u);
+		expect(!wakeToDoze.preWillPowerOff && !wakeToDoze.preWillSleep && wakeToDoze.preWillPowerOn &&
+		       !wakeToDoze.postDidPowerOff && wakeToDoze.postDidWake && wakeToDoze.postDidPowerOn,
+		       "plan_fb_power_events(0->1) emits WillPowerOn + DidWake(1) + DidPowerOn");
+
+		const auto wakeToOn = plan_fb_power_events(0u, 2u);
+		expect(!wakeToOn.preWillPowerOff && !wakeToOn.preWillSleep && wakeToOn.preWillPowerOn &&
+		       !wakeToOn.postDidPowerOff && wakeToOn.postDidWake && wakeToOn.postDidPowerOn,
+		       "plan_fb_power_events(0->2) emits WillPowerOn + DidWake(1) + DidPowerOn");
+
+		const auto clamped = plan_fb_power_events(0u, 9u);
+		expect(clamped.preWillPowerOn && clamped.postDidWake && clamped.postDidPowerOn,
+		       "plan_fb_power_events clamps states > 2 to active wake");
+		const auto clampedNoop = plan_fb_power_events(2u, 5u);
+		expect(!clampedNoop.preWillPowerOff && !clampedNoop.postDidWake && !clampedNoop.postDidPowerOn,
+		       "plan_fb_power_events treats 2 -> >2 as unchanged active state");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

@@ -2445,19 +2445,25 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
                    : kIOReturnNotWritable;
     }
     if (attribute == kIOPowerAttribute) {
-        const uint32_t next = static_cast<uint32_t>(value);
+        const uint32_t next = (static_cast<uint32_t>(value) > 2u) ? 2u : static_cast<uint32_t>(value);
+        const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
         const bool hwAllowed = rdna4fbprimary::dpms_hw_allowed(
-            __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u,
+            stopping,
             __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u,
             garnet_primary_fb_transitions_blocked(),
             true);
         IOLockLock(fFbLock);
         const uint32_t prev = fPowerState;
-        const bool goingOff = (next < 2u && prev >= 2u);
-        const bool goingOn  = (next >= 2u && prev < 2u);
+        const auto evPlan = rdna4fbprimary::plan_fb_power_events(prev, next);
         rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
         IOLockUnlock(fFbLock);
-        if (goingOff && hwAllowed) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOff, nullptr);
+        // IOFramebuffer::handleEvent() updates IOGraphicsFamily/IOAcceleratorFamily2 software
+        // state on IOGraphicsWorkLoop and must not be gated on hwAllowed/fSystemSleeping.
+        if (!stopping) {
+            if (evPlan.preWillPowerOff) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOff, nullptr);
+            if (evPlan.preWillSleep)    (void)fbParentHandleEvent(this, kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
+            if (evPlan.preWillPowerOn)  (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOn, nullptr);
+        }
 
         IOLockLock(fFbLock);
         const bool wasBlank = fDpmsBlanked;
@@ -2499,7 +2505,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
             syncWakeRetry();
             syncUclkWatchdog();
             syncHdrExitTimer();
-            if (goingOn) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
+        }
+        if (!stopping) {
+            if (evPlan.postDidPowerOff) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOff, nullptr);
+            if (evPlan.postDidWake)     (void)fbParentHandleEvent(this, kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
+            if (evPlan.postDidPowerOn)  (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
         }
         return rc;
     }
@@ -2622,9 +2632,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
                     setWsaaDeferAtomic(false);
                     doCursorFlush = !fDpmsBlanked && !nowBlocked;
                 } else {
-                    // Commit failed and rolled back to fHwCommitted*: keep fWsaaState unchanged
-                    // so caller retries do not short-circuit as NoChange, while clearing the
-                    // flip gate and flushing deferred cursor so display/cursor never stall.
+                    // Commit failed and rolled back to fHwCommitted*: exit Defer cleanly to
+                    // nextState so subsequent setDisplayMode() calls from WindowServer commit
+                    // to hardware instead of being silently swallowed into a stale Defer state.
+                    fWsaaState = nextState;
+                    fWsaaTransactional = nextTransactional;
                     fWsaaDeferredModePending = false;
                     fWsaaDeferredGammaPending = false;
                     setWsaaDeferAtomic(false);

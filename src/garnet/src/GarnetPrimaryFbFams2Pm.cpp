@@ -1692,8 +1692,9 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
                     };
                     const rdna4det::Hw detHw = make_det_hw(&snapCk);
                     if (rdna4det::snapshot_dchubbub_for_s3(detHw, &fDchubbubS3Snap)) {
-                        RDNA4LOG("primary-fb: DCHUBBUB S3 snapshot saved (timer=%#x rsv=%#x wmUrgA=%#x wmMask=%#llx hasSat=%u)",
+                        RDNA4LOG("primary-fb: DCHUBBUB S3 snapshot saved (timer=%#x rsv=%#x dram=%#x wmUrgA=%#x wmMask=%#llx hasSat=%u)",
                                  fDchubbubS3Snap.globalTimerCntl, fDchubbubS3Snap.compbufRsvSpace,
+                                 fDchubbubS3Snap.dramStateCntl,
                                  fDchubbubS3Snap.wmRegs[0],
                                  static_cast<unsigned long long>(fDchubbubS3Snap.wmValidMask),
                                  fDchubbubS3Snap.hasArbSatLevel ? 1u : 0u);
@@ -1800,16 +1801,18 @@ bool AMDGarnetPrimaryFramebuffer::coldWakePrimaryLocked(GarnetDriver *driver,
                 driver, &fActiveOutput, "primaryfb-s3-dchubbub", fMaxDispClkKhz, fMaxDppClkKhz
             };
             const rdna4det::Hw detHw = make_det_hw(&restCk);
-            const uint32_t preTmr = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2GlobalTimerCntl) : 0u;
-            const uint32_t preRsv = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2CompbufRsvSpace) : 0u;
-            const uint32_t preWm  = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2WmUrgA) : 0u;
+            const uint32_t preTmr  = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2GlobalTimerCntl) : 0u;
+            const uint32_t preRsv  = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2CompbufRsvSpace) : 0u;
+            const uint32_t preDram = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2DramStateCntl) : 0u;
+            const uint32_t preWm   = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2WmUrgA) : 0u;
             const bool restOk = rdna4det::restore_dchubbub_after_s3(detHw, fDchubbubS3Snap);
-            const uint32_t postTmr = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2GlobalTimerCntl) : 0u;
-            const uint32_t postRsv = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2CompbufRsvSpace) : 0u;
-            const uint32_t postWm  = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2WmUrgA) : 0u;
-            RDNA4LOG("primary-fb: post-D3cold DCHUBBUB restore=%u valid=%u timer=%#x->%#x rsv=%#x->%#x wmUrgA=%#x->%#x wmMask=%#llx",
+            const uint32_t postTmr  = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2GlobalTimerCntl) : 0u;
+            const uint32_t postRsv  = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2CompbufRsvSpace) : 0u;
+            const uint32_t postDram = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2DramStateCntl) : 0u;
+            const uint32_t postWm   = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2WmUrgA) : 0u;
+            RDNA4LOG("primary-fb: post-D3cold DCHUBBUB restore=%u valid=%u timer=%#x->%#x rsv=%#x->%#x dram=%#x->%#x wmUrgA=%#x->%#x wmMask=%#llx",
                      restOk ? 1u : 0u, fDchubbubS3Snap.valid ? 1u : 0u,
-                     preTmr, postTmr, preRsv, postRsv, preWm, postWm,
+                     preTmr, postTmr, preRsv, postRsv, preDram, postDram, preWm, postWm,
                      static_cast<unsigned long long>(fDchubbubS3Snap.wmValidMask));
         }
     }

@@ -2273,6 +2273,44 @@ inline rdna4peer::PrimaryView makePrimaryView(const rdna4peer::Snapshot &snap,
 	return p;
 }
 
+// IOFramebuffer::handleEvent() sequence for kIOPowerAttribute transitions across
+// sleep (0), doze / display-sleep (1), and active wake (2), matching
+// IOGraphicsFamily's sleep/wake notification contract.
+// Passing info=(void*)1 for WillSleep updates IOFramebuffer sleep state without
+// duplicating IOFramebuffer::systemWork()'s (kIOFBNotifyWillSleep, NULL).
+// Passing info=(void*)1 for DidWake on every 0 -> >=1 transition (including 0 -> 1
+// doze/DarkWake) triggers restoreFramebuffer(4) and delivers (kIOFBNotifyDidWake, NULL)
+// to IOAccelDisplayPipe so IOAccelDisplayMachine re-enables IOGraphicsAccelerator2.
+struct FbPowerEventPlan {
+    bool preWillPowerOff  { false }; // kIOFBNotifyWillPowerOff (7, nullptr)
+    bool preWillSleep     { false }; // kIOFBNotifyWillSleep    (3, (void*)1)
+    bool preWillPowerOn   { false }; // kIOFBNotifyWillPowerOn  (6, nullptr)
+    bool postDidPowerOff  { false }; // kIOFBNotifyDidPowerOff  (5, nullptr)
+    bool postDidWake      { false }; // kIOFBNotifyDidWake      (4, (void*)1)
+    bool postDidPowerOn   { false }; // kIOFBNotifyDidPowerOn   (8, nullptr)
+};
+
+constexpr FbPowerEventPlan plan_fb_power_events(uint32_t prevState, uint32_t nextState) {
+    const uint32_t prev = (prevState > 2u) ? 2u : prevState;
+    const uint32_t next = (nextState > 2u) ? 2u : nextState;
+    FbPowerEventPlan p {};
+    if (prev == next) return p;
+    if (next == 0u) {
+        p.preWillPowerOff = true;
+        p.preWillSleep    = true;
+        p.postDidPowerOff = true;
+    } else if (prev == 0u) {
+        p.preWillPowerOn  = true;
+        p.postDidWake     = true;
+        p.postDidPowerOn  = true;
+    } else if (prev >= 2u && next == 1u) {
+        p.preWillPowerOff = true;
+    } else if (prev == 1u && next >= 2u) {
+        p.postDidPowerOn  = true;
+    }
+    return p;
+}
+
 inline bool need_modeset_dml_resize(bool geomChanged, bool isDp,
                                     bool useOdmCombine, bool wasOdmCombined,
                                     uint64_t targetPixClkHz, uint64_t curPixClkHz,

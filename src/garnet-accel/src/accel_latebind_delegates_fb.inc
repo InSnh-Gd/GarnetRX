@@ -646,20 +646,23 @@ IOReturn late_fb_set_attr(void *self, IOSelect attribute, uintptr_t value) {
     LateFbExtra *fe = fb_extra(self);
     if (garnetaccel::fb_power_attr(attribute)) {
         const uint32_t prev = fe->fPowerState;
-        const uint32_t next = static_cast<uint32_t>(value);
+        const uint32_t next = (static_cast<uint32_t>(value) > 2u) ? 2u : static_cast<uint32_t>(value);
         const bool stopping = (__atomic_load_n(&fe->fStopping, __ATOMIC_ACQUIRE) != 0u);
         const bool online   = !stopping && late_fb_refresh_state(self, fe);
-        const bool goingOff = (next < 2u && prev >= 2u);
-        const bool goingOn  = (next >= 2u && prev < 2u);
-        if (!stopping && goingOff && gLate.fbHandleEventFn) {
-            (void)gLate.fbHandleEventFn(self, kIOFBNotifyWillPowerOff, nullptr);
+        const auto evPlan   = garnetaccel::plan_fb_power_events(prev, next);
+        if (!stopping && gLate.fbHandleEventFn) {
+            if (evPlan.preWillPowerOff) (void)gLate.fbHandleEventFn(self, kIOFBNotifyWillPowerOff, nullptr);
+            if (evPlan.preWillSleep)    (void)gLate.fbHandleEventFn(self, kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
+            if (evPlan.preWillPowerOn)  (void)gLate.fbHandleEventFn(self, kIOFBNotifyWillPowerOn, nullptr);
         }
         fe->fPowerState = next;
         const uint32_t eff = garnetaccel::fb_effective_power(fe->fPowerState, fe->fConnPower);
         if (online && fe->fOps && fe->fOps->power) (void)fe->fOps->power(fe->fNub, eff);
         if (!stopping && fe->fOps && fe->fOps->trace) fe->fOps->trace(GARNET_DTR_POWER, eff, fe->fIndex);
-        if (!stopping && goingOn && gLate.fbHandleEventFn) {
-            (void)gLate.fbHandleEventFn(self, kIOFBNotifyDidPowerOn, nullptr);
+        if (!stopping && gLate.fbHandleEventFn) {
+            if (evPlan.postDidPowerOff) (void)gLate.fbHandleEventFn(self, kIOFBNotifyDidPowerOff, nullptr);
+            if (evPlan.postDidWake)     (void)gLate.fbHandleEventFn(self, kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
+            if (evPlan.postDidPowerOn)  (void)gLate.fbHandleEventFn(self, kIOFBNotifyDidPowerOn, nullptr);
         }
         return kIOReturnSuccess;
     }
