@@ -916,10 +916,10 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         rflags.max_vertex_amp_count = _maxVertexAmplificationCount;
         for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
             if (_blends[i].blend_enable &&
-                ((_blends[i].src_rgb >= 15u && _blends[i].src_rgb <= 18u) ||
-                 (_blends[i].dst_rgb >= 15u && _blends[i].dst_rgb <= 18u) ||
-                 (_blends[i].src_alpha >= 15u && _blends[i].src_alpha <= 18u) ||
-                 (_blends[i].dst_alpha >= 15u && _blends[i].dst_alpha <= 18u))) {
+                ((_blends[i].src_rgb >= 13u && _blends[i].src_rgb <= 16u) ||
+                 (_blends[i].dst_rgb >= 13u && _blends[i].dst_rgb <= 16u) ||
+                 (_blends[i].src_alpha >= 13u && _blends[i].src_alpha <= 16u) ||
+                 (_blends[i].dst_alpha >= 13u && _blends[i].dst_alpha <= 16u))) {
                 rflags.dual_source_blend = true;
                 break;
             }

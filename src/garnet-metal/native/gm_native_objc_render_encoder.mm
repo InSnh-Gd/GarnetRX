@@ -430,9 +430,9 @@ struct IoSurfaceWrites {
     _objBindVer = 1ull;
     if (_core) {
         std::lock_guard<std::mutex> gfxLock(_core->gfxMutex);
-        if (_core->recycledRenderPools) {
-            _pools = std::static_pointer_cast<RenderEncoderPools>(_core->recycledRenderPools);
-            _core->recycledRenderPools.reset();
+        if (!_core->recycledRenderPools.empty()) {
+            _pools = std::static_pointer_cast<RenderEncoderPools>(_core->recycledRenderPools.back());
+            _core->recycledRenderPools.pop_back();
         }
     }
     if (!_pools) {
@@ -454,8 +454,8 @@ struct IoSurfaceWrites {
     if (_pools && _core) {
         _pools->clear_keep_capacity();
         std::lock_guard<std::mutex> gfxLock(_core->gfxMutex);
-        if (!_core->recycledRenderPools) {
-            _core->recycledRenderPools = std::move(_pools);
+        if (_core->recycledRenderPools.size() < gm::native::mtl::GarnetDeviceCore::kMaxRecycledRenderPools) {
+            _core->recycledRenderPools.push_back(std::move(_pools));
         }
     }
 }
@@ -1518,7 +1518,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         const bool strip = d.call.prim_type == GM_NATIVE_PRIM_LINESTRIP ||
                            d.call.prim_type == GM_NATIVE_PRIM_TRISTRIP;
         d.call.prim_restart = _restartOverride ? _restartEnabled : strip;
-        d.call.prim_restart_index = _restartOverride ? _restartIndex : 0xFFFFFFFFu;
+        d.call.prim_restart_index = _restartOverride
+            ? _restartIndex
+            : ((d.call.index_type == GM_NATIVE_IDX_UINT16) ? 0xFFFFu : 0xFFFFFFFFu);
     }
     d.depthStencil = _depthStencil;
     if (_meshPipeline) {
@@ -2093,8 +2095,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                      * destructed before this guard, so direct unlocked writes
                      * here would race with concurrent encoders. */
                     std::lock_guard<std::mutex> gLock(core->gfxMutex);
-                    if (!core->recycledRenderPools) {
-                        core->recycledRenderPools = std::move(pools);
+                    if (core->recycledRenderPools.size() < gm::native::mtl::GarnetDeviceCore::kMaxRecycledRenderPools) {
+                        core->recycledRenderPools.push_back(std::move(pools));
                     }
                 }
             }

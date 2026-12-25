@@ -2110,11 +2110,17 @@ MtlStatus validate_tex_tex_copy(const ValidatedTexDesc &src,
 }
 
 uint32_t native_vertex_amp_max_count(const char *env_override) {
-    const char *val = env_override ? env_override : std::getenv("GARNET_NATIVE_VERTEX_AMP");
-    if (val && val[0] == '0' && val[1] == '\0') {
-        return 1u;
+    if (env_override) {
+        if (env_override[0] == '0' && env_override[1] == '\0') {
+            return 1u;
+        }
+        return kMaxVertexAmpCount;
     }
-    return kMaxVertexAmpCount;
+    static const uint32_t cached = []() -> uint32_t {
+        const char *val = std::getenv("GARNET_NATIVE_VERTEX_AMP");
+        return (val && val[0] == '0' && val[1] == '\0') ? 1u : kMaxVertexAmpCount;
+    }();
+    return cached;
 }
 
 bool validate_vertex_amplification(uint64_t count,

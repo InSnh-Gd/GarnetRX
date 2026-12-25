@@ -101,13 +101,13 @@ struct RecordedDraw {
     uint64_t vsBindVer = 0ull;
     uint64_t fsBindVer = 0ull;
     uint64_t objBindVer = 0ull;
-    uint64_t vsBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
-    uint32_t vsBufLens[gm::native::mtl::kMaxBufferBindings] = {};
-    uint32_t vsStrides[gm::native::mtl::kMaxBufferBindings] = {}; /* dynamic vertex strides */
-    uint64_t fsBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
-    uint32_t fsBufLens[gm::native::mtl::kMaxBufferBindings] = {};
-    uint64_t objBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
-    uint32_t objBufLens[gm::native::mtl::kMaxBufferBindings] = {};
+    uint64_t vsBufVAs[gm::native::mtl::kMaxBufferBindings];
+    uint32_t vsBufLens[gm::native::mtl::kMaxBufferBindings];
+    uint32_t vsStrides[gm::native::mtl::kMaxBufferBindings]; /* dynamic vertex strides */
+    uint64_t fsBufVAs[gm::native::mtl::kMaxBufferBindings];
+    uint32_t fsBufLens[gm::native::mtl::kMaxBufferBindings];
+    uint64_t objBufVAs[gm::native::mtl::kMaxBufferBindings];
+    uint32_t objBufLens[gm::native::mtl::kMaxBufferBindings];
     gm::native::RenderSliceRange vsTextures;
     gm::native::RenderSliceRange fsTextures;
     gm::native::RenderSliceRange objTextures;
@@ -117,7 +117,7 @@ struct RecordedDraw {
     gm::native::RenderSliceRange retainedBuffers;
     uint32_t ampCount = 1u;
     uint32_t colorMap = gm::native::kColorMapIdentity; /* setColorAttachmentMap: */
-    gm::native::mtl::VertexAmpViewMapping ampMappings[gm::native::mtl::kMaxVertexAmpCount] = {};
+    gm::native::mtl::VertexAmpViewMapping ampMappings[gm::native::mtl::kMaxVertexAmpCount];
     gm::native::RenderSliceRange extraViewports;
     gm::native::RenderSliceRange extraScissors;
 };

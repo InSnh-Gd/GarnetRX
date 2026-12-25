@@ -1205,12 +1205,6 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return nil;
     }
     const bool needsRepitch = (!texelBuffer && (bytesPerRow % 128u) != 0u);
-    if (needsRepitch && !subBO.cpu) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(5, @"unaligned buffer texture without CPU mapping");
-        }
-        return nil;
-    }
     const uint64_t effectiveBpr =
         needsRepitch ? ((bytesPerRow + 255ull) & ~255ull) : bytesPerRow;
     const uint64_t rowCount = static_cast<uint64_t>(_desc.height);
@@ -1284,12 +1278,55 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 return nil;
             }
         }
-        const uint8_t *srcBase = static_cast<const uint8_t *>(subBO.cpu) + offset;
-        uint8_t *dstBase = static_cast<uint8_t *>(shadowBo.cpu);
-        for (uint64_t y = 0; y < rowCount; ++y) {
-            std::memcpy(dstBase + y * effectiveBpr,
-                        srcBase + y * bytesPerRow,
-                        static_cast<size_t>(minRow));
+        if (subBO.cpu) {
+            const uint8_t *srcBase = static_cast<const uint8_t *>(subBO.cpu) + offset;
+            uint8_t *dstBase = static_cast<uint8_t *>(shadowBo.cpu);
+            for (uint64_t y = 0; y < rowCount; ++y) {
+                std::memcpy(dstBase + y * effectiveBpr,
+                            srcBase + y * bytesPerRow,
+                            static_cast<size_t>(minRow));
+            }
+        } else {
+            constexpr uint64_t kMaxBatch = 256ull;
+            std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> rowCopies;
+            rowCopies.reserve(static_cast<size_t>(std::min<uint64_t>(rowCount, kMaxBatch)));
+            bool sdmaOk = true;
+            std::string sdmaErr;
+            {
+                std::lock_guard<std::mutex> runLock(core->runnerMutex);
+                if (!core->runner || !core->runner->is_initialized()) {
+                    sdmaOk = false;
+                    sdmaErr = "compute runner not initialized";
+                } else {
+                    for (uint64_t y0 = 0; y0 < rowCount && sdmaOk; y0 += kMaxBatch) {
+                        rowCopies.clear();
+                        const uint64_t y1 = std::min<uint64_t>(rowCount, y0 + kMaxBatch);
+                        for (uint64_t y = y0; y < y1; ++y) {
+                            gm::native::NativeComputeRunner::NativeSdmaCopySpec cp{};
+                            cp.src_va = subBO.gpu_va + offset + y * bytesPerRow;
+                            cp.dst_va = shadowBo.gpu_va + y * effectiveBpr;
+                            cp.byte_count = minRow;
+                            rowCopies.push_back(cp);
+                        }
+                        const auto sr = core->runner->run_sdma_copies(rowCopies);
+                        if (!sr.ok) {
+                            sdmaOk = false;
+                            sdmaErr = sr.error;
+                        }
+                    }
+                }
+                if (!sdmaOk && core->runner && core->runner->is_initialized()) {
+                    core->runner->free_buffer(shadowBo);
+                }
+            }
+            if (!sdmaOk) {
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(
+                        4, sdmaErr.empty() ? @"GPU buffer texture repitch failed"
+                                           : [NSString stringWithUTF8String:sdmaErr.c_str()]);
+                }
+                return nil;
+            }
         }
         _core = std::move(core);
         _device = device;

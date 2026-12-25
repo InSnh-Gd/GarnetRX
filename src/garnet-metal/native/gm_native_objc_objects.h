@@ -164,8 +164,9 @@ struct GarnetDeviceCore {
     gm::native::StagingGenTracker stagingGenTracker;
 
     /* Render hot-path stage-table bump arena lease pool and flat encoder pool recycling (under gfxMutex). */
+    static constexpr size_t kMaxRecycledRenderPools = 16u;
     gm::native::AsyncRenderArenaLeasePool<gm::native::NativeBo> renderArenaPool;
-    std::shared_ptr<RecycledRenderPoolsHolder> recycledRenderPools;
+    std::vector<std::shared_ptr<RecycledRenderPoolsHolder>> recycledRenderPools;
 
     /* GRBA v3 persistent disk ISA cache (GARNET_NATIVE_DISK_CACHE=0 disables; WS always OFF). */
     std::mutex diskCacheMutex;

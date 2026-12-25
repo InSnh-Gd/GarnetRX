@@ -488,7 +488,7 @@ GarnetDeviceCore::~GarnetDeviceCore() {
     }
     {
         std::lock_guard<std::mutex> gLock(gfxMutex);
-        recycledRenderPools.reset();
+        recycledRenderPools.clear();
         renderArenaPool.destroy_idle([this](gm::native::NativeBo &bo) {
             if (gfxRunner) {
                 gfxRunner->free_buffer(bo);
@@ -816,7 +816,10 @@ static bool probe_host_range_readonly(const void *ptr,
             _managedState.init(static_cast<uint64_t>(length), _bo.gpu_va, isFullBar, true);
             if (_managedState.wants_eager_vram_promotion(true)) {
                 std::string verr;
-                if (core->runner->alloc_private_buffer(length, _vramBo, verr, 0ull)) {
+                const bool vramOk = isFullBar
+                    ? core->runner->alloc_buffer(length, true, _vramBo, verr)
+                    : core->runner->alloc_private_buffer(length, _vramBo, verr, 0ull);
+                if (vramOk) {
                     if (!_managedState.attach_vram(_vramBo.gpu_va)) {
                         core->runner->free_buffer(_vramBo);
                     }
@@ -1194,6 +1197,13 @@ static bool probe_host_range_readonly(const void *ptr,
         }
         sr = _core->runner->run_sdma_copies({cp});
     }
+    if (!sr.ok && _bo.cpu && _vramBo.cpu) {
+        std::memcpy(static_cast<uint8_t *>(_vramBo.cpu) + off,
+                    static_cast<const uint8_t *>(_bo.cpu) + off,
+                    static_cast<size_t>(len));
+        gm::native::flush_write_combined_store_fence();
+        sr.ok = true;
+    }
     if (!sr.ok) {
         std::lock_guard<std::mutex> lock(_managedMu);
         _managedState.restore_upload_span(off, len);
@@ -1248,6 +1258,10 @@ static bool probe_host_range_readonly(const void *ptr,
             return NO;
         }
         sr = _core->runner->run_sdma_copies({cp});
+    }
+    if (!sr.ok && _bo.cpu && _vramBo.cpu) {
+        std::memcpy(_bo.cpu, _vramBo.cpu, static_cast<size_t>(len));
+        sr.ok = true;
     }
     if (!sr.ok) {
         std::lock_guard<std::mutex> lock(_managedMu);

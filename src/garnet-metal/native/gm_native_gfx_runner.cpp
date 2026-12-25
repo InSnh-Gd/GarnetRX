@@ -29,7 +29,7 @@ namespace gm::native {
 
 namespace {
 
-[[maybe_unused]] constexpr uint32_t kGfxIbRingSlots = 4u;
+[[maybe_unused]] constexpr uint32_t kGfxIbRingSlots = 32u;
 [[maybe_unused]] constexpr uint32_t kGfxIbChunkCount = 8u;
 [[maybe_unused]] constexpr uint64_t kGfxIbChunkBytes = 64ull * 1024ull; /* 64 KiB per chained IB chunk per ring slot */
 [[maybe_unused]] constexpr uint64_t kAcdSeqRingUmq = 1ull << 59; /* Matches ac_darwin_umq.h */
