@@ -843,6 +843,35 @@ inline bool iosurface_host_import_allowed(IoSurfaceBackingPath plan_path,
     return iosurface_host_import_eligible(alloc_size, bytes_per_row, base_addr);
 }
 
+/* Planar IOSurface host_import fallback: allows importing a page-aligned surf_base
+ * (full alloc_size) with a 256B-aligned non-page-aligned plane offset (e.g. NV12/P010 UV plane). */
+inline bool iosurface_planar_host_import_allowed(IoSurfaceBackingPath plan_path,
+                                                 uint64_t alloc_size,
+                                                 uint32_t bytes_per_row,
+                                                 uint32_t bpe,
+                                                 uintptr_t surf_base,
+                                                 uintptr_t plane_base,
+                                                 uint64_t span,
+                                                 size_t *out_plane_offset) {
+    if (out_plane_offset) *out_plane_offset = 0u;
+    if (plan_path == IoSurfaceBackingPath::Rejected || bpe == 0u || (bytes_per_row % bpe) != 0u) {
+        return false;
+    }
+    if (!iosurface_host_import_eligible(alloc_size, bytes_per_row, surf_base)) {
+        return false;
+    }
+    size_t off = 0u;
+    if (!iosurface_locked_plane_bounds_ok(surf_base, plane_base, span,
+                                          static_cast<size_t>(alloc_size), &off)) {
+        return false;
+    }
+    if ((off % 256u) != 0u) {
+        return false;
+    }
+    if (out_plane_offset) *out_plane_offset = off;
+    return true;
+}
+
 /* Non-ioaccel_vram IOSurface linear mirror BOs strictly stay in GTT (never WC BAR0 VRAM)
  * on both Full-BAR and Small-BAR to prevent Issue #21 WC BAR0 CPU readback cliffs. */
 inline constexpr bool iosurface_mirror_uses_gtt_only(BarClass /*bar_class*/) {

@@ -523,13 +523,22 @@ static gm::native::MultiRingFence snapshot_submitted_rings(const GarnetDeviceCor
     };
 }
 
-static gm::native::MultiRingFence snapshot_completed_rings(const GarnetDeviceCore &core) {
-    return {
-        core.runner ? core.runner->completed_seq() : 0ull,
-        core.runner ? core.runner->completed_sdma_seq() : 0ull,
-        core.gfxRunner ? core.gfxRunner->completed_seq() : 0ull,
-        core.gfxRunner ? core.gfxRunner->completed_comp_seq() : 0ull,
-    };
+static bool ring_fence_satisfied(const GarnetDeviceCore &core,
+                                 const gm::native::MultiRingFence &f) {
+    if (f.compute_seq != 0ull && core.runner && !core.runner->is_seq_retired(f.compute_seq)) {
+        return false;
+    }
+    if (f.sdma_seq != 0ull && core.runner && !core.runner->is_sdma_seq_retired(f.sdma_seq)) {
+        return false;
+    }
+    if (f.gfx_seq != 0ull && core.gfxRunner && !core.gfxRunner->is_seq_retired(f.gfx_seq)) {
+        return false;
+    }
+    if (f.gfx_comp_seq != 0ull && core.gfxRunner &&
+        !core.gfxRunner->is_comp_seq_retired(f.gfx_comp_seq)) {
+        return false;
+    }
+    return true;
 }
 
 void retire_or_defer_buffer(GarnetDeviceCore &core,
@@ -547,11 +556,11 @@ void retire_or_defer_buffer(GarnetDeviceCore &core,
             if (onRetire) cbs.push_back(std::move(onRetire));
         } else {
             const auto submitted = snapshot_submitted_rings(core);
-            const auto completed = snapshot_completed_rings(core);
             const bool forceDefer =
                 core.submitInFlight.load(std::memory_order_acquire) > 0u;
-            core.deferredBoQueue.enqueue_or_free(
-                bo, submitted, completed,
+            core.deferredBoQueue.enqueue_or_free_if(
+                bo, submitted,
+                [&core](const gm::native::MultiRingFence &f) { return ring_fence_satisfied(core, f); },
                 [&core](gm::native::NativeBuffer &b) { core.runner->free_buffer(b); },
                 cbs, std::move(onRetire), forceDefer);
         }
@@ -564,9 +573,8 @@ void reclaim_deferred_buffers(GarnetDeviceCore &core) {
     {
         std::lock_guard<std::mutex> lock(core.runnerMutex);
         if (core.runner && core.deferredBoQueue.pending_count() > 0u) {
-            const auto completed = snapshot_completed_rings(core);
-            core.deferredBoQueue.reclaim(
-                completed,
+            core.deferredBoQueue.reclaim_if(
+                [&core](const gm::native::MultiRingFence &f) { return ring_fence_satisfied(core, f); },
                 [&core](gm::native::NativeBuffer &b) { core.runner->free_buffer(b); },
                 cbs);
         }

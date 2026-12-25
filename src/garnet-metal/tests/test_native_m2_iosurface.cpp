@@ -1078,6 +1078,34 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     CHECK(resolve_drawable_present_sync_mode(true, false, false) ==
           DrawablePresentSyncMode::LinearMirrorCopy);
 
+    /* 7. Planar NV12/P010 UV-plane zero-copy host_import eligibility (4096B surfBase + 256B planeOff). */
+    {
+        const uintptr_t surfBase = 0x100000u;
+        const uintptr_t uvPlaneBase = surfBase + 7680u; /* 30 * 256B: 256B-aligned, NOT 4096B-aligned */
+        size_t outOff = 0u;
+        CHECK(!iosurface_host_import_allowed(
+            IoSurfaceBackingPath::HostImport, 65536ull, 512u, 2u, uvPlaneBase));
+        CHECK(iosurface_planar_host_import_allowed(
+                  IoSurfaceBackingPath::HostImport, 65536ull, 512u, 2u,
+                  surfBase, uvPlaneBase, 16384ull, &outOff) &&
+              outOff == 7680u);
+        CHECK(!iosurface_planar_host_import_allowed(
+            IoSurfaceBackingPath::HostImport, 65536ull, 512u, 2u,
+            surfBase + 256u, uvPlaneBase, 16384ull, &outOff));
+        CHECK(!iosurface_planar_host_import_allowed(
+            IoSurfaceBackingPath::HostImport, 65536ull, 512u, 2u,
+            surfBase, surfBase + 128u, 16384ull, &outOff));
+        CHECK(!iosurface_planar_host_import_allowed(
+            IoSurfaceBackingPath::HostImport, 16384ull, 512u, 2u,
+            surfBase, uvPlaneBase, 16384ull, &outOff));
+        CHECK(!iosurface_planar_host_import_allowed(
+            IoSurfaceBackingPath::Rejected, 65536ull, 512u, 2u,
+            surfBase, uvPlaneBase, 16384ull, &outOff));
+        CHECK(!iosurface_planar_host_import_allowed(
+            IoSurfaceBackingPath::HostImport, 65536ull, 300u, 2u,
+            surfBase, uvPlaneBase, 16384ull, &outOff));
+    }
+
     ++g_suites_passed;
     return 0;
 }

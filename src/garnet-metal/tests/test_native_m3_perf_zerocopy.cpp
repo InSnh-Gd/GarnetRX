@@ -2272,6 +2272,139 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
                   should_defer_scheduled_until_retire(false, true),
               "IoAccelPublish: scheduleAtRetire is false iff all IOSurface writes published at submit time");
     }
+
+    /* 19. Dual-tag UMQ/kernel-ring retired seqno tracking, IB ring quarantine + slot-kind isolation,
+     *     and planar non-page-aligned (256B-aligned) IOSurface host_import eligibility. */
+    {
+        constexpr uint64_t kUmq = (1ull << 59);
+
+        /* 19a. DualTagRetiredSeq isolates UMQ-tagged and kernel-ring (tag=0) watermarks. */
+        DualTagRetiredSeq dual{};
+        dual.advance(kUmq | 100ull);
+        CHECK(dual.is_retired(kUmq | 100ull, kUmq | 105ull) &&
+                  dual.is_retired(kUmq | 105ull, 0ull) &&
+                  !dual.is_retired(kUmq | 106ull, 0ull),
+              "DualTagRetiredSeq: UMQ peek advances UMQ watermark monotonically");
+        CHECK(!dual.is_retired(5ull, kUmq | 120ull),
+              "DualTagRetiredSeq: UMQ peek never falsely marks kernel-ring (tag=0) seqno retired");
+        dual.advance(5ull);
+        CHECK(dual.is_retired(5ull, kUmq | 120ull) &&
+                  !dual.is_retired(6ull, kUmq | 120ull),
+              "DualTagRetiredSeq: kernel-ring (tag=0) seqno stays retired even when UMQ peek advances");
+        CHECK(dual.latest_for_peek(kUmq | 130ull) == (kUmq | 130ull) &&
+                  dual.latest_for_peek(0ull) == (kUmq | 130ull),
+              "DualTagRetiredSeq: latest_for_peek advances and retains monotonic watermark");
+
+        /* 19b. Mixed-tag NativeInFlightRing backpressure never livelocks when UMQ peek returns
+         *      a different tag than in-flight kernel-ring timeline submits. */
+        NativeInFlightRing ring(4u);
+        DualTagRetiredSeq ring_dual{};
+        ring_dual.advance(kUmq | 50ull);
+        uint32_t slots[4] = {};
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            CHECK(ring.try_acquire([&](uint64_t s) { return ring_dual.is_retired(s, kUmq | 60ull); },
+                                   slots[i]),
+                  "DualTagRing: acquire initial slot");
+            ring.commit(slots[i], static_cast<uint64_t>(i + 1u)); /* kernel-ring tag=0 seqnos 1..4 */
+        }
+        uint32_t wait_calls = 0u;
+        uint32_t reused_slot = 99u;
+        bool waited = false;
+        const bool got_slot = ring.acquire_with_backpressure(
+            [&](uint64_t s) { return ring_dual.is_retired(s, kUmq | 70ull); },
+            [&](uint64_t s, uint64_t) {
+                ++wait_calls;
+                ring_dual.advance(s);
+                return true;
+            },
+            1000000000ull, reused_slot, &waited);
+        CHECK(got_slot && waited && wait_calls == 1u && reused_slot == slots[0],
+              "DualTagRing: backpressure retires oldest tag=0 slot in 1 wait despite UMQ peek");
+        ring.abort(reused_slot);
+
+        /* Defensive guarantee: even if is_complete lags after wait_one succeeds, slot retires in 1 wait. */
+        NativeInFlightRing def_ring(2u);
+        uint32_t d0 = 0u, d1 = 0u, d2 = 99u;
+        CHECK(def_ring.try_acquire([](uint64_t) { return false; }, d0) &&
+                  def_ring.try_acquire([](uint64_t) { return false; }, d1),
+              "DefRing: fill 2 slots");
+        def_ring.commit(d0, 10ull);
+        def_ring.commit(d1, 20ull);
+        uint32_t def_waits = 0u;
+        CHECK(def_ring.acquire_with_backpressure(
+                  [](uint64_t) { return false; },
+                  [&](uint64_t s, uint64_t) {
+                      ++def_waits;
+                      return s == 10ull;
+                  },
+                  1000000000ull, d2) &&
+                  def_waits == 1u && d2 == d0,
+              "DefRing: wait_one success retires exact waited slot even if is_complete stays false");
+        def_ring.abort(d2);
+
+        /* 19c. Quarantine pins unconfirmed slots without wedging oldest_in_flight_seq or drain_all. */
+        NativeInFlightRing qring(3u);
+        uint32_t q0 = 0u, q1 = 0u, q2 = 0u;
+        CHECK(qring.try_acquire([](uint64_t) { return false; }, q0) &&
+                  qring.try_acquire([](uint64_t) { return false; }, q1),
+              "QuarantineRing: acquire 2 slots");
+        qring.quarantine(q0);
+        qring.commit(q1, 42ull);
+        CHECK(qring.quarantined_count() == 1u && qring.in_flight_count() == 2u &&
+                  qring.active_in_flight_count() == 1u && qring.oldest_in_flight_seq() == 42ull,
+              "QuarantineRing: quarantined slot stays pinned in in_flight_count but excluded from active/oldest");
+        uint32_t q_waits = 0u;
+        CHECK(qring.drain_all([](uint64_t) { return false; },
+                              [&](uint64_t s, uint64_t) {
+                                  ++q_waits;
+                                  return s == 42ull;
+                              },
+                              1000000000ull) &&
+                  q_waits == 1u && qring.active_in_flight_count() == 0u &&
+                  qring.in_flight_count() == 1u && qring.quarantined_count() == 1u,
+              "QuarantineRing: drain_all completes healthy slots while keeping quarantined slot pinned");
+        CHECK(qring.try_acquire([](uint64_t) { return false; }, q2) && q2 != q0,
+              "QuarantineRing: quarantined slot is never re-acquired");
+        qring.abort(q2);
+
+        /* 19d. Slot-kind isolation prevents tag=0 Compute seq=1 from prematurely reclaiming SDMA seq=1. */
+        NativeInFlightRing kring(2u);
+        bool slot_is_sdma[2] = {false, false};
+        DualTagRetiredSeq comp_dual{}, sdma_dual{};
+        uint32_t k0 = 0u, k1 = 0u;
+        CHECK(kring.try_acquire_slots([](uint32_t, uint64_t) { return false; }, k0) &&
+                  kring.try_acquire_slots([](uint32_t, uint64_t) { return false; }, k1),
+              "SlotKindRing: acquire compute and sdma slots");
+        slot_is_sdma[k0] = false;
+        kring.commit(k0, 1ull);
+        slot_is_sdma[k1] = true;
+        kring.commit(k1, 1ull);
+        comp_dual.advance(1ull); /* Only compute seq=1 retired; SDMA seq=1 still in flight! */
+        const uint32_t rec = kring.reclaim_slots([&](uint32_t slot, uint64_t seq) {
+            return slot_is_sdma[slot] ? sdma_dual.is_retired(seq) : comp_dual.is_retired(seq);
+        });
+        CHECK(rec == 1u && !kring.slot_in_use(k0) && kring.slot_in_use(k1),
+              "SlotKindRing: retiring compute tag=0 seq=1 leaves SDMA tag=0 seq=1 pinned");
+
+        /* 19e. MultiRingDeferredBoQueue::reclaim_if handles mixed UMQ + kernel-ring GFX seqnos. */
+        MultiRingDeferredBoQueue<uint64_t> defQ;
+        DualTagRetiredSeq gfx_dual{};
+        gfx_dual.advance(kUmq | 99ull);
+        std::vector<uint64_t> freed;
+        std::vector<std::function<void()>> cbs;
+        uint64_t bo1 = 0x1000ull;
+        MultiRingFence sub1{0ull, 0ull, 7ull, 0ull}; /* kernel-ring GFX seq=7 */
+        auto fence_ok = [&](const MultiRingFence &f) {
+            return f.gfx_seq == 0ull || gfx_dual.is_retired(f.gfx_seq, kUmq | 100ull);
+        };
+        defQ.enqueue_or_free_if(bo1, sub1, fence_ok, [&](uint64_t &b) { freed.push_back(b); b = 0ull; }, cbs);
+        CHECK(defQ.pending_count() == 1u && freed.empty(),
+              "DualTagDeferredBo: kernel-ring GFX BO stays deferred while only UMQ peek is retired");
+        gfx_dual.advance(7ull);
+        defQ.reclaim_if(fence_ok, [&](uint64_t &b) { freed.push_back(b); b = 0ull; }, cbs);
+        CHECK(defQ.pending_count() == 0u && freed.size() == 1u && freed[0] == 0x1000ull,
+              "DualTagDeferredBo: kernel-ring GFX BO reclaims once kext watermark reaches 7 despite UMQ peek");
+    }
 }
 
 } // namespace

@@ -293,6 +293,67 @@ private:
 };
 
 /*
+ * Dual-ring retired seqno watermark separating UMQ-tagged seqnos ((seq & kTagMask) != 0)
+ * from kernel-ring seqnos ((seq & kTagMask) == 0). Prevents cross-tag comparisons from
+ * falsely reporting retired kernel-ring timeline submits as unretired when UMQ peeks advance.
+ */
+struct DualTagRetiredSeq {
+    static constexpr uint64_t kTagMask = (0x1Full << 59);
+    mutable std::atomic<uint64_t> umq{0ull};
+    mutable std::atomic<uint64_t> kext{0ull};
+
+    void reset() {
+        umq.store(0ull, std::memory_order_release);
+        kext.store(0ull, std::memory_order_release);
+    }
+
+    static constexpr bool is_umq(uint64_t seq) {
+        return (seq & kTagMask) != 0ull;
+    }
+
+    static constexpr bool same_tag_ge(uint64_t retired, uint64_t target) {
+        if (retired == 0ull || target == 0ull) return false;
+        if ((retired & kTagMask) != (target & kTagMask)) return false;
+        return (retired & ~kTagMask) >= (target & ~kTagMask);
+    }
+
+    static inline void advance_slot(std::atomic<uint64_t> &slot, uint64_t seq) {
+        if (seq == 0ull) return;
+        uint64_t cur = slot.load(std::memory_order_acquire);
+        while (true) {
+            if ((cur & kTagMask) == (seq & kTagMask) &&
+                (cur & ~kTagMask) >= (seq & ~kTagMask)) {
+                return;
+            }
+            if (slot.compare_exchange_weak(cur, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return;
+            }
+        }
+    }
+
+    void advance(uint64_t seq) const {
+        if (seq == 0ull) return;
+        advance_slot(is_umq(seq) ? umq : kext, seq);
+    }
+
+    bool is_retired(uint64_t target, uint64_t peek = 0ull) const {
+        if (target == 0ull) return true;
+        if (peek != 0ull) advance(peek);
+        const uint64_t cur = (is_umq(target) ? umq : kext).load(std::memory_order_acquire);
+        return same_tag_ge(cur, target);
+    }
+
+    uint64_t latest_for_peek(uint64_t peek) const {
+        if (peek != 0ull) {
+            advance(peek);
+            return (is_umq(peek) ? umq : kext).load(std::memory_order_acquire);
+        }
+        const uint64_t u = umq.load(std::memory_order_acquire);
+        return u != 0ull ? u : kext.load(std::memory_order_acquire);
+    }
+};
+
+/*
  * Bounded in-flight ring allocator for IB / stage-table / command slots.
  * Guarantees a slot is never reused until its committed retire_seq completes
  * on the GPU (is_complete(slot.retire_seq) == true).
@@ -320,6 +381,22 @@ public:
         return n;
     }
 
+    uint32_t active_in_flight_count() const {
+        uint32_t n = 0u;
+        for (const auto &s : slots_) {
+            if (s.in_use && !s.quarantined) ++n;
+        }
+        return n;
+    }
+
+    uint32_t quarantined_count() const {
+        uint32_t n = 0u;
+        for (const auto &s : slots_) {
+            if (s.quarantined) ++n;
+        }
+        return n;
+    }
+
     uint64_t reclaim_count() const { return reclaim_count_; }
     uint64_t backpressure_waits() const { return backpressure_waits_; }
 
@@ -331,23 +408,37 @@ public:
         return (slot < slots_.size()) ? slots_[slot].in_use : false;
     }
 
-    uint64_t oldest_in_flight_seq() const {
+    bool oldest_in_flight_slot(uint32_t &out_slot, uint64_t &out_seq) const {
+        uint32_t best_idx = 0u;
         uint64_t oldest = 0ull;
-        for (const auto &s : slots_) {
-            if (s.in_use && s.retire_seq > 0ull) {
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(slots_.size()); ++i) {
+            const auto &s = slots_[i];
+            if (s.in_use && !s.quarantined && s.retire_seq > 0ull) {
                 if (oldest == 0ull || s.retire_seq < oldest) {
                     oldest = s.retire_seq;
+                    best_idx = i;
                 }
             }
         }
-        return oldest;
+        if (oldest == 0ull) return false;
+        out_slot = best_idx;
+        out_seq = oldest;
+        return true;
     }
 
-    template <typename CompleteFn>
-    uint32_t reclaim(CompleteFn &&is_complete) {
+    uint64_t oldest_in_flight_seq() const {
+        uint32_t idx = 0u;
+        uint64_t seq = 0ull;
+        return oldest_in_flight_slot(idx, seq) ? seq : 0ull;
+    }
+
+    template <typename SlotCompleteFn>
+    uint32_t reclaim_slots(SlotCompleteFn &&is_complete_slot) {
         uint32_t reclaimed = 0u;
-        for (auto &s : slots_) {
-            if (s.in_use && s.retire_seq > 0ull && is_complete(s.retire_seq)) {
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(slots_.size()); ++i) {
+            auto &s = slots_[i];
+            if (s.in_use && !s.quarantined && s.retire_seq > 0ull &&
+                is_complete_slot(i, s.retire_seq)) {
                 s.in_use = false;
                 s.retire_seq = 0ull;
                 ++reclaimed;
@@ -358,10 +449,15 @@ public:
     }
 
     template <typename CompleteFn>
-    bool try_acquire(CompleteFn &&is_complete, uint32_t &out_slot) {
+    uint32_t reclaim(CompleteFn &&is_complete) {
+        return reclaim_slots([&](uint32_t, uint64_t seq) { return is_complete(seq); });
+    }
+
+    template <typename SlotCompleteFn>
+    bool try_acquire_slots(SlotCompleteFn &&is_complete_slot, uint32_t &out_slot) {
         const uint32_t cap = static_cast<uint32_t>(slots_.size());
         if (cap == 0u) return false;
-        (void)reclaim(is_complete);
+        (void)reclaim_slots(is_complete_slot);
         for (uint32_t i = 0u; i < cap; ++i) {
             const uint32_t idx = (cursor_ + i) % cap;
             if (!slots_[idx].in_use) {
@@ -375,14 +471,19 @@ public:
         return false;
     }
 
-    template <typename CompleteFn, typename WaitOneFn>
-    bool acquire_with_backpressure(CompleteFn &&is_complete,
-                                   WaitOneFn &&wait_one,
-                                   uint64_t timeout_ns,
-                                   uint32_t &out_slot,
-                                   bool *out_waited = nullptr) {
+    template <typename CompleteFn>
+    bool try_acquire(CompleteFn &&is_complete, uint32_t &out_slot) {
+        return try_acquire_slots([&](uint32_t, uint64_t seq) { return is_complete(seq); }, out_slot);
+    }
+
+    template <typename SlotCompleteFn, typename SlotWaitFn>
+    bool acquire_with_backpressure_slots(SlotCompleteFn &&is_complete_slot,
+                                         SlotWaitFn &&wait_slot,
+                                         uint64_t timeout_ns,
+                                         uint32_t &out_slot,
+                                         bool *out_waited = nullptr) {
         if (out_waited) *out_waited = false;
-        if (try_acquire(is_complete, out_slot)) {
+        if (try_acquire_slots(is_complete_slot, out_slot)) {
             return true;
         }
         ++backpressure_waits_;
@@ -394,15 +495,16 @@ public:
                 : (std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns));
 
         while (true) {
-            if (try_acquire(is_complete, out_slot)) {
+            if (try_acquire_slots(is_complete_slot, out_slot)) {
                 return true;
             }
             const auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
                 return false;
             }
-            const uint64_t oldest = oldest_in_flight_seq();
-            if (oldest == 0ull) {
+            uint32_t oldest_idx = 0u;
+            uint64_t oldest = 0ull;
+            if (!oldest_in_flight_slot(oldest_idx, oldest)) {
                 /* All slots are actively held uncommitted by CPU producers; cannot wait on GPU. */
                 return false;
             }
@@ -411,37 +513,71 @@ public:
                     ? kTimelineTimeoutInfinite
                     : static_cast<uint64_t>(
                           std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
-            if (!wait_one(oldest, rem_ns)) {
+            if (!wait_slot(oldest_idx, oldest, rem_ns)) {
                 /* Final reclaim check before failing closed. */
-                return try_acquire(is_complete, out_slot);
+                return try_acquire_slots(is_complete_slot, out_slot);
+            }
+            /* Defensive guarantee: wait_slot(oldest_idx, oldest) confirmed this exact slot has
+             * retired on the GPU; retire it directly even if a cross-ring tag peek lagged, so a
+             * ring-tag mismatch can never livelock. */
+            if (oldest_idx < slots_.size() && slots_[oldest_idx].in_use &&
+                !slots_[oldest_idx].quarantined && slots_[oldest_idx].retire_seq == oldest) {
+                slots_[oldest_idx].in_use = false;
+                slots_[oldest_idx].retire_seq = 0ull;
+                ++reclaim_count_;
             }
         }
     }
 
+    template <typename CompleteFn, typename WaitOneFn>
+    bool acquire_with_backpressure(CompleteFn &&is_complete,
+                                   WaitOneFn &&wait_one,
+                                   uint64_t timeout_ns,
+                                   uint32_t &out_slot,
+                                   bool *out_waited = nullptr) {
+        return acquire_with_backpressure_slots(
+            [&](uint32_t, uint64_t seq) { return is_complete(seq); },
+            [&](uint32_t, uint64_t seq, uint64_t rem) { return wait_one(seq, rem); },
+            timeout_ns, out_slot, out_waited);
+    }
+
     void commit(uint32_t slot, uint64_t retire_seq) {
-        if (slot < slots_.size() && slots_[slot].in_use) {
+        if (slot < slots_.size() && slots_[slot].in_use && !slots_[slot].quarantined) {
             slots_[slot].retire_seq = retire_seq;
         }
     }
 
-    void abort(uint32_t slot) {
+    /* Permanently quarantine a slot whose GPU retirement could not be confirmed (never reused,
+     * never blocks oldest_in_flight_seq() or drain_all() of healthy slots). */
+    void quarantine(uint32_t slot) {
         if (slot < slots_.size()) {
+            slots_[slot].in_use = true;
+            slots_[slot].retire_seq = 0ull;
+            slots_[slot].quarantined = true;
+        }
+    }
+
+    void abort(uint32_t slot) {
+        if (slot < slots_.size() && !slots_[slot].quarantined) {
             slots_[slot].in_use = false;
             slots_[slot].retire_seq = 0ull;
         }
     }
 
-    template <typename CompleteFn, typename WaitOneFn>
-    bool drain_all(CompleteFn &&is_complete, WaitOneFn &&wait_one, uint64_t timeout_ns) {
+    template <typename SlotCompleteFn, typename SlotWaitFn>
+    bool drain_all_slots(SlotCompleteFn &&is_complete_slot,
+                         SlotWaitFn &&wait_slot,
+                         uint64_t timeout_ns) {
         const auto deadline =
             (timeout_ns == kTimelineTimeoutInfinite)
                 ? std::chrono::steady_clock::time_point::max()
                 : (std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns));
         while (true) {
-            (void)reclaim(is_complete);
-            const uint64_t oldest = oldest_in_flight_seq();
-            if (oldest == 0ull) {
-                return in_flight_count() == 0u;
+            (void)reclaim_slots(is_complete_slot);
+            uint32_t oldest_idx = 0u;
+            uint64_t oldest = 0ull;
+            if (!oldest_in_flight_slot(oldest_idx, oldest)) {
+                return active_in_flight_count() == 0u;
             }
             const auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
@@ -452,17 +588,32 @@ public:
                     ? kTimelineTimeoutInfinite
                     : static_cast<uint64_t>(
                           std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
-            if (!wait_one(oldest, rem_ns)) {
-                (void)reclaim(is_complete);
-                return oldest_in_flight_seq() == 0ull && in_flight_count() == 0u;
+            if (!wait_slot(oldest_idx, oldest, rem_ns)) {
+                (void)reclaim_slots(is_complete_slot);
+                return oldest_in_flight_seq() == 0ull && active_in_flight_count() == 0u;
+            }
+            if (oldest_idx < slots_.size() && slots_[oldest_idx].in_use &&
+                !slots_[oldest_idx].quarantined && slots_[oldest_idx].retire_seq == oldest) {
+                slots_[oldest_idx].in_use = false;
+                slots_[oldest_idx].retire_seq = 0ull;
+                ++reclaim_count_;
             }
         }
     }
 
+    template <typename CompleteFn, typename WaitOneFn>
+    bool drain_all(CompleteFn &&is_complete, WaitOneFn &&wait_one, uint64_t timeout_ns) {
+        return drain_all_slots(
+            [&](uint32_t, uint64_t seq) { return is_complete(seq); },
+            [&](uint32_t, uint64_t seq, uint64_t rem) { return wait_one(seq, rem); },
+            timeout_ns);
+    }
+
 private:
     struct Slot {
-        uint64_t retire_seq = 0ull;
-        bool     in_use     = false;
+        uint64_t retire_seq  = 0ull;
+        bool     in_use      = false;
+        bool     quarantined = false;
     };
     std::vector<Slot> slots_;
     uint32_t cursor_ = 0u;
@@ -756,13 +907,13 @@ public:
         std::function<void()> on_retire;
     };
 
-    template <typename FreeFn>
-    void reclaim(const MultiRingFence &completed,
-                 FreeFn &&free_fn,
-                 std::vector<std::function<void()>> &out_callbacks) {
+    template <typename SatisfiedFn, typename FreeFn>
+    void reclaim_if(SatisfiedFn &&is_satisfied,
+                    FreeFn &&free_fn,
+                    std::vector<std::function<void()>> &out_callbacks) {
         size_t w = 0u;
         for (size_t i = 0u; i < pending_.size(); ++i) {
-            if (pending_[i].fence.satisfied_by(completed)) {
+            if (is_satisfied(pending_[i].fence)) {
                 free_fn(pending_[i].bo);
                 if (pending_[i].on_retire) {
                     out_callbacks.push_back(std::move(pending_[i].on_retire));
@@ -776,15 +927,23 @@ public:
     }
 
     template <typename FreeFn>
-    void enqueue_or_free(BoT &bo,
-                         const MultiRingFence &submitted,
-                         const MultiRingFence &completed,
-                         FreeFn &&free_fn,
-                         std::vector<std::function<void()>> &out_callbacks,
-                         std::function<void()> on_retire = {},
-                         bool force_defer = false) {
-        reclaim(completed, free_fn, out_callbacks);
-        if (!force_defer && submitted.satisfied_by(completed)) {
+    void reclaim(const MultiRingFence &completed,
+                 FreeFn &&free_fn,
+                 std::vector<std::function<void()>> &out_callbacks) {
+        reclaim_if([&](const MultiRingFence &f) { return f.satisfied_by(completed); },
+                   free_fn, out_callbacks);
+    }
+
+    template <typename SatisfiedFn, typename FreeFn>
+    void enqueue_or_free_if(BoT &bo,
+                            const MultiRingFence &submitted,
+                            SatisfiedFn &&is_satisfied,
+                            FreeFn &&free_fn,
+                            std::vector<std::function<void()>> &out_callbacks,
+                            std::function<void()> on_retire = {},
+                            bool force_defer = false) {
+        reclaim_if(is_satisfied, free_fn, out_callbacks);
+        if (!force_defer && is_satisfied(submitted)) {
             free_fn(bo);
             bo = {};
             if (on_retire) out_callbacks.push_back(std::move(on_retire));
@@ -796,6 +955,19 @@ public:
         e.on_retire = std::move(on_retire);
         pending_.push_back(std::move(e));
         bo = {};
+    }
+
+    template <typename FreeFn>
+    void enqueue_or_free(BoT &bo,
+                         const MultiRingFence &submitted,
+                         const MultiRingFence &completed,
+                         FreeFn &&free_fn,
+                         std::vector<std::function<void()>> &out_callbacks,
+                         std::function<void()> on_retire = {},
+                         bool force_defer = false) {
+        enqueue_or_free_if(
+            bo, submitted, [&](const MultiRingFence &f) { return f.satisfied_by(completed); },
+            free_fn, out_callbacks, std::move(on_retire), force_defer);
     }
 
     template <typename FreeFn>

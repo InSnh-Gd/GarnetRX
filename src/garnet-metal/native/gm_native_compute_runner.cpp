@@ -54,28 +54,7 @@ namespace {
 [[maybe_unused]] constexpr uint64_t kStageTableBytes = kStageTableSliceBytes * kIbRingSlots;
 [[maybe_unused]] constexpr uint32_t kNumWorkgroupsOffsetInSlot = 416u;
 [[maybe_unused]] constexpr uint64_t kAcdSeqRingUmq = 1ull << 59; /* Matches ac_darwin_umq.h ACD_SEQ_RING_UMQ */
-[[maybe_unused]] constexpr uint64_t kSeqRingTagMask = (0x1Full << 59);
 [[maybe_unused]] constexpr uint64_t kShutdownDrainTimeoutNs = 2000000000ull;
-
-[[maybe_unused]] inline bool seqno_tag_ge(uint64_t retired, uint64_t target) {
-    if (retired == 0ull || target == 0ull) return false;
-    if ((retired & kSeqRingTagMask) != (target & kSeqRingTagMask)) return false;
-    return (retired & ~kSeqRingTagMask) >= (target & ~kSeqRingTagMask);
-}
-
-inline void advance_atomic_tagged_seq(std::atomic<uint64_t> &slot, uint64_t seq) {
-    if (seq == 0ull) return;
-    uint64_t cur = slot.load(std::memory_order_acquire);
-    while (true) {
-        if ((cur & kSeqRingTagMask) == (seq & kSeqRingTagMask) &&
-            (cur & ~kSeqRingTagMask) >= (seq & ~kSeqRingTagMask)) {
-            return;
-        }
-        if (slot.compare_exchange_weak(cur, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            return;
-        }
-    }
-}
 
 #ifdef HAVE_AMDGPU_DARWIN
 extern "C" struct acd_kext *ac_drm_darwin_kext(struct ac_drm_device *dev, uint32_t *abi_minor);
@@ -118,8 +97,8 @@ struct NativeComputeRunner::Impl {
     enum class SlotKind : uint8_t { Compute = 0, Sdma = 1 };
     NativeInFlightRing ib_ring{kIbRingSlots};
     SlotKind slot_kinds[kIbRingSlots] = {};
-    std::atomic<uint64_t> last_retired_compute_seq{0ull};
-    std::atomic<uint64_t> last_retired_sdma_seq{0ull};
+    DualTagRetiredSeq retired_compute;
+    DualTagRetiredSeq retired_sdma;
     ComputeStageTableLru<16u> stage_table_lru;
     NativeTimelineBackendOps timeline_ops = {};
     std::unique_ptr<PureVramRecyclePool> recycle_pool;
@@ -423,8 +402,8 @@ bool NativeComputeRunner::init(std::string &out_error) {
     for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
         impl_->slot_kinds[i] = Impl::SlotKind::Compute;
     }
-    impl_->last_retired_compute_seq.store(0ull, std::memory_order_release);
-    impl_->last_retired_sdma_seq.store(0ull, std::memory_order_release);
+    impl_->retired_compute.reset();
+    impl_->retired_sdma.reset();
 #if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
     if (struct acd_kext *k = ac_drm_darwin_kext(impl_->drm_dev, nullptr)) {
         impl_->timeline_ops = make_darwin_timeline_backend(k);
@@ -518,8 +497,8 @@ void NativeComputeRunner::shutdown() {
     if (impl_) {
         impl_->timeline_ops = {};
         impl_->ib_ring.reset(kIbRingSlots);
-        impl_->last_retired_compute_seq.store(0ull, std::memory_order_release);
-        impl_->last_retired_sdma_seq.store(0ull, std::memory_order_release);
+        impl_->retired_compute.reset();
+        impl_->retired_sdma.reset();
         impl_->meta_copy_kernel = {};
         impl_->meta_copy_ready = false;
         impl_->meta_fill_kernel = {};
@@ -1122,19 +1101,16 @@ bool NativeComputeRunner::drain_queue_for_scratch(uint64_t timeout_ns,
         return false;
     }
     std::string wait_err;
-    const bool drained = impl_->ib_ring.drain_all(
-        [this](uint64_t seq) {
-            return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+    const bool drained = impl_->ib_ring.drain_all_slots(
+        [this](uint32_t slot, uint64_t seq) {
+            return (impl_->slot_kinds[slot] == Impl::SlotKind::Sdma)
+                       ? is_sdma_seq_retired(seq)
+                       : is_seq_retired(seq);
         },
-        [this, &wait_err](uint64_t seq, uint64_t rem_ns) {
-            for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
-                if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
-                    return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
-                               ? wait_sdma_seqno(seq, rem_ns, wait_err)
-                               : wait_seqno(seq, rem_ns, wait_err);
-                }
-            }
-            return wait_seqno(seq, rem_ns, wait_err);
+        [this, &wait_err](uint32_t slot, uint64_t seq, uint64_t rem_ns) {
+            return (impl_->slot_kinds[slot] == Impl::SlotKind::Sdma)
+                       ? wait_sdma_seqno(seq, rem_ns, wait_err)
+                       : wait_seqno(seq, rem_ns, wait_err);
         },
         timeout_ns);
     if (!drained) {
@@ -1150,11 +1126,8 @@ void NativeComputeRunner::reclaim_retired_scratch_bos() {
 #ifdef HAVE_AMDGPU_DARWIN
     if (!impl_ || retired_scratch_bos_.empty())
         return;
-    auto is_complete = [this](uint64_t seq) {
-        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
-    };
     for (auto it = retired_scratch_bos_.begin(); it != retired_scratch_bos_.end();) {
-        if (it->retire_seq == 0ull || is_complete(it->retire_seq)) {
+        if (it->retire_seq == 0ull || is_seq_retired(it->retire_seq)) {
             free_internal_bo(it->buf);
             it = retired_scratch_bos_.erase(it);
         } else {
@@ -1168,11 +1141,8 @@ void NativeComputeRunner::reclaim_deferred_buffers() {
 #ifdef HAVE_AMDGPU_DARWIN
     if (!impl_ || deferred_buffers_.empty())
         return;
-    auto is_complete = [this](uint64_t seq) {
-        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
-    };
     for (auto it = deferred_buffers_.begin(); it != deferred_buffers_.end();) {
-        if (it->retire_seq != 0ull && is_complete(it->retire_seq)) {
+        if (it->retire_seq != 0ull && is_seq_retired(it->retire_seq)) {
             NativeBuffer b = it->buf;
             it = deferred_buffers_.erase(it);
             free_buffer(b);
@@ -1983,7 +1953,7 @@ bool NativeComputeRunner::wait_seqno(uint64_t seqno, uint64_t timeout_ns, std::s
         out_error = "runner is not initialized";
         return false;
     }
-    if (seqno == 0ull || seqno_tag_ge(completed_seq(), seqno)) {
+    if (seqno == 0ull || is_seq_retired(seqno)) {
         return true;
     }
     bool busy = false;
@@ -1996,7 +1966,7 @@ bool NativeComputeRunner::wait_seqno(uint64_t seqno, uint64_t timeout_ns, std::s
         out_error = msg;
         return false;
     }
-    advance_atomic_tagged_seq(impl_->last_retired_compute_seq, seqno);
+    impl_->retired_compute.advance(seqno);
     cpu_full_fence();
     return true;
 #endif
@@ -2013,7 +1983,7 @@ bool NativeComputeRunner::wait_sdma_seqno(uint64_t seqno, uint64_t timeout_ns, s
         out_error = "runner is not initialized";
         return false;
     }
-    if (seqno == 0ull || seqno_tag_ge(completed_sdma_seq(), seqno)) {
+    if (seqno == 0ull || is_sdma_seq_retired(seqno)) {
         return true;
     }
     uint32_t expired = 0u;
@@ -2027,33 +1997,60 @@ bool NativeComputeRunner::wait_sdma_seqno(uint64_t seqno, uint64_t timeout_ns, s
         out_error = msg;
         return false;
     }
-    advance_atomic_tagged_seq(impl_->last_retired_sdma_seq, seqno);
+    impl_->retired_sdma.advance(seqno);
     cpu_full_fence();
     return true;
 #endif
 }
 
-static uint64_t peek_ring_completed_seq(bool initialized, struct ac_drm_device *drm_dev,
-                                        uint32_t hw_ip, const std::atomic<uint64_t> &last_retired) {
-    const uint64_t cur = last_retired.load(std::memory_order_acquire);
+bool NativeComputeRunner::is_seq_retired(uint64_t seqno) const {
+    if (seqno == 0ull) return true;
 #ifdef HAVE_AMDGPU_DARWIN
-    if (initialized && drm_dev) {
-        const uint64_t peek = ac_drm_darwin_peek_retired_seqno(drm_dev, hw_ip);
-        if (peek != 0ull && ((cur & kSeqRingTagMask) == 0ull || (cur & kSeqRingTagMask) == (peek & kSeqRingTagMask)) &&
-            (peek & ~kSeqRingTagMask) > (cur & ~kSeqRingTagMask)) return peek;
-    }
+    if (!impl_) return false;
+    const uint64_t peek = (initialized_ && impl_->drm_dev)
+                              ? ac_drm_darwin_peek_retired_seqno(impl_->drm_dev, AMDGPU_HW_IP_COMPUTE)
+                              : 0ull;
+    return impl_->retired_compute.is_retired(seqno, peek);
 #else
-    (void)initialized; (void)drm_dev; (void)hw_ip;
+    return false;
 #endif
-    return cur;
+}
+
+bool NativeComputeRunner::is_sdma_seq_retired(uint64_t seqno) const {
+    if (seqno == 0ull) return true;
+#ifdef HAVE_AMDGPU_DARWIN
+    if (!impl_) return false;
+    const uint64_t peek = (initialized_ && impl_->drm_dev)
+                              ? ac_drm_darwin_peek_retired_seqno(impl_->drm_dev, AMDGPU_HW_IP_DMA)
+                              : 0ull;
+    return impl_->retired_sdma.is_retired(seqno, peek);
+#else
+    return false;
+#endif
 }
 
 uint64_t NativeComputeRunner::completed_seq() const {
-    return impl_ ? peek_ring_completed_seq(initialized_, impl_->drm_dev, AMDGPU_HW_IP_COMPUTE, impl_->last_retired_compute_seq) : 0ull;
+#ifdef HAVE_AMDGPU_DARWIN
+    if (!impl_) return 0ull;
+    const uint64_t peek = (initialized_ && impl_->drm_dev)
+                              ? ac_drm_darwin_peek_retired_seqno(impl_->drm_dev, AMDGPU_HW_IP_COMPUTE)
+                              : 0ull;
+    return impl_->retired_compute.latest_for_peek(peek);
+#else
+    return 0ull;
+#endif
 }
 
 uint64_t NativeComputeRunner::completed_sdma_seq() const {
-    return impl_ ? peek_ring_completed_seq(initialized_, impl_->drm_dev, AMDGPU_HW_IP_DMA, impl_->last_retired_sdma_seq) : 0ull;
+#ifdef HAVE_AMDGPU_DARWIN
+    if (!impl_) return 0ull;
+    const uint64_t peek = (initialized_ && impl_->drm_dev)
+                              ? ac_drm_darwin_peek_retired_seqno(impl_->drm_dev, AMDGPU_HW_IP_DMA)
+                              : 0ull;
+    return impl_->retired_sdma.latest_for_peek(peek);
+#else
+    return 0ull;
+#endif
 }
 
 bool NativeComputeRunner::has_timeline_ro_page() const {
@@ -2683,7 +2680,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         }
         slot_guard.active = false;
         if (!confirmed) {
-            impl_->ib_ring.commit(ring_slot, 0ull); /* may still run: never reuse the slot */
+            impl_->ib_ring.quarantine(ring_slot); /* may still run: never reuse or block healthy slots */
             res.error = "deferred compute submit did not confirm completion";
             return res;
         }
@@ -2997,30 +2994,30 @@ bool NativeComputeRunner::acquire_ib_ring_slot(bool for_sdma, uint64_t timeout_n
     (void)for_sdma; (void)timeout_ns; (void)out_slot;
     return false;
 #else
-    auto is_done = [this](uint64_t seq) {
-        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+    (void)for_sdma;
+    auto is_done = [this](uint32_t slot, uint64_t seq) {
+        return (impl_->slot_kinds[slot] == Impl::SlotKind::Sdma)
+                   ? is_sdma_seq_retired(seq)
+                   : is_seq_retired(seq);
     };
-    auto wait_one = [this, for_sdma](uint64_t seq, uint64_t rem_ns) {
+    auto wait_one = [this](uint32_t slot, uint64_t seq, uint64_t rem_ns) {
         std::string werr;
-        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
-            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
-                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
-                           ? wait_sdma_seqno(seq, rem_ns, werr)
-                           : wait_seqno(seq, rem_ns, werr);
-            }
-        }
-        return for_sdma ? wait_sdma_seqno(seq, rem_ns, werr) : wait_seqno(seq, rem_ns, werr);
+        return (impl_->slot_kinds[slot] == Impl::SlotKind::Sdma)
+                   ? wait_sdma_seqno(seq, rem_ns, werr)
+                   : wait_seqno(seq, rem_ns, werr);
     };
-    return impl_->ib_ring.acquire_with_backpressure(is_done, wait_one, timeout_ns, out_slot);
+    return impl_->ib_ring.acquire_with_backpressure_slots(is_done, wait_one, timeout_ns, out_slot);
 #endif
 }
 
 void NativeComputeRunner::reclaim_ib_ring_slots() {
 #ifdef HAVE_AMDGPU_DARWIN
-    auto is_done = [this](uint64_t seq) {
-        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+    auto is_done = [this](uint32_t slot, uint64_t seq) {
+        return (impl_->slot_kinds[slot] == Impl::SlotKind::Sdma)
+                   ? is_sdma_seq_retired(seq)
+                   : is_seq_retired(seq);
     };
-    (void)impl_->ib_ring.reclaim(is_done);
+    (void)impl_->ib_ring.reclaim_slots(is_done);
 #endif
 }
 

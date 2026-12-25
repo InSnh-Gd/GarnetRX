@@ -126,6 +126,7 @@ SurfaceWriteOwner::~SurfaceWriteOwner() { tSurfaceOwner = previous; }
     NSUInteger _heapOffset;
     BOOL _aliasable;
     gm::native::NativeBuffer _bo;
+    uint64_t _boOffset;
     BOOL _ownsBO;
     BOOL _isRepitchedShadow;
     std::mutex _repitchMu;
@@ -667,20 +668,39 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 uint32_t linPitchPx = 0u;
                 uint64_t linSliceBytes = 0ull;
                 bool hostOk = false;
+                uint64_t hostBoOff = 0ull;
                 gm::native::NativeBuffer hostBo{};
                 gm::native::NativeSurfaceLayout impLayout{};
+                void *importPtr = nullptr;
+                uint64_t importBytes = 0ull;
+                uint64_t planeAvailBytes = 0ull;
                 if (base &&
                     gm::native::iosurface_host_import_allowed(
                         _iosPlan.path, static_cast<uint64_t>(lockedAlloc),
                         static_cast<uint32_t>(_iosBytesPerRow), _desc.bpe, planeBase) &&
                     gm::native::iosurface_locked_plane_bounds_ok(
                         surfBase, planeBase, span, lockedAlloc, &planeOff)) {
-                    const uint64_t importBytes =
+                    importPtr = base;
+                    importBytes =
                         static_cast<uint64_t>(lockedAlloc) - static_cast<uint64_t>(planeOff);
+                    planeAvailBytes = importBytes;
+                    hostBoOff = 0ull;
+                } else if (base &&
+                           gm::native::iosurface_planar_host_import_allowed(
+                               _iosPlan.path, static_cast<uint64_t>(lockedAlloc),
+                               static_cast<uint32_t>(_iosBytesPerRow), _desc.bpe,
+                               surfBase, planeBase, span, &planeOff)) {
+                    importPtr = reinterpret_cast<void *>(surfBase);
+                    importBytes = static_cast<uint64_t>(lockedAlloc);
+                    planeAvailBytes =
+                        static_cast<uint64_t>(lockedAlloc) - static_cast<uint64_t>(planeOff);
+                    hostBoOff = static_cast<uint64_t>(planeOff);
+                }
+                if (importPtr && importBytes > 0ull && planeAvailBytes >= span) {
                     std::string herr;
                     bool layoutOk = gm::native::validate_ioaccel_vram_layout_bounds(
                         true, _desc.width, _desc.height, _desc.bpe, 0ull,
-                        static_cast<uint32_t>(_iosBytesPerRow), importBytes,
+                        static_cast<uint32_t>(_iosBytesPerRow), planeAvailBytes,
                         &linPitchPx, &linSliceBytes);
                     if (layoutOk && core->surfaceCtxReady) {
                         gm::native::NativeTextureDesc impDesc = make_native_tex_desc(_desc);
@@ -695,11 +715,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                             impLayout.dcc_max_compressed_block_size = 0u;
                         }
                     }
-                    if (layoutOk && importBytes >= span) {
+                    if (layoutOk) {
                         std::lock_guard<std::mutex> runLock(core->runnerMutex);
                         if (core->runner && core->runner->is_initialized()) {
                             hostOk = core->runner->import_host_buffer(
-                                base, importBytes, /*read_only=*/false, hostBo, herr);
+                                importPtr, importBytes, /*read_only=*/false, hostBo, herr);
                         }
                     }
                 }
@@ -719,6 +739,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                         _linearLayout.total_bytes = linSliceBytes;
                     }
                     _bo = hostBo;
+                    _boOffset = hostBoOff;
                     _ownsBO = YES;
                     _isIoSurfaceHostImport = YES;
                     _iosHostImportState.init_from_locked_seed(lockedSeed);
@@ -1005,6 +1026,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _desc = vdesc;
     _swizzle = swizzle;
     _bo = parent->_bo;
+    _boOffset = parent->_boOffset;
     _ownsBO = NO;
     _parentBuffer = parent->_parentBuffer;
     _bufferOffset = parent->_bufferOffset;
@@ -1476,11 +1498,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 - (MTLTextureSwizzleChannels)swizzle { return _swizzle; }
 
 /* ---- Internal accessors ---- */
-- (uint64_t)gmBaseGpuVA { return _bo.gpu_va + _viewOffsetBytes; }
+- (uint64_t)gmBaseGpuVA { return _bo.gpu_va + _boOffset + _viewOffsetBytes; }
 - (uint64_t)gmAllocationSize { return _bo.size; }
 - (nullable void *)gmCpuPointer {
     if (!_bo.cpu) return nullptr;
-    return static_cast<uint8_t *>(_bo.cpu) + _viewOffsetBytes;
+    return static_cast<uint8_t *>(_bo.cpu) + _boOffset + _viewOffsetBytes;
 }
 - (BOOL)gmIsLinear { return _desc.prefer_linear ? YES : NO; }
 - (BOOL)gmHasIoSurface { return _hasIoSurface; }
@@ -1579,7 +1601,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 - (uint64_t)gmHiZGpuVA {
     if (_parentTexture) return [_parentTexture gmHiZGpuVA];
     if (!_surfaceLayout.valid || !_surfaceLayout.has_hiz) return 0ull;
-    return _bo.gpu_va + _surfaceLayout.hiz_offset;
+    return _bo.gpu_va + _boOffset + _surfaceLayout.hiz_offset;
 }
 - (uint64_t)gmHiZMetadataVA {
     if (_parentTexture) return [_parentTexture gmHiZMetadataVA];
@@ -1642,7 +1664,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     vd.swizzle.b = static_cast<gm::native::SwizzleChannel>(_swizzle.blue);
     vd.swizzle.a = static_cast<gm::native::SwizzleChannel>(_swizzle.alpha);
     std::string err;
-    return _core->surfaceCtx.build_image_descriptor(_surfaceLayout, _bo.gpu_va, vd, outDesc8, err) ? YES : NO;
+    return _core->surfaceCtx.build_image_descriptor(_surfaceLayout, _bo.gpu_va + _boOffset, vd, outDesc8, err) ? YES : NO;
 }
 
 - (BOOL)gmBuildSqImgRsrc:(uint32_t *)outDesc8
@@ -1690,7 +1712,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     vd.swizzle.a = static_cast<gm::native::SwizzleChannel>(_swizzle.alpha);
     std::string err;
     uint32_t built[8] = {};
-    if (!_core->surfaceCtx.build_image_descriptor(_surfaceLayout, _bo.gpu_va, vd, built, err)) {
+    if (!_core->surfaceCtx.build_image_descriptor(_surfaceLayout, _bo.gpu_va + _boOffset, vd, built, err)) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
                 4, [NSString stringWithFormat:@"build_image_descriptor failed: %s", err.c_str()]);
@@ -2171,7 +2193,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             rq.bytes_per_row = tplan.bounce_row_pitch;
             rq.bytes_per_image = tplan.bounce_bytes;
             rq.tex_bo_id = _bo.gpu_va;
-            rq.tex_gpu_va = _bo.gpu_va;
+            rq.tex_gpu_va = _bo.gpu_va + _boOffset;
             rq.tex_width = _desc.width;
             rq.tex_height = _desc.height;
             rq.tex_depth = _desc.depth;
@@ -2356,7 +2378,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             rq.bytes_per_row = tplan.bounce_row_pitch;
             rq.bytes_per_image = tplan.bounce_bytes;
             rq.tex_bo_id = _bo.gpu_va;
-            rq.tex_gpu_va = _bo.gpu_va;
+            rq.tex_gpu_va = _bo.gpu_va + _boOffset;
             rq.tex_width = _desc.width;
             rq.tex_height = _desc.height;
             rq.tex_depth = _desc.depth;

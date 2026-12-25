@@ -674,6 +674,8 @@ public:
     /* Lock-free monotonic completed seqno queries ('GRTL' / RO seqno page if mapped). */
     uint64_t completed_seq() const;
     uint64_t completed_sdma_seq() const;
+    bool is_seq_retired(uint64_t seqno) const;
+    bool is_sdma_seq_retired(uint64_t seqno) const;
     bool has_timeline_ro_page() const;
     const NativeTimelineRoPage *timeline_ro_page() const;
     const NativeTimelineBackendOps &timeline_backend() const;

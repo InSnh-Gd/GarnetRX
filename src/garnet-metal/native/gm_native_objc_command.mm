@@ -436,12 +436,14 @@ static const void *gm_resource_root(id obj) {
     _nextHoldCbId = 1ull;
     _holdTimer = nil;
     _residencySets = [NSMutableSet set];
-    _execQueue = dispatch_queue_create("org.garnet.metal.native.queue", DISPATCH_QUEUE_SERIAL);
-    const qos_class_t retireQos = gm::native::mtl::is_current_process_window_server()
-                                      ? QOS_CLASS_USER_INTERACTIVE
-                                      : QOS_CLASS_USER_INITIATED;
+    const qos_class_t queueQos = gm::native::mtl::is_current_process_window_server()
+                                     ? QOS_CLASS_USER_INTERACTIVE
+                                     : QOS_CLASS_USER_INITIATED;
+    dispatch_queue_attr_t execAttr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, queueQos, 0);
+    _execQueue = dispatch_queue_create("org.garnet.metal.native.queue", execAttr);
     dispatch_queue_attr_t retireAttr =
-        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, retireQos, 0);
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, queueQos, 0);
     _retireQueue = dispatch_queue_create("org.garnet.metal.native.retire", retireAttr);
     gm::native::mtl::track_queue(self);
     return self;
