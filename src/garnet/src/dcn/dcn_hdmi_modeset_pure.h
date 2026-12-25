@@ -3668,4 +3668,71 @@ inline bool sync_hdmi_hdr10_signaling(const rdna4modeset::Hw &hw,
 	return hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, (gen0 | aviBits) & ~hdrBits);
 }
 
+// Cleanly exit HDMI 2.1 HPO FRL and clear sink SCDC Config_1 / TMDS_Config on S5
+// shutdown or warm restart so UEFI GOP / BIOS POST / OpenCore boot on a DIO TMDS
+// link instead of hitting a black screen against a sink latched in FRL mode.
+inline bool quiesce_hdmi_frl_for_shutdown(const HdmiHw &hw,
+                                          const HdmiRoute &route,
+                                          bool odmCombined = false,
+                                          uint32_t partnerPipe = rdna4modeset::kNoPartnerPipe) {
+	if (!hw.rdSeg || !hw.wrSeg || route.otg >= 4u || route.link >= 4u) return false;
+	const uint32_t otgOff = route.otg * rdna4modeset::kSeg2OtgStride;
+	const uint32_t muxReg = DCN41_SEG2_PHY_MUX0_CONTROL + route.link * DCN41_SEG2_PHY_MUX_STRIDE;
+	const uint32_t otgCtrl = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Otg0Control + otgOff);
+	const uint32_t phyMux = hw.rdSeg(hw.cookie, 2u, muxReg);
+	if (otgCtrl == 0xFFFFFFFFu || phyMux == 0xFFFFFFFFu) return false;
+
+	const bool otgHpo =
+	    (((otgCtrl & DCN41_OTG_OUT_MUX_MASK) >> DCN41_OTG_OUT_MUX_SHIFT) == DCN41_OTG_OUT_MUX_HPO);
+	const bool phyFrl =
+	    ((phyMux & DCN41_PHY_MUX_ENC_TYPE_MASK) == DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL);
+	if (!otgHpo && !phyFrl) return true;
+
+	struct dcn41_hdmi_frl_io frlIo { hw.cookie, hw.rdSeg, hw.wrSeg, hw.delayUs };
+	rdna4modeset::Hw msHw {};
+	msHw.cookie  = hw.cookie;
+	msHw.rdSeg   = hw.rdSeg;
+	msHw.wrSeg   = hw.wrSeg;
+	msHw.delayUs = hw.delayUs;
+
+	rdna4hdmifrl::disable_hdmi_hpo_dsc_emp(&frlIo);
+	(void)dcn41_hpo_hdmi_stream_disable(&frlIo, route.otg);
+	const bool hasPartner = odmCombined && partnerPipe < rdna4det::kNumPipes && partnerPipe != route.otg;
+	(void)rdna4hdmifrl::configure_hdmi_hpo_dsc(
+	    msHw, route.otg, route.otg, false, nullptr, hasPartner, partnerPipe);
+
+	if (hw.scdcWrite) {
+		const uint8_t zero = 0u;
+		(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcConfig1, &zero, 1u);
+		(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcTmdsConfig, &zero, 1u);
+	}
+
+	// Stop OTG immediately and return OTG_OUT_MUX to DIO so VBIOS/UEFI GOP sees clean DIO state.
+	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff,
+	               0x301u | DCN41_OTG_OUT_MUX_MASK,
+	               (2u << 8) | (DCN41_OTG_OUT_MUX_DIO << DCN41_OTG_OUT_MUX_SHIFT));
+	uint32_t elapsed = 0u;
+	for (;;) {
+		const uint32_t oc = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Otg0Control + otgOff);
+		if (oc == 0xFFFFFFFFu || (oc & 0x10001u) == 0u || elapsed >= 35000u) break;
+		const uint32_t step = (elapsed < 1000u) ? 100u : 1000u;
+		if (hw.delayUs) hw.delayUs(hw.cookie, step);
+		elapsed += step;
+	}
+
+	if (hw.frlPhyOp) {
+		uint8_t zeros[4] {};
+		(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
+	} else {
+		(void)dcn41_hpo_hdmi_link_disable(&frlIo);
+		(void)dcn41_hpo_hdmi_disable_char_clocks(&frlIo, route.link);
+	}
+	(void)dcn41_hpo_hdmi_disable_clocks(&frlIo, route.otg, route.link);
+	(void)safe_rmw(hw, 1u, rdna4modeset::kSeg1Otg0PixRateCntl + route.otg * 4u, 0x1090u, 0u);
+	(void)safe_wr(hw, 1u, rdna4modeset::kSeg1DpDto0Phase + route.otg * 4u, 0u);
+	(void)safe_wr(hw, 1u, rdna4modeset::kSeg1DpDto0Modulo + route.otg * 4u, 0u);
+	(void)safe_rmw(hw, 1u, rdna4hdmiauto::kSeg1DtbclkPCntl, 0x7u << (route.otg * 3u), 0u);
+	return true;
+}
+
 } // namespace rdna4hdmi

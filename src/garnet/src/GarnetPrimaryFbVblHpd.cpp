@@ -798,8 +798,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
             fHwCommittedHdrMetaValid = false;
             fHwCommittedHdrRefWhiteNits = rdna4dcn::hdrRefWhiteEffectiveNits(0u);
             fHwCommittedHdrMeta = fHdrMeta;
-            fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
-            fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+            fHdmiPrior = rdna4hdmi::HdmiPriorLink {};
             if (fHdrActive) {
                 fHdrActive = false;
                 hdrChanged = true;

@@ -538,8 +538,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     rdna4dcn::hdrRefWhiteInitBootArgs();
     __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
     fConsoleClean = false;
-    fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
-    fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+    fHdmiPrior = rdna4hdmi::HdmiPriorLink {};
     fDet0Expanded = false;
     fUclkFloor = UclkFloor::Unmanaged;
     fUclkPinned = false;

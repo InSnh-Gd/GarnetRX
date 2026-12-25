@@ -1056,4 +1056,38 @@ bool probeDpDualModeLine(GarnetDriver *drv, uint32_t lineIdx, bool isDpFallback,
     return out->passiveDpPlus;
 }
 
+bool quiesceHdmiFrlForShutdown(GarnetDriver *drv,
+                               const rdna4hdmi::HdmiRoute &route,
+                               bool odmCombined,
+                               uint32_t partnerPipe) {
+    if (!drv || route.otg >= DCN41_NUM_PIPES || route.link >= 4u) return false;
+    if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) && bind(drv) != 0u) {
+        return false;
+    }
+    HdmiLeaseHolder lease;
+    HdmiAuditTag audit {
+        "hdmi-s5-frl",
+        drv,
+        &lease,
+        0u,
+        0u,
+        route.otg,
+        route.link,
+        route.hpd,
+    };
+    rdna4hdmi::HdmiHw ops {};
+    ops.cookie     = &audit;
+    ops.rdSeg      = hdmi_read_register;
+    ops.wrSeg      = hdmi_write_register;
+    ops.nowUs      = hdmi_clock_us;
+    ops.delayUs    = hdmi_spin_us;
+    ops.dmubSubmit = hdmi_send_dmub;
+    ops.scdcRead   = hdmi_scdc_read_bytes;
+    ops.scdcWrite  = hdmi_scdc_write_bytes;
+    ops.frlPhyOp   = hdmi_frl_phy_op;
+    const bool ok = rdna4hdmi::quiesce_hdmi_frl_for_shutdown(ops, route, odmCombined, partnerPipe);
+    lease.release();
+    return ok;
+}
+
 } // namespace rdna4dcn

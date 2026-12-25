@@ -2200,6 +2200,25 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
                 fHdrActive = false;
                 fHdrPayloadDirty = false;
             }
+            if (fActiveOutput.found && !fActiveOutput.isDp && !runtimeHung &&
+                (fHdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl || fActiveOutput.isHpo) &&
+                rdna4dcn::bind(drv) == 0u) {
+                rdna4hdmi::HdmiRoute route {};
+                route.otg     = activeOtg();
+                route.dig     = fActiveOutput.dig;
+                route.link    = (fActiveOutput.link < 4u) ? fActiveOutput.link : fActiveOutput.dig;
+                route.hpd     = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
+                route.ddcLine = fDdcLine;
+                route.pllIdx  = static_cast<uint8_t>(route.link & 3u);
+                const uint32_t partner =
+                    fOdmCombined ? __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE)
+                                 : rdna4modeset::kNoPartnerPipe;
+                const bool frlOffOk = rdna4dcn::quiesceHdmiFrlForShutdown(drv, route, fOdmCombined, partner);
+                fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
+                fHdmiPrior.frlRate   = rdna4hdmi::FrlRate::None;
+                RDNA4LOG("primary-fb: s5 HDMI FRL quiesce otg=%u link=%u ddc=%u ok=%u",
+                         route.otg, route.link, route.ddcLine, frlOffOk ? 1u : 0u);
+            }
         }
         IOLockUnlock(fFbLock);
     } else {

@@ -4566,8 +4566,6 @@ void test_hdmi_frl_odm_crb_commit_and_rollback_recovery() {
 	}
 }
 
-} // namespace
-
 void test_uefi_hdmi_prior_hydration_global_sync_and_single_pipe_optc_width() {
 	using namespace rdna4hdmi;
 	const auto t4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
@@ -4713,6 +4711,64 @@ void test_uefi_hdmi_prior_hydration_global_sync_and_single_pipe_optc_width() {
 	}
 }
 
+void test_quiesce_hdmi_frl_for_shutdown() {
+	using namespace rdna4hdmi;
+	FakeHdmiHw f {};
+	f.otgIdx = 0u;
+	f.digIdx = 2u;
+	f.linkIdx = 2u;
+	HdmiRoute route {};
+	route.otg     = 0u;
+	route.dig     = 2u;
+	route.link    = 2u;
+	route.hpd     = 2u;
+	route.ddcLine = 2u;
+
+	const uint32_t seg1 = FakeHdmiHw::segBase(1u);
+	const uint32_t seg2 = FakeHdmiHw::segBase(2u);
+	const uint32_t otgOff = route.otg * rdna4modeset::kSeg2OtgStride;
+	const uint32_t muxReg = DCN41_SEG2_PHY_MUX0_CONTROL + route.link * DCN41_SEG2_PHY_MUX_STRIDE;
+
+	// 1. Live TMDS (DIO) link: no-op, does not stop OTG or touch SCDC/PHY.
+	f.regs[seg2 + rdna4modeset::kSeg2Otg0Control + otgOff] = 0x00010001u;
+	f.regs[seg2 + muxReg] = DCN41_PHY_MUX_ENC_TYPE_DIG;
+	f.scdc[kScdcConfig1] = 0x06u;
+	expect(quiesce_hdmi_frl_for_shutdown(f.iface(), route),
+	       "quiesce_hdmi_frl_for_shutdown returns true no-op on DIO TMDS link");
+	expect((f.regs[seg2 + rdna4modeset::kSeg2Otg0Control + otgOff] & 1u) == 1u &&
+	       f.scdc[kScdcConfig1] == 0x06u && f.phyActions.empty(),
+	       "DIO TMDS shutdown leaves OTG, SCDC, and FRL PHY untouched");
+
+	// 2. Live HPO HDMI 2.1 FRL link: clears SCDC Config1 + TMDS_Config, stops OTG and restores
+	//    OTG_OUT_MUX to DIO, disables FRL PHY/clocks, and clears DP_DTO + DTBCLK_P.
+	f.regs[seg2 + rdna4modeset::kSeg2Otg0Control + otgOff] =
+	    0x00010001u | (DCN41_OTG_OUT_MUX_HPO << DCN41_OTG_OUT_MUX_SHIFT);
+	f.regs[seg2 + muxReg] = DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL;
+	f.regs[seg1 + rdna4modeset::kSeg1Otg0PixRateCntl] = 0x00001090u;
+	f.regs[seg1 + rdna4modeset::kSeg1DpDto0Phase] = 1188000u;
+	f.regs[seg1 + rdna4modeset::kSeg1DpDto0Modulo] = 720000u;
+	f.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl] = 0x00000007u;
+	f.scdc[kScdcConfig1] = 0x06u;
+	f.scdc[kScdcTmdsConfig] = 0x03u;
+
+	expect(quiesce_hdmi_frl_for_shutdown(f.iface(), route),
+	       "quiesce_hdmi_frl_for_shutdown succeeds on active HPO FRL link");
+	expect(f.scdc[kScdcConfig1] == 0x00u && f.scdc[kScdcTmdsConfig] == 0x00u,
+	       "shutdown FRL quiesce clears sink SCDC Config_1 and TMDS_Config");
+	const uint32_t otgAfter = f.regs[seg2 + rdna4modeset::kSeg2Otg0Control + otgOff];
+	expect((otgAfter & 0x10001u) == 0u &&
+	       ((otgAfter & DCN41_OTG_OUT_MUX_MASK) >> DCN41_OTG_OUT_MUX_SHIFT) == DCN41_OTG_OUT_MUX_DIO,
+	       "shutdown FRL quiesce stops OTG and restores OTG_OUT_MUX to DIO");
+	expect(f.phyActions.size() == 1u && f.phyActions[0] == 0u &&
+	       (f.regs[seg1 + rdna4modeset::kSeg1Otg0PixRateCntl] & 0x1090u) == 0u &&
+	       f.regs[seg1 + rdna4modeset::kSeg1DpDto0Phase] == 0u &&
+	       f.regs[seg1 + rdna4modeset::kSeg1DpDto0Modulo] == 0u &&
+	       (f.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl] & 0x7u) == 0u,
+	       "shutdown FRL quiesce disables FRL PHY and clears DP_DTO and DTBCLK_P");
+}
+
+} // namespace
+
 int main() {
 	test_hdmi_rate_selector_all_modes();
 	test_cta_infoframe_packers();
@@ -4738,6 +4794,7 @@ int main() {
 	test_secondary_tmds_and_dp_teardown_unchanged();
 	test_hdmi_frl_odm_crb_commit_and_rollback_recovery();
 	test_uefi_hdmi_prior_hydration_global_sync_and_single_pipe_optc_width();
+	test_quiesce_hdmi_frl_for_shutdown();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }
