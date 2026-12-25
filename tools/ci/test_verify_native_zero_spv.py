@@ -605,6 +605,99 @@ class TestPiece2BinaryAndBundleScan(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("malformed-binary", all_rules(rep))
 
+    def test_allow_video_radv_bundle_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            radv_bytes = build_macho64(
+                dylibs=["@rpath/libvulkan_radeon.dylib"],
+                symbols=["_radv_CreateDevice"],
+                extra_payload=b"libvulkan_radeon.dylib\x00" + struct.pack("<I", 0x07230203),
+            )
+
+            # 1. Exact regular Contents/Resources/libvulkan_radeon.dylib:
+            #    fails by default, passes with --allow-video-radv.
+            bundle_ok = root / "VideoRadv.bundle"
+            (bundle_ok / "Contents/MacOS").mkdir(parents=True)
+            (bundle_ok / "Contents/Resources").mkdir(parents=True)
+            (bundle_ok / "Contents/MacOS/GarnetMetal").write_bytes(
+                build_macho64(symbols=["_OBJC_CLASS_$_GarnetDevice"])
+            )
+            (bundle_ok / "Contents/Resources/bvh8_gfx12.gmnirb1").write_bytes(b"GMNIRB1\x00clean")
+            (bundle_ok / "Contents/Resources/libvulkan_radeon.dylib").write_bytes(radv_bytes)
+
+            rc, rep = run_gate("--scan-bundle", str(bundle_ok))
+            self.assertEqual(rc, 1)
+            self.assertIn("forbidden-file:libvulkan_radeon", all_rules(rep))
+
+            rc, rep = run_gate("--scan-bundle", str(bundle_ok), "--allow-video-radv")
+            self.assertEqual(rc, 0, rep)
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["pieces"][0]["stats"].get("video_radv_allowed"), 1)
+
+            # 2. Symlink at Contents/Resources/libvulkan_radeon.dylib must still fail.
+            ext_radv = root / "external_radv.dylib"
+            ext_radv.write_bytes(radv_bytes)
+            bundle_sym = root / "SymlinkRadv.bundle"
+            (bundle_sym / "Contents/MacOS").mkdir(parents=True)
+            (bundle_sym / "Contents/Resources").mkdir(parents=True)
+            (bundle_sym / "Contents/MacOS/GarnetMetal").write_bytes(
+                build_macho64(symbols=["_OBJC_CLASS_$_GarnetDevice"])
+            )
+            (bundle_sym / "Contents/Resources/libvulkan_radeon.dylib").symlink_to(ext_radv)
+            rc, rep = run_gate("--scan-bundle", str(bundle_sym), "--allow-video-radv")
+            self.assertEqual(rc, 1)
+            self.assertIn("forbidden-symlink", all_rules(rep))
+
+            # 3. Wrong path (e.g. Contents/MacOS/ or nested subdir) must still fail.
+            bundle_wrong = root / "WrongPath.bundle"
+            (bundle_wrong / "Contents/MacOS").mkdir(parents=True)
+            (bundle_wrong / "Contents/Resources/sub").mkdir(parents=True)
+            (bundle_wrong / "Contents/MacOS/GarnetMetal").write_bytes(
+                build_macho64(symbols=["_OBJC_CLASS_$_GarnetDevice"])
+            )
+            (bundle_wrong / "Contents/Resources/sub/libvulkan_radeon.dylib").write_bytes(radv_bytes)
+            rc, rep = run_gate("--scan-bundle", str(bundle_wrong), "--allow-video-radv")
+            self.assertEqual(rc, 1)
+            self.assertIn("forbidden-file:libvulkan_radeon", all_rules(rep))
+
+            # 4. GarnetMetal referencing libvulkan_radeon must still fail even with --allow-video-radv.
+            bundle_poison = root / "PoisonMetal.bundle"
+            (bundle_poison / "Contents/MacOS").mkdir(parents=True)
+            (bundle_poison / "Contents/Resources").mkdir(parents=True)
+            (bundle_poison / "Contents/MacOS/GarnetMetal").write_bytes(
+                build_macho64(
+                    dylibs=["@rpath/libvulkan_radeon.dylib"],
+                    symbols=["_OBJC_CLASS_$_GarnetDevice"],
+                )
+            )
+            (bundle_poison / "Contents/Resources/libvulkan_radeon.dylib").write_bytes(radv_bytes)
+            rc, rep = run_gate("--scan-bundle", str(bundle_poison), "--allow-video-radv")
+            self.assertEqual(rc, 1)
+            self.assertIn("forbidden-dylib:libvulkan_radeon", all_rules(rep))
+
+            # 5. Other forbidden files (e.g. m2vrt or .spv) in the same bundle still fail.
+            bundle_m2v = root / "WithM2v.bundle"
+            (bundle_m2v / "Contents/MacOS").mkdir(parents=True)
+            (bundle_m2v / "Contents/Resources").mkdir(parents=True)
+            (bundle_m2v / "Contents/MacOS/GarnetMetal").write_bytes(
+                build_macho64(symbols=["_OBJC_CLASS_$_GarnetDevice"])
+            )
+            (bundle_m2v / "Contents/Resources/libvulkan_radeon.dylib").write_bytes(radv_bytes)
+            (bundle_m2v / "Contents/Resources/libgarnet_m2vrt.dylib").write_bytes(b"m2v")
+            rc, rep = run_gate("--scan-bundle", str(bundle_m2v), "--allow-video-radv")
+            self.assertEqual(rc, 1)
+            self.assertIn("forbidden-file:libgarnet_m2vrt", all_rules(rep))
+
+            # 6. --allow-video-radv without --scan-bundle is rejected by CLI.
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--scan-path", str(ext_radv), "--allow-video-radv"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("--allow-video-radv requires --scan-bundle", proc.stderr)
+
 
 # ---------------------------------------------------------------------------
 # Piece 3 Tests: Meson Dependency Graph Audit

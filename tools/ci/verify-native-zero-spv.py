@@ -161,6 +161,10 @@ FORBIDDEN_DYLIB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("spirv_to_nir", re.compile(r"spirv_to_nir", re.I)),
 )
 
+# Exact bundle-relative path exempted only when --allow-video-radv is passed for
+# co-packaged video RADV (libgarnetvt / VideoToolbox / MediaExtension).
+ALLOWED_VIDEO_RADV_RELPATH = "Contents/Resources/libvulkan_radeon.dylib"
+
 # Piece 2: forbidden embedded string patterns inside Mach-O/ELF binaries
 FORBIDDEN_STRING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     *RUNTIME_LIBRARIES,
@@ -1051,7 +1055,11 @@ def _inspect_single_file(
 
 
 def audit_scan_target(
-    target: Path, *, is_bundle: bool, use_external_tools: bool
+    target: Path,
+    *,
+    is_bundle: bool,
+    use_external_tools: bool,
+    allow_video_radv: bool = False,
 ) -> PieceReport:
     """Audit a bundle directory or individual file/directory path."""
     findings: list[Finding] = []
@@ -1138,6 +1146,10 @@ def audit_scan_target(
                         f"refused non-regular file inside scanned tree: {rel}",
                     )
                 )
+                continue
+            if is_bundle and allow_video_radv and rel == ALLOWED_VIDEO_RADV_RELPATH:
+                stats["files_scanned"] += 1
+                stats["video_radv_allowed"] = stats.get("video_radv_allowed", 0) + 1
                 continue
             _inspect_single_file(
                 fp,
@@ -1675,6 +1687,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Piece 2: bundle directory to recursively byte+symbol scan (repeatable)",
     )
     parser.add_argument(
+        "--allow-video-radv",
+        action="store_true",
+        help=(
+            "Piece 2 (--scan-bundle only): allow the exact regular non-symlink file "
+            "Contents/Resources/libvulkan_radeon.dylib for co-packaged video RADV; "
+            "GarnetMetal and all other files remain strictly zero-SPIR-V/Vulkan/m2v"
+        ),
+    )
+    parser.add_argument(
         "--scan-path",
         action="append",
         type=Path,
@@ -1741,6 +1762,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--meson-build-dir requires at least one --target-prefix, --target or --target-archive")
     if (args.target_prefix or args.target or args.target_archive) and not has_piece3:
         parser.error("--target-prefix / --target / --target-archive require --meson-build-dir")
+    if args.allow_video_radv and not args.scan_bundle:
+        parser.error("--allow-video-radv requires --scan-bundle")
 
     reports: list[PieceReport] = []
     use_ext = not args.no_external_tools
@@ -1749,7 +1772,14 @@ def main(argv: list[str] | None = None) -> int:
         reports.append(audit_link_map(lm))
 
     for bdir in args.scan_bundle:
-        reports.append(audit_scan_target(bdir, is_bundle=True, use_external_tools=use_ext))
+        reports.append(
+            audit_scan_target(
+                bdir,
+                is_bundle=True,
+                use_external_tools=use_ext,
+                allow_video_radv=args.allow_video_radv,
+            )
+        )
 
     for spath in args.scan_path:
         reports.append(audit_scan_target(spath, is_bundle=False, use_external_tools=use_ext))
