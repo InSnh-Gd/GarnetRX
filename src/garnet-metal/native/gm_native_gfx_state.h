@@ -1912,7 +1912,9 @@ static inline uint32_t gm_native_gfx_pack_col_format(uint32_t col_format) {
 static inline uint32_t gm_native_gfx_ps_col_format(const gm_native_gfx_pipeline_state_t *pso) {
     if (pso->ps_code_va == 0ull)
         return 0u;
-    const uint32_t packed = gm_native_gfx_pack_col_format(pso->spi_shader_col_format);
+    uint32_t packed = gm_native_gfx_pack_col_format(pso->spi_shader_col_format);
+    if (pso->uses_dual_source_blend && (packed & 0xFu) != 0u && ((packed >> 4u) & 0xFu) == 0u)
+        packed |= ((packed & 0xFu) << 4u);
     if (packed == 0u && pso->spi_shader_z_format == 0u && (pso->ps_uses_discard || pso->ps_ordered))
         return 1u; /* SPI_SHADER_32_R */
     return packed;
@@ -1965,6 +1967,8 @@ static inline bool gm_native_gfx_emit_blend_regs(
 
     if (enc->pso_shader_mask_valid)
         shader_mask = enc->pso_shader_mask;
+    if (dual_source)
+        shader_mask |= (0xFu << 4u); /* HW requires OUTPUT1_ENABLE for SRC1 */
     const uint32_t cb_global[3] = { target_mask, shader_mask, cb_color_cntl };
     const uint32_t global_cnt = write_cb_color_cntl ? 3u : 2u;
     const bool ok =
@@ -2363,10 +2367,12 @@ static inline bool gm_native_gfx_collect_pipeline_regs(const gm_native_gfx_pipel
     GM_PUSH_CTX(GM_NATIVE_R_028650_SPI_SHADER_Z_FORMAT, pso->spi_shader_z_format);
     GM_PUSH_CTX(GM_NATIVE_R_028654_SPI_SHADER_COL_FORMAT,
                 gm_native_gfx_ps_col_format(pso));
-    out->cb_shader_mask = (extra && extra->has_cb_shader_mask) ? extra->cb_shader_mask
-                          : has_ps ? gm_native_gfx_cb_shader_mask(pso->spi_shader_col_format) : 0u;
+    uint32_t dflt_smask = has_ps ? gm_native_gfx_cb_shader_mask(pso->spi_shader_col_format) : 0u;
+    if (has_ps && pso->uses_dual_source_blend && (dflt_smask & 0xFu) != 0u)
+        dflt_smask |= (0xFu << 4u);
+    out->cb_shader_mask = (extra && extra->has_cb_shader_mask) ? extra->cb_shader_mask : dflt_smask;
     GM_PUSH_CTX(GM_NATIVE_R_028854_CB_SHADER_MASK, out->cb_shader_mask);
-    GM_PUSH_CTX(GM_NATIVE_R_028658_SPI_BARYC_CNTL, 0u);
+    GM_PUSH_CTX(GM_NATIVE_R_028658_SPI_BARYC_CNTL, pso->sample_shading ? (2u << 16) : 0u);
     GM_PUSH_CTX(GM_NATIVE_R_02865C_SPI_PS_INPUT_ENA, has_ps ? pso->spi_ps_input_ena : 0u);
     GM_PUSH_CTX(GM_NATIVE_R_028660_SPI_PS_INPUT_ADDR, has_ps ? pso->spi_ps_input_addr : 0u);
     if (pso->num_ps_inputs > 0u && pso->num_ps_inputs <= 32u) {
@@ -2675,6 +2681,8 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
         has_ps ? pso->spi_ps_input_addr : 0u
     };
     enc->pso_shader_mask = has_ps ? gm_native_gfx_cb_shader_mask(pso->spi_shader_col_format) : 0u;
+    if (has_ps && pso->uses_dual_source_blend && (enc->pso_shader_mask & 0xFu) != 0u)
+        enc->pso_shader_mask |= (0xFu << 4u);
     enc->pso_shader_mask_valid = true;
     if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028854_CB_SHADER_MASK, enc->pso_shader_mask) ||
         !gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT, spi_blk, 7u)) {

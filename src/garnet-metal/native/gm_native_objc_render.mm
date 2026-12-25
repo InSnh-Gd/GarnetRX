@@ -1320,6 +1320,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.spi_shader_pos_format = compiled.io_link.spi_shader_pos_format ? compiled.io_link.spi_shader_pos_format : 4u;
     _gfxPso.spi_shader_z_format = compiled.io_link.spi_shader_z_format;
     _gfxPso.spi_shader_col_format = compiled.io_link.spi_shader_col_format;
+    _gfxPso.uses_dual_source_blend = gm_native_gfx_blend_is_dual_source(&_blends[0]);
     _gfxPso.spi_ps_input_ena = compiled.io_link.spi_ps_input_ena;
     _gfxPso.spi_ps_input_addr = compiled.io_link.spi_ps_input_addr;
     _gfxPso.spi_ps_in_control = compiled.io_link.spi_ps_in_control;
@@ -1586,6 +1587,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.spi_shader_pos_format = payload.spi_shader_pos_format ? payload.spi_shader_pos_format : 4u;
     _gfxPso.spi_shader_z_format = payload.spi_shader_z_format;
     _gfxPso.spi_shader_col_format = payload.spi_shader_col_format;
+    _gfxPso.uses_dual_source_blend = gm_native_gfx_blend_is_dual_source(&_blends[0]);
     _gfxPso.spi_ps_input_ena = payload.spi_ps_input_ena;
     _gfxPso.spi_ps_input_addr = payload.spi_ps_input_addr;
     _gfxPso.spi_ps_in_control = payload.spi_ps_in_control;

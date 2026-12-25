@@ -128,6 +128,9 @@ SurfaceWriteOwner::~SurfaceWriteOwner() { tSurfaceOwner = previous; }
     gm::native::NativeBuffer _bo;
     BOOL _ownsBO;
     BOOL _isRepitchedShadow;
+    std::mutex _repitchMu;
+    std::condition_variable _repitchCV;
+    uint32_t _repitchWrites;
     gm::native::NativeBuffer _hizMetaBO;
     BOOL _ownsHiZMetaBO;
     BOOL _hizNeedsInit;
@@ -1481,6 +1484,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         root->_linearLayout.mips.empty()) {
         return;
     }
+    std::unique_lock<std::mutex> lock(root->_repitchMu);
+    root->_repitchCV.wait_for(lock, std::chrono::milliseconds(200), [&] { return root->_repitchWrites == 0u; });
     void *parentCpu = [root->_parentBuffer contents];
     const uint64_t minRow = static_cast<uint64_t>(root->_desc.width) * root->_desc.bpe;
     const uint64_t rowCount = static_cast<uint64_t>(root->_desc.height);
@@ -1495,24 +1500,45 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         cpu_barrier_release();
     }
 }
+- (void)gmBeginRepitchWrite:(BOOL)overwrite {
+    GarnetNativeTexture *root = [self gmRootTexture];
+    if (!root->_isRepitchedShadow) return;
+    if (!overwrite) [root gmSyncFromParentBuffer];
+    std::lock_guard<std::mutex> lock(root->_repitchMu);
+    ++root->_repitchWrites;
+}
+- (void)gmAbandonRepitchWrite {
+    GarnetNativeTexture *root = [self gmRootTexture];
+    if (!root->_isRepitchedShadow) return;
+    std::lock_guard<std::mutex> lock(root->_repitchMu);
+    if (root->_repitchWrites > 0u && --root->_repitchWrites == 0u) {
+        root->_repitchCV.notify_all();
+    }
+}
 - (void)gmSyncToParentBuffer {
     GarnetNativeTexture *root = [self gmRootTexture];
-    if (!root->_isRepitchedShadow || !root->_parentBuffer || [root->_parentBuffer gmIsReadOnly] ||
-        !root->_bo.cpu || root->_linearLayout.mips.empty()) {
+    if (!root->_isRepitchedShadow || !root->_parentBuffer || !root->_bo.cpu ||
+        root->_linearLayout.mips.empty()) {
         return;
     }
-    void *parentCpu = [root->_parentBuffer contents];
-    const uint64_t minRow = static_cast<uint64_t>(root->_desc.width) * root->_desc.bpe;
-    const uint64_t rowCount = static_cast<uint64_t>(root->_desc.height);
-    const uint64_t effBpr = root->_linearLayout.mips[0].pitch_bytes;
-    const uint64_t dstBpr = root->_bufferBytesPerRow;
-    if (parentCpu) {
-        cpu_barrier_acquire();
-        const uint8_t *srcBase = static_cast<const uint8_t *>(root->_bo.cpu);
-        uint8_t *dstBase = static_cast<uint8_t *>(parentCpu) + root->_bufferOffset;
-        for (uint64_t y = 0; y < rowCount; ++y) {
-            std::memcpy(dstBase + y * dstBpr, srcBase + y * effBpr, static_cast<size_t>(minRow));
+    std::lock_guard<std::mutex> lock(root->_repitchMu);
+    if (![root->_parentBuffer gmIsReadOnly]) {
+        void *parentCpu = [root->_parentBuffer contents];
+        const uint64_t minRow = static_cast<uint64_t>(root->_desc.width) * root->_desc.bpe;
+        const uint64_t rowCount = static_cast<uint64_t>(root->_desc.height);
+        const uint64_t effBpr = root->_linearLayout.mips[0].pitch_bytes;
+        const uint64_t dstBpr = root->_bufferBytesPerRow;
+        if (parentCpu) {
+            cpu_barrier_acquire();
+            const uint8_t *srcBase = static_cast<const uint8_t *>(root->_bo.cpu);
+            uint8_t *dstBase = static_cast<uint8_t *>(parentCpu) + root->_bufferOffset;
+            for (uint64_t y = 0; y < rowCount; ++y) {
+                std::memcpy(dstBase + y * dstBpr, srcBase + y * effBpr, static_cast<size_t>(minRow));
+            }
         }
+    }
+    if (root->_repitchWrites > 0u && --root->_repitchWrites == 0u) {
+        root->_repitchCV.notify_all();
     }
 }
 /* Only buffer-backed textures inherit a read-only mapping; IOSurface imports stay GPU-writable. */

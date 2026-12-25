@@ -187,7 +187,7 @@ struct IoSurfaceWrites {
             textures.push_back(tex);
         }
         if ([tex gmIsRepitchedShadow]) {
-            if (!overwrite) [tex gmSyncFromParentBuffer];
+            [tex gmBeginRepitchWrite:overwrite];
             repitchedShadows.push_back(tex);
         }
     }
@@ -199,6 +199,7 @@ struct IoSurfaceWrites {
     }
     ~IoSurfaceWrites() {
         for (GarnetNativeTexture *tex : textures) [tex gmAbandonIoSurfaceWrite];
+        for (GarnetNativeTexture *tex : repitchedShadows) [tex gmAbandonRepitchWrite];
     }
 };
 } // namespace
@@ -3365,6 +3366,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                             }
                         } else {
                             for (GarnetNativeTexture *tex : ioSyncTextures) [tex gmAbandonIoSurfaceWrite];
+                            for (GarnetNativeTexture *tex : repitchedSyncTextures) [tex gmAbandonRepitchWrite];
                         }
                         std::lock_guard<std::mutex> gLock(asyncCore->gfxMutex);
                         asyncCore->renderArenaPool.release(asyncLease, confirmed != NO);

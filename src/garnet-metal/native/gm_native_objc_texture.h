@@ -193,6 +193,8 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmSyncToIoSurfaceWithError:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmIsRepitchedShadow;
 - (void)gmSyncFromParentBuffer;
+- (void)gmBeginRepitchWrite:(BOOL)overwrite;
+- (void)gmAbandonRepitchWrite;
 - (void)gmSyncToParentBuffer;
 
 @end
