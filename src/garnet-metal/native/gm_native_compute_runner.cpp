@@ -735,10 +735,10 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
     if (impl_ && impl_->recycle_pool && size_bytes > 0ull && size_bytes <= kMaxRecycleBlockBytes) {
         NativeBo bo{};
         bool ok = impl_->recycle_pool->acquire(
-            size_bytes, eff_align, MemDomain::Vram, vm_flags, false, owner_id, false, bo, nullptr, out_error);
+            size_bytes, eff_align, MemDomain::Vram, vm_flags, false, owner_id, true, bo, nullptr, out_error);
         if (!ok) {
             ok = impl_->recycle_pool->acquire(
-                size_bytes, eff_align, MemDomain::Gtt, vm_flags, false, owner_id, false, bo, nullptr, out_error);
+                size_bytes, eff_align, MemDomain::Gtt, vm_flags, false, owner_id, true, bo, nullptr, out_error);
         }
         if (!ok) return false;
         out_buf.gpu_va = bo.gpu_va;

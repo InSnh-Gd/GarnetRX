@@ -2324,6 +2324,9 @@ static const void *gm_resource_root(id obj) {
             for (const auto &item : batch.dispatches) {
                 for (size_t ti = 0; ti < item.textures.size(); ++ti) {
                     GarnetNativeTexture *tex = item.textures[ti];
+                    if (tex && [tex gmIsRepitchedShadow]) {
+                        [tex gmSyncFromParentBuffer];
+                    }
                     if (!tex || ![tex gmHasIoSurface]) continue;
                     const bool isWrite =
                         (ti < item.textureWritten.size())

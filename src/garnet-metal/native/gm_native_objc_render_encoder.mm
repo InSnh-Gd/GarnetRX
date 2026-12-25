@@ -180,14 +180,22 @@ namespace {
 /* Shared surfaces a pass writes. Any not published when the pass gives up are released. */
 struct IoSurfaceWrites {
     std::vector<GarnetNativeTexture *> textures;
+    std::vector<GarnetNativeTexture *> repitchedShadows;
     void begin(GarnetNativeTexture *tex, bool overwrite) {
-        if (![tex gmHasIoSurface]) return;
-        [tex gmBeginIoSurfaceUse:YES overwrite:overwrite];
-        textures.push_back(tex);
+        if ([tex gmHasIoSurface]) {
+            [tex gmBeginIoSurfaceUse:YES overwrite:overwrite];
+            textures.push_back(tex);
+        }
+        if ([tex gmIsRepitchedShadow]) {
+            if (!overwrite) [tex gmSyncFromParentBuffer];
+            repitchedShadows.push_back(tex);
+        }
     }
     void publish() {
         for (GarnetNativeTexture *tex : textures) [tex gmSyncToIoSurfaceWithError:nil];
+        for (GarnetNativeTexture *tex : repitchedShadows) [tex gmSyncToParentBuffer];
         textures.clear();
+        repitchedShadows.clear();
     }
     ~IoSurfaceWrites() {
         for (GarnetNativeTexture *tex : textures) [tex gmAbandonIoSurfaceWrite];
@@ -2292,6 +2300,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     [stex gmBeginIoSurfaceUse:NO overwrite:NO];
                     if ([stex gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
                 }
+                if (stex && [stex gmIsRepitchedShadow]) {
+                    [stex gmSyncFromParentBuffer];
+                }
             }
         };
         for (const auto &rd : draws) {
@@ -3295,6 +3306,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     /* Retain every ObjC resource referenced by this in-flight render pass
                      * until gmFinishWithError: confirms GPU retirement. */
                     const std::vector<GarnetNativeTexture *> ioSyncTextures = surfaceWrites.textures;
+                    const std::vector<GarnetNativeTexture *> repitchedSyncTextures = surfaceWrites.repitchedShadows;
                     for (const auto &ct : colors) {
                         if (!ct.enabled) continue;
                         if (ct.texture) {
@@ -3348,6 +3360,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                             for (GarnetNativeTexture *tex : ioSyncTextures) {
                                 [tex gmSyncToIoSurfaceWithError:nil];
                             }
+                            for (GarnetNativeTexture *tex : repitchedSyncTextures) {
+                                [tex gmSyncToParentBuffer];
+                            }
                         } else {
                             for (GarnetNativeTexture *tex : ioSyncTextures) [tex gmAbandonIoSurfaceWrite];
                         }
@@ -3361,6 +3376,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 }
                 if (gfxSeq != 0ull || res.comp_seqno != 0ull || res.retirement_unconfirmed) {
                     surfaceWrites.textures.clear(); /* the retire block publishes them */
+                    surfaceWrites.repitchedShadows.clear();
                     return nil;
                 }
                 /* Confirmed deferred submit (res.ok && seqno==0): fall through to mark

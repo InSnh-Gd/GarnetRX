@@ -127,6 +127,7 @@ SurfaceWriteOwner::~SurfaceWriteOwner() { tSurfaceOwner = previous; }
     BOOL _aliasable;
     gm::native::NativeBuffer _bo;
     BOOL _ownsBO;
+    BOOL _isRepitchedShadow;
     gm::native::NativeBuffer _hizMetaBO;
     BOOL _ownsHiZMetaBO;
     BOOL _hizNeedsInit;
@@ -1335,6 +1336,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         _bufferBytesPerRow = bytesPerRow;
         _bo = shadowBo;
         _ownsBO = YES;
+        _isRepitchedShadow = YES;
         _framebufferOnly = NO;
         _label = nil;
         return self;
@@ -1469,6 +1471,50 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 - (BOOL)gmIsLinear { return _desc.prefer_linear ? YES : NO; }
 - (BOOL)gmHasIoSurface { return _hasIoSurface; }
+- (BOOL)gmIsRepitchedShadow {
+    GarnetNativeTexture *root = [self gmRootTexture];
+    return root->_isRepitchedShadow;
+}
+- (void)gmSyncFromParentBuffer {
+    GarnetNativeTexture *root = [self gmRootTexture];
+    if (!root->_isRepitchedShadow || !root->_parentBuffer || !root->_bo.cpu ||
+        root->_linearLayout.mips.empty()) {
+        return;
+    }
+    void *parentCpu = [root->_parentBuffer contents];
+    const uint64_t minRow = static_cast<uint64_t>(root->_desc.width) * root->_desc.bpe;
+    const uint64_t rowCount = static_cast<uint64_t>(root->_desc.height);
+    const uint64_t effBpr = root->_linearLayout.mips[0].pitch_bytes;
+    const uint64_t srcBpr = root->_bufferBytesPerRow;
+    if (parentCpu) {
+        const uint8_t *srcBase = static_cast<const uint8_t *>(parentCpu) + root->_bufferOffset;
+        uint8_t *dstBase = static_cast<uint8_t *>(root->_bo.cpu);
+        for (uint64_t y = 0; y < rowCount; ++y) {
+            std::memcpy(dstBase + y * effBpr, srcBase + y * srcBpr, static_cast<size_t>(minRow));
+        }
+        cpu_barrier_release();
+    }
+}
+- (void)gmSyncToParentBuffer {
+    GarnetNativeTexture *root = [self gmRootTexture];
+    if (!root->_isRepitchedShadow || !root->_parentBuffer || [root->_parentBuffer gmIsReadOnly] ||
+        !root->_bo.cpu || root->_linearLayout.mips.empty()) {
+        return;
+    }
+    void *parentCpu = [root->_parentBuffer contents];
+    const uint64_t minRow = static_cast<uint64_t>(root->_desc.width) * root->_desc.bpe;
+    const uint64_t rowCount = static_cast<uint64_t>(root->_desc.height);
+    const uint64_t effBpr = root->_linearLayout.mips[0].pitch_bytes;
+    const uint64_t dstBpr = root->_bufferBytesPerRow;
+    if (parentCpu) {
+        cpu_barrier_acquire();
+        const uint8_t *srcBase = static_cast<const uint8_t *>(root->_bo.cpu);
+        uint8_t *dstBase = static_cast<uint8_t *>(parentCpu) + root->_bufferOffset;
+        for (uint64_t y = 0; y < rowCount; ++y) {
+            std::memcpy(dstBase + y * dstBpr, srcBase + y * effBpr, static_cast<size_t>(minRow));
+        }
+    }
+}
 /* Only buffer-backed textures inherit a read-only mapping; IOSurface imports stay GPU-writable. */
 - (BOOL)gmIsReadOnly {
     return _parentTexture ? [_parentTexture gmIsReadOnly] : [_parentBuffer gmIsReadOnly];
@@ -2035,6 +2081,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     cpu_barrier_release();
     if (_hasIoSurface) {
         [self gmSyncToIoSurfaceWithError:nil];
+    }
+    if ([self gmIsRepitchedShadow]) {
+        [self gmSyncToParentBuffer];
     }
 }
 
