@@ -582,7 +582,7 @@ int main(int argc, const char **argv) {
             [enc endEncoding];
             finishOK(cb, @"motion-copy-size");
         }
-        uint64_t compactSz = *(const uint64_t *)[compSzBuf contents];
+        uint64_t compactSz = *(const uint32_t *)[compSzBuf contents];
         require(compactSz > 0 && compactSz <= blasTriClamp.size, @"invalid compacted motion BLAS size");
         id<MTLAccelerationStructure> blasComp = [dev newAccelerationStructureWithSize:compactSz];
         id<MTLAccelerationStructure> blasRefit = [dev newAccelerationStructureWithSize:blasTriClamp.size];

@@ -142,13 +142,11 @@ void test_opt_in_gates() {
     check(mesh::native_mesh_object_ready(true, nullptr, "1"), "mesh_object WS on");
     check(!mesh::native_mesh_object_ready(false, "0", "1"), "mesh_object requires mesh base");
 
-    check(!rt::native_rt_curves_ready(false, nullptr, true) && !rt::native_rt_curves_ready(false, "", true) &&
-          !rt::native_rt_curves_ready(false, "0", true) && rt::native_rt_curves_ready(false, "1", true), "rt_curves is opt-in");
+    verify_default_on_gate([](const char *e) { return rt::native_rt_curves_ready(false, e, true); }, "GARNET_RT_CURVES", "rt_curves");
     check(!rt::native_rt_curves_ready(true, "1", true), "rt_curves WS always false");
     check(!rt::native_rt_curves_ready(false, "1", false), "rt_curves requires rt base");
 
-    check(!rt::native_rt_motion_ready(false, nullptr, true) && !rt::native_rt_motion_ready(false, "", true) &&
-          !rt::native_rt_motion_ready(false, "0", true) && rt::native_rt_motion_ready(false, "1", true), "rt_motion is opt-in");
+    verify_default_on_gate([](const char *e) { return rt::native_rt_motion_ready(false, e, true); }, "GARNET_RT_MOTION", "rt_motion");
     check(!rt::native_rt_motion_ready(true, "1", true), "rt_motion WS always false");
     check(!rt::native_rt_motion_ready(false, "1", false), "rt_motion requires rt base");
 

@@ -642,7 +642,7 @@ int main(int argc, char **argv) {
             [enc endEncoding];
             finishOK(cb, @"curve-copy-size");
         }
-        uint64_t compactSz = *(const uint64_t *)[compSzBuf contents];
+        uint64_t compactSz = *(const uint32_t *)[compSzBuf contents];
         require(compactSz > 0 && compactSz <= blasLin.size, @"invalid compacted curve BLAS size");
         id<MTLAccelerationStructure> blasComp = [dev newAccelerationStructureWithSize:compactSz];
         {
