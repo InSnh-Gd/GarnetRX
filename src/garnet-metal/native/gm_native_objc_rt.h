@@ -83,6 +83,8 @@ __attribute__((visibility("hidden")))
 - (void)gmSetNestingDepth:(uint32_t)depth;
 - (nullable NSArray<GarnetNativeAccelerationStructure *> *)gmRetainedSidecarChildren;
 - (void)gmSetRetainedSidecarChildren:(nullable NSArray<GarnetNativeAccelerationStructure *> *)children;
+- (nullable NSHashTable<GarnetNativeAccelerationStructure *> *)gmChildStructures;
+- (void)gmSetChildStructures:(nullable NSHashTable<GarnetNativeAccelerationStructure *> *)children;
 - (void)gmSetBuilt:(BOOL)built
         refittable:(BOOL)refittable
          compacted:(BOOL)compacted
@@ -154,8 +156,9 @@ __attribute__((visibility("hidden")))
 
 @end
 
-/* Lets a resource ID stored in Metal 4 instance data be resolved back to its structure. */
+/* Lets a resource ID stored in Metal 4 / indirect instance data be resolved back to its structure. */
 void gm_mtl4_register_acceleration_structure(id structure, uint64_t resourceID);
+id _Nullable gm_mtl4_structure_for_id(GarnetDevice *device, uint64_t resourceID);
 
 NS_ASSUME_NONNULL_END
 

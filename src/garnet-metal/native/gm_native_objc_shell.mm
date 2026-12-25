@@ -678,6 +678,24 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
             return zero;
         }
         req.instances.matrix_layout = gm::native::NativeRtMatrixLayout::ColumnMajor;
+    } else if (NSClassFromString(@"MTLIndirectInstanceAccelerationStructureDescriptor") &&
+               [descriptor isKindOfClass:NSClassFromString(@"MTLIndirectInstanceAccelerationStructureDescriptor")]) {
+        const NSUInteger maxCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+            descriptor, @selector(maxInstanceCount));
+        const NSUInteger descType = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+            descriptor, @selector(instanceDescriptorType));
+        const NSUInteger stride = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+            descriptor, @selector(instanceDescriptorStride));
+        if (maxCount == 0 || maxCount > UINT32_MAX ||
+            descType != 3u /* MTLAccelerationStructureInstanceDescriptorTypeIndirect */ ||
+            stride > UINT32_MAX || (stride != 0 && stride < 72u)) {
+            return zero;
+        }
+        req.level = gm::native::NativeRtAsLevel::Tlas;
+        req.instances.instance_count = (uint32_t)maxCount;
+        req.instances.format = gm::native::NativeRtInstanceDescFormat::UserId;
+        req.instances.stride_bytes = stride ? (uint32_t)stride : 72u;
+        req.instances.matrix_layout = gm::native::NativeRtMatrixLayout::ColumnMajor;
     } else {
         return zero;
     }

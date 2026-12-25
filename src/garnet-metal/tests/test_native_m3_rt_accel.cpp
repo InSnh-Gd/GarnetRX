@@ -662,6 +662,48 @@ static void test_rtdt_multi_geom_sidecar_and_transpose_ubo_and_refit(void) {
     g_pass++;
 }
 
+static void test_indirect_instance_packing(void) {
+    struct MtlIndirectInst {
+        float    cols[4][3];
+        uint32_t options;
+        uint32_t mask;
+        uint32_t ift_offset;
+        uint32_t user_id;
+        uint64_t resource_id;
+    };
+    static_assert(sizeof(MtlIndirectInst) == 72u, "Indirect instance descriptor size");
+
+    MtlIndirectInst src = {};
+    src.cols[0][0] = 1.0f; src.cols[1][1] = 1.0f; src.cols[2][2] = 1.0f;
+    src.cols[3][0] = 0.0f; src.cols[3][1] = 30.0f; src.cols[3][2] = 0.0f;
+    src.options = 4u; /* Opaque */
+    src.mask = 0xFFu;
+    src.ift_offset = 2u;
+    src.user_id = 0x1234u;
+    src.resource_id = 0x100000ull;
+
+    std::vector<Bvh8VkInstance> out;
+    std::string err;
+    CHECK(pack_metal_indirect_instances_to_vk(
+              reinterpret_cast<const uint8_t *>(&src), sizeof(src), 1u, 72u,
+              {0x100000ull}, out, err),
+          "indirect instance packing must succeed");
+    CHECK(out.size() == 1u && out[0].accel_struct_ref == 0x100000ull &&
+              out[0].transform[1][3] == 30.0f &&
+              out[0].custom_instance_and_mask == ((0xFFu << 24u) | 0x1234u) &&
+              out[0].sbt_offset_and_flags == ((kVkInstForceOpaque << 24u) | 2u),
+          "indirect instance packed fields mismatch");
+    CHECK(!pack_metal_indirect_instances_to_vk(
+              reinterpret_cast<const uint8_t *>(&src), sizeof(src), 1u, 64u,
+              {0x100000ull}, out, err),
+          "indirect stride < 72 must fail closed");
+    CHECK(!pack_metal_indirect_instances_to_vk(
+              reinterpret_cast<const uint8_t *>(&src), sizeof(src), 1u, 72u,
+              {0ull}, out, err),
+          "indirect zero resolved VA must fail closed");
+    g_pass++;
+}
+
 int main(void) {
     test_policy_and_bundle_path();
     test_ir_header_and_abi_offsets();
@@ -670,6 +712,7 @@ int main(void) {
     test_bind_accel_slot_and_scratch_bounds();
     test_argbuf_as_and_render_gfx_scratch();
     test_rtdt_multi_geom_sidecar_and_transpose_ubo_and_refit();
+    test_indirect_instance_packing();
     std::printf("test_native_m3_rt_accel: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

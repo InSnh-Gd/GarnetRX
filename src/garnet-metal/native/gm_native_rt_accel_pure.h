@@ -640,6 +640,68 @@ inline bool pack_metal_instances_to_vk(const uint8_t *src_bytes,
     return true;
 }
 
+/* Pack Metal column-major Indirect (72B, MTLIndirectAccelerationStructureInstanceDescriptor)
+ * instance descriptors into Mesa 64B row-major AccelerationStructureInstance[] records.
+ * Layout: 0..47 packed_float4x3, 48 options, 52 mask, 56 ift_offset, 60 userID, 64..71 resourceID. */
+inline bool pack_metal_indirect_instances_to_vk(const uint8_t *src_bytes,
+                                                size_t src_len,
+                                                uint32_t instance_count,
+                                                uint32_t stride_bytes,
+                                                const std::vector<uint64_t> &resolved_child_vas,
+                                                std::vector<Bvh8VkInstance> &out_instances,
+                                                std::string &out_error) {
+    out_instances.clear();
+    constexpr uint32_t kMinStride = 72u;
+    if (!src_bytes || instance_count == 0u || stride_bytes < kMinStride) {
+        out_error = "invalid indirect instance descriptor buffer or stride";
+        return false;
+    }
+    if (resolved_child_vas.size() != instance_count) {
+        out_error = "resolved indirect child VA count mismatch";
+        return false;
+    }
+    const uint64_t needed = static_cast<uint64_t>(instance_count - 1u) * stride_bytes + kMinStride;
+    if (needed > static_cast<uint64_t>(src_len)) {
+        out_error = "indirect instance descriptor buffer too small for instanceCount";
+        return false;
+    }
+    out_instances.resize(instance_count);
+    for (uint32_t i = 0u; i < instance_count; ++i) {
+        if (resolved_child_vas[i] == 0ull) {
+            out_instances.clear();
+            out_error = "indirect instance accelerationStructureID unresolved or zero";
+            return false;
+        }
+        const uint8_t *p = src_bytes + static_cast<size_t>(i) * stride_bytes;
+        float cols[4][3] = {};
+        std::memcpy(cols, p, sizeof(cols));
+
+        uint32_t options = 0u, mask = 0u, ift_off = 0u, user_id = 0u;
+        std::memcpy(&options, p + 48u, 4u);
+        std::memcpy(&mask, p + 52u, 4u);
+        std::memcpy(&ift_off, p + 56u, 4u);
+        std::memcpy(&user_id, p + 60u, 4u);
+
+        uint32_t vk_flags = 0u;
+        if (options & 1u) vk_flags |= kVkInstCullDisable;
+        if (options & 2u) vk_flags |= kVkInstFlipFacing;
+        if (options & 4u) vk_flags |= kVkInstForceOpaque;
+        if (options & 8u) vk_flags |= kVkInstForceNonOpaque;
+
+        Bvh8VkInstance &dst = out_instances[i];
+        dst = {};
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                dst.transform[r][c] = cols[c][r];
+            }
+        }
+        dst.custom_instance_and_mask = (user_id & 0xFFFFFFu) | ((mask & 0xFFu) << 24u);
+        dst.sbt_offset_and_flags = (ift_off & 0xFFFFFFu) | ((vk_flags & 0xFFu) << 24u);
+        dst.accel_struct_ref = resolved_child_vas[i];
+    }
+    return true;
+}
+
 /* ---- GPU Private instanceDescriptorBuffer Transpose UBO (Exact NMA ABI) ---- */
 
 struct NativeRtInstanceTransposeUbo {

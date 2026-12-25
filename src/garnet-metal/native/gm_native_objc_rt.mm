@@ -642,6 +642,34 @@ bool build_bvh8_request_from_descriptor(MTLAccelerationStructureDescriptor *desc
         return true;
     }
 
+    Class indirectCls = NSClassFromString(@"MTLIndirectInstanceAccelerationStructureDescriptor");
+    if (indirectCls && [descriptor isKindOfClass:indirectCls]) {
+        const NSUInteger maxCount = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+            descriptor, @selector(maxInstanceCount));
+        if (maxCount == 0 || maxCount > UINT32_MAX) {
+            out_error = "invalid indirect maxInstanceCount";
+            return false;
+        }
+        const NSUInteger descType = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+            descriptor, @selector(instanceDescriptorType));
+        if (descType != 3u /* MTLAccelerationStructureInstanceDescriptorTypeIndirect */) {
+            out_error = "unsupported indirect instanceDescriptorType";
+            return false;
+        }
+        const NSUInteger stride = ((NSUInteger (*)(id, SEL))objc_msgSend)(
+            descriptor, @selector(instanceDescriptorStride));
+        if (stride != 0 && stride < 72u) {
+            out_error = "indirect instanceDescriptorStride must be >= 72";
+            return false;
+        }
+        req.level = gm::native::NativeRtAsLevel::Tlas;
+        req.instances.instance_count = static_cast<uint32_t>(maxCount);
+        req.instances.format = gm::native::NativeRtInstanceDescFormat::Default;
+        req.instances.stride_bytes = stride ? static_cast<uint32_t>(stride) : 72u;
+        req.instances.matrix_layout = gm::native::NativeRtMatrixLayout::ColumnMajor;
+        return true;
+    }
+
     out_error = "unsupported MTLAccelerationStructureDescriptor class";
     return false;
 }
@@ -1056,6 +1084,52 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
 @end
 
 /* -------------------------------------------------------------------------
+ * GarnetNativeDeferredSidecarBo - defers freeing replaced sidecar BOs until
+ * the owning command buffer finishes in-flight GPU work.
+ * ------------------------------------------------------------------------- */
+@interface GarnetNativeDeferredSidecarBo : NSObject
+- (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                          bo:(const gm::native::NativeBuffer &)bo;
+@end
+
+@implementation GarnetNativeDeferredSidecarBo {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    gm::native::NativeBuffer _bo;
+}
+- (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                          bo:(const gm::native::NativeBuffer &)bo {
+    self = [super init];
+    if (self) { _core = std::move(core); _bo = bo; }
+    return self;
+}
+- (void)dealloc {
+    if (_bo.bo_opaque && _core) {
+        std::lock_guard<std::mutex> lock(_core->runnerMutex);
+        if (_core->runner) _core->runner->free_buffer(_bo);
+        _bo = {};
+    }
+}
+@end
+
+static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
+                         const std::vector<GarnetNativeAccelerationStructure *> &children,
+                         uint32_t depth = 0u) {
+    if (!target || depth > 8u) return false;
+    for (GarnetNativeAccelerationStructure *c : children) {
+        if (c == target) return true;
+        NSHashTable<GarnetNativeAccelerationStructure *> *sub = [c gmChildStructures];
+        if (sub && sub.count > 0) {
+            std::vector<GarnetNativeAccelerationStructure *> next;
+            for (GarnetNativeAccelerationStructure *sc in sub) {
+                if (sc) next.push_back(sc);
+            }
+            if (has_as_cycle(target, next, depth + 1u)) return true;
+        }
+    }
+    return false;
+}
+
+/* -------------------------------------------------------------------------
  * GarnetNativeAccelerationStructure
  * ------------------------------------------------------------------------- */
 
@@ -1075,6 +1149,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     uint32_t _updateThreads;
     uint32_t _nestingDepth;
     NSArray<GarnetNativeAccelerationStructure *> *_retainedSidecarChildren;
+    NSHashTable<GarnetNativeAccelerationStructure *> *_childStructures;
     id _parentHeap;
     uint64_t _heapHandle;
     NSUInteger _heapOffset;
@@ -1231,6 +1306,10 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
 - (nullable NSArray<GarnetNativeAccelerationStructure *> *)gmRetainedSidecarChildren { return _retainedSidecarChildren; }
 - (void)gmSetRetainedSidecarChildren:(nullable NSArray<GarnetNativeAccelerationStructure *> *)children {
     _retainedSidecarChildren = children;
+}
+- (nullable NSHashTable<GarnetNativeAccelerationStructure *> *)gmChildStructures { return _childStructures; }
+- (void)gmSetChildStructures:(nullable NSHashTable<GarnetNativeAccelerationStructure *> *)children {
+    _childStructures = children;
 }
 
 - (void)gmSetBuilt:(BOOL)built
@@ -1416,6 +1495,11 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     uint32_t tlasInstCount = 0u;
     uint32_t tlasInstStride = 0u;
     bool tlasHasUserId = false;
+    bool isIndirectTlas = false;
+    GarnetNativeBuffer *indirectCountBuf = nil;
+    uint64_t indirectCountBufOffset = 0ull;
+    uint32_t indirectMaxCount = 0u;
+    GarnetDevice *asDevice = _device;
     gm::native::rt::NativeRtInstanceTransposeUbo instTransposeUbo{};
     uint64_t privateInstBufVA = 0ull;
     bool usePrivateInstTranspose = false;
@@ -1526,9 +1610,55 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             }
         }
     } else {
-        auto *id_desc = static_cast<MTLInstanceAccelerationStructureDescriptor *>(descriptor);
+        Class indirectCls = NSClassFromString(@"MTLIndirectInstanceAccelerationStructureDescriptor");
         vkGeomType = gm::native::rt::kVkGeomTypeInstances;
         vkAsType = gm::native::rt::kVkAsTypeTopLevel;
+        if (indirectCls && [descriptor isKindOfClass:indirectCls]) {
+            isIndirectTlas = true;
+            id rawInstBuf = ((id (*)(id, SEL))objc_msgSend)(descriptor, @selector(instanceDescriptorBuffer));
+            if (![rawInstBuf isKindOfClass:[GarnetNativeBuffer class]]) {
+                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"indirect TLAS instanceDescriptorBuffer must be a GarnetNativeBuffer")];
+                return;
+            }
+            auto *instBuf = static_cast<GarnetNativeBuffer *>(rawInstBuf);
+            [_cmdBuf gmRetainInFlight:instBuf];
+            tlasInstBuf = instBuf;
+            tlasInstBufOffset = static_cast<uint64_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(
+                descriptor, @selector(instanceDescriptorBufferOffset)));
+            indirectMaxCount = req.instances.instance_count;
+            tlasInstCount = indirectMaxCount;
+            tlasInstStride = req.instances.stride_bytes;
+            id rawCntBuf = ((id (*)(id, SEL))objc_msgSend)(descriptor, @selector(instanceCountBuffer));
+            if (rawCntBuf) {
+                if (![rawCntBuf isKindOfClass:[GarnetNativeBuffer class]]) {
+                    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                        5, @"indirect TLAS instanceCountBuffer must be a GarnetNativeBuffer")];
+                    return;
+                }
+                auto *cntBuf = static_cast<GarnetNativeBuffer *>(rawCntBuf);
+                const uint64_t cntOff = static_cast<uint64_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(
+                    descriptor, @selector(instanceCountBufferOffset)));
+                if (cntOff > cntBuf.length || cntBuf.length - cntOff < 4u) {
+                    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                        5, @"indirect TLAS instanceCountBuffer too small")];
+                    return;
+                }
+                [_cmdBuf gmRetainInFlight:cntBuf];
+                indirectCountBuf = cntBuf;
+                indirectCountBufOffset = cntOff;
+            }
+            if (!instBuf.contents) {
+                [instBuf gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
+                privateInstBufVA = [instBuf gmBaseGpuVA];
+                if (privateInstBufVA == 0ull) {
+                    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                        5, @"indirect TLAS Private instanceDescriptorBuffer has zero GPU VA")];
+                    return;
+                }
+            }
+        } else {
+        auto *id_desc = static_cast<MTLInstanceAccelerationStructureDescriptor *>(descriptor);
         if (![id_desc.instanceDescriptorBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
             [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
                 5, @"TLAS instanceDescriptorBuffer must be a GarnetNativeBuffer")];
@@ -1553,6 +1683,23 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             [_cmdBuf gmRetainInFlight:cas];
             blasVAs.push_back([cas gmBaseGpuVA]);
             tlasChildBlas.push_back(cas);
+        }
+        if (has_as_cycle(dstAS, tlasChildBlas)) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, @"acceleration structure cycle or self-reference is not permitted")];
+            return;
+        }
+        {
+            uint32_t encMaxChildDepth = 0u;
+            for (GarnetNativeAccelerationStructure *cas : tlasChildBlas) {
+                const uint32_t cd = [cas gmNestingDepth];
+                if (cd > encMaxChildDepth) encMaxChildDepth = cd;
+            }
+            if (1u + encMaxChildDepth > 3u) {
+                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"acceleration structure nesting depth exceeds GFX12 MLAS limit (3)")];
+                return;
+            }
         }
         const bool hasUserId =
             (id_desc.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeUserID);
@@ -1606,6 +1753,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                     5, [NSString stringWithUTF8String:verr.c_str()])];
                 return;
             }
+        }
         }
     }
 
@@ -1728,8 +1876,111 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         irHdr.dst_leaf_node_offset = dstLeafRel;
         std::memcpy(bHdr.cpu, &irHdr, sizeof(irHdr));
 
+        std::vector<GarnetNativeAccelerationStructure *> execTlasChildren = tlasChildBlas;
+        uint32_t execLeafCount = leafCount;
         if (isTlas) {
-            if (usePrivateInstTranspose) {
+            if (isIndirectTlas) {
+                uint32_t liveCount = indirectMaxCount;
+                if (indirectCountBuf) {
+                    if (indirectCountBuf.contents) {
+                        std::memcpy(&liveCount,
+                                    static_cast<const uint8_t *>(indirectCountBuf.contents) + indirectCountBufOffset,
+                                    sizeof(uint32_t));
+                    } else {
+                        [indirectCountBuf gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
+                        const auto cres = runner.run_sdma_copies(
+                            {{[indirectCountBuf gmBaseGpuVA] + indirectCountBufOffset, bBounce.gpu_va, 4ull}});
+                        if (!cres.ok) {
+                            cleanup();
+                            return gm::native::mtl::make_native_objc_error(4, @(cres.error.c_str()));
+                        }
+                        std::memcpy(&liveCount, bBounce.cpu, sizeof(uint32_t));
+                    }
+                    if (liveCount > indirectMaxCount) liveCount = indirectMaxCount;
+                }
+                if (liveCount == 0u) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(5, @"indirect TLAS instanceCount is 0");
+                }
+                const uint64_t span = static_cast<uint64_t>(liveCount - 1u) * tlasInstStride + 72ull;
+                const uint8_t *indPtr = nullptr;
+                size_t indLen = 0u;
+                gm::native::NativeBuffer bIndBounce{};
+                if (tlasInstBuf.contents) {
+                    indPtr = static_cast<const uint8_t *>(tlasInstBuf.contents) + tlasInstBufOffset;
+                    indLen = (tlasInstBufOffset <= tlasInstBuf.length)
+                                 ? static_cast<size_t>(tlasInstBuf.length - tlasInstBufOffset)
+                                 : 0u;
+                } else {
+                    if (!runner.alloc_buffer(std::max<uint64_t>(256ull, span), false, bIndBounce, aerr)) {
+                        cleanup();
+                        return gm::native::mtl::make_native_objc_error(2, @(aerr.c_str()));
+                    }
+                    const auto ires = runner.run_sdma_copies(
+                        {{privateInstBufVA + tlasInstBufOffset, bIndBounce.gpu_va, span}});
+                    if (!ires.ok) {
+                        runner.free_buffer(bIndBounce);
+                        cleanup();
+                        return gm::native::mtl::make_native_objc_error(4, @(ires.error.c_str()));
+                    }
+                    indPtr = static_cast<const uint8_t *>(bIndBounce.cpu);
+                    indLen = static_cast<size_t>(span);
+                }
+                if (!indPtr || span > indLen) {
+                    if (bIndBounce.bo_opaque) runner.free_buffer(bIndBounce);
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(
+                        5, @"indirect TLAS instanceDescriptorBuffer too small");
+                }
+                std::vector<uint64_t> resolvedVAs(liveCount, 0ull);
+                execTlasChildren.clear();
+                execTlasChildren.reserve(liveCount);
+                for (uint32_t ii = 0u; ii < liveCount; ++ii) {
+                    uint64_t rid = 0ull;
+                    std::memcpy(&rid, indPtr + static_cast<size_t>(ii) * tlasInstStride + 64u, sizeof(uint64_t));
+                    id obj = gm_mtl4_structure_for_id(asDevice, rid);
+                    if (!obj || ![obj isKindOfClass:[GarnetNativeAccelerationStructure class]]) {
+                        if (bIndBounce.bo_opaque) runner.free_buffer(bIndBounce);
+                        cleanup();
+                        return gm::native::mtl::make_native_objc_error(
+                            5, @"indirect TLAS instance accelerationStructureID not found");
+                    }
+                    auto *cas = static_cast<GarnetNativeAccelerationStructure *>(obj);
+                    resolvedVAs[ii] = [cas gmBaseGpuVA];
+                    execTlasChildren.push_back(cas);
+                }
+                if (has_as_cycle(dstAS, execTlasChildren)) {
+                    if (bIndBounce.bo_opaque) runner.free_buffer(bIndBounce);
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(
+                        5, @"indirect TLAS cycle or self-reference is not permitted");
+                }
+                {
+                    uint32_t indMaxChildDepth = 0u;
+                    for (GarnetNativeAccelerationStructure *cas : execTlasChildren) {
+                        const uint32_t cd = [cas gmNestingDepth];
+                        if (cd > indMaxChildDepth) indMaxChildDepth = cd;
+                    }
+                    if (1u + indMaxChildDepth > 3u) {
+                        if (bIndBounce.bo_opaque) runner.free_buffer(bIndBounce);
+                        cleanup();
+                        return gm::native::mtl::make_native_objc_error(
+                            5, @"acceleration structure nesting depth exceeds GFX12 MLAS limit (3)");
+                    }
+                }
+                std::vector<gm::native::rt::Bvh8VkInstance> indPacked;
+                std::string perr;
+                const bool pok = gm::native::rt::pack_metal_indirect_instances_to_vk(
+                    indPtr, indLen, liveCount, tlasInstStride, resolvedVAs, indPacked, perr);
+                if (bIndBounce.bo_opaque) runner.free_buffer(bIndBounce);
+                if (!pok) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(5, @(perr.c_str()));
+                }
+                std::memcpy(bInst.cpu, indPacked.data(),
+                            indPacked.size() * sizeof(gm::native::rt::Bvh8VkInstance));
+                execLeafCount = liveCount;
+            } else if (usePrivateInstTranspose) {
                 enum radeon_family gfxFamily = CHIP_GFX1200;
                 if (runner.radeon_info()) {
                     gfxFamily = runner.radeon_info()->family;
@@ -1781,6 +2032,23 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                 std::memcpy(bInst.cpu, packedInstances.data(),
                             packedInstances.size() * sizeof(gm::native::rt::Bvh8VkInstance));
             }
+            if (!isIndirectTlas) {
+                if (has_as_cycle(dstAS, execTlasChildren)) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(
+                        5, @"acceleration structure cycle or self-reference is not permitted");
+                }
+                uint32_t execMaxChildDepth = 0u;
+                for (GarnetNativeAccelerationStructure *cas : execTlasChildren) {
+                    const uint32_t cd = [cas gmNestingDepth];
+                    if (cd > execMaxChildDepth) execMaxChildDepth = cd;
+                }
+                if (1u + execMaxChildDepth > 3u) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(
+                        5, @"acceleration structure nesting depth exceeds GFX12 MLAS limit (3)");
+                }
+            }
         }
 
         const uint64_t irVA = scratchBaseVA + plan.scratch_ir_offset;
@@ -1827,7 +2095,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             la.geom_data.stride = 64u;
             la.geom_data.index_format = gm::native::rt::kVkIndexTypeNone;
             std::memcpy(pcBytesPtr + 0u, &la, sizeof(la));
-            if (!run_rt_unaligned(runner, kLeaf, bPc.gpu_va + 0u, leafCount, derr)) {
+            if (!run_rt_unaligned(runner, kLeaf, bPc.gpu_va + 0u, execLeafCount, derr)) {
                 cleanup();
                 return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
             }
@@ -1854,7 +2122,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         ma.ids_even = ids0VA;
         ma.ids_odd = ids1VA;
         ma.counts = bCounts.gpu_va;
-        ma.leaf_count = leafCount;
+        ma.leaf_count = execLeafCount;
         std::memcpy(pcBytesPtr + 256u, &ma, sizeof(ma));
         if (!run_rt_step(runner, kMorton, bPc.gpu_va + 256u,
                          gm::native::kNativeRtMortonWorkgroupSize, sortGroups, derr)) {
@@ -1870,7 +2138,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                                              bHplocRanges.gpu_va, internalBase, 0u};
             std::memcpy(pcBytesPtr + 512u, &ha, sizeof(ha));
             if (!run_rt_step(runner, kHploc, bPc.gpu_va + 512u,
-                             64u, std::max<uint32_t>(1u, (leafCount + 63u) / 64u), derr)) {
+                             64u, std::max<uint32_t>(1u, (execLeafCount + 63u) / 64u), derr)) {
                 cleanup();
                 return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
             }
@@ -1878,21 +2146,21 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             gm::native::rt::Bvh8LbvhMainArgs lma{irVA, sortedIdsVA, nodeInfoVA, bHdr.gpu_va, internalBase, 0u};
             std::memcpy(pcBytesPtr + 512u, &lma, sizeof(lma));
             if (!run_rt_step(runner, kLbvh, bPc.gpu_va + 512u,
-                             64u, std::max<uint32_t>(1u, (leafCount + 63u) / 64u), derr)) {
+                             64u, std::max<uint32_t>(1u, (execLeafCount + 63u) / 64u), derr)) {
                 cleanup();
                 return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
             }
             gm::native::rt::Bvh8LbvhGenIrArgs lga{irVA, nodeInfoVA, bHdr.gpu_va, internalBase, 0u};
             std::memcpy(pcBytesPtr + 768u, &lga, sizeof(lga));
             if (!run_rt_step(runner, kGenIr, bPc.gpu_va + 768u,
-                             64u, std::max<uint32_t>(1u, (leafCount + 63u) / 64u), derr)) {
+                             64u, std::max<uint32_t>(1u, (execLeafCount + 63u) / 64u), derr)) {
                 cleanup();
                 return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
             }
         }
 
         /* 4. Encode GFX12 BVH8 box nodes + triangle compression tasks. */
-        gm::native::rt::Bvh8EncodeGfx12Args ea{irVA, dstVA, bHdr.gpu_va, bvhOffset, leafOffsOff, leafCount, vkGeomType};
+        gm::native::rt::Bvh8EncodeGfx12Args ea{irVA, dstVA, bHdr.gpu_va, bvhOffset, leafOffsOff, execLeafCount, vkGeomType};
         std::memcpy(pcBytesPtr + 1024u, &ea, sizeof(ea));
         if (!run_rt_step(runner, kEnc, bPc.gpu_va + 1024u,
                          64u, gm::native::rt::compute_encode_dispatch_groups(plan.ir_internal_node_count), derr,
@@ -1931,7 +2199,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         const uint32_t buildFlags = isRefittable ? gm::native::rt::kVkBuildFlagAllowUpdate : 0u;
         gm::native::rt::Bvh8HeaderInitData hi{
             bHdr.gpu_va, dstVA, bvhOffset, dstInternalRel,
-            leafCount, vkAsType, vkGeomType, geomCount, leafOffsOff, buildFlags};
+            execLeafCount, vkAsType, vkGeomType, geomCount, leafOffsOff, buildFlags};
         std::memcpy(pcBytesPtr + 1536u, &hi, sizeof(hi));
         const uint64_t hdrArrVA = bPc.gpu_va + 1536u;
         std::memcpy(pcBytesPtr + 1792u, &hdrArrVA, sizeof(hdrArrVA));
@@ -1955,29 +2223,38 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                refittable:isRefittable ? YES : NO
                 compacted:NO
                     level:req.level
-            leafNodeCount:leafCount
+            leafNodeCount:execLeafCount
               resultBytes:plan.result_bytes
             compactedSize:std::min<uint64_t>(compSz, plan.result_bytes)
               copyGroupsX:asHdr.copy_dispatch_size[0]
             updateThreads:asHdr.update_dispatch_size[0]];
         uint32_t nestingDepth = 0u;
         NSMutableArray<GarnetNativeAccelerationStructure *> *retainedScChildren = nil;
+        NSHashTable<GarnetNativeAccelerationStructure *> *childWeakSet = nil;
         if (isTlas) {
             uint32_t maxChildDepth = 0u;
-            for (GarnetNativeAccelerationStructure *cas : tlasChildBlas) {
+            childWeakSet = [NSHashTable weakObjectsHashTable];
+            for (GarnetNativeAccelerationStructure *cas : execTlasChildren) {
                 const uint32_t cd = [cas gmNestingDepth];
                 if (cd > maxChildDepth) maxChildDepth = cd;
+                [childWeakSet addObject:cas];
             }
             nestingDepth = 1u + maxChildDepth;
+            if (nestingDepth > 3u) {
+                cleanup();
+                return gm::native::mtl::make_native_objc_error(
+                    5, @"acceleration structure nesting depth exceeds GFX12 MLAS limit (3)");
+            }
         }
         [dstAS gmSetNestingDepth:nestingDepth];
+        [dstAS gmSetChildStructures:childWeakSet];
         /* For TLAS builds referencing any curve/motion BLAS, populate the 'RTTS' per-instance
          * sidecar indirection table so slot 30 resolves each instance's BLAS sidecar safely. */
-        if (isTlas && !tlasChildBlas.empty() && tlasInstCount > 0u) {
+        if (isTlas && !execTlasChildren.empty() && execLeafCount > 0u) {
             std::vector<uint64_t> blasSidecarVAs;
-            blasSidecarVAs.reserve(tlasChildBlas.size());
+            blasSidecarVAs.reserve(execTlasChildren.size());
             bool anyChildSidecar = false;
-            for (GarnetNativeAccelerationStructure *cas : tlasChildBlas) {
+            for (GarnetNativeAccelerationStructure *cas : execTlasChildren) {
                 const uint64_t scva = [cas gmSidecarGpuVA];
                 if (scva != 0ull) {
                     anyChildSidecar = true;
@@ -1987,38 +2264,53 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                 blasSidecarVAs.push_back(scva);
             }
             if (anyChildSidecar) {
-                const uint8_t *instSrcPtr = nullptr;
-                size_t instSrcLen = 0u;
-                gm::native::NativeBuffer bInstBounce{};
-                if (tlasInstBuf.contents) {
-                    instSrcPtr = static_cast<const uint8_t *>(tlasInstBuf.contents) + tlasInstBufOffset;
-                    instSrcLen = (tlasInstBufOffset <= tlasInstBuf.length)
-                                     ? static_cast<size_t>(tlasInstBuf.length - tlasInstBufOffset)
-                                     : 0u;
-                } else {
-                    const uint64_t minStride = tlasHasUserId ? 68ull : 64ull;
-                    const uint64_t span = static_cast<uint64_t>(tlasInstCount - 1u) *
-                                              static_cast<uint64_t>(tlasInstStride) + minStride;
-                    if (!runner.alloc_buffer(std::max<uint64_t>(256ull, span), false, bInstBounce, aerr)) {
-                        cleanup();
-                        return gm::native::mtl::make_native_objc_error(2, @(aerr.c_str()));
-                    }
-                    const auto bres = runner.run_sdma_copies(
-                        {{privateInstBufVA + tlasInstBufOffset, bInstBounce.gpu_va, span}});
-                    if (!bres.ok) {
-                        runner.free_buffer(bInstBounce);
-                        cleanup();
-                        return gm::native::mtl::make_native_objc_error(4, @(bres.error.c_str()));
-                    }
-                    instSrcPtr = static_cast<const uint8_t *>(bInstBounce.cpu);
-                    instSrcLen = static_cast<size_t>(span);
-                }
                 std::vector<uint8_t> rttsTable;
                 bool anyUsedSidecar = false;
-                const bool rttsOk = gm::native::rt::build_tlas_sidecar_table(
-                    instSrcPtr, instSrcLen, tlasInstCount, tlasInstStride,
-                    tlasHasUserId, blasSidecarVAs, rttsTable, anyUsedSidecar);
-                if (bInstBounce.bo_opaque) runner.free_buffer(bInstBounce);
+                bool rttsOk = false;
+                if (isIndirectTlas) {
+                    const size_t totalBytes =
+                        sizeof(gm::native::rt::NativeRtTlasSidecarTableHeader) +
+                        static_cast<size_t>(execLeafCount) * sizeof(uint64_t);
+                    rttsTable.assign(totalBytes, 0u);
+                    gm::native::rt::NativeRtTlasSidecarTableHeader hdr{
+                        gm::native::rt::kRtTlasSidecarTableMagic, execLeafCount, 0ull};
+                    std::memcpy(rttsTable.data(), &hdr, sizeof(hdr));
+                    std::memcpy(rttsTable.data() + sizeof(hdr), blasSidecarVAs.data(),
+                                static_cast<size_t>(execLeafCount) * sizeof(uint64_t));
+                    anyUsedSidecar = true;
+                    rttsOk = true;
+                } else {
+                    const uint8_t *instSrcPtr = nullptr;
+                    size_t instSrcLen = 0u;
+                    gm::native::NativeBuffer bInstBounce{};
+                    if (tlasInstBuf.contents) {
+                        instSrcPtr = static_cast<const uint8_t *>(tlasInstBuf.contents) + tlasInstBufOffset;
+                        instSrcLen = (tlasInstBufOffset <= tlasInstBuf.length)
+                                         ? static_cast<size_t>(tlasInstBuf.length - tlasInstBufOffset)
+                                         : 0u;
+                    } else {
+                        const uint64_t minStride = tlasHasUserId ? 68ull : 64ull;
+                        const uint64_t span = static_cast<uint64_t>(tlasInstCount - 1u) *
+                                                  static_cast<uint64_t>(tlasInstStride) + minStride;
+                        if (!runner.alloc_buffer(std::max<uint64_t>(256ull, span), false, bInstBounce, aerr)) {
+                            cleanup();
+                            return gm::native::mtl::make_native_objc_error(2, @(aerr.c_str()));
+                        }
+                        const auto bres = runner.run_sdma_copies(
+                            {{privateInstBufVA + tlasInstBufOffset, bInstBounce.gpu_va, span}});
+                        if (!bres.ok) {
+                            runner.free_buffer(bInstBounce);
+                            cleanup();
+                            return gm::native::mtl::make_native_objc_error(4, @(bres.error.c_str()));
+                        }
+                        instSrcPtr = static_cast<const uint8_t *>(bInstBounce.cpu);
+                        instSrcLen = static_cast<size_t>(span);
+                    }
+                    rttsOk = gm::native::rt::build_tlas_sidecar_table(
+                        instSrcPtr, instSrcLen, tlasInstCount, tlasInstStride,
+                        tlasHasUserId, blasSidecarVAs, rttsTable, anyUsedSidecar);
+                    if (bInstBounce.bo_opaque) runner.free_buffer(bInstBounce);
+                }
                 if (!rttsOk) {
                     cleanup();
                     return gm::native::mtl::make_native_objc_error(
@@ -2038,12 +2330,12 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         }
         [dstAS gmSetRetainedSidecarChildren:(bSidecar.bo_opaque ? retainedScChildren : nil)];
         /* Always swap bSidecar (including empty {}) so rebuilding without curve/motion
-         * clears any stale sidecar BO from a prior build on dstAS. */
+         * clears any stale sidecar BO from a prior build on dstAS; defer free until CB completes. */
         {
             gm::native::NativeBuffer oldSidecar = [dstAS gmSwapSidecarBoLocked:bSidecar];
             bSidecar = {};
             if (oldSidecar.bo_opaque) {
-                runner.free_buffer(oldSidecar);
+                [_cmdBuf gmRetainInFlight:[[GarnetNativeDeferredSidecarBo alloc] initWithCore:core bo:oldSidecar]];
             }
         }
         if (!isTlas) {
@@ -2434,7 +2726,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             gm::native::NativeBuffer oldSidecar = [dstAS gmSwapSidecarBoLocked:bSidecar];
             bSidecar = {};
             if (oldSidecar.bo_opaque) {
-                runner.free_buffer(oldSidecar);
+                [_cmdBuf gmRetainInFlight:[[GarnetNativeDeferredSidecarBo alloc] initWithCore:core bo:oldSidecar]];
             }
         }
         if (dstAS != srcAS) {
@@ -2449,6 +2741,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                 updateThreads:[srcAS gmUpdateDispatchSizeX]];
             [dstAS gmSetNestingDepth:[srcAS gmNestingDepth]];
             [dstAS gmSetRetainedSidecarChildren:[srcAS gmRetainedSidecarChildren]];
+            [dstAS gmSetChildStructures:[srcAS gmChildStructures]];
             set_rt_blas_meta(dstAS, execSrcMeta);
         }
         cleanup();
@@ -2514,7 +2807,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             const uint64_t sidecarVA = [src gmSidecarGpuVA];
             const uint64_t sidecarSize = [src gmSidecarSize];
             gm::native::NativeBuffer dstSidecar{};
-            if (!compact && sidecarVA != 0ull && sidecarSize > 0ull) {
+            if (sidecarVA != 0ull && sidecarSize > 0ull) {
                 std::string serr;
                 if (!runner.alloc_buffer(sidecarSize, false, dstSidecar, serr)) {
                     return gm::native::mtl::make_native_objc_error(
@@ -2529,7 +2822,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             }
             gm::native::NativeBuffer oldSidecar = [dst gmSwapSidecarBoLocked:dstSidecar];
             if (oldSidecar.bo_opaque) {
-                runner.free_buffer(oldSidecar);
+                [_cmdBuf gmRetainInFlight:[[GarnetNativeDeferredSidecarBo alloc] initWithCore:core bo:oldSidecar]];
             }
             if (!compact && [src gmLevel] == gm::native::NativeRtAsLevel::Blas) {
                 RtBlasRefitMeta srcMeta;
@@ -2584,6 +2877,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
               updateThreads:[src gmUpdateDispatchSizeX]];
             [dst gmSetNestingDepth:[src gmNestingDepth]];
             [dst gmSetRetainedSidecarChildren:[src gmRetainedSidecarChildren]];
+            [dst gmSetChildStructures:[src gmChildStructures]];
             return nil;
         }
         std::lock_guard<std::mutex> runLock(core->runnerMutex);
@@ -2605,6 +2899,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
           updateThreads:[src gmUpdateDispatchSizeX]];
         [dst gmSetNestingDepth:[src gmNestingDepth]];
         [dst gmSetRetainedSidecarChildren:[src gmRetainedSidecarChildren]];
+        [dst gmSetChildStructures:[src gmChildStructures]];
         return nil;
     }];
 }
