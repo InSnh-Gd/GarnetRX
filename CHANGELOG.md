@@ -164,7 +164,7 @@ First beta of the `0.3.0` architecture series for RDNA 4 GPUs on macOS 26 (`main
 ### Changed and fixed since `0.2.8b2`
 - **Cross-usage `IOSurface` DCC and `NoCopy` hardening**: Extended `0.2.8b2`'s Issue #21 fixes with usage-scoped `ioaccel_vram` negative caching and stricter locked `IOSurfaceLock` `NoCopy` bounds validation. (bf507933)
 - **Retired legacy fallbacks**: Removed the retired `libgarnetxlate.dylib` shim layer, legacy 8-region compute grid decomposition, and unused sideband copy-out fallbacks in the unconditional zero-copy display pipeline. (41b2c065, 93481462, 47bab321)
-- **Version SSOT and three-branch split**: Promoted `main` to `0.3.0b1` (`channel=beta`, `kext=0.3.0b1`, `build=30000`, `'GRNT'` ABI `2.2`), kept `0.2.x` maintenance on `stable`, and moved the next-generation pure-native `AIR -> NIR -> ACO -> PM4` (`NativeMetal-AMD`) work to `cutting-edge` (`0.3.0-alpha`).
+- **Version SSOT and three-branch split**: Promoted `main` to `0.3.0b1` (`channel=beta`, `kext=0.3.0b1`, `build=30000`, `'GRNT'` ABI `2.2`), kept `0.2.x` maintenance on `stable`, and moved the direct native `AIR -> NIR -> ACO -> PM4` (`NativeMetal-AMD`) work to `cutting-edge` (`0.3.0-alpha`).
 
 ## [0.2.8b2] - 2026-12-18
 

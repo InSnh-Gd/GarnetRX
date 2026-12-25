@@ -2,9 +2,9 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * gm_native_objc_counters.h - Pure-native Objective-C++ MTLCounter,
+ * gm_native_objc_counters.h - Native Objective-C++ MTLCounter,
  * MTLCounterSet, and MTLCounterSampleBuffer backed by GFX12
- * RELEASE_MEM(TIMESTAMP) and SMUIO Golden TSC (zero Vulkan, zero fake CPU time).
+ * RELEASE_MEM(TIMESTAMP) and SMUIO Golden TSC.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_OBJC_COUNTERS_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_COUNTERS_H

@@ -7,8 +7,8 @@
  * MTLFunctionConstantValues specialization, NoCopy buffer factory, and
  * GarnetDevice real-app convenience initializers.
  *
- * Zero Xcode CLI dependency (works on CLT-only macOS 26), zero SPIR-V,
- * zero Vulkan, zero extra exported symbols from GarnetMetal.bundle.
+ * Works on CLT-only macOS 26 without invoking Xcode CLI tools or exporting
+ * additional symbols from GarnetMetal.bundle.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_OBJC_COMPILER_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_COMPILER_H

@@ -307,7 +307,7 @@ run_self_check() {
     # 4. Verify pure-native runtime source discovery in current checkout.
     collect_garnet_native_sources
 
-    # 5. Verify pure-native file size limits, M3 test registrations, and manifest self-test.
+    # 5. Verify native file size limits, native test registrations, and manifest self-test.
     local manifest_checker="${REPO_ROOT}/tools/ci/verify-native-manifests.py"
     [ -f "${manifest_checker}" ] || fail "missing manifest checker: ${manifest_checker}"
     python3 "${manifest_checker}" --self-test

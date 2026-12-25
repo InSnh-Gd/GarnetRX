@@ -253,7 +253,7 @@ Interleaved steady-state `garnet_perf_bench` A/B runs on RX 9060 XT showed `GARN
 3. Fresh KCQ preambles omitted `COMPUTE_DISPATCH_INTERLEAVE (0xB8BC) = 64`.
 
 ### Decision
-- Narrow intra-CB shader-to-shader `GM_GCR_CNTL_COMPUTE_BUFFER` / `TEXTURE` barriers to GFX12 L0-only (`GLV_INV | GLK_INV`, `0x180`, `COHER_SIZE_HI=0xFF`, leveraging GFX12 unified coherent GL2), add explicit `GM_PM4_BARRIER_INDIRECT` (`GL2_WB | GLV_INV | GLK_INV`, `0x18180`) for CP system-scope indirect dispatch arguments, and retain `GM_PM4_BARRIER_DEVICE` (`0x1C3F1`) for host/external visibility.
+- Narrow intra-CB shader-to-shader `GM_GCR_CNTL_COMPUTE_BUFFER` / `TEXTURE` barriers to GFX12 L0-only (`GLV_INV | GLK_INV`, `0x180`, `COHER_SIZE_HI=0xFF`, using GFX12 unified coherent GL2), add explicit `GM_PM4_BARRIER_INDIRECT` (`GL2_WB | GLV_INV | GLK_INV`, `0x18180`) for CP system-scope indirect dispatch arguments, and retain `GM_PM4_BARRIER_DEVICE` (`0x1C3F1`) for host/external visibility.
 - Cache per-encoder PM4 ACO export, Set-0 descriptor slice VA, and push-constant/grid slices across unchanged dispatches (steady-state dispatch emits 15 dwords total).
 - Program `COMPUTE_DISPATCH_INTERLEAVE = 64` in the compute preamble while keeping hardware `PARTIAL_TG_EN` strictly disabled (Decision 6).
 

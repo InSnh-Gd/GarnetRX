@@ -91,7 +91,7 @@ Keep watchdog health criteria and dwell unchanged. Match buffered registry outpu
 ### Decision
 1. **Read-only user-mapped timeline counter page (`0x80000004`)**:
    - Permit `RDNA4N_MEM_TIMELINE_RO_PAGE` (`0x80000004`) alongside `0x80000001` and `0x80000003` in `gm_grnt_map_handle_allowed()` while continuing to refuse BAR2 Page 0 (`0x80000002`).
-   - Probe and map the 4 KiB `'GRTL'` v1 read-only timeline page (up to 252 `{value, handle_gen}` slots) during `gm_timeline_sync_init()`. Invalid size, magic, version, or slot counts unmap immediately and fail closed to `RDNA4N_SEL_TIMELINE_QUERY`; older kexts without `0x80000004` fall back seamlessly.
+   - Probe and map the 4 KiB `'GRTL'` v1 read-only timeline page (up to 252 `{value, handle_gen}` slots) during `gm_timeline_sync_init()`. Invalid size, magic, version, or slot counts unmap immediately and fail closed to `RDNA4N_SEL_TIMELINE_QUERY`; older kexts without `0x80000004` fall back cleanly.
    - Read slots lock-free in `gm_timeline_sync_try_read_ro()` with an acquire-ordered `handle_gen -> value -> handle_gen` check rejecting cleared, mismatched, out-of-range, or recycled slots.
    - Check the mapped RO page first in `gm_timeline_query()` (when kernel `state_flags` are not requested), `gm_timeline_wait_sync()`, `gm_timeline_wait_async()`, and `rdna4_event_propagate_gpu_signal_async()` so `MTLSharedEvent` polls and already-satisfied waits execute with no `TIMELINE_QUERY` ioctls, while genuinely unsatisfied waits still block in the kernel wait selectors.
 2. **Submit-boundary WC drain for BAR0-spilled `gm_bytes_ring`**:
@@ -128,7 +128,7 @@ Keep watchdog health criteria and dwell unchanged. Match buffered registry outpu
 - A single-table prototype eliminating only `ctx_roll` (697 / 6,686 = `10.4%`) reduced `bind_size` by `30,312` B (`-10.19%`) and `dlopen()` by `19.81 ms` (`-9.85%`, ~`28.4–29.7 us` per flat bind), confirming linear scaling across all 6,686 weak flat imports.
 - Auditing the remaining `~26 ms` cold-start path in `GarnetMetal` revealed three avoidable regressions/duplications inside `GarnetMetal` (without disabling any feature):
   1. `rdna4x_file_uuid()` (`garnet_shaders.m`) had regressed from commit `f563058f` (`LC_UUID`) back to full-binary mmap + portable C SHA-256 over ~`35.5 MB` (`libgarnet_m2vrt.dylib` + `libvulkan_radeon.dylib`).
-  2. `gm_pipecache_load_blob()` + `vkCreatePipelineCache()` ran twice per device open — once inside `gm_vk_device_open()` and again inside `gm_open_radv_attempt()` followed by `vkMergePipelineCaches()`.
+  2. `gm_pipecache_load_blob()` + `vkCreatePipelineCache()` ran twice per device open: once inside `gm_vk_device_open()` and again inside `gm_open_radv_attempt()` followed by `vkMergePipelineCaches()`.
   3. `gm_pretranslate_init()` spawned background worker pthreads eagerly during `initWithAcceleratorPort:` before any library was enqueued.
 
 ### Decision

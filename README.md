@@ -17,7 +17,7 @@
 English | [简体中文](README.zh-CN.md)
 
 > [!NOTE]
-> **You are viewing the `cutting-edge` (`0.4.0-alpha`) development branch**, which builds the next-generation pure-native `AIR -> NIR -> ACO -> PM4` Metal compiler and runtime via [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (zero `metal2vulkan`, zero runtime SPIR-V inside `GarnetMetal.bundle`). For daily testing and release builds, use [`main` (`0.3.0`)](https://github.com/InSnh-Gd/GarnetRX/tree/main) or [`stable` (`0.2.x`)](https://github.com/InSnh-Gd/GarnetRX/tree/stable).
+> **You are viewing the `cutting-edge` (`0.4.0-alpha`) development branch**, which builds the native `AIR -> NIR -> ACO -> PM4` Metal compiler and runtime via [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) without `metal2vulkan` or runtime SPIR-V inside `GarnetMetal.bundle`. For daily testing and release builds, use [`main` (`0.3.0`)](https://github.com/InSnh-Gd/GarnetRX/tree/main) or [`stable` (`0.2.x`)](https://github.com/InSnh-Gd/GarnetRX/tree/stable).
 
 Garnet (hosted at `InSnh-Gd/GarnetRX`) is an open-source macOS 26 Tahoe Hackintosh graphics, display, compute, audio, and video driver stack for AMD Radeon RX 9000 series (RDNA 4) GPUs on bare-metal x86_64 OpenCore PCs. It supports Navi 48 (`RX 9070 XT`, `RX 9070`, `RX 9070 GRE`) and Navi 44 (`RX 9060 XT`) cards without `WhateverGreen.kext` or external display plug-ins.
 
@@ -29,7 +29,7 @@ Garnet loads through BootKC under Full SIP (`0x00000000`) or unlocked SIP withou
 | --- | --- | --- |
 | `main` | `0.3.0` | Stable release branch with `libgarnet_m2vrt.dylib` ABI v2, sparse Darwin RADV entrypoint tables (`LC_DYLD_CHAINED_FIXUPS`), `GarnetMetal` cold-start optimizations, FSR 3.1.6 MetalFX, GFX12 WMMA (FP16/BF16/INT8/UINT8/FP8), HDR10 reference white, BootKC migrator, `'GRNT'` ABI `2.2` read-only timeline page, dynamic `RAM/3` GTT cap, Host-RAM GPUVM PT shadow, Issue #22 VBIOS-reserved VRAM fix, and S5 hung warm-restart Mode-1 reset (`garnet-s5-hung-reset`, default ON). |
 | `stable` | `0.2.x` | Stability and bugfix maintenance branch for `v0.2.x` releases. |
-| `cutting-edge` | `alpha` (Next-gen native) | Next-generation pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime track (`0.4.0-alpha`) backed by [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (removes `metal2vulkan` and Vulkan from inside `GarnetMetal.bundle`, keeping RADV as a standalone Vulkan 1.4 and Zink OpenGL 4.6 ICD). |
+| `cutting-edge` | `alpha` (Direct native) | Direct native `AIR -> NIR -> ACO -> PM4` compiler and runtime track (`0.4.0-alpha`) backed by [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (removes `metal2vulkan` and Vulkan from inside `GarnetMetal.bundle`, keeping RADV as a standalone Vulkan 1.4 and Zink OpenGL 4.6 ICD). |
 
 ## Features at a glance
 
@@ -237,7 +237,7 @@ Only the GitHub repository slug changed so the driver is easier to find in Radeo
 * [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor) (BSD 3-Clause, Copyright (c) 2026 b00t0x)
 * [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT; Garnet fork at [InSnh-Gd/mesa](https://github.com/InSnh-Gd/mesa))
 * [metal2vulkan](https://github.com/steelbrain/metal2vulkan) (LGPL-3.0-or-later; Garnet fork at [InSnh-Gd/metal2vulkan](https://github.com/InSnh-Gd/metal2vulkan))
-* [NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (Next-generation pure-native `AIR -> NIR -> ACO` compiler track for `cutting-edge`)
+* [NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (Direct native `AIR -> NIR -> ACO` compiler track for `cutting-edge`)
 
 Full attributions live in [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md).
 

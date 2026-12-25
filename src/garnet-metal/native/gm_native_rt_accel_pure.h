@@ -7,8 +7,8 @@
  * push-args ABI structs for pure-native MTLAccelerationStructure /
  * MTLAccelerationStructureCommandEncoder.
  *
- * Zero Vulkan, zero SPIR-V, zero Objective-C dependencies so every rule is
- * exhaustively tested offline on Linux under ASan+UBSan.
+ * Standalone C++17 header without Objective-C dependencies so every rule is
+ * tested offline on Linux under ASan+UBSan.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_RT_ACCEL_PURE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_RT_ACCEL_PURE_H

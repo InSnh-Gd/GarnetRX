@@ -4,7 +4,7 @@
  *
  * gm_native_objc_binary_archive.h - Hidden-visibility Objective-C++
  * MTLBinaryArchive backed by "GRBA" v4 multi-entry containers
- * (gm_native_binary_archive_pure.h). Zero Vulkan, zero SPIR-V, zero mmap.
+ * (gm_native_binary_archive_pure.h).
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_OBJC_BINARY_ARCHIVE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_BINARY_ARCHIVE_H

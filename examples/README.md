@@ -13,7 +13,7 @@ The three GPU demos (`dgf-mesh/`, `ntbc-decode/`, `gi-nrc-shootout/`) generate d
 - Vulkan 1.4 (`VK_EXT_mesh_shader`): `shaders/dgf_task.glsl`, `shaders/dgf_mesh.glsl`, and `shaders/dgf_frag.glsl` perform frustum culling with `subgroupBallot`, coalesced 128-byte LDS fetches, and parallel subgroup prefix-sum strip decoding.
 - Metal 3/4 (`dgf_metal.m`, `shaders/dgf_mesh.metal`): `[[object]]`, `[[mesh]]`, and `[[fragment]]` shaders decode the same 128-byte DGF buffer using `simd_prefix_exclusive_sum`.
 
-Rasterization mesh-shader decoding runs at full hardware speed on RDNA 4 (~2.8 B/tri, >6× compression over raw FP32 vertices plus `uint32` indices). Fixed-function DGF BVH leaf traversal for ray tracing remains a next-generation silicon feature.
+Rasterization mesh-shader decoding runs at full hardware speed on RDNA 4 (~2.8 B/tri, >6× compression over raw FP32 vertices plus `uint32` indices). Fixed-function DGF BVH leaf traversal for ray tracing remains a future silicon feature.
 
 ### 2. `ntbc-decode/`: Neural Texture Block Compression (decode to BCn via WMMA)
 

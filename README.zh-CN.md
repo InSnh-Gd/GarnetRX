@@ -17,7 +17,7 @@
 [English](README.md) | 简体中文
 
 > [!NOTE]
-> **当前所在分支为 `cutting-edge`（`0.4.0-alpha`）纯原生研发线**，基于 [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) 构建下一代纯原生 `AIR -> NIR -> ACO -> PM4` 编译器与运行时（`GarnetMetal.bundle` 内零 `metal2vulkan`、零运行时 SPIR-V）。日常测试与发行版请使用 [`main`（`0.3.0`）](https://github.com/InSnh-Gd/GarnetRX/tree/main) 或 [`stable`（`0.2.x`）](https://github.com/InSnh-Gd/GarnetRX/tree/stable)。
+> **当前所在分支为 `cutting-edge`（`0.4.0-alpha`）原生研发线**，基于 [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) 构建原生 `AIR -> NIR -> ACO -> PM4` 编译器与运行时（`GarnetMetal.bundle` 内不再依赖 `metal2vulkan` 或运行时 SPIR-V）。日常测试与发行版请使用 [`main`（`0.3.0`）](https://github.com/InSnh-Gd/GarnetRX/tree/main) 或 [`stable`（`0.2.x`）](https://github.com/InSnh-Gd/GarnetRX/tree/stable)。
 
 Garnet（仓库地址 `InSnh-Gd/GarnetRX`）是面向裸机 x86_64 OpenCore macOS 26 Tahoe 黑苹果的开源 AMD Radeon RX 9000 系列（RDNA 4）显卡驱动栈，覆盖图形、显示、计算、音频与视频加速，支持 Navi 48（`RX 9070 XT`、`RX 9070`、`RX 9070 GRE`）与 Navi 44（`RX 9060 XT`）。
 
@@ -29,7 +29,7 @@ Garnet（仓库地址 `InSnh-Gd/GarnetRX`）是面向裸机 x86_64 OpenCore macO
 | --- | --- | --- |
 | `main` | `0.3.0` | 正式发布主线，包含 `libgarnet_m2vrt.dylib` ABI v2、RADV Darwin 稀疏入口点表（`LC_DYLD_CHAINED_FIXUPS`）、`GarnetMetal` 冷启动优化、内置 FSR 3.1.6 MetalFX、GFX12 WMMA（FP16/BF16/INT8/UINT8/FP8）、HDR10 SDR 参考白调节、BootKC 迁移器、`'GRNT'` ABI `2.2` 只读 Timeline 页、动态 `RAM/3` GTT 上限、Host-RAM GPUVM 页表影子副本、Issue #22 VBIOS 保留显存修复与 S5 挂死暖重启 Mode-1 复位（`garnet-s5-hung-reset`，默认开启）。 |
 | `stable` | `0.2.x` | `v0.2.x` 稳定性与缺陷修复维护分支。 |
-| `cutting-edge` | `alpha`（下一代纯原生） | 基于独立仓库 [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) 的纯原生 `AIR -> NIR -> ACO -> PM4` 编译器与运行时研发分支（`0.4.0-alpha`，在 `GarnetMetal.bundle` 内彻底去除 `metal2vulkan` 与 Vulkan 依赖，RADV 仅保留为独立的 Vulkan 1.4 与 Zink OpenGL 4.6 ICD）。 |
+| `cutting-edge` | `alpha`（原生） | 基于独立仓库 [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) 的原生 `AIR -> NIR -> ACO -> PM4` 编译器与运行时研发分支（`0.4.0-alpha`，在 `GarnetMetal.bundle` 内移除 `metal2vulkan` 与 Vulkan 依赖，RADV 仅保留为独立的 Vulkan 1.4 与 Zink OpenGL 4.6 ICD）。 |
 
 ## 功能概览
 
@@ -237,7 +237,7 @@ sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode bootkc
 * [AMFIAnchor](https://github.com/b00t0x/AMFIAnchor)（BSD 3-Clause，Copyright (c) 2026 b00t0x）
 * [Mesa](https://gitlab.freedesktop.org/mesa/mesa)（MIT；Garnet 分支位于 [InSnh-Gd/mesa](https://github.com/InSnh-Gd/mesa)）
 * [metal2vulkan](https://github.com/steelbrain/metal2vulkan)（LGPL-3.0-or-later；Garnet 分支位于 [InSnh-Gd/metal2vulkan](https://github.com/InSnh-Gd/metal2vulkan)）
-* [NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD)（`cutting-edge` 分支的下一代纯原生 `AIR -> NIR -> ACO` 编译器研发路线）
+* [NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD)（`cutting-edge` 分支的原生 `AIR -> NIR -> ACO` 编译器研发路线）
 
 完整署名见 [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)。
 

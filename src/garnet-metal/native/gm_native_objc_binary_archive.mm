@@ -2,9 +2,8 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * gm_native_objc_binary_archive.mm - Pure-native Objective-C++
- * MTLBinaryArchive backed by "GRBA" v4 containers, zero Vulkan, zero SPIR-V,
- * zero mmap, and strict FailOnBinaryArchiveMiss semantics.
+ * gm_native_objc_binary_archive.mm - Native Objective-C++ MTLBinaryArchive
+ * backed by "GRBA" v4 containers with strict FailOnBinaryArchiveMiss semantics.
  */
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_compiler.h"

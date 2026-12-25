@@ -8,7 +8,7 @@
  *
  * Reuses gm_native_cache.h (Sha256, NativeShaderConfig, FunctionConstantEntry,
  * kGrbaMagic/V2/V3, kGrbaV3MaxArchiveBytes, is_seatbelt_nonfatal_fsync_errno).
- * Zero Vulkan, zero SPIR-V, zero mmap.
+ * Reads and writes archives via POSIX file descriptors without mmap.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_BINARY_ARCHIVE_PURE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_BINARY_ARCHIVE_PURE_H

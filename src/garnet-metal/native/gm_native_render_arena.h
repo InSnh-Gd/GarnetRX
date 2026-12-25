@@ -26,8 +26,8 @@
 namespace gm::native {
 
 /* -------------------------------------------------------------------------
- * SmallInlineVec: zero-heap inline vector for <= N trivial elements, spilling
- * seamlessly to std::vector while retaining capacity across clear().
+ * SmallInlineVec: zero-heap inline vector for <= N trivial elements, falling
+ * back to std::vector while retaining capacity across clear().
  * ------------------------------------------------------------------------- */
 template <typename T, size_t N>
 class SmallInlineVec {

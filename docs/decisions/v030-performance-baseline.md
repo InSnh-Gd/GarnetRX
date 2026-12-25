@@ -17,13 +17,13 @@ This document locks the measured Radeon RX 9060 XT (Navi 44, GFX1200) performanc
 All four v0.3.0 hardening items were verified live on Radeon RX 9060 XT with `Garnet,IRQFaults = 0`:
 
 1. **Dynamic `RAM/3` Global GTT Cap**: `16 GiB` host RAM reports `GTT cap 6144 MiB` (`gart_size = 6144 MB`, up from the prior hardcoded `3584 MiB`).
-2. **Per-Session Read-Only Shared Timeline Counter Page (`0x80000004`)**: Mapped `4096 B` with header magic `0x4752544C` (`'GRTL'`), version `1`, `252` slots; hardware write protection confirmed (`SIGBUS`/`SIGSEGV` fault on userspace write); BAR2 Page 0 doorbell deny handle (`0x80000002`) strictly refused (`kIOReturnBadArgument`). Live `MTLSharedEvent` 10,000-read loop completed in **`0.036 ms`** (`0.004 us/read`, `0.001 ms` kernel sys time — zero-syscall read path).
+2. **Per-Session Read-Only Shared Timeline Counter Page (`0x80000004`)**: Mapped `4096 B` with header magic `0x4752544C` (`'GRTL'`), version `1`, `252` slots; hardware write protection confirmed (`SIGBUS`/`SIGSEGV` fault on userspace write); BAR2 Page 0 doorbell deny handle (`0x80000002`) strictly refused (`kIOReturnBadArgument`). Live `MTLSharedEvent` 10,000-read loop completed in **`0.036 ms`** (`0.004 us/read`, `0.001 ms` kernel sys time, zero-syscall read path).
 3. **BootKC Deferred VFS `IOBSD` Notifier**: Live IORegistry telemetry confirmed `Garnet,IobsdVfsReady = Yes`, `Garnet,BootKCLateBind = "armed"`, `Garnet,WebKitMmapStatus = "installed"`, and `Garnet,BootState = "ARMED"`.
 4. **Unified `gm_bytes_ring` BAR0 Flush**: All compute, blit, 3D, MPS, MetalFX, and GEMM suites passed with zero page faults or CP errors.
 
 ## Dedicated Host CPU Overhead & Memory Footprint Comparison
 
-Cold shader compilation runs with Garnet shader cache disabled (`GARNET_SHADER_CACHE=0`) and Mesa disk shader cache disabled (`MESA_SHADER_CACHE_DISABLE=true`). The pure-native `cutting-edge` probes link directly against `NativeMetal-AMD` + Mesa NIR/ACO static archives (`IOKit`, `CoreFoundation`, `libz`, `libc++`, `libSystem` only — zero `Metal.framework`, zero Vulkan, zero `metal2vulkan`, zero SPIR-V, zero `libLLVM`, confirmed via `otool -L`, linker map `0` hits, and binary SPIR-V magic scan `0`/`0`).
+Cold shader compilation runs with Garnet shader cache disabled (`GARNET_SHADER_CACHE=0`) and Mesa disk shader cache disabled (`MESA_SHADER_CACHE_DISABLE=true`). The pure-native `cutting-edge` probes link directly against `NativeMetal-AMD` + Mesa NIR/ACO static archives (`IOKit`, `CoreFoundation`, `libz`, `libc++`, `libSystem` only, without `Metal.framework`, Vulkan, `metal2vulkan`, SPIR-V, or `libLLVM`, confirmed via `otool -L`, linker map `0` hits, and binary SPIR-V magic scan `0`/`0`).
 
 | Metric | `0.3.0` Default (`m2v + RADV`) | `0.3.0` (`GARNET_NATIVE_PM4=1`) | `cutting-edge` Pure-Native (AIR -> NIR -> ACO) | Delta (`cutting-edge` vs `0.3.0` Default) |
 |---|---|---|---|---|

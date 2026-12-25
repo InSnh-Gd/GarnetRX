@@ -1639,7 +1639,7 @@ static const void *gm_resource_root(id obj) {
 
     /* Present drawables (including IOSurface sync + presentedHandlers) strictly AFTER
      * GPU completion and BEFORE releasing retained resources or waking waitUntilCompleted
-     * so callers see synced IOSurface bytes and presented state (M5 render invariant). */
+     * so callers see synced IOSurface bytes and presented state (render invariant). */
     if (!err) {
         for (const auto &pd : drawables) {
             if (!pd.drawable) continue;

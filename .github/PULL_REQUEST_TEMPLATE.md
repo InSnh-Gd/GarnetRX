@@ -4,7 +4,7 @@
 
 ## Target Branch
 
-- [ ] Target branch is `cutting-edge` (next-gen pure-native `0.4.0-alpha` features/compiler work), `main` (`0.3.0` release stabilization/fixes/docs), OR `stable` (verified `0.2.x` maintenance hotfix only)
+- [ ] Target branch is `cutting-edge` (direct native `0.4.0-alpha` features/compiler work), `main` (`0.3.0` release stabilization/fixes/docs), OR `stable` (verified `0.2.x` maintenance hotfix only)
 
 ## Verification Checklist
 
