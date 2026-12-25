@@ -2383,14 +2383,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
         const uint64_t zeroPageVA = core->gfxRunner->zero_page_va();
         auto &batchSpec = pools->batchSpec;
+        static const gm::native::NativeGfxEndBarrierMode kEndBarrierMode =
+            gm::native::select_pass_end_barrier_mode(std::getenv("GARNET_SMART_PASS_BARRIER"));
         batchSpec.emit_preamble = true;
         batchSpec.emit_pre_pass_gl2_inv = ioAccelNeedsGl2Inv;
         batchSpec.emit_host_end_barrier = true;
-        batchSpec.end_barrier_mode = gm::native::select_pass_end_barrier_mode(
-            gm::native::render_detail::pass_needs_host_visibility(
-                colors, depthTex, stencilTex, visBuf,
-                !startSamples.empty() || !endSamples.empty()),
-            std::getenv("GARNET_SMART_PASS_BARRIER"));
+        batchSpec.end_barrier_mode = kEndBarrierMode;
         batchSpec.enable_hazard_tracking = true;
         batchSpec.required_scratch_bytes_per_wave = 0u;
         batchSpec.required_task_scratch_bytes_per_wave = 0u;

@@ -1787,13 +1787,11 @@ static int test_smart_gfx12_pass_barriers_and_scopes(void) {
     using namespace gm::native;
     ++g_tests_run;
 
-    /* 1. Default-ON smart pass end barrier mode + GARNET_SMART_PASS_BARRIER=0 kill-switch. */
-    CHECK(select_pass_end_barrier_mode(false, nullptr) == NativeGfxEndBarrierMode::GpuPrivate);
-    CHECK(select_pass_end_barrier_mode(true, nullptr) == NativeGfxEndBarrierMode::HostScanoutWrite);
-    CHECK(select_pass_end_barrier_mode(false, "1") == NativeGfxEndBarrierMode::GpuPrivate);
-    CHECK(select_pass_end_barrier_mode(true, "1") == NativeGfxEndBarrierMode::HostScanoutWrite);
-    CHECK(select_pass_end_barrier_mode(false, "0") == NativeGfxEndBarrierMode::LegacyHostVisible);
-    CHECK(select_pass_end_barrier_mode(true, "0") == NativeGfxEndBarrierMode::LegacyHostVisible);
+    /* 1. Default-ON smart pass end barrier mode (always GL2_WB for SDMA/UAV safety) + =0 kill-switch. */
+    CHECK(select_pass_end_barrier_mode(nullptr) == NativeGfxEndBarrierMode::HostScanoutWrite);
+    CHECK(select_pass_end_barrier_mode("") == NativeGfxEndBarrierMode::HostScanoutWrite);
+    CHECK(select_pass_end_barrier_mode("1") == NativeGfxEndBarrierMode::HostScanoutWrite);
+    CHECK(select_pass_end_barrier_mode("0") == NativeGfxEndBarrierMode::LegacyHostVisible);
 
     gm_native_gfx_color_target_t ct = {};
     ct.enabled = true;
@@ -1847,14 +1845,14 @@ static int test_smart_gfx12_pass_barriers_and_scopes(void) {
         return encode_gfx_render_pass(spec, nullptr, chain, res) && res.ok;
     };
 
-    /* 2. GpuPrivate color-only pass: L0_COHERENT (0x180), active CB only, no DB/VGT/HOST rinse. */
+    /* 2. HostScanoutWrite color-only pass: GL2_WB (0x18180 ME), active CB only, no DB/VGT/HOST rinse. */
     {
         NativeGfxRenderPassSpec spec = make_base_spec(false);
-        spec.end_barrier_mode = NativeGfxEndBarrierMode::GpuPrivate;
+        spec.end_barrier_mode = NativeGfxEndBarrierMode::HostScanoutWrite;
         NativeGfxSubmitResult res;
         CHECK(run_spec(spec, res));
-        CHECK(res.oracle.acquire_l0_pkts == 1u);
-        CHECK(res.oracle.acquire_gl2_wb_pkts == 0u);
+        CHECK(res.oracle.acquire_gl2_wb_pkts == 1u);
+        CHECK(res.oracle.acquire_l0_pkts == 0u);
         CHECK(res.oracle.acquire_host_pkts == 0u);
         CHECK(res.oracle.cb_flush_events == 1u);
         CHECK(res.oracle.db_flush_events == 0u);

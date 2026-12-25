@@ -225,16 +225,17 @@ enum class NativeGfxEndBarrierMode : uint8_t {
     HostScanoutWrite  = 2, /* GL2_WB(active cb/db only) — no GL2_INV / GLI_INV_ALL */
 };
 
-/* Select render-pass end barrier mode (default-ON smart barriers; GARNET_SMART_PASS_BARRIER=0
- * kill-switch reverts to LegacyHostVisible). */
+/* Select render-pass end barrier mode (default-ON smart GL2_WB|L0_INV barriers;
+ * GARNET_SMART_PASS_BARRIER=0 kill-switch reverts to LegacyHostVisible).
+ * Always uses GL2_WB (never L0-only) because GFX12 SDMA and host UAV reads
+ * bypass dirty GL2 lines, while still preserving clean GL2/MALL and I-cache. */
 inline NativeGfxEndBarrierMode select_pass_end_barrier_mode(
-    bool needs_host_visibility, const char *env_smart_pass_barrier) {
+    const char *env_smart_pass_barrier) {
     if (env_smart_pass_barrier && env_smart_pass_barrier[0] == '0' &&
         env_smart_pass_barrier[1] == '\0') {
         return NativeGfxEndBarrierMode::LegacyHostVisible;
     }
-    return needs_host_visibility ? NativeGfxEndBarrierMode::HostScanoutWrite
-                                 : NativeGfxEndBarrierMode::GpuPrivate;
+    return NativeGfxEndBarrierMode::HostScanoutWrite;
 }
 
 struct NativeGfxRenderPassSpec {

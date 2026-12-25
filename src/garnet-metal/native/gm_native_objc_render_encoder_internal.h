@@ -332,32 +332,6 @@ inline uint32_t color_fetch_phys_mask(uint32_t colorFetch, uint32_t binding) {
     return physMask;
 }
 
-inline bool texture_needs_host_visibility(GarnetNativeTexture *tex) {
-    return tex && ([tex gmHasIoSurface] || [tex storageMode] != MTLStorageModePrivate ||
-                   [tex gmIsRepitchedShadow]);
-}
-
-template <typename ColorArray>
-inline bool pass_needs_host_visibility(const ColorArray &colors,
-                                       GarnetNativeTexture *depthTex,
-                                       GarnetNativeTexture *stencilTex,
-                                       GarnetNativeBuffer *visBuf,
-                                       bool hasTimestamps) {
-    if (visBuf != nil || hasTimestamps ||
-        texture_needs_host_visibility(depthTex) ||
-        texture_needs_host_visibility(stencilTex)) {
-        return true;
-    }
-    for (const auto &ct : colors) {
-        if (!ct.enabled) continue;
-        if (texture_needs_host_visibility(ct.texture) ||
-            (ct.needsResolve && texture_needs_host_visibility(ct.resolveTexture))) {
-            return true;
-        }
-    }
-    return false;
-}
-
 inline void sync_sampled_render_surfaces(
     const RenderEncoderPools &pools,
     const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
