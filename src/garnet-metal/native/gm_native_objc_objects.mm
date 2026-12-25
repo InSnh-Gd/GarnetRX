@@ -735,6 +735,7 @@ static bool probe_host_range_readonly(const void *ptr,
     BOOL _aliasable;
     void *_noCopyUserPtr;
     void (^_noCopyDeallocator)(void *, NSUInteger);
+    BOOL _noCopyPromotedVram;
     gm::native::NativePurgeableTracker _purgeableState;
     std::mutex _purgeableMu;
     gm::native::NativeBuffer _vramBo;
@@ -956,6 +957,7 @@ static bool probe_host_range_readonly(const void *ptr,
                 std::string vramErr;
                 if (core->runner->alloc_buffer(static_cast<uint64_t>(length), true, vramBo, vramErr) &&
                     vramBo.is_vram && vramBo.cpu != nullptr) {
+                    vramBo.is_read_only = true;
                     impBo = vramBo;
                     promotedVram = true;
                 } else if (vramBo.gpu_va != 0ull) {
@@ -976,7 +978,11 @@ static bool probe_host_range_readonly(const void *ptr,
         }
         if (promotedVram) {
             std::memcpy(impBo.cpu, pointer, length);
+#if defined(__x86_64__) || defined(__i386__)
+            __asm__ __volatile__("sfence" ::: "memory");
+#else
             std::atomic_thread_fence(std::memory_order_release);
+#endif
         }
         _core = std::move(core);
         _device = device;
@@ -988,6 +994,7 @@ static bool probe_host_range_readonly(const void *ptr,
         _aliasable = NO;
         _noCopyUserPtr = pointer;
         _noCopyDeallocator = deallocator ? [deallocator copy] : nil;
+        _noCopyPromotedVram = promotedVram ? YES : NO;
         {
             std::lock_guard<std::mutex> guard(_core->bufferMutex);
             _core->buffers[_bo.gpu_va].buffer = self;
@@ -1137,7 +1144,7 @@ static bool probe_host_range_readonly(const void *ptr,
 }
 
 - (nullable void *)contents {
-    return (_noCopyUserPtr != nullptr) ? _noCopyUserPtr : _bo.cpu;
+    return (_noCopyPromotedVram && _noCopyUserPtr != nullptr) ? _noCopyUserPtr : _bo.cpu;
 }
 
 - (uint64_t)gpuAddress {
