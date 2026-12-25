@@ -3,11 +3,11 @@
   "semver": {
     "major": 0,
     "minor": 3,
-    "patch": 1
+    "patch": 2
   },
-  "channel": "stable",
-  "prerelease": "",
-  "bundle_build": 30100,
+  "channel": "beta",
+  "prerelease": "b2",
+  "bundle_build": 30202,
   "abi": {
     "native_grnt": "2.2",
     "metal_ops": 7,

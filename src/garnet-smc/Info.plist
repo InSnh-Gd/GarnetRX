@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.1</string>
+	<string>0.3.2</string>
 	<key>CFBundleVersion</key>
-	<string>0.3.1</string>
+	<string>0.3.2b2</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>SMCGarnetGPU</key>
@@ -56,8 +56,8 @@
 	<key>OSBundleRequired</key>
 	<string>Root</string>
 	<key>GarnetDisplayVersion</key>
-	<string>0.3.1</string>
+	<string>0.3.2b2</string>
 	<key>GarnetChannel</key>
-	<string>stable</string>
+	<string>beta</string>
 </dict>
 </plist>
