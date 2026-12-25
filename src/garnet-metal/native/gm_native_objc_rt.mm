@@ -424,7 +424,7 @@ bool expand_sidecar_items_on_gpu(
                 return false;
             }
             std::memcpy(pcBytesPtr + 2048u, &cpc, sizeof(cpc));
-            if (!run_rt_unaligned(runner, kCurves, bPc.gpu_va + 2048u, item.input.segment_count, cerr)) {
+            if (!run_rt_unaligned(runner, kCurves, bPc.gpu_va + 2048u, item.aabbCount, cerr)) {
                 if (outError) *outError = gm::native::mtl::make_native_objc_error(4, @(cerr.c_str()));
                 return false;
             }
