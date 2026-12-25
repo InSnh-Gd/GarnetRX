@@ -336,6 +336,19 @@ struct ListenerEntry {
 
 @implementation GarnetNativeSharedEvent
 
+- (uint64_t)gmSignaledValue {
+    uint64_t val = [super gmSignaledValue];
+    id<MTLSharedEvent> system = [self gmSystemEvent];
+    if (system) {
+        const uint64_t sysVal = system.signaledValue;
+        if (sysVal > val) {
+            [super gmAdvanceCachedSignaled:sysVal];
+            val = sysVal;
+        }
+    }
+    return val;
+}
+
 - (uint64_t)signaledValue {
     return [self gmSignaledValue];
 }

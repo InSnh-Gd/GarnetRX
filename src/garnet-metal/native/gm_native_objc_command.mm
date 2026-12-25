@@ -2559,8 +2559,13 @@ static const void *gm_resource_root(id obj) {
                     res = _core->runner->run_sdma_copies_async(ops, outPending.timeoutNS, seq);
                 }
                 if (res.ok) {
-                    recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
-                    if (queue) [queue gmSetLastSdmaSeq:seq];
+                    const auto eng = res.is_sdma ? gm::native::PendingGpuEngine::Sdma
+                                                 : gm::native::PendingGpuEngine::Compute;
+                    recordTicket(eng, seq, 0ull, res);
+                    if (queue) {
+                        if (res.is_sdma) [queue gmSetLastSdmaSeq:seq];
+                        else [queue gmSetLastComputeSeq:seq tlVal:0ull];
+                    }
                     return nil;
                 }
                 if (res.error.find("-12") != std::string::npos) {
@@ -2669,8 +2674,13 @@ static const void *gm_resource_root(id obj) {
                 }
                 if (res.ok) {
                     fillOps.clear();
-                    recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
-                    if (queue) [queue gmSetLastSdmaSeq:seq];
+                    const auto eng = res.is_sdma ? gm::native::PendingGpuEngine::Sdma
+                                                 : gm::native::PendingGpuEngine::Compute;
+                    recordTicket(eng, seq, 0ull, res);
+                    if (queue) {
+                        if (res.is_sdma) [queue gmSetLastSdmaSeq:seq];
+                        else [queue gmSetLastComputeSeq:seq tlVal:0ull];
+                    }
                     return nil;
                 }
                 if (res.error.find("-12") != std::string::npos) {
@@ -2789,7 +2799,9 @@ static const void *gm_resource_root(id obj) {
                         std::lock_guard<std::mutex> runLock(_core->runnerMutex);
                         res = _core->runner->run_sdma_copies_async(edgeOps, outPending.timeoutNS, seq);
                     }
-                    recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
+                    const auto edgeEng = res.is_sdma ? gm::native::PendingGpuEngine::Sdma
+                                                     : gm::native::PendingGpuEngine::Compute;
+                    recordTicket(edgeEng, seq, 0ull, res);
                     if (!res.ok) {
                         NSError *ret = gm::native::mtl::make_native_objc_error(
                             4, [NSString stringWithFormat:@"SDMA fill edge copy failed: %s",
@@ -2797,7 +2809,10 @@ static const void *gm_resource_root(id obj) {
                         poisonAllRemaining(batchIdx, ret);
                         return ret;
                     }
-                    if (queue) [queue gmSetLastSdmaSeq:seq];
+                    if (queue) {
+                        if (res.is_sdma) [queue gmSetLastSdmaSeq:seq];
+                        else [queue gmSetLastComputeSeq:seq tlVal:0ull];
+                    }
                 }
             }
             if (NSError *fe = flushFillOps()) {
@@ -3269,11 +3284,12 @@ static bool cached_commit_hold_env_ready() {
         strongSelf->_kernelEndTime.store(submitted);
         strongSelf->_gpuStartTime.store(submitted);
 
-        /* A scheduled handler may read a written IOSurface. Host-staged surfaces only
-         * hold the frame after write-back, so those are scheduled at retirement. */
+        /* A scheduled handler may read a written IOSurface. Defer scheduled status until
+         * retirement for all IOSurface writes (including ioaccel_vram until PUBLISH_WRITE
+         * carries a real kernel timeline syncobj fence). */
         BOOL scheduleAtRetire = [strongSelf gmHasStagedIoSurfaceWrite];
         for (GarnetNativeTexture *tex : pending.iosurfaceWriteSyncTextures) {
-            if (tex && ![tex gmIsIoAccelVram]) scheduleAtRetire = YES;
+            if (tex) scheduleAtRetire = YES;
         }
         /* Mark Scheduled & invoke scheduledHandlers strictly once all WaitEvents
          * are satisfied and work is submitted to UMQ/timeline (before GPU completion). */
@@ -3284,6 +3300,7 @@ static bool cached_commit_hold_env_ready() {
         const bool forceSync = gm::native::native_sync_submit_enabled();
         if (forceSync) {
             NSError *waitErr = [strongSelf gmWaitTickets:pending.tickets timeoutNS:pending.timeoutNS];
+            [strongSelf gmRunPostRetireCallbacks:(waitErr == nil && !strongSelf->_retirementUnconfirmed)];
             [strongSelf gmFinalizeCompletionSignals:pending error:waitErr];
             [strongSelf gmFinishWithError:waitErr];
             if (queue) [queue gmEndInFlightCB];
@@ -3294,6 +3311,7 @@ static bool cached_commit_hold_env_ready() {
          * pending.tickets is empty) so later CBs never overtake earlier in-flight CBs. */
         dispatch_async(retireQueue, ^{
             NSError *waitErr = [strongSelf gmWaitTickets:pending.tickets timeoutNS:pending.timeoutNS];
+            [strongSelf gmRunPostRetireCallbacks:(waitErr == nil && !strongSelf->_retirementUnconfirmed)];
             [strongSelf gmFinalizeCompletionSignals:pending error:waitErr];
             [strongSelf gmFinishWithError:waitErr];
             if (queue) [queue gmEndInFlightCB];

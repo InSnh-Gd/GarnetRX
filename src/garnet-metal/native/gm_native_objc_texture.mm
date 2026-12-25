@@ -773,7 +773,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         allocBytes = _surfaceLayout.total_size;
     }
     allocBytes = std::max<uint64_t>(allocBytes, 4096ull);
-    const bool isPrivate = (_desc.storage_mode == gm::native::mtl::MtlStorageMode::Private);
+    const bool isPrivate = (_desc.storage_mode == gm::native::mtl::MtlStorageMode::Private ||
+                            _desc.storage_mode == gm::native::mtl::MtlStorageMode::Memoryless);
     const bool isSharedDefault =
         (_desc.storage_mode == gm::native::mtl::MtlStorageMode::Shared &&
          _desc.cpu_cache == gm::native::mtl::MtlCpuCacheMode::DefaultCache);
@@ -969,10 +970,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         copies.push_back({upload ? other : va, upload ? va : other, 4096u});
     }
     std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-    uint64_t seq = 0;
-    std::string err;
-    auto result = _core->runner->run_sdma_copies_async(copies, 10000000000ull, seq);
-    return result.ok && _core->runner->wait_sdma_seqno(seq, 10000000000ull, err);
+    auto result = _core->runner->run_sdma_copies(copies, 10000000000ull);
+    return result.ok ? YES : NO;
 }
 
 - (nullable instancetype)initViewFromParent:(GarnetNativeTexture *)parent
@@ -1208,7 +1207,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         }
         return nil;
     }
-    const bool needsRepitch = (!texelBuffer && (bytesPerRow % 128u) != 0u);
+    const bool needsRepitch = (!texelBuffer && (bytesPerRow % gm::native::mtl::kGfx12LinearRowAlign) != 0u);
     const uint64_t effectiveBpr =
         needsRepitch ? ((bytesPerRow + 255ull) & ~255ull) : bytesPerRow;
     const uint64_t rowCount = static_cast<uint64_t>(_desc.height);
@@ -1624,6 +1623,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     vd.first_layer = first;
     vd.layer_count = layers;
     vd.allow_dcc = _surfaceLayout.gfx12_dcc_enabled;
+    vd.swizzle.r = static_cast<gm::native::SwizzleChannel>(_swizzle.red);
+    vd.swizzle.g = static_cast<gm::native::SwizzleChannel>(_swizzle.green);
+    vd.swizzle.b = static_cast<gm::native::SwizzleChannel>(_swizzle.blue);
+    vd.swizzle.a = static_cast<gm::native::SwizzleChannel>(_swizzle.alpha);
     std::string err;
     return _core->surfaceCtx.build_image_descriptor(_surfaceLayout, _bo.gpu_va, vd, outDesc8, err) ? YES : NO;
 }
@@ -1997,8 +2000,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             withBytes:(const void *)pixelBytes
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage {
-    /* Read-only host imports are not CPU-writable through the texture. */
-    if (!pixelBytes || [self gmIsReadOnly]) {
+    /* Read-only host imports and Memoryless textures are not CPU-writable through the texture. */
+    if (!pixelBytes || [self gmIsReadOnly] ||
+        _desc.storage_mode == gm::native::mtl::MtlStorageMode::Memoryless) {
         return;
     }
     if ([self gmIsIoAccelVram] && level == 0 && slice == 0 && region.size.depth == 1) {
@@ -2086,7 +2090,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 if (_core->runner) {
                     copied = _core->runner->run_sdma_tiled_sub_window(routePlan.tiled).ok;
                 }
-            } else {
+            }
+            if (syncOk && !copied) {
                 gm::native::mtl::CopyEnd image, bounce;
                 image.texture = self;
                 image.level = level;
@@ -2157,7 +2162,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
       fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice {
-    if (!pixelBytes) {
+    if (!pixelBytes || _desc.storage_mode == gm::native::mtl::MtlStorageMode::Memoryless) {
         return;
     }
     if ([self gmIsIoAccelVram] && level == 0 && slice == 0 && region.size.depth == 1) {
@@ -2230,7 +2235,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 if (_core->runner) {
                     copied = _core->runner->run_sdma_tiled_sub_window(routePlan.tiled).ok;
                 }
-            } else {
+            }
+            if (!copied) {
                 gm::native::mtl::CopyEnd image, bounce;
                 image.texture = self;
                 image.level = level;

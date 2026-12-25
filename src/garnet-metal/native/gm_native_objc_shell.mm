@@ -230,7 +230,11 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     if (!contig || !mapped || size == 0u) {
         return nil;
     }
-    return [NSData dataWithBytes:mapped length:size];
+    return [NSData dataWithBytesNoCopy:const_cast<void *>(mapped)
+                                length:size
+                           deallocator:^(void *, NSUInteger) {
+                               (void)contig;
+                           }];
 }
 
 } // namespace
@@ -1135,7 +1139,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
         if (handled) return package;
     }
     NSError *ioErr = nil;
-    NSData *nsData = [NSData dataWithContentsOfURL:url options:0 error:&ioErr];
+    NSData *nsData = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:&ioErr];
     if (!nsData || nsData.length == 0) {
         if (error) {
             *error = ioErr ?: make_native_error(GMNativeMetalErrorInvalidArgument,

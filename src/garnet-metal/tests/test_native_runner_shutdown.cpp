@@ -94,6 +94,8 @@ struct FaultState {
     size_t fake_tl_last_wait_count = 0u;
     int fake_tl_submit_calls = 0;
     bool fake_sdma_submit_ok = false;
+    int fake_sdma_submit_rc = -38;
+    bool fake_meta_compile_ok = false;
     int sdma_const_fill_submits = 0;
     uint64_t last_map_vm_flags = 0ull;
 
@@ -781,7 +783,7 @@ uint32_t ac_get_compute_resource_limits(const struct radeon_info *, uint32_t, ui
 int ac_drm_cs_submit_raw2(struct ac_drm_device *, uint32_t, uint32_t, int,
                           struct drm_amdgpu_cs_chunk *, uint64_t *seqno) {
     if (!g_fault.fake_sdma_submit_ok) {
-        return -38;
+        return g_fault.fake_sdma_submit_rc;
     }
     ++g_fault.sdma_const_fill_submits;
     const uint64_t s = ++g_fault.next_submit_seq;
@@ -823,6 +825,32 @@ nir_shader *gm_mesa_deserialize_nir(const uint8_t *, size_t,
 gm_aco_compiled_shader gm_meta_compile_buffer_copy(enum radeon_family,
                                                    const gm_meta_compile_options &) {
     gm_aco_compiled_shader s;
+    if (g_fault.fake_meta_compile_ok) {
+        s.ok = true;
+        s.code = {0xBF9F0000u};
+        s.exec_size = 4u;
+        s.wave_size = 64u;
+        s.num_user_sgprs = 6u;
+        s.config.num_vgprs = 4u;
+        s.config.num_sgprs = 16u;
+        return s;
+    }
+    s.error = "stub";
+    return s;
+}
+gm_aco_compiled_shader gm_meta_compile_buffer_fill(enum radeon_family,
+                                                   const gm_meta_compile_options &) {
+    gm_aco_compiled_shader s;
+    if (g_fault.fake_meta_compile_ok) {
+        s.ok = true;
+        s.code = {0xBF9F0000u};
+        s.exec_size = 4u;
+        s.wave_size = 64u;
+        s.num_user_sgprs = 5u;
+        s.config.num_vgprs = 4u;
+        s.config.num_sgprs = 16u;
+        return s;
+    }
     s.error = "stub";
     return s;
 }
@@ -1851,8 +1879,11 @@ int main() {
               "RecyclePool: same-owner reuse skips ac_drm_bo_alloc");
         r.free_buffer(b2);
 
-        /* Cross-owner Private VRAM reuse triggers SDMA_OP_CONST_FILL(0) (and fails closed if SDMA fails). */
-        g_fault.fake_sdma_submit_ok = true;
+        /* Cross-owner Private VRAM reuse runs Compute meta_buffer_fill(0) without touching SDMA slots. */
+        g_fault.submit_ok = true;
+        g_fault.fake_meta_compile_ok = true;
+        g_fault.fake_sdma_submit_ok = false;
+        g_fault.fake_sdma_submit_rc = -12;
         g_fault.gpu_completed_seq = UINT64_MAX;
         NativeBuffer p1{};
         check(r.alloc_private_buffer(65536ull, p1, err, 100ull), "RecyclePool: alloc Private VRAM owner 100");
@@ -1861,17 +1892,36 @@ int main() {
         NativeBuffer p2{};
         check(r.alloc_private_buffer(65536ull, p2, err, 200ull), "RecyclePool: cross-owner Private VRAM owner 200");
         check(g_fault.bo_alloc_seq == allocs_after_p1 &&
-                  g_fault.sdma_const_fill_submits == 1 &&
+                  g_fault.sdma_const_fill_submits == 0 &&
                   r.recycle_pool_stats().cross_client_zeroes >= 1u,
-              "RecyclePool: cross-owner Private VRAM reuse runs SDMA_OP_CONST_FILL(0)");
+              "RecyclePool: cross-owner Private VRAM reuse runs Compute fill(0) with 0 SDMA submits");
         r.free_buffer(p2);
-        /* Fail-closed: if SDMA zeroing fails, pool destroys BO instead of leaking stale VRAM. */
-        g_fault.fake_sdma_submit_ok = false;
+        /* Fail-closed: if Compute zeroing fails, pool destroys BO instead of leaking stale VRAM. */
+        g_fault.submit_ok = false;
         NativeBuffer p3{};
         check(r.alloc_private_buffer(65536ull, p3, err, 300ull) &&
                   r.recycle_pool_stats().zero_fail_evicts >= 1u,
-              "RecyclePool: SDMA zero failure evicts/destroys BO fail-closed");
+              "RecyclePool: Compute zero failure evicts/destroys BO fail-closed");
         r.free_buffer(p3);
+
+        /* Universal SDMA -> Compute fallback on -ENOMEM (-12) for fills & linear copies; -EINVAL fails closed. */
+        g_fault.submit_ok = true;
+        g_fault.fake_sdma_submit_ok = false;
+        g_fault.fake_sdma_submit_rc = -12;
+        uint64_t fb_fill_seq = 0ull, fb_copy_seq = 0ull;
+        const auto fb_fill = r.run_sdma_const_fills_async({{0x200000ull, 4096ull, 0xFFFF0000u}},
+                                                          1000000000ull, fb_fill_seq);
+        check(fb_fill.ok && !fb_fill.is_sdma && fb_fill_seq != 0ull,
+              "SdmaFallback: -ENOMEM const fill falls back to Compute with is_sdma=false");
+        const auto fb_copy = r.run_sdma_copies_async({{0x200000ull, 0x300000ull, 4096ull}},
+                                                     1000000000ull, fb_copy_seq);
+        check(fb_copy.ok && !fb_copy.is_sdma && fb_copy_seq != 0ull,
+              "SdmaFallback: -ENOMEM linear copy falls back to Compute with is_sdma=false");
+        g_fault.fake_sdma_submit_rc = -22;
+        uint64_t bad_seq = 0ull;
+        const auto bad_fill = r.run_sdma_const_fills_async({{0x200000ull, 4096ull, 0u}},
+                                                           1000000000ull, bad_seq);
+        check(!bad_fill.ok, "SdmaFallback: non-slot errno (-EINVAL) fails closed");
 
         /* Exclusion guards: DCC / host_import / ioaccel_vram / executable bypass pool. */
         NativeBuffer ex{};

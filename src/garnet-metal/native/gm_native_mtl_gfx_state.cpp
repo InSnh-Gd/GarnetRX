@@ -569,9 +569,9 @@ MtlStatus validate_texture_desc(const TexDescInput &in,
         return MtlStatus::InvalidArgument;
     }
     const auto storage = static_cast<MtlStorageMode>(in.storage_mode);
-    if (storage == MtlStorageMode::Memoryless) {
-        out_error = "MTLStorageModeMemoryless is not supported for backing texture allocations";
-        return MtlStatus::Unsupported;
+    if (in.iosurface_backed && storage == MtlStorageMode::Memoryless) {
+        out_error = "IOSurface-backed texture cannot use MTLStorageModeMemoryless";
+        return MtlStatus::InvalidArgument;
     }
     if (in.cpu_cache > static_cast<uint64_t>(MtlCpuCacheMode::WriteCombined)) {
         out_error = "invalid MTLCPUCacheMode";

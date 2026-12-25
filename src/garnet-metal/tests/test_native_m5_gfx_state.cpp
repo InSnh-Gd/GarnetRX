@@ -84,7 +84,19 @@ int test_texture_desc_validation_all_types() {
     CHECK(validate_texture_desc(d2, 0, out, err) == MtlStatus::Ok);
     CHECK(out.prefer_linear);
     d2.storage_mode = static_cast<uint64_t>(MtlStorageMode::Memoryless);
-    CHECK(validate_texture_desc(d2, 0, out, err) == MtlStatus::Unsupported);
+    CHECK(validate_texture_desc(d2, 0, out, err) == MtlStatus::Ok);
+    CHECK(!out.prefer_linear && out.storage_mode == MtlStorageMode::Memoryless);
+    /* IOSurface-backed textures cannot use Memoryless; CPU tiled transfer rejects Memoryless. */
+    TexDescInput d2_ios = d2;
+    d2_ios.mipmap_levels = 1;
+    d2_ios.iosurface_backed = true;
+    ValidatedTexDesc ios_out{};
+    CHECK(validate_texture_desc(d2_ios, 0, ios_out, err) == MtlStatus::InvalidArgument);
+    TexRegionInput treg{};
+    treg.width = 16; treg.height = 16; treg.depth = 1; treg.bytes_per_row = 64;
+    TiledCpuTransferPlan tplan{};
+    CHECK(plan_tiled_texture_cpu_transfer(out, treg, true, false, false, tplan, err) ==
+          MtlStatus::InvalidArgument);
 
     /* Excessive mip levels fail closed */
     d2.storage_mode = static_cast<uint64_t>(MtlStorageMode::Shared);

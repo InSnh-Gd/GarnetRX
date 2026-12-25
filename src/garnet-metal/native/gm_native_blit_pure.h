@@ -1234,17 +1234,38 @@ static inline void gm_native_compute_blit_pack_copy_sgprs(uint64_t src_va,
     out_sgprs[5] = (uint32_t)(byte_count >> 32);
 }
 
+/* True when an SDMA submit errno indicates ring/slot exhaustion or unsupported
+ * SDMA submission so callers should seamlessly fall back to Compute blit kernels.
+ * Covers both macOS (ENOMEM=12, ENOSPC=28, ENOTSUP=45, EOPNOTSUPP=102) and Linux
+ * (EOPNOTSUPP=95) regardless of sign. */
+static inline bool gm_native_sdma_errno_should_fallback_compute(int err) {
+    if (err == 0)
+        return false;
+    const int ae = (err < 0) ? -err : err;
+    return ae == 12 || ae == 28 || ae == 45 || ae == 95 || ae == 102;
+}
+
+/* Pack user SGPRs for gm_meta_compile_buffer_fill (5 SGPRs) with an arbitrary
+ * 32-bit pattern word: s[0:1] = dst_va, s[2:3] = byte_count, s[4] = u32_value. */
+static inline void gm_native_compute_blit_pack_fill_u32_sgprs(uint64_t dst_va,
+                                                              uint64_t byte_count,
+                                                              uint32_t u32_value,
+                                                              uint32_t out_sgprs[5]) {
+    out_sgprs[0] = (uint32_t)(dst_va & 0xFFFFFFFFull);
+    out_sgprs[1] = (uint32_t)(dst_va >> 32);
+    out_sgprs[2] = (uint32_t)(byte_count & 0xFFFFFFFFull);
+    out_sgprs[3] = (uint32_t)(byte_count >> 32);
+    out_sgprs[4] = u32_value;
+}
+
 /* Pack user SGPRs for gm_meta_compile_buffer_fill (5 SGPRs):
  *   s[0:1] = dst_va, s[2:3] = byte_count, s[4] = u8_value * 0x01010101u. */
 static inline void gm_native_compute_blit_pack_fill_sgprs(uint64_t dst_va,
                                                           uint64_t byte_count,
                                                           uint8_t u8_value,
                                                           uint32_t out_sgprs[5]) {
-    out_sgprs[0] = (uint32_t)(dst_va & 0xFFFFFFFFull);
-    out_sgprs[1] = (uint32_t)(dst_va >> 32);
-    out_sgprs[2] = (uint32_t)(byte_count & 0xFFFFFFFFull);
-    out_sgprs[3] = (uint32_t)(byte_count >> 32);
-    out_sgprs[4] = 0x01010101u * (uint32_t)u8_value;
+    gm_native_compute_blit_pack_fill_u32_sgprs(dst_va, byte_count,
+                                               0x01010101u * (uint32_t)u8_value, out_sgprs);
 }
 
 /* ---- SDMA v7.0 Batched Fill Submission Planner (preserves exact program order) ---- */

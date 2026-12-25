@@ -2050,7 +2050,9 @@ static inline void gm_native_gfx_sx_mrt_params(gm_native_gfx_format_t fmt,
         break;
     case GM_NATIVE_FMT_RGB10A2_UNORM:
     case GM_NATIVE_FMT_BGR10A2_UNORM:
-        dc = 4u; eps = 2u; /* SX_RT_EXPORT_2_10_10_10, 10BIT_FORMAT_0_5 */
+        /* Compiler exports SPI_SHADER_32_ABGR for RGB10A2_UNORM (not FP16/INT16),
+         * so SX downconvert must stay NO_CONVERSION (0) and blend-opt epsilon 0. */
+        dc = 0u; eps = 0u;
         break;
     default:
         break;
@@ -2154,8 +2156,8 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
         sx_blend_opt_ctl |= (sx_opt << (i * 4u));
     }
 
-    if (sx_downconvert == 0u)
-        sx_downconvert = 1u; /* Depth-only / no-downconvert RB+ fallback: SX_RT_EXPORT_32_R */
+    if (!any_enabled && sx_downconvert == 0u)
+        sx_downconvert = 1u; /* Depth-only RB+ fallback: SX_RT_EXPORT_32_R (never clobber 64/128bpp MRT0) */
     const uint32_t sx_regs[3] = { sx_downconvert, sx_blend_opt_eps, sx_blend_opt_ctl };
     const uint32_t cb_color_cntl = (any_enabled ? GM_NATIVE_CB_CC_MODE_NORMAL : GM_NATIVE_CB_CC_MODE_DISABLE) |
                                    GM_NATIVE_CB_CC_ROP3_COPY;

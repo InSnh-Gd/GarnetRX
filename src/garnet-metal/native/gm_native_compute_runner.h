@@ -729,10 +729,14 @@ public:
     NativeSubmitResult run_sdma_const_fills_async(const std::vector<NativeSdmaFillSpec> &fills,
                                                   uint64_t timeout_ns,
                                                   uint64_t &out_seq);
+    /* Execute 32-bit constant buffer fills via Compute meta_buffer_fill without leasing an
+     * OS-wide SDMA user-ring slot (used for BO zeroing, HiZ init, and sparse page clears). */
+    NativeSubmitResult run_compute_const_fills(const std::vector<NativeSdmaFillSpec> &fills,
+                                               uint64_t timeout_ns = 5000000000ull);
 
-    /* Compile NativeMetal-AMD Class A zero-SPIR-V nir_builder buffer_copy meta shader
-     * (6 user SGPRs: s[0:1]=src_va, s[2:3]=dst_va, s[4:5]=byte_count, ACCESS_NON_TEMPORAL). */
+    /* Compile NativeMetal-AMD Class A zero-SPIR-V nir_builder buffer_copy/buffer_fill meta shaders. */
     bool compile_meta_buffer_copy(NativeCompiledKernel &out_kernel, std::string &out_error);
+    bool compile_meta_buffer_fill(NativeCompiledKernel &out_kernel, std::string &out_error);
     /* Compile NativeMetal-AMD Class A zero-SPIR-V compute ICB expander (icb_expand_compute). */
     bool compile_meta_icb_expand(bool draw, NativeCompiledKernel &out_kernel, std::string &out_error);
     NativeSubmitResult run_meta_buffer_copies(const NativeCompiledKernel &meta_copy_kernel,
@@ -813,6 +817,16 @@ public:
     }
 
 private:
+    bool acquire_ib_ring_slot(bool for_sdma, uint64_t timeout_ns, uint32_t &out_slot);
+    void reclaim_ib_ring_slots();
+    const NativeCompiledKernel *ensure_internal_meta_copy(std::string &out_error);
+    const NativeCompiledKernel *ensure_internal_meta_fill(std::string &out_error);
+    NativeSubmitResult run_compute_buffer_copies(const std::vector<NativeSdmaCopySpec> &copies,
+                                                 uint64_t timeout_ns,
+                                                 uint64_t *async_seq);
+    NativeSubmitResult run_compute_buffer_fills(const std::vector<NativeSdmaFillSpec> &fills,
+                                                uint64_t timeout_ns,
+                                                uint64_t *async_seq);
     bool alloc_internal_bo(uint64_t size_bytes,
                            uint32_t heap_domain,
                            uint64_t vm_flags,

@@ -234,10 +234,15 @@ void test_gmnirb1_container_and_fail_closed() {
     }
     Gmnirb1Bundle from_file;
     EXPECT(from_file.load_from_file(fpath, kAbi) == Gmnirb1Status::Ok, "load_from_file");
+    EXPECT(Gmnirb1Bundle::probe_file_header(fpath, 0ull) == Gmnirb1Status::Ok, "probe_file_header ok (any abi)");
+    EXPECT(Gmnirb1Bundle::probe_file_header(fpath, kAbi) == Gmnirb1Status::Ok, "probe_file_header ok (exact abi)");
+    EXPECT(Gmnirb1Bundle::probe_file_header(fpath, kAbi ^ 1ull) == Gmnirb1Status::AbiMismatch, "probe_file_header abi mismatch");
+    EXPECT(Gmnirb1Bundle::probe_file_header(fpath + ".missing", 0ull) == Gmnirb1Status::IoError, "probe_file_header missing");
     ::unlink(spath.c_str());
     if (::symlink(fpath.c_str(), spath.c_str()) == 0) {
         Gmnirb1Bundle from_sym;
         EXPECT(from_sym.load_from_file(spath, kAbi) == Gmnirb1Status::SymlinkRefused, "symlink refused");
+        EXPECT(Gmnirb1Bundle::probe_file_header(spath, kAbi) == Gmnirb1Status::SymlinkRefused, "probe symlink refused");
         ::unlink(spath.c_str());
     }
     ::unlink(fpath.c_str());

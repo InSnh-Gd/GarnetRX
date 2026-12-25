@@ -1292,6 +1292,37 @@ static void test_async_render_pipeline_and_cross_engine_order() {
     std::free(cpu0);
     std::free(cpu1);
 
+    /* 5d2. Bounded AsyncRenderArenaLeasePool cap (kMaxIdleLeases=16) + multi-chunk trim + 64 KiB chunk. */
+    CHECK(RenderStageArena::kDefaultChunkBytes == 64ull * 1024ull,
+          "RenderStageArena: default chunk size is 64 KiB");
+    {
+        AsyncRenderArenaLeasePool<uint64_t> bpool;
+        std::vector<std::shared_ptr<AsyncRenderArenaLease<uint64_t>>> active;
+        uint32_t freed_bos = 0u;
+        auto free_fn = [&](uint64_t &bo) {
+            if (bo != 0ull) { ++freed_bos; bo = 0ull; }
+        };
+        const size_t burst = AsyncRenderArenaLeasePool<uint64_t>::kMaxIdleLeases + 4u;
+        for (size_t i = 0u; i < burst; ++i) {
+            auto l = bpool.acquire();
+            l->bos.push_back(0x1000ull + i);
+            active.push_back(std::move(l));
+        }
+        /* Simulate one burst pass growing to 3 chunks: release trims 2 excess chunks immediately. */
+        active[0]->bos.push_back(0x9001ull);
+        active[0]->bos.push_back(0x9002ull);
+        for (auto &l : active) {
+            bpool.release(l, true, free_fn);
+        }
+        CHECK(bpool.idle_count() == AsyncRenderArenaLeasePool<uint64_t>::kMaxIdleLeases,
+              "AsyncLeaseCap: idle pool stays bounded at kMaxIdleLeases");
+        CHECK(freed_bos == 6u,
+              "AsyncLeaseCap: trimmed 2 multi-chunk BOs + freed 4 excess idle leases");
+        bpool.destroy_idle(free_fn);
+        CHECK(freed_bos == 6u + AsyncRenderArenaLeasePool<uint64_t>::kMaxIdleLeases,
+              "AsyncLeaseCap: destroy_idle frees remaining capped idle leases");
+    }
+
     /* 5e. Non-timeline Compute submit clears stale tlVal so RenderPass falls back to CPU wait. */
     QueueEngineState q_stale{};
     q_stale.last_compute_seq = 500ull;

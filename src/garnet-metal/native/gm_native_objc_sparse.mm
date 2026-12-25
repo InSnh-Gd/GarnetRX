@@ -51,7 +51,7 @@ bool clear_heap_bytes(SparseResource &res, const std::vector<NativeComputeRunner
     for (size_t first = 0; first < fills.size(); first += 256) {
         const std::vector<NativeComputeRunner::NativeSdmaFillSpec> chunk(
             fills.begin() + first, fills.begin() + std::min<size_t>(fills.size(), first + 256));
-        const auto result = res.core->runner->run_sdma_const_fills(chunk);
+        const auto result = res.core->runner->run_compute_const_fills(chunk);
         if (!result.ok) {
             (void)CFBridgingRetain(heap); /* a failed wait can leave the write in flight */
             error = result.error;

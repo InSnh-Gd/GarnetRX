@@ -537,6 +537,74 @@ Gmnirb1Status Gmnirb1Bundle::load_from_file(const std::string &path,
     return load_from_bytes(std::move(buf), expected_mesa_abi_hash);
 }
 
+Gmnirb1Status Gmnirb1Bundle::probe_file_header(const std::string &path,
+                                               uint64_t expected_mesa_abi_hash) {
+    if (path.empty())
+        return Gmnirb1Status::InvalidArg;
+
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno == ELOOP)
+            return Gmnirb1Status::SymlinkRefused;
+        return Gmnirb1Status::IoError;
+    }
+
+    struct stat st = {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return Gmnirb1Status::IoError;
+    }
+    if (st.st_size < static_cast<off_t>(kGmnirb1HeaderBytes) ||
+        static_cast<uint64_t>(st.st_size) > kGmnirb1MaxBundleBytes) {
+        ::close(fd);
+        return Gmnirb1Status::TruncatedOrOverflow;
+    }
+
+    uint8_t hdr[kGmnirb1HeaderBytes] = {};
+    size_t got = 0u;
+    while (got < sizeof(hdr)) {
+        ssize_t n = ::read(fd, hdr + got, sizeof(hdr) - got);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            ::close(fd);
+            return Gmnirb1Status::IoError;
+        }
+        if (n == 0)
+            break;
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    if (got != sizeof(hdr))
+        return Gmnirb1Status::TruncatedOrOverflow;
+
+    if (std::memcmp(hdr, kGmnirb1Magic, 8u) != 0)
+        return Gmnirb1Status::CorruptHeader;
+    if (get_u32_le(hdr + 8) != kGmnirb1FormatVersion)
+        return Gmnirb1Status::UnsupportedVersion;
+    if (get_u32_le(hdr + 12) != kGmnirb1HeaderBytes)
+        return Gmnirb1Status::CorruptHeader;
+
+    const uint64_t abi_hash = get_u64_le(hdr + 16);
+    const uint32_t entry_count = get_u32_le(hdr + 24);
+    const uint64_t toc_offset = get_u64_le(hdr + 32);
+    const uint64_t payload_offset = get_u64_le(hdr + 40);
+    const uint64_t total_bytes = get_u64_le(hdr + 48);
+
+    if (entry_count == 0u || entry_count > kGmnirb1MaxEntries || toc_offset != kGmnirb1HeaderBytes)
+        return Gmnirb1Status::CorruptHeader;
+    if (total_bytes != static_cast<uint64_t>(st.st_size))
+        return Gmnirb1Status::TruncatedOrOverflow;
+    const uint64_t toc_bytes = static_cast<uint64_t>(entry_count) * kGmnirb1TocEntryBytes;
+    if (toc_bytes > total_bytes - toc_offset || payload_offset < toc_offset + toc_bytes ||
+        payload_offset > total_bytes) {
+        return Gmnirb1Status::TruncatedOrOverflow;
+    }
+    if (abi_hash == 0u || (expected_mesa_abi_hash != 0u && abi_hash != expected_mesa_abi_hash))
+        return Gmnirb1Status::AbiMismatch;
+    return Gmnirb1Status::Ok;
+}
+
 const Gmnirb1EntryView *Gmnirb1Bundle::find(const std::string &name) const {
     auto it = index_by_name_.find(name);
     if (it == index_by_name_.end())

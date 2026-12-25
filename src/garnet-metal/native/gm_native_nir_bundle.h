@@ -157,6 +157,10 @@ public:
     /* Load via O_RDONLY|O_NOFOLLOW read() loop (zero mmap, SIGBUS-immune). */
     Gmnirb1Status load_from_file(const std::string &path,
                                  uint64_t expected_mesa_abi_hash = 0u);
+    /* Lightweight header-only validation (128B read, no payload read or SHA-256)
+     * so capability queries avoid faulting/hashing 76 MB bundles into process RAM. */
+    static Gmnirb1Status probe_file_header(const std::string &path,
+                                           uint64_t expected_mesa_abi_hash = 0u);
 
     const Gmnirb1EntryView *find(const std::string &name) const;
     const std::vector<Gmnirb1EntryView> &entries() const { return entries_; }

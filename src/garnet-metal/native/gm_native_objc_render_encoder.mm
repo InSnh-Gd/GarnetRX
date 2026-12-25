@@ -2010,8 +2010,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     auto pools = std::move(_pools);
     auto updateFences = std::move(_pendingUpdateFences);
     for (const auto &ct : colors) {
-        if (ct.enabled && (([ct.texture gmHasIoSurface] && ![ct.texture gmIsIoAccelVram]) ||
-                           ([ct.resolveTexture gmHasIoSurface] && ![ct.resolveTexture gmIsIoAccelVram]))) {
+        if (ct.enabled && ([ct.texture gmHasIoSurface] || [ct.resolveTexture gmHasIoSurface])) {
             [_cmdBuf gmMarkIoSurfaceWrite];
             break;
         }
@@ -2264,11 +2263,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     const auto &dsl = [effDepthTex gmSurfaceLayout];
                     const uint64_t hizVA = [effDepthTex gmHiZGpuVA];
                     if (core->runner && dsl.hiz_size > 0u && hizVA != 0ull) {
-                        const auto fres = core->runner->run_sdma_const_fills(
+                        const auto fres = core->runner->run_compute_const_fills(
                             {{hizVA, dsl.hiz_size, GM_NATIVE_GFX12_HIZ_INITIAL_VALUE}});
                         if (!fres.ok) {
                             return gm::native::mtl::make_native_objc_error(
-                                4, [NSString stringWithFormat:@"GFX12 HiZ SDMA clear failed: %s",
+                                4, [NSString stringWithFormat:@"GFX12 HiZ init clear failed: %s",
                                                               fres.error.c_str()]);
                         }
                         [effDepthTex gmSetHiZValid:YES];
@@ -2319,7 +2318,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             ~LeaseReturnGuard() {
                 if (!transferred && core && lease) {
                     /* Runs while gfxLock is still held (declared after gfxLock). */
-                    core->renderArenaPool.release(lease, true);
+                    core->renderArenaPool.release(lease, true, [&](gm::native::NativeBo &bo) {
+                        if (core->gfxRunner) core->gfxRunner->free_buffer(bo);
+                    });
                 }
             }
         } leaseGuard{core, lease, false};
@@ -3372,7 +3373,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                             for (GarnetNativeTexture *tex : repitchedSyncTextures) [tex gmAbandonRepitchWrite];
                         }
                         std::lock_guard<std::mutex> gLock(asyncCore->gfxMutex);
-                        asyncCore->renderArenaPool.release(asyncLease, confirmed != NO);
+                        asyncCore->renderArenaPool.release(asyncLease, confirmed != NO,
+                            [&](gm::native::NativeBo &bo) {
+                                if (asyncCore->gfxRunner) asyncCore->gfxRunner->free_buffer(bo);
+                            });
                     } copy];
                 }
                 if (!res.ok) {

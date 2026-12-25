@@ -1371,7 +1371,23 @@ private:
 } // namespace
 
 bool effects_available(GarnetDevice *device, std::string &error) {
-    return [GarnetNativeFXLibrary libraryForDevice:device error:error] != nil;
+    if (!device) {
+        error = "MetalFX device is nil";
+        return false;
+    }
+    const std::string path = bundle_path();
+    if (path.empty()) {
+        error = "fsr3_gfx12.gmnirb1 was not found";
+        return false;
+    }
+    /* Probe only the 128-byte header so capability queries do not read/hash 76 MB
+     * into every process; full bundle load + SHA-256 runs lazily in create_effect(). */
+    const auto status = Gmnirb1Bundle::probe_file_header(path, 0ull);
+    if (status != gm::native::Gmnirb1Status::Ok) {
+        error = std::string("fsr3_gfx12.gmnirb1 cannot be used: ") + gm::native::gmnirb1_status_name(status);
+        return false;
+    }
+    return true;
 }
 
 size_t bundle_entry_count(GarnetDevice *device) {

@@ -1065,6 +1065,23 @@ static int test_texture_hazard_tracking_and_sizing() {
     CHECK(!gm::native::render_clear_overwrites_whole(false, false, 128u, 128u, 128u, 128u));
     CHECK(!gm::native::render_clear_overwrites_whole(false, true, 256u, 128u, 128u, 128u));
 
+    /* SDMA errno -> Compute fallback truth table + 32-bit pattern SGPR packing (HiZ 0xFFFF0000u). */
+    CHECK(!gm_native_sdma_errno_should_fallback_compute(0));
+    CHECK(gm_native_sdma_errno_should_fallback_compute(-12));
+    CHECK(gm_native_sdma_errno_should_fallback_compute(12));
+    CHECK(gm_native_sdma_errno_should_fallback_compute(-28));
+    CHECK(gm_native_sdma_errno_should_fallback_compute(-45));
+    CHECK(gm_native_sdma_errno_should_fallback_compute(-95));
+    CHECK(gm_native_sdma_errno_should_fallback_compute(-102));
+    CHECK(!gm_native_sdma_errno_should_fallback_compute(-22));
+    CHECK(!gm_native_sdma_errno_should_fallback_compute(-5));
+    uint32_t fsg[5] = {};
+    gm_native_compute_blit_pack_fill_u32_sgprs(0x123456789000ull, 0x4000ull, 0xFFFF0000u, fsg);
+    CHECK(fsg[0] == 0x56789000u && fsg[1] == 0x1234u &&
+          fsg[2] == 0x4000u && fsg[3] == 0u && fsg[4] == 0xFFFF0000u);
+    gm_native_compute_blit_pack_fill_sgprs(0x2000ull, 0x100u, 0xABu, fsg);
+    CHECK(fsg[4] == 0xABABABABu);
+
     return 0;
 }
 

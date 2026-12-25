@@ -123,6 +123,10 @@ struct NativeComputeRunner::Impl {
     ComputeStageTableLru<16u> stage_table_lru;
     NativeTimelineBackendOps timeline_ops = {};
     std::unique_ptr<PureVramRecyclePool> recycle_pool;
+    NativeCompiledKernel meta_copy_kernel;
+    bool meta_copy_ready = false;
+    NativeCompiledKernel meta_fill_kernel;
+    bool meta_fill_ready = false;
 #if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
     NativeTimelineRoPage tl_ro_page;
 #endif
@@ -488,7 +492,8 @@ bool NativeComputeRunner::init(std::string &out_error) {
             fill.dst_va = bo->gpu_va;
             fill.byte_count = bo->size;
             fill.u32_value = 0u;
-            const NativeSubmitResult sr = self->run_sdma_const_fills({fill});
+            /* Use Compute buffer_fill so desktop BO zeroing never consumes OS-wide SDMA slots. */
+            const NativeSubmitResult sr = self->run_compute_const_fills({fill});
             return sr.ok;
         };
         impl_->recycle_pool = std::make_unique<PureVramRecyclePool>(
@@ -514,6 +519,10 @@ void NativeComputeRunner::shutdown() {
         impl_->ib_ring.reset(kIbRingSlots);
         impl_->last_retired_compute_seq.store(0ull, std::memory_order_release);
         impl_->last_retired_sdma_seq.store(0ull, std::memory_order_release);
+        impl_->meta_copy_kernel = {};
+        impl_->meta_copy_ready = false;
+        impl_->meta_fill_kernel = {};
+        impl_->meta_fill_ready = false;
     }
     free_internal_bo(scratch_bo_);
     scratch_bytes_per_wave_ = 0;
@@ -2153,21 +2162,7 @@ NativeSubmitResult NativeComputeRunner::submit_timestamp_write_async(uint64_t ds
     reclaim_deferred_buffers();
 
     uint32_t ring_slot = 0u;
-    auto is_slot_complete = [this](uint64_t seq) {
-        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
-    };
-    auto wait_slot = [this](uint64_t seq, uint64_t rem_ns) {
-        std::string werr;
-        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
-            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
-                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
-                           ? wait_sdma_seqno(seq, rem_ns, werr)
-                           : wait_seqno(seq, rem_ns, werr);
-            }
-        }
-        return wait_seqno(seq, rem_ns, werr);
-    };
-    if (!impl_->ib_ring.acquire_with_backpressure(is_slot_complete, wait_slot, timeout_ns, ring_slot)) {
+    if (!acquire_ib_ring_slot(false, timeout_ns, ring_slot)) {
         res.error = "compute IB ring exhausted for timestamp write";
         return res;
     }
@@ -2306,21 +2301,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
     }
 
     uint32_t ring_slot = 0u;
-    auto is_slot_complete = [this](uint64_t seq) {
-        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
-    };
-    auto wait_slot = [this](uint64_t seq, uint64_t rem_ns) {
-        std::string werr;
-        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
-            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
-                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
-                           ? wait_sdma_seqno(seq, rem_ns, werr)
-                           : wait_seqno(seq, rem_ns, werr);
-            }
-        }
-        return wait_seqno(seq, rem_ns, werr);
-    };
-    if (!impl_->ib_ring.acquire_with_backpressure(is_slot_complete, wait_slot, opts.timeout_ns, ring_slot)) {
+    if (!acquire_ib_ring_slot(false, opts.timeout_ns, ring_slot)) {
         res.error = "compute IB ring exhausted (backpressure timeout)";
         return res;
     }
@@ -2721,7 +2702,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         if (!wait_seqno(submit_out.seqno, opts.timeout_ns, res.error)) {
             return res;
         }
-        (void)impl_->ib_ring.reclaim(is_slot_complete);
+        reclaim_ib_ring_slots();
     }
 
     res.ok = true;
@@ -2807,21 +2788,7 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_copies(
     }
 
     uint32_t ring_slot = 0u;
-    auto is_slot_complete = [this](uint64_t seq) {
-        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
-    };
-    auto wait_slot = [this](uint64_t seq, uint64_t rem_ns) {
-        std::string werr;
-        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
-            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
-                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
-                           ? wait_sdma_seqno(seq, rem_ns, werr)
-                           : wait_seqno(seq, rem_ns, werr);
-            }
-        }
-        return wait_sdma_seqno(seq, rem_ns, werr);
-    };
-    if (!impl_->ib_ring.acquire_with_backpressure(is_slot_complete, wait_slot, timeout_ns, ring_slot)) {
+    if (!acquire_ib_ring_slot(true, timeout_ns, ring_slot)) {
         res.error = "SDMA IB ring exhausted (backpressure timeout)";
         return res;
     }
@@ -2878,6 +2845,9 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_copies(
     int r = ac_drm_cs_submit_raw2(impl_->drm_dev, impl_->ctx_id, 0u, 1u, &chunk, &seqno);
     if (r != 0) {
         impl_->ib_ring.abort(ring_slot);
+        if (!tiled && !linear && gm_native_sdma_errno_should_fallback_compute(r)) {
+            return run_compute_buffer_copies(copies, timeout_ns, async_seq);
+        }
         char msg[128];
         std::snprintf(msg, sizeof(msg), "SDMA ac_drm_cs_submit_raw2 failed: %d", r);
         res.error = msg;
@@ -2891,7 +2861,7 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_copies(
         if (!wait_sdma_seqno(seqno, timeout_ns, res.error)) {
             return res;
         }
-        (void)impl_->ib_ring.reclaim(is_slot_complete);
+        reclaim_ib_ring_slots();
     }
 
     res.ok = true;
@@ -2941,21 +2911,7 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_const_fills(
     }
 
     uint32_t ring_slot = 0u;
-    auto is_slot_complete = [this](uint64_t seq) {
-        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
-    };
-    auto wait_slot = [this](uint64_t seq, uint64_t rem_ns) {
-        std::string werr;
-        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
-            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
-                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
-                           ? wait_sdma_seqno(seq, rem_ns, werr)
-                           : wait_seqno(seq, rem_ns, werr);
-            }
-        }
-        return wait_sdma_seqno(seq, rem_ns, werr);
-    };
-    if (!impl_->ib_ring.acquire_with_backpressure(is_slot_complete, wait_slot, timeout_ns, ring_slot)) {
+    if (!acquire_ib_ring_slot(true, timeout_ns, ring_slot)) {
         res.error = "SDMA IB ring exhausted (backpressure timeout)";
         return res;
     }
@@ -3004,6 +2960,9 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_const_fills(
     int r = ac_drm_cs_submit_raw2(impl_->drm_dev, impl_->ctx_id, 0u, 1u, &chunk, &seqno);
     if (r != 0) {
         impl_->ib_ring.abort(ring_slot);
+        if (gm_native_sdma_errno_should_fallback_compute(r)) {
+            return run_compute_buffer_fills(fills, timeout_ns, async_seq);
+        }
         char msg[128];
         std::snprintf(msg, sizeof(msg), "SDMA const fill ac_drm_cs_submit_raw2 failed: %d", r);
         res.error = msg;
@@ -3018,7 +2977,7 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_const_fills(
         if (!wait_sdma_seqno(seqno, timeout_ns, res.error)) {
             return res;
         }
-        (void)impl_->ib_ring.reclaim(is_slot_complete);
+        reclaim_ib_ring_slots();
     }
 
     res.ok = true;
@@ -3032,81 +2991,186 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_const_fills(
 #endif
 }
 
+bool NativeComputeRunner::acquire_ib_ring_slot(bool for_sdma, uint64_t timeout_ns, uint32_t &out_slot) {
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)for_sdma; (void)timeout_ns; (void)out_slot;
+    return false;
+#else
+    auto is_done = [this](uint64_t seq) {
+        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+    };
+    auto wait_one = [this, for_sdma](uint64_t seq, uint64_t rem_ns) {
+        std::string werr;
+        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
+            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
+                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
+                           ? wait_sdma_seqno(seq, rem_ns, werr)
+                           : wait_seqno(seq, rem_ns, werr);
+            }
+        }
+        return for_sdma ? wait_sdma_seqno(seq, rem_ns, werr) : wait_seqno(seq, rem_ns, werr);
+    };
+    return impl_->ib_ring.acquire_with_backpressure(is_done, wait_one, timeout_ns, out_slot);
+#endif
+}
+
+void NativeComputeRunner::reclaim_ib_ring_slots() {
+#ifdef HAVE_AMDGPU_DARWIN
+    auto is_done = [this](uint64_t seq) {
+        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+    };
+    (void)impl_->ib_ring.reclaim(is_done);
+#endif
+}
+
+NativeSubmitResult NativeComputeRunner::run_compute_const_fills(
+    const std::vector<NativeSdmaFillSpec> &fills,
+    uint64_t timeout_ns) {
+    return run_compute_buffer_fills(fills, timeout_ns, nullptr);
+}
+
+const NativeCompiledKernel *NativeComputeRunner::ensure_internal_meta_copy(std::string &out_error) {
+    if (!impl_) { out_error = "runner unavailable"; return nullptr; }
+    if (impl_->meta_copy_ready) return &impl_->meta_copy_kernel;
+    if (!compile_meta_buffer_copy(impl_->meta_copy_kernel, out_error)) return nullptr;
+    impl_->meta_copy_ready = true;
+    return &impl_->meta_copy_kernel;
+}
+
+const NativeCompiledKernel *NativeComputeRunner::ensure_internal_meta_fill(std::string &out_error) {
+    if (!impl_) { out_error = "runner unavailable"; return nullptr; }
+    if (impl_->meta_fill_ready) return &impl_->meta_fill_kernel;
+    if (!compile_meta_buffer_fill(impl_->meta_fill_kernel, out_error)) return nullptr;
+    impl_->meta_fill_ready = true;
+    return &impl_->meta_fill_kernel;
+}
+
+NativeSubmitResult NativeComputeRunner::run_compute_buffer_copies(
+    const std::vector<NativeSdmaCopySpec> &copies, uint64_t timeout_ns, uint64_t *async_seq) {
+    NativeSubmitResult res;
+    if (!initialized_) { res.error = "runner is not initialized"; return res; }
+    if (copies.empty()) { res.error = "empty compute copy list"; return res; }
+    const NativeCompiledKernel *k = ensure_internal_meta_copy(res.error);
+    if (!k) return res;
+    std::vector<NativeDispatchSpec> specs;
+    specs.reserve(copies.size());
+    for (const auto &c : copies) {
+        if (c.byte_count == 0ull) continue;
+        NativeDispatchSpec sp{};
+        sp.kernel = k;
+        sp.threads[0] = 64u;
+        sp.groups[0] = gm_native_compute_blit_groups_x(c.byte_count);
+        sp.use_raw_user_data = true;
+        sp.raw_num_user_sgprs = 6u;
+        gm_native_compute_blit_pack_copy_sgprs(c.src_va, c.dst_va, c.byte_count, sp.raw_user_data);
+        specs.push_back(sp);
+    }
+    if (specs.empty()) { res.ok = true; res.completed = true; return res; }
+    NativeSubmitOptions opts{};
+    opts.timeout_ns = timeout_ns;
+    opts.force_sync_wait = (async_seq == nullptr);
+    uint64_t cseq = 0ull;
+    res = run_dispatches_async(specs, opts, cseq);
+    res.is_sdma = false;
+    if (res.ok && async_seq) *async_seq = cseq;
+    return res;
+}
+
+NativeSubmitResult NativeComputeRunner::run_compute_buffer_fills(
+    const std::vector<NativeSdmaFillSpec> &fills, uint64_t timeout_ns, uint64_t *async_seq) {
+    NativeSubmitResult res;
+    if (!initialized_) { res.error = "runner is not initialized"; return res; }
+    if (fills.empty()) { res.error = "empty compute fill list"; return res; }
+    const NativeCompiledKernel *k = ensure_internal_meta_fill(res.error);
+    if (!k) return res;
+    std::vector<NativeDispatchSpec> specs;
+    specs.reserve(fills.size());
+    for (const auto &f : fills) {
+        if (f.byte_count == 0ull) continue;
+        NativeDispatchSpec sp{};
+        sp.kernel = k;
+        sp.threads[0] = 64u;
+        sp.groups[0] = gm_native_compute_blit_groups_x(f.byte_count);
+        sp.use_raw_user_data = true;
+        sp.raw_num_user_sgprs = 5u;
+        gm_native_compute_blit_pack_fill_u32_sgprs(f.dst_va, f.byte_count, f.u32_value, sp.raw_user_data);
+        specs.push_back(sp);
+    }
+    if (specs.empty()) { res.ok = true; res.completed = true; return res; }
+    NativeSubmitOptions opts{};
+    opts.timeout_ns = timeout_ns;
+    opts.force_sync_wait = (async_seq == nullptr);
+    uint64_t cseq = 0ull;
+    res = run_dispatches_async(specs, opts, cseq);
+    res.is_sdma = false;
+    if (res.ok && async_seq) *async_seq = cseq;
+    return res;
+}
+
 bool NativeComputeRunner::compile_meta_buffer_copy(NativeCompiledKernel &out_kernel,
                                                    std::string &out_error) {
     out_kernel = {};
-    if (!initialized_) {
-        out_error = "runner is not initialized";
-        return false;
-    }
+    if (!initialized_) { out_error = "runner is not initialized"; return false; }
     gm_meta_compile_options mopts;
     mopts.record_asm = true;
     mopts.record_ir = false;
     gm_aco_compiled_shader compiled = gm_meta_compile_buffer_copy(impl_->rad_info.family, mopts);
-    if (!compiled.ok) {
+    if (!compiled.ok || compiled.code.empty()) {
         out_error = "gm_meta_compile_buffer_copy failed: " + compiled.error;
         return false;
     }
-
-    const size_t code_bytes = compiled.code.size() * sizeof(uint32_t);
-    const uint64_t aligned_off = align_up(code_heap_cursor_, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
-    const uint64_t needed_end = aligned_off + code_bytes + kCodeGuardBytes;
-    if (needed_end > code_heap_bo_.size) {
-        out_error = "VRAM code heap exhausted";
-        return false;
-    }
-
-    auto *dst = static_cast<uint8_t *>(code_heap_bo_.cpu) + aligned_off;
-    std::memcpy(dst, compiled.code.data(), code_bytes);
-    auto *guard = reinterpret_cast<uint32_t *>(dst + code_bytes);
-    for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i)
-        guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
-    cpu_store_fence();
-    code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
-
-    gm_native_shader_rsrc_input_t rsrc_in = {};
-    rsrc_in.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
-    rsrc_in.num_shared_vgprs = compiled.config.num_shared_vgprs;
-    rsrc_in.float_mode = compiled.config.float_mode;
-    rsrc_in.wave_size = compiled.wave_size;
-    rsrc_in.num_user_sgprs = 6u;
-    rsrc_in.lds_bytes = compiled.config.lds_size;
-    rsrc_in.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
-    rsrc_in.exec_size_bytes = compiled.exec_size;
-    rsrc_in.tidig_comp_cnt = 2u;
-    rsrc_in.wgp_mode = compiled.config.wgp_mode;
-    rsrc_in.tgid_x_en = true;
-    rsrc_in.tgid_y_en = true;
-    rsrc_in.tgid_z_en = true;
-    rsrc_in.tg_size_en = false;
-
-    gm_native_shader_rsrc_regs_t regs = {};
-    if (!gm_native_derive_shader_rsrc(&gpu_profile_, &rsrc_in, &regs)) {
-        out_error = "gm_native_derive_shader_rsrc failed for meta_buffer_copy";
-        return false;
-    }
-
-    out_kernel.name = "gm_meta_buffer_copy";
-    out_kernel.code_va = code_heap_bo_.gpu_va + aligned_off;
-    out_kernel.code_size = static_cast<uint32_t>(code_bytes);
-    out_kernel.wave_size = compiled.wave_size;
-    out_kernel.num_vgprs = rsrc_in.num_vgprs;
-    out_kernel.num_sgprs = compiled.config.num_sgprs;
-    out_kernel.rsrc1 = regs.rsrc1;
-    out_kernel.rsrc2 = regs.rsrc2;
-    out_kernel.rsrc3 = regs.rsrc3;
-    out_kernel.num_user_sgprs = 6u;
+    NativeShaderUploadDesc udesc;
+    udesc.name = "gm_meta_buffer_copy";
+    udesc.code = compiled.code.data();
+    udesc.code_dwords = compiled.code.size();
+    udesc.exec_size_bytes = compiled.exec_size;
+    udesc.wave_size = compiled.wave_size ? compiled.wave_size : 64u;
+    udesc.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
+    udesc.num_sgprs = compiled.config.num_sgprs;
+    udesc.num_shared_vgprs = compiled.config.num_shared_vgprs;
+    udesc.float_mode = compiled.config.float_mode;
+    udesc.lds_bytes = compiled.config.lds_size;
+    udesc.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    udesc.wgp_mode = compiled.config.wgp_mode;
+    udesc.num_user_sgprs = 6u;
+    if (!upload_compiled_shader(udesc, out_kernel, out_error)) return false;
     out_kernel.disasm = std::move(compiled.disasm);
     return true;
+}
+
+bool NativeComputeRunner::compile_meta_buffer_fill(NativeCompiledKernel &out_kernel,
+                                                   std::string &out_error) {
+    out_kernel = {};
+    if (!initialized_) { out_error = "runner is not initialized"; return false; }
+    gm_meta_compile_options mopts;
+    mopts.record_asm = false;
+    mopts.record_ir = false;
+    gm_aco_compiled_shader compiled = gm_meta_compile_buffer_fill(impl_->rad_info.family, mopts);
+    if (!compiled.ok || compiled.code.empty()) {
+        out_error = "gm_meta_compile_buffer_fill failed: " + compiled.error;
+        return false;
+    }
+    NativeShaderUploadDesc udesc;
+    udesc.name = "gm_meta_buffer_fill";
+    udesc.code = compiled.code.data();
+    udesc.code_dwords = compiled.code.size();
+    udesc.exec_size_bytes = compiled.exec_size;
+    udesc.wave_size = compiled.wave_size ? compiled.wave_size : 64u;
+    udesc.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
+    udesc.num_sgprs = compiled.config.num_sgprs;
+    udesc.num_shared_vgprs = compiled.config.num_shared_vgprs;
+    udesc.float_mode = compiled.config.float_mode;
+    udesc.lds_bytes = compiled.config.lds_size;
+    udesc.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    udesc.wgp_mode = compiled.config.wgp_mode;
+    udesc.num_user_sgprs = 5u;
+    return upload_compiled_shader(udesc, out_kernel, out_error);
 }
 
 bool NativeComputeRunner::compile_meta_icb_expand(bool draw, NativeCompiledKernel &out_kernel,
                                                   std::string &out_error) {
     out_kernel = {};
-    if (!initialized_) {
-        out_error = "runner is not initialized";
-        return false;
-    }
+    if (!initialized_) { out_error = "runner is not initialized"; return false; }
     gm_meta_compile_options mopts;
     mopts.record_asm = true;
     mopts.record_ir = false;
@@ -3117,64 +3181,26 @@ bool NativeComputeRunner::compile_meta_icb_expand(bool draw, NativeCompiledKerne
         out_error = "ICB expander compile failed: " + compiled.error;
         return false;
     }
-
-    const size_t code_bytes = compiled.code.size() * sizeof(uint32_t);
-    const uint64_t aligned_off = align_up(code_heap_cursor_, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
-    const uint64_t needed_end = aligned_off + code_bytes + kCodeGuardBytes;
-    if (needed_end > code_heap_bo_.size) {
-        out_error = "VRAM code heap exhausted";
-        return false;
-    }
-
-    auto *dst = static_cast<uint8_t *>(code_heap_bo_.cpu) + aligned_off;
-    std::memcpy(dst, compiled.code.data(), code_bytes);
-    auto *guard = reinterpret_cast<uint32_t *>(dst + code_bytes);
-    for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i)
-        guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
-    cpu_store_fence();
-    code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
-
-    const uint32_t user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
-    gm_native_shader_rsrc_input_t rsrc_in = {};
-    rsrc_in.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
-    rsrc_in.num_shared_vgprs = compiled.config.num_shared_vgprs;
-    rsrc_in.float_mode = compiled.config.float_mode;
-    rsrc_in.wave_size = compiled.wave_size ? compiled.wave_size : 64u;
-    rsrc_in.num_user_sgprs = user_sgprs;
-    rsrc_in.lds_bytes = compiled.config.lds_size;
-    rsrc_in.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
-    rsrc_in.exec_size_bytes = compiled.exec_size ? compiled.exec_size
-                                                 : static_cast<uint32_t>(code_bytes);
-    rsrc_in.tidig_comp_cnt = 2u;
-    rsrc_in.wgp_mode = compiled.config.wgp_mode;
-    rsrc_in.tgid_x_en = true;
-    rsrc_in.tgid_y_en = true;
-    rsrc_in.tgid_z_en = true;
-    rsrc_in.tg_size_en = compiled.uses_tg_size_sgpr;
-
-    gm_native_shader_rsrc_regs_t regs = {};
-    if (!gm_native_derive_shader_rsrc(&gpu_profile_, &rsrc_in, &regs)) {
-        out_error = "gm_native_derive_shader_rsrc failed for the ICB expander";
-        return false;
-    }
-
-    out_kernel.name = draw ? "gm_meta_icb_expand_draw" : "gm_meta_icb_expand_compute";
-    out_kernel.code_va = code_heap_bo_.gpu_va + aligned_off;
-    out_kernel.code_size = static_cast<uint32_t>(code_bytes);
-    out_kernel.wave_size = rsrc_in.wave_size;
-    out_kernel.num_vgprs = rsrc_in.num_vgprs;
-    out_kernel.num_sgprs = compiled.config.num_sgprs;
-    out_kernel.spilled_vgprs = compiled.config.spilled_vgprs;
-    out_kernel.spilled_sgprs = compiled.config.spilled_sgprs;
-    out_kernel.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
-    out_kernel.lds_bytes = compiled.config.lds_size;
-    out_kernel.rsrc1 = regs.rsrc1;
-    out_kernel.rsrc2 = regs.rsrc2;
-    out_kernel.rsrc3 = regs.rsrc3;
-    out_kernel.num_user_sgprs = user_sgprs;
-    out_kernel.inline_buffer_mask = compiled.inline_buffer_mask;
-    out_kernel.uses_grid_tiles = compiled.uses_grid_tiles;
-    out_kernel.is_partial_variant = false;
+    NativeShaderUploadDesc udesc;
+    udesc.name = draw ? "gm_meta_icb_expand_draw" : "gm_meta_icb_expand_compute";
+    udesc.code = compiled.code.data();
+    udesc.code_dwords = compiled.code.size();
+    udesc.exec_size_bytes = compiled.exec_size;
+    udesc.wave_size = compiled.wave_size ? compiled.wave_size : 64u;
+    udesc.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
+    udesc.num_sgprs = compiled.config.num_sgprs;
+    udesc.num_shared_vgprs = compiled.config.num_shared_vgprs;
+    udesc.spilled_vgprs = compiled.config.spilled_vgprs;
+    udesc.spilled_sgprs = compiled.config.spilled_sgprs;
+    udesc.float_mode = compiled.config.float_mode;
+    udesc.lds_bytes = compiled.config.lds_size;
+    udesc.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    udesc.wgp_mode = compiled.config.wgp_mode;
+    udesc.num_user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
+    udesc.inline_buffer_mask = compiled.inline_buffer_mask;
+    udesc.uses_tg_size_sgpr = compiled.uses_tg_size_sgpr;
+    udesc.uses_grid_tiles = compiled.uses_grid_tiles;
+    if (!upload_compiled_shader(udesc, out_kernel, out_error)) return false;
     out_kernel.disasm = std::move(compiled.disasm);
     return true;
 }
@@ -3207,21 +3233,7 @@ NativeSubmitResult NativeComputeRunner::submit_meta_copies(
     }
 
     uint32_t ring_slot = 0u;
-    auto is_slot_complete = [this](uint64_t seq) {
-        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
-    };
-    auto wait_slot = [this](uint64_t seq, uint64_t rem_ns) {
-        std::string werr;
-        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
-            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
-                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
-                           ? wait_sdma_seqno(seq, rem_ns, werr)
-                           : wait_seqno(seq, rem_ns, werr);
-            }
-        }
-        return wait_seqno(seq, rem_ns, werr);
-    };
-    if (!impl_->ib_ring.acquire_with_backpressure(is_slot_complete, wait_slot, opts.timeout_ns, ring_slot)) {
+    if (!acquire_ib_ring_slot(false, opts.timeout_ns, ring_slot)) {
         res.error = "compute IB ring exhausted for meta buffer copy";
         return res;
     }
@@ -3351,7 +3363,7 @@ NativeSubmitResult NativeComputeRunner::submit_meta_copies(
     if (!wait_seqno(submit_out.seqno, opts.timeout_ns, res.error)) {
         return res;
     }
-    (void)impl_->ib_ring.reclaim(is_slot_complete);
+    reclaim_ib_ring_slots();
 
     res.ok = true;
     res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
@@ -3397,21 +3409,7 @@ NativeSubmitResult NativeComputeRunner::run_external_compute_ib(
     }
 
     uint32_t ring_slot = 0u;
-    auto is_slot_complete = [this](uint64_t seq) {
-        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
-    };
-    auto wait_slot = [this](uint64_t seq, uint64_t rem_ns) {
-        std::string werr;
-        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
-            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
-                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
-                           ? wait_sdma_seqno(seq, rem_ns, werr)
-                           : wait_seqno(seq, rem_ns, werr);
-            }
-        }
-        return wait_seqno(seq, rem_ns, werr);
-    };
-    if (!impl_->ib_ring.acquire_with_backpressure(is_slot_complete, wait_slot, timeout_ns, ring_slot)) {
+    if (!acquire_ib_ring_slot(false, timeout_ns, ring_slot)) {
         res.error = "compute IB ring exhausted for external IB";
         return res;
     }
@@ -3482,7 +3480,7 @@ NativeSubmitResult NativeComputeRunner::run_external_compute_ib(
         if (!wait_seqno(submit_out.seqno, timeout_ns, res.error)) {
             return res;
         }
-        (void)impl_->ib_ring.reclaim(is_slot_complete);
+        reclaim_ib_ring_slots();
     }
 
     res.ok = true;

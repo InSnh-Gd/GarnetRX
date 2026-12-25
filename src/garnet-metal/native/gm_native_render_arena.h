@@ -118,7 +118,7 @@ struct RenderArenaOps {
 
 class RenderStageArena {
 public:
-    static constexpr uint64_t kDefaultChunkBytes = 512ull * 1024ull;
+    static constexpr uint64_t kDefaultChunkBytes = 64ull * 1024ull;
     static constexpr size_t   kPreReservedChunks = 16u;
 
     RenderStageArena() { chunks_.reserve(kPreReservedChunks); }
@@ -194,6 +194,13 @@ public:
         }
         chunks_.clear();
         active_idx_ = 0u;
+    }
+
+    void trim_to_first_chunk() {
+        if (chunks_.size() > 1u) {
+            chunks_.resize(1u);
+        }
+        reset_cursor();
     }
 
     size_t chunk_count() const { return chunks_.size(); }
@@ -572,6 +579,7 @@ template <typename BoType>
 class AsyncRenderArenaLeasePool {
 public:
     using Lease = AsyncRenderArenaLease<BoType>;
+    static constexpr size_t kMaxIdleLeases = 16u;
 
     std::shared_ptr<Lease> acquire() {
         std::shared_ptr<Lease> lease;
@@ -586,6 +594,43 @@ public:
         lease->quarantined = false;
         ++in_flight_count_;
         return lease;
+    }
+
+    template <typename FreeFn>
+    void release(std::shared_ptr<Lease> &lease, bool confirmed_retired, FreeFn &&free_bo) {
+        if (!lease || !lease->in_flight) {
+            return;
+        }
+        lease->in_flight = false;
+        if (in_flight_count_ > 0u) {
+            --in_flight_count_;
+        }
+        if (confirmed_retired) {
+            /* Trim any multi-chunk burst down to the primary chunk so one large pass
+             * does not permanently pin extra BOs on an idle lease. */
+            if (lease->bos.size() > 1u) {
+                for (size_t i = 1u; i < lease->bos.size(); ++i) {
+                    free_bo(lease->bos[i]);
+                }
+                lease->bos.resize(1u);
+                lease->arena.trim_to_first_chunk();
+            } else {
+                lease->arena.reset_cursor();
+            }
+            if (idle_.size() >= kMaxIdleLeases) {
+                for (auto &bo : lease->bos) {
+                    free_bo(bo);
+                }
+                lease->bos.clear();
+                lease->arena.destroy({});
+                lease.reset();
+            } else {
+                idle_.push_back(std::move(lease));
+            }
+        } else {
+            lease->quarantined = true;
+            quarantined_.push_back(std::move(lease));
+        }
     }
 
     void release(std::shared_ptr<Lease> &lease, bool confirmed_retired) {

@@ -1754,8 +1754,13 @@ static int test_radv_gfx12_sx_hisz_db_override_parity() {
     CHECK(dc == 5u && eps == 0u && opt == 0u);
     gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_A8_UNORM, &dc, &eps, &opt);
     CHECK(dc == 5u && eps == 6u && opt == 1u);
+    /* RGB10A2/BGR10A2: compiler exports SPI_SHADER_32_ABGR (not FP16/INT16), so SX must stay NO_CONVERSION (0). */
     gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_RGB10A2_UNORM, &dc, &eps, &opt);
-    CHECK(dc == 4u && eps == 2u && opt == 0u);
+    CHECK(dc == 0u && eps == 0u && opt == 0u);
+    gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_BGR10A2_UNORM, &dc, &eps, &opt);
+    CHECK(dc == 0u && eps == 0u && opt == 0u);
+    gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_RGBA16_FLOAT, &dc, &eps, &opt);
+    CHECK(dc == 0u && eps == 0u && opt == 0u);
     gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_R32_FLOAT, &dc, &eps, &opt);
     CHECK(dc == 1u && eps == 0u && opt == 2u);
     gm_native_gfx_sx_mrt_params(static_cast<gm_native_gfx_format_t>(65u) /* RG16Float */, &dc, &eps, &opt);
@@ -1780,6 +1785,46 @@ static int test_radv_gfx12_sx_hisz_db_override_parity() {
           (GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ | GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_VALID));
     ds.front_stencil.depth_fail_op = GM_NATIVE_STENCIL_REPLACE;
     CHECK(gm_native_gfx_db_render_override(true, &ds) == GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ);
+
+    /* 4. set_color_targets must NEVER overwrite RGBA16Float/RGBA32Float/BGR10A2 MRT0 with SX_RT_EXPORT_32_R (1);
+     *    only depth-only passes (!any_enabled) use the SX_RT_EXPORT_32_R fallback. */
+    auto check_sx_downconvert = [](const gm_native_gfx_color_target_t *rts, uint32_t cnt,
+                                   uint32_t expect_dc, uint32_t expect_eps) -> bool {
+        uint32_t ib[256] = {};
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 0u);
+        if (!gm_native_gfx_ib_chain_add_chunk(&chain, ib, 0x100000000ull, 256u))
+            return false;
+        gm_native_gfx_encoder_t enc;
+        gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+        if (!gm_native_gfx_encoder_set_color_targets(&enc, rts, cnt))
+            return false;
+        if (!gm_native_gfx_ib_chain_finalize(&chain, false))
+            return false;
+        gm_native_gfx_ib_oracle_t oracle;
+        if (!gm_native_oracle_parse_chain(&oracle, &chain))
+            return false;
+        uint32_t got_dc = 0xDEADBEEFu, got_eps = 0xDEADBEEFu;
+        return gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028754_SX_PS_DOWNCONVERT, &got_dc) &&
+               gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028758_SX_BLEND_OPT_EPSILON, &got_eps) &&
+               got_dc == expect_dc && got_eps == expect_eps;
+    };
+    gm_native_gfx_color_target_t rt16f = {};
+    rt16f.enabled = true;
+    rt16f.format = GM_NATIVE_FMT_RGBA16_FLOAT;
+    rt16f.gpu_va = 0x100000ull;
+    rt16f.width = 64u; rt16f.height = 64u; rt16f.depth = 1u; rt16f.sample_count = 1u;
+    CHECK(check_sx_downconvert(&rt16f, 1u, 0u, 0u));
+
+    gm_native_gfx_color_target_t rt32f = rt16f;
+    rt32f.format = GM_NATIVE_FMT_RGBA32_FLOAT;
+    CHECK(check_sx_downconvert(&rt32f, 1u, 0u, 0u));
+
+    gm_native_gfx_color_target_t rt10 = rt16f;
+    rt10.format = GM_NATIVE_FMT_BGR10A2_UNORM;
+    CHECK(check_sx_downconvert(&rt10, 1u, 0u, 0u));
+
+    CHECK(check_sx_downconvert(nullptr, 0u, 1u, 0u)); /* depth-only fallback */
     return 0;
 }
 
