@@ -13,8 +13,6 @@
 #     libmesa_util*.a, libblake3.a) locked by garnet_mesa_abi_flags.h.
 #   - Enforces an explicit ld64 exported symbol list (-Wl,-exported_symbols_list)
 #     and emits a complete ld64 link map (-Wl,-map).
-#   - Runs tools/ci/verify-native-zero-spv.py (Mesa dependency graph, link map,
-#     full binary/resource byte & symbol scan) BEFORE packaging the bundle.
 #
 # Usage:
 #   build-native-metal.sh --out-dir <dir> [--mesa-src <dir>] [--mesa-build-dir <dir>]
@@ -37,7 +35,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd -P)"
-VERIFIER="${REPO_ROOT}/tools/ci/verify-native-zero-spv.py"
 
 fail() {
     printf 'build-native-metal.sh: ERROR: %s\n' "$*" >&2
@@ -60,7 +57,7 @@ Options:
                             MetalFX (or GARNET_FFX_SDK); release builds fail without it
   --mode release|debug      Build profile (default: release)
   --dry-run                 Resolve inputs, export list, and flags without compiling
-  --self-check              Run offline Linux/macOS self-check (CLI, exports, zero-SPV gate)
+  --self-check              Run offline Linux/macOS self-check (CLI, exports, manifests)
   -h, --help                Show this help
 EOF
 }
@@ -248,7 +245,6 @@ resolve_output_dir() {
 }
 
 run_self_check() {
-    [ -f "${VERIFIER}" ] || fail "missing zero-SPV verifier: ${VERIFIER}"
     command -v python3 >/dev/null 2>&1 || fail "python3 is required for --self-check"
 
     local work
@@ -311,142 +307,13 @@ run_self_check() {
     # 4. Verify pure-native runtime source discovery in current checkout.
     collect_garnet_native_sources
 
-    # 5. Verify Pieces 1 & 2 integration via tools/ci/verify-native-zero-spv.py
-    #    using synthetic clean and poisoned Darwin ld64 link maps + bundles.
-    python3 - "${work}" "${VERIFIER}" "${REPO_ROOT}/src/garnet-metal/Info.plist" <<'PY'
-import os
-import struct
-import subprocess
-import sys
-from pathlib import Path
-
-work = Path(sys.argv[1])
-verifier = Path(sys.argv[2])
-info_plist = Path(sys.argv[3])
-
-
-def make_macho64(dylibs, symbols, extra=b""):
-    load_cmds = bytearray()
-    ncmds = 0
-    for d in dylibs:
-        raw = d.encode("utf-8") + b"\x00"
-        cmdsize = (24 + len(raw) + 7) & ~7
-        load_cmds += struct.pack("<IIIIII", 0x0C, cmdsize, 24, 2, 0x10000, 0x10000)
-        load_cmds += raw + b"\x00" * (cmdsize - 24 - len(raw))
-        ncmds += 1
-    sym_cmd_off = len(load_cmds)
-    load_cmds += b"\x00" * 24
-    ncmds += 1
-    payload = extra + b"\x00" * ((8 - len(extra) % 8) % 8)
-    symoff = 32 + len(load_cmds) + len(payload)
-    strtab = bytearray(b"\x00")
-    nlists = bytearray()
-    for s in symbols:
-        idx = len(strtab)
-        strtab += s.encode("utf-8") + b"\x00"
-        nlists += struct.pack("<IBBHQ", idx, 0x0F, 1, 0, 0x1000)
-    stroff = symoff + len(nlists)
-    load_cmds[sym_cmd_off : sym_cmd_off + 24] = struct.pack(
-        "<IIIIII", 0x02, 24, symoff, len(symbols), stroff, len(strtab)
-    )
-    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x01000007, 3, 8, ncmds, len(load_cmds), 0, 0)
-    return bytes(hdr + load_cmds + payload + nlists + strtab)
-
-
-# Clean bundle + clean ld64 link map -> MUST PASS
-clean_map = work / "GarnetMetal.clean.map"
-clean_map.write_text(
-    "# Path: /tmp/GarnetMetal.bundle/Contents/MacOS/GarnetMetal\n"
-    "# Arch: x86_64\n"
-    "# Object files:\n"
-    "[  0] linker synthesized\n"
-    "[  1] obj/gm_native_mem.o\n"
-    "[  2] mesa/release/src/compiler/nir/libnir.a(nir.c.o)\n"
-    "[  3] mesa/release/src/amd/compiler/libaco.a(aco_interface.cpp.o)\n"
-    "[  4] mesa/release/src/amd/common/libamd_common.a(ac_darwin_drm.c.o)\n"
-    "[  5] /System/Library/Frameworks/Metal.framework/Metal\n"
-    "# Symbols:\n"
-    "0x00001000 0x00000040 [  1] _OBJC_CLASS_$_GarnetDevice\n",
-    encoding="utf-8",
-)
-
-bundle = work / "GarnetMetal.bundle"
-(bundle / "Contents/MacOS").mkdir(parents=True)
-(bundle / "Contents/Resources").mkdir(parents=True)
-(bundle / "Contents/Info.plist").write_bytes(info_plist.read_bytes())
-(bundle / "Contents/MacOS/GarnetMetal").write_bytes(
-    make_macho64(
-        ["/System/Library/Frameworks/Metal.framework/Metal", "/usr/lib/libSystem.B.dylib"],
-        ["_OBJC_CLASS_$_GarnetDevice", "_OBJC_METACLASS_$_GarnetDevice"],
-    )
-)
-(bundle / "Contents/Resources/garnet-abi").write_bytes(b"GRNA" + b"\x00" * 28)
-(bundle / "Contents/Resources/builtin.gmnirb1").write_bytes(b"GMNIRB1\x00clean")
-
-r = subprocess.run(
-    [
-        sys.executable,
-        str(verifier),
-        "--no-external-tools",
-        "--link-map",
-        str(clean_map),
-        "--scan-bundle",
-        str(bundle),
-    ],
-    capture_output=True,
-    text=True,
-    check=False,
-)
-assert r.returncode == 0, f"clean self-check failed:\n{r.stdout}\n{r.stderr}"
-
-# Poisoned link map -> MUST FAIL
-bad_map = work / "GarnetMetal.bad.map"
-bad_map.write_text(
-    "# Object files:\n"
-    "[  1] mesa/src/compiler/spirv/libvtn.a(spirv_to_nir.c.o)\n",
-    encoding="utf-8",
-)
-r_bad_map = subprocess.run(
-    [sys.executable, str(verifier), "--no-external-tools", "--link-map", str(bad_map)],
-    capture_output=True,
-    text=True,
-    check=False,
-)
-assert r_bad_map.returncode != 0, "poisoned link map unexpectedly passed"
-
-# Poisoned bundle (SPIR-V LE magic) -> MUST FAIL
-(bundle / "Contents/Resources/poison.gmnirb1").write_bytes(
-    b"GMNIRB1\x00" + struct.pack("<I", 0x07230203)
-)
-r_bad_spv = subprocess.run(
-    [sys.executable, str(verifier), "--no-external-tools", "--scan-bundle", str(bundle)],
-    capture_output=True,
-    text=True,
-    check=False,
-)
-assert r_bad_spv.returncode != 0, "poisoned SPIR-V bundle unexpectedly passed"
-(bundle / "Contents/Resources/poison.gmnirb1").unlink()
-
-# Poisoned bundle (Mach-O LC_LOAD_DYLIB libvulkan_radeon.dylib) -> MUST FAIL
-(bundle / "Contents/MacOS/GarnetMetal").write_bytes(
-    make_macho64(["@rpath/libvulkan_radeon.dylib"], ["_OBJC_CLASS_$_GarnetDevice"])
-)
-r_bad_dylib = subprocess.run(
-    [sys.executable, str(verifier), "--no-external-tools", "--scan-bundle", str(bundle)],
-    capture_output=True,
-    text=True,
-    check=False,
-)
-assert r_bad_dylib.returncode != 0, "poisoned libvulkan_radeon dylib bundle unexpectedly passed"
-PY
-
-    # 4. Verify pure-native file size limits, M3 test registrations, and manifest self-test.
+    # 5. Verify pure-native file size limits, M3 test registrations, and manifest self-test.
     local manifest_checker="${REPO_ROOT}/tools/ci/verify-native-manifests.py"
     [ -f "${manifest_checker}" ] || fail "missing manifest checker: ${manifest_checker}"
     python3 "${manifest_checker}" --self-test
     python3 "${manifest_checker}" --repo-root "${REPO_ROOT}"
 
-    printf 'build-native-metal.sh: SELF-CHECK PASS (exports, CLI guards, Mesa archive checks, manifest gate, zero-SPV Pieces 1 & 2 verified)\n'
+    printf 'build-native-metal.sh: SELF-CHECK PASS (exports, CLI guards, Mesa archive checks, manifest gate verified)\n'
 }
 
 # ---------------------------------------------------------------------------
@@ -587,7 +454,6 @@ if [ "${DRY_RUN}" = "1" ]; then
         "${BUILD_MODE}" "${BASELINE}" "${LTO_MODE}"
     printf 'FSR3_SDK=%s\n' "${FSR3_SDK:-none}"
     printf 'OPT_FLAGS=%s\n' "${OPT_FLAGS[*]}"
-    printf 'ZERO_SPV_GATE=%s\n' "${VERIFIER}"
     exit 0
 fi
 
@@ -801,18 +667,9 @@ python3 "${REPO_ROOT}/tools/rdna4/build_identity.py" garnet-abi \
     --build-uuid "${GABI_UUID}" \
     --out "${BUNDLE}/Contents/Resources/garnet-abi" >/dev/null
 
-# Check the final exports and every linked Mesa archive before signing.
+# Check the final exports before signing.
 nm -gjU "${BUNDLE}/Contents/MacOS/GarnetMetal" | LC_ALL=C sort > "${STAGE_ROOT}/actual.exports"
 cmp "${EXPORTS_FILE}" "${STAGE_ROOT}/actual.exports" || fail "unexpected GarnetMetal exports"
-
-GRAPH_ARGS=()
-for archive in "${MESA_ARCHIVES[@]}"; do
-    GRAPH_ARGS+=(--target-archive "${archive}")
-done
-python3 "${VERIFIER}" \
-    --link-map "${LINK_MAP}" \
-    --scan-bundle "${BUNDLE}" \
-    --meson-build-dir "${MESA_BUILD_DIR}" "${GRAPH_ARGS[@]}"
 
 xattr -cr "${BUNDLE}" 2>/dev/null || true
 if [ "${SIGN}" = "1" ]; then

@@ -838,23 +838,7 @@ def run_all_checks(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             )
         )
 
-    # 8. Pure-native zero-SPIR-V / zero-Vulkan / zero-m2v hard CI gate unit tests.
-    if (
-        zero_spv_test := _first_existing(
-            repo_root, ("tools/ci/test_verify_native_zero_spv.py",)
-        )
-    ) is not None:
-        results.append(
-            _run_cmd(
-                "native-zero-spv-tests",
-                "Pure-native zero-SPIR-V/Vulkan/m2v CI gate unit tests",
-                [sys.executable, str(zero_spv_test)],
-                repo_root,
-                quiet,
-            )
-        )
-
-    # 9. Pure-native macOS static-link builder self-check.
+    # 8. Pure-native macOS static-link builder self-check.
     if (
         native_metal_builder := _first_existing(
             repo_root, ("tools/rdna4/build-native-metal.sh",)

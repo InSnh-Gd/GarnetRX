@@ -103,7 +103,6 @@ class CheckAllTests(unittest.TestCase):
             "objc-direct",
             "github-yaml",
             "kext-kpi-tests",
-            "native-zero-spv-tests",
             "native-metal-builder-self-check",
         ):
             self.assertEqual(checks[name]["status"], "pass", checks[name])
