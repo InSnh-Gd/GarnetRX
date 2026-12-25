@@ -307,11 +307,12 @@ using gm::native::render_detail::StageBindSlot;
 
 namespace gm::native::render_detail {
 
-/* Stack-inline pointer dedup set (0 heap allocs for <= 16 distinct sampled surfaces per pass). */
-template <typename T, size_t InlineCap = 16u>
+/* Stack-inline pointer dedup set (0 heap allocs for <= 16 distinct sampled surfaces per pass).
+ * Stores raw const void * so SmallInlineVec's trivially-copyable static_assert holds under -fobjc-arc. */
+template <size_t InlineCap = 16u>
 struct InlinePtrDedupSet {
-    gm::native::SmallInlineVec<T *, InlineCap> items;
-    bool insert(T *ptr) {
+    gm::native::SmallInlineVec<const void *, InlineCap> items;
+    bool insert(const void *ptr) {
         for (size_t i = 0u; i < items.size(); ++i) {
             if (items[i] == ptr) return false;
         }
@@ -336,7 +337,7 @@ inline void sync_sampled_render_surfaces(
     const RenderEncoderPools &pools,
     const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
     bool &ioAccelNeedsGl2Inv) {
-    InlinePtrDedupSet<GarnetNativeTexture, 16u> syncedRoots;
+    InlinePtrDedupSet<16u> syncedRoots;
     auto syncSlice = [&](gm::native::RenderSliceRange rng) {
         const uint32_t tc = pools.texPool.slice_count(rng);
         const auto *tp = pools.texPool.slice_data(rng);
@@ -344,7 +345,7 @@ inline void sync_sampled_render_surfaces(
             GarnetNativeTexture *stex = tp[ti].second;
             if (!stex) continue;
             GarnetNativeTexture *root = [stex gmRootTexture] ?: stex;
-            if (!syncedRoots.insert(root)) continue;
+            if (!syncedRoots.insert((__bridge const void *)root)) continue;
             if ([stex gmHasIoSurface]) {
                 if (submitCtx.on_iosurface_use) submitCtx.on_iosurface_use(stex, false);
                 [stex gmBeginIoSurfaceUse:NO overwrite:NO];

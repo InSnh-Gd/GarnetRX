@@ -2029,8 +2029,10 @@ static const void *gm_resource_root(id obj) {
         return failure;
     }
 
-    /* Track same-CB IOSurface writers by (iosurface_id, plane) inline (0 heap allocs for <= 8). */
-    gm::native::SmallInlineVec<std::pair<uint64_t, GarnetNativeTexture *>, 8u> cbWrittenIoSurfaceByKey;
+    /* Track same-CB IOSurface writers by (iosurface_id, plane) inline (0 heap allocs for <= 8).
+     * Store bridged const void * so SmallInlineVec's trivially-copyable static_assert holds under
+     * -fobjc-arc (every writer is retained by retainObj(tex) for the life of this CB). */
+    gm::native::SmallInlineVec<std::pair<uint64_t, const void *>, 8u> cbWrittenIoSurfaceByKey;
     auto syncIoSurfaceAlias = [&](GarnetNativeTexture *tex, bool isWrite) {
         if (!tex) return;
         const uint64_t key = [tex gmIoSurfaceAliasKey];
@@ -2040,26 +2042,29 @@ static const void *gm_resource_root(id obj) {
         for (size_t i = 0u; i < cbWrittenIoSurfaceByKey.size(); ++i) {
             if (cbWrittenIoSurfaceByKey[i].first == key) { foundIdx = i; break; }
         }
-        if (foundIdx < cbWrittenIoSurfaceByKey.size() && cbWrittenIoSurfaceByKey[foundIdx].second &&
-            [cbWrittenIoSurfaceByKey[foundIdx].second gmRootTexture] != root) {
-            GarnetNativeTexture *writer = cbWrittenIoSurfaceByKey[foundIdx].second;
+        GarnetNativeTexture *prevWriter =
+            (foundIdx < cbWrittenIoSurfaceByKey.size() && cbWrittenIoSurfaceByKey[foundIdx].second)
+                ? (__bridge GarnetNativeTexture *)cbWrittenIoSurfaceByKey[foundIdx].second
+                : nil;
+        if (prevWriter && [prevWriter gmRootTexture] != root) {
             if (NSError *werr = flushPendingTicketsNow()) {
                 [self gmRecordEncodeError:werr];
             } else {
                 /* flushPendingTicketsNow() already published all RenderPass and queued Compute/Blit
                  * writers; only publish directly if writer remained un-flushed in outPending. */
                 auto &written = outPending.iosurfaceWriteSyncTextures;
-                auto wit = std::find(written.begin(), written.end(), writer);
+                auto wit = std::find(written.begin(), written.end(), prevWriter);
                 if (wit != written.end()) {
-                    (void)[writer gmSyncToIoSurfaceWithError:nil];
+                    (void)[prevWriter gmSyncToIoSurfaceWithError:nil];
                     written.erase(wit);
                 }
             }
-            cbWrittenIoSurfaceByKey[foundIdx].second = nil;
+            cbWrittenIoSurfaceByKey[foundIdx].second = nullptr;
         }
         if (isWrite) {
-            if (foundIdx < cbWrittenIoSurfaceByKey.size()) cbWrittenIoSurfaceByKey[foundIdx].second = tex;
-            else cbWrittenIoSurfaceByKey.push_back({key, tex});
+            const void *rawTex = (__bridge const void *)tex;
+            if (foundIdx < cbWrittenIoSurfaceByKey.size()) cbWrittenIoSurfaceByKey[foundIdx].second = rawTex;
+            else cbWrittenIoSurfaceByKey.push_back({key, rawTex});
         }
     };
 
