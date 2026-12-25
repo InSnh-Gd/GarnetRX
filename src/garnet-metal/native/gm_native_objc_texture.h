@@ -197,6 +197,7 @@ __attribute__((visibility("hidden")))
 - (void)gmBeginRepitchWrite:(BOOL)overwrite;
 - (void)gmAbandonRepitchWrite;
 - (void)gmSyncToParentBuffer;
+- (void)gmFlushRepitchToParentBuffer;
 
 @end
 

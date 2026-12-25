@@ -1898,10 +1898,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 #endif
             return nil;
         }];
-    } else if (needsHostSync && syncTex && ([syncTex gmIsRepitchedShadow] || [syncTex gmHasIoSurface])) {
+    } else if (needsHostSync && syncTex) {
         [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-            if ([syncTex gmIsRepitchedShadow]) [syncTex gmSyncToParentBuffer];
+            if ([syncTex gmIsRepitchedShadow]) [syncTex gmFlushRepitchToParentBuffer];
             if ([syncTex gmHasIoSurface]) (void)[syncTex gmSyncToIoSurfaceWithError:nil];
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_mfence();
+#else
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
             return nil;
         }];
     }
@@ -1937,10 +1942,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         return;
     }
     GarnetNativeTexture *syncTex = isTex ? static_cast<GarnetNativeTexture *>(texture) : nil;
-    if (needsHostSync && syncTex && ([syncTex gmIsRepitchedShadow] || [syncTex gmHasIoSurface])) {
+    if (needsHostSync && syncTex) {
         [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-            if ([syncTex gmIsRepitchedShadow]) [syncTex gmSyncToParentBuffer];
+            if ([syncTex gmIsRepitchedShadow]) [syncTex gmFlushRepitchToParentBuffer];
             if ([syncTex gmHasIoSurface]) (void)[syncTex gmSyncToIoSurfaceWithError:nil];
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_mfence();
+#else
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
             return nil;
         }];
     }

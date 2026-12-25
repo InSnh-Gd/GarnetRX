@@ -1522,7 +1522,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         root->_repitchCV.notify_all();
     }
 }
-- (void)gmSyncToParentBuffer {
+- (void)gmFlushRepitchToParentBuffer {
     GarnetNativeTexture *root = [self gmRootTexture];
     if (!root->_isRepitchedShadow || !root->_parentBuffer || !root->_bo.cpu ||
         root->_linearLayout.mips.empty()) {
@@ -1544,6 +1544,15 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             }
         }
     }
+}
+- (void)gmSyncToParentBuffer {
+    GarnetNativeTexture *root = [self gmRootTexture];
+    if (!root->_isRepitchedShadow || !root->_parentBuffer || !root->_bo.cpu ||
+        root->_linearLayout.mips.empty()) {
+        return;
+    }
+    [root gmFlushRepitchToParentBuffer];
+    std::lock_guard<std::mutex> lock(root->_repitchMu);
     if (root->_repitchWrites > 0u && --root->_repitchWrites == 0u) {
         root->_repitchCV.notify_all();
     }
@@ -1796,7 +1805,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     GarnetNativeTexture *root = [self gmRootTexture];
     if (!root->_hasIoSurface || root->_isIoSurfaceHostImport) return;
     if (root->_isIoAccelVram) {
-        (void)[root gmSyncIoAccelSeedWithSkipPageon:overwrite forWrite:write error:nil];
+        if (![root gmSyncIoAccelSeedWithSkipPageon:overwrite forWrite:write error:nil]) {
+            std::lock_guard<std::mutex> lock(root->_ioAccelStateMu);
+            root->_ioAccelState.needs_gl2_inv = true;
+        }
         return;
     }
     std::unique_lock<std::mutex> lock(root->_iosMirrorMu);
@@ -1989,10 +2001,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if (!pixelBytes || [self gmIsReadOnly]) {
         return;
     }
-    if ([self gmIsIoAccelVram]) {
-        if (level == 0 && slice == 0 && region.size.depth == 1)
-            [self gmCopyRegion:region bytes:static_cast<uint8_t *>(const_cast<void *>(pixelBytes))
-                   bytesPerRow:bytesPerRow toSurface:YES];
+    if ([self gmIsIoAccelVram] && level == 0 && slice == 0 && region.size.depth == 1) {
+        [self gmCopyRegion:region bytes:static_cast<uint8_t *>(const_cast<void *>(pixelBytes))
+               bytesPerRow:bytesPerRow toSurface:YES];
         return;
     }
     gm::native::mtl::TexRegionInput ri;
@@ -2062,11 +2073,14 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             rq.tex_has_dcc = _surfaceLayout.gfx12_dcc_enabled;
             const auto routePlan = gm::native::hybrid::plan_buf_tex_blit_route(
                 rq, _desc.is_depth, _desc.is_stencil, 1u);
+            bool syncOk = true;
             if ([self gmIsIoAccelVram]) {
-                (void)[self gmSyncIoAccelSeedWithSkipPageon:NO forWrite:YES error:nil];
+                syncOk = [self gmSyncIoAccelSeedWithSkipPageon:NO forWrite:YES error:nil] != NO;
             }
             bool copied = false;
-            if (routePlan.route == gm::native::hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow &&
+            if (!syncOk) {
+                copied = false;
+            } else if (routePlan.route == gm::native::hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow &&
                 routePlan.tiled.valid()) {
                 std::lock_guard<std::mutex> runLock(_core->runnerMutex);
                 if (_core->runner) {
@@ -2121,7 +2135,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         [self gmSyncToIoSurfaceWithError:nil];
     }
     if ([self gmIsRepitchedShadow]) {
-        [self gmSyncToParentBuffer];
+        [self gmFlushRepitchToParentBuffer];
     }
 }
 
@@ -2146,9 +2160,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if (!pixelBytes) {
         return;
     }
-    if ([self gmIsIoAccelVram]) {
-        if (level == 0 && slice == 0 && region.size.depth == 1)
-            [self gmCopyRegion:region bytes:static_cast<uint8_t *>(pixelBytes) bytesPerRow:bytesPerRow toSurface:NO];
+    if ([self gmIsIoAccelVram] && level == 0 && slice == 0 && region.size.depth == 1) {
+        [self gmCopyRegion:region bytes:static_cast<uint8_t *>(pixelBytes) bytesPerRow:bytesPerRow toSurface:NO];
         return;
     }
     if (!_desc.prefer_linear && _surfaceLayout.valid && !_surfaceLayout.is_linear) {

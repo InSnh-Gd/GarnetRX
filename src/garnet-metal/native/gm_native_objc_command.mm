@@ -1901,7 +1901,7 @@ static const void *gm_resource_root(id obj) {
                 return gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"%s GFX wait failed: %s", label, gerr.c_str()]);
             }
-            if (plan.gfx_comp_cpu_seq != 0ull && !gfx->wait_seqno(plan.gfx_comp_cpu_seq, outPending.timeoutNS, gerr)) {
+            if (plan.gfx_comp_cpu_seq != 0ull && !gfx->wait_comp_seqno(plan.gfx_comp_cpu_seq, outPending.timeoutNS, gerr)) {
                 return gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"%s GFX gang wait failed: %s", label, gerr.c_str()]);
             }
@@ -1914,6 +1914,10 @@ static const void *gm_resource_root(id obj) {
 
     auto poisonAllRemaining = [&](size_t idx, NSError *err) {
         NSString *reason = err.localizedDescription ?: @"prior batch failed";
+        for (GarnetNativeTexture *tex : outPending.iosurfaceWriteSyncTextures) [tex gmAbandonIoSurfaceWrite];
+        for (GarnetNativeTexture *tex : outPending.repitchedWriteSyncTextures) [tex gmAbandonRepitchWrite];
+        outPending.iosurfaceWriteSyncTextures.clear();
+        outPending.repitchedWriteSyncTextures.clear();
         for (GarnetNativeEvent *ev : outPending.kernelSignaledEvents) {
             if (ev) [ev gmPoisonWithReason:reason];
         }
@@ -1956,6 +1960,7 @@ static const void *gm_resource_root(id obj) {
         outPending.hostSignalEvents.clear();
         outPending.hostSignalFences.clear();
         outPending.iosurfaceWriteSyncTextures.clear();
+        outPending.repitchedWriteSyncTextures.clear();
         return werr;
     };
 
@@ -2028,10 +2033,18 @@ static const void *gm_resource_root(id obj) {
         auto it = cbWrittenIoSurfaceByKey.find(key);
         if (it != cbWrittenIoSurfaceByKey.end() && it->second && [it->second gmRootTexture] != root) {
             GarnetNativeTexture *writer = it->second;
-            (void)flushPendingTicketsNow();
-            (void)[writer gmSyncToIoSurfaceWithError:nil];
-            auto &written = outPending.iosurfaceWriteSyncTextures;
-            written.erase(std::remove(written.begin(), written.end(), writer), written.end());
+            if (NSError *werr = flushPendingTicketsNow()) {
+                [self gmRecordEncodeError:werr];
+            } else {
+                /* flushPendingTicketsNow() already published all RenderPass and queued Compute/Blit
+                 * writers; only publish directly if writer remained un-flushed in outPending. */
+                auto &written = outPending.iosurfaceWriteSyncTextures;
+                auto wit = std::find(written.begin(), written.end(), writer);
+                if (wit != written.end()) {
+                    (void)[writer gmSyncToIoSurfaceWithError:nil];
+                    written.erase(wit);
+                }
+            }
             cbWrittenIoSurfaceByKey.erase(it);
         }
         if (isWrite) {
@@ -2046,8 +2059,8 @@ static const void *gm_resource_root(id obj) {
         auto &written = outPending.iosurfaceWriteSyncTextures;
         const bool firstWrite = isWrite && std::find(written.begin(), written.end(), tex) == written.end();
         if ([tex gmIsIoAccelVram]) {
-            (void)[tex gmSyncIoAccelSeedWithSkipPageon:NO forWrite:(isWrite ? YES : NO) error:nil];
-            if ([tex gmConsumeIoAccelNeedsGl2Inv]) {
+            const BOOL synced = [tex gmSyncIoAccelSeedWithSkipPageon:NO forWrite:(isWrite ? YES : NO) error:nil];
+            if (!synced || [tex gmConsumeIoAccelNeedsGl2Inv]) {
                 opts.skip_start_barrier = false;
             }
         } else if ([tex gmIsIoSurfaceHostImport]) {
