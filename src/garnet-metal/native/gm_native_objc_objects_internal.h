@@ -234,8 +234,7 @@ inline void attach_external_iosurface_fence_wait(
     std::string ierr;
     if (!extEv->import_shared(tlOps, token, ierr)) return;
     extEv->set_ro_page(tlRoPage);
-    uint64_t curVal = 0ull;
-    if (extEv->query(curVal) && curVal >= fenceVal) return;
+    if (extEv->is_satisfied(fenceVal)) return;
     if (allowGpuWait && hasKernelTimelineDag && outWaits.size() < gm::native::kTimelineMaxDeps) {
         importedPool.push_back(extEv);
         outWaits.push_back({extEv.get(), fenceVal, 0u});
