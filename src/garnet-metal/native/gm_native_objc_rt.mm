@@ -1658,11 +1658,13 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         const bool instAllocOk = usePrivateInstTranspose
                                      ? runner.alloc_private_buffer_aligned(instBytes, 256ull, bInst, aerr)
                                      : runner.alloc_buffer(instBytes, true, bInst, aerr);
-        if (!runner.alloc_buffer(hdrBytes, true, bHdr, aerr) ||
+        /* Allocate bHdr, bCounts, and bBounce in host-coherent system memory (prefer_vram=false)
+         * so Step 5/7 CPU readbacks of GPU-written counts and headers never hit stale WC VRAM. */
+        if (!runner.alloc_buffer(hdrBytes, false, bHdr, aerr) ||
             !instAllocOk ||
-            !runner.alloc_buffer(countsBytes, true, bCounts, aerr) ||
+            !runner.alloc_buffer(countsBytes, false, bCounts, aerr) ||
             !runner.alloc_buffer(pcBytes, true, bPc, aerr) ||
-            !runner.alloc_buffer(hdrBounceBytes, true, bBounce, aerr) ||
+            !runner.alloc_buffer(hdrBounceBytes, false, bBounce, aerr) ||
             (usesHploc && !runner.alloc_buffer(hplocRangesBytes, true, bHplocRanges, aerr))) {
             cleanup();
             return gm::native::mtl::make_native_objc_error(
@@ -1870,6 +1872,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
 
         /* 5. Triangle batch compression + optional retry pass (static triangle BLAS only). */
         if (usesBatchCompact) {
+            std::atomic_thread_fence(std::memory_order_acquire);
             std::memcpy(&irHdr, bHdr.cpu, sizeof(irHdr));
             const uint32_t triInvocs = irHdr.driver_internal[0];
             if (triInvocs > 0u) {
@@ -1881,6 +1884,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                     cleanup();
                     return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
                 }
+                std::atomic_thread_fence(std::memory_order_acquire);
                 std::memcpy(&irHdr, bHdr.cpu, sizeof(irHdr));
                 const uint32_t retryInvocs = irHdr.driver_internal[3];
                 if (retryInvocs > 0u) {
@@ -2335,6 +2339,36 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     auto core = _core;
 
     [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+        auto copyBlasRefitStateLocked = [&](gm::native::NativeComputeRunner &runner) -> NSError * {
+            if (compact || [src gmLevel] != gm::native::NativeRtAsLevel::Blas) {
+                return nil;
+            }
+            const uint64_t sidecarVA = [src gmSidecarGpuVA];
+            const uint64_t sidecarSize = [src gmSidecarSize];
+            if (sidecarVA != 0ull && sidecarSize > 0ull) {
+                gm::native::NativeBuffer dstSidecar{};
+                std::string serr;
+                if (!runner.alloc_buffer(sidecarSize, true, dstSidecar, serr)) {
+                    return gm::native::mtl::make_native_objc_error(
+                        2, [NSString stringWithFormat:@"RT sidecar copy alloc failed: %s", serr.c_str()]);
+                }
+                const auto scRes = runner.run_sdma_copies({{sidecarVA, dstSidecar.gpu_va, sidecarSize}});
+                if (!scRes.ok) {
+                    runner.free_buffer(dstSidecar);
+                    return gm::native::mtl::make_native_objc_error(
+                        4, [NSString stringWithFormat:@"RT sidecar copy failed: %s", scRes.error.c_str()]);
+                }
+                gm::native::NativeBuffer oldSidecar = [dst gmSwapSidecarBoLocked:dstSidecar];
+                if (oldSidecar.bo_opaque) {
+                    runner.free_buffer(oldSidecar);
+                }
+            }
+            RtBlasRefitMeta srcMeta;
+            if (get_rt_blas_meta(src, srcMeta)) {
+                set_rt_blas_meta(dst, srcMeta);
+            }
+            return nil;
+        };
         if (copyGroupsX > 0u) {
             NSError *rtErr = nil;
             GarnetNativeRtBundleRuntime *rt =
@@ -2362,6 +2396,9 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             if (!ok) {
                 return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
             }
+            if (NSError *refitErr = copyBlasRefitStateLocked(runner)) {
+                return refitErr;
+            }
             [dst gmSetBuilt:YES
                  refittable:(compact ? NO : [src gmRefittable])
                   compacted:compact
@@ -2377,6 +2414,9 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         const auto sres = core->runner->run_sdma_copies({{srcVA, dstVA, reqBytes}});
         if (!sres.ok) {
             return gm::native::mtl::make_native_objc_error(4, @(sres.error.c_str()));
+        }
+        if (NSError *refitErr = copyBlasRefitStateLocked(*core->runner)) {
+            return refitErr;
         }
         [dst gmSetBuilt:YES
              refittable:(compact ? NO : [src gmRefittable])
