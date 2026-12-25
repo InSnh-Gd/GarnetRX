@@ -783,9 +783,9 @@ static int test_color_targets_dual_source_and_alpha_to_coverage() {
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028EC0_CB_COLOR0_INFO + 8u, &v));
     CHECK((v & 0x1Fu) == GM_NATIVE_CB_FMT_2_10_10_10);
 
-    /* Dual-source blend must keep OUTPUT1_ENABLE (0xF0) in CB_SHADER_MASK across
-     * set_pipeline, collect_pipeline_regs, and set_blend_states even when raw
-     * spi_shader_col_format only declares MRT0. */
+    /* Hardware invariant: SPI_SHADER_COL_FORMAT / CB_SHADER_MASK must strictly match
+     * actual PS exports — never fabricate COL1_EXPORT_FORMAT when PS only exports MRT0
+     * (would hang GFX12 CB), and preserve 0xFF when PS actually exports MRT0+MRT1 (0x44). */
     {
         std::vector<uint32_t> dsb_ib(512u, 0u);
         gm_native_gfx_ib_chain_t dsb_chain;
@@ -795,10 +795,22 @@ static int test_color_targets_dual_source_and_alpha_to_coverage() {
         gm_native_gfx_encoder_t dsb_enc;
         gm_native_gfx_encoder_init(&dsb_enc, &dsb_chain, nullptr, nullptr);
 
+        /* Case A: PS exports MRT0 only (0x4) with dual-source blend -> must NOT fabricate COL1. */
+        gm_native_gfx_pipeline_state_t dsb_mrt0 = {};
+        dsb_mrt0.gs_code_va = 0x10000000ull;
+        dsb_mrt0.ps_code_va = 0x10010000ull;
+        dsb_mrt0.spi_shader_col_format = 4u;
+        dsb_mrt0.uses_dual_source_blend = true;
+        gm_native_gfx_pso_pm4_chunk_t collected0 = {};
+        CHECK(gm_native_gfx_collect_pipeline_regs(&dsb_mrt0, nullptr, &collected0));
+        CHECK((collected0.cb_shader_mask & 0xFFu) == 0x0Fu);
+        CHECK(gm_native_gfx_ps_col_format(&dsb_mrt0) == 4u);
+
+        /* Case B: PS exports MRT0+MRT1 (0x44) -> must preserve COL1 + OUTPUT1_ENABLE (0xFF). */
         gm_native_gfx_pipeline_state_t dsb_pso = {};
         dsb_pso.gs_code_va = 0x10000000ull;
         dsb_pso.ps_code_va = 0x10010000ull;
-        dsb_pso.spi_shader_col_format = 4u; /* MRT0 only; SRC1 comes from uses_dual_source_blend */
+        dsb_pso.spi_shader_col_format = 0x44u;
         dsb_pso.uses_dual_source_blend = true;
 
         gm_native_gfx_pso_pm4_chunk_t collected = {};
@@ -817,7 +829,7 @@ static int test_color_targets_dual_source_and_alpha_to_coverage() {
         CHECK(gm_native_oracle_parse_chain(&dsb_oracle, &dsb_chain));
         uint32_t col_fmt = 0u, smask = 0u;
         CHECK(gm_native_oracle_get_reg(&dsb_oracle, GM_NATIVE_R_028654_SPI_SHADER_COL_FORMAT, &col_fmt));
-        CHECK(((col_fmt >> 4) & 0xFu) != 0u);
+        CHECK(col_fmt == 0x44u);
         CHECK(gm_native_oracle_get_reg(&dsb_oracle, GM_NATIVE_R_028854_CB_SHADER_MASK, &smask));
         CHECK((smask & 0xFFu) == 0xFFu);
     }
