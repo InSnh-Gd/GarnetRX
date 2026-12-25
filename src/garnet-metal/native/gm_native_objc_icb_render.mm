@@ -11,10 +11,12 @@
  * as an IB2.
  */
 #import "gm_native_objc_icb_render.h"
+#import "gm_native_objc_color_map.h"
 #import "gm_native_objc_objects.h"
 #import "gm_native_objc_render_internal.h"
 #import "gm_native_objc_tess.h"
 
+#include "gm_native_color_map_pure.h"
 #include "gm_native_gfx_icb.h"
 
 #include <algorithm>
@@ -207,11 +209,44 @@ std::vector<uint8_t> stage_template(GarnetNativeRenderPipelineState *pso, const 
 
 bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRenderPipelineState *pso,
                           const RecordedDraw &draw, const RenderIcbExec &exec, uint32_t colorMask,
+                          uint32_t passColorEnableMask, uint32_t colorMap,
+                          const gm::native::mtl::GfxColorTargetList &passTargets,
                           uint64_t heapVA, uint64_t zeroPageVA, uint32_t ampId,
                           const ColorFetch &fetch, PipelineBlock &out,
                           std::string &error) {
     using namespace gm::native;
     const auto &state = [pso gmGfxPipelineState];
+    const bool embeddedColorMap = ![exec.icb gmInheritPipelineState] && colorMap != kColorMapIdentity;
+    uint32_t psoBinding = fetch.binding;
+    uint32_t psoColorMask = colorMask;
+    gm_native_gfx_color_target_t mappedTargets[mtl::kGfx12MaxColorTargets] = {};
+    const gm_native_gfx_color_target_t *rebindTargets = nullptr;
+    if (embeddedColorMap) {
+        const uint32_t declared = gm::native::render_detail::pipeline_color_map_declared(pso);
+        uint32_t conflict = 0u;
+        if (!color_map_binding(colorMap, declared, passColorEnableMask, psoBinding, conflict)) {
+            error = "the color attachment map gives logical attachment " +
+                    std::to_string(conflict) + " an attachment another output already writes";
+            return false;
+        }
+        psoColorMask = color_binding_mask(psoBinding, passColorEnableMask);
+        for (uint32_t slot = 0u; slot < mtl::kGfx12MaxColorTargets; ++slot) {
+            if (((psoColorMask >> slot) & 1u) == 0u) continue;
+            const uint32_t phys = color_map_get(psoBinding, slot);
+            mappedTargets[slot] = passTargets[phys];
+            mappedTargets[slot].blend = [pso gmBlendForAttachment:slot];
+            if (fetch.layerOff != 0u) {
+                if (fetch.layerOff > UINT32_MAX - mappedTargets[slot].slice_start ||
+                    mappedTargets[slot].slice_start + fetch.layerOff > mappedTargets[slot].slice_max) {
+                    error = "indirect command buffer: renderTargetArrayIndexOffset out of bounds";
+                    return false;
+                }
+                mappedTargets[slot].slice_start += fetch.layerOff;
+            }
+        }
+        rebindTargets = mappedTargets;
+    }
+
     gm_native_gfx_raster_state_t raster = draw.raster;
     raster.linked_vs_out_cntl = state.pa_cl_vs_out_cntl;
     raster.point_sprite_enable = state.fs_uses_point_coord;
@@ -222,11 +257,12 @@ bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRender
     ds.alpha_to_one = [pso gmAlphaToOne] ? true : false;
     gm_native_gfx_blend_state_t blends[mtl::kGfx12MaxColorTargets] = {};
     for (uint32_t i = 0u; i < mtl::kGfx12MaxColorTargets; ++i) {
-        if ((colorMask & (1u << i)) != 0u) blends[i] = [pso gmBlendForAttachment:i];
+        if ((psoColorMask & (1u << i)) != 0u) blends[i] = [pso gmBlendForAttachment:i];
     }
     GfxIcbStateBlock block;
     if (!build_gfx_icb_state_block(enc, state, &[pso gmBakedPipelinePm4], raster, ds, blends,
-                                   block)) {
+                                   block, rebindTargets,
+                                   rebindTargets ? mtl::kGfx12MaxColorTargets : 0u)) {
         error = "indirect command buffer: pipeline state encode failed";
         return false;
     }
@@ -235,6 +271,7 @@ bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRender
         return false;
     }
 
+    const ColorFetch psoFetch{fetch.colors, psoBinding, fetch.layerOff};
     const bool inherit = [exec.icb gmInheritBuffers];
     const bool hasPs = [pso gmHasFragmentStage];
     NativeIcbRenderPsoMirror &e = out.entry;
@@ -249,12 +286,12 @@ bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRender
     e.restart_index = exec.restartOverride ? exec.restartIndex : 0xFFFFFFFFu;
     if ([pso gmVsUsesStageTable]) {
         e.flags |= NATIVE_ICB_RPSO_VS_STAGE_TABLE;
-        out.vsTemplate = stage_template(pso, draw, false, inherit, zeroPageVA, exec.logVA, ampId, fetch, error);
+        out.vsTemplate = stage_template(pso, draw, false, inherit, zeroPageVA, exec.logVA, ampId, psoFetch, error);
         if (out.vsTemplate.empty()) return false;
     }
     if (hasPs && [pso gmFsUsesStageTable]) {
         e.flags |= NATIVE_ICB_RPSO_PS_STAGE_TABLE;
-        out.psTemplate = stage_template(pso, draw, true, inherit, zeroPageVA, exec.logVA, ampId, fetch, error);
+        out.psTemplate = stage_template(pso, draw, true, inherit, zeroPageVA, exec.logVA, ampId, psoFetch, error);
         if (out.psTemplate.empty()) return false;
     }
 
@@ -292,9 +329,10 @@ bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRender
  * the output. Nothing here waits for the GPU. */
 bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
                        const gm_native_gfx_encoder_t &enc, const RecordedDraw &draw,
-                       const RenderIcbExec &exec, uint32_t colorMask, uint64_t heapVA,
-                       uint64_t zeroPageVA, uint32_t ampId, const ColorFetch &fetch,
-                       NSMutableArray *keep,
+                       const RenderIcbExec &exec, uint32_t colorMask, uint32_t passColorEnableMask,
+                       uint32_t colorMap, const gm::native::mtl::GfxColorTargetList &passTargets,
+                       uint64_t heapVA, uint64_t zeroPageVA, uint32_t ampId,
+                       const ColorFetch &fetch, NSMutableArray *keep,
                        gm::native::NativeGfxIcbExpansion &out, std::string &error) {
     using namespace gm::native;
     out = {};
@@ -312,8 +350,8 @@ bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
     for (size_t i = 0; i < pipelines.size(); ++i) {
         GarnetNativeRenderPipelineState *pso = pipelines[i];
         if (!pso || is_tess_pipeline(pso)) continue;
-        if (!build_pipeline_block(enc, pso, draw, exec, colorMask, heapVA, zeroPageVA, ampId,
-                                  fetch, blocks[i], error))
+        if (!build_pipeline_block(enc, pso, draw, exec, colorMask, passColorEnableMask, colorMap,
+                                  passTargets, heapVA, zeroPageVA, ampId, fetch, blocks[i], error))
             return false;
         templateMax = std::max({templateMax, static_cast<uint32_t>(blocks[i].vsTemplate.size()),
                                 static_cast<uint32_t>(blocks[i].psTemplate.size())});
@@ -485,19 +523,21 @@ bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
 namespace gm::native::mtl {
 
 void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const RecordedDraw &draw,
-                             uint32_t colorEnableMask, uint64_t heapVA, uint64_t zeroPageVA,
+                             uint32_t colorEnableMask, uint32_t passColorEnableMask,
+                             uint32_t colorMap, const GfxColorTargetList &passTargets,
+                             uint64_t heapVA, uint64_t zeroPageVA,
                              uint32_t ampId, const ColorTargetList &colors, uint32_t colorBinding,
                              uint32_t layerOff, NSMutableArray *keep,
                              gm::native::NativeGfxDrawCall &call) {
     /* draw outlives the pass encode that calls this. */
     const RecordedDraw *recorded = &draw;
-    call.icb_prepare = [core, recorded, colorEnableMask, heapVA, zeroPageVA, ampId, colors,
-                        colorBinding, layerOff, keep](
+    call.icb_prepare = [core, recorded, colorEnableMask, passColorEnableMask, colorMap, passTargets,
+                        heapVA, zeroPageVA, ampId, colors, colorBinding, layerOff, keep](
                            const gm_native_gfx_encoder_t &enc,
                            gm::native::NativeGfxIcbExpansion &out, std::string &error) {
-        return expand_render_icb(core, enc, *recorded, *recorded->icb, colorEnableMask, heapVA,
-                                 zeroPageVA, ampId, {colors, colorBinding, layerOff}, keep, out,
-                                 error);
+        return expand_render_icb(core, enc, *recorded, *recorded->icb, colorEnableMask,
+                                 passColorEnableMask, colorMap, passTargets, heapVA, zeroPageVA,
+                                 ampId, {colors, colorBinding, layerOff}, keep, out, error);
     };
 }
 

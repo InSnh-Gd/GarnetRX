@@ -39,6 +39,7 @@ uint32_t register_render_icb_pipeline(GarnetDeviceCore &core,
 
 using ColorTargetList =
     std::array<gm::native::render_detail::RecordedColorTarget, kGfx12MaxColorTargets>;
+using GfxColorTargetList = std::array<gm_native_gfx_color_target_t, kGfx12MaxColorTargets>;
 
 /* [[color(n)]] mask of every registered pipeline together. */
 uint32_t render_icb_color_fetch_mask(GarnetDeviceCore &core);
@@ -47,7 +48,9 @@ uint32_t render_icb_color_fetch_mask(GarnetDeviceCore &core);
  * GPU reads and must live until the pass completes. */
 void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core,
                              const gm::native::render_detail::RecordedDraw &draw,
-                             uint32_t colorEnableMask, uint64_t heapVA, uint64_t zeroPageVA,
+                             uint32_t colorEnableMask, uint32_t passColorEnableMask,
+                             uint32_t colorMap, const GfxColorTargetList &passTargets,
+                             uint64_t heapVA, uint64_t zeroPageVA,
                              uint32_t ampId, const ColorTargetList &colors, uint32_t colorBinding,
                              uint32_t layerOff, NSMutableArray *keep,
                              gm::native::NativeGfxDrawCall &call);

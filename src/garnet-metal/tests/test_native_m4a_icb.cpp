@@ -1423,6 +1423,42 @@ void test_expanded_slot_matches_normal_draw() {
         EXPECT(flushes && fetch.barrier_dw == 0u && fetch.state_dw == fetch.dwords.size(),
                "color flush in every command");
 
+        /* Embedded-pipeline ICB with a color attachment map rebinds color targets and flushes
+         * the color cache in every command, fitting within kNativeIcbMaxStateDwords. */
+        gm_native_gfx_color_target_t mapped[8] = {};
+        for (uint32_t ci = 0u; ci < 2u; ++ci) {
+            mapped[ci].enabled = true;
+            mapped[ci].format = GM_NATIVE_FMT_RGBA32_FLOAT;
+            mapped[ci].gpu_va = 0x0000000120000000ull + uint64_t(ci) * 0x100000ull;
+            mapped[ci].width = 16u;
+            mapped[ci].height = 16u;
+            mapped[ci].depth = 1u;
+            mapped[ci].sample_count = 1u;
+            mapped[ci].swizzle_mode = 3u;
+            mapped[ci].blend.write_mask = 0xFu;
+        }
+        GfxIcbStateBlock rebind;
+        EXPECT(build_gfx_icb_state_block(live, pso, &baked, raster, ds, blends, rebind, mapped, 8u),
+               "color-map rebind state block");
+        bool rebind_flushes = false;
+        bool has_target0_base = false;
+        bool has_target1_base = false;
+        for (size_t at = 0; at < rebind.dwords.size(); ++at) {
+            if (at + 1u < rebind.dwords.size() &&
+                ((rebind.dwords[at] >> 8) & 0xFFu) == GM_NATIVE_PM4_OP_EVENT_WRITE &&
+                (rebind.dwords[at + 1u] & 0x3Fu) == GM_NATIVE_EVENT_CACHE_FLUSH_AND_INV)
+                rebind_flushes = true;
+            if (rebind.dwords[at] == static_cast<uint32_t>(mapped[0].gpu_va >> 8))
+                has_target0_base = true;
+            if (rebind.dwords[at] == static_cast<uint32_t>(mapped[1].gpu_va >> 8))
+                has_target1_base = true;
+        }
+        EXPECT(rebind_flushes && rebind.barrier_dw == 0u &&
+                   rebind.state_dw == rebind.dwords.size() &&
+                   rebind.state_dw <= kNativeIcbMaxStateDwords &&
+                   has_target0_base && has_target1_base,
+               "color-map rebind flushes color cache, emits targets, and fits ICB state budget");
+
         NativeIcbRenderPsoMirror entry = make_valid_render_pso(false, 2u, 2u);
         entry.flags = NATIVE_ICB_RPSO_VALID | NATIVE_ICB_RPSO_HAS_PS |
                       (block.post_draw_bop ? NATIVE_ICB_RPSO_POST_DRAW_BOP : 0u);

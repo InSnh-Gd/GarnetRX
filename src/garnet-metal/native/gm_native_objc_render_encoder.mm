@@ -2509,6 +2509,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             }
 
             msp.color_targets.resize(gm::native::mtl::kGfx12MaxColorTargets);
+            gm::native::mtl::GfxColorTargetList passColorTargets = {};
             uint32_t colorEnableMask = 0u;
             gm_native_gfx_blend_state_t initBlends[gm::native::mtl::kGfx12MaxColorTargets] = {};
             for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
@@ -2520,6 +2521,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         blend = [firstDraw.pipeline gmBlendForAttachment:i];
                     }
                     msp.color_targets[i] = buildColorTarget(colors[i], blend);
+                    passColorTargets[i] = msp.color_targets[i];
                     initBlends[i] = blend;
                     colorEnableMask |= (1u << i);
                 }
@@ -2675,13 +2677,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     continue;
                 }
                 /* A pipeline that inherits the color attachment map writes its logical colors to
-                 * the attachments the map names, so the color slots are bound per draw. */
+                 * the attachments the map names, so the color slots are bound per draw. Embedded-
+                 * pipeline ICBs bind per-pipeline color targets inside each command's state block. */
+                const bool embeddedIcb = rd.icb && ![rd.icb->icb gmInheritPipelineState];
                 uint32_t declaredColors = 0u;
-                if (rd.colorMap != gm::native::kColorMapIdentity) {
-                    if (rd.icb && ![rd.icb->icb gmInheritPipelineState]) {
-                        return gm::native::mtl::make_native_objc_error(
-                            5, @"UNSUPPORTED: a color attachment map with an indirect command buffer that sets pipelines");
-                    }
+                if (rd.colorMap != gm::native::kColorMapIdentity && !embeddedIcb) {
                     declaredColors = gm::native::render_detail::pipeline_color_map_declared(
                         rd.meshPipeline ? (id)rd.meshPipeline : (id)rd.pipeline);
                 }
@@ -2774,10 +2774,16 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                         }
                         icall.has_blend_constants = rd.hasBlendConstants;
                         std::memcpy(icall.blend_constants, rd.blendConstants, sizeof(rd.blendConstants));
-                        gm::native::mtl::bind_render_icb_prepare(core, rd, drawMask, heapVal,
-                                                                 zeroPageVA, ampId, colors, binding,
-                                                                 layerOff, icbBuffers, icall);
+                        gm::native::mtl::bind_render_icb_prepare(core, rd, drawMask, colorEnableMask,
+                                                                 rd.colorMap, passColorTargets,
+                                                                 heapVal, zeroPageVA, ampId, colors,
+                                                                 binding, layerOff, icbBuffers, icall);
                         pools->scratchMainDraws.push_back(std::move(icall));
+                    }
+                    if (embeddedIcb && rd.colorMap != gm::native::kColorMapIdentity) {
+                        /* Embedded pipelines may have rebound color slots; force the next draw to rebind. */
+                        curBinding = 0xEEEEEEEEu;
+                        fsStCache.reset();
                     }
                     dirtyTracker.reset();
                     continue;
