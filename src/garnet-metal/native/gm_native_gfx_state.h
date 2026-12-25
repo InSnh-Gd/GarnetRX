@@ -2009,8 +2009,11 @@ static inline bool gm_native_gfx_encoder_set_blend_states(
     return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
-/* Per-MRT SX_PS_DOWNCONVERT / SX_BLEND_OPT_EPSILON / SX_BLEND_OPT_CONTROL (matching Mesa ac_formats.c).
- * sRGB formats explicitly keep SX_BLEND_OPT_EPSILON = 0 so near-0/near-1 blends are never skipped. */
+/* Per-MRT SX_PS_DOWNCONVERT / SX_BLEND_OPT_EPSILON / SX_BLEND_OPT_CONTROL (verified against
+ * Mesa gfx12.json & ac_formats.c):
+ * SX_DOWNCONVERT_FORMAT: NO_CONVERSION=0, 32_R=1, 32_A=2, 10_11_11=3, 2_10_10_10=4, 8_8_8_8=5,
+ *   5_6_5=6, 1_5_5_5=7, 4_4_4_4=8, 16_16_GR=9, 16_16_AR=10, 9_9_9_E5=11.
+ * SX_BLEND_OPT_EPSILON: EXACT=0, 10BIT_FORMAT_0_5=2, 8BIT_FORMAT_0_5=6 (sRGB must keep 0). */
 static inline void gm_native_gfx_sx_mrt_params(gm_native_gfx_format_t fmt,
                                                uint32_t *out_dc,
                                                uint32_t *out_eps,
@@ -2034,20 +2037,20 @@ static inline void gm_native_gfx_sx_mrt_params(gm_native_gfx_format_t fmt,
         break;
     case 20u: case 22u: case 23u: case 24u: case 25u: /* R16* */
     case 60u: case 62u: case 63u: case 64u: case 65u: /* RG16* */
-        dc = 4u; opt = 2u; /* SX_RT_EXPORT_16_16_GR */
+        dc = 9u; opt = 2u; /* SX_RT_EXPORT_16_16_GR */
         break;
     case 53u: case 54u: case GM_NATIVE_FMT_R32_FLOAT: /* R32* */
         dc = 1u; opt = 2u; /* SX_RT_EXPORT_32_R */
         break;
     case 92u: /* RG11B10Float */
-        dc = 6u; opt = 2u; /* SX_RT_EXPORT_10_11_11 */
+        dc = 3u; opt = 2u; /* SX_RT_EXPORT_10_11_11 */
         break;
     case 93u: /* RGB9E5Float (GFX12) */
-        dc = 9u; opt = 2u; /* SX_RT_EXPORT_9_9_9_E5 */
+        dc = 11u; opt = 2u; /* SX_RT_EXPORT_9_9_9_E5 */
         break;
     case GM_NATIVE_FMT_RGB10A2_UNORM:
     case GM_NATIVE_FMT_BGR10A2_UNORM:
-        dc = 7u; eps = 5u; /* SX_RT_EXPORT_2_10_10_10, 10BIT_FORMAT */
+        dc = 4u; eps = 2u; /* SX_RT_EXPORT_2_10_10_10, 10BIT_FORMAT_0_5 */
         break;
     default:
         break;

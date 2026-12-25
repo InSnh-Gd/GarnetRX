@@ -1755,11 +1755,15 @@ static int test_radv_gfx12_sx_hisz_db_override_parity() {
     gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_A8_UNORM, &dc, &eps, &opt);
     CHECK(dc == 5u && eps == 6u && opt == 1u);
     gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_RGB10A2_UNORM, &dc, &eps, &opt);
-    CHECK(dc == 7u && eps == 5u && opt == 0u);
+    CHECK(dc == 4u && eps == 2u && opt == 0u);
     gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_R32_FLOAT, &dc, &eps, &opt);
     CHECK(dc == 1u && eps == 0u && opt == 2u);
     gm_native_gfx_sx_mrt_params(static_cast<gm_native_gfx_format_t>(65u) /* RG16Float */, &dc, &eps, &opt);
-    CHECK(dc == 4u && eps == 0u && opt == 2u);
+    CHECK(dc == 9u && eps == 0u && opt == 2u);
+    gm_native_gfx_sx_mrt_params(static_cast<gm_native_gfx_format_t>(92u) /* RG11B10Float */, &dc, &eps, &opt);
+    CHECK(dc == 3u && eps == 0u && opt == 2u);
+    gm_native_gfx_sx_mrt_params(static_cast<gm_native_gfx_format_t>(93u) /* RGB9E5Float */, &dc, &eps, &opt);
+    CHECK(dc == 11u && eps == 0u && opt == 2u);
 
     /* 2. PA_SC_HISZ_CONTROL mirrors DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT (bits 13:14 -> 3:4). */
     CHECK(gm_native_gfx_pa_sc_hisz_control(0u) == GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND);
