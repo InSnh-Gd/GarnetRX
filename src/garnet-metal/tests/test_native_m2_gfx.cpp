@@ -1741,8 +1741,48 @@ static int test_icb_expander_is_ordered_in_the_render_ib() {
     return 0;
 }
 
+static int test_radv_gfx12_sx_hisz_db_override_parity() {
+    ++g_tests_run;
+    /* 1. SX_PS_DOWNCONVERT / SX_BLEND_OPT_EPSILON / SX_BLEND_OPT_CONTROL:
+     * sRGB formats must never set blend-opt epsilon; UNORM/10-bit/16-bit/R32/A8 match Mesa ac_formats.c. */
+    uint32_t dc = 0u, eps = 0u, opt = 0u;
+    gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_RGBA8_UNORM, &dc, &eps, &opt);
+    CHECK(dc == 5u && eps == 6u && opt == 0u);
+    gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_BGRA8_SRGB, &dc, &eps, &opt);
+    CHECK(dc == 5u && eps == 0u && opt == 0u);
+    gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_RGBA8_SRGB, &dc, &eps, &opt);
+    CHECK(dc == 5u && eps == 0u && opt == 0u);
+    gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_A8_UNORM, &dc, &eps, &opt);
+    CHECK(dc == 5u && eps == 6u && opt == 1u);
+    gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_RGB10A2_UNORM, &dc, &eps, &opt);
+    CHECK(dc == 7u && eps == 5u && opt == 0u);
+    gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_R32_FLOAT, &dc, &eps, &opt);
+    CHECK(dc == 1u && eps == 0u && opt == 2u);
+    gm_native_gfx_sx_mrt_params(static_cast<gm_native_gfx_format_t>(65u) /* RG16Float */, &dc, &eps, &opt);
+    CHECK(dc == 4u && eps == 0u && opt == 2u);
+
+    /* 2. PA_SC_HISZ_CONTROL mirrors DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT (bits 13:14 -> 3:4). */
+    CHECK(gm_native_gfx_pa_sc_hisz_control(0u) == GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND);
+    CHECK(gm_native_gfx_pa_sc_hisz_control(1u << 13u) == (GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND | (1u << 3u)));
+    CHECK(gm_native_gfx_pa_sc_hisz_control(2u << 13u) == (GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND | (2u << 3u)));
+
+    /* 3. DB_RENDER_OVERRIDE.FORCE_STENCIL_VALID only fires on MSAA stencil with pass != depth_fail. */
+    gm_native_gfx_depth_stencil_state_t ds = {};
+    ds.stencil_enable = true;
+    ds.front_stencil.pass_op = GM_NATIVE_STENCIL_REPLACE;
+    ds.front_stencil.depth_fail_op = GM_NATIVE_STENCIL_KEEP;
+    CHECK(gm_native_gfx_db_render_override(false, &ds) == GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ);
+    CHECK(gm_native_gfx_db_render_override(true, &ds) ==
+          (GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ | GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_VALID));
+    ds.front_stencil.depth_fail_op = GM_NATIVE_STENCIL_REPLACE;
+    CHECK(gm_native_gfx_db_render_override(true, &ds) == GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ);
+    return 0;
+}
+
 int main() {
     if (test_icb_expander_is_ordered_in_the_render_ib() != 0)
+        return 1;
+    if (test_radv_gfx12_sx_hisz_db_override_parity() != 0)
         return 1;
     if (test_all_six_rdna4_skus_ge_rings_and_preamble() != 0)
         return 1;

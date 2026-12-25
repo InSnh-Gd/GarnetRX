@@ -243,6 +243,7 @@ using gm::native::render_detail::StageBindSlot;
     uint32_t _vsStrides[gm::native::mtl::kMaxBufferBindings];
     bool _restartOverride;
     bool _restartEnabled;
+    bool _restartIndexOverride;
     uint32_t _restartIndex;
     gm::native::render_detail::RecordedResolve _depthResolve;
     gm::native::render_detail::RecordedResolve _stencilResolve;

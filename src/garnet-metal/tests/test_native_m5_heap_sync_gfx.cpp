@@ -541,15 +541,15 @@ static int test_depth24_msaa_resolve_and_gfx_packets() {
     dt.stencil_gpu_va = 0x40021000ull;
     CHECK(!gm_native_gfx_encoder_set_depth_target(&enc, &dt));
 
-    /* Valid 64KiB-aligned D32F_S8 emits DB_DEPTH_VIEW1=0, compress-disable, and FORCE_STENCIL_VALID. */
+    /* Valid 64KiB-aligned D32F_S8 emits DB_DEPTH_VIEW1=0, compress-disable, and FORCE_STENCIL_READ
+     * (FORCE_STENCIL_VALID is gated in set_depth_stencil_state on MSAA stencil pass != depth_fail). */
     dt.stencil_gpu_va = 0x40020000ull;
     CHECK(gm_native_gfx_encoder_set_depth_target(&enc, &dt));
     CHECK(ctx_val(GM_NATIVE_R_028008_DB_DEPTH_VIEW1) == 0u);
     CHECK(ctx_val(GM_NATIVE_R_028000_DB_RENDER_CONTROL) ==
           (GM_NATIVE_DB_RC_DEPTH_COMPRESS_DIS | GM_NATIVE_DB_RC_STENCIL_COMPRESS_DIS));
     CHECK(ctx_val(GM_NATIVE_R_02800C_DB_RENDER_OVERRIDE) ==
-          (GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ |
-           GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_VALID));
+          GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ);
 
     /* Depth-only D32F clears FORCE_STENCIL_VALID while keeping FORCE_STENCIL_READ. */
     dt.format = GM_NATIVE_FMT_DEPTH32_FLOAT;

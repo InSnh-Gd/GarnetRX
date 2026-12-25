@@ -256,12 +256,16 @@ GM_SAMPLER_LOD(Tile)
     _raster.viewport_transform_disabled = !enabled;
 }
 - (void)setPrimitiveRestartEnabled:(BOOL)enabled {
-    [self setPrimitiveRestartEnabled:enabled index:0xFFFFFFFFu];
+    if (_ended) return;
+    _restartOverride = true;
+    _restartEnabled = enabled;
+    _restartIndexOverride = false;
 }
 - (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index {
     if (_ended) return;
     _restartOverride = true;
     _restartEnabled = enabled;
+    _restartIndexOverride = true;
     _restartIndex = static_cast<uint32_t>(index);
 }
 

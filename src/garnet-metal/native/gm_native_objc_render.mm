@@ -110,6 +110,7 @@ static bool fill_cached_meta_pipeline(gm::native::mtl::GarnetDeviceCore &core,
     out.spi_shader_pos_format = compiled.io_link.spi_shader_pos_format ? compiled.io_link.spi_shader_pos_format : 4u;
     out.spi_shader_z_format = compiled.io_link.spi_shader_z_format;
     out.spi_shader_col_format = compiled.io_link.spi_shader_col_format;
+    out.db_shader_control = compiled.io_link.db_shader_control;
     out.spi_ps_input_ena = compiled.io_link.spi_ps_input_ena;
     out.spi_ps_input_addr = compiled.io_link.spi_ps_input_addr;
     out.spi_ps_in_control = compiled.io_link.spi_ps_in_control;
@@ -195,6 +196,7 @@ gm_native_gfx_pipeline_state_t meta_to_gfx_pso(const gm::native::mtl::CachedMeta
     p.spi_shader_pos_format = m.spi_shader_pos_format;
     p.spi_shader_z_format = m.spi_shader_z_format;
     p.spi_shader_col_format = m.spi_shader_col_format;
+    p.db_shader_control = m.db_shader_control;
     p.spi_ps_input_ena = m.spi_ps_input_ena;
     p.spi_ps_input_addr = m.spi_ps_input_addr;
     p.spi_ps_in_control = m.spi_ps_in_control;
@@ -1321,6 +1323,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.spi_shader_pos_format = compiled.io_link.spi_shader_pos_format ? compiled.io_link.spi_shader_pos_format : 4u;
     _gfxPso.spi_shader_z_format = compiled.io_link.spi_shader_z_format;
     _gfxPso.spi_shader_col_format = compiled.io_link.spi_shader_col_format;
+    _gfxPso.db_shader_control = compiled.io_link.db_shader_control;
     _gfxPso.uses_dual_source_blend = gm_native_gfx_blend_is_dual_source(&_blends[0]);
     _gfxPso.spi_ps_input_ena = compiled.io_link.spi_ps_input_ena;
     _gfxPso.spi_ps_input_addr = compiled.io_link.spi_ps_input_addr;

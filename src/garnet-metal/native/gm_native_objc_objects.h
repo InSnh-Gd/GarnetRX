@@ -70,6 +70,7 @@ struct CachedMetaGfxPipeline {
     uint32_t spi_shader_pos_format = 4u;
     uint32_t spi_shader_z_format = 0u;
     uint32_t spi_shader_col_format = 0u;
+    uint32_t db_shader_control = 0u;
     uint32_t spi_ps_input_ena = 0u;
     uint32_t spi_ps_input_addr = 0u;
     uint32_t spi_ps_in_control = 0u;

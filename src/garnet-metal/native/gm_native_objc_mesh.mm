@@ -204,6 +204,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         compiled.io_link.spi_shader_pos_format ? compiled.io_link.spi_shader_pos_format : 4u;
     outPso.spi_shader_z_format = compiled.io_link.spi_shader_z_format;
     outPso.spi_shader_col_format = compiled.io_link.spi_shader_col_format;
+    outPso.db_shader_control = compiled.io_link.db_shader_control;
     outPso.spi_ps_input_ena = compiled.io_link.spi_ps_input_ena;
     outPso.spi_ps_input_addr = compiled.io_link.spi_ps_input_addr;
     outPso.spi_ps_in_control = compiled.io_link.spi_ps_in_control;

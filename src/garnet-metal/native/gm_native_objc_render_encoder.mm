@@ -1527,7 +1527,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         const bool strip = d.call.prim_type == GM_NATIVE_PRIM_LINESTRIP ||
                            d.call.prim_type == GM_NATIVE_PRIM_TRISTRIP;
         d.call.prim_restart = _restartOverride ? _restartEnabled : strip;
-        d.call.prim_restart_index = _restartOverride
+        d.call.prim_restart_index = _restartIndexOverride
             ? _restartIndex
             : ((d.call.index_type == GM_NATIVE_INDEX_TYPE_U16) ? 0xFFFFu : 0xFFFFFFFFu);
     }

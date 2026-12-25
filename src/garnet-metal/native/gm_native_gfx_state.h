@@ -307,6 +307,7 @@ typedef struct gm_native_gfx_pipeline_state {
     uint32_t samples_off;           /* Samples that no draw covers */
     uint8_t  ps_color_fetch_mask;   /* Color targets read through [[color(n)]] */
     bool     ngg_culling;           /* The vertex shader culls: not a passthrough subgroup */
+    uint32_t db_shader_control;     /* Compiler DB_SHADER_CONTROL (for CONSERVATIVE_Z_EXPORT bits 13:14) */
 } gm_native_gfx_pipeline_state_t;
 
 /* Sample positions chosen by a render pass, on the hardware's 1/16 pixel grid around the center. */
@@ -1692,9 +1693,7 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
     }
-    const uint32_t render_override =
-        GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ |
-        ((s_fmt != GM_NATIVE_DB_STENCIL_FMT_INVALID) ? GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_VALID : 0u);
+    const uint32_t render_override = GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ;
     if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02800C_DB_RENDER_OVERRIDE, render_override)) {
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
@@ -1769,6 +1768,23 @@ static inline uint32_t gm_native_gfx_rop3(uint8_t raster_op) {
         0x44, 0x22, 0xDD, 0xBB, /* and reverse, and inverted, or reverse, or inverted */
     };
     return (uint32_t)kRop3[raster_op <= 16u ? raster_op : 0u] << 16;
+}
+
+/* GFX12 DB_RENDER_OVERRIDE: FORCE_STENCIL_VALID is only required for the GFX12 MSAA stencil bug
+ * when stencil test is enabled and pass != depth_fail (matching RADV GFX12). */
+static inline uint32_t gm_native_gfx_db_render_override(bool msaa_ds,
+                                                        const gm_native_gfx_depth_stencil_state_t *ds) {
+    const bool force_s_valid =
+        msaa_ds && ds != NULL && ds->stencil_enable &&
+        ((ds->front_stencil.pass_op != ds->front_stencil.depth_fail_op) ||
+         (ds->back_stencil.pass_op != ds->back_stencil.depth_fail_op));
+    return GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ |
+           (force_s_valid ? GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_VALID : 0u);
+}
+
+/* GFX12 PA_SC_HISZ_CONTROL mirrors DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT (bits 13:14 -> bits 3:4). */
+static inline uint32_t gm_native_gfx_pa_sc_hisz_control(uint32_t db_shader_control) {
+    return GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND | (((db_shader_control >> 13u) & 0x3u) << 3u);
 }
 
 static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
@@ -1851,7 +1867,9 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
     }
 
     gm_native_gfx_encoder_begin_batch(enc);
-    bool ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02806C_DB_SHADER_CONTROL, db_shader_cntl);
+    bool ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02800C_DB_RENDER_OVERRIDE,
+                                        gm_native_gfx_db_render_override(enc->pass_msaa_enable, ds));
+    ok = ok && gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02806C_DB_SHADER_CONTROL, db_shader_cntl);
     const uint32_t ds_pair[2] = { depth_cntl, stencil_cntl };
     ok = ok && gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028070_DB_DEPTH_CONTROL, ds_pair, 2u);
     if (ds->depth_bounds_enable) {
@@ -1991,6 +2009,54 @@ static inline bool gm_native_gfx_encoder_set_blend_states(
     return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
+/* Per-MRT SX_PS_DOWNCONVERT / SX_BLEND_OPT_EPSILON / SX_BLEND_OPT_CONTROL (matching Mesa ac_formats.c).
+ * sRGB formats explicitly keep SX_BLEND_OPT_EPSILON = 0 so near-0/near-1 blends are never skipped. */
+static inline void gm_native_gfx_sx_mrt_params(gm_native_gfx_format_t fmt,
+                                               uint32_t *out_dc,
+                                               uint32_t *out_eps,
+                                               uint32_t *out_opt_ctl) {
+    uint32_t dc = 0u, eps = 0u, opt = 0u;
+    switch ((uint32_t)fmt) {
+    case GM_NATIVE_FMT_RGBA8_UNORM:
+    case GM_NATIVE_FMT_BGRA8_UNORM:
+        dc = 5u; eps = 6u; /* SX_RT_EXPORT_8_8_8_8, 8BIT_FORMAT_0_5 */
+        break;
+    case GM_NATIVE_FMT_RGBA8_SRGB:
+    case GM_NATIVE_FMT_BGRA8_SRGB:
+        dc = 5u; eps = 0u; /* NUMBER_SRGB must never set blend-opt epsilon */
+        break;
+    case GM_NATIVE_FMT_A8_UNORM:
+        dc = 5u; eps = 6u; opt = 1u; /* MRT_COLOR_OPT_DISABLE (!has_rgb) */
+        break;
+    case 10u: /* R8Unorm */
+    case 30u: /* RG8Unorm */
+        dc = 5u; eps = 6u; opt = 2u; /* MRT_ALPHA_OPT_DISABLE (!has_alpha) */
+        break;
+    case 20u: case 22u: case 23u: case 24u: case 25u: /* R16* */
+    case 60u: case 62u: case 63u: case 64u: case 65u: /* RG16* */
+        dc = 4u; opt = 2u; /* SX_RT_EXPORT_16_16_GR */
+        break;
+    case 53u: case 54u: case GM_NATIVE_FMT_R32_FLOAT: /* R32* */
+        dc = 1u; opt = 2u; /* SX_RT_EXPORT_32_R */
+        break;
+    case 92u: /* RG11B10Float */
+        dc = 6u; opt = 2u; /* SX_RT_EXPORT_10_11_11 */
+        break;
+    case 93u: /* RGB9E5Float (GFX12) */
+        dc = 9u; opt = 2u; /* SX_RT_EXPORT_9_9_9_E5 */
+        break;
+    case GM_NATIVE_FMT_RGB10A2_UNORM:
+    case GM_NATIVE_FMT_BGR10A2_UNORM:
+        dc = 7u; eps = 5u; /* SX_RT_EXPORT_2_10_10_10, 10BIT_FORMAT */
+        break;
+    default:
+        break;
+    }
+    if (out_dc) *out_dc = dc;
+    if (out_eps) *out_eps = eps;
+    if (out_opt_ctl) *out_opt_ctl = opt;
+}
+
 static inline bool gm_native_gfx_encoder_set_color_targets(
     gm_native_gfx_encoder_t *enc,
     const gm_native_gfx_color_target_t *targets,
@@ -2003,6 +2069,7 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
     uint32_t target_enable_mask = 0u;
     uint32_t sx_downconvert = 0u;
     uint32_t sx_blend_opt_eps = 0u;
+    uint32_t sx_blend_opt_ctl = 0u;
     gm_native_gfx_blend_state_t blends[GM_NATIVE_MAX_COLOR_TARGETS];
     uint32_t info_regs[GM_NATIVE_MAX_COLOR_TARGETS];
     uint32_t base_ext_regs[GM_NATIVE_MAX_COLOR_TARGETS];
@@ -2077,23 +2144,16 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
 
         base_ext_regs[i] = (uint32_t)((rt->gpu_va >> 40) & 0xFFu);
         info_regs[i] = cb_info;
-        /* SX_PS_DOWNCONVERT / SX_BLEND_OPT_EPSILON per-MRT export conversion (matching RADV GFX12). */
-        uint32_t sx_dc = 0u;
-        uint32_t sx_eps = 0u;
-        if (rt->format == GM_NATIVE_FMT_RGBA8_UNORM || rt->format == GM_NATIVE_FMT_RGBA8_SRGB ||
-            rt->format == GM_NATIVE_FMT_BGRA8_UNORM || rt->format == GM_NATIVE_FMT_BGRA8_SRGB ||
-            rt->format == GM_NATIVE_FMT_A8_UNORM) {
-            sx_dc = 5u;  /* SX_RT_EXPORT_8_8_8_8 */
-            sx_eps = 6u; /* 8BIT_FORMAT_0_5 */
-        } else if (rt->format == GM_NATIVE_FMT_RGB10A2_UNORM || rt->format == GM_NATIVE_FMT_BGR10A2_UNORM) {
-            sx_dc = 7u;  /* SX_RT_EXPORT_2_10_10_10 */
-            sx_eps = 5u; /* 10BIT_FORMAT */
-        }
+        uint32_t sx_dc = 0u, sx_eps = 0u, sx_opt = 0u;
+        gm_native_gfx_sx_mrt_params(rt->format, &sx_dc, &sx_eps, &sx_opt);
         sx_downconvert |= (sx_dc << (i * 4u));
         sx_blend_opt_eps |= (sx_eps << (i * 4u));
+        sx_blend_opt_ctl |= (sx_opt << (i * 4u));
     }
 
-    const uint32_t sx_regs[3] = { sx_downconvert, sx_blend_opt_eps, 0u };
+    if (sx_downconvert == 0u)
+        sx_downconvert = 1u; /* Depth-only / no-downconvert RB+ fallback: SX_RT_EXPORT_32_R */
+    const uint32_t sx_regs[3] = { sx_downconvert, sx_blend_opt_eps, sx_blend_opt_ctl };
     const uint32_t cb_color_cntl = (any_enabled ? GM_NATIVE_CB_CC_MODE_NORMAL : GM_NATIVE_CB_CC_MODE_DISABLE) |
                                    GM_NATIVE_CB_CC_ROP3_COPY;
     const bool ok =
@@ -2374,7 +2434,8 @@ static inline bool gm_native_gfx_collect_pipeline_regs(const gm_native_gfx_pipel
             GM_PUSH_CTX(GM_NATIVE_R_028664_SPI_PS_INPUT_CNTL_0 + i * 4u, pso->spi_ps_input_cntl[i]);
         }
     }
-    GM_PUSH_CTX(GM_NATIVE_R_028BBC_PA_SC_HISZ_CONTROL, GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND);
+    GM_PUSH_CTX(GM_NATIVE_R_028BBC_PA_SC_HISZ_CONTROL,
+                gm_native_gfx_pa_sc_hisz_control(pso->db_shader_control));
 
     uint32_t stages_en = pso->ngg_culling ? 0u : (1u << 26); /* PRIMGEN_PASSTHRU_NO_MSG */
     if (pso->gs_wave32)
@@ -2724,7 +2785,7 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
     }
 
     if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BBC_PA_SC_HISZ_CONTROL,
-                                   GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND)) {
+                                   gm_native_gfx_pa_sc_hisz_control(pso->db_shader_control))) {
         (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
     }
