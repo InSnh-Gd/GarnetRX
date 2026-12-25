@@ -1860,6 +1860,21 @@ static inline gm_native_blit_status_t gm_native_blit_emit_buf_copy_plane4(
                                             push_gpu_va, 0ull, &h_op);
 }
 
+/* Overflow-safe overlap test for multi-subresource texture copies on the same root texture. */
+static inline bool gm_native_blit_subresource_ranges_overlap(
+    uint64_t src_slice, uint64_t dst_slice, uint64_t slice_count,
+    uint64_t src_level, uint64_t dst_level, uint64_t level_count) {
+    if (slice_count == 0ull || level_count == 0ull)
+        return false;
+    const bool slices_disjoint =
+        (src_slice <= UINT64_MAX - slice_count && src_slice + slice_count <= dst_slice) ||
+        (dst_slice <= UINT64_MAX - slice_count && dst_slice + slice_count <= src_slice);
+    const bool levels_disjoint =
+        (src_level <= UINT64_MAX - level_count && src_level + level_count <= dst_level) ||
+        (dst_level <= UINT64_MAX - level_count && dst_level + level_count <= src_level);
+    return !slices_disjoint && !levels_disjoint;
+}
+
 #ifdef __cplusplus
 }
 #endif

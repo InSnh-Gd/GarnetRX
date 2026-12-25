@@ -862,6 +862,15 @@ static void test_subresource_oob_bpp_msaa_and_dcc_cross_layer_matrix() {
     p = plan_tex_copy_route(r);
     assert(p.forbids_cp_dma && p.route != BlitRouteKind::CpDmaLinearCopy);
 
+    /* Multi-subresource same-texture overlap guard (overflow-safe). */
+    assert(gm_native_blit_subresource_ranges_overlap(0u, 1u, 3u, 0u, 0u, 4u));
+    assert(gm_native_blit_subresource_ranges_overlap(2u, 0u, 3u, 1u, 2u, 2u));
+    assert(!gm_native_blit_subresource_ranges_overlap(0u, 3u, 2u, 0u, 0u, 4u));
+    assert(!gm_native_blit_subresource_ranges_overlap(0u, 1u, 3u, 0u, 2u, 2u));
+    assert(!gm_native_blit_subresource_ranges_overlap(0u, 0u, 0u, 0u, 0u, 4u));
+    assert(!gm_native_blit_subresource_ranges_overlap(0u, 0u, 4u, 0u, 0u, 0u));
+    assert(gm_native_blit_subresource_ranges_overlap(UINT64_MAX - 1u, UINT64_MAX - 1u, 4u, 0u, 0u, 1u));
+
     std::printf("[PASS] test_subresource_oob_bpp_msaa_and_dcc_cross_layer_matrix\n");
 }
 

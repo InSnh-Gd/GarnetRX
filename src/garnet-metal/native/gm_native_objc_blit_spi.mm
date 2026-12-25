@@ -11,6 +11,7 @@
 
 #include <algorithm>
 
+#include "gm_native_blit_pure.h"
 #include "gm_native_icb.h"
 #include "gm_native_mtl_gfx_state.h"
 #import "gm_native_objc_counters.h"
@@ -215,6 +216,11 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
     }
     GarnetNativeTexture *src = static_cast<GarnetNativeTexture *>(sourceTexture);
     GarnetNativeTexture *dst = static_cast<GarnetNativeTexture *>(destinationTexture);
+    if (src.pixelFormat != dst.pixelFormat) {
+        [cmd gmRecordEncodeError:make_native_objc_error(
+            5, @"copyFromTexture: source and destination pixel formats must match")];
+        return;
+    }
     const NSUInteger srcSlices = [src gmValidatedDesc].effective_slices;
     const NSUInteger dstSlices = [dst gmValidatedDesc].effective_slices;
     if (sourceLevel > src.mipmapLevelCount || levelCount > src.mipmapLevelCount - sourceLevel ||
@@ -222,6 +228,18 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
         sourceSlice > srcSlices || sliceCount > srcSlices - sourceSlice ||
         destinationSlice > dstSlices || sliceCount > dstSlices - destinationSlice) {
         [cmd gmRecordEncodeError:make_native_objc_error(5, @"copyFromTexture: slice or level range out of bounds")];
+        return;
+    }
+    if ([src gmRootTexture] == [dst gmRootTexture] &&
+        gm_native_blit_subresource_ranges_overlap(
+            static_cast<uint64_t>(sourceSlice) + [src gmRootSlice],
+            static_cast<uint64_t>(destinationSlice) + [dst gmRootSlice],
+            static_cast<uint64_t>(sliceCount),
+            static_cast<uint64_t>(sourceLevel) + [src gmRootLevel],
+            static_cast<uint64_t>(destinationLevel) + [dst gmRootLevel],
+            static_cast<uint64_t>(levelCount))) {
+        [cmd gmRecordEncodeError:make_native_objc_error(
+            5, @"copyFromTexture: source and destination subresource ranges overlap")];
         return;
     }
     for (NSUInteger l = 0u; l < levelCount; ++l) {
