@@ -178,6 +178,16 @@ uint64_t compute_func_constants_hash(const std::vector<FuncConstValue> &fcs) {
     return h ? h : 1ull;
 }
 
+bool is_declared_func_constant_index(const std::vector<AirFuncConstDecl> &decls,
+                                     uint32_t index) {
+    for (const auto &d : decls) {
+        if (d.index == index) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool finalize_and_validate_func_constants(const std::vector<AirFuncConstDecl> &decls,
                                           std::vector<FuncConstValue> &inout_values,
                                           std::string &out_error) {
@@ -188,6 +198,9 @@ bool finalize_and_validate_func_constants(const std::vector<AirFuncConstDecl> &d
 
     std::unordered_map<uint32_t, FuncConstValue> by_index;
     for (auto &v : inout_values) {
+        if (!is_declared_func_constant_index(decls, v.index)) {
+            continue;
+        }
         if (v.size == 0u || v.size > kMaxFuncConstantDataBytes) {
             out_error = "function constant byte size out of bounds";
             return false;

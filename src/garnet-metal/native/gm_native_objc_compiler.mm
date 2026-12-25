@@ -221,6 +221,11 @@ static bool extract_function_constants_from_obj(
                         continue;
                     }
                     const NSUInteger idx = ((NSUInteger (*)(id, SEL))objc_msgSend)(item, indexPropSel);
+                    if (idx > UINT32_MAX ||
+                        !gm::native::mtl::is_declared_func_constant_index(
+                            decls, static_cast<uint32_t>(idx))) {
+                        continue;
+                    }
                     const NSUInteger dt = ((NSUInteger (*)(id, SEL))objc_msgSend)(item, typePropSel);
                     const void *ptr = ((const void *(*)(id, SEL))objc_msgSend)(item, dataPropSel);
                     uint32_t airType = 0u, sz = 0u;
@@ -261,12 +266,8 @@ static bool extract_function_constants_from_obj(
                     uint32_t resolvedIdx = 0u;
                     if (!cname || !gm::native::mtl::resolve_named_func_constant_index(
                                       decls, cname, resolvedIdx)) {
-                        if (error) {
-                            *error = gm::native::mtl::make_native_objc_error(
-                                5, [NSString stringWithFormat:
-                                        @"unknown named function constant '%@'", nsName]);
-                        }
-                        return false;
+                        /* Metal ignores extra function constants not declared by the target function. */
+                        continue;
                     }
                     const NSUInteger dt = ((NSUInteger (*)(id, SEL))objc_msgSend)(item, typePropSel);
                     const void *ptr = ((const void *(*)(id, SEL))objc_msgSend)(item, dataPropSel);

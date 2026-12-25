@@ -83,13 +83,38 @@ static void test_func_constants_validation_and_hashing() {
     assert(h1 != 0ull && h1 == h2 && h1 != h3);
     assert(compute_func_constants_hash({}) == 0ull);
 
-    /* Named constant resolution. */
+    /* Named & indexed declaration lookup. */
     uint32_t idx = 0u;
+    assert(is_declared_func_constant_index(decls, 7u));
+    assert(is_declared_func_constant_index(decls, 10u));
+    assert(!is_declared_func_constant_index(decls, 99u));
     assert(resolve_named_func_constant_index(decls, "kInc", idx) && idx == 7u);
-    assert(!resolve_named_func_constant_index(decls, "kUnknown", idx));
+    assert(!resolve_named_func_constant_index(decls, "ANGLEEmulateAlphaToCoverage", idx));
     assert(!resolve_named_func_constant_index(decls, "", idx));
 
-    /* Oversized data size rejected fail-closed. */
+    /* Undeclared extra indexed constants are silently ignored per Metal spec
+     * (preserving identical specialization hash and still enforcing required decls). */
+    FuncConstValue vExtra{};
+    vExtra.index = 99u;
+    vExtra.air_type = 1u;
+    vExtra.size = 1u;
+    vExtra.data[0] = 1u;
+    std::vector<FuncConstValue> withExtra = {v1, vOpt, vExtra};
+    assert(finalize_and_validate_func_constants(decls, withExtra, err));
+    assert(withExtra.size() == 2u);
+    assert(compute_func_constants_hash(withExtra) == h1);
+
+    /* Shader declaring zero function constants ignores extra supplied constants. */
+    std::vector<AirFuncConstDecl> noDecls;
+    std::vector<FuncConstValue> extraOnly = {vExtra};
+    assert(finalize_and_validate_func_constants(noDecls, extraOnly, err));
+    assert(extraOnly.empty());
+
+    /* Extra undeclared constants never satisfy a missing required constant. */
+    std::vector<FuncConstValue> missingWithExtra = {vExtra};
+    assert(!finalize_and_validate_func_constants(decls, missingWithExtra, err));
+
+    /* Oversized data size on a declared constant still fails closed. */
     FuncConstValue bad = v1;
     bad.size = kMaxFuncConstantDataBytes + 1u;
     std::vector<FuncConstValue> badVec = {bad};

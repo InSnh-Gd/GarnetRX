@@ -1272,7 +1272,9 @@ bool NativeGfxRunner::init([[maybe_unused]] uint64_t border_color_va, std::strin
     impl_->has_ctx = true;
 
     impl_->mem_ops = make_darwin_mem_backend(impl_->drm_dev);
-    impl_->pool = std::make_unique<PureVramRecyclePool>(impl_->mem_ops);
+    impl_->pool = std::make_unique<PureVramRecyclePool>(
+        impl_->mem_ops, kDefaultVramRecycleCap,
+        default_gtt_recycle_cap(native_process_is_window_server()));
 
     if (!impl_->code_heap.init(impl_->mem_ops, kDefaultCodeHeapBytes, out_error)) {
         shutdown();

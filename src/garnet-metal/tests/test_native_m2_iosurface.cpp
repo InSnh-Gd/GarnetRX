@@ -935,46 +935,57 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
           p_rt.kernel_writable && p_rt.gpu_pte_writable &&
           (p_rt.kernel_import_flags & kIoAccelImportWritable) != 0u);
 
-    /* 4. 2-Hit admission cache (256 MiB app / 512 MiB WS caps + recycled geometry eviction). */
+    /* 4. Hit-1 admission cache (256 MiB app / 512 MiB WS caps + LRU & recycled geometry replacement). */
     NativeIoAccelVramCache cache(kIoAccelVramCacheCapAppBytes);
     CHECK(cache.cap_bytes() == 256ull * 1024ull * 1024ull);
     const uint64_t bo64m = 64ull * 1024ull * 1024ull;
-    CHECK(!cache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 100ull));
-    CHECK(!cache.is_admitted(10u, 3840u, 2160u, 30720u));
-    CHECK(cache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 200ull));
+    CHECK(!cache.record_sighting_and_should_admit(9u, 3840u, 2160u, 30720u, 300ull << 20, 50ull));
+    CHECK(cache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 100ull));
     CHECK(cache.is_admitted(10u, 3840u, 2160u, 30720u) && cache.used_bytes() == bo64m);
+    CHECK(cache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 200ull));
+    CHECK(cache.used_bytes() == bo64m);
 
     /* Triple-buffered 4K HDR RGBA16Float (3x 64 MiB = 192 MiB) stays resident; 5th evicts LRU 10. */
-    CHECK(!cache.record_sighting_and_should_admit(11u, 3840u, 2160u, 30720u, bo64m, 300ull));
-    CHECK(cache.record_sighting_and_should_admit(11u, 3840u, 2160u, 30720u, bo64m, 400ull));
-    CHECK(!cache.record_sighting_and_should_admit(12u, 3840u, 2160u, 30720u, bo64m, 500ull));
-    CHECK(cache.record_sighting_and_should_admit(12u, 3840u, 2160u, 30720u, bo64m, 600ull));
+    CHECK(cache.record_sighting_and_should_admit(11u, 3840u, 2160u, 30720u, bo64m, 300ull));
+    CHECK(cache.record_sighting_and_should_admit(12u, 3840u, 2160u, 30720u, bo64m, 500ull));
     CHECK(cache.is_admitted(10u, 3840u, 2160u, 30720u) && cache.used_bytes() == 3ull * bo64m);
-    CHECK(!cache.record_sighting_and_should_admit(13u, 3840u, 2160u, 30720u, bo64m, 650ull));
-    CHECK(cache.record_sighting_and_should_admit(13u, 3840u, 2160u, 30720u, bo64m, 660ull));
+    CHECK(cache.record_sighting_and_should_admit(13u, 3840u, 2160u, 30720u, bo64m, 650ull));
     CHECK(cache.used_bytes() == 256ull * 1024ull * 1024ull);
-    CHECK(!cache.record_sighting_and_should_admit(14u, 3840u, 2160u, 30720u, bo64m, 670ull));
-    CHECK(cache.record_sighting_and_should_admit(14u, 3840u, 2160u, 30720u, bo64m, 680ull));
+    CHECK(cache.record_sighting_and_should_admit(14u, 3840u, 2160u, 30720u, bo64m, 670ull));
     CHECK(!cache.is_admitted(10u, 3840u, 2160u, 30720u));
     CHECK(cache.is_admitted(11u, 3840u, 2160u, 30720u) && cache.is_admitted(14u, 3840u, 2160u, 30720u));
     CHECK(cache.used_bytes() == 256ull * 1024ull * 1024ull);
 
-    /* Recycled iosurface_id 11 with changed geometry invalidates active entry and re-probates. */
-    CHECK(!cache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo64m, 700ull));
+    /* Recycled iosurface_id 11 with changed geometry evicts stale entry and admits new geometry. */
+    CHECK(cache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo64m, 700ull));
     CHECK(!cache.is_admitted(11u, 3840u, 2160u, 30720u));
-    CHECK(cache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo64m, 800ull));
     CHECK(cache.is_admitted(11u, 2560u, 1440u, 10240u));
 
     /* WS cap = 512 MiB admits larger surfaces. */
     cache.set_cap_bytes(kIoAccelVramCacheCapWsBytes);
     CHECK(cache.cap_bytes() == 512ull * 1024ull * 1024ull);
     cache.set_cap_bytes(kIoAccelVramCacheCapAppBytes);
-    CHECK(!cache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 400ull));
-    CHECK(cache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 401ull));
+    CHECK(cache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 800ull));
     const uint64_t usedBeforeInv = cache.used_bytes();
     CHECK(usedBeforeInv >= (4ull << 20));
     cache.invalidate(700u);
     CHECK(cache.used_bytes() == usedBeforeInv - (4ull << 20));
+
+    /* 4a. Cached host_import seed-tracking coherency against ioaccel_vram producers. */
+    HostImportSurfaceState hi{};
+    CHECK(hi.needs_pageoff_for_read(false, 1u));
+    CHECK(!hi.needs_pageoff_for_read(true, 1u));
+    hi.init_from_locked_seed(10u);
+    CHECK(hi.seed_valid && hi.synced_seed == 10u);
+    CHECK(hi.consume_gl2_inv());
+    CHECK(!hi.consume_gl2_inv());
+    CHECK(!hi.needs_pageoff_for_read(false, 10u));
+    CHECK(hi.needs_pageoff_for_read(false, 11u));
+    CHECK(!hi.needs_pageoff_for_read(true, 11u));
+    hi.apply_pageoff_seed(11u);
+    CHECK(hi.synced_seed == 11u && hi.consume_gl2_inv() && !hi.needs_pageoff_for_read(false, 11u));
+    hi.apply_write_seed(12u);
+    CHECK(hi.synced_seed == 12u && !hi.consume_gl2_inv() && !hi.needs_pageoff_for_read(false, 12u));
 
     /* 4b. Linear vram_pitch & tiled total_size <= bo_size bounds check. */
     uint32_t linPitchPx = 0u;

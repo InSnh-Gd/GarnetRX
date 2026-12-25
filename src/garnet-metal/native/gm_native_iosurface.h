@@ -459,7 +459,6 @@ private:
 /* App budget fits triple-buffered 4K HDR RGBA16Float (63.75 MiB/frame) zero-copy in VRAM. */
 inline constexpr uint64_t kIoAccelVramCacheCapAppBytes = 256ull * 1024ull * 1024ull;
 inline constexpr uint64_t kIoAccelVramCacheCapWsBytes  = 512ull * 1024ull * 1024ull;
-inline constexpr size_t   kIoAccelVramProbationCap     = 64u;
 
 class NativeIoAccelVramCache {
 public:
@@ -489,12 +488,10 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         active_.clear();
         used_bytes_ = 0ull;
-        probation_.fill({});
     }
 
-    /* 2-hit admission: 1st sighting enters probation (returns false); 2nd sighting
-     * with matching geometry promotes to bounded LRU cache (returns true). Recycled
-     * iosurface_id with changed geometry invalidates stale entry and re-probates. */
+    /* Hit-1 admission into bounded LRU cache (returns true whenever bo_bytes <= cap_bytes_).
+     * Recycled iosurface_id with changed geometry evicts the stale entry and admits the new one. */
     inline bool record_sighting_and_should_admit(uint32_t iosurface_id,
                                                  uint32_t width,
                                                  uint32_t height,
@@ -521,44 +518,18 @@ public:
                 break;
             }
         }
-        size_t free_slot = probation_.size();
-        size_t oldest_slot = 0u;
-        uint64_t oldest_ns = UINT64_MAX;
-        for (size_t i = 0u; i < probation_.size(); ++i) {
-            auto &p = probation_[i];
-            if (p.occupied && p.iosurface_id == iosurface_id) {
-                if (p.width == width && p.height == height && p.bytes_per_row == bytes_per_row) {
-                    p.occupied = false;
-                    while (bo_bytes > cap_bytes_ - used_bytes_ && !active_.empty()) {
-                        auto victim = std::min_element(
-                            active_.begin(), active_.end(),
-                            [](const ActiveEntry &a, const ActiveEntry &b) {
-                                return a.last_used_ns < b.last_used_ns;
-                            });
-                        used_bytes_ -= victim->bo_bytes;
-                        active_.erase(victim);
-                    }
-                    active_.push_back({iosurface_id, width, height, bytes_per_row, bo_bytes, now_ns});
-                    used_bytes_ += bo_bytes;
-                    return true;
-                }
-                p.width = width;
-                p.height = height;
-                p.bytes_per_row = bytes_per_row;
-                p.seen_ns = now_ns;
-                return false;
-            }
-            if (!p.occupied && free_slot == probation_.size()) {
-                free_slot = i;
-            }
-            if (p.occupied && p.seen_ns < oldest_ns) {
-                oldest_ns = p.seen_ns;
-                oldest_slot = i;
-            }
+        while (bo_bytes > cap_bytes_ - used_bytes_ && !active_.empty()) {
+            auto victim = std::min_element(
+                active_.begin(), active_.end(),
+                [](const ActiveEntry &a, const ActiveEntry &b) {
+                    return a.last_used_ns < b.last_used_ns;
+                });
+            used_bytes_ -= victim->bo_bytes;
+            active_.erase(victim);
         }
-        const size_t dst = (free_slot < probation_.size()) ? free_slot : oldest_slot;
-        probation_[dst] = {iosurface_id, width, height, bytes_per_row, now_ns, true};
-        return false;
+        active_.push_back({iosurface_id, width, height, bytes_per_row, bo_bytes, now_ns});
+        used_bytes_ += bo_bytes;
+        return true;
     }
 
     inline bool is_admitted(uint32_t iosurface_id,
@@ -585,11 +556,6 @@ public:
                 break;
             }
         }
-        for (auto &p : probation_) {
-            if (p.occupied && p.iosurface_id == iosurface_id) {
-                p.occupied = false;
-            }
-        }
     }
 
     inline uint64_t used_bytes() const {
@@ -611,20 +577,48 @@ private:
         uint64_t bo_bytes      = 0ull;
         uint64_t last_used_ns  = 0ull;
     };
-    struct ProbationEntry {
-        uint32_t iosurface_id  = 0u;
-        uint32_t width         = 0u;
-        uint32_t height        = 0u;
-        uint32_t bytes_per_row = 0u;
-        uint64_t seen_ns       = 0ull;
-        bool     occupied      = false;
-    };
 
     mutable std::mutex mu_;
     uint64_t cap_bytes_ = kIoAccelVramCacheCapAppBytes;
     uint64_t used_bytes_ = 0ull;
     std::vector<ActiveEntry> active_;
-    std::array<ProbationEntry, kIoAccelVramProbationCap> probation_ = {};
+};
+
+/* ---- Cached host_import IOSurface Seed-Tracking Coherency State ---- */
+
+struct HostImportSurfaceState {
+    uint32_t synced_seed   = 0u;
+    bool     seed_valid    = false;
+    bool     needs_gl2_inv = false;
+
+    inline void init_from_locked_seed(uint32_t locked_seed) {
+        synced_seed = locked_seed;
+        seed_valid = true;
+        needs_gl2_inv = true;
+    }
+
+    inline bool needs_pageoff_for_read(bool is_full_overwrite, uint32_t cur_seed) const {
+        if (is_full_overwrite) return false;
+        return !seed_valid || cur_seed != synced_seed;
+    }
+
+    inline void apply_pageoff_seed(uint32_t locked_seed) {
+        synced_seed = locked_seed;
+        seed_valid = true;
+        needs_gl2_inv = true;
+    }
+
+    inline void apply_write_seed(uint32_t new_seed) {
+        synced_seed = new_seed;
+        seed_valid = true;
+        needs_gl2_inv = false;
+    }
+
+    inline bool consume_gl2_inv() {
+        const bool v = needs_gl2_inv;
+        needs_gl2_inv = false;
+        return v;
+    }
 };
 
 /* ---- Selector 59/60 ioaccel_vram Sync & Coherency State Machine ---- */

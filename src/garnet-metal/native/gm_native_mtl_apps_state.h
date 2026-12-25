@@ -95,11 +95,16 @@ bool mtl_data_type_to_air_fc(uint64_t mtl_data_type,
 /* Compute deterministic 64-bit hash over sorted function constant bindings. */
 uint64_t compute_func_constants_hash(const std::vector<FuncConstValue> &fcs);
 
-/* Sort + deduplicate (last wins) by index and validate every required AIR function constant
- * is supplied. Fails closed on missing required FC or oversized list. */
+/* Filter out undeclared constants (per Metal spec, extra values not referenced by the
+ * function are ignored), sort + deduplicate (last wins) by index, and validate every
+ * required AIR function constant is supplied. Fails closed on missing required FC or oversized list. */
 bool finalize_and_validate_func_constants(const std::vector<AirFuncConstDecl> &decls,
                                           std::vector<FuncConstValue> &inout_values,
                                           std::string &out_error);
+
+/* Return true if index is declared by the AIR function's constant metadata. */
+bool is_declared_func_constant_index(const std::vector<AirFuncConstDecl> &decls,
+                                     uint32_t index);
 
 /* Resolve a named function constant against AIR metadata declarations. */
 bool resolve_named_func_constant_index(const std::vector<AirFuncConstDecl> &decls,

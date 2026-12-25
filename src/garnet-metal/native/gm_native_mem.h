@@ -13,6 +13,8 @@
 #include "gm_native_ws_policy.h"
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -32,7 +34,21 @@ inline constexpr uint32_t kGfx12IsaCodeEnd          = 0xBF9F0000u;
 inline constexpr uint64_t kDefaultCodeHeapBytes     = 4ull * 1024ull * 1024ull;
 inline constexpr uint64_t kDefaultVramRecycleCap    = 256ull * 1024ull * 1024ull;
 inline constexpr uint64_t kDefaultGttRecycleCap     = 128ull * 1024ull * 1024ull;
+inline constexpr uint64_t kWsGttRecycleCap          = 32ull * 1024ull * 1024ull;
 inline constexpr uint64_t kMaxRecycleBlockBytes     = 256ull * 1024ull * 1024ull;
+
+inline constexpr uint64_t default_gtt_recycle_cap(bool is_window_server) {
+    return is_window_server ? kWsGttRecycleCap : kDefaultGttRecycleCap;
+}
+
+inline bool native_process_is_window_server() {
+#if defined(__APPLE__) && defined(__MACH__)
+    const char *prog = getprogname();
+    return prog != nullptr && std::strcmp(prog, "WindowServer") == 0;
+#else
+    return false;
+#endif
+}
 inline constexpr uint32_t kFullBarThresholdPercent  = 90u;
 
 /* Mirrors AMDGPU_VM_PAGE_* / MTYPE bits without requiring DRM headers in callers. */

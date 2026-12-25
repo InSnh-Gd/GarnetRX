@@ -2081,6 +2081,10 @@ static const void *gm_resource_root(id obj) {
                 opts.skip_start_barrier = false;
             }
         } else if ([tex gmIsIoSurfaceHostImport]) {
+            [tex gmBeginIoSurfaceUse:isWrite overwrite:NO];
+            if ([tex gmConsumeIoAccelNeedsGl2Inv]) {
+                opts.skip_start_barrier = false;
+            }
             if (isWrite) opts.force_sync_wait = true;
         } else {
             [tex gmBeginIoSurfaceUse:firstWrite overwrite:NO];

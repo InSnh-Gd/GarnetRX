@@ -497,7 +497,8 @@ bool NativeComputeRunner::init(std::string &out_error) {
             return sr.ok;
         };
         impl_->recycle_pool = std::make_unique<PureVramRecyclePool>(
-            pool_ops, kDefaultVramRecycleCap, kDefaultGttRecycleCap);
+            pool_ops, kDefaultVramRecycleCap,
+            default_gtt_recycle_cap(native_process_is_window_server()));
     }
     return true;
 #endif

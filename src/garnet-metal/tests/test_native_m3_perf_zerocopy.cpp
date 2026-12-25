@@ -1592,36 +1592,32 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               ioaccel_import_gpu_pte_writable(kMtlTexUsageShaderRead),
           "ZeroCopyWritable: F_WRITABLE vs always-writable GPU PTE");
 
-    /* 3. 2-Hit admission cache (256 MiB app / 512 MiB WS caps + recycled geometry eviction). */
+    /* 3. Hit-1 admission cache (256 MiB app / 512 MiB WS caps + LRU & recycled geometry replacement). */
     NativeIoAccelVramCache vcache(kIoAccelVramCacheCapAppBytes);
     const uint64_t bo64m = 64ull * 1024ull * 1024ull;
-    CHECK(!vcache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 100ull),
-          "ZeroCopyCache: 1st hit enters probation");
+    CHECK(vcache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 100ull) &&
+              vcache.used_bytes() == bo64m,
+          "ZeroCopyCache: 1st hit admits directly when within cap");
     CHECK(vcache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 200ull) &&
               vcache.used_bytes() == bo64m,
-          "ZeroCopyCache: 2nd hit promotes to active");
-    CHECK(!vcache.record_sighting_and_should_admit(11u, 3840u, 2160u, 30720u, bo64m, 300ull) &&
-              vcache.record_sighting_and_should_admit(11u, 3840u, 2160u, 30720u, bo64m, 400ull) &&
-              !vcache.record_sighting_and_should_admit(12u, 3840u, 2160u, 30720u, bo64m, 500ull) &&
-              vcache.record_sighting_and_should_admit(12u, 3840u, 2160u, 30720u, bo64m, 600ull) &&
-              !vcache.record_sighting_and_should_admit(13u, 3840u, 2160u, 30720u, bo64m, 620ull) &&
-              vcache.record_sighting_and_should_admit(13u, 3840u, 2160u, 30720u, bo64m, 640ull) &&
-              !vcache.record_sighting_and_should_admit(14u, 3840u, 2160u, 30720u, bo64m, 660ull) &&
-              vcache.record_sighting_and_should_admit(14u, 3840u, 2160u, 30720u, bo64m, 680ull) &&
+          "ZeroCopyCache: repeat hit refreshes LRU without double counting");
+    CHECK(vcache.record_sighting_and_should_admit(11u, 3840u, 2160u, 30720u, bo64m, 300ull) &&
+              vcache.record_sighting_and_should_admit(12u, 3840u, 2160u, 30720u, bo64m, 500ull) &&
+              vcache.record_sighting_and_should_admit(13u, 3840u, 2160u, 30720u, bo64m, 620ull) &&
+              vcache.record_sighting_and_should_admit(14u, 3840u, 2160u, 30720u, bo64m, 660ull) &&
               !vcache.is_admitted(10u, 3840u, 2160u, 30720u) &&
               vcache.used_bytes() == kIoAccelVramCacheCapAppBytes,
           "ZeroCopyCache: 256 MiB app cap fits 4x 64 MiB and evicts LRU on 5th");
-    CHECK(!vcache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo64m, 700ull) &&
-              !vcache.is_admitted(11u, 3840u, 2160u, 30720u),
-          "ZeroCopyCache: recycled iosurface_id with changed geometry invalidates stale entry");
+    CHECK(vcache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo64m, 700ull) &&
+              !vcache.is_admitted(11u, 3840u, 2160u, 30720u) &&
+              vcache.is_admitted(11u, 2560u, 1440u, 10240u),
+          "ZeroCopyCache: recycled iosurface_id with changed geometry replaces stale entry");
     vcache.set_cap_bytes(kIoAccelVramCacheCapWsBytes);
     CHECK(vcache.cap_bytes() == 512ull * 1024ull * 1024ull, "ZeroCopyCache: 512 MiB WS cap");
     /* Failed import must return admitted budget via invalidate(). */
     vcache.set_cap_bytes(kIoAccelVramCacheCapAppBytes);
-    CHECK(!vcache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 400ull),
-          "ZeroCopyCache: surface 700 first sighting enters probation");
-    CHECK(vcache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 401ull),
-          "ZeroCopyCache: surface 700 admitted on second sighting");
+    CHECK(vcache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 800ull),
+          "ZeroCopyCache: surface 700 admitted on first sighting");
     const uint64_t used_before_inv = vcache.used_bytes();
     CHECK(used_before_inv >= (4ull << 20), "ZeroCopyCache: admitted surface accounts 4 MiB");
     vcache.invalidate(700u);
