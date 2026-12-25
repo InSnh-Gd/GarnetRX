@@ -230,11 +230,11 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     if (!contig || !mapped || size == 0u) {
         return nil;
     }
-    return [NSData dataWithBytesNoCopy:const_cast<void *>(mapped)
-                                length:size
-                           deallocator:^(void *, NSUInteger) {
-                               (void)contig;
-                           }];
+    return [[NSData alloc] initWithBytesNoCopy:const_cast<void *>(mapped)
+                                        length:size
+                                   deallocator:^(void *, NSUInteger) {
+                                       (void)contig;
+                                   }];
 }
 
 } // namespace
