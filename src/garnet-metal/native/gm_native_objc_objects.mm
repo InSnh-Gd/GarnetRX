@@ -2219,11 +2219,18 @@ supportIndirectCommandBuffers:supportIcb
         (localSize[0] == _defaultLocal[0] &&
          localSize[1] == _defaultLocal[1] &&
          localSize[2] == _defaultLocal[2]);
-    const bool wgSpecEnabled =
+    static const bool kWgSpecEnabled =
         gm::native::mtl::native_wg_specialize_enabled(std::getenv("GARNET_NATIVE_WG_SPECIALIZE"));
     const auto wgAction = gm::native::mtl::plan_wg_specialize_action(
-        wgSpecEnabled, _hasFixedReqdWG ? true : false, partial ? true : false,
+        kWgSpecEnabled, _hasFixedReqdWG ? true : false, partial ? true : false,
         isDefaultLocal, _variants.size());
+
+    static const bool kIsWs = gm::native::mtl::is_current_process_window_server();
+    static const bool kRtSidecar =
+        gm::native::rt::native_rt_curves_ready(kIsWs, std::getenv("GARNET_RT_CURVES"), true) ||
+        gm::native::rt::native_rt_motion_ready(kIsWs, std::getenv("GARNET_RT_MOTION"), true);
+    static const bool kDiskCacheEnvReady =
+        gm::native::native_disk_cache_ready(kIsWs, std::getenv("GARNET_NATIVE_DISK_CACHE"));
 
     if (wgAction == gm::native::mtl::WgSpecializeAction::UseDynamicFallback) {
         if (_hasDynamicWgKernel) {
@@ -2233,10 +2240,6 @@ supportIndirectCommandBuffers:supportIcb
         NSData *bc = [_function gmBitcodeData];
         NSString *entry = [_function gmEntryName];
         if (bc && bc.length > 0 && entry && entry.length > 0) {
-            const bool isWs = gm::native::mtl::is_current_process_window_server();
-            const bool rtSidecar =
-                gm::native::rt::native_rt_curves_ready(isWs, std::getenv("GARNET_RT_CURVES"), true) ||
-                gm::native::rt::native_rt_motion_ready(isWs, std::getenv("GARNET_RT_MOTION"), true);
             gm::native::NativeCompiledKernel dynCompiled{};
             std::string derr;
             std::lock_guard<std::mutex> runLock(_core->runnerMutex);
@@ -2254,7 +2257,7 @@ supportIndirectCommandBuffers:supportIcb
                     nullptr, nullptr,
                     _linkedFunctionNames.empty() ? nullptr : &_linkedFunctionNames,
                     _externalLinkedTargets.empty() ? nullptr : &_externalLinkedTargets,
-                    rtSidecar,
+                    kRtSidecar,
                     _linkedFunctionGroups.empty() ? nullptr : &_linkedFunctionGroups)) {
                 _dynamicWgKernel = dynCompiled;
                 _hasDynamicWgKernel = YES;
@@ -2277,12 +2280,10 @@ supportIndirectCommandBuffers:supportIcb
     gm::native::NativeCompiledKernel compiled;
     std::string err;
     const uint32_t ls[3] = {localSize[0], localSize[1], localSize[2]};
-    const bool isWs = gm::native::mtl::is_current_process_window_server();
-    const bool rtSidecar =
-        gm::native::rt::native_rt_curves_ready(isWs, std::getenv("GARNET_RT_CURVES"), true) ||
-        gm::native::rt::native_rt_motion_ready(isWs, std::getenv("GARNET_RT_MOTION"), true);
+    const bool isWs = kIsWs;
+    const bool rtSidecar = kRtSidecar;
     const bool canUseDiskCache =
-        gm::native::native_disk_cache_ready(isWs, std::getenv("GARNET_NATIVE_DISK_CACHE")) &&
+        kDiskCacheEnvReady &&
         _linkedFunctionNames.empty() && _linkedFunctionGroups.empty() &&
         _externalLinkedTargets.empty();
     gm::native::ba::ArchiveEnv cacheEnv{};

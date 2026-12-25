@@ -645,10 +645,12 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
                 return make_native_objc_error(5, [NSString stringWithFormat:@"texture %u is not usable here", image.slot]);
             if (![tex gmBuildSqImgRsrc:desc error:&error])
                 return error ?: make_native_objc_error(4, @"invalid compute texture descriptor");
+            const bool isWrite = (image.access & 2u) != 0u;
             item.textures.push_back(tex);
+            item.textureWritten.push_back(isWrite ? 1u : 0u);
             if (checked)
                 item.addressCheck.images.push_back({image.slot, [tex gmBaseGpuVA], [tex gmAllocationSize]});
-            if (image.access & 2u) item.writtenTextures.push_back(tex);
+            if (isWrite) item.writtenTextures.push_back(tex);
         }
         if (!write_texture_descriptor(table.bytes, sizeof(table.bytes), image.slot, desc))
             return make_native_objc_error(4, @"invalid compute texture slot");
@@ -687,6 +689,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         /* Shared surfaces reached through an argument buffer still need their CPU copy synced. */
         for (const auto &used : _usedSurfaces) {
             item.textures.push_back(used.first);
+            item.textureWritten.push_back(used.second ? 1u : 0u);
             if (used.second) item.writtenTextures.push_back(used.first);
         }
     }

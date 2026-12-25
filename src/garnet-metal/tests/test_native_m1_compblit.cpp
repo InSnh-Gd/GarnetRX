@@ -910,6 +910,68 @@ static int test_blit_and_sdma7_builders() {
     return 0;
 }
 
+/* ---- Suite 5: Texture/Image Hazard Appending + Runner Sizing Constants ---- */
+static int test_texture_hazard_tracking_and_sizing() {
+    ++g_suites_run;
+
+    CHECK(gm::native::kNativeComputeCodeHeapBytes == 32ull * 1024ull * 1024ull);
+    CHECK(gm::native::kNativeComputeIbRingSlots == 32u);
+    CHECK(gm::native::kNativeMaxHazardAccesses == 64u);
+
+    /* Read-read texture dispatches: elides redundant barrier. */
+    gm_native_hazard_tracker_t t;
+    gm_native_hazard_init(&t, true);
+
+    std::vector<gm_native_bo_access_t> r1;
+    const std::vector<uint64_t> buf_vas = {0x100000ull};
+    const std::vector<uint32_t> buf_flags = {GM_NATIVE_HAZARD_ACCESS_READ};
+    const std::vector<std::pair<uint64_t, bool>> tex_r = {{0x200000ull, false}};
+    CHECK(gm::native::gm_native_append_texture_hazards(r1, buf_vas, buf_flags, tex_r));
+    CHECK(r1.size() == 2u);
+    const gm_native_hazard_op_t op_r1 = {r1.data(), static_cast<uint32_t>(r1.size()),
+                                         false, false, false, false};
+    CHECK(gm_native_hazard_evaluate_and_record(&t, &op_r1) == GM_NATIVE_HAZARD_NONE);
+    CHECK(gm_native_hazard_evaluate_and_record(&t, &op_r1) == GM_NATIVE_HAZARD_NONE);
+    CHECK(t.l0_barriers == 0u);
+
+    /* Texture read -> texture write (WAR) and write -> read (RAW): MUST emit L0 barriers. */
+    std::vector<gm_native_bo_access_t> w1;
+    const std::vector<std::pair<uint64_t, bool>> tex_w = {{0x200000ull, true}};
+    CHECK(gm::native::gm_native_append_texture_hazards(w1, {}, {}, tex_w));
+    CHECK(w1.size() == 1u);
+    const gm_native_hazard_op_t op_w1 = {w1.data(), static_cast<uint32_t>(w1.size()),
+                                         false, false, false, false};
+    CHECK(gm_native_hazard_evaluate_and_record(&t, &op_w1) == GM_NATIVE_HAZARD_L0_COHERENT); /* WAR */
+    CHECK(gm_native_hazard_evaluate_and_record(&t, &op_r1) == GM_NATIVE_HAZARD_L0_COHERENT); /* RAW */
+    CHECK(t.l0_barriers == 2u);
+
+    /* Texture write -> texture write (WAW): MUST emit L0 barrier. */
+    CHECK(gm_native_hazard_evaluate_and_record(&t, &op_w1) == GM_NATIVE_HAZARD_L0_COHERENT); /* WAR */
+    CHECK(gm_native_hazard_evaluate_and_record(&t, &op_w1) == GM_NATIVE_HAZARD_L0_COHERENT); /* WAW */
+    CHECK(t.l0_barriers == 4u);
+
+    /* Independent texture BO write does NOT trigger barrier. */
+    std::vector<gm_native_bo_access_t> w2;
+    CHECK(gm::native::gm_native_append_texture_hazards(w2, {}, {}, {{0x300000ull, true}}));
+    const gm_native_hazard_op_t op_w2 = {w2.data(), static_cast<uint32_t>(w2.size()),
+                                         false, false, false, false};
+    CHECK(gm_native_hazard_evaluate_and_record(&t, &op_w2) == GM_NATIVE_HAZARD_NONE);
+
+    /* Zero backing VA fails closed (returns false -> caller disables hazard elision). */
+    std::vector<gm_native_bo_access_t> bad_va;
+    CHECK(!gm::native::gm_native_append_texture_hazards(bad_va, {}, {}, {{0ull, false}}));
+
+    /* >64 combined accesses fail closed (returns false -> caller disables hazard elision). */
+    std::vector<gm_native_bo_access_t> over;
+    std::vector<std::pair<uint64_t, bool>> many;
+    for (uint32_t i = 0u; i < gm::native::kNativeMaxHazardAccesses + 1u; ++i) {
+        many.push_back({0x400000ull + i * 0x1000ull, false});
+    }
+    CHECK(!gm::native::gm_native_append_texture_hazards(over, {}, {}, many));
+
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -917,7 +979,8 @@ int main() {
     if (test_inline_sgprs_elision_and_indirect() != 0) return 1;
     if (test_ragged_dispatch_threads_and_decomposition() != 0) return 1;
     if (test_blit_and_sdma7_builders() != 0) return 1;
-    std::printf("test_native_m1_compblit: %d/4 suites PASS (hazard, elision, ragged, blit+SDMA7)\n",
+    if (test_texture_hazard_tracking_and_sizing() != 0) return 1;
+    std::printf("test_native_m1_compblit: %d/5 suites PASS (hazard, elision, ragged, blit+SDMA7, tex-hazard+sizing)\n",
                 g_suites_run);
     return 0;
 }

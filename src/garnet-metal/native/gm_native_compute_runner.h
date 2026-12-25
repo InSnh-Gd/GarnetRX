@@ -33,6 +33,43 @@ struct radeon_info;
 
 namespace gm::native {
 
+/* Runner resource sizing constants (tested offline). */
+inline constexpr uint64_t kNativeComputeCodeHeapBytes = 32ull * 1024ull * 1024ull;
+inline constexpr uint32_t kNativeComputeIbRingSlots   = 32u;
+inline constexpr uint32_t kNativeMaxHazardAccesses    = 64u;
+
+/* Append bound texture BO accesses to a dispatch's hazard range list.
+ * Returns false (fail-closed -> caller must use conservative barrier) if any
+ * texture has a zero backing BO VA or total accesses exceed kNativeMaxHazardAccesses. */
+static inline bool gm_native_append_texture_hazards(
+    std::vector<gm_native_bo_access_t> &ranges,
+    const std::vector<uint64_t> &buffer_vas,
+    const std::vector<uint32_t> &buffer_access_flags,
+    const std::vector<std::pair<uint64_t, bool>> &tex_bo_writes) {
+    if (tex_bo_writes.empty())
+        return true;
+    if (ranges.empty() && !buffer_vas.empty()) {
+        ranges.reserve(buffer_vas.size() + tex_bo_writes.size());
+        for (size_t b = 0; b < buffer_vas.size(); ++b) {
+            if (buffer_vas[b] == 0ull)
+                continue;
+            const uint32_t flags = (b < buffer_access_flags.size())
+                                       ? buffer_access_flags[b]
+                                       : (GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
+            ranges.push_back({buffer_vas[b], 0ull, 0ull, flags});
+        }
+    }
+    for (const auto &tw : tex_bo_writes) {
+        if (tw.first == 0ull || ranges.size() >= kNativeMaxHazardAccesses)
+            return false;
+        const uint32_t flags = tw.second
+                                   ? (GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE)
+                                   : GM_NATIVE_HAZARD_ACCESS_READ;
+        ranges.push_back({tw.first, 0ull, 0ull, flags});
+    }
+    return ranges.size() <= kNativeMaxHazardAccesses;
+}
+
 namespace hybrid {
 struct TiledSdmaPacket;
 struct LinearSdmaPacket;

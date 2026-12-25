@@ -254,8 +254,10 @@ static ComputeDispatchItem blit_item(const NativeCompiledKernel &kernel, uint64_
  * fit into one IB. */
 static NSError *plan_compute_batches(GarnetDeviceCore &core, const QueueEngineState &state,
                                      std::vector<ExecBatch> &work) {
-    auto cfg = gm_native_compute_blit_config_from_env(std::getenv("GARNET_NATIVE_COMPUTE_BLIT"),
-                                                      std::getenv("GARNET_NATIVE_COMPUTE_BLIT_MIN_BYTES"));
+    static const auto kEnvBlitCfg = gm_native_compute_blit_config_from_env(
+        std::getenv("GARNET_NATIVE_COMPUTE_BLIT"),
+        std::getenv("GARNET_NATIVE_COMPUTE_BLIT_MIN_BYTES"));
+    auto cfg = kEnvBlitCfg;
     bool mixed = state.last_compute_seq || state.last_gfx_seq || state.last_gfx_tl_val;
     for (const auto &b : work)
         mixed |= b.kind == ExecBatchKind::Compute || b.kind == ExecBatchKind::RenderPass;
@@ -2225,6 +2227,7 @@ static const void *gm_resource_root(id obj) {
             std::vector<gm::native::NativeDispatchSpec> specs;
             specs.reserve(batch.dispatches.size());
             bool heapImages = false;
+            bool untrackedImages = false;
             for (size_t i = 0; i < batch.dispatches.size(); ++i) {
                 const auto &item = batch.dispatches[i];
                 gm::native::NativeDispatchSpec spec;
@@ -2258,14 +2261,41 @@ static const void *gm_resource_root(id obj) {
                 spec.buffer_vas = item.bufferVAs;
                 spec.buffer_access_flags = item.bufferAccessFlags;
                 spec.buffer_ranges = item.bufferRanges;
+                if (!item.textures.empty()) {
+                    std::vector<std::pair<uint64_t, bool>> texBoWrites;
+                    texBoWrites.reserve(item.textures.size());
+                    for (size_t ti = 0; ti < item.textures.size(); ++ti) {
+                        GarnetNativeTexture *tex = item.textures[ti];
+                        if (!tex) continue;
+                        GarnetNativeTexture *rootTex = [tex gmRootTexture] ?: tex;
+                        uint64_t tva = [rootTex gmBaseGpuVA];
+                        if (rootTex.buffer && [rootTex.buffer respondsToSelector:@selector(gmBaseGpuVA)]) {
+                            const uint64_t bva = [rootTex.buffer gmBaseGpuVA];
+                            if (bva != 0ull) tva = bva;
+                        }
+                        const bool isWrite =
+                            (ti < item.textureWritten.size())
+                                ? (item.textureWritten[ti] != 0u)
+                                : (std::find(item.writtenTextures.begin(), item.writtenTextures.end(), tex) !=
+                                   item.writtenTextures.end());
+                        texBoWrites.push_back({tva, isWrite});
+                    }
+                    if (!gm::native::gm_native_append_texture_hazards(
+                            spec.buffer_ranges, spec.buffer_vas, spec.buffer_access_flags, texBoWrites)) {
+                        untrackedImages = true;
+                    }
+                } else if (item.imageTableVA != 0ull) {
+                    /* Custom stage table without tracked texture list: fail closed. */
+                    untrackedImages = true;
+                }
                 specs.push_back(std::move(spec));
             }
 
             gm::native::NativeSubmitOptions opts;
             opts.partial_tg_override = anyPartial ? 1 : -1;
-            // The runner tracks buffer VAs only. Preserve RAW/WAW ordering for
-            // image views with the conservative per-dispatch cache barrier.
-            if (heapImages || std::any_of(specs.begin(), specs.end(), [](const auto &d) { return d.custom_stage_table_va != 0; }))
+            /* Fail closed to conservative per-dispatch barriers only when tier-2 heap
+             * or untracked/overflowing image bindings are present. */
+            if (heapImages || untrackedImages)
                 opts.hazard_track_override = 0;
 
             /* Prepare IOSurface textures bound to compute dispatches (outside runnerMutex):
@@ -2275,11 +2305,14 @@ static const void *gm_resource_root(id obj) {
              *   per docs/INVARIANTS.md (never unlock/return before GPU retires).
              * - linear mirror: sync from IOSurface before reads and sync back on retirement. */
             for (const auto &item : batch.dispatches) {
-                for (GarnetNativeTexture *tex : item.textures) {
+                for (size_t ti = 0; ti < item.textures.size(); ++ti) {
+                    GarnetNativeTexture *tex = item.textures[ti];
                     if (!tex || ![tex gmHasIoSurface]) continue;
                     const bool isWrite =
-                        std::find(item.writtenTextures.begin(), item.writtenTextures.end(), tex) !=
-                        item.writtenTextures.end();
+                        (ti < item.textureWritten.size())
+                            ? (item.textureWritten[ti] != 0u)
+                            : (std::find(item.writtenTextures.begin(), item.writtenTextures.end(), tex) !=
+                               item.writtenTextures.end());
                     prepareIoSurface(tex, isWrite, opts);
                 }
             }
@@ -2365,13 +2398,29 @@ static const void *gm_resource_root(id obj) {
                 }
             }
 
+            static const bool kEnvSyncSubmit = []() {
+                const char *v = std::getenv("GARNET_NATIVE_SYNC_SUBMIT");
+                return v && v[0] == '1';
+            }();
+            const bool needSyncWait = opts.force_sync_wait || kEnvSyncSubmit;
+            if (needSyncWait) {
+                /* Submit asynchronously under runnerMutex, then block on wait_seqno
+                 * outside runnerMutex so concurrent queues are not serialized. */
+                opts.force_async_submit = true;
+            }
             gm::native::NativeSubmitResult res;
             uint64_t seq = 0ull;
-            auto submit = [&]() {
+            {
                 std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                return _core->runner->run_dispatches_async(specs, opts, seq);
-            };
-            res = submit();
+                res = _core->runner->run_dispatches_async(specs, opts, seq);
+            }
+            if (res.ok && needSyncWait && seq != 0ull) {
+                std::string werr;
+                if (!_core->runner->wait_seqno(seq, opts.timeout_ns, werr)) {
+                    res.ok = false;
+                    res.error = werr.empty() ? "wait_seqno failed" : werr;
+                }
+            }
             recordTicket(gm::native::PendingGpuEngine::Compute, seq, 0ull, res);
             if (!res.ok) {
                 NSError *ret = gm::native::mtl::make_native_objc_error(

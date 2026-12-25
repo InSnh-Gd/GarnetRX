@@ -44,8 +44,8 @@ namespace gm::native {
 
 namespace {
 
-[[maybe_unused]] constexpr uint64_t kCodeHeapBytes = 4ull * 1024ull * 1024ull;  /* 4 MiB executable VRAM code heap */
-[[maybe_unused]] constexpr uint32_t kIbRingSlots = kDefaultInFlightRingSlots;   /* 8 in-flight IB + stage-table slots */
+[[maybe_unused]] constexpr uint64_t kCodeHeapBytes = kNativeComputeCodeHeapBytes; /* 32 MiB executable VRAM code heap */
+[[maybe_unused]] constexpr uint32_t kIbRingSlots = kNativeComputeIbRingSlots;     /* 32 in-flight IB + stage-table slots */
 [[maybe_unused]] constexpr uint64_t kIbSlotBytes = 128ull * 1024ull;            /* 128 KiB per compute/SDMA IB slot */
 [[maybe_unused]] constexpr uint64_t kIbBytes = kIbSlotBytes * kIbRingSlots;     /* 1 MiB total GTT IB ring */
 [[maybe_unused]] constexpr uint64_t kStageTableSlotStride = 512ull;             /* 448B table (grid/wg/local size) + pad */
@@ -2403,18 +2403,18 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
             return res;
         }
 
-        /* Build range-accurate hazard access list for this dispatch. */
-        gm_native_bo_access_t h_accesses[GM_NATIVE_STAGE_TABLE_MAX_BUFFERS];
+        /* Build range-accurate hazard access list (buffers + bound textures) for this dispatch. */
+        gm_native_bo_access_t h_accesses[kNativeMaxHazardAccesses];
         uint32_t h_count = 0u;
         if (!spec.buffer_ranges.empty()) {
-            for (size_t b = 0; b < spec.buffer_ranges.size() && h_count < GM_NATIVE_STAGE_TABLE_MAX_BUFFERS; ++b) {
+            for (size_t b = 0; b < spec.buffer_ranges.size() && h_count < kNativeMaxHazardAccesses; ++b) {
                 const gm_native_bo_access_t &r = spec.buffer_ranges[b];
                 if (r.bo_id == 0ull)
                     continue;
                 h_accesses[h_count++] = r;
             }
         } else {
-            for (size_t b = 0; b < spec.buffer_vas.size() && h_count < GM_NATIVE_STAGE_TABLE_MAX_BUFFERS; ++b) {
+            for (size_t b = 0; b < spec.buffer_vas.size() && h_count < kNativeMaxHazardAccesses; ++b) {
                 if (spec.buffer_vas[b] == 0ull)
                     continue;
                 uint32_t flags = (b < spec.buffer_access_flags.size())

@@ -70,6 +70,7 @@ struct ComputeDispatchItem {
     uint64_t imageTableVA = 0;
     gm::native::NativeAddressCheckInput addressCheck;
     std::vector<GarnetNativeTexture *> textures;
+    std::vector<uint8_t> textureWritten;
     std::vector<GarnetNativeTexture *> writtenTextures;
     uint32_t dynamicLdsBytes = 0u;
     bool barrierBefore = false;

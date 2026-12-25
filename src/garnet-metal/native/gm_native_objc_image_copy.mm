@@ -172,8 +172,12 @@ NSError *append_image_copy_dispatch(GarnetNativeCommandBuffer *cmd, const CopyEn
     item.local[0] = item.local[1] = 8u;
     std::copy(std::begin(image.groups), std::end(image.groups), item.groups);
     for (id object : used) {
-        if ([object isKindOfClass:GarnetNativeTexture.class]) item.textures.push_back(object);
-        else if ([object isKindOfClass:GarnetNativeBuffer.class]) item.retainedBuffers.push_back(object);
+        if ([object isKindOfClass:GarnetNativeTexture.class]) {
+            item.textures.push_back(object);
+            item.textureWritten.push_back(object == written ? 1u : 0u);
+        } else if ([object isKindOfClass:GarnetNativeBuffer.class]) {
+            item.retainedBuffers.push_back(object);
+        }
     }
     if (written) item.writtenTextures.push_back(written);
     [cmd gmAppendComputeDispatch:std::move(item)];
