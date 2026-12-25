@@ -101,7 +101,7 @@ static void record_buffer_texture(GarnetNativeCommandBuffer *cmdBuf, bool upload
         return;
     }
     GarnetNativeTexture *syncDst = upload ? tex : nil;
-    if (upload && [tex gmHasIoSurface]) [cmdBuf gmMarkIoSurfaceWrite];
+    if (upload && [tex gmHasIoSurface] && ![tex gmIsIoAccelVram]) [cmdBuf gmMarkIoSurfaceWrite];
 
     auto core = [cmdBuf gmCore];
     const copy::Extent extent{copy::blocks(static_cast<uint32_t>(size.width), td.blk_w),
@@ -204,7 +204,7 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
             5, @"copyFromTexture:toTexture: source and destination regions overlap")];
         return;
     }
-    if ([dst gmHasIoSurface]) [cmdBuf gmMarkIoSurfaceWrite];
+    if ([dst gmHasIoSurface] && ![dst gmIsIoAccelVram]) [cmdBuf gmMarkIoSurfaceWrite];
 
     auto core = [cmdBuf gmCore];
     const copy::Extent extent{copy::blocks(static_cast<uint32_t>(sourceSize.width), sd.blk_w),

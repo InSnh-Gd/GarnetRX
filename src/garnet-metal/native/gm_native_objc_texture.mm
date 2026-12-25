@@ -1474,6 +1474,13 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 - (BOOL)gmIsLinear { return _desc.prefer_linear ? YES : NO; }
 - (BOOL)gmHasIoSurface { return _hasIoSurface; }
+- (uint64_t)gmIoSurfaceAliasKey {
+    GarnetNativeTexture *root = [self gmRootTexture];
+    if (!root->_hasIoSurface || !root->_iosurface) return 0ull;
+    const uint32_t sid = IOSurfaceGetID(root->_iosurface);
+    if (sid == 0u) return 0ull;
+    return (static_cast<uint64_t>(sid) << 16) | (static_cast<uint64_t>(root->_iosurfacePlane) & 0xFFFFull);
+}
 - (BOOL)gmIsRepitchedShadow {
     GarnetNativeTexture *root = [self gmRootTexture];
     return root->_isRepitchedShadow;
@@ -1801,9 +1808,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
      * reports locked writes, so a surface that nobody has locked and the GPU has
      * not written is re-read on every use. */
     const uint32_t seed = IOSurfaceGetSeed(root->_iosurface);
-    if (!overwrite && !root->_iosMirrorWrites &&
-        (!root->_iosMirrorSynced || root->_iosMirrorSeed != seed ||
-         (seed == root->_iosInitialSeed && !root->_iosGpuWritten)))
+    const bool seedChanged = (!root->_iosMirrorSynced || root->_iosMirrorSeed != seed ||
+                              (seed == root->_iosInitialSeed && !root->_iosGpuWritten));
+    if (!overwrite && seedChanged && (!root->_iosMirrorWrites || (!write && root->_iosMirrorSeed != seed)))
         (void)[root gmSyncFromIoSurfaceWithError:nil];
     if (write) {
         root->_iosMirrorOwner = tSurfaceOwner;
@@ -1829,13 +1836,13 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if (!_hasIoSurface || !_iosurface || !_bo.cpu || _linearLayout.mips.empty()) {
         return NO;
     }
-    const uint32_t seed = IOSurfaceGetSeed(_iosurface);
     if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(4, @"IOSurfaceLock(read) failed");
         }
         return NO;
     }
+    const uint32_t seed = IOSurfaceGetSeed(_iosurface);
     void *base = IOSurfaceGetBaseAddressOfPlane(_iosurface, _iosurfacePlane);
     const size_t allocSize = IOSurfaceGetAllocSize(_iosurface);
     const uintptr_t surfBase = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(_iosurface));
@@ -2101,6 +2108,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         gm::native::mtl::MtlStatus::Ok) {
         return;
     }
+    if ([self gmIsRepitchedShadow] &&
+        (region.origin.x != 0 || region.origin.y != 0 ||
+         region.size.width != _desc.width || region.size.height != _desc.height)) {
+        [self gmSyncFromParentBuffer];
+    }
     gm::native::mtl::copy_texture_region_cpu(
         [self gmCpuPointer], _linearLayout, _desc, vr, const_cast<void *>(pixelBytes), true, err);
     [self gmInvalidateHiZ];
@@ -2256,6 +2268,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if (gm::native::mtl::validate_texture_region(_desc, ri, true, vr, err) !=
         gm::native::mtl::MtlStatus::Ok) {
         return;
+    }
+    if ([self gmIsRepitchedShadow]) {
+        [self gmSyncFromParentBuffer];
     }
     gm::native::mtl::copy_texture_region_cpu(
         [self gmCpuPointer], _linearLayout, _desc, vr, pixelBytes, false, err);

@@ -176,6 +176,7 @@ struct PendingAsyncCompletion {
     std::vector<std::pair<GarnetNativeEvent *, uint64_t>> hostSignalEvents;
     std::vector<std::pair<GarnetNativeFence *, uint64_t>> hostSignalFences;
     std::vector<GarnetNativeTexture *> iosurfaceWriteSyncTextures;
+    std::vector<GarnetNativeTexture *> repitchedWriteSyncTextures;
     uint64_t timeoutNS = 10000000000ull;
 };
 
@@ -628,7 +629,7 @@ static const void *gm_resource_root(id obj) {
     _lastGfxTlVal = tlVal;
     if (_core) {
         gm::native::advance_atomic_tagged_seqno(_core->lastSubmittedGfxSeq, seq);
-        gm::native::advance_atomic_tagged_seqno(_core->lastSubmittedComputeSeq, compSeq);
+        gm::native::advance_atomic_tagged_seqno(_core->lastSubmittedGfxCompSeq, compSeq);
     }
 }
 
@@ -1738,7 +1739,7 @@ static const void *gm_resource_root(id obj) {
                 ok = gfx->wait_seqno(t.seqno, timeoutNS, werr);
             }
             if (ok && t.comp_seqno != 0ull) {
-                ok = gfx->wait_seqno(t.comp_seqno, timeoutNS, werr);
+                ok = gfx->wait_comp_seqno(t.comp_seqno, timeoutNS, werr);
             }
             if (!ok) {
                 _retirementUnconfirmed = YES;
@@ -1762,6 +1763,7 @@ static const void *gm_resource_root(id obj) {
                                               isSdma ? "SDMA" : "compute", werr.c_str()]);
         }
     }
+    gm::native::mtl::reclaim_deferred_buffers(*_core);
     return nil;
 }
 
@@ -1770,6 +1772,7 @@ static const void *gm_resource_root(id obj) {
     if (err) {
         NSString *reason = err.localizedDescription ?: @"command buffer failed";
         for (GarnetNativeTexture *tex : pending.iosurfaceWriteSyncTextures) [tex gmAbandonIoSurfaceWrite];
+        for (GarnetNativeTexture *tex : pending.repitchedWriteSyncTextures) [tex gmAbandonRepitchWrite];
         for (GarnetNativeEvent *ev : pending.kernelSignaledEvents) {
             if (ev) [ev gmPoisonWithReason:reason];
         }
@@ -1784,6 +1787,9 @@ static const void *gm_resource_root(id obj) {
     /* Publish IOSurface contents before any signal: a listener may read them at once. */
     for (GarnetNativeTexture *tex : pending.iosurfaceWriteSyncTextures) {
         if (tex) (void)[tex gmSyncToIoSurfaceWithError:nil];
+    }
+    for (GarnetNativeTexture *tex : pending.repitchedWriteSyncTextures) {
+        if (tex) [tex gmSyncToParentBuffer];
     }
     for (GarnetNativeEvent *ev : pending.kernelSignaledEvents) {
         if (ev) [ev gmSyncFromKernelTimelineLive:YES];
@@ -1967,7 +1973,7 @@ static const void *gm_resource_root(id obj) {
         return nil;
     };
 
-    auto syncManagedDualCopyBuf = [&](GarnetNativeBuffer *mbuf) -> NSError * {
+    auto syncManagedDualCopyBuf = [&](GarnetNativeBuffer *mbuf, bool markGpuWritten) -> NSError * {
         if (!mbuf || ![mbuf gmIsManagedDualCopy]) {
             return nil;
         }
@@ -1976,29 +1982,31 @@ static const void *gm_resource_root(id obj) {
             return upErr ?: gm::native::mtl::make_native_objc_error(
                 4, @"Managed dual-copy SDMA upload failed");
         }
-        [mbuf gmMarkManagedGpuWritten];
+        if (markGpuWritten && ![mbuf gmIsReadOnly]) {
+            [mbuf gmMarkManagedGpuWritten];
+        }
         return nil;
     };
 
     auto syncManagedBuffersForBatch = [&](const gm::native::mtl::ExecBatch &b) -> NSError * {
         for (id obj : retainList) {
             if (obj && [obj isKindOfClass:[GarnetNativeBuffer class]]) {
-                if (NSError *e = syncManagedDualCopyBuf(static_cast<GarnetNativeBuffer *>(obj))) {
+                if (NSError *e = syncManagedDualCopyBuf(static_cast<GarnetNativeBuffer *>(obj), true)) {
                     return e;
                 }
             }
         }
         for (const auto &d : b.dispatches) {
             for (GarnetNativeBuffer *mbuf : d.retainedBuffers) {
-                if (NSError *e = syncManagedDualCopyBuf(mbuf)) return e;
+                if (NSError *e = syncManagedDualCopyBuf(mbuf, true)) return e;
             }
         }
         for (const auto &c : b.copies) {
-            if (NSError *e = syncManagedDualCopyBuf(c.srcBuf)) return e;
-            if (NSError *e = syncManagedDualCopyBuf(c.dstBuf)) return e;
+            if (NSError *e = syncManagedDualCopyBuf(c.srcBuf, false)) return e;
+            if (NSError *e = syncManagedDualCopyBuf(c.dstBuf, true)) return e;
         }
         for (const auto &f : b.fills) {
-            if (NSError *e = syncManagedDualCopyBuf(f.dstBuf)) return e;
+            if (NSError *e = syncManagedDualCopyBuf(f.dstBuf, true)) return e;
         }
         return nil;
     };
@@ -2009,9 +2017,32 @@ static const void *gm_resource_root(id obj) {
         return failure;
     }
 
+    /* Track same-CB IOSurface writers by (iosurface_id, plane) so a distinct wrapper
+     * sampling the same surface later in this CB flushes and publishes the writer first. */
+    std::unordered_map<uint64_t, GarnetNativeTexture *> cbWrittenIoSurfaceByKey;
+    auto syncIoSurfaceAlias = [&](GarnetNativeTexture *tex, bool isWrite) {
+        if (!tex) return;
+        const uint64_t key = [tex gmIoSurfaceAliasKey];
+        if (key == 0ull) return;
+        GarnetNativeTexture *root = [tex gmRootTexture];
+        auto it = cbWrittenIoSurfaceByKey.find(key);
+        if (it != cbWrittenIoSurfaceByKey.end() && it->second && [it->second gmRootTexture] != root) {
+            GarnetNativeTexture *writer = it->second;
+            (void)flushPendingTicketsNow();
+            (void)[writer gmSyncToIoSurfaceWithError:nil];
+            auto &written = outPending.iosurfaceWriteSyncTextures;
+            written.erase(std::remove(written.begin(), written.end(), writer), written.end());
+            cbWrittenIoSurfaceByKey.erase(it);
+        }
+        if (isWrite) {
+            cbWrittenIoSurfaceByKey[key] = tex;
+        }
+    };
+
     auto prepareIoSurface = [&](GarnetNativeTexture *tex, bool isWrite,
                                 gm::native::NativeSubmitOptions &opts) {
         retainObj(tex);
+        syncIoSurfaceAlias(tex, isWrite);
         auto &written = outPending.iosurfaceWriteSyncTextures;
         const bool firstWrite = isWrite && std::find(written.begin(), written.end(), tex) == written.end();
         if ([tex gmIsIoAccelVram]) {
@@ -2324,15 +2355,23 @@ static const void *gm_resource_root(id obj) {
             for (const auto &item : batch.dispatches) {
                 for (size_t ti = 0; ti < item.textures.size(); ++ti) {
                     GarnetNativeTexture *tex = item.textures[ti];
-                    if (tex && [tex gmIsRepitchedShadow]) {
-                        [tex gmSyncFromParentBuffer];
-                    }
-                    if (!tex || ![tex gmHasIoSurface]) continue;
                     const bool isWrite =
                         (ti < item.textureWritten.size())
                             ? (item.textureWritten[ti] != 0u)
                             : (std::find(item.writtenTextures.begin(), item.writtenTextures.end(), tex) !=
                                item.writtenTextures.end());
+                    if (tex && [tex gmIsRepitchedShadow]) {
+                        if (isWrite) {
+                            auto &rWritten = outPending.repitchedWriteSyncTextures;
+                            if (std::find(rWritten.begin(), rWritten.end(), tex) == rWritten.end()) {
+                                [tex gmBeginRepitchWrite:NO];
+                                rWritten.push_back(tex);
+                            }
+                        } else {
+                            [tex gmSyncFromParentBuffer];
+                        }
+                    }
+                    if (!tex || ![tex gmHasIoSurface]) continue;
                     prepareIoSurface(tex, isWrite, opts);
                 }
             }
@@ -2850,6 +2889,7 @@ static const void *gm_resource_root(id obj) {
             }
 
             if (batch.renderBlock) {
+                rctx.on_iosurface_use = syncIoSurfaceAlias;
                 gm::native::mtl::RenderPassSubmitOut rout{};
                 NSError *rerr = batch.renderBlock(rctx, rout);
                 if (!rout.retained_objects.empty()) {

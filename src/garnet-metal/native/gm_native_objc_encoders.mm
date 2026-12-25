@@ -607,7 +607,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         if (![tex gmHasIoSurface]) continue;
         const bool written = std::find(used.writtenTextures.begin(), used.writtenTextures.end(),
                                        tex) != used.writtenTextures.end();
-        if (written) [_cmdBuf gmMarkIoSurfaceWrite];
+        if (written && ![tex gmIsIoAccelVram]) [_cmdBuf gmMarkIoSurfaceWrite];
         params.surfaces.emplace_back(tex, written);
     }
     return nil;
@@ -1885,6 +1885,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     }
     /* A buffer without a second copy is visible to the CPU once the command buffer completes. */
     GarnetNativeBuffer *syncBuf = isBuf ? static_cast<GarnetNativeBuffer *>(resource) : nil;
+    GarnetNativeTexture *syncTex = isTex ? static_cast<GarnetNativeTexture *>(resource) : nil;
     if (needsHostSync && [syncBuf gmIsManagedDualCopy]) {
         /* Explicit host-visibility sync for Managed resources (SDMA VRAM->GTT readback if dual-copy). */
         [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
@@ -1895,6 +1896,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 #else
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
+            return nil;
+        }];
+    } else if (needsHostSync && syncTex && ([syncTex gmIsRepitchedShadow] || [syncTex gmHasIoSurface])) {
+        [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+            if ([syncTex gmIsRepitchedShadow]) [syncTex gmSyncToParentBuffer];
+            if ([syncTex gmHasIoSurface]) (void)[syncTex gmSyncToIoSurfaceWithError:nil];
             return nil;
         }];
     }
@@ -1928,6 +1935,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, [NSString stringWithUTF8String:err.c_str()])];
         return;
+    }
+    GarnetNativeTexture *syncTex = isTex ? static_cast<GarnetNativeTexture *>(texture) : nil;
+    if (needsHostSync && syncTex && ([syncTex gmIsRepitchedShadow] || [syncTex gmHasIoSurface])) {
+        [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+            if ([syncTex gmIsRepitchedShadow]) [syncTex gmSyncToParentBuffer];
+            if ([syncTex gmHasIoSurface]) (void)[syncTex gmSyncToIoSurfaceWithError:nil];
+            return nil;
+        }];
     }
 }
 

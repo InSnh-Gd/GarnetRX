@@ -1113,6 +1113,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             gm::native::mtl::mtl_format_to_color_attachment_fmt(in.colors[i].pixel_format));
         copts.color_write_masks[i] = _blends[i].write_mask & 0xFu;
     }
+    copts.dual_src_blend = gm_native_gfx_blend_is_dual_source(&_blends[0]);
 
     if (rpd.vertexDescriptor) {
         MTLVertexDescriptor *vd = rpd.vertexDescriptor;

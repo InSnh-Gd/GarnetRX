@@ -153,6 +153,7 @@ __attribute__((visibility("hidden")))
 - (nullable void *)gmCpuPointer;
 - (BOOL)gmIsLinear;
 - (BOOL)gmHasIoSurface;
+- (uint64_t)gmIoSurfaceAliasKey;
 - (BOOL)gmIsReadOnly;
 - (BOOL)gmIsIoAccelVram;
 - (BOOL)gmIsIoSurfaceHostImport;

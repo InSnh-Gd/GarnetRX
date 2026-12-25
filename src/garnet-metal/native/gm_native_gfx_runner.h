@@ -368,9 +368,12 @@ public:
 
     /* Wait for a previously submitted GFX timeline ticket (thread-safe). */
     bool wait_seqno(uint64_t seqno, uint64_t timeout_ns, std::string &out_error);
+    /* Wait for a previously submitted GFX-side ACE gang compute ticket (separate ring tag). */
+    bool wait_comp_seqno(uint64_t seqno, uint64_t timeout_ns, std::string &out_error);
 
     /* Lock-free monotonic completed seqno query ('GRTL' / RO seqno page when mapped). */
     uint64_t completed_seq() const;
+    uint64_t completed_comp_seq() const;
     bool has_timeline_ro_page() const;
     const NativeTimelineRoPage *timeline_ro_page() const;
     const NativeTimelineBackendOps &timeline_backend() const;

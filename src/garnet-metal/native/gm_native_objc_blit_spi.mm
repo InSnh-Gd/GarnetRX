@@ -129,7 +129,7 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
             5, @"generateMipmapsForTexture: requires a filterable, renderable 2D, array, cube or 3D texture")];
         return;
     }
-    if ([tex gmHasIoSurface]) [cmd gmMarkIoSurfaceWrite];
+    if ([tex gmHasIoSurface] && ![tex gmIsIoAccelVram]) [cmd gmMarkIoSurfaceWrite];
     [cmd gmRetainInFlight:tex];
 
     /* A 3D level is written through a linear view; the kernel applies the transfer curve. */

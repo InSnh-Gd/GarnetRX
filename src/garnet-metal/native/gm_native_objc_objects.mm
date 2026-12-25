@@ -519,6 +519,7 @@ static gm::native::MultiRingFence snapshot_submitted_rings(const GarnetDeviceCor
         core.lastSubmittedComputeSeq.load(std::memory_order_acquire),
         core.lastSubmittedSdmaSeq.load(std::memory_order_acquire),
         core.lastSubmittedGfxSeq.load(std::memory_order_acquire),
+        core.lastSubmittedGfxCompSeq.load(std::memory_order_acquire),
     };
 }
 
@@ -527,6 +528,7 @@ static gm::native::MultiRingFence snapshot_completed_rings(const GarnetDeviceCor
         core.runner ? core.runner->completed_seq() : 0ull,
         core.runner ? core.runner->completed_sdma_seq() : 0ull,
         core.gfxRunner ? core.gfxRunner->completed_seq() : 0ull,
+        core.gfxRunner ? core.gfxRunner->completed_comp_seq() : 0ull,
     };
 }
 

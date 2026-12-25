@@ -164,7 +164,7 @@ struct GarnetDeviceCore {
     gm::native::StagingGenTracker stagingGenTracker;
 
     /* Render hot-path stage-table bump arena lease pool and flat encoder pool recycling (under gfxMutex). */
-    static constexpr size_t kMaxRecycledRenderPools = 16u;
+    static constexpr size_t kMaxRecycledRenderPools = 4u;
     gm::native::AsyncRenderArenaLeasePool<gm::native::NativeBo> renderArenaPool;
     std::vector<std::shared_ptr<RecycledRenderPoolsHolder>> recycledRenderPools;
 
@@ -188,6 +188,7 @@ struct GarnetDeviceCore {
     std::atomic<uint64_t> lastSubmittedComputeSeq{0ull};
     std::atomic<uint64_t> lastSubmittedSdmaSeq{0ull};
     std::atomic<uint64_t> lastSubmittedGfxSeq{0ull};
+    std::atomic<uint64_t> lastSubmittedGfxCompSeq{0ull};
     std::atomic<uint32_t> submitInFlight{0u};
     gm::native::MultiRingDeferredBoQueue<gm::native::NativeBuffer> deferredBoQueue;
 
@@ -199,6 +200,7 @@ struct RenderPassSubmitCtx {
     bool allow_async_render = false;
     std::vector<gm::native::NativeTimelineSubmitWait> timeline_waits;
     std::vector<gm::native::NativeTimelineSubmitSignal> timeline_signals;
+    std::function<void(GarnetNativeTexture *, bool)> on_iosurface_use;
 };
 
 struct RenderPassSubmitOut {

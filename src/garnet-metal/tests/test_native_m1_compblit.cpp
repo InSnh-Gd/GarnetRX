@@ -1024,6 +1024,24 @@ static int test_texture_hazard_tracking_and_sizing() {
         cbs.clear();
         CHECK(cb_hits == 3);
 
+        /* 4th ring (gfx_comp_seq) tracks GFX-side ACE gang independently of compute_seq
+         * and drains cleanly to 0 across Compute + SDMA + GFX + GFX-Compute. */
+        constexpr uint64_t kCompTag = 2ull << 59;
+        uint64_t bo_gang = 0x2c00ull;
+        q.enqueue_or_free(bo_gang, {0ull, 4ull, kUmqTag | 8ull, kCompTag | 5ull},
+                          {0ull, 4ull, kUmqTag | 8ull, kCompTag | 4ull},
+                          free_fn, cbs, [&]() { ++cb_hits; });
+        CHECK(q.pending_count() == 1u);
+        /* Advancing compute_seq alone does not satisfy gfx_comp_seq; advancing gfx_comp_seq does. */
+        q.reclaim({kCompTag | 9ull, 4ull, kUmqTag | 8ull, kCompTag | 4ull}, free_fn, cbs);
+        CHECK(q.pending_count() == 1u);
+        q.reclaim({0ull, 4ull, kUmqTag | 8ull, kCompTag | 5ull}, free_fn, cbs);
+        CHECK(q.pending_count() == 0u);
+        CHECK(freed.size() == 4u && freed[3] == 0x2c00ull);
+        for (auto &fn : cbs) fn();
+        cbs.clear();
+        CHECK(cb_hits == 4);
+
         /* drain_all frees remaining entries on device teardown. */
         uint64_t bo3 = 0x3000ull;
         q.enqueue_or_free(bo3, {kUmqTag | 20ull, 0ull, 0ull},
@@ -1032,10 +1050,20 @@ static int test_texture_hazard_tracking_and_sizing() {
         CHECK(q.pending_count() == 1u);
         q.drain_all(free_fn, cbs);
         CHECK(q.pending_count() == 0u);
-        CHECK(freed.size() == 4u && freed[3] == 0x3000ull);
+        CHECK(freed.size() == 5u && freed[4] == 0x3000ull);
         for (auto &fn : cbs) fn();
-        CHECK(cb_hits == 4);
+        CHECK(cb_hits == 5);
     }
+
+    /* Staged IOSurface retire gating (ioaccel_vram does not force scheduleAtRetire)
+     * and area-limited clear preservation (partial scissor clear never overwrites whole). */
+    CHECK(!gm::native::iosurface_write_needs_staged_retire(false, false));
+    CHECK(!gm::native::iosurface_write_needs_staged_retire(true, true));
+    CHECK(gm::native::iosurface_write_needs_staged_retire(true, false));
+    CHECK(gm::native::render_clear_overwrites_whole(false, true, 128u, 128u, 128u, 128u));
+    CHECK(!gm::native::render_clear_overwrites_whole(true, true, 128u, 128u, 128u, 128u));
+    CHECK(!gm::native::render_clear_overwrites_whole(false, false, 128u, 128u, 128u, 128u));
+    CHECK(!gm::native::render_clear_overwrites_whole(false, true, 256u, 128u, 128u, 128u));
 
     return 0;
 }

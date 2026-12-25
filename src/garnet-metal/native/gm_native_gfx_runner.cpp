@@ -1150,6 +1150,7 @@ struct NativeGfxRunner::Impl {
     NativeTimelineBackendOps timeline_ops = {};
     NativeInFlightRing ib_ring{kGfxIbRingSlots};
     std::atomic<uint64_t> last_retired_seq{0ull};
+    std::atomic<uint64_t> last_retired_comp_seq{0ull};
     std::atomic<uint64_t> last_comp_seq{0ull};
     std::atomic<uint64_t> slot_comp_seq[kGfxIbRingSlots] = {};
 #if defined(__APPLE__)
@@ -1302,6 +1303,7 @@ bool NativeGfxRunner::init([[maybe_unused]] uint64_t border_color_va, std::strin
     }
     impl_->ib_ring.reset(kGfxIbRingSlots);
     impl_->last_retired_seq.store(0ull, std::memory_order_release);
+    impl_->last_retired_comp_seq.store(0ull, std::memory_order_release);
 
     preamble_cfg_ = {};
     preamble_cfg_.gpu_profile = gpu_profile_;
@@ -1336,13 +1338,13 @@ void NativeGfxRunner::shutdown() {
         for (uint32_t i = 0u; i < kGfxIbRingSlots; ++i) {
             const uint64_t sc = impl_->slot_comp_seq[i].load(std::memory_order_acquire);
             if (sc != 0ull) {
-                (void)wait_seqno(sc, kGfxShutdownDrainTimeoutNs, drain_err);
+                (void)wait_comp_seqno(sc, kGfxShutdownDrainTimeoutNs, drain_err);
                 impl_->slot_comp_seq[i].store(0ull, std::memory_order_release);
             }
         }
         const uint64_t pending_comp = impl_->last_comp_seq.load(std::memory_order_acquire);
         if (pending_comp != 0ull) {
-            (void)wait_seqno(pending_comp, kGfxShutdownDrainTimeoutNs, drain_err);
+            (void)wait_comp_seqno(pending_comp, kGfxShutdownDrainTimeoutNs, drain_err);
         }
     }
 #if defined(__APPLE__)
@@ -1354,6 +1356,7 @@ void NativeGfxRunner::shutdown() {
         impl_->timeline_ops = {};
         impl_->ib_ring.reset(kGfxIbRingSlots);
         impl_->last_retired_seq.store(0ull, std::memory_order_release);
+        impl_->last_retired_comp_seq.store(0ull, std::memory_order_release);
         impl_->last_comp_seq.store(0ull, std::memory_order_release);
         for (uint32_t i = 0u; i < kGfxIbRingSlots; ++i) {
             impl_->slot_comp_seq[i].store(0ull, std::memory_order_release);
@@ -1520,7 +1523,7 @@ bool NativeGfxRunner::ensure_task_scratch(uint32_t required_bpw,
         for (uint32_t i = 0u; i < kGfxIbRingSlots; ++i) {
             const uint64_t sc = impl_->slot_comp_seq[i].load(std::memory_order_acquire);
             if (sc != 0ull) {
-                if (!wait_seqno(sc, timeout_ns, out_error)) {
+                if (!wait_comp_seqno(sc, timeout_ns, out_error)) {
                     return false;
                 }
                 impl_->slot_comp_seq[i].store(0ull, std::memory_order_release);
@@ -1904,6 +1907,36 @@ bool NativeGfxRunner::wait_seqno(uint64_t seqno, uint64_t timeout_ns, std::strin
 #endif
 }
 
+bool NativeGfxRunner::wait_comp_seqno(uint64_t seqno, uint64_t timeout_ns, std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)seqno;
+    (void)timeout_ns;
+    out_error = "NativeGfxRunner::wait_comp_seqno requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!initialized_ || !impl_ || !impl_->drm_dev) {
+        out_error = "NativeGfxRunner is not initialized";
+        return false;
+    }
+    if (seqno == 0ull || gfx_seqno_tag_ge(completed_comp_seq(), seqno)) {
+        return true;
+    }
+    bool busy = false;
+    const int r = ac_drm_darwin_wait_seqno(impl_->drm_dev, seqno, timeout_ns, &busy);
+    if (r != 0 || busy) {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "ac_drm_darwin_wait_seqno(GFX-COMP seq=0x%llx) failed: r=%d busy=%d",
+                      (unsigned long long)seqno, r, busy ? 1 : 0);
+        out_error = msg;
+        return false;
+    }
+    gfx_advance_atomic_seq(impl_->last_retired_comp_seq, seqno);
+    cpu_full_fence();
+    return true;
+#endif
+}
+
 uint64_t NativeGfxRunner::completed_seq() const {
 #ifdef HAVE_AMDGPU_DARWIN
     if (!impl_) return 0ull;
@@ -1920,6 +1953,27 @@ uint64_t NativeGfxRunner::completed_seq() const {
         }
     }
     return impl_->last_retired_seq.load(std::memory_order_acquire);
+#else
+    return 0ull;
+#endif
+}
+
+uint64_t NativeGfxRunner::completed_comp_seq() const {
+#ifdef HAVE_AMDGPU_DARWIN
+    if (!impl_) return 0ull;
+    if (initialized_ && impl_->drm_dev) {
+        const uint64_t peek = ac_drm_darwin_peek_retired_seqno(impl_->drm_dev, AMDGPU_HW_IP_COMPUTE);
+        if (peek != 0ull) {
+            const uint64_t cur = impl_->last_retired_comp_seq.load(std::memory_order_acquire);
+            if ((cur & kGfxSeqRingTagMask) == 0ull ||
+                (cur & kGfxSeqRingTagMask) == (peek & kGfxSeqRingTagMask)) {
+                if ((peek & ~kGfxSeqRingTagMask) > (cur & ~kGfxSeqRingTagMask)) {
+                    return peek;
+                }
+            }
+        }
+    }
+    return impl_->last_retired_comp_seq.load(std::memory_order_acquire);
 #else
     return 0ull;
 #endif

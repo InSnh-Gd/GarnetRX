@@ -2023,29 +2023,27 @@ bool NativeComputeRunner::wait_sdma_seqno(uint64_t seqno, uint64_t timeout_ns, s
 #endif
 }
 
-uint64_t NativeComputeRunner::completed_seq() const {
-    if (!impl_) return 0ull;
+static uint64_t peek_ring_completed_seq(bool initialized, struct ac_drm_device *drm_dev,
+                                        uint32_t hw_ip, const std::atomic<uint64_t> &last_retired) {
+    const uint64_t cur = last_retired.load(std::memory_order_acquire);
 #ifdef HAVE_AMDGPU_DARWIN
-    if (initialized_ && impl_->drm_dev) {
-        const uint64_t peek = ac_drm_darwin_peek_retired_seqno(impl_->drm_dev, AMDGPU_HW_IP_COMPUTE);
-        if (peek != 0ull) {
-            const uint64_t cur = impl_->last_retired_compute_seq.load(std::memory_order_acquire);
-            if ((cur & kSeqRingTagMask) == 0ull || (cur & kSeqRingTagMask) == (peek & kSeqRingTagMask)) {
-                if ((peek & ~kSeqRingTagMask) > (cur & ~kSeqRingTagMask)) {
-                    return peek;
-                }
-            }
-        }
+    if (initialized && drm_dev) {
+        const uint64_t peek = ac_drm_darwin_peek_retired_seqno(drm_dev, hw_ip);
+        if (peek != 0ull && ((cur & kSeqRingTagMask) == 0ull || (cur & kSeqRingTagMask) == (peek & kSeqRingTagMask)) &&
+            (peek & ~kSeqRingTagMask) > (cur & ~kSeqRingTagMask)) return peek;
     }
+#else
+    (void)initialized; (void)drm_dev; (void)hw_ip;
 #endif
-    return impl_->last_retired_compute_seq.load(std::memory_order_acquire);
+    return cur;
+}
+
+uint64_t NativeComputeRunner::completed_seq() const {
+    return impl_ ? peek_ring_completed_seq(initialized_, impl_->drm_dev, AMDGPU_HW_IP_COMPUTE, impl_->last_retired_compute_seq) : 0ull;
 }
 
 uint64_t NativeComputeRunner::completed_sdma_seq() const {
-    if (!impl_) return 0ull;
-    /* Multi-slot SDMA seqnos may complete out of order across slots; only explicit
-     * wait_sdma_seqno advances last_retired_sdma_seq. */
-    return impl_->last_retired_sdma_seq.load(std::memory_order_acquire);
+    return impl_ ? peek_ring_completed_seq(initialized_, impl_->drm_dev, AMDGPU_HW_IP_DMA, impl_->last_retired_sdma_seq) : 0ull;
 }
 
 bool NativeComputeRunner::has_timeline_ro_page() const {

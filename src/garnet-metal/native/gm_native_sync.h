@@ -737,11 +737,13 @@ struct MultiRingFence {
     uint64_t compute_seq = 0ull;
     uint64_t sdma_seq = 0ull;
     uint64_t gfx_seq = 0ull;
+    uint64_t gfx_comp_seq = 0ull;
 
     bool satisfied_by(const MultiRingFence &completed) const {
         return tagged_seqno_ge(completed.compute_seq, compute_seq) &&
                tagged_seqno_ge(completed.sdma_seq, sdma_seq) &&
-               tagged_seqno_ge(completed.gfx_seq, gfx_seq);
+               tagged_seqno_ge(completed.gfx_seq, gfx_seq) &&
+               tagged_seqno_ge(completed.gfx_comp_seq, gfx_comp_seq);
     }
 };
 
@@ -810,6 +812,22 @@ public:
 private:
     std::vector<Entry> pending_;
 };
+
+/* Pure decision helpers shared by ObjC command/render paths (tested offline):
+ * 1. Only staged (non-ioaccel_vram) IOSurface writes require scheduleAtRetire.
+ * 2. A render target clear only overwrites the whole surface when not area-limited. */
+inline bool iosurface_write_needs_staged_retire(bool has_iosurface, bool is_ioaccel_vram) {
+    return has_iosurface && !is_ioaccel_vram;
+}
+
+inline bool render_clear_overwrites_whole(bool area_limited,
+                                          bool is_load_clear,
+                                          uint64_t mip_w,
+                                          uint64_t mip_h,
+                                          uint64_t target_w,
+                                          uint64_t target_h) {
+    return !area_limited && is_load_clear && mip_w <= target_w && mip_h <= target_h;
+}
 
 } // namespace gm::native
 

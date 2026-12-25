@@ -2009,7 +2009,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     auto pools = std::move(_pools);
     auto updateFences = std::move(_pendingUpdateFences);
     for (const auto &ct : colors) {
-        if (ct.enabled && ([ct.texture gmHasIoSurface] || [ct.resolveTexture gmHasIoSurface])) {
+        if (ct.enabled && (([ct.texture gmHasIoSurface] && ![ct.texture gmIsIoAccelVram]) ||
+                           ([ct.resolveTexture gmHasIoSurface] && ![ct.resolveTexture gmIsIoAccelVram]))) {
             [_cmdBuf gmMarkIoSurfaceWrite];
             break;
         }
@@ -2117,15 +2118,22 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
         /* A clear of part of a target must keep the rest. */
         auto clearsWhole = [&](const RecordedColorTarget &ct) {
-            return ct.loadAction == MTLLoadActionClear &&
-                   std::max<NSUInteger>(1, ct.texture.width >> ct.level) <= targetW &&
-                   std::max<NSUInteger>(1, ct.texture.height >> ct.level) <= targetH;
+            return gm::native::render_clear_overwrites_whole(
+                areaLimited, ct.loadAction == MTLLoadActionClear,
+                std::max<NSUInteger>(1, ct.texture.width >> ct.level),
+                std::max<NSUInteger>(1, ct.texture.height >> ct.level),
+                targetW, targetH);
         };
         IoSurfaceWrites surfaceWrites;
         for (const auto &ct : colors) {
             if (!ct.enabled) continue;
+            if (submitCtx.on_iosurface_use && [ct.texture gmHasIoSurface]) submitCtx.on_iosurface_use(ct.texture, true);
             surfaceWrites.begin(ct.texture, clearsWhole(ct));
-            if (ct.needsResolve) surfaceWrites.begin(ct.resolveTexture, !areaLimited);
+            if (ct.needsResolve) {
+                if (submitCtx.on_iosurface_use && [ct.resolveTexture gmHasIoSurface])
+                    submitCtx.on_iosurface_use(ct.resolveTexture, true);
+                surfaceWrites.begin(ct.resolveTexture, !areaLimited);
+            }
         }
 
         /* 1. Determine GPU clears needed (tiled/MSAA color targets, depth, stencil)
@@ -2298,6 +2306,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             for (uint32_t ti = 0u; ti < tc; ++ti) {
                 GarnetNativeTexture *stex = tp[ti].second;
                 if (stex && [stex gmHasIoSurface]) {
+                    if (submitCtx.on_iosurface_use) submitCtx.on_iosurface_use(stex, false);
                     [stex gmBeginIoSurfaceUse:NO overwrite:NO];
                     if ([stex gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
                 }
