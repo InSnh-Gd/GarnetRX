@@ -545,6 +545,19 @@ static int test_ragged_dispatch_threads_and_decomposition() {
         CHECK(rplan.decomp.regions[0].groups[0] == 32u &&
               rplan.decomp.regions[0].groups[1] == 3u &&
               rplan.decomp.regions[0].groups[2] == 3u);
+
+        /* 1D 10000-thread ragged dispatch with tg=(64,1,1): grid-tile -> (256,1,1) x 40;
+         * partition-observing -> (64,1,1) x 157; fail-closed if lowered WG disagrees. */
+        const uint32_t t10k[3] = {10000u, 1u, 1u};
+        const uint32_t tg64[3] = {64u, 1u, 1u};
+        const uint32_t tg256[3] = {256u, 1u, 1u};
+        CHECK(gm::native::gm_native_runner_plan_dispatch_threads(t10k, tg64, true, true, true, &rplan));
+        CHECK(rplan.decomp.regions[0].local[0] == 256u && rplan.decomp.regions[0].groups[0] == 40u);
+        CHECK(gm::native::gm_native_runner_plan_dispatch_threads(t10k, tg64, false, true, true, &rplan));
+        CHECK(rplan.decomp.regions[0].local[0] == 64u && rplan.decomp.regions[0].groups[0] == 157u);
+        CHECK(gm::native::gm_native_validate_compiled_wg_size(true, false, true, tg64, tg256));
+        CHECK(!gm::native::gm_native_validate_compiled_wg_size(true, false, false, tg64, tg256));
+        CHECK(gm::native::gm_native_validate_compiled_wg_size(true, false, false, tg64, tg64));
     }
 
     /* Non-multiple origins must fail closed rather than mis-addressing global IDs. */

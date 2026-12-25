@@ -358,6 +358,27 @@ static inline bool gm_native_runner_plan_dispatch_threads(
     return true;
 }
 
+/* Fail-closed parity check between requested local_size and compiler-lowered workgroup_size
+ * for partial_threadgroups variants so uses_grid_tiles can never disagree with the shader. */
+static inline bool gm_native_validate_compiled_wg_size(
+    bool partial_threadgroups,
+    bool dynamic_workgroup_size,
+    bool uses_grid_tiles,
+    const uint32_t requested_local[3],
+    const uint32_t lowered_local[3]) {
+    if (!partial_threadgroups || dynamic_workgroup_size || !lowered_local || lowered_local[0] == 0u)
+        return true;
+    if (uses_grid_tiles) {
+        return lowered_local[0] == GM_NATIVE_GRID_TILE_WORKGROUP_X &&
+               lowered_local[1] == 1u && lowered_local[2] == 1u;
+    }
+    if (!requested_local || requested_local[0] == 0u || requested_local[1] == 0u || requested_local[2] == 0u)
+        return true;
+    return lowered_local[0] == requested_local[0] &&
+           lowered_local[1] == requested_local[1] &&
+           lowered_local[2] == requested_local[2];
+}
+
 struct NativeRegionDispatch {
     uint32_t start_wg[3] = {0u, 0u, 0u}; /* COMPUTE_START_X/Y/Z in nominal workgroups */
     uint32_t end_wg[3] = {0u, 0u, 0u};   /* DISPATCH_DIRECT X/Y/Z (end when start != 0) */

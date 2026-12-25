@@ -1422,23 +1422,22 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
         out_error = "gm_mesa_compile_compute_nir_gfx12 failed: " + compiled.error;
         return false;
     }
-
+    if (!gm_native_validate_compiled_wg_size(partial_threadgroups, dynamic_workgroup_size,
+                                             compiled.uses_grid_tiles, local_size,
+                                             compiled.lowered_workgroup_size)) {
+        out_error = "partial_threadgroups lowered workgroup_size disagrees with uses_grid_tiles";
+        return false;
+    }
     /* Upload ISA into VRAM executable code heap with 256B alignment + 64B s_code_end guard. */
     const size_t code_bytes = compiled.code.size() * sizeof(uint32_t);
     const uint64_t aligned_off = align_up(code_heap_cursor_, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
     const uint64_t needed_end = aligned_off + code_bytes + kCodeGuardBytes;
-    if (needed_end > code_heap_bo_.size) {
-        out_error = "VRAM code heap exhausted";
-        return false;
-    }
-
+    if (needed_end > code_heap_bo_.size) { out_error = "VRAM code heap exhausted"; return false; }
     auto *dst = static_cast<uint8_t *>(code_heap_bo_.cpu) + aligned_off;
     std::memcpy(dst, compiled.code.data(), code_bytes);
     auto *guard = reinterpret_cast<uint32_t *>(dst + code_bytes);
-    for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i)
-        guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
+    for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i) guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
     cpu_store_fence();
-
     code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
 
     const uint32_t user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;

@@ -326,6 +326,7 @@ struct gm_aco_compiled_shader {
     uint32_t inline_buffer_mask = 0;
     bool uses_tg_size_sgpr = false;
     bool uses_grid_tiles = false;
+    uint32_t lowered_workgroup_size[3] = {0, 0, 0};
     bool uses_tier2_heap = false;
     bool reads_memory_pointers = false;
     bool writes_memory_pointers = false;

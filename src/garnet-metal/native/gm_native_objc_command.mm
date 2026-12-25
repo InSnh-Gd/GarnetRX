@@ -2206,7 +2206,8 @@ static const void *gm_resource_root(id obj) {
                     poisonAllRemaining(batchIdx, ret);
                     return ret;
                 }
-                if (item.useDispatchThreads && item.isNonUniform) {
+                if (item.useDispatchThreads && item.isNonUniform &&
+                    gm_native_partial_tg_env_enabled(nullptr)) {
                     if (![item.pipeline gmGetKernelForLocalSize:item.local
                                                         partial:YES
                                                       outKernel:partialKernels[i]
