@@ -26,6 +26,7 @@ inline constexpr uint32_t kNativeRtSidecarSlot = 30u;
 inline constexpr uint32_t kRtCurveMetaMagic      = 0x52544356u; /* 'RTCV' */
 inline constexpr uint32_t kRtMotionGeomMagic     = 0x52544D47u; /* 'RTMG' */
 inline constexpr uint32_t kRtMotionTlasMagic     = 0x52544D54u; /* 'RTMT' */
+inline constexpr uint32_t kRtTlasSidecarTableMagic = 0x53545452u; /* 'RTTS' little-endian */
 inline constexpr uint32_t kRtSidecarDirMagic     = 0x54445452u; /* 'RTDT' little-endian */
 inline constexpr uint32_t kRtSidecarDirVersion   = 1u;
 inline constexpr uint64_t kRtSidecarSubAlign     = 64ull;
@@ -158,6 +159,68 @@ struct NativeRtMotionTlasHeader {
     uint64_t inst_meta_off;
     uint64_t xform_data_off;
 };
+
+/* Per-instance TLAS sidecar indirection table ('RTTS') bound at Stage Table slot 30.
+ * Layout: 16-byte header followed by instance_count uint64_t BLAS sidecar VAs (0 if none). */
+struct NativeRtTlasSidecarTableHeader {
+    uint32_t magic;
+    uint32_t instance_count;
+    uint64_t reserved;
+};
+static_assert(sizeof(NativeRtTlasSidecarTableHeader) == 16u, "RTTS header size");
+
+inline bool build_tlas_sidecar_table(const uint8_t *inst_bytes,
+                                     size_t inst_bytes_len,
+                                     uint32_t instance_count,
+                                     uint32_t stride_bytes,
+                                     bool has_user_id,
+                                     const std::vector<uint64_t> &blas_sidecar_vas,
+                                     std::vector<uint8_t> &out_table,
+                                     bool &out_any_sidecar) {
+    out_table.clear();
+    out_any_sidecar = false;
+    bool any_blas_sidecar = false;
+    for (uint64_t va : blas_sidecar_vas) {
+        if (va != 0ull) {
+            any_blas_sidecar = true;
+            break;
+        }
+    }
+    if (!any_blas_sidecar || instance_count == 0u) {
+        return true;
+    }
+    const uint32_t min_stride = has_user_id ? 68u : 64u;
+    if (!inst_bytes || stride_bytes < min_stride) {
+        return false;
+    }
+    const uint64_t needed =
+        static_cast<uint64_t>(instance_count - 1u) * static_cast<uint64_t>(stride_bytes) + min_stride;
+    if (needed > static_cast<uint64_t>(inst_bytes_len)) {
+        return false;
+    }
+    const size_t total_bytes = sizeof(NativeRtTlasSidecarTableHeader) +
+                               static_cast<size_t>(instance_count) * sizeof(uint64_t);
+    out_table.assign(total_bytes, 0u);
+    for (uint32_t i = 0u; i < instance_count; ++i) {
+        const uint8_t *p = inst_bytes + static_cast<size_t>(i) * stride_bytes;
+        uint32_t blas_idx = 0u;
+        std::memcpy(&blas_idx, p + 60u, sizeof(uint32_t));
+        const uint64_t sc_va = (blas_idx < blas_sidecar_vas.size()) ? blas_sidecar_vas[blas_idx] : 0ull;
+        if (sc_va != 0ull) {
+            out_any_sidecar = true;
+        }
+        std::memcpy(out_table.data() + sizeof(NativeRtTlasSidecarTableHeader) +
+                        static_cast<size_t>(i) * sizeof(uint64_t),
+                    &sc_va, sizeof(uint64_t));
+    }
+    if (!out_any_sidecar) {
+        out_table.clear();
+        return true;
+    }
+    NativeRtTlasSidecarTableHeader hdr{kRtTlasSidecarTableMagic, instance_count, 0ull};
+    std::memcpy(out_table.data(), &hdr, sizeof(hdr));
+    return true;
+}
 
 struct NativeRtMotionTlasInst {
     uint64_t blas_bda;

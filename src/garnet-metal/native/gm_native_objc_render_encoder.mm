@@ -26,6 +26,7 @@
 #include "gm_native_mtl_heap_sync_state.h"
 #include "gm_native_render_arena.h"
 #include "gm_native_rt_accel_pure.h"
+#include "gm_native_rt_cm_pure.h"
 
 #include <algorithm>
 #include <array>
@@ -418,6 +419,9 @@ struct IoSurfaceWrites {
     _scissorCount = 1u;
     _ampCount = 1u;
     std::memset(_ampMappings, 0, sizeof(_ampMappings));
+    _vsRtSidecarOwner = -1;
+    _fsRtSidecarOwner = -1;
+    _objRtSidecarOwner = -1;
     _raster = gm_native_gfx_default_metal_raster_state();
     _depthStencil = default_depth_stencil_state();
     _hasBlendConst = false;
@@ -696,6 +700,13 @@ struct IoSurfaceWrites {
     return NO;
 }
 
+- (int32_t *)gmRtSidecarOwnerForTable:(StageBindSlot *)table {
+    if (table == _vsBuffers) return &_vsRtSidecarOwner;
+    if (table == _fsBuffers) return &_fsRtSidecarOwner;
+    if (table == _objBuffers) return &_objRtSidecarOwner;
+    return nullptr;
+}
+
 - (void)gmSetStageBuffer:(StageBindSlot *)table
                   buffer:(nullable id)buffer
                   offset:(NSUInteger)offset
@@ -710,6 +721,12 @@ struct IoSurfaceWrites {
     uint64_t effVA = 0ull;
     std::string err;
     if (![self gmValidStageBufferIndex:index]) return;
+    int32_t *scOwner = [self gmRtSidecarOwnerForTable:table];
+    if (index == gm::native::rt::kNativeRtSidecarSlot && scOwner && *scOwner >= 0) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"RT sidecar slot 30 is reserved by the bound acceleration structure")];
+        return;
+    }
     const auto st = gm::native::mtl::validate_buffer_binding(
         static_cast<uint32_t>(index), gbuf == nil,
         gbuf ? [gbuf gmBaseGpuVA] : 0ull,
@@ -737,6 +754,12 @@ struct IoSurfaceWrites {
     if (_ended) return;
     std::string err;
     if (![self gmValidStageBufferIndex:index]) return;
+    int32_t *scOwner = [self gmRtSidecarOwnerForTable:table];
+    if (index == gm::native::rt::kNativeRtSidecarSlot && scOwner && *scOwner >= 0) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"RT sidecar slot 30 is reserved by the bound acceleration structure")];
+        return;
+    }
     const auto st = gm::native::mtl::validate_set_bytes(
         static_cast<uint32_t>(index), bytes != nullptr, static_cast<uint64_t>(length), err);
     if (st != gm::native::mtl::MtlStatus::Ok) {
@@ -997,6 +1020,42 @@ struct IoSurfaceWrites {
     slot.effectiveVA = outVA;
     slot.length = outLen;
     slot.isTransient = false;
+    constexpr uint32_t kScSlot = gm::native::rt::kNativeRtSidecarSlot;
+    const uint64_t sidecarVA = as ? [as gmSidecarGpuVA] : 0ull;
+    if (sidecarVA != 0ull && index == kScSlot) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"acceleration structure with sidecar cannot bind directly at slot 30")];
+        return;
+    }
+    int32_t *scOwner = [self gmRtSidecarOwnerForTable:table];
+    if (scOwner && *scOwner == static_cast<int32_t>(index) && sidecarVA == 0ull) {
+        auto &sc = table[kScSlot];
+        sc.buffer = nil;
+        sc.baseVA = 0ull;
+        sc.effectiveVA = 0ull;
+        sc.length = 0ull;
+        sc.isTransient = false;
+        *scOwner = -1;
+    } else if (sidecarVA != 0ull && scOwner) {
+        if (*scOwner < 0 && table[kScSlot].effectiveVA != 0ull) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, @"RT sidecar slot 30 conflicts with existing buffer binding")];
+            return;
+        }
+        if (*scOwner >= 0 && *scOwner != static_cast<int32_t>(index) &&
+            table[kScSlot].effectiveVA != sidecarVA) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, @"RT sidecar slot 30 is already owned by another acceleration structure")];
+            return;
+        }
+        auto &sc = table[kScSlot];
+        sc.buffer = nil;
+        sc.baseVA = sidecarVA;
+        sc.effectiveVA = sidecarVA;
+        sc.length = static_cast<uint64_t>([as gmSidecarSize]);
+        sc.isTransient = false;
+        *scOwner = static_cast<int32_t>(index);
+    }
     if (table == _vsBuffers) ++_vsBindVer;
     else if (table == _fsBuffers) ++_fsBindVer;
     else if (table == _objBuffers) ++_objBindVer;

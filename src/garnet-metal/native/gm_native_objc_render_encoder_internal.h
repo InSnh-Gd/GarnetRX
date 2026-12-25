@@ -227,6 +227,9 @@ using gm::native::render_detail::StageBindSlot;
     uint64_t _vsBindVer;
     uint64_t _fsBindVer;
     uint64_t _objBindVer;
+    int32_t _vsRtSidecarOwner;
+    int32_t _fsRtSidecarOwner;
+    int32_t _objRtSidecarOwner;
 
     std::shared_ptr<RenderEncoderPools> _pools;
     std::vector<gm::native::mtl::PassSampleRequest> _startSampleTimestamps;

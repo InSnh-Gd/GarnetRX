@@ -871,6 +871,11 @@ static void set_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     objc_setAssociatedObject(as, kRtBlasMetaAssocKey, holder, OBJC_ASSOCIATION_RETAIN);
 }
 
+static void clear_rt_blas_meta(GarnetNativeAccelerationStructure *as) {
+    if (!as) return;
+    objc_setAssociatedObject(as, kRtBlasMetaAssocKey, nil, OBJC_ASSOCIATION_RETAIN);
+}
+
 static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                              RtBlasRefitMeta &outMeta) {
     if (!as) return false;
@@ -1395,6 +1400,12 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     std::vector<uint32_t> geomPrimCounts;
     std::vector<gm::native::rt::Bvh8VkInstance> packedInstances;
     std::vector<uint64_t> privateInstBlasVAs;
+    std::vector<GarnetNativeAccelerationStructure *> tlasChildBlas;
+    GarnetNativeBuffer *tlasInstBuf = nil;
+    uint64_t tlasInstBufOffset = 0ull;
+    uint32_t tlasInstCount = 0u;
+    uint32_t tlasInstStride = 0u;
+    bool tlasHasUserId = false;
     gm::native::rt::NativeRtInstanceTransposeUbo instTransposeUbo{};
     uint64_t privateInstBufVA = 0ull;
     bool usePrivateInstTranspose = false;
@@ -1515,8 +1526,13 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         }
         auto *instBuf = static_cast<GarnetNativeBuffer *>(id_desc.instanceDescriptorBuffer);
         [_cmdBuf gmRetainInFlight:instBuf];
+        tlasInstBuf = instBuf;
+        tlasInstBufOffset = static_cast<uint64_t>(id_desc.instanceDescriptorBufferOffset);
+        tlasInstCount = static_cast<uint32_t>(id_desc.instanceCount);
+        tlasInstStride = req.instances.stride_bytes;
         std::vector<uint64_t> blasVAs;
         blasVAs.reserve(id_desc.instancedAccelerationStructures.count);
+        tlasChildBlas.reserve(id_desc.instancedAccelerationStructures.count);
         for (id childAS in id_desc.instancedAccelerationStructures) {
             if (![childAS isKindOfClass:[GarnetNativeAccelerationStructure class]]) {
                 [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
@@ -1526,9 +1542,11 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             auto *cas = static_cast<GarnetNativeAccelerationStructure *>(childAS);
             [_cmdBuf gmRetainInFlight:cas];
             blasVAs.push_back([cas gmBaseGpuVA]);
+            tlasChildBlas.push_back(cas);
         }
         const bool hasUserId =
             (id_desc.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeUserID);
+        tlasHasUserId = hasUserId;
         if (!instBuf.contents) {
             [instBuf gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
             privateInstBufVA = [instBuf gmBaseGpuVA];
@@ -1551,9 +1569,11 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             }
             const uint64_t minStride = hasUserId ? 68ull : 64ull;
             const uint64_t instSpan =
-                static_cast<uint64_t>(instTransposeUbo.instance_count - 1u) *
-                    static_cast<uint64_t>(instTransposeUbo.src_stride) +
-                minStride;
+                (instTransposeUbo.instance_count > 0u)
+                    ? (static_cast<uint64_t>(instTransposeUbo.instance_count - 1u) *
+                           static_cast<uint64_t>(instTransposeUbo.src_stride) +
+                       minStride)
+                    : 0ull;
             if (instTransposeUbo.src_byte_offset > 0xFFFFFFFFull ||
                 instSpan > 0x100000000ull - instTransposeUbo.src_byte_offset) {
                 [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
@@ -1930,7 +1950,69 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             compactedSize:std::min<uint64_t>(compSz, plan.result_bytes)
               copyGroupsX:asHdr.copy_dispatch_size[0]
             updateThreads:asHdr.update_dispatch_size[0]];
-        if (bSidecar.bo_opaque) {
+        /* For TLAS builds referencing any curve/motion BLAS, populate the 'RTTS' per-instance
+         * sidecar indirection table so slot 30 resolves each instance's BLAS sidecar safely. */
+        if (isTlas && !tlasChildBlas.empty() && tlasInstCount > 0u) {
+            std::vector<uint64_t> blasSidecarVAs;
+            blasSidecarVAs.reserve(tlasChildBlas.size());
+            bool anyChildSidecar = false;
+            for (GarnetNativeAccelerationStructure *cas : tlasChildBlas) {
+                const uint64_t scva = [cas gmSidecarGpuVA];
+                if (scva != 0ull) anyChildSidecar = true;
+                blasSidecarVAs.push_back(scva);
+            }
+            if (anyChildSidecar) {
+                const uint8_t *instSrcPtr = nullptr;
+                size_t instSrcLen = 0u;
+                gm::native::NativeBuffer bInstBounce{};
+                if (tlasInstBuf.contents) {
+                    instSrcPtr = static_cast<const uint8_t *>(tlasInstBuf.contents) + tlasInstBufOffset;
+                    instSrcLen = (tlasInstBufOffset <= tlasInstBuf.length)
+                                     ? static_cast<size_t>(tlasInstBuf.length - tlasInstBufOffset)
+                                     : 0u;
+                } else {
+                    const uint64_t minStride = tlasHasUserId ? 68ull : 64ull;
+                    const uint64_t span = static_cast<uint64_t>(tlasInstCount - 1u) *
+                                              static_cast<uint64_t>(tlasInstStride) + minStride;
+                    if (!runner.alloc_buffer(std::max<uint64_t>(256ull, span), false, bInstBounce, aerr)) {
+                        cleanup();
+                        return gm::native::mtl::make_native_objc_error(2, @(aerr.c_str()));
+                    }
+                    const auto bres = runner.run_sdma_copies(
+                        {{privateInstBufVA + tlasInstBufOffset, bInstBounce.gpu_va, span}});
+                    if (!bres.ok) {
+                        runner.free_buffer(bInstBounce);
+                        cleanup();
+                        return gm::native::mtl::make_native_objc_error(4, @(bres.error.c_str()));
+                    }
+                    instSrcPtr = static_cast<const uint8_t *>(bInstBounce.cpu);
+                    instSrcLen = static_cast<size_t>(span);
+                }
+                std::vector<uint8_t> rttsTable;
+                bool anyUsedSidecar = false;
+                const bool rttsOk = gm::native::rt::build_tlas_sidecar_table(
+                    instSrcPtr, instSrcLen, tlasInstCount, tlasInstStride,
+                    tlasHasUserId, blasSidecarVAs, rttsTable, anyUsedSidecar);
+                if (bInstBounce.bo_opaque) runner.free_buffer(bInstBounce);
+                if (!rttsOk) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(
+                        5, @"TLAS RTTS sidecar table build failed");
+                }
+                if (anyUsedSidecar && !rttsTable.empty()) {
+                    if (!runner.alloc_buffer(std::max<uint64_t>(256ull, rttsTable.size()),
+                                             false, bSidecar, aerr)) {
+                        cleanup();
+                        return gm::native::mtl::make_native_objc_error(2, @(aerr.c_str()));
+                    }
+                    std::memset(bSidecar.cpu, 0, static_cast<size_t>(bSidecar.size));
+                    std::memcpy(bSidecar.cpu, rttsTable.data(), rttsTable.size());
+                }
+            }
+        }
+        /* Always swap bSidecar (including empty {}) so rebuilding without curve/motion
+         * clears any stale sidecar BO from a prior build on dstAS. */
+        {
             gm::native::NativeBuffer oldSidecar = [dstAS gmSwapSidecarBoLocked:bSidecar];
             bSidecar = {};
             if (oldSidecar.bo_opaque) {
@@ -1943,6 +2025,8 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             blasMeta.sidecar_kinds = blasSidecarKinds;
             blasMeta.sidecar_layout = sidecarLayout;
             set_rt_blas_meta(dstAS, blasMeta);
+        } else {
+            clear_rt_blas_meta(dstAS);
         }
         cleanup();
         return nil;
@@ -2031,23 +2115,32 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     }
 
     auto *pd = static_cast<MTLPrimitiveAccelerationStructureDescriptor *>(descriptor);
-    RtBlasRefitMeta srcMeta;
-    if (!get_rt_blas_meta(srcAS, srcMeta)) {
-        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, @"refitAccelerationStructure: missing source BLAS geometry metadata")];
-        return;
-    }
     std::vector<gm::native::rt::NativeRtBlasGeomSignature> reqGeomSigs;
     reqGeomSigs.reserve(req.geometries.size());
     for (const auto &gdesc : req.geometries) {
         reqGeomSigs.push_back({static_cast<uint32_t>(gdesc.kind), gdesc.primitive_count});
     }
+    RtBlasRefitMeta srcMeta;
     std::vector<uint32_t> primOffsets;
-    if (!gm::native::rt::validate_multi_geom_blas_refit(
-            srcMeta.geom_signatures, reqGeomSigs, primOffsets, verr)) {
-        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, [NSString stringWithUTF8String:verr.c_str()])];
-        return;
+    if (!srcPending) {
+        if (!get_rt_blas_meta(srcAS, srcMeta)) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, @"refitAccelerationStructure: missing source BLAS geometry metadata")];
+            return;
+        }
+        if (!gm::native::rt::validate_multi_geom_blas_refit(
+                srcMeta.geom_signatures, reqGeomSigs, primOffsets, verr)) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithUTF8String:verr.c_str()])];
+            return;
+        }
+    } else {
+        primOffsets.resize(reqGeomSigs.size(), 0u);
+        uint32_t running = 0u;
+        for (size_t gi = 0u; gi < reqGeomSigs.size(); ++gi) {
+            primOffsets[gi] = running;
+            running += reqGeomSigs[gi].primitive_count;
+        }
     }
 
     Class curveCls = NSClassFromString(@"MTLAccelerationStructureCurveGeometryDescriptor");
@@ -2156,8 +2249,9 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     uint64_t totalKfTableBytes = 0ull;
     const bool hasSidecarExpand = (!curveItems.empty() || !motionItems.empty());
     if (hasSidecarExpand) {
-        if ([srcAS gmSidecarGpuVA] == 0ull ||
-            [srcAS gmSidecarSize] < srcMeta.sidecar_layout.total_bytes) {
+        if (!srcPending &&
+            ([srcAS gmSidecarGpuVA] == 0ull ||
+             [srcAS gmSidecarSize] < srcMeta.sidecar_layout.total_bytes)) {
             [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
                 5, @"refitAccelerationStructure: source AS missing curve/motion sidecar buffer")];
             return;
@@ -2180,15 +2274,42 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
 
     const uint64_t srcVA = [srcAS gmBaseGpuVA];
     const uint64_t dstVA = [dstAS gmBaseGpuVA];
-    const uint64_t copyBytes = [srcAS gmResultBytes];
     const bool needsCopy = gm::native::rt::refit_needs_src_to_dst_copy(false, (srcAS == dstAS));
     [scratch gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
     const uint64_t scratchBaseVA = [scratch gmBaseGpuVA] + alignedScratchOff;
-    const uint32_t leafCount = [srcAS gmLeafNodeCount];
-    const uint32_t updateThreads = [srcAS gmUpdateDispatchSizeX];
     auto core = _core;
 
+    if (dstAS != srcAS) [_cmdBuf gmMarkPendingBuildAS:dstAS];
     [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+        RtBlasRefitMeta execSrcMeta = srcMeta;
+        if (srcPending) {
+            uint64_t dummyOff = 0ull;
+            std::string execErr;
+            if (!gm::native::rt::validate_as_refit(
+                    [srcAS gmBuilt], [srcAS gmRefittable], [srcAS gmCompacted], (srcAS == dstAS),
+                    static_cast<uint64_t>(dstAS.size), plan.result_bytes,
+                    static_cast<uint64_t>(scratch.length), static_cast<uint64_t>(scratchBufferOffset),
+                    requiredRefitScratch, dummyOff, execErr)) {
+                return gm::native::mtl::make_native_objc_error(5, @(execErr.c_str()));
+            }
+            std::vector<uint32_t> execPrimOffsets;
+            if (!get_rt_blas_meta(srcAS, execSrcMeta) ||
+                !gm::native::rt::validate_multi_geom_blas_refit(
+                    execSrcMeta.geom_signatures, reqGeomSigs, execPrimOffsets, execErr)) {
+                return gm::native::mtl::make_native_objc_error(
+                    5, @(execErr.empty() ? "refitAccelerationStructure: missing source BLAS geometry metadata"
+                                         : execErr.c_str()));
+            }
+            if (hasSidecarExpand &&
+                ([srcAS gmSidecarGpuVA] == 0ull ||
+                 [srcAS gmSidecarSize] < execSrcMeta.sidecar_layout.total_bytes)) {
+                return gm::native::mtl::make_native_objc_error(
+                    5, @"refitAccelerationStructure: source AS missing curve/motion sidecar buffer");
+            }
+        }
+        const uint64_t copyBytes = [srcAS gmResultBytes];
+        const uint32_t leafCount = [srcAS gmLeafNodeCount];
+        const uint32_t updateThreads = [srcAS gmUpdateDispatchSizeX];
         NSError *rtErr = nil;
         GarnetNativeRtBundleRuntime *rt =
             [GarnetNativeRtBundleRuntime sharedRuntimeForCore:core error:&rtErr];
@@ -2282,7 +2403,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             cleanup();
             return gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
         }
-        if (bSidecar.bo_opaque) {
+        if (bSidecar.bo_opaque || (!hasSidecarExpand && dstAS != srcAS)) {
             gm::native::NativeBuffer oldSidecar = [dstAS gmSwapSidecarBoLocked:bSidecar];
             bSidecar = {};
             if (oldSidecar.bo_opaque) {
@@ -2299,7 +2420,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                 compactedSize:[srcAS gmCompactedSize]
                   copyGroupsX:[srcAS gmCopyDispatchSizeX]
                 updateThreads:[srcAS gmUpdateDispatchSizeX]];
-            set_rt_blas_meta(dstAS, srcMeta);
+            set_rt_blas_meta(dstAS, execSrcMeta);
         }
         cleanup();
         return nil;
@@ -2361,15 +2482,12 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
         }
         const uint32_t copyGroupsX = [src gmCopyDispatchSizeX];
         auto copyBlasRefitStateLocked = [&](gm::native::NativeComputeRunner &runner) -> NSError * {
-            if (compact || [src gmLevel] != gm::native::NativeRtAsLevel::Blas) {
-                return nil;
-            }
             const uint64_t sidecarVA = [src gmSidecarGpuVA];
             const uint64_t sidecarSize = [src gmSidecarSize];
-            if (sidecarVA != 0ull && sidecarSize > 0ull) {
-                gm::native::NativeBuffer dstSidecar{};
+            gm::native::NativeBuffer dstSidecar{};
+            if (!compact && sidecarVA != 0ull && sidecarSize > 0ull) {
                 std::string serr;
-                if (!runner.alloc_buffer(sidecarSize, true, dstSidecar, serr)) {
+                if (!runner.alloc_buffer(sidecarSize, false, dstSidecar, serr)) {
                     return gm::native::mtl::make_native_objc_error(
                         2, [NSString stringWithFormat:@"RT sidecar copy alloc failed: %s", serr.c_str()]);
                 }
@@ -2379,14 +2497,20 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
                     return gm::native::mtl::make_native_objc_error(
                         4, [NSString stringWithFormat:@"RT sidecar copy failed: %s", scRes.error.c_str()]);
                 }
-                gm::native::NativeBuffer oldSidecar = [dst gmSwapSidecarBoLocked:dstSidecar];
-                if (oldSidecar.bo_opaque) {
-                    runner.free_buffer(oldSidecar);
-                }
             }
-            RtBlasRefitMeta srcMeta;
-            if (get_rt_blas_meta(src, srcMeta)) {
-                set_rt_blas_meta(dst, srcMeta);
+            gm::native::NativeBuffer oldSidecar = [dst gmSwapSidecarBoLocked:dstSidecar];
+            if (oldSidecar.bo_opaque) {
+                runner.free_buffer(oldSidecar);
+            }
+            if (!compact && [src gmLevel] == gm::native::NativeRtAsLevel::Blas) {
+                RtBlasRefitMeta srcMeta;
+                if (get_rt_blas_meta(src, srcMeta)) {
+                    set_rt_blas_meta(dst, srcMeta);
+                } else {
+                    clear_rt_blas_meta(dst);
+                }
+            } else {
+                clear_rt_blas_meta(dst);
             }
             return nil;
         };

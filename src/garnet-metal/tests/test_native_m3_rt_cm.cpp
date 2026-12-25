@@ -260,10 +260,65 @@ static void test_expand_pcs_and_fail_closed_validation() {
     ++g_pass;
 }
 
+static void test_tlas_sidecar_table_rtts() {
+    static_assert(sizeof(NativeRtTlasSidecarTableHeader) == 16u, "RTTS header size");
+    static_assert(offsetof(NativeRtTlasSidecarTableHeader, magic) == 0u, "magic offset");
+    static_assert(offsetof(NativeRtTlasSidecarTableHeader, instance_count) == 4u, "instance_count offset");
+    static_assert(offsetof(NativeRtTlasSidecarTableHeader, reserved) == 8u, "reserved offset");
+
+    std::vector<uint8_t> table;
+    bool any = true;
+
+    /* No BLAS has a sidecar -> succeeds with out_any_sidecar=false and empty table. */
+    CHECK(build_tlas_sidecar_table(nullptr, 0u, 2u, 64u, false, {0ull, 0ull}, table, any),
+          "all-zero BLAS sidecars succeeds cleanly");
+    CHECK(!any && table.empty(), "all-zero BLAS sidecars produces no RTTS table");
+
+    /* Zero instances -> succeeds with out_any_sidecar=false. */
+    CHECK(build_tlas_sidecar_table(nullptr, 0u, 0u, 64u, false, {0x1000ull}, table, any),
+          "zero instances succeeds cleanly");
+    CHECK(!any && table.empty(), "zero instances produces no RTTS table");
+
+    /* Truncated / null instance buffer with active BLAS sidecar -> fails closed. */
+    std::vector<uint8_t> short_buf(63u, 0u);
+    CHECK(!build_tlas_sidecar_table(nullptr, 64u, 1u, 64u, false, {0x1000ull}, table, any),
+          "null instance bytes rejected");
+    CHECK(!build_tlas_sidecar_table(short_buf.data(), short_buf.size(), 1u, 64u, false, {0x1000ull}, table, any),
+          "truncated instance buffer rejected");
+    CHECK(!build_tlas_sidecar_table(short_buf.data(), 64u, 1u, 64u, true, {0x1000ull}, table, any),
+          "user_id stride < 68 rejected");
+
+    /* 3 instances (stride 68 with user_id): blas_idx = 0 (no sc), 2 (sc B), 99 (OOB -> 0), plus 1 (sc A). */
+    const uint32_t stride = 68u;
+    std::vector<uint8_t> inst_buf(3u * stride, 0u);
+    const uint32_t idxs[3] = {0u, 2u, 99u};
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        std::memcpy(inst_buf.data() + static_cast<size_t>(i) * stride + 60u, &idxs[i], sizeof(uint32_t));
+    }
+    const std::vector<uint64_t> blas_vas = {0ull, 0x1122334455667788ull, 0xAABBCCDDEEFF0011ull};
+    CHECK(build_tlas_sidecar_table(inst_buf.data(), inst_buf.size(), 3u, stride, true, blas_vas, table, any),
+          "mixed RTTS table builds");
+    CHECK(any && table.size() == 16u + 3u * sizeof(uint64_t), "RTTS table byte size");
+
+    NativeRtTlasSidecarTableHeader hdr{};
+    std::memcpy(&hdr, table.data(), sizeof(hdr));
+    CHECK(hdr.magic == kRtTlasSidecarTableMagic && hdr.magic == 0x53545452u, "RTTS magic");
+    CHECK(hdr.instance_count == 3u, "RTTS instance_count");
+    CHECK(hdr.reserved == 0ull, "RTTS reserved zero");
+
+    uint64_t got[3] = {};
+    std::memcpy(got, table.data() + sizeof(hdr), sizeof(got));
+    CHECK(got[0] == 0ull && got[1] == 0xAABBCCDDEEFF0011ull && got[2] == 0ull,
+          "RTTS per-instance BLAS sidecar VAs");
+
+    ++g_pass;
+}
+
 int main() {
     test_gates_and_sidecar_slot();
     test_sidecar_header_layouts();
     test_expand_pcs_and_fail_closed_validation();
+    test_tlas_sidecar_table_rtts();
     std::printf("test_native_m3_rt_cm: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
