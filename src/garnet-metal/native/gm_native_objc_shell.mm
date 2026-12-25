@@ -1082,6 +1082,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 
 - (nullable id)newLibraryWithData:(dispatch_data_t)data
                             error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
     if (!_core || !_ready) {
         if (error) {
             *error = make_native_error(GMNativeMetalErrorInitFailed,
@@ -1105,6 +1106,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 
 - (nullable id)newLibraryWithURL:(NSURL *)url
                            error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
     if (!_core || !_ready) {
         if (error) {
             *error = make_native_error(GMNativeMetalErrorInitFailed,
@@ -1149,6 +1151,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 
 - (nullable id)newLibraryWithFile:(NSString *)filepath
                             error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
     if (!filepath || filepath.length == 0) {
         if (error) {
             *error = make_native_error(GMNativeMetalErrorInvalidArgument,
@@ -1468,6 +1471,7 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
                                            options:(MTLPipelineOption)options
                                         reflection:(MTLAutoreleasedComputePipelineReflection _Nullable * _Nullable)reflection
                                              error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
     if (reflection) {
         *reflection = nil;
     }

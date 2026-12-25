@@ -66,6 +66,7 @@ template <typename Work> void gm_async(Work work, void (^handler)(id, NSError *)
 }
 - (id)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)descriptor
                                       error:(NSError **)error {
+    if (error) *error = nil;
     id fn = [self newFunctionWithDescriptor:descriptor error:error];
     if (fn && [fn functionType] != MTLFunctionTypeIntersection) {
         if (error) *error = make_native_objc_error(5, @"not an intersection function");

@@ -346,6 +346,7 @@ MemoryLimits device_memory_limits(uint64_t vramBytes) {
 
 /* ---- Default libraries ---- */
 - (id)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
+    if (error) *error = nil;
     NSURL *url = [bundle URLForResource:@"default" withExtension:@"metallib"];
     if (!url) {
         if (error) {

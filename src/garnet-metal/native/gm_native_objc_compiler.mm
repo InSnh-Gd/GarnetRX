@@ -424,6 +424,7 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
 - (nullable id)gmCompileLibraryWithSource:(NSString *)source
                                   options:(nullable id)options
                                     error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
     auto core = [self gmDeviceCore];
     if (!core || !self.isReady) {
         if (error) {
@@ -537,6 +538,7 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
 - (nullable id)newFunctionWithName:(NSString *)name
                     constantValues:(id)constantValues
                              error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
     id baseObj = [self newFunctionWithName:name];
     if (!baseObj || ![baseObj isKindOfClass:[GarnetNativeFunction class]]) {
         if (error) {

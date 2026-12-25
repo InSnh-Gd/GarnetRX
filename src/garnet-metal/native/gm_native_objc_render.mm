@@ -768,6 +768,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
                            descriptor:(id)descriptor
                     outArchivePayload:(gm::native::ba::ArchiveRenderPayload * _Nullable)outPayload
                                 error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
     self = [super init];
     if (!self) {
         return nil;
