@@ -674,6 +674,18 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
         } else if (instances.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeUserID) {
             req.instances.format = gm::native::NativeRtInstanceDescFormat::UserId;
             req.instances.stride_bytes = stride ? (uint32_t)stride : 68u;
+        } else if (instances.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeMotion) {
+            const bool isWs = gm::native::mtl::is_current_process_window_server();
+            const bool rtReady = [self gmCapabilityMatrix].rt_ready;
+            if (!gm::native::rt::native_rt_motion_ready(isWs, std::getenv("GARNET_RT_MOTION"), rtReady) ||
+                (stride != 0 && stride < 44u)) {
+                return zero;
+            }
+            req.instances.format = gm::native::NativeRtInstanceDescFormat::Motion;
+            req.instances.stride_bytes = stride ? (uint32_t)stride : 44u;
+            req.instances.has_motion_transforms = true;
+            req.instances.motion_transform_count =
+                instances.motionTransformCount > UINT32_MAX ? 0u : (uint32_t)instances.motionTransformCount;
         } else {
             return zero;
         }

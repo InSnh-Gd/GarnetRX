@@ -634,6 +634,17 @@ bool build_bvh8_request_from_descriptor(MTLAccelerationStructureDescriptor *desc
             req.instances.format = gm::native::NativeRtInstanceDescFormat::UserId;
             req.instances.stride_bytes =
                 id_desc.instanceDescriptorStride ? static_cast<uint32_t>(id_desc.instanceDescriptorStride) : 68u;
+        } else if (id_desc.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeMotion) {
+            const NSUInteger stride = id_desc.instanceDescriptorStride;
+            if (stride != 0 && stride < 44u) {
+                out_error = "motion instanceDescriptorStride must be >= 44";
+                return false;
+            }
+            req.instances.format = gm::native::NativeRtInstanceDescFormat::Motion;
+            req.instances.stride_bytes = stride ? static_cast<uint32_t>(stride) : 44u;
+            req.instances.has_motion_transforms = true;
+            req.instances.motion_transform_count =
+                id_desc.motionTransformCount > UINT32_MAX ? 0u : static_cast<uint32_t>(id_desc.motionTransformCount);
         } else {
             out_error = "unsupported instanceDescriptorType";
             return false;
@@ -927,6 +938,135 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     std::string _loadError;
     std::array<gm::native::NativeCompiledKernel, static_cast<size_t>(gm::native::NativeRtBvh8Pass::Count)> _kernels;
     std::array<bool, static_cast<size_t>(gm::native::NativeRtBvh8Pass::Count)> _kernelReady;
+    gm::native::NativeBuffer _unitBoxBlasBo;
+    bool _unitBoxBlasReady;
+}
+
+- (void)dealloc {
+    if (_unitBoxBlasBo.bo_opaque && _core && _core->runner) {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        _core->runner->free_buffer(_unitBoxBlasBo);
+    }
+}
+
+- (BOOL)hasUnitBoxBlas {
+    return _unitBoxBlasReady ? YES : NO;
+}
+
+- (BOOL)ensureUnitBoxBlasVaLocked:(uint64_t &)outVA
+                            kLeaf:(const gm::native::NativeCompiledKernel &)kLeaf
+                          kMorton:(const gm::native::NativeCompiledKernel &)kMorton
+                            kLbvh:(const gm::native::NativeCompiledKernel &)kLbvh
+                           kGenIr:(const gm::native::NativeCompiledKernel &)kGenIr
+                             kEnc:(const gm::native::NativeCompiledKernel &)kEnc
+                             kHdr:(const gm::native::NativeCompiledKernel &)kHdr
+                            error:(NSError * _Nullable * _Nullable)error {
+    if (_unitBoxBlasReady && _unitBoxBlasBo.gpu_va != 0ull) {
+        outVA = _unitBoxBlasBo.gpu_va;
+        return YES;
+    }
+    auto &runner = *_core->runner;
+    gm::native::NativeRtBvh8BuildRequest ureq{};
+    ureq.mode = gm::native::NativeRtBuildMode::Build;
+    ureq.level = gm::native::NativeRtAsLevel::Blas;
+    ureq.require_va_validation = false;
+    gm::native::NativeRtGeometryDesc ug{};
+    ug.kind = gm::native::NativeRtGeometryKind::Aabbs;
+    ug.primitive_count = 1u;
+    ug.vertex_stride = 24u;
+    ug.opaque = true;
+    ureq.geometries.push_back(ug);
+    gm::native::NativeRtBvh8MemoryPlan uplan{};
+    if (gm::native::native_rt_bvh8_plan_memory(ureq, uplan) != gm::native::NativeRtBvh8Status::Ok) {
+        if (error) *error = gm::native::mtl::make_native_objc_error(5, @"unit-box BLAS memory plan failed");
+        return NO;
+    }
+    gm::native::NativeBuffer bDst{}, bScr{}, bAabb{}, bHdr{}, bCounts{}, bPc{};
+    std::string aerr;
+    auto uclean = [&]() {
+        runner.free_buffer(bPc);
+        runner.free_buffer(bCounts);
+        runner.free_buffer(bHdr);
+        runner.free_buffer(bAabb);
+        runner.free_buffer(bScr);
+    };
+    const uint64_t hdrBytes = gm::native::rt::compute_ir_header_buffer_bytes(1u);
+    if (!runner.alloc_private_buffer_aligned(std::max<uint64_t>(256ull, uplan.result_bytes), 256ull, bDst, aerr) ||
+        !runner.alloc_private_buffer_aligned(std::max<uint64_t>(256ull, uplan.build_scratch_bytes), 256ull, bScr, aerr) ||
+        !runner.alloc_buffer(256ull, false, bAabb, aerr) ||
+        !runner.alloc_buffer(hdrBytes, false, bHdr, aerr) ||
+        !runner.alloc_buffer(4096ull, false, bCounts, aerr) ||
+        !runner.alloc_buffer(4096ull, true, bPc, aerr)) {
+        uclean();
+        runner.free_buffer(bDst);
+        if (error) *error = gm::native::mtl::make_native_objc_error(2, @(aerr.c_str()));
+        return NO;
+    }
+    static const float kUnitBox[6] = {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
+    std::memset(bAabb.cpu, 0, 256u);
+    std::memcpy(bAabb.cpu, kUnitBox, sizeof(kUnitBox));
+    std::memset(bHdr.cpu, 0, static_cast<size_t>(hdrBytes));
+    std::memset(bCounts.cpu, 0, 4096u);
+    std::memset(bPc.cpu, 0, 4096u);
+    uint32_t dstLeafRel = 0u, dstIntRel = 0u;
+    gm::native::rt::compute_ir_node_offsets(false, uplan.bvh_offset, uplan.leaf_nodes_offset,
+                                            uplan.internal_nodes_offset, dstLeafRel, dstIntRel);
+    gm::native::rt::Bvh8VkIrHeader irHdr{};
+    gm::native::rt::init_vk_ir_header(irHdr);
+    irHdr.dst_node_offset = dstIntRel;
+    irHdr.dst_leaf_node_offset = dstLeafRel;
+    std::memcpy(bHdr.cpu, &irHdr, sizeof(irHdr));
+    const uint64_t irVA = bScr.gpu_va + uplan.scratch_ir_offset;
+    const uint64_t ids0VA = bScr.gpu_va + uplan.scratch_sort_buf0_offset;
+    const uint64_t ids1VA = bScr.gpu_va + uplan.scratch_sort_buf1_offset;
+    const uint64_t nodeInfoVA = bScr.gpu_va + uplan.scratch_sort_internal_offset;
+    const uint32_t intBase = static_cast<uint32_t>(uplan.scratch_ir_internal_offset - uplan.scratch_ir_offset);
+    auto *pc = static_cast<uint8_t *>(bPc.cpu);
+    gm::native::rt::Bvh8LeafArgs la{};
+    la.bvh = irVA; la.header = bHdr.gpu_va; la.ids = ids0VA;
+    la.geom_data.data = bAabb.gpu_va;
+    la.geom_data.geometry_type = gm::native::rt::kVkGeomTypeAabbs;
+    la.geom_data.stride = 24u;
+    la.geom_data.geometry_id = gm::native::rt::kVkGeomOpaqueFlag;
+    std::memcpy(pc + 0u, &la, sizeof(la));
+    gm::native::rt::Bvh8MortonSortArgs ma{irVA, bHdr.gpu_va, ids0VA, ids1VA, bCounts.gpu_va, 1u};
+    std::memcpy(pc + 256u, &ma, sizeof(ma));
+    const uint64_t sortedVA = (uplan.morton_sort_passes & 1u) ? ids1VA : ids0VA;
+    gm::native::rt::Bvh8LbvhMainArgs lma{irVA, sortedVA, nodeInfoVA, bHdr.gpu_va, intBase, 0u};
+    std::memcpy(pc + 512u, &lma, sizeof(lma));
+    gm::native::rt::Bvh8LbvhGenIrArgs lga{irVA, nodeInfoVA, bHdr.gpu_va, intBase, 0u};
+    std::memcpy(pc + 768u, &lga, sizeof(lga));
+    gm::native::rt::Bvh8EncodeGfx12Args ea{irVA, bDst.gpu_va, bHdr.gpu_va,
+        static_cast<uint32_t>(uplan.bvh_offset), static_cast<uint32_t>(uplan.leaf_node_offsets_offset),
+        1u, gm::native::rt::kVkGeomTypeAabbs};
+    std::memcpy(pc + 1024u, &ea, sizeof(ea));
+    gm::native::rt::Bvh8HeaderInitData hi{bHdr.gpu_va, bDst.gpu_va,
+        static_cast<uint32_t>(uplan.bvh_offset), dstIntRel, 1u,
+        gm::native::rt::kVkAsTypeBottomLevel, gm::native::rt::kVkGeomTypeAabbs, 1u,
+        static_cast<uint32_t>(uplan.leaf_node_offsets_offset), 0u};
+    std::memcpy(pc + 1536u, &hi, sizeof(hi));
+    const uint64_t hdrArrVA = bPc.gpu_va + 1536u;
+    std::memcpy(pc + 1792u, &hdrArrVA, sizeof(hdrArrVA));
+    std::string derr;
+    const bool ok =
+        run_rt_unaligned(runner, kLeaf, bPc.gpu_va + 0u, 1u, derr) &&
+        run_rt_step(runner, kMorton, bPc.gpu_va + 256u, gm::native::kNativeRtMortonWorkgroupSize,
+                    std::max<uint32_t>(1u, uplan.morton_sort_dispatch_groups), derr) &&
+        run_rt_step(runner, kLbvh, bPc.gpu_va + 512u, 64u, 1u, derr) &&
+        run_rt_step(runner, kGenIr, bPc.gpu_va + 768u, 64u, 1u, derr) &&
+        run_rt_step(runner, kEnc, bPc.gpu_va + 1024u, 64u,
+                    gm::native::rt::compute_encode_dispatch_groups(uplan.ir_internal_node_count), derr, true) &&
+        run_rt_step(runner, kHdr, bPc.gpu_va + 1792u, 1u, 1u, derr);
+    uclean();
+    if (!ok) {
+        runner.free_buffer(bDst);
+        if (error) *error = gm::native::mtl::make_native_objc_error(4, @(derr.c_str()));
+        return NO;
+    }
+    _unitBoxBlasBo = bDst;
+    _unitBoxBlasReady = true;
+    outVA = _unitBoxBlasBo.gpu_va;
+    return YES;
 }
 
 + (NSString *)resolvedBundlePath {
@@ -978,6 +1118,8 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     _core = std::move(core);
     _loaded = false;
     _kernelReady.fill(false);
+    _unitBoxBlasBo = {};
+    _unitBoxBlasReady = false;
 
     const std::string path = gm::native::rt::resolve_bvh8_bundle_path(
         std::getenv("GARNET_BVH8_BUNDLE_PATH"), current_bundle_resources_dir());
@@ -1496,6 +1638,11 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
     uint32_t tlasInstStride = 0u;
     bool tlasHasUserId = false;
     bool isIndirectTlas = false;
+    bool isMotionTlas = false;
+    GarnetNativeBuffer *motXformBuf = nil;
+    uint64_t motXformBufOffset = 0ull;
+    uint32_t motXformCount = 0u;
+    uint32_t motXformType = 0u;
     GarnetNativeBuffer *indirectCountBuf = nil;
     uint64_t indirectCountBufOffset = 0ull;
     uint32_t indirectMaxCount = 0u;
@@ -1704,7 +1851,48 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
         const bool hasUserId =
             (id_desc.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeUserID);
         tlasHasUserId = hasUserId;
-        if (!instBuf.contents) {
+        if (id_desc.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeMotion) {
+            const bool isWs = gm::native::mtl::is_current_process_window_server();
+            if (!gm::native::rt::native_rt_motion_ready(isWs, std::getenv("GARNET_RT_MOTION"), true)) {
+                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"motion TLAS is disabled")];
+                return;
+            }
+            if (![id_desc.motionTransformBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
+                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"motion TLAS motionTransformBuffer must be a GarnetNativeBuffer")];
+                return;
+            }
+            auto *xbuf = static_cast<GarnetNativeBuffer *>(id_desc.motionTransformBuffer);
+            const uint64_t xoff = static_cast<uint64_t>(id_desc.motionTransformBufferOffset);
+            const NSUInteger xcnt = id_desc.motionTransformCount;
+            uint32_t xtype = 0u;
+            if ([id_desc respondsToSelector:@selector(motionTransformType)]) {
+                xtype = static_cast<uint32_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(
+                    id_desc, @selector(motionTransformType)));
+            }
+            const uint64_t xstride = (xtype == 1u) ? 64ull : 48ull;
+            if (xtype > 1u || xcnt == 0u || xcnt > UINT32_MAX ||
+                xoff > xbuf.length || static_cast<uint64_t>(xcnt) * xstride > xbuf.length - xoff) {
+                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"invalid motion TLAS transform buffer or count")];
+                return;
+            }
+            const uint64_t instSpan = static_cast<uint64_t>(tlasInstCount - 1u) * tlasInstStride + 44ull;
+            if (tlasInstBufOffset > instBuf.length || instSpan > instBuf.length - tlasInstBufOffset) {
+                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    5, @"motion TLAS instanceDescriptorBuffer too small")];
+                return;
+            }
+            [_cmdBuf gmRetainInFlight:xbuf];
+            [instBuf gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
+            [xbuf gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
+            isMotionTlas = true;
+            motXformBuf = xbuf;
+            motXformBufOffset = xoff;
+            motXformCount = static_cast<uint32_t>(xcnt);
+            motXformType = xtype;
+        } else if (!instBuf.contents) {
             [instBuf gmPinManagedBda:gm::native::BdaPinSite::RtAccelAndSidecar];
             privateInstBufVA = [instBuf gmBaseGpuVA];
             if (privateInstBufVA == 0ull) {
@@ -1773,7 +1961,8 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
         if (!rt) return rtErr;
 
         gm::native::NativeCompiledKernel kLeaf{}, kMorton{}, kLbvh{}, kGenIr{}, kHploc{},
-            kEnc{}, kEncTri{}, kEncRetry{}, kHdr{}, kCurves{}, kMotion{};
+            kEnc{}, kEncTri{}, kEncRetry{}, kHdr{}, kCurves{}, kMotion{}, kMotionTlas{};
+        gm::native::NativeCompiledKernel kUbMorton{}, kUbLbvh{}, kUbGenIr{}, kUbEnc{};
         gm::native::NativeRtBvh8Pass mortonPass = gm::native::NativeRtBvh8Pass::MortonSort32;
         bool usesHploc = false;
         gm::native::rt::select_bvh8_sort_and_builder(isTlas, mortonPass, usesHploc);
@@ -1782,6 +1971,7 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
             gm::native::rt::select_bvh8_encode_pass(isTlas, isAabb, isRefittable);
         const bool usesBatchCompact =
             gm::native::rt::bvh8_encode_uses_batch_compact(encodePass);
+        const bool needUnitBoxInit = isMotionTlas && ![rt hasUnitBoxBlas];
         if (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::Leaf outKernel:kLeaf error:&rtErr] ||
             ![rt ensureKernelForPass:mortonPass outKernel:kMorton error:&rtErr] ||
             (usesHploc
@@ -1796,7 +1986,14 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
             (!curveItems.empty() &&
              ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::CurvesExpand outKernel:kCurves error:&rtErr]) ||
             (!motionItems.empty() &&
-             ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::MotionBlasExpand outKernel:kMotion error:&rtErr])) {
+             ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::MotionBlasExpand outKernel:kMotion error:&rtErr]) ||
+            (isMotionTlas &&
+             ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::MotionTlasExpand outKernel:kMotionTlas error:&rtErr]) ||
+            (needUnitBoxInit &&
+             (![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::MortonSort32 outKernel:kUbMorton error:&rtErr] ||
+              ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::LbvhMain outKernel:kUbLbvh error:&rtErr] ||
+              ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::LbvhGenerateIr outKernel:kUbGenIr error:&rtErr] ||
+              ![rt ensureKernelForPass:gm::native::NativeRtBvh8Pass::EncodeGeneric outKernel:kUbEnc error:&rtErr]))) {
             return rtErr;
         }
 
@@ -1806,8 +2003,10 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
                 5, @"BVH8 IR header buffer size overflow");
         }
         const uint64_t instCountForAlloc =
-            usePrivateInstTranspose ? static_cast<uint64_t>(instTransposeUbo.instance_count)
-                                    : static_cast<uint64_t>(packedInstances.size());
+            isMotionTlas ? static_cast<uint64_t>(tlasInstCount)
+                         : (isIndirectTlas ? static_cast<uint64_t>(indirectMaxCount)
+                                           : (usePrivateInstTranspose ? static_cast<uint64_t>(instTransposeUbo.instance_count)
+                                                                      : static_cast<uint64_t>(packedInstances.size())));
         const uint64_t instBytes =
             isTlas ? std::max<uint64_t>(256ull, instCountForAlloc * 64ull) : 256ull;
         const uint64_t countsBytes = 4096ull;
@@ -1980,6 +2179,151 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
                 std::memcpy(bInst.cpu, indPacked.data(),
                             indPacked.size() * sizeof(gm::native::rt::Bvh8VkInstance));
                 execLeafCount = liveCount;
+            } else if (isMotionTlas) {
+                uint64_t unitBoxVA = 0ull;
+                if (![rt ensureUnitBoxBlasVaLocked:unitBoxVA
+                                             kLeaf:kLeaf
+                                           kMorton:kUbMorton
+                                             kLbvh:kUbLbvh
+                                            kGenIr:kUbGenIr
+                                              kEnc:kUbEnc
+                                              kHdr:kHdr
+                                             error:&rtErr]) {
+                    cleanup();
+                    return rtErr;
+                }
+                const uint64_t xStride = (motXformType == 1u) ? 64ull : 48ull;
+                const uint64_t xBytes = static_cast<uint64_t>(motXformCount) * xStride;
+                bool anyChildSc = false;
+                for (GarnetNativeAccelerationStructure *cas : execTlasChildren) {
+                    if ([cas gmSidecarGpuVA] != 0ull) { anyChildSc = true; break; }
+                }
+                auto alignUp64 = [](uint64_t v, uint64_t a) { return (v + a - 1ull) & ~(a - 1ull); };
+                const uint64_t childScOff = anyChildSc ? 64ull : 0ull;
+                const uint64_t instMetaOff = anyChildSc
+                    ? alignUp64(64ull + static_cast<uint64_t>(execLeafCount) * sizeof(uint64_t), 64ull)
+                    : 64ull;
+                const uint64_t xformDataOff =
+                    alignUp64(instMetaOff + static_cast<uint64_t>(execLeafCount) * sizeof(gm::native::rt::NativeRtMotionTlasInst), 64ull);
+                const uint64_t rtmtBytes = std::max<uint64_t>(256ull, alignUp64(xformDataOff + xBytes, 256ull));
+                struct MotionBlasEntry { uint64_t blas_bda; uint64_t local_aabb_bda; uint32_t geom_ift_base; uint32_t _pad; };
+                const uint64_t entriesBytes =
+                    alignUp64(static_cast<uint64_t>(execTlasChildren.size()) * sizeof(MotionBlasEntry), 64ull);
+                const uint64_t aabbBytes =
+                    static_cast<uint64_t>(execTlasChildren.size()) * 24ull;
+                const uint64_t tblBytes = std::max<uint64_t>(256ull, entriesBytes + aabbBytes);
+                if (!runner.alloc_buffer(rtmtBytes, false, bSidecar, aerr) || !bSidecar.cpu ||
+                    !runner.alloc_buffer(tblBytes, false, bBlasTbl, aerr) || !bBlasTbl.cpu) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(2, @(aerr.c_str()));
+                }
+                std::memset(bSidecar.cpu, 0, static_cast<size_t>(rtmtBytes));
+                std::memset(bBlasTbl.cpu, 0, static_cast<size_t>(tblBytes));
+                auto *rtmtCpu = static_cast<uint8_t *>(bSidecar.cpu);
+                gm::native::rt::NativeRtMotionTlasHeader rtmtHdr{};
+                std::string herr;
+                if (!gm::native::rt::pack_motion_tlas_header(
+                        execLeafCount, motXformType, motXformCount, instMetaOff, xformDataOff, rtmtHdr, herr)) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(5, @(herr.c_str()));
+                }
+                std::memcpy(rtmtCpu, &rtmtHdr, sizeof(rtmtHdr));
+                std::memcpy(rtmtCpu + 32u, &childScOff, sizeof(uint64_t));
+                auto floatToOrd = [](float f) -> uint32_t {
+                    uint32_t u = 0u;
+                    std::memcpy(&u, &f, sizeof(uint32_t));
+                    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+                };
+                auto *tblEntries = static_cast<MotionBlasEntry *>(bBlasTbl.cpu);
+                auto *ordAabbBase = static_cast<uint8_t *>(bBlasTbl.cpu) + entriesBytes;
+                std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> aabbCopies;
+                aabbCopies.reserve(execTlasChildren.size());
+                for (size_t bi = 0; bi < execTlasChildren.size(); ++bi) {
+                    const uint64_t bva = [execTlasChildren[bi] gmBaseGpuVA];
+                    aabbCopies.push_back({bva + 8ull, bBlasTbl.gpu_va + entriesBytes + bi * 24ull, 24ull});
+                    tblEntries[bi] = {bva, bBlasTbl.gpu_va + entriesBytes + bi * 24ull, 0u, 0u};
+                }
+                if (!aabbCopies.empty()) {
+                    const auto ares = runner.run_sdma_copies(aabbCopies);
+                    if (!ares.ok) {
+                        cleanup();
+                        return gm::native::mtl::make_native_objc_error(4, @(ares.error.c_str()));
+                    }
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    for (size_t bi = 0; bi < execTlasChildren.size(); ++bi) {
+                        float rawAabb[6] = {};
+                        std::memcpy(rawAabb, ordAabbBase + bi * 24u, sizeof(rawAabb));
+                        uint32_t ordAabb[6];
+                        for (int k = 0; k < 6; ++k) ordAabb[k] = floatToOrd(rawAabb[k]);
+                        std::memcpy(ordAabbBase + bi * 24u, ordAabb, sizeof(ordAabb));
+                    }
+                }
+                if (anyChildSc) {
+                    const uint8_t *instPtr = nullptr;
+                    gm::native::NativeBuffer bInstBounce{};
+                    const uint64_t instSpan = static_cast<uint64_t>(execLeafCount - 1u) * tlasInstStride + 44ull;
+                    if (tlasInstBuf.contents) {
+                        instPtr = static_cast<const uint8_t *>(tlasInstBuf.contents) + tlasInstBufOffset;
+                    } else {
+                        if (!runner.alloc_buffer(std::max<uint64_t>(256ull, instSpan), false, bInstBounce, aerr)) {
+                            cleanup();
+                            return gm::native::mtl::make_native_objc_error(2, @(aerr.c_str()));
+                        }
+                        const auto bres = runner.run_sdma_copies(
+                            {{[tlasInstBuf gmBaseGpuVA] + tlasInstBufOffset, bInstBounce.gpu_va, instSpan}});
+                        if (!bres.ok) {
+                            runner.free_buffer(bInstBounce);
+                            cleanup();
+                            return gm::native::mtl::make_native_objc_error(4, @(bres.error.c_str()));
+                        }
+                        instPtr = static_cast<const uint8_t *>(bInstBounce.cpu);
+                    }
+                    auto *scTbl = reinterpret_cast<uint64_t *>(rtmtCpu + childScOff);
+                    for (uint32_t ii = 0u; ii < execLeafCount; ++ii) {
+                        uint32_t blasIdx = 0u;
+                        std::memcpy(&blasIdx, instPtr + static_cast<size_t>(ii) * tlasInstStride + 12u, sizeof(uint32_t));
+                        scTbl[ii] = (blasIdx < execTlasChildren.size()) ? [execTlasChildren[blasIdx] gmSidecarGpuVA] : 0ull;
+                    }
+                    if (bInstBounce.bo_opaque) runner.free_buffer(bInstBounce);
+                }
+                if (motXformBuf.contents) {
+                    std::memcpy(rtmtCpu + xformDataOff,
+                                static_cast<const uint8_t *>(motXformBuf.contents) + motXformBufOffset,
+                                static_cast<size_t>(xBytes));
+                } else {
+                    const auto xres = runner.run_sdma_copies(
+                        {{[motXformBuf gmBaseGpuVA] + motXformBufOffset, bSidecar.gpu_va + xformDataOff, xBytes}});
+                    if (!xres.ok) {
+                        cleanup();
+                        return gm::native::mtl::make_native_objc_error(4, @(xres.error.c_str()));
+                    }
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                gm::native::rt::NativeRtMotionTlasExpandPc mpc{};
+                const uint32_t mflags = (motXformType == 1u ? 1u : 0u) << 1u;
+                if (!gm::native::rt::pack_motion_tlas_expand_pc(
+                        [tlasInstBuf gmBaseGpuVA] + tlasInstBufOffset,
+                        bSidecar.gpu_va + xformDataOff,
+                        bBlasTbl.gpu_va,
+                        0ull,
+                        bInst.gpu_va,
+                        bSidecar.gpu_va + instMetaOff,
+                        unitBoxVA,
+                        0ull,
+                        execLeafCount,
+                        tlasInstStride,
+                        static_cast<uint32_t>(execTlasChildren.size()),
+                        motXformCount,
+                        mflags,
+                        mpc, herr)) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(5, @(herr.c_str()));
+                }
+                std::memcpy(static_cast<uint8_t *>(bPc.cpu) + 2048u, &mpc, sizeof(mpc));
+                if (!run_rt_unaligned(runner, kMotionTlas, bPc.gpu_va + 2048u, execLeafCount, herr)) {
+                    cleanup();
+                    return gm::native::mtl::make_native_objc_error(4, @(herr.c_str()));
+                }
             } else if (usePrivateInstTranspose) {
                 enum radeon_family gfxFamily = CHIP_GFX1200;
                 if (runner.radeon_info()) {
@@ -2249,7 +2593,7 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
         [dstAS gmSetNestingDepth:nestingDepth];
         [dstAS gmSetChildStructures:childWeakSet];
         /* For TLAS builds referencing any curve/motion BLAS, populate the 'RTTS' per-instance
-         * sidecar indirection table so slot 30 resolves each instance's BLAS sidecar safely. */
+         * sidecar indirection table (skipped for motion TLAS which already built 'RTMT'). */
         if (isTlas && !execTlasChildren.empty() && execLeafCount > 0u) {
             std::vector<uint64_t> blasSidecarVAs;
             blasSidecarVAs.reserve(execTlasChildren.size());
@@ -2263,7 +2607,7 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
                 }
                 blasSidecarVAs.push_back(scva);
             }
-            if (anyChildSidecar) {
+            if (anyChildSidecar && !isMotionTlas) {
                 std::vector<uint8_t> rttsTable;
                 bool anyUsedSidecar = false;
                 bool rttsOk = false;
