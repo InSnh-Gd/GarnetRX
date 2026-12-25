@@ -3052,6 +3052,11 @@ int main() {
 		expect(invalidSw.srcBytesPerPixel == 4u && invalidSw.swizzleMode == 0u && !invalidSw.dccEnable,
 		       "resolve_modeset_dml_surface falls back to 4-BPP SW_LINEAR on invalid swizzle");
 
+		const ModesetSurfaceHint consoleRestore = resolve_modeset_dml_surface(8u, 3u, true, true);
+		expect(consoleRestore.srcBytesPerPixel == 4u && consoleRestore.swizzleMode == 0u &&
+		       !consoleRestore.dccEnable,
+		       "resolve_modeset_dml_surface forces 4-BPP SW_LINEAR non-DCC when modeset restores console VRAM");
+
 		expect(dmlAlignedPitchPixels(1920u, 1920u, 0u) == 1920u,
 		       "dmlAlignedPitchPixels aligns SW_LINEAR to 32 px");
 		expect(dmlAlignedPitchPixels(1920u, 1920u, 3u) == 1920u,
@@ -3108,6 +3113,78 @@ int main() {
 		    safeGate, /*fb30ArgOn=*/true, /*scalerArgOn=*/true, /*hdrAdvOn=*/true, /*hdr10GateOn=*/true);
 		expect(!gSafe.metalBacked && !gSafe.allow30Bit && !gSafe.allowScaledModes && !gSafe.allowHdr10,
 		       "effective_display_accel_gates gates 30-bit/HDR10/scaled/metalBacked OFF in safe mode");
+	}
+
+	{
+		// Live HW pipe geometry mismatch detection and boot OTG pixel-clock inference:
+		// UEFI GOP can hand off a 1920x1080 PE_Video console while OTG0/DSCL0/OPTC0
+		// scan out 3840x2160@60Hz (2x DSCL upscaling). Targeting 1920x1080 must detect
+		// the mismatch and force DML2.1 resize instead of running resized=0.
+		LivePipeGeom uefiScaled4k {};
+		uefiScaled4k.valid = true;
+		uefiScaled4k.hActive = 3840u;
+		uefiScaled4k.vActive = 2160u;
+		uefiScaled4k.hTotal = 4400u;
+		uefiScaled4k.vTotal = 2250u;
+		uefiScaled4k.optcWidth = 3840u;
+		uefiScaled4k.dsclSclMode = 1u;
+		uefiScaled4k.dsclRecoutW = 3840u;
+		uefiScaled4k.dsclRecoutH = 2160u;
+		uefiScaled4k.hubpVpW = 1920u;
+		uefiScaled4k.hubpVpH = 1080u;
+		uefiScaled4k.odmCombined = false;
+
+		expect(live_hw_pipe_geom_mismatch(uefiScaled4k, 1920u, 1080u, 2200u, 1125u, false),
+		       "UEFI 4K OTG + 2x DSCL targeting 1920x1080 forces DML2.1 resize");
+		expect(live_hw_pipe_geom_mismatch(uefiScaled4k, 3840u, 2160u, 4400u, 2250u, false),
+		       "UEFI 4K OTG + 2x DSCL targeting 3840x2160 forces DML2.1 resize (DSCL/HUBP mismatch)");
+
+		LivePipeGeom clean1080 {};
+		clean1080.valid = true;
+		clean1080.hActive = 1920u;
+		clean1080.vActive = 1080u;
+		clean1080.hTotal = 2200u;
+		clean1080.vTotal = 1125u;
+		clean1080.optcWidth = 1920u;
+		clean1080.dsclSclMode = 0u;
+		clean1080.dsclRecoutW = 1920u;
+		clean1080.dsclRecoutH = 1080u;
+		clean1080.hubpVpW = 1920u;
+		clean1080.hubpVpH = 1080u;
+		clean1080.odmCombined = false;
+		expect(!live_hw_pipe_geom_mismatch(clean1080, 1920u, 1080u, 2200u, 1125u, false),
+		       "clean 1:1 1920x1080 hardware pipe does not force unnecessary resize");
+
+		LivePipeGeom staleOptc = clean1080;
+		staleOptc.optcWidth = 3840u;
+		expect(live_hw_pipe_geom_mismatch(staleOptc, 1920u, 1080u, 2200u, 1125u, false),
+		       "stale OPTC_WIDTH_CONTROL mismatch forces DML2.1 resize");
+
+		LivePipeGeom invalidHw {};
+		expect(!live_hw_pipe_geom_mismatch(invalidHw, 1920u, 1080u, 2200u, 1125u, false),
+		       "invalid probe does not falsely report geometry mismatch");
+
+		ModeTable tvTbl {};
+		tvTbl.list.count = 2u;
+		tvTbl.list.modes[0].modeId = 1u;
+		tvTbl.list.modes[0].timing = rdna4edidmodes::DetailedTiming {
+			594000000ULL, 3840u, 2160u, 560u, 90u, 176u, 88u, 8u, 10u, true, true, false, true, 0u
+		};
+		tvTbl.list.modes[1].modeId = 2u;
+		tvTbl.list.modes[1].timing = rdna4edidmodes::DetailedTiming {
+			148500000ULL, 1920u, 1080u, 280u, 45u, 88u, 44u, 4u, 5u, true, true, false, false, 0u
+		};
+		expect_u("infer_live_otg_pixel_clock_khz matches 4K60 UEFI OTG from EDID",
+		         infer_live_otg_pixel_clock_khz(tvTbl, uefiScaled4k), 594000u);
+		expect_u("infer_live_otg_pixel_clock_khz matches 1080p60 UEFI OTG from EDID",
+		         infer_live_otg_pixel_clock_khz(tvTbl, clean1080), 148500u);
+
+		expect(!uclk_unpin_otg_geom_matches(true, 3840u, 2160u, 1920u, 1080u),
+		       "uclk_unpin_otg_geom_matches blocks UCLK unpin when UEFI OTG 4K diverges from 1080p PE_Video");
+		expect(uclk_unpin_otg_geom_matches(true, 3840u, 2160u, 3840u, 2160u),
+		       "uclk_unpin_otg_geom_matches allows UCLK unpin once OTG and timing match");
+		expect(uclk_unpin_otg_geom_matches(false, 0u, 0u, 1920u, 1080u),
+		       "uclk_unpin_otg_geom_matches passes through when live probe unavailable");
 	}
 
 	{

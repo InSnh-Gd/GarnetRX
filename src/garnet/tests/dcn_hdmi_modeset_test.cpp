@@ -4568,6 +4568,151 @@ void test_hdmi_frl_odm_crb_commit_and_rollback_recovery() {
 
 } // namespace
 
+void test_uefi_hdmi_prior_hydration_global_sync_and_single_pipe_optc_width() {
+	using namespace rdna4hdmi;
+	const auto t4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+	const auto t1080p60 = make_timing(1920u, 1080u, 280u, 45u, 148500000ULL);
+	const rdna4hdmiauto::HdmiSinkCaps tvCaps = make_hdmi21_caps(/*maxFrlCode=*/0u, /*maxTmdsKhz=*/600000u);
+	const rdna4hdmiauto::ScdcProbe scdc = make_scdc_ok();
+	HdmiRoute route { 0u, 3u, 3u, 3u, 3u, 3u };
+	AviInfoParams avi {};
+	avi.encoding = HdmiPixelEncoding::Rgb444;
+	avi.colorimetry = HdmiColorimetry::DefaultSrgb;
+	avi.quantRange = HdmiQuantRange::Full;
+	const uint32_t seg2 = FakeHdmiHw::segBase(2u);
+
+	// 1. Hydrating boot HdmiPriorLink from live UEFI DIG_HDMI_CONTROL (4K60 8-bpc scrambled 1/40)
+	//    allows rollback() to restore the real 594 MHz PHY clock and SCDC 0x03 instead of
+	//    skipping PHY restore or lying rolledBack=true.
+	{
+		HdmiPriorLink uninitPrior {};
+		uninitPrior.transport = HdmiTransport::HdmiTmds;
+		uninitPrior.pixelClockKhz = 0u;
+		uninitPrior.bpc = 0u;
+
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.forceUnderflow = true;
+		hw.forcedUnderflowBits = 0x00000400u;
+		const HdmiModePlan p1080 = plan_hdmi_mode(t1080p60, tvCaps, scdc, 8u, false, false);
+		const auto rUninit = switch_hdmi_mode(hw.iface(), route, t1080p60, p1080, uninitPrior, avi);
+		expect(rUninit.status == HdmiSwitchStatus::Underflow && !rUninit.rolledBack,
+		       "TMDS rollback with unknown prior.pixelClockKhz=0 never lies rolledBack=true");
+
+		HdmiPriorLink hydrated = uninitPrior;
+		const uint32_t liveHdmiCtrl = hw.regs[seg2 + kSeg2Dig0HdmiControl + route.dig * rdna4modeset::kSeg2DigStride];
+		hydrate_boot_hdmi_prior(hydrated, 594000u, liveHdmiCtrl, /*scdcPresent=*/true, /*odmCombined=*/false);
+		expect(hydrated.pixelClockKhz == 594000u && hydrated.bpc == 8u &&
+		       hydrated.scdcTmdsConfig == (kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40) &&
+		       hydrated.scdcPresent,
+		       "hydrate_boot_hdmi_prior populates live 594MHz 8bpc scrambling+1/40 SCDC state");
+
+		FakeHdmiHw hw2 {};
+		hw2.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw2.forceUnderflow = true;
+		hw2.forcedUnderflowBits = 0x00000400u;
+		const auto rHydrated = switch_hdmi_mode(hw2.iface(), route, t1080p60, p1080, hydrated, avi);
+		expect(rHydrated.status == HdmiSwitchStatus::Underflow && rHydrated.rolledBack &&
+		       hw2.scdc[kScdcTmdsConfig] == (kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40),
+		       "hydrated boot HdmiPriorLink restores TMDS PHY clock and SCDC 0x03 on rollback");
+	}
+
+	// 2. Non-resize same-timing switch preserves UEFI/DML calibrated VSTARTUP/VUPDATE/VREADY/VTG
+	//    instead of clobbering them with computeTimingRegs() fallback defaults.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t1080p60);
+		const uint32_t otgOff = route.otg * rdna4modeset::kSeg2OtgStride;
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0VStartup + otgOff] = 14u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0VUpdate + otgOff] = 0x00280111u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0VReady + otgOff] = 0x00000099u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Vtg0Control + route.otg] = (1u << 31) | (1121u << 16) | 3u;
+
+		HdmiPriorLink prior {};
+		prior.transport = HdmiTransport::HdmiTmds;
+		prior.pixelClockKhz = 148500u;
+		prior.bpc = 8u;
+		prior.scdcPresent = true;
+		const HdmiModePlan p1080_10 = plan_hdmi_mode(t1080p60, tvCaps, scdc, 10u, false, false);
+		const auto rKeep = switch_hdmi_mode(hw.iface(), route, t1080p60, p1080_10, prior, avi);
+		expect(rKeep.status == HdmiSwitchStatus::Ok && !rKeep.resized &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Otg0VStartup + otgOff] == 14u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Otg0VUpdate + otgOff] == 0x00280111u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Otg0VReady + otgOff] == 0x00000099u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Vtg0Control + route.otg] == ((1u << 31) | (1121u << 16) | 3u),
+		       "same-timing non-resize HDMI switch preserves live VSTARTUP/VUPDATE/VREADY/VTG");
+	}
+
+	// 3. Single-pipe TMDS resize from UEFI 4K+2x DSCL (and stale 2px/clk OTG_H_TIMING_DIV_MODE)
+	//    to 1920x1080 updates OPTC_WIDTH_CONTROL to 1920, clears OTG_H_TIMING_DIV_MODE to 0,
+	//    and resets DSCL to 1:1 bypass.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.seed_resize_pipe(0u, 1920u, 1080u, 1920u, /*detSegs=*/9u, /*compbufSegs=*/1u, route.otg);
+		const uint32_t odmOff = route.otg * rdna4modeset::kSeg2OdmStride;
+		const uint32_t otgOff = route.otg * rdna4modeset::kSeg2OtgStride;
+		hw.regs[seg2 + rdna4modeset::kSeg2OptcWidthCtrl + odmOff] = 3840u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTimingCntl + otgOff] = 1u; // stale UEFI 2px/clk div_mode
+		hw.regs[seg2 + rdna4modeset::kSeg2Dscl0SclMode] = 1u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Dscl0RecoutSize] = (2160u << 16) | 3840u;
+
+		rdna4dml::PipeHubpRegs hubp0 {};
+		hubp0.valid = true;
+		rdna4det::HubpTtuTiming ttu0 {};
+		rdna4dml::GlobalSync gs {};
+		gs.vstartupLines = 15u;
+		gs.vupdateOffsetPixels = 200u;
+		gs.vupdateWidthPixels = 80u;
+		gs.vreadyOffsetPixels = 160u;
+
+		rdna4modeset::ModeGeometry geom {};
+		geom.enableResize = true;
+		geom.allowOdmCombine = false;
+		geom.pitchPixels = 1920u;
+		geom.dchubRefClkKhz = 50000u;
+		geom.compbufSegs = 4u;
+		geom.detSegsPrimary = 9u;
+		geom.hubpRegsPrimary = &hubp0;
+		geom.ttuPrimary = &ttu0;
+		geom.globalSync = &gs;
+
+		HdmiPriorLink prior {};
+		prior.transport = HdmiTransport::HdmiTmds;
+		prior.pixelClockKhz = 594000u;
+		prior.bpc = 8u;
+		prior.scdcTmdsConfig = kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40;
+		prior.scdcPresent = true;
+
+		HdmiModePlan p1080 = plan_hdmi_mode(t1080p60, tvCaps, scdc, 10u, false, false);
+		p1080.geom = &geom;
+		const auto rResize = switch_hdmi_mode(hw.iface(), route, t1080p60, p1080, prior, avi);
+		expect(rResize.status == HdmiSwitchStatus::Ok && rResize.resized && !rResize.odmCombined &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2OptcWidthCtrl + odmOff] & 0x1FFFu) == 1920u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTimingCntl + otgOff] &
+		        rdna4modeset::kOtgHDivModeMask) == 0u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Dscl0SclMode] == 0u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Dscl0RecoutSize] == ((1080u << 16) | 1920u),
+		       "single-pipe TMDS resize from UEFI 4K+DSCL to 1080p updates OPTC_WIDTH_CONTROL, clears OTG_H_TIMING_DIV_MODE, and resets DSCL bypass");
+	}
+
+	// 4. hydrate_boot_hdmi_prior() detects live UEFI YCbCr 4:2:0 from OPTC_DATA_FORMAT_CONTROL
+	//    and infers scdcPresent=true from active DIG_HDMI_CONTROL scrambling/1:40 bits even when
+	//    early boot SCDC I2C probe was false.
+	{
+		HdmiPriorLink prior {};
+		prior.transport = HdmiTransport::HdmiTmds;
+		const uint32_t liveHdmiCtrl = kHdmiCtrlScrambleEnBit | kHdmiCtrlClkRatio40Bit;
+		hydrate_boot_hdmi_prior(prior, 594000u, liveHdmiCtrl, /*scdcPresent=*/false,
+		                        /*odmCombined=*/false, /*liveOptcDataFmt=*/2u);
+		expect(prior.pixelEncoding == HdmiPixelEncoding::YCbCr420 &&
+		       prior.scdcPresent &&
+		       prior.scdcTmdsConfig == (kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40) &&
+		       prior.pixelClockKhz == 594000u && prior.bpc == 8u,
+		       "hydrate_boot_hdmi_prior detects live YCbCr 4:2:0 and infers scdcPresent from DIG_HDMI_CONTROL");
+	}
+}
+
 int main() {
 	test_hdmi_rate_selector_all_modes();
 	test_cta_infoframe_packers();
@@ -4592,6 +4737,7 @@ int main() {
 	test_frl_started_head_changes_to_tmds();
 	test_secondary_tmds_and_dp_teardown_unchanged();
 	test_hdmi_frl_odm_crb_commit_and_rollback_recovery();
+	test_uefi_hdmi_prior_hydration_global_sync_and_single_pipe_optc_width();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

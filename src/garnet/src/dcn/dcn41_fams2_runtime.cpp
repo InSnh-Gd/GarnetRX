@@ -12,6 +12,7 @@
 #include "amd/rdna4_log.h"
 #include "amd/smu_dal.h"
 #include "dcn.hpp"
+#include "dcn_display_pipe.h"
 #include "dcn41_hdmi_auto.h"
 
 #include <IOKit/IOLib.h>
@@ -85,6 +86,9 @@ bool fill_primary_mode(const KernelArmParams &p, PrimaryModeInput &out) {
 	out.isDp = p.output.isDp;
 	out.isHdmiFrl = !p.output.isDp && p.isHdmiFrl;
 	out.odmCombined = p.odmCombined;
+	out.srcBytesPerPixel = rdna4dcn::dispQueryPipeBppDml(0u);
+	out.swizzleMode = rdna4dcn::dispQueryPipeSwizzleDml(0u);
+	out.dccEnable = (out.swizzleMode == 3u) && rdna4dcn::dispQueryPipeDccDml(0u);
 	out.bpc = p.bpc ? p.bpc : 8u;
 	out.cursorEnabled = p.cursor.visible && p.cursor.width > 0u && p.cursor.height > 0u;
 	out.cursorWidth = p.cursor.width;

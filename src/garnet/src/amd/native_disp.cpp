@@ -1357,28 +1357,32 @@ void rdna4disp_on_mode_change(void) {
 }
 
 void rdna4disp_on_primary_modeset(bool restoreHw) {
+    if (rdna4disp_latched_on()) {
+        KernelEnv env;
+        const bool hung = env.hung();
+        // Restore HUBP to 4-BPP SW_LINEAR BEFORE dispResetPipeBppDml(0u) wipes the
+        // cached linear baseline snapshot so RQ/DLG/TTU and tiling latch together.
+        // Callers may hold fFbLock: defer BO release to thread_call so vram_reclaim_or_defer
+        // never waits on GPU sequences under fFbLock.
+        rdna4disp::flip_teardown_disp_flow(
+            env, /*dispIdx=*/0u, /*restoreHw=*/restoreHw && !hung,
+            /*leak=*/hung || !restoreHw, /*syncRelease=*/false);
+    }
     rdna4dcn::dispResetPipeBppDml(0u);
-    if (!rdna4disp_latched_on()) return;
-    KernelEnv env;
-    const bool hung = env.hung();
-    // Callers may hold fFbLock: defer BO release to thread_call so vram_reclaim_or_defer
-    // never waits on GPU sequences under fFbLock.
-    rdna4disp::flip_teardown_disp_flow(
-        env, /*dispIdx=*/0u, /*restoreHw=*/restoreHw && !hung,
-        /*leak=*/hung || !restoreHw, /*syncRelease=*/false);
 }
 
 void rdna4disp_on_secondary_dpms_off(uint32_t displayIndex) {
     if (displayIndex == 0u) return;
+    if (rdna4disp_latched_on()) {
+        KernelEnv env;
+        const bool hung = env.hung();
+        // Restore HUBP to VMID 0 fallbackMc and retire live WindowServer IOSurface BOs BEFORE
+        // HUBP_BLANK_EN freezes EARLIEST_INUSE and before dispResetPipeBppDml() clears the
+        // cached SW_LINEAR baseline snapshot. Defer BO reclaim off the IOFramebuffer PM workloop.
+        rdna4disp::flip_teardown_disp_flow(
+            env, displayIndex, /*restoreHw=*/!hung, /*leak=*/hung, /*syncRelease=*/false);
+    }
     rdna4dcn::dispResetPipeBppDml(displayIndex);
-    if (!rdna4disp_latched_on()) return;
-    KernelEnv env;
-    const bool hung = env.hung();
-    // Restore HUBP to VMID 0 fallbackMc and retire live WindowServer IOSurface BOs BEFORE
-    // HUBP_BLANK_EN freezes EARLIEST_INUSE (avoids 30s+90s S3 scanout-retire stalls and
-    // stale-BO DMA on DPMS wake). Defer BO reclaim off the IOFramebuffer PM workloop.
-    rdna4disp::flip_teardown_disp_flow(
-        env, displayIndex, /*restoreHw=*/!hung, /*leak=*/hung, /*syncRelease=*/false);
 }
 
 void rdna4disp_on_secondary_teardown(uint32_t displayIndex, bool drainedOk) {

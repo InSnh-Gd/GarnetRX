@@ -3691,7 +3691,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			}
 		}
 		startOtgClocks();
-		if (dscTouched || topologyTouched) {
+		if (dscTouched || topologyTouched || resizeActive) {
 			restore(2u, kSeg2OptcDataFmt + odmB, snap.optcDataFmt);
 			restore(2u, kSeg2OptcBytesPerPx + odmB, snap.optcBytesPerPx);
 			restore(2u, kSeg2OptcWidthCtrl + odmB, snap.optcWidthCtrl);
@@ -3908,8 +3908,11 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	}
 	const uint32_t curHTiming = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0HTimingCntl + ob);
 	if (curHTiming != 0xffffffffu) {
+		const uint32_t clearMask = (resizeActive && !activeUseOdm && !activeUseDsc)
+		                               ? (kOtgHDivModeMask | kOtgHDivModeManualBit)
+		                               : kOtgHDivModeManualBit;
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTimingCntl + ob,
-		               (curHTiming & ~kOtgHDivModeManualBit) | tr.hTimingManualBit);
+		               (curHTiming & ~clearMask) | tr.hTimingManualBit);
 	}
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTotal + ob, tr.hTotal);
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HSyncA + ob, tr.hSyncA);
@@ -3946,6 +3949,10 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		                      (kOptcSegSrcNone << 20) | (kOptcSegSrcNone << 24) | (kOptcSegSrcNone << 28);
 		startOtgWithSrc(src1, 0u, targetOutMux);
 	} else {
+		if (resizeActive && !activeUseDsc && target.width > 0u && target.width <= 0x1fffu) {
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcWidthCtrl + odmB,
+			               optcWidthControlValue(target.width, false, 0u));
+		}
 		startOtg(targetOutMux);
 	}
 	if (programCrb) {

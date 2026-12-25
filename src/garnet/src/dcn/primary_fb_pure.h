@@ -1824,8 +1824,12 @@ struct ModesetSurfaceHint {
 
 constexpr ModesetSurfaceHint resolve_modeset_dml_surface(uint8_t queriedBpp,
                                                          uint8_t queriedSwizzle,
-                                                         bool queriedDcc) {
+                                                         bool queriedDcc,
+                                                         bool restoreToLinearConsole = false) {
 	ModesetSurfaceHint out {};
+	if (restoreToLinearConsole) {
+		return out;
+	}
 	out.srcBytesPerPixel = (queriedBpp == 8u) ? 8u : 4u;
 	if (queriedSwizzle == 3u) {
 		out.swizzleMode = 3u;
@@ -2286,6 +2290,92 @@ inline rdna4peer::PrimaryView makePrimaryView(const rdna4peer::Snapshot &snap,
 	p.head = 0u;
 	p.otg = 0u;
 	return p;
+}
+
+struct LivePipeGeom {
+    bool     valid       { false };
+    uint32_t hActive     { 0u };
+    uint32_t vActive     { 0u };
+    uint32_t hTotal      { 0u };
+    uint32_t vTotal      { 0u };
+    uint32_t optcWidth   { 0u };
+    uint32_t dsclSclMode { 0u };
+    uint32_t dsclRecoutW { 0u };
+    uint32_t dsclRecoutH { 0u };
+    uint32_t hubpVpW     { 0u };
+    uint32_t hubpVpH     { 0u };
+    bool     odmCombined { false };
+};
+
+// Detect when live hardware OTG/OPTC/DSCL/HUBP geometry diverges from the target
+// timing (for example, UEFI GOP driving a 4K TV at 3840x2160 with 2x DSCL upscaling
+// while PE_Video reports 1920x1080). Forces a full DML2.1 HUBP/DSCL/OPTC resize so
+// OTG is never reprogrammed out from under mismatched DSCL/OPTC/HUBP registers.
+constexpr bool live_hw_pipe_geom_mismatch(const LivePipeGeom &hw,
+                                          uint32_t targetW, uint32_t targetH,
+                                          uint32_t targetHTotal, uint32_t targetVTotal,
+                                          bool wantOdmCombine) {
+    if (!hw.valid || targetW == 0u || targetH == 0u) return false;
+    if (hw.hActive != targetW || hw.vActive != targetH) return true;
+    if (targetHTotal > 0u && hw.hTotal != targetHTotal) return true;
+    if (targetVTotal > 0u && hw.vTotal != targetVTotal) return true;
+    if (hw.odmCombined != wantOdmCombine) return true;
+    if ((hw.dsclSclMode & 0x7u) != 0u) return true;
+    if (!hw.odmCombined && !wantOdmCombine) {
+        if (hw.optcWidth > 0u && hw.optcWidth != targetW) return true;
+        if (hw.dsclRecoutW > 0u && (hw.dsclRecoutW != targetW || hw.dsclRecoutH != targetH)) return true;
+        if (hw.hubpVpW > 0u && (hw.hubpVpW != targetW || hw.hubpVpH != targetH)) return true;
+    }
+    return false;
+}
+
+// Resolve an approximate pixel clock (kHz) for a live UEFI-lit OTG geometry so
+// boot-time HDMI rollback has the real prior PHY clock before the first modeset.
+inline uint32_t infer_live_otg_pixel_clock_khz(const ModeTable &table,
+                                               const LivePipeGeom &hw) {
+    if (!hw.valid || hw.hActive == 0u || hw.vActive == 0u || hw.hTotal == 0u || hw.vTotal == 0u) {
+        return 0u;
+    }
+    uint32_t bestDist = 0xFFFFFFFFu;
+    uint32_t bestKhz  = 0u;
+    for (size_t i = 0u; i < table.list.count; ++i) {
+        const rdna4edidmodes::DetailedTiming &t = table.list.modes[i].timing;
+        if (t.width == hw.hActive && t.height == hw.vActive &&
+            t.hTotal() == hw.hTotal && t.vTotal() == hw.vTotal &&
+            t.pixelClockHz >= 1000ull) {
+            const uint32_t r = t.refreshMilliHz();
+            const uint32_t dist = (r >= 60000u) ? (r - 60000u) : (60000u - r);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestKhz = static_cast<uint32_t>((t.pixelClockHz + 500ull) / 1000ull);
+            }
+        }
+    }
+    if (bestKhz > 0u) return bestKhz;
+    for (size_t i = 0u; i < table.list.count; ++i) {
+        const rdna4edidmodes::DetailedTiming &t = table.list.modes[i].timing;
+        if (t.width == hw.hActive && t.height == hw.vActive && t.pixelClockHz >= 1000ull) {
+            const uint32_t r = t.refreshMilliHz();
+            const uint32_t dist = (r >= 60000u) ? (r - 60000u) : (60000u - r);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestKhz = static_cast<uint32_t>((t.pixelClockHz + 500ull) / 1000ull);
+            }
+        }
+    }
+    if (bestKhz > 0u) return bestKhz;
+    const uint64_t estHz = static_cast<uint64_t>(hw.hTotal) * static_cast<uint64_t>(hw.vTotal) * 60ull;
+    return static_cast<uint32_t>((estHz + 500ull) / 1000ull);
+}
+
+// Refuse to unpin UCLK when live hardware OTG active dimensions diverge from the
+// software timing used to compute DET0 buffer and vblank durations (e.g., UEFI GOP
+// scanning 3840x2160 with 2x DSCL behind a 1920x1080 PE_Video console before the first modeset).
+constexpr bool uclk_unpin_otg_geom_matches(bool liveValid,
+                                           uint32_t liveHActive, uint32_t liveVActive,
+                                           uint32_t timingW, uint32_t timingH) {
+    if (!liveValid || timingW == 0u || timingH == 0u) return true;
+    return liveHActive == timingW && liveVActive == timingH;
 }
 
 // IOFramebuffer::handleEvent() sequence for kIOPowerAttribute transitions across

@@ -775,11 +775,40 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
             const rdna4det::Hw detHw = make_det_hw(&cookie);
             bool cleared = false;
             bool pstateForceCleared = false;
+            bool otgGeomMismatch = false;
+            uint32_t liveOtgW = 0u, liveOtgH = 0u;
             uint32_t dramBefore = 0u, dramAfter = 0u;
             if (rdna4dcn::bind(driver) == 0u) {
                 rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
                 if (txn.ok) {
-                    cleared = (watchOtgMask != 0u);
+                    bool otgGeomOk = true;
+                    if (detHw.rdSeg2 && otg < rdna4det::kNumPipes && hActive > 0u && vActive > 0u) {
+                        const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
+                        const uint32_t otgCtrl = detHw.rdSeg2(detHw.cookie, rdna4modeset::kSeg2Otg0Control + ob);
+                        if (otgCtrl != 0xFFFFFFFFu && (otgCtrl & rdna4det::kOtgActiveMask) != 0u) {
+                            const uint32_t rawH  = detHw.rdSeg2(detHw.cookie, rdna4modeset::kSeg2Otg0HTotal + ob);
+                            const uint32_t rawHB = detHw.rdSeg2(detHw.cookie, rdna4modeset::kSeg2Otg0HBlankSE + ob);
+                            const uint32_t rawV  = detHw.rdSeg2(detHw.cookie, rdna4modeset::kSeg2Otg0VTotal + ob);
+                            const uint32_t rawVB = detHw.rdSeg2(detHw.cookie, rdna4modeset::kSeg2Otg0VBlankSE + ob);
+                            if (rawH != 0xFFFFFFFFu && rawHB != 0xFFFFFFFFu &&
+                                rawV != 0xFFFFFFFFu && rawVB != 0xFFFFFFFFu) {
+                                const uint32_t hTot = (rawH & 0x7FFFu) + 1u;
+                                const uint32_t hBS  = rawHB & 0x7FFFu;
+                                const uint32_t hBE  = (rawHB >> 16) & 0x7FFFu;
+                                const uint32_t vTot = (rawV & 0x7FFFu) + 1u;
+                                const uint32_t vBS  = rawVB & 0x7FFFu;
+                                const uint32_t vBE  = (rawVB >> 16) & 0x7FFFu;
+                                if (hBS > hBE && hBS < hTot && vBS > vBE && vBS < vTot) {
+                                    liveOtgW = hBS - hBE;
+                                    liveOtgH = vBS - vBE;
+                                    otgGeomOk = rdna4fbprimary::uclk_unpin_otg_geom_matches(
+                                        true, liveOtgW, liveOtgH, hActive, vActive);
+                                    otgGeomMismatch = !otgGeomOk;
+                                }
+                            }
+                        }
+                    }
+                    cleared = otgGeomOk && (watchOtgMask != 0u);
                     for (uint32_t p = 0u; cleared && p < rdna4det::kNumPipes; ++p) {
                         if ((watchOtgMask & (1u << p)) != 0u) {
                             cleared = rdna4det::clear_optc_underflow_before_unpin(detHw, p);
@@ -803,6 +832,11 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
                             dramOps, &dramBefore, &dramAfter);
                     }
                 }
+            }
+            if (otgGeomMismatch) {
+                RDNA4LOG("primary-fb: keeping UCLK pinned (live OTG%u %ux%u != timing %ux%u)",
+                         otg, liveOtgW, liveOtgH, hActive, vActive);
+                return;
             }
             if (dramBefore != dramAfter) {
                 RDNA4LOG("primary-fb: DCHUBBUB_ARB_DRAM_STATE_CNTL %#010x -> %#010x (forceAllow=0, unpin)",
