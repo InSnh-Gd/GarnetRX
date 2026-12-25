@@ -165,26 +165,34 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	const uint32_t pitchPx = rdna4secplane::aligned_pitch_px(timing.width);
 	const uint32_t pitchBytes = pitchPx * 4u;
 	const uint64_t rawFrameBytes = static_cast<uint64_t>(pitchBytes) * static_cast<uint64_t>(timing.height);
-	const uint64_t allocBytes = (rawFrameBytes + (rdna4secplane::kBufferAlignBytes - 1ULL)) &
-	                            ~(rdna4secplane::kBufferAlignBytes - 1ULL);
-	if (allocBytes == 0ULL || allocBytes > rdna4secplane::kMaxFrameBytes) {
+	const uint64_t rawAllocBytes = (rawFrameBytes + (rdna4secplane::kBufferAlignBytes - 1ULL)) &
+	                               ~(rdna4secplane::kBufferAlignBytes - 1ULL);
+	if (rawAllocBytes == 0ULL || rawAllocBytes > rdna4secplane::kMaxFrameBytes) {
 		return rdna4secplane::Status::InvalidArgs;
 	}
+	const uint64_t desiredAperBytes = rdna4secplane::secondary_aperture_alloc_bytes(
+	    rawFrameBytes, timing.height, owner->bar0Limit);
 
 	// Tear down any previous plane occupying this display index first.
 	(void)teardownSecondaryPlane(owner, displayIndex);
 
 	amdgpu::VRAMAllocation allocA {};
 	amdgpu::VRAMAllocation allocB {};
-	if (!amdgpu::n1c_vram_alloc_excl(*ctx, allocBytes, rdna4secplane::kBufferAlignBytes, &allocA)) {
-		RDNA4LOG("secplane: index=%u VRAM allocA (%llu B) failed",
-		         displayIndex, static_cast<unsigned long long>(allocBytes));
-		return rdna4secplane::Status::BufferOutsideBar0;
+	uint64_t allocABytes = desiredAperBytes;
+	if (!amdgpu::n1c_vram_alloc_excl(*ctx, allocABytes, rdna4secplane::kBufferAlignBytes, &allocA)) {
+		const bool retryRaw = (allocABytes > rawAllocBytes);
+		allocABytes = rawAllocBytes;
+		if (!retryRaw ||
+		    !amdgpu::n1c_vram_alloc_excl(*ctx, allocABytes, rdna4secplane::kBufferAlignBytes, &allocA)) {
+			RDNA4LOG("secplane: index=%u VRAM allocA (%llu B) failed",
+			         displayIndex, static_cast<unsigned long long>(allocABytes));
+			return rdna4secplane::Status::BufferOutsideBar0;
+		}
 	}
-	if (!amdgpu::n1c_vram_alloc_excl(*ctx, allocBytes, rdna4secplane::kBufferAlignBytes, &allocB)) {
+	if (!amdgpu::n1c_vram_alloc_excl(*ctx, rawAllocBytes, rdna4secplane::kBufferAlignBytes, &allocB)) {
 		amdgpu::n1c_vram_free_excl(*ctx, allocA);
 		RDNA4LOG("secplane: index=%u VRAM allocB (%llu B) failed",
-		         displayIndex, static_cast<unsigned long long>(allocBytes));
+		         displayIndex, static_cast<unsigned long long>(rawAllocBytes));
 		return rdna4secplane::Status::BufferOutsideBar0;
 	}
 
@@ -233,7 +241,8 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	cfg.planeDepth = planeDepth;
 	cfg.buffers.mcA = allocA.gpu_va;
 	cfg.buffers.mcB = allocB.gpu_va;
-	cfg.buffers.frameBytes = allocBytes;
+	cfg.buffers.frameBytes = allocABytes;
+	cfg.buffers.frameBytesB = rawAllocBytes;
 	cfg.buffers.vramMcBase = vramMc;
 	cfg.buffers.bar0LimitBytes = owner->bar0Limit;
 	cfg.buffers.primaryMc = priMc;
@@ -330,13 +339,13 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 
 	uint64_t vramOffA = 0ULL;
 	uint64_t vramOffB = 0ULL;
-	if (!rdna4secplane::mc_to_bar0_off(vramMc, allocA.gpu_va, allocBytes, owner->bar0Limit, &vramOffA) ||
-	    !rdna4secplane::mc_to_bar0_off(vramMc, allocB.gpu_va, allocBytes, owner->bar0Limit, &vramOffB)) {
+	if (!rdna4secplane::mc_to_bar0_off(vramMc, allocA.gpu_va, allocABytes, owner->bar0Limit, &vramOffA) ||
+	    !rdna4secplane::mc_to_bar0_off(vramMc, allocB.gpu_va, rawAllocBytes, owner->bar0Limit, &vramOffB)) {
 		amdgpu::n1c_vram_free_excl(*ctx, allocB);
 		amdgpu::n1c_vram_free_excl(*ctx, allocA);
 		return rdna4secplane::Status::BufferOutsideBar0;
 	}
-	zero_vram_bar0(owner, vramOffA, rawFrameBytes);
+	zero_vram_bar0(owner, vramOffA, allocABytes);
 	zero_vram_bar0(owner, vramOffB, rawFrameBytes);
 
 	rdna4secplane::BringupResult hwRes {};
@@ -381,7 +390,7 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	info.hTotal = cfg.hTotal;
 	info.vTotal = cfg.vTotal;
 	info.pixHz = timing.pixelClockHz;
-	info.frameBytes = rawFrameBytes;
+	info.frameBytes = allocABytes;
 	info.vramOffA = vramOffA;
 	info.vramOffB = vramOffB;
 	info.mcA = allocA.gpu_va;

@@ -1371,10 +1371,12 @@ uint64_t GarnetDisplayNub::computeMaxPixelClockHzLocked(bool allowDualDsc,
 	if (outBwBps) *outBwBps = 0ULL;
 	if (outDscCap) *outDscCap = false;
 	if (fIsDp) {
-		if (fDpcdCaps.valid && fDpcdCaps.maxLinkRate >= 0x06u && fDpcdCaps.maxLaneCount > 0u) {
+		const uint8_t effRate = rdna4modeset::effectiveMax8b10bRate(fDpcdCaps);
+		const uint8_t effLanes = rdna4modeset::effectiveMaxLanes(fDpcdCaps);
+		if (fDpcdCaps.valid && effRate >= 0x06u && effLanes > 0u) {
 			if (outBwBps) {
-				*outBwBps = static_cast<uint64_t>(rdna4aux::linkCodeToRateKbps(fDpcdCaps.maxLinkRate)) *
-				            800ULL * static_cast<uint64_t>(fDpcdCaps.maxLaneCount);
+				*outBwBps = static_cast<uint64_t>(rdna4aux::linkCodeToRateKbps(effRate)) *
+				            800ULL * static_cast<uint64_t>(effLanes);
 			}
 			uint64_t maxPclk = rdna4modeset::maxSupportedPixelClockHz(
 			    fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz,
@@ -1553,7 +1555,11 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 	const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(true, fLinkBpc, colorCap);
 	const bool allowBuiltinHdr10 = rdna4fbprimary::allowBuiltinHdr10ForCaps(
 	    fHdrAdvOn, fHdr10Gate, accelGates.allow30Bit, fCtaCaps, sinkBpc, effLinkBpc);
-	const uint64_t maxPixClkHz = computeMaxPixelClockHzLocked(allowDualDsc);
+	uint64_t bwBps = 0ULL;
+	bool secDscCap = false;
+	const uint64_t maxPixClkHz = computeMaxPixelClockHzLocked(allowDualDsc, &bwBps, &secDscCap);
+	const uint64_t maxBuiltinHdr10ClockHz =
+	    (fIsDp && !secDscCap && bwBps > 0ULL) ? (bwBps / 30ULL) : 0ULL;
 	const uint64_t maxAperBytes = rdna4secplane::kMaxFrameBytes;
 
 	rdna4fbprimary::buildModeTable(
@@ -1567,7 +1573,8 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 	    /*capToFramebuffer=*/true,
 	    /*maxApertureBytes=*/maxAperBytes,
 	    allowBuiltinHdr10,
-	    accelGates.allowScaledModes);
+	    accelGates.allowScaledModes,
+	    maxBuiltinHdr10ClockHz);
 
 	fCurrentMode = static_cast<int32_t>(fModes->activeModeId ? fModes->activeModeId : 1u);
 	fCurrentDepth = 0;
@@ -2118,13 +2125,18 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			allow30 = accelGates.allow30Bit;
 			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
 			const bool allowHdr10 = accelGates.allowHdr10;
+			uint64_t bwBps = 0ULL;
 			bool secDscCap = false;
-			const uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, nullptr, &secDscCap);
+			const uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, &bwBps, &secDscCap);
 			const rdna4fbprimary::TimingRangeCaps trCaps =
-			    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, 0ull, allowHdr10);
+			    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, bwBps, allowHdr10);
+			const bool smallBar = (fOwner != nullptr) &&
+			                      !rdna4fbprimary::isFullBarDisplayAperture(fOwner->bar0Limit);
 			rdna4fbprimary::DetailedTimingValidationCaps vcaps {};
 			vcaps.maxPixelClockHz        = trCaps.maxPixelClockHz;
-			vcaps.maxApertureBytes       = rdna4secplane::kMaxFrameBytes;
+			vcaps.maxApertureBytes       = (smallBar && fSnap.aperLen > 0ULL)
+			                                   ? fSnap.aperLen
+			                                   : rdna4secplane::kMaxFrameBytes;
 			vcaps.consoleWidth           = fModes->consoleWidth;
 			vcaps.consoleHeight          = fModes->consoleHeight;
 			vcaps.consoleRowBytes        = fModes->consoleRowBytes;
@@ -2138,7 +2150,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			vcaps.allowScaledModes       = fModes->allowScaledModes;
 			vcaps.allowRotate            = fModes->allowScaledModes && fRotateAllowed;
 			vcaps.allowVrr               = fVrrGateSnap && fVrrCapsSnap.valid && fVrrCapsSnap.supported;
-			vcaps.smallBar               = false;
+			vcaps.smallBar               = smallBar;
+			vcaps.maxNonDscBandwidthBps  = (fIsDp && !secDscCap) ? bwBps : 0ull;
 			ok = rdna4fbprimary::validateDetailedTimingCandidate(cand, vcaps, &validated);
 			nativeSdr = ok && rdna4fbprimary::isNativeSdrMode(
 			                      *fModes, validated.timing.width, validated.timing.height,
@@ -2228,13 +2241,18 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		const auto accelGates = effectiveAccelGatesLocked();
 		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(accelGates.allow30Bit, fLinkBpcCap);
 		const bool allowHdr10 = accelGates.allowHdr10;
+		uint64_t bwBps = 0ULL;
 		bool secDscCap = false;
-		const uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, nullptr, &secDscCap);
+		const uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, &bwBps, &secDscCap);
 		const rdna4fbprimary::TimingRangeCaps trCaps =
-		    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, 0ull, allowHdr10);
+		    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, bwBps, allowHdr10);
+		const bool smallBar = (fOwner != nullptr) &&
+		                      !rdna4fbprimary::isFullBarDisplayAperture(fOwner->bar0Limit);
 		rdna4fbprimary::DetailedTimingValidationCaps vcaps {};
 		vcaps.maxPixelClockHz        = trCaps.maxPixelClockHz;
-		vcaps.maxApertureBytes       = rdna4secplane::kMaxFrameBytes;
+		vcaps.maxApertureBytes       = (smallBar && fSnap.aperLen > 0ULL)
+		                                   ? fSnap.aperLen
+		                                   : rdna4secplane::kMaxFrameBytes;
 		vcaps.consoleWidth           = fModes->consoleWidth;
 		vcaps.consoleHeight          = fModes->consoleHeight;
 		vcaps.consoleRowBytes        = fModes->consoleRowBytes;
@@ -2248,7 +2266,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		vcaps.allowScaledModes       = fModes->allowScaledModes;
 		vcaps.allowRotate            = fModes->allowScaledModes && fRotateAllowed;
 		vcaps.allowVrr               = fVrrGateSnap && fVrrCapsSnap.valid && fVrrCapsSnap.supported;
-		vcaps.smallBar               = false;
+		vcaps.smallBar               = smallBar;
+		vcaps.maxNonDscBandwidthBps  = (fIsDp && !secDscCap) ? bwBps : 0ull;
 
 		for (unsigned int i = 0u; i < n && i < 2048u && fModes->installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
 			OSData *d = OSDynamicCast(OSData, array->getObject(i));
@@ -2647,8 +2666,10 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		if (fModes->allowScaledModes) {
 			IODisplayScalerInformation si {};
 			bzero(&si, sizeof(si));
+			const bool fullBar = !fOwner ||
+			                     rdna4fbprimary::isFullBarDisplayAperture(fOwner->bar0Limit);
 			const rdna4fbprimary::ScalerInfoSpec ss =
-			    rdna4fbprimary::buildScalerInfoSpec(/*fullBar=*/true, fModes->consoleWidth,
+			    rdna4fbprimary::buildScalerInfoSpec(fullBar, fModes->consoleWidth,
 			                                        fModes->consoleHeight, fRotateAllowed);
 			si.version             = ss.version;
 			si.scalerFeatures      = ss.scalerFeatures;

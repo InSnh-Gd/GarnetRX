@@ -22,9 +22,29 @@ namespace rdna4secplane {
 
 constexpr uint32_t kNumPipes            = rdna4det::kNumPipes;
 constexpr uint32_t kNoPrimaryPipe       = 0xFFFFFFFFu;
-constexpr uint64_t kBufferAlignBytes    = 65536ULL;
-constexpr uint32_t kMaxPitchBytes       = 65536u;
-constexpr uint64_t kMaxFrameBytes       = 256ULL << 20;
+constexpr uint64_t kBufferAlignBytes          = 65536ULL;
+constexpr uint32_t kMaxPitchBytes             = 65536u;
+constexpr uint64_t kMaxFrameBytes             = 256ULL << 20;
+constexpr uint64_t kFullBarMinBar0Bytes       = 512ULL << 20;
+constexpr uint64_t kFullBarMinApertureBytes   = 64ULL << 20;
+constexpr uint32_t kMaxScaledApertureRowBytes = ((7680u * 4u) + 255u) & ~255u;
+
+// Size the primary secondary-plane aperture (allocA / IOFBSystemAperture) on Full-BAR GPUs
+// so scaled HiDPI pixelSpecForMode() bytesPerPlane fits without IOGraphicsFamily VENDOR_BUG.
+constexpr uint64_t secondary_aperture_alloc_bytes(uint64_t rawFrameBytes,
+                                                  uint32_t height,
+                                                  uint64_t bar0LimitBytes) {
+	uint64_t target = rawFrameBytes;
+	if (bar0LimitBytes >= kFullBarMinBar0Bytes && height > 0u) {
+		if (kFullBarMinApertureBytes > target) target = kFullBarMinApertureBytes;
+		const uint64_t scaledBytes =
+		    static_cast<uint64_t>(kMaxScaledApertureRowBytes) * static_cast<uint64_t>(height);
+		if (scaledBytes > target) target = scaledBytes;
+	}
+	if (target > kMaxFrameBytes) target = kMaxFrameBytes;
+	const uint64_t aligned = (target + (kBufferAlignBytes - 1ULL)) & ~(kBufferAlignBytes - 1ULL);
+	return (aligned <= kMaxFrameBytes) ? aligned : (kMaxFrameBytes & ~(kBufferAlignBytes - 1ULL));
+}
 constexpr uint32_t kDefaultRefClkKhz    = 100000u;
 constexpr uint32_t kPollMaxIters        = 2000u; // 20 ms at 10 us/step
 constexpr uint32_t kVupdateFastPollUs   = 2000u; // 10 us fast phase before 1 ms sleep phase
@@ -285,6 +305,7 @@ struct BufferLayout {
 	uint64_t mcA { 0ULL };
 	uint64_t mcB { 0ULL };
 	uint64_t frameBytes { 0ULL };
+	uint64_t frameBytesB { 0ULL };
 	uint64_t vramMcBase { 0ULL };
 	uint64_t bar0LimitBytes { 0ULL };
 	uint64_t primaryMc { 0ULL };
@@ -295,26 +316,30 @@ inline Status validate_secondary_buffers(const BufferLayout &b, bool allowSingle
 	if (b.frameBytes == 0ULL || b.frameBytes > kMaxFrameBytes || b.bar0LimitBytes == 0ULL) {
 		return Status::InvalidArgs;
 	}
+	const uint64_t bytesB = (b.frameBytesB != 0ULL) ? b.frameBytesB : b.frameBytes;
+	if (bytesB > kMaxFrameBytes) {
+		return Status::InvalidArgs;
+	}
 	const bool checkB = !(allowSingleBuffer && b.mcB == 0ULL);
 	if (b.mcA == 0ULL || (b.mcA & (kBufferAlignBytes - 1ULL)) != 0ULL ||
 	    (checkB && (b.mcB == 0ULL || (b.mcB & (kBufferAlignBytes - 1ULL)) != 0ULL))) {
 		return Status::BufferUnaligned;
 	}
-	if (b.mcA > UINT64_MAX - b.frameBytes || (checkB && b.mcB > UINT64_MAX - b.frameBytes) ||
+	if (b.mcA > UINT64_MAX - b.frameBytes || (checkB && b.mcB > UINT64_MAX - bytesB) ||
 	    b.vramMcBase > UINT64_MAX - b.bar0LimitBytes) {
 		return Status::BufferOutsideBar0;
 	}
 	const uint64_t bar0End = b.vramMcBase + b.bar0LimitBytes;
 	if (b.mcA < b.vramMcBase || b.mcA + b.frameBytes > bar0End ||
-	    (checkB && (b.mcB < b.vramMcBase || b.mcB + b.frameBytes > bar0End))) {
+	    (checkB && (b.mcB < b.vramMcBase || b.mcB + bytesB > bar0End))) {
 		return Status::BufferOutsideBar0;
 	}
-	if (checkB && ranges_overlap(b.mcA, b.frameBytes, b.mcB, b.frameBytes)) {
+	if (checkB && ranges_overlap(b.mcA, b.frameBytes, b.mcB, bytesB)) {
 		return Status::BufferOverlapAB;
 	}
 	if (b.primaryMc != 0ULL && b.primaryBytes != 0ULL) {
 		if (ranges_overlap(b.mcA, b.frameBytes, b.primaryMc, b.primaryBytes) ||
-		    (checkB && ranges_overlap(b.mcB, b.frameBytes, b.primaryMc, b.primaryBytes))) {
+		    (checkB && ranges_overlap(b.mcB, bytesB, b.primaryMc, b.primaryBytes))) {
 			return Status::BufferPrimaryOverlap;
 		}
 	}
@@ -580,7 +605,8 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	}
 
 	const uint64_t minBytes = static_cast<uint64_t>(cfg.pitchPx) * 4ULL * static_cast<uint64_t>(cfg.height);
-	if (cfg.buffers.frameBytes < minBytes) {
+	if (cfg.buffers.frameBytes < minBytes ||
+	    (cfg.buffers.frameBytesB != 0ULL && cfg.buffers.frameBytesB < minBytes)) {
 		res.status = Status::InvalidArgs;
 		return res;
 	}

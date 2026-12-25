@@ -629,6 +629,34 @@ inline uint8_t clampDpLanes(uint8_t lanes) {
 	return 0u;
 }
 
+inline uint8_t effectiveMax8b10bRate(const rdna4aux::DpcdCaps &dpcd,
+                                     uint8_t fallbackRate = 0u) {
+	const uint8_t base = (dpcd.valid && dpcd.maxLinkRate != 0u && dpcd.maxLinkRate != 0xffu)
+	                         ? dpcd.maxLinkRate
+	                         : fallbackRate;
+	const uint8_t ext = (dpcd.valid && dpcd.extMaxLinkRate != 0u && dpcd.extMaxLinkRate != 0xffu)
+	                        ? dpcd.extMaxLinkRate
+	                        : 0u;
+	const uint8_t best = (ext > base) ? ext : base;
+	return clamp8b10bRate(best);
+}
+
+inline uint8_t effectiveMaxLanes(const rdna4aux::DpcdCaps &dpcd,
+                                 uint8_t fallbackLanes = 0u) {
+	const uint8_t base = (dpcd.valid && dpcd.maxLaneCount != 0u && dpcd.maxLaneCount != 0xffu)
+	                         ? dpcd.maxLaneCount
+	                         : fallbackLanes;
+	const uint8_t ext = (dpcd.valid && dpcd.extMaxLaneCount != 0u && dpcd.extMaxLaneCount != 0xffu)
+	                        ? dpcd.extMaxLaneCount
+	                        : 0u;
+	uint8_t lanes = clampDpLanes((ext > base) ? ext : base);
+	if (dpcd.valid && dpcd.lttprPresent && dpcd.lttprMaxLaneCount >= 1u &&
+	    dpcd.lttprMaxLaneCount < lanes) {
+		lanes = clampDpLanes(dpcd.lttprMaxLaneCount);
+	}
+	return lanes;
+}
+
 inline uint8_t nextLowerDpRate(uint8_t rate) {
 	if (rate >= 0x1eu) return 0x14u;
 	if (rate >= 0x14u) return 0x0au;

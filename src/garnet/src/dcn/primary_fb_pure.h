@@ -327,6 +327,7 @@ struct ModeTable {
 	bool fromEdid;
 	bool allowBuiltinHdr10;
 	bool allowScaledModes;
+	uint64_t maxBuiltinHdr10PixelClockHz;
 };
 
 struct ModeInfoSummary {
@@ -816,6 +817,13 @@ constexpr bool modeEligibleForBuiltinHdr10(const rdna4edidmodes::DetailedTiming 
 	       dt.source == rdna4edidmodes::SourceCvtRb2;
 }
 
+constexpr bool modeEligibleForBuiltinHdr10(const ModeTable &t,
+                                           const rdna4edidmodes::DetailedTiming &dt) {
+	return modeEligibleForBuiltinHdr10(dt) &&
+	       (t.maxBuiltinHdr10PixelClockHz == 0ull ||
+	        dt.pixelClockHz <= t.maxBuiltinHdr10PixelClockHz);
+}
+
 constexpr bool isBuiltinHdr10ModeId(uint32_t uid) {
 	return (uid & kDetailedTimingModeIdBit) == 0u &&
 	       (uid & kBuiltinHdrModeFlag) != 0u &&
@@ -1254,6 +1262,7 @@ struct DetailedTimingValidationCaps {
 	bool smallBar;
 	bool allowRotate { false };
 	bool allowVrr { false };
+	uint64_t maxNonDscBandwidthBps { 0ull };
 };
 
 inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
@@ -1383,6 +1392,10 @@ inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
 	}
 	if ((caps.supportedBpc & bpc) == 0u) return false;
 	if (isHdr10 && bpc < 0x0004u) return false;
+	if (!caps.dscSupported && caps.maxNonDscBandwidthBps > 0ull && isHdr10) {
+		const uint64_t bpp = (bpc >= 0x0008u) ? 36ull : 30ull;
+		if (in.pixelClockHz > caps.maxNonDscBandwidthBps / bpp) return false;
+	}
 
 	// Validate colorimetry: single bit supported by sink/range.
 	// CoreDisplay uses NativeRGB (0x0001) for DP SDR/HDR10 and BT709 (0x0080) / BT2020 (0x0100) for HDMI SDR/HDR10.
@@ -1861,11 +1874,13 @@ inline void buildModeTable(const uint8_t *edidBytes, size_t edidLen,
                            bool capToFramebuffer = true,
                            uint64_t maxApertureBytes = 0ull,
                            bool allowBuiltinHdr10 = false,
-                           bool allowScaledModes = false) {
+                           bool allowScaledModes = false,
+                           uint64_t maxBuiltinHdr10PixelClockHz = 0ull) {
 	if (!out) return;
 	memset(out, 0, sizeof(*out));
 	out->allowBuiltinHdr10 = allowBuiltinHdr10;
 	out->allowScaledModes = allowScaledModes;
+	out->maxBuiltinHdr10PixelClockHz = maxBuiltinHdr10PixelClockHz;
 	out->consoleWidth = consoleW ? consoleW : 1920u;
 	out->consoleHeight = consoleH ? consoleH : 1080u;
 	out->consoleRowBytes = (consoleRowBytes >= out->consoleWidth * 4u)
@@ -1946,7 +1961,7 @@ inline bool findBuiltinHdr10Mode(const ModeTable &t, uint32_t uid,
 	const uint32_t baseId = builtinHdr10BaseId(uid);
 	for (size_t i = 0u; i < t.list.count; ++i) {
 		if (t.list.modes[i].modeId == baseId) {
-			if (!modeEligibleForBuiltinHdr10(t.list.modes[i].timing)) return false;
+			if (!modeEligibleForBuiltinHdr10(t, t.list.modes[i].timing)) return false;
 			if (out) *out = t.list.modes[i].timing;
 			if (outIdx) *outIdx = static_cast<uint32_t>(i);
 			return true;
@@ -1961,7 +1976,7 @@ inline size_t displayModeCount(const ModeTable &t) {
 	for (size_t i = 0u; i < t.list.count; ++i) {
 		const uint32_t id = t.list.modes[i].modeId;
 		if (id != 0u && (id & (kDetailedTimingModeIdBit | kBuiltinHdrModeFlag)) == 0u &&
-		    modeEligibleForBuiltinHdr10(t.list.modes[i].timing)) {
+		    modeEligibleForBuiltinHdr10(t, t.list.modes[i].timing)) {
 			++count;
 		}
 	}
@@ -1978,7 +1993,7 @@ inline size_t copyDisplayModeIds(const ModeTable &t, int32_t *outIds, size_t max
 	for (size_t i = 0u; i < t.list.count && written < maxOut; ++i) {
 		const uint32_t id = t.list.modes[i].modeId;
 		if (id != 0u && (id & (kDetailedTimingModeIdBit | kBuiltinHdrModeFlag)) == 0u &&
-		    modeEligibleForBuiltinHdr10(t.list.modes[i].timing)) {
+		    modeEligibleForBuiltinHdr10(t, t.list.modes[i].timing)) {
 			outIds[written++] = static_cast<int32_t>(builtinHdr10SiblingId(id));
 		}
 	}

@@ -619,7 +619,9 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 		res.reason = Reason::BadEdid;
 		return res;
 	}
-	if (!dpcd.valid || dpcd.maxLaneCount == 0u || dpcd.maxLinkRate < 0x06u) {
+	const uint8_t lanes = rdna4modeset::effectiveMaxLanes(dpcd);
+	const uint8_t sinkCap = rdna4modeset::effectiveMax8b10bRate(dpcd);
+	if (!dpcd.valid || lanes == 0u || sinkCap < 0x06u) {
 		res.reason = Reason::NoSafeMode;
 		return res;
 	}
@@ -628,9 +630,7 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 		return res;
 	}
 	const uint64_t pconMaxPclkHz = rdna4aux::pconEffectiveMaxPixelClockHz(dpcd, 8u);
-	const uint8_t lanes = (dpcd.maxLaneCount > 4u) ? 4u : dpcd.maxLaneCount;
 	const uint8_t boardCap = dp_rate_code_for_max_mbps(maxLinkRateMbps);
-	const uint8_t sinkCap = rdna4modeset::clamp8b10bRate(dpcd.maxLinkRate);
 	const uint8_t maxRate = (sinkCap < boardCap) ? sinkCap : boardCap;
 
 	rdna4edidmodes::DetailedTiming scratch[6] {};
@@ -910,7 +910,7 @@ inline void build_dp_fallback_ladder_into(const uint8_t *edid,
 	const uint64_t pconMaxPclkHz = rdna4aux::pconEffectiveMaxPixelClockHz(dpcd, 8u);
 	const uint8_t lanes = primary.dpLanes;
 	const uint8_t boardCap = dp_rate_code_for_max_mbps(maxLinkRateMbps);
-	const uint8_t sinkCap = rdna4modeset::clamp8b10bRate(dpcd.maxLinkRate);
+	const uint8_t sinkCap = rdna4modeset::effectiveMax8b10bRate(dpcd);
 	const uint8_t maxRate = (sinkCap < boardCap) ? sinkCap : boardCap;
 
 	auto minRateForTiming = [&](const rdna4edidmodes::DetailedTiming &t) -> uint8_t {

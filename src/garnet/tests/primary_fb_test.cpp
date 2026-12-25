@@ -3158,6 +3158,100 @@ int main() {
 		       "plan_fb_power_events treats 2 -> >2 as unchanged active state");
 	}
 
+	{
+		// Non-DSC secondary DP 10bpc HDR10 bandwidth gating (built-in siblings + CoreDisplay validation).
+		// HBR3 4-lane uncompressed payload = 25.92 Gbps -> 10bpc ceiling = 864 MHz, 8bpc ceiling ~ 1076.77 MHz.
+		constexpr uint64_t kHbr3BwBps = 25920000000ULL;
+		constexpr uint64_t kHbr3Hdr10MaxClkHz = kHbr3BwBps / 30ULL; // 864,000,000 Hz
+		constexpr uint64_t k4k120ClkHz = 1075804800ULL;
+		constexpr uint64_t k4k60ClkHz  = 533250000ULL;
+
+		ModeTable tbl {};
+		tbl.allowBuiltinHdr10 = true;
+		tbl.allowScaledModes = true;
+		tbl.maxBuiltinHdr10PixelClockHz = kHbr3Hdr10MaxClkHz;
+		tbl.consoleWidth = 3840u;
+		tbl.consoleHeight = 2160u;
+		tbl.consoleRowBytes = 3840u * 4u;
+		tbl.list.count = 2u;
+		tbl.list.modes[0].modeId = 1u;
+		tbl.list.modes[0].timing = {
+			k4k60ClkHz, 3840u, 2160u, 160u, 62u, 48u, 32u, 3u, 5u,
+			true, false, false, true, rdna4edidmodes::SourceDisplayId
+		};
+		tbl.list.modes[1].modeId = 2u;
+		tbl.list.modes[1].timing = {
+			k4k120ClkHz, 3840u, 2160u, 160u, 82u, 48u, 32u, 3u, 5u,
+			true, false, false, false, rdna4edidmodes::SourceDisplayId
+		};
+
+		// Only 4K@60Hz (533.25 MHz <= 864 MHz) gets a built-in HDR10 sibling; 4K@120Hz (1075.8 MHz) does not.
+		expect_u("non-DSC HBR3 displayModeCount publishes 2 SDR + 1 reachable HDR10 sibling",
+		         static_cast<uint32_t>(displayModeCount(tbl)), 3u);
+		int32_t ids[8] {};
+		const size_t nIds = copyDisplayModeIds(tbl, ids, 8u);
+		expect_u("non-DSC HBR3 copyDisplayModeIds count matches displayModeCount",
+		         static_cast<uint32_t>(nIds), 3u);
+		expect(modeForId(tbl, static_cast<int32_t>(builtinHdr10SiblingId(1u)), nullptr) &&
+		       modeIsHdr10(tbl, static_cast<int32_t>(builtinHdr10SiblingId(1u))),
+		       "4K@60Hz built-in HDR10 sibling remains reachable under HBR3 10bpc cap");
+		expect(!modeForId(tbl, static_cast<int32_t>(builtinHdr10SiblingId(2u)), nullptr) &&
+		       !modeIsHdr10(tbl, static_cast<int32_t>(builtinHdr10SiblingId(2u))),
+		       "4K@120Hz built-in HDR10 sibling is pruned when pixel clock exceeds non-DSC 10bpc cap");
+		BuiltinTimingWireInfo sdr120Wire {};
+		expect(builtinTimingWireInfoForMode(tbl, 2, 10u, 8u, 10u, true, true, &sdr120Wire) &&
+		       sdr120Wire.numLinks == 2u && sdr120Wire.color.dynamicRange == 0x0001u,
+		       "4K@120Hz SDR base mode retains numLinks=2 and SDR wire color info");
+
+		DetailedTimingValidationCaps vcaps {};
+		vcaps.maxPixelClockHz        = 1076769690ULL;
+		vcaps.maxApertureBytes       = 256ULL << 20;
+		vcaps.consoleWidth           = 3840u;
+		vcaps.consoleHeight          = 2160u;
+		vcaps.consoleRowBytes        = 3840u * 4u;
+		vcaps.supportedPixelEncoding = 0x0001u;
+		vcaps.supportedBpc           = 0x0002u | 0x0004u;
+		vcaps.supportedColorimetry   = kRangeColorimetrySdrBase | 0x0100u;
+		vcaps.supportedDynamicRange  = 0x0001u | 0x0002u;
+		vcaps.allow30Bit             = true;
+		vcaps.dscSupported           = false;
+		vcaps.allowScaledModes       = true;
+		vcaps.maxNonDscBandwidthBps  = kHbr3BwBps;
+
+		DetailedTimingCandidate c120 {};
+		c120.modeId                = 0x80003129u;
+		c120.horizontalScaled      = 5120u;
+		c120.verticalScaled        = 2880u;
+		c120.pixelClockHz          = k4k120ClkHz;
+		c120.hActive               = 3840u; c120.hBlank = 160u; c120.hSyncOffset = 48u; c120.hSyncWidth = 32u;
+		c120.vActive               = 2160u; c120.vBlank = 82u;  c120.vSyncOffset = 3u;  c120.vSyncWidth = 5u;
+		c120.hSyncConfig           = 1u;    c120.vSyncConfig = 0u;
+		c120.pixelEncoding         = 0x0001u;
+		c120.bitsPerColorComponent = 0x0004u;
+		c120.colorimetry           = 0x0100u;
+		c120.dynamicRange          = 0x0002u;
+
+		InstalledMode outIm {};
+		expect(!validateDetailedTimingCandidate(c120, vcaps, &outIm),
+		       "non-DSC HBR3 rejects 4K@120Hz 10bpc HDR10 (32.27 Gbps > 25.92 Gbps)");
+
+		DetailedTimingCandidate c120Sdr = c120;
+		c120Sdr.dynamicRange = 0x0001u;
+		c120Sdr.colorimetry  = 0x0001u;
+		expect(validateDetailedTimingCandidate(c120Sdr, vcaps, &outIm) && !outIm.isHdr10(),
+		       "non-DSC HBR3 still accepts 4K@120Hz SDR (25.82 Gbps <= 25.92 Gbps)");
+
+		DetailedTimingCandidate c60Hdr = c120;
+		c60Hdr.modeId       = 0x80003141u;
+		c60Hdr.pixelClockHz = k4k60ClkHz;
+		expect(validateDetailedTimingCandidate(c60Hdr, vcaps, &outIm) && outIm.isHdr10(),
+		       "non-DSC HBR3 accepts 4K@60Hz 10bpc HDR10 (16.00 Gbps <= 25.92 Gbps)");
+
+		vcaps.dscSupported = true;
+		expect(validateDetailedTimingCandidate(c120, vcaps, &outIm) && outIm.isHdr10(),
+		       "DSC-capable link preserves 4K@120Hz 10bpc HDR10 validation");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }
