@@ -1389,12 +1389,9 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
 
 - (void)dealloc {
     if (_core && (_bo.bo_opaque || _sidecarBo.bo_opaque)) {
-        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-        if (_core->runner) {
-            if (_sidecarBo.bo_opaque) _core->runner->free_buffer(_sidecarBo);
-            /* A heap placement shares the heap's BO and only gives its range back. */
-            if (_bo.bo_opaque && !_parentHeap) _core->runner->free_buffer(_bo);
-        }
+        if (_sidecarBo.bo_opaque) gm::native::mtl::retire_or_defer_buffer(*_core, _sidecarBo);
+        /* A heap placement shares the heap's BO and only gives its range back. */
+        if (_bo.bo_opaque && !_parentHeap) gm::native::mtl::retire_or_defer_buffer(*_core, _bo);
     }
     if (_parentHeap) [(GarnetNativeHeap *)_parentHeap gmReleaseAllocHandle:_heapHandle];
 }

@@ -218,11 +218,7 @@ uint8_t *mapped_contents(id buffer) {
 
 - (void)dealloc {
     if (_core && _bo.gpu_va != 0ull) {
-        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-        if (_core->runner) {
-            _core->runner->free_buffer(_bo);
-        }
-        _bo = {};
+        gm::native::mtl::retire_or_defer_buffer(*_core, _bo);
     }
 }
 

@@ -1265,25 +1265,24 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 
 - (void)dealloc {
     if (_ownsHiZMetaBO && _core) {
-        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-        if (_core->runner) {
-            _core->runner->free_buffer(_hizMetaBO);
-        }
+        gm::native::mtl::retire_or_defer_buffer(*_core, _hizMetaBO);
         _ownsHiZMetaBO = NO;
+    }
+    IOSurfaceRef surf = _iosurface;
+    _iosurface = nullptr;
+    std::function<void()> onRetire;
+    if (surf) {
+        onRetire = [surf]() { CFRelease(surf); };
     }
     if (!_parentTexture && _parentHeap && _heapHandle != 0ull) {
         [_parentHeap gmReleaseAllocHandle:_heapHandle];
         _heapHandle = 0ull;
         _parentHeap = nil;
+        if (onRetire) onRetire();
     } else if (_ownsBO && _core) {
-        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-        if (_core->runner) {
-            _core->runner->free_buffer(_bo);
-        }
-    }
-    if (_iosurface) {
-        CFRelease(_iosurface);
-        _iosurface = nullptr;
+        gm::native::mtl::retire_or_defer_buffer(*_core, _bo, std::move(onRetire));
+    } else if (onRetire) {
+        onRetire();
     }
 }
 

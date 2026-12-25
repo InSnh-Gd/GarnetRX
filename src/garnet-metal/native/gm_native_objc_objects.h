@@ -182,6 +182,13 @@ struct GarnetDeviceCore {
     std::unique_ptr<gm::native::NativePretranslatePool> pretranslatePool;
     bool pretranslateInitDone = false;
 
+    /* Device-wide multi-ring submission watermarks + deferred BO retirement queue
+     * (guarded by runnerMutex) so dealloc never unmaps an in-flight BO. */
+    std::atomic<uint64_t> lastSubmittedComputeSeq{0ull};
+    std::atomic<uint64_t> lastSubmittedSdmaSeq{0ull};
+    std::atomic<uint64_t> lastSubmittedGfxSeq{0ull};
+    gm::native::MultiRingDeferredBoQueue<gm::native::NativeBuffer> deferredBoQueue;
+
     GarnetDeviceCore();
     ~GarnetDeviceCore();
 };
@@ -202,6 +209,13 @@ struct RenderPassSubmitOut {
 
 /* Caller holds core.gfxMutex. Lazily initializes NativeGfxRunner on first render use. */
 bool ensure_gfx_runner(GarnetDeviceCore &core, std::string &out_error);
+
+/* Retire or defer a NativeBuffer until all currently submitted Compute/SDMA/GFX rings
+ * complete; runs any onRetire callbacks outside runnerMutex. */
+void retire_or_defer_buffer(GarnetDeviceCore &core,
+                            gm::native::NativeBuffer &bo,
+                            std::function<void()> onRetire = {});
+void reclaim_deferred_buffers(GarnetDeviceCore &core);
 
 NSError *make_native_objc_error(NSInteger code, NSString *detail);
 

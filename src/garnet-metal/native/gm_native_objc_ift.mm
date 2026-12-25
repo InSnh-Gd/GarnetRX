@@ -96,10 +96,7 @@
 
 - (void)dealloc {
     if (_bo.gpu_va != 0ull && _core) {
-        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-        if (_core->runner && _core->runner->is_initialized()) {
-            _core->runner->free_buffer(_bo);
-        }
+        gm::native::mtl::retire_or_defer_buffer(*_core, _bo);
     }
 }
 

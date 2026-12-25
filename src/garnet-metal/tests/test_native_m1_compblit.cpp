@@ -969,6 +969,59 @@ static int test_texture_hazard_tracking_and_sizing() {
     }
     CHECK(!gm::native::gm_native_append_texture_hazards(over, {}, {}, many));
 
+    /* Multi-ring deferred BO retirement queue: never frees while any ring is in flight. */
+    {
+        constexpr uint64_t kUmqTag = 1ull << 59;
+        gm::native::MultiRingDeferredBoQueue<uint64_t> q;
+        std::vector<uint64_t> freed;
+        std::vector<std::function<void()>> cbs;
+        int cb_hits = 0;
+        auto free_fn = [&](uint64_t &bo) { freed.push_back(bo); bo = 0ull; };
+
+        /* Idle / already-retired rings -> immediate free + callback. */
+        uint64_t bo1 = 0x1000ull;
+        q.enqueue_or_free(bo1, {kUmqTag | 5ull, 2ull, kUmqTag | 3ull},
+                          {kUmqTag | 5ull, 2ull, kUmqTag | 3ull},
+                          free_fn, cbs, [&]() { ++cb_hits; });
+        CHECK(bo1 == 0ull);
+        CHECK(q.pending_count() == 0u);
+        CHECK(freed.size() == 1u && freed[0] == 0x1000ull);
+        for (auto &fn : cbs) fn();
+        cbs.clear();
+        CHECK(cb_hits == 1);
+
+        /* GFX ring still behind -> deferred until GFX catches up. */
+        uint64_t bo2 = 0x2000ull;
+        q.enqueue_or_free(bo2, {kUmqTag | 10ull, 3ull, kUmqTag | 7ull},
+                          {kUmqTag | 10ull, 3ull, kUmqTag | 6ull},
+                          free_fn, cbs, [&]() { ++cb_hits; });
+        CHECK(bo2 == 0ull);
+        CHECK(q.pending_count() == 1u);
+        CHECK(freed.size() == 1u);
+
+        /* Compute ring mismatching tag stays deferred; matching tag + GFX caught up reclaims. */
+        q.reclaim({10ull, 3ull, kUmqTag | 7ull}, free_fn, cbs);
+        CHECK(q.pending_count() == 1u);
+        q.reclaim({kUmqTag | 10ull, 3ull, kUmqTag | 7ull}, free_fn, cbs);
+        CHECK(q.pending_count() == 0u);
+        CHECK(freed.size() == 2u && freed[1] == 0x2000ull);
+        for (auto &fn : cbs) fn();
+        cbs.clear();
+        CHECK(cb_hits == 2);
+
+        /* drain_all frees remaining entries on device teardown. */
+        uint64_t bo3 = 0x3000ull;
+        q.enqueue_or_free(bo3, {kUmqTag | 20ull, 0ull, 0ull},
+                          {kUmqTag | 10ull, 0ull, 0ull},
+                          free_fn, cbs, [&]() { ++cb_hits; });
+        CHECK(q.pending_count() == 1u);
+        q.drain_all(free_fn, cbs);
+        CHECK(q.pending_count() == 0u);
+        CHECK(freed.size() == 3u && freed[2] == 0x3000ull);
+        for (auto &fn : cbs) fn();
+        CHECK(cb_hits == 3);
+    }
+
     return 0;
 }
 

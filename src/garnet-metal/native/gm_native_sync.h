@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -704,6 +705,110 @@ struct CrossEngineOrderPlan {
 CrossEngineOrderPlan plan_cross_engine_order(PendingGpuEngine target,
                                              const QueueEngineState &state,
                                              const CrossEngineCaps &caps);
+
+/* Multi-ring tagged seqno helpers & deferred BO retirement queue (tested offline).
+ * Keeps BOs mapped and alive until all submitted Compute, SDMA, and GFX rings at
+ * dealloc time have retired, preventing UTCL2 VM faults on async/argbuf deallocs. */
+inline constexpr uint64_t kDeferredSeqRingTagMask = (0x1Full << 59);
+
+inline bool tagged_seqno_ge(uint64_t retired, uint64_t target) {
+    if (target == 0ull) return true;
+    if (retired == 0ull) return false;
+    if ((retired & kDeferredSeqRingTagMask) != (target & kDeferredSeqRingTagMask)) return false;
+    return (retired & ~kDeferredSeqRingTagMask) >= (target & ~kDeferredSeqRingTagMask);
+}
+
+inline void advance_atomic_tagged_seqno(std::atomic<uint64_t> &slot, uint64_t seq) {
+    if (seq == 0ull) return;
+    uint64_t cur = slot.load(std::memory_order_acquire);
+    while (true) {
+        if ((cur & kDeferredSeqRingTagMask) == (seq & kDeferredSeqRingTagMask) &&
+            (cur & ~kDeferredSeqRingTagMask) >= (seq & ~kDeferredSeqRingTagMask)) {
+            return;
+        }
+        if (slot.compare_exchange_weak(cur, seq, std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+struct MultiRingFence {
+    uint64_t compute_seq = 0ull;
+    uint64_t sdma_seq = 0ull;
+    uint64_t gfx_seq = 0ull;
+
+    bool satisfied_by(const MultiRingFence &completed) const {
+        return tagged_seqno_ge(completed.compute_seq, compute_seq) &&
+               tagged_seqno_ge(completed.sdma_seq, sdma_seq) &&
+               tagged_seqno_ge(completed.gfx_seq, gfx_seq);
+    }
+};
+
+template <typename BoT>
+class MultiRingDeferredBoQueue {
+public:
+    struct Entry {
+        BoT bo{};
+        MultiRingFence fence{};
+        std::function<void()> on_retire;
+    };
+
+    template <typename FreeFn>
+    void reclaim(const MultiRingFence &completed,
+                 FreeFn &&free_fn,
+                 std::vector<std::function<void()>> &out_callbacks) {
+        size_t w = 0u;
+        for (size_t i = 0u; i < pending_.size(); ++i) {
+            if (pending_[i].fence.satisfied_by(completed)) {
+                free_fn(pending_[i].bo);
+                if (pending_[i].on_retire) {
+                    out_callbacks.push_back(std::move(pending_[i].on_retire));
+                }
+            } else {
+                if (w != i) pending_[w] = std::move(pending_[i]);
+                ++w;
+            }
+        }
+        pending_.resize(w);
+    }
+
+    template <typename FreeFn>
+    void enqueue_or_free(BoT &bo,
+                         const MultiRingFence &submitted,
+                         const MultiRingFence &completed,
+                         FreeFn &&free_fn,
+                         std::vector<std::function<void()>> &out_callbacks,
+                         std::function<void()> on_retire = {}) {
+        reclaim(completed, free_fn, out_callbacks);
+        if (submitted.satisfied_by(completed)) {
+            free_fn(bo);
+            bo = {};
+            if (on_retire) out_callbacks.push_back(std::move(on_retire));
+            return;
+        }
+        Entry e;
+        e.bo = bo;
+        e.fence = submitted;
+        e.on_retire = std::move(on_retire);
+        pending_.push_back(std::move(e));
+        bo = {};
+    }
+
+    template <typename FreeFn>
+    void drain_all(FreeFn &&free_fn, std::vector<std::function<void()>> &out_callbacks) {
+        for (auto &e : pending_) {
+            free_fn(e.bo);
+            if (e.on_retire) out_callbacks.push_back(std::move(e.on_retire));
+        }
+        pending_.clear();
+    }
+
+    size_t pending_count() const { return pending_.size(); }
+
+private:
+    std::vector<Entry> pending_;
+};
 
 } // namespace gm::native
 

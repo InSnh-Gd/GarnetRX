@@ -496,16 +496,78 @@ GarnetDeviceCore::~GarnetDeviceCore() {
         });
     }
     if (runner) {
-        std::lock_guard<std::mutex> lock(runnerMutex);
-        for (auto &bo : stagingChunkBOs) {
-            runner->free_buffer(bo);
+        std::vector<std::function<void()>> cbs;
+        {
+            std::lock_guard<std::mutex> lock(runnerMutex);
+            deferredBoQueue.drain_all(
+                [this](gm::native::NativeBuffer &b) { runner->free_buffer(b); }, cbs);
+            for (auto &bo : stagingChunkBOs) {
+                runner->free_buffer(bo);
+            }
+            stagingChunkBOs.clear();
+            resourceHeap.destroy(*runner);
+            if (icbPsoTableBO.gpu_va != 0ull) {
+                runner->free_buffer(icbPsoTableBO);
+            }
         }
-        stagingChunkBOs.clear();
-        resourceHeap.destroy(*runner);
-        if (icbPsoTableBO.gpu_va != 0ull) {
-            runner->free_buffer(icbPsoTableBO);
+        for (auto &cb : cbs) cb();
+    }
+}
+
+static gm::native::MultiRingFence snapshot_submitted_rings(const GarnetDeviceCore &core) {
+    return {
+        core.lastSubmittedComputeSeq.load(std::memory_order_acquire),
+        core.lastSubmittedSdmaSeq.load(std::memory_order_acquire),
+        core.lastSubmittedGfxSeq.load(std::memory_order_acquire),
+    };
+}
+
+static gm::native::MultiRingFence snapshot_completed_rings(const GarnetDeviceCore &core) {
+    return {
+        core.runner ? core.runner->completed_seq() : 0ull,
+        core.runner ? core.runner->completed_sdma_seq() : 0ull,
+        core.gfxRunner ? core.gfxRunner->completed_seq() : 0ull,
+    };
+}
+
+void retire_or_defer_buffer(GarnetDeviceCore &core,
+                            gm::native::NativeBuffer &bo,
+                            std::function<void()> onRetire) {
+    if (bo.gpu_va == 0ull && !bo.bo_opaque) {
+        if (onRetire) onRetire();
+        return;
+    }
+    std::vector<std::function<void()>> cbs;
+    {
+        std::lock_guard<std::mutex> lock(core.runnerMutex);
+        if (!core.runner) {
+            bo = {};
+            if (onRetire) cbs.push_back(std::move(onRetire));
+        } else {
+            const auto submitted = snapshot_submitted_rings(core);
+            const auto completed = snapshot_completed_rings(core);
+            core.deferredBoQueue.enqueue_or_free(
+                bo, submitted, completed,
+                [&core](gm::native::NativeBuffer &b) { core.runner->free_buffer(b); },
+                cbs, std::move(onRetire));
         }
     }
+    for (auto &cb : cbs) cb();
+}
+
+void reclaim_deferred_buffers(GarnetDeviceCore &core) {
+    std::vector<std::function<void()>> cbs;
+    {
+        std::lock_guard<std::mutex> lock(core.runnerMutex);
+        if (core.runner && core.deferredBoQueue.pending_count() > 0u) {
+            const auto completed = snapshot_completed_rings(core);
+            core.deferredBoQueue.reclaim(
+                completed,
+                [&core](gm::native::NativeBuffer &b) { core.runner->free_buffer(b); },
+                cbs);
+        }
+    }
+    for (auto &cb : cbs) cb();
 }
 
 bool ensure_gfx_runner(GarnetDeviceCore &core, std::string &out_error) {
@@ -854,9 +916,7 @@ static bool probe_host_range_readonly(const void *ptr,
             return nil;
         }
         bool readOnly = false;
-        const void *const pagePtr =
-            reinterpret_cast<const void *>(static_cast<uintptr_t>(span.page_base));
-        if (!probe_host_range_readonly(pagePtr, span.page_span, readOnly, impErr)) {
+        if (!probe_host_range_readonly(pointer, static_cast<uint64_t>(length), readOnly, impErr)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, impErr.empty() ? @"host_import VM protection check failed"
@@ -952,24 +1012,25 @@ static bool probe_host_range_readonly(const void *ptr,
 - (void)dealloc {
     [self gmRemoveAddress];
     if (_core && _vramBo.gpu_va != 0ull) {
-        std::lock_guard<std::mutex> lock(_core->runnerMutex);
-        if (_core->runner) {
-            _core->runner->free_buffer(_vramBo);
-        }
+        gm::native::mtl::retire_or_defer_buffer(*_core, _vramBo);
+    }
+    void (^deallocBlock)(void *, NSUInteger) = _noCopyDeallocator;
+    void *userPtr = _noCopyUserPtr;
+    NSUInteger logicalLen = _logicalLength;
+    _noCopyDeallocator = nil;
+    std::function<void()> onRetire;
+    if (deallocBlock) {
+        onRetire = [deallocBlock, userPtr, logicalLen]() { deallocBlock(userPtr, logicalLen); };
     }
     if (_parentHeap && _heapHandle != 0ull) {
         [_parentHeap gmReleaseAllocHandle:_heapHandle];
         _heapHandle = 0ull;
         _parentHeap = nil;
+        if (onRetire) onRetire();
     } else if (_core && _bo.gpu_va != 0ull && !_sparse) {
-        std::lock_guard<std::mutex> lock(_core->runnerMutex);
-        if (_core->runner) {
-            _core->runner->free_buffer(_bo);
-        }
-    }
-    if (_noCopyDeallocator) {
-        _noCopyDeallocator(_noCopyUserPtr, _logicalLength);
-        _noCopyDeallocator = nil;
+        gm::native::mtl::retire_or_defer_buffer(*_core, _bo, std::move(onRetire));
+    } else if (onRetire) {
+        onRetire();
     }
 }
 

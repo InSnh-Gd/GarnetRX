@@ -592,6 +592,7 @@ static const void *gm_resource_root(id obj) {
     std::lock_guard<std::mutex> lock(_seqMutex);
     _lastComputeSeq = seq;
     _lastComputeTlVal = tlVal;
+    if (_core) gm::native::advance_atomic_tagged_seqno(_core->lastSubmittedComputeSeq, seq);
 }
 
 - (uint64_t)gmLastSdmaSeq {
@@ -607,6 +608,7 @@ static const void *gm_resource_root(id obj) {
     std::lock_guard<std::mutex> lock(_seqMutex);
     _lastSdmaSeq = seq;
     _lastSdmaTlVal = tlVal;
+    if (_core) gm::native::advance_atomic_tagged_seqno(_core->lastSubmittedSdmaSeq, seq);
 }
 
 - (uint64_t)gmLastGfxSeq {
@@ -624,6 +626,10 @@ static const void *gm_resource_root(id obj) {
     _lastGfxSeq = seq;
     _lastGfxCompSeq = compSeq;
     _lastGfxTlVal = tlVal;
+    if (_core) {
+        gm::native::advance_atomic_tagged_seqno(_core->lastSubmittedGfxSeq, seq);
+        gm::native::advance_atomic_tagged_seqno(_core->lastSubmittedComputeSeq, compSeq);
+    }
 }
 
 - (gm::native::QueueEngineState)gmEngineStateSnapshot {
@@ -837,6 +843,9 @@ static const void *gm_resource_root(id obj) {
             }
             (void)_core->stagingRing.reclaim(_core->stagingGenTracker.watermark());
         }
+    }
+    if (_core) {
+        gm::native::mtl::reclaim_deferred_buffers(*_core);
     }
     if (!toFree.empty() && _core) {
         std::lock_guard<std::mutex> runLock(_core->runnerMutex);

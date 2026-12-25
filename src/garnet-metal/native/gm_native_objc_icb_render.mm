@@ -82,11 +82,9 @@ __attribute__((visibility("hidden")))
 @implementation GarnetNativeIcbExecBuffers
 - (void)dealloc {
     if (!core) return;
-    std::lock_guard<std::mutex> lock(core->runnerMutex);
-    if (!core->runner) return;
-    if (ib.gpu_va != 0ull) core->runner->free_buffer(ib);
-    if (stages.gpu_va != 0ull) core->runner->free_buffer(stages);
-    if (upload.gpu_va != 0ull) core->runner->free_buffer(upload);
+    if (ib.gpu_va != 0ull) gm::native::mtl::retire_or_defer_buffer(*core, ib);
+    if (stages.gpu_va != 0ull) gm::native::mtl::retire_or_defer_buffer(*core, stages);
+    if (upload.gpu_va != 0ull) gm::native::mtl::retire_or_defer_buffer(*core, upload);
 }
 @end
 
