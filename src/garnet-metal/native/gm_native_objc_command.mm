@@ -1954,6 +1954,9 @@ static const void *gm_resource_root(id obj) {
         [self gmRunPostRetireCallbacks:(werr == nil && !_retirementUnconfirmed)];
         if (!werr) {
             [self gmFinalizeCompletionSignals:outPending error:nil];
+        } else {
+            for (GarnetNativeTexture *tex : outPending.iosurfaceWriteSyncTextures) [tex gmAbandonIoSurfaceWrite];
+            for (GarnetNativeTexture *tex : outPending.repitchedWriteSyncTextures) [tex gmAbandonRepitchWrite];
         }
         outPending.tickets.clear();
         outPending.kernelSignaledEvents.clear();
