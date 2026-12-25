@@ -167,6 +167,7 @@ __attribute__((visibility("hidden")))
 }
 
 - (void)gmEncode:(id)commandBuffer {
+    const BOOL metal4 = [commandBuffer isKindOfClass:GarnetNativeMTL4CommandBuffer.class];
     GarnetNativeCommandBuffer *command = [self gmCommand:commandBuffer];
     @synchronized (self) {
         std::string error;
@@ -214,9 +215,11 @@ __attribute__((visibility("hidden")))
                 return;
             }
         }
-        /* One queue runs its command buffers in order; only a queue change needs the fence. */
+        /* One Metal 3 queue runs its command buffers in order; only a queue change needs the fence.
+         * Metal 4 command buffers attach to a queue at commit time rather than encode time, so
+         * reusing an effect across queues cannot rely on command.commandQueue and always waits. */
         GarnetNativeCommandQueue *queue = command.commandQueue;
-        const bool wait_history = _encoded && _lastQueue != queue;
+        const bool wait_history = _encoded && (metal4 || queue == nil || _lastQueue != queue);
         if (!_effect->encode(command, textures, params, _fence, _history, wait_history, _stats, error)) {
             _effect.reset();
             [self gmFail:command message:"FSR encoding failed: " + error];

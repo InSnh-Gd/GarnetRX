@@ -170,7 +170,31 @@ static void verify_presentation(id<MTLDevice> device) API_AVAILABLE(macos(26.0))
     [window orderOut:nil];
 }
 
-static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
+static void fx_m4_commit(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> cmd, const char *label) API_AVAILABLE(macos(26.0)) {
+    [cmd endCommandBuffer];
+    if (label) {
+        fprintf(stderr, "fx-split: submitting %s...\n", label);
+        fflush(stderr);
+    }
+    MTL4CommitOptions *opts = [MTL4CommitOptions new];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSError *fbErr = nil;
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        fbErr = feedback.error;
+        dispatch_semaphore_signal(done);
+    }];
+    id<MTL4CommandBuffer> batch[1] = {cmd};
+    [queue commit:batch count:1 options:opts];
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0);
+    if (fbErr) fprintf(stderr, "%s: %s\n", label ? label : "m4_commit", fbErr.localizedDescription.UTF8String);
+    assert(!fbErr);
+    if (label) {
+        fprintf(stderr, "fx-split: %s completed OK\n", label);
+        fflush(stderr);
+    }
+}
+
+static void verify_metal4_fx(id<MTLDevice> device, BOOL split) API_AVAILABLE(macos(26.0)) {
     enum { input = 128, output = 256 };
     NSError *error = nil;
     id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
@@ -280,30 +304,47 @@ static void verify_metal4_fx(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
     id<MTL4CommandBuffer> m4Cmd = [device newCommandBuffer];
     assert(m4Queue && allocator && m4Cmd);
-    [m4Cmd beginCommandBufferWithAllocator:allocator];
-    [m4Denoised encodeToCommandBuffer:m4Cmd];
-    [scaler encodeToCommandBuffer:m4Cmd];
-    [interpolator encodeToCommandBuffer:m4Cmd];
-    [m4Cmd endCommandBuffer];
+    if (split) {
+        [m4Cmd beginCommandBufferWithAllocator:allocator];
+        [m4Denoised encodeToCommandBuffer:m4Cmd];
+        fx_m4_commit(m4Queue, m4Cmd, "m4Denoised");
+        fx_expect_flat(device, initQueue, denoisedOut, "denoised_scaler", 0.3f, 0.5f, 0.7f);
 
-    MTL4CommitOptions *opts = [MTL4CommitOptions new];
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    __block NSError *fbErr = nil;
-    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-        fbErr = feedback.error;
-        dispatch_semaphore_signal(done);
-    }];
-    id<MTL4CommandBuffer> batch[1] = {m4Cmd};
-    [m4Queue commit:batch count:1 options:opts];
-    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0);
-    if (fbErr) fprintf(stderr, "%s\n", fbErr.localizedDescription.UTF8String);
-    assert(!fbErr);
-    fx_expect_flat(device, initQueue, denoisedOut, "denoised_scaler", 0.3f, 0.5f, 0.7f);
-    fx_expect_flat(device, initQueue, upscaled, "temporal_scaler", 0.3f, 0.5f, 0.7f);
-    fx_expect_flat(device, initQueue, interpOut, "frame_interpolator", 0.3f, 0.5f, 0.7f);
+        [allocator reset];
+        [m4Cmd beginCommandBufferWithAllocator:allocator];
+        [scaler encodeToCommandBuffer:m4Cmd];
+        fx_m4_commit(m4Queue, m4Cmd, "temporal_scaler");
+        fx_expect_flat(device, initQueue, upscaled, "temporal_scaler", 0.3f, 0.5f, 0.7f);
+
+        [allocator reset];
+        [m4Cmd beginCommandBufferWithAllocator:allocator];
+        [interpolator encodeToCommandBuffer:m4Cmd];
+        fx_m4_commit(m4Queue, m4Cmd, "frame_interpolator");
+        fx_expect_flat(device, initQueue, interpOut, "frame_interpolator", 0.3f, 0.5f, 0.7f);
+    } else {
+        [m4Cmd beginCommandBufferWithAllocator:allocator];
+        [m4Denoised encodeToCommandBuffer:m4Cmd];
+        [scaler encodeToCommandBuffer:m4Cmd];
+        [interpolator encodeToCommandBuffer:m4Cmd];
+        fx_m4_commit(m4Queue, m4Cmd, NULL);
+        fx_expect_flat(device, initQueue, denoisedOut, "denoised_scaler", 0.3f, 0.5f, 0.7f);
+        fx_expect_flat(device, initQueue, upscaled, "temporal_scaler", 0.3f, 0.5f, 0.7f);
+        fx_expect_flat(device, initQueue, interpOut, "frame_interpolator", 0.3f, 0.5f, 0.7f);
+    }
+
+    /* Reuse the same Metal 4 scaler on a second MTL4CommandQueue without history reset. */
+    id<MTL4CommandQueue> m4Queue2 = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> alloc2 = [device newCommandAllocator];
+    id<MTL4CommandBuffer> m4Cmd2 = [device newCommandBuffer];
+    assert(m4Queue2 && alloc2 && m4Cmd2);
+    scaler.reset = NO;
+    [m4Cmd2 beginCommandBufferWithAllocator:alloc2];
+    [scaler encodeToCommandBuffer:m4Cmd2];
+    fx_m4_commit(m4Queue2, m4Cmd2, split ? "temporal_scaler_queue2" : NULL);
+    fx_expect_flat(device, initQueue, upscaled, "temporal_scaler_queue2", 0.3f, 0.5f, 0.7f);
 }
 
-static void verify_factories(id<MTLDevice> device, BOOL metal4) API_AVAILABLE(macos(26.0)) {
+static void verify_factories(id<MTLDevice> device, BOOL metal4, BOOL split) API_AVAILABLE(macos(26.0)) {
     assert([device supportsFamily:MTLGPUFamilyMetal4] == metal4);
     for (NSInteger family = 1001; family <= 1010; ++family)
         assert(![device supportsFamily:(MTLGPUFamily)family]);
@@ -361,21 +402,24 @@ static void verify_factories(id<MTLDevice> device, BOOL metal4) API_AVAILABLE(ma
     interpolation.depthTextureFormat = MTLPixelFormatR8Uint;
     assert(![interpolation newFrameInterpolatorWithDevice:device]);
 
-    if (metal4) verify_metal4_fx(device);
+    if (metal4) verify_metal4_fx(device, split);
 }
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        BOOL present = NO, metal4 = NO;
-        if (argc < 3 || argc > 5 || (strcmp(argv[2], "auto") && strcmp(argv[2], "fsr3") && strcmp(argv[2], "fsr4"))) {
-            fputs("Usage: test-metalfx-factory GARNET_BUNDLE auto|fsr3|fsr4 [--present] [--metal4]\n", stderr);
+        BOOL present = NO, metal4 = NO, split = NO;
+        const char *splitEnv = getenv("GARNET_FX_SPLIT");
+        if (splitEnv && splitEnv[0] == '1') split = YES;
+        if (argc < 3 || argc > 6 || (strcmp(argv[2], "auto") && strcmp(argv[2], "fsr3") && strcmp(argv[2], "fsr4"))) {
+            fputs("Usage: test-metalfx-factory GARNET_BUNDLE auto|fsr3|fsr4 [--present] [--metal4] [--split]\n", stderr);
             return 2;
         }
         for (int i = 3; i < argc; ++i) {
             if (!strcmp(argv[i], "--present")) present = YES;
             else if (!strcmp(argv[i], "--metal4")) metal4 = YES;
+            else if (!strcmp(argv[i], "--split")) split = YES;
             else {
-                fputs("Usage: test-metalfx-factory GARNET_BUNDLE auto|fsr3|fsr4 [--present] [--metal4]\n", stderr);
+                fputs("Usage: test-metalfx-factory GARNET_BUNDLE auto|fsr3|fsr4 [--present] [--metal4] [--split]\n", stderr);
                 return 2;
             }
         }
@@ -392,7 +436,7 @@ int main(int argc, const char **argv) {
             }
             id<MTLDevice> device = [[[bundle classNamed:@"GarnetDevice"] alloc] init];
             assert(device);
-            verify_factories(device, metal4);
+            verify_factories(device, metal4, split);
             if (present) verify_presentation(device);
             puts("MetalFX public factory contract passed");
             return 0;

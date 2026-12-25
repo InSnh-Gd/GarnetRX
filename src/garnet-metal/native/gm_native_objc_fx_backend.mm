@@ -436,6 +436,47 @@ public:
         return true;
     }
 
+    void bind_texture(GarnetNativeTexture *texture, uint32_t slot) {
+        if (GarnetNativeComputeCommandEncoder *encoder = compute()) {
+            [encoder setTexture:texture atIndex:slot];
+            if (slot < 128u) bound_tex_mask_[slot >> 6] |= 1ull << (slot & 63u);
+        }
+    }
+
+    void bind_buffer(GarnetNativeBuffer *buffer, uint32_t offset, uint32_t slot) {
+        if (GarnetNativeComputeCommandEncoder *encoder = compute()) {
+            [encoder setBuffer:buffer offset:offset atIndex:slot];
+            if (slot < 31u) bound_buf_mask_ |= 1u << slot;
+        }
+    }
+
+    void bind_bytes(const void *data, size_t bytes, uint32_t slot) {
+        if (GarnetNativeComputeCommandEncoder *encoder = compute()) {
+            [encoder setBytes:data length:bytes atIndex:slot];
+            if (slot < 31u) bound_buf_mask_ |= 1u << slot;
+        }
+    }
+
+    void clear_bindings() {
+        if (!compute_) {
+            bound_buf_mask_ = 0u;
+            bound_tex_mask_[0] = bound_tex_mask_[1] = 0ull;
+            return;
+        }
+        for (uint32_t m = bound_buf_mask_; m != 0u; m &= m - 1u) {
+            const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(m));
+            [compute_ setBuffer:nil offset:0 atIndex:slot];
+        }
+        for (uint32_t word = 0u; word < 2u; ++word) {
+            for (uint64_t m = bound_tex_mask_[word]; m != 0ull; m &= m - 1ull) {
+                const uint32_t slot = word * 64u + static_cast<uint32_t>(__builtin_ctzll(m));
+                [compute_ setTexture:nil atIndex:slot];
+            }
+        }
+        bound_buf_mask_ = 0u;
+        bound_tex_mask_[0] = bound_tex_mask_[1] = 0ull;
+    }
+
     /* The caller has bound every resource named by the kernel's layout. */
     bool dispatch(GarnetNativeFXKernel *kernel, const uint32_t groups[3]) {
         GarnetNativeComputeCommandEncoder *encoder = compute();
@@ -446,6 +487,7 @@ public:
         [encoder setComputePipelineState:kernel];
         [encoder dispatchThreadgroups:MTLSizeMake(groups[0], groups[1], groups[2])
                 threadsPerThreadgroup:MTLSizeMake(local[0], local[1], local[2])];
+        clear_bindings();
         ++stats_.passes;
         stats_.last_entry = [kernel gmEntry];
         return true;
@@ -468,12 +510,12 @@ public:
             if (error.empty()) error = "cannot open a compute encoder";
             return false;
         }
-        NSUInteger slot = 0;
-        for (GarnetNativeTexture *texture : inputs) [encoder setTexture:texture atIndex:slot++];
-        slot = 64;
-        for (GarnetNativeTexture *texture : outputs) [encoder setTexture:texture atIndex:slot++];
+        uint32_t slot = 0u;
+        for (GarnetNativeTexture *texture : inputs) bind_texture(texture, slot++);
+        slot = 64u;
+        for (GarnetNativeTexture *texture : outputs) bind_texture(texture, slot++);
         if (constants)
-            [encoder setBytes:constants length:constant_bytes atIndex:gm_fsr3_buffer_slot(128u)];
+            bind_bytes(constants, constant_bytes, gm_fsr3_buffer_slot(128u));
         return dispatch(kernel, groups);
     }
 
@@ -491,6 +533,8 @@ private:
     EncodeStats &stats_;
     GarnetNativeComputeCommandEncoder *compute_ = nil;
     GarnetNativeBlitCommandEncoder *blit_ = nil;
+    uint32_t bound_buf_mask_ = 0u;
+    uint64_t bound_tex_mask_[2] = {0ull, 0ull};
 
     void close() {
         [compute_ endEncoding];
@@ -767,7 +811,7 @@ bool Backend::bind_image(uint32_t slot, bool write, FfxResourceInternal handle, 
         if (!resource->borrowed) texture = resource->levels[std::min<size_t>(mip, resource->levels.size() - 1u)];
         else if (mip) return false;
     }
-    [recorder_->compute() setTexture:texture atIndex:slot];
+    recorder_->bind_texture(texture, slot);
     return true;
 }
 
@@ -776,7 +820,7 @@ bool Backend::bind_buffer(uint32_t slot, FfxResourceInternal handle, uint32_t of
     if (!resource || !resource->buffer || offset % 4u || offset >= resource->description.size ||
         size > resource->description.size - offset)
         return false;
-    [recorder_->compute() setBuffer:resource->buffer offset:offset atIndex:gm_fsr3_buffer_slot(slot)];
+    recorder_->bind_buffer(resource->buffer, offset, gm_fsr3_buffer_slot(slot));
     return true;
 }
 
@@ -818,7 +862,7 @@ bool Backend::run_compute(const FfxComputeJobDescription &job) {
             const size_t bytes = size_t(constant.num32BitEntries) * sizeof(uint32_t);
             bound = constants < pipeline.constCount && constant.data && bytes >= binding.constant_bytes;
             if (bound)
-                [recorder_->compute() setBytes:constant.data length:bytes atIndex:gm_fsr3_buffer_slot(binding.slot)];
+                recorder_->bind_bytes(constant.data, bytes, gm_fsr3_buffer_slot(binding.slot));
             ++constants;
             break;
         }
