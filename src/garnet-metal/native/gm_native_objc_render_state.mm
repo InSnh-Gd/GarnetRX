@@ -280,27 +280,42 @@ GM_SAMPLER_LOD(Tile)
 
 /* ---- Barriers ---- */
 
-- (void)gmRecordBarrier {
+- (void)gmRecordBarrierFlushCb:(BOOL)flushCb flushDb:(BOOL)flushDb syncPfp:(BOOL)syncPfp {
     if (_ended) return;
     _pools->draws.emplace_back();
     RecordedDraw &d = _pools->draws.back();
     d.retainedBuffers = _pools->bufPool.begin_slice();
     d.call.kind = gm::native::NativeGfxDrawKind::Barrier;
+    d.call.barrier_flush_cb = (flushCb != NO);
+    d.call.barrier_flush_db = (flushDb != NO);
+    d.call.barrier_sync_pfp = (syncPfp != NO);
 }
-- (void)textureBarrier { [self gmRecordBarrier]; }
+- (void)gmRecordBarrier { [self gmRecordBarrierFlushCb:YES flushDb:YES syncPfp:YES]; }
+- (void)textureBarrier { [self gmRecordBarrierFlushCb:YES flushDb:YES syncPfp:NO]; }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after
                   beforeStages:(MTLRenderStages)before {
-    (void)scope; (void)after; (void)before;
-    [self gmRecordBarrier];
+    (void)after;
+    const BOOL wantTex = (scope & (MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets)) != 0;
+    const BOOL preFs = (before & (MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh)) != 0;
+    const BOOL wantPfp = preFs && ((scope & MTLBarrierScopeBuffers) != 0);
+    [self gmRecordBarrierFlushCb:wantTex flushDb:wantTex syncPfp:wantPfp];
 }
 - (void)memoryBarrierWithResources:(const id __unsafe_unretained *)resources count:(NSUInteger)count
                        afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
-    (void)after; (void)before;
+    (void)after;
     if (count && !resources) {
         [self gmFail:@"memoryBarrierWithResources NULL array"];
         return;
     }
-    [self gmRecordBarrier];
+    if (count == 0u) return;
+    BOOL wantTex = NO;
+    BOOL wantBuf = NO;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if ([resources[i] isKindOfClass:[GarnetNativeBuffer class]]) wantBuf = YES;
+        else wantTex = YES;
+    }
+    const BOOL preFs = (before & (MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh)) != 0;
+    [self gmRecordBarrierFlushCb:wantTex flushDb:wantTex syncPfp:(wantBuf && preFs)];
 }
 
 /* ---- Residency ---- */

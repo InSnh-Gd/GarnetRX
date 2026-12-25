@@ -1996,11 +1996,15 @@ static const void *gm_resource_root(id obj) {
         return nil;
     };
 
+    bool retainListManagedSynced = false;
     auto syncManagedBuffersForBatch = [&](const gm::native::mtl::ExecBatch &b) -> NSError * {
-        for (id obj : retainList) {
-            if (obj && [obj isKindOfClass:[GarnetNativeBuffer class]]) {
-                if (NSError *e = syncManagedDualCopyBuf(static_cast<GarnetNativeBuffer *>(obj), true)) {
-                    return e;
+        if (!retainListManagedSynced) {
+            retainListManagedSynced = true;
+            for (id obj : retainList) {
+                if (obj && [obj isKindOfClass:[GarnetNativeBuffer class]]) {
+                    if (NSError *e = syncManagedDualCopyBuf(static_cast<GarnetNativeBuffer *>(obj), true)) {
+                        return e;
+                    }
                 }
             }
         }
@@ -2025,17 +2029,20 @@ static const void *gm_resource_root(id obj) {
         return failure;
     }
 
-    /* Track same-CB IOSurface writers by (iosurface_id, plane) so a distinct wrapper
-     * sampling the same surface later in this CB flushes and publishes the writer first. */
-    std::unordered_map<uint64_t, GarnetNativeTexture *> cbWrittenIoSurfaceByKey;
+    /* Track same-CB IOSurface writers by (iosurface_id, plane) inline (0 heap allocs for <= 8). */
+    gm::native::SmallInlineVec<std::pair<uint64_t, GarnetNativeTexture *>, 8u> cbWrittenIoSurfaceByKey;
     auto syncIoSurfaceAlias = [&](GarnetNativeTexture *tex, bool isWrite) {
         if (!tex) return;
         const uint64_t key = [tex gmIoSurfaceAliasKey];
         if (key == 0ull) return;
         GarnetNativeTexture *root = [tex gmRootTexture];
-        auto it = cbWrittenIoSurfaceByKey.find(key);
-        if (it != cbWrittenIoSurfaceByKey.end() && it->second && [it->second gmRootTexture] != root) {
-            GarnetNativeTexture *writer = it->second;
+        size_t foundIdx = cbWrittenIoSurfaceByKey.size();
+        for (size_t i = 0u; i < cbWrittenIoSurfaceByKey.size(); ++i) {
+            if (cbWrittenIoSurfaceByKey[i].first == key) { foundIdx = i; break; }
+        }
+        if (foundIdx < cbWrittenIoSurfaceByKey.size() && cbWrittenIoSurfaceByKey[foundIdx].second &&
+            [cbWrittenIoSurfaceByKey[foundIdx].second gmRootTexture] != root) {
+            GarnetNativeTexture *writer = cbWrittenIoSurfaceByKey[foundIdx].second;
             if (NSError *werr = flushPendingTicketsNow()) {
                 [self gmRecordEncodeError:werr];
             } else {
@@ -2048,10 +2055,11 @@ static const void *gm_resource_root(id obj) {
                     written.erase(wit);
                 }
             }
-            cbWrittenIoSurfaceByKey.erase(it);
+            cbWrittenIoSurfaceByKey[foundIdx].second = nil;
         }
         if (isWrite) {
-            cbWrittenIoSurfaceByKey[key] = tex;
+            if (foundIdx < cbWrittenIoSurfaceByKey.size()) cbWrittenIoSurfaceByKey[foundIdx].second = tex;
+            else cbWrittenIoSurfaceByKey.push_back({key, tex});
         }
     };
 

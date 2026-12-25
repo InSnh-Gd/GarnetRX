@@ -1783,10 +1783,180 @@ static int test_radv_gfx12_sx_hisz_db_override_parity() {
     return 0;
 }
 
+static int test_smart_gfx12_pass_barriers_and_scopes(void) {
+    using namespace gm::native;
+    ++g_tests_run;
+
+    /* 1. Default-ON smart pass end barrier mode + GARNET_SMART_PASS_BARRIER=0 kill-switch. */
+    CHECK(select_pass_end_barrier_mode(false, nullptr) == NativeGfxEndBarrierMode::GpuPrivate);
+    CHECK(select_pass_end_barrier_mode(true, nullptr) == NativeGfxEndBarrierMode::HostScanoutWrite);
+    CHECK(select_pass_end_barrier_mode(false, "1") == NativeGfxEndBarrierMode::GpuPrivate);
+    CHECK(select_pass_end_barrier_mode(true, "1") == NativeGfxEndBarrierMode::HostScanoutWrite);
+    CHECK(select_pass_end_barrier_mode(false, "0") == NativeGfxEndBarrierMode::LegacyHostVisible);
+    CHECK(select_pass_end_barrier_mode(true, "0") == NativeGfxEndBarrierMode::LegacyHostVisible);
+
+    gm_native_gfx_color_target_t ct = {};
+    ct.enabled = true;
+    ct.gpu_va = 0x10000000ull;
+    ct.format = GM_NATIVE_FMT_BGRA8_UNORM;
+    ct.width = 256u;
+    ct.height = 256u;
+    ct.depth = 1u;
+    ct.sample_count = 1u;
+    ct.swizzle_mode = 0u;
+    ct.blend.write_mask = 0xFu;
+
+    auto make_base_spec = [&](bool with_depth) {
+        NativeGfxRenderPassSpec spec;
+        spec.screen_scissor = {0u, 0u, 256u, 256u};
+        spec.initial_viewport = {0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f, true};
+        spec.initial_scissor = {0u, 0u, 256u, 256u};
+        spec.initial_raster = gm_native_gfx_default_metal_raster_state();
+        spec.initial_depth_stencil.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
+        spec.initial_pipeline = make_basic_pipeline(false);
+        spec.color_targets.push_back(ct);
+        spec.has_depth_target = with_depth;
+        if (with_depth) {
+            spec.depth_target.z_gpu_va = 0x11000000ull;
+            spec.depth_target.stencil_gpu_va = 0x11100000ull;
+            spec.depth_target.format = GM_NATIVE_FMT_DEPTH32F_S8;
+            spec.depth_target.width = 256u;
+            spec.depth_target.height = 256u;
+            spec.depth_target.sample_count = 1u;
+            spec.depth_target.z_swizzle_mode = 3u;
+            spec.depth_target.s_swizzle_mode = 3u;
+        }
+        spec.emit_preamble = false;
+        spec.emit_host_end_barrier = true;
+        spec.validate_with_oracle = true;
+        NativeGfxDrawCall dc;
+        dc.kind = NativeGfxDrawKind::Auto;
+        dc.prim_type = GM_NATIVE_PRIM_TRILIST;
+        dc.vertex_count = 3u;
+        dc.instance_count = 1u;
+        spec.draws.push_back(dc);
+        return spec;
+    };
+
+    auto run_spec = [&](const NativeGfxRenderPassSpec &spec, NativeGfxSubmitResult &res) {
+        std::vector<uint32_t> ib(4096u, 0u);
+        gm_native_gfx_ib_chain_t chain = {};
+        gm_native_gfx_ib_chain_init(&chain, 2048u);
+        gm_native_gfx_ib_chain_add_chunk(&chain, ib.data(), 0x20000000ull,
+                                         static_cast<uint32_t>(ib.size()));
+        return encode_gfx_render_pass(spec, nullptr, chain, res) && res.ok;
+    };
+
+    /* 2. GpuPrivate color-only pass: L0_COHERENT (0x180), active CB only, no DB/VGT/HOST rinse. */
+    {
+        NativeGfxRenderPassSpec spec = make_base_spec(false);
+        spec.end_barrier_mode = NativeGfxEndBarrierMode::GpuPrivate;
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        CHECK(res.oracle.acquire_l0_pkts == 1u);
+        CHECK(res.oracle.acquire_gl2_wb_pkts == 0u);
+        CHECK(res.oracle.acquire_host_pkts == 0u);
+        CHECK(res.oracle.cb_flush_events == 1u);
+        CHECK(res.oracle.db_flush_events == 0u);
+        CHECK(res.oracle.vgt_flush_events == 0u);
+    }
+
+    /* 3. HostScanoutWrite color+depth pass: GL2_WB (0x18180 ME), active CB+DB, no GL2_INV/VGT. */
+    {
+        NativeGfxRenderPassSpec spec = make_base_spec(true);
+        spec.end_barrier_mode = NativeGfxEndBarrierMode::HostScanoutWrite;
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        CHECK(res.oracle.acquire_gl2_wb_pkts == 1u);
+        CHECK(res.oracle.acquire_indirect_pkts == 0u);
+        CHECK(res.oracle.acquire_host_pkts == 0u);
+        CHECK(res.oracle.cb_flush_events == 1u);
+        CHECK(res.oracle.db_flush_events == 1u);
+        CHECK(res.oracle.vgt_flush_events == 0u);
+    }
+
+    /* 4. LegacyHostVisible (GARNET_SMART_PASS_BARRIER=0 fallback): HOST_VISIBLE (0x1C1C1) CB+DB. */
+    {
+        NativeGfxRenderPassSpec spec = make_base_spec(false);
+        spec.end_barrier_mode = NativeGfxEndBarrierMode::LegacyHostVisible;
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        CHECK(res.oracle.acquire_host_pkts == 1u);
+        CHECK(res.oracle.cb_flush_events == 1u);
+        CHECK(res.oracle.db_flush_events == 1u);
+        CHECK(res.oracle.vgt_flush_events == 0u);
+    }
+
+    /* 5. Pre-pass PAGEON_DONE invalidation uses clean GL2_INV|L0_INV (0x14180), not HOST_VISIBLE. */
+    {
+        NativeGfxRenderPassSpec spec = make_base_spec(false);
+        spec.emit_pre_pass_gl2_inv = true;
+        spec.emit_host_end_barrier = false;
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        CHECK(res.oracle.acquire_gl2_inv_pkts == 1u);
+        CHECK(res.oracle.acquire_host_pkts == 0u);
+    }
+
+    /* 6. Targeted colorFetch CB-only barrier (no DB, no VGT, no PFP) & Buffers-only barrier. */
+    {
+        NativeGfxRenderPassSpec spec = make_base_spec(true);
+        spec.emit_host_end_barrier = false;
+        NativeGfxDrawCall cbOnly;
+        cbOnly.kind = NativeGfxDrawKind::Barrier;
+        cbOnly.barrier_flush_cb = true;
+        cbOnly.barrier_flush_db = false;
+        cbOnly.barrier_sync_pfp = false;
+        NativeGfxDrawCall bufOnly;
+        bufOnly.kind = NativeGfxDrawKind::Barrier;
+        bufOnly.barrier_flush_cb = false;
+        bufOnly.barrier_flush_db = false;
+        bufOnly.barrier_sync_pfp = true;
+        spec.draws.push_back(cbOnly);
+        spec.draws.push_back(bufOnly);
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        CHECK(res.oracle.acquire_l0_pkts == 2u);
+        CHECK(res.oracle.cb_flush_events == 1u);
+        CHECK(res.oracle.db_flush_events == 0u);
+        CHECK(res.oracle.acquire_pfp_pkts == 1u);
+        CHECK(res.oracle.vgt_flush_events == 0u);
+    }
+
+    /* 7. Inter-subpass barrier flushes only active prior attachments (color-only skips DB). */
+    {
+        NativeGfxRenderPassSpec spec = make_base_spec(false);
+        spec.emit_host_end_barrier = false;
+        NativeGfxSubpassSpec sp0;
+        sp0.screen_scissor = spec.screen_scissor;
+        sp0.initial_viewport = spec.initial_viewport;
+        sp0.initial_scissor = spec.initial_scissor;
+        sp0.initial_raster = spec.initial_raster;
+        sp0.initial_depth_stencil = spec.initial_depth_stencil;
+        sp0.initial_pipeline = spec.initial_pipeline;
+        sp0.color_targets = spec.color_targets;
+        sp0.has_depth_target = false;
+        sp0.draws = spec.draws;
+        NativeGfxSubpassSpec sp1 = sp0;
+        spec.draws.clear();
+        spec.subpasses.push_back(sp0);
+        spec.subpasses.push_back(sp1);
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        CHECK(res.oracle.acquire_l0_pkts == 1u);
+        CHECK(res.oracle.cb_flush_events == 1u);
+        CHECK(res.oracle.db_flush_events == 0u);
+        CHECK(res.oracle.vgt_flush_events == 0u);
+    }
+    return 0;
+}
+
 int main() {
     if (test_icb_expander_is_ordered_in_the_render_ib() != 0)
         return 1;
     if (test_radv_gfx12_sx_hisz_db_override_parity() != 0)
+        return 1;
+    if (test_smart_gfx12_pass_barriers_and_scopes() != 0)
         return 1;
     if (test_all_six_rdna4_skus_ge_rings_and_preamble() != 0)
         return 1;

@@ -2300,26 +2300,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             if (ct.enabled && ct.needsResolve && [ct.resolveTexture gmConsumeIoAccelNeedsGl2Inv])
                 ioAccelNeedsGl2Inv = true;
         }
-        auto syncIoSampledSlice = [&](gm::native::RenderSliceRange rng) {
-            const uint32_t tc = pools->texPool.slice_count(rng);
-            const auto *tp = pools->texPool.slice_data(rng);
-            for (uint32_t ti = 0u; ti < tc; ++ti) {
-                GarnetNativeTexture *stex = tp[ti].second;
-                if (stex && [stex gmHasIoSurface]) {
-                    if (submitCtx.on_iosurface_use) submitCtx.on_iosurface_use(stex, false);
-                    [stex gmBeginIoSurfaceUse:NO overwrite:NO];
-                    if ([stex gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
-                }
-                if (stex && [stex gmIsRepitchedShadow]) {
-                    [stex gmSyncFromParentBuffer];
-                }
-            }
-        };
-        for (const auto &rd : draws) {
-            syncIoSampledSlice(rd.vsTextures);
-            syncIoSampledSlice(rd.fsTextures);
-            syncIoSampledSlice(rd.objTextures);
-        }
+        gm::native::render_detail::sync_sampled_render_surfaces(*pools, submitCtx, ioAccelNeedsGl2Inv);
 
         /* 2. Ensure NativeGfxRunner is live and acquire an isolated RenderStageArena lease. */
         std::lock_guard<std::mutex> gfxLock(core->gfxMutex);
@@ -2405,6 +2386,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         batchSpec.emit_preamble = true;
         batchSpec.emit_pre_pass_gl2_inv = ioAccelNeedsGl2Inv;
         batchSpec.emit_host_end_barrier = true;
+        batchSpec.end_barrier_mode = gm::native::select_pass_end_barrier_mode(
+            gm::native::render_detail::pass_needs_host_visibility(
+                colors, depthTex, stencilTex, visBuf,
+                !startSamples.empty() || !endSamples.empty()),
+            std::getenv("GARNET_SMART_PASS_BARRIER"));
         batchSpec.enable_hazard_tracking = true;
         batchSpec.required_scratch_bytes_per_wave = 0u;
         batchSpec.required_task_scratch_bytes_per_wave = 0u;
@@ -2668,12 +2654,15 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             gm::native::StageTableReuseCache fsStCache;
 
             uint32_t curBinding = gm::native::kColorMapIdentity; /* the attachment in each color slot */
+            uint32_t writtenColorSlots = 0u; /* physical RT slots written since last CB flush */
 
             pools->scratchMainDraws.clear();
             for (size_t di = 0; di < draws.size(); ++di) {
                 const auto &rd = draws[di];
                 if (rd.call.kind == gm::native::NativeGfxDrawKind::TimestampSample ||
                     rd.call.kind == gm::native::NativeGfxDrawKind::Barrier) {
+                    if (rd.call.kind == gm::native::NativeGfxDrawKind::Barrier && rd.call.barrier_flush_cb)
+                        writtenColorSlots = 0u;
                     pools->scratchMainDraws.push_back(rd.call);
                     continue;
                 }
@@ -2790,6 +2779,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     retarget.color_targets = std::move(targets);
                     pools->scratchMainDraws.push_back(std::move(retarget));
                     curBinding = binding;
+                    writtenColorSlots = 0u;
                     dirtyTracker.reset();
                     fsStCache.reset();
                 }
@@ -2799,10 +2789,17 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 if (rd.icb && ![rd.icb->icb gmInheritPipelineState])
                     colorFetch = gm::native::mtl::render_icb_color_fetch_mask(*core);
                 if (colorFetch != 0u) {
-                    /* The colors of earlier draws leave the color cache before this draw reads them. */
-                    gm::native::NativeGfxDrawCall flush;
-                    flush.kind = gm::native::NativeGfxDrawKind::Barrier;
-                    pools->scratchMainDraws.push_back(std::move(flush));
+                    const uint32_t fetchPhys = gm::native::render_detail::color_fetch_phys_mask(colorFetch, binding);
+                    if ((writtenColorSlots & fetchPhys) != 0u) {
+                        /* Flush CB only (no DB, no VGT, no PFP) when a prior draw wrote a fetched target. */
+                        gm::native::NativeGfxDrawCall flush;
+                        flush.kind = gm::native::NativeGfxDrawKind::Barrier;
+                        flush.barrier_flush_cb = true;
+                        flush.barrier_flush_db = false;
+                        flush.barrier_sync_pfp = false;
+                        pools->scratchMainDraws.push_back(std::move(flush));
+                        writtenColorSlots &= ~fetchPhys;
+                    }
                 }
                 const uint32_t ampLoop = (rd.ampCount > 1u) ? rd.ampCount : 1u;
                 const auto *vpSlice = pools->vpPool.slice_data(rd.extraViewports);
@@ -3143,10 +3140,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                                   : [rd.pipeline gmFsUsesStageTable];
                         if (fsUsesSt) {
                             const uint32_t fsAmpId = ampLoop > 1u ? ampId : 0u; /* [[amplification_id]] */
-                            /* Fetch descriptors also follow the map and the amplification layer. */
-                            const bool fetchPerDraw =
-                                colorFetch != 0u && (ampLoop > 1u || binding != gm::native::kColorMapIdentity);
-                            if (!fetchPerDraw && fsStCache.can_reuse(pipeKey, rd.fsBindVer, fsAmpId)) {
+                            const gm::native::StageTableState fsState = {
+                                colorFetch, colorFetch ? binding : gm::native::kColorMapIdentity,
+                                colorFetch ? layerOff : 0u, 0u, 0u};
+                            if (fsStCache.can_reuse(pipeKey, rd.fsBindVer, fsAmpId, fsState)) {
                                 fsStVA = fsStCache.stage_table_va;
                             } else {
                                 void *stCpu = nullptr;
@@ -3175,10 +3172,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                 } else if (rd.pipeline) {
                                     [rd.pipeline gmWriteInlineSamplers:stCpu fragment:YES];
                                 }
-                                if (fetchPerDraw)
-                                    fsStCache.reset();
-                                else
-                                    fsStCache.record(pipeKey, rd.fsBindVer, fsStVA, fsAmpId);
+                                fsStCache.record(pipeKey, rd.fsBindVer, fsStVA, fsAmpId, fsState);
                             }
                         }
                         call.ps_user_start = 0u;
@@ -3207,6 +3201,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                          call.kind == gm::native::NativeGfxDrawKind::TessPatches ||
                          call.kind == gm::native::NativeGfxDrawKind::TessIndexedPatches);
                     pools->scratchMainDraws.push_back(std::move(call));
+                    writtenColorSlots |= (rd.icb ? colorEnableMask : gm::native::render_detail::color_fetch_phys_mask(drawMask, binding));
                     if (resetDirtyAfterSpecial) {
                         /* Mesh/tess draws reset backend shadow state (and 2-pass splits
                          * swap pass-1 shader regs), so invalidate upper dirty cache

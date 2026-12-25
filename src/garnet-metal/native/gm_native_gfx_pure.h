@@ -1523,12 +1523,15 @@ static inline bool gm_native_gfx_emit_barrier(gm_native_gfx_ib_chain_t *chain,
     if (kind == GM_NATIVE_BARRIER_INDIRECT) {
         gcr_cntl = GM_NATIVE_GCR_CNTL_INDIRECT;
         sync_pfp = true;
+    } else if (kind == GM_NATIVE_BARRIER_GL2_WB) {
+        gcr_cntl = GM_NATIVE_GCR_CNTL_GL2_WB_L0_INV;
+    } else if (kind == GM_NATIVE_BARRIER_GL2_INV) {
+        gcr_cntl = GM_NATIVE_GCR_CNTL_GL2_INV_L0_INV;
     } else if (kind == GM_NATIVE_BARRIER_HOST_VISIBLE) {
         gcr_cntl = GM_NATIVE_GCR_CNTL_HOST_VISIBLE;
     }
 
     const uint32_t need_dw =
-        ((flush_cb || flush_db) ? 2u : 0u) + /* VGT_FLUSH */
         2u +                                  /* PS_PARTIAL_FLUSH */
         (flush_db ? 2u : 0u) +                /* DB_CACHE_FLUSH_AND_INV */
         (flush_cb ? 2u : 0u) +                /* CACHE_FLUSH_AND_INV */
@@ -1536,9 +1539,7 @@ static inline bool gm_native_gfx_emit_barrier(gm_native_gfx_ib_chain_t *chain,
     if (!gm_native_gfx_ib_reserve(chain, need_dw))
         return false;
 
-    /* Match live-proven GFX12 CB/DB handoff sequence (no invalid GFX12 DB_META event). */
-    if (flush_cb || flush_db)
-        gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_VGT_FLUSH, 0u);
+    /* Match RADV GFX12 CB/DB handoff sequence (no unnecessary VGT_FLUSH or invalid DB_META). */
     gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_PS_PARTIAL_FLUSH, 4u);
     if (flush_db)
         gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_DB_CACHE_FLUSH_AND_INV, 0u);
@@ -2005,13 +2006,16 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
  * - Patches every INDIRECT_BUFFER chain packet's DW3 IB_SIZE field with the exact
  *   final dword length of the target chunk.
  */
-static inline bool gm_native_gfx_ib_chain_finalize(gm_native_gfx_ib_chain_t *chain,
-                                                   bool emit_host_end_barrier) {
+static inline bool gm_native_gfx_ib_chain_finalize_ex(gm_native_gfx_ib_chain_t *chain,
+                                                      bool emit_end_barrier,
+                                                      gm_native_barrier_kind_t end_kind,
+                                                      bool flush_cb,
+                                                      bool flush_db) {
     if (!chain || chain->overflowed || chain->chunk_count == 0u)
         return false;
 
-    if (emit_host_end_barrier) {
-        if (!gm_native_gfx_emit_barrier(chain, GM_NATIVE_BARRIER_HOST_VISIBLE, true, true, false))
+    if (emit_end_barrier) {
+        if (!gm_native_gfx_emit_barrier(chain, end_kind, flush_cb, flush_db, false))
             return false;
     }
 
@@ -2042,6 +2046,12 @@ static inline bool gm_native_gfx_ib_chain_finalize(gm_native_gfx_ib_chain_t *cha
     }
 
     return true;
+}
+
+static inline bool gm_native_gfx_ib_chain_finalize(gm_native_gfx_ib_chain_t *chain,
+                                                   bool emit_host_end_barrier) {
+    return gm_native_gfx_ib_chain_finalize_ex(
+        chain, emit_host_end_barrier, GM_NATIVE_BARRIER_HOST_VISIBLE, true, true);
 }
 
 /* ---- IB Register-State Oracle Helper (PM4 Parser, Invariant Verifier & Dumper) ---- */
@@ -2090,7 +2100,13 @@ typedef struct gm_native_gfx_ib_oracle {
     uint32_t acquire_mem_pkts;
     uint32_t acquire_l0_pkts;
     uint32_t acquire_indirect_pkts;
+    uint32_t acquire_gl2_wb_pkts;
+    uint32_t acquire_gl2_inv_pkts;
     uint32_t acquire_host_pkts;
+    uint32_t acquire_pfp_pkts;
+    uint32_t cb_flush_events;
+    uint32_t db_flush_events;
+    uint32_t vgt_flush_events;
     uint32_t indirect_chain_pkts;
     uint32_t db_summ_timeout_pkts;
     uint32_t cond_exec_pkts;
@@ -2323,9 +2339,18 @@ static inline bool gm_native_oracle_parse_chunk(gm_native_gfx_ib_oracle_t *o,
             break;
         case GM_NATIVE_PM4_OP_EVENT_WRITE:
             o->event_writes++;
-            if (payload_dw >= 1u && (p[0] & 0x3Fu) == GM_NATIVE_EVENT_INVALID_GFX12_DB_META) {
-                o->malformed_packets++;
-                return false;
+            if (payload_dw >= 1u) {
+                const uint32_t ev = p[0] & 0x3Fu;
+                if (ev == GM_NATIVE_EVENT_INVALID_GFX12_DB_META) {
+                    o->malformed_packets++;
+                    return false;
+                }
+                if (ev == GM_NATIVE_EVENT_CACHE_FLUSH_AND_INV)
+                    o->cb_flush_events++;
+                else if (ev == GM_NATIVE_EVENT_DB_CACHE_FLUSH_AND_INV)
+                    o->db_flush_events++;
+                else if (ev == GM_NATIVE_EVENT_VGT_FLUSH)
+                    o->vgt_flush_events++;
             }
             if (payload_dw >= 3u && ((p[0] >> 8) & 0xFu) == 1u) {
                 const uint32_t ev = p[0] & 0x3Fu;
@@ -2354,11 +2379,19 @@ static inline bool gm_native_oracle_parse_chunk(gm_native_gfx_ib_oracle_t *o,
         case GM_NATIVE_PM4_OP_ACQUIRE_MEM:
             o->acquire_mem_pkts++;
             if (payload_dw >= 7u) {
+                const uint32_t eng = p[0];
                 const uint32_t gcr = p[6];
+                if (eng == GM_NATIVE_ACQUIRE_ENGINE_PFP)
+                    o->acquire_pfp_pkts++;
                 if (gcr == GM_NATIVE_GCR_CNTL_L0_COHERENT)
                     o->acquire_l0_pkts++;
-                else if (gcr == GM_NATIVE_GCR_CNTL_INDIRECT)
-                    o->acquire_indirect_pkts++;
+                else if (gcr == GM_NATIVE_GCR_CNTL_INDIRECT) {
+                    if (eng == GM_NATIVE_ACQUIRE_ENGINE_PFP)
+                        o->acquire_indirect_pkts++;
+                    else
+                        o->acquire_gl2_wb_pkts++;
+                } else if (gcr == GM_NATIVE_GCR_CNTL_GL2_INV_L0_INV)
+                    o->acquire_gl2_inv_pkts++;
                 else if (gcr == GM_NATIVE_GCR_CNTL_HOST_VISIBLE)
                     o->acquire_host_pkts++;
             }

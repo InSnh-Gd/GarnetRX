@@ -142,6 +142,11 @@ struct NativeGfxDrawCall {
     SmallInlineVec<gm_native_bo_access_t, 4> accesses;
     bool is_indirect_hazard = false;
 
+    /* Per-barrier scope controls (used when kind == NativeGfxDrawKind::Barrier). */
+    bool barrier_flush_cb = true;
+    bool barrier_flush_db = true;
+    bool barrier_sync_pfp = true;
+
     /* Optional mesh-only draw plan and pass-1 pipeline (for >256-primitive 2-pass split). */
     bool                           has_mesh_plan = false;
     MeshDispatchPlan               mesh_plan = {};
@@ -214,6 +219,24 @@ struct NativeGfxSubpassSpec {
     std::vector<NativeGfxDrawCall> draws;
 };
 
+enum class NativeGfxEndBarrierMode : uint8_t {
+    LegacyHostVisible = 0, /* emit_host_end_barrier ? HOST_VISIBLE(cb+db) : none */
+    GpuPrivate        = 1, /* L0_COHERENT(active cb/db only) — keeps GL2/MALL & I$ hot */
+    HostScanoutWrite  = 2, /* GL2_WB(active cb/db only) — no GL2_INV / GLI_INV_ALL */
+};
+
+/* Select render-pass end barrier mode (default-ON smart barriers; GARNET_SMART_PASS_BARRIER=0
+ * kill-switch reverts to LegacyHostVisible). */
+inline NativeGfxEndBarrierMode select_pass_end_barrier_mode(
+    bool needs_host_visibility, const char *env_smart_pass_barrier) {
+    if (env_smart_pass_barrier && env_smart_pass_barrier[0] == '0' &&
+        env_smart_pass_barrier[1] == '\0') {
+        return NativeGfxEndBarrierMode::LegacyHostVisible;
+    }
+    return needs_host_visibility ? NativeGfxEndBarrierMode::HostScanoutWrite
+                                 : NativeGfxEndBarrierMode::GpuPrivate;
+}
+
 struct NativeGfxRenderPassSpec {
     gm_native_gfx_scissor_t             screen_scissor = {};
     gm_native_gfx_viewport_t            initial_viewport = {};
@@ -241,8 +264,9 @@ struct NativeGfxRenderPassSpec {
     uint32_t required_task_scratch_bytes_per_wave = 0u;
     uint64_t timeout_ns = 5000000000ull;
     bool     emit_preamble = true;
-    bool     emit_pre_pass_gl2_inv = false; /* Full GL2_INV before draws (e.g. after SDMA pageon) */
+    bool     emit_pre_pass_gl2_inv = false; /* Clean GL2_INV|L0_INV before draws (e.g. after SDMA pageon) */
     bool     emit_host_end_barrier = true;
+    NativeGfxEndBarrierMode end_barrier_mode = NativeGfxEndBarrierMode::LegacyHostVisible;
     bool     enable_hazard_tracking = true;
     bool     validate_with_oracle = false;
     gm_native_gfx12_wa_config_t wa = gm_native_gfx12_default_wa_config(2680u);

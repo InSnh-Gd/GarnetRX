@@ -297,6 +297,8 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                                gm_native_gfx_ib_chain_t &chain,
                                const SubpassView &sp,
                                bool is_subsequent_subpass,
+                               bool prev_has_cb,
+                               bool prev_has_db,
                                uint64_t tess_ring_va,
                                const MeshTessRingLayout *tess_rings,
                                uint64_t tile_scratch_va,
@@ -307,9 +309,11 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
             out_error = "IB flush failed before subpass barrier";
             return false;
         }
-        /* Flush CB/DB outputs to coherent GL2 and invalidate TC/L0 before next subpass. */
+        /* Flush only active CB/DB outputs from the prior subpass to coherent GL2 and invalidate L0. */
+        const bool flush_cb = is_subsequent_subpass ? prev_has_cb : true;
+        const bool flush_db = is_subsequent_subpass ? prev_has_db : true;
         if (!gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT,
-                                        true, true, false)) {
+                                        flush_cb, flush_db, false)) {
             out_error = "subpass CB/DB -> TC/L0 barrier emission failed";
             return false;
         }
@@ -645,19 +649,29 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
         case NativeGfxDrawKind::TileDispatch:
             ok = true;
             break;
-        case NativeGfxDrawKind::Barrier:
+        case NativeGfxDrawKind::Barrier: {
+            bool has_cb = false;
+            if (cur_color_targets) {
+                for (const auto &rt : *cur_color_targets) {
+                    if (rt.enabled) { has_cb = true; break; }
+                }
+            }
+            const bool flush_cb = d.barrier_flush_cb && has_cb;
+            const bool flush_db = d.barrier_flush_db && sp.has_depth_target;
             ok = gm_native_gfx_encoder_end_batch(&enc) &&
-                 gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT, true, true, true);
+                 gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT,
+                                            flush_cb, flush_db, d.barrier_sync_pfp);
             if (ok) {
                 const uint64_t elided = hazard.barriers_elided;
                 gm_native_hazard_reset(&hazard);
                 hazard.barriers_elided = elided;
             }
             break;
+        }
         case NativeGfxDrawKind::ColorTargets:
-            /* The color cache holds the old bindings until it is flushed. */
+            /* The color cache holds the old bindings until it is flushed (CB-only, no DB/PFP). */
             ok = d.color_targets && gm_native_gfx_encoder_end_batch(&enc) &&
-                 gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT, true, true, true) &&
+                 gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT, true, false, false) &&
                  gm_native_gfx_encoder_set_color_targets(&enc, d.color_targets->data(),
                                                          static_cast<uint32_t>(d.color_targets->size()));
             if (ok) {
@@ -1025,7 +1039,7 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
     }
 
     if (spec.emit_pre_pass_gl2_inv) {
-        if (!gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_HOST_VISIBLE,
+        if (!gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_GL2_INV,
                                         false, false, false)) {
             out_result.error = "pre-pass GL2_INV barrier emission failed";
             return false;
@@ -1040,9 +1054,24 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         }
     }
 
+    bool pass_has_cb = false;
+    bool pass_has_db = false;
+    auto target_list_has_cb = [](const std::vector<gm_native_gfx_color_target_t> &cts) {
+        for (const auto &rt : cts) {
+            if (rt.enabled) return true;
+        }
+        return false;
+    };
+
     if (!spec.subpasses.empty()) {
+        bool prev_has_cb = false;
+        bool prev_has_db = false;
         for (size_t sp_idx = 0u; sp_idx < spec.subpasses.size(); ++sp_idx) {
             const auto &sp = spec.subpasses[sp_idx];
+            const bool sp_has_cb = target_list_has_cb(sp.color_targets);
+            const bool sp_has_db = sp.has_depth_target;
+            pass_has_cb = pass_has_cb || sp_has_cb;
+            pass_has_db = pass_has_db || sp_has_db;
             SubpassView view;
             view.screen_scissor = &sp.screen_scissor;
             view.initial_viewport = &sp.initial_viewport;
@@ -1060,14 +1089,19 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
             view.emit_pre_barrier_cb_db_to_tc = sp.emit_pre_barrier_cb_db_to_tc;
             view.draws = &sp.draws;
             if (!encode_gfx_subpass(enc, hazard, chain, view, sp_idx > 0u,
+                                    prev_has_cb, prev_has_db,
                                     tess_ring_va, tess_rings,
                                     tile_scratch_va, tile_scratch_tmpring,
                                     out_result.error)) {
                 return false;
             }
+            prev_has_cb = sp_has_cb;
+            prev_has_db = sp_has_db;
         }
     } else if (!spec.draws.empty() ||
                (spec.start_timestamps.empty() && spec.end_timestamps.empty())) {
+        pass_has_cb = target_list_has_cb(spec.color_targets);
+        pass_has_db = spec.has_depth_target;
         SubpassView view;
         view.screen_scissor = &spec.screen_scissor;
         view.initial_viewport = &spec.initial_viewport;
@@ -1082,6 +1116,7 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         view.sample_positions = spec.sample_positions;
         view.draws = &spec.draws;
         if (!encode_gfx_subpass(enc, hazard, chain, view, false,
+                                false, false,
                                 tess_ring_va, tess_rings,
                                 tile_scratch_va, tile_scratch_tmpring,
                                 out_result.error)) {
@@ -1097,7 +1132,20 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         }
     }
 
-    if (!gm_native_gfx_ib_chain_finalize(&chain, spec.emit_host_end_barrier)) {
+    gm_native_barrier_kind_t end_kind = GM_NATIVE_BARRIER_HOST_VISIBLE;
+    bool end_flush_cb = true;
+    bool end_flush_db = true;
+    if (spec.end_barrier_mode == NativeGfxEndBarrierMode::GpuPrivate) {
+        end_kind = GM_NATIVE_BARRIER_L0_COHERENT;
+        end_flush_cb = pass_has_cb;
+        end_flush_db = pass_has_db;
+    } else if (spec.end_barrier_mode == NativeGfxEndBarrierMode::HostScanoutWrite) {
+        end_kind = GM_NATIVE_BARRIER_GL2_WB;
+        end_flush_cb = pass_has_cb;
+        end_flush_db = pass_has_db;
+    }
+    if (!gm_native_gfx_ib_chain_finalize_ex(
+            &chain, spec.emit_host_end_barrier, end_kind, end_flush_cb, end_flush_db)) {
         out_result.error = "gm_native_gfx_ib_chain_finalize failed";
         return false;
     }

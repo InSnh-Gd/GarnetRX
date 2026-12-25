@@ -305,4 +305,87 @@ using gm::native::render_detail::StageBindSlot;
 - (void)gmEncodePatchPrepasses;
 @end
 
+namespace gm::native::render_detail {
+
+/* Stack-inline pointer dedup set (0 heap allocs for <= 16 distinct sampled surfaces per pass). */
+template <typename T, size_t InlineCap = 16u>
+struct InlinePtrDedupSet {
+    gm::native::SmallInlineVec<T *, InlineCap> items;
+    bool insert(T *ptr) {
+        for (size_t i = 0u; i < items.size(); ++i) {
+            if (items[i] == ptr) return false;
+        }
+        items.push_back(ptr);
+        return true;
+    }
+};
+
+/* Map logical [[color(n)]] fetch mask through color attachment binding to physical RT slots. */
+inline uint32_t color_fetch_phys_mask(uint32_t colorFetch, uint32_t binding) {
+    uint32_t physMask = 0u;
+    for (uint32_t s = 0u; s < gm::native::mtl::kGfx12MaxColorTargets; ++s) {
+        if ((colorFetch & (1u << s)) != 0u) {
+            const uint32_t phys = gm::native::color_map_get(binding, s);
+            if (phys < gm::native::mtl::kGfx12MaxColorTargets) physMask |= (1u << phys);
+        }
+    }
+    return physMask;
+}
+
+inline bool texture_needs_host_visibility(GarnetNativeTexture *tex) {
+    return tex && ([tex gmHasIoSurface] || [tex storageMode] != MTLStorageModePrivate ||
+                   [tex gmIsRepitchedShadow]);
+}
+
+template <typename ColorArray>
+inline bool pass_needs_host_visibility(const ColorArray &colors,
+                                       GarnetNativeTexture *depthTex,
+                                       GarnetNativeTexture *stencilTex,
+                                       GarnetNativeBuffer *visBuf,
+                                       bool hasTimestamps) {
+    if (visBuf != nil || hasTimestamps ||
+        texture_needs_host_visibility(depthTex) ||
+        texture_needs_host_visibility(stencilTex)) {
+        return true;
+    }
+    for (const auto &ct : colors) {
+        if (!ct.enabled) continue;
+        if (texture_needs_host_visibility(ct.texture) ||
+            (ct.needsResolve && texture_needs_host_visibility(ct.resolveTexture))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void sync_sampled_render_surfaces(
+    const RenderEncoderPools &pools,
+    const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
+    bool &ioAccelNeedsGl2Inv) {
+    InlinePtrDedupSet<GarnetNativeTexture, 16u> syncedRoots;
+    auto syncSlice = [&](gm::native::RenderSliceRange rng) {
+        const uint32_t tc = pools.texPool.slice_count(rng);
+        const auto *tp = pools.texPool.slice_data(rng);
+        for (uint32_t ti = 0u; ti < tc; ++ti) {
+            GarnetNativeTexture *stex = tp[ti].second;
+            if (!stex) continue;
+            GarnetNativeTexture *root = [stex gmRootTexture] ?: stex;
+            if (!syncedRoots.insert(root)) continue;
+            if ([stex gmHasIoSurface]) {
+                if (submitCtx.on_iosurface_use) submitCtx.on_iosurface_use(stex, false);
+                [stex gmBeginIoSurfaceUse:NO overwrite:NO];
+                if ([stex gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
+            }
+            if ([stex gmIsRepitchedShadow]) [stex gmSyncFromParentBuffer];
+        }
+    };
+    for (const auto &rd : pools.draws) {
+        syncSlice(rd.vsTextures);
+        syncSlice(rd.fsTextures);
+        syncSlice(rd.objTextures);
+    }
+}
+
+} /* namespace gm::native::render_detail */
+
 #endif
