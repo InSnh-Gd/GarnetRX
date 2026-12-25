@@ -17,7 +17,7 @@
 namespace {
 
 uint64_t gSleepCalls = 0ull;
-uint64_t gSleepTotalMs = 0ull;
+[[maybe_unused]] uint64_t gSleepTotalMs = 0ull;
 void (*gOnSleepHook)(void *ctx, uint64_t callIndex) = nullptr;
 void *gOnSleepCtx = nullptr;
 

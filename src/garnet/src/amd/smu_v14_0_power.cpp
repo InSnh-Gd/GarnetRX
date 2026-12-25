@@ -367,10 +367,10 @@ void gfxoff_destroy_timer() {}
 // ---- Activity-driven GFXCLK Idle-DPM governor state ----
 DeviceContext *gIdleDpmDev       = nullptr;
 SMUContext    *gIdleDpmSmu       = nullptr;
-IdleDpmBusyFn  gIdleDpmBusyFn    = nullptr;
-void          *gIdleDpmBusyCtx   = nullptr;
-IdleDpmBusyFn  gIdleDpmKcqBusyFn = nullptr;
-void          *gIdleDpmKcqBusyCtx = nullptr;
+[[maybe_unused]] IdleDpmBusyFn  gIdleDpmBusyFn    = nullptr;
+[[maybe_unused]] void          *gIdleDpmBusyCtx   = nullptr;
+[[maybe_unused]] IdleDpmBusyFn  gIdleDpmKcqBusyFn = nullptr;
+[[maybe_unused]] void          *gIdleDpmKcqBusyCtx = nullptr;
 
 volatile uint32_t gIdleDpmInLow         = 0u;
 volatile uint32_t gIdleDpmWantBoost     = 0u;
