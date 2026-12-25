@@ -2030,9 +2030,10 @@ static const void *gm_resource_root(id obj) {
     }
 
     /* Track same-CB IOSurface writers by (iosurface_id, plane) inline (0 heap allocs for <= 8).
-     * Store bridged const void * so SmallInlineVec's trivially-copyable static_assert holds under
-     * -fobjc-arc (every writer is retained by retainObj(tex) for the life of this CB). */
-    gm::native::SmallInlineVec<std::pair<uint64_t, const void *>, 8u> cbWrittenIoSurfaceByKey;
+     * Store bridged const void * in a trivial POD so SmallInlineVec's trivially-copyable
+     * static_assert holds under libc++ and -fobjc-arc (writers are retained by retainObj). */
+    struct IoSurfaceAliasEntry { uint64_t key; const void *tex; };
+    gm::native::SmallInlineVec<IoSurfaceAliasEntry, 8u> cbWrittenIoSurfaceByKey;
     auto syncIoSurfaceAlias = [&](GarnetNativeTexture *tex, bool isWrite) {
         if (!tex) return;
         const uint64_t key = [tex gmIoSurfaceAliasKey];
@@ -2040,11 +2041,11 @@ static const void *gm_resource_root(id obj) {
         GarnetNativeTexture *root = [tex gmRootTexture];
         size_t foundIdx = cbWrittenIoSurfaceByKey.size();
         for (size_t i = 0u; i < cbWrittenIoSurfaceByKey.size(); ++i) {
-            if (cbWrittenIoSurfaceByKey[i].first == key) { foundIdx = i; break; }
+            if (cbWrittenIoSurfaceByKey[i].key == key) { foundIdx = i; break; }
         }
         GarnetNativeTexture *prevWriter =
-            (foundIdx < cbWrittenIoSurfaceByKey.size() && cbWrittenIoSurfaceByKey[foundIdx].second)
-                ? (__bridge GarnetNativeTexture *)cbWrittenIoSurfaceByKey[foundIdx].second
+            (foundIdx < cbWrittenIoSurfaceByKey.size() && cbWrittenIoSurfaceByKey[foundIdx].tex)
+                ? (__bridge GarnetNativeTexture *)cbWrittenIoSurfaceByKey[foundIdx].tex
                 : nil;
         if (prevWriter && [prevWriter gmRootTexture] != root) {
             if (NSError *werr = flushPendingTicketsNow()) {
@@ -2059,11 +2060,11 @@ static const void *gm_resource_root(id obj) {
                     written.erase(wit);
                 }
             }
-            cbWrittenIoSurfaceByKey[foundIdx].second = nullptr;
+            cbWrittenIoSurfaceByKey[foundIdx].tex = nullptr;
         }
         if (isWrite) {
             const void *rawTex = (__bridge const void *)tex;
-            if (foundIdx < cbWrittenIoSurfaceByKey.size()) cbWrittenIoSurfaceByKey[foundIdx].second = rawTex;
+            if (foundIdx < cbWrittenIoSurfaceByKey.size()) cbWrittenIoSurfaceByKey[foundIdx].tex = rawTex;
             else cbWrittenIoSurfaceByKey.push_back({key, rawTex});
         }
     };

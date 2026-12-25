@@ -868,8 +868,8 @@ bool NativeSurfaceContext::build_sampler_descriptor(const NativeSamplerDesc &des
                                 : V_008F30_SQ_TEX_DEPTH_COMPARE_NEVER;
     ss.unnormalized_coords = desc.normalized_coords ? 0u : 1u;
     ss.cube_wrap = desc.cube_seams ? 0u : 1u;
-    ss.trunc_coord = (desc.min_filter == SamplerFilter::Nearest &&
-                      desc.mag_filter == SamplerFilter::Nearest) ? 1u : 0u;
+    ss.trunc_coord = (desc.min_filter == SamplerMinMagFilter::Nearest &&
+                      desc.mag_filter == SamplerMinMagFilter::Nearest) ? 1u : 0u;
     ss.filter_mode = static_cast<uint32_t>(desc.reduction_mode); /* blend, min, max */
     ss.mag_filter = map_xy_filter(desc.mag_filter, use_aniso);
     ss.min_filter = map_xy_filter(desc.min_filter, use_aniso);

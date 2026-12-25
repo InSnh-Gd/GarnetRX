@@ -48,6 +48,7 @@ NS_ASSUME_NONNULL_BEGIN
 #define GM_NATIVE_METAL_ERROR_DOMAIN_INTERNAL @"org.garnet.metal.native"
 
 @class GarnetNativeBuffer;
+@class GarnetNativeTexture;
 
 namespace gm::native {
 class NativeIsaDiskCache;
