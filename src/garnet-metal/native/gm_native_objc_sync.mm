@@ -199,7 +199,11 @@ struct ListenerEntry {
 }
 
 - (BOOL)gmSignalValue:(uint64_t)value error:(NSError * _Nullable * _Nullable)error {
+    std::vector<uint64_t> ready;
     {
+        /* Hold _kernelMutex across both kernel timeline signaling and _state.signal()
+         * (same lock order _kernelMutex -> _state.mutex_ as gmBindKernelTimeline:) so a
+         * concurrent lazy bind cannot snapshot an old _state.value() after signal returns. */
         std::lock_guard<std::mutex> lock(_kernelMutex);
         if (_kernelEvent.is_valid()) {
             std::string kerr;
@@ -211,19 +215,18 @@ struct ListenerEntry {
                 return NO;
             }
         }
-    }
-    std::vector<uint64_t> ready;
-    std::string err;
-    const auto st = _state.signal(value, ready, err);
-    if (st != gm::native::mtl::MtlStatus::Ok) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(
-                (st == gm::native::mtl::MtlStatus::InvalidArgument) ? 5 : 4,
-                [NSString stringWithUTF8String:err.c_str()]);
+        std::string err;
+        const auto st = _state.signal(value, ready, err);
+        if (st != gm::native::mtl::MtlStatus::Ok) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    (st == gm::native::mtl::MtlStatus::InvalidArgument) ? 5 : 4,
+                    [NSString stringWithUTF8String:err.c_str()]);
+            }
+            return NO;
         }
-        return NO;
+        [self gmAdvanceCachedSignaled:value];
     }
-    [self gmAdvanceCachedSignaled:value];
     [self gmDispatchListenerIDs:ready value:value];
     return YES;
 }
