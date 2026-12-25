@@ -176,33 +176,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
  * GarnetNativeRenderCommandEncoder
  * ------------------------------------------------------------------------- */
 
-namespace {
-/* Shared surfaces a pass writes. Any not published when the pass gives up are released. */
-struct IoSurfaceWrites {
-    std::vector<GarnetNativeTexture *> textures;
-    std::vector<GarnetNativeTexture *> repitchedShadows;
-    void begin(GarnetNativeTexture *tex, bool overwrite) {
-        if ([tex gmHasIoSurface]) {
-            [tex gmBeginIoSurfaceUse:YES overwrite:overwrite];
-            textures.push_back(tex);
-        }
-        if ([tex gmIsRepitchedShadow]) {
-            [tex gmBeginRepitchWrite:overwrite];
-            repitchedShadows.push_back(tex);
-        }
-    }
-    void publish() {
-        for (GarnetNativeTexture *tex : textures) [tex gmSyncToIoSurfaceWithError:nil];
-        for (GarnetNativeTexture *tex : repitchedShadows) [tex gmSyncToParentBuffer];
-        textures.clear();
-        repitchedShadows.clear();
-    }
-    ~IoSurfaceWrites() {
-        for (GarnetNativeTexture *tex : textures) [tex gmAbandonIoSurfaceWrite];
-        for (GarnetNativeTexture *tex : repitchedShadows) [tex gmAbandonRepitchWrite];
-    }
-};
-} // namespace
+using gm::native::render_detail::IoSurfaceWrites;
 
 @implementation GarnetNativeRenderCommandEncoder
 
@@ -1102,7 +1076,10 @@ struct IoSurfaceWrites {
             5, @"useResource requires a compatible device resource")];
         return;
     }
-    if ([resource isKindOfClass:[GarnetNativeTexture class]] && [(GarnetNativeTexture *)resource gmHasIoSurface]) {
+    if ([resource isKindOfClass:[GarnetNativeBuffer class]] && _pools) {
+        gm::native::render_detail::record_used_buffer(
+            *_pools, (GarnetNativeBuffer *)resource, (usage & MTLResourceUsageWrite) != 0u);
+    } else if ([resource isKindOfClass:[GarnetNativeTexture class]] && [(GarnetNativeTexture *)resource gmHasIoSurface]) {
         const bool isWrite = (usage & MTLResourceUsageWrite) != 0u;
         if (_pools) gm::native::render_detail::record_used_iosurface_texture(*_pools, (GarnetNativeTexture *)resource, isWrite);
         if (isWrite) [_cmdBuf gmMarkIoSurfaceWrite];
@@ -2014,6 +1991,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     const uint32_t rtArrayLen = _rtArrayLen;
     auto pools = std::move(_pools);
     auto updateFences = std::move(_pendingUpdateFences);
+    const bool writesIoAccelVram = gm::native::render_detail::pass_writes_ioaccel_vram(colors, pools.get());
     for (const auto &ct : colors) {
         if (ct.enabled && ([ct.texture gmHasIoSurface] || [ct.resolveTexture gmHasIoSurface])) {
             [_cmdBuf gmMarkIoSurfaceWrite];
@@ -2130,14 +2108,15 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                 targetW, targetH);
         };
         IoSurfaceWrites surfaceWrites;
+        std::vector<gm::native::NativeTimelineSubmitWait> extraIoSurfaceWaits;
         for (const auto &ct : colors) {
             if (!ct.enabled) continue;
             if (submitCtx.on_iosurface_use && [ct.texture gmHasIoSurface]) submitCtx.on_iosurface_use(ct.texture, true);
-            surfaceWrites.begin(ct.texture, clearsWhole(ct));
+            surfaceWrites.begin(ct.texture, clearsWhole(ct), &extraIoSurfaceWaits, &submitCtx.on_iosurface_fence);
             if (ct.needsResolve) {
                 if (submitCtx.on_iosurface_use && [ct.resolveTexture gmHasIoSurface])
                     submitCtx.on_iosurface_use(ct.resolveTexture, true);
-                surfaceWrites.begin(ct.resolveTexture, !areaLimited);
+                surfaceWrites.begin(ct.resolveTexture, !areaLimited, &extraIoSurfaceWaits, &submitCtx.on_iosurface_fence);
             }
         }
 
@@ -2294,23 +2273,32 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                                                       static_cast<unsigned>(ws)]);
                 }
             }
+            for (const auto &kw : extraIoSurfaceWaits) {
+                if (kw.event) (void)kw.event->wait(kw.value, 10000000000ull, nullptr);
+            }
             surfaceWrites.publish();
             return nil;
         }
 
-        /* Bring sampled shared surfaces up to date outside gfxMutex and collect PAGEON_DONE -> GL2_INV propagation before encoding the GFX IB. */
-        bool ioAccelNeedsGl2Inv = false;
+        /* Bring sampled shared surfaces and Managed dual-copy buffers up to date outside gfxMutex
+         * and collect GL2_INV propagation before encoding the GFX IB. */
+        bool ioAccelNeedsGl2Inv = submitCtx.managed_needs_gl2_inv;
         for (const auto &ct : colors) {
             if (ct.enabled && [ct.texture gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
             if (ct.enabled && ct.needsResolve && [ct.resolveTexture gmConsumeIoAccelNeedsGl2Inv])
                 ioAccelNeedsGl2Inv = true;
         }
         gm::native::render_detail::sync_sampled_render_surfaces(*pools, submitCtx, ioAccelNeedsGl2Inv,
+            extraIoSurfaceWaits,
             [&](GarnetNativeTexture *wt) {
                 const bool dup = std::any_of(surfaceWrites.textures.begin(), surfaceWrites.textures.end(),
                     [wt](GarnetNativeTexture *t) { return ([t gmRootTexture] ?: t) == wt; });
-                if (!dup) surfaceWrites.begin(wt, false);
+                if (!dup) surfaceWrites.begin(wt, false, &extraIoSurfaceWaits, &submitCtx.on_iosurface_fence);
             });
+        if (NSError *merr = gm::native::render_detail::sync_render_managed_buffers(
+                *pools, colors, depthTex, stencilTex, ioAccelNeedsGl2Inv)) {
+            return merr;
+        }
 
         /* 2. Ensure NativeGfxRunner is live and acquire an isolated RenderStageArena lease. */
         std::lock_guard<std::mutex> gfxLock(core->gfxMutex);
@@ -3295,6 +3283,13 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         if (!batchSpec.subpasses.empty() || !batchSpec.start_timestamps.empty() ||
             !batchSpec.end_timestamps.empty()) {
             batchSpec.waits = submitCtx.timeline_waits;
+            for (const auto &ew : extraIoSurfaceWaits) {
+                if (submitCtx.allow_async_render && batchSpec.waits.size() < gm::native::kTimelineMaxDeps) {
+                    batchSpec.waits.push_back(ew);
+                } else if (ew.event) {
+                    (void)ew.event->wait(ew.value, 10000000000ull, nullptr);
+                }
+            }
             batchSpec.signals = submitCtx.timeline_signals;
             gm::native::flush_write_combined_store_fence();
 
@@ -3308,6 +3303,15 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     }
                     submitOut.retirement_unconfirmed = res.retirement_unconfirmed;
                     submitOut.signal_committed = (res.ok && !batchSpec.signals.empty());
+                    std::vector<GarnetNativeTexture *> ioSyncTextures;
+                    gm::native::render_detail::publish_ioaccel_writes_at_submit(
+                        surfaceWrites.textures,
+                        submitCtx.publish_syncobj_handle,
+                        submitCtx.publish_fence_value,
+                        submitOut.signal_committed,
+                        ioSyncTextures,
+                        submitOut.has_unpublished_iosurface_write);
+                    const std::vector<GarnetNativeTexture *> repitchedSyncTextures = surfaceWrites.repitchedShadows;
                     for (const auto &s : allSamples) {
                         if (s.sampleBuffer) {
                             submitOut.retained_objects.push_back(s.sampleBuffer);
@@ -3320,8 +3324,6 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
 
                     /* Retain every ObjC resource referenced by this in-flight render pass
                      * until gmFinishWithError: confirms GPU retirement. */
-                    const std::vector<GarnetNativeTexture *> ioSyncTextures = surfaceWrites.textures;
-                    const std::vector<GarnetNativeTexture *> repitchedSyncTextures = surfaceWrites.repitchedShadows;
                     for (const auto &ct : colors) {
                         if (!ct.enabled) continue;
                         if (ct.texture) {
@@ -3419,7 +3421,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         surfaceWrites.publish();
         return nil;
-    } hasTaskDraws:(hasTaskDraws ? YES : NO)];
+    } hasTaskDraws:(hasTaskDraws ? YES : NO) writesIoAccelVram:(writesIoAccelVram ? YES : NO)];
 
     if (occState) {
         if (NSError *failure = resolve_occlusion(_cmdBuf, *core, *occState, visibility))

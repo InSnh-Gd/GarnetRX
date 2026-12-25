@@ -676,6 +676,8 @@ struct IoAccelVramSurfaceState {
     uint32_t    iosurface_id        = 0u;
     uint32_t    ioaccel_resource_id = 0u;
     uint32_t    synced_seed         = 0u;
+    uint64_t    last_fence_token    = 0ull;
+    uint64_t    last_fence_value    = 0ull;
     uint8_t     swizzle_mode        = kAddr3Linear;
     bool        dcc_enabled         = false;
     DccMaxBlock dcc_max_block       = DccMaxBlock::Block256B;
@@ -700,9 +702,22 @@ struct IoAccelVramSurfaceState {
                (caller_will_gpu_write ? kIoAccelSyncFlagForWrite : 0u);
     }
 
-    inline void apply_sync_seed_result(uint32_t out_flags, uint32_t out_synced_seed) {
+    inline bool apply_sync_seed_result(uint32_t out_flags,
+                                       uint32_t out_synced_seed,
+                                       uint64_t out_fence_token = 0ull,
+                                       uint64_t out_fence_value = 0ull) {
+        const bool did_pageon = (out_flags & kIoAccelSyncOutPageonDone) != 0u;
+        const bool seed_changed = (out_synced_seed != synced_seed);
+        const bool new_fence = (out_fence_token != 0ull && out_fence_value != 0ull &&
+                                (out_fence_token != last_fence_token ||
+                                 out_fence_value != last_fence_value));
+        const bool external_write = did_pageon || seed_changed || new_fence;
         synced_seed = out_synced_seed;
-        if ((out_flags & kIoAccelSyncOutPageonDone) != 0u) {
+        if (out_fence_token != 0ull && out_fence_value != 0ull) {
+            last_fence_token = out_fence_token;
+            last_fence_value = out_fence_value;
+        }
+        if (external_write) {
             needs_gl2_inv = true;
         }
         if ((out_flags & kIoAccelSyncOutVramValid) != 0u) {
@@ -712,6 +727,7 @@ struct IoAccelVramSurfaceState {
             gpu_dirty = true;
             retired_for_cpu = false;
         }
+        return external_write;
     }
 
     inline bool consume_gl2_inv() {
@@ -726,8 +742,14 @@ struct IoAccelVramSurfaceState {
         vram_valid = true;
     }
 
-    inline void apply_publish_write_ok(uint32_t new_seed) {
+    inline void apply_publish_write_ok(uint32_t new_seed,
+                                       uint64_t fence_token = 0ull,
+                                       uint64_t fence_value = 0ull) {
         synced_seed = new_seed;
+        if (fence_token != 0ull && fence_value != 0ull) {
+            last_fence_token = fence_token;
+            last_fence_value = fence_value;
+        }
         gpu_dirty = false;
         vram_valid = true;
     }
@@ -741,6 +763,14 @@ struct IoAccelVramSurfaceState {
         retired_for_cpu = true;
     }
 };
+
+/* Keep scheduled handlers non-blocking when every written IOSurface on the CB is ioaccel_vram
+ * and succeeded submit-time PUBLISH_WRITE with a kernel timeline syncobj; defer to retire only
+ * for non-ioaccel_vram (host_import / CPU-mirror) or unpublished writes. */
+inline constexpr bool should_defer_scheduled_until_retire(bool has_unpublished_iosurface_write,
+                                                          bool has_pending_retire_iosurface_writes) {
+    return has_unpublished_iosurface_write || has_pending_retire_iosurface_writes;
+}
 
 /* Validate kernel-returned ioaccel_vram BO size and linear vram_pitch before mapping
  * or writing _surfaceLayout / _linearLayout. Fails closed to prevent GFX12 UTCL2

@@ -93,6 +93,36 @@ inline std::vector<Spec> row_copies(const MemRegion &src, const MemRegion &dst, 
     return ops;
 }
 
+/* Linear temporary staging layout for overlapping same-subresource texture->texture copies. */
+struct OverlapSelfBlitPlan {
+    uint64_t row_pitch   = 0ull;
+    uint64_t slice_pitch = 0ull;
+    uint64_t total_bytes = 0ull;
+};
+
+inline bool plan_overlap_self_blit_staging(const Extent &e, uint32_t bpe, OverlapSelfBlitPlan &out) {
+    out = {};
+    if (e.width == 0u || e.height == 0u || e.depth == 0u || bpe == 0u || bpe > 64u) {
+        return false;
+    }
+    const uint64_t raw_row = static_cast<uint64_t>(e.width) * static_cast<uint64_t>(bpe);
+    if (raw_row == 0ull || raw_row > (1ull << 30u)) {
+        return false;
+    }
+    const uint64_t row_pitch = (raw_row + 255ull) & ~255ull;
+    if (row_pitch < raw_row || e.height > (1ull << 30u) / row_pitch) {
+        return false;
+    }
+    const uint64_t slice_pitch = row_pitch * static_cast<uint64_t>(e.height);
+    if (slice_pitch == 0ull || e.depth > (1ull << 30u) / slice_pitch) {
+        return false;
+    }
+    out.row_pitch = row_pitch;
+    out.slice_pitch = slice_pitch;
+    out.total_bytes = slice_pitch * static_cast<uint64_t>(e.depth);
+    return out.total_bytes > 0ull;
+}
+
 } // namespace gm::native::copy
 
 #endif

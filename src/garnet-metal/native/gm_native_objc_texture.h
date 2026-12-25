@@ -20,8 +20,10 @@
 #include "gm_native_objc_objects.h"
 #include "gm_native_surface.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace gm::native::mtl {
 struct SparseResource;
@@ -161,7 +163,15 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmSyncIoAccelSeedWithSkipPageon:(BOOL)skipPageon
                                forWrite:(BOOL)forWrite
                                   error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmSyncIoAccelSeedWithSkipPageon:(BOOL)skipPageon
+                               forWrite:(BOOL)forWrite
+                          outFenceToken:(uint64_t * _Nullable)outFenceToken
+                          outFenceValue:(uint64_t * _Nullable)outFenceValue
+                                  error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmPublishIoAccelWriteWithError:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmPublishIoAccelWriteWithSyncobj:(uint32_t)syncobjHandle
+                              fenceValue:(uint64_t)fenceValue
+                                   error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmHasHiZ;
 - (uint64_t)gmHiZGpuVA;
 - (uint64_t)gmHiZMetadataVA;
@@ -189,6 +199,10 @@ __attribute__((visibility("hidden")))
 /* Call when a GPU access is about to be submitted: picks up CPU changes to the surface unless an
  * earlier GPU write is still pending. Each write needs one gmSyncToIoSurface or gmAbandonIoSurfaceWrite. */
 - (void)gmBeginIoSurfaceUse:(BOOL)write overwrite:(BOOL)overwrite;
+- (void)gmBeginIoSurfaceUse:(BOOL)write
+                  overwrite:(BOOL)overwrite
+              outFenceToken:(uint64_t * _Nullable)outFenceToken
+              outFenceValue:(uint64_t * _Nullable)outFenceValue;
 - (void)gmAbandonIoSurfaceWrite;
 - (BOOL)gmSyncFromIoSurfaceWithError:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmSyncToIoSurfaceWithError:(NSError * _Nullable * _Nullable)error;
@@ -294,5 +308,25 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
 } // namespace gm::native::mtl
 
 NS_ASSUME_NONNULL_END
+
+namespace gm::native::mtl {
+
+inline void publish_compute_ioaccel_writes(
+    const std::vector<GarnetNativeTexture *> &batchWrittenIoAccel,
+    gm::native::NativeTimelineEvent * _Nullable queueTl,
+    uint64_t computeTlSig,
+    std::vector<GarnetNativeTexture *> &pendingWriteSyncTextures) {
+    if (batchWrittenIoAccel.empty() || computeTlSig == 0ull || !queueTl) return;
+    const uint32_t pubKh = queueTl->kernel_handle();
+    if (pubKh == 0u) return;
+    for (GarnetNativeTexture *tex : batchWrittenIoAccel) {
+        if (tex && [tex gmPublishIoAccelWriteWithSyncobj:pubKh fenceValue:computeTlSig error:nil]) {
+            auto wit = std::find(pendingWriteSyncTextures.begin(), pendingWriteSyncTextures.end(), tex);
+            if (wit != pendingWriteSyncTextures.end()) pendingWriteSyncTextures.erase(wit);
+        }
+    }
+}
+
+} // namespace gm::native::mtl
 
 #endif /* GARNET_METAL_NATIVE_GM_NATIVE_OBJC_TEXTURE_H */

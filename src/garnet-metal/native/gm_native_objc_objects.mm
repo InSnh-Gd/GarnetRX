@@ -1201,10 +1201,17 @@ static bool probe_host_range_readonly(const void *ptr,
     return _managedState.dual_copy_enabled ? YES : NO;
 }
 
+- (BOOL)gmConsumeManagedNeedsGl2Inv {
+    std::lock_guard<std::mutex> lock(_managedMu);
+    return _managedState.consume_gl2_inv() ? YES : NO;
+}
+
 - (BOOL)gmSyncManagedUploadIfNeeded:(NSError * _Nullable * _Nullable)error {
     if (error) *error = nil;
     uint64_t off = 0ull, len = 0ull;
     uint64_t srcBase = 0ull, dstBase = 0ull;
+    void *shadowCpu = nullptr;
+    void *vramCpu = nullptr;
     {
         std::lock_guard<std::mutex> lock(_managedMu);
         if (!_managedState.consume_upload_span(off, len)) {
@@ -1212,6 +1219,8 @@ static bool probe_host_range_readonly(const void *ptr,
         }
         srcBase = _bo.gpu_va;
         dstBase = _vramBo.gpu_va;
+        shadowCpu = _bo.cpu;
+        vramCpu = _vramBo.cpu;
     }
     if (!_core || srcBase == 0ull || dstBase == 0ull || len == 0ull) {
         std::lock_guard<std::mutex> lock(_managedMu);
@@ -1220,6 +1229,17 @@ static bool probe_host_range_readonly(const void *ptr,
             *error = gm::native::mtl::make_native_objc_error(4, @"Managed SDMA upload invalid backing");
         }
         return NO;
+    }
+    /* Full-BAR WC BAR0 fast path for small dirty spans (<= 64 KiB): avoids synchronous
+     * kernel SDMA round-trip while still flagging GL2_INV for the next GPU consumer. */
+    if (gm::native::managed_wants_wc_fast_upload(len, shadowCpu != nullptr, vramCpu != nullptr)) {
+        std::memcpy(static_cast<uint8_t *>(vramCpu) + off,
+                    static_cast<const uint8_t *>(shadowCpu) + off,
+                    static_cast<size_t>(len));
+        gm::native::flush_write_combined_store_fence();
+        std::lock_guard<std::mutex> lock(_managedMu);
+        _managedState.mark_upload_completed();
+        return YES;
     }
     gm::native::NativeComputeRunner::NativeSdmaCopySpec cp{};
     cp.src_va = srcBase + off;
@@ -1238,9 +1258,9 @@ static bool probe_host_range_readonly(const void *ptr,
         }
         sr = _core->runner->run_sdma_copies({cp});
     }
-    if (!sr.ok && _bo.cpu && _vramBo.cpu) {
-        std::memcpy(static_cast<uint8_t *>(_vramBo.cpu) + off,
-                    static_cast<const uint8_t *>(_bo.cpu) + off,
+    if (!sr.ok && shadowCpu && vramCpu) {
+        std::memcpy(static_cast<uint8_t *>(vramCpu) + off,
+                    static_cast<const uint8_t *>(shadowCpu) + off,
                     static_cast<size_t>(len));
         gm::native::flush_write_combined_store_fence();
         sr.ok = true;
@@ -1252,8 +1272,13 @@ static bool probe_host_range_readonly(const void *ptr,
             *error = gm::native::mtl::make_native_objc_error(
                 4, [NSString stringWithFormat:@"Managed SDMA upload failed: %s", sr.error.c_str()]);
         }
+        return NO;
     }
-    return sr.ok ? YES : NO;
+    {
+        std::lock_guard<std::mutex> lock(_managedMu);
+        _managedState.mark_upload_completed();
+    }
+    return YES;
 }
 
 - (void)gmMarkManagedGpuWritten {
@@ -1331,6 +1356,15 @@ static bool probe_host_range_readonly(const void *ptr,
         return nil;
     }
     gm::native::NativeBuffer viewBO = _bo;
+    {
+        std::lock_guard<std::mutex> lock(_managedMu);
+        if (_managedState.dual_copy_enabled) {
+            _managedState.pin_bda(gm::native::BdaPinSite::HeapOrAliased);
+            if (_managedState.vram_resident && _vramBo.gpu_va != 0ull) {
+                viewBO = _vramBo;
+            }
+        }
+    }
     viewBO.size = static_cast<uint64_t>(_logicalLength);
     return [[GarnetNativeTexture alloc] initWithBuffer:self
                                                   core:_core

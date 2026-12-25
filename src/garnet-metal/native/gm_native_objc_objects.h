@@ -200,15 +200,20 @@ struct GarnetDeviceCore {
 
 struct RenderPassSubmitCtx {
     bool allow_async_render = false;
+    bool managed_needs_gl2_inv = false;
+    uint32_t publish_syncobj_handle = 0u;
+    uint64_t publish_fence_value = 0ull;
     std::vector<gm::native::NativeTimelineSubmitWait> timeline_waits;
     std::vector<gm::native::NativeTimelineSubmitSignal> timeline_signals;
     std::function<void(GarnetNativeTexture *, bool)> on_iosurface_use;
+    std::function<void(uint64_t, uint64_t, std::vector<gm::native::NativeTimelineSubmitWait> &)> on_iosurface_fence;
 };
 
 struct RenderPassSubmitOut {
     gm::native::PendingGpuTicket ticket{};
     bool signal_committed = false;
     bool retirement_unconfirmed = false;
+    bool has_unpublished_iosurface_write = false;
     std::vector<id> retained_objects;
     void (^post_retire_block)(BOOL confirmed) = nil;
 };
@@ -304,6 +309,7 @@ __attribute__((visibility("hidden")))
 - (void)gmPinManagedBda:(gm::native::BdaPinSite)site;
 - (BOOL)gmIsManagedDualCopy;
 - (BOOL)gmSyncManagedUploadIfNeeded:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmConsumeManagedNeedsGl2Inv;
 - (void)gmMarkManagedGpuWritten;
 - (BOOL)gmSyncManagedReadbackIfNeeded:(NSError * _Nullable * _Nullable)error;
 
@@ -561,6 +567,10 @@ __attribute__((visibility("hidden")))
 - (void)gmAppendRenderPassBatch:(NSError * _Nullable (^)(const gm::native::mtl::RenderPassSubmitCtx &,
                                                            gm::native::mtl::RenderPassSubmitOut &))block
                    hasTaskDraws:(BOOL)hasTaskDraws;
+- (void)gmAppendRenderPassBatch:(NSError * _Nullable (^)(const gm::native::mtl::RenderPassSubmitCtx &,
+                                                           gm::native::mtl::RenderPassSubmitOut &))block
+                   hasTaskDraws:(BOOL)hasTaskDraws
+              writesIoAccelVram:(BOOL)writesIoAccelVram;
 - (void)gmAppendAsyncWorkBatch:(NSError * _Nullable (^)(gm::native::mtl::RenderPassSubmitOut &))block;
 /* Work the block submits to the compute ring without waiting; `surfaces` are the
  * textures it reads or writes (true), prepared and retired as for a dispatch. */

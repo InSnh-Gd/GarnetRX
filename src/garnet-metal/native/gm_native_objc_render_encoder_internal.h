@@ -20,6 +20,7 @@
 #include "gm_native_render_arena.h"
 
 #include <array>
+#include <functional>
 #include <vector>
 
 @class GarnetNativeIndirectCommandBuffer;
@@ -142,9 +143,11 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
         scratchMainDraws.reserve(1024u);
         batchSpec.subpasses.reserve(8u);
         usedIoSurfaceTextures.reserve(16u);
+        usedBuffers.reserve(16u);
     }
 
     std::vector<std::pair<GarnetNativeTexture *, bool>> usedIoSurfaceTextures;
+    std::vector<std::pair<GarnetNativeBuffer *, bool>> usedBuffers;
 
     void clear_keep_capacity() {
         draws.clear();
@@ -155,6 +158,7 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
         scPool.clear();
         scratchMainDraws.clear();
         usedIoSurfaceTextures.clear();
+        usedBuffers.clear();
         for (auto &sp : batchSpec.subpasses) {
             sp.draws.clear();
             sp.color_targets.clear();
@@ -352,11 +356,96 @@ inline void record_used_iosurface_texture(
     pools.usedIoSurfaceTextures.emplace_back(root, isWrite);
 }
 
+inline void record_used_buffer(
+    RenderEncoderPools &pools,
+    GarnetNativeBuffer *buf,
+    bool isWrite) {
+    if (!buf) return;
+    for (auto &entry : pools.usedBuffers) {
+        if (entry.first == buf) {
+            entry.second = entry.second || isWrite;
+            return;
+        }
+    }
+    pools.usedBuffers.emplace_back(buf, isWrite);
+}
+
+/* Shared surfaces a render pass writes. Any not published when the pass gives up are released. */
+struct IoSurfaceWrites {
+    std::vector<GarnetNativeTexture *> textures;
+    std::vector<GarnetNativeTexture *> repitchedShadows;
+    void begin(GarnetNativeTexture *tex,
+               bool overwrite,
+               std::vector<gm::native::NativeTimelineSubmitWait> *extraWaits = nullptr,
+               const std::function<void(uint64_t, uint64_t, std::vector<gm::native::NativeTimelineSubmitWait> &)> *onFence = nullptr) {
+        if ([tex gmHasIoSurface]) {
+            uint64_t ftok = 0ull, fval = 0ull;
+            [tex gmBeginIoSurfaceUse:YES overwrite:overwrite outFenceToken:&ftok outFenceValue:&fval];
+            if (ftok != 0ull && fval != 0ull && extraWaits && onFence && *onFence) {
+                (*onFence)(ftok, fval, *extraWaits);
+            }
+            textures.push_back(tex);
+        }
+        if ([tex gmIsRepitchedShadow]) {
+            [tex gmBeginRepitchWrite:overwrite];
+            repitchedShadows.push_back(tex);
+        }
+    }
+    void publish() {
+        for (GarnetNativeTexture *tex : textures) [tex gmSyncToIoSurfaceWithError:nil];
+        for (GarnetNativeTexture *tex : repitchedShadows) [tex gmSyncToParentBuffer];
+        textures.clear();
+        repitchedShadows.clear();
+    }
+    ~IoSurfaceWrites() {
+        for (GarnetNativeTexture *tex : textures) [tex gmAbandonIoSurfaceWrite];
+        for (GarnetNativeTexture *tex : repitchedShadows) [tex gmAbandonRepitchWrite];
+    }
+};
+
+inline bool pass_writes_ioaccel_vram(
+    const std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> &colors,
+    const RenderEncoderPools *pools) {
+    for (const auto &ct : colors) {
+        if (!ct.enabled) continue;
+        if (ct.texture && [ct.texture gmIsIoAccelVram]) return true;
+        if (ct.needsResolve && ct.resolveTexture && [ct.resolveTexture gmIsIoAccelVram]) return true;
+    }
+    if (pools) {
+        for (const auto &u : pools->usedIoSurfaceTextures) {
+            if (u.second && u.first && [u.first gmIsIoAccelVram]) return true;
+        }
+    }
+    return false;
+}
+
+inline void publish_ioaccel_writes_at_submit(
+    const std::vector<GarnetNativeTexture *> &allIoSyncTextures,
+    uint32_t syncobjHandle,
+    uint64_t fenceValue,
+    bool submitSucceededWithSignal,
+    std::vector<GarnetNativeTexture *> &outRetireIoSyncTextures,
+    bool &outHasUnpublishedWrite) {
+    outRetireIoSyncTextures.clear();
+    outHasUnpublishedWrite = false;
+    for (GarnetNativeTexture *tex : allIoSyncTextures) {
+        if (!tex) continue;
+        if (submitSucceededWithSignal && syncobjHandle != 0u && fenceValue != 0ull &&
+            [tex gmIsIoAccelVram] &&
+            [tex gmPublishIoAccelWriteWithSyncobj:syncobjHandle fenceValue:fenceValue error:nil]) {
+            continue;
+        }
+        outRetireIoSyncTextures.push_back(tex);
+        outHasUnpublishedWrite = true;
+    }
+}
+
 template <typename WriteBeginFn>
 inline void sync_sampled_render_surfaces(
     const RenderEncoderPools &pools,
     const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
     bool &ioAccelNeedsGl2Inv,
+    std::vector<gm::native::NativeTimelineSubmitWait> &extraWaits,
     WriteBeginFn &&onWrite) {
     InlinePtrDedupSet<16u> syncedRoots;
     for (const auto &u : pools.usedIoSurfaceTextures) {
@@ -369,7 +458,11 @@ inline void sync_sampled_render_surfaces(
         if (isWrite) {
             onWrite(root);
         } else {
-            [utex gmBeginIoSurfaceUse:NO overwrite:NO];
+            uint64_t ftok = 0ull, fval = 0ull;
+            [utex gmBeginIoSurfaceUse:NO overwrite:NO outFenceToken:&ftok outFenceValue:&fval];
+            if (ftok != 0ull && fval != 0ull && submitCtx.on_iosurface_fence) {
+                submitCtx.on_iosurface_fence(ftok, fval, extraWaits);
+            }
         }
         if ([root gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
     }
@@ -383,7 +476,11 @@ inline void sync_sampled_render_surfaces(
             if (!syncedRoots.insert((__bridge const void *)root)) continue;
             if ([stex gmHasIoSurface]) {
                 if (submitCtx.on_iosurface_use) submitCtx.on_iosurface_use(stex, false);
-                [stex gmBeginIoSurfaceUse:NO overwrite:NO];
+                uint64_t ftok = 0ull, fval = 0ull;
+                [stex gmBeginIoSurfaceUse:NO overwrite:NO outFenceToken:&ftok outFenceValue:&fval];
+                if (ftok != 0ull && fval != 0ull && submitCtx.on_iosurface_fence) {
+                    submitCtx.on_iosurface_fence(ftok, fval, extraWaits);
+                }
                 if ([stex gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
             }
             if ([stex gmIsRepitchedShadow]) [stex gmSyncFromParentBuffer];
@@ -394,6 +491,75 @@ inline void sync_sampled_render_surfaces(
         syncSlice(rd.fsTextures);
         syncSlice(rd.objTextures);
     }
+}
+
+/* Upload all Managed dual-copy buffers referenced by this RenderPass strictly after
+ * didModifyRange: and before GFX submission, propagating GL2_INV to batchSpec. */
+inline NSError * _Nullable sync_render_managed_buffers(
+    const RenderEncoderPools &pools,
+    const std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> &colors,
+    GarnetNativeTexture *depthTex,
+    GarnetNativeTexture *stencilTex,
+    bool &ioAccelNeedsGl2Inv) {
+    auto syncBuf = [&](GarnetNativeBuffer *mbuf, bool markGpuWritten) -> NSError * {
+        if (!mbuf || ![mbuf gmIsManagedDualCopy]) return nil;
+        NSError *upErr = nil;
+        if (![mbuf gmSyncManagedUploadIfNeeded:&upErr]) {
+            return upErr ?: gm::native::mtl::make_native_objc_error(
+                4, @"Managed dual-copy render upload failed");
+        }
+        if ([mbuf gmConsumeManagedNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
+        if (markGpuWritten && ![mbuf gmIsReadOnly]) {
+            [mbuf gmMarkManagedGpuWritten];
+        }
+        return nil;
+    };
+    auto syncTexParent = [&](GarnetNativeTexture *tex, bool markGpuWritten) -> NSError * {
+        if (!tex) return nil;
+        GarnetNativeTexture *root = [tex gmRootTexture] ?: tex;
+        id parent = root.buffer;
+        if (parent && [parent isKindOfClass:[GarnetNativeBuffer class]]) {
+            return syncBuf(static_cast<GarnetNativeBuffer *>(parent), markGpuWritten);
+        }
+        return nil;
+    };
+    for (const auto &ub : pools.usedBuffers) {
+        if (NSError *e = syncBuf(ub.first, ub.second)) return e;
+    }
+    for (const auto &ct : colors) {
+        if (!ct.enabled) continue;
+        if (NSError *e = syncTexParent(ct.texture, true)) return e;
+        if (ct.needsResolve) {
+            if (NSError *e = syncTexParent(ct.resolveTexture, true)) return e;
+        }
+    }
+    if (NSError *e = syncTexParent(depthTex, true)) return e;
+    if (NSError *e = syncTexParent(stencilTex, true)) return e;
+    for (const auto &rd : pools.draws) {
+        const uint32_t bc = pools.bufPool.slice_count(rd.retainedBuffers);
+        const auto *bp = pools.bufPool.slice_data(rd.retainedBuffers);
+        const bool leadReadOnly = (rd.call.kind == gm::native::NativeGfxDrawKind::Indexed ||
+                                   rd.call.kind == gm::native::NativeGfxDrawKind::Indirect ||
+                                   rd.call.kind == gm::native::NativeGfxDrawKind::IndexedIndirect ||
+                                   rd.call.kind == gm::native::NativeGfxDrawKind::MeshIndirect);
+        const bool tailReadOnly = (rd.call.kind == gm::native::NativeGfxDrawKind::IndexedIndirect);
+        for (uint32_t i = 0u; i < bc; ++i) {
+            const bool isRoExtra = (leadReadOnly && i == 0u) || (tailReadOnly && i + 1u == bc);
+            if (NSError *e = syncBuf(bp[i], !isRoExtra)) return e;
+        }
+        auto syncTexSlice = [&](gm::native::RenderSliceRange rng) -> NSError * {
+            const uint32_t tc = pools.texPool.slice_count(rng);
+            const auto *tp = pools.texPool.slice_data(rng);
+            for (uint32_t ti = 0u; ti < tc; ++ti) {
+                if (NSError *e = syncTexParent(tp[ti].second, false)) return e;
+            }
+            return nil;
+        };
+        if (NSError *e = syncTexSlice(rd.vsTextures)) return e;
+        if (NSError *e = syncTexSlice(rd.fsTextures)) return e;
+        if (NSError *e = syncTexSlice(rd.objTextures)) return e;
+    }
+    return nil;
 }
 
 } /* namespace gm::native::render_detail */

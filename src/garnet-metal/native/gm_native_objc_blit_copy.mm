@@ -194,16 +194,13 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
         return;
     }
     const auto apart = [](NSUInteger a, NSUInteger b, NSUInteger n) { return a + n <= b || b + n <= a; };
-    if ([src gmRootTexture] == [dst gmRootTexture] &&
-        sourceLevel + [src gmRootLevel] == destinationLevel + [dst gmRootLevel] &&
-        sourceSlice + [src gmRootSlice] == destinationSlice + [dst gmRootSlice] &&
-        !apart(sourceOrigin.x, destinationOrigin.x, sourceSize.width) &&
-        !apart(sourceOrigin.y, destinationOrigin.y, sourceSize.height) &&
-        !apart(sourceOrigin.z, destinationOrigin.z, sourceSize.depth)) {
-        [cmdBuf gmRecordEncodeError:make_native_objc_error(
-            5, @"copyFromTexture:toTexture: source and destination regions overlap")];
-        return;
-    }
+    const bool overlaps =
+        ([src gmRootTexture] == [dst gmRootTexture] &&
+         sourceLevel + [src gmRootLevel] == destinationLevel + [dst gmRootLevel] &&
+         sourceSlice + [src gmRootSlice] == destinationSlice + [dst gmRootSlice] &&
+         !apart(sourceOrigin.x, destinationOrigin.x, sourceSize.width) &&
+         !apart(sourceOrigin.y, destinationOrigin.y, sourceSize.height) &&
+         !apart(sourceOrigin.z, destinationOrigin.z, sourceSize.depth));
     if ([dst gmHasIoSurface]) [cmdBuf gmMarkIoSurfaceWrite];
 
     auto core = [cmdBuf gmCore];
@@ -232,6 +229,33 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
         return;
     }
     const uint32_t bpe = sd.bpe;
+    if (overlaps) {
+        copy::OverlapSelfBlitPlan plan{};
+        if (!copy::plan_overlap_self_blit_staging(extent, bpe, plan)) {
+            [cmdBuf gmRecordEncodeError:make_native_objc_error(
+                5, @"copyFromTexture:toTexture: overlapping staging size invalid")];
+            return;
+        }
+        NSError *allocErr = nil;
+        GarnetNativeBuffer *staging = [[GarnetNativeBuffer alloc]
+            initWithCore:core
+                  device:cmdBuf.device
+                  length:static_cast<NSUInteger>(plan.total_bytes)
+                   bytes:nil
+                 options:MTLResourceStorageModePrivate
+                   error:&allocErr];
+        if (!staging) {
+            [cmdBuf gmRecordEncodeError:allocErr ?: make_native_objc_error(
+                4, @"copyFromTexture:toTexture: overlapping staging buffer allocation failed")];
+            return;
+        }
+        CopyEnd tmp;
+        tmp.mem = {[staging gmBaseGpuVA], plan.row_pitch, plan.slice_pitch};
+        append_image_copy(cmdBuf, from, tmp, extent, bpe, nil, {src, staging});
+        [cmdBuf gmAppendBarrier];
+        append_image_copy(cmdBuf, tmp, to, extent, bpe, dst, {staging, dst});
+        return;
+    }
     append_image_copy(cmdBuf, from, to, extent, bpe, dst, {src, dst});
 }
 

@@ -21,6 +21,7 @@
 #include "native/gm_native_compute_runner.h"
 #include "native/gm_native_gfx_runner.h"
 #include "native/gm_native_cache.h"
+#include "native/gm_native_copy_pure.h"
 #include "native/gm_native_iosurface.h"
 #include "native/gm_native_managed_lifecycle.h"
 #include "native/gm_native_mtl_gfx_state.h"
@@ -2196,6 +2197,80 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
         PipelineVariantKeyHash hasher{};
         CHECK(!(k16 == k64) && hasher(k16) != hasher(k64),
               "WgSpecialize: PipelineVariantKey distinguishes (16,16,1) from (64,1,1)");
+    }
+
+    /* 18. Managed dual-copy GL2_INV + post-encode didModifyRange: + WC BAR0 fast upload,
+     *     overlapping self-blit staging layout, and external GPU write (pageon_done=0) GL2_INV
+     *     + submit-time PUBLISH_WRITE scheduleAtRetire gating. */
+    {
+        /* 18a. Managed dual-copy post-encode didModifyRange: upload + needs_gl2_inv + WC fast path. */
+        NativeManagedBufferState st{};
+        st.init(256ull * 1024ull, 0x1000000ull, /*is_full_bar=*/true, /*enable_dual_copy=*/true);
+        CHECK(st.wants_eager_vram_promotion(true) && st.attach_vram(0x2000000ull),
+              "ManagedDualCopy: Full-BAR >=64KiB buffer promotes eagerly to VRAM");
+        CHECK(!st.consume_gl2_inv(), "ManagedDualCopy: clean buffer starts with needs_gl2_inv=false");
+
+        /* Simulate post-encode didModifyRange: (16 KiB small dirty span -> WC fast path). */
+        st.record_cpu_dirty_range(4096ull, 16384ull);
+        uint64_t upOff = 0ull, upLen = 0ull;
+        CHECK(st.consume_upload_span(upOff, upLen) && upOff == 4096ull && upLen == 16384ull,
+              "ManagedDualCopy: consume_upload_span returns exact post-encode dirty span");
+        CHECK(managed_wants_wc_fast_upload(upLen, true, true) &&
+                  !managed_wants_wc_fast_upload(upLen, true, false) &&
+                  !managed_wants_wc_fast_upload(128ull * 1024ull, true, true),
+              "ManagedDualCopy: <=64KiB with mapped shadow+VRAM uses WC BAR0 fast path, >64KiB uses SDMA");
+        st.mark_upload_completed();
+        CHECK(st.consume_gl2_inv() && !st.consume_gl2_inv(),
+              "ManagedDualCopy: completed upload sets one-shot needs_gl2_inv for next GPU consumer");
+        CHECK(native_managed_dualcopy_ready(false, nullptr) &&
+                  !native_managed_dualcopy_ready(false, "0") &&
+                  !native_managed_dualcopy_ready(true, "1"),
+              "ManagedDualCopy: default-ON for non-WS with =0 kill-switch, always false for WS");
+
+        /* 18b. Overlapping same-texture copyFromTexture:toTexture: staging plan. */
+        copy::OverlapSelfBlitPlan sp{};
+        CHECK(copy::plan_overlap_self_blit_staging({100u, 50u, 1u}, 4u, sp) &&
+                  sp.row_pitch == 512ull && sp.slice_pitch == 25600ull && sp.total_bytes == 25600ull,
+              "OverlapSelfBlit: 100x50 RGBA8 aligns row_pitch to 256B (512B) and computes exact staging size");
+        CHECK(copy::plan_overlap_self_blit_staging({64u, 32u, 4u}, 8u, sp) &&
+                  sp.row_pitch == 512ull && sp.slice_pitch == 16384ull && sp.total_bytes == 65536ull,
+              "OverlapSelfBlit: 3D depth=4 staging plan scales slice_pitch cleanly");
+        CHECK(!copy::plan_overlap_self_blit_staging({0u, 16u, 1u}, 4u, sp) &&
+                  !copy::plan_overlap_self_blit_staging({16u, 16u, 1u}, 0u, sp) &&
+                  !copy::plan_overlap_self_blit_staging({1000000u, 1000000u, 1u}, 16u, sp),
+              "OverlapSelfBlit: zero dims/bpe and overflow sizes fail closed");
+
+        /* 18c. IoAccelVramSurfaceState external GPU write (pageon_done=0) GL2_INV + producer self-skip
+         *      + submit-time PUBLISH_WRITE scheduleAtRetire decision logic. */
+        IoAccelVramSurfaceState ios{};
+        ios.iosurface_id = 42u;
+        ios.ioaccel_resource_id = 99u;
+        ios.synced_seed = 7u;
+        /* Consumer sees another process's GPU write: pageon_done=0, seed unchanged, new fence token/value! */
+        CHECK(ios.apply_sync_seed_result(kIoAccelSyncOutVramValid | kIoAccelSyncOutGpuDirty,
+                                         7u, 0xABCD1234ull, 5ull) &&
+                  ios.consume_gl2_inv() && !ios.consume_gl2_inv(),
+              "IoAccelSyncSeed: pageon_done=0 external GPU fence triggers GL2_INV");
+        /* Re-syncing the SAME fence token/value and same seed does NOT spuriously trigger GL2_INV. */
+        CHECK(!ios.apply_sync_seed_result(kIoAccelSyncOutVramValid | kIoAccelSyncOutGpuDirty,
+                                          7u, 0xABCD1234ull, 5ull) &&
+                  !ios.consume_gl2_inv(),
+              "IoAccelSyncSeed: unchanged seed and fence does not emit redundant GL2_INV");
+        /* Seed bump with pageon_done=0 still triggers GL2_INV. */
+        CHECK(ios.apply_sync_seed_result(kIoAccelSyncOutVramValid, 8u, 0xABCD1234ull, 5ull) &&
+                  ios.consume_gl2_inv(),
+              "IoAccelSyncSeed: seed change with pageon_done=0 triggers GL2_INV");
+        /* Producer publish records its own fence token/value so subsequent self-sync does not self-trigger. */
+        ios.apply_publish_write_ok(9u, 0xDEADBEEFull, 11ull);
+        CHECK(!ios.apply_sync_seed_result(kIoAccelSyncOutVramValid | kIoAccelSyncOutGpuDirty,
+                                          9u, 0xDEADBEEFull, 11ull) &&
+                  !ios.consume_gl2_inv(),
+              "IoAccelPublish: recorded own fence suppresses redundant self GL2_INV");
+        /* Submit-time PUBLISH_WRITE scheduleAtRetire gating: */
+        CHECK(!should_defer_scheduled_until_retire(false, false) &&
+                  should_defer_scheduled_until_retire(true, false) &&
+                  should_defer_scheduled_until_retire(false, true),
+              "IoAccelPublish: scheduleAtRetire is false iff all IOSurface writes published at submit time");
     }
 }
 

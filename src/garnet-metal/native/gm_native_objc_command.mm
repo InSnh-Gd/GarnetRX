@@ -177,6 +177,8 @@ struct PendingAsyncCompletion {
     std::vector<std::pair<GarnetNativeFence *, uint64_t>> hostSignalFences;
     std::vector<GarnetNativeTexture *> iosurfaceWriteSyncTextures;
     std::vector<GarnetNativeTexture *> repitchedWriteSyncTextures;
+    std::vector<std::shared_ptr<gm::native::NativeTimelineEvent>> importedWaitTimelines;
+    bool hasUnpublishedIoSurfaceWrite = false;
     uint64_t timeoutNS = 10000000000ull;
 };
 
@@ -209,6 +211,7 @@ struct ExecBatch {
     NSError * _Nullable (^renderBlock)(const RenderPassSubmitCtx &, RenderPassSubmitOut &) = nil;
     NSError * _Nullable (^asyncWorkBlock)(RenderPassSubmitOut &) = nil;
     bool renderHasTaskDraws = false;
+    bool renderWritesIoAccelVram = false;
     GarnetNativeEvent *event = nil;
     GarnetNativeFence *fence = nil;
     GarnetNativeCounterSampleBuffer *counterBuffer = nil;
@@ -1275,14 +1278,20 @@ static const void *gm_resource_root(id obj) {
 - (void)gmAppendRenderPassBatch:(NSError * _Nullable (^)(const gm::native::mtl::RenderPassSubmitCtx &,
                                                            gm::native::mtl::RenderPassSubmitOut &))block
                    hasTaskDraws:(BOOL)hasTaskDraws {
-    if (!block) {
-        return;
-    }
+    [self gmAppendRenderPassBatch:block hasTaskDraws:hasTaskDraws writesIoAccelVram:NO];
+}
+
+- (void)gmAppendRenderPassBatch:(NSError * _Nullable (^)(const gm::native::mtl::RenderPassSubmitCtx &,
+                                                           gm::native::mtl::RenderPassSubmitOut &))block
+                   hasTaskDraws:(BOOL)hasTaskDraws
+              writesIoAccelVram:(BOOL)writesIoAccelVram {
+    if (!block) return;
     std::lock_guard<std::mutex> lock(_stateMutex);
     gm::native::mtl::ExecBatch batch;
     batch.kind = gm::native::mtl::ExecBatchKind::RenderPass;
     batch.renderBlock = [block copy];
     batch.renderHasTaskDraws = (hasTaskDraws != NO);
+    batch.renderWritesIoAccelVram = (writesIoAccelVram != NO);
     _batches.push_back(std::move(batch));
 }
 
@@ -1987,44 +1996,37 @@ static const void *gm_resource_root(id obj) {
         return nil;
     };
 
-    auto syncManagedDualCopyBuf = [&](GarnetNativeBuffer *mbuf, bool markGpuWritten) -> NSError * {
-        if (!mbuf || ![mbuf gmIsManagedDualCopy]) {
-            return nil;
-        }
-        NSError *upErr = nil;
-        if (![mbuf gmSyncManagedUploadIfNeeded:&upErr]) {
-            return upErr ?: gm::native::mtl::make_native_objc_error(
-                4, @"Managed dual-copy SDMA upload failed");
-        }
-        if (markGpuWritten && ![mbuf gmIsReadOnly]) {
-            [mbuf gmMarkManagedGpuWritten];
-        }
-        return nil;
-    };
-
-    bool retainListManagedSynced = false;
-    auto syncManagedBuffersForBatch = [&](const gm::native::mtl::ExecBatch &b) -> NSError * {
-        if (!retainListManagedSynced) {
-            retainListManagedSynced = true;
-            for (id obj : retainList) {
-                if (obj && [obj isKindOfClass:[GarnetNativeBuffer class]]) {
-                    if (NSError *e = syncManagedDualCopyBuf(static_cast<GarnetNativeBuffer *>(obj), true)) {
-                        return e;
-                    }
-                }
+    auto syncManagedBuffersForBatch = [&](const gm::native::mtl::ExecBatch &b,
+                                          bool consumeGl2Inv,
+                                          bool &outNeedsGl2Inv) -> NSError * {
+        using gm::native::mtl::sync_managed_dual_copy_buf;
+        outNeedsGl2Inv = false;
+        for (id obj : retainList) {
+            if (obj && [obj isKindOfClass:[GarnetNativeBuffer class]]) {
+                if (NSError *e = sync_managed_dual_copy_buf(
+                        static_cast<GarnetNativeBuffer *>(obj), true, consumeGl2Inv, outNeedsGl2Inv)) return e;
             }
         }
         for (const auto &d : b.dispatches) {
             for (GarnetNativeBuffer *mbuf : d.retainedBuffers) {
-                if (NSError *e = syncManagedDualCopyBuf(mbuf, true)) return e;
+                if (NSError *e = sync_managed_dual_copy_buf(mbuf, true, consumeGl2Inv, outNeedsGl2Inv)) return e;
+            }
+            for (size_t ti = 0u; ti < d.textures.size(); ++ti) {
+                GarnetNativeTexture *tex = d.textures[ti];
+                id parent = tex ? ([tex gmRootTexture] ?: tex).buffer : nil;
+                if (parent && [parent isKindOfClass:[GarnetNativeBuffer class]]) {
+                    const bool isW = (ti < d.textureWritten.size()) ? (d.textureWritten[ti] != 0u) : true;
+                    if (NSError *e = sync_managed_dual_copy_buf(
+                            static_cast<GarnetNativeBuffer *>(parent), isW, consumeGl2Inv, outNeedsGl2Inv)) return e;
+                }
             }
         }
         for (const auto &c : b.copies) {
-            if (NSError *e = syncManagedDualCopyBuf(c.srcBuf, false)) return e;
-            if (NSError *e = syncManagedDualCopyBuf(c.dstBuf, true)) return e;
+            if (NSError *e = sync_managed_dual_copy_buf(c.srcBuf, false, consumeGl2Inv, outNeedsGl2Inv)) return e;
+            if (NSError *e = sync_managed_dual_copy_buf(c.dstBuf, true, consumeGl2Inv, outNeedsGl2Inv)) return e;
         }
         for (const auto &f : b.fills) {
-            if (NSError *e = syncManagedDualCopyBuf(f.dstBuf, true)) return e;
+            if (NSError *e = sync_managed_dual_copy_buf(f.dstBuf, true, consumeGl2Inv, outNeedsGl2Inv)) return e;
         }
         return nil;
     };
@@ -2076,21 +2078,25 @@ static const void *gm_resource_root(id obj) {
     };
 
     auto prepareIoSurface = [&](GarnetNativeTexture *tex, bool isWrite,
-                                gm::native::NativeSubmitOptions &opts) {
+                                gm::native::NativeSubmitOptions &opts,
+                                bool allowGpuFenceWait,
+                                std::vector<GarnetNativeTexture *> *outBatchWrittenIoAccel) {
         retainObj(tex);
         syncIoSurfaceAlias(tex, isWrite);
         auto &written = outPending.iosurfaceWriteSyncTextures;
         const bool firstWrite = isWrite && std::find(written.begin(), written.end(), tex) == written.end();
         if ([tex gmIsIoAccelVram]) {
-            const BOOL synced = [tex gmSyncIoAccelSeedWithSkipPageon:NO forWrite:(isWrite ? YES : NO) error:nil];
-            if (!synced || [tex gmConsumeIoAccelNeedsGl2Inv]) {
-                opts.skip_start_barrier = false;
-            }
+            uint64_t ftok = 0ull, fval = 0ull;
+            const BOOL synced = [tex gmSyncIoAccelSeedWithSkipPageon:NO forWrite:(isWrite ? YES : NO)
+                                                       outFenceToken:&ftok outFenceValue:&fval error:nil];
+            gm::native::mtl::attach_external_iosurface_fence_wait(
+                tlOps, tlRoPage, hasKernelTimelineDag, outPending.timeoutNS,
+                ftok, fval, allowGpuFenceWait, outPending.importedWaitTimelines, opts.waits);
+            if (!synced || [tex gmConsumeIoAccelNeedsGl2Inv]) opts.skip_start_barrier = false;
+            if (firstWrite && outBatchWrittenIoAccel) outBatchWrittenIoAccel->push_back(tex);
         } else if ([tex gmIsIoSurfaceHostImport]) {
             [tex gmBeginIoSurfaceUse:isWrite overwrite:NO];
-            if ([tex gmConsumeIoAccelNeedsGl2Inv]) {
-                opts.skip_start_barrier = false;
-            }
+            if ([tex gmConsumeIoAccelNeedsGl2Inv]) opts.skip_start_barrier = false;
             if (isWrite) opts.force_sync_wait = true;
         } else {
             [tex gmBeginIoSurfaceUse:firstWrite overwrite:NO];
@@ -2108,13 +2114,16 @@ static const void *gm_resource_root(id obj) {
 
     for (size_t batchIdx = 0; batchIdx < work.size(); ++batchIdx) {
         const auto &batch = work[batchIdx];
+        bool batchManagedNeedsGl2Inv = false;
         if (batch.kind == gm::native::mtl::ExecBatchKind::Compute ||
             batch.kind == gm::native::mtl::ExecBatchKind::BlitCopy ||
             batch.kind == gm::native::mtl::ExecBatchKind::BlitFill ||
             batch.kind == gm::native::mtl::ExecBatchKind::RenderPass ||
             batch.kind == gm::native::mtl::ExecBatchKind::External ||
             batch.kind == gm::native::mtl::ExecBatchKind::AsyncWork) {
-            if (NSError *merr = syncManagedBuffersForBatch(batch)) {
+            const bool consumeGl2 = (batch.kind == gm::native::mtl::ExecBatchKind::Compute ||
+                                     batch.kind == gm::native::mtl::ExecBatchKind::RenderPass);
+            if (NSError *merr = syncManagedBuffersForBatch(batch, consumeGl2, batchManagedNeedsGl2Inv)) {
                 poisonAllRemaining(batchIdx, merr);
                 return merr;
             }
@@ -2381,17 +2390,16 @@ static const void *gm_resource_root(id obj) {
 
             gm::native::NativeSubmitOptions opts;
             opts.partial_tg_override = anyPartial ? 1 : -1;
+            if (batchManagedNeedsGl2Inv) opts.skip_start_barrier = false;
             /* Fail closed to conservative per-dispatch barriers only when tier-2 heap
              * or untracked/overflowing image bindings are present. */
             if (heapImages || untrackedImages)
                 opts.hazard_track_override = 0;
 
-            /* Prepare IOSurface textures bound to compute dispatches (outside runnerMutex):
-             * - ioaccel_vram: SYNC_SEED (+ FOR_WRITE when written), PAGEON_DONE -> GL2_INV,
-             *   and defer PUBLISH_WRITE to retirement via iosurfaceWriteSyncTextures.
-             * - host_import: retain until retirement and force synchronous wait on writes
-             *   per docs/INVARIANTS.md (never unlock/return before GPU retires).
-             * - linear mirror: sync from IOSurface before reads and sync back on retirement. */
+            opts.waits.swap(computeKernelWaits);
+            std::vector<GarnetNativeTexture *> batchWrittenIoAccel;
+
+            /* Prepare IOSurface textures bound to compute dispatches (outside runnerMutex). */
             for (const auto &item : batch.dispatches) {
                 for (size_t ti = 0; ti < item.textures.size(); ++ti) {
                     GarnetNativeTexture *tex = item.textures[ti];
@@ -2412,11 +2420,9 @@ static const void *gm_resource_root(id obj) {
                         }
                     }
                     if (!tex || ![tex gmHasIoSurface]) continue;
-                    prepareIoSurface(tex, isWrite, opts);
+                    prepareIoSurface(tex, isWrite, opts, true, &batchWrittenIoAccel);
                 }
             }
-
-            opts.waits.swap(computeKernelWaits);
 
             /* Fuse immediately preceding and trailing SampleTimestamp batches into this
              * compute IB so start/end timestamps bracket dispatches with zero extra submit. */
@@ -2484,7 +2490,7 @@ static const void *gm_resource_root(id obj) {
                 /* Keep pure-Compute queues on Same-VMID UMQ; only emit queueTl signal when
                  * GFX is active on this queue or follows later in this command buffer. */
                 const auto qSnap = [queue gmEngineStateSnapshot];
-                bool needQueueTlSig =
+                bool needQueueTlSig = !batchWrittenIoAccel.empty() ||
                     (qSnap.last_gfx_seq != 0ull || qSnap.last_gfx_tl_val != 0ull);
                 for (size_t k = batchIdx + 1u; !needQueueTlSig && k < work.size(); ++k) {
                     if (work[k].kind == gm::native::mtl::ExecBatchKind::RenderPass) {
@@ -2530,6 +2536,8 @@ static const void *gm_resource_root(id obj) {
             for (const auto &fs : fusedSamples) {
                 [fs.csb gmMarkSlotSampled:fs.sampleIndex retireSeq:seq];
             }
+            gm::native::mtl::publish_compute_ioaccel_writes(
+                batchWrittenIoAccel, queueTl, computeTlSig, outPending.iosurfaceWriteSyncTextures);
             if (queue) {
                 [queue gmSetLastComputeSeq:seq tlVal:computeTlSig];
             }
@@ -2840,6 +2848,7 @@ static const void *gm_resource_root(id obj) {
 
             gm::native::mtl::RenderPassSubmitCtx rctx{};
             rctx.allow_async_render = asyncRender;
+            rctx.managed_needs_gl2_inv = batchManagedNeedsGl2Inv;
 
             gm::native::CrossEngineOrderPlan gfxOrder{};
             uint64_t gfxTlSig = 0ull;
@@ -2917,7 +2926,7 @@ static const void *gm_resource_root(id obj) {
                         /* Keep pure-GFX queues on Same-VMID UMQ; only emit queueTl signal when
                          * Compute is active on this queue or follows later in this command buffer. */
                         const auto qSnap = [queue gmEngineStateSnapshot];
-                        bool needQueueTlSig =
+                        bool needQueueTlSig = batch.renderWritesIoAccelVram ||
                             (qSnap.last_compute_seq != 0ull || qSnap.last_compute_tl_val != 0ull);
                         for (size_t k = batchIdx + 1u; !needQueueTlSig && k < work.size(); ++k) {
                             if (work[k].kind == gm::native::mtl::ExecBatchKind::Compute ||
@@ -2945,8 +2954,20 @@ static const void *gm_resource_root(id obj) {
 
             if (batch.renderBlock) {
                 rctx.on_iosurface_use = syncIoSurfaceAlias;
+                const bool allowRenderGpuWait = asyncRender && !batch.renderHasTaskDraws;
+                rctx.on_iosurface_fence = [&](uint64_t tok, uint64_t val,
+                                              std::vector<gm::native::NativeTimelineSubmitWait> &waits) {
+                    gm::native::mtl::attach_external_iosurface_fence_wait(
+                        tlOps, tlRoPage, hasKernelTimelineDag, outPending.timeoutNS,
+                        tok, val, allowRenderGpuWait, outPending.importedWaitTimelines, waits);
+                };
+                if (gfxTlSig != 0ull && queueTl != nullptr) {
+                    rctx.publish_syncobj_handle = queueTl->kernel_handle();
+                    rctx.publish_fence_value = gfxTlSig;
+                }
                 gm::native::mtl::RenderPassSubmitOut rout{};
                 NSError *rerr = batch.renderBlock(rctx, rout);
+                if (rout.has_unpublished_iosurface_write) outPending.hasUnpublishedIoSurfaceWrite = true;
                 if (!rout.retained_objects.empty()) {
                     retainList.insert(retainList.end(),
                                       rout.retained_objects.begin(),
@@ -3000,7 +3021,7 @@ static const void *gm_resource_root(id obj) {
                 gm::native::NativeSubmitOptions surfaceOpts;
                 for (const auto &surface : batch.surfaces) {
                     if ([surface.first gmHasIoSurface])
-                        prepareIoSurface(surface.first, surface.second, surfaceOpts);
+                        prepareIoSurface(surface.first, surface.second, surfaceOpts, false, nullptr);
                 }
                 gm::native::mtl::RenderPassSubmitOut wout{};
                 NSError *werr = batch.asyncWorkBlock(wout);
@@ -3302,13 +3323,12 @@ static bool cached_commit_hold_env_ready() {
         strongSelf->_kernelEndTime.store(submitted);
         strongSelf->_gpuStartTime.store(submitted);
 
-        /* A scheduled handler may read a written IOSurface. Defer scheduled status until
-         * retirement for all IOSurface writes (including ioaccel_vram until PUBLISH_WRITE
-         * carries a real kernel timeline syncobj fence). */
-        BOOL scheduleAtRetire = [strongSelf gmHasStagedIoSurfaceWrite];
-        for (GarnetNativeTexture *tex : pending.iosurfaceWriteSyncTextures) {
-            if (tex) scheduleAtRetire = YES;
-        }
+        /* Keep scheduled handlers non-blocking when every written IOSurface on the CB is
+         * ioaccel_vram and succeeded submit-time PUBLISH_WRITE with a kernel timeline syncobj. */
+        const BOOL scheduleAtRetire =
+            gm::native::should_defer_scheduled_until_retire(
+                pending.hasUnpublishedIoSurfaceWrite,
+                !pending.iosurfaceWriteSyncTextures.empty()) ? YES : NO;
         /* Mark Scheduled & invoke scheduledHandlers strictly once all WaitEvents
          * are satisfied and work is submitted to UMQ/timeline (before GPU completion). */
         if (!scheduleAtRetire) {

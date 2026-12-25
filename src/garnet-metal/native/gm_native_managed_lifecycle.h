@@ -15,16 +15,20 @@ namespace gm::native {
 
 inline constexpr const char *kManagedDualCopyEnvVar      = "GARNET_NATIVE_MANAGED_DUALCOPY";
 inline constexpr uint64_t    kManagedDualCopyMinBytes    = 64ull * 1024ull; /* 64 KiB */
+inline constexpr uint64_t    kManagedWcFastUploadMaxBytes = 64ull * 1024ull; /* 64 KiB WC BAR0 fast path */
 inline constexpr uint32_t    kManagedVramDemoteHighPct   = 85u;
 inline constexpr uint32_t    kManagedVramDemoteLowPct    = 70u;
 inline constexpr uint32_t    kManagedAdaptivePromoteReads = 2u;
 inline constexpr uint32_t    kManagedStreamDirtyThreshold = 4u;
 
-/* Default-OFF gate for pure-native Managed dual-copy:
- * - Strictly default false.
- * - WindowServer always false.
- * - Enabled only for non-WindowServer processes with GARNET_NATIVE_MANAGED_DUALCOPY == "1". */
+/* Default-ON gate for pure-native Managed dual-copy:
+ * - Enabled by default for non-WindowServer processes (opt-out via GARNET_NATIVE_MANAGED_DUALCOPY=0).
+ * - WindowServer always false (uses GTT/IOSurface paths directly). */
 bool native_managed_dualcopy_ready(bool is_windowserver, const char *env_override);
+
+inline bool managed_wants_wc_fast_upload(uint64_t byte_len, bool has_shadow_cpu, bool has_vram_cpu) {
+    return has_shadow_cpu && has_vram_cpu && byte_len > 0ull && byte_len <= kManagedWcFastUploadMaxBytes;
+}
 
 /* All 6 BDA-pin sites where a buffer's GPU virtual address is exposed to shaders
  * or hardware command streams and MUST NEVER migrate across shadow <-> VRAM. */
@@ -74,6 +78,7 @@ struct NativeManagedBufferState {
     bool     has_cpu_dirty             = false;
     bool     streaming_demoted         = false;
     bool     gpu_written               = false;
+    bool     needs_gl2_inv             = false;
 
     void init(uint64_t length_bytes,
               uint64_t shadow_va,
@@ -101,6 +106,14 @@ struct NativeManagedBufferState {
 
     /* Restore a consumed upload span if SDMA upload fails (does not bump streaming counter). */
     void restore_upload_span(uint64_t offset, uint64_t length);
+
+    /* Record completed CPU->VRAM upload so next GFX/Compute consumer invalidates GL2/L0. */
+    void mark_upload_completed() { needs_gl2_inv = true; }
+    bool consume_gl2_inv() {
+        const bool needed = needs_gl2_inv;
+        needs_gl2_inv = false;
+        return needed;
+    }
 
     /* Track GPU read heat; returns true when Small-BAR adaptive promotion should trigger. */
     bool record_gpu_read(bool has_vram_headroom);

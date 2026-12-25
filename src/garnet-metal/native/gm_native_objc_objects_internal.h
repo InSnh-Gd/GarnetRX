@@ -13,7 +13,9 @@
 #import "gm_native_objc_counters.h"
 #include "gm_native_nmairpk1.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -195,5 +197,53 @@ typedef struct {
 @end
 
 NS_ASSUME_NONNULL_END
+
+namespace gm::native::mtl {
+
+inline NSError * _Nullable sync_managed_dual_copy_buf(
+    GarnetNativeBuffer * _Nullable mbuf,
+    bool markGpuWritten,
+    bool consumeGl2Inv,
+    bool &outNeedsGl2Inv) {
+    if (!mbuf || ![mbuf gmIsManagedDualCopy]) return nil;
+    NSError *upErr = nil;
+    if (![mbuf gmSyncManagedUploadIfNeeded:&upErr]) {
+        return upErr ?: make_native_objc_error(4, @"Managed dual-copy SDMA upload failed");
+    }
+    if (consumeGl2Inv && [mbuf gmConsumeManagedNeedsGl2Inv]) {
+        outNeedsGl2Inv = true;
+    }
+    if (markGpuWritten && ![mbuf gmIsReadOnly]) {
+        [mbuf gmMarkManagedGpuWritten];
+    }
+    return nil;
+}
+
+inline void attach_external_iosurface_fence_wait(
+    const gm::native::NativeTimelineBackendOps &tlOps,
+    const gm::native::NativeTimelineRoPage * _Nullable tlRoPage,
+    bool hasKernelTimelineDag,
+    uint64_t timeoutNS,
+    uint64_t token,
+    uint64_t fenceVal,
+    bool allowGpuWait,
+    std::vector<std::shared_ptr<gm::native::NativeTimelineEvent>> &importedPool,
+    std::vector<gm::native::NativeTimelineSubmitWait> &outWaits) {
+    if (token == 0ull || fenceVal == 0ull || !tlOps.import_token) return;
+    auto extEv = std::make_shared<gm::native::NativeTimelineEvent>();
+    std::string ierr;
+    if (!extEv->import_shared(tlOps, token, ierr)) return;
+    extEv->set_ro_page(tlRoPage);
+    uint64_t curVal = 0ull;
+    if (extEv->query(curVal) && curVal >= fenceVal) return;
+    if (allowGpuWait && hasKernelTimelineDag && outWaits.size() < gm::native::kTimelineMaxDeps) {
+        importedPool.push_back(extEv);
+        outWaits.push_back({extEv.get(), fenceVal, 0u});
+        return;
+    }
+    (void)extEv->wait(fenceVal, timeoutNS, nullptr);
+}
+
+} // namespace gm::native::mtl
 
 #endif /* GARNET_METAL_NATIVE_GM_NATIVE_OBJC_OBJECTS_INTERNAL_H */

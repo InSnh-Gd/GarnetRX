@@ -1768,10 +1768,28 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 - (BOOL)gmSyncIoAccelSeedWithSkipPageon:(BOOL)skipPageon
                                forWrite:(BOOL)forWrite
                                   error:(NSError * _Nullable * _Nullable)error {
+    return [self gmSyncIoAccelSeedWithSkipPageon:skipPageon
+                                        forWrite:forWrite
+                                   outFenceToken:nullptr
+                                   outFenceValue:nullptr
+                                           error:error];
+}
+
+- (BOOL)gmSyncIoAccelSeedWithSkipPageon:(BOOL)skipPageon
+                               forWrite:(BOOL)forWrite
+                          outFenceToken:(uint64_t * _Nullable)outFenceToken
+                          outFenceValue:(uint64_t * _Nullable)outFenceValue
+                                  error:(NSError * _Nullable * _Nullable)error {
     GarnetNativeTexture *root = [self gmRootTexture];
     if (root != self) {
-        return [root gmSyncIoAccelSeedWithSkipPageon:skipPageon forWrite:forWrite error:error];
+        return [root gmSyncIoAccelSeedWithSkipPageon:skipPageon
+                                            forWrite:forWrite
+                                       outFenceToken:outFenceToken
+                                       outFenceValue:outFenceValue
+                                               error:error];
     }
+    if (outFenceToken) *outFenceToken = 0ull;
+    if (outFenceValue) *outFenceValue = 0ull;
     if (error) *error = nil;
     if (!_isIoAccelVram || !_iosurface || !_core) {
         return NO;
@@ -1807,18 +1825,33 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         }
         return NO;
     }
-    std::lock_guard<std::mutex> lock(_ioAccelStateMu);
-    _ioAccelState.apply_sync_seed_result(outRec.flags, outRec.synced_seed);
-    if (forWrite) {
-        _ioAccelState.note_gpu_write_submitted();
+    {
+        std::lock_guard<std::mutex> lock(_ioAccelStateMu);
+        (void)_ioAccelState.apply_sync_seed_result(
+            outRec.flags, outRec.synced_seed, outRec.fence_export_token, outRec.fence_value);
+        if (forWrite) {
+            _ioAccelState.note_gpu_write_submitted();
+        }
+    }
+    if (outRec.fence_export_token != 0ull && outRec.fence_value != 0ull) {
+        if (outFenceToken) *outFenceToken = outRec.fence_export_token;
+        if (outFenceValue) *outFenceValue = outRec.fence_value;
     }
     return YES;
 }
 
 - (BOOL)gmPublishIoAccelWriteWithError:(NSError * _Nullable * _Nullable)error {
+    return [self gmPublishIoAccelWriteWithSyncobj:0u fenceValue:0ull error:error];
+}
+
+- (BOOL)gmPublishIoAccelWriteWithSyncobj:(uint32_t)syncobjHandle
+                              fenceValue:(uint64_t)fenceValue
+                                   error:(NSError * _Nullable * _Nullable)error {
     GarnetNativeTexture *root = [self gmRootTexture];
     if (root != self) {
-        return [root gmPublishIoAccelWriteWithError:error];
+        return [root gmPublishIoAccelWriteWithSyncobj:syncobjHandle
+                                           fenceValue:fenceValue
+                                                error:error];
     }
     if (error) *error = nil;
     if (!_isIoAccelVram || !_iosurface || !_core) {
@@ -1826,7 +1859,13 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     }
     IoAccelResSyncInWire inRec = {};
     inRec.op = gm::native::kIoAccelSyncOpPublishWrite;
-    inRec.flags = 0u;
+    if (syncobjHandle != 0u && fenceValue != 0ull) {
+        inRec.flags = gm::native::kIoAccelSyncFlagHasSyncobj;
+        inRec.syncobj_handle = syncobjHandle;
+        inRec.fence_value = fenceValue;
+    } else {
+        inRec.flags = 0u;
+    }
     {
         std::lock_guard<std::mutex> lock(_ioAccelStateMu);
         inRec.iosurface_id = _ioAccelState.iosurface_id;
@@ -1855,15 +1894,29 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return NO;
     }
     std::lock_guard<std::mutex> lock(_ioAccelStateMu);
-    _ioAccelState.apply_publish_write_ok(outRec.synced_seed);
+    _ioAccelState.apply_publish_write_ok(
+        outRec.synced_seed, outRec.fence_export_token, outRec.fence_value);
     return YES;
 }
 
 - (void)gmBeginIoSurfaceUse:(BOOL)write overwrite:(BOOL)overwrite {
+    [self gmBeginIoSurfaceUse:write overwrite:overwrite outFenceToken:nullptr outFenceValue:nullptr];
+}
+
+- (void)gmBeginIoSurfaceUse:(BOOL)write
+                  overwrite:(BOOL)overwrite
+              outFenceToken:(uint64_t * _Nullable)outFenceToken
+              outFenceValue:(uint64_t * _Nullable)outFenceValue {
+    if (outFenceToken) *outFenceToken = 0ull;
+    if (outFenceValue) *outFenceValue = 0ull;
     GarnetNativeTexture *root = [self gmRootTexture];
     if (!root->_hasIoSurface) return;
     if (root->_isIoAccelVram) {
-        if (![root gmSyncIoAccelSeedWithSkipPageon:overwrite forWrite:write error:nil]) {
+        if (![root gmSyncIoAccelSeedWithSkipPageon:overwrite
+                                          forWrite:write
+                                     outFenceToken:outFenceToken
+                                     outFenceValue:outFenceValue
+                                             error:nil]) {
             std::lock_guard<std::mutex> lock(root->_ioAccelStateMu);
             root->_ioAccelState.needs_gl2_inv = true;
         }
@@ -2230,6 +2283,40 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if ([self gmIsIoAccelVram] && level == 0 && slice == 0 && region.size.depth == 1) {
         [self gmCopyRegion:region bytes:static_cast<uint8_t *>(pixelBytes) bytesPerRow:bytesPerRow toSurface:NO];
         return;
+    }
+    GarnetNativeTexture *rootForRead = [self gmRootTexture];
+    if (rootForRead && [rootForRead gmHasIoSurface]) {
+        if ([rootForRead gmIsIoAccelVram]) {
+            uint64_t ftok = 0ull, fval = 0ull;
+            (void)[rootForRead gmSyncIoAccelSeedWithSkipPageon:NO
+                                                      forWrite:NO
+                                                 outFenceToken:&ftok
+                                                 outFenceValue:&fval
+                                                         error:nil];
+            if (ftok != 0ull && fval != 0ull && _core) {
+                gm::native::NativeTimelineBackendOps tlOps{};
+                const gm::native::NativeTimelineRoPage *tlRoPage = nullptr;
+                {
+                    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                    if (_core->runner && _core->runner->is_initialized()) {
+                        tlOps = _core->runner->timeline_backend();
+                        tlRoPage = _core->runner->timeline_ro_page();
+                    }
+                }
+                if (tlOps.import_token) {
+                    gm::native::NativeTimelineEvent extEv;
+                    std::string ierr;
+                    if (extEv.import_shared(tlOps, ftok, ierr)) {
+                        extEv.set_ro_page(tlRoPage);
+                        (void)extEv.wait(fval, 5000000000ull, nullptr);
+                    }
+                }
+            }
+        } else if ([rootForRead gmIsIoSurfaceHostImport]) {
+            (void)[rootForRead gmSyncHostImportFromIoSurfaceOverwrite:NO error:nil];
+        } else {
+            (void)[rootForRead gmSyncFromIoSurfaceWithError:nil];
+        }
     }
     if (!_desc.prefer_linear && _surfaceLayout.valid && !_surfaceLayout.is_linear) {
         gm::native::mtl::TexRegionInput ri;
