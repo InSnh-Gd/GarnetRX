@@ -1102,6 +1102,11 @@ struct IoSurfaceWrites {
             5, @"useResource requires a compatible device resource")];
         return;
     }
+    if ([resource isKindOfClass:[GarnetNativeTexture class]] && [(GarnetNativeTexture *)resource gmHasIoSurface]) {
+        const bool isWrite = (usage & MTLResourceUsageWrite) != 0u;
+        if (_pools) gm::native::render_detail::record_used_iosurface_texture(*_pools, (GarnetNativeTexture *)resource, isWrite);
+        if (isWrite) [_cmdBuf gmMarkIoSurfaceWrite];
+    }
     [_cmdBuf gmRetainInFlight:resource];
 }
 - (void)useResources:(const id _Nullable __unsafe_unretained * _Nullable)resources
@@ -2300,7 +2305,12 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             if (ct.enabled && ct.needsResolve && [ct.resolveTexture gmConsumeIoAccelNeedsGl2Inv])
                 ioAccelNeedsGl2Inv = true;
         }
-        gm::native::render_detail::sync_sampled_render_surfaces(*pools, submitCtx, ioAccelNeedsGl2Inv);
+        gm::native::render_detail::sync_sampled_render_surfaces(*pools, submitCtx, ioAccelNeedsGl2Inv,
+            [&](GarnetNativeTexture *wt) {
+                const bool dup = std::any_of(surfaceWrites.textures.begin(), surfaceWrites.textures.end(),
+                    [wt](GarnetNativeTexture *t) { return ([t gmRootTexture] ?: t) == wt; });
+                if (!dup) surfaceWrites.begin(wt, false);
+            });
 
         /* 2. Ensure NativeGfxRunner is live and acquire an isolated RenderStageArena lease. */
         std::lock_guard<std::mutex> gfxLock(core->gfxMutex);

@@ -607,7 +607,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         if (![tex gmHasIoSurface]) continue;
         const bool written = std::find(used.writtenTextures.begin(), used.writtenTextures.end(),
                                        tex) != used.writtenTextures.end();
-        if (written && ![tex gmIsIoAccelVram]) [_cmdBuf gmMarkIoSurfaceWrite];
+        if (written) [_cmdBuf gmMarkIoSurfaceWrite];
         params.surfaces.emplace_back(tex, written);
     }
     return nil;
@@ -1330,6 +1330,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
                                [tex](const auto &u) { return u.first == tex; });
         if (it == _usedSurfaces.end()) _usedSurfaces.emplace_back(tex, write);
         else it->second = it->second || write;
+        if (write) [_cmdBuf gmMarkIoSurfaceWrite];
     }
     [_cmdBuf gmRetainInFlight:resource];
 }

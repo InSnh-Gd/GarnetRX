@@ -935,23 +935,49 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
           p_rt.kernel_writable && p_rt.gpu_pte_writable &&
           (p_rt.kernel_import_flags & kIoAccelImportWritable) != 0u);
 
-    /* 4. Hit-1 admission cache (256 MiB app / 512 MiB WS caps + LRU & recycled geometry replacement). */
+    /* 3a. PixelFormatView + has_srgb_partner keeps DCC enabled for BGRA8/RGBA8 scanout pairs. */
+    CHECK(pixel_format_has_srgb_partner(PixelFormat::BGRA8Unorm) &&
+          pixel_format_has_srgb_partner(PixelFormat::BGRA8Unorm_sRGB) &&
+          pixel_format_has_srgb_partner(PixelFormat::RGBA8Unorm) &&
+          pixel_format_has_srgb_partner(PixelFormat::RGBA8Unorm_sRGB) &&
+          !pixel_format_has_srgb_partner(PixelFormat::RGBA16Float) &&
+          !pixel_format_has_srgb_partner(PixelFormat::RGB10A2Unorm));
+    CHECK(dcc_view_format_compatible(PixelFormat::BGRA8Unorm, PixelFormat::BGRA8Unorm_sRGB) &&
+          dcc_view_format_compatible(PixelFormat::RGBA8Unorm_sRGB, PixelFormat::RGBA8Unorm) &&
+          dcc_view_format_compatible(PixelFormat::RGBA16Float, PixelFormat::RGBA16Float) &&
+          !dcc_view_format_compatible(PixelFormat::BGRA8Unorm, PixelFormat::R32Uint));
+    IoSurfaceDesc pfv_tex = ro_tex;
+    pfv_tex.mtl_usage = kMtlTexUsageShaderRead | kMtlTexUsagePixelFormatView;
+    pfv_tex.has_srgb_partner = pixel_format_has_srgb_partner(pfv_tex.mtl_format);
+    const IoSurfaceImportPlan p_pfv = plan_iosurface_import(ctx, pfv_tex);
+    CHECK(p_pfv.path == IoSurfaceBackingPath::IoAccelVram && p_pfv.dcc_compatible &&
+          (p_pfv.kernel_import_flags & kIoAccelImportAllowDcc64k2d) != 0u);
+    CHECK(kIoAccelNegCacheCap == 256u);
+
+    /* 4. Hit-1 admission cache (256 MiB app / 512 MiB WS caps + split can_admit/commit_admitted). */
     NativeIoAccelVramCache cache(kIoAccelVramCacheCapAppBytes);
     CHECK(cache.cap_bytes() == 256ull * 1024ull * 1024ull);
     const uint64_t bo64m = 64ull * 1024ull * 1024ull;
+    CHECK(!cache.can_admit(9u, 3840u, 2160u, 30720u, 300ull << 20));
     CHECK(!cache.record_sighting_and_should_admit(9u, 3840u, 2160u, 30720u, 300ull << 20, 50ull));
-    CHECK(cache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 100ull));
+    CHECK(cache.can_admit(10u, 3840u, 2160u, 30720u, bo64m));
+    CHECK(cache.commit_admitted(10u, 3840u, 2160u, 30720u, bo64m, 100ull));
     CHECK(cache.is_admitted(10u, 3840u, 2160u, 30720u) && cache.used_bytes() == bo64m);
-    CHECK(cache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 200ull));
+    CHECK(cache.commit_admitted(10u, 3840u, 2160u, 30720u, bo64m, 200ull));
     CHECK(cache.used_bytes() == bo64m);
 
-    /* Triple-buffered 4K HDR RGBA16Float (3x 64 MiB = 192 MiB) stays resident; 5th evicts LRU 10. */
-    CHECK(cache.record_sighting_and_should_admit(11u, 3840u, 2160u, 30720u, bo64m, 300ull));
-    CHECK(cache.record_sighting_and_should_admit(12u, 3840u, 2160u, 30720u, bo64m, 500ull));
+    /* Triple-buffered 4K HDR RGBA16Float (3x 64 MiB = 192 MiB) stays resident; failed probe MUST NOT evict LRU 10. */
+    CHECK(cache.commit_admitted(11u, 3840u, 2160u, 30720u, bo64m, 300ull));
+    CHECK(cache.commit_admitted(12u, 3840u, 2160u, 30720u, bo64m, 500ull));
     CHECK(cache.is_admitted(10u, 3840u, 2160u, 30720u) && cache.used_bytes() == 3ull * bo64m);
-    CHECK(cache.record_sighting_and_should_admit(13u, 3840u, 2160u, 30720u, bo64m, 650ull));
+    CHECK(cache.commit_admitted(13u, 3840u, 2160u, 30720u, bo64m, 650ull));
     CHECK(cache.used_bytes() == 256ull * 1024ull * 1024ull);
-    CHECK(cache.record_sighting_and_should_admit(14u, 3840u, 2160u, 30720u, bo64m, 670ull));
+    /* Failed selector-59 probe calls can_admit() without commit_admitted(): LRU 10 stays admitted! */
+    CHECK(cache.can_admit(99u, 3840u, 2160u, 30720u, bo64m));
+    CHECK(cache.is_admitted(10u, 3840u, 2160u, 30720u) && !cache.is_admitted(99u, 3840u, 2160u, 30720u));
+    CHECK(cache.used_bytes() == 256ull * 1024ull * 1024ull);
+    /* Only an actual commit_admitted() evicts LRU 10. */
+    CHECK(cache.commit_admitted(14u, 3840u, 2160u, 30720u, bo64m, 670ull));
     CHECK(!cache.is_admitted(10u, 3840u, 2160u, 30720u));
     CHECK(cache.is_admitted(11u, 3840u, 2160u, 30720u) && cache.is_admitted(14u, 3840u, 2160u, 30720u));
     CHECK(cache.used_bytes() == 256ull * 1024ull * 1024ull);
@@ -986,6 +1012,12 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     CHECK(hi.synced_seed == 11u && hi.consume_gl2_inv() && !hi.needs_pageoff_for_read(false, 11u));
     hi.apply_write_seed(12u);
     CHECK(hi.synced_seed == 12u && !hi.consume_gl2_inv() && !hi.needs_pageoff_for_read(false, 12u));
+    /* Transient pageoff failure emits one-shot GL2_INV and avoids spinning on unchanged seed. */
+    CHECK(hi.needs_pageoff_for_read(false, 13u));
+    hi.apply_pageoff_failed(13u);
+    CHECK(hi.consume_gl2_inv() && !hi.consume_gl2_inv());
+    CHECK(!hi.needs_pageoff_for_read(false, 13u));
+    CHECK(hi.needs_pageoff_for_read(false, 14u));
 
     /* 4b. Linear vram_pitch & tiled total_size <= bo_size bounds check. */
     uint32_t linPitchPx = 0u;

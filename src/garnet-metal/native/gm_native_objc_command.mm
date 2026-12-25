@@ -1297,6 +1297,12 @@ static const void *gm_resource_root(id obj) {
     batch.asyncWorkBlock = [block copy];
     batch.onComputeRing = true;
     batch.surfaces = surfaces;
+    for (const auto &s : surfaces) {
+        if (s.second && s.first && [s.first gmHasIoSurface]) {
+            _hasIoSurfaceWrite = YES;
+            break;
+        }
+    }
     _batches.push_back(std::move(batch));
 }
 
@@ -3245,6 +3251,14 @@ static bool cached_commit_hold_env_ready() {
                         }
                     }
                     if (holdIn.has_ios_writes) break;
+                }
+            }
+            if (!holdIn.has_ios_writes) {
+                for (const auto &s : b.surfaces) {
+                    if (s.second && s.first && [s.first gmHasIoSurface]) {
+                        holdIn.has_ios_writes = true;
+                        break;
+                    }
                 }
             }
         }

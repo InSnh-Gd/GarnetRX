@@ -51,6 +51,9 @@ using gm::native::render_detail::RecordedDraw;
     }
     for (auto &f : child->_pendingUpdateFences) _pendingUpdateFences.push_back(std::move(f));
     for (auto &p : child->_patchPrepasses) _patchPrepasses.push_back(std::move(p));
+    for (const auto &u : src.usedIoSurfaceTextures) {
+        gm::native::render_detail::record_used_iosurface_texture(dst, u.first, u.second);
+    }
     src.clear_keep_capacity();
 }
 

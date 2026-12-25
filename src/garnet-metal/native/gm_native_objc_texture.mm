@@ -463,6 +463,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         iosDesc.is_scanout = true;
         iosDesc.allow_tiled = zeroCopyOn;
         iosDesc.allow_dcc = zeroCopyOn;
+        iosDesc.has_srgb_partner = gm::native::pixel_format_has_srgb_partner(iosDesc.mtl_format);
         iosDesc.prefer_dcc_128b = zeroCopyOn;
         iosDesc.enforce_displayable_fourcc = zeroCopyOn;
         iosDesc.protection_options = query_iosurface_protection_options(surface);
@@ -503,9 +504,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                     iosDesc.iosurface_id, iosDesc.width, iosDesc.height, iosDesc.bytes_per_row,
                     usageKey, nowNs);
                 admitted = !negHit &&
-                    core->ioAccelVramCache.record_sighting_and_should_admit(
+                    core->ioAccelVramCache.can_admit(
                         iosDesc.iosurface_id, iosDesc.width, iosDesc.height, iosDesc.bytes_per_row,
-                        _iosPlan.dml.min_bo_bytes, nowNs);
+                        _iosPlan.dml.min_bo_bytes);
             }
             if (admitted) {
                 id anchorDev = get_or_create_ioaccel_anchor_device(*core);
@@ -601,6 +602,12 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                                         _linearLayout.mips[0].total_bytes = linSliceBytes;
                                         _linearLayout.slice_stride_bytes = linSliceBytes;
                                         _linearLayout.total_bytes = linSliceBytes;
+                                    }
+                                    {
+                                        std::lock_guard<std::mutex> cacheLock(core->ioAccelAnchorMutex);
+                                        core->ioAccelVramCache.commit_admitted(
+                                            iosDesc.iosurface_id, iosDesc.width, iosDesc.height,
+                                            iosDesc.bytes_per_row, outRec.bo_size, nowNs);
                                     }
                                     _isIoAccelVram = YES;
                                     _ioAccelAnchorTexture = anchorTex;
@@ -1626,7 +1633,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     vd.level_count = 1u;
     vd.first_layer = first;
     vd.layer_count = layers;
-    vd.allow_dcc = _surfaceLayout.gfx12_dcc_enabled;
+    GarnetNativeTexture *rootTex = [self gmRootTexture];
+    vd.allow_dcc = _surfaceLayout.gfx12_dcc_enabled &&
+                   gm::native::dcc_view_format_compatible(
+                       to_surface_pixel_format(rootTex->_desc.pixel_format), vd.view_format);
     vd.swizzle.r = static_cast<gm::native::SwizzleChannel>(_swizzle.red);
     vd.swizzle.g = static_cast<gm::native::SwizzleChannel>(_swizzle.green);
     vd.swizzle.b = static_cast<gm::native::SwizzleChannel>(_swizzle.blue);
@@ -1670,7 +1680,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     vd.level_count = _desc.mipmap_levels;
     vd.first_layer = static_cast<uint32_t>(_rootSlice);
     vd.layer_count = _desc.effective_slices;
-    vd.allow_dcc = _surfaceLayout.gfx12_dcc_enabled;
+    GarnetNativeTexture *rootTex = [self gmRootTexture];
+    vd.allow_dcc = _surfaceLayout.gfx12_dcc_enabled &&
+                   gm::native::dcc_view_format_compatible(
+                       to_surface_pixel_format(rootTex->_desc.pixel_format), vd.view_format);
     vd.swizzle.r = static_cast<gm::native::SwizzleChannel>(_swizzle.red);
     vd.swizzle.g = static_cast<gm::native::SwizzleChannel>(_swizzle.green);
     vd.swizzle.b = static_cast<gm::native::SwizzleChannel>(_swizzle.blue);
@@ -1738,7 +1751,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
      * into the pinned host pages before GPU sampling, followed by pre-pass GL2_INV. */
     if (IOSurfaceLock(root->_iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
         std::lock_guard<std::mutex> lock(root->_iosHostImportMu);
-        root->_iosHostImportState.needs_gl2_inv = true;
+        root->_iosHostImportState.apply_pageoff_failed(curSeed);
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(4, @"IOSurfaceLock(host_import pageoff) failed");
         }

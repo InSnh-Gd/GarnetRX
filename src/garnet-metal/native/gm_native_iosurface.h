@@ -384,9 +384,29 @@ void copy_rows_wc_streaming(uint8_t *dst,
 /* True when copy_rows_wc_streaming uses hardware SSE4.1 MOVNTDQA on this build. */
 bool wc_streaming_uses_movntdqa();
 
+/* True for 8-bit UNORM/sRGB paired scanout formats that support DCC-compatible PixelFormatView. */
+inline constexpr bool pixel_format_has_srgb_partner(PixelFormat fmt) {
+    return fmt == PixelFormat::BGRA8Unorm || fmt == PixelFormat::BGRA8Unorm_sRGB ||
+           fmt == PixelFormat::RGBA8Unorm || fmt == PixelFormat::RGBA8Unorm_sRGB;
+}
+
+/* True when viewing root_fmt as view_fmt preserves GFX12 DCC compatibility (same or sRGB partner). */
+inline constexpr bool dcc_view_format_compatible(PixelFormat root_fmt, PixelFormat view_fmt) {
+    if (root_fmt == view_fmt) return true;
+    if ((root_fmt == PixelFormat::BGRA8Unorm && view_fmt == PixelFormat::BGRA8Unorm_sRGB) ||
+        (root_fmt == PixelFormat::BGRA8Unorm_sRGB && view_fmt == PixelFormat::BGRA8Unorm)) {
+        return true;
+    }
+    if ((root_fmt == PixelFormat::RGBA8Unorm && view_fmt == PixelFormat::RGBA8Unorm_sRGB) ||
+        (root_fmt == PixelFormat::RGBA8Unorm_sRGB && view_fmt == PixelFormat::RGBA8Unorm)) {
+        return true;
+    }
+    return false;
+}
+
 /* ---- Issue #21: Strict ioaccel_vram Cross-Usage UNSUPPORTED Negative-Cache Isolation ---- */
 
-inline constexpr uint32_t kIoAccelNegCacheCap         = 16u;
+inline constexpr uint32_t kIoAccelNegCacheCap         = 256u;
 inline constexpr uint64_t kIoAccelNegTransientTtlNs   = 2000000000ull;  /* 2.0 s */
 inline constexpr uint64_t kIoAccelNegUnsupportedTtlNs = 10000000000ull; /* 10.0 s */
 
@@ -490,14 +510,28 @@ public:
         used_bytes_ = 0ull;
     }
 
-    /* Hit-1 admission into bounded LRU cache (returns true whenever bo_bytes <= cap_bytes_).
-     * Recycled iosurface_id with changed geometry evicts the stale entry and admits the new one. */
-    inline bool record_sighting_and_should_admit(uint32_t iosurface_id,
-                                                 uint32_t width,
-                                                 uint32_t height,
-                                                 uint32_t bytes_per_row,
-                                                 uint64_t bo_bytes,
-                                                 uint64_t now_ns) {
+    /* Read-only eligibility check before selector 59: never evicts live LRU entries on failure. */
+    inline bool can_admit(uint32_t iosurface_id,
+                          uint32_t width,
+                          uint32_t height,
+                          uint32_t bytes_per_row,
+                          uint64_t bo_bytes) const {
+        if (iosurface_id == 0u || width == 0u || height == 0u || bytes_per_row == 0u ||
+            bo_bytes == 0ull) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        return bo_bytes <= cap_bytes_;
+    }
+
+    /* Commit an admitted surface into the bounded LRU cache AFTER selector 59 import succeeds.
+     * Recycled iosurface_id with changed geometry replaces the stale entry. */
+    inline bool commit_admitted(uint32_t iosurface_id,
+                                uint32_t width,
+                                uint32_t height,
+                                uint32_t bytes_per_row,
+                                uint64_t bo_bytes,
+                                uint64_t now_ns) {
         if (iosurface_id == 0u || width == 0u || height == 0u || bytes_per_row == 0u ||
             bo_bytes == 0ull) {
             return false;
@@ -530,6 +564,15 @@ public:
         active_.push_back({iosurface_id, width, height, bytes_per_row, bo_bytes, now_ns});
         used_bytes_ += bo_bytes;
         return true;
+    }
+
+    inline bool record_sighting_and_should_admit(uint32_t iosurface_id,
+                                                 uint32_t width,
+                                                 uint32_t height,
+                                                 uint32_t bytes_per_row,
+                                                 uint64_t bo_bytes,
+                                                 uint64_t now_ns) {
+        return commit_admitted(iosurface_id, width, height, bytes_per_row, bo_bytes, now_ns);
     }
 
     inline bool is_admitted(uint32_t iosurface_id,
@@ -604,6 +647,12 @@ struct HostImportSurfaceState {
 
     inline void apply_pageoff_seed(uint32_t locked_seed) {
         synced_seed = locked_seed;
+        seed_valid = true;
+        needs_gl2_inv = true;
+    }
+
+    inline void apply_pageoff_failed(uint32_t observed_seed) {
+        synced_seed = observed_seed;
         seed_valid = true;
         needs_gl2_inv = true;
     }

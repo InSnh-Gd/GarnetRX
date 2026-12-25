@@ -1512,8 +1512,8 @@ static int test_ro_nocopy_vram_promotion_plan() {
         CHECK(!plan_ro_nocopy_vram_promotion(p));
     }
 
-    /* WindowServer GTT recycle pool cap tightened to 32 MiB while apps keep 128 MiB. */
-    CHECK(default_gtt_recycle_cap(true) == 32ull * 1024ull * 1024ull);
+    /* Keep WindowServer and app GTT recycle pool caps at 128 MiB so 5K frames do not thrash BO alloc/free. */
+    CHECK(default_gtt_recycle_cap(true) == kDefaultGttRecycleCap);
     CHECK(default_gtt_recycle_cap(false) == kDefaultGttRecycleCap);
 
     ++g_suites_passed;

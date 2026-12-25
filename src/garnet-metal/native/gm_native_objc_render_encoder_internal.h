@@ -141,7 +141,10 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
         scPool.reserve(64u);
         scratchMainDraws.reserve(1024u);
         batchSpec.subpasses.reserve(8u);
+        usedIoSurfaceTextures.reserve(16u);
     }
+
+    std::vector<std::pair<GarnetNativeTexture *, bool>> usedIoSurfaceTextures;
 
     void clear_keep_capacity() {
         draws.clear();
@@ -151,6 +154,7 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
         vpPool.clear();
         scPool.clear();
         scratchMainDraws.clear();
+        usedIoSurfaceTextures.clear();
         for (auto &sp : batchSpec.subpasses) {
             sp.draws.clear();
             sp.color_targets.clear();
@@ -333,11 +337,42 @@ inline uint32_t color_fetch_phys_mask(uint32_t colorFetch, uint32_t binding) {
     return physMask;
 }
 
+inline void record_used_iosurface_texture(
+    RenderEncoderPools &pools,
+    GarnetNativeTexture *tex,
+    bool isWrite) {
+    if (!tex || ![tex gmHasIoSurface]) return;
+    GarnetNativeTexture *root = [tex gmRootTexture] ?: tex;
+    for (auto &entry : pools.usedIoSurfaceTextures) {
+        if (entry.first == root) {
+            entry.second = entry.second || isWrite;
+            return;
+        }
+    }
+    pools.usedIoSurfaceTextures.emplace_back(root, isWrite);
+}
+
+template <typename WriteBeginFn>
 inline void sync_sampled_render_surfaces(
     const RenderEncoderPools &pools,
     const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
-    bool &ioAccelNeedsGl2Inv) {
+    bool &ioAccelNeedsGl2Inv,
+    WriteBeginFn &&onWrite) {
     InlinePtrDedupSet<16u> syncedRoots;
+    for (const auto &u : pools.usedIoSurfaceTextures) {
+        GarnetNativeTexture *utex = u.first;
+        if (!utex || ![utex gmHasIoSurface]) continue;
+        const bool isWrite = u.second;
+        GarnetNativeTexture *root = [utex gmRootTexture] ?: utex;
+        if (!syncedRoots.insert((__bridge const void *)root)) continue;
+        if (submitCtx.on_iosurface_use) submitCtx.on_iosurface_use(utex, isWrite);
+        if (isWrite) {
+            onWrite(root);
+        } else {
+            [utex gmBeginIoSurfaceUse:NO overwrite:NO];
+        }
+        if ([root gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
+    }
     auto syncSlice = [&](gm::native::RenderSliceRange rng) {
         const uint32_t tc = pools.texPool.slice_count(rng);
         const auto *tp = pools.texPool.slice_data(rng);
