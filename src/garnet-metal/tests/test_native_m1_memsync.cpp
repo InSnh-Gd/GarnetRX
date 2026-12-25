@@ -1452,6 +1452,70 @@ static int test_grba_v3_cache_and_pretranslate() {
     return 0;
 }
 
+static int test_ro_nocopy_vram_promotion_plan() {
+    RoNoCopyVramPlanInput base{};
+    base.is_window_server = false;
+    base.is_read_only = true;
+    base.is_full_bar = true;
+    base.length_bytes = 4ull << 20;          /* 4 MiB */
+    base.free_vram_bytes = 8ull << 30;       /* 8 GiB */
+    base.env_override = nullptr;
+
+    /* Default-ON: large read-only mmap on Full-BAR with ample VRAM headroom promotes. */
+    CHECK(plan_ro_nocopy_vram_promotion(base));
+    {
+        auto p = base;
+        p.env_override = "1";
+        CHECK(plan_ro_nocopy_vram_promotion(p));
+    }
+    /* Kill-switch GARNET_NATIVE_RO_MMAP_VRAM=0 disables promotion. */
+    {
+        auto p = base;
+        p.env_override = "0";
+        CHECK(!plan_ro_nocopy_vram_promotion(p));
+    }
+    /* WindowServer never promotes NoCopy buffers to VRAM. */
+    {
+        auto p = base;
+        p.is_window_server = true;
+        CHECK(!plan_ro_nocopy_vram_promotion(p));
+    }
+    /* Writable NoCopy buffers stay zero-copy GTT (CPU writes must stay coherent). */
+    {
+        auto p = base;
+        p.is_read_only = false;
+        CHECK(!plan_ro_nocopy_vram_promotion(p));
+    }
+    /* Small-BAR stays zero-copy GTT. */
+    {
+        auto p = base;
+        p.is_full_bar = false;
+        CHECK(!plan_ro_nocopy_vram_promotion(p));
+    }
+    /* Small (< 1 MiB) buffers stay zero-copy GTT. */
+    {
+        auto p = base;
+        p.length_bytes = kRoNoCopyVramDefaultMinBytes - 1ull;
+        CHECK(!plan_ro_nocopy_vram_promotion(p));
+        p.length_bytes = kRoNoCopyVramDefaultMinBytes;
+        CHECK(plan_ro_nocopy_vram_promotion(p));
+    }
+    /* Safe VRAM headroom watermark (free_vram > length + 512 MiB). */
+    {
+        auto p = base;
+        p.length_bytes = 256ull << 20;
+        p.free_vram_bytes = p.headroom_bytes + p.length_bytes - 1ull;
+        CHECK(!plan_ro_nocopy_vram_promotion(p));
+        p.free_vram_bytes = p.headroom_bytes + p.length_bytes;
+        CHECK(plan_ro_nocopy_vram_promotion(p));
+        p.free_vram_bytes = p.headroom_bytes;
+        CHECK(!plan_ro_nocopy_vram_promotion(p));
+    }
+
+    ++g_suites_passed;
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -1465,7 +1529,9 @@ int main() {
         return 1;
     if (test_grba_v3_cache_and_pretranslate() != 0)
         return 1;
-    std::printf("test_native_m1_memsync: %d/5 suites PASS (all 6 RDNA 4 SKUs, real Mesa ac_surface/ac_descriptors, hazards, staging retirement, timeline fast-path, GRBA v3 cache & pretranslate verified)\n",
+    if (test_ro_nocopy_vram_promotion_plan() != 0)
+        return 1;
+    std::printf("test_native_m1_memsync: %d/6 suites PASS (all 6 RDNA 4 SKUs, real Mesa ac_surface/ac_descriptors, hazards, staging retirement, timeline fast-path, GRBA v3 cache & pretranslate, RO NoCopy VRAM plan verified)\n",
                 g_suites_passed);
     return 0;
 }

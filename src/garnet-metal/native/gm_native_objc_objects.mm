@@ -931,10 +931,38 @@ static bool probe_host_range_readonly(const void *ptr,
             }
             return nil;
         }
+        static const char *const kRoMmapVramEnv = std::getenv(gm::native::kRoNoCopyVramEnvVar);
         gm::native::NativeBuffer impBo{};
+        bool promotedVram = false;
         {
             std::lock_guard<std::mutex> runLock(core->runnerMutex);
-            if (!core->runner || !core->runner->is_initialized() ||
+            if (!core->runner || !core->runner->is_initialized()) {
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(5, @"compute runner not initialized");
+                }
+                return nil;
+            }
+            const uint64_t totalVram = core->barInfo.vram_size_kb * 1024ull;
+            const uint64_t usedBytes = core->runner->client_resource_bytes();
+            gm::native::RoNoCopyVramPlanInput vplan{};
+            vplan.is_window_server = isWs;
+            vplan.is_read_only = readOnly;
+            vplan.is_full_bar = (core->barInfo.bar_class == gm::native::BarClass::FullBar);
+            vplan.length_bytes = static_cast<uint64_t>(length);
+            vplan.free_vram_bytes = (totalVram > usedBytes) ? (totalVram - usedBytes) : 0ull;
+            vplan.env_override = kRoMmapVramEnv;
+            if (gm::native::plan_ro_nocopy_vram_promotion(vplan)) {
+                gm::native::NativeBuffer vramBo{};
+                std::string vramErr;
+                if (core->runner->alloc_buffer(static_cast<uint64_t>(length), true, vramBo, vramErr) &&
+                    vramBo.is_vram && vramBo.cpu != nullptr) {
+                    impBo = vramBo;
+                    promotedVram = true;
+                } else if (vramBo.gpu_va != 0ull) {
+                    core->runner->free_buffer(vramBo);
+                }
+            }
+            if (!promotedVram &&
                 !core->runner->import_host_buffer(pointer, static_cast<uint64_t>(length),
                                                   readOnly, impBo, impErr)) {
                 if (error) {
@@ -945,6 +973,10 @@ static bool probe_host_range_readonly(const void *ptr,
                 return nil;
             }
             core->runner->count_client_resource(impBo);
+        }
+        if (promotedVram) {
+            std::memcpy(impBo.cpu, pointer, length);
+            std::atomic_thread_fence(std::memory_order_release);
         }
         _core = std::move(core);
         _device = device;
@@ -1105,7 +1137,7 @@ static bool probe_host_range_readonly(const void *ptr,
 }
 
 - (nullable void *)contents {
-    return _bo.cpu;
+    return (_noCopyUserPtr != nullptr) ? _noCopyUserPtr : _bo.cpu;
 }
 
 - (uint64_t)gpuAddress {

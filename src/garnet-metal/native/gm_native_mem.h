@@ -269,6 +269,40 @@ inline bool probe_host_vm_range_readonly(uint64_t start_addr,
     return classify_host_vm_prot(any_missing_read, any_missing_write, out_read_only, out_error);
 }
 
+inline constexpr const char *kRoNoCopyVramEnvVar          = "GARNET_NATIVE_RO_MMAP_VRAM";
+inline constexpr uint64_t    kRoNoCopyVramDefaultMinBytes = 1024ull * 1024ull;          /* 1 MiB */
+inline constexpr uint64_t    kRoNoCopyVramHeadroomBytes   = 512ull * 1024ull * 1024ull; /* 512 MiB */
+
+struct RoNoCopyVramPlanInput {
+    bool        is_window_server = false;
+    bool        is_read_only     = false;
+    bool        is_full_bar      = false;
+    uint64_t    length_bytes     = 0ull;
+    uint64_t    free_vram_bytes  = 0ull;
+    uint64_t    min_bytes        = kRoNoCopyVramDefaultMinBytes;
+    uint64_t    headroom_bytes   = kRoNoCopyVramHeadroomBytes;
+    const char *env_override     = nullptr;
+};
+
+/* Decide whether a verified read-only mmap newBufferWithBytesNoCopy: range should be
+ * promoted to a Full-BAR VRAM copy (keeping _noCopyUserPtr for CPU reads) instead of
+ * zero-copy GTT host_import. Default-ON; GARNET_NATIVE_RO_MMAP_VRAM=0 disables. */
+inline bool plan_ro_nocopy_vram_promotion(const RoNoCopyVramPlanInput &in) {
+    if (in.env_override && in.env_override[0] == '0' && in.env_override[1] == '\0') {
+        return false;
+    }
+    if (in.is_window_server || !in.is_read_only || !in.is_full_bar) {
+        return false;
+    }
+    if (in.length_bytes == 0ull || in.length_bytes < in.min_bytes) {
+        return false;
+    }
+    if (in.free_vram_bytes <= in.headroom_bytes) {
+        return false;
+    }
+    return in.length_bytes <= (in.free_vram_bytes - in.headroom_bytes);
+}
+
 inline bool compute_radeon_has_gfx12_dcc(bool is_gfx12,
                                          uint32_t drm_minor,
                                          bool supports_dcc_write_compress_disable) {
