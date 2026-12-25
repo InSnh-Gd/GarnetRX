@@ -613,6 +613,7 @@ struct CrossLibLinkedCandidate {
     const uint8_t *bitcode = nullptr;
     size_t bitcode_len = 0u;
     bool same_library = false;
+    std::string link_name; /* specializedName alias if distinct from entry_name */
 };
 
 struct CrossLibLinkedPlan {
@@ -660,8 +661,9 @@ inline bool plan_cross_library_linked_targets(
             out_error = "cross-library linked function missing AIR bitcode: " + c.entry_name;
             return false;
         }
+        const std::string &sym_key = c.link_name.empty() ? c.entry_name : c.link_name;
         const uint64_t h = c.same_library ? 0ull : fnv1a_bitcode_hash(c.bitcode, c.bitcode_len);
-        auto sit = seen_syms.find(c.entry_name);
+        auto sit = seen_syms.find(sym_key);
         if (sit != seen_syms.end()) {
             if (sit->second.same_library != c.same_library ||
                 (!c.same_library &&
@@ -669,13 +671,13 @@ inline bool plan_cross_library_linked_targets(
                   !same_bytes(sit->second.bitcode, sit->second.bitcode_len,
                               c.bitcode, c.bitcode_len)))) {
                 out = {};
-                out_error = "ambiguous linked function across libraries: " + c.entry_name;
+                out_error = "ambiguous linked function across libraries: " + sym_key;
                 return false;
             }
             continue;
         }
-        seen_syms.emplace(c.entry_name, SeenSym{c.same_library, h, c.bitcode, c.bitcode_len});
-        out.all_names.push_back(c.entry_name);
+        seen_syms.emplace(sym_key, SeenSym{c.same_library, h, c.bitcode, c.bitcode_len});
+        out.all_names.push_back(sym_key);
         if (!c.same_library) {
             out.external_candidate_idxs.push_back(i);
             auto &bucket = seen_mods[h];

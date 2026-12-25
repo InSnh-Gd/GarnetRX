@@ -160,6 +160,7 @@ struct NativeCompiledKernel {
 struct NativeExternalLinkedTarget {
     std::vector<uint8_t> bitcode;
     std::string entry_name;
+    std::string link_name; /* specializedName alias if distinct from entry_name */
     std::vector<NativeFuncConstBinding> func_constants;
 };
 

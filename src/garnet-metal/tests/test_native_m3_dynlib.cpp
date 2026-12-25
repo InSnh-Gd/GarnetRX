@@ -207,11 +207,11 @@ static void test_cross_library_linked_target_dedup() {
     std::vector<uint8_t> bcLibB = make_fake_bitcode(0x22u);
 
     std::vector<CrossLibLinkedCandidate> cands = {
-        {"same_fn", nullptr, 0u, true},
-        {"ext_a1", bcLibA.data(), bcLibA.size(), false},
-        {"ext_a2", bcLibACopy.data(), bcLibACopy.size(), false},
-        {"ext_a1", bcLibACopy.data(), bcLibACopy.size(), false}, /* duplicate same sym+mod */
-        {"ext_b1", bcLibB.data(), bcLibB.size(), false},
+        {"same_fn", nullptr, 0u, true, ""},
+        {"ext_a1", bcLibA.data(), bcLibA.size(), false, ""},
+        {"ext_a2", bcLibACopy.data(), bcLibACopy.size(), false, ""},
+        {"ext_a1", bcLibACopy.data(), bcLibACopy.size(), false, ""}, /* duplicate same sym+mod */
+        {"ext_b1", bcLibB.data(), bcLibB.size(), false, ""},
     };
     CrossLibLinkedPlan plan;
     CHECK(plan_cross_library_linked_targets(cands, plan, err),
@@ -223,26 +223,40 @@ static void test_cross_library_linked_target_dedup() {
 
     /* Ambiguous symbol across two different external libraries fails closed. */
     std::vector<CrossLibLinkedCandidate> ambigExt = {
-        {"clash", bcLibA.data(), bcLibA.size(), false},
-        {"clash", bcLibB.data(), bcLibB.size(), false},
+        {"clash", bcLibA.data(), bcLibA.size(), false, ""},
+        {"clash", bcLibB.data(), bcLibB.size(), false, ""},
     };
     CHECK(!plan_cross_library_linked_targets(ambigExt, plan, err),
           "ambiguous symbol across external libraries rejected");
 
     /* Ambiguous symbol between caller library and external library fails closed. */
     std::vector<CrossLibLinkedCandidate> ambigSelf = {
-        {"clash", nullptr, 0u, true},
-        {"clash", bcLibA.data(), bcLibA.size(), false},
+        {"clash", nullptr, 0u, true, ""},
+        {"clash", bcLibA.data(), bcLibA.size(), false, ""},
     };
     CHECK(!plan_cross_library_linked_targets(ambigSelf, plan, err),
           "ambiguous symbol between caller and external library rejected");
 
     /* Cross-library candidate without bitcode fails closed. */
     std::vector<CrossLibLinkedCandidate> missingBc = {
-        {"ext_nobc", nullptr, 0u, false},
+        {"ext_nobc", nullptr, 0u, false, ""},
     };
     CHECK(!plan_cross_library_linked_targets(missingBc, plan, err),
           "cross-library function missing bitcode rejected");
+
+    /* Specialized-name aliases (e.g. RenderBox custom_fn -> clampToEdges_v1) stay distinct. */
+    std::vector<CrossLibLinkedCandidate> aliases = {
+        {"clampToEdges_v1", bcLibA.data(), bcLibA.size(), false, "custom_fn"},
+        {"clampToEdges_v1", bcLibA.data(), bcLibA.size(), false, "custom_fn_2"},
+    };
+    CHECK(plan_cross_library_linked_targets(aliases, plan, err),
+          "specializedName aliases plan cleanly");
+    CHECK(plan.all_names.size() == 2u &&
+              plan.all_names[0] == "custom_fn" &&
+              plan.all_names[1] == "custom_fn_2" &&
+              plan.external_candidate_idxs.size() == 2u &&
+              plan.unique_external_modules == 1u,
+          "specializedName aliases keep distinct link names and share module count");
     ++g_pass;
 }
 

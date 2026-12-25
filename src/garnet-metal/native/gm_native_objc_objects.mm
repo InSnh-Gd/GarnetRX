@@ -2013,9 +2013,14 @@ supportIndirectCommandBuffers:supportIcb
             }
             return nil;
         }
+        NSString *lname = [lfn name];
+        std::string symStr(ename.UTF8String);
+        std::string linkStr = (lname && lname.length > 0) ? std::string(lname.UTF8String) : symStr;
+        const bool hasAlias = (linkStr != symStr);
         NSData *lbc = [lfn gmBitcodeData];
-        /* A specialized function keeps its own constants, so it links like one from another library. */
-        const bool sameLib = entryBC && lbc && [lbc isEqualToData:entryBC] && [lfn gmFuncConstants].empty();
+        /* A specialized function keeps its own constants or alias name, so it links like one from another library. */
+        const bool sameLib =
+            entryBC && lbc && [lbc isEqualToData:entryBC] && [lfn gmFuncConstants].empty() && !hasAlias;
         if (!sameLib && (!lbc || lbc.length == 0)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
@@ -2024,11 +2029,12 @@ supportIndirectCommandBuffers:supportIcb
             return nil;
         }
         gm::native::dynlib::CrossLibLinkedCandidate cand;
-        cand.entry_name.assign(ename.UTF8String);
+        cand.entry_name = std::move(symStr);
+        cand.link_name = linkStr;
         cand.bitcode = (!sameLib && lbc) ? static_cast<const uint8_t *>(lbc.bytes) : nullptr;
         cand.bitcode_len = (!sameLib && lbc) ? static_cast<size_t>(lbc.length) : 0u;
         cand.same_library = sameLib;
-        pubNames.push_back(cand.entry_name);
+        pubNames.push_back(std::move(linkStr));
         candidates.push_back(std::move(cand));
         [validatedLinked addObject:lfn];
     }
@@ -2043,12 +2049,14 @@ supportIndirectCommandBuffers:supportIcb
         }
         for (size_t idx : crossPlan.external_candidate_idxs) {
             const auto &c = candidates[idx];
-            if (!existingExtSyms.insert(c.entry_name).second) {
+            const std::string &dedupKey = c.link_name.empty() ? c.entry_name : c.link_name;
+            if (!existingExtSyms.insert(dedupKey).second) {
                 continue;
             }
             gm::native::NativeExternalLinkedTarget et;
             et.bitcode.assign(c.bitcode, c.bitcode + c.bitcode_len);
             et.entry_name = c.entry_name;
+            et.link_name = c.link_name;
             et.func_constants = [validatedLinked[idx] gmFuncConstants];
             _externalLinkedTargets.push_back(std::move(et));
         }
@@ -2577,12 +2585,15 @@ supportIndirectCommandBuffers:supportIcb
     }
     auto *fn = static_cast<GarnetNativeFunction *>(function);
     NSString *wantEntry = [fn gmEntryName];
-    if (!wantEntry || wantEntry.length == 0) {
+    NSString *wantName = [fn name];
+    if ((!wantEntry || wantEntry.length == 0) && (!wantName || wantName.length == 0)) {
         return nil;
     }
-    const std::string want(wantEntry.UTF8String);
+    const std::string wantE = (wantEntry && wantEntry.length > 0) ? std::string(wantEntry.UTF8String) : std::string();
+    const std::string wantN = (wantName && wantName.length > 0) ? std::string(wantName.UTF8String) : std::string();
     for (uint32_t i = 0u; i < static_cast<uint32_t>(_linkedFunctionNames.size()); ++i) {
-        if (_linkedFunctionNames[i] == want) {
+        if ((!wantN.empty() && _linkedFunctionNames[i] == wantN) ||
+            (!wantE.empty() && _linkedFunctionNames[i] == wantE)) {
             return [[GarnetNativeFunctionHandle alloc] initWithDevice:_device
                                                                  name:fn.name ?: wantEntry
                                                          functionType:fn.functionType

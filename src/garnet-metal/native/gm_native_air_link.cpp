@@ -142,8 +142,12 @@ bool link_air_functions(const std::shared_ptr<gm::air::AirModule> &mod,
             t.module = emod;
             t.entry_name = matchedEntry;
             t.func_constants = lowering_constants(ext.func_constants);
-            low_opts.linked_functions[ext.entry_name] = t;
-            if (matchedEntry != ext.entry_name) {
+            const std::string &regName = ext.link_name.empty() ? ext.entry_name : ext.link_name;
+            low_opts.linked_functions[regName] = t;
+            if (ext.entry_name != regName) {
+                low_opts.linked_functions[ext.entry_name] = t;
+            }
+            if (matchedEntry != regName && matchedEntry != ext.entry_name) {
                 low_opts.linked_functions[matchedEntry] = std::move(t);
             }
         }

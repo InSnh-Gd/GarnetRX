@@ -2479,6 +2479,54 @@ static const void *gm_resource_root(id obj) {
                 poisonAllRemaining(batchIdx, se);
                 return se;
             }
+            auto submitSdmaCopiesOrCompute = [&](const std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> &ops) -> NSError * {
+                uint64_t seq = 0ull;
+                gm::native::NativeSubmitResult res;
+                {
+                    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                    res = _core->runner->run_sdma_copies_async(ops, outPending.timeoutNS, seq);
+                }
+                if (res.ok) {
+                    recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
+                    if (queue) [queue gmSetLastSdmaSeq:seq];
+                    return nil;
+                }
+                if (res.error.find("-12") != std::string::npos) {
+                    std::string kerr;
+                    std::vector<gm::native::NativeDispatchSpec> specs;
+                    specs.reserve(ops.size());
+                    gm::native::NativeSubmitOptions copts{};
+                    copts.timeout_ns = outPending.timeoutNS;
+                    uint64_t cseq = 0ull;
+                    gm::native::NativeSubmitResult cres;
+                    {
+                        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                        const auto *k = gm::native::mtl::ensure_meta_buffer_blit_kernel_locked(*_core, false, kerr);
+                        if (k) {
+                            for (const auto &op : ops) {
+                                gm::native::NativeDispatchSpec sp{};
+                                sp.kernel = k;
+                                sp.threads[0] = 64u;
+                                sp.groups[0] = gm_native_compute_blit_groups_x(op.byte_count);
+                                sp.use_raw_user_data = true;
+                                sp.raw_num_user_sgprs = 6u;
+                                gm_native_compute_blit_pack_copy_sgprs(op.src_va, op.dst_va, op.byte_count, sp.raw_user_data);
+                                specs.push_back(sp);
+                            }
+                            cres = _core->runner->run_dispatches_async(specs, copts, cseq);
+                        }
+                    }
+                    if (cres.ok) {
+                        recordTicket(gm::native::PendingGpuEngine::Compute, cseq, 0ull, cres);
+                        if (queue) [queue gmSetLastComputeSeq:cseq tlVal:0ull];
+                        return nil;
+                    }
+                }
+                recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
+                return gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"SDMA copy failed: %s", res.error.c_str()]);
+            };
+
             std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> sdmaOps;
             for (const auto &c : batch.copies) {
                 retainObj(c.srcBuf);
@@ -2493,39 +2541,19 @@ static const void *gm_resource_root(id obj) {
                     dVA += chunk;
                     rem -= chunk;
                     if (sdmaOps.size() >= gm::native::mtl::kMaxSdmaCopiesPerBatch) {
-                        uint64_t seq = 0ull;
-                        gm::native::NativeSubmitResult res;
-                        {
-                            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                            res = _core->runner->run_sdma_copies_async(sdmaOps, outPending.timeoutNS, seq);
-                        }
-                        recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
-                        if (!res.ok) {
-                            NSError *ret = gm::native::mtl::make_native_objc_error(
-                                4, [NSString stringWithFormat:@"SDMA copy failed: %s", res.error.c_str()]);
+                        if (NSError *ret = submitSdmaCopiesOrCompute(sdmaOps)) {
                             poisonAllRemaining(batchIdx, ret);
                             return ret;
                         }
-                        if (queue) [queue gmSetLastSdmaSeq:seq];
                         sdmaOps.clear();
                     }
                 }
             }
             if (!sdmaOps.empty()) {
-                uint64_t seq = 0ull;
-                gm::native::NativeSubmitResult res;
-                {
-                    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                    res = _core->runner->run_sdma_copies_async(sdmaOps, outPending.timeoutNS, seq);
-                }
-                recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
-                if (!res.ok) {
-                    NSError *ret = gm::native::mtl::make_native_objc_error(
-                        4, [NSString stringWithFormat:@"SDMA copy failed: %s", res.error.c_str()]);
+                if (NSError *ret = submitSdmaCopiesOrCompute(sdmaOps)) {
                     poisonAllRemaining(batchIdx, ret);
                     return ret;
                 }
-                if (queue) [queue gmSetLastSdmaSeq:seq];
             }
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::BlitFill) {
             if (NSError *he = flushPendingHostWaits()) {
@@ -2567,15 +2595,50 @@ static const void *gm_resource_root(id obj) {
                     res = _core->runner->run_sdma_const_fills_async(
                         fillOps, outPending.timeoutNS, seq);
                 }
+                if (res.ok) {
+                    fillOps.clear();
+                    recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
+                    if (queue) [queue gmSetLastSdmaSeq:seq];
+                    return nil;
+                }
+                if (res.error.find("-12") != std::string::npos) {
+                    std::string kerr;
+                    std::vector<gm::native::NativeDispatchSpec> specs;
+                    specs.reserve(fillOps.size());
+                    gm::native::NativeSubmitOptions copts{};
+                    copts.timeout_ns = outPending.timeoutNS;
+                    uint64_t cseq = 0ull;
+                    gm::native::NativeSubmitResult cres;
+                    {
+                        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                        const auto *k = gm::native::mtl::ensure_meta_buffer_blit_kernel_locked(*_core, true, kerr);
+                        if (k) {
+                            for (const auto &op : fillOps) {
+                                gm::native::NativeDispatchSpec sp{};
+                                sp.kernel = k;
+                                sp.threads[0] = 64u;
+                                sp.groups[0] = gm_native_compute_blit_groups_x(op.byte_count);
+                                sp.use_raw_user_data = true;
+                                sp.raw_num_user_sgprs = 5u;
+                                gm_native_compute_blit_pack_fill_sgprs(
+                                    op.dst_va, op.byte_count, static_cast<uint8_t>(op.u32_value & 0xFFu), sp.raw_user_data);
+                                specs.push_back(sp);
+                            }
+                            cres = _core->runner->run_dispatches_async(specs, copts, cseq);
+                        }
+                    }
+                    if (cres.ok) {
+                        fillOps.clear();
+                        recordTicket(gm::native::PendingGpuEngine::Compute, cseq, 0ull, cres);
+                        if (queue) [queue gmSetLastComputeSeq:cseq tlVal:0ull];
+                        return nil;
+                    }
+                }
                 fillOps.clear();
                 recordTicket(gm::native::PendingGpuEngine::Sdma, seq, 0ull, res);
-                if (!res.ok) {
-                    return gm::native::mtl::make_native_objc_error(
-                        4, [NSString stringWithFormat:@"SDMA const fill failed: %s",
-                                                      res.error.c_str()]);
-                }
-                if (queue) [queue gmSetLastSdmaSeq:seq];
-                return nil;
+                return gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"SDMA const fill failed: %s",
+                                                  res.error.c_str()]);
             };
 
             for (const auto &f : batch.fills) {
