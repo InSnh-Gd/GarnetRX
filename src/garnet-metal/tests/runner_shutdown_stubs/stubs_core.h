@@ -297,6 +297,11 @@ int glsl_get_natural_size_align_bytes(void *t);
 #ifdef __cplusplus
 } // extern "C"
 
+struct gm_gfx12_rt_lower_options {
+    bool allow_multi_level = false;
+    uint32_t max_mlas_levels = 1u;
+};
+
 struct gm_aco_compute_compile_options {
     enum radeon_family family = CHIP_GFX1200;
     bool requires_simdgroup_32 = false;
@@ -305,6 +310,7 @@ struct gm_aco_compute_compile_options {
     bool partial_threadgroups = false;
     bool dynamic_workgroup_size = false;
     bool enable_inline_buffer_sgprs = true;
+    gm_gfx12_rt_lower_options rt_opts = {};
     bool record_asm = true;
     bool record_ir = false;
 };
@@ -386,6 +392,8 @@ struct GmAirLoweringOptions {
     bool dynamic_workgroup_size = false;
     bool rt_vft_use_remap_table = false;
     bool rt_ift_use_remap_table = false;
+    bool rt_allow_multi_level = false;
+    uint32_t rt_max_instancing_levels = 1u;
     bool rt_enable_sidecar_curves_motion = false;
     uint32_t rt_sidecar_slot = UINT32_MAX;
     uint32_t local_size_override[3] = {0, 0, 0};
@@ -406,6 +414,8 @@ struct GmAirReflectionMeta {
     bool uses_log = false;
     uint32_t imageblock_stride = 0u;
     bool requires_simdgroup_32 = false;
+    bool rt_uses_multi_level = false;
+    uint32_t rt_mlas_levels = 1u;
     std::vector<GmAirBinding> bindings;
     std::vector<GmAirInlineSamplerInfo> inline_samplers;
 };

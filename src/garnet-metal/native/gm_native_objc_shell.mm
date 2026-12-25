@@ -413,7 +413,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 }
 
 - (BOOL)supportsRaytracingFromRender {
-    return NO;
+    return [self supportsRaytracing];
 }
 
 - (BOOL)supportsFunctionPointers {

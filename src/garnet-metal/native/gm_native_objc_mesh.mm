@@ -1074,6 +1074,9 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         topts.family = radInfo->family;
         topts.requires_simdgroup_32 = true;
         topts.enable_inline_buffer_sgprs = false;
+        topts.rt_opts.allow_multi_level = objNir.meta.rt_uses_multi_level;
+        topts.rt_opts.max_mlas_levels =
+            objNir.meta.rt_uses_multi_level ? objNir.meta.rt_mlas_levels : 1u;
         topts.record_asm = false;
         topts.record_ir = false;
         gm_aco_compiled_shader tcomp = gm_mesa_compile_task_gfx12(objNir.nir, radInfo, topts);
@@ -1154,6 +1157,12 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     }
     mopts.ms_wave32 = true;
     mopts.fs_wave32 = true;
+    const bool anyMeshRtMlas = meshNir0.meta.rt_uses_multi_level ||
+                               (fragNir0.nir && fragNir0.meta.rt_uses_multi_level);
+    const uint32_t maxMeshRtMlas = std::max(
+        meshNir0.meta.rt_mlas_levels, fragNir0.nir ? fragNir0.meta.rt_mlas_levels : 1u);
+    mopts.rt_opts.allow_multi_level = anyMeshRtMlas;
+    mopts.rt_opts.max_mlas_levels = anyMeshRtMlas ? maxMeshRtMlas : 1u;
     for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
         mopts.color_formats[i] = static_cast<GmColorAttachmentFormat>(
             gm::native::mtl::mtl_format_to_color_attachment_fmt(rpdIn.colors[i].pixel_format));

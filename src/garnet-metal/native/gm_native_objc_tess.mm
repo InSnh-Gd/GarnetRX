@@ -535,6 +535,7 @@ GmGfxCompiledPipeline compile_tess_render_pipeline(
     topts.enable_inline_buffer_sgprs = true;
     topts.tes_requires_simdgroup_32 = gfxOpts.vs_requires_simdgroup_32;
     topts.fs_requires_simdgroup_32 = gfxOpts.fs_requires_simdgroup_32;
+    topts.rt_opts = gfxOpts.rt_opts;
     topts.record_asm = false;
     topts.record_ir = false;
 

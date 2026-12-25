@@ -1370,25 +1370,29 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     low_opts.stage_input = stage_input_from_constants(func_constants);
     /* Pure-native always uses the GVFT remap BO ABI for IFT (including 0-slot empty tables). */
     low_opts.rt_ift_use_remap_table = true;
+    low_opts.rt_allow_multi_level = true;
+    low_opts.rt_max_instancing_levels = 3u;
     if (enable_rt_sidecar) {
         low_opts.rt_enable_sidecar_curves_motion = true;
         low_opts.rt_sidecar_slot = rt::kNativeRtSidecarSlot;
     }
     if (!link_air_functions(mod, linked_function_names, external_linked_targets, linked_function_groups,
-                            low_opts, out_error)) {
+                            low_opts, out_error))
         return false;
-    }
 
     gm::air::GmAirNirOutput nir_out = gm::air::lower_air_to_nir(comp_opts, *mod, *entry, low_opts);
     if (nir_out.status != gm::air::GM_AIR_OK || !nir_out.nir) {
         out_error = "lower_air_to_nir failed: " + nir_out.error_detail;
         return false;
     }
-
     nir_shader *nir = nir_out.nir;
+    if (nir_out.meta.rt_mlas_levels > 3u) {
+        ralloc_free(nir);
+        out_error = "RT multi-level instancing depth exceeds GFX12 limit (3)";
+        return false;
+    }
     if (!nir->info.cs.has_cooperative_matrix) {
         gm_mesa_cleanup_air_nir(nir);
-
         /* Lower remaining dynamically-indexed private arrays to GFX12 scratch or if-else trees. */
         NIR_PASS(_, nir, nir_lower_vars_to_scratch, 128,
                  glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
@@ -1408,13 +1412,12 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     aco_opts.partial_threadgroups = partial_threadgroups;
     aco_opts.dynamic_workgroup_size = dynamic_workgroup_size;
     aco_opts.enable_inline_buffer_sgprs = true;
+    aco_opts.rt_opts.allow_multi_level = nir_out.meta.rt_uses_multi_level;
+    aco_opts.rt_opts.max_mlas_levels = nir_out.meta.rt_uses_multi_level ? nir_out.meta.rt_mlas_levels : 1u;
     aco_opts.record_asm = true;
     aco_opts.record_ir = false;
-
-    gm_aco_compiled_shader compiled =
-        gm_mesa_compile_compute_nir_gfx12(nir, &impl_->rad_info, aco_opts);
+    gm_aco_compiled_shader compiled = gm_mesa_compile_compute_nir_gfx12(nir, &impl_->rad_info, aco_opts);
     ralloc_free(nir);
-
     if (!compiled.ok) {
         out_error = "gm_mesa_compile_compute_nir_gfx12 failed: " + compiled.error;
         return false;

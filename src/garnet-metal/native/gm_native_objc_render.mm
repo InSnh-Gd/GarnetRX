@@ -426,6 +426,9 @@ nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
     /* Pure-native Stage Binding Table has no Tier-1 argbuf descriptor slots (256+);
      * treat struct-of-pointer arguments as Tier-2 64-bit GPU VA loads (BDA). */
     lowOpts.tier2_argbuf = true;
+    lowOpts.rt_ift_use_remap_table = true;
+    lowOpts.rt_allow_multi_level = true;
+    lowOpts.rt_max_instancing_levels = 3u;
     lowOpts.func_constants = gm::native::lowering_constants([fn gmFuncConstants]);
     if (!gm::native::link_air_functions(mod, &links.names, &links.external, &links.groups, lowOpts, out_error)) {
         return nullptr;
@@ -434,6 +437,12 @@ nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
     out = gm::air::lower_air_to_nir(compOpts, *mod, *entry, lowOpts);
     if (out.status != gm::air::GM_AIR_OK || !out.nir) {
         out_error = "lower_air_to_nir failed: " + out.error_detail;
+        return nullptr;
+    }
+    if (out.meta.rt_mlas_levels > 3u) {
+        ralloc_free(out.nir);
+        out.nir = nullptr;
+        out_error = "RT multi-level instancing depth exceeds GFX12 limit (3)";
         return nullptr;
     }
     return out.nir;
@@ -1084,6 +1093,12 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     copts.record_ir = false;
     copts.vs_requires_simdgroup_32 = vsNirOut.meta.requires_simdgroup_32;
     copts.fs_requires_simdgroup_32 = fsObj ? fsNirOut.meta.requires_simdgroup_32 : false;
+    const bool anyRtMlas =
+        vsNirOut.meta.rt_uses_multi_level || (fsObj && fsNirOut.meta.rt_uses_multi_level);
+    const uint32_t maxRtMlas = std::max(
+        vsNirOut.meta.rt_mlas_levels, fsObj ? fsNirOut.meta.rt_mlas_levels : 1u);
+    copts.rt_opts.allow_multi_level = anyRtMlas;
+    copts.rt_opts.max_mlas_levels = anyRtMlas ? maxRtMlas : 1u;
 
     for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
         copts.color_formats[i] = static_cast<GmColorAttachmentFormat>(
