@@ -1515,6 +1515,7 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
         d.raster.linked_vs_out_cntl = ps.pa_cl_vs_out_cntl;
         d.raster.point_sprite_enable = ps.fs_uses_point_coord;
         d.raster.vs_writes_point_size = ps.vs_writes_point_size;
+        d.raster.rasterizer_discard = ![_pipeline gmRasterizationEnabled];
     } else if (_meshPipeline) {
         const auto &ps = [_meshPipeline gmGfxPipelineState];
         d.raster.linked_vs_out_cntl = ps.pa_cl_vs_out_cntl;

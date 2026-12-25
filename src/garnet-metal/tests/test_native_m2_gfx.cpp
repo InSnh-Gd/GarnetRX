@@ -1946,6 +1946,25 @@ static int test_smart_gfx12_pass_barriers_and_scopes(void) {
         CHECK(res.oracle.db_flush_events == 0u);
         CHECK(res.oracle.vgt_flush_events == 0u);
     }
+
+    /* 8. Depth-less pass still emits PA_CL_VPORT_ZSCALE/ZOFFSET, and rasterizer_discard
+     * sets PA_CL_CLIP_CNTL.DX_RASTERIZATION_KILL cleanly on attachmentless passes. */
+    {
+        NativeGfxRenderPassSpec spec = make_base_spec(false);
+        spec.color_targets.clear();
+        spec.initial_viewport = {0.0f, 0.0f, 64.0f, 64.0f, 0.25f, 0.75f, true};
+        spec.initial_raster.rasterizer_discard = true;
+        spec.emit_host_end_barrier = false;
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        uint32_t zscale = 0u, zoffset = 0u, clip_cntl = 0u;
+        CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_02844C_PA_CL_VPORT_ZSCALE, &zscale));
+        CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_028450_PA_CL_VPORT_ZOFFSET, &zoffset));
+        CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_028810_PA_CL_CLIP_CNTL, &clip_cntl));
+        CHECK(zscale == gm_native_f32_to_u32(0.5f));
+        CHECK(zoffset == gm_native_f32_to_u32(0.25f));
+        CHECK((clip_cntl & GM_NATIVE_PA_CL_CLIP_DX_RAST_KILL) != 0u);
+    }
     return 0;
 }
 

@@ -80,6 +80,7 @@ __attribute__((visibility("hidden")))
 - (uint32_t)gmMaxVertexAmplificationCount;
 - (BOOL)gmAlphaToCoverage;
 - (BOOL)gmAlphaToOne;
+- (BOOL)gmRasterizationEnabled;
 - (BOOL)gmFsUsesDiscard;
 - (BOOL)gmFsWritesDepth;
 - (nullable id)functionHandleWithFunction:(id)function stage:(MTLRenderStages)stage;

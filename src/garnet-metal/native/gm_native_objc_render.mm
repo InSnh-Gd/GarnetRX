@@ -754,6 +754,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     BOOL _supportsIcb;
     BOOL _alphaToCoverage;
     BOOL _alphaToOne;
+    BOOL _rasterizationEnabled;
     BOOL _fsUsesDiscard;
     BOOL _fsWritesDepth;
     BOOL _fsWritesStencil;
@@ -792,8 +793,9 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 
     MTLRenderPipelineDescriptor *rpd = static_cast<MTLRenderPipelineDescriptor *>(descriptor);
     _supportsIcb = rpd.supportIndirectCommandBuffers;
+    _rasterizationEnabled = rpd.isRasterizationEnabled ? YES : NO;
     id vsObj = rpd.vertexFunction;
-    id fsObj = rpd.fragmentFunction;
+    id fsObj = _rasterizationEnabled ? rpd.fragmentFunction : nil;
     if (vsObj && ![vsObj isKindOfClass:[GarnetNativeFunction class]]) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
@@ -1484,6 +1486,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     }
     _supportsIcb = [descriptor respondsToSelector:@selector(supportIndirectCommandBuffers)] &&
                    [(MTLRenderPipelineDescriptor *)descriptor supportIndirectCommandBuffers];
+    _rasterizationEnabled = ![descriptor respondsToSelector:@selector(isRasterizationEnabled)] ||
+                            [(MTLRenderPipelineDescriptor *)descriptor isRasterizationEnabled];
     if (![self gmApplyArchivePayload:payload
                                 core:std::move(core)
                               device:device
@@ -1778,6 +1782,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     [table gmSetTargetNames:names];
     return table;
 }
+- (BOOL)gmRasterizationEnabled { return _rasterizationEnabled; }
 - (BOOL)gmFsWritesStencil { return _fsWritesStencil; }
 
 @end
