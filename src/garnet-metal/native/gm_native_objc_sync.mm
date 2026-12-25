@@ -336,17 +336,20 @@ struct ListenerEntry {
 
 @implementation GarnetNativeSharedEvent
 
+- (void)gmSyncFromSystemEventValue:(uint64_t)reached {
+    if (reached > [super gmSignaledValue]) {
+        (void)[self gmSignalValue:reached error:nil];
+    }
+}
+
 - (uint64_t)gmSignaledValue {
-    uint64_t val = [super gmSignaledValue];
-    id<MTLSharedEvent> system = [self gmSystemEvent];
-    if (system) {
+    if (id<MTLSharedEvent> system = [self gmSystemEvent]) {
         const uint64_t sysVal = system.signaledValue;
-        if (sysVal > val) {
-            [super gmAdvanceCachedSignaled:sysVal];
-            val = sysVal;
+        if (sysVal > [super gmSignaledValue]) {
+            [self gmSyncFromSystemEventValue:sysVal];
         }
     }
-    return val;
+    return [super gmSignaledValue];
 }
 
 - (uint64_t)signaledValue {
@@ -355,6 +358,24 @@ struct ListenerEntry {
 
 - (void)setSignaledValue:(uint64_t)signaledValue {
     (void)[self gmSignalValue:signaledValue error:nil];
+}
+
+- (gm::native::mtl::EventWaitResult)gmWaitForValue:(uint64_t)value
+                                         timeoutMS:(uint64_t)timeoutMS
+                                             error:(NSError * _Nullable * _Nullable)error {
+    if (id<MTLSharedEvent> system = [self gmSystemEvent]) {
+        [self gmSyncFromSystemEventValue:system.signaledValue];
+    }
+    return [super gmWaitForValue:value timeoutMS:timeoutMS error:error];
+}
+
+- (void)gmRegisterListener:(MTLSharedEventListener *)listener
+                   atValue:(uint64_t)value
+                     block:(MTLSharedEventNotificationBlock)block {
+    if (id<MTLSharedEvent> system = [self gmSystemEvent]) {
+        [self gmSyncFromSystemEventValue:system.signaledValue];
+    }
+    [super gmRegisterListener:listener atValue:value block:block];
 }
 
 - (void)notifyListener:(MTLSharedEventListener *)listener
@@ -375,7 +396,9 @@ struct ListenerEntry {
     MTLSharedEventListener *listener = [[MTLSharedEventListener alloc]
         initWithDispatchQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
     objc_setAssociatedObject(system, @selector(gmBindSystemEvent:), listener, OBJC_ASSOCIATION_RETAIN);
-    [self gmFollowSystemEvent:system listener:listener after:[self gmSignaledValue]];
+    const uint64_t sysVal = system.signaledValue;
+    [self gmSyncFromSystemEventValue:sysVal];
+    [self gmFollowSystemEvent:system listener:listener after:std::max(sysVal, [super gmSignaledValue])];
 }
 
 - (void)gmFollowSystemEvent:(id<MTLSharedEvent>)system listener:(MTLSharedEventListener *)listener after:(uint64_t)value {
@@ -384,7 +407,7 @@ struct ListenerEntry {
     [system notifyListener:listener atValue:value + 1u block:^(id<MTLSharedEvent> event, uint64_t reached) {
         GarnetNativeSharedEvent *event_ = weakSelf;
         if (!event_) return;
-        if (reached > [event_ gmSignaledValue]) (void)[event_ gmSignalValue:reached error:nil];
+        [event_ gmSyncFromSystemEventValue:reached];
         MTLSharedEventListener *next = objc_getAssociatedObject(event, @selector(gmBindSystemEvent:));
         if (next) [event_ gmFollowSystemEvent:event listener:next after:std::max(reached, value + 1u)];
     }];

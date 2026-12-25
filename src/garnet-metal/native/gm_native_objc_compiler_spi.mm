@@ -198,8 +198,18 @@ id framework_library_reflection(NSData *data, NSString *name) {
 
 /* Private metadata getters of visible and stitchable functions (RenderBox, SwiftUI shaders). */
 @implementation GarnetNativeFunction (Signature)
-- (id)returnType { return gm_framework_getter(self, "returnType"); }
-- (NSArray *)arguments { return gm_framework_getter(self, "arguments"); }
+- (id)returnType {
+    if (id v = gm_framework_getter(self, "returnType")) return v;
+    id ret = nil;
+    NSArray *args = nil;
+    return gm::native::mtl::airr_function_signature(self, &ret, &args) ? ret : nil;
+}
+- (NSArray *)arguments {
+    if (NSArray *v = gm_framework_getter(self, "arguments")) return v;
+    id ret = nil;
+    NSArray *args = nil;
+    return gm::native::mtl::airr_function_signature(self, &ret, &args) ? args : nil;
+}
 @end
 
 id gm::native::mtl::reflection_compiler() {

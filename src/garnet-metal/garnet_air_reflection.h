@@ -43,6 +43,8 @@ typedef struct { uint64_t bits; } GarnetReflectionUsageFlags;
 - (NSUInteger)alignment { return _align; }
 - (NSUInteger)dataSize { return _dataSize; }
 - (BOOL)elementIsArgumentBuffer { return NO; }
+- (BOOL)elementIsIndirectArgumentBuffer { return NO; }
+- (MTLStructType *)structType { return nil; }
 - (MTLStructType *)elementStructType { return nil; }
 - (MTLArrayType *)elementArrayType { return nil; }
 RDNA4_DNR(RDNA4AirPointerType)
@@ -62,6 +64,7 @@ RDNA4_DNR(RDNA4AirPointerType)
     MTLTextureType _argTexType;
     MTLDataType _argTexDataType;
     BOOL _argIsDepth;
+    BOOL _argIsVertexDescriptorBuffer;
 }
 - (instancetype)initWithName:(NSString *)nm type:(MTLArgumentType)tp access:(MTLArgumentAccess)ac
                        index:(NSUInteger)ix active:(BOOL)act arrayLength:(NSUInteger)alen
@@ -101,6 +104,8 @@ RDNA4_DNR(RDNA4AirPointerType)
 - (BOOL)isActive { return _argActive; }
 - (BOOL)isUsed { return _argActive; }
 - (BOOL)isArgument { return YES; }
+- (BOOL)isVertexDescriptorBuffer { return _argIsVertexDescriptorBuffer; }
+- (void)setVertexDescriptorBuffer:(BOOL)flag { _argIsVertexDescriptorBuffer = flag; }
 - (BOOL)isArray {
     return (_argTexType == MTLTextureType1DArray ||
             _argTexType == MTLTextureType2DArray ||
@@ -111,6 +116,7 @@ RDNA4_DNR(RDNA4AirPointerType)
 - (MTLDataType)bufferDataType { return _argBufDataType; }
 - (NSUInteger)bufferAlignment { return _argBufAlign; }
 - (NSUInteger)bufferDataSize { return _argBufSize; }
+- (MTLStructType *)structType { return nil; }
 - (MTLStructType *)bufferStructType { return nil; }
 - (MTLPointerType *)bufferPointerType { return _argBufPtr; }
 - (MTLDataType)bufferIndirectArgumentType { return MTLDataTypeNone; }

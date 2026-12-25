@@ -11,6 +11,7 @@
 #import <objc/runtime.h>
 
 #include "garnet_airr_synth.h"
+#include "gm_native_airr_reflection.h"
 #define RDNA4_DNR(cls)
 #include "garnet_air_reflection.h"
 #undef RDNA4_DNR
@@ -301,6 +302,126 @@ MTLStructType *function_buffer_struct(GarnetNativeFunction *function, NSUInteger
         if (b.type == MTLBindingTypeBuffer && b.index == index) return [(id<MTLBufferBinding>)b bufferStructType];
     }
     return nil;
+}
+
+bool airr_function_signature(GarnetNativeFunction *function, id *outReturnType, NSArray **outArguments) {
+    if (outReturnType) *outReturnType = nil;
+    if (outArguments) *outArguments = nil;
+    NSData *data = function_reflection_data(function);
+    if (!data.length) return false;
+    AirrFunctionSignature sig{};
+    const char *ename = [function gmEntryName].UTF8String;
+    if (!parse_airr_function_signature(static_cast<const uint8_t *>(data.bytes), data.length,
+                                       ename ? std::string(ename) : std::string(), sig)) {
+        return false;
+    }
+    Class typeCls = NSClassFromString(@"MTLTypeInternal");
+    Class structCls = NSClassFromString(@"MTLStructTypeInternal");
+    Class memberCls = NSClassFromString(@"MTLStructMemberInternal");
+    Class ptrCls = NSClassFromString(@"MTLPointerTypeInternal");
+    Class arrayCls = NSClassFromString(@"MTLArrayTypeInternal");
+    Class texRefCls = NSClassFromString(@"MTLTextureReferenceTypeInternal");
+    Class bindCls = NSClassFromString(@"MTLBindingInternal");
+    if (!typeCls || !structCls || !bindCls) return false;
+
+    const SEL initTypeSel = sel_registerName("initWithDataType:");
+    const SEL initStructSel = sel_registerName("initWithMembers:count:typeName:");
+    const SEL initMemSel = sel_registerName(
+        "initWithName:offset:dataType:pixelFormat:aluType:indirectArgumentIndex:render_target:raster_order_group:details:");
+    const SEL initPtrSel = sel_registerName(
+        "initWithElementType:elementTypeDescription:access:alignment:dataSize:elementIsIndirectArgumentBuffer:isConstantBuffer:");
+    const SEL initArrSel = sel_registerName(
+        "initWithArrayLength:elementType:stride:pixelFormat:aluType:details:");
+    const SEL initTexSel = sel_registerName("initWithDataType:textureType:access:isDepthTexture:");
+    const SEL initBindSel = sel_registerName("initWithName:type:access:index:active:arrayLength:typeDescription:");
+
+    auto isComposite = [&](id obj) -> BOOL {
+        if (!obj) return NO;
+        if ([obj isKindOfClass:structCls]) return YES;
+        if (ptrCls && [obj isKindOfClass:ptrCls]) return YES;
+        if (arrayCls && [obj isKindOfClass:arrayCls]) return YES;
+        if (texRefCls && [obj isKindOfClass:texRefCls]) return YES;
+        return NO;
+    };
+
+    auto buildType = [&](auto &self, const std::shared_ptr<AirrTypeDesc> &td, uint32_t depth) -> id {
+        if (!td || depth >= 16u) return nil;
+        switch (td->kind) {
+        case AirrTypeDesc::Kind::Struct: {
+            NSMutableArray *strongMems = [NSMutableArray arrayWithCapacity:td->members.size()];
+            std::vector<__unsafe_unretained id> rawMems;
+            rawMems.reserve(td->members.size());
+            if (memberCls && [memberCls instancesRespondToSelector:initMemSel]) {
+                for (const auto &m : td->members) {
+                    id mObj = self(self, m.type, depth + 1u);
+                    const NSUInteger mDt = m.type ? m.type->data_type : MTLDataTypeNone;
+                    id mDet = isComposite(mObj) ? mObj : nil;
+                    id mem = ((id (*)(id, SEL, NSString *, NSUInteger, NSUInteger, NSUInteger,
+                                      NSUInteger, NSUInteger, NSUInteger, NSUInteger, id))objc_msgSend)(
+                        [memberCls alloc], initMemSel, @(m.name.c_str()), m.offset, mDt, 0u, 0u, 0u, 0u, 0u, mDet);
+                    if (mem) {
+                        [strongMems addObject:mem];
+                        rawMems.push_back(mem);
+                    }
+                }
+            }
+            return ((id (*)(id, SEL, const void *, NSUInteger, NSString *))objc_msgSend)(
+                [structCls alloc], initStructSel, rawMems.empty() ? nullptr : rawMems.data(),
+                rawMems.size(), @(td->struct_name.c_str()));
+        }
+        case AirrTypeDesc::Kind::Pointer:
+            if (ptrCls && [ptrCls instancesRespondToSelector:initPtrSel]) {
+                id elemObj = self(self, td->elem_type, depth + 1u);
+                const NSUInteger elemDt = td->elem_type ? td->elem_type->data_type : MTLDataTypeNone;
+                return ((id (*)(id, SEL, NSUInteger, id, NSUInteger, NSUInteger, NSUInteger, BOOL, BOOL))objc_msgSend)(
+                    [ptrCls alloc], initPtrSel, elemDt, elemObj, MTLBindingAccessReadOnly,
+                    td->align, td->size, NO, NO);
+            }
+            break;
+        case AirrTypeDesc::Kind::Array:
+            if (arrayCls && [arrayCls instancesRespondToSelector:initArrSel]) {
+                id elemObj = self(self, td->elem_type, depth + 1u);
+                const NSUInteger elemDt = td->elem_type ? td->elem_type->data_type : MTLDataTypeNone;
+                return ((id (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, NSUInteger, NSUInteger, id))objc_msgSend)(
+                    [arrayCls alloc], initArrSel, td->array_length, elemDt, td->array_stride, 0u, 0u,
+                    isComposite(elemObj) ? elemObj : nil);
+            }
+            break;
+        case AirrTypeDesc::Kind::Texture:
+            if (texRefCls && [texRefCls instancesRespondToSelector:initTexSel]) {
+                return ((id (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, BOOL))objc_msgSend)(
+                    [texRefCls alloc], initTexSel, td->tex_data_type, td->tex_type, td->tex_access,
+                    td->tex_is_depth ? YES : NO);
+            }
+            break;
+        case AirrTypeDesc::Kind::Sampler:
+        case AirrTypeDesc::Kind::Void:
+        case AirrTypeDesc::Kind::Primitive:
+            break;
+        }
+        if ([typeCls instancesRespondToSelector:initTypeSel]) {
+            return ((id (*)(id, SEL, NSUInteger))objc_msgSend)([typeCls alloc], initTypeSel, td->data_type);
+        }
+        return nil;
+    };
+
+    if (outReturnType) *outReturnType = buildType(buildType, sig.return_type, 0u);
+    if (outArguments && [bindCls instancesRespondToSelector:initBindSel]) {
+        NSMutableArray *arr = [NSMutableArray arrayWithCapacity:sig.params.size()];
+        for (const auto &p : sig.params) {
+            id mtype = buildType(buildType, p.type, 0u);
+            if (!mtype && [typeCls instancesRespondToSelector:initTypeSel]) {
+                mtype = ((id (*)(id, SEL, NSUInteger))objc_msgSend)([typeCls alloc], initTypeSel, MTLDataTypeNone);
+            }
+            id bindDesc = (p.binding_type == kAirrBindTypeSampler) ? nil : mtype;
+            id binding = ((id (*)(id, SEL, NSString *, NSUInteger, NSUInteger, NSUInteger, BOOL,
+                                  NSUInteger, id))objc_msgSend)(
+                [bindCls alloc], initBindSel, @(p.name.c_str()), p.binding_type, p.access, 0u, NO, 0u, bindDesc);
+            if (binding) [arr addObject:binding];
+        }
+        *outArguments = arr;
+    }
+    return true;
 }
 
 MTLComputePipelineReflection *compute_reflection(GarnetDevice *device, id function,

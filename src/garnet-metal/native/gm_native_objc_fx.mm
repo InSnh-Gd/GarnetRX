@@ -549,11 +549,17 @@ __attribute__((visibility("hidden")))
 
 - (BOOL)gmFXAvailable {
     if (!self.isReady) return NO;
+    static std::atomic<int> sCached{-1};
+    const int cached = sCached.load(std::memory_order_acquire);
+    if (cached >= 0) return cached != 0 ? YES : NO;
     std::string error;
-    if (fx::effects_available(self, error)) return YES;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ NSLog(@"Garnet MetalFX is unavailable: %s", error.c_str()); });
-    return NO;
+    const bool ok = fx::effects_available(self, error);
+    sCached.store(ok ? 1 : 0, std::memory_order_release);
+    if (!ok) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ NSLog(@"Garnet MetalFX is unavailable: %s", error.c_str()); });
+    }
+    return ok ? YES : NO;
 }
 
 - (BOOL)supportsMetalFXTemporalScaler { return [self gmFXAvailable]; }

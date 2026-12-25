@@ -8,6 +8,7 @@
  * config & grid math, MLX WMMA enum mapping, honest family audit, MSL cache key).
  */
 #include "native/gm_native_mtl_apps_state.h"
+#include "native/gm_native_airr_reflection.h"
 #include "native/gm_native_mtl_state.h"
 #include "native/gm_native_compute_runner.h"
 
@@ -113,6 +114,14 @@ static void test_func_constants_validation_and_hashing() {
     /* Extra undeclared constants never satisfy a missing required constant. */
     std::vector<FuncConstValue> missingWithExtra = {vExtra};
     assert(!finalize_and_validate_func_constants(decls, missingWithExtra, err));
+
+    /* Long C++-namespaced function constant name (>96 chars, up to 256 bytes). */
+    const std::string longFcName =
+        "metal::detail::render_pipeline::color_space::srgb_transfer_function::"
+        "enable_extended_range_tone_mapping_with_display_p3_gamut_clip_v2_constant_flag";
+    assert(longFcName.size() > 96u && longFcName.size() < 256u);
+    std::vector<AirFuncConstDecl> longDecls = {{42u, longFcName, true}};
+    assert(resolve_named_func_constant_index(longDecls, longFcName, idx) && idx == 42u);
 
     /* Oversized data size on a declared constant still fails closed. */
     FuncConstValue bad = v1;
@@ -550,6 +559,156 @@ static void test_ai004_ai005_int4_transpose_and_grid_fallback() {
     assert(!grid.matches(p, 128u, 2u, 2u, 64u));
 }
 
+static void test_airr_flatbuffer_signature_decoder() {
+    /* Minimal synthetic AIRR FlatBuffer exercising:
+     * pointer (0x1015) -> struct (0x101c) -> member (0x101b) -> array (0x1018) of float2,
+     * texture2d<half, write> (0x2004), sampler (0x2012), and omitted void return (61). */
+    std::vector<uint8_t> fb;
+    auto pad4 = [&]() { while (fb.size() & 3u) fb.push_back(0u); };
+    auto pushU16 = [&](uint16_t v) { fb.push_back(v & 0xFFu); fb.push_back((v >> 8) & 0xFFu); };
+    auto pushU32 = [&](uint32_t v) {
+        fb.push_back(v & 0xFFu); fb.push_back((v >> 8) & 0xFFu);
+        fb.push_back((v >> 16) & 0xFFu); fb.push_back((v >> 24) & 0xFFu);
+    };
+    auto writeU32At = [&](size_t pos, uint32_t v) {
+        fb[pos] = v & 0xFFu; fb[pos + 1] = (v >> 8) & 0xFFu;
+        fb[pos + 2] = (v >> 16) & 0xFFu; fb[pos + 3] = (v >> 24) & 0xFFu;
+    };
+    auto addStr = [&](const std::string &s) -> size_t {
+        pad4();
+        const size_t pos = fb.size();
+        pushU32(static_cast<uint32_t>(s.size()));
+        for (char c : s) fb.push_back(static_cast<uint8_t>(c));
+        fb.push_back(0u);
+        pad4();
+        return pos;
+    };
+    auto addU32Vec = [&](const std::vector<uint32_t> &vals) -> size_t {
+        pad4();
+        const size_t pos = fb.size();
+        pushU32(static_cast<uint32_t>(vals.size()));
+        for (uint32_t v : vals) pushU32(v);
+        return pos;
+    };
+    auto addTable = [&](const std::vector<std::pair<uint32_t, uint32_t>> &fields,
+                        const std::vector<uint32_t> &ref_fields,
+                        std::vector<size_t> &out_ref_slots) -> size_t {
+        pad4();
+        uint32_t max_fi = 0u;
+        for (auto [fi, _] : fields) max_fi = std::max(max_fi, fi + 1u);
+        for (uint32_t fi : ref_fields) max_fi = std::max(max_fi, fi + 1u);
+        const size_t vt = fb.size();
+        const uint16_t vlen = static_cast<uint16_t>(4u + 2u * max_fi);
+        const uint16_t tlen = static_cast<uint16_t>(4u + 4u * (fields.size() + ref_fields.size()));
+        pushU16(vlen);
+        pushU16(tlen);
+        std::vector<uint16_t> offs(max_fi, 0u);
+        uint16_t cur = 4u;
+        for (auto [fi, _] : fields) { offs[fi] = cur; cur = static_cast<uint16_t>(cur + 4u); }
+        for (uint32_t fi : ref_fields) { offs[fi] = cur; cur = static_cast<uint16_t>(cur + 4u); }
+        for (uint16_t o : offs) pushU16(o);
+        pad4();
+        const size_t tbl = fb.size();
+        pushU32(static_cast<uint32_t>(tbl - vt));
+        for (auto [_, v] : fields) pushU32(v);
+        out_ref_slots.clear();
+        for (size_t i = 0u; i < ref_fields.size(); ++i) {
+            out_ref_slots.push_back(fb.size());
+            pushU32(0u);
+        }
+        return tbl;
+    };
+    auto patchRef = [&](size_t slot, size_t target) {
+        assert(target > slot);
+        writeU32At(slot, static_cast<uint32_t>(target - slot));
+    };
+
+    /* Header: root offset + "AIRR" magic. */
+    pushU32(0u);
+    fb.push_back('A'); fb.push_back('I'); fb.push_back('R'); fb.push_back('R');
+    pad4();
+
+    /* Place root first, then vectors, then node tables, then subtables, then leaves so
+     * every FlatBuffer uoffset_t strictly points forward (target > slot). */
+    std::vector<size_t> rootSlots;
+    const size_t rootPos = addTable({}, {1u, 6u}, rootSlots);
+    writeU32At(0u, static_cast<uint32_t>(rootPos));
+
+    const uint16_t nodeTypes[13] = {
+        0x100e, 0x100d, 0x1011, 0x1018, 0x101b, 0x101c, 0x1015,
+        0x2004, 0x2012, 0x0002, 0x0002, 0x0002, 0x0004,
+    };
+    pad4();
+    const size_t nodesVecPos = fb.size();
+    patchRef(rootSlots[0], nodesVecPos);
+    pushU32(13u);
+    std::vector<size_t> nodeVecSlots;
+    for (size_t i = 0u; i < 13u; ++i) {
+        nodeVecSlots.push_back(fb.size());
+        pushU32(0u);
+    }
+    const size_t visVecPos = addU32Vec({12u});
+    patchRef(rootSlots[1], visVecPos);
+
+    std::vector<size_t> subSlots(13u, 0u);
+    for (size_t i = 0u; i < 13u; ++i) {
+        std::vector<size_t> s;
+        const size_t nt = addTable({{0u, nodeTypes[i]}}, {1u}, s);
+        patchRef(nodeVecSlots[i], nt);
+        subSlots[i] = s[0];
+    }
+
+    std::vector<size_t> unused, s4, s5, s9, s10, s11, s12, sSig;
+    patchRef(subSlots[0], addTable({}, {}, unused));
+    patchRef(subSlots[1], addTable({}, {}, unused));
+    patchRef(subSlots[2], addTable({{0u, 8u}, {1u, 8u}, {3u, 0u}, {4u, 2u}}, {}, unused));
+    patchRef(subSlots[3], addTable({{0u, 32u}, {1u, 8u}, {3u, 2u}, {4u, 4u}}, {}, unused));
+    patchRef(subSlots[4], addTable({{0u, 0u}, {2u, 3u}}, {3u}, s4));
+    patchRef(subSlots[5], addTable({{0u, 32u}, {1u, 8u}}, {3u, 4u}, s5));
+    patchRef(subSlots[6], addTable({{3u, 5u}}, {}, unused));
+    patchRef(subSlots[7], addTable({{3u, 1u}, {4u, 2u}}, {}, unused));
+    patchRef(subSlots[8], addTable({}, {}, unused));
+    patchRef(subSlots[9], addTable({{0u, 6u}}, {1u}, s9));
+    patchRef(subSlots[10], addTable({{0u, 7u}}, {1u}, s10));
+    patchRef(subSlots[11], addTable({{0u, 8u}}, {1u}, s11));
+    patchRef(subSlots[12], addTable({}, {0u, 1u}, s12));
+
+    const size_t sigPos = addTable({}, {1u}, sSig); /* field 0 omitted -> void (61) */
+    patchRef(s12[1], sigPos);
+
+    patchRef(s4[0], addStr("eyes"));
+    patchRef(s5[0], addStr("Params"));
+    patchRef(s5[1], addU32Vec({4u}));
+    patchRef(s9[0], addStr("params"));
+    patchRef(s10[0], addStr("dst"));
+    patchRef(s11[0], addStr("smp"));
+    patchRef(s12[0], addStr("ci_void_fn"));
+    patchRef(sSig[0], addU32Vec({9u, 10u, 11u}));
+
+    AirrFunctionSignature parsed{};
+    assert(parse_airr_function_signature(fb.data(), fb.size(), "ci_void_fn", parsed));
+    assert(parsed.return_type && parsed.return_type->kind == AirrTypeDesc::Kind::Void &&
+           parsed.return_type->data_type == kAirrMtlDataTypeVoid);
+    assert(parsed.params.size() == 3u);
+    assert(parsed.params[0].name == "params" && parsed.params[0].binding_type == kAirrBindTypePointer);
+    assert(parsed.params[0].type && parsed.params[0].type->size == 32u && parsed.params[0].type->align == 8u);
+    assert(parsed.params[0].type->elem_type && parsed.params[0].type->elem_type->struct_name == "Params");
+    assert(parsed.params[0].type->elem_type->members.size() == 1u);
+    const auto &eyes = parsed.params[0].type->elem_type->members[0];
+    assert(eyes.name == "eyes" && eyes.type && eyes.type->kind == AirrTypeDesc::Kind::Array &&
+           eyes.type->array_length == 4u && eyes.type->array_stride == 8u &&
+           eyes.type->elem_type && eyes.type->elem_type->data_type == kAirrMtlDataTypeFloat + 1u);
+    assert(parsed.params[1].name == "dst" && parsed.params[1].binding_type == kAirrBindTypeTexture &&
+           parsed.params[1].access == 2u && parsed.params[1].type->tex_type == 2u &&
+           parsed.params[1].type->tex_data_type == kAirrMtlDataTypeHalf);
+    assert(parsed.params[2].name == "smp" && parsed.params[2].binding_type == kAirrBindTypeSampler);
+
+    /* Corrupt/truncated buffers fail closed cleanly. */
+    AirrFunctionSignature bad{};
+    assert(!parse_airr_function_signature(fb.data(), 8u, "ci_void_fn", bad));
+    assert(!parse_airr_function_signature(fb.data(), fb.size(), "nonexistent", bad));
+}
+
 int main() {
     test_mtl_data_type_mapping();
     test_func_constants_validation_and_hashing();
@@ -560,6 +719,7 @@ int main() {
     test_fx_scaler_and_groups();
     test_wmma_enum_family_and_msl_key();
     test_ai004_ai005_int4_transpose_and_grid_fallback();
-    std::printf("test_native_m5_apps_state: ALL 7 TEST SUITES PASS\n");
+    test_airr_flatbuffer_signature_decoder();
+    std::printf("test_native_m5_apps_state: ALL 8 TEST SUITES PASS\n");
     return 0;
 }

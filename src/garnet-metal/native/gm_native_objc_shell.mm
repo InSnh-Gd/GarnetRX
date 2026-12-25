@@ -401,11 +401,11 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
     caps.sparse_heap_ready = caps.compute_ready;
     caps.mesh_tess_ready = gm::native::mesh::native_mesh_ready(
         isWs, std::getenv("GARNET_NATIVE_MESH"), caps.render_ready);
+    const bool hasRtBundle =
+        !isWs && _core && _ready && [GarnetNativeRtBundleRuntime hasValidBundleForCore:_core];
     caps.rt_ready = gm::native::rt::native_rt_ready(
-        isWs, std::getenv("GARNET_NATIVE_RT"),
-        _core && _ready && [GarnetNativeRtBundleRuntime hasValidBundleForCore:_core]);
-    caps.fx_ready = caps.compute_ready && [self supportsMetalFXTemporalScaler] &&
-                    [self supportsMetalFXFrameInterpolator];
+        isWs, std::getenv("GARNET_NATIVE_RT"), hasRtBundle);
+    caps.fx_ready = caps.compute_ready && [self gmFXAvailable];
     caps.metal4_disabled = garnet_fx_cfg_is_false(std::getenv("GARNET_METAL4"));
     caps.wmma_ready = caps.compute_ready &&
                       gm::native::native_ai_wmma_enabled(isWs, std::getenv("GARNET_MLX_WMMA"));

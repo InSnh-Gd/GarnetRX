@@ -41,6 +41,12 @@ NSData *_Nullable function_reflection_data(GarnetNativeFunction *_Nullable funct
 /* Struct type of the buffer bound at `index`, or nil. */
 MTLStructType *_Nullable function_buffer_struct(GarnetNativeFunction *function, NSUInteger index);
 
+/* Decode stitchable/CIKernel return type & parameter bindings directly from AIRR reflectionData
+ * when framework twin reflection is unavailable. */
+bool airr_function_signature(GarnetNativeFunction *function,
+                             id _Nullable *_Nonnull outReturnType,
+                             NSArray *_Nullable *_Nonnull outArguments);
+
 MTLComputePipelineReflection *_Nullable compute_reflection(GarnetDevice *device, id _Nullable function,
                                                            MTLStageInputOutputDescriptor *_Nullable stage_in,
                                                            MTLPipelineOption options, NSError **error);
