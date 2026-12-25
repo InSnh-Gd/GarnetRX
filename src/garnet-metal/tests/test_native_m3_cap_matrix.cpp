@@ -124,12 +124,13 @@ void test_opt_in_gates() {
                   ws_feature_allowed(WsFeature::VisibleFunctionTables) &&
                   ws_feature_allowed(WsFeature::DynamicLibraries) &&
                   ws_feature_allowed(WsFeature::BinaryArchives) &&
-                  ws_feature_allowed(WsFeature::HostImport) && ws_feature_allowed(WsFeature::DiskCache),
-                  "features a client asks for stay available in WindowServer");
-    static_assert(!ws_feature_allowed(WsFeature::AsyncRender) && !ws_feature_allowed(WsFeature::CommitHold) &&
-                  !ws_feature_allowed(WsFeature::IoSurfaceZeroCopy),
-                  "display ordering hazards stay off until verified");
-    static_assert(!ws_refuses(false, WsFeature::AsyncRender), "apps are never affected");
+                  ws_feature_allowed(WsFeature::HostImport) && ws_feature_allowed(WsFeature::DiskCache) &&
+                  ws_feature_allowed(WsFeature::AsyncRender) &&
+                  ws_feature_allowed(WsFeature::IoSurfaceZeroCopy),
+                  "client features, async render, and zero-copy stay available in WindowServer");
+    static_assert(!ws_feature_allowed(WsFeature::CommitHold),
+                  "commit hold stays off in WindowServer until verified");
+    static_assert(!ws_refuses(false, WsFeature::CommitHold), "apps are never affected");
     verify_default_on_gate([](const char *e) { return dynlib::native_dynlib_ready(false, e); }, "GARNET_NATIVE_DYNLIB", "dynlib");
     check(dynlib::native_dynlib_ready(true, nullptr), "dynlib WS on");
     check(!dynlib::native_dynlib_ready(true, "0"), "dynlib WS =0");

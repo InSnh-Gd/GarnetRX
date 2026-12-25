@@ -1043,14 +1043,13 @@ static void test_staging_hazard_and_lru() {
 /* ---- 5. Async Render Gate, 3-Way Tickets, Cross-Engine DAG & Arena Lease Lifecycle ---- */
 
 static void test_async_render_pipeline_and_cross_engine_order() {
-    /* 5a. native_async_render_ready gate matrix (default ON with =0 kill-switch; WindowServer always OFF). */
+    /* 5a. native_async_render_ready gate matrix (default ON with =0 kill-switch, including WindowServer). */
     CHECK(native_async_render_ready(false, ""), "AsyncRenderGate: empty string defaults ON on non-WindowServer");
     CHECK(!native_async_render_ready(false, "0"), "AsyncRenderGate: =0 disables on non-WindowServer");
     CHECK(native_async_render_ready(false, "1"), "AsyncRenderGate: =1 enables on non-WindowServer");
-    CHECK(!native_async_render_ready(true, "1"), "AsyncRenderGate: WindowServer forces OFF even with =1");
-    CHECK(!native_async_render_ready(true, "0"), "AsyncRenderGate: WindowServer forces OFF with =0");
-    /* Verify process default (no override) stays closed on WindowServer. */
-    CHECK(!native_async_render_ready(true, nullptr), "AsyncRenderGate: WindowServer nullptr env forces OFF");
+    CHECK(native_async_render_ready(true, "1"), "AsyncRenderGate: WindowServer =1 enables");
+    CHECK(!native_async_render_ready(true, "0"), "AsyncRenderGate: WindowServer =0 kill-switch disables");
+    CHECK(native_async_render_ready(true, nullptr), "AsyncRenderGate: WindowServer default ON");
 
     /* 5b. 3-way PendingGpuTicket defaults & fields (including GFX gang comp_seqno). */
     PendingGpuTicket t_comp{PendingGpuEngine::Compute, 11ull, 0ull};
@@ -1533,11 +1532,13 @@ static void test_async_blit_empty_cb_and_lockfree_sync() {
 }
 
 static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
-    /* 1. Default-OFF zero-copy gate matrix (WindowServer always false). */
+    /* 1. Default-ON zero-copy gate matrix with =0 kill-switch (including WindowServer). */
     CHECK(native_iosurface_zerocopy_ready(false, nullptr), "ZeroCopyGate: default ON");
     CHECK(!native_iosurface_zerocopy_ready(false, "0"), "ZeroCopyGate: =0 OFF");
     CHECK(native_iosurface_zerocopy_ready(false, "1"), "ZeroCopyGate: non-WS =1 ON");
-    CHECK(!native_iosurface_zerocopy_ready(true, "1"), "ZeroCopyGate: WindowServer always OFF");
+    CHECK(native_iosurface_zerocopy_ready(true, nullptr), "ZeroCopyGate: WindowServer default ON");
+    CHECK(!native_iosurface_zerocopy_ready(true, "0"), "ZeroCopyGate: WindowServer =0 kill-switch OFF");
+    CHECK(native_iosurface_zerocopy_ready(true, "1"), "ZeroCopyGate: WindowServer =1 ON");
 
     /* 2. Displayable FourCC whitelist (7 allowed + non-whitelist rejected). */
     const uint32_t wl4[6] = {

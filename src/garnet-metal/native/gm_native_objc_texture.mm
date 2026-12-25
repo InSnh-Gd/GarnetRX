@@ -478,7 +478,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         CFRetain(_iosurface);
         _hasIoSurface = YES;
 
-        /* Pure-native ioaccel_vram zero-copy path (WS always OFF). */
+        /* Pure-native ioaccel_vram zero-copy path. */
         if (zeroCopyOn && core->surfaceCtxReady &&
             _iosPlan.path == gm::native::IoSurfaceBackingPath::IoAccelVram &&
             iosDesc.iosurface_id != 0u) {
@@ -487,16 +487,20 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             const bool wantDcc = _iosPlan.dml.dcc_enabled;
             const uint32_t usageKey =
                 gm::native::ioaccel_neg_usage_key(iosDesc.mtl_usage, wantStorage, wantDcc);
-            core->ioAccelVramCache.set_cap_bytes(
-                isWs ? gm::native::kIoAccelVramCacheCapWsBytes
-                     : gm::native::kIoAccelVramCacheCapAppBytes);
-            const bool negHit = core->ioAccelNegCache.contains(
-                iosDesc.iosurface_id, iosDesc.width, iosDesc.height, iosDesc.bytes_per_row,
-                usageKey, nowNs);
-            const bool admitted = !negHit &&
-                core->ioAccelVramCache.record_sighting_and_should_admit(
+            bool admitted = false;
+            {
+                std::lock_guard<std::mutex> cacheLock(core->ioAccelAnchorMutex);
+                core->ioAccelVramCache.set_cap_bytes(
+                    isWs ? gm::native::kIoAccelVramCacheCapWsBytes
+                         : gm::native::kIoAccelVramCacheCapAppBytes);
+                const bool negHit = core->ioAccelNegCache.contains(
                     iosDesc.iosurface_id, iosDesc.width, iosDesc.height, iosDesc.bytes_per_row,
-                    _iosPlan.dml.min_bo_bytes, nowNs);
+                    usageKey, nowNs);
+                admitted = !negHit &&
+                    core->ioAccelVramCache.record_sighting_and_should_admit(
+                        iosDesc.iosurface_id, iosDesc.width, iosDesc.height, iosDesc.bytes_per_row,
+                        _iosPlan.dml.min_bo_bytes, nowNs);
+            }
             if (admitted) {
                 id anchorDev = get_or_create_ioaccel_anchor_device(*core);
                 uint32_t resId = 0u;
@@ -613,6 +617,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                     }
                 }
                 if (!importedOk) {
+                    std::lock_guard<std::mutex> cacheLock(core->ioAccelAnchorMutex);
                     core->ioAccelVramCache.invalidate(iosDesc.iosurface_id);
                     const uint64_t ttlNs =
                         (importStatusCode == 7u) ? gm::native::kIoAccelNegUnsupportedTtlNs
@@ -1193,15 +1198,25 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     }
     const uint64_t minRow = static_cast<uint64_t>(_desc.width) * _desc.bpe;
     if (texelBuffer && !bytesPerRow) bytesPerRow = minRow;
-    if (bytesPerRow < minRow || (bytesPerRow % _desc.bpe) != 0u || _desc.height == 0u ||
-        (!texelBuffer && (bytesPerRow % 128u) != 0u)) {
+    if (bytesPerRow < minRow || (bytesPerRow % _desc.bpe) != 0u || _desc.height == 0u) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(5, @"invalid buffer texture bytesPerRow");
         }
         return nil;
     }
+    const bool needsRepitch = (!texelBuffer && (bytesPerRow % 128u) != 0u);
+    if (needsRepitch && !subBO.cpu) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(5, @"unaligned buffer texture without CPU mapping");
+        }
+        return nil;
+    }
+    const uint64_t effectiveBpr =
+        needsRepitch ? ((bytesPerRow + 255ull) & ~255ull) : bytesPerRow;
     const uint64_t rowCount = static_cast<uint64_t>(_desc.height);
-    if (rowCount - 1u > (UINT64_MAX - minRow) / bytesPerRow) {
+    if (effectiveBpr > UINT32_MAX || effectiveBpr < bytesPerRow ||
+        rowCount - 1u > (UINT64_MAX - minRow) / bytesPerRow ||
+        rowCount > UINT64_MAX / effectiveBpr) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(5, @"buffer texture size overflow");
         }
@@ -1219,8 +1234,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     mip.width = _desc.width;
     mip.height = _desc.height;
     mip.depth = 1u;
-    mip.pitch_bytes = static_cast<uint32_t>(bytesPerRow);
-    mip.slice_bytes = static_cast<uint64_t>(bytesPerRow) * rowCount;
+    mip.pitch_bytes = static_cast<uint32_t>(effectiveBpr);
+    mip.slice_bytes = effectiveBpr * rowCount;
     mip.total_bytes = mip.slice_bytes;
     mip.byte_offset = 0ull;
     _linearLayout.mips = {mip};
@@ -1235,14 +1250,57 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             if (error) *error = gm::native::mtl::make_native_objc_error(4, @"buffer texture layout unavailable");
             return nil;
         }
-        /* The caller, not the surface library, chose the row pitch. */
-        if (!_surfaceLayout.set_linear_pitch(static_cast<uint32_t>(bytesPerRow / _desc.bpe),
+        /* The caller (or 256B shadow repitch), not the surface library, chose the row pitch. */
+        if (!_surfaceLayout.set_linear_pitch(static_cast<uint32_t>(effectiveBpr / _desc.bpe),
                                              mip.slice_bytes)) {
             if (error) *error = gm::native::mtl::make_native_objc_error(5, @"invalid buffer texture linear pitch");
             return nil;
         }
         _surfaceLayout.gfx12_dcc_enabled = false;
         _surfaceLayout.dcc_max_compressed_block_size = 0u;
+    }
+
+    if (needsRepitch) {
+        gm::native::NativeBuffer shadowBo{};
+        const uint64_t shadowBytes = std::max<uint64_t>(mip.slice_bytes, 4096ull);
+        {
+            std::lock_guard<std::mutex> runLock(core->runnerMutex);
+            if (!core->runner || !core->runner->is_initialized()) {
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(2, @"compute runner not initialized");
+                }
+                return nil;
+            }
+            if (!core->runner->alloc_buffer_aligned(shadowBytes, false, 4096ull, shadowBo, err) ||
+                !shadowBo.cpu) {
+                if (shadowBo.bo_opaque || shadowBo.kms_handle != 0u) {
+                    core->runner->free_buffer(shadowBo);
+                }
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(
+                        2, err.empty() ? @"buffer texture shadow allocation failed"
+                                       : [NSString stringWithUTF8String:err.c_str()]);
+                }
+                return nil;
+            }
+        }
+        const uint8_t *srcBase = static_cast<const uint8_t *>(subBO.cpu) + offset;
+        uint8_t *dstBase = static_cast<uint8_t *>(shadowBo.cpu);
+        for (uint64_t y = 0; y < rowCount; ++y) {
+            std::memcpy(dstBase + y * effectiveBpr,
+                        srcBase + y * bytesPerRow,
+                        static_cast<size_t>(minRow));
+        }
+        _core = std::move(core);
+        _device = device;
+        _parentBuffer = buffer;
+        _bufferOffset = offset;
+        _bufferBytesPerRow = bytesPerRow;
+        _bo = shadowBo;
+        _ownsBO = YES;
+        _framebufferOnly = NO;
+        _label = nil;
+        return self;
     }
 
     _core = std::move(core);

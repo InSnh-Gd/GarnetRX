@@ -23,15 +23,16 @@ enum class WsFeature : uint8_t {
 /* A feature stays off in WindowServer only for a stated hazard to what reaches the display. */
 constexpr bool ws_feature_allowed(WsFeature feature) {
     switch (feature) {
-    /* Command buffers there must not report completion, and shared surfaces must not be flipped,
-     * before the display path has the pixels. That ordering is not yet verified on this backend. */
-    case WsFeature::AsyncRender:
+    /* CommitHold stays off in WindowServer until display flip ordering is verified. */
     case WsFeature::CommitHold:
-    case WsFeature::IoSurfaceZeroCopy:
         return false;
-    /* HostImport is part of the API contract: without it newBufferWithBytesNoCopy: returns a copy
+    /* AsyncRender and IoSurfaceZeroCopy are enabled in WindowServer (with =0 kill-switches)
+     * so 5K/4K composition avoids blocking waitUntilScheduled and CPU WC row copies.
+     * HostImport is part of the API contract: without it newBufferWithBytesNoCopy: returns a copy
      * that neither side's later writes reach. The rest are features a client asks for by name, or a
      * cache that is keyed by driver build and checked on every read. */
+    case WsFeature::AsyncRender:
+    case WsFeature::IoSurfaceZeroCopy:
     case WsFeature::Tessellation:
     case WsFeature::Mesh:
     case WsFeature::MeshObject:

@@ -846,13 +846,14 @@ static int test_nmairpk1_pack_and_seatbelt_fallback() {
 }
 
 static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
-    /* 1. Default-OFF gate matrix (WS always OFF; non-WS requires exact "1"). */
+    /* 1. Default-ON gate matrix with =0 kill-switch (including WindowServer). */
     CHECK(native_iosurface_zerocopy_ready(false, nullptr));
     CHECK(native_iosurface_zerocopy_ready(false, ""));
     CHECK(!native_iosurface_zerocopy_ready(false, "0"));
     CHECK(native_iosurface_zerocopy_ready(false, "1"));
-    CHECK(!native_iosurface_zerocopy_ready(true, nullptr));
-    CHECK(!native_iosurface_zerocopy_ready(true, "1"));
+    CHECK(native_iosurface_zerocopy_ready(true, nullptr));
+    CHECK(!native_iosurface_zerocopy_ready(true, "0"));
+    CHECK(native_iosurface_zerocopy_ready(true, "1"));
 
     /* 2. Displayable FourCC whitelist (7 allowed + non-whitelist rejected). */
     const uint32_t allowed4[6] = {
