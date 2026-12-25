@@ -28,6 +28,13 @@ static NSString *const shaders = @
     "struct Out { float4 p [[position]]; };\n"
     "[[mesh]] void ms(mesh<Out, void, 3, 1, topology::triangle> m) { os_log_default.log(\"mesh\"); m.set_primitive_count(1);\n"
     "  for (uint v = 0; v < 3; ++v) { m.set_vertex(v, {float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, 0, 1)}); m.set_index(v, v); } }\n"
+    "struct Payload { uint tag; };\n"
+    "[[object]] void os(object_data Payload &pay [[payload]], mesh_grid_properties mgp, uint tid [[thread_position_in_grid]]) {\n"
+    "  os_log_default.log(\"object %u\", tid); pay.tag = tid; mgp.set_threadgroups_per_grid(uint3(1, 1, 1)); }\n"
+    "[[mesh]] void ms_obj(object_data const Payload &pay [[payload]], mesh<Out, void, 3, 1, topology::triangle> m) {\n"
+    "  os_log_default.log(\"mesh_from_obj %u\", pay.tag); m.set_primitive_count(1);\n"
+    "  for (uint v = 0; v < 3; ++v) { m.set_vertex(v, {float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, 0, 1)}); m.set_index(v, v); } }\n"
+    "kernel void ts(uint2 tid [[thread_position_in_tile]]) { if (tid.x == 0 && tid.y == 0) os_log_default.log(\"tile\"); }\n"
     "fragment float4 plain() { return 1; }\n"
     "struct Args { command_buffer commands [[id(0)]]; };\n"
     "kernel void encode(device Args &a [[buffer(0)]]) { compute_command k(a.commands, 0);\n"
@@ -213,6 +220,96 @@ static void test_all(void) {
     [r endEncoding];
     finish(cb);
     expect(got, @[@"(null)|(null)|3|mesh", @"(null)|(null)|3|mesh"], "mesh");
+
+    /* Object + mesh stage. */
+    MTLMeshRenderPipelineDescriptor *omd = [MTLMeshRenderPipelineDescriptor new];
+    omd.objectFunction = [library newFunctionWithName:@"os"];
+    omd.meshFunction = [library newFunctionWithName:@"ms_obj"];
+    omd.fragmentFunction = [library newFunctionWithName:@"plain"];
+    omd.colorAttachments[0].pixelFormat = td.pixelFormat;
+    id<MTLRenderPipelineState> objMesh = [device newRenderPipelineStateWithMeshDescriptor:omd options:0 reflection:nil error:&error];
+    if (!objMesh) fprintf(stderr, "%s\n", error.description.UTF8String);
+    CHECK(objMesh);
+    cb = [logged commandBuffer];
+    r = [cb renderCommandEncoderWithDescriptor:pass];
+    [r setRenderPipelineState:objMesh];
+    [r drawMeshThreadgroups:MTLSizeMake(2, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+    [r endEncoding];
+    finish(cb);
+    expect(got, @[@"(null)|(null)|3|object 0", @"(null)|(null)|3|object 1",
+                  @"(null)|(null)|3|mesh_from_obj 0", @"(null)|(null)|3|mesh_from_obj 1"], "object and mesh");
+
+    /* Tile stage. */
+    MTLTileRenderPipelineDescriptor *tpd = [MTLTileRenderPipelineDescriptor new];
+    tpd.tileFunction = [library newFunctionWithName:@"ts"];
+    tpd.colorAttachments[0].pixelFormat = td.pixelFormat;
+    tpd.threadgroupSizeMatchesTileSize = YES;
+    id<MTLRenderPipelineState> tilePipe = [device newRenderPipelineStateWithTileDescriptor:tpd options:0 reflection:nil error:&error];
+    if (!tilePipe) fprintf(stderr, "%s\n", error.description.UTF8String);
+    CHECK(tilePipe);
+    cb = [logged commandBuffer];
+    r = [cb renderCommandEncoderWithDescriptor:pass];
+    [r setRenderPipelineState:tilePipe];
+    [r dispatchThreadsPerTile:MTLSizeMake(4, 4, 1)];
+    [r endEncoding];
+    finish(cb);
+    expect(got, @[@"(null)|(null)|3|tile"], "tile");
+
+    /* Parallel render command encoder (two child encoders). */
+    cb = [logged commandBuffer];
+    id<MTLParallelRenderCommandEncoder> pr = [cb parallelRenderCommandEncoderWithDescriptor:pass];
+    CHECK(pr);
+    id<MTLRenderCommandEncoder> r0 = [pr renderCommandEncoder];
+    id<MTLRenderCommandEncoder> r1 = [pr renderCommandEncoder];
+    [r0 setRenderPipelineState:draw];
+    [r0 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [r0 endEncoding];
+    [r1 setRenderPipelineState:draw];
+    [r1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [r1 endEncoding];
+    [pr endEncoding];
+    finish(cb);
+    expect(got, [drawn arrayByAddingObjectsFromArray:drawn], "parallel render encoder");
+
+    /* Dynamic library stage. */
+    MTLCompileOptions *dynOpts = [MTLCompileOptions new];
+    dynOpts.languageVersion = MTLLanguageVersion3_2;
+    dynOpts.libraryType = MTLLibraryTypeDynamic;
+    dynOpts.installName = @"@executable_path/libshaderlog_helper.dylib";
+    dynOpts.enableLogging = YES;
+    id<MTLLibrary> dynSrc = [device newLibraryWithSource:
+        @"#include <metal_stdlib>\n#include <metal_logging>\nusing namespace metal;\n"
+         "void dyn_emit(uint x) { os_log_default.log(\"dynlib %u\", x); }\n"
+        options:dynOpts error:&error];
+    if (!dynSrc) fprintf(stderr, "%s\n", error.description.UTF8String);
+    CHECK(dynSrc);
+    id<MTLDynamicLibrary> dynLib = [device newDynamicLibrary:dynSrc error:&error];
+    if (!dynLib) fprintf(stderr, "%s\n", error.description.UTF8String);
+    CHECK(dynLib);
+    MTLCompileOptions *callOpts = [MTLCompileOptions new];
+    callOpts.languageVersion = MTLLanguageVersion3_2;
+    callOpts.libraries = @[ dynLib ];
+    callOpts.enableLogging = YES;
+    id<MTLLibrary> callLib = [device newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "extern void dyn_emit(uint x);\n"
+         "kernel void call_dyn(uint t [[thread_position_in_grid]]) { dyn_emit(t); }\n"
+        options:callOpts error:&error];
+    if (!callLib) fprintf(stderr, "%s\n", error.description.UTF8String);
+    CHECK(callLib);
+    MTLComputePipelineDescriptor *dcpd = [MTLComputePipelineDescriptor new];
+    dcpd.computeFunction = [callLib newFunctionWithName:@"call_dyn"];
+    dcpd.preloadedLibraries = @[ dynLib ];
+    id<MTLComputePipelineState> dynPipe = [device newComputePipelineStateWithDescriptor:dcpd options:0 reflection:nil error:&error];
+    if (!dynPipe) fprintf(stderr, "%s\n", error.description.UTF8String);
+    CHECK(dynPipe);
+    cb = [logged commandBuffer];
+    id<MTLComputeCommandEncoder> de = [cb computeCommandEncoder];
+    [de setComputePipelineState:dynPipe];
+    [de dispatchThreads:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(2, 1, 1)];
+    [de endEncoding];
+    finish(cb);
+    expect(got, @[@"(null)|(null)|3|dynlib 0", @"(null)|(null)|3|dynlib 1"], "dynamic library");
 
     /* Indirect command buffers. */
     MTLIndirectCommandBufferDescriptor *id0 = [MTLIndirectCommandBufferDescriptor new];
