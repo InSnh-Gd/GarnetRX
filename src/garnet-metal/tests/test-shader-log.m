@@ -34,7 +34,7 @@ static NSString *const shaders = @
     "[[mesh]] void ms_obj(object_data const Payload &pay [[payload]], mesh<Out, void, 3, 1, topology::triangle> m) {\n"
     "  os_log_default.log(\"mesh_from_obj %u\", pay.tag); m.set_primitive_count(1);\n"
     "  for (uint v = 0; v < 3; ++v) { m.set_vertex(v, {float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, 0, 1)}); m.set_index(v, v); } }\n"
-    "kernel void ts(uint2 tid [[thread_position_in_tile]]) { if (tid.x == 0 && tid.y == 0) os_log_default.log(\"tile\"); }\n"
+    "kernel void ts(uint2 tid [[thread_position_in_threadgroup]]) { if (tid.x == 0 && tid.y == 0) os_log_default.log(\"tile\"); }\n"
     "fragment float4 plain() { return 1; }\n"
     "struct Args { command_buffer commands [[id(0)]]; };\n"
     "kernel void encode(device Args &a [[buffer(0)]]) { compute_command k(a.commands, 0);\n"
@@ -226,6 +226,7 @@ static void test_all(void) {
     omd.objectFunction = [library newFunctionWithName:@"os"];
     omd.meshFunction = [library newFunctionWithName:@"ms_obj"];
     omd.fragmentFunction = [library newFunctionWithName:@"plain"];
+    omd.payloadMemoryLength = 16;
     omd.colorAttachments[0].pixelFormat = td.pixelFormat;
     id<MTLRenderPipelineState> objMesh = [device newRenderPipelineStateWithMeshDescriptor:omd options:0 reflection:nil error:&error];
     if (!objMesh) fprintf(stderr, "%s\n", error.description.UTF8String);
@@ -243,7 +244,7 @@ static void test_all(void) {
     MTLTileRenderPipelineDescriptor *tpd = [MTLTileRenderPipelineDescriptor new];
     tpd.tileFunction = [library newFunctionWithName:@"ts"];
     tpd.colorAttachments[0].pixelFormat = td.pixelFormat;
-    tpd.threadgroupSizeMatchesTileSize = YES;
+    tpd.threadgroupSizeMatchesTileSize = NO;
     id<MTLRenderPipelineState> tilePipe = [device newRenderPipelineStateWithTileDescriptor:tpd options:0 reflection:nil error:&error];
     if (!tilePipe) fprintf(stderr, "%s\n", error.description.UTF8String);
     CHECK(tilePipe);
