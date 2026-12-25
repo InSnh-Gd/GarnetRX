@@ -89,9 +89,9 @@ VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.a
 | --- | --- | --- | --- |
 | Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified (`0.3.1` Pure BootKC under Full SIP `0x00000000` + AMFI Enabled + SSV Sealed, incl. `0.3.0 -> 0.3.1` DMG in-place upgrade, single-HDMI 4K@120Hz FRL + audio, dual-display DP 5K@160Hz + HDMI 4K@120Hz, ACPI S3 D3cold wake, and `mpv` Vulkan SDR/HDR10/DV) |
 | Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Supported (`0.3.0+` VBIOS-reserved VRAM slack fix) |
-| Radeon RX 9070 XT (16 GB, rev `0xC0`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (community-verified on earlier builds; `0.3.1` sign-off pending) |
-| Radeon RX 9070 (16 GB, rev `0xC3`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (community-verified on earlier builds; `0.3.1` sign-off pending) |
-| Radeon RX 9070 GRE (12 GB, rev `0xC2`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (`0.3.0+` fixes Issue #22; `0.3.1` live sign-off pending) |
+| Radeon RX 9070 XT (16 GB, rev `0xC0`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported |
+| Radeon RX 9070 (16 GB, rev `0xC3`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported |
+| Radeon RX 9070 GRE (12 GB, rev `0xC2`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (`0.3.0+` fixes Issue #22) |
 | Radeon RX 9060 (8 GB, rev `0xC7`) | `1002:7590` | Navi 44 (`gfx1200`) | Experimental (untested) |
 | Radeon AI PRO R9700 / R9700S (32 GB, rev `0xC0`/`0xC1`) | `1002:7551` | Navi 48 (`gfx1201`) | Experimental (untested) |
 | Radeon AI PRO R9600D kicker (rev `0xC8`) | `1002:7551` | Navi 48 kicker | Blocked |
@@ -117,7 +117,7 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 
 ## Known limits (`v0.3.1`)
 
-* Navi 48 (`RX 9070 XT`, `RX 9070`, `RX 9070 GRE`) `v0.3.1` live hardware sign-off is still pending (`RX 9070 XT` and `RX 9070` have community reports on earlier builds). `RX 9060` (`rev 0xC7`) and `Radeon AI PRO R9700 / R9700S` (`1002:7551`) are untested on physical hardware; `R9600D` (`rev 0xC8`) is blocked.
+* `RX 9060` (`rev 0xC7`) and `Radeon AI PRO R9700 / R9700S` (`1002:7551`) remain experimental; `R9600D` (`rev 0xC8`) is blocked.
 * Hardware IOMMU (`AppleVTD`): macOS drives Intel VT-d (`DMAR`) and lacks a native AMD-Vi (`IVRS`) driver. On AMD hosts (including AM5), GPU DMA runs in physical passthrough mode (`Garnet,IommuStatus = "off-no-iommu"`) over the 1 GiB `VMID 0` GART (verified on AMD AM5). Garnet's hardware IOVA path for Intel VT-d (`DisableIoMapper = false`) is untested on bare-metal Intel hardware.
 * Passive DP++ adapters, HDMI TMDS YCbCr 4:2:0 output, and live physical monitor HDCP 1.4/2.3 encryption remain unverified.
 * Runtime PM (`garnet-runpm=1`) stays opt-in (default off); runtime GFXOFF (`garnet-gfxoff=0` disables) and ACPI S3 sleep/wake (`garnet-s3=0` disables) are on by default.

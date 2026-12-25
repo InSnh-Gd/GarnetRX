@@ -38,7 +38,7 @@ Beta release for `main`. Single-HDMI boot, warm-reboot firmware handoff, D3cold 
 - Live hot-unplugging of a secondary DisplayPort display while the primary HDMI display switches back from 60 Hz to 120 Hz can still trigger PCIe link-loss on RX 9060 XT.
 - Single-HDMI boot, S3 wake, and warm-reboot fixes were verified on an RX 9060 XT bench; confirmation on the original Issue #29 monitor setup and a final Full SIP clean-install pass on the `0.3.2b2` package remain pending.
 - OpenCL 1.2 runtime and `clspv` changes passed Linux host tests and a macOS `clspv` SPIR-V smoke check; live macOS GPU execution of the OpenCL hardware suite remains pending.
-- Navi 48 live sign-off (`RX 9070 XT`, `RX 9070`, `RX 9070 GRE`), bare-metal Intel VT-d (`AppleVTD`), live monitor HDCP encryption, DP 2.x UHBR MST, and passive DP++ / HDMI TMDS YCbCr 4:2:0 remain pending.
+- Bare-metal Intel VT-d (`AppleVTD`), live monitor HDCP encryption, DP 2.x UHBR MST, and passive DP++ / HDMI TMDS YCbCr 4:2:0 remain pending.
 
 ## [0.3.1] - 2026-12-25
 
