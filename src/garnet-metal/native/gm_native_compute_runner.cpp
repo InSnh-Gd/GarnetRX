@@ -1371,7 +1371,7 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     /* Pure-native always uses the GVFT remap BO ABI for IFT (including 0-slot empty tables). */
     low_opts.rt_ift_use_remap_table = true;
     low_opts.rt_allow_multi_level = true;
-    low_opts.rt_max_instancing_levels = 3u;
+    low_opts.rt_max_instancing_levels = 4u;
     if (enable_rt_sidecar) {
         low_opts.rt_enable_sidecar_curves_motion = true;
         low_opts.rt_sidecar_slot = rt::kNativeRtSidecarSlot;
@@ -1386,9 +1386,9 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
         return false;
     }
     nir_shader *nir = nir_out.nir;
-    if (nir_out.meta.rt_mlas_levels > 3u) {
+    if (nir_out.meta.rt_mlas_levels > 4u) {
         ralloc_free(nir);
-        out_error = "RT multi-level instancing depth exceeds GFX12 limit (3)";
+        out_error = "RT multi-level instancing depth exceeds GFX12 limit (4)";
         return false;
     }
     if (!nir->info.cs.has_cooperative_matrix) {

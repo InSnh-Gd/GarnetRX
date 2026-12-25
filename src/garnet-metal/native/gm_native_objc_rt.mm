@@ -1790,9 +1790,9 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             const uint64_t kfTblBytes =
                 motionItems.empty() ? 0ull : std::max<uint64_t>(256ull, totalKfTableBytes);
             if (!runner.alloc_private_buffer_aligned(aabbBytes, 256ull, bAuxAabb, aerr) ||
-                !runner.alloc_buffer(sidecarBytes, true, bSidecar, aerr) ||
+                !runner.alloc_buffer(sidecarBytes, false, bSidecar, aerr) ||
                 !bSidecar.cpu ||
-                (kfTblBytes > 0ull && (!runner.alloc_buffer(kfTblBytes, true, bKfAddrs, aerr) || !bKfAddrs.cpu))) {
+                (kfTblBytes > 0ull && (!runner.alloc_buffer(kfTblBytes, false, bKfAddrs, aerr) || !bKfAddrs.cpu))) {
                 cleanup();
                 return gm::native::mtl::make_native_objc_error(
                     2, [NSString stringWithFormat:@"RT curve/motion sidecar alloc failed: %s", aerr.c_str()]);
@@ -2360,9 +2360,9 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
             const uint64_t kfTblBytes =
                 motionItems.empty() ? 0ull : std::max<uint64_t>(256ull, totalKfTableBytes);
             if (!runner.alloc_private_buffer_aligned(aabbBytes, 256ull, bAuxAabb, aerr) ||
-                !runner.alloc_buffer(sidecarBytes, true, bSidecar, aerr) ||
+                !runner.alloc_buffer(sidecarBytes, false, bSidecar, aerr) ||
                 !bSidecar.cpu ||
-                (kfTblBytes > 0ull && (!runner.alloc_buffer(kfTblBytes, true, bKfAddrs, aerr) || !bKfAddrs.cpu))) {
+                (kfTblBytes > 0ull && (!runner.alloc_buffer(kfTblBytes, false, bKfAddrs, aerr) || !bKfAddrs.cpu))) {
                 cleanup();
                 return gm::native::mtl::make_native_objc_error(
                     2, [NSString stringWithFormat:@"RT refit sidecar alloc failed: %s", aerr.c_str()]);

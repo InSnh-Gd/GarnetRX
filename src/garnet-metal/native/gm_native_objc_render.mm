@@ -428,7 +428,7 @@ nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
     lowOpts.tier2_argbuf = true;
     lowOpts.rt_ift_use_remap_table = true;
     lowOpts.rt_allow_multi_level = true;
-    lowOpts.rt_max_instancing_levels = 3u;
+    lowOpts.rt_max_instancing_levels = 4u;
     lowOpts.func_constants = gm::native::lowering_constants([fn gmFuncConstants]);
     if (!gm::native::link_air_functions(mod, &links.names, &links.external, &links.groups, lowOpts, out_error)) {
         return nullptr;
@@ -439,10 +439,10 @@ nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
         out_error = "lower_air_to_nir failed: " + out.error_detail;
         return nullptr;
     }
-    if (out.meta.rt_mlas_levels > 3u) {
+    if (out.meta.rt_mlas_levels > 4u) {
         ralloc_free(out.nir);
         out.nir = nullptr;
-        out_error = "RT multi-level instancing depth exceeds GFX12 limit (3)";
+        out_error = "RT multi-level instancing depth exceeds GFX12 limit (4)";
         return nullptr;
     }
     return out.nir;
