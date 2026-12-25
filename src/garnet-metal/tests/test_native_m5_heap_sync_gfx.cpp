@@ -387,6 +387,32 @@ static int test_depth24_msaa_resolve_and_gfx_packets() {
     rvi.store_action = 3ull; /* StoreAndMultisampleResolve */
     CHECK(validate_msaa_resolve_attachment(rvi, needs, err) == MtlStatus::Ok && needs);
 
+    /* Integer formats must reject Metal MSAA resolve (!drawn) and allow drawn (GL sample-0) resolve. */
+    const uint32_t intFmts[] = {13u, 14u, 23u, 24u, 53u, 54u, 73u, 74u, 91u, 103u, 104u, 113u, 114u, 123u, 124u};
+    for (uint32_t fmt : intFmts) {
+        rvi.src_format = fmt;
+        rvi.dst_format = fmt;
+        rvi.src_samples = 4;
+        rvi.drawn = false;
+        CHECK(validate_msaa_resolve_attachment(rvi, needs, err) == MtlStatus::InvalidArgument && !needs);
+        rvi.drawn = true;
+        CHECK(validate_msaa_resolve_attachment(rvi, needs, err) == MtlStatus::Ok && needs);
+    }
+    rvi.drawn = false;
+
+    /* Float/norm/sRGB formats (RG11B10F, R32F, RG32F, RGBA8Snorm, RGBA16, RGBA32F, sRGB) + 8x MSAA. */
+    const uint32_t resolveFmts[] = {92u, 55u, 105u, 72u, 110u, 112u, 125u, 71u, 81u};
+    for (uint32_t fmt : resolveFmts) {
+        CHECK(mtl_format_to_gfx_format(fmt) != GM_NATIVE_FMT_INVALID);
+        CHECK(mtl_format_to_color_attachment_fmt(fmt) != 0u);
+        for (uint32_t sc : {4u, 8u}) {
+            rvi.src_format = fmt;
+            rvi.dst_format = fmt;
+            rvi.src_samples = sc;
+            CHECK(validate_msaa_resolve_attachment(rvi, needs, err) == MtlStatus::Ok && needs);
+        }
+    }
+
     /* MSAA packet emission & depth-only pipeline encoding via IB oracle */
     std::vector<uint32_t> ibWords(4096u, 0u);
     gm_native_gfx_ib_chain_t chain;
@@ -417,6 +443,9 @@ static int test_depth24_msaa_resolve_and_gfx_packets() {
     CHECK(ctx_val(GM_NATIVE_R_028078_DB_EQAA) ==
           ((1u << 16) | (1u << 20) | (2u << 8) | (2u << 12)));
     CHECK(ctx_val(GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0) == 0x622AE6AEu);
+
+    CHECK(gm_native_gfx_encoder_set_msaa_state(&enc, 8u));
+    CHECK(ctx_val(GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG) == (3u | (3u << 20)));
 
     CHECK(gm_native_gfx_encoder_set_msaa_state(&enc, 1u));
     CHECK(ctx_val(GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0) ==

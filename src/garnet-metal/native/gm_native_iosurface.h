@@ -456,8 +456,9 @@ private:
 
 /* ---- 2-Hit Admission Cache for ioaccel_vram (64 MiB app / 128 MiB WS) ---- */
 
-inline constexpr uint64_t kIoAccelVramCacheCapAppBytes = 64ull * 1024ull * 1024ull;
-inline constexpr uint64_t kIoAccelVramCacheCapWsBytes  = 128ull * 1024ull * 1024ull;
+/* App budget fits triple-buffered 4K HDR RGBA16Float (63.75 MiB/frame) zero-copy in VRAM. */
+inline constexpr uint64_t kIoAccelVramCacheCapAppBytes = 256ull * 1024ull * 1024ull;
+inline constexpr uint64_t kIoAccelVramCacheCapWsBytes  = 512ull * 1024ull * 1024ull;
 inline constexpr size_t   kIoAccelVramProbationCap     = 64u;
 
 class NativeIoAccelVramCache {

@@ -218,8 +218,9 @@ bool gmFits(NSUInteger size, uint32_t area, BOOL limited) {
 
 - (BOOL)gmDrawsColorResolve:(uint32_t)index {
     const auto &c = _colors[index];
+    const auto *t = gm::native::mtl::lookup_mtl_format_traits(static_cast<uint32_t>(c.texture.pixelFormat));
     return _colorResolveYInvert[index] || c.texture.sampleCount <= 1 ||
-           c.resolveTexture.pixelFormat != c.texture.pixelFormat;
+           c.resolveTexture.pixelFormat != c.texture.pixelFormat || (t && t->is_integer);
 }
 
 - (void)gmEncodeSeparateResolves:(uint32_t)layers {

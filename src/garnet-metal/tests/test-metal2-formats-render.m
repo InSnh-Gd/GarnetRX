@@ -145,6 +145,72 @@ static int test_depth_stencil_and_msaa(id<MTLDevice> dev, id<MTLCommandQueue> q,
     return 0;
 }
 
+static int test_msaa_color_format(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib,
+                                  MTLPixelFormat pf, NSUInteger bpp, NSUInteger samples) {
+    if (![dev supportsTextureSampleCount:samples]) return 0;
+    NSError *err = nil;
+    MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+    rpd.vertexFunction = [lib newFunctionWithName:@"vs_tri"];
+    rpd.fragmentFunction = [lib newFunctionWithName:@"fs_col"];
+    rpd.rasterSampleCount = samples;
+    rpd.colorAttachments[0].pixelFormat = pf;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    if (!pso) {
+        fprintf(stderr, "M2_MSAA_PSO_FAIL pf=%lu samples=%lu err=%s\n",
+                (unsigned long)pf, (unsigned long)samples, err ? err.localizedDescription.UTF8String : "nil");
+        return 1;
+    }
+
+    id<MTLTexture> msTex = gm_live_rt2d(dev, pf, 16, 16, samples);
+    id<MTLTexture> resTex = gm_live_rt2d(dev, pf, 16, 16, 1);
+    id<MTLBuffer> rb = [dev newBufferWithLength:256 * 16 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    MTLRenderPassDescriptor *rp = gm_live_color_pass(msTex, MTLClearColorMake(0, 0, 0, 0), resTex);
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!re) {
+        fprintf(stderr, "M2_MSAA_ENC_FAIL pf=%lu samples=%lu\n", (unsigned long)pf, (unsigned long)samples);
+        return 1;
+    }
+    [re setRenderPipelineState:pso];
+    float z = 0.5f;
+    float col[4] = { 0.5f, 0.25f, 0.75f, 1.0f };
+    [re setVertexBytes:&z length:4 atIndex:0];
+    [re setFragmentBytes:col length:16 atIndex:0];
+    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [re endEncoding];
+
+    gm_live_encode_readback(cb, resTex, 0, 16, 16, rb, 256);
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+        fprintf(stderr, "M2_MSAA_CB_FAIL pf=%lu samples=%lu err=%s\n",
+                (unsigned long)pf, (unsigned long)samples, cb.error ? cb.error.localizedDescription.UTF8String : "nil");
+        return 1;
+    }
+    const uint8_t *got = (const uint8_t *)rb.contents + 4 * 256 + 4 * bpp;
+    uint32_t nz = 0;
+    for (NSUInteger i = 0; i < bpp; ++i) nz |= got[i];
+    if (!nz) {
+        fprintf(stderr, "M2_MSAA_ZERO_FAIL pf=%lu samples=%lu\n", (unsigned long)pf, (unsigned long)samples);
+        return 1;
+    }
+    return 0;
+}
+
+static int test_msaa_integer_reject(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    id<MTLTexture> msTex = gm_live_rt2d(dev, MTLPixelFormatRGBA8Uint, 16, 16, 4);
+    id<MTLTexture> resTex = gm_live_rt2d(dev, MTLPixelFormatRGBA8Uint, 16, 16, 1);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    MTLRenderPassDescriptor *rp = gm_live_color_pass(msTex, MTLClearColorMake(0, 0, 0, 0), resTex);
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    if (re) {
+        [re endEncoding];
+        fprintf(stderr, "M2_MSAA_INT_FAIL expected integer MSAA resolve to be rejected\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = gm_live_device();
@@ -168,7 +234,19 @@ int main(void) {
         if (test_depth_stencil_and_msaa(dev, q, lib, MTLPixelFormatDepth32Float_Stencil8, 1) != 0) return 1;
         if (test_depth_stencil_and_msaa(dev, q, lib, MTLPixelFormatDepth32Float_Stencil8, 2) != 0) return 1;
         if (test_depth_stencil_and_msaa(dev, q, lib, MTLPixelFormatDepth32Float_Stencil8, 4) != 0) return 1;
+        if (test_depth_stencil_and_msaa(dev, q, lib, MTLPixelFormatDepth32Float_Stencil8, 8) != 0) return 1;
+
+        if (test_msaa_color_format(dev, q, lib, MTLPixelFormatRG11B10Float, 4, 4) != 0) return 1;
+        if (test_msaa_color_format(dev, q, lib, MTLPixelFormatR32Float, 4, 4) != 0) return 1;
+        if (test_msaa_color_format(dev, q, lib, MTLPixelFormatRG32Float, 8, 4) != 0) return 1;
+        if (test_msaa_color_format(dev, q, lib, MTLPixelFormatRGBA8Snorm, 4, 4) != 0) return 1;
+        if (test_msaa_color_format(dev, q, lib, MTLPixelFormatRGBA16Unorm, 8, 4) != 0) return 1;
+        if (test_msaa_color_format(dev, q, lib, MTLPixelFormatRGBA32Float, 16, 4) != 0) return 1;
+        if (test_msaa_color_format(dev, q, lib, MTLPixelFormatRGBA8Unorm_sRGB, 4, 4) != 0) return 1;
+        if (test_msaa_color_format(dev, q, lib, MTLPixelFormatBGRA8Unorm_sRGB, 4, 4) != 0) return 1;
+        if (test_msaa_color_format(dev, q, lib, MTLPixelFormatRGBA16Float, 8, 8) != 0) return 1;
+        if (test_msaa_integer_reject(dev, q) != 0) return 1;
     }
-    printf("METAL2_FORMATS_RENDER_PASS color=6 ds_msaa=6\n");
+    printf("METAL2_FORMATS_RENDER_PASS color=6 ds_msaa=7 msaa_fmt=9 int_reject=1\n");
     return 0;
 }

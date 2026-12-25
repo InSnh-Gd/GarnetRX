@@ -25,5 +25,10 @@ $(BUILD)/libgarnetvt.dylib: $(SOURCES) $(HEADERS) Makefile
 	  -std=c11 -O2 $(OPT_CFLAGS) -Wall -Wextra -Werror -fvisibility=hidden -dynamiclib $(OPT_LDFLAGS) $(LDFLAGS) \
 	  -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox \
 	  -install_name @rpath/libgarnetvt.dylib $(SOURCES) -o "$@"
+	@if [ "$$(uname -s)" = Darwin ]; then \
+	  printf '#include <dlfcn.h>\n#include <stdio.h>\nint main(int c,char **v){void *h=dlopen(v[1],RTLD_NOW|RTLD_LOCAL);if(!h){fprintf(stderr,"dlopen(RTLD_NOW) %%s: %%s\\n",v[1],dlerror());return 1;}dlclose(h);return 0;}\n' \
+	    | $(CC) -target $(TARGET) -x c - -o "$(BUILD)/.dlopen-check" && \
+	  "$(BUILD)/.dlopen-check" "$@" && rm -f "$(BUILD)/.dlopen-check"; \
+	fi
 
 .PHONY: all

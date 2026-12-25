@@ -1560,26 +1560,30 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               ioaccel_import_gpu_pte_writable(kMtlTexUsageShaderRead),
           "ZeroCopyWritable: F_WRITABLE vs always-writable GPU PTE");
 
-    /* 3. 2-Hit admission cache (64 MiB app / 128 MiB WS caps + recycled geometry eviction). */
+    /* 3. 2-Hit admission cache (256 MiB app / 512 MiB WS caps + recycled geometry eviction). */
     NativeIoAccelVramCache vcache(kIoAccelVramCacheCapAppBytes);
-    const uint64_t bo32m = 32ull * 1024ull * 1024ull;
-    CHECK(!vcache.record_sighting_and_should_admit(10u, 1920u, 1080u, 7680u, bo32m, 100ull),
+    const uint64_t bo64m = 64ull * 1024ull * 1024ull;
+    CHECK(!vcache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 100ull),
           "ZeroCopyCache: 1st hit enters probation");
-    CHECK(vcache.record_sighting_and_should_admit(10u, 1920u, 1080u, 7680u, bo32m, 200ull) &&
-              vcache.used_bytes() == bo32m,
+    CHECK(vcache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 200ull) &&
+              vcache.used_bytes() == bo64m,
           "ZeroCopyCache: 2nd hit promotes to active");
-    CHECK(!vcache.record_sighting_and_should_admit(11u, 1920u, 1080u, 7680u, bo32m, 300ull) &&
-              vcache.record_sighting_and_should_admit(11u, 1920u, 1080u, 7680u, bo32m, 400ull) &&
-              !vcache.record_sighting_and_should_admit(12u, 1920u, 1080u, 7680u, bo32m, 500ull) &&
-              vcache.record_sighting_and_should_admit(12u, 1920u, 1080u, 7680u, bo32m, 600ull) &&
-              !vcache.is_admitted(10u, 1920u, 1080u, 7680u) &&
+    CHECK(!vcache.record_sighting_and_should_admit(11u, 3840u, 2160u, 30720u, bo64m, 300ull) &&
+              vcache.record_sighting_and_should_admit(11u, 3840u, 2160u, 30720u, bo64m, 400ull) &&
+              !vcache.record_sighting_and_should_admit(12u, 3840u, 2160u, 30720u, bo64m, 500ull) &&
+              vcache.record_sighting_and_should_admit(12u, 3840u, 2160u, 30720u, bo64m, 600ull) &&
+              !vcache.record_sighting_and_should_admit(13u, 3840u, 2160u, 30720u, bo64m, 620ull) &&
+              vcache.record_sighting_and_should_admit(13u, 3840u, 2160u, 30720u, bo64m, 640ull) &&
+              !vcache.record_sighting_and_should_admit(14u, 3840u, 2160u, 30720u, bo64m, 660ull) &&
+              vcache.record_sighting_and_should_admit(14u, 3840u, 2160u, 30720u, bo64m, 680ull) &&
+              !vcache.is_admitted(10u, 3840u, 2160u, 30720u) &&
               vcache.used_bytes() == kIoAccelVramCacheCapAppBytes,
-          "ZeroCopyCache: 64 MiB app cap evicts LRU");
-    CHECK(!vcache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo32m, 700ull) &&
-              !vcache.is_admitted(11u, 1920u, 1080u, 7680u),
+          "ZeroCopyCache: 256 MiB app cap fits 4x 64 MiB and evicts LRU on 5th");
+    CHECK(!vcache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo64m, 700ull) &&
+              !vcache.is_admitted(11u, 3840u, 2160u, 30720u),
           "ZeroCopyCache: recycled iosurface_id with changed geometry invalidates stale entry");
     vcache.set_cap_bytes(kIoAccelVramCacheCapWsBytes);
-    CHECK(vcache.cap_bytes() == 128ull * 1024ull * 1024ull, "ZeroCopyCache: 128 MiB WS cap");
+    CHECK(vcache.cap_bytes() == 512ull * 1024ull * 1024ull, "ZeroCopyCache: 512 MiB WS cap");
     /* Failed import must return admitted budget via invalidate(). */
     vcache.set_cap_bytes(kIoAccelVramCacheCapAppBytes);
     CHECK(!vcache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 400ull),

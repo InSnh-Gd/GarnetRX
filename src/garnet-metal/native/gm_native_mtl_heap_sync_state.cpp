@@ -795,6 +795,33 @@ bool FenceState::is_poisoned() const {
 
 /* ---- MSAA resolve validation ---- */
 
+static bool is_mtl_integer_pixel_format(uint32_t fmt) {
+    switch (fmt) {
+    case 13u:  /* R8Uint */
+    case 14u:  /* R8Sint */
+    case 23u:  /* R16Uint */
+    case 24u:  /* R16Sint */
+    case 33u:  /* RG8Uint */
+    case 34u:  /* RG8Sint */
+    case 53u:  /* R32Uint */
+    case 54u:  /* R32Sint */
+    case 63u:  /* RG16Uint */
+    case 64u:  /* RG16Sint */
+    case 73u:  /* RGBA8Uint */
+    case 74u:  /* RGBA8Sint */
+    case 91u:  /* RGB10A2Uint */
+    case 103u: /* RG32Uint */
+    case 104u: /* RG32Sint */
+    case 113u: /* RGBA16Uint */
+    case 114u: /* RGBA16Sint */
+    case 123u: /* RGBA32Uint */
+    case 124u: /* RGBA32Sint */
+        return true;
+    default:
+        return false;
+    }
+}
+
 MtlStatus validate_msaa_resolve_attachment(const MsaaResolveValidationInput &in,
                                            bool &out_needs_resolve,
                                            std::string &out_error) {
@@ -825,6 +852,10 @@ MtlStatus validate_msaa_resolve_attachment(const MsaaResolveValidationInput &in,
     }
     if (in.dst_format != in.src_format && !in.drawn) {
         out_error = "resolveTexture pixelFormat must match MSAA color attachment pixelFormat";
+        return MtlStatus::InvalidArgument;
+    }
+    if (!in.drawn && is_mtl_integer_pixel_format(in.src_format)) {
+        out_error = "MSAA resolve storeAction is not supported for integer pixel formats";
         return MtlStatus::InvalidArgument;
     }
     if (in.dst_mip_level >= in.dst_mip_count || in.dst_slice >= in.dst_slices) {

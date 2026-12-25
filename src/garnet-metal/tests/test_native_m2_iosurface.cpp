@@ -934,34 +934,39 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
           p_rt.kernel_writable && p_rt.gpu_pte_writable &&
           (p_rt.kernel_import_flags & kIoAccelImportWritable) != 0u);
 
-    /* 4. 2-Hit admission cache (64 MiB app / 128 MiB WS caps + recycled geometry eviction). */
+    /* 4. 2-Hit admission cache (256 MiB app / 512 MiB WS caps + recycled geometry eviction). */
     NativeIoAccelVramCache cache(kIoAccelVramCacheCapAppBytes);
-    CHECK(cache.cap_bytes() == 64ull * 1024ull * 1024ull);
-    const uint64_t bo32m = 32ull * 1024ull * 1024ull;
-    CHECK(!cache.record_sighting_and_should_admit(10u, 1920u, 1080u, 7680u, bo32m, 100ull));
-    CHECK(!cache.is_admitted(10u, 1920u, 1080u, 7680u));
-    CHECK(cache.record_sighting_and_should_admit(10u, 1920u, 1080u, 7680u, bo32m, 200ull));
-    CHECK(cache.is_admitted(10u, 1920u, 1080u, 7680u) && cache.used_bytes() == bo32m);
+    CHECK(cache.cap_bytes() == 256ull * 1024ull * 1024ull);
+    const uint64_t bo64m = 64ull * 1024ull * 1024ull;
+    CHECK(!cache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 100ull));
+    CHECK(!cache.is_admitted(10u, 3840u, 2160u, 30720u));
+    CHECK(cache.record_sighting_and_should_admit(10u, 3840u, 2160u, 30720u, bo64m, 200ull));
+    CHECK(cache.is_admitted(10u, 3840u, 2160u, 30720u) && cache.used_bytes() == bo64m);
 
-    /* Promote two more 32 MiB surfaces -> exceeds 64 MiB cap -> LRU surface 10 evicted. */
-    CHECK(!cache.record_sighting_and_should_admit(11u, 1920u, 1080u, 7680u, bo32m, 300ull));
-    CHECK(cache.record_sighting_and_should_admit(11u, 1920u, 1080u, 7680u, bo32m, 400ull));
-    CHECK(cache.used_bytes() == 64ull * 1024ull * 1024ull);
-    CHECK(!cache.record_sighting_and_should_admit(12u, 1920u, 1080u, 7680u, bo32m, 500ull));
-    CHECK(cache.record_sighting_and_should_admit(12u, 1920u, 1080u, 7680u, bo32m, 600ull));
-    CHECK(!cache.is_admitted(10u, 1920u, 1080u, 7680u));
-    CHECK(cache.is_admitted(11u, 1920u, 1080u, 7680u) && cache.is_admitted(12u, 1920u, 1080u, 7680u));
-    CHECK(cache.used_bytes() == 64ull * 1024ull * 1024ull);
+    /* Triple-buffered 4K HDR RGBA16Float (3x 64 MiB = 192 MiB) stays resident; 5th evicts LRU 10. */
+    CHECK(!cache.record_sighting_and_should_admit(11u, 3840u, 2160u, 30720u, bo64m, 300ull));
+    CHECK(cache.record_sighting_and_should_admit(11u, 3840u, 2160u, 30720u, bo64m, 400ull));
+    CHECK(!cache.record_sighting_and_should_admit(12u, 3840u, 2160u, 30720u, bo64m, 500ull));
+    CHECK(cache.record_sighting_and_should_admit(12u, 3840u, 2160u, 30720u, bo64m, 600ull));
+    CHECK(cache.is_admitted(10u, 3840u, 2160u, 30720u) && cache.used_bytes() == 3ull * bo64m);
+    CHECK(!cache.record_sighting_and_should_admit(13u, 3840u, 2160u, 30720u, bo64m, 650ull));
+    CHECK(cache.record_sighting_and_should_admit(13u, 3840u, 2160u, 30720u, bo64m, 660ull));
+    CHECK(cache.used_bytes() == 256ull * 1024ull * 1024ull);
+    CHECK(!cache.record_sighting_and_should_admit(14u, 3840u, 2160u, 30720u, bo64m, 670ull));
+    CHECK(cache.record_sighting_and_should_admit(14u, 3840u, 2160u, 30720u, bo64m, 680ull));
+    CHECK(!cache.is_admitted(10u, 3840u, 2160u, 30720u));
+    CHECK(cache.is_admitted(11u, 3840u, 2160u, 30720u) && cache.is_admitted(14u, 3840u, 2160u, 30720u));
+    CHECK(cache.used_bytes() == 256ull * 1024ull * 1024ull);
 
     /* Recycled iosurface_id 11 with changed geometry invalidates active entry and re-probates. */
-    CHECK(!cache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo32m, 700ull));
-    CHECK(!cache.is_admitted(11u, 1920u, 1080u, 7680u));
-    CHECK(cache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo32m, 800ull));
+    CHECK(!cache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo64m, 700ull));
+    CHECK(!cache.is_admitted(11u, 3840u, 2160u, 30720u));
+    CHECK(cache.record_sighting_and_should_admit(11u, 2560u, 1440u, 10240u, bo64m, 800ull));
     CHECK(cache.is_admitted(11u, 2560u, 1440u, 10240u));
 
-    /* WS cap = 128 MiB admits larger surfaces. */
+    /* WS cap = 512 MiB admits larger surfaces. */
     cache.set_cap_bytes(kIoAccelVramCacheCapWsBytes);
-    CHECK(cache.cap_bytes() == 128ull * 1024ull * 1024ull);
+    CHECK(cache.cap_bytes() == 512ull * 1024ull * 1024ull);
     cache.set_cap_bytes(kIoAccelVramCacheCapAppBytes);
     CHECK(!cache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 400ull));
     CHECK(cache.record_sighting_and_should_admit(700u, 512u, 512u, 2048u, 4ull << 20, 401ull));

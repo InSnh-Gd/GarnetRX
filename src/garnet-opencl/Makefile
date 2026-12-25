@@ -67,6 +67,13 @@ ifeq ($(UNAME_S),Darwin)
 		codesign --force --sign "$(SIGN_ID)" "$@"; \
 	fi
 	codesign --verify --strict "$@"
+	@printf '#include <dlfcn.h>\n#include <stdio.h>\nint main(int c,char **v){void *h=dlopen(v[1],RTLD_NOW|RTLD_LOCAL);if(!h){fprintf(stderr,"dlopen(RTLD_NOW) %%s: %%s\\n",v[1],dlerror());return 1;}dlclose(h);return 0;}\n' \
+	  | $(CC) -target $(TARGET) -x c - -o "$(BUILD)/.dlopen-check" && \
+	  "$(BUILD)/.dlopen-check" "$@" && rm -f "$(BUILD)/.dlopen-check"
+else
+	@printf '#include <dlfcn.h>\n#include <stdio.h>\nint main(int c,char **v){void *h=dlopen(v[1],RTLD_NOW|RTLD_LOCAL);if(!h){fprintf(stderr,"dlopen(RTLD_NOW) %%s: %%s\\n",v[1],dlerror());return 1;}dlclose(h);return 0;}\n' \
+	  | $(CC) -x c - -ldl -o "$(BUILD)/.dlopen-check" && \
+	  "$(BUILD)/.dlopen-check" "$@" && rm -f "$(BUILD)/.dlopen-check"
 endif
 
 test:
