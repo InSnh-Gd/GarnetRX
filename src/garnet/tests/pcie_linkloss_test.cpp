@@ -17,13 +17,12 @@
 namespace {
 
 uint64_t gSleepCalls = 0ull;
-uint64_t gSleepTotalMs = 0ull;
 void (*gOnSleepHook)(void *ctx, uint64_t callIndex) = nullptr;
 void *gOnSleepCtx = nullptr;
 
 void test_io_sleep(unsigned int ms) {
+    (void)ms;
     ++gSleepCalls;
-    gSleepTotalMs += ms;
     if (gOnSleepHook) {
         gOnSleepHook(gOnSleepCtx, gSleepCalls);
     }
@@ -77,7 +76,6 @@ constexpr uint32_t kTestReg   = 0x0100u;
 
 void reset_sleep_counters() {
     gSleepCalls   = 0ull;
-    gSleepTotalMs = 0ull;
     gOnSleepHook  = nullptr;
     gOnSleepCtx   = nullptr;
 }
