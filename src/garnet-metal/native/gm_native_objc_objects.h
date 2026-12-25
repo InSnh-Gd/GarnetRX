@@ -530,6 +530,8 @@ __attribute__((visibility("hidden")))
 - (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore;
 - (void)gmRecordEncodeError:(NSError *)error;
 - (void)gmRetainInFlight:(id)obj;
+- (void)gmMarkPendingBuildAS:(id)as;
+- (BOOL)gmHasPendingBuildAS:(id)as;
 /* Before commit: order, events and completion then follow `queue`. */
 - (void)gmMoveToQueue:(GarnetNativeCommandQueue *)queue;
 - (BOOL)gmRetainResidencySnapshot:(NSArray *)snapshot;

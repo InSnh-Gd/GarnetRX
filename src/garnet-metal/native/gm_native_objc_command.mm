@@ -730,6 +730,7 @@ static const void *gm_resource_root(id obj) {
     std::vector<uint64_t> _transientSliceTickets;
     uint64_t _stagingSubmitGen;
     std::vector<id> _inFlightRetainedObjects;
+    std::unordered_set<const void *> _pendingBuiltAS;
     BOOL _hasIoSurfaceWrite;
     std::unordered_map<const void *, uint64_t> _fenceUpdates; /* recorded here; batches retain the fences */
     std::vector<void (^)(BOOL)> _postRetireCallbacks;
@@ -1453,6 +1454,20 @@ static const void *gm_resource_root(id obj) {
     if (!_committed) {
         _inFlightRetainedObjects.push_back(obj);
     }
+}
+
+- (void)gmMarkPendingBuildAS:(id)as {
+    if (!as) return;
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (!_committed) {
+        _pendingBuiltAS.insert((__bridge const void *)as);
+    }
+}
+
+- (BOOL)gmHasPendingBuildAS:(id)as {
+    if (!as) return NO;
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return _pendingBuiltAS.find((__bridge const void *)as) != _pendingBuiltAS.end();
 }
 
 - (BOOL)gmHasStagedIoSurfaceWrite {

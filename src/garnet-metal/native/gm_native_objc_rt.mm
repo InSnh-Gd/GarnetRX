@@ -1587,6 +1587,7 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     const uint64_t dstVA = [dstAS gmBaseGpuVA];
     auto core = _core;
 
+    [_cmdBuf gmMarkPendingBuildAS:dstAS];
     [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
         NSError *rtErr = nil;
         GarnetNativeRtBundleRuntime *rt =
@@ -2005,9 +2006,12 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     const bool isTlas = (req.level == gm::native::NativeRtAsLevel::Tlas);
     const uint64_t requiredRefitScratch = gm::native::rt::effective_refit_scratch_bytes(
         isTlas, plan.update_scratch_bytes, plan.build_scratch_bytes);
+    const bool srcPending = ![srcAS gmBuilt] && [_cmdBuf gmHasPendingBuildAS:srcAS];
     uint64_t alignedScratchOff = 0ull;
     if (!gm::native::rt::validate_as_refit(
-            [srcAS gmBuilt], [srcAS gmRefittable], [srcAS gmCompacted], (srcAS == dstAS),
+            [srcAS gmBuilt] || srcPending,
+            srcPending ? true : [srcAS gmRefittable],
+            srcPending ? false : [srcAS gmCompacted], (srcAS == dstAS),
             static_cast<uint64_t>(dstAS.size), plan.result_bytes,
             static_cast<uint64_t>(scratch.length), static_cast<uint64_t>(scratchBufferOffset),
             requiredRefitScratch, alignedScratchOff, verr)) {
@@ -2325,20 +2329,37 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     [_cmdBuf gmRetainInFlight:src];
     [_cmdBuf gmRetainInFlight:dst];
 
-    const uint64_t reqBytes = compact ? [src gmCompactedSize] : [src gmResultBytes];
-    std::string verr;
-    if (!gm::native::rt::validate_as_copy(
-            (src == dst), [src gmBuilt], reqBytes, static_cast<uint64_t>(dst.size), verr)) {
-        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, [NSString stringWithUTF8String:verr.c_str()])];
-        return;
+    const bool srcPending = ![src gmBuilt] && [_cmdBuf gmHasPendingBuildAS:src];
+    if (srcPending) {
+        if (src == dst) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, @"copyAccelerationStructure: source and destination must differ")];
+            return;
+        }
+    } else {
+        const uint64_t reqBytes = compact ? [src gmCompactedSize] : [src gmResultBytes];
+        std::string verr;
+        if (!gm::native::rt::validate_as_copy(
+                (src == dst), [src gmBuilt], reqBytes, static_cast<uint64_t>(dst.size), verr)) {
+            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithUTF8String:verr.c_str()])];
+            return;
+        }
     }
     const uint64_t srcVA = [src gmBaseGpuVA];
     const uint64_t dstVA = [dst gmBaseGpuVA];
-    const uint32_t copyGroupsX = [src gmCopyDispatchSizeX];
     auto core = _core;
 
+    [_cmdBuf gmMarkPendingBuildAS:dst];
     [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+        const uint64_t reqBytes = compact ? [src gmCompactedSize] : [src gmResultBytes];
+        std::string execErr;
+        if (!gm::native::rt::validate_as_copy(
+                (src == dst), [src gmBuilt], reqBytes, static_cast<uint64_t>(dst.size), execErr)) {
+            return gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithUTF8String:execErr.c_str()]);
+        }
+        const uint32_t copyGroupsX = [src gmCopyDispatchSizeX];
         auto copyBlasRefitStateLocked = [&](gm::native::NativeComputeRunner &runner) -> NSError * {
             if (compact || [src gmLevel] != gm::native::NativeRtAsLevel::Blas) {
                 return nil;
@@ -2464,7 +2485,8 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
 
     std::string verr;
     if (!gm::native::rt::validate_write_compacted_size(
-            [src gmBuilt], static_cast<uint64_t>(dst.length),
+            [src gmBuilt] || [_cmdBuf gmHasPendingBuildAS:src],
+            static_cast<uint64_t>(dst.length),
             static_cast<uint64_t>(offset), isU64, verr)) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, [NSString stringWithUTF8String:verr.c_str()])];
@@ -2475,6 +2497,10 @@ static bool get_rt_blas_meta(GarnetNativeAccelerationStructure *as,
     const uint64_t srcHeaderVA = [src gmBaseGpuVA];
     const uint64_t dstVA = [dst gmBaseGpuVA] + static_cast<uint64_t>(offset);
     [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+        if (![src gmBuilt]) {
+            return gm::native::mtl::make_native_objc_error(
+                5, @"writeCompactedAccelerationStructureSize requires a built source AS");
+        }
         const uint64_t csz = [src gmCompactedSize];
         if (dst.contents) {
             if (isU64) {
