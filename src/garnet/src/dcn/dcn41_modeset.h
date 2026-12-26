@@ -2062,8 +2062,13 @@ inline bool configureSingleDscEngine(const Hw &hw, uint32_t dscInst, uint32_t op
 	const uint32_t dscBase = dscInst * kSeg2DscStride;
 	if (!enable) {
 		bool ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dscrm0Forward + dscInst, 0u);
-		uint32_t top = hw.rdSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + dscBase);
-		if (top != 0xffffffffu) ok &= hw.wrSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + dscBase, top & ~1u);
+		// Guard DSC_TOP_CTRL against power-gated DOMAIN16..19 (PG_STATUS[31:30] != 0)
+		// so disabling ODM/DSC teardown never hits a powered-down DSC block.
+		const uint32_t pgStat = hw.rdSeg(hw.cookie, 2u, kSeg2Domain16PgStat + dscInst * 2u);
+		if (pgStat != 0xffffffffu && ((pgStat >> 30) & 3u) == 0u) {
+			uint32_t top = hw.rdSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + dscBase);
+			if (top != 0xffffffffu) ok &= hw.wrSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + dscBase, top & ~1u);
+		}
 		uint32_t dscClk = hw.rdSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl);
 		ok &= dscClk != 0xffffffffu && hw.wrSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl, dscClk & ~(1u << dscInst));
 		ok &= hw.wrSeg(hw.cookie, 1u, dtoReg, 0u);

@@ -762,6 +762,72 @@ void testMultiheadAudioEdidEndpointAndWallDto() {
 	assert((mock.azData[0][rdna4audio::kAzIxHotPlugCtrl] & rdna4audio::kAzHotPlugAudioEnabled) != 0u);
 }
 
+void testHdmiFrlTeardownSkipsUnclockedDio() {
+	// Case 1: Explicit out.isHpo = true on HDMI 2.1 FRL must skip DIO HDMI/AFMT registers
+	// and still clear Azalia HPD presence.
+	{
+		MockAudioRegs mock {};
+		rdna4aux::ActiveOutput frlOut {};
+		frlOut.found = true;
+		frlOut.isDp = false;
+		frlOut.isHpo = true;
+		frlOut.otg = 2u;
+		frlOut.dig = 2u;
+		frlOut.link = 2u;
+
+		const uint32_t db = frlOut.dig * rdna4audio::kSeg2DigStride;
+		const uint32_t sentinelInfo = 0x00000011u;
+		const uint32_t sentinelAcr  = 0x80001000u;
+		const uint32_t sentinelAfmt = 0x00010001u;
+		mock.regs[rdna4audio::kSeg2Dig0HdmiInfoCtrl0 + db] = sentinelInfo;
+		mock.regs[rdna4audio::kSeg2Dig0HdmiAcrPktCtrl + db] = sentinelAcr;
+		mock.regs[rdna4audio::kSeg2Afmt0PktCtrl + db] = sentinelAfmt;
+		mock.azData[2][rdna4audio::kAzIxHotPlugCtrl] = rdna4audio::kAzHotPlugAudioEnabled;
+
+		const rdna4audio::AudioHw hw {
+			&mock, mockRdSeg1, mockWrSeg1, mockRdSeg2, mockWrSeg2, mockWrAzalia, 600000u
+		};
+		assert(rdna4audio::disableDisplayAudio(hw, frlOut, 2u));
+		assert(mock.regs[rdna4audio::kSeg2Dig0HdmiInfoCtrl0 + db] == sentinelInfo);
+		assert(mock.regs[rdna4audio::kSeg2Dig0HdmiAcrPktCtrl + db] == sentinelAcr);
+		assert(mock.regs[rdna4audio::kSeg2Afmt0PktCtrl + db] == sentinelAfmt);
+		assert(mock.azData[2][rdna4audio::kAzIxHotPlugCtrl] == 0u);
+	}
+
+	// Case 2: Secondary HDMI FRL where ActiveOutput did not set isHpo, but live PHY_MUX
+	// selects HDMI FRL (1) and DIO FE SYMCLK bit 4 is off -> must also skip DIO HDMI/AFMT writes.
+	{
+		MockAudioRegs mock {};
+		rdna4aux::ActiveOutput secFrlOut {};
+		secFrlOut.found = true;
+		secFrlOut.isDp = false;
+		secFrlOut.isHpo = false;
+		secFrlOut.otg = 1u;
+		secFrlOut.dig = 1u;
+		secFrlOut.link = 1u;
+
+		const uint32_t db = secFrlOut.dig * rdna4audio::kSeg2DigStride;
+		const uint32_t sentinelInfo = 0x00000011u;
+		const uint32_t sentinelAcr  = 0x80001000u;
+		const uint32_t sentinelAfmt = 0x00010001u;
+		mock.regs[rdna4audio::kSeg2Dig0HdmiInfoCtrl0 + db] = sentinelInfo;
+		mock.regs[rdna4audio::kSeg2Dig0HdmiAcrPktCtrl + db] = sentinelAcr;
+		mock.regs[rdna4audio::kSeg2Afmt0PktCtrl + db] = sentinelAfmt;
+		mock.regs[0x179au + secFrlOut.link * 0x0003u] = 1u; // PHY_MUX -> HDMI_FRL
+		mock.seg1Regs[rdna4modeset::kSeg1SymClkAClkEn + secFrlOut.dig] = 0u; // DIO FE clock off
+		mock.azData[1][rdna4audio::kAzIxHotPlugCtrl] = rdna4audio::kAzHotPlugAudioEnabled;
+
+		const rdna4audio::AudioHw hw {
+			&mock, mockRdSeg1, mockWrSeg1, mockRdSeg2, mockWrSeg2, mockWrAzalia, 600000u
+		};
+		assert(rdna4audio::disableDisplayAudio(hw, secFrlOut, 1u));
+		assert(mock.regs[rdna4audio::kSeg2Dig0HdmiInfoCtrl0 + db] == sentinelInfo);
+		assert(mock.regs[rdna4audio::kSeg2Dig0HdmiAcrPktCtrl + db] == sentinelAcr);
+		assert(mock.regs[rdna4audio::kSeg2Afmt0PktCtrl + db] == sentinelAfmt);
+		assert(mock.azData[1][rdna4audio::kAzIxHotPlugCtrl] == 0u);
+	}
+}
+
 }  // namespace
 
 int main() {
@@ -775,6 +841,7 @@ int main() {
 	testAudioRateCacheAndReplay();
 	testLiveAudioIdempotency();
 	testMultiheadAudioEdidEndpointAndWallDto();
+	testHdmiFrlTeardownSkipsUnclockedDio();
 	printf("dcn_audio_test: ALL PASS\n");
 	return 0;
 }

@@ -3979,12 +3979,16 @@ struct SecondaryHead {
 		return ops;
 	}
 
-	bool stop(bool frl, rdna4hdmifrl::SecondaryFrlOff *out = nullptr) {
+	bool stop(bool frl, rdna4hdmifrl::SecondaryFrlOff *out = nullptr,
+	          bool dscEnabled = false, uint32_t dscPriPipe = 0xFFFFFFFFu,
+	          uint32_t dscPartnerPipe = 0xFFFFFFFFu) {
 		hw.mmioTrace.clear();
 		hw.dmubCmds.clear();
 		hw.phyOffWhileFrlAttached = 0u;
 		reads = 0u;
-		return rdna4hdmifrl::disable_secondary_head_hw(teardownOps(), route, /*primaryOtg=*/0u, frl, 0x1Eu, 4u, out);
+		return rdna4hdmifrl::disable_secondary_head_hw(
+		    teardownOps(), route, /*primaryOtg=*/0u, frl, 0x1Eu, 4u, out,
+		    dscEnabled, dscPriPipe, dscPartnerPipe);
 	}
 
 	size_t phyOffIndex() const {
@@ -4275,13 +4279,33 @@ struct TeardownStep {
 	uint32_t val;
 };
 
-// Recorded before FRL heads got their own teardown. Segment 0x11 is the PHY-off call.
+// Secondary TMDS teardown releases VTG/OPP/OPTC/OTG/DTO/DCCG symmetrically with DP.
+// Segment 0x11 is the PHY-off call.
 const TeardownStep kTmdsTeardown[] = {
 	{ 0, 0x2, 0x21bf, 0x00000000 },
 	{ 1, 0x2, 0x21bf, 0x0010001c },
 	{ 0, 0x2, 0x1bc3, 0x00000000 },
 	{ 1, 0x2, 0x1bc3, 0x00010200 },
 	{ 0, 0x2, 0x1bc3, 0x00000000 },
+	{ 0, 0x2, 0x0531, 0x00000000 },
+	{ 1, 0x2, 0x0531, 0x08c70001 },
+	{ 0, 0x2, 0x18e6, 0x00000000 },
+	{ 1, 0x2, 0x18e6, 0x00000000 },
+	{ 0, 0x2, 0x1c04, 0x00000000 },
+	{ 1, 0x2, 0x1c04, 0x00000100 },
+	{ 1, 0x2, 0x1adb, 0xffff0000 },
+	{ 0, 0x2, 0x1ae0, 0x00000000 },
+	{ 1, 0x2, 0x1ae0, 0x00000004 },
+	{ 0, 0x1, 0x0084, 0x00000000 },
+	{ 1, 0x1, 0x0084, 0x00000000 },
+	{ 1, 0x1, 0x0085, 0x00000000 },
+	{ 1, 0x1, 0x0086, 0x00000000 },
+	{ 0, 0x1, 0x0068, 0x00000000 },
+	{ 1, 0x1, 0x0068, 0x00000006 },
+	{ 0, 0x2, 0x005a, 0x00000000 },
+	{ 1, 0x2, 0x005a, 0x00000000 },
+	{ 0, 0x1, 0x0069, 0x00000000 },
+	{ 1, 0x1, 0x0069, 0x02080000 },
 	{ 0, 0x2, 0x21b9, 0x00000000 },
 	{ 1, 0x2, 0x21b9, 0x00000000 },
 	{ 0, 0x2, 0x21b8, 0x00000000 },
@@ -4767,6 +4791,87 @@ void test_quiesce_hdmi_frl_for_shutdown() {
 	       "shutdown FRL quiesce disables FRL PHY and clears DP_DTO and DTBCLK_P");
 }
 
+void test_secondary_frl_dsc_odm_teardown_order_and_pg_guard() {
+	using namespace rdna4hdmi;
+	using rdna4hdmifrl::SecondaryFrlOff;
+
+	// 1. Secondary HDMI FRL + DSC + 2:1 ODM teardown must stop CVTEM EMP, HPO stream, and OTG
+	//    strictly BEFORE disabling OPTC DSC / DSCC / DSCCLK / OTG_H_TIMING_CNTL / partner OPP,
+	//    and strictly BEFORE gating off OTG_CLK_CTRL / DCCG_GATE_DISABLE3/5.
+	{
+		SecondaryHead h;
+		expect(h.start(k4k120, true).status == HdmiSwitchStatus::Ok,
+		       "secondary FRL bringup succeeds before DSC/ODM unplug test");
+		const uint32_t otg1Off = 1u * rdna4modeset::kSeg2OtgStride;
+		const uint32_t odm1Off = 1u * rdna4modeset::kSeg2OdmStride;
+		h.reg(2u, rdna4modeset::kSeg2OptcDataFmt + odm1Off) = (1u << 4);
+		h.reg(2u, rdna4modeset::kSeg2Otg0VSyncACntl + otg1Off) = (1u << 8);
+		h.reg(2u, rdna4modeset::kSeg2Otg0HTimingCntl + otg1Off) = 1u;
+		h.reg(2u, rdna4modeset::kSeg2Dscrm0Forward + 1u) = 1u;
+		h.reg(2u, rdna4modeset::kSeg2Dscrm0Forward + 2u) = 1u;
+		h.reg(2u, rdna4modeset::kSeg2DscTop0Ctrl + 1u * rdna4modeset::kSeg2DscStride) = 1u;
+		h.reg(2u, rdna4modeset::kSeg2DscTop0Ctrl + 2u * rdna4modeset::kSeg2DscStride) = 1u;
+		h.reg(1u, rdna4modeset::kSeg1DscClkDtoCtrl) = (1u << 1) | (1u << 2);
+		h.reg(2u, rdna4hdmiauto::kSeg2OppPipe0Control + 2u * rdna4hdmiauto::kSeg2OppPipeStride) = 1u;
+		h.reg(2u, rdna4hdmiauto::kSeg2DccgGateDisable3) = rdna4hdmiauto::dccg_gate_disable3_mask(1u);
+		h.reg(1u, rdna4hdmiauto::kSeg1DccgGateDisable5) = (1u << 1);
+		h.reg(3u, DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL0) = 0x33330000u;
+
+		SecondaryFrlOff out {};
+		expect(h.stop(true, &out, /*dscEnabled=*/true, /*dscPriPipe=*/1u, /*dscPartnerPipe=*/2u) &&
+		       out == SecondaryFrlOff::Off,
+		       "secondary FRL+DSC+ODM teardown succeeds");
+
+		const size_t empIdx    = h.writeIndex(3u, DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL0);
+		const size_t streamIdx = h.writeIndex(3u, DCN41_SEG3_HDMI_STREAM_ENC_CLOCK_CONTROL);
+		const size_t otgIdx    = h.writeIndex(2u, rdna4modeset::kSeg2Otg0Control + otg1Off);
+		const size_t optcDsc   = h.writeIndex(2u, rdna4modeset::kSeg2OptcDataFmt + odm1Off);
+		const size_t dscClkIdx = h.writeIndex(1u, rdna4modeset::kSeg1DscClkDtoCtrl);
+		const size_t hTimIdx   = h.writeIndex(2u, rdna4modeset::kSeg2Otg0HTimingCntl + otg1Off);
+		const size_t opp2Idx   = h.writeIndex(2u, rdna4hdmiauto::kSeg2OppPipe0Control +
+		                                          2u * rdna4hdmiauto::kSeg2OppPipeStride);
+		const size_t otgClkIdx = h.writeIndex(2u, rdna4modeset::kSeg2Otg0ClkCtrl + otg1Off);
+
+		expect(empIdx < streamIdx && streamIdx < otgIdx &&
+		       otgIdx < optcDsc && optcDsc < dscClkIdx &&
+		       dscClkIdx < hTimIdx && hTimIdx < opp2Idx &&
+		       opp2Idx < otgClkIdx && otgClkIdx != SIZE_MAX,
+		       "FRL+DSC+ODM unplug order: EMP -> HPO stream -> OTG stop -> DSC/DSCCLK/HTiming/partner OPP -> OTG clock gate-off");
+		expect((h.reg(2u, rdna4modeset::kSeg2OptcDataFmt + odm1Off) & (3u << 4)) == 0u &&
+		       (h.reg(2u, rdna4modeset::kSeg2Otg0VSyncACntl + otg1Off) & (1u << 8)) == 0u &&
+		       h.reg(2u, rdna4modeset::kSeg2Otg0HTimingCntl + otg1Off) == 0u &&
+		       (h.reg(1u, rdna4modeset::kSeg1DscClkDtoCtrl) & ((1u << 1) | (1u << 2))) == 0u &&
+		       (h.reg(2u, rdna4hdmiauto::kSeg2OppPipe0Control + 2u * rdna4hdmiauto::kSeg2OppPipeStride) & 1u) == 0u &&
+		       (h.reg(2u, rdna4hdmiauto::kSeg2DccgGateDisable3) & rdna4hdmiauto::dccg_gate_disable3_mask(1u)) == 0u &&
+		       (h.reg(1u, rdna4hdmiauto::kSeg1DccgGateDisable5) & (1u << 1)) == 0u &&
+		       h.primaryUntouched(),
+		       "FRL+DSC+ODM unplug clears DSC, ODM partner, and per-OTG DCCG gates without touching primary");
+	}
+
+	// 2. Power-gated DSC domain (DOMAIN16..19_PG_STATUS[31:30] == 2): configureSingleDscEngine(..., false)
+	//    must NOT read or write DSC_TOP_CTRL.
+	{
+		SecondaryHead h;
+		const uint32_t dscInst = 2u;
+		const uint32_t pgStatReg = rdna4modeset::kSeg2Domain16PgStat + dscInst * 2u;
+		const uint32_t topReg    = rdna4modeset::kSeg2DscTop0Ctrl + dscInst * rdna4modeset::kSeg2DscStride;
+		h.reg(2u, pgStatReg) = (2u << 30); // Power-gated off
+		h.reg(2u, topReg)    = 0x00000001u;
+		h.reg(1u, rdna4modeset::kSeg1DscClkDtoCtrl) = (1u << dscInst);
+		h.hw.mmioTrace.clear();
+
+		expect(rdna4modeset::configureSingleDscEngine(h.teardownOps(), dscInst, dscInst, false, nullptr, 0u),
+		       "configureSingleDscEngine(disable) succeeds on power-gated DSC domain");
+		bool touchedDscTop = false;
+		for (const auto &t : h.hw.mmioTrace) {
+			if (t.segIdx == 2u && t.off == topReg) touchedDscTop = true;
+		}
+		expect(!touchedDscTop && h.reg(2u, topReg) == 0x00000001u &&
+		       (h.reg(1u, rdna4modeset::kSeg1DscClkDtoCtrl) & (1u << dscInst)) == 0u,
+		       "power-gated DSC domain skips DSC_TOP_CTRL MMIO while still clearing DSCRM/DSCCLK");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -4795,6 +4900,7 @@ int main() {
 	test_hdmi_frl_odm_crb_commit_and_rollback_recovery();
 	test_uefi_hdmi_prior_hydration_global_sync_and_single_pipe_optc_width();
 	test_quiesce_hdmi_frl_for_shutdown();
+	test_secondary_frl_dsc_odm_teardown_order_and_pg_guard();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

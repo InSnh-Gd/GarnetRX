@@ -724,7 +724,10 @@ bool disable_secondary_link_hw(GarnetDriver *owner,
                                uint32_t primaryOtg,
                                uint8_t dpRateCode,
                                uint8_t dpLanes,
-                               bool hdmiFrl = false) {
+                               bool hdmiFrl = false,
+                               bool dscEnabled = false,
+                               uint32_t dscPriPipe = 0xFFFFFFFFu,
+                               uint32_t dscPartnerPipe = 0xFFFFFFFFu) {
 	if (!owner || secOtg >= DCN41_NUM_PIPES || secOtg == primaryOtg ||
 	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
 		return false;
@@ -745,7 +748,8 @@ bool disable_secondary_link_hw(GarnetDriver *owner,
 	const rdna4modeset::Hw hw = make_sec_dp_hw(&ck);
 	rdna4hdmifrl::SecondaryFrlOff frlOff = rdna4hdmifrl::SecondaryFrlOff::Off;
 	const bool ok = rdna4hdmifrl::disable_secondary_head_hw(
-	    hw, resolved, primaryOtg, hdmiFrl, dpRateCode ? dpRateCode : 0x06u, dpLanes ? dpLanes : 4u, &frlOff);
+	    hw, resolved, primaryOtg, hdmiFrl, dpRateCode ? dpRateCode : 0x06u, dpLanes ? dpLanes : 4u,
+	    &frlOff, dscEnabled, dscPriPipe, dscPartnerPipe);
 	lease.release();
 	if (hdmiFrl) {
 		RDNA4LOG("multi-display: HDMI FRL off on OTG%u PHY%u: %s",
@@ -842,32 +846,20 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 				}
 			}
 			if (owner && sl.otg < DCN41_NUM_PIPES) {
-				if (!sl.route.isDp && (sl.mode.dscEnabled || rollbackPartner < rdna4det::kNumPipes)) {
-					SecDpLeaseHolder dscLease;
-					if (dscLease.ensure()) {
-						SecDpHwCookie dscCk {
-							owner,
-							rdna4hdmiauto::active_output_for_route(sl.route, true),
-							&dscLease, 0u, 0u
-						};
-						const rdna4modeset::Hw dscHw = make_sec_dp_hw(&dscCk);
-						(void)rdna4hdmifrl::configure_hdmi_hpo_dsc(
-						    dscHw, rollbackPipe, sl.otg, false, nullptr,
-						    rollbackPartner < rdna4det::kNumPipes, rollbackPartner);
-						if (rollbackPartner < rdna4det::kNumPipes) {
-							(void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(rollbackPartner);
-							(void)dscHw.wrSeg(dscHw.cookie, 2u,
-							                  rdna4modeset::kSeg2Otg0HTimingCntl +
-							                      sl.otg * rdna4modeset::kSeg2OtgStride,
-							                  0u);
-						}
-						dscLease.release();
-					}
+				// Tear down EMP, HPO stream, and OTG strictly BEFORE DSC/DSCCLK/ODM teardown
+				// inside disable_secondary_link_hw(), then release software ODM gamma ownership.
+				const bool linkOffOk = disable_secondary_link_hw(
+				    owner, sl.route, sl.otg, sl.route.dig, primaryOtg,
+				    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
+				    sl.mode.dpLanes,
+				    sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl,
+				    !sl.route.isDp && sl.mode.dscEnabled,
+				    rollbackPipe,
+				    rollbackPartner);
+				if (rollbackPartner < rdna4det::kNumPipes) {
+					(void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(rollbackPartner);
 				}
-				if (!disable_secondary_link_hw(owner, sl.route, sl.otg, sl.route.dig, primaryOtg,
-				                               sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
-				                               sl.mode.dpLanes,
-				                               sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl)) break;
+				if (!linkOffOk) break;
 			}
 			if (owner && rollbackPipe < rdna4det::kNumPipes) {
 				rollback_secondary_det_hw(owner, rollbackPipe);

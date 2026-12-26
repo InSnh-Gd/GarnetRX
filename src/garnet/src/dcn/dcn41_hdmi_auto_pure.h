@@ -2088,7 +2088,10 @@ inline bool disable_secondary_link_hw(const rdna4modeset::Hw &source,
                                       const SecondaryRoute &sec,
                                       uint32_t primaryOtg,
                                       uint8_t dpRateCode = 0x06u,
-                                      uint8_t dpLanes = 4u) {
+                                      uint8_t dpLanes = 4u,
+                                      bool dscEnabled = false,
+                                      uint32_t dscPriPipe = 0xFFFFFFFFu,
+                                      uint32_t dscPartnerPipe = 0xFFFFFFFFu) {
 	using namespace rdna4modeset;
 	rdna4cold::Fault fault {};
 	rdna4cold::Guard<Hw> guard { source, fault };
@@ -2134,19 +2137,35 @@ inline bool disable_secondary_link_hw(const rdna4modeset::Hw &source,
 		elapsed += step;
 	}
 
-	if (sec.isDp) {
-		rmw(2u, kSeg2Vtg0Control + otg, 1u << 31, 0u);
-		rmw(2u, oppReg, 1u, 0u);
-		rmw(2u, kSeg2Otg0ClkCtrl + ob, 3u, 0u);
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xffff0000u);
-		rmw(2u, kSeg2OptcInClkCtrl + odmB, 3u, 0u);
-		rmw(1u, kSeg1Otg0PixRateCntl + otg * 4u, 0x1090u, 0u);
-		(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
-		(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
-		rmw(1u, kSeg1DtbclkPCntl, dtbEnBit, 0u);
-		rmw(2u, kSeg2DccgGateDisable3, dccg_gate_disable3_mask(otg), 0u);
-		rmw(1u, kSeg1DccgGateDisable5, 1u << otg, 0u);
+	// Tear down DSC and 2:1 ODM partner state strictly AFTER OTG stops and BEFORE
+	// OTG/OPTC clocks are gated off.
+	const bool hasPartner = (dscPartnerPipe < 4u && dscPartnerPipe != primaryOtg &&
+	                         dscPartnerPipe != otg);
+	if (!sec.isDp && (dscEnabled || hasPartner)) {
+		const uint32_t priPipe = (dscPriPipe < 4u) ? dscPriPipe : otg;
+		configureOptcDsc(hw, otg, false, nullptr, /*isHdmiFrl=*/false);
+		(void)configureSingleDscEngine(hw, priPipe, priPipe, false, nullptr, 0u);
+		if (hasPartner && dscPartnerPipe != priPipe) {
+			(void)configureSingleDscEngine(hw, dscPartnerPipe, dscPartnerPipe, false, nullptr, 0u);
+		}
+		if (hasPartner) {
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTimingCntl + ob, 0u);
+			rmw(2u, kSeg2OppPipe0Control + dscPartnerPipe * kSeg2OppPipeStride, 1u, 0u);
+		}
 	}
+
+	// Cleanly release VTG, OPP, OPTC, OTG/DTO clocks, and DCCG gates for both DP and HDMI TMDS.
+	rmw(2u, kSeg2Vtg0Control + otg, 1u << 31, 0u);
+	rmw(2u, oppReg, 1u, 0u);
+	rmw(2u, kSeg2Otg0ClkCtrl + ob, 3u, 0u);
+	(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xffff0000u);
+	rmw(2u, kSeg2OptcInClkCtrl + odmB, 3u, 0u);
+	rmw(1u, kSeg1Otg0PixRateCntl + otg * 4u, 0x1090u, 0u);
+	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
+	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
+	rmw(1u, kSeg1DtbclkPCntl, dtbEnBit, 0u);
+	rmw(2u, kSeg2DccgGateDisable3, dccg_gate_disable3_mask(otg), 0u);
+	rmw(1u, kSeg1DccgGateDisable5, 1u << otg, 0u);
 
 	rmw(2u, kSeg2Dig0FeEnCntl + db, 1u, 0u);
 	rmw(2u, kSeg2Dig0FeClkCntl + db, 0x10u, 0u);

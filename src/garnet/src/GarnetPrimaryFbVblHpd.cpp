@@ -798,7 +798,12 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
             fHwCommittedHdrMetaValid = false;
             fHwCommittedHdrRefWhiteNits = rdna4dcn::hdrRefWhiteEffectiveNits(0u);
             fHwCommittedHdrMeta = fHdrMeta;
-            fHdmiPrior = rdna4hdmi::HdmiPriorLink {};
+            // Reset per-sink HDMI encoding/SCDC state on unplug, but preserve live
+            // hardware transport/FRL/ODM fields while OTG/HPO remains active until a
+            // subsequent modeset, DPMS, or S5 shutdown actually tears the link down.
+            fHdmiPrior.pixelEncoding  = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+            fHdmiPrior.scdcPresent    = false;
+            fHdmiPrior.scdcTmdsConfig = 0u;
             if (fHdrActive) {
                 fHdrActive = false;
                 hdrChanged = true;
