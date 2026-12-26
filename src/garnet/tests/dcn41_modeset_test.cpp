@@ -73,6 +73,7 @@ struct MockDcn {
 	bool failLinkEq = false;
 	uint8_t failEqMinRate = 0u;
 	uint32_t failEqMaxPhyEnableCalls = 0u;
+	uint8_t failEqAboveLanes = 0u;
 	bool injectUnderflow = false;
 	bool injectFrameStall = false;
 	bool detLatchesOnVupdate = false;
@@ -303,6 +304,7 @@ struct MockDcn {
 					dpcd[0x0204u] = 0x00u;
 				} else if (pat == 2u || pat == 3u || pat == 7u) { // EQ
 					const bool eqFail = failLinkEq ||
+					                    (failEqAboveLanes != 0u && (dpcd[0x0101u] & 0x1fu) > failEqAboveLanes) ||
 					                    (failEqMinRate != 0u && dpcd[0x0100u] >= failEqMinRate &&
 					                     (failEqMaxPhyEnableCalls == 0u || phyEnableCalls <= failEqMaxPhyEnableCalls));
 					dpcd[0x0202u] = eqFail ? 0x11u : 0x77u;
@@ -837,6 +839,32 @@ void testFailureRollbacksRestoreExactState() {
 		assert(mock.deniedWrites == 0u);
 	}
 
+	// Case A1: a cable with a broken lane trains on two lanes, and the next modeset starts there
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		mock.failEqAboveLanes = 2u;
+		rdna4modeset::DegradedLinkCap cap {};
+		const auto r = rdna4modeset::applyMode(mock.makeHw(), out, dpcd, t160, 1900000u, 1800000u,
+		                                       true, true, false, 8u, 10u, -1, nullptr, true, &cap);
+		assert(r.status == rdna4modeset::kOk && !r.rolledBack);
+		assert(r.trainedLinkRate == 0x1eu && (mock.dpcd[0x0101u] & 0x1fu) == 2u && r.dscBppX16 != 0u);
+		assert(cap.maxLanes == 2u && cap.allows(false, 0x1eu) && !cap.allows(true, 0x01u));
+		auto live = dpcd;
+		live.curLinkBwSet = 0x1eu;
+		live.curLaneCountSet = 2u;
+		const auto ladder = rdna4modeset::buildLinkFallbackLadder(t160, live, 1900000u, 1800000u,
+		                                                          true, true, 8u, 10u, false, true, &cap);
+		assert(ladder.count >= 1u && ladder.rungs[0].targetLanes == 2u && ladder.rungs[0].targetLinkRate == 0x1eu);
+		cap.reset();
+		assert(cap.maxLanes == 0u);
+		// A ceiling left by a modeset that ran out of time must not hide the narrower link.
+		cap.recordFailure(false, 0x0au);
+		const auto narrow = rdna4modeset::buildLinkFallbackLadder(t160, dpcd, 1900000u, 1800000u,
+		                                                          true, true, 8u, 10u, false, true, &cap);
+		assert(narrow.count == 1u && narrow.firstReducedLaneRung == 0u && narrow.rungs[0].targetLanes == 2u);
+	}
+
 	// Case A: Link EQ training failure across all valid rungs rolls back to HBR2 + 4K@60Hz untouched
 	{
 		MockDcn mock;
@@ -845,7 +873,7 @@ void testFailureRollbacksRestoreExactState() {
 		const uint32_t origDtoP = mock.regs[kSeg1 + rdna4modeset::kSeg1DpDto0Phase];
 		const uint32_t origHubpB0 = mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0Blank0];
 		mock.failEqMinRate = 0x14u;
-		mock.failEqMaxPhyEnableCalls = 6u; // 3 attempts each for HBR3+DSC and HBR2+DSC; allow rollback retrain on call #7
+		mock.failEqMaxPhyEnableCalls = 9u; // 3 attempts each for HBR3+DSC, HBR2+DSC and two lanes; allow rollback retrain on call #10
 		const auto r = rdna4modeset::applyMode(mock.makeHw(), out, dpcd, t160, 1900000u, 1800000u);
 		assert(r.status == rdna4modeset::kLinkTrainFailed && r.rolledBack);
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTotal] == origHTot);

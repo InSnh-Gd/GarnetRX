@@ -1118,7 +1118,7 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		const uint32_t origDtoP = mock.regs[kSeg1 + kSeg1DpDto0Phase];
 		mock.failUhbrAll = true;
 		mock.fail8bAll = true;
-		mock.fail8bMaxPhyEnables = 6u; // fail HBR3+DSC (3) and HBR2+DSC (3), allow rollback retrain (#7)
+		mock.fail8bMaxPhyEnables = 9u; // fail HBR3+DSC, HBR2+DSC and two lanes (3 each), allow rollback retrain (#10)
 		const ApplyResult rTot = applyMode(mock.makeHw(), out, dpcd, t4k160, 1900000u, 1800000u,
 		                                   true, true, false, 10u, 10u);
 		expect(rTot.status == kLinkTrainFailed && rTot.rolledBack,
