@@ -682,6 +682,39 @@ inline uint32_t fb_effective_power(uint32_t fbPowerState, uint32_t connPower) {
     return (fbPowerState >= 2u && connPower != 0u) ? 2u : 0u;
 }
 
+// IOFramebuffer::handleEvent() plan for kIOPowerAttribute transitions across
+// sleep (0), doze / display-sleep (1), and active wake (2), matching
+// IOGraphicsFamily's sleep/wake notification contract.
+struct FbPowerEventPlan {
+    bool preWillPowerOff  { false }; // kIOFBNotifyWillPowerOff (7, nullptr)
+    bool preWillSleep     { false }; // kIOFBNotifyWillSleep    (3, (void*)1)
+    bool preWillPowerOn   { false }; // kIOFBNotifyWillPowerOn  (6, nullptr)
+    bool postDidPowerOff  { false }; // kIOFBNotifyDidPowerOff  (5, nullptr)
+    bool postDidWake      { false }; // kIOFBNotifyDidWake      (4, (void*)1)
+    bool postDidPowerOn   { false }; // kIOFBNotifyDidPowerOn   (8, nullptr)
+};
+
+constexpr FbPowerEventPlan plan_fb_power_events(uint32_t prevState, uint32_t nextState) {
+    const uint32_t prev = (prevState > 2u) ? 2u : prevState;
+    const uint32_t next = (nextState > 2u) ? 2u : nextState;
+    FbPowerEventPlan p {};
+    if (prev == next) return p;
+    if (next == 0u) {
+        p.preWillPowerOff = true;
+        p.preWillSleep    = true;
+        p.postDidPowerOff = true;
+    } else if (prev == 0u) {
+        p.preWillPowerOn  = true;
+        p.postDidWake     = true;
+        p.postDidPowerOn  = true;
+    } else if (prev >= 2u && next == 1u) {
+        p.preWillPowerOff = true;
+    } else if (prev == 1u && next >= 2u) {
+        p.postDidPowerOn  = true;
+    }
+    return p;
+}
+
 inline bool fb_has_ddc(int32_t connectIndex, uint32_t edidLen) {
     return connectIndex == 0 && edidLen >= 128u;
 }

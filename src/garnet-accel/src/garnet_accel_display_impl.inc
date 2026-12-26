@@ -651,13 +651,14 @@ IOReturn GarnetFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
     }
     if (garnetaccel::fb_power_attr(attribute)) {
         const uint32_t prev = fPowerState;
-        const uint32_t next = static_cast<uint32_t>(value);
+        const uint32_t next = (static_cast<uint32_t>(value) > 2u) ? 2u : static_cast<uint32_t>(value);
         const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
         const bool online   = !stopping && refreshState();
-        const bool goingOff = (next < 2u && prev >= 2u);
-        const bool goingOn  = (next >= 2u && prev < 2u);
-        if (!stopping && goingOff) {
-            handleEvent(kIOFBNotifyWillPowerOff, nullptr);
+        const auto evPlan   = garnetaccel::plan_fb_power_events(prev, next);
+        if (!stopping) {
+            if (evPlan.preWillPowerOff) handleEvent(kIOFBNotifyWillPowerOff, nullptr);
+            if (evPlan.preWillSleep)    handleEvent(kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
+            if (evPlan.preWillPowerOn)  handleEvent(kIOFBNotifyWillPowerOn, nullptr);
         }
         fPowerState = next;
         const uint32_t eff = garnetaccel::fb_effective_power(fPowerState, fConnPower);
@@ -667,8 +668,10 @@ IOReturn GarnetFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
         if (!stopping && fOps && fOps->trace) {
             fOps->trace(GARNET_DTR_POWER, eff, fIndex);
         }
-        if (!stopping && goingOn) {
-            handleEvent(kIOFBNotifyDidPowerOn, nullptr);
+        if (!stopping) {
+            if (evPlan.postDidPowerOff) handleEvent(kIOFBNotifyDidPowerOff, nullptr);
+            if (evPlan.postDidWake)     handleEvent(kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
+            if (evPlan.postDidPowerOn)  handleEvent(kIOFBNotifyDidPowerOn, nullptr);
         }
         return kIOReturnSuccess;
     }

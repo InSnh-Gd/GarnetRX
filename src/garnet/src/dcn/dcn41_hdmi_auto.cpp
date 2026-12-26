@@ -724,7 +724,10 @@ bool disable_secondary_link_hw(GarnetDriver *owner,
                                uint32_t primaryOtg,
                                uint8_t dpRateCode,
                                uint8_t dpLanes,
-                               bool hdmiFrl = false) {
+                               bool hdmiFrl = false,
+                               bool dscEnabled = false,
+                               uint32_t dscPriPipe = 0xFFFFFFFFu,
+                               uint32_t dscPartnerPipe = 0xFFFFFFFFu) {
 	if (!owner || secOtg >= DCN41_NUM_PIPES || secOtg == primaryOtg ||
 	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
 		return false;
@@ -745,7 +748,8 @@ bool disable_secondary_link_hw(GarnetDriver *owner,
 	const rdna4modeset::Hw hw = make_sec_dp_hw(&ck);
 	rdna4hdmifrl::SecondaryFrlOff frlOff = rdna4hdmifrl::SecondaryFrlOff::Off;
 	const bool ok = rdna4hdmifrl::disable_secondary_head_hw(
-	    hw, resolved, primaryOtg, hdmiFrl, dpRateCode ? dpRateCode : 0x06u, dpLanes ? dpLanes : 4u, &frlOff);
+	    hw, resolved, primaryOtg, hdmiFrl, dpRateCode ? dpRateCode : 0x06u, dpLanes ? dpLanes : 4u,
+	    &frlOff, dscEnabled, dscPriPipe, dscPartnerPipe);
 	lease.release();
 	if (hdmiFrl) {
 		RDNA4LOG("multi-display: HDMI FRL off on OTG%u PHY%u: %s",
@@ -842,32 +846,20 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 				}
 			}
 			if (owner && sl.otg < DCN41_NUM_PIPES) {
-				if (!sl.route.isDp && (sl.mode.dscEnabled || rollbackPartner < rdna4det::kNumPipes)) {
-					SecDpLeaseHolder dscLease;
-					if (dscLease.ensure()) {
-						SecDpHwCookie dscCk {
-							owner,
-							rdna4hdmiauto::active_output_for_route(sl.route, true),
-							&dscLease, 0u, 0u
-						};
-						const rdna4modeset::Hw dscHw = make_sec_dp_hw(&dscCk);
-						(void)rdna4hdmifrl::configure_hdmi_hpo_dsc(
-						    dscHw, rollbackPipe, sl.otg, false, nullptr,
-						    rollbackPartner < rdna4det::kNumPipes, rollbackPartner);
-						if (rollbackPartner < rdna4det::kNumPipes) {
-							(void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(rollbackPartner);
-							(void)dscHw.wrSeg(dscHw.cookie, 2u,
-							                  rdna4modeset::kSeg2Otg0HTimingCntl +
-							                      sl.otg * rdna4modeset::kSeg2OtgStride,
-							                  0u);
-						}
-						dscLease.release();
-					}
+				// Tear down EMP, HPO stream, and OTG strictly BEFORE DSC/DSCCLK/ODM teardown
+				// inside disable_secondary_link_hw(), then release software ODM gamma ownership.
+				const bool linkOffOk = disable_secondary_link_hw(
+				    owner, sl.route, sl.otg, sl.route.dig, primaryOtg,
+				    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
+				    sl.mode.dpLanes,
+				    sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl,
+				    !sl.route.isDp && sl.mode.dscEnabled,
+				    rollbackPipe,
+				    rollbackPartner);
+				if (rollbackPartner < rdna4det::kNumPipes) {
+					(void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(rollbackPartner);
 				}
-				if (!disable_secondary_link_hw(owner, sl.route, sl.otg, sl.route.dig, primaryOtg,
-				                               sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
-				                               sl.mode.dpLanes,
-				                               sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl)) break;
+				if (!linkOffOk) break;
 			}
 			if (owner && rollbackPipe < rdna4det::kNumPipes) {
 				rollback_secondary_det_hw(owner, rollbackPipe);
@@ -2474,8 +2466,8 @@ void check_active_secondary_dp_link(GarnetDriver *owner) {
 			uint32_t maxDispKhz = 0u, maxDppKhz = 0u;
 			const uint32_t dprefClkHz = resolve_live_dpref_clk_hz(owner, primaryOtg, &maxDispKhz, &maxDppKhz);
 			const uint8_t curBpc = sl.mode.bpc ? sl.mode.bpc : 8u;
-			const uint8_t maxRate = sl.dpcd.maxLinkRate ? sl.dpcd.maxLinkRate
-			                                            : (sl.trainedRate ? sl.trainedRate : 0x1Eu);
+			const uint8_t maxRate = rdna4modeset::effectiveMax8b10bRate(
+			    sl.dpcd, sl.trainedRate ? sl.trainedRate : 0x1Eu);
 			rdna4hdmiauto::HdmiNegotiatedMode retrainMode = sl.mode;
 			retrainMode.bpc = curBpc;
 			retrainMode.dpLinkRate = select_min_dp_link_rate(
@@ -4020,8 +4012,10 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		}
 	} else {
 		uint8_t dpBpc = desiredBpc;
-		const uint8_t maxLanes = sl.dpcd.maxLaneCount ? sl.dpcd.maxLaneCount : (sl.mode.dpLanes ? sl.mode.dpLanes : 4u);
-		const uint8_t maxRate = sl.dpcd.maxLinkRate ? sl.dpcd.maxLinkRate : (sl.trainedRate ? sl.trainedRate : 0x1Eu);
+		const uint8_t maxLanes = rdna4modeset::effectiveMaxLanes(
+		    sl.dpcd, sl.mode.dpLanes ? sl.mode.dpLanes : 4u);
+		const uint8_t maxRate = rdna4modeset::effectiveMax8b10bRate(
+		    sl.dpcd, sl.trainedRate ? sl.trainedRate : 0x1Eu);
 		const uint64_t availBps = static_cast<uint64_t>(rdna4aux::linkCodeToRateKbps(maxRate)) *
 		                          800ULL * static_cast<uint64_t>(maxLanes);
 		const uint64_t req10Bps = target.pixelClockHz * 30ULL;
@@ -4876,11 +4870,27 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		    targetHwDcc == targetDcc;
 		// Never shrink live DET segments while target HUBP still scans 8-BPP FP16; cache the
 		// 4-BPP snapshot first so dispProgramFlip can switch HUBP back to 4-BPP atomically,
-		// then reclaim DET once hardware is scanning 4-BPP.
+		// then reclaim DET once hardware is scanning 4-BPP. Also avoid shrinking single-head
+		// live SW_LINEAR DET (e.g. 20 -> 4) when priming non-DCC SW_64KB_2D.
 		const bool deferDetShrinkForLiveFp16 =
 		    haveTargetHwState && targetHwBpp == 8u && targetBpp == 4u;
+		bool skipLinearToTiledDetShrink = false;
+		if (!deferDetShrinkForLiveFp16 && nSpecs == 1u && haveTargetHwState &&
+		    targetHwSw == 0u && targetSw == 3u && !targetDcc) {
+			uint32_t targetHubps[4] {};
+			const uint32_t targetHubpCount = resolve_live_hubps_for_otg(targetOtg, targetHubps);
+			if (targetHubpCount == 1u && targetHubps[0] < rdna4det::kNumPipes) {
+				const uint32_t rawDet = detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2Det0Ctrl + targetHubps[0]);
+				if (rawDet != 0xFFFFFFFFu) {
+					const uint32_t liveDetSegs = (rawDet & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+					skipLinearToTiledDetShrink = rdna4hdmiauto::should_skip_linear_to_tiled_det_shrink(
+					    nSpecs, haveTargetHwState, targetHwSw, targetSw, targetDcc,
+					    liveDetSegs, solvedTarget->detSegments[0]);
+				}
+			}
+		}
 
-		if (!deferDetShrinkForLiveFp16) {
+		if (!deferDetShrinkForLiveFp16 && !skipLinearToTiledDetShrink) {
 			rdna4det::CrbPlan crbPlan {};
 			crbPlan.status = rdna4det::kOk;
 			crbPlan.compbufSegs = jointPlan.ptr->compbufSegments;

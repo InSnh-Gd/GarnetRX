@@ -3979,12 +3979,16 @@ struct SecondaryHead {
 		return ops;
 	}
 
-	bool stop(bool frl, rdna4hdmifrl::SecondaryFrlOff *out = nullptr) {
+	bool stop(bool frl, rdna4hdmifrl::SecondaryFrlOff *out = nullptr,
+	          bool dscEnabled = false, uint32_t dscPriPipe = 0xFFFFFFFFu,
+	          uint32_t dscPartnerPipe = 0xFFFFFFFFu) {
 		hw.mmioTrace.clear();
 		hw.dmubCmds.clear();
 		hw.phyOffWhileFrlAttached = 0u;
 		reads = 0u;
-		return rdna4hdmifrl::disable_secondary_head_hw(teardownOps(), route, /*primaryOtg=*/0u, frl, 0x1Eu, 4u, out);
+		return rdna4hdmifrl::disable_secondary_head_hw(
+		    teardownOps(), route, /*primaryOtg=*/0u, frl, 0x1Eu, 4u, out,
+		    dscEnabled, dscPriPipe, dscPartnerPipe);
 	}
 
 	size_t phyOffIndex() const {
@@ -4275,13 +4279,33 @@ struct TeardownStep {
 	uint32_t val;
 };
 
-// Recorded before FRL heads got their own teardown. Segment 0x11 is the PHY-off call.
+// Secondary TMDS teardown releases VTG/OPP/OPTC/OTG/DTO/DCCG symmetrically with DP.
+// Segment 0x11 is the PHY-off call.
 const TeardownStep kTmdsTeardown[] = {
 	{ 0, 0x2, 0x21bf, 0x00000000 },
 	{ 1, 0x2, 0x21bf, 0x0010001c },
 	{ 0, 0x2, 0x1bc3, 0x00000000 },
 	{ 1, 0x2, 0x1bc3, 0x00010200 },
 	{ 0, 0x2, 0x1bc3, 0x00000000 },
+	{ 0, 0x2, 0x0531, 0x00000000 },
+	{ 1, 0x2, 0x0531, 0x08c70001 },
+	{ 0, 0x2, 0x18e6, 0x00000000 },
+	{ 1, 0x2, 0x18e6, 0x00000000 },
+	{ 0, 0x2, 0x1c04, 0x00000000 },
+	{ 1, 0x2, 0x1c04, 0x00000100 },
+	{ 1, 0x2, 0x1adb, 0xffff0000 },
+	{ 0, 0x2, 0x1ae0, 0x00000000 },
+	{ 1, 0x2, 0x1ae0, 0x00000004 },
+	{ 0, 0x1, 0x0084, 0x00000000 },
+	{ 1, 0x1, 0x0084, 0x00000000 },
+	{ 1, 0x1, 0x0085, 0x00000000 },
+	{ 1, 0x1, 0x0086, 0x00000000 },
+	{ 0, 0x1, 0x0068, 0x00000000 },
+	{ 1, 0x1, 0x0068, 0x00000006 },
+	{ 0, 0x2, 0x005a, 0x00000000 },
+	{ 1, 0x2, 0x005a, 0x00000000 },
+	{ 0, 0x1, 0x0069, 0x00000000 },
+	{ 1, 0x1, 0x0069, 0x02080000 },
 	{ 0, 0x2, 0x21b9, 0x00000000 },
 	{ 1, 0x2, 0x21b9, 0x00000000 },
 	{ 0, 0x2, 0x21b8, 0x00000000 },
@@ -4566,6 +4590,288 @@ void test_hdmi_frl_odm_crb_commit_and_rollback_recovery() {
 	}
 }
 
+void test_uefi_hdmi_prior_hydration_global_sync_and_single_pipe_optc_width() {
+	using namespace rdna4hdmi;
+	const auto t4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+	const auto t1080p60 = make_timing(1920u, 1080u, 280u, 45u, 148500000ULL);
+	const rdna4hdmiauto::HdmiSinkCaps tvCaps = make_hdmi21_caps(/*maxFrlCode=*/0u, /*maxTmdsKhz=*/600000u);
+	const rdna4hdmiauto::ScdcProbe scdc = make_scdc_ok();
+	HdmiRoute route { 0u, 3u, 3u, 3u, 3u, 3u };
+	AviInfoParams avi {};
+	avi.encoding = HdmiPixelEncoding::Rgb444;
+	avi.colorimetry = HdmiColorimetry::DefaultSrgb;
+	avi.quantRange = HdmiQuantRange::Full;
+	const uint32_t seg2 = FakeHdmiHw::segBase(2u);
+
+	// 1. Hydrating boot HdmiPriorLink from live UEFI DIG_HDMI_CONTROL (4K60 8-bpc scrambled 1/40)
+	//    allows rollback() to restore the real 594 MHz PHY clock and SCDC 0x03 instead of
+	//    skipping PHY restore or lying rolledBack=true.
+	{
+		HdmiPriorLink uninitPrior {};
+		uninitPrior.transport = HdmiTransport::HdmiTmds;
+		uninitPrior.pixelClockKhz = 0u;
+		uninitPrior.bpc = 0u;
+
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.forceUnderflow = true;
+		hw.forcedUnderflowBits = 0x00000400u;
+		const HdmiModePlan p1080 = plan_hdmi_mode(t1080p60, tvCaps, scdc, 8u, false, false);
+		const auto rUninit = switch_hdmi_mode(hw.iface(), route, t1080p60, p1080, uninitPrior, avi);
+		expect(rUninit.status == HdmiSwitchStatus::Underflow && !rUninit.rolledBack,
+		       "TMDS rollback with unknown prior.pixelClockKhz=0 never lies rolledBack=true");
+
+		HdmiPriorLink hydrated = uninitPrior;
+		const uint32_t liveHdmiCtrl = hw.regs[seg2 + kSeg2Dig0HdmiControl + route.dig * rdna4modeset::kSeg2DigStride];
+		hydrate_boot_hdmi_prior(hydrated, 594000u, liveHdmiCtrl, /*scdcPresent=*/true, /*odmCombined=*/false);
+		expect(hydrated.pixelClockKhz == 594000u && hydrated.bpc == 8u &&
+		       hydrated.scdcTmdsConfig == (kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40) &&
+		       hydrated.scdcPresent,
+		       "hydrate_boot_hdmi_prior populates live 594MHz 8bpc scrambling+1/40 SCDC state");
+
+		FakeHdmiHw hw2 {};
+		hw2.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw2.forceUnderflow = true;
+		hw2.forcedUnderflowBits = 0x00000400u;
+		const auto rHydrated = switch_hdmi_mode(hw2.iface(), route, t1080p60, p1080, hydrated, avi);
+		expect(rHydrated.status == HdmiSwitchStatus::Underflow && rHydrated.rolledBack &&
+		       hw2.scdc[kScdcTmdsConfig] == (kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40),
+		       "hydrated boot HdmiPriorLink restores TMDS PHY clock and SCDC 0x03 on rollback");
+	}
+
+	// 2. Non-resize same-timing switch preserves UEFI/DML calibrated VSTARTUP/VUPDATE/VREADY/VTG
+	//    instead of clobbering them with computeTimingRegs() fallback defaults.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t1080p60);
+		const uint32_t otgOff = route.otg * rdna4modeset::kSeg2OtgStride;
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0VStartup + otgOff] = 14u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0VUpdate + otgOff] = 0x00280111u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0VReady + otgOff] = 0x00000099u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Vtg0Control + route.otg] = (1u << 31) | (1121u << 16) | 3u;
+
+		HdmiPriorLink prior {};
+		prior.transport = HdmiTransport::HdmiTmds;
+		prior.pixelClockKhz = 148500u;
+		prior.bpc = 8u;
+		prior.scdcPresent = true;
+		const HdmiModePlan p1080_10 = plan_hdmi_mode(t1080p60, tvCaps, scdc, 10u, false, false);
+		const auto rKeep = switch_hdmi_mode(hw.iface(), route, t1080p60, p1080_10, prior, avi);
+		expect(rKeep.status == HdmiSwitchStatus::Ok && !rKeep.resized &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Otg0VStartup + otgOff] == 14u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Otg0VUpdate + otgOff] == 0x00280111u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Otg0VReady + otgOff] == 0x00000099u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Vtg0Control + route.otg] == ((1u << 31) | (1121u << 16) | 3u),
+		       "same-timing non-resize HDMI switch preserves live VSTARTUP/VUPDATE/VREADY/VTG");
+	}
+
+	// 3. Single-pipe TMDS resize from UEFI 4K+2x DSCL (and stale 2px/clk OTG_H_TIMING_DIV_MODE)
+	//    to 1920x1080 updates OPTC_WIDTH_CONTROL to 1920, clears OTG_H_TIMING_DIV_MODE to 0,
+	//    and resets DSCL to 1:1 bypass.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.seed_resize_pipe(0u, 1920u, 1080u, 1920u, /*detSegs=*/9u, /*compbufSegs=*/1u, route.otg);
+		const uint32_t odmOff = route.otg * rdna4modeset::kSeg2OdmStride;
+		const uint32_t otgOff = route.otg * rdna4modeset::kSeg2OtgStride;
+		hw.regs[seg2 + rdna4modeset::kSeg2OptcWidthCtrl + odmOff] = 3840u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTimingCntl + otgOff] = 1u; // stale UEFI 2px/clk div_mode
+		hw.regs[seg2 + rdna4modeset::kSeg2Dscl0SclMode] = 1u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Dscl0RecoutSize] = (2160u << 16) | 3840u;
+
+		rdna4dml::PipeHubpRegs hubp0 {};
+		hubp0.valid = true;
+		rdna4det::HubpTtuTiming ttu0 {};
+		rdna4dml::GlobalSync gs {};
+		gs.vstartupLines = 15u;
+		gs.vupdateOffsetPixels = 200u;
+		gs.vupdateWidthPixels = 80u;
+		gs.vreadyOffsetPixels = 160u;
+
+		rdna4modeset::ModeGeometry geom {};
+		geom.enableResize = true;
+		geom.allowOdmCombine = false;
+		geom.pitchPixels = 1920u;
+		geom.dchubRefClkKhz = 50000u;
+		geom.compbufSegs = 4u;
+		geom.detSegsPrimary = 9u;
+		geom.hubpRegsPrimary = &hubp0;
+		geom.ttuPrimary = &ttu0;
+		geom.globalSync = &gs;
+
+		HdmiPriorLink prior {};
+		prior.transport = HdmiTransport::HdmiTmds;
+		prior.pixelClockKhz = 594000u;
+		prior.bpc = 8u;
+		prior.scdcTmdsConfig = kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40;
+		prior.scdcPresent = true;
+
+		HdmiModePlan p1080 = plan_hdmi_mode(t1080p60, tvCaps, scdc, 10u, false, false);
+		p1080.geom = &geom;
+		const auto rResize = switch_hdmi_mode(hw.iface(), route, t1080p60, p1080, prior, avi);
+		expect(rResize.status == HdmiSwitchStatus::Ok && rResize.resized && !rResize.odmCombined &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2OptcWidthCtrl + odmOff] & 0x1FFFu) == 1920u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTimingCntl + otgOff] &
+		        rdna4modeset::kOtgHDivModeMask) == 0u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Dscl0SclMode] == 0u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Dscl0RecoutSize] == ((1080u << 16) | 1920u),
+		       "single-pipe TMDS resize from UEFI 4K+DSCL to 1080p updates OPTC_WIDTH_CONTROL, clears OTG_H_TIMING_DIV_MODE, and resets DSCL bypass");
+	}
+
+	// 4. hydrate_boot_hdmi_prior() detects live UEFI YCbCr 4:2:0 from OPTC_DATA_FORMAT_CONTROL
+	//    and infers scdcPresent=true from active DIG_HDMI_CONTROL scrambling/1:40 bits even when
+	//    early boot SCDC I2C probe was false.
+	{
+		HdmiPriorLink prior {};
+		prior.transport = HdmiTransport::HdmiTmds;
+		const uint32_t liveHdmiCtrl = kHdmiCtrlScrambleEnBit | kHdmiCtrlClkRatio40Bit;
+		hydrate_boot_hdmi_prior(prior, 594000u, liveHdmiCtrl, /*scdcPresent=*/false,
+		                        /*odmCombined=*/false, /*liveOptcDataFmt=*/2u);
+		expect(prior.pixelEncoding == HdmiPixelEncoding::YCbCr420 &&
+		       prior.scdcPresent &&
+		       prior.scdcTmdsConfig == (kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40) &&
+		       prior.pixelClockKhz == 594000u && prior.bpc == 8u,
+		       "hydrate_boot_hdmi_prior detects live YCbCr 4:2:0 and infers scdcPresent from DIG_HDMI_CONTROL");
+	}
+}
+
+void test_quiesce_hdmi_frl_for_shutdown() {
+	using namespace rdna4hdmi;
+	FakeHdmiHw f {};
+	f.otgIdx = 0u;
+	f.digIdx = 2u;
+	f.linkIdx = 2u;
+	HdmiRoute route {};
+	route.otg     = 0u;
+	route.dig     = 2u;
+	route.link    = 2u;
+	route.hpd     = 2u;
+	route.ddcLine = 2u;
+
+	const uint32_t seg1 = FakeHdmiHw::segBase(1u);
+	const uint32_t seg2 = FakeHdmiHw::segBase(2u);
+	const uint32_t otgOff = route.otg * rdna4modeset::kSeg2OtgStride;
+	const uint32_t muxReg = DCN41_SEG2_PHY_MUX0_CONTROL + route.link * DCN41_SEG2_PHY_MUX_STRIDE;
+
+	// 1. Live TMDS (DIO) link: no-op, does not stop OTG or touch SCDC/PHY.
+	f.regs[seg2 + rdna4modeset::kSeg2Otg0Control + otgOff] = 0x00010001u;
+	f.regs[seg2 + muxReg] = DCN41_PHY_MUX_ENC_TYPE_DIG;
+	f.scdc[kScdcConfig1] = 0x06u;
+	expect(quiesce_hdmi_frl_for_shutdown(f.iface(), route),
+	       "quiesce_hdmi_frl_for_shutdown returns true no-op on DIO TMDS link");
+	expect((f.regs[seg2 + rdna4modeset::kSeg2Otg0Control + otgOff] & 1u) == 1u &&
+	       f.scdc[kScdcConfig1] == 0x06u && f.phyActions.empty(),
+	       "DIO TMDS shutdown leaves OTG, SCDC, and FRL PHY untouched");
+
+	// 2. Live HPO HDMI 2.1 FRL link: clears SCDC Config1 + TMDS_Config, stops OTG and restores
+	//    OTG_OUT_MUX to DIO, disables FRL PHY/clocks, and clears DP_DTO + DTBCLK_P.
+	f.regs[seg2 + rdna4modeset::kSeg2Otg0Control + otgOff] =
+	    0x00010001u | (DCN41_OTG_OUT_MUX_HPO << DCN41_OTG_OUT_MUX_SHIFT);
+	f.regs[seg2 + muxReg] = DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL;
+	f.regs[seg1 + rdna4modeset::kSeg1Otg0PixRateCntl] = 0x00001090u;
+	f.regs[seg1 + rdna4modeset::kSeg1DpDto0Phase] = 1188000u;
+	f.regs[seg1 + rdna4modeset::kSeg1DpDto0Modulo] = 720000u;
+	f.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl] = 0x00000007u;
+	f.scdc[kScdcConfig1] = 0x06u;
+	f.scdc[kScdcTmdsConfig] = 0x03u;
+
+	expect(quiesce_hdmi_frl_for_shutdown(f.iface(), route),
+	       "quiesce_hdmi_frl_for_shutdown succeeds on active HPO FRL link");
+	expect(f.scdc[kScdcConfig1] == 0x00u && f.scdc[kScdcTmdsConfig] == 0x00u,
+	       "shutdown FRL quiesce clears sink SCDC Config_1 and TMDS_Config");
+	const uint32_t otgAfter = f.regs[seg2 + rdna4modeset::kSeg2Otg0Control + otgOff];
+	expect((otgAfter & 0x10001u) == 0u &&
+	       ((otgAfter & DCN41_OTG_OUT_MUX_MASK) >> DCN41_OTG_OUT_MUX_SHIFT) == DCN41_OTG_OUT_MUX_DIO,
+	       "shutdown FRL quiesce stops OTG and restores OTG_OUT_MUX to DIO");
+	expect(f.phyActions.size() == 1u && f.phyActions[0] == 0u &&
+	       (f.regs[seg1 + rdna4modeset::kSeg1Otg0PixRateCntl] & 0x1090u) == 0u &&
+	       f.regs[seg1 + rdna4modeset::kSeg1DpDto0Phase] == 0u &&
+	       f.regs[seg1 + rdna4modeset::kSeg1DpDto0Modulo] == 0u &&
+	       (f.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl] & 0x7u) == 0u,
+	       "shutdown FRL quiesce disables FRL PHY and clears DP_DTO and DTBCLK_P");
+}
+
+void test_secondary_frl_dsc_odm_teardown_order_and_pg_guard() {
+	using namespace rdna4hdmi;
+	using rdna4hdmifrl::SecondaryFrlOff;
+
+	// 1. Secondary HDMI FRL + DSC + 2:1 ODM teardown must stop CVTEM EMP, HPO stream, and OTG
+	//    strictly BEFORE disabling OPTC DSC / DSCC / DSCCLK / OTG_H_TIMING_CNTL / partner OPP,
+	//    and strictly BEFORE gating off OTG_CLK_CTRL / DCCG_GATE_DISABLE3/5.
+	{
+		SecondaryHead h;
+		expect(h.start(k4k120, true).status == HdmiSwitchStatus::Ok,
+		       "secondary FRL bringup succeeds before DSC/ODM unplug test");
+		const uint32_t otg1Off = 1u * rdna4modeset::kSeg2OtgStride;
+		const uint32_t odm1Off = 1u * rdna4modeset::kSeg2OdmStride;
+		h.reg(2u, rdna4modeset::kSeg2OptcDataFmt + odm1Off) = (1u << 4);
+		h.reg(2u, rdna4modeset::kSeg2Otg0VSyncACntl + otg1Off) = (1u << 8);
+		h.reg(2u, rdna4modeset::kSeg2Otg0HTimingCntl + otg1Off) = 1u;
+		h.reg(2u, rdna4modeset::kSeg2Dscrm0Forward + 1u) = 1u;
+		h.reg(2u, rdna4modeset::kSeg2Dscrm0Forward + 2u) = 1u;
+		h.reg(2u, rdna4modeset::kSeg2DscTop0Ctrl + 1u * rdna4modeset::kSeg2DscStride) = 1u;
+		h.reg(2u, rdna4modeset::kSeg2DscTop0Ctrl + 2u * rdna4modeset::kSeg2DscStride) = 1u;
+		h.reg(1u, rdna4modeset::kSeg1DscClkDtoCtrl) = (1u << 1) | (1u << 2);
+		h.reg(2u, rdna4hdmiauto::kSeg2OppPipe0Control + 2u * rdna4hdmiauto::kSeg2OppPipeStride) = 1u;
+		h.reg(2u, rdna4hdmiauto::kSeg2DccgGateDisable3) = rdna4hdmiauto::dccg_gate_disable3_mask(1u);
+		h.reg(1u, rdna4hdmiauto::kSeg1DccgGateDisable5) = (1u << 1);
+		h.reg(3u, DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL0) = 0x33330000u;
+
+		SecondaryFrlOff out {};
+		expect(h.stop(true, &out, /*dscEnabled=*/true, /*dscPriPipe=*/1u, /*dscPartnerPipe=*/2u) &&
+		       out == SecondaryFrlOff::Off,
+		       "secondary FRL+DSC+ODM teardown succeeds");
+
+		const size_t empIdx    = h.writeIndex(3u, DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL0);
+		const size_t streamIdx = h.writeIndex(3u, DCN41_SEG3_HDMI_STREAM_ENC_CLOCK_CONTROL);
+		const size_t otgIdx    = h.writeIndex(2u, rdna4modeset::kSeg2Otg0Control + otg1Off);
+		const size_t optcDsc   = h.writeIndex(2u, rdna4modeset::kSeg2OptcDataFmt + odm1Off);
+		const size_t dscClkIdx = h.writeIndex(1u, rdna4modeset::kSeg1DscClkDtoCtrl);
+		const size_t hTimIdx   = h.writeIndex(2u, rdna4modeset::kSeg2Otg0HTimingCntl + otg1Off);
+		const size_t opp2Idx   = h.writeIndex(2u, rdna4hdmiauto::kSeg2OppPipe0Control +
+		                                          2u * rdna4hdmiauto::kSeg2OppPipeStride);
+		const size_t otgClkIdx = h.writeIndex(2u, rdna4modeset::kSeg2Otg0ClkCtrl + otg1Off);
+
+		expect(empIdx < streamIdx && streamIdx < otgIdx &&
+		       otgIdx < optcDsc && optcDsc < dscClkIdx &&
+		       dscClkIdx < hTimIdx && hTimIdx < opp2Idx &&
+		       opp2Idx < otgClkIdx && otgClkIdx != SIZE_MAX,
+		       "FRL+DSC+ODM unplug order: EMP -> HPO stream -> OTG stop -> DSC/DSCCLK/HTiming/partner OPP -> OTG clock gate-off");
+		expect((h.reg(2u, rdna4modeset::kSeg2OptcDataFmt + odm1Off) & (3u << 4)) == 0u &&
+		       (h.reg(2u, rdna4modeset::kSeg2Otg0VSyncACntl + otg1Off) & (1u << 8)) == 0u &&
+		       h.reg(2u, rdna4modeset::kSeg2Otg0HTimingCntl + otg1Off) == 0u &&
+		       (h.reg(1u, rdna4modeset::kSeg1DscClkDtoCtrl) & ((1u << 1) | (1u << 2))) == 0u &&
+		       (h.reg(2u, rdna4hdmiauto::kSeg2OppPipe0Control + 2u * rdna4hdmiauto::kSeg2OppPipeStride) & 1u) == 0u &&
+		       (h.reg(2u, rdna4hdmiauto::kSeg2DccgGateDisable3) & rdna4hdmiauto::dccg_gate_disable3_mask(1u)) == 0u &&
+		       (h.reg(1u, rdna4hdmiauto::kSeg1DccgGateDisable5) & (1u << 1)) == 0u &&
+		       h.primaryUntouched(),
+		       "FRL+DSC+ODM unplug clears DSC, ODM partner, and per-OTG DCCG gates without touching primary");
+	}
+
+	// 2. Power-gated DSC domain (DOMAIN16..19_PG_STATUS[31:30] == 2): configureSingleDscEngine(..., false)
+	//    must NOT read or write DSC_TOP_CTRL.
+	{
+		SecondaryHead h;
+		const uint32_t dscInst = 2u;
+		const uint32_t pgStatReg = rdna4modeset::kSeg2Domain16PgStat + dscInst * 2u;
+		const uint32_t topReg    = rdna4modeset::kSeg2DscTop0Ctrl + dscInst * rdna4modeset::kSeg2DscStride;
+		h.reg(2u, pgStatReg) = (2u << 30); // Power-gated off
+		h.reg(2u, topReg)    = 0x00000001u;
+		h.reg(1u, rdna4modeset::kSeg1DscClkDtoCtrl) = (1u << dscInst);
+		h.hw.mmioTrace.clear();
+
+		expect(rdna4modeset::configureSingleDscEngine(h.teardownOps(), dscInst, dscInst, false, nullptr, 0u),
+		       "configureSingleDscEngine(disable) succeeds on power-gated DSC domain");
+		bool touchedDscTop = false;
+		for (const auto &t : h.hw.mmioTrace) {
+			if (t.segIdx == 2u && t.off == topReg) touchedDscTop = true;
+		}
+		expect(!touchedDscTop && h.reg(2u, topReg) == 0x00000001u &&
+		       (h.reg(1u, rdna4modeset::kSeg1DscClkDtoCtrl) & (1u << dscInst)) == 0u,
+		       "power-gated DSC domain skips DSC_TOP_CTRL MMIO while still clearing DSCRM/DSCCLK");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -4592,6 +4898,9 @@ int main() {
 	test_frl_started_head_changes_to_tmds();
 	test_secondary_tmds_and_dp_teardown_unchanged();
 	test_hdmi_frl_odm_crb_commit_and_rollback_recovery();
+	test_uefi_hdmi_prior_hydration_global_sync_and_single_pipe_optc_width();
+	test_quiesce_hdmi_frl_for_shutdown();
+	test_secondary_frl_dsc_odm_teardown_order_and_pg_guard();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

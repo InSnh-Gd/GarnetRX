@@ -542,7 +542,10 @@ inline const char *secondary_frl_off_name(SecondaryFrlOff r) {
 // after all three have been read back as detached.
 inline SecondaryFrlOff disable_secondary_frl_link_hw(const rdna4modeset::Hw &source,
                                                      const rdna4hdmiauto::SecondaryRoute &sec,
-                                                     uint32_t primaryOtg) {
+                                                     uint32_t primaryOtg,
+                                                     bool dscEnabled = false,
+                                                     uint32_t dscPriPipe = 0xFFFFFFFFu,
+                                                     uint32_t dscPartnerPipe = 0xFFFFFFFFu) {
 	using namespace rdna4modeset;
 	rdna4cold::Fault fault {};
 	rdna4cold::Guard<Hw> guard { source, fault };
@@ -594,6 +597,15 @@ inline SecondaryFrlOff disable_secondary_frl_link_hw(const rdna4modeset::Hw &sou
 	const bool feClocked = (feSymClk & 0x10u) != 0u;
 	const bool beClocked = (linkSymClk & 1u) != 0u;
 
+	// Stop CVTEM DSC EMP packets while the HPO stream clock is still on, then disable
+	// the HPO stream encoder and OTG strictly BEFORE tearing down DSC/DSCCLK/ODM state.
+	const uint32_t seClk = rd(3u, DCN41_SEG3_HDMI_STREAM_ENC_CLOCK_CONTROL);
+	if (fault.lost) return SecondaryFrlOff::Lost;
+	if ((seClk & DCN41_HDMI_SE_CLK_ON_DISPCLK_MASK) != 0u) {
+		disable_hdmi_hpo_dsc_emp(&io);
+		if (fault.lost) return SecondaryFrlOff::Lost;
+	}
+
 	if (!retry([&] { return dcn41_hpo_hdmi_stream_disable(&io, otg) == DCN41_FRL_OK; })) {
 		return fault.lost ? SecondaryFrlOff::Lost : SecondaryFrlOff::LeftLit;
 	}
@@ -606,6 +618,24 @@ inline SecondaryFrlOff disable_secondary_frl_link_hw(const rdna4modeset::Hw &sou
 		const uint32_t step = (elapsed < 1000u) ? 100u : 1000u;
 		hw.delayUs(hw.cookie, step);
 		elapsed += step;
+	}
+	if (fault.lost) return SecondaryFrlOff::Lost;
+
+	// Now that the HPO stream and OTG are stopped (and OTG/OPTC clocks are still on),
+	// cleanly disable OPTC DSC, DSCC engines/DSCCLK, and any 2:1 ODM partner state.
+	const bool hasPartner = (dscPartnerPipe < 4u && dscPartnerPipe != primaryOtg &&
+	                         dscPartnerPipe != otg);
+	if (dscEnabled || hasPartner) {
+		const uint32_t priPipe = (dscPriPipe < 4u) ? dscPriPipe : otg;
+		(void)configure_hdmi_hpo_dsc(hw, priPipe, otg, false, nullptr,
+		                             hasPartner && dscPartnerPipe != priPipe, dscPartnerPipe);
+		if (hasPartner) {
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTimingCntl + ob, 0u);
+			(void)rmw(2u, rdna4hdmiauto::kSeg2OppPipe0Control +
+			                  dscPartnerPipe * rdna4hdmiauto::kSeg2OppPipeStride,
+			          1u, 0u);
+		}
+		if (fault.lost) return SecondaryFrlOff::Lost;
 	}
 
 	if (feClocked) {
@@ -647,6 +677,8 @@ inline SecondaryFrlOff disable_secondary_frl_link_hw(const rdna4modeset::Hw &sou
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
 	(void)rmw(1u, rdna4hdmiauto::kSeg1DtbclkPCntl, DCN41_DTBCLK_P_EN_MASK(otg), 0u);
+	(void)rmw(2u, rdna4hdmiauto::kSeg2DccgGateDisable3, rdna4hdmiauto::dccg_gate_disable3_mask(otg), 0u);
+	(void)rmw(1u, rdna4hdmiauto::kSeg1DccgGateDisable5, 1u << otg, 0u);
 	if (feClocked) (void)rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
 	if (beClocked) (void)rmw(1u, kSeg1SymClkAClkEn + link, 1u, 0u);
 	if (fault.lost) return SecondaryFrlOff::Lost;
@@ -660,11 +692,16 @@ inline bool disable_secondary_head_hw(const rdna4modeset::Hw &source,
                                       const rdna4hdmiauto::SecondaryRoute &sec,
                                       uint32_t primaryOtg, bool frl,
                                       uint8_t dpRateCode, uint8_t dpLanes,
-                                      SecondaryFrlOff *frlOut = nullptr) {
+                                      SecondaryFrlOff *frlOut = nullptr,
+                                      bool dscEnabled = false,
+                                      uint32_t dscPriPipe = 0xFFFFFFFFu,
+                                      uint32_t dscPartnerPipe = 0xFFFFFFFFu) {
 	if (sec.isDp || !frl) {
-		return rdna4hdmiauto::disable_secondary_link_hw(source, sec, primaryOtg, dpRateCode, dpLanes);
+		return rdna4hdmiauto::disable_secondary_link_hw(
+		    source, sec, primaryOtg, dpRateCode, dpLanes, dscEnabled, dscPriPipe, dscPartnerPipe);
 	}
-	const SecondaryFrlOff off = disable_secondary_frl_link_hw(source, sec, primaryOtg);
+	const SecondaryFrlOff off = disable_secondary_frl_link_hw(
+	    source, sec, primaryOtg, dscEnabled, dscPriPipe, dscPartnerPipe);
 	if (frlOut) *frlOut = off;
 	if (off != SecondaryFrlOff::NotAttached) {
 		return off != SecondaryFrlOff::Lost && off != SecondaryFrlOff::Refused;
@@ -675,7 +712,8 @@ inline bool disable_secondary_head_hw(const rdna4modeset::Hw &source,
 	const uint32_t phy = source.rdSeg(source.cookie, 1u, rdna4modeset::kSeg1SymClkAClkEn + sec.link);
 	if (phy == UINT32_MAX) return false;
 	if ((fe & 0x10u) == 0u && (phy & 1u) == 0u) return true;
-	return rdna4hdmiauto::disable_secondary_link_hw(source, sec, primaryOtg, dpRateCode, dpLanes);
+	return rdna4hdmiauto::disable_secondary_link_hw(
+	    source, sec, primaryOtg, dpRateCode, dpLanes, dscEnabled, dscPriPipe, dscPartnerPipe);
 }
 
 } // namespace rdna4hdmifrl

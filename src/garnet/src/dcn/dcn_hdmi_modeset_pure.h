@@ -1324,6 +1324,40 @@ inline bool geom_uses_odm_combine(const rdna4modeset::ModeGeometry *g, bool resi
 	       g->detSegsPartner > 0u && g->hubpRegsPartner != nullptr && g->ttuPartner != nullptr;
 }
 
+// Hydrate an uninitialized boot-time HdmiPriorLink from live hardware DIG_HDMI_CONTROL,
+// OPTC_DATA_FORMAT_CONTROL, and inferred OTG pixel clock so rollback() and Y420 teardown
+// always know the real UEFI TMDS clock, pixel encoding, and SCDC state on the first modeset.
+inline void hydrate_boot_hdmi_prior(HdmiPriorLink &prior,
+                                    uint32_t livePixelClockKhz,
+                                    uint32_t liveHdmiCtrl,
+                                    bool scdcPresent,
+                                    bool odmCombined,
+                                    uint32_t liveOptcDataFmt = 0xFFFFFFFFu) {
+	if (prior.transport == HdmiTransport::None || prior.transport == HdmiTransport::HdmiFrl) {
+		return;
+	}
+	if (prior.pixelClockKhz == 0u && livePixelClockKhz > 0u) {
+		prior.pixelClockKhz = livePixelClockKhz;
+	}
+	if (prior.bpc == 0u) {
+		prior.bpc = (liveHdmiCtrl != 0xFFFFFFFFu) ? decode_hdmi_control_bpc(liveHdmiCtrl) : 8u;
+	}
+	if (liveOptcDataFmt != 0xFFFFFFFFu &&
+	    (liveOptcDataFmt & rdna4hdmi420::kOptcDataFmtMask) == 2u) {
+		prior.pixelEncoding = HdmiPixelEncoding::YCbCr420;
+	}
+	bool liveScdcActive = false;
+	if (liveHdmiCtrl != 0xFFFFFFFFu) {
+		uint8_t scdcCfg = 0u;
+		if ((liveHdmiCtrl & kHdmiCtrlScrambleEnBit) != 0u) scdcCfg |= kScdcTmdsScrambleEn;
+		if ((liveHdmiCtrl & kHdmiCtrlClkRatio40Bit) != 0u) scdcCfg |= kScdcTmdsBitClkRatio40;
+		prior.scdcTmdsConfig = scdcCfg;
+		liveScdcActive = (scdcCfg != 0u);
+	}
+	prior.scdcPresent = scdcPresent || liveScdcActive;
+	prior.odmCombined = odmCombined;
+}
+
 // Compute required DISPCLK/DPPCLK floors (kHz) for an HDMI mode switch.
 // Halve pixelClockKhz ONLY when 2:1 ODM combine is actually active (Dual-DSC or
 // DML-solved partner pipe), never on allowOdmCombine permission alone.
@@ -2238,6 +2272,10 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 				phyRestored = detail::program_tmds_dmub_clocks(
 				    hw, route, prior.pixelClockKhz, prior.bpc,
 				    prior.transport == HdmiTransport::HdmiTmds, nullptr, prior.pixelEncoding);
+			} else {
+				// Never report rolledBack=true when the TMDS PHY was reprogrammed and
+				// the prior clock was unknown so PHY restoration was skipped.
+				phyRestored = false;
 			}
 		}
 		if (gatedLiveOtgClocks) {
@@ -2815,6 +2853,11 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	bool wrOk = true;
 	if (coldStart) {
 		wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff, tr.hTimingManualBit);
+	} else if (resizeActive && !activeUseOdm && !isY420) {
+		// Clear any stale UEFI/prior 2px/clk OTG_H_TIMING_DIV_MODE when programming a single-pipe RGB444 mode.
+		wrOk &= safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff,
+		                 rdna4modeset::kOtgHDivModeMask | rdna4modeset::kOtgHDivModeManualBit,
+		                 tr.hTimingManualBit);
 	} else {
 		wrOk &= safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff,
 		                 rdna4modeset::kOtgHDivModeManualBit, tr.hTimingManualBit);
@@ -2829,14 +2872,23 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VBlankSE + otgOff, tr.vBlankSE);
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VSyncA + otgOff, tr.vSyncA);
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VSyncACntl + otgOff, tr.vSyncACntl);
-	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VStartup + otgOff, tr.vStartup);
-	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VUpdate + otgOff, tr.vUpdate);
-	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VReady + otgOff, tr.vReady);
+	const bool preserveLiveGlobalSync =
+	    !coldStart && !resizeActive && !applyGlobalSync && snap.valid &&
+	    snap.hTotal == tr.hTotal && snap.vTotal == tr.vTotal &&
+	    snap.hBlankSE == tr.hBlankSE && snap.vBlankSE == tr.vBlankSE &&
+	    snap.vStartup != 0xFFFFFFFFu && snap.vUpdate != 0xFFFFFFFFu &&
+	    snap.vReady != 0xFFFFFFFFu && snap.vtgCtrl != 0xFFFFFFFFu;
+	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VStartup + otgOff,
+	                preserveLiveGlobalSync ? snap.vStartup : tr.vStartup);
+	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VUpdate + otgOff,
+	                preserveLiveGlobalSync ? snap.vUpdate : tr.vUpdate);
+	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VReady + otgOff,
+	                preserveLiveGlobalSync ? snap.vReady : tr.vReady);
 	if (coldStart || resizeActive || applyGlobalSync) {
 		wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0PstateReg + otgOff, tr.pstateReg);
 	}
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Vtg0Control + route.otg,
-	                tr.vtgCtrl & 0x7FFF7FFFu);
+	                (preserveLiveGlobalSync ? snap.vtgCtrl : tr.vtgCtrl) & 0x7FFF7FFFu);
 	touchedVtg = true;
 	const bool isDviPlan = (plan.transport == HdmiTransport::DviTmds);
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Fmt0BitDepthCntl + fmtOff,
@@ -3185,6 +3237,14 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			(void)safe_wr(hw, 2u, rdna4modeset::kSeg2OptcMemCfg + odmOff, 0u);
 			(void)safe_wr(hw, 2u, rdna4modeset::kSeg2OptcDataSrcSel + odmOff, src1);
 		}
+	}
+	if (resizeActive && !activeUseOdm && !plan.detachedPlane &&
+	    target.width > 0u && target.width <= 0x1FFFu) {
+		// Single-pipe resize (including UEFI GOP scaled -> native transitions) must also
+		// align OPTC_WIDTH_CONTROL to target.width while OTG is stopped.
+		const uint32_t sliceW = plan.useDsc ? activeDscParams.sliceWidth : 0u;
+		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2OptcWidthCtrl + odmOff,
+		              rdna4modeset::optcWidthControlValue(target.width, plan.useDsc, sliceW));
 	}
 
 	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Vtg0Control + route.otg, 1u << 31, 1u << 31);
@@ -3606,6 +3666,73 @@ inline bool sync_hdmi_hdr10_signaling(const rdna4modeset::Hw &hw,
 	}
 	waitFrames(2u);
 	return hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, (gen0 | aviBits) & ~hdrBits);
+}
+
+// Cleanly exit HDMI 2.1 HPO FRL and clear sink SCDC Config_1 / TMDS_Config on S5
+// shutdown or warm restart so UEFI GOP / BIOS POST / OpenCore boot on a DIO TMDS
+// link instead of hitting a black screen against a sink latched in FRL mode.
+inline bool quiesce_hdmi_frl_for_shutdown(const HdmiHw &hw,
+                                          const HdmiRoute &route,
+                                          bool odmCombined = false,
+                                          uint32_t partnerPipe = rdna4modeset::kNoPartnerPipe) {
+	if (!hw.rdSeg || !hw.wrSeg || route.otg >= 4u || route.link >= 4u) return false;
+	const uint32_t otgOff = route.otg * rdna4modeset::kSeg2OtgStride;
+	const uint32_t muxReg = DCN41_SEG2_PHY_MUX0_CONTROL + route.link * DCN41_SEG2_PHY_MUX_STRIDE;
+	const uint32_t otgCtrl = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Otg0Control + otgOff);
+	const uint32_t phyMux = hw.rdSeg(hw.cookie, 2u, muxReg);
+	if (otgCtrl == 0xFFFFFFFFu || phyMux == 0xFFFFFFFFu) return false;
+
+	const bool otgHpo =
+	    (((otgCtrl & DCN41_OTG_OUT_MUX_MASK) >> DCN41_OTG_OUT_MUX_SHIFT) == DCN41_OTG_OUT_MUX_HPO);
+	const bool phyFrl =
+	    ((phyMux & DCN41_PHY_MUX_ENC_TYPE_MASK) == DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL);
+	if (!otgHpo && !phyFrl) return true;
+
+	struct dcn41_hdmi_frl_io frlIo { hw.cookie, hw.rdSeg, hw.wrSeg, hw.delayUs };
+	rdna4modeset::Hw msHw {};
+	msHw.cookie  = hw.cookie;
+	msHw.rdSeg   = hw.rdSeg;
+	msHw.wrSeg   = hw.wrSeg;
+	msHw.delayUs = hw.delayUs;
+
+	rdna4hdmifrl::disable_hdmi_hpo_dsc_emp(&frlIo);
+	(void)dcn41_hpo_hdmi_stream_disable(&frlIo, route.otg);
+	const bool hasPartner = odmCombined && partnerPipe < rdna4det::kNumPipes && partnerPipe != route.otg;
+	(void)rdna4hdmifrl::configure_hdmi_hpo_dsc(
+	    msHw, route.otg, route.otg, false, nullptr, hasPartner, partnerPipe);
+
+	if (hw.scdcWrite) {
+		const uint8_t zero = 0u;
+		(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcConfig1, &zero, 1u);
+		(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcTmdsConfig, &zero, 1u);
+	}
+
+	// Stop OTG immediately and return OTG_OUT_MUX to DIO so VBIOS/UEFI GOP sees clean DIO state.
+	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff,
+	               0x301u | DCN41_OTG_OUT_MUX_MASK,
+	               (2u << 8) | (DCN41_OTG_OUT_MUX_DIO << DCN41_OTG_OUT_MUX_SHIFT));
+	uint32_t elapsed = 0u;
+	for (;;) {
+		const uint32_t oc = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Otg0Control + otgOff);
+		if (oc == 0xFFFFFFFFu || (oc & 0x10001u) == 0u || elapsed >= 35000u) break;
+		const uint32_t step = (elapsed < 1000u) ? 100u : 1000u;
+		if (hw.delayUs) hw.delayUs(hw.cookie, step);
+		elapsed += step;
+	}
+
+	if (hw.frlPhyOp) {
+		uint8_t zeros[4] {};
+		(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
+	} else {
+		(void)dcn41_hpo_hdmi_link_disable(&frlIo);
+		(void)dcn41_hpo_hdmi_disable_char_clocks(&frlIo, route.link);
+	}
+	(void)dcn41_hpo_hdmi_disable_clocks(&frlIo, route.otg, route.link);
+	(void)safe_rmw(hw, 1u, rdna4modeset::kSeg1Otg0PixRateCntl + route.otg * 4u, 0x1090u, 0u);
+	(void)safe_wr(hw, 1u, rdna4modeset::kSeg1DpDto0Phase + route.otg * 4u, 0u);
+	(void)safe_wr(hw, 1u, rdna4modeset::kSeg1DpDto0Modulo + route.otg * 4u, 0u);
+	(void)safe_rmw(hw, 1u, rdna4hdmiauto::kSeg1DtbclkPCntl, 0x7u << (route.otg * 3u), 0u);
+	return true;
 }
 
 } // namespace rdna4hdmi

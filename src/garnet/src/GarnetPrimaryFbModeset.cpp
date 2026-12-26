@@ -1159,6 +1159,117 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
     return broughtUp;
 }
 
+namespace {
+
+__attribute__((noinline))
+bool probe_live_pipe_geom_and_hydrate_hdmi(GarnetDriver *drv,
+                                           uint64_t ownerRegId,
+                                           uint32_t probeOtg,
+                                           const rdna4aux::ActiveOutput &activeOutput,
+                                           uint32_t maxDispClkKhz,
+                                           uint32_t maxDppClkKhz,
+                                           const rdna4fbprimary::ModeTable &modes,
+                                           const rdna4edidmodes::DetailedTiming &timing,
+                                           bool wantOdmCombine,
+                                           bool geomChanged,
+                                           bool scdcReadable,
+                                           rdna4hdmi::HdmiPriorLink &hdmiPrior) {
+    rdna4fbprimary::LivePipeGeom liveGeom {};
+    uint32_t liveHdmiCtrl = 0xFFFFFFFFu;
+    uint32_t liveOptcDataFmt = 0xFFFFFFFFu;
+    {
+        PrimaryLeaseHolder probeLease(ownerRegId);
+        if (probeLease.ensure() && probeOtg < DCN41_NUM_PIPES) {
+            PrimaryHwCookie probeCookie { drv, &activeOutput, "primaryfb-probe-geom",
+                                          maxDispClkKhz, maxDppClkKhz, &probeLease };
+            const rdna4modeset::Hw probeHw = make_modeset_hw(&probeCookie);
+            const uint32_t ob = probeOtg * rdna4modeset::kSeg2OtgStride;
+            const uint32_t odmB = probeOtg * rdna4modeset::kSeg2OdmStride;
+            const uint32_t otgCtrl = probeHw.rdSeg(probeHw.cookie, 2u, rdna4modeset::kSeg2Otg0Control + ob);
+            if (otgCtrl != 0xFFFFFFFFu && (otgCtrl & rdna4det::kOtgActiveMask) != 0u) {
+                const uint32_t rawH = probeHw.rdSeg(probeHw.cookie, 2u, rdna4modeset::kSeg2Otg0HTotal + ob);
+                const uint32_t rawHB = probeHw.rdSeg(probeHw.cookie, 2u, rdna4modeset::kSeg2Otg0HBlankSE + ob);
+                const uint32_t rawV = probeHw.rdSeg(probeHw.cookie, 2u, rdna4modeset::kSeg2Otg0VTotal + ob);
+                const uint32_t rawVB = probeHw.rdSeg(probeHw.cookie, 2u, rdna4modeset::kSeg2Otg0VBlankSE + ob);
+                const uint32_t srcSel = probeHw.rdSeg(probeHw.cookie, 2u, rdna4modeset::kSeg2OptcDataSrcSel + odmB);
+                const uint32_t optcW = probeHw.rdSeg(probeHw.cookie, 2u, rdna4modeset::kSeg2OptcWidthCtrl + odmB);
+                liveOptcDataFmt = probeHw.rdSeg(probeHw.cookie, 2u, rdna4hdmi420::kSeg2Optc0DataFmt + odmB);
+                if (rawH != 0xFFFFFFFFu && rawHB != 0xFFFFFFFFu &&
+                    rawV != 0xFFFFFFFFu && rawVB != 0xFFFFFFFFu && srcSel != 0xFFFFFFFFu) {
+                    const uint32_t hTot = (rawH & 0x7FFFu) + 1u;
+                    const uint32_t hBS  = rawHB & 0x7FFFu;
+                    const uint32_t hBE  = (rawHB >> 16) & 0x7FFFu;
+                    const uint32_t vTot = (rawV & 0x7FFFu) + 1u;
+                    const uint32_t vBS  = rawVB & 0x7FFFu;
+                    const uint32_t vBE  = (rawVB >> 16) & 0x7FFFu;
+                    if (hBS > hBE && hBS < hTot && vBS > vBE && vBS < vTot) {
+                        liveGeom.valid       = true;
+                        liveGeom.hActive     = hBS - hBE;
+                        liveGeom.vActive     = vBS - vBE;
+                        liveGeom.hTotal      = hTot;
+                        liveGeom.vTotal      = vTot;
+                        liveGeom.odmCombined = ((srcSel & 3u) != 0u);
+                        if (optcW != 0xFFFFFFFFu) {
+                            liveGeom.optcWidth = optcW & 0x1FFFu;
+                        }
+                        const uint32_t seg0 = (srcSel >> 16) & 0xFu;
+                        const uint32_t pipe = (seg0 < DCN41_NUM_PIPES) ? seg0 : probeOtg;
+                        const uint32_t dp = pipe * rdna4modeset::kSeg2DppStride;
+                        const uint32_t hb = pipe * rdna4det::kSeg2HubpStride;
+                        const uint32_t sclMode = probeHw.rdSeg(probeHw.cookie, 2u, rdna4modeset::kSeg2Dscl0SclMode + dp);
+                        const uint32_t recout = probeHw.rdSeg(probeHw.cookie, 2u, rdna4modeset::kSeg2Dscl0RecoutSize + dp);
+                        const uint32_t vpDim = probeHw.rdSeg(probeHw.cookie, 2u, rdna4modeset::kSeg2Hubp0PriVpDim + hb);
+                        if (sclMode != 0xFFFFFFFFu) liveGeom.dsclSclMode = sclMode;
+                        if (recout != 0xFFFFFFFFu) {
+                            liveGeom.dsclRecoutW = recout & 0x3FFFu;
+                            liveGeom.dsclRecoutH = (recout >> 16) & 0x3FFFu;
+                        }
+                        if (vpDim != 0xFFFFFFFFu) {
+                            liveGeom.hubpVpW = vpDim & 0xFFFFu;
+                            liveGeom.hubpVpH = (vpDim >> 16) & 0xFFFFu;
+                        }
+                    }
+                }
+            }
+            if (!activeOutput.isDp && activeOutput.dig < 4u) {
+                liveHdmiCtrl = probeHw.rdSeg(
+                    probeHw.cookie, 2u,
+                    rdna4hdmi::kSeg2Dig0HdmiControl + activeOutput.dig * rdna4modeset::kSeg2DigStride);
+            }
+        }
+    }
+    if (!activeOutput.isDp && liveGeom.valid && hdmiPrior.pixelClockKhz == 0u) {
+        if (hdmiPrior.transport == rdna4hdmi::HdmiTransport::None) {
+            if (activeOutput.digMode == rdna4dpms::kDigModeDviTmds) {
+                hdmiPrior.transport = rdna4hdmi::HdmiTransport::DviTmds;
+            } else if (activeOutput.digMode == rdna4dpms::kDigModeHdmiFrl) {
+                hdmiPrior.transport = rdna4hdmi::HdmiTransport::HdmiFrl;
+            } else {
+                hdmiPrior.transport = rdna4hdmi::HdmiTransport::HdmiTmds;
+            }
+        }
+        const uint32_t inferredKhz = rdna4fbprimary::infer_live_otg_pixel_clock_khz(modes, liveGeom);
+        rdna4hdmi::hydrate_boot_hdmi_prior(
+            hdmiPrior, inferredKhz, liveHdmiCtrl, scdcReadable, liveGeom.odmCombined, liveOptcDataFmt);
+    }
+    const bool hwGeomMismatch = rdna4fbprimary::live_hw_pipe_geom_mismatch(
+        liveGeom, timing.width, timing.height,
+        static_cast<uint32_t>(timing.hTotal()), static_cast<uint32_t>(timing.vTotal()),
+        wantOdmCombine);
+    if (hwGeomMismatch && !geomChanged) {
+        RDNA4LOG("primary-fb: live HW geometry mismatch (otg=%ux%u[%ux%u] optcW=%u dsclMode=%u recout=%ux%u vp=%ux%u vs target %ux%u[%ux%u]) — forcing DML2.1 resize",
+                 liveGeom.hActive, liveGeom.vActive, liveGeom.hTotal, liveGeom.vTotal,
+                 liveGeom.optcWidth, liveGeom.dsclSclMode & 0x7u,
+                 liveGeom.dsclRecoutW, liveGeom.dsclRecoutH,
+                 liveGeom.hubpVpW, liveGeom.hubpVpH,
+                 timing.width, timing.height,
+                 static_cast<uint32_t>(timing.hTotal()), static_cast<uint32_t>(timing.vTotal()));
+    }
+    return hwGeomMismatch;
+}
+
+}  // namespace
+
 IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID modeId,
                                                               IOIndex depth,
                                                               bool forceRetrain,
@@ -1311,16 +1422,26 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                               targetPx.activeHeight != fConsoleH ||
                               targetPx.bytesPerRow != fConsoleRow);
     const bool wantOdmCombine = fActiveOutput.isDp ? prePlan.useOdmCombine : hdmiPlan.dscDualEngine;
+
+    // Probe live hardware OTG/OPTC/DSCL/HUBP geometry under a short local lease (released
+    // before DML solve and SMU/DF/GFXOFF guards) to catch UEFI GOP scaled scanout mismatches
+    // (e.g., PE_Video 1920x1080 on an OTG0 3840x2160 + 2x DSCL pipeline) and hydrate boot
+    // fHdmiPrior so HDMI rollback always knows the real live UEFI TMDS clock and SCDC state.
+    const bool hwGeomMismatch = probe_live_pipe_geom_and_hydrate_hdmi(
+        drv, getRegistryEntryID(), activeOtg(), fActiveOutput,
+        fMaxDispClkKhz, fMaxDppClkKhz, fModes, timing, wantOdmCombine, geomChanged,
+        fHdmiCaps.scdcPresent && fScdcProbe.readable, fHdmiPrior);
     const bool needResizePath = rdna4fbprimary::need_modeset_dml_resize(
         geomChanged, fActiveOutput.isDp, wantOdmCombine, fOdmCombined,
-        timing.pixelClockHz, curPixClkHz, forceDmlResize);
+        timing.pixelClockHz, curPixClkHz, forceDmlResize || hwGeomMismatch);
 
     // Pre-solve DML2.1 resize/ODM geometry before acquiring the modeset display lease.
     struct ModesetDmlScratch {
-        rdna4atom::Board        board;
-        rdna4dal::ClockSnapshot clocks;
-        rdna4dml::Input         input;
-        rdna4dml::Result        result;
+        rdna4atom::Board           board;
+        rdna4dal::ClockSnapshot    clocks;
+        rdna4dml::Input            input;
+        rdna4dml::Result           result;
+        rdna4modeset::ModeGeometry fbGeom;
     };
     ModesetDmlScratch *dml = nullptr;
     bool dmlSolved = false;
@@ -1335,11 +1456,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 rdna4dcn::dcn_dal_refresh_clock_snapshot(drv, &dml->clocks) &&
                 rdna4dml::prepareSoc(asic->id, dml->board, dml->clocks,
                                      rdna4dml::PowerSource::AC, dml->input.soc)) {
+                // rdna4disp_on_primary_modeset(true) restores HUBP to 4-BPP SW_LINEAR non-DCC
+                // console VRAM before applyMode() / switchHdmiRefreshRate() programs DML 2.1 regs.
                 const rdna4fbprimary::ModesetSurfaceHint surfHint =
                     rdna4fbprimary::resolve_modeset_dml_surface(
                         rdna4dcn::dispQueryPipeBppDml(0u),
                         rdna4dcn::dispQueryPipeSwizzleDml(0u),
-                        rdna4dcn::dispQueryPipeDccDml(0u));
+                        rdna4dcn::dispQueryPipeDccDml(0u),
+                        /*restoreToLinearConsole=*/true);
                 dml->input.count = 1u;
                 dml->input.enableFams2 = false;
                 dml->input.enableSubVp = false;
@@ -1581,6 +1705,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 fActiveOutput.hpoStreamEnc = fActiveOutput.otg & 3u;
                 fActiveOutput.hpoLinkEnc   = ((fActiveOutput.link < 4u) ? fActiveOutput.link : fActiveOutput.dig) & 3u;
             }
+            if (dmlSolved && needResizePath && geom.detSegsPrimary > 0u) {
+                fDet0Expanded = (geom.detSegsPrimary >= rdna4det::kTargetDet0Segs);
+            }
             rc = kIOReturnSuccess;
             RDNA4LOG("primary-fb: DP modeset OK otg=%u %ux%u@%u.%03uHz measured=%umHz bpc=%u rate=%#x lanes=%u dsc=%u odm=%u uhbr=%u hdr=%u(vsc=%u) fb=%u dml=%u",
                      otg, timing.width, timing.height,
@@ -1628,18 +1755,25 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         rdna4hdmi::HdmiSwitchResult hr = rdna4dcn::switchHdmiRefreshRate(
             drv, route, timing, hdmiPlan, fHdmiPrior, avi, hdrPtr);
 
-        // Graceful primary HDMI fallback when FRL training or >8-bpc SDR TMDS fails:
+        // Graceful primary HDMI fallback when FRL training, non-resize TMDS underflow,
+        // or >8-bpc SDR TMDS fails:
         //   - FRL failure: Pass 0 tries compressed FRL+DSC (unless pre-PHY SCDC I2C failed);
         //     Pass 1 tries 8-bpc TMDS (SDR) or 10-bpc YCbCr 4:2:0 TMDS (HDR10).
+        //   - Non-resize TMDS OPTC underflow: retries the same plan with full DML2.1
+        //     HUBP/DSCL/OPTC/GlobalSync reprogramming first, then (for >8-bpc SDR) 8-bpc TMDS.
         //   - >8-bpc SDR TMDS failure: tries 8-bpc TMDS (accepted for depth=1 via FMT spatial dithering).
         if (hr.status != rdna4hdmi::HdmiSwitchStatus::Ok) {
             const bool failedFrl = (hdmiPlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
             const bool failedHighBpcSdrTmds =
                 (hdmiPlan.transport == rdna4hdmi::HdmiTransport::HdmiTmds &&
                  hdmiPlan.bpc > 8u && !hdmiWantHdr);
-            if (failedFrl || failedHighBpcSdrTmds) {
+            const bool retryTmdsUnderflowWithDml =
+                (!failedFrl && hr.status == rdna4hdmi::HdmiSwitchStatus::Underflow &&
+                 !needResizePath && !forceDmlResize);
+            if (failedFrl || failedHighBpcSdrTmds || retryTmdsUnderflowWithDml) {
                 const bool sameTiming =
-                    (curPixClkHz != 0ull) && rdna4fbprimary::same_physical_timing(curTiming, timing);
+                    !hwGeomMismatch && (curPixClkHz != 0ull) &&
+                    rdna4fbprimary::same_physical_timing(curTiming, timing);
                 const bool allowFrlNow = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
                 const bool allowHdmiDualDsc = allowOdm && !rdna4dcn::autoSecondaryIsActive();
                 uint32_t singlePipeMaxClkKhz = 0u;
@@ -1654,7 +1788,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                         singlePipeMaxClkKhz = dppCap;
                     }
                 }
-                const uint32_t maxPasses = failedFrl ? 2u : 1u;
+                const uint32_t maxPasses = failedFrl
+                                               ? 2u
+                                               : ((retryTmdsUnderflowWithDml && failedHighBpcSdrTmds) ? 2u : 1u);
                 const bool tryDscPass = failedFrl && !hdmiPlan.useDsc &&
                                         (hr.frlTrainStatus != rdna4hdmi::FrlTrainStatus::ScdcIoError);
                 for (uint32_t fbPass = 0u;
@@ -1662,14 +1798,18 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                      ++fbPass) {
                     if (failedFrl && fbPass == 0u && !tryDscPass) continue;
                     const bool wantDsc = (failedFrl && fbPass == 0u);
-                    rdna4hdmi::HdmiModePlan fbPlan = failedFrl
-                        ? rdna4hdmi::plan_hdmi_frl_fallback_mode(
-                              timing, fHdmiCaps, fScdcProbe, hdmiPlan, hdmiWantHdr, allowFrlNow,
-                              wantDsc, allowHdmiDualDsc, singlePipeMaxClkKhz,
-                              rdna4dcn::hdmiAllmEnabled(), rdna4dcn::hdmiY420LatchedOn())
-                        : rdna4hdmi::plan_hdmi_tmds_sdr_fallback_mode(
-                              timing, fHdmiCaps, fScdcProbe, hdmiPlan, hdmiWantHdr,
-                              rdna4dcn::hdmiAllmEnabled(), rdna4dcn::hdmiY420LatchedOn());
+                    const bool isDmlRetryPass = retryTmdsUnderflowWithDml && fbPass == 0u;
+                    rdna4hdmi::HdmiModePlan fbPlan = isDmlRetryPass
+                        ? hdmiPlan
+                        : (failedFrl
+                               ? rdna4hdmi::plan_hdmi_frl_fallback_mode(
+                                     timing, fHdmiCaps, fScdcProbe, hdmiPlan, hdmiWantHdr, allowFrlNow,
+                                     wantDsc, allowHdmiDualDsc, singlePipeMaxClkKhz,
+                                     rdna4dcn::hdmiAllmEnabled(), rdna4dcn::hdmiY420LatchedOn())
+                               : rdna4hdmi::plan_hdmi_tmds_sdr_fallback_mode(
+                                     timing, fHdmiCaps, fScdcProbe, hdmiPlan, hdmiWantHdr,
+                                     rdna4dcn::hdmiAllmEnabled(), rdna4dcn::hdmiY420LatchedOn()));
+                    fbPlan.geom = nullptr;
                     if (fbPlan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
                         !rdna4fbprimary::depth_supported_on_link(static_cast<int32_t>(depth), fbPlan.bpc)) {
                         continue;
@@ -1681,7 +1821,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                                         (fbPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420);
                     const bool fbHdr = hdmiWantHdr && fbPlan.bpc >= 10u;
 
-                    if (rdna4hdmi::should_skip_redundant_tmds_fallback(
+                    if (!isDmlRetryPass &&
+                        rdna4hdmi::should_skip_redundant_tmds_fallback(
                             hr.rolledBack, sameTiming, fHdrActive, fHdmiPrior, fbPlan)) {
                         RDNA4LOG("primary-fb: HDMI %s failed (status=%u frlTrain=%u); reusing rolled-back %ubpc TMDS link",
                                  failedFrl ? rdna4hdmi::frl_rate_name(hdmiPlan.frlRate) : "TMDS",
@@ -1704,8 +1845,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
 
                     const bool fbNeedResize = rdna4fbprimary::need_modeset_dml_resize(
                         geomChanged, /*isDp=*/false, fbPlan.dscDualEngine, fOdmCombined,
-                        timing.pixelClockHz, curPixClkHz, forceDmlResize);
-                    rdna4modeset::ModeGeometry fbGeom {};
+                        timing.pixelClockHz, curPixClkHz,
+                        forceDmlResize || hwGeomMismatch || retryTmdsUnderflowWithDml);
                     bool fbDmlSolved = false;
                     if (fbNeedResize) {
                         if (!dml) {
@@ -1713,6 +1854,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                             if (dml) bzero(dml, sizeof(*dml));
                         }
                         if (dml) {
+                            dml->fbGeom = rdna4modeset::ModeGeometry {};
                             const amdgpu::AsicInfo *asic = amdgpu::asic_current();
                             const bool socReady =
                                 (dml->input.soc.references.dchubRefKHz > 0u) ||
@@ -1726,7 +1868,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                                     rdna4fbprimary::resolve_modeset_dml_surface(
                                         rdna4dcn::dispQueryPipeBppDml(0u),
                                         rdna4dcn::dispQueryPipeSwizzleDml(0u),
-                                        rdna4dcn::dispQueryPipeDccDml(0u));
+                                        rdna4dcn::dispQueryPipeDccDml(0u),
+                                        /*restoreToLinearConsole=*/true);
                                 dml->input.count = 1u;
                                 dml->input.enableFams2 = false;
                                 dml->input.enableSubVp = false;
@@ -1772,6 +1915,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                         }
                         const bool fbAllowResizeOdm =
                             allowOdm && (fbPlan.dscDualEngine || !rdna4dcn::autoSecondaryIsActive());
+                        rdna4modeset::ModeGeometry &fbGeom = dml->fbGeom;
                         fbGeom.pitchPixels = targetPitchPixels;
                         fbGeom.enableResize = true;
                         fbGeom.allowOdmCombine = fbAllowResizeOdm;
@@ -1799,14 +1943,16 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                         fbPlan.geom = nullptr;
                     }
 
-                    RDNA4LOG("primary-fb: HDMI %s failed (status=%u frlTrain=%u); trying fallback %ubpc %s%s",
+                    RDNA4LOG("primary-fb: HDMI %s failed (status=%u frlTrain=%u); trying %s %ubpc %s%s%s",
                              failedFrl ? rdna4hdmi::frl_rate_name(hdmiPlan.frlRate) : "TMDS",
                              static_cast<unsigned>(hr.status),
                              static_cast<unsigned>(hr.frlTrainStatus),
+                             isDmlRetryPass ? "DML2.1 resize retry" : "fallback",
                              static_cast<unsigned>(fbPlan.bpc),
                              fbFrl ? rdna4hdmi::frl_rate_name(fbPlan.frlRate)
                                    : (fbY420 ? "TMDS-Y420" : "TMDS"),
-                             fbPlan.useDsc ? "+DSC" : "");
+                             fbPlan.useDsc ? "+DSC" : "",
+                             fbPlan.geom ? "+DML" : "");
                     if (failedFrl) {
                         IOSleep(rdna4hdmi::kFrlFallbackSettleMs);
                         bool scdcReady = !fHdmiCaps.scdcPresent;
@@ -1844,7 +1990,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                         hr = fbHr;
                         hdmiPlan = fbPlan;
                         hdmiPlan.geom = nullptr;
-                        geom = fbGeom;
+                        geom = (fbNeedResize && fbDmlSolved && dml) ? dml->fbGeom : rdna4modeset::ModeGeometry {};
                         dmlSolved = fbDmlSolved;
                         hdmiWantHdr = fbHdr;
                         break;
@@ -1874,6 +2020,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             fHdmiPrior.scdcPresent    = fHdmiCaps.scdcPresent && fScdcProbe.readable;
             fHdmiPrior.odmCombined    = fOdmCombined;
 
+            if (hr.resized && dmlSolved && geom.detSegsPrimary > 0u) {
+                fDet0Expanded = (geom.detSegsPrimary >= rdna4det::kTargetDet0Segs);
+            }
             bool planeOk = false;
             if (modeLease.ensure()) {
                 PrimaryHwCookie pCookie { drv, &fActiveOutput, "primaryfb-hdmi-depth",

@@ -286,8 +286,7 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
     fDdcLine = (live.link < 4u) ? live.link : ((live.dig < 4u) ? live.dig : hpdPin);
 
     if (live.isDp) {
-        fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
-        fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+        fHdmiPrior = rdna4hdmi::HdmiPriorLink {};
         if (live.isHpo && live.hpoStreamEnc < 4u) {
             const uint32_t hpf = mmio.rdSeg(
                 2u, rdna4uhbr::kSeg2DpSym32Enc0PixFmt + live.hpoStreamEnc * rdna4uhbr::kSeg2HpoStride);
@@ -322,8 +321,7 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
                 fHdmiPrior.transport = rdna4hdmi::HdmiTransport::HdmiTmds;
             }
         } else {
-            fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
-            fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+            fHdmiPrior = rdna4hdmi::HdmiPriorLink {};
         }
         const uint32_t db = live.dig * rdna4modeset::kSeg2DigStride;
         const uint32_t hdmiCtrl = mmio.rdSeg(2u, rdna4hdmi::kSeg2Dig0HdmiControl + db);
@@ -404,8 +402,7 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                 fEdidLen = copyLen;
                 fIsDp    = true;
                 fDpDualMode = rdna4dppp::DpDualModeCaps {};
-                fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
-                fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+                fHdmiPrior = rdna4hdmi::HdmiPriorLink {};
                 fAuxInst = live.aux;
                 __atomic_store_n(&fHpdPin, live.hpd < 4u ? live.hpd : 0u, __ATOMIC_RELEASE);
                 fDdcLine = (live.link < 4u) ? live.link : live.aux;
@@ -486,8 +483,7 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                     reset_degraded_link_cap(aux);
                     fIsDp    = true;
                     fDpDualMode = rdna4dppp::DpDualModeCaps {};
-                    fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
-                    fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+                    fHdmiPrior = rdna4hdmi::HdmiPriorLink {};
                     fAuxInst = aux;
                     __atomic_store_n(&fHpdPin, aux, __ATOMIC_RELEASE);
                     fDdcLine = aux;

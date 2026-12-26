@@ -629,6 +629,28 @@ void test_display_ops_and_framebuffer_policy() {
     check("fb_effective_power", fb_effective_power(2u, 1u) == 2u &&
                                 fb_effective_power(2u, 0u) == 0u &&
                                 fb_effective_power(1u, 1u) == 0u);
+    {
+        const auto s21 = plan_fb_power_events(2u, 1u);
+        const auto s10 = plan_fb_power_events(1u, 0u);
+        const auto s20 = plan_fb_power_events(2u, 0u);
+        const auto s01 = plan_fb_power_events(0u, 1u);
+        const auto s02 = plan_fb_power_events(0u, 2u);
+        const auto s12 = plan_fb_power_events(1u, 2u);
+        const auto s22 = plan_fb_power_events(2u, 2u);
+        check("plan_fb_power_events 2->1 dpms off",
+              s21.preWillPowerOff && !s21.preWillSleep && !s21.postDidPowerOff && !s21.postDidWake);
+        check("plan_fb_power_events 1->0 & 2->0 sleep",
+              s10.preWillPowerOff && s10.preWillSleep && s10.postDidPowerOff && !s10.postDidWake &&
+              s20.preWillPowerOff && s20.preWillSleep && s20.postDidPowerOff && !s20.postDidWake);
+        check("plan_fb_power_events 0->1 & 0->2 wake",
+              s01.preWillPowerOn && s01.postDidWake && s01.postDidPowerOn && !s01.preWillSleep &&
+              s02.preWillPowerOn && s02.postDidWake && s02.postDidPowerOn && !s02.preWillSleep);
+        check("plan_fb_power_events 1->2 dpms on (no second DidWake)",
+              !s12.preWillPowerOn && !s12.postDidWake && s12.postDidPowerOn);
+        check("plan_fb_power_events 2->2 noop",
+              !s22.preWillPowerOff && !s22.preWillSleep && !s22.preWillPowerOn &&
+              !s22.postDidPowerOff && !s22.postDidWake && !s22.postDidPowerOn);
+    }
     check("fb_has_ddc", fb_has_ddc(0, 128u) && !fb_has_ddc(1, 256u) && !fb_has_ddc(0, 0u));
 
     uint8_t blk[128] {};

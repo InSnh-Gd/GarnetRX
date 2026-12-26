@@ -64,4 +64,11 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *owner,
                                                   const rdna4modeset::HdrMeta *hdrMeta = nullptr,
                                                   bool coldStart = false);
 
+// Cleanly exit primary HDMI 2.1 HPO FRL and clear sink SCDC Config_1 / TMDS_Config on
+// S5 shutdown/warm restart so BIOS/OpenCore UEFI GOP does not hit a black screen.
+bool quiesceHdmiFrlForShutdown(GarnetDriver *owner,
+                               const rdna4hdmi::HdmiRoute &route,
+                               bool odmCombined = false,
+                               uint32_t partnerPipe = rdna4modeset::kNoPartnerPipe);
+
 } // namespace rdna4dcn

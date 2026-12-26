@@ -208,31 +208,37 @@ kern_return_t stop_instance(BringupContext &ctx, uint32_t index, bool recovering
     if (!recovering && instance.ringEnabled && instance.retired != instance.emitted) return kIOReturnTimeout;
     auto &dev = *ctx.dev;
     if (instance.ringEnabled) write_queue_mode(ctx, instance, kQueueHoldOff);
-    if (instance.dpgEnabled) {
-        if (!update(dev, instance, DpgPause, kPauseRequest | kPauseAck, 0) ||
-            !wait(dev, instance, PowerStatus, kTilesOff, kTilesOff)) return restoreOnErr(kIOReturnTimeout);
-        // A hung ring never drains; Linux stop_dpg_mode ignores this wait too.
-        if (!recovering && instance.ringEnabled && !wait(dev, instance, RingRead, ringMask, instance.writePointer))
-            return restoreOnErr(kIOReturnTimeout);
-        if (!update(dev, instance, PowerStatus, kDpgMode, 0) ||
-            read(dev, instance, Status) == UINT32_MAX) return restoreOnErr(kIOReturnIOError);
-        instance.dpgEnabled = false;
+    kern_return_t result = kIOReturnSuccess;
+    {
+        // Hold DF C-state disallowed across VCN DPG/static PG teardown and PowerDownVcn
+        // before handing release off to sync_vcn_perf_hints(false) below.
+        ScopedDfCstateGuard stopDfGuard(&dev);
+        if (instance.dpgEnabled) {
+            if (!update(dev, instance, DpgPause, kPauseRequest | kPauseAck, 0) ||
+                !wait(dev, instance, PowerStatus, kTilesOff, kTilesOff)) return restoreOnErr(kIOReturnTimeout);
+            // A hung ring never drains; Linux stop_dpg_mode ignores this wait too.
+            if (!recovering && instance.ringEnabled && !wait(dev, instance, RingRead, ringMask, instance.writePointer))
+                return restoreOnErr(kIOReturnTimeout);
+            if (!update(dev, instance, PowerStatus, kDpgMode, 0) ||
+                read(dev, instance, Status) == UINT32_MAX) return restoreOnErr(kIOReturnIOError);
+            instance.dpgEnabled = false;
+        }
+        if (instance.staticPowered) {
+            if (!recovering && instance.ringEnabled && (!wait(dev, instance, RingRead, ringMask, instance.writePointer) ||
+                !wait(dev, instance, Status, 7, kVcpuReady))) return restoreOnErr(kIOReturnTimeout);
+            if (!wait(dev, instance, LmiStatus, kLmiClean, kLmiClean) ||
+                !update(dev, instance, LmiControl2, kLmiStallUmc, kLmiStallUmc) ||
+                !wait(dev, instance, LmiStatus, kUmcClean, kUmcClean)) return restoreOnErr(kIOReturnTimeout);
+            if (!update(dev, instance, RingEnable, kRing1Enable, 0) ||
+                !update(dev, instance, RingArb, kVcpuDisable, kVcpuDisable) ||
+                !update(dev, instance, VcpuControl, kVcpuReset | kVcpuClockEnable, kVcpuReset) ||
+                !update(dev, instance, SoftReset, kLmiReset, kLmiReset)) return restoreOnErr(kIOReturnIOError);
+            write(dev, instance, Status, 0);
+            if (!static_pg(dev, instance, false)) return restoreOnErr(kIOReturnTimeout);
+            instance.staticPowered = false;
+        }
+        result = send_vcn_power_msg(dev, PPSMC::PowerDownVcn, index, "PowerDownVcn");
     }
-    if (instance.staticPowered) {
-        if (!recovering && instance.ringEnabled && (!wait(dev, instance, RingRead, ringMask, instance.writePointer) ||
-            !wait(dev, instance, Status, 7, kVcpuReady))) return restoreOnErr(kIOReturnTimeout);
-        if (!wait(dev, instance, LmiStatus, kLmiClean, kLmiClean) ||
-            !update(dev, instance, LmiControl2, kLmiStallUmc, kLmiStallUmc) ||
-            !wait(dev, instance, LmiStatus, kUmcClean, kUmcClean)) return restoreOnErr(kIOReturnTimeout);
-        if (!update(dev, instance, RingEnable, kRing1Enable, 0) ||
-            !update(dev, instance, RingArb, kVcpuDisable, kVcpuDisable) ||
-            !update(dev, instance, VcpuControl, kVcpuReset | kVcpuClockEnable, kVcpuReset) ||
-            !update(dev, instance, SoftReset, kLmiReset, kLmiReset)) return restoreOnErr(kIOReturnIOError);
-        write(dev, instance, Status, 0);
-        if (!static_pg(dev, instance, false)) return restoreOnErr(kIOReturnTimeout);
-        instance.staticPowered = false;
-    }
-    const auto result = send_vcn_power_msg(dev, PPSMC::PowerDownVcn, index, "PowerDownVcn");
     if (result != kIOReturnSuccess) return restoreOnErr(result);
     instance.powerUnconfirmed = false;
     instance.ringEnabled = false;
@@ -340,12 +346,17 @@ kern_return_t start_instance(BringupContext &ctx, uint32_t index, bool dpg) {
     instance.routed = true;
     instance.powerUnconfirmed = true;
     __atomic_fetch_or(&ctx.vcn.activePowerMask, 1u << index, __ATOMIC_RELEASE);
-    result = send_vcn_power_msg(dev, PPSMC::PowerUpVcn, index, "PowerUpVcn");
-    if (result != kIOReturnSuccess) {
-        if (!otherActive) sync_vcn_perf_hints(ctx, /*forceRestore=*/true);
-        return result;
+    // Hold DF C-state disallowed across PowerUpVcn and hand off cleanly to Client::Vcn in
+    // sync_vcn_perf_hints(false) without a 0 -> 1 -> 0 bounce.
+    {
+        ScopedDfCstateGuard startDfGuard(&dev);
+        result = send_vcn_power_msg(dev, PPSMC::PowerUpVcn, index, "PowerUpVcn");
+        if (result != kIOReturnSuccess) {
+            if (!otherActive) sync_vcn_perf_hints(ctx, /*forceRestore=*/true);
+            return result;
+        }
+        sync_vcn_perf_hints(ctx, false);
     }
-    sync_vcn_perf_hints(ctx, false);
     const auto failStart = [&](kern_return_t err) -> kern_return_t {
         if (!otherActive) sync_vcn_perf_hints(ctx, /*forceRestore=*/true);
         return err;
@@ -1203,7 +1214,6 @@ void resume(BringupContext &ctx, bool hwReset) {
         const bool dpg = (curStatus & kProbeDpg) != 0u;
         __atomic_store_n(&video.activePowerMask, 0u, __ATOMIC_RELEASE);
         for (uint32_t index = 0u; index < 2u; ++index) {
-            if ((curStatus & (1u << index)) == 0u) continue;
             auto &instance = video.instances[index];
             instance.routed           = false;
             instance.powerUnconfirmed = false;
@@ -1212,6 +1222,7 @@ void resume(BringupContext &ctx, bool hwReset) {
             instance.staticPowered    = false;
             instance.writePointer     = 0u;
             instance.idle.cancel();
+            if ((curStatus & (1u << index)) == 0u) continue;
 
             bool instOk = (instance.backing.size >= kVramBytes) &&
                           bar0_range_ok(dev, vram_offset(ctx, instance.backing.gpu_va), instance.backing.size);

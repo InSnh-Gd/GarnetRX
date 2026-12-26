@@ -327,6 +327,7 @@ struct ModeTable {
 	bool fromEdid;
 	bool allowBuiltinHdr10;
 	bool allowScaledModes;
+	uint64_t maxBuiltinHdr10PixelClockHz;
 };
 
 struct ModeInfoSummary {
@@ -816,6 +817,13 @@ constexpr bool modeEligibleForBuiltinHdr10(const rdna4edidmodes::DetailedTiming 
 	       dt.source == rdna4edidmodes::SourceCvtRb2;
 }
 
+constexpr bool modeEligibleForBuiltinHdr10(const ModeTable &t,
+                                           const rdna4edidmodes::DetailedTiming &dt) {
+	return modeEligibleForBuiltinHdr10(dt) &&
+	       (t.maxBuiltinHdr10PixelClockHz == 0ull ||
+	        dt.pixelClockHz <= t.maxBuiltinHdr10PixelClockHz);
+}
+
 constexpr bool isBuiltinHdr10ModeId(uint32_t uid) {
 	return (uid & kDetailedTimingModeIdBit) == 0u &&
 	       (uid & kBuiltinHdrModeFlag) != 0u &&
@@ -1254,6 +1262,7 @@ struct DetailedTimingValidationCaps {
 	bool smallBar;
 	bool allowRotate { false };
 	bool allowVrr { false };
+	uint64_t maxNonDscBandwidthBps { 0ull };
 };
 
 inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
@@ -1383,6 +1392,10 @@ inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
 	}
 	if ((caps.supportedBpc & bpc) == 0u) return false;
 	if (isHdr10 && bpc < 0x0004u) return false;
+	if (!caps.dscSupported && caps.maxNonDscBandwidthBps > 0ull && isHdr10) {
+		const uint64_t bpp = (bpc >= 0x0008u) ? 36ull : 30ull;
+		if (in.pixelClockHz > caps.maxNonDscBandwidthBps / bpp) return false;
+	}
 
 	// Validate colorimetry: single bit supported by sink/range.
 	// CoreDisplay uses NativeRGB (0x0001) for DP SDR/HDR10 and BT709 (0x0080) / BT2020 (0x0100) for HDMI SDR/HDR10.
@@ -1811,8 +1824,12 @@ struct ModesetSurfaceHint {
 
 constexpr ModesetSurfaceHint resolve_modeset_dml_surface(uint8_t queriedBpp,
                                                          uint8_t queriedSwizzle,
-                                                         bool queriedDcc) {
+                                                         bool queriedDcc,
+                                                         bool restoreToLinearConsole = false) {
 	ModesetSurfaceHint out {};
+	if (restoreToLinearConsole) {
+		return out;
+	}
 	out.srcBytesPerPixel = (queriedBpp == 8u) ? 8u : 4u;
 	if (queriedSwizzle == 3u) {
 		out.swizzleMode = 3u;
@@ -1861,11 +1878,13 @@ inline void buildModeTable(const uint8_t *edidBytes, size_t edidLen,
                            bool capToFramebuffer = true,
                            uint64_t maxApertureBytes = 0ull,
                            bool allowBuiltinHdr10 = false,
-                           bool allowScaledModes = false) {
+                           bool allowScaledModes = false,
+                           uint64_t maxBuiltinHdr10PixelClockHz = 0ull) {
 	if (!out) return;
 	memset(out, 0, sizeof(*out));
 	out->allowBuiltinHdr10 = allowBuiltinHdr10;
 	out->allowScaledModes = allowScaledModes;
+	out->maxBuiltinHdr10PixelClockHz = maxBuiltinHdr10PixelClockHz;
 	out->consoleWidth = consoleW ? consoleW : 1920u;
 	out->consoleHeight = consoleH ? consoleH : 1080u;
 	out->consoleRowBytes = (consoleRowBytes >= out->consoleWidth * 4u)
@@ -1946,7 +1965,7 @@ inline bool findBuiltinHdr10Mode(const ModeTable &t, uint32_t uid,
 	const uint32_t baseId = builtinHdr10BaseId(uid);
 	for (size_t i = 0u; i < t.list.count; ++i) {
 		if (t.list.modes[i].modeId == baseId) {
-			if (!modeEligibleForBuiltinHdr10(t.list.modes[i].timing)) return false;
+			if (!modeEligibleForBuiltinHdr10(t, t.list.modes[i].timing)) return false;
 			if (out) *out = t.list.modes[i].timing;
 			if (outIdx) *outIdx = static_cast<uint32_t>(i);
 			return true;
@@ -1961,7 +1980,7 @@ inline size_t displayModeCount(const ModeTable &t) {
 	for (size_t i = 0u; i < t.list.count; ++i) {
 		const uint32_t id = t.list.modes[i].modeId;
 		if (id != 0u && (id & (kDetailedTimingModeIdBit | kBuiltinHdrModeFlag)) == 0u &&
-		    modeEligibleForBuiltinHdr10(t.list.modes[i].timing)) {
+		    modeEligibleForBuiltinHdr10(t, t.list.modes[i].timing)) {
 			++count;
 		}
 	}
@@ -1978,7 +1997,7 @@ inline size_t copyDisplayModeIds(const ModeTable &t, int32_t *outIds, size_t max
 	for (size_t i = 0u; i < t.list.count && written < maxOut; ++i) {
 		const uint32_t id = t.list.modes[i].modeId;
 		if (id != 0u && (id & (kDetailedTimingModeIdBit | kBuiltinHdrModeFlag)) == 0u &&
-		    modeEligibleForBuiltinHdr10(t.list.modes[i].timing)) {
+		    modeEligibleForBuiltinHdr10(t, t.list.modes[i].timing)) {
 			outIds[written++] = static_cast<int32_t>(builtinHdr10SiblingId(id));
 		}
 	}
@@ -2271,6 +2290,130 @@ inline rdna4peer::PrimaryView makePrimaryView(const rdna4peer::Snapshot &snap,
 	p.head = 0u;
 	p.otg = 0u;
 	return p;
+}
+
+struct LivePipeGeom {
+    bool     valid       { false };
+    uint32_t hActive     { 0u };
+    uint32_t vActive     { 0u };
+    uint32_t hTotal      { 0u };
+    uint32_t vTotal      { 0u };
+    uint32_t optcWidth   { 0u };
+    uint32_t dsclSclMode { 0u };
+    uint32_t dsclRecoutW { 0u };
+    uint32_t dsclRecoutH { 0u };
+    uint32_t hubpVpW     { 0u };
+    uint32_t hubpVpH     { 0u };
+    bool     odmCombined { false };
+};
+
+// Detect when live hardware OTG/OPTC/DSCL/HUBP geometry diverges from the target
+// timing (for example, UEFI GOP driving a 4K TV at 3840x2160 with 2x DSCL upscaling
+// while PE_Video reports 1920x1080). Forces a full DML2.1 HUBP/DSCL/OPTC resize so
+// OTG is never reprogrammed out from under mismatched DSCL/OPTC/HUBP registers.
+constexpr bool live_hw_pipe_geom_mismatch(const LivePipeGeom &hw,
+                                          uint32_t targetW, uint32_t targetH,
+                                          uint32_t targetHTotal, uint32_t targetVTotal,
+                                          bool wantOdmCombine) {
+    if (!hw.valid || targetW == 0u || targetH == 0u) return false;
+    if (hw.hActive != targetW || hw.vActive != targetH) return true;
+    if (targetHTotal > 0u && hw.hTotal != targetHTotal) return true;
+    if (targetVTotal > 0u && hw.vTotal != targetVTotal) return true;
+    if (hw.odmCombined != wantOdmCombine) return true;
+    if ((hw.dsclSclMode & 0x7u) != 0u) return true;
+    if (!hw.odmCombined && !wantOdmCombine) {
+        if (hw.optcWidth > 0u && hw.optcWidth != targetW) return true;
+        if (hw.dsclRecoutW > 0u && (hw.dsclRecoutW != targetW || hw.dsclRecoutH != targetH)) return true;
+        if (hw.hubpVpW > 0u && (hw.hubpVpW != targetW || hw.hubpVpH != targetH)) return true;
+    }
+    return false;
+}
+
+// Resolve an approximate pixel clock (kHz) for a live UEFI-lit OTG geometry so
+// boot-time HDMI rollback has the real prior PHY clock before the first modeset.
+inline uint32_t infer_live_otg_pixel_clock_khz(const ModeTable &table,
+                                               const LivePipeGeom &hw) {
+    if (!hw.valid || hw.hActive == 0u || hw.vActive == 0u || hw.hTotal == 0u || hw.vTotal == 0u) {
+        return 0u;
+    }
+    uint32_t bestDist = 0xFFFFFFFFu;
+    uint32_t bestKhz  = 0u;
+    for (size_t i = 0u; i < table.list.count; ++i) {
+        const rdna4edidmodes::DetailedTiming &t = table.list.modes[i].timing;
+        if (t.width == hw.hActive && t.height == hw.vActive &&
+            t.hTotal() == hw.hTotal && t.vTotal() == hw.vTotal &&
+            t.pixelClockHz >= 1000ull) {
+            const uint32_t r = t.refreshMilliHz();
+            const uint32_t dist = (r >= 60000u) ? (r - 60000u) : (60000u - r);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestKhz = static_cast<uint32_t>((t.pixelClockHz + 500ull) / 1000ull);
+            }
+        }
+    }
+    if (bestKhz > 0u) return bestKhz;
+    for (size_t i = 0u; i < table.list.count; ++i) {
+        const rdna4edidmodes::DetailedTiming &t = table.list.modes[i].timing;
+        if (t.width == hw.hActive && t.height == hw.vActive && t.pixelClockHz >= 1000ull) {
+            const uint32_t r = t.refreshMilliHz();
+            const uint32_t dist = (r >= 60000u) ? (r - 60000u) : (60000u - r);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestKhz = static_cast<uint32_t>((t.pixelClockHz + 500ull) / 1000ull);
+            }
+        }
+    }
+    if (bestKhz > 0u) return bestKhz;
+    const uint64_t estHz = static_cast<uint64_t>(hw.hTotal) * static_cast<uint64_t>(hw.vTotal) * 60ull;
+    return static_cast<uint32_t>((estHz + 500ull) / 1000ull);
+}
+
+// Refuse to unpin UCLK when live hardware OTG active dimensions diverge from the
+// software timing used to compute DET0 buffer and vblank durations (e.g., UEFI GOP
+// scanning 3840x2160 with 2x DSCL behind a 1920x1080 PE_Video console before the first modeset).
+constexpr bool uclk_unpin_otg_geom_matches(bool liveValid,
+                                           uint32_t liveHActive, uint32_t liveVActive,
+                                           uint32_t timingW, uint32_t timingH) {
+    if (!liveValid || timingW == 0u || timingH == 0u) return true;
+    return liveHActive == timingW && liveVActive == timingH;
+}
+
+// IOFramebuffer::handleEvent() sequence for kIOPowerAttribute transitions across
+// sleep (0), doze / display-sleep (1), and active wake (2), matching
+// IOGraphicsFamily's sleep/wake notification contract.
+// Passing info=(void*)1 for WillSleep updates IOFramebuffer sleep state without
+// duplicating IOFramebuffer::systemWork()'s (kIOFBNotifyWillSleep, NULL).
+// Passing info=(void*)1 for DidWake on every 0 -> >=1 transition (including 0 -> 1
+// doze/DarkWake) triggers restoreFramebuffer(4) and delivers (kIOFBNotifyDidWake, NULL)
+// to IOAccelDisplayPipe so IOAccelDisplayMachine re-enables IOGraphicsAccelerator2.
+struct FbPowerEventPlan {
+    bool preWillPowerOff  { false }; // kIOFBNotifyWillPowerOff (7, nullptr)
+    bool preWillSleep     { false }; // kIOFBNotifyWillSleep    (3, (void*)1)
+    bool preWillPowerOn   { false }; // kIOFBNotifyWillPowerOn  (6, nullptr)
+    bool postDidPowerOff  { false }; // kIOFBNotifyDidPowerOff  (5, nullptr)
+    bool postDidWake      { false }; // kIOFBNotifyDidWake      (4, (void*)1)
+    bool postDidPowerOn   { false }; // kIOFBNotifyDidPowerOn   (8, nullptr)
+};
+
+constexpr FbPowerEventPlan plan_fb_power_events(uint32_t prevState, uint32_t nextState) {
+    const uint32_t prev = (prevState > 2u) ? 2u : prevState;
+    const uint32_t next = (nextState > 2u) ? 2u : nextState;
+    FbPowerEventPlan p {};
+    if (prev == next) return p;
+    if (next == 0u) {
+        p.preWillPowerOff = true;
+        p.preWillSleep    = true;
+        p.postDidPowerOff = true;
+    } else if (prev == 0u) {
+        p.preWillPowerOn  = true;
+        p.postDidWake     = true;
+        p.postDidPowerOn  = true;
+    } else if (prev >= 2u && next == 1u) {
+        p.preWillPowerOff = true;
+    } else if (prev == 1u && next >= 2u) {
+        p.postDidPowerOn  = true;
+    }
+    return p;
 }
 
 inline bool need_modeset_dml_resize(bool geomChanged, bool isDp,

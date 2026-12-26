@@ -1007,6 +1007,34 @@ inline bool disableDisplayAudio(const AudioHw &hw, const rdna4aux::ActiveOutput 
 		return ok;
 	}
 
+	// HDMI 2.1 FRL runs through HPO rather than DIO; never touch unclocked DIO
+	// HDMI/AFMT registers when out.isHpo is set or live PHY_MUX selects HDMI FRL
+	// with DIO FE SYMCLK disabled.
+	if (!out.isDp) {
+		constexpr uint32_t kSeg2PhyMux0Ctrl    = 0x179au;
+		constexpr uint32_t kSeg2PhyMuxStride   = 0x0003u;
+		constexpr uint32_t kPhyMuxEncTypeMask  = 0x00000003u;
+		constexpr uint32_t kPhyMuxEncHdmiFrl   = 1u;
+		bool skipDioForFrl = out.isHpo;
+		if (!skipDioForFrl && out.link < kMaxDigInstances) {
+			const uint32_t mux = hw.rdSeg2(hw.cookie, kSeg2PhyMux0Ctrl + out.link * kSeg2PhyMuxStride);
+			if (mux != 0xffffffffu && (mux & kPhyMuxEncTypeMask) == kPhyMuxEncHdmiFrl) {
+				const uint32_t feSym = hw.rdSeg1
+					? hw.rdSeg1(hw.cookie, rdna4modeset::kSeg1SymClkAClkEn + out.dig)
+					: 0u;
+				if (feSym == 0xffffffffu || (feSym & 0x10u) == 0u) {
+					skipDioForFrl = true;
+				}
+			}
+		}
+		if (skipDioForFrl) {
+			if (hw.wrAzaliaSeg2 && endpoint < kMaxAzaliaEndpoints) {
+				(void)writeAzaliaIndirect(hw, endpoint, kAzIxHotPlugCtrl, 0u);
+			}
+			return ok;
+		}
+	}
+
 	if (out.isDp) {
 		const uint32_t secPrev = hw.rdSeg2(hw.cookie, kSeg2Dp0SecCntl + db);
 		if (secPrev != 0xffffffffu) {

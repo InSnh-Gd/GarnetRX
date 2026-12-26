@@ -735,7 +735,9 @@ static void test_source_contracts(const std::string &root) {
     //    - ScopedPmAccess sleeps on n1c_pm_wait_for_open across S3 instead of returning ENXIO.
     //    - performS3Resume brings up primary & secondary DCN BEFORE n1c_timeline_s3_resume / n1c_pm_resume_open.
     //    - coldWakePrimaryLocked raises DCFCLK via DALSMC and restores DCHUBBUB S3 snapshot before cold-bringup.
-    //    - No manual kIOFBNotifyWillSleep/DidWake in primary or secondary framebuffer (avoids 30s+90s PM timeout).
+    //    - Primary & secondary framebuffers pair kIOFBNotifyWillSleep(info=1) on >0->0 with
+    //      kIOFBNotifyDidWake(info=1) on 0->=1 via plan_fb_power_events() gated only on !stopping
+    //      (re-enables IOGraphicsAccelerator2::fEnabled without duplicating systemWork's WillSleep(NULL)).
     {
         const std::string pmS3   = slurp(srcDir + "/GarnetDriverPmS3.cpp");
         const std::string subInt = slurp(srcDir + "/amd/garnet_submit_internal.hpp");
@@ -760,7 +762,9 @@ static void test_source_contracts(const std::string &root) {
                pfb.find("restore_dchubbub_after_s3(") != std::string::npos &&
                pfb.find("smu_dal_set_dcfclk_floor(") != std::string::npos &&
                dal.find("param_hardmin(kClkDcfclk, reqMhz)") != std::string::npos &&
-               pfbCore.find("kIOFBNotifyWillSleep") == std::string::npos &&
+               pfbCore.find("rdna4fbprimary::plan_fb_power_events(prev, next)") != std::string::npos &&
+               pfbCore.find("fbParentHandleEvent(this, kIOFBNotifyWillSleep, reinterpret_cast<void *>(1))") != std::string::npos &&
+               pfbCore.find("fbParentHandleEvent(this, kIOFBNotifyDidWake, reinterpret_cast<void *>(1))") != std::string::npos &&
                ndisp.find("void rdna4disp_on_secondary_dpms_off(") != std::string::npos &&
                secDpmsRetPos != std::string::npos &&
                secBlankPos != std::string::npos &&
@@ -772,7 +776,7 @@ static void test_source_contracts(const std::string &root) {
                pfbWakePos < umqResPos &&
                secWakePos < umqResPos &&
                umqResPos < openResPos,
-               "S3 wake avoids sync requestProbe deadlock, waits in ScopedPmAccess, restores DCHUBBUB+DALSMC DCFCLK, retires secondary flips before DPMS blank, avoids WillSleep timeout, and lights DCN before UMQ/open");
+               "S3 wake avoids sync requestProbe deadlock, waits in ScopedPmAccess, restores DCHUBBUB+DALSMC DCFCLK, retires secondary flips before DPMS blank, pairs WillSleep(1)/DidWake(1) via plan_fb_power_events, and lights DCN before UMQ/open");
     }
 }
 
@@ -789,6 +793,7 @@ static void test_dchubbub_s3_snapshot_and_restore() {
 
     fake.regs[kSeg2CompbufRsvSpace] = 0x00000100u;
     fake.regs[kSeg2ArbSatLevel]     = 0x0000ea60u;
+    fake.regs[kSeg2DramStateCntl]   = 0x20001032u; // live VBIOS bit 1 (SELF_REFRESH_FORCE_ENABLE) + dynamic 0x30
     for (uint32_t i = 0u; i < DchubbubS3Snapshot::kWmRegCount; ++i) {
         fake.regs[kSeg2WmUrgA + i] = 0x00010000u + i;
     }
@@ -816,20 +821,26 @@ static void test_dchubbub_s3_snapshot_and_restore() {
     hw.delayUs = [](void *, uint32_t) {};
 
     DchubbubS3Snapshot snap {};
-    expect(snapshot_dchubbub_for_s3(hw, &snap) && snap.valid && snap.hasArbSatLevel,
-           "DCHUBBUB S3 snapshot captures valid registers including optional SAT_LEVEL");
+    expect(snapshot_dchubbub_for_s3(hw, &snap) && snap.valid && snap.hasArbSatLevel && snap.hasDramStateCntl,
+           "DCHUBBUB S3 snapshot captures valid registers including optional SAT_LEVEL and DRAM_STATE_CNTL");
+    expect_u("snapshot strips dynamic P-state force bits [5:4] while keeping SELF_REFRESH_FORCE_ENABLE",
+             snap.dramStateCntl, 0x20001002u);
     expect_u("snapshot masks WM transient bits", snap.wmChangeCntl, 0x00000003u);
     expect_u("snapshot forces global timer enable bit", snap.globalTimerCntl, 0x00001001u);
     expect_u("snapshot masks W1C ROB overflow bit", snap.ctrlStatus, 0x00000200u);
 
-    // Simulate D3cold hardware POR reset zeroing all DCHUBBUB registers.
+    // Simulate D3cold hardware POR reset zeroing DCHUBBUB registers while pinUclkForModesetLocked
+    // has already set live P-state force bits [5:4] on POR 0x20001000 -> 0x20001030.
     std::memset(fake.regs, 0, sizeof(fake.regs));
+    fake.regs[kSeg2DramStateCntl] = 0x20001030u;
     fake.wmChangeWrites = 0u;
     fake.wmUrgAWrites = 0u;
     fake.satWrites = 0u;
     expect(restore_dchubbub_after_s3(hw, snap), "DCHUBBUB S3 restore succeeds");
     expect_u("restored COMPBUF_RESERVED_SPACE", fake.regs[kSeg2CompbufRsvSpace], 0x00000100u);
     expect_u("restored ARB_SAT_LEVEL", fake.regs[kSeg2ArbSatLevel], 0x0000ea60u);
+    expect_u("restored DRAM_STATE_CNTL preserves live 0x30 while restoring VBIOS bit 1",
+             fake.regs[kSeg2DramStateCntl], 0x20001032u);
     expect_u("restored GLOBAL_TIMER_CNTL", fake.regs[kSeg2GlobalTimerCntl], 0x00001001u);
     expect_u("restored CTRL_STATUS without W1C bit", fake.regs[kSeg2CtrlStatus], 0x00000200u);
     expect_u("restored TIMEOUT_DETECTION_CTRL2", fake.regs[kSeg2TimeoutDetect2], 0x00004000u);
@@ -877,14 +888,18 @@ static void test_dchubbub_s3_snapshot_and_restore() {
              fake.regs[kSeg2CompbufRsvSpace], kCompbufRsvSpaceDcn401);
     expect_u("Navi 44 restore preserves readable WM register", fake.regs[kSeg2WmUrgA + 18u], 0x00020012u);
 
-    // Fallback when snapshot is invalid still enables GLOBAL_TIMER_ENABLE and COMPBUF_RESERVED_SPACE.
+    // Fallback when snapshot is invalid still enables GLOBAL_TIMER_ENABLE, COMPBUF_RESERVED_SPACE,
+    // and ALLOW_SELF_REFRESH_FORCE_ENABLE (stutter force-off) on POR DRAM_STATE_CNTL.
     DchubbubS3Snapshot emptySnap {};
     fake.regs[kSeg2GlobalTimerCntl] = 0x00000004u;
     fake.regs[kSeg2CompbufRsvSpace] = 0x00000000u;
+    fake.regs[kSeg2DramStateCntl]   = 0x20001030u;
     expect(restore_dchubbub_after_s3(hw, emptySnap), "invalid snapshot fallback succeeds");
     expect_u("fallback enables GLOBAL_TIMER_ENABLE", fake.regs[kSeg2GlobalTimerCntl], 0x00001004u);
     expect_u("fallback initializes zero COMPBUF_RESERVED_SPACE",
              fake.regs[kSeg2CompbufRsvSpace], kCompbufRsvSpaceDcn401);
+    expect_u("fallback enforces SELF_REFRESH_FORCE_ENABLE on POR DRAM_STATE_CNTL",
+             fake.regs[kSeg2DramStateCntl], 0x20001032u);
 }
 
 int main(int argc, char **argv) {

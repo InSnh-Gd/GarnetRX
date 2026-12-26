@@ -629,6 +629,34 @@ inline uint8_t clampDpLanes(uint8_t lanes) {
 	return 0u;
 }
 
+inline uint8_t effectiveMax8b10bRate(const rdna4aux::DpcdCaps &dpcd,
+                                     uint8_t fallbackRate = 0u) {
+	const uint8_t base = (dpcd.valid && dpcd.maxLinkRate != 0u && dpcd.maxLinkRate != 0xffu)
+	                         ? dpcd.maxLinkRate
+	                         : fallbackRate;
+	const uint8_t ext = (dpcd.valid && dpcd.extMaxLinkRate != 0u && dpcd.extMaxLinkRate != 0xffu)
+	                        ? dpcd.extMaxLinkRate
+	                        : 0u;
+	const uint8_t best = (ext > base) ? ext : base;
+	return clamp8b10bRate(best);
+}
+
+inline uint8_t effectiveMaxLanes(const rdna4aux::DpcdCaps &dpcd,
+                                 uint8_t fallbackLanes = 0u) {
+	const uint8_t base = (dpcd.valid && dpcd.maxLaneCount != 0u && dpcd.maxLaneCount != 0xffu)
+	                         ? dpcd.maxLaneCount
+	                         : fallbackLanes;
+	const uint8_t ext = (dpcd.valid && dpcd.extMaxLaneCount != 0u && dpcd.extMaxLaneCount != 0xffu)
+	                        ? dpcd.extMaxLaneCount
+	                        : 0u;
+	uint8_t lanes = clampDpLanes((ext > base) ? ext : base);
+	if (dpcd.valid && dpcd.lttprPresent && dpcd.lttprMaxLaneCount >= 1u &&
+	    dpcd.lttprMaxLaneCount < lanes) {
+		lanes = clampDpLanes(dpcd.lttprMaxLaneCount);
+	}
+	return lanes;
+}
+
 inline uint8_t nextLowerDpRate(uint8_t rate) {
 	if (rate >= 0x1eu) return 0x14u;
 	if (rate >= 0x14u) return 0x0au;
@@ -2034,8 +2062,13 @@ inline bool configureSingleDscEngine(const Hw &hw, uint32_t dscInst, uint32_t op
 	const uint32_t dscBase = dscInst * kSeg2DscStride;
 	if (!enable) {
 		bool ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dscrm0Forward + dscInst, 0u);
-		uint32_t top = hw.rdSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + dscBase);
-		if (top != 0xffffffffu) ok &= hw.wrSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + dscBase, top & ~1u);
+		// Guard DSC_TOP_CTRL against power-gated DOMAIN16..19 (PG_STATUS[31:30] != 0)
+		// so disabling ODM/DSC teardown never hits a powered-down DSC block.
+		const uint32_t pgStat = hw.rdSeg(hw.cookie, 2u, kSeg2Domain16PgStat + dscInst * 2u);
+		if (pgStat != 0xffffffffu && ((pgStat >> 30) & 3u) == 0u) {
+			uint32_t top = hw.rdSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + dscBase);
+			if (top != 0xffffffffu) ok &= hw.wrSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + dscBase, top & ~1u);
+		}
 		uint32_t dscClk = hw.rdSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl);
 		ok &= dscClk != 0xffffffffu && hw.wrSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl, dscClk & ~(1u << dscInst));
 		ok &= hw.wrSeg(hw.cookie, 1u, dtoReg, 0u);
@@ -3663,7 +3696,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			}
 		}
 		startOtgClocks();
-		if (dscTouched || topologyTouched) {
+		if (dscTouched || topologyTouched || resizeActive) {
 			restore(2u, kSeg2OptcDataFmt + odmB, snap.optcDataFmt);
 			restore(2u, kSeg2OptcBytesPerPx + odmB, snap.optcBytesPerPx);
 			restore(2u, kSeg2OptcWidthCtrl + odmB, snap.optcWidthCtrl);
@@ -3880,8 +3913,11 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	}
 	const uint32_t curHTiming = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0HTimingCntl + ob);
 	if (curHTiming != 0xffffffffu) {
+		const uint32_t clearMask = (resizeActive && !activeUseOdm && !activeUseDsc)
+		                               ? (kOtgHDivModeMask | kOtgHDivModeManualBit)
+		                               : kOtgHDivModeManualBit;
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTimingCntl + ob,
-		               (curHTiming & ~kOtgHDivModeManualBit) | tr.hTimingManualBit);
+		               (curHTiming & ~clearMask) | tr.hTimingManualBit);
 	}
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTotal + ob, tr.hTotal);
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HSyncA + ob, tr.hSyncA);
@@ -3918,6 +3954,10 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		                      (kOptcSegSrcNone << 20) | (kOptcSegSrcNone << 24) | (kOptcSegSrcNone << 28);
 		startOtgWithSrc(src1, 0u, targetOutMux);
 	} else {
+		if (resizeActive && !activeUseDsc && target.width > 0u && target.width <= 0x1fffu) {
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcWidthCtrl + odmB,
+			               optcWidthControlValue(target.width, false, 0u));
+		}
 		startOtg(targetOutMux);
 	}
 	if (programCrb) {

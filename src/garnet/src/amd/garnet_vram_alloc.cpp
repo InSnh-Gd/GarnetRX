@@ -1679,6 +1679,16 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
                          bool dcc = false,
                          uint8_t dccMaxBlock = kSDMA7DccMaxBlock256B) -> bool {
         if (size == 0ull) return true;
+        for (uint32_t j = 0u; j < rangeCount; ++j) {
+            if (ranges[j].mc == mc) {
+                if (size > ranges[j].size) ranges[j].size = size;
+                if (dcc) {
+                    ranges[j].dcc = true;
+                    ranges[j].dccMaxBlock = dccMaxBlock;
+                }
+                return true;
+            }
+        }
         if (rangeCount == rangeCap) {
             const uint32_t newCap = (rangeCap == 0u) ? 64u : (rangeCap * 2u);
             if (newCap <= rangeCap) return false;

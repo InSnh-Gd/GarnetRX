@@ -619,7 +619,9 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 		res.reason = Reason::BadEdid;
 		return res;
 	}
-	if (!dpcd.valid || dpcd.maxLaneCount == 0u || dpcd.maxLinkRate < 0x06u) {
+	const uint8_t lanes = rdna4modeset::effectiveMaxLanes(dpcd);
+	const uint8_t sinkCap = rdna4modeset::effectiveMax8b10bRate(dpcd);
+	if (!dpcd.valid || lanes == 0u || sinkCap < 0x06u) {
 		res.reason = Reason::NoSafeMode;
 		return res;
 	}
@@ -628,9 +630,7 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 		return res;
 	}
 	const uint64_t pconMaxPclkHz = rdna4aux::pconEffectiveMaxPixelClockHz(dpcd, 8u);
-	const uint8_t lanes = (dpcd.maxLaneCount > 4u) ? 4u : dpcd.maxLaneCount;
 	const uint8_t boardCap = dp_rate_code_for_max_mbps(maxLinkRateMbps);
-	const uint8_t sinkCap = rdna4modeset::clamp8b10bRate(dpcd.maxLinkRate);
 	const uint8_t maxRate = (sinkCap < boardCap) ? sinkCap : boardCap;
 
 	rdna4edidmodes::DetailedTiming scratch[6] {};
@@ -910,7 +910,7 @@ inline void build_dp_fallback_ladder_into(const uint8_t *edid,
 	const uint64_t pconMaxPclkHz = rdna4aux::pconEffectiveMaxPixelClockHz(dpcd, 8u);
 	const uint8_t lanes = primary.dpLanes;
 	const uint8_t boardCap = dp_rate_code_for_max_mbps(maxLinkRateMbps);
-	const uint8_t sinkCap = rdna4modeset::clamp8b10bRate(dpcd.maxLinkRate);
+	const uint8_t sinkCap = rdna4modeset::effectiveMax8b10bRate(dpcd);
 	const uint8_t maxRate = (sinkCap < boardCap) ? sinkCap : boardCap;
 
 	auto minRateForTiming = [&](const rdna4edidmodes::DetailedTiming &t) -> uint8_t {
@@ -2088,7 +2088,10 @@ inline bool disable_secondary_link_hw(const rdna4modeset::Hw &source,
                                       const SecondaryRoute &sec,
                                       uint32_t primaryOtg,
                                       uint8_t dpRateCode = 0x06u,
-                                      uint8_t dpLanes = 4u) {
+                                      uint8_t dpLanes = 4u,
+                                      bool dscEnabled = false,
+                                      uint32_t dscPriPipe = 0xFFFFFFFFu,
+                                      uint32_t dscPartnerPipe = 0xFFFFFFFFu) {
 	using namespace rdna4modeset;
 	rdna4cold::Fault fault {};
 	rdna4cold::Guard<Hw> guard { source, fault };
@@ -2134,19 +2137,35 @@ inline bool disable_secondary_link_hw(const rdna4modeset::Hw &source,
 		elapsed += step;
 	}
 
-	if (sec.isDp) {
-		rmw(2u, kSeg2Vtg0Control + otg, 1u << 31, 0u);
-		rmw(2u, oppReg, 1u, 0u);
-		rmw(2u, kSeg2Otg0ClkCtrl + ob, 3u, 0u);
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xffff0000u);
-		rmw(2u, kSeg2OptcInClkCtrl + odmB, 3u, 0u);
-		rmw(1u, kSeg1Otg0PixRateCntl + otg * 4u, 0x1090u, 0u);
-		(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
-		(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
-		rmw(1u, kSeg1DtbclkPCntl, dtbEnBit, 0u);
-		rmw(2u, kSeg2DccgGateDisable3, dccg_gate_disable3_mask(otg), 0u);
-		rmw(1u, kSeg1DccgGateDisable5, 1u << otg, 0u);
+	// Tear down DSC and 2:1 ODM partner state strictly AFTER OTG stops and BEFORE
+	// OTG/OPTC clocks are gated off.
+	const bool hasPartner = (dscPartnerPipe < 4u && dscPartnerPipe != primaryOtg &&
+	                         dscPartnerPipe != otg);
+	if (!sec.isDp && (dscEnabled || hasPartner)) {
+		const uint32_t priPipe = (dscPriPipe < 4u) ? dscPriPipe : otg;
+		configureOptcDsc(hw, otg, false, nullptr, /*isHdmiFrl=*/false);
+		(void)configureSingleDscEngine(hw, priPipe, priPipe, false, nullptr, 0u);
+		if (hasPartner && dscPartnerPipe != priPipe) {
+			(void)configureSingleDscEngine(hw, dscPartnerPipe, dscPartnerPipe, false, nullptr, 0u);
+		}
+		if (hasPartner) {
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTimingCntl + ob, 0u);
+			rmw(2u, kSeg2OppPipe0Control + dscPartnerPipe * kSeg2OppPipeStride, 1u, 0u);
+		}
 	}
+
+	// Cleanly release VTG, OPP, OPTC, OTG/DTO clocks, and DCCG gates for both DP and HDMI TMDS.
+	rmw(2u, kSeg2Vtg0Control + otg, 1u << 31, 0u);
+	rmw(2u, oppReg, 1u, 0u);
+	rmw(2u, kSeg2Otg0ClkCtrl + ob, 3u, 0u);
+	(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xffff0000u);
+	rmw(2u, kSeg2OptcInClkCtrl + odmB, 3u, 0u);
+	rmw(1u, kSeg1Otg0PixRateCntl + otg * 4u, 0x1090u, 0u);
+	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
+	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
+	rmw(1u, kSeg1DtbclkPCntl, dtbEnBit, 0u);
+	rmw(2u, kSeg2DccgGateDisable3, dccg_gate_disable3_mask(otg), 0u);
+	rmw(1u, kSeg1DccgGateDisable5, 1u << otg, 0u);
 
 	rmw(2u, kSeg2Dig0FeEnCntl + db, 1u, 0u);
 	rmw(2u, kSeg2Dig0FeClkCntl + db, 0x10u, 0u);
@@ -3185,6 +3204,20 @@ struct DualDisplayStateMachine {
 	// OTG/link is still unblanked (scanout-lit).
 	constexpr bool runpm_may_suspend_displays(bool primaryActive, bool secondaryScanoutLit) {
 		return !primaryActive && !secondaryScanoutLit;
+	}
+
+	// Never shrink single-head live DET segments (e.g. 20 -> 4) while HUBP still scans
+	// SW_LINEAR and transitions to non-DCC SW_64KB_2D: non-DCC scanout needs no COMPBUF
+	// growth, and keeping the larger live DET avoids starving SW_LINEAR before flip latch.
+	constexpr bool should_skip_linear_to_tiled_det_shrink(uint32_t streamCount,
+	                                                      bool haveHwState,
+	                                                      uint8_t hwSw,
+	                                                      uint8_t targetSw,
+	                                                      bool targetDcc,
+	                                                      uint32_t liveDetSegs,
+	                                                      uint32_t solvedDetSegs) {
+		return (streamCount == 1u) && haveHwState && (hwSw == 0u) && (targetSw == 3u) &&
+		       !targetDcc && (solvedDetSegs > 0u) && (liveDetSegs >= solvedDetSegs);
 	}
 
 } // namespace rdna4hdmiauto

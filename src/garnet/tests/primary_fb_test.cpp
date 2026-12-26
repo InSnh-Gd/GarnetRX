@@ -3052,6 +3052,11 @@ int main() {
 		expect(invalidSw.srcBytesPerPixel == 4u && invalidSw.swizzleMode == 0u && !invalidSw.dccEnable,
 		       "resolve_modeset_dml_surface falls back to 4-BPP SW_LINEAR on invalid swizzle");
 
+		const ModesetSurfaceHint consoleRestore = resolve_modeset_dml_surface(8u, 3u, true, true);
+		expect(consoleRestore.srcBytesPerPixel == 4u && consoleRestore.swizzleMode == 0u &&
+		       !consoleRestore.dccEnable,
+		       "resolve_modeset_dml_surface forces 4-BPP SW_LINEAR non-DCC when modeset restores console VRAM");
+
 		expect(dmlAlignedPitchPixels(1920u, 1920u, 0u) == 1920u,
 		       "dmlAlignedPitchPixels aligns SW_LINEAR to 32 px");
 		expect(dmlAlignedPitchPixels(1920u, 1920u, 3u) == 1920u,
@@ -3108,6 +3113,220 @@ int main() {
 		    safeGate, /*fb30ArgOn=*/true, /*scalerArgOn=*/true, /*hdrAdvOn=*/true, /*hdr10GateOn=*/true);
 		expect(!gSafe.metalBacked && !gSafe.allow30Bit && !gSafe.allowScaledModes && !gSafe.allowHdr10,
 		       "effective_display_accel_gates gates 30-bit/HDR10/scaled/metalBacked OFF in safe mode");
+	}
+
+	{
+		// Live HW pipe geometry mismatch detection and boot OTG pixel-clock inference:
+		// UEFI GOP can hand off a 1920x1080 PE_Video console while OTG0/DSCL0/OPTC0
+		// scan out 3840x2160@60Hz (2x DSCL upscaling). Targeting 1920x1080 must detect
+		// the mismatch and force DML2.1 resize instead of running resized=0.
+		LivePipeGeom uefiScaled4k {};
+		uefiScaled4k.valid = true;
+		uefiScaled4k.hActive = 3840u;
+		uefiScaled4k.vActive = 2160u;
+		uefiScaled4k.hTotal = 4400u;
+		uefiScaled4k.vTotal = 2250u;
+		uefiScaled4k.optcWidth = 3840u;
+		uefiScaled4k.dsclSclMode = 1u;
+		uefiScaled4k.dsclRecoutW = 3840u;
+		uefiScaled4k.dsclRecoutH = 2160u;
+		uefiScaled4k.hubpVpW = 1920u;
+		uefiScaled4k.hubpVpH = 1080u;
+		uefiScaled4k.odmCombined = false;
+
+		expect(live_hw_pipe_geom_mismatch(uefiScaled4k, 1920u, 1080u, 2200u, 1125u, false),
+		       "UEFI 4K OTG + 2x DSCL targeting 1920x1080 forces DML2.1 resize");
+		expect(live_hw_pipe_geom_mismatch(uefiScaled4k, 3840u, 2160u, 4400u, 2250u, false),
+		       "UEFI 4K OTG + 2x DSCL targeting 3840x2160 forces DML2.1 resize (DSCL/HUBP mismatch)");
+
+		LivePipeGeom clean1080 {};
+		clean1080.valid = true;
+		clean1080.hActive = 1920u;
+		clean1080.vActive = 1080u;
+		clean1080.hTotal = 2200u;
+		clean1080.vTotal = 1125u;
+		clean1080.optcWidth = 1920u;
+		clean1080.dsclSclMode = 0u;
+		clean1080.dsclRecoutW = 1920u;
+		clean1080.dsclRecoutH = 1080u;
+		clean1080.hubpVpW = 1920u;
+		clean1080.hubpVpH = 1080u;
+		clean1080.odmCombined = false;
+		expect(!live_hw_pipe_geom_mismatch(clean1080, 1920u, 1080u, 2200u, 1125u, false),
+		       "clean 1:1 1920x1080 hardware pipe does not force unnecessary resize");
+
+		LivePipeGeom staleOptc = clean1080;
+		staleOptc.optcWidth = 3840u;
+		expect(live_hw_pipe_geom_mismatch(staleOptc, 1920u, 1080u, 2200u, 1125u, false),
+		       "stale OPTC_WIDTH_CONTROL mismatch forces DML2.1 resize");
+
+		LivePipeGeom invalidHw {};
+		expect(!live_hw_pipe_geom_mismatch(invalidHw, 1920u, 1080u, 2200u, 1125u, false),
+		       "invalid probe does not falsely report geometry mismatch");
+
+		ModeTable tvTbl {};
+		tvTbl.list.count = 2u;
+		tvTbl.list.modes[0].modeId = 1u;
+		tvTbl.list.modes[0].timing = rdna4edidmodes::DetailedTiming {
+			594000000ULL, 3840u, 2160u, 560u, 90u, 176u, 88u, 8u, 10u, true, true, false, true, 0u
+		};
+		tvTbl.list.modes[1].modeId = 2u;
+		tvTbl.list.modes[1].timing = rdna4edidmodes::DetailedTiming {
+			148500000ULL, 1920u, 1080u, 280u, 45u, 88u, 44u, 4u, 5u, true, true, false, false, 0u
+		};
+		expect_u("infer_live_otg_pixel_clock_khz matches 4K60 UEFI OTG from EDID",
+		         infer_live_otg_pixel_clock_khz(tvTbl, uefiScaled4k), 594000u);
+		expect_u("infer_live_otg_pixel_clock_khz matches 1080p60 UEFI OTG from EDID",
+		         infer_live_otg_pixel_clock_khz(tvTbl, clean1080), 148500u);
+
+		expect(!uclk_unpin_otg_geom_matches(true, 3840u, 2160u, 1920u, 1080u),
+		       "uclk_unpin_otg_geom_matches blocks UCLK unpin when UEFI OTG 4K diverges from 1080p PE_Video");
+		expect(uclk_unpin_otg_geom_matches(true, 3840u, 2160u, 3840u, 2160u),
+		       "uclk_unpin_otg_geom_matches allows UCLK unpin once OTG and timing match");
+		expect(uclk_unpin_otg_geom_matches(false, 0u, 0u, 1920u, 1080u),
+		       "uclk_unpin_otg_geom_matches passes through when live probe unavailable");
+	}
+
+	{
+		// IOFramebuffer::handleEvent() power-state transition plan (IOGraphicsFamily S3 contract).
+		const auto noop2 = plan_fb_power_events(2u, 2u);
+		const auto noop1 = plan_fb_power_events(1u, 1u);
+		const auto noop0 = plan_fb_power_events(0u, 0u);
+		expect(!noop2.preWillPowerOff && !noop2.preWillSleep && !noop2.preWillPowerOn &&
+		       !noop2.postDidPowerOff && !noop2.postDidWake && !noop2.postDidPowerOn &&
+		       !noop1.postDidWake && !noop0.postDidWake,
+		       "plan_fb_power_events is a no-op when state does not change");
+
+		const auto dpmsOff = plan_fb_power_events(2u, 1u);
+		expect(dpmsOff.preWillPowerOff && !dpmsOff.preWillSleep && !dpmsOff.preWillPowerOn &&
+		       !dpmsOff.postDidPowerOff && !dpmsOff.postDidWake && !dpmsOff.postDidPowerOn,
+		       "plan_fb_power_events(2->1) emits WillPowerOff only (no WillSleep/DidPowerOff)");
+
+		const auto dpmsOn = plan_fb_power_events(1u, 2u);
+		expect(!dpmsOn.preWillPowerOff && !dpmsOn.preWillSleep && !dpmsOn.preWillPowerOn &&
+		       !dpmsOn.postDidPowerOff && !dpmsOn.postDidWake && dpmsOn.postDidPowerOn,
+		       "plan_fb_power_events(1->2) emits DidPowerOn only (no duplicate DidWake)");
+
+		const auto sleepFromDoze = plan_fb_power_events(1u, 0u);
+		expect(sleepFromDoze.preWillPowerOff && sleepFromDoze.preWillSleep && !sleepFromDoze.preWillPowerOn &&
+		       sleepFromDoze.postDidPowerOff && !sleepFromDoze.postDidWake && !sleepFromDoze.postDidPowerOn,
+		       "plan_fb_power_events(1->0) emits WillPowerOff + WillSleep(1) + DidPowerOff");
+
+		const auto sleepFromOn = plan_fb_power_events(2u, 0u);
+		expect(sleepFromOn.preWillPowerOff && sleepFromOn.preWillSleep && sleepFromOn.postDidPowerOff &&
+		       !sleepFromOn.postDidWake && !sleepFromOn.postDidPowerOn,
+		       "plan_fb_power_events(2->0) emits WillPowerOff + WillSleep(1) + DidPowerOff");
+
+		const auto wakeToDoze = plan_fb_power_events(0u, 1u);
+		expect(!wakeToDoze.preWillPowerOff && !wakeToDoze.preWillSleep && wakeToDoze.preWillPowerOn &&
+		       !wakeToDoze.postDidPowerOff && wakeToDoze.postDidWake && wakeToDoze.postDidPowerOn,
+		       "plan_fb_power_events(0->1) emits WillPowerOn + DidWake(1) + DidPowerOn");
+
+		const auto wakeToOn = plan_fb_power_events(0u, 2u);
+		expect(!wakeToOn.preWillPowerOff && !wakeToOn.preWillSleep && wakeToOn.preWillPowerOn &&
+		       !wakeToOn.postDidPowerOff && wakeToOn.postDidWake && wakeToOn.postDidPowerOn,
+		       "plan_fb_power_events(0->2) emits WillPowerOn + DidWake(1) + DidPowerOn");
+
+		const auto clamped = plan_fb_power_events(0u, 9u);
+		expect(clamped.preWillPowerOn && clamped.postDidWake && clamped.postDidPowerOn,
+		       "plan_fb_power_events clamps states > 2 to active wake");
+		const auto clampedNoop = plan_fb_power_events(2u, 5u);
+		expect(!clampedNoop.preWillPowerOff && !clampedNoop.postDidWake && !clampedNoop.postDidPowerOn,
+		       "plan_fb_power_events treats 2 -> >2 as unchanged active state");
+	}
+
+	{
+		// Non-DSC secondary DP 10bpc HDR10 bandwidth gating (built-in siblings + CoreDisplay validation).
+		// HBR3 4-lane uncompressed payload = 25.92 Gbps -> 10bpc ceiling = 864 MHz, 8bpc ceiling ~ 1076.77 MHz.
+		constexpr uint64_t kHbr3BwBps = 25920000000ULL;
+		constexpr uint64_t kHbr3Hdr10MaxClkHz = kHbr3BwBps / 30ULL; // 864,000,000 Hz
+		constexpr uint64_t k4k120ClkHz = 1075804800ULL;
+		constexpr uint64_t k4k60ClkHz  = 533250000ULL;
+
+		ModeTable tbl {};
+		tbl.allowBuiltinHdr10 = true;
+		tbl.allowScaledModes = true;
+		tbl.maxBuiltinHdr10PixelClockHz = kHbr3Hdr10MaxClkHz;
+		tbl.consoleWidth = 3840u;
+		tbl.consoleHeight = 2160u;
+		tbl.consoleRowBytes = 3840u * 4u;
+		tbl.list.count = 2u;
+		tbl.list.modes[0].modeId = 1u;
+		tbl.list.modes[0].timing = {
+			k4k60ClkHz, 3840u, 2160u, 160u, 62u, 48u, 32u, 3u, 5u,
+			true, false, false, true, rdna4edidmodes::SourceDisplayId
+		};
+		tbl.list.modes[1].modeId = 2u;
+		tbl.list.modes[1].timing = {
+			k4k120ClkHz, 3840u, 2160u, 160u, 82u, 48u, 32u, 3u, 5u,
+			true, false, false, false, rdna4edidmodes::SourceDisplayId
+		};
+
+		// Only 4K@60Hz (533.25 MHz <= 864 MHz) gets a built-in HDR10 sibling; 4K@120Hz (1075.8 MHz) does not.
+		expect_u("non-DSC HBR3 displayModeCount publishes 2 SDR + 1 reachable HDR10 sibling",
+		         static_cast<uint32_t>(displayModeCount(tbl)), 3u);
+		int32_t ids[8] {};
+		const size_t nIds = copyDisplayModeIds(tbl, ids, 8u);
+		expect_u("non-DSC HBR3 copyDisplayModeIds count matches displayModeCount",
+		         static_cast<uint32_t>(nIds), 3u);
+		expect(modeForId(tbl, static_cast<int32_t>(builtinHdr10SiblingId(1u)), nullptr) &&
+		       modeIsHdr10(tbl, static_cast<int32_t>(builtinHdr10SiblingId(1u))),
+		       "4K@60Hz built-in HDR10 sibling remains reachable under HBR3 10bpc cap");
+		expect(!modeForId(tbl, static_cast<int32_t>(builtinHdr10SiblingId(2u)), nullptr) &&
+		       !modeIsHdr10(tbl, static_cast<int32_t>(builtinHdr10SiblingId(2u))),
+		       "4K@120Hz built-in HDR10 sibling is pruned when pixel clock exceeds non-DSC 10bpc cap");
+		BuiltinTimingWireInfo sdr120Wire {};
+		expect(builtinTimingWireInfoForMode(tbl, 2, 10u, 8u, 10u, true, true, &sdr120Wire) &&
+		       sdr120Wire.numLinks == 2u && sdr120Wire.color.dynamicRange == 0x0001u,
+		       "4K@120Hz SDR base mode retains numLinks=2 and SDR wire color info");
+
+		DetailedTimingValidationCaps vcaps {};
+		vcaps.maxPixelClockHz        = 1076769690ULL;
+		vcaps.maxApertureBytes       = 256ULL << 20;
+		vcaps.consoleWidth           = 3840u;
+		vcaps.consoleHeight          = 2160u;
+		vcaps.consoleRowBytes        = 3840u * 4u;
+		vcaps.supportedPixelEncoding = 0x0001u;
+		vcaps.supportedBpc           = 0x0002u | 0x0004u;
+		vcaps.supportedColorimetry   = kRangeColorimetrySdrBase | 0x0100u;
+		vcaps.supportedDynamicRange  = 0x0001u | 0x0002u;
+		vcaps.allow30Bit             = true;
+		vcaps.dscSupported           = false;
+		vcaps.allowScaledModes       = true;
+		vcaps.maxNonDscBandwidthBps  = kHbr3BwBps;
+
+		DetailedTimingCandidate c120 {};
+		c120.modeId                = 0x80003129u;
+		c120.horizontalScaled      = 5120u;
+		c120.verticalScaled        = 2880u;
+		c120.pixelClockHz          = k4k120ClkHz;
+		c120.hActive               = 3840u; c120.hBlank = 160u; c120.hSyncOffset = 48u; c120.hSyncWidth = 32u;
+		c120.vActive               = 2160u; c120.vBlank = 82u;  c120.vSyncOffset = 3u;  c120.vSyncWidth = 5u;
+		c120.hSyncConfig           = 1u;    c120.vSyncConfig = 0u;
+		c120.pixelEncoding         = 0x0001u;
+		c120.bitsPerColorComponent = 0x0004u;
+		c120.colorimetry           = 0x0100u;
+		c120.dynamicRange          = 0x0002u;
+
+		InstalledMode outIm {};
+		expect(!validateDetailedTimingCandidate(c120, vcaps, &outIm),
+		       "non-DSC HBR3 rejects 4K@120Hz 10bpc HDR10 (32.27 Gbps > 25.92 Gbps)");
+
+		DetailedTimingCandidate c120Sdr = c120;
+		c120Sdr.dynamicRange = 0x0001u;
+		c120Sdr.colorimetry  = 0x0001u;
+		expect(validateDetailedTimingCandidate(c120Sdr, vcaps, &outIm) && !outIm.isHdr10(),
+		       "non-DSC HBR3 still accepts 4K@120Hz SDR (25.82 Gbps <= 25.92 Gbps)");
+
+		DetailedTimingCandidate c60Hdr = c120;
+		c60Hdr.modeId       = 0x80003141u;
+		c60Hdr.pixelClockHz = k4k60ClkHz;
+		expect(validateDetailedTimingCandidate(c60Hdr, vcaps, &outIm) && outIm.isHdr10(),
+		       "non-DSC HBR3 accepts 4K@60Hz 10bpc HDR10 (16.00 Gbps <= 25.92 Gbps)");
+
+		vcaps.dscSupported = true;
+		expect(validateDetailedTimingCandidate(c120, vcaps, &outIm) && outIm.isHdr10(),
+		       "DSC-capable link preserves 4K@120Hz 10bpc HDR10 validation");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

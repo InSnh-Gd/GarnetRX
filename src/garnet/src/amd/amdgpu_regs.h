@@ -16,6 +16,9 @@
 
 #include "amdgpu_ip.h"
 #include "amdgpu_asic.h"
+#ifdef KERNEL
+#include "amdgpu_log.h"
+#endif
 #include "garnet_pcie_linkloss_pure.h"
 #include "ipdiscovery.hpp"
 
@@ -152,10 +155,22 @@ static inline garnet_pcie::PciProbeResult pcie_read_pci_viddid(const DeviceConte
 
 static inline bool pcie_check_mmio_val(const DeviceContext &ctx, uint32_t polledReg,
                                        uint32_t observedVal) {
-    return garnet_pcie::confirm_link_lost(
+    const bool wasLost = pcie_link_lost(ctx);
+    const bool lost = garnet_pcie::confirm_link_lost(
         ctx.linkLoss, polledReg, observedVal, ctx.pciDeviceId,
         [&]() { return pcie_read_confirm_raw(ctx); },
         [&]() { return pcie_read_pci_viddid(ctx); });
+#ifdef KERNEL
+    if (__builtin_expect(!wasLost && lost, 0)) {
+        AMDGPU_LOG("pcie", "link-loss LATCHED reg=%#x observed=%#x confirm(%#x)=%#x pciVidDid=%#x",
+                   polledReg, observedVal, pcie_confirm_reg_of(ctx),
+                   __atomic_load_n(&ctx.linkLoss.lastConfirmVal, __ATOMIC_RELAXED),
+                   __atomic_load_n(&ctx.linkLoss.lastPciVidDid, __ATOMIC_RELAXED));
+    }
+#else
+    (void)wasLost;
+#endif
+    return lost;
 }
 
 // Live link verification for clean init / S3 resume re-probe.
@@ -177,6 +192,10 @@ static inline bool pcie_poll_link_lost(const DeviceContext &ctx) {
     const auto pci = pcie_read_pci_viddid(ctx);
     if (pci.available && !garnet_pcie::pci_viddid_valid(pci.vidDid, ctx.pciDeviceId)) {
         ctx.linkLoss.latch(confirmReg, garnet_pcie::kMmioAllOnes, pci.vidDid);
+#ifdef KERNEL
+        AMDGPU_LOG("pcie", "link-loss LATCHED (unmapped confirmReg=%#x) pciVidDid=%#x",
+                   confirmReg, pci.vidDid);
+#endif
         return true;
     }
     return false;

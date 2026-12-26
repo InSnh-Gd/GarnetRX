@@ -1275,6 +1275,54 @@ void test_secondary_plane_cm_identity_init_and_fail_closed() {
 	}
 }
 
+void test_secondary_aperture_hidpi_sizing_and_asymmetric_buffers() {
+	using namespace rdna4secplane;
+
+	constexpr uint64_t kFullBar = 16ULL << 30;
+	constexpr uint64_t kSmallBar = 256ULL << 20;
+	constexpr uint64_t k4kRaw = 3840ULL * 4ULL * 2160ULL; // 33,177,600 B
+	constexpr uint64_t k5kScaledOn4k = 20480ULL * 2160ULL; // 44,236,800 B (5120x2880 HiDPI)
+	constexpr uint64_t k8kScaledOn4k = 30720ULL * 2160ULL; // 66,355,200 B (7680x4320 HiDPI)
+
+	const uint64_t full4k = secondary_aperture_alloc_bytes(k4kRaw, 2160u, kFullBar);
+	expect(full4k >= kFullBarMinApertureBytes && full4k >= k5kScaledOn4k &&
+	       full4k >= k8kScaledOn4k && (full4k & (kBufferAlignBytes - 1ULL)) == 0ULL,
+	       "Full-BAR 4K secondary aperture covers 5120x2880 and 7680x4320 HiDPI planes");
+
+	const uint64_t full1080 = secondary_aperture_alloc_bytes(1920ULL * 4ULL * 1080ULL, 1080u, kFullBar);
+	expect(full1080 == kFullBarMinApertureBytes,
+	       "Full-BAR 1080p secondary aperture floors at 64 MiB for direct 4K HiDPI upgrades");
+
+	const uint64_t full5k = secondary_aperture_alloc_bytes(5120ULL * 4ULL * 2880ULL, 2880u, kFullBar);
+	expect(full5k >= 30720ULL * 2880ULL && full5k <= kMaxFrameBytes &&
+	       (full5k & (kBufferAlignBytes - 1ULL)) == 0ULL,
+	       "Full-BAR 5K secondary aperture covers 7680x4320 HiDPI on 2880 physical lines");
+
+	const uint64_t small4k = secondary_aperture_alloc_bytes(k4kRaw, 2160u, kSmallBar);
+	const uint64_t raw4kAligned = (k4kRaw + (kBufferAlignBytes - 1ULL)) & ~(kBufferAlignBytes - 1ULL);
+	expect(small4k == raw4kAligned,
+	       "Small-BAR 4K secondary aperture stays bounded to aligned raw physical frame");
+
+	// Asymmetric allocA (64 MiB aperture) + allocB (aligned physical frame) validates cleanly.
+	BufferLayout b {};
+	b.vramMcBase = 0x8000000000ULL;
+	b.bar0LimitBytes = kFullBar;
+	b.frameBytes = full4k;
+	b.frameBytesB = raw4kAligned;
+	b.mcA = b.vramMcBase + (128ULL << 20);
+	b.mcB = b.mcA + full4k; // Immediately adjacent to allocA; overlap check uses exact A/B sizes.
+	expect(validate_secondary_buffers(b) == Status::Ok,
+	       "asymmetric allocA/allocB secondary buffers validate without false overlap");
+
+	MockPlaneHw mock;
+	mock.init(1u, 1u);
+	BringupConfig cfg = makeValidConfig(1u, 1u);
+	cfg.buffers.frameBytes = full4k;
+	cfg.buffers.frameBytesB = 4096ULL; // Too small for 1920x1080 physical scanout
+	expect(bringup_secondary_plane(mock.hw(), cfg).status == Status::InvalidArgs && mock.writes.empty(),
+	       "undersized allocB frameBytesB rejected fail-closed before MMIO");
+}
+
 } // namespace
 
 int main() {
@@ -1289,6 +1337,7 @@ int main() {
 	test_dml21_and_fallback_across_profiles();
 	test_secondary_odm_2to1_bringup_blank_and_rollback();
 	test_secondary_plane_cm_identity_init_and_fail_closed();
+	test_secondary_aperture_hidpi_sizing_and_asymmetric_buffers();
 	std::printf("dcn_secondary_plane_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

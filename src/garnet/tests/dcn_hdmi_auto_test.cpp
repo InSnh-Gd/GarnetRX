@@ -3060,6 +3060,145 @@ void test_darkwake_primary_exclusion_and_dpms_deferral() {
 	}
 }
 
+void test_secondary_dp_ext_link_rate_hbr3() {
+	using namespace rdna4hdmiauto;
+
+	// 1. effectiveMax8b10bRate / effectiveMaxLanes honor DPCD extended caps (0x2201/0x2202)
+	//    while guarding 0xFF garbage bytes and LTTPR lane limits.
+	rdna4aux::DpcdCaps dpcd {};
+	dpcd.valid = true;
+	dpcd.maxLinkRate = 0x14u;     // HBR2 in base DPCD 0x0001
+	dpcd.maxLaneCount = 4u;
+	dpcd.extMaxLinkRate = 0x1eu;  // HBR3 in extended DPCD 0x2201 (e.g. DP 1.4 4K@120+ monitors)
+	dpcd.extMaxLaneCount = 4u;
+	expect(rdna4modeset::effectiveMax8b10bRate(dpcd) == 0x1eu &&
+	       rdna4modeset::effectiveMaxLanes(dpcd) == 4u,
+	       "effectiveMax8b10bRate upgrades HBR2 base DPCD to HBR3 via extMaxLinkRate");
+
+	rdna4aux::DpcdCaps badExt = dpcd;
+	badExt.extMaxLinkRate = 0xffu;
+	badExt.extMaxLaneCount = 0xffu;
+	expect(rdna4modeset::effectiveMax8b10bRate(badExt) == 0x14u &&
+	       rdna4modeset::effectiveMaxLanes(badExt) == 4u,
+	       "effectiveMax8b10bRate/Lanes ignore 0xFF garbage extended DPCD bytes");
+
+	rdna4aux::DpcdCaps lttpr = dpcd;
+	lttpr.lttprPresent = true;
+	lttpr.lttprMaxLaneCount = 2u;
+	expect(rdna4modeset::effectiveMaxLanes(lttpr) == 2u,
+	       "effectiveMaxLanes clamps to LTTPR max lane count when present");
+
+	// 2. Build a 2-block EDID: Block 0 DTD1 (non-preferred) has 4K@60Hz (533.25 MHz),
+	//    Block 1 DisplayID 2.0 Type VII has 5K@60Hz (5120x2880@60Hz, 940 MHz — fits HBR3 8bpc,
+	//    exceeds HBR2). Also test a DisplayID-only 4K@120Hz (1075.8 MHz) EDID directly.
+	auto fixCsum = [](uint8_t blk[128]) {
+		uint8_t s = 0u;
+		for (size_t i = 0u; i < 127u; ++i) s = static_cast<uint8_t>(s + blk[i]);
+		blk[127] = static_cast<uint8_t>(0u - s);
+	};
+	auto fillDisplayIdType7 = [&](uint8_t b1[128], uint32_t pclkKhz,
+	                              uint16_t w, uint16_t hbIn, uint16_t hsoIn, uint16_t hswIn,
+	                              uint16_t h, uint16_t vbIn, uint16_t vsoIn, uint16_t vswIn) {
+		memset(b1, 0, 128u);
+		b1[0] = 0x70u; // DisplayID extension tag
+		b1[1] = 0x20u; // DisplayID v2.0
+		b1[2] = 23u;   // section bytes: 3-byte Type VII header + 20-byte timing descriptor
+		b1[3] = 0x00u;
+		b1[4] = 0x00u;
+		b1[5] = 0x22u; b1[6] = 0x00u; b1[7] = 20u;
+		const uint32_t pclkEnc = pclkKhz - 1u;
+		uint8_t *t7 = b1 + 8u;
+		t7[0] = static_cast<uint8_t>(pclkEnc & 0xFFu);
+		t7[1] = static_cast<uint8_t>((pclkEnc >> 8) & 0xFFu);
+		t7[2] = static_cast<uint8_t>((pclkEnc >> 16) & 0xFFu);
+		t7[3] = 0x00u;
+		const uint16_t ha = w - 1u, hb = hbIn - 1u, hso = hsoIn - 1u, hsw = hswIn - 1u;
+		const uint16_t va = h - 1u, vb = vbIn - 1u, vso = vsoIn - 1u, vsw = vswIn - 1u;
+		t7[4]  = static_cast<uint8_t>(ha & 0xFFu);  t7[5]  = static_cast<uint8_t>(ha >> 8);
+		t7[6]  = static_cast<uint8_t>(hb & 0xFFu);  t7[7]  = static_cast<uint8_t>(hb >> 8);
+		t7[8]  = static_cast<uint8_t>(hso & 0xFFu); t7[9]  = static_cast<uint8_t>((hso >> 8) | 0x80u);
+		t7[10] = static_cast<uint8_t>(hsw & 0xFFu); t7[11] = static_cast<uint8_t>(hsw >> 8);
+		t7[12] = static_cast<uint8_t>(va & 0xFFu);  t7[13] = static_cast<uint8_t>(va >> 8);
+		t7[14] = static_cast<uint8_t>(vb & 0xFFu);  t7[15] = static_cast<uint8_t>(vb >> 8);
+		t7[16] = static_cast<uint8_t>(vso & 0xFFu); t7[17] = static_cast<uint8_t>(vso >> 8);
+		t7[18] = static_cast<uint8_t>(vsw & 0xFFu); t7[19] = static_cast<uint8_t>(vsw >> 8);
+		uint8_t dsum = 0u;
+		for (size_t i = 1u; i < 28u; ++i) dsum = static_cast<uint8_t>(dsum + b1[i]);
+		b1[28] = static_cast<uint8_t>(0u - dsum);
+		fixCsum(b1);
+	};
+
+	uint8_t edid[256] {};
+	edid[0] = 0x00u; edid[1] = 0xFFu; edid[2] = 0xFFu; edid[3] = 0xFFu;
+	edid[4] = 0xFFu; edid[5] = 0xFFu; edid[6] = 0xFFu; edid[7] = 0x00u;
+	edid[18] = 1u; edid[19] = 4u; edid[20] = 0xA5u;
+	// DTD1 (offset 72, non-preferred): 3840x2160@60Hz CVT-RB2 (533.25 MHz)
+	uint8_t *d = edid + 72u;
+	d[0] = 0x4Du; d[1] = 0xD0u;
+	d[2] = static_cast<uint8_t>(3840u & 0xFFu);
+	d[3] = static_cast<uint8_t>(160u & 0xFFu);
+	d[4] = static_cast<uint8_t>(((3840u >> 8) << 4) | (160u >> 8));
+	d[5] = static_cast<uint8_t>(2160u & 0xFFu);
+	d[6] = static_cast<uint8_t>(62u & 0xFFu);
+	d[7] = static_cast<uint8_t>(((2160u >> 8) << 4) | (62u >> 8));
+	d[8] = 48u; d[9] = 32u; d[10] = (3u << 4) | 5u; d[11] = 0u;
+	d[17] = 0x1Au;
+	edid[126] = 1u;
+	fixCsum(edid);
+	fillDisplayIdType7(edid + 128u, 940000u, 5120u, 160u, 48u, 32u, 2880u, 82u, 3u, 5u);
+
+	const HdmiNegotiatedMode hbr3Sel = probe_and_select_dp_mode(edid, sizeof(edid), dpcd, 8100u);
+	expect(hbr3Sel.ok && hbr3Sel.dpLinkRate == 0x1eu && hbr3Sel.dpLanes == 4u &&
+	       hbr3Sel.timing.width == 5120u && hbr3Sel.timing.height == 2880u,
+	       "probe_and_select_dp_mode uses extMaxLinkRate=HBR3 to select >HBR2 5K@60Hz mode");
+
+	SecondaryFallbackLadder ladder {};
+	build_dp_fallback_ladder_into(edid, sizeof(edid), dpcd, 8100u, &ladder);
+	expect(ladder.count >= 2u && ladder.modes[0].dpLinkRate == 0x1eu &&
+	       ladder.modes[0].timing.width == 5120u &&
+	       ladder.modes[1].dpLinkRate == 0x14u &&
+	       ladder.modes[1].timing.width == 3840u,
+	       "build_dp_fallback_ladder_into starts at HBR3 5K@60Hz and steps down to HBR2 4K@60Hz");
+
+	// Without extMaxLinkRate, HBR2-only sink still caps cleanly at 4K@60Hz on HBR2.
+	rdna4aux::DpcdCaps hbr2Only = dpcd;
+	hbr2Only.extMaxLinkRate = 0u;
+	const HdmiNegotiatedMode hbr2Sel = probe_and_select_dp_mode(edid, sizeof(edid), hbr2Only, 8100u);
+	expect(hbr2Sel.ok && hbr2Sel.dpLinkRate == 0x14u && hbr2Sel.timing.width == 3840u &&
+	       ((hbr2Sel.timing.refreshMilliHz() + 500u) / 1000u) == 60u,
+	       "HBR2-only DP sink stays capped at 4K@60Hz");
+
+	// 3. DisplayID 4K@120Hz (1,075.8 MHz) fits HBR3 via extMaxLinkRate and is rejected on HBR2-only.
+	uint8_t edid120[256] {};
+	edid120[0] = 0x00u; edid120[1] = 0xFFu; edid120[2] = 0xFFu; edid120[3] = 0xFFu;
+	edid120[4] = 0xFFu; edid120[5] = 0xFFu; edid120[6] = 0xFFu; edid120[7] = 0x00u;
+	edid120[18] = 1u; edid120[19] = 4u; edid120[20] = 0xA5u;
+	edid120[126] = 1u;
+	fixCsum(edid120);
+	fillDisplayIdType7(edid120 + 128u, 1075800u, 3840u, 160u, 48u, 32u, 2160u, 82u, 3u, 5u);
+	const HdmiNegotiatedMode hbr3_4k120 = probe_and_select_dp_mode(edid120, sizeof(edid120), dpcd, 8100u);
+	expect(hbr3_4k120.ok && hbr3_4k120.dpLinkRate == 0x1eu &&
+	       hbr3_4k120.timing.width == 3840u &&
+	       ((hbr3_4k120.timing.refreshMilliHz() + 500u) / 1000u) == 120u,
+	       "probe_and_select_dp_mode admits 4K@120Hz SDR over HBR3 extMaxLinkRate");
+	const HdmiNegotiatedMode hbr2_4k120 = probe_and_select_dp_mode(edid120, sizeof(edid120), hbr2Only, 8100u);
+	expect(!hbr2_4k120.ok && hbr2_4k120.reason == Reason::NoSafeMode,
+	       "HBR2-only sink rejects 4K@120Hz SDR that requires HBR3");
+
+	// Single-head SW_LINEAR -> non-DCC SW_64KB_2D skips shrinking live DET (e.g. 20 -> 4)
+	// while HUBP is still scanning SW_LINEAR; multi-head, DCC, and DET growth still rebalance.
+	expect(should_skip_linear_to_tiled_det_shrink(1u, true, 0u, 3u, false, 20u, 4u),
+	       "single-head SW_LINEAR -> non-DCC SW_64KB_2D keeps larger live DET instead of shrinking");
+	expect(!should_skip_linear_to_tiled_det_shrink(1u, true, 0u, 3u, true, 20u, 4u),
+	       "Inline DCC still rebalances CRB/COMPBUF before tiled DCC flip");
+	expect(!should_skip_linear_to_tiled_det_shrink(2u, true, 0u, 3u, false, 12u, 4u),
+	       "multi-head surface transitions still rebalance shared CRB/DET");
+	expect(!should_skip_linear_to_tiled_det_shrink(1u, true, 0u, 3u, false, 3u, 4u),
+	       "single-head still grows DET when live DET is smaller than solved DET");
+	expect(!should_skip_linear_to_tiled_det_shrink(1u, true, 3u, 3u, false, 20u, 4u),
+	       "already-tiled HUBP is not treated as SW_LINEAR -> SW_64KB_2D");
+}
+
 } // namespace
 
 int main() {
@@ -3078,6 +3217,7 @@ int main() {
 	test_secondary_scanout_lit_dpms_and_runpm();
 	test_secondary_same_timing_fmt_and_dp_hdr_exit_hold();
 	test_darkwake_primary_exclusion_and_dpms_deferral();
+	test_secondary_dp_ext_link_rate_hbr3();
 	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }
