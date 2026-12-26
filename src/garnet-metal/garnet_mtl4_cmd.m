@@ -530,15 +530,8 @@ API_AVAILABLE(macos(26.0))
             for (uint32_t i = 0u; i < n; ++i) {
                 if (!rdna4mtl4_ext_wait_add(outWaits, sems[i], vals[i], stages[i], false)) {
                     if (RDNA4R.ok && RDNA4R.coreDev.vk.wait_semaphores) {
-                        VkSemaphoreWaitInfo wi = {
-                            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                            .semaphoreCount = 1u,
-                            .pSemaphores = &sems[i],
-                            .pValues = &vals[i],
-                        };
-                        const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
-                        VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
-                        if (wr == VK_ERROR_DEVICE_LOST) return wr;
+                        VkResult wr = rdna4_wait_timelines(1u, &sems[i], &vals[i]);
+                        if (wr == VK_ERROR_DEVICE_LOST || (wr != VK_SUCCESS && !rdna4_is_ws())) return wr;
                     }
                 }
             }
@@ -923,7 +916,7 @@ GARNET_INTERNAL NSArray *rdna4_mtl4_queue_residency_snapshots(id device) {
 
 static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> *waits, _Atomic int *queueFault) {
     if (!waits.count) return VK_SUCCESS;
-    const uint64_t deadline = rdna4_now() + UINT64_C(60000000000);
+    const uint64_t deadline = rdna4_now() + GM_TL_WAIT_STALL_NS;
     useconds_t delayUs = 100;
     for (;;) {
         VkResult fault = (VkResult)atomic_load(queueFault);
@@ -974,7 +967,7 @@ static uint32_t rdna4_mtl4_validate_drawable(id<MTLDrawable> _Nullable drawable,
 
 static VkResult rdna4_mtl4_wait_surface(uint32_t surfaceID, uint64_t targetSeq, _Atomic int *queueFault) {
     if (!surfaceID || !targetSeq) return VK_SUCCESS;
-    const uint64_t deadline = rdna4_now() + UINT64_C(60000000000);
+    const uint64_t deadline = rdna4_now() + GM_TL_WAIT_STALL_NS;
     pthread_mutex_lock(&rdna4_mtl4_surfaces_lock);
     VkResult result = VK_SUCCESS;
     for (;;) {
@@ -1366,15 +1359,11 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
                                                         extWaits.vals[ew], extWaits.stages[ew],
                                                         isComp ? true : false)) {
                                 if (RDNA4R.coreDev.vk.wait_semaphores) {
-                                    VkSemaphoreWaitInfo wi = {
-                                        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                                        .semaphoreCount = 1u,
-                                        .pSemaphores = &extWaits.sems[ew],
-                                        .pValues = &extWaits.vals[ew],
-                                    };
-                                    const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
-                                    VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
-                                    if (wr == VK_ERROR_DEVICE_LOST) { result = wr; break; }
+                                    VkResult wr = rdna4_wait_timelines(1u, &extWaits.sems[ew], &extWaits.vals[ew]);
+                                    if (wr == VK_ERROR_DEVICE_LOST || (wr != VK_SUCCESS && !rdna4_is_ws())) {
+                                        result = wr;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1464,10 +1453,13 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
                 double times[2] = {0};
                 uint64_t retiredHost = 0;
                 if (retired == VK_SUCCESS) {
-                    const uint64_t retireWaitNs = rdna4_is_ws()
-                        ? GM_AZERO_DRAIN_BUDGET_WS_NS
-                        : UINT64_C(30000000000);
-                    retired = vkWaitForFences(RDNA4R.dev, 1, &fence, VK_TRUE, retireWaitNs);
+                    const BOOL isWs = rdna4_is_ws();
+                    const uint64_t sliceNs = isWs ? GM_AZERO_DRAIN_BUDGET_WS_NS : GM_TL_WAIT_SLICE_NS;
+                    gm_tl_stall_t stall = {0};
+                    do {
+                        retired = gm_vk_is_quarantined(&RDNA4R.coreDev) ? VK_ERROR_DEVICE_LOST
+                            : vkWaitForFences(RDNA4R.dev, 1, &fence, VK_TRUE, sliceNs);
+                    } while (retired == VK_TIMEOUT && gm_tl_keep_waiting(&stall, isWs, 0u, sliceNs));
                     if (retired == VK_SUCCESS) retiredHost = rdna4_now();
                 }
                 if (retired == VK_SUCCESS && timing.queries) rdna4_mtl4_resolve_timing(timing, earliest, retiredHost, times);

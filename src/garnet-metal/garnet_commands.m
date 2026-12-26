@@ -1379,6 +1379,8 @@ static void gm_init_no_tl_batch(void) {
     if (!startWaiter) return;
 
     dispatch_async(gm_tl_waiter_dispatch_queue(), ^{
+        VkSemaphore stallSem = VK_NULL_HANDLE;
+        gm_tl_stall_t stall = {0};
         for (;;) {
             @autoreleasepool {
                 VkSemaphore headSem = VK_NULL_HANDLE;
@@ -1431,6 +1433,24 @@ static void gm_init_no_tl_batch(void) {
                 if (r == VK_SUCCESS && curVal < headVal) {
                     /* Treat SUCCESS without counter progress as timeout instead of faking completion. */
                     r = VK_TIMEOUT;
+                }
+                bool hung = false, poisoned = false;
+                if (r == VK_TIMEOUT && RDNA4R.seqnoPage.attached &&
+                    gm_seqno_page_is_faulted(&RDNA4R.seqnoPage, &hung, &poisoned) && hung) {
+                    r = VK_ERROR_DEVICE_LOST;
+                    rdna4_quarantine(self, r);
+                }
+                if (headSem != stallSem) {
+                    stallSem = headSem;
+                    stall = (gm_tl_stall_t){0};
+                }
+                if (r == VK_SUCCESS) {
+                    stall = (gm_tl_stall_t){.progress = curVal};
+                } else if (r == VK_TIMEOUT &&
+                           gm_tl_keep_waiting(&stall, rdna4_is_ws(), curVal,
+                                              gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false))) {
+                    /* Long work is not failed work. Complete what has finished and wait again. */
+                    r = VK_SUCCESS;
                 }
 
                 NSMutableArray<RDNA4TimelineWaitEntry *> *ready = [NSMutableArray array];

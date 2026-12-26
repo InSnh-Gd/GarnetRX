@@ -41,6 +41,7 @@ CORE_TESTS := \
   test-core-shader-cache \
   test-core-surface-display \
   test-core-timeline-sync \
+  test-core-timeline-wait \
   test-core-vk-device
 
 NOARG_TESTS := \

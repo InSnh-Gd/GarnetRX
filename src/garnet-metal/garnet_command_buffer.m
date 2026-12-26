@@ -1382,20 +1382,15 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
         _core.ext_wait_count = 0u;
         return YES;
     }
-    VkSemaphoreWaitInfo wi = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-        .semaphoreCount = _core.ext_wait_count,
-        .pSemaphores = _core.ext_wait_sems,
-        .pValues = _core.ext_wait_vals,
-    };
-    const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
-    VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
+    const BOOL isWs = rdna4_is_ws();
+    VkResult wr = rdna4_wait_timelines(_core.ext_wait_count, _core.ext_wait_sems, _core.ext_wait_vals);
     _core.ext_wait_count = 0u;
     if (wr == VK_ERROR_DEVICE_LOST) {
         rdna4_quarantine(self, wr);
         return NO;
     }
-    return YES;
+    // WindowServer shows a late frame rather than none. An app must not read half-written data.
+    return wr == VK_SUCCESS || isWs;
 }
 
 - (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex skipIoAccelPageon:(BOOL)skipPageon forWrite:(BOOL)forWrite {
@@ -1565,15 +1560,10 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     if (gm_cb_add_ext_timeline_wait(&_core, sem, val, stage)) return;
     /* Overflow past GM_CB_MAX_EXT_WAITS (5): fail closed with synchronous wait. */
     if (RDNA4R.ok && RDNA4R.coreDev.vk.wait_semaphores) {
-        VkSemaphoreWaitInfo wi = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1u,
-            .pSemaphores = &sem,
-            .pValues = &val,
-        };
-        const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
-        VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
+        VkResult wr = rdna4_wait_timelines(1u, &sem, &val);
         if (wr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, wr);
+        else if (wr != VK_SUCCESS && !rdna4_is_ws())
+            [self rdna4Fail:rdna4_err(52, @"timed out waiting for an external timeline")];
     }
 }
 
@@ -1979,15 +1969,8 @@ static void gm_cb_open_enqueue_gate_locked(RDNA4CommandBuffer *cb) {
                 return NO;
             }
         }
-        VkSemaphoreWaitInfo wi = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1u,
-            .pSemaphores = &sem,
-            .pValues = &sigVal,
-        };
         /* Bound timeline waits so WindowServer never stalls until userspace watchdog kill. */
-        const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
-        VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
+        VkResult wr = rdna4_wait_timelines(1u, &sem, &sigVal);
         if (wr == VK_ERROR_DEVICE_LOST) {
             rdna4_quarantine(self, wr);
         } else if (wr == VK_TIMEOUT) {
@@ -3735,16 +3718,24 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 [self rdna4FenceIOAccelWriteTargetsBeforeSubmit];
             }
             if (_core.ext_wait_count > 0u && RDNA4R.coreDev.vk.wait_semaphores) {
-                VkSemaphoreWaitInfo ewi = {
-                    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                    .semaphoreCount = _core.ext_wait_count,
-                    .pSemaphores = _core.ext_wait_sems,
-                    .pValues = _core.ext_wait_vals,
-                };
-                const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
-                VkResult ewr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &ewi, waitNs);
+                VkResult ewr = rdna4_wait_timelines(_core.ext_wait_count, _core.ext_wait_sems, _core.ext_wait_vals);
                 if (ewr == VK_SUCCESS) _core.ext_wait_count = 0u;
                 else if (ewr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, ewr);
+                else if (!rdna4_is_ws()) {
+                    // The producer has not finished; submitting now would read half-written data.
+                    if (heldManagedSubmitMu) {
+                        (void)gm_cmd_sched_rollback_managed_uploads(&_q->_sched, &_core, &upRb);
+                        pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                        atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                    } else {
+                        gm_managed_upload_rollback_destroy(&upRb);
+                    }
+                    [self rdna4Fail:rdna4_err(52, @"timed out waiting for an external timeline")];
+                    rdna4_event_fail_signals(_pendingEventSignals);
+                    gm_cb_signal_available(self);
+                    if (err) *err = _encErr;
+                    return NO;
+                }
             }
             VkSemaphore azSem = VK_NULL_HANDLE;
             uint64_t azVal = 0ull;
