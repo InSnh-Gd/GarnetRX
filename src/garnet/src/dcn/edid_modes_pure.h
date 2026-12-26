@@ -600,9 +600,13 @@ inline DetailedTiming makeCvtRbTiming(uint32_t width, uint32_t height, uint32_t 
     const uint32_t hSyncOff = rb1 ? 48u : 8u;
     const uint32_t hSyncW = 32u;
     const uint32_t hTotal = width + hBlank;
-    const uint32_t vFront = 3u;
-    uint32_t vSync = 8u;
-    if (width * 3u == height * 4u) vSync = 4u;       // 4:3
+    // RB1 fixes the front porch and codes the aspect ratio in the sync width. RB2 fixes the sync
+    // width and back porch, and the front porch takes the rest of the blanking.
+    constexpr uint32_t kRb2VBackPorch = 6u;
+    uint32_t vFront = rb1 ? 3u : 1u;
+    uint32_t vSync = 10u; // RB1, no listed aspect ratio
+    if (!rb1) vSync = 8u;
+    else if (width * 3u == height * 4u) vSync = 4u;  // 4:3
     else if (width * 9u == height * 16u) vSync = 5u; // 16:9
     else if (width * 10u == height * 16u) vSync = 6u;// 16:10
     else if (width * 4u == height * 5u || width * 9u == height * 15u) vSync = 7u; // 5:4 / 15:9
@@ -631,6 +635,7 @@ inline DetailedTiming makeCvtRbTiming(uint32_t width, uint32_t height, uint32_t 
             vBlank = static_cast<uint32_t>(compactVb);
         }
     }
+    if (!rb1) vFront = vBlank - vSync - kRb2VBackPorch;
     const uint64_t vTotal = static_cast<uint64_t>(height) + vBlank;
     t.width = width;
     t.height = height;
@@ -666,14 +671,18 @@ inline bool dmtTiming(uint16_t dmtId, DetailedTiming &out) {
         { 0x09u,  800u,  600u, 256u,  40u, 128u,  28u,  1u, 4u,  40000u, 3u }, // 800x600@60
         { 0x10u, 1024u,  768u, 320u,  24u, 136u,  38u,  3u, 6u,  65000u, 0u }, // 1024x768@60
         { 0x23u, 1280u, 1024u, 408u,  48u, 112u,  42u,  1u, 3u, 108000u, 3u }, // 1280x1024@60
+        { 0x39u, 1680u, 1050u, 160u,  48u,  32u,  30u,  3u, 6u, 119000u, 1u }, // 1680x1050@60 RB
         { 0x3au, 1680u, 1050u, 560u, 104u, 176u,  39u,  3u, 6u, 146250u, 2u }, // 1680x1050@60
-        { 0x45u, 1920u, 1200u, 160u,  48u,  32u,  35u,  3u, 6u, 154000u, 1u }, // 1920x1200@60 RB
+        { 0x44u, 1920u, 1200u, 160u,  48u,  32u,  35u,  3u, 6u, 154000u, 1u }, // 1920x1200@60 RB
+        { 0x45u, 1920u, 1200u, 672u, 136u, 200u,  45u,  3u, 6u, 193250u, 2u }, // 1920x1200@60
         { 0x52u, 1920u, 1080u, 280u,  88u,  44u,  45u,  4u, 5u, 148500u, 3u }, // 1920x1080@60
         { 0x53u, 1600u,  900u, 200u,  24u,  80u, 100u,  1u, 3u, 108000u, 3u }, // 1600x900@60
         { 0x55u, 1280u,  720u, 370u, 110u,  40u,  30u,  5u, 5u,  74250u, 3u }, // 1280x720@60
         { 0x56u, 1366u,  768u, 134u,  14u,  56u,  32u,  1u, 3u,  72000u, 3u }, // 1366x768@60
-        { 0x4du, 2560u, 1600u, 160u,  48u,  32u,  46u,  3u, 6u, 268500u, 1u }, // 2560x1600@60 RB
-        { 0x58u, 2560u, 1440u, 160u,  48u,  32u,  41u,  3u, 5u, 241500u, 1u }, // 2560x1440@60 RB
+        { 0x4cu, 2560u, 1600u, 160u,  48u,  32u,  46u,  3u, 6u, 268500u, 1u }, // 2560x1600@60 RB
+        { 0x4du, 2560u, 1600u, 944u, 192u, 280u,  58u,  3u, 6u, 348500u, 2u }, // 2560x1600@60
+        { 0x57u, 4096u, 2160u,  80u,   8u,  32u,  62u, 48u, 8u, 556744u, 1u }, // 4096x2160@60 RB2
+        { 0x58u, 4096u, 2160u,  80u,   8u,  32u,  62u, 48u, 8u, 556188u, 1u }, // 4096x2160@59.94 RB2
     };
     for (size_t i = 0u; i < sizeof(kDmts) / sizeof(kDmts[0]); ++i) {
         if (kDmts[i].id != dmtId) continue;
