@@ -437,6 +437,17 @@ static void test_cross_queue_resource_writer_tracking() {
     assert(needs_core_animation_flush(true, true));
     assert(!needs_core_animation_flush(true, false));
     assert(!needs_core_animation_flush(false, true));
+
+    /* UMQ seqnos are numerically larger because bit 59 is a ring tag. A later
+     * untagged kernel-ring writer must not be discarded by std::max(UMQ, kernel)
+     * or a Managed read can race the render and return a blank icon. */
+    pending.clear();
+    const uint64_t umq = 1ull << 59;
+    track_ticket(pending, {PendingGpuEngine::Gfx, umq | 11ull, 0ull});
+    track_ticket(pending, {PendingGpuEngine::Gfx, 17ull, 0ull});
+    assert(pending.size() == 2u);
+    assert(pending[0].seqno == (umq | 11ull));
+    assert(pending[1].seqno == 17ull);
 }
 
 } // namespace
