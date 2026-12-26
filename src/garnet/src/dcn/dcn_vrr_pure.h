@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "amd/garnet_boot_default_pure.h"
+#include "dcn41_hdmi_frl.h"
 #include "dcn41_modeset.h"
 #include "dp_edid_aux.h"
 #include "edid_modes_pure.h"
@@ -180,6 +181,7 @@ constexpr uint32_t kSeg2Dp0SecCntl1          = 0x2142u; // DP0_DP_SEC_CNTL1 (abs
 constexpr uint32_t kSeg2Dp0SecCntl5          = 0x216cu; // DP0_DP_SEC_CNTL5 (abs 0x562c)
 constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl0  = 0x20a5u; // DIG0_HDMI_GENERIC_PACKET_CONTROL0 (GSP4)
 constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl3  = 0x20abu; // DIG0_HDMI_GENERIC_PACKET_CONTROL3 (GSP4 line)
+constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl4  = 0x20acu; // DIG0_HDMI_GENERIC_PACKET_CONTROL4 (GSP6 line)
 
 // OTG_V_TOTAL_MIN / OTG_V_TOTAL_MAX hardware field width (15-bit, 0-based count: max 32767 -> 32768 lines).
 constexpr uint32_t kOtgVTotalRegMask         = 0x00007fffu;
@@ -209,6 +211,10 @@ constexpr uint32_t kOtgGlobalCtrl2ManualFlowSelMask  = (7u << 16);  // 0x0007000
 constexpr uint32_t kVpgSlotDpFreeSyncSpd     = 2u; // DP AMD FreeSync SPD (GSP2)
 constexpr uint32_t kVpgSlotHdmiFreeSyncSpd   = 4u; // HDMI FreeSync SPD (GENERIC4)
 constexpr uint32_t kVpgSlotDpAdaptiveSync    = 5u; // DP 2.0 Adaptive-Sync SDP (GSP5)
+constexpr uint32_t kVpgSlotHdmiVtem          = 6u; // HDMI Forum VRR metadata on TMDS (GENERIC6)
+// VPG4 slots of the FRL stream encoder; 0, 1, 3 and 4..9 hold AVI, HF-VSIF, HDR and CVTEM.
+constexpr uint32_t kVpg4SlotFreeSyncSpd      = 10u;
+constexpr uint32_t kVpg4SlotVtem             = 12u;
 
 // DP_SEC_CNTL / DP_SEC_CNTL1 / DP_SEC_CNTL5 bits (dcn_4_1_0_sh_mask.h).
 constexpr uint32_t kDpSecStreamEnable        = rdna4modeset::kDpSecStreamEnable; // bit 0
@@ -225,6 +231,11 @@ constexpr uint32_t kHdmiGeneric4Cont         = (1u << 17); // HDMI_GENERIC4_CONT
 constexpr uint32_t kHdmiGeneric4Mask         = kHdmiGeneric4Send | kHdmiGeneric4Cont;
 constexpr uint32_t kHdmiGeneric4LineMask     = 0x0000ffffu; // HDMI_GENERIC4_LINE [15:0]
 constexpr uint32_t kHdmiGeneric4LineNum      = 2u;
+constexpr uint32_t kHdmiGeneric6Send         = (1u << 24); // HDMI_GENERIC6_SEND [24]
+constexpr uint32_t kHdmiGeneric6Cont         = (1u << 25); // HDMI_GENERIC6_CONT [25]
+constexpr uint32_t kHdmiGeneric6Mask         = kHdmiGeneric6Send | kHdmiGeneric6Cont;
+constexpr uint32_t kHdmiGeneric6LineMask     = 0x0000ffffu; // HDMI_GENERIC6_LINE [15:0] in CONTROL4
+constexpr uint32_t kHdmiVrrPacketLine        = 2u;
 
 // DPCD 0x00107 (DOWNSPREAD_CTRL) Adaptive-Sync MSA timing ignore bit.
 constexpr uint32_t kDpcdDownspreadCtrl       = 0x0107u;
@@ -270,6 +281,8 @@ struct VrrTimingBounds {
 	uint32_t achievedMinMilliHz;
 	uint32_t achievedMaxMilliHz;
 	bool lfcEligible;           // effectiveMaxHz >= 2 * effectiveMinHz
+	uint32_t baseVFront;        // VTEM Base_Vfront and Base_Refresh_Rate; both 0 for a CTA VIC,
+	uint32_t baseRefreshHz;     // whose base timing the sink already knows
 };
 
 inline bool vrrRangeSane(uint32_t minHz, uint32_t maxHz) {
@@ -458,6 +471,10 @@ inline VrrTimingBounds computeVrrTimingBounds(const rdna4edidmodes::DetailedTimi
 	out.achievedMinMilliHz = milliHzForVTotal(vTotalMax64);
 	out.achievedMaxMilliHz = milliHzForVTotal(vTotalMin64);
 	out.lfcEligible = (effMaxHz >= effMinHz * 2u);
+	if (rdna4edidmodes::matchCtaVic(timing) == 0u) {
+		out.baseVFront = timing.vSyncOffset;
+		out.baseRefreshHz = nomHz;
+	}
 	return out;
 }
 
@@ -664,6 +681,33 @@ inline bool updateVrrFixedTargetVTotal(const rdna4modeset::Hw &hw, uint32_t otg,
 	return ok;
 }
 
+// Video Timing Extended Metadata packet (HDMI 2.1a 10.10.2): the only way an HDMI Forum VRR sink
+// learns that the frame rate varies. Same content as mod_build_infopacket_vtem().
+inline void packHdmiVtem(const VrrTimingBounds &bounds, uint8_t out[36]) {
+	if (!out) return;
+	memset(out, 0, 36u);
+	out[0] = 0x7fu;       // HB0: Extended Metadata Packet
+	out[1] = 0xc0u;       // HB1: First | Last
+	uint8_t *pb = out + 4u;
+	pb[0] = 0x04u;        // VFR: data belongs to the video format
+	pb[2] = 0x01u;        // Organization_ID: this specification
+	pb[4] = 0x01u;        // Data_Set_Tag: VTEM
+	pb[6] = 0x04u;        // Data_Set_Length
+	pb[7] = 0x01u;        // MD0: VRR_EN, FVA factor 1
+	pb[8] = static_cast<uint8_t>(bounds.baseVFront > 255u ? 255u : bounds.baseVFront);
+	pb[9] = static_cast<uint8_t>((bounds.baseRefreshHz >> 8) & 0x03u);
+	pb[10] = static_cast<uint8_t>(bounds.baseRefreshHz & 0xffu);
+}
+
+// An HDMI output whose OTG feeds the FRL stream encoder; its DIG packet registers are not clocked.
+inline bool hdmiRunsFrl(const rdna4modeset::Hw &hw, const rdna4aux::ActiveOutput &out) {
+	if (out.isDp) return false;
+	if (out.isHpo) return true;
+	const uint32_t ctrl = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Otg0Control + out.otg * kSeg2OtgStride);
+	return ctrl != 0xffffffffu &&
+	       ((ctrl & DCN41_OTG_OUT_MUX_MASK) >> DCN41_OTG_OUT_MUX_SHIFT) == DCN41_OTG_OUT_MUX_HPO;
+}
+
 struct VrrHwResult {
 	bool ok;
 	bool otgProgrammed;
@@ -676,7 +720,8 @@ struct VrrHwResult {
 // Program DCN 4.01 VRR hardware safely:
 //   1. Validate sink capabilities (DP requires DPCD 0x0007[6] and live AUX).
 //   2. Upload spec-exact VPG packets first (DP FreeSync SPD -> GSP2 only if AMD VSDB;
-//      DP 2.0 Adaptive-Sync SDP -> GSP5 only if DPCD 0x2214[0]; HDMI SPD -> slot 4).
+//      DP 2.0 Adaptive-Sync SDP -> GSP5 only if DPCD 0x2214[0]; HDMI SPD -> slot 4, VTEM -> slot 6;
+//      on FRL both go to VPG4 instead).
 //   3. On DP, RMW DPCD 0x0107[7] = 1 (IGNORE_MSA_TIMING_PARAM) BEFORE touching OTG DRR.
 //   4. Under OTG_MASTER_UPDATE_LOCK, initialize ACTIVE_FIXED bounds (MAX = MIN = vTotalMinReg,
 //      writing MAX strictly before MIN), configure OTG_GLOBAL_CONTROL2.MANUAL_FLOW_CONTROL_SEL,
@@ -703,6 +748,9 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 	const uint32_t db = out.dig * kSeg2DigStride;
 	const bool sendDpFreeSync = out.isDp && caps.hasAmdVsdb;
 	const bool sendDpAsSdp = out.isDp && caps.dpAdaptiveSyncSdpSupported;
+	const bool frl = hdmiRunsFrl(hw, out);
+	const bool sendVtem = !out.isDp && caps.hasHdmiForumVrr;
+	const struct dcn41_hdmi_frl_io frlIo { hw.cookie, hw.rdSeg, hw.wrSeg, hw.delayUs };
 
 	// 1. Upload VRR packets via VPG SRAM wake + conflict-checked write FIRST,
 	// before modifying DPCD or any OTG timing registers.
@@ -747,11 +795,16 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 			}
 			res.sdpUploaded = true;
 		}
-	} else {
+	} else if (!frl) {
 		uint8_t hdmiFs[36] {};
 		packHdmiFreeSyncSpd(bounds, /*supported=*/true, /*enabled=*/true, /*active=*/true, hdmiFs);
 		if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotHdmiFreeSyncSpd, hdmiFs)) {
 			return res;
+		}
+		if (sendVtem) {
+			uint8_t vtem[36] {};
+			packHdmiVtem(bounds, vtem);
+			if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotHdmiVtem, vtem)) return res;
 		}
 		res.sdpUploaded = true;
 	}
@@ -885,10 +938,32 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 				return res;
 			}
 		}
+	} else if (frl) {
+		// Upload and enable in one step: the VPG4 helper starts the slot it writes.
+		uint8_t pkt[36] {};
+		bool sent = true;
+		if (sendVtem) {
+			packHdmiVtem(bounds, pkt);
+			sent = dcn41_hpo_hdmi_upload_vpg4_packet(&frlIo, kVpg4SlotVtem, pkt, kHdmiVrrPacketLine,
+			                                         false, true) == DCN41_FRL_OK;
+		}
+		if (sent) {
+			packHdmiFreeSyncSpd(bounds, /*supported=*/true, /*enabled=*/true, /*active=*/true, pkt);
+			sent = dcn41_hpo_hdmi_upload_vpg4_packet(&frlIo, kVpg4SlotFreeSyncSpd, pkt, kHdmiVrrPacketLine,
+			                                         false, true) == DCN41_FRL_OK;
+		}
+		if (!sent) {
+			(void)dcn41_hpo_hdmi_disable_vpg4_slot(&frlIo, kVpg4SlotVtem);
+			(void)dcn41_hpo_hdmi_disable_vpg4_slot(&frlIo, kVpg4SlotFreeSyncSpd);
+			rollbackAll(/*lockAlreadyHeld=*/false);
+			return res;
+		}
+		res.sdpUploaded = true;
 	} else {
 		const uint32_t gen3Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db);
 		const uint32_t gen0Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db);
-		if (gen3Prev == 0xffffffffu || gen0Prev == 0xffffffffu) {
+		const uint32_t gen4Prev = sendVtem ? hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl4 + db) : 0u;
+		if (gen3Prev == 0xffffffffu || gen0Prev == 0xffffffffu || gen4Prev == 0xffffffffu) {
 			rollbackAll(/*lockAlreadyHeld=*/false);
 			return res;
 		}
@@ -897,8 +972,11 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 			rollbackAll(/*lockAlreadyHeld=*/false);
 			return res;
 		}
-		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db,
-		              gen0Prev | kHdmiGeneric4Send | kHdmiGeneric4Cont)) {
+		if ((sendVtem &&
+		     !hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl4 + db,
+		               (gen4Prev & ~kHdmiGeneric6LineMask) | kHdmiVrrPacketLine)) ||
+		    !hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db,
+		              gen0Prev | kHdmiGeneric4Mask | (sendVtem ? kHdmiGeneric6Mask : 0u))) {
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db, gen3Prev);
 			rollbackAll(/*lockAlreadyHeld=*/false);
 			return res;
@@ -980,11 +1058,15 @@ inline bool disableVrrHardware(const rdna4modeset::Hw &hw,
 		if (out.auxValid && hw.auxIo.read && hw.auxIo.write) {
 			ok = setDpcdIgnoreMsaTimingParam(hw, out, /*enable=*/false) && ok;
 		}
+	} else if (hdmiRunsFrl(hw, out)) {
+		const struct dcn41_hdmi_frl_io frlIo { hw.cookie, hw.rdSeg, hw.wrSeg, hw.delayUs };
+		ok = dcn41_hpo_hdmi_disable_vpg4_slot(&frlIo, kVpg4SlotVtem) == DCN41_FRL_OK && ok;
+		ok = dcn41_hpo_hdmi_disable_vpg4_slot(&frlIo, kVpg4SlotFreeSyncSpd) == DCN41_FRL_OK && ok;
 	} else {
 		const uint32_t gen0Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db);
 		if (gen0Prev != 0xffffffffu) {
 			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db,
-			              gen0Prev & ~kHdmiGeneric4Mask) && ok;
+			              gen0Prev & ~(kHdmiGeneric4Mask | kHdmiGeneric6Mask)) && ok;
 		}
 		const uint32_t gen3Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db);
 		if (gen3Prev != 0xffffffffu) {

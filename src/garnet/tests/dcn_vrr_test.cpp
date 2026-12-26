@@ -698,6 +698,54 @@ void testHardwareProgramTeardownAndVpgSafety() {
 		}
 	}
 
+	// HDMI Forum VRR sinks also get a VTEM: GENERIC6 on TMDS, VPG4 slot 12 on FRL.
+	{
+		uint8_t vtem[36] {};
+		rdna4vrr::packHdmiVtem(bounds, vtem);
+		const uint8_t want[15] = { 0x7f, 0xc0, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x01, 0x00, 0x04,
+		                           0x01, static_cast<uint8_t>(timing.vSyncOffset), 0x00, 144u };
+		assert(memcmp(vtem, want, sizeof(want)) == 0);
+		rdna4edidmodes::DetailedTiming vicTiming {};
+		assert(rdna4edidmodes::ctaVicTiming(118u, vicTiming)); // 3840x2160@120
+		const auto vicBounds = rdna4vrr::computeVrrTimingBounds(vicTiming, baseCaps);
+		assert(vicBounds.valid && vicBounds.baseVFront == 0u && vicBounds.baseRefreshHz == 0u);
+
+		rdna4vrr::VrrCaps caps = baseCaps;
+		caps.hasHdmiForumVrr = true;
+		rdna4aux::ActiveOutput out {};
+		out.found = true;
+		out.otg = 1u;
+		out.dig = 2u;
+		const uint32_t base2 = dcn41_allow_expected_segs[2];
+		const uint32_t base3 = dcn41_allow_expected_segs[3];
+		const uint32_t db = out.dig * rdna4vrr::kSeg2DigStride;
+		{
+			MockVrrHw mock {};
+			const rdna4modeset::Hw hw = makeMockHw(&mock);
+			mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl4 + db] = 0x00550000u;
+			assert(rdna4vrr::configureVrrHardware(hw, out, caps, bounds).ok);
+			assert(mock.vpgDataWords.size() == 18u);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db] == 0x03030000u);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl4 + db] == 0x00550002u);
+			assert(rdna4vrr::disableVrrHardware(hw, out, nomVTotal));
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db] == 0u);
+		}
+		{
+			MockVrrHw mock {};
+			const rdna4modeset::Hw hw = makeMockHw(&mock);
+			mock.regs[base2 + rdna4modeset::kSeg2Otg0Control + out.otg * rdna4vrr::kSeg2OtgStride] =
+			    DCN41_OTG_OUT_MUX_HPO << DCN41_OTG_OUT_MUX_SHIFT;
+			assert(rdna4vrr::configureVrrHardware(hw, out, caps, bounds).ok);
+			// VTEM in slot 12 and the FreeSync SPD in slot 10; nothing in the unclocked DIG.
+			assert(mock.regs[base3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL1] == 0x00030300u);
+			assert(mock.findEvent(rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db) < 0);
+			assert(mock.vpgDataWords.empty());
+			assert(rdna4vrr::disableVrrHardware(hw, out, nomVTotal));
+			assert(mock.regs[base3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL1] == 0u);
+			assert(mock.findEvent(rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db) < 0);
+		}
+	}
+
 	// Negative 1: DP sink with dpAdaptiveSyncCapable == false fails closed with ZERO MMIO/AUX writes.
 	{
 		MockVrrHw noMsa {};

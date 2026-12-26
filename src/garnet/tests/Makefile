@@ -246,8 +246,8 @@ $(BUILD)/dp_edid_aux_test: dp_edid_aux_test.cpp $(SRC)/dcn/dp_edid_aux.h $(SRC)/
 $(BUILD)/dcn41_modeset_test: dcn41_modeset_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dcn41_modeset_resize_pure.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_hazard_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_modeset_test.cpp -o $@
 
-$(BUILD)/dcn41_uhbr_test: dcn41_uhbr_test.cpp $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn_audio_pure.h $(SRC)/dcn/dcn_vrr_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_allow_ranges.h ../../dcn41/dcn41_dmub.h ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_uhbr_test.cpp -x c++ ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_core.c ../../dcn41/dcn41_dmub.c -o $@
+$(BUILD)/dcn41_uhbr_test: dcn41_uhbr_test.cpp $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn_audio_pure.h $(SRC)/dcn/dcn_vrr_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_allow_ranges.h ../../dcn41/dcn41_dmub.h ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c $(BUILD)/dcn41_hdmi_frl.o | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_uhbr_test.cpp $(BUILD)/dcn41_hdmi_frl.o -x c++ ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_core.c ../../dcn41/dcn41_dmub.c -o $@
 
 $(BUILD)/dcn_dsc_hdr_test: dcn_dsc_hdr_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dcn41_modeset_resize_pure.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_hazard_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_dsc_hdr_test.cpp -o $@
@@ -534,8 +534,8 @@ $(BUILD)/garnet_framepath_test: garnet_framepath_test.cpp $(SRC)/amd/garnet_fram
 $(BUILD)/dcn_audio_test: dcn_audio_test.cpp $(SRC)/dcn/dcn_audio_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_audio_test.cpp -o $@
 
-$(BUILD)/dcn_vrr_test: dcn_vrr_test.cpp $(SRC)/dcn/dcn_vrr_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_vrr_test.cpp -o $@
+$(BUILD)/dcn_vrr_test: dcn_vrr_test.cpp $(SRC)/dcn/dcn_vrr_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h $(BUILD)/dcn41_hdmi_frl.o | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_vrr_test.cpp $(BUILD)/dcn41_hdmi_frl.o -o $@
 
 $(BUILD)/syskc_latebind_test: syskc_latebind_test.cpp $(SRC)/syskc_latebind_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
