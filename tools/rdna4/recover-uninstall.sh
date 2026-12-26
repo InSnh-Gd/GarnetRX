@@ -17,7 +17,6 @@ SYSCTL_BIN=${GARNET_SYSCTL_BIN:-/usr/sbin/sysctl}
 SUPPORT_DIR=${GARNET_SUPPORT_DIR:-/Library/Application Support/Garnet/native}
 GARNETTEST_BIN=${GARNET_GARNETTEST_BIN:-$SUPPORT_DIR/garnettest}
 CTL_SELF=${GARNET_GARNETCTL_BIN:-$SUPPORT_DIR/garnetctl}
-CTL_APP=${GARNET_APP_CTL_BIN:-/Applications/Garnet.app/Contents/Resources/garnetctl}
 LOGS_DIR=${GARNET_LOGS_DIR:-/Library/Logs/Garnet}
 SYSROOT=${GARNET_SYSROOT:-/}
 PGREP_BIN=${GARNET_PGREP_BIN:-/usr/bin/pgrep}
@@ -543,10 +542,9 @@ run_uninstall_phase() {
     local ctl=""
     if [ -x "$CTL_SELF" ] && [ ! -L "$CTL_SELF" ]; then
         ctl="$CTL_SELF"
-    elif [ -x "$CTL_APP" ] && [ ! -L "$CTL_APP" ]; then
-        ctl="$CTL_APP"
     else
-        log_line "ERROR: Could not locate self-contained garnetctl ($CTL_SELF) or app garnetctl ($CTL_APP)"
+        # Not the copy in Garnet.app: the user can write there, and this runs as root unattended.
+        log_line "ERROR: Could not locate self-contained garnetctl ($CTL_SELF)"
         fail_uninstall "garnetctl was not found" 1 no "$esp_status"
     fi
 
