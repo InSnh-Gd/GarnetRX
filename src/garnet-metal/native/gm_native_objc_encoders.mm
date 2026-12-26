@@ -15,9 +15,11 @@
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_vft.h"
+#import <QuartzCore/QuartzCore.h>
 
 #include "gm_native_objc_mtl4.h"
 #include "gm_native_inline_sampler.h"
+#include "gm_native_resource_sync_pure.h"
 #include "gm_air_metadata.h"
 #include "gm_air_to_nir.h"
 #include "gm_native_icb.h"
@@ -1950,7 +1952,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
             return nil;
         }];
     } else if (needsHostSync && syncTex) {
+        if (gm::native::resource_sync::needs_core_animation_flush(
+                true, syncTex.gmValidatedDesc.storage_mode == gm::native::mtl::MtlStorageMode::Managed)) {
+            [CATransaction flush];
+        }
         [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+            NSError *writerError = nil;
+            if (![syncTex gmWaitForPendingGpuWrites:&writerError]) return writerError;
             if ([syncTex gmIsRepitchedShadow]) [syncTex gmFlushRepitchToParentBuffer];
             if ([syncTex gmHasIoSurface]) (void)[syncTex gmSyncToIoSurfaceWithError:nil];
 #if defined(__x86_64__) || defined(__i386__)
@@ -1994,7 +2002,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     }
     GarnetNativeTexture *syncTex = isTex ? static_cast<GarnetNativeTexture *>(texture) : nil;
     if (needsHostSync && syncTex) {
+        if (gm::native::resource_sync::needs_core_animation_flush(
+                true, syncTex.gmValidatedDesc.storage_mode == gm::native::mtl::MtlStorageMode::Managed)) {
+            [CATransaction flush];
+        }
         [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+            NSError *writerError = nil;
+            if (![syncTex gmWaitForPendingGpuWrites:&writerError]) return writerError;
             /* synchronizeTexture is a CPU readback operation. For buffer-backed
              * repitched textures, first make the requested level/slice's parent
              * storage current (including Managed VRAM->CPU readback), then flush

@@ -16,6 +16,7 @@
 #import <objc/runtime.h>
 
 #include "gm_native_hybrid_blit.h"
+#include "gm_native_resource_sync_pure.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -209,6 +210,8 @@ SurfaceWriteOwner::~SurfaceWriteOwner() { tSurfaceOwner = previous; }
     gm::native::NativePurgeableTracker _purgeableState;
     std::mutex _purgeableMu;
     std::shared_ptr<gm::native::mtl::SparseResource> _sparse; /* shared with views */
+    std::mutex _pendingGpuWriteMu;
+    std::vector<gm::native::PendingGpuTicket> _pendingGpuWrites;
 }
 
 struct IoAccelResImportInWire {
@@ -1823,6 +1826,78 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 - (BOOL)gmIsReadOnly {
     return _parentTexture ? [_parentTexture gmIsReadOnly] : [_parentBuffer gmIsReadOnly];
 }
+
+- (void)gmTrackPendingGpuWrite:(gm::native::PendingGpuTicket)ticket {
+    GarnetNativeTexture *root = [self gmRootTexture];
+    if (root != self) {
+        [root gmTrackPendingGpuWrite:ticket];
+        return;
+    }
+    if (!gm::native::resource_sync::ticket_has_work(ticket)) return;
+    std::lock_guard<std::mutex> lock(_pendingGpuWriteMu);
+    gm::native::resource_sync::track_ticket(_pendingGpuWrites, ticket);
+}
+
+- (BOOL)gmWaitForPendingGpuWrites:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    GarnetNativeTexture *root = [self gmRootTexture];
+    if (root != self) return [root gmWaitForPendingGpuWrites:error];
+
+    std::vector<gm::native::PendingGpuTicket> pending;
+    {
+        std::lock_guard<std::mutex> lock(_pendingGpuWriteMu);
+        pending = gm::native::resource_sync::take_tickets(_pendingGpuWrites);
+    }
+    if (pending.empty()) return YES;
+    const auto restore = [&]() {
+        std::lock_guard<std::mutex> lock(_pendingGpuWriteMu);
+        for (const auto &ticket : pending)
+            gm::native::resource_sync::track_ticket(_pendingGpuWrites, ticket);
+    };
+    if (!_core) {
+        restore();
+        if (error) *error = gm::native::mtl::make_native_objc_error(
+            4, @"texture GPU writer has no device core");
+        return NO;
+    }
+
+    const gm::native::NativeWaitDeadline deadline(10000000000ull);
+    for (const auto &ticket : pending) {
+        if (ticket.engine != gm::native::PendingGpuEngine::Gfx) {
+            restore();
+            if (error) *error = gm::native::mtl::make_native_objc_error(
+                4, @"unsupported texture GPU writer engine");
+            return NO;
+        }
+        gm::native::NativeGfxRunner *gfx = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(_core->gfxMutex);
+            gfx = _core->gfxRunner.get();
+        }
+        if (!gfx) {
+            restore();
+            if (error) *error = gm::native::mtl::make_native_objc_error(
+                4, @"texture GPU writer is unavailable");
+            return NO;
+        }
+        std::string waitError;
+        if (ticket.seqno != 0ull &&
+            !gfx->wait_seqno(ticket.seqno, deadline.remaining_ns(), waitError)) {
+            restore();
+            if (error) *error = gm::native::mtl::make_native_objc_error(
+                4, [NSString stringWithFormat:@"texture GFX writer wait failed: %s", waitError.c_str()]);
+            return NO;
+        }
+        if (ticket.comp_seqno != 0ull &&
+            !gfx->wait_comp_seqno(ticket.comp_seqno, deadline.remaining_ns(), waitError)) {
+            restore();
+            if (error) *error = gm::native::mtl::make_native_objc_error(
+                4, [NSString stringWithFormat:@"texture GFX gang writer wait failed: %s", waitError.c_str()]);
+            return NO;
+        }
+    }
+    return YES;
+}
 - (BOOL)gmHasHiZ {
     if (_parentTexture) return [_parentTexture gmHasHiZ];
     return (_surfaceLayout.valid && _surfaceLayout.has_hiz && _surfaceLayout.hiz_size > 0u &&
@@ -2395,6 +2470,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         _desc.storage_mode == gm::native::mtl::MtlStorageMode::Memoryless) {
         return;
     }
+    if (![self gmWaitForPendingGpuWrites:nil]) return;
     if ([self gmIsIoAccelVram] && level == 0 && slice == 0 && region.size.depth == 1) {
         [self gmCopyRegion:region bytes:static_cast<uint8_t *>(const_cast<void *>(pixelBytes))
                bytesPerRow:bytesPerRow toSurface:YES];
@@ -2563,6 +2639,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if (!pixelBytes || _desc.storage_mode == gm::native::mtl::MtlStorageMode::Memoryless) {
         return;
     }
+    if (![self gmWaitForPendingGpuWrites:nil]) return;
     if ([self gmIsIoAccelVram] && level == 0 && slice == 0 && region.size.depth == 1) {
         [self gmCopyRegion:region bytes:static_cast<uint8_t *>(pixelBytes) bytesPerRow:bytesPerRow toSurface:NO];
         return;

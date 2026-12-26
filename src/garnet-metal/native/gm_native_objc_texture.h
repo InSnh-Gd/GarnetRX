@@ -18,6 +18,7 @@
 #include "gm_native_iosurface.h"
 #include "gm_native_mtl_gfx_state.h"
 #include "gm_native_objc_objects.h"
+#include "gm_native_sync.h"
 #include "gm_native_surface.h"
 
 #include <algorithm>
@@ -212,6 +213,10 @@ __attribute__((visibility("hidden")))
 - (void)gmAbandonRepitchWrite;
 - (void)gmSyncToParentBuffer;
 - (void)gmFlushRepitchToParentBuffer;
+
+/* Track and wait for GPU writes submitted by another command queue. */
+- (void)gmTrackPendingGpuWrite:(gm::native::PendingGpuTicket)ticket;
+- (BOOL)gmWaitForPendingGpuWrites:(NSError * _Nullable * _Nullable)error;
 
 @end
 

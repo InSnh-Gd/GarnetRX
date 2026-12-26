@@ -20,6 +20,8 @@
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_command_render_coalesce.h"
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 
 #include "gm_nir_meta_compute.h"
 
@@ -36,6 +38,40 @@
 #include <vector>
 
 namespace gm::native::mtl {
+
+namespace {
+static void (*g_queue_ca_render_original)(id, SEL);
+static void (*g_queue_ca_begin_original)(id, SEL, CFTimeInterval, const CVTimeStamp *);
+static std::once_flag g_queue_ca_render_once;
+
+static void gm_queue_ca_render(id self, SEL selector) {
+    [CATransaction flush];
+    g_queue_ca_render_original(self, selector);
+}
+
+static void gm_queue_ca_begin(id self, SEL selector, CFTimeInterval time,
+                              const CVTimeStamp *stamp) {
+    [CATransaction flush];
+    g_queue_ca_begin_original(self, selector, time, stamp);
+}
+
+static void gm_queue_install_ca_bridge() {
+    std::call_once(g_queue_ca_render_once, [] {
+        Class renderer = objc_getClass("CARenderer");
+        if (!renderer) return;
+        Method method = class_getInstanceMethod(renderer, @selector(render));
+        if (!method) return;
+        g_queue_ca_render_original = (void (*)(id, SEL))method_getImplementation(method);
+        if (g_queue_ca_render_original) method_setImplementation(method, (IMP)gm_queue_ca_render);
+        Method begin = class_getInstanceMethod(renderer, @selector(beginFrameAtTime:timeStamp:));
+        if (begin) {
+            g_queue_ca_begin_original =
+                (void (*)(id, SEL, CFTimeInterval, const CVTimeStamp *))method_getImplementation(begin);
+            if (g_queue_ca_begin_original) method_setImplementation(begin, (IMP)gm_queue_ca_begin);
+        }
+    });
+}
+} // namespace
 
 inline constexpr uint64_t kStagingRingBytes = 1024ull * 1024ull;     /* 1 MiB per staging ring chunk */
 inline constexpr uint64_t kStagingRingMaxSliceBytes = 64ull * 1024ull;
@@ -196,6 +232,7 @@ static const void *gm_resource_root(id obj) {
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, queueQos, 0);
     _retireQueue = dispatch_queue_create("org.garnet.metal.native.retire", retireAttr);
     gm::native::mtl::track_queue(self);
+    gm::native::mtl::gm_queue_install_ca_bridge();
     return self;
 }
 

@@ -9,6 +9,7 @@
  */
 #include "native/gm_native_mtl_state.h"
 #include "native/gm_native_compute_bindings.h"
+#include "native/gm_native_resource_sync_pure.h"
 
 #include <cassert>
 #include <cstdint>
@@ -413,6 +414,31 @@ static void test_compute_image_table() {
     assert(!table.init(buffers, 2, 0x9000, local, huge, grid));
 }
 
+static void test_cross_queue_resource_writer_tracking() {
+    using gm::native::PendingGpuEngine;
+    using gm::native::PendingGpuTicket;
+    using namespace gm::native::resource_sync;
+
+    std::vector<PendingGpuTicket> pending;
+    track_ticket(pending, {PendingGpuEngine::Gfx, 11ull, 3ull});
+    track_ticket(pending, {PendingGpuEngine::Gfx, 17ull, 5ull});
+    track_ticket(pending, {PendingGpuEngine::Compute, 23ull, 0ull});
+    track_ticket(pending, {PendingGpuEngine::Gfx, 0ull, 0ull});
+    assert(pending.size() == 2u);
+    assert(pending[0].engine == PendingGpuEngine::Gfx &&
+           pending[0].seqno == 17ull && pending[0].comp_seqno == 5ull);
+    assert(pending[1].engine == PendingGpuEngine::Compute && pending[1].seqno == 23ull);
+
+    /* A separate queue must consume the writer ticket before CPU readback;
+     * taking the set is the one-shot handoff after all waits complete. */
+    auto taken = take_tickets(pending);
+    assert(taken.size() == 2u && pending.empty());
+    assert(ticket_has_work(taken[0]) && ticket_has_work(taken[1]));
+    assert(needs_core_animation_flush(true, true));
+    assert(!needs_core_animation_flush(true, false));
+    assert(!needs_core_animation_flush(false, true));
+}
+
 } // namespace
 
 int main() {
@@ -425,6 +451,7 @@ int main() {
     test_dispatch_validation();
     test_blit_copy_and_fill_planning();
     test_batch_aliasing_and_variant_keys();
-    std::printf("test_native_m5_objc_state: PASS (all 9 pure-state/bounds suites)\n");
+    test_cross_queue_resource_writer_tracking();
+    std::printf("test_native_m5_objc_state: PASS (all 10 pure-state/bounds suites)\n");
     return 0;
 }

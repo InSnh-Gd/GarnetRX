@@ -2086,6 +2086,24 @@ NSError *render_coalesce_submit_group(RenderPassCoalesceGroup &group,
                         gm::native::PendingGpuEngine::Gfx,
                         gfxSeq,
                         result.comp_seqno};
+                    /* CARenderer may submit on a private command queue while
+                     * the caller synchronizes the same Managed texture on a
+                     * different queue. Record the real GFX writer ticket on
+                     * every render target to establish that dependency. */
+                    for (const auto &writtenBlock : group.blocks) {
+                        if (!writtenBlock || !writtenBlock->encoder) continue;
+                        const auto &writtenEnc = *writtenBlock->encoder;
+                        for (const auto &ct : writtenEnc.colors) {
+                            if (!ct.enabled || !ct.texture) continue;
+                            [ct.texture gmTrackPendingGpuWrite:group.submitOut.ticket];
+                            if (ct.needsResolve && ct.resolveTexture)
+                                [ct.resolveTexture gmTrackPendingGpuWrite:group.submitOut.ticket];
+                        }
+                        if (writtenEnc.depthTex)
+                            [writtenEnc.depthTex gmTrackPendingGpuWrite:group.submitOut.ticket];
+                        if (writtenEnc.stencilTex)
+                            [writtenEnc.stencilTex gmTrackPendingGpuWrite:group.submitOut.ticket];
+                    }
                 }
                 group.submitOut.retirement_unconfirmed =
                     result.retirement_unconfirmed;
