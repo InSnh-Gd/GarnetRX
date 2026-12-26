@@ -553,6 +553,15 @@ void test_shared_deadline_and_slot_quarantine() {
               [](uint64_t) { return false; }, never_retires, 1000000ull, replacement) &&
               ring.quarantined_count() == 1u && ring.active_in_flight_count() == 0u,
           "deadline timeout quarantines a still-active slot and never reuses it");
+
+    /* A transient timeout must not poison the process forever.  Once the original
+     * GPU ticket retires, the quarantined slot is safe to reclaim and reuse. */
+    check(ring.reclaim([](uint64_t seq) { return seq == 7ull; }) == 1u &&
+              ring.quarantined_count() == 0u && ring.in_flight_count() == 0u,
+          "retired quarantined slot is reclaimed instead of leaking permanently");
+    check(ring.try_acquire([](uint64_t) { return false; }, replacement),
+          "ring reuses a quarantined slot after confirmed retirement");
+    ring.abort(replacement);
 }
 
 } // namespace

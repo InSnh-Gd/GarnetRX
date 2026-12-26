@@ -397,7 +397,9 @@ struct DualTagRetiredSeq {
 /*
  * Bounded in-flight ring allocator for IB / stage-table / command slots.
  * Guarantees a slot is never reused until its committed retire_seq completes
- * on the GPU (is_complete(slot.retire_seq) == true).
+ * on the GPU (is_complete(slot.retire_seq) == true). A timeout quarantines a
+ * slot while preserving that ticket; once the ticket is later observed retired,
+ * reclaim_slots() releases the quarantine instead of leaking the slot forever.
  */
 class NativeInFlightRing {
 public:
@@ -454,7 +456,7 @@ public:
         uint64_t oldest = 0ull;
         for (uint32_t i = 0u; i < static_cast<uint32_t>(slots_.size()); ++i) {
             const auto &s = slots_[i];
-            if (s.in_use && !s.quarantined && s.retire_seq > 0ull) {
+            if (s.in_use && s.retire_seq > 0ull) {
                 if (oldest == 0ull || s.retire_seq < oldest) {
                     oldest = s.retire_seq;
                     best_idx = i;
@@ -478,10 +480,11 @@ public:
         uint32_t reclaimed = 0u;
         for (uint32_t i = 0u; i < static_cast<uint32_t>(slots_.size()); ++i) {
             auto &s = slots_[i];
-            if (s.in_use && !s.quarantined && s.retire_seq > 0ull &&
+            if (s.in_use && s.retire_seq > 0ull &&
                 is_complete_slot(i, s.retire_seq)) {
                 s.in_use = false;
                 s.retire_seq = 0ull;
+                s.quarantined = false;
                 ++reclaimed;
                 ++reclaim_count_;
             }
@@ -568,9 +571,10 @@ public:
              * retired on the GPU; retire it directly even if a cross-ring tag peek lagged, so a
              * ring-tag mismatch can never livelock. */
             if (oldest_idx < slots_.size() && slots_[oldest_idx].in_use &&
-                !slots_[oldest_idx].quarantined && slots_[oldest_idx].retire_seq == oldest) {
+                slots_[oldest_idx].retire_seq == oldest) {
                 slots_[oldest_idx].in_use = false;
                 slots_[oldest_idx].retire_seq = 0ull;
+                slots_[oldest_idx].quarantined = false;
                 ++reclaim_count_;
             }
         }
@@ -594,12 +598,15 @@ public:
         }
     }
 
-    /* Permanently quarantine a slot whose GPU retirement could not be confirmed (never reused,
-     * never blocks oldest_in_flight_seq() or drain_all() of healthy slots). */
-    void quarantine(uint32_t slot) {
+    /* Quarantine a slot whose GPU retirement could not be confirmed yet. Keep a
+     * committed retire_seq so a later poll can reclaim it after the GPU retires;
+     * a zero retire_seq remains permanently pinned because no safe completion
+     * predicate exists (for example a deferred submit with no ticket). */
+    void quarantine(uint32_t slot, uint64_t retire_seq = 0ull) {
         if (slot < slots_.size()) {
             slots_[slot].in_use = true;
-            slots_[slot].retire_seq = 0ull;
+            if (slots_[slot].retire_seq == 0ull && retire_seq != 0ull)
+                slots_[slot].retire_seq = retire_seq;
             slots_[slot].quarantined = true;
         }
     }
@@ -644,9 +651,10 @@ public:
                 return oldest_in_flight_seq() == 0ull && active_in_flight_count() == 0u;
             }
             if (oldest_idx < slots_.size() && slots_[oldest_idx].in_use &&
-                !slots_[oldest_idx].quarantined && slots_[oldest_idx].retire_seq == oldest) {
+                slots_[oldest_idx].retire_seq == oldest) {
                 slots_[oldest_idx].in_use = false;
                 slots_[oldest_idx].retire_seq = 0ull;
+                slots_[oldest_idx].quarantined = false;
                 ++reclaim_count_;
             }
         }
