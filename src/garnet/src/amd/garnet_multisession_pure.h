@@ -36,6 +36,7 @@ constexpr uint32_t kNoSlot             = 0xFFFFFFFFu;
 constexpr uint32_t kOwnerN             = 256u;
 constexpr uint16_t kOwnerKernel        = 0xFFFFu;
 constexpr uint64_t kMaxAutoRecoveries  = 3ull;
+constexpr uint64_t kRecoveryRefillNs   = 600000000000ull; // 10 min
 constexpr uint64_t kVerifyNs           = 1000000000ull;
 constexpr uint64_t kSysGlobalCap       = 6ull << 30;
 constexpr uint64_t kHostSysReserve     = 2ull << 30;
@@ -399,6 +400,24 @@ inline uint32_t reset_impact_note(ResetImpact &r, const OwnerLog &log, uint64_t 
 // ---- Stall / recovery decisions --------------------------------------------
 constexpr bool recovery_budget_left(uint64_t attempts) {
     return attempts < kMaxAutoRecoveries;
+}
+
+// Automatic resets charged against kMaxAutoRecoveries. One charge expires per refill period without
+// a new reset, so isolated faults days apart do not end in a latched GPU, while a GPU that keeps
+// hanging still runs out. A refill period of 0 keeps every charge until reboot.
+struct RecoveryBudget {
+    uint64_t charged { 0ull };
+    uint64_t lastNs  { 0ull };
+};
+
+constexpr uint64_t recovery_budget_used(const RecoveryBudget &b, uint64_t nowNs, uint64_t refillNs) {
+    if (refillNs == 0ull || nowNs <= b.lastNs) return b.charged;
+    const uint64_t expired = (nowNs - b.lastNs) / refillNs;
+    return expired >= b.charged ? 0ull : b.charged - expired;
+}
+
+constexpr RecoveryBudget recovery_budget_charge(const RecoveryBudget &b, uint64_t nowNs, uint64_t refillNs) {
+    return RecoveryBudget { recovery_budget_used(b, nowNs, refillNs) + 1ull, nowNs };
 }
 
 constexpr uint32_t stall_action(bool multi, bool known, uint32_t slot, bool isUser,

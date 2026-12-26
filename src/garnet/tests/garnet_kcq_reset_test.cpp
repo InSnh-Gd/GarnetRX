@@ -580,6 +580,8 @@ IOReturn hang_from_wait(uint32_t, uint32_t slot, uint32_t id, const char *why) {
     const IOReturn rc = kcq_recover(why, slot, id);
     return rc == kIOReturnSuccess ? kIOReturnTimeout : rc;
 }
+uint64_t recovery_budget_used_now() { return gG2Stat.attempts + gKcqResetStat.attempts; }
+void recovery_budget_charge_now() {}
 uint64_t gfx_seq_read() { return 0ull; }
 IOReturn wait_gfx_seq(uint64_t, uint64_t, uint64_t *) { return kIOReturnSuccess; }
 IOReturn kcq_wait(uint64_t, uint64_t, uint64_t *, const bool *abortFlag = nullptr);

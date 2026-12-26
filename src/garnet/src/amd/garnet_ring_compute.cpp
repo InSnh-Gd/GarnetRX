@@ -313,7 +313,7 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
             gKcqHang.tProgress   = n1c_now_ns();
             return kIOReturnSuccess;
         }
-        priorAttempts = gG2Stat.attempts + gKcqResetStat.attempts;
+        priorAttempts = recovery_budget_used_now();
         if (guiltySlot < kMaxSessions && guiltyId != 0u) {
             guiltyKnown = true;
         } else {
@@ -357,6 +357,7 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
         ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         if (!gfxGuard.ok()) {
             ++gKcqResetStat.attempts;
+            recovery_budget_charge_now();
             __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);
             AMDGPU_LOG("native", "kcq_recover: GFXOFF guard failed (%#x)", gfxGuard.status());
             hang_announce("kcq-gfxoff-failed");
@@ -386,6 +387,7 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
         gKcqLastVmid      = 0u;
         gKcqLastNSigs     = 0u;
         ++gKcqResetStat.attempts;
+        recovery_budget_charge_now();
         emitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
 
         auto &dev = *gCtx->dev;

@@ -873,6 +873,8 @@ void     n1c_s3_rezero_sdma_src(BringupContext &ctx);
 void     hang_log(const char *tag, uint64_t emitted, uint64_t retired);
 void     hang_announce(const char *why);
 IOReturn hang_poll();
+uint64_t recovery_budget_used_now();
+void     recovery_budget_charge_now();
 IOReturn hang_from_wait(uint32_t ringKind, uint32_t suspectSlot, uint32_t suspectId, const char *why);
 IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId);
 IOReturn gpu_gate(Session *s);
