@@ -3488,6 +3488,25 @@ static size_t build_av1_keyframe_obu_with_grain(uint8_t *out, size_t cap, uint32
     return pLen + 2;
 }
 
+static bool read_flat_sample(const void *sample, size_t offset, void *output, size_t length) {
+    memcpy(output, (const uint8_t *)sample + offset, length);
+    return true;
+}
+
+static void test_hevc_rasl_sample(void) {
+    /* SEI, then RASL_R and RASL_N slices, then an enhancement-layer TRAIL_R that does not count. */
+    const uint8_t rasl[] = { 0, 3, 39u << 1, 1u, 0xAA, 0, 3, 9u << 1, 1u, 0xAA, 0, 3, 8u << 1, 1u, 0xAA,
+                             0, 3, 1u << 1, (1u << 3) | 1u, 0xAA };
+    const uint8_t mixed[] = { 0, 3, 9u << 1, 1u, 0xAA, 0, 3, 1u << 1, 1u, 0xAA };
+    const uint8_t radl[] = { 0, 3, 7u << 1, 1u, 0xAA };
+    assert(garnet_vt_nal_sample_is_rasl(2u, read_flat_sample, rasl, sizeof(rasl)));
+    assert(!garnet_vt_nal_sample_is_rasl(2u, read_flat_sample, mixed, sizeof(mixed)));
+    assert(!garnet_vt_nal_sample_is_rasl(2u, read_flat_sample, radl, sizeof(radl)));
+    assert(!garnet_vt_nal_sample_is_rasl(2u, read_flat_sample, rasl, 5u)); /* SEI only */
+    assert(!garnet_vt_nal_sample_is_rasl(2u, read_flat_sample, rasl, sizeof(rasl) - 1u)); /* truncated */
+    assert(!garnet_vt_nal_sample_is_rasl(3u, read_flat_sample, rasl, sizeof(rasl)));
+}
+
 static void test_screen_sharing_444_av1_grain_and_hevc_resize(void) {
     /* 1. Screen Sharing pixel-rate query helper. */
     const uint64_t dec8k = garnet_vt_max_pixels_per_second((VkExtent2D){8192, 4352}, 'hvc1', false);
@@ -4170,6 +4189,7 @@ int main(void) {
     puts("PASS 11/12 In-band H.264/HEVC parameter set skipping and H.264 adaptive MMCO vs sliding-window DPB");
     test_presubmit_failure_dpb_mutation_matrix();
     puts("PASS 12/13 Pre-submit failure DPB mutation matrix and reset invariants across H.264/HEVC/VP9/AV1");
+    test_hevc_rasl_sample();
     test_screen_sharing_444_av1_grain_and_hevc_resize();
     puts("PASS 13/14 Screen Sharing pixel-rate, 4:4:4 probe, AV1 film grain meta, HEVC BLA+LTR & mid-stream resize");
     test_h264_idr_resize_and_inband_sps_pps();

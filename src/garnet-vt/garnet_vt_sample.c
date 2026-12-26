@@ -230,6 +230,19 @@ bool garnet_vt_h26x_sample_mutates_dpb(CMSampleBufferRef sample) {
     return garnet_vt_nal_sample_mutates_dpb(codec, (uint32_t)lengthBytes, read_sample_block, data, sampleBytes);
 }
 
+bool garnet_vt_hevc_sample_is_rasl(CMSampleBufferRef sample) {
+    CMFormatDescriptionRef format = NULL;
+    CMBlockBufferRef data = NULL;
+    size_t sampleBytes = 0;
+    int lengthBytes = 0;
+    if (clear_video_sample(sample, &format, &data, &sampleBytes) != VK_SUCCESS ||
+        CMFormatDescriptionGetMediaSubType(format) != kCMVideoCodecType_HEVC ||
+        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, NULL, &lengthBytes) ||
+        lengthBytes <= 0)
+        return false;
+    return garnet_vt_nal_sample_is_rasl((uint32_t)lengthBytes, read_sample_block, data, sampleBytes);
+}
+
 VkResult garnet_vt_inspect_h264_sample(const struct garnet_vt_h264_parameters *current,
                                        CMSampleBufferRef sample,
                                        struct garnet_vt_h264_inband_update *out) {
