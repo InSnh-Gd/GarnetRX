@@ -1100,6 +1100,12 @@ static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, con
     assert(clBuildProgram(prog, 1u, &dev, "-DTEST=1; rm -rf /", NULL, NULL) == CL_INVALID_BUILD_OPTIONS);
     assert(clBuildProgram(prog, 1u, &dev, "$(id)", NULL, NULL) == CL_INVALID_BUILD_OPTIONS);
     assert(clBuildProgram(prog, 1u, &dev, "-I../../etc", NULL, NULL) == CL_INVALID_BUILD_OPTIONS);
+    assert(clBuildProgram(prog, 1u, &dev, "-I ../../etc", NULL, NULL) == CL_INVALID_BUILD_OPTIONS);
+    assert(clBuildProgram(prog, 1u, &dev, "-DA(x)=1", NULL, NULL) == CL_INVALID_BUILD_OPTIONS);
+    assert(clBuildProgram(prog, 1u, &dev, "-DA=1 -D", NULL, NULL) == CL_INVALID_BUILD_OPTIONS);
+    /* Needs CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT, which the device does not report. */
+    assert(clBuildProgram(prog, 1u, &dev, "-cl-fp32-correctly-rounded-divide-sqrt", NULL, NULL) ==
+           CL_INVALID_BUILD_OPTIONS);
 
     /* Unavailable compiler fails closed with CL_COMPILER_NOT_AVAILABLE + build log */
     setenv("GARNET_OPENCL_CLSPV", "/nonexistent/clspv", 1);
@@ -1111,7 +1117,7 @@ static void test_source_compiler_hook(cl_platform_id plat, cl_device_id dev, con
 
     /* Valid external clspv script succeeds cleanly via GARNET_OPENCL_CLSPV, GARNET_CLSPV, and PATH */
     setenv("GARNET_OPENCL_CLSPV", mock_clspv_path, 1);
-    assert(clBuildProgram(prog, 1u, &dev, "-cl-std=CL3.0 -cl-mad-enable -DFACTOR=2", NULL, NULL) == CL_SUCCESS);
+    assert(clBuildProgram(prog, 1u, &dev, "-cl-std=CL3.0 -cl-mad-enable -D FACTOR=(1+1) -I inc -cl-strict-aliasing", NULL, NULL) == CL_SUCCESS);
     cl_kernel k = clCreateKernel(prog, "vec_add_scale", &err);
     assert(k != NULL && err == CL_SUCCESS);
     assert(clReleaseKernel(k) == CL_SUCCESS);

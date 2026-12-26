@@ -22,8 +22,12 @@
 #define GARNET_CL_MAX_SPIRV_BYTES (64u * 1024u * 1024u)
 
 static bool token_has_forbidden_chars(const char *tok) {
-    for (const unsigned char *p = (const unsigned char *)tok; *p; ++p) {
+    /* The compiler is started without a shell, so an expression is safe as the value of a macro. */
+    const char *value = strncmp(tok, "-D", 2u) == 0 ? strchr(tok, '=') : NULL;
+    for (const char *c = tok; *c; ++c) {
+        const unsigned char *p = (const unsigned char *)c;
         if (*p < 0x21u || *p > 0x7Eu) return true;
+        if (value && c > value && (*c == '(' || *c == ')' || *c == '*')) continue;
         switch (*p) {
             case ';':
             case '|':
@@ -90,28 +94,36 @@ static bool token_is_allowed_option(const char *tok) {
     return false;
 }
 
+/* Options that ask for nothing here: aliasing rules have been fixed since OpenCL 1.1. */
+static bool token_is_ignored_option(const char *tok) { return strcmp(tok, "-cl-strict-aliasing") == 0; }
+
 static bool parse_option_tokens(const char *options, char tokens[GARNET_CL_MAX_OPT_TOKENS][GARNET_CL_MAX_OPT_LEN],
                                 size_t *count_out) {
     *count_out = 0u;
     if (!options || options[0] == '\0') return true;
 
     const char *p = options;
+    size_t joined = 0u; /* length of a "-D" or "-I" whose value is the next word, as OpenCL writes them */
     while (*p) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p) break;
         const char *start = p;
         while (*p && !isspace((unsigned char)*p)) p++;
         const size_t len = (size_t)(p - start);
-        if (len == 0u || len >= GARNET_CL_MAX_OPT_LEN || *count_out >= GARNET_CL_MAX_OPT_TOKENS) {
-            return false;
-        }
+        if (*count_out >= GARNET_CL_MAX_OPT_TOKENS || len >= GARNET_CL_MAX_OPT_LEN - joined) return false;
         char *dst = tokens[*count_out];
-        memcpy(dst, start, len);
-        dst[len] = '\0';
+        memcpy(dst + joined, start, len);
+        dst[joined + len] = '\0';
+        if (joined == 0u && (strcmp(dst, "-D") == 0 || strcmp(dst, "-I") == 0)) {
+            joined = len;
+            continue;
+        }
+        joined = 0u;
+        if (token_is_ignored_option(dst)) continue;
         if (!token_is_allowed_option(dst)) return false;
         (*count_out)++;
     }
-    return true;
+    return joined == 0u;
 }
 
 bool garnet_cl_validate_build_options(const char *options) {
