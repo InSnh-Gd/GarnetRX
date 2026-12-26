@@ -239,16 +239,21 @@ bool aux_cb_preempted(void *c) {
 }  // namespace
 
 void ddc_transport_init() {
-    __atomic_store_n(&gTransportShuttingDown, 0u, __ATOMIC_RELEASE);
     (void)ensure_lock(&gDcnI2cLock);
     for (uint32_t i = 0u; i < rdna4ddc::kMaxAuxInsts; ++i) {
         (void)ensure_lock(&gDcnAuxLock[i]);
+    }
+    // Every display attach comes through here. Only a restart after shutdown may clear the gates:
+    // the other displays may be in a modeset or blanked, and their AUX must stay closed.
+    if (__atomic_load_n(&gTransportShuttingDown, __ATOMIC_ACQUIRE) == 0u) return;
+    for (uint32_t i = 0u; i < rdna4ddc::kMaxAuxInsts; ++i) {
         __atomic_store_n(&gAuxModesetActive[i], 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gAuxDpmsBlanked[i], 0u, __ATOMIC_RELEASE);
     }
     for (uint32_t i = 0u; i < rdna4ddcpad::kMaxDdcLines; ++i) {
         __atomic_store_n(&gI2cModesetActive[i], 0u, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&gTransportShuttingDown, 0u, __ATOMIC_RELEASE);
 }
 
 void ddc_transport_shutdown() {
