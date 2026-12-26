@@ -2919,7 +2919,8 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                                  uint8_t dccMaxBlock = kDccMaxBlock256B,
                                  uint32_t width = 0u,
                                  uint32_t height = 0u,
-                                 uint32_t vramPitch = 0u) {
+                                 uint32_t vramPitch = 0u,
+                                 const ResIdentity *stillLive = nullptr) {
     if (outCallerBo) *outCallerBo = nullptr;
     if (!vmSelf || !gCtx || !gCtx->dev || !gCtx->gmc.inited || !gResRegLock) {
         return kIOReturnNotReady;
@@ -2952,10 +2953,18 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
 
     const uint64_t callerUid = current_proc_uid();
     const int32_t callerPid = proc_selfpid();
+    // Caller holds gResRegLock.
+    const auto resourceGone = [&]() -> bool {
+        if (!stillLive) return false;
+        const GarnetResEntry *re = find_res_locked(stillLive->res);
+        return !res_identity_matches(*stillLive, re != nullptr, re ? re->seq : 0ull,
+                                     re ? re->vm_self : nullptr);
+    };
 
     // Fast path: check if another thread / earlier allocPhysical already created a BO for vmSelf.
     {
         ScopedLock lk(gResRegLock);
+        if (resourceGone()) return kIOReturnNotFound;
         if (GarnetVmEntry *ve = find_vm_locked(vmSelf)) {
             if (ve->bo != nullptr) {
                 GarnetSharedVramBo *existing = ve->bo;
@@ -3247,9 +3256,13 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
     GarnetSharedVramBo *dropDup = nullptr;
     bool tablesReady = false;
     bool storageBindFailed = false;
+    bool gone = false;
     {
         ScopedLock lk(gResRegLock);
-        tablesReady = ensure_tables_locked();
+        // The allocation and the clear above ran without the lock: another thread may have freed
+        // the resource, and a later object can reuse its addresses.
+        gone = resourceGone();
+        tablesReady = !gone && ensure_tables_locked();
         if (tablesReady) {
             if (GarnetVmEntry *ve = find_vm_locked(vmSelf)) {
                 if (ve->bo != nullptr) {
@@ -3328,6 +3341,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
     if (dropDup) {
         release_bo_internal(dropDup, false);
     }
+    if (gone) return kIOReturnNotFound;
     if (!winner) {
         uint64_t seq = 0ull;
         if (should_log_vram_bo_failure(&seq)) {
@@ -4712,6 +4726,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     uint32_t lazyWidth      = 0u;
     uint32_t lazyHeight     = 0u;
     uint32_t lazyVramPitch  = 0u;
+    ResIdentity lazyIdentity {};
     GarnetSharedVramBo *lazyBo = nullptr;
 
     // Phase 1: locate caller-owned entry; if its GarnetVidMemory has not yet had
@@ -4843,6 +4858,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             lazyVmSelf     = e->vm_self;
             lazyStorageRes = e->storage_res ? e->storage_res : e->res_self;
             lazyClientRes  = e->res_self;
+            lazyIdentity   = ResIdentity { e->res_self, e->seq, e->vm_self };
             lazyAllocBytes = (e->vm_len > wantAllocBytes) ? e->vm_len : wantAllocBytes;
             lazyAllocAlign = wantAlign;
             lazySwizzle    = negSw;
@@ -4884,10 +4900,12 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         const IOReturn brc = ensure_vram_bo_unlocked(
             lazyVmSelf, lazyStorageRes, lazyClientRes, lazyAllocBytes, &lazyBo,
             lazyAllocAlign, lazySwizzle, lazyBpe, lazyDcc, lazyDccMaxBlk,
-            lazyWidth, lazyHeight, lazyVramPitch);
+            lazyWidth, lazyHeight, lazyVramPitch, &lazyIdentity);
         if (brc != kIOReturnSuccess || !lazyBo) {
             if (prepAccelObj) { prepAccelObj->release(); prepAccelObj = nullptr; }
-            out->status = (brc == kIOReturnNoMemory || brc == kIOReturnNoResources)
+            out->status = (brc == kIOReturnNotFound)
+                              ? RDNA4N_IOACCEL_RES_ERR_NOT_FOUND
+                          : (brc == kIOReturnNoMemory || brc == kIOReturnNoResources)
                               ? RDNA4N_IOACCEL_RES_ERR_NO_MEM
                               : RDNA4N_IOACCEL_RES_ERR_SDMA;
             return (brc != kIOReturnSuccess) ? brc : kIOReturnNoMemory;

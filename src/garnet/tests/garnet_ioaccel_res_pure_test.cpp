@@ -1727,6 +1727,15 @@ static void test_accel_lock_pair_verifier_and_token_match() {
     assert(!garnet_ioaccel::res_entry_matches_token(true, &resB, 42ull, &accelA, &resA, 42ull, &accelA));
     assert(!garnet_ioaccel::res_entry_matches_token(true, &resA, 42ull, &accelB, &resA, 42ull, &accelA));
     assert(!garnet_ioaccel::res_entry_matches_token(true, &resA, 0ull, &accelA, &resA, 0ull, &accelA));
+
+    // An import that allocated without the lock binds its BO only to the same live resource.
+    int vmA = 5, vmB = 6;
+    const garnet_ioaccel::ResIdentity want { &resA, 42ull, &vmA };
+    assert(garnet_ioaccel::res_identity_matches(want, true, 42ull, &vmA));
+    assert(!garnet_ioaccel::res_identity_matches(want, false, 0ull, nullptr));   // freed
+    assert(!garnet_ioaccel::res_identity_matches(want, true, 43ull, &vmA));      // address reused
+    assert(!garnet_ioaccel::res_identity_matches(want, true, 42ull, &vmB));      // new backing
+    assert(!garnet_ioaccel::res_identity_matches({ &resA, 0ull, &vmA }, true, 0ull, &vmA));
 }
 
 void test_live_shared_bo_list_and_s3_range_dedup() {
