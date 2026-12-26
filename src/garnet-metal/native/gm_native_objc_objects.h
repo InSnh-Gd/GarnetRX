@@ -16,6 +16,7 @@
 #import <Metal/Metal.h>
 
 #include "gm_native_ai_wmma.h"
+#include "gm_native_cache.h"
 #include "gm_native_compute_runner.h"
 #include "gm_native_objc_resource_heap.h"
 #include "gm_native_compute_bindings.h"
