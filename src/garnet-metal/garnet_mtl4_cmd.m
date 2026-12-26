@@ -263,6 +263,7 @@ API_AVAILABLE(macos(26.0))
                         maxCount:(uint32_t)maxCount
                         retained:(nonnull NSMutableArray *)retained;
 - (void)rdna4Unsubmit;
+- (nonnull RDNA4MTL4CommandBuffer *)rdna4DetachSubmission;
 - (void)rdna4CollectSurfaceIDs:(NSMutableSet<NSNumber *> *)surfaceIDs;
 - (VkResult)rdna4CollectExtWaits:(nonnull rdna4mtl4_ext_wait_list *)outWaits;
 - (void)rdna4BeginAsyncResSyncCommit;
@@ -482,6 +483,36 @@ API_AVAILABLE(macos(26.0))
 }
 
 - (void)rdna4Unsubmit { @synchronized (self) { [_allocator rdna4Unsubmit:&_recording]; } }
+
+// Move everything the GPU still needs into a second object. The app may begin this command buffer
+// again as soon as commit returns, with a different allocator for each frame in flight.
+- (nonnull RDNA4MTL4CommandBuffer *)rdna4DetachSubmission {
+    RDNA4MTL4CommandBuffer *submission = [[RDNA4MTL4CommandBuffer alloc] initWithDevice:_device];
+    submission.label = self.label;
+    @synchronized (self) {
+        rdna4mtl4_command_detach(&_recording, &submission->_recording);
+        submission->_allocator = _allocator;
+        submission->_renderChain = _renderChain;
+        submission->_residency = _residency;
+        submission->_resources = _resources;
+        submission->_encoderRecordings = _encoderRecordings;
+        submission->_lastSegmentCount = _lastSegmentCount;
+        submission->_lastUsedCompute = _lastUsedCompute;
+        submission->_logState = _logState;
+        submission->_logRingBuf = _logRingBuf;
+        submission->_logDicts = _logDicts;
+        _allocator = nil;
+        _renderChain = (rdna4mtl4_render_chain_entry){0};
+        _residency = nil;
+        _resources = nil;
+        _encoderRecordings = nil;
+        _activeRecording = nil;
+        _logState = nil;
+        _logRingBuf = nil;
+        _logDicts = nil;
+    }
+    return submission;
+}
 
 - (void)rdna4CollectSurfaceIDs:(NSMutableSet<NSNumber *> *)surfaceIDs {
     @synchronized (self) {
@@ -1163,6 +1194,9 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
                 if (cp) [externalWaits addObject:cp];
             }
         }
+        // The batch is accepted: from here on it works on the submissions, not on the app's objects.
+        for (NSUInteger index = 0; index < count; ++index)
+            batch[index] = [batch[index] rdna4DetachSubmission];
         for (RDNA4ResidencySet *set in _residency) [retained addObject:[set rdna4CommittedSnapshot]];
         NSMutableSet<NSNumber *> *touchedSurfaces = [NSMutableSet set];
         for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4CollectSurfaceIDs:touchedSurfaces];

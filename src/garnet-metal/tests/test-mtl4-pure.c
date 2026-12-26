@@ -46,6 +46,29 @@ static void test_reset_invalidates_old_recordings_only_in_its_pool(void) {
     assert(rdna4mtl4_command_retire(&other));
 }
 
+static void test_one_command_buffer_records_every_frame_in_flight(void) {
+    enum { FRAMES = 3 };
+    rdna4mtl4_allocator allocators[FRAMES] = {{0}};
+    rdna4mtl4_command command = {0}, submissions[FRAMES] = {{0}};
+    for (int frame = 0; frame < FRAMES; ++frame) {
+        assert(rdna4mtl4_command_begin(&command, &allocators[frame]));
+        assert(!rdna4mtl4_command_detach(&command, &submissions[frame]));
+        assert(rdna4mtl4_command_end(&command));
+        assert(rdna4mtl4_command_submit(&command));
+        assert(rdna4mtl4_command_detach(&command, &submissions[frame]));
+        // The same recording cannot be committed twice.
+        assert(!rdna4mtl4_command_submit(&command));
+        assert(!rdna4mtl4_command_detach(&command, &submissions[frame]));
+    }
+    for (int frame = 0; frame < FRAMES; ++frame) {
+        assert(!rdna4mtl4_allocator_reset(&allocators[frame]));
+        assert(rdna4mtl4_command_retire(&submissions[frame]));
+        assert(rdna4mtl4_allocator_reset(&allocators[frame]));
+        assert(rdna4mtl4_command_begin(&command, &allocators[frame]));
+        assert(rdna4mtl4_command_discard(&command));
+    }
+}
+
 static void test_address_range_must_fit_one_registered_buffer(void) {
     const VkBuffer first = (VkBuffer)(uintptr_t)1, second = (VkBuffer)(uintptr_t)2;
     const VkDeviceAddress base = UINT64_C(0x100000000);
@@ -706,6 +729,7 @@ int main(void) {
     test_fault_stops_queue();
     test_reset_does_not_recycle_live_buffers();
     test_reset_invalidates_old_recordings_only_in_its_pool();
+    test_one_command_buffer_records_every_frame_in_flight();
     test_address_range_must_fit_one_registered_buffer();
     test_barrier_scopes_cover_compute_copy_and_render_writes();
     test_execution_barrier_and_unavailable_stages();

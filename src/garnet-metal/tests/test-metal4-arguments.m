@@ -244,6 +244,38 @@ static void test_commands(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
         [allocator reset];
     }
 
+    // One command buffer records every frame; only the allocator changes while frames are in flight.
+    {
+        enum { FRAMES = 3 };
+        const NSUInteger bytes = 32u << 20;
+        id<MTL4CommandBuffer> reused = [device newCommandBuffer];
+        id<MTL4CommandAllocator> frameAllocators[FRAMES];
+        id<MTLBuffer> sources[FRAMES], outputs[FRAMES];
+        for (NSUInteger frame = 0; frame < FRAMES; ++frame) {
+            frameAllocators[frame] = [device newCommandAllocator];
+            sources[frame] = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            outputs[frame] = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            assert(frameAllocators[frame] && sources[frame] && outputs[frame]);
+            memset(sources[frame].contents, (int)(0x40 + frame), bytes);
+        }
+        for (NSUInteger frame = 0; frame < FRAMES; ++frame) {
+            [reused beginCommandBufferWithAllocator:frameAllocators[frame]];
+            encoder = [reused computeCommandEncoder];
+            [encoder copyFromBuffer:sources[frame] sourceOffset:0 toBuffer:outputs[frame] destinationOffset:0 size:bytes];
+            [encoder endEncoding];
+            [reused endCommandBuffer];
+            id<MTL4CommandBuffer> one[] = {reused};
+            [queue commit:one count:1];
+        }
+        [queue signalEvent:event value:60];
+        assert([event waitUntilSignaledValue:60 timeoutMS:5000]);
+        for (NSUInteger frame = 0; frame < FRAMES; ++frame) {
+            const uint8_t *out = outputs[frame].contents;
+            assert(out[0] == 0x40 + frame && out[bytes - 1u] == 0x40 + frame);
+            [frameAllocators[frame] reset];
+        }
+    }
+
     // Queue-wide residency feeding the BDA address registry without per-command-buffer useResidencySet:.
     {
         MTL4LibraryDescriptor *bdaLibDesc = [MTL4LibraryDescriptor new];
