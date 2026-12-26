@@ -375,6 +375,9 @@ struct GarnetCLI {
             for name in res.disabledKexts {
                 print("  WARNING: disabled \(name): its files are not in EFI/OC/Kexts/")
             }
+            for setting in res.remainingSecuritySettings {
+                print("  NOTE: \(setting) is still set. Garnet may have added it: remove it in config.plist if nothing else on this Mac needs it.")
+            }
             print("  Removed Garnet EFI artifacts: \(res.removedArtifacts.count)")
             for item in res.removedArtifacts {
                 print("    - \(item)")
@@ -787,6 +790,9 @@ struct GarnetCLI {
 
         if resolvedMode.autoDetected && !parsed.flags.contains("--json") {
             print("Auto-detected BootKC installation; using --mode bootkc (pass --mode auxkc to override).")
+        }
+        if let warning = ChannelReleaseManager.downgradeWarning(payloadURL: payloadURL, env: env) {
+            fputs("WARNING: \(warning)\n", stderr)
         }
 
         let opts = InstallOptions(

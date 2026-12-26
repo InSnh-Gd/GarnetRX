@@ -2296,6 +2296,13 @@ struct GarnetCoreTestsRunner {
               && strippedTokens.contains("alcid=11") && !strippedTokens.contains("garnet=1")
               && extraGarnetTokens.allSatisfy { !strippedTokens.contains($0) }
               && strippedResizeApple == 0 && strippedResizeUefi == -1)
+        let strippedVars = ((strippedRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any]
+        let strippedCSR = (strippedVars?["csr-active-config"] as? Data).map(Array.init) ?? []
+        check("OC restore --strip-only names the relaxed security settings it leaves",
+              strippedTokens.contains("amfi=0x80") == stripRes.remainingSecuritySettings.contains("amfi=0x80")
+              && strippedCSR.contains(where: { $0 != 0 })
+                  == stripRes.remainingSecuritySettings.contains(where: { $0.hasPrefix("csr-active-config = ") }),
+              detail: "\(stripRes.remainingSecuritySettings)")
 
         var refusedRestoreSym = false
         do { _ = try OpenCoreValidator.restore(targetURL: symLink) } catch { refusedRestoreSym = true }
@@ -2739,10 +2746,18 @@ struct GarnetCoreTestsRunner {
               && !skipFlagBootouts.contains("com.garnet.recovery") && skipFlagBootouts.contains("com.garnet.native")
               && !skipEnvBootouts.contains("com.garnet.recovery") && skipEnvBootouts.contains("com.garnet.native-translate"))
 
+        let foreignICDURL = sysRoot.appendingPathComponent("Library/Vulkan/icd.d/other_icd.json")
+        try fm.createDirectory(at: foreignICDURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: foreignICDURL)
         let unRes = try SystemDiskInstaller.uninstall(
             options: UninstallOptions(removeDenylist: false, dryRun: false, allowNonRootSandbox: true, skipRecoveryDaemonBootout: true),
             env: env
         )
+        check("Uninstall keeps another vendor's Vulkan driver file and removes the empty directories",
+              fm.fileExists(atPath: foreignICDURL.path)
+              && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path)
+              && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Vulkan/lib").path))
+        try fm.removeItem(at: sysRoot.appendingPathComponent("Library/Vulkan"))
         check("Uninstall removed Garnet.kext, recovery daemon, self-contained garnetctl & preserved foreign AuxKC",
               unRes.executed && !unRes.auxKCRemoved && unRes.preservedForeignAuxKexts.count == 1
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext").path)

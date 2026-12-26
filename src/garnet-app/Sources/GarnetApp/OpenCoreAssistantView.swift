@@ -400,6 +400,11 @@ struct OpenCoreAssistantView: View {
                             .font(.callout)
                             .foregroundStyle(.orange)
                     }
+                    if !rest.remainingSecuritySettings.isEmpty {
+                        Label(L10n.format(.ocRemainingSecurity, lang, rest.remainingSecuritySettings.joined(separator: ", ")), systemImage: "lock.open")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                    }
                 }
             }
 

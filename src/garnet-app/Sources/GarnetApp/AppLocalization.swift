@@ -263,6 +263,7 @@ enum L10nKey: String, CaseIterable {
     case ocStrippedInPlace
     case ocPreRestoreBackup
     case ocDisabledKexts
+    case ocRemainingSecurity
     case ocRemovedArtifacts
     case ocWhatChanges
     case ocWhatChangesBootKC
@@ -1294,6 +1295,7 @@ extension L10nKey {
         case .ocStrippedInPlace: return "Removed Garnet entries in place (no baseline backup found)."
         case .ocPreRestoreBackup: return "Pre-restore backup: %1$@"
         case .ocDisabledKexts: return "Disabled because their files are missing from EFI/OC/Kexts: %1$@"
+        case .ocRemainingSecurity: return "Still set, and Garnet may have added it. Remove it from config.plist if nothing else on this Mac needs it: %1$@"
         case .ocRemovedArtifacts: return "Removed %1$d Garnet EFI files."
         case .ocWhatChanges: return "What Changes & Emergency Recovery"
         case .ocWhatChangesBootKC: return "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), stages verified BootKC Garnet, GarnetHDAU, and GarnetAccel kexts, GarnetPCIBarCompat.kext (Full-BAR), optional SMCGarnetGPU.kext (when Lilu and VirtualSMC are enabled), GarnetRecover.efi, and GarnetAnchorInjector.kext (AMFIAnchor mode). Restore removes Garnet kexts without touching Lilu or AMFIAnchor, then restores your baseline backup or strips Garnet entries."

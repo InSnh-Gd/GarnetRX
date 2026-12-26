@@ -175,6 +175,8 @@ public struct OpenCoreRestoreResult: Codable, Equatable, Sendable {
     /// Kernel.Add entries the restored config had enabled but that are not on the ESP,
     /// written with Enabled = false.
     public let disabledKexts: [String]
+    /// Relaxed security settings a strip-only restore leaves in place, because they may be the user's own.
+    public let remainingSecuritySettings: [String]
 }
 
 public struct MultiDisplayToggleResult: Codable, Equatable, Sendable {
@@ -2856,6 +2858,7 @@ public enum OpenCoreValidator {
         }
 
         var disabledKexts: [String] = []
+        var remainingSecuritySettings: [String] = []
         let newData: Data
         if let restoredData {
             var format = PropertyListSerialization.PropertyListFormat.xml
@@ -2871,6 +2874,7 @@ public enum OpenCoreValidator {
                 throw OpenCoreConfigureError.failed("Root object of \(configURL.path) must be a dictionary")
             }
             stripGarnetEntries(from: &root)
+            remainingSecuritySettings = relaxedSecuritySettings(in: root)
             newData = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
         }
 
@@ -2940,7 +2944,8 @@ public enum OpenCoreValidator {
             stripOnly: effectiveStripOnly,
             removedArtifacts: removed,
             archivedBaselinePath: archivedBaselinePath,
-            disabledKexts: disabledKexts
+            disabledKexts: disabledKexts,
+            remainingSecuritySettings: remainingSecuritySettings
         )
     }
 
@@ -3570,6 +3575,18 @@ public enum OpenCoreValidator {
 
         // Insert Lilu -> AMFIAnchor -> GarnetAnchorInjector at index 0 (guaranteed before AMFIPass.kext and other plugins).
         return [finalLilu, finalAmfi, finalInj] + result
+    }
+
+    private static func relaxedSecuritySettings(in root: [String: Any]) -> [String] {
+        let vars = (((root["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[nvramBootGUID] as? [String: Any]) ?? [:]
+        var found = ((vars["boot-args"] as? String) ?? "")
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .filter { $0.hasPrefix("amfi=") || $0.hasPrefix("amfi_get_out_of_my_way=") }
+        if let csr = decodeCSRConfig(vars["csr-active-config"] as? Data), csr != 0 {
+            found.append(String(format: "csr-active-config = 0x%04X", csr))
+        }
+        return found
     }
 
     private static func stripGarnetEntries(from root: inout [String: Any]) {

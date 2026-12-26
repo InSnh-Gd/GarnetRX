@@ -490,6 +490,12 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
     // 8. ChannelCLIArgs parsing.
     let cliStatus = try ChannelCLIArgs.parse(["status", "--json", "--sysroot", "/tmp/sr"])
     let cliSet = try ChannelCLIArgs.parse(["set", "cutting-edge", "--json"])
+    let feedPage = URL(string: "https://api.github.com/repos/InSnh-Gd/GarnetRX/releases")!
+    let customFeed = URL(string: "https://example.com/feed.json")!
+    check("Release feed asks GitHub for 100 entries and leaves other feeds alone",
+          ChannelReleaseManager.releaseFeedPageURL(feedPage).absoluteString == feedPage.absoluteString + "?per_page=100"
+          && ChannelReleaseManager.releaseFeedPageURL(customFeed) == customFeed)
+
     let cliCheck = try ChannelCLIArgs.parse(["check", "--channel", "stable", "--releases-json", "/tmp/r.json", "--force-channel"])
     var rejectedBadChannel = false
     do { _ = try ChannelCLIArgs.parse(["set", "nightly"]) }
