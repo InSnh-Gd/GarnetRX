@@ -20,6 +20,7 @@ IOLock *gAudioNotifyLock = nullptr;
 thread_call_t gAudioNotifyCall = nullptr;
 IOService *gAudioNotifyPending[kMaxAudioNotifySlots] {};
 volatile uint32_t gAudioNotifyInFlight = 0u;
+rdna4audio::WallDtoClients gWallDtoClients {}; // guarded by gAudioNotifyLock
 
 IOLock *ensure_audio_notify_lock() {
 	IOLock *lk = __atomic_load_n(&gAudioNotifyLock, __ATOMIC_ACQUIRE);
@@ -103,6 +104,27 @@ void audio_queue_property_notify(IOService *fb) {
 
 	if (queued) {
 		(void)thread_call_enter(call);
+	}
+}
+
+void wall_dto_start(const AudioRuntimeState &st, const rdna4aux::ActiveOutput &out,
+                    uint64_t pixelClockHz) {
+	IOLock *lk = ensure_audio_notify_lock();
+	if (!lk) return;
+	IOLockLock(lk);
+	rdna4audio::wallDtoAdd(gWallDtoClients, &st, out, pixelClockHz);
+	IOLockUnlock(lk);
+}
+
+void wall_dto_stop(const AudioRuntimeState &st, const rdna4audio::AudioHw &hw) {
+	IOLock *lk = ensure_audio_notify_lock();
+	if (!lk) return;
+	IOLockLock(lk);
+	rdna4audio::wallDtoRemove(gWallDtoClients, &st);
+	const rdna4audio::WallDtoClients playing = gWallDtoClients;
+	IOLockUnlock(lk);
+	if (hw.wrSeg1 && !rdna4audio::wallDtoRetarget(hw, playing)) {
+		::amdgpu::rdna4_logf("dcn-audio: wall clock could not follow the remaining display");
 	}
 }
 
@@ -235,6 +257,7 @@ bool audioApply(IOService *fb, AudioRuntimeState &st,
 		}
 	}
 
+	pixelClockHz = rdna4audio::liveAudioPixelClockHz(hw, out, pixelClockHz);
 	const rdna4audio::AudioConfig resolvedCfg =
 	    rdna4audio::resolveEffectiveAudioConfig(out, st.caps, effectiveCfg);
 	// Skip live hardware reprogramming when the exact same audio configuration is
@@ -257,6 +280,7 @@ bool audioApply(IOService *fb, AudioRuntimeState &st,
 	    rdna4audio::configureDisplayAudio(hw, out, st.caps, pixelClockHz,
 	                                      dpLinkRateCode, effectiveCfg);
 	if (!r.ok) {
+		wall_dto_stop(st, hw);
 		st.active = false;
 		st.liveKey = {};
 		snprintf(st.stateText, sizeof(st.stateText),
@@ -270,6 +294,7 @@ bool audioApply(IOService *fb, AudioRuntimeState &st,
 		st.overrideRateHz = overrideCfg->sampleRateHz;
 		st.overrideChannels = overrideCfg->channels;
 	}
+	wall_dto_start(st, out, pixelClockHz);
 	st.active = true;
 	st.azaliaProgrammed = r.azaliaProgrammed;
 	st.endpoint = r.endpoint;
@@ -322,6 +347,7 @@ void audioTeardown(IOService *fb, AudioRuntimeState &st,
 		::amdgpu::rdna4_logf("dcn-audio: display audio disabled (%s, DIG%u EP%u)",
 		                     reason ? reason : "teardown", st.dig, st.endpoint);
 	}
+	wall_dto_stop(st, hw);
 	st.active = false;
 	st.azaliaProgrammed = false;
 	st.liveKey = {};

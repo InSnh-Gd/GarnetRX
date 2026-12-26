@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "dcn41_modeset.h"
+#include "dcn_hdmi_y420_pure.h"
 #include "dp_edid_aux.h"
 #include "edid_modes_pure.h"
 
@@ -693,6 +694,65 @@ inline bool wallDtoMatches(const AudioHw &hw, const rdna4aux::ActiveOutput &out,
 	const uint32_t mod = hw.rdSeg1(hw.cookie, kSeg1AudioDto0Module);
 	const uint32_t phase = hw.rdSeg1(hw.cookie, kSeg1AudioDto0Phase);
 	return mod == static_cast<uint32_t>(module) && phase == kAudioDtoPhase100Hz;
+}
+
+// Clock the HDMI TMDS audio registers count against. TMDS sends YCbCr 4:2:0 at half the timing's
+// pixel clock, so the wall DTO and N/CTS need the halved value. The live OPTC format is read
+// because a mode set can fall back to 4:2:0 or RGB after the caller picked its timing.
+inline uint64_t liveAudioPixelClockHz(const AudioHw &hw, const rdna4aux::ActiveOutput &out,
+                                      uint64_t pixelClockHz) {
+	if (!out.found || out.isDp || out.isHpo || !hw.rdSeg2) return pixelClockHz;
+	const uint32_t fmt = hw.rdSeg2(hw.cookie, rdna4hdmi420::kSeg2Optc0DataFmt +
+	                                              out.otg * rdna4hdmi420::kSeg2OdmStride);
+	const bool y420 = fmt != 0xffffffffu &&
+	                  (fmt & rdna4hdmi420::kOptcDataFmtMask) == 2u;
+	return y420 ? pixelClockHz / 2u : pixelClockHz;
+}
+
+// Displays with running audio. They share one DCCG wall-clock DTO, so when the display it follows
+// stops, the DTO has to move to one that still plays.
+struct WallDtoClients {
+	struct Entry {
+		const void *owner { nullptr };
+		rdna4aux::ActiveOutput out {};
+		uint64_t pixelClockHz { 0u };
+	};
+	static constexpr uint32_t kMax = 4u;
+	Entry entries[kMax] {};
+};
+
+inline void wallDtoRemove(WallDtoClients &c, const void *owner) {
+	for (auto &e : c.entries) {
+		if (e.owner == owner) e = {};
+	}
+}
+
+inline void wallDtoAdd(WallDtoClients &c, const void *owner, const rdna4aux::ActiveOutput &out,
+                       uint64_t pixelClockHz) {
+	wallDtoRemove(c, owner);
+	for (auto &e : c.entries) {
+		if (e.owner == nullptr) {
+			e.owner = owner;
+			e.out = out;
+			e.pixelClockHz = pixelClockHz;
+			return;
+		}
+	}
+}
+
+// Point the DTO at a display that still plays, unless it already follows one. HDMI goes first, as
+// in dce110_setup_audio_dto.
+inline bool wallDtoRetarget(const AudioHw &hw, const WallDtoClients &c) {
+	for (const auto &e : c.entries) {
+		if (e.owner != nullptr && wallDtoMatches(hw, e.out, e.pixelClockHz)) return true;
+	}
+	for (uint32_t pass = 0u; pass < 2u; ++pass) {
+		const bool wantDp = pass != 0u;
+		for (const auto &e : c.entries) {
+			if (e.owner != nullptr && e.out.isDp == wantDp) return programWallDto(hw, e.out, e.pixelClockHz);
+		}
+	}
+	return true;
 }
 
 struct LiveAudioKey {
