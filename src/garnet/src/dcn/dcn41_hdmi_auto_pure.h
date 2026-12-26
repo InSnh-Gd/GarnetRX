@@ -1377,6 +1377,14 @@ inline bool allow_secondary_hdmi_frl(rdna4atom::FrlEncoderBudget &budget,
 	return budget.try_acquire(secondaryDig);
 }
 
+// The same limit for a mode change: `userDigs` holds the DIG of every output that runs FRL now.
+inline bool hdmi_frl_free_for(uint32_t dig, const uint32_t *userDigs, uint32_t count) {
+	for (uint32_t i = 0u; i < count; ++i) {
+		if (userDigs[i] < 4u && userDigs[i] != dig) return false;
+	}
+	return true;
+}
+
 inline rdna4aux::ActiveOutput active_output_for_route(const SecondaryRoute &sec, bool isHdmiMode) {
 	rdna4aux::ActiveOutput out {};
 	if (!route_valid(sec)) return out;

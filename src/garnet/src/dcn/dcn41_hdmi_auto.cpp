@@ -1698,7 +1698,7 @@ bool plan_and_try_rung(GarnetDriver *owner,
 
 	const bool allowFrl = !cand.isDp && !cand.isPassiveDpPlus && rdna4hdmiauto::allow_secondary_hdmi_frl(
 	    frlBudget, pctx.primaryIsHdmiFrl, static_cast<uint8_t>(pctx.priDig), cand.dig,
-	    hdmiFrlLatchedOn() && hdmiFrlPhyReady());
+	    hdmiFrlAllowedFor(cand.dig));
 	rdna4hdmiauto::HdmiNegotiatedMode effMode = mode;
 	bool candIsFrl = !cand.isDp && allowFrl && !mode.useYCbCr420 &&
 	                 (mode.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz);
@@ -3175,6 +3175,21 @@ void sync_secondary_hdr10_gamma_locked(uint32_t displayIndex,
 	}
 }
 
+bool hdmiFrlAllowedFor(uint32_t dig) {
+	if (!hdmiFrlLatchedOn() || !hdmiFrlPhyReady()) return false;
+	uint32_t users[kMaxSecondarySlots + 1u] {};
+	uint32_t count = 0u;
+	users[count++] = garnet_primary_fb_frl_dig();
+	for (uint32_t i = 0u; i < kMaxSecondarySlots; ++i) {
+		const ActiveSecondarySlot &sl = gActiveSlots[i];
+		if (sl.active && !sl.route.isDp &&
+		    sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl) {
+			users[count++] = sl.route.dig;
+		}
+	}
+	return rdna4hdmiauto::hdmi_frl_free_for(dig, users, count);
+}
+
 bool secondary_link_encoder_flags(uint32_t displayIndex, bool *outIsHpo, bool *outIsFrl) {
 	if (outIsHpo) *outIsHpo = false;
 	if (outIsFrl) *outIsFrl = false;
@@ -3587,7 +3602,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			}
 		}
 		rdna4hdmi::HdmiModePlan hdmiPlan = planHdmiRuntimeMode(
-		    target, sl.mode.caps, sl.scdc, desiredBpc, wantHdr10, /*dscBppX16=*/0u,
+		    sl.route.dig, target, sl.mode.caps, sl.scdc, desiredBpc, wantHdr10, /*dscBppX16=*/0u,
 		    /*allowSdrBpcFallback=*/!wantHdr10, allowSecDualDsc, singlePipeMaxClkKhz);
 		if (hdmiPlan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
 		    !rdna4fbprimary::depth_supported_on_link(depth, hdmiPlan.bpc)) {
@@ -3753,7 +3768,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				//   Pass 0: compressed FRL + DSC 1.2a at a lower FRL rate (if sink supports DSC and
 				//           the failure was not a pre-PHY SCDC I2C bus failure).
 				//   Pass 1: 8-bpc HDMI 2.0 TMDS for SDR requests (!wantHdr10).
-				const bool allowFrlNow = hdmiFrlLatchedOn() && hdmiFrlPhyReady();
+				const bool allowFrlNow = hdmiFrlAllowedFor(sl.route.dig);
 				const bool tryDscPass = (sw.frlTrainStatus != rdna4hdmi::FrlTrainStatus::ScdcIoError);
 				for (uint32_t fbPass = 0u; fbPass < 2u && sw.status != rdna4hdmi::HdmiSwitchStatus::Ok; ++fbPass) {
 					if (fbPass == 0u && !tryDscPass) continue;
@@ -3923,7 +3938,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				        ? rdna4mhdml::find_solved_head(*rollbackPlan.ptr, targetDisplayId)
 				        : nullptr;
 				rdna4hdmi::HdmiModePlan rbPlan = planHdmiRuntimeMode(
-				    sl.mode.timing, sl.mode.caps, sl.scdc, sl.mode.bpc ? sl.mode.bpc : 8u,
+				    sl.route.dig, sl.mode.timing, sl.mode.caps, sl.scdc, sl.mode.bpc ? sl.mode.bpc : 8u,
 				    sl.mode.hdrEnabled, /*dscBppX16=*/0u, /*allowSdrBpcFallback=*/!sl.mode.hdrEnabled,
 				    sl.odmCombined, singlePipeMaxClkKhz);
 				bool rbLinkOk = false;

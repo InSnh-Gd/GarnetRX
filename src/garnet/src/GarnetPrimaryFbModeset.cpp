@@ -984,7 +984,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                 }
             } else {
                 hdmiPlan = rdna4dcn::planHdmiRuntimeMode(
-                    mode.timing, mode.caps, sc->scdc, 8u, /*hdr10=*/false, 0u, /*allowSdrBpcFallback=*/false);
+                    cand.dig, mode.timing, mode.caps, sc->scdc, 8u, /*hdr10=*/false, 0u, /*allowSdrBpcFallback=*/false);
                 if (hdmiPlan.status == rdna4hdmi::HdmiPlanStatus::Ok) {
                     rdna4hdmi::HdmiRoute hRoute {};
                     hRoute.otg     = cand.otg;
@@ -1396,7 +1396,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             }
         }
         hdmiPlan = rdna4dcn::planHdmiRuntimeMode(
-            timing, fHdmiCaps, fScdcProbe, hdmiWantBpc, hdmiWantHdr, /*dscBppX16=*/0u,
+            fActiveOutput.dig, timing, fHdmiCaps, fScdcProbe, hdmiWantBpc, hdmiWantHdr, /*dscBppX16=*/0u,
             /*allowSdrBpcFallback=*/!hdmiWantHdr, allowHdmiDualDsc, singlePipeMaxClkKhz);
         if (hdmiPlan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
             !rdna4fbprimary::depth_supported_on_link(static_cast<int32_t>(depth), hdmiPlan.bpc)) {
@@ -1774,7 +1774,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 const bool sameTiming =
                     !hwGeomMismatch && (curPixClkHz != 0ull) &&
                     rdna4fbprimary::same_physical_timing(curTiming, timing);
-                const bool allowFrlNow = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+                const bool allowFrlNow = rdna4dcn::hdmiFrlAllowedFor(fActiveOutput.dig);
                 const bool allowHdmiDualDsc = allowOdm && !rdna4dcn::autoSecondaryIsActive();
                 uint32_t singlePipeMaxClkKhz = 0u;
                 if (fMaxDispClkKhz > 0u) {

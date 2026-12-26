@@ -700,7 +700,8 @@ uint16_t hdmiDscForcedBppX16() {
     return static_cast<uint16_t>(state & 0xFFFFu);
 }
 
-rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming &target,
+rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(uint32_t dig,
+                                            const rdna4edidmodes::DetailedTiming &target,
                                             const rdna4hdmiauto::HdmiSinkCaps &caps,
                                             const rdna4hdmiauto::ScdcProbe &scdc,
                                             uint8_t bpc,
@@ -709,7 +710,7 @@ rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming
                                             bool allowSdrBpcFallback,
                                             bool allowDualDsc,
                                             uint32_t singlePipeMaxClkKhz) {
-    const bool allowFrl = hdmiFrlLatchedOn() && hdmiFrlPhyReady();
+    const bool allowFrl = hdmiFrlAllowedFor(dig);
     const bool allowAllm = hdmiAllmEnabled();
     const bool allowY420 = hdmiY420LatchedOn();
     const uint16_t effDscBpp = (dscBppX16 != 0u) ? dscBppX16 : hdmiDscForcedBppX16();
@@ -770,8 +771,8 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
         return out;
     }
     if (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl &&
-        (!hdmiFrlLatchedOn() || !hdmiFrlPhyReady())) {
-        RDNA4LOG("hdmi-modeset: refusing HDMI 2.1 FRL on OTG%u DIG%u (optIn=%u phyReady=%u)",
+        !hdmiFrlAllowedFor(route.dig)) {
+        RDNA4LOG("hdmi-modeset: refusing HDMI 2.1 FRL on OTG%u DIG%u (optIn=%u phyReady=%u; otherwise in use by another display)",
                  route.otg, route.dig, hdmiFrlLatchedOn() ? 1u : 0u, hdmiFrlPhyReady() ? 1u : 0u);
         out.status = rdna4hdmi::HdmiSwitchStatus::FrlTrainFailed;
         return out;

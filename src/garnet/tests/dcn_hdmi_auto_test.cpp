@@ -1163,6 +1163,12 @@ void test_atombios_routing_dp_and_frl_budget() {
 		rdna4atom::FrlEncoderBudget b3 {};
 		expect(!allow_secondary_hdmi_frl(b3, /*primaryIsHdmiFrl=*/false, 0u, 1u, /*frlOptIn=*/false),
 		       "secondary HDMI stays TMDS when FRL opt-in is off");
+
+		const uint32_t none[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+		const uint32_t one[2] = { 0xFFFFFFFFu, 3u };
+		expect(hdmi_frl_free_for(1u, none, 2u), "a mode change may use FRL when no display runs it");
+		expect(hdmi_frl_free_for(3u, one, 2u), "the display that runs FRL may keep it");
+		expect(!hdmi_frl_free_for(1u, one, 2u), "another display running FRL leaves only TMDS");
 	}
 
 	// 5. Secondary DP mode negotiation + board maxLinkRateMbps cap.
