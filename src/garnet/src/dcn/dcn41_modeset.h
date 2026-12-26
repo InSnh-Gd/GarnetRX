@@ -3060,7 +3060,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 			    rdna4uhbr::computeUhbrPayloadSlots(reqKbps, cand.targetLinkRate, cand.targetLanes);
 			if (!pp.valid) continue;
 			const uint16_t hblankSym = rdna4uhbr::computeHblankMinSymbolWidth(
-			    target, candBpc, cand.useDsc, cand.dscBppX16, cand.targetLinkRate, cand.targetLanes);
+			    target, candBpc, cand.useDsc, cand.useDsc ? dscParamsOut->bppX16 : 0u);
 
 			const bool reuseLiveUhbr = (rungIdx == 0u) && !forceRetrain && snap.wasHpo &&
 			                           snap.linkRate == cand.targetLinkRate && snap.lanes == cand.targetLanes &&

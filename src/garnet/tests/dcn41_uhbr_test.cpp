@@ -881,8 +881,14 @@ void test128b132bTrainingAndPayloadMath() {
 		const PayloadPlan pBad = computeUhbrPayloadSlots(requiredRgbKbps(2124000000ULL, 10u), kDpLinkRateUhbr10, 4u);
 		expect(!pBad.valid, "Oversubscribed payload (>63 slots) cleanly rejected");
 
-		const uint32_t hblankSym = computeHblankMinSymbolWidth(t160, 10u, false, 0u, kDpLinkRateUhbr13_5, 4u);
-		expect(hblankSym > 0u && hblankSym < 0x3fffu, "HBLANK_MIN_SYMBOL_WIDTH computed in valid range");
+		const uint32_t hblankSym = computeHblankMinSymbolWidth(t160, 10u, false, 0u);
+		expect(hblankSym == t160.hBlank * 30u / 128u, "HBLANK_MIN_SYMBOL_WIDTH follows the stream's own slots");
+		// Same values as set_hpo_dp_hblank_min_symbol_width() for an 80-pixel CVT-RB2 HBLANK.
+		rdna4edidmodes::DetailedTiming rb2 {};
+		rb2.hBlank = 80u;
+		expect(computeHblankMinSymbolWidth(rb2, 10u, false, 0u) == 18u, "10 bpc RGB: 80 px * 30 bpp");
+		expect(computeHblankMinSymbolWidth(rb2, 8u, false, 0u) == 15u, "8 bpc RGB: 80 px * 24 bpp");
+		expect(computeHblankMinSymbolWidth(rb2, 10u, true, 12u * 16u) == 7u, "DSC: 80 px * 12 bpp");
 	}
 
 	// Full 128b/132b LT state machine (TPS1 -> 2x TPS2+FFE -> CDS -> exit+ACTIVE) + LTTPR non-transparent
@@ -924,7 +930,7 @@ void test128b132bTrainingAndPayloadMath() {
 		// Program SST MST-framed payload + SAT + ACT + VC_RATE + HBLANK
 		const auto t160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
 		const PayloadPlan pp = computeUhbrPayloadSlots(requiredRgbKbps(t160.pixelClockHz, 10u), kDpLinkRateUhbr20, 4u);
-		const uint32_t hblankSym = computeHblankMinSymbolWidth(t160, 10u, false, 0u, kDpLinkRateUhbr20, 4u);
+		const uint32_t hblankSym = computeHblankMinSymbolWidth(t160, 10u, false, 0u);
 		expect(programUhbrPayload(hpoHw, out, 0u, 1u, pp, hblankSym),
 		       "programUhbrPayload writes MSTM_CTRL, 0x2C0/0x1C0..0x1C2, SAT_VC0, SAT_UPDATE, ACT, VC_RATE");
 		expect(mock.wroteDpcd(0x0111u, 0x01u), "Mandatory SST MST framing DPCD 0x0111=1 written");
