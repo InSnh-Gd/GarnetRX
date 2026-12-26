@@ -173,6 +173,8 @@ typedef struct garnet_fg_frame_v1 {
     float delta_time_seconds;
     float jitter_x;
     float jitter_y;
+    /* previous position = current position + motion * scale, in pixels of the input resolution,
+     * x to the right and y down. */
     float motion_scale_x;
     float motion_scale_y;
     float pre_exposure;
