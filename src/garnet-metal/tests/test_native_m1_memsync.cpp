@@ -332,6 +332,19 @@ static int test_memory_bar_recycle_and_heap() {
         CHECK(st.gtt_cached_bytes == (128ull << 20));
         CHECK(st.cap_evictions >= 1u);
 
+        /* Idle recycle entries are released by the next pool sweep. */
+        PureVramRecyclePool idle_pool(mock.ops(), 1ull << 20, 1ull << 20);
+        NativeBo idle_bo = {};
+        CHECK(idle_pool.acquire(64ull * 1024ull, kPageBytes, MemDomain::Vram, vram_vm,
+                                false, 1u, false, idle_bo, &reused, err));
+        idle_pool.recycle(idle_bo);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+        NativeBo after_idle = {};
+        CHECK(idle_pool.acquire(64ull * 1024ull, kPageBytes, MemDomain::Vram, vram_vm,
+                                false, 1u, false, after_idle, &reused, err));
+        CHECK(!reused && idle_pool.stats().idle_evictions >= 1u);
+        idle_pool.recycle(after_idle);
+
         /* 1c. NativeHeap (MTLHeap): 256B linear, 64 KiB SW_64KB_2D tiled, makeAliasable & useHeap gate. */
         NativeBo heap_bo = {};
         CHECK(pool->acquire(256ull * 1024ull, kTiled64KAlignBytes, MemDomain::Vram,
@@ -424,6 +437,13 @@ static int test_surface_descriptors_and_tier2_heap() {
         td2d.mipmap_levels = 10u;
         td2d.force_sw_64kb_2d = true;
         td2d.allow_dcc = true;
+
+        NativeTextureDesc mipArray = td2d;
+        mipArray.array_length = 4u;
+        CHECK(!native_texture_dcc_allowed(mipArray));
+        NativeSurfaceLayout mipArrayLayout;
+        CHECK(ctx.compute_layout(mipArray, mipArrayLayout, err));
+        CHECK(!mipArrayLayout.gfx12_dcc_enabled);
 
         NativeSurfaceLayout lay2d;
         CHECK(ctx.compute_layout(td2d, lay2d, err));

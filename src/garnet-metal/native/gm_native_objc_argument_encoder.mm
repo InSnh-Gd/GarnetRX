@@ -11,6 +11,7 @@
 #import "gm_native_objc_ift.h"
 #import "gm_native_objc_mtl4.h"
 #import "gm_native_objc_reflection.h"
+#import "gm_native_objc_resource_heap.h"
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sparse.h"
 #import "gm_native_objc_texture.h"
@@ -75,6 +76,8 @@ static void bad_argument(NSString *reason) {
     for (MTLDataType type : types) {
         if (field.type != type) continue;
         std::memcpy(static_cast<uint8_t *>(_buffer.contents) + _offset + field.offset, &value, sizeof(value));
+        if ([_buffer gmIsManagedDualCopy])
+            [_buffer didModifyRange:NSMakeRange(_offset + field.offset, sizeof(value))];
         return;
     }
     bad_argument([NSString stringWithFormat:@"argument ID %lu has another type", (unsigned long)index]);
@@ -100,6 +103,8 @@ static void bad_argument(NSString *reason) {
     case MTLDataTypeInstanceAccelerationStructure:
         bad_argument([NSString stringWithFormat:@"argument ID %lu is not constant data", (unsigned long)index]);
     default:
+        if ([_buffer gmIsManagedDualCopy])
+            [_buffer didModifyRange:NSMakeRange(_offset + field.offset, field.size)];
         return static_cast<uint8_t *>(_buffer.contents) + _offset + field.offset;
     }
 }
@@ -250,6 +255,8 @@ GM_RANGE_SETTER(setIntersectionFunctionTables, setIntersectionFunctionTable)
 }
 
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
-- (NSUInteger)maxArgumentBufferSamplerCount { return 500000u; } /* shares the resource heap with textures */
+- (NSUInteger)maxArgumentBufferSamplerCount {
+    return static_cast<NSUInteger>(gm::native::mtl::ResourceHeap::kMaxCount - 1u);
+}
 
 @end

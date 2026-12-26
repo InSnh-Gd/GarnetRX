@@ -240,6 +240,7 @@ int ac_drm_bo_free(struct ac_drm_device *dev, struct ac_drm_bo buf_handle);
 int ac_drm_bo_export(struct ac_drm_device *dev, struct ac_drm_bo buf_handle,
                      enum amdgpu_bo_handle_type type, uint32_t *shared_handle);
 bool ac_drm_darwin_has_vm_prt(struct ac_drm_device *);
+bool ac_drm_darwin_has_sdma_timeline(struct ac_drm_device *dev);
 enum { ACD_KEXT_RING_COMPUTE, ACD_KEXT_RING_SDMA, ACD_KEXT_RING_GFX };
 struct acd_kext;
 inline int ac_drm_darwin_bo_import_handle(struct ac_drm_device *, uint32_t, uint64_t,
@@ -309,6 +310,7 @@ struct gm_aco_compute_compile_options {
     bool gfx12_cs_private_stack_opt = true;
     bool partial_threadgroups = false;
     bool dynamic_workgroup_size = false;
+    bool fold_indirect_grid = false;
     bool enable_inline_buffer_sgprs = true;
     gm_gfx12_rt_lower_options rt_opts = {};
     bool record_asm = true;
@@ -325,7 +327,11 @@ struct gm_aco_compiled_shader {
     uint32_t num_user_sgprs = 4;
     uint32_t inline_buffer_mask = 0;
     bool uses_tg_size_sgpr = false;
+    uint32_t tgid_xyz_mask = 0x7u;
+    uint32_t tidig_comp_cnt = 2u;
+    bool uses_buffer_lengths = false;
     bool uses_grid_tiles = false;
+    bool folded_indirect_grid = false;
     uint32_t lowered_workgroup_size[3] = {0, 0, 0};
     bool uses_tier2_heap = false;
     bool reads_memory_pointers = false;

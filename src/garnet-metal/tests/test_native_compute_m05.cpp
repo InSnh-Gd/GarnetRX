@@ -298,6 +298,88 @@ static int test_shader_rsrc_and_stage_table_zero_page() {
     return 0;
 }
 
+static int test_lds_rounding_and_direct_yz_slices() {
+    ++g_tests_run;
+    gm_native_gpu_profile_t prof = {};
+    CHECK(gm_native_gpu_profile_from_geometry(&prof, GM_NATIVE_GC_12_0_0_NAVI44, 2u, 32u));
+    gm_native_shader_rsrc_input_t in = {};
+    in.num_vgprs = 8u;
+    in.wave_size = 64u;
+    in.exec_size_bytes = 64u;
+    gm_native_shader_rsrc_regs_t regs = {};
+    in.lds_bytes = 1u;
+    CHECK(gm_native_derive_shader_rsrc(&prof, &in, &regs));
+    CHECK(((regs.rsrc2 >> 15u) & 0x1FFu) == 2u);
+    in.lds_bytes = 1024u;
+    CHECK(gm_native_derive_shader_rsrc(&prof, &in, &regs));
+    CHECK(((regs.rsrc2 >> 15u) & 0x1FFu) == 2u);
+    in.lds_bytes = 1025u;
+    CHECK(gm_native_derive_shader_rsrc(&prof, &in, &regs));
+    CHECK(((regs.rsrc2 >> 15u) & 0x1FFu) == 4u);
+
+    const uint32_t groups[3] = {7u, 65536u, 65537u};
+    CHECK(gm_native_compute_direct_slice_count(groups) == 4u);
+    uint8_t seen[4][4] = {};
+    for (uint64_t i = 0u; i < 4u; ++i) {
+        gm_native_compute_direct_slice_t slice = {};
+        CHECK(gm_native_compute_direct_slice_at(groups, i, &slice));
+        CHECK(slice.start[0] == 0u && slice.groups[0] == 7u);
+        CHECK(slice.groups[1] <= GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ);
+        CHECK(slice.groups[2] <= GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ);
+        CHECK(slice.start[1] + slice.groups[1] <= groups[1]);
+        CHECK(slice.start[2] + slice.groups[2] <= groups[2]);
+        const uint32_t yi = slice.start[1] / GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ;
+        const uint32_t zi = slice.start[2] / GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ;
+        CHECK(yi < 2u && zi < 2u && seen[zi][yi]++ == 0u);
+    }
+    const uint32_t folded_groups[3] = {3u, 65536u, 2u};
+    uint64_t folded_total = 0ull;
+    CHECK(gm_native_fold_indirect_grid_total(folded_groups, &folded_total));
+    CHECK(folded_total == 393216ull);
+    uint32_t folded_id[3] = {};
+    CHECK(gm_native_fold_indirect_grid_id(65538ull, folded_groups, folded_id));
+    CHECK(folded_id[0] == 0u && folded_id[1] == 21846u && folded_id[2] == 0u);
+    const uint32_t too_many[3] = {UINT32_MAX, UINT32_MAX, 2u};
+    CHECK(!gm_native_fold_indirect_grid_total(too_many, &folded_total));
+    return 0;
+}
+
+static int test_buffer_lengths_binding_and_concurrent_hazards() {
+    ++g_tests_run;
+    gm::native::NativeKernelBindings bindings;
+    CHECK(!bindings.needs_table());
+    bindings.uses_buffer_lengths = true;
+    CHECK(bindings.needs_table());
+    gm::native::NativeKernelBindings decoded;
+    CHECK(gm::native::NativeKernelBindings::from_words(bindings.to_words(), decoded));
+    CHECK(decoded.uses_buffer_lengths && decoded.needs_table());
+
+    uint32_t words[512] = {};
+    gm_native_compute_ib_t ib;
+    CHECK(gm_native_ib_init(&ib, words, 512u));
+    gm_native_hazard_tracker_t hazard;
+    gm_native_hazard_init(&hazard, true);
+    gm_native_compute_encoder_t enc;
+    CHECK(gm_native_encoder_init(&enc, &ib, &hazard));
+    gm_native_compute_dispatch_t d = {};
+    d.code_va = 0x0000000100100000ull;
+    d.rsrc2 = 0x00001B88u;
+    d.wave_size = 64u;
+    d.threads[0] = 64u; d.threads[1] = 1u; d.threads[2] = 1u;
+    d.groups[0] = 1u; d.groups[1] = 1u; d.groups[2] = 1u;
+    gm_native_bo_access_t access = {0xABC000ull, 0u, 256u, GM_NATIVE_HAZARD_ACCESS_WRITE};
+    gm_native_hazard_op_t op = {&access, 1u, false, false, false, false};
+    enc.suppress_auto_hazards = false;
+    CHECK(gm_native_encoder_emit_dispatch(&enc, &d, &op));
+    enc.suppress_auto_hazards = true;
+    CHECK(gm_native_encoder_emit_dispatch(&enc, &d, &op));
+    CHECK(ib.l0_barriers_emitted == 0u);
+    enc.suppress_auto_hazards = false;
+    CHECK(gm_native_encoder_emit_dispatch(&enc, &d, &op));
+    CHECK(ib.l0_barriers_emitted == 1u);
+    return 0;
+}
+
 static int test_border_color_table() {
     ++g_tests_run;
     std::vector<uint32_t> mem(gm::native::kBorderColorTableBytes / 4u, 0u);
@@ -504,7 +586,8 @@ static int test_pm4_decomposed_region_origins_and_no_partial_tg() {
     const uint32_t nom[3] = {64u, 16u, 1u};
     const uint32_t threads[3] = {137u, 50u, 1u};
     gm_native_dispatch_threads_plan_t plan = {};
-    CHECK(gm::native::gm_native_runner_plan_dispatch_threads(threads, nom, false, false, false, &plan));
+    CHECK(!gm::native::gm_native_runner_plan_dispatch_threads(threads, nom, false, false, false, &plan));
+    CHECK(gm_native_plan_dispatch_threads(threads, nom, false, false, &plan));
     CHECK(plan.mode == GM_NATIVE_DT_DECOMPOSED);
     CHECK(plan.decomp.count == 4u);
 
@@ -738,6 +821,8 @@ int main() {
     if (test_elf_header_and_note_validation() != 0) return 1;
     if (test_all_six_rdna4_sku_profiles() != 0) return 1;
     if (test_shader_rsrc_and_stage_table_zero_page() != 0) return 1;
+    if (test_lds_rounding_and_direct_yz_slices() != 0) return 1;
+    if (test_buffer_lengths_binding_and_concurrent_hazards() != 0) return 1;
     if (test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() != 0) return 1;
     if (test_border_color_table() != 0) return 1;
     if (test_pm4_decomposed_region_origins_and_no_partial_tg() != 0) return 1;

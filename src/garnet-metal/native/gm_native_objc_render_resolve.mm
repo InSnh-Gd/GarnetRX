@@ -178,7 +178,10 @@ bool gmFits(NSUInteger size, uint32_t area, BOOL limited) {
         stencil && source.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
             ? MTLPixelFormatX32_Stencil8 : source.pixelFormat;
     GarnetNativeTexture *src = slice_view(source, readFormat, sourceLevel, sourceSlice, source.sampleCount > 1);
-    GarnetNativeTexture *zsrc = depth ? slice_view(depth, depth.pixelFormat, 0, depthSlice, true) : nil;
+    /* Depth/stencil attachments can target arbitrary mip levels; using level 0
+     * here silently resolves the wrong subresource for non-zero render-pass
+     * levels. The caller passes the attachment's actual level below. */
+    GarnetNativeTexture *zsrc = depth ? slice_view(depth, depth.pixelFormat, sourceLevel, depthSlice, true) : nil;
     NSError *error = nil;
     id pipeline = resolve_pipeline(self.device, kind, to.texture.pixelFormat, &error);
     if (!src || (depth && !zsrc) || !pipeline) {
@@ -239,7 +242,7 @@ bool gmFits(NSUInteger size, uint32_t area, BOOL limited) {
     }
     if (_depthResolve.texture && resolves(_depthStore)) {
         for (uint32_t layer = 0u; layer < layers; ++layer)
-            if (![self gmEncodeResolve:ResolveKind::Depth source:_depthTex sourceLevel:0 sourceSlice:_depthSlice + layer
+            if (![self gmEncodeResolve:ResolveKind::Depth source:_depthTex sourceLevel:_depthLevel sourceSlice:_depthSlice + layer
                            depthSource:nil depthSlice:0 into:_depthResolve slice:_depthResolve.slice + layer
                                 params:simd_make_uint3(_depthResolve.yInvert ? _targetH : 0,
                                                        static_cast<uint32_t>(_depthResolve.filter), 0)])
@@ -250,7 +253,7 @@ bool gmFits(NSUInteger size, uint32_t area, BOOL limited) {
                              _depthTex && _depthResolve.filter != MTLMultisampleDepthResolveFilterSample0;
         for (uint32_t layer = 0u; layer < layers; ++layer)
             if (![self gmEncodeResolve:byDepth ? ResolveKind::StencilByDepth : ResolveKind::Stencil
-                                source:_stencilTex sourceLevel:0 sourceSlice:_stencilSlice + layer
+                                source:_stencilTex sourceLevel:_stencilLevel sourceSlice:_stencilSlice + layer
                            depthSource:byDepth ? _depthTex : nil
                             depthSlice:_depthSlice + layer into:_stencilResolve slice:_stencilResolve.slice + layer
                                 params:simd_make_uint3(_stencilResolve.yInvert ? _targetH : 0, 0,

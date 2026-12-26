@@ -175,6 +175,10 @@ struct IbScanStats {
     uint32_t ps_partial_flushes = 0u;
     uint32_t db_cache_flushes = 0u;
     uint32_t cb_cache_flushes = 0u;
+    uint32_t pws_release_cb_data_ts = 0u;
+    uint32_t pws_release_db_data_ts = 0u;
+    uint32_t pws_release_cache_flush_ts = 0u;
+    uint32_t pws_acquires = 0u;
     uint32_t l0_acquires = 0u;
     uint32_t host_acquires = 0u;
     std::vector<uint32_t> msaa_mode0_history;
@@ -252,6 +256,15 @@ static IbScanStats scan_ib_chunk(const gm_native_gfx_ib_chunk_t &ch) {
                 ++st.cb_cache_flushes;
                 recent_cb_flush_pos = pos;
             }
+        } else if (op == GM_NATIVE_PM4_OP_RELEASE_MEM && cnt >= 1u &&
+                   (p[0] & GM_NATIVE_RELEASE_MEM_PWS_ENABLE) != 0u) {
+            const uint32_t ev = p[0] & 0x3Fu;
+            if (ev == GM_NATIVE_EVENT_FLUSH_AND_INV_CB_DATA_TS)
+                ++st.pws_release_cb_data_ts;
+            else if (ev == GM_NATIVE_EVENT_FLUSH_AND_INV_DB_DATA_TS)
+                ++st.pws_release_db_data_ts;
+            else if (ev == GM_NATIVE_EVENT_CACHE_FLUSH_AND_INV_TS)
+                ++st.pws_release_cache_flush_ts;
         } else if (op == GM_NATIVE_PM4_OP_ACQUIRE_MEM && cnt >= 7u) {
             const uint32_t gcr = p[6];
             if (gcr == GM_NATIVE_GCR_CNTL_L0_COHERENT) {
@@ -260,6 +273,9 @@ static IbScanStats scan_ib_chunk(const gm_native_gfx_ib_chunk_t &ch) {
                 st.saw_ps_flush_before_l0 = (recent_ps_flush_pos > 0u && recent_ps_flush_pos < pos) ? 1u : 0u;
                 st.saw_db_flush_before_l0 = (recent_db_flush_pos > 0u && recent_db_flush_pos < pos) ? 1u : 0u;
                 st.saw_cb_flush_before_l0 = (recent_cb_flush_pos > 0u && recent_cb_flush_pos < pos) ? 1u : 0u;
+                if ((p[0] & GM_NATIVE_ACQUIRE_PWS_ENA2) != 0u &&
+                    (p[5] & GM_NATIVE_ACQUIRE_PWS_ENA) != 0u)
+                    ++st.pws_acquires;
             } else if (gcr == GM_NATIVE_GCR_CNTL_HOST_VISIBLE) {
                 ++st.host_acquires;
             }
@@ -889,9 +905,15 @@ static void test_multi_subpass_single_ib() {
     const IbScanStats scan = scan_ib_chunk(chain.chunks[0]);
     CHECK(scan.valid_packets, "Subpass: PM4 scanner validated every packet");
     CHECK(scan.preamble_attr_writes == 1u, "Subpass: SPI_ATTRIBUTE_RING_BASE preamble emitted once");
-    CHECK(scan.l0_acquires >= 1u && scan.saw_ps_flush_before_l0 == 1u &&
-              scan.saw_db_flush_before_l0 == 1u && scan.saw_cb_flush_before_l0 == 1u,
-          "Subpass: PS_PARTIAL_FLUSH + DB_CACHE_FLUSH_AND_INV + CACHE_FLUSH_AND_INV + L0 ACQUIRE_MEM emitted before Resolve");
+    const bool pws_handoff =
+        scan.pws_acquires >= 1u &&
+        (scan.pws_release_cb_data_ts >= 1u || scan.pws_release_db_data_ts >= 1u ||
+         scan.pws_release_cache_flush_ts >= 1u);
+    const bool combined_cache_handoff =
+        scan.saw_ps_flush_before_l0 == 1u && scan.saw_db_flush_before_l0 == 1u &&
+        scan.saw_cb_flush_before_l0 == 1u;
+    CHECK(scan.l0_acquires >= 1u && (pws_handoff || combined_cache_handoff),
+          "Subpass: CB/DB->TC handoff uses GFX12 PWS or the combined CB+DB cache barrier before Resolve");
     CHECK(scan.draw_packet_positions.size() == 6u &&
               scan.last_l0_barrier_pos > scan.draw_packet_positions[4] &&
               scan.last_l0_barrier_pos < scan.draw_packet_positions[5],
@@ -1148,6 +1170,26 @@ static void test_async_render_pipeline_and_cross_engine_order() {
               p_gfx_to_sdma.gfx_cpu_seq == 300ull &&
               p_gfx_to_sdma.gfx_comp_cpu_seq == 301ull,
           "Order: GFX->SDMA without SDMA timeline waits GFX + gang tickets");
+
+    /* Compute/GFX -> SDMA with full SDMA timeline DAG => 0 CPU waits + GPU timeline signal. */
+    const auto p_comp_to_sdma_dag = plan_cross_engine_order(PendingGpuEngine::Sdma, q_comp, caps_full_tl);
+    CHECK(!p_comp_to_sdma_dag.has_cpu_wait() &&
+              p_comp_to_sdma_dag.gpu_timeline_wait_val == 9ull &&
+              p_comp_to_sdma_dag.emit_gpu_timeline_signal,
+          "Order: Compute->SDMA with DAG+SDMA timeline emits 0 CPU waits and signals");
+    const auto p_comp_to_sdma_cur = plan_cross_engine_order(PendingGpuEngine::Sdma, q_comp, caps_cur_kext);
+    CHECK(p_comp_to_sdma_cur.wait_compute_cpu && p_comp_to_sdma_cur.compute_cpu_seq == 200ull &&
+              !p_comp_to_sdma_cur.emit_gpu_timeline_signal,
+          "Order: Compute->SDMA without SDMA timeline falls back to CPU wait");
+    QueueEngineState q_gfx_plain{};
+    q_gfx_plain.last_gfx_seq = 310ull;
+    q_gfx_plain.last_gfx_tl_val = 12ull;
+    const auto p_gfxplain_to_sdma_dag =
+        plan_cross_engine_order(PendingGpuEngine::Sdma, q_gfx_plain, caps_full_tl);
+    CHECK(!p_gfxplain_to_sdma_dag.has_cpu_wait() &&
+              p_gfxplain_to_sdma_dag.gpu_timeline_wait_val == 12ull &&
+              p_gfxplain_to_sdma_dag.emit_gpu_timeline_signal,
+          "Order: GFX->SDMA with DAG+SDMA timeline emits 0 CPU waits and signals");
 
     /* 5c-bis. Shared prepare_timeline_deps RO-page elision & validation (used by gang + non-gang submit). */
     {
@@ -1573,10 +1615,11 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
     CHECK(!native_iosurface_zerocopy_ready(true, "0"), "ZeroCopyGate: WindowServer =0 kill-switch OFF");
     CHECK(native_iosurface_zerocopy_ready(true, "1"), "ZeroCopyGate: WindowServer =1 ON");
 
-    /* 2. Displayable FourCC whitelist (7 allowed + non-whitelist rejected). */
-    const uint32_t wl4[6] = {
+    /* 2. Displayable FourCC whitelist (8 allowed + non-whitelist rejected). */
+    const uint32_t wl4[8] = {
         kIosFourccARGB, kIosFourccXRGB, kIosFourccBGRA,
-        kIosFourccBGRX, kIosFourccL10R, kIosFourccW30R,
+        kIosFourccBGRX, kIosFourccRGBA, kIosFourccL10R,
+        kIosFourccW30R, kIosFourccAB30,
     };
     bool wl_ok = true;
     for (uint32_t fcc : wl4) {
@@ -1584,9 +1627,8 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
     }
     CHECK(wl_ok && is_displayable_scanout_fourcc(kIosFourccRGhA, 8u) &&
               !is_displayable_scanout_fourcc(kIosFourccRGhA, 4u) &&
-              !is_displayable_scanout_fourcc(kIosFourccRGBA, 4u) &&
               !is_displayable_scanout_fourcc(kIosFourccNV12_420v, 1u),
-          "ZeroCopyScanout: 7-format displayable FourCC whitelist exact");
+          "ZeroCopyScanout: 8-format displayable FourCC whitelist exact");
     CHECK(ioaccel_import_kernel_writable(kMtlTexUsageUnknown) &&
               !ioaccel_import_kernel_writable(kMtlTexUsageShaderRead) &&
               ioaccel_import_kernel_writable(kMtlTexUsageShaderWrite) &&
@@ -1793,7 +1835,7 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               DrawablePresentSyncMode::LinearMirrorCopy,
           "DrawablePresent: linear mirror retains CPU sync");
 
-    /* 10. Managed dual-copy gate, thresholds, 85%/70% hysteresis, dirty bbox, and ALL 6 BDA-pin sites. */
+    /* 10. Managed dual-copy gate, thresholds, 85%/70% hysteresis, disjoint dirty ranges, and ALL 6 BDA-pin sites. */
     CHECK(native_managed_dualcopy_ready(false, nullptr) &&
               !native_managed_dualcopy_ready(false, "0") &&
               !native_managed_dualcopy_ready(true, "1") &&
@@ -1808,48 +1850,54 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
           "ManagedDualCopy: < 64 KiB stays in GTT shadow");
 
     NativeManagedBufferState full_st{};
-    full_st.init(256ull * 1024ull, 0x200000ull, true, true);
+    full_st.init(2ull * 1024ull * 1024ull * 1024ull, 0x200000ull, true, true);
     CHECK(full_st.dual_copy_enabled && full_st.wants_eager_vram_promotion(true) &&
               !full_st.wants_eager_vram_promotion(false),
           "ManagedDualCopy: >= 64 KiB Full-BAR eager promotion requires VRAM headroom");
     CHECK(full_st.attach_vram(0x900000ull) && full_st.active_gpu_va() == 0x900000ull,
           "ManagedDualCopy: attach_vram promotes active GPU VA to Private VRAM");
 
-    /* Dirty bounding-box coalescing + upload consumption + synchronizeResource readback. */
-    full_st.record_cpu_dirty_range(1024ull, 512ull);
-    full_st.record_cpu_dirty_range(4096ull, 256ull);
-    uint64_t up_off = 0ull, up_len = 0ull;
-    CHECK(full_st.consume_upload_span(up_off, up_len) && up_off == 1024ull &&
-              up_len == (4096ull + 256ull - 1024ull),
-          "ManagedDualCopy: didModifyRange coalesces bounding box [1024, 4352)");
-    CHECK(!full_st.consume_upload_span(up_off, up_len),
-          "ManagedDualCopy: upload span cleared after consumption");
+    /* Disjoint dirty-range coalescing + upload consumption + synchronizeResource readback. */
+    full_st.record_cpu_dirty_range(0ull, 4096ull);
+    full_st.record_cpu_dirty_range(1ull << 30, 4096ull);
+    NativeManagedBufferState::DirtyRange upload_ranges[kManagedMaxDirtyRanges] = {};
+    uint32_t upload_count = 0u;
+    CHECK(full_st.consume_upload_ranges(upload_ranges, kManagedMaxDirtyRanges, upload_count) &&
+              upload_count == 2u && upload_ranges[0].offset == 0ull &&
+              upload_ranges[0].length == 4096ull && upload_ranges[1].offset == (1ull << 30) &&
+              upload_ranges[1].length == 4096ull,
+          "ManagedDualCopy: didModifyRange preserves disjoint 4 KiB ranges");
+    CHECK(!full_st.consume_upload_ranges(upload_ranges, kManagedMaxDirtyRanges, upload_count),
+          "ManagedDualCopy: upload ranges cleared after consumption");
     const uint32_t dirty_cnt_before_restore = full_st.consecutive_dirty_uploads;
-    full_st.restore_upload_span(1024ull, 3328ull);
+    full_st.restore_upload_ranges(upload_ranges, 0u);
+    const NativeManagedBufferState::DirtyRange restore_range{1024ull, 3328ull};
+    full_st.restore_upload_ranges(&restore_range, 1u);
     CHECK(full_st.consecutive_dirty_uploads == dirty_cnt_before_restore &&
-              full_st.consume_upload_span(up_off, up_len) &&
-              up_off == 1024ull && up_len == 3328ull,
-          "ManagedDualCopy: restore_upload_span preserves dirty span on SDMA failure without bumping stream counter");
+              full_st.consume_upload_ranges(upload_ranges, kManagedMaxDirtyRanges, upload_count) &&
+              upload_count == 1u && upload_ranges[0].offset == 1024ull &&
+              upload_ranges[0].length == 3328ull,
+          "ManagedDualCopy: restore_upload_ranges preserves dirty ranges without bumping stream counter");
     full_st.mark_gpu_written();
     CHECK(full_st.consume_readback_needed() && !full_st.consume_readback_needed(),
           "ManagedDualCopy: synchronizeResource readback consumed once");
 
-    /* Small-BAR adaptive promotion + 85%/70% hysteresis (no oscillation at 71..84%). */
+    /* Small-BAR lazy promotion state + 85%/70% hysteresis (no oscillation at 71..84%). */
     NativeManagedBufferState smallbar_st{};
     smallbar_st.init(128ull * 1024ull, 0x300000ull, false, true);
     CHECK(!smallbar_st.wants_eager_vram_promotion(true),
           "ManagedDualCopy: Small-BAR does not eager-promote at creation");
     CHECK(!smallbar_st.record_gpu_read(true) && smallbar_st.record_gpu_read(true),
           "ManagedDualCopy: Small-BAR adaptively promotes after 2 GPU reads");
-    CHECK(smallbar_st.attach_vram(0xA00000ull), "ManagedDualCopy: Small-BAR attach VRAM");
+    CHECK(smallbar_st.attach_vram(0xA00000ull), "ManagedDualCopy: Small-BAR lazy attach VRAM");
     ManagedVramHysteresis hyst{};
-    CHECK(!hyst.update(84u) && !smallbar_st.should_demote_vram(84u, hyst.in_demotion_wave),
+    CHECK(!hyst.update(84u) && !full_st.should_demote_vram(84u, hyst.in_demotion_wave),
           "ManagedHysteresis: 84% does not trigger demotion wave");
-    CHECK(hyst.update(85u) && smallbar_st.should_demote_vram(85u, hyst.in_demotion_wave),
+    CHECK(hyst.update(85u) && full_st.should_demote_vram(85u, hyst.in_demotion_wave),
           "ManagedHysteresis: 85% enters demotion wave");
-    CHECK(hyst.update(75u) && smallbar_st.should_demote_vram(75u, hyst.in_demotion_wave),
+    CHECK(hyst.update(75u) && full_st.should_demote_vram(75u, hyst.in_demotion_wave),
           "ManagedHysteresis: 75% stays in demotion wave");
-    CHECK(!hyst.update(70u) && !smallbar_st.should_demote_vram(70u, hyst.in_demotion_wave),
+    CHECK(!hyst.update(70u) && !full_st.should_demote_vram(70u, hyst.in_demotion_wave),
           "ManagedHysteresis: 70% exits demotion wave cleanly");
 
     /* All 6 BDA-pin sites: once ANY site is pinned, 99% VRAM pressure NEVER migrates active_gpu_va(). */
@@ -2086,8 +2134,10 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
     /* 16. Compute meta-blit policy, grid/SGPR packing, and SDMA BlitFill multi-op batching. */
     {
         const auto def_cfg = gm_native_compute_blit_config_from_env(nullptr, nullptr);
-        CHECK(def_cfg.enabled && def_cfg.min_bytes == GM_NATIVE_COMPUTE_BLIT_DEFAULT_MIN_BYTES,
-              "ComputeBlit: default-ON with 256 KiB threshold");
+        CHECK(def_cfg.enabled && def_cfg.min_bytes == 1024ull * 1024ull &&
+                  def_cfg.min_bytes == GM_NATIVE_COMPUTE_BLIT_DEFAULT_MIN_BYTES &&
+                  !def_cfg.sdma_supports_timeline_dag,
+              "ComputeBlit: default-ON with 1 MiB threshold and SDMA-timeline opt-in");
 
         const auto off_cfg = gm_native_compute_blit_config_from_env("0", nullptr);
         CHECK(!off_cfg.enabled, "ComputeBlit: GARNET_NATIVE_COMPUTE_BLIT=0 kill-switch disables compute path");
@@ -2096,22 +2146,33 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
         CHECK(custom_cfg.enabled && custom_cfg.min_bytes == 1048576ull,
               "ComputeBlit: GARNET_NATIVE_COMPUTE_BLIT_MIN_BYTES overrides threshold");
 
+        auto sdma_tl_cfg = def_cfg;
+        sdma_tl_cfg.sdma_supports_timeline_dag = true;
         const uint64_t kSrc = 0x100000000ull;
         const uint64_t kDst = 0x200000000ull;
-        CHECK(!gm_native_blit_use_compute_copy(&def_cfg, kSrc, kDst, 256ull * 1024ull - 1ull),
-              "ComputeBlitCopy: below 256 KiB stays on SDMA");
-        CHECK(gm_native_blit_use_compute_copy(&def_cfg, kSrc, kDst, 256ull * 1024ull),
-              "ComputeBlitCopy: >= 256 KiB routes to Compute");
-        CHECK(!gm_native_blit_use_compute_copy(&off_cfg, kSrc, kDst, 64ull * 1024ull * 1024ull),
+        const uint64_t kMiB = 1024ull * 1024ull;
+        CHECK(gm_native_blit_use_compute_copy(&sdma_tl_cfg, kSrc, kDst, kMiB - 1ull),
+              "ComputeBlitCopy: < 1 MiB stays inline on Compute UMQ");
+        CHECK(!gm_native_blit_use_compute_copy(&sdma_tl_cfg, kSrc, kDst, kMiB),
+              "ComputeBlitCopy: >= 1 MiB routes to SDMA when timeline DAG is supported");
+        CHECK(gm_native_blit_use_compute_copy(&def_cfg, kSrc, kDst, 64ull * kMiB),
+              "ComputeBlitCopy: without SDMA timeline 64 MiB stays on Compute UMQ");
+        CHECK(gm_native_blit_use_compute_copy(&def_cfg, kSrc, kDst, 256ull * 1024ull - 1ull),
+              "ComputeBlitCopy: without SDMA timeline small copies stay on Compute UMQ");
+        CHECK(!gm_native_blit_use_compute_copy(&off_cfg, kSrc, kDst, 64ull * kMiB),
               "ComputeBlitCopy: kill-switch forces SDMA even for 64 MiB");
-        CHECK(!gm_native_blit_use_compute_copy(&def_cfg, kSrc, kSrc + 1024ull, 1024ull * 1024ull),
-              "ComputeBlitCopy: overlapping src/dst falls back to SDMA");
+        CHECK(!gm_native_blit_use_compute_copy(&sdma_tl_cfg, kSrc, kSrc + 1024ull, kMiB),
+              "ComputeBlitCopy: overlapping src/dst is not compute-routed");
 
-        CHECK(!gm_native_blit_use_compute_fill(&def_cfg, kDst, 64ull * 1024ull),
-              "ComputeBlitFill: below 256 KiB stays on SDMA");
-        CHECK(gm_native_blit_use_compute_fill(&def_cfg, kDst + 1ull, 64ull * 1024ull * 1024ull),
-              "ComputeBlitFill: >= 256 KiB (including unaligned start) routes to Compute");
-        CHECK(!gm_native_blit_use_compute_fill(&off_cfg, kDst, 64ull * 1024ull * 1024ull),
+        CHECK(gm_native_blit_use_compute_fill(&sdma_tl_cfg, kDst, kMiB - 1ull),
+              "ComputeBlitFill: < 1 MiB stays inline on Compute UMQ");
+        CHECK(!gm_native_blit_use_compute_fill(&sdma_tl_cfg, kDst, kMiB),
+              "ComputeBlitFill: >= 1 MiB routes to SDMA when timeline DAG is supported");
+        CHECK(gm_native_blit_use_compute_fill(&sdma_tl_cfg, kDst + 1ull, kMiB - 1ull),
+              "ComputeBlitFill: unaligned < 1 MiB routes to Compute UMQ");
+        CHECK(gm_native_blit_use_compute_fill(&def_cfg, kDst, 64ull * kMiB),
+              "ComputeBlitFill: without SDMA timeline 64 MiB stays on Compute UMQ");
+        CHECK(!gm_native_blit_use_compute_fill(&off_cfg, kDst, 64ull * kMiB),
               "ComputeBlitFill: kill-switch forces SDMA even for 64 MiB");
 
         CHECK(gm_native_compute_blit_groups_x(0ull) == 0u &&
@@ -2213,11 +2274,14 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
 
         /* Simulate post-encode didModifyRange: (16 KiB small dirty span -> WC fast path). */
         st.record_cpu_dirty_range(4096ull, 16384ull);
-        uint64_t upOff = 0ull, upLen = 0ull;
-        CHECK(st.consume_upload_span(upOff, upLen) && upOff == 4096ull && upLen == 16384ull,
-              "ManagedDualCopy: consume_upload_span returns exact post-encode dirty span");
-        CHECK(managed_wants_wc_fast_upload(upLen, true, true) &&
-                  !managed_wants_wc_fast_upload(upLen, true, false) &&
+        NativeManagedBufferState::DirtyRange post_encode_range[kManagedMaxDirtyRanges] = {};
+        uint32_t post_encode_count = 0u;
+        CHECK(st.consume_upload_ranges(post_encode_range, kManagedMaxDirtyRanges, post_encode_count) &&
+                  post_encode_count == 1u && post_encode_range[0].offset == 4096ull &&
+                  post_encode_range[0].length == 16384ull,
+              "ManagedDualCopy: upload ranges return exact post-encode dirty span");
+        CHECK(managed_wants_wc_fast_upload(post_encode_range[0].length, true, true) &&
+                  !managed_wants_wc_fast_upload(post_encode_range[0].length, true, false) &&
                   !managed_wants_wc_fast_upload(128ull * 1024ull, true, true),
               "ManagedDualCopy: <=64KiB with mapped shadow+VRAM uses WC BAR0 fast path, >64KiB uses SDMA");
         st.mark_upload_completed();
@@ -2278,6 +2342,34 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
      *     and planar non-page-aligned (256B-aligned) IOSurface host_import eligibility. */
     {
         constexpr uint64_t kUmq = (1ull << 59);
+        constexpr uint64_t kKernelSdma = (1ull << 60);
+        constexpr uint64_t kKernelCompute = (1ull << 62);
+
+        /* is_umq matches ONLY bit 59 (ACD_SEQ_RING_UMQ), never kernel-ring SDMA (bit 60)
+         * or kernel Compute (bit 62). */
+        CHECK(DualTagRetiredSeq::is_umq(kUmq) &&
+                  DualTagRetiredSeq::is_umq(kUmq | kKernelCompute | 7ull),
+              "DualTagRetiredSeq::is_umq: true for UMQ-tagged seqno (bit 59)");
+        CHECK(!DualTagRetiredSeq::is_umq(kKernelSdma) &&
+                  !DualTagRetiredSeq::is_umq(kKernelSdma | 42ull) &&
+                  !DualTagRetiredSeq::is_umq(kKernelCompute) &&
+                  !DualTagRetiredSeq::is_umq(kKernelCompute | 42ull) &&
+                  !DualTagRetiredSeq::is_umq(42ull) && !DualTagRetiredSeq::is_umq(0ull),
+              "DualTagRetiredSeq::is_umq: false for kernel SDMA (1<<60), kernel Compute (1<<62), untagged");
+
+        /* Kernel-ring SDMA/Compute watermarks advance the kext slot without aliasing UMQ. */
+        DualTagRetiredSeq sdma_bit_dual{};
+        sdma_bit_dual.advance(kKernelSdma | 10ull);
+        CHECK(sdma_bit_dual.is_retired(kKernelSdma | 10ull) &&
+                  !sdma_bit_dual.is_retired(kKernelSdma | 11ull),
+              "DualTagRetiredSeq: kernel SDMA (bit 60) watermark tracked in kext slot");
+        DualTagRetiredSeq kcomp_dual{};
+        kcomp_dual.advance(kUmq | kKernelCompute | 100ull);
+        kcomp_dual.advance(kKernelCompute | 7ull);
+        CHECK(kcomp_dual.is_retired(kUmq | kKernelCompute | 100ull) &&
+                  kcomp_dual.is_retired(kKernelCompute | 7ull) &&
+                  !kcomp_dual.is_retired(kKernelCompute | 8ull),
+              "DualTagRetiredSeq: kernel Compute (bit 62) no longer aliases UMQ (bit 59) watermark");
 
         /* 19a. DualTagRetiredSeq isolates UMQ-tagged and kernel-ring (tag=0) watermarks. */
         DualTagRetiredSeq dual{};

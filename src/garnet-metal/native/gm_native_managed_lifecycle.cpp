@@ -11,6 +11,58 @@
 
 namespace gm::native {
 
+namespace {
+
+void insert_dirty_range(NativeManagedBufferState &state, uint64_t offset, uint64_t length) {
+    if (length == 0ull || offset >= state.logical_length)
+        return;
+    const uint64_t clamped_len = std::min<uint64_t>(length, state.logical_length - offset);
+    uint64_t end = offset + clamped_len;
+    NativeManagedBufferState::DirtyRange pending[kManagedMaxDirtyRanges + 1u] = {};
+    uint32_t count = 0u;
+    bool inserted = false;
+    for (uint32_t i = 0u; i < state.dirty_range_count; ++i) {
+        const auto current = state.dirty_ranges[i];
+        const uint64_t current_end = current.offset + current.length;
+        if (!inserted && end < current.offset) {
+            pending[count++] = {offset, end - offset};
+            inserted = true;
+        }
+        if (inserted || current_end < offset) {
+            pending[count++] = current;
+        } else {
+            offset = std::min(offset, current.offset);
+            end = std::max(end, current_end);
+        }
+    }
+    if (!inserted)
+        pending[count++] = {offset, end - offset};
+
+    while (count > kManagedMaxDirtyRanges) {
+        uint32_t nearest = 0u;
+        uint64_t nearest_gap = UINT64_MAX;
+        for (uint32_t i = 0u; i + 1u < count; ++i) {
+            const uint64_t left_end = pending[i].offset + pending[i].length;
+            const uint64_t gap = pending[i + 1u].offset - left_end;
+            if (gap < nearest_gap) {
+                nearest = i;
+                nearest_gap = gap;
+            }
+        }
+        const uint64_t merged_end = pending[nearest + 1u].offset + pending[nearest + 1u].length;
+        pending[nearest].length = merged_end - pending[nearest].offset;
+        for (uint32_t i = nearest + 1u; i + 1u < count; ++i)
+            pending[i] = pending[i + 1u];
+        --count;
+    }
+    for (uint32_t i = 0u; i < count; ++i)
+        state.dirty_ranges[i] = pending[i];
+    state.dirty_range_count = count;
+    state.has_cpu_dirty = count != 0u;
+}
+
+} // namespace
+
 bool native_managed_dualcopy_ready(bool is_windowserver, const char *env_override) {
     if (is_windowserver) {
         return false;
@@ -50,53 +102,35 @@ void NativeManagedBufferState::pin_bda(BdaPinSite site) {
 }
 
 void NativeManagedBufferState::record_cpu_dirty_range(uint64_t offset, uint64_t length) {
-    if (length == 0ull || offset >= logical_length) {
+    if (length == 0ull || offset >= logical_length)
         return;
-    }
-    const uint64_t clamped_len = std::min<uint64_t>(length, logical_length - offset);
-    const uint64_t end = offset + clamped_len;
-    if (!has_cpu_dirty) {
-        dirty_start = offset;
-        dirty_end = end;
-        has_cpu_dirty = true;
-    } else {
-        dirty_start = std::min<uint64_t>(dirty_start, offset);
-        dirty_end = std::max<uint64_t>(dirty_end, end);
-    }
+    insert_dirty_range(*this, offset, length);
     if (++consecutive_dirty_uploads >= kManagedStreamDirtyThreshold) {
         streaming_demoted = true;
     }
 }
 
-bool NativeManagedBufferState::consume_upload_span(uint64_t &out_offset, uint64_t &out_length) {
-    out_offset = 0ull;
-    out_length = 0ull;
-    if (!vram_resident || !has_cpu_dirty || dirty_end <= dirty_start) {
-        has_cpu_dirty = false;
+bool NativeManagedBufferState::consume_upload_ranges(DirtyRange *out_ranges,
+                                                     uint32_t out_capacity,
+                                                     uint32_t &out_count) {
+    out_count = 0u;
+    if (!vram_resident || !has_cpu_dirty || !out_ranges || out_capacity == 0u ||
+        dirty_range_count > out_capacity) {
         return false;
     }
-    out_offset = dirty_start;
-    out_length = dirty_end - dirty_start;
+    out_count = std::min(dirty_range_count, out_capacity);
+    for (uint32_t i = 0u; i < out_count; ++i)
+        out_ranges[i] = dirty_ranges[i];
     has_cpu_dirty = false;
-    dirty_start = 0ull;
-    dirty_end = 0ull;
-    return true;
+    dirty_range_count = 0u;
+    return out_count != 0u;
 }
 
-void NativeManagedBufferState::restore_upload_span(uint64_t offset, uint64_t length) {
-    if (length == 0ull || offset >= logical_length) {
+void NativeManagedBufferState::restore_upload_ranges(const DirtyRange *ranges, uint32_t range_count) {
+    if (!ranges)
         return;
-    }
-    const uint64_t clamped_len = std::min<uint64_t>(length, logical_length - offset);
-    const uint64_t end = offset + clamped_len;
-    if (!has_cpu_dirty) {
-        dirty_start = offset;
-        dirty_end = end;
-        has_cpu_dirty = true;
-    } else {
-        dirty_start = std::min<uint64_t>(dirty_start, offset);
-        dirty_end = std::max<uint64_t>(dirty_end, end);
-    }
+    for (uint32_t i = 0u; i < range_count; ++i)
+        insert_dirty_range(*this, ranges[i].offset, ranges[i].length);
 }
 
 bool NativeManagedBufferState::record_gpu_read(bool has_vram_headroom) {

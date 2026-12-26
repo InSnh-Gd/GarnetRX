@@ -216,6 +216,13 @@ struct NativeGfxSubpassSpec {
     uint32_t                     bare_sample_count = 0u; /* for a pass without attachments */
     bool                         emit_pre_barrier_cb_db_to_tc = false;
 
+    /* Cross-subpass hazard identities for coalesced multi-pass IB emission.
+     * Write keys carry opaque alias identities (e.g. IOSurface alias keys) for
+     * attachments not covered by color/depth target VAs; read keys identify
+     * sampled views or aliases that may match an earlier subpass write. */
+    std::vector<uint64_t> hazard_write_keys;
+    std::vector<uint64_t> hazard_read_keys;
+
     std::vector<NativeGfxDrawCall> draws;
 };
 
@@ -287,6 +294,7 @@ struct NativeGfxSubmitResult {
     bool     retirement_unconfirmed = false;
     uint64_t seqno = 0ull;
     uint64_t comp_seqno = 0ull;
+    uint32_t ib_ring_slot = UINT32_MAX;
     uint32_t chunks_used = 0u;
     uint32_t total_ib_dwords = 0u;
     uint32_t draws_emitted = 0u;

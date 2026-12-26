@@ -15,6 +15,7 @@
 #include "gm_bitcode_reader.h"
 #include "gm_mtlb_parser.h"
 #include "gm_native_icb.h"
+#include "gm_native_blit_pure.h"
 #include "gm_native_rt_accel_pure.h"
 
 #include <algorithm>
@@ -269,6 +270,37 @@ uint8_t *mapped_contents(id buffer) {
 - (void)gmHostCopyFrom:(GarnetNativeIndirectCommandBuffer *)source
                  range:(NSRange)range
                     at:(NSUInteger)destinationIndex {
+    const bool overlap = source == self && gm_native_icb_ranges_overlap(
+        range.location, destinationIndex, range.length);
+    if (overlap) {
+        /* Read all source slots before writing any destination slot. This is the
+         * host-side equivalent of memmove and also preserves recorded patch draws. */
+        std::vector<std::vector<uint8_t>> staged(range.length,
+                                                 std::vector<uint8_t>(_slotStrideBytes));
+        std::vector<id> draws(range.length);
+        for (NSUInteger i = 0u; i < range.length; ++i) {
+            const NSUInteger from = range.location + i;
+            if (_sparse) [self gmSparseSlot:from into:staged[i].data()];
+            else if (const void *slot = [self gmCpuSlotAtIndex:from])
+                std::memcpy(staged[i].data(), slot, _slotStrideBytes);
+            draws[i] = [source gmRecordedDrawAtIndex:from];
+        }
+        for (NSUInteger i = 0u; i < range.length; ++i) {
+            const NSUInteger to = destinationIndex + i;
+            if (_sparse) {
+                std::lock_guard<std::mutex> lock(_sparseMutex);
+                auto &dstSlot = _sparseSlots[static_cast<uint32_t>(to)];
+                dstSlot.resize(_slotStrideBytes);
+                std::memcpy(dstSlot.data(), staged[i].data(),
+                            _slotStrideBytes);
+            } else if (void *slot = [self gmCpuSlotAtIndex:to]) {
+                std::memcpy(slot, staged[i].data(), _slotStrideBytes);
+            }
+            [self gmSetRecordedDraw:draws[i] atIndex:to];
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        return;
+    }
     std::vector<uint8_t> bytes(_slotStrideBytes);
     for (NSUInteger i = 0; i < range.length; ++i) {
         const NSUInteger from = range.location + i, to = destinationIndex + i;

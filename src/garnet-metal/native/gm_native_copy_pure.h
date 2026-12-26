@@ -9,6 +9,7 @@
 
 #include "gm_native_hybrid_blit.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -30,6 +31,27 @@ struct Extent {
 
 inline uint32_t blocks(uint32_t pixels, uint32_t block) {
     return block > 1u ? (pixels + block - 1u) / block : pixels;
+}
+
+/* Metal permits raw copies between a compressed format and an uncompressed
+ * format when one compressed block has exactly the destination texel's byte
+ * size. Coordinates on the compressed side are expressed in block units. */
+inline bool block_compatible_formats(bool src_compressed, uint32_t src_bpe,
+                                     uint32_t src_blk_w, uint32_t src_blk_h,
+                                     bool dst_compressed, uint32_t dst_bpe,
+                                     uint32_t dst_blk_w, uint32_t dst_blk_h) {
+    const bool one_compressed = src_compressed != dst_compressed;
+    const uint32_t cw = src_compressed ? src_blk_w : dst_blk_w;
+    const uint32_t ch = src_compressed ? src_blk_h : dst_blk_h;
+    return one_compressed && src_bpe != 0u && src_bpe == dst_bpe && cw > 1u && ch > 1u &&
+           ((!src_compressed && src_blk_w == 1u && src_blk_h == 1u) ||
+            (!dst_compressed && dst_blk_w == 1u && dst_blk_h == 1u));
+}
+
+inline bool block_copy_origin_aligned(uint32_t x, uint32_t y, bool compressed,
+                                      uint32_t blk_w, uint32_t blk_h) {
+    return !compressed || ((x % std::max(1u, blk_w)) == 0u &&
+                           (y % std::max(1u, blk_h)) == 0u);
 }
 
 /* A level of a linear surface: `base` is the level's first byte, offsets are in elements. */

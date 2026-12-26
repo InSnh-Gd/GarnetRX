@@ -175,6 +175,10 @@ struct NativeTextureDesc {
     bool        sparse            = false;
 };
 
+inline constexpr bool native_texture_dcc_allowed(const NativeTextureDesc &desc) {
+    return desc.allow_dcc && (desc.mipmap_levels <= 1u || desc.array_length <= 1u);
+}
+
 struct NativeTextureViewDesc {
     TextureType     view_type    = TextureType::Tex2D;
     PixelFormat     view_format  = PixelFormat::Invalid; /* Invalid => base format */

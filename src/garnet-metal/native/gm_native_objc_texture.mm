@@ -18,11 +18,13 @@
 #include "gm_native_hybrid_blit.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
 #include <chrono>
 #include <condition_variable>
+#include <limits>
 #include <mutex>
 #include <string>
 
@@ -54,7 +56,8 @@ static gm::native::NativeTextureDesc make_native_tex_desc(
     d.array_length = v.array_length;
     d.sample_count = v.sample_count;
     d.linear = v.prefer_linear;
-    d.allow_dcc = (v.storage_mode == gm::native::mtl::MtlStorageMode::Private) && !v.prefer_linear;
+    d.allow_dcc = (v.storage_mode == gm::native::mtl::MtlStorageMode::Private) && !v.prefer_linear &&
+                  (v.mipmap_levels <= 1u || v.array_length <= 1u);
     d.storage_write = (v.usage & static_cast<uint64_t>(gm::native::mtl::MtlTextureUsage::ShaderWrite)) != 0ull;
     return d;
 }
@@ -78,6 +81,31 @@ static void cpu_barrier_release() {
 
 static void cpu_barrier_acquire() {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
+
+/* Metal's zero stride means tight packing, including 2D and 3D regions. Keep
+ * this normalization at the ObjC boundary so both tiled and linear paths use
+ * exactly the same pitch/slice arithmetic. */
+static bool normalize_cpu_texture_strides(const gm::native::mtl::ValidatedTexDesc &desc,
+                                          const MTLRegion &region,
+                                          NSUInteger &bytesPerRow,
+                                          NSUInteger &bytesPerImage) {
+    const uint64_t bw = desc.blk_w ? desc.blk_w : 1u;
+    const uint64_t bh = desc.blk_h ? desc.blk_h : 1u;
+    const uint64_t rowBlocks = (static_cast<uint64_t>(region.size.width) + bw - 1u) / bw;
+    const uint64_t rows = (static_cast<uint64_t>(region.size.height) + bh - 1u) / bh;
+    if (!rowBlocks || !rows || rowBlocks > UINT64_MAX / std::max<uint64_t>(1u, desc.bpe)) return false;
+    const uint64_t minRow = rowBlocks * std::max<uint64_t>(1u, desc.bpe);
+    uint64_t row = bytesPerRow ? bytesPerRow : minRow;
+    if (row < minRow) return false;
+    if (rows > 1u && (rows - 1u) > (UINT64_MAX - minRow) / row) return false;
+    const uint64_t tightImage = (rows - 1u) * row + minRow;
+    const uint64_t image = bytesPerImage ? bytesPerImage : tightImage;
+    const uint64_t maxNSUInteger = static_cast<uint64_t>(std::numeric_limits<NSUInteger>::max());
+    if (image < tightImage || image > maxNSUInteger || row > maxNSUInteger) return false;
+    bytesPerRow = static_cast<NSUInteger>(row);
+    bytesPerImage = static_cast<NSUInteger>(image);
+    return true;
 }
 
 static void gm_sync_hw_linear_layout(gm::native::mtl::LinearTexLayout &layout,
@@ -104,6 +132,17 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     default:
         return 4;
     }
+}
+
+static bool selector60_bad_argument(bool call_ok, uint32_t status, const std::string &error) {
+    if (status == 4u) return true;
+    if (call_ok) return false;
+    const size_t colon = error.rfind(':');
+    if (colon == std::string::npos) return false;
+    char *end = nullptr;
+    const long rc = std::strtol(error.c_str() + colon + 1u, &end, 10);
+    if (end == error.c_str() + colon + 1u) return false;
+    return gm::native::ioaccel_sync_retryable_bad_argument(static_cast<int>(rc), status);
 }
 
 } // namespace
@@ -151,10 +190,11 @@ SurfaceWriteOwner::~SurfaceWriteOwner() { tSurfaceOwner = previous; }
     uint32_t _cachedSqImgRsrc[8];
     BOOL _hasCachedSqImgRsrc;
     BOOL _isIoAccelVram;
-    id _ioAccelAnchorTexture;
-    gm::native::IoAccelVramSurfaceState _ioAccelState;
-    std::mutex _ioAccelStateMu;
+    std::shared_ptr<gm::native::NativeIoAccelVramEntry> _ioAccelBacking;
+    std::shared_ptr<gm::native::IoAccelVramSurfaceState> _ioAccelState;
+    std::shared_ptr<std::mutex> _ioAccelStateMu;
     BOOL _isIoSurfaceHostImport;
+    std::shared_ptr<gm::native::NativeHostImportEntry> _hostImportBacking;
     gm::native::HostImportSurfaceState _iosHostImportState;
     std::mutex _iosHostImportMu;
     BOOL _reportsPrivate; /* private to the application, CPU-visible inside */
@@ -220,6 +260,12 @@ static uint64_t ioaccel_monotonic_now_ns() {
     struct timespec ts = {};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+static bool ioaccel_vram_cache_enabled_for_process() {
+    static const bool enabled = gm::native::native_ioaccel_vram_cache_env_enabled(
+        std::getenv("GARNET_NO_IOACCEL_VRAM_CACHE"));
+    return enabled;
 }
 
 static NSUInteger anchor_ret_16(id, SEL) { return 16u; }
@@ -328,6 +374,13 @@ static inline bool gm_swizzle_valid(MTLTextureSwizzleChannels s) {
 static inline bool gm_swizzle_is_identity(MTLTextureSwizzleChannels s) {
     return s.red == MTLTextureSwizzleRed && s.green == MTLTextureSwizzleGreen &&
            s.blue == MTLTextureSwizzleBlue && s.alpha == MTLTextureSwizzleAlpha;
+}
+
+static inline uint32_t gm_pack_swizzle(MTLTextureSwizzleChannels s) {
+    return static_cast<uint32_t>(s.red) |
+           (static_cast<uint32_t>(s.green) << 8u) |
+           (static_cast<uint32_t>(s.blue) << 16u) |
+           (static_cast<uint32_t>(s.alpha) << 24u);
 }
 
 static inline MTLTextureSwizzle gm_compose_swizzle_ch(MTLTextureSwizzleChannels parent,
@@ -490,25 +543,86 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         /* Pure-native ioaccel_vram zero-copy path. */
         if (zeroCopyOn && core->surfaceCtxReady &&
             _iosPlan.path == gm::native::IoSurfaceBackingPath::IoAccelVram &&
-            iosDesc.iosurface_id != 0u) {
+            iosDesc.iosurface_id != 0u &&
+            gm::native::ioaccel_vram_plane_geometry_exact(
+                static_cast<uint32_t>(_desc.width), static_cast<uint32_t>(_desc.height),
+                static_cast<uint32_t>(iosW), static_cast<uint32_t>(iosH))) {
             const uint64_t nowNs = ioaccel_monotonic_now_ns();
             const bool wantStorage = (_desc.usage & gm::native::kMtlTexUsageShaderWrite) != 0u;
             const bool wantDcc = _iosPlan.dml.dcc_enabled;
             const uint32_t usageKey =
                 gm::native::ioaccel_neg_usage_key(iosDesc.mtl_usage, wantStorage, wantDcc);
+            gm::native::NativeIoAccelVramCacheKey cacheKey = {};
+            cacheKey.iosurface_id = iosDesc.iosurface_id;
+            cacheKey.plane = static_cast<uint32_t>(plane);
+            cacheKey.width = iosDesc.width;
+            cacheKey.height = iosDesc.height;
+            cacheKey.stride_bytes = iosDesc.bytes_per_row;
+            cacheKey.alloc_size = iosDesc.alloc_size;
+            cacheKey.pixel_format = static_cast<uint32_t>(iosDesc.mtl_format);
+            cacheKey.usage = iosDesc.mtl_usage;
+            cacheKey.swizzle = gm_pack_swizzle(_swizzle) ^
+                               (static_cast<uint32_t>(_iosPlan.dml.swizzle_mode) * 0x9e3779b9u);
+
+            auto adopt_ioaccel_backing = [&](const std::shared_ptr<gm::native::NativeIoAccelVramEntry> &backing) {
+                if (!backing || !backing->sync_state || !backing->sync_mutex ||
+                    !backing->surface_layout || backing->buffer.gpu_va == 0ull ||
+                    backing->surface_layout->total_size == 0ull) {
+                    return false;
+                }
+                _ioAccelBacking = backing;
+                _bo = backing->buffer;
+                _boOffset = 0ull;
+                _ownsBO = NO;
+                _surfaceLayout = *backing->surface_layout;
+                _desc.prefer_linear = _surfaceLayout.is_linear;
+                const uint32_t linAlign = _desc.prefer_linear
+                    ? gm::native::mtl::kGfx12LinearRowAlign : 1u;
+                std::string lerr;
+                if (gm::native::mtl::compute_linear_texture_layout(
+                        _desc, linAlign, _linearLayout, lerr) != gm::native::mtl::MtlStatus::Ok) {
+                    _ioAccelBacking.reset();
+                    return false;
+                }
+                if (_surfaceLayout.is_linear && !_linearLayout.mips.empty() &&
+                    backing->linear_pitch_bytes != 0u && backing->linear_slice_bytes != 0ull) {
+                    _linearLayout.mips[0].pitch_bytes = backing->linear_pitch_bytes;
+                    _linearLayout.mips[0].slice_bytes = backing->linear_slice_bytes;
+                    _linearLayout.mips[0].total_bytes = backing->linear_slice_bytes;
+                    _linearLayout.slice_stride_bytes = backing->linear_slice_bytes;
+                    _linearLayout.total_bytes = backing->linear_slice_bytes;
+                }
+                _isIoAccelVram = YES;
+                _ioAccelState = backing->sync_state;
+                _ioAccelStateMu = backing->sync_mutex;
+                _core = core;
+                _device = device;
+                _framebufferOnly = NO;
+                _label = nil;
+                return true;
+            };
             bool admitted = false;
-            {
-                std::lock_guard<std::mutex> cacheLock(core->ioAccelAnchorMutex);
-                core->ioAccelVramCache.set_cap_bytes(
-                    isWs ? gm::native::kIoAccelVramCacheCapWsBytes
-                         : gm::native::kIoAccelVramCacheCapAppBytes);
-                const bool negHit = core->ioAccelNegCache.contains(
-                    iosDesc.iosurface_id, iosDesc.width, iosDesc.height, iosDesc.bytes_per_row,
-                    usageKey, nowNs);
-                admitted = !negHit &&
-                    core->ioAccelVramCache.can_admit(
-                        iosDesc.iosurface_id, iosDesc.width, iosDesc.height, iosDesc.bytes_per_row,
-                        _iosPlan.dml.min_bo_bytes);
+            const bool cacheEnabled = ioaccel_vram_cache_enabled_for_process();
+            core->ioAccelVramCache.set_enabled(cacheEnabled);
+            core->ioAccelVramCache.set_cap_bytes(
+                gm::native::native_ioaccel_vram_cache_byte_cap_for_vram(
+                    core->memoryLimits.dedicated, isWs));
+            const bool negHit = core->ioAccelNegCache.contains(
+                iosDesc.iosurface_id, iosDesc.width, iosDesc.height, iosDesc.bytes_per_row,
+                usageKey, nowNs);
+            if (!negHit) {
+                if (cacheEnabled) {
+                    auto cached = core->ioAccelVramCache.lookup(cacheKey, nowNs);
+                    if (adopt_ioaccel_backing(cached)) {
+                        return self;
+                    }
+                    admitted = core->ioAccelVramCache.can_admit(
+                        cacheKey, _iosPlan.dml.min_bo_bytes);
+                } else {
+                    /* Kill-switch means uncached zero-copy: the texture-owned entry still
+                     * supplies the same deferred BO/anchor lifetime and shared sync state. */
+                    admitted = _iosPlan.dml.min_bo_bytes != 0ull;
+                }
             }
             if (admitted) {
                 id anchorDev = get_or_create_ioaccel_anchor_device(*core);
@@ -589,37 +703,38 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                                     }
                                 }
                                 if (boOk) {
-                                    _bo = importedBo;
-                                    _ownsBO = YES;
-                                    _surfaceLayout = impLayout;
-                                    _desc.prefer_linear = impLayout.is_linear;
-                                    const uint32_t linAlign =
-                                        _desc.prefer_linear ? gm::native::mtl::kGfx12LinearRowAlign : 1u;
-                                    std::string lerr;
-                                    (void)gm::native::mtl::compute_linear_texture_layout(
-                                        _desc, linAlign, _linearLayout, lerr);
-                                    if (impLayout.is_linear && !_linearLayout.mips.empty()) {
-                                        _linearLayout.mips[0].pitch_bytes = outRec.vram_pitch;
-                                        _linearLayout.mips[0].slice_bytes = linSliceBytes;
-                                        _linearLayout.mips[0].total_bytes = linSliceBytes;
-                                        _linearLayout.slice_stride_bytes = linSliceBytes;
-                                        _linearLayout.total_bytes = linSliceBytes;
+                                    auto fresh = std::make_shared<gm::native::NativeIoAccelVramEntry>();
+                                    fresh->key = cacheKey;
+                                    fresh->buffer = importedBo;
+                                    fresh->ioaccel_resource_id = resId;
+                                    fresh->surface_layout =
+                                        std::make_shared<gm::native::NativeSurfaceLayout>(impLayout);
+                                    fresh->sync_state = std::make_shared<gm::native::IoAccelVramSurfaceState>(st);
+                                    fresh->sync_mutex = std::make_shared<std::mutex>();
+                                    fresh->byte_size = outRec.bo_size;
+                                    fresh->linear_pitch_bytes = outRec.vram_pitch;
+                                    fresh->linear_slice_bytes = linSliceBytes;
+                                    gm::native::mtl::GarnetDeviceCore *rawCore = core.get();
+                                    fresh->retire_callback = [rawCore](gm::native::NativeBuffer &bo) {
+                                        if (rawCore) {
+                                            gm::native::mtl::retire_or_defer_buffer(*rawCore, bo);
+                                        } else {
+                                            bo = {};
+                                        }
+                                    };
+#if defined(__APPLE__)
+                                    fresh->anchor_handle = (__bridge_retained void *)anchorTex;
+                                    fresh->anchor_release = [](void *opaque) {
+                                        if (opaque) CFRelease((CFTypeRef)opaque);
+                                    };
+#endif
+                                    auto selected = cacheEnabled
+                                        ? core->ioAccelVramCache.insert(cacheKey, fresh, nowNs)
+                                        : fresh;
+                                    if (selected && adopt_ioaccel_backing(selected)) {
+                                        importedOk = true;
+                                        return self;
                                     }
-                                    {
-                                        std::lock_guard<std::mutex> cacheLock(core->ioAccelAnchorMutex);
-                                        core->ioAccelVramCache.commit_admitted(
-                                            iosDesc.iosurface_id, iosDesc.width, iosDesc.height,
-                                            iosDesc.bytes_per_row, outRec.bo_size, nowNs);
-                                    }
-                                    _isIoAccelVram = YES;
-                                    _ioAccelAnchorTexture = anchorTex;
-                                    _ioAccelState = st;
-                                    _core = std::move(core);
-                                    _device = device;
-                                    _framebufferOnly = NO;
-                                    _label = nil;
-                                    importedOk = true;
-                                    return self;
                                 }
                             }
                         }
@@ -632,8 +747,6 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                     }
                 }
                 if (!importedOk) {
-                    std::lock_guard<std::mutex> cacheLock(core->ioAccelAnchorMutex);
-                    core->ioAccelVramCache.invalidate(iosDesc.iosurface_id);
                     const uint64_t ttlNs =
                         (importStatusCode == 7u) ? gm::native::kIoAccelNegUnsupportedTtlNs
                                                  : gm::native::kIoAccelNegTransientTtlNs;
@@ -662,6 +775,40 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 const uintptr_t surfBase =
                     reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(_iosurface));
                 const uintptr_t planeBase = reinterpret_cast<uintptr_t>(base);
+                bool useHostImport = _iosPlan.path == gm::native::IoSurfaceBackingPath::HostImport;
+                if (gm::native::is_planar_ycbcr_fourcc(iosDesc.fourcc)) {
+                    const size_t planarCount = IOSurfaceGetPlaneCount(_iosurface);
+                    const uintptr_t uvBase = planarCount > 1u
+                        ? reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(_iosurface, 1u))
+                        : 0u;
+                    const uint32_t yBpr = planarCount > 0u
+                        ? static_cast<uint32_t>(IOSurfaceGetBytesPerRowOfPlane(_iosurface, 0u))
+                        : 0u;
+                    const uint32_t uvBpr = planarCount > 1u
+                        ? static_cast<uint32_t>(IOSurfaceGetBytesPerRowOfPlane(_iosurface, 1u))
+                        : 0u;
+                    const uint64_t uvOffset = (surfBase != 0u && uvBase >= surfBase)
+                        ? static_cast<uint64_t>(uvBase - surfBase) : 0ull;
+                    const auto planar = (surfBase != 0u && uvBase != 0u && yBpr != 0u && uvBpr != 0u)
+                        ? gm::native::plan_planar_ycbcr_iosurface(
+                              core->surfaceCtx,
+                              iosDesc.fourcc,
+                              static_cast<uint32_t>(IOSurfaceGetWidthOfPlane(_iosurface, 0u)),
+                              static_cast<uint32_t>(IOSurfaceGetHeightOfPlane(_iosurface, 0u)),
+                              yBpr, uvBpr, uvOffset, static_cast<uint64_t>(lockedAlloc),
+                              surfBase, uvBase)
+                        : gm::native::PlanarYcbcrDescriptor{};
+                    if (planar.valid) {
+                        _iosPlan.path = planar.backing_path;
+                        _iosPlan.linear_fallback = true;
+                        useHostImport = planar.host_import_admitted;
+                    } else {
+                        /* Never hand an unknown/misaligned planar VA to GFX12. */
+                        _iosPlan.path = gm::native::IoSurfaceBackingPath::CpuMirror;
+                        _iosPlan.linear_fallback = true;
+                        useHostImport = false;
+                    }
+                }
                 const uint64_t rowBytes = static_cast<uint64_t>(_desc.width) * _desc.bpe;
                 const uint64_t span =
                     (static_cast<uint64_t>(_desc.height - 1u) * _iosBytesPerRow) + rowBytes;
@@ -675,7 +822,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 void *importPtr = nullptr;
                 uint64_t importBytes = 0ull;
                 uint64_t planeAvailBytes = 0ull;
-                if (base &&
+                std::shared_ptr<gm::native::NativeHostImportEntry> hostBacking;
+                if (useHostImport && base &&
                     gm::native::iosurface_host_import_allowed(
                         _iosPlan.path, static_cast<uint64_t>(lockedAlloc),
                         static_cast<uint32_t>(_iosBytesPerRow), _desc.bpe, planeBase) &&
@@ -686,7 +834,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                         static_cast<uint64_t>(lockedAlloc) - static_cast<uint64_t>(planeOff);
                     planeAvailBytes = importBytes;
                     hostBoOff = 0ull;
-                } else if (base &&
+                } else if (useHostImport && base &&
                            gm::native::iosurface_planar_host_import_allowed(
                                _iosPlan.path, static_cast<uint64_t>(lockedAlloc),
                                static_cast<uint32_t>(_iosBytesPerRow), _desc.bpe,
@@ -699,11 +847,48 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 }
                 if (importPtr && importBytes > 0ull && planeAvailBytes >= span) {
                     std::string herr;
+                    gm::native::NativeHostImportCacheKey hostKey = {};
+                    hostKey.iosurface_id = iosDesc.iosurface_id;
+                    hostKey.plane = static_cast<uint32_t>(_iosurfacePlane);
+                    hostKey.surf_base = surfBase;
+                    hostKey.alloc_size = static_cast<uint64_t>(lockedAlloc);
+                    hostKey.bytes_per_row = _iosBytesPerRow;
+                    hostKey.plane_offset = static_cast<uint64_t>(planeOff);
+                    hostKey.width = static_cast<uint32_t>(_desc.width);
+                    hostKey.height = static_cast<uint32_t>(_desc.height);
+                    hostKey.pixel_format = static_cast<uint32_t>(_desc.pixel_format);
+
+                    const bool cacheEnabled = gm::native::native_host_import_cache_env_enabled(
+                        std::getenv("GARNET_NO_HOST_IMPORT_CACHE"));
+                    core->hostImportCache.set_enabled(cacheEnabled);
+                    core->hostImportCache.set_cap_bytes(
+                        gm::native::native_host_import_cache_byte_cap(isWs));
+                    bool cacheableSurface = true;
+#if defined(__APPLE__)
+                    uint32_t oldPurgeableState = 0u;
+                    cacheableSurface = IOSurfaceSetPurgeable(
+                        _iosurface, kIOSurfacePurgeableKeepCurrent, &oldPurgeableState) ==
+                        kIOReturnSuccess && oldPurgeableState == kIOSurfacePurgeableNonVolatile;
+#endif
+                    if (cacheEnabled && cacheableSurface) {
+                        hostBacking = core->hostImportCache.lookup(hostKey, ioaccel_monotonic_now_ns());
+                        if (hostBacking && hostBacking->surface_layout &&
+                            hostBacking->buffer.gpu_va != 0ull) {
+                            hostBo = hostBacking->buffer;
+                            hostBoOff = hostBacking->buffer_offset;
+                            impLayout = *hostBacking->surface_layout;
+                            linPitchPx = hostBacking->linear_pitch_bytes / std::max<uint32_t>(1u, _desc.bpe);
+                            linSliceBytes = hostBacking->linear_slice_bytes;
+                            hostOk = true;
+                        } else {
+                            hostBacking.reset();
+                        }
+                    }
                     bool layoutOk = gm::native::validate_ioaccel_vram_layout_bounds(
                         true, _desc.width, _desc.height, _desc.bpe, 0ull,
                         static_cast<uint32_t>(_iosBytesPerRow), planeAvailBytes,
                         &linPitchPx, &linSliceBytes);
-                    if (layoutOk && core->surfaceCtxReady) {
+                    if (!hostOk && layoutOk && core->surfaceCtxReady) {
                         gm::native::NativeTextureDesc impDesc = make_native_tex_desc(_desc);
                         impDesc.linear = true;
                         impDesc.force_sw_64kb_2d = false;
@@ -716,7 +901,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                             impLayout.dcc_max_compressed_block_size = 0u;
                         }
                     }
-                    if (layoutOk) {
+                    if (!hostOk && layoutOk) {
                         std::lock_guard<std::mutex> runLock(core->runnerMutex);
                         if (core->runner && core->runner->is_initialized()) {
                             hostOk = core->runner->import_host_buffer(
@@ -727,6 +912,43 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 /* Always release the transient read-only lock immediately after pinning pages. */
                 IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, nullptr);
                 if (hostOk) {
+                    if (!hostBacking) {
+                        auto fresh = std::make_shared<gm::native::NativeHostImportEntry>();
+                        fresh->key = hostKey;
+                        fresh->buffer = hostBo;
+                        fresh->buffer_offset = hostBoOff;
+                        fresh->byte_size = hostBo.size ? hostBo.size : importBytes;
+                        fresh->locked_seed = lockedSeed;
+                        fresh->surface_state.init_from_locked_seed(lockedSeed);
+                        fresh->surface_layout =
+                            std::make_shared<gm::native::NativeSurfaceLayout>(impLayout);
+                        fresh->linear_pitch_bytes = static_cast<uint32_t>(
+                            static_cast<uint64_t>(linPitchPx) * _desc.bpe);
+                        fresh->linear_slice_bytes = linSliceBytes;
+                        fresh->cacheable_surface = cacheableSurface;
+                        gm::native::mtl::GarnetDeviceCore *rawCore = core.get();
+                        fresh->retire_callback = [rawCore](gm::native::NativeBuffer &bo) {
+                            if (rawCore) {
+                                gm::native::mtl::retire_or_defer_buffer(*rawCore, bo);
+                            } else {
+                                bo = {};
+                            }
+                        };
+#if defined(__APPLE__)
+                        if (cacheEnabled && cacheableSurface) {
+                            fresh->surface_ref = (void *)_iosurface;
+                            CFRetain(_iosurface);
+                            fresh->surface_release = [](void *opaque) {
+                                if (opaque) CFRelease((CFTypeRef)opaque);
+                            };
+                        }
+#endif
+                        hostBacking = (cacheEnabled && cacheableSurface)
+                            ? core->hostImportCache.insert(hostKey, fresh, ioaccel_monotonic_now_ns())
+                            : fresh;
+                        if (!hostBacking)
+                            hostBacking = fresh;
+                    }
                     _desc.prefer_linear = true;
                     _surfaceLayout = impLayout;
                     std::string lerr;
@@ -739,9 +961,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                         _linearLayout.slice_stride_bytes = linSliceBytes;
                         _linearLayout.total_bytes = linSliceBytes;
                     }
-                    _bo = hostBo;
-                    _boOffset = hostBoOff;
-                    _ownsBO = YES;
+                    _hostImportBacking = hostBacking;
+                    _bo = hostBacking->buffer;
+                    _boOffset = hostBacking->buffer_offset;
+                    _ownsBO = NO;
                     _isIoSurfaceHostImport = YES;
                     _iosHostImportState.init_from_locked_seed(lockedSeed);
                     _core = std::move(core);
@@ -1523,6 +1746,12 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         root->_linearLayout.mips.empty()) {
         return;
     }
+    /* A Managed parent buffer may have a newer VRAM copy after a GPU write. Pull
+     * that copy back before reading its CPU mapping into the repitched texture. */
+    if ([root->_parentBuffer gmIsManagedDualCopy]) {
+        NSError *readbackError = nil;
+        if (![root->_parentBuffer gmSyncManagedReadbackIfNeeded:&readbackError]) return;
+    }
     std::unique_lock<std::mutex> lock(root->_repitchMu);
     root->_repitchCV.wait_for(lock, std::chrono::milliseconds(200), [&] { return root->_repitchWrites == 0u; });
     void *parentCpu = [root->_parentBuffer contents];
@@ -1745,8 +1974,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 - (BOOL)gmConsumeIoAccelNeedsGl2Inv {
     GarnetNativeTexture *root = [self gmRootTexture];
     if (root->_isIoAccelVram) {
-        std::lock_guard<std::mutex> lock(root->_ioAccelStateMu);
-        return root->_ioAccelState.consume_gl2_inv() ? YES : NO;
+        if (!root->_ioAccelState || !root->_ioAccelStateMu) return NO;
+        std::lock_guard<std::mutex> lock(*root->_ioAccelStateMu);
+        return root->_ioAccelState->consume_gl2_inv() ? YES : NO;
     }
     if (root->_isIoSurfaceHostImport) {
         std::lock_guard<std::mutex> lock(root->_iosHostImportMu);
@@ -1821,9 +2051,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     inRec.flags = gm::native::IoAccelVramSurfaceState::build_sync_seed_flags(
         skipPageon != NO, forWrite != NO);
     {
-        std::lock_guard<std::mutex> lock(_ioAccelStateMu);
-        inRec.iosurface_id = _ioAccelState.iosurface_id;
-        inRec.ioaccel_resource_id = _ioAccelState.ioaccel_resource_id;
+        if (!_ioAccelState || !_ioAccelStateMu) return NO;
+        std::lock_guard<std::mutex> lock(*_ioAccelStateMu);
+        inRec.iosurface_id = _ioAccelState->iosurface_id;
+        inRec.ioaccel_resource_id = _ioAccelState->ioaccel_resource_id;
     }
     inRec.cur_seed = IOSurfaceGetSeed(_iosurface);
 
@@ -1831,13 +2062,25 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     size_t outSz = sizeof(outRec);
     std::string serr;
     bool ok = false;
-    {
-        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-        if (_core->runner && _core->runner->is_initialized()) {
-            ok = _core->runner->call_kext_struct(
-                gm::native::kIoAccelResSyncStateSelector,
-                &inRec, sizeof(inRec), &outRec, &outSz, serr);
+    uint32_t retryFlags[3] = {};
+    const size_t retryCount = gm::native::ioaccel_sync_retry_flag_sequence(inRec.flags, retryFlags);
+    for (size_t attempt = 0u; attempt < retryCount; ++attempt) {
+        inRec.flags = retryFlags[attempt];
+        outRec = {};
+        outSz = sizeof(outRec);
+        serr.clear();
+        {
+            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+            if (_core->runner && _core->runner->is_initialized()) {
+                ok = _core->runner->call_kext_struct(
+                    gm::native::kIoAccelResSyncStateSelector,
+                    &inRec, sizeof(inRec), &outRec, &outSz, serr);
+            } else {
+                ok = false;
+            }
         }
+        if (ok && outSz == sizeof(outRec) && outRec.status == 0u) break;
+        if (!selector60_bad_argument(ok, outRec.status, serr)) break;
     }
     if (!ok || outSz != sizeof(outRec) || outRec.status != 0u) {
         if (error) {
@@ -1848,11 +2091,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return NO;
     }
     {
-        std::lock_guard<std::mutex> lock(_ioAccelStateMu);
-        (void)_ioAccelState.apply_sync_seed_result(
+        std::lock_guard<std::mutex> lock(*_ioAccelStateMu);
+        (void)_ioAccelState->apply_sync_seed_result(
             outRec.flags, outRec.synced_seed, outRec.fence_export_token, outRec.fence_value);
         if (forWrite) {
-            _ioAccelState.note_gpu_write_submitted();
+            _ioAccelState->note_gpu_write_submitted();
         }
     }
     if (outRec.fence_export_token != 0ull && outRec.fence_value != 0ull) {
@@ -1889,9 +2132,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         inRec.flags = 0u;
     }
     {
-        std::lock_guard<std::mutex> lock(_ioAccelStateMu);
-        inRec.iosurface_id = _ioAccelState.iosurface_id;
-        inRec.ioaccel_resource_id = _ioAccelState.ioaccel_resource_id;
+        if (!_ioAccelState || !_ioAccelStateMu) return NO;
+        std::lock_guard<std::mutex> lock(*_ioAccelStateMu);
+        inRec.iosurface_id = _ioAccelState->iosurface_id;
+        inRec.ioaccel_resource_id = _ioAccelState->ioaccel_resource_id;
     }
     inRec.cur_seed = IOSurfaceGetSeed(_iosurface);
 
@@ -1915,8 +2159,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         }
         return NO;
     }
-    std::lock_guard<std::mutex> lock(_ioAccelStateMu);
-    _ioAccelState.apply_publish_write_ok(
+    if (!_ioAccelState || !_ioAccelStateMu) return NO;
+    std::lock_guard<std::mutex> lock(*_ioAccelStateMu);
+    _ioAccelState->apply_publish_write_ok(
         outRec.synced_seed, outRec.fence_export_token, outRec.fence_value);
     return YES;
 }
@@ -1939,8 +2184,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                                      outFenceToken:outFenceToken
                                      outFenceValue:outFenceValue
                                              error:nil]) {
-            std::lock_guard<std::mutex> lock(root->_ioAccelStateMu);
-            root->_ioAccelState.needs_gl2_inv = true;
+            if (!root->_ioAccelState || !root->_ioAccelStateMu) return;
+            std::lock_guard<std::mutex> lock(*root->_ioAccelStateMu);
+            root->_ioAccelState->needs_gl2_inv = true;
         }
         return;
     }
@@ -2108,8 +2354,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return;
     bool pending;
     {
-        std::lock_guard<std::mutex> lock(root->_ioAccelStateMu);
-        pending = root->_ioAccelState.requires_cpu_read_sync();
+        if (!root->_ioAccelState || !root->_ioAccelStateMu) return NO;
+        std::lock_guard<std::mutex> lock(*root->_ioAccelStateMu);
+        pending = root->_ioAccelState->requires_cpu_read_sync();
     }
     if (pending && ![root gmPublishIoAccelWriteWithError:nil]) return;
     const IOSurfaceLockOptions options = write ? 0 : kIOSurfaceLockReadOnly;
@@ -2131,8 +2378,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     }
     IOSurfaceUnlock(root->_iosurface, options, nullptr);
     if (write) return;
-    std::lock_guard<std::mutex> lock(root->_ioAccelStateMu);
-    root->_ioAccelState.note_cpu_sync_completed();
+    if (!root->_ioAccelState || !root->_ioAccelStateMu) return;
+    std::lock_guard<std::mutex> lock(*root->_ioAccelStateMu);
+    root->_ioAccelState->note_cpu_sync_completed();
 }
 
 - (void)replaceRegion:(MTLRegion)region
@@ -2151,6 +2399,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                bytesPerRow:bytesPerRow toSurface:YES];
         return;
     }
+    NSUInteger normalizedBpr = bytesPerRow, normalizedBpi = bytesPerImage;
+    if (!normalize_cpu_texture_strides(_desc, region, normalizedBpr, normalizedBpi)) return;
     gm::native::mtl::TexRegionInput ri;
     ri.origin_x = region.origin.x;
     ri.origin_y = region.origin.y;
@@ -2160,8 +2410,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     ri.depth = region.size.depth;
     ri.mip_level = level;
     ri.slice = slice;
-    ri.bytes_per_row = bytesPerRow;
-    ri.bytes_per_image = bytesPerImage;
+    ri.bytes_per_row = normalizedBpr;
+    ri.bytes_per_image = normalizedBpi;
     if (!_desc.prefer_linear && _surfaceLayout.valid && !_surfaceLayout.is_linear) {
         gm::native::mtl::TiledCpuTransferPlan tplan{};
         std::string terr;
@@ -2182,10 +2432,15 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         if (bounceBo.cpu) {
             const auto *src = static_cast<const uint8_t *>(pixelBytes);
             auto *dst = static_cast<uint8_t *>(bounceBo.cpu);
-            for (uint64_t r = 0ull; r < tplan.region.row_count; ++r) {
-                std::memcpy(dst + r * tplan.bounce_row_pitch,
-                            src + r * tplan.region.src_row_stride,
-                            static_cast<size_t>(tplan.region.row_copy_bytes));
+            const uint64_t bounceSlice = static_cast<uint64_t>(tplan.bounce_row_pitch) *
+                                         tplan.region.row_count;
+            for (uint32_t z = 0u; z < tplan.region.depth; ++z) {
+                for (uint64_t r = 0ull; r < tplan.region.row_count; ++r) {
+                    std::memcpy(dst + z * bounceSlice + r * tplan.bounce_row_pitch,
+                                src + static_cast<uint64_t>(z) * tplan.region.src_image_stride +
+                                          r * tplan.region.src_row_stride,
+                                static_cast<size_t>(tplan.region.row_copy_bytes));
+                }
             }
             cpu_barrier_release();
             gm_native_blit_buf_tex_req_t rq{};
@@ -2195,7 +2450,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             rq.buf_offset = 0ull;
             rq.buf_len = bounceBo.size;
             rq.bytes_per_row = tplan.bounce_row_pitch;
-            rq.bytes_per_image = tplan.bounce_bytes;
+            rq.bytes_per_image = bounceSlice;
             rq.tex_bo_id = _bo.gpu_va;
             rq.tex_gpu_va = _bo.gpu_va + _boOffset;
             rq.tex_width = _desc.width;
@@ -2209,7 +2464,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             rq.origin_z = static_cast<uint32_t>(region.origin.z);
             rq.width = static_cast<uint32_t>(region.size.width);
             rq.height = static_cast<uint32_t>(region.size.height);
-            rq.depth = 1u;
+            rq.depth = tplan.region.depth;
             rq.bpp = _desc.bpe;
             rq.block_dim = _desc.blk_w ? _desc.blk_w : 1u;
             rq.tex_swizzle_mode = _surfaceLayout.swizzle_mode;
@@ -2239,11 +2494,12 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 image.slice = slice;
                 image.x = static_cast<uint32_t>(region.origin.x) / _desc.blk_w;
                 image.y = static_cast<uint32_t>(region.origin.y) / _desc.blk_h;
-                bounce.mem = {bounceBo.gpu_va, tplan.bounce_row_pitch, tplan.bounce_bytes};
+                image.z = static_cast<uint32_t>(region.origin.z);
+                bounce.mem = {bounceBo.gpu_va, tplan.bounce_row_pitch, bounceSlice};
                 copied = (gm::native::mtl::submit_image_copy(
                               *_core, bounce, image,
                               {gm::native::copy::blocks(rq.width, _desc.blk_w),
-                               gm::native::copy::blocks(rq.height, _desc.blk_h), 1u},
+                               gm::native::copy::blocks(rq.height, _desc.blk_h), rq.depth},
                               _desc.bpe) == nil);
             }
             if (copied && tplan.invalidates_hiz) {
@@ -2310,6 +2566,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         [self gmCopyRegion:region bytes:static_cast<uint8_t *>(pixelBytes) bytesPerRow:bytesPerRow toSurface:NO];
         return;
     }
+    NSUInteger normalizedBpr = bytesPerRow, normalizedBpi = bytesPerImage;
+    if (!normalize_cpu_texture_strides(_desc, region, normalizedBpr, normalizedBpi)) return;
     GarnetNativeTexture *rootForRead = [self gmRootTexture];
     if (rootForRead && [rootForRead gmHasIoSurface]) {
         if ([rootForRead gmIsIoAccelVram]) {
@@ -2354,8 +2612,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         ri.depth = region.size.depth;
         ri.mip_level = level;
         ri.slice = slice;
-        ri.bytes_per_row = bytesPerRow;
-        ri.bytes_per_image = bytesPerImage;
+        ri.bytes_per_row = normalizedBpr;
+        ri.bytes_per_image = normalizedBpi;
         gm::native::mtl::TiledCpuTransferPlan tplan{};
         std::string terr;
         if (gm::native::mtl::plan_tiled_texture_cpu_transfer(
@@ -2380,7 +2638,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             rq.buf_offset = 0ull;
             rq.buf_len = bounceBo.size;
             rq.bytes_per_row = tplan.bounce_row_pitch;
-            rq.bytes_per_image = tplan.bounce_bytes;
+            const uint64_t bounceSlice = static_cast<uint64_t>(tplan.bounce_row_pitch) *
+                                         tplan.region.row_count;
+            rq.bytes_per_image = bounceSlice;
             rq.tex_bo_id = _bo.gpu_va;
             rq.tex_gpu_va = _bo.gpu_va + _boOffset;
             rq.tex_width = _desc.width;
@@ -2394,7 +2654,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             rq.origin_z = static_cast<uint32_t>(region.origin.z);
             rq.width = static_cast<uint32_t>(region.size.width);
             rq.height = static_cast<uint32_t>(region.size.height);
-            rq.depth = 1u;
+            rq.depth = tplan.region.depth;
             rq.bpp = _desc.bpe;
             rq.block_dim = _desc.blk_w ? _desc.blk_w : 1u;
             rq.tex_swizzle_mode = _surfaceLayout.swizzle_mode;
@@ -2418,21 +2678,26 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 image.slice = slice;
                 image.x = static_cast<uint32_t>(region.origin.x) / _desc.blk_w;
                 image.y = static_cast<uint32_t>(region.origin.y) / _desc.blk_h;
-                bounce.mem = {bounceBo.gpu_va, tplan.bounce_row_pitch, tplan.bounce_bytes};
+                image.z = static_cast<uint32_t>(region.origin.z);
+                bounce.mem = {bounceBo.gpu_va, tplan.bounce_row_pitch, bounceSlice};
                 copied = (gm::native::mtl::submit_image_copy(
                               *_core, image, bounce,
                               {gm::native::copy::blocks(rq.width, _desc.blk_w),
-                               gm::native::copy::blocks(rq.height, _desc.blk_h), 1u},
+                               gm::native::copy::blocks(rq.height, _desc.blk_h), rq.depth},
                               _desc.bpe) == nil);
             }
             if (copied) {
                 cpu_barrier_acquire();
                 const auto *src = static_cast<const uint8_t *>(bounceBo.cpu);
                 auto *dst = static_cast<uint8_t *>(pixelBytes);
-                for (uint64_t r = 0ull; r < tplan.region.row_count; ++r) {
-                    std::memcpy(dst + r * tplan.region.src_row_stride,
-                                src + r * tplan.bounce_row_pitch,
-                                static_cast<size_t>(tplan.region.row_copy_bytes));
+                for (uint32_t z = 0u; z < tplan.region.depth; ++z) {
+                    for (uint64_t r = 0ull; r < tplan.region.row_count; ++r) {
+                        std::memcpy(dst + static_cast<uint64_t>(z) * tplan.region.src_image_stride +
+                                          r * tplan.region.src_row_stride,
+                                    src + static_cast<uint64_t>(z) * bounceSlice +
+                                          r * tplan.bounce_row_pitch,
+                                    static_cast<size_t>(tplan.region.row_copy_bytes));
+                    }
                 }
             }
         }
@@ -2455,8 +2720,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     ri.depth = region.size.depth;
     ri.mip_level = level;
     ri.slice = slice;
-    ri.bytes_per_row = bytesPerRow;
-    ri.bytes_per_image = bytesPerImage;
+    ri.bytes_per_row = normalizedBpr;
+    ri.bytes_per_image = normalizedBpi;
     gm::native::mtl::ValidatedTexRegion vr;
     std::string err;
     if (gm::native::mtl::validate_texture_region(_desc, ri, true, vr, err) !=

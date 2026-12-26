@@ -378,6 +378,12 @@ GM_SAMPLER_LOD(Tile)
         [self gmFail:@"setColorStoreAction needs a bound colour attachment and a valid action"];
         return;
     }
+    const bool resolveAction = action == MTLStoreActionMultisampleResolve ||
+                               action == MTLStoreActionStoreAndMultisampleResolve;
+    if (resolveAction && (!_colors[index].resolveTexture || _colors[index].texture.sampleCount <= 1u)) {
+        [self gmFail:@"setColorStoreAction resolve requires a multisample source and resolveTexture"];
+        return;
+    }
     _colors[index].storeAction = action;
     [self gmUpdateColorResolve:index];
 }
@@ -387,12 +393,24 @@ GM_SAMPLER_LOD(Tile)
         [self gmFail:@"setDepthStoreAction needs a depth attachment"];
         return;
     }
+    if (action > MTLStoreActionStoreAndMultisampleResolve ||
+        ((action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve) &&
+         (!_depthResolve.texture || _depthTex.sampleCount <= 1u))) {
+        [self gmFail:@"setDepthStoreAction resolve requires a multisample source and resolveTexture"];
+        return;
+    }
     _depthStore = action;
 }
 - (void)setStencilStoreAction:(MTLStoreAction)action {
     if (_ended) return;
     if (!_stencilTex) {
         [self gmFail:@"setStencilStoreAction needs a stencil attachment"];
+        return;
+    }
+    if (action > MTLStoreActionStoreAndMultisampleResolve ||
+        ((action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve) &&
+         (!_stencilResolve.texture || _stencilTex.sampleCount <= 1u))) {
+        [self gmFail:@"setStencilStoreAction resolve requires a multisample source and resolveTexture"];
         return;
     }
     _stencilStore = action;

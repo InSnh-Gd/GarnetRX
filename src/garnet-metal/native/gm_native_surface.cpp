@@ -554,7 +554,10 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &desc,
         surf_flags |= RADEON_SURF_ZBUFFER;
     if (fmt->is_stencil)
         surf_flags |= RADEON_SURF_SBUFFER;
-    if (!desc.allow_dcc || desc.linear || fmt->is_compressed)
+    /* GFX12/RADV does not enable DCC for mipmapped arrays: the per-layer
+     * metadata layout is not compatible with the array+mip view rules. */
+    const bool mipmapped_array = desc.mipmap_levels > 1u && desc.array_length > 1u;
+    if (!native_texture_dcc_allowed(desc) || desc.linear || fmt->is_compressed || mipmapped_array)
         surf_flags |= RADEON_SURF_DISABLE_DCC;
     if (desc.scanout)
         surf_flags |= RADEON_SURF_SCANOUT;

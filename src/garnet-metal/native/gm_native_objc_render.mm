@@ -1334,7 +1334,9 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.ps_wave32 = (compiled.fs.wave_size == 32u);
 
     _gfxPso.spi_gs_out_config_ps = compiled.io_link.spi_vs_out_config;
-    _gfxPso.spi_shader_idx_format = 1u; /* IDX0 = 1COMP (GFX12 NGG) */
+    _gfxPso.spi_shader_idx_format = compiled.io_link.spi_shader_idx_format
+                                          ? compiled.io_link.spi_shader_idx_format
+                                          : 1u;
     _gfxPso.spi_shader_pos_format = compiled.io_link.spi_shader_pos_format ? compiled.io_link.spi_shader_pos_format : 4u;
     _gfxPso.spi_shader_z_format = compiled.io_link.spi_shader_z_format;
     _gfxPso.spi_shader_col_format = compiled.io_link.spi_shader_col_format;
@@ -1423,6 +1425,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             fillStage(compiled.fs, _fsInlineSamplers, p.fs);
         }
         p.spi_vs_out_config = compiled.io_link.spi_vs_out_config;
+        p.spi_shader_idx_format = _gfxPso.spi_shader_idx_format;
         p.spi_shader_pos_format = _gfxPso.spi_shader_pos_format;
         p.spi_shader_z_format = _gfxPso.spi_shader_z_format;
         p.spi_shader_col_format = _gfxPso.spi_shader_col_format;
@@ -1609,6 +1612,30 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         _blends[i].dst_alpha = static_cast<uint8_t>(payload.blends[i].dst_alpha);
         _blends[i].op_alpha = static_cast<uint8_t>(payload.blends[i].op_alpha);
     }
+    for (uint32_t i = 1u; i < gm::native::ba::kMaxColorTargets; ++i) {
+        if (gm_native_gfx_blend_factor_is_dual_source(_blends[i].src_rgb) ||
+            gm_native_gfx_blend_factor_is_dual_source(_blends[i].dst_rgb) ||
+            gm_native_gfx_blend_factor_is_dual_source(_blends[i].src_alpha) ||
+            gm_native_gfx_blend_factor_is_dual_source(_blends[i].dst_alpha)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, @"SRC1 blend factors are only valid on color attachment 0");
+            }
+            return NO;
+        }
+    }
+    if (gm_native_gfx_blend_is_dual_source(&_blends[0])) {
+        for (uint32_t i = 1u; i < gm::native::ba::kMaxColorTargets; ++i) {
+            MTLRenderPipelineColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
+            if (ca && ca.pixelFormat != MTLPixelFormatInvalid) {
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(
+                        5, @"dual-source blending on color attachment 0 forbids MRT1+");
+                }
+                return NO;
+            }
+        }
+    }
 
     _gfxPso = {};
     _gfxPso.gs_code_va = vsCodeVA;
@@ -1624,7 +1651,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.ps_rsrc4 = fsRegs.rsrc4;
     _gfxPso.ps_wave32 = (payload.fs.wave_size == 32u);
     _gfxPso.spi_gs_out_config_ps = payload.spi_vs_out_config;
-    _gfxPso.spi_shader_idx_format = 1u;
+    _gfxPso.spi_shader_idx_format = payload.spi_shader_idx_format ? payload.spi_shader_idx_format : 1u;
     _gfxPso.spi_shader_pos_format = payload.spi_shader_pos_format ? payload.spi_shader_pos_format : 4u;
     _gfxPso.spi_shader_z_format = payload.spi_shader_z_format;
     _gfxPso.spi_shader_col_format = payload.spi_shader_col_format;

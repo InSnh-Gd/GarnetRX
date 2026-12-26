@@ -146,6 +146,60 @@ static void test_key_canonicalization(void) {
     CHECK(compute_archive_render_key(r1) != compute_archive_render_key(r2),
           "render key must change on pixel format mismatch (RGBA8 vs BGRA8)");
 
+    auto diff_render = [&](const char *message, auto mutate) {
+        RenderKeyInput variant = r1;
+        mutate(variant);
+        CHECK(compute_archive_render_key(r1) != compute_archive_render_key(variant), message);
+    };
+    diff_render("render key must include rasterization state", [](RenderKeyInput &r) {
+        r.is_rasterization_enabled = false;
+    });
+    diff_render("render key must include primitive topology", [](RenderKeyInput &r) {
+        r.input_primitive_topology = 3u;
+    });
+    diff_render("render key must include tessellation factor", [](RenderKeyInput &r) {
+        r.max_tessellation_factor = 32u;
+    });
+    diff_render("render key must include tessellation factor step", [](RenderKeyInput &r) {
+        r.tessellation_factor_step = 1u;
+    });
+    diff_render("render key must include tessellation factor format", [](RenderKeyInput &r) {
+        r.tessellation_factor_format = 1u;
+    });
+    diff_render("render key must include tessellation winding order", [](RenderKeyInput &r) {
+        r.tessellation_winding_order = 1u;
+    });
+    diff_render("render key must include tessellation partition mode", [](RenderKeyInput &r) {
+        r.tessellation_partition_mode = 1u;
+    });
+    diff_render("render key must include indirect command buffer support", [](RenderKeyInput &r) {
+        r.support_icb = true;
+    });
+    diff_render("render key must include linked function digest", [](RenderKeyInput &r) {
+        r.linked_function_digests.push_back(Sha256::hash_bytes("linked", 6u));
+    });
+    diff_render("render key must include preloaded function digest", [](RenderKeyInput &r) {
+        r.preloaded_function_digests.push_back(Sha256::hash_bytes("preloaded", 9u));
+    });
+
+    FunctionKeyInput f1;
+    f1.entry_name = "ba_fn";
+    f1.env = env;
+    auto diff_function = [&](const char *message, auto mutate) {
+        FunctionKeyInput variant = f1;
+        mutate(variant);
+        CHECK(compute_archive_function_key(f1) != compute_archive_function_key(variant), message);
+    };
+    diff_function("function key must include function type", [](FunctionKeyInput &f) {
+        f.function_type = 3u;
+    });
+    diff_function("function key must include specialized name", [](FunctionKeyInput &f) {
+        f.specialized_name = "ba_fn_specialized";
+    });
+    diff_function("function key must include descriptor options", [](FunctionKeyInput &f) {
+        f.descriptor_options = 1u;
+    });
+
     RenderKeyInput r3 = r1;
     CHECK(compute_archive_render_key(r1) == compute_archive_render_key(r3),
           "identical render key inputs (no label field) must match");
@@ -199,6 +253,7 @@ static void test_round_trip_compute_render_function(void) {
     rp.spi_ps_input_ena = 0x123u;
     rp.spi_ps_input_addr = 0x123u;
     rp.spi_shader_col_format = 0x9u;
+    rp.spi_shader_idx_format = 3u;
     rp.num_ps_inputs = 2u;
     rp.ps_input_map[0] = 0x00u;
     rp.ps_input_map[1] = 0x01u;
@@ -292,6 +347,10 @@ static void test_round_trip_compute_render_function(void) {
               rp2.blends[0].blend_enable == 1u && rp2.ngg_max_esverts == 128u &&
               rp2.ngg_max_gsprims == 256u && rp2.ngg_max_out_verts == 128u && rp2.sample_count == 1u,
           "render payload mismatch");
+    CHECK(rp2.spi_shader_idx_format == 3u, "render payload shader index format mismatch");
+    ArchiveRenderPayload missing_idx;
+    CHECK(!decode_render_payload(hitR->payload.data(), hitR->payload.size() - 4u, missing_idx),
+          "render payload missing spi_shader_idx_format must fail closed");
 
     const ArchiveEntry *hitF = find_archive_entry(loaded, ArchiveEntryKind::Function, fe.key);
     CHECK(hitF != nullptr, "function entry must hit");

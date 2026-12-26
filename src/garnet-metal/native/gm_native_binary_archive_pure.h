@@ -121,6 +121,7 @@ struct ArchiveRenderPayload {
     ArchiveBlendState      blends[kMaxColorTargets] = {};
     uint32_t               db_shader_control = 0u;
     uint8_t                ps_color_fetch_mask = 0u;
+    uint32_t               spi_shader_idx_format = 0u;
 };
 
 struct ArchiveFunctionPayload {
@@ -192,6 +193,16 @@ struct RenderKeyInput {
     uint32_t                           depth_format = 0u;
     uint32_t                           stencil_format = 0u;
     uint32_t                           max_vertex_amp_count = 1u;
+    bool                               is_rasterization_enabled = true;
+    uint32_t                           input_primitive_topology = 0u;
+    uint32_t                           max_tessellation_factor = 16u;
+    uint32_t                           tessellation_factor_step = 0u;
+    uint32_t                           tessellation_factor_format = 0u;
+    uint32_t                           tessellation_winding_order = 0u;
+    uint32_t                           tessellation_partition_mode = 0u;
+    bool                               support_icb = false;
+    std::vector<Sha256Digest>          linked_function_digests;
+    std::vector<Sha256Digest>          preloaded_function_digests;
     RenderColorKeyDesc                 colors[kMaxColorTargets] = {};
     std::vector<VertexLayoutKeyDesc>   vertex_layouts;
     std::vector<VertexAttribKeyDesc>   vertex_attribs;
@@ -203,6 +214,9 @@ struct FunctionKeyInput {
     size_t                             air_bitcode_size = 0u;
     std::string                        entry_name;
     std::vector<FunctionConstantEntry> func_constants;
+    uint32_t                           function_type = 0u;
+    std::string                        specialized_name;
+    uint64_t                           descriptor_options = 0u;
     ArchiveEnv                         env;
 };
 
@@ -465,6 +479,24 @@ inline Sha256Digest compute_archive_render_key(const RenderKeyInput &in) {
     h.update_u32(in.depth_format);
     h.update_u32(in.stencil_format);
     h.update_u32(in.max_vertex_amp_count);
+    h.update_u32(in.is_rasterization_enabled ? 1u : 0u);
+    h.update_u32(in.input_primitive_topology);
+    h.update_u32(in.max_tessellation_factor);
+    h.update_u32(in.tessellation_factor_step);
+    h.update_u32(in.tessellation_factor_format);
+    h.update_u32(in.tessellation_winding_order);
+    h.update_u32(in.tessellation_partition_mode);
+    h.update_u32(in.support_icb ? 1u : 0u);
+    auto hash_digests = [&h](const std::vector<Sha256Digest> &digests) {
+        std::vector<Sha256Digest> sorted = digests;
+        std::sort(sorted.begin(), sorted.end());
+        h.update_u32(static_cast<uint32_t>(sorted.size()));
+        for (const auto &digest : sorted) {
+            h.update(digest.data(), digest.size());
+        }
+    };
+    hash_digests(in.linked_function_digests);
+    hash_digests(in.preloaded_function_digests);
     for (uint32_t i = 0u; i < kMaxColorTargets; ++i) {
         const auto &c = in.colors[i];
         h.update_u32(c.pixel_format);
@@ -512,6 +544,9 @@ inline Sha256Digest compute_archive_function_key(const FunctionKeyInput &in) {
     h.update_len_bytes(in.air_bitcode, in.air_bitcode_size);
     h.update_len_str(in.entry_name);
     detail::hash_sorted_func_constants(h, in.func_constants);
+    h.update_u32(in.function_type);
+    h.update_len_str(in.specialized_name);
+    h.update_u64(in.descriptor_options);
     detail::hash_env(h, in.env);
     return h.finish();
 }
@@ -674,6 +709,7 @@ inline void encode_render_payload(const ArchiveRenderPayload &p, std::vector<uin
     }
     detail::append_u32(out, p.db_shader_control);
     detail::append_u8(out, p.ps_color_fetch_mask);
+    detail::append_u32(out, p.spi_shader_idx_format);
 }
 
 inline bool decode_render_payload(const uint8_t *data, size_t len, ArchiveRenderPayload &out) {
@@ -724,7 +760,8 @@ inline bool decode_render_payload(const uint8_t *data, size_t len, ArchiveRender
             return false;
         }
     }
-    if (!r.read_u32(out.db_shader_control) || !r.read_u8(out.ps_color_fetch_mask)) {
+    if (!r.read_u32(out.db_shader_control) || !r.read_u8(out.ps_color_fetch_mask) ||
+        !r.read_u32(out.spi_shader_idx_format)) {
         return false;
     }
     return r.pos == r.len;

@@ -108,6 +108,7 @@ static inline uint32_t gm_native_gfx12_sh_reg_off(uint32_t byte_addr) {
 #define GM_NATIVE_GFX12_CODE_ALIGN_BYTES                   256u
 #define GM_NATIVE_GFX12_SCRATCH_ALIGN_BYTES                256u
 #define GM_NATIVE_GFX12_MAX_LDS_BYTES                      (64u * 1024u)
+#define GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ               65535u
 #define GM_NATIVE_GFX12_ISA_S_CODE_END                     0xBF9F0000u
 #define GM_NATIVE_GRID_TILE_WORKGROUP_X                    256u
 #define GM_NATIVE_MAX_DECOMPOSED_REGIONS                   8u
@@ -176,6 +177,8 @@ static inline uint32_t gm_native_gfx12_sh_reg_off(uint32_t byte_addr) {
 #define GM_NATIVE_STAGE_TABLE_GRID_SIZE_BASE               400u
 #define GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE          416u
 #define GM_NATIVE_STAGE_TABLE_LOCAL_SIZE_BASE              432u
+#define GM_NATIVE_STAGE_TABLE_BUFFER_LENGTH_BASE           512u
+#define GM_NATIVE_STAGE_TABLE_ALLOC_BYTES                  8192u
 #define GM_NATIVE_STAGE_TABLE_TOTAL_BYTES                  448u
 
 /* ---- Compile-time register offset & encoding invariants ---- */
@@ -309,7 +312,76 @@ typedef struct gm_native_compute_encoder {
     uint32_t user_sgpr_elisions;
     uint32_t direct_dispatches;
     uint32_t indirect_dispatches;
+    bool     suppress_auto_hazards; /* MTLDispatchTypeConcurrent; explicit barriers still emit. */
 } gm_native_compute_encoder_t;
+
+static inline uint32_t gm_native_gfx12_lds_blocks(uint64_t lds_bytes) {
+    return (uint32_t)(((lds_bytes + 1023ull) & ~1023ull) / 512ull);
+}
+
+typedef struct gm_native_compute_direct_slice {
+    uint32_t start[3];
+    uint32_t groups[3];
+} gm_native_compute_direct_slice_t;
+
+/* GFX12 limits direct Y/Z dispatch dimensions to 65,535. X remains unsplit. */
+static inline uint64_t gm_native_compute_direct_slice_count(const uint32_t groups[3]) {
+    if (!groups || groups[0] == 0u || groups[1] == 0u || groups[2] == 0u)
+        return 0ull;
+    const uint64_t y = ((uint64_t)groups[1] + GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ - 1ull) /
+                       GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ;
+    const uint64_t z = ((uint64_t)groups[2] + GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ - 1ull) /
+                       GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ;
+    return y * z;
+}
+
+static inline bool gm_native_compute_direct_slice_at(const uint32_t groups[3],
+                                                     uint64_t index,
+                                                     gm_native_compute_direct_slice_t *out) {
+    if (!out) return false;
+    const uint64_t count = gm_native_compute_direct_slice_count(groups);
+    if (!count || index >= count) return false;
+    const uint64_t y_count = ((uint64_t)groups[1] + GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ - 1ull) /
+                             GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ;
+    const uint64_t y_index = index % y_count;
+    const uint64_t z_index = index / y_count;
+    const uint64_t y_start = y_index * GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ;
+    const uint64_t z_start = z_index * GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ;
+    out->start[0] = 0u;
+    out->start[1] = (uint32_t)y_start;
+    out->start[2] = (uint32_t)z_start;
+    out->groups[0] = groups[0];
+    const uint64_t y_left = (uint64_t)groups[1] - y_start;
+    const uint64_t z_left = (uint64_t)groups[2] - z_start;
+    out->groups[1] = (uint32_t)(y_left < GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ
+                                    ? y_left : GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ);
+    out->groups[2] = (uint32_t)(z_left < GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ
+                                    ? z_left : GM_NATIVE_GFX12_MAX_DIRECT_GROUPS_YZ);
+    return true;
+}
+
+static inline bool gm_native_fold_indirect_grid_total(const uint32_t groups[3],
+                                                      uint64_t *out_total) {
+    if (!groups || !out_total || groups[0] == 0u || groups[1] == 0u || groups[2] == 0u)
+        return false;
+    const uint64_t total = (uint64_t)groups[0] * (uint64_t)groups[1] * (uint64_t)groups[2];
+    if (total > UINT32_MAX) return false;
+    *out_total = total;
+    return true;
+}
+
+static inline bool gm_native_fold_indirect_grid_id(uint64_t linear_id,
+                                                   const uint32_t groups[3],
+                                                   uint32_t out_id[3]) {
+    uint64_t total = 0ull;
+    if (!out_id || !gm_native_fold_indirect_grid_total(groups, &total) || linear_id >= total)
+        return false;
+    const uint64_t gx = groups[0], gy = groups[1];
+    out_id[0] = (uint32_t)(linear_id % gx);
+    out_id[1] = (uint32_t)((linear_id / gx) % gy);
+    out_id[2] = (uint32_t)(linear_id / (gx * gy));
+    return true;
+}
 
 /* ---- Ragged dispatchThreads planning & fallback grid decomposition ---- */
 typedef enum gm_native_dispatch_threads_mode {
@@ -660,7 +732,7 @@ static inline bool gm_native_derive_shader_rsrc(const gm_native_gpu_profile_t *p
         ((in->float_mode & 0xFFu) << 12u) |
         (in->wgp_mode ? (1u << 29) : 0u);
 
-    const uint32_t lds_blocks = (in->lds_bytes + 511u) / 512u;
+    const uint32_t lds_blocks = gm_native_gfx12_lds_blocks(in->lds_bytes);
     const uint32_t rsrc2 =
         (in->scratch_bytes_per_wave > 0u ? 1u : 0u) |
         ((in->num_user_sgprs & 0x1Fu) << 1u) |
@@ -695,8 +767,8 @@ static inline bool gm_native_lds_budget_fits(uint64_t static_bytes, uint64_t dyn
     if (static_bytes > GM_NATIVE_GFX12_MAX_LDS_BYTES ||
         dynamic_bytes > GM_NATIVE_GFX12_MAX_LDS_BYTES)
         return false;
-    const uint64_t sb = (static_bytes + 511ull) / 512ull;
-    const uint64_t db = (dynamic_bytes + 511ull) / 512ull;
+    const uint64_t sb = gm_native_gfx12_lds_blocks(static_bytes);
+    const uint64_t db = gm_native_gfx12_lds_blocks(dynamic_bytes);
     return sb <= GM_NATIVE_GFX12_MAX_LDS_BLOCKS &&
            db <= GM_NATIVE_GFX12_MAX_LDS_BLOCKS &&
            sb + db <= GM_NATIVE_GFX12_MAX_LDS_BLOCKS;
@@ -1423,7 +1495,7 @@ static inline bool gm_native_encoder_emit_dispatch(gm_native_compute_encoder_t *
     if (!enc || !enc->ib || !gm_native_validate_dispatch_common(d, true))
         return false;
 
-    if (enc->hazard && hazard_op) {
+    if (enc->hazard && hazard_op && !enc->suppress_auto_hazards) {
         const gm_native_hazard_action_t act =
             gm_native_hazard_evaluate_and_record(enc->hazard, hazard_op);
         if (!gm_native_encoder_emit_hazard_barrier(enc, act))
@@ -1455,7 +1527,8 @@ static inline bool gm_native_encoder_emit_dispatch_indirect(gm_native_compute_en
                                                             uint64_t indirect_args_va,
                                                             uint64_t indirect_bo_id,
                                                             uint64_t indirect_offset,
-                                                            const gm_native_hazard_op_t *hazard_op) {
+                                                            const gm_native_hazard_op_t *hazard_op,
+                                                            uint64_t dispatch_args_va = 0ull) {
     if (!enc || !enc->ib || !gm_native_validate_dispatch_common(d, false))
         return false;
     if (indirect_args_va == 0ull || (indirect_args_va & 3ull) != 0ull ||
@@ -1463,7 +1536,7 @@ static inline bool gm_native_encoder_emit_dispatch_indirect(gm_native_compute_en
         return false;
     }
 
-    if (enc->hazard) {
+    if (enc->hazard && !enc->suppress_auto_hazards) {
         gm_native_bo_access_t combined[65];
         uint32_t n = 0u;
         gm_native_hazard_op_t eff = {};
@@ -1491,6 +1564,9 @@ static inline bool gm_native_encoder_emit_dispatch_indirect(gm_native_compute_en
     }
 
     const uint64_t nwg = d->indirect_num_wg_va;
+    const uint64_t dispatch_va = dispatch_args_va ? dispatch_args_va : indirect_args_va;
+    if ((dispatch_va & 3ull) != 0ull || !gm_native_va_is_canonical_48(dispatch_va))
+        return false;
     if (nwg != 0ull && ((nwg & 3ull) != 0ull || !gm_native_va_is_canonical_48(nwg)))
         return false;
     if (!gm_native_encoder_flush_state_and_reserve(enc, d, nwg ? 22u : 4u))
@@ -1509,8 +1585,8 @@ static inline bool gm_native_encoder_emit_dispatch_indirect(gm_native_compute_en
 
     const uint32_t initiator = gm_native_compute_initiator(d->wave_size, d->ordered);
     gm_native_ib_put(enc->ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_DISPATCH_INDIRECT, 2u));
-    gm_native_ib_put(enc->ib, (uint32_t)(indirect_args_va & 0xFFFFFFFFull));
-    gm_native_ib_put(enc->ib, (uint32_t)(indirect_args_va >> 32));
+    gm_native_ib_put(enc->ib, (uint32_t)(dispatch_va & 0xFFFFFFFFull));
+    gm_native_ib_put(enc->ib, (uint32_t)(dispatch_va >> 32));
     gm_native_ib_put(enc->ib, initiator);
 
     enc->ib->dispatches_emitted++;

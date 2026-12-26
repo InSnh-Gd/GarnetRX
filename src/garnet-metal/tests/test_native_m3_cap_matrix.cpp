@@ -69,9 +69,10 @@ void test_family_truth_table() {
             for (int b = 0; b < 8; ++b) {
                 set_bit(caps, b, (mask & (1 << b)) != 0);
             }
-            const bool want_mac2 = (mask & 0x0Fu) == 0x0Fu;
-            const bool want_metal3 = (mask & 0x3Fu) == 0x3Fu;
-            const bool want_metal4 = !caps.is_window_server && (mask == 0xFF);
+            const bool want_core = (mask & 0x07u) == 0x07u;
+            const bool want_mac2 = want_core;
+            const bool want_metal3 = want_core;
+            const bool want_metal4 = !caps.is_window_server && want_core;
 
             for (int64_t fam : kMacCommon) {
                 check(eval_supports_gpu_family(fam, caps, nullptr) == want_mac2,

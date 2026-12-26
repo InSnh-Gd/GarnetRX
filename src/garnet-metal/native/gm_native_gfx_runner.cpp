@@ -275,24 +275,30 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                                gm_native_hazard_tracker_t &hazard,
                                gm_native_gfx_ib_chain_t &chain,
                                const SubpassView &sp,
-                               bool is_subsequent_subpass,
-                               bool prev_has_cb,
-                               bool prev_has_db,
+                               bool emit_pre_barrier,
+                               bool flush_cb,
+                               bool flush_db,
                                uint64_t tess_ring_va,
                                const MeshTessRingLayout *tess_rings,
                                uint64_t tile_scratch_va,
                                uint32_t tile_scratch_tmpring,
                                std::string &out_error) {
-    if (is_subsequent_subpass || sp.emit_pre_barrier_cb_db_to_tc) {
+    if (emit_pre_barrier || sp.emit_pre_barrier_cb_db_to_tc) {
         if (!gm_native_gfx_encoder_end_batch(&enc)) {
             out_error = "IB flush failed before subpass barrier";
             return false;
         }
-        /* Flush only active CB/DB outputs from the prior subpass to coherent GL2 and invalidate L0. */
-        const bool flush_cb = is_subsequent_subpass ? prev_has_cb : true;
-        const bool flush_db = is_subsequent_subpass ? prev_has_db : true;
+        /* Flush only the CB/DB outputs the hazard actually touched through the GFX12 PWS TS path. */
+        bool cb = flush_cb;
+        bool db = flush_db;
+        if (sp.emit_pre_barrier_cb_db_to_tc && !emit_pre_barrier) {
+            cb = true;
+            db = true;
+        }
+        if (!cb && !db)
+            cb = db = true;
         if (!gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT,
-                                        flush_cb, flush_db, false)) {
+                                        cb, db, false)) {
             out_error = "subpass CB/DB -> TC/L0 barrier emission failed";
             return false;
         }
@@ -420,7 +426,8 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                 return false;
             }
             /* Flush CB/DB outputs before compute-on-GFX tile shader reads imageblock/targets. */
-            if (!gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT, true, true, false)) {
+            if (!gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT,
+                                            true, true, false)) {
                 out_error = "pre-tile CB/DB -> L0 barrier emission failed";
                 return false;
             }
@@ -1043,14 +1050,102 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
     };
 
     if (!spec.subpasses.empty()) {
-        bool prev_has_cb = false;
-        bool prev_has_db = false;
+        auto push_unique = [](std::vector<uint64_t> &keys, uint64_t key) {
+            if (key == 0ull) return;
+            if (std::find(keys.begin(), keys.end(), key) == keys.end())
+                keys.push_back(key);
+        };
+        auto contains = [](const std::vector<uint64_t> &keys, uint64_t key) {
+            return key != 0ull &&
+                   std::find(keys.begin(), keys.end(), key) != keys.end();
+        };
+        std::vector<uint64_t> written_cb;
+        std::vector<uint64_t> written_db;
+        std::vector<uint64_t> written_generic;
+        bool any_cb_written = false;
+        bool any_db_written = false;
         for (size_t sp_idx = 0u; sp_idx < spec.subpasses.size(); ++sp_idx) {
             const auto &sp = spec.subpasses[sp_idx];
             const bool sp_has_cb = target_list_has_cb(sp.color_targets);
             const bool sp_has_db = sp.has_depth_target;
             pass_has_cb = pass_has_cb || sp_has_cb;
             pass_has_db = pass_has_db || sp_has_db;
+
+            std::vector<uint64_t> cur_cb_writes;
+            std::vector<uint64_t> cur_db_writes;
+            std::vector<uint64_t> cur_generic_writes;
+            std::vector<uint64_t> cur_reads;
+            for (const auto &rt : sp.color_targets) {
+                if (rt.enabled) push_unique(cur_cb_writes, rt.gpu_va);
+            }
+            if (sp.has_depth_target) {
+                push_unique(cur_db_writes, sp.depth_target.z_gpu_va);
+                push_unique(cur_db_writes, sp.depth_target.stencil_gpu_va);
+            }
+            for (uint64_t key : sp.hazard_write_keys)
+                push_unique(cur_generic_writes, key);
+            for (uint64_t key : sp.hazard_read_keys)
+                push_unique(cur_reads, key);
+
+            bool emit_barrier = false;
+            bool flush_cb = false;
+            bool flush_db = false;
+            if (sp_idx > 0u) {
+                bool hazard_cb = false;
+                bool hazard_db = false;
+                for (uint64_t key : cur_cb_writes)
+                    if (contains(written_cb, key)) hazard_cb = true;
+                for (uint64_t key : cur_db_writes)
+                    if (contains(written_db, key)) hazard_db = true;
+                for (uint64_t key : cur_reads) {
+                    if (contains(written_cb, key)) hazard_cb = true;
+                    if (contains(written_db, key)) hazard_db = true;
+                }
+                auto any_generic_match = [&](uint64_t key) {
+                    return contains(written_generic, key) ||
+                           contains(written_cb, key) ||
+                           contains(written_db, key);
+                };
+                for (uint64_t key : cur_generic_writes) {
+                    if (any_generic_match(key)) {
+                        hazard_cb = hazard_cb || any_cb_written;
+                        hazard_db = hazard_db || any_db_written;
+                    }
+                }
+                for (uint64_t key : cur_reads) {
+                    if (any_generic_match(key)) {
+                        hazard_cb = hazard_cb || any_cb_written;
+                        hazard_db = hazard_db || any_db_written;
+                    }
+                }
+                for (uint64_t key : written_generic) {
+                    if (contains(cur_cb_writes, key))
+                        hazard_cb = hazard_cb || any_cb_written;
+                    if (contains(cur_db_writes, key))
+                        hazard_db = hazard_db || any_db_written;
+                    if (contains(cur_reads, key)) {
+                        hazard_cb = hazard_cb || any_cb_written;
+                        hazard_db = hazard_db || any_db_written;
+                    }
+                }
+                if (sp.emit_pre_barrier_cb_db_to_tc) {
+                    hazard_cb = hazard_cb || any_cb_written;
+                    hazard_db = hazard_db || any_db_written;
+                }
+                flush_cb = hazard_cb && any_cb_written;
+                flush_db = hazard_db && any_db_written;
+                emit_barrier = flush_cb || flush_db;
+                if (sp.emit_pre_barrier_cb_db_to_tc && !emit_barrier) {
+                    flush_cb = true;
+                    flush_db = true;
+                    emit_barrier = true;
+                }
+            } else if (sp.emit_pre_barrier_cb_db_to_tc) {
+                emit_barrier = true;
+                flush_cb = true;
+                flush_db = true;
+            }
+
             SubpassView view;
             view.screen_scissor = &sp.screen_scissor;
             view.initial_viewport = &sp.initial_viewport;
@@ -1067,15 +1162,19 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
             view.bare_sample_count = sp.bare_sample_count;
             view.emit_pre_barrier_cb_db_to_tc = sp.emit_pre_barrier_cb_db_to_tc;
             view.draws = &sp.draws;
-            if (!encode_gfx_subpass(enc, hazard, chain, view, sp_idx > 0u,
-                                    prev_has_cb, prev_has_db,
+            if (!encode_gfx_subpass(enc, hazard, chain, view, emit_barrier,
+                                    flush_cb, flush_db,
                                     tess_ring_va, tess_rings,
                                     tile_scratch_va, tile_scratch_tmpring,
                                     out_result.error)) {
                 return false;
             }
-            prev_has_cb = sp_has_cb;
-            prev_has_db = sp_has_db;
+            for (uint64_t key : cur_cb_writes) push_unique(written_cb, key);
+            for (uint64_t key : cur_db_writes) push_unique(written_db, key);
+            for (uint64_t key : cur_generic_writes)
+                push_unique(written_generic, key);
+            any_cb_written = any_cb_written || sp_has_cb;
+            any_db_written = any_db_written || sp_has_db;
         }
     } else if (!spec.draws.empty() ||
                (spec.start_timestamps.empty() && spec.end_timestamps.empty())) {
@@ -1560,7 +1659,7 @@ bool NativeGfxRunner::ensure_task_scratch(uint32_t required_bpw,
         }
         const uint64_t last_c = impl_->last_comp_seq.load(std::memory_order_acquire);
         if (last_c != 0ull) {
-            if (!wait_seqno(last_c, timeout_ns, out_error)) {
+            if (!wait_comp_seqno(last_c, timeout_ns, out_error)) {
                 return false;
             }
             impl_->last_comp_seq.store(0ull, std::memory_order_release);
@@ -1685,7 +1784,7 @@ bool NativeGfxRunner::ensure_task_rings(uint32_t payload_bytes, std::string &out
         std::string werr;
         const uint64_t comp_seq = impl_->last_comp_seq.load(std::memory_order_acquire);
         if (comp_seq != 0ull) {
-            (void)wait_seqno(comp_seq, kGfxShutdownDrainTimeoutNs, werr);
+            (void)wait_comp_seqno(comp_seq, kGfxShutdownDrainTimeoutNs, werr);
         }
         if (!impl_->ib_ring.drain_all(
                 [this](uint64_t s) { return is_seq_retired(s); },
@@ -2068,15 +2167,27 @@ NativeGfxSubmitResult NativeGfxRunner::run_render_pass(const NativeGfxRenderPass
         return res;
     }
     const auto wait_t0 = std::chrono::steady_clock::now();
-    if (!wait_seqno(seq, spec.timeout_ns, res.error)) {
+    const NativeWaitDeadline deadline(spec.timeout_ns);
+    if (!wait_seqno(seq, deadline.remaining_ns(), res.error)) {
+#ifdef HAVE_AMDGPU_DARWIN
+        if (impl_ && res.ib_ring_slot != UINT32_MAX)
+            impl_->ib_ring.quarantine(res.ib_ring_slot);
+#endif
+        res.retirement_unconfirmed = true;
         if (res.comp_seqno != 0ull) {
             std::string comp_err;
-            (void)wait_seqno(res.comp_seqno, spec.timeout_ns, comp_err);
+            (void)wait_comp_seqno(res.comp_seqno, deadline.remaining_ns(), comp_err);
         }
         res.ok = false;
         return res;
     }
-    if (res.comp_seqno != 0ull && !wait_seqno(res.comp_seqno, spec.timeout_ns, res.error)) {
+    if (res.comp_seqno != 0ull &&
+        !wait_comp_seqno(res.comp_seqno, deadline.remaining_ns(), res.error)) {
+#ifdef HAVE_AMDGPU_DARWIN
+        if (impl_ && res.ib_ring_slot != UINT32_MAX)
+            impl_->ib_ring.quarantine(res.ib_ring_slot);
+#endif
+        res.retirement_unconfirmed = true;
         res.ok = false;
         return res;
     }
@@ -2197,11 +2308,13 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         res.error = "GFX IB ring exhausted (backpressure timeout)";
         return res;
     }
+    res.ib_ring_slot = ring_slot;
     /* Ensure any previous ACE task IB submitted on this slot has retired before reuse. */
     const uint64_t prev_comp_seq = impl_->slot_comp_seq[ring_slot].load(std::memory_order_acquire);
     if (prev_comp_seq != 0ull) {
-        if (!wait_seqno(prev_comp_seq, spec.timeout_ns, res.error)) {
-            impl_->ib_ring.abort(ring_slot);
+        if (!wait_comp_seqno(prev_comp_seq, spec.timeout_ns, res.error)) {
+            impl_->ib_ring.quarantine(ring_slot);
+            res.retirement_unconfirmed = true;
             res.ok = false;
             return res;
         }
@@ -2488,6 +2601,8 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
 
     if (!has_task_draws && native_sync_submit_enabled()) {
         if (!wait_seqno(submit_out.seqno, spec.timeout_ns, res.error)) {
+            impl_->ib_ring.quarantine(ring_slot);
+            res.retirement_unconfirmed = true;
             res.ok = false;
             return res;
         }

@@ -445,6 +445,9 @@ static bool build_compute_disk_cache_key(const std::shared_ptr<GarnetDeviceCore>
                                          const uint32_t ls[3],
                                          bool partial,
                                          bool rtSidecar,
+                                         bool supportIcb,
+                                         bool threadGroupSizeIsMultiple,
+                                         uint64_t maxCallStackDepth,
                                          gm::native::ba::ArchiveEnv &outEnv,
                                          gm::native::Sha256Digest &outKey) {
     if (!core || !function || !bc || bc.length == 0 || !entry || entry.length == 0) {
@@ -472,7 +475,15 @@ static bool build_compute_disk_cache_key(const std::shared_ptr<GarnetDeviceCore>
         in.function_constants.push_back(std::move(fe));
     }
     const gm::native::Sha256Digest baseKey = gm::native::compute_isa_cache_key(in);
-    outKey = gm::native::derive_compute_variant_cache_key(baseKey, ls, partial, false, rtSidecar);
+    gm::native::Sha256 descriptorKey;
+    static constexpr char kDomain[] = "GARNET-GRBA-V3-CS-DESC";
+    descriptorKey.update(kDomain, sizeof(kDomain) - 1u);
+    descriptorKey.update(baseKey.data(), baseKey.size());
+    descriptorKey.update_u32(supportIcb ? 1u : 0u);
+    descriptorKey.update_u32(threadGroupSizeIsMultiple ? 1u : 0u);
+    descriptorKey.update_u64(maxCallStackDepth);
+    outKey = gm::native::derive_compute_variant_cache_key(
+        descriptorKey.finish(), ls, partial, false, rtSidecar);
     return true;
 }
 
@@ -837,6 +848,7 @@ static bool probe_host_range_readonly(const void *ptr,
     const bool dualCopyOn =
         (dec.storage_mode == gm::native::mtl::MtlStorageMode::Managed) &&
         kManagedDualCopyAllowed &&
+        isFullBar &&
         (static_cast<uint64_t>(length) >= gm::native::kManagedDualCopyMinBytes);
 
     {
@@ -867,10 +879,12 @@ static bool probe_host_range_readonly(const void *ptr,
                 const bool vramOk = isFullBar
                     ? core->runner->alloc_buffer(length, true, _vramBo, verr)
                     : core->runner->alloc_private_buffer(length, _vramBo, verr, 0ull);
-                if (vramOk) {
+                if (vramOk && _vramBo.is_vram) {
                     if (!_managedState.attach_vram(_vramBo.gpu_va)) {
                         core->runner->free_buffer(_vramBo);
                     }
+                } else if (_vramBo.gpu_va != 0ull) {
+                    core->runner->free_buffer(_vramBo);
                 }
             }
         }
@@ -1051,6 +1065,19 @@ static bool probe_host_range_readonly(const void *ptr,
             _core->buffers[_bo.gpu_va].buffer = self;
         }
         return self;
+    }
+    if (core) {
+        bool readOnly = false;
+        std::string probeErr;
+        if (!probe_host_range_readonly(pointer, static_cast<uint64_t>(length), readOnly, probeErr) ||
+            !readOnly) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, probeErr.empty() ? @"writable bytesNoCopy requires host_import"
+                                        : [NSString stringWithUTF8String:probeErr.c_str()]);
+            }
+            return nil;
+        }
     }
     self = [self initWithCore:std::move(core)
                        device:device
@@ -1241,11 +1268,75 @@ static bool probe_host_range_readonly(const void *ptr,
 }
 
 - (uint64_t)gmBaseGpuVA {
-    std::lock_guard<std::mutex> lock(_managedMu);
-    if (_managedState.dual_copy_enabled) {
-        return _managedState.active_gpu_va();
+    if (!_core) return _bo.gpu_va;
+    {
+        std::lock_guard<std::mutex> lock(_managedMu);
+        if (!_managedState.dual_copy_enabled)
+            return _bo.gpu_va;
     }
-    return _bo.gpu_va;
+    bool hasVramHeadroom = true;
+    uint32_t vramUsedPct = 0u;
+    bool inDemotionWave = false;
+    {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner && _managedState.dual_copy_enabled) {
+            const uint64_t totalVram = _core->barInfo.vram_size_kb * 1024ull;
+            const uint64_t usedBytes = _core->runner->client_resource_bytes();
+            if (totalVram != 0ull) {
+                hasVramHeadroom = usedBytes < totalVram &&
+                                  static_cast<uint64_t>(_logicalLength) <= totalVram - usedBytes;
+                vramUsedPct = static_cast<uint32_t>(std::min<uint64_t>(
+                    100ull, (usedBytes * 100ull) / totalVram));
+                inDemotionWave = _core->managedVramHysteresis.update(vramUsedPct);
+            }
+        }
+    }
+
+    bool promote = false;
+    gm::native::NativeBuffer demoteBo = {};
+    {
+        std::lock_guard<std::mutex> lock(_managedMu);
+        if (!_managedState.dual_copy_enabled)
+            return _bo.gpu_va;
+        if (_managedState.vram_resident &&
+            _managedState.should_demote_vram(vramUsedPct, inDemotionWave)) {
+            if (_managedState.demote_vram()) {
+                demoteBo = _vramBo;
+                _vramBo = {};
+            }
+        } else if (!_managedState.vram_resident) {
+            promote = _managedState.record_gpu_read(hasVramHeadroom);
+        }
+    }
+    if (demoteBo.gpu_va != 0ull) {
+        {
+            std::lock_guard<std::mutex> lock(_core->bufferMutex);
+            _core->buffers.erase(demoteBo.gpu_va);
+        }
+        gm::native::mtl::retire_or_defer_buffer(*_core, demoteBo);
+    }
+    if (promote) {
+        gm::native::NativeBuffer candidate = {};
+        std::string promoteErr;
+        {
+            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+            if (_core->runner && _core->runner->alloc_buffer(
+                    static_cast<uint64_t>(_logicalLength), true, candidate, promoteErr) &&
+                candidate.is_vram) {
+                std::lock_guard<std::mutex> lock(_managedMu);
+                if (_managedState.attach_vram(candidate.gpu_va)) {
+                    _vramBo = candidate;
+                    std::lock_guard<std::mutex> mapLock(_core->bufferMutex);
+                    _core->buffers[_vramBo.gpu_va].buffer = self;
+                    candidate = {};
+                }
+            }
+            if (candidate.gpu_va != 0ull)
+                _core->runner->free_buffer(candidate);
+        }
+    }
+    std::lock_guard<std::mutex> lock(_managedMu);
+    return _managedState.dual_copy_enabled ? _managedState.active_gpu_va() : _bo.gpu_va;
 }
 
 - (void)gmPinManagedBda:(gm::native::BdaPinSite)site {
@@ -1265,13 +1356,17 @@ static bool probe_host_range_readonly(const void *ptr,
 
 - (BOOL)gmSyncManagedUploadIfNeeded:(NSError * _Nullable * _Nullable)error {
     if (error) *error = nil;
-    uint64_t off = 0ull, len = 0ull;
+    gm::native::NativeManagedBufferState::DirtyRange ranges[
+        gm::native::kManagedMaxDirtyRanges] = {};
+    uint32_t rangeCount = 0u;
     uint64_t srcBase = 0ull, dstBase = 0ull;
     void *shadowCpu = nullptr;
     void *vramCpu = nullptr;
     {
         std::lock_guard<std::mutex> lock(_managedMu);
-        if (!_managedState.consume_upload_span(off, len)) {
+        if (!_managedState.consume_upload_ranges(ranges,
+                                                 gm::native::kManagedMaxDirtyRanges,
+                                                 rangeCount)) {
             return YES;
         }
         srcBase = _bo.gpu_va;
@@ -1279,52 +1374,65 @@ static bool probe_host_range_readonly(const void *ptr,
         shadowCpu = _bo.cpu;
         vramCpu = _vramBo.cpu;
     }
-    if (!_core || srcBase == 0ull || dstBase == 0ull || len == 0ull) {
+    if (!_core || srcBase == 0ull || dstBase == 0ull || rangeCount == 0u) {
         std::lock_guard<std::mutex> lock(_managedMu);
-        _managedState.restore_upload_span(off, len);
+        _managedState.restore_upload_ranges(ranges, rangeCount);
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(4, @"Managed SDMA upload invalid backing");
         }
         return NO;
     }
-    /* Full-BAR WC BAR0 fast path for small dirty spans (<= 64 KiB): avoids synchronous
-     * kernel SDMA round-trip while still flagging GL2_INV for the next GPU consumer. */
-    if (gm::native::managed_wants_wc_fast_upload(len, shadowCpu != nullptr, vramCpu != nullptr)) {
-        std::memcpy(static_cast<uint8_t *>(vramCpu) + off,
-                    static_cast<const uint8_t *>(shadowCpu) + off,
-                    static_cast<size_t>(len));
+    bool useWcFastPath = shadowCpu != nullptr && vramCpu != nullptr;
+    for (uint32_t i = 0u; i < rangeCount; ++i) {
+        if (!gm::native::managed_wants_wc_fast_upload(
+                ranges[i].length, shadowCpu != nullptr, vramCpu != nullptr)) {
+            useWcFastPath = false;
+            break;
+        }
+    }
+    if (useWcFastPath) {
+        for (uint32_t i = 0u; i < rangeCount; ++i) {
+            std::memcpy(static_cast<uint8_t *>(vramCpu) + ranges[i].offset,
+                        static_cast<const uint8_t *>(shadowCpu) + ranges[i].offset,
+                        static_cast<size_t>(ranges[i].length));
+        }
         gm::native::flush_write_combined_store_fence();
         std::lock_guard<std::mutex> lock(_managedMu);
         _managedState.mark_upload_completed();
         return YES;
     }
-    gm::native::NativeComputeRunner::NativeSdmaCopySpec cp{};
-    cp.src_va = srcBase + off;
-    cp.dst_va = dstBase + off;
-    cp.byte_count = len;
+    std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> copies;
+    copies.reserve(rangeCount);
+    for (uint32_t i = 0u; i < rangeCount; ++i) {
+        copies.push_back({srcBase + ranges[i].offset,
+                          dstBase + ranges[i].offset,
+                          ranges[i].length});
+    }
     gm::native::NativeSubmitResult sr{};
     {
         std::lock_guard<std::mutex> runLock(_core->runnerMutex);
         if (!_core->runner || !_core->runner->is_initialized()) {
             std::lock_guard<std::mutex> lock(_managedMu);
-            _managedState.restore_upload_span(off, len);
+            _managedState.restore_upload_ranges(ranges, rangeCount);
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(2, @"Managed SDMA upload runner unavailable");
             }
             return NO;
         }
-        sr = _core->runner->run_sdma_copies({cp});
+        sr = _core->runner->run_sdma_copies(copies);
     }
     if (!sr.ok && shadowCpu && vramCpu) {
-        std::memcpy(static_cast<uint8_t *>(vramCpu) + off,
-                    static_cast<const uint8_t *>(shadowCpu) + off,
-                    static_cast<size_t>(len));
+        for (uint32_t i = 0u; i < rangeCount; ++i) {
+            std::memcpy(static_cast<uint8_t *>(vramCpu) + ranges[i].offset,
+                        static_cast<const uint8_t *>(shadowCpu) + ranges[i].offset,
+                        static_cast<size_t>(ranges[i].length));
+        }
         gm::native::flush_write_combined_store_fence();
         sr.ok = true;
     }
     if (!sr.ok) {
         std::lock_guard<std::mutex> lock(_managedMu);
-        _managedState.restore_upload_span(off, len);
+        _managedState.restore_upload_ranges(ranges, rangeCount);
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
                 4, [NSString stringWithFormat:@"Managed SDMA upload failed: %s", sr.error.c_str()]);
@@ -2420,8 +2528,20 @@ supportIndirectCommandBuffers:supportIcb
                         partial:(BOOL)partial
                       outKernel:(gm::native::NativeCompiledKernel &)outKernel
                           error:(NSError * _Nullable * _Nullable)error {
+    return [self gmGetKernelForLocalSize:localSize
+                                 partial:partial
+                       foldedIndirectGrid:NO
+                              outKernel:outKernel
+                                  error:error];
+}
+
+- (BOOL)gmGetKernelForLocalSize:(const uint32_t *)localSize
+                        partial:(BOOL)partial
+              foldedIndirectGrid:(BOOL)folded
+                       outKernel:(gm::native::NativeCompiledKernel &)outKernel
+                           error:(NSError * _Nullable * _Nullable)error {
     const gm::native::mtl::PipelineVariantKey key{
-        localSize[0], localSize[1], localSize[2], partial ? true : false,
+        localSize[0], localSize[1], localSize[2], partial ? true : false, folded ? true : false,
     };
 
     /* Lock order: _cacheMutex -> _core->runnerMutex. */
@@ -2449,7 +2569,7 @@ supportIndirectCommandBuffers:supportIcb
     static const bool kDiskCacheEnvReady =
         gm::native::native_disk_cache_ready(kIsWs, std::getenv("GARNET_NATIVE_DISK_CACHE"));
 
-    if (wgAction == gm::native::mtl::WgSpecializeAction::UseDynamicFallback) {
+    if (wgAction == gm::native::mtl::WgSpecializeAction::UseDynamicFallback && !folded) {
         if (_hasDynamicWgKernel) {
             outKernel = _dynamicWgKernel;
             return YES;
@@ -2508,9 +2628,24 @@ supportIndirectCommandBuffers:supportIcb
     bool haveCacheKey = false;
     bool cacheHit = false;
 
-    if (canUseCacheKey) {
+    /* Folded variants have a distinct ABI (load_workgroup_id is reconstructed
+     * from the +416 grid record), so never hydrate them from an ordinary
+     * archive payload whose metadata predates that lowering. */
+    if (canUseCacheKey && !folded) {
+        const bool threadGroupSizeIsMultiple =
+            [_function respondsToSelector:@selector(threadGroupSizeIsMultipleOfThreadExecutionWidth)]
+                ? ((BOOL (*)(id, SEL))objc_msgSend)(
+                      _function, @selector(threadGroupSizeIsMultipleOfThreadExecutionWidth))
+                : NO;
+        const uint64_t maxCallStackDepth =
+            [_function respondsToSelector:@selector(maxCallStackDepth)]
+                ? static_cast<uint64_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(
+                      _function, @selector(maxCallStackDepth)))
+                : 0u;
         haveCacheKey = gm::native::mtl::build_compute_disk_cache_key(
-            _core, _function, bc, entry, ls, partial ? true : false, rtSidecar, cacheEnv, cacheKey);
+            _core, _function, bc, entry, ls, partial ? true : false, rtSidecar,
+            _supportIcb ? true : false, threadGroupSizeIsMultiple ? true : false,
+            maxCallStackDepth, cacheEnv, cacheKey);
     }
     if (haveCacheKey) {
         auto tryUploadPayload = [&](const uint8_t *metaBytes, size_t metaLen) -> bool {
@@ -2612,7 +2747,8 @@ supportIndirectCommandBuffers:supportIcb
                     _linkedFunctionNames.empty() ? nullptr : &_linkedFunctionNames,
                     _externalLinkedTargets.empty() ? nullptr : &_externalLinkedTargets,
                     rtSidecar,
-                    _linkedFunctionGroups.empty() ? nullptr : &_linkedFunctionGroups)) {
+                    _linkedFunctionGroups.empty() ? nullptr : &_linkedFunctionGroups,
+                    folded ? true : false)) {
                 if (error) {
                     *error = gm::native::mtl::make_native_objc_error(
                         3, [NSString stringWithFormat:@"AIR->NIR->ACO compile failed: %s", err.c_str()]);

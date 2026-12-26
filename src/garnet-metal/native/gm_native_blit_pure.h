@@ -840,6 +840,34 @@ static inline gm_native_blit_status_t gm_native_blit_plan_buf_tex(
     return out->status;
 }
 
+/* Normalize Metal's zero bytesPerRow/bytesPerImage defaults for buffer-texture
+ * copies. The image stride includes the caller's row padding when present. */
+static inline bool gm_native_blit_normalize_texture_pitches(
+    uint64_t width, uint64_t height, uint64_t depth, uint64_t bpp, uint64_t block_dim,
+    uint64_t *bytes_per_row, uint64_t *bytes_per_image) {
+    if (!width || !height || !depth || !bpp) return false;
+    const uint64_t bd = block_dim ? block_dim : 1ull;
+    if (width > UINT64_MAX - (bd - 1ull)) return false;
+    const uint64_t row_blocks = (width + bd - 1ull) / bd;
+    if (!row_blocks || row_blocks > UINT64_MAX / bpp) return false;
+    const uint64_t min_row = row_blocks * bpp;
+    const uint64_t row = (bytes_per_row && *bytes_per_row) ? *bytes_per_row : min_row;
+    if (row < min_row || (height > 1ull && height - 1ull > (UINT64_MAX - min_row) / row)) return false;
+    const uint64_t tight = (height - 1ull) * row + min_row;
+    const uint64_t image = (bytes_per_image && *bytes_per_image) ? *bytes_per_image : tight;
+    if (image < tight || (depth > 1ull && depth - 1ull > (UINT64_MAX - tight) / image)) return false;
+    if (bytes_per_row) *bytes_per_row = row;
+    if (bytes_per_image) *bytes_per_image = image;
+    return true;
+}
+
+static inline bool gm_native_icb_ranges_overlap(uint64_t source_index,
+                                                uint64_t destination_index,
+                                                uint64_t count) {
+    return count != 0ull && destination_index < source_index + count &&
+           source_index < destination_index + count;
+}
+
 static inline gm_native_blit_status_t gm_native_blit_emit_buf_tex(
     gm_native_compute_encoder_t *enc,
     const gm_native_blit_pipelines_t *pipes,
@@ -1141,12 +1169,13 @@ static inline uint64_t gm_native_sdma7_next_const_fill_chunk(uint64_t rem_bytes)
 
 /* ---- Built-In Compute Meta-Shader Buffer Copy/Fill Policy & ABI Helpers ---- */
 
-#define GM_NATIVE_COMPUTE_BLIT_DEFAULT_MIN_BYTES (256ull * 1024ull)
+#define GM_NATIVE_COMPUTE_BLIT_DEFAULT_MIN_BYTES (1024ull * 1024ull)
 #define GM_NATIVE_COMPUTE_BLIT_BYTES_PER_WG      1024ull /* 64 lanes * 16B/lane */
 
 typedef struct gm_native_compute_blit_config {
     bool     enabled;
     uint64_t min_bytes;
+    bool     sdma_supports_timeline_dag;
 } gm_native_compute_blit_config_t;
 
 static inline gm_native_compute_blit_config_t gm_native_compute_blit_config_from_env(
@@ -1155,6 +1184,7 @@ static inline gm_native_compute_blit_config_t gm_native_compute_blit_config_from
     gm_native_compute_blit_config_t cfg;
     cfg.enabled = true;
     cfg.min_bytes = GM_NATIVE_COMPUTE_BLIT_DEFAULT_MIN_BYTES;
+    cfg.sdma_supports_timeline_dag = false;
     if (env_enable && env_enable[0] != '\0') {
         if (strcmp(env_enable, "0") == 0 || strcmp(env_enable, "false") == 0 ||
             strcmp(env_enable, "FALSE") == 0 || strcmp(env_enable, "off") == 0 ||
@@ -1199,25 +1229,31 @@ static inline bool gm_native_blit_use_compute_copy(
     uint64_t src_va,
     uint64_t dst_va,
     uint64_t byte_count) {
-    if (!cfg || !cfg->enabled || byte_count == 0ull || byte_count < cfg->min_bytes)
+    if (!cfg || !cfg->enabled || byte_count == 0ull)
         return false;
     if (!gm_native_blit_va_range_valid(src_va, 0ull, byte_count, NULL) ||
         !gm_native_blit_va_range_valid(dst_va, 0ull, byte_count, NULL))
         return false;
     if (gm_native_blit_ranges_overlap(src_va, dst_va, byte_count))
         return false;
-    return gm_native_compute_blit_groups_x(byte_count) != 0u;
+    if (gm_native_compute_blit_groups_x(byte_count) == 0u)
+        return false;
+    /* Stay inline on Compute UMQ below the threshold, and for every size when the
+     * kext lacks SDMA timeline DAG support (avoids cross-engine CPU stalls). */
+    return !cfg->sdma_supports_timeline_dag || byte_count < cfg->min_bytes;
 }
 
 static inline bool gm_native_blit_use_compute_fill(
     const gm_native_compute_blit_config_t *cfg,
     uint64_t dst_va,
     uint64_t byte_count) {
-    if (!cfg || !cfg->enabled || byte_count == 0ull || byte_count < cfg->min_bytes)
+    if (!cfg || !cfg->enabled || byte_count == 0ull)
         return false;
     if (!gm_native_blit_va_range_valid(dst_va, 0ull, byte_count, NULL))
         return false;
-    return gm_native_compute_blit_groups_x(byte_count) != 0u;
+    if (gm_native_compute_blit_groups_x(byte_count) == 0u)
+        return false;
+    return !cfg->sdma_supports_timeline_dag || byte_count < cfg->min_bytes;
 }
 
 /* Pack user SGPRs for gm_meta_compile_buffer_copy (6 SGPRs):

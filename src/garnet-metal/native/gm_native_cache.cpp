@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/file.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
@@ -925,6 +926,24 @@ CacheStatus NativeIsaDiskCache::put(const IsaCacheEntry &entry, std::string *out
 void NativeIsaDiskCache::trim() {
     if (!initialized_)
         return;
+
+    const std::string v3 = partition_dir_.substr(0, partition_dir_.rfind('/'));
+    const std::string trim_lock_path = v3 + "/.trim.lock";
+    const int trim_lock_fd = ::open(trim_lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+    if (trim_lock_fd < 0)
+        return;
+    if (::flock(trim_lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        ::close(trim_lock_fd);
+        return;
+    }
+    struct TrimLockGuard {
+        int fd;
+        ~TrimLockGuard() {
+            (void)::flock(fd, LOCK_UN);
+            ::close(fd);
+        }
+    } trim_lock{trim_lock_fd};
+
     trimmed_ = true;
     written_since_trim_ = 0;
 
@@ -936,8 +955,6 @@ void NativeIsaDiskCache::trim() {
     std::vector<File> files;
     uint64_t total = 0;
     const time_t now = ::time(nullptr);
-    const std::string v3 = partition_dir_.substr(0, partition_dir_.rfind('/'));
-
     DIR *top = ::opendir(v3.c_str());
     if (!top)
         return;

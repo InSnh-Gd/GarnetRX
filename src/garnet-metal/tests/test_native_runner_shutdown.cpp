@@ -42,6 +42,7 @@ enum class VaFault { None, NoMemory, NoHandle, Zero, Misaligned, Noncanonical, O
 
 struct FaultState {
     bool supports_prt = false;
+    bool supports_sdma_timeline = false;
     VaFault va_fault = VaFault::None;
     int fail_dev_init_rc = 0;
     bool dev_init_leave_dangling = false;
@@ -92,6 +93,10 @@ struct FaultState {
     bool fake_tl_return_deferred = false;
     uint64_t fake_tl_return_seq = 0x7777ull;
     size_t fake_tl_last_wait_count = 0u;
+    size_t fake_tl_last_signal_count = 0u;
+    uint32_t fake_tl_last_ring_mask = 0u;
+    uint32_t fake_tl_last_ip_type = 0u;
+    int fake_sdma_tl_rc = 0;
     int fake_tl_submit_calls = 0;
     bool fake_sdma_submit_ok = false;
     int fake_sdma_submit_rc = -38;
@@ -101,6 +106,7 @@ struct FaultState {
 
     void reset_scenario() {
         supports_prt = false;
+        supports_sdma_timeline = false;
         va_fault = VaFault::None;
         fail_dev_init_rc = 0;
         dev_init_leave_dangling = false;
@@ -141,6 +147,10 @@ struct FaultState {
         fake_tl_return_deferred = false;
         fake_tl_return_seq = 0x7777ull;
         fake_tl_last_wait_count = 0u;
+        fake_tl_last_signal_count = 0u;
+        fake_tl_last_ring_mask = 0u;
+        fake_tl_last_ip_type = 0u;
+        fake_sdma_tl_rc = 0;
         fake_tl_submit_calls = 0;
     }
 
@@ -417,6 +427,9 @@ int ac_drm_bo_export(struct ac_drm_device *, struct ac_drm_bo buf_handle,
 }
 
 bool ac_drm_darwin_has_vm_prt(struct ac_drm_device *) { return g_fault.supports_prt; }
+bool ac_drm_darwin_has_sdma_timeline(struct ac_drm_device *) {
+    return g_fault.supports_sdma_timeline;
+}
 struct acd_kext *ac_drm_darwin_kext(struct ac_drm_device *, uint32_t *) {
     static int s_dummy_kext = 0;
     return g_fault.fake_tl_submit_enabled ? reinterpret_cast<struct acd_kext *>(&s_dummy_kext)
@@ -527,9 +540,13 @@ int ac_drm_darwin_submit_pm4_timeline(struct ac_drm_device *, const struct acd_c
     if (g_fault.fake_tl_submit_enabled) {
         if (!plan || !plan->ibs || plan->n_ibs == 0u || !out)
             return -22;
-        (void)num_signals;
+        if (plan->ibs[0].ip_type == AMDGPU_HW_IP_DMA && g_fault.fake_sdma_tl_rc != 0)
+            return g_fault.fake_sdma_tl_rc;
         ++g_fault.fake_tl_submit_calls;
         g_fault.fake_tl_last_wait_count = num_waits;
+        g_fault.fake_tl_last_signal_count = num_signals;
+        g_fault.fake_tl_last_ring_mask = plan->ring_mask;
+        g_fault.fake_tl_last_ip_type = plan->ibs[0].ip_type;
         out->seqno = g_fault.fake_tl_return_deferred ? 0ull : g_fault.fake_tl_return_seq;
         return 0;
     }
@@ -1922,6 +1939,64 @@ int main() {
         const auto bad_fill = r.run_sdma_const_fills_async({{0x200000ull, 4096ull, 0u}},
                                                            1000000000ull, bad_seq);
         check(!bad_fill.ok, "SdmaFallback: non-slot errno (-EINVAL) fails closed");
+
+        /* SDMA timeline deps forward through SUBMIT_TIMELINE on ACD_RING_SDMA and are
+         * preserved verbatim when an -ENOSPC/-ENOTSUP submit falls back to Compute UMQ. */
+        {
+            uint32_t next_h = 1u;
+            gm::native::NativeTimelineBackendOps tops{};
+            tops.ctx = &next_h;
+            tops.create = [](void *ctx, uint64_t, uint32_t, uint32_t *oh) -> int {
+                *oh = (*static_cast<uint32_t *>(ctx))++;
+                return 0;
+            };
+            tops.destroy = [](void *, uint32_t) -> int { return 0; };
+            tops.query = [](void *, uint32_t, uint64_t *ov, uint64_t *of) -> int {
+                if (ov) *ov = 0ull;
+                if (of) *of = 0ull;
+                return 0;
+            };
+            gm::native::NativeTimelineEvent ev_wait, ev_sig;
+            check(ev_wait.create(tops, 0ull, false, err) && ev_sig.create(tops, 0ull, false, err),
+                  "SdmaTimeline: create timeline events");
+            g_fault.fake_tl_submit_enabled = true;
+            g_fault.supports_sdma_timeline = true;
+            g_fault.fake_sdma_tl_rc = 0;
+            g_fault.fake_tl_submit_calls = 0;
+            g_fault.fake_tl_last_wait_count = 0u;
+            g_fault.fake_tl_last_signal_count = 0u;
+            g_fault.fake_tl_last_ring_mask = 0u;
+            g_fault.fake_tl_last_ip_type = 0u;
+            g_fault.fake_tl_return_seq = (1ull << 60) | 0x77ull;
+            uint64_t tseq = 0ull;
+            const auto tcopy = r.run_sdma_copies_async(
+                {{0x200000ull, 0x300000ull, 4096ull}}, 1000000000ull, tseq,
+                {{&ev_wait, 3ull, 0u}}, {{&ev_sig, 5ull, 0u}});
+            check(tcopy.ok && tcopy.is_sdma && tseq == ((1ull << 60) | 0x77ull) &&
+                      g_fault.fake_tl_submit_calls == 1 &&
+                      g_fault.fake_tl_last_wait_count == 1u &&
+                      g_fault.fake_tl_last_signal_count == 1u &&
+                      g_fault.fake_tl_last_ring_mask == (1u << ACD_RING_SDMA) &&
+                      g_fault.fake_tl_last_ip_type == AMDGPU_HW_IP_DMA,
+                  "SdmaTimeline: waits/signals forward via SUBMIT_TIMELINE on ACD_RING_SDMA");
+            g_fault.fake_sdma_tl_rc = -28; /* -ENOSPC */
+            g_fault.fake_tl_return_seq = 0x8888ull;
+            uint64_t fseq = 0ull;
+            const auto ftl = r.run_sdma_copies_async(
+                {{0x200000ull, 0x300000ull, 4096ull}}, 1000000000ull, fseq,
+                {{&ev_wait, 3ull, 0u}}, {{&ev_sig, 5ull, 0u}});
+            check(ftl.ok && !ftl.is_sdma && fseq == 0x8888ull &&
+                      g_fault.fake_tl_last_wait_count == 1u &&
+                      g_fault.fake_tl_last_signal_count == 1u &&
+                      g_fault.fake_tl_last_ip_type == AMDGPU_HW_IP_COMPUTE,
+                  "SdmaTimeline: -ENOSPC falls back to Compute preserving waits/signals");
+            ev_wait.destroy();
+            ev_sig.destroy();
+            g_fault.fake_tl_submit_enabled = false;
+            g_fault.supports_sdma_timeline = false;
+            g_fault.fake_sdma_tl_rc = 0;
+            g_fault.fake_tl_return_seq = 0x7777ull;
+        }
 
         /* Exclusion guards: DCC / host_import / ioaccel_vram / executable bypass pool. */
         NativeBuffer ex{};

@@ -307,6 +307,58 @@ static int test_dirty_state_elision_and_chained_ib_splitting() {
     return 0;
 }
 
+static int test_draw_shadow_invalidation() {
+    ++g_tests_run;
+    uint32_t buf[512] = {};
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, 0u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf, 0x0000000124000000ull, 512u));
+    gm_native_gfx_encoder_t enc;
+    gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+
+    CHECK(gm_native_gfx_encoder_draw_indexed(&enc, GM_NATIVE_PRIM_TRILIST,
+                                             GM_NATIVE_INDEX_TYPE_U16,
+                                             0x0000000125000000ull, 3u, 3u, 1u,
+                                             0, 0u, nullptr));
+    CHECK(gm_native_gfx_encoder_draw_auto(&enc, GM_NATIVE_PRIM_TRILIST,
+                                          3u, 1u, 0u, 0u, nullptr));
+    CHECK(gm_native_gfx_encoder_draw_indexed(&enc, GM_NATIVE_PRIM_TRILIST,
+                                             GM_NATIVE_INDEX_TYPE_U16,
+                                             0x0000000125000000ull, 3u, 3u, 1u,
+                                             0, 0u, nullptr));
+    CHECK(enc.index_type_elisions == 0u);
+
+    const uint32_t gs_base = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u;
+    const uint32_t inst_base = gs_base + 4u;
+    const uint32_t values[2] = {0x12345678u, 0x9ABCDEF0u};
+    CHECK(gm_native_gfx_encoder_set_user_data_gs(&enc, 1u, values, 2u));
+    const uint32_t writes_before = enc.sh_reg_writes;
+    CHECK(gm_native_gfx_encoder_draw_indirect(&enc, GM_NATIVE_PRIM_TRILIST,
+                                              0x0000000126000000ull, gs_base,
+                                              inst_base, nullptr));
+    CHECK(gm_native_gfx_encoder_set_user_data_gs(&enc, 1u, values, 2u));
+    CHECK(enc.sh_reg_writes == writes_before + 2u);
+    return 0;
+}
+
+static int test_cb_to_tc_pws_barrier_packets() {
+    ++g_tests_run;
+    uint32_t buf[64] = {};
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, 0u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf, 0x0000000127000000ull, 64u));
+    CHECK(gm_native_gfx_emit_barrier(&chain, GM_NATIVE_BARRIER_L0_COHERENT, true, false, false));
+    CHECK(chain.chunks[0].len_dw == 16u);
+    CHECK(((buf[0] >> 8u) & 0xFFu) == GM_NATIVE_PM4_OP_RELEASE_MEM);
+    CHECK((buf[1] & 0x3Fu) == GM_NATIVE_EVENT_FLUSH_AND_INV_CB_DATA_TS);
+    CHECK((buf[1] & GM_NATIVE_RELEASE_MEM_PWS_ENABLE) != 0u);
+    CHECK(((buf[8] >> 8u) & 0xFFu) == GM_NATIVE_PM4_OP_ACQUIRE_MEM);
+    CHECK((buf[9] & GM_NATIVE_ACQUIRE_PWS_ENA2) != 0u);
+    CHECK((buf[9] & GM_NATIVE_ACQUIRE_PWS_STAGE_CP_ME) == GM_NATIVE_ACQUIRE_PWS_STAGE_CP_ME);
+    CHECK(buf[15] == GM_NATIVE_GCR_CNTL_L0_COHERENT);
+    return 0;
+}
+
 /* 3. Verify all Metal Graphics Semantics registers via IB oracle. */
 static int test_metal_graphics_semantics_registers() {
     ++g_tests_run;
@@ -756,8 +808,15 @@ static int test_color_targets_dual_source_and_alpha_to_coverage() {
     rts[0].blend.dst_alpha = GM_NATIVE_BLEND_INV_SRC1_ALPHA;
     rts[0].blend.op_alpha = GM_NATIVE_BLEND_OP_ADD;
 
-    CHECK(gm_native_gfx_encoder_set_color_targets(&enc, rts, 4u));
-    CHECK(enc.pass_dual_source_blend);
+    CHECK(!gm_native_gfx_encoder_set_color_targets(&enc, rts, 4u));
+    gm_native_gfx_color_target_t nondual_rts[4];
+    std::memcpy(nondual_rts, rts, sizeof(nondual_rts));
+    nondual_rts[0].blend.src_rgb = GM_NATIVE_BLEND_ONE;
+    nondual_rts[0].blend.dst_rgb = GM_NATIVE_BLEND_ZERO;
+    nondual_rts[0].blend.src_alpha = GM_NATIVE_BLEND_ONE;
+    nondual_rts[0].blend.dst_alpha = GM_NATIVE_BLEND_ZERO;
+    CHECK(gm_native_gfx_encoder_set_color_targets(&enc, nondual_rts, 4u));
+    CHECK(!enc.pass_dual_source_blend);
 
     /* Enable Alpha-to-Coverage */
     gm_native_gfx_depth_stencil_state_t ds = {};
@@ -832,6 +891,9 @@ static int test_color_targets_dual_source_and_alpha_to_coverage() {
         CHECK(col_fmt == 0x44u);
         CHECK(gm_native_oracle_get_reg(&dsb_oracle, GM_NATIVE_R_028854_CB_SHADER_MASK, &smask));
         CHECK((smask & 0xFFu) == 0xFFu);
+        uint32_t blend0 = 0u;
+        CHECK(gm_native_oracle_get_reg(&dsb_oracle, GM_NATIVE_R_028780_CB_BLEND0_CONTROL, &blend0));
+        CHECK(((blend0 >> 8u) & 0x1Fu) == GM_NATIVE_BLEND_INV_SRC1_COLOR);
     }
 
     /* MRT3: RGBA16F => COLOR_16_16_16_16 (12) + NUMBER_FLOAT (7) + SIMPLE_FLOAT */
@@ -839,6 +901,7 @@ static int test_color_targets_dual_source_and_alpha_to_coverage() {
     CHECK((v & 0x1Fu) == GM_NATIVE_CB_FMT_16_16_16_16);
     CHECK(((v >> 8) & 7u) == GM_NATIVE_CB_NUM_FLOAT);
     CHECK((v & GM_NATIVE_CB_INFO_SIMPLE_FLOAT) != 0u);
+    CHECK((v & GM_NATIVE_CB_INFO_ROUND_MODE) != 0u);
 
     /* Inline DCC enabled on MRT0 FDCC_CONTROL (Mesa 27 exact encoding for 4x MSAA) */
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028C70_CB_COLOR0_FDCC_CONTROL, &v));
@@ -848,12 +911,12 @@ static int test_color_targets_dual_source_and_alpha_to_coverage() {
     CHECK(((v >> 29) & 3u) == 2u); /* MAX_COMP_FRAGS=2 for 4x MSAA */
     CHECK((v & GM_NATIVE_CB_FDCC_FRAG_COMPRESS_DIS) == 0u);
 
-    /* Dual-Source Blend on CB_BLEND0_CONTROL (DISABLE_ROP3 must stay 0) */
+    /* Normal Blend on CB_BLEND0_CONTROL (DISABLE_ROP3 must stay 0) */
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028780_CB_BLEND0_CONTROL, &v));
     CHECK((v & GM_NATIVE_CB_BLEND_ENABLE) != 0u);
     CHECK((v & GM_NATIVE_CB_BLEND_DISABLE_ROP3) == 0u);
-    CHECK(((v >> 8) & 0x1Fu) == GM_NATIVE_BLEND_INV_SRC1_COLOR);
-    CHECK(((v >> 24) & 0x1Fu) == GM_NATIVE_BLEND_INV_SRC1_ALPHA);
+    CHECK(((v >> 8) & 0x1Fu) == GM_NATIVE_BLEND_ZERO);
+    CHECK(((v >> 24) & 0x1Fu) == GM_NATIVE_BLEND_ZERO);
     /* Non-blended MRT1 must encode CB_BLEND1_CONTROL = 0 (DISABLE_ROP3 = 0 for CB_NORMAL ROP3_COPY). */
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028780_CB_BLEND0_CONTROL + 4u, &v));
     CHECK(v == 0u);
@@ -881,7 +944,32 @@ static int test_color_targets_dual_source_and_alpha_to_coverage() {
     CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028854_CB_SHADER_MASK, &v));
     CHECK((v & 0xFFu) == 0xFFu); /* OUTPUT0_ENABLE | OUTPUT1_ENABLE */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028780_CB_BLEND0_CONTROL, &v));
+    CHECK(((v >> 8u) & 0x1Fu) == GM_NATIVE_BLEND_INV_SRC1_COLOR);
 
+    return 0;
+}
+
+static int test_compiler_db_shader_control_bits() {
+    ++g_tests_run;
+    uint32_t buf[256] = {};
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, 0u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf, 0x0000000128000000ull, 256u));
+    gm_native_gfx_encoder_t enc;
+    gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+    gm_native_gfx_depth_stencil_state_t ds = {};
+    ds.db_shader_control = GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_EARLY_Z_THEN_RE_Z) |
+                           (2u << 13u);
+    CHECK(gm_native_gfx_encoder_set_depth_stencil_state(&enc, &ds));
+    CHECK(gm_native_gfx_ib_chain_finalize(&chain, false));
+    gm_native_gfx_ib_oracle_t oracle;
+    CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+    uint32_t v = 0u;
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_02806C_DB_SHADER_CONTROL, &v));
+    CHECK((v & GM_NATIVE_DB_SC_Z_ORDER(3u)) ==
+          GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_EARLY_Z_THEN_RE_Z));
+    CHECK((v & (3u << 13u)) == (2u << 13u));
     return 0;
 }
 
@@ -1960,7 +2048,8 @@ static int test_smart_gfx12_pass_barriers_and_scopes(void) {
         NativeGfxSubmitResult res;
         CHECK(run_spec(spec, res));
         CHECK(res.oracle.acquire_l0_pkts == 2u);
-        CHECK(res.oracle.cb_flush_events == 1u);
+        CHECK(res.oracle.release_mem_pkts == 1u);
+        CHECK(res.oracle.cb_flush_events == 0u);
         CHECK(res.oracle.db_flush_events == 0u);
         CHECK(res.oracle.acquire_pfp_pkts == 1u);
         CHECK(res.oracle.vgt_flush_events == 0u);
@@ -1987,7 +2076,8 @@ static int test_smart_gfx12_pass_barriers_and_scopes(void) {
         NativeGfxSubmitResult res;
         CHECK(run_spec(spec, res));
         CHECK(res.oracle.acquire_l0_pkts == 1u);
-        CHECK(res.oracle.cb_flush_events == 1u);
+        CHECK(res.oracle.release_mem_pkts == 1u);
+        CHECK(res.oracle.cb_flush_events == 0u);
         CHECK(res.oracle.db_flush_events == 0u);
         CHECK(res.oracle.vgt_flush_events == 0u);
     }
@@ -2013,6 +2103,335 @@ static int test_smart_gfx12_pass_barriers_and_scopes(void) {
     return 0;
 }
 
+static int test_render_pass_coalesce_break_decisions(void) {
+    ++g_tests_run;
+
+    const gm_native_render_coalesce_caps_t defaultCaps =
+        gm_native_render_coalesce_default_caps(true);
+    CHECK(defaultCaps.enabled);
+    CHECK(defaultCaps.max_subpasses == GM_NATIVE_COALESCE_MAX_SUBPASSES);
+    CHECK(defaultCaps.max_subpasses == 16u);
+    CHECK(defaultCaps.max_draws == GM_NATIVE_COALESCE_MAX_DRAWS);
+    CHECK(defaultCaps.max_draws == 1024u);
+    CHECK(defaultCaps.max_ib_dwords == GM_NATIVE_COALESCE_MAX_IB_DWORDS);
+    CHECK(defaultCaps.max_ib_dwords > 0u);
+
+    /* GARNET_NO_RENDER_COALESCE=1 kill-switch. */
+    CHECK(gm_native_render_coalesce_env_disabled("1"));
+    CHECK(!gm_native_render_coalesce_env_disabled(nullptr));
+    CHECK(!gm_native_render_coalesce_env_disabled(""));
+    CHECK(!gm_native_render_coalesce_env_disabled("0"));
+    CHECK(!gm_native_render_coalesce_env_disabled("10"));
+
+    gm_native_render_coalesce_pass_info_t pass = {};
+    pass.is_render_pass = true;
+    pass.eligible = true;
+    pass.subpass_count_estimate = 1u;
+    pass.draw_count = 4u;
+
+    gm_native_render_coalesce_group_state_t group = {};
+    gm_native_render_coalesce_reset(&group);
+    CHECK(!group.open && group.pass_count == 0u);
+
+    /* Consecutive compatible passes coalesce. */
+    CHECK(gm_native_render_coalesce_decide(&group, &pass, &defaultCaps) ==
+          GM_NATIVE_RENDER_COALESCE_START);
+    gm_native_render_coalesce_accept(&group, &pass);
+    CHECK(group.open && group.pass_count == 1u && group.subpass_count == 1u &&
+          group.draw_count == 4u);
+    const uint32_t onePassIb = gm_native_render_coalesce_pass_ib_dwords(1u, 4u);
+    CHECK(onePassIb > 0u);
+    CHECK(group.ib_dwords == onePassIb);
+    CHECK(gm_native_render_coalesce_decide(&group, &pass, &defaultCaps) ==
+          GM_NATIVE_RENDER_COALESCE_APPEND);
+    gm_native_render_coalesce_accept(&group, &pass);
+    CHECK(group.pass_count == 2u && group.subpass_count == 2u &&
+          group.draw_count == 8u && group.ib_dwords == 2u * onePassIb);
+
+    /* Non-render batch breaks the group (and leaves state untouched). */
+    gm_native_render_coalesce_pass_info_t next = pass;
+    next.is_render_pass = false;
+    const gm_native_render_coalesce_group_state_t snapshot = group;
+    CHECK(gm_native_render_coalesce_decide(&group, &next, &defaultCaps) ==
+          GM_NATIVE_RENDER_COALESCE_BREAK_NON_RENDER);
+    CHECK(std::memcmp(&snapshot, &group, sizeof(group)) == 0);
+
+    /* Mid-pass fence / barrier breaks coalescing. */
+    next = pass;
+    next.has_mid_pass_fences = true;
+    CHECK(gm_native_render_coalesce_decide(&group, &next, &defaultCaps) ==
+          GM_NATIVE_RENDER_COALESCE_BREAK_MID_PASS_FENCE);
+
+    /* Boundary fence wait/update breaks coalescing. */
+    next = pass;
+    next.has_fence_boundary = true;
+    CHECK(gm_native_render_coalesce_decide(&group, &next, &defaultCaps) ==
+          GM_NATIVE_RENDER_COALESCE_BREAK_FENCE_BOUNDARY);
+
+    /* Ineligible pass breaks coalescing. */
+    next = pass;
+    next.eligible = false;
+    CHECK(gm_native_render_coalesce_decide(&group, &next, &defaultCaps) ==
+          GM_NATIVE_RENDER_COALESCE_BREAK_INELIGIBLE);
+
+    /* Different-wrapper IOSurface alias hazard breaks coalescing. */
+    next = pass;
+    next.cross_wrapper_alias_hazard = true;
+    CHECK(gm_native_render_coalesce_decide(&group, &next, &defaultCaps) ==
+          GM_NATIVE_RENDER_COALESCE_BREAK_ALIAS_HAZARD);
+
+    /* Subpass cap breaks only when the next pass would exceed 16 subpasses. */
+    gm_native_render_coalesce_reset(&group);
+    gm_native_render_coalesce_pass_info_t wide = pass;
+    wide.subpass_count_estimate = 15u;
+    gm_native_render_coalesce_accept(&group, &wide);
+    gm_native_render_coalesce_pass_info_t twoSub = pass;
+    twoSub.subpass_count_estimate = 2u;
+    CHECK(gm_native_render_coalesce_decide(&group, &twoSub, &defaultCaps) ==
+          GM_NATIVE_RENDER_COALESCE_BREAK_CAP_SUBPASSES);
+    twoSub.subpass_count_estimate = 1u;
+    CHECK(gm_native_render_coalesce_decide(&group, &twoSub, &defaultCaps) ==
+          GM_NATIVE_RENDER_COALESCE_APPEND);
+
+    /* Draw cap breaks cleanly before exceeding 1024 draws. */
+    gm_native_render_coalesce_caps_t drawCaps = defaultCaps;
+    drawCaps.max_ib_dwords = 10000000u; /* isolate the draw cap */
+    gm_native_render_coalesce_reset(&group);
+    gm_native_render_coalesce_pass_info_t drawPass = pass;
+    drawPass.draw_count = 500u;
+    gm_native_render_coalesce_accept(&group, &drawPass);
+    gm_native_render_coalesce_pass_info_t drawNext = drawPass;
+    drawNext.draw_count = 525u;
+    CHECK(gm_native_render_coalesce_decide(&group, &drawNext, &drawCaps) ==
+          GM_NATIVE_RENDER_COALESCE_BREAK_CAP_DRAWS);
+    drawNext.draw_count = 524u;
+    CHECK(gm_native_render_coalesce_decide(&group, &drawNext, &drawCaps) ==
+          GM_NATIVE_RENDER_COALESCE_APPEND);
+
+    /* IB dword budget breaks cleanly before the coalesced IB can overflow. */
+    gm_native_render_coalesce_caps_t ibCaps = defaultCaps;
+    ibCaps.max_ib_dwords = 2u * onePassIb + 16u;
+    gm_native_render_coalesce_reset(&group);
+    gm_native_render_coalesce_accept(&group, &pass);
+    gm_native_render_coalesce_accept(&group, &pass);
+    CHECK(group.ib_dwords == 2u * onePassIb);
+    CHECK(gm_native_render_coalesce_decide(&group, &pass, &ibCaps) ==
+          GM_NATIVE_RENDER_COALESCE_BREAK_CAP_IB_DWORDS);
+    ibCaps.max_ib_dwords = 3u * onePassIb;
+    CHECK(gm_native_render_coalesce_decide(&group, &pass, &ibCaps) ==
+          GM_NATIVE_RENDER_COALESCE_APPEND);
+
+    /* Kill-switch disables coalescing entirely. */
+    const gm_native_render_coalesce_caps_t offCaps =
+        gm_native_render_coalesce_default_caps(false);
+    CHECK(!offCaps.enabled);
+    CHECK(gm_native_render_coalesce_decide(&group, &pass, &offCaps) ==
+          GM_NATIVE_RENDER_COALESCE_DISABLED);
+    CHECK(gm_native_render_coalesce_decide(&group, nullptr, &offCaps) ==
+          GM_NATIVE_RENDER_COALESCE_DISABLED);
+    return 0;
+}
+
+static int test_multisubpass_coalesced_pws_barriers(void) {
+    using namespace gm::native;
+    ++g_tests_run;
+
+    const rdna4_sku_profile_t *sku =
+        rdna4_get_sku_profile(static_cast<rdna4_sku_id_t>(0));
+    CHECK(sku != nullptr);
+    gm_native_gpu_profile_t prof = {};
+    const uint32_t gc_ver =
+        (static_cast<uint32_t>(sku->gc_major) << 16) |
+        (static_cast<uint32_t>(sku->gc_minor) << 8) |
+        static_cast<uint32_t>(sku->gc_rev);
+    CHECK(gm_native_gpu_profile_from_geometry(&prof, gc_ver, sku->num_se, sku->num_cu_total));
+
+    gm_native_gfx12_preamble_config_t pre = {};
+    pre.gpu_profile = prof;
+    pre.attr_ring_va = 0x0000000200000000ull;
+    pre.address32_hi = 0x00000002u;
+    pre.border_color_va = 0x0000000204000000ull;
+    pre.gfx_scratch_bpw = 0u;
+    pre.max_render_backends = sku->num_se * 4u;
+    pre.allow_big_page = true;
+    pre.wa = gm_native_gfx12_default_wa_config(2680u);
+
+    auto make_subpass = [&](uint64_t color_va, uint64_t z_va) {
+        NativeGfxSubpassSpec sp;
+        sp.screen_scissor = {0u, 0u, 256u, 256u};
+        sp.initial_viewport = {0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f, true};
+        sp.initial_scissor = {0u, 0u, 256u, 256u};
+        sp.initial_raster = gm_native_gfx_default_metal_raster_state();
+        sp.initial_depth_stencil.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
+        sp.initial_pipeline = make_basic_pipeline(false);
+        if (color_va != 0ull) {
+            gm_native_gfx_color_target_t ct = {};
+            ct.enabled = true;
+            ct.gpu_va = color_va;
+            ct.format = GM_NATIVE_FMT_BGRA8_UNORM;
+            ct.width = 256u;
+            ct.height = 256u;
+            ct.depth = 1u;
+            ct.sample_count = 1u;
+            ct.swizzle_mode = 0u;
+            ct.blend.write_mask = 0xFu;
+            sp.color_targets.push_back(ct);
+        }
+        if (z_va != 0ull) {
+            sp.has_depth_target = true;
+            sp.depth_target.z_gpu_va = z_va;
+            sp.depth_target.stencil_gpu_va = 0ull;
+            sp.depth_target.format = GM_NATIVE_FMT_DEPTH32_FLOAT;
+            sp.depth_target.width = 256u;
+            sp.depth_target.height = 256u;
+            sp.depth_target.sample_count = 1u;
+            sp.depth_target.z_swizzle_mode = 3u;
+            sp.depth_target.s_swizzle_mode = 3u;
+            sp.depth_target.max_mip = 0u;
+        }
+        NativeGfxDrawCall dc;
+        dc.kind = NativeGfxDrawKind::Auto;
+        dc.prim_type = GM_NATIVE_PRIM_TRILIST;
+        dc.vertex_count = 3u;
+        dc.instance_count = 1u;
+        sp.draws.push_back(dc);
+        return sp;
+    };
+
+    auto run_spec = [&](NativeGfxRenderPassSpec &spec, NativeGfxSubmitResult &res) {
+        spec.emit_preamble = true;
+        spec.emit_host_end_barrier = true;
+        spec.end_barrier_mode = NativeGfxEndBarrierMode::HostScanoutWrite;
+        spec.validate_with_oracle = true;
+        std::vector<uint32_t> ib(32768u, 0u);
+        gm_native_gfx_ib_chain_t chain = {};
+        gm_native_gfx_ib_chain_init(&chain, 512u);
+        gm_native_gfx_ib_chain_add_chunk(&chain, ib.data(), 0x20000000ull,
+                                         static_cast<uint32_t>(ib.size()));
+        return encode_gfx_render_pass(spec, &pre, chain, res) && res.ok;
+    };
+
+    /* Disjoint color attachments: one preamble, one EOP, zero inter-subpass barriers. */
+    {
+        NativeGfxRenderPassSpec spec;
+        spec.subpasses.push_back(make_subpass(0x10000000ull, 0ull));
+        spec.subpasses.push_back(make_subpass(0x20000000ull, 0ull));
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        CHECK(res.oracle.out_of_range_regs == 0u);
+        CHECK(res.oracle.malformed_packets == 0u);
+        CHECK(res.oracle.pws_bop_ts_pkts == 1u);          /* one preamble */
+        CHECK(res.oracle.acquire_gl2_wb_pkts == 1u);      /* one pass-end EOP */
+        CHECK(res.oracle.acquire_l0_pkts == 0u);          /* no inter-subpass PWS barrier */
+        CHECK(res.oracle.pws_cb_data_ts_pkts == 0u);
+        CHECK(res.oracle.pws_db_data_ts_pkts == 0u);
+        CHECK(res.oracle.pws_cache_flush_ts_pkts == 0u);
+    }
+
+    /* Same color target WAW: one PWS CB_DATA_TS barrier, preamble/EOP still single. */
+    {
+        NativeGfxRenderPassSpec spec;
+        spec.subpasses.push_back(make_subpass(0x10000000ull, 0ull));
+        spec.subpasses.push_back(make_subpass(0x10000000ull, 0ull));
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        CHECK(res.oracle.pws_bop_ts_pkts == 1u);
+        CHECK(res.oracle.acquire_gl2_wb_pkts == 1u);
+        CHECK(res.oracle.acquire_l0_pkts == 1u);
+        CHECK(res.oracle.pws_cb_data_ts_pkts == 1u);
+        CHECK(res.oracle.pws_db_data_ts_pkts == 0u);
+        CHECK(res.oracle.pws_cache_flush_ts_pkts == 0u);
+    }
+
+    /* Disjoint color VAs but a shared alias read key: RAW hazard emits one CB PWS barrier. */
+    {
+        NativeGfxRenderPassSpec spec;
+        NativeGfxSubpassSpec sp0 = make_subpass(0x10000000ull, 0ull);
+        sp0.hazard_write_keys.push_back(0x0000CAFEBABE1234ull);
+        NativeGfxSubpassSpec sp1 = make_subpass(0x20000000ull, 0ull);
+        sp1.hazard_read_keys.push_back(0x0000CAFEBABE1234ull);
+        spec.subpasses.push_back(sp0);
+        spec.subpasses.push_back(sp1);
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        CHECK(res.oracle.pws_bop_ts_pkts == 1u);
+        CHECK(res.oracle.acquire_gl2_wb_pkts == 1u);
+        CHECK(res.oracle.acquire_l0_pkts == 1u);
+        CHECK(res.oracle.pws_cb_data_ts_pkts == 1u);
+        CHECK(res.oracle.pws_db_data_ts_pkts == 0u);
+        CHECK(res.oracle.pws_cache_flush_ts_pkts == 0u);
+    }
+
+    /* Disjoint color VAs but a RAW read of an attachment written earlier: CB PWS barrier. */
+    {
+        NativeGfxRenderPassSpec spec;
+        NativeGfxSubpassSpec sp0 = make_subpass(0x10000000ull, 0ull);
+        NativeGfxSubpassSpec sp1 = make_subpass(0x20000000ull, 0ull);
+        sp1.hazard_read_keys.push_back(0x10000000ull);
+        spec.subpasses.push_back(sp0);
+        spec.subpasses.push_back(sp1);
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        CHECK(res.oracle.pws_bop_ts_pkts == 1u);
+        CHECK(res.oracle.acquire_gl2_wb_pkts == 1u);
+        CHECK(res.oracle.acquire_l0_pkts == 1u);
+        CHECK(res.oracle.pws_cb_data_ts_pkts == 1u);
+        CHECK(res.oracle.pws_db_data_ts_pkts == 0u);
+        CHECK(res.oracle.pws_cache_flush_ts_pkts == 0u);
+    }
+
+    /* Disjoint color VAs but shared depth target: DB hazard emits one DB_DATA_TS barrier. */
+    {
+        NativeGfxRenderPassSpec spec;
+        spec.subpasses.push_back(make_subpass(0x10000000ull, 0x30000000ull));
+        spec.subpasses.push_back(make_subpass(0x20000000ull, 0x30000000ull));
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        CHECK(res.oracle.pws_bop_ts_pkts == 1u);
+        CHECK(res.oracle.acquire_gl2_wb_pkts == 1u);
+        CHECK(res.oracle.acquire_l0_pkts == 1u);
+        CHECK(res.oracle.pws_cb_data_ts_pkts == 0u);
+        CHECK(res.oracle.pws_db_data_ts_pkts == 1u);
+        CHECK(res.oracle.pws_cache_flush_ts_pkts == 0u);
+    }
+
+    /* Color+depth WAW in one subpass boundary: combined CB+DB flush keeps the
+     * PS_PARTIAL_FLUSH + DB/CB event sequence ahead of one L0 ACQUIRE_MEM. */
+    {
+        NativeGfxRenderPassSpec spec;
+        spec.subpasses.push_back(make_subpass(0x10000000ull, 0x30000000ull));
+        spec.subpasses.push_back(make_subpass(0x10000000ull, 0x30000000ull));
+        NativeGfxSubmitResult res;
+        CHECK(run_spec(spec, res));
+        CHECK(res.oracle.pws_bop_ts_pkts == 1u);
+        CHECK(res.oracle.acquire_gl2_wb_pkts == 1u);
+        CHECK(res.oracle.acquire_l0_pkts == 1u);
+        CHECK(res.oracle.pws_cb_data_ts_pkts == 0u);
+        CHECK(res.oracle.pws_db_data_ts_pkts == 0u);
+        CHECK(res.oracle.pws_cache_flush_ts_pkts == 0u);
+        CHECK(res.oracle.cb_flush_events == 2u); /* subpass barrier + pass-end barrier */
+        CHECK(res.oracle.db_flush_events == 2u);
+    }
+    return 0;
+}
+
+static int test_store_action_writeback_decisions(void) {
+    ++g_tests_run;
+    CHECK(!gm_native_store_action_writes_back(GM_NATIVE_STORE_ACTION_DONTCARE));
+    CHECK(!gm_native_store_action_resolves(GM_NATIVE_STORE_ACTION_DONTCARE));
+    CHECK(gm_native_store_action_writes_back(GM_NATIVE_STORE_ACTION_STORE));
+    CHECK(!gm_native_store_action_resolves(GM_NATIVE_STORE_ACTION_STORE));
+    CHECK(gm_native_store_action_writes_back(GM_NATIVE_STORE_ACTION_MULTISAMPLE_RESOLVE));
+    CHECK(gm_native_store_action_resolves(GM_NATIVE_STORE_ACTION_MULTISAMPLE_RESOLVE));
+    CHECK(gm_native_store_action_writes_back(
+        GM_NATIVE_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE));
+    CHECK(gm_native_store_action_resolves(
+        GM_NATIVE_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE));
+    CHECK(!gm_native_store_action_writes_back(GM_NATIVE_STORE_ACTION_UNKNOWN));
+    CHECK(!gm_native_store_action_resolves(GM_NATIVE_STORE_ACTION_UNKNOWN));
+    return 0;
+}
+
 int main() {
     if (test_icb_expander_is_ordered_in_the_render_ib() != 0)
         return 1;
@@ -2024,11 +2443,17 @@ int main() {
         return 1;
     if (test_dirty_state_elision_and_chained_ib_splitting() != 0)
         return 1;
+    if (test_draw_shadow_invalidation() != 0)
+        return 1;
+    if (test_cb_to_tc_pws_barrier_packets() != 0)
+        return 1;
     if (test_metal_graphics_semantics_registers() != 0)
         return 1;
     if (test_depth_stencil_and_gfx12_workarounds() != 0)
         return 1;
     if (test_color_targets_dual_source_and_alpha_to_coverage() != 0)
+        return 1;
+    if (test_compiler_db_shader_control_bits() != 0)
         return 1;
     if (test_draw_packets_barriers_and_runner_linux_contract() != 0)
         return 1;
@@ -2045,6 +2470,12 @@ int main() {
     if (test_pixel_shader_side_effects() != 0)
         return 1;
     if (test_guard_band_of_wide_primitives() != 0)
+        return 1;
+    if (test_render_pass_coalesce_break_decisions() != 0)
+        return 1;
+    if (test_multisubpass_coalesced_pws_barriers() != 0)
+        return 1;
+    if (test_store_action_writeback_decisions() != 0)
         return 1;
 
     std::printf("PASS: test_native_m2_gfx (%d/12 suites passed across all 6 RDNA 4 SKUs)\n",

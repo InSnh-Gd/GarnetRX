@@ -7,6 +7,7 @@
 #include "gm_native_compute_runner.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -16,11 +17,132 @@ namespace gm::native::mtl {
 
 namespace {
 
-constexpr uint32_t make_fc_type(AirFcBaseType base, uint32_t comps) {
-    return (static_cast<uint32_t>(base) & 0xFFu) | ((comps & 0xFFu) << 8u);
-}
+class MslSha256 {
+public:
+    MslSha256()
+        : state_{0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+                 0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u},
+          bitlen_(0u), used_(0u) {}
 
-/* FNV-1a 64-bit mixing helper (deterministic across platforms). */
+    void update(const void *data, size_t len) {
+        const auto *bytes = static_cast<const uint8_t *>(data);
+        bitlen_ += static_cast<uint64_t>(len) * 8u;
+        while (len != 0u) {
+            const size_t take = std::min(len, sizeof(buf_) - used_);
+            std::memcpy(buf_ + used_, bytes, take);
+            used_ += take;
+            bytes += take;
+            len -= take;
+            if (used_ == sizeof(buf_)) {
+                transform(buf_);
+                used_ = 0u;
+            }
+        }
+    }
+
+    void update_u32(uint32_t value) {
+        uint8_t bytes[4] = {static_cast<uint8_t>(value >> 24u),
+                            static_cast<uint8_t>(value >> 16u),
+                            static_cast<uint8_t>(value >> 8u),
+                            static_cast<uint8_t>(value)};
+        update(bytes, sizeof(bytes));
+    }
+
+    void update_u64(uint64_t value) {
+        uint8_t bytes[8] = {static_cast<uint8_t>(value >> 56u),
+                            static_cast<uint8_t>(value >> 48u),
+                            static_cast<uint8_t>(value >> 40u),
+                            static_cast<uint8_t>(value >> 32u),
+                            static_cast<uint8_t>(value >> 24u),
+                            static_cast<uint8_t>(value >> 16u),
+                            static_cast<uint8_t>(value >> 8u),
+                            static_cast<uint8_t>(value)};
+        update(bytes, sizeof(bytes));
+    }
+
+    void update_len_str(const std::string &value) {
+        update_u64(static_cast<uint64_t>(value.size()));
+        update(value.data(), value.size());
+    }
+
+    std::array<uint8_t, 32> finish() {
+        const uint64_t originalBitlen = bitlen_;
+        uint8_t one = 0x80u;
+        update(&one, 1u);
+        uint8_t zero = 0u;
+        while (used_ != 56u) update(&zero, 1u);
+        update_u64(originalBitlen);
+
+        std::array<uint8_t, 32> result{};
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            result[i * 4u] = static_cast<uint8_t>(state_[i] >> 24u);
+            result[i * 4u + 1u] = static_cast<uint8_t>(state_[i] >> 16u);
+            result[i * 4u + 2u] = static_cast<uint8_t>(state_[i] >> 8u);
+            result[i * 4u + 3u] = static_cast<uint8_t>(state_[i]);
+        }
+        return result;
+    }
+
+private:
+    static uint32_t rotr(uint32_t value, uint32_t shift) {
+        return (value >> shift) | (value << (32u - shift));
+    }
+
+    void transform(const uint8_t block[64]) {
+        static constexpr uint32_t k[64] = {
+            0x428A2F98u, 0x71374491u, 0xB5C0FBCFu, 0xE9B5DBA5u,
+            0x3956C25Bu, 0x59F111F1u, 0x923F82A4u, 0xAB1C5ED5u,
+            0xD807AA98u, 0x12835B01u, 0x243185BEu, 0x550C7DC3u,
+            0x72BE5D74u, 0x80DEB1FEu, 0x9BDC06A7u, 0xC19BF174u,
+            0xE49B69C1u, 0xEFBE4786u, 0x0FC19DC6u, 0x240CA1CCu,
+            0x2DE92C6Fu, 0x4A7484AAu, 0x5CB0A9DCu, 0x76F988DAu,
+            0x983E5152u, 0xA831C66Du, 0xB00327C8u, 0xBF597FC7u,
+            0xC6E00BF3u, 0xD5A79147u, 0x06CA6351u, 0x14292967u,
+            0x27B70A85u, 0x2E1B2138u, 0x4D2C6DFCu, 0x53380D13u,
+            0x650A7354u, 0x766A0ABBu, 0x81C2C92Eu, 0x92722C85u,
+            0xA2BFE8A1u, 0xA81A664Bu, 0xC24B8B70u, 0xC76C51A3u,
+            0xD192E819u, 0xD6990624u, 0xF40E3585u, 0x106AA070u,
+            0x19A4C116u, 0x1E376C08u, 0x2748774Cu, 0x34B0BCB5u,
+            0x391C0CB3u, 0x4ED8AA4Au, 0x5B9CCA4Fu, 0x682E6FF3u,
+            0x748F82EEu, 0x78A5636Fu, 0x84C87814u, 0x8CC70208u,
+            0x90BEFFFAu, 0xA4506CEBu, 0xBEF9A3F7u, 0xC67178F2u,
+        };
+        uint32_t words[64] = {};
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            words[i] = (static_cast<uint32_t>(block[i * 4u]) << 24u) |
+                       (static_cast<uint32_t>(block[i * 4u + 1u]) << 16u) |
+                       (static_cast<uint32_t>(block[i * 4u + 2u]) << 8u) |
+                       static_cast<uint32_t>(block[i * 4u + 3u]);
+        }
+        for (uint32_t i = 16u; i < 64u; ++i) {
+            const uint32_t s0 = rotr(words[i - 15u], 7u) ^ rotr(words[i - 15u], 18u) ^
+                                (words[i - 15u] >> 3u);
+            const uint32_t s1 = rotr(words[i - 2u], 17u) ^ rotr(words[i - 2u], 19u) ^
+                                (words[i - 2u] >> 10u);
+            words[i] = words[i - 16u] + s0 + words[i - 7u] + s1;
+        }
+        uint32_t a = state_[0], b = state_[1], c = state_[2], d = state_[3];
+        uint32_t e = state_[4], f = state_[5], g = state_[6], h = state_[7];
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            const uint32_t s1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+            const uint32_t ch = (e & f) ^ (~e & g);
+            const uint32_t temp1 = h + s1 + ch + k[i] + words[i];
+            const uint32_t s0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = s0 + maj;
+            h = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+        state_[0] += a; state_[1] += b; state_[2] += c; state_[3] += d;
+        state_[4] += e; state_[5] += f; state_[6] += g; state_[7] += h;
+    }
+
+    uint32_t state_[8];
+    uint64_t bitlen_;
+    uint8_t buf_[64];
+    size_t used_;
+};
+
 inline uint64_t fnv1a_update(uint64_t h, const void *data, size_t len) {
     const auto *p = static_cast<const uint8_t *>(data);
     for (size_t i = 0; i < len; ++i) {
@@ -28,6 +150,10 @@ inline uint64_t fnv1a_update(uint64_t h, const void *data, size_t len) {
         h *= 1099511628211ull;
     }
     return h;
+}
+
+constexpr uint32_t make_fc_type(AirFcBaseType base, uint32_t comps) {
+    return (static_cast<uint32_t>(base) & 0xFFu) | ((comps & 0xFFu) << 8u);
 }
 
 bool is_supported_fx_color_fmt(uint64_t fmt) {
@@ -523,12 +649,18 @@ bool supports_gpu_family_m5_apps(int64_t mtl_gpu_family) {
 uint64_t hash_msl_source_key(const std::string &source,
                              uint64_t language_version,
                              bool fast_math_enabled) {
-    uint64_t h = 14695981039346656037ull;
-    h = fnv1a_update(h, source.data(), source.size());
-    h = fnv1a_update(h, &language_version, sizeof(language_version));
-    const uint8_t fm = fast_math_enabled ? 1u : 0u;
-    h = fnv1a_update(h, &fm, sizeof(fm));
-    return h ? h : 1ull;
+    MslSha256 h;
+    static constexpr char kDomain[] = "GARNET-MSL-SOURCE";
+    h.update(kDomain, sizeof(kDomain) - 1u);
+    h.update_len_str(source);
+    h.update_u64(language_version);
+    h.update_u32(fast_math_enabled ? 1u : 0u);
+    const std::array<uint8_t, 32> digest = h.finish();
+    uint64_t key = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        key |= static_cast<uint64_t>(digest[i]) << (i * 8u);
+    }
+    return key ? key : 1ull;
 }
 
 } // namespace gm::native::mtl

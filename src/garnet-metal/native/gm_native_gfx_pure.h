@@ -70,6 +70,10 @@ extern "C" {
 
 /* GFX12 PWS (Pixel Wait Sync) bitfields for RELEASE_MEM / ACQUIRE_MEM */
 #define GM_NATIVE_RELEASE_MEM_PWS_ENABLE            (1u << 31)
+#define GM_NATIVE_RELEASE_MEM_GCR_SEQ_FORWARD       (1u << 22)
+#define GM_NATIVE_RELEASE_MEM_GCR_GLV_INV           (1u << 14)
+#define GM_NATIVE_RELEASE_MEM_GCR_GLK_INV           (1u << 30)
+#define GM_NATIVE_ACQUIRE_PWS_STAGE_CP_PFP          (4u << 11)
 #define GM_NATIVE_ACQUIRE_PWS_STAGE_CP_ME           (5u << 11)
 #define GM_NATIVE_ACQUIRE_PWS_COUNTER_TS            (0u << 14)
 #define GM_NATIVE_ACQUIRE_PWS_ENA2                  (1u << 17)
@@ -510,6 +514,7 @@ static inline uint64_t gm_native_occlusion_query_bytes(uint32_t rb_count) {
 #define GM_NATIVE_DB_SC_EXEC_ON_NOOP                   (1u << 10)
 #define GM_NATIVE_DB_SC_ALPHA_TO_MASK_DIS              (1u << 11)
 #define GM_NATIVE_DB_SC_DEPTH_BEFORE_SHADER            (1u << 12)
+#define GM_NATIVE_DB_SC_CONSERVATIVE_Z_EXPORT(z)        (((z) & 0x3u) << 13)
 #define GM_NATIVE_DB_SC_PRIMITIVE_ORDERED              (1u << 16)
 #define GM_NATIVE_DB_SC_OVERRIDE_RATE_EN               (1u << 25)
 #define GM_NATIVE_DB_SC_OVERRIDE_RATE(log2)            (((log2) & 0x7u) << 26)
@@ -1507,6 +1512,57 @@ static inline bool gm_native_gfx_emit_cache_flush_ts(gm_native_gfx_ib_chain_t *c
 }
 
 /*
+ * Emit the GFX12 PWS data-cache handoff used between subpasses and for
+ * [[color(n)]] reads (mirrors Mesa ac_emit_cp_release_mem_pws /
+ * ac_emit_cp_acquire_mem_pws): RELEASE_MEM with FLUSH_AND_INV_CB_DATA_TS
+ * (color only), FLUSH_AND_INV_DB_DATA_TS (depth/stencil only), or
+ * CACHE_FLUSH_AND_INV_TS (both), followed by ACQUIRE_MEM(PWS).
+ */
+static inline bool gm_native_gfx_emit_pws_cb_db_barrier(gm_native_gfx_ib_chain_t *chain,
+                                                        bool flush_cb,
+                                                        bool flush_db,
+                                                        bool sync_pfp) {
+    if (!chain || (!flush_cb && !flush_db))
+        return false;
+    if (!gm_native_gfx_ib_reserve(chain, 16u))
+        return false;
+
+    const uint32_t event_type =
+        (flush_cb && flush_db) ? GM_NATIVE_EVENT_CACHE_FLUSH_AND_INV_TS
+        : flush_cb             ? GM_NATIVE_EVENT_FLUSH_AND_INV_CB_DATA_TS
+                               : GM_NATIVE_EVENT_FLUSH_AND_INV_DB_DATA_TS;
+    const uint32_t gcr_cntl = GM_NATIVE_GCR_CNTL_L0_COHERENT;
+    const uint32_t release_dw1 =
+        GM_NATIVE_EVENT_WORD(event_type, 5u) |
+        GM_NATIVE_RELEASE_MEM_GCR_SEQ_FORWARD |
+        GM_NATIVE_RELEASE_MEM_GCR_GLV_INV |
+        GM_NATIVE_RELEASE_MEM_GCR_GLK_INV |
+        GM_NATIVE_RELEASE_MEM_PWS_ENABLE;
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_RELEASE_MEM, 6u));
+    gm_native_gfx_ib_emit_dw(chain, release_dw1);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+
+    const uint32_t pws_stage = sync_pfp ? GM_NATIVE_ACQUIRE_PWS_STAGE_CP_PFP
+                                        : GM_NATIVE_ACQUIRE_PWS_STAGE_CP_ME;
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_ACQUIRE_MEM, 6u));
+    gm_native_gfx_ib_emit_dw(chain, pws_stage | GM_NATIVE_ACQUIRE_PWS_COUNTER_TS |
+                                     GM_NATIVE_ACQUIRE_PWS_ENA2);
+    gm_native_gfx_ib_emit_dw(chain, 0xFFFFFFFFu);
+    gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_GFX12_ACQUIRE_COHER_SIZE_HI);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_ACQUIRE_PWS_ENA);
+    gm_native_gfx_ib_emit_dw(chain, gcr_cntl);
+    chain->l0_barriers_emitted++;
+    return !chain->overflowed;
+}
+
+/*
  * Emit GFX12 graphics barrier: optional CB/DB cache flush events + PS/VS partial
  * flush + ACQUIRE_MEM with L2-preserving (0x180), indirect (0x18180), or
  * host-visible (0x1C1C1) GCR_CNTL.
@@ -1529,6 +1585,14 @@ static inline bool gm_native_gfx_emit_barrier(gm_native_gfx_ib_chain_t *chain,
         gcr_cntl = GM_NATIVE_GCR_CNTL_GL2_INV_L0_INV;
     } else if (kind == GM_NATIVE_BARRIER_HOST_VISIBLE) {
         gcr_cntl = GM_NATIVE_GCR_CNTL_HOST_VISIBLE;
+    }
+
+    /* A single-domain handoff to texture reads uses the GFX12 PWS TS counter. A plain
+     * EVENT_WRITE(CACHE_FLUSH_AND_INV) + ACQUIRE_MEM can leave programmable blend
+     * color data invisible to the next [[color(n)]] read. Combined CB+DB flushes keep
+     * the full PS_PARTIAL_FLUSH + DB/CB event sequence. */
+    if (kind == GM_NATIVE_BARRIER_L0_COHERENT && (flush_cb != flush_db)) {
+        return gm_native_gfx_emit_pws_cb_db_barrier(chain, flush_cb, flush_db, sync_pfp);
     }
 
     const uint32_t need_dw =
@@ -2107,6 +2171,10 @@ typedef struct gm_native_gfx_ib_oracle {
     uint32_t cb_flush_events;
     uint32_t db_flush_events;
     uint32_t vgt_flush_events;
+    uint32_t pws_bop_ts_pkts;
+    uint32_t pws_cb_data_ts_pkts;
+    uint32_t pws_db_data_ts_pkts;
+    uint32_t pws_cache_flush_ts_pkts;
     uint32_t indirect_chain_pkts;
     uint32_t db_summ_timeout_pkts;
     uint32_t cond_exec_pkts;
@@ -2363,6 +2431,18 @@ static inline bool gm_native_oracle_parse_chunk(gm_native_gfx_ib_oracle_t *o,
         case GM_NATIVE_PM4_OP_RELEASE_MEM:
             o->release_mem_pkts++;
             if (payload_dw >= 1u &&
+                (p[0] & GM_NATIVE_RELEASE_MEM_PWS_ENABLE) != 0u) {
+                const uint32_t ev = p[0] & 0x3Fu;
+                if (ev == GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS)
+                    o->pws_bop_ts_pkts++;
+                else if (ev == GM_NATIVE_EVENT_FLUSH_AND_INV_CB_DATA_TS)
+                    o->pws_cb_data_ts_pkts++;
+                else if (ev == GM_NATIVE_EVENT_FLUSH_AND_INV_DB_DATA_TS)
+                    o->pws_db_data_ts_pkts++;
+                else if (ev == GM_NATIVE_EVENT_CACHE_FLUSH_AND_INV_TS)
+                    o->pws_cache_flush_ts_pkts++;
+            }
+            if (payload_dw >= 1u &&
                 (p[0] & 0x3Fu) == GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS &&
                 (p[0] & GM_NATIVE_RELEASE_MEM_PWS_ENABLE) == 0u) {
                 if (payload_dw >= 4u && ((p[1] >> 29) & 7u) == 3u) {
@@ -2541,6 +2621,154 @@ static inline size_t gm_native_oracle_format_summary(const gm_native_gfx_ib_orac
         o->indirect_chain_pkts, o->wa_bop_pkts,
         o->acquire_l0_pkts, o->acquire_indirect_pkts, o->acquire_host_pkts);
     return (n > 0) ? (size_t)n : 0u;
+}
+
+/* ---- Render-pass store-action IOSurface writeback decision (mirrors MTLStoreAction) ---- */
+#define GM_NATIVE_STORE_ACTION_DONTCARE                       0u
+#define GM_NATIVE_STORE_ACTION_STORE                          1u
+#define GM_NATIVE_STORE_ACTION_MULTISAMPLE_RESOLVE            2u
+#define GM_NATIVE_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE  3u
+#define GM_NATIVE_STORE_ACTION_UNKNOWN                        4u
+#define GM_NATIVE_STORE_ACTION_CUSTOM_SAMPLE_DEPTH_STORE      5u
+
+/* True when an attachment or resolve destination with this storeAction must be
+ * written back / published; DontCare and Unknown skip IOSurface writeback. */
+static inline bool gm_native_store_action_writes_back(uint32_t store_action) {
+    return store_action == GM_NATIVE_STORE_ACTION_STORE ||
+           store_action == GM_NATIVE_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+           store_action == GM_NATIVE_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE ||
+           store_action == GM_NATIVE_STORE_ACTION_CUSTOM_SAMPLE_DEPTH_STORE;
+}
+
+static inline bool gm_native_store_action_resolves(uint32_t store_action) {
+    return store_action == GM_NATIVE_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+           store_action == GM_NATIVE_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
+}
+
+/* ---- Multi-subpass render-pass coalescing break decision (host-testable) ---- */
+
+typedef struct gm_native_render_coalesce_pass_info {
+    bool     is_render_pass;             /* ExecBatchKind::RenderPass */
+    bool     eligible;                   /* pass may join a coalesced group */
+    bool     has_mid_pass_fences;        /* mid-pass fence/barrier split */
+    bool     has_fence_boundary;         /* fence wait/update boundary */
+    bool     cross_wrapper_alias_hazard; /* different wrapper on same IOSurface */
+    bool     has_task_draws;
+    bool     writes_ioaccel_vram;
+    uint32_t draw_count;
+    uint32_t subpass_count_estimate;
+} gm_native_render_coalesce_pass_info_t;
+
+typedef struct gm_native_render_coalesce_caps {
+    uint32_t max_subpasses;
+    uint32_t max_draws;
+    uint32_t max_ib_dwords;
+    bool     enabled; /* false => GARNET_NO_RENDER_COALESCE=1 */
+} gm_native_render_coalesce_caps_t;
+
+typedef struct gm_native_render_coalesce_group_state {
+    bool     open;
+    uint32_t pass_count;
+    uint32_t subpass_count;
+    uint32_t draw_count;
+    uint32_t ib_dwords;
+} gm_native_render_coalesce_group_state_t;
+
+typedef enum gm_native_render_coalesce_decision {
+    GM_NATIVE_RENDER_COALESCE_START = 0,
+    GM_NATIVE_RENDER_COALESCE_APPEND = 1,
+    GM_NATIVE_RENDER_COALESCE_BREAK_NON_RENDER = 2,
+    GM_NATIVE_RENDER_COALESCE_BREAK_INELIGIBLE = 3,
+    GM_NATIVE_RENDER_COALESCE_BREAK_MID_PASS_FENCE = 4,
+    GM_NATIVE_RENDER_COALESCE_BREAK_FENCE_BOUNDARY = 5,
+    GM_NATIVE_RENDER_COALESCE_BREAK_ALIAS_HAZARD = 6,
+    GM_NATIVE_RENDER_COALESCE_BREAK_CAP_SUBPASSES = 7,
+    GM_NATIVE_RENDER_COALESCE_BREAK_CAP_DRAWS = 8,
+    GM_NATIVE_RENDER_COALESCE_BREAK_CAP_IB_DWORDS = 9,
+    GM_NATIVE_RENDER_COALESCE_DISABLED = 10,
+} gm_native_render_coalesce_decision_t;
+
+#define GM_NATIVE_COALESCE_MAX_SUBPASSES 16u
+#define GM_NATIVE_COALESCE_MAX_DRAWS     1024u
+#define GM_NATIVE_COALESCE_MAX_IB_DWORDS (96u * 1024u)
+
+static inline bool gm_native_render_coalesce_env_disabled(const char *env) {
+    return env != NULL && env[0] == '1' && env[1] == '\0';
+}
+
+/* Conservative per-pass PM4 dword estimate: base + per-subpass setup + per-draw. */
+static inline uint32_t gm_native_render_coalesce_pass_ib_dwords(uint32_t subpasses,
+                                                                uint32_t draws) {
+    return 2048u + subpasses * 768u + draws * 160u;
+}
+
+static inline gm_native_render_coalesce_caps_t
+gm_native_render_coalesce_default_caps(bool enabled) {
+    gm_native_render_coalesce_caps_t caps;
+    caps.max_subpasses = GM_NATIVE_COALESCE_MAX_SUBPASSES;
+    caps.max_draws = GM_NATIVE_COALESCE_MAX_DRAWS;
+    caps.max_ib_dwords = GM_NATIVE_COALESCE_MAX_IB_DWORDS;
+    caps.enabled = enabled;
+    return caps;
+}
+
+static inline void gm_native_render_coalesce_reset(
+    gm_native_render_coalesce_group_state_t *group) {
+    if (!group)
+        return;
+    memset(group, 0, sizeof(*group));
+}
+
+static inline gm_native_render_coalesce_decision_t
+gm_native_render_coalesce_decide(const gm_native_render_coalesce_group_state_t *group,
+                                 const gm_native_render_coalesce_pass_info_t *pass,
+                                 const gm_native_render_coalesce_caps_t *caps) {
+    if (!caps || !caps->enabled)
+        return GM_NATIVE_RENDER_COALESCE_DISABLED;
+    if (!pass)
+        return GM_NATIVE_RENDER_COALESCE_BREAK_INELIGIBLE;
+    if (!pass->is_render_pass)
+        return GM_NATIVE_RENDER_COALESCE_BREAK_NON_RENDER;
+    if (pass->has_mid_pass_fences)
+        return GM_NATIVE_RENDER_COALESCE_BREAK_MID_PASS_FENCE;
+    if (pass->has_fence_boundary)
+        return GM_NATIVE_RENDER_COALESCE_BREAK_FENCE_BOUNDARY;
+    if (!pass->eligible)
+        return GM_NATIVE_RENDER_COALESCE_BREAK_INELIGIBLE;
+    if (pass->cross_wrapper_alias_hazard)
+        return GM_NATIVE_RENDER_COALESCE_BREAK_ALIAS_HAZARD;
+    if (!group || !group->open)
+        return GM_NATIVE_RENDER_COALESCE_START;
+    const uint32_t pass_ib = gm_native_render_coalesce_pass_ib_dwords(
+        pass->subpass_count_estimate, pass->draw_count);
+    if (group->subpass_count + pass->subpass_count_estimate > caps->max_subpasses)
+        return GM_NATIVE_RENDER_COALESCE_BREAK_CAP_SUBPASSES;
+    if (group->draw_count + pass->draw_count > caps->max_draws)
+        return GM_NATIVE_RENDER_COALESCE_BREAK_CAP_DRAWS;
+    if (group->ib_dwords + pass_ib > caps->max_ib_dwords)
+        return GM_NATIVE_RENDER_COALESCE_BREAK_CAP_IB_DWORDS;
+    return GM_NATIVE_RENDER_COALESCE_APPEND;
+}
+
+static inline void
+gm_native_render_coalesce_accept(gm_native_render_coalesce_group_state_t *group,
+                                 const gm_native_render_coalesce_pass_info_t *pass) {
+    if (!group || !pass)
+        return;
+    const uint32_t pass_ib = gm_native_render_coalesce_pass_ib_dwords(
+        pass->subpass_count_estimate, pass->draw_count);
+    if (!group->open) {
+        group->open = true;
+        group->pass_count = 1u;
+        group->subpass_count = pass->subpass_count_estimate;
+        group->draw_count = pass->draw_count;
+        group->ib_dwords = pass_ib;
+        return;
+    }
+    group->pass_count++;
+    group->subpass_count += pass->subpass_count_estimate;
+    group->draw_count += pass->draw_count;
+    group->ib_dwords += pass_ib;
 }
 
 #ifdef __cplusplus

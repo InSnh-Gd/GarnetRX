@@ -495,7 +495,10 @@ static void test_wmma_enum_family_and_msl_key() {
     const uint64_t k2 = hash_msl_source_key("kernel void a(){}", 0x30001ull, true);
     const uint64_t k3 = hash_msl_source_key("kernel void a(){}", 0x30001ull, false);
     const uint64_t k4 = hash_msl_source_key("kernel void b(){}", 0x30001ull, true);
+    const uint64_t macro1 = hash_msl_source_key("#define USE_FAST 1\nkernel void a(){}", 0x30001ull, true);
+    const uint64_t macro2 = hash_msl_source_key("#define USE_FAST 0\nkernel void a(){}", 0x30001ull, true);
     assert(k1 != 0ull && k1 == k2 && k1 != k3 && k1 != k4);
+    assert(macro1 != macro2);
 }
 
 static void test_ai004_ai005_int4_transpose_and_grid_fallback() {

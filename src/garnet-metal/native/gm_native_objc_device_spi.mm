@@ -201,10 +201,10 @@ MemoryLimits device_memory_limits(uint64_t vramBytes) {
 - (BOOL)supportsCustomBorderColor { return YES; }
 - (BOOL)isCustomBorderColorSupported { return YES; }
 - (BOOL)supportsForceSeamsOnCubemaps { return YES; }
-- (BOOL)areProgrammableSamplePositionsSupported { return YES; }
+- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)supportsPrimitiveRestartOverride { return YES; }
 /* Not implemented by the native compiler or encoders. */
-- (BOOL)supportsOpenCLTextureWriteSwizzles { return YES; }
+- (BOOL)supportsOpenCLTextureWriteSwizzles { return NO; }
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count {
     return count == 1u || count == 2u || count == 4u || count == 8u;

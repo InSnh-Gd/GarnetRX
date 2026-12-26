@@ -18,6 +18,24 @@ namespace gm::native::mtl {
 /* Reads return zero and writes are dropped: no address is involved. */
 static constexpr uint32_t kNullDescriptor[8] = {0u, 0u, 0u, 0x80000000u, 0u, 0u, 0u, 0u};
 
+static gm::native::MultiRingFence submitted_fence(const GarnetDeviceCore &core) {
+    return {
+        core.lastSubmittedComputeSeq.load(std::memory_order_acquire),
+        core.lastSubmittedSdmaSeq.load(std::memory_order_acquire),
+        core.lastSubmittedGfxSeq.load(std::memory_order_acquire),
+        core.lastSubmittedGfxCompSeq.load(std::memory_order_acquire),
+    };
+}
+
+static gm::native::MultiRingFence completed_fence(const GarnetDeviceCore &core) {
+    return {
+        core.runner ? core.runner->completed_seq() : 0ull,
+        core.runner ? core.runner->completed_sdma_seq() : 0ull,
+        core.gfxRunner ? core.gfxRunner->completed_seq() : 0ull,
+        core.gfxRunner ? core.gfxRunner->completed_comp_seq() : 0ull,
+    };
+}
+
 void ResourceHeap::mirror(uint32_t slot, const uint32_t desc[8]) {
     /* The newest backing belongs to heap_; older ones keep their last entry as clamp target. */
     for (size_t i = 0u; i + 1u < backings_.size(); ++i) {
@@ -38,7 +56,9 @@ bool ResourceHeap::alloc(GarnetDeviceCore &core, const uint32_t desc[8], uint64_
 bool ResourceHeap::write(uint64_t id, const uint32_t desc[8]) {
     const uint32_t slot = static_cast<uint32_t>(id);
     std::lock_guard<std::mutex> lock(mu_);
-    if (!slot || !heap_.write_descriptor(slot, desc)) return false;
+    if (!slot || slot >= generation_.size() || retiring_[slot] ||
+        generation_[slot] != static_cast<uint32_t>(id >> 32) ||
+        !heap_.write_descriptor(slot, desc)) return false;
     mirror(slot, desc);
     std::atomic_thread_fence(std::memory_order_release);
     return true;
@@ -50,6 +70,11 @@ bool ResourceHeap::alloc_range(GarnetDeviceCore &core, uint32_t count, uint64_t 
         out_error = "resource heap range size";
         return false;
     }
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        core_ = &core;
+    }
+    reclaim(core);
     for (;;) {
         uint32_t have = 0u;
         {
@@ -99,6 +124,7 @@ bool ResourceHeap::alloc_range(GarnetDeviceCore &core, uint32_t count, uint64_t 
             return false;
         }
         generation_.resize(want, 1u);
+        retiring_.resize(want, 0u);
         backings_.push_back({bo, want});
         std::atomic_thread_fence(std::memory_order_release);
         user_value_.store(bo.gpu_va | (static_cast<uint64_t>(want / kCountUnit) << 48),
@@ -107,11 +133,45 @@ bool ResourceHeap::alloc_range(GarnetDeviceCore &core, uint32_t count, uint64_t 
 }
 
 void ResourceHeap::free(uint64_t id) {
-    const uint32_t slot = static_cast<uint32_t>(id);
+    GarnetDeviceCore *core = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        core = core_;
+    }
+    if (core) free(*core, id);
+}
+
+void ResourceHeap::reclaim(GarnetDeviceCore &core) {
+    const auto completed = completed_fence(core);
     std::lock_guard<std::mutex> lock(mu_);
-    if (!slot || !heap_.free_slot(slot)) return;
-    ++generation_[slot];
-    mirror(slot, kNullDescriptor);
+    uint32_t drained = 0u;
+    while (drained < kRetireDrainBudget && !retired_.empty() &&
+           retired_.front().first.satisfied_by(completed)) {
+        const uint32_t slot = retired_.front().second;
+        retired_.pop_front();
+        if (slot < retiring_.size() && retiring_[slot] && heap_.free_slot(slot)) {
+            retiring_[slot] = 0u;
+            mirror(slot, kNullDescriptor);
+        }
+        ++drained;
+    }
+}
+
+void ResourceHeap::free(GarnetDeviceCore &core, uint64_t id) {
+    reclaim(core);
+    const uint32_t slot = static_cast<uint32_t>(id);
+    const auto fence = submitted_fence(core);
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        const uint32_t generation = static_cast<uint32_t>(id >> 32);
+        if (!slot || slot >= generation_.size() || generation_[slot] != generation || retiring_[slot]) return;
+        if (!heap_.write_descriptor(slot, kNullDescriptor)) return;
+        ++generation_[slot];
+        retiring_[slot] = 1u;
+        retired_.emplace_back(fence, slot);
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+    reclaim(core);
 }
 
 uint64_t RetiredHeapIds::begin_use() {
@@ -120,7 +180,7 @@ uint64_t RetiredHeapIds::begin_use() {
     return epoch_;
 }
 
-void RetiredHeapIds::end_use(ResourceHeap &heap, uint64_t use) {
+void RetiredHeapIds::end_use(GarnetDeviceCore &core, ResourceHeap &heap, uint64_t use) {
     std::vector<uint64_t> done;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -132,10 +192,10 @@ void RetiredHeapIds::end_use(ResourceHeap &heap, uint64_t use) {
             retired_.pop_front();
         }
     }
-    for (uint64_t id : done) heap.free(id);
+    for (uint64_t id : done) heap.free(core, id);
 }
 
-void RetiredHeapIds::retire(ResourceHeap &heap, uint64_t id) {
+void RetiredHeapIds::retire(GarnetDeviceCore &core, ResourceHeap &heap, uint64_t id) {
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!users_.empty()) {
@@ -143,12 +203,15 @@ void RetiredHeapIds::retire(ResourceHeap &heap, uint64_t id) {
             return;
         }
     }
-    heap.free(id);
+    heap.free(core, id);
 }
 
 void ResourceHeap::destroy(NativeComputeRunner &runner) {
     std::lock_guard<std::mutex> lock(mu_);
     user_value_.store(0ull, std::memory_order_release);
+    core_ = nullptr;
+    retired_.clear();
+    retiring_.clear();
     for (auto &b : backings_) runner.free_buffer(b.bo);
     backings_.clear();
 }
@@ -167,8 +230,8 @@ void ResourceHeap::destroy(NativeComputeRunner &runner) {
 - (void)dealloc {
     auto core = _core.lock();
     if (!core) return;
-    if (_retired) _retired->retire(core->resourceHeap, _rid);
-    else core->resourceHeap.free(_rid);
+    if (_retired) _retired->retire(*core, core->resourceHeap, _rid);
+    else core->resourceHeap.free(*core, _rid);
 }
 @end
 
@@ -181,7 +244,7 @@ void ResourceHeap::destroy(NativeComputeRunner &runner) {
 @end
 @implementation GarnetNativeHeapUse
 - (void)dealloc {
-    if (auto core = _core.lock()) _retired->end_use(core->resourceHeap, _use);
+    if (auto core = _core.lock()) _retired->end_use(*core, core->resourceHeap, _use);
 }
 @end
 
@@ -226,7 +289,7 @@ uint64_t resource_heap_id(const std::shared_ptr<GarnetDeviceCore> &core, id obje
             std::lock_guard<std::mutex> lock(core->imageMutex);
             auto [it, inserted] = core->samplerIds.emplace(words, rid);
             if (!inserted) {
-                core->resourceHeap.free(rid); /* Another thread added the same sampler first. */
+                core->resourceHeap.free(*core, rid); /* Another thread added the same sampler first. */
                 return it->second;
             }
             if (!core->samplerObjects) core->samplerObjects = [NSMutableDictionary dictionary];

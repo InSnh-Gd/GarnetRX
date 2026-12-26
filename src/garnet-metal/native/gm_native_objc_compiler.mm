@@ -182,8 +182,67 @@ static NSData * _Nullable extract_air_data_from_apple_library(id appleLib) {
     return nil;
 }
 
+static uint64_t compile_option_uint(id options, SEL selector) {
+    if (!options || ![options respondsToSelector:selector]) return 0u;
+    return static_cast<uint64_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(options, selector));
+}
+
+static std::string msl_source_cache_key(NSString *source, MTLCompileOptions *options) {
+    gm::native::Sha256 h;
+    static constexpr char kDomain[] = "GARNET-MSL-SOURCE-V2";
+    h.update(kDomain, sizeof(kDomain) - 1u);
+    h.update_len_str(std::string(source.UTF8String ?: ""));
+
+    const uint64_t languageVersion = options ? static_cast<uint64_t>(options.languageVersion) : 0u;
+    const bool fastMath = !options || options.fastMathEnabled;
+    h.update_u64(languageVersion);
+    h.update_u32(fastMath ? 1u : 0u);
+
+    NSDictionary *macros = options ? options.preprocessorMacros : nil;
+    std::vector<std::pair<std::string, std::string>> macroPairs;
+    for (NSString *name in macros) {
+        id value = macros[name];
+        const std::string key = name.UTF8String ?: "";
+        const std::string text = [value isKindOfClass:[NSString class]]
+                                     ? std::string(static_cast<NSString *>(value).UTF8String ?: "")
+                                     : std::string([value description].UTF8String ?: "");
+        macroPairs.emplace_back(key, text);
+    }
+    std::sort(macroPairs.begin(), macroPairs.end());
+    h.update_u32(static_cast<uint32_t>(macroPairs.size()));
+    for (const auto &macro : macroPairs) {
+        h.update_len_str(macro.first);
+        h.update_len_str(macro.second);
+    }
+
+    h.update_u64(compile_option_uint(options, @selector(mathMode)));
+    h.update_u64(compile_option_uint(options, @selector(optimizationLevel)));
+    h.update_u64(compile_option_uint(options, @selector(preserveInvariance)));
+    h.update_u64(options ? static_cast<uint64_t>(options.libraryType) : 0u);
+    h.update_len_str(options && options.installName
+                         ? std::string(options.installName.UTF8String ?: "")
+                         : std::string());
+    h.update_u64(compile_option_uint(options, @selector(maxTotalThreadsPerThreadgroup)));
+
+    std::vector<std::string> libraries;
+    if (options) {
+        for (id library in options.libraries) {
+            if ([library respondsToSelector:@selector(installName)]) {
+                NSString *installName = [library performSelector:@selector(installName)];
+                libraries.emplace_back(installName.UTF8String ?: "");
+            } else {
+                libraries.emplace_back([library description].UTF8String ?: "");
+            }
+        }
+    }
+    std::sort(libraries.begin(), libraries.end());
+    h.update_u32(static_cast<uint32_t>(libraries.size()));
+    for (const std::string &library : libraries) h.update_len_str(library);
+    return gm::native::Sha256::to_hex(h.finish());
+}
+
 static std::mutex g_mslCacheMutex;
-static std::unordered_map<uint64_t, NSData *> g_mslCache;
+static std::unordered_map<std::string, NSData *> g_mslCache;
 
 static bool extract_function_constants_from_obj(
     id constantValues,
@@ -334,21 +393,16 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
         return NO;
     }
 
-    uint64_t langVer = 0ull;
-    bool fastMath = true;
     bool isDynlib = false;
     bool hasCustomLibs = false;
     MTLCompileOptions *compileOpts = nil;
     if (options && [options isKindOfClass:[MTLCompileOptions class]]) {
         compileOpts = static_cast<MTLCompileOptions *>(options);
-        langVer = static_cast<uint64_t>(compileOpts.languageVersion);
-        fastMath = compileOpts.fastMathEnabled ? true : false;
         isDynlib = (compileOpts.libraryType == MTLLibraryTypeDynamic);
         hasCustomLibs = (compileOpts.libraries.count > 0);
     }
 
-    const uint64_t key = hash_msl_source_key(
-        std::string(source.UTF8String ?: ""), langVer, fastMath);
+    const std::string key = msl_source_cache_key(source, compileOpts);
     if (!isDynlib && !hasCustomLibs) {
         std::lock_guard<std::mutex> lock(g_mslCacheMutex);
         auto it = g_mslCache.find(key);

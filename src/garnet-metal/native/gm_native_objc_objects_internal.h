@@ -78,6 +78,10 @@ struct ComputeDispatchItem {
     bool barrierBefore = false;
     /* Non-zero indirectVA: the GPU reads the group counts, groups[] is unused. */
     uint64_t indirectVA = 0ull;
+    /* Set for indirect dispatches routed through the compiler's 1D-folded
+     * variant and GPU fold pre-pass. */
+    bool foldIndirectGrid = false;
+    uint64_t foldedIndirectArgsVA = 0ull;
     uint64_t indirectBoId = 0ull;
     uint64_t indirectOffset = 0ull;
     /* dispatchThreadsWithIndirectBuffer: sizes are read from here at submit. */

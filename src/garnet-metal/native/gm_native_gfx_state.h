@@ -194,6 +194,7 @@ typedef struct gm_native_gfx_depth_stencil_state {
     float                        depth_bounds_max;
     uint8_t                      raster_op;           /* As in the pipeline */
     uint32_t                     samples_off;
+    uint32_t                     db_shader_control;   /* Compiler DB_SHADER_CONTROL handoff bits */
 } gm_native_gfx_depth_stencil_state_t;
 
 typedef struct gm_native_gfx_depth_target {
@@ -351,6 +352,7 @@ static inline void gm_native_gfx_ds_from_pipeline(gm_native_gfx_depth_stencil_st
     ds->ps_log2_samples = pso->raster_samples >= 8u ? 3u : (uint8_t)(pso->raster_samples / 2u);
     ds->raster_op = pso->raster_op;
     ds->samples_off = pso->samples_off;
+    ds->db_shader_control = pso->db_shader_control;
     if (pso->ds_write_disabled) {
         ds->depth_write_enable = false;
         ds->front_stencil.write_mask = 0u;
@@ -489,6 +491,15 @@ static inline void gm_native_gfx_invalidate_shadow_ctx(gm_native_gfx_encoder_t *
     const uint32_t idx = gm_native_gfx12_ctx_reg_off(reg_addr);
     if (idx < GM_NATIVE_SHADOW_CTX_DWORDS)
         gm_native_shadow_clear(enc->shadow.ctx_valid, idx);
+}
+
+static inline void gm_native_gfx_invalidate_shadow_sh(gm_native_gfx_encoder_t *enc,
+                                                      uint32_t reg_addr) {
+    if (!enc || !gm_native_gfx12_is_sh_reg(reg_addr))
+        return;
+    const uint32_t idx = gm_native_gfx12_sh_reg_off(reg_addr);
+    if (idx < GM_NATIVE_SHADOW_SH_DWORDS)
+        gm_native_shadow_clear(enc->shadow.sh_valid, idx);
 }
 
 static inline bool gm_native_gfx_encoder_flush_space(gm_native_gfx_encoder_t *enc,
@@ -901,6 +912,15 @@ static inline bool gm_native_gfx_blend_is_dual_source(const gm_native_gfx_blend_
            gm_native_gfx_blend_factor_is_dual_source(b->dst_alpha);
 }
 
+static inline bool gm_native_gfx_blend_has_src1_factor(const gm_native_gfx_blend_state_t *b) {
+    if (!b)
+        return false;
+    return gm_native_gfx_blend_factor_is_dual_source(b->src_rgb) ||
+           gm_native_gfx_blend_factor_is_dual_source(b->dst_rgb) ||
+           gm_native_gfx_blend_factor_is_dual_source(b->src_alpha) ||
+           gm_native_gfx_blend_factor_is_dual_source(b->dst_alpha);
+}
+
 static inline bool gm_native_gfx_encode_cb_color_info(gm_native_gfx_format_t fmt,
                                                       bool linear_general,
                                                       uint32_t *out_info) {
@@ -1032,6 +1052,11 @@ static inline bool gm_native_gfx_encode_cb_color_info(gm_native_gfx_format_t fmt
                     GM_NATIVE_CB_INFO_NUMBER_TYPE(num_type) |
                     GM_NATIVE_CB_INFO_COMP_SWAP(swap) |
                     GM_NATIVE_CB_INFO_SIMPLE_FLOAT;
+    const bool round_mode = num_type != GM_NATIVE_CB_NUM_UNORM &&
+                            num_type != GM_NATIVE_CB_NUM_SNORM &&
+                            num_type != GM_NATIVE_CB_NUM_SRGB;
+    if (round_mode)
+        info |= GM_NATIVE_CB_INFO_ROUND_MODE;
     if (blend_clamp)
         info |= GM_NATIVE_CB_INFO_BLEND_CLAMP;
     if (num_type == GM_NATIVE_CB_NUM_UINT || num_type == GM_NATIVE_CB_NUM_SINT)
@@ -1821,7 +1846,10 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
         GM_NATIVE_DB_STENCIL_ZPASS_BF(ds->back_stencil.pass_op) |
         GM_NATIVE_DB_STENCIL_ZFAIL_BF(ds->back_stencil.depth_fail_op);
 
-    uint32_t db_shader_cntl = 0u;
+    const uint32_t compiler_db_shader_cntl = ds->db_shader_control;
+    const bool has_compiler_db_shader_cntl = compiler_db_shader_cntl != 0u;
+    uint32_t db_shader_cntl = compiler_db_shader_cntl &
+                              GM_NATIVE_DB_SC_CONSERVATIVE_Z_EXPORT(3u);
     if (ds->ps_exports_depth)
         db_shader_cntl |= GM_NATIVE_DB_SC_Z_EXPORT_EN;
     if (ds->ps_exports_stencil)
@@ -1839,7 +1867,10 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
                         (ds->ps_writes_memory && !ds->ps_early_fragment_tests);
     const bool shader_after_tests = ds->ps_early_fragment_tests ||
                                     (ds->early_z_enable && !ds->ps_uses_discard);
-    if (late_z) {
+    if (has_compiler_db_shader_cntl) {
+        db_shader_cntl = (db_shader_cntl & ~GM_NATIVE_DB_SC_Z_ORDER(3u)) |
+                         (compiler_db_shader_cntl & GM_NATIVE_DB_SC_Z_ORDER(3u));
+    } else if (late_z) {
         db_shader_cntl |= GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_LATE_Z);
     } else {
         db_shader_cntl |= GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_EARLY_Z_THEN_LATE_Z);
@@ -1965,6 +1996,12 @@ static inline bool gm_native_gfx_emit_blend_regs(
 
     for (uint32_t i = 0u; i < GM_NATIVE_MAX_COLOR_TARGETS; ++i) {
         if ((target_enable_mask & (1u << i)) != 0u) {
+            if (i > 0u && gm_native_gfx_blend_has_src1_factor(&blends[i]))
+                return false;
+            if (gm_native_gfx_blend_is_dual_source(&blends[i]) &&
+                (i != 0u || (target_enable_mask & ~1u) != 0u)) {
+                return false;
+            }
             const uint32_t wmask = (uint32_t)(blends[i].write_mask & 0xFu);
             target_mask |= (wmask << (i * 4u));
             shader_mask |= (0xFu << (i * 4u));
@@ -2068,6 +2105,25 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
     uint32_t count) {
     if (!enc || count > GM_NATIVE_MAX_COLOR_TARGETS || (count > 0u && !targets))
         return false;
+
+    bool mrt0_dual_source = false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (!targets[i].enabled)
+            continue;
+        if (i > 0u && gm_native_gfx_blend_has_src1_factor(&targets[i].blend))
+            return false;
+        if (gm_native_gfx_blend_is_dual_source(&targets[i].blend)) {
+            if (i != 0u)
+                return false;
+            mrt0_dual_source = true;
+        }
+    }
+    if (mrt0_dual_source) {
+        for (uint32_t i = 1u; i < count; ++i) {
+            if (targets[i].enabled && targets[i].format != GM_NATIVE_FMT_INVALID)
+                return false;
+        }
+    }
 
     gm_native_gfx_encoder_begin_batch(enc);
 
@@ -3015,6 +3071,7 @@ static inline bool gm_native_gfx_encoder_draw_auto(gm_native_gfx_encoder_t *enc,
 
     gm_native_gfx_ib_active(enc->chain)->draws_emitted++;
     enc->chain->total_draws_emitted++;
+    enc->shadow.index_type_valid = false;
     return gm_native_gfx_encoder_post_draw_wa(enc);
 }
 
@@ -3105,6 +3162,8 @@ static inline bool gm_native_gfx_encoder_draw_indirect(gm_native_gfx_encoder_t *
 
     gm_native_gfx_ib_active(enc->chain)->draws_emitted++;
     enc->chain->total_draws_emitted++;
+    gm_native_gfx_invalidate_shadow_sh(enc, base_vtx_sh_reg_addr);
+    gm_native_gfx_invalidate_shadow_sh(enc, base_inst_sh_reg_addr);
     return gm_native_gfx_encoder_post_draw_wa(enc);
 }
 
@@ -3164,6 +3223,8 @@ static inline bool gm_native_gfx_encoder_draw_indexed_indirect(
 
     gm_native_gfx_ib_active(enc->chain)->draws_emitted++;
     enc->chain->total_draws_emitted++;
+    gm_native_gfx_invalidate_shadow_sh(enc, base_vtx_sh_reg_addr);
+    gm_native_gfx_invalidate_shadow_sh(enc, base_inst_sh_reg_addr);
     return gm_native_gfx_encoder_post_draw_wa(enc);
 }
 

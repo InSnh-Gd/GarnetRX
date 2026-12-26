@@ -60,6 +60,36 @@ inline constexpr uint32_t kTimelineStateGpuPending  = (1u << 2);
 inline constexpr uint64_t kTimelineTimeoutInfinite  = 0xFFFFFFFFFFFFFFFFull;
 inline constexpr uint32_t kDefaultInFlightRingSlots = 8u;
 
+/* A single monotonic deadline shared by every wait in a submission/retirement
+ * operation.  Keeping this helper in the pure sync header makes it usable by
+ * the ObjC command path and by the offline ring tests without duplicating
+ * timeout arithmetic (or accidentally restarting a full timeout per ticket). */
+class NativeWaitDeadline {
+public:
+    explicit NativeWaitDeadline(uint64_t timeout_ns)
+        : infinite_(timeout_ns == kTimelineTimeoutInfinite),
+          deadline_(infinite_ ? std::chrono::steady_clock::time_point::max()
+                              : std::chrono::steady_clock::now() +
+                                    std::chrono::nanoseconds(timeout_ns)) {}
+
+    bool expired() const {
+        return !infinite_ && std::chrono::steady_clock::now() >= deadline_;
+    }
+
+    uint64_t remaining_ns() const {
+        if (infinite_) return kTimelineTimeoutInfinite;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline_) return 0ull;
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         deadline_ - now)
+                                         .count());
+    }
+
+private:
+    bool infinite_ = false;
+    std::chrono::steady_clock::time_point deadline_{};
+};
+
 /*
  * Kill-switch: GARNET_NATIVE_SYNC_SUBMIT=1 restores legacy synchronous submit+wait
  * behavior for triage. Default (unset or "0") enables zero-blocking async submit.
@@ -295,12 +325,18 @@ private:
 };
 
 /*
- * Dual-ring retired seqno watermark separating UMQ-tagged seqnos ((seq & kTagMask) != 0)
- * from kernel-ring seqnos ((seq & kTagMask) == 0). Prevents cross-tag comparisons from
- * falsely reporting retired kernel-ring timeline submits as unretired when UMQ peeks advance.
+ * Dual-ring retired seqno watermark separating UMQ-tagged seqnos (bit 59, ACD_SEQ_RING_UMQ)
+ * from kernel-ring seqnos (RDNA4N_SEQ_RING_SDMA bit 60, RDNA4N_SEQ_RING_COMPUTE bit 62,
+ * or untagged). Prevents cross-tag comparisons from falsely reporting retired kernel-ring
+ * timeline submits as unretired when UMQ peeks advance.
  */
 struct DualTagRetiredSeq {
-    static constexpr uint64_t kTagMask = (0x1Full << 59);
+    /* UMQ is the only tag used to select the UMQ watermark.  Kernel-ring tags
+     * (SDMA/compute) are deliberately kept in the kext bucket; treating all
+     * five high bits as a single tag made an SDMA/compute peek look like an
+     * UMQ retirement. */
+    static constexpr uint64_t kTagMask = (1ull << 59);
+    static constexpr uint64_t kUmqTag  = (1ull << 59); /* ACD_SEQ_RING_UMQ */
     mutable std::atomic<uint64_t> umq{0ull};
     mutable std::atomic<uint64_t> kext{0ull};
 
@@ -310,7 +346,7 @@ struct DualTagRetiredSeq {
     }
 
     static constexpr bool is_umq(uint64_t seq) {
-        return (seq & kTagMask) != 0ull;
+        return (seq & kUmqTag) != 0ull;
     }
 
     static constexpr bool same_tag_ge(uint64_t retired, uint64_t target) {
@@ -519,6 +555,12 @@ public:
                     : static_cast<uint64_t>(
                           std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
             if (!wait_slot(oldest_idx, oldest, rem_ns)) {
+                /* The wait may have timed out while the GPU is still executing this
+                 * IB.  Quarantine it before returning so a later submit can never
+                 * recycle its command memory/arena slot prematurely. */
+                if (timeout_ns == kTimelineTimeoutInfinite ||
+                    std::chrono::steady_clock::now() >= deadline)
+                    quarantine(oldest_idx);
                 /* Final reclaim check before failing closed. */
                 return try_acquire_slots(is_complete_slot, out_slot);
             }
@@ -586,6 +628,7 @@ public:
             }
             const auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
+                quarantine(oldest_idx);
                 return false;
             }
             const uint64_t rem_ns =
@@ -594,6 +637,9 @@ public:
                     : static_cast<uint64_t>(
                           std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
             if (!wait_slot(oldest_idx, oldest, rem_ns)) {
+                if (timeout_ns == kTimelineTimeoutInfinite ||
+                    std::chrono::steady_clock::now() >= deadline)
+                    quarantine(oldest_idx);
                 (void)reclaim_slots(is_complete_slot);
                 return oldest_in_flight_seq() == 0ull && active_in_flight_count() == 0u;
             }

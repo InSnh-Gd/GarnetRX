@@ -506,6 +506,55 @@ void test_timeline_state_observe_external() {
           "poisoned event rejects observe_external");
 }
 
+void test_umq_bit_and_sdma_timeline_order() {
+    using namespace gm::native;
+    constexpr uint64_t kUmq = 1ull << 59;
+    constexpr uint64_t kKernelSdma = 1ull << 60;
+    constexpr uint64_t kKernelCompute = 1ull << 62;
+    check(DualTagRetiredSeq::is_umq(kUmq) &&
+              DualTagRetiredSeq::is_umq(kUmq | kKernelCompute | 3ull),
+          "DualTagRetiredSeq::is_umq true for UMQ (bit 59)");
+    check(!DualTagRetiredSeq::is_umq(kKernelSdma | 1ull) &&
+              !DualTagRetiredSeq::is_umq(kKernelCompute | 1ull) &&
+              !DualTagRetiredSeq::is_umq(1ull),
+          "DualTagRetiredSeq::is_umq false for kernel SDMA/Compute (bits 60/62)");
+
+    QueueEngineState q{};
+    q.last_compute_seq = 200ull;
+    q.last_compute_tl_val = 9ull;
+    const auto plan = plan_cross_engine_order(PendingGpuEngine::Sdma, q, CrossEngineCaps{true, true, true});
+    check(!plan.has_cpu_wait() && plan.gpu_timeline_wait_val == 9ull && plan.emit_gpu_timeline_signal,
+          "CrossEngineOrderPlan pipelines Compute->SDMA on GPU timeline with no CPU wait");
+    const auto no_tl = plan_cross_engine_order(PendingGpuEngine::Sdma, q, CrossEngineCaps{true, false, true});
+    check(no_tl.wait_compute_cpu && no_tl.compute_cpu_seq == 200ull && !no_tl.emit_gpu_timeline_signal,
+          "CrossEngineOrderPlan falls back to CPU wait without SDMA timeline support");
+}
+
+void test_shared_deadline_and_slot_quarantine() {
+    using namespace gm::native;
+    NativeWaitDeadline deadline(20000000ull);
+    const uint64_t first = deadline.remaining_ns();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const uint64_t second = deadline.remaining_ns();
+    check(first > second && second > 0ull,
+          "shared deadline decreases monotonically instead of resetting per wait");
+
+    NativeInFlightRing ring(1u);
+    uint32_t slot = 0u;
+    check(ring.try_acquire([](uint64_t) { return false; }, slot),
+          "quarantine test acquires initial slot");
+    ring.commit(slot, 7ull);
+    auto never_retires = [](uint64_t, uint64_t) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return false;
+    };
+    uint32_t replacement = 0u;
+    check(!ring.acquire_with_backpressure(
+              [](uint64_t) { return false; }, never_retires, 1000000ull, replacement) &&
+              ring.quarantined_count() == 1u && ring.active_in_flight_count() == 0u,
+          "deadline timeout quarantines a still-active slot and never reuses it");
+}
+
 } // namespace
 
 int main() {
@@ -517,6 +566,8 @@ int main() {
     test_staging_ring_lifetime_and_wrap();
     test_cross_queue_submit_timeline_dag();
     test_timeline_state_observe_external();
+    test_umq_bit_and_sdma_timeline_order();
+    test_shared_deadline_and_slot_quarantine();
 
     std::printf("\n=== Wave 1 Async Timeline Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

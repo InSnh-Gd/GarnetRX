@@ -135,6 +135,7 @@ struct GarnetDeviceCore {
     bool surfaceCtxReady = false;
     gm::native::NativeIoAccelNegCache ioAccelNegCache;
     gm::native::NativeIoAccelVramCache ioAccelVramCache;
+    gm::native::NativeHostImportCache hostImportCache;
     std::mutex ioAccelAnchorMutex;
     id _Nullable ioAccelAnchorDevice = nil;
     bool ioAccelAnchorTried = false;
@@ -173,6 +174,7 @@ struct GarnetDeviceCore {
 
     /* Active dual-copy MTLStorageModeManaged buffer count for O(1) skip when zero (always 0 in WS). */
     std::atomic<uint32_t> managedDualCopyCount{0u};
+    gm::native::ManagedVramHysteresis managedVramHysteresis;
     /* Bounded LRU cache for imported cross-process IOSurface producer timeline syncobjs. */
     gm::native::ExternalFenceLruCache externalFenceCache{64u};
     /* Bounded in-memory compiled PSO payload LRU caches (active in all processes including WS). */
@@ -455,6 +457,11 @@ __attribute__((visibility("hidden")))
                         partial:(BOOL)partial
                       outKernel:(gm::native::NativeCompiledKernel &)outKernel
                           error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmGetKernelForLocalSize:(const uint32_t *)localSize
+                        partial:(BOOL)partial
+              foldedIndirectGrid:(BOOL)folded
+                       outKernel:(gm::native::NativeCompiledKernel &)outKernel
+                           error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmGetMlxWmmaKernelWithDesc:(const gm::native::NativeMlxWmmaCompileDesc &)desc
                          outKernel:(gm::native::NativeCompiledKernel &)outKernel
                              error:(NSError * _Nullable * _Nullable)error;

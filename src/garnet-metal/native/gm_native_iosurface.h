@@ -21,6 +21,7 @@
 #define GARNET_METAL_NATIVE_GM_NATIVE_IOSURFACE_H
 
 #include "gm_native_ws_policy.h"
+#include "gm_native_compute_runner.h"
 #include "gm_native_mem.h"
 #include "gm_native_surface.h"
 
@@ -28,6 +29,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -49,8 +52,8 @@ inline constexpr uint32_t kIosFourccNV12_420f = 0x34323066u; /* '420f' (NV12 ful
 inline constexpr uint32_t kIosFourccP010_x420 = 0x78343230u; /* 'x420' (P010 video range) */
 inline constexpr uint32_t kIosFourccP010_xf20 = 0x78663230u; /* 'xf20' (P010 full range) */
 
-/* Zero-copy IOSurface backing is on; GARNET_NATIVE_IOSURFACE_ZEROCOPY=0 selects the mirrored copy.
- * WindowServer always returns false. */
+/* Zero-copy IOSurface backing is enabled unless the shared WindowServer policy denies it or the
+ * explicit GARNET_NATIVE_IOSURFACE_ZEROCOPY=0 kill-switch is supplied. */
 inline constexpr const char *kIosurfaceZeroCopyEnvVar = "GARNET_NATIVE_IOSURFACE_ZEROCOPY";
 
 inline bool native_iosurface_zerocopy_ready(bool is_windowserver, const char *env_override) {
@@ -68,7 +71,8 @@ constexpr bool is_displayable_scanout_fourcc(uint32_t fourcc, uint32_t bpe) {
     if (bpe == 4u) {
         return fourcc == kIosFourccARGB || fourcc == kIosFourccXRGB ||
                fourcc == kIosFourccBGRA || fourcc == kIosFourccBGRX ||
-               fourcc == kIosFourccL10R || fourcc == kIosFourccW30R;
+               fourcc == kIosFourccRGBA || fourcc == kIosFourccL10R ||
+               fourcc == kIosFourccW30R || fourcc == kIosFourccAB30;
     }
     return false;
 }
@@ -207,6 +211,7 @@ enum class IoSurfaceBackingPath : uint8_t {
     Rejected    = 0u,
     IoAccelVram = 1u, /* Zero-copy shared-VRAM scanout/render BO (tiled+DCC or linear) */
     HostImport  = 2u, /* host_import staging/planar fallback */
+    CpuMirror   = 3u, /* CPU linear mirror; used for planar offsets below 256B alignment */
 };
 
 enum class IoSurfaceImportReject : uint8_t {
@@ -326,13 +331,17 @@ struct PlanarYcbcrDescriptor {
     uint8_t        bit_depth     = 8u; /* 8 for NV12, 10 for P010 */
     bool           full_range    = false;
     uint64_t       total_bytes   = 0u;
+    IoSurfaceBackingPath backing_path = IoSurfaceBackingPath::Rejected;
+    bool           host_import_admitted = false;
+    bool           cpu_mirror_fallback  = false;
     YcbcrPlaneDesc planes[2]     = {};
     std::string    error;
 };
 
 /*
  * Build 2-plane Y + CbCr descriptors and compute linear Mesa ac_surface layouts
- * for NV12 ('420v'/'420f') and P010 ('x420'/'xf20') IOSurfaces.
+ * for NV12 ('420v'/'420f') and P010 ('x420'/'xf20') IOSurfaces. A 256B-valid
+ * UV offset selects HostImport; a 4B-only offset selects CpuMirror.
  */
 PlanarYcbcrDescriptor plan_planar_ycbcr_iosurface(const NativeSurfaceContext &surf_ctx,
                                                   uint32_t fourcc,
@@ -341,7 +350,9 @@ PlanarYcbcrDescriptor plan_planar_ycbcr_iosurface(const NativeSurfaceContext &su
                                                   uint32_t y_bytes_per_row,
                                                   uint32_t uv_bytes_per_row,
                                                   uint64_t uv_byte_offset,
-                                                  uint64_t alloc_size);
+                                                  uint64_t alloc_size,
+                                                  uintptr_t surf_base = 0u,
+                                                  uintptr_t uv_plane_base = 0u);
 
 /* ---- Issue #21: host_import + GM_SHARED_VRAM_GTT_ONLY Staging & MOVNTDQA Readback ---- */
 
@@ -386,22 +397,29 @@ bool wc_streaming_uses_movntdqa();
 
 /* True for 8-bit UNORM/sRGB paired scanout formats that support DCC-compatible PixelFormatView. */
 inline constexpr bool pixel_format_has_srgb_partner(PixelFormat fmt) {
-    return fmt == PixelFormat::BGRA8Unorm || fmt == PixelFormat::BGRA8Unorm_sRGB ||
+    return fmt == PixelFormat::R8Unorm || fmt == PixelFormat::R8Unorm_sRGB ||
+           fmt == PixelFormat::RG8Unorm || fmt == PixelFormat::RG8Unorm_sRGB ||
+           fmt == PixelFormat::BGRA8Unorm || fmt == PixelFormat::BGRA8Unorm_sRGB ||
            fmt == PixelFormat::RGBA8Unorm || fmt == PixelFormat::RGBA8Unorm_sRGB;
 }
 
 /* True when viewing root_fmt as view_fmt preserves GFX12 DCC compatibility (same or sRGB partner). */
 inline constexpr bool dcc_view_format_compatible(PixelFormat root_fmt, PixelFormat view_fmt) {
     if (root_fmt == view_fmt) return true;
-    if ((root_fmt == PixelFormat::BGRA8Unorm && view_fmt == PixelFormat::BGRA8Unorm_sRGB) ||
-        (root_fmt == PixelFormat::BGRA8Unorm_sRGB && view_fmt == PixelFormat::BGRA8Unorm)) {
-        return true;
-    }
-    if ((root_fmt == PixelFormat::RGBA8Unorm && view_fmt == PixelFormat::RGBA8Unorm_sRGB) ||
-        (root_fmt == PixelFormat::RGBA8Unorm_sRGB && view_fmt == PixelFormat::RGBA8Unorm)) {
-        return true;
-    }
-    return false;
+    const auto srgb_partner = [](PixelFormat fmt) constexpr {
+        switch (fmt) {
+        case PixelFormat::R8Unorm:       return PixelFormat::R8Unorm_sRGB;
+        case PixelFormat::R8Unorm_sRGB:  return PixelFormat::R8Unorm;
+        case PixelFormat::RG8Unorm:      return PixelFormat::RG8Unorm_sRGB;
+        case PixelFormat::RG8Unorm_sRGB: return PixelFormat::RG8Unorm;
+        case PixelFormat::BGRA8Unorm:    return PixelFormat::BGRA8Unorm_sRGB;
+        case PixelFormat::BGRA8Unorm_sRGB:return PixelFormat::BGRA8Unorm;
+        case PixelFormat::RGBA8Unorm:    return PixelFormat::RGBA8Unorm_sRGB;
+        case PixelFormat::RGBA8Unorm_sRGB:return PixelFormat::RGBA8Unorm;
+        default:                         return PixelFormat::Invalid;
+        }
+    };
+    return srgb_partner(root_fmt) == view_fmt;
 }
 
 /* ---- Issue #21: Strict ioaccel_vram Cross-Usage UNSUPPORTED Negative-Cache Isolation ---- */
@@ -474,29 +492,124 @@ private:
     std::array<Entry, kIoAccelNegCacheCap> entries_ = {};
 };
 
-/* ---- 2-Hit Admission Cache for ioaccel_vram (64 MiB app / 128 MiB WS) ---- */
-
-/* App budget fits triple-buffered 4K HDR RGBA16Float (63.75 MiB/frame) zero-copy in VRAM. */
+/* The minimums are the steady-state swapchain churn floors. The cap constants are the process
+ * aware upper bounds used by the pure-native device path. */
+inline constexpr uint64_t kIoAccelVramCacheMinAppBytes = 64ull * 1024ull * 1024ull;
+inline constexpr uint64_t kIoAccelVramCacheMinWsBytes  = 128ull * 1024ull * 1024ull;
 inline constexpr uint64_t kIoAccelVramCacheCapAppBytes = 256ull * 1024ull * 1024ull;
 inline constexpr uint64_t kIoAccelVramCacheCapWsBytes  = 512ull * 1024ull * 1024ull;
 
+inline bool native_ioaccel_vram_cache_env_enabled(const char *env_value) {
+    return !(env_value && env_value[0] == '1' && env_value[1] == '\0');
+}
+
+inline uint64_t native_ioaccel_vram_cache_byte_cap_for_vram(uint64_t vram_bytes,
+                                                            bool is_windowserver) {
+    const uint64_t floor = is_windowserver ? kIoAccelVramCacheMinWsBytes
+                                           : kIoAccelVramCacheMinAppBytes;
+    const uint64_t ceiling = is_windowserver ? kIoAccelVramCacheCapWsBytes
+                                             : kIoAccelVramCacheCapAppBytes;
+    const uint64_t scaled = is_windowserver ? vram_bytes / 16ull : vram_bytes / 32ull;
+    return std::min<uint64_t>(ceiling, std::max<uint64_t>(floor, scaled));
+}
+
+struct NativeIoAccelVramCacheKey {
+    uint32_t iosurface_id = 0u;
+    uint32_t plane = 0u;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t stride_bytes = 0u;
+    uint64_t alloc_size = 0ull;
+    uint32_t pixel_format = 0u;
+    uint32_t usage = 0u;
+    uint32_t swizzle = 0u;
+};
+
+inline bool operator==(const NativeIoAccelVramCacheKey &a, const NativeIoAccelVramCacheKey &b) {
+    return a.iosurface_id == b.iosurface_id && a.plane == b.plane &&
+           a.width == b.width && a.height == b.height && a.stride_bytes == b.stride_bytes &&
+           a.alloc_size == b.alloc_size && a.pixel_format == b.pixel_format &&
+           a.usage == b.usage && a.swizzle == b.swizzle;
+}
+
+inline bool native_ioaccel_vram_cache_geometry_eq(const NativeIoAccelVramCacheKey &a,
+                                                  const NativeIoAccelVramCacheKey &b) {
+    return a.iosurface_id == b.iosurface_id && a.plane == b.plane &&
+           a.width == b.width && a.height == b.height && a.stride_bytes == b.stride_bytes &&
+           a.alloc_size == b.alloc_size && a.pixel_format == b.pixel_format;
+}
+
+inline constexpr bool ioaccel_vram_plane_geometry_exact(uint32_t desc_width,
+                                                        uint32_t desc_height,
+                                                        uint32_t plane_width,
+                                                        uint32_t plane_height) {
+    return desc_width != 0u && desc_height != 0u && desc_width == plane_width &&
+           desc_height == plane_height;
+}
+
+inline constexpr bool ioaccel_sync_retryable_bad_argument(int call_rc, uint32_t status) {
+    /* -EINVAL is the portable spelling; 0xe00002c2 is kIOReturnBadArgument. */
+    return status == 4u || call_rc == -22 || static_cast<uint32_t>(call_rc) == 0xe00002c2u;
+}
+
+inline size_t ioaccel_sync_retry_flag_sequence(uint32_t requested_flags, uint32_t out_flags[3]) {
+    if (!out_flags) return 0u;
+    size_t count = 0u;
+    out_flags[count++] = requested_flags;
+    if ((requested_flags & kIoAccelSyncFlagForWrite) != 0u) {
+        out_flags[count] = out_flags[count - 1u] & ~kIoAccelSyncFlagForWrite;
+        ++count;
+    }
+    if ((out_flags[count - 1u] & kIoAccelSyncFlagSkipPageon) != 0u) {
+        out_flags[count] = out_flags[count - 1u] & ~kIoAccelSyncFlagSkipPageon;
+        ++count;
+    }
+    return count;
+}
+
+struct IoAccelVramSurfaceState;
+
+struct NativeIoAccelVramEntry {
+    NativeIoAccelVramCacheKey key = {};
+    NativeBuffer buffer = {};
+    uint32_t ioaccel_resource_id = 0u;
+    std::shared_ptr<NativeSurfaceLayout> surface_layout;
+    std::shared_ptr<IoAccelVramSurfaceState> sync_state;
+    std::shared_ptr<std::mutex> sync_mutex;
+    void *anchor_handle = nullptr;
+    void (*anchor_release)(void *) = nullptr;
+    uint64_t byte_size = 0ull;
+    uint32_t linear_pitch_bytes = 0u;
+    uint64_t linear_slice_bytes = 0ull;
+    uint64_t lru_epoch = 0ull;
+    std::function<void(NativeBuffer &)> retire_callback;
+
+    ~NativeIoAccelVramEntry() {
+        if (anchor_handle && anchor_release) {
+            anchor_release(anchor_handle);
+            anchor_handle = nullptr;
+        }
+        if (buffer.gpu_va != 0ull || buffer.bo_opaque != nullptr) {
+            if (retire_callback) retire_callback(buffer);
+            else buffer = {};
+        }
+    }
+};
+
 class NativeIoAccelVramCache {
 public:
-    explicit NativeIoAccelVramCache(uint64_t cap_bytes = kIoAccelVramCacheCapAppBytes)
-        : cap_bytes_(cap_bytes) {}
+    explicit NativeIoAccelVramCache(uint64_t cap_bytes = kIoAccelVramCacheCapAppBytes,
+                                    bool enabled = true)
+        : cap_bytes_(cap_bytes), enabled_(enabled) {}
 
     inline void set_cap_bytes(uint64_t cap_bytes) {
-        std::lock_guard<std::mutex> lock(mu_);
-        cap_bytes_ = cap_bytes;
-        while (used_bytes_ > cap_bytes_ && !active_.empty()) {
-            auto victim = std::min_element(
-                active_.begin(), active_.end(),
-                [](const ActiveEntry &a, const ActiveEntry &b) {
-                    return a.last_used_ns < b.last_used_ns;
-                });
-            used_bytes_ -= victim->bo_bytes;
-            active_.erase(victim);
+        std::vector<std::shared_ptr<NativeIoAccelVramEntry>> dead;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            cap_bytes_ = cap_bytes;
+            detach_idle_until_locked(cap_bytes_, dead);
         }
+        dead.clear();
     }
 
     inline uint64_t cap_bytes() const {
@@ -504,101 +617,166 @@ public:
         return cap_bytes_;
     }
 
+    inline bool enabled() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return enabled_;
+    }
+
+    inline void set_enabled(bool enabled) {
+        if (enabled) {
+            std::lock_guard<std::mutex> lock(mu_);
+            enabled_ = true;
+            return;
+        }
+        std::vector<std::shared_ptr<NativeIoAccelVramEntry>> dead;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            enabled_ = false;
+            dead.swap(entries_);
+            used_bytes_ = 0ull;
+        }
+        dead.clear();
+    }
+
     inline void clear() {
-        std::lock_guard<std::mutex> lock(mu_);
-        active_.clear();
-        used_bytes_ = 0ull;
+        std::vector<std::shared_ptr<NativeIoAccelVramEntry>> dead;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            dead.swap(entries_);
+            used_bytes_ = 0ull;
+        }
+        dead.clear();
     }
 
-    /* Read-only eligibility check before selector 59: never evicts live LRU entries on failure. */
-    inline bool can_admit(uint32_t iosurface_id,
-                          uint32_t width,
-                          uint32_t height,
-                          uint32_t bytes_per_row,
-                          uint64_t bo_bytes) const {
-        if (iosurface_id == 0u || width == 0u || height == 0u || bytes_per_row == 0u ||
-            bo_bytes == 0ull) {
-            return false;
-        }
+    inline bool can_admit(const NativeIoAccelVramCacheKey &key, uint64_t byte_size) const {
         std::lock_guard<std::mutex> lock(mu_);
-        return bo_bytes <= cap_bytes_;
+        return enabled_ && valid_key(key, byte_size) && byte_size <= cap_bytes_;
     }
 
-    /* Commit an admitted surface into the bounded LRU cache AFTER selector 59 import succeeds.
-     * Recycled iosurface_id with changed geometry replaces the stale entry. */
-    inline bool commit_admitted(uint32_t iosurface_id,
-                                uint32_t width,
-                                uint32_t height,
-                                uint32_t bytes_per_row,
-                                uint64_t bo_bytes,
-                                uint64_t now_ns) {
-        if (iosurface_id == 0u || width == 0u || height == 0u || bytes_per_row == 0u ||
-            bo_bytes == 0ull) {
-            return false;
-        }
-        std::lock_guard<std::mutex> lock(mu_);
-        if (bo_bytes > cap_bytes_) {
-            return false;
-        }
-        for (auto it = active_.begin(); it != active_.end(); ++it) {
-            if (it->iosurface_id == iosurface_id) {
-                if (it->width == width && it->height == height &&
-                    it->bytes_per_row == bytes_per_row) {
-                    it->last_used_ns = now_ns;
-                    return true;
+    /* Legacy metadata-only admission wrapper for existing planner tests. */
+    inline bool can_admit(uint32_t iosurface_id, uint32_t width, uint32_t height,
+                          uint32_t bytes_per_row, uint64_t bo_bytes) const {
+        return can_admit(legacy_key(iosurface_id, width, height, bytes_per_row, bo_bytes), bo_bytes);
+    }
+
+    /* The only method allowed to evict for a new import, and it is called after selector 59. */
+    inline std::shared_ptr<NativeIoAccelVramEntry> insert(
+        const NativeIoAccelVramCacheKey &key,
+        const std::shared_ptr<NativeIoAccelVramEntry> &entry,
+        uint64_t lru_epoch) {
+        if (!entry) return {};
+        const uint64_t byte_size = entry->byte_size ? entry->byte_size : entry->buffer.size;
+        if (!valid_key(key, byte_size)) return {};
+        std::vector<std::shared_ptr<NativeIoAccelVramEntry>> dead;
+        std::shared_ptr<NativeIoAccelVramEntry> result;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!enabled_ || byte_size > cap_bytes_) return {};
+            for (const auto &old : entries_) {
+                if (old->key == key) {
+                    old->lru_epoch = lru_epoch;
+                    return old;
                 }
-                used_bytes_ -= it->bo_bytes;
-                active_.erase(it);
-                break;
+            }
+            for (auto it = entries_.begin(); it != entries_.end();) {
+                if ((*it)->key.iosurface_id == key.iosurface_id &&
+                    (*it)->key.plane == key.plane &&
+                    !native_ioaccel_vram_cache_geometry_eq((*it)->key, key)) {
+                    used_bytes_ -= std::min<uint64_t>(used_bytes_, (*it)->byte_size);
+                    dead.push_back(std::move(*it));
+                    it = entries_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            detach_idle_until_locked(cap_bytes_ - byte_size, dead);
+            if (used_bytes_ + byte_size <= cap_bytes_) {
+                entry->key = key;
+                entry->byte_size = byte_size;
+                entry->lru_epoch = lru_epoch;
+                entries_.push_back(entry);
+                used_bytes_ += byte_size;
+                result = entry;
             }
         }
-        while (bo_bytes > cap_bytes_ - used_bytes_ && !active_.empty()) {
-            auto victim = std::min_element(
-                active_.begin(), active_.end(),
-                [](const ActiveEntry &a, const ActiveEntry &b) {
-                    return a.last_used_ns < b.last_used_ns;
-                });
-            used_bytes_ -= victim->bo_bytes;
-            active_.erase(victim);
-        }
-        active_.push_back({iosurface_id, width, height, bytes_per_row, bo_bytes, now_ns});
-        used_bytes_ += bo_bytes;
-        return true;
+        dead.clear();
+        return result;
     }
 
-    inline bool record_sighting_and_should_admit(uint32_t iosurface_id,
-                                                 uint32_t width,
-                                                 uint32_t height,
-                                                 uint32_t bytes_per_row,
-                                                 uint64_t bo_bytes,
-                                                 uint64_t now_ns) {
+    inline std::shared_ptr<NativeIoAccelVramEntry> lookup(const NativeIoAccelVramCacheKey &key,
+                                                          uint64_t lru_epoch) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!enabled_ || !valid_key(key, 1ull)) return {};
+        for (const auto &entry : entries_) {
+            if (entry->key == key) {
+                entry->lru_epoch = lru_epoch;
+                return entry;
+            }
+        }
+        return {};
+    }
+
+    inline size_t evict_idle(uint64_t target_bytes = 0ull) {
+        std::vector<std::shared_ptr<NativeIoAccelVramEntry>> dead;
+        size_t evicted = 0u;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            while (used_bytes_ > target_bytes) {
+                auto victim = oldest_idle_locked();
+                if (victim == entries_.end()) break;
+                used_bytes_ -= std::min<uint64_t>(used_bytes_, (*victim)->byte_size);
+                dead.push_back(std::move(*victim));
+                entries_.erase(victim);
+                ++evicted;
+            }
+        }
+        dead.clear();
+        return evicted;
+    }
+
+    inline size_t flush_idle() { return evict_idle(0ull); }
+
+    inline bool commit_admitted(uint32_t iosurface_id, uint32_t width, uint32_t height,
+                                uint32_t bytes_per_row, uint64_t bo_bytes, uint64_t now_ns) {
+        auto entry = std::make_shared<NativeIoAccelVramEntry>();
+        entry->byte_size = bo_bytes;
+        entry->buffer.size = bo_bytes;
+        return static_cast<bool>(insert(legacy_key(iosurface_id, width, height, bytes_per_row,
+                                                   bo_bytes), entry, now_ns));
+    }
+
+    inline bool record_sighting_and_should_admit(uint32_t iosurface_id, uint32_t width,
+                                                 uint32_t height, uint32_t bytes_per_row,
+                                                 uint64_t bo_bytes, uint64_t now_ns) {
         return commit_admitted(iosurface_id, width, height, bytes_per_row, bo_bytes, now_ns);
     }
 
-    inline bool is_admitted(uint32_t iosurface_id,
-                            uint32_t width,
-                            uint32_t height,
+    inline bool is_admitted(uint32_t iosurface_id, uint32_t width, uint32_t height,
                             uint32_t bytes_per_row) const {
         if (iosurface_id == 0u) return false;
         std::lock_guard<std::mutex> lock(mu_);
-        for (const auto &e : active_) {
-            if (e.iosurface_id == iosurface_id &&
-                e.width == width && e.height == height && e.bytes_per_row == bytes_per_row) {
-                return true;
-            }
+        for (const auto &entry : entries_) {
+            if (entry->key.iosurface_id == iosurface_id && entry->key.width == width &&
+                entry->key.height == height && entry->key.stride_bytes == bytes_per_row) return true;
         }
         return false;
     }
 
     inline void invalidate(uint32_t iosurface_id) {
-        std::lock_guard<std::mutex> lock(mu_);
-        for (auto it = active_.begin(); it != active_.end(); ++it) {
-            if (it->iosurface_id == iosurface_id) {
-                used_bytes_ -= it->bo_bytes;
-                active_.erase(it);
-                break;
+        std::vector<std::shared_ptr<NativeIoAccelVramEntry>> dead;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (auto it = entries_.begin(); it != entries_.end();) {
+                if ((*it)->key.iosurface_id == iosurface_id) {
+                    used_bytes_ -= std::min<uint64_t>(used_bytes_, (*it)->byte_size);
+                    dead.push_back(std::move(*it));
+                    it = entries_.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
+        dead.clear();
     }
 
     inline uint64_t used_bytes() const {
@@ -608,23 +786,58 @@ public:
 
     inline size_t active_count() const {
         std::lock_guard<std::mutex> lock(mu_);
-        return active_.size();
+        return entries_.size();
     }
 
 private:
-    struct ActiveEntry {
-        uint32_t iosurface_id  = 0u;
-        uint32_t width         = 0u;
-        uint32_t height        = 0u;
-        uint32_t bytes_per_row = 0u;
-        uint64_t bo_bytes      = 0ull;
-        uint64_t last_used_ns  = 0ull;
-    };
+    static inline NativeIoAccelVramCacheKey legacy_key(uint32_t iosurface_id, uint32_t width,
+                                                       uint32_t height, uint32_t stride,
+                                                       uint64_t bytes) {
+        NativeIoAccelVramCacheKey key = {};
+        key.iosurface_id = iosurface_id;
+        key.width = width;
+        key.height = height;
+        key.stride_bytes = stride;
+        key.alloc_size = std::max<uint64_t>(bytes, static_cast<uint64_t>(stride) * height);
+        key.pixel_format = 1u;
+        return key;
+    }
+
+    static inline bool valid_key(const NativeIoAccelVramCacheKey &key, uint64_t byte_size) {
+        if (key.iosurface_id == 0u || key.width == 0u || key.height == 0u ||
+            key.stride_bytes == 0u || key.alloc_size == 0ull || key.pixel_format == 0u ||
+            byte_size == 0ull) return false;
+        const uint64_t rows = static_cast<uint64_t>(key.stride_bytes) * key.height;
+        return rows / key.height == key.stride_bytes && key.alloc_size >= rows;
+    }
+
+    using EntryIterator = std::vector<std::shared_ptr<NativeIoAccelVramEntry>>::iterator;
+
+    EntryIterator oldest_idle_locked() {
+        EntryIterator victim = entries_.end();
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if ((*it).use_count() != 1u) continue;
+            if (victim == entries_.end() || (*it)->lru_epoch < (*victim)->lru_epoch) victim = it;
+        }
+        return victim;
+    }
+
+    void detach_idle_until_locked(uint64_t target_bytes,
+                                  std::vector<std::shared_ptr<NativeIoAccelVramEntry>> &dead) {
+        while (used_bytes_ > target_bytes) {
+            auto victim = oldest_idle_locked();
+            if (victim == entries_.end()) break;
+            used_bytes_ -= std::min<uint64_t>(used_bytes_, (*victim)->byte_size);
+            dead.push_back(std::move(*victim));
+            entries_.erase(victim);
+        }
+    }
 
     mutable std::mutex mu_;
     uint64_t cap_bytes_ = kIoAccelVramCacheCapAppBytes;
     uint64_t used_bytes_ = 0ull;
-    std::vector<ActiveEntry> active_;
+    bool enabled_ = true;
+    std::vector<std::shared_ptr<NativeIoAccelVramEntry>> entries_;
 };
 
 /* ---- Cached host_import IOSurface Seed-Tracking Coherency State ---- */
@@ -668,6 +881,99 @@ struct HostImportSurfaceState {
         needs_gl2_inv = false;
         return v;
     }
+};
+
+/* ---- Bounded shared host_import resource cache ---- */
+
+inline constexpr uint64_t kHostImportCacheCapAppBytes = 64ull * 1024ull * 1024ull;
+inline constexpr uint64_t kHostImportCacheCapWsBytes  = 128ull * 1024ull * 1024ull;
+
+inline bool native_host_import_cache_env_enabled(const char *env_value) {
+    return !(env_value && env_value[0] == '1' && env_value[1] == '\0');
+}
+
+inline constexpr uint64_t native_host_import_cache_byte_cap(bool is_windowserver) {
+    return is_windowserver ? kHostImportCacheCapWsBytes : kHostImportCacheCapAppBytes;
+}
+
+struct NativeHostImportCacheKey {
+    uint32_t  iosurface_id = 0u;
+    uint32_t  plane = 0u;
+    uintptr_t surf_base = 0u;
+    uint64_t  alloc_size = 0ull;
+    uint32_t  bytes_per_row = 0u;
+    uint64_t  plane_offset = 0ull;
+    uint32_t  width = 0u;
+    uint32_t  height = 0u;
+    uint32_t  pixel_format = 0u;
+};
+
+inline bool operator==(const NativeHostImportCacheKey &a, const NativeHostImportCacheKey &b) {
+    return a.iosurface_id == b.iosurface_id && a.plane == b.plane &&
+           a.surf_base == b.surf_base && a.alloc_size == b.alloc_size &&
+           a.bytes_per_row == b.bytes_per_row && a.plane_offset == b.plane_offset &&
+           a.width == b.width && a.height == b.height && a.pixel_format == b.pixel_format;
+}
+
+struct NativeHostImportEntry {
+    NativeHostImportCacheKey key = {};
+    NativeBuffer buffer = {};
+    uint64_t buffer_offset = 0ull;
+    uint64_t byte_size = 0ull;
+    uint32_t locked_seed = 0u;
+    std::shared_ptr<NativeSurfaceLayout> surface_layout;
+    uint32_t linear_pitch_bytes = 0u;
+    uint64_t linear_slice_bytes = 0ull;
+    uint64_t lru_epoch = 0ull;
+    HostImportSurfaceState surface_state = {};
+    bool cacheable_surface = true;
+    void *surface_ref = nullptr;
+    void (*surface_retain)(void *) = nullptr;
+    void (*surface_release)(void *) = nullptr;
+    std::function<void(NativeBuffer &)> retire_callback;
+
+    ~NativeHostImportEntry();
+};
+
+class NativeHostImportCache {
+public:
+    explicit NativeHostImportCache(uint64_t cap_bytes = kHostImportCacheCapAppBytes,
+                                   bool enabled = true);
+
+    void set_cap_bytes(uint64_t cap_bytes);
+    uint64_t cap_bytes() const;
+    bool enabled() const;
+    void set_enabled(bool enabled);
+    void clear();
+
+    std::shared_ptr<NativeHostImportEntry> lookup(const NativeHostImportCacheKey &key,
+                                                  uint64_t lru_epoch);
+    std::shared_ptr<NativeHostImportEntry> insert(
+        const NativeHostImportCacheKey &key,
+        const std::shared_ptr<NativeHostImportEntry> &entry,
+        uint64_t lru_epoch);
+
+    size_t evict_idle(uint64_t target_bytes = 0ull);
+    size_t flush_idle();
+    void invalidate(uint32_t iosurface_id);
+    uint64_t used_bytes() const;
+    size_t active_count() const;
+
+private:
+    static bool valid_key(const NativeHostImportCacheKey &key, uint64_t byte_size);
+    using EntryIterator = std::vector<std::shared_ptr<NativeHostImportEntry>>::iterator;
+
+    EntryIterator oldest_idle_locked();
+    void detach_idle_until_locked(uint64_t target_bytes,
+                                  std::vector<std::shared_ptr<NativeHostImportEntry>> &dead);
+    void invalidate_mismatched_locked(const NativeHostImportCacheKey &key,
+                                      std::vector<std::shared_ptr<NativeHostImportEntry>> &dead);
+
+    mutable std::mutex mu_;
+    uint64_t cap_bytes_ = kHostImportCacheCapAppBytes;
+    uint64_t used_bytes_ = 0ull;
+    bool enabled_ = true;
+    std::vector<std::shared_ptr<NativeHostImportEntry>> entries_;
 };
 
 /* ---- Selector 59/60 ioaccel_vram Sync & Coherency State Machine ---- */
@@ -837,14 +1143,15 @@ inline bool iosurface_host_import_allowed(IoSurfaceBackingPath plan_path,
                                           uint32_t bytes_per_row,
                                           uint32_t bpe,
                                           uintptr_t base_addr) {
-    if (plan_path == IoSurfaceBackingPath::Rejected || bpe == 0u || (bytes_per_row % bpe) != 0u) {
+    if (plan_path == IoSurfaceBackingPath::Rejected || plan_path == IoSurfaceBackingPath::CpuMirror ||
+        bpe == 0u || (bytes_per_row % bpe) != 0u) {
         return false;
     }
     return iosurface_host_import_eligible(alloc_size, bytes_per_row, base_addr);
 }
 
-/* Planar IOSurface host_import fallback: allows importing a page-aligned surf_base
- * (full alloc_size) with a 256B-aligned non-page-aligned plane offset (e.g. NV12/P010 UV plane). */
+/* Planar IOSurface host_import admission: the plane offset is deliberately stricter than the
+ * generic 4-byte bounds check. GFX12 shifts the imported VA by 8 and truncates bits [7:0]. */
 inline bool iosurface_planar_host_import_allowed(IoSurfaceBackingPath plan_path,
                                                  uint64_t alloc_size,
                                                  uint32_t bytes_per_row,
@@ -854,7 +1161,8 @@ inline bool iosurface_planar_host_import_allowed(IoSurfaceBackingPath plan_path,
                                                  uint64_t span,
                                                  size_t *out_plane_offset) {
     if (out_plane_offset) *out_plane_offset = 0u;
-    if (plan_path == IoSurfaceBackingPath::Rejected || bpe == 0u || (bytes_per_row % bpe) != 0u) {
+    if (plan_path != IoSurfaceBackingPath::HostImport || bpe == 0u ||
+        (bytes_per_row % bpe) != 0u) {
         return false;
     }
     if (!iosurface_host_import_eligible(alloc_size, bytes_per_row, surf_base)) {
@@ -866,6 +1174,34 @@ inline bool iosurface_planar_host_import_allowed(IoSurfaceBackingPath plan_path,
         return false;
     }
     if ((off % 256u) != 0u) {
+        return false;
+    }
+    if (out_plane_offset) *out_plane_offset = off;
+    return true;
+}
+
+/* CPU-mirror admission for planar surfaces whose offset is valid for CPU addressing but not for
+ * GFX12 host_import. This path intentionally does not relax iosurface_planar_host_import_allowed. */
+inline bool iosurface_planar_cpu_mirror_allowed(IoSurfaceBackingPath plan_path,
+                                                uint64_t alloc_size,
+                                                uint32_t bytes_per_row,
+                                                uint32_t bpe,
+                                                uintptr_t surf_base,
+                                                uintptr_t plane_base,
+                                                uint64_t span,
+                                                size_t *out_plane_offset) {
+    if (out_plane_offset) *out_plane_offset = 0u;
+    if (plan_path != IoSurfaceBackingPath::CpuMirror || bpe == 0u ||
+        (bytes_per_row % bpe) != 0u || surf_base == 0u ||
+        (surf_base % kPageBytes) != 0u || alloc_size == 0ull ||
+        alloc_size > kMaxHostImportSpanBytes) {
+        return false;
+    }
+    size_t off = 0u;
+    if (!iosurface_locked_plane_bounds_ok(surf_base, plane_base, span, alloc_size, &off)) {
+        return false;
+    }
+    if ((off & 3u) != 0u) {
         return false;
     }
     if (out_plane_offset) *out_plane_offset = off;

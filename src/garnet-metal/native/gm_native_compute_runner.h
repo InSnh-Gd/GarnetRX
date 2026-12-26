@@ -153,6 +153,8 @@ struct NativeCompiledKernel {
     bool        uses_simdgroup_32 = false;
     bool        uses_grid_tiles = false;
     bool        is_partial_variant = false;
+    bool        folded_indirect_grid = false;
+    std::shared_ptr<const NativeCompiledKernel> software_partial_variant;
     std::shared_ptr<const NativeKernelBindings> bindings; /* null for driver-internal kernels */
     std::string disasm;
 };
@@ -174,8 +176,14 @@ struct NativeDispatchSpec {
     uint32_t dispatch_threads[3] = {0u, 0u, 0u}; /* Caller thread dimensions when enabled */
     bool     uses_grid_tiles = false;
     bool     ordered = false;                    /* Clear ORDER_MODE for cross-WG spin passes */
+    bool     concurrent = false;                 /* Suppress automatic inter-dispatch hazards */
     bool     barrier_before = false;             /* Earlier dispatches of the IB finish first, tracked or not */
     bool     is_indirect = false;
+    bool     fold_indirect_grid = false;
+    const NativeCompiledKernel *folded_kernel = nullptr;
+    /* GPU fold pre-pass output: [total_x, 1, 1] indirect args.  Zero means
+     * the pre-pass was not wired and the submit must fail closed. */
+    uint64_t folded_indirect_args_va = 0;
     uint64_t indirect_args_va = 0;
     uint64_t indirect_args_bo_id = 0;
     uint64_t indirect_args_offset = 0;
@@ -186,10 +194,13 @@ struct NativeDispatchSpec {
     uint32_t raw_user_data[16] = {};
     uint32_t raw_num_user_sgprs = 0u;
     std::vector<uint64_t> buffer_vas;            /* [[buffer(0..N-1)]]; 0 => zero-page BO */
+    std::vector<uint32_t> buffer_lengths;        /* optional lengths for buffer-size queries */
     std::vector<uint32_t> buffer_access_flags;   /* Empty => conservative READ|WRITE */
     std::vector<gm_native_bo_access_t> buffer_ranges; /* Optional range-accurate BO accesses */
     NativeAddressCheckInput address_check;       /* Labelled dispatches are checked before submission */
 };
+
+inline constexpr uint32_t kNativeConcurrentDispatchMarker = 0x80000000u;
 
 /*
  * 16-entry fixed-storage LRU cache for compute stage tables inside an IB.
@@ -335,7 +346,9 @@ struct NativeSubmitResult {
     bool     ok = false;
     bool     used_umq = false;
     bool     is_sdma = false;
+    int      sdma_errno = 0; /* raw SDMA submit errno on failure (Compute fallback gate) */
     bool     completed = false; /* already retired; there is no ticket to wait for */
+    bool     retirement_unconfirmed = false; /* timed out; ring slot is quarantined */
     uint64_t seqno = 0;
     uint32_t ib_ring_slot = 0u;
     uint32_t ib_dwords = 0;
@@ -366,13 +379,19 @@ static inline bool gm_native_runner_plan_dispatch_threads(
     bool partial_tg_enabled,
     bool has_partial_kernel,
     gm_native_dispatch_threads_plan_t *out) {
+    /* Use a partial variant only when it is enabled and compiled.  Without one,
+     * ragged dispatches must use exact decomposition rather than over-launching
+     * the plain kernel (or failing before reaching that safe fallback). */
+    const bool request_partial_variant = partial_tg_enabled && has_partial_kernel;
     if (!gm_native_plan_dispatch_threads(threads, nom_local, uses_grid_tiles,
-                                         partial_tg_enabled, out)) {
+                                         request_partial_variant, out)) {
         return false;
     }
-    if (out->uses_partial_variant && !has_partial_kernel) {
-        return gm_native_plan_dispatch_threads(threads, nom_local, false, false, out);
-    }
+    /* With the partial-threadgroups feature disabled there is no safe runtime
+     * fallback unless a compiled partial kernel is available to select. */
+    if (!partial_tg_enabled && !has_partial_kernel &&
+        out->mode == GM_NATIVE_DT_DECOMPOSED)
+        return false;
     if (out->mode == GM_NATIVE_DT_PARTIAL_VARIANT && out->uses_grid_tiles) {
         uint64_t total = threads[0];
         if (total > UINT64_MAX / threads[1])
@@ -603,7 +622,9 @@ public:
                                 const std::vector<std::string> *linked_function_names = nullptr,
                                 const std::vector<NativeExternalLinkedTarget> *external_linked_targets = nullptr,
                                 bool enable_rt_sidecar = false,
-                                const std::unordered_map<std::string, std::vector<std::string>> *linked_function_groups = nullptr);
+                                const std::unordered_map<std::string, std::vector<std::string>> *linked_function_groups = nullptr,
+                                bool fold_indirect_grid = false,
+                                bool build_partial_variant = true);
 
     /* Compile a pure-native GFX12 Wave32 16x16x16 WMMA GEMM kernel directly from
      * NativeMetal-AMD gm_meta_build_mlx_gemm_wmma_nir (zero SPIR-V, zero m2v). */
@@ -676,6 +697,8 @@ public:
     uint64_t completed_sdma_seq() const;
     bool is_seq_retired(uint64_t seqno) const;
     bool is_sdma_seq_retired(uint64_t seqno) const;
+    /* Live kext/DRM capability: SDMA batches accept GPU timeline waits/signals. */
+    bool has_sdma_timeline() const;
     bool has_timeline_ro_page() const;
     const NativeTimelineRoPage *timeline_ro_page() const;
     const NativeTimelineBackendOps &timeline_backend() const;
@@ -708,7 +731,9 @@ public:
                                        uint64_t timeout_ns = 5000000000ull);
     NativeSubmitResult run_sdma_copies_async(const std::vector<NativeSdmaCopySpec> &copies,
                                              uint64_t timeout_ns,
-                                             uint64_t &out_seq);
+                                             uint64_t &out_seq,
+                                             const std::vector<NativeTimelineSubmitWait> &waits = {},
+                                             const std::vector<NativeTimelineSubmitSignal> &signals = {});
 
     NativeSubmitResult run_sdma_tiled_sub_window(const hybrid::TiledSdmaPacket &plan,
                                                  uint64_t timeout_ns = 5000000000ull);
@@ -730,7 +755,9 @@ public:
                                             uint64_t timeout_ns = 5000000000ull);
     NativeSubmitResult run_sdma_const_fills_async(const std::vector<NativeSdmaFillSpec> &fills,
                                                   uint64_t timeout_ns,
-                                                  uint64_t &out_seq);
+                                                  uint64_t &out_seq,
+                                                  const std::vector<NativeTimelineSubmitWait> &waits = {},
+                                                  const std::vector<NativeTimelineSubmitSignal> &signals = {});
     /* Execute 32-bit constant buffer fills via Compute meta_buffer_fill without leasing an
      * OS-wide SDMA user-ring slot (used for BO zeroing, HiZ init, and sparse page clears). */
     NativeSubmitResult run_compute_const_fills(const std::vector<NativeSdmaFillSpec> &fills,
@@ -766,10 +793,14 @@ private:
     NativeSubmitResult submit_sdma_copies(const std::vector<NativeSdmaCopySpec> &copies,
                                           const hybrid::TiledSdmaPacket *tiled,
                                           uint64_t timeout_ns, uint64_t *async_seq,
-                                          const hybrid::LinearSdmaPacket *linear = nullptr);
+                                          const hybrid::LinearSdmaPacket *linear = nullptr,
+                                          const std::vector<NativeTimelineSubmitWait> &waits = {},
+                                          const std::vector<NativeTimelineSubmitSignal> &signals = {});
     NativeSubmitResult submit_sdma_const_fills(const std::vector<NativeSdmaFillSpec> &fills,
                                                uint64_t timeout_ns,
-                                               uint64_t *async_seq);
+                                               uint64_t *async_seq,
+                                               const std::vector<NativeTimelineSubmitWait> &waits = {},
+                                               const std::vector<NativeTimelineSubmitSignal> &signals = {});
     struct Impl;
     Impl *impl_ = nullptr;
 
@@ -825,10 +856,14 @@ private:
     const NativeCompiledKernel *ensure_internal_meta_fill(std::string &out_error);
     NativeSubmitResult run_compute_buffer_copies(const std::vector<NativeSdmaCopySpec> &copies,
                                                  uint64_t timeout_ns,
-                                                 uint64_t *async_seq);
+                                                 uint64_t *async_seq,
+                                                 const std::vector<NativeTimelineSubmitWait> &waits = {},
+                                                 const std::vector<NativeTimelineSubmitSignal> &signals = {});
     NativeSubmitResult run_compute_buffer_fills(const std::vector<NativeSdmaFillSpec> &fills,
                                                 uint64_t timeout_ns,
-                                                uint64_t *async_seq);
+                                                uint64_t *async_seq,
+                                                const std::vector<NativeTimelineSubmitWait> &waits = {},
+                                                const std::vector<NativeTimelineSubmitSignal> &signals = {});
     bool alloc_internal_bo(uint64_t size_bytes,
                            uint32_t heap_domain,
                            uint64_t vm_flags,

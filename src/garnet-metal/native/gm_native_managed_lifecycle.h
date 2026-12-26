@@ -4,12 +4,13 @@
  *
  * gm_native_managed_lifecycle.h - Pure-native MTLStorageModeManaged dual-copy
  * lifecycle state machine: GTT shadow + Private VRAM promotion/demotion,
- * 85%/70% VRAM hysteresis, dirty bounding-box coalescing, and 6 BDA-pin sites.
+ * 85%/70% VRAM hysteresis, disjoint dirty-range coalescing, and 6 BDA-pin sites.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_MANAGED_LIFECYCLE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_MANAGED_LIFECYCLE_H
 
 #include <cstdint>
+#include <array>
 
 namespace gm::native {
 
@@ -20,6 +21,7 @@ inline constexpr uint32_t    kManagedVramDemoteHighPct   = 85u;
 inline constexpr uint32_t    kManagedVramDemoteLowPct    = 70u;
 inline constexpr uint32_t    kManagedAdaptivePromoteReads = 2u;
 inline constexpr uint32_t    kManagedStreamDirtyThreshold = 4u;
+inline constexpr uint32_t    kManagedMaxDirtyRanges       = 16u;
 
 /* Default-ON gate for pure-native Managed dual-copy:
  * - Enabled by default for non-WindowServer processes (opt-out via GARNET_NATIVE_MANAGED_DUALCOPY=0).
@@ -64,14 +66,19 @@ struct ManagedVramHysteresis {
 };
 
 struct NativeManagedBufferState {
+    struct DirtyRange {
+        uint64_t offset = 0ull;
+        uint64_t length = 0ull;
+    };
+
     uint64_t logical_length            = 0ull;
     uint64_t shadow_gpu_va             = 0ull;
     uint64_t vram_gpu_va               = 0ull;
     uint32_t bda_pin_mask              = 0u;
     uint32_t consecutive_dirty_uploads = 0u;
     uint32_t gpu_read_count            = 0u;
-    uint64_t dirty_start               = 0ull;
-    uint64_t dirty_end                 = 0ull;
+    std::array<DirtyRange, kManagedMaxDirtyRanges> dirty_ranges = {};
+    uint32_t dirty_range_count         = 0u;
     bool     dual_copy_enabled         = false;
     bool     full_bar                  = false;
     bool     vram_resident             = false;
@@ -98,14 +105,16 @@ struct NativeManagedBufferState {
     /* Lock active_gpu_va() forever at one of the 6 BDA-pin sites. */
     void pin_bda(BdaPinSite site);
 
-    /* Coalesce [offset, offset + length) into the CPU dirty bounding box. */
+    /* Insert [offset, offset + length) into the sorted coalesced dirty ranges. */
     void record_cpu_dirty_range(uint64_t offset, uint64_t length);
 
-    /* Consume pending CPU->VRAM upload span before GPU submission. */
-    bool consume_upload_span(uint64_t &out_offset, uint64_t &out_length);
+    /* Consume pending CPU->VRAM upload ranges before GPU submission. */
+    bool consume_upload_ranges(DirtyRange *out_ranges,
+                               uint32_t out_capacity,
+                               uint32_t &out_count);
 
-    /* Restore a consumed upload span if SDMA upload fails (does not bump streaming counter). */
-    void restore_upload_span(uint64_t offset, uint64_t length);
+    /* Restore consumed upload ranges if SDMA upload fails (does not bump streaming counter). */
+    void restore_upload_ranges(const DirtyRange *ranges, uint32_t range_count);
 
     /* Record completed CPU->VRAM upload so next GFX/Compute consumer invalidates GL2/L0. */
     void mark_upload_completed() { needs_gl2_inv = true; }

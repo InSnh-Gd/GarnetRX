@@ -20,14 +20,23 @@
 #include "gm_native_render_arena.h"
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <vector>
 
 @class GarnetNativeIndirectCommandBuffer;
 
 namespace gm::native::mtl {
 struct RenderIcbExec;
-}
+struct OcclusionQueryScratch {
+    std::vector<OcclusionQueryRecord> queries;
+    enum radeon_family family = CHIP_GFX1200;
+    uint32_t rbCount = 0u;
+    uint64_t va = 0ull;
+};
+} // namespace gm::native::mtl
 
 namespace gm::native::render_detail {
 
@@ -67,6 +76,18 @@ struct RecordedResolve {
     NSUInteger slice = 0;
     NSUInteger filter = 0; /* MTLMultisampleDepthResolveFilter / StencilResolveFilter */
     bool yInvert = false;
+};
+inline bool render_pass_resolve_is_active(const RecordedResolve &resolve,
+                                          MTLStoreAction storeAction) {
+    return resolve.texture != nil &&
+           (storeAction == MTLStoreActionMultisampleResolve ||
+            storeAction == MTLStoreActionStoreAndMultisampleResolve);
+}
+
+struct RenderPassResolveSource {
+    uint32_t target = 0u;
+    uint32_t layer = 0u;
+    GarnetNativeTexture *view = nil;
 };
 
 /* Turns MTLDrawPatchIndirectArguments into hardware draw arguments ahead of the pass. */
@@ -172,6 +193,202 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
         batchSpec.signals.clear();
     }
 };
+
+} // namespace gm::native::render_detail
+
+namespace gm::native::render_detail {
+
+using RenderPassArenaLease =
+    gm::native::AsyncRenderArenaLease<gm::native::NativeBo>;
+
+struct RenderPassCoalesceBlock;
+
+/* Coalescing eligibility and dependency data for one recorded pass. */
+struct RenderPassCoalesceMeta {
+    bool hasTaskDraws = false;
+    bool hasPatchPrepasses = false;
+    bool hasSeparateResolves = false; /* depth, stencil, integer-format or y-inverted resolves */
+    bool hasMidPassFences = false;
+    bool hasFenceBoundary = false;    /* mid-pass / boundary fence wait or update */
+    bool hasPerPassTimestamps = false;
+    bool hasOcclusionQueries = false;
+    bool hasSparseIcb = false;
+    bool writesIoAccelVram = false;
+    uint32_t drawCount = 0u;
+    uint32_t subpassCountEstimate = 1u;
+    std::vector<GarnetNativeTexture *> writtenTextures;
+    std::vector<GarnetNativeTexture *> readTextures;
+    std::vector<uint64_t> writtenIoSurfaceKeys;
+    std::vector<uint64_t> readIoSurfaceKeys;
+
+    bool can_coalesce() const;
+    bool has_io_surface_read(uint64_t aliasKey) const;
+    bool has_io_surface_write(uint64_t aliasKey) const;
+    bool has_raw_or_waw_hazard_with(const RenderPassCoalesceMeta &next) const;
+    /* True when the two passes touch different wrappers of the same IOSurface
+     * plane (cross-wrapper RAW/WAR/WAW alias hazard must break coalescing). */
+    bool has_cross_wrapper_alias_hazard_with(const RenderPassCoalesceMeta &next) const;
+};
+
+/* Encoder state needed after the Objective-C encoder has ended. */
+struct RenderPassEncoderSnapshot {
+    __unsafe_unretained GarnetNativeCommandBuffer *cmdBuf = nil;
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
+    std::shared_ptr<RenderEncoderPools> pools;
+    uint64_t logVA = 0ull;
+    uint32_t targetW = 0u;
+    uint32_t targetH = 0u;
+    uint32_t targetSamples = 0u;
+    uint32_t rtArrayLen = 0u;
+    uint32_t resolveLayers = 1u;
+    gm_native_gfx_sample_positions_t samplePositions{};
+    bool areaLimited = false;
+    std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> colors{};
+    GarnetNativeTexture *depthTex = nil;
+    uint32_t depthSlice = 0u;
+    uint32_t depthLevel = 0u;
+    uint32_t stencilLevel = 0u;
+    MTLLoadAction depthLoad = MTLLoadActionDontCare;
+    MTLStoreAction depthStore = MTLStoreActionDontCare;
+    double clearDepth = 0.0;
+    GarnetNativeTexture *stencilTex = nil;
+    uint32_t stencilSlice = 0u;
+    MTLLoadAction stencilLoad = MTLLoadActionDontCare;
+    MTLStoreAction stencilStore = MTLStoreActionDontCare;
+    uint32_t clearStencil = 0u;
+    std::vector<gm::native::mtl::PassSampleRequest> startSamples;
+    std::vector<gm::native::mtl::PassSampleRequest> endSamples;
+    std::vector<gm::native::mtl::OcclusionQueryRecord> occQueries;
+    std::vector<RenderPassResolveSource> resolveSources;
+    std::array<bool, gm::native::mtl::kGfx12MaxColorTargets> colorResolveYInvert{};
+    RecordedResolve depthResolve;
+    RecordedResolve stencilResolve;
+};
+
+enum class RenderPassSyncState : uint8_t {
+    None = 0u,
+    Preparing = 1u,
+    Ready = 2u,
+    Failed = 3u,
+};
+
+struct RenderPassCoalesceGroup;
+
+/* Deferred capability retained by the command buffer after the encoder ends.
+ * Preparation synchronizes the pass outside gfxMutex; appending adds its
+ * subpasses to a caller-owned batch under gfxMutex. */
+struct RenderPassPrepareBlock {
+    RenderPassCoalesceMeta meta;
+    std::shared_ptr<RenderPassEncoderSnapshot> encoder;
+    std::shared_ptr<gm::native::mtl::OcclusionQueryScratch> occlusion;
+    std::function<NSError * _Nullable(RenderPassCoalesceBlock &)> prepare;
+    std::function<NSError * _Nullable(RenderPassCoalesceBlock &,
+                                      gm::native::NativeGfxRenderPassSpec &)> append;
+};
+
+struct RenderPassRetireState {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
+    std::vector<std::shared_ptr<RenderPassArenaLease>> leases;
+    std::vector<GarnetNativeTexture *> ioSurfaceWrites;
+    std::vector<GarnetNativeTexture *> repitchedWrites;
+};
+
+struct RenderPassCoalesceBlock {
+    RenderPassPrepareBlock capability;
+    RenderPassCoalesceGroup *group = nullptr;
+    std::shared_ptr<RenderPassEncoderSnapshot> encoder;
+    uint32_t blockId = 0u;
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
+    std::shared_ptr<RenderEncoderPools> pools;
+    RenderPassCoalesceMeta meta;
+    gm::native::mtl::RenderPassSubmitCtx submitCtx;
+    std::vector<gm::native::NativeTimelineSubmitWait> ioSurfaceWaits;
+    std::shared_ptr<RenderPassArenaLease> lease;
+    std::shared_ptr<gm::native::mtl::OcclusionQueryScratch> occlusion;
+    std::vector<gm::native::mtl::PassSampleRequest> allSamples;
+    std::vector<GarnetNativeTexture *> ioSurfaceWrites;
+    std::vector<GarnetNativeTexture *> repitchedWrites;
+    std::vector<id> retainedObjects;
+    std::vector<RenderPassResolveSource> resolveSources;
+    std::array<GmColorAttachmentFormat, gm::native::mtl::kGfx12MaxColorTargets> clearColorFmts = {};
+    uint32_t gpuClearColorMask = 0u;
+    enum radeon_family gfxFamily = CHIP_GFX1200;
+    uint32_t firstDrawIdx = 0u;
+    uint32_t maxAmpLayerOff = 0u;
+    uint32_t mainSubpassIndex = UINT32_MAX;
+    bool ioWritesAdopted = false;
+    bool needGpuDepthClear = false;
+    bool needGpuStencilClear = false;
+    bool hizInitAllowed = false;
+    bool hasRealDraw = false;
+    bool anyAmpLayerOffset = false;
+    bool ioAccelNeedsGl2Inv = false;
+    bool empty = false;
+    bool prepared = false;
+    bool subpassesAppended = false;
+    RenderPassSyncState syncState = RenderPassSyncState::None;
+};
+
+struct RenderPassCoalesceGroup {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
+    std::shared_ptr<RenderPassRetireState> retire;
+    gm::native::mtl::RenderPassSubmitCtx sharedCtx;
+    gm::native::mtl::RenderPassSubmitOut submitOut;
+    std::vector<std::unique_ptr<RenderPassCoalesceBlock>> blocks;
+    std::vector<std::shared_ptr<RenderEncoderPools>> pools;
+    std::vector<gm::native::NativeTimelineSubmitWait> ioSurfaceWaits;
+    std::vector<GarnetNativeTexture *> ioSurfaceWrites;
+    std::vector<GarnetNativeTexture *> repitchedWrites;
+    std::atomic<bool> ioAccelNeedsGl2Inv{false};
+    bool hasTaskDraws = false;
+    bool writesIoAccelVram = false;
+    bool retired = false;
+    uint32_t requiredScratchBytesPerWave = 0u;
+    uint32_t requiredTaskScratchBytesPerWave = 0u;
+    uint64_t logVA = 0ull;
+
+    /* Registers one prepared capability; the returned block is used by both helpers. */
+    RenderPassCoalesceBlock &add_block(const RenderPassPrepareBlock &prepareBlock);
+    RenderPassCoalesceBlock *find_block(uint32_t blockId);
+    bool has_io_surface_write(GarnetNativeTexture *texture) const;
+    bool has_repitched_write(GarnetNativeTexture *texture) const;
+    void adopt_io_surface_writes(RenderPassCoalesceBlock &block);
+    void publish_io_surface_writes(bool confirmed);
+    void abandon_io_surface_writes();
+    /* Drops group state after group.submitOut has been copied. */
+    void clear();
+};
+
+/* Preparation: run without holding core.gfxMutex. Performs IOSurface synchronization,
+ * Managed uploads, fence waits, and clear setup. On error, call render_coalesce_abandon. */
+NSError * _Nullable render_coalesce_prepare_block(RenderPassCoalesceGroup &group,
+                                                  RenderPassCoalesceBlock &block);
+/* Appending: caller holds core.gfxMutex. Appends clear, stencil, main-draw and
+ * MSAA-resolve subpasses to batchSpec. On error, call render_coalesce_abandon_locked. */
+NSError * _Nullable render_coalesce_append_block(RenderPassCoalesceGroup &group,
+                                                 RenderPassCoalesceBlock &block,
+                                                 gm::native::NativeGfxRenderPassSpec &batchSpec);
+/* Submission: caller holds core.gfxMutex. Copies retained objects and
+ * post_retire_block into group.submitOut, recycles encoder pools, and consumes
+ * batchSpec and all prepared blocks. */
+NSError * _Nullable render_coalesce_submit_group(RenderPassCoalesceGroup &group,
+                                                 gm::native::NativeGfxRenderPassSpec &batchSpec);
+/* Single-pass convenience path using the same prepare/append/submit helpers. */
+NSError * _Nullable render_coalesce_run_single(const RenderPassPrepareBlock &prepareBlock,
+                                               const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
+                                               gm::native::mtl::RenderPassSubmitOut &submitOut);
+/* Releases every lease, pending IOSurface write and cached encoder pool. */
+void render_coalesce_abandon(RenderPassCoalesceGroup &group,
+                             gm::native::NativeGfxRenderPassSpec *batchSpec = nullptr);
+/* Same cleanup when the caller already holds gfxMutex. */
+void render_coalesce_abandon_locked(RenderPassCoalesceGroup &group,
+                                    gm::native::NativeGfxRenderPassSpec *batchSpec = nullptr);
+
+NSError * _Nullable begin_render_occlusion(
+    GarnetNativeCommandBuffer * _Nonnull cmd,
+    gm::native::mtl::GarnetDeviceCore &core,
+    std::vector<gm::native::mtl::OcclusionQueryRecord> queries,
+    std::shared_ptr<gm::native::mtl::OcclusionQueryScratch> &out);
 
 } // namespace gm::native::render_detail
 
@@ -311,6 +528,11 @@ using gm::native::render_detail::StageBindSlot;
 @interface GarnetNativeRenderCommandEncoder (PatchPrepass)
 /* Encodes the queued compute prepasses; the render pass itself is appended afterwards. */
 - (void)gmEncodePatchPrepasses;
+@end
+
+@interface GarnetNativeRenderCommandEncoder (Subpass)
+/* Captures the recorded pass as a deferred prepare/append capability. */
+- (gm::native::render_detail::RenderPassPrepareBlock)gmRenderPassPrepareBlock;
 @end
 
 namespace gm::native::render_detail {

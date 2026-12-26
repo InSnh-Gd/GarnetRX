@@ -191,6 +191,25 @@ int test_linear_layout_region_cpu_roundtrip() {
     CHECK(copy_texture_region_cpu(backing.data(), layout, desc, vr, dst.data(), false, err) == MtlStatus::Ok);
     CHECK(src == dst);
 
+    /* Zero pitches default to tight row/image packing, including 3D regions. */
+    reg.bytes_per_row = 0u;
+    reg.bytes_per_image = 0u;
+    CHECK(validate_texture_region(desc, reg, false, vr, err) == MtlStatus::Ok &&
+          vr.src_row_stride == vr.row_copy_bytes &&
+          vr.src_image_stride == vr.row_copy_bytes * vr.row_count);
+    TexDescInput in3d;
+    in3d.texture_type = static_cast<uint64_t>(MtlTextureType::Tex3D);
+    in3d.width = 32u; in3d.height = 16u; in3d.depth = 8u; in3d.storage_mode = static_cast<uint64_t>(MtlStorageMode::Shared);
+    ValidatedTexDesc desc3d;
+    CHECK(validate_texture_desc(in3d, 0u, desc3d, err) == MtlStatus::Ok);
+    TexRegionInput reg3d{};
+    reg3d.width = 8u; reg3d.height = 4u; reg3d.depth = 3u;
+    TiledCpuTransferPlan tiled3d{};
+    CHECK(plan_tiled_texture_cpu_transfer(desc3d, reg3d, true, false, false, tiled3d, err) ==
+          MtlStatus::Ok && tiled3d.region.depth == 3u &&
+          tiled3d.bounce_bytes == static_cast<uint64_t>(tiled3d.bounce_row_pitch) *
+                                  tiled3d.region.row_count * 3u);
+
     /* OOB region & short bytesPerRow rejected */
     reg.origin_x = 12;
     CHECK(validate_texture_region(desc, reg, false, vr, err) == MtlStatus::OutOfBounds);
@@ -418,6 +437,34 @@ int test_render_pipeline_pass_viewport_draw_and_rsrc() {
     return 0;
 }
 
+int test_dual_source_mrt_contract() {
+    ++g_tests_run;
+    RenderPipelineDescInput rpd;
+    rpd.has_vertex_function = true;
+    rpd.vertex_function_type = static_cast<uint64_t>(MtlFunctionType::Vertex);
+    rpd.has_fragment_function = true;
+    rpd.fragment_function_type = static_cast<uint64_t>(MtlFunctionType::Fragment);
+    rpd.color_count = 2u;
+    rpd.colors[0].pixel_format = 80u;
+    rpd.colors[0].blend_enable = true;
+    rpd.colors[0].src_rgb = static_cast<uint64_t>(MtlBlendFactor::Source1Color);
+    rpd.colors[0].dst_rgb = static_cast<uint64_t>(MtlBlendFactor::OneMinusSource1Color);
+    rpd.colors[1].pixel_format = 70u;
+    gm_native_gfx_blend_state_t blends[kGfx12MaxColorTargets];
+    std::string err;
+    CHECK(validate_render_pipeline_desc(rpd, blends, err) == MtlStatus::InvalidArgument);
+
+    rpd.colors[1] = {};
+    CHECK(validate_render_pipeline_desc(rpd, blends, err) == MtlStatus::Ok);
+    rpd.colors[1].pixel_format = 70u;
+    rpd.colors[0].src_rgb = static_cast<uint64_t>(MtlBlendFactor::One);
+    rpd.colors[0].dst_rgb = static_cast<uint64_t>(MtlBlendFactor::Zero);
+    rpd.colors[1].blend_enable = true;
+    rpd.colors[1].src_rgb = static_cast<uint64_t>(MtlBlendFactor::Source1Alpha);
+    CHECK(validate_render_pipeline_desc(rpd, blends, err) == MtlStatus::InvalidArgument);
+    return 0;
+}
+
 int test_texture_blit_validation() {
     ++g_tests_run;
     TexDescInput in;
@@ -632,7 +679,7 @@ static int test_gfx_extensions_dualsrc_mrt_and_viewport_bounds() {
     uint8_t op = 0u;
     CHECK(!mtl_blend_op_to_native(999u, op));
 
-    /* 3. MRT 8-target pipeline with mixed BGRA8 + RGB10A2 + RGBA16F succeeds; bad format fails. */
+    /* 3. MRT1+ is rejected while MRT0 dual-source blending is active. */
     RenderPipelineDescInput rpd{};
     rpd.has_vertex_function = true;
     rpd.vertex_function_type = 1ull;   /* MTLFunctionTypeVertex */
@@ -648,6 +695,9 @@ static int test_gfx_extensions_dualsrc_mrt_and_viewport_bounds() {
     }
     gm_native_gfx_blend_state_t blends[kGfx12MaxColorTargets] = {};
     std::string err;
+    CHECK(validate_render_pipeline_desc(rpd, blends, err) == MtlStatus::InvalidArgument);
+    for (uint32_t i = 1u; i < kGfx12MaxColorTargets; ++i)
+        rpd.colors[i].pixel_format = 0u;
     CHECK(validate_render_pipeline_desc(rpd, blends, err) == MtlStatus::Ok);
     rpd.colors[7].pixel_format = 99999u;
     CHECK(validate_render_pipeline_desc(rpd, blends, err) != MtlStatus::Ok);
@@ -854,6 +904,7 @@ int main() {
     rc |= test_sampler_and_depth_stencil_encoding();
     rc |= test_memory_limits();
     rc |= test_render_pipeline_pass_viewport_draw_and_rsrc();
+    rc |= test_dual_source_mrt_contract();
     rc |= test_texture_blit_validation();
     rc |= test_vertex_format_table();
     rc |= test_clear_color_all_formats_and_edges();

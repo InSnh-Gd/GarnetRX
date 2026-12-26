@@ -83,6 +83,237 @@ void wc_copy_span_movntdqa(uint8_t *dst, const uint8_t *src, size_t len) {
 
 } // namespace
 
+/* ---- Bounded shared host_import resource cache ---- */
+
+NativeHostImportEntry::~NativeHostImportEntry() {
+    if (buffer.gpu_va != 0ull || buffer.bo_opaque != nullptr) {
+        if (retire_callback) retire_callback(buffer);
+        else buffer = {};
+    }
+    if (surface_ref && surface_release) {
+        surface_release(surface_ref);
+        surface_ref = nullptr;
+    }
+}
+
+NativeHostImportCache::NativeHostImportCache(uint64_t cap_bytes, bool enabled)
+    : cap_bytes_(cap_bytes), enabled_(enabled) {}
+
+void NativeHostImportCache::set_cap_bytes(uint64_t cap_bytes) {
+    std::vector<std::shared_ptr<NativeHostImportEntry>> dead;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        cap_bytes_ = cap_bytes;
+        detach_idle_until_locked(cap_bytes_, dead);
+    }
+    dead.clear();
+}
+
+uint64_t NativeHostImportCache::cap_bytes() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return cap_bytes_;
+}
+
+bool NativeHostImportCache::enabled() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return enabled_;
+}
+
+void NativeHostImportCache::set_enabled(bool enabled) {
+    if (enabled) {
+        std::lock_guard<std::mutex> lock(mu_);
+        enabled_ = true;
+        return;
+    }
+    std::vector<std::shared_ptr<NativeHostImportEntry>> dead;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        enabled_ = false;
+        dead.swap(entries_);
+        used_bytes_ = 0ull;
+    }
+    dead.clear();
+}
+
+void NativeHostImportCache::clear() {
+    std::vector<std::shared_ptr<NativeHostImportEntry>> dead;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        dead.swap(entries_);
+        used_bytes_ = 0ull;
+    }
+    dead.clear();
+}
+
+std::shared_ptr<NativeHostImportEntry> NativeHostImportCache::lookup(
+    const NativeHostImportCacheKey &key, uint64_t lru_epoch) {
+    std::vector<std::shared_ptr<NativeHostImportEntry>> dead;
+    std::shared_ptr<NativeHostImportEntry> result;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        invalidate_mismatched_locked(key, dead);
+        if (enabled_ && valid_key(key, 1ull)) {
+            for (const auto &entry : entries_) {
+                if (entry && entry->key == key) {
+                    entry->lru_epoch = lru_epoch;
+                    result = entry;
+                    break;
+                }
+            }
+        }
+    }
+    dead.clear();
+    return result;
+}
+
+std::shared_ptr<NativeHostImportEntry> NativeHostImportCache::insert(
+    const NativeHostImportCacheKey &key,
+    const std::shared_ptr<NativeHostImportEntry> &entry,
+    uint64_t lru_epoch) {
+    if (!entry)
+        return {};
+    const uint64_t byte_size = entry->byte_size ? entry->byte_size : entry->buffer.size;
+    std::vector<std::shared_ptr<NativeHostImportEntry>> dead;
+    std::shared_ptr<NativeHostImportEntry> result;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        invalidate_mismatched_locked(key, dead);
+        if (!enabled_ || !entry->cacheable_surface || !valid_key(key, byte_size) ||
+            byte_size > cap_bytes_) {
+            /* Mismatched recycled-id entries were still removed above. */
+        } else {
+            for (const auto &old : entries_) {
+                if (old && old->key == key) {
+                    old->lru_epoch = lru_epoch;
+                    result = old;
+                    break;
+                }
+            }
+            if (!result) {
+                const uint64_t target = cap_bytes_ - byte_size;
+                detach_idle_until_locked(target, dead);
+                if (used_bytes_ <= cap_bytes_ && byte_size <= cap_bytes_ - used_bytes_) {
+                    entry->key = key;
+                    entry->byte_size = byte_size;
+                    entry->lru_epoch = lru_epoch;
+                    entries_.push_back(entry);
+                    used_bytes_ += byte_size;
+                    result = entry;
+                }
+            }
+        }
+    }
+    dead.clear();
+    return result;
+}
+
+size_t NativeHostImportCache::evict_idle(uint64_t target_bytes) {
+    std::vector<std::shared_ptr<NativeHostImportEntry>> dead;
+    size_t evicted = 0u;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        while (used_bytes_ > target_bytes) {
+            auto victim = oldest_idle_locked();
+            if (victim == entries_.end())
+                break;
+            used_bytes_ -= std::min<uint64_t>(used_bytes_, (*victim)->byte_size);
+            dead.push_back(std::move(*victim));
+            entries_.erase(victim);
+            ++evicted;
+        }
+    }
+    dead.clear();
+    return evicted;
+}
+
+size_t NativeHostImportCache::flush_idle() {
+    return evict_idle(0ull);
+}
+
+void NativeHostImportCache::invalidate(uint32_t iosurface_id) {
+    std::vector<std::shared_ptr<NativeHostImportEntry>> dead;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (*it && (*it)->key.iosurface_id == iosurface_id) {
+                used_bytes_ -= std::min<uint64_t>(used_bytes_, (*it)->byte_size);
+                dead.push_back(std::move(*it));
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    dead.clear();
+}
+
+uint64_t NativeHostImportCache::used_bytes() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return used_bytes_;
+}
+
+size_t NativeHostImportCache::active_count() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return entries_.size();
+}
+
+bool NativeHostImportCache::valid_key(const NativeHostImportCacheKey &key,
+                                      uint64_t byte_size) {
+    if (key.iosurface_id == 0u || key.surf_base == 0u ||
+        (key.surf_base & (kPageBytes - 1u)) != 0u || key.alloc_size == 0ull ||
+        key.alloc_size > kMaxHostImportSpanBytes || key.bytes_per_row == 0u ||
+        key.plane_offset > key.alloc_size || (key.plane_offset & 255ull) != 0ull ||
+        key.width == 0u || key.height == 0u || key.pixel_format == 0u || byte_size == 0ull) {
+        return false;
+    }
+    const uint64_t row_bytes = static_cast<uint64_t>(key.bytes_per_row) * key.height;
+    if (row_bytes / key.height != key.bytes_per_row || row_bytes > key.alloc_size - key.plane_offset)
+        return false;
+    return true;
+}
+
+NativeHostImportCache::EntryIterator NativeHostImportCache::oldest_idle_locked() {
+    EntryIterator victim = entries_.end();
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (!*it || (*it).use_count() != 1u)
+            continue;
+        if (victim == entries_.end() || (*it)->lru_epoch < (*victim)->lru_epoch)
+            victim = it;
+    }
+    return victim;
+}
+
+void NativeHostImportCache::detach_idle_until_locked(
+    uint64_t target_bytes, std::vector<std::shared_ptr<NativeHostImportEntry>> &dead) {
+    while (used_bytes_ > target_bytes) {
+        auto victim = oldest_idle_locked();
+        if (victim == entries_.end())
+            break;
+        used_bytes_ -= std::min<uint64_t>(used_bytes_, (*victim)->byte_size);
+        dead.push_back(std::move(*victim));
+        entries_.erase(victim);
+    }
+}
+
+void NativeHostImportCache::invalidate_mismatched_locked(
+    const NativeHostImportCacheKey &key,
+    std::vector<std::shared_ptr<NativeHostImportEntry>> &dead) {
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        const bool recycled_surface = *it && (*it)->key.iosurface_id == key.iosurface_id &&
+                                      ((*it)->key.surf_base != key.surf_base ||
+                                       (*it)->key.alloc_size != key.alloc_size);
+        const bool recycled_plane = *it && (*it)->key.iosurface_id == key.iosurface_id &&
+                                    (*it)->key.plane == key.plane && !((*it)->key == key);
+        if (recycled_surface || recycled_plane) {
+            used_bytes_ -= std::min<uint64_t>(used_bytes_, (*it)->byte_size);
+            dead.push_back(std::move(*it));
+            it = entries_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 /* ---- DCN 4.01 Format & Tile Geometry ---- */
 
 DcnPipeFormatSpec resolve_dcn_scanout_format(uint32_t fourcc, uint32_t bpe) {
@@ -528,7 +759,9 @@ PlanarYcbcrDescriptor plan_planar_ycbcr_iosurface(const NativeSurfaceContext &su
                                                   uint32_t y_bytes_per_row,
                                                   uint32_t uv_bytes_per_row,
                                                   uint64_t uv_byte_offset,
-                                                  uint64_t alloc_size) {
+                                                  uint64_t alloc_size,
+                                                  uintptr_t surf_base,
+                                                  uintptr_t uv_plane_base) {
     PlanarYcbcrDescriptor out;
     out.fourcc = fourcc;
     out.width = width;
@@ -586,6 +819,32 @@ PlanarYcbcrDescriptor plan_planar_ycbcr_iosurface(const NativeSurfaceContext &su
     const uint64_t req_total = eff_uv_off + uv_bytes;
     if (alloc_size != 0u && req_total > alloc_size) {
         out.error = "YCbCr planes exceed IOSurface alloc_size";
+        return out;
+    }
+
+    /* GFX12 host_import truncates the low 8 VA bits. A 4-byte-valid offset is
+     * therefore a CPU-mirror case, never a host_import admission. */
+    bool actual_plane_bounds_ok = true;
+    if (surf_base != 0u) {
+        actual_plane_bounds_ok = (surf_base % kPageBytes) == 0u;
+        if (actual_plane_bounds_ok && uv_plane_base != 0u) {
+            size_t actual_offset = 0u;
+            actual_plane_bounds_ok = iosurface_locked_plane_bounds_ok(
+                surf_base, uv_plane_base, uv_bytes, alloc_size, &actual_offset) &&
+                actual_offset == eff_uv_off;
+        }
+    }
+    const bool pitch_host_aligned = (eff_y_bpr % 256u) == 0u && (eff_uv_bpr % 256u) == 0u;
+    const bool offset_host_aligned = (eff_uv_off & 255u) == 0u;
+    out.host_import_admitted = pitch_host_aligned && offset_host_aligned &&
+                               actual_plane_bounds_ok;
+    if (out.host_import_admitted) {
+        out.backing_path = IoSurfaceBackingPath::HostImport;
+    } else if ((eff_uv_off & 3u) == 0u) {
+        out.backing_path = IoSurfaceBackingPath::CpuMirror;
+        out.cpu_mirror_fallback = true;
+    } else {
+        out.error = "YCbCr UV plane offset is not 4-byte aligned";
         return out;
     }
 

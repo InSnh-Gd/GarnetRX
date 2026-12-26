@@ -12,6 +12,7 @@
 #import "gm_native_objc_render.h"
 #import "gm_native_objc_shell.h"
 #import "gm_native_objc_tile.h"
+#import "gm_native_objc_dynlib.h"
 
 #if __has_include("garnet_mesa_abi_flags.h")
 #include "garnet_mesa_abi_flags.h"
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -61,6 +63,76 @@ void copy_func_constants(GarnetNativeFunction *fn,
         e.data.assign(b.data, b.data + n);
         out.push_back(std::move(e));
     }
+}
+
+gm::native::Sha256Digest function_digest(GarnetNativeFunction *fn) {
+    gm::native::Sha256 h;
+    h.update_u32(static_cast<uint32_t>(fn.functionType));
+    NSString *name = [fn name];
+    NSString *entry = [fn gmEntryName];
+    h.update_len_str(name ? std::string(name.UTF8String ?: "") : std::string());
+    h.update_len_str(entry ? std::string(entry.UTF8String ?: "") : std::string());
+    NSData *bc = [fn gmBitcodeData];
+    h.update_len_bytes(bc.bytes, bc ? static_cast<size_t>(bc.length) : 0u);
+    std::vector<gm::native::FunctionConstantEntry> constants;
+    copy_func_constants(fn, constants);
+    std::sort(constants.begin(), constants.end(), [](const auto &a, const auto &b) {
+        return a.index < b.index;
+    });
+    h.update_u32(static_cast<uint32_t>(constants.size()));
+    for (const auto &constant : constants) {
+        h.update_u32(constant.index);
+        h.update_u32(constant.type);
+        h.update_len_bytes(constant.data.data(), constant.data.size());
+    }
+    return h.finish();
+}
+
+void append_linked_function_digests(id linked, std::vector<gm::native::Sha256Digest> &out) {
+    if (!linked) return;
+    auto append = [&out](id functions) {
+        for (id obj in functions) {
+            if ([obj isKindOfClass:[GarnetNativeFunction class]]) {
+                out.push_back(function_digest(static_cast<GarnetNativeFunction *>(obj)));
+            }
+        }
+    };
+    append([linked respondsToSelector:@selector(functions)] ? [linked functions] : nil);
+    append([linked respondsToSelector:@selector(privateFunctions)] ? [linked privateFunctions] : nil);
+    append([linked respondsToSelector:@selector(binaryFunctions)] ? [linked binaryFunctions] : nil);
+    NSDictionary *groups = [linked respondsToSelector:@selector(groups)] ? [linked groups] : nil;
+    for (id key in groups) {
+        append(groups[key]);
+    }
+}
+
+void append_preloaded_function_digests(NSArray *libraries,
+                                       std::vector<gm::native::Sha256Digest> &out) {
+    for (id obj in libraries) {
+        if (![obj isKindOfClass:[GarnetNativeDynamicLibrary class]]) continue;
+        auto *library = static_cast<GarnetNativeDynamicLibrary *>(obj);
+        std::set<std::string> symbols([library gmContainer].symbols.begin(),
+                                      [library gmContainer].symbols.end());
+        for (const std::string &symbol : symbols) {
+            std::vector<uint8_t> bitcode;
+            std::string entry;
+            if (![library gmResolveSymbol:[NSString stringWithUTF8String:symbol.c_str()]
+                              outBitcode:bitcode
+                            outEntryName:entry]) {
+                continue;
+            }
+            gm::native::Sha256 h;
+            h.update_len_str(symbol);
+            h.update_len_str(entry);
+            h.update_len_bytes(bitcode.data(), bitcode.size());
+            out.push_back(h.finish());
+        }
+    }
+}
+
+uint64_t descriptor_option_value(id descriptor, SEL selector) {
+    if (!descriptor || ![descriptor respondsToSelector:selector]) return 0u;
+    return static_cast<uint64_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, selector));
 }
 
 } // namespace
@@ -201,6 +273,26 @@ void copy_func_constants(GarnetNativeFunction *fn,
     ki.depth_format = static_cast<uint32_t>(rpd.depthAttachmentPixelFormat);
     ki.stencil_format = static_cast<uint32_t>(rpd.stencilAttachmentPixelFormat);
     ki.max_vertex_amp_count = static_cast<uint32_t>(rpd.maxVertexAmplificationCount);
+    ki.is_rasterization_enabled = rpd.isRasterizationEnabled ? true : false;
+    ki.input_primitive_topology = static_cast<uint32_t>(rpd.inputPrimitiveTopology);
+    ki.max_tessellation_factor = static_cast<uint32_t>(rpd.maxTessellationFactor);
+    ki.tessellation_factor_step = static_cast<uint32_t>(rpd.tessellationFactorStepFunction);
+    ki.tessellation_factor_format = static_cast<uint32_t>(rpd.tessellationFactorFormat);
+    ki.tessellation_winding_order = static_cast<uint32_t>(rpd.tessellationOutputWindingOrder);
+    ki.tessellation_partition_mode = static_cast<uint32_t>(rpd.tessellationPartitionMode);
+    ki.support_icb = rpd.supportIndirectCommandBuffers ? true : false;
+    if ([rpd respondsToSelector:@selector(vertexLinkedFunctions)]) {
+        append_linked_function_digests(rpd.vertexLinkedFunctions, ki.linked_function_digests);
+    }
+    if ([rpd respondsToSelector:@selector(fragmentLinkedFunctions)]) {
+        append_linked_function_digests(rpd.fragmentLinkedFunctions, ki.linked_function_digests);
+    }
+    if ([rpd respondsToSelector:@selector(vertexPreloadedLibraries)]) {
+        append_preloaded_function_digests(rpd.vertexPreloadedLibraries, ki.preloaded_function_digests);
+    }
+    if ([rpd respondsToSelector:@selector(fragmentPreloadedLibraries)]) {
+        append_preloaded_function_digests(rpd.fragmentPreloadedLibraries, ki.preloaded_function_digests);
+    }
 
     for (uint32_t i = 0u; i < gm::native::ba::kMaxColorTargets; ++i) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
@@ -261,6 +353,12 @@ void copy_func_constants(GarnetNativeFunction *fn,
     ki.air_bitcode_size = static_cast<size_t>(bc.length);
     ki.entry_name = entry.UTF8String;
     copy_func_constants(baseFn, ki.func_constants);
+    ki.function_type = static_cast<uint32_t>(baseFn.functionType);
+    if ([fd respondsToSelector:@selector(specializedName)]) {
+        NSString *specialized = [fd performSelector:@selector(specializedName)];
+        if (specialized) ki.specialized_name = specialized.UTF8String ?: "";
+    }
+    ki.descriptor_options = descriptor_option_value(fd, @selector(options));
     ki.env = env;
     outKey = gm::native::ba::compute_archive_function_key(ki);
     return YES;

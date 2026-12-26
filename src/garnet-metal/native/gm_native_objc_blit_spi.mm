@@ -10,6 +10,9 @@
 #import <objc/runtime.h>
 
 #include <algorithm>
+#include <cstring>
+#include <memory>
+#include <vector>
 
 #include "gm_native_blit_pure.h"
 #include "gm_native_icb.h"
@@ -402,13 +405,14 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
     GarnetNativeIndirectCommandBuffer *dst =
         [self gmIcb:destination range:NSMakeRange(destinationIndex, range.length) command:cmd];
     if (!dst || !range.length) return;
+    const bool overlappingSelf = src == dst && gm_native_icb_ranges_overlap(
+        range.location, destinationIndex, range.length);
     if ([src gmSlotStrideBytes] != [dst gmSlotStrideBytes] ||
         [src gmCommandTypes] != [dst gmCommandTypes] ||
         [src gmMaxVertexBufferBindCount] != [dst gmMaxVertexBufferBindCount] ||
-        [src gmMaxFragmentBufferBindCount] != [dst gmMaxFragmentBufferBindCount] ||
-        (src == dst && destinationIndex < NSMaxRange(range) && range.location < destinationIndex + range.length)) {
+        [src gmMaxFragmentBufferBindCount] != [dst gmMaxFragmentBufferBindCount]) {
         [cmd gmRecordEncodeError:make_native_objc_error(
-            5, @"copyIndirectCommandBuffer: incompatible layouts or overlapping ranges")];
+            5, @"copyIndirectCommandBuffer: incompatible layouts")];
         return;
     }
     if (NSError *deferred = [src gmDeferredError]) {
@@ -421,12 +425,44 @@ static MTLSize gm_level_size(GarnetNativeTexture *tex, NSUInteger level) {
         [dst gmHostCopyFrom:src range:range at:destinationIndex];
         return;
     }
+    if (overlappingSelf && ([src gmIsSparse] || [dst gmIsSparse])) {
+        [dst gmHostCopyFrom:src range:range at:destinationIndex];
+        return;
+    }
     if ([src gmIsSparse] || [dst gmIsSparse]) {
         /* One side lives in host memory; copy when the buffer executes. */
         [cmd gmAppendExternalBatch:^NSError * _Nullable {
             [dst gmHostCopyFrom:src range:range at:destinationIndex];
             return nil;
         }];
+        return;
+    }
+    if (overlappingSelf) {
+        NSError *allocErr = nil;
+        const uint64_t bytes = static_cast<uint64_t>(range.length) * [src gmSlotStrideBytes];
+        GarnetNativeBuffer *staging = [[GarnetNativeBuffer alloc]
+            initWithCore:[cmd gmCore] device:cmd.device length:static_cast<NSUInteger>(bytes)
+                  bytes:nil options:MTLResourceStorageModePrivate error:&allocErr];
+        if (!staging) {
+            [cmd gmRecordEncodeError:allocErr ?: make_native_objc_error(
+                4, @"copyIndirectCommandBuffer: overlap staging allocation failed")];
+            return;
+        }
+        [cmd gmRetainInFlight:src];
+        [cmd gmRetainInFlight:dst];
+        [cmd gmRetainInFlight:staging];
+        [dst gmMarkGpuWritable];
+        gm::native::mtl::BlitCopyItem first{};
+        first.srcVA = [src gmGpuAddress] + static_cast<uint64_t>(range.location) * [src gmSlotStrideBytes];
+        first.dstVA = staging.gpuAddress;
+        first.size = bytes;
+        [cmd gmAppendBlitCopy:std::move(first)];
+        [cmd gmAppendBarrier];
+        gm::native::mtl::BlitCopyItem second{};
+        second.srcVA = staging.gpuAddress;
+        second.dstVA = [dst gmGpuAddress] + static_cast<uint64_t>(destinationIndex) * [dst gmSlotStrideBytes];
+        second.size = bytes;
+        [cmd gmAppendBlitCopy:std::move(second)];
         return;
     }
     [cmd gmRetainInFlight:src];

@@ -587,7 +587,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         if (NSError *error = [self gmFillImageTable:*table bindings:*known[id] item:used
                                             checked:NO tolerant:YES])
             return error;
-        if (known[id]->stage_input) {
+        if (known[id]->stage_input || known[id]->uses_buffer_lengths) {
             /* A command brings its buffers as plain addresses: only the encoder's have a length. */
             const bool own = (params.flags & NATIVE_ICB_FLAG_INDIRECT_SIZES) != 0u;
             for (uint32_t i = 0u; i < 31u; ++i)
@@ -813,6 +813,11 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         [_cmdBuf gmRecordEncodeError:error];
         return;
     }
+    if (_dispatchType == MTLDispatchTypeConcurrent) {
+        item.bufferAccessFlags.resize(GM_NATIVE_STAGE_TABLE_MAX_BUFFERS + 1u, 0u);
+        item.bufferAccessFlags[GM_NATIVE_STAGE_TABLE_MAX_BUFFERS] =
+            gm::native::kNativeConcurrentDispatchMarker;
+    }
     [_cmdBuf gmAppendComputeDispatch:std::move(item)];
 }
 
@@ -1021,12 +1026,57 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     item.local[1] = static_cast<uint32_t>(local.height);
     item.local[2] = static_cast<uint32_t>(local.depth);
     item.indirectVA = [args gmBaseGpuVA] + offset;
+    /* The group counts are GPU-written, so the runtime cannot decide on the
+     * CPU whether Y/Z exceed GFX12's 16-bit limit.  Opt into the folded ABI
+     * only when explicitly requested; unsupported devices then fail closed in
+     * the submit path instead of silently launching a wrapped grid. */
+    const char *foldEnv = std::getenv("GARNET_INDIRECT_FOLD");
+    item.foldIndirectGrid = foldEnv && std::strcmp(foldEnv, "0") != 0;
     if (args.heap && [args.heap isKindOfClass:GarnetNativeHeap.class]) {
         item.indirectBoId = [(GarnetNativeHeap *)args.heap gmBackingBO].gpu_va;
         item.indirectOffset = static_cast<uint64_t>(args.heapOffset) + offset;
     } else {
         item.indirectBoId = [args gmBaseGpuVA];
         item.indirectOffset = offset;
+    }
+    if (item.foldIndirectGrid) {
+        /* The normal indirect path stays a single GPU dispatch.  When folding is
+         * explicitly enabled, snapshot the GPU-written 3D counts first and make
+         * a tiny fold record before launching the 1D folded shader.  The copy is
+         * ordered on the command buffer, and the CPU fold is fail-closed for
+         * inaccessible staging rather than risking wrapped Y/Z IDs. */
+        GarnetNativeBuffer *staged = [self gmStageArguments:args offset:offset
+                                                      length:sizeof(MTLDispatchThreadgroupsIndirectArguments)];
+        if (!staged) return;
+        GarnetNativeBuffer *folded = (GarnetNativeBuffer *)[(id<MTLDevice>)_device
+            newBufferWithLength:16u options:MTLResourceStorageModeShared];
+        if (!folded || !folded.contents) {
+            [_cmdBuf gmRecordEncodeError:make_native_objc_error(
+                4, @"indirect-grid fold pre-pass output allocation failed")];
+            return;
+        }
+        [_cmdBuf gmAppendExternalBatch:^NSError * {
+            const uint32_t *src = static_cast<const uint32_t *>(staged.contents);
+            uint32_t *dst = static_cast<uint32_t *>(folded.contents);
+            if (!src || !dst) {
+                return make_native_objc_error(4, @"indirect-grid fold pre-pass staging is inaccessible");
+            }
+            const uint64_t total = static_cast<uint64_t>(src[0]) * src[1] * src[2];
+            if (total == 0ull || total > UINT32_MAX) {
+                return make_native_objc_error(5, @"indirect-grid fold pre-pass count overflow");
+            }
+            dst[0] = static_cast<uint32_t>(total);
+            dst[1] = 1u;
+            dst[2] = 1u;
+            dst[3] = 0u;
+            return nil;
+        }];
+        item.indirectVA = [staged gmBaseGpuVA];
+        item.indirectBoId = item.indirectVA;
+        item.indirectOffset = 0ull;
+        item.foldedIndirectArgsVA = [folded gmBaseGpuVA];
+        item.retainedBuffers.push_back(staged);
+        item.retainedBuffers.push_back(folded);
     }
     item.retainedBuffers.push_back(args);
     [self gmSnapshotAndAppendItem:item];
@@ -1945,7 +1995,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     GarnetNativeTexture *syncTex = isTex ? static_cast<GarnetNativeTexture *>(texture) : nil;
     if (needsHostSync && syncTex) {
         [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-            if ([syncTex gmIsRepitchedShadow]) [syncTex gmFlushRepitchToParentBuffer];
+            /* synchronizeTexture is a CPU readback operation. For buffer-backed
+             * repitched textures, first make the requested level/slice's parent
+             * storage current (including Managed VRAM->CPU readback), then flush
+             * only as a writeback fallback for non-repitched IOSurface paths. */
+            if ([syncTex gmIsRepitchedShadow]) [syncTex gmSyncFromParentBuffer];
             if ([syncTex gmHasIoSurface]) (void)[syncTex gmSyncToIoSurfaceWithError:nil];
 #if defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_mfence();

@@ -1,0 +1,635 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_objc_command_render_coalesce.h - Command-buffer batch queue helpers,
+ * consecutive render-pass coalescing scan, and single-IB group flush driver.
+ */
+#ifndef GARNET_METAL_NATIVE_GM_NATIVE_OBJC_COMMAND_RENDER_COALESCE_H
+#define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_COMMAND_RENDER_COALESCE_H
+
+#import "gm_native_objc_log.h"
+#import "gm_native_objc_objects_internal.h"
+#import "gm_native_objc_render_encoder_internal.h"
+#import "gm_native_objc_sync.h"
+
+#include "gm_native_blit_pure.h"
+#include "gm_native_compute_pure.h"
+#include "gm_native_gfx_pure.h"
+#include "gm_native_gfx_runner.h"
+#include "gm_native_nir_meta_compute.h"
+#include "gm_native_sync.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/* Render encoders defer their prepared pass capability here before appending the
+ * command-buffer render batch; the batch picks it up so consecutive compatible
+ * passes can be coalesced into one multi-subpass GFX IB. */
+@interface GarnetNativeCommandBuffer (RenderPassCoalesce)
+- (void)gmStageRenderPassPrepareBlock:
+    (const gm::native::render_detail::RenderPassPrepareBlock &)capability;
+- (std::shared_ptr<gm::native::render_detail::RenderPassPrepareBlock>)
+    gmTakeStagedRenderPassPrepareBlock;
+@end
+
+NS_ASSUME_NONNULL_END
+
+namespace gm::native::mtl {
+
+struct PendingAsyncCompletion {
+    std::vector<gm::native::PendingGpuTicket> tickets;
+    std::vector<GarnetNativeEvent *> kernelSignaledEvents;
+    std::vector<std::pair<GarnetNativeEvent *, uint64_t>> hostSignalEvents;
+    std::vector<std::pair<GarnetNativeFence *, uint64_t>> hostSignalFences;
+    std::vector<GarnetNativeTexture *> iosurfaceWriteSyncTextures;
+    std::vector<GarnetNativeTexture *> repitchedWriteSyncTextures;
+    std::vector<std::shared_ptr<gm::native::NativeTimelineEvent>> importedWaitTimelines;
+    bool hasUnpublishedIoSurfaceWrite = false;
+    uint64_t timeoutNS = 10000000000ull;
+};
+
+enum class ExecBatchKind : uint8_t {
+    Compute = 0,
+    BlitCopy = 1,
+    BlitFill = 2,
+    External = 3,
+    SignalEvent = 4,
+    WaitEvent = 5,
+    SignalFence = 6,
+    WaitFence = 7,
+    SampleTimestamp = 9,
+    RenderPass = 10,
+    AsyncWork = 11,
+};
+
+struct PendingDrawable {
+    id drawable = nil;
+    CFTimeInterval presentTime = 0.0;
+    CFTimeInterval minimumDuration = 0.0;
+};
+
+struct ExecBatch {
+    ExecBatchKind kind = ExecBatchKind::Compute;
+    std::vector<ComputeDispatchItem> dispatches;
+    std::vector<BlitCopyItem> copies;
+    std::vector<BlitFillItem> fills;
+    NSError * _Nullable (^externalBlock)(void) = nil;
+    NSError * _Nullable (^renderBlock)(const RenderPassSubmitCtx &, RenderPassSubmitOut &) = nil;
+    NSError * _Nullable (^asyncWorkBlock)(RenderPassSubmitOut &) = nil;
+    /* Deferred capability for multi-subpass coalescing (nil => renderBlock only). */
+    std::shared_ptr<gm::native::render_detail::RenderPassPrepareBlock> renderPrepare;
+    bool renderHasTaskDraws = false;
+    bool renderWritesIoAccelVram = false;
+    GarnetNativeEvent *event = nil;
+    GarnetNativeFence *fence = nil;
+    GarnetNativeCounterSampleBuffer *counterBuffer = nil;
+    NSUInteger sampleIndex = 0u;
+    uint64_t tsDstGpuVA = 0ull;
+    bool tsInvL2 = false;
+    uint64_t syncValue = 0ull;
+    uint64_t waitTimeoutMS = 0ull; /* 0: default bound */
+    bool barrierAtEnd = false;    /* later work must see everything this batch wrote */
+    bool onComputeRing = false;   /* AsyncWork that submits to the compute ring */
+    std::vector<std::pair<GarnetNativeTexture *, bool>> surfaces; /* texture, written */
+};
+
+inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
+
+/* One IB holds this many regions; a dispatch with partial threadgroups can take eight. */
+inline constexpr size_t kMaxRegionsPerComputeIb = 256u;
+
+/* Caller holds core.runnerMutex. Lazily compiles and caches the built-in GFX12
+ * vectorized 16B/lane buffer_copy (6 SGPRs) or buffer_fill (5 SGPRs) meta kernel. */
+inline const gm::native::NativeCompiledKernel *ensure_meta_buffer_blit_kernel_locked(
+    GarnetDeviceCore &core, bool isFill, std::string &outError) {
+    if (!core.runner || !core.runner->radeon_info()) {
+        outError = "compute runner unavailable for meta buffer blit";
+        return nullptr;
+    }
+    bool &ready = isFill ? core.metaBufferFillReady : core.metaBufferCopyReady;
+    gm::native::NativeCompiledKernel &cached = isFill ? core.metaBufferFill : core.metaBufferCopy;
+    if (ready) {
+        return &cached;
+    }
+    const enum radeon_family family = core.runner->radeon_info()->family;
+    gm_meta_compile_options mopts{};
+    mopts.record_asm = false;
+    mopts.record_ir = false;
+    gm_aco_compiled_shader compiled = isFill
+        ? gm_meta_compile_buffer_fill(family, mopts)
+        : gm_meta_compile_buffer_copy(family, mopts);
+    if (!compiled.ok || compiled.code.empty()) {
+        outError = compiled.error.empty()
+                       ? (isFill ? "gm_meta_compile_buffer_fill failed"
+                                 : "gm_meta_compile_buffer_copy failed")
+                       : compiled.error;
+        return nullptr;
+    }
+    const uint32_t expectedSgprs = isFill ? 5u : 6u;
+    if ((compiled.num_user_sgprs != 0u && compiled.num_user_sgprs != expectedSgprs) ||
+        compiled.config.scratch_bytes_per_wave != 0u || compiled.config.lds_size != 0u) {
+        outError = "unexpected meta buffer blit kernel ABI";
+        return nullptr;
+    }
+    gm::native::NativeShaderUploadDesc udesc;
+    udesc.name = isFill ? "gm_meta_buffer_fill" : "gm_meta_buffer_copy";
+    udesc.code = compiled.code.data();
+    udesc.code_dwords = compiled.code.size();
+    udesc.exec_size_bytes = compiled.exec_size;
+    udesc.wave_size = compiled.wave_size ? compiled.wave_size : 64u;
+    udesc.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
+    udesc.num_sgprs = compiled.config.num_sgprs;
+    udesc.num_shared_vgprs = compiled.config.num_shared_vgprs;
+    udesc.spilled_vgprs = compiled.config.spilled_vgprs;
+    udesc.spilled_sgprs = compiled.config.spilled_sgprs;
+    udesc.float_mode = compiled.config.float_mode;
+    udesc.lds_bytes = 0u;
+    udesc.scratch_bytes_per_wave = 0u;
+    udesc.wgp_mode = compiled.config.wgp_mode;
+    udesc.num_user_sgprs = expectedSgprs;
+    udesc.inline_buffer_mask = 0u;
+    udesc.uses_tg_size_sgpr = false;
+    udesc.uses_grid_tiles = false;
+    if (!core.runner->upload_compiled_shader(udesc, cached, outError)) {
+        return nullptr;
+    }
+    ready = true;
+    return &cached;
+}
+
+/* Joins `items` to the compute batch before them, or starts one. */
+inline void append_compute_items(std::vector<ExecBatch> &out,
+                                 std::vector<ComputeDispatchItem> &&items) {
+    size_t last = out.size();
+    while (last && out[last - 1u].kind == ExecBatchKind::SignalFence) --last;
+    if (!last || out[last - 1u].kind != ExecBatchKind::Compute) {
+        out.emplace_back().kind = ExecBatchKind::Compute;
+        last = out.size();
+    }
+    if (!items.empty()) items.front().barrierBefore = true;
+    auto &to = out[last - 1u].dispatches;
+    std::move(items.begin(), items.end(), std::back_inserter(to));
+}
+
+inline ComputeDispatchItem blit_item(const NativeCompiledKernel &kernel, uint64_t size) {
+    ComputeDispatchItem item;
+    item.hasPrebuiltKernel = true;
+    item.prebuiltKernel = kernel;
+    item.local[0] = 64u;
+    item.groups[0] = gm_native_compute_blit_groups_x(size);
+    return item;
+}
+
+/* Buffer copies/fills under the threshold stay inline on Compute UMQ; >= 1 MiB route to SDMA
+ * only when the kext supports SDMA timeline DAG, otherwise stay on Compute UMQ so no
+ * cross-engine CPU stall can occur. Then splits what does not fit into one IB. */
+inline NSError *plan_compute_batches(GarnetDeviceCore &core, const QueueEngineState &state,
+                                     std::vector<ExecBatch> &work) {
+    (void)state;
+    static const auto kEnvBlitCfg = gm_native_compute_blit_config_from_env(
+        std::getenv("GARNET_NATIVE_COMPUTE_BLIT"),
+        std::getenv("GARNET_NATIVE_COMPUTE_BLIT_MIN_BYTES"));
+    auto cfg = kEnvBlitCfg;
+    {
+        std::lock_guard<std::mutex> lock(core.runnerMutex);
+        cfg.sdma_supports_timeline_dag = core.runner && core.runner->has_sdma_timeline();
+    }
+
+    const auto kernel = [&](bool fill, std::string &err) {
+        std::lock_guard<std::mutex> lock(core.runnerMutex);
+        return ensure_meta_buffer_blit_kernel_locked(core, fill, err);
+    };
+    const auto range = [](GarnetNativeBuffer *buf, uint64_t va, uint64_t size, uint32_t access) {
+        const uint64_t base = buf && [buf gmBaseGpuVA] <= va ? [buf gmBaseGpuVA] : va;
+        return gm_native_bo_access_t{base, va - base, size, access};
+    };
+    std::vector<ExecBatch> out;
+    out.reserve(work.size());
+    for (auto &batch : work) {
+        if (batch.kind == ExecBatchKind::Compute) {
+            append_compute_items(out, std::move(batch.dispatches));
+            continue;
+        }
+        const bool copy = batch.kind == ExecBatchKind::BlitCopy;
+        if (!copy && batch.kind != ExecBatchKind::BlitFill) {
+            out.push_back(std::move(batch));
+            continue;
+        }
+        const size_t count = copy ? batch.copies.size() : batch.fills.size();
+        const auto compute = [&](size_t i) {
+            return copy ? batch.copies[i].sparse ||
+                              gm_native_blit_use_compute_copy(&cfg, batch.copies[i].srcVA, batch.copies[i].dstVA,
+                                                              batch.copies[i].size)
+                        : batch.fills[i].sparse ||
+                              gm_native_blit_use_compute_fill(&cfg, batch.fills[i].dstVA, batch.fills[i].size);
+        };
+        for (size_t first = 0u, end; first < count; first = end) {
+            const bool dispatch = compute(first);
+            for (end = first + 1u; end < count && compute(end) == dispatch;) ++end;
+            if (!dispatch) {
+                auto &rest = out.emplace_back();
+                rest.kind = batch.kind;
+                if (copy) rest.copies.assign(batch.copies.begin() + first, batch.copies.begin() + end);
+                else rest.fills.assign(batch.fills.begin() + first, batch.fills.begin() + end);
+                continue;
+            }
+            std::string err;
+            const NativeCompiledKernel *k = kernel(!copy, err);
+            if (!k) return make_native_objc_error(4, [NSString stringWithUTF8String:err.c_str()]);
+            std::vector<ComputeDispatchItem> items;
+            items.reserve(end - first);
+            for (size_t i = first; i < end; ++i) {
+                if (copy) {
+                    const auto &c = batch.copies[i];
+                    auto &item = items.emplace_back(blit_item(*k, c.size));
+                    item.rawUserSgprs = 6u;
+                    gm_native_compute_blit_pack_copy_sgprs(c.srcVA, c.dstVA, c.size, item.rawUserData);
+                    item.bufferRanges = {range(c.srcBuf, c.srcVA, c.size, GM_NATIVE_HAZARD_ACCESS_READ),
+                                         range(c.dstBuf, c.dstVA, c.size, GM_NATIVE_HAZARD_ACCESS_WRITE)};
+                    if (c.srcBuf) item.retainedBuffers.push_back(c.srcBuf);
+                    if (c.dstBuf) item.retainedBuffers.push_back(c.dstBuf);
+                } else {
+                    const auto &f = batch.fills[i];
+                    auto &item = items.emplace_back(blit_item(*k, f.size));
+                    item.rawUserSgprs = 5u;
+                    gm_native_compute_blit_pack_fill_sgprs(f.dstVA, f.size, f.value, item.rawUserData);
+                    item.bufferRanges = {range(f.dstBuf, f.dstVA, f.size, GM_NATIVE_HAZARD_ACCESS_WRITE)};
+                    if (f.dstBuf) item.retainedBuffers.push_back(f.dstBuf);
+                }
+            }
+            append_compute_items(out, std::move(items));
+        }
+    }
+
+    work.clear();
+    bool sampled = false;
+    for (auto &batch : out) {
+        /* Timestamps are written by a compute IB, an empty one if there is none next to them. */
+        const bool sample = batch.kind == ExecBatchKind::SampleTimestamp;
+        if (sample && !batch.tsDstGpuVA) continue;
+        if (sampled && !sample && batch.kind != ExecBatchKind::Compute)
+            work.emplace_back().kind = ExecBatchKind::Compute;
+        sampled = sample && (sampled || work.empty() || work.back().kind != ExecBatchKind::Compute);
+        size_t regions = 0u, first = 0u;
+        auto &items = batch.dispatches;
+        const auto split = [&](size_t end) {
+            auto &part = work.emplace_back();
+            part.kind = ExecBatchKind::Compute;
+            std::move(items.begin() + first, items.begin() + end, std::back_inserter(part.dispatches));
+            first = end;
+            regions = 0u;
+        };
+        for (size_t i = 0u; i < items.size(); ++i) {
+            const size_t cost = items[i].useDispatchThreads || items[i].indirectThreads ? 8u : 1u;
+            if (regions + cost > kMaxRegionsPerComputeIb) split(i);
+            regions += cost;
+        }
+        if (first) split(items.size());
+        else work.push_back(std::move(batch));
+    }
+    if (sampled) work.emplace_back().kind = ExecBatchKind::Compute;
+    return nil;
+}
+
+/* Everything the render-pass flush needs from the enclosing command-buffer submit loop. */
+struct RenderPassGroupEnv {
+    GarnetDeviceCore *core = nullptr;
+    GarnetNativeCommandQueue * _Nullable queue = nil;
+    std::vector<id> *retainList = nullptr;
+    std::mutex *stateMutex = nullptr;
+    std::vector<void (^)(BOOL)> *postRetireCallbacks = nullptr;
+    BOOL *retirementUnconfirmed = nullptr;
+    const NativeTimelineBackendOps *tlOps = nullptr;
+    const NativeTimelineRoPage * _Nullable tlRoPage = nullptr;
+    bool hasKernelTimelineDag = false;
+    NativeTimelineEvent * _Nullable queueTl = nullptr;
+    std::vector<NativeTimelineSubmitWait> *pendingKernelWaits = nullptr;
+    bool isWs = false;
+    bool asyncRender = false;
+    std::function<NSError * _Nullable(void)> flushPendingHostWaits;
+    std::function<NSError * _Nullable(void)> flushKernelWaitsForNonTimelineEngine;
+    std::function<NSError * _Nullable(void)> flushPendingTicketsNow;
+    std::function<NSError * _Nullable(const CrossEngineOrderPlan &, const char *)> waitCrossEngineCpu;
+    std::function<void(size_t, NSError *)> poisonAllRemaining;
+    std::function<void(GarnetNativeTexture *, bool)> syncIoSurfaceAlias;
+};
+
+/* GARNET_NO_RENDER_COALESCE=1 kill-switch. */
+inline bool render_coalesce_env_kill_switch() {
+    return gm_native_render_coalesce_env_disabled(
+        std::getenv("GARNET_NO_RENDER_COALESCE"));
+}
+
+/* Mirrors one deferred render pass into the pure host-testable decision input. */
+inline gm_native_render_coalesce_pass_info_t render_coalesce_pass_info(
+    const gm::native::render_detail::RenderPassPrepareBlock &capability,
+    bool barrierAtEnd) {
+    gm_native_render_coalesce_pass_info_t info = {};
+    const auto &meta = capability.meta;
+    info.is_render_pass = true;
+    info.eligible = meta.can_coalesce();
+    info.has_mid_pass_fences = meta.hasMidPassFences;
+    info.has_fence_boundary = meta.hasFenceBoundary || barrierAtEnd;
+    info.cross_wrapper_alias_hazard = false;
+    info.has_task_draws = meta.hasTaskDraws;
+    info.writes_ioaccel_vram = meta.writesIoAccelVram;
+    info.draw_count = meta.drawCount;
+    info.subpass_count_estimate =
+        meta.subpassCountEstimate ? meta.subpassCountEstimate : 1u;
+    return info;
+}
+
+/* Executes one RenderPass batch, or a coalesced group of consecutive compatible
+ * RenderPass batches as a single multi-subpass GFX IB. Returns the number of
+ * batches consumed, or 0 with *outError set (and remaining batches poisoned). */
+template <typename BatchVec, typename PendingOut, typename IsRenderPassFn>
+size_t flush_render_pass_batches(const RenderPassGroupEnv &env,
+                                 BatchVec &work,
+                                 size_t batchIdx,
+                                 PendingOut &outPending,
+                                 IsRenderPassFn &&isRenderPass,
+                                 bool managedNeedsGl2Inv,
+                                 NSError * _Nullable * _Nullable outError) {
+    using namespace gm::native::render_detail;
+    if (outError) *outError = nil;
+    auto &batch = work[batchIdx];
+    auto fail = [&](NSError *err) -> size_t {
+        if (env.poisonAllRemaining) env.poisonAllRemaining(batchIdx, err);
+        if (outError) *outError = err;
+        return 0u;
+    };
+
+    if (NSError *he = env.flushPendingHostWaits()) {
+        return fail(he);
+    }
+    GarnetNativeCommandQueue *queue = env.queue;
+    GarnetDeviceCore *core = env.core;
+    const bool asyncRender = env.asyncRender;
+
+    /* Scan ahead across consecutive compatible RenderPass batches. */
+    const bool killSwitch = render_coalesce_env_kill_switch();
+    const gm_native_render_coalesce_caps_t caps =
+        gm_native_render_coalesce_default_caps(!killSwitch);
+    size_t endIdx = batchIdx + 1u;
+    bool groupable = !killSwitch && batch.renderPrepare &&
+                     batch.renderPrepare->meta.can_coalesce() &&
+                     !batch.barrierAtEnd;
+    bool groupHasTaskDraws = batch.renderHasTaskDraws;
+    bool groupWritesIoAccelVram = batch.renderWritesIoAccelVram;
+    if (groupable) {
+        gm_native_render_coalesce_group_state_t groupState = {};
+        const auto firstInfo =
+            render_coalesce_pass_info(*batch.renderPrepare, false);
+        const auto firstDecision =
+            gm_native_render_coalesce_decide(&groupState, &firstInfo, &caps);
+        if (firstDecision == GM_NATIVE_RENDER_COALESCE_START ||
+            firstDecision == GM_NATIVE_RENDER_COALESCE_APPEND) {
+            gm_native_render_coalesce_accept(&groupState, &firstInfo);
+            while (endIdx < work.size()) {
+                if (!isRenderPass(endIdx)) break;
+                if (work[endIdx - 1u].barrierAtEnd) break;
+                if (!work[endIdx].renderPrepare) break;
+                auto nextInfo = render_coalesce_pass_info(
+                    *work[endIdx].renderPrepare, work[endIdx].barrierAtEnd);
+                for (size_t k = batchIdx; k < endIdx; ++k) {
+                    if (work[k].renderPrepare &&
+                        work[k].renderPrepare->meta.has_cross_wrapper_alias_hazard_with(
+                            work[endIdx].renderPrepare->meta)) {
+                        nextInfo.cross_wrapper_alias_hazard = true;
+                        break;
+                    }
+                }
+                const auto decision =
+                    gm_native_render_coalesce_decide(&groupState, &nextInfo, &caps);
+                if (decision != GM_NATIVE_RENDER_COALESCE_APPEND) break;
+                gm_native_render_coalesce_accept(&groupState, &nextInfo);
+                groupHasTaskDraws = groupHasTaskDraws || work[endIdx].renderHasTaskDraws;
+                groupWritesIoAccelVram =
+                    groupWritesIoAccelVram || work[endIdx].renderWritesIoAccelVram;
+                ++endIdx;
+            }
+        } else {
+            groupable = false;
+        }
+    }
+    const size_t groupSize = endIdx - batchIdx;
+    const bool useCoalescedGroup = groupable && groupSize > 1u;
+
+    gm::native::mtl::RenderPassSubmitCtx rctx{};
+    rctx.allow_async_render = asyncRender;
+    rctx.managed_needs_gl2_inv = managedNeedsGl2Inv;
+
+    gm::native::CrossEngineOrderPlan gfxOrder{};
+    uint64_t gfxTlSig = 0ull;
+    auto &pendingKernelWaits = *env.pendingKernelWaits;
+    if (queue) {
+        gm::native::CrossEngineCaps engineCaps{};
+        engineCaps.has_kernel_timeline_dag =
+            (asyncRender && env.hasKernelTimelineDag && env.queueTl != nullptr);
+        engineCaps.sdma_supports_timeline_dag = false;
+        /* Mesa chains ACE->link_dep->GFX serially whenever gang timeline deps are
+         * non-empty, which can deadlock the bounded 1024-entry task ring. Keep
+         * Task+Mesh gang passes on CPU-drained cross-engine waits + concurrent
+         * empty-dep gang submit until concurrent kernel gang timelines exist. */
+        engineCaps.target_supports_timeline = asyncRender && !groupHasTaskDraws;
+        gfxOrder = gm::native::plan_cross_engine_order(
+            gm::native::PendingGpuEngine::Gfx,
+            [queue gmEngineStateSnapshot], engineCaps);
+        if (NSError *oe = env.waitCrossEngineCpu(gfxOrder, "RenderPass")) {
+            return fail(oe);
+        }
+        if (!asyncRender) {
+            /* Preserve strict sync boundary when GARNET_NATIVE_ASYNC_RENDER is off. */
+            if (NSError *ke = env.flushKernelWaitsForNonTimelineEngine()) {
+                return fail(ke);
+            }
+            if (NSError *te = env.flushPendingTicketsNow()) {
+                return fail(te);
+            }
+        } else {
+            if (engineCaps.target_supports_timeline && !pendingKernelWaits.empty()) {
+                auto waitPlan = gm::native::plan_compute_kernel_waits(
+                    pendingKernelWaits, engineCaps.has_kernel_timeline_dag,
+                    gm::native::kTimelineMaxDeps);
+                if (!waitPlan.ok) {
+                    NSError *perr = gm::native::mtl::make_native_objc_error(
+                        4, waitPlan.error.empty()
+                               ? @"invalid render timeline wait"
+                               : [NSString stringWithUTF8String:waitPlan.error.c_str()]);
+                    return fail(perr);
+                }
+                if (waitPlan.needs_cpu_flush) {
+                    for (const auto &kw : waitPlan.cpu_fallback_waits) {
+                        if (!kw.event) continue;
+                        if (kw.event->wait(kw.value, outPending.timeoutNS, nullptr) !=
+                            gm::native::TimelineWaitStatus::Satisfied) {
+                            NSError *kerr = gm::native::mtl::make_native_objc_error(
+                                4, @"render timeline wait fallback failed");
+                            return fail(kerr);
+                        }
+                    }
+                }
+                rctx.timeline_waits = std::move(waitPlan.gpu_submit_waits);
+                pendingKernelWaits.clear();
+            } else if (!pendingKernelWaits.empty()) {
+                if (NSError *ke = env.flushKernelWaitsForNonTimelineEngine()) {
+                    return fail(ke);
+                }
+            }
+            if (gfxOrder.gpu_timeline_wait_val != 0ull && env.queueTl) {
+                if (rctx.timeline_waits.size() < gm::native::kTimelineMaxDeps) {
+                    rctx.timeline_waits.push_back(
+                        {env.queueTl, gfxOrder.gpu_timeline_wait_val, 0u});
+                } else if (env.queueTl->wait(gfxOrder.gpu_timeline_wait_val,
+                                             outPending.timeoutNS, nullptr) !=
+                           gm::native::TimelineWaitStatus::Satisfied) {
+                    NSError *ret = gm::native::mtl::make_native_objc_error(
+                        4, @"cross-engine GFX timeline wait fallback failed");
+                    return fail(ret);
+                }
+            }
+            if (env.queueTl && gfxOrder.emit_gpu_timeline_signal &&
+                rctx.timeline_signals.size() < gm::native::kTimelineMaxDeps) {
+                /* Keep pure-GFX queues on Same-VMID UMQ; only emit queueTl signal when
+                 * Compute is active on this queue or follows later in this command buffer. */
+                const auto qSnap = [queue gmEngineStateSnapshot];
+                bool needQueueTlSig = groupWritesIoAccelVram ||
+                    (qSnap.last_compute_seq != 0ull ||
+                     qSnap.last_compute_tl_val != 0ull);
+                for (size_t k = endIdx; !needQueueTlSig && k < work.size(); ++k) {
+                    if (work[k].kind == ExecBatchKind::Compute ||
+                        work[k].kind == ExecBatchKind::BlitCopy ||
+                        work[k].kind == ExecBatchKind::BlitFill) {
+                        needQueueTlSig = true;
+                    }
+                }
+                if (needQueueTlSig) {
+                    gfxTlSig = [queue gmAllocQueueTimelineVal];
+                    rctx.timeline_signals.push_back({env.queueTl, gfxTlSig, 0u});
+                }
+            }
+        }
+    } else {
+        if (NSError *ke = env.flushKernelWaitsForNonTimelineEngine()) {
+            return fail(ke);
+        }
+        if (NSError *te = env.flushPendingTicketsNow()) {
+            return fail(te);
+        }
+    }
+
+    rctx.on_iosurface_use = env.syncIoSurfaceAlias;
+    const bool allowRenderGpuWait = asyncRender && !groupHasTaskDraws;
+    rctx.on_iosurface_fence = [&](uint64_t tok, uint64_t val,
+                                  std::vector<gm::native::NativeTimelineSubmitWait> &waits) {
+        gm::native::mtl::attach_external_iosurface_fence_wait(
+            core, *env.tlOps, env.tlRoPage, env.hasKernelTimelineDag,
+            outPending.timeoutNS, tok, val, allowRenderGpuWait,
+            outPending.importedWaitTimelines, waits);
+    };
+    if (gfxTlSig != 0ull && env.queueTl != nullptr) {
+        rctx.publish_syncobj_handle = env.queueTl->kernel_handle();
+        rctx.publish_fence_value = gfxTlSig;
+    }
+
+    gm::native::mtl::RenderPassSubmitOut rout{};
+    NSError *rerr = nil;
+    if (useCoalescedGroup) {
+        RenderPassCoalesceGroup group;
+        group.sharedCtx = rctx;
+        std::vector<RenderPassCoalesceBlock *> blocks;
+        blocks.reserve(groupSize);
+        for (size_t k = batchIdx; k < endIdx; ++k) {
+            RenderPassCoalesceBlock &b = group.add_block(*work[k].renderPrepare);
+            blocks.push_back(&b);
+        }
+        for (RenderPassCoalesceBlock *b : blocks) {
+            NSError *e = b->capability.prepare
+                             ? b->capability.prepare(*b)
+                             : render_coalesce_prepare_block(group, *b);
+            if (e) {
+                rerr = e;
+                break;
+            }
+        }
+        if (rerr) {
+            render_coalesce_abandon(group, nullptr);
+        } else if (!group.core) {
+            rerr = gm::native::mtl::make_native_objc_error(
+                2, @"render coalesce group has no device core");
+            render_coalesce_abandon(group, nullptr);
+        } else {
+            gm::native::NativeGfxRenderPassSpec batchSpec;
+            {
+                std::lock_guard<std::mutex> lock(group.core->gfxMutex);
+                for (RenderPassCoalesceBlock *b : blocks) {
+                    NSError *e = b->capability.append
+                                     ? b->capability.append(*b, batchSpec)
+                                     : render_coalesce_append_block(group, *b, batchSpec);
+                    if (e) {
+                        rerr = e;
+                        break;
+                    }
+                }
+                if (!rerr) {
+                    batchSpec.required_scratch_bytes_per_wave =
+                        group.requiredScratchBytesPerWave;
+                    batchSpec.required_task_scratch_bytes_per_wave =
+                        group.requiredTaskScratchBytesPerWave;
+                    rerr = render_coalesce_submit_group(group, batchSpec);
+                }
+                if (rerr) {
+                    render_coalesce_abandon_locked(group, &batchSpec);
+                }
+            }
+            if (!rerr) rout = std::move(group.submitOut);
+        }
+        group.clear();
+    } else if (batch.renderBlock) {
+        rerr = batch.renderBlock(rctx, rout);
+    }
+
+    if (rout.has_unpublished_iosurface_write) {
+        outPending.hasUnpublishedIoSurfaceWrite = true;
+    }
+    if (!rout.retained_objects.empty()) {
+        env.retainList->insert(env.retainList->end(),
+                               rout.retained_objects.begin(),
+                               rout.retained_objects.end());
+    }
+    if (rout.retirement_unconfirmed) {
+        std::lock_guard<std::mutex> lock(*env.stateMutex);
+        *env.retirementUnconfirmed = YES;
+    }
+    if (rout.post_retire_block) {
+        std::lock_guard<std::mutex> lock(*env.stateMutex);
+        env.postRetireCallbacks->push_back([rout.post_retire_block copy]);
+    }
+    if (rout.ticket.seqno != 0ull || rout.ticket.comp_seqno != 0ull) {
+        outPending.tickets.push_back(rout.ticket);
+        if (queue) {
+            [queue gmSetLastGfxSeq:rout.ticket.seqno
+                           compSeq:rout.ticket.comp_seqno
+                             tlVal:(rout.signal_committed ? gfxTlSig : 0ull)];
+        }
+    }
+    if (rerr) {
+        return fail(rerr);
+    }
+    return groupSize;
+}
+
+} // namespace gm::native::mtl
+
+#endif /* GARNET_METAL_NATIVE_GM_NATIVE_OBJC_COMMAND_RENDER_COALESCE_H */

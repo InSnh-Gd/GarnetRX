@@ -60,27 +60,17 @@ void test_honest_capabilities_and_types() {
     NativeCapabilityMatrix caps;
     caps.compute_ready = true;
     caps.render_ready = true;
-    assert(!eval_supports_gpu_family(2002, caps)); /* Missing tiled_blit/sparse_heap */
+    assert(!eval_supports_gpu_family(2002, caps)); /* Missing tiled_blit */
     assert(!eval_supports_gpu_family(5001, caps));
 
     caps.tiled_blit_ready = true;
-    caps.sparse_heap_ready = true;
     assert(eval_supports_gpu_family(2001, caps));
     assert(eval_supports_gpu_family(2002, caps));
     assert(eval_supports_gpu_family(3001, caps));
     assert(eval_supports_gpu_family(3003, caps));
     assert(eval_supports_gpu_family(4001, caps));
     assert(eval_supports_gpu_family(4002, caps));
-    assert(!eval_supports_gpu_family(5001, caps)); /* Missing mesh_tess/rt */
-    assert(!eval_supports_gpu_family(5002, caps));
-
-    caps.mesh_tess_ready = true;
-    caps.rt_ready = true;
     assert(eval_supports_gpu_family(5001, caps));
-    assert(!eval_supports_gpu_family(5002, caps)); /* Missing fx/wmma */
-
-    caps.fx_ready = true;
-    caps.wmma_ready = true;
     assert(eval_supports_gpu_family(5002, caps));
     for (int64_t f = 1001; f <= 1010; ++f) {
         assert(!eval_supports_gpu_family(f, caps)); /* Apple1..10 ALWAYS NO */
@@ -345,7 +335,10 @@ void test_batch_aliasing_and_variant_keys() {
     set.insert({64, 1, 1, false});
     set.insert({64, 1, 1, true});
     set.insert({32, 1, 1, false});
-    assert(set.size() == 3u);
+    /* The folded indirect-grid compiler ABI is a distinct PSO variant; it must
+     * never alias the ordinary stage-table kernel at the same local size. */
+    set.insert({64, 1, 1, false, true});
+    assert(set.size() == 4u);
 
     uint32_t reqd[3] = {16, 16, 1};
     uint32_t out[3] = {0, 0, 0};

@@ -12,6 +12,15 @@ struct Spec { uint64_t src, dst, bytes; };
 
 int main() {
     CHECK(blocks(5, 4) == 2 && blocks(4, 4) == 1 && blocks(1, 4) == 1 && blocks(7, 1) == 7);
+    uint64_t bpr = 0, bpi = 0;
+    CHECK(gm_native_blit_normalize_texture_pitches(7, 3, 2, 4, 1, &bpr, &bpi) &&
+          bpr == 28 && bpi == 84);
+    CHECK(block_compatible_formats(true, 16, 4, 4, false, 16, 1, 1));
+    CHECK(!block_compatible_formats(true, 8, 4, 4, false, 16, 1, 1));
+    CHECK(!block_copy_origin_aligned(2, 0, true, 4, 4));
+    CHECK(block_copy_origin_aligned(4, 8, true, 4, 4));
+    CHECK(gm_native_icb_ranges_overlap(2, 3, 4) && gm_native_icb_ranges_overlap(3, 2, 4));
+    CHECK(!gm_native_icb_ranges_overlap(0, 4, 4));
 
     const MemRegion m = linear_region(0x10000, 256, 4096, 3, 2, 1, 8);
     CHECK(m.va == 0x10000 + 4096 + 2 * 256 + 24 && m.row_pitch == 256 && m.slice_pitch == 4096);

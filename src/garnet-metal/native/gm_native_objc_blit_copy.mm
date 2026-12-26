@@ -82,10 +82,17 @@ static void record_buffer_texture(GarnetNativeCommandBuffer *cmdBuf, bool upload
         return;
     }
     const auto &td = [tex gmValidatedDesc];
+    uint64_t normalizedBpr = bytesPerRow, normalizedBpi = bytesPerImage;
+    if (!gm_native_blit_normalize_texture_pitches(
+            size.width, size.height, size.depth, td.bpe, td.blk_w,
+            &normalizedBpr, &normalizedBpi)) {
+        reject(5, @"has invalid row/image pitch");
+        return;
+    }
     BufTexCopyValidation v;
     std::string err;
     const auto st = validate_buf_tex_copy(
-        upload, static_cast<uint64_t>(buf.length), offset, bytesPerRow, bytesPerImage, td, slice, level,
+        upload, static_cast<uint64_t>(buf.length), offset, normalizedBpr, normalizedBpi, td, slice, level,
         origin.x, origin.y, origin.z, size.width, size.height, size.depth, v, err);
     if (st != MtlStatus::Ok) {
         [cmdBuf gmRecordEncodeError:make_native_objc_error(gm::native::objc_detail::status_to_err_code(st), [NSString stringWithUTF8String:err.c_str()])];
@@ -178,6 +185,9 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
     }
     const auto &sd = [src gmValidatedDesc];
     const auto &dd = [dst gmValidatedDesc];
+    const bool blockCompatible = gm::native::copy::block_compatible_formats(
+        sd.is_compressed, sd.bpe, sd.blk_w, sd.blk_h,
+        dd.is_compressed, dd.bpe, dd.blk_w, dd.blk_h);
     bool isNoop = false;
     std::string err;
     const auto st = validate_tex_tex_copy(
@@ -204,15 +214,20 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
     if ([dst gmHasIoSurface]) [cmdBuf gmMarkIoSurfaceWrite];
 
     auto core = [cmdBuf gmCore];
-    const copy::Extent extent{copy::blocks(static_cast<uint32_t>(sourceSize.width), sd.blk_w),
-                              copy::blocks(static_cast<uint32_t>(sourceSize.height), sd.blk_h),
+    const uint32_t physicalBlockW = blockCompatible ?
+        (sd.is_compressed ? sd.blk_w : dd.blk_w) : sd.blk_w;
+    const uint32_t physicalBlockH = blockCompatible ?
+        (sd.is_compressed ? sd.blk_h : dd.blk_h) : sd.blk_h;
+    const copy::Extent extent{copy::blocks(static_cast<uint32_t>(sourceSize.width), physicalBlockW),
+                              copy::blocks(static_cast<uint32_t>(sourceSize.height), physicalBlockH),
                               static_cast<uint32_t>(sourceSize.depth)};
     CopyEnd from, to;
     const bool srcLinear = is_linear_texture(src), dstLinear = is_linear_texture(dst);
     const auto end = [&](CopyEnd &e, bool linear, GarnetNativeTexture *tex, NSUInteger slice,
                          NSUInteger level, MTLOrigin origin) {
-        const uint32_t x = static_cast<uint32_t>(origin.x) / sd.blk_w;
-        const uint32_t y = static_cast<uint32_t>(origin.y) / sd.blk_h;
+        const auto &td = [tex gmValidatedDesc];
+        const uint32_t x = static_cast<uint32_t>(origin.x) / std::max<uint32_t>(1u, td.blk_w);
+        const uint32_t y = static_cast<uint32_t>(origin.y) / std::max<uint32_t>(1u, td.blk_h);
         const uint32_t z = static_cast<uint32_t>(origin.z);
         if (linear) return linear_memory(tex, level, slice, x, y, z, e.mem);
         e.texture = tex;

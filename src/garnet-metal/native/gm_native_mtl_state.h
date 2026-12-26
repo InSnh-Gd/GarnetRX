@@ -126,10 +126,11 @@ struct PipelineVariantKey {
     uint32_t tg_y       = 0u;
     uint32_t tg_z       = 0u;
     bool     partial_tg = false;
+    bool     folded_indirect_grid = false;
 
     bool operator==(const PipelineVariantKey &o) const {
         return tg_x == o.tg_x && tg_y == o.tg_y && tg_z == o.tg_z &&
-               partial_tg == o.partial_tg;
+               partial_tg == o.partial_tg && folded_indirect_grid == o.folded_indirect_grid;
     }
 };
 
@@ -139,6 +140,7 @@ struct PipelineVariantKeyHash {
         h ^= static_cast<uint64_t>(k.tg_y) * 0xBF58476D1CE4E5B9ull;
         h ^= static_cast<uint64_t>(k.tg_z) * 0x94D049BB133111EBull;
         h ^= k.partial_tg ? 0xD6E8FEB86659FD93ull : 0ull;
+        h ^= k.folded_indirect_grid ? 0xA24BAED4963EE407ull : 0ull;
         h ^= (h >> 30);
         h *= 0xBF58476D1CE4E5B9ull;
         h ^= (h >> 27);
@@ -178,7 +180,7 @@ inline WgSpecializeAction plan_wg_specialize_action(
 /* Classify a newLibraryWithData: payload without touching the bitcode parser. */
 LibraryContainerKind classify_library_data(const uint8_t *data, size_t size);
 
-/* Explicit subsystem readiness flags driving honest supportsFamily:/supportsMetal3/supportsMac2. */
+/* Explicit subsystem readiness flags driving honest family and feature-set queries. */
 struct NativeCapabilityMatrix {
     bool compute_ready     = false; /* Compute queue, buffer, library, pipeline, blit */
     bool render_ready      = false; /* Render pipelines/encoder, textures, samplers, DS, drawable */
@@ -248,18 +250,20 @@ inline bool eval_supports_gpu_family(int64_t mtl_gpu_family,
         return true;
     }
 
-    const bool mac2_ready = caps.compute_ready &&
+    /* Mac/Common/Metal 2/3 are the baseline command contract. Optional sparse,
+     * mesh, ray-tracing, FX, and WMMA subsystems do not hide those families. */
+    const bool core_ready = caps.compute_ready &&
                             caps.render_ready &&
-                            caps.tiled_blit_ready &&
-                            caps.sparse_heap_ready;
+                            caps.tiled_blit_ready;
     if (known_mac_common) {
-        return mac2_ready;
+        return core_ready;
     }
     if (is_metal3) {
-        return mac2_ready && caps.mesh_tess_ready && caps.rt_ready;
+        return core_ready;
     }
-    return mac2_ready && caps.mesh_tess_ready && caps.rt_ready &&
-           caps.fx_ready && caps.wmma_ready;
+    /* The native MTL4 queue/allocator/buffer contract is part of the core
+     * shell; optional FX, WMMA, ray-tracing, and mesh readiness is independent. */
+    return core_ready;
 }
 
 /* Honest capability check for MTLDevice supportsFamily:, backed by

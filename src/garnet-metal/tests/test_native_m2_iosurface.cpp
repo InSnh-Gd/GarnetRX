@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -855,10 +856,11 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     CHECK(!native_iosurface_zerocopy_ready(true, "0"));
     CHECK(native_iosurface_zerocopy_ready(true, "1"));
 
-    /* 2. Displayable FourCC whitelist (7 allowed + non-whitelist rejected). */
-    const uint32_t allowed4[6] = {
+    /* 2. Displayable FourCC whitelist (RGBA/AB30 must match DCN scanout parity). */
+    const uint32_t allowed4[8] = {
         kIosFourccARGB, kIosFourccXRGB, kIosFourccBGRA,
-        kIosFourccBGRX, kIosFourccL10R, kIosFourccW30R,
+        kIosFourccBGRX, kIosFourccRGBA, kIosFourccL10R,
+        kIosFourccW30R, kIosFourccAB30,
     };
     for (uint32_t fcc : allowed4) {
         CHECK(is_displayable_scanout_fourcc(fcc, 4u));
@@ -867,8 +869,6 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     }
     CHECK(is_displayable_scanout_fourcc(kIosFourccRGhA, 8u));
     CHECK(!is_displayable_scanout_fourcc(kIosFourccRGhA, 4u));
-    CHECK(!is_displayable_scanout_fourcc(kIosFourccRGBA, 4u));
-    CHECK(!is_displayable_scanout_fourcc(kIosFourccAB30, 4u));
     CHECK(!is_displayable_scanout_fourcc(kIosFourccNV12_420v, 1u));
     CHECK(!is_displayable_scanout_fourcc(0x52382020u /* 'R8  ' */, 1u));
 
@@ -877,7 +877,8 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     CHECK(sku != nullptr);
     NativeSurfaceContext ctx;
     std::string err;
-    CHECK(ctx.init_for_sku(sku, err));
+    CHECK(ctx.init_for_gfx12_sku(sku->is_navi48, sku->num_se, sku->num_cu_total,
+                                 sku->vram_total_bytes, sku->bar0_visible_bytes, err));
 
     IoSurfaceDesc prot{};
     prot.iosurface_id = 500u;
@@ -894,8 +895,8 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
 
     IoSurfaceDesc non_displayable = prot;
     non_displayable.protection_options = 0u;
-    non_displayable.fourcc = kIosFourccRGBA;
-    non_displayable.mtl_format = PixelFormat::RGBA8Unorm;
+    non_displayable.fourcc = 0x52382020u; /* 'R8  ': not a displayable scanout FourCC */
+    non_displayable.mtl_format = PixelFormat::BGRA8Unorm;
     non_displayable.enforce_displayable_fourcc = true;
     const IoSurfaceImportPlan p_non_wl = plan_iosurface_import(ctx, non_displayable);
     CHECK(p_non_wl.path == IoSurfaceBackingPath::HostImport &&
@@ -943,6 +944,8 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
           !pixel_format_has_srgb_partner(PixelFormat::RGBA16Float) &&
           !pixel_format_has_srgb_partner(PixelFormat::RGB10A2Unorm));
     CHECK(dcc_view_format_compatible(PixelFormat::BGRA8Unorm, PixelFormat::BGRA8Unorm_sRGB) &&
+          dcc_view_format_compatible(PixelFormat::R8Unorm, PixelFormat::R8Unorm_sRGB) &&
+          dcc_view_format_compatible(PixelFormat::RG8Unorm_sRGB, PixelFormat::RG8Unorm) &&
           dcc_view_format_compatible(PixelFormat::RGBA8Unorm_sRGB, PixelFormat::RGBA8Unorm) &&
           dcc_view_format_compatible(PixelFormat::RGBA16Float, PixelFormat::RGBA16Float) &&
           !dcc_view_format_compatible(PixelFormat::BGRA8Unorm, PixelFormat::R32Uint));
@@ -996,6 +999,240 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     CHECK(usedBeforeInv >= (4ull << 20));
     cache.invalidate(700u);
     CHECK(cache.used_bytes() == usedBeforeInv - (4ull << 20));
+
+    /* 4b. Bounded shared host_import cache: exact reuse, planar key separation,
+     * recycled-id invalidation, purgeability admission, idle-only eviction, and kill-switch. */
+    auto make_host_key = [](uint32_t id, uint32_t plane, uintptr_t base,
+                            uint64_t alloc, uint32_t bpr, uint64_t off,
+                            uint32_t width, uint32_t height, PixelFormat fmt) {
+        NativeHostImportCacheKey key = {};
+        key.iosurface_id = id;
+        key.plane = plane;
+        key.surf_base = base;
+        key.alloc_size = alloc;
+        key.bytes_per_row = bpr;
+        key.plane_offset = off;
+        key.width = width;
+        key.height = height;
+        key.pixel_format = static_cast<uint32_t>(fmt);
+        return key;
+    };
+    int hostDeferredRetires = 0;
+    const auto hostRetire = [&hostDeferredRetires](NativeBuffer &bo) {
+        ++hostDeferredRetires;
+        bo = {};
+    };
+    const NativeHostImportCacheKey hostY = make_host_key(
+        900u, 0u, 0x100000u, 65536ull, 512u, 0ull, 256u, 8u, PixelFormat::R8Unorm);
+    const NativeHostImportCacheKey hostUV = make_host_key(
+        900u, 1u, 0x100000u, 65536ull, 512u, 8192ull, 128u, 4u, PixelFormat::RG8Unorm);
+    NativeHostImportCache hostCache(2ull << 20);
+    auto hostYEntry = std::make_shared<NativeHostImportEntry>();
+    hostYEntry->buffer.gpu_va = 0x900000u;
+    hostYEntry->buffer.size = 65536ull;
+    hostYEntry->byte_size = 65536ull;
+    hostYEntry->retire_callback = hostRetire;
+    CHECK(hostCache.insert(hostY, hostYEntry, 10u) == hostYEntry);
+    CHECK(hostCache.lookup(hostY, 11u) == hostYEntry);
+    CHECK(hostCache.used_bytes() == 65536ull);
+
+    auto hostUvEntry = std::make_shared<NativeHostImportEntry>();
+    hostUvEntry->buffer.gpu_va = 0x910000u;
+    hostUvEntry->buffer.size = 65536ull;
+    hostUvEntry->byte_size = 65536ull;
+    hostUvEntry->retire_callback = hostRetire;
+    CHECK(hostCache.insert(hostUV, hostUvEntry, 12u) == hostUvEntry);
+    CHECK(hostCache.lookup(hostY, 13u) == hostYEntry &&
+              hostCache.lookup(hostUV, 14u) == hostUvEntry && hostCache.active_count() == 2u);
+
+    /* Every recycled-id identity field invalidates only the matching plane entry. */
+    for (int field = 0; field < 4; ++field) {
+        NativeHostImportCache one(2ull << 20);
+        auto oldEntry = std::make_shared<NativeHostImportEntry>();
+        oldEntry->buffer.gpu_va = 0x920000u + static_cast<uint64_t>(field) * 0x1000u;
+        oldEntry->buffer.size = 65536ull;
+        oldEntry->byte_size = 65536ull;
+        oldEntry->retire_callback = hostRetire;
+        CHECK(one.insert(hostY, oldEntry, 20u));
+        NativeHostImportCacheKey changed = hostY;
+        if (field == 0) changed.surf_base += 4096u;
+        if (field == 1) changed.alloc_size += 4096ull;
+        if (field == 2) changed.bytes_per_row += 256u;
+        if (field == 3) changed.plane_offset = 256ull;
+        CHECK(!one.lookup(changed, 21u) && one.active_count() == 0u);
+    }
+    NativeHostImportCache strictAlignmentCache(2ull << 20);
+    NativeHostImportCacheKey fourByteOnly = hostY;
+    fourByteOnly.plane_offset = 4ull;
+    CHECK(!strictAlignmentCache.insert(
+        fourByteOnly, std::make_shared<NativeHostImportEntry>(), 25u));
+
+    auto volatileEntry = std::make_shared<NativeHostImportEntry>();
+    volatileEntry->buffer.gpu_va = 0x930000u;
+    volatileEntry->buffer.size = 65536ull;
+    volatileEntry->byte_size = 65536ull;
+    volatileEntry->cacheable_surface = false;
+    CHECK(!hostCache.insert(hostY, volatileEntry, 30u));
+
+    auto heldHost = hostCache.lookup(hostY, 31u);
+    CHECK(heldHost && heldHost.use_count() > 1u);
+    CHECK(hostCache.flush_idle() == 0u);
+    const int retiresBeforeFlush = hostDeferredRetires;
+    heldHost.reset();
+    hostYEntry.reset();
+    hostUvEntry.reset();
+    CHECK(hostCache.flush_idle() == 2u && hostDeferredRetires == retiresBeforeFlush + 2);
+
+    NativeHostImportCache envCache(2ull << 20, false);
+    CHECK(!envCache.insert(hostY, std::make_shared<NativeHostImportEntry>(), 40u));
+    CHECK(native_host_import_cache_env_enabled(nullptr) &&
+              native_host_import_cache_env_enabled("") &&
+              !native_host_import_cache_env_enabled("1") &&
+              native_host_import_cache_byte_cap(false) == (64ull << 20) &&
+              native_host_import_cache_byte_cap(true) == (128ull << 20));
+    CHECK(::setenv("GARNET_NO_HOST_IMPORT_CACHE", "1", 1) == 0);
+    NativeHostImportCache killSwitchCache(
+        native_host_import_cache_byte_cap(false),
+        native_host_import_cache_env_enabled(std::getenv("GARNET_NO_HOST_IMPORT_CACHE")));
+    CHECK(!killSwitchCache.enabled() &&
+              !killSwitchCache.insert(hostY, std::make_shared<NativeHostImportEntry>(), 41u));
+    CHECK(::unsetenv("GARNET_NO_HOST_IMPORT_CACHE") == 0);
+
+    /* S04-04: a 256B UV offset admits host_import; a 4B-only offset selects CPU mirror. */
+    for (uint32_t format : {kIosFourccNV12_420v, kIosFourccP010_x420}) {
+        const bool p010Format = format == kIosFourccP010_x420;
+        const uint32_t yBpr = p010Format ? 1024u : 512u;
+        const uint32_t uvBpr = p010Format ? 1024u : 512u;
+        const uint64_t yBytes = static_cast<uint64_t>(yBpr) * 256u;
+        const uint64_t uvBytes = static_cast<uint64_t>(uvBpr) * 128u;
+        const auto admitted = plan_planar_ycbcr_iosurface(
+            ctx, format, 512u, 256u, yBpr, uvBpr, yBytes, yBytes + uvBytes);
+        CHECK(admitted.valid && admitted.host_import_admitted &&
+              admitted.backing_path == IoSurfaceBackingPath::HostImport &&
+              !admitted.cpu_mirror_fallback);
+        const auto admittedActual = plan_planar_ycbcr_iosurface(
+            ctx, format, 512u, 256u, yBpr, uvBpr, yBytes, yBytes + uvBytes,
+            0x100000u, 0x100000u + static_cast<uintptr_t>(yBytes));
+        CHECK(admittedActual.valid && admittedActual.host_import_admitted &&
+              admittedActual.backing_path == IoSurfaceBackingPath::HostImport);
+        const auto mirror = plan_planar_ycbcr_iosurface(
+            ctx, format, 512u, 256u, yBpr, uvBpr, yBytes + 4ull, yBytes + 4ull + uvBytes);
+        CHECK(mirror.valid && !mirror.host_import_admitted && mirror.cpu_mirror_fallback &&
+              mirror.backing_path == IoSurfaceBackingPath::CpuMirror);
+        const auto mirrorActual = plan_planar_ycbcr_iosurface(
+            ctx, format, 512u, 256u, yBpr, uvBpr, yBytes + 4ull, yBytes + 4ull + uvBytes,
+            0x100000u, 0x100000u + static_cast<uintptr_t>(yBytes + 4ull));
+        CHECK(mirrorActual.valid && !mirrorActual.host_import_admitted &&
+              mirrorActual.backing_path == IoSurfaceBackingPath::CpuMirror);
+    }
+
+    /* 4c. Real shared backing cache: exact key hits retain the BO/layout/anchor and
+     * share the selector-60 state mutex across texture wrappers. */
+    int deferredRetires = 0;
+    const auto retire = [&deferredRetires](NativeBuffer &bo) {
+        ++deferredRetires;
+        bo = {};
+    };
+    NativeIoAccelVramCache backingCache(2ull << 20);
+    NativeIoAccelVramCacheKey keyA = {};
+    keyA.iosurface_id = 100u;
+    keyA.plane = 0u;
+    keyA.width = 256u;
+    keyA.height = 256u;
+    keyA.stride_bytes = 1024u;
+    keyA.alloc_size = 1ull << 20;
+    keyA.pixel_format = static_cast<uint32_t>(PixelFormat::BGRA8Unorm);
+    keyA.usage = kMtlTexUsageShaderRead | kMtlTexUsageRenderTarget;
+    keyA.swizzle = 0x0123u;
+    auto entryA = std::make_shared<NativeIoAccelVramEntry>();
+    entryA->key = keyA;
+    entryA->byte_size = 1ull << 20;
+    entryA->buffer.gpu_va = 0x100000u;
+    entryA->buffer.size = entryA->byte_size;
+    entryA->ioaccel_resource_id = 55u;
+    entryA->sync_state = std::make_shared<IoAccelVramSurfaceState>();
+    entryA->sync_mutex = std::make_shared<std::mutex>();
+    entryA->retire_callback = retire;
+    auto cachedA = backingCache.insert(keyA, entryA, 10u);
+    CHECK(cachedA == entryA);
+    CHECK(backingCache.lookup(keyA, 11u) == entryA);
+    CHECK(cachedA->buffer.gpu_va == 0x100000u && cachedA->ioaccel_resource_id == 55u);
+    CHECK(cachedA->sync_state && cachedA->sync_mutex);
+
+    NativeIoAccelVramCacheKey keyARecycled = keyA;
+    keyARecycled.width = 512u;
+    keyARecycled.stride_bytes = 2048u;
+    keyARecycled.alloc_size = 2ull << 20;
+    auto entryRecycled = std::make_shared<NativeIoAccelVramEntry>();
+    entryRecycled->key = keyARecycled;
+    entryRecycled->byte_size = 1ull << 20;
+    entryRecycled->buffer.gpu_va = 0x200000u;
+    entryRecycled->buffer.size = entryRecycled->byte_size;
+    entryRecycled->retire_callback = retire;
+    CHECK(backingCache.insert(keyARecycled, entryRecycled, 12u) == entryRecycled);
+    CHECK(!backingCache.lookup(keyA, 13u));
+    CHECK(backingCache.lookup(keyARecycled, 14u) == entryRecycled);
+    CHECK(deferredRetires == 0); /* entryA is still held by cachedA */
+    entryRecycled.reset();
+
+    /* A live wrapper (use_count > 1) is never evicted; once released, LRU idle
+     * eviction calls the injected retire callback outside the cache lock. */
+    auto liveRecycled = backingCache.lookup(keyARecycled, 15u);
+    CHECK(liveRecycled && liveRecycled.use_count() > 1u);
+    CHECK(backingCache.flush_idle() == 0u);
+    CHECK(backingCache.lookup(keyARecycled, 16u) == liveRecycled);
+    liveRecycled.reset();
+    CHECK(backingCache.flush_idle() == 1u);
+    CHECK(deferredRetires == 1);
+    cachedA.reset();
+    entryA.reset();
+    CHECK(deferredRetires == 2); /* recycled-id invalidation retired the old idle entry */
+
+    /* LRU chooses the oldest idle entry and leaves an externally held entry alone. */
+    NativeIoAccelVramCache lruCache(2ull << 20);
+    NativeIoAccelVramCacheKey keyB = keyA;
+    keyB.iosurface_id = 101u;
+    NativeIoAccelVramCacheKey keyC = keyA;
+    keyC.iosurface_id = 102u;
+    NativeIoAccelVramCacheKey keyD = keyA;
+    keyD.iosurface_id = 103u;
+    auto make_entry = [&retire](const NativeIoAccelVramCacheKey &key) {
+        auto e = std::make_shared<NativeIoAccelVramEntry>();
+        e->key = key;
+        e->byte_size = 1ull << 20;
+        e->buffer.gpu_va = 0x300000u + key.iosurface_id * 0x1000u;
+        e->buffer.size = e->byte_size;
+        e->retire_callback = retire;
+        return e;
+    };
+    CHECK(lruCache.insert(keyB, make_entry(keyB), 20u));
+    CHECK(lruCache.insert(keyC, make_entry(keyC), 21u));
+    auto heldC = lruCache.lookup(keyC, 22u);
+    CHECK(heldC && lruCache.insert(keyD, make_entry(keyD), 23u));
+    CHECK(!lruCache.lookup(keyB, 24u));
+    CHECK(lruCache.lookup(keyC, 25u) == heldC);
+    heldC.reset();
+    CHECK(lruCache.flush_idle() == 2u);
+
+    /* Cache caps keep the app/WindowServer churn floors while scaling with VRAM. */
+    CHECK(native_ioaccel_vram_cache_byte_cap_for_vram(1ull, false) == (64ull << 20));
+    CHECK(native_ioaccel_vram_cache_byte_cap_for_vram(1ull, true) == (128ull << 20));
+    CHECK(native_ioaccel_vram_cache_byte_cap_for_vram(8ull << 30, false) >= (64ull << 20));
+    CHECK(::setenv("GARNET_NO_IOACCEL_VRAM_CACHE", "1", 1) == 0);
+    CHECK(!native_ioaccel_vram_cache_env_enabled(std::getenv("GARNET_NO_IOACCEL_VRAM_CACHE")));
+    CHECK(native_ioaccel_vram_cache_env_enabled(nullptr));
+    NativeIoAccelVramCache disabledCache(
+        2ull << 20, native_ioaccel_vram_cache_env_enabled(
+                        std::getenv("GARNET_NO_IOACCEL_VRAM_CACHE")));
+    CHECK(!disabledCache.lookup(keyA, 30u));
+    CHECK(!disabledCache.insert(keyA, make_entry(keyA), 30u));
+    CHECK(::unsetenv("GARNET_NO_IOACCEL_VRAM_CACHE") == 0);
+
+    /* S04-05: selector-59 admission is full-plane only; sub-region descriptors
+     * may still use the host-import fallback but cannot enter this cache. */
+    CHECK(ioaccel_vram_plane_geometry_exact(256u, 256u, 256u, 256u));
+    CHECK(!ioaccel_vram_plane_geometry_exact(128u, 256u, 256u, 256u));
+    CHECK(!ioaccel_vram_plane_geometry_exact(256u, 128u, 256u, 256u));
 
     /* 4a. Cached host_import seed-tracking coherency against ioaccel_vram producers. */
     HostImportSurfaceState hi{};
@@ -1052,6 +1289,14 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     CHECK(IoAccelVramSurfaceState::build_sync_seed_flags(true, true) ==
           (kIoAccelSyncFlagSkipPageon | kIoAccelSyncFlagForWrite));
     CHECK(IoAccelVramSurfaceState::build_sync_seed_flags(false, false) == 0u);
+    uint32_t retryFlags[3] = {};
+    const size_t retryCount = ioaccel_sync_retry_flag_sequence(
+        kIoAccelSyncFlagSkipPageon | kIoAccelSyncFlagForWrite, retryFlags);
+    CHECK(retryCount == 3u && retryFlags[0] == (kIoAccelSyncFlagSkipPageon | kIoAccelSyncFlagForWrite) &&
+          retryFlags[1] == kIoAccelSyncFlagSkipPageon && retryFlags[2] == 0u);
+    CHECK(ioaccel_sync_retryable_bad_argument(-EINVAL, 0u));
+    CHECK(ioaccel_sync_retryable_bad_argument(0, 4u));
+    CHECK(!ioaccel_sync_retryable_bad_argument(0, 5u));
     st.apply_sync_seed_result(kIoAccelSyncOutPageonDone | kIoAccelSyncOutVramValid, 4u);
     CHECK(st.synced_seed == 4u && st.consume_gl2_inv() && !st.consume_gl2_inv());
     st.note_gpu_write_submitted();
@@ -1104,6 +1349,16 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
         CHECK(!iosurface_planar_host_import_allowed(
             IoSurfaceBackingPath::HostImport, 65536ull, 300u, 2u,
             surfBase, uvPlaneBase, 16384ull, &outOff));
+        CHECK(!iosurface_planar_host_import_allowed(
+            IoSurfaceBackingPath::HostImport, 65536ull, 512u, 2u,
+            surfBase, surfBase + 4u, 16384ull, &outOff));
+        CHECK(iosurface_planar_cpu_mirror_allowed(
+                  IoSurfaceBackingPath::CpuMirror, 65536ull, 512u, 2u,
+                  surfBase, surfBase + 4u, 16384ull, &outOff) &&
+              outOff == 4u);
+        CHECK(!iosurface_planar_cpu_mirror_allowed(
+            IoSurfaceBackingPath::HostImport, 65536ull, 512u, 2u,
+            surfBase, surfBase + 4u, 16384ull, &outOff));
     }
 
     ++g_suites_passed;

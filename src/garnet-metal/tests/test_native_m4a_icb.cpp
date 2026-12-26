@@ -1409,18 +1409,28 @@ void test_expanded_slot_matches_normal_draw() {
         EXPECT(build_gfx_icb_state_block(live, pso, &baked, raster, ds, blends, block),
                "state block");
 
-        /* Commands of one execution may overlap: a pipeline that reads its color targets flushes
-         * the color cache in every command, so its barrier is part of the copied state. */
+        /* Commands of one execution may overlap: a pipeline that reads its color targets uses
+         * the GFX12 PWS CB->TC handoff.  Older streams used EVENT_WRITE; accept either encoding
+         * here while requiring the state block to carry the barrier inline. */
         gm_native_gfx_pipeline_state_t fetching = pso;
         fetching.ps_color_fetch_mask = 1u;
         GfxIcbStateBlock fetch;
         EXPECT(build_gfx_icb_state_block(live, fetching, nullptr, raster, ds, blends, fetch),
                "fetching state block");
         bool flushes = false;
+        bool pwsFlushes = false;
         for (size_t at = 0; at + 1u < fetch.dwords.size(); ++at)
             flushes = flushes || (((fetch.dwords[at] >> 8) & 0xFFu) == GM_NATIVE_PM4_OP_EVENT_WRITE &&
                                   (fetch.dwords[at + 1u] & 0x3Fu) == GM_NATIVE_EVENT_CACHE_FLUSH_AND_INV);
-        EXPECT(flushes && fetch.barrier_dw == 0u && fetch.state_dw == fetch.dwords.size(),
+        for (size_t at = 0; at + 7u < fetch.dwords.size(); ++at) {
+            if (((fetch.dwords[at] >> 8) & 0xFFu) == GM_NATIVE_PM4_OP_RELEASE_MEM &&
+                (fetch.dwords[at + 1u] & 0x3Fu) == GM_NATIVE_EVENT_FLUSH_AND_INV_CB_DATA_TS &&
+                (fetch.dwords[at + 1u] & GM_NATIVE_RELEASE_MEM_PWS_ENABLE) != 0u) {
+                pwsFlushes = true;
+                break;
+            }
+        }
+        EXPECT((flushes || pwsFlushes) && fetch.barrier_dw == 0u && fetch.state_dw == fetch.dwords.size(),
                "color flush in every command");
 
         /* Embedded-pipeline ICB with a color attachment map rebinds color targets and flushes
@@ -1441,6 +1451,7 @@ void test_expanded_slot_matches_normal_draw() {
         EXPECT(build_gfx_icb_state_block(live, pso, &baked, raster, ds, blends, rebind, mapped, 8u),
                "color-map rebind state block");
         bool rebind_flushes = false;
+        bool rebind_pws_flushes = false;
         bool has_target0_base = false;
         bool has_target1_base = false;
         for (size_t at = 0; at < rebind.dwords.size(); ++at) {
@@ -1448,12 +1459,17 @@ void test_expanded_slot_matches_normal_draw() {
                 ((rebind.dwords[at] >> 8) & 0xFFu) == GM_NATIVE_PM4_OP_EVENT_WRITE &&
                 (rebind.dwords[at + 1u] & 0x3Fu) == GM_NATIVE_EVENT_CACHE_FLUSH_AND_INV)
                 rebind_flushes = true;
+            if (at + 7u < rebind.dwords.size() &&
+                ((rebind.dwords[at] >> 8) & 0xFFu) == GM_NATIVE_PM4_OP_RELEASE_MEM &&
+                (rebind.dwords[at + 1u] & 0x3Fu) == GM_NATIVE_EVENT_FLUSH_AND_INV_CB_DATA_TS &&
+                (rebind.dwords[at + 1u] & GM_NATIVE_RELEASE_MEM_PWS_ENABLE) != 0u)
+                rebind_pws_flushes = true;
             if (rebind.dwords[at] == static_cast<uint32_t>(mapped[0].gpu_va >> 8))
                 has_target0_base = true;
             if (rebind.dwords[at] == static_cast<uint32_t>(mapped[1].gpu_va >> 8))
                 has_target1_base = true;
         }
-        EXPECT(rebind_flushes && rebind.barrier_dw == 0u &&
+        EXPECT((rebind_flushes || rebind_pws_flushes) && rebind.barrier_dw == 0u &&
                    rebind.state_dw == rebind.dwords.size() &&
                    rebind.state_dw <= kNativeIcbMaxStateDwords &&
                    has_target0_base && has_target1_base,

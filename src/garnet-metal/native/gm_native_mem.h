@@ -521,6 +521,7 @@ struct RecyclePoolStats {
     uint64_t cross_client_zeroes = 0;
     uint64_t zero_fail_evicts   = 0;
     uint64_t cap_evictions      = 0;
+    uint64_t idle_evictions      = 0;
     uint64_t direct_frees       = 0;
 };
 
@@ -582,8 +583,10 @@ private:
     struct Entry {
         NativeBo bo;
         uint64_t lru_seq = 0;
+        uint64_t idle_since_ns = 0;
     };
 
+    void reap_idle_locked(uint64_t now_ns);
     void evict_oldest_locked(MemDomain domain, uint64_t target_free_bytes);
     void destroy_bo(NativeBo &bo);
 

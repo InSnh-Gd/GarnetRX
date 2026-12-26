@@ -56,6 +56,7 @@
 
 #include "gm_air_metadata.h"
 #include "gm_air_to_nir.h"
+#include "../core/gm_gate_policy.h"
 #include "gm_bitcode_reader.h"
 #include "gm_mesa_aco_bridge.h"
 #include "gm_mesa_gfx_bridge.h"
@@ -70,6 +71,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 namespace {
 
@@ -237,6 +239,80 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
                                    }];
 }
 
+static gm_seatbelt_latch_t g_native_seatbelt_latch = {};
+static gm_admission_t g_native_admission = {};
+static std::once_flag g_native_admission_once;
+
+static bool gm_native_admission_allowed() {
+    std::call_once(g_native_admission_once, [] {
+        gm_platform_ops_t platform = gm_platform_posix_default();
+        NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
+        const char *bundle_id = bundle ? bundle.UTF8String : "";
+        const char *process = getprogname() ?: "";
+        gm_gate_evaluate_admission(&platform, &g_native_seatbelt_latch,
+                                   process, bundle_id, (uint32_t)geteuid(),
+                                   GM_PATH_KILL_PRIMARY,
+                                   GM_PATH_DENY_DIR_PRIMARY "/" GM_PATH_DENY_FILENAME,
+                                   GM_PATH_DENY_DIR_LEGACY "/" GM_PATH_DENY_FILENAME,
+                                   &g_native_admission);
+    });
+    return g_native_admission.admitted;
+}
+
+static int gm_native_registry_bool(io_registry_entry_t entry, CFStringRef key) {
+    if (!entry) return -1;
+    CFTypeRef value = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
+    if (!value) return -1;
+    int result = -1;
+    if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+        result = CFBooleanGetValue((CFBooleanRef)value) ? 1 : 0;
+    } else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+        int64_t number = 0;
+        if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &number))
+            result = number != 0 ? 1 : 0;
+    }
+    CFRelease(value);
+    return result;
+}
+
+static BOOL gm_native_headless_for_port(uint32_t port) {
+    const int display_active = gm_native_registry_bool((io_registry_entry_t)port,
+                                                       CFSTR("Garnet,DisplayActive"));
+    if (display_active >= 0) return display_active == 0 ? YES : NO;
+
+    io_service_t service = (io_service_t)port;
+    bool owns_service = false;
+    if (!service) {
+        service = IOServiceGetMatchingService(kIOMainPortDefault,
+                                              IOServiceMatching("GarnetAccelerator"));
+        owns_service = service != IO_OBJECT_NULL;
+    }
+    io_connect_t connection = IO_OBJECT_NULL;
+    if (service && IOServiceOpen(service, mach_task_self(), GM_GRNT_MAGIC, &connection) == KERN_SUCCESS) {
+        uint64_t hello_in[2] = { GM_GRNT_ABI_VERSION, GM_GRNT_HELLO_MINOR_CAP };
+        uint64_t hello_out[4] = {};
+        uint32_t hello_count = 4u;
+        const kern_return_t hello_result = IOConnectCallMethod(
+            connection, GM_GRNT_SEL_HELLO, hello_in, 2u, nullptr, 0u,
+            hello_out, &hello_count, nullptr, nullptr);
+        uint8_t info[GM_GRNT_QUERYINFO_BYTES] = {};
+        size_t info_size = sizeof(info);
+        const kern_return_t result = IOConnectCallMethod(
+            connection, GM_GRNT_SEL_QUERYINFO, nullptr, 0u, nullptr, 0u,
+            nullptr, nullptr, info, &info_size);
+        IOServiceClose(connection);
+        if (hello_result == KERN_SUCCESS && hello_count >= 4u &&
+            result == KERN_SUCCESS && info_size == sizeof(info)) {
+            uint32_t flags = 0u;
+            std::memcpy(&flags, info + sizeof(uint32_t) * 2u, sizeof(flags));
+            if (owns_service) IOObjectRelease(service);
+            return (flags & GM_GRNT_INFO_FLAG_DISPLAY_ACTIVE) == 0u ? YES : NO;
+        }
+    }
+    if (owns_service) IOObjectRelease(service);
+    return YES;
+}
+
 } // namespace
 
 /* Same values as MTLPipelineOptionBindingInfo / BufferTypeInfo. */
@@ -247,6 +323,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
     NSString *_deviceName;
     uint64_t _registryID;
     BOOL _ready;
+    BOOL _headless;
 }
 
 - (nullable instancetype)initLiveWithError:(NSError * _Nullable * _Nullable)error {
@@ -270,6 +347,13 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
         if (error) *error = make_native_error(GMNativeMetalErrorInitFailed, @"the kernel driver is too old");
         return nil;
     }
+    if (!gm_native_admission_allowed()) {
+        if (error) *error = make_native_error(GMNativeMetalErrorInitFailed,
+                                               @"device admission denied");
+        return nil;
+    }
+
+    _headless = gm_native_headless_for_port(port);
 
     auto core = std::make_shared<gm::native::mtl::GarnetDeviceCore>();
     core->unsupportedCalls.store(0ull, std::memory_order_relaxed);
@@ -366,7 +450,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 }
 
 - (BOOL)isHeadless {
-    return NO;
+    return _headless;
 }
 
 - (BOOL)isRemovable {
@@ -1726,13 +1810,16 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
                                          options:(MTLPipelineOption)options
                                completionHandler:(void (^)(id _Nullable, MTLRenderPipelineReflection * _Nullable, NSError * _Nullable))completionHandler API_AVAILABLE(macos(13.0)) {
     if (!completionHandler) return;
-    NSError *err = nil;
-    MTLRenderPipelineReflection *refl = nil;
-    id pso = [self newRenderPipelineStateWithMeshDescriptor:descriptor
-                                                    options:options
-                                                 reflection:&refl
-                                                      error:&err];
-    completionHandler(pso, refl, err);
+    id descriptorCopy = [descriptor copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        MTLRenderPipelineReflection *refl = nil;
+        id pso = [self newRenderPipelineStateWithMeshDescriptor:descriptorCopy
+                                                        options:options
+                                                     reflection:&refl
+                                                          error:&err];
+        completionHandler(pso, refl, err);
+    });
 }
 
 - (nullable id)newRenderPipelineStateWithTileDescriptor:(id)descriptor
@@ -1769,13 +1856,16 @@ supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : 
                                          options:(MTLPipelineOption)options
                                completionHandler:(void (^)(id _Nullable, MTLRenderPipelineReflection * _Nullable, NSError * _Nullable))completionHandler {
     if (!completionHandler) return;
-    NSError *err = nil;
-    MTLRenderPipelineReflection *refl = nil;
-    id pso = [self newRenderPipelineStateWithTileDescriptor:descriptor
-                                                    options:options
-                                                 reflection:&refl
-                                                      error:&err];
-    completionHandler(pso, refl, err);
+    id descriptorCopy = [descriptor copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        MTLRenderPipelineReflection *refl = nil;
+        id pso = [self newRenderPipelineStateWithTileDescriptor:descriptorCopy
+                                                        options:options
+                                                     reflection:&refl
+                                                          error:&err];
+        completionHandler(pso, refl, err);
+    });
 }
 
 - (nullable id)newDrawableWithIOSurface:(IOSurfaceRef)iosurface

@@ -6,6 +6,7 @@
  * sampler, depth/stencil, render-pipeline, render-pass, and blit helpers.
  */
 #include "gm_native_mtl_gfx_state.h"
+#include "gm_native_copy_pure.h"
 
 #include <algorithm>
 #include <cmath>
@@ -871,10 +872,10 @@ MtlStatus validate_texture_region(const ValidatedTexDesc &desc,
         return MtlStatus::OutOfBounds;
     }
 
-    uint64_t src_row_stride = reg.bytes_per_row;
-    if (src_row_stride == 0ull && allow_zero_bytes_per_row_for_1d && reg.height == 1ull && reg.depth == 1ull) {
-        src_row_stride = min_row_bytes;
-    }
+    /* Metal treats a zero stride as tightly packed for every texture class.  The
+     * old 1D-only exception made valid 2D/3D replaceRegion:/getBytes: calls fail. */
+    (void)allow_zero_bytes_per_row_for_1d;
+    uint64_t src_row_stride = reg.bytes_per_row ? reg.bytes_per_row : min_row_bytes;
     if (src_row_stride < min_row_bytes) {
         out_error = "bytesPerRow smaller than packed region row bytes";
         return MtlStatus::InvalidArgument;
@@ -890,7 +891,7 @@ MtlStatus validate_texture_region(const ValidatedTexDesc &desc,
         }
     }
 
-    uint64_t src_img_stride = reg.bytes_per_image;
+    uint64_t src_img_stride = reg.bytes_per_image ? reg.bytes_per_image : tight_img_bytes;
     if (reg.depth > 1ull) {
         if (src_img_stride < tight_img_bytes) {
             out_error = "bytesPerImage smaller than required 3D region slice bytes";
@@ -947,8 +948,8 @@ MtlStatus plan_tiled_texture_cpu_transfer(const ValidatedTexDesc &desc,
     if (vst != MtlStatus::Ok) {
         return vst;
     }
-    if (out.region.depth != 1u || out.region.row_copy_bytes == 0ull || out.region.row_count == 0ull) {
-        out_error = "tiled CPU transfer requires non-empty 2D slice region";
+    if (out.region.row_copy_bytes == 0ull || out.region.row_count == 0ull) {
+        out_error = "tiled CPU transfer requires non-empty region";
         return MtlStatus::InvalidArgument;
     }
     const uint64_t aligned_pitch =
@@ -958,7 +959,9 @@ MtlStatus plan_tiled_texture_cpu_transfer(const ValidatedTexDesc &desc,
         return MtlStatus::OutOfBounds;
     }
     uint64_t bounce_bytes = 0ull;
-    if (!mul_u64_checked(aligned_pitch, out.region.row_count, bounce_bytes) || bounce_bytes == 0ull) {
+    uint64_t bounce_slice_bytes = 0ull;
+    if (!mul_u64_checked(aligned_pitch, out.region.row_count, bounce_slice_bytes) ||
+        !mul_u64_checked(bounce_slice_bytes, out.region.depth, bounce_bytes) || bounce_bytes == 0ull) {
         out_error = "tiled CPU transfer bounce size overflow";
         return MtlStatus::OutOfBounds;
     }
@@ -1330,6 +1333,23 @@ MtlStatus validate_render_pipeline_desc(const RenderPipelineDescInput &in,
             !mtl_blend_op_to_native(c.op_alpha, b.op_alpha)) {
             out_error = "invalid blend factor or blend operation";
             return MtlStatus::InvalidArgument;
+        }
+        const bool has_src1_factor =
+            gm_native_gfx_blend_factor_is_dual_source(b.src_rgb) ||
+            gm_native_gfx_blend_factor_is_dual_source(b.dst_rgb) ||
+            gm_native_gfx_blend_factor_is_dual_source(b.src_alpha) ||
+            gm_native_gfx_blend_factor_is_dual_source(b.dst_alpha);
+        if (i > 0u && has_src1_factor) {
+            out_error = "SRC1 blend factors are only valid on color attachment 0";
+            return MtlStatus::InvalidArgument;
+        }
+    }
+    if (gm_native_gfx_blend_is_dual_source(&out_blends[0])) {
+        for (uint32_t i = 1u; i < in.color_count; ++i) {
+            if (in.colors[i].pixel_format != 0u) {
+                out_error = "dual-source blending on color attachment 0 forbids MRT1+";
+                return MtlStatus::InvalidArgument;
+            }
         }
     }
     return MtlStatus::Ok;
@@ -2079,7 +2099,11 @@ MtlStatus validate_tex_tex_copy(const ValidatedTexDesc &src,
         out_is_noop = true;
         return MtlStatus::Ok;
     }
-    if (src.bpe != dst.bpe || src.blk_w != dst.blk_w || src.blk_h != dst.blk_h) {
+    const bool block_compatible = gm::native::copy::block_compatible_formats(
+        src.is_compressed, src.bpe, src.blk_w, src.blk_h,
+        dst.is_compressed, dst.bpe, dst.blk_w, dst.blk_h);
+    if ((src.bpe != dst.bpe || src.blk_w != dst.blk_w || src.blk_h != dst.blk_h) &&
+        !block_compatible) {
         out_error = "texture-to-texture copy requires matching texel/block byte size";
         return MtlStatus::InvalidArgument;
     }
@@ -2091,6 +2115,14 @@ MtlStatus validate_tex_tex_copy(const ValidatedTexDesc &src,
         src_slice >= src.effective_slices || dst_slice >= dst.effective_slices) {
         out_error = "texture-to-texture copy mip or slice out of bounds";
         return MtlStatus::OutOfBounds;
+    }
+    if (block_compatible &&
+        (!gm::native::copy::block_copy_origin_aligned(static_cast<uint32_t>(src_ox), static_cast<uint32_t>(src_oy),
+                                                      src.is_compressed, src.blk_w, src.blk_h) ||
+         !gm::native::copy::block_copy_origin_aligned(static_cast<uint32_t>(dst_ox), static_cast<uint32_t>(dst_oy),
+                                                      dst.is_compressed, dst.blk_w, dst.blk_h))) {
+        out_error = "compressed texture copy origin must be block-aligned";
+        return MtlStatus::InvalidArgument;
     }
     const uint32_t sw = mip_dim(src.width, static_cast<uint32_t>(src_level));
     const uint32_t sh = mip_dim(src.height, static_cast<uint32_t>(src_level));

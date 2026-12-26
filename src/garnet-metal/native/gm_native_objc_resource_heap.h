@@ -42,6 +42,8 @@ public:
     /* Replace the descriptor of a live ID. */
     bool write(uint64_t id, const uint32_t desc[8]);
     void free(uint64_t id);
+    void free(GarnetDeviceCore &core, uint64_t id);
+    void reclaim(GarnetDeviceCore &core);
     void destroy(NativeComputeRunner &runner);
 
     /* User-data value: address in the low 48 bits, size above. While nothing has an ID, the
@@ -54,11 +56,15 @@ public:
 private:
     void mirror(uint32_t slot, const uint32_t desc[8]);
 
+    static constexpr uint32_t kRetireDrainBudget = 64u;
     std::mutex mu_;
     NativeDescriptorHeap heap_;
     struct Backing { NativeBuffer bo; uint32_t count; };
     std::vector<Backing> backings_; /* Submitted work may still use an older, smaller one. */
     std::vector<uint32_t> generation_;
+    std::vector<uint8_t> retiring_;
+    std::deque<std::pair<gm::native::MultiRingFence, uint32_t>> retired_;
+    GarnetDeviceCore *core_ = nullptr;
     std::atomic<uint64_t> user_value_{0ull};
 };
 
@@ -68,8 +74,8 @@ private:
 class RetiredHeapIds {
 public:
     uint64_t begin_use();
-    void end_use(ResourceHeap &heap, uint64_t use);
-    void retire(ResourceHeap &heap, uint64_t id);
+    void end_use(GarnetDeviceCore &core, ResourceHeap &heap, uint64_t use);
+    void retire(GarnetDeviceCore &core, ResourceHeap &heap, uint64_t id);
 
 private:
     std::mutex mu_;
