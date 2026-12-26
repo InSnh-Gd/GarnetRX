@@ -119,6 +119,8 @@ struct ArchiveRenderPayload {
     uint32_t               io_flags = 0u;
     uint32_t               sample_count = 1u;
     ArchiveBlendState      blends[kMaxColorTargets] = {};
+    uint32_t               db_shader_control = 0u;
+    uint8_t                ps_color_fetch_mask = 0u;
 };
 
 struct ArchiveFunctionPayload {
@@ -670,6 +672,8 @@ inline void encode_render_payload(const ArchiveRenderPayload &p, std::vector<uin
         detail::append_u32(out, b.dst_alpha);
         detail::append_u32(out, b.op_alpha);
     }
+    detail::append_u32(out, p.db_shader_control);
+    detail::append_u8(out, p.ps_color_fetch_mask);
 }
 
 inline bool decode_render_payload(const uint8_t *data, size_t len, ArchiveRenderPayload &out) {
@@ -719,6 +723,9 @@ inline bool decode_render_payload(const uint8_t *data, size_t len, ArchiveRender
             !r.read_u32(b.op_alpha)) {
             return false;
         }
+    }
+    if (!r.read_u32(out.db_shader_control) || !r.read_u8(out.ps_color_fetch_mask)) {
+        return false;
     }
     return r.pos == r.len;
 }

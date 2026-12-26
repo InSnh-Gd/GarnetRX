@@ -1392,7 +1392,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _fsWritesDepth = compiled.io_link.fs_writes_depth ? YES : NO;
     _fsWritesStencil = compiled.io_link.fs_writes_stencil ? YES : NO;
 
-    if (outPayload || (haveRenderCacheKey && canSaveDiskCache)) {
+    if (outPayload || (haveRenderCacheKey && core)) {
         gm::native::ba::ArchiveRenderPayload p{};
         auto fillStage = [](const auto &st,
                             const InlineSamplers &smps,
@@ -1464,6 +1464,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             p.blends[i].dst_alpha = _blends[i].dst_alpha;
             p.blends[i].op_alpha = _blends[i].op_alpha;
         }
+        p.db_shader_control = _gfxPso.db_shader_control;
+        p.ps_color_fetch_mask = _gfxPso.ps_color_fetch_mask;
         if (haveRenderCacheKey && core) {
             gm::native::IsaCacheEntry newEntry{};
             newEntry.key = renderCacheKey;
@@ -1504,6 +1506,10 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
                    [(MTLRenderPipelineDescriptor *)descriptor supportIndirectCommandBuffers];
     _rasterizationEnabled = ![descriptor respondsToSelector:@selector(isRasterizationEnabled)] ||
                             [(MTLRenderPipelineDescriptor *)descriptor isRasterizationEnabled];
+    const NSUInteger reqAmp = [descriptor respondsToSelector:@selector(maxVertexAmplificationCount)]
+                                  ? [(MTLRenderPipelineDescriptor *)descriptor maxVertexAmplificationCount]
+                                  : 1u;
+    _maxVertexAmplificationCount = static_cast<uint32_t>(reqAmp ? reqAmp : 1u);
     if (![self gmApplyArchivePayload:payload
                                 core:std::move(core)
                               device:device
@@ -1593,6 +1599,17 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         gm::native::mtl::encode_gfx12_stage_rsrc(fsRin, fsRegs);
     }
 
+    for (uint32_t i = 0u; i < gm::native::ba::kMaxColorTargets; ++i) {
+        _blends[i].blend_enable = payload.blends[i].blend_enable != 0u;
+        _blends[i].write_mask = payload.blends[i].write_mask;
+        _blends[i].src_rgb = static_cast<uint8_t>(payload.blends[i].src_rgb);
+        _blends[i].dst_rgb = static_cast<uint8_t>(payload.blends[i].dst_rgb);
+        _blends[i].op_rgb = static_cast<uint8_t>(payload.blends[i].op_rgb);
+        _blends[i].src_alpha = static_cast<uint8_t>(payload.blends[i].src_alpha);
+        _blends[i].dst_alpha = static_cast<uint8_t>(payload.blends[i].dst_alpha);
+        _blends[i].op_alpha = static_cast<uint8_t>(payload.blends[i].op_alpha);
+    }
+
     _gfxPso = {};
     _gfxPso.gs_code_va = vsCodeVA;
     _gfxPso.gs_rsrc1 = vsRegs.rsrc1;
@@ -1611,6 +1628,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.spi_shader_pos_format = payload.spi_shader_pos_format ? payload.spi_shader_pos_format : 4u;
     _gfxPso.spi_shader_z_format = payload.spi_shader_z_format;
     _gfxPso.spi_shader_col_format = payload.spi_shader_col_format;
+    _gfxPso.db_shader_control = payload.db_shader_control;
     _gfxPso.uses_dual_source_blend = gm_native_gfx_blend_is_dual_source(&_blends[0]);
     _gfxPso.spi_ps_input_ena = payload.spi_ps_input_ena;
     _gfxPso.spi_ps_input_addr = payload.spi_ps_input_addr;
@@ -1621,6 +1639,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.fs_uses_point_coord = (payload.io_flags & (1u << 2)) != 0u;
     _gfxPso.vs_writes_point_size = (payload.io_flags & (1u << 0)) != 0u;
     gm_native_gfx_unpack_ps_flags(&_gfxPso, static_cast<uint16_t>(payload.io_flags >> 16));
+    _gfxPso.ps_color_fetch_mask = payload.ps_color_fetch_mask;
     _gfxPso.num_ps_inputs = std::min<uint32_t>(payload.num_ps_inputs, 32u);
     for (uint32_t i = 0u; i < _gfxPso.num_ps_inputs; ++i) {
         _gfxPso.spi_ps_input_cntl[i] = payload.ps_input_map[i];
@@ -1628,23 +1647,12 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.vgt_gs_instance_cnt = (1u << 2u);
     _gfxPso.vgt_primitiveid_en = (payload.io_flags & (1u << 1)) != 0u ? 1u : 0u;
     const uint32_t nggWg = payload.ngg_max_workgroup_size ? payload.ngg_max_workgroup_size : 128u;
-    _gfxPso.ge_cntl = (nggWg & 0x1FFu) | (256u << 9u);
+    _gfxPso.ge_cntl = (nggWg & 0x1FFu) | (256u << 9u) | (256u << 21u) | (1u << 31u);
     _gfxPso.ge_ngg_subgrp_cntl = 1u;
     _gfxPso.ge_max_output_per_subgroup = 256u;
     gm::native::apply_ngg_culling(_gfxPso, payload.ngg_max_esverts, payload.ngg_max_gsprims,
                                   payload.ngg_max_out_verts);
     gm_native_gfx_bake_pipeline_pm4(&_gfxPso, nullptr, gm_native_pm4_pairs_enabled(), &_bakedPsoPm4);
-
-    for (uint32_t i = 0u; i < gm::native::ba::kMaxColorTargets; ++i) {
-        _blends[i].blend_enable = payload.blends[i].blend_enable != 0u;
-        _blends[i].write_mask = payload.blends[i].write_mask;
-        _blends[i].src_rgb = static_cast<uint8_t>(payload.blends[i].src_rgb);
-        _blends[i].dst_rgb = static_cast<uint8_t>(payload.blends[i].dst_rgb);
-        _blends[i].op_rgb = static_cast<uint8_t>(payload.blends[i].op_rgb);
-        _blends[i].src_alpha = static_cast<uint8_t>(payload.blends[i].src_alpha);
-        _blends[i].dst_alpha = static_cast<uint8_t>(payload.blends[i].dst_alpha);
-        _blends[i].op_alpha = static_cast<uint8_t>(payload.blends[i].op_alpha);
-    }
 
     _hasFragment = (fsCodeVA != 0ull);
     _vsInlineSamplers = payload.vs.inline_samplers;

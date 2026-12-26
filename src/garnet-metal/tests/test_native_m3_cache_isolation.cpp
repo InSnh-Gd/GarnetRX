@@ -528,6 +528,8 @@ void test_render_and_mesh_pso_disk_cache_roundtrip() {
     rp.has_fragment = 1u;
     rp.sample_count = 4u;
     rp.spi_shader_col_format = 0x4u;
+    rp.db_shader_control = 0x12340041u;
+    rp.ps_color_fetch_mask = 0x05u;
     rp.vs.code_dwords = {0xBF810000u, 0xBE800001u};
     rp.vs.shader_config.num_vgprs = 24u;
     rp.fs.code_dwords = {0xBF810000u, 0xBE800002u};
@@ -545,8 +547,13 @@ void test_render_and_mesh_pso_disk_cache_roundtrip() {
     check(ba::decode_render_payload(rgot.reflection_bytes.data(), rgot.reflection_bytes.size(), rdec),
           "decode render payload round-trip");
     check(rdec.sample_count == 4u && rdec.vs.code_dwords == rp.vs.code_dwords &&
-              rdec.fs.code_dwords == rp.fs.code_dwords,
-          "render payload fields preserved");
+              rdec.fs.code_dwords == rp.fs.code_dwords &&
+              rdec.db_shader_control == 0x12340041u &&
+              rdec.ps_color_fetch_mask == 0x05u,
+          "render payload fields preserved including db_shader_control and ps_color_fetch_mask");
+    ba::ArchiveRenderPayload rlegacy{};
+    check(!ba::decode_render_payload(rgot.reflection_bytes.data(), rgot.reflection_bytes.size() - 5u, rlegacy),
+          "legacy render payload missing db_shader_control/ps_color_fetch_mask must fail closed");
 
     /* 2. Mesh PSO key sensitivity & GMMESH01 v1 round-trip + fail-closed corrupt/trailing. */
     const uint8_t obj_bc[] = {'O', 'B', 'J', '1'};

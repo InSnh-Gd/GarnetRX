@@ -166,7 +166,6 @@ SurfaceWriteOwner::~SurfaceWriteOwner() { tSurfaceOwner = previous; }
     uint32_t _iosMirrorSeed;   /* surface seed the mirror matches */
     BOOL _iosMirrorSynced;
     BOOL _iosGpuWritten;       /* the surface has received GPU results from this texture */
-    uint32_t _iosInitialSeed;  /* unchanged seed: nobody has locked the surface for writing */
     gm::native::NativePurgeableTracker _purgeableState;
     std::mutex _purgeableMu;
     std::shared_ptr<gm::native::mtl::SparseResource> _sparse; /* shared with views */
@@ -888,7 +887,6 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 
     if (_hasIoSurface && _bo.cpu) {
         /* Initial snapshot from caller-populated IOSurface contents. */
-        _iosInitialSeed = IOSurfaceGetSeed(_iosurface);
         [self gmSyncFromIoSurfaceWithError:nil];
     }
     return self;
@@ -1956,11 +1954,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if (write && root->_iosMirrorOwner != tSurfaceOwner)
         root->_iosMirrorCV.wait_for(lock, std::chrono::milliseconds(200), [&] { return !root->_iosMirrorWrites; });
     /* A pending GPU write makes the mirror newer than the surface. The seed only
-     * reports locked writes, so a surface that nobody has locked and the GPU has
-     * not written is re-read on every use. */
+     * reports locked writes, so a never-locked surface (seed == 0) that the GPU
+     * has not written is re-read on every use; locked surfaces track seed changes. */
     const uint32_t seed = IOSurfaceGetSeed(root->_iosurface);
     const bool seedChanged = (!root->_iosMirrorSynced || root->_iosMirrorSeed != seed ||
-                              (seed == root->_iosInitialSeed && !root->_iosGpuWritten));
+                              (seed == 0u && !root->_iosGpuWritten));
     if (!overwrite && seedChanged && (!root->_iosMirrorWrites || (!write && root->_iosMirrorSeed != seed)))
         (void)[root gmSyncFromIoSurfaceWithError:nil];
     if (write) {
@@ -2007,10 +2005,14 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         const auto &mip0 = _linearLayout.mips[0];
         auto *dst = static_cast<uint8_t *>(_bo.cpu);
         const auto *src = static_cast<const uint8_t *>(base);
-        for (uint32_t y = 0u; y < _desc.height; ++y) {
-            std::memcpy(dst + static_cast<uint64_t>(y) * mip0.pitch_bytes,
-                        src + static_cast<uint64_t>(y) * _iosBytesPerRow,
-                        static_cast<size_t>(rowBytes));
+        if (mip0.pitch_bytes == _iosBytesPerRow && rowBytes == _iosBytesPerRow) {
+            std::memcpy(dst, src, static_cast<size_t>(static_cast<uint64_t>(_desc.height) * rowBytes));
+        } else {
+            for (uint32_t y = 0u; y < _desc.height; ++y) {
+                std::memcpy(dst + static_cast<uint64_t>(y) * mip0.pitch_bytes,
+                            src + static_cast<uint64_t>(y) * _iosBytesPerRow,
+                            static_cast<size_t>(rowBytes));
+            }
         }
         cpu_barrier_release();
         GarnetNativeTexture *root = [self gmRootTexture];
