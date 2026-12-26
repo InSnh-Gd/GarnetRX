@@ -79,6 +79,7 @@ constexpr uint8_t kAuxI2cWriteStop = 0x00u;
 constexpr uint8_t kAuxI2cReadStop = 0x10u;
 constexpr uint8_t kAuxI2cWriteMot = 0x40u;
 constexpr uint8_t kAuxI2cReadMot = 0x50u;
+constexpr uint8_t kAuxI2cWriteStatusUpdate = 0x20u; // plus the MOT bit of the write it asks about
 constexpr uint8_t kAuxNativeWrite = 0x80u;
 constexpr uint8_t kAuxNativeRead = 0x90u;
 
@@ -1559,13 +1560,16 @@ inline void aux_release(AuxSession &s) {
     s.requested = false;
 }
 
-// Single raw DP AUX packet (<= 16 B). On write ACK with 1 payload byte, sets *outWriteAckBytes = M.
+// Single raw DP AUX packet (<= 16 B). On write ACK with 1 payload byte, sets *outWriteAckBytes = M;
+// a bare ACK leaves it at len, or at 0xFF ("all of it") for a write status update.
 inline int aux_xfer_once(AuxSession &s, uint8_t action, uint32_t address,
                          const uint8_t *txData, uint8_t len,
                          uint8_t *rxData, uint8_t rxCap, uint8_t *outRxGot,
                          uint8_t *outWriteAckBytes) {
     if (outRxGot) *outRxGot = 0u;
-    if (outWriteAckBytes) *outWriteAckBytes = len;
+    if (outWriteAckBytes) {
+        *outWriteAckBytes = ((action & kAuxI2cWriteStatusUpdate) != 0u) ? uint8_t { 0xFFu } : len;
+    }
     const bool isWrite = (action & 0x10u) == 0u;
     if (!s.owned || address > 0xFFFFFu || len > kAuxMaxChunk || rxCap > kAuxMaxChunk) {
         s.fault = XferStatus::kBadArg;
@@ -1659,7 +1663,8 @@ inline int aux_xfer_once(AuxSession &s, uint8_t action, uint32_t address,
             const uint32_t mWord = s.hw->rdSeg2(s.hw->cookie, aux_reg_off(s.inst, kAuxRegSwData));
             if (mWord == 0xFFFFFFFFu) { s.fault = XferStatus::kIoError; return -1; }
             const uint8_t m = static_cast<uint8_t>((mWord >> 8) & 0xFFu);
-            *outWriteAckBytes = (m <= len) ? m : len;
+            // A status update carries no data; its count refers to the write it asks about.
+            *outWriteAckBytes = (len == 0u || m <= len) ? m : len;
         }
     } else if (rxData) {
         const uint8_t toCopy = (payloadBytes <= rxCap) ? payloadBytes : rxCap;
@@ -1682,15 +1687,31 @@ inline int aux_xfer_with_sleep_defer(AuxSession &s, uint8_t action, uint32_t add
                                      uint8_t *outWriteAckBytes) {
     const uint64_t deferStartUs = s.hw->nowUs(s.hw->cookie);
     const uint64_t deferBudgetUs = static_cast<uint64_t>(kAuxDeferMaxBudgetMs) * 1000ULL;
+    const uint8_t writeLen = len;
+    bool pollingWrite = false;
     for (uint32_t attempt = 0u; attempt <= kAuxDeferMaxBudgetMs; ++attempt) {
         if (!aux_time_ok(s)) return -1;
         const int rc = aux_xfer_once(s, action, address, txData, len, rxData, rxCap, outRxGot, outWriteAckBytes);
-        if (rc == kAuxReplyAck) return kAuxReplyAck;
-        if (rc != kAuxReplyDefer && rc != kAuxReplyI2cDefer) return rc;
+        // A count in the reply to a status update means the write is still short of its end.
+        const bool stillWriting = pollingWrite && outWriteAckBytes && *outWriteAckBytes < writeLen;
+        if (rc == kAuxReplyAck && !stillWriting) {
+            if (pollingWrite && outWriteAckBytes) *outWriteAckBytes = writeLen;
+            return kAuxReplyAck;
+        }
+        if (rc != kAuxReplyAck && rc != kAuxReplyDefer && rc != kAuxReplyI2cDefer) return rc;
+        // The sink already holds the bytes and is putting them on its I2C bus. Sending them again
+        // would write them twice, so ask how the write is going instead.
+        if (rc == kAuxReplyI2cDefer && len > 0u &&
+            (action == kAuxI2cWriteMot || action == kAuxI2cWriteStop)) {
+            action |= kAuxI2cWriteStatusUpdate;
+            txData = nullptr;
+            len = 0u;
+            pollingWrite = true;
+        }
         const uint64_t elapsedUs = s.hw->nowUs(s.hw->cookie) - deferStartUs;
         if (elapsedUs >= deferBudgetUs || attempt == kAuxDeferMaxBudgetMs) {
             s.fault = XferStatus::kTimeout;
-            return rc;
+            return (rc == kAuxReplyAck) ? static_cast<int>(kAuxReplyI2cDefer) : rc;
         }
         if (s.hw->sleepMs) s.hw->sleepMs(s.hw->cookie, kAuxDeferSleepMs);
         else s.hw->delayUs(s.hw->cookie, kAuxDeferSleepMs * 1000u);
