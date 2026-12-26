@@ -25,7 +25,7 @@ namespace timeline {
 namespace {
 
 constexpr uint64_t tl_seq_raw(uint64_t seq) {
-    return seq & ~(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN);
+    return garnet_timeline_seq_raw(seq);
 }
 
 inline kern_return_t pure_rc_to_kr(uint32_t rc) {
@@ -447,8 +447,6 @@ bool TimelineSyncobjManager::recordDispatchedSignalLocked(uint32_t objIdx, uint3
         o.pending_ring_kind = (ringKind < 2u) ? ringKind : 0u;
         if (nextDepth > o.dag_depth) o.dag_depth = nextDepth;
     }
-    /* If a ring reset already wiped up to seqno while dispatchFn_ was running outside lock_,
-     * complete the wiped GPU signal immediately so waiters never stall. */
     if (ringKind < 2u && rawSeqno != 0ull && rawSeqno <= lastResetSeqno_[ringKind] &&
         !o.poisoned && sigVal > o.signaled_value) {
         o.signaled_value = sigVal;
@@ -968,6 +966,11 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
             return kIOReturnNotReady;
         }
         syncAllHwSlotsLocked();
+        rdna4n_cs_ib firstIb {};
+        if (view.num_ibs > 0u) {
+            memcpy(&firstIb, raw + view.ibs_offset, sizeof(firstIb));
+        }
+        const bool sdmaBatch = (view.num_ibs > 0u && firstIb.ip_type == RDNA4N_HW_IP_SDMA);
 
         for (uint32_t i = 0u; i < view.num_waits; ++i) {
             const uint32_t hi = garnet_timeline_find_handle(&slab_, sessionToken, waits[i].handle);
@@ -978,8 +981,10 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
             const uint32_t oi = slab_.handles[hi].obj_idx;
             waitObjIdx[i] = oi;
             waitObjId[i]  = slab_.objs[oi].obj_id;
-            const uint32_t route = garnet_timeline_classify_wait(
-                &slab_.objs[oi], waits[i].value, wbGpuAddrOfSlot(oi) != 0ull);
+            const bool hasWb = wbGpuAddrOfSlot(oi) != 0ull;
+            const uint32_t route = sdmaBatch
+                ? garnet_timeline_classify_sdma_wait(&slab_.objs[oi], waits[i].value, hasWb)
+                : garnet_timeline_classify_wait(&slab_.objs[oi], waits[i].value, hasWb);
             if (route == GARNET_TL_WAIT_ABORTED) {
                 IOLockUnlock(lock_);
                 return kTlKrAborted;
@@ -1163,7 +1168,7 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
     IOLockUnlock(lock_);
 
     const uint32_t ringKind =
-        (hwJob->num_ibs > 0u && hwJob->ibs[0].ip_type == RDNA4N_HW_IP_COMPUTE) ? 1u : 0u;
+        (hwJob->num_ibs > 0u) ? garnet_timeline_ring_kind_for_ip(hwJob->ibs[0].ip_type) : 0u;
     uint64_t seqno = 0ull;
     const kern_return_t dkr = dispatchFn_(dispatchCtx_, *hwJob, &seqno);
     tl_free(hwJob, sizeof(TimelineHardwareSubmit));
@@ -1392,10 +1397,13 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
             if (!isHead) continue;
 
             bool ready = true;
+            const bool sdmaBatch = (d.num_ibs > 0u && d.ibs[0].ip_type == RDNA4N_HW_IP_SDMA);
             for (uint32_t w = 0u; w < d.num_waits; ++w) {
                 const uint32_t oi = d.waits[w].obj_idx;
-                const uint32_t route = garnet_timeline_classify_wait(
-                    &slab_.objs[oi], d.waits[w].value, wbGpuAddrOfSlot(oi) != 0ull);
+                const bool hasWb = wbGpuAddrOfSlot(oi) != 0ull;
+                const uint32_t route = sdmaBatch
+                    ? garnet_timeline_classify_sdma_wait(&slab_.objs[oi], d.waits[w].value, hasWb)
+                    : garnet_timeline_classify_wait(&slab_.objs[oi], d.waits[w].value, hasWb);
                 if (route != GARNET_TL_WAIT_SATISFIED && route != GARNET_TL_WAIT_GPU_BOUNDED) {
                     ready = false;
                     break;
@@ -1448,10 +1456,13 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
         uint32_t pinnedCount = 0u;
         uint32_t sigReservedSlots[RDNA4N_TIMELINE_MAX_DEPS] {};
         uint32_t sigReservedCount = 0u;
+        const bool sdmaBatch = (chosen.num_ibs > 0u && chosen.ibs[0].ip_type == RDNA4N_HW_IP_SDMA);
         for (uint32_t w = 0u; w < chosen.num_waits; ++w) {
             const uint32_t oi = chosen.waits[w].obj_idx;
-            const uint32_t route = garnet_timeline_classify_wait(
-                &slab_.objs[oi], chosen.waits[w].value, wbGpuAddrOfSlot(oi) != 0ull);
+            const bool hasWb = wbGpuAddrOfSlot(oi) != 0ull;
+            const uint32_t route = sdmaBatch
+                ? garnet_timeline_classify_sdma_wait(&slab_.objs[oi], chosen.waits[w].value, hasWb)
+                : garnet_timeline_classify_wait(&slab_.objs[oi], chosen.waits[w].value, hasWb);
             if (route == GARNET_TL_WAIT_GPU_BOUNDED) {
                 hwJob->gpu_waits[promotedGpuWaits].wb_gpu_addr = wbGpuAddrOfSlot(oi);
                 hwJob->gpu_waits[promotedGpuWaits].value       = chosen.waits[w].value;
@@ -1510,13 +1521,16 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
         IOLockUnlock(lock_);
 
         const uint32_t ringKind =
-            (hwJob->num_ibs > 0u && hwJob->ibs[0].ip_type == RDNA4N_HW_IP_COMPUTE) ? 1u : 0u;
+            (hwJob->num_ibs > 0u) ? garnet_timeline_ring_kind_for_ip(hwJob->ibs[0].ip_type) : 0u;
         uint64_t seqno = 0ull;
         const kern_return_t dkr = dispatchFn_(dispatchCtx_, *hwJob, &seqno);
         tl_free(hwJob, sizeof(TimelineHardwareSubmit));
 
         bool wokeReset = false;
         IOLockLock(lock_);
+        const bool retryableDispatch = (dkr == kIOReturnNoResources ||
+                                        dkr == kIOReturnNoMemory ||
+                                        dkr == kIOReturnNoSpace);
         if (dkr == kIOReturnSuccess) {
             totalSwPromoted_++;
             totalGpuWaitsEmitted_ += promotedGpuWaits;
@@ -1528,13 +1542,18 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
                 }
             }
         } else {
-            for (uint32_t s = 0u; s < promotedSigCount; ++s) {
-                const uint32_t oi = promotedSigs[s].obj_idx;
-                if (oi < GARNET_TIMELINE_MAX_GLOBAL &&
-                    slab_.objs[oi].occupied &&
-                    slab_.objs[oi].obj_id == promotedSigs[s].obj_id) {
-                    slab_.objs[oi].poisoned = true;
-                    unbindObjFromRoPagesLocked(oi);
+            if (retryableDispatch) {
+                chosen.occupied = true;
+                swQueuedCount_++;
+            } else {
+                for (uint32_t s = 0u; s < promotedSigCount; ++s) {
+                    const uint32_t oi = promotedSigs[s].obj_idx;
+                    if (oi < GARNET_TIMELINE_MAX_GLOBAL &&
+                        slab_.objs[oi].occupied &&
+                        slab_.objs[oi].obj_id == promotedSigs[s].obj_id) {
+                        slab_.objs[oi].poisoned = true;
+                        unbindObjFromRoPagesLocked(oi);
+                    }
                 }
             }
         }
@@ -1557,7 +1576,8 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
             }
         }
         syncAllHwSlotsLocked();
-        const bool dispatchPoisoned = (dkr != kIOReturnSuccess && promotedSigCount > 0u);
+        const bool dispatchPoisoned = (dkr != kIOReturnSuccess && promotedSigCount > 0u &&
+                                       !retryableDispatch);
         if (wokeReset || promotedSigCount > 0u) {
             __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
 #ifdef KERNEL
@@ -1568,6 +1588,7 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
         if (wokeReset || expiredPoisoned || dispatchPoisoned) {
             deliverReadyWaiters();
         }
+        if (retryableDispatch) break;
     }
 }
 

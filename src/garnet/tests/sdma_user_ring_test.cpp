@@ -942,11 +942,93 @@ static void test_out_of_order_slots_keep_session_busy() {
     mgr.shutdown(rig.dev, rig.gmc);
 }
 
+static void test_sdma_timeline_packet_and_tracking() {
+    uint32_t w[GARNET_SDMA_PKT_WRITE_DW] {};
+    const uint64_t wb = 0x123456789ABCDEF0ull;
+    const uint64_t val = 0x0000000700000005ull;
+    check(garnet_sdma_pkt_write_linear_u64(w, wb, val) == GARNET_SDMA_PKT_WRITE_DW &&
+          w[0] == GARNET_SDMA_OP_WRITE &&
+          w[1] == 0x9ABCDEF0u && w[2] == 0x12345678u &&
+          (w[3] & 0xFFFFFu) == 1u &&
+          w[4] == 0x00000005u && w[5] == 0x00000007u,
+          "SDMA_OP_WRITE linear encodes 2-dword lo/hi payload with DW3 count = count_dw - 1");
+    check(garnet_sdma_pkt_write_linear_u64(w, 2ull, val) == 0u,
+          "SDMA_OP_WRITE rejects unaligned destination address");
+    check(garnet_sdma_pkt_write_linear_u64(w, wb, val) == GARNET_SDMA_PKT_WRITE_DW &&
+          (w[3] & (0x7u << 26)) == (GARNET_SDMA_WRITE_CACHE_POLICY_UC << 26),
+          "SDMA_OP_WRITE carries non-cached cache policy bits");
+
+    TestRig rig;
+    rig.setup(12u, 0u, 0u, 1u);
+    SdmaUserRingManager mgr;
+    check(mgr.init(rig.dev, rig.sdma) == kIOReturnSuccess, "Navi 44 init for timeline batch");
+    garnet_sdma_ring_alloc_in alloc{};
+    alloc.abi = RDNA4N_ABI_VERSION;
+    alloc.ring_size_bytes = 16384u;
+    alloc.preferred_slot = GARNET_SDMA_SLOT_ANY;
+    alloc.flags = GARNET_SDMA_RING_F_KERNEL_ASYNC;
+    garnet_sdma_ring_alloc_out aout{};
+    check(mgr.allocUserRing(rig.dev, rig.gmc, 0x1234ull, 4u, alloc, &aout) == kIOReturnSuccess &&
+          aout.slot_index == 0u,
+          "lease Navi 44 slot 0 for timeline batch");
+
+    GarnetSdmaTimelineBatch batch{};
+    batch.active = true;
+    batch.num_waits = 1u;
+    batch.waits[0] = GarnetSdmaTimelineOp{ 0xABCDE000ull, 17ull };
+    batch.num_signals = 1u;
+    batch.signals[0] = GarnetSdmaTimelineOp{ 0xABCDE008ull, 0x0000000400000009ull };
+    sdma_timeline_set_thread_batch(batch);
+
+    rdna4n_cs_ib ib{};
+    ib.va_start = 0x1000000ull;
+    ib.ib_bytes = 64u;
+    ib.ip_type = RDNA4N_HW_IP_SDMA;
+    garnet_sdma_submit_in req{};
+    req.abi = RDNA4N_ABI_VERSION;
+    req.ctx_id = 3u;
+    req.slot_index = GARNET_SDMA_SLOT_ANY;
+    req.num_ibs = 1u;
+    CrossQueueFenceMap fmap{};
+    garnet_sdma_submit_out sout{};
+    const kern_return_t rc =
+        mgr.submitAsyncIb(rig.dev, rig.gmc, 0x1234ull, 4u, req, &ib, fmap, &sout);
+    sdma_timeline_clear_thread_batch();
+    check(rc == kIOReturnSuccess, "timeline-tagged SDMA batch submits");
+
+    const SdmaSlotRuntime &rt = mgr.slotRuntime(sout.slot_index);
+    check(rig.ringDword(rt, 0) == (GARNET_SDMA_OP_POLL_REGMEM | (5u << 28) | (1u << 31)) &&
+          rig.ringDword(rt, 1) == 0xABCDE000u && rig.ringDword(rt, 3) == 17u,
+          "timeline wait emits SDMA_OP_POLL_REGMEM on the timeline WB address");
+    check(rig.ringDword(rt, 6) == GARNET_SDMA_OP_GCR_REQ &&
+          rig.ringDword(rt, 24) == GARNET_SDMA_OP_GCR_REQ,
+          "timeline batch emits GL2 GCR_REQ before user IBs and before timeline WRITE");
+    // 6 DW poll + 5 DW pre-GCR + 7 alignment NOPs + 6 DW INDIRECT = 24, then post-GCR at 24..28,
+    // WRITE at 29..34, kernel FENCE at 35..38, TRAP at 39..40.
+    check(rig.ringDword(rt, 24) == GARNET_SDMA_OP_GCR_REQ &&
+          rig.ringDword(rt, 29) == GARNET_SDMA_OP_WRITE &&
+          rig.ringDword(rt, 32) == (1u | (GARNET_SDMA_WRITE_CACHE_POLICY_UC << 26)) &&
+          rig.ringDword(rt, 33) == 9u && rig.ringDword(rt, 34) == 4u,
+          "post-IB GCR_REQ and 64-bit SDMA_OP_WRITE land strictly after user IBs before FENCE");
+    check(rig.ringDword(rt, 35) == (GARNET_SDMA_OP_FENCE | (3u << 16)) &&
+          rig.ringDword(rt, 39) == GARNET_SDMA_OP_TRAP,
+          "kernel FENCE and TRAP remain at batch tail after timeline signal");
+
+    // Selector-42 style submissions with no timeline sideband still contain no GCR/WRITE.
+    garnet_sdma_submit_out plain{};
+    check(mgr.submitAsyncIb(rig.dev, rig.gmc, 0x1234ull, 4u, req, &ib, fmap, &plain) == kIOReturnSuccess &&
+          rig.ringDword(rt, 41) == GARNET_SDMA_OP_NOP &&
+          rig.ringDword(rt, 42) == (GARNET_SDMA_OP_INDIRECT | (4u << 16)),
+          "plain SDMA submit remains unchanged and never emits timeline packets");
+    mgr.shutdown(rig.dev, rig.gmc);
+}
+
 int main() {
     test_multi_sku_slot_gating();
     test_privilege_vmid_session_and_bounds();
     test_cross_queue_poll_regmem_wraparound_and_cycles();
     test_s3_quiesce_resume_and_hang_quarantine();
+    test_sdma_timeline_packet_and_tracking();
     test_fixed_gart_slot_reuse_and_dummy_unbind();
     test_out_of_order_slots_keep_session_busy();
     check(gGfxOffGuardEnterCount > 0u && gGfxOffGuardEnterCount == gGfxOffGuardExitCount,

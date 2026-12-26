@@ -12,6 +12,12 @@
 #include "amdgpu_smu.h"
 #include "nbif_v6_3_1.h"
 
+#ifdef KERNEL
+#include <kern/thread.h>
+#else
+#include <pthread.h>
+#endif
+
 #define SDMA_UR_LOG(fmt, ...) AMDGPU_LOG("sdma-user", fmt, ##__VA_ARGS__)
 
 namespace amdgpu {
@@ -67,6 +73,36 @@ inline kern_return_t pure_rc_to_kr(uint32_t rc) {
 const SdmaUserRingManager *gBoundMgr = nullptr;
 const DeviceContext       *gBoundDev = nullptr;
 
+struct ThreadTimelineBatchSlot {
+    volatile uintptr_t ownerKey;
+    GarnetSdmaTimelineBatch batch;
+};
+
+constexpr uint32_t kThreadTimelineBatchSlots = 32u;
+static ThreadTimelineBatchSlot gThreadTimelineBatches[kThreadTimelineBatchSlots];
+
+inline uintptr_t currentThreadKey() {
+#ifdef KERNEL
+    return reinterpret_cast<uintptr_t>(current_thread());
+#else
+    return reinterpret_cast<uintptr_t>(pthread_self());
+#endif
+}
+
+inline bool threadBatchTake(GarnetSdmaTimelineBatch *out) {
+    if (!out) return false;
+    const uintptr_t key = currentThreadKey();
+    for (uint32_t i = 0u; i < kThreadTimelineBatchSlots; ++i) {
+        ThreadTimelineBatchSlot &slot = gThreadTimelineBatches[i];
+        if (__atomic_load_n(&slot.ownerKey, __ATOMIC_ACQUIRE) != key) continue;
+        if (__atomic_exchange_n(&slot.ownerKey, 0u, __ATOMIC_ACQ_REL) != key) continue;
+        *out = slot.batch;
+        slot.batch = GarnetSdmaTimelineBatch{};
+        return true;
+    }
+    return false;
+}
+
 // Kernel-owned ring staging write (wraps around power-of-2 ring in BAR0 VRAM).
 inline void ring_emit_dwords(const DeviceContext &dev, const SdmaSlotRuntime &rt,
                              uint64_t &wptrDw, const uint32_t *src, uint32_t count) {
@@ -78,6 +114,42 @@ inline void ring_emit_dwords(const DeviceContext &dev, const SdmaSlotRuntime &rt
 }
 
 } // namespace
+
+void sdma_timeline_set_thread_batch(const GarnetSdmaTimelineBatch &batch) {
+    if (!batch.active || batch.num_waits > GARNET_SDMA_TIMELINE_MAX_OPS ||
+        batch.num_signals > GARNET_SDMA_TIMELINE_MAX_OPS) {
+        return;
+    }
+    const uintptr_t key = currentThreadKey();
+    for (uint32_t i = 0u; i < kThreadTimelineBatchSlots; ++i) {
+        ThreadTimelineBatchSlot &slot = gThreadTimelineBatches[i];
+        if (__atomic_load_n(&slot.ownerKey, __ATOMIC_ACQUIRE) == key) {
+            slot.batch = batch;
+            return;
+        }
+    }
+    for (uint32_t i = 0u; i < kThreadTimelineBatchSlots; ++i) {
+        ThreadTimelineBatchSlot &slot = gThreadTimelineBatches[i];
+        uintptr_t expected = 0u;
+        if (__atomic_compare_exchange_n(&slot.ownerKey, &expected, key, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            slot.batch = batch;
+            return;
+        }
+    }
+}
+
+void sdma_timeline_clear_thread_batch() {
+    const uintptr_t key = currentThreadKey();
+    for (uint32_t i = 0u; i < kThreadTimelineBatchSlots; ++i) {
+        ThreadTimelineBatchSlot &slot = gThreadTimelineBatches[i];
+        if (__atomic_load_n(&slot.ownerKey, __ATOMIC_ACQUIRE) == key) {
+            (void)__atomic_exchange_n(&slot.ownerKey, 0u, __ATOMIC_ACQ_REL);
+            slot.batch = GarnetSdmaTimelineBatch{};
+            return;
+        }
+    }
+}
 
 bool SdmaUserRingManager::enterActiveOp() {
     __atomic_fetch_add(&inFlight_, 1u, __ATOMIC_SEQ_CST);
@@ -752,11 +824,19 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
 
                 if (rc == kIOReturnSuccess) {
                     const bool emitGcr = (req.flags & GARNET_SDMA_SUBMIT_F_GCR_SYNC) != 0u;
+                    GarnetSdmaTimelineBatch timelineBatch {};
+                    const bool hasTimelineBatch = threadBatchTake(&timelineBatch) &&
+                                                  timelineBatch.active &&
+                                                  garnet_sdma_timeline_batch_addrs_valid(&timelineBatch);
                     // Account for up to 7 alignment NOPs before each 6-DW SDMA_OP_INDIRECT.
                     const uint32_t needDw =
                         pollCount * GARNET_SDMA_PKT_POLL_REGMEM_DW +
-                        (emitGcr ? GARNET_SDMA_PKT_GCR_REQ_DW : 0u) +
+                        timelineBatch.num_waits * GARNET_SDMA_PKT_POLL_REGMEM_DW +
+                        ((emitGcr || (hasTimelineBatch && timelineBatch.num_waits > 0u))
+                             ? GARNET_SDMA_PKT_GCR_REQ_DW : 0u) +
                         req.num_ibs * (7u + GARNET_SDMA_PKT_INDIRECT_DW) +
+                        ((timelineBatch.num_signals > 0u) ? GARNET_SDMA_PKT_GCR_REQ_DW : 0u) +
+                        timelineBatch.num_signals * GARNET_SDMA_PKT_WRITE_DW +
                         (hasUserFence ? GARNET_SDMA_PKT_FENCE_DW : 0u) +
                         GARNET_SDMA_PKT_FENCE_DW +
                         GARNET_SDMA_PKT_TRAP_DW;
@@ -784,9 +864,18 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
                             ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_POLL_REGMEM_DW);
                             ++emittedPolls;
                         }
+                        for (uint32_t i = 0u; i < timelineBatch.num_waits; ++i) {
+                            uint32_t pkt[GARNET_SDMA_PKT_POLL_REGMEM_DW];
+                            const auto &op = timelineBatch.waits[i];
+                            garnet_sdma_pkt_poll_regmem(pkt, op.wb_gpu_addr,
+                                                        static_cast<uint32_t>(op.value),
+                                                        0xFFFFFFFFu, 10u, 0xFFFu);
+                            ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_POLL_REGMEM_DW);
+                            ++emittedPolls;
+                        }
 
                         // 2. Optional GL2 WB+INV cache rinse for user VMID.
-                        if (emitGcr) {
+                        if (emitGcr || timelineBatch.num_waits > 0u) {
                             uint32_t pkt[GARNET_SDMA_PKT_GCR_REQ_DW];
                             garnet_sdma_pkt_gcr_req_vmid(pkt, vmid);
                             ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_GCR_REQ_DW);
@@ -804,7 +893,22 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
                             ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_INDIRECT_DW);
                         }
 
-                        // 4. Optional user fence before kernel seqno.
+                        // 4. GL2 writeback before timeline writeback lands.
+                        if (timelineBatch.num_signals > 0u) {
+                            uint32_t pkt[GARNET_SDMA_PKT_GCR_REQ_DW];
+                            garnet_sdma_pkt_gcr_req_vmid(pkt, vmid);
+                            ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_GCR_REQ_DW);
+                        }
+
+                        // 5. 64-bit timeline signal writes (lo32/hi32, count_dw - 1 encoding).
+                        for (uint32_t i = 0u; i < timelineBatch.num_signals; ++i) {
+                            uint32_t pkt[GARNET_SDMA_PKT_WRITE_DW];
+                            const auto &op = timelineBatch.signals[i];
+                            (void)garnet_sdma_pkt_write_linear_u64(pkt, op.wb_gpu_addr, op.value);
+                            ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_WRITE_DW);
+                        }
+
+                        // 6. Optional user fence before kernel seqno.
                         if (hasUserFence) {
                             uint32_t pkt[GARNET_SDMA_PKT_FENCE_DW];
                             garnet_sdma_pkt_fence(pkt, fenceMap.user_fence_gpu_va,
@@ -812,7 +916,7 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
                             ring_emit_dwords(dev, rt, wptrDw, pkt, GARNET_SDMA_PKT_FENCE_DW);
                         }
 
-                        // 5. Kernel monotonic seqno fence + interrupt trap.
+                        // 7. Kernel monotonic seqno fence + interrupt trap.
                         {
                             uint32_t fpkt[GARNET_SDMA_PKT_FENCE_DW];
                             garnet_sdma_pkt_fence(fpkt, rt.wb_bus + GARNET_SDMA_WB_FENCE_OFFSET,

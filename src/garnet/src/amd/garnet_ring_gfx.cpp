@@ -1048,6 +1048,7 @@ kern_return_t n1c_dispatch_timeline_hw_job(void *,
     if (!pm.entered) return pm.status;
 
     const bool allowCompute = n1c_async_compute_on();
+    const bool allowSdma = gSdmaUserRings.activeSlots() > 0u;
     const uint32_t acceptedIbFlags =
         RDNA4N_IB_FLAG_PREAMBLE | RDNA4N_IB_FLAG_PREEMPT | RDNA4N_IB_FLAG_TC_WB_NOT_INVALIDATE;
     const uint32_t unsupportedIbFlags = (1u << 0) | (1u << 4) | (1u << 5) | (1u << 6);
@@ -1064,10 +1065,20 @@ kern_return_t n1c_dispatch_timeline_hw_job(void *,
             return kIOReturnBadArgument;
         }
         if (!va_is_canonical(rec.va_start) || (rec.va_start & 3ull) != 0ull) return kIOReturnBadArgument;
+        if (rec.ip_type == RDNA4N_HW_IP_SDMA && (rec.va_start & 31ull) != 0ull) {
+            return kIOReturnBadArgument;
+        }
         if (rec.ip_instance != 0u || rec.ring != 0u) return kIOReturnBadArgument;
         const bool ipOk = (rec.ip_type == RDNA4N_HW_IP_GFX) ||
-                          (allowCompute && rec.ip_type == RDNA4N_HW_IP_COMPUTE);
+                          (allowCompute && rec.ip_type == RDNA4N_HW_IP_COMPUTE) ||
+                          (allowSdma && rec.ip_type == RDNA4N_HW_IP_SDMA);
         if (!ipOk) return kIOReturnBadArgument;
+        if (rec.ip_type == RDNA4N_HW_IP_SDMA &&
+            (job.num_ibs > GARNET_SDMA_MAX_IBS_PER_SUBMIT ||
+             job.num_gpu_waits > GARNET_SDMA_MAX_WAIT_DEPS ||
+             job.num_gpu_sigs > GARNET_SDMA_MAX_WAIT_DEPS)) {
+            return kIOReturnBadArgument;
+        }
         if (batchIp == 0xFFFFFFFFu) batchIp = rec.ip_type;
         else if (rec.ip_type != batchIp) return kIOReturnBadArgument;
         ibVa[i]    = rec.va_start;
@@ -1105,6 +1116,22 @@ kern_return_t n1c_dispatch_timeline_hw_job(void *,
             return kIOReturnNotPermitted;
         }
     }
+    if (batchIp == RDNA4N_HW_IP_SDMA) {
+        for (uint32_t i = 0u; i < job.num_gpu_waits; ++i) {
+            const uint64_t addr = job.gpu_waits[i].wb_gpu_addr;
+            if (addr == 0ull || (addr & 7ull) != 0ull) {
+                IOLockUnlock(s->lock);
+                return kIOReturnBadArgument;
+            }
+        }
+        for (uint32_t i = 0u; i < job.num_gpu_sigs; ++i) {
+            const uint64_t addr = job.gpu_signals[i].wb_gpu_addr;
+            if (addr == 0ull || (addr & 7ull) != 0ull) {
+                IOLockUnlock(s->lock);
+                return kIOReturnBadArgument;
+            }
+        }
+    }
 
     if (s->ws && batchIp == RDNA4N_HW_IP_GFX) {
         n1c_gfx_qos_note_ws_submit(n1c_now_ns());
@@ -1115,6 +1142,16 @@ kern_return_t n1c_dispatch_timeline_hw_job(void *,
         compute_power_note_kcq_submit(batchIp == RDNA4N_HW_IP_COMPUTE);
     }
 
+    const bool hasFence = (job.flags & RDNA4N_CS_HAS_FENCE) != 0u;
+    uint64_t fenceAddr = 0ull;
+    if (hasFence) {
+        const IOReturn frc = resolve_fence_locked(s, job.fence_handle, job.fence_offset, &fenceAddr);
+        if (frc != kIOReturnSuccess) {
+            IOLockUnlock(s->lock);
+            return frc;
+        }
+    }
+
     uint32_t vmid = 0u;
     const IOReturn brc = vmid_bind_for_submit(s, &vmid);
     if (brc != kIOReturnSuccess) {
@@ -1122,33 +1159,101 @@ kern_return_t n1c_dispatch_timeline_hw_job(void *,
         return brc;
     }
 
-    const bool hasFence = (job.flags & RDNA4N_CS_HAS_FENCE) != 0u;
-    uint64_t fenceAddr = 0ull;
-    if (hasFence) {
-        const IOReturn frc = resolve_fence_locked(s, job.fence_handle, job.fence_offset, &fenceAddr);
-        if (frc != kIOReturnSuccess) {
-            vmid_end_submit(s, vmid);
-            IOLockUnlock(s->lock);
-            return frc;
-        }
-    }
-
     uint64_t emittedSeq = 0ull;
     IOReturn src = kIOReturnSuccess;
-    if (batchIp == RDNA4N_HW_IP_COMPUTE) {
+    if (batchIp == RDNA4N_HW_IP_SDMA) {
+        const uint64_t tok = make_session_token(ref);
+        sdma_user::CrossQueueFenceMap fenceMap {};
+        fenceMap.fence_gpu_addr[GARNET_RING_KIND_GFX] =
+            gCtx->cp.wb_cpu ? (gCtx->cp.wb_bus + kWbOffsetNativeSeq) : 0ull;
+        fenceMap.fence_gpu_addr[GARNET_RING_KIND_COMPUTE] =
+            gCtx->kcq.wb_cpu ? (gCtx->kcq.wb_bus + kWbOffsetComputeSeq) : 0ull;
+        fenceMap.fence_gpu_addr[GARNET_RING_KIND_VCN] = 0ull;
+        fenceMap.fence_gpu_addr[GARNET_RING_KIND_SDMA] = 0ull;
+        fenceMap.emitted_by_ring[GARNET_RING_KIND_GFX] =
+            __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+        fenceMap.retired_by_ring[GARNET_RING_KIND_GFX] = gfx_seq_read();
+        fenceMap.emitted_by_ring[GARNET_RING_KIND_COMPUTE] =
+            __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
+        fenceMap.retired_by_ring[GARNET_RING_KIND_COMPUTE] = kcq_seq_read();
+        fenceMap.emitted_by_ring[GARNET_RING_KIND_VCN] = gCtx->vcn.userEmitted;
+        fenceMap.retired_by_ring[GARNET_RING_KIND_VCN] = gCtx->vcn.userRetired;
+        fenceMap.user_fence_gpu_va = fenceAddr;
+
+        garnet_sdma_submit_in req {};
+        req.abi = RDNA4N_ABI_VERSION;
+        req.ctx_id = job.ctx_id;
+        req.slot_index = GARNET_SDMA_SLOT_ANY;
+        req.num_ibs = job.num_ibs;
+        req.flags = hasFence ? GARNET_SDMA_SUBMIT_F_HAS_FENCE : 0u;
+
+        garnet_sdma_submit_out gout {};
+        kern_return_t sdr = kIOReturnSuccess;
+        if (job.num_gpu_waits > 0u || job.num_gpu_sigs > 0u) {
+            GarnetSdmaTimelineBatch const tb = [&]() {
+                GarnetSdmaTimelineBatch b {};
+                b.active = true;
+                b.num_waits = job.num_gpu_waits;
+                b.num_signals = job.num_gpu_sigs;
+                for (uint32_t i = 0u; i < job.num_gpu_waits; ++i) {
+                    b.waits[i] = GarnetSdmaTimelineOp{
+                        job.gpu_waits[i].wb_gpu_addr, job.gpu_waits[i].value };
+                }
+                for (uint32_t i = 0u; i < job.num_gpu_sigs; ++i) {
+                    b.signals[i] = GarnetSdmaTimelineOp{
+                        job.gpu_signals[i].wb_gpu_addr, job.gpu_signals[i].value };
+                }
+                return b;
+            }();
+            sdma_user::sdma_timeline_set_thread_batch(tb);
+            sdr = gSdmaUserRings.submitAsyncIb(
+                *gCtx->dev, gCtx->gmc, tok, vmid, req, job.ibs, fenceMap, &gout);
+            sdma_user::sdma_timeline_clear_thread_batch();
+        } else {
+            sdr = gSdmaUserRings.submitAsyncIb(
+                *gCtx->dev, gCtx->gmc, tok, vmid, req, job.ibs, fenceMap, &gout);
+        }
+
+        if (sdr == kIOReturnSuccess) {
+            const uint64_t rawSeq = garnet_seq_raw(gout.seqno);
+            {
+                ScopedLock vl(gVmidLock);
+                if (!s->ws && gVmidPool.ownerOf(vmid) == reinterpret_cast<uintptr_t>(s)) {
+                    gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainSdma0 + gout.slot_index, rawSeq);
+                }
+                if (!s->ws) gVmidPool.endSubmit(vmid);
+            }
+            s->sdmaSlotSeq[gout.slot_index] = rawSeq;
+            if (rawSeq > s->lastSdmaSeq) {
+                s->lastSdmaSeq = rawSeq;
+                s->lastSdmaSubmitNs = n1c_now_ns();
+            }
+            n1c_session_seqno_publish_locked(s);
+            trace_ring_emit(RDNA4N_TRACE_EV_SDMA_SUBMIT, 0u, s->id,
+                            trace_ring::trace_pid_of(s->ownerPid), rawSeq, vmid, 0ull);
+            emittedSeq = gout.seqno;
+        } else {
+            if (!s->ws) {
+                ScopedLock vl(gVmidLock);
+                gVmidPool.endSubmit(vmid);
+            }
+        }
+        src = sdr;
+    } else if (batchIp == RDNA4N_HW_IP_COMPUTE) {
         src = kcq_submit_timeline(s, vmid, ibVa, ibBytes, job.num_ibs,
                                   hasFence, fenceAddr,
                                   job.gpu_waits, job.num_gpu_waits,
                                   job.gpu_signals, job.num_gpu_sigs,
                                   &emittedSeq);
+        vmid_end_submit(s, vmid);
     } else {
         src = ring_submit_timeline(s, vmid, ibVa, ibBytes, job.num_ibs,
                                    hasFence, fenceAddr,
                                    job.gpu_waits, job.num_gpu_waits,
                                    job.gpu_signals, job.num_gpu_sigs,
                                    &emittedSeq);
+        vmid_end_submit(s, vmid);
     }
-    vmid_end_submit(s, vmid);
 
     if (src == kIOReturnSuccess) {
         *outSeqno = emittedSeq;

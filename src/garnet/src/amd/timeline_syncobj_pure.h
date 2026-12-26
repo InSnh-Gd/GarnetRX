@@ -315,6 +315,10 @@ static inline uint64_t garnet_timeline_mix64(uint64_t x) {
     return x ? x : 1ull;
 }
 
+static inline uint64_t garnet_timeline_seq_raw(uint64_t seq) {
+    return seq & ~(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | RDNA4N_SEQ_RING_SDMA);
+}
+
 static inline void garnet_timeline_slab_init(struct GarnetTimelineSlab *s, uint64_t seed) {
     if (!s) return;
     s->next_obj_id = 1u;
@@ -720,6 +724,25 @@ static inline uint32_t garnet_timeline_classify_wait(const struct GarnetTimeline
     return GARNET_TL_WAIT_DEFER_SW;
 }
 
+static inline uint32_t garnet_timeline_classify_sdma_wait(const struct GarnetTimelineObj *o,
+                                                          uint64_t target_value,
+                                                          bool has_gpu_wb_addr) {
+    if (!o || !o->occupied) return GARNET_TL_WAIT_ABORTED;
+    if (o->poisoned) return GARNET_TL_WAIT_ABORTED;
+    if (o->signaled_value >= target_value) return GARNET_TL_WAIT_SATISFIED;
+    if (garnet_timeline_is_unresolvable_orphan(o, target_value)) return GARNET_TL_WAIT_ABORTED;
+    if (!has_gpu_wb_addr) return GARNET_TL_WAIT_DEFER_SW;
+    /* SDMA v7.0 POLL_REGMEM compares only 32 bits; defer at rollover. */
+    if (target_value > 0xFFFFFFFFull || o->pending_gpu_value > 0xFFFFFFFFull) {
+        return GARNET_TL_WAIT_DEFER_SW;
+    }
+    if (o->pending_gpu_value >= target_value &&
+        o->dag_depth < GARNET_TIMELINE_MAX_GPU_DAG_DEPTH) {
+        return GARNET_TL_WAIT_GPU_BOUNDED;
+    }
+    return GARNET_TL_WAIT_DEFER_SW;
+}
+
 static inline uint64_t garnet_timeline_clamp_timeout(uint64_t req_ns) {
     if (req_ns == 0ull) return GARNET_TIMELINE_DEFAULT_TIMEOUT_NS;
     return (req_ns > GARNET_TIMELINE_MAX_TIMEOUT_NS) ? GARNET_TIMELINE_MAX_TIMEOUT_NS : req_ns;
@@ -859,6 +882,12 @@ struct GarnetTimelineSubmitView {
     uint32_t signals_offset;
     uint32_t ibs_offset;
 };
+
+static inline uint32_t garnet_timeline_ring_kind_for_ip(uint32_t ip_type) {
+    if (ip_type == RDNA4N_HW_IP_COMPUTE) return 1u;
+    if (ip_type == RDNA4N_HW_IP_SDMA)    return 2u;
+    return 0u;
+}
 
 static inline uint32_t garnet_timeline_parse_submit(const void *buf,
                                                     uint32_t bytes,

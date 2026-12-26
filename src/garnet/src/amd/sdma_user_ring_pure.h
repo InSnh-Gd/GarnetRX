@@ -770,6 +770,7 @@ static inline bool garnet_sdma_eval_deps_ready(const struct GarnetSdmaCrossQueue
 /* ---- Pure SDMA v7.0 packet encoders (AMD MIT sdma_v6_0_0_pkt_open.h / sdma_v7_0.c) ---- */
 
 #define GARNET_SDMA_PKT_NOP_DW          1u
+#define GARNET_SDMA_PKT_WRITE_DW        6u
 #define GARNET_SDMA_PKT_TRAP_DW         2u
 #define GARNET_SDMA_PKT_FENCE_DW        4u
 #define GARNET_SDMA_PKT_GCR_REQ_DW      5u
@@ -777,6 +778,7 @@ static inline bool garnet_sdma_eval_deps_ready(const struct GarnetSdmaCrossQueue
 #define GARNET_SDMA_PKT_POLL_REGMEM_DW  6u
 
 #define GARNET_SDMA_OP_NOP              0u
+#define GARNET_SDMA_OP_WRITE            2u
 #define GARNET_SDMA_OP_INDIRECT         4u
 #define GARNET_SDMA_OP_FENCE            5u
 #define GARNET_SDMA_OP_TRAP             6u
@@ -786,6 +788,8 @@ static inline bool garnet_sdma_eval_deps_ready(const struct GarnetSdmaCrossQueue
 
 #define GARNET_SDMA_POLL_FUNC_GE        5u
 #define GARNET_SDMA_POLL_MEM_BIT        (1u << 31)
+#define GARNET_SDMA_WRITE_SUBOP_LINEAR  0u
+#define GARNET_SDMA_WRITE_CACHE_POLICY_UC 0x7u
 
 static inline uint32_t garnet_sdma_pkt_poll_regmem(uint32_t out[GARNET_SDMA_PKT_POLL_REGMEM_DW],
                                                    uint64_t fence_gpu_addr,
@@ -833,6 +837,52 @@ static inline uint32_t garnet_sdma_pkt_indirect(uint32_t out[GARNET_SDMA_PKT_IND
     return GARNET_SDMA_PKT_INDIRECT_DW;
 }
 
+/* SDMA 7.0 linear WRITE: DW3 encodes (count_dw - 1) plus the 3-bit cache policy. */
+static inline uint32_t garnet_sdma_pkt_write_linear_u64(uint32_t out[GARNET_SDMA_PKT_WRITE_DW],
+                                                        uint64_t dst_gpu_addr,
+                                                        uint64_t value) {
+    if (!out || (dst_gpu_addr & 3ull) != 0ull) return 0u;
+    out[0] = GARNET_SDMA_OP_WRITE | (GARNET_SDMA_WRITE_SUBOP_LINEAR << 8);
+    out[1] = (uint32_t)(dst_gpu_addr & 0xFFFFFFFFull);
+    out[2] = (uint32_t)(dst_gpu_addr >> 32);
+    out[3] = 1u | (GARNET_SDMA_WRITE_CACHE_POLICY_UC << 26);
+    out[4] = (uint32_t)(value & 0xFFFFFFFFull);
+    out[5] = (uint32_t)(value >> 32);
+    return GARNET_SDMA_PKT_WRITE_DW;
+}
+
+/* Kmalloc-free container shared with the SDMA manager's selector-54 handoff. */
+enum {
+    GARNET_SDMA_TIMELINE_MAX_OPS = 8u,
+};
+
+struct GarnetSdmaTimelineOp {
+    uint64_t wb_gpu_addr;
+    uint64_t value;
+};
+
+struct GarnetSdmaTimelineBatch {
+    bool active;
+    uint32_t num_waits;
+    uint32_t num_signals;
+    struct GarnetSdmaTimelineOp waits[GARNET_SDMA_TIMELINE_MAX_OPS];
+    struct GarnetSdmaTimelineOp signals[GARNET_SDMA_TIMELINE_MAX_OPS];
+};
+
+static inline bool garnet_sdma_timeline_batch_addrs_valid(const struct GarnetSdmaTimelineBatch *b) {
+    if (!b || !b->active || b->num_waits > GARNET_SDMA_TIMELINE_MAX_OPS ||
+        b->num_signals > GARNET_SDMA_TIMELINE_MAX_OPS) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < b->num_waits; ++i) {
+        if (b->waits[i].wb_gpu_addr == 0ull || (b->waits[i].wb_gpu_addr & 7ull) != 0ull) return false;
+    }
+    for (uint32_t i = 0u; i < b->num_signals; ++i) {
+        if (b->signals[i].wb_gpu_addr == 0ull || (b->signals[i].wb_gpu_addr & 7ull) != 0ull) return false;
+    }
+    return true;
+}
+
 static inline uint32_t garnet_sdma_pkt_fence(uint32_t out[GARNET_SDMA_PKT_FENCE_DW],
                                              uint64_t fence_gpu_addr,
                                              uint32_t value) {
@@ -876,6 +926,17 @@ static inline uint32_t garnet_sdma_encode_rb_cntl(uint32_t ring_dwords,
 
 #ifdef __cplusplus
 }
+
+namespace amdgpu {
+namespace sdma_user {
+
+// Installs the calling thread's selector-54 SDMA timeline batch for the next
+// SdmaUserRingManager::submitAsyncIb() call on the same thread.
+void sdma_timeline_set_thread_batch(const GarnetSdmaTimelineBatch &batch);
+void sdma_timeline_clear_thread_batch();
+
+} // namespace sdma_user
+} // namespace amdgpu
 #endif
 
 #endif /* GARNET_SDMA_USER_RING_PURE_H */

@@ -1638,6 +1638,9 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     if (gSdmaUserRings.activeSlots() > 0u) infoFlags |= RDNA4N_CAP_ASYNC_SDMA;
     if (s->seqnoMd != nullptr) infoFlags |= RDNA4N_CAP_SEQNO_RO_PAGE;
     if (gTimelineMgr.isReady()) infoFlags |= RDNA4N_CAP_TIMELINE_SYNCOBJ;
+    if (gSdmaUserRings.activeSlots() > 0u && gTimelineMgr.isReady()) {
+        infoFlags |= RDNA4N_CAP_SDMA_TIMELINE;
+    }
     if (!s->ws && gMesUmq.isReady()) infoFlags |= RDNA4N_CAP_MES_UMQ;
     if (ioaccel_res::is_cap_advertised()) infoFlags |= RDNA4N_CAP_IOACCEL_RES;
     infoFlags |= RDNA4N_CAP_VRAM_PRESSURE;
@@ -2897,7 +2900,9 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
         const uint64_t rawSeq = garnet_seq_raw(gout.seqno);
         if (!s->ws) {
             ScopedLock vl(gVmidLock);
-            gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainSdma0 + gout.slot_index, rawSeq);
+            if (gVmidPool.ownerOf(vmid) == reinterpret_cast<uintptr_t>(s)) {
+                gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainSdma0 + gout.slot_index, rawSeq);
+            }
             gVmidPool.endSubmit(vmid);
         }
         s->sdmaSlotSeq[gout.slot_index] = rawSeq;

@@ -987,6 +987,112 @@ static void test_timeline_retiring_wb_slot_and_async_non_reentrancy() {
     h.teardown();
 }
 
+static void test_sdma_timeline_deferral_mask_and_retry() {
+    check(garnet_timeline_seq_raw(RDNA4N_SEQ_RING_SDMA | 0x1234ull) == 0x1234ull,
+          "timeline seq raw mask clears the SDMA ring tag");
+    GarnetTimelineObj obj {};
+    obj.occupied = true;
+    obj.pending_gpu_value = 20ull;
+    obj.signaled_value = 10ull;
+    obj.dag_depth = 1u;
+    check(garnet_timeline_classify_sdma_wait(&obj, 20ull, true) == GARNET_TL_WAIT_GPU_BOUNDED,
+          "SDMA wait <= 32-bit pending GPU value stays hardware-bounded");
+    check(garnet_timeline_classify_sdma_wait(&obj, 0x100000000ull, true) == GARNET_TL_WAIT_DEFER_SW,
+          "SDMA wait target > 0xFFFFFFFF defers to software queue");
+    obj.pending_gpu_value = 0x100000001ull;
+    check(garnet_timeline_classify_sdma_wait(&obj, 20ull, true) == GARNET_TL_WAIT_DEFER_SW,
+          "SDMA wait defers when pending GPU value exceeds 32-bit range");
+    obj.signaled_value = 20ull;
+    obj.pending_gpu_value = 20ull;
+    obj.dag_depth = 0u;
+    check(garnet_timeline_classify_sdma_wait(&obj, 20ull, true) == GARNET_TL_WAIT_SATISFIED,
+          "satisfied SDMA wait emits nothing");
+
+    TimelineTestHarness h;
+    h.setup();
+    constexpr uint64_t kSess = 0x6001ull;
+    rdna4n_timeline_create_out waitTl{}, sigTl{};
+    check(h.mgr.create(kSess, 501u, rdna4n_timeline_create_in{ 20ull, 0u, 0u }, &waitTl) == kIOReturnSuccess &&
+          h.mgr.create(kSess, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &sigTl) == kIOReturnSuccess,
+          "create timelines for SDMA deferral test");
+
+    auto highWait = h.buildSubmitPayload(
+        1u,
+        { rdna4n_timeline_dep{ waitTl.handle, 0u, 0x100000000ull } },
+        {},
+        1u);
+    auto *wHdr = reinterpret_cast<rdna4n_cs_timeline_in *>(highWait.data());
+    auto *wIb = reinterpret_cast<rdna4n_cs_ib *>(
+        highWait.data() + sizeof(rdna4n_cs_timeline_in) +
+        wHdr->num_waits * sizeof(rdna4n_timeline_dep));
+    wIb->ip_type = RDNA4N_HW_IP_SDMA;
+    wIb->va_start = 0x10000020ull;
+    rdna4n_cs_timeline_out out{};
+    check(h.mgr.submitTimeline(kSess, highWait.data(), static_cast<uint32_t>(highWait.size()), &out) == kIOReturnSuccess &&
+          (out.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u && h.jobs.empty(),
+          "SDMA wait > 0xFFFFFFFF routes through SW queue instead of 32-bit POLL_REGMEM");
+    h.mgr.drainSession(kSess);
+
+    // Simulate an in-flight GPU signal, then a low-32-bit SDMA wait on it.
+    rdna4n_timeline_create_out srcTl{};
+    check(h.mgr.create(kSess, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &srcTl) == kIOReturnSuccess,
+          "create SDMA wait source timeline");
+    auto sigPayload = h.buildSubmitPayload(2u, {}, { rdna4n_timeline_dep{ srcTl.handle, 0u, 10ull } });
+    rdna4n_cs_timeline_out sigOut{};
+    check(h.mgr.submitTimeline(kSess, sigPayload.data(), static_cast<uint32_t>(sigPayload.size()), &sigOut) == kIOReturnSuccess,
+          "dispatch first GPU signal to establish pending_gpu_value");
+    auto sdmaWait = h.buildSubmitPayload(
+        2u,
+        { rdna4n_timeline_dep{ srcTl.handle, 0u, 10ull } },
+        {},
+        1u);
+    auto *sHdr = reinterpret_cast<rdna4n_cs_timeline_in *>(sdmaWait.data());
+    auto *sIb = reinterpret_cast<rdna4n_cs_ib *>(
+        sdmaWait.data() + sizeof(rdna4n_cs_timeline_in) +
+        sHdr->num_waits * sizeof(rdna4n_timeline_dep));
+    sIb->ip_type = RDNA4N_HW_IP_SDMA;
+    sIb->va_start = 0x10000020ull;
+    rdna4n_cs_timeline_out waitOut{};
+    check(h.mgr.submitTimeline(kSess, sdmaWait.data(), static_cast<uint32_t>(sdmaWait.size()), &waitOut) == kIOReturnSuccess &&
+          (waitOut.flags & RDNA4N_CS_TL_OUT_GPU_WAIT) != 0u &&
+          h.jobs.back().num_gpu_waits == 1u && h.jobs.back().waits[0].value == 10ull,
+          "SDMA wait within 32-bit range emits GPU wait");
+
+    // Deferred retry must roll back reservations and preserve (not poison) the signal timeline.
+    rdna4n_timeline_create_out defWait{}, defSig{};
+    check(h.mgr.create(kSess, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &defWait) == kIOReturnSuccess &&
+          h.mgr.create(kSess, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &defSig) == kIOReturnSuccess,
+          "create timelines for retryable dispatch test");
+    auto defPayload = h.buildSubmitPayload(
+        3u,
+        { rdna4n_timeline_dep{ defWait.handle, 0u, 5ull } },
+        { rdna4n_timeline_dep{ defSig.handle, 0u, 9ull } });
+    rdna4n_cs_timeline_out defOut{};
+    check(h.mgr.submitTimeline(kSess, defPayload.data(), static_cast<uint32_t>(defPayload.size()), &defOut) == kIOReturnSuccess &&
+          (defOut.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u,
+          "future wait queues for retryable dispatch test");
+    h.blockOnNextDispatch.store(true, std::memory_order_release);
+    h.enteredDispatch.store(false, std::memory_order_release);
+    h.allowDispatchExit.store(false, std::memory_order_release);
+    h.blockedDispatchResult.store(kIOReturnNoResources, std::memory_order_release);
+    std::thread worker([&]() {
+        check(h.mgr.signalCpu(kSess, defWait.handle, 5ull, nullptr) == kIOReturnSuccess,
+              "signal wakes deferred retryable SDMA job");
+    });
+    while (!h.enteredDispatch.load(std::memory_order_acquire)) std::this_thread::yield();
+    h.allowDispatchExit.store(true, std::memory_order_release);
+    worker.join();
+    uint64_t qv = 0ull, qf = 0ull;
+    check(h.mgr.query(kSess, defSig.handle, &qv, &qf) == kIOReturnSuccess &&
+          (qf & RDNA4N_TIMELINE_STATE_POISONED) == 0u,
+          "kIOReturnNoResources rolls back reservations without poisoning signal timeline");
+    h.mgr.onProgress();
+    check(h.jobs.back().num_gpu_sigs == 1u && h.jobs.back().sigs[0].value == 9ull,
+          "deferred SDMA job can retry cleanly after kIOReturnNoResources");
+
+    h.teardown();
+}
+
 // ---- 6. MES 12.1 UMQ Multi-Queue, Exclusive BAR2 Pages, GART wptr, Idle-DPM --
 struct FakeUmqResetCall {
     uint32_t queueType;
@@ -2674,6 +2780,7 @@ int main() {
     test_timeline_issue18_orphan_refcount_and_producer_admission();
     test_vram_pressure_watermarks_all_skus();
     test_timeline_retiring_wb_slot_and_async_non_reentrancy();
+    test_sdma_timeline_deferral_mask_and_retry();
     test_mes_umq_exclusive_doorbell_pages();
     test_vcn5_multi_concurrent_queue_and_quarantine();
     test_timeline_ro_counter_page();
