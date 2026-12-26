@@ -156,9 +156,14 @@ static inline bool garnet_hda_control_read(
 	if (control == NULL || out == NULL) {
 		return false;
 	}
-	for (uint32_t attempt = 0u; attempt < 8u; ++attempt) {
+	// The writer holds the page for a few hundred nanoseconds. Giving up sooner makes the caller
+	// switch to its own clock, which the HAL hears as a jump.
+	for (uint32_t attempt = 0u; attempt < 256u; ++attempt) {
 		const uint32_t seq1 = __atomic_load_n(&control->seq, __ATOMIC_ACQUIRE);
 		if ((seq1 & 1u) != 0u) {
+#if defined(__x86_64__) || defined(__i386__)
+			__builtin_ia32_pause();
+#endif
 			continue;
 		}
 		struct garnet_hda_control_snapshot snap;
