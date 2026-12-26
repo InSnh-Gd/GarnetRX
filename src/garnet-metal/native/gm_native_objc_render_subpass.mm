@@ -1924,14 +1924,6 @@ RenderPassCoalesceBlock &RenderPassCoalesceGroup::add_block(
     if (block->encoder) {
         block->core = block->encoder->core;
         block->pools = block->encoder->pools;
-        block->logVA = block->encoder->logVA;
-        block->targetW = block->encoder->targetW;
-        block->targetH = block->encoder->targetH;
-        block->targetSamples = block->encoder->targetSamples;
-        block->rtArrayLen = block->encoder->rtArrayLen;
-        block->resolveLayers = block->encoder->resolveLayers;
-        block->samplePositions = block->encoder->samplePositions;
-        block->areaLimited = block->encoder->areaLimited;
         if (block->pools &&
             std::find(pools.begin(), pools.end(), block->pools) == pools.end()) {
             pools.push_back(block->pools);
@@ -2177,7 +2169,7 @@ NSError *render_coalesce_submit_group(RenderPassCoalesceGroup &group,
                     }
                 }
                 auto retire = group.retire;
-                __block auto retireState = retire;
+                auto retireState = retire;
                 group.submitOut.post_retire_block = [^(BOOL confirmed) {
                     if (confirmed) {
                         __atomic_thread_fence(__ATOMIC_ACQUIRE);

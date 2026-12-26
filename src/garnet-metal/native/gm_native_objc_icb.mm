@@ -290,7 +290,6 @@ uint8_t *mapped_contents(id buffer) {
             if (_sparse) {
                 std::lock_guard<std::mutex> lock(_sparseMutex);
                 auto &dstSlot = _sparseSlots[static_cast<uint32_t>(to)];
-                dstSlot.resize(_slotStrideBytes);
                 std::memcpy(dstSlot.data(), staged[i].data(),
                             _slotStrideBytes);
             } else if (void *slot = [self gmCpuSlotAtIndex:to]) {

@@ -2080,7 +2080,8 @@ static gm::native::NativePretranslatePool *ensure_native_pretranslate_pool(
                         gm::native::ba::ArchiveEnv cacheEnv{};
                         gm::native::Sha256Digest cacheKey{};
                         if (gm::native::mtl::build_compute_disk_cache_key(
-                                _core, fn, bcSlice, nsName, ls, false, false, cacheEnv, cacheKey)) {
+                                _core, fn, bcSlice, nsName, ls, false, false, false, false, 0u,
+                                cacheEnv, cacheKey)) {
                             const uint32_t nameLen = static_cast<uint32_t>(idx.name.size());
                             std::vector<uint8_t> jobPayload;
                             jobPayload.resize(56u + nameLen + bcLen);

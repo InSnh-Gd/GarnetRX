@@ -17,7 +17,7 @@
 #include "gm_native_compute_pure.h"
 #include "gm_native_gfx_pure.h"
 #include "gm_native_gfx_runner.h"
-#include "gm_native_nir_meta_compute.h"
+#include "gm_nir_meta_compute.h"
 #include "gm_native_sync.h"
 
 #include <algorithm>

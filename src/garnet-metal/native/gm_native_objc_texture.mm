@@ -823,6 +823,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 uint64_t importBytes = 0ull;
                 uint64_t planeAvailBytes = 0ull;
                 std::shared_ptr<gm::native::NativeHostImportEntry> hostBacking;
+                gm::native::NativeHostImportCacheKey hostKey = {};
+                bool cacheEnabled = false;
+                bool cacheableSurface = true;
                 if (useHostImport && base &&
                     gm::native::iosurface_host_import_allowed(
                         _iosPlan.path, static_cast<uint64_t>(lockedAlloc),
@@ -847,7 +850,6 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 }
                 if (importPtr && importBytes > 0ull && planeAvailBytes >= span) {
                     std::string herr;
-                    gm::native::NativeHostImportCacheKey hostKey = {};
                     hostKey.iosurface_id = iosDesc.iosurface_id;
                     hostKey.plane = static_cast<uint32_t>(_iosurfacePlane);
                     hostKey.surf_base = surfBase;
@@ -858,12 +860,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                     hostKey.height = static_cast<uint32_t>(_desc.height);
                     hostKey.pixel_format = static_cast<uint32_t>(_desc.pixel_format);
 
-                    const bool cacheEnabled = gm::native::native_host_import_cache_env_enabled(
+                    cacheEnabled = gm::native::native_host_import_cache_env_enabled(
                         std::getenv("GARNET_NO_HOST_IMPORT_CACHE"));
                     core->hostImportCache.set_enabled(cacheEnabled);
                     core->hostImportCache.set_cap_bytes(
                         gm::native::native_host_import_cache_byte_cap(isWs));
-                    bool cacheableSurface = true;
 #if defined(__APPLE__)
                     uint32_t oldPurgeableState = 0u;
                     cacheableSurface = IOSurfaceSetPurgeable(
@@ -2354,7 +2355,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return;
     bool pending;
     {
-        if (!root->_ioAccelState || !root->_ioAccelStateMu) return NO;
+        if (!root->_ioAccelState || !root->_ioAccelStateMu) return;
         std::lock_guard<std::mutex> lock(*root->_ioAccelStateMu);
         pending = root->_ioAccelState->requires_cpu_read_sync();
     }

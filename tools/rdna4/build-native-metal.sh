@@ -222,6 +222,7 @@ collect_garnet_native_sources() {
         [ -f "${f}" ] || continue
         GARNET_NATIVE_SRCS+=("${f}")
     done
+    GARNET_NATIVE_SRCS+=("${REPO_ROOT}/src/garnet-metal/core/gm_gate_policy.c")
     [ "${#GARNET_NATIVE_SRCS[@]}" -gt 0 ] || fail "no gm_native_*.cpp sources found in ${native_dir}"
 }
 
@@ -563,6 +564,10 @@ compile_unit() {
     shift 2
     local extra=()
     case "${src}" in
+        *.c)
+            clang -std=gnu11 "${COMMON_CFLAGS[@]}" "$@" -c "${src}" -o "${obj}"
+            return
+            ;;
         *.mm) extra+=(-fobjc-arc) ;;
         *.m)
             clang -std=gnu11 -fobjc-arc "${COMMON_CFLAGS[@]}" "$@" -c "${src}" -o "${obj}"
