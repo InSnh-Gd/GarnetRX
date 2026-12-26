@@ -607,9 +607,9 @@ public enum SystemDiskInstaller {
         #endif
     }
 
-    /// Retains the `keepCount` most recent `install-*` backup directories under `backupsRoot`
+    /// Retains the `keepCount` most recent `<prefix>*` backup directories under `backupsRoot`
     /// and removes older snapshots so repeated upgrades do not accumulate stale copies.
-    static func pruneOldInstallBackups(in backupsRoot: URL, keepCount: Int = 3) {
+    static func pruneOldBackups(in backupsRoot: URL, prefix: String, keepCount: Int = 3) {
         guard keepCount >= 1 else { return }
         let fm = FileManager.default
         var rootSt = stat()
@@ -619,8 +619,8 @@ public enum SystemDiskInstaller {
         guard let names = try? fm.contentsOfDirectory(atPath: backupsRoot.path) else {
             return
         }
-        let installDirs = names.compactMap { name -> URL? in
-            guard name.hasPrefix("install-") else { return nil }
+        let backupDirs = names.compactMap { name -> URL? in
+            guard name.hasPrefix(prefix) else { return nil }
             let u = backupsRoot.appendingPathComponent(name)
             var st = stat()
             guard lstat(u.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
@@ -628,7 +628,7 @@ public enum SystemDiskInstaller {
             }
             return u
         }.sorted { lhs, rhs in
-            // Names carry ISO-8601 UTC timestamps (`install-YYYYMMDDTHHMMSSZ-...`), so descending
+            // Names carry ISO-8601 UTC timestamps (`<prefix>YYYYMMDDTHHMMSSZ-...`), so descending
             // lexical order places the newest snapshots first; break ties by mtime.
             if lhs.lastPathComponent != rhs.lastPathComponent {
                 return lhs.lastPathComponent > rhs.lastPathComponent
@@ -637,8 +637,8 @@ public enum SystemDiskInstaller {
             let rm = (try? fm.attributesOfItem(atPath: rhs.path)[.modificationDate] as? Date) ?? .distantPast
             return lm > rm
         }
-        guard installDirs.count > keepCount else { return }
-        for old in installDirs.dropFirst(keepCount) {
+        guard backupDirs.count > keepCount else { return }
+        for old in backupDirs.dropFirst(keepCount) {
             try? fm.removeItem(at: old)
         }
     }
@@ -2035,7 +2035,7 @@ public enum SystemDiskInstaller {
         }
 
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
-        pruneOldInstallBackups(in: backupsRoot, keepCount: 3)
+        pruneOldBackups(in: backupsRoot, prefix: "install-")
         let cacheNote = clearedIconCaches.isEmpty ? "" : "; cleared \(clearedIconCaches.count) macOS icon cache path(s)"
         let mediaExtReg = DiagnosticsManager.registerMediaExtension(
             env: env,
@@ -2148,8 +2148,9 @@ public enum SystemDiskInstaller {
             GarnetPaths.openglEnvAgentPath,
             GarnetPaths.openglRoutingConfigPath,
             GarnetPaths.selfContainedCLIPath,
-            GarnetPaths.vulkanICDDir,
-            GarnetPaths.vulkanLibDir,
+            // Other Vulkan software may keep files in these two directories: only ours go.
+            GarnetPaths.vulkanICDPath,
+            GarnetPaths.vulkanLoaderDylibPath,
             GarnetPaths.vulkanMvkBridgeDir,
             GarnetPaths.vulkanCXRootMirrorDir,
             GarnetPaths.openglRootDir,
@@ -2405,17 +2406,19 @@ public enum SystemDiskInstaller {
         let vulkanCleanupActions = VulkanRoutingManager.performUninstallCleanup(env: env, dryRun: false)
         let openglCleanupActions = OpenGLRoutingManager.performUninstallCleanup(env: env, dryRun: false)
         removeUserCacheJanitorLaunchAgents(env: env)
-        let vulkanImplicitDirURL = env.url(forSystemPath: GarnetPaths.vulkanImplicitLayerDir)
-        if let remaining = try? fm.contentsOfDirectory(atPath: vulkanImplicitDirURL.path), remaining.isEmpty {
-            try? fm.removeItem(at: vulkanImplicitDirURL)
+        for dirAbs in [
+            GarnetPaths.vulkanImplicitLayerDir, GarnetPaths.vulkanICDDir, GarnetPaths.vulkanLibDir,
+            GarnetPaths.vulkanRootDir
+        ] {
+            // rmdir(2) refuses a directory that still holds something.
+            _ = rmdir(env.url(forSystemPath: dirAbs).path)
         }
-        let vulkanRootURL = env.url(forSystemPath: GarnetPaths.vulkanRootDir)
-        if let remaining = try? fm.contentsOfDirectory(atPath: vulkanRootURL.path), remaining.isEmpty {
-            try? fm.removeItem(at: vulkanRootURL)
-        }
+        pruneOldBackups(in: backupsRoot, prefix: "uninstall-")
         let cacheNote = clearedIconCaches.isEmpty ? "" : "; cleared \(clearedIconCaches.count) macOS icon cache path(s)"
         let nvramNote = clearedNVRAMKeys.isEmpty ? "" : "; cleared \(clearedNVRAMKeys.count) Garnet NVRAM watchdog/recovery key(s)"
-        let vkNote = vulkanCleanupActions.isEmpty ? "" : "; cleaned \(vulkanCleanupActions.count) Vulkan routing action(s)"
+        let steamSkipped = vulkanCleanupActions.contains(VulkanRoutingManager.steamCleanupSkippedAction)
+        let vkCleaned = vulkanCleanupActions.count - (steamSkipped ? 1 : 0)
+        let vkNote = vkCleaned == 0 ? "" : "; cleaned \(vkCleaned) Vulkan routing action(s)"
         let glNote = openglCleanupActions.isEmpty ? "" : "; cleaned \(openglCleanupActions.count) OpenGL 4.6 action(s)"
 
         return UninstallPlanResult(
@@ -2429,6 +2432,7 @@ public enum SystemDiskInstaller {
             backupDirectory: backupDir.path,
             message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote)\(nvramNote)\(vkNote)\(glNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
                 + (residualPaths.isEmpty ? "" : " SIP-protected paths were NOT removed: \(residualPaths.joined(separator: ", ")). Remove them with Filesystem Protections off (csr-active-config 0x0002) or from macOS Recovery.")
+                + (steamSkipped ? " Steam was running, so its games still have Garnet launch options that point to files that are now gone. Quit Steam and run the uninstall again, or clear Launch Options in each game's properties." : "")
                 + missingForeignNote
         )
     }
@@ -2636,6 +2640,7 @@ public enum SystemDiskInstaller {
             }
         }
 
+        pruneOldBackups(in: backupsRoot, prefix: "rebuild-aux-")
         return RebuildAuxResult(
             executed: true,
             dryRun: false,

@@ -789,8 +789,12 @@ elif mode == "check-vulkan-installed":
         assert l1.is_symlink() and os.readlink(l1) == "/Library/Vulkan/lib/libvulkan.1.dylib"
         assert l0.is_symlink() and os.readlink(l0) == "/Library/Vulkan/lib/libvulkan.1.dylib"
 elif mode == "check-vulkan-uninstalled":
+    if sys.argv[3] == "all-owned":
+        assert not (root / "Library/Vulkan/icd.d").exists()
+    else:
+        assert (root / "Library/Vulkan/icd.d/other_icd.json").is_file()
     for rel in (
-        "Library/Vulkan/icd.d",
+        "Library/Vulkan/icd.d/radeon_icd.x86_64.json",
         "Library/Vulkan/lib",
         "Library/Vulkan/garnet-mvk-bridge",
         "Library/Vulkan/garnet-cxroot",
@@ -1772,6 +1776,7 @@ case_vulkan_install_and_uninstall() {
     : > "$base/trace"
     deploy uninstall
     check check-vulkan-uninstalled all-owned
+    [ ! -e "$base/root/Library/Vulkan" ]
 }
 case_vulkan_preserve_foreign_usr_local() {
     fresh vulkan-preserve-foreign
@@ -1782,6 +1787,7 @@ case_vulkan_preserve_foreign_usr_local() {
 
     deploy install
     check check-vulkan-installed foreign-preserved
+    printf '{}\n' > "$base/root/Library/Vulkan/icd.d/other_icd.json"
     [ -f "$base/root/usr/local/lib/libvulkan.1.dylib" ] && [ ! -L "$base/root/usr/local/lib/libvulkan.1.dylib" ]
     [ "$(readlink "$base/root/usr/local/lib/libvulkan.dylib")" = /usr/local/Cellar/vulkan-loader/libvulkan.1.dylib ]
 
