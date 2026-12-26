@@ -163,6 +163,9 @@ struct GarnetSharedVramBo {
     uint32_t          producer_syncobj_h     { 0u };
     uint64_t          producer_gfx_seq       { 0ull };
     uint64_t          producer_kcq_seq       { 0ull };
+    GarnetSharedVramBo *live_prev            { nullptr };
+    GarnetSharedVramBo *live_next            { nullptr };
+    bool              live_linked            { false };
 };
 
 struct GarnetVmEntry {
@@ -272,6 +275,7 @@ MetaCache          gMeta              {};
 GarnetOffsetProber gProber            {};
 GarnetResEntry    *gResTable          { nullptr };
 GarnetVmEntry     *gVmTable           { nullptr };
+LiveSharedBoList<GarnetSharedVramBo> gLiveSharedBos {};
 PrimarySurfaceSet  gPrimarySurfaces   {};
 uint64_t           gResSeq            { 0ull };
 
@@ -1440,6 +1444,13 @@ void iova_cache_invalidate_bo(uint64_t boKey, bool quarantine);
 void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
     if (!bo) return;
     if (__atomic_sub_fetch(&bo->refcnt, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+
+    // Unlink from the live shared-BO list under leaf gResRegLock before any
+    // IOVA/display-VM/VRAM teardown (callers never hold gResRegLock here).
+    if (gResRegLock) {
+        ScopedLock lk(gResRegLock);
+        gLiveSharedBos.unlink(bo);
+    }
 
     // Evict any cached persistent IOVA mapping, warm GART slot, and cached VMID 15
     // display mapping strictly outside gResRegLock and Ranks 0..4 before freeing the BO struct.
@@ -3252,6 +3263,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                         gVmTable[i].inUse   = true;
                         gVmTable[i].vm_self = vmSelf;
                         gVmTable[i].bo      = bo;
+                        gLiveSharedBos.link(bo);
                         winner = bo;
                         break;
                     }
@@ -5842,41 +5854,50 @@ void release_scanout_bo(void *boToken, bool leak) {
 
 bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx) {
     flush_recycle_pool_all();
-    if (!fn || !gResRegLock || !gVmTable) return true;
-    // Snapshot unique live BOs under gResRegLock, then push outside the leaf lock.
-    struct RangeSnap {
-        uint64_t mc;
-        uint64_t size;
-        bool     hi;
-        bool     dcc;
-        uint8_t  dccMaxBlock;
-    };
-    auto *snaps = static_cast<RangeSnap *>(IOMalloc(sizeof(RangeSnap) * kVmTableCap));
-    if (!snaps) return false;
-    uint32_t count = 0u;
-
+    if (!fn || !gResRegLock) return true;
+    // Snapshot every live GarnetSharedVramBo (including BOs whose producer gVmTable
+    // slot was freed while a consumer session or gResTable still holds a ref) under
+    // leaf gResRegLock, then push outside the lock.
+    uint32_t snapCap = 0u;
     {
         ScopedLock lk(gResRegLock);
-        for (uint32_t i = 0u; i < kVmTableCap; ++i) {
-            if (!gVmTable[i].inUse || !gVmTable[i].bo) continue;
-            const GarnetSharedVramBo *bo = gVmTable[i].bo;
-            if (bo->size == 0ull) continue;
-            bool dup = false;
-            for (uint32_t j = 0u; j < count; ++j) {
-                if (snaps[j].mc == bo->gpu_mc) {
-                    if (bo->dcc) {
-                        snaps[j].dcc = true;
-                        snaps[j].dccMaxBlock = bo->dcc_max_block;
-                    }
-                    dup = true;
+        snapCap = gLiveSharedBos.count;
+    }
+    if (snapCap == 0u) return true;
+
+    S3VramRangeSnap *snaps = nullptr;
+    uint32_t count = 0u;
+    for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
+        const uint32_t allocCap = (snapCap < 64u) ? 64u : snapCap;
+        snaps = static_cast<S3VramRangeSnap *>(IOMalloc(sizeof(S3VramRangeSnap) * allocCap));
+        if (!snaps) return false;
+        count = 0u;
+        bool fit = true;
+        uint32_t liveNow = 0u;
+        {
+            ScopedLock lk(gResRegLock);
+            liveNow = gLiveSharedBos.count;
+            for (const GarnetSharedVramBo *bo = gLiveSharedBos.head; bo; bo = bo->live_next) {
+                if (bo->size == 0ull) continue;
+                if (!s3_vram_range_merge_or_append(snaps, allocCap, &count,
+                                                   bo->gpu_mc, bo->size, !bo->vis,
+                                                   bo->dcc, bo->dcc_max_block)) {
+                    fit = false;
                     break;
                 }
             }
-            if (!dup) {
-                snaps[count++] = RangeSnap{ bo->gpu_mc, bo->size, !bo->vis, bo->dcc, bo->dcc_max_block };
-            }
         }
+        if (fit) {
+            snapCap = allocCap;
+            break;
+        }
+        IOFree(snaps, sizeof(S3VramRangeSnap) * allocCap);
+        snaps = nullptr;
+        const uint32_t grownCap = (liveNow > allocCap) ? (liveNow + 64u) : (allocCap * 2u);
+        if (grownCap <= allocCap) return false;
+        snapCap = grownCap;
     }
+    if (!snaps) return false;
 
     bool ok = true;
     for (uint32_t i = 0u; i < count; ++i) {
@@ -5885,7 +5906,7 @@ bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx) {
             break;
         }
     }
-    IOFree(snaps, sizeof(RangeSnap) * kVmTableCap);
+    IOFree(snaps, sizeof(S3VramRangeSnap) * snapCap);
     return ok;
 }
 

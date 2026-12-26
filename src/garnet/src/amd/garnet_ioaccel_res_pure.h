@@ -1530,4 +1530,65 @@ constexpr bool res_entry_matches_token(bool inUse,
            accelPtr == wantAccel;
 }
 
+// Intrusive live-BO list tracking every active GarnetSharedVramBo from allocation
+// until its final refcount drops to 0 (including BOs whose producer gVmTable slot
+// was already torn down while a consumer session or gResTable still holds a ref).
+template <typename Node>
+struct LiveSharedBoList {
+    Node    *head  { nullptr };
+    uint32_t count { 0u };
+
+    void link(Node *n) {
+        if (!n || n->live_linked) return;
+        n->live_prev = nullptr;
+        n->live_next = head;
+        if (head) head->live_prev = n;
+        head = n;
+        n->live_linked = true;
+        ++count;
+    }
+
+    void unlink(Node *n) {
+        if (!n || !n->live_linked) return;
+        if (n->live_prev) n->live_prev->live_next = n->live_next;
+        else              head = n->live_next;
+        if (n->live_next) n->live_next->live_prev = n->live_prev;
+        n->live_prev = nullptr;
+        n->live_next = nullptr;
+        n->live_linked = false;
+        if (count > 0u) --count;
+    }
+};
+
+struct S3VramRangeSnap {
+    uint64_t mc          { 0ull };
+    uint64_t size        { 0ull };
+    bool     hi          { false };
+    bool     dcc         { false };
+    uint8_t  dccMaxBlock { kDccMaxBlock256B };
+};
+
+// Deduplicate an S3 VRAM range by gpu_mc, preserving the largest span and any
+// DCC metadata. Returns false only if a new unique range does not fit in cap.
+inline bool s3_vram_range_merge_or_append(S3VramRangeSnap *out, uint32_t cap,
+                                          uint32_t *ioCount,
+                                          uint64_t mc, uint64_t size, bool hi,
+                                          bool dcc, uint8_t dccMaxBlock) {
+    if (!ioCount || size == 0ull) return true;
+    if (!out) return false;
+    for (uint32_t j = 0u; j < *ioCount; ++j) {
+        if (out[j].mc == mc) {
+            if (size > out[j].size) out[j].size = size;
+            if (dcc) {
+                out[j].dcc = true;
+                out[j].dccMaxBlock = dccMaxBlock;
+            }
+            return true;
+        }
+    }
+    if (*ioCount >= cap) return false;
+    out[(*ioCount)++] = S3VramRangeSnap{ mc, size, hi, dcc, dccMaxBlock };
+    return true;
+}
+
 } // namespace garnet_ioaccel

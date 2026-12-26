@@ -1729,6 +1729,78 @@ static void test_accel_lock_pair_verifier_and_token_match() {
     assert(!garnet_ioaccel::res_entry_matches_token(true, &resA, 0ull, &accelA, &resA, 0ull, &accelA));
 }
 
+void test_live_shared_bo_list_and_s3_range_dedup() {
+    struct MockBo {
+        uint32_t refcnt { 1u };
+        uint64_t gpu_mc { 0ull };
+        uint64_t size { 0ull };
+        bool     vis { true };
+        bool     dcc { false };
+        uint8_t  dcc_max_block { kDccMaxBlock256B };
+        MockBo  *live_prev { nullptr };
+        MockBo  *live_next { nullptr };
+        bool     live_linked { false };
+    };
+
+    LiveSharedBoList<MockBo> list {};
+    assert(list.head == nullptr && list.count == 0u);
+
+    // Simulate producer allocating 3 shared BOs, then releasing its VidMemory (gVmTable)
+    // ref on boOrphan while a consumer session (e.g. WindowServer) still holds a ref.
+    MockBo bo1 {};
+    bo1.gpu_mc = 0x10000000ull; bo1.size = 0x40000ull; bo1.vis = true; bo1.dcc = true; bo1.dcc_max_block = kDccMaxBlock128B;
+    MockBo boOrphan {};
+    boOrphan.refcnt = 2u; // 1 producer gVmTable + 1 consumer Session::bo[].sharedVramBo
+    boOrphan.gpu_mc = 0x20000000ull; boOrphan.size = 0x80000ull; boOrphan.vis = false; boOrphan.dcc = true; boOrphan.dcc_max_block = kDccMaxBlock64B;
+    MockBo boAlias {};
+    boAlias.gpu_mc = 0x20000000ull; boAlias.size = 0x40000ull; boAlias.vis = false; boAlias.dcc = false;
+
+    list.link(&bo1);
+    list.link(&boOrphan);
+    list.link(&boAlias);
+    list.link(&boOrphan); // Duplicate link is a no-op.
+    assert(list.count == 3u);
+
+    // Producer frees its VidMemory -> refcnt drops 2 -> 1; BO remains linked until refcnt == 0.
+    --boOrphan.refcnt;
+    assert(boOrphan.refcnt == 1u && boOrphan.live_linked);
+
+    // S3 collection must still snapshot boOrphan AND deduplicate boAlias while preserving DCC & max size.
+    S3VramRangeSnap snaps[2] {};
+    uint32_t count = 0u;
+    for (const MockBo *b = list.head; b; b = b->live_next) {
+        assert(s3_vram_range_merge_or_append(snaps, 2u, &count, b->gpu_mc, b->size, !b->vis,
+                                             b->dcc, b->dcc_max_block));
+    }
+    assert(count == 2u);
+    bool saw1 = false, sawOrphan = false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (snaps[i].mc == 0x10000000ull) {
+            saw1 = true;
+            assert(snaps[i].size == 0x40000ull && !snaps[i].hi && snaps[i].dcc &&
+                   snaps[i].dccMaxBlock == kDccMaxBlock128B);
+        } else if (snaps[i].mc == 0x20000000ull) {
+            sawOrphan = true;
+            assert(snaps[i].size == 0x80000ull && snaps[i].hi && snaps[i].dcc &&
+                   snaps[i].dccMaxBlock == kDccMaxBlock64B);
+        }
+    }
+    assert(saw1 && sawOrphan);
+
+    // Overflow returns false cleanly so s3_collect_vram_ranges grows its snapshot buffer.
+    assert(!s3_vram_range_merge_or_append(snaps, 2u, &count, 0x30000000ull, 0x10000ull, false, false, kDccMaxBlock256B));
+
+    // Unlink middle, head, tail, and double-unlink safety.
+    list.unlink(&boOrphan);
+    assert(!boOrphan.live_linked && list.count == 2u);
+    list.unlink(&boOrphan);
+    assert(list.count == 2u);
+    list.unlink(&boAlias);
+    assert(list.count == 1u && list.head == &bo1 && bo1.live_prev == nullptr && bo1.live_next == nullptr);
+    list.unlink(&bo1);
+    assert(list.count == 0u && list.head == nullptr);
+}
+
 int main() {
     struct Descriptor {
         unsigned depth = 1u;
@@ -1768,6 +1840,7 @@ int main() {
     test_tiled_64k_2d_layout_and_negotiation();
     test_dcc_zero_path_seed_publish_and_pageon_status();
     test_accel_lock_pair_verifier_and_token_match();
+    test_live_shared_bo_list_and_s3_range_dedup();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }
