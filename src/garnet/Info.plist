@@ -17,7 +17,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.3.2</string>
 	<key>CFBundleVersion</key>
-	<string>0.3.2b2</string>
+	<string>0.3.2b3</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AMDGarnetPrimaryFramebuffer</key>
@@ -75,7 +75,7 @@
 	<key>OSBundleRequired</key>
 	<string>Root</string>
 	<key>GarnetDisplayVersion</key>
-	<string>0.3.2b2</string>
+	<string>0.3.2b3</string>
 	<key>GarnetChannel</key>
 	<string>beta</string>
 </dict>

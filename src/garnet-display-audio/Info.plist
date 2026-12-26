@@ -21,7 +21,7 @@
 		<string>MacOSX</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>30202</string>
+	<string>30203</string>
 	<key>CFPlugInFactories</key>
 	<dict>
 		<key>8C6F4D2A-3B7E-4A91-9D5E-1F8B7C4E6A21</key>
@@ -37,7 +37,7 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>GarnetDisplayVersion</key>
-	<string>0.3.2b2</string>
+	<string>0.3.2b3</string>
 	<key>GarnetChannel</key>
 	<string>beta</string>
 </dict>

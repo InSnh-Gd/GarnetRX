@@ -17,11 +17,11 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.3.2</string>
 	<key>CFBundleVersion</key>
-	<string>30202</string>
+	<string>30203</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>GarnetDisplayVersion</key>
-	<string>0.3.2b2</string>
+	<string>0.3.2b3</string>
 	<key>GarnetChannel</key>
 	<string>beta</string>
 </dict>
