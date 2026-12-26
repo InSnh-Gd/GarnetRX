@@ -1234,6 +1234,7 @@ GARNET_INTERNAL_EXTERN void rdna4_linimg_mark_inited(VkDeviceMemory mem);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_linimg_evict_idle(uint64_t nowNs);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_linimg_flush_idle(void);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_ioaccel_vram_evict_idle(uint64_t nowNs, uint32_t pressureLevel);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_ioaccel_vram_evict_all_sync(void);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_ios_staging_evict_all_sync(void);
 GARNET_INTERNAL_EXTERN void rdna4_mem_zero_poll(void);
 GARNET_INTERNAL_EXTERN id rdna4x_prop(id obj, const char *selName);

@@ -896,7 +896,10 @@ static bool gm_pool_oom_flush_cb(void *ctx, uint32_t mem_type, bool is_device_lo
     (void)mem_type;
     if (is_device_local) {
         bool freedAny = false;
-        if (rdna4_ioaccel_vram_evict_idle(UINT64_MAX, RDNA4N_VRAM_PRESSURE_CRITICAL) > 0u) {
+        if (rdna4_ioaccel_vram_evict_all_sync() > 0u) {
+            freedAny = true;
+        }
+        if (rdna4_linimg_flush_idle() > 0u) {
             freedAny = true;
         }
         if (RDNA4R.managedMgr.vkd && RDNA4R.managedMgr.dualcopy_enabled) {
@@ -919,7 +922,7 @@ static bool gm_pool_oom_flush_cb(void *ctx, uint32_t mem_type, bool is_device_lo
     }
     bool freedAny = false;
     if (rdna4_linimg_flush_idle() > 0u) freedAny = true;
-    if (rdna4_ios_staging_evict_all_sync() > 0u) freedAny = true;
+    if (rdna4_ioaccel_vram_evict_all_sync() > 0u) freedAny = true;
     uint64_t doneSer = RDNA4P.on
         ? atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire)
         : 0ull;
