@@ -397,6 +397,9 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
 
     if (!isDynlib && !hasCustomLibs) {
         std::lock_guard<std::mutex> lock(g_mslCacheMutex);
+        if (g_mslCache.size() >= 256u) {
+            g_mslCache.clear();
+        }
         g_mslCache[key] = airData;
     }
     *outData = airData;

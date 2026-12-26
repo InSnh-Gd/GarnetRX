@@ -2295,9 +2295,9 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                     [wt](GarnetNativeTexture *t) { return ([t gmRootTexture] ?: t) == wt; });
                 if (!dup) surfaceWrites.begin(wt, false, &extraIoSurfaceWaits, &submitCtx.on_iosurface_fence);
             });
-        if (NSError *merr = gm::native::render_detail::sync_render_managed_buffers(
-                *pools, colors, depthTex, stencilTex, ioAccelNeedsGl2Inv)) {
-            return merr;
+        if (core->managedDualCopyCount.load(std::memory_order_relaxed) > 0u) {
+            if (NSError *merr = gm::native::render_detail::sync_render_managed_buffers(
+                    *pools, colors, depthTex, stencilTex, ioAccelNeedsGl2Inv)) return merr;
         }
 
         /* 2. Ensure NativeGfxRunner is live and acquire an isolated RenderStageArena lease. */

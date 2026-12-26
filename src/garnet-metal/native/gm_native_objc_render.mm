@@ -863,8 +863,11 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     /* Lookup order: (1) explicit MTLBinaryArchive [caller], (2) read-only NMAIRPK1 pack
      * (zero writes, active for WindowServer/sandboxed processes), (3) writable GRBA v3
      * disk cache (GARNET_NATIVE_DISK_CACHE=0 disables, WS always OFF), (4) live AIR->NIR->ACO. */
-    const bool canSaveDiskCache =
-        gm::native::native_disk_cache_ready(isWs, std::getenv("GARNET_NATIVE_DISK_CACHE"));
+    static const bool kDiskCacheEnvReady =
+        gm::native::native_disk_cache_ready(
+            gm::native::mtl::is_current_process_window_server(),
+            std::getenv("GARNET_NATIVE_DISK_CACHE"));
+    const bool canSaveDiskCache = kDiskCacheEnvReady;
     auto hasLinkedFns = [](id linkedObj) -> bool {
         if (!linkedObj) return false;
         if ([linkedObj respondsToSelector:@selector(functions)]) {
@@ -921,8 +924,11 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         [GarnetNativeBinaryArchive gmBuildRenderKeyForDescriptor:rpd env:cacheEnv outKey:baseKey]) {
         gm::native::RenderVariantFlags rflags{};
         rflags.input_primitive_topology = static_cast<uint32_t>(rpd.inputPrimitiveTopology);
-        const char *culling = std::getenv("GARNET_NGGC"); /* 0 turns off culling in the vertex stage */
-        rflags.nggc_enabled = !(culling && std::strcmp(culling, "0") == 0);
+        static const bool kNggcEnabled = []() {
+            const char *culling = std::getenv("GARNET_NGGC"); /* 0 turns off culling in the vertex stage */
+            return !(culling && std::strcmp(culling, "0") == 0);
+        }();
+        rflags.nggc_enabled = kNggcEnabled;
         rflags.rasterization_enabled = rpd.isRasterizationEnabled ? true : false;
         rflags.max_vertex_amp_count = _maxVertexAmplificationCount;
         for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
@@ -957,11 +963,17 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             return YES;
         };
 
+        std::vector<uint8_t> memBlob;
+        if (core && core->inMemRenderPsoCache.get(renderCacheKey, memBlob) &&
+            !memBlob.empty() && restoreCached(memBlob.data(), memBlob.size())) {
+            return self;
+        }
         gm::native::Nmairpk1FunctionRecord packRec{};
         if (gm::native::mtl::lookup_shader_pack_entry(
                 core, vsEntryStr, renderCacheKey, gm::native::Nmairpk1Stage::Vertex, packRec) &&
             !packRec.meta_bytes.empty() &&
             restoreCached(packRec.meta_bytes.data(), packRec.meta_bytes.size())) {
+            if (core) core->inMemRenderPsoCache.put(renderCacheKey, packRec.meta_bytes);
             return self;
         }
         if (canSaveDiskCache) {
@@ -976,6 +988,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             if (gst == gm::native::CacheStatus::Ok &&
                 restoreCached(cachedEntry.reflection_bytes.data(),
                               cachedEntry.reflection_bytes.size())) {
+                if (core) core->inMemRenderPsoCache.put(renderCacheKey, cachedEntry.reflection_bytes);
                 return self;
             }
         }
@@ -1451,16 +1464,19 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             p.blends[i].dst_alpha = _blends[i].dst_alpha;
             p.blends[i].op_alpha = _blends[i].op_alpha;
         }
-        if (haveRenderCacheKey && canSaveDiskCache && core) {
+        if (haveRenderCacheKey && core) {
             gm::native::IsaCacheEntry newEntry{};
             newEntry.key = renderCacheKey;
             newEntry.gfx_level = cacheEnv.gfx_level;
             newEntry.garnet_abi_version = cacheEnv.garnet_abi_version;
             newEntry.shader_config = p.vs.shader_config;
             gm::native::ba::encode_render_payload(p, newEntry.reflection_bytes);
-            std::lock_guard<std::mutex> dcLock(core->diskCacheMutex);
-            if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*core, isWs)) {
-                (void)dc->put(newEntry, nullptr);
+            core->inMemRenderPsoCache.put(renderCacheKey, newEntry.reflection_bytes);
+            if (canSaveDiskCache) {
+                std::lock_guard<std::mutex> dcLock(core->diskCacheMutex);
+                if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*core, isWs)) {
+                    (void)dc->put(newEntry, nullptr);
+                }
             }
         }
         if (outPayload) {

@@ -479,6 +479,9 @@ static bool build_compute_disk_cache_key(const std::shared_ptr<GarnetDeviceCore>
 GarnetDeviceCore::GarnetDeviceCore() = default;
 
 GarnetDeviceCore::~GarnetDeviceCore() {
+    externalFenceCache.clear();
+    inMemRenderPsoCache.clear();
+    inMemComputePsoCache.clear();
     {
         std::lock_guard<std::mutex> pLock(pretranslateMutex);
         if (pretranslatePool) {
@@ -523,19 +526,46 @@ static gm::native::MultiRingFence snapshot_submitted_rings(const GarnetDeviceCor
     };
 }
 
+struct KextPollSweepState {
+    uint64_t busyCompute = 0ull;
+    uint64_t busySdma = 0ull;
+    uint64_t busyGfx = 0ull;
+    uint64_t busyGfxComp = 0ull;
+};
+
+static bool poll_kext_seq_nonblocking(uint64_t seq,
+                                      uint64_t &busyWatermark,
+                                      const std::function<bool(uint64_t, std::string &)> &tryWait0) {
+    if (seq == 0ull || gm::native::DualTagRetiredSeq::is_umq(seq)) return false;
+    if (busyWatermark != 0ull && seq >= busyWatermark) return false;
+    std::string werr;
+    if (tryWait0(seq, werr)) return true;
+    busyWatermark = (busyWatermark == 0ull) ? seq : std::min<uint64_t>(busyWatermark, seq);
+    return false;
+}
+
 static bool ring_fence_satisfied(const GarnetDeviceCore &core,
-                                 const gm::native::MultiRingFence &f) {
-    if (f.compute_seq != 0ull && core.runner && !core.runner->is_seq_retired(f.compute_seq)) {
+                                 const gm::native::MultiRingFence &f,
+                                 KextPollSweepState &poll) {
+    if (f.compute_seq != 0ull && core.runner && !core.runner->is_seq_retired(f.compute_seq) &&
+        !poll_kext_seq_nonblocking(f.compute_seq, poll.busyCompute,
+            [&core](uint64_t s, std::string &e) { return core.runner->wait_seqno(s, 0ull, e); })) {
         return false;
     }
-    if (f.sdma_seq != 0ull && core.runner && !core.runner->is_sdma_seq_retired(f.sdma_seq)) {
+    if (f.sdma_seq != 0ull && core.runner && !core.runner->is_sdma_seq_retired(f.sdma_seq) &&
+        !poll_kext_seq_nonblocking(f.sdma_seq, poll.busySdma,
+            [&core](uint64_t s, std::string &e) { return core.runner->wait_sdma_seqno(s, 0ull, e); })) {
         return false;
     }
-    if (f.gfx_seq != 0ull && core.gfxRunner && !core.gfxRunner->is_seq_retired(f.gfx_seq)) {
+    if (f.gfx_seq != 0ull && core.gfxRunner && !core.gfxRunner->is_seq_retired(f.gfx_seq) &&
+        !poll_kext_seq_nonblocking(f.gfx_seq, poll.busyGfx,
+            [&core](uint64_t s, std::string &e) { return core.gfxRunner->wait_seqno(s, 0ull, e); })) {
         return false;
     }
     if (f.gfx_comp_seq != 0ull && core.gfxRunner &&
-        !core.gfxRunner->is_comp_seq_retired(f.gfx_comp_seq)) {
+        !core.gfxRunner->is_comp_seq_retired(f.gfx_comp_seq) &&
+        !poll_kext_seq_nonblocking(f.gfx_comp_seq, poll.busyGfxComp,
+            [&core](uint64_t s, std::string &e) { return core.gfxRunner->wait_comp_seqno(s, 0ull, e); })) {
         return false;
     }
     return true;
@@ -558,9 +588,12 @@ void retire_or_defer_buffer(GarnetDeviceCore &core,
             const auto submitted = snapshot_submitted_rings(core);
             const bool forceDefer =
                 core.submitInFlight.load(std::memory_order_acquire) > 0u;
+            KextPollSweepState poll{};
             core.deferredBoQueue.enqueue_or_free_if(
                 bo, submitted,
-                [&core](const gm::native::MultiRingFence &f) { return ring_fence_satisfied(core, f); },
+                [&core, &poll](const gm::native::MultiRingFence &f) {
+                    return ring_fence_satisfied(core, f, poll);
+                },
                 [&core](gm::native::NativeBuffer &b) { core.runner->free_buffer(b); },
                 cbs, std::move(onRetire), forceDefer);
         }
@@ -573,8 +606,11 @@ void reclaim_deferred_buffers(GarnetDeviceCore &core) {
     {
         std::lock_guard<std::mutex> lock(core.runnerMutex);
         if (core.runner && core.deferredBoQueue.pending_count() > 0u) {
+            KextPollSweepState poll{};
             core.deferredBoQueue.reclaim_if(
-                [&core](const gm::native::MultiRingFence &f) { return ring_fence_satisfied(core, f); },
+                [&core, &poll](const gm::native::MultiRingFence &f) {
+                    return ring_fence_satisfied(core, f, poll);
+                },
                 [&core](gm::native::NativeBuffer &b) { core.runner->free_buffer(b); },
                 cbs);
         }
@@ -795,11 +831,12 @@ static bool probe_host_range_readonly(const void *ptr,
         return nil;
     }
 
-    const bool isWs = gm::native::mtl::is_current_process_window_server();
+    static const bool kIsWs = gm::native::mtl::is_current_process_window_server();
+    static const bool kManagedDualCopyAllowed = gm::native::native_managed_dualcopy_ready(
+        kIsWs, std::getenv(gm::native::kManagedDualCopyEnvVar));
     const bool dualCopyOn =
         (dec.storage_mode == gm::native::mtl::MtlStorageMode::Managed) &&
-        gm::native::native_managed_dualcopy_ready(
-            isWs, std::getenv(gm::native::kManagedDualCopyEnvVar)) &&
+        kManagedDualCopyAllowed &&
         (static_cast<uint64_t>(length) >= gm::native::kManagedDualCopyMinBytes);
 
     {
@@ -847,6 +884,9 @@ static bool probe_host_range_readonly(const void *ptr,
     }
 
     _core = std::move(core);
+    if (_core && _managedState.dual_copy_enabled) {
+        _core->managedDualCopyCount.fetch_add(1u, std::memory_order_relaxed);
+    }
     _device = device;
     _logicalLength = length;
     _storageMode = static_cast<MTLStorageMode>(dec.storage_mode);
@@ -880,6 +920,9 @@ static bool probe_host_range_readonly(const void *ptr,
         return nil;
     }
     _core = std::move(core);
+    if (_core && _managedState.dual_copy_enabled) {
+        _core->managedDualCopyCount.fetch_add(1u, std::memory_order_relaxed);
+    }
     _device = device;
     _parentHeap = heap;
     _heapHandle = heapHandle;
@@ -1040,6 +1083,9 @@ static bool probe_host_range_readonly(const void *ptr,
         return nil;
     }
     _core = std::move(core);
+    if (_core && _managedState.dual_copy_enabled) {
+        _core->managedDualCopyCount.fetch_add(1u, std::memory_order_relaxed);
+    }
     _device = device;
     _bo.gpu_va = _sparse->pages.va_base();
     _bo.size = _sparse->pages.geometry().va_bytes;
@@ -1065,6 +1111,9 @@ static bool probe_host_range_readonly(const void *ptr,
 
 - (void)dealloc {
     [self gmRemoveAddress];
+    if (_core && _managedState.dual_copy_enabled) {
+        _core->managedDualCopyCount.fetch_sub(1u, std::memory_order_relaxed);
+    }
     if (_core && _vramBo.gpu_va != 0ull) {
         gm::native::mtl::retire_or_defer_buffer(*_core, _vramBo);
     }
@@ -2450,16 +2499,16 @@ supportIndirectCommandBuffers:supportIcb
     const uint32_t ls[3] = {localSize[0], localSize[1], localSize[2]};
     const bool isWs = kIsWs;
     const bool rtSidecar = kRtSidecar;
-    const bool canUseDiskCache =
-        kDiskCacheEnvReady &&
+    const bool canUseCacheKey =
         _linkedFunctionNames.empty() && _linkedFunctionGroups.empty() &&
         _externalLinkedTargets.empty();
+    const bool canUseDiskCache = kDiskCacheEnvReady && canUseCacheKey;
     gm::native::ba::ArchiveEnv cacheEnv{};
     gm::native::Sha256Digest cacheKey{};
     bool haveCacheKey = false;
     bool cacheHit = false;
 
-    if (canUseDiskCache) {
+    if (canUseCacheKey) {
         haveCacheKey = gm::native::mtl::build_compute_disk_cache_key(
             _core, _function, bc, entry, ls, partial ? true : false, rtSidecar, cacheEnv, cacheKey);
     }
@@ -2502,16 +2551,22 @@ supportIndirectCommandBuffers:supportIcb
             return false;
         };
 
-        /* Lookup order: (1) explicit MTLBinaryArchive [caller], (2) read-only NMAIRPK1 pack,
-         * (3) writable GRBA v3 disk cache, (4) live AIR->NIR->ACO compile. */
+        /* Lookup order: (0) in-memory bounded PSO LRU cache, (1) read-only NMAIRPK1 pack,
+         * (2) writable GRBA v3 disk cache, (3) live AIR->NIR->ACO compile. */
+        std::vector<uint8_t> memBlob;
+        if (_core->inMemComputePsoCache.get(cacheKey, memBlob) && !memBlob.empty()) {
+            cacheHit = tryUploadPayload(memBlob.data(), memBlob.size());
+        }
         gm::native::Nmairpk1FunctionRecord packRec{};
-        if (gm::native::mtl::lookup_shader_pack_entry(
+        if (!cacheHit &&
+            gm::native::mtl::lookup_shader_pack_entry(
                 _core, std::string(entry.UTF8String), cacheKey,
                 gm::native::Nmairpk1Stage::Compute, packRec) &&
             !packRec.meta_bytes.empty()) {
             cacheHit = tryUploadPayload(packRec.meta_bytes.data(), packRec.meta_bytes.size());
+            if (cacheHit) _core->inMemComputePsoCache.put(cacheKey, packRec.meta_bytes);
         }
-        if (!cacheHit) {
+        if (!cacheHit && canUseDiskCache) {
             gm::native::IsaCacheEntry cachedEntry{};
             gm::native::CacheStatus gst = gm::native::CacheStatus::Miss;
             {
@@ -2523,6 +2578,7 @@ supportIndirectCommandBuffers:supportIcb
             if (gst == gm::native::CacheStatus::Ok) {
                 cacheHit = tryUploadPayload(cachedEntry.reflection_bytes.data(),
                                             cachedEntry.reflection_bytes.size());
+                if (cacheHit) _core->inMemComputePsoCache.put(cacheKey, cachedEntry.reflection_bytes);
             }
         }
     }
@@ -2601,9 +2657,12 @@ supportIndirectCommandBuffers:supportIcb
             newEntry.garnet_abi_version = cacheEnv.garnet_abi_version;
             newEntry.shader_config = payload.shader_config;
             gm::native::ba::encode_compute_payload(payload, newEntry.reflection_bytes);
-            std::lock_guard<std::mutex> dcLock(_core->diskCacheMutex);
-            if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*_core, isWs)) {
-                (void)dc->put(newEntry, nullptr);
+            _core->inMemComputePsoCache.put(cacheKey, newEntry.reflection_bytes);
+            if (canUseDiskCache) {
+                std::lock_guard<std::mutex> dcLock(_core->diskCacheMutex);
+                if (auto *dc = gm::native::mtl::ensure_disk_cache_locked(*_core, isWs)) {
+                    (void)dc->put(newEntry, nullptr);
+                }
             }
         }
     }

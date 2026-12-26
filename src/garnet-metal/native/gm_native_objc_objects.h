@@ -166,9 +166,17 @@ struct GarnetDeviceCore {
     gm::native::StagingGenTracker stagingGenTracker;
 
     /* Render hot-path stage-table bump arena lease pool and flat encoder pool recycling (under gfxMutex). */
-    static constexpr size_t kMaxRecycledRenderPools = 4u;
+    static constexpr size_t kMaxRecycledRenderPools = 32u;
     gm::native::AsyncRenderArenaLeasePool<gm::native::NativeBo> renderArenaPool;
     std::vector<std::shared_ptr<RecycledRenderPoolsHolder>> recycledRenderPools;
+
+    /* Active dual-copy MTLStorageModeManaged buffer count for O(1) skip when zero (always 0 in WS). */
+    std::atomic<uint32_t> managedDualCopyCount{0u};
+    /* Bounded LRU cache for imported cross-process IOSurface producer timeline syncobjs. */
+    gm::native::ExternalFenceLruCache externalFenceCache{64u};
+    /* Bounded in-memory compiled PSO payload LRU caches (active in all processes including WS). */
+    gm::native::InMemPsoBlobCache inMemRenderPsoCache{512u};
+    gm::native::InMemPsoBlobCache inMemComputePsoCache{256u};
 
     /* GRBA v3 persistent disk ISA cache (GARNET_NATIVE_DISK_CACHE=0 disables; WS always OFF). */
     std::mutex diskCacheMutex;

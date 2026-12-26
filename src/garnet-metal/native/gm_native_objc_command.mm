@@ -1998,12 +1998,17 @@ static const void *gm_resource_root(id obj) {
         return nil;
     };
 
+    size_t retainListSyncedCount = 0u;
     auto syncManagedBuffersForBatch = [&](const gm::native::mtl::ExecBatch &b,
                                           bool consumeGl2Inv,
                                           bool &outNeedsGl2Inv) -> NSError * {
         using gm::native::mtl::sync_managed_dual_copy_buf;
         outNeedsGl2Inv = false;
-        for (id obj : retainList) {
+        if (!_core || _core->managedDualCopyCount.load(std::memory_order_relaxed) == 0u) {
+            return nil;
+        }
+        for (; retainListSyncedCount < retainList.size(); ++retainListSyncedCount) {
+            id obj = retainList[retainListSyncedCount];
             if (obj && [obj isKindOfClass:[GarnetNativeBuffer class]]) {
                 if (NSError *e = sync_managed_dual_copy_buf(
                         static_cast<GarnetNativeBuffer *>(obj), true, consumeGl2Inv, outNeedsGl2Inv)) return e;
@@ -2092,7 +2097,7 @@ static const void *gm_resource_root(id obj) {
             const BOOL synced = [tex gmSyncIoAccelSeedWithSkipPageon:NO forWrite:(isWrite ? YES : NO)
                                                        outFenceToken:&ftok outFenceValue:&fval error:nil];
             gm::native::mtl::attach_external_iosurface_fence_wait(
-                tlOps, tlRoPage, hasKernelTimelineDag, outPending.timeoutNS,
+                _core.get(), tlOps, tlRoPage, hasKernelTimelineDag, outPending.timeoutNS,
                 ftok, fval, allowGpuFenceWait, outPending.importedWaitTimelines, opts.waits);
             if (!synced || [tex gmConsumeIoAccelNeedsGl2Inv]) opts.skip_start_barrier = false;
             if (firstWrite && outBatchWrittenIoAccel) outBatchWrittenIoAccel->push_back(tex);
@@ -2960,7 +2965,7 @@ static const void *gm_resource_root(id obj) {
                 rctx.on_iosurface_fence = [&](uint64_t tok, uint64_t val,
                                               std::vector<gm::native::NativeTimelineSubmitWait> &waits) {
                     gm::native::mtl::attach_external_iosurface_fence_wait(
-                        tlOps, tlRoPage, hasKernelTimelineDag, outPending.timeoutNS,
+                        _core.get(), tlOps, tlRoPage, hasKernelTimelineDag, outPending.timeoutNS,
                         tok, val, allowRenderGpuWait, outPending.importedWaitTimelines, waits);
                 };
                 if (gfxTlSig != 0ull && queueTl != nullptr) {

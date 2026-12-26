@@ -18,6 +18,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -321,6 +323,9 @@ struct DualTagRetiredSeq {
         if (seq == 0ull) return;
         uint64_t cur = slot.load(std::memory_order_acquire);
         while (true) {
+            if (cur != 0ull && (cur & kTagMask) != (seq & kTagMask)) {
+                return;
+            }
             if ((cur & kTagMask) == (seq & kTagMask) &&
                 (cur & ~kTagMask) >= (seq & ~kTagMask)) {
                 return;
@@ -1000,6 +1005,67 @@ inline bool render_clear_overwrites_whole(bool area_limited,
                                           uint64_t target_h) {
     return !area_limited && is_load_clear && mip_w <= target_w && mip_h <= target_h;
 }
+
+/* Bounded thread-safe LRU cache for imported cross-process timeline syncobjs
+ * keyed by kernel export token, avoiding per-frame import/destroy ioctl churn. */
+class ExternalFenceLruCache {
+public:
+    explicit ExternalFenceLruCache(size_t capacity = 64u) : cap_(capacity ? capacity : 1u) {}
+
+    std::shared_ptr<NativeTimelineEvent> find(uint64_t token) {
+        if (token == 0ull) return {};
+        std::lock_guard<std::mutex> lock(mu_);
+        for (size_t i = 0u; i < entries_.size(); ++i) {
+            if (entries_[i].token == token) {
+                entries_[i].stamp = ++clock_;
+                return entries_[i].event;
+            }
+        }
+        return {};
+    }
+
+    void put(uint64_t token, std::shared_ptr<NativeTimelineEvent> ev) {
+        if (token == 0ull || !ev) return;
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto &e : entries_) {
+            if (e.token == token) {
+                e.event = std::move(ev);
+                e.stamp = ++clock_;
+                return;
+            }
+        }
+        if (entries_.size() < cap_) {
+            entries_.push_back({token, std::move(ev), ++clock_});
+            return;
+        }
+        size_t victim = 0u;
+        for (size_t i = 1u; i < entries_.size(); ++i) {
+            if (entries_[i].stamp < entries_[victim].stamp) victim = i;
+        }
+        entries_[victim] = {token, std::move(ev), ++clock_};
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lock(mu_);
+        entries_.clear();
+    }
+
+    size_t size() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return entries_.size();
+    }
+
+private:
+    struct Entry {
+        uint64_t token = 0ull;
+        std::shared_ptr<NativeTimelineEvent> event;
+        uint64_t stamp = 0ull;
+    };
+    mutable std::mutex mu_;
+    size_t cap_ = 64u;
+    uint64_t clock_ = 0ull;
+    std::vector<Entry> entries_;
+};
 
 } // namespace gm::native
 

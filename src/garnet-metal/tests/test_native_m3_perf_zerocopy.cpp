@@ -28,6 +28,7 @@
 #include "native/gm_native_hazard.h"
 #include "native/gm_native_hybrid_blit.h"
 #include "native/gm_native_render_arena.h"
+#include "native/gm_native_cache.h"
 #include "native/gm_native_sync.h"
 
 #include <atomic>
@@ -2404,6 +2405,46 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
         defQ.reclaim_if(fence_ok, [&](uint64_t &b) { freed.push_back(b); b = 0ull; }, cbs);
         CHECK(defQ.pending_count() == 0u && freed.size() == 1u && freed[0] == 0x1000ull,
               "DualTagDeferredBo: kernel-ring GFX BO reclaims once kext watermark reaches 7 despite UMQ peek");
+
+        /* 19f. DualTagRetiredSeq does not overwrite existing non-zero tag watermark. */
+        DualTagRetiredSeq tag_guard{};
+        const uint64_t kOtherTag = (2ull << 59);
+        tag_guard.advance(kUmq | 42ull);
+        tag_guard.advance(kOtherTag | 5ull);
+        CHECK(tag_guard.is_retired(kUmq | 42ull),
+              "DualTagGuard: distinct non-zero tag does not overwrite existing UMQ watermark");
+
+        /* 19g. ExternalFenceLruCache bounds capacity and evicts least-recently-used token. */
+        ExternalFenceLruCache fcache(2u);
+        auto ev1 = std::make_shared<NativeTimelineEvent>();
+        auto ev2 = std::make_shared<NativeTimelineEvent>();
+        auto ev3 = std::make_shared<NativeTimelineEvent>();
+        fcache.put(101ull, ev1);
+        fcache.put(102ull, ev2);
+        CHECK(fcache.find(101ull) == ev1, "ExtFenceLru: hit refreshes token 101");
+        fcache.put(103ull, ev3);
+        CHECK(fcache.size() == 2u && fcache.find(102ull) == nullptr &&
+                  fcache.find(101ull) == ev1 && fcache.find(103ull) == ev3,
+              "ExtFenceLru: evicts LRU token 102 and preserves 101 + 103");
+        fcache.clear();
+        CHECK(fcache.size() == 0u, "ExtFenceLru: clear drops all entries");
+
+        /* 19h. InMemPsoBlobCache bounds capacity, tracks hits/misses, and evicts LRU. */
+        InMemPsoBlobCache pcache(2u);
+        Sha256Digest pk1{}, pk2{}, pk3{};
+        pk1[0] = 1u; pk2[0] = 2u; pk3[0] = 3u;
+        std::vector<uint8_t> outBlob;
+        CHECK(!pcache.get(pk1, outBlob) && pcache.misses() == 1ull && pcache.hits() == 0ull,
+              "InMemPsoCache: cold miss increments misses");
+        pcache.put(pk1, {0xAAu, 0xBBu});
+        pcache.put(pk2, {0xCCu});
+        CHECK(pcache.get(pk1, outBlob) && outBlob.size() == 2u && outBlob[0] == 0xAAu &&
+                  pcache.hits() == 1ull,
+              "InMemPsoCache: hit returns blob and refreshes LRU");
+        pcache.put(pk3, {0xDDu});
+        CHECK(pcache.size() == 2u && !pcache.get(pk2, outBlob) &&
+                  pcache.get(pk1, outBlob) && pcache.get(pk3, outBlob),
+              "InMemPsoCache: LRU eviction drops pk2 and keeps pk1 + pk3");
     }
 }
 

@@ -445,9 +445,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             return nil;
         }
 
-        const bool isWs = gm::native::mtl::is_current_process_window_server();
-        const bool zeroCopyOn = gm::native::native_iosurface_zerocopy_ready(
-            isWs, std::getenv(gm::native::kIosurfaceZeroCopyEnvVar));
+        static const bool kIsWs = gm::native::mtl::is_current_process_window_server();
+        static const bool kZeroCopyOn = gm::native::native_iosurface_zerocopy_ready(
+            kIsWs, std::getenv(gm::native::kIosurfaceZeroCopyEnvVar));
+        const bool isWs = kIsWs;
+        const bool zeroCopyOn = kZeroCopyOn;
         gm::native::IoSurfaceDesc iosDesc;
         iosDesc.iosurface_id = IOSurfaceGetID(surface);
         const uint32_t fourcc = IOSurfaceGetPixelFormat(surface);

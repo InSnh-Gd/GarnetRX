@@ -779,6 +779,74 @@ private:
     PretranslateStats stats_ = {};
 };
 
+/* Bounded thread-safe in-memory LRU cache for serialized compiled PSO blobs
+ * (works in all processes including WindowServer where disk cache is disabled). */
+class InMemPsoBlobCache {
+public:
+    explicit InMemPsoBlobCache(size_t capacity = 256u) : cap_(capacity ? capacity : 1u) {}
+
+    bool get(const Sha256Digest &key, std::vector<uint8_t> &out_blob) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = entries_.find(key_str(key));
+        if (it == entries_.end()) {
+            misses_.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
+        it->second.stamp = ++clock_;
+        out_blob = it->second.blob;
+        hits_.fetch_add(1ull, std::memory_order_relaxed);
+        return true;
+    }
+
+    void put(const Sha256Digest &key, const std::vector<uint8_t> &blob) {
+        if (blob.empty()) return;
+        std::lock_guard<std::mutex> lock(mu_);
+        const std::string k = key_str(key);
+        auto it = entries_.find(k);
+        if (it != entries_.end()) {
+            it->second.blob = blob;
+            it->second.stamp = ++clock_;
+            return;
+        }
+        if (entries_.size() >= cap_) {
+            auto victim = entries_.begin();
+            for (auto iter = entries_.begin(); iter != entries_.end(); ++iter) {
+                if (iter->second.stamp < victim->second.stamp) victim = iter;
+            }
+            if (victim != entries_.end()) entries_.erase(victim);
+        }
+        entries_.emplace(k, Entry{blob, ++clock_});
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lock(mu_);
+        entries_.clear();
+    }
+
+    size_t size() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return entries_.size();
+    }
+
+    uint64_t hits() const { return hits_.load(std::memory_order_relaxed); }
+    uint64_t misses() const { return misses_.load(std::memory_order_relaxed); }
+
+private:
+    struct Entry {
+        std::vector<uint8_t> blob;
+        uint64_t stamp = 0ull;
+    };
+    static std::string key_str(const Sha256Digest &d) {
+        return std::string(reinterpret_cast<const char *>(d.data()), d.size());
+    }
+    mutable std::mutex mu_;
+    size_t cap_ = 256u;
+    uint64_t clock_ = 0ull;
+    std::unordered_map<std::string, Entry> entries_;
+    std::atomic<uint64_t> hits_{0ull};
+    std::atomic<uint64_t> misses_{0ull};
+};
+
 } // namespace gm::native
 
 #endif /* GARNET_METAL_NATIVE_GM_NATIVE_CACHE_H */

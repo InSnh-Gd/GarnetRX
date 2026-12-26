@@ -220,6 +220,7 @@ inline NSError * _Nullable sync_managed_dual_copy_buf(
 }
 
 inline void attach_external_iosurface_fence_wait(
+    GarnetDeviceCore * _Nullable core,
     const gm::native::NativeTimelineBackendOps &tlOps,
     const gm::native::NativeTimelineRoPage * _Nullable tlRoPage,
     bool hasKernelTimelineDag,
@@ -230,10 +231,15 @@ inline void attach_external_iosurface_fence_wait(
     std::vector<std::shared_ptr<gm::native::NativeTimelineEvent>> &importedPool,
     std::vector<gm::native::NativeTimelineSubmitWait> &outWaits) {
     if (token == 0ull || fenceVal == 0ull || !tlOps.import_token) return;
-    auto extEv = std::make_shared<gm::native::NativeTimelineEvent>();
-    std::string ierr;
-    if (!extEv->import_shared(tlOps, token, ierr)) return;
-    extEv->set_ro_page(tlRoPage);
+    std::shared_ptr<gm::native::NativeTimelineEvent> extEv =
+        core ? core->externalFenceCache.find(token) : std::shared_ptr<gm::native::NativeTimelineEvent>{};
+    if (!extEv) {
+        extEv = std::make_shared<gm::native::NativeTimelineEvent>();
+        std::string ierr;
+        if (!extEv->import_shared(tlOps, token, ierr)) return;
+        extEv->set_ro_page(tlRoPage);
+        if (core) core->externalFenceCache.put(token, extEv);
+    }
     if (extEv->is_satisfied(fenceVal)) return;
     if (allowGpuWait && hasKernelTimelineDag && outWaits.size() < gm::native::kTimelineMaxDeps) {
         importedPool.push_back(extEv);
