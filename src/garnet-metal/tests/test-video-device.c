@@ -115,9 +115,9 @@ static void test_h264_inter_pictures(void) {
     assert(reference.std.PicOrderCnt[0] == 20);
     uint8_t adaptive[sizeof(predicted)];
     memcpy(adaptive, predicted, sizeof(adaptive));
-    adaptive[7] = (uint8_t)((adaptive[7] & ~0x78u) | 0x58u); /* adaptive=1, MMCO op=2 (011b) */
-    assert(garnet_vt_h264_picture_init(&parameters, adaptive, sizeof(adaptive), offsets, 1, &idr, &reference) ==
-           VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR);
+    adaptive[7] = (uint8_t)((adaptive[7] & ~0x7eu) | 0x5eu); /* adaptive=1, op=2 (011b), long_term_pic_num=0 (1b), end (1b) */
+    assert(garnet_vt_h264_picture_init(&parameters, adaptive, sizeof(adaptive), offsets, 1, &idr, &reference) == VK_SUCCESS);
+    assert(reference.hasAdaptiveMarking && reference.markingCount == 1u && reference.markings[0].operation == 2u);
 }
 
 static void test_h264_parameters(void) {

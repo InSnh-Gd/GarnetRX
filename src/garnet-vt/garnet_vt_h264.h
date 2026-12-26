@@ -37,14 +37,20 @@ struct garnet_vt_h264_order {
     bool initialized;
 };
 
+/* One memory_management_control_operation of 7.4.3.3. "target" is the frame_num (1, 3), LongTermFrameIdx (2)
+ * or max_long_term_frame_idx_plus1 (4) it acts on; "longTermIndex" is the index that 3 and 6 assign. */
+struct garnet_vt_h264_marking {
+    uint16_t operation, target, longTermIndex;
+};
+
 struct garnet_vt_h264_picture {
     VkVideoDecodeH264PictureInfoKHR picture;
     VkVideoDecodeH264DpbSlotInfoKHR dpb;
     StdVideoDecodeH264PictureInfo std;
     StdVideoDecodeH264ReferenceInfo reference;
     struct garnet_vt_h264_order order;
-    uint16_t unmarked[16];
-    uint32_t unmarkedCount;
+    struct garnet_vt_h264_marking markings[36];
+    uint32_t markingCount;
     bool hasAdaptiveMarking;
     bool noPriorOutput;
 };
