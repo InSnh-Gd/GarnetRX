@@ -680,7 +680,6 @@ bool NativeComputeRunner::alloc_private_buffer(uint64_t size_bytes,
                                                uint64_t owner_id) {
     return alloc_private_buffer_aligned(size_bytes, kPageBytes, out_buf, out_error, false, owner_id);
 }
-
 bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
                                                        uint64_t alignment,
                                                        NativeBuffer &out_buf,
@@ -699,6 +698,9 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
     }
     const uint64_t vm_flags =
         AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC;
+    /* Reap safe cold-boot BOs and retry transient private-VRAM misses. */
+    reclaim_retired_scratch_bos();
+    reclaim_deferred_buffers();
     const PrivateTextureDccPlan dcc_plan = plan_private_texture_dcc_alloc(
         true, false, allow_dcc, device_has_gfx12_dcc(), false, size_bytes, eff_align);
     if (dcc_plan.allow_dcc) {
@@ -707,12 +709,32 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
                               dcc_plan.alignment, false, out_buf, out_error, dcc_flags)) {
             return true;
         }
+        const std::string dcc_error = out_error;
+        reclaim_retired_scratch_bos();
+        reclaim_deferred_buffers();
+        flush_recycle_pool();
+        if (alloc_internal_bo(dcc_plan.alloc_size, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
+                              dcc_plan.alignment, false, out_buf, out_error, dcc_flags)) {
+            return true;
+        }
+        if (out_error.empty()) out_error = dcc_error;
     }
     if (impl_ && impl_->recycle_pool && size_bytes > 0ull && size_bytes <= kMaxRecycleBlockBytes) {
         NativeBo bo{};
         bool ok = impl_->recycle_pool->acquire(
             size_bytes, eff_align, MemDomain::Vram, vm_flags, false, owner_id, true, bo, nullptr, out_error);
-        if (!ok) return false;
+        if (!ok) {
+            const std::string pool_error = out_error;
+            reclaim_retired_scratch_bos();
+            reclaim_deferred_buffers();
+            flush_recycle_pool();
+            ok = impl_->recycle_pool->acquire(
+                size_bytes, eff_align, MemDomain::Vram, vm_flags, false, owner_id, true, bo, nullptr, out_error);
+            if (!ok) {
+                if (out_error.empty()) out_error = pool_error;
+                return false;
+            }
+        }
         out_buf.gpu_va = bo.gpu_va;
         out_buf.mapped_va = bo.gpu_va;
         out_buf.mapped_size = bo.size;

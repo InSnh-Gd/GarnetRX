@@ -645,6 +645,10 @@ bool ensure_gfx_runner(GarnetDeviceCore &core, std::string &out_error) {
 
 NSError *make_native_objc_error(NSInteger code, NSString *detail) {
     /* Code 1 matches GMNativeMetalErrorUnsupported. */
+    if (code >= 4) {
+        NSLog(@"GarnetNative error code=%ld detail=%@", (long)code,
+              detail ?: @"native metal error");
+    }
     return [NSError errorWithDomain:GM_NATIVE_METAL_ERROR_DOMAIN_INTERNAL
                                code:code
                            userInfo:@{

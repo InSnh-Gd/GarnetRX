@@ -2193,7 +2193,14 @@ NativeGfxSubmitResult NativeGfxRunner::run_render_pass(const NativeGfxRenderPass
     }
 #ifdef HAVE_AMDGPU_DARWIN
     if (impl_) {
-        (void)impl_->ib_ring.reclaim([this](uint64_t s) { return is_seq_retired(s); });
+        (void)impl_->ib_ring.reclaim_slots([this](uint32_t slot, uint64_t s) {
+            if (!is_seq_retired(s)) return false;
+            const uint64_t comp = impl_->slot_comp_seq[slot].load(std::memory_order_acquire);
+            if (comp != 0ull && !is_comp_seq_retired(comp)) return false;
+            if (comp != 0ull)
+                impl_->slot_comp_seq[slot].store(0ull, std::memory_order_release);
+            return true;
+        });
     }
 #endif
     const auto wait_t1 = std::chrono::steady_clock::now();
@@ -2299,12 +2306,32 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     }
 
     uint32_t ring_slot = 0u;
-    auto is_complete = [this](uint64_t s) { return is_seq_retired(s); };
-    auto wait_one = [this](uint64_t s, uint64_t rem_ns) {
-        std::string werr;
-        return wait_seqno(s, rem_ns, werr);
+    auto is_complete = [this](uint32_t slot, uint64_t s) {
+        if (!is_seq_retired(s)) return false;
+        const uint64_t comp = impl_->slot_comp_seq[slot].load(std::memory_order_acquire);
+        if (comp != 0ull && !is_comp_seq_retired(comp)) return false;
+        if (comp != 0ull)
+            impl_->slot_comp_seq[slot].store(0ull, std::memory_order_release);
+        return true;
     };
-    if (!impl_->ib_ring.acquire_with_backpressure(is_complete, wait_one, spec.timeout_ns, ring_slot)) {
+    auto wait_one = [this](uint32_t slot, uint64_t s, uint64_t rem_ns) {
+        std::string werr;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!wait_seqno(s, rem_ns, werr)) return false;
+        const uint64_t comp = impl_->slot_comp_seq[slot].load(std::memory_order_acquire);
+        if (comp == 0ull) return true;
+        uint64_t comp_rem = rem_ns;
+        if (rem_ns != kTimelineTimeoutInfinite) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            comp_rem = (elapsed >= static_cast<int64_t>(rem_ns))
+                ? 0ull : rem_ns - static_cast<uint64_t>(elapsed);
+        }
+        if (!wait_comp_seqno(comp, comp_rem, werr)) return false;
+        impl_->slot_comp_seq[slot].store(0ull, std::memory_order_release);
+        return true;
+    };
+    if (!impl_->ib_ring.acquire_with_backpressure_slots(is_complete, wait_one, spec.timeout_ns, ring_slot)) {
         res.error = "GFX IB ring exhausted (backpressure timeout)";
         return res;
     }
@@ -2606,9 +2633,9 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
             res.ok = false;
             return res;
         }
-        (void)impl_->ib_ring.reclaim(is_complete);
+        (void)impl_->ib_ring.reclaim_slots(is_complete);
     } else if (has_task_draws && native_sync_submit_enabled()) {
-        (void)impl_->ib_ring.reclaim(is_complete);
+        (void)impl_->ib_ring.reclaim_slots(is_complete);
     }
 
     const auto sub_t1 = std::chrono::steady_clock::now();
