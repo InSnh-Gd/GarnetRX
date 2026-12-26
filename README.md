@@ -66,7 +66,7 @@ Garnet programs the DCN 4.01 display engine directly for up to four displays acr
 
 VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.appex`), and AppleGVA (`GarnetVADriver.bundle`) share one Vulkan Video backend on VCN 5.0 and JPEG 5.0 with direct GPU frame writeback:
 
-* Decode: H.264, 8/10-bit HEVC (including HEIC images), 8/10/12-bit AV1 (with film grain), 8/10-bit VP9, and Motion JPEG.
+* Decode: H.264, 8/10-bit HEVC (including HEIC images), 8/10/12-bit AV1 (with film grain), and 8/10-bit VP9.
 * Encode: H.264, HEVC (with B-frames and VBR), and AV1.
 
 ### Power, sensors, and fan control
@@ -215,7 +215,7 @@ Garnet targets bare-metal x86_64 OpenCore machines with Navi 44 (`RX 9060 XT` 16
 
 ### Are Metal 4, Apple MLX, Vulkan, and VCN 5 hardware video accelerated?
 
-Yes. `GarnetMetal.bundle` runs Metal 2, 3, and 4 (including hardware ray tracing, Inline DCC VRAM compression, and WMMA matrix operations across FP16, BF16, INT8, UINT8, and FP8), Apple MLX FP16/BF16 matrix acceleration, and OpenGL 4.1 on Metal (plus live-verified Zink OpenGL 4.6 and OpenCL 3.0). Mesa RADV provides native Vulkan 1.4, and VCN 5.0 / JPEG 5.0 drive hardware decode (H.264, 10-bit HEVC/HEIC, AV1, VP9, JPEG) and encode (H.264, HEVC, AV1) across VideoToolbox, MediaExtension, and AppleGVA.
+Yes. `GarnetMetal.bundle` runs Metal 2, 3, and 4 (including hardware ray tracing, Inline DCC VRAM compression, and WMMA matrix operations across FP16, BF16, INT8, UINT8, and FP8), Apple MLX FP16/BF16 matrix acceleration, and OpenGL 4.1 on Metal (plus live-verified Zink OpenGL 4.6 and OpenCL 3.0). Mesa RADV provides native Vulkan 1.4, and VCN 5.0 drives hardware decode (H.264, 10-bit HEVC/HEIC, AV1, VP9) and encode (H.264, HEVC, AV1) across VideoToolbox, MediaExtension, and AppleGVA.
 
 ### Why is the repository named `GarnetRX` when kexts and `Garnet.app` are still named `Garnet`?
 

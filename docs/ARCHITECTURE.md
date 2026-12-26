@@ -14,7 +14,7 @@ flowchart TD
     end
 
     subgraph Kernel["Kernel extensions"]
-        GarnetKext["Garnet.kext (src/garnet): GPU, DCN 4.01, VCN 5.0, GarnetHDAU"]
+        GarnetKext["Garnet.kext (src/garnet): GPU, DCN 4.01, VCN 5.0 (HDA audio: GarnetHDAU.kext)"]
         DCN41["dcn41 MMIO core (src/dcn41)"]
         AccelKext["GarnetAccel.kext (src/garnet-accel): IOAccelerator2 and secondary FB"]
         GarnetKext --> DCN41
@@ -61,7 +61,9 @@ Each directory under `src/` builds one kernel extension, userspace bundle, libra
 | --- | --- | --- | --- | --- | --- |
 | `src/garnet-recover-efi` | C (UEFI) | Pre-OS safe-boot and ESP restore binary (`GarnetRecover.efi`) | `GarnetRecover.c`, `garnet_recover_pure.h` | UEFI NVRAM (`GarnetRecoverEspStatus`, `com.garnet.recovery`) | Linux/macOS: `make -C src/garnet-recover-efi test` |
 | `src/garnet-pci-compat` | C++ / C | Early OpenCore kext enabling 8/16/32 GiB Full-BAR allocation | `src/GarnetPCIBarCompat.cpp`, `src/pci_bar_compat_pure.h` | Structural `IOPCIFamily` probe before PCI configuration | Linux/macOS: `make -C src/garnet-pci-compat test` |
-| `src/garnet` | C++ / C | Primary GPU, DCN 4.01 display, VCN 5.0, HDA audio, and `'GRNT'` kext (`Garnet.kext`) | `src/GarnetDriverCore.cpp`, `src/GarnetPrimaryFbCore.cpp`, `src/GarnetNativeClient.cpp` | `'GRNT'` ABI 2.2, `GarnetMetalOps.h`, `GarnetDisplayOps.h`, `GarnetUserClientABI.h`, `GarnetHDAUABI.h` | Linux/macOS: `make -C src/garnet/tests all`; Linux kext cross-build with `MacKernelSDK` |
+| `src/garnet` | C++ / C | Primary GPU, DCN 4.01 display, VCN 5.0, and `'GRNT'` kext (`Garnet.kext`) | `src/GarnetDriverCore.cpp`, `src/GarnetPrimaryFbCore.cpp`, `src/GarnetNativeClient.cpp` | `'GRNT'` ABI 2.2, `GarnetMetalOps.h`, `GarnetDisplayOps.h`, `GarnetUserClientABI.h`, `GarnetHDAUABI.h` | Linux/macOS: `make -C src/garnet/tests all`; Linux kext cross-build with `MacKernelSDK` |
+| `src/garnet-hdau` | C++ / C | HDMI/DP audio controller kext (`GarnetHDAU.kext`) on PCI function 1 | `src/GarnetHDAU.cpp`, `src/GarnetHDAUUserClient.cpp` | `GarnetHDAUABI.h`; waits for same-slot `GarnetDriver` | Linux/macOS: `make -C src/garnet-hdau/tests test` |
+| `src/garnet-smc` | C++ / C | Optional VirtualSMC plug-in with GPU temperature and fan keys (`SMCGarnetGPU.kext`) | `src/smc_garnet_gpu.cpp`, `src/smc_fan_bridge.cpp` | Lilu and VirtualSMC SDK headers in `vendor/`, `GarnetSmcOpsV2` | Linux/macOS: `make -C src/garnet-smc test` |
 | `src/dcn41` | C | DCN 4.01/4.1.0 MMIO allowlist, HUBP, OTG, IRQ, and DMUB primitives | `dcn41_core.c`, `dcn41_hubp.c`, `dcn41_otg.c`, `dcn41_dmub.c`, `dcn41_allow.c` | Compiled into `Garnet.kext` over `dcn41_dev` MMIO callbacks | Linux/macOS: `python3 tools/dcn41/build.py` |
 | `src/garnet-accel` | C++ / C | `IOAccelerator2` and secondary `IOFramebuffer` shell (`GarnetAccel.kext`) | `src/GarnetAccel.cpp`, `src/accel_latebind.cpp` | Byte-identical `GarnetMetalOps.h` (`garnet.metal.ops`) and `GarnetDisplayOps.h` (`garnet.disp.ops`) | Linux/macOS: `make -C src/garnet-accel/tests test` |
 | `src/garnet-metal` | C / ObjC | Metal 2/3/4 userspace bundle (`GarnetMetal.bundle`) | `core/gm_*.c`, `pm4/gm_pm4_*.c`, `garnet_device.m`, `garnet_backend.m`, `garnet_surface.m` | `MTLIOAccelDevice`, Mesa RADV Darwin (`libvulkan_radeon.dylib`), `libgarnet_m2vrt.dylib` ABI v2 (`GM2VRT_ABI_VERSION == 2`), `'GRNT'` | Linux/macOS: `make -C src/garnet-metal/tests CC=clang all`; macOS live: `src/garnet-metal/tests/run-metal-test.sh` |
@@ -87,7 +89,7 @@ Silicon differences stay confined to `src/garnet/src/amd/amdgpu_asic.*`, firmwar
 
 Two kernel deployment modes ship from `tools/rdna4/build-all.sh`:
 
-- Full SIP BootKC mode (`--mode bootkc`, `csr-active-config = 0x00000000`, AMFI enabled with `AMFIAnchor` + `GarnetAnchorInjector.kext`): OpenCore injects late-binding `Garnet.kext` (`GARNET_BOOTKC_LATEBIND=1 GARNET_EMBED_FW=0`) and `GarnetAccel.kext` (`GARNET_BOOTKC_LATEBIND=1`) from `EFI/OC/Kexts/`, while externalized SHA-256 verified firmware lives in `/Library/Application Support/Garnet/firmware/` and `/Library/Extensions/` stays untouched.
+- Full SIP BootKC mode (`--mode bootkc`, `csr-active-config = 0x00000000`, AMFI enabled with `AMFIAnchor` + `GarnetAnchorInjector.kext`): OpenCore injects late-binding `Garnet.kext` (`GARNET_BOOTKC_LATEBIND=1 GARNET_EMBED_FW=1`), `GarnetHDAU.kext`, and `GarnetAccel.kext` (`GARNET_BOOTKC_LATEBIND=1`) from `EFI/OC/Kexts/`, and `/Library/Extensions/` stays untouched. Firmware is embedded in the kext; loading it from `/Library/Application Support/Garnet/firmware/` is a development option (`GARNET_BOOTKC_EXTERNAL_FW=1`).
 - AuxKC mode (`--mode auxkc`, `csr-active-config = 0x0003`, SSV sealed): embedded-firmware `Garnet.kext` and `GarnetAccel.kext` install into `/Library/Extensions/` and link into the Auxiliary Kernel Collection with no `Lilu.kext` dependency.
 
 ## Cross-layer contracts

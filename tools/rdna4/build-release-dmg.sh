@@ -293,8 +293,8 @@ ${QUICKSTART_HEADER}
          Lilu.kext -> VirtualSMC.kext -> SMCGarnetGPU.kext if SMC plugin is used) ->
          GarnetPCIBarCompat.kext (Full-BAR only) -> Garnet.kext -> GarnetHDAU.kext -> GarnetAccel.kext (MinKernel=24.0.0, MaxKernel=25.99.99).
          Requires late-binding kext bundles carrying GarnetBootKCLateBind=true (no IOGraphicsFamily / IOAcceleratorFamily2 / Lilu links).
-       * macOS Data volume: GarnetMetal.bundle, GarnetVADriver.bundle, externalized firmware under /Library/Application Support/Garnet/firmware/,
-         native tools/LaunchDaemons, OpenCL/AFMF/OpenGL Zink/Vulkan runtimes. Upgrading from an older AuxKC install automatically removes
+       * macOS Data volume: GarnetMetal.bundle, GarnetVADriver.bundle, native tools/LaunchDaemons,
+         OpenCL/AFMF/OpenGL Zink/Vulkan runtimes. Upgrading from an older AuxKC install automatically removes
          legacy /Library/Extensions/Garnet*.kext and strips Garnet entries from AuxKC (preserving third-party kexts).
    - Fallback Mode — AuxKC (SSV-Sealed, SIP 0x0003 / <03000000>):
        * OpenCore EFI/OC/Kexts/: GarnetPCIBarCompat.kext (enabled for Full-BAR 8/16/32 GiB; disable/omit in 256 MiB Small-BAR),

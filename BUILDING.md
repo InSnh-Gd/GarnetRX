@@ -119,7 +119,7 @@ All layers share the standalone Garnet identity (`Garnet` / `org.garnet.driver`,
 
 ## Full matched payload (`build-all.sh`)
 
-`tools/rdna4/build-all.sh OUT_DIR` builds a single matched, signed standalone Garnet payload for `tools/rdna4/install-native.sh` and `tools/rdna4/build-release-dmg.sh` (see [tools/rdna4/README.md](tools/rdna4/README.md) for full options and safety notes). In release mode (`RDNA4_RELEASE=1`) it stages the companion targets (`GarnetDisplayAudio.driver`, `GarnetVideoDecoder.appex`, `GarnetVADriver.bundle`, Zink OpenGL under `optional/gl/`, OpenCL under `optional/opencl/`, and AFMF under `optional/afmf/`). Pass `GARNET_BUILD_BOOTKC=1` alongside `GARNET_SIGN_CA_DIR` to also build and stage Full SIP BootKC kexts under `optional/bootkc/` with externalized `firmware/`.
+`tools/rdna4/build-all.sh OUT_DIR` builds a single matched, signed standalone Garnet payload for `tools/rdna4/install-native.sh` and `tools/rdna4/build-release-dmg.sh` (see [tools/rdna4/README.md](tools/rdna4/README.md) for full options and safety notes). In release mode (`RDNA4_RELEASE=1`) it stages the companion targets (`GarnetDisplayAudio.driver`, `GarnetVideoDecoder.appex`, `GarnetVADriver.bundle`, Zink OpenGL under `optional/gl/`, OpenCL under `optional/opencl/`, and AFMF under `optional/afmf/`). Pass `GARNET_BUILD_BOOTKC=1` alongside `GARNET_SIGN_CA_DIR` to also build and stage Full SIP BootKC kexts under `optional/bootkc/`, with the firmware embedded.
 
 Required and optional environment variables for `build-all.sh`:
 

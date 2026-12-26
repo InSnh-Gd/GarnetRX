@@ -66,7 +66,7 @@ Garnet 直接驱动 DCN 4.01 显示引擎，支持最多 4 路 DisplayPort 与 H
 
 VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder.appex`）与 AppleGVA（`GarnetVADriver.bundle`）统一走 VCN 5.0 与 JPEG 5.0 的 Vulkan Video 后端，并直接由 GPU 回写视频帧：
 
-* 硬解：H.264、8/10 位 HEVC（含 HEIC 图像）、8/10/12 位 AV1（含胶片颗粒）、8/10 位 VP9 以及 Motion JPEG。
+* 硬解：H.264、8/10 位 HEVC（含 HEIC 图像）、8/10/12 位 AV1（含胶片颗粒）以及 8/10 位 VP9。
 * 硬编：H.264、HEVC（含 B 帧与 VBR）以及 AV1。
 
 ### 电源、传感器与风扇控制
@@ -215,7 +215,7 @@ sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode bootkc
 
 ### Metal 4、Apple MLX、Vulkan 与 VCN 5 硬件编解码是否可用？
 
-均已支持。`GarnetMetal.bundle` 提供 Metal 2/3/4（含硬件光线追踪、Inline DCC 显存压缩与覆盖 FP16、BF16、INT8、UINT8 及 FP8 的 WMMA 矩阵加速）、Apple MLX 的 FP16/BF16 矩阵运算以及基于 Metal 的 OpenGL 4.1（另附已实机验证的 Zink OpenGL 4.6 与 OpenCL 3.0）。Mesa RADV 提供原生 Vulkan 1.4；VCN 5.0 与 JPEG 5.0 覆盖 VideoToolbox、MediaExtension 和 AppleGVA 的硬解（H.264、10 位 HEVC/HEIC、AV1、VP9、JPEG）与硬编（H.264、HEVC、AV1）。
+均已支持。`GarnetMetal.bundle` 提供 Metal 2/3/4（含硬件光线追踪、Inline DCC 显存压缩与覆盖 FP16、BF16、INT8、UINT8 及 FP8 的 WMMA 矩阵加速）、Apple MLX 的 FP16/BF16 矩阵运算以及基于 Metal 的 OpenGL 4.1（另附已实机验证的 Zink OpenGL 4.6 与 OpenCL 3.0）。Mesa RADV 提供原生 Vulkan 1.4；VCN 5.0 覆盖 VideoToolbox、MediaExtension 和 AppleGVA 的硬解（H.264、10 位 HEVC/HEIC、AV1、VP9）与硬编（H.264、HEVC、AV1）。
 
 ### 为什么 GitHub 仓库改名 `GarnetRX`，驱动文件和应用还叫 `Garnet`？
 
