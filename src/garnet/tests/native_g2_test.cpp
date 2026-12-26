@@ -183,6 +183,9 @@ void test_host_memory_budgets(Suite &s) {
             "poisoned session sets RESET|GUILTY flags");
 
     // n1c_bo_free bounded flush retry and leak-classification policy.
+    s.check(!bofree_needs_drain(0u, false), "unmapped idle bofree frees at once");
+    s.check(bofree_needs_drain(1u, false), "mapped bofree drains first");
+    s.check(bofree_needs_drain(0u, true), "unmapped SDMA user fence drains first");
     s.check(bofree_retry_flush(false, false, 0u), "bofree retries first transient wait/flush failure");
     s.check(bofree_retry_flush(false, false, kBoFreeFlushMaxAttempts - 2u), "bofree retries up to max attempts - 1");
     s.check(!bofree_retry_flush(false, false, kBoFreeFlushMaxAttempts - 1u), "bofree stops retrying at attempt ceiling");

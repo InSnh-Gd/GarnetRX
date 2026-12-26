@@ -472,6 +472,11 @@ constexpr uint32_t bofree_mapping_rc(bool multi, bool isVis, bool hasDesc, uint3
     return descRefs > 1u ? kBusy : kOk;
 }
 
+// SDMA writes a user fence by physical address, so a BO without a GPU mapping can still be in use.
+constexpr bool bofree_needs_drain(uint32_t mapCount, bool sdmaFencePending) {
+    return mapCount > 0u || sdmaFencePending;
+}
+
 constexpr uint32_t kBoFreeFlushMaxAttempts    = 3u;
 constexpr uint32_t kDeferredReclaimMaxRetries = 4u;
 

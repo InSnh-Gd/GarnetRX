@@ -142,6 +142,7 @@ struct Bo {
     uint8_t                 budgeted    { 0u };
     uint8_t                 userMapped  { 0u };
     uint16_t                umqPinCount { 0u };
+    uint64_t                sdmaFenceSeq { 0ull }; // Last SDMA job that writes its user fence here
     void                   *sharedVramBo { nullptr }; // Non-null when aliasing a refcounted GarnetSharedVramBo
 };
 
