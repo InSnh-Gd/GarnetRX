@@ -1027,6 +1027,14 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 	if (!ok && setOwnedHere) {
 		__atomic_store_n(&gDispVramFlipOwned, prevOwned, __ATOMIC_RELEASE);
 	}
+	if (!ok && hdr10Fp16Transition) {
+		// The plane still scans the old format. Put its PQ curve back before the OTG lock drops, so
+		// the pair latches together.
+		IOLockUnlock(mtx);
+		(void)garnet::dcn::sharedDisplayGammaController().setHdr10Fp16Mode(
+		    hubps, nHubps, !wantHdr10Fp16, DCN41_HDR_GAMUT_P3_TO_BT2020);
+		IOLockLock(mtx);
+	}
 	if (lockedOtg) {
 		(void)dcn41_otg_unlock(&gDcn.d, otg);
 		lockedOtg = false;
