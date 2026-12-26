@@ -699,6 +699,14 @@ static inline dispatch_queue_t gm_cb_submit_qos_queue(void) {
 }
 
 - (void)dealloc {
+    if (_enqueueGate) {
+        // Enqueued but never committed: give up the place, still in order with the buffers before it.
+        dispatch_group_t gate = _enqueueGate;
+        if (_enqueuePrior)
+            dispatch_group_notify(_enqueuePrior, gm_cb_submit_qos_queue(), ^{ dispatch_group_leave(gate); });
+        else
+            dispatch_group_leave(gate);
+    }
     [self rdna4ReleaseCommittedSharedSignals];
     [self rdna4PoolDone];
     gm_cb_res_sync_destroy(&_resSyncList);
@@ -1873,11 +1881,61 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     if (rdna4_event_is_shared(event)) _followsSharedWait = YES;
 }
 
+/* The queue lock protects the pending tail and the registration of its first waiter. */
+static dispatch_group_t gm_cb_submission_group_locked(RDNA4CommandBuffer *cb) {
+    if (!cb->_deferredSubmission) {
+        cb->_deferredSubmission = dispatch_group_create();
+        dispatch_group_enter(cb->_deferredSubmission);
+    }
+    return cb->_deferredSubmission;
+}
+
+static BOOL gm_cb_enqueue_order_enabled(void) {
+    static BOOL enabled = YES;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("GARNET_ENQUEUE_ORDER");
+        enabled = !rdna4_is_ws() && !(v && v[0] == '0' && v[1] == '\0');
+    });
+    return enabled;
+}
+
+/* The caller holds _commitMu. A group that is already empty puts nothing in the way. */
+static dispatch_group_t gm_cb_still_pending(dispatch_group_t group) {
+    return (group && dispatch_group_wait(group, DISPATCH_TIME_NOW) != 0) ? group : nil;
+}
+
+static dispatch_group_t gm_cb_queue_tail_locked(RDNA4CommandQueue *queue) {
+    if (queue->_enqueueTailGate) return gm_cb_still_pending(queue->_enqueueTailGate);
+    RDNA4CommandBuffer *tail = queue->_lastOrderedCommit;
+    return tail ? (tail->_submissionOrder ?: gm_cb_submission_group_locked(tail)) : nil;
+}
+
+/* The caller holds _commitMu. Lets the buffers behind an enqueued one go. */
+static void gm_cb_open_enqueue_gate_locked(RDNA4CommandBuffer *cb) {
+    dispatch_group_t gate = cb->_enqueueGate;
+    if (!gate) return;
+    cb->_enqueueGate = nil;
+    if (cb->_q->_enqueueTailGate == gate) cb->_q->_enqueueTailGate = nil;
+    dispatch_group_leave(gate);
+}
+
+/* Reserves this buffer's place in the queue. Buffers enqueued or committed later wait for it, even
+ * when another thread commits them first. */
 - (void)enqueue {
     gm_cb_status_t expected = GM_CB_STATUS_NOT_ENQUEUED;
-    (void)atomic_compare_exchange_strong_explicit(
-        &_core.status, &expected, GM_CB_STATUS_ENQUEUED,
-        memory_order_acq_rel, memory_order_acquire);
+    if (!atomic_compare_exchange_strong_explicit(
+            &_core.status, &expected, GM_CB_STATUS_ENQUEUED,
+            memory_order_acq_rel, memory_order_acquire)) return;
+    if (!_q || !gm_cb_enqueue_order_enabled()) return;
+    pthread_mutex_lock(&_q->_commitMu);
+    _enqueuePrior = gm_cb_queue_tail_locked(_q);
+    _enqueueGate = dispatch_group_create();
+    dispatch_group_enter(_enqueueGate);
+    _enqueueReserved = YES;
+    _q->_enqueueTailGate = _enqueueGate;
+    _q->_lastOrderedCommit = nil;
+    pthread_mutex_unlock(&_q->_commitMu);
 }
 
 // The caller holds _commitMu so a direct wait cannot retire frames out of submission order.
@@ -2191,7 +2249,10 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         if (_q && _q->_lastOrderedCommit == self) _q->_lastOrderedCommit = nil;
         dispatch_group_leave(grp);
     }
-    if (_q) pthread_mutex_unlock(&_q->_commitMu);
+    if (_q) {
+        gm_cb_open_enqueue_gate_locked(self);
+        pthread_mutex_unlock(&_q->_commitMu);
+    }
 }
 
 /* Submits a single event-segment VkCommandBuffer chained strictly via Vulkan timeline
@@ -3073,20 +3134,12 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     return (wr == VK_SUCCESS) ? 0 : -1;
 }
 
-/* The queue lock protects the pending tail and the registration of its first waiter. */
-static dispatch_group_t gm_cb_submission_group_locked(RDNA4CommandBuffer *cb) {
-    if (!cb->_deferredSubmission) {
-        cb->_deferredSubmission = dispatch_group_create();
-        dispatch_group_enter(cb->_deferredSubmission);
-    }
-    return cb->_deferredSubmission;
-}
-
 static void gm_cb_submitted_locked(RDNA4CommandBuffer *cb) {
     if (!cb->_submissionOrder && cb->_q->_lastOrderedCommit == cb) cb->_q->_lastOrderedCommit = nil;
     if (!cb->_submissionPending) return;
     cb->_submissionPending = false;
     if (cb->_deferredSubmission) dispatch_group_leave(cb->_deferredSubmission);
+    if (!cb->_submissionOrder) gm_cb_open_enqueue_gate_locked(cb);
 }
 
 static void gm_cb_submitted(RDNA4CommandBuffer *cb) {
@@ -3164,10 +3217,15 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
             _eventSegmentsTracked = YES;
         }
         pthread_mutex_lock(&queue->_commitMu);
-        RDNA4CommandBuffer *tail = queue->_lastOrderedCommit;
-        if (tail) prior = tail->_submissionOrder ?: gm_cb_submission_group_locked(tail);
+        if (_enqueueReserved) {
+            prior = gm_cb_still_pending(_enqueuePrior);
+            _enqueuePrior = nil;
+        } else {
+            prior = gm_cb_queue_tail_locked(queue);
+            queue->_enqueueTailGate = nil;
+            queue->_lastOrderedCommit = self;
+        }
         _submissionPending = true;
-        queue->_lastOrderedCommit = self;
         pthread_mutex_unlock(&queue->_commitMu);
     }
     BOOL hasPendingFenceWait = NO;

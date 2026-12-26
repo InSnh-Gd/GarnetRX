@@ -125,7 +125,9 @@ typedef struct {
     unsigned short _bgPriorityOffset;
     dispatch_queue_t _completionQueue;
     dispatch_queue_t _submissionQueue;
+    // The tail of the submission order: a committed buffer, or the place that -enqueue reserved.
     RDNA4CommandBuffer *_lastOrderedCommit;
+    dispatch_group_t _enqueueTailGate;
     dispatch_group_t _lastIOSurfaceHandoff;
     BOOL _skipRender;
     BOOL _profilingEnabled;
@@ -221,6 +223,10 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     _Atomic bool _submissionPending;
     dispatch_group_t _deferredSubmission;
     dispatch_group_t _submissionOrder;
+    // Set by -enqueue: what this buffer waits for, and what the buffers after it wait for.
+    dispatch_group_t _enqueuePrior;
+    dispatch_group_t _enqueueGate;
+    BOOL _enqueueReserved;
     dispatch_semaphore_t _retireDoneSem;
     NSSet *_bufferAddressResources;
     RDNA4Buffer *_argumentTable;
