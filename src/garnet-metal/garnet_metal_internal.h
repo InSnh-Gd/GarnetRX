@@ -814,6 +814,9 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_is_ws(void);
 static inline VkResult rdna4_wait_timelines(uint32_t count, const VkSemaphore *sems, const uint64_t *vals) {
     return gm_tl_wait_all(&RDNA4R.coreDev, &RDNA4R.seqnoPage, rdna4_is_ws(), count, sems, vals);
 }
+static inline VkResult rdna4_wait_fence(VkFence fence) {
+    return gm_tl_wait_fence(&RDNA4R.coreDev, &RDNA4R.seqnoPage, rdna4_is_ws(), fence);
+}
 GARNET_INTERNAL_EXTERN BOOL rdna4_allow(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_kext_compatible_for_port(uint32_t port);
 GARNET_INTERNAL_EXTERN BOOL rdna4_headless(uint32_t port);

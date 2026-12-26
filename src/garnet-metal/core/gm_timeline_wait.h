@@ -64,4 +64,20 @@ static inline VkResult gm_tl_wait_all(const gm_vk_device_t *d, const gm_seqno_pa
     }
 }
 
+/* The same policy for one fence. After VK_TIMEOUT the GPU may still use the fence: leak it, never
+ * destroy or reuse it. */
+static inline VkResult gm_tl_wait_fence(const gm_vk_device_t *d, const gm_seqno_page_t *page, bool is_ws,
+                                        VkFence fence) {
+    gm_tl_stall_t stall = {0};
+    for (;;) {
+        if (gm_vk_is_quarantined(d)) return VK_ERROR_DEVICE_LOST;
+        const VkResult r = d->vk.wait_for_fences(d->dev, 1u, &fence, VK_TRUE, GM_TL_WAIT_SLICE_NS);
+        if (r != VK_TIMEOUT) return r;
+        bool hung = false, poisoned = false;
+        if (page && page->attached && gm_seqno_page_is_faulted(page, &hung, &poisoned) && hung)
+            return VK_ERROR_DEVICE_LOST;
+        if (!gm_tl_keep_waiting(&stall, is_ws, 0u, GM_TL_WAIT_SLICE_NS)) return VK_TIMEOUT;
+    }
+}
+
 #endif /* GM_TIMELINE_WAIT_H */

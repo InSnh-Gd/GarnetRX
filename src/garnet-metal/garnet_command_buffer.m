@@ -2195,8 +2195,9 @@ static void gm_cb_open_enqueue_gate_locked(RDNA4CommandBuffer *cb) {
         return NO;
     }
     _core.ext_wait_count = 0u;
-    const uint64_t waitNs = gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false);
-    VkResult wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, waitNs);
+    VkResult wr = rdna4_is_ws()
+        ? vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, GM_AZERO_DRAIN_BUDGET_WS_NS)
+        : rdna4_wait_fence(fence);
     if (wr == VK_SUCCESS) {
         rdna4_fence_give(fence);
         return YES;
@@ -3104,15 +3105,14 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     VkResult wr = VK_ERROR_INITIALIZATION_FAILED;
     if (vk->wait_for_fences) {
-        wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, UINT64_C(5000000000));
+        wr = rdna4_wait_fence(fence);
     }
     if (wr == VK_SUCCESS) {
         rdna4_fence_give(fence);
     } else if (sc && (sc->cb->_hasIOSWritebacks || sc->cb->_hasIOSUploads)) {
         gm_cb_handle_unresolved_ios_timeout(sc->cb, wr);
-    } else if (vk->destroy_fence) {
-        vk->destroy_fence(RDNA4R.dev, fence, NULL);
     }
+    /* Otherwise the GPU may still signal the fence, so leave it alone. */
     if (sc && sc->activeFence == fence) sc->activeFence = VK_NULL_HANDLE;
     return (wr == VK_SUCCESS) ? 0 : -1;
 }
