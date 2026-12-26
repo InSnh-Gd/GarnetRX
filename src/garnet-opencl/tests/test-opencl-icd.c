@@ -563,7 +563,7 @@ static void test_end_to_end_dispatch(cl_platform_id plat, cl_device_id dev, cons
     assert(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(ts_start), &ts_start, NULL) == CL_SUCCESS);
     assert(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof(ts_end), &ts_end, NULL) == CL_SUCCESS);
     assert(ts_q <= ts_sub);
-    assert(ts_start > 0u && ts_end > ts_start);
+    assert(ts_sub <= ts_start && ts_end > ts_start); /* all four come from one clock */
 
     /* Read back and verify computed vector results */
     assert(clEnqueueReadBuffer(q, mc, CL_TRUE, 0u, sizeof(c), c, 1u, &ev, NULL) == CL_SUCCESS);
@@ -1768,6 +1768,35 @@ static void test_device_features(cl_device_id dev) {
     printf("[PASS] test_device_features\n");
 }
 
+/* Large reads go through cached memory; the CPU is slow at reading the BAR. */
+static void test_staged_read(cl_device_id dev) {
+    garnet_mock_buffer_copies_fn copies = (garnet_mock_buffer_copies_fn)dlsym(
+        dlopen(getenv("GARNET_OPENCL_VK_ICD"), RTLD_NOW), "garnet_mock_buffer_copies");
+    assert(copies);
+    cl_int err = 0;
+    cl_context ctx = clCreateContext(NULL, 1u, &dev, NULL, NULL, &err);
+    cl_command_queue q = clCreateCommandQueue(ctx, dev, 0u, &err);
+    enum { N = 65536 };
+    uint8_t *in = (uint8_t *)malloc(N), *out = (uint8_t *)calloc(1u, N);
+    for (int i = 0; i < N; ++i) in[i] = (uint8_t)(i * 7);
+    cl_mem buf = clCreateBuffer(ctx, CL_MEM_COPY_HOST_PTR, N, in, &err);
+    uint32_t before = copies();
+    assert(clEnqueueReadBuffer(q, buf, CL_TRUE, 16u, N - 16u, out, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(copies() == before + 1u && memcmp(out, in + 16, N - 16u) == 0);
+    before = copies();
+    assert(clEnqueueReadBuffer(q, buf, CL_TRUE, 0u, 4096u, out, 0u, NULL, NULL) == CL_SUCCESS);
+    setenv("GARNET_CL_STAGED_READ", "0", 1);
+    assert(clEnqueueReadBuffer(q, buf, CL_TRUE, 0u, N, out, 0u, NULL, NULL) == CL_SUCCESS);
+    unsetenv("GARNET_CL_STAGED_READ");
+    assert(copies() == before && memcmp(out, in, N) == 0);
+    free(in);
+    free(out);
+    clReleaseMemObject(buf);
+    clReleaseCommandQueue(q);
+    clReleaseContext(ctx);
+    printf("[PASS] test_staged_read\n");
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "Usage: %s <vec_add_scale.spv> <mock_clspv.sh> <fixture-dir>\n", argv[0]);
@@ -1803,6 +1832,7 @@ int main(int argc, char **argv) {
     test_image_commands(dev);
     test_dispatch_table(plat, dev);
     test_32bit_limits(dev);
+    test_staged_read(dev);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");

@@ -40,6 +40,7 @@ typedef struct garnet_mock_dispatch {
 
 typedef const garnet_mock_dispatch *(*garnet_mock_get_dispatches_fn)(uint32_t *count);
 typedef void (*garnet_mock_reset_dispatches_fn)(void);
+typedef uint32_t (*garnet_mock_buffer_copies_fn)(void);
 
 /* Device features the last vkCreateDevice asked for, one bit each. */
 enum {

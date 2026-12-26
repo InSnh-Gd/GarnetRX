@@ -151,6 +151,9 @@ static mock_instance *g_inst_singleton = NULL;
 static garnet_mock_dispatch g_dispatches[GARNET_MOCK_MAX_DISPATCHES];
 static uint32_t g_dispatch_count = 0u;
 
+static uint32_t g_buffer_copies; /* vkCmdCopyBuffer regions executed so far */
+MOCK_EXPORT uint32_t garnet_mock_buffer_copies(void) { return g_buffer_copies; }
+
 MOCK_EXPORT const garnet_mock_dispatch *garnet_mock_get_dispatches(uint32_t *count) {
     *count = g_dispatch_count;
     return g_dispatches;
@@ -397,13 +400,16 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceMemoryProperties(
     pMemProps->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     pMemProps->memoryHeaps[1].size = 8ull * 1024ull * 1024ull * 1024ull;
     pMemProps->memoryHeaps[1].flags = 0u;
-    pMemProps->memoryTypeCount = 2u;
+    pMemProps->memoryTypeCount = 3u;
     pMemProps->memoryTypes[0].heapIndex = 0u;
     pMemProps->memoryTypes[0].propertyFlags =
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     pMemProps->memoryTypes[1].heapIndex = 1u;
     pMemProps->memoryTypes[1].propertyFlags =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    pMemProps->memoryTypes[2].heapIndex = 1u;
+    pMemProps->memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 }
 
 static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice phys,
@@ -637,7 +643,7 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetBufferMemoryRequirements(VkDevice de
     mock_buffer *b = (mock_buffer *)buffer;
     pReq->size = b->size;
     pReq->alignment = 256u;
-    pReq->memoryTypeBits = 0x3u;
+    pReq->memoryTypeBits = 0x7u;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL mock_vkBindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
@@ -680,7 +686,7 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetImageMemoryRequirements(VkDevice dev
     mock_image *img = (mock_image *)image;
     pReq->size = (uint64_t)img->width * img->height * img->depth * img->layers * img->elem_size;
     pReq->alignment = 256u;
-    pReq->memoryTypeBits = 0x3u;
+    pReq->memoryTypeBits = 0x7u;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL mock_vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory,
@@ -1188,6 +1194,7 @@ static void exec_cmd_entry(mock_device *dev, const mock_cmd_entry *e) {
             }
             break;
         case MOCK_OP_COPY_BUF:
+            g_buffer_copies++;
             if (e->src_buf && e->dst_buf && e->src_buf->mem && e->dst_buf->mem) {
                 memcpy(e->dst_buf->mem->data + e->dst_buf->mem_offset + e->dst_off,
                        e->src_buf->mem->data + e->src_buf->mem_offset + e->src_off, (size_t)e->size);

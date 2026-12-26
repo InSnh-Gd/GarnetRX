@@ -99,6 +99,7 @@ typedef struct garnet_vk_buffer {
     uint64_t size;
     void *mapped_ptr;
     bool host_visible;
+    bool host_cached;
 } garnet_vk_buffer;
 
 typedef struct garnet_vk_device {

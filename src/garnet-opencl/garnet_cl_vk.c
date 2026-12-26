@@ -795,8 +795,14 @@ bool garnet_vk_buffer_create(garnet_vk_device *dev, uint64_t size, bool host_vis
 
     uint32_t mem_idx = UINT32_MAX;
     if (host_visible) {
+        /* A staging buffer is read back too, and only cached memory is fast to read. */
         mem_idx = find_memory_type(&dev->mem_props, req.memoryTypeBits,
-                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mem_idx == UINT32_MAX) {
+            mem_idx = find_memory_type(&dev->mem_props, req.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
         if (mem_idx == UINT32_MAX) {
             mem_idx = find_memory_type(&dev->mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         }
@@ -839,7 +845,9 @@ bool garnet_vk_buffer_create(garnet_vk_device *dev, uint64_t size, bool host_vis
     }
 
     out->size = size;
-    out->host_visible = (dev->mem_props.memoryTypes[mem_idx].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u;
+    const VkMemoryPropertyFlags mem_flags = dev->mem_props.memoryTypes[mem_idx].propertyFlags;
+    out->host_visible = (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u;
+    out->host_cached = (mem_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u;
     if (out->host_visible) {
         if (dev->fn.map_memory(dev->device, out->memory, 0u, size, 0u, &out->mapped_ptr) != VK_SUCCESS) {
             out->mapped_ptr = NULL;
@@ -939,10 +947,11 @@ static bool submit_one_shot(garnet_vk_device *dev, garnet_vk_record_fn record, v
         if (qpool && dev->fn.get_query_pool_results(dev->device, qpool, 0u, 2u, sizeof(ticks), ticks, sizeof(uint64_t),
                                                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
             ticks[1] >= ticks[0]) {
-            const double period = (double)dev->timestamp_period_ns;
-            ts->start_ns = (uint64_t)((double)ticks[0] * period);
-            ts->end_ns = (uint64_t)((double)ticks[1] * period);
-            if (ts->end_ns < ts->start_ns) ts->end_ns = ts->start_ns;
+            /* The queued and submit times of an event come from the host clock, and so must these. The GPU
+             * counter gives the length; the fence that has just signalled gives the end. */
+            const uint64_t gpu_ns = (uint64_t)((double)(ticks[1] - ticks[0]) * (double)dev->timestamp_period_ns);
+            ts->end_ns = host_end_ns >= host_start_ns ? host_end_ns : host_start_ns;
+            ts->start_ns = gpu_ns < ts->end_ns - host_start_ns ? ts->end_ns - gpu_ns : host_start_ns;
             ts->valid = true;
         } else {
             ts->start_ns = host_start_ns;
@@ -976,9 +985,30 @@ static bool record_copy_buf(garnet_vk_device *dev, VkCommandBuffer cmd, void *ra
     return true;
 }
 
+/* The CPU reads uncached memory at tens of MB/s, so from this size on a GPU copy to cached memory is faster. */
+#define GARNET_VK_STAGED_READ_MIN 16384u
+
+static bool staged_reads_enabled(void) {
+    const char *value = getenv("GARNET_CL_STAGED_READ");
+    return !value || strcmp(value, "0") != 0;
+}
+
 bool garnet_vk_buffer_read(garnet_vk_device *dev, garnet_vk_buffer *buf, uint64_t offset, uint64_t size, void *dst,
                            bool profile, garnet_vk_dispatch_timestamps *ts) {
     if (!dev || !buf || !dst || size == 0u || offset > buf->size || size > buf->size - offset) return false;
+    if (buf->mapped_ptr && !buf->host_cached && size >= GARNET_VK_STAGED_READ_MIN && staged_reads_enabled()) {
+        garnet_vk_buffer cached;
+        bool copied = false;
+        if (garnet_vk_buffer_create(dev, size, true, &cached)) {
+            if (cached.mapped_ptr && cached.host_cached) {
+                copy_buf_ctx ctx = { buf->buffer, offset, cached.buffer, 0u, size };
+                copied = submit_one_shot(dev, record_copy_buf, &ctx, profile, ts);
+                if (copied) memcpy(dst, cached.mapped_ptr, (size_t)size);
+            }
+            garnet_vk_buffer_destroy(dev, &cached);
+        }
+        if (copied) return true;
+    }
     if (buf->mapped_ptr) {
         const uint64_t t0 = garnet_cl_monotonic_ns();
         memcpy(dst, (const uint8_t *)buf->mapped_ptr + offset, (size_t)size);
