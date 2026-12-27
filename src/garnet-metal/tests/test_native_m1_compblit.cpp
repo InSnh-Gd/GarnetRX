@@ -915,6 +915,7 @@ static int test_texture_hazard_tracking_and_sizing() {
     ++g_suites_run;
 
     CHECK(gm::native::kNativeComputeCodeHeapBytes == 32ull * 1024ull * 1024ull);
+    CHECK(gm::native::kDefaultCodeHeapBytes == 32ull * 1024ull * 1024ull);
     CHECK(gm::native::kNativeComputeIbRingSlots == 32u);
     CHECK(gm::native::kNativeMaxHazardAccesses == 64u);
 

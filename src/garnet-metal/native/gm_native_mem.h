@@ -31,7 +31,10 @@ inline constexpr uint64_t kTiled64KAlignBytes       = 65536ull;
 inline constexpr uint64_t kCodeAlignBytes           = 256ull;
 inline constexpr uint32_t kCodeGuardBytes           = 64u;
 inline constexpr uint32_t kGfx12IsaCodeEnd          = 0xBF9F0000u;
-inline constexpr uint64_t kDefaultCodeHeapBytes     = 4ull * 1024ull * 1024ull;
+/* Graphics shader archives can contain many VS/FS variants (iconservicesagent
+ * routinely exceeds 4 MiB); keep the GFX heap sized like the compute heap so a
+ * normal client cannot fail merely by compiling its bounded pipeline set. */
+inline constexpr uint64_t kDefaultCodeHeapBytes     = 32ull * 1024ull * 1024ull;
 inline constexpr uint64_t kDefaultVramRecycleCap    = 256ull * 1024ull * 1024ull;
 inline constexpr uint64_t kDefaultGttRecycleCap     = 128ull * 1024ull * 1024ull;
 inline constexpr uint64_t kWsGttRecycleCap          = 128ull * 1024ull * 1024ull;
