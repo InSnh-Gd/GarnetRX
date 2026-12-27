@@ -1016,13 +1016,18 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
             return nil;
         }
         if (bytes && len && _ptr) {
-            if (noCopy) {
-                if (noCopyBounds.copy_bytes > 0u)
-                    memcpy(_ptr, bytes, noCopyBounds.copy_bytes);
-                if (noCopyBounds.zero_tail_bytes > 0u)
-                    memset((uint8_t *)_ptr + noCopyBounds.copy_bytes, 0, noCopyBounds.zero_tail_bytes);
-            } else {
-                memcpy(_ptr, bytes, len);
+            const size_t copyBytes = noCopy ? noCopyBounds.copy_bytes : len;
+            const bool isWcBar0 = _mem.devLocal &&
+                gm_vk_mem_type_is_wc_bar0(&RDNA4R.coreDev.mem_props, _mem.mt);
+            if (copyBytes > 0u) {
+                if (isWcBar0) {
+                    gm_wc_memcpy(_ptr, bytes, copyBytes);
+                } else {
+                    memcpy(_ptr, bytes, copyBytes);
+                }
+            }
+            if (noCopy && noCopyBounds.zero_tail_bytes > 0u) {
+                memset((uint8_t *)_ptr + noCopyBounds.copy_bytes, 0, noCopyBounds.zero_tail_bytes);
             }
             if (_mem.devLocal) gm_wc_sfence();
         }
