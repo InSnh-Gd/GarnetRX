@@ -1342,7 +1342,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
             5, @"invalid threadgroup memory length/index or aggregate exceeds GFX12 LDS limit")];
         return;
     }
-    _tgMemLengths[index] = static_cast<uint32_t>(length);
+    _tgMemLengths[index] = static_cast<uint32_t>(gm_native_align_tgmem_len(length));
     _dynamicTgBytes = total;
 }
 

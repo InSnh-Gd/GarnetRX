@@ -562,6 +562,23 @@ void test_shared_deadline_and_slot_quarantine() {
     check(ring.try_acquire([](uint64_t) { return false; }, replacement),
           "ring reuses a quarantined slot after confirmed retirement");
     ring.abort(replacement);
+
+    /* Mixed UMQ (bit 59) and kernel-ring (tag=0) tickets must drain in commit
+     * order, not numeric seqno order, so a lower kernel ticket committed later
+     * cannot hide an older in-flight UMQ slot. */
+    NativeInFlightRing mixed(2u);
+    uint32_t s_umq = 0u, s_kern = 0u;
+    check(mixed.try_acquire([](uint64_t) { return false; }, s_umq),
+          "mixed-order test acquires UMQ slot");
+    mixed.commit(s_umq, (1ull << 59) | 10ull);
+    check(mixed.try_acquire([](uint64_t) { return false; }, s_kern),
+          "mixed-order test acquires kernel slot");
+    mixed.commit(s_kern, 5ull);
+    uint32_t oldest_idx = 0u;
+    uint64_t oldest_seq = 0ull;
+    check(mixed.oldest_in_flight_slot(oldest_idx, oldest_seq) &&
+              oldest_idx == s_umq && oldest_seq == ((1ull << 59) | 10ull),
+          "oldest_in_flight_slot picks older UMQ commit over lower numeric kernel seqno");
 }
 
 } // namespace

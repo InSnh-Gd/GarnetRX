@@ -33,6 +33,18 @@ static NSString *const kSource =
      "    uint j = 63 - i, h = g - i + j;\n"
      "    out[g] = 4 + (a[j] == 1000 + h) + 2 * (b[j] == 200000 + h);\n"
      "}\n"
+     "kernel void unaligned_dual(threadgroup uint *hist [[threadgroup(0)]],\n"
+     "                           threadgroup atomic_int *peak [[threadgroup(1)]],\n"
+     "                           device uint *out [[buffer(0)]],\n"
+     "                           uint i [[thread_index_in_threadgroup]], uint g [[thread_position_in_grid]]) {\n"
+     "    if (i == 0) atomic_store_explicit(peak, 0, memory_order_relaxed);\n"
+     "    for (uint k = i; k < 256; k += 64) hist[k] = k + 1;\n"
+     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+     "    if (i == 0) atomic_fetch_max_explicit(peak, (int)hist[255], memory_order_relaxed);\n"
+     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+     "    int m = atomic_load_explicit(peak, memory_order_relaxed);\n"
+     "    out[g] = (hist[i] == i + 1) + 2 * (m == 256) + 4;\n"
+     "}\n"
      "struct Pixel { half4 color; half2 extra; };\n"
      "kernel void block(imageblock<Pixel, imageblock_layout_explicit> tile,\n"
      "                  threadgroup uint *a [[threadgroup(0)]], threadgroup uint *b [[threadgroup(1)]],\n"
@@ -104,6 +116,17 @@ int main(int argc, const char **argv) {
         [e endEncoding];
         finish(cb, "three");
         check(out, "three");
+
+        cb = [queue commandBuffer];
+        e = [cb computeCommandEncoder];
+        [e setComputePipelineState:pipeline(device, library, @"unaligned_dual", NO)];
+        [e setBuffer:out offset:0 atIndex:0];
+        [e setThreadgroupMemoryLength:1024 atIndex:0];
+        [e setThreadgroupMemoryLength:4 atIndex:1];
+        [e dispatchThreadgroups:groups threadsPerThreadgroup:local];
+        [e endEncoding];
+        finish(cb, "unaligned_dual");
+        check(out, "unaligned_dual");
 
         MTLIndirectCommandBufferDescriptor *id_ = [MTLIndirectCommandBufferDescriptor new];
         id_.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;

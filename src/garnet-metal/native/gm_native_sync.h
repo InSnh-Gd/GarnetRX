@@ -412,6 +412,7 @@ public:
         cursor_ = 0u;
         reclaim_count_ = 0ull;
         backpressure_waits_ = 0ull;
+        next_commit_order_ = 0ull;
     }
 
     uint32_t capacity() const { return static_cast<uint32_t>(slots_.size()); }
@@ -453,11 +454,14 @@ public:
 
     bool oldest_in_flight_slot(uint32_t &out_slot, uint64_t &out_seq) const {
         uint32_t best_idx = 0u;
+        uint64_t best_order = 0ull;
         uint64_t oldest = 0ull;
         for (uint32_t i = 0u; i < static_cast<uint32_t>(slots_.size()); ++i) {
             const auto &s = slots_[i];
             if (s.in_use && s.retire_seq > 0ull) {
-                if (oldest == 0ull || s.retire_seq < oldest) {
+                if (oldest == 0ull || s.commit_order < best_order ||
+                    (s.commit_order == best_order && s.retire_seq < oldest)) {
+                    best_order = s.commit_order;
                     oldest = s.retire_seq;
                     best_idx = i;
                 }
@@ -484,6 +488,7 @@ public:
                 is_complete_slot(i, s.retire_seq)) {
                 s.in_use = false;
                 s.retire_seq = 0ull;
+                s.commit_order = 0ull;
                 s.quarantined = false;
                 ++reclaimed;
                 ++reclaim_count_;
@@ -574,6 +579,7 @@ public:
                 slots_[oldest_idx].retire_seq == oldest) {
                 slots_[oldest_idx].in_use = false;
                 slots_[oldest_idx].retire_seq = 0ull;
+                slots_[oldest_idx].commit_order = 0ull;
                 slots_[oldest_idx].quarantined = false;
                 ++reclaim_count_;
             }
@@ -595,6 +601,7 @@ public:
     void commit(uint32_t slot, uint64_t retire_seq) {
         if (slot < slots_.size() && slots_[slot].in_use && !slots_[slot].quarantined) {
             slots_[slot].retire_seq = retire_seq;
+            slots_[slot].commit_order = (retire_seq > 0ull) ? ++next_commit_order_ : 0ull;
         }
     }
 
@@ -605,8 +612,10 @@ public:
     void quarantine(uint32_t slot, uint64_t retire_seq = 0ull) {
         if (slot < slots_.size()) {
             slots_[slot].in_use = true;
-            if (slots_[slot].retire_seq == 0ull && retire_seq != 0ull)
+            if (slots_[slot].retire_seq == 0ull && retire_seq != 0ull) {
                 slots_[slot].retire_seq = retire_seq;
+                slots_[slot].commit_order = ++next_commit_order_;
+            }
             slots_[slot].quarantined = true;
         }
     }
@@ -615,6 +624,7 @@ public:
         if (slot < slots_.size() && !slots_[slot].quarantined) {
             slots_[slot].in_use = false;
             slots_[slot].retire_seq = 0ull;
+            slots_[slot].commit_order = 0ull;
         }
     }
 
@@ -654,6 +664,7 @@ public:
                 slots_[oldest_idx].retire_seq == oldest) {
                 slots_[oldest_idx].in_use = false;
                 slots_[oldest_idx].retire_seq = 0ull;
+                slots_[oldest_idx].commit_order = 0ull;
                 slots_[oldest_idx].quarantined = false;
                 ++reclaim_count_;
             }
@@ -670,14 +681,16 @@ public:
 
 private:
     struct Slot {
-        uint64_t retire_seq  = 0ull;
-        bool     in_use      = false;
-        bool     quarantined = false;
+        uint64_t retire_seq   = 0ull;
+        uint64_t commit_order = 0ull;
+        bool     in_use       = false;
+        bool     quarantined  = false;
     };
     std::vector<Slot> slots_;
     uint32_t cursor_ = 0u;
     uint64_t reclaim_count_ = 0ull;
     uint64_t backpressure_waits_ = 0ull;
+    uint64_t next_commit_order_ = 0ull;
 };
 
 /*

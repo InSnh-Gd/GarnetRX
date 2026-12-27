@@ -774,11 +774,16 @@ static inline bool gm_native_lds_budget_fits(uint64_t static_bytes, uint64_t dyn
            sb + db <= GM_NATIVE_GFX12_MAX_LDS_BLOCKS;
 }
 
+static inline uint64_t gm_native_align_tgmem_len(uint64_t length) {
+    return (length + 15ull) & ~15ull;
+}
+
 /**
  * Validate one per-index Metal compute threadgroup-memory length update against
- * the 64 KiB / 128-block GFX12 LDS ceiling including static kernel LDS blocks
- * (16-byte aligned, aggregate checked without clamping). Returns the resulting
- * dynamic aggregate byte count in out_total.
+ * the 64 KiB / 128-block GFX12 LDS ceiling including static kernel LDS blocks.
+ * Each slot length is rounded up to 16 bytes so subsequent dynamic slot bases
+ * remain 16-byte aligned; aggregates are checked without clamping. Returns the
+ * resulting dynamic aggregate byte count in out_total.
  */
 static inline bool gm_native_validate_tgmem_set_counted(const uint32_t *lens,
                                                        uint32_t count,
@@ -787,13 +792,14 @@ static inline bool gm_native_validate_tgmem_set_counted(const uint32_t *lens,
                                                        uint64_t static_lds_bytes,
                                                        uint32_t *out_total) {
     if (!lens || !out_total || index >= count ||
-        length > GM_NATIVE_GFX12_MAX_LDS_BYTES || (length & 15ull) != 0ull)
+        length > GM_NATIVE_GFX12_MAX_LDS_BYTES)
         return false;
+    const uint64_t aligned_len = gm_native_align_tgmem_len(length);
     uint64_t sum = 0ull;
     for (uint32_t i = 0u; i < count; ++i) {
         sum += (static_cast<uint64_t>(i) == index)
-                   ? length
-                   : static_cast<uint64_t>(lens[i]);
+                   ? aligned_len
+                   : gm_native_align_tgmem_len(static_cast<uint64_t>(lens[i]));
     }
     if (sum > GM_NATIVE_GFX12_MAX_LDS_BYTES ||
         !gm_native_lds_budget_fits(static_lds_bytes, sum))

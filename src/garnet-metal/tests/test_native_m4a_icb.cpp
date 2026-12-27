@@ -944,8 +944,18 @@ void test_tgmem_set_validation() {
            "aggregate over 64KiB rejected");
     EXPECT(!gm_native_validate_tgmem_set(lens, 12u, 16u, &total),
            "index >= 12 rejected");
-    EXPECT(!gm_native_validate_tgmem_set(lens, 0u, 12u, &total),
-           "misaligned length rejected");
+    EXPECT(gm_native_validate_tgmem_set(lens, 0u, 12u, &total) && total == 16u,
+           "unaligned 12B slot rounds up to 16B");
+    lens[0] = 1024u;
+    EXPECT(gm_native_validate_tgmem_set(lens, 1u, 4u, &total) && total == 1040u,
+           "1024B + 4B rounds slot 1 to 16B (1040B total)");
+    lens[0] = 65520u;
+    EXPECT(gm_native_validate_tgmem_set(lens, 1u, 12u, &total) && total == 65536u,
+           "65520B + 12B rounds to exact 64KiB ceiling");
+    EXPECT(!gm_native_validate_tgmem_set(lens, 1u, 17u, &total),
+           "65520B + 17B rounds over 64KiB and is rejected");
+    EXPECT(!gm_native_validate_tgmem_set(lens, 0u, 65537u, &total),
+           "length over 64KiB rejected before rounding");
     EXPECT(!gm_native_validate_tgmem_set(lens, 0u, 65552u, &total),
            "oversize length rejected");
     lens[0] = 128u;

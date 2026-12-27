@@ -627,7 +627,7 @@ uint8_t *mapped_contents(id buffer) {
         [_icb gmRecordDeferredError:icb_error(5, @"ICB static+dynamic LDS exceeds GFX12 64 KiB/128-block limit")];
         return;
     }
-    slot->reserved[index] = static_cast<uint32_t>(length);
+    slot->reserved[index] = static_cast<uint32_t>(gm_native_align_tgmem_len(length));
     slot->total_tg_mem_bytes = total;
     slot->tg_mem_mask |= (1u << static_cast<uint32_t>(index));
     std::atomic_thread_fence(std::memory_order_release);

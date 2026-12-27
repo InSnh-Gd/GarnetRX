@@ -547,18 +547,25 @@ static void testComputeICBNegativePaths(id<MTLDevice> dev, id<MTLCommandQueue> q
         expectCommandError(cb, @"compute-icb-non-icb-pso");
     }
 
-    /* 7. Unaligned threadgroup memory length rejected */
+    /* 7. Non-16B threadgroup memory length rounds up to 16B */
     {
         id<MTLIndirectComputeCommand> cmd = [cICB indirectComputeCommandAtIndex:0];
         [cmd reset];
         [cmd setComputePipelineState:psoICB];
         [cmd setThreadgroupMemoryLength:12 atIndex:0];
+        if ([cmd getThreadgroupMemoryLengthAtIndex:0] != 16)
+            FAIL("compute-icb-tgmem-round16: expected 16, got %lu",
+                 (unsigned long)[cmd getThreadgroupMemoryLengthAtIndex:0]);
         [cmd concurrentDispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
         [ce executeCommandsInBuffer:cICB withRange:NSMakeRange(0, 1)];
         [ce endEncoding];
-        expectCommandError(cb, @"compute-icb-unaligned-tgmem");
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted)
+            FAIL("compute-icb-tgmem-round16: status=%lu err=%s",
+                 (unsigned long)cb.status, cb.error.description.UTF8String);
     }
 
     /* 8. TBDR imageblock dimensions rejected cleanly */
