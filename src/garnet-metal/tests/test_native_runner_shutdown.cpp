@@ -828,7 +828,6 @@ int glsl_get_natural_size_align_bytes(void *) { return 4; }
 } // extern "C"
 
 void gm_mesa_cleanup_air_nir(nir_shader *) {}
-void gm_mesa_unroll_private_array_loops(nir_shader *) {}
 gm_aco_compiled_shader gm_mesa_compile_compute_nir_gfx12(
     nir_shader *, const struct radeon_info *, const gm_aco_compute_compile_options &) {
     gm_aco_compiled_shader s;

@@ -1375,7 +1375,7 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     }
     if (!nir->info.cs.has_cooperative_matrix) {
         gm_mesa_cleanup_air_nir(nir);
-        gm_mesa_unroll_private_array_loops(nir);
+        /* Lower remaining dynamically-indexed private arrays to GFX12 scratch or if-else trees. */
         NIR_PASS(_, nir, nir_lower_vars_to_scratch, 128,
                  glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
         NIR_PASS(_, nir, ac_nir_lower_indirect_derefs);

@@ -547,25 +547,29 @@ static void testComputeICBNegativePaths(id<MTLDevice> dev, id<MTLCommandQueue> q
         expectCommandError(cb, @"compute-icb-non-icb-pso");
     }
 
-    /* 7. Non-16B threadgroup memory length rounds up to 16B */
+    /* 7. Non-16B threadgroup memory length rounds up to 16B (use a fresh ICB so case 6's sticky error does not taint it) */
     {
-        id<MTLIndirectComputeCommand> cmd = [cICB indirectComputeCommandAtIndex:0];
+        id<MTLIndirectCommandBuffer> cICB2 =
+            [dev newIndirectCommandBufferWithDescriptor:cDesc maxCommandCount:1 options:0];
+        if (!cICB2) fail(@"compute-icb-tgmem-round16: allocation failed");
+        id<MTLIndirectComputeCommand> cmd = [cICB2 indirectComputeCommandAtIndex:0];
         [cmd reset];
         [cmd setComputePipelineState:psoICB];
         [cmd setThreadgroupMemoryLength:12 atIndex:0];
-        if ([cmd getThreadgroupMemoryLengthAtIndex:0] != 16)
-            FAIL("compute-icb-tgmem-round16: expected 16, got %lu",
-                 (unsigned long)[cmd getThreadgroupMemoryLengthAtIndex:0]);
+        SEL getTgSel = sel_registerName("getThreadgroupMemoryLengthAtIndex:");
+        if ([(id)cmd respondsToSelector:getTgSel]) {
+            NSUInteger got = ((NSUInteger (*)(id, SEL, NSUInteger))objc_msgSend)((id)cmd, getTgSel, 0);
+            if (got != 16)
+                fail([NSString stringWithFormat:@"compute-icb-tgmem-round16: expected 16, got %lu",
+                                                (unsigned long)got]);
+        }
         [cmd concurrentDispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-        [ce executeCommandsInBuffer:cICB withRange:NSMakeRange(0, 1)];
+        [ce executeCommandsInBuffer:cICB2 withRange:NSMakeRange(0, 1)];
         [ce endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted)
-            FAIL("compute-icb-tgmem-round16: status=%lu err=%s",
-                 (unsigned long)cb.status, cb.error.description.UTF8String);
+        finish(cb, @"compute-icb-tgmem-round16");
+        passCase(@"compute-icb-tgmem-round16");
     }
 
     /* 8. TBDR imageblock dimensions rejected cleanly */

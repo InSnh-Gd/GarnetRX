@@ -340,7 +340,6 @@ struct gm_aco_compiled_shader {
 };
 
 void gm_mesa_cleanup_air_nir(nir_shader *nir);
-void gm_mesa_unroll_private_array_loops(nir_shader *nir);
 gm_aco_compiled_shader gm_mesa_compile_compute_nir_gfx12(
     nir_shader *nir,
     const struct radeon_info *rad_info,
