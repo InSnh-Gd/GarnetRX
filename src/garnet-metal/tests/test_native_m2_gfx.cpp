@@ -2180,6 +2180,14 @@ static int test_render_pass_coalesce_break_decisions(void) {
     CHECK(gm_native_render_coalesce_decide(&group, &next, &defaultCaps) ==
           GM_NATIVE_RENDER_COALESCE_BREAK_ALIAS_HAZARD);
 
+    /* Same-resource RAW/WAW/WAR boundaries must retain a normal command-buffer
+     * boundary. Core Animation text/backdrop passes can target one IOSurface
+     * while their load/store state changes; folding them loses that ordering. */
+    next = pass;
+    next.resource_hazard = true;
+    CHECK(gm_native_render_coalesce_decide(&group, &next, &defaultCaps) ==
+          GM_NATIVE_RENDER_COALESCE_BREAK_ALIAS_HAZARD);
+
     /* Subpass cap breaks only when the next pass would exceed 16 subpasses. */
     gm_native_render_coalesce_reset(&group);
     gm_native_render_coalesce_pass_info_t wide = pass;

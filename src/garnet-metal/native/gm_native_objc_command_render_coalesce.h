@@ -342,6 +342,7 @@ inline gm_native_render_coalesce_pass_info_t render_coalesce_pass_info(
     info.has_mid_pass_fences = meta.hasMidPassFences;
     info.has_fence_boundary = meta.hasFenceBoundary || barrierAtEnd;
     info.cross_wrapper_alias_hazard = false;
+    info.resource_hazard = false;
     info.has_task_draws = meta.hasTaskDraws;
     info.writes_ioaccel_vram = meta.writesIoAccelVram;
     info.draw_count = meta.drawCount;
@@ -403,6 +404,12 @@ size_t flush_render_pass_batches(const RenderPassGroupEnv &env,
                 auto nextInfo = render_coalesce_pass_info(
                     *work[endIdx].renderPrepare, work[endIdx].barrierAtEnd);
                 for (size_t k = batchIdx; k < endIdx; ++k) {
+                    if (work[k].renderPrepare &&
+                        work[k].renderPrepare->meta.has_raw_or_waw_hazard_with(
+                            work[endIdx].renderPrepare->meta)) {
+                        nextInfo.resource_hazard = true;
+                        break;
+                    }
                     if (work[k].renderPrepare &&
                         work[k].renderPrepare->meta.has_cross_wrapper_alias_hazard_with(
                             work[endIdx].renderPrepare->meta)) {

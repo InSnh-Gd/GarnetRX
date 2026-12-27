@@ -1048,6 +1048,13 @@ struct IoAccelVramSurfaceState {
         vram_valid = true;
     }
 
+    /* A cached backing can be adopted by a new texture wrapper after a partial
+     * IOSurface update.  Force the first consumer to invalidate the GPU texture
+     * cache even when selector 60 reports an unchanged IOSurface seed. */
+    inline void mark_cached_reuse_needs_gl2_inv() {
+        needs_gl2_inv = true;
+    }
+
     inline void apply_publish_write_ok(uint32_t new_seed,
                                        uint64_t fence_token = 0ull,
                                        uint64_t fence_value = 0ull) {

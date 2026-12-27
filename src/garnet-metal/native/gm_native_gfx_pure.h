@@ -2653,6 +2653,7 @@ typedef struct gm_native_render_coalesce_pass_info {
     bool     has_mid_pass_fences;        /* mid-pass fence/barrier split */
     bool     has_fence_boundary;         /* fence wait/update boundary */
     bool     cross_wrapper_alias_hazard; /* different wrapper on same IOSurface */
+    bool     resource_hazard;            /* same-resource RAW/WAW/WAR boundary */
     bool     has_task_draws;
     bool     writes_ioaccel_vram;
     uint32_t draw_count;
@@ -2736,6 +2737,8 @@ gm_native_render_coalesce_decide(const gm_native_render_coalesce_group_state_t *
     if (!pass->eligible)
         return GM_NATIVE_RENDER_COALESCE_BREAK_INELIGIBLE;
     if (pass->cross_wrapper_alias_hazard)
+        return GM_NATIVE_RENDER_COALESCE_BREAK_ALIAS_HAZARD;
+    if (pass->resource_hazard)
         return GM_NATIVE_RENDER_COALESCE_BREAK_ALIAS_HAZARD;
     if (!group || !group->open)
         return GM_NATIVE_RENDER_COALESCE_START;

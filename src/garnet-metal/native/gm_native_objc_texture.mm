@@ -617,6 +617,17 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 if (cacheEnabled) {
                     auto cached = core->ioAccelVramCache.lookup(cacheKey, nowNs);
                     if (adopt_ioaccel_backing(cached)) {
+                        /* A cached ioaccel_vram BO may be reused by a new Metal texture
+                         * wrapper after WindowServer has performed a partial IOSurface
+                         * update.  The kernel seed handshake is authoritative for
+                         * page-on, but it does not invalidate the texture cache lines
+                         * already held by this GPU context when the seed is unchanged.
+                         * Force one start-of-pass GL2 invalidation on each cache hit;
+                         * this is a one-shot coherency fence, not a cache disable. */
+                        if (cached->sync_state && cached->sync_mutex) {
+                            std::lock_guard<std::mutex> stateLock(*cached->sync_mutex);
+                            cached->sync_state->mark_cached_reuse_needs_gl2_inv();
+                        }
                         return self;
                     }
                     admitted = core->ioAccelVramCache.can_admit(

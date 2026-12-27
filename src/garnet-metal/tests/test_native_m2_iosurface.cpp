@@ -1303,6 +1303,9 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     CHECK(st.gpu_dirty && st.requires_cpu_read_sync());
     st.apply_publish_write_ok(5u);
     CHECK(!st.gpu_dirty && st.synced_seed == 5u);
+    st.mark_cached_reuse_needs_gl2_inv();
+    CHECK(st.consume_gl2_inv());
+    CHECK(!st.consume_gl2_inv());
     /* DCC surface still requires CPU sync contract before readback. */
     CHECK(st.requires_cpu_read_sync());
     st.dcc_enabled = false;
