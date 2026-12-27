@@ -146,6 +146,20 @@ bool block_has_io_write(const RenderPassCoalesceBlock &block,
     return false;
 }
 
+bool block_has_full_io_write(const RenderPassCoalesceBlock &block,
+                             GarnetNativeTexture *texture) {
+    if (!texture) return false;
+    GarnetNativeTexture *root = [texture gmRootTexture] ?: texture;
+    const uint64_t aliasKey = [root gmIoSurfaceAliasKey];
+    for (GarnetNativeTexture *prior : block.ioSurfaceFullOverwrites) {
+        if (!prior) continue;
+        GarnetNativeTexture *priorRoot = [prior gmRootTexture] ?: prior;
+        if (priorRoot == root) return true;
+        if (aliasKey != 0ull && [priorRoot gmIoSurfaceAliasKey] == aliasKey) return true;
+    }
+    return false;
+}
+
 bool block_has_repitched_write(const RenderPassCoalesceBlock &block,
                                GarnetNativeTexture *texture) {
     if (!texture) return false;
@@ -164,6 +178,7 @@ void abandon_block_io_writes(RenderPassCoalesceBlock &block) {
         if (texture) [texture gmAbandonRepitchWrite];
     }
     block.ioSurfaceWrites.clear();
+    block.ioSurfaceFullOverwrites.clear();
     block.repitchedWrites.clear();
 }
 
@@ -177,6 +192,7 @@ void begin_io_write(RenderPassCoalesceBlock &block,
     const bool alreadyBlock = block_has_io_write(block, texture);
     if ([texture gmHasIoSurface]) {
         if (ctx.on_iosurface_use) ctx.on_iosurface_use(texture, true);
+        GarnetNativeTexture *root = [texture gmRootTexture] ?: texture;
         if (!alreadyGroup && !alreadyBlock) {
             uint64_t ftok = 0ull, fval = 0ull;
             [texture gmBeginIoSurfaceUse:YES
@@ -186,12 +202,16 @@ void begin_io_write(RenderPassCoalesceBlock &block,
             if (ftok != 0ull && fval != 0ull && ctx.on_iosurface_fence) {
                 ctx.on_iosurface_fence(ftok, fval, block.ioSurfaceWaits);
             }
-            GarnetNativeTexture *root = [texture gmRootTexture] ?: texture;
             if (std::find(block.ioSurfaceWrites.begin(),
                           block.ioSurfaceWrites.end(),
                           root) == block.ioSurfaceWrites.end()) {
                 block.ioSurfaceWrites.push_back(root);
             }
+        }
+        if (overwrite && std::find(block.ioSurfaceFullOverwrites.begin(),
+                                   block.ioSurfaceFullOverwrites.end(), root) ==
+                              block.ioSurfaceFullOverwrites.end()) {
+            block.ioSurfaceFullOverwrites.push_back(root);
         }
     }
     if ([texture gmIsRepitchedShadow]) {
@@ -237,13 +257,14 @@ void build_resolve_sources(const RenderPassEncoderSnapshot &enc,
     }
 }
 
-template <typename SkipSeedFn, typename WriteBeginFn>
+template <typename SkipSeedFn, typename FullOverwriteFn, typename WriteBeginFn>
 void sync_sampled_render_surfaces_with_skip(
     const RenderEncoderPools &pools,
     const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
     bool &ioAccelNeedsGl2Inv,
     std::vector<gm::native::NativeTimelineSubmitWait> &extraWaits,
     SkipSeedFn &&skipSeed,
+    FullOverwriteFn &&isFullOverwrite,
     WriteBeginFn &&onWrite) {
     InlinePtrDedupSet<16u> syncedRoots;
     auto beginSkippedPageonRead = [&](GarnetNativeTexture *tex) {
@@ -266,7 +287,20 @@ void sync_sampled_render_surfaces_with_skip(
         if (!syncedRoots.insert((__bridge const void *)root)) continue;
         if (submitCtx.on_iosurface_use) submitCtx.on_iosurface_use(utex, isWrite);
         if (skipSeed(root)) {
-            if (!isWrite) beginSkippedPageonRead(utex);
+            const bool fullOverwrite = isFullOverwrite(root);
+            if (![root gmIsIoAccelVram] || !fullOverwrite) {
+                uint64_t ftok = 0ull, fval = 0ull;
+                [utex gmBeginIoSurfaceUse:NO
+                                overwrite:NO
+                            outFenceToken:&ftok
+                            outFenceValue:&fval];
+                if (ftok != 0ull && fval != 0ull && submitCtx.on_iosurface_fence) {
+                    submitCtx.on_iosurface_fence(ftok, fval, extraWaits);
+                }
+            } else {
+                beginSkippedPageonRead(utex);
+            }
+            if ([root gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
             continue;
         }
         if (isWrite) {
@@ -296,8 +330,20 @@ void sync_sampled_render_surfaces_with_skip(
                     if (submitCtx.on_iosurface_use) {
                         submitCtx.on_iosurface_use(stex, false);
                     }
-                    beginSkippedPageonRead(stex);
+                    if (![root gmIsIoAccelVram] || !isFullOverwrite(root)) {
+                        uint64_t ftok = 0ull, fval = 0ull;
+                        [stex gmBeginIoSurfaceUse:NO
+                                        overwrite:NO
+                                    outFenceToken:&ftok
+                                    outFenceValue:&fval];
+                        if (ftok != 0ull && fval != 0ull && submitCtx.on_iosurface_fence) {
+                            submitCtx.on_iosurface_fence(ftok, fval, extraWaits);
+                        }
+                    } else {
+                        beginSkippedPageonRead(stex);
+                    }
                 }
+                if ([root gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
                 continue;
             }
             if ([stex gmHasIoSurface]) {
@@ -352,6 +398,16 @@ NSError *render_coalesce_prepare_block(RenderPassCoalesceGroup &group,
     const auto &colors = enc->colors;
     auto &pools = *enc->pools;
     const auto &draws = pools.draws;
+    const bool renderedWork = std::any_of(
+        draws.begin(), draws.end(), [](const RecordedDraw &rd) {
+            return !is_pseudo_draw_kind(rd.call.kind) &&
+                   rd.call.kind != gm::native::NativeGfxDrawKind::Barrier;
+        });
+    auto attachmentNeedsIoWrite = [&](GarnetNativeTexture *texture,
+                                      uint32_t storeAction) {
+        return gm_native_store_action_writes_back(storeAction) ||
+               (texture && [texture gmHasIoSurface] && renderedWork);
+    };
 
     auto clearsWhole = [&](const RecordedColorTarget &ct) {
         return gm::native::render_clear_overwrites_whole(
@@ -364,20 +420,22 @@ NSError *render_coalesce_prepare_block(RenderPassCoalesceGroup &group,
     for (const auto &ct : colors) {
         if (!ct.enabled) continue;
         const uint32_t storeAction = static_cast<uint32_t>(ct.storeAction);
-        if (gm_native_store_action_writes_back(storeAction)) {
+        if (attachmentNeedsIoWrite(ct.texture, storeAction)) {
             begin_io_write(block, ct.texture, clearsWhole(ct));
         }
-        if (ct.needsResolve && gm_native_store_action_resolves(storeAction)) {
+        if (ct.needsResolve &&
+            (gm_native_store_action_resolves(storeAction) ||
+             (ct.resolveTexture && [ct.resolveTexture gmHasIoSurface] && renderedWork))) {
             begin_io_write(block, ct.resolveTexture, !enc->areaLimited);
         }
     }
     if (enc->depthTex &&
-        gm_native_store_action_writes_back(static_cast<uint32_t>(enc->depthStore))) {
+        attachmentNeedsIoWrite(enc->depthTex, static_cast<uint32_t>(enc->depthStore))) {
         begin_io_write(block, enc->depthTex,
                        enc->depthLoad == MTLLoadActionClear && !enc->areaLimited);
     }
     if (enc->stencilTex &&
-        gm_native_store_action_writes_back(static_cast<uint32_t>(enc->stencilStore))) {
+        attachmentNeedsIoWrite(enc->stencilTex, static_cast<uint32_t>(enc->stencilStore))) {
         begin_io_write(block, enc->stencilTex,
                        enc->stencilLoad == MTLLoadActionClear && !enc->areaLimited);
     }
@@ -604,6 +662,21 @@ NSError *render_coalesce_prepare_block(RenderPassCoalesceGroup &group,
                    (block.group &&
                     (block.group->has_io_surface_write(texture) ||
                      block.group->has_repitched_write(texture)));
+        },
+        [&](GarnetNativeTexture *texture) {
+            if (block_has_full_io_write(block, texture)) return true;
+            if (!block.group || !texture) return false;
+            GarnetNativeTexture *root = [texture gmRootTexture] ?: texture;
+            const uint64_t aliasKey = [root gmIoSurfaceAliasKey];
+            for (GarnetNativeTexture *full : block.group->ioSurfaceFullOverwrites) {
+                if (!full) continue;
+                GarnetNativeTexture *fullRoot = [full gmRootTexture] ?: full;
+                if (fullRoot == root ||
+                    (aliasKey != 0ull && [fullRoot gmIoSurfaceAliasKey] == aliasKey)) {
+                    return true;
+                }
+            }
+            return false;
         },
         [&](GarnetNativeTexture *texture) {
             if (!block.group) return;
@@ -1974,6 +2047,14 @@ void RenderPassCoalesceGroup::adopt_io_surface_writes(RenderPassCoalesceBlock &b
             ioSurfaceWrites.push_back(root);
         }
     }
+    for (GarnetNativeTexture *texture : block.ioSurfaceFullOverwrites) {
+        if (!texture) continue;
+        GarnetNativeTexture *root = [texture gmRootTexture] ?: texture;
+        if (std::find(ioSurfaceFullOverwrites.begin(), ioSurfaceFullOverwrites.end(), root) ==
+            ioSurfaceFullOverwrites.end()) {
+            ioSurfaceFullOverwrites.push_back(root);
+        }
+    }
     for (GarnetNativeTexture *texture : block.repitchedWrites) {
         if (!texture) continue;
         GarnetNativeTexture *root = [texture gmRootTexture] ?: texture;
@@ -2008,6 +2089,7 @@ void RenderPassCoalesceGroup::publish_io_surface_writes(bool confirmed) {
     for (auto &block : blocks) {
         if (!block || !block->ioWritesAdopted) continue;
         block->ioSurfaceWrites.clear();
+        block->ioSurfaceFullOverwrites.clear();
         block->repitchedWrites.clear();
     }
 }
@@ -2021,6 +2103,7 @@ void RenderPassCoalesceGroup::clear() {
     pools.clear();
     ioSurfaceWaits.clear();
     ioSurfaceWrites.clear();
+    ioSurfaceFullOverwrites.clear();
     repitchedWrites.clear();
     sharedCtx = {};
     submitOut = {};
@@ -2220,10 +2303,12 @@ NSError *render_coalesce_submit_group(RenderPassCoalesceGroup &group,
                     retireState->leases.clear();
                 } copy];
                 group.ioSurfaceWrites.clear();
+                group.ioSurfaceFullOverwrites.clear();
                 group.repitchedWrites.clear();
                 for (auto &block : group.blocks) {
                     if (!block) continue;
                     block->ioSurfaceWrites.clear();
+                    block->ioSurfaceFullOverwrites.clear();
                     block->repitchedWrites.clear();
                 }
                 group.retired = true;
@@ -2347,6 +2432,7 @@ void render_coalesce_abandon_locked(RenderPassCoalesceGroup &group,
         if (!block) continue;
         if (block->ioWritesAdopted) {
             block->ioSurfaceWrites.clear();
+            block->ioSurfaceFullOverwrites.clear();
             block->repitchedWrites.clear();
         } else {
             abandon_block_io_writes(*block);
@@ -2448,19 +2534,24 @@ NSError *begin_render_occlusion(
     }
     enc->depthResolve = _depthResolve;
     enc->stencilResolve = _stencilResolve;
+    const bool renderedWork = enc->pools && std::any_of(
+        enc->pools->draws.begin(), enc->pools->draws.end(), [](const RecordedDraw &rd) {
+            return !is_pseudo_draw_kind(rd.call.kind) &&
+                   rd.call.kind != gm::native::NativeGfxDrawKind::Barrier;
+        });
     bool markedIoSurfaceWrite = false;
     for (const auto &ct : enc->colors) {
         if (!ct.enabled) continue;
         const uint32_t storeAction = static_cast<uint32_t>(ct.storeAction);
         if (ct.texture && [ct.texture gmHasIoSurface] &&
-            gm_native_store_action_writes_back(storeAction)) {
+            (gm_native_store_action_writes_back(storeAction) || renderedWork)) {
             [enc->cmdBuf gmMarkIoSurfaceWrite];
             markedIoSurfaceWrite = true;
             break;
         }
         if (ct.needsResolve && ct.resolveTexture &&
             [ct.resolveTexture gmHasIoSurface] &&
-            gm_native_store_action_resolves(storeAction)) {
+            (gm_native_store_action_resolves(storeAction) || renderedWork)) {
             [enc->cmdBuf gmMarkIoSurfaceWrite];
             markedIoSurfaceWrite = true;
             break;
@@ -2468,12 +2559,12 @@ NSError *begin_render_occlusion(
     }
     if (!markedIoSurfaceWrite) {
         if (enc->depthTex && [enc->depthTex gmHasIoSurface] &&
-            gm_native_store_action_writes_back(
-                static_cast<uint32_t>(enc->depthStore))) {
+            (gm_native_store_action_writes_back(static_cast<uint32_t>(enc->depthStore)) ||
+             renderedWork)) {
             [enc->cmdBuf gmMarkIoSurfaceWrite];
         } else if (enc->stencilTex && [enc->stencilTex gmHasIoSurface] &&
-                   gm_native_store_action_writes_back(
-                       static_cast<uint32_t>(enc->stencilStore))) {
+                   (gm_native_store_action_writes_back(static_cast<uint32_t>(enc->stencilStore)) ||
+                    renderedWork)) {
             [enc->cmdBuf gmMarkIoSurfaceWrite];
         }
     }

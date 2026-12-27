@@ -1249,6 +1249,12 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     CHECK(hi.synced_seed == 11u && hi.consume_gl2_inv() && !hi.needs_pageoff_for_read(false, 11u));
     hi.apply_write_seed(12u);
     CHECK(hi.synced_seed == 12u && !hi.consume_gl2_inv() && !hi.needs_pageoff_for_read(false, 12u));
+    /* Seed zero is the never-locked mirror/host_import sentinel: a read must
+     * take the IOSurface read lock even when the cached wrapper agrees on 0. */
+    HostImportSurfaceState zero_seed{};
+    zero_seed.init_from_locked_seed(0u);
+    CHECK(zero_seed.needs_pageoff_for_read(false, 0u));
+    CHECK(!zero_seed.needs_pageoff_for_read(true, 0u));
     /* Transient pageoff failure emits one-shot GL2_INV and avoids spinning on unchanged seed. */
     CHECK(hi.needs_pageoff_for_read(false, 13u));
     hi.apply_pageoff_failed(13u);

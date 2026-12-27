@@ -2940,7 +2940,7 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_copies(
         }
         return res;
     }
-
+    if (!gm_native_sdma_seqno_commit_safe(seqno)) { impl_->ib_ring.quarantine(ring_slot); res.retirement_unconfirmed = true; res.error = "SDMA submit returned seqno 0; ring slot quarantined"; return res; }
     impl_->ib_ring.commit(ring_slot, seqno);
     for (const auto &s : signals) if (s.event) s.event->note_scheduled(s.value);
     if (async_seq) *async_seq = seqno;
@@ -3078,7 +3078,7 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_const_fills(
         }
         return res;
     }
-
+    if (!gm_native_sdma_seqno_commit_safe(seqno)) { impl_->ib_ring.quarantine(ring_slot); res.retirement_unconfirmed = true; res.error = "SDMA constant-fill submit returned seqno 0; ring slot quarantined"; return res; }
     impl_->ib_ring.commit(ring_slot, seqno);
     for (const auto &s : signals) if (s.event) s.event->note_scheduled(s.value);
     if (async_seq) {

@@ -1715,6 +1715,24 @@ static int test_depth_bounds_and_pool_append(void) {
     other.depth_bounds_max = 0.75f;
     CHECK(gm::native::depth_stencil_equal(ds, ds) && !gm::native::depth_stencil_equal(ds, other));
 
+    /* DB_SHADER_CONTROL is part of depth-state identity: changing only the
+     * compiler handoff bits must dirty the depth state for the next draw. */
+    gm_native_gfx_depth_stencil_state_t db_a = {};
+    db_a.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
+    db_a.db_shader_control = GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_EARLY_Z_THEN_LATE_Z);
+    gm_native_gfx_depth_stencil_state_t db_b = db_a;
+    db_b.db_shader_control = GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_LATE_Z);
+    gm::native::RenderDirtyStateTracker tracker;
+    gm_native_gfx_viewport_t vp = {};
+    gm_native_gfx_scissor_t sc = {};
+    gm_native_gfx_raster_state_t rs = {};
+    gm_native_gfx_blend_state_t blends[GM_NATIVE_MAX_COLOR_TARGETS] = {};
+    const float blend_const[4] = {};
+    (void)tracker.diff_draw(1u, vp, sc, rs, db_a, false, blend_const, 0u, blends);
+    const uint32_t dirty = tracker.diff_draw(1u, vp, sc, rs, db_b,
+                                             false, blend_const, 0u, blends);
+    CHECK((dirty & gm::native::kRenderDirtyDepthStencil) != 0u);
+
     gm::native::FlatSlicePool<int> a, b;
     auto ra = a.begin_slice(), rb = b.begin_slice();
     a.push(1, ra);

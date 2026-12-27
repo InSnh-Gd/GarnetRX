@@ -1879,6 +1879,9 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               upload_ranges[0].length == 3328ull,
           "ManagedDualCopy: restore_upload_ranges preserves dirty ranges without bumping stream counter");
     full_st.mark_gpu_written();
+    CHECK(!full_st.should_demote_vram(99u, true) && !full_st.demote_vram() &&
+              full_st.active_gpu_va() == 0x900000ull,
+          "ManagedDualCopy: pending GPU write refuses VRAM demotion until readback");
     CHECK(full_st.consume_readback_needed() && !full_st.consume_readback_needed(),
           "ManagedDualCopy: synchronizeResource readback consumed once");
 
@@ -2344,6 +2347,10 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
         constexpr uint64_t kUmq = (1ull << 59);
         constexpr uint64_t kKernelSdma = (1ull << 60);
         constexpr uint64_t kKernelCompute = (1ull << 62);
+
+        CHECK(gm_native_sdma_seqno_commit_safe(1ull) &&
+                  !gm_native_sdma_seqno_commit_safe(0ull),
+              "SDMATimeline: seqno zero is never committed to an IB ring slot");
 
         /* is_umq matches ONLY bit 59 (ACD_SEQ_RING_UMQ), never kernel-ring SDMA (bit 60)
          * or kernel Compute (bit 62). */

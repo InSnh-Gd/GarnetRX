@@ -38,6 +38,12 @@ inline constexpr uint64_t kNativeComputeCodeHeapBytes = 32ull * 1024ull * 1024ul
 inline constexpr uint32_t kNativeComputeIbRingSlots   = 32u;
 inline constexpr uint32_t kNativeMaxHazardAccesses    = 64u;
 
+/* A zero SDMA timeline seqno is an unconfirmed/deferred submit.  Its ring slot
+ * must be quarantined, never committed as a retireable token. */
+static inline bool gm_native_sdma_seqno_commit_safe(uint64_t seqno) {
+    return seqno != 0ull;
+}
+
 /* Append bound texture BO accesses to a dispatch's hazard range list.
  * Returns false (fail-closed -> caller must use conservative barrier) if any
  * texture has a zero backing BO VA or total accesses exceed kNativeMaxHazardAccesses. */

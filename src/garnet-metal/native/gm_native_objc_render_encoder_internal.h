@@ -307,6 +307,7 @@ struct RenderPassCoalesceBlock {
     std::shared_ptr<gm::native::mtl::OcclusionQueryScratch> occlusion;
     std::vector<gm::native::mtl::PassSampleRequest> allSamples;
     std::vector<GarnetNativeTexture *> ioSurfaceWrites;
+    std::vector<GarnetNativeTexture *> ioSurfaceFullOverwrites;
     std::vector<GarnetNativeTexture *> repitchedWrites;
     std::vector<id> retainedObjects;
     std::vector<RenderPassResolveSource> resolveSources;
@@ -338,6 +339,7 @@ struct RenderPassCoalesceGroup {
     std::vector<std::shared_ptr<RenderEncoderPools>> pools;
     std::vector<gm::native::NativeTimelineSubmitWait> ioSurfaceWaits;
     std::vector<GarnetNativeTexture *> ioSurfaceWrites;
+    std::vector<GarnetNativeTexture *> ioSurfaceFullOverwrites;
     std::vector<GarnetNativeTexture *> repitchedWrites;
     std::atomic<bool> ioAccelNeedsGl2Inv{false};
     bool hasTaskDraws = false;

@@ -156,6 +156,15 @@ std::shared_ptr<NativeHostImportEntry> NativeHostImportCache::lookup(
             for (const auto &entry : entries_) {
                 if (entry && entry->key == key) {
                     entry->lru_epoch = lru_epoch;
+                    if (!entry->surface_state)
+                        entry->surface_state = std::make_shared<HostImportSurfaceState>();
+                    if (!entry->surface_state_mu)
+                        entry->surface_state_mu = std::make_shared<std::mutex>();
+                    {
+                        std::lock_guard<std::mutex> stateLock(*entry->surface_state_mu);
+                        entry->surface_state->seed_valid = false;
+                        entry->surface_state->needs_gl2_inv = true;
+                    }
                     result = entry;
                     break;
                 }

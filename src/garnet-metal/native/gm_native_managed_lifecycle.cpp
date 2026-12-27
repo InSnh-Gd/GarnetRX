@@ -84,12 +84,12 @@ void NativeManagedBufferState::init(uint64_t length_bytes,
 
 bool NativeManagedBufferState::wants_eager_vram_promotion(bool has_vram_headroom) const {
     return dual_copy_enabled && full_bar && has_vram_headroom &&
-           !vram_resident && !is_bda_pinned() && !streaming_demoted &&
+           !vram_resident && !is_bda_pinned() && !gpu_va_bound && !streaming_demoted &&
            logical_length >= kManagedDualCopyMinBytes;
 }
 
 bool NativeManagedBufferState::attach_vram(uint64_t vram_va) {
-    if (!dual_copy_enabled || vram_va == 0ull || is_bda_pinned() || vram_resident) {
+    if (!dual_copy_enabled || vram_va == 0ull || is_bda_pinned() || gpu_va_bound || vram_resident) {
         return false;
     }
     vram_gpu_va = vram_va;
@@ -138,7 +138,7 @@ bool NativeManagedBufferState::record_gpu_read(bool has_vram_headroom) {
         consecutive_dirty_uploads = 0u;
     }
     ++gpu_read_count;
-    return dual_copy_enabled && !vram_resident && !is_bda_pinned() && !streaming_demoted &&
+    return dual_copy_enabled && !vram_resident && !is_bda_pinned() && !gpu_va_bound && !streaming_demoted &&
            has_vram_headroom && logical_length >= kManagedDualCopyMinBytes &&
            gpu_read_count >= kManagedAdaptivePromoteReads;
 }
@@ -158,7 +158,8 @@ bool NativeManagedBufferState::consume_readback_needed() {
 
 bool NativeManagedBufferState::should_demote_vram(uint32_t vram_used_pct,
                                                   bool in_demotion_wave) const {
-    if (!vram_resident || is_bda_pinned()) {
+    /* A pending GPU writer owns the Private copy until readback/retirement. */
+    if (!vram_resident || is_bda_pinned() || gpu_va_bound || gpu_written) {
         return false;
     }
     if (streaming_demoted) {
@@ -171,7 +172,8 @@ bool NativeManagedBufferState::should_demote_vram(uint32_t vram_used_pct,
 }
 
 bool NativeManagedBufferState::demote_vram() {
-    if (!vram_resident || is_bda_pinned()) {
+    /* Never discard the only up-to-date copy while a GPU write is pending. */
+    if (!vram_resident || is_bda_pinned() || gpu_va_bound || gpu_written) {
         return false;
     }
     vram_resident = false;

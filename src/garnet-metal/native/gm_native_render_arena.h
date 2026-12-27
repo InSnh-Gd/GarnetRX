@@ -407,7 +407,8 @@ inline bool depth_stencil_equal(const gm_native_gfx_depth_stencil_state_t &a,
            a.depth_bounds_max == b.depth_bounds_max &&
            a.raster_op == b.raster_op &&
            a.samples_off == b.samples_off &&
-           a.early_z_enable == b.early_z_enable;
+           a.early_z_enable == b.early_z_enable &&
+           a.db_shader_control == b.db_shader_control;
 }
 
 inline bool blend_state_equal(const gm_native_gfx_blend_state_t &a,

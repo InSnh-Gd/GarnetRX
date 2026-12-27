@@ -854,6 +854,10 @@ struct HostImportSurfaceState {
     }
 
     inline bool needs_pageoff_for_read(bool is_full_overwrite, uint32_t cur_seed) const {
+        /* A zero seed is the mirror/host-import sentinel for contents that have
+         * never been made coherent.  Preserve the read-lock pageoff contract
+         * even when a cache wrapper happens to carry the same zero seed. */
+        if (cur_seed == 0u) return !is_full_overwrite;
         if (is_full_overwrite) return false;
         return !seed_valid || cur_seed != synced_seed;
     }
@@ -925,7 +929,8 @@ struct NativeHostImportEntry {
     uint32_t linear_pitch_bytes = 0u;
     uint64_t linear_slice_bytes = 0ull;
     uint64_t lru_epoch = 0ull;
-    HostImportSurfaceState surface_state = {};
+    std::shared_ptr<HostImportSurfaceState> surface_state;
+    std::shared_ptr<std::mutex> surface_state_mu;
     bool cacheable_surface = true;
     void *surface_ref = nullptr;
     void (*surface_retain)(void *) = nullptr;

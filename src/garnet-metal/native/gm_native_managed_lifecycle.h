@@ -85,6 +85,7 @@ struct NativeManagedBufferState {
     bool     has_cpu_dirty             = false;
     bool     streaming_demoted         = false;
     bool     gpu_written               = false;
+    bool     gpu_va_bound              = false;
     bool     needs_gl2_inv             = false;
 
     void init(uint64_t length_bytes,
@@ -104,6 +105,10 @@ struct NativeManagedBufferState {
 
     /* Lock active_gpu_va() forever at one of the 6 BDA-pin sites. */
     void pin_bda(BdaPinSite site);
+
+    /* A command stream has captured active_gpu_va(); keep that VA stable for
+     * the lifetime of the resource rather than migrating it mid-pass. */
+    void mark_gpu_va_bound() { gpu_va_bound = true; }
 
     /* Insert [offset, offset + length) into the sorted coalesced dirty ranges. */
     void record_cpu_dirty_range(uint64_t offset, uint64_t length);

@@ -196,8 +196,8 @@ SurfaceWriteOwner::~SurfaceWriteOwner() { tSurfaceOwner = previous; }
     std::shared_ptr<std::mutex> _ioAccelStateMu;
     BOOL _isIoSurfaceHostImport;
     std::shared_ptr<gm::native::NativeHostImportEntry> _hostImportBacking;
-    gm::native::HostImportSurfaceState _iosHostImportState;
-    std::mutex _iosHostImportMu;
+    std::shared_ptr<gm::native::HostImportSurfaceState> _iosHostImportState;
+    std::shared_ptr<std::mutex> _iosHostImportMu;
     BOOL _reportsPrivate; /* private to the application, CPU-visible inside */
     /* CPU mirror of an IOSurface (root texture only). */
     std::mutex _iosMirrorMu;
@@ -934,7 +934,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                         fresh->buffer_offset = hostBoOff;
                         fresh->byte_size = hostBo.size ? hostBo.size : importBytes;
                         fresh->locked_seed = lockedSeed;
-                        fresh->surface_state.init_from_locked_seed(lockedSeed);
+                        fresh->surface_state =
+                            std::make_shared<gm::native::HostImportSurfaceState>();
+                        fresh->surface_state_mu = std::make_shared<std::mutex>();
+                        fresh->surface_state->init_from_locked_seed(lockedSeed);
                         fresh->surface_layout =
                             std::make_shared<gm::native::NativeSurfaceLayout>(impLayout);
                         fresh->linear_pitch_bytes = static_cast<uint32_t>(
@@ -981,7 +984,13 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                     _boOffset = hostBacking->buffer_offset;
                     _ownsBO = NO;
                     _isIoSurfaceHostImport = YES;
-                    _iosHostImportState.init_from_locked_seed(lockedSeed);
+                    _iosHostImportState = hostBacking->surface_state;
+                    _iosHostImportMu = hostBacking->surface_state_mu;
+                    if (!_iosHostImportState || !_iosHostImportMu) {
+                        _iosHostImportState = std::make_shared<gm::native::HostImportSurfaceState>();
+                        _iosHostImportMu = std::make_shared<std::mutex>();
+                        _iosHostImportState->init_from_locked_seed(lockedSeed);
+                    }
                     _core = std::move(core);
                     _device = device;
                     _framebufferOnly = NO;
@@ -2066,8 +2075,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return root->_ioAccelState->consume_gl2_inv() ? YES : NO;
     }
     if (root->_isIoSurfaceHostImport) {
-        std::lock_guard<std::mutex> lock(root->_iosHostImportMu);
-        return root->_iosHostImportState.consume_gl2_inv() ? YES : NO;
+        if (!root->_iosHostImportState || !root->_iosHostImportMu) return NO;
+        std::lock_guard<std::mutex> lock(*root->_iosHostImportMu);
+        return root->_iosHostImportState->consume_gl2_inv() ? YES : NO;
     }
     return NO;
 }
@@ -2081,16 +2091,17 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     }
     const uint32_t curSeed = IOSurfaceGetSeed(root->_iosurface);
     {
-        std::lock_guard<std::mutex> lock(root->_iosHostImportMu);
-        if (!root->_iosHostImportState.needs_pageoff_for_read(overwrite != NO, curSeed)) {
+        if (!root->_iosHostImportState || !root->_iosHostImportMu) return NO;
+        std::lock_guard<std::mutex> lock(*root->_iosHostImportMu);
+        if (!root->_iosHostImportState->needs_pageoff_for_read(overwrite != NO, curSeed)) {
             return YES;
         }
     }
     /* Transient read-only lock forces kext pageoff from any ioaccel_vram producer
      * into the pinned host pages before GPU sampling, followed by pre-pass GL2_INV. */
     if (IOSurfaceLock(root->_iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
-        std::lock_guard<std::mutex> lock(root->_iosHostImportMu);
-        root->_iosHostImportState.apply_pageoff_failed(curSeed);
+        std::lock_guard<std::mutex> lock(*root->_iosHostImportMu);
+        root->_iosHostImportState->apply_pageoff_failed(curSeed);
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(4, @"IOSurfaceLock(host_import pageoff) failed");
         }
@@ -2099,8 +2110,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     const uint32_t lockedSeed = IOSurfaceGetSeed(root->_iosurface);
     IOSurfaceUnlock(root->_iosurface, kIOSurfaceLockReadOnly, nullptr);
     cpu_barrier_release();
-    std::lock_guard<std::mutex> lock(root->_iosHostImportMu);
-    root->_iosHostImportState.apply_pageoff_seed(lockedSeed);
+    if (!root->_iosHostImportState || !root->_iosHostImportMu) return NO;
+    std::lock_guard<std::mutex> lock(*root->_iosHostImportMu);
+    root->_iosHostImportState->apply_pageoff_seed(lockedSeed);
     return YES;
 }
 
@@ -2375,8 +2387,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         }
         IOSurfaceUnlock(root->_iosurface, 0, nullptr);
         const uint32_t newSeed = IOSurfaceGetSeed(root->_iosurface);
-        std::lock_guard<std::mutex> lock(root->_iosHostImportMu);
-        root->_iosHostImportState.apply_write_seed(newSeed);
+        if (!root->_iosHostImportState || !root->_iosHostImportMu) return NO;
+        std::lock_guard<std::mutex> lock(*root->_iosHostImportMu);
+        root->_iosHostImportState->apply_write_seed(newSeed);
         return YES;
     }
     if (!_hasIoSurface || !_iosurface || !_bo.cpu || _linearLayout.mips.empty()) {

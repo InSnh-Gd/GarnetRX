@@ -1340,7 +1340,15 @@ static bool probe_host_range_readonly(const void *ptr,
         }
     }
     std::lock_guard<std::mutex> lock(_managedMu);
-    return _managedState.dual_copy_enabled ? _managedState.active_gpu_va() : _bo.gpu_va;
+    const uint64_t active = _managedState.dual_copy_enabled
+        ? _managedState.active_gpu_va() : _bo.gpu_va;
+    if (_managedState.dual_copy_enabled) {
+        /* The returned VA is captured into a command stream.  Keep it stable
+         * until resource destruction; demotion/promotion must not invalidate a
+         * draw that is still in flight or a later draw in the same pass. */
+        _managedState.mark_gpu_va_bound();
+    }
+    return active;
 }
 
 - (void)gmPinManagedBda:(gm::native::BdaPinSite)site {
