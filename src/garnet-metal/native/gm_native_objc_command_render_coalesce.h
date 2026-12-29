@@ -21,6 +21,7 @@
 #include "gm_native_sync.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -316,6 +318,8 @@ inline ComputeGl2BarrierDecision evaluate_compute_gl2_barriers_locked(
     ComputeGl2BarrierInput &outIn) {
     static const bool kStrictGl2 =
         native_strict_gl2_env_enabled(std::getenv("GARNET_NATIVE_STRICT_GL2"));
+    static const bool kLazyStart =
+        native_gl2_lazy_start_env(std::getenv("GARNET_NATIVE_LAZY_START_GL2"));
     static const bool kNoSkipStart =
         native_gl2_no_skip_start_env(std::getenv("GARNET_NATIVE_GL2_NO_SKIP_START"));
     static const bool kNoSkipEnd =
@@ -324,6 +328,7 @@ inline ComputeGl2BarrierDecision evaluate_compute_gl2_barriers_locked(
     outIn = {};
     outIn.strict_gl2 = kStrictGl2;
     outIn.is_window_server = kIsWsGl2;
+    outIn.allow_lazy_start = kLazyStart;
     outIn.no_skip_start = kNoSkipStart;
     outIn.no_skip_end = kNoSkipEnd;
     outIn.managed_needs_gl2_inv = managedNeedsGl2Inv;
@@ -363,6 +368,184 @@ inline void maybe_trace_compute_gl2_submit(
                  in.managed_needs_gl2_inv ? 1 : 0,
                  nDisp,
                  (firstFn && firstFn[0]) ? firstFn : "<unknown>");
+}
+
+inline void maybe_trace_compute_gl2_detail(
+    uint64_t seq,
+    const std::vector<ComputeDispatchItem> &dispatches,
+    const std::vector<NativeCompiledKernel> &kernels,
+    bool heapImages,
+    bool untrackedImages) {
+    static const bool kTrace = []() {
+        const char *v = std::getenv("GARNET_NATIVE_GL2_TRACE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!kTrace) return;
+    const uint32_t seqLo = static_cast<uint32_t>(seq & 0xFFFFFFFFull);
+    if (seqLo < 0x19au || seqLo > 0x1a5u) return;
+    for (size_t i = 0u; i < dispatches.size(); ++i) {
+        const auto &item = dispatches[i];
+        const char *fn = (i < kernels.size() && !kernels[i].name.empty())
+                             ? kernels[i].name.c_str()
+                             : "<unknown>";
+        std::fprintf(stderr,
+                     "[garnet-gl2-detail] seq=0x%llx disp[%zu]=%s heap=%d untrack=%d "
+                     "n_tex=%zu n_buf=%zu",
+                     static_cast<unsigned long long>(seq), i, fn,
+                     heapImages ? 1 : 0, untrackedImages ? 1 : 0,
+                     item.textures.size(), item.retainedBuffers.size());
+        for (size_t ti = 0u; ti < item.textures.size(); ++ti) {
+            GarnetNativeTexture *tex = item.textures[ti];
+            if (!tex) continue;
+            const bool isW = (ti < item.textureWritten.size()) ? (item.textureWritten[ti] != 0u) : false;
+            const auto &sl = [tex gmSurfaceLayout];
+            std::fprintf(stderr, " tex[%zu](sm=%lu lin=%d dcc=%d w=%d)",
+                         ti, static_cast<unsigned long>(tex.storageMode),
+                         [tex gmIsLinear] ? 1 : 0,
+                         (sl.valid && sl.gfx12_dcc_enabled) ? 1 : 0,
+                         isW ? 1 : 0);
+        }
+        std::fprintf(stderr, "\n");
+    }
+}
+
+/* Zero-overhead-when-unset GARNET_NATIVE_PROFILE=1 compute/commit profiler. */
+inline bool native_profile_enabled() {
+    static const bool kEnabled = []() {
+        const char *v = std::getenv("GARNET_NATIVE_PROFILE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return kEnabled;
+}
+
+struct NativeProfileState {
+    struct KernelStats {
+        uint64_t dispatches = 0ull;
+        uint64_t total_groups = 0ull;
+        uint32_t wave_size = 0u;
+        uint32_t vgprs = 0u;
+        uint32_t lds_bytes = 0u;
+        uint32_t scratch_bytes = 0u;
+        uint64_t partial_count = 0ull;
+        uint64_t wmma_count = 0ull;
+    };
+    std::mutex mu;
+    std::unordered_map<std::string, KernelStats> kernels;
+    std::atomic<uint64_t> compute_cbs{0ull};
+    std::atomic<uint64_t> compute_dispatches{0ull};
+    std::atomic<uint64_t> hazard_override_zero_cbs{0ull};
+    std::atomic<uint64_t> l0_barriers{0ull};
+    std::atomic<uint64_t> host_barriers{0ull};
+    std::atomic<uint64_t> barriers_elided{0ull};
+    std::atomic<uint64_t> set_sh_elisions{0ull};
+    std::atomic<uint64_t> inline_commits{0ull};
+    std::atomic<uint64_t> async_commits{0ull};
+    std::atomic<uint64_t> inline_retires{0ull};
+    std::once_flag atexit_once;
+
+    static NativeProfileState &instance() {
+        static NativeProfileState *s = new NativeProfileState();
+        return *s;
+    }
+
+    static void dump_atexit() {
+        auto &s = instance();
+        std::fprintf(stderr,
+                     "[garnet-prof] compute_cbs=%llu compute_dispatches=%llu hazard_override_zero_cbs=%llu "
+                     "l0_barriers=%llu host_barriers=%llu barriers_elided=%llu set_sh_elisions=%llu "
+                     "inline_commits=%llu async_commits=%llu inline_retires=%llu\n",
+                     static_cast<unsigned long long>(s.compute_cbs.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(s.compute_dispatches.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(s.hazard_override_zero_cbs.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(s.l0_barriers.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(s.host_barriers.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(s.barriers_elided.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(s.set_sh_elisions.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(s.inline_commits.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(s.async_commits.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(s.inline_retires.load(std::memory_order_relaxed)));
+        std::vector<std::pair<std::string, KernelStats>> rows;
+        {
+            std::lock_guard<std::mutex> lock(s.mu);
+            rows.reserve(s.kernels.size());
+            for (const auto &kv : s.kernels) rows.push_back(kv);
+        }
+        std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) {
+            if (a.second.dispatches != b.second.dispatches)
+                return a.second.dispatches > b.second.dispatches;
+            return a.second.total_groups > b.second.total_groups;
+        });
+        const size_t limit = std::min<size_t>(rows.size(), 25u);
+        for (size_t i = 0u; i < limit; ++i) {
+            const auto &ks = rows[i].second;
+            std::fprintf(stderr,
+                         "[garnet-prof] #%02zu disp=%llu groups=%llu wave=%u vgpr=%u lds=%u "
+                         "scratch=%u partial=%llu wmma=%llu fn=%s\n",
+                         i + 1u,
+                         static_cast<unsigned long long>(ks.dispatches),
+                         static_cast<unsigned long long>(ks.total_groups),
+                         ks.wave_size, ks.vgprs, ks.lds_bytes, ks.scratch_bytes,
+                         static_cast<unsigned long long>(ks.partial_count),
+                         static_cast<unsigned long long>(ks.wmma_count),
+                         rows[i].first.c_str());
+        }
+    }
+
+    void ensure_atexit() {
+        std::call_once(atexit_once, []() { std::atexit(&NativeProfileState::dump_atexit); });
+    }
+};
+
+inline void profile_record_compute_batch(
+    const std::vector<ComputeDispatchItem> &dispatches,
+    const std::vector<NativeCompiledKernel> &kernels,
+    const std::vector<uint8_t> &hasPartial,
+    bool hazardOverrideZero,
+    const NativeSubmitResult &res) {
+    if (!native_profile_enabled()) return;
+    auto &s = NativeProfileState::instance();
+    s.ensure_atexit();
+    s.compute_cbs.fetch_add(1ull, std::memory_order_relaxed);
+    s.compute_dispatches.fetch_add(dispatches.size(), std::memory_order_relaxed);
+    if (hazardOverrideZero) s.hazard_override_zero_cbs.fetch_add(1ull, std::memory_order_relaxed);
+    s.l0_barriers.fetch_add(res.l0_barriers, std::memory_order_relaxed);
+    s.host_barriers.fetch_add(res.host_barriers, std::memory_order_relaxed);
+    s.barriers_elided.fetch_add(res.barriers_elided, std::memory_order_relaxed);
+    s.set_sh_elisions.fetch_add(res.set_sh_elisions, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(s.mu);
+    for (size_t i = 0u; i < dispatches.size() && i < kernels.size(); ++i) {
+        const auto &item = dispatches[i];
+        const auto &k = kernels[i];
+        const std::string key = k.name.empty() ? std::string("<unnamed>") : k.name;
+        auto &st = s.kernels[key];
+        st.dispatches += 1ull;
+        const uint64_t g = static_cast<uint64_t>(std::max(1u, item.groups[0])) *
+                           static_cast<uint64_t>(std::max(1u, item.groups[1])) *
+                           static_cast<uint64_t>(std::max(1u, item.groups[2]));
+        st.total_groups += g;
+        st.wave_size = k.wave_size;
+        st.vgprs = k.num_vgprs;
+        st.lds_bytes = k.lds_bytes;
+        st.scratch_bytes = k.scratch_bytes_per_wave;
+        if (i < hasPartial.size() && hasPartial[i]) st.partial_count += 1ull;
+        if (key.find("wmma") != std::string::npos || key.find("WMMA") != std::string::npos)
+            st.wmma_count += 1ull;
+    }
+}
+
+inline void profile_note_commit(bool isInline) {
+    if (!native_profile_enabled()) return;
+    auto &s = NativeProfileState::instance();
+    s.ensure_atexit();
+    if (isInline) s.inline_commits.fetch_add(1ull, std::memory_order_relaxed);
+    else s.async_commits.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+inline void profile_note_inline_retire() {
+    if (!native_profile_enabled()) return;
+    auto &s = NativeProfileState::instance();
+    s.ensure_atexit();
+    s.inline_retires.fetch_add(1ull, std::memory_order_relaxed);
 }
 
 /* Shared Compute UMQ fast-path submitter for >= 64 KiB BlitCopy and BlitFill runs. */

@@ -553,9 +553,18 @@ void test_compute_gl2_barrier_policy() {
     assert(!d.skip_start_barrier);
     assert(d.skip_end_host_barrier);
 
-    /* Steady-state consecutive Private compute CBs keep GL2 hot and skip redundant IB-end WB. */
+    /* Steady-state consecutive Private compute CBs: IB-end GL2_WB skips by default,
+     * while IB-start GL2_INV stays enabled unless allow_lazy_start=true (opt-in). */
     in.synced_external_gen = in.external_dirty_gen;
     in.synced_cpu_wait_epoch = in.cpu_wait_epoch;
+    d = plan_compute_gl2_barriers(in);
+    assert(!d.skip_start_barrier);
+    assert(d.skip_end_host_barrier);
+
+    /* Opt-in GARNET_NATIVE_LAZY_START_GL2=1 (allow_lazy_start=true) enables start GL2_INV elision. */
+    assert(!native_gl2_lazy_start_env(nullptr) && !native_gl2_lazy_start_env("0"));
+    assert(native_gl2_lazy_start_env("1"));
+    in.allow_lazy_start = true;
     d = plan_compute_gl2_barriers(in);
     assert(d.skip_start_barrier);
     assert(d.skip_end_host_barrier);
@@ -601,6 +610,7 @@ void test_compute_gl2_barrier_policy() {
 
     /* Read-only Shared buffer: emits start GL2_INV, skips redundant end GL2_WB. */
     in = {};
+    in.allow_lazy_start = true;
     in.external_dirty_gen = 1ull;
     in.synced_external_gen = 1ull;
     in.cpu_wait_epoch = 1ull;

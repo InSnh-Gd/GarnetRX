@@ -4,9 +4,13 @@
  */
 #include "gm_native_ai_wmma.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string_view>
+#include <unordered_set>
 
 namespace gm::native {
 
@@ -808,9 +812,52 @@ bool native_ai_wmma_plan_mps_conv2d_dispatch(const NativeMpsConv2dProof &proof,
     const uint64_t k_total64 = static_cast<uint64_t>(kh) * static_cast<uint64_t>(kw) * static_cast<uint64_t>(ic);
     if (k_total64 == 0ull || k_total64 > 65536ull) return false;
     const uint32_t k_total = static_cast<uint32_t>(k_total64);
+    const bool split_bf16 = (mode == NativeMpsConv2dMode::Fp32Split);
+    const uint64_t macs = static_cast<uint64_t>(m_total) * static_cast<uint64_t>(oc) * static_cast<uint64_t>(k_total);
 
-    /* Production profitability floor: skip tiny layers where 64x64 WMMA tiles waste lanes. */
-    if (!in.allow_small && (m_total < 16u || oc < 16u || k_total < 16u)) return false;
+    auto log_plan_once = [&](const char *status, const char *reason, uint32_t cpath) {
+        static const bool kLog = []() {
+            const char *e = std::getenv("GARNET_MPS_WMMA_LOG");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        if (!kLog) return;
+        static std::mutex sMu;
+        static std::unordered_set<uint64_t> sSeen;
+        uint64_t key = (static_cast<uint64_t>(m_total) * 1315423911ull) ^
+                       (static_cast<uint64_t>(oc) << 17u) ^
+                       (static_cast<uint64_t>(ic) << 33u) ^
+                       (static_cast<uint64_t>(kh) << 49u) ^
+                       (static_cast<uint64_t>(kw) << 53u) ^
+                       (static_cast<uint64_t>(proof.epilogue) << 57u) ^
+                       (static_cast<uint64_t>(split_bf16 ? 1u : 0u) << 61u) ^
+                       (static_cast<uint64_t>(status[0]) << 62u);
+        std::lock_guard<std::mutex> lk(sMu);
+        if (sSeen.size() < 256u && sSeen.insert(key).second) {
+            std::fprintf(stderr,
+                         "garnet-mps-conv2d-plan: %s reason=%s split=%u p=%u e=%u "
+                         "m=%u oc=%u ic=%u k=%ux%u ktot=%u macs=%llu\n",
+                         status, reason, split_bf16 ? 1u : 0u, cpath,
+                         static_cast<unsigned>(proof.epilogue), m_total, oc, ic, kh, kw,
+                         k_total, static_cast<unsigned long long>(macs));
+        }
+    };
+
+    /* Production profitability floor: skip small/low-MAC layers where 64x64 WMMA tiles
+     * and LDS staging/barriers cannot amortize over the native FP32 shader. */
+    if (!in.allow_small) {
+        if (split_bf16) {
+            const uint64_t min_macs = (k_total < 32u) ? 4194304ull : 1048576ull;
+            if (m_total < 64u || oc < 32u || k_total < 16u || macs < min_macs) {
+                log_plan_once("SKIP", "below_split_floor", 9u);
+                return false;
+            }
+        } else {
+            if (m_total < 32u || oc < 32u || k_total < 16u || macs < 524288ull) {
+                log_plan_once("SKIP", "below_bf16_floor", 9u);
+                return false;
+            }
+        }
+    }
 
     uint32_t bias_stride_c = 0u;
     uint32_t out_stride_c = 1u, out_stride_x = 0u, out_stride_y = 0u;
@@ -914,7 +961,7 @@ bool native_ai_wmma_plan_mps_conv2d_dispatch(const NativeMpsConv2dProof &proof,
     } else if ((ic & 15u) == 0u) {
         conv_path = static_cast<uint32_t>(NativeMpsConv2dPath::PathKxKIc16);
     }
-    const bool split_bf16 = (mode == NativeMpsConv2dMode::Fp32Split);
+    log_plan_once("HIT", "ok", conv_path);
 
     out_plan.push.ic            = ic;
     out_plan.push.oc            = oc;

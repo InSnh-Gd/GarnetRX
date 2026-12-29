@@ -1204,6 +1204,22 @@ void test_mps_nhwc_conv2d_policy_and_planning() {
         bad.allow_small = true;
         EXPECT(native_ai_wmma_plan_mps_conv2d_dispatch(p_tiny, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
                "allow tiny layer when allow_small=true");
+        /* Low-MAC 1x1 layer (m=256, oc=32, ic=32 -> 262K MACs): rejected for both split & 1-pass */
+        auto b26_small = make_buf26(32u, 32u, 16u, 16u, 16u, 16u, 1u, 1u, 1u, 0, 8u, 1u);
+        bad = cin; bad.allow_small = false;
+        bad.buf26 = b26_small.data(); bad.buf23 = nullptr; bad.buf23_len = 0u;
+        bad.orig_grid_y = 1u; bad.orig_grid_z = 8u;
+        EXPECT(!native_ai_wmma_plan_mps_conv2d_dispatch(p_tiny, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
+               "reject low-MAC 262K layer for split");
+        EXPECT(!native_ai_wmma_plan_mps_conv2d_dispatch(p_tiny, NativeMpsConv2dMode::Bf16Fast, prof, bad, plan),
+               "reject low-MAC 262K layer for bf16 fast");
+        /* Medium-MAC 1x1 layer (m=256, oc=64, ic=32 -> 524K MACs): accepted for 1-pass BF16, rejected for split */
+        auto b26_med = make_buf26(32u, 64u, 16u, 16u, 16u, 16u, 1u, 1u, 1u, 0, 8u, 1u);
+        bad.buf26 = b26_med.data();
+        EXPECT(!native_ai_wmma_plan_mps_conv2d_dispatch(p_tiny, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
+               "reject 524K-MAC layer for 3-term split");
+        EXPECT(native_ai_wmma_plan_mps_conv2d_dispatch(p_tiny, NativeMpsConv2dMode::Bf16Fast, prof, bad, plan),
+               "accept 524K-MAC layer for 1-pass bf16");
     }
 
     ++g_pass;

@@ -344,11 +344,13 @@ static const void *gm_resource_root(id obj) {
                         _asyncExecPending.load(std::memory_order_acquire) == 0ull &&
                         ![cb gmHasEncodedWaits];
             if (!runInline) {
+                gm::native::mtl::profile_note_commit(false);
                 [cb gmEnqueueOnExecQueue:_execQueue];
             }
         }
     }
     if (runInline) {
+        gm::native::mtl::profile_note_commit(true);
         [cb gmSubmitInlineOnQueue:self];
     }
 }
@@ -2500,6 +2502,10 @@ static const void *gm_resource_root(id obj) {
                 gm::native::mtl::maybe_trace_compute_gl2_submit(
                     seq, gl2In, gl2Dec, specs.size(),
                     (!kernels.empty() && !kernels[0].name.empty()) ? kernels[0].name.c_str() : nullptr);
+                gm::native::mtl::maybe_trace_compute_gl2_detail(
+                    seq, batch.dispatches, kernels, heapImages, untrackedImages);
+                gm::native::mtl::profile_record_compute_batch(
+                    batch.dispatches, kernels, hasPartial, (heapImages || untrackedImages), res);
                 if (res.ok && !opts.skip_start_barrier) {
                     _core->gl2SyncedExternalGen = curExtGen;
                     _core->gl2SyncedCpuWaitEpoch = curCpuEpoch;
@@ -3277,7 +3283,7 @@ static bool cached_commit_hold_env_ready() {
     [queue gmFlushAndEnqueueImmediate:self];
 }
 
-- (void)gmTryRetireWithQueue:(nullable GarnetNativeCommandQueue *)queue {
+- (void)gmTryRetireWithQueue:(nullable GarnetNativeCommandQueue *)queue isInline:(BOOL)isInline {
     std::shared_ptr<gm::native::mtl::PendingAsyncCompletion> pending;
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
@@ -3285,6 +3291,7 @@ static bool cached_commit_hold_env_ready() {
         if (_retireClaimed.exchange(true, std::memory_order_acq_rel)) return;
         pending = std::move(_pendingRetire);
     }
+    if (isInline) gm::native::mtl::profile_note_inline_retire();
     NSError *waitErr = [self gmWaitTickets:pending->tickets timeoutNS:pending->timeoutNS];
     [self gmRunPostRetireCallbacks:(waitErr == nil && !_retirementUnconfirmed)];
     [self gmFinalizeCompletionSignals:*pending error:waitErr];
@@ -3334,7 +3341,7 @@ static bool cached_commit_hold_env_ready() {
         _pendingRetire = std::make_shared<gm::native::mtl::PendingAsyncCompletion>(std::move(pending));
     }
     GarnetNativeCommandBuffer *strongSelf = self;
-    dispatch_async(retireQueue, ^{ [strongSelf gmTryRetireWithQueue:queue]; });
+    dispatch_async(retireQueue, ^{ [strongSelf gmTryRetireWithQueue:queue isInline:NO]; });
 }
 
 - (void)gmSubmitInlineOnQueue:(GarnetNativeCommandQueue *)queue {
@@ -3389,7 +3396,7 @@ static bool cached_commit_hold_env_ready() {
         gm::native::mtl::is_current_process_window_server(),
         std::getenv("GARNET_NATIVE_ASYNC_COMMIT"));
     if (kInlineRetire) {
-        [self gmTryRetireWithQueue:self.commandQueue];
+        [self gmTryRetireWithQueue:self.commandQueue isInline:YES];
     }
     std::unique_lock<std::mutex> lock(_stateMutex);
     _stateCV.wait(lock, [&]() { return _completed; });
