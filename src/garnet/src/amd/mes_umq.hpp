@@ -118,6 +118,8 @@ public:
 
     bool isReady() const;
     bool isQuarantined() const;
+    // Lock-free: the session table lock is held by the caller and must not nest lock_.
+    bool sessionSlotTombstoned(uint32_t sessionSlot) const;
     uint32_t activeCount() const;
     bool hasQueue(uint64_t sessionToken, uint32_t queueId) const;
     bool sessionHasLeakedQueue(uint64_t sessionToken) const;
