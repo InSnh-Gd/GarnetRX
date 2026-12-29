@@ -14,6 +14,7 @@
 #include <kern/thread_call.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -25,6 +26,8 @@
 #include "amdgpu_log.h"
 #include "amdgpu_regs.h"
 #include "amdgpu_smu.h"
+#include "garnet_od_rollback_pure.h"
+#include "garnet_power_policy_pure.h"
 #include "garnet_telemetry.hpp"
 #include "native_s1c.h"
 
@@ -50,11 +53,96 @@ FanStateSeqlock  gFanSeqlock         {};
 
 thread_call_t     gFanWatchdogCall     { nullptr };
 thread_call_t     gFanAsyncReqCall     { nullptr };
+thread_call_t     gOdResetRollbackCall { nullptr };
 volatile uint32_t gFanStopping         { 0u };
 volatile uint32_t gFanWatchdogArmed    { 0u };
 volatile uint32_t gFanWatchdogInFlight { 0u };
 volatile uint32_t gFanAsyncInFlight    { 0u };
+volatile uint32_t gOdResetInFlight     { 0u };
 volatile uint64_t gFanPendingSmcReq    { 0ull };
+
+// OD V2 state protected by gFanLock.
+OdV2Limits                  gV2Limits           {};
+uint16_t                    gDpmMinMhz          { 0u };
+uint16_t                    gDpmMaxMhz          { 0u };
+bool                        gVfActive           { false };
+int16_t                     gVfOffsetMv[kNumOdVfCurvePoints] = {};
+bool                        gGfxclkOffsetActive { false };
+int16_t                     gGfxclkOffsetMhz    { 0 };
+uint16_t                    gSoftMinMhz         { 0u };
+uint16_t                    gSoftMaxMhz         { 0u };
+bool                        gBusyBoostEnabled   { true };
+bool                        gRollbackBooted     { false };
+garnet_od_rb::RollbackState gRollback           {};
+
+IOService *od_open_nvram_service() {
+    OSDictionary *match = IOService::serviceMatching("IODTNVRAM");
+    if (!match) return nullptr;
+    IOService *nvram = IOService::waitForMatchingService(match, 0);
+    match->release();
+    return nvram;
+}
+
+garnet_od_rb::PersistedMarker od_nvram_read_marker() {
+    garnet_od_rb::PersistedMarker m {};
+    IOService *nvram = od_open_nvram_service();
+    if (!nvram) return m;
+    OSObject *prop = nvram->copyProperty(garnet_od_rb::kOdNvramKey);
+    nvram->release();
+    if (!prop) return m;
+    if (OSData *data = OSDynamicCast(OSData, prop)) {
+        (void)garnet_od_rb::parse_marker(
+            static_cast<const uint8_t *>(data->getBytesNoCopy()), data->getLength(), &m);
+    } else if (OSString *str = OSDynamicCast(OSString, prop)) {
+        (void)garnet_od_rb::parse_marker(
+            reinterpret_cast<const uint8_t *>(str->getCStringNoCopy()), str->getLength(), &m);
+    }
+    prop->release();
+    return m;
+}
+
+void od_nvram_write_marker(const garnet_od_rb::PersistedMarker &m) {
+    char buf[24] {};
+    const size_t len = garnet_od_rb::format_marker(m, buf, sizeof(buf));
+    if (len == 0u) return;
+    IOService *nvram = od_open_nvram_service();
+    if (!nvram) return;
+    if (OSData *data = OSData::withBytes(buf, static_cast<unsigned int>(len))) {
+        if (nvram->setProperty(garnet_od_rb::kOdNvramKey, data)) {
+            (void)nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", garnet_od_rb::kOdNvramKey);
+        }
+        data->release();
+    }
+    nvram->release();
+}
+
+void attach_active_v2_to_composite(OdCompositeDesired *desired,
+                                   bool forceVfResetMask = false,
+                                   bool forceGfxclkResetMask = false) {
+    if (!desired) return;
+    if (gVfActive && gV2Limits.vfSupported) {
+        desired->vfActive      = true;
+        desired->includeVfMask = true;
+        for (uint32_t i = 0u; i < kNumOdVfCurvePoints; ++i) {
+            desired->vfOffsetMv[i] = gVfOffsetMv[i];
+        }
+    } else if (forceVfResetMask && gV2Limits.vfSupported) {
+        desired->vfActive      = false;
+        desired->includeVfMask = true;
+    }
+    if (gGfxclkOffsetActive && gV2Limits.gfxclkOffsetSupported) {
+        desired->gfxclkOffsetActive = true;
+        desired->includeGfxclkMask  = true;
+        desired->gfxclkOffsetMhz    = gGfxclkOffsetMhz;
+    } else if (forceGfxclkResetMask && gV2Limits.gfxclkOffsetSupported) {
+        desired->gfxclkOffsetActive = false;
+        desired->includeGfxclkMask  = true;
+    }
+}
+
+bool any_non_stock_v2_active_locked() {
+    return gVfActive || gGfxclkOffsetActive || gSoftMinMhz != 0u || gSoftMaxMhz != 0u;
+}
 
 struct PublishedFanSnapshot {
     bool       valid                  = false;
@@ -389,6 +477,8 @@ bool upload_and_verify_od_composite_smu_locked(const DeviceContext &dev,
                                                bool checkFanCurve,
                                                bool checkZeroRpm,
                                                bool checkPpt,
+                                               bool checkVf,
+                                               bool checkGfxclkOffset,
                                                uint32_t *outReadArg) {
     if (outReadArg) *outReadArg = 0u;
     if (!write_driver_table_bytes_locked(dev, mc, 0u, &target, sizeof(target))) {
@@ -418,15 +508,17 @@ bool upload_and_verify_od_composite_smu_locked(const DeviceContext &dev,
     }
 
     const bool match = od_verify_readback_composite(
-        target, actual, checkFanCurve, checkZeroRpm, checkPpt);
+        target, actual, checkFanCurve, checkZeroRpm, checkPpt, checkVf, checkGfxclkOffset);
     if (!match) {
-        FAN_LOG("od readback mismatch (wantMode=%u actualMode=%u mask=0x%x pwm=%u,%u,%u,%u,%u zero=%u/%u ppt=%d/%d)",
+        FAN_LOG("od readback mismatch (wantMode=%u actualMode=%u mask=0x%x pwm=%u,%u,%u,%u,%u zero=%u/%u ppt=%d/%d vf0=%d/%d clkOff=%d/%d)",
                 target.FanMode, actual.FanMode, actual.FeatureCtrlMask,
                 actual.FanLinearPwmPoints[0], actual.FanLinearPwmPoints[1],
                 actual.FanLinearPwmPoints[2], actual.FanLinearPwmPoints[3],
                 actual.FanLinearPwmPoints[4],
                 actual.FanZeroRpmEnable, actual.FanZeroRpmStopTemp,
-                (int)target.Ppt, (int)actual.Ppt);
+                (int)target.Ppt, (int)actual.Ppt,
+                (int)target.VoltageOffsetPerZoneBoundary[0], (int)actual.VoltageOffsetPerZoneBoundary[0],
+                (int)target.GfxclkFoffset, (int)actual.GfxclkFoffset);
     }
     return match;
 }
@@ -461,30 +553,37 @@ IOReturn execute_od_composite_locked(const OdCompositeDesired &desired, bool *ou
 
     // 3. Encode target strictly from baseline with explicit managed feature mask.
     OverDriveTable_t target {};
-    if (!od_encode_composite(gBaselineOd, gArbiter.limits, gArbiter.pptLimits, desired, &target)) {
+    if (!od_encode_composite(gBaselineOd, gArbiter.limits, gArbiter.pptLimits, desired, &target, &gV2Limits)) {
         if (outReadbackOk) *outReadbackOk = false;
         return kIOReturnUnsupported;
     }
 
-    const bool checkFanCurve = (target.FeatureCtrlMask & kOdFeatureFanCurveMask) != 0u;
-    const bool checkZeroRpm  = (target.FeatureCtrlMask & kOdFeatureZeroFanMask) != 0u;
-    const bool checkPpt      = (target.FeatureCtrlMask & kOdFeaturePptMask) != 0u;
+    const bool checkFanCurve     = (target.FeatureCtrlMask & kOdFeatureFanCurveMask) != 0u;
+    const bool checkZeroRpm      = (target.FeatureCtrlMask & kOdFeatureZeroFanMask) != 0u;
+    const bool checkPpt          = (target.FeatureCtrlMask & kOdFeaturePptMask) != 0u;
+    const bool checkVf           = (target.FeatureCtrlMask & kOdFeatureGfxVfCurveMask) != 0u;
+    const bool checkGfxclkOffset = (target.FeatureCtrlMask & kOdFeatureGfxclkMask) != 0u;
 
     // 4-6. Upload + readback verify; restore stock baseline on failure.
     uint32_t readArg = 0u;
     const bool ok = upload_and_verify_od_composite_smu_locked(
-        *dev, mc, target, checkFanCurve, checkZeroRpm, checkPpt, &readArg);
+        *dev, mc, target, checkFanCurve, checkZeroRpm, checkPpt, checkVf, checkGfxclkOffset, &readArg);
     if (!ok) {
-        if (desired.fanManualCurve || desired.zeroRpmOverride || desired.pptActive) {
+        if (desired.fanManualCurve || desired.zeroRpmOverride || desired.pptActive ||
+            desired.vfActive || desired.gfxclkOffsetActive) {
             OdCompositeDesired stock {};
-            stock.includePptMask = gArbiter.pptLimits.pptSupported && checkPpt;
+            stock.includePptMask    = gArbiter.pptLimits.pptSupported && checkPpt;
+            stock.includeVfMask     = gV2Limits.vfSupported && checkVf;
+            stock.includeGfxclkMask = gV2Limits.gfxclkOffsetSupported && checkGfxclkOffset;
             OverDriveTable_t fallback {};
-            if (od_encode_composite(gBaselineOd, gArbiter.limits, gArbiter.pptLimits, stock, &fallback)) {
+            if (od_encode_composite(gBaselineOd, gArbiter.limits, gArbiter.pptLimits, stock, &fallback, &gV2Limits)) {
                 (void)upload_and_verify_od_composite_smu_locked(
                     *dev, mc, fallback,
                     (fallback.FeatureCtrlMask & kOdFeatureFanCurveMask) != 0u,
                     (fallback.FeatureCtrlMask & kOdFeatureZeroFanMask) != 0u,
                     (fallback.FeatureCtrlMask & kOdFeaturePptMask) != 0u,
+                    (fallback.FeatureCtrlMask & kOdFeatureGfxVfCurveMask) != 0u,
+                    (fallback.FeatureCtrlMask & kOdFeatureGfxclkMask) != 0u,
                     nullptr);
             }
         }
@@ -500,8 +599,13 @@ static_assert(kFanWriteOk == kIOReturnSuccess && kFanWriteNoResources == kIORetu
               kFanWriteNotReady == kIOReturnNotReady, "IOKit return codes");
 
 IOReturn commit_od_locked(const FanArbiter &before, const OdCompositeDesired &desired) {
-    return fan_commit_write(gArbiter, before, [&desired](bool *readbackOk) {
-        return execute_od_composite_locked(desired, readbackOk);
+    OdCompositeDesired full = desired;
+    if ((!full.includeVfMask && !full.vfActive && gVfActive) ||
+        (!full.includeGfxclkMask && !full.gfxclkOffsetActive && gGfxclkOffsetActive)) {
+        attach_active_v2_to_composite(&full, false, false);
+    }
+    return fan_commit_write(gArbiter, before, [&full](bool *readbackOk) {
+        return execute_od_composite_locked(full, readbackOk);
     });
 }
 
@@ -614,6 +718,51 @@ void fan_async_req_cb(thread_call_param_t, thread_call_param_t) {
     __atomic_fetch_sub(&gFanAsyncInFlight, 1u, __ATOMIC_RELEASE);
 }
 
+// Runs asynchronously outside Rank 1..4 locks when a GPU hang or reset occurs:
+// reverts non-stock OD V2 settings to stock and persists TRIPPED rollback state.
+void od_reset_rollback_cb(thread_call_param_t, thread_call_param_t) {
+    __atomic_fetch_add(&gOdResetInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gFanStopping, __ATOMIC_SEQ_CST) == 0u) {
+        if (IOLock *lk = __atomic_load_n(&gFanLock, __ATOMIC_ACQUIRE)) {
+            garnet_od_rb::PersistedMarker markerToWrite {};
+            bool writeNvram = false;
+            DeviceContext *devToReset = nullptr;
+            IOLockLock(lk);
+            const bool tripped = gRollback.on_gpu_reset(&writeNvram);
+            if (tripped || any_non_stock_v2_active_locked()) {
+                const bool hadVf  = gVfActive;
+                const bool hadClk = gGfxclkOffsetActive;
+                gVfActive           = false;
+                gGfxclkOffsetActive = false;
+                gGfxclkOffsetMhz    = 0;
+                gSoftMinMhz         = 0u;
+                gSoftMaxMhz         = 0u;
+                for (uint32_t i = 0u; i < kNumOdVfCurvePoints; ++i) gVfOffsetMv[i] = 0;
+                devToReset = __atomic_load_n(&gFanDev, __ATOMIC_ACQUIRE);
+                if (gArbiter.baselineValid && (hadVf || hadClk)) {
+                    OdCompositeDesired stock = gArbiter.build_composite_desired();
+                    attach_active_v2_to_composite(&stock, hadVf, hadClk);
+                    bool rbOk = true;
+                    (void)execute_od_composite_locked(stock, &rbOk);
+                }
+                FAN_LOG("od-v2: GPU reset triggered automatic stock rollback");
+            }
+            if (writeNvram) {
+                markerToWrite = gRollback.desired_marker();
+                gRollback.note_nvram_committed(markerToWrite);
+            }
+            IOLockUnlock(lk);
+            if (devToReset) {
+                (void)smu_set_user_soft_gfxclk_range(*devToReset, 0u, 0u);
+            }
+            if (writeNvram) {
+                od_nvram_write_marker(markerToWrite);
+            }
+        }
+    }
+    __atomic_fetch_sub(&gOdResetInFlight, 1u, __ATOMIC_RELEASE);
+}
+
 } // namespace
 
 void fan_init(IOService *owner, DeviceContext &dev, SMUContext &smu) {
@@ -623,8 +772,41 @@ void fan_init(IOService *owner, DeviceContext &dev, SMUContext &smu) {
     const bool fanctlPresent = PE_parse_boot_argn("garnet-fanctl", &fanctlArg, sizeof(fanctlArg));
     const bool bootEnabled = fanctl_boot_enabled(fanctlPresent, fanctlArg);
 
+    uint32_t odArg = 1u;
+    const bool odPresent = PE_parse_boot_argn("garnet-od", &odArg, sizeof(odArg));
+    const bool odKillSwitch = !garnet_od_rb::od_v2_boot_enabled(odPresent, odArg);
+
+    garnet_od_rb::PersistedMarker bootDiskMarker {};
+    bool doBootNvramInit = false;
+    {
+        IOLock *lk0 = __atomic_load_n(&gFanLock, __ATOMIC_ACQUIRE);
+        IOLockLock(lk0);
+        doBootNvramInit = !gRollbackBooted;
+        IOLockUnlock(lk0);
+    }
+    if (doBootNvramInit) {
+        bootDiskMarker = od_nvram_read_marker();
+    }
+
     IOLock *lk = __atomic_load_n(&gFanLock, __ATOMIC_ACQUIRE);
     IOLockLock(lk);
+
+    garnet_od_rb::PersistedMarker bootNvramOut {};
+    bool bootWriteNvram = false;
+    if (!gRollbackBooted) {
+        gRollbackBooted = true;
+        gRollback.on_boot(odKillSwitch, bootDiskMarker, &bootWriteNvram);
+        if (bootWriteNvram) {
+            bootNvramOut = gRollback.desired_marker();
+            gRollback.note_nvram_committed(bootNvramOut);
+        }
+        if (odKillSwitch) {
+            FAN_LOG("od-v2: disabled via garnet-od=0 kill-switch");
+        } else if (gRollback.state == RDNA4_OD_ROLLBACK_TRIPPED) {
+            FAN_LOG("od-v2: rollback TRIPPED on boot (reason=%u unclean=%u)",
+                    gRollback.reason, gRollback.uncleanBootCount);
+        }
+    }
 
     __atomic_store_n(&gFanStopping, 0u, __ATOMIC_RELEASE);
     if (owner != nullptr) {
@@ -641,9 +823,14 @@ void fan_init(IOService *owner, DeviceContext &dev, SMUContext &smu) {
         thread_call_t c = thread_call_allocate(&fan_async_req_cb, nullptr);
         __atomic_store_n(&gFanAsyncReqCall, c, __ATOMIC_RELEASE);
     }
+    if (__atomic_load_n(&gOdResetRollbackCall, __ATOMIC_ACQUIRE) == nullptr) {
+        thread_call_t c = thread_call_allocate(&od_reset_rollback_cb, nullptr);
+        __atomic_store_n(&gOdResetRollbackCall, c, __ATOMIC_RELEASE);
+    }
 
     OdFanLimits limits {};
     OdPptLimits pptLimits {};
+    OdV2Limits  v2Limits  {};
     OverDriveTable_t base {};
     uint32_t ifVer = 0u;
     const uint32_t smuVerId = smu_ver_to_od_id(smu_version_from_device(dev));
@@ -693,7 +880,8 @@ void fan_init(IOService *owner, DeviceContext &dev, SMUContext &smu) {
                     } else {
                         const bool fanOk = od_parse_fan_limits(minLim, maxLim, &limits);
                         const bool pptOk = od_parse_ppt_limits(minLim, maxLim, &pptLimits);
-                        if (!fanOk && !pptOk) {
+                        (void)od_parse_v2_limits(minLim, maxLim, &v2Limits);
+                        if (!fanOk && !pptOk && !v2Limits.vfSupported && !v2Limits.gfxclkOffsetSupported) {
                             failReason = FanReason::OdUnsupported;
                             FAN_LOG("init: OD fan+ppt unsupported maskMin=0x%x maskMax=0x%x pwm=%u..%u temp=%u..%u ppt=%d..%d",
                                     minLim.FeatureCtrlMask, maxLim.FeatureCtrlMask,
@@ -708,6 +896,7 @@ void fan_init(IOService *owner, DeviceContext &dev, SMUContext &smu) {
                                 FAN_LOG("init: OVERDRIVE baseline read failed kr=0x%x", (unsigned)odKr);
                             } else {
                                 gBaselineOd = base;
+                                gV2Limits   = v2Limits;
                                 hwOk = true;
                                 FAN_LOG("init: OK smu=%u if=0x%x skuOff=%u skuSz=%u mask=0x%x pwm=%u..%u%% temp=%u..%uC "
                                         "zeroFan=%u ppt=%u(%d..%d%%) baseMode=%u baseMask=0x%x zeroEn=%u stopT=%u basePpt=%d",
@@ -749,6 +938,20 @@ void fan_init(IOService *owner, DeviceContext &dev, SMUContext &smu) {
     sync_seqlock_locked();
     publish_registry_locked(/*force=*/true);
     IOLockUnlock(lk);
+
+    // Query live GFXCLK DPM floor/ceiling outside gFanLock / SmuSeq.
+    uint32_t dpmMin = 0u, dpmMax = 0u;
+    if (smu_query_dpm_min_mhz(dev, PPCLK::GFXCLK, &dpmMin) &&
+        smu_query_dpm_max_mhz(dev, PPCLK::GFXCLK, &dpmMax) &&
+        dpmMin <= dpmMax) {
+        IOLockLock(lk);
+        gDpmMinMhz = static_cast<uint16_t>(dpmMin);
+        gDpmMaxMhz = static_cast<uint16_t>(dpmMax);
+        IOLockUnlock(lk);
+    }
+    if (bootWriteNvram) {
+        od_nvram_write_marker(bootNvramOut);
+    }
 }
 
 void fan_on_power_event(PowerEvent ev) {
@@ -757,27 +960,68 @@ void fan_on_power_event(PowerEvent ev) {
         gArbiter.on_power_event(ev);
         return;
     }
+    bool scheduleRollback = false;
+    bool writeShutdownNvram = false;
+    garnet_od_rb::PersistedMarker shutdownMarker {};
     IOLockLock(lk);
     gArbiter.on_power_event(ev);
+    if (ev == PowerEvent::Hung && (gRollback.state == RDNA4_OD_ROLLBACK_ARMED || any_non_stock_v2_active_locked())) {
+        scheduleRollback = true;
+    } else if (ev == PowerEvent::S5Shutdown) {
+        gRollback.on_clean_shutdown(&writeShutdownNvram);
+        if (writeShutdownNvram) {
+            shutdownMarker = gRollback.desired_marker();
+            gRollback.note_nvram_committed(shutdownMarker);
+        }
+    }
     arm_or_cancel_watchdog_locked();
     sync_seqlock_locked();
     publish_registry_locked();
     IOLockUnlock(lk);
+
+    if (scheduleRollback && __atomic_load_n(&gFanStopping, __ATOMIC_SEQ_CST) == 0u) {
+        if (thread_call_t c = __atomic_load_n(&gOdResetRollbackCall, __ATOMIC_ACQUIRE)) {
+            (void)thread_call_enter(c);
+        }
+    }
+    if (writeShutdownNvram) {
+        od_nvram_write_marker(shutdownMarker);
+    }
 }
 
 void fan_restore_auto() {
     IOLock *lk = __atomic_load_n(&gFanLock, __ATOMIC_ACQUIRE);
     if (!lk) return;
 
+    DeviceContext *dev = nullptr;
+    bool writeNvram = false;
+    garnet_od_rb::PersistedMarker shutdownMarker {};
     IOLockLock(lk);
-    const bool needRestore = (gArbiter.mode != FanMode::Auto || gArbiter.zeroRpmOverride || gArbiter.pptActive);
+    dev = __atomic_load_n(&gFanDev, __ATOMIC_ACQUIRE);
+    const bool needRestore = (gArbiter.mode != FanMode::Auto || gArbiter.zeroRpmOverride ||
+                              gArbiter.pptActive || gVfActive || gGfxclkOffsetActive);
     const bool hadPpt = gArbiter.pptActive && gArbiter.pptLimits.pptSupported;
+    const bool hadVf  = gVfActive && gV2Limits.vfSupported;
+    const bool hadClk = gGfxclkOffsetActive && gV2Limits.gfxclkOffsetSupported;
     if (needRestore && gArbiter.baselineValid) {
         OdCompositeDesired stock {};
-        stock.includePptMask = hadPpt;
+        stock.includePptMask    = hadPpt;
+        stock.includeVfMask     = hadVf;
+        stock.includeGfxclkMask = hadClk;
         bool rbOk = true;
         const IOReturn kr = execute_od_composite_locked(stock, &rbOk);
-        FAN_LOG("stop: restore stock AUTO/PPT kr=0x%x readback=%u", (unsigned)kr, rbOk ? 1u : 0u);
+        FAN_LOG("stop: restore stock AUTO/PPT/ODv2 kr=0x%x readback=%u", (unsigned)kr, rbOk ? 1u : 0u);
+    }
+    gVfActive           = false;
+    gGfxclkOffsetActive = false;
+    gGfxclkOffsetMhz    = 0;
+    gSoftMinMhz         = 0u;
+    gSoftMaxMhz         = 0u;
+    for (uint32_t i = 0u; i < kNumOdVfCurvePoints; ++i) gVfOffsetMv[i] = 0;
+    gRollback.on_clean_shutdown(&writeNvram);
+    if (writeNvram) {
+        shutdownMarker = gRollback.desired_marker();
+        gRollback.note_nvram_committed(shutdownMarker);
     }
     gArbiter.mode               = FanMode::Auto;
     gArbiter.userPct            = 0u;
@@ -800,11 +1044,27 @@ void fan_restore_auto() {
     sync_seqlock_locked();
     publish_registry_locked();
     IOLockUnlock(lk);
+
+    if (dev) {
+        (void)smu_set_user_soft_gfxclk_range(*dev, 0u, 0u);
+    }
+    if (writeNvram) {
+        od_nvram_write_marker(shutdownMarker);
+    }
 }
 
 void fan_teardown() {
     __atomic_store_n(&gFanStopping, 1u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gFanPendingSmcReq, 0ull, __ATOMIC_RELEASE);
+
+    thread_call_t rb = __atomic_exchange_n(&gOdResetRollbackCall, static_cast<thread_call_t>(nullptr), __ATOMIC_ACQ_REL);
+    if (rb) {
+        (void)thread_call_cancel_wait(rb);
+        for (uint32_t i = 0u; i < 200u && __atomic_load_n(&gOdResetInFlight, __ATOMIC_ACQUIRE) != 0u; ++i) {
+            IOSleep(1);
+        }
+        thread_call_free(rb);
+    }
 
     thread_call_t wd = __atomic_exchange_n(&gFanWatchdogCall, static_cast<thread_call_t>(nullptr), __ATOMIC_ACQ_REL);
     if (wd) {
@@ -1039,6 +1299,240 @@ int32_t fan_smc_request_async(uint32_t mode, uint32_t pct, uint32_t source) {
     __atomic_store_n(&gFanPendingSmcReq, packed, __ATOMIC_RELEASE);
     (void)thread_call_enter(call);
     return static_cast<int32_t>(kIOReturnSuccess);
+}
+
+IOReturn od_v2_get_state(RDNA4OdStateV2 *out) {
+    if (!out) return kIOReturnBadArgument;
+    *out = RDNA4OdStateV2 {};
+
+    const IOReturn baseKr = od_get_state(&out->base);
+    if (baseKr != kIOReturnSuccess) return baseKr;
+    out->base.version = RDNA4_OD_V2_ABI_VERSION;
+
+    IOLock *lk = __atomic_load_n(&gFanLock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        out->rollback_state = RDNA4_OD_ROLLBACK_NONE;
+        return kIOReturnSuccess;
+    }
+
+    IOLockLock(lk);
+    if (gV2Limits.vfSupported) out->v2_caps |= RDNA4_OD_CAP_GFX_UNDERVOLT;
+    if (gV2Limits.gfxclkOffsetSupported) out->v2_caps |= RDNA4_OD_CAP_GFXCLK_OFFSET;
+    if (gDpmMinMhz != 0u && gDpmMaxMhz != 0u) out->v2_caps |= RDNA4_OD_CAP_SOFT_GFXCLK;
+    out->v2_caps |= RDNA4_OD_CAP_BUSY_BOOST;
+    out->base.caps_mask |= out->v2_caps;
+
+    if (gVfActive) out->v2_flags_active |= RDNA4_OD_V2_FLAG_HAS_VF_OFFSET;
+    if (gGfxclkOffsetActive) out->v2_flags_active |= RDNA4_OD_V2_FLAG_HAS_GFXCLK_OFFSET;
+    if (gSoftMinMhz != 0u || gSoftMaxMhz != 0u) out->v2_flags_active |= RDNA4_OD_V2_FLAG_HAS_SOFT_GFXCLK;
+    if (gBusyBoostEnabled) out->v2_flags_active |= RDNA4_OD_V2_FLAG_HAS_BUSY_BOOST;
+
+    for (uint32_t i = 0u; i < RDNA4_OD_VF_ZONES; ++i) {
+        out->vf_offset_mv[i] = gVfActive ? gVfOffsetMv[i] : 0;
+    }
+    out->vf_offset_min_mv        = gV2Limits.vfMinMv;
+    out->vf_offset_max_mv        = gV2Limits.vfMaxMv;
+    out->gfxclk_foffset_mhz      = gGfxclkOffsetActive ? gGfxclkOffsetMhz : 0;
+    out->gfxclk_foffset_min_mhz  = gV2Limits.gfxclkOffsetMinMhz;
+    out->gfxclk_foffset_max_mhz  = gV2Limits.gfxclkOffsetMaxMhz;
+    out->soft_min_mhz            = gSoftMinMhz;
+    out->soft_max_mhz            = gSoftMaxMhz;
+    out->dpm_min_mhz             = gDpmMinMhz;
+    out->dpm_max_mhz             = gDpmMaxMhz;
+    out->busy_boost_enabled      = gBusyBoostEnabled ? 1u : 0u;
+    out->busy_boost_active       = compute_power_busy_boost_active() ? 1u : 0u;
+    out->rollback_state          = gRollback.state;
+    out->rollback_reason         = gRollback.reason;
+    out->unclean_boot_count      = gRollback.uncleanBootCount;
+    out->kill_switch             = gRollback.killSwitch ? 1u : 0u;
+    IOLockUnlock(lk);
+    return kIOReturnSuccess;
+}
+
+IOReturn od_v2_set_request(const RDNA4OdRequestV2 &req, uint32_t source,
+                           bool hasAdminPrivilege, uint64_t ownerId) {
+    if (!od_check_admin_privilege(hasAdminPrivilege)) {
+        return kIOReturnNotPrivileged;
+    }
+    if (req.base.version != RDNA4_OD_V2_ABI_VERSION &&
+        req.base.version != RDNA4_UC_ABI_VERSION) {
+        return kIOReturnBadArgument;
+    }
+    if ((req.v2_flags & ~RDNA4_OD_V2_FLAG_VALID_MASK) != 0u || req.reserved0 != 0u) {
+        return kIOReturnBadArgument;
+    }
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        if (req.reserved[i] != 0u) return kIOReturnBadArgument;
+    }
+    if (req.base.op > RDNA4_OD_OP_SET_V2) return kIOReturnBadArgument;
+    if ((req.v2_flags & RDNA4_OD_V2_FLAG_HAS_BUSY_BOOST) != 0u && req.busy_boost > 1u) {
+        return kIOReturnBadArgument;
+    }
+
+    IOLock *lk = __atomic_load_n(&gFanLock, __ATOMIC_ACQUIRE);
+    if (!lk || __atomic_load_n(&gFanStopping, __ATOMIC_SEQ_CST) != 0u) {
+        return kIOReturnNotReady;
+    }
+
+    const bool isResetStock = (req.base.op == RDNA4_OD_OP_RESET_STOCK);
+    const bool isPersisted  = (req.v2_flags & RDNA4_OD_V2_FLAG_PERSISTED) != 0u;
+    const bool isAck        = (req.v2_flags & RDNA4_OD_V2_FLAG_ACK_ROLLBACK) != 0u;
+    const bool hasVf        = (req.v2_flags & RDNA4_OD_V2_FLAG_HAS_VF_OFFSET) != 0u;
+    const bool hasClkOff    = (req.v2_flags & RDNA4_OD_V2_FLAG_HAS_GFXCLK_OFFSET) != 0u;
+    const bool hasSoftClk   = (req.v2_flags & RDNA4_OD_V2_FLAG_HAS_SOFT_GFXCLK) != 0u;
+    const bool hasBoost     = (req.v2_flags & RDNA4_OD_V2_FLAG_HAS_BUSY_BOOST) != 0u;
+
+    IOLockLock(lk);
+    DeviceContext *dev = __atomic_load_n(&gFanDev, __ATOMIC_ACQUIRE);
+    SMUContext    *smu = __atomic_load_n(&gFanSmu, __ATOMIC_ACQUIRE);
+    const bool canWrite = can_write_smu_now(dev, smu);
+
+    if (!gRollback.can_apply(isPersisted, isAck, isResetStock)) {
+        IOLockUnlock(lk);
+        return kIOReturnNotPermitted;
+    }
+
+    if (hasVf && !od_vf_offsets_valid(gV2Limits, req.vf_offset_mv)) {
+        IOLockUnlock(lk);
+        return gV2Limits.vfSupported ? kIOReturnBadArgument : kIOReturnUnsupported;
+    }
+    if (hasClkOff && !od_gfxclk_offset_valid(gV2Limits, req.gfxclk_foffset_mhz)) {
+        IOLockUnlock(lk);
+        return gV2Limits.gfxclkOffsetSupported ? kIOReturnBadArgument : kIOReturnUnsupported;
+    }
+    if (hasSoftClk && !rdna4pwr::validate_soft_gfxclk_range(
+                          req.soft_min_mhz, req.soft_max_mhz, gDpmMinMhz, gDpmMaxMhz)) {
+        IOLockUnlock(lk);
+        return (gDpmMinMhz != 0u && gDpmMaxMhz != 0u) ? kIOReturnBadArgument : kIOReturnUnsupported;
+    }
+
+    // Apply V1 base fields if requested (fan curve, Zero-RPM, PPT%, or full stock reset).
+    const bool hasBaseWork = isResetStock ||
+                             (req.base.op != RDNA4_OD_OP_SET_V2) ||
+                             ((req.base.flags & (RDNA4_OD_FLAG_HAS_FAN_CURVE | RDNA4_OD_FLAG_FAN_AUTO |
+                                                 RDNA4_OD_FLAG_HAS_ZERO_RPM | RDNA4_OD_FLAG_HAS_PPT |
+                                                 RDNA4_OD_FLAG_PPT_RESET_STOCK)) != 0u);
+    const FanArbiter beforeArb = gArbiter;
+    bool needOdTableWrite = false;
+    OdCompositeDesired desired = gArbiter.build_composite_desired();
+    if (hasBaseWork) {
+        RDNA4OdRequest v1Req = req.base;
+        v1Req.version = RDNA4_OD_ABI_VERSION;
+        if (v1Req.op == RDNA4_OD_OP_SET_V2) v1Req.op = RDNA4_OD_OP_SET_ALL;
+        OdValidationError valErr = OdValidationError::Ok;
+        const bool ok = gArbiter.request_od_set(
+            v1Req, source, hasAdminPrivilege, ownerId, fan_now_ns(), canWrite,
+            &needOdTableWrite, &desired, &valErr);
+        if (!ok) {
+            const IOReturn rc = validation_error_to_ioreturn(valErr);
+            IOLockUnlock(lk);
+            return rc;
+        }
+    }
+
+    // Snapshot previous V2 state for rollback on SMU write failure.
+    const bool prevVfActive = gVfActive;
+    int16_t prevVf[kNumOdVfCurvePoints] = {};
+    for (uint32_t i = 0u; i < kNumOdVfCurvePoints; ++i) prevVf[i] = gVfOffsetMv[i];
+    const bool prevClkActive = gGfxclkOffsetActive;
+    const int16_t prevClkOff = gGfxclkOffsetMhz;
+    const uint16_t prevSoftMin = gSoftMinMhz;
+    const uint16_t prevSoftMax = gSoftMaxMhz;
+    const bool prevBoost = gBusyBoostEnabled;
+
+    bool forceVfReset = false;
+    bool forceClkReset = false;
+    if (isResetStock) {
+        forceVfReset  = prevVfActive;
+        forceClkReset = prevClkActive;
+        gVfActive = false;
+        for (uint32_t i = 0u; i < kNumOdVfCurvePoints; ++i) gVfOffsetMv[i] = 0;
+        gGfxclkOffsetActive = false;
+        gGfxclkOffsetMhz = 0;
+        gSoftMinMhz = 0u;
+        gSoftMaxMhz = 0u;
+        gBusyBoostEnabled = true;
+        if (forceVfReset || forceClkReset) needOdTableWrite = true;
+    } else {
+        if (hasVf) {
+            bool nonZero = false;
+            for (uint32_t i = 0u; i < kNumOdVfCurvePoints; ++i) {
+                gVfOffsetMv[i] = req.vf_offset_mv[i];
+                if (req.vf_offset_mv[i] != 0) nonZero = true;
+            }
+            gVfActive = nonZero;
+            forceVfReset = !nonZero && prevVfActive;
+            needOdTableWrite = true;
+        }
+        if (hasClkOff) {
+            gGfxclkOffsetMhz = req.gfxclk_foffset_mhz;
+            gGfxclkOffsetActive = (req.gfxclk_foffset_mhz != 0);
+            forceClkReset = !gGfxclkOffsetActive && prevClkActive;
+            needOdTableWrite = true;
+        }
+        if (hasSoftClk) {
+            gSoftMinMhz = req.soft_min_mhz;
+            gSoftMaxMhz = req.soft_max_mhz;
+        }
+        if (hasBoost) {
+            gBusyBoostEnabled = (req.busy_boost != 0u);
+        }
+    }
+
+    attach_active_v2_to_composite(&desired, forceVfReset, forceClkReset);
+
+    IOReturn kr = kIOReturnSuccess;
+    if (needOdTableWrite) {
+        if (!canWrite || !gArbiter.baselineValid) {
+            kr = kIOReturnNotReady;
+        } else {
+            kr = commit_od_locked(beforeArb, desired);
+        }
+    }
+
+    if (kr != kIOReturnSuccess) {
+        gArbiter = beforeArb;
+        gVfActive = prevVfActive;
+        for (uint32_t i = 0u; i < kNumOdVfCurvePoints; ++i) gVfOffsetMv[i] = prevVf[i];
+        gGfxclkOffsetActive = prevClkActive;
+        gGfxclkOffsetMhz = prevClkOff;
+        gSoftMinMhz = prevSoftMin;
+        gSoftMaxMhz = prevSoftMax;
+        gBusyBoostEnabled = prevBoost;
+        IOLockUnlock(lk);
+        return kr;
+    }
+
+    const uint16_t applySoftMin = gSoftMinMhz;
+    const uint16_t applySoftMax = gSoftMaxMhz;
+    const bool applySoftNow = isResetStock || hasSoftClk;
+    const bool applyBoostNow = isResetStock || hasBoost;
+    const bool applyBoostVal = gBusyBoostEnabled;
+
+    bool writeNvram = false;
+    gRollback.on_apply(any_non_stock_v2_active_locked(), isAck, &writeNvram);
+    garnet_od_rb::PersistedMarker nvramOut {};
+    if (writeNvram) {
+        nvramOut = gRollback.desired_marker();
+        gRollback.note_nvram_committed(nvramOut);
+    }
+
+    arm_or_cancel_watchdog_locked();
+    sync_seqlock_locked();
+    publish_registry_locked();
+    IOLockUnlock(lk);
+
+    if (applySoftNow && dev) {
+        const kern_return_t sKr = smu_set_user_soft_gfxclk_range(*dev, applySoftMin, applySoftMax);
+        if (sKr != kIOReturnSuccess && kr == kIOReturnSuccess) kr = sKr;
+    }
+    if (applyBoostNow && dev) {
+        (void)compute_power_set_busy_boost(*dev, applyBoostVal);
+    }
+    if (writeNvram) {
+        od_nvram_write_marker(nvramOut);
+    }
+    return kr;
 }
 
 } // namespace amdgpu

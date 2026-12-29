@@ -429,6 +429,10 @@ bool smu_idle_dpm_is_low();
 uint32_t smu_idle_dpm_cached_gfx_activity_pct();
 void smu_idle_dpm_kick_async(bool immediate);
 void smu_idle_dpm_arm_poll();
+bool smu_query_dpm_min_mhz(const DeviceContext &dev, uint32_t clk, uint32_t *outMhz);
+kern_return_t smu_set_user_soft_gfxclk_range(const DeviceContext &dev,
+                                             uint16_t minMhz, uint16_t maxMhz);
+void smu_get_user_soft_gfxclk_range(uint16_t *outMinMhz, uint16_t *outMaxMhz);
 
 // Async compute-power workload manager (implemented in garnet_compute_power.cpp).
 void          compute_power_init(DeviceContext &dev, SMUContext &smu,
@@ -445,6 +449,9 @@ void          compute_power_on_resume();
 void          compute_power_stop(bool detach);
 bool          compute_power_needs_immediate_tick();
 bool          compute_power_needs_poll();
+kern_return_t compute_power_set_busy_boost(const DeviceContext &dev, bool enabled);
+bool          compute_power_busy_boost_enabled();
+bool          compute_power_busy_boost_active();
 
 // Internal pending-reply and metrics-cache helpers shared with smu_v14_0_power.cpp.
 kern_return_t smu_drain_pending_reply_locked(const DeviceContext &dev);

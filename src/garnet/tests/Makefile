@@ -78,6 +78,7 @@ TESTS += $(BUILD)/garnet_instance_table_test
 TESTS += $(BUILD)/native_agdc_test
 TESTS += $(BUILD)/mes_kern_gfx_test
 TESTS += $(BUILD)/smu14_od_layout_test
+TESTS += $(BUILD)/garnet_od_v2_test
 TESTS += $(BUILD)/garnet_fan_control_test
 TESTS += $(BUILD)/smu14_fan_ppt_test
 TESTS += $(BUILD)/dcn41_uhbr_test
@@ -569,6 +570,9 @@ $(BUILD)/mes_kern_gfx_test: mes_kern_gfx_test.cpp $(SRC)/amd/mes_kern_gfx_pure.h
 
 $(BUILD)/smu14_od_layout_test: smu14_od_layout_test.cpp $(SRC)/amd/smu14_od_pure.h $(SRC)/GarnetSmcOps.h $(SRC)/GarnetMetalOps.h $(SRC)/GarnetUserClientABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) smu14_od_layout_test.cpp -o $@
+
+$(BUILD)/garnet_od_v2_test: garnet_od_v2_test.cpp $(SRC)/amd/smu14_od_pure.h $(SRC)/amd/garnet_od_rollback_pure.h $(SRC)/amd/garnet_power_policy_pure.h $(SRC)/amd/garnet_compute_power_pure.h $(SRC)/GarnetUserClientABI.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_od_v2_test.cpp -o $@
 
 $(BUILD)/garnet_fan_control_test: garnet_fan_control_test.cpp $(SRC)/amd/garnet_fan_control_pure.h $(SRC)/amd/smu14_od_pure.h $(SRC)/GarnetSmcOps.h $(SRC)/GarnetMetalOps.h $(SRC)/GarnetUserClientABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread garnet_fan_control_test.cpp -o $@

@@ -33,9 +33,10 @@ enum class DsState : uint32_t {
 };
 
 struct State {
-	Mode     mode          { Mode::Auto };
-	bool     active        { false };
-	bool     dirty         { false };
+	Mode     mode             { Mode::Auto };
+	bool     busyBoostEnabled { true };
+	bool     active           { false };
+	bool     dirty            { false };
 	uint32_t videoReq      { 0u };                // last mask VCN asked for (0 = default)
 	uint32_t applied       { kWorkloadDefault };  // last mask PMFW acknowledged
 	DsState  ds            { DsState::Unsupported };
@@ -110,11 +111,13 @@ constexpr bool should_note_compute_submit(uint32_t ipType, bool wsSession, bool 
 	       (ipType == 0u /* RDNA4N_HW_IP_GFX */ && !wsSession);
 }
 
-// ringBusy only holds an already-active lease so stray WindowServer frames never enter COMPUTE.
+// Smart Busy Boost gate: only heavy sustained compute/3D workloads (not WindowServer
+// or VCN video/browser playback) may enter COMPUTE workload / boost clocks.
 constexpr bool want_active(Mode m, uint64_t now, uint64_t lastKcq,
-                           bool active, bool ringBusy) {
+                           bool active, bool ringBusy,
+                           bool busyBoostEnabled = true) {
 	if (m == Mode::ForceOn) return true;
-	if (m == Mode::ForceOff) return false;
+	if (m == Mode::ForceOff || !busyBoostEnabled) return false;
 	return (active && ringBusy) ||
 	       (lastKcq != 0ull && (now < lastKcq || (now - lastKcq) < kLeaseNs));
 }
