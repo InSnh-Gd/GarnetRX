@@ -580,8 +580,14 @@ IOReturn hang_from_wait(uint32_t, uint32_t slot, uint32_t id, const char *why) {
     const IOReturn rc = kcq_recover(why, slot, id);
     return rc == kIOReturnSuccess ? kIOReturnTimeout : rc;
 }
-uint64_t recovery_budget_used_now() { return gG2Stat.attempts + gKcqResetStat.attempts; }
-void recovery_budget_charge_now() {}
+rdna4native::g2::RecoveryBudget gRecoveryBudget {};
+uint64_t gRecoveryRefillNs = rdna4native::g2::kRecoveryRefillNs;
+uint64_t recovery_budget_used_now() {
+    return rdna4native::g2::recovery_budget_used(gRecoveryBudget, n1c_now_ns(), gRecoveryRefillNs);
+}
+void recovery_budget_charge_now() {
+    gRecoveryBudget = rdna4native::g2::recovery_budget_charge(gRecoveryBudget, n1c_now_ns(), gRecoveryRefillNs);
+}
 uint64_t gfx_seq_read() { return 0ull; }
 IOReturn wait_gfx_seq(uint64_t, uint64_t, uint64_t *) { return kIOReturnSuccess; }
 IOReturn kcq_wait(uint64_t, uint64_t, uint64_t *, const bool *abortFlag = nullptr);
@@ -622,6 +628,8 @@ void stall() {
     gKcqEmitted = 5u;
     gSeqSlot = 2u;
     gG2Stat = gKcqResetStat = ResetStat {};
+    gRecoveryBudget = {};
+    gRecoveryRefillNs = rdna4native::g2::kRecoveryRefillNs;
     gResetImpact = {};
     gTimelineMgr.completions = 0u;
     gHung = false;
@@ -657,6 +665,66 @@ void test_one_reset_per_stall() {
     gBeforeRingLock = [] { gHung = true; };
     expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnAborted && gResets == 0u,
            "a failed first recovery stops the second waiter");
+}
+
+void stage_next_stall(uint32_t sessId) {
+    gCtx->kcq.inited = gCtx->kcq.mapped = true;
+    gSession = Session {};
+    gSession.id = sessId;
+    gSlot[3] = &gSession;
+    gKcqOwners = {};
+    for (uint64_t seq = 1u; seq <= 5u; ++seq) rdna4native::g2::owner_note(gKcqOwners, seq, 3u, sessId, 0u);
+    gKcqEmitted = 5u;
+    gSeqSlot = 2u;
+    gHung = false;
+    gBeforeRingLock = nullptr;
+}
+
+void test_kcq_recovery_budget_refill() {
+    using rdna4native::g2::kRecoveryRefillNs;
+
+    // Refill enabled: 3 consecutive hangs charge the budget and succeed; 4th stops;
+    // advancing by kRecoveryRefillNs refunds 1 charge so a single subsequent hang recovers.
+    stall();
+    gNowNs = 1000000000ull;
+    gRecoveryRefillNs = kRecoveryRefillNs;
+    for (uint32_t i = 1u; i <= 3u; ++i) {
+        stage_next_stall(10u + i);
+        expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnSuccess,
+               "hang within recovery budget recovers");
+        expect_u("recovery budget charged on reset", recovery_budget_used_now(), i);
+        expect_u("reset count tracks recovery", gResets, i);
+    }
+    stage_next_stall(14u);
+    expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnAborted,
+           "4th consecutive hang exhausts budget and aborts");
+    expect(gHung && gResets == 3u, "exhausted budget latches GPU without a 4th reset");
+
+    gNowNs += kRecoveryRefillNs;
+    expect_u("one charge refills after kRecoveryRefillNs", recovery_budget_used_now(), 2u);
+    stage_next_stall(15u);
+    expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnSuccess && gResets == 4u,
+           "refilled charge allows one more recovery");
+    expect_u("post-refill recovery re-fills budget to 3", recovery_budget_used_now(), 3u);
+
+    stage_next_stall(16u);
+    expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnAborted && gHung && gResets == 4u,
+           "immediate hang after refill charge is spent latches again");
+
+    // Refill disabled (refillNs == 0): budget stays latched regardless of elapsed time.
+    stall();
+    gNowNs = 1000000000ull;
+    gRecoveryRefillNs = 0ull;
+    for (uint32_t i = 1u; i <= 3u; ++i) {
+        stage_next_stall(20u + i);
+        expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnSuccess,
+               "no-refill hang within budget recovers");
+    }
+    gNowNs += 10ull * kRecoveryRefillNs;
+    expect_u("disabled refill keeps budget saturated", recovery_budget_used_now(), 3u);
+    stage_next_stall(24u);
+    expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnAborted && gHung && gResets == 3u,
+           "disabled refill keeps GPU latched after budget exhaustion");
 }
 
 // `jobs` are queued on an idle ring; one finishes every jobNs, up to job stopAt.
@@ -717,6 +785,7 @@ void test_busy_queue_is_not_reset() {
 int main() {
     recover_host::test_busy_queue_is_not_reset();
     recover_host::test_one_reset_per_stall();
+    recover_host::test_kcq_recovery_budget_refill();
     test_mes_compute_reset_wire_layout();
     test_kcq_stall_decision();
     test_kcq_recover_state_machine();
