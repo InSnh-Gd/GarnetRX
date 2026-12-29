@@ -127,6 +127,13 @@ constexpr PixelFormatInfo kPixelFormatTable[] = {
     {PixelFormat::Depth24Unorm_Stencil8, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, PIPE_FORMAT_Z32_FLOAT, 4, 1, 1, 2, false, false, true, true, {kSwX, kSw0, kSw0, kSw1}},
     {PixelFormat::Depth32Float_Stencil8, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, PIPE_FORMAT_Z32_FLOAT, 4, 1, 1, 2, false, false, true, true, {kSwX, kSw0, kSw0, kSw1}},
     {PixelFormat::X32_Stencil8, PIPE_FORMAT_S8_UINT, PIPE_FORMAT_S8_UINT, 1, 1, 1, 1, false, false, false, true, {kSwX, kSw0, kSw0, kSw1}},
+
+    /* Apple Extended Range (XR10): backed on GFX12 by linear RGBA16Float (8 BPE).
+     * BGR10_XR variants swizzle alpha to 1.0 in SQ_IMG_RSRC. */
+    {PixelFormat::BGRA10_XR, PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT, 8, 1, 1, 4, false, false, false, false, {kSwX, kSwY, kSwZ, kSwW}},
+    {PixelFormat::BGRA10_XR_sRGB, PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT, 8, 1, 1, 4, true, false, false, false, {kSwX, kSwY, kSwZ, kSwW}},
+    {PixelFormat::BGR10_XR, PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT, 8, 1, 1, 3, false, false, false, false, {kSwX, kSwY, kSwZ, kSw1}},
+    {PixelFormat::BGR10_XR_sRGB, PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT, 8, 1, 1, 3, true, false, false, false, {kSwX, kSwY, kSwZ, kSw1}},
 };
 
 uint32_t texture_type_to_sq_rsrc_type(TextureType t) {

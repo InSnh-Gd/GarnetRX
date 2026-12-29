@@ -20,6 +20,7 @@
 #import "gm_native_objc_reflection.h"
 #import "gm_native_objc_render.h"
 #import "gm_native_objc_texture.h"
+#include "gm_native_xr10_pure.h"
 
 using gm::native::mtl::ArgumentLayout;
 
@@ -59,13 +60,17 @@ __attribute__((visibility("hidden")))
         return nil;
     const auto *traits = gm::native::mtl::lookup_mtl_format_traits((uint32_t)desc.pixelFormat);
     if (!traits || !traits->bpe || traits->is_compressed || traits->is_depth || traits->is_stencil) return nil;
+    const uint32_t fmtRaw = (uint32_t)desc.pixelFormat;
+    const uint32_t apiBpe = gm::native::xr10::is_xr10_mtl_format(fmtRaw)
+                                ? gm::native::xr10::xr10_logical_bpe(fmtRaw)
+                                : traits->bpe;
     const NSUInteger align = std::max<NSUInteger>(
         [(id<MTLDevice>)self minimumLinearTextureAlignmentForPixelFormat:desc.pixelFormat], 1u);
-    const NSUInteger bytesPerRow = (desc.width * traits->bpe + align - 1u) / align * align;
+    const NSUInteger bytesPerRow = (desc.width * apiBpe + align - 1u) / align * align;
     NSMutableDictionary *properties = [NSMutableDictionary dictionaryWithDictionary:@{
         (__bridge NSString *)kIOSurfaceWidth : @(desc.width),
         (__bridge NSString *)kIOSurfaceHeight : @(desc.height),
-        (__bridge NSString *)kIOSurfaceBytesPerElement : @((NSUInteger)traits->bpe),
+        (__bridge NSString *)kIOSurfaceBytesPerElement : @((NSUInteger)apiBpe),
         (__bridge NSString *)kIOSurfaceBytesPerRow : @(bytesPerRow),
         (__bridge NSString *)kIOSurfaceAllocSize : @((bytesPerRow * desc.height + 4095u) & ~4095ul),
     }];

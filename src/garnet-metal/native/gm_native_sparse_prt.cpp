@@ -83,6 +83,10 @@ const SparseFormatDesc *lookup_sparse_format(PixelFormat fmt) {
         {PixelFormat::RGBA16Uint,       8u, 1u, 1u, false},
         {PixelFormat::RGBA16Sint,       8u, 1u, 1u, false},
         {PixelFormat::RGBA16Float,      8u, 1u, 1u, false},
+        {PixelFormat::BGRA10_XR,        8u, 1u, 1u, false},
+        {PixelFormat::BGRA10_XR_sRGB,   8u, 1u, 1u, false},
+        {PixelFormat::BGR10_XR,         8u, 1u, 1u, false},
+        {PixelFormat::BGR10_XR_sRGB,    8u, 1u, 1u, false},
         /* 16 BPE uncompressed */
         {PixelFormat::RGBA32Uint,      16u, 1u, 1u, false},
         {PixelFormat::RGBA32Sint,      16u, 1u, 1u, false},

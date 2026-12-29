@@ -48,8 +48,10 @@ MTLPixelFormat surface_format(IOSurfaceRef surface) {
     case 'BGRA': return MTLPixelFormatBGRA8Unorm;
     case 'RGBA': return MTLPixelFormatRGBA8Unorm;
     case 'RGhA': return MTLPixelFormatRGBA16Float;
-    case 'l10r':
-    case 'w30r': return MTLPixelFormatBGR10A2Unorm;
+    case 'l10r': return MTLPixelFormatBGR10A2Unorm;
+    case 'w30r': return static_cast<MTLPixelFormat>(554); /* MTLPixelFormatBGR10_XR */
+    case 'w40a':
+    case 'w40m': return static_cast<MTLPixelFormat>(552); /* MTLPixelFormatBGRA10_XR */
     case 'R10k':
     case 'AB30': return MTLPixelFormatRGB10A2Unorm;
     default: return MTLPixelFormatInvalid;

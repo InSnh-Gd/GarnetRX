@@ -471,6 +471,10 @@ static uint32_t gm_iosurface_fourcc_for_mtl_fmt(uint32_t mtl_pixel_format) {
     case GM_PF_RGBA16Float:     return 0x52476841u; /* 'RGhA' */
     case GM_PF_BGR10A2Unorm:    return 0x6C313072u; /* 'l10r' */
     case GM_PF_RGB10A2Unorm:    return 0x5231306Bu; /* 'R10k' */
+    case GM_PF_BGRA10_XR:
+    case GM_PF_BGRA10_XR_sRGB:  return 0x77343061u; /* 'w40a' */
+    case GM_PF_BGR10_XR:
+    case GM_PF_BGR10_XR_sRGB:   return 0x77333072u; /* 'w30r' */
     case GM_PF_R8Unorm:         return 0x4C303038u; /* 'L008' */
     case GM_PF_RG8Unorm:        return 0x32433038u; /* '2C08' */
     case GM_PF_GBGR422:         return 0x79757673u; /* 'yuvs' */
@@ -538,7 +542,9 @@ uint32_t gm_mtl_fmt_for_iosurface_fourcc(uint32_t fourcc, uint32_t bytes_per_ele
     case 0x52474241u: /* 'RGBA' */ return GM_PF_RGBA8Unorm;
     case 0x52476841u: /* 'RGhA' */ return GM_PF_RGBA16Float;
     case 0x6C313072u: /* 'l10r' */ return GM_PF_BGR10A2Unorm;
-    case 0x77333072u: /* 'w30r' */ return GM_PF_BGR10A2Unorm;
+    case 0x77333072u: /* 'w30r' */ return GM_PF_BGR10_XR;
+    case 0x77343061u: /* 'w40a' */
+    case 0x7734306Du: /* 'w40m' */ return GM_PF_BGRA10_XR;
     case 0x41423330u: /* 'AB30' */ return GM_PF_RGB10A2Unorm;
     case 0x5231306Bu: /* 'R10k' */ return GM_PF_RGB10A2Unorm;
     case 0x4C303038u: /* 'L008' */ return GM_PF_R8Unorm;

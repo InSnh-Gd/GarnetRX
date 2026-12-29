@@ -8,6 +8,7 @@
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_objects_internal.h"
 #include "gm_native_copy_pure.h"
+#include "gm_native_xr10_pure.h"
 
 #include <algorithm>
 #include <mutex>
@@ -82,6 +83,10 @@ static void record_buffer_texture(GarnetNativeCommandBuffer *cmdBuf, bool upload
         return;
     }
     const auto &td = [tex gmValidatedDesc];
+    if (gm::native::xr10::is_xr10_mtl_format(td.pixel_format)) {
+        reject(5, @"does not support raw buffer copies on RGBA16Float-backed XR10 textures");
+        return;
+    }
     uint64_t normalizedBpr = bytesPerRow, normalizedBpi = bytesPerImage;
     if (!gm_native_blit_normalize_texture_pitches(
             size.width, size.height, size.depth, td.bpe, td.blk_w,
