@@ -1,4 +1,5 @@
 #include "garnet_s3_driver_pure.h"
+#include "garnet_s3_pm_pure.h"
 #include "dcn/dcn41_det_pure.h"
 #include <atomic>
 #include <cstdio>
@@ -629,6 +630,25 @@ static void test_source_contracts(const std::string &root) {
            drv.find("s3ResetHwIrqCache") != std::string::npos &&
            drv.find("vcn5::resume(bringup, /*hwReset=*/true)") != std::string::npos,
            "GarnetDriver::performS3Resume and WillNotSleep wire all 4 S3 blocker fixes");
+    {
+        using garnet_s3::PostUmqKgqVerifyAction;
+        using garnet_s3::decide_post_umq_kgq_verify_action;
+        expect(decide_post_umq_kgq_verify_action(false, false, 0u) == PostUmqKgqVerifyAction::SkipNotInited &&
+               decide_post_umq_kgq_verify_action(false, true, 0xdeadbeefu) == PostUmqKgqVerifyAction::SkipNotInited &&
+               decide_post_umq_kgq_verify_action(true, true, 0u) == PostUmqKgqVerifyAction::QuarantineHung &&
+               decide_post_umq_kgq_verify_action(true, false, 0u) == PostUmqKgqVerifyAction::Ok &&
+               decide_post_umq_kgq_verify_action(true, false, 0xe00002d6u) == PostUmqKgqVerifyAction::QuarantineProbeFailed,
+               "decide_post_umq_kgq_verify_action handles skip, hung, ok, and EOP failure");
+        const size_t posVerify = drv.find("n1c_s3_verify_kgq_after_umq()");
+        const size_t posQuar = drv.find("quarantined-post-umq-kgq", posVerify);
+        const size_t posOpen = drv.find("n1c_pm_resume_open()", posVerify);
+        expect(posVerify != std::string::npos &&
+               posQuar != std::string::npos &&
+               posOpen != std::string::npos &&
+               posQuar < posOpen &&
+               drv.find("return kgqKr;", posQuar) < posOpen,
+               "GarnetDriverPmS3 quarantines and returns before opening submission barrier on post-UMQ KGQ EOP failure");
+    }
     expect(init.find("bringup_hw_suspend(") != std::string::npos &&
            init.find("bringup_hw_resume(") != std::string::npos &&
            init.find("smu_prepare_mp1_for_unload") != std::string::npos &&

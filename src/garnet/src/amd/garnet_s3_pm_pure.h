@@ -849,4 +849,20 @@ inline PatAllCoreVerifyResult pat_verify_all_cores(uint32_t cpuid1Edx,
     return res;
 }
 
+enum class PostUmqKgqVerifyAction : uint8_t {
+    Ok = 0,
+    SkipNotInited = 1,
+    QuarantineHung = 2,
+    QuarantineProbeFailed = 3,
+};
+
+constexpr PostUmqKgqVerifyAction decide_post_umq_kgq_verify_action(bool cpInited,
+                                                                     bool alreadyHung,
+                                                                     uint32_t eopKr) {
+    if (!cpInited) return PostUmqKgqVerifyAction::SkipNotInited;
+    if (alreadyHung) return PostUmqKgqVerifyAction::QuarantineHung;
+    return (eopKr == 0u) ? PostUmqKgqVerifyAction::Ok
+                         : PostUmqKgqVerifyAction::QuarantineProbeFailed;
+}
+
 } // namespace garnet_s3

@@ -12,6 +12,7 @@
 #include "amdgpu_asic.h"
 #include "garnet_boot_default_pure.h"
 #include "garnet_display_vm.h"
+#include "garnet_s3_pm_pure.h"
 #include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
 #include "garnet_trace_ring.hpp"
@@ -2643,8 +2644,17 @@ void n1c_timeline_s3_resume() {
     gTimelineMgr.s3Resume();
 }
 
-void n1c_s3_verify_kgq_after_umq() {
-    if (!gCtx || !gCtx->dev || !gCtx->cp.inited || n1c_hung()) return;
+IOReturn n1c_s3_verify_kgq_after_umq() {
+    const bool cpInited = (gCtx && gCtx->dev && gCtx->cp.inited);
+    const bool alreadyHung = n1c_hung();
+    const auto preAction = garnet_s3::decide_post_umq_kgq_verify_action(cpInited, alreadyHung, 0u);
+    if (preAction == garnet_s3::PostUmqKgqVerifyAction::SkipNotInited) {
+        return kIOReturnSuccess;
+    }
+    if (preAction == garnet_s3::PostUmqKgqVerifyAction::QuarantineHung) {
+        AMDGPU_LOG("s3", "post-umq KGQ EOP sanity probe aborted: GPU already hung");
+        return kIOReturnNotResponding;
+    }
     uint32_t eopFence = 0u;
     kern_return_t eopKr = kIOReturnSuccess;
     uint64_t cpWptr = 0ull;
@@ -2661,13 +2671,15 @@ void n1c_s3_verify_kgq_after_umq() {
     }
     const uint32_t gfxoffHwAllowed =
         __atomic_load_n(&gCtx->dev->gfxoffHwAllowed, __ATOMIC_ACQUIRE) ? 1u : 0u;
-    if (eopKr != kIOReturnSuccess) {
+    const auto action = garnet_s3::decide_post_umq_kgq_verify_action(true, false, static_cast<uint32_t>(eopKr));
+    if (action != garnet_s3::PostUmqKgqVerifyAction::Ok) {
         AMDGPU_LOG("s3", "post-umq KGQ EOP sanity probe FAILED (%#x) cpWptr=0x%llx cpRptr=0x%x gfxoffHwAllowed=%u umqActive=%u",
                    eopKr, (unsigned long long)cpWptr, cpRptr, gfxoffHwAllowed, gMesUmq.activeCount());
-    } else {
-        AMDGPU_LOG("s3", "post-umq KGQ EOP sanity probe ok fence=%u cpWptr=0x%llx cpRptr=0x%x umqActive=%u",
-                   eopFence, (unsigned long long)cpWptr, cpRptr, gMesUmq.activeCount());
+        return eopKr;
     }
+    AMDGPU_LOG("s3", "post-umq KGQ EOP sanity probe ok fence=%u cpWptr=0x%llx cpRptr=0x%x umqActive=%u",
+               eopFence, (unsigned long long)cpWptr, cpRptr, gMesUmq.activeCount());
+    return kIOReturnSuccess;
 }
 
 void n1c_timeline_drain_for_close(const N1cRef &ref) {

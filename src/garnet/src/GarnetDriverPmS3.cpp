@@ -1042,7 +1042,19 @@ IOReturn GarnetDriver::performS3Resume() {
         rdna4dcn::autoSecondaryResumeFromS3(this);
 
         amdgpu::n1c_timeline_s3_resume();
-        amdgpu::n1c_s3_verify_kgq_after_umq();
+        const IOReturn kgqKr = amdgpu::n1c_s3_verify_kgq_after_umq();
+        if (kgqKr != kIOReturnSuccess) {
+            if (contentLost) amdgpu::n1c_complete_lost_work();
+            IOLockLock(pmLock);
+            devCtx.gfxoffPowerQuarantined = true;
+            s3Machine.quarantine(garnet_s3::QuarantineReason::HwResumeFailed);
+            amdgpu::n1c_pm_quarantine();
+            setProperty("Garnet,S3State", garnet_s3::s3_state_name(s3Machine.state));
+            setProperty("Garnet,S3Status", "quarantined-post-umq-kgq");
+            IOLockUnlock(pmLock);
+            RDNA4LOG("s3: post-umq KGQ EOP verification failed (%#x) — quarantined", kgqKr);
+            return kgqKr;
+        }
         if (contentLost) amdgpu::n1c_complete_lost_work();
         amdgpu::n1c_pm_resume_open();
     }
