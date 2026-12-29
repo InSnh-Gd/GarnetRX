@@ -631,6 +631,7 @@ uint8_t wmma_dtype_to_meta_enum(NativeWmmaDtype dtype) {
     case NativeWmmaDtype::Uint8:   return 3u;
     case NativeWmmaDtype::Fp8E4m3: return 4u;
     case NativeWmmaDtype::Fp8E5m2: return 5u;
+    case NativeWmmaDtype::Fp32:    return 6u;
     default:                       return 0xFFu;
     }
 }

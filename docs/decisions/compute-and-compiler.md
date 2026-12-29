@@ -361,6 +361,30 @@ Metal has no per-axis threadgroup limit, while RADV reports 65535 for Y and Z. A
 ### Rejected in the Same Work
 - **Finishing empty command buffers on the committing thread**: the saving did not reach the 30% threshold set for it, so the change was reverted.
 
+## 16. Pure-Native `MPSMatrixMultiplication` Fast Path and Compute Occupancy Measurements
+
+- **Status**: Accepted (measured on RX 9060 XT)
+- **Date**: 2026-12-29
+- **Repos**: `Garnet` (`src/garnet-metal/native/{gm_native_ai_wmma.{h,cpp},gm_native_objc_encoders.mm,gm_native_compute_runner.cpp}`), `NativeMetal-AMD` (`amd/compiler/{gm_nir_meta_compute.h,meta_compute/gm_nir_meta_ai_fx.cpp,aco_bridge/gm_mesa_aco_compile.cpp}`)
+
+### Context
+Live profiling of `MPSMatrixMultiplication` on pure-native `GarnetMetal` showed that Apple's generic `MatrixMultiplyNN` kernel (`4.57 TFLOP/s` FP32, `7.58 TFLOP/s` FP16 at `2048³`) lagged the hardware throughput envelope, while `MPSNDArray` convolution uber-shaders declared oversized `[32][32]...` private arrays specialized via function constants that prematurely spilled to scratch when `nir_lower_vars_to_scratch` ran with a `64 B` threshold before phi-web collapsing and recursive unrolling.
+
+Live macOS 26.x probing established the exact `MPSMatrixMultiplication` buffer ABI: `slot 0 = B` (right matrix), `slot 1 = A` (left matrix), `slot 2 = C`, `slot 3 = D`, and `slot 4 = 36 B` parameter struct `{uint32 N, M, K, ldb_bytes, lda_bytes, ldc_bytes, ldd_bytes; float alpha, beta}` (reversed `B/A` and `N`-before-`M` compared with MLX).
+
+### Decision
+- Add an exact IEEE-754 FP32 `128×128` double-buffered (`BK=8`, `8×8`/thread, `16,896 B` LDS, CU-mode `wgp=0`, `wave=64`, `0` scratch, serpentine Group-M=4 MALL swizzle) plus bounds-checked `64×64` general SGEMM meta shader (`GM_WMMA_DTYPE_FP32 = 6`) alongside GFX12 FP16/BF16 WMMA across all `NN`/`NT`/`TN`/`TT` layouts.
+- Match and plan `MPSMatrixMultiplication` dispatches across both `dispatchThreadgroups:` and `dispatchThreads:`, failing closed on `alpha != 1 || beta != 0 || grid.z > 1`, aliasing, out-of-bounds spans, or misaligned byte strides. Keep `GARNET_MPS_WMMA=0` as an explicit kill-switch and disable the fast path in `WindowServer`.
+- Run full deref/algebraic/phi-web collapsing and recursive private-array loop unrolling before `nir_lower_vars_to_scratch(..., 256)` in `NativeMetal-AMD`, and limit forced Wave32 lowering to shaders whose post-specialization reachable NIR actually executes 32-lane simdgroup operations.
+
+### Rejected / Disproven Hypotheses (Do Not Re-Test)
+- **Forcing `GARNET_CS_WAVE_SIZE=32` on generic FP32 `MatrixMultiplyNN`**: regressed throughput on RX 9060 XT from `4.47` to `3.12 TFLOP/s`; Wave64 remains optimal for FP32 SGEMM.
+- **Assuming `GARNET_SHARED_VRAM` was disabled**: tiered Shared-to-VRAM placement (`>= 64 KiB`, non-`WindowServer`, Full-BAR) was already active by default (`=0` dropped FP32 from `4.59` to `1.25 TFLOP/s`).
+- **Suspecting compute PM4 register divergence**: live audit confirmed `COMPUTE_PGM_RSRC1/2/3`, `COMPUTE_RESOURCE_LIMITS`, `COMPUTE_DISPATCH_INTERLEAVE=64`, and `COMPUTE_DISPATCH_INITIATOR` already matched RADV.
+
+### Consequences
+- Measured on RX 9060 XT (`20× 2048³`): FP32 `MPSMatrixMultiplication` rose from `4.57` to **`9.51 TFLOP/s`** (`max_err=0.000000`), FP16 from `7.58` to **`54.62 TFLOP/s`** (`max_err=0.000028`), and FP32 CNN reached **`12.94 TFLOP/s`** (`max_err=0.000043`), with 13/13 multi-layout exactness cases and `GARNET_MPS_WMMA=0` fallback passing cleanly.
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation from live RX 9060 XT measurements and Mesa/Garnet commits (`d38f592a5a5`, `c1591f39be7`, `1f78b9703f3`, `af0cdaa246a`, `baf78041`).
 - `2026-12-11`: Added Decisions 6–8 covering `partial_threadgroups` vs HW `PARTIAL_TG_EN`, RADV GFX12 hardware extension forwarding (`bits 42..61`), and the ABI v5 bridge -> `0.3.0` `metal2vulkan-runtime` migration roadmap.
@@ -374,3 +398,4 @@ Metal has no per-axis threadgroup limit, while RADV reports 65535 for Y and Z. A
 - `2026-12-22`: Recorded RX 9060 XT live validation of the tested Compute ICB, bfloat/atomic/SIMD MSL3, and barycentric/pull-model paths. The live bfloat tie exposed Mesa Vulkan `f2bf` truncation; AIR uses explicit RNE now. System m2v bundle remains untouched; render ICB and unsupported descriptor/MSAA/i64 cases remain gated or fail-closed.
 - `2026-12-23`: Added Decision 14 on folding over-range compute ICB slots in the v4 expander.
 - `2026-12-23`: Added Decision 15 on direct and indirect dispatches above the 16-bit workgroup ID, and recorded the RX 9060 XT run of Decision 14.
+- `2026-12-29`: Added Decision 16 recording the pure-native `MPSMatrixMultiplication` FP32 SGEMM / GFX12 WMMA fast path (`9.51` FP32 / `54.62` FP16 / `12.94` CNN FP32 TFLOP/s on RX 9060 XT), pre-scratch private-array unrolling, and disproven Wave32 / Shared-VRAM / PM4 hypotheses.

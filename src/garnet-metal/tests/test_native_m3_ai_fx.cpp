@@ -835,6 +835,116 @@ void test_fx_temporal_reset_and_param_bounds() {
     std::printf("[PASS] test_fx_temporal_reset_and_param_bounds\n");
 }
 
+void test_mps_gemm_native_matching_and_planning() {
+    using namespace gm::native;
+    NativeAirBufferSlotSummary slots{};
+    slots.buffer_slot_mask = 0x1fu;
+    NativeWmmaKernelMatch match{};
+
+    EXPECT(native_ai_wmma_match_mps_gemm("MatrixMultiplyNN", slots, match) &&
+               match.eligible && match.is_mps_gemm && match.dtype == NativeWmmaDtype::Fp32 &&
+               !match.trans_a && !match.trans_b && match.output_fp32,
+           "match Apple FP32 MatrixMultiplyNN");
+    EXPECT(native_ai_wmma_match_mps_gemm("MatrixMultiplyTT_unaligned", slots, match) &&
+               match.dtype == NativeWmmaDtype::Fp32 && match.trans_a && match.trans_b,
+           "match Apple FP32 MatrixMultiplyTT_unaligned");
+    EXPECT(native_ai_wmma_match_mps_gemm("f16MatrixMultiplyNN_aligned", slots, match) &&
+               match.dtype == NativeWmmaDtype::Fp16 && !match.output_fp32,
+           "match Apple FP16 f16MatrixMultiplyNN_aligned");
+    EXPECT(native_ai_wmma_match_mps_gemm("f1632MatrixMultiplyNT_aligned", slots, match) &&
+               match.dtype == NativeWmmaDtype::Fp16 && !match.trans_a && match.trans_b &&
+               match.output_fp32,
+           "match Apple F1632 f1632MatrixMultiplyNT_aligned");
+    EXPECT(native_ai_wmma_match_mps_gemm("bf16MatrixMultiplyTN", slots, match) &&
+               match.dtype == NativeWmmaDtype::Bf16 && match.trans_a && !match.trans_b,
+           "match Apple BF16 bf16MatrixMultiplyTN");
+    EXPECT(native_ai_wmma_match_mps_gemm("i8MatrixMultiplyNN_aligned", slots, match) &&
+               match.dtype == NativeWmmaDtype::Int8 && match.output_fp32,
+           "match Apple INT8 i8MatrixMultiplyNN_aligned");
+    EXPECT(!native_ai_wmma_match_mps_gemm("MatrixMultiplyA14X", slots, match),
+           "reject non-standard Apple kernel");
+    slots.texture_count = 1u;
+    EXPECT(!native_ai_wmma_match_mps_gemm("MatrixMultiplyNN", slots, match),
+           "reject kernel with textures");
+    slots.texture_count = 0u;
+
+    gm_native_gpu_profile_t prof = make_sku_profile(1200u, 32u);
+    NativeMpsGemmParams mp{};
+    mp.result_cols = 2048u;
+    mp.result_rows = 2048u;
+    mp.inner_dim = 2048u;
+    mp.ldb_bytes = 2048u * 4u;
+    mp.lda_bytes = 2048u * 4u;
+    mp.ldc_bytes = 2048u * 4u;
+    mp.ldd_bytes = 2048u * 4u;
+    mp.alpha = 1.0f;
+    mp.beta = 0.0f;
+
+    NativeWmmaDispatchInput in{};
+    in.params_ptr = reinterpret_cast<const uint8_t *>(&mp);
+    in.params_len = sizeof(mp);
+    in.orig_grid_x = 16u;
+    in.orig_grid_y = 32u;
+    in.orig_grid_z = 1u;
+    in.a_va = 0x10000000ull; in.a_len = 2048ull * 2048ull * 4ull;
+    in.b_va = 0x20000000ull; in.b_len = 2048ull * 2048ull * 4ull;
+    in.d_va = 0x30000000ull; in.d_len = 2048ull * 2048ull * 4ull;
+
+    EXPECT(native_ai_wmma_match_mps_gemm("MatrixMultiplyNN", slots, match), "re-match FP32 NN");
+    NativeWmmaDispatchPlan plan{};
+    EXPECT(native_ai_wmma_plan_mps_gemm_dispatch(match, prof, in, plan), "plan FP32 2048^3");
+    EXPECT(plan.tile_128x128 && plan.aligned_64x64x32 &&
+               plan.bundle_entry_name == "mps_sgemm_fp32_nn_128x128" &&
+               plan.groups[0] == 16u && plan.groups[1] == 16u && plan.groups[2] == 1u &&
+               plan.threads[0] == 256u && plan.push.m == 2048u && plan.push.n == 2048u &&
+               plan.push.k == 2048u && plan.push.lda == 2048u && plan.push.ldb == 2048u,
+           "FP32 128x128 plan fields");
+
+    /* Unaligned FP32 -> 64x64 general exact SGEMM */
+    NativeMpsGemmParams mp_un = mp;
+    mp_un.result_rows = 100u; mp_un.result_cols = 150u; mp_un.inner_dim = 45u;
+    mp_un.lda_bytes = 45u * 4u; mp_un.ldb_bytes = 150u * 4u; mp_un.ldd_bytes = 150u * 4u;
+    NativeWmmaDispatchInput in_un = in;
+    in_un.params_ptr = reinterpret_cast<const uint8_t *>(&mp_un);
+    EXPECT(native_ai_wmma_plan_mps_gemm_dispatch(match, prof, in_un, plan), "plan unaligned FP32");
+    EXPECT(!plan.tile_128x128 && !plan.aligned_64x64x32 &&
+               plan.bundle_entry_name == "mps_sgemm_fp32_nn_general" &&
+               plan.groups[0] == 3u && plan.groups[1] == 2u && plan.threads[0] == 256u,
+           "FP32 64x64 general plan fields");
+
+    /* FP16 2048^3 -> 128x128 WMMA */
+    EXPECT(native_ai_wmma_match_mps_gemm("f16MatrixMultiplyNN_aligned", slots, match), "match FP16 NN");
+    NativeMpsGemmParams mp16 = mp;
+    mp16.lda_bytes = 2048u * 2u; mp16.ldb_bytes = 2048u * 2u; mp16.ldd_bytes = 2048u * 2u;
+    NativeWmmaDispatchInput in16 = in;
+    in16.params_ptr = reinterpret_cast<const uint8_t *>(&mp16);
+    EXPECT(native_ai_wmma_plan_mps_gemm_dispatch(match, prof, in16, plan), "plan FP16 2048^3");
+    EXPECT(plan.tile_128x128 && plan.aligned_64x64x32 &&
+               plan.bundle_entry_name == "mlx_gemm_f16_nn_128x128" &&
+               plan.groups[0] == 16u && plan.groups[1] == 16u && plan.threads[0] == 256u,
+           "FP16 128x128 WMMA plan fields");
+
+    /* Fail-closed checks: alpha != 1, beta != 0, M < 16, batch > 1, misaligned stride, aliasing */
+    NativeMpsGemmParams mp_bad = mp16;
+    mp_bad.alpha = 2.0f;
+    in16.params_ptr = reinterpret_cast<const uint8_t *>(&mp_bad);
+    EXPECT(!native_ai_wmma_plan_mps_gemm_dispatch(match, prof, in16, plan), "reject alpha != 1");
+    mp_bad = mp16; mp_bad.beta = 0.5f;
+    EXPECT(!native_ai_wmma_plan_mps_gemm_dispatch(match, prof, in16, plan), "reject beta != 0");
+    mp_bad = mp16; mp_bad.result_rows = 8u;
+    EXPECT(!native_ai_wmma_plan_mps_gemm_dispatch(match, prof, in16, plan), "reject M < 16");
+    mp_bad = mp16; mp_bad.lda_bytes = 2048u * 2u + 1u;
+    EXPECT(!native_ai_wmma_plan_mps_gemm_dispatch(match, prof, in16, plan), "reject odd byte stride");
+    in16.params_ptr = reinterpret_cast<const uint8_t *>(&mp16);
+    in16.orig_grid_z = 2u;
+    EXPECT(!native_ai_wmma_plan_mps_gemm_dispatch(match, prof, in16, plan), "reject batched z > 1");
+    in16.orig_grid_z = 1u; in16.d_aliases_a_or_b = true;
+    EXPECT(!native_ai_wmma_plan_mps_gemm_dispatch(match, prof, in16, plan), "reject aliasing");
+
+    ++g_pass;
+    std::printf("[PASS] test_mps_gemm_native_matching_and_planning\n");
+}
+
 } // namespace
 
 int main() {
@@ -851,6 +961,7 @@ int main() {
     test_fx_runner_planners();
     test_fsr3_zero_spirv_layout_and_planner();
     test_fx_temporal_reset_and_param_bounds();
+    test_mps_gemm_native_matching_and_planning();
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

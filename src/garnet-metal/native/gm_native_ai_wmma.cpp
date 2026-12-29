@@ -50,13 +50,16 @@ uint32_t dtype_input_bytes(NativeWmmaDtype dt) {
     case NativeWmmaDtype::Fp16:
     case NativeWmmaDtype::Bf16:
         return 2u;
+    case NativeWmmaDtype::Fp32:
+        return 4u;
     default:
         return 0u;
     }
 }
 
 uint32_t dtype_output_bytes(NativeWmmaDtype dt, bool output_fp32) {
-    if (output_fp32 || dt == NativeWmmaDtype::Int8 || dt == NativeWmmaDtype::Uint8)
+    if (output_fp32 || dt == NativeWmmaDtype::Int8 || dt == NativeWmmaDtype::Uint8 ||
+        dt == NativeWmmaDtype::Fp32)
         return 4u;
     return (dt == NativeWmmaDtype::None) ? 0u : 2u;
 }
@@ -260,6 +263,63 @@ bool native_ai_wmma_match_mps(const std::string &func_name,
     return true;
 }
 
+bool native_ai_wmma_match_mps_gemm(const std::string &func_name,
+                                   const NativeAirBufferSlotSummary &slots,
+                                   NativeWmmaKernelMatch &out_match) {
+    out_match = {};
+    constexpr uint32_t kMpsGemmReqMask = 0x1fu; /* slots 0..4 */
+    if (func_name.empty() || slots.texture_count != 0u || slots.sampler_count != 0u ||
+        (slots.buffer_slot_mask & kMpsGemmReqMask) != kMpsGemmReqMask) {
+        return false;
+    }
+
+    std::string_view name(func_name);
+    NativeWmmaDtype dt = NativeWmmaDtype::None;
+    bool output_fp32 = false;
+    if (consume(name, "f1632MatrixMultiply")) {
+        dt = NativeWmmaDtype::Fp16;
+        output_fp32 = true;
+    } else if (consume(name, "f16MatrixMultiply")) {
+        dt = NativeWmmaDtype::Fp16;
+    } else if (consume(name, "bf16MatrixMultiply")) {
+        dt = NativeWmmaDtype::Bf16;
+    } else if (consume(name, "i8MatrixMultiply")) {
+        dt = NativeWmmaDtype::Int8;
+        output_fp32 = true;
+    } else if (consume(name, "f32MatrixMultiply") || consume(name, "MatrixMultiply")) {
+        dt = NativeWmmaDtype::Fp32;
+        output_fp32 = true;
+    } else {
+        return false;
+    }
+
+    bool trans_a = false;
+    bool trans_b = false;
+    if (consume(name, "NN")) {
+        trans_a = false; trans_b = false;
+    } else if (consume(name, "NT")) {
+        trans_a = false; trans_b = true;
+    } else if (consume(name, "TN")) {
+        trans_a = true; trans_b = false;
+    } else if (consume(name, "TT")) {
+        trans_a = true; trans_b = true;
+    } else {
+        return false;
+    }
+
+    if (!name.empty() && name != "_aligned" && name != "_unaligned")
+        return false;
+
+    out_match.eligible = true;
+    out_match.is_mps = false;
+    out_match.is_mps_gemm = true;
+    out_match.dtype = dt;
+    out_match.trans_a = trans_a;
+    out_match.trans_b = trans_b;
+    out_match.output_fp32 = output_fp32;
+    return true;
+}
+
 std::string native_ai_wmma_bundle_name(const NativeWmmaKernelMatch &match,
                                        bool aligned_64x64x32,
                                        bool tile_128x128) {
@@ -283,15 +343,19 @@ std::string native_ai_wmma_bundle_name(const NativeWmmaKernelMatch &match,
     case NativeWmmaDtype::Uint8: dt_str = "u8"; break;
     case NativeWmmaDtype::Fp8E4m3: dt_str = "fp8_e4m3"; break;
     case NativeWmmaDtype::Fp8E5m2: dt_str = "fp8_e5m2"; break;
+    case NativeWmmaDtype::Fp32: dt_str = "fp32"; break;
     default: return {};
     }
     const char *lay = (!match.trans_a && !match.trans_b)   ? "nn"
                       : (!match.trans_a && match.trans_b)  ? "nt"
                       : (match.trans_a && !match.trans_b)  ? "tn"
                                                            : "tt";
-    const char *suffix = (aligned_64x64x32 && tile_128x128 && !match.trans_a)
-                             ? "_128x128"
-                             : (aligned_64x64x32 ? "_aligned" : "_general");
+    const bool allow_128 = aligned_64x64x32 && tile_128x128 &&
+                           (match.dtype == NativeWmmaDtype::Fp32 || !match.trans_a);
+    const char *suffix = allow_128 ? "_128x128"
+                                   : (aligned_64x64x32 ? "_aligned" : "_general");
+    if (match.dtype == NativeWmmaDtype::Fp32)
+        return std::string("mps_sgemm_") + dt_str + "_" + lay + suffix;
     return std::string("mlx_gemm_") + dt_str + "_" + lay + suffix;
 }
 
@@ -424,6 +488,128 @@ bool native_ai_wmma_plan_dispatch(const NativeWmmaKernelMatch &match,
     out_plan.groups[1] = out_plan.push.tiles_m;
     out_plan.groups[2] = batch_cnt;
     out_plan.threads[0] = use_128x128 ? 256u : 128u;
+    out_plan.threads[1] = 1u;
+    out_plan.threads[2] = 1u;
+    return true;
+}
+
+bool native_ai_wmma_plan_mps_gemm_dispatch(const NativeWmmaKernelMatch &match,
+                                           const gm_native_gpu_profile_t &profile,
+                                           const NativeWmmaDispatchInput &in,
+                                           NativeWmmaDispatchPlan &out_plan) {
+    out_plan = {};
+    if (!match.eligible || !match.is_mps_gemm ||
+        !native_ai_wmma_profile_supported(profile, match.dtype)) {
+        return false;
+    }
+    if (in.d_aliases_a_or_b || !in.params_ptr || in.params_len < sizeof(NativeMpsGemmParams))
+        return false;
+    if (in.orig_grid_z > 1u)
+        return false;
+
+    NativeMpsGemmParams mp = {};
+    std::memcpy(&mp, in.params_ptr, sizeof(mp));
+    /* Only intercept pure D = A * B; fall back to Apple AIR for alpha != 1 or beta != 0. */
+    if (mp.alpha != 1.0f || mp.beta != 0.0f)
+        return false;
+    const uint32_t m = mp.result_rows;
+    const uint32_t n = mp.result_cols;
+    const uint32_t k = mp.inner_dim;
+    if (m < 16u || n < 16u || k < 16u || m > 65536u || n > 65536u || k > 65536u)
+        return false;
+
+    const uint32_t in_eb = dtype_input_bytes(match.dtype);
+    const uint32_t out_eb = dtype_output_bytes(match.dtype, match.output_fp32);
+    if (in_eb == 0u || out_eb == 0u)
+        return false;
+    if ((mp.lda_bytes % in_eb) != 0u || (mp.ldb_bytes % in_eb) != 0u ||
+        (mp.ldd_bytes % out_eb) != 0u) {
+        return false;
+    }
+    const uint32_t lda = mp.lda_bytes / in_eb;
+    const uint32_t ldb = mp.ldb_bytes / in_eb;
+    const uint32_t ldd = mp.ldd_bytes / out_eb;
+    const uint64_t a_rows = match.trans_a ? k : m;
+    const uint64_t a_cols = match.trans_a ? m : k;
+    const uint64_t b_rows = match.trans_b ? n : k;
+    const uint64_t b_cols = match.trans_b ? k : n;
+    if (lda < a_cols || ldb < b_cols || ldd < n)
+        return false;
+
+    uint64_t a_span = 0ull, b_span = 0ull, d_span = 0ull;
+    if (!mul_u64_checked(a_rows - 1ull, lda, a_span) || !add_u64_checked(a_span, a_cols, a_span))
+        return false;
+    if (!mul_u64_checked(b_rows - 1ull, ldb, b_span) || !add_u64_checked(b_span, b_cols, b_span))
+        return false;
+    if (!mul_u64_checked(static_cast<uint64_t>(m) - 1ull, ldd, d_span) ||
+        !add_u64_checked(d_span, n, d_span))
+        return false;
+
+    uint64_t a_last_va = 0ull, b_last_va = 0ull, d_last_va = 0ull;
+    if (!validate_matrix_span(in.a_va, in.a_off, in.a_len, in_eb, 1ull, 0ull, a_span,
+                              out_plan.a_effective_va, a_last_va, out_plan.push.a_base_el)) {
+        return false;
+    }
+    if (!validate_matrix_span(in.b_va, in.b_off, in.b_len, in_eb, 1ull, 0ull, b_span,
+                              out_plan.b_effective_va, b_last_va, out_plan.push.b_base_el)) {
+        return false;
+    }
+    if (!validate_matrix_span(in.d_va, in.d_off, in.d_len, out_eb, 1ull, 0ull, d_span,
+                              out_plan.d_effective_va, d_last_va, out_plan.push.d_base_el)) {
+        return false;
+    }
+    if (byte_ranges_overlap(out_plan.d_effective_va, d_last_va,
+                            out_plan.a_effective_va, a_last_va) ||
+        byte_ranges_overlap(out_plan.d_effective_va, d_last_va,
+                            out_plan.b_effective_va, b_last_va)) {
+        return false;
+    }
+
+    bool aligned = false;
+    bool use_128x128 = false;
+    uint32_t threads_x = 128u;
+    if (match.dtype == NativeWmmaDtype::Fp32) {
+        const bool fast_128 = (m >= 128u) && (n >= 128u) && ((m & 127u) == 0u) &&
+                              ((n & 127u) == 0u) && ((k & 7u) == 0u) &&
+                              ((mp.lda_bytes & 15u) == 0u) && ((mp.ldb_bytes & 15u) == 0u) &&
+                              ((mp.ldd_bytes & 15u) == 0u) &&
+                              ((out_plan.a_effective_va & 15ull) == 0ull) &&
+                              ((out_plan.b_effective_va & 15ull) == 0ull) &&
+                              ((out_plan.d_effective_va & 15ull) == 0ull);
+        aligned = fast_128;
+        use_128x128 = fast_128;
+        threads_x = 256u;
+    } else {
+        aligned = !match.trans_a && ((m & 63u) == 0u) && ((n & 63u) == 0u) && ((k & 31u) == 0u) &&
+                  ((mp.lda_bytes & 15u) == 0u) && ((mp.ldb_bytes & 15u) == 0u) &&
+                  ((out_plan.a_effective_va & 15ull) == 0ull) &&
+                  ((out_plan.b_effective_va & 15ull) == 0ull);
+        const uint32_t bk_128 = (in_eb == 1u) ? 64u : 32u;
+        use_128x128 = aligned && m >= 128u && n >= 128u &&
+                      ((m & 127u) == 0u) && ((n & 127u) == 0u) && ((k & (bk_128 - 1u)) == 0u) &&
+                      ((mp.ldd_bytes & 15u) == 0u) && ((out_plan.d_effective_va & 15ull) == 0ull);
+        threads_x = use_128x128 ? 256u : 128u;
+    }
+
+    out_plan.aligned_64x64x32 = aligned;
+    out_plan.tile_128x128 = use_128x128;
+    out_plan.bundle_entry_name = native_ai_wmma_bundle_name(match, aligned, use_128x128);
+    if (out_plan.bundle_entry_name.empty())
+        return false;
+
+    const uint32_t tile_dim = use_128x128 ? 128u : 64u;
+    out_plan.push.m = m;
+    out_plan.push.n = n;
+    out_plan.push.k = k;
+    out_plan.push.lda = lda;
+    out_plan.push.ldb = ldb;
+    out_plan.push.ldd = ldd;
+    out_plan.push.tiles_m = (m + tile_dim - 1u) / tile_dim;
+    out_plan.push.tiles_n = (n + tile_dim - 1u) / tile_dim;
+    out_plan.groups[0] = out_plan.push.tiles_n;
+    out_plan.groups[1] = out_plan.push.tiles_m;
+    out_plan.groups[2] = 1u;
+    out_plan.threads[0] = threads_x;
     out_plan.threads[1] = 1u;
     out_plan.threads[2] = 1u;
     return true;

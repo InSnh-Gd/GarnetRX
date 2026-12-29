@@ -460,6 +460,7 @@ enum gm_wmma_gemm_dtype {
     GM_WMMA_DTYPE_UINT8 = 3,
     GM_WMMA_DTYPE_FP8_E4M3 = 4,
     GM_WMMA_DTYPE_FP8_E5M2 = 5,
+    GM_WMMA_DTYPE_FP32 = 6,
 };
 struct gm_mlx_wmma_nir_key {
     gm_wmma_gemm_dtype dtype = GM_WMMA_DTYPE_FP16;

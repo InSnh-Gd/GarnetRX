@@ -25,6 +25,7 @@ enum class NativeWmmaDtype : uint8_t {
     Uint8   = 4u,
     Fp8E4m3 = 5u,
     Fp8E5m2 = 6u,
+    Fp32    = 7u,
 };
 
 struct NativeWmmaFcFlags {
@@ -43,6 +44,7 @@ struct NativeAirBufferSlotSummary {
 struct NativeWmmaKernelMatch {
     bool            eligible    = false;
     bool            is_mps      = false;
+    bool            is_mps_gemm = false;
     NativeWmmaDtype dtype       = NativeWmmaDtype::None;
     bool            trans_a     = false;
     bool            trans_b     = false;
@@ -73,6 +75,22 @@ struct NativeMlxGemmParams {
     int32_t _pad_tail;
 };
 static_assert(sizeof(NativeMlxGemmParams) == 72u, "MLX GEMMParams ABI size");
+
+/* Exact 36-byte Apple MPSMatrixMultiplication parameter layout at Metal [[buffer(4)]].
+ * Apple binds [[buffer(0)]] = rightMatrix (B), [[buffer(1)]] = leftMatrix (A),
+ * [[buffer(2)]] = resultMatrix (C), [[buffer(3)]] = resultMatrix (D), [[buffer(4)]] = params. */
+struct NativeMpsGemmParams {
+    uint32_t result_cols; /* N */
+    uint32_t result_rows; /* M */
+    uint32_t inner_dim;   /* K */
+    uint32_t ldb_bytes;   /* slot 0 (rightMatrix B) row stride in bytes */
+    uint32_t lda_bytes;   /* slot 1 (leftMatrix A) row stride in bytes */
+    uint32_t ldc_bytes;   /* slot 2 (resultMatrix C) row stride in bytes */
+    uint32_t ldd_bytes;   /* slot 3 (resultMatrix D) row stride in bytes */
+    float    alpha;
+    float    beta;
+};
+static_assert(sizeof(NativeMpsGemmParams) == 36u, "MPSMatrixMultiplication params ABI size");
 
 /* Exact 64-byte push/params block consumed by GMNIRB1 mlx_gemm_wmma / mps_conv2d_wmma. */
 struct NativeWmmaPushParams {
@@ -140,6 +158,12 @@ bool native_ai_wmma_match_mps(const std::string &func_name,
                               const NativeAirBufferSlotSummary &slots,
                               NativeWmmaKernelMatch &out_match);
 
+/* Fail-closed recognition of Apple MPSMatrixMultiplication kernels
+ * (MatrixMultiply{NN,NT,TN,TT}, f16MatrixMultiply*, f1632MatrixMultiply*, bf16/i8*). */
+bool native_ai_wmma_match_mps_gemm(const std::string &func_name,
+                                   const NativeAirBufferSlotSummary &slots,
+                                   NativeWmmaKernelMatch &out_match);
+
 /* Canonical GMNIRB1 entry name for a WMMA GEMM / MPS Conv2D configuration. */
 std::string native_ai_wmma_bundle_name(const NativeWmmaKernelMatch &match,
                                        bool aligned_64x64x32,
@@ -150,6 +174,13 @@ bool native_ai_wmma_plan_dispatch(const NativeWmmaKernelMatch &match,
                                   const gm_native_gpu_profile_t &profile,
                                   const NativeWmmaDispatchInput &in,
                                   NativeWmmaDispatchPlan &out_plan);
+
+/* Fail-closed dispatch validation and planning for Apple MPSMatrixMultiplication
+ * (reads 36-byte NativeMpsGemmParams; requires alpha == 1.0 && beta == 0.0). */
+bool native_ai_wmma_plan_mps_gemm_dispatch(const NativeWmmaKernelMatch &match,
+                                           const gm_native_gpu_profile_t &profile,
+                                           const NativeWmmaDispatchInput &in,
+                                           NativeWmmaDispatchPlan &out_plan);
 
 } // namespace gm::native
 

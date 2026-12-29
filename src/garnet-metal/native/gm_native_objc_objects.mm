@@ -438,18 +438,22 @@ bool lookup_shader_pack_entry(const std::shared_ptr<GarnetDeviceCore> &core,
     return true;
 }
 
-static bool build_compute_disk_cache_key(const std::shared_ptr<GarnetDeviceCore> &core,
-                                         GarnetNativeFunction *function,
-                                         NSData *bc,
-                                         NSString *entry,
-                                         const uint32_t ls[3],
-                                         bool partial,
-                                         bool rtSidecar,
-                                         bool supportIcb,
-                                         bool threadGroupSizeIsMultiple,
-                                         uint64_t maxCallStackDepth,
-                                         gm::native::ba::ArchiveEnv &outEnv,
-                                         gm::native::Sha256Digest &outKey) {
+static bool build_compute_disk_cache_key(
+    const std::shared_ptr<GarnetDeviceCore> &core,
+    GarnetNativeFunction *function,
+    NSData *bc,
+    NSString *entry,
+    const uint32_t ls[3],
+    bool partial,
+    bool rtSidecar,
+    bool supportIcb,
+    bool threadGroupSizeIsMultiple,
+    uint64_t maxCallStackDepth,
+    gm::native::ba::ArchiveEnv &outEnv,
+    gm::native::Sha256Digest &outKey,
+    const std::vector<std::string> *linkedNames = nullptr,
+    const std::unordered_map<std::string, std::vector<std::string>> *linkedGroups = nullptr,
+    const std::vector<gm::native::NativeExternalLinkedTarget> *externalTargets = nullptr) {
     if (!core || !function || !bc || bc.length == 0 || !entry || entry.length == 0) {
         return false;
     }
@@ -475,15 +479,36 @@ static bool build_compute_disk_cache_key(const std::shared_ptr<GarnetDeviceCore>
         in.function_constants.push_back(std::move(fe));
     }
     const gm::native::Sha256Digest baseKey = gm::native::compute_isa_cache_key(in);
-    gm::native::Sha256 descriptorKey;
-    static constexpr char kDomain[] = "GARNET-GRBA-V3-CS-DESC";
-    descriptorKey.update(kDomain, sizeof(kDomain) - 1u);
-    descriptorKey.update(baseKey.data(), baseKey.size());
-    descriptorKey.update_u32(supportIcb ? 1u : 0u);
-    descriptorKey.update_u32(threadGroupSizeIsMultiple ? 1u : 0u);
-    descriptorKey.update_u64(maxCallStackDepth);
+    std::vector<gm::native::ComputeLinkedTargetKey> extKeys;
+    if (externalTargets && !externalTargets->empty()) {
+        extKeys.reserve(externalTargets->size());
+        for (const auto &et : *externalTargets) {
+            gm::native::ComputeLinkedTargetKey k;
+            k.bitcode = et.bitcode.empty() ? nullptr : et.bitcode.data();
+            k.bitcode_size = et.bitcode.size();
+            k.entry_name = et.entry_name;
+            k.link_name = et.link_name;
+            k.func_constants.reserve(et.func_constants.size());
+            for (const auto &fc : et.func_constants) {
+                gm::native::FunctionConstantEntry fe;
+                fe.index = fc.index;
+                fe.type = fc.type;
+                const size_t n = std::min<size_t>(fc.size, sizeof(fc.data));
+                fe.data.assign(fc.data, fc.data + n);
+                k.func_constants.push_back(std::move(fe));
+            }
+            extKeys.push_back(std::move(k));
+        }
+    }
+    static const std::vector<std::string> kEmptyNames;
+    static const std::unordered_map<std::string, std::vector<std::string>> kEmptyGroups;
+    const gm::native::Sha256Digest descKey = gm::native::derive_compute_descriptor_cache_key(
+        baseKey, supportIcb, threadGroupSizeIsMultiple, maxCallStackDepth,
+        linkedNames ? *linkedNames : kEmptyNames,
+        linkedGroups ? *linkedGroups : kEmptyGroups,
+        extKeys);
     outKey = gm::native::derive_compute_variant_cache_key(
-        descriptorKey.finish(), ls, partial, false, rtSidecar);
+        descKey, ls, partial, false, rtSidecar);
     return true;
 }
 
@@ -824,13 +849,18 @@ static bool probe_host_range_readonly(const void *ptr,
     const bool isFullBar = (core->barInfo.bar_class == gm::native::BarClass::FullBar);
     gm::native::mtl::BufferAllocDecision dec;
     std::string err;
+    static const bool kIsWs = gm::native::mtl::is_current_process_window_server();
+    static const bool kAllowSharedVram = gm::native::mtl::shared_vram_env_enabled(
+        std::getenv("GARNET_SHARED_VRAM"), std::getenv("GARNET_MLX_VRAM_RESIDENCY"));
     const auto st = gm::native::mtl::validate_buffer_alloc(
         static_cast<uint64_t>(length),
         static_cast<uint64_t>(options),
         core->memoryLimits.max_buffer,
         isFullBar,
         dec,
-        err);
+        err,
+        kIsWs,
+        kAllowSharedVram);
     if (st != gm::native::mtl::MtlStatus::Ok) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
@@ -847,7 +877,6 @@ static bool probe_host_range_readonly(const void *ptr,
         return nil;
     }
 
-    static const bool kIsWs = gm::native::mtl::is_current_process_window_server();
     static const bool kManagedDualCopyAllowed = gm::native::native_managed_dualcopy_ready(
         kIsWs, std::getenv(gm::native::kManagedDualCopyEnvVar));
     const bool dualCopyOn =
@@ -1809,6 +1838,31 @@ static NSInteger air_patch_cp_count(const gm::air::AirEntryPointMeta &ep) {
                 [_functionNames addObject:nsName];
             }
         }
+    } else if (kind == gm::native::mtl::LibraryContainerKind::SerializedLibrary) {
+        std::vector<gm::native::mtl::SerializedLibraryEntry> entries;
+        std::string err;
+        if (!gm::native::mtl::parse_serialized_library_v1(bytes, size, entries, err)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    3, [NSString stringWithFormat:@"parse_serialized_library_v1 failed: %s", err.c_str()]);
+            }
+            return nil;
+        }
+        for (const auto &entry : entries) {
+            NSString *nsName = [NSString stringWithUTF8String:entry.name.c_str()];
+            if (!nsName) {
+                continue;
+            }
+            gm::native::mtl::LazyLibraryEntryIndex idx{};
+            idx.name = entry.name;
+            idx.alias_name = gm::air::extract_itanium_base_name(entry.name);
+            idx.bitcode_offset = entry.bitcode_offset;
+            idx.bitcode_size = entry.bitcode_size;
+            idx.mtlb_type = entry.mtlb_type;
+            if (_lazyCache.register_index(std::move(idx))) {
+                [_functionNames addObject:nsName];
+            }
+        }
     } else {
         const uint8_t *rawBc = nullptr;
         size_t rawSize = 0u;
@@ -2633,9 +2687,7 @@ supportIndirectCommandBuffers:supportIcb
     const uint32_t ls[3] = {localSize[0], localSize[1], localSize[2]};
     const bool isWs = kIsWs;
     const bool rtSidecar = kRtSidecar;
-    const bool canUseCacheKey =
-        _linkedFunctionNames.empty() && _linkedFunctionGroups.empty() &&
-        _externalLinkedTargets.empty();
+    const bool canUseCacheKey = true;
     const bool canUseDiskCache = kDiskCacheEnvReady && canUseCacheKey;
     gm::native::ba::ArchiveEnv cacheEnv{};
     gm::native::Sha256Digest cacheKey{};
@@ -2659,7 +2711,10 @@ supportIndirectCommandBuffers:supportIcb
         haveCacheKey = gm::native::mtl::build_compute_disk_cache_key(
             _core, _function, bc, entry, ls, partial ? true : false, rtSidecar,
             _supportIcb ? true : false, threadGroupSizeIsMultiple ? true : false,
-            maxCallStackDepth, cacheEnv, cacheKey);
+            maxCallStackDepth, cacheEnv, cacheKey,
+            _linkedFunctionNames.empty() ? nullptr : &_linkedFunctionNames,
+            _linkedFunctionGroups.empty() ? nullptr : &_linkedFunctionGroups,
+            _externalLinkedTargets.empty() ? nullptr : &_externalLinkedTargets);
     }
     if (haveCacheKey) {
         auto tryUploadPayload = [&](const uint8_t *metaBytes, size_t metaLen) -> bool {
@@ -2965,7 +3020,10 @@ supportIndirectCommandBuffers:supportIcb
     /* Slot mask is verified dynamically against encoder bindings during dispatch. */
     gm::native::NativeAirBufferSlotSummary slots{};
     slots.buffer_slot_mask = (1u << 0u) | (1u << 1u) | (1u << 3u) | (1u << 4u);
-    return gm::native::native_ai_wmma_match_mlx(fnName, fcFlags, slots, outMatch) ? YES : NO;
+    if (gm::native::native_ai_wmma_match_mlx(fnName, fcFlags, slots, outMatch))
+        return YES;
+    slots.buffer_slot_mask = 0x1fu;
+    return gm::native::native_ai_wmma_match_mps_gemm(fnName, slots, outMatch) ? YES : NO;
 }
 
 - (NSUInteger)maxTotalThreadsPerThreadgroup {

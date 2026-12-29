@@ -1038,6 +1038,7 @@ bool NativeComputeRunner::upload_compiled_shader(const NativeShaderUploadDesc &d
     for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i)
         guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
     cpu_store_fence();
+    code_icache_dirty_ = true;
 
     code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
 
@@ -1373,18 +1374,8 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
         out_error = "RT multi-level instancing depth exceeds GFX12 limit (4)";
         return false;
     }
-    if (!nir->info.cs.has_cooperative_matrix) {
-        gm_mesa_cleanup_air_nir(nir);
-        /* Lower remaining dynamically-indexed private arrays to GFX12 scratch or if-else trees. */
-        NIR_PASS(_, nir, nir_lower_vars_to_scratch, 128,
-                 glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
-        NIR_PASS(_, nir, ac_nir_lower_indirect_derefs);
-        NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-        nir_lower_idiv_options idiv_opts = {};
-        idiv_opts.allow_fp16 = false;
-        NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
-        NIR_PASS(_, nir, nir_opt_dce);
-    }
+    /* Leave private-array unrolling, scratch lowering, and idiv strength-reduction to
+     * gm_mesa_compile_compute_nir_gfx12 so specialized register tiles avoid scratch spills. */
 
     gm_aco_compute_compile_options aco_opts;
     aco_opts.family = impl_->rad_info.family;
@@ -1397,7 +1388,7 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     aco_opts.enable_inline_buffer_sgprs = true;
     aco_opts.rt_opts.allow_multi_level = nir_out.meta.rt_uses_multi_level;
     aco_opts.rt_opts.max_mlas_levels = nir_out.meta.rt_uses_multi_level ? nir_out.meta.rt_mlas_levels : 1u;
-    aco_opts.record_asm = true;
+    aco_opts.record_asm = false;
     aco_opts.record_ir = false;
     gm_aco_compiled_shader compiled = gm_mesa_compile_compute_nir_gfx12(nir, &impl_->rad_info, aco_opts);
     ralloc_free(nir);
@@ -1547,7 +1538,7 @@ bool NativeComputeRunner::compile_mlx_gemm_wmma_kernel(const NativeMlxWmmaCompil
         out_error = "NativeComputeRunner not initialized";
         return false;
     }
-    if (desc.dtype_tag > static_cast<uint8_t>(GM_WMMA_DTYPE_FP8_E5M2)) {
+    if (desc.dtype_tag > static_cast<uint8_t>(GM_WMMA_DTYPE_FP32)) {
         out_error = "invalid MLX WMMA dtype tag";
         return false;
     }
@@ -1571,12 +1562,12 @@ bool NativeComputeRunner::compile_mlx_gemm_wmma_kernel(const NativeMlxWmmaCompil
 
     gm_aco_compute_compile_options aco_opts;
     aco_opts.family = impl_->rad_info.family;
-    aco_opts.requires_simdgroup_32 = true;
+    aco_opts.requires_simdgroup_32 = (key.dtype != GM_WMMA_DTYPE_FP32);
     aco_opts.gfx12_cs_divergent_wave32 = false;
     aco_opts.gfx12_cs_private_stack_opt = true;
     aco_opts.partial_threadgroups = false;
     aco_opts.enable_inline_buffer_sgprs = true;
-    aco_opts.record_asm = true;
+    aco_opts.record_asm = false;
     aco_opts.record_ir = false;
 
     gm_aco_compiled_shader compiled =
@@ -1606,7 +1597,7 @@ bool NativeComputeRunner::compile_mlx_gemm_wmma_kernel(const NativeMlxWmmaCompil
     up.num_user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
     up.inline_buffer_mask = compiled.inline_buffer_mask;
     up.uses_tg_size_sgpr = compiled.uses_tg_size_sgpr;
-    up.uses_simdgroup_32 = true;
+    up.uses_simdgroup_32 = (key.dtype != GM_WMMA_DTYPE_FP32);
     up.uses_grid_tiles = compiled.uses_grid_tiles;
     up.disasm = std::move(compiled.disasm);
     return upload_compiled_shader(up, out_kernel, out_error);
@@ -1645,7 +1636,7 @@ bool NativeComputeRunner::compile_serialized_nir(const uint8_t *nir_bytes,
     aco_opts.gfx12_cs_private_stack_opt = true;
     aco_opts.partial_threadgroups = false;
     aco_opts.enable_inline_buffer_sgprs = true;
-    aco_opts.record_asm = true;
+    aco_opts.record_asm = false;
     aco_opts.record_ir = false;
 
     gm_aco_compiled_shader compiled =
@@ -1671,6 +1662,7 @@ bool NativeComputeRunner::compile_serialized_nir(const uint8_t *nir_bytes,
     for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i)
         guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
     cpu_store_fence();
+    code_icache_dirty_ = true;
 
     code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
 
@@ -2363,13 +2355,15 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         return res;
     }
 
-    if (!opts.skip_start_barrier) {
-        /* Invalidate GL2+L0 before first dispatch so CPU-populated MTYPE_NC buffers are fresh. */
-        if (!gm_native_ib_emit_barrier(&ib, GM_NATIVE_BARRIER_HOST_VISIBLE)) {
+    if (code_icache_dirty_ || !opts.skip_start_barrier) {
+        const gm_native_barrier_kind_t start_kind =
+            code_icache_dirty_ ? GM_NATIVE_BARRIER_HOST_VISIBLE : GM_NATIVE_BARRIER_GL2_INV;
+        if (!gm_native_ib_emit_barrier(&ib, start_kind)) {
             impl_->ib_ring.abort(ring_slot);
             res.error = "IB start visibility barrier failed";
             return res;
         }
+        code_icache_dirty_ = false;
     }
 
     const uint64_t active_scratch_va = (max_scratch > 0u) ? scratch_bo_.gpu_va : 0ull;
@@ -2667,20 +2661,9 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         }
     }
 
-    if (opts.skip_end_host_barrier) {
-        if (!gm_native_ib_emit_barrier(&ib, GM_NATIVE_BARRIER_L0_COHERENT)) {
-            res.error = "IB end compute barrier failed";
-            return res;
-        }
-        while ((ib.len_dw & 7u) != 0u) {
-            if (ib.len_dw >= ib.cap_dw) {
-                res.error = "IB pad overflow";
-                return res;
-            }
-            ib.buf[ib.len_dw++] = GM_NATIVE_PM4_PKT3_NOP1;
-        }
-    } else if (!gm_native_ib_finalize(&ib)) {
-        res.error = "gm_native_ib_finalize failed";
+    if (!gm_native_ib_finalize_ex(&ib, opts.skip_end_host_barrier ? GM_NATIVE_BARRIER_L0_COHERENT
+                                                                  : GM_NATIVE_BARRIER_GL2_WB)) {
+        res.error = "gm_native_ib_finalize_ex failed";
         return res;
     }
 
@@ -3232,7 +3215,7 @@ bool NativeComputeRunner::compile_meta_buffer_copy(NativeCompiledKernel &out_ker
     out_kernel = {};
     if (!initialized_) { out_error = "runner is not initialized"; return false; }
     gm_meta_compile_options mopts;
-    mopts.record_asm = true;
+    mopts.record_asm = false;
     mopts.record_ir = false;
     gm_aco_compiled_shader compiled = gm_meta_compile_buffer_copy(impl_->rad_info.family, mopts);
     if (!compiled.ok || compiled.code.empty()) {
@@ -3292,7 +3275,7 @@ bool NativeComputeRunner::compile_meta_icb_expand(bool draw, NativeCompiledKerne
     out_kernel = {};
     if (!initialized_) { out_error = "runner is not initialized"; return false; }
     gm_meta_compile_options mopts;
-    mopts.record_asm = true;
+    mopts.record_asm = false;
     mopts.record_ir = false;
     gm_aco_compiled_shader compiled =
         draw ? gm_meta_compile_icb_expand_draw(impl_->rad_info.family, mopts)
@@ -3374,9 +3357,14 @@ NativeSubmitResult NativeComputeRunner::submit_meta_copies(
         res.error = "gm_native_ib_init failed";
         return res;
     }
-    if (!opts.skip_start_barrier && !gm_native_ib_emit_barrier(&ib, GM_NATIVE_BARRIER_HOST_VISIBLE)) {
-        res.error = "IB start barrier failed";
-        return res;
+    if (code_icache_dirty_ || !opts.skip_start_barrier) {
+        const gm_native_barrier_kind_t start_kind =
+            code_icache_dirty_ ? GM_NATIVE_BARRIER_HOST_VISIBLE : GM_NATIVE_BARRIER_GL2_INV;
+        if (!gm_native_ib_emit_barrier(&ib, start_kind)) {
+            res.error = "IB start barrier failed";
+            return res;
+        }
+        code_icache_dirty_ = false;
     }
     if (!gm_native_ib_emit_preamble(&ib, 0ull, 0u) ||
         !gm_native_ib_emit_border_colors(&ib, border_color_bo_.gpu_va)) {
@@ -3445,15 +3433,9 @@ NativeSubmitResult NativeComputeRunner::submit_meta_copies(
         }
     }
 
-    if (opts.skip_end_host_barrier) {
-        if (!gm_native_ib_emit_barrier(&ib, GM_NATIVE_BARRIER_L0_COHERENT)) {
-            res.error = "IB end barrier failed";
-            return res;
-        }
-        while ((ib.len_dw & 7u) != 0u)
-            ib.buf[ib.len_dw++] = GM_NATIVE_PM4_PKT3_NOP1;
-    } else if (!gm_native_ib_finalize(&ib)) {
-        res.error = "gm_native_ib_finalize failed";
+    if (!gm_native_ib_finalize_ex(&ib, opts.skip_end_host_barrier ? GM_NATIVE_BARRIER_L0_COHERENT
+                                                                  : GM_NATIVE_BARRIER_GL2_WB)) {
+        res.error = "gm_native_ib_finalize_ex failed";
         return res;
     }
 

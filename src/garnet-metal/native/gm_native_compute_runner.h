@@ -853,6 +853,7 @@ private:
                            uint64_t timeout_ns,
                            std::string &out_error);
     uint64_t client_resource_bytes_ = 0ull;
+    bool     code_icache_dirty_ = false;
 
 public:
     /* What the application created. Rings, uploads and scratch are the driver's own business. */

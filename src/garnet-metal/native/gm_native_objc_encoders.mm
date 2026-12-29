@@ -823,6 +823,123 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     [_cmdBuf gmAppendComputeDispatch:std::move(item)];
 }
 
+- (BOOL)gmTryDispatchWmmaWithGrid:(MTLSize)grid {
+    if ([_pipeline gmFunction].gmComputeResources.tensors.mask)
+        return NO;
+    const bool isWs = gm::native::mtl::is_current_process_window_server();
+    gm::native::NativeWmmaKernelMatch match;
+    if (![_pipeline gmMatchesMlxWmma:match])
+        return NO;
+
+    const char *gateEnv = match.is_mps_gemm ? std::getenv("GARNET_MPS_WMMA")
+                                            : std::getenv("GARNET_MLX_WMMA");
+    if (!gm::native::native_ai_wmma_enabled(isWs, gateEnv))
+        return NO;
+
+    uint32_t boundMask = 0u;
+    for (uint32_t i = 0u; i < _maxBoundSlotPlusOne && i < 31u; ++i) {
+        if (_slots[i].effectiveVA != 0ull) boundMask |= (1u << i);
+    }
+    const uint32_t reqMask = match.is_mps_gemm ? 0x1fu
+                                               : ((1u << 0u) | (1u << 1u) | (1u << 3u) | (1u << 4u));
+    const size_t minParams = match.is_mps_gemm ? sizeof(gm::native::NativeMpsGemmParams)
+                                               : sizeof(gm::native::NativeMlxGemmParams);
+    if ((boundMask & reqMask) != reqMask ||
+        [_slots[3].buffer gmIsReadOnly] ||
+        !_slots[4].cpuPtr || _slots[4].length < minParams) {
+        return NO;
+    }
+
+    auto core = [_cmdBuf gmCore];
+    gm_native_gpu_profile_t prof{};
+    if (core) {
+        std::lock_guard<std::mutex> rl(core->runnerMutex);
+        if (core->runner && core->runner->is_initialized()) {
+            prof = core->runner->gpu_profile();
+        }
+    }
+
+    /* Apple MPSMatrixMultiplication binds slot 0 = rightMatrix (B), slot 1 = leftMatrix (A);
+     * MLX steel_gemm binds slot 0 = A, slot 1 = B. Both write output to slot 3 and params at slot 4. */
+    const uint32_t aSlot = match.is_mps_gemm ? 1u : 0u;
+    const uint32_t bSlot = match.is_mps_gemm ? 0u : 1u;
+
+    gm::native::NativeWmmaDispatchInput win{};
+    win.params_ptr = _slots[4].cpuPtr;
+    win.params_len = static_cast<size_t>(_slots[4].length);
+    win.orig_grid_x = static_cast<uint32_t>(grid.width);
+    win.orig_grid_y = static_cast<uint32_t>(grid.height);
+    win.orig_grid_z = static_cast<uint32_t>(grid.depth);
+    win.a_va = _slots[aSlot].baseVA;
+    win.a_off = _slots[aSlot].offset;
+    win.a_len = _slots[aSlot].length;
+    win.b_va = _slots[bSlot].baseVA;
+    win.b_off = _slots[bSlot].offset;
+    win.b_len = _slots[bSlot].length;
+    win.d_va = _slots[3].baseVA;
+    win.d_off = _slots[3].offset;
+    win.d_len = _slots[3].length;
+    win.d_aliases_a_or_b = (_slots[3].baseVA == _slots[aSlot].baseVA) ||
+                           (_slots[3].baseVA == _slots[bSlot].baseVA);
+
+    gm::native::NativeWmmaDispatchPlan plan;
+    const bool planned = match.is_mps_gemm
+                             ? gm::native::native_ai_wmma_plan_mps_gemm_dispatch(match, prof, win, plan)
+                             : gm::native::native_ai_wmma_plan_dispatch(match, prof, win, plan);
+    if (!planned)
+        return NO;
+
+    uint8_t dtTag = gm::native::mtl::wmma_dtype_to_meta_enum(match.dtype);
+    gm::native::NativeMlxWmmaCompileDesc desc{};
+    desc.dtype_tag = dtTag;
+    desc.trans_a = match.trans_a;
+    desc.trans_b = match.trans_b;
+    desc.aligned_64x64x32 = plan.aligned_64x64x32;
+    desc.tile_128x128 = plan.tile_128x128;
+    desc.output_fp32 = match.output_fp32;
+    desc.has_bias = false;
+    desc.apply_relu = false;
+    desc.accum_fp16 = false;
+    desc.name = plan.bundle_entry_name;
+
+    gm::native::NativeCompiledKernel wmmaKernel;
+    NSError *wErr = nil;
+    uint64_t pushVA = 0ull;
+    if (dtTag == 0xFFu ||
+        ![_pipeline gmGetMlxWmmaKernelWithDesc:desc outKernel:wmmaKernel error:&wErr] ||
+        ![_cmdBuf gmAllocateTransientBytes:&plan.push
+                                    length:sizeof(plan.push)
+                                  outGpuVA:pushVA
+                                     error:&wErr]) {
+        return NO;
+    }
+
+    std::vector<uint64_t> vas = {
+        plan.a_effective_va,
+        plan.b_effective_va,
+        plan.d_effective_va,
+        pushVA,
+    };
+    std::vector<gm::native::mtl::BindingRef> refs = {
+        {_slots[aSlot].backingBaseVA, _slots[aSlot].backingOffset, _slots[aSlot].backingSpan},
+        {_slots[bSlot].backingBaseVA, _slots[bSlot].backingOffset, _slots[bSlot].backingSpan},
+        {_slots[3].backingBaseVA, _slots[3].backingOffset, _slots[3].backingSpan},
+        {pushVA, 0ull, sizeof(plan.push)},
+    };
+    std::vector<GarnetNativeBuffer *> ret;
+    if (_slots[aSlot].buffer) ret.push_back(_slots[aSlot].buffer);
+    if (_slots[bSlot].buffer) ret.push_back(_slots[bSlot].buffer);
+    if (_slots[3].buffer) ret.push_back(_slots[3].buffer);
+    [_cmdBuf gmAppendPrebuiltKernelDispatch:wmmaKernel
+                                      local:plan.threads
+                                     groups:plan.groups
+                                  bufferVAs:vas
+                                bindingRefs:refs
+                            retainedBuffers:ret
+                                   usedWmma:YES];
+    return YES;
+}
+
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
        threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     if (_ended) {
@@ -834,99 +951,9 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         return;
     }
 
-    /* MLX Metal 3 WMMA fast-path (default ON outside WindowServer; GARNET_MLX_WMMA=0 disables). */
-    if (![_pipeline gmFunction].gmComputeResources.tensors.mask &&
-        gm::native::native_ai_wmma_enabled(gm::native::mtl::is_current_process_window_server(),
-                                           std::getenv("GARNET_MLX_WMMA"))) {
-        gm::native::NativeWmmaKernelMatch match;
-        if ([_pipeline gmMatchesMlxWmma:match]) {
-            uint32_t boundMask = 0u;
-            for (uint32_t i = 0u; i < _maxBoundSlotPlusOne && i < 31u; ++i) {
-                if (_slots[i].effectiveVA != 0ull) boundMask |= (1u << i);
-            }
-            constexpr uint32_t kMlxMask = (1u << 0u) | (1u << 1u) | (1u << 3u) | (1u << 4u);
-            if ((boundMask & kMlxMask) == kMlxMask &&
-                ![_slots[3].buffer gmIsReadOnly] &&
-                _slots[4].cpuPtr && _slots[4].length >= sizeof(gm::native::NativeMlxGemmParams)) {
-                auto core = [_cmdBuf gmCore];
-                gm_native_gpu_profile_t prof{};
-                if (core) {
-                    std::lock_guard<std::mutex> rl(core->runnerMutex);
-                    if (core->runner && core->runner->is_initialized()) {
-                        prof = core->runner->gpu_profile();
-                    }
-                }
-                gm::native::NativeWmmaDispatchInput win{};
-                win.params_ptr = _slots[4].cpuPtr;
-                win.params_len = static_cast<size_t>(_slots[4].length);
-                win.orig_grid_x = static_cast<uint32_t>(threadgroupsPerGrid.width);
-                win.orig_grid_y = static_cast<uint32_t>(threadgroupsPerGrid.height);
-                win.orig_grid_z = static_cast<uint32_t>(threadgroupsPerGrid.depth);
-                win.a_va = _slots[0].baseVA;
-                win.a_off = _slots[0].offset;
-                win.a_len = _slots[0].length;
-                win.b_va = _slots[1].baseVA;
-                win.b_off = _slots[1].offset;
-                win.b_len = _slots[1].length;
-                win.d_va = _slots[3].baseVA;
-                win.d_off = _slots[3].offset;
-                win.d_len = _slots[3].length;
-                win.d_aliases_a_or_b = (_slots[3].baseVA == _slots[0].baseVA) ||
-                                       (_slots[3].baseVA == _slots[1].baseVA);
-
-                gm::native::NativeWmmaDispatchPlan plan;
-                if (gm::native::native_ai_wmma_plan_dispatch(match, prof, win, plan)) {
-                    uint8_t dtTag = gm::native::mtl::wmma_dtype_to_meta_enum(match.dtype);
-                    gm::native::NativeMlxWmmaCompileDesc desc{};
-                    desc.dtype_tag = dtTag;
-                    desc.trans_a = match.trans_a;
-                    desc.trans_b = match.trans_b;
-                    desc.aligned_64x64x32 = plan.aligned_64x64x32;
-                    desc.tile_128x128 = plan.tile_128x128;
-                    desc.output_fp32 = match.output_fp32;
-                    desc.has_bias = false;
-                    desc.apply_relu = false;
-                    desc.accum_fp16 = false;
-                    desc.name = plan.bundle_entry_name;
-
-                    gm::native::NativeCompiledKernel wmmaKernel;
-                    NSError *wErr = nil;
-                    uint64_t pushVA = 0ull;
-                    if (dtTag != 0xFFu &&
-                        [_pipeline gmGetMlxWmmaKernelWithDesc:desc outKernel:wmmaKernel error:&wErr] &&
-                        [_cmdBuf gmAllocateTransientBytes:&plan.push
-                                                   length:sizeof(plan.push)
-                                                 outGpuVA:pushVA
-                                                    error:&wErr]) {
-                        std::vector<uint64_t> vas = {
-                            plan.a_effective_va,
-                            plan.b_effective_va,
-                            plan.d_effective_va,
-                            pushVA,
-                        };
-                        std::vector<gm::native::mtl::BindingRef> refs = {
-                            {_slots[0].backingBaseVA, _slots[0].backingOffset, _slots[0].backingSpan},
-                            {_slots[1].backingBaseVA, _slots[1].backingOffset, _slots[1].backingSpan},
-                            {_slots[3].backingBaseVA, _slots[3].backingOffset, _slots[3].backingSpan},
-                            {pushVA, 0ull, sizeof(plan.push)},
-                        };
-                        std::vector<GarnetNativeBuffer *> ret;
-                        if (_slots[0].buffer) ret.push_back(_slots[0].buffer);
-                        if (_slots[1].buffer) ret.push_back(_slots[1].buffer);
-                        if (_slots[3].buffer) ret.push_back(_slots[3].buffer);
-                        [_cmdBuf gmAppendPrebuiltKernelDispatch:wmmaKernel
-                                                          local:plan.threads
-                                                         groups:plan.groups
-                                                      bufferVAs:vas
-                                                    bindingRefs:refs
-                                                retainedBuffers:ret
-                                                       usedWmma:YES];
-                        return;
-                    }
-                }
-            }
-        }
-    }
+    /* MLX & MPS Metal 3 WMMA / SGEMM fast-path (default ON outside WindowServer). */
+    if ([self gmTryDispatchWmmaWithGrid:threadgroupsPerGrid])
+        return;
 
     const bool empty = !threadgroupsPerGrid.width || !threadgroupsPerGrid.height ||
                        !threadgroupsPerGrid.depth;
@@ -984,6 +1011,13 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     }
 
     if (empty) return;
+
+    MTLSize effGrid = MTLSizeMake(
+        (threadsPerGrid.width + threadsPerThreadgroup.width - 1ull) / threadsPerThreadgroup.width,
+        (threadsPerGrid.height + threadsPerThreadgroup.height - 1ull) / threadsPerThreadgroup.height,
+        (threadsPerGrid.depth + threadsPerThreadgroup.depth - 1ull) / threadsPerThreadgroup.depth);
+    if ([self gmTryDispatchWmmaWithGrid:effGrid])
+        return;
 
     gm::native::mtl::ComputeDispatchItem item;
     item.local[0] = static_cast<uint32_t>(threadsPerThreadgroup.width);
