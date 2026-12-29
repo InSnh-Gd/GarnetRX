@@ -847,7 +847,8 @@ bool garnet_vk_buffer_create(garnet_vk_device *dev, uint64_t size, bool host_vis
     out->size = size;
     const VkMemoryPropertyFlags mem_flags = dev->mem_props.memoryTypes[mem_idx].propertyFlags;
     out->host_visible = (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u;
-    out->host_cached = (mem_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u;
+    out->host_cached = (mem_flags & (VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                       (VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (out->host_visible) {
         if (dev->fn.map_memory(dev->device, out->memory, 0u, size, 0u, &out->mapped_ptr) != VK_SUCCESS) {
             out->mapped_ptr = NULL;

@@ -400,6 +400,18 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceMemoryProperties(
     pMemProps->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     pMemProps->memoryHeaps[1].size = 8ull * 1024ull * 1024ull * 1024ull;
     pMemProps->memoryHeaps[1].flags = 0u;
+    const char *noncoh = getenv("GARNET_MOCK_VK_NONCOHERENT_CACHED");
+    if (noncoh && strcmp(noncoh, "1") == 0) {
+        /* Type 0 is cached without HOST_COHERENT; type 1 is uncached device-local + host-visible. */
+        pMemProps->memoryTypeCount = 2u;
+        pMemProps->memoryTypes[0].heapIndex = 1u;
+        pMemProps->memoryTypes[0].propertyFlags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        pMemProps->memoryTypes[1].heapIndex = 0u;
+        pMemProps->memoryTypes[1].propertyFlags =
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        return;
+    }
     pMemProps->memoryTypeCount = 3u;
     pMemProps->memoryTypes[0].heapIndex = 0u;
     pMemProps->memoryTypes[0].propertyFlags =

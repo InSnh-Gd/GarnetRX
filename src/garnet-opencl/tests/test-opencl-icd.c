@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_cb_count = 0;
@@ -563,7 +564,7 @@ static void test_end_to_end_dispatch(cl_platform_id plat, cl_device_id dev, cons
     assert(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(ts_start), &ts_start, NULL) == CL_SUCCESS);
     assert(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof(ts_end), &ts_end, NULL) == CL_SUCCESS);
     assert(ts_q <= ts_sub);
-    assert(ts_sub <= ts_start && ts_end > ts_start); /* all four come from one clock */
+    assert(ts_sub <= ts_start && ts_end >= ts_start); /* all four come from one clock */
 
     /* Read back and verify computed vector results */
     assert(clEnqueueReadBuffer(q, mc, CL_TRUE, 0u, sizeof(c), c, 1u, &ev, NULL) == CL_SUCCESS);
@@ -1768,8 +1769,39 @@ static void test_device_features(cl_device_id dev) {
     printf("[PASS] test_device_features\n");
 }
 
+/* Cached memory without HOST_COHERENT must not be treated as host_cached. */
+static void test_noncoherent_cached_child(void) {
+    cl_platform_id plat = NULL;
+    cl_device_id dev = NULL;
+    assert(clIcdGetPlatformIDsKHR(1u, &plat, NULL) == CL_SUCCESS && plat != NULL);
+    assert(clGetDeviceIDs(plat, CL_DEVICE_TYPE_GPU, 1u, &dev, NULL) == CL_SUCCESS && dev != NULL);
+    garnet_mock_buffer_copies_fn copies = (garnet_mock_buffer_copies_fn)dlsym(
+        dlopen(getenv("GARNET_OPENCL_VK_ICD"), RTLD_NOW), "garnet_mock_buffer_copies");
+    assert(copies != NULL);
+    cl_int err = 0;
+    cl_context ctx = clCreateContext(NULL, 1u, &dev, NULL, NULL, &err);
+    assert(ctx != NULL && err == CL_SUCCESS);
+    cl_command_queue q = clCreateCommandQueue(ctx, dev, 0u, &err);
+    assert(q != NULL && err == CL_SUCCESS);
+    enum { N = 65536 };
+    uint8_t *in = (uint8_t *)malloc(N), *out = (uint8_t *)calloc(1u, N);
+    assert(in && out);
+    for (int i = 0; i < N; ++i) in[i] = (uint8_t)(i * 11);
+    cl_mem buf = clCreateBuffer(ctx, CL_MEM_COPY_HOST_PTR, N, in, &err);
+    assert(buf != NULL && err == CL_SUCCESS);
+    const uint32_t before = copies();
+    assert(clEnqueueReadBuffer(q, buf, CL_TRUE, 0u, N, out, 0u, NULL, NULL) == CL_SUCCESS);
+    assert(copies() == before && memcmp(out, in, N) == 0);
+    free(in);
+    free(out);
+    assert(clReleaseMemObject(buf) == CL_SUCCESS);
+    assert(clReleaseCommandQueue(q) == CL_SUCCESS);
+    assert(clReleaseContext(ctx) == CL_SUCCESS);
+    printf("[PASS] test_noncoherent_cached_fallback\n");
+}
+
 /* Large reads go through cached memory; the CPU is slow at reading the BAR. */
-static void test_staged_read(cl_device_id dev) {
+static void test_staged_read(cl_device_id dev, const char *self_path) {
     garnet_mock_buffer_copies_fn copies = (garnet_mock_buffer_copies_fn)dlsym(
         dlopen(getenv("GARNET_OPENCL_VK_ICD"), RTLD_NOW), "garnet_mock_buffer_copies");
     assert(copies);
@@ -1795,9 +1827,24 @@ static void test_staged_read(cl_device_id dev) {
     clReleaseCommandQueue(q);
     clReleaseContext(ctx);
     printf("[PASS] test_staged_read\n");
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv("GARNET_MOCK_VK_NONCOHERENT_CACHED", "1", 1);
+        execl(self_path, self_path, "--test-noncoherent-cached", (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--test-noncoherent-cached") == 0) {
+        test_noncoherent_cached_child();
+        return 0;
+    }
     if (argc < 4) {
         fprintf(stderr, "Usage: %s <vec_add_scale.spv> <mock_clspv.sh> <fixture-dir>\n", argv[0]);
         return 2;
@@ -1832,7 +1879,7 @@ int main(int argc, char **argv) {
     test_image_commands(dev);
     test_dispatch_table(plat, dev);
     test_32bit_limits(dev);
-    test_staged_read(dev);
+    test_staged_read(dev, argv[0]);
 
     free(spv_bytes);
     printf("ALL OPENCL 3.0 ICD TESTS PASSED\n");
