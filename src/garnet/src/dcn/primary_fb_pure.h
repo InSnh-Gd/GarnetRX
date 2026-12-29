@@ -2554,6 +2554,13 @@ constexpr bool wsaa_defer_expired(bool deferred, uint64_t enterNs, uint64_t nowN
     return deferred && enterNs != 0ull && nowNs >= enterNs && (nowNs - enterNs) >= maxHoldNs;
 }
 
+// The watchdog may drop Defer only while no mode is staged. A staged mode is already the
+// software mode, so dropping it would leave the old one on screen until the next modeset.
+constexpr bool wsaa_watchdog_may_reset(uint32_t wsaaState, bool modeStaged,
+                                       uint64_t enterNs, uint64_t nowNs) {
+    return !modeStaged && wsaa_defer_expired(wsaa_state_is_defer(wsaaState), enterNs, nowNs);
+}
+
 // Lock-free WSAA Defer mirror evaluated under disp_pipe_lock / ScopedOtgUpdateLock
 // without IOService retain/release. Encodes active state and monotonic entry timestamp
 // in one 64-bit word (0 = inactive) so CAS expiration cannot clobber a newer epoch.

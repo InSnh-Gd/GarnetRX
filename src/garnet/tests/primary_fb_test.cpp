@@ -2855,6 +2855,15 @@ int main() {
 		       "wsaa_defer_expired triggers at exact 5s deadline");
 		expect(wsaa_defer_expired(true, 1000ull, 1000ull + kWsaaDeferMaxHoldNs + 500000000ull),
 		       "wsaa_defer_expired triggers past 5s deadline");
+		expect(wsaa_watchdog_may_reset(kWsaaDeferStart, /*modeStaged=*/false,
+		                               1000ull, 1000ull + kWsaaDeferMaxHoldNs),
+		       "WSAA watchdog resets an expired Defer with no staged mode");
+		expect(!wsaa_watchdog_may_reset(kWsaaDeferStart, /*modeStaged=*/true,
+		                                1000ull, 1000ull + kWsaaDeferMaxHoldNs),
+		       "WSAA watchdog keeps an expired Defer whose staged mode is not on hardware yet");
+		expect(!wsaa_watchdog_may_reset(kWsaaUnaccelerated, /*modeStaged=*/false,
+		                                1000ull, 1000ull + kWsaaDeferMaxHoldNs),
+		       "WSAA watchdog ignores a state that is not Defer");
 
 		// Lock-free WsaaDeferMirror state machine: single-word timestamp, non-extending
 		// re-entry, one-shot CAS expiration, zero-stamp clamping, and clean reset.

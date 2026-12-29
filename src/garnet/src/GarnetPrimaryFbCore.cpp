@@ -905,9 +905,9 @@ void AMDGarnetPrimaryFramebuffer::resetWsaaDeferStateLocked() {
 }
 
 void AMDGarnetPrimaryFramebuffer::enforceWsaaDeferWatchdogLocked() {
-    if (!rdna4fbprimary::wsaa_state_is_defer(fWsaaState)) return;
     const uint64_t nowNs = fb_now_ns();
-    if (rdna4fbprimary::wsaa_defer_expired(true, fWsaaDeferEnterNs, nowNs)) {
+    if (rdna4fbprimary::wsaa_watchdog_may_reset(fWsaaState, fWsaaDeferredModePending,
+                                                fWsaaDeferEnterNs, nowNs)) {
         const uint64_t elapsedMs = (nowNs - fWsaaDeferEnterNs) / 1000000ull;
         resetWsaaDeferStateLocked();
         RDNA4LOG("primary-fb: WSAA defer hold watchdog auto-exited after %llu ms",
@@ -2603,7 +2603,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
     if (attribute == rdna4fbprimary::kFbAttrWsrv || attribute == rdna4fbprimary::kFbAttrWsaa) {
-        enforceWsaaDeferWatchdogLocked();
+        // No watchdog here: a late Defer exit must still commit what was staged.
         const auto wsaaAct = rdna4fbprimary::classify_wsaa_transition(
             fWsaaState, static_cast<uint64_t>(value));
         if (wsaaAct == rdna4fbprimary::WsaaTransitionAction::Invalid) {
@@ -2910,7 +2910,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t
         return kIOReturnSuccess;
     }
     if (attribute == rdna4fbprimary::kFbAttrWsrv || attribute == rdna4fbprimary::kFbAttrWsaa) {
-        enforceWsaaDeferWatchdogLocked();
         if (value) *value = static_cast<uintptr_t>(fWsaaState);
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
