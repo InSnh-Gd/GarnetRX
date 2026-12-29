@@ -8,9 +8,14 @@
 
 #include "GarnetPrimaryFramebufferInternal.hpp"
 
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSNumber.h>
 #include <pexpert/pexpert.h>
+#include <string.h>
 
 #include "amd/amdgpu_init.h"
 #include "amd/amdgpu_log.h"
@@ -1580,6 +1585,163 @@ void AMDGarnetPrimaryFramebuffer::initForPM() {
     if (IOService *p = getProvider()) {
         p->setProperty("IOPMIsPowerManaged", true);
     }
+    refreshPmBootPropertiesUnlocked(/*publishBootHandoff=*/false);
+}
+
+namespace {
+
+bool copy_u32_registry_prop(IORegistryEntry *entry, const char *key, uint32_t *out) {
+    if (!entry || !key || !out) return false;
+    OSObject *obj = entry->copyProperty(key);
+    if (!obj) return false;
+    bool ok = false;
+    if (const OSNumber *num = OSDynamicCast(OSNumber, obj)) {
+        *out = num->unsigned32BitValue();
+        ok = true;
+    } else if (const OSData *data = OSDynamicCast(OSData, obj)) {
+        if (data->getLength() >= sizeof(uint32_t) && data->getBytesNoCopy()) {
+            uint32_t v = 0u;
+            memcpy(&v, data->getBytesNoCopy(), sizeof(v));
+            *out = v;
+            ok = true;
+        }
+    } else if (const OSBoolean *b = OSDynamicCast(OSBoolean, obj)) {
+        *out = b->isTrue() ? 1u : 0u;
+        ok = true;
+    }
+    obj->release();
+    return ok;
+}
+
+bool copy_bool_registry_prop(IORegistryEntry *entry, const char *key, bool *out) {
+    if (!entry || !key || !out) return false;
+    OSObject *obj = entry->copyProperty(key);
+    if (!obj) return false;
+    bool ok = false;
+    if (const OSBoolean *b = OSDynamicCast(OSBoolean, obj)) {
+        *out = b->isTrue();
+        ok = true;
+    } else if (const OSNumber *num = OSDynamicCast(OSNumber, obj)) {
+        *out = (num->unsigned32BitValue() != 0u);
+        ok = true;
+    } else if (const OSData *data = OSDynamicCast(OSData, obj)) {
+        if (data->getLength() >= 1u && data->getBytesNoCopy()) {
+            *out = (static_cast<const uint8_t *>(data->getBytesNoCopy())[0] != 0u);
+            ok = true;
+        }
+    }
+    obj->release();
+    return ok;
+}
+
+bool has_registry_prop(IORegistryEntry *entry, const char *key) {
+    if (!entry || !key) return false;
+    OSObject *obj = entry->copyProperty(key);
+    if (!obj) return false;
+    obj->release();
+    return true;
+}
+
+} // namespace
+
+void AMDGarnetPrimaryFramebuffer::refreshPmBootPropertiesUnlocked(bool publishBootHandoff) {
+    IOPMrootDomain *rd = IOService::getPMRootDomain();
+    IOPlatformExpert *pe = IOService::getPlatform();
+    IOService *prov = getProvider();
+
+    uint32_t hibState = 0u;
+    const bool haveHibState = copy_u32_registry_prop(rd, "IOHibernateState", &hibState) ||
+                              copy_u32_registry_prop(prov, "IOHibernateState", &hibState);
+
+    uint32_t efiGfxStatus = 0u;
+    const bool haveEfiGfxStatus = copy_u32_registry_prop(rd, "IOHibernateEFIGfxStatus", &efiGfxStatus) ||
+                                  copy_u32_registry_prop(pe, "IOHibernateEFIGfxStatus", &efiGfxStatus) ||
+                                  copy_u32_registry_prop(prov, "IOHibernateEFIGfxStatus", &efiGfxStatus);
+
+    bool previewActive = false;
+    const bool havePreview = copy_bool_registry_prop(rd, "IOHibernatePreviewActive", &previewActive) ||
+                             copy_bool_registry_prop(prov, "IOHibernatePreviewActive", &previewActive);
+
+    bool darkWake = false;
+    if (!copy_bool_registry_prop(rd, "DarkWake", &darkWake)) {
+        bool userActive = true;
+        if (copy_bool_registry_prop(rd, "IOPMUserIsActive", &userActive) && !userActive &&
+            __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u &&
+            !publishBootHandoff) {
+            darkWake = true;
+        }
+    }
+
+    const bool hasStartupTiming = has_registry_prop(this, "startup-timing") ||
+                                  has_registry_prop(prov, "startup-timing");
+
+    uint32_t explicitGray = rdna4fbprimary::kBootGrayBlackTheme;
+    const bool haveSelfGray = copy_u32_registry_prop(this, "AAPL,gray-value", &explicitGray);
+    const bool haveExplicitGray = haveSelfGray ||
+                                  copy_u32_registry_prop(prov, "AAPL,gray-value", &explicitGray);
+
+    bool ownsBootConsole = false;
+    uint64_t consolePhys = 0ull;
+    if (fFbLock) {
+        IOLockLock(fFbLock);
+        ownsBootConsole = fOwnsBootConsole;
+        consolePhys     = fConsolePhys;
+        IOLockUnlock(fFbLock);
+    } else {
+        ownsBootConsole = fOwnsBootConsole;
+        consolePhys     = fConsolePhys;
+    }
+
+    const rdna4fbprimary::HibernateBootState st = rdna4fbprimary::classify_hibernate_boot_state(
+        hibState, efiGfxStatus, previewActive, darkWake,
+        ownsBootConsole, consolePhys, hasStartupTiming,
+        haveExplicitGray, explicitGray, /*blackBootTheme=*/true);
+
+    __atomic_store_n(&fDarkWakeAtomic, st.darkWake ? 1u : 0u, __ATOMIC_RELEASE);
+    if (fFbLock) {
+        IOLockLock(fFbLock);
+        fPmBootState = st;
+        IOLockUnlock(fFbLock);
+    } else {
+        fPmBootState = st;
+    }
+
+    if (haveHibState) {
+        setProperty("IOHibernateState", static_cast<uint64_t>(st.hibernateState), 32);
+    }
+    if (haveEfiGfxStatus) {
+        setProperty("IOHibernateEFIGfxStatus", static_cast<uint64_t>(st.efiGfxStatus), 32);
+    }
+    if (havePreview) {
+        setProperty("IOHibernatePreviewActive", st.previewActive);
+    }
+    if (publishBootHandoff && st.publishGrayValue && !haveSelfGray) {
+        const uint32_t gray = st.grayValue;
+        if (OSData *grayData = OSData::withBytes(&gray, static_cast<unsigned int>(sizeof(gray)))) {
+            setProperty("AAPL,gray-value", grayData);
+            grayData->release();
+        }
+    }
+}
+
+unsigned long AMDGarnetPrimaryFramebuffer::maxCapabilityForDomainState(IOPMPowerFlags domainState) {
+    return static_cast<unsigned long>(
+        rdna4fbprimary::max_capability_for_domain_state(static_cast<uint32_t>(domainState)));
+}
+
+unsigned long AMDGarnetPrimaryFramebuffer::initialPowerStateForDomainState(IOPMPowerFlags domainState) {
+    const bool darkWake = (__atomic_load_n(&fDarkWakeAtomic, __ATOMIC_ACQUIRE) != 0u);
+    return static_cast<unsigned long>(
+        rdna4fbprimary::initial_power_state_for_domain_state(static_cast<uint32_t>(domainState),
+                                                             darkWake));
+}
+
+unsigned long AMDGarnetPrimaryFramebuffer::powerStateForDomainState(IOPMPowerFlags domainState) {
+    const bool darkWake = (__atomic_load_n(&fDarkWakeAtomic, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t curState = __atomic_load_n(&fPowerStateAtomic, __ATOMIC_ACQUIRE);
+    return static_cast<unsigned long>(
+        rdna4fbprimary::power_state_for_domain_state(static_cast<uint32_t>(domainState),
+                                                     curState, darkWake));
 }
 
 void AMDGarnetPrimaryFramebuffer::acquireIdleSleepAssertionIfNeeded() {
@@ -2101,6 +2263,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
     if (hdrChanged) {
         garnet_ddc_set_hdr_active(0u, hdrActive);
     }
+    refreshPmBootPropertiesUnlocked(/*publishBootHandoff=*/false);
     if (driver && rdna4dcn::bind(driver) == 0u) {
         PrimaryLeaseHolder gammaLease(getRegistryEntryID());
         if (gammaLease.ensure()) {
@@ -2243,4 +2406,56 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
 void AMDGarnetPrimaryFramebuffer::systemWillShutdown(IOOptionBits specifier) {
     onSystemShutdown(nullptr, static_cast<uint32_t>(specifier));
     fbSuperSystemWillShutdown(this, specifier);
+}
+
+bool AMDGarnetPrimaryFramebuffer::didTerminate(IOService *provider, IOOptionBits options, bool *defer) {
+    // Surprise-removal / eGPU disconnect teardown: fence all callbacks and avoid touching
+    // BAR5 MMIO when PCI link is already gone.
+    __atomic_store_n(&fStopping, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&fFrlDigAtomic, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+    setWsaaDeferAtomic(false);
+
+    garnet::dcn::sharedDisplayHdcpController().unbindHead(0u);
+    detachDdcUnlocked();
+
+    if (fFbLock) {
+        IOLockLock(fFbLock);
+        resetWsaaDeferStateLocked();
+        fDisplayConnected = false;
+        __atomic_store_n(&fDisplayConnectedAtomic, 0u, __ATOMIC_RELEASE);
+        IOLockUnlock(fFbLock);
+    }
+
+    if (GarnetDriver *drv = retainOwnerDriver()) {
+        const bool mmioOk = drv->mmioAccessibleForShutdown();
+        if (mmioOk && fFbLock) {
+            IOLockLock(fFbLock);
+            teardownAudioAndVrrLocked(drv, "didTerminate");
+            IOLockUnlock(fFbLock);
+        }
+        rdna4dcn::audioCancelPropertyNotify(this);
+        if (mmioOk) {
+            syncHardwareVbl(false, drv);
+            syncHardwareHpd(false, drv);
+        }
+        drv->release();
+    }
+
+    teardownWakeRetry();
+    teardownUclkWatchdog();
+    teardownHdrExitTimer();
+    teardownVblAndHpdTimers();
+    teardownCursorSlot();
+    unregisterPeerFromDriver();
+    releaseIdleSleepAssertion();
+
+    setWsaaDeferAtomic(false);
+    garnet_registry_release_primary_fb(this);
+    __atomic_store_n(&fGpuIndex, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+
+#if GARNET_BOOTKC_LATEBIND
+    return IOService::didTerminate(provider, options, defer);
+#else
+    return IOFramebuffer::didTerminate(provider, options, defer);
+#endif
 }

@@ -485,6 +485,8 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
         updateVblArmedLocked();
     } else if (fHwVblArmed && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
         fLastHwVblNs = nowNs;
+        __atomic_store_n(&fLastVblNsAtomic, nowNs, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&fVblCountAtomic, 1ull, __ATOMIC_RELAXED);
         rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
         if (fVblSlot.used && fVblSlot.enabled && fVblSlot.proc &&
             rdna4vbl::should_dispatch_vbl_edge(nowNs, fLastVblDispatchNs, periodUs)) {
@@ -593,6 +595,8 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
                 rdna4vbl::should_dispatch_vbl_edge(nowNs, fLastVblDispatchNs, periodUs)) {
                 prevVblNs = fLastVblDispatchNs;
                 fLastVblDispatchNs = nowNs;
+                __atomic_store_n(&fLastVblNsAtomic, nowNs, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&fVblCountAtomic, 1ull, __ATOMIC_RELAXED);
                 proc   = fVblSlot.proc;
                 target = fVblSlot.target;
                 ref    = fVblSlot.ref;

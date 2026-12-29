@@ -3329,6 +3329,224 @@ int main() {
 		       "DSC-capable link preserves 4K@120Hz 10bpc HDR10 validation");
 	}
 
+	// PM domain overrides, 'pwrs'/'spwr', DarkWake & Hibernate/Boot handoff,
+	// strictly validated 'dsdp', additive 'vrrs'/'fsrt'/'txni'/'tgst', CLUT/gamma no-ops,
+	// and HDR10 depth 0/1 + 4K@160Hz DSC HDR10 preservation.
+	{
+		// PM domain state mappings.
+		expect_u("max_capability_for_domain_state(0) == 0",
+		         max_capability_for_domain_state(0u), kPmStateOff);
+		expect_u("max_capability_for_domain_state(kPmFlagPowerOn) == 2",
+		         max_capability_for_domain_state(kPmFlagPowerOn), kPmStateOn);
+		expect_u("max_capability_for_domain_state(kPmFlagPowerOn|kPmFlagDoze) == 1",
+		         max_capability_for_domain_state(kPmFlagPowerOn | kPmFlagDoze), kPmStateDoze);
+
+		expect_u("initial_power_state_for_domain_state off -> 0",
+		         initial_power_state_for_domain_state(0u, false), kPmStateOff);
+		expect_u("initial_power_state_for_domain_state on -> 2",
+		         initial_power_state_for_domain_state(kPmFlagPowerOn, false), kPmStateOn);
+		expect_u("initial_power_state_for_domain_state DarkWake -> 1 (doze)",
+		         initial_power_state_for_domain_state(kPmFlagPowerOn, true), kPmStateDoze);
+		expect_u("initial_power_state_for_domain_state kPmFlagDoze -> 1",
+		         initial_power_state_for_domain_state(kPmFlagPowerOn | kPmFlagDoze, false), kPmStateDoze);
+
+		expect_u("power_state_for_domain_state off -> 0 regardless of current state",
+		         power_state_for_domain_state(0u, 2u, false), kPmStateOff);
+		expect_u("power_state_for_domain_state preserves doze (1) when awake",
+		         power_state_for_domain_state(kPmFlagPowerOn, 1u, false), kPmStateDoze);
+		expect_u("power_state_for_domain_state promotes stale 0 -> 2 when domain turns on",
+		         power_state_for_domain_state(kPmFlagPowerOn, 0u, false), kPmStateOn);
+		expect_u("power_state_for_domain_state clamps DarkWake to 1",
+		         power_state_for_domain_state(kPmFlagPowerOn, 2u, true), kPmStateDoze);
+		expect_u("power_state_for_domain_state clamps out-of-range >2 to 2",
+		         power_state_for_domain_state(kPmFlagPowerOn, 9u, false), kPmStateOn);
+
+		// 'spwr' classification and WSAA Defer auto-clear rules on power transitions.
+		expect(classify_system_power_attr(0ull) == SystemPowerAttrAction::ShutdownQuiesce &&
+		       classify_system_power_attr(kSysPowerMsgWillPowerOff) == SystemPowerAttrAction::ShutdownQuiesce &&
+		       classify_system_power_attr(kSysPowerMsgWillRestart) == SystemPowerAttrAction::ShutdownQuiesce,
+		       "spwr 0 / WillPowerOff / WillRestart classify as ShutdownQuiesce");
+		expect(classify_system_power_attr(kSysPowerMsgWillSleep) == SystemPowerAttrAction::SleepQuiesce,
+		       "spwr WillSleep classifies as SleepQuiesce");
+		expect(classify_system_power_attr(1ull) == SystemPowerAttrAction::WakeResume &&
+		       classify_system_power_attr(kSysPowerMsgHasPoweredOn) == SystemPowerAttrAction::WakeResume,
+		       "spwr 1 / HasPoweredOn classify as WakeResume");
+		expect(classify_system_power_attr(0x12345678ull) == SystemPowerAttrAction::ForwardBase,
+		       "unknown spwr code forwards to base class");
+
+		expect(wsaa_defer_should_clear_on_power_attr(kFbAttrPowerState, 0ull) &&
+		       wsaa_defer_should_clear_on_power_attr(kFbAttrPower, 0ull) &&
+		       wsaa_defer_should_clear_on_power_attr(kFbAttrSystemPower, kSysPowerMsgWillPowerOff) &&
+		       wsaa_defer_should_clear_on_power_attr(kFbAttrSystemPower, kSysPowerMsgWillSleep),
+		       "WSAA Defer clears on powr/pwrs=0 and spwr shutdown/sleep");
+		expect(!wsaa_defer_should_clear_on_power_attr(kFbAttrPowerState, 2ull) &&
+		       !wsaa_defer_should_clear_on_power_attr(kFbAttrPower, 1ull) &&
+		       !wsaa_defer_should_clear_on_power_attr(kFbAttrSystemPower, kSysPowerMsgHasPoweredOn),
+		       "WSAA Defer is not spuriously cleared on active/wake power attributes");
+
+		// DarkWake / Hibernate / startup-handoff boot state.
+		expect(!is_hibernate_resuming(kHibernateStateInactive) &&
+		       !is_hibernate_resuming(kHibernateStateHibernating) &&
+		       is_hibernate_resuming(kHibernateStateWaking),
+		       "is_hibernate_resuming matches kHibernateStateWaking (2) only");
+		expect_u("resolve_boot_gray_value defaults black theme to 0x0",
+		         resolve_boot_gray_value(false, 0x123456u, true), kBootGrayBlackTheme);
+		expect_u("resolve_boot_gray_value defaults light theme to 0xbfbfbf",
+		         resolve_boot_gray_value(false, 0x123456u, false), kBootGrayLightTheme);
+		expect_u("resolve_boot_gray_value preserves explicit platform gray",
+		         resolve_boot_gray_value(true, 0x00102030u, true), 0x00102030u);
+
+		const HibernateBootState hbsBoot = classify_hibernate_boot_state(
+		    kHibernateStateWaking, 0x01u, true, true, true, 0xe0000000ull, true, false, 0u, true);
+		expect(hbsBoot.hibernateState == kHibernateStateWaking && hbsBoot.efiGfxStatus == 0x01u &&
+		       hbsBoot.previewActive && hbsBoot.darkWake && hbsBoot.hasStartupTiming &&
+		       hbsBoot.publishGrayValue && hbsBoot.grayValue == kBootGrayBlackTheme,
+		       "classify_hibernate_boot_state captures hibernate, DarkWake, startup-timing, and gray value");
+		const HibernateBootState hbsHeadless = classify_hibernate_boot_state(
+		    0u, 0u, false, false, false, 0ull, false, false, 0u, true);
+		expect(!hbsHeadless.publishGrayValue,
+		       "headless / non-console framebuffer does not publish AAPL,gray-value");
+
+		// Strictly validated/bounded 'dsdp' SDP ingestion.
+		SdpPacketRecord sdpRec {};
+		uint8_t validSdp[kSdpTotalBytes] {};
+		validSdp[0] = 0x00u; validSdp[1] = kSdpTypeDpVsc; validSdp[2] = 0x05u; validSdp[3] = 0x13u;
+		validSdp[4] = 0xAAu;
+		expect(validate_sdp_packet(validSdp, sizeof(validSdp), &sdpRec) &&
+		       sdpRec.valid && sdpRec.packetType == kSdpTypeDpVsc && sdpRec.payloadLen == 32u &&
+		       sdpRec.bytes[4] == 0xAAu,
+		       "validate_sdp_packet accepts bounded 36-byte DP VSC SDP");
+
+		uint8_t hdrSdp[30] {};
+		hdrSdp[0] = 0x00u; hdrSdp[1] = kSdpTypeHdrDrm; hdrSdp[2] = 0x01u; hdrSdp[3] = 26u;
+		expect(validate_sdp_packet(hdrSdp, sizeof(hdrSdp), &sdpRec) &&
+		       sdpRec.valid && sdpRec.packetType == kSdpTypeHdrDrm && sdpRec.payloadLen == 26u,
+		       "validate_sdp_packet accepts compact 30-byte HDR DRM SDP");
+
+		uint8_t badTypeSdp[16] { 0x00u, 0xFEu, 0x01u, 0x02u };
+		uint8_t zeroHdrSdp[16] {};
+		uint8_t bigSdp[40] { 0x00u, kSdpTypeAvi, 0x02u, 0x0Du };
+		expect(!validate_sdp_packet(nullptr, 36u, &sdpRec) &&
+		       !validate_sdp_packet(validSdp, 3u, &sdpRec) &&
+		       !validate_sdp_packet(bigSdp, sizeof(bigSdp), &sdpRec) &&
+		       !validate_sdp_packet(badTypeSdp, sizeof(badTypeSdp), &sdpRec) &&
+		       !validate_sdp_packet(zeroHdrSdp, sizeof(zeroHdrSdp), &sdpRec),
+		       "validate_sdp_packet rejects null, undersized, oversized, unknown-type, and zero-header SDPs");
+
+		const uint64_t dsdpEncoded = encode_dsdp_attr_value(true, kSdpTypeDpVsc, 7u);
+		expect((dsdpEncoded & 1ull) == 1ull && ((dsdpEncoded >> 8u) & 0xFFull) == kSdpTypeDpVsc &&
+		       ((dsdpEncoded >> 16u) & 0xFFFFull) == 7ull,
+		       "encode_dsdp_attr_value packs valid, type, and ingest count");
+
+		// Additive 'vrrs', 'fsrt', 'txni', 'tgst', and triage formatter.
+		expect_u("encode_vrrs_state reports 0 when VRR unsupported",
+		         static_cast<uint32_t>(encode_vrrs_state(true, true, false, true, true, false)), 0u);
+		expect_u("encode_vrrs_state encodes supported|osEnabled|active without FAMS2",
+		         static_cast<uint32_t>(encode_vrrs_state(true, true, true, true, true, false)),
+		         kVrrsBitSupported | kVrrsBitOsEnabled | kVrrsBitActive);
+		expect_u("encode_vrrs_state exposes FAMS2 diagnostic bit cleanly",
+		         static_cast<uint32_t>(encode_vrrs_state(true, true, true, false, false, true)),
+		         kVrrsBitSupported | kVrrsBitFams2Armed);
+
+		const uint64_t fsrt = encode_fsrt_rate_info(48u, 160u, 160u, true);
+		expect(fsrt_min_hz(fsrt) == 48u && fsrt_max_hz(fsrt) == 160u &&
+		       fsrt_nominal_hz(fsrt) == 160u && fsrt_active(fsrt),
+		       "encode_fsrt_rate_info round-trips min/max/nominal/active");
+		expect(!fsrt_active(encode_fsrt_rate_info(48u, 144u, 60u, false)),
+		       "encode_fsrt_rate_info clears active bit when VRR inactive");
+
+		const uint64_t txni = encode_txni_info(1u, 1u, true, false, true, true, false, true, true, true, 42ull);
+		expect((txni & 0xFu) == 1u && ((txni >> 4u) & 0xFu) == 1u &&
+		       ((txni >> 8u) & 0xFFu) == (0x01u | 0x04u | 0x08u | 0x20u | 0x40u | 0x80u) &&
+		       ((txni >> 16u) & 0xFFFFu) == 42u,
+		       "encode_txni_info encodes otg, depth, status flags, and mode generation");
+
+		PrimaryFbTriageData td {};
+		td.gpuIndex = 0u;
+		td.activeOtg = 2u;
+		td.powerState = 2u;
+		td.wsaaState = 0x11u;
+		td.currentMode = 0x80003001u;
+		td.currentDepth = 1;
+		td.flags = kTriageFlagConnected | kTriageFlagHdrActive | kTriageFlagDscOn | kTriageFlagPipeArmed;
+		td.vblCount = 12345ull;
+		td.modeGeneration = 9ull;
+		const uint64_t tgstWord = encode_triage_state_word(td);
+		expect((tgstWord & 0xFu) == 2u && ((tgstWord >> 4u) & 0x3u) == 2u &&
+		       ((tgstWord >> 6u) & 0x1Fu) == 0x11u &&
+		       ((tgstWord >> 16u) & 0xFFFFu) == td.flags,
+		       "encode_triage_state_word encodes otg, powerState, wsaaState, and flags");
+
+		char triageBuf[128] {};
+		const size_t tLen = format_triage_summary(td, triageBuf, sizeof(triageBuf));
+		expect(tLen > 0u && tLen < sizeof(triageBuf) &&
+		       std::strstr(triageBuf, "otg=2") != nullptr &&
+		       std::strstr(triageBuf, "mode=0x80003001") != nullptr &&
+		       std::strstr(triageBuf, "vbl=12345") != nullptr,
+		       "format_triage_summary formats bounded diagnostic string");
+		char tinyBuf[12] {};
+		const size_t tinyLen = format_triage_summary(td, tinyBuf, sizeof(tinyBuf));
+		expect(tinyLen == 11u && tinyBuf[11] == '\0',
+		       "format_triage_summary truncates safely with NUL termination on tiny buffers");
+
+		// CLUT direct-color no-op and gamma armed+HDR10 no-op.
+		expect(clut_should_noop_direct_color(32u, 0) && clut_should_noop_direct_color(32u, 1) &&
+		       !clut_should_noop_direct_color(8u, 2),
+		       "clut_should_noop_direct_color returns true on 32-bit direct-color modes");
+		expect(gamma_should_noop_success(true, 0x11u, true) &&
+		       !gamma_should_noop_success(false, 0x11u, true) &&
+		       gamma_should_noop_success(false, 0x12u, false),
+		       "gamma_should_noop_success handles armed+HDR10 and WSAA Defer cleanly");
+
+		// Explicit invariant checks: hdr10_preconditions_met stays depth 0/1,
+		// and 4K@160Hz DSC HDR10 validates cleanly without Native/Default flags.
+		rdna4edidmodes::CtaColorCaps ctaHdr10 { true, 0x05u, 0x01u, 0x60u, 0x60u, 0x04u };
+		expect(hdr10_preconditions_met(true, ctaHdr10, 10u, 0, true) &&
+		       hdr10_preconditions_met(true, ctaHdr10, 10u, 1, true) &&
+		       !hdr10_preconditions_met(true, ctaHdr10, 10u, 2, true),
+		       "hdr10_preconditions_met preserves depth 0/1 invariant");
+
+		const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u);
+		DetailedTimingValidationCaps dsc160Caps {};
+		dsc160Caps.maxPixelClockHz        = 2720000000ULL;
+		dsc160Caps.maxApertureBytes       = kMaxFullBarConsoleApertureBytes;
+		dsc160Caps.consoleWidth           = 3840u;
+		dsc160Caps.consoleHeight          = 2160u;
+		dsc160Caps.consoleRowBytes        = 3840u * 4u;
+		dsc160Caps.supportedPixelEncoding = 0x0001u;
+		dsc160Caps.supportedBpc           = 0x0002u | 0x0004u;
+		dsc160Caps.supportedColorimetry   = kRangeColorimetrySdrBase | 0x0100u;
+		dsc160Caps.supportedDynamicRange  = 0x0001u | 0x0002u;
+		dsc160Caps.allow30Bit             = true;
+		dsc160Caps.dscSupported           = true;
+		dsc160Caps.allowScaledModes       = true;
+		DetailedTimingCandidate c4k160Hdr {};
+		c4k160Hdr.modeId                = 0x80003160u;
+		c4k160Hdr.pixelClockHz          = t4k160.pixelClockHz;
+		c4k160Hdr.hActive               = t4k160.width;
+		c4k160Hdr.hBlank                = t4k160.hBlank;
+		c4k160Hdr.hSyncOffset           = t4k160.hSyncOffset;
+		c4k160Hdr.hSyncWidth            = t4k160.hSyncWidth;
+		c4k160Hdr.vActive               = t4k160.height;
+		c4k160Hdr.vBlank                = t4k160.vBlank;
+		c4k160Hdr.vSyncOffset           = t4k160.vSyncOffset;
+		c4k160Hdr.vSyncWidth            = t4k160.vSyncWidth;
+		c4k160Hdr.pixelEncoding         = 0x0001u;
+		c4k160Hdr.bitsPerColorComponent = 0x0004u;
+		c4k160Hdr.colorimetry           = 0x0100u;
+		c4k160Hdr.dynamicRange          = 0x0002u;
+		InstalledMode im160Hdr {};
+		ModeTable tbl160 {};
+		buildModeTable(nullptr, 0u, 3840u, 2160u, 3840u * 4u, &tbl160, 2720000000ULL,
+		               false, false, true, kMaxFullBarConsoleApertureBytes);
+		ModeInfoSummary mi160Hdr {};
+		expect(validateDetailedTimingCandidate(c4k160Hdr, dsc160Caps, &im160Hdr) &&
+		       im160Hdr.isHdr10() && upsertInstalledMode(tbl160, im160Hdr) &&
+		       modeInfoForId(tbl160, static_cast<int32_t>(im160Hdr.modeId), &mi160Hdr, true) &&
+		       (mi160Hdr.flags & 0x02000000u) == 0u && (mi160Hdr.flags & 0x4u) == 0u,
+		       "4K@160Hz DSC HDR10 remains valid and selectable without Native/Default flags");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

@@ -633,6 +633,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
             bootDisp->release();
         }
     }
+    refreshPmBootPropertiesUnlocked(/*publishBootHandoff=*/true);
     // Arm the hardware cursor slot BEFORE super::start() so IOGraphicsFamily / WindowServer
     // see kIOHardwareCursorAttribute == 1 on initial probe (never falling back to SW cursor).
     (void)initCursorSlot(earlyDrv);
@@ -676,14 +677,17 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
     }
 
     if (GarnetDriver *drv = retainOwnerDriver()) {
-        if (fFbLock) {
+        const bool mmioOk = drv->mmioAccessibleForShutdown();
+        if (mmioOk && fFbLock) {
             IOLockLock(fFbLock);
             teardownAudioAndVrrLocked(drv, "stop");
             IOLockUnlock(fFbLock);
         }
         rdna4dcn::audioCancelPropertyNotify(this);
-        syncHardwareVbl(false, drv);
-        syncHardwareHpd(false, drv);
+        if (mmioOk) {
+            syncHardwareVbl(false, drv);
+            syncHardwareHpd(false, drv);
+        }
         drv->release();
     }
 
@@ -896,7 +900,19 @@ void AMDGarnetPrimaryFramebuffer::resetWsaaDeferStateLocked() {
     fWsaaTransactional        = false;
     fWsaaDeferredModePending  = false;
     fWsaaDeferredGammaPending = false;
+    fWsaaDeferEnterNs         = 0ull;
     setWsaaDeferAtomic(false);
+}
+
+void AMDGarnetPrimaryFramebuffer::enforceWsaaDeferWatchdogLocked() {
+    if (!rdna4fbprimary::wsaa_state_is_defer(fWsaaState)) return;
+    const uint64_t nowNs = fb_now_ns();
+    if (rdna4fbprimary::wsaa_defer_expired(true, fWsaaDeferEnterNs, nowNs)) {
+        const uint64_t elapsedMs = (nowNs - fWsaaDeferEnterNs) / 1000000ull;
+        resetWsaaDeferStateLocked();
+        RDNA4LOG("primary-fb: WSAA defer hold watchdog auto-exited after %llu ms",
+                 static_cast<unsigned long long>(elapsedMs));
+    }
 }
 
 void AMDGarnetPrimaryFramebuffer::rollbackStagedWsaaStateLocked(rdna4_agdc_port_state *outAgdc) {
@@ -1611,6 +1627,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
 
     // Native WSAA transactional Defer coalescing (states 2..4): validate and stage software
     // mode/depth/HDR/VRR/rotation without touching DCN hardware; commit once on Defer exit (<= 1).
+    enforceWsaaDeferWatchdogLocked();
     if (!fromWsaaFlush && rdna4fbprimary::wsaa_state_is_defer(fWsaaState)) {
         const bool swTransformChanged = (targetTransform != fTransform);
         fCurrentMode    = displayMode;
@@ -2438,6 +2455,121 @@ IOItemCount AMDGarnetPrimaryFramebuffer::getConnectionCount(void) {
     return 1u;
 }
 
+IOReturn AMDGarnetPrimaryFramebuffer::handlePowerStateTransitionUnlocked(IOSelect attribute,
+                                                                         uintptr_t value) {
+    const uint32_t next = (static_cast<uint32_t>(value) > 2u) ? 2u : static_cast<uint32_t>(value);
+    const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+    const bool hwAllowed = rdna4fbprimary::dpms_hw_allowed(
+        stopping,
+        __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u,
+        garnet_primary_fb_transitions_blocked(),
+        true);
+    IOLockLock(fFbLock);
+    const uint32_t prev = fPowerState;
+    const auto evPlan = rdna4fbprimary::plan_fb_power_events(prev, next);
+    rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
+    if (rdna4fbprimary::wsaa_defer_should_clear_on_power_attr(attribute, static_cast<uint64_t>(value))) {
+        resetWsaaDeferStateLocked();
+    }
+    IOLockUnlock(fFbLock);
+    // IOFramebuffer::handleEvent() updates IOGraphicsFamily/IOAcceleratorFamily2 software
+    // state on IOGraphicsWorkLoop and must not be gated on hwAllowed/fSystemSleeping.
+    if (!stopping) {
+        if (evPlan.preWillPowerOff) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOff, nullptr);
+        if (evPlan.preWillSleep)    (void)fbParentHandleEvent(this, kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
+        if (evPlan.preWillPowerOn)  (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOn, nullptr);
+    }
+
+    IOLockLock(fFbLock);
+    const bool wasBlank = fDpmsBlanked;
+    fPowerState = next;
+    __atomic_store_n(&fPowerStateAtomic, next, __ATOMIC_RELEASE);
+    const bool blank = !rdna4dpms::should_be_on(fPowerState, fConnPower);
+    bool dpmsColdWoke = false;
+    bool dpmsColdHdrActive = false;
+    IOReturn rc = kIOReturnSuccess;
+    if (hwAllowed) {
+        rc = applyDpmsLocked(blank, &dpmsColdWoke, &dpmsColdHdrActive);
+    } else {
+        fDpmsBlanked = blank;
+        __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
+        if (!blank) clearCursorDpmsSuspended(/*invalidateVram=*/false);
+    }
+    IOLockUnlock(fFbLock);
+    if (hwAllowed) {
+        if (!blank && wasBlank && rc == kIOReturnSuccess) {
+            garnet::dcn::sharedDisplayHdcpController().onDpmsWake(0u);
+            publishHdcpStateProperty();
+        } else if (blank) {
+            publishHdcpStateProperty();
+        }
+        if (dpmsColdWoke) {
+            GarnetDriver *drv = retainOwnerDriver();
+            finishColdWakeUnlocked(drv, dpmsColdHdrActive);
+            if (drv) drv->release();
+        }
+        if (!blank && wasBlank && rc == kIOReturnSuccess) {
+            syncGammaForDisplayTransition(false);
+            if (GarnetDriver *drv = retainOwnerDriver()) {
+                rdna4dcn::autoSecondaryOnPrimaryDpmsUnblank(drv);
+                drv->release();
+            }
+        }
+        // A wake that failed stays blanked: keep delivering VBL to DisplayPipe until the retry.
+        scheduleVblTimerIfEnabled(/*beginBlankDrain=*/(blank && !wasBlank) ||
+                                  (!blank && rc != kIOReturnSuccess));
+        syncWakeRetry();
+        syncUclkWatchdog();
+        syncHdrExitTimer();
+    }
+    if (!stopping) {
+        if (evPlan.postDidPowerOff) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOff, nullptr);
+        if (evPlan.postDidWake)     (void)fbParentHandleEvent(this, kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
+        if (evPlan.postDidPowerOn)  (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
+    }
+    return rc;
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::handleSystemPowerAttrUnlocked(uintptr_t value) {
+    IOLockLock(fFbLock);
+    rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', kIOSystemPowerAttribute, static_cast<uint64_t>(value));
+    const auto act = rdna4fbprimary::classify_system_power_attr(static_cast<uint64_t>(value));
+    if (act == rdna4fbprimary::SystemPowerAttrAction::ShutdownQuiesce ||
+        act == rdna4fbprimary::SystemPowerAttrAction::SleepQuiesce) {
+        fSystemPowerState = 0u;
+        resetWsaaDeferStateLocked();
+    } else if (act == rdna4fbprimary::SystemPowerAttrAction::WakeResume) {
+        fSystemPowerState = 1u;
+        if (rdna4fbprimary::wsaa_state_is_defer(fWsaaState)) {
+            resetWsaaDeferStateLocked();
+        }
+    }
+    IOLockUnlock(fFbLock);
+
+    if (act == rdna4fbprimary::SystemPowerAttrAction::ShutdownQuiesce) {
+        onSystemShutdown(nullptr, static_cast<uint32_t>(value));
+        return kIOReturnSuccess;
+    }
+    if (act == rdna4fbprimary::SystemPowerAttrAction::SleepQuiesce) {
+        return kIOReturnSuccess;
+    }
+    if (act == rdna4fbprimary::SystemPowerAttrAction::WakeResume) {
+        refreshPmBootPropertiesUnlocked(/*publishBootHandoff=*/false);
+        return kIOReturnSuccess;
+    }
+    return fbSuperSetAttribute(this, kIOSystemPowerAttribute, value);
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::ingestSecondaryDataPacketLocked(const uint8_t *raw, size_t len) {
+    rdna4fbprimary::SdpPacketRecord rec {};
+    if (!rdna4fbprimary::validate_sdp_packet(raw, len, &rec)) {
+        return kIOReturnBadArgument;
+    }
+    fLastSdp = rec;
+    ++fSdpIngestCount;
+    return kIOReturnSuccess;
+}
+
 IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
     if (!fFbLock) return kIOReturnNotReady;
     if (const char *gammaKey = gammaScalePropertyKey(attribute)) {
@@ -2445,74 +2577,20 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
                    ? kIOReturnSuccess
                    : kIOReturnNotWritable;
     }
+    if (attribute == kIOPowerStateAttribute) {
+        return handlePowerStateTransitionUnlocked(attribute, value);
+    }
     if (attribute == kIOPowerAttribute) {
-        const uint32_t next = (static_cast<uint32_t>(value) > 2u) ? 2u : static_cast<uint32_t>(value);
-        const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
-        const bool hwAllowed = rdna4fbprimary::dpms_hw_allowed(
-            stopping,
-            __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u,
-            garnet_primary_fb_transitions_blocked(),
-            true);
-        IOLockLock(fFbLock);
-        const uint32_t prev = fPowerState;
-        const auto evPlan = rdna4fbprimary::plan_fb_power_events(prev, next);
-        rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
-        IOLockUnlock(fFbLock);
-        // IOFramebuffer::handleEvent() updates IOGraphicsFamily/IOAcceleratorFamily2 software
-        // state on IOGraphicsWorkLoop and must not be gated on hwAllowed/fSystemSleeping.
-        if (!stopping) {
-            if (evPlan.preWillPowerOff) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOff, nullptr);
-            if (evPlan.preWillSleep)    (void)fbParentHandleEvent(this, kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
-            if (evPlan.preWillPowerOn)  (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOn, nullptr);
+        // Preserve IOFramebuffer::setAttribute('powr') base forwarding for IODisplay DPMS;
+        // fall back to direct DPMS transition only if base returns kIOReturnUnsupported.
+        const IOReturn baseRc = fbSuperSetAttribute(this, attribute, value);
+        if (baseRc != kIOReturnUnsupported) {
+            return baseRc;
         }
-
-        IOLockLock(fFbLock);
-        const bool wasBlank = fDpmsBlanked;
-        fPowerState = next;
-        const bool blank = !rdna4dpms::should_be_on(fPowerState, fConnPower);
-        bool dpmsColdWoke = false;
-        bool dpmsColdHdrActive = false;
-        IOReturn rc = kIOReturnSuccess;
-        if (hwAllowed) {
-            rc = applyDpmsLocked(blank, &dpmsColdWoke, &dpmsColdHdrActive);
-        } else {
-            fDpmsBlanked = blank;
-            __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
-            if (!blank) clearCursorDpmsSuspended(/*invalidateVram=*/false);
-        }
-        IOLockUnlock(fFbLock);
-        if (hwAllowed) {
-            if (!blank && wasBlank && rc == kIOReturnSuccess) {
-                garnet::dcn::sharedDisplayHdcpController().onDpmsWake(0u);
-                publishHdcpStateProperty();
-            } else if (blank) {
-                publishHdcpStateProperty();
-            }
-            if (dpmsColdWoke) {
-                GarnetDriver *drv = retainOwnerDriver();
-                finishColdWakeUnlocked(drv, dpmsColdHdrActive);
-                if (drv) drv->release();
-            }
-            if (!blank && wasBlank && rc == kIOReturnSuccess) {
-                syncGammaForDisplayTransition(false);
-                if (GarnetDriver *drv = retainOwnerDriver()) {
-                    rdna4dcn::autoSecondaryOnPrimaryDpmsUnblank(drv);
-                    drv->release();
-                }
-            }
-            // A wake that failed stays blanked: keep delivering VBL to DisplayPipe until the retry.
-            scheduleVblTimerIfEnabled(/*beginBlankDrain=*/(blank && !wasBlank) ||
-                                      (!blank && rc != kIOReturnSuccess));
-            syncWakeRetry();
-            syncUclkWatchdog();
-            syncHdrExitTimer();
-        }
-        if (!stopping) {
-            if (evPlan.postDidPowerOff) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOff, nullptr);
-            if (evPlan.postDidWake)     (void)fbParentHandleEvent(this, kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
-            if (evPlan.postDidPowerOn)  (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
-        }
-        return rc;
+        return handlePowerStateTransitionUnlocked(attribute, value);
+    }
+    if (attribute == kIOSystemPowerAttribute) {
+        return handleSystemPowerAttrUnlocked(value);
     }
     if (attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcp ||
         attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcpState) {
@@ -2525,6 +2603,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
     if (attribute == rdna4fbprimary::kFbAttrWsrv || attribute == rdna4fbprimary::kFbAttrWsaa) {
+        enforceWsaaDeferWatchdogLocked();
         const auto wsaaAct = rdna4fbprimary::classify_wsaa_transition(
             fWsaaState, static_cast<uint64_t>(value));
         if (wsaaAct == rdna4fbprimary::WsaaTransitionAction::Invalid) {
@@ -2555,6 +2634,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
             fWsaaTransactional = nextTransactional;
             fWsaaDeferredModePending = false;
             fWsaaDeferredGammaPending = false;
+            fWsaaDeferEnterNs = 0ull;
             setWsaaDeferAtomic(false);
             const bool doCursorFlush = !dpmsBlanked && !blocked;
             IOLockUnlock(fFbLock);
@@ -2599,6 +2679,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
                 fWsaaState = nextState;
                 fWsaaTransactional = nextTransactional;
                 fWsaaDeferredGammaPending = false;
+                fWsaaDeferEnterNs = 0ull;
                 setWsaaDeferAtomic(false);
                 IOLockUnlock(fFbLock);
                 return kIOReturnSuccess;
@@ -2630,6 +2711,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
                     fWsaaDeferredModePending = false;
                     replayGamma = fWsaaDeferredGammaPending && !fHdrActive && !fDpmsBlanked && !nowBlocked;
                     fWsaaDeferredGammaPending = false;
+                    fWsaaDeferEnterNs = 0ull;
                     setWsaaDeferAtomic(false);
                     doCursorFlush = !fDpmsBlanked && !nowBlocked;
                 } else {
@@ -2640,6 +2722,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
                     fWsaaTransactional = nextTransactional;
                     fWsaaDeferredModePending = false;
                     fWsaaDeferredGammaPending = false;
+                    fWsaaDeferEnterNs = 0ull;
                     setWsaaDeferAtomic(false);
                     doCursorFlush = !fDpmsBlanked && !nowBlocked;
                 }
@@ -2659,6 +2742,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
             fWsaaTransactional = nextTransactional;
             const bool replayGamma = fWsaaDeferredGammaPending && !fHdrActive;
             fWsaaDeferredGammaPending = false;
+            fWsaaDeferEnterNs = 0ull;
             setWsaaDeferAtomic(false);
             IOLockUnlock(fFbLock);
 
@@ -2672,13 +2756,22 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         // EnterDefer / ActiveOnly / NoChange (unblocked, not stopping).
         fWsaaState = nextState;
         fWsaaTransactional = nextTransactional;
-        setWsaaDeferAtomic(rdna4fbprimary::wsaa_state_is_defer(fWsaaState));
+        const bool deferNow = rdna4fbprimary::wsaa_state_is_defer(fWsaaState);
+        if (deferNow) {
+            if (fWsaaDeferEnterNs == 0ull) {
+                const uint64_t nowNs = fb_now_ns();
+                fWsaaDeferEnterNs = (nowNs != 0ull) ? nowNs : 1ull;
+            }
+        } else {
+            fWsaaDeferEnterNs = 0ull;
+        }
+        setWsaaDeferAtomic(deferNow);
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }
     IOLockUnlock(fFbLock);
 
-    if (attribute == kIOFBVariableRefreshRate) {
+    if (attribute == kIOFBVariableRefreshRate || attribute == rdna4fbprimary::kFbAttrVrrState) {
         GarnetDriver *drv = retainOwnerDriver();
         bool wantVrr = false;
         bool needWatchdog = false;
@@ -2692,6 +2785,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         if (drv) drv->release();
         if (needWatchdog) syncUclkWatchdog();
         return rc;
+    }
+
+    if (attribute == rdna4fbprimary::kFbAttrDsdp) {
+        // Never dereference unvalidated scalar pointers from setAttribute; value == 0 clears cached SDP.
+        if (value != 0u) return kIOReturnUnsupported;
+        IOLockLock(fFbLock);
+        fLastSdp = rdna4fbprimary::SdpPacketRecord {};
+        IOLockUnlock(fFbLock);
+        return kIOReturnSuccess;
     }
 
     if (attribute == rdna4fbprimary::kFbAttrTransform) {
@@ -2792,8 +2894,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t
     }
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'G', attribute, 0ull);
-    if (attribute == kIOPowerAttribute) {
+    if (attribute == kIOPowerAttribute || attribute == kIOPowerStateAttribute) {
         if (value) *value = fPowerState;
+        IOLockUnlock(fFbLock);
+        return kIOReturnSuccess;
+    }
+    if (attribute == kIOSystemPowerAttribute) {
+        if (value) *value = fSystemPowerState;
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }
@@ -2803,6 +2910,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t
         return kIOReturnSuccess;
     }
     if (attribute == rdna4fbprimary::kFbAttrWsrv || attribute == rdna4fbprimary::kFbAttrWsaa) {
+        enforceWsaaDeferWatchdogLocked();
         if (value) *value = static_cast<uintptr_t>(fWsaaState);
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
@@ -2814,6 +2922,55 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t
         IOLockUnlock(fFbLock);
         if (!ok) return kIOReturnUnsupported;
         if (value) *value = static_cast<uintptr_t>(vrrVal);
+        return kIOReturnSuccess;
+    }
+    if (attribute == rdna4fbprimary::kFbAttrVrrState) {
+        const bool ok = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
+        const uint64_t vrrsVal = rdna4fbprimary::encode_vrrs_state(
+            fVrr.gateEnabled, fVrr.caps.valid, fVrr.caps.supported,
+            fVrr.osEnabled, fVrr.active, __atomic_load_n(&fFams2Live, __ATOMIC_ACQUIRE) != 0u);
+        IOLockUnlock(fFbLock);
+        if (!ok) return kIOReturnUnsupported;
+        if (value) *value = static_cast<uintptr_t>(vrrsVal);
+        return kIOReturnSuccess;
+    }
+    if (attribute == rdna4fbprimary::kFbAttrFsRate) {
+        const bool ok = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
+        uint32_t nominalHz = fVrr.caps.vMaxHz;
+        rdna4edidmodes::DetailedTiming curTiming {};
+        if (rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming)) {
+            nominalHz = (curTiming.refreshMilliHz() + 500u) / 1000u;
+        }
+        const uint64_t fsrtVal = rdna4fbprimary::encode_fsrt_rate_info(
+            fVrr.caps.vMinHz, fVrr.caps.vMaxHz, nominalHz, fVrr.active);
+        IOLockUnlock(fFbLock);
+        if (!ok) return kIOReturnUnsupported;
+        if (value) *value = static_cast<uintptr_t>(fsrtVal);
+        return kIOReturnSuccess;
+    }
+    if (attribute == rdna4fbprimary::kFbAttrTxInfo) {
+        const uint64_t txniVal = rdna4fbprimary::encode_txni_info(
+            activeOtg(), static_cast<uint32_t>(fCurrentDepth),
+            fDisplayConnected, fDpmsBlanked,
+            rdna4fbprimary::wsaa_state_is_defer(fWsaaState),
+            fHdrActive, fVrr.active, fDscOn, fOdmCombined,
+            rdna4disp_is_armed(), fModeGeneration);
+        IOLockUnlock(fFbLock);
+        if (value) *value = static_cast<uintptr_t>(txniVal);
+        return kIOReturnSuccess;
+    }
+    if (attribute == rdna4fbprimary::kFbAttrDsdp) {
+        const uint64_t dsdpVal = rdna4fbprimary::encode_dsdp_attr_value(
+            fLastSdp.valid, fLastSdp.packetType, fSdpIngestCount);
+        IOLockUnlock(fFbLock);
+        if (value) *value = static_cast<uintptr_t>(dsdpVal);
+        return kIOReturnSuccess;
+    }
+    if (attribute == rdna4fbprimary::kFbAttrTriageState) {
+        IOLockUnlock(fFbLock);
+        rdna4fbprimary::PrimaryFbTriageData td {};
+        if (!getTriageData(&td, nullptr, 0u)) return kIOReturnNotReady;
+        if (value) *value = static_cast<uintptr_t>(rdna4fbprimary::encode_triage_state_word(td));
         return kIOReturnSuccess;
     }
     if (attribute == rdna4fbprimary::kFbAttrTransform) {
@@ -2828,6 +2985,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t
         attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcpState) {
         IOLockUnlock(fFbLock);
         return handleHdcpGetAttrUnlocked(attribute, value);
+    }
+    if (attribute == rdna4fbprimary::kFbAttrHdcpStatus) {
+        IOLockUnlock(fFbLock);
+        return handleHdcpGetAttrUnlocked(garnet::dcn::hdcp_hw::kAttrLimitHdcpState, value);
     }
     IOLockUnlock(fFbLock);
     return fbSuperGetAttribute(this, attribute, value);
@@ -2914,7 +3075,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
     }
     IOLockUnlock(fFbLock);
 
-    if (attribute == kIOFBVariableRefreshRate) {
+    if (attribute == kIOFBVariableRefreshRate || attribute == rdna4fbprimary::kFbAttrVrrState) {
         GarnetDriver *drv = retainOwnerDriver();
         bool wantVrr = false;
         bool needWatchdog = false;
@@ -2928,6 +3089,16 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
         if (drv) drv->release();
         if (needWatchdog) syncUclkWatchdog();
         return rc;
+    }
+
+    if (attribute == rdna4fbprimary::kFbAttrDsdp) {
+        // Never dereference unvalidated scalar pointers from setAttributeForConnection;
+        // value == 0 clears staged SDP state and callers pass validated bytes via setProperties("Garnet,SdpPacket").
+        if (value != 0u) return kIOReturnUnsupported;
+        IOLockLock(fFbLock);
+        fLastSdp = rdna4fbprimary::SdpPacketRecord {};
+        IOLockUnlock(fFbLock);
+        return kIOReturnSuccess;
     }
 
     if (attribute == rdna4fbprimary::kFbAttrTransform) {
@@ -3080,6 +3251,48 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectI
         if (value) *value = static_cast<uintptr_t>(vrrVal);
         return kIOReturnSuccess;
     }
+    if (attribute == rdna4fbprimary::kFbAttrVrrState) {
+        const bool ok = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
+        const uint64_t vrrsVal = rdna4fbprimary::encode_vrrs_state(
+            fVrr.gateEnabled, fVrr.caps.valid, fVrr.caps.supported,
+            fVrr.osEnabled, fVrr.active, __atomic_load_n(&fFams2Live, __ATOMIC_ACQUIRE) != 0u);
+        IOLockUnlock(fFbLock);
+        if (!ok) return kIOReturnUnsupported;
+        if (value) *value = static_cast<uintptr_t>(vrrsVal);
+        return kIOReturnSuccess;
+    }
+    if (attribute == rdna4fbprimary::kFbAttrFsRate) {
+        const bool ok = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
+        uint32_t nominalHz = fVrr.caps.vMaxHz;
+        rdna4edidmodes::DetailedTiming curTiming {};
+        if (rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming)) {
+            nominalHz = (curTiming.refreshMilliHz() + 500u) / 1000u;
+        }
+        const uint64_t fsrtVal = rdna4fbprimary::encode_fsrt_rate_info(
+            fVrr.caps.vMinHz, fVrr.caps.vMaxHz, nominalHz, fVrr.active);
+        IOLockUnlock(fFbLock);
+        if (!ok) return kIOReturnUnsupported;
+        if (value) *value = static_cast<uintptr_t>(fsrtVal);
+        return kIOReturnSuccess;
+    }
+    if (attribute == rdna4fbprimary::kFbAttrTxInfo) {
+        const uint64_t txniVal = rdna4fbprimary::encode_txni_info(
+            activeOtg(), static_cast<uint32_t>(fCurrentDepth),
+            fDisplayConnected, fDpmsBlanked,
+            rdna4fbprimary::wsaa_state_is_defer(fWsaaState),
+            fHdrActive, fVrr.active, fDscOn, fOdmCombined,
+            rdna4disp_is_armed(), fModeGeneration);
+        IOLockUnlock(fFbLock);
+        if (value) *value = static_cast<uintptr_t>(txniVal);
+        return kIOReturnSuccess;
+    }
+    if (attribute == rdna4fbprimary::kFbAttrDsdp) {
+        const uint64_t dsdpVal = rdna4fbprimary::encode_dsdp_attr_value(
+            fLastSdp.valid, fLastSdp.packetType, fSdpIngestCount);
+        IOLockUnlock(fFbLock);
+        if (value) *value = static_cast<uintptr_t>(dsdpVal);
+        return kIOReturnSuccess;
+    }
     if (attribute == rdna4fbprimary::kFbAttrTransform) {
         const bool ok = fRotateAllowed && desktopMetalBackedLocked();
         const uint32_t curRot = fTransform;
@@ -3092,6 +3305,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectI
         attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcpState) {
         IOLockUnlock(fFbLock);
         return handleHdcpGetAttrUnlocked(attribute, value);
+    }
+    if (attribute == rdna4fbprimary::kFbAttrHdcpStatus) {
+        IOLockUnlock(fFbLock);
+        return handleHdcpGetAttrUnlocked(garnet::dcn::hdcp_hw::kAttrLimitHdcpState, value);
     }
     IOLockUnlock(fFbLock);
     return fbSuperGetAttributeForConnection(this, connectIndex, attribute, value);
@@ -3145,11 +3362,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::setGammaTable(UInt32 channelCount, UInt32 
     bool hdrActive = false;
     uint32_t wsaaState = 0u;
     IOLockLock(fFbLock);
+    enforceWsaaDeferWatchdogLocked();
     rdna4fbprimary::fbTelemetryRecordGamma(fTelem, channelCount, dataCount, dataWidth, syncToVBL, first, last);
     gammaPipeCount = activeGammaPipes(gammaPipes);
     hdrActive = fHdrActive;
     wsaaState = fWsaaState;
-    const bool deferGamma = rdna4fbprimary::gamma_should_noop_success(hdrActive, wsaaState);
+    const bool pipeArmed = rdna4disp_is_armed();
+    const bool deferGamma = rdna4fbprimary::gamma_should_noop_success(hdrActive, wsaaState, pipeArmed);
     if (deferGamma && rdna4fbprimary::wsaa_state_is_defer(wsaaState)) {
         fWsaaDeferredGammaPending = true;
     }
@@ -3186,6 +3405,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::setGammaTable(UInt32 channelCount, UInt32 
 IOReturn AMDGarnetPrimaryFramebuffer::setCLUTWithEntries(IOColorEntry *colors, UInt32 index,
                                                          UInt32 numEntries, IOOptionBits options) {
     if (!fFbLock) return kIOReturnNotReady;
+    IOLockLock(fFbLock);
+    const bool directColorNoop = rdna4fbprimary::clut_should_noop_direct_color(
+        fConsoleDepth, static_cast<int32_t>(fCurrentDepth));
+    IOLockUnlock(fFbLock);
+    if (directColorNoop) {
+        return kIOReturnSuccess;
+    }
     if (!colors || numEntries == 0u || numEntries > DCN41_GAMMA_CLUT_ENTRIES) {
         return kIOReturnBadArgument;
     }
@@ -3305,7 +3531,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
     OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
     OSObject *hdrObj = dict ? dict->getObject("Garnet,HdrMetaV1") : nullptr;
     OSObject *vrrObj = dict ? dict->getObject("Garnet,VrrEnabled") : nullptr;
-    if (!hdrObj && !vrrObj) return fbSuperSetProperties(this, properties);
+    OSObject *sdpObj = dict ? dict->getObject("Garnet,SdpPacket") : nullptr;
+    if (!hdrObj && !vrrObj && !sdpObj) return fbSuperSetProperties(this, properties);
     if (!fFbLock) return kIOReturnNotReady;
 
     // Require root + Administrator privilege at the IORegistry boundary.
@@ -3314,6 +3541,24 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
                                                            kIOClientPrivilegeAdministrator) ==
                           kIOReturnSuccess);
     if (!isAdmin) return kIOReturnNotPrivileged;
+
+    if (sdpObj) {
+        IOReturn sdpRc = kIOReturnBadArgument;
+        const OSData *sdpData = OSDynamicCast(OSData, sdpObj);
+        const OSBoolean *sdpBool = OSDynamicCast(OSBoolean, sdpObj);
+        IOLockLock(fFbLock);
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+            sdpRc = kIOReturnNotReady;
+        } else if (sdpBool && sdpBool->isFalse()) {
+            fLastSdp = rdna4fbprimary::SdpPacketRecord {};
+            sdpRc = kIOReturnSuccess;
+        } else if (sdpData) {
+            const uint8_t *bytes = static_cast<const uint8_t *>(sdpData->getBytesNoCopy());
+            sdpRc = ingestSecondaryDataPacketLocked(bytes, static_cast<size_t>(sdpData->getLength()));
+        }
+        IOLockUnlock(fFbLock);
+        if ((!vrrObj && !hdrObj) || sdpRc != kIOReturnSuccess) return sdpRc;
+    }
 
     if (vrrObj) {
         const OSBoolean *vb = OSDynamicCast(OSBoolean, vrrObj);
@@ -3684,6 +3929,102 @@ void garnet_primary_fb_notify_secondary_inactive(GarnetDriver *driver) {
     }
 }
 
+bool AMDGarnetPrimaryFramebuffer::getTriageData(rdna4fbprimary::PrimaryFbTriageData *outData,
+                                                char *outText, size_t outTextCap) {
+    if (!fFbLock || (!outData && (!outText || outTextCap == 0u))) return false;
+    rdna4fbprimary::PrimaryFbTriageData td {};
+    IOLockLock(fFbLock);
+    td.version         = rdna4fbprimary::kTriageDataVersion;
+    td.gpuIndex        = __atomic_load_n(&fGpuIndex, __ATOMIC_ACQUIRE);
+    td.activeOtg       = activeOtg();
+    td.partnerPipe     = __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE);
+    td.powerState      = fPowerState;
+    td.connPower       = fConnPower;
+    td.wsaaState       = fWsaaState;
+    td.currentMode     = static_cast<uint32_t>(fCurrentMode);
+    td.currentDepth    = static_cast<int32_t>(fCurrentDepth);
+    td.transform       = fTransform;
+    td.vblPeriodUs     = __atomic_load_n(&fVblPeriodUs, __ATOMIC_ACQUIRE);
+    td.activePixClkKhz = __atomic_load_n(&fActivePixClkKhz, __ATOMIC_ACQUIRE);
+    uint32_t flags = 0u;
+    if (fDisplayConnected) flags |= rdna4fbprimary::kTriageFlagConnected;
+    if (fDpmsBlanked) flags |= rdna4fbprimary::kTriageFlagDpmsBlanked;
+    if (fHdrActive) flags |= rdna4fbprimary::kTriageFlagHdrActive;
+    if (fVrr.active) flags |= rdna4fbprimary::kTriageFlagVrrActive;
+    if (fDscOn) flags |= rdna4fbprimary::kTriageFlagDscOn;
+    if (fOdmCombined) flags |= rdna4fbprimary::kTriageFlagOdmCombined;
+    if (__atomic_load_n(&fFams2Live, __ATOMIC_ACQUIRE) != 0u) flags |= rdna4fbprimary::kTriageFlagFams2Live;
+    if (rdna4fbprimary::wsaa_state_is_defer(fWsaaState)) flags |= rdna4fbprimary::kTriageFlagWsaaDefer;
+    if (rdna4disp_is_armed()) flags |= rdna4fbprimary::kTriageFlagPipeArmed;
+    if (fOwnsBootConsole) flags |= rdna4fbprimary::kTriageFlagBootConsole;
+    if (__atomic_load_n(&fDarkWakeAtomic, __ATOMIC_ACQUIRE) != 0u) flags |= rdna4fbprimary::kTriageFlagDarkWake;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) flags |= rdna4fbprimary::kTriageFlagStopping;
+    td.flags          = flags;
+    td.hibernateState = fPmBootState.hibernateState;
+    td.sdpCount       = fSdpIngestCount;
+    td.lastSdpType    = fLastSdp.valid ? static_cast<uint32_t>(fLastSdp.packetType) : 0u;
+    td.modeGeneration = fModeGeneration;
+    td.vblCount       = __atomic_load_n(&fVblCountAtomic, __ATOMIC_ACQUIRE);
+    td.lastVblNs      = __atomic_load_n(&fLastVblNsAtomic, __ATOMIC_ACQUIRE);
+    IOLockUnlock(fFbLock);
+
+    if (outData) *outData = td;
+    if (outText && outTextCap > 0u) {
+        (void)rdna4fbprimary::format_triage_summary(td, outText, outTextCap);
+    }
+    return true;
+}
+
+bool AMDGarnetPrimaryFramebuffer::getVrrStampInfo(rdna4fbprimary::VrrStampInfo *outInfo) {
+    if (!fFbLock || !outInfo) return false;
+    rdna4fbprimary::VrrStampInfo vi {};
+    IOLockLock(fFbLock);
+    vi.version     = rdna4fbprimary::kVrrStampInfoVersion;
+    vi.activeOtg   = activeOtg();
+    const bool sup = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
+    uint32_t flags = 0u;
+    if (sup) flags |= rdna4fbprimary::kVrrStampFlagSupported;
+    if (sup && fVrr.osEnabled) flags |= rdna4fbprimary::kVrrStampFlagOsEnabled;
+    if (sup && fVrr.active) flags |= rdna4fbprimary::kVrrStampFlagActive;
+    if (vblArmed()) flags |= rdna4fbprimary::kVrrStampFlagVblArmed;
+    vi.flags       = flags;
+    vi.minHz       = sup ? fVrr.caps.vMinHz : 0u;
+    vi.maxHz       = sup ? fVrr.caps.vMaxHz : 0u;
+    vi.nominalHz   = vi.maxHz;
+    rdna4edidmodes::DetailedTiming curTiming {};
+    if (rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming)) {
+        vi.nominalHz = (curTiming.refreshMilliHz() + 500u) / 1000u;
+    }
+    vi.vblPeriodUs    = __atomic_load_n(&fVblPeriodUs, __ATOMIC_ACQUIRE);
+    vi.vblCount       = __atomic_load_n(&fVblCountAtomic, __ATOMIC_ACQUIRE);
+    vi.lastVblNs      = __atomic_load_n(&fLastVblNsAtomic, __ATOMIC_ACQUIRE);
+    vi.modeGeneration = fModeGeneration;
+    IOLockUnlock(fFbLock);
+    *outInfo = vi;
+    return true;
+}
+
 void garnet_primary_fb_set_late_display_callback(void (*callback)(GarnetDriver *driver)) {
     __atomic_store_n(&gLateDisplayCallback, callback, __ATOMIC_RELEASE);
+}
+
+bool garnet_primary_fb_get_triage_data(GarnetDriver *driver,
+                                       rdna4fbprimary::PrimaryFbTriageData *outData,
+                                       char *outText, size_t outTextCap) {
+    AMDGarnetPrimaryFramebuffer *fb =
+        driver ? retain_primary_fb_for_driver(driver) : retain_primary_fb();
+    if (!fb) return false;
+    const bool ok = fb->getTriageData(outData, outText, outTextCap);
+    fb->release();
+    return ok;
+}
+
+bool garnet_primary_fb_vrr_stamp_info(GarnetDriver *driver,
+                                      rdna4fbprimary::VrrStampInfo *outInfo) {
+    AMDGarnetPrimaryFramebuffer *fb =
+        driver ? retain_primary_fb_for_driver(driver) : retain_primary_fb();
+    if (!fb) return false;
+    const bool ok = fb->getVrrStampInfo(outInfo);
+    fb->release();
+    return ok;
 }
