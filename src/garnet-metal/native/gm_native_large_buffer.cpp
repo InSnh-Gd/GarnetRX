@@ -5,6 +5,7 @@
  * gm_native_large_buffer.cpp - see the header.
  */
 #include "gm_native_large_buffer.h"
+#include "gm_native_mem.h"
 
 #ifdef HAVE_AMDGPU_DARWIN
 #if __has_include("garnet_mesa_abi_flags.h")
@@ -64,7 +65,8 @@ bool alloc_large_buffer(ac_drm_device *dev, uint64_t size, uint64_t alignment, u
     }
     size = (size + kPage - 1ull) & ~(kPage - 1ull);
     amdgpu_va_handle va = nullptr;
-    if (ac_drm_va_range_alloc(dev, amdgpu_gpu_va_range_general, size, alignment, 0ull, &out.gpu_va, &va, 0ull) != 0 ||
+    if (ac_drm_va_range_alloc(dev, amdgpu_gpu_va_range_general, size,
+                              preferred_gpu_va_alignment(size, alignment), 0ull, &out.gpu_va, &va, 0ull) != 0 ||
         out.gpu_va == 0ull) {
         out = {};
         out_error = "no address range for a large buffer";

@@ -407,6 +407,17 @@ inline bool compute_radeon_has_gfx12_dcc(bool is_gfx12,
     return is_gfx12 && (supports_dcc_write_compress_disable || drm_minor >= 60u);
 }
 
+/* The kernel maps a buffer with 2 MiB pages only when its GPU address starts on a 2 MiB
+ * boundary; anything else gets 4 KiB pages and many more TLB misses. Same rule as RADV's
+ * radv_amdgpu_get_optimal_vm_alignment(), capped at the 2 MiB PTE fragment. */
+inline constexpr uint64_t kGpuVaHugePageBytes = 2ull * 1024ull * 1024ull;
+[[nodiscard]] constexpr uint64_t preferred_gpu_va_alignment(uint64_t size_bytes, uint64_t alignment) noexcept {
+    uint64_t preferred = 4096ull;
+    while (preferred < kGpuVaHugePageBytes && preferred * 2ull <= size_bytes)
+        preferred *= 2ull;
+    return alignment > preferred ? alignment : preferred;
+}
+
 struct PrivateTextureDccPlan {
     bool     allow_dcc  = false;
     bool     downgraded = false;

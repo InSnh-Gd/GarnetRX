@@ -168,6 +168,7 @@ Only buffers whose size was an exact multiple of 2 MiB were placed on a 2 MiB bo
 ### Consequences
 - The same probe measures 0.999x to 1.003x at all four sizes. Copy bandwidth matches the previous kernel when both are measured in the same state after a reboot.
 - A nearly full or fragmented pool still produces 4 KiB mappings.
+- The user-space driver must also reserve a 2 MiB aligned GPU address, as RADV does. `GarnetMetal` missed this until 2026-12-30 and still got 4 KiB pages. Fixing it cut a 3D table lookup from 2.59 ms to 1.54 ms and a vertical convolution from 1.14 ms to 0.78 ms on RX 9060 XT; sequential copies did not change.
 
 ---
 

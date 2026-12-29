@@ -189,7 +189,7 @@ bool NativeComputeRunner::alloc_internal_bo(uint64_t size_bytes,
     uint64_t gpu_va = 0;
     amdgpu_va_handle va_handle = nullptr;
     r = ac_drm_va_range_alloc(impl_->drm_dev, amdgpu_gpu_va_range_general,
-                              aligned_size, aligned_align, 0ull, &gpu_va, &va_handle, 0ull);
+                              aligned_size, preferred_gpu_va_alignment(aligned_size, aligned_align), 0ull, &gpu_va, &va_handle, 0ull);
     if (r != 0 || gpu_va == 0ull) {
         ac_drm_bo_free(impl_->drm_dev, bo);
         out_error = "ac_drm_va_range_alloc failed";
@@ -815,7 +815,7 @@ bool NativeComputeRunner::import_host_buffer(void *user_ptr,
     uint64_t base_gpu_va = 0ull;
     amdgpu_va_handle va_handle = nullptr;
     if (ac_drm_va_range_alloc(impl_->drm_dev, amdgpu_gpu_va_range_general,
-                              span.page_span, kPageBytes, 0ull, &base_gpu_va, &va_handle, 0u) != 0 ||
+                              span.page_span, preferred_gpu_va_alignment(span.page_span, kPageBytes), 0ull, &base_gpu_va, &va_handle, 0u) != 0 ||
         !va_handle || base_gpu_va == 0ull) {
         ac_drm_bo_free(impl_->drm_dev, bo);
         out_error = "ac_drm_va_range_alloc failed for host_import BO";
@@ -894,7 +894,7 @@ bool NativeComputeRunner::import_ioaccel_vram_buffer(uint32_t kms_handle,
     uint64_t gpu_va = 0ull;
     amdgpu_va_handle va_handle = nullptr;
     if (ac_drm_va_range_alloc(impl_->drm_dev, amdgpu_gpu_va_range_general, eff_size,
-                              eff_align, 0ull, &gpu_va, &va_handle, 0u) != 0) {
+                              preferred_gpu_va_alignment(eff_size, eff_align), 0ull, &gpu_va, &va_handle, 0u) != 0) {
         ac_drm_bo_free(impl_->drm_dev, bo);
         out_error = "ac_drm_va_range_alloc failed for ioaccel_vram buffer";
         return false;

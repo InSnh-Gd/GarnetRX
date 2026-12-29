@@ -207,7 +207,8 @@ bool darwin_alloc_bo(void *ctx,
     uint64_t gpu_va = 0;
     amdgpu_va_handle va_handle = nullptr;
     r = ac_drm_va_range_alloc(dev, amdgpu_gpu_va_range_general,
-                              aligned_size, align, 0ull, &gpu_va, &va_handle, 0ull);
+                              aligned_size, preferred_gpu_va_alignment(aligned_size, align), 0ull, &gpu_va,
+                              &va_handle, 0ull);
     if (r != 0 || gpu_va == 0ull || !is_canonical_gpu_va(gpu_va)) {
         ac_drm_bo_free(dev, bo);
         if (out_error)

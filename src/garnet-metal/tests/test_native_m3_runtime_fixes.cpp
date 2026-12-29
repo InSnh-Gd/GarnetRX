@@ -298,6 +298,13 @@ static void test_host_import_subpage_and_vm_recurse() {
                                          kMaxHostImportSpanBytes, p, err),
           "overflow rejected");
     CHECK(kMaxHostImportSpanBytes == (4096ull << 20), "host_import span cap is 4 GiB");
+
+    /* Buffers of 2 MiB and more start on a 2 MiB GPU address, so they can use 2 MiB pages. */
+    CHECK(preferred_gpu_va_alignment(4096ull, 4096ull) == 4096ull, "one page keeps page alignment");
+    CHECK(preferred_gpu_va_alignment(100ull << 10, 4096ull) == (64ull << 10), "100 KiB aligns to 64 KiB");
+    CHECK(preferred_gpu_va_alignment(2ull << 20, 4096ull) == (2ull << 20), "2 MiB aligns to 2 MiB");
+    CHECK(preferred_gpu_va_alignment((183ull << 20) + 4096ull, 4096ull) == (2ull << 20), "large sizes stop at 2 MiB");
+    CHECK(preferred_gpu_va_alignment(8192ull, 256ull << 10) == (256ull << 10), "a larger request is kept");
     CHECK(plan_host_import_subpage_span(reinterpret_cast<const void *>(0x10000000ull),
                                         kMaxHostImportSpanBytes, 4096ull,
                                         kMaxHostImportSpanBytes, p, err) &&

@@ -1431,7 +1431,8 @@ bool import_darwin_ioaccel_vram_bo(void *ac_drm_device_ptr,
     const uint64_t eff_align = std::max<uint64_t>(alignment, kPageBytes);
     uint64_t gpu_va = 0ull;
     amdgpu_va_handle va_handle = nullptr;
-    if (ac_drm_va_range_alloc(dev, amdgpu_gpu_va_range_general, eff_size, eff_align, 0ull,
+    if (ac_drm_va_range_alloc(dev, amdgpu_gpu_va_range_general, eff_size,
+                              preferred_gpu_va_alignment(eff_size, eff_align), 0ull,
                               &gpu_va, &va_handle, 0u) != 0) {
         ac_drm_bo_free(dev, bo);
         out_error = "ac_drm_va_range_alloc failed for ioaccel_vram BO";
