@@ -835,14 +835,18 @@ IOReturn session_flush_if_bound(Session *s) {
     return rc;
 }
 
+// True if no VMID can still walk tables that this session took out of use before the flush.
+static bool session_tables_unreachable(Session *s, IOReturn flushRc) {
+    if (flushRc != kIOReturnSuccess) return false;
+    if (s->ws) return true;
+    // A VMID quarantined under this session is skipped by the flush but may still walk its tables.
+    ScopedLock vl(gVmidLock);
+    const uint32_t bv = s->boundVmid;
+    return bv == 0u || gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(s);
+}
+
 void session_settle_rollback(Session *s, PtMem &mem) {
-    bool flushed = session_flush_if_bound(s) == kIOReturnSuccess;
-    if (!s->ws) {
-        // A VMID quarantined under this session is skipped by the flush but may still walk its tables.
-        ScopedLock vl(gVmidLock);
-        const uint32_t bv = s->boundVmid;
-        if (bv != 0u && gVmidPool.ownerOf(bv) != reinterpret_cast<uintptr_t>(s)) flushed = false;
-    }
+    const bool flushed = session_tables_unreachable(s, session_flush_if_bound(s));
     const uint32_t held = mem.lastRollbackReturned;
     {
         ScopedLock vp(gVramPoolLock);
@@ -995,6 +999,8 @@ void pt_release_session_blocks(Session *s, bool leak) {
     }
     s->pagesInBlk = 4u;
     s->ptPages = 0u;
+    s->nPtSpare = 0u;
+    s->nPtRetired = 0u;
     s->rootPa = 0ull;
 }
 
@@ -1095,6 +1101,8 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     chosen->nblk       = 0u;
     chosen->pagesInBlk = 4u;
     chosen->ptPages    = 0u;
+    chosen->nPtSpare   = 0u;
+    chosen->nPtRetired = 0u;
     chosen->rootPa     = 0ull;
     chosen->tlbSeq     = 1ull;
     chosen->boundVmid  = 0u;
@@ -1938,6 +1946,7 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             } else if (bp->kind == kBoVis || bp->kind == kBoHi) {
                 const uint64_t lf = leaf_flags(in->flags, bp->uc != 0u, false, bp->dcc != 0u);
                 const uint64_t basePa = pa_of_mc(bp->mc) + in->offset_in_bo;
+                mem.mayRetire = true;
                 ptRc = pt_map_tx(s->rootPa, vaCanon, pages, basePa, lf, mem, hugeOn);
             } else {
                 const uint32_t effFlags = (bp->kind == kBoHost) ? host_vm_flags(in->flags, bp->hro != 0u) : in->flags;
@@ -2053,6 +2062,7 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             } else if (bp->kind == kBoVis || bp->kind == kBoHi) {
                 const uint64_t lf = leaf_flags(in->flags, bp->uc != 0u, false, bp->dcc != 0u);
                 const uint64_t basePa = pa_of_mc(bp->mc) + in->offset_in_bo;
+                mem.mayRetire = true;
                 ptRc = pt_replace_tx(s->rootPa, vaCanon, pages, basePa, lf, mem, hugeOn);
             } else {
                 const uint32_t effFlags = (bp->kind == kBoHost) ? host_vm_flags(in->flags, bp->hro != 0u) : in->flags;
@@ -2083,6 +2093,7 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
 
     if (needFlush) {
         rc = session_flush_if_bound(s);
+        if (s->nPtRetired != 0u) PtMem::settle_retired(s, session_tables_unreachable(s, rc));
     }
     IOLockUnlock(s->lock);
     return rc;

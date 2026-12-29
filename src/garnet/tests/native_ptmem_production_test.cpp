@@ -97,6 +97,9 @@ struct Session {
     uint32_t nblk = 0;
     uint32_t pagesInBlk = 4u;
     uint32_t ptPages = 0;
+    uint64_t ptSpare[rdna4native::s1c::kPtSpareMax] = {};
+    uint32_t nPtSpare = 0;
+    uint32_t nPtRetired = 0;
     uint64_t rootPa = 0;
 };
 

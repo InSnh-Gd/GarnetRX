@@ -21,6 +21,7 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - A GPU write to a surface that the process may only read now fails its command buffer instead of faulting the GPU.
 - Fixed every new program losing its direct GPU queue until reboot after one program quit with long GPU work still running.
 - Compute work on large Metal buffers is faster, up to 1.7x for kernels that read memory in scattered order: these buffers now use 2 MiB pages.
+- Video memory at a GPU address that was used for system memory before gets 2 MiB pages again. It stayed on 4 KiB pages until the process ended, which made random access up to 73 % slower.
 - `GPUStartTime` now covers the whole command buffer. With a readback at the end it reported only the time of the readback.
 - Command buffers with many dispatches on the same Managed buffers are submitted faster: each buffer is checked once per batch instead of once per dispatch.
 - Shaders with many dependent integer operations run faster, up to 1.5x in a multiply-only test: the compiler placed one of its timing hints on the wrong instruction.

@@ -102,6 +102,7 @@ constexpr uint64_t kGttCapMax         = 64ull << 30;
 constexpr uint64_t kGttMaxBoMax       = 1ull << 30;
 constexpr uint64_t kGttHostImportReserve = 256ull << 20;
 constexpr uint64_t kPtCap             = 32ull << 20;
+constexpr uint32_t kPtSpareMax        = 512u; // empty tables a session keeps for reuse
 constexpr uint64_t kPtGlobalCapMax    = 64ull << 20;
 constexpr uint32_t kMaxMaps           = 16384u;
 constexpr uint64_t kHangNs               = 2000000000ull;
@@ -985,6 +986,15 @@ inline uint64_t pt_ensure_child(uint64_t tblPa, uint32_t idx, Mem &mem) {
     return child;
 }
 
+// Takes a table without entries out of use, so that its 2 MiB slot can hold a huge leaf.
+// Allocators without retire_table(), or without room for it, keep the table and its 4 KiB pages.
+template <class Mem>
+inline auto pt_retire_empty(Mem &mem, uint64_t ptb, int) -> decltype(mem.retire_table(ptb)) {
+    return mem.retire_table(ptb);
+}
+template <class Mem>
+inline bool pt_retire_empty(Mem &, uint64_t, long) { return false; }
+
 struct SplitUndo {
     uint64_t pdb0Pa;
     uint32_t idx0;
@@ -1142,7 +1152,7 @@ inline uint32_t pt_map(uint64_t rootPa, uint64_t va, uint64_t pages,
         const uint64_t e0 = mem.rd(pdb0, i0);
         const bool canHuge = huge2m && iPtb == 0u && run == kHuge2mPages &&
                              ((pa & (kHuge2mBytes - 1ull)) == 0ull) &&
-                             (e0 == 0ull || entry_is_huge2m(e0));
+                             (e0 == 0ull || entry_is_huge2m(e0) || pt_retire_empty(mem, entry_pa(e0), 0));
         if (canHuge) {
             mem.wr(pdb0, i0, pte_encode_huge2m(pa, flags));
         } else {
@@ -1233,7 +1243,7 @@ inline uint32_t pt_replace_tx(uint64_t rootPa, uint64_t vaCanon, uint64_t pages,
         const uint64_t e0 = mem.rd(pdb0, i0);
         const bool canHuge = huge2m && iPtb == 0u && run == kHuge2mPages &&
                              ((pa & (kHuge2mBytes - 1ull)) == 0ull) &&
-                             (e0 == 0ull || entry_is_huge2m(e0));
+                             (e0 == 0ull || entry_is_huge2m(e0) || pt_retire_empty(mem, entry_pa(e0), 0));
         if (canHuge) {
             mem.wr(pdb0, i0, pte_encode_huge2m(pa, flags));
         } else {

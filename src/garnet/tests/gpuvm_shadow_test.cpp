@@ -120,6 +120,9 @@ struct Session {
     uint32_t nblk              = 0;
     uint32_t pagesInBlk        = 4u;
     uint32_t ptPages           = 0;
+    uint64_t ptSpare[rdna4native::s1c::kPtSpareMax] = {};
+    uint32_t nPtSpare = 0;
+    uint32_t nPtRetired = 0;
     uint64_t rootPa            = 0;
 };
 
@@ -613,6 +616,106 @@ void test_s3_restore_and_hash_stress() {
     delete pool;
 }
 
+// A slot that was mapped with 4 KiB pages must get a huge page again once it is empty.
+void test_empty_table_makes_room_for_huge_page() {
+    amdgpu::env_reset(256ull << 20, 256ull << 20);
+    CountingAlloc alloc;
+    auto *pool = new PtShadowPool;
+    pool->init(alloc.ops(), 512u);
+    pt_shadow_set_active(pool);
+
+    amdgpu::Session s;
+    amdgpu::PtMem setup{ &s };
+    s.rootPa = setup.alloc_page();
+    const uint64_t va = 0xFFFF800040000000ull;
+    const uint64_t pa = 0x140000000ull;
+    const uint64_t rw = leaf_flags(RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE, false, false, false);
+    const uint64_t pages = 4ull * kHuge2mPages;
+    uint64_t leaf = 0ull;
+    auto isHuge = [&](uint64_t at) {
+        amdgpu::PtMem m{ &s };
+        return pt_walk(s.rootPa, at, m, &leaf) != 0ull && entry_is_huge2m(leaf);
+    };
+    auto map = [&](uint64_t at, uint64_t n, bool huge, bool retire) {
+        amdgpu::PtMem m{ &s };
+        m.mayRetire = retire;
+        return pt_map_tx(s.rootPa, at, n, pa, rw, m, huge);
+    };
+    auto unmap = [&](uint64_t at, uint64_t n) {
+        amdgpu::PtMem m{ &s };
+        return pt_unmap_tx(s.rootPa, at, n, m);
+    };
+
+    expect_u("4 KiB map", map(va, pages, false, true), kOk);
+    expect_u("4 KiB unmap", unmap(va, pages), kOk);
+    expect_u("huge map over empty tables", map(va, pages, true, true), kOk);
+    expect(isHuge(va) && isHuge(va + 3ull * kHuge2mBytes), "reused address gets huge pages");
+    expect_u("four tables wait for the flush", s.nPtRetired, 4u);
+    expect_u("none can be reused before the flush", s.nPtSpare, 0u);
+
+    const uint64_t vaB = va + (64ull << 20);
+    const uint32_t before = s.ptPages;
+    expect_u("map before the flush", map(vaB, 1ull, false, false), kOk);
+    expect_u("it takes a new table", s.ptPages, before + 1u);
+
+    amdgpu::PtMem::settle_retired(&s, true);
+    expect(s.nPtSpare == 4u && s.nPtRetired == 0u, "tables can be reused after the flush");
+    const uint32_t counted = s.ptPages;
+    expect_u("map after the flush", map(vaB + kHuge2mBytes, 1ull, false, false), kOk);
+    expect(s.ptPages == counted && s.nPtSpare == 3u, "it reuses a spare table");
+    expect(!isHuge(vaB + kHuge2mBytes), "4 KiB leaf in the reused table");
+
+    // One page is still mapped in the slot: its table must stay.
+    expect_u("huge map next to a live page is refused", map(vaB, kHuge2mPages, true, true) == kOk && isHuge(vaB) ? 1u : 0u, 0u);
+
+    // A failed flush drops the tables.
+    expect_u("unmap huge", unmap(va, pages), kOk);
+    expect_u("4 KiB again", map(va, pages, false, true), kOk);
+    expect_u("unmap 4 KiB", unmap(va, pages), kOk);
+    const uint32_t spares = s.nPtSpare;
+    expect_u("huge again", map(va, pages, true, true), kOk);
+    amdgpu::PtMem::settle_retired(&s, false);
+    expect(s.nPtSpare == spares && s.nPtRetired == 0u, "nothing is reused after a failed flush");
+
+    // No growth over many rounds.
+    amdgpu::PtMem::settle_retired(&s, true);
+    uint32_t steady = 0u;
+    for (uint32_t i = 0u; i < 300u; ++i) {
+        expect(unmap(va, pages) == kOk && map(va, pages, false, true) == kOk && unmap(va, pages) == kOk &&
+               map(va, pages, true, true) == kOk && isHuge(va), "round");
+        amdgpu::PtMem::settle_retired(&s, true);
+        if (i == 0u) steady = s.ptPages;
+    }
+    expect_u("page tables do not grow", s.ptPages, steady);
+
+    // Out of memory in the middle: the spare tables come back empty.
+    expect(s.nPtSpare == 4u, "four spare tables before the failure");
+    amdgpu::gCtx->gmc.vram_alloc.freeBytes = 0ull;
+    const uint32_t tail = 4u - s.pagesInBlk;
+    const uint64_t vaC = va + (128ull << 20);
+    amdgpu::PtMem oom{ &s };
+    expect_u("map without room for its tables", pt_map_tx(s.rootPa, vaC, (4ull + tail + 1ull) * kHuge2mPages, pa, rw, oom, false), kNoMemory);
+    oom.hold_rollback();
+    oom.finish_rollback(true);
+    expect_u("spare tables are back", s.nPtSpare, 4u);
+    bool empty = true;
+    for (uint32_t i = 0u; i < s.nPtSpare; ++i) {
+        for (uint32_t e = 0u; e < 512u; ++e) empty = empty && oom.rd(s.ptSpare[i], e) == 0ull;
+    }
+    expect(empty, "spare tables are empty");
+    expect(isHuge(va), "other mappings are untouched");
+    amdgpu::PtMem oom2{ &s };
+    expect_u("fails again", pt_map_tx(s.rootPa, vaC, (4ull + tail + 1ull) * kHuge2mPages, pa, rw, oom2, false), kNoMemory);
+    oom2.hold_rollback();
+    oom2.finish_rollback(false);
+    expect_u("a failed flush also drops reused spares", s.nPtSpare, 0u);
+    expect_u("shadow matches VRAM", pool->verify_against_vram(read_vram_direct), 0ull);
+
+    pt_shadow_set_active(nullptr);
+    pool->destroy();
+    delete pool;
+}
+
 } // namespace
 
 int main() {
@@ -621,6 +724,7 @@ int main() {
     test_rollback_and_quarantine_with_shadow();
     test_oom_fallback_and_cap_enforcement();
     test_s3_restore_and_hash_stress();
+    test_empty_table_makes_room_for_huge_page();
     std::printf("gpuvm_shadow_test: %d checks, %d failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }

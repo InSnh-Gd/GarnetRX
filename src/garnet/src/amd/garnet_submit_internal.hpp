@@ -202,6 +202,11 @@ struct Session {
     uint32_t  nblk       { 0u };
     uint32_t  pagesInBlk { 4u };
     uint32_t  ptPages    { 0u };
+    // Physical addresses of empty tables. [0, nPtSpare) can be reused. The nPtRetired entries
+    // after them may still be cached by the GPU and wait for the TLB flush.
+    uint64_t  ptSpare[rdna4native::s1c::kPtSpareMax] {};
+    uint32_t  nPtSpare   { 0u };
+    uint32_t  nPtRetired { 0u };
     uint64_t  rootPa     { 0ull };
     uint64_t  tlbSeq     { 1ull };
     uint32_t  boundVmid  { 0u };
@@ -528,11 +533,14 @@ struct PtSnap {
     uint32_t nblk;
     uint32_t pagesInBlk;
     uint32_t ptPages;
+    uint32_t nPtSpare;
 };
 
 struct PtMem {
     Session *s;
     uint32_t lastRollbackReturned { 0u };
+    uint32_t lastRollbackSpares   { 0u };
+    bool     mayRetire            { false }; // the caller settles retired tables after its flush
     mutable bool dirtyWc          { false };
     mutable uint64_t  mruBasePa[4] { 0ull, 0ull, 0ull, 0ull };
     mutable uint64_t *mruData[4]   { nullptr, nullptr, nullptr, nullptr };
@@ -573,7 +581,7 @@ struct PtMem {
     }
 
     PtSnap snapshot() const {
-        return PtSnap{ s->nblk, s->pagesInBlk, s->ptPages };
+        return PtSnap{ s->nblk, s->pagesInBlk, s->ptPages, s->nPtSpare };
     }
 
     uint64_t rd(uint64_t pa, uint32_t idx) const {
@@ -606,8 +614,28 @@ struct PtMem {
         dirtyWc = true;
     }
 
+    // The table is known to be empty from its shadow only: reading 512 entries over BAR0 is too slow.
+    bool retire_table(uint64_t pa) {
+        if (!mayRetire || !s || s->nPtSpare + s->nPtRetired >= kPtSpareMax) return false;
+        const uint64_t *const page = lookup_shadow_page(pa);
+        if (!page) return false;
+        for (uint32_t i = 0u; i < kPtShadowEntriesPerPage; ++i) {
+            if (page[i] != 0ull) return false;
+        }
+        s->ptSpare[s->nPtSpare + s->nPtRetired++] = pa;
+        return true;
+    }
+
+    // After a failed flush the tables stay out of use until the session ends.
+    static void settle_retired(Session *s, bool flushed) {
+        if (flushed) s->nPtSpare += s->nPtRetired;
+        s->nPtRetired = 0u;
+    }
+
     uint64_t alloc_page() {
         if (!s || !gCtx || !gCtx->dev) return 0ull;
+        // A spare table is already empty and already counted in ptPages.
+        if (s->nPtSpare > 0u && s->nPtRetired == 0u) return s->ptSpare[--s->nPtSpare];
         if (static_cast<uint64_t>(s->ptPages) * kPage >= kPtCap) return 0ull;
 
         PtShadowPool *const sh = pt_shadow_active();
@@ -664,6 +692,9 @@ struct PtMem {
 
     bool is_new_page(const PtSnap &snap, uint64_t pa) const {
         if (!s || !gCtx) return false;
+        for (uint32_t i = s->nPtSpare; i < snap.nPtSpare; ++i) {
+            if (s->ptSpare[i] == pa) return true;
+        }
         if (snap.nblk > 0u && snap.pagesInBlk < 4u) {
             const uint64_t basePa = pa_of_mc(gPt[s->blk[snap.nblk - 1u]].gpu_va);
             const uint64_t tailStart = basePa + static_cast<uint64_t>(snap.pagesInBlk) * kPage;
@@ -719,6 +750,12 @@ struct PtMem {
                 for (uint32_t e = 0u; e < 512u; e++) wr(pa, e, 0ull);
             }
         }
+        // Reused spare tables go back empty. finish_rollback() drops them if the flush fails.
+        lastRollbackSpares = snap.nPtSpare - s->nPtSpare;
+        for (uint32_t i = s->nPtSpare; i < snap.nPtSpare; ++i) {
+            for (uint32_t e = 0u; e < 512u; e++) wr(s->ptSpare[i], e, 0ull);
+        }
+        s->nPtSpare = snap.nPtSpare;
         // 3. Return every wholly new 16 KiB block to gPtFree (recording count for quarantine_rollback).
         lastRollbackReturned = 0u;
         while (s->nblk > snap.nblk) {
@@ -764,8 +801,11 @@ struct PtMem {
         }
         if (flushed) {
             lastRollbackReturned = 0u;
+            lastRollbackSpares = 0u;
             return;
         }
+        s->nPtSpare -= lastRollbackSpares;
+        lastRollbackSpares = 0u;
         quarantine_rollback();
         s->pagesInBlk = 4u;
     }
