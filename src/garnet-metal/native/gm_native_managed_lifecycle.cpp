@@ -133,6 +133,55 @@ void NativeManagedBufferState::restore_upload_ranges(const DirtyRange *ranges, u
         insert_dirty_range(*this, ranges[i].offset, ranges[i].length);
 }
 
+bool NativeManagedBufferState::begin_async_upload(const void *owner, DirtyRange *out_ranges,
+                                                  uint32_t out_capacity, uint32_t &out_count) {
+    out_count = 0u;
+    if (!owner || async_range_count != 0u || has_foreign_async_upload(owner))
+        return false;
+    if (!consume_upload_ranges(out_ranges, out_capacity, out_count))
+        return false;
+    async_owner = owner;
+    async_range_count = out_count;
+    for (uint32_t i = 0u; i < out_count; ++i)
+        async_ranges[i] = out_ranges[i];
+    return true;
+}
+
+void NativeManagedBufferState::publish_async_upload(uint64_t compute_seq, uint64_t sdma_seq) {
+    async_range_count = 0u;
+    async_compute_seq = std::max(async_compute_seq, compute_seq);
+    async_sdma_seq = std::max(async_sdma_seq, sdma_seq);
+}
+
+void NativeManagedBufferState::abandon_async_upload() {
+    restore_upload_ranges(async_ranges.data(), async_range_count);
+    async_range_count = 0u;
+    if (async_compute_seq == 0ull && async_sdma_seq == 0ull)
+        async_owner = nullptr;
+}
+
+NativeManagedBufferState::AsyncUploadWait
+NativeManagedBufferState::order_async_upload(const void *owner) {
+    AsyncUploadWait wait{};
+    if (!has_foreign_async_upload(owner))
+        return wait;
+    restore_upload_ranges(async_ranges.data(), async_range_count);
+    wait.repeated = async_range_count != 0u;
+    wait.compute_seq = async_compute_seq;
+    wait.sdma_seq = async_sdma_seq;
+    wait.needed = wait.compute_seq != 0ull || wait.sdma_seq != 0ull;
+    return wait;
+}
+
+void NativeManagedBufferState::finish_async_upload(const AsyncUploadWait &waited) {
+    if (async_range_count != 0u || async_compute_seq != waited.compute_seq ||
+        async_sdma_seq != waited.sdma_seq)
+        return; /* a newer upload started meanwhile */
+    async_owner = nullptr;
+    async_compute_seq = 0ull;
+    async_sdma_seq = 0ull;
+}
+
 bool NativeManagedBufferState::record_gpu_read(bool has_vram_headroom) {
     if (consecutive_dirty_uploads > 0u) {
         consecutive_dirty_uploads = 0u;

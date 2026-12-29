@@ -53,6 +53,9 @@ NSError * _Nullable gmRunComputeIcbBlock(gm::native::mtl::GarnetDeviceCore &core
 
 namespace gm::native::mtl {
 
+/* Copy between the CPU-side and VRAM-side halves of a Managed buffer. */
+enum class ManagedCopyKind : uint8_t { None = 0, Upload, Readback };
+
 struct ComputeDispatchItem {
     GarnetNativeComputePipelineState *pipeline = nil;
     bool hasPrebuiltKernel = false;
@@ -94,6 +97,8 @@ struct ComputeDispatchItem {
     uint32_t imageblockStride = 0u;
     uint32_t imageblockSize[2] = {0u, 0u}; /* 0 = the threadgroup size */
     uint32_t imageblockBase = 0u;
+    ManagedCopyKind managedCopy = ManagedCopyKind::None;
+    GarnetNativeBuffer *managedBuf = nil;
 };
 
 /* Sizes the imageblock once the threadgroup size is known and describes it in the table. */
@@ -114,6 +119,8 @@ struct BlitCopyItem {
     uint64_t dstVA = 0ull;
     uint64_t size = 0ull;
     bool sparse = false;
+    /* srcBuf and dstBuf are the same buffer; a readback gets its addresses at submit. */
+    ManagedCopyKind managedCopy = ManagedCopyKind::None;
 };
 
 struct BlitFillItem {
@@ -198,6 +205,26 @@ typedef struct {
  destinationDimensions:(id)destinationDimensions;
 - (void)copyFromTensor:(id)sourceTensor sourceSlice:(GmTensorSlice)sourceSlice
               toTensor:(id)destinationTensor destinationSlice:(GmTensorSlice)destinationSlice;
+@end
+
+@interface GarnetNativeBuffer (ManagedCopies)
+/* Moves the pending uploads into copies that `owner` submits. NO when there are none, or when they
+ * are small enough for the CPU to write into VRAM directly. `foreign` tells whether another queue's
+ * upload is outstanding. */
+- (BOOL)gmTakeManagedUploadForOwner:(const void * _Nullable)owner
+                             copies:(std::vector<gm::native::mtl::BlitCopyItem> *)copies
+                            foreign:(BOOL *)foreign;
+- (void)gmPublishManagedUploadWithComputeSeq:(uint64_t)computeSeq sdmaSeq:(uint64_t)sdmaSeq;
+- (void)gmAbandonManagedUpload;
+/* Waits for uploads another queue has submitted. `repeated`: it has taken ranges without submitting
+ * them yet, and they are dirty again so that this queue copies them itself. */
+- (BOOL)gmOrderManagedUploadForOwner:(const void * _Nullable)owner
+                            repeated:(BOOL *)repeated
+                           timeoutNS:(uint64_t)timeoutNS
+                               error:(NSError * _Nullable * _Nullable)error;
+/* Fills in the copy back to the CPU side. NO when the GPU has not written the buffer. */
+- (BOOL)gmResolveManagedReadback:(gm::native::mtl::BlitCopyItem *)item force:(BOOL)force;
+- (BOOL)gmConsumeManagedReadback;
 @end
 
 NS_ASSUME_NONNULL_END

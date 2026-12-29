@@ -96,6 +96,13 @@ struct NativeManagedBufferState {
     bool     gpu_va_bound              = false;
     bool     needs_gl2_inv             = false;
 
+    /* Upload running on the GPU. Its own queue orders later work behind it; others have to wait. */
+    const void *async_owner            = nullptr;
+    std::array<DirtyRange, kManagedMaxDirtyRanges> async_ranges = {};
+    uint32_t async_range_count         = 0u; /* taken, not submitted yet */
+    uint64_t async_compute_seq         = 0ull;
+    uint64_t async_sdma_seq            = 0ull;
+
     void init(uint64_t length_bytes,
               uint64_t shadow_va,
               bool is_full_bar,
@@ -125,6 +132,26 @@ struct NativeManagedBufferState {
     bool consume_upload_ranges(DirtyRange *out_ranges,
                                uint32_t out_capacity,
                                uint32_t &out_count);
+
+    /* Takes the pending ranges for a GPU copy submitted by `owner`. Refuses while another owner's
+     * upload, or an unsubmitted one, is outstanding; the blocking path then handles the ranges. */
+    bool begin_async_upload(const void *owner, DirtyRange *out_ranges,
+                            uint32_t out_capacity, uint32_t &out_count);
+    /* True while `owner` may not rely on the buffer before order_async_upload(). */
+    bool has_foreign_async_upload(const void *owner) const { return async_owner && async_owner != owner; }
+    void publish_async_upload(uint64_t compute_seq, uint64_t sdma_seq);
+    void abandon_async_upload();
+
+    struct AsyncUploadWait {
+        bool     needed      = false;
+        bool     repeated    = false; /* ranges went back to dirty */
+        uint64_t compute_seq = 0ull;
+        uint64_t sdma_seq    = 0ull;
+    };
+    /* What `owner` has to wait for before it uses the buffer. Ranges another owner has taken but not
+     * submitted become dirty again, so that `owner` copies them itself instead of waiting. */
+    AsyncUploadWait order_async_upload(const void *owner);
+    void finish_async_upload(const AsyncUploadWait &waited);
 
     /* Restore consumed upload ranges if SDMA upload fails (does not bump streaming counter). */
     void restore_upload_ranges(const DirtyRange *ranges, uint32_t range_count);

@@ -215,7 +215,9 @@ inline NSError *plan_compute_batches(GarnetDeviceCore &core, const QueueEngineSt
         return ensure_meta_buffer_blit_kernel_locked(core, fill, err);
     };
     const auto range = [](GarnetNativeBuffer *buf, uint64_t va, uint64_t size, uint32_t access) {
-        const uint64_t base = buf && [buf gmBaseGpuVA] <= va ? [buf gmBaseGpuVA] : va;
+        /* A Managed buffer has two ranges; name the one that `va` is in. */
+        const uint64_t start = buf ? [buf gmBaseGpuVA] : 0ull;
+        const uint64_t base = buf && start <= va && va - start < buf.length ? start : va;
         return gm_native_bo_access_t{base, va - base, size, access};
     };
     std::vector<ExecBatch> out;
@@ -261,6 +263,8 @@ inline NSError *plan_compute_batches(GarnetDeviceCore &core, const QueueEngineSt
                     gm_native_compute_blit_pack_copy_sgprs(c.srcVA, c.dstVA, c.size, item.rawUserData);
                     item.bufferRanges = {range(c.srcBuf, c.srcVA, c.size, GM_NATIVE_HAZARD_ACCESS_READ),
                                          range(c.dstBuf, c.dstVA, c.size, GM_NATIVE_HAZARD_ACCESS_WRITE)};
+                    item.managedCopy = c.managedCopy;
+                    item.managedBuf = c.managedCopy != ManagedCopyKind::None ? c.srcBuf : nil;
                     if (c.srcBuf) item.retainedBuffers.push_back(c.srcBuf);
                     if (c.dstBuf) item.retainedBuffers.push_back(c.dstBuf);
                 } else {
@@ -487,7 +491,8 @@ struct NativeProfileState {
             const auto &rc = NativeResProfileCounters::instance();
             std::fprintf(stderr,
                          "[garnet-prof-res] tex_vram_tiled=%llu tex_vram_linear=%llu tex_gtt=%llu tex_dcc=%llu "
-                         "buf_vram=%llu buf_gtt=%llu managed_up=%llu managed_rb=%llu tex_rep_comp=%llu\n",
+                         "buf_vram=%llu buf_gtt=%llu managed_up=%llu managed_rb=%llu tex_rep_comp=%llu "
+                         "managed_gpu_up=%llu managed_gpu_rb=%llu\n",
                          static_cast<unsigned long long>(rc.tex_vram_tiled.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(rc.tex_vram_linear.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(rc.tex_gtt.load(std::memory_order_relaxed)),
@@ -496,7 +501,9 @@ struct NativeProfileState {
                          static_cast<unsigned long long>(rc.buf_gtt.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(rc.managed_sync_uploads.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(rc.managed_sync_readbacks.load(std::memory_order_relaxed)),
-                         static_cast<unsigned long long>(rc.tex_replace_sync_compute.load(std::memory_order_relaxed)));
+                         static_cast<unsigned long long>(rc.tex_replace_sync_compute.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(rc.managed_gpu_uploads.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(rc.managed_gpu_readbacks.load(std::memory_order_relaxed)));
         }
         std::vector<std::pair<std::string, KernelStats>> rows;
         {

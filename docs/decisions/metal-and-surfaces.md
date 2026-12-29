@@ -204,6 +204,14 @@ Emit the sample radius alongside the sample locations in the render pass state. 
 
 The system OpenGL renderer hands over shaders in a private form that only macOS's own GPU compiler turns into AIR. The native backend loads that system library on first use, as the older backend does, and compiles the resulting AIR itself. The bundle gate accepts this one exact path as a string; linking or bundling LLVM still fails. The GL surface bridge and the shader conversion live in headers shared by both backends. Video codecs open their own Vulkan video device, because the native backend has none to share.
 
+## Managed buffer copies run inside the command buffer
+
+- **Decision**: Record uploads before the first use and `synchronizeResource:` readbacks at their place in the command buffer. The copies take the same compute or SDMA route as other blits. Uploads small enough for the CPU to write into VRAM still go that way.
+- **Why**: Each copy used to block `commit` on its own SDMA job. Work that syncs in every command buffer paid for two waits.
+- **Two queues**: The queue that takes the dirty ranges owns the upload. Once it is submitted, another queue waits for it on the CPU at its own commit. Until then, that queue copies the ranges itself.
+- **Rejected**: One buffer-wide lock from the start of the upload to the end of its command buffer. It would serialize queues that only read the buffer.
+- **Measured** on Navi 44, upload, dispatch and readback per command buffer, all waited for: 256 KiB 83 to 55 µs. 2 MiB (284 and 286 µs) and 16 MiB (1459 and 1477 µs) stay the same, because the copy itself takes most of the time.
+
 ## Native-first command coalescing, SDMA kernel timelines, and bounded IOSurface caches
 
 - **Decision**:

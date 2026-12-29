@@ -12,6 +12,8 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Moved the shared RADV library to `/Library/GPUBundles/GarnetVulkan.bundle` so Safari's sandboxed GPU process can load it for hardware video decode.
 - Fixed long chains of large GPU copies stalling for seconds and then failing: the kernel driver now enables SDMA completion interrupts and keeps its queue of waiting jobs moving.
 - Fixed most programs losing SDMA copies on Navi 44: the first two programs kept both hardware queues until they quit. An idle queue now moves to the program that needs it.
+- Copies of Managed buffers between system memory and VRAM now run inside the command buffer that needs them, so commits no longer wait for them.
+- Fixed two command queues that share a Managed buffer: one of them could read the buffer before the other had finished uploading it.
 
 ## [0.3.2] - 2026-12-29
 

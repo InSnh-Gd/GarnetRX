@@ -735,33 +735,20 @@ inline void sync_sampled_render_surfaces(
     }
 }
 
-/* Upload all Managed dual-copy buffers referenced by this RenderPass strictly after
- * didModifyRange: and before GFX submission, propagating GL2_INV to batchSpec. */
-inline NSError * _Nullable sync_render_managed_buffers(
+/* Calls fn(buffer, may_write) for every buffer this render pass uses. Stops at the first error. */
+template <typename Fn>
+inline NSError * _Nullable for_each_render_managed_buffer(
     const RenderEncoderPools &pools,
     const std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> &colors,
-    GarnetNativeTexture *depthTex,
-    GarnetNativeTexture *stencilTex,
-    bool &ioAccelNeedsGl2Inv) {
-    auto syncBuf = [&](GarnetNativeBuffer *mbuf, bool markGpuWritten) -> NSError * {
-        if (!mbuf || ![mbuf gmIsManagedDualCopy]) return nil;
-        NSError *upErr = nil;
-        if (![mbuf gmSyncManagedUploadIfNeeded:&upErr]) {
-            return upErr ?: gm::native::mtl::make_native_objc_error(
-                4, @"Managed dual-copy render upload failed");
-        }
-        if ([mbuf gmConsumeManagedNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
-        if (markGpuWritten && ![mbuf gmIsReadOnly]) {
-            [mbuf gmMarkManagedGpuWritten];
-        }
-        return nil;
-    };
-    auto syncTexParent = [&](GarnetNativeTexture *tex, bool markGpuWritten) -> NSError * {
+    GarnetNativeTexture * _Nullable depthTex,
+    GarnetNativeTexture * _Nullable stencilTex,
+    Fn &&syncBuf) {
+    auto syncTexParent = [&](GarnetNativeTexture *tex, bool mayWrite) -> NSError * {
         if (!tex) return nil;
         GarnetNativeTexture *root = [tex gmRootTexture] ?: tex;
         id parent = root.buffer;
         if (parent && [parent isKindOfClass:[GarnetNativeBuffer class]]) {
-            return syncBuf(static_cast<GarnetNativeBuffer *>(parent), markGpuWritten);
+            return syncBuf(static_cast<GarnetNativeBuffer *>(parent), mayWrite);
         }
         return nil;
     };
@@ -802,6 +789,20 @@ inline NSError * _Nullable sync_render_managed_buffers(
         if (NSError *e = syncTexSlice(rd.objTextures)) return e;
     }
     return nil;
+}
+
+/* Upload all Managed dual-copy buffers referenced by this RenderPass strictly after
+ * didModifyRange: and before GFX submission, propagating GL2_INV to batchSpec. */
+inline NSError * _Nullable sync_render_managed_buffers(
+    const RenderEncoderPools &pools,
+    const std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> &colors,
+    GarnetNativeTexture *depthTex,
+    GarnetNativeTexture *stencilTex,
+    bool &ioAccelNeedsGl2Inv) {
+    return for_each_render_managed_buffer(
+        pools, colors, depthTex, stencilTex, [&](GarnetNativeBuffer *buf, bool mayWrite) {
+            return gm::native::mtl::sync_managed_dual_copy_buf(buf, mayWrite, true, ioAccelNeedsGl2Inv);
+        });
 }
 
 } /* namespace gm::native::render_detail */

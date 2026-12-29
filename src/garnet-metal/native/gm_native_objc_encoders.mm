@@ -2173,17 +2173,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     GarnetNativeBuffer *syncBuf = isBuf ? static_cast<GarnetNativeBuffer *>(resource) : nil;
     GarnetNativeTexture *syncTex = isTex ? static_cast<GarnetNativeTexture *>(resource) : nil;
     if (needsHostSync && [syncBuf gmIsManagedDualCopy]) {
-        /* Explicit host-visibility sync for Managed resources (SDMA VRAM->GTT readback if dual-copy). */
-        [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
-            NSError *rbErr = nil;
-            if (![syncBuf gmSyncManagedReadbackIfNeeded:&rbErr]) return rbErr;
-#if defined(__x86_64__) || defined(__i386__)
-            __builtin_ia32_mfence();
-#else
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
-            return nil;
-        }];
+        /* Copied by the GPU in order with the work around it; the CPU sees it once the command buffer completes. */
+        gm::native::mtl::BlitCopyItem item;
+        item.srcBuf = syncBuf;
+        item.dstBuf = syncBuf;
+        item.managedCopy = gm::native::mtl::ManagedCopyKind::Readback;
+        [_cmdBuf gmAppendBlitCopy:item];
     } else if (needsHostSync && syncTex) {
         if (gm::native::resource_sync::needs_core_animation_flush(
                 true, syncTex.gmValidatedDesc.storage_mode == gm::native::mtl::MtlStorageMode::Managed)) {

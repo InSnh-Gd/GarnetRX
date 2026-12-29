@@ -211,8 +211,11 @@ static void test_two_queues(void) {
             [cb commit];
             if (i) ok1 = finish(cb); else ok0 = finish(cb);
         });
-        CHECK(ok0 && ok1 && mismatch(o0, 0, n, round * 3000) == n && mismatch(o1, 0, n, round * 3000 + 1) == n,
-              "two queues round=%u ok=%d/%d", round, ok0, ok1);
+        const NSUInteger at0 = mismatch(o0, 0, n, round * 3000), at1 = mismatch(o1, 0, n, round * 3000 + 1);
+        CHECK(ok0 && ok1 && at0 == n && at1 == n, "two queues round=%u ok=%d/%d bad=%lu/%lu off by %d/%d", round, ok0, ok1,
+              (unsigned long)at0, (unsigned long)at1,
+              at0 < n ? (int)(((const uint32_t *)o0.contents)[at0] - round * 3000 - (uint32_t)at0) : 0,
+              at1 < n ? (int)(((const uint32_t *)o1.contents)[at1] - round * 3000 - 1 - (uint32_t)at1) : 0);
     }
 }
 
@@ -266,6 +269,7 @@ static void test_long_chain(void) {
     }
 }
 
+/* Every command buffer waits, so that no driver can merge several uploads into one. */
 static void bench(void) {
     for (NSUInteger n = 65536; n <= 4194304; n *= 8) {
         id<MTLBuffer> src = buffer(n * 4, MTLResourceStorageModeManaged), dst = buffer(n * 4, MTLResourceStorageModeManaged);
@@ -273,21 +277,21 @@ static void bench(void) {
         double best = 1e9;
         for (int rep = 0; rep < 5; ++rep) {
             const CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-            id<MTLCommandBuffer> cb = nil;
             for (int i = 0; i < 40; ++i) {
                 @autoreleasepool {
                     [src didModifyRange:NSMakeRange(0, n * 4)];
-                    cb = [q1 commandBuffer];
+                    id<MTLCommandBuffer> cb = [q1 commandBuffer];
                     dispatch_add(cb, src, dst, (uint32_t)i, n);
                     sync_to_cpu(cb, dst);
                     [cb commit];
+                    if (!finish(cb)) {
+                        CHECK(false, "bench n=%lu: %s", (unsigned long)n, cb.error.localizedDescription.UTF8String ?: "");
+                        return;
+                    }
                 }
             }
-            const BOOL ok = finish(cb);
-            CHECK(ok && mismatch(dst, 0, n, 39) == n, "bench n=%lu rep=%d: %s", (unsigned long)n, rep,
-                  cb.error.localizedDescription.UTF8String ?: "wrong data");
-            if (!ok) return;
             best = MIN(best, (CFAbsoluteTimeGetCurrent() - t0) / 40 * 1e6);
+            CHECK(mismatch(dst, 0, n, 39) == n, "bench n=%lu rep=%d: wrong data", (unsigned long)n, rep);
         }
         printf("bench upload+dispatch+sync %8lu KiB: %8.1f us per command buffer\n", (unsigned long)(n / 256), best);
     }

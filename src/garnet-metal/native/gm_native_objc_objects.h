@@ -220,6 +220,7 @@ struct NativeResProfileCounters {
     std::atomic<uint64_t> tex_vram_tiled{0ull}, tex_vram_linear{0ull}, tex_gtt{0ull}, tex_dcc{0ull};
     std::atomic<uint64_t> buf_vram{0ull}, buf_gtt{0ull};
     std::atomic<uint64_t> managed_sync_uploads{0ull}, managed_sync_readbacks{0ull}, tex_replace_sync_compute{0ull};
+    std::atomic<uint64_t> managed_gpu_uploads{0ull}, managed_gpu_readbacks{0ull};
     static NativeResProfileCounters &instance() {
         static NativeResProfileCounters *c = new NativeResProfileCounters();
         return *c;

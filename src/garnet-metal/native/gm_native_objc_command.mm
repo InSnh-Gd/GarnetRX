@@ -20,6 +20,7 @@
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_command_render_coalesce.h"
+#import "gm_native_objc_managed_copy.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 
@@ -1889,47 +1890,12 @@ static const void *gm_resource_root(id obj) {
     };
 
     size_t retainListSyncedCount = 0u;
-    auto syncManagedBuffersForBatch = [&](const gm::native::mtl::ExecBatch &b,
-                                          bool consumeGl2Inv,
-                                          bool &outNeedsGl2Inv) -> NSError * {
-        using gm::native::mtl::sync_managed_dual_copy_buf;
-        outNeedsGl2Inv = false;
-        if (!_core || _core->managedDualCopyCount.load(std::memory_order_relaxed) == 0u) {
-            return nil;
-        }
-        for (size_t ri = retainListSyncedCount; ri < retainList.size(); ++ri) {
-            id obj = retainList[ri];
-            if (obj && [obj isKindOfClass:[GarnetNativeBuffer class]]) {
-                if (NSError *e = sync_managed_dual_copy_buf(
-                        static_cast<GarnetNativeBuffer *>(obj), true, consumeGl2Inv, outNeedsGl2Inv)) return e;
-            }
-        }
-        if (consumeGl2Inv) retainListSyncedCount = retainList.size();
-        for (const auto &d : b.dispatches) {
-            for (GarnetNativeBuffer *mbuf : d.retainedBuffers) {
-                const bool mayW = gm::native::mtl::compute_dispatch_buffer_may_write(d, mbuf);
-                if (NSError *e = sync_managed_dual_copy_buf(mbuf, mayW, consumeGl2Inv, outNeedsGl2Inv)) return e;
-            }
-            for (size_t ti = 0u; ti < d.textures.size(); ++ti) {
-                GarnetNativeTexture *tex = d.textures[ti];
-                id parent = tex ? ([tex gmRootTexture] ?: tex).buffer : nil;
-                if (parent && [parent isKindOfClass:[GarnetNativeBuffer class]]) {
-                    const bool isW = (ti < d.textureWritten.size()) ? (d.textureWritten[ti] != 0u) : true;
-                    if (NSError *e = sync_managed_dual_copy_buf(
-                            static_cast<GarnetNativeBuffer *>(parent), isW, consumeGl2Inv, outNeedsGl2Inv)) return e;
-                }
-            }
-        }
-        for (const auto &c : b.copies) {
-            if (NSError *e = sync_managed_dual_copy_buf(c.srcBuf, false, consumeGl2Inv, outNeedsGl2Inv)) return e;
-            if (NSError *e = sync_managed_dual_copy_buf(c.dstBuf, true, consumeGl2Inv, outNeedsGl2Inv)) return e;
-        }
-        for (const auto &f : b.fills) {
-            if (NSError *e = sync_managed_dual_copy_buf(f.dstBuf, true, consumeGl2Inv, outNeedsGl2Inv)) return e;
-        }
-        return nil;
-    };
-
+    gm::native::mtl::ManagedCopyGuard managedCopies;
+    if (NSError *failure = _core ? gm::native::mtl::resolve_managed_copies(
+            *_core, queue, submitDeadline.remaining_ns(), retainList, managedCopies, work) : nil) {
+        poisonAllRemaining(0u, failure);
+        return failure;
+    }
     if (NSError *failure = gm::native::mtl::plan_compute_batches(
             *_core, queue ? [queue gmEngineStateSnapshot] : gm::native::QueueEngineState{}, work)) {
         poisonAllRemaining(0u, failure);
@@ -2022,7 +1988,10 @@ static const void *gm_resource_root(id obj) {
             batch.kind == gm::native::mtl::ExecBatchKind::AsyncWork) {
             const bool consumeGl2 = (batch.kind == gm::native::mtl::ExecBatchKind::Compute ||
                                      batch.kind == gm::native::mtl::ExecBatchKind::RenderPass);
-            if (NSError *merr = syncManagedBuffersForBatch(batch, consumeGl2, batchManagedNeedsGl2Inv)) {
+            const bool managed = _core && _core->managedDualCopyCount.load(std::memory_order_relaxed) != 0u;
+            if (NSError *merr = !managed ? nil : gm::native::mtl::sync_managed_buffers_for_batch(
+                    retainList, retainListSyncedCount, batch, consumeGl2, managedCopies,
+                    batchManagedNeedsGl2Inv)) {
                 poisonAllRemaining(batchIdx, merr);
                 return merr;
             }
@@ -2334,6 +2303,10 @@ static const void *gm_resource_root(id obj) {
                 if (kernels[i].bindings && kernels[i].bindings->writes_pointers)
                     batchHasCpuAccessibleWrite = true;
                 if (item.indirectVA != 0ull) batchHasCpuAccessibleRead = true;
+                /* The CPU-side half: written by the CPU before an upload, read by it after a readback. */
+                using gm::native::mtl::ManagedCopyKind;
+                if (item.managedCopy == ManagedCopyKind::Upload) batchHasCpuAccessibleRead = true;
+                if (item.managedCopy == ManagedCopyKind::Readback) batchHasCpuAccessibleWrite = true;
                 for (GarnetNativeBuffer *rb : item.retainedBuffers) {
                     if (!rb) continue;
                     if (rb.storageMode != MTLStorageModePrivate && ![rb gmIsManagedVramResident]) {
@@ -2542,6 +2515,7 @@ static const void *gm_resource_root(id obj) {
             if (queue) {
                 [queue gmSetLastComputeSeq:seq tlVal:computeTlSig];
             }
+            managedCopies.submitted(batch, queue);
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::BlitCopy) {
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);
@@ -2637,9 +2611,11 @@ static const void *gm_resource_root(id obj) {
                         retainObj(c.dstBuf);
                         spans.push_back({c.srcVA, c.dstVA, c.size, true});
                         if (c.srcBuf && c.srcBuf.storageMode != MTLStorageModePrivate &&
-                            ![c.srcBuf gmIsManagedVramResident]) hasCpuRead = true;
+                            (![c.srcBuf gmIsManagedVramResident] ||
+                             c.managedCopy == gm::native::mtl::ManagedCopyKind::Upload)) hasCpuRead = true;
                         if (c.dstBuf && c.dstBuf.storageMode != MTLStorageModePrivate &&
-                            ![c.dstBuf gmIsManagedVramResident]) hasCpuWrite = true;
+                            (![c.dstBuf gmIsManagedVramResident] ||
+                             c.managedCopy == gm::native::mtl::ManagedCopyKind::Readback)) hasCpuWrite = true;
                     }
                     if (NSError *ret = gm::native::mtl::submit_compute_blit_run(
                             cbEnv, false, spans.data(), nullptr, spans.size(),
@@ -2681,6 +2657,7 @@ static const void *gm_resource_root(id obj) {
                 }
                 ci = runEnd;
             }
+            managedCopies.submitted(batch, queue);
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::BlitFill) {
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);

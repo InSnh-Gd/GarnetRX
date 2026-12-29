@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #if defined(__APPLE__)
@@ -840,6 +841,8 @@ static bool probe_host_range_readonly(const void *ptr,
     gm::native::NativeBuffer _vramBo;
     gm::native::NativeManagedBufferState _managedState;
     std::mutex _managedMu;
+    std::condition_variable _managedUploadDone;
+    bool _managedUploading; /* guarded by _managedMu */
     std::shared_ptr<gm::native::mtl::SparseResource> _sparse;
 }
 
@@ -920,10 +923,6 @@ static bool probe_host_range_readonly(const void *ptr,
             return nil;
         }
         core->runner->count_client_resource(_bo);
-        {
-            auto &rc = gm::native::mtl::NativeResProfileCounters::instance();
-            (_bo.is_vram ? rc.buf_vram : rc.buf_gtt).fetch_add(1ull, std::memory_order_relaxed);
-        }
         if (dualCopyOn) {
             _managedState.init(static_cast<uint64_t>(length), _bo.gpu_va, isFullBar, true);
             if (_managedState.wants_eager_vram_promotion(true)) {
@@ -939,6 +938,12 @@ static bool probe_host_range_readonly(const void *ptr,
                     core->runner->free_buffer(_vramBo);
                 }
             }
+        }
+        {
+            /* Count where the GPU reads the buffer, not where its CPU-side half lives. */
+            auto &rc = gm::native::mtl::NativeResProfileCounters::instance();
+            (_bo.is_vram || _managedState.vram_resident ? rc.buf_vram : rc.buf_gtt)
+                .fetch_add(1ull, std::memory_order_relaxed);
         }
     }
 
@@ -1451,7 +1456,9 @@ static bool probe_host_range_readonly(const void *ptr,
     void *shadowCpu = nullptr;
     void *vramCpu = nullptr;
     {
-        std::lock_guard<std::mutex> lock(_managedMu);
+        std::unique_lock<std::mutex> lock(_managedMu);
+        /* Another queue may be copying ranges it already took: the buffer is not ready before it ends. */
+        _managedUploadDone.wait(lock, [&] { return !_managedUploading; });
         if (!_managedState.consume_upload_ranges(ranges,
                                                  gm::native::kManagedMaxDirtyRanges,
                                                  rangeCount)) {
@@ -1461,7 +1468,18 @@ static bool probe_host_range_readonly(const void *ptr,
         dstBase = _vramBo.gpu_va;
         shadowCpu = _bo.cpu;
         vramCpu = _vramBo.cpu;
+        _managedUploading = true;
     }
+    struct UploadEnd {
+        GarnetNativeBuffer *buf;
+        ~UploadEnd() {
+            {
+                std::lock_guard<std::mutex> lock(buf->_managedMu);
+                buf->_managedUploading = false;
+            }
+            buf->_managedUploadDone.notify_all();
+        }
+    } uploadEnd{self};
     if (!_core || srcBase == 0ull || dstBase == 0ull || rangeCount == 0u) {
         std::lock_guard<std::mutex> lock(_managedMu);
         _managedState.restore_upload_ranges(ranges, rangeCount);
@@ -1603,6 +1621,94 @@ static bool probe_host_range_readonly(const void *ptr,
         }
     }
     return sr.ok ? YES : NO;
+}
+
+- (BOOL)gmTakeManagedUploadForOwner:(const void *)owner
+                             copies:(std::vector<gm::native::mtl::BlitCopyItem> *)copies
+                            foreign:(BOOL *)foreign {
+    gm::native::NativeManagedBufferState::DirtyRange ranges[gm::native::kManagedMaxDirtyRanges] = {};
+    uint32_t count = 0u;
+    if (!_core || !copies) return NO;
+    std::lock_guard<std::mutex> lock(_managedMu);
+    *foreign = _managedState.has_foreign_async_upload(owner) ? YES : NO;
+    if (*foreign || !_managedState.vram_resident || _bo.gpu_va == 0ull || _vramBo.gpu_va == 0ull) return NO;
+    bool cpuWrites = _managedState.has_cpu_dirty;
+    for (uint32_t i = 0u; i < _managedState.dirty_range_count; ++i) {
+        cpuWrites = cpuWrites && gm::native::managed_wants_wc_fast_upload(
+            _managedState.dirty_ranges[i].length, _bo.cpu != nullptr, _vramBo.cpu != nullptr);
+    }
+    if (cpuWrites ||
+        !_managedState.begin_async_upload(owner, ranges, gm::native::kManagedMaxDirtyRanges, count))
+        return NO;
+    for (uint32_t i = 0u; i < count; ++i) {
+        gm::native::mtl::BlitCopyItem item;
+        item.srcBuf = self;
+        item.dstBuf = self;
+        item.srcVA = _bo.gpu_va + ranges[i].offset;
+        item.dstVA = _vramBo.gpu_va + ranges[i].offset;
+        item.size = ranges[i].length;
+        item.managedCopy = gm::native::mtl::ManagedCopyKind::Upload;
+        copies->push_back(item);
+    }
+    /* The CPU wrote the source and the copy writes the destination: neither may be read from a stale line. */
+    _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
+    _managedState.mark_upload_completed();
+    gm::native::mtl::NativeResProfileCounters::instance().managed_gpu_uploads.fetch_add(
+        1ull, std::memory_order_relaxed);
+    return YES;
+}
+
+- (void)gmPublishManagedUploadWithComputeSeq:(uint64_t)computeSeq sdmaSeq:(uint64_t)sdmaSeq {
+    std::lock_guard<std::mutex> lock(_managedMu);
+    _managedState.publish_async_upload(computeSeq, sdmaSeq);
+}
+
+- (void)gmAbandonManagedUpload {
+    std::lock_guard<std::mutex> lock(_managedMu);
+    _managedState.abandon_async_upload();
+}
+
+- (BOOL)gmOrderManagedUploadForOwner:(const void *)owner
+                            repeated:(BOOL *)repeated
+                           timeoutNS:(uint64_t)timeoutNS
+                               error:(NSError * _Nullable * _Nullable)error {
+    gm::native::NativeManagedBufferState::AsyncUploadWait wait{};
+    {
+        std::lock_guard<std::mutex> lock(_managedMu);
+        wait = _managedState.order_async_upload(owner);
+        *repeated = wait.repeated ? YES : NO;
+    }
+    if (!wait.needed || !_core || !_core->runner) return YES;
+    std::string err;
+    if ((wait.compute_seq != 0ull && !_core->runner->wait_seqno(wait.compute_seq, timeoutNS, err)) ||
+        (wait.sdma_seq != 0ull && !_core->runner->wait_sdma_seqno(wait.sdma_seq, timeoutNS, err))) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                4, [NSString stringWithFormat:@"Managed upload of another queue did not finish: %s", err.c_str()]);
+        }
+        return NO;
+    }
+    std::lock_guard<std::mutex> lock(_managedMu);
+    _managedState.finish_async_upload(wait);
+    return YES;
+}
+
+- (BOOL)gmResolveManagedReadback:(gm::native::mtl::BlitCopyItem *)item force:(BOOL)force {
+    std::lock_guard<std::mutex> lock(_managedMu);
+    if (!item || !_managedState.vram_resident || _bo.gpu_va == 0ull || _vramBo.gpu_va == 0ull ||
+        (!force && !_managedState.gpu_written))
+        return NO;
+    item->srcVA = _vramBo.gpu_va;
+    item->dstVA = _bo.gpu_va;
+    item->size = _managedState.logical_length;
+    gm::native::mtl::NativeResProfileCounters::instance().managed_gpu_readbacks.fetch_add(
+        1ull, std::memory_order_relaxed);
+    return YES;
+}
+
+- (BOOL)gmConsumeManagedReadback {
+    std::lock_guard<std::mutex> lock(_managedMu);
+    return _managedState.consume_readback_needed() ? YES : NO;
 }
 
 - (BOOL)gmIsPrivate {

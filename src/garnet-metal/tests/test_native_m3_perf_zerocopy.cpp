@@ -1890,6 +1890,64 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
           "ManagedDualCopy: synchronizeResource readback consumed once");
 
     /* Small-BAR lazy promotion state + 85%/70% hysteresis (no oscillation at 71..84%). */
+    /* Uploads that run on the GPU: ordered on their own queue, waited for or repeated by others. */
+    {
+        const int q1 = 0, q2 = 0;
+        const auto fresh = [] {
+            NativeManagedBufferState st{};
+            st.init(256ull * 1024ull, 0x100000ull, true, true);
+            (void)st.attach_vram(0x900000ull);
+            st.record_cpu_dirty_range(0ull, 128ull * 1024ull);
+            return st;
+        };
+        NativeManagedBufferState::DirtyRange r[kManagedMaxDirtyRanges] = {};
+        uint32_t n = 0u;
+
+        auto st = fresh();
+        CHECK(!st.begin_async_upload(nullptr, r, kManagedMaxDirtyRanges, n) && st.has_cpu_dirty,
+              "ManagedGpuUpload: work without a queue keeps the blocking path");
+        CHECK(st.begin_async_upload(&q1, r, kManagedMaxDirtyRanges, n) && n == 1u &&
+                  r[0].length == 128ull * 1024ull && !st.has_cpu_dirty,
+              "ManagedGpuUpload: takes the dirty ranges once");
+        st.record_cpu_dirty_range(200ull * 1024ull, 64ull);
+        CHECK(!st.begin_async_upload(&q1, r, kManagedMaxDirtyRanges, n) && st.has_cpu_dirty,
+              "ManagedGpuUpload: no second upload while one is unsubmitted");
+        CHECK(!st.order_async_upload(&q1).needed && st.dirty_range_count == 1u,
+              "ManagedGpuUpload: the owning queue does not wait for itself");
+
+        /* q1 has taken the ranges but not submitted: q2 must see them as dirty, not as uploaded. */
+        CHECK(st.has_foreign_async_upload(&q2) && !st.has_foreign_async_upload(&q1),
+              "ManagedGpuUpload: only other queues see an outstanding upload");
+        const auto again = st.order_async_upload(&q2);
+        CHECK(!again.needed && again.repeated && st.dirty_range_count == 2u,
+              "ManagedGpuUpload: another queue repeats an unsubmitted upload");
+        CHECK(!st.begin_async_upload(&q2, r, kManagedMaxDirtyRanges, n) &&
+                  st.consume_upload_ranges(r, kManagedMaxDirtyRanges, n) && n == 2u,
+              "ManagedGpuUpload: the repeat takes the blocking path");
+
+        st.publish_async_upload(7ull, 0ull);
+        auto w = st.order_async_upload(&q2);
+        CHECK(w.needed && !w.repeated && w.compute_seq == 7ull && w.sdma_seq == 0ull && !st.has_cpu_dirty,
+              "ManagedGpuUpload: another queue waits for a submitted upload");
+        st.publish_async_upload(9ull, 3ull);
+        st.finish_async_upload(w);
+        w = st.order_async_upload(&q2);
+        CHECK(w.needed && w.compute_seq == 9ull && w.sdma_seq == 3ull,
+              "ManagedGpuUpload: finishing an old wait keeps a newer upload");
+        st.finish_async_upload(w);
+        CHECK(!st.order_async_upload(&q2).needed, "ManagedGpuUpload: a finished upload is waited for once");
+        st.record_cpu_dirty_range(0ull, 4096ull);
+        CHECK(st.begin_async_upload(&q2, r, kManagedMaxDirtyRanges, n),
+              "ManagedGpuUpload: another queue can take over afterwards");
+
+        st = fresh();
+        (void)st.begin_async_upload(&q1, r, kManagedMaxDirtyRanges, n);
+        st.abandon_async_upload();
+        CHECK(st.has_cpu_dirty && st.dirty_ranges[0].length == 128ull * 1024ull &&
+                  st.begin_async_upload(&q2, r, kManagedMaxDirtyRanges, n),
+              "ManagedGpuUpload: a failed command buffer leaves the ranges dirty");
+    }
+
     NativeManagedBufferState smallbar_st{};
     smallbar_st.init(128ull * 1024ull, 0x300000ull, false, true);
     CHECK(!smallbar_st.wants_eager_vram_promotion(true),
