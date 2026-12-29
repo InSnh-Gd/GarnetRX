@@ -895,6 +895,17 @@ extension L10nKey {
         case .techGroupDisplay: return "显示与传感器"
         case .techGroupVideo: return "Vulkan 与视频"
         case .techGroupSecurity: return "安全与恢复"
+        case .hudTitle: return "Garnet 显卡监控"
+        case .hudTempEdgeHotspot: return "核心 / 热点温度"
+        case .hudPower: return "整卡功耗"
+        case .hudGfxClock: return "核心频率"
+        case .hudVram: return "显存占用"
+        case .hudFan: return "风扇"
+        case .hudNoLiveTelemetry: return "暂无法读取实时遥测"
+        case .hudOpenGarnet: return "打开 Garnet"
+        case .hudHideMenuBar: return "隐藏状态栏监控"
+        case .appsMpsFP32Exact: return "精确 FP32 MPS 着色器"
+        case .appsMpsFP32ExactNote: return "为此应用设置 GARNET_MPS_FP32_MODE=exact，回退纯 FP32 着色器而不使用三项拆分 WMMA。"
         }
     }
 }

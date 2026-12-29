@@ -11,6 +11,7 @@ final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegat
     private var window: NSWindow?
     private var splitViewController: NSSplitViewController?
     private var refreshToolbarItem: NSToolbarItem?
+    private var hudController: MenuBarHudController?
     private let model = GarnetAppModel()
 
     private static let refreshItemIdentifier = NSToolbarItem.Identifier("GarnetRefresh")
@@ -33,9 +34,45 @@ final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegat
         }
         buildMainMenu()
         showMainWindow()
+        hudController = MenuBarHudController(model: model)
         updateWindowChrome()
         NSApp.activate()
         model.refreshAll()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        hudController?.teardown()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard let route = GarnetURLRoute.parse(url) else { continue }
+            switch route {
+            case .openTab(let tabName):
+                switch tabName {
+                case "overview": model.selectedTab = .overview
+                case "cooling": model.selectedTab = .cooling
+                case "display": model.selectedTab = .display
+                case "apps": model.selectedTab = .apps
+                case "vulkan": model.selectedTab = .vulkan
+                case "metalfx": model.selectedTab = .metalfx
+                case "install": model.selectedTab = .install
+                case "opencore": model.selectedTab = .opencore
+                case "diagnostics": model.selectedTab = .diagnostics
+                default: break
+                }
+                window?.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            case .hudShow:
+                hudController?.setHudVisible(true)
+            case .hudHide:
+                hudController?.setHudVisible(false)
+            case .hudToggle:
+                hudController?.toggleHudVisible()
+            case .applyProfile(let profileName):
+                _ = GarnetControlXPCClient.applyNamedProfile(profileName)
+            }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

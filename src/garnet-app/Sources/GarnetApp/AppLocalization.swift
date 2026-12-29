@@ -915,6 +915,17 @@ enum L10nKey: String, CaseIterable {
     case techGroupDisplay
     case techGroupVideo
     case techGroupSecurity
+    case hudTitle
+    case hudTempEdgeHotspot
+    case hudPower
+    case hudGfxClock
+    case hudVram
+    case hudFan
+    case hudNoLiveTelemetry
+    case hudOpenGarnet
+    case hudHideMenuBar
+    case appsMpsFP32Exact
+    case appsMpsFP32ExactNote
 }
 
 /// Copy lookup for the two supported languages. Pure functions: no state, no actor isolation.
@@ -1933,6 +1944,17 @@ extension L10nKey {
         case .techGroupDisplay: return "Display & Sensors"
         case .techGroupVideo: return "Vulkan & Video"
         case .techGroupSecurity: return "Security & Recovery"
+        case .hudTitle: return "Garnet GPU HUD"
+        case .hudTempEdgeHotspot: return "Edge / Hotspot"
+        case .hudPower: return "Board Power"
+        case .hudGfxClock: return "GFX Clock"
+        case .hudVram: return "VRAM"
+        case .hudFan: return "Fan"
+        case .hudNoLiveTelemetry: return "Live telemetry unavailable"
+        case .hudOpenGarnet: return "Open Garnet"
+        case .hudHideMenuBar: return "Hide HUD"
+        case .appsMpsFP32Exact: return "Exact FP32 MPS Shaders"
+        case .appsMpsFP32ExactNote: return "Sets GARNET_MPS_FP32_MODE=exact for this app, disabling 3-term split-precision FP32 Conv2D WMMA."
         }
     }
 }

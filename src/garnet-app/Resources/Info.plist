@@ -32,5 +32,16 @@
 	<string>0.4.0-alpha</string>
 	<key>GarnetChannel</key>
 	<string>cutting-edge</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>org.garnet.url</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>garnet</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

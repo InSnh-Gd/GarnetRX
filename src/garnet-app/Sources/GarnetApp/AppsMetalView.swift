@@ -278,6 +278,17 @@ private struct AppTuningProfileRow: View {
                 .disabled(disabled)
                 .help(L10n.text(.appsGameModeNote, lang))
 
+                Toggle(L10n.text(.appsMpsFP32Exact, lang), isOn: Binding(
+                    get: { profile.mpsFP32Exact },
+                    set: { next in
+                        var updated = profile
+                        updated.mpsFP32Exact = next
+                        onUpdate(updated)
+                    }
+                ))
+                .disabled(disabled)
+                .help(L10n.text(.appsMpsFP32ExactNote, lang))
+
                 Picker(L10n.text(.appsFrameRateCap, lang), selection: Binding<Int>(
                     get: { AppColdCacheConfig.normalizeFpsCap(profile.fpsCap) ?? 0 },
                     set: { next in

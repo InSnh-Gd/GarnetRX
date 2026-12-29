@@ -19,6 +19,8 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
     public var afmfStrict: Bool
     public var fpsCap: Int?
     public var gameMode: Bool?
+    public var mpsFP32Exact: Bool
+    public var smuProfileName: String?
 
     public init(
         id: String,
@@ -33,7 +35,9 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
         experimentalAFMF: Bool = false,
         afmfStrict: Bool = true,
         fpsCap: Int? = nil,
-        gameMode: Bool? = nil
+        gameMode: Bool? = nil,
+        mpsFP32Exact: Bool = false,
+        smuProfileName: String? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -48,6 +52,8 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
         self.afmfStrict = afmfStrict
         self.fpsCap = AppColdCacheConfig.normalizeFpsCap(fpsCap)
         self.gameMode = gameMode
+        self.mpsFP32Exact = mpsFP32Exact
+        self.smuProfileName = smuProfileName
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -64,6 +70,8 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
         case afmfStrict
         case fpsCap
         case gameMode
+        case mpsFP32Exact
+        case smuProfileName
     }
 
     public init(from decoder: Decoder) throws {
@@ -83,6 +91,8 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
         let decodedFps = try c.decodeIfPresent(Int.self, forKey: .fpsCap)
         self.fpsCap = AppColdCacheConfig.normalizeFpsCap(decodedFps)
         self.gameMode = try c.decodeIfPresent(Bool.self, forKey: .gameMode)
+        self.mpsFP32Exact = try c.decodeIfPresent(Bool.self, forKey: .mpsFP32Exact) ?? false
+        self.smuProfileName = try c.decodeIfPresent(String.self, forKey: .smuProfileName)
     }
 }
 
@@ -95,6 +105,8 @@ public struct AppProfilePatch: Equatable, Sendable {
     public var afmfStrict: Bool?
     public var fpsCap: Int?
     public var gameMode: Bool?
+    public var mpsFP32Exact: Bool?
+    public var smuProfileName: String?
 
     public init(
         asyncPSO: Bool? = nil,
@@ -213,6 +225,7 @@ public enum AppColdCacheConfig {
     public static let envAFMFStrict = "GARNET_AFMF_STRICT"
     public static let envFpsCap = "GARNET_FPS_CAP"
     public static let envGameMode = "GARNET_GAME_MODE"
+    public static let envMpsFP32Mode = "GARNET_MPS_FP32_MODE"
     public static let minFpsCap = 15
     public static let maxFpsCap = 1000
 
@@ -632,6 +645,12 @@ public enum AppColdCacheConfig {
             overrides[envGameMode] = "0"
         } else if profile?.gameMode == true {
             overrides[envGameMode] = "1"
+        }
+
+        if let explicitMps = baseEnv[envMpsFP32Mode], !explicitMps.isEmpty {
+            overrides[envMpsFP32Mode] = explicitMps
+        } else if profile?.mpsFP32Exact == true {
+            overrides[envMpsFP32Mode] = "exact"
         }
         return overrides
     }
