@@ -1048,23 +1048,15 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
             return gSlot[idx];
         };
 
-        if (ws) {
-            if (gWsSlot < kMaxSessions) return kIOReturnExclusiveAccess;
-            const uint32_t limit = multi ? kMaxSessions : 1u;
-            for (uint32_t i = 0u; i < limit; ++i) {
-                Session *cand = ensureSlot(i);
-                if (!cand) return kIOReturnNoMemory;
-                if (!cand->open) {
-                    chosen = cand;
-                    chosenSlot = i;
-                    break;
-                }
-            }
-        } else {
-            // Reserve slot 0 for WindowServer whenever multi-session is enabled.
-            const uint32_t start = multi ? 1u : 0u;
-            const uint32_t limit = multi ? kMaxSessions : 1u;
+        if (ws && gWsSlot < kMaxSessions) return kIOReturnExclusiveAccess;
+        // Slot 0 is reserved for WindowServer whenever multi-session is enabled.
+        const uint32_t start = (!ws && multi) ? 1u : 0u;
+        const uint32_t limit = multi ? kMaxSessions : 1u;
+        // A slot whose user queue could not be removed never gets one again. Take such a slot
+        // only when no other is free, so one bad exit does not cost every later process its queue.
+        for (uint32_t pass = 0u; pass < 2u && !chosen; ++pass) {
             for (uint32_t i = start; i < limit; ++i) {
+                if (pass == 0u && gMesUmq.sessionSlotTombstoned(i)) continue;
                 Session *cand = ensureSlot(i);
                 if (!cand) return kIOReturnNoMemory;
                 if (!cand->open) {

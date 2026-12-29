@@ -257,6 +257,11 @@ bool MesUmqManager::isQuarantined() const {
     return table_.quarantined;
 }
 
+bool MesUmqManager::sessionSlotTombstoned(uint32_t sessionSlot) const {
+    return sessionSlot < GARNET_UMQ_MAX_SESSIONS &&
+           __atomic_load_n(&table_.session_tombstoned[sessionSlot], __ATOMIC_ACQUIRE);
+}
+
 uint32_t MesUmqManager::activeCount() const {
     return __atomic_load_n(&activeCountAtomic_, __ATOMIC_ACQUIRE);
 }

@@ -509,7 +509,7 @@ static inline void garnet_umq_tombstone_slot(struct GarnetUmqTable *t, uint32_t 
     t->slot_tombstoned[gslot] = true;
     const uint32_t sess_slot = gslot / GARNET_UMQ_MAX_QUEUES_PER_SESSION;
     if (sess_slot < GARNET_UMQ_MAX_SESSIONS) {
-        t->session_tombstoned[sess_slot] = true;
+        __atomic_store_n(&t->session_tombstoned[sess_slot], true, __ATOMIC_RELEASE);
     }
 }
 

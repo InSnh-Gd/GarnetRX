@@ -1909,6 +1909,9 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               mgr.createQueue(dev, gmc, mes, 2u, 0x9098ull, 1098u, 0x888800000ull, in0a, ctrl0a, &tombOut) == kUmqKrAborted &&
               gart.mapped.size() == gartBeforeTombstoneRetry,
               "tombstoned slots 1 and 2 permanently refuse reuse (preserving leaked GART PTEs and BAR2 pages)");
+        check(mgr.sessionSlotTombstoned(1u) && mgr.sessionSlotTombstoned(2u) &&
+              !mgr.sessionSlotTombstoned(3u) && !mgr.sessionSlotTombstoned(GARNET_UMQ_MAX_SESSIONS),
+              "the session allocator can see which slots lost their user queue");
     }
 
     // Per-session 16-bit PASID helper + PASID lookup + async fault-isolation preserveLeakRecord semantics.

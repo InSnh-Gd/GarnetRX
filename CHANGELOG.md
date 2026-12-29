@@ -19,6 +19,7 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Memory of a command buffer that timed out is now released once the GPU has finished with it.
 - Fixed slow window dragging and dropped frames around HDR video: surfaces in use no longer fall back to CPU copies when the surface cache is full.
 - A GPU write to a surface that the process may only read now fails its command buffer instead of faulting the GPU.
+- Fixed every new program losing its direct GPU queue until reboot after one program quit with long GPU work still running.
 - Compute work on large Metal buffers is faster, up to 1.7x for kernels that read memory in scattered order: these buffers now use 2 MiB pages.
 
 ## [0.3.2] - 2026-12-29
