@@ -123,7 +123,7 @@ struct OpsShape {
 };
 
 constexpr OpsShape ops_shape(bool dispOn) {
-    return OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V7, dispOn ? GARNET_DISP_F_ON : 0u };
+    return OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V8, dispOn ? GARNET_DISP_F_ON : 0u };
 }
 
 // IOAccelDisplayPipe::init calls createResource(NULL, 0x40) unconditionally, and
@@ -516,7 +516,59 @@ constexpr bool ws_close_can_rearm(uint32_t rearmCount, bool hung) {
     return !hung && rearmCount < kWsRearmBudget;
 }
 
-// ---- Display pipe submit / BAR0 recovery copy bounds -----------------------
+// ---- Display pipe submit / validate / BAR0 recovery copy bounds ------------
+constexpr uint32_t kIoReturnOk     = 0u;
+constexpr uint32_t kIoReturnBadArg = 0xe00002c2u;
+constexpr uint32_t kIoReturnAbort  = 0xe00002ebu;
+constexpr uint32_t kMaxTxnDimPx    = 16384u;
+constexpr uint64_t kMaxTxnRowBytes = 131072ull; // 16384 * 8 bytes/pixel ('RGhA')
+
+struct TxnValidateIn {
+    bool     txnPtrOk    { false };
+    bool     classOk     { false };
+    bool     hung        { false };
+    bool     fieldsKnown { false };
+    uint64_t dirtyMask   { 0ull };
+    bool     hasPlane0   { false };
+    bool     resPtrValid { true };
+    bool     surfPtrValid{ true };
+    bool     surfPresent { false };
+    bool     surfKnown   { false };
+    uint32_t surfW       { 0u };
+    uint32_t surfH       { 0u };
+    uint64_t surfBpr     { 0ull };
+    uint32_t surfBpe     { 0u };
+};
+
+// Pure validation contract for GarnetDisplayPipe::validateTransaction (slot 276).
+// Rejects null/non-canonical/wrong-class transactions, hung GPUs, non-canonical
+// plane0 resource/IOSurface pointers, and zero/oversized/overflowing surface geometry.
+constexpr uint32_t validate_txn_verdict(const TxnValidateIn &in) {
+    if (!in.txnPtrOk || !in.classOk || !in.fieldsKnown) return kIoReturnBadArg;
+    if (in.hung) return kIoReturnAbort;
+    if (in.hasPlane0) {
+        if (!in.resPtrValid || !in.surfPtrValid) return kIoReturnBadArg;
+        if (in.surfPresent) {
+            if (!in.surfKnown) return kIoReturnBadArg;
+            if (in.surfW == 0u || in.surfH == 0u ||
+                in.surfW > kMaxTxnDimPx || in.surfH > kMaxTxnDimPx) {
+                return kIoReturnBadArg;
+            }
+            const uint64_t minBpe = (in.surfBpe != 0u) ? static_cast<uint64_t>(in.surfBpe) : 4ull;
+            if (minBpe > 16ull) return kIoReturnBadArg;
+            const uint64_t minBpr = static_cast<uint64_t>(in.surfW) * minBpe;
+            if (in.surfBpr < minBpr || in.surfBpr > kMaxTxnRowBytes) {
+                return kIoReturnBadArg;
+            }
+            // Reject byte-size overflow (bpr * h > UINT32_MAX).
+            if (in.surfBpr > (0xFFFFFFFFull / static_cast<uint64_t>(in.surfH))) {
+                return kIoReturnBadArg;
+            }
+        }
+    }
+    return kIoReturnOk;
+}
+
 constexpr uint32_t submit_result(bool statusKnown, uint32_t txnStatus) {
     return (statusKnown && txnStatus != 0u) ? txnStatus : kWillPerform;
 }

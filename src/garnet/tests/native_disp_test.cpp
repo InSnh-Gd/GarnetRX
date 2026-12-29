@@ -1036,7 +1036,7 @@ struct MockEnv {
 void test_pure_helpers(Suite &s) {
     const OpsShape on = ops_shape(true);
     const OpsShape off = ops_shape(false);
-    s.check(on.abi == GARNET_METAL_ABI && on.size == GARNET_METAL_OPS_V7 && on.dispFlags == GARNET_DISP_F_ON,
+    s.check(on.abi == GARNET_METAL_ABI && on.size == GARNET_METAL_OPS_V8 && on.dispFlags == GARNET_DISP_F_ON,
             "ops_shape(true) enables GARNET_DISP_F_ON");
     s.check(off.abi == GARNET_METAL_ABI && off.dispFlags == 0u,
             "ops_shape(false) clears dispFlags");
@@ -3833,6 +3833,75 @@ void test_transition_busy_race_and_submit_skip(Suite &s) {
     }
 }
 
+void test_validate_transaction_slot276(Suite &s) {
+    // Pure verdict checks.
+    TxnValidateIn good {};
+    good.txnPtrOk = true;
+    good.classOk = true;
+    good.fieldsKnown = true;
+    good.hasPlane0 = true;
+    good.resPtrValid = true;
+    good.surfPtrValid = true;
+    good.surfPresent = true;
+    good.surfKnown = true;
+    good.surfW = 3840u;
+    good.surfH = 2160u;
+    good.surfBpr = 3840ull * 4ull;
+    good.surfBpe = 4u;
+    s.check(validate_txn_verdict(good) == kIoReturnOk, "validate_txn_verdict accepts valid 4K BGRA8 plane0");
+
+    TxnValidateIn badNull = good;
+    badNull.txnPtrOk = false;
+    s.check(validate_txn_verdict(badNull) == kIoReturnBadArg, "validate_txn_verdict rejects null txn");
+
+    TxnValidateIn badHung = good;
+    badHung.hung = true;
+    s.check(validate_txn_verdict(badHung) == kIoReturnAbort, "validate_txn_verdict rejects hung GPU");
+
+    TxnValidateIn badDim = good;
+    badDim.surfW = kMaxTxnDimPx + 1u;
+    s.check(validate_txn_verdict(badDim) == kIoReturnBadArg, "validate_txn_verdict rejects >16K width");
+
+    TxnValidateIn badBpr = good;
+    badBpr.surfBpr = 100ull;
+    s.check(validate_txn_verdict(badBpr) == kIoReturnBadArg, "validate_txn_verdict rejects undersized bpr");
+
+    TxnValidateIn badOvf = good;
+    badOvf.surfW = 16384u;
+    badOvf.surfH = 16384u;
+    badOvf.surfBpr = 131072ull;
+    badOvf.surfBpe = 8u;
+    // 131072 * 16384 = 2 GiB (fits in UINT32_MAX); test overflow at 16384*400000 > UINT32_MAX via bpr > kMaxTxnRowBytes
+    badOvf.surfBpr = kMaxTxnRowBytes + 4ull;
+    s.check(validate_txn_verdict(badOvf) == kIoReturnBadArg, "validate_txn_verdict rejects >max rowBytes");
+
+    // End-to-end slot 276 hook_dispatch checks via MockEnv.
+    MockEnv env;
+    env.setupDefaultObjects();
+    uint64_t ret = 999ull;
+    uint64_t argGood[1] = { env.txnAddr };
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 276u, env.pipeAddr, argGood, 1u, &ret) == 1 &&
+            ret == kIoReturnOk,
+            "slot 276 accepts valid plane0 transaction");
+
+    uint64_t argNull[1] = { 0ull };
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 276u, env.pipeAddr, argNull, 1u, &ret) == 1 &&
+            ret == kIoReturnBadArg,
+            "slot 276 rejects null transaction pointer");
+
+    env.isHung = true;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 276u, env.pipeAddr, argGood, 1u, &ret) == 1 &&
+            ret == kIoReturnAbort,
+            "slot 276 rejects transaction when GPU is hung");
+    env.isHung = false;
+
+    // Corrupt plane0 IOSurface width to 0 -> rejected honestly.
+    env.mem.wr<uint64_t>(env.surfAddr + kSurfW, 0ull);
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 276u, env.pipeAddr, argGood, 1u, &ret) == 1 &&
+            ret == kIoReturnBadArg,
+            "slot 276 rejects zero-width plane0 surface");
+}
+
 }  // namespace
 
 int main() {
@@ -3859,6 +3928,7 @@ int main() {
     test_odm_dual_hubp_flip_latch_retire_and_teardown(s);
     test_tiled_4bpp_to_8bpp_fp16_and_back_dml_slots(s);
     test_transition_busy_race_and_submit_skip(s);
+    test_validate_transaction_slot276(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

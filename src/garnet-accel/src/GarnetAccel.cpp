@@ -70,8 +70,10 @@
 #define GARNET_R_IOAccelDisplayMachine_269  bool
 #define GARNET_R_IOAccelDisplayMachine_270  bool
 #define GARNET_R_IOAccelDisplayPipe_267     void *
+#define GARNET_R_IOAccelDisplayPipe_276     IOReturn
 #define GARNET_R_IOAccelDisplayPipe_278     bool
 #define GARNET_R_IOAccelDisplayPipe_279     IOReturn
+#define GARNET_R_IOAccelMemory_44           IOReturn
 #define GARNET_R_IOAccelMemoryMap_46        bool
 #define GARNET_R_IOAccelMemoryMap_47        bool
 #define GARNET_R_IOAccelMemoryMap_48        bool
@@ -91,6 +93,15 @@ void garnet_stats_add_channel(IOAccelStatistics2 *self, const char *name, uint64
     __asm__("__ZN18IOAccelStatistics210addChannelEPKcy");
 void garnet_stats_set_channel_value(IOAccelStatistics2 *self, uint64_t chId, uint64_t value)
     __asm__("__ZN18IOAccelStatistics215setChannelValueEyy");
+void garnet_family_report_gpu_restart(IOGraphicsAccelerator2 *self, IOAccelSubmitter2 *submitter,
+                                      const char *reason, uint32_t flags, uint64_t extra)
+    __asm__("__ZN22IOGraphicsAccelerator216reportGPURestartEP17IOAccelSubmitter2PKcjy");
+void garnet_alloc_info_declare_sysmem(IOAccelAllocationInfo *self, uint64_t bytes,
+                                      int32_t pid, const char *desc)
+    __asm__("__ZN21IOAccelAllocationInfo29declareAdditionalSystemMemoryEyiPKc");
+void garnet_pipe_report_vrr_stamp(IOAccelDisplayPipe *self,
+                                  const garnetaccel::VrrStampWire *info)
+    __asm__("__ZN18IOAccelDisplayPipe18reportVRRStampInfoEP34IOAccelDisplayPipeVRRTimeStampInfo");
 }
 
 namespace {
@@ -186,10 +197,13 @@ public:
     virtual IOMemoryDescriptor *getStampMemory(unsigned int *n) override;
     virtual IOAccelEventMachine2 *newEventMachine() override;
     virtual IOAccelTask *createUserGPUTask() override;
+    virtual void _vslot309() override;
     virtual void populateAccelConfig(IOAccelConfig *cfg) override;
     virtual bool configureDevice(IOPCIDevice *pci) override;
     virtual void teardownDevice(IOPCIDevice *pci) override;
     virtual IOAccelTask *createKernelGPUTask() override;
+    virtual void _vslot315() override;
+    virtual void _vslot316() override;
     virtual IOAccelDisplayMachine *newDisplayMachine() override;
     virtual IOAccelSharedUserClient2 *newSharedUserClient() override;
     virtual void *newGLContext() override;
@@ -203,9 +217,11 @@ public:
     virtual IOAccelResource2 *newResource() override;
     virtual void _vslot336() override;
     virtual IOAccelMemoryMap *newMemoryMap() override;
+    virtual void _vslot347() override;
     virtual IOAccelCommandQueue *newCommandQueue() override;
 
     volatile uint32_t *stampVA() const { return fStampVA; }
+    garnetaccel::AccelLifecycleState fLifecycle {};
 
 private:
     IOService          *fDriver  { nullptr };
@@ -254,6 +270,7 @@ class GarnetVidMemory : public IOAccelVidMemory {
     OSDeclareDefaultStructors(GarnetVidMemory)
 public:
     virtual void free() override;
+    virtual IOReturn setPurgeable(unsigned int state, unsigned int *oldState) override;
     GARNET_TR_DECLS_GarnetVidMemory
 };
 
@@ -290,6 +307,9 @@ class GarnetDisplayPipe : public IOAccelDisplayPipe {
 public:
     GARNET_TR_DECLS_GarnetDisplayPipe
     virtual void _vslot277() override;
+    virtual void _vslot295() override;
+
+    volatile uint64_t fLastVrrStampNs { 0ull };
 };
 
 class GarnetStatistics : public IOAccelStatistics2 {
@@ -585,11 +605,120 @@ __attribute__((naked)) void GarnetAccelerator::_vslot336() {
     __asm__("jmp _garnet_accel_new_statistics");
 }
 
+static void garnet_gpu_restart_cb(void *cbCtx, uint32_t ringKind,
+                                  uint32_t guiltyPid, const char *reason) {
+    if (garnet_aux_killed() || !cbCtx) return;
+    auto *accel = static_cast<GarnetAccelerator *>(cbCtx);
+    char msg[192] {};
+    snprintf(msg, sizeof(msg), "Garnet GPU restart (ring=%s pid=%u): %s",
+             garnetaccel::restart_ring_name(ringKind),
+             static_cast<unsigned>(guiltyPid),
+             reason ? reason : "ring-reset");
+    garnet_family_report_gpu_restart(accel, nullptr, msg, ringKind,
+                                     static_cast<uint64_t>(guiltyPid));
+}
+
+extern "C" IOReturn garnet_accel_submit_swap_copy(GarnetAccelerator *self,
+                                                  void *ev,
+                                                  void *srcRes,
+                                                  void *dstRes) {
+    if (!srcRes || !dstRes) return kIOReturnBadArgument;
+    if (srcRes == dstRes) return kIOReturnSuccess;
+    if (!garnet_aux_killed() && gCtx && garnetaccel::swap_copy_enabled(gOps)) {
+        return static_cast<IOReturn>(gOps->submit_swap_copy(gCtx, self, ev, srcRes, dstRes));
+    }
+    return kIOReturnSuccess;
+}
+
+__attribute__((naked)) void GarnetAccelerator::_vslot309() {
+    __asm__("jmp _garnet_accel_submit_swap_copy");
+}
+
+// Software state coordination only: never double-quiesce hardware or wait on GPU locks.
+extern "C" void garnet_accel_will_sleep(GarnetAccelerator *self) {
+    if (self) {
+        const uint64_t epoch = garnetaccel::accel_on_will_sleep(&self->fLifecycle);
+        if (!garnet_aux_killed() && gCtx && garnetaccel::lifecycle_enabled(gOps)) {
+            gOps->notify_lifecycle(gCtx, GARNET_LIFECYCLE_WILL_SLEEP, epoch, 0ull);
+        }
+    }
+    using BaseFn = void (*)(IOGraphicsAccelerator2 *);
+    auto baseFn = reinterpret_cast<BaseFn>(garnet_ztvfam_IOGraphicsAccelerator2[2u + 315u]);
+    if (baseFn) baseFn(self);
+}
+
+__attribute__((naked)) void GarnetAccelerator::_vslot315() {
+    __asm__("jmp _garnet_accel_will_sleep");
+}
+
+extern "C" void garnet_accel_did_wake(GarnetAccelerator *self) {
+    using BaseFn = void (*)(IOGraphicsAccelerator2 *);
+    auto baseFn = reinterpret_cast<BaseFn>(garnet_ztvfam_IOGraphicsAccelerator2[2u + 316u]);
+    if (baseFn) baseFn(self);
+    if (self) {
+        const uint64_t epoch = garnetaccel::accel_on_did_wake(&self->fLifecycle);
+        if (!garnet_aux_killed() && gCtx && garnetaccel::lifecycle_enabled(gOps)) {
+            gOps->notify_lifecycle(gCtx, GARNET_LIFECYCLE_DID_WAKE, epoch, 0ull);
+        }
+    }
+}
+
+__attribute__((naked)) void GarnetAccelerator::_vslot316() {
+    __asm__("jmp _garnet_accel_did_wake");
+}
+
+extern "C" void garnet_accel_describe_allocs(GarnetAccelerator *self, IOAccelAllocationInfo *info) {
+    using BaseFn = void (*)(IOGraphicsAccelerator2 *, IOAccelAllocationInfo *);
+    auto baseFn = reinterpret_cast<BaseFn>(garnet_ztvfam_IOGraphicsAccelerator2[2u + 347u]);
+    if (baseFn) baseFn(self, info);
+
+    if (garnet_aux_killed() || !info || !gCtx || !garnetaccel::describe_allocs_enabled(gOps)) {
+        return;
+    }
+    constexpr uint32_t kMaxPids = 24u;
+    GarnetAllocEntry entries[kMaxPids] {};
+    GarnetAllocSummary summary {};
+    uint32_t count = 0u;
+    if (gOps->describe_allocations(gCtx, entries, kMaxPids, &count, &summary) != 0) {
+        return;
+    }
+    const uint32_t clamped = (count < kMaxPids) ? count : kMaxPids;
+    (void)garnetaccel::emit_driver_allocations(
+        entries, clamped, &summary, info,
+        [](void *ai, uint64_t bytes, int32_t pid, const char *desc) {
+            garnet_alloc_info_declare_sysmem(static_cast<IOAccelAllocationInfo *>(ai),
+                                             bytes, pid, desc);
+        });
+}
+
+__attribute__((naked)) void GarnetAccelerator::_vslot347() {
+    __asm__("jmp _garnet_accel_describe_allocs");
+}
+
+static void garnet_disp_maybe_report_vrr_stamp(GarnetDisplayPipe *self) {
+    if (!self || garnet_aux_killed() || !gCtx || !garnetaccel::vrr_stamp_enabled(gOps)) return;
+    const auto *raw = reinterpret_cast<const uint8_t *>(self);
+    const void *vrrBuf = nullptr;
+    const void *vrrClient = nullptr;
+    memcpy(&vrrBuf, raw + garnetaccel::kDisplayPipeVrrBufOffset, sizeof(vrrBuf));
+    memcpy(&vrrClient, raw + garnetaccel::kDisplayPipeVrrClientOffset, sizeof(vrrClient));
+    if (!vrrBuf || !vrrClient) return;
+
+    GarnetVrrStampSnapshot snap {};
+    if (gOps->get_vrr_stamp_info(gCtx, self, &snap) != 0) return;
+    const uint64_t prevNs = __atomic_load_n(&self->fLastVrrStampNs, __ATOMIC_ACQUIRE);
+    garnetaccel::VrrStampWire wire {};
+    if (!garnetaccel::pack_vrr_stamp_wire(&snap, prevNs, &wire)) return;
+    __atomic_store_n(&self->fLastVrrStampNs, wire.lastVblNs, __ATOMIC_RELEASE);
+    garnet_pipe_report_vrr_stamp(self, &wire);
+}
+
 extern "C" uint64_t garnet_disp_perform_txn(GarnetDisplayPipe *self, void *txn) {
     if (!garnet_aux_killed()) {
         uint64_t args[1] = { static_cast<uint64_t>(reinterpret_cast<uintptr_t>(txn)) };
         uint64_t rv = 0u;
         if (garnet_disphook_dispatch(GARNET_VC_DISPLAYPIPE, 277u, self, args, 1u, &rv)) {
+            garnet_disp_maybe_report_vrr_stamp(self);
             return rv;
         }
     }
@@ -600,6 +729,28 @@ extern "C" uint64_t garnet_disp_perform_txn(GarnetDisplayPipe *self, void *txn) 
 
 __attribute__((naked)) void GarnetDisplayPipe::_vslot277() {
     __asm__("jmp _garnet_disp_perform_txn");
+}
+
+extern "C" IOReturn garnet_disp_triage(GarnetDisplayPipe *self, char **buf, unsigned long long *rem) {
+    using BaseFn = IOReturn (*)(void *, char **, unsigned long long *);
+    auto baseFn = reinterpret_cast<BaseFn>(garnet_ztvfam_IOAccelDisplayPipe[2u + 295u]);
+    const IOReturn rc = baseFn ? baseFn(self, buf, rem) : kIOReturnSuccess;
+    if (rc == kIOReturnSuccess && !garnet_aux_killed() && gCtx &&
+        garnetaccel::display_triage_enabled(gOps) && buf && *buf && rem && *rem > 1ull) {
+        char triageText[320] {};
+        uint32_t outLen = 0u;
+        if (gOps->get_display_triage(gCtx, self, triageText, sizeof(triageText), &outLen) == 0 &&
+            outLen > 0u) {
+            uint64_t rem64 = static_cast<uint64_t>(*rem);
+            (void)garnetaccel::triage_append_line(buf, &rem64, triageText);
+            *rem = static_cast<unsigned long long>(rem64);
+        }
+    }
+    return rc;
+}
+
+__attribute__((naked)) void GarnetDisplayPipe::_vslot295() {
+    __asm__("jmp _garnet_disp_triage");
 }
 
 static void garnet_dict_set_u64(OSDictionary *dict, const char *key, uint64_t value) {
@@ -908,6 +1059,9 @@ bool GarnetAccelerator::configureDevice(IOPCIDevice *pci) {
         fStampVA = nullptr;
         return false;
     }
+    if (garnetaccel::restart_cb_enabled(gOps)) {
+        gOps->set_gpu_restart_callback(ctx, &garnet_gpu_restart_cb, this);
+    }
     return true;
 }
 
@@ -917,6 +1071,9 @@ void GarnetAccelerator::teardownDevice(IOPCIDevice *pci) {
     fStampVA = nullptr;
     if (fCtx) {
         void *ctx = fCtx;
+        if (garnetaccel::restart_cb_enabled(gOps)) {
+            gOps->set_gpu_restart_callback(ctx, nullptr, nullptr);
+        }
         fCtx = nullptr;
         if (gCtx == ctx) gCtx = nullptr;
         if (gOps && gOps->device_close) {
@@ -1184,6 +1341,33 @@ void GarnetVidMemory::free() {
         (void)garnet_vhook_dispatch(GARNET_VC_VIDMEMORY, 18u, this, nullptr, 0u, &rv);
     }
     IOAccelVidMemory::free();
+}
+
+IOReturn GarnetVidMemory::setPurgeable(unsigned int state, unsigned int *oldState) {
+    if (!garnet_aux_killed() && gCtx && garnetaccel::purgeable_enabled(gOps)) {
+        uint32_t garnetReq = GARNET_PURGE_NONVOLATILE;
+        if (garnetaccel::apple_to_garnet_purge_state(state, garnetReq)) {
+            void *resPtr = nullptr;
+            memcpy(&resPtr, reinterpret_cast<const uint8_t *>(this) + garnetaccel::kVidMemResourceOffset,
+                   sizeof(resPtr));
+            if (resPtr) {
+                uint32_t garnetOld = GARNET_PURGE_NONVOLATILE;
+                const int32_t rc = gOps->set_resource_purgeable(gCtx, resPtr, garnetReq, &garnetOld);
+                if (rc == kIOReturnBusy) {
+                    // Fail closed without unwiring live UMQ-mapped or scanout-pinned VRAM.
+                    if (oldState) *oldState = garnetaccel::garnet_to_apple_purge_state(garnetOld);
+                    return kIOReturnBusy;
+                }
+                if (rc == kIOReturnSuccess) {
+                    unsigned int baseOld = garnetaccel::kApplePurgeNonVolatile;
+                    (void)IOAccelVidMemory::setPurgeable(state, &baseOld);
+                    if (oldState) *oldState = garnetaccel::garnet_to_apple_purge_state(garnetOld);
+                    return kIOReturnSuccess;
+                }
+            }
+        }
+    }
+    return IOAccelVidMemory::setPurgeable(state, oldState);
 }
 
 void GarnetResource::free() {

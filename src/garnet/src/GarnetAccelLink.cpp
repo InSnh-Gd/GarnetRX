@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GarnetAccelLink.cpp: GarnetMetalOps ABI 7 table (224 bytes) connecting
+// GarnetAccelLink.cpp: GarnetMetalOps ABI 8 table (280 bytes) connecting
 // Garnet.kext to GarnetAccel.kext (IOAccelerator2), live IOAccelDisplayPipe
 // hooks & birth-arming pre_register, structured AppleGVA IORegistry publishing,
-// ABI 5/6/7 telemetry hooks, and IOAccelSubmitter2 delegation.
+// ABI 5/6/7 telemetry hooks, IOAccelSubmitter2 delegation, and ABI 8 restart,
+// allocation accounting, purgeable, triage/VRR, and lifecycle hooks.
 
 #include "GarnetAccelLink.hpp"
 
@@ -30,6 +31,7 @@
 #include "GarnetDriverInternal.hpp"
 #include "GarnetNativeABI.h"
 #include "GarnetNativeClient.hpp"
+#include "GarnetPrimaryFramebuffer.hpp"
 #include "GarnetUserClientABI.h"
 #include "GarnetUserspaceABI.h"
 #include "garnet_version.h"
@@ -86,6 +88,9 @@ IOService             *gAccel      { nullptr }; // retained from pre_register un
 volatile uint32_t      gLinked     { 0u };
 volatile uint32_t      gReadyNo    { 0u };
 volatile uint32_t      gAuxTraceLogLatch { 0u }; // 0=unset, 1=off, 2=on (opt-in garnet-aux-trace=1)
+volatile uint32_t      gAccelSuspended   { 0u };
+volatile uint64_t      gAccelSleepEpoch  { 0ull };
+volatile uint64_t      gAccelWakeEpoch   { 0ull };
 
 bool aux_trace_log_enabled() {
     uint32_t v = __atomic_load_n(&gAuxTraceLogLatch, __ATOMIC_ACQUIRE);
@@ -397,6 +402,7 @@ void op_device_close(void *ctx) {
         stampDma = d->stampDma;
         d->stampDma = amdgpu::GarnetDmaMapping {};
     }
+    amdgpu::n1c_set_gpu_restart_callback(nullptr, nullptr);
     rdna4disp_on_unlink();
     if (acc) acc->release();
     stampDma.release(amdgpu::n1c_hung());
@@ -746,6 +752,193 @@ int32_t op_get_telemetry_v3(void *ctx, struct GarnetTelemetryV3 *out) {
     return amdgpu::telemetry_v3_read(out);
 }
 
+void op_set_gpu_restart_callback(void *ctx, GarnetGpuRestartCallback cb, void *cbCtx) {
+    Dev *d = static_cast<Dev *>(ctx);
+    if (!cb) {
+        amdgpu::n1c_set_gpu_restart_callback(nullptr, nullptr);
+        return;
+    }
+    if (!d || d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&d->magic, __ATOMIC_ACQUIRE) != kDevMagic) {
+        return;
+    }
+    amdgpu::n1c_set_gpu_restart_callback(cb, cbCtx);
+}
+
+int32_t op_describe_allocations(void *ctx, struct GarnetAllocEntry *entries,
+                                uint32_t maxEntries, uint32_t *outCount,
+                                struct GarnetAllocSummary *outSummary) {
+    if (outCount) *outCount = 0u;
+    if (outSummary) *outSummary = GarnetAllocSummary {};
+    Dev *d = static_cast<Dev *>(ctx);
+    if (!d || d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&d->magic, __ATOMIC_ACQUIRE) != kDevMagic ||
+        __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) == 0u) {
+        return static_cast<int32_t>(kIOReturnNotReady);
+    }
+    static_assert(sizeof(GarnetAllocEntry) == sizeof(amdgpu::GarnetPidAllocEntry),
+                  "GarnetAllocEntry must match amdgpu::GarnetPidAllocEntry");
+    static_assert(sizeof(GarnetAllocSummary) == sizeof(amdgpu::GarnetDriverAllocSummary),
+                  "GarnetAllocSummary must match amdgpu::GarnetDriverAllocSummary");
+    constexpr uint32_t kStackMax = 32u;
+    const uint32_t cap = (entries && maxEntries > 0u)
+                             ? ((maxEntries < kStackMax) ? maxEntries : kStackMax)
+                             : 0u;
+    amdgpu::GarnetPidAllocEntry tmp[kStackMax] {};
+    uint32_t count = 0u;
+    uint64_t drvVram = 0ull, drvGtt = 0ull;
+    amdgpu::GarnetDriverAllocSummary sum {};
+    const IOReturn rc = amdgpu::ioaccel_res_describe_allocations(
+        cap ? tmp : nullptr, cap, &count, &drvVram, &drvGtt, &sum);
+    if (rc != kIOReturnSuccess) return static_cast<int32_t>(rc);
+    if (entries && count > 0u) {
+        const uint32_t n = (count < cap) ? count : cap;
+        for (uint32_t i = 0u; i < n; ++i) {
+            entries[i].pid          = tmp[i].pid;
+            entries[i].bo_count     = tmp[i].boCount;
+            entries[i].vram_bytes   = tmp[i].vramBytes;
+            entries[i].gtt_bytes    = tmp[i].gttBytes;
+            entries[i].shared_bytes = tmp[i].sharedBytes;
+        }
+    }
+    if (outCount) *outCount = count;
+    if (outSummary) {
+        outSummary->driver_vram_bytes = sum.driverVramBytes;
+        outSummary->driver_gtt_bytes  = sum.driverGttBytes;
+        outSummary->total_vram_bytes  = sum.totalVramBytes;
+        outSummary->total_gtt_bytes   = sum.totalGttBytes;
+        outSummary->pid_count         = sum.pidCount;
+        outSummary->overflow_count    = sum.overflowCount;
+    }
+    return static_cast<int32_t>(kIOReturnSuccess);
+}
+
+int32_t op_set_resource_purgeable(void *ctx, void *resSelf, uint32_t requestedState,
+                                  uint32_t *outOldState) {
+    if (outOldState) *outOldState = GARNET_PURGE_NONVOLATILE;
+    Dev *d = static_cast<Dev *>(ctx);
+    if (!d || d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&d->magic, __ATOMIC_ACQUIRE) != kDevMagic ||
+        __atomic_load_n(&gLinked, __ATOMIC_ACQUIRE) == 0u) {
+        return static_cast<int32_t>(kIOReturnNotReady);
+    }
+    return static_cast<int32_t>(
+        amdgpu::ioaccel_res_set_purgeable(resSelf, requestedState, outOldState));
+}
+
+int32_t op_get_display_triage(void *ctx, void *pipe, char *outText,
+                              uint32_t outCap, uint32_t *outLen) {
+    if (outLen) *outLen = 0u;
+    if (!outText || outCap == 0u) return static_cast<int32_t>(kIOReturnBadArgument);
+    outText[0] = '\0';
+    Dev *d = static_cast<Dev *>(ctx);
+    GarnetDriver *owner = nullptr;
+    if (gLinkLock && d) {
+        IOLockLock(gLinkLock);
+        const bool live = (d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic);
+        owner = live ? gOwner : nullptr;
+        if (owner) owner->retain();
+        IOLockUnlock(gLinkLock);
+    }
+    char fbBuf[160] {};
+    char dpBuf[160] {};
+    const bool haveFb = garnet_primary_fb_get_triage_data(owner, nullptr, fbBuf, sizeof(fbBuf));
+    if (owner) owner->release();
+    const size_t dpLen = rdna4disp_format_triage(pipe, dpBuf, sizeof(dpBuf));
+    int n = 0;
+    if (haveFb && fbBuf[0] != '\0' && dpLen > 0u) {
+        n = snprintf(outText, outCap, "%s | %s", fbBuf, dpBuf);
+    } else if (haveFb && fbBuf[0] != '\0') {
+        n = snprintf(outText, outCap, "%s", fbBuf);
+    } else if (dpLen > 0u) {
+        n = snprintf(outText, outCap, "%s", dpBuf);
+    } else {
+        return static_cast<int32_t>(kIOReturnNotReady);
+    }
+    if (n <= 0) {
+        outText[0] = '\0';
+        return static_cast<int32_t>(kIOReturnError);
+    }
+    const uint32_t written = (static_cast<uint32_t>(n) >= outCap)
+                                 ? (outCap - 1u)
+                                 : static_cast<uint32_t>(n);
+    if (outLen) *outLen = written;
+    return static_cast<int32_t>(kIOReturnSuccess);
+}
+
+int32_t op_get_vrr_stamp_info(void *ctx, void *pipe, struct GarnetVrrStampSnapshot *outInfo) {
+    (void)pipe;
+    if (!outInfo) return static_cast<int32_t>(kIOReturnBadArgument);
+    *outInfo = GarnetVrrStampSnapshot {};
+    Dev *d = static_cast<Dev *>(ctx);
+    GarnetDriver *owner = nullptr;
+    if (gLinkLock && d) {
+        IOLockLock(gLinkLock);
+        const bool live = (d == __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) && d->magic == kDevMagic);
+        owner = live ? gOwner : nullptr;
+        if (owner) owner->retain();
+        IOLockUnlock(gLinkLock);
+    }
+    rdna4fbprimary::VrrStampInfo vi {};
+    const bool ok = garnet_primary_fb_vrr_stamp_info(owner, &vi);
+    if (owner) owner->release();
+    if (!ok) return static_cast<int32_t>(kIOReturnNotReady);
+    outInfo->version         = vi.version;
+    outInfo->active_otg      = vi.activeOtg;
+    outInfo->flags           = vi.flags;
+    outInfo->min_hz          = vi.minHz;
+    outInfo->max_hz          = vi.maxHz;
+    outInfo->nominal_hz      = vi.nominalHz;
+    outInfo->vbl_period_us   = vi.vblPeriodUs;
+    outInfo->reserved0       = 0u;
+    outInfo->vbl_count       = vi.vblCount;
+    outInfo->last_vbl_ns     = vi.lastVblNs;
+    outInfo->mode_generation = vi.modeGeneration;
+    return static_cast<int32_t>(kIOReturnSuccess);
+}
+
+// Software-only lifecycle state coordination (never touches HW or acquires blocking locks).
+void op_notify_lifecycle(void *ctx, uint32_t event, uint64_t arg0, uint64_t arg1) {
+    (void)ctx;
+    (void)arg1;
+    switch (event) {
+    case GARNET_LIFECYCLE_WILL_SLEEP:
+        __atomic_store_n(&gAccelSuspended, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gAccelSleepEpoch, arg0, __ATOMIC_RELEASE);
+        break;
+    case GARNET_LIFECYCLE_DID_WAKE:
+        __atomic_store_n(&gAccelSuspended, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gAccelWakeEpoch, arg0, __ATOMIC_RELEASE);
+        break;
+    case GARNET_LIFECYCLE_MODE_WILL_CHG:
+        rdna4disp_on_dm_mode_change(true, arg0);
+        break;
+    case GARNET_LIFECYCLE_MODE_DID_CHG:
+        rdna4disp_on_dm_mode_change(false, arg0);
+        break;
+    default:
+        break;
+    }
+}
+
+int32_t op_submit_swap_copy(void *ctx, void *accel, void *event, void *srcRes, void *dstRes) {
+    (void)accel;
+    (void)event;
+    Dev *d = static_cast<Dev *>(ctx);
+    if (!d || d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&d->magic, __ATOMIC_ACQUIRE) != kDevMagic) {
+        return static_cast<int32_t>(kIOReturnNotReady);
+    }
+    if (!srcRes || !dstRes ||
+        !rdna4disp::kptr_ok(reinterpret_cast<uintptr_t>(srcRes)) ||
+        !rdna4disp::kptr_ok(reinterpret_cast<uintptr_t>(dstRes))) {
+        return static_cast<int32_t>(kIOReturnBadArgument);
+    }
+    if (amdgpu::n1c_hung()) return static_cast<int32_t>(kIOReturnAborted);
+    rdna4disp_note_swap_copy(srcRes, dstRes);
+    return static_cast<int32_t>(kIOReturnSuccess);
+}
+
 const GarnetMetalOps gOps = {
     /* magic        */ GARNET_METAL_OPS_MAGIC,
     /* abi          */ GARNET_METAL_ABI,
@@ -779,6 +972,13 @@ const GarnetMetalOps gOps = {
     /* sub_extmeth  */ &op_submitter_external_method,
     /* sub_clmem    */ &op_submitter_client_memory,
     /* get_telem_v3 */ &op_get_telemetry_v3,
+    /* restart_cb   */ &op_set_gpu_restart_callback,
+    /* desc_allocs  */ &op_describe_allocations,
+    /* set_purge    */ &op_set_resource_purgeable,
+    /* disp_triage  */ &op_get_display_triage,
+    /* vrr_stamp    */ &op_get_vrr_stamp_info,
+    /* lifecycle    */ &op_notify_lifecycle,
+    /* swap_copy    */ &op_submit_swap_copy,
 };
 
 const GarnetMetalOps gOpsOff = {
@@ -814,6 +1014,13 @@ const GarnetMetalOps gOpsOff = {
     /* sub_extmeth  */ &op_submitter_external_method,
     /* sub_clmem    */ &op_submitter_client_memory,
     /* get_telem_v3 */ &op_get_telemetry_v3,
+    /* restart_cb   */ &op_set_gpu_restart_callback,
+    /* desc_allocs  */ &op_describe_allocations,
+    /* set_purge    */ &op_set_resource_purgeable,
+    /* disp_triage  */ &op_get_display_triage,
+    /* vrr_stamp    */ &op_get_vrr_stamp_info,
+    /* lifecycle    */ &op_notify_lifecycle,
+    /* swap_copy    */ &op_submit_swap_copy,
 };
 
 } // namespace
@@ -906,7 +1113,8 @@ void shutdown(GarnetDriver *d) {
     } else {
         __atomic_store_n(&gLinked, 0u, __ATOMIC_RELEASE);
     }
-    // Disarm gate byte first while acc is still retained, then terminate and release.
+    // Unregister GPU restart callback and disarm gate byte first while acc is still retained.
+    amdgpu::n1c_set_gpu_restart_callback(nullptr, nullptr);
     rdna4disp_on_unlink();
     if (acc) {
         acc->terminate();

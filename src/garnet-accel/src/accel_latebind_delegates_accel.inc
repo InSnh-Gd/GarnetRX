@@ -24,10 +24,15 @@ enum AccelClassIdx : uint32_t {
 };
 
 struct LateAccelExtra {
-    IOService          *fDriver;
-    void               *fCtx;
-    IOMemoryDescriptor *fStampMD;
-    volatile uint32_t  *fStampVA;
+    IOService                       *fDriver;
+    void                            *fCtx;
+    IOMemoryDescriptor              *fStampMD;
+    volatile uint32_t               *fStampVA;
+    garnetaccel::AccelLifecycleState fLifecycle;
+};
+
+struct LateDisplayPipeExtra {
+    volatile uint64_t fLastVrrStampNs;
 };
 
 struct LateSubmitterExtra {
@@ -70,10 +75,16 @@ struct LateStatsExtra {
 
 uint32_t extra_bytes_for_class(uint32_t clsIdx) {
     if (clsIdx == kClsAccelerator) return static_cast<uint32_t>(sizeof(LateAccelExtra));
+    if (clsIdx == kClsDisplayPipe) return static_cast<uint32_t>(sizeof(LateDisplayPipeExtra));
     if (clsIdx == kClsStatistics)  return static_cast<uint32_t>(sizeof(LateStatsExtra));
     if (clsIdx == kClsSubmitter)   return static_cast<uint32_t>(sizeof(LateSubmitterExtra));
     if (clsIdx == kClsFramebuffer) return static_cast<uint32_t>(sizeof(LateFbExtra));
     return 0u;
+}
+
+LateDisplayPipeExtra *pipe_extra(void *self) {
+    return reinterpret_cast<LateDisplayPipeExtra *>(
+        static_cast<uint8_t *>(self) + gLate.classes[kClsDisplayPipe].extraOff);
 }
 
 LateAccelExtra *accel_extra(void *self) {
@@ -428,12 +439,26 @@ uint64_t late_sub_should_noop(void *)               { return 0u; }
 
 // ---- GarnetAccelerator ([0]) ----
 
+void late_gpu_restart_cb(void *cbCtx, uint32_t ringKind,
+                         uint32_t guiltyPid, const char *reason) {
+    if (late_aux_killed() || !cbCtx || !gLate.reportGpuRestartFn) return;
+    char msg[192] {};
+    snprintf(msg, sizeof(msg), "Garnet GPU restart (ring=%s pid=%u): %s",
+             garnetaccel::restart_ring_name(ringKind),
+             static_cast<unsigned>(guiltyPid),
+             reason ? reason : "ring-reset");
+    gLate.reportGpuRestartFn(cbCtx, nullptr, msg, ringKind, static_cast<uint64_t>(guiltyPid));
+}
+
 void late_accel_teardown(void *self, void *) {
     LateAccelExtra *ae = accel_extra(self);
     ae->fStampMD = nullptr;
     ae->fStampVA = nullptr;
     if (ae->fCtx) {
         void *ctx = ae->fCtx;
+        if (garnetaccel::restart_cb_enabled(gLate.ops)) {
+            gLate.ops->set_gpu_restart_callback(ctx, nullptr, nullptr);
+        }
         ae->fCtx = nullptr;
         if (gLate.ctx == ctx) gLate.ctx = nullptr;
         if (gLate.ops && gLate.ops->device_close) gLate.ops->device_close(ctx);
@@ -465,7 +490,67 @@ bool late_accel_configure(void *self, void *pci) {
         ae->fStampVA = nullptr;
         return false;
     }
+    if (garnetaccel::restart_cb_enabled(gLate.ops)) {
+        gLate.ops->set_gpu_restart_callback(ctx, &late_gpu_restart_cb, self);
+    }
     return true;
+}
+
+IOReturn late_accel_submit_swap_copy(void *self, void *ev, void *srcRes, void *dstRes) {
+    if (!srcRes || !dstRes) return kIOReturnBadArgument;
+    if (srcRes == dstRes) return kIOReturnSuccess;
+    if (!late_aux_killed() && gLate.ctx && garnetaccel::swap_copy_enabled(gLate.ops)) {
+        return static_cast<IOReturn>(gLate.ops->submit_swap_copy(gLate.ctx, self, ev, srcRes, dstRes));
+    }
+    return kIOReturnSuccess;
+}
+
+// Software state coordination only: never double-quiesce hardware or block under acceleratorLock.
+void late_accel_will_sleep(void *self) {
+    if (self) {
+        LateAccelExtra *ae = accel_extra(self);
+        const uint64_t epoch = garnetaccel::accel_on_will_sleep(&ae->fLifecycle);
+        if (!late_aux_killed() && gLate.ctx && garnetaccel::lifecycle_enabled(gLate.ops)) {
+            gLate.ops->notify_lifecycle(gLate.ctx, GARNET_LIFECYCLE_WILL_SLEEP, epoch, 0ull);
+        }
+    }
+    using BaseFn = void (*)(void *);
+    const uintptr_t base = parent_slot_fn(kClsAccelerator, gLate.slots.accelWillSleep);
+    if (base) reinterpret_cast<BaseFn>(base)(self);
+}
+
+void late_accel_did_wake(void *self) {
+    using BaseFn = void (*)(void *);
+    const uintptr_t base = parent_slot_fn(kClsAccelerator, gLate.slots.accelDidWake);
+    if (base) reinterpret_cast<BaseFn>(base)(self);
+    if (self) {
+        LateAccelExtra *ae = accel_extra(self);
+        const uint64_t epoch = garnetaccel::accel_on_did_wake(&ae->fLifecycle);
+        if (!late_aux_killed() && gLate.ctx && garnetaccel::lifecycle_enabled(gLate.ops)) {
+            gLate.ops->notify_lifecycle(gLate.ctx, GARNET_LIFECYCLE_DID_WAKE, epoch, 0ull);
+        }
+    }
+}
+
+void late_accel_describe_allocs(void *self, void *allocInfo) {
+    using BaseFn = void (*)(void *, void *);
+    const uintptr_t base = parent_slot_fn(kClsAccelerator, gLate.slots.accelDescribeAllocs);
+    if (base) reinterpret_cast<BaseFn>(base)(self, allocInfo);
+
+    if (late_aux_killed() || !allocInfo || !gLate.allocDeclareSysMemFn ||
+        !gLate.ctx || !garnetaccel::describe_allocs_enabled(gLate.ops)) {
+        return;
+    }
+    constexpr uint32_t kMaxPids = 24u;
+    GarnetAllocEntry entries[kMaxPids] {};
+    GarnetAllocSummary summary {};
+    uint32_t count = 0u;
+    if (gLate.ops->describe_allocations(gLate.ctx, entries, kMaxPids, &count, &summary) != 0) {
+        return;
+    }
+    const uint32_t clamped = (count < kMaxPids) ? count : kMaxPids;
+    (void)garnetaccel::emit_driver_allocations(
+        entries, clamped, &summary, allocInfo, gLate.allocDeclareSysMemFn);
 }
 
 IOService *late_accel_probe(void *self, IOService *provider, SInt32 *score) {
@@ -844,8 +929,21 @@ void late_em_write_barrier_elem(void *self, void *barRec, int ch, unsigned int v
 //      GarnetResource ([7]), Garnet2DContext ([8]), GarnetSharedUserClient ([9]),
 //      GarnetCommandQueue ([10]), GarnetDisplayPipe ([11]), GarnetStatistics ([12]) ----
 
-bool late_dm_will_change(void *) { return true; }
-bool late_dm_did_change(void *)  { return true; }
+bool late_dm_will_change(void *) {
+    const uint64_t epoch = garnetaccel::dm_on_mode_will_change(&gLate.dmLifecycle);
+    if (!late_aux_killed() && gLate.ctx && garnetaccel::lifecycle_enabled(gLate.ops)) {
+        gLate.ops->notify_lifecycle(gLate.ctx, GARNET_LIFECYCLE_MODE_WILL_CHG, epoch, 0ull);
+    }
+    return true;
+}
+
+bool late_dm_did_change(void *) {
+    const uint64_t epoch = garnetaccel::dm_on_mode_did_change(&gLate.dmLifecycle);
+    if (!late_aux_killed() && gLate.ctx && garnetaccel::lifecycle_enabled(gLate.ops)) {
+        gLate.ops->notify_lifecycle(gLate.ctx, GARNET_LIFECYCLE_MODE_DID_CHG, epoch, 0ull);
+    }
+    return true;
+}
 
 bool late_mm_dispatch(uint32_t op, void *self) {
     const bool ok = !late_aux_killed() && gLate.ops != nullptr && gLate.ctx != nullptr;
@@ -874,6 +972,34 @@ void late_vidmem_free(void *self) {
     using BaseFreeFn = void (*)(void *);
     const uintptr_t base = parent_slot_fn(kClsVidMemory, gLate.slots.vmFree);
     if (base) reinterpret_cast<BaseFreeFn>(base)(self);
+}
+
+IOReturn late_vidmem_set_purgeable(void *self, unsigned int state, unsigned int *oldState) {
+    using BaseFn = IOReturn (*)(void *, unsigned int, unsigned int *);
+    const uintptr_t base = parent_slot_fn(kClsVidMemory, gLate.slots.vmSetPurgeable);
+    if (!late_aux_killed() && self && gLate.ctx && garnetaccel::purgeable_enabled(gLate.ops)) {
+        uint32_t garnetReq = GARNET_PURGE_NONVOLATILE;
+        if (garnetaccel::apple_to_garnet_purge_state(state, garnetReq)) {
+            void *resPtr = nullptr;
+            memcpy(&resPtr, static_cast<const uint8_t *>(self) + garnetaccel::kVidMemResourceOffset,
+                   sizeof(resPtr));
+            if (resPtr) {
+                uint32_t garnetOld = GARNET_PURGE_NONVOLATILE;
+                const int32_t rc = gLate.ops->set_resource_purgeable(gLate.ctx, resPtr, garnetReq, &garnetOld);
+                if (rc == kIOReturnBusy) {
+                    if (oldState) *oldState = garnetaccel::garnet_to_apple_purge_state(garnetOld);
+                    return kIOReturnBusy;
+                }
+                if (rc == kIOReturnSuccess) {
+                    unsigned int baseOld = garnetaccel::kApplePurgeNonVolatile;
+                    if (base) (void)reinterpret_cast<BaseFn>(base)(self, state, &baseOld);
+                    if (oldState) *oldState = garnetaccel::garnet_to_apple_purge_state(garnetOld);
+                    return kIOReturnSuccess;
+                }
+            }
+        }
+    }
+    return base ? reinterpret_cast<BaseFn>(base)(self, state, oldState) : kIOReturnUnsupported;
 }
 
 uint64_t late_vidmem_phys_seg(void *self, unsigned long long off, unsigned long long *len) {
@@ -1126,15 +1252,71 @@ void *late_pipe_init_fb_res(void *self, unsigned int idx, void *res) {
     return base ? reinterpret_cast<BaseFn>(base)(self, idx, res) : nullptr;
 }
 
+IOReturn late_pipe_validate_txn(void *self, void *txn) {
+    if (!late_aux_killed()) {
+        uint64_t args[1] = { static_cast<uint64_t>(reinterpret_cast<uintptr_t>(txn)) };
+        uint64_t rv = 0u;
+        if (late_disphook(GARNET_VC_DISPLAYPIPE, 276u, self, args, 1u, &rv)) {
+            return static_cast<IOReturn>(rv);
+        }
+    }
+    using BaseFn = IOReturn (*)(void *, void *);
+    const uintptr_t base = parent_slot_fn(kClsDisplayPipe, gLate.slots.pipeValidateTxn);
+    return base ? reinterpret_cast<BaseFn>(base)(self, txn) : kIOReturnBadArgument;
+}
+
+void late_pipe_maybe_report_vrr_stamp(void *self) {
+    if (!self || late_aux_killed() || !gLate.pipeReportVrrFn ||
+        !gLate.ctx || !garnetaccel::vrr_stamp_enabled(gLate.ops)) {
+        return;
+    }
+    const auto *raw = static_cast<const uint8_t *>(self);
+    const void *vrrBuf = nullptr;
+    const void *vrrClient = nullptr;
+    memcpy(&vrrBuf, raw + garnetaccel::kDisplayPipeVrrBufOffset, sizeof(vrrBuf));
+    memcpy(&vrrClient, raw + garnetaccel::kDisplayPipeVrrClientOffset, sizeof(vrrClient));
+    if (!vrrBuf || !vrrClient) return;
+
+    GarnetVrrStampSnapshot snap {};
+    if (gLate.ops->get_vrr_stamp_info(gLate.ctx, self, &snap) != 0) return;
+    LateDisplayPipeExtra *pe = pipe_extra(self);
+    const uint64_t prevNs = __atomic_load_n(&pe->fLastVrrStampNs, __ATOMIC_ACQUIRE);
+    garnetaccel::VrrStampWire wire {};
+    if (!garnetaccel::pack_vrr_stamp_wire(&snap, prevNs, &wire)) return;
+    __atomic_store_n(&pe->fLastVrrStampNs, wire.lastVblNs, __ATOMIC_RELEASE);
+    gLate.pipeReportVrrFn(self, &wire);
+}
+
 uint64_t late_pipe_perform_txn(void *self, void *txn) {
     if (!late_aux_killed()) {
         uint64_t args[1] = { static_cast<uint64_t>(reinterpret_cast<uintptr_t>(txn)) };
         uint64_t rv = 0u;
-        if (late_disphook(GARNET_VC_DISPLAYPIPE, 277u, self, args, 1u, &rv)) return rv;
+        if (late_disphook(GARNET_VC_DISPLAYPIPE, 277u, self, args, 1u, &rv)) {
+            late_pipe_maybe_report_vrr_stamp(self);
+            return rv;
+        }
     }
     using BaseFn = uint64_t (*)(void *, void *);
     const uintptr_t base = parent_slot_fn(kClsDisplayPipe, gLate.slots.pipePerformTxn);
     return base ? reinterpret_cast<BaseFn>(base)(self, txn) : 0u;
+}
+
+IOReturn late_pipe_triage(void *self, char **buf, unsigned long long *rem) {
+    using BaseFn = IOReturn (*)(void *, char **, unsigned long long *);
+    const uintptr_t base = parent_slot_fn(kClsDisplayPipe, gLate.slots.pipeTriage);
+    const IOReturn rc = base ? reinterpret_cast<BaseFn>(base)(self, buf, rem) : kIOReturnSuccess;
+    if (rc == kIOReturnSuccess && !late_aux_killed() && gLate.ctx &&
+        garnetaccel::display_triage_enabled(gLate.ops) && buf && *buf && rem && *rem > 1ull) {
+        char triageText[320] {};
+        uint32_t outLen = 0u;
+        if (gLate.ops->get_display_triage(gLate.ctx, self, triageText, sizeof(triageText), &outLen) == 0 &&
+            outLen > 0u) {
+            uint64_t rem64 = static_cast<uint64_t>(*rem);
+            (void)garnetaccel::triage_append_line(buf, &rem64, triageText);
+            *rem = static_cast<unsigned long long>(rem64);
+        }
+    }
+    return rc;
 }
 
 bool late_pipe_is_txn_complete(void *self, void *txn) {

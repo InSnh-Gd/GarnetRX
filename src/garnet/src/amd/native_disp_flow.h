@@ -1363,7 +1363,58 @@ inline uint64_t iscomplete_flow(E &e, uint64_t pipe, uint64_t txn) {
     return done;
 }
 
-// ---- GarnetMetalOps::disp_hook dispatcher (slots 267/277/278/279) ----------
+// ---- Display pipe transaction validation (slot 276) ------------------------
+template <class E>
+inline uint64_t validate_txn_flow(E &e, uint64_t pipe, uint64_t txn) {
+    (void)pipe;
+    TxnValidateIn in {};
+    in.txnPtrOk = kptr_ok(txn);
+    in.hung     = e.hung();
+    if (in.txnPtrOk) {
+        in.classOk = e.class_is(txn, kTxnClass);
+    }
+    if (in.txnPtrOk && in.classOk) {
+        uint64_t dirty = 0ull;
+        uint32_t st = 0u;
+        if (e.rd64(txn + kTxnDirty, &dirty) && e.rd32(txn + kTxnStatus, &st)) {
+            in.fieldsKnown = true;
+            in.dirtyMask   = dirty;
+            if ((dirty & kDirtyPlane0) != 0ull) {
+                in.hasPlane0 = true;
+                uint64_t arr = 0ull;
+                if (!e.rd64(txn + kTxnPlanes, &arr) || !kptr_ok(arr)) {
+                    in.resPtrValid  = false;
+                    in.surfPtrValid = false;
+                } else {
+                    uint64_t res = 0ull, surf = 0ull;
+                    const bool okRes  = e.rd64(arr + kPlaneRes, &res);
+                    const bool okSurf = e.rd64(arr + kPlaneSurf, &surf);
+                    in.resPtrValid  = okRes && (res == 0ull || kptr_ok(res));
+                    in.surfPtrValid = okSurf && (surf == 0ull || kptr_ok(surf));
+                    if (in.surfPtrValid && surf != 0ull) {
+                        in.surfPresent = true;
+                        uint64_t w = 0ull, h = 0ull, bpr = 0ull;
+                        uint16_t bpe = 0u;
+                        if (e.rd64(surf + kSurfW, &w) &&
+                            e.rd64(surf + kSurfH, &h) &&
+                            e.rd64(surf + kSurfBpr, &bpr) &&
+                            e.rd16(surf + kSurfBpe, &bpe) &&
+                            w <= 0xFFFFFFFFull && h <= 0xFFFFFFFFull) {
+                            in.surfKnown = true;
+                            in.surfW     = static_cast<uint32_t>(w);
+                            in.surfH     = static_cast<uint32_t>(h);
+                            in.surfBpr   = bpr;
+                            in.surfBpe   = static_cast<uint32_t>(bpe);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return static_cast<uint64_t>(validate_txn_verdict(in));
+}
+
+// ---- GarnetMetalOps::disp_hook dispatcher (slots 267/276/277/278/279) ------
 template <class E>
 inline int hook_dispatch(E &e, uint32_t cls, uint32_t slot, uint64_t self,
                          const uint64_t *args, uint32_t nargs, uint64_t *ret) {
@@ -1373,6 +1424,10 @@ inline int hook_dispatch(E &e, uint32_t cls, uint32_t slot, uint64_t self,
     case 267u: // initFramebufferResource
         if (nargs != 2u) return 0;
         return init_fb_flow(e, self, args[1], ret);
+    case 276u: // validateTransaction
+        if (nargs != 1u) return 0;
+        *ret = validate_txn_flow(e, self, args[0]);
+        return 1;
     case 277u: // performTransaction
         if (nargs != 1u || !e.known_pipe(self)) return 0;
         guard_on_perform(e.guard());

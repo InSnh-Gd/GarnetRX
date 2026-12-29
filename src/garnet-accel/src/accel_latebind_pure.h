@@ -61,6 +61,12 @@ constexpr char kSymIOAccelStatsAddChannel[] =
     "__ZN18IOAccelStatistics210addChannelEPKcy";
 constexpr char kSymIOAccelStatsSetChannelValue[] =
     "__ZN18IOAccelStatistics215setChannelValueEyy";
+constexpr char kSymIOGraphicsAccelReportRestart[] =
+    "__ZN22IOGraphicsAccelerator216reportGPURestartEP17IOAccelSubmitter2PKcjy";
+constexpr char kSymIOAccelAllocInfoDeclareSysMem[] =
+    "__ZN21IOAccelAllocationInfo29declareAdditionalSystemMemoryEyiPKc";
+constexpr char kSymIOAccelDisplayPipeReportVRR[] =
+    "__ZN18IOAccelDisplayPipe18reportVRRStampInfoEP34IOAccelDisplayPipeVRRTimeStampInfo";
 
 enum AccelOwnerFamily : uint8_t {
     kOwnerIOAccel2    = 0,
