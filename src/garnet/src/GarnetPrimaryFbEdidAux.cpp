@@ -616,6 +616,7 @@ void AMDGarnetPrimaryFramebuffer::publishEdidProperty() {
     }
     IOLockUnlock(fFbLock);
     if (len >= rdna4edidmodes::BlockSize) {
+        (void)rdna4edidmodes::promotePreferredBaseDtdChecksumInvariant(copy, len);
         if (OSData *edidProp = OSData::withBytes(copy, static_cast<unsigned int>(len))) {
             setProperty("DDC,EDID", edidProp);
             edidProp->release();

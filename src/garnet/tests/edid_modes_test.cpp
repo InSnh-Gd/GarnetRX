@@ -958,6 +958,121 @@ int main() {
 		       "4-block HF-EEODB reads exact 512 B");
 	}
 
+	// ---- 5120x1440 DisplayID preference & checksum-invariant Base Block DTD swap ----
+	{
+		// 1. 5120x1440 super-ultrawide: Base Block DTD#0 holds fallback 3840x1080@60 (since
+		//    EDID 1.4 12-bit DTD caps at 4095 px), while DisplayID 2.0 Type VII holds preferred
+		//    5120x1440@120. build() must promote 5120x1440@120 to modes[0] and synthesize
+		//    additional refresh tiers at 5120x1440.
+		uint8_t edid5120[256] {};
+		static const uint8_t kHdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+		memcpy(edid5120, kHdr, 8u);
+		edid5120[18] = 1u;
+		edid5120[19] = 4u;
+		edid5120[126] = 1u; // 1 DisplayID extension block
+
+		// Base Block DTD#0: 3840x1080@60 (pclk = 266.50 MHz -> 26650 * 10 kHz)
+		uint8_t *dtd0 = edid5120 + 54u;
+		const uint16_t pclk10k = 26650u;
+		dtd0[0] = static_cast<uint8_t>(pclk10k & 0xFFu);
+		dtd0[1] = static_cast<uint8_t>(pclk10k >> 8);
+		dtd0[2] = static_cast<uint8_t>(3840u & 0xFFu);
+		dtd0[3] = static_cast<uint8_t>(160u & 0xFFu);
+		dtd0[4] = static_cast<uint8_t>(((3840u >> 8) << 4) | ((160u >> 8) & 0xFu));
+		dtd0[5] = static_cast<uint8_t>(1080u & 0xFFu);
+		dtd0[6] = static_cast<uint8_t>(31u & 0xFFu);
+		dtd0[7] = static_cast<uint8_t>(((1080u >> 8) << 4) | ((31u >> 8) & 0xFu));
+		dtd0[8] = 48u; dtd0[9] = 32u; dtd0[10] = 0x35u; dtd0[11] = 0u;
+		dtd0[17] = 0x1Au;
+
+		// Base Block DTD#1: 2560x1440@60 (pclk = 241.50 MHz -> 24150 * 10 kHz)
+		uint8_t *dtd1 = edid5120 + 72u;
+		const uint16_t pclk2 = 24150u;
+		dtd1[0] = static_cast<uint8_t>(pclk2 & 0xFFu);
+		dtd1[1] = static_cast<uint8_t>(pclk2 >> 8);
+		dtd1[2] = static_cast<uint8_t>(2560u & 0xFFu);
+		dtd1[3] = static_cast<uint8_t>(160u & 0xFFu);
+		dtd1[4] = static_cast<uint8_t>(((2560u >> 8) << 4) | ((160u >> 8) & 0xFu));
+		dtd1[5] = static_cast<uint8_t>(1440u & 0xFFu);
+		dtd1[6] = static_cast<uint8_t>(41u & 0xFFu);
+		dtd1[7] = static_cast<uint8_t>(((1440u >> 8) << 4) | ((41u >> 8) & 0xFu));
+		dtd1[8] = 48u; dtd1[9] = 32u; dtd1[10] = 0x35u; dtd1[11] = 0u;
+		dtd1[17] = 0x1Au;
+		fix_checksum(edid5120);
+
+		// Extension Block 1: DisplayID 2.0 Type VII (0x22) preferred 5120x1440@120Hz
+		// pclk = 947,000 kHz -> (947000 - 1) = 946999 = 0x0E7337 (1 kHz units)
+		uint8_t *did = edid5120 + 128u;
+		did[0] = 0x70u; // DisplayID extension tag
+		did[1] = 0x20u; // DisplayID 2.0
+		did[2] = 23u;   // section payload bytes (3 header + 20 timing)
+		did[3] = 0x03u; // product type
+		did[4] = 0x00u; // ext count
+		did[5] = 0x22u; // Type VII Detailed Timing Data Block
+		did[6] = 0x00u; // rev
+		did[7] = 20u;   // 1 entry = 20 bytes
+		const uint32_t clkMinus1 = 946999u;
+		did[8]  = static_cast<uint8_t>(clkMinus1 & 0xFFu);
+		did[9]  = static_cast<uint8_t>((clkMinus1 >> 8) & 0xFFu);
+		did[10] = static_cast<uint8_t>((clkMinus1 >> 16) & 0xFFu);
+		did[11] = 0x80u; // preferred = 1
+		const uint16_t hAct = 5120u - 1u, hBlk = 160u - 1u, hOff = 48u - 1u, hSw = 32u - 1u;
+		const uint16_t vAct = 1440u - 1u, vBlk = 56u - 1u, vOff = 3u - 1u, vSw = 10u - 1u;
+		did[12] = static_cast<uint8_t>(hAct & 0xFFu); did[13] = static_cast<uint8_t>(hAct >> 8);
+		did[14] = static_cast<uint8_t>(hBlk & 0xFFu); did[15] = static_cast<uint8_t>(hBlk >> 8);
+		did[16] = static_cast<uint8_t>(hOff & 0xFFu); did[17] = static_cast<uint8_t>((hOff >> 8) | 0x80u);
+		did[18] = static_cast<uint8_t>(hSw & 0xFFu);  did[19] = static_cast<uint8_t>(hSw >> 8);
+		did[20] = static_cast<uint8_t>(vAct & 0xFFu); did[21] = static_cast<uint8_t>(vAct >> 8);
+		did[22] = static_cast<uint8_t>(vBlk & 0xFFu); did[23] = static_cast<uint8_t>(vBlk >> 8);
+		did[24] = static_cast<uint8_t>(vOff & 0xFFu); did[25] = static_cast<uint8_t>(vOff >> 8);
+		did[26] = static_cast<uint8_t>(vSw & 0xFFu);  did[27] = static_cast<uint8_t>(vSw >> 8);
+		// DisplayID section checksum at did[5 + 23] = did[28]
+		uint32_t didSum = 0u;
+		for (size_t i = 1u; i < 28u; ++i) didSum += did[i];
+		did[28] = static_cast<uint8_t>((256u - (didSum & 0xFFu)) & 0xFFu);
+		fix_checksum(did);
+
+		rdna4edidmodes::ModeList ml5120 {};
+		(void)rdna4edidmodes::build(edid5120, sizeof(edid5120), 1920u, 1080u, 7680u, ml5120,
+		                            3000000000ULL, /*sameSizeOnly=*/false,
+		                            /*synthesizeRefreshSteps=*/true, /*capToFramebuffer=*/false);
+		expect(ml5120.count >= 3u &&
+		       ml5120.modes[0].timing.width == 5120u &&
+		       ml5120.modes[0].timing.height == 1440u &&
+		       ml5120.modes[0].timing.preferred &&
+		       ml5120.modes[0].timing.source == rdna4edidmodes::SourceDisplayId &&
+		       ml5120.modes[0].modeId == 1u,
+		       "5120x1440 DisplayID preferred mode promoted to modes[0]");
+		bool has5120_60 = false;
+		for (size_t i = 0u; i < ml5120.count; ++i) {
+			const auto &t = ml5120.modes[i].timing;
+			const uint32_t hz = (t.refreshMilliHz() + 500u) / 1000u;
+			if (t.width == 5120u && t.height == 1440u && hz == 60u) has5120_60 = true;
+		}
+		expect(has5120_60, "refresh-tier synthesis targets promoted 5120x1440 native resolution");
+
+		// 2. Checksum-invariant Base Block DTD swap: put smaller DTD in slot 0 and larger
+		//    DTD in slot 1, then verify byte 127 checksum is strictly invariant across swap.
+		uint8_t swapEdid[128] {};
+		memcpy(swapEdid, edid5120, 128u);
+		const uint8_t origCsum = swapEdid[127];
+		expect(rdna4edidmodes::swapBaseDtdsChecksumInvariant(swapEdid, 0u, 1u) &&
+		       swapEdid[127] == origCsum && rdna4edidmodes::baseBlockValid(swapEdid),
+		       "swapBaseDtdsChecksumInvariant preserves exact byte-127 checksum");
+		// Slot 0 now holds 2560x1440 (3.68M px), slot 1 holds 3840x1080 (4.14M px).
+		// promotePreferredBaseDtdChecksumInvariant must swap 3840x1080 back into slot 0
+		// without changing byte 127.
+		expect(rdna4edidmodes::promotePreferredBaseDtdChecksumInvariant(swapEdid, sizeof(swapEdid)) &&
+		       swapEdid[127] == origCsum && rdna4edidmodes::baseBlockValid(swapEdid),
+		       "promotePreferredBaseDtdChecksumInvariant promotes larger DTD with invariant checksum");
+		rdna4edidmodes::DetailedTiming t0 {};
+		expect(rdna4edidmodes::parseDtd(swapEdid + 54u, true, t0) && t0.width == 3840u && t0.height == 1080u,
+		       "promoted base DTD slot 0 holds 3840x1080");
+		// Rejects empty/monitor-descriptor slot (slot 2 is zero) fail-closed.
+		expect(!rdna4edidmodes::swapBaseDtdsChecksumInvariant(swapEdid, 0u, 2u),
+		       "swapBaseDtdsChecksumInvariant rejects empty descriptor slot");
+	}
+
 	std::printf("edid_modes_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }
