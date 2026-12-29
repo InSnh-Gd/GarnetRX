@@ -670,4 +670,123 @@ func runPayloadRootPinTests(tempRoot: URL, check: (String, Bool) -> Void) throws
               realValidPassed && realWrongPinRejected && realAdHocRejected && realNoEKURejected)
     }
     #endif
+
+    // 8. AMFIAnchor.kext and GarnetRecover.efi signer/integrity gating before writing to EFI.
+    let efiSecPayload = workDir.appendingPathComponent("efi-sec-payload")
+    try fm.createDirectory(at: efiSecPayload.appendingPathComponent("optional"), withIntermediateDirectories: true)
+    let amfiSrc = efiSecPayload.appendingPathComponent("optional/AMFIAnchor.kext")
+    try writeRootPinBundle(at: amfiSrc, bundleID: "org.b00t0x.AMFIAnchor", executable: "AMFIAnchor")
+    // Construct a minimal valid x86_64 PE32+ EFI stub (MZ + PE32+ magic + EFI subsystem 10).
+    var peData = Data(count: 0x100)
+    peData[0] = 0x4D; peData[1] = 0x5A
+    peData[0x3C] = 0x40
+    peData[0x40] = 0x50; peData[0x41] = 0x45
+    peData[0x44] = 0x64; peData[0x45] = 0x86 // AMD64
+    peData[0x58] = 0x0B; peData[0x59] = 0x02 // PE32+
+    peData[0x58 + 68] = 10 // EFI_APPLICATION
+    let efiSrc = efiSecPayload.appendingPathComponent("optional/GarnetRecover.efi")
+    try peData.write(to: efiSrc)
+    let efiSigSrc = efiSecPayload.appendingPathComponent(PayloadVerifier.recoverEFISignatureRelPath)
+    try writeRootPinSHA256SUMS(in: efiSecPayload)
+
+    let efiOutDir = workDir.appendingPathComponent("efi-sec-out/EFI/OC/Kexts")
+    let toolsOutDir = workDir.appendingPathComponent("efi-sec-out/EFI/OC/Tools")
+
+    // Missing GarnetRecover.efi.p7s with active Root CA pin -> fail closed, nothing written to EFI.
+    var rejectedMissingRecoverSig = false
+    do {
+        _ = try SystemDiskInstaller.exportRecoverEFI(
+            fromPayload: efiSecPayload,
+            toDestination: toolsOutDir,
+            expectedRootAnchor: anchor1,
+            recoverEFISignerVerifier: { _, _, _ in }
+        )
+    } catch SystemInstallError.payloadInvalid(let msg) {
+        rejectedMissingRecoverSig = msg.contains("detached signature")
+    }
+    let recoverNotWrittenOnMissing = !fm.fileExists(atPath: toolsOutDir.appendingPathComponent("GarnetRecover.efi").path)
+
+    // Add detached signature file, then simulate untrusted signer -> fail closed, nothing written.
+    try Data("stub-p7s".utf8).write(to: efiSigSrc)
+    try writeRootPinSHA256SUMS(in: efiSecPayload)
+    var rejectedBadRecoverSig = false
+    do {
+        _ = try SystemDiskInstaller.exportRecoverEFI(
+            fromPayload: efiSecPayload,
+            toDestination: toolsOutDir,
+            expectedRootAnchor: anchor1,
+            recoverEFISignerVerifier: { _, _, _ in
+                throw PayloadVerifyError.failed("untrusted GarnetRecover.efi signer")
+            }
+        )
+    } catch SystemInstallError.payloadInvalid(let msg) {
+        rejectedBadRecoverSig = msg.contains("untrusted GarnetRecover.efi signer")
+    }
+
+    // Valid pinned signer -> exports cleanly.
+    let exportedRecover = try SystemDiskInstaller.exportRecoverEFI(
+        fromPayload: efiSecPayload,
+        toDestination: toolsOutDir,
+        expectedRootAnchor: anchor1,
+        recoverEFISignerVerifier: { _, _, _ in }
+    )
+
+    // Tampered AMFIAnchor.kext signer -> fail closed, nothing written to EFI.
+    var rejectedBadAMFISigner = false
+    do {
+        _ = try SystemDiskInstaller.exportAMFIAnchor(
+            fromPayload: efiSecPayload,
+            toDestination: efiOutDir,
+            runner: mock,
+            expectedRootAnchor: anchor1,
+            signerChainVerifier: { _, _ in
+                throw PayloadVerifyError.failed("untrusted AMFIAnchor signer")
+            }
+        )
+    } catch SystemInstallError.payloadInvalid(let msg) {
+        rejectedBadAMFISigner = msg.contains("untrusted AMFIAnchor signer")
+    }
+    let amfiNotWrittenOnBadSigner = !fm.fileExists(atPath: efiOutDir.appendingPathComponent("AMFIAnchor.kext").path)
+
+    // Wrong AMFIAnchor bundle identity -> fail closed before signing/copying.
+    let badAmfiPayload = workDir.appendingPathComponent("efi-sec-bad-amfi")
+    try fm.copyItem(at: efiSecPayload, to: badAmfiPayload)
+    try writeRootPinBundle(
+        at: badAmfiPayload.appendingPathComponent("optional/AMFIAnchor.kext"),
+        bundleID: "com.evil.fake-amfi",
+        executable: "AMFIAnchor"
+    )
+    try writeRootPinSHA256SUMS(in: badAmfiPayload)
+    var rejectedBadAMFIIdentity = false
+    do {
+        _ = try SystemDiskInstaller.exportAMFIAnchor(
+            fromPayload: badAmfiPayload,
+            toDestination: efiOutDir,
+            runner: mock,
+            expectedRootAnchor: anchor1,
+            signerChainVerifier: { _, _ in }
+        )
+    } catch SystemInstallError.payloadInvalid(let msg) {
+        rejectedBadAMFIIdentity = msg.contains("org.b00t0x.AMFIAnchor")
+    }
+
+    // Valid pinned AMFIAnchor signer + identity -> exports cleanly.
+    let exportedAMFI = try SystemDiskInstaller.exportAMFIAnchor(
+        fromPayload: efiSecPayload,
+        toDestination: efiOutDir,
+        runner: mock,
+        expectedRootAnchor: anchor1,
+        signerChainVerifier: { _, _ in }
+    )
+
+    check("exportRecoverEFI and exportAMFIAnchor enforce identity, SHA256SUMS, and pinned Root CA signer before writing to EFI",
+          rejectedMissingRecoverSig
+          && recoverNotWrittenOnMissing
+          && rejectedBadRecoverSig
+          && fm.fileExists(atPath: exportedRecover.path)
+          && rejectedBadAMFISigner
+          && amfiNotWrittenOnBadSigner
+          && rejectedBadAMFIIdentity
+          && exportedAMFI != nil
+          && fm.fileExists(atPath: exportedAMFI!.path))
 }

@@ -671,7 +671,7 @@ if [ "$1" = --label-self-check ]; then
         OUTPUT_METAL_BUNDLE OUTPUT_METAL_EXECUTABLE OUTPUT_METAL_INFO \
         OUTPUT_METAL_RADV OUTPUT_METAL_XLATE OUTPUT_METAL_VT OUTPUT_METAL_SPVCACHE \
         OUTPUT_METAL_UNSIGNED_EXECUTABLE PAYLOAD_COLLECTOR \
-        OUTPUT_RECOVER_EFI OUTPUT_ANCHOR_INJECTOR_INFO_PLIST OUTPUT_MEDIA_EXT_APPEX \
+        OUTPUT_RECOVER_EFI OUTPUT_RECOVER_EFI_SIG OUTPUT_ANCHOR_INJECTOR_INFO_PLIST OUTPUT_MEDIA_EXT_APPEX \
         OUTPUT_VA_GVA_BUNDLE OUTPUT_VA_GVA_EXECUTABLE OUTPUT_VA_GVA_INFO_PLIST \
         OUTPUT_OPENGL_ZINK_DIR OUTPUT_OPENGL_WIN64_DIR \
         OUTPUT_GARNETCTL OUTPUT_DISPLAY_AUDIO_DRIVER OUTPUT_OPENCL_LIB OUTPUT_CLSPV OUTPUT_AFMF_LIB; do
@@ -2011,11 +2011,32 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
     record_input OUTPUT_ANCHOR_INJECTOR_INFO_PLIST "$payload/optional/GarnetAnchorInjector.kext/Contents/Info.plist"
     if [ -n "${GARNET_AMFIANCHOR_KEXT:-}" ]; then
         cp -R "$GARNET_AMFIANCHOR_KEXT" "$payload/optional/AMFIAnchor.kext"
+        ensure_kext_signed "$payload/optional/AMFIAnchor.kext" || fail 'Cannot sign payload kext: AMFIAnchor'
         python3 "$helper" amfianchor "$payload/optional/AMFIAnchor.kext" > "$work/payload-amfianchor-identity.txt" \
             || fail 'GARNET_AMFIANCHOR_KEXT failed identity verification'
         amfianchor_bundled=1
     elif [ "$RDNA4_RELEASE" = 1 ] && [ "$GARNET_ALLOW_UNBUNDLED_AMFIANCHOR" != 1 ]; then
         fail 'RDNA4_RELEASE=1 with GARNET_SIGN_CA_DIR requires AMFIANCHOR_BUNDLED=1 (provide GARNET_AMFIANCHOR_KEXT or set GARNET_ALLOW_UNBUNDLED_AMFIANCHOR=1)'
+    fi
+    if [ "$recover_efi_staged" = 1 ]; then
+        openssl_bin=${GARNET_OPENSSL_BIN:-openssl}
+        command -v "$openssl_bin" >/dev/null 2>&1 \
+            || fail "Required tool not found for GarnetRecover.efi signing: $openssl_bin"
+        "$openssl_bin" cms -sign -binary -outform DER -md sha256 \
+            -signer "$GARNET_SIGN_CA_DIR/leaf.cert.pem" \
+            -inkey "$GARNET_SIGN_CA_DIR/leaf.key.pem" \
+            -certfile "$GARNET_SIGN_CA_DIR/intermediate.cert.pem" \
+            -in "$payload/optional/GarnetRecover.efi" \
+            -out "$payload/optional/GarnetRecover.efi.p7s" \
+            || fail 'Cannot create detached CMS signature for GarnetRecover.efi'
+        "$openssl_bin" cms -verify -binary -inform DER \
+            -CAfile "$GARNET_SIGN_CA_DIR/root.cert.pem" \
+            -untrusted "$GARNET_SIGN_CA_DIR/intermediate.cert.pem" \
+            -content "$payload/optional/GarnetRecover.efi" \
+            -in "$payload/optional/GarnetRecover.efi.p7s" \
+            >/dev/null \
+            || fail 'Detached CMS signature verification failed for GarnetRecover.efi'
+        record_input OUTPUT_RECOVER_EFI_SIG "$payload/optional/GarnetRecover.efi.p7s"
     fi
 else
     mkdir -p "$work/signed-ref"

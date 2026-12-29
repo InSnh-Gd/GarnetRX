@@ -93,7 +93,17 @@ case "$name" in
             *) ;;
         esac
         ;;
-    codesign|chown) ;;
+    codesign)
+        if [ "${1:-}" = "-dvv" ]; then
+            case "${RDNA4_DEPLOY_STUB_CODESIGN_MODE:-ca}" in
+                adhoc) printf 'Signature=adhoc\n' >&2 ;;
+                no-authority) printf 'Identifier=org.b00t0x.AMFIAnchor\n' >&2 ;;
+                fail) exit 1 ;;
+                *) printf 'Authority=Garnet Test Leaf\nAuthority=Garnet Test Root CA\n' >&2 ;;
+            esac
+        fi
+        ;;
+    chown) ;;
     nm)
         case "${RDNA4_DEPLOY_STUB_FAIL:-}" in
             bad-kmod-realmain-text)

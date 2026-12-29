@@ -1315,14 +1315,19 @@ struct GarnetCLI {
     }
 
     private static func cmdExportRecoveryTool(_ args: [String]) throws -> Int32 {
-        let parsed = try parse(args, valueFlags: ["--payload", "--out"], boolFlags: ["--json"])
+        let parsed = try parse(args, valueFlags: ["--payload", "--out"], boolFlags: ["--json", "--allow-untrusted-payload"])
         guard let outPath = parsed.options["--out"] ?? parsed.positional.first else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "export-recovery-tool requires --out <dest-dir>"])
+        }
+        let allowUntrusted = parsed.flags.contains("--allow-untrusted-payload")
+        if allowUntrusted {
+            fputs("WARNING: --allow-untrusted-payload disables pinned Root CA payload trust verification\n", stderr)
         }
         let payloadURL = try resolvePayloadURL(explicit: parsed.options["--payload"])
         let dst = try SystemDiskInstaller.exportRecoverEFI(
             fromPayload: payloadURL,
-            toDestination: URL(fileURLWithPath: outPath)
+            toDestination: URL(fileURLWithPath: outPath),
+            allowUntrustedPayload: allowUntrusted
         )
         if parsed.flags.contains("--json") {
             try emitJSON(["exportedPath": dst.path])

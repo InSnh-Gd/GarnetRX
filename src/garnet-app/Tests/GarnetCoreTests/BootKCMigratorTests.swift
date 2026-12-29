@@ -917,7 +917,40 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
     } catch BootKCMigrationError.payloadVerificationFailed(_) {
         rejectedBadBootKCSigner = true
     }
+    // Valid injector + failing AMFIAnchor.kext signer chain -> rejected before copying anything to EFI/OC/Kexts/.
+    let amfiPayloadDir = rootPinPayload.appendingPathComponent("optional/AMFIAnchor.kext/Contents/MacOS")
+    try fm.createDirectory(at: amfiPayloadDir, withIntermediateDirectories: true)
+    let amfiPlist: [String: Any] = [
+        "CFBundleIdentifier": "org.b00t0x.AMFIAnchor",
+        "CFBundleExecutable": "AMFIAnchor",
+        "CFBundleVersion": "0.1.0"
+    ]
+    try PropertyListSerialization.data(fromPropertyList: amfiPlist, format: .xml, options: 0)
+        .write(to: rootPinPayload.appendingPathComponent("optional/AMFIAnchor.kext/Contents/Info.plist"))
+    try Data("amfi-bin".utf8).write(to: amfiPayloadDir.appendingPathComponent("AMFIAnchor"))
+    var rejectedBadAMFISigner = false
+    do {
+        _ = try BootKCMigrationRunner.stageBootKC(
+            configURL: rootPinConfig,
+            payloadURL: rootPinPayload,
+            useAMFIAnchor: true,
+            includeOptionalHDAUKext: false,
+            dryRun: false,
+            verifyCodeSignatures: true,
+            allowNonRootSandbox: true,
+            expectedRootAnchor: rootPin,
+            signerChainVerifier: { url, _ in
+                if url.lastPathComponent == "AMFIAnchor.kext" {
+                    throw PayloadVerifyError.failed("wrong signer on AMFIAnchor.kext")
+                }
+            },
+            env: rootPinEnv
+        )
+    } catch BootKCMigrationError.payloadVerificationFailed(_) {
+        rejectedBadAMFISigner = true
+    }
     let nothingCopiedBeforePass = !fm.fileExists(atPath: rootPinEFIRoot.appendingPathComponent("Kexts/Garnet.kext").path)
+        && !fm.fileExists(atPath: rootPinEFIRoot.appendingPathComponent("Kexts/AMFIAnchor.kext").path)
 
     // Valid injector + passing signer chain (same Root CA as 0.3.2b3 -> 0.3.2 upgrade) -> succeeds and verifies all staged BootKC kexts!
     let bootKCRecorder = BootKCRootPinRecorder()
@@ -936,14 +969,16 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
         env: rootPinEnv
     )
     let verifiedNames = bootKCRecorder.names
-    check("BootKCMigrationRunner validates pinned Root CA SPKI/SKID + BootKC kext signer chain before mutating EFI/OC/Kexts/",
+    check("BootKCMigrationRunner validates pinned Root CA SPKI/SKID + BootKC kext & AMFIAnchor signer chain before mutating EFI/OC/Kexts/",
           rejectedMissingInj
           && rejectedSwappedInj
           && rejectedBadBootKCSigner
+          && rejectedBadAMFISigner
           && nothingCopiedBeforePass
           && stagedPinned.executed
           && verifiedNames.contains("GarnetPCIBarCompat.kext")
           && verifiedNames.contains("Garnet.kext")
           && verifiedNames.contains("GarnetAccel.kext")
+          && verifiedNames.contains("AMFIAnchor.kext")
           && fm.fileExists(atPath: rootPinEFIRoot.appendingPathComponent("Kexts/GarnetAnchorInjector.kext/Contents/Info.plist").path))
 }

@@ -1702,6 +1702,18 @@ case_bootkc_rejections() {
     expect_failure 'lacks GarnetBootKCLateBind=true' deploy install --check --mode bootkc
     assert_check_unchanged
 
+    fresh bootkc-amfianchor-adhoc
+    check add-bootkc-payload valid
+    before_check
+    RDNA4_DEPLOY_STUB_CODESIGN_MODE=adhoc expect_failure 'Refusing ad-hoc signed AMFIAnchor.kext' deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-amfianchor-no-authority
+    check add-bootkc-payload valid
+    before_check
+    RDNA4_DEPLOY_STUB_CODESIGN_MODE=no-authority expect_failure 'missing Authority= signer chain' deploy install --check --mode bootkc
+    assert_check_unchanged
+
     fresh bootkc-link-iographics
     check add-bootkc-payload link-iographics
     before_check

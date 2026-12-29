@@ -2304,6 +2304,10 @@ public enum OpenCoreValidator {
         installMode: OpenCoreInstallMode = .auxkc,
         keepFsSipUnlockedForInstall: Bool = false,
         espAvailableCapacityOverrideBytes: Int64? = nil,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        signerChainVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = nil,
+        recoverEFISignerVerifier: ((URL, URL, GarnetPinnedRootAnchor) throws -> Void)? = nil,
+        commandRunner: CommandRunning = ProcessCommandRunner(),
         env: HostEnvironment? = nil
     ) throws -> OpenCoreConfigureResult {
         let fm = FileManager.default
@@ -2616,12 +2620,13 @@ public enum OpenCoreValidator {
 
         do {
             if mode == .full, let payloadURL {
-                if let pinned = GarnetBuildTrustAnchor.pinnedRoot {
+                if let pinned = expectedRootAnchor {
                     let pciCompatSrc = payloadURL.appendingPathComponent("optional/GarnetPCIBarCompat.kext")
                     try PayloadVerifier.verifySignedBundle(
                         at: pciCompatSrc,
-                        runner: ProcessCommandRunner(),
-                        expectedRootAnchor: pinned
+                        runner: commandRunner,
+                        expectedRootAnchor: pinned,
+                        signerChainVerifier: signerChainVerifier
                     )
                 }
                 try recordEFIArtifact(kextsDir.appendingPathComponent("GarnetPCIBarCompat.kext"))
@@ -2630,8 +2635,12 @@ public enum OpenCoreValidator {
             }
 
             if willInstallRecover, let payloadURL {
-                try recordEFIArtifact(toolsDir.appendingPathComponent(recoverToolFilename))
-                let dst = try SystemDiskInstaller.exportRecoverEFI(fromPayload: payloadURL, toDestination: toolsDir)
+                let dst = try SystemDiskInstaller.exportRecoverEFI(
+                    fromPayload: payloadURL,
+                    toDestination: toolsDir,
+                    expectedRootAnchor: expectedRootAnchor,
+                    recoverEFISignerVerifier: recoverEFISignerVerifier
+                )
                 recoverInstalledPath = dst.path
             }
 
@@ -2639,14 +2648,42 @@ public enum OpenCoreValidator {
                 if let payloadURL {
                     // Always refresh GarnetAnchorInjector.kext from payload so a stale EFI CA SKID is never reused.
                     try recordEFIArtifact(kextsDir.appendingPathComponent("GarnetAnchorInjector.kext"))
-                    let dst = try SystemDiskInstaller.exportAnchorInjector(fromPayload: payloadURL, toDestination: kextsDir)
+                    let dst = try SystemDiskInstaller.exportAnchorInjector(
+                        fromPayload: payloadURL,
+                        toDestination: kextsDir,
+                        expectedRootAnchor: expectedRootAnchor
+                    )
                     anchorInjectorInstalledPath = dst.path
                 } else {
                     anchorInjectorInstalledPath = injectorInEFI.path
                 }
                 if let payloadURL, hasAmfiInPayload {
+                    let amfiSrc = payloadURL.appendingPathComponent("optional/AMFIAnchor.kext")
+                    try PayloadVerifier.verifyAMFIAnchorBundle(at: amfiSrc)
+                    if let pinned = expectedRootAnchor {
+                        try PayloadVerifier.verifySHA256Entry(
+                            relativePath: "optional/AMFIAnchor.kext/Contents/Info.plist",
+                            in: payloadURL
+                        )
+                        try PayloadVerifier.verifySHA256Entry(
+                            relativePath: "optional/AMFIAnchor.kext/Contents/MacOS/AMFIAnchor",
+                            in: payloadURL
+                        )
+                        try PayloadVerifier.verifySignedBundle(
+                            at: amfiSrc,
+                            runner: commandRunner,
+                            expectedRootAnchor: pinned,
+                            signerChainVerifier: signerChainVerifier
+                        )
+                    }
                     try recordEFIArtifact(kextsDir.appendingPathComponent("AMFIAnchor.kext"))
-                    if let dst = try SystemDiskInstaller.exportAMFIAnchor(fromPayload: payloadURL, toDestination: kextsDir) {
+                    if let dst = try SystemDiskInstaller.exportAMFIAnchor(
+                        fromPayload: payloadURL,
+                        toDestination: kextsDir,
+                        runner: commandRunner,
+                        expectedRootAnchor: expectedRootAnchor,
+                        signerChainVerifier: signerChainVerifier
+                    ) {
                         amfiAnchorInstalledPath = dst.path
                     }
                 } else {
@@ -2655,13 +2692,13 @@ public enum OpenCoreValidator {
             }
 
             if installMode == .bootkc, let gSrc = bootKCGarnetSrc, let hSrc = bootKCHdauSrc, let aSrc = bootKCAccelSrc {
-                if let pinned = GarnetBuildTrustAnchor.pinnedRoot {
-                    let csRunner = ProcessCommandRunner()
+                if let pinned = expectedRootAnchor {
                     for srcKext in [gSrc, hSrc, aSrc] {
                         try PayloadVerifier.verifySignedBundle(
                             at: srcKext,
-                            runner: csRunner,
-                            expectedRootAnchor: pinned
+                            runner: commandRunner,
+                            expectedRootAnchor: pinned,
+                            signerChainVerifier: signerChainVerifier
                         )
                     }
                 }

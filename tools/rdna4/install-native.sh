@@ -465,8 +465,23 @@ if [ "$payload_trust_anchor" = 1 ] && { [ -z "$payload_userspace_signing" ] || [
 fi
 has_lilu_efi=0
 [ -d "$oc/Kexts/Lilu.kext" ] && [ ! -L "$oc/Kexts/Lilu.kext" ] && has_lilu_efi=1
+verify_amfianchor_kext_for_efi() {  # $1 bundle, $2 require_ca_authority(0|1)
+    local bundle=$1 require_ca=${2:-0} info
+    verify_bundle_identity "$bundle" org.b00t0x.AMFIAnchor AMFIAnchor 'payload AMFIAnchor'
+    codesign --verify --deep --strict "$bundle" \
+        || fail "AMFIAnchor.kext signature verification failed: $bundle"
+    if [ "$require_ca" = 1 ]; then
+        info=$(codesign -dvv "$bundle" 2>&1) \
+            || fail "codesign -dvv failed on AMFIAnchor.kext: $bundle"
+        printf '%s\n' "$info" | grep -q '^Signature=adhoc$' \
+            && fail "Refusing ad-hoc signed AMFIAnchor.kext in CA-signed payload: $bundle"
+        printf '%s\n' "$info" | grep -q '^Authority=' \
+            || fail "Refusing AMFIAnchor.kext missing Authority= signer chain in CA-signed payload: $bundle"
+    fi
+}
 has_amfi=0
 if [ -d "$work/optional/AMFIAnchor.kext" ] && [ ! -L "$work/optional/AMFIAnchor.kext" ]; then
+    verify_amfianchor_kext_for_efi "$work/optional/AMFIAnchor.kext" "$payload_signed_with_anchor"
     has_amfi=1
     bootkc_stage_amfi_src="$work/optional/AMFIAnchor.kext"
 elif [ -d "$oc/Kexts/AMFIAnchor.kext" ] && [ ! -L "$oc/Kexts/AMFIAnchor.kext" ]; then
