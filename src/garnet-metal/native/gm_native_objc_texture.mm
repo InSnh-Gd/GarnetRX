@@ -780,8 +780,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         /* host_import NoCopy fallback for multi-plane or unaligned/rejected-from-ioaccel
          * IOSurfaces when not Rejected (e.g. ProtectedSurface), page-aligned, 256B/bpe aligned,
          * and <= 256 MiB. Uses transient kIOSurfaceLockReadOnly only while pinning pages.
-         * The GPU mapping is always writable: blits write textures whatever their usage says, and
-         * a write to a read-only page faults and hangs the GPU. */
+         * The kernel maps read-only pages read-only for the GPU too, and a GPU write to one faults, so
+         * gmIsReadOnly reports them. Other mappings stay writable: blits write textures whatever
+         * their usage says. */
         if (zeroCopyOn && _hasIoSurface && _iosurface &&
             _iosPlan.path != gm::native::IoSurfaceBackingPath::Rejected &&
             (_iosPlan.path == gm::native::IoSurfaceBackingPath::HostImport ||
@@ -925,8 +926,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                     if (!hostOk && layoutOk) {
                         std::lock_guard<std::mutex> runLock(core->runnerMutex);
                         if (core->runner && core->runner->is_initialized()) {
-                            hostOk = core->runner->import_host_buffer(
-                                importPtr, importBytes, /*read_only=*/false, hostBo, herr);
+                            gm::native::HostVmRangeProps vmProps{};
+                            hostOk = gm::native::mtl::probe_host_range_props(importPtr, importBytes, vmProps, herr) &&
+                                     core->runner->import_host_buffer(
+                                         importPtr, importBytes, vmProps.any_read_only, hostBo, herr);
                         }
                     }
                 }
@@ -1869,9 +1872,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         root->_repitchCV.notify_all();
     }
 }
-/* Only buffer-backed textures inherit a read-only mapping; IOSurface imports stay GPU-writable. */
 - (BOOL)gmIsReadOnly {
-    return _parentTexture ? [_parentTexture gmIsReadOnly] : [_parentBuffer gmIsReadOnly];
+    if (_parentTexture) return [_parentTexture gmIsReadOnly];
+    return _parentBuffer ? [_parentBuffer gmIsReadOnly] : _isIoSurfaceHostImport && _bo.is_read_only;
 }
 
 - (void)gmTrackPendingGpuWrite:(gm::native::PendingGpuTicket)ticket {

@@ -251,6 +251,10 @@ struct RenderPassSubmitOut {
 /* Caller holds core.gfxMutex. Lazily initializes NativeGfxRunner on first render use. */
 bool ensure_gfx_runner(GarnetDeviceCore &core, std::string &out_error);
 
+/* Memory protection of this process's mapping of [ptr, ptr + length). */
+bool probe_host_range_props(const void *ptr, uint64_t length, HostVmRangeProps &out_props,
+                            std::string &out_error);
+
 /* Retire or defer a NativeBuffer until all currently submitted Compute/SDMA/GFX rings
  * complete; runs any onRetire callbacks outside runnerMutex. */
 void retire_or_defer_buffer(GarnetDeviceCore &core,

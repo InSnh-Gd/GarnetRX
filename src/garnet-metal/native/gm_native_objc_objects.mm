@@ -791,10 +791,10 @@ static bool darwin_vm_recurse_step(void *,
 }
 #endif
 
-static bool probe_host_range_props(const void *ptr,
-                                   uint64_t length,
-                                   gm::native::HostVmRangeProps &out_props,
-                                   std::string &out_error) {
+bool gm::native::mtl::probe_host_range_props(const void *ptr,
+                                             uint64_t length,
+                                             gm::native::HostVmRangeProps &out_props,
+                                             std::string &out_error) {
     out_props = {};
 #if defined(__APPLE__)
     static constexpr uint32_t kMaxVmSubmapDepth = 32u;
@@ -815,7 +815,7 @@ static bool probe_host_range_readonly(const void *ptr,
                                       bool &out_read_only,
                                       std::string &out_error) {
     gm::native::HostVmRangeProps props{};
-    if (!probe_host_range_props(ptr, length, props, out_error)) {
+    if (!gm::native::mtl::probe_host_range_props(ptr, length, props, out_error)) {
         out_read_only = false;
         return false;
     }
@@ -1048,7 +1048,7 @@ static bool probe_host_range_readonly(const void *ptr,
         }
         std::string impErr;
         gm::native::HostVmRangeProps vmProps{};
-        if (!probe_host_range_props(pointer, static_cast<uint64_t>(length), vmProps, impErr)) {
+        if (!gm::native::mtl::probe_host_range_props(pointer, static_cast<uint64_t>(length), vmProps, impErr)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, impErr.empty() ? @"host_import VM protection check failed"

@@ -17,6 +17,8 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - `-enqueue` now fixes the order in which command buffers run, also when other threads commit them in a different order.
 - Long GPU work no longer fails after 10 s while the GPU still makes progress. `GARNET_GPU_WAIT_TIMEOUT_MS` changes the limit.
 - Memory of a command buffer that timed out is now released once the GPU has finished with it.
+- Fixed slow window dragging and dropped frames around HDR video: surfaces in use no longer fall back to CPU copies when the surface cache is full.
+- A GPU write to a surface that the process may only read now fails its command buffer instead of faulting the GPU.
 
 ## [0.3.2] - 2026-12-29
 

@@ -311,7 +311,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         readOnlyTarget = readOnlyTarget || [c.texture gmIsReadOnly] || [c.resolveTexture gmIsReadOnly];
     if (readOnlyTarget)
         [cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-            5, @"render pass writes a read-only no-copy buffer")];
+            5, @"render pass writes read-only memory")];
 
     _cmdBuf = cmdBuf;
     _core = [cmdBuf gmCore];

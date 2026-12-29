@@ -3,7 +3,9 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/mach_vm.h>
 #include <spawn.h>
 #include <sys/wait.h>
 
@@ -285,6 +287,46 @@ int main(int argc, const char *argv[]) {
             }
         }
         printf("ok two planes\n");
+
+        /* A process can hold a surface it may only read. It can be sampled; a write must fail instead of
+         * faulting the GPU. */
+        const mach_vm_address_t nvBase = (mach_vm_address_t)IOSurfaceGetBaseAddress(nv);
+        memory_object_size_t nvSize = IOSurfaceGetAllocSize(nv);
+        mach_port_t nvEntry = MACH_PORT_NULL;
+        CHECK(mach_make_memory_entry_64(mach_task_self(), &nvSize, nvBase, VM_PROT_READ, &nvEntry, 0) == 0,
+              "read-only entry");
+        mach_vm_address_t nvAt = nvBase;
+        CHECK(mach_vm_map(mach_task_self(), &nvAt, nvSize, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, nvEntry, 0,
+                          0, VM_PROT_READ, VM_PROT_READ, VM_INHERIT_NONE) == 0, "read-only mapping");
+        /* A new width keeps the import cached above from being used. */
+        MTLTextureDescriptor *rd = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Uint width:512 height:360 mipmapped:NO];
+        rd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> ro = [dev newTextureWithDescriptor:rd iosurface:nv plane:0];
+        CHECK(ro, "read-only texture");
+        id<MTLBuffer> bytes = [dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+        for (int write = 0; write < 2; ++write) {
+            memset(bytes.contents, 7, 512);
+            id<MTLCommandBuffer> c = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> b = [c blitCommandEncoder];
+            if (write)
+                [b copyFromBuffer:bytes sourceOffset:0 sourceBytesPerRow:512 sourceBytesPerImage:512
+                       sourceSize:MTLSizeMake(512, 1, 1) toTexture:ro destinationSlice:0 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            else
+                [b copyFromTexture:ro sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                        sourceSize:MTLSizeMake(512, 1, 1) toBuffer:bytes destinationOffset:0
+            destinationBytesPerRow:512 destinationBytesPerImage:512];
+            [b endEncoding];
+            [c commit];
+            [c waitUntilCompleted];
+            if (write)
+                CHECK(c.error, "write to a read-only surface fails");
+            else
+                CHECK(!c.error && ((uint8_t *)bytes.contents)[100] == 51, "read-only surface contents");
+        }
+        CHECK(((uint8_t *)nvBase)[0] == 51, "read-only surface unchanged");
+        printf("ok read-only surface\n");
         printf("PASS\n");
     }
     return 0;
