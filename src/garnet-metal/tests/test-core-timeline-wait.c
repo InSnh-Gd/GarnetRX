@@ -38,11 +38,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL fake_fence_wait(VkDevice dev, uint32_t n, 
     return ++gpu.waits == gpu.finish_on_wait ? VK_SUCCESS : VK_TIMEOUT;
 }
 
-static VkResult run_fence(bool is_ws) {
+static VkResult run_fence(bool is_ws, const gm_seqno_page_t *page) {
     static gm_vk_device_t dev;
     memset(&dev, 0, sizeof(dev));
     dev.vk.wait_for_fences = fake_fence_wait;
-    return gm_tl_wait_fence(&dev, NULL, is_ws, (VkFence)(uintptr_t)1);
+    return gm_tl_wait_fence(&dev, page, is_ws, (VkFence)(uintptr_t)1);
 }
 
 static VkResult run(bool is_ws, const gm_seqno_page_t *page) {
@@ -94,11 +94,13 @@ int main(void) {
     /* Fences follow the same rules. */
     memset(&gpu, 0, sizeof(gpu));
     gpu.finish_on_wait = 20u;
-    assert(run_fence(false) == VK_SUCCESS && gpu.waits == 20u);
+    assert(run_fence(false, NULL) == VK_SUCCESS && gpu.waits == 20u);
     memset(&gpu, 0, sizeof(gpu));
-    assert(run_fence(false) == VK_TIMEOUT && gpu.waits == stall_slices);
+    assert(run_fence(false, NULL) == VK_TIMEOUT && gpu.waits == stall_slices);
     memset(&gpu, 0, sizeof(gpu));
-    assert(run_fence(true) == VK_TIMEOUT && gpu.waits == 1u);
+    assert(run_fence(true, NULL) == VK_TIMEOUT && gpu.waits == 1u);
+    memset(&gpu, 0, sizeof(gpu));
+    assert(run_fence(false, &page) == VK_ERROR_DEVICE_LOST && gpu.waits == 1u);
 
     puts("test-core-timeline-wait: long work waits, stalled work ends, faults end at once");
     return 0;

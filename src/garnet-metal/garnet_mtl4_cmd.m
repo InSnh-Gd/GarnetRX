@@ -1454,12 +1454,9 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
                 uint64_t retiredHost = 0;
                 if (retired == VK_SUCCESS) {
                     const BOOL isWs = rdna4_is_ws();
-                    const uint64_t sliceNs = isWs ? GM_AZERO_DRAIN_BUDGET_WS_NS : GM_TL_WAIT_SLICE_NS;
-                    gm_tl_stall_t stall = {0};
-                    do {
-                        retired = gm_vk_is_quarantined(&RDNA4R.coreDev) ? VK_ERROR_DEVICE_LOST
-                            : vkWaitForFences(RDNA4R.dev, 1, &fence, VK_TRUE, sliceNs);
-                    } while (retired == VK_TIMEOUT && gm_tl_keep_waiting(&stall, isWs, 0u, sliceNs));
+                    retired = isWs
+                        ? RDNA4R.coreDev.vk.wait_for_fences(RDNA4R.coreDev.dev, 1u, &fence, VK_TRUE, GM_AZERO_DRAIN_BUDGET_WS_NS)
+                        : rdna4_wait_fence(fence);
                     if (retired == VK_SUCCESS) retiredHost = rdna4_now();
                 }
                 if (retired == VK_SUCCESS && timing.queries) rdna4_mtl4_resolve_timing(timing, earliest, retiredHost, times);
