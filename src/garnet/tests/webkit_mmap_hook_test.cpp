@@ -295,7 +295,7 @@ static void test_prologue_decoder_and_encoding() {
 static void test_runtime_policy() {
     const char *goodMetal = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal";
     const char *goodVt    = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib";
-    const char *goodStandaloneRadv = "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib";
+    const char *goodStandaloneRadv = "/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib";
     const char *goodRadv  = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib";
     const char *goodM2vrt = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib";
     const char *goodXlate = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib";

@@ -42,7 +42,7 @@ void garnet_vt_attach_metal_v2(garnet_metal_video_device_fn share);
 __attribute__((visibility("default")))
 void garnet_vt_attach_standalone_v1(void);
 #endif
-#define GARNET_VT_STANDALONE_RADV_PATH "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib"
+#define GARNET_VT_STANDALONE_RADV_PATH "/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib"
 
 bool garnet_vt_radv_path(const char *bridge, char *path, size_t capacity);
 size_t garnet_vt_radv_candidates(const char *bridge, char *primary, size_t primaryCap,

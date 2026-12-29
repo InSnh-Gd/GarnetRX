@@ -115,7 +115,7 @@ private func seedVADriverAndSharedRadv(in sysRoot: URL, mode: Int = 0o755, plist
     try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: exeURL.path)
     try fm.setAttributes([.posixPermissions: plistMode], ofItemAtPath: plistURL.path)
 
-    let sharedRadv = sysRoot.appendingPathComponent("Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib")
+    let sharedRadv = sysRoot.appendingPathComponent("Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib")
     try fm.createDirectory(at: sharedRadv.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Data("shared-radv".utf8).write(to: sharedRadv)
 

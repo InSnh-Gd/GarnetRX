@@ -545,7 +545,7 @@ inline bool is_garnet_metal_bundle_path(const char *path) {
     static constexpr const char *kAllowedMetalPaths[] = {
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib",
-        "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib",
+        "/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib",

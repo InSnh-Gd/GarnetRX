@@ -434,7 +434,7 @@ verify_va_gva_bundle_layout() {
     links=$(find "$bundle_dir" -type l -print)
     [ -z "$links" ] || fail "GarnetVADriver.bundle must not contain symlinks: $links"
     dup=$(find "$bundle_dir" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnet_m2vrt.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
-    [ -z "$dup" ] || fail "GarnetVADriver.bundle must load shared /Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib instead of bundling duplicate dylib: $dup"
+    [ -z "$dup" ] || fail "GarnetVADriver.bundle must load shared /Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib instead of bundling duplicate dylib: $dup"
 }
 resolve_zink_gallium_dylib() {
     local dir=$1 cand
@@ -2365,7 +2365,7 @@ fi
         printf 'USERSPACE_SIGNING=ad-hoc-amfi-0x80\n'
     fi
     printf 'METAL_BACKEND=%s\n' "$GARNET_METAL_BACKEND"
-    printf 'STANDALONE_RADV_PATH=/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib\n'
+    printf 'STANDALONE_RADV_PATH=/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib\n'
     printf 'RADV_INPUT=%s\nXLATE_INPUT=%s\n' "$GARNET_RADV_LIB" "${GARNET_XLATE_LIB:-none}"
     printf 'DEPS_LOCK=deps/deps.lock\nMESA_COMMIT=%s\nMESA_DIRTY=%s\nM2V_COMMIT=%s\nM2V_DIRTY=%s\n' \
         "$mesa_rev" "$mesa_dirty" "$m2v_rev" "$m2v_dirty"
@@ -2393,7 +2393,7 @@ fi
         printf 'GarnetPCIBarCompat_CFBUNDLEVERSION=%s\n' "$version"
     fi
     if [ -n "$va_gva_bundle" ]; then
-        printf 'BUILD_VA_GVA=1\nVA_GVA_RADV_PATH=/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib\n'
+        printf 'BUILD_VA_GVA=1\nVA_GVA_RADV_PATH=/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib\n'
     else
         printf 'BUILD_VA_GVA=0\n'
     fi

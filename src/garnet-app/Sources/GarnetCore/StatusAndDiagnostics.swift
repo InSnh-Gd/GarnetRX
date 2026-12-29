@@ -2859,6 +2859,7 @@ public enum DiagnosticsManager {
             "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle",
             GarnetPaths.vaDriverBundlePath,
             GarnetPaths.vaDriverExecutablePath,
+            GarnetPaths.sharedRadvDylibPath,
             GarnetPaths.videoToolboxBridgePath,
             "\(GarnetPaths.appInstallPath)/\(GarnetPaths.mediaExtensionBundleRelPath)",
             "\(GarnetPaths.launchDaemonsDir)/com.garnet.native-translate.plist",

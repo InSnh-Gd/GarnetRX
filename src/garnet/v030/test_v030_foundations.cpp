@@ -1128,7 +1128,7 @@ void test_amfi_autoskip_state_machine() {
     };
     const char *kMetalBin        = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal";
     const char *kVtBin           = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib";
-    const char *kStandaloneRadv  = "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib";
+    const char *kStandaloneRadv  = "/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib";
     const char *kRadvBin         = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib";
     const char *kM2vrtBin        = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib";
     const char *kFxBin           = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetfx.dylib";

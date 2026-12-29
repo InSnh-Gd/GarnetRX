@@ -10,8 +10,12 @@ public enum GarnetPaths {
     public static let auxKCPath = "/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
     public static let extensionsDir = "/Library/Extensions"
     public static let gpuBundlesDir = "/Library/GPUBundles"
+    /// Pre-release location; only removed on uninstall.
     public static let vulkanSupportDir = "/Library/Application Support/Garnet/vulkan"
-    public static let sharedRadvDylibPath = vulkanSupportDir + "/libvulkan_radeon.dylib"
+    /// Sandboxed video processes (WebKit.GPU) may read /Library/GPUBundles but not /Library/Application Support.
+    public static let vulkanBundlePath = gpuBundlesDir + "/GarnetVulkan.bundle"
+    public static let vulkanBundleID = "org.garnet.vulkan"
+    public static let sharedRadvDylibPath = vulkanBundlePath + "/Contents/Resources/libvulkan_radeon.dylib"
     public static let legacyBundledRadvDylibPath = gpuBundlesDir + "/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"
     public static let legacyBundledM2vrtDylibPath = gpuBundlesDir + "/GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib"
     public static let videoToolboxBridgePath = gpuBundlesDir + "/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib"

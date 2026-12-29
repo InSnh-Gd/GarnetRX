@@ -632,7 +632,7 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertNotEqual(self.run_cli("vadriver", str(bad_id)).returncode, 0)
 
         sym_res_link = va_bundle / "Contents/Resources/link.dylib"
-        sym_res_link.symlink_to("/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib")
+        sym_res_link.symlink_to("/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib")
         self.assertNotEqual(self.run_cli("vadriver", str(va_bundle)).returncode, 0)
         sym_res_link.unlink()
 
@@ -889,7 +889,7 @@ class BuildIdentityTests(unittest.TestCase):
                 {
                     "file_format_version": "1.0.1",
                     "ICD": {
-                        "library_path": "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib",
+                        "library_path": "/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib",
                         "api_version": "1.4.305",
                         "is_portability_driver": False,
                     },

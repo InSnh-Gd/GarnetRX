@@ -176,7 +176,7 @@ static inline size_t garnet_cl_vk_collect_icd_candidates(
         garnet_cl_probe_append_dir_list(dyld_lib_path_env, "libvulkan_radeon.dylib", out, max_out, &count);
         garnet_cl_probe_push_unique(
             out, max_out, &count,
-            "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib");
+            "/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib");
         garnet_cl_probe_push_unique(
             out, max_out, &count,
             "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib");

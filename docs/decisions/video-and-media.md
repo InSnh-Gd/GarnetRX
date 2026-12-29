@@ -93,9 +93,19 @@
 - Display audio volume: hardware (VCP 0x62) when the monitor answers, otherwise gain in the PCM conversion with a 5 ms ramp. The path is chosen when the display appears and never switched while it stays connected, to avoid level jumps. In the software path the slider starts at 100%.
 - Display audio channel order: describe the HDMI slot order (FL FR LFE FC RL RR RLC RRC) in the preferred channel layout rather than swapping samples on write. The system then knows what each slot is, the real-time path stays a straight copy, and there is one place that defines the order. The kernel only sets the InfoFrame channel allocation and does not remap.
 
+## 6. Shared RADV in Its Own GPU Bundle (`0.4.0-alpha`)
+
+- **Status**: Accepted (path and sandbox rules checked on macOS 26.7.2; Safari hardware decode with the new location not yet verified live)
+- **Date**: 2026-12-29
+- **Context**: The pure-native `GarnetMetal.bundle` carries no Vulkan code, but VideoToolbox, AppleGVA, OpenCL, and the Vulkan ICD still need RADV. `/Library/Application Support/Garnet/vulkan` was tried first. `sandbox_check` on the running `com.apple.WebKit.GPU` process denies `file-read-data` there and allows it under `/Library/GPUBundles`. Without RADV, Safari decoded 3840x2160 H.264 at 60 fps in software; a comparable x264 High stream reached 42.8 fps on the same CPU, and playback dropped to roughly one picture every 5 s.
+- **Decision**: Install RADV at `/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib`. The payload keeps the flat signed `optional/vulkan/libvulkan_radeon.dylib`; the installers create the bundle directory and its `Info.plist`.
+- **Rejected**: Putting RADV back into `GarnetMetal.bundle` breaks the zero-Vulkan rule for that bundle. Bundling a copy in `GarnetVADriver.bundle` duplicates the library.
+- **Cost**: Creating the bundle for the first time needs Filesystem Protections disabled, like every other GPU bundle. Later upgrades replace the files in place.
+
 ---
 
 ## Change Log
+- `2026-12-29`: Moved the shared RADV dylib to `GarnetVulkan.bundle` so sandboxed video processes can read it.
 - `2026-12-17`: Added verified macOS 26 `AppleGVA.framework` HEVC SPS/PPS `scaling_list_data` (`+0x1158`/`+0x0100`, `0x18dc` B) and `Main Still Picture` (`profile_idc = 3`) synthesis/decode support for HEIC thumbnails.
 - `2026-12-17`: Recorded verified macOS 26 `AppleGVA.framework` HEVC LTR SPS layout (`0x8dd8`/`0x8ddc`/`0x8de0`/`0x8e60`) and fail-closed synthesis rules.
 - `2026-12-12`: Documented adaptive `GarnetVT` memory placement, `768 MiB` process-wide import budget, global `QueryInfo.gtt_used` reporting, and pre-submit DPB invalidation.

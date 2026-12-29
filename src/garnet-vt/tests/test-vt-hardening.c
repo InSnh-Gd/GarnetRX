@@ -808,11 +808,11 @@ static void test_queue_locking_and_shared_device(void) {
            !strcmp(path, "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"));
     assert(garnet_vt_radv_candidates("/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib",
                                      primary, sizeof(primary), fallback, sizeof(fallback)) == 2u &&
-           !strcmp(primary, "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib") &&
+           !strcmp(primary, "/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib") &&
            !strcmp(fallback, "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"));
     assert(garnet_vt_radv_candidates("/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver",
                                      primary, sizeof(primary), fallback, sizeof(fallback)) == 2u &&
-           !strcmp(primary, "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib") &&
+           !strcmp(primary, "/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib") &&
            !strcmp(fallback, "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"));
     assert(garnet_vt_radv_candidates("/Library/GPUBundles/Other.bundle/Contents/MacOS/GarnetVADriver",
                                      primary, sizeof(primary), fallback, sizeof(fallback)) == 0u);

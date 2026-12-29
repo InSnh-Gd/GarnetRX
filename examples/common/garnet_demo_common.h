@@ -324,7 +324,7 @@ static inline size_t gdemo_vk_collect_loader_candidates(
     if (is_apple) {
         gdemo_vk_push_unique(
             out, max_out, &count,
-            "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib");
+            "/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib");
         gdemo_vk_push_unique(
             out, max_out, &count,
             "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib");

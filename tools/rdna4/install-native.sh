@@ -166,6 +166,12 @@ check_gpubundles_sip_for_plan() {
         fi
     fi
 
+    # RADV files are replaced one by one, so an existing unrestricted bundle needs no directory swap.
+    if [ -f "$work/optional/vulkan/libvulkan_radeon.dylib" ] \
+        && ! gpubundle_subtree_unrestricted "$GARNET_VULKAN_BUNDLE_PATH"; then
+        need_fs_unlock=1
+    fi
+
     if [ "$need_fs_unlock" -eq 1 ]; then
         require_gpubundles_sip_writable install/upgrade
     fi
@@ -1312,6 +1318,7 @@ if [ "$has_garnetctl" -eq 1 ]; then
 fi
 if [ "$has_vulkan_radv" -eq 1 ]; then
     record_path "$GARNET_SHARED_RADV_PATH"
+    record_path "$GARNET_VULKAN_BUNDLE_PATH/Contents/Info.plist"
 fi
 if [ "$has_vulkan_icd" -eq 1 ]; then
     record_path "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
@@ -1492,13 +1499,29 @@ if [ ! -e "$extracted/$METAL_BUNDLE/Contents/Resources/libvulkan_radeon.dylib" ]
 fi
 chmod 755 "$R/Library/GPUBundles" 2>/dev/null || :
 if [ "$has_vulkan_radv" -eq 1 ]; then
-    ensure_dir "$GARNET_VULKAN_SUPPORT_DIR"
-    repair_private_install_dir "$GARNET_SUPPORT_ROOT"
-    repair_private_install_dir "$GARNET_VULKAN_SUPPORT_DIR"
-    chown root:wheel "$GARNET_SUPPORT_ROOT" "$GARNET_VULKAN_SUPPORT_DIR"
-    chmod 755 "$GARNET_SUPPORT_ROOT" "$GARNET_VULKAN_SUPPORT_DIR"
-    install_item "$vulkan_radv_src" "$GARNET_SHARED_RADV_PATH"
-    chmod 755 "$GARNET_SHARED_RADV_PATH"
+    for vkdir in "$GARNET_VULKAN_BUNDLE_PATH" "$GARNET_VULKAN_BUNDLE_PATH/Contents" \
+        "$GARNET_VULKAN_BUNDLE_PATH/Contents/Resources"; do
+        [ ! -L "$vkdir" ] || fail "Refusing symbolic-link directory: $vkdir"
+        ensure_dir "$vkdir"
+        chown root:wheel "$vkdir"
+        chmod 755 "$vkdir"
+    done
+    cat > "$stage/GarnetVulkan-Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>org.garnet.vulkan</string>
+	<key>CFBundleName</key>
+	<string>GarnetVulkan</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+</dict>
+</plist>
+PLIST
+    install_file_atomic "$stage/GarnetVulkan-Info.plist" "$GARNET_VULKAN_BUNDLE_PATH/Contents/Info.plist" 644
+    install_file_atomic "$vulkan_radv_src" "$GARNET_SHARED_RADV_PATH" 755
 fi
 if [ "$has_vadriver" -eq 1 ]; then
     va_dst="$R/Library/GPUBundles/$VADRIVER_BUNDLE"
@@ -1788,6 +1811,7 @@ if command -v xattr >/dev/null 2>&1; then
         "$R/Library/Extensions/$ACCEL_BUNDLE" \
         "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
         "$R/Library/GPUBundles/${ZINK_GL_BUNDLE:-GarnetZinkGLDriver.bundle}" \
+        "$GARNET_VULKAN_BUNDLE_PATH" \
         "$audio_dst" \
         "$R/Library/Vulkan" \
         "$GARNET_SUPPORT_ROOT" \

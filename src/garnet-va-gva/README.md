@@ -2,7 +2,7 @@
 
 `GarnetVADriver.bundle` is a macOS `AppleGVA` vendor bundle installed under `/Library/GPUBundles/` that routes `AppleGVA` H.264, HEVC (8/10-bit and HEIC tile), and H.264 encode clients onto Garnet's shared RADV Vulkan Video VCN 5.0 engine (`src/garnet-vt/`).
 
-It shares `/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib` instead of embedding a duplicate RADV binary, and keeps AV1/VP9 decode on `GarnetVideoDecoder.appex` (`MediaExtension`) and in-process `libgarnetvt.dylib`.
+It shares `/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib` instead of embedding a duplicate RADV binary, and keeps AV1/VP9 decode on `GarnetVideoDecoder.appex` (`MediaExtension`) and in-process `libgarnetvt.dylib`.
 
 ## Discovery and Loading
 

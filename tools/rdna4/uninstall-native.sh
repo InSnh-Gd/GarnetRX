@@ -43,6 +43,7 @@ if [ "$legacy_only" -eq 0 ]; then
         "$R/Library/GPUBundles/$METAL_BUNDLE" \
         "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
         "$R/Library/GPUBundles/$ZINK_GL_BUNDLE" \
+        "$GARNET_VULKAN_BUNDLE_PATH" \
         "$R/Library/GPUBundles/GarnetOpenCL.dylib" \
         "$R/Library/GPUBundles/GarnetMediaExtension.appex"; do
         [ ! -e "$gpb" ] && [ ! -L "$gpb" ] || has_gpubundles_target=1
@@ -111,6 +112,7 @@ current_paths() {
         "$R/Library/GPUBundles/$METAL_BUNDLE" \
         "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
         "$R/Library/GPUBundles/$ZINK_GL_BUNDLE" \
+        "$GARNET_VULKAN_BUNDLE_PATH" \
         "$R/Library/GPUBundles/GarnetOpenCL.dylib" \
         "$R/Library/GPUBundles/GarnetMediaExtension.appex" \
         "$R/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver" \

@@ -29,7 +29,7 @@ RELEASE_TARGETS = {
 }
 RELEASE_FIRMWARE_LICENSE = "LICENSE.amdgpu"
 RELEASE_VULKAN_LIB = (
-    "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib"
+    "/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib"
 )
 LEGACY_RELEASE_VULKAN_LIB = (
     "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"

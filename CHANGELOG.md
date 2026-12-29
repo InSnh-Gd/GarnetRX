@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development backed by [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (zero `metal2vulkan`, zero runtime SPIR-V inside `GarnetMetal.bundle`; RADV remains standalone for native Vulkan 1.4 and Zink OpenGL 4.6). Isolated RX 9060 XT bring-up has verified pure-native GFX12 compute, blit/SDMA 7.0, core 3D rendering, and offline `GMNIRB1` AI/WMMA (FP8 E4M3 `102.15 TFLOP/s`, FP8 E5M2 `101.58 TFLOP/s`, UINT8 `99.02 TOPS`, FP16 `31.90 TFLOP/s` FP32-acc); full `GarnetMetal.bundle` cutover and `GARNET_AIR_ACO_WS=1` soak remain `UNTESTED / RELEASE-BLOCKING`.
 
 - Version is now `0.4.0-alpha`. Includes every `main` change up to and including `0.3.2`.
+- Moved the shared RADV library to `/Library/GPUBundles/GarnetVulkan.bundle` so Safari's sandboxed GPU process can load it for hardware video decode.
 
 ## [0.3.2] - 2026-12-29
 

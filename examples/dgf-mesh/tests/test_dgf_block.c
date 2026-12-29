@@ -200,7 +200,7 @@ static void test_vk_loader_candidate_priority(void) {
     for (size_t i = 0u; i < n; ++i) {
         if (strcmp(out[i], "/custom/libvulkan.1.dylib") == 0) idx_env = (int)i;
         if (strcmp(out[i], "/opt/garnet/libvulkan_radeon.dylib") == 0) idx_icd = (int)i;
-        if (strcmp(out[i], "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib") == 0) idx_standalone = (int)i;
+        if (strcmp(out[i], "/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib") == 0) idx_standalone = (int)i;
         if (strcmp(out[i], "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib") == 0) idx_bundle = (int)i;
         if (strcmp(out[i], "/Library/Vulkan/lib/libvulkan.1.dylib") == 0) idx_vulkan = (int)i;
         if (strcmp(out[i], "/usr/local/lib/libvulkan.1.dylib") == 0) idx_usr = (int)i;

@@ -1131,7 +1131,7 @@ public enum SystemDiskInstaller {
         let hasPayloadVulkanLoader = FileManager.default.fileExists(atPath: payloadVulkanLoaderSrc.path)
         let hasPayloadVulkanBridge = FileManager.default.fileExists(atPath: payloadVulkanBridgeSrc.path)
         if hasPayloadStandaloneRadv {
-            planned.append(GarnetPaths.sharedRadvDylibPath)
+            planned.append(GarnetPaths.vulkanBundlePath)
         }
 
         let payloadGLDir = payloadRootResolved.appendingPathComponent("optional/gl")
@@ -1595,9 +1595,6 @@ public enum SystemDiskInstaller {
             if hasOpenCLCompiler {
                 dirsToCreate.append(GarnetPaths.openclCompilerDir)
             }
-            if hasPayloadStandaloneRadv {
-                dirsToCreate.append(GarnetPaths.vulkanSupportDir)
-            }
             if hasAFMF {
                 dirsToCreate.append(GarnetPaths.usrLocalLibDir)
                 dirsToCreate.append(GarnetPaths.vulkanRootDir)
@@ -1675,11 +1672,30 @@ public enum SystemDiskInstaller {
                 }
             }
             if hasPayloadStandaloneRadv {
-                for dirAbs in [GarnetPaths.supportRoot, GarnetPaths.vulkanSupportDir] {
+                let vkBundleURL = env.url(forSystemPath: GarnetPaths.vulkanBundlePath)
+                if !fm.fileExists(atPath: vkBundleURL.path) {
+                    try recordAndBackup(target: vkBundleURL)
+                }
+                for rel in ["", "/Contents", "/Contents/Resources"] {
+                    let dirAbs = GarnetPaths.vulkanBundlePath + rel
                     let dirURL = env.url(forSystemPath: dirAbs)
                     try assertNotSymlink(url: dirURL)
+                    try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
                     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dirURL.path)
                 }
+                let vkPlistURL = vkBundleURL.appendingPathComponent("Contents/Info.plist")
+                try recordAndBackup(target: vkPlistURL)
+                let vkPlist = try PropertyListSerialization.data(
+                    fromPropertyList: [
+                        "CFBundleIdentifier": GarnetPaths.vulkanBundleID,
+                        "CFBundleName": "GarnetVulkan",
+                        "CFBundlePackageType": "BNDL"
+                    ],
+                    format: .xml,
+                    options: 0
+                )
+                try vkPlist.write(to: vkPlistURL, options: .atomic)
+                try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: vkPlistURL.path)
                 let radvDst = env.url(forSystemPath: GarnetPaths.sharedRadvDylibPath)
                 try recordAndBackup(target: radvDst)
                 try replaceFileAtomically(
@@ -2226,6 +2242,7 @@ public enum SystemDiskInstaller {
             "\(gpuBundlesDir)/GarnetMetal.bundle",
             GarnetPaths.vaDriverBundlePath,
             GarnetPaths.zinkGLBundlePath,
+            GarnetPaths.vulkanBundlePath,
             GarnetPaths.displayAudioBundlePath,
             "/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudioPlugIn.driver",
             openclDylibPath,

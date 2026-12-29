@@ -644,7 +644,7 @@ struct GarnetCoreTestsRunner {
         }
 
         try fm.createDirectory(at: payload.appendingPathComponent("optional/vulkan"), withIntermediateDirectories: true)
-        try Data("{\"file_format_version\":\"1.0.1\",\"ICD\":{\"library_path\":\"/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib\",\"api_version\":\"1.4.305\",\"is_portability_driver\":false}}\n".utf8)
+        try Data("{\"file_format_version\":\"1.0.1\",\"ICD\":{\"library_path\":\"/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib\",\"api_version\":\"1.4.305\",\"is_portability_driver\":false}}\n".utf8)
             .write(to: payload.appendingPathComponent("optional/vulkan/radeon_icd.x86_64.json"))
         try Data("radv-bin-\(version)".utf8).write(to: payload.appendingPathComponent("optional/vulkan/libvulkan_radeon.dylib"))
         try Data("#!/bin/bash\nexit 0\n".utf8).write(to: payload.appendingPathComponent("optional/vulkan/radv-app.sh"))
@@ -2463,7 +2463,7 @@ struct GarnetCoreTestsRunner {
         check("GarnetMetal.bundle extracted without bundled Vulkan and standalone RADV installed",
               fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal").path)
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib").path)
-              && fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib").path))
+              && fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib").path))
         let kextChmodIdx = mock.calls.firstIndex(where: {
             $0.exe == "/bin/chmod"
             && $0.args.count == 5
