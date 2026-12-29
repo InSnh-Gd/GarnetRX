@@ -1621,11 +1621,11 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
     CHECK(!native_iosurface_zerocopy_ready(true, "0"), "ZeroCopyGate: WindowServer =0 kill-switch OFF");
     CHECK(native_iosurface_zerocopy_ready(true, "1"), "ZeroCopyGate: WindowServer =1 ON");
 
-    /* 2. Displayable FourCC whitelist (8 allowed + non-whitelist rejected). */
-    const uint32_t wl4[8] = {
+    /* 2. Displayable FourCC whitelist (7 4-BPE + RGhA allowed; XR10 'w30r'/'w40a' excluded). */
+    const uint32_t wl4[7] = {
         kIosFourccARGB, kIosFourccXRGB, kIosFourccBGRA,
         kIosFourccBGRX, kIosFourccRGBA, kIosFourccL10R,
-        kIosFourccW30R, kIosFourccAB30,
+        kIosFourccAB30,
     };
     bool wl_ok = true;
     for (uint32_t fcc : wl4) {
@@ -1633,8 +1633,10 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
     }
     CHECK(wl_ok && is_displayable_scanout_fourcc(kIosFourccRGhA, 8u) &&
               !is_displayable_scanout_fourcc(kIosFourccRGhA, 4u) &&
+              !is_displayable_scanout_fourcc(kIosFourccW30R, 4u) &&
+              !is_displayable_scanout_fourcc(kIosFourccW40A, 8u) &&
               !is_displayable_scanout_fourcc(kIosFourccNV12_420v, 1u),
-          "ZeroCopyScanout: 8-format displayable FourCC whitelist exact");
+          "ZeroCopyScanout: displayable FourCC whitelist excludes XR10 and non-displayable formats");
     CHECK(ioaccel_import_kernel_writable(kMtlTexUsageUnknown) &&
               !ioaccel_import_kernel_writable(kMtlTexUsageShaderRead) &&
               ioaccel_import_kernel_writable(kMtlTexUsageShaderWrite) &&
