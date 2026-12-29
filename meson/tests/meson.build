@@ -1239,6 +1239,15 @@ native_sparse_pages_test = executable(
 )
 test('native-sparse-pages', native_sparse_pages_test, suite: ['host', 'metal', 'native'])
 
+garnet_ctl_pure_test = executable(
+  'garnet-ctl-pure-test',
+  files('../../src/garnet-ctl/tests/garnet_ctl_pure_test.cpp'),
+  include_directories: [include_directories('../../src/garnet-ctl/include', '../../src/garnet-ctl/src', '../../src/garnet/src')],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('garnet-ctl-pure', garnet_ctl_pure_test, suite: ['ci', 'host', 'native'])
+
 # Surface layout against Mesa's real address library; needs a built Mesa tree.
 garnet_mesa_src = get_option('garnet_mesa_src_dir')
 garnet_mesa_build = get_option('garnet_mesa_build_dir')
