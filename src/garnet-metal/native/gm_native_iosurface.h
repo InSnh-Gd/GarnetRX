@@ -1132,7 +1132,7 @@ inline bool validate_ioaccel_vram_layout_bounds(bool is_linear,
 
 /* Pure-C++ eligibility check for multi-plane / unaligned IOSurface host_import NoCopy
  * fallback: requires non-null page-aligned base address, 256B GFX12 linear row pitch,
- * and alloc_size <= 256 MiB (kMaxHostImportSpanBytes). */
+ * and alloc_size <= kMaxHostImportSpanBytes (4 GiB). */
 inline bool iosurface_host_import_eligible(uint64_t alloc_size,
                                            uint32_t bytes_per_row,
                                            uintptr_t base_addr) {

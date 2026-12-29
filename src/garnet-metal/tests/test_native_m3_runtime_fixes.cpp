@@ -236,6 +236,7 @@ struct MockVmMap {
         bool writable = false;
         bool is_submap = false;
         uint64_t buggy_overwrite_addr = 0ull; /* Simulates XNU rewriting cur = submap_start! */
+        bool external_pager = false;
     };
     std::vector<Region> regions;
 };
@@ -255,6 +256,7 @@ static bool mock_vm_step(void *ctx,
             out_entry.readable = r.readable;
             out_entry.writable = r.writable;
             out_entry.is_submap = r.is_submap;
+            out_entry.external_pager = r.external_pager;
             if (r.is_submap && r.buggy_overwrite_addr != 0ull) {
                 /* Mimic mach_vm_region_recurse mutating in_out_addr = submap_start. */
                 in_out_addr = r.buggy_overwrite_addr;
@@ -295,26 +297,51 @@ static void test_host_import_subpage_and_vm_recurse() {
     CHECK(!plan_host_import_subpage_span(reinterpret_cast<const void *>(UINTPTR_MAX - 16ull), 64ull, 4096ull,
                                          kMaxHostImportSpanBytes, p, err),
           "overflow rejected");
+    CHECK(kMaxHostImportSpanBytes == (4096ull << 20), "host_import span cap is 4 GiB");
+    CHECK(plan_host_import_subpage_span(reinterpret_cast<const void *>(0x10000000ull),
+                                        kMaxHostImportSpanBytes, 4096ull,
+                                        kMaxHostImportSpanBytes, p, err) &&
+              p.page_span == kMaxHostImportSpanBytes && p.page_offset == 0ull,
+          "exact 4 GiB page-aligned span accepted");
     CHECK(!plan_host_import_subpage_span(reinterpret_cast<const void *>(0x10000000ull),
                                          kMaxHostImportSpanBytes + 4096ull, 4096ull,
                                          kMaxHostImportSpanBytes, p, err),
-          ">256MiB span rejected");
+          ">4 GiB span rejected");
 
     /* Nested submap probe MUST reset cur = query_addr before every depth++ descent. */
     MockVmMap vm;
     vm.regions = {
         /* Depth 0 submap [0x100000000, +0x2000000) overwrites cur to 0x100000000! */
-        {0u, 0x100000000ull, 0x2000000ull, false, false, true, 0x100000000ull},
+        {0u, 0x100000000ull, 0x2000000ull, false, false, true, 0x100000000ull, false},
         /* Unreadable trap leaf at submap_start (only hit if caller forgets to reset cur). */
-        {1u, 0x100000000ull, 0x10000ull, false, false, false, 0ull},
+        {1u, 0x100000000ull, 0x10000ull, false, false, false, 0ull, false},
         /* Depth 1 inner submap covering query_addr 0x100500000..0x100600000. */
-        {1u, 0x100500000ull, 0x100000ull, false, false, true, 0x100500000ull},
-        /* Depth 2 RO leaf at 0x100500000..0x100502000. */
-        {2u, 0x100500000ull, 0x2000ull, true, false, false, 0ull},
+        {1u, 0x100500000ull, 0x100000ull, false, false, true, 0x100500000ull, false},
+        /* Depth 2 file-backed RO leaf at 0x100500000..0x100502000. */
+        {2u, 0x100500000ull, 0x2000ull, true, false, false, 0ull, true},
         /* Depth 2 RW leaf at 0x100502000..0x100504000. */
-        {2u, 0x100502000ull, 0x2000ull, true, true, false, 0ull},
+        {2u, 0x100502000ull, 0x2000ull, true, true, false, 0ull, true},
+        /* Depth 2 anonymous/shm RO leaf (external_pager=false) at 0x100508000..0x10050A000. */
+        {2u, 0x100508000ull, 0x2000ull, true, false, false, 0ull, false},
     };
     bool read_only = false;
+    HostVmRangeProps props{};
+    CHECK(probe_host_vm_range_props(0x100500100ull, 0x1000ull, 8u, mock_vm_step, &vm, props, err),
+          "pure file-backed RO submap probe succeeded");
+    CHECK(props.any_read_only && props.fully_read_only && props.all_external_pager,
+          "file-backed RO range sets fully_read_only and all_external_pager");
+
+    CHECK(probe_host_vm_range_props(0x100508000ull, 0x2000ull, 8u, mock_vm_step, &vm, props, err),
+          "anonymous/shm RO submap probe succeeded");
+    CHECK(props.any_read_only && props.fully_read_only && !props.all_external_pager,
+          "cross-process shm RO range reports all_external_pager=false");
+
+    vm.calls.clear();
+    CHECK(probe_host_vm_range_props(0x100500100ull, 0x3000ull, 8u, mock_vm_step, &vm, props, err),
+          "nested submap probe spanning RO + RW succeeded");
+    CHECK(props.any_read_only && !props.fully_read_only,
+          "mixed RO + RW range classifies any_read_only=true, fully_read_only=false");
+    vm.calls.clear();
     CHECK(probe_host_vm_range_readonly(0x100500100ull, 0x3000ull, 8u, mock_vm_step, &vm, read_only, err),
           "nested submap probe spanning RO + RW succeeded");
     CHECK(read_only, "mixed RO + RW range classifies conservatively as read-only");

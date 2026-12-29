@@ -1483,12 +1483,13 @@ static int test_ro_nocopy_vram_promotion_plan() {
     RoNoCopyVramPlanInput base{};
     base.is_window_server = false;
     base.is_read_only = true;
+    base.external_pager = true;
     base.is_full_bar = true;
     base.length_bytes = 4ull << 20;          /* 4 MiB */
     base.free_vram_bytes = 8ull << 30;       /* 8 GiB */
     base.env_override = nullptr;
 
-    /* Default-ON: large read-only mmap on Full-BAR with ample VRAM headroom promotes. */
+    /* Default-ON: large file-backed read-only mmap on Full-BAR with ample VRAM headroom promotes. */
     CHECK(plan_ro_nocopy_vram_promotion(base));
     {
         auto p = base;
@@ -1513,6 +1514,12 @@ static int test_ro_nocopy_vram_promotion_plan() {
         p.is_read_only = false;
         CHECK(!plan_ro_nocopy_vram_promotion(p));
     }
+    /* Cross-process shm / anonymous RO mappings (external_pager == false) must NOT promote. */
+    {
+        auto p = base;
+        p.external_pager = false;
+        CHECK(!plan_ro_nocopy_vram_promotion(p));
+    }
     /* Small-BAR stays zero-copy GTT. */
     {
         auto p = base;
@@ -1527,10 +1534,10 @@ static int test_ro_nocopy_vram_promotion_plan() {
         p.length_bytes = kRoNoCopyVramDefaultMinBytes;
         CHECK(plan_ro_nocopy_vram_promotion(p));
     }
-    /* Safe VRAM headroom watermark (free_vram > length + 512 MiB). */
+    /* Safe VRAM headroom watermark (free_vram >= length + 512 MiB), including 4 GiB weights. */
     {
         auto p = base;
-        p.length_bytes = 256ull << 20;
+        p.length_bytes = 4ull << 30;
         p.free_vram_bytes = p.headroom_bytes + p.length_bytes - 1ull;
         CHECK(!plan_ro_nocopy_vram_promotion(p));
         p.free_vram_bytes = p.headroom_bytes + p.length_bytes;
@@ -1538,6 +1545,29 @@ static int test_ro_nocopy_vram_promotion_plan() {
         p.free_vram_bytes = p.headroom_bytes;
         CHECK(!plan_ro_nocopy_vram_promotion(p));
     }
+
+    /* Kernel rdna4n_info.vram_free_bytes parsing at offset 200 (v2 224-byte layout). */
+    {
+        uint8_t info_buf[kRdna4nInfoV2Bytes]{};
+        const uint64_t expected_free = 12ull << 30;
+        std::memcpy(info_buf + kRdna4nInfoVramFreeOffset, &expected_free, sizeof(expected_free));
+        uint64_t parsed = 0ull;
+        CHECK(parse_rdna4n_info_vram_free_bytes(info_buf, sizeof(info_buf), parsed) &&
+              parsed == expected_free);
+        CHECK(!parse_rdna4n_info_vram_free_bytes(info_buf, kRdna4nInfoVramFreeOffset + 4u, parsed) &&
+              parsed == 0ull);
+        CHECK(!parse_rdna4n_info_vram_free_bytes(nullptr, sizeof(info_buf), parsed));
+    }
+
+    /* Buffer-backed 2D texture GFX12 256-byte GPU VA + offset & row alignment gate. */
+    CHECK(!buffer_texture_needs_shadow_repitch(false, 0x100000ull, 0ull, 256ull));
+    CHECK(!buffer_texture_needs_shadow_repitch(false, 0x100000ull, 512ull, 1024ull));
+    CHECK(!buffer_texture_needs_shadow_repitch(false, 0x100040ull, 192ull, 256ull));
+    CHECK(buffer_texture_needs_shadow_repitch(false, 0x100040ull, 0ull, 256ull));
+    CHECK(buffer_texture_needs_shadow_repitch(false, 0x100000ull, 64ull, 256ull));
+    CHECK(buffer_texture_needs_shadow_repitch(false, 0x100000ull, 0ull, 128ull));
+    CHECK(buffer_texture_needs_shadow_repitch(false, UINT64_MAX - 16ull, 32ull, 256ull));
+    CHECK(!buffer_texture_needs_shadow_repitch(true, 0x100040ull, 4ull, 128ull));
 
     /* Keep WindowServer and app GTT recycle pool caps at 128 MiB so 5K frames do not thrash BO alloc/free. */
     CHECK(default_gtt_recycle_cap(true) == kDefaultGttRecycleCap);

@@ -1767,13 +1767,13 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               iosurface_mirror_uses_gtt_only(BarClass::SmallBar),
           "MirrorPlacement: IOSurface linear mirror strictly stays GttOnly on Full-BAR and Small-BAR");
     CHECK(iosurface_host_import_eligible(4096ull * 1024ull, 1024u, 0x100000ull),
-          "HostImportFallback: page-aligned, 256B pitch, <= 256 MiB eligible");
+          "HostImportFallback: page-aligned, 256B pitch, <= kMaxHostImportSpanBytes eligible");
     CHECK(!iosurface_host_import_eligible(4096ull * 1024ull, 1024u, 0x100040ull),
           "HostImportFallback: non-page-aligned base rejected");
     CHECK(!iosurface_host_import_eligible(4096ull * 1024ull, 300u, 0x100000ull),
           "HostImportFallback: non-256B-aligned bytes_per_row rejected");
     CHECK(!iosurface_host_import_eligible(kMaxHostImportSpanBytes + 4096ull, 1024u, 0x100000ull),
-          "HostImportFallback: > 256 MiB alloc_size rejected");
+          "HostImportFallback: > kMaxHostImportSpanBytes alloc_size rejected");
     CHECK(!iosurface_host_import_eligible(0ull, 1024u, 0x100000ull),
           "HostImportFallback: zero alloc_size rejected");
     CHECK(!iosurface_host_import_allowed(
@@ -1784,7 +1784,7 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
           "HostImportFallback: bytes_per_row not divisible by bpe rejected");
     CHECK(iosurface_host_import_allowed(
               IoSurfaceBackingPath::HostImport, 4096ull * 1024ull, 1024u, 4u, 0x100000ull),
-          "HostImportFallback: non-Rejected page/256B/bpe aligned <= 256 MiB allowed");
+          "HostImportFallback: non-Rejected page/256B/bpe aligned <= kMaxHostImportSpanBytes allowed");
 
     /* 7. SkyLight / WindowServer alignment query helpers. */
     CHECK(gm::native::mtl::native_iosurface_texture_alignment_bytes(false) == 16u &&

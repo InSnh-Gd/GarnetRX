@@ -62,7 +62,7 @@ inline constexpr uint64_t kVmFlagMtypeNc     = (0ull << 5);
 inline constexpr uint64_t kVmFlagMtypeUc     = (2ull << 5);
 inline constexpr uint64_t kVmFlagGfx12Dcc    = (1ull << 7);
 
-inline constexpr uint64_t kMaxHostImportSpanBytes = 256ull * 1024ull * 1024ull;
+inline constexpr uint64_t kMaxHostImportSpanBytes = 4096ull * 1024ull * 1024ull;
 inline constexpr uint64_t kDccMinAlignBytes       = 256ull * 1024ull;
 inline constexpr uint64_t kDccMaxBoBytes          = 128ull * 1024ull * 1024ull;
 inline constexpr uint64_t kMaxPrivateBoAlignBytes = 2ull * 1024ull * 1024ull;
@@ -180,7 +180,7 @@ inline bool plan_host_import_subpage_span(const void *ptr,
     }
     const uint64_t page_span = (total_unaligned + page_mask) & ~page_mask;
     if (page_span == 0ull || page_span > cap) {
-        out_error = "host_import sub-page span exceeds 256 MiB cap";
+        out_error = "host_import sub-page span exceeds 4 GiB cap";
         return false;
     }
     out_plan.page_base = page_base;
@@ -195,6 +195,7 @@ struct HostVmRecurseEntry {
     bool readable = false;
     bool writable = false;
     bool is_submap = false;
+    bool external_pager = false;
 };
 
 using HostVmRecurseStepFn = bool (*)(void *ctx,
@@ -244,14 +245,20 @@ inline bool resolve_host_vm_leaf_region(uint64_t query_addr,
     return false;
 }
 
-inline bool probe_host_vm_range_readonly(uint64_t start_addr,
-                                         uint64_t length,
-                                         uint32_t max_depth,
-                                         HostVmRecurseStepFn step,
-                                         void *ctx,
-                                         bool &out_read_only,
-                                         std::string &out_error) {
-    out_read_only = false;
+struct HostVmRangeProps {
+    bool any_read_only      = false;
+    bool fully_read_only    = false;
+    bool all_external_pager = false;
+};
+
+inline bool probe_host_vm_range_props(uint64_t start_addr,
+                                      uint64_t length,
+                                      uint32_t max_depth,
+                                      HostVmRecurseStepFn step,
+                                      void *ctx,
+                                      HostVmRangeProps &out_props,
+                                      std::string &out_error) {
+    out_props = {};
     if (length == 0ull) {
         out_error = "host_import requires non-zero length";
         return false;
@@ -264,16 +271,25 @@ inline bool probe_host_vm_range_readonly(uint64_t start_addr,
     uint64_t cur = start_addr;
     bool any_missing_read = false;
     bool any_missing_write = false;
+    bool any_writable = false;
+    bool any_non_external_pager = false;
+    bool saw_leaf = false;
     while (cur < end) {
         HostVmRecurseEntry leaf{};
         if (!resolve_host_vm_leaf_region(cur, max_depth, step, ctx, leaf, out_error)) {
             return false;
         }
+        saw_leaf = true;
         if (!leaf.readable) {
             any_missing_read = true;
         }
         if (!leaf.writable) {
             any_missing_write = true;
+        } else {
+            any_writable = true;
+        }
+        if (!leaf.external_pager) {
+            any_non_external_pager = true;
         }
         if (leaf.addr > UINT64_MAX - leaf.size) {
             break;
@@ -285,16 +301,58 @@ inline bool probe_host_vm_range_readonly(uint64_t start_addr,
         }
         cur = next;
     }
-    return classify_host_vm_prot(any_missing_read, any_missing_write, out_read_only, out_error);
+    bool read_only = false;
+    if (!classify_host_vm_prot(any_missing_read, any_missing_write, read_only, out_error)) {
+        return false;
+    }
+    out_props.any_read_only = read_only;
+    out_props.fully_read_only = saw_leaf && !any_writable;
+    out_props.all_external_pager = saw_leaf && !any_non_external_pager;
+    return true;
 }
 
+inline bool probe_host_vm_range_readonly(uint64_t start_addr,
+                                         uint64_t length,
+                                         uint32_t max_depth,
+                                         HostVmRecurseStepFn step,
+                                         void *ctx,
+                                         bool &out_read_only,
+                                         std::string &out_error) {
+    HostVmRangeProps props{};
+    if (!probe_host_vm_range_props(start_addr, length, max_depth, step, ctx, props, out_error)) {
+        out_read_only = false;
+        return false;
+    }
+    out_read_only = props.any_read_only;
+    return true;
+}
+
+inline constexpr uint32_t    kKextSelQueryInfo            = 1u;
+inline constexpr size_t      kRdna4nInfoV2Bytes           = 224u;
+inline constexpr size_t      kRdna4nInfoVramFreeOffset    = 200u;
 inline constexpr const char *kRoNoCopyVramEnvVar          = "GARNET_NATIVE_RO_MMAP_VRAM";
 inline constexpr uint64_t    kRoNoCopyVramDefaultMinBytes = 1024ull * 1024ull;          /* 1 MiB */
 inline constexpr uint64_t    kRoNoCopyVramHeadroomBytes   = 512ull * 1024ull * 1024ull; /* 512 MiB */
 
+inline bool parse_rdna4n_info_vram_free_bytes(const void *info_buf,
+                                              size_t info_size,
+                                              uint64_t &out_free_bytes) {
+    out_free_bytes = 0ull;
+    if (!info_buf || info_size < kRdna4nInfoVramFreeOffset + sizeof(uint64_t)) {
+        return false;
+    }
+    uint64_t free_bytes = 0ull;
+    std::memcpy(&free_bytes,
+                static_cast<const uint8_t *>(info_buf) + kRdna4nInfoVramFreeOffset,
+                sizeof(free_bytes));
+    out_free_bytes = free_bytes;
+    return true;
+}
+
 struct RoNoCopyVramPlanInput {
     bool        is_window_server = false;
     bool        is_read_only     = false;
+    bool        external_pager   = false;
     bool        is_full_bar      = false;
     uint64_t    length_bytes     = 0ull;
     uint64_t    free_vram_bytes  = 0ull;
@@ -303,14 +361,16 @@ struct RoNoCopyVramPlanInput {
     const char *env_override     = nullptr;
 };
 
-/* Decide whether a verified read-only mmap newBufferWithBytesNoCopy: range should be
- * promoted to a Full-BAR VRAM copy (keeping _noCopyUserPtr for CPU reads) instead of
- * zero-copy GTT host_import. Default-ON; GARNET_NATIVE_RO_MMAP_VRAM=0 disables. */
+/* Decide whether a verified file-backed (external_pager) read-only mmap
+ * newBufferWithBytesNoCopy: range should be promoted to a Full-BAR VRAM copy
+ * (keeping _noCopyUserPtr for CPU reads) instead of zero-copy GTT host_import.
+ * Excludes cross-process shm (external_pager == false). Default-ON;
+ * GARNET_NATIVE_RO_MMAP_VRAM=0 disables. */
 inline bool plan_ro_nocopy_vram_promotion(const RoNoCopyVramPlanInput &in) {
     if (in.env_override && in.env_override[0] == '0' && in.env_override[1] == '\0') {
         return false;
     }
-    if (in.is_window_server || !in.is_read_only || !in.is_full_bar) {
+    if (in.is_window_server || !in.is_read_only || !in.external_pager || !in.is_full_bar) {
         return false;
     }
     if (in.length_bytes == 0ull || in.length_bytes < in.min_bytes) {
@@ -320,6 +380,25 @@ inline bool plan_ro_nocopy_vram_promotion(const RoNoCopyVramPlanInput &in) {
         return false;
     }
     return in.length_bytes <= (in.free_vram_bytes - in.headroom_bytes);
+}
+
+/* GFX12 linear SQ_IMG_RSRC shifts base_va by 8 bits (truncating [7:0]). Require a
+ * 4 KiB-aligned shadow repitch whenever bytes_per_row or (base_gpu_va + offset)
+ * is not 256-byte aligned for non-texel-buffer 2D buffer-backed textures. */
+inline bool buffer_texture_needs_shadow_repitch(bool is_texel_buffer,
+                                                uint64_t base_gpu_va,
+                                                uint64_t offset,
+                                                uint64_t bytes_per_row) {
+    if (is_texel_buffer) {
+        return false;
+    }
+    if ((bytes_per_row % kLinearAlignBytes) != 0ull) {
+        return true;
+    }
+    if (base_gpu_va > UINT64_MAX - offset) {
+        return true;
+    }
+    return ((base_gpu_va + offset) & (kLinearAlignBytes - 1ull)) != 0ull;
 }
 
 inline bool compute_radeon_has_gfx12_dcc(bool is_gfx12,

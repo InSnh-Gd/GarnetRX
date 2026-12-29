@@ -784,27 +784,41 @@ static bool darwin_vm_recurse_step(void *,
     out_entry.readable = (info.protection & VM_PROT_READ) != 0;
     out_entry.writable = (info.protection & VM_PROT_WRITE) != 0;
     out_entry.is_submap = (info.is_submap != 0);
+    out_entry.external_pager = (info.external_pager != 0);
     return true;
 }
 #endif
 
-static bool probe_host_range_readonly(const void *ptr,
-                                      uint64_t length,
-                                      bool &out_read_only,
-                                      std::string &out_error) {
-    out_read_only = false;
+static bool probe_host_range_props(const void *ptr,
+                                   uint64_t length,
+                                   gm::native::HostVmRangeProps &out_props,
+                                   std::string &out_error) {
+    out_props = {};
 #if defined(__APPLE__)
     static constexpr uint32_t kMaxVmSubmapDepth = 32u;
     const uint64_t start = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
-    return gm::native::probe_host_vm_range_readonly(
+    return gm::native::probe_host_vm_range_props(
         start, length, kMaxVmSubmapDepth, darwin_vm_recurse_step, nullptr,
-        out_read_only, out_error);
+        out_props, out_error);
 #else
     (void)ptr;
     (void)length;
     out_error = "UNSUPPORTED: host VM protection probing requires Darwin";
     return false;
 #endif
+}
+
+static bool probe_host_range_readonly(const void *ptr,
+                                      uint64_t length,
+                                      bool &out_read_only,
+                                      std::string &out_error) {
+    gm::native::HostVmRangeProps props{};
+    if (!probe_host_range_props(ptr, length, props, out_error)) {
+        out_read_only = false;
+        return false;
+    }
+    out_read_only = props.any_read_only;
+    return true;
 }
 
 @implementation GarnetNativeBuffer {
@@ -1021,20 +1035,9 @@ static bool probe_host_range_readonly(const void *ptr,
         if (!self) {
             return nil;
         }
-        gm::native::HostImportSpanPlan span{};
         std::string impErr;
-        if (!gm::native::plan_host_import_subpage_span(
-                pointer, static_cast<uint64_t>(length),
-                gm::native::kPageBytes, gm::native::kMaxHostImportSpanBytes,
-                span, impErr)) {
-            if (error) {
-                *error = gm::native::mtl::make_native_objc_error(
-                    5, [NSString stringWithUTF8String:impErr.c_str()]);
-            }
-            return nil;
-        }
-        bool readOnly = false;
-        if (!probe_host_range_readonly(pointer, static_cast<uint64_t>(length), readOnly, impErr)) {
+        gm::native::HostVmRangeProps vmProps{};
+        if (!probe_host_range_props(pointer, static_cast<uint64_t>(length), vmProps, impErr)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, impErr.empty() ? @"host_import VM protection check failed"
@@ -1053,14 +1056,21 @@ static bool probe_host_range_readonly(const void *ptr,
                 }
                 return nil;
             }
-            const uint64_t totalVram = core->barInfo.vram_size_kb * 1024ull;
-            const uint64_t usedBytes = core->runner->client_resource_bytes();
+            /* Run file-backed RO NoCopy VRAM promotion BEFORE plan_host_import_subpage_span
+             * so large read-only weights go directly to VRAM without consuming wired RAM. */
+            uint64_t freeVramBytes = 0ull;
+            std::string infoErr;
+            if (!isWs && vmProps.fully_read_only && vmProps.all_external_pager &&
+                core->barInfo.bar_class == gm::native::BarClass::FullBar) {
+                (void)core->runner->query_kernel_vram_free_bytes(freeVramBytes, infoErr);
+            }
             gm::native::RoNoCopyVramPlanInput vplan{};
             vplan.is_window_server = isWs;
-            vplan.is_read_only = readOnly;
+            vplan.is_read_only = vmProps.fully_read_only;
+            vplan.external_pager = vmProps.all_external_pager;
             vplan.is_full_bar = (core->barInfo.bar_class == gm::native::BarClass::FullBar);
             vplan.length_bytes = static_cast<uint64_t>(length);
-            vplan.free_vram_bytes = (totalVram > usedBytes) ? (totalVram - usedBytes) : 0ull;
+            vplan.free_vram_bytes = freeVramBytes;
             vplan.env_override = kRoMmapVramEnv;
             if (gm::native::plan_ro_nocopy_vram_promotion(vplan)) {
                 gm::native::NativeBuffer vramBo{};
@@ -1074,15 +1084,21 @@ static bool probe_host_range_readonly(const void *ptr,
                     core->runner->free_buffer(vramBo);
                 }
             }
-            if (!promotedVram &&
-                !core->runner->import_host_buffer(pointer, static_cast<uint64_t>(length),
-                                                  readOnly, impBo, impErr)) {
-                if (error) {
-                    *error = gm::native::mtl::make_native_objc_error(
-                        5, impErr.empty() ? @"host_import failed"
-                                          : [NSString stringWithUTF8String:impErr.c_str()]);
+            if (!promotedVram) {
+                gm::native::HostImportSpanPlan span{};
+                if (!gm::native::plan_host_import_subpage_span(
+                        pointer, static_cast<uint64_t>(length),
+                        gm::native::kPageBytes, gm::native::kMaxHostImportSpanBytes,
+                        span, impErr) ||
+                    !core->runner->import_host_buffer(pointer, static_cast<uint64_t>(length),
+                                                      vmProps.any_read_only, impBo, impErr)) {
+                    if (error) {
+                        *error = gm::native::mtl::make_native_objc_error(
+                            5, impErr.empty() ? @"host_import failed"
+                                              : [NSString stringWithUTF8String:impErr.c_str()]);
+                    }
+                    return nil;
                 }
-                return nil;
             }
             core->runner->count_client_resource(impBo);
         }
