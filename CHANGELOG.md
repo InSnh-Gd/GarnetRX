@@ -4,13 +4,6 @@ All notable user-visible changes to Garnet are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.3.0-alpha` pure-native `NativeMetal-AMD` track).
 
-## [Unreleased]
-
-### Fixed
-- A DisplayPort dock or repeater that is slower than the display is now respected, so macOS no longer offers modes that the link cannot carry.
-- A secondary HDMI 2.1 display goes back to TMDS on shutdown and restart, so firmware can show a picture on it.
-- OpenCL kernels that take a struct larger than 128 bytes by value now build. Garnet reported a limit of 1024 bytes but refused them.
-
 ## [0.3.2] - 2026-12-29
 
 Stable release for `main`. Consolidates `0.3.2b2` and `0.3.2b3` along with display, audio, kernel recovery, Metal, VideoToolbox, OpenCL, MetalFX, installer, and security fixes.
@@ -41,6 +34,8 @@ Stable release for `main`. Consolidates `0.3.2b2` and `0.3.2b3` along with displ
   - Fixed DisplayPort link training and AUX handling: derived UHBR `HBLANK_MINIMUM_SYMBOL_WIDTH` from allocated stream payload slots, added 2-lane and 1-lane 8b/10b fallback after rate exhaustion, respected DPCD extended caps and deferred I2C AUX writes (50 ms retry), narrowed DPCD `0x0201` write-1-to-clear acknowledgements to the consumed `CP_IRQ` bit, and kept blanked or modesetting displays' AUX gated when attaching another display.
   - Corrected CVT-RB2 sync placement and four DMT modes, restored the PQ HDR curve when a flip switching it fails, and stopped the HDMI FRL FIFO before its encoder.
   - Halved the HDMI TMDS audio clock and N/CTS for live YCbCr 4:2:0 modes, retargeted the shared DCCG wall-clock DTO onto a remaining active display (HDMI first) on unplug/teardown, and waited longer for consistent `GarnetDisplayAudio` clock snapshots.
+  - A DisplayPort dock or repeater that is slower than the display is now respected, so macOS no longer offers modes that the link cannot carry.
+  - A secondary HDMI 2.1 display goes back to TMDS on shutdown and restart, so firmware can show a picture on it.
 - **Kernel, S3, and recovery**
   - Evicted and restored orphaned live shared VRAM BOs across S3 sleep/wake while deduplicating ranges by GPU MC address and preserving DCC metadata.
   - Recorded `ResIdentity` before dropping `gResRegLock` during IOSurface import and rechecked it before publishing the VRAM allocation, preventing bindings to freed and recycled resources.
@@ -53,6 +48,7 @@ Stable release for `main`. Consolidates `0.3.2b2` and `0.3.2b3` along with displ
   - VideoToolbox: implemented H.264 adaptive MMCO operations 2–6 and SPS-allowed `frame_num` gaps, reported skipped HEVC RASL pictures after CRA seeks as dropped (and rebuilt the pixel buffer pool on full-range flag changes), fixed AV1 `SWITCH` frame `update_grain` parsing, and reset loop-filter deltas to defaults for lossless and intra-block-copy frames.
   - OpenCL: staged large buffer readbacks through coherent cached host memory (`GARNET_CL_STAGED_READ=0` restores direct reads), accepted 8/16-component vector args, `__local` sizes, `NULL` buffers, and empty NDRanges, rejected indivisible NDRanges, and preserved program state on failed rebuilds.
   - MetalFX: fixed ML frame generation (`GARNET_METALFX_BACKEND=mlfg`) motion vector direction and render-size scaling, and documented the plugin motion vector convention in `sdk/include/garnet_framegen_v1.h`.
+  - OpenCL kernels that take a struct larger than 128 bytes by value now build. Garnet reported a limit of 1024 bytes but refused them.
 - **App, installer, and security**
   - Enforced build-time Root CA payload signer verification across `Garnet.app`, `garnetctl`, and BootKC migration (pinning Root CA DER, SPKI, and SKID, rejecting `TRUST_ANCHOR_ENABLED=0` downgrades and ad-hoc signatures unless explicitly overridden, and verifying `GarnetMetal.bundle`, its inner dylibs, companion bundles, tools, and optional runtimes).
   - Fixed beta/rc manifest parsing and compact prerelease version parsing (`0.3.2b3 < 0.3.2`), warned about payload downgrades during install and leftover `amfi=`/`csr-active-config` settings after `restore-oc --strip-only`, and increased GitHub release queries from 30 to 100 entries.
