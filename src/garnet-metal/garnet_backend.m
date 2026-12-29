@@ -1027,6 +1027,25 @@ GARNET_INTERNAL void rdna4_quarantine(id obj, VkResult fault) {
     atomic_store_explicit(&rdna4_submit_fault, (int)fault, memory_order_release);
 }
 
+/* Objects handed to rdna4_quarantine() stay retained after a recovery: only new work resumes. */
+GARNET_INTERNAL void rdna4_schedule_recovery(void) {
+    static _Atomic bool scheduled = false;
+    if (atomic_exchange(&scheduled, true)) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        /* Without the status page the state of the kernel is unknown: stay quarantined. */
+        const bool healthy = RDNA4R.ok && RDNA4R.seqnoPage.attached &&
+                             !gm_seqno_page_is_faulted(&RDNA4R.seqnoPage, NULL, NULL);
+        if (gm_vk_try_recover(&RDNA4R.coreDev, healthy, rdna4_now(), UINT64_C(100000000))) {
+            int lost = (int)VK_ERROR_DEVICE_LOST;
+            (void)atomic_compare_exchange_strong(&rdna4_submit_fault, &lost, (int)VK_SUCCESS);
+            const VkResult again = gm_vk_fault_code(&RDNA4R.coreDev);
+            if (again != VK_SUCCESS) atomic_store(&rdna4_submit_fault, (int)again);
+            else RDNA4LOG("device recovered: all queues drained after the quarantine");
+        }
+        atomic_store(&scheduled, false);
+    });
+}
+
 GARNET_INTERNAL int rdna4_find_mem(uint32_t bits, VkMemoryPropertyFlags req) {
     return gm_vk_find_mem_type(&RDNA4R.mp, bits, req, 0u, 0u);
 }

@@ -265,6 +265,16 @@ typedef struct {
     uint32_t count;
 } gm_vk_recovery_budget_t;
 
+#define GM_VK_RECOVERY_PROBE_INTERVAL_NS UINT64_C(250000000) /* 250 ms between probes */
+
+/* One fence per distinct queue. Only the holder of recovery_probe_busy touches this. */
+typedef struct {
+    VkFence  fence[3];
+    uint32_t pending;    /* Bit i: fence[i] is submitted and not yet seen signaled. */
+    uint32_t generation; /* quarantine_gen when the fences were submitted. */
+    uint64_t last_ns;
+} gm_vk_recovery_probe_t;
+
 #define GM_T1_BUCKETS 8u
 
 typedef struct {
@@ -530,6 +540,9 @@ typedef struct {
     _Atomic int             submit_fault; /* VkResult stored as int */
     _Atomic uint32_t        recovery_lock;
     gm_vk_recovery_budget_t recovery_budget;
+    _Atomic uint32_t        quarantine_gen; /* Counts gm_vk_quarantine() calls. */
+    _Atomic uint32_t        recovery_probe_busy;
+    gm_vk_recovery_probe_t  recovery_probe;
 
     /* Async VkPipelineCache save coalescing state. */
     _Atomic int          save_pending;
@@ -608,6 +621,13 @@ bool gm_vk_try_clear_quarantine(gm_vk_device_t *d,
                                 bool kernel_healthy,
                                 bool clean_probe_ok,
                                 uint64_t now_ns);
+
+/* Lift a DEVICE_LOST quarantine once the GPU has provably finished: an empty submission on every
+ * queue must signal its fence, so nothing submitted before still runs. A VkDevice that the driver
+ * itself reports lost fails the probe and stays quarantined, as does an unhealthy kernel. Waits up
+ * to wait_ns, so call it off the render thread; a fence that times out is kept and polled again by
+ * the next call. Returns true when the device accepts work again. */
+bool gm_vk_try_recover(gm_vk_device_t *d, bool kernel_healthy, uint64_t now_ns, uint64_t wait_ns);
 
 /* Pipeline cache framing: load/validate and Seatbelt-safe atomic save (non-fatal fsync). */
 int gm_pipecache_load_blob(const gm_vk_device_t *d,

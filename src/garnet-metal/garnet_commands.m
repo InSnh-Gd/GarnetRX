@@ -983,6 +983,7 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 - (BOOL)rdna4EnsureQueueReady {
     if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
     if (!RDNA4R.ok) return NO;
+    rdna4_recover_if_quarantined();
     BOOL doPrewarm = NO;
     pthread_mutex_lock(&_poolMu);
     if (!_schedReady) {

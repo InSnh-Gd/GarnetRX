@@ -257,8 +257,9 @@ void gm_t1_record(gm_t1_telemetry_t *t1, uint64_t duration_ns,
 void gm_vk_quarantine(gm_vk_device_t *d, VkResult fault) {
     if (!d || fault == VK_SUCCESS) return;
     int expected = (int)VK_SUCCESS;
-    atomic_compare_exchange_strong_explicit(&d->submit_fault, &expected, (int)fault,
-                                            memory_order_acq_rel, memory_order_acquire);
+    /* Before the latch: gm_vk_try_recover() must see every fault that its probe does not cover. */
+    atomic_fetch_add(&d->quarantine_gen, 1u);
+    atomic_compare_exchange_strong(&d->submit_fault, &expected, (int)fault);
 }
 
 bool gm_vk_is_quarantined(const gm_vk_device_t *d) {
@@ -358,9 +359,75 @@ bool gm_vk_try_clear_quarantine(gm_vk_device_t *d,
     }
     next.stamps[next.count++] = now_ns;
     *b = next;
-    atomic_store_explicit(&d->submit_fault, (int)VK_SUCCESS, memory_order_release);
+    atomic_store(&d->submit_fault, (int)VK_SUCCESS);
     gm_vk_recovery_unlock(d);
     return true;
+}
+
+static bool gm_vk_probe_wait(gm_vk_device_t *d, uint64_t wait_ns) {
+    gm_vk_recovery_probe_t *p = &d->recovery_probe;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if ((p->pending & (1u << i)) == 0u) continue;
+        if (d->vk.wait_for_fences(d->dev, 1u, &p->fence[i], VK_TRUE, wait_ns) != VK_SUCCESS) return false;
+        p->pending &= ~(1u << i);
+    }
+    return true;
+}
+
+static bool gm_vk_probe_submit(gm_vk_device_t *d, uint32_t generation) {
+    gm_vk_recovery_probe_t *p = &d->recovery_probe;
+    const VkQueue queues[3] = { d->gfx_q, d->compute_q, d->transfer_q };
+    gm_mutex_t *const locks[3] = { &d->queue_mu, &d->compute_q_mu, &d->transfer_q_mu };
+    p->generation = generation;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        bool repeated = queues[i] == VK_NULL_HANDLE;
+        for (uint32_t j = 0u; j < i; ++j) repeated = repeated || queues[j] == queues[i];
+        if (repeated) continue;
+        if (p->fence[i] == VK_NULL_HANDLE) {
+            const VkFenceCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+            if (d->vk.create_fence(d->dev, &ci, NULL, &p->fence[i]) != VK_SUCCESS) {
+                p->fence[i] = VK_NULL_HANDLE;
+                return false;
+            }
+        } else if (d->vk.reset_fences(d->dev, 1u, &p->fence[i]) != VK_SUCCESS) {
+            return false;
+        }
+        gm_mutex_lock(locks[i]);
+        const VkResult r = d->vk.queue_submit(queues[i], 0u, NULL, p->fence[i]);
+        gm_mutex_unlock(locks[i]);
+        if (r != VK_SUCCESS) return false;
+        p->pending |= 1u << i;
+    }
+    return true;
+}
+
+bool gm_vk_try_recover(gm_vk_device_t *d, bool kernel_healthy, uint64_t now_ns, uint64_t wait_ns) {
+    if (!d || d->dev == VK_NULL_HANDLE || d->gfx_q == VK_NULL_HANDLE || !d->vk.create_fence ||
+        !d->vk.reset_fences || !d->vk.wait_for_fences || !d->vk.queue_submit ||
+        !gm_vk_recovery_allowed(d, kernel_healthy, true, now_ns)) {
+        return false;
+    }
+    if (atomic_exchange(&d->recovery_probe_busy, 1u) != 0u) return false;
+    gm_vk_recovery_probe_t *p = &d->recovery_probe;
+    bool recovered = false;
+    if (p->last_ns == 0ull || now_ns - p->last_ns >= GM_VK_RECOVERY_PROBE_INTERVAL_NS) {
+        p->last_ns = now_ns;
+        const uint32_t generation = atomic_load(&d->quarantine_gen);
+        const bool resumed = p->pending != 0u;
+        bool clean = !resumed || gm_vk_probe_wait(d, wait_ns);
+        /* Fences from before the latest fault do not cover the work of that fault. */
+        if (clean && (!resumed || p->generation != generation))
+            clean = gm_vk_probe_submit(d, generation) && gm_vk_probe_wait(d, wait_ns);
+        recovered = clean && atomic_load(&d->quarantine_gen) == generation &&
+                    gm_vk_try_clear_quarantine(d, kernel_healthy, true, now_ns);
+        /* A fault can still land between that check and the clear. */
+        if (recovered && atomic_load(&d->quarantine_gen) != generation) {
+            gm_vk_quarantine(d, VK_ERROR_DEVICE_LOST);
+            recovered = false;
+        }
+    }
+    atomic_store(&d->recovery_probe_busy, 0u);
+    return recovered;
 }
 
 int gm_vk_find_mem_type(const VkPhysicalDeviceMemoryProperties *mp,
@@ -874,6 +941,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     atomic_init(&d->submit_fault, (int)VK_SUCCESS);
     atomic_init(&d->recovery_lock, 0u);
     memset(&d->recovery_budget, 0, sizeof(d->recovery_budget));
+    atomic_init(&d->quarantine_gen, 0u);
+    atomic_init(&d->recovery_probe_busy, 0u);
     atomic_init(&d->save_pending, 0);
     atomic_init(&d->compiles_since_save, 0u);
     atomic_init(&d->last_save_ns, 0ull);
@@ -2413,6 +2482,12 @@ void gm_vk_device_close(gm_vk_device_t *d) {
     if (!d) return;
     if (d->ok && d->disk_cache_enabled && !gm_vk_is_quarantined(d))
         (void)gm_pipecache_flush_sync(d);
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        /* The GPU may still signal a pending fence: leak it. */
+        if (d->recovery_probe.fence[i] != VK_NULL_HANDLE && d->vk.destroy_fence &&
+            (d->recovery_probe.pending & (1u << i)) == 0u)
+            d->vk.destroy_fence(d->dev, d->recovery_probe.fence[i], NULL);
+    }
     if (d->pc != VK_NULL_HANDLE && d->vk.destroy_pipeline_cache) {
         d->vk.destroy_pipeline_cache(d->dev, d->pc, NULL);
         d->pc = VK_NULL_HANDLE;
