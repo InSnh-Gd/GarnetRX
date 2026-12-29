@@ -1385,6 +1385,14 @@ inline bool hdmi_frl_free_for(uint32_t dig, const uint32_t *userDigs, uint32_t c
 	return true;
 }
 
+// Same single-FRL-encoder arbitration using an atomic primary FRL DIG and secondary FRL DIG bitmask.
+inline bool hdmi_frl_free_for_masks(uint32_t dig, uint32_t primaryFrlDig, uint32_t secondaryFrlDigMask) {
+	if (dig >= 4u) return false;
+	if (primaryFrlDig < 4u && primaryFrlDig != dig) return false;
+	const uint32_t otherMask = secondaryFrlDigMask & 0x0Fu & ~(1u << dig);
+	return otherMask == 0u;
+}
+
 inline rdna4aux::ActiveOutput active_output_for_route(const SecondaryRoute &sec, bool isHdmiMode) {
 	rdna4aux::ActiveOutput out {};
 	if (!route_valid(sec)) return out;

@@ -1811,6 +1811,7 @@ bool AMDGarnetPrimaryFramebuffer::coldWakePrimaryLocked(GarnetDriver *driver,
 
     fActiveOutput = rdna4aux::ActiveOutput {};
     __atomic_store_n(&fActiveOutputFoundAtomic, 0u, __ATOMIC_RELEASE);
+    syncFrlDigAtomicLocked();
     // Clear pre-S3 DPMS blank gate before AUX probing so DPCD D0 wake and EDID/DPCD
     // reads are not blocked by stale blanked state from pre-sleep DPMS OFF.
     if (fAuxInst < rdna4ddcpad::kMaxDdcLines) {
@@ -2216,6 +2217,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
                 const bool frlOffOk = rdna4dcn::quiesceHdmiFrlForShutdown(drv, route, fOdmCombined, partner);
                 fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
                 fHdmiPrior.frlRate   = rdna4hdmi::FrlRate::None;
+                syncFrlDigAtomicLocked();
                 RDNA4LOG("primary-fb: s5 HDMI FRL quiesce otg=%u link=%u ddc=%u ok=%u",
                          route.otg, route.link, route.ddcLine, frlOffOk ? 1u : 0u);
             }

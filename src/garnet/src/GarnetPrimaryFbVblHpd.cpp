@@ -828,6 +828,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                 // Headless boot or port swap onto an unlit connector: perform AtomBIOS
                 // cold-bringup and fail closed (fDisplayConnected=false) if bringup fails.
                 fActiveOutput = rdna4aux::ActiveOutput {};
+                syncFrlDigAtomicLocked();
                 const uint32_t wantHpd = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
                 if (coldBringupPrimaryLocked(drv, wantHpd)) {
                     coldBroughtUp = true;

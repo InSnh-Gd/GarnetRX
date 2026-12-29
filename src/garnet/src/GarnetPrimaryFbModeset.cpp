@@ -1119,6 +1119,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                 fHdmiPrior.scdcPresent = mode.caps.scdcPresent && sc->scdc.readable;
                 fHdmiPrior.odmCombined = false;
             }
+            syncFrlDigAtomicLocked();
             fLinkBpc = 8u;
             fDscOn = false;
             fDscSlices = 0u;
@@ -1153,6 +1154,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                  nRoutes, seenHpdMask, secHpdMask, mmioUnavailable ? 1u : 0u);
         fActiveOutput = rdna4aux::ActiveOutput {};
         __atomic_store_n(&fActiveOutputFoundAtomic, 0u, __ATOMIC_RELEASE);
+        syncFrlDigAtomicLocked();
         fDisplayConnected = false;
         __atomic_store_n(&fDisplayConnectedAtomic, 0u, __ATOMIC_RELEASE);
     }
@@ -1431,6 +1433,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         drv, getRegistryEntryID(), activeOtg(), fActiveOutput,
         fMaxDispClkKhz, fMaxDppClkKhz, fModes, timing, wantOdmCombine, geomChanged,
         fHdmiCaps.scdcPresent && fScdcProbe.readable, fHdmiPrior);
+    syncFrlDigAtomicLocked();
     const bool needResizePath = rdna4fbprimary::need_modeset_dml_resize(
         geomChanged, fActiveOutput.isDp, wantOdmCombine, fOdmCombined,
         timing.pixelClockHz, curPixClkHz, forceDmlResize || hwGeomMismatch);
@@ -2019,6 +2022,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             fHdmiPrior.frlRate        = hr.trainedFrlRate;
             fHdmiPrior.scdcPresent    = fHdmiCaps.scdcPresent && fScdcProbe.readable;
             fHdmiPrior.odmCombined    = fOdmCombined;
+            syncFrlDigAtomicLocked();
 
             if (hr.resized && dmlSolved && geom.detSegsPrimary > 0u) {
                 fDet0Expanded = (geom.detSegsPrimary >= rdna4det::kTargetDet0Segs);

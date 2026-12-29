@@ -1169,6 +1169,19 @@ void test_atombios_routing_dp_and_frl_budget() {
 		expect(hdmi_frl_free_for(1u, none, 2u), "a mode change may use FRL when no display runs it");
 		expect(hdmi_frl_free_for(3u, one, 2u), "the display that runs FRL may keep it");
 		expect(!hdmi_frl_free_for(1u, one, 2u), "another display running FRL leaves only TMDS");
+
+		expect(hdmi_frl_free_for_masks(1u, 0xFFFFFFFFu, 0u),
+		       "mask arbitration allows FRL when no head holds the FRL encoder");
+		expect(hdmi_frl_free_for_masks(2u, 2u, 0u),
+		       "mask arbitration allows primary FRL head to keep FRL on its own DIG");
+		expect(!hdmi_frl_free_for_masks(1u, 2u, 0u),
+		       "mask arbitration blocks secondary DIG when primary holds FRL");
+		expect(hdmi_frl_free_for_masks(3u, 0xFFFFFFFFu, (1u << 3u)),
+		       "mask arbitration allows secondary FRL head to keep FRL on its own DIG");
+		expect(!hdmi_frl_free_for_masks(1u, 0xFFFFFFFFu, (1u << 3u)),
+		       "mask arbitration blocks other DIG when secondary mask holds FRL");
+		expect(!hdmi_frl_free_for_masks(4u, 0xFFFFFFFFu, 0u),
+		       "mask arbitration rejects out-of-range DIG");
 	}
 
 	// 5. Secondary DP mode negotiation + board maxLinkRateMbps cap.

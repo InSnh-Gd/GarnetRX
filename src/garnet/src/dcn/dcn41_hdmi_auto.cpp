@@ -83,6 +83,7 @@ volatile uint32_t gOwnedHpdMask = 0u;
 volatile uint32_t gOwnedDigMask = 0u;
 volatile uint32_t gOwnedLinkMask = 0u;
 volatile uint32_t gOwnedOtgMask = 0u;
+volatile uint32_t gOwnedFrlDigMask = 0u;
 bool gAutoWorkerRunning = false;
 bool gAutoTeardownPending = false;
 uint32_t gPendingTeardownHpdMask = 0u;
@@ -101,6 +102,7 @@ void sync_owned_resource_masks_locked() {
 	uint32_t digMask = 0u;
 	uint32_t linkMask = 0u;
 	uint32_t otgMask = 0u;
+	uint32_t frlDigMask = 0u;
 	if (!gAutoSmInited || !gAutoSm.s3Suspended) {
 		for (uint32_t i = 0u; i < kMaxSecondarySlots; ++i) {
 			if (!gActiveSlots[i].active) continue;
@@ -111,6 +113,10 @@ void sync_owned_resource_masks_locked() {
 			if (sl.otg < DCN41_NUM_PIPES) otgMask |= (1u << sl.otg);
 			if (sl.hubp < DCN41_NUM_PIPES) otgMask |= (1u << sl.hubp);
 			if (sl.odmCombined && sl.partnerPipe < DCN41_NUM_PIPES) otgMask |= (1u << sl.partnerPipe);
+			if (!sl.route.isDp && sl.route.dig < 4u &&
+			    sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl) {
+				frlDigMask |= (1u << sl.route.dig);
+			}
 		}
 		if (gAutoSmInited && gAutoSm.state == rdna4hdmiauto::DualDisplayState::Probing &&
 		    gAutoSm.probingHpd < rdna4hpd::kMaxHpdPins) {
@@ -121,6 +127,7 @@ void sync_owned_resource_masks_locked() {
 	__atomic_store_n(&gOwnedDigMask, digMask, __ATOMIC_RELEASE);
 	__atomic_store_n(&gOwnedLinkMask, linkMask, __ATOMIC_RELEASE);
 	__atomic_store_n(&gOwnedOtgMask, otgMask, __ATOMIC_RELEASE);
+	__atomic_store_n(&gOwnedFrlDigMask, frlDigMask, __ATOMIC_RELEASE);
 }
 
 uint32_t count_active_slots_locked() {
@@ -3181,17 +3188,9 @@ void sync_secondary_hdr10_gamma_locked(uint32_t displayIndex,
 
 bool hdmiFrlAllowedFor(uint32_t dig) {
 	if (!hdmiFrlLatchedOn() || !hdmiFrlPhyReady()) return false;
-	uint32_t users[kMaxSecondarySlots + 1u] {};
-	uint32_t count = 0u;
-	users[count++] = garnet_primary_fb_frl_dig();
-	for (uint32_t i = 0u; i < kMaxSecondarySlots; ++i) {
-		const ActiveSecondarySlot &sl = gActiveSlots[i];
-		if (sl.active && !sl.route.isDp &&
-		    sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl) {
-			users[count++] = sl.route.dig;
-		}
-	}
-	return rdna4hdmiauto::hdmi_frl_free_for(dig, users, count);
+	const uint32_t primaryFrlDig = garnet_primary_fb_frl_dig();
+	const uint32_t secFrlMask = __atomic_load_n(&gOwnedFrlDigMask, __ATOMIC_ACQUIRE);
+	return rdna4hdmiauto::hdmi_frl_free_for_masks(dig, primaryFrlDig, secFrlMask);
 }
 
 bool secondary_link_encoder_flags(uint32_t displayIndex, bool *outIsHpo, bool *outIsFrl) {
@@ -3993,6 +3992,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					if (live.active) {
 						live.hdmiPrior.transport = rdna4hdmi::HdmiTransport::HdmiFrl;
 						live.hdmiPrior.frlRate = sw.trainedFrlRate;
+						sync_owned_resource_masks_locked();
 					}
 					IOLockUnlock(gAutoLock);
 				}

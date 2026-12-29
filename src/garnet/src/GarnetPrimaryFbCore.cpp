@@ -539,6 +539,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
     fConsoleClean = false;
     fHdmiPrior = rdna4hdmi::HdmiPriorLink {};
+    syncFrlDigAtomicLocked();
     fDet0Expanded = false;
     fUclkFloor = UclkFloor::Unmanaged;
     fUclkPinned = false;
@@ -659,6 +660,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 
 void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
     __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&fFrlDigAtomic, 0xFFFFFFFFu, __ATOMIC_RELEASE);
     setWsaaDeferAtomic(false);
 
     // Detach GarnetDisplayDdc and tear down primary HDCP BEFORE locking fFbLock or tearing down hardware.
