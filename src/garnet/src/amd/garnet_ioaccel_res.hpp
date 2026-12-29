@@ -13,10 +13,14 @@
 
 #include "../GarnetNativeABI.h"
 #include "amdgpu_sdma.h"
+#include "garnet_ioaccel_res_pure.h"
 #include "native_s1c.h"
 
 namespace amdgpu {
 namespace ioaccel_res {
+
+using garnet_ioaccel::GarnetPidAllocEntry;
+using garnet_ioaccel::GarnetDriverAllocSummary;
 
 using S3PushRangeFn = bool (*)(void *ctx, uint64_t mc, uint64_t size, bool hi,
                                bool dcc, uint8_t dccMaxBlock);
@@ -88,8 +92,33 @@ bool pageoff_scanout_bo_for_fallback(void *resPtr, void *surfPtr, void *mdPtr);
 void retain_scanout_bo(void *boToken);
 void release_scanout_bo(void *boToken, bool leak);
 
-// Called by n1c_s3_evict_vram() to register each unique live GarnetSharedVramBo once.
-bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx);
+// Called by n1c_s3_evict_vram() during quiesced S3 suspend (after MES UMQs and
+// rings have stopped): discards Volatile/Empty purgeable shared BOs without
+// queueing SDMA copy ranges and registers every NonVolatile live GarnetSharedVramBo once.
+bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx,
+                            uint64_t *outDiscardedBytes = nullptr,
+                            uint32_t *outDiscardedBos = nullptr);
+
+// Singular IOAccelResource2::setPurgeable kernel entry point (kPurgeNonVolatile=0,
+// kPurgeVolatile=1, kPurgeEmpty=2, kPurgeKeepCurrent=3). Returns kIOReturnNotFound
+// for resources not backed by a GarnetSharedVramBo, kIOReturnBusy when Empty is
+// requested while UMQ-mapped or scanout-pinned, or kIOReturnSuccess.
+IOReturn ioaccel_res_set_purgeable(void *resSelf, uint32_t requestedState,
+                                   uint32_t *outOldState);
+
+// Aggregates live per-PID and driver-private VRAM/GTT totals across active sessions,
+// driver PT/deferred/recycle pools, and gLiveSharedBos (excluding purged BOs, with
+// zero double-counting of aliased sharedVramBo handles).
+IOReturn ioaccel_res_describe_allocations(
+    GarnetPidAllocEntry *outEntries,
+    uint32_t maxEntries,
+    uint32_t *outCount,
+    uint64_t *outDriverVramBytes,
+    uint64_t *outDriverGttBytes,
+    GarnetDriverAllocSummary *outSummary = nullptr);
+
+// Internal collector implemented in garnet_ioaccel_res.cpp for ioaccel_res_describe_allocations().
+void collect_shared_allocations(garnet_ioaccel::DriverAllocAccumulator *acc);
 
 // Called on S3 suspend (before VRAM eviction) and driver teardown to evict all
 // cached persistent IOVA mappings and reset multi-slot VMID 0 GART state so zero
@@ -109,4 +138,10 @@ void flush_recycle_pool_pid(int32_t pid);
 void flush_recycle_pool_all();
 
 } // namespace ioaccel_res
+
+using ioaccel_res::GarnetPidAllocEntry;
+using ioaccel_res::GarnetDriverAllocSummary;
+using ioaccel_res::ioaccel_res_set_purgeable;
+using ioaccel_res::ioaccel_res_describe_allocations;
+
 } // namespace amdgpu

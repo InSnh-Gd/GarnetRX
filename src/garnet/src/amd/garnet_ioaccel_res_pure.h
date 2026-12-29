@@ -1605,4 +1605,237 @@ inline bool s3_vram_range_merge_or_append(S3VramRangeSnap *out, uint32_t cap,
     return true;
 }
 
+// ---- Singular IOAccelResource2::setPurgeable & selective S3 discard policy ----
+constexpr uint32_t kPurgeNonVolatile = 0u;
+constexpr uint32_t kPurgeVolatile    = 1u;
+constexpr uint32_t kPurgeEmpty       = 2u;
+constexpr uint32_t kPurgeKeepCurrent = 3u;
+
+struct PurgeableState {
+    uint8_t state  { static_cast<uint8_t>(kPurgeNonVolatile) };
+    bool    purged { false };
+};
+
+enum class PurgeAction : uint8_t {
+    kNone           = 0u, // Metadata update only (no immediate VRAM reclaim)
+    kDiscardNow     = 1u, // Safely unmapped & unpinned: reclaim backing VRAM now
+    kRefuseMapped   = 2u, // Fail closed: mapped in active session/UMQ or pinned for scanout
+    kInvalidRequest = 3u, // Unknown requestedState
+};
+
+struct PurgeTransitionResult {
+    bool        ok        { false };
+    uint32_t    oldState  { kPurgeNonVolatile };
+    uint32_t    newState  { kPurgeNonVolatile };
+    bool        newPurged { false };
+    PurgeAction action    { PurgeAction::kNone };
+};
+
+constexpr bool is_valid_purge_state(uint32_t state) {
+    return state <= kPurgeKeepCurrent;
+}
+
+constexpr uint32_t effective_purgeable_state(const PurgeableState &cur) {
+    return cur.purged ? kPurgeEmpty : static_cast<uint32_t>(cur.state);
+}
+
+// Live discard of a purgeable BO is permitted ONLY when it is not aliased/mapped
+// into any active UMQ/GPUVM session and not pinned for scanout or in-flight I/O.
+constexpr bool can_discard_purgeable_live(const PurgeableState &cur,
+                                          bool umqMapped,
+                                          bool scanoutPinned,
+                                          bool hasBackingVram = true) {
+    if (!hasBackingVram || cur.purged) return false;
+    if (umqMapped || scanoutPinned) return false;
+    return cur.state == kPurgeVolatile || cur.state == kPurgeEmpty;
+}
+
+// During quiesced S3 suspend (after MES UMQs and rings have drained/stopped),
+// Volatile and Empty BOs that are not actively pinned for scanout skip SDMA7
+// copy-out and are marked purged; NonVolatile BOs are always preserved.
+constexpr bool s3_should_discard_purgeable(const PurgeableState &cur,
+                                           bool scanoutPinned,
+                                           bool s3Quiesced) {
+    if (!s3Quiesced || scanoutPinned) return false;
+    return cur.purged || cur.state == kPurgeVolatile || cur.state == kPurgeEmpty;
+}
+
+constexpr PurgeTransitionResult transition_purgeable_state(const PurgeableState &cur,
+                                                           uint32_t requestedState,
+                                                           bool umqMapped,
+                                                           bool scanoutPinned,
+                                                           bool hasBackingVram = true) {
+    const uint32_t effCur = effective_purgeable_state(cur);
+    if (!is_valid_purge_state(requestedState)) {
+        return PurgeTransitionResult{
+            false, effCur, static_cast<uint32_t>(cur.state), cur.purged,
+            PurgeAction::kInvalidRequest
+        };
+    }
+    if (requestedState == kPurgeKeepCurrent) {
+        return PurgeTransitionResult{
+            true, effCur, effCur, cur.purged, PurgeAction::kNone
+        };
+    }
+    if (requestedState == kPurgeNonVolatile) {
+        // When backing VRAM is still owned (e.g. post-S3 content discard), clear purged
+        // after reporting kPurgeEmpty once so the caller owns live VRAM again. When
+        // backing VRAM was reclaimed live, keep purged=true until re-backed.
+        const bool nextPurged = hasBackingVram ? false : cur.purged;
+        return PurgeTransitionResult{
+            true, effCur, kPurgeNonVolatile, nextPurged, PurgeAction::kNone
+        };
+    }
+    if (requestedState == kPurgeVolatile) {
+        if (cur.purged && !hasBackingVram) {
+            return PurgeTransitionResult{
+                true, kPurgeEmpty, kPurgeEmpty, true, PurgeAction::kNone
+            };
+        }
+        return PurgeTransitionResult{
+            true, effCur, kPurgeVolatile, cur.purged, PurgeAction::kNone
+        };
+    }
+    // requestedState == kPurgeEmpty
+    if (!hasBackingVram) {
+        return PurgeTransitionResult{
+            true, kPurgeEmpty, kPurgeEmpty, true, PurgeAction::kNone
+        };
+    }
+    if (umqMapped || scanoutPinned) {
+        // Fail closed: never reclaim or UAF VRAM while mapped in an active UMQ/session
+        // or pinned for scanout. Leave state intact and let caller receive kIOReturnBusy.
+        return PurgeTransitionResult{
+            false, effCur, static_cast<uint32_t>(cur.state), cur.purged,
+            PurgeAction::kRefuseMapped
+        };
+    }
+    return PurgeTransitionResult{
+        true, effCur, kPurgeEmpty, true, PurgeAction::kDiscardNow
+    };
+}
+
+struct S3SharedBoSelectResult {
+    bool pushRange  { false };
+    bool markPurged { false };
+};
+
+constexpr S3SharedBoSelectResult classify_shared_bo_for_s3(const PurgeableState &cur,
+                                                           bool scanoutPinned,
+                                                           bool s3Quiesced,
+                                                           uint64_t boSize,
+                                                           uint64_t backingVramSize) {
+    if (boSize == 0ull || backingVramSize == 0ull) {
+        return S3SharedBoSelectResult{ false, false };
+    }
+    if (s3_should_discard_purgeable(cur, scanoutPinned, s3Quiesced)) {
+        return S3SharedBoSelectResult{ false, true };
+    }
+    return S3SharedBoSelectResult{ true, false };
+}
+
+// ---- Driver allocation accounting (per-PID and driver-private VRAM/GTT) ------
+struct GarnetPidAllocEntry {
+    int32_t  pid         { 0 };
+    uint32_t boCount     { 0u };
+    uint64_t vramBytes   { 0ull };
+    uint64_t gttBytes    { 0ull };
+    uint64_t sharedBytes { 0ull };
+};
+
+struct GarnetDriverAllocSummary {
+    uint64_t driverVramBytes { 0ull };
+    uint64_t driverGttBytes  { 0ull };
+    uint64_t totalVramBytes  { 0ull };
+    uint64_t totalGttBytes   { 0ull };
+    uint32_t pidCount        { 0u };
+    uint32_t overflowCount   { 0u };
+};
+
+struct DriverAllocAccumulator {
+    GarnetPidAllocEntry     *entries    { nullptr };
+    uint32_t                 maxEntries { 0u };
+    GarnetDriverAllocSummary summary    {};
+
+    void init(GarnetPidAllocEntry *outEntries, uint32_t cap) {
+        entries    = outEntries;
+        maxEntries = outEntries ? cap : 0u;
+        summary    = GarnetDriverAllocSummary {};
+        if (entries) {
+            for (uint32_t i = 0u; i < maxEntries; ++i) {
+                entries[i] = GarnetPidAllocEntry {};
+            }
+        }
+    }
+
+    GarnetPidAllocEntry *find_or_add_pid(int32_t pid) {
+        if (pid <= 0) return nullptr;
+        for (uint32_t i = 0u; i < summary.pidCount; ++i) {
+            if (entries[i].pid == pid) return &entries[i];
+        }
+        if (entries && summary.pidCount < maxEntries) {
+            GarnetPidAllocEntry &slot = entries[summary.pidCount++];
+            slot = GarnetPidAllocEntry {};
+            slot.pid = pid;
+            return &slot;
+        }
+        ++summary.overflowCount;
+        return nullptr;
+    }
+
+    void add_driver_vram(uint64_t bytes) {
+        if (bytes == 0ull) return;
+        summary.driverVramBytes += bytes;
+        summary.totalVramBytes  += bytes;
+    }
+
+    void add_driver_gtt(uint64_t bytes) {
+        if (bytes == 0ull) return;
+        summary.driverGttBytes += bytes;
+        summary.totalGttBytes  += bytes;
+    }
+
+    // Aggregate a session BO while skipping aliased sharedVramBo slots so shared
+    // VRAM BOs are counted once via gLiveSharedBos with zero double-counting.
+    void add_session_bo(int32_t pid, uint64_t size, bool isVram, bool isGtt, bool hasSharedAlias) {
+        if (size == 0ull || hasSharedAlias) return;
+        if (isVram) {
+            if (pid <= 0) {
+                add_driver_vram(size);
+                return;
+            }
+            summary.totalVramBytes += size;
+            if (GarnetPidAllocEntry *e = find_or_add_pid(pid)) {
+                e->vramBytes += size;
+                ++e->boCount;
+            }
+        } else if (isGtt) {
+            if (pid <= 0) {
+                add_driver_gtt(size);
+                return;
+            }
+            summary.totalGttBytes += size;
+            if (GarnetPidAllocEntry *e = find_or_add_pid(pid)) {
+                e->gttBytes += size;
+                ++e->boCount;
+            }
+        }
+    }
+
+    // Aggregate a unique live GarnetSharedVramBo from gLiveSharedBos, excluding purged BOs.
+    void add_shared_bo(int32_t ownerPid, uint64_t size, bool purged) {
+        if (purged || size == 0ull) return;
+        if (ownerPid <= 0) {
+            add_driver_vram(size);
+            return;
+        }
+        summary.totalVramBytes += size;
+        if (GarnetPidAllocEntry *e = find_or_add_pid(ownerPid)) {
+            e->vramBytes   += size;
+            e->sharedBytes += size;
+            ++e->boCount;
+        }
+    }
+};
+
 } // namespace garnet_ioaccel
