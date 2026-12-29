@@ -402,22 +402,49 @@ constexpr bool recovery_budget_left(uint64_t attempts) {
     return attempts < kMaxAutoRecoveries;
 }
 
-// Automatic resets charged against kMaxAutoRecoveries. One charge expires per refill period without
-// a new reset, so isolated faults days apart do not end in a latched GPU, while a GPU that keeps
-// hanging still runs out. A refill period of 0 keeps every charge until reboot.
+// Automatic resets charged against kMaxAutoRecoveries in a sliding-window timestamp ring.
+// Each recorded reset expires independently once nowNs >= stamp + refillNs, so isolated faults
+// spaced across uptime do not latch the GPU while burst hangs still exhaust the budget.
+// Clock regression (nowNs < stamp) fails closed by keeping the charge active; refillNs == 0
+// keeps every charge until reboot.
 struct RecoveryBudget {
-    uint64_t charged { 0ull };
-    uint64_t lastNs  { 0ull };
+    uint64_t stamps[kMaxAutoRecoveries] {};
+    uint32_t count { 0u };
 };
 
 constexpr uint64_t recovery_budget_used(const RecoveryBudget &b, uint64_t nowNs, uint64_t refillNs) {
-    if (refillNs == 0ull || nowNs <= b.lastNs) return b.charged;
-    const uint64_t expired = (nowNs - b.lastNs) / refillNs;
-    return expired >= b.charged ? 0ull : b.charged - expired;
+    const uint32_t n = b.count <= kMaxAutoRecoveries
+                           ? b.count
+                           : static_cast<uint32_t>(kMaxAutoRecoveries);
+    if (refillNs == 0ull) return static_cast<uint64_t>(n);
+    uint64_t used = 0ull;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint64_t s = b.stamps[i];
+        if (nowNs < s || (nowNs - s) < refillNs) ++used;
+    }
+    return used;
 }
 
 constexpr RecoveryBudget recovery_budget_charge(const RecoveryBudget &b, uint64_t nowNs, uint64_t refillNs) {
-    return RecoveryBudget { recovery_budget_used(b, nowNs, refillNs) + 1ull, nowNs };
+    RecoveryBudget out {};
+    const uint32_t n = b.count <= kMaxAutoRecoveries
+                           ? b.count
+                           : static_cast<uint32_t>(kMaxAutoRecoveries);
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint64_t s = b.stamps[i];
+        if (refillNs == 0ull || nowNs < s || (nowNs - s) < refillNs) {
+            out.stamps[out.count++] = s;
+        }
+    }
+    if (out.count < kMaxAutoRecoveries) {
+        out.stamps[out.count++] = nowNs;
+    } else {
+        for (uint32_t i = 1u; i < kMaxAutoRecoveries; ++i) {
+            out.stamps[i - 1u] = out.stamps[i];
+        }
+        out.stamps[kMaxAutoRecoveries - 1u] = nowNs;
+    }
+    return out;
 }
 
 constexpr uint32_t stall_action(bool multi, bool known, uint32_t slot, bool isUser,

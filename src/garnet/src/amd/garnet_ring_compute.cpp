@@ -275,11 +275,11 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
                 trace_ring_emit(RDNA4N_TRACE_EV_KCQ_RETIRE, 0u, 0u, 0u, rawTarget, elapsed, 0ull,
                                 trace_ring::kTraceFlagRetireTimeout);
             }
-            if (capNs >= kHangNs) {
+            if (capNs >= kWaitCapNs) {
                 bool stalled = false;
                 {
                     ScopedLock hl(gHangLock);
-                    stalled = wait_cap_stalled(gKcqHang, retired, __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE), nowNs);
+                    stalled = wait_cap_stalled(gKcqHang, retired, __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE), nowNs, kKcqHangNs);
                 }
                 if (stalled) return hang_from_wait(1u, kMaxSessions, 0u, "kcq-wait-timeout");
             }
@@ -332,6 +332,9 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
     const bool isUser = (gs != nullptr && gs->open &&
                          __atomic_load_n(&gs->id, __ATOMIC_ACQUIRE) == guiltyId);
     const bool isWs = isUser && gs->ws;
+    const uint32_t guiltyPid = (isUser && gs->ownerPid > 0)
+                                   ? static_cast<uint32_t>(gs->ownerPid)
+                                   : 0u;
 
     if (!isDiag) {
         const uint32_t act = rdna4native::g2::kcq_stall_action_budgeted(
@@ -476,6 +479,7 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
     }
     gTimelineMgr.completeOnRingReset(/*ringKind=*/1u, emitted);
     n1c_irq_notify();
+    n1c_notify_gpu_restart(kRestartRingKcq, guiltyPid, why ? why : "kcq-reset");
     AMDGPU_LOG("native", "kcq_recover OK why=%s guiltySlot=%u id=%u dropped jobs=%llu sessions=%u",
                why ? why : "?", guiltySlot, guiltyId,
                static_cast<unsigned long long>(emitted > lostFrom ? emitted - lostFrom : 0ull), sessionsHit);

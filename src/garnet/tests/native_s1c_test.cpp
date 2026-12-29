@@ -350,6 +350,35 @@ void test_va_index_cs_pm4_and_hang(Suite &s) {
     hang.hung = true;
     s.check(wait_cap_stalled(hang, 0u, 1u, coldUptimeNs), "a stall found by the poller counts");
 
+    // Tiered zero-progress hang thresholds: GFX = 8 s (kGfxHangNs), KCQ = 20 s (kKcqHangNs).
+    {
+        constexpr uint64_t kSec = 1000000000ull;
+        s.check(kGfxHangNs == 8ull * kSec && kKcqHangNs == 20ull * kSec,
+                "tiered hang thresholds are 8 s GFX and 20 s KCQ");
+
+        Hang gfxH{};
+        hang_kick(gfxH, 0u, 0u, 1000ull);
+        s.check(!wait_cap_stalled(gfxH, 0u, 1u, 1000ull + 5ull * kSec, kGfxHangNs),
+                "5 s GFX stall does not trip reset");
+        s.check(!hang_detect(gfxH, 0u, 1u, 1000ull + kGfxHangNs - 1ull, kGfxHangNs) && !gfxH.hung,
+                "GFX stall just under 8 s does not latch");
+        s.check(wait_cap_stalled(gfxH, 0u, 1u, 1000ull + kGfxHangNs, kGfxHangNs),
+                "8 s zero-progress GFX stall trips wait_cap_stalled");
+        s.check(hang_detect(gfxH, 0u, 1u, 1000ull + kGfxHangNs, kGfxHangNs) && gfxH.hung,
+                "8 s zero-progress GFX stall latches hang_detect");
+
+        Hang kcqH{};
+        hang_kick(kcqH, 0u, 0u, 1000ull);
+        s.check(!wait_cap_stalled(kcqH, 0u, 1u, 1000ull + 15ull * kSec, kKcqHangNs),
+                "15 s KCQ stall does not trip reset");
+        s.check(!hang_detect(kcqH, 0u, 1u, 1000ull + kKcqHangNs - 1ull, kKcqHangNs) && !kcqH.hung,
+                "KCQ stall just under 20 s does not latch");
+        s.check(wait_cap_stalled(kcqH, 0u, 1u, 1000ull + kKcqHangNs, kKcqHangNs),
+                "20 s zero-progress KCQ stall trips wait_cap_stalled");
+        s.check(hang_detect(kcqH, 0u, 1u, 1000ull + kKcqHangNs, kKcqHangNs) && kcqH.hung,
+                "20 s zero-progress KCQ stall latches hang_detect");
+    }
+
     s.check(busy_drain_deadline(true, 5ull) == 5ull + kBusyDrainCapNs &&
             busy_drain_deadline(false, 5ull) == 0ull, "garnet-busy-drain=0 turns the longer wait off");
     s.check(busy_drain_continues(1u, 2u, true, 5ull, 6ull) && !busy_drain_continues(2u, 2u, true, 5ull, 6ull) &&

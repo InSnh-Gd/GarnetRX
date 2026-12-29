@@ -174,6 +174,8 @@ Session *find_session_for_vmid_locked(uint32_t vmid) {
 
 uint32_t gRecoveryRefillLatch { rdna4latch::kLatchUnset };
 rdna4native::g2::RecoveryBudget gRecoveryBudget {}; // guarded by gHangLock
+GpuRestartNotifyFn gGpuRestartFn  { nullptr };      // guarded by gHangLock
+void              *gGpuRestartCtx { nullptr };      // guarded by gHangLock
 
 uint64_t recovery_refill_ns() {
     uint32_t v = __atomic_load_n(&gRecoveryRefillLatch, __ATOMIC_ACQUIRE);
@@ -197,6 +199,25 @@ void recovery_budget_charge_now() {
     const uint64_t refillNs = recovery_refill_ns();
     ScopedLock hl(gHangLock);
     gRecoveryBudget = rdna4native::g2::recovery_budget_charge(gRecoveryBudget, n1c_now_ns(), refillNs);
+}
+
+void n1c_set_gpu_restart_callback(GpuRestartNotifyFn fn, void *ctx) {
+    ScopedLock hl(gHangLock);
+    __atomic_store_n(&gGpuRestartCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuRestartFn, fn, __ATOMIC_RELEASE);
+}
+
+void n1c_notify_gpu_restart(uint32_t ringKind, uint32_t guiltyPid, const char *reason) {
+    GpuRestartNotifyFn fn = nullptr;
+    void *ctx = nullptr;
+    {
+        ScopedLock hl(gHangLock);
+        fn  = __atomic_load_n(&gGpuRestartFn, __ATOMIC_ACQUIRE);
+        ctx = __atomic_load_n(&gGpuRestartCtx, __ATOMIC_ACQUIRE);
+    }
+    if (fn != nullptr) {
+        fn(ctx, ringKind, guiltyPid, reason ? reason : "gpu-restart");
+    }
 }
 
 bool n1c_hung() {
@@ -261,6 +282,7 @@ void hang_announce(const char *why) {
         rdna4disp_on_hung_latched();
         n1c_irq_notify();
         schedule_utcl2_async_recovery(kUtcl2RecBitHungFb, kMaxSessions, 0u);
+        n1c_notify_gpu_restart(kRestartRingLatch, 0u, why ? why : "HUNG-LATCHED");
     }
 }
 
@@ -272,7 +294,7 @@ IOReturn hang_poll() {
     bool gfxTimedOut = false;
     {
         ScopedLock hl(gHangLock);
-        gfxTimedOut = hang_detect(gHang, gfxR, gfxE, nowNs);
+        gfxTimedOut = hang_detect(gHang, gfxR, gfxE, nowNs, kGfxHangNs);
     }
     if (gfxTimedOut) {
         return hang_from_wait(0u, kMaxSessions, 0u, "gfx-poll-expired");
@@ -283,7 +305,7 @@ IOReturn hang_poll() {
     bool kcqTimedOut = false;
     {
         ScopedLock hl(gHangLock);
-        kcqTimedOut = hang_detect(gKcqHang, kcqR, kcqE, nowNs);
+        kcqTimedOut = hang_detect(gKcqHang, kcqR, kcqE, nowNs, kKcqHangNs);
     }
     if (kcqTimedOut) {
         return hang_from_wait(1u, kMaxSessions, 0u, "kcq-poll-expired");
@@ -338,6 +360,9 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
     const bool isUser = (gs != nullptr && gs->open &&
                          __atomic_load_n(&gs->id, __ATOMIC_ACQUIRE) == guiltyId);
     const bool isWs = isUser && gs->ws;
+    const uint32_t guiltyPid = (isUser && gs->ownerPid > 0)
+                                   ? static_cast<uint32_t>(gs->ownerPid)
+                                   : 0u;
 
     if (!isDiag) {
         const uint32_t act = rdna4native::g2::stall_action_budgeted(
@@ -475,6 +500,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
     }
     gTimelineMgr.completeOnRingReset(/*ringKind=*/0u, emitted);
     n1c_irq_notify();
+    n1c_notify_gpu_restart(kRestartRingGfx, guiltyPid, why ? why : "gfx-reset");
     AMDGPU_LOG("hang", "g2_recover OK why=%s guiltySlot=%u id=%u vmid=%u dropped jobs=%llu sessions=%u",
                why ? why : "?", guiltySlot, guiltyId, resetVmid,
                static_cast<unsigned long long>(emitted > lostFrom ? emitted - lostFrom : 0ull), sessionsHit);
@@ -549,7 +575,7 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
             const rdna4native::g2::Guilty gGfx = rdna4native::g2::guilty_of(gOwners, gfxR, gfxE);
             if (gGfx.known && gGfx.vmid == pkt.vmid) {
                 ScopedLock hl(gHangLock);
-                gfxStalled = hang_detect(gHang, gfxR, gfxE, nowNs);
+                gfxStalled = hang_detect(gHang, gfxR, gfxE, nowNs, kGfxHangNs);
             }
         }
         {
@@ -559,7 +585,7 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
             const rdna4native::g2::Guilty gKcq = rdna4native::g2::guilty_of(gKcqOwners, kcqR, kcqE);
             if (gKcq.known && gKcq.vmid == pkt.vmid) {
                 ScopedLock hl(gHangLock);
-                kcqStalled = hang_detect(gKcqHang, kcqR, kcqE, nowNs);
+                kcqStalled = hang_detect(gKcqHang, kcqR, kcqE, nowNs, kKcqHangNs);
             }
         }
 
