@@ -188,7 +188,7 @@ static const void *gm_resource_root(id obj) {
     uint64_t _lastSdmaTlVal;
     uint64_t _lastGfxTlVal;
     uint64_t _nextTlVal;
-    gm::native::NativeTimelineEvent _queueTimeline;
+    std::shared_ptr<gm::native::NativeTimelineEvent> _queueTimeline;
     bool _queueTimelineInitAttempted;
     bool _queueTimelineReady;
     std::atomic<uint64_t> _inFlightCount;
@@ -267,7 +267,7 @@ static const void *gm_resource_root(id obj) {
     /* Pass _execQueue directly under _seqMutex so ARC never resurrects dying self. */
     std::lock_guard<std::mutex> lock(_seqMutex);
     [self gmFlushHeldLocked];
-    _queueTimeline.destroy();
+    _queueTimeline.reset(); /* a Managed buffer may still hold it for other queues */
     _queueTimelineReady = false;
 }
 
@@ -484,21 +484,32 @@ static const void *gm_resource_root(id obj) {
 - (nullable gm::native::NativeTimelineEvent *)gmEnsureQueueTimeline:(const gm::native::NativeTimelineBackendOps &)ops
                                                              roPage:(const gm::native::NativeTimelineRoPage * _Nullable)roPage {
     std::lock_guard<std::mutex> lock(_seqMutex);
-    if (_queueTimelineReady && _queueTimeline.is_valid()) {
-        if (roPage) _queueTimeline.set_ro_page(roPage);
-        return &_queueTimeline;
+    if (_queueTimelineReady && _queueTimeline && _queueTimeline->is_valid()) {
+        if (roPage) _queueTimeline->set_ro_page(roPage);
+        return _queueTimeline.get();
     }
     if (_queueTimelineInitAttempted || !ops.create || !ops.submit_timeline) {
         return nullptr;
     }
     _queueTimelineInitAttempted = true;
     std::string err;
-    if (_queueTimeline.create(ops, 0ull, false, err)) {
-        if (roPage) _queueTimeline.set_ro_page(roPage);
+    _queueTimeline = std::make_shared<gm::native::NativeTimelineEvent>();
+    if (_queueTimeline->create(ops, 0ull, false, err)) {
+        if (roPage) _queueTimeline->set_ro_page(roPage);
         _queueTimelineReady = true;
-        return &_queueTimeline;
+        return _queueTimeline.get();
     }
     return nullptr;
+}
+
+- (std::shared_ptr<gm::native::NativeTimelineEvent>)gmQueueTimeline {
+    std::lock_guard<std::mutex> lock(_seqMutex);
+    return _queueTimelineReady ? _queueTimeline : nullptr;
+}
+
+- (uint64_t)gmNextQueueTimelineVal {
+    std::lock_guard<std::mutex> lock(_seqMutex);
+    return _nextTlVal;
 }
 
 - (uint64_t)gmAllocQueueTimelineVal {
@@ -1866,14 +1877,17 @@ static const void *gm_resource_root(id obj) {
         waits.clear();
         signals.clear();
         tlSig = 0ull;
-        if (NSError *ke = flushKernelWaitsForNonTimelineEngine()) return ke;
-        if (!queue) return nil;
         bool sdmaTimeline = false;
         {
             std::lock_guard<std::mutex> lock(_core->runnerMutex);
             sdmaTimeline = _core->runner && _core->runner->has_sdma_timeline();
         }
         const bool dag = hasKernelTimelineDag && queueTl != nullptr;
+        /* One slot stays free for the order between this queue's own engines. */
+        if (dag && sdmaTimeline && pendingKernelWaits.size() < gm::native::kTimelineMaxDeps)
+            waits.swap(pendingKernelWaits);
+        else if (NSError *ke = flushKernelWaitsForNonTimelineEngine()) return ke;
+        if (!queue) return nil;
         gm::native::CrossEngineCaps caps{};
         caps.has_kernel_timeline_dag = dag;
         caps.sdma_supports_timeline_dag = sdmaTimeline;
@@ -1892,7 +1906,8 @@ static const void *gm_resource_root(id obj) {
     size_t retainListSyncedCount = 0u;
     gm::native::mtl::ManagedCopyGuard managedCopies;
     if (NSError *failure = _core ? gm::native::mtl::resolve_managed_copies(
-            *_core, queue, submitDeadline.remaining_ns(), retainList, managedCopies, work) : nil) {
+            *_core, queue, submitDeadline.remaining_ns(), retainList, managedCopies,
+            hasKernelTimelineDag ? &pendingKernelWaits : nullptr, work) : nil) {
         poisonAllRemaining(0u, failure);
         return failure;
     }
@@ -1978,6 +1993,7 @@ static const void *gm_resource_root(id obj) {
     } submitGuard(_core->submitInFlight);
 
     for (size_t batchIdx = 0; batchIdx < work.size(); ++batchIdx) {
+        const uint64_t firstTlVal = queue ? [queue gmNextQueueTimelineVal] : 0ull;
         const auto &batch = work[batchIdx];
         bool batchManagedNeedsGl2Inv = false;
         if (batch.kind == gm::native::mtl::ExecBatchKind::Compute ||
@@ -2440,7 +2456,7 @@ static const void *gm_resource_root(id obj) {
                 /* Keep pure-Compute queues on Same-VMID UMQ; only emit queueTl signal when
                  * GFX is active or RenderPass / SDMA-timeline work follows in this buffer. */
                 const auto qSnap = [queue gmEngineStateSnapshot];
-                bool needQueueTlSig = !batchWrittenIoAccel.empty() ||
+                bool needQueueTlSig = !batchWrittenIoAccel.empty() || managedCopies.wantsSignal() ||
                     (qSnap.last_gfx_seq != 0ull || qSnap.last_gfx_tl_val != 0ull);
                 for (size_t k = batchIdx + 1u; !needQueueTlSig && k < work.size(); ++k) {
                     const auto kind = work[k].kind;
@@ -2515,7 +2531,7 @@ static const void *gm_resource_root(id obj) {
             if (queue) {
                 [queue gmSetLastComputeSeq:seq tlVal:computeTlSig];
             }
-            managedCopies.submitted(batch, queue);
+            managedCopies.submitted(batch, queue, firstTlVal);
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::BlitCopy) {
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);
@@ -2588,7 +2604,7 @@ static const void *gm_resource_root(id obj) {
             gm::native::mtl::ComputeBlitRunEnv cbEnv{
                 _core.get(), queue, &work, batchIdx, hasKernelTimelineDag, queueTl,
                 &pendingKernelWaits, outPending.timeoutNS, submitDeadline.remaining_ns(),
-                batchManagedNeedsGl2Inv, waitCrossEngineCpu, recordTicket};
+                batchManagedNeedsGl2Inv, waitCrossEngineCpu, recordTicket, managedCopies.wantsSignal()};
             for (size_t ci = 0u; ci < batch.copies.size();) {
                 const bool useCompute = gm_native_blit_copy_compute_eligible(
                     batch.copies[ci].srcVA, batch.copies[ci].dstVA, batch.copies[ci].size,
@@ -2657,7 +2673,7 @@ static const void *gm_resource_root(id obj) {
                 }
                 ci = runEnd;
             }
-            managedCopies.submitted(batch, queue);
+            managedCopies.submitted(batch, queue, firstTlVal);
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::BlitFill) {
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);
@@ -2740,7 +2756,7 @@ static const void *gm_resource_root(id obj) {
             gm::native::mtl::ComputeBlitRunEnv cbEnv{
                 _core.get(), queue, &work, batchIdx, hasKernelTimelineDag, queueTl,
                 &pendingKernelWaits, outPending.timeoutNS, submitDeadline.remaining_ns(),
-                batchManagedNeedsGl2Inv, waitCrossEngineCpu, recordTicket};
+                batchManagedNeedsGl2Inv, waitCrossEngineCpu, recordTicket, managedCopies.wantsSignal()};
             for (size_t fi = 0u; fi < batch.fills.size();) {
                 const bool useCompute = gm_native_blit_fill_compute_eligible(
                     batch.fills[fi].dstVA, batch.fills[fi].size, computeBlitDisabled);

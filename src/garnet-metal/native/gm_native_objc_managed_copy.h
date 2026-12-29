@@ -17,6 +17,7 @@
 #import "gm_native_objc_render_encoder_internal.h"
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -39,26 +40,45 @@ public:
 
     void opened(GarnetNativeBuffer *buf, ManagedCopyKind kind) { open_.emplace_back(buf, kind); }
 
-    void submitted(const ExecBatch &batch, GarnetNativeCommandQueue * _Nullable queue) {
+    /* Some upload is for a buffer that other queues use too: the copies have to signal the timeline. */
+    bool wantsSignal() const { return wantsSignal_; }
+    void setWantsSignal() { wantsSignal_ = true; }
+    void keep(std::shared_ptr<NativeTimelineEvent> timeline) { timelines_.push_back(std::move(timeline)); }
+
+    /* `firstTlVal`: the queue's next timeline value before this batch was submitted. */
+    void submitted(const ExecBatch &batch, GarnetNativeCommandQueue * _Nullable queue, uint64_t firstTlVal) {
         if (open_.empty()) return;
         const QueueEngineState state = queue ? [queue gmEngineStateSnapshot] : QueueEngineState{};
-        for (const auto &d : batch.dispatches) close(d.managedBuf, d.managedCopy, state);
-        for (const auto &c : batch.copies) close(c.srcBuf, c.managedCopy, state);
+        const uint64_t signaled = std::max(state.last_compute_tl_val, state.last_sdma_tl_val);
+        Published p{state, queue ? [queue gmQueueTimeline] : nullptr, signaled >= firstTlVal ? signaled : 0ull};
+        for (const auto &d : batch.dispatches) close(d.managedBuf, d.managedCopy, p);
+        for (const auto &c : batch.copies) close(c.srcBuf, c.managedCopy, p);
     }
 
 private:
-    void close(GarnetNativeBuffer * _Nullable buf, ManagedCopyKind kind, const QueueEngineState &state) {
+    struct Published {
+        QueueEngineState state;
+        std::shared_ptr<NativeTimelineEvent> timeline;
+        uint64_t timelineValue = 0ull;
+    };
+
+    void close(GarnetNativeBuffer * _Nullable buf, ManagedCopyKind kind, const Published &p) {
         if (!buf || kind == ManagedCopyKind::None) return;
         const auto it = std::find_if(open_.begin(), open_.end(), [&](const auto &e) {
             return e.first == buf && e.second == kind;
         });
         if (it == open_.end()) return;
         if (kind == ManagedCopyKind::Upload)
-            [buf gmPublishManagedUploadWithComputeSeq:state.last_compute_seq sdmaSeq:state.last_sdma_seq];
+            [buf gmPublishManagedUploadWithComputeSeq:p.state.last_compute_seq
+                                              sdmaSeq:p.state.last_sdma_seq
+                                             timeline:p.timeline
+                                        timelineValue:p.timelineValue];
         open_.erase(it);
     }
 
     std::vector<std::pair<GarnetNativeBuffer *, ManagedCopyKind>> open_;
+    std::vector<std::shared_ptr<NativeTimelineEvent>> timelines_; /* of waits handed to the GPU */
+    bool wantsSignal_ = false;
 };
 
 inline GarnetNativeBuffer * _Nullable managed_buffer(id _Nullable obj) {
@@ -120,7 +140,8 @@ inline NSError * _Nullable sync_managed_buffers_for_batch(
  * synchronizeResource: recorded them. The planner then joins both to the compute work around them. */
 inline NSError * _Nullable resolve_managed_copies(
     GarnetDeviceCore &core, GarnetNativeCommandQueue * _Nullable queue, uint64_t timeoutNS,
-    const std::vector<id> &retainList, ManagedCopyGuard &guard, std::vector<ExecBatch> &work) {
+    const std::vector<id> &retainList, ManagedCopyGuard &guard,
+    std::vector<NativeTimelineSubmitWait> * _Nullable gpuWaits, std::vector<ExecBatch> &work) {
     if (core.managedDualCopyCount.load(std::memory_order_relaxed) == 0u) return nil;
     const void *owner = (__bridge const void *)queue;
     std::vector<GarnetNativeBuffer *> written;
@@ -132,12 +153,28 @@ inline NSError * _Nullable resolve_managed_copies(
          * look at the buffer that found nothing left to take, so order behind it after that. */
         for (;;) {
             BOOL foreign = NO;
-            if ([buf gmTakeManagedUploadForOwner:owner copies:&uploads foreign:&foreign])
+            bool shared = false;
+            if ([buf gmTakeManagedUploadForOwner:owner copies:&uploads foreign:&foreign shared:&shared]) {
                 guard.opened(buf, ManagedCopyKind::Upload);
+                if (shared) guard.setWantsSignal();
+            }
             if (!foreign) break;
             NSError *err = nil;
             BOOL repeated = NO;
-            if (![buf gmOrderManagedUploadForOwner:owner repeated:&repeated timeoutNS:timeoutNS error:&err]) return err;
+            ManagedUploadGpuWait gpuWait;
+            if (![buf gmOrderManagedUploadForOwner:owner repeated:&repeated gpuWait:(gpuWaits ? &gpuWait : nullptr)
+                                         timeoutNS:timeoutNS error:&err]) return err;
+            if (gpuWait.timeline) {
+                /* The first submission waits for it; the queue orders everything after that. */
+                const auto it = std::find_if(gpuWaits->begin(), gpuWaits->end(), [&](const auto &w) {
+                    return w.event == gpuWait.timeline.get();
+                });
+                if (it == gpuWaits->end()) gpuWaits->push_back({gpuWait.timeline.get(), gpuWait.value, 0u});
+                else it->value = std::max(it->value, gpuWait.value);
+                guard.keep(std::move(gpuWait.timeline));
+                if (!gpuWait.takeOver) break;
+                continue;
+            }
             if (repeated) break; /* the ranges are dirty again, and the blocking path copies them */
         }
         if (mayWrite && ![buf gmIsReadOnly]) written.push_back(buf);

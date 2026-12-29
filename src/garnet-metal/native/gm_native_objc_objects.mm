@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <limits>
@@ -843,6 +844,7 @@ static bool probe_host_range_readonly(const void *ptr,
     std::mutex _managedMu;
     std::condition_variable _managedUploadDone;
     bool _managedUploading; /* guarded by _managedMu */
+    std::shared_ptr<gm::native::NativeTimelineEvent> _managedUploadTimeline; /* guarded by _managedMu */
     std::shared_ptr<gm::native::mtl::SparseResource> _sparse;
 }
 
@@ -1214,6 +1216,7 @@ static bool probe_host_range_readonly(const void *ptr,
 
 - (void)dealloc {
     [self gmRemoveAddress];
+    _managedUploadTimeline.reset(); /* before _core, which owns its backend */
     if (_core && _managedState.dual_copy_enabled) {
         _core->managedDualCopyCount.fetch_sub(1u, std::memory_order_relaxed);
     }
@@ -1623,21 +1626,27 @@ static bool probe_host_range_readonly(const void *ptr,
     return sr.ok ? YES : NO;
 }
 
+- (BOOL)gmManagedDirtyFitsCpuCopyLocked {
+    for (uint32_t i = 0u; i < _managedState.dirty_range_count; ++i) {
+        if (!gm::native::managed_wants_wc_fast_upload(
+                _managedState.dirty_ranges[i].length, _bo.cpu != nullptr, _vramBo.cpu != nullptr))
+            return NO;
+    }
+    return _managedState.has_cpu_dirty ? YES : NO;
+}
+
 - (BOOL)gmTakeManagedUploadForOwner:(const void *)owner
                              copies:(std::vector<gm::native::mtl::BlitCopyItem> *)copies
-                            foreign:(BOOL *)foreign {
+                            foreign:(BOOL *)foreign
+                             shared:(bool *)shared {
     gm::native::NativeManagedBufferState::DirtyRange ranges[gm::native::kManagedMaxDirtyRanges] = {};
     uint32_t count = 0u;
     if (!_core || !copies) return NO;
     std::lock_guard<std::mutex> lock(_managedMu);
+    *shared = _managedState.note_queue(owner);
     *foreign = _managedState.has_foreign_async_upload(owner) ? YES : NO;
     if (*foreign || !_managedState.vram_resident || _bo.gpu_va == 0ull || _vramBo.gpu_va == 0ull) return NO;
-    bool cpuWrites = _managedState.has_cpu_dirty;
-    for (uint32_t i = 0u; i < _managedState.dirty_range_count; ++i) {
-        cpuWrites = cpuWrites && gm::native::managed_wants_wc_fast_upload(
-            _managedState.dirty_ranges[i].length, _bo.cpu != nullptr, _vramBo.cpu != nullptr);
-    }
-    if (cpuWrites ||
+    if ([self gmManagedDirtyFitsCpuCopyLocked] ||
         !_managedState.begin_async_upload(owner, ranges, gm::native::kManagedMaxDirtyRanges, count))
         return NO;
     for (uint32_t i = 0u; i < count; ++i) {
@@ -1658,27 +1667,60 @@ static bool probe_host_range_readonly(const void *ptr,
     return YES;
 }
 
-- (void)gmPublishManagedUploadWithComputeSeq:(uint64_t)computeSeq sdmaSeq:(uint64_t)sdmaSeq {
+- (void)gmPublishManagedUploadWithComputeSeq:(uint64_t)computeSeq
+                                     sdmaSeq:(uint64_t)sdmaSeq
+                                    timeline:(const std::shared_ptr<gm::native::NativeTimelineEvent> &)timeline
+                               timelineValue:(uint64_t)timelineValue {
     std::lock_guard<std::mutex> lock(_managedMu);
-    _managedState.publish_async_upload(computeSeq, sdmaSeq);
+    _managedUploadTimeline = timelineValue != 0ull ? timeline : nullptr;
+    _managedState.publish_async_upload(computeSeq, sdmaSeq, _managedUploadTimeline ? timelineValue : 0ull);
+    _managedUploadDone.notify_all();
 }
 
 - (void)gmAbandonManagedUpload {
     std::lock_guard<std::mutex> lock(_managedMu);
     _managedState.abandon_async_upload();
+    _managedUploadDone.notify_all();
 }
 
 - (BOOL)gmOrderManagedUploadForOwner:(const void *)owner
                             repeated:(BOOL *)repeated
+                             gpuWait:(gm::native::mtl::ManagedUploadGpuWait *)gpuWait
                            timeoutNS:(uint64_t)timeoutNS
                                error:(NSError * _Nullable * _Nullable)error {
     gm::native::NativeManagedBufferState::AsyncUploadWait wait{};
     {
-        std::lock_guard<std::mutex> lock(_managedMu);
+        std::unique_lock<std::mutex> lock(_managedMu);
+        /* Submitting takes the other queue microseconds. The limit is for a queue that itself waits
+         * for an event of this one first; its ranges are then copied twice. */
+        _managedUploadDone.wait_for(lock, std::chrono::milliseconds(1), [&] {
+            return !_managedState.has_unsubmitted_foreign_upload(owner);
+        });
         wait = _managedState.order_async_upload(owner);
         *repeated = wait.repeated ? YES : NO;
+        if (gpuWait && wait.needed && !wait.repeated && wait.timeline_value != 0ull && _managedUploadTimeline &&
+            !_managedUploadTimeline->is_poisoned()) {
+            const bool done = _managedUploadTimeline->is_satisfied(wait.timeline_value);
+            const bool dirty = _managedState.has_cpu_dirty;
+            /* A copy by the CPU would overtake the upload that is still running. */
+            if (!done && dirty && (!owner || [self gmManagedDirtyFitsCpuCopyLocked])) {
+                wait.timeline_value = 0ull;
+            } else if (!done) {
+                *gpuWait = {_managedUploadTimeline, wait.timeline_value, dirty};
+                gm::native::mtl::NativeResProfileCounters::instance().managed_queue_gpu_waits.fetch_add(
+                    1ull, std::memory_order_relaxed);
+                /* This queue uploads the new ranges behind that wait, so others now wait for it. */
+                if (dirty) _managedState.finish_async_upload(wait);
+                return YES;
+            } else {
+                _managedState.finish_async_upload(wait);
+                return YES;
+            }
+        }
     }
     if (!wait.needed || !_core || !_core->runner) return YES;
+    gm::native::mtl::NativeResProfileCounters::instance().managed_queue_cpu_waits.fetch_add(
+        1ull, std::memory_order_relaxed);
     std::string err;
     if ((wait.compute_seq != 0ull && !_core->runner->wait_seqno(wait.compute_seq, timeoutNS, err)) ||
         (wait.sdma_seq != 0ull && !_core->runner->wait_sdma_seqno(wait.sdma_seq, timeoutNS, err))) {

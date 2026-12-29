@@ -147,8 +147,16 @@ bool NativeManagedBufferState::begin_async_upload(const void *owner, DirtyRange 
     return true;
 }
 
-void NativeManagedBufferState::publish_async_upload(uint64_t compute_seq, uint64_t sdma_seq) {
+bool NativeManagedBufferState::note_queue(const void *owner) {
+    multi_queue = multi_queue || (last_queue && owner && last_queue != owner);
+    if (owner) last_queue = owner;
+    return multi_queue;
+}
+
+void NativeManagedBufferState::publish_async_upload(uint64_t compute_seq, uint64_t sdma_seq,
+                                                    uint64_t timeline_value) {
     async_range_count = 0u;
+    async_timeline_value = timeline_value;
     async_compute_seq = std::max(async_compute_seq, compute_seq);
     async_sdma_seq = std::max(async_sdma_seq, sdma_seq);
 }
@@ -170,6 +178,7 @@ NativeManagedBufferState::order_async_upload(const void *owner) {
     wait.compute_seq = async_compute_seq;
     wait.sdma_seq = async_sdma_seq;
     wait.needed = wait.compute_seq != 0ull || wait.sdma_seq != 0ull;
+    wait.timeline_value = async_timeline_value;
     return wait;
 }
 
@@ -180,6 +189,7 @@ void NativeManagedBufferState::finish_async_upload(const AsyncUploadWait &waited
     async_owner = nullptr;
     async_compute_seq = 0ull;
     async_sdma_seq = 0ull;
+    async_timeline_value = 0ull;
 }
 
 bool NativeManagedBufferState::record_gpu_read(bool has_vram_headroom) {

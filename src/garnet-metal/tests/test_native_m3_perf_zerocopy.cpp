@@ -1916,6 +1916,8 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               "ManagedGpuUpload: the owning queue does not wait for itself");
 
         /* q1 has taken the ranges but not submitted: q2 must see them as dirty, not as uploaded. */
+        CHECK(st.has_unsubmitted_foreign_upload(&q2) && !st.has_unsubmitted_foreign_upload(&q1),
+              "ManagedGpuUpload: only other queues see an unsubmitted upload");
         CHECK(st.has_foreign_async_upload(&q2) && !st.has_foreign_async_upload(&q1),
               "ManagedGpuUpload: only other queues see an outstanding upload");
         const auto again = st.order_async_upload(&q2);
@@ -1925,15 +1927,24 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
                   st.consume_upload_ranges(r, kManagedMaxDirtyRanges, n) && n == 2u,
               "ManagedGpuUpload: the repeat takes the blocking path");
 
-        st.publish_async_upload(7ull, 0ull);
+        st.publish_async_upload(7ull, 0ull, 0ull);
         auto w = st.order_async_upload(&q2);
-        CHECK(w.needed && !w.repeated && w.compute_seq == 7ull && w.sdma_seq == 0ull && !st.has_cpu_dirty,
+        CHECK(!st.has_unsubmitted_foreign_upload(&q2), "ManagedGpuUpload: publishing ends the unsubmitted state");
+        CHECK(w.needed && !w.repeated && w.compute_seq == 7ull && w.sdma_seq == 0ull && w.timeline_value == 0ull && !st.has_cpu_dirty,
               "ManagedGpuUpload: another queue waits for a submitted upload");
-        st.publish_async_upload(9ull, 3ull);
+        st.publish_async_upload(9ull, 3ull, 21ull);
         st.finish_async_upload(w);
         w = st.order_async_upload(&q2);
         CHECK(w.needed && w.compute_seq == 9ull && w.sdma_seq == 3ull,
               "ManagedGpuUpload: finishing an old wait keeps a newer upload");
+        CHECK(w.timeline_value == 21ull, "ManagedGpuUpload: a signaled upload is waited for on the GPU");
+        auto taken = st;
+        taken.record_cpu_dirty_range(0ull, 4096ull);
+        const auto behind = taken.order_async_upload(&q2);
+        taken.finish_async_upload(behind);
+        CHECK(taken.begin_async_upload(&q2, r, kManagedMaxDirtyRanges, n) && n == 1u &&
+                  taken.has_foreign_async_upload(&q1),
+              "ManagedGpuUpload: a queue that waits on the GPU can upload newer ranges behind it");
         st.finish_async_upload(w);
         CHECK(!st.order_async_upload(&q2).needed, "ManagedGpuUpload: a finished upload is waited for once");
         st.record_cpu_dirty_range(0ull, 4096ull);
@@ -1941,6 +1952,9 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               "ManagedGpuUpload: another queue can take over afterwards");
 
         st = fresh();
+        CHECK(!st.note_queue(&q1) && !st.note_queue(&q1) && !st.note_queue(nullptr) && st.note_queue(&q2) &&
+                  st.note_queue(&q2) && st.note_queue(&q1),
+              "ManagedGpuUpload: only buffers that several queues use ask for a signal");
         (void)st.begin_async_upload(&q1, r, kManagedMaxDirtyRanges, n);
         st.abandon_async_upload();
         CHECK(st.has_cpu_dirty && st.dirty_ranges[0].length == 128ull * 1024ull &&

@@ -492,7 +492,7 @@ struct NativeProfileState {
             std::fprintf(stderr,
                          "[garnet-prof-res] tex_vram_tiled=%llu tex_vram_linear=%llu tex_gtt=%llu tex_dcc=%llu "
                          "buf_vram=%llu buf_gtt=%llu managed_up=%llu managed_rb=%llu tex_rep_comp=%llu "
-                         "managed_gpu_up=%llu managed_gpu_rb=%llu\n",
+                         "managed_gpu_up=%llu managed_gpu_rb=%llu queue_gpu_wait=%llu queue_cpu_wait=%llu\n",
                          static_cast<unsigned long long>(rc.tex_vram_tiled.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(rc.tex_vram_linear.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(rc.tex_gtt.load(std::memory_order_relaxed)),
@@ -503,7 +503,9 @@ struct NativeProfileState {
                          static_cast<unsigned long long>(rc.managed_sync_readbacks.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(rc.tex_replace_sync_compute.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(rc.managed_gpu_uploads.load(std::memory_order_relaxed)),
-                         static_cast<unsigned long long>(rc.managed_gpu_readbacks.load(std::memory_order_relaxed)));
+                         static_cast<unsigned long long>(rc.managed_gpu_readbacks.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(rc.managed_queue_gpu_waits.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(rc.managed_queue_cpu_waits.load(std::memory_order_relaxed)));
         }
         std::vector<std::pair<std::string, KernelStats>> rows;
         {
@@ -635,6 +637,7 @@ struct ComputeBlitRunEnv {
     bool managedNeedsGl2Inv = false;
     std::function<NSError * _Nullable(const CrossEngineOrderPlan &, const char *)> waitCrossEngineCpu;
     std::function<void(PendingGpuEngine, uint64_t, uint64_t, NativeSubmitResult &)> recordTicket;
+    bool signalForOtherQueues = false;
 };
 
 inline NSError * _Nullable submit_compute_blit_run(
@@ -715,7 +718,8 @@ inline NSError * _Nullable submit_compute_blit_run(
             computeOrder.emit_gpu_timeline_signal &&
             copts.signals.size() < kTimelineMaxDeps) {
             const auto qSnap = [queue gmEngineStateSnapshot];
-            bool needQueueTlSig = (qSnap.last_gfx_seq != 0ull || qSnap.last_gfx_tl_val != 0ull);
+            bool needQueueTlSig = env.signalForOtherQueues ||
+                (qSnap.last_gfx_seq != 0ull || qSnap.last_gfx_tl_val != 0ull);
             if (env.work) {
                 for (size_t k = env.batchIdx + 1u; !needQueueTlSig && k < env.work->size(); ++k) {
                     const auto kind = (*env.work)[k].kind;

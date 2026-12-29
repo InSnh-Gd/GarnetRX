@@ -221,6 +221,7 @@ struct NativeResProfileCounters {
     std::atomic<uint64_t> buf_vram{0ull}, buf_gtt{0ull};
     std::atomic<uint64_t> managed_sync_uploads{0ull}, managed_sync_readbacks{0ull}, tex_replace_sync_compute{0ull};
     std::atomic<uint64_t> managed_gpu_uploads{0ull}, managed_gpu_readbacks{0ull};
+    std::atomic<uint64_t> managed_queue_gpu_waits{0ull}, managed_queue_cpu_waits{0ull};
     static NativeResProfileCounters &instance() {
         static NativeResProfileCounters *c = new NativeResProfileCounters();
         return *c;
@@ -532,6 +533,9 @@ __attribute__((visibility("hidden")))
 - (nullable gm::native::NativeTimelineEvent *)gmEnsureQueueTimeline:(const gm::native::NativeTimelineBackendOps &)ops
                                                              roPage:(const gm::native::NativeTimelineRoPage * _Nullable)roPage;
 - (uint64_t)gmAllocQueueTimelineVal;
+/* For work of other queues, which can outlive this one. */
+- (std::shared_ptr<gm::native::NativeTimelineEvent>)gmQueueTimeline;
+- (uint64_t)gmNextQueueTimelineVal;
 - (BOOL)gmTryHoldCommandBuffer:(GarnetNativeCommandBuffer *)cb
                          input:(const gm::native::CommitAndHoldInput &)input;
 - (void)gmFlushHeldCommandBuffers;

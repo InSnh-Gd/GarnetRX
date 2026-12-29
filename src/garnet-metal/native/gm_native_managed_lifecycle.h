@@ -102,6 +102,9 @@ struct NativeManagedBufferState {
     uint32_t async_range_count         = 0u; /* taken, not submitted yet */
     uint64_t async_compute_seq         = 0ull;
     uint64_t async_sdma_seq            = 0ull;
+    uint64_t async_timeline_value      = 0ull; /* on the owner's queue timeline, 0 = no signal */
+    const void *last_queue             = nullptr;
+    bool     multi_queue               = false; /* sticky */
 
     void init(uint64_t length_bytes,
               uint64_t shadow_va,
@@ -139,12 +142,19 @@ struct NativeManagedBufferState {
                             uint32_t out_capacity, uint32_t &out_count);
     /* True while `owner` may not rely on the buffer before order_async_upload(). */
     bool has_foreign_async_upload(const void *owner) const { return async_owner && async_owner != owner; }
-    void publish_async_upload(uint64_t compute_seq, uint64_t sdma_seq);
+    bool has_unsubmitted_foreign_upload(const void *owner) const {
+        return has_foreign_async_upload(owner) && async_range_count != 0u;
+    }
+    /* Uploads of a buffer that several queues use signal the queue timeline, so that the others can
+     * wait on the GPU. Others skip the signal: it would keep pure compute work off the user queue. */
+    bool note_queue(const void *owner);
+    void publish_async_upload(uint64_t compute_seq, uint64_t sdma_seq, uint64_t timeline_value);
     void abandon_async_upload();
 
     struct AsyncUploadWait {
         bool     needed      = false;
         bool     repeated    = false; /* ranges went back to dirty */
+        uint64_t timeline_value = 0ull; /* the GPU can wait for this instead, 0 = wait on the CPU */
         uint64_t compute_seq = 0ull;
         uint64_t sdma_seq    = 0ull;
     };

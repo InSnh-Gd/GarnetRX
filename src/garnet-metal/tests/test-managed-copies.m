@@ -239,6 +239,50 @@ static void test_event_between_queues(void) {
     }
 }
 
+/* q1 owns the upload but cannot run before q2, which reads the same buffer. */
+static void test_queues_wait_for_each_other(void) {
+    const NSUInteger n = 262144;
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    id<MTLBuffer> src = buffer(n * 4, MTLResourceStorageModeManaged);
+    id<MTLBuffer> o1 = buffer(n * 4, MTLResourceStorageModeShared), o2 = buffer(n * 4, MTLResourceStorageModeShared);
+    for (uint32_t round = 1; round < 40; ++round) {
+        fill(src, 0, n, round * 100);
+        id<MTLCommandBuffer> a = [q1 commandBuffer];
+        [a encodeWaitForEvent:ev value:round];
+        dispatch_add(a, src, o1, 1, n);
+        [a commit];
+        id<MTLCommandBuffer> b = [q2 commandBuffer];
+        dispatch_add(b, src, o2, 2, n);
+        [b encodeSignalEvent:ev value:round];
+        [b commit];
+        const BOOL ok = finish(b) && finish(a);
+        CHECK(ok && mismatch(o1, 0, n, round * 100 + 1) == n && mismatch(o2, 0, n, round * 100 + 2) == n,
+              "queues that wait for each other round=%u ok=%d", round, ok);
+    }
+}
+
+/* The second queue uploads newer ranges, small or large, while the first upload may still run. */
+static void test_newer_upload_from_other_queue(void) {
+    const NSUInteger n = 4194304, part[2] = {256, 1048576};
+    id<MTLBuffer> src = buffer(n * 4, MTLResourceStorageModeManaged);
+    id<MTLBuffer> o1 = buffer(n * 4, MTLResourceStorageModePrivate), o2 = buffer(n * 4, MTLResourceStorageModeShared);
+    for (uint32_t round = 0; round < 40; ++round) {
+        const NSUInteger m = part[round & 1], at = (n - m) / 2;
+        fill(src, 0, n, round * 1000);
+        id<MTLCommandBuffer> a = [q1 commandBuffer];
+        dispatch_add(a, src, o1, 0, n);
+        [a commit];
+        fill(src, at, m, round * 1000 + 500);
+        id<MTLCommandBuffer> b = [(round % 4 < 2 ? q2 : q1) commandBuffer];
+        dispatch_add(b, src, o2, 0, n);
+        [b commit];
+        const BOOL ok = finish(b) && finish(a);
+        const NSUInteger bad = mismatch(o2, at, m, round * 1000 + 500), rest = mismatch(o2, 0, at, round * 1000);
+        CHECK(ok && bad == at + m && rest == at, "newer upload round=%u ok=%d bad=%lu/%lu", round, ok,
+              (unsigned long)bad, (unsigned long)rest);
+    }
+}
+
 /* Large blits and dispatches that depend on each other, committed much faster than the GPU runs them. */
 static void test_long_chain(void) {
     enum { kDepth = 24 };
@@ -316,7 +360,8 @@ int main(int argc, char **argv) {
         const struct { const char *name; void (*run)(void); } tests[] = {
             {"compute", test_compute}, {"order", test_order_in_command_buffer}, {"partial", test_partial_upload},
             {"unwritten", test_sync_without_gpu_writes}, {"render", test_render}, {"queues", test_two_queues},
-            {"event", test_event_between_queues}, {"chain", test_long_chain}, {"bench", bench},
+            {"event", test_event_between_queues}, {"mutual", test_queues_wait_for_each_other},
+            {"newer", test_newer_upload_from_other_queue}, {"chain", test_long_chain}, {"bench", bench},
         };
         for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {
             if (argc > 1 && strcmp(argv[1], tests[i].name) != 0) continue;

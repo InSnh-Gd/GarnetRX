@@ -208,7 +208,9 @@ The system OpenGL renderer hands over shaders in a private form that only macOS'
 
 - **Decision**: Record uploads before the first use and `synchronizeResource:` readbacks at their place in the command buffer. The copies take the same compute or SDMA route as other blits. Uploads small enough for the CPU to write into VRAM still go that way.
 - **Why**: Each copy used to block `commit` on its own SDMA job. Work that syncs in every command buffer paid for two waits.
-- **Two queues**: The queue that takes the dirty ranges owns the upload. Once it is submitted, another queue waits for it on the CPU at its own commit. Until then, that queue copies the ranges itself.
+- **Two queues**: The queue that takes the dirty ranges owns the upload and signals its queue timeline. The first submission of another queue waits for that value on the GPU. Newer dirty ranges are uploaded behind the same wait.
+- **When the CPU still waits**: for the first upload before a buffer is known to be shared, before a small copy that the CPU makes itself, and when the owner does not submit within 1 ms. The last case covers an owner that waits for an event of the other queue; the ranges are then copied twice.
+- **Why only shared buffers signal**: A timeline signal keeps compute work off the user-mode queue, and most buffers belong to one queue.
 - **Rejected**: One buffer-wide lock from the start of the upload to the end of its command buffer. It would serialize queues that only read the buffer.
 - **Measured** on Navi 44, upload, dispatch and readback per command buffer, all waited for: 256 KiB 83 to 55 µs. 2 MiB (284 and 286 µs) and 16 MiB (1459 and 1477 µs) stay the same, because the copy itself takes most of the time.
 

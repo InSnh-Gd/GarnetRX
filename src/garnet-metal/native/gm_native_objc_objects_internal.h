@@ -207,19 +207,34 @@ typedef struct {
               toTensor:(id)destinationTensor destinationSlice:(GmTensorSlice)destinationSlice;
 @end
 
+namespace gm::native::mtl {
+struct ManagedUploadGpuWait {
+    std::shared_ptr<NativeTimelineEvent> timeline;
+    uint64_t value = 0ull;
+    bool takeOver = false; /* newer ranges are dirty: upload them behind the wait */
+};
+} // namespace gm::native::mtl
+
 @interface GarnetNativeBuffer (ManagedCopies)
 /* Moves the pending uploads into copies that `owner` submits. NO when there are none, or when they
  * are small enough for the CPU to write into VRAM directly. `foreign` tells whether another queue's
- * upload is outstanding. */
+ * upload is outstanding, `shared` whether several queues use the buffer. */
 - (BOOL)gmTakeManagedUploadForOwner:(const void * _Nullable)owner
                              copies:(std::vector<gm::native::mtl::BlitCopyItem> *)copies
-                            foreign:(BOOL *)foreign;
-- (void)gmPublishManagedUploadWithComputeSeq:(uint64_t)computeSeq sdmaSeq:(uint64_t)sdmaSeq;
+                            foreign:(BOOL *)foreign
+                             shared:(bool *)shared;
+/* `timelineValue` on `timeline` covers the copies, or is 0 when they did not signal it. */
+- (void)gmPublishManagedUploadWithComputeSeq:(uint64_t)computeSeq
+                                     sdmaSeq:(uint64_t)sdmaSeq
+                                    timeline:(const std::shared_ptr<gm::native::NativeTimelineEvent> &)timeline
+                               timelineValue:(uint64_t)timelineValue;
 - (void)gmAbandonManagedUpload;
-/* Waits for uploads another queue has submitted. `repeated`: it has taken ranges without submitting
+/* Orders `owner` behind uploads another queue has submitted: hands out a timeline wait for the next
+ * submission, or waits here when there was no signal. `repeated`: that queue has taken ranges without submitting
  * them yet, and they are dirty again so that this queue copies them itself. */
 - (BOOL)gmOrderManagedUploadForOwner:(const void * _Nullable)owner
                             repeated:(BOOL *)repeated
+                             gpuWait:(gm::native::mtl::ManagedUploadGpuWait * _Nullable)gpuWait
                            timeoutNS:(uint64_t)timeoutNS
                                error:(NSError * _Nullable * _Nullable)error;
 /* Fills in the copy back to the CPU side. NO when the GPU has not written the buffer. */
