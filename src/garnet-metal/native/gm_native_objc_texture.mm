@@ -1141,6 +1141,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _core = std::move(core);
     if (!usePrivateVramAlloc && _core) {
         _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
+        _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
     }
     _device = device;
     _framebufferOnly = NO;
@@ -1264,6 +1265,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     }
     std::lock_guard<std::mutex> runLock(_core->runnerMutex);
     auto result = _core->runner->run_sdma_copies(copies, 10000000000ull);
+    if (result.ok && _core) _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
     return result.ok ? YES : NO;
 }
 
@@ -1606,6 +1608,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                             rowCopies.push_back(cp);
                         }
                         const auto sr = core->runner->run_sdma_copies(rowCopies);
+                        if (sr.ok) core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
                         if (!sr.ok) {
                             sdmaOk = false;
                             sdmaErr = sr.error;
@@ -2601,6 +2604,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 std::lock_guard<std::mutex> runLock(_core->runnerMutex);
                 if (_core->runner) {
                     copied = _core->runner->run_sdma_tiled_sub_window(routePlan.tiled).ok;
+                    if (copied) _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
                 }
             }
             if (syncOk && !copied) {
@@ -2793,6 +2797,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 std::lock_guard<std::mutex> runLock(_core->runnerMutex);
                 if (_core->runner) {
                     copied = _core->runner->run_sdma_tiled_sub_window(routePlan.tiled).ok;
+                    if (copied) _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
                 }
             }
             if (!copied) {

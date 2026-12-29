@@ -87,6 +87,9 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     NSUInteger _stageInRegionOffset;
     uint32_t _dynamicTgBytes;
     std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
+    uint64_t _cachedImageTableVA;
+    size_t _cachedImageTableBytes;
+    uint8_t _cachedImageTableData[gm::native::mtl::ComputeImageTable::fullSizeBytes];
     BOOL _ended;
     MTLDispatchType _dispatchType; /* reported only: hazards are tracked either way */
 }
@@ -702,7 +705,16 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     const bool checked = [_pipeline gmChecksAddresses];
 
     auto core = [_cmdBuf gmCore];
-    mtl::ComputeImageTable table;
+    uint32_t maxTexSlot = 0u;
+    for (const auto &image : bindings->images) {
+        if (image.slot > maxTexSlot) maxTexSlot = image.slot;
+    }
+    const bool requireFullTable = checked || item.indirectThreads || item.indirectRegion;
+    const size_t usedBytes = mtl::ComputeImageTable::compactSizeBytes(
+        maxTexSlot, !bindings->images.empty(), bindings->sampler_mask != 0u,
+        !bindings->inline_samplers.empty(), requireFullTable);
+    mtl::ComputeImageTable table(mtl::ComputeImageTable::UninitTag{});
+    std::memset(table.bytes, 0, usedBytes);
     const void *tableCpu = nullptr;
     if (!core || !core->runner ||
         !table.init(item.bufferVAs.data(), _maxBoundSlotPlusOne, core->runner->zero_page_va(),
@@ -730,9 +742,21 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     item.imageblockBase = static_cast<uint32_t>(_pipeline.staticThreadgroupMemoryLength);
     if (!item.indirectThreads && !mtl::place_imageblock(item, table.bytes))
         return make_native_objc_error(5, @"the imageblock does not fit into threadgroup memory");
-    if (![_cmdBuf gmAllocateTransientBytes:table.bytes length:sizeof(table.bytes)
+    if (!requireFullTable && _cachedImageTableVA != 0ull &&
+        _cachedImageTableBytes == usedBytes &&
+        std::memcmp(_cachedImageTableData, table.bytes, usedBytes) == 0) {
+        item.imageTableVA = _cachedImageTableVA;
+        item.imageTableCpu = nullptr;
+        return nil;
+    }
+    if (![_cmdBuf gmAllocateTransientBytes:table.bytes length:usedBytes
                                   outGpuVA:item.imageTableVA outCpuPtr:&tableCpu error:&error])
         return error ?: make_native_objc_error(4, @"image table allocation failed");
+    if (!requireFullTable) {
+        _cachedImageTableVA = item.imageTableVA;
+        _cachedImageTableBytes = usedBytes;
+        std::memcpy(_cachedImageTableData, table.bytes, usedBytes);
+    }
     if (checked) {
         auto &check = item.addressCheck;
         check.label = _pipeline.label.UTF8String ?: "unnamed kernel";
@@ -786,6 +810,11 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
                                   GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
     item.bindingRefs.reserve(_maxBoundSlotPlusOne);
     item.bufferRanges.reserve(_maxBoundSlotPlusOne);
+    bool filterSlots = false;
+    const uint32_t usedBufMask = gm::native::mtl::compute_active_buffer_slot_mask(
+        resources, bindings && bindings->uses_heap, bindings && bindings->reads_pointers,
+        bindings && bindings->writes_pointers, bindings && bindings->stage_input,
+        bindings != nullptr, filterSlots);
     uint32_t tensorMask = 0;
     for (uint32_t i = 0u; i < _maxBoundSlotPlusOne; ++i) {
         const uint64_t tensor = _slots[i].tensorVA;
@@ -795,6 +824,8 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
                                    ? GM_NATIVE_HAZARD_ACCESS_READ
                                    : (GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
         item.bufferAccessFlags[i] = flags;
+        const bool slotUsed = !filterSlots || (i < 32u && (usedBufMask & (1u << i)) != 0u);
+        if (!slotUsed) continue;
         if (_slots[i].backingBaseVA != 0ull) {
             item.bindingRefs.push_back(
                 {_slots[i].backingBaseVA, _slots[i].backingOffset, _slots[i].backingSpan});

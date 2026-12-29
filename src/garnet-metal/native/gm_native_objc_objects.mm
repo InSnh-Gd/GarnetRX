@@ -977,6 +977,7 @@ static bool probe_host_range_readonly(const void *ptr,
     _core = std::move(core);
     if (_core && heap.storageMode != MTLStorageModePrivate) {
         _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
+        _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
     }
     if (_core && _managedState.dual_copy_enabled) {
         _core->managedDualCopyCount.fetch_add(1u, std::memory_order_relaxed);
@@ -1557,6 +1558,7 @@ static bool probe_host_range_readonly(const void *ptr,
             return NO;
         }
         sr = _core->runner->run_sdma_copies({cp});
+        if (sr.ok && _core) _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
     }
     if (!sr.ok && _bo.cpu && _vramBo.cpu) {
         std::memcpy(_bo.cpu, _vramBo.cpu, static_cast<size_t>(len));

@@ -1220,6 +1220,21 @@ void test_mps_nhwc_conv2d_policy_and_planning() {
                "reject 524K-MAC layer for 3-term split");
         EXPECT(native_ai_wmma_plan_mps_conv2d_dispatch(p_tiny, NativeMpsConv2dMode::Bf16Fast, prof, bad, plan),
                "accept 524K-MAC layer for 1-pass bf16");
+        /* High-MAC oc=16 3x3 layer (m=400, oc=16, ic=64, 3x3 -> 3.69M MACs): accepted for both split & 1-pass */
+        auto b26_oc16 = make_buf26(64u, 16u, 20u, 20u, 20u, 20u, 3u, 3u, 1u, -1, 16u, 1u);
+        NativeMpsConv2dProof p_oc16{};
+        p_oc16.eligible = 1u; p_oc16.conv_kind = 2u; p_oc16.epilogue = 0u;
+        p_oc16.src_slot = 29; p_oc16.wt_slot = 28; p_oc16.out_slot = 27;
+        bad = cin; bad.allow_small = false;
+        bad.buf26 = b26_oc16.data(); bad.buf23 = nullptr; bad.buf23_len = 0u;
+        bad.orig_grid_y = 1u; bad.orig_grid_z = 16u;
+        bad.src_len = 20ull * 20ull * 64ull * 4ull;
+        bad.wt_len  = 9ull * 64ull * 16ull * 4ull;
+        bad.out_len = 20ull * 20ull * 16ull * 4ull;
+        EXPECT(native_ai_wmma_plan_mps_conv2d_dispatch(p_oc16, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
+               "accept high-MAC oc=16 3x3 layer for 3-term split");
+        EXPECT(native_ai_wmma_plan_mps_conv2d_dispatch(p_oc16, NativeMpsConv2dMode::Bf16Fast, prof, bad, plan),
+               "accept high-MAC oc=16 3x3 layer for 1-pass bf16");
     }
 
     ++g_pass;

@@ -62,16 +62,57 @@ struct ComputeResources {
     }
 };
 
+/* Return the exact buffer slot bitmask used by a compute kernel, or fail closed
+ * (out_filter_active = false, mask = 0xFFFFFFFFu) when argument buffers, resource
+ * heaps, raw pointers, stage-in, or missing bindings could alias arbitrary slots. */
+inline uint32_t compute_active_buffer_slot_mask(const ComputeResources &resources,
+                                                bool uses_heap,
+                                                bool reads_pointers,
+                                                bool writes_pointers,
+                                                bool stage_input,
+                                                bool has_bindings,
+                                                bool &out_filter_active) {
+    if (!has_bindings || resources.hasArgumentBuffer || resources.unsupported ||
+        uses_heap || reads_pointers || writes_pointers || stage_input) {
+        out_filter_active = false;
+        return 0xFFFFFFFFu;
+    }
+    out_filter_active = true;
+    return resources.bufferReadOnlyMask | resources.bufferWriteMask |
+           resources.tensors.mask | resources.dynamicStrideMask;
+}
+
 // The runner's compact slots only contain buffer VAs and dispatch dimensions.
 // Image kernels use a separate immutable table, including the inline sampler area.
 struct ComputeImageTable {
+    struct UninitTag {};
     static constexpr size_t numGroupsOffset = 416;
     static constexpr size_t localSizeOffset = 432;
     static constexpr size_t logOffset = 472;
     static constexpr size_t lengthOffset = 512;
     static constexpr size_t stageInRegionOffset = 640; /* origin[3], size[3] */
     static constexpr size_t stageInStrideOffset = 664; /* one uint per buffer */
-    uint8_t bytes[kNativeComputeSampDescBase + 2 * kNativeComputeSampDescLimit * kNativeComputeSampDescStride] = {};
+    static constexpr size_t fullSizeBytes =
+        kNativeComputeSampDescBase + 2 * kNativeComputeSampDescLimit * kNativeComputeSampDescStride;
+    uint8_t bytes[fullSizeBytes];
+
+    ComputeImageTable() { std::memset(bytes, 0, sizeof(bytes)); }
+    explicit ComputeImageTable(UninitTag) {}
+
+    /* Compact 256B-aligned table prefix when no samplers/address-checks are needed. */
+    static size_t compactSizeBytes(uint32_t max_tex_slot,
+                                   bool has_images,
+                                   bool has_samplers,
+                                   bool has_inline_samplers,
+                                   bool require_full) {
+        if (require_full || has_samplers || has_inline_samplers)
+            return fullSizeBytes;
+        const size_t end = has_images
+            ? (kNativeComputeTexDescBase + (size_t(max_tex_slot) + 1u) * kNativeComputeTexDescStride)
+            : kNativeComputeTexDescBase;
+        const size_t aligned = (end + 255u) & ~size_t(255u);
+        return aligned < fullSizeBytes ? aligned : fullSizeBytes;
+    }
 
     bool init(const uint64_t *buffers, uint32_t count, uint64_t zeroPage,
               const uint32_t local[3], const uint32_t groups[3], const uint32_t grid[3]) {

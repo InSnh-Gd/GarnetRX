@@ -2402,11 +2402,15 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
             }
         }
 
-        if (spec.barrier_before &&
-            !gm_native_ib_emit_barrier(&ib, spec.is_indirect ? GM_NATIVE_BARRIER_INDIRECT
-                                                             : GM_NATIVE_BARRIER_L0_COHERENT)) {
-            res.error = "explicit compute barrier failed";
-            return res;
+        if (spec.barrier_before && idx > 0u) {
+            const gm_native_barrier_kind_t bkind =
+                spec.is_indirect ? GM_NATIVE_BARRIER_INDIRECT : GM_NATIVE_BARRIER_L0_COHERENT;
+            if (!gm_native_ib_emit_barrier(&ib, bkind)) {
+                res.error = "explicit compute barrier failed";
+                return res;
+            }
+            gm_native_hazard_on_barrier(&hazard, spec.is_indirect ? GM_NATIVE_HAZARD_INDIRECT
+                                                                  : GM_NATIVE_HAZARD_L0_COHERENT);
         }
 
         /* Build range-accurate hazard access list (buffers + bound textures) for this dispatch. */

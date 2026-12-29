@@ -847,12 +847,12 @@ bool native_ai_wmma_plan_mps_conv2d_dispatch(const NativeMpsConv2dProof &proof,
     if (!in.allow_small) {
         if (split_bf16) {
             const uint64_t min_macs = (k_total < 32u) ? 4194304ull : 1048576ull;
-            if (m_total < 64u || oc < 32u || k_total < 16u || macs < min_macs) {
+            if (m_total < 64u || oc < 16u || k_total < 16u || macs < min_macs) {
                 log_plan_once("SKIP", "below_split_floor", 9u);
                 return false;
             }
         } else {
-            if (m_total < 32u || oc < 32u || k_total < 16u || macs < 524288ull) {
+            if (m_total < 32u || oc < 16u || k_total < 16u || macs < 524288ull) {
                 log_plan_once("SKIP", "below_bf16_floor", 9u);
                 return false;
             }
