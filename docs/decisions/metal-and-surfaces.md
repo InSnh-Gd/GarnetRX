@@ -214,6 +214,13 @@ The system OpenGL renderer hands over shaders in a private form that only macOS'
 - **Rejected**: One buffer-wide lock from the start of the upload to the end of its command buffer. It would serialize queues that only read the buffer.
 - **Measured** on Navi 44, upload, dispatch and readback per command buffer, all waited for: 256 KiB 83 to 55 µs. 2 MiB (284 and 286 µs) and 16 MiB (1459 and 1477 µs) stay the same, because the copy itself takes most of the time.
 
+## GPU waits end when progress ends
+
+- **Decision**: The CPU waits for the GPU in slices of 2 s. A wait fails after 10 s without progress in `WindowServer` and after 120 s in other processes. `GARNET_GPU_WAIT_TIMEOUT_MS` replaces both limits.
+- **Why**: A fixed limit of 10 s failed long compute work that was still running. The kernel resets a hung compute ring after 30 s, so a limit above that lets the kernel report the cause.
+- **What counts as progress**: the retired sequence numbers of this process's graphics and compute rings. The SDMA ring has no such number, so its waits use the plain limit.
+- **After a failed wait**: the command buffer reports an error at once. Its memory is released when its work has retired, which is checked after 2 s and then at growing intervals of up to 64 s.
+
 ## Native-first command coalescing, SDMA kernel timelines, and bounded IOSurface caches
 
 - **Decision**:

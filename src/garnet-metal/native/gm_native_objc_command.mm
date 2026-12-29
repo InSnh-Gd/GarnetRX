@@ -21,10 +21,12 @@
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_command_render_coalesce.h"
 #import "gm_native_objc_managed_copy.h"
+#import "gm_native_objc_ticket_wait.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 
 #include "gm_nir_meta_compute.h"
+#include "gm_native_enqueue_order.h"
 
 #include <thread>
 #include <unordered_set>
@@ -195,6 +197,7 @@ static const void *gm_resource_root(id obj) {
     std::atomic<uint64_t> _asyncExecPending;
     std::mutex _inlineSubmitMutex;
     gm::native::CommitAndHoldBatcher _holdBatcher;
+    gm::native::EnqueueOrder<GarnetNativeCommandBuffer *> _enqueueOrder;
     std::unordered_map<uint64_t, GarnetNativeCommandBuffer *> _heldCBs;
     uint64_t _nextHoldCbId;
     dispatch_source_t _holdTimer;
@@ -325,6 +328,27 @@ static const void *gm_resource_root(id obj) {
         }
     }
     return YES;
+}
+
+- (uint64_t)gmReserveEnqueueTicket {
+    /* WindowServer keeps commit order. */
+    return gm::native::mtl::is_current_process_window_server() ? 0ull : _enqueueOrder.reserve();
+}
+
+- (void)gmCommitInOrder:(GarnetNativeCommandBuffer *)cb ticket:(uint64_t)ticket {
+    if (_enqueueOrder.commit(ticket, cb)) [self gmDrainEnqueueOrder];
+    else [cb gmDispatchCommitted];
+}
+
+- (void)gmDrainEnqueueOrder {
+    _enqueueOrder.drain([](GarnetNativeCommandBuffer *next) { [next gmDispatchCommitted]; });
+}
+
+- (void)gmDropEnqueueTicket:(uint64_t)ticket {
+    if (ticket == 0ull) return;
+    _enqueueOrder.drop(ticket);
+    /* Not here: a command buffer can be released under any lock. */
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ [self gmDrainEnqueueOrder]; });
 }
 
 - (void)gmFlushHeldCommandBuffers {
@@ -557,6 +581,8 @@ static const void *gm_resource_root(id obj) {
     BOOL _committed;
     uint64_t _holdCbId;
     BOOL _retirementUnconfirmed;
+    std::vector<gm::native::PendingGpuTicket> _unconfirmedTickets;
+    uint64_t _enqueueTicket; /* place in the queue's order, 0 = none */
     BOOL _scheduled;
     std::thread::id _schedulingThread; /* runs the scheduled handlers right now */
     BOOL _completed;
@@ -660,6 +686,7 @@ static const void *gm_resource_root(id obj) {
 }
 
 - (void)dealloc {
+    if (!_committed) [_commandQueue gmDropEnqueueTicket:_enqueueTicket];
     {
         std::lock_guard<std::mutex> lock(g_liveMutex);
         g_liveCommandBuffers.erase((__bridge const void *)self);
@@ -740,10 +767,13 @@ static const void *gm_resource_root(id obj) {
 }
 
 - (void)enqueue {
+    GarnetNativeCommandQueue *queue = self.commandQueue;
+    /* Held buffers were committed earlier, so they go first. */
+    [queue gmFlushHeldCommandBuffers];
     std::lock_guard<std::mutex> lock(_stateMutex);
-    if (_status == MTLCommandBufferStatusNotEnqueued) {
-        _status = MTLCommandBufferStatusEnqueued;
-    }
+    if (_status != MTLCommandBufferStatusNotEnqueued || _committed) return;
+    _status = MTLCommandBufferStatusEnqueued;
+    _enqueueTicket = [queue gmReserveEnqueueTicket];
 }
 
 - (nullable id)computeCommandEncoder {
@@ -1457,7 +1487,9 @@ static const void *gm_resource_root(id obj) {
 
 - (void)gmMoveToQueue:(GarnetNativeCommandQueue *)queue {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    if (!_committed) _commandQueue = queue;
+    if (_committed) return;
+    [_commandQueue gmDropEnqueueTicket:std::exchange(_enqueueTicket, 0ull)];
+    _commandQueue = queue;
 }
 
 - (void)gmMarkRetirementUnconfirmed {
@@ -1528,23 +1560,14 @@ static const void *gm_resource_root(id obj) {
         }
     }
 
-    if (!_retirementUnconfirmed) {
-        {
-            std::lock_guard<std::mutex> lock(_stateMutex);
-            _refsReleased = YES;
-            _committedRefs.clear();
-        }
-        { std::lock_guard<std::mutex> lock(g_liveMutex); }
-        g_liveCV.notify_all();
-    }
-
     /* Release transient BOs, staging ring slices, and retained ObjC resources only
      * strictly AFTER GPU completion and drawable presentation. */
     if (_retirementUnconfirmed) {
         // Completion was not proven. Keep this command's BOs, images, and
         // staging generation alive instead of returning live addresses for reuse.
-        (void)CFBridgingRetain(self);
+        [self gmReleaseWhenRetiredAfter:2 * static_cast<int64_t>(NSEC_PER_SEC)];
     } else {
+        [self gmReleaseCommittedRefs];
         [self gmReleaseTransientBuffers];
     }
 
@@ -1588,61 +1611,38 @@ static const void *gm_resource_root(id obj) {
 - (NSError * _Nullable)gmWaitTickets:(const std::vector<gm::native::PendingGpuTicket> &)tickets
                            timeoutNS:(uint64_t)timeoutNS {
     if (tickets.empty()) return nil;
-    if (!_core) {
+    NSError *err = _core ? gm::native::mtl::wait_gpu_tickets(*_core, tickets, timeoutNS)
+                         : gm::native::mtl::make_native_objc_error(4, @"device core unavailable while retiring GPU work");
+    if (err) {
         _retirementUnconfirmed = YES;
-        return gm::native::mtl::make_native_objc_error(4, @"device core unavailable while retiring GPU work");
+        _unconfirmedTickets = tickets;
+    } else {
+        gm::native::mtl::reclaim_deferred_buffers(*_core);
     }
-    const gm::native::NativeWaitDeadline deadline(timeoutNS);
-    for (const auto &t : tickets) {
-        const uint64_t remaining = deadline.remaining_ns();
-        if (remaining == 0ull && timeoutNS != gm::native::kTimelineTimeoutInfinite) {
-            _retirementUnconfirmed = YES;
-            return gm::native::mtl::make_native_objc_error(4, @"GPU ticket wait timed out");
+    return err;
+}
+
+/* The GPU may still use this command buffer's memory. Keeps it alive, and releases it if the work ends after all. */
+- (void)gmReleaseWhenRetiredAfter:(int64_t)delayNS {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayNS), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (!self->_unconfirmedTickets.empty() && self->_core &&
+            !gm::native::mtl::wait_gpu_tickets(*self->_core, self->_unconfirmedTickets, 0ull)) {
+            [self gmReleaseCommittedRefs];
+            [self gmReleaseTransientBuffers];
+            return;
         }
-        std::string werr;
-        if (t.engine == gm::native::PendingGpuEngine::Gfx) {
-            /* Fetch gfxRunner pointer briefly and release gfxMutex BEFORE waiting so
-             * pipelined render submissions never deadlock on an in-flight wait_seqno. */
-            gm::native::NativeGfxRunner *gfx = nullptr;
-            {
-                std::lock_guard<std::mutex> gLock(_core->gfxMutex);
-                gfx = _core->gfxRunner.get();
-            }
-            if (!gfx) {
-                _retirementUnconfirmed = YES;
-                return gm::native::mtl::make_native_objc_error(4, @"GFX runner unavailable while retiring GPU work");
-            }
-            bool ok = true;
-            if (t.seqno != 0ull) {
-                ok = gfx->wait_seqno(t.seqno, remaining, werr);
-            }
-            if (ok && t.comp_seqno != 0ull) {
-                ok = gfx->wait_comp_seqno(t.comp_seqno, deadline.remaining_ns(), werr);
-            }
-            if (!ok) {
-                _retirementUnconfirmed = YES;
-                return gm::native::mtl::make_native_objc_error(
-                    4, [NSString stringWithFormat:@"async GFX wait failed: %s", werr.c_str()]);
-            }
-            continue;
-        }
-        if (!_core->runner) {
-            _retirementUnconfirmed = YES;
-            return gm::native::mtl::make_native_objc_error(4, @"runner unavailable while retiring GPU work");
-        }
-        /* Never hold _core->runnerMutex across GPU waits so pipelined submits cannot deadlock. */
-        const bool isSdma = (t.engine == gm::native::PendingGpuEngine::Sdma);
-        const bool ok = isSdma ? _core->runner->wait_sdma_seqno(t.seqno, remaining, werr)
-                               : _core->runner->wait_seqno(t.seqno, remaining, werr);
-        if (!ok) {
-            _retirementUnconfirmed = YES;
-            return gm::native::mtl::make_native_objc_error(
-                4, [NSString stringWithFormat:@"async %s wait failed: %s",
-                                              isSdma ? "SDMA" : "compute", werr.c_str()]);
-        }
+        [self gmReleaseWhenRetiredAfter:std::min<int64_t>(delayNS * 2, 64 * static_cast<int64_t>(NSEC_PER_SEC))];
+    });
+}
+
+- (void)gmReleaseCommittedRefs {
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _refsReleased = YES;
+        _committedRefs.clear();
     }
-    gm::native::mtl::reclaim_deferred_buffers(*_core);
-    return nil;
+    { std::lock_guard<std::mutex> lock(g_liveMutex); }
+    g_liveCV.notify_all();
 }
 
 - (void)gmFinalizeCompletionSignals:(const gm::native::mtl::PendingAsyncCompletion &)pending
@@ -1683,7 +1683,8 @@ static const void *gm_resource_root(id obj) {
 - (NSError * _Nullable)gmSubmitBatches:(gm::native::mtl::PendingAsyncCompletion &)outPending {
     const SurfaceWriteOwner surfaceOwner((__bridge const void *)self);
     outPending = {};
-    const gm::native::NativeWaitDeadline submitDeadline(outPending.timeoutNS);
+    /* Every CPU wait below gets the full limit: the first one that fails ends the submission. */
+    const uint64_t waitLimitNS = outPending.timeoutNS;
     std::vector<gm::native::mtl::ExecBatch> work;
     // The submit queue is the sole writer until completion polling starts.
     // A later batch can fail after an earlier batch has already reached the GPU.
@@ -1754,7 +1755,7 @@ static const void *gm_resource_root(id obj) {
         if (plan.wait_sdma_cpu && plan.sdma_cpu_seq != 0ull) {
             std::string serr;
             if (!_core->runner || !_core->runner->wait_sdma_seqno(plan.sdma_cpu_seq,
-                                                                  submitDeadline.remaining_ns(), serr)) {
+                                                                  waitLimitNS, serr)) {
                 return gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"%s SDMA wait failed: %s", label, serr.c_str()]);
             }
@@ -1762,7 +1763,7 @@ static const void *gm_resource_root(id obj) {
         if (plan.wait_compute_cpu && plan.compute_cpu_seq != 0ull) {
             std::string cerr;
             if (!_core->runner || !_core->runner->wait_seqno(plan.compute_cpu_seq,
-                                                             submitDeadline.remaining_ns(), cerr)) {
+                                                             waitLimitNS, cerr)) {
                 return gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"%s Compute wait failed: %s", label, cerr.c_str()]);
             }
@@ -1779,12 +1780,12 @@ static const void *gm_resource_root(id obj) {
             }
             std::string gerr;
             if (plan.gfx_cpu_seq != 0ull &&
-                !gfx->wait_seqno(plan.gfx_cpu_seq, submitDeadline.remaining_ns(), gerr)) {
+                !gfx->wait_seqno(plan.gfx_cpu_seq, waitLimitNS, gerr)) {
                 return gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"%s GFX wait failed: %s", label, gerr.c_str()]);
             }
             if (plan.gfx_comp_cpu_seq != 0ull &&
-                !gfx->wait_comp_seqno(plan.gfx_comp_cpu_seq, submitDeadline.remaining_ns(), gerr)) {
+                !gfx->wait_comp_seqno(plan.gfx_comp_cpu_seq, waitLimitNS, gerr)) {
                 return gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"%s GFX gang wait failed: %s", label, gerr.c_str()]);
             }
@@ -1817,7 +1818,7 @@ static const void *gm_resource_root(id obj) {
         for (const auto &pw : pendingHostWaits) {
             if (!pw.first) continue;
             NSError *waitErr = nil;
-            const uint64_t waitNS = submitDeadline.remaining_ns();
+            const uint64_t waitNS = waitLimitNS;
             const uint64_t waitMS = pw.timeoutMS ? pw.timeoutMS
                                                   : gm::native::mtl::kDefaultSyncWaitTimeoutMS;
             const auto wr = [pw.first gmWaitForValue:pw.second
@@ -1859,7 +1860,7 @@ static const void *gm_resource_root(id obj) {
     auto flushKernelWaitsForNonTimelineEngine = [&]() -> NSError * {
         for (const auto &kw : pendingKernelWaits) {
             if (!kw.event) continue;
-            const auto ws = kw.event->wait(kw.value, submitDeadline.remaining_ns(), nullptr);
+            const auto ws = kw.event->wait(kw.value, waitLimitNS, nullptr);
             if (ws != gm::native::TimelineWaitStatus::Satisfied) {
                 return gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"timeline wait before non-timeline op failed (%u)",
@@ -1906,7 +1907,7 @@ static const void *gm_resource_root(id obj) {
     size_t retainListSyncedCount = 0u;
     gm::native::mtl::ManagedCopyGuard managedCopies;
     if (NSError *failure = _core ? gm::native::mtl::resolve_managed_copies(
-            *_core, queue, submitDeadline.remaining_ns(), retainList, managedCopies,
+            *_core, queue, waitLimitNS, retainList, managedCopies,
             hasKernelTimelineDag ? &pendingKernelWaits : nullptr, work) : nil) {
         poisonAllRemaining(0u, failure);
         return failure;
@@ -2117,7 +2118,7 @@ static const void *gm_resource_root(id obj) {
                 if (waitPlan.needs_cpu_flush) {
                     for (const auto &kw : waitPlan.cpu_fallback_waits) {
                         if (!kw.event) continue;
-                        const auto ws = kw.event->wait(kw.value, submitDeadline.remaining_ns(), nullptr);
+                        const auto ws = kw.event->wait(kw.value, waitLimitNS, nullptr);
                         if (ws != gm::native::TimelineWaitStatus::Satisfied) {
                             NSError *kerr = gm::native::mtl::make_native_objc_error(
                                 4, [NSString stringWithFormat:@"compute timeline wait fallback failed (%u)",
@@ -2154,7 +2155,7 @@ static const void *gm_resource_root(id obj) {
                     if (computeKernelWaits.size() < gm::native::kTimelineMaxDeps) {
                         computeKernelWaits.push_back({queueTl, computeOrder.gpu_timeline_wait_val, 0u});
                     } else if (queueTl->wait(computeOrder.gpu_timeline_wait_val,
-                                             submitDeadline.remaining_ns(), nullptr) !=
+                                             waitLimitNS, nullptr) !=
                                gm::native::TimelineWaitStatus::Satisfied) {
                         NSError *ret = gm::native::mtl::make_native_objc_error(
                             4, @"cross-engine Compute timeline wait fallback failed");
@@ -2603,7 +2604,7 @@ static const void *gm_resource_root(id obj) {
             const bool computeBlitDisabled = gm_native_compute_blit_disabled_env();
             gm::native::mtl::ComputeBlitRunEnv cbEnv{
                 _core.get(), queue, &work, batchIdx, hasKernelTimelineDag, queueTl,
-                &pendingKernelWaits, outPending.timeoutNS, submitDeadline.remaining_ns(),
+                &pendingKernelWaits, outPending.timeoutNS, waitLimitNS,
                 batchManagedNeedsGl2Inv, waitCrossEngineCpu, recordTicket, managedCopies.wantsSignal()};
             for (size_t ci = 0u; ci < batch.copies.size();) {
                 const bool useCompute = gm_native_blit_copy_compute_eligible(
@@ -2755,7 +2756,7 @@ static const void *gm_resource_root(id obj) {
             const bool computeBlitDisabled = gm_native_compute_blit_disabled_env();
             gm::native::mtl::ComputeBlitRunEnv cbEnv{
                 _core.get(), queue, &work, batchIdx, hasKernelTimelineDag, queueTl,
-                &pendingKernelWaits, outPending.timeoutNS, submitDeadline.remaining_ns(),
+                &pendingKernelWaits, outPending.timeoutNS, waitLimitNS,
                 batchManagedNeedsGl2Inv, waitCrossEngineCpu, recordTicket, managedCopies.wantsSignal()};
             for (size_t fi = 0u; fi < batch.fills.size();) {
                 const bool useCompute = gm_native_blit_fill_compute_eligible(
@@ -3157,6 +3158,7 @@ static bool cached_commit_hold_env_ready() {
     }
 
     if (immediateErr) {
+        [queue gmDropEnqueueTicket:_enqueueTicket];
         [self gmFinishWithError:immediateErr];
         return;
     }
@@ -3175,6 +3177,7 @@ static bool cached_commit_hold_env_ready() {
         for (GarnetNativeResidencySet *rs in allSets) {
             NSArray *snap = [rs gmSnapshot];
             if (!snap) {
+                [queue gmDropEnqueueTicket:_enqueueTicket];
                 [self gmFinishWithError:gm::native::mtl::make_native_objc_error(
                     5, @"residency set contains aliasable allocation at commit")];
                 return;
@@ -3222,6 +3225,12 @@ static bool cached_commit_hold_env_ready() {
         }];
     }
 
+    [queue gmCommitInOrder:self ticket:_enqueueTicket];
+}
+
+/* Second half of -commit, once every command buffer enqueued before this one has got here. */
+- (void)gmDispatchCommitted {
+    GarnetNativeCommandQueue *queue = self.commandQueue;
     gm::native::CommitAndHoldInput holdIn{};
     holdIn.env_hold_allowed = cached_commit_hold_env_ready();
     holdIn.has_queue = (queue != nil);

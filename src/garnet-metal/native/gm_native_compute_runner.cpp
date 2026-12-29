@@ -23,6 +23,7 @@
 #include "amd/common/ac_linux_drm.h"
 #include "amd/common/ac_shader_util.h"
 #include "gm_native_gpu_profile.h"
+#include "gm_native_gpu_wait.h"
 #ifdef HAVE_AMDGPU_DARWIN
 #include "amd/common/darwin/ac_darwin_drm.h"
 #include "amd/common/darwin/ac_darwin_kext.h"
@@ -1966,7 +1967,7 @@ bool NativeComputeRunner::wait_seqno(uint64_t seqno, uint64_t timeout_ns, std::s
         return true;
     }
     bool busy = false;
-    const int r = ac_drm_darwin_wait_seqno(impl_->drm_dev, seqno, timeout_ns, &busy);
+    const int r = darwin_wait_seqno_progressing(impl_->drm_dev, seqno, timeout_ns, &busy);
     if (r != 0 || busy) {
         char msg[160];
         std::snprintf(msg, sizeof(msg),

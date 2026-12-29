@@ -539,6 +539,10 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmTryHoldCommandBuffer:(GarnetNativeCommandBuffer *)cb
                          input:(const gm::native::CommitAndHoldInput &)input;
 - (void)gmFlushHeldCommandBuffers;
+/* -enqueue reserves a place; -commit then runs the buffers in the order of their places. */
+- (uint64_t)gmReserveEnqueueTicket;
+- (void)gmDropEnqueueTicket:(uint64_t)ticket;
+- (void)gmCommitInOrder:(GarnetNativeCommandBuffer *)cb ticket:(uint64_t)ticket;
 - (void)gmFlushAndEnqueueImmediate:(nullable GarnetNativeCommandBuffer *)cb;
 - (void)gmFlushHeldIfContains:(uint64_t)cbId;
 
@@ -624,6 +628,7 @@ __attribute__((visibility("hidden")))
                           invL2:(BOOL)invL2;
 - (void)gmAppendPendingDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime;
 - (void)gmSetHoldId:(uint64_t)cbId;
+- (void)gmDispatchCommitted;
 - (void)gmEnqueueOnExecQueue:(dispatch_queue_t)execQueue;
 - (BOOL)gmAllocateTransientBytes:(const void *)bytes
                           length:(uint64_t)length

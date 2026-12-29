@@ -13,6 +13,7 @@
 #import "gm_native_objc_render_encoder_internal.h"
 #import "gm_native_objc_sync.h"
 
+#include "gm_native_gpu_wait.h"
 #include "gm_native_blit_pure.h"
 #include "gm_native_compute_pure.h"
 #include "gm_native_gfx_pure.h"
@@ -51,6 +52,12 @@ NS_ASSUME_NONNULL_END
 
 namespace gm::native::mtl {
 
+inline uint64_t process_gpu_wait_limit_ns() {
+    static const uint64_t limit = gpu_wait_limit_ns(is_current_process_window_server(),
+                                                    std::getenv("GARNET_GPU_WAIT_TIMEOUT_MS"));
+    return limit;
+}
+
 struct PendingAsyncCompletion {
     std::vector<gm::native::PendingGpuTicket> tickets;
     std::vector<GarnetNativeEvent *> kernelSignaledEvents;
@@ -60,7 +67,7 @@ struct PendingAsyncCompletion {
     std::vector<GarnetNativeTexture *> repitchedWriteSyncTextures;
     std::vector<std::shared_ptr<gm::native::NativeTimelineEvent>> importedWaitTimelines;
     bool hasUnpublishedIoSurfaceWrite = false;
-    uint64_t timeoutNS = 10000000000ull;
+    uint64_t timeoutNS = process_gpu_wait_limit_ns();
 };
 
 enum class ExecBatchKind : uint8_t {
@@ -632,8 +639,8 @@ struct ComputeBlitRunEnv {
     bool hasKernelTimelineDag = false;
     NativeTimelineEvent * _Nullable queueTl = nullptr;
     std::vector<NativeTimelineSubmitWait> *pendingKernelWaits = nullptr;
-    uint64_t timeoutNS = 10000000000ull;
-    uint64_t remainingWaitNS = 10000000000ull;
+    uint64_t timeoutNS = process_gpu_wait_limit_ns();
+    uint64_t remainingWaitNS = process_gpu_wait_limit_ns();
     bool managedNeedsGl2Inv = false;
     std::function<NSError * _Nullable(const CrossEngineOrderPlan &, const char *)> waitCrossEngineCpu;
     std::function<void(PendingGpuEngine, uint64_t, uint64_t, NativeSubmitResult &)> recordTicket;

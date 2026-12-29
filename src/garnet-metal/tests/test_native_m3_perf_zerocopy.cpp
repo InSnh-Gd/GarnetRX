@@ -18,6 +18,8 @@
  *     reclaim, gm_native_hazard_tracker_t same-BO range-disjointness + RAR = 0 barriers,
  *     and ComputeStageTableLru<16> A-B-A + 16/17-way LRU eviction.
  */
+#include "../native/gm_native_enqueue_order.h"
+#include "../native/gm_native_gpu_wait.h"
 #include "native/gm_native_compute_runner.h"
 #include "native/gm_native_gfx_runner.h"
 #include "native/gm_native_cache.h"
@@ -2625,7 +2627,86 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
 
 } // namespace
 
+static void test_enqueue_order() {
+    using gm::native::EnqueueOrder;
+    {
+        EnqueueOrder<int> q;
+        std::vector<int> ran;
+        auto run = [&](int v) { ran.push_back(v); };
+        CHECK(!q.commit(0ull, 9), "EnqueueOrder: a plain commit bypasses an empty queue");
+        const uint64_t a = q.reserve(), b = q.reserve(), c = q.reserve();
+        CHECK(q.commit(c, 3) && q.commit(b, 2) && q.commit(0ull, 4), "EnqueueOrder: work behind a place waits");
+        q.drain(run);
+        CHECK(ran.empty(), "EnqueueOrder: nothing runs before the first place is committed");
+        CHECK(q.commit(a, 1), "EnqueueOrder: the first place is committed last");
+        q.drain(run);
+        CHECK((ran == std::vector<int>{1, 2, 3, 4}), "EnqueueOrder: work runs in the order of its places");
+        const uint64_t d = q.reserve();
+        (void)q.commit(0ull, 6);
+        q.drop(d);
+        q.drain(run);
+        CHECK(ran.back() == 6 && !q.commit(0ull, 7), "EnqueueOrder: a dropped place blocks nothing");
+        (void)q.commit(q.reserve(), 10);
+        q.drain([&](int v) {
+            run(v);
+            if (v == 10) {
+                CHECK(q.commit(0ull, 11), "EnqueueOrder: a commit during a drain joins it");
+                q.drain(run);
+                CHECK(ran.back() == 10, "EnqueueOrder: a nested drain leaves the work to the outer one");
+            }
+        });
+        CHECK(ran.back() == 11, "EnqueueOrder: the outer drain runs work added meanwhile");
+    }
+    for (int round = 0; round < 200; ++round) {
+        EnqueueOrder<int> q;
+        std::vector<int> ran;
+        std::vector<uint64_t> tickets;
+        for (int i = 0; i < 8; ++i) tickets.push_back(q.reserve());
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 8; ++i) threads.emplace_back([&, i] {
+            (void)q.commit(tickets[i], i);
+            q.drain([&](int v) { ran.push_back(v); });
+        });
+        for (auto &t : threads) t.join();
+        CHECK((ran == std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7}), "EnqueueOrder: threads keep the order");
+    }
+}
+
+static void test_gpu_wait_progress() {
+    using namespace gm::native;
+    CHECK(gpu_wait_limit_ns(true, nullptr) == 10000000000ull && gpu_wait_limit_ns(false, nullptr) == 120000000000ull &&
+              gpu_wait_limit_ns(false, "0") == 120000000000ull && gpu_wait_limit_ns(false, "x") == 120000000000ull &&
+              gpu_wait_limit_ns(false, "-1") == 120000000000ull && gpu_wait_limit_ns(true, "2500") == 2500000000ull,
+          "GpuWait: limits and override");
+    uint64_t clock = 0ull, retired = 0ull;
+    bool busy = true;
+    int slices = 0;
+    uint64_t largest = 0ull;
+    auto now = [&] { return clock; };
+    auto progress = [&] { return retired; };
+    auto run = [&](uint64_t limit, int moving, int done, int error) {
+        clock = 0ull; retired = 0ull; busy = true; slices = 0; largest = 0ull;
+        return wait_while_progressing(limit, busy, [&](uint64_t ns) {
+            ++slices;
+            largest = std::max(largest, ns);
+            clock += ns;
+            if (slices <= moving) ++retired;
+            busy = slices != done;
+            return slices == error ? -125 : 0;
+        }, progress, now);
+    };
+    CHECK(run(10000000000ull, 50, 50, 0) == 0 && !busy && clock == 100000000000ull && largest == kGpuWaitSliceNs,
+          "GpuWait: a long queue does not time out while the GPU moves on");
+    CHECK(run(10000000000ull, 3, 0, 0) == 0 && busy && clock == 16000000000ull,
+          "GpuWait: the limit counts from the last progress");
+    CHECK(run(10000000000ull, 0, 0, 2) == -125 && slices == 2, "GpuWait: an error ends the wait at once");
+    CHECK(run(0ull, 0, 0, 0) == 0 && slices == 1 && busy, "GpuWait: a poll stays a poll");
+    CHECK(run(50000000ull, 9, 0, 0) == 0 && slices == 1 && busy, "GpuWait: a short timeout stays exact");
+}
+
 int main() {
+    test_enqueue_order();
+    test_gpu_wait_progress();
     test_zero_alloc_hot_path();
     test_dirty_bit_and_hiz_elision();
     test_multi_subpass_single_ib();

@@ -15,6 +15,7 @@
 #include "amd/common/ac_descriptors.h"
 #include "amd/common/ac_gpu_info.h"
 #include "gm_native_gpu_profile.h"
+#include "gm_native_gpu_wait.h"
 #include "amd/common/ac_linux_drm.h"
 #include "amd/common/darwin/ac_darwin_drm.h"
 #include "amd/common/darwin/ac_darwin_kext.h"
@@ -2026,7 +2027,7 @@ bool NativeGfxRunner::wait_seqno(uint64_t seqno, uint64_t timeout_ns, std::strin
         return true;
     }
     bool busy = false;
-    const int r = ac_drm_darwin_wait_seqno(impl_->drm_dev, seqno, timeout_ns, &busy);
+    const int r = darwin_wait_seqno_progressing(impl_->drm_dev, seqno, timeout_ns, &busy);
     if (r != 0 || busy) {
         char msg[160];
         std::snprintf(msg, sizeof(msg),
@@ -2056,7 +2057,7 @@ bool NativeGfxRunner::wait_comp_seqno(uint64_t seqno, uint64_t timeout_ns, std::
         return true;
     }
     bool busy = false;
-    const int r = ac_drm_darwin_wait_seqno(impl_->drm_dev, seqno, timeout_ns, &busy);
+    const int r = darwin_wait_seqno_progressing(impl_->drm_dev, seqno, timeout_ns, &busy);
     if (r != 0 || busy) {
         char msg[160];
         std::snprintf(msg, sizeof(msg),
