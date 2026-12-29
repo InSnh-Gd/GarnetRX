@@ -1918,6 +1918,7 @@ static void gm_cb_open_enqueue_gate_locked(RDNA4CommandBuffer *cb) {
             &_core.status, &expected, GM_CB_STATUS_ENQUEUED,
             memory_order_acq_rel, memory_order_acquire)) return;
     if (!_q || !gm_cb_enqueue_order_enabled()) return;
+    [_q rdna4FlushHeldCommandBuffers];
     pthread_mutex_lock(&_q->_commitMu);
     _enqueuePrior = gm_cb_queue_tail_locked(_q);
     _enqueueGate = dispatch_group_create();

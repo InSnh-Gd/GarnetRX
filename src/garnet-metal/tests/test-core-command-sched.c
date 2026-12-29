@@ -1005,6 +1005,11 @@ static void test_commit_and_hold_and_wait_sched_pins(void) {
     assert(strstr(cbuf, "rdna4FlushHeldAndCommit:") != NULL);
     assert(strstr(cbuf, "rdna4HoldCommandBuffer:") != NULL);
     assert(strstr(cbuf, "[root rdna4IsIOS]") != NULL);
+    const char *enq_fn = strstr(cbuf, "- (void)enqueue {");
+    assert(enq_fn != NULL);
+    const char *enq_flush = strstr(enq_fn, "[_q rdna4FlushHeldCommandBuffers];");
+    const char *enq_lock = strstr(enq_fn, "pthread_mutex_lock(&_q->_commitMu);");
+    assert(enq_flush != NULL && enq_lock != NULL && enq_flush < enq_lock);
     const char *wait_sched = strstr(cbuf, "- (void)waitUntilScheduled {");
     assert(wait_sched != NULL);
     const char *wait_comp = strstr(wait_sched, "- (void)waitUntilCompleted {");
