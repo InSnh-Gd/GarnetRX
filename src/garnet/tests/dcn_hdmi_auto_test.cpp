@@ -3118,6 +3118,14 @@ void test_secondary_dp_ext_link_rate_hbr3() {
 	lttpr.lttprMaxLaneCount = 2u;
 	expect(rdna4modeset::effectiveMaxLanes(lttpr) == 2u,
 	       "effectiveMaxLanes clamps to LTTPR max lane count when present");
+	lttpr.lttprMaxLinkRate = 0x14u;
+	expect(rdna4modeset::effectiveMax8b10bRate(lttpr) == 0x14u,
+	       "effectiveMax8b10bRate clamps to LTTPR max link rate when present");
+	rdna4aux::DpcdCaps noRepeater = lttpr;
+	noRepeater.lttprPresent = false;
+	expect(rdna4modeset::maxSupportedPixelClockHz(lttpr, 0u, 0u) <
+	       rdna4modeset::maxSupportedPixelClockHz(noRepeater, 0u, 0u),
+	       "a slower repeater lowers the highest pixel clock the display offers");
 
 	// 2. Build a 2-block EDID: Block 0 DTD1 (non-preferred) has 4K@60Hz (533.25 MHz),
 	//    Block 1 DisplayID 2.0 Type VII has 5K@60Hz (5120x2880@60Hz, 940 MHz — fits HBR3 8bpc,

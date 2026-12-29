@@ -671,8 +671,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
             &maxPclk, &maxBwBps, &hdmiDscCap, allowHdmiY420);
     }
     if (isDp && fDpcdCaps.valid) {
-        const uint8_t r = (fDpcdCaps.extMaxLinkRate > fDpcdCaps.maxLinkRate)
-                              ? fDpcdCaps.extMaxLinkRate : fDpcdCaps.maxLinkRate;
+        const uint8_t r = rdna4modeset::effectiveMax8b10bRate(fDpcdCaps);
         const uint8_t l = rdna4aux::effectiveMaxLanes(fDpcdCaps);
         uint64_t kbps = rdna4aux::payloadKbps8b10b(r, l);
         const uint8_t uhbrMask = allowUhbr ? rdna4aux::validatedUhbrRatesMask(fDpcdCaps) : 0u;

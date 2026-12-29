@@ -4,6 +4,11 @@ All notable user-visible changes to Garnet are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.3.0-alpha` pure-native `NativeMetal-AMD` track).
 
+## [Unreleased]
+
+### Fixed
+- A DisplayPort dock or repeater that is slower than the display is now respected, so macOS no longer offers modes that the link cannot carry.
+
 ## [0.3.2] - 2026-12-29
 
 Stable release for `main`. Consolidates `0.3.2b2` and `0.3.2b3` along with display, audio, kernel recovery, Metal, VideoToolbox, OpenCL, MetalFX, installer, and security fixes.
